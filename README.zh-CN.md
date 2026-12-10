@@ -1,53 +1,55 @@
-# BerryOS（中文说明）
+# BerryOS
 
 **简体中文** | [English](README.md)
 
-**全 Rust 微内核操作系统 —— 省电优先、能力安全、AI 原生。** 首发目标为手表级 ARM64 设备（MB 级内存 rich 档），向手机 / PC 延伸。本仓库为发布镜像；开发主仓（含调研报告与参考实现）为私密仓 BerryOS-private。
+**为下一代个人计算打造的 Rust 微内核操作系统。**
 
-内核定名 **Meihe（莓核，读 hé）**——Meihe (MAY-huh), the microkernel of BerryOS（莓核，莓果之核）；莓核——小到近乎没有的核。
+BerryOS 想回答一个问题：从腕上设备到桌面电脑，能否用同一套系统架构，把能效、安全隔离和智能调度从一开始就做进去？项目从资源约束更严苛的 ARM64 设备形态起步，以可穿戴、移动设备和桌面为长期方向。
 
-[![CI](https://github.com/miuiadmin/BerryOS/actions/workflows/ci.yml/badge.svg)](https://github.com/miuiadmin/BerryOS/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/tag/miuiadmin/BerryOS?label=release)](https://github.com/miuiadmin/BerryOS/tags)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-stable_%C2%B7_no_nightly-dea584)](https://www.rust-lang.org/)
-![Arch](https://img.shields.io/badge/arch-ARM64_%C2%B7_x86__64-9b59b6)
-[![Tests](https://img.shields.io/badge/tests-315_host_%C2%B7_5--phase_smoke-2ea44f)](https://github.com/miuiadmin/BerryOS/actions/workflows/ci.yml)
+核心是 **Meihe（莓核）**：把调度、内存、进程间通信和能力权限检查留在内核，把文件系统、网络和驱动放到用户态。小内核不等于小系统；BerryOS 正在这套底座上构建自己的引导程序、图形桌面和应用 SDK。
 
-## 四根支柱
+## 架构亮点
 
-1. **内核极简**：`#![no_std]` 内核只留调度 / IPC / 地址空间 / 能力派发；文件系统、网络、驱动全部是可崩溃重启的用户态服务。
-2. **能力即权限**：Zircon 式内核 handle，一切资源访问经能力句柄传递——服务只能看见被授予的东西。
-3. **省电优先**：tickless（NO_HZ）day-one 落地、每任务 EPP hint、用户态电源管理服务（内核↔PM 共享环形缓冲，不走消息拷贝）。
-4. **AI 原生调度**：内核留第一类接口让用户态 AI 策略服务干涉放置 / 频率 / 优先级，护栏硬执法（包络夹取、单调收窄）；intent 是第一类调度输入（u8 冻结编码），叠加于公平之上、永不替代。
+- **能效从调度开始。** 处理器空闲时不必为周期性时钟节拍反复唤醒；用户态电源管理可以参与决策，让能耗不只是一项事后优化。
+- **权限随能力句柄授予。** 服务通过内核校验的句柄访问资源，而不是默认共享权限。把驱动和系统服务放在用户态，也让它们与内核分属不同的故障域。
+- **策略可以智能化，边界由内核掌握。** 用户态策略可以给出调度提示，也为 AI 辅助策略留出接口；最终的调度和资源约束仍由内核执行。
 
-外加两条工程原则：**AI 友好化**（ABI 单源生成、结构化 tracing、语义错误码）与 **AI 测试友好化**（smoke 断言全部为确定性状态谓词，零时序竞速）。
+## 现在可以体验什么
 
-## 现状（2026-10）
-
-- **Phase 0–6 已收官（ARM64，QEMU virt）**：调度与 PI 捐赠 / VMO+Vmar 地址空间 / 能力 handle 表 + 31 号 syscall（30 实现）/ channel IPC fastpath-slowpath / intent 传播；console+svcmgr 服务框架、RAM-fs、**用户态 virtio-blk / virtio-net 驱动**、FAT12 读写（跨 boot 持久化）、UDP/DNS、最小 TCP 客户端全链 + TCP RPC 服务化；bsh shell（管道 / mini-readline）、**未经修改的 hexyl 0.17.0** 经 musl libc shim 跑通、`.bap` 应用包模型 v0。
-- **x86_64 最小集**：PVH 引导 / PIT+PIC / 异常向量 / 上下文切换 / SYSCALL-SYSRET，7 标记挂 CI。
-- **现行里程碑 M-VM**：自举磁盘镜像（BerryBoot EFI → handoff）→ 虚拟化窗口 → CLI 可用（uutils）。
+- **ARM64 / QEMU `virt`** 是主要体验入口：从串口、`bsh` 和用户态服务，到 BerryBoot EFI 镜像与图形桌面。
+- **x86_64** 已有最小启动移植，功能覆盖低于 ARM64。
+- **实体设备**仍是移植方向。模拟器已实现的功能，不等于某款手表、手机或电脑已适配。
 
 ## 快速上手
 
-```bash
-brew install qemu just                    # macOS
-rustup target add aarch64-unknown-none x86_64-unknown-none
+ARM64 / QEMU 路径需要 Git、`just`、`qemu-system-aarch64`、Python 3.11 或更新版本，以及通过 `rustup` 管理的 Rust。macOS 使用 Homebrew 时，可以用 `brew install qemu just python` 安装 QEMU、`just` 和 Python。Rust 版本由 [`rust-toolchain.toml`](rust-toolchain.toml) 固定。
 
-just run          # QEMU 冷启动到串口控制台
-just run-rootfs   # 完整服务栈：rootfs / FAT / DNS / TCP / .bap 应用
-just smoke        # 无人值守八跑关卡：裸相 32 + rootfs 相 51 + RX 交互 83 + FAT 子目录/持久化相
-just test-host    # host 侧 315 单元测试（无需 QEMU）
+```sh
+git clone https://github.com/miuiadmin/BerryOS.git
+cd BerryOS
+rustup target add aarch64-unknown-none aarch64-unknown-linux-musl
+just run
 ```
 
-全程 stable Rust（builtin target），免 nightly、免自制工具链。
+`just run` 启动莓核，进入 QEMU 串口控制台。想进一步体验来宾命令行和系统服务，运行 `just run-rootfs`。
 
-## 文档
+> Linux 兼容性：这两条配方目前要求 `/bin/sh` 支持 `set -o pipefail`。如果 `/bin/sh` 指向 `dash`，配方会在启动 QEMU 前停止。
 
-设计文档（中文）全部在 [`docs/`](docs/)，唯一详表 = [`docs/索引.md`](docs/索引.md)。先读：[`docs/架构决策.md`](docs/架构决策.md)（74 条 ADR）→ [`docs/路线图-v1.2.md`](docs/路线图-v1.2.md) → [`docs/架构综合纲领.md`](docs/架构综合纲领.md)。
+| 想做什么 | 入口 |
+| --- | --- |
+| 检查本机设备工具 | `just berry doctor`，用于宿主环境诊断，不是启动测试。 |
+| 体验图形桌面 | [Berry CLI 与设备指南](tools/berry/README.md)，包含镜像、启动器和桌面说明。 |
+| 检查系统调用 ABI 生成件 | `just abi-check`。 |
+| 开发 `.bap` 应用 | [应用开发指南](docs/应用开发指南.md)和 [Rust SDK 源码](user/berry-sdk/)。 |
 
-过程与制度文档（计划/决策笔记/技能）在 [`.agents/`](.agents/)（Curia 工作区，规范 = [`.agents/README.md`](.agents/README.md)）；新写文档的归属裁决表 = [`docs/README.md`](docs/README.md)；命名与前缀规范（berry 家族）= [`docs/命名与前缀规范-v1.1.md`](docs/命名与前缀规范-v1.1.md)。
+## 设计与源码
+
+设计文档以中文为主，可以从[系统调用 ABI](docs/系统调用ABI设计-v1.0.md)或[调度器设计](docs/调度器设计-v1.2.md)开始。
+
+- `kernel/`、`mm/`、`sched/`、`arch/`：内核、内存管理、调度和架构支持。
+- `bootloader/`、`drivers/`、`user/`：BerryBoot、用户态驱动、系统服务、应用和 SDK。
+- `tools/`：构建、测试、打包和设备工具。
 
 ## 许可证
 
-Apache-2.0。第三方系统仅作调研参考——本树不引入任何第三方代码，GPL 实现一律排除。
+BerryOS 采用 [Apache-2.0](LICENSE) 许可证。随附的第三方代码和字体保留各自的许可证与声明，参见 [Berry CLI 的第三方声明](tools/berry/README.md)和[字体许可证](user/berry-gfx/fonts/)。
