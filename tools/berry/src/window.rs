@@ -275,6 +275,7 @@ pub fn run(args: ShellArgs, vnc: vnc_cfg::Launch) -> Result<()> {
             &args.accel,
             args.memory,
             args.display_mode,
+            args.boot_mode.clone(),
             args.keep,
             "shell",
             vnc.clone(),
@@ -283,7 +284,7 @@ pub fn run(args: ShellArgs, vnc: vnc_cfg::Launch) -> Result<()> {
     let event_loop = EventLoop::new()
         .map_err(|e| BerryError::device(format!("event loop: {e}")))?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = App::new(session, profile, args.scale, image, accel, memory, keep, vnc);
+    let mut app = App::new(session, profile, args.scale, image, accel, memory, keep, args.boot_mode.clone(), vnc);
     if !args.timeout.is_zero() {
         app.deadline = Some(Instant::now() + args.timeout);
     }
@@ -449,6 +450,9 @@ struct App {
     accel: String,
     memory: Option<u32>,
     keep: bool,
+    /// 首靴的显式开机模式（`--boot-mode`）：换分辨率与旋转两处窗内重启重传——
+    /// 不传的话重启后的设备回到缺省模式（或落到环境变量 BERRY_BOOTMODE 那一档）。
+    boot_mode: Option<String>,
     /// VNC 旗标（wave 11 直参化）：shell 入口经 `window::run` 传入，
     /// RES 菜单/ROTATE 的同进程重启显式重传（原 LAUNCH_STICKY 隐式
     /// 继承退役）。
@@ -473,6 +477,7 @@ impl App {
         accel: String,
         memory: Option<u32>,
         keep: bool,
+        boot_mode: Option<String>,
         vnc: vnc_cfg::Launch,
     ) -> Self {
         Self {
@@ -499,6 +504,7 @@ impl App {
             accel,
             memory,
             keep,
+            boot_mode,
             vnc,
             web_child: None,
             serial: None,
@@ -660,6 +666,7 @@ impl App {
                     &self.accel,
                     self.memory,
                     None,
+                    self.boot_mode.clone(), // 重启的设备须回到启动时的开机模式
                     self.keep,
                     "shell",
                     self.vnc.clone(),
@@ -970,8 +977,9 @@ impl App {
                     let accel = self.accel.clone();
                     let memory = self.memory;
                     let keep = self.keep;
+                    let boot_mode = self.boot_mode.clone();
                     let vnc = self.vnc.clone();
-                    match Device::start(image, flipped, &accel, memory, None, keep, "shell", vnc) {
+                    match Device::start(image, flipped, &accel, memory, None, boot_mode.clone(), keep, "shell", vnc) {
                         Ok(dev) => {
                             self.profile = flipped;
                             self.session = Session::Host(dev);

@@ -5,9 +5,11 @@
 //! 职责边界：本库只做**字节 ↔ 结构**的无状态编解码（BPB 几何 / FAT12
 //! 紧包与 FAT16 定宽表项 / 根目录项 / 8.3 名转换 + A-6 写基元
 //! `fat12_set`/`fat16_set`/`find_free_cluster`/`encode_file_entry` + C-2
-//! 刀 2 `count_free_clusters`（df/STATFS 空闲真值））；扇区
-//! 读写（vblk 经 `berry-blkproto` RPC）、簇链缓存、staging/commit 编排全
-//! 在消费方 fsmgr（`user/bins/fsmgr/src/fat.rs`）。
+//! 刀 2 `count_free_clusters`（df/STATFS 空闲真值）+ 2026-11-29 分页刀的
+//! 子项表分页扫描 `dir_scan`（READDIR 分页的纯核：一段目录项 → 跳过前
+//! `skip` 个可见项 → 逐项交给调用方入页）；扇区读写（vblk 经
+//! `berry-blkproto` RPC）、簇链缓存、staging/commit 编排全在消费方
+//! fsmgr（`user/bins/fsmgr/src/fat.rs`）。
 //!
 //! 卷几何约定：本库一切扇区号**卷相对**（boot 扇区 = 0）；盘绝对 LBA 由
 //! 消费方加 BPB 的 `hidden`（卷前缀扇区数）折算——mkfat 盘 = 16 扇区
@@ -113,7 +115,7 @@ pub struct DirFile {
 pub enum DirKind {
     /// 0x00 起始——目录终结（其后全无效，遍历即停）。
     End,
-    /// 跳过项（0xE5 删除 / LFN 0x0F / 卷标 0x08）。
+    /// 跳过项（0xE5 删除 / attr 带卷标位 0x08——LFN 0x0F、卷标 0x08 及混置）。
     Skip,
     /// 子目录（attr 0x10）：`first_clus` = 子项表簇链头（走查消费方 fsmgr）；
     /// `size` 恒 0（规范面——非 0 解码即拒）；first_clus 0 = 空目录。
@@ -184,6 +186,9 @@ pub fn parse_bpb(boot: &[u8]) -> Option<Bpb> {
         return None;
     }
     let root_entries = u16le(boot, 17) as u32;
+    if root_entries == 0 {
+        return None; // 根目录项数 0 是 FAT32 卷的形（FAT12/16 规范不许）——不当成
+    }              // 「没有根目录的空卷」放行（2026-12-07 对抗巡检）
     let root_bytes = root_entries * 32;
     if root_bytes % bps as u32 != 0 {
         return None; // 根目录不填整扇区（规范外；跨扇区遍历会错位）
@@ -207,6 +212,9 @@ pub fn parse_bpb(boot: &[u8]) -> Option<Bpb> {
         return None; // 无数据区
     }
     let cluster_count = (total - data_sector) / spc;
+    if cluster_count == 0 {
+        return None; // 数据区不足一簇 = 无数据区（截短/撕裂的总扇区字段的典型产物）
+    }
     // 版本域三分派（V-2）：簇数是 FAT 宽度的单一事实源（fstype 串不读）；
     // ≥ 65525 = FAT32 地界 → None（不静默按错宽解）。
     let fat_bits = if cluster_count < FAT12_MAX_CLUSTERS {
@@ -258,10 +266,11 @@ pub fn fat12_entry(fat: &[u8], clus: u32) -> Option<FatEntry> {
 }
 
 /// 写 FAT12 表项（[`fat12_entry`] 的写侧镜像——12 位紧包逆运算；簇 < 2 /
-/// 值 > 0xFFF / 切片不够长 → None，None 拒绝契约：写不出就拒绝）。mkfat
-/// `fat12_set` 同式——python/Rust 双实现写读共识。
+/// 值 1（保留值——落文件簇位即读侧认不回的畸形项）/ 值 > 0xFFF / 切片不够长
+/// → None，None 拒绝契约：写不出就拒绝）。mkfat `fat12_set` 同式——python/
+/// Rust 双实现写读共识。2026-12-07 起拒值 1：写成功 ⇒ 读侧必认回。
 pub fn fat12_set(fat: &mut [u8], clus: u32, v: u32) -> Option<()> {
-    if clus < 2 || v > 0xFFF {
+    if clus < 2 || v == 1 || v > 0xFFF {
         return None;
     }
     let off = (clus as usize * 3) / 2;
@@ -300,10 +309,11 @@ pub fn fat16_entry(fat: &[u8], clus: u32) -> Option<FatEntry> {
 
 /// 写 FAT16 表项（`fat16_entry` 的写侧镜像 / [`fat12_set`] 的宽域对偶——
 /// 定宽全字节覆盖无邻位半 nibble；簇 < 2 / 值 > 0xFFFF / 切片不够长 →
-/// None，None 拒绝契约同款）。mkfat `fat16_set` 同式——python/Rust 双
+/// None，None 拒绝契约同款；值 1 同 [`fat12_set`] 拒——写成功 ⇒ 读侧必认回）。
+/// mkfat `fat16_set` 同式——python/Rust 双
 /// 实现写读共识。
 pub fn fat16_set(fat: &mut [u8], clus: u32, v: u32) -> Option<()> {
-    if clus < 2 || v > 0xFFFF {
+    if clus < 2 || v == 1 || v > 0xFFFF {
         return None;
     }
     let off = clus as usize * 2;
@@ -324,9 +334,13 @@ pub fn find_free_cluster(
     cluster_count: u32,
     bits: FatBits,
 ) -> Option<u32> {
-    let max = 2 + cluster_count;
+    // 扫描界 = 盘面域（2 + cluster_count）与「切片读得出多少项」取小，全程 u64：
+    // 此前 `2 + cluster_count` 在 u32 上算——`cluster_count` 给到 u32::MAX - 1 以上
+    // 就回绕（debug panic；release 回绕成空区间，静默回 None），短切片配大域还要
+    // 空转到域顶（2026-12-09 对抗巡检）。
+    let end = (2u64 + cluster_count as u64).min(fat_entries(fat, bits)).min(u32::MAX as u64) as u32;
     let mut c = if from < 2 { 2 } else { from };
-    while c < max {
+    while c < end {
         let free = match bits {
             FatBits::Fat12 => matches!(fat12_entry(fat, c), Some(FatEntry::Free)),
             FatBits::Fat16 => matches!(fat16_entry(fat, c), Some(FatEntry::Free)),
@@ -345,8 +359,14 @@ pub fn find_free_cluster(
 /// 少计（alloc 扫描 [`find_free_cluster`] 跳过畸形项继续找——找得到首个
 /// 空簇即够用，两面语义按消费方分立）。
 pub fn count_free_clusters(fat: &[u8], cluster_count: u32, bits: FatBits) -> Option<u32> {
+    // 切片须盖住整个盘面域（簇号 2..2 + cluster_count），盖不住 = 切片短 = 畸形：
+    // 当场回 None，不进循环（循环界同样不再在 u32 上加——见 [`find_free_cluster`]）。
+    let need = 2u64 + cluster_count as u64;
+    if fat_entries(fat, bits) < need {
+        return None;
+    }
     let mut n = 0u32;
-    for c in 2..2 + cluster_count {
+    for c in 2..need.min(u32::MAX as u64) as u32 {
         let e = match bits {
             FatBits::Fat12 => fat12_entry(fat, c)?,
             FatBits::Fat16 => fat16_entry(fat, c)?,
@@ -380,9 +400,12 @@ pub fn dir_entry(e: &[u8]) -> Option<DirKind> {
         }              // A-6 `>` 建空文件面），带长度即畸形
         Some(kind(DirFile { name, first_clus: first, size }))
     };
+    // 卷标位（0x08）置位即非文件非目录：LFN 段（0x0F）、卷标（0x08）与两者跟
+    // 别的位混置的畸形项全在此——与 `dir_cluster_is_empty` 同口径（此前只认
+    // 0x0F/0x08 两个精确值，0x09/0x18/0x28 一类被当成文件列出、rmdir 却按
+    // 卷标略过：列得出的目录删得掉。2026-12-07 对抗巡检）。
     match e[11] {
-        0x0F => Some(DirKind::Skip), // LFN 长名段
-        0x08 => Some(DirKind::Skip), // 卷标
+        a if a & 0x08 != 0 => Some(DirKind::Skip),
         0x10 => {
             if u32le(e, 28) != 0 {
                 return None; // 目录项 size 域规范恒 0（两端同约定——mkfat
@@ -391,6 +414,64 @@ pub fn dir_entry(e: &[u8]) -> Option<DirKind> {
         }
         _ => decode(DirKind::File),
     }
+}
+
+/// 子项表扫描的停机因（[`dir_scan`] 的返回）。
+#[derive(Debug, PartialEq, Eq)]
+pub enum DirScan {
+    /// 这一段扫完：目录可能还有后续项——调用方续下一段（簇链的下一簇）；
+    /// 没有下一段就是目录尽。
+    Continue,
+    /// 页满：`emit` 拒收了当前项——它与它之后的项都还没进页（目录的
+    /// more 置真；客户端续取的下一页首项就是它）。
+    Full,
+    /// 撞上 0x00 终结项：目录尽，之后的段不用看。
+    End,
+}
+
+/// 子项表分页扫描（纯核——fsmgr 的簇链走查与根目录区共用）：`buf` = 一段
+/// 连续的 32B 目录项（一个簇，或根目录区；尾巴不是整项的部分不看）。
+/// 自第 `*skip` 个**可见项**起，逐项把显示名交给 `emit(name, is_dir)`
+/// （返回 false = 页满）；`*skip` 随扫随减，调用方跨段续扫时原样传入
+/// （进页过程中它保持 0）。可见项 = 文件/子目录项里显示名不在 `shadow`
+/// 表中的（`None` = 不设影子；根 overlay 用它滤掉 RAM 已有的同名项）；
+/// 卷标/LFN/删除项/畸形项/显示名编不出的项（含名域带 NUL、域内空格、空基名
+/// 的项——[`fat11_display`] 的拒面）一律跳过且**不计入项序**。
+pub fn dir_scan(
+    buf: &[u8],
+    skip: &mut usize,
+    shadow: Option<&[&[u8]]>,
+    emit: &mut dyn FnMut(&[u8], bool) -> bool,
+) -> DirScan {
+    let mut tmp = [0u8; 12]; // 8.3 显示名最长 12（8+1+3）
+    for i in 0..buf.len() / 32 {
+        let e = &buf[i * 32..i * 32 + 32];
+        let (name11, is_dir) = match dir_entry(e) {
+            Some(DirKind::File(f)) => (f.name, false),
+            Some(DirKind::Dir(d)) => (d.name, true), // 子目录名同列（名字面无区分）
+            Some(DirKind::End) => return DirScan::End,
+            _ => continue, // 卷标/LFN/删除项/畸形项
+        };
+        // 子目录首两项 `.` / `..`（FAT 规范的自身与父目录指针，fsmgr 建目录与 mkfat
+        // FAT16 引导卷都写）不是可列项——READDIR 的消费方是 ls 一类，照 POSIX 不列
+        // 点项（2026-12-03 FAT 子目录写入刀；此前 FAT16 样件里它们会当两个目录列出）。
+        if &name11 == b".          " || &name11 == b"..         " {
+            continue;
+        }
+        let Some(dn) = fat11_display(&name11, &mut tmp) else { continue };
+        let disp = &tmp[..dn];
+        if shadow.is_some_and(|s| s.iter().any(|rn| *rn == disp)) {
+            continue; // 被上层影子（RAM 副本已列）
+        }
+        if *skip > 0 {
+            *skip -= 1; // 前面各页已列过的项
+            continue;
+        }
+        if !emit(disp, is_dir) {
+            return DirScan::Full;
+        }
+    }
+    DirScan::Continue
 }
 
 /// 编码 32B 根目录文件项（A-6 写基元）：attr = 0x20 ARCHIVE、日期定值
@@ -422,8 +503,24 @@ pub fn encode_file_entry(
 }
 
 /// 8.3 名（"NAME    EXT"）→ 显示名（"NAME.EXT"，去基名/扩展名尾随空格；
-/// 无扩展名则无点）。out 太短 → None（None 拒绝契约：编不出就拒绝）。
+/// 无扩展名则无点）。out 太短，或名域不规整——带 NUL、基名全空格、空格不在
+/// 域尾（域内空格）——→ None（None 拒绝契约：编不出就拒绝）。
+///
+/// 名域规整是传输安全前提：显示名进的是分隔符协议（READDIR 面 NUL 分隔、
+/// LIST 面空格分隔）——带 NUL 或空格的名字会在消费方撕裂成别的项/空项，
+/// 空名进不了页。畸形/撕裂目录项里的这类名字一律不出显示名（各消费点
+/// `None` 即跳过该项），而不是原样透传（2026-12-07 对抗巡检）。字符集本身
+/// 不限（规范许可的 `~` `+` 与 OEM 高位字节照过；小写/分隔符以外的控制字符
+/// 属展示面）。
 pub fn fat11_display(name11: &[u8; 11], out: &mut [u8]) -> Option<usize> {
+    let shaped = |f: &[u8]| match f.iter().position(|&b| b == b' ') {
+        // 首个空格之后全是空格（空格只做域尾填充），之前没有 NUL。
+        Some(i) => f[i..].iter().all(|&b| b == b' ') && f[..i].iter().all(|&b| b != 0),
+        None => f.iter().all(|&b| b != 0),
+    };
+    if name11[0] == b' ' || !shaped(&name11[..8]) || !shaped(&name11[8..]) {
+        return None;
+    }
     let base_end = 8 - name11[0..8].iter().rev().take_while(|&&b| b == b' ').count();
     let ext_end = 11 - name11[8..11].iter().rev().take_while(|&&b| b == b' ').count();
     let need = base_end + if ext_end > 8 { 1 + (ext_end - 8) } else { 0 };
@@ -463,6 +560,251 @@ pub fn name_to_fat11(name: &[u8]) -> Option<[u8; 11]> {
     n11[..base.len()].copy_from_slice(base);
     n11[8..8 + ext.len()].copy_from_slice(ext);
     Some(n11)
+}
+
+/// 按 FAT 位宽取写侧链尾标记（[`FAT12_EOC`] / [`FAT16_EOC`]）。
+#[inline]
+pub const fn fat_eoc(bits: FatBits) -> u32 {
+    match bits {
+        FatBits::Fat12 => FAT12_EOC,
+        FatBits::Fat16 => FAT16_EOC,
+    }
+}
+
+/// 按 FAT 位宽读第 `clus` 号表项（[`fat12_entry`] / [`fat16_entry`] 统一分派）。
+#[inline]
+pub fn fat_entry(fat: &[u8], clus: u32, bits: FatBits) -> Option<FatEntry> {
+    match bits {
+        FatBits::Fat12 => fat12_entry(fat, clus),
+        FatBits::Fat16 => fat16_entry(fat, clus),
+    }
+}
+
+/// 按 FAT 位宽写第 `clus` 号表项（[`fat12_set`] / [`fat16_set`] 统一分派）。
+#[inline]
+pub fn fat_set(fat: &mut [u8], clus: u32, v: u32, bits: FatBits) -> Option<()> {
+    match bits {
+        FatBits::Fat12 => fat12_set(fat, clus, v),
+        FatBits::Fat16 => fat16_set(fat, clus, v),
+    }
+}
+
+/// FAT 切片读得出多少个表项（簇号小于它的才读得出）：Fat16 每项 2 字节，Fat12 每项
+/// 12 位（奇数项要读到下一字节，所以是 `len * 2 / 3` 而不是 `(len - 1) * 2 / 3`——
+/// 与 [`fat12_entry`] 的 `off + 2 <= len` 同口径）。
+const fn fat_entries(fat: &[u8], bits: FatBits) -> u64 {
+    match bits {
+        FatBits::Fat16 => fat.len() as u64 / 2,
+        FatBits::Fat12 => fat.len() as u64 * 2 / 3,
+    }
+}
+
+/// 校验 BPB 声明的 FAT 字节宽是否足以覆盖全部 `2 + cluster_count` 个表项：
+/// 拦「簇数落在 FAT16 域而 `fat_sz` 只有 2 扇区」之类自不一致的畸形 BPB（无此门
+/// 则后续查高簇号时表内越界）。
+pub fn fat_table_covers_clusters(bpb: &Bpb) -> bool {
+    let Some(entries) = (bpb.cluster_count as u64).checked_add(2) else {
+        return false;
+    };
+    let Some(need_bytes) = (match bpb.fat_bits {
+        FatBits::Fat12 => entries.checked_mul(3).and_then(|v| v.checked_add(1)).map(|v| v / 2),
+        FatBits::Fat16 => entries.checked_mul(2),
+    }) else {
+        return false;
+    };
+    let Some(have_bytes) = (bpb.fat_sz as u64).checked_mul(bpb.bps as u64) else {
+        return false;
+    };
+    have_bytes >= need_bytes
+}
+
+/// 扫描 LBA0 扇区的 MBR 分区表，返回首个 FAT12/FAT16 分区（类型 `0x01`/`0x04`/
+/// `0x06`/`0x0E` 且起始 LBA 与扇区数均非零）的起始 LBA。无 `0x55AA` 签名或无
+/// FAT 分区返回 `None`（零分配、纯字节检查）。
+pub fn mbr_fat_lba(lba0: &[u8; 512]) -> Option<u32> {
+    if lba0[510] != 0x55 || lba0[511] != 0xAA {
+        return None;
+    }
+    for slot in 0..4 {
+        let o = 446 + slot * 16;
+        let ptype = lba0[o + 4];
+        if !matches!(ptype, 0x01 | 0x04 | 0x06 | 0x0E) {
+            continue;
+        }
+        let lba = u32::from_le_bytes([lba0[o + 8], lba0[o + 9], lba0[o + 10], lba0[o + 11]]);
+        let secs = u32::from_le_bytes([lba0[o + 12], lba0[o + 13], lba0[o + 14], lba0[o + 15]]);
+        if lba > 0 && secs > 0 {
+            return Some(lba);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// FAT 子目录写入刀（2026-12-03）：路径键与目录项表的写侧基元。全是「字节 ↔ 结构」的
+// 无状态纯函数（零分配、零 unsafe）；扇区读写、簇链走查、崩溃次序的编排全在 fsmgr。
+// ---------------------------------------------------------------------------
+
+/// FAT 路径的段数帽（与 berry-fsproto 的 `PATH_DEPTH_MAX` 同值——测试里对拍）。
+pub const FAT_PATH_SEGS_MAX: usize = 8;
+
+/// wire 路径（NUL 分段）→ 全大写 8.3 路径：逐段折成 11 字节名写进 `segs`，回段数。
+/// 任一段为空、段数超帽、或不是大写 8.3 名（小写、连字符、多点）都回 None——
+/// 这类路径按构造留在 RAM 覆盖层（名字空间按写法分层，模块头注）。
+pub fn parse_fat_path(path: &[u8], segs: &mut [[u8; 11]; FAT_PATH_SEGS_MAX]) -> Option<usize> {
+    let mut n = 0usize;
+    for seg in path.split(|&b| b == 0) {
+        let slot = segs.get_mut(n)?;
+        *slot = name_to_fat11(seg)?;
+        n += 1;
+    }
+    (n > 0).then_some(n)
+}
+
+/// 一段目录项表里可放新项的槽位（[`dir_free_slot`] 的返回）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirSlot {
+    /// 第 idx 项是删除项（0xE5）——沿用：终结标记仍在后面，最省事。
+    Reuse(usize),
+    /// 第 idx 项起从未用过（0x00 终结标记处）。
+    Fresh(usize),
+    /// 这一段没有空槽。
+    Full,
+}
+
+/// 在一段连续目录项表里找可放新项的槽：按项序扫，删除项（0xE5）与终结项（0x00）
+/// 谁先出现用谁；都没有回 [`DirSlot::Full`]。调用方对 `Fresh` 另管终结标记——它若是
+/// 目录最后一段的最后一项，写完后目录就没有 0x00 结尾了，fsmgr 在那种情形下先给目录
+/// 接一个清零簇。
+pub fn dir_free_slot(buf: &[u8]) -> DirSlot {
+    for i in 0..buf.len() / 32 {
+        match buf[i * 32] {
+            0xE5 => return DirSlot::Reuse(i),
+            0x00 => return DirSlot::Fresh(i),
+            _ => {}
+        }
+    }
+    DirSlot::Full
+}
+
+/// 在一段目录项表里找名为 `n11` 的项，回（项序，分类）；没有回 None。终结项即停。
+pub fn dir_find(buf: &[u8], n11: &[u8; 11]) -> Option<(usize, DirKind)> {
+    for i in 0..buf.len() / 32 {
+        let e = &buf[i * 32..i * 32 + 32];
+        match dir_entry(e) {
+            Some(DirKind::End) => return None,
+            Some(DirKind::File(f)) if &f.name == n11 => return Some((i, DirKind::File(f))),
+            Some(DirKind::Dir(d)) if &d.name == n11 => return Some((i, DirKind::Dir(d))),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 把一项写进目录项表的第 `idx` 槽（越界回 false，不动表）。
+pub fn dir_put_entry(buf: &mut [u8], idx: usize, e: &[u8; 32]) -> bool {
+    let Some(end) = idx.checked_add(1).and_then(|n| n.checked_mul(32)) else {
+        return false;
+    };
+    if end > buf.len() {
+        return false;
+    }
+    buf[end - 32..end].copy_from_slice(e);
+    true
+}
+
+/// 把目录项表的第 `idx` 槽标成删除项（首字节 0xE5，其余字节原样——留给卸载工具
+/// 与 fsck 认旧名）；越界回 false，不动表。
+pub fn dir_mark_deleted(buf: &mut [u8], idx: usize) -> bool {
+    let Some(end) = idx.checked_add(1).and_then(|n| n.checked_mul(32)) else {
+        return false;
+    };
+    if end > buf.len() {
+        return false;
+    }
+    buf[end - 32] = 0xE5;
+    true
+}
+
+/// 一段目录项表里的项数上限。
+pub const fn dir_entries(buf_len: usize) -> usize {
+    buf_len / 32
+}
+
+/// 子目录的一簇是不是「空目录」：除了自身（`.`）与父目录（`..`）两项，没有任何活动
+/// 项。0x00 终结项之后不看；删除项、长名段、卷标不算活动项。回 false = 里面还有
+/// 文件或子目录（rmdir 该拒）。
+pub fn dir_cluster_is_empty(buf: &[u8]) -> bool {
+    for i in 0..buf.len() / 32 {
+        let e = &buf[i * 32..i * 32 + 32];
+        match e[0] {
+            0x00 => return true,
+            0xE5 => continue,
+            _ => {}
+        }
+        if e[11] == 0x0F || e[11] & 0x08 != 0 {
+            continue; // 长名段 / 卷标
+        }
+        if &e[..11] == b".          " || &e[..11] == b"..         " {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// 目录项（子目录）：attr = 0x10、size 恒 0、日期定值。`first_clus` 须在簇号域内
+/// （与 [`encode_file_entry`] 同拒面；空目录的 0 首簇不收——fsmgr 建目录必给簇）。
+pub fn encode_dir_entry(
+    name11: &[u8; 11],
+    first_clus: u32,
+    out: &mut [u8; 32],
+    bits: FatBits,
+) -> Option<()> {
+    let clus_max = match bits {
+        FatBits::Fat12 => 0xFF6,
+        FatBits::Fat16 => 0xFFF6,
+    };
+    if first_clus < 2 || first_clus > clus_max {
+        return None;
+    }
+    *out = [0u8; 32];
+    out[..11].copy_from_slice(name11);
+    out[11] = 0x10; // ATTR_DIRECTORY
+    out[24..26].copy_from_slice(&FAT_ENTRY_DATE.to_le_bytes());
+    out[26..28].copy_from_slice(&(first_clus as u16).to_le_bytes());
+    Some(())
+}
+
+/// 初始化新建子目录的首簇：整簇清零，头两项写 `.`（指本簇）与 `..`（指父目录的
+/// 首簇；父是根目录按规范写 0）。`buf` 至少 64 字节。自身簇号越域回 None；
+/// 父簇号须是 0 或本宽域内的簇（≥ 2 且 ≤ 标记值域下界）——越域/保留簇 1
+/// 同拒，不静默截成 16 位写盘（读侧 `dir_entry` 认不回 `..`）。
+pub fn init_dir_cluster(buf: &mut [u8], self_clus: u32, parent_clus: u32, bits: FatBits) -> Option<()> {
+    let clus_max = match bits {
+        FatBits::Fat12 => 0xFF6,
+        FatBits::Fat16 => 0xFFF6,
+    };
+    if buf.len() < 64
+        || self_clus < 2
+        || self_clus > clus_max
+        || parent_clus == 1
+        || parent_clus > clus_max
+    {
+        return None;
+    }
+    buf.fill(0);
+    let mut dot = [0u8; 32];
+    encode_dir_entry(b".          ", self_clus, &mut dot, bits)?;
+    buf[..32].copy_from_slice(&dot);
+    let mut dotdot = [0u8; 32];
+    // `..` 的首簇可以是 0（父是根）——encode_dir_entry 不收 0，手写这一项。
+    dotdot[..11].copy_from_slice(b"..         ");
+    dotdot[11] = 0x10;
+    dotdot[24..26].copy_from_slice(&FAT_ENTRY_DATE.to_le_bytes());
+    dotdot[26..28].copy_from_slice(&(parent_clus as u16).to_le_bytes());
+    buf[32..64].copy_from_slice(&dotdot);
+    Some(())
 }
 
 #[cfg(test)]
@@ -1254,10 +1596,10 @@ mod tests {
         assert_eq!(count_free_clusters(&[0u8; 4], 506, FatBits::Fat12), None);
         assert_eq!(count_free_clusters(&[0u8; 4], 4087, FatBits::Fat16), None);
         let mut bad = [0u8; 16];
-        fat12_set(&mut bad, 2, 1).unwrap(); // 保留值 1 落文件簇位 = 畸形
+        pack(&mut bad, 2, 1); // 保留值 1 落文件簇位 = 畸形（fat12_set 拒写 1，用独立写实现造）
         assert_eq!(count_free_clusters(&bad, 7, FatBits::Fat12), None);
         let mut bad16 = [0u8; 18];
-        fat16_set(&mut bad16, 2, 1).unwrap();
+        pack16(&mut bad16, 2, 1);
         assert_eq!(count_free_clusters(&bad16, 7, FatBits::Fat16), None);
     }
 
@@ -1357,5 +1699,443 @@ mod tests {
         assert_eq!(find_free_cluster(&fat, 2, 4087, FatBits::Fat16), Some(3));
         fat16_set(&mut fat, 3, 4).unwrap();
         assert_eq!(fat16_entry(&fat, 3), Some(FatEntry::Next(4)));
+    }
+
+    // ---- 子项表分页扫描（2026-11-29 分页刀）----
+
+    /// 测试用子目录项（attr 0x10、首簇 2、size 0——`dir_entry` 的目录形）。
+    fn dir_entry_raw(name11: &[u8; 11]) -> [u8; 32] {
+        let mut e = [0u8; 32];
+        e[..11].copy_from_slice(name11);
+        e[11] = 0x10;
+        e[26..28].copy_from_slice(&2u16.to_le_bytes());
+        e
+    }
+
+    /// 一段目录项拼成一个 512B 的「簇」（16 项位；不足补零 = 其后即 End）。
+    fn seg_of(entries: &[[u8; 32]]) -> Vec<u8> {
+        let mut s = vec![0u8; 512];
+        for (i, e) in entries.iter().enumerate() {
+            s[i * 32..i * 32 + 32].copy_from_slice(e);
+        }
+        s
+    }
+
+    /// 分页循环的测试侧驱动——与 fsmgr `Fat::readdir_page` 同形：段序列 =
+    /// 簇链，逐段 `dir_scan`，页满（`ty` 缓冲只备 `page_items` 项）即 more。
+    /// 返回（全目录的 (显示名, 是否目录) 序列，各页项数）。
+    fn list_paged(
+        segs: &[&[u8]],
+        shadow: Option<&[&[u8]]>,
+        page_items: usize,
+    ) -> (Vec<(Vec<u8>, bool)>, Vec<usize>) {
+        use berry_fsproto::{DirPage, DIR_PAGE_MAX, TYPE_DIR, TYPE_FILE};
+        let mut all = Vec::new();
+        let mut pages = Vec::new();
+        let mut start = 0usize;
+        loop {
+            let mut nb = [0u8; DIR_PAGE_MAX];
+            let mut tb = vec![0u8; page_items];
+            let mut page = DirPage::new(&mut nb, &mut tb);
+            let mut skip = start;
+            let mut full = false;
+            for seg in segs {
+                match dir_scan(seg, &mut skip, shadow, &mut |n, d| {
+                    page.push(n, if d { TYPE_DIR } else { TYPE_FILE })
+                }) {
+                    DirScan::Continue => {}
+                    DirScan::Full => {
+                        full = true; // 页满 = 还有后续项
+                        break;
+                    }
+                    DirScan::End => break, // 目录尽
+                }
+            }
+            let more = full;
+            pages.push(page.count());
+            let names = page.names();
+            let mut pos = 0usize;
+            for &ty in page.types() {
+                let end = names[pos..].iter().position(|&b| b == 0).map_or(names.len(), |o| pos + o);
+                all.push((names[pos..end].to_vec(), ty == TYPE_DIR));
+                pos = (end + 1).min(names.len());
+            }
+            if !more {
+                break;
+            }
+            assert!(page.count() > 0, "more=true 的页至少一项（否则客户端空转）");
+            start += page.count();
+            assert!(start < 10_000, "分页不收敛");
+        }
+        (all, pages)
+    }
+
+    /// 真盘对拍：mkfat fixture 的根目录区与子目录簇各扫一页——卷标跳过、
+    /// 文件/目录定型正确、撞 End 收尾；影子表滤掉同名项。
+    #[test]
+    fn dir_scan_fixture_root_and_subdir() {
+        let collect = |buf: &[u8], shadow: Option<&[&[u8]]>| -> (Vec<(Vec<u8>, bool)>, DirScan) {
+            let mut got = Vec::new();
+            let r = dir_scan(buf, &mut 0, shadow, &mut |n, d| {
+                got.push((n.to_vec(), d));
+                true
+            });
+            (got, r)
+        };
+        let pair = |names: &[(&[u8], bool)]| -> Vec<(Vec<u8>, bool)> { names.iter().map(|(n, d)| (n.to_vec(), *d)).collect() };
+        let (got, r) = collect(root(), None);
+        assert_eq!(got, pair(&[(b"HELLO.TXT", false), (b"PATTERN.BIN", false), (b"DATA", true)]));
+        assert_eq!(r, DirScan::End, "根第 4 项是终结项");
+        let (got, r) = collect(root(), Some(&[b"PATTERN.BIN"]));
+        assert_eq!(got, pair(&[(b"HELLO.TXT", false), (b"DATA", true)]), "影子项不列");
+        assert_eq!(r, DirScan::End);
+        // 子目录簇（fixture 专列 DATA@6）：NOTE.TXT + End。
+        let g = parse_bpb(&FX[..512]).unwrap();
+        let off = (g.data_sector as usize + (6 - 2) * g.spc as usize) * g.bps as usize;
+        let (got, r) = collect(&FX[off..off + 2048], None);
+        assert_eq!(got, pair(&[(b"NOTE.TXT", false)]));
+        assert_eq!(r, DirScan::End);
+        // 自第 1 个可见项起（已在目录尾之后）：空手而归 + End，skip 减到 0。
+        let mut skip = 1usize;
+        let mut got = 0usize;
+        let r = dir_scan(&FX[off..off + 2048], &mut skip, None, &mut |_, _| {
+            got += 1;
+            true
+        });
+        assert_eq!((r, got, skip), (DirScan::End, 0, 0));
+        // 自第 5 个可见项起（越过目录尾）：skip 还剩 2——调用方据此知道
+        // start 越界，回空页 + more=0。
+        let mut skip = 5usize;
+        let r = dir_scan(root(), &mut skip, None, &mut |_, _| panic!("越界不该出项"));
+        assert_eq!((r, skip), (DirScan::End, 2));
+    }
+
+    /// 跨簇分页：三簇 42 个可见项 + 噪声项（卷标/删除项/LFN/畸形项）。逐页
+    /// 续取恰好覆盖全目录：不重不漏、次序 = 盘面次序；项数帽 7 / 1 / 13（恰
+    /// 在簇界，第 2 页首项跨簇续）与载荷帽先到的 22/20 四种切法各验一遍。
+    #[test]
+    fn dir_scan_pages_across_clusters() {
+        let f = |base: &[u8], i: usize| -> [u8; 32] {
+            let mut n11 = [b' '; 11];
+            n11[..3].copy_from_slice(base);
+            n11[3] = b'0' + (i / 10) as u8;
+            n11[4] = b'0' + (i % 10) as u8;
+            n11[8..11].copy_from_slice(b"TXT");
+            let mut e = [0u8; 32];
+            encode_file_entry(&n11, 2, 0, &mut e, FatBits::Fat12).unwrap();
+            e
+        };
+        let mut s0 = seg_of(&[]); // 16 项位
+        // 簇 0：卷标 / 已删除项 / LFN 段（都不计项序）+ FIL00..FIL12；
+        // 簇 1：两个子目录 + FIL13..FIL25 + 一个畸形项（首簇 1 保留——不计）。
+        s0[0..11].copy_from_slice(b"BERRYOS    ");
+        s0[11] = 0x08; // 卷标
+        s0[32] = 0xE5; // 删除项
+        s0[64] = 0x41; // LFN 段（序号字节——首字节为 0 就是终结项了）
+        s0[64 + 11] = 0x0F;
+        for i in 0..13 {
+            s0[96 + i * 32..128 + i * 32].copy_from_slice(&f(b"FIL", i));
+        }
+        // 簇 1：两个子目录 + FIL13..FIL25 + 一个畸形项（首簇 1 保留——不计）。
+        let mut s1 = seg_of(&[dir_entry_raw(b"SUBA       "), dir_entry_raw(b"SUBB       ")]);
+        for i in 13..26 {
+            s1[64 + (i - 13) * 32..96 + (i - 13) * 32].copy_from_slice(&f(b"FIL", i));
+        }
+        let mut bad = f(b"BAD", 0);
+        bad[26..28].copy_from_slice(&1u16.to_le_bytes());
+        s1[480..512].copy_from_slice(&bad);
+        // 簇 2：FIL26..FIL39 + 终结项（其后零）。
+        let mut s2 = seg_of(&[]);
+        for i in 26..40 {
+            s2[(i - 26) * 32..(i - 25) * 32].copy_from_slice(&f(b"FIL", i));
+        }
+        let mut want = Vec::new();
+        for i in 0..13 {
+            want.push((format!("FIL{i:02}.TXT").into_bytes(), false));
+        }
+        for d in ["SUBA", "SUBB"] {
+            want.push((d.as_bytes().to_vec(), true));
+        }
+        for i in 13..40 {
+            want.push((format!("FIL{i:02}.TXT").into_bytes(), false));
+        }
+        let segs = [&s0[..], &s1[..], &s2[..]];
+        let (got, pages) = list_paged(&segs, None, 7);
+        assert_eq!(got, want, "跨三簇逐页续取不重不漏、次序如盘");
+        assert_eq!(pages, vec![7, 7, 7, 7, 7, 7]);
+        // 项数帽放到 80（大过目录）：载荷帽先到——FILnn.TXT 每项 11 字节
+        // （分隔 + 9 字符名 + 类型）、首项 10、子目录项 6：10 + 12×11 + 2×6
+        // + 7×11 = 231 ≤ 240 < 242 → 22 / 20 两页。
+        let (got, pages) = list_paged(&segs, None, 80);
+        assert_eq!(got, want);
+        assert_eq!(pages, vec![22, 20], "载荷帽（DIR_PAGE_MAX）先于项数帽到");
+        let (got, pages) = list_paged(&segs, None, 1);
+        assert_eq!(got, want);
+        assert_eq!(pages.len(), 42, "页帽 1：一项一页");
+        // 页帽恰在簇界（13 项在簇 0）：第 2 页首项跨簇续（SUBA）。
+        let (got, pages) = list_paged(&segs, None, 13);
+        assert_eq!(got, want);
+        assert_eq!(pages, vec![13, 13, 13, 3]);
+        // 只给簇 2（14 项 + 终结项）：一页收齐——撞 End 收尾、more=0。
+        let (got, pages) = list_paged(&[&s2[..]], None, 80);
+        assert_eq!(got, want[28..]);
+        assert_eq!(pages, vec![14]);
+        // 目录在簇 0 的第 7 项位（3 个噪声项 + FIL00..FIL02 之后）就终结
+        // （其后零）：只出 3 项，后两簇不用看。
+        let mut cut = s0.clone();
+        cut[6 * 32..].fill(0);
+        let (got, pages) = list_paged(&[&cut[..], &s1[..], &s2[..]], None, 80);
+        assert_eq!(got, want[..3]);
+        assert_eq!(pages, vec![3]);
+    }
+
+    /// 影子与跳过只数可见项：影子项不占项序；`skip` 落点精确。
+    #[test]
+    fn dir_scan_shadow_and_skip_count_visible_only() {
+        let mut s = seg_of(&[
+            dir_entry_raw(b"APPS       "),
+            dir_entry_raw(b"ETC        "),
+        ]);
+        for (i, n) in ["A", "B", "C", "D"].iter().enumerate() {
+            let mut n11 = [b' '; 11];
+            n11[0] = *n.as_bytes().first().unwrap();
+            n11[8..11].copy_from_slice(b"TXT");
+            let mut e = [0u8; 32];
+            encode_file_entry(&n11, 2, 0, &mut e, FatBits::Fat12).unwrap();
+            s[64 + i * 32..96 + i * 32].copy_from_slice(&e);
+        }
+        let all = [b"APPS"[..].to_vec(), b"ETC".to_vec(), b"A.TXT".to_vec(), b"B.TXT".to_vec(), b"C.TXT".to_vec(), b"D.TXT".to_vec()];
+        let shadow: [&[u8]; 2] = [b"APPS", b"B.TXT"];
+        // 逐个起点：第 k 个可见项起 = 可见序列去掉前 k 项。
+        let vis: Vec<Vec<u8>> = all.iter().filter(|n| !shadow.contains(&n.as_slice())).cloned().collect();
+        assert_eq!(vis.len(), 4);
+        for k in 0..=vis.len() {
+            let mut got = Vec::new();
+            let mut skip = k;
+            let r = dir_scan(&s, &mut skip, Some(&shadow), &mut |n, _| {
+                got.push(n.to_vec());
+                true
+            });
+            assert_eq!(got, vis[k..], "start={k}");
+            // 段尾补零 = 终结项：扫到头就是 End。
+            assert_eq!((r, skip), (DirScan::End, 0), "start={k}");
+        }
+        let mut skip = vis.len() + 3;
+        let r = dir_scan(&s, &mut skip, Some(&shadow), &mut |_, _| panic!("越界不该出项"));
+        assert_eq!((r, skip), (DirScan::End, 3));
+        // 影子表整页驱动：影子项永不出现。
+        let (got, _) = list_paged(&[&s[..]], Some(&shadow), 3);
+        assert_eq!(got.into_iter().map(|(n, _)| n).collect::<Vec<_>>(), vis);
+    }
+
+    /// 页满那一项不被吞：被拒后 `skip` 已是 0（那一项留给下一页）；尾巴
+    /// 不是整项的字节不看。
+    #[test]
+    fn dir_scan_full_leaves_refused_item_and_ignores_partial_tail() {
+        let s = seg_of(&[dir_entry_raw(b"ONE        "), dir_entry_raw(b"TWO        "), dir_entry_raw(b"THREE      ")]);
+        let mut got = 0usize;
+        let mut skip = 0usize;
+        let r = dir_scan(&s, &mut skip, None, &mut |_, _| {
+            got += 1;
+            got < 2 // 收两项后拒第三项
+        });
+        assert_eq!((r, got, skip), (DirScan::Full, 2, 0), "被拒项不计入已列");
+        // 第一项就被拒（空页）：Full + 一项未列——装配面保证空页只可能是
+        // 缓冲为零（真页放得下任何一项），客户端另有「空页报 more = 断链」兜底。
+        let r = dir_scan(&s, &mut 0, None, &mut |_, _| false);
+        assert_eq!(r, DirScan::Full);
+        // 70 字节 = 2 整项 + 6 字节残尾：只看 2 项，Continue（不把残尾当 End）。
+        let mut got = 0usize;
+        let r = dir_scan(&s[..70], &mut 0, None, &mut |_, _| {
+            got += 1;
+            true
+        });
+        assert_eq!((r, got), (DirScan::Continue, 2));
+        // 空段：Continue、不出项、skip 原样。
+        let mut skip = 4usize;
+        let r = dir_scan(&[], &mut skip, None, &mut |_, _| panic!("空段不该出项"));
+        assert_eq!((r, skip), (DirScan::Continue, 4));
+    }
+
+    #[test]
+    fn fat_unified_dispatch_and_table_coverage() {
+        let g12 = parse_bpb(&FX[..512]).unwrap();
+        let g16 = parse_bpb(&FX16[..512]).unwrap();
+        assert!(fat_table_covers_clusters(&g12));
+        assert!(fat_table_covers_clusters(&g16));
+        // 畸形 BPB：FAT16 域簇数配 1 扇区 FAT（只够 256 项 << 4089）必须拒。
+        let mut bad16 = g16;
+        bad16.fat_sz = 1;
+        assert!(!fat_table_covers_clusters(&bad16));
+        // FAT12/FAT16 统一分派读写一致。
+        let mut f12 = fat0().to_vec();
+        let mut f16 = fat0_16().to_vec();
+        assert_eq!(fat_eoc(FatBits::Fat12), FAT12_EOC);
+        assert_eq!(fat_eoc(FatBits::Fat16), FAT16_EOC);
+        fat_set(&mut f12, 20, 21, FatBits::Fat12).unwrap();
+        fat_set(&mut f12, 21, fat_eoc(FatBits::Fat12), FatBits::Fat12).unwrap();
+        assert_eq!(fat_entry(&f12, 20, FatBits::Fat12), Some(FatEntry::Next(21)));
+        assert_eq!(fat_entry(&f12, 21, FatBits::Fat12), Some(FatEntry::Eoc));
+        fat_set(&mut f16, 4080, 4081, FatBits::Fat16).unwrap();
+        fat_set(&mut f16, 4081, fat_eoc(FatBits::Fat16), FatBits::Fat16).unwrap();
+        assert_eq!(fat_entry(&f16, 4080, FatBits::Fat16), Some(FatEntry::Next(4081)));
+        assert_eq!(fat_entry(&f16, 4081, FatBits::Fat16), Some(FatEntry::Eoc));
+    }
+
+    /// 测试用一段目录项表：`n` 项位，全 0x00。
+    fn blank_dir(n: usize) -> Vec<u8> {
+        vec![0u8; n * 32]
+    }
+
+    fn file_entry(name11: &[u8; 11], first: u32, size: u32) -> [u8; 32] {
+        let mut e = [0u8; 32];
+        encode_file_entry(name11, first, size, &mut e, FatBits::Fat16).unwrap();
+        e
+    }
+
+    #[test]
+    fn fat_path_key_parses_only_uppercase_83_segments() {
+        let mut segs = [[0u8; 11]; FAT_PATH_SEGS_MAX];
+        assert_eq!(parse_fat_path(b"HELLO.TXT", &mut segs), Some(1));
+        assert_eq!(&segs[0], b"HELLO   TXT");
+        assert_eq!(parse_fat_path(b"WORK\0SUB\0A.LOG", &mut segs), Some(3));
+        assert_eq!((&segs[0], &segs[1], &segs[2]), (b"WORK       ", b"SUB        ", b"A       LOG"));
+        // 小写 / 混合 / 空段 / 超段 / 空路径：None（这些路径留在 RAM 覆盖层）。
+        assert_eq!(parse_fat_path(b"", &mut segs), None);
+        assert_eq!(parse_fat_path(b"WORK\0note.txt", &mut segs), None);
+        assert_eq!(parse_fat_path(b"u1d\0OUT.TXT", &mut segs), None);
+        assert_eq!(parse_fat_path(b"A\0\0B", &mut segs), None);
+        assert_eq!(parse_fat_path(b"A\0B\0C\0D\0E\0F\0G\0H\0I", &mut segs), None);
+        assert_eq!(parse_fat_path(b"A\0B\0C\0D\0E\0F\0G\0H", &mut segs), Some(8), "恰 8 段收");
+        // 段数帽与协议深度帽同值（dev-dependency 对拍）。
+        assert_eq!(FAT_PATH_SEGS_MAX, berry_fsproto::PATH_DEPTH_MAX);
+        assert_eq!(FAT_PATH_SEGS_MAX * 11, berry_fsproto::write_txn::TXN_KEY_MAX);
+    }
+
+    #[test]
+    fn dir_free_slot_prefers_earliest_of_deleted_or_end() {
+        // 空表：第 0 项是终结项 → Fresh(0)。
+        assert_eq!(dir_free_slot(&blank_dir(16)), DirSlot::Fresh(0));
+        // 一项在用：第 1 项 → Fresh(1)。
+        let mut d = blank_dir(16);
+        assert!(dir_put_entry(&mut d, 0, &file_entry(b"A          ", 2, 5)));
+        assert_eq!(dir_free_slot(&d), DirSlot::Fresh(1));
+        // 删除项在终结项之前：先用删除项（终结标记不动）。
+        assert!(dir_mark_deleted(&mut d, 0));
+        assert_eq!(dir_free_slot(&d), DirSlot::Reuse(0));
+        // 删除项排在已用项之后、终结项之前，仍是最早的空槽。
+        let mut d = blank_dir(16);
+        assert!(dir_put_entry(&mut d, 0, &file_entry(b"A          ", 2, 5)));
+        assert!(dir_put_entry(&mut d, 1, &file_entry(b"B          ", 3, 6)));
+        assert!(dir_put_entry(&mut d, 2, &file_entry(b"C          ", 4, 7)));
+        assert!(dir_mark_deleted(&mut d, 1));
+        assert_eq!(dir_free_slot(&d), DirSlot::Reuse(1));
+        // 满表（没有删除项也没有终结项）→ Full。
+        let mut d = blank_dir(4);
+        for (i, nm) in [b"A          ", b"B          ", b"C          ", b"D          "].iter().enumerate() {
+            assert!(dir_put_entry(&mut d, i, &file_entry(nm, 2, 1)));
+        }
+        assert_eq!(dir_free_slot(&d), DirSlot::Full);
+        // 尾巴不足一项的字节不看。
+        assert_eq!(dir_free_slot(&[0xE5; 40]), DirSlot::Reuse(0));
+        assert_eq!(dir_free_slot(&[0u8; 31]), DirSlot::Full);
+    }
+
+    #[test]
+    fn dir_find_put_and_mark_deleted() {
+        let mut d = blank_dir(16);
+        assert!(dir_put_entry(&mut d, 0, &file_entry(b"HELLO   TXT", 2, 28)));
+        let mut dir_e = [0u8; 32];
+        encode_dir_entry(b"DATA       ", 9, &mut dir_e, FatBits::Fat16).unwrap();
+        assert!(dir_put_entry(&mut d, 1, &dir_e));
+        match dir_find(&d, b"HELLO   TXT") {
+            Some((0, DirKind::File(f))) => assert_eq!((f.first_clus, f.size), (2, 28)),
+            other => panic!("未命中文件项：{other:?}"),
+        }
+        assert!(matches!(dir_find(&d, b"DATA       "), Some((1, DirKind::Dir(_)))));
+        assert_eq!(dir_find(&d, b"NOPE       "), None, "终结项处即停");
+        assert_eq!(dir_find(&d, b"hello   txt"), None, "大小写敏感：小写名不在 FAT 名空间");
+        // 标删除后找不到，槽可复用；再写新项认回。
+        assert!(dir_mark_deleted(&mut d, 0));
+        assert_eq!(dir_find(&d, b"HELLO   TXT"), None);
+        assert_eq!(dir_free_slot(&d), DirSlot::Reuse(0));
+        assert!(dir_put_entry(&mut d, 0, &file_entry(b"NEW        ", 5, 1)));
+        assert!(matches!(dir_find(&d, b"NEW        "), Some((0, DirKind::File(_)))));
+        // 越界：不动表、回 false / None。
+        let before = d.clone();
+        assert!(!dir_put_entry(&mut d, 16, &dir_e));
+        assert!(!dir_mark_deleted(&mut d, 16));
+        assert_eq!(d, before);
+        assert_eq!(dir_entries(d.len()), 16);
+    }
+
+    #[test]
+    fn dir_cluster_empty_and_init() {
+        // 空簇（全 0x00）= 空；只有删除项 = 空；只有 . 与 .. = 空。
+        assert!(dir_cluster_is_empty(&blank_dir(64)));
+        let mut d = blank_dir(64);
+        d[0] = 0xE5;
+        assert!(dir_cluster_is_empty(&d));
+        init_dir_cluster(&mut d, 4090, 0, FatBits::Fat16).unwrap();
+        assert!(dir_cluster_is_empty(&d));
+        assert_eq!(&d[0..11], b".          ");
+        assert_eq!(&d[32..43], b"..         ");
+        assert_eq!(&d[26..28], &4090u16.to_le_bytes());
+        assert_eq!(&d[58..60], &0u16.to_le_bytes(), "父是根目录写 0");
+        assert_eq!(dir_find(&d, b".          "), Some((0, DirKind::Dir(DirFile { name: *b".          ", first_clus: 4090, size: 0 }))));
+        assert_eq!(dir_find(&d, b"..         "), Some((1, DirKind::Dir(DirFile { name: *b"..         ", first_clus: 0, size: 0 }))));
+        assert_eq!(dir_find(&d, b"WORK       "), None, "第三项起是终结项");
+        assert_eq!(dir_free_slot(&d), DirSlot::Fresh(2), "建完目录后第一个空槽是第三项");
+        // 放进一个活动文件后非空；标删除后恢复为空。
+        assert!(dir_put_entry(&mut d, 2, &file_entry(b"NOTE    TXT", 4091, 12)));
+        assert!(!dir_cluster_is_empty(&d));
+        d[64] = 0xE5;
+        assert!(dir_cluster_is_empty(&d));
+        // 父目录簇号落进 ..；缓冲太短拒；自身簇号越域拒。
+        let mut e = blank_dir(64);
+        init_dir_cluster(&mut e, 2, 77, FatBits::Fat12).unwrap();
+        assert_eq!(&e[58..60], &77u16.to_le_bytes());
+        assert!(init_dir_cluster(&mut [0u8; 32], 2, 0, FatBits::Fat12).is_none());
+        assert!(init_dir_cluster(&mut blank_dir(64), 1, 0, FatBits::Fat12).is_none());
+        assert!(encode_dir_entry(b"WORK       ", 0, &mut [0u8; 32], FatBits::Fat12).is_none());
+    }
+
+    #[test]
+    fn dir_scan_skips_dot_entries() {
+        // 子目录写入刀：`.` / `..` 不列（此前 FAT16 样件的 DATA 目录会把它们当两个目录列出）。
+        let mut s = blank_dir(16);
+        init_dir_cluster(&mut s, 6, 0, FatBits::Fat16).unwrap();
+        assert!(dir_put_entry(&mut s, 2, &file_entry(b"NOTE    TXT", 7, 26)));
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        assert_eq!(dir_scan(&s, &mut 0, None, &mut |n, _| { names.push(n.to_vec()); true }), DirScan::End);
+        assert_eq!(names, vec![b"NOTE.TXT".to_vec()]);
+        // FAT16 共识样件里的 DATA 目录（mkfat 产 `.`/`..` 首两项）：同样只列 NOTE.TXT。
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        let g = parse_bpb(&FX16[..512]).unwrap();
+        let dir16_off = (g.data_sector as usize + 4 * g.spc as usize) * g.bps as usize; // 簇 6 = DATA
+        let dir16 = &FX16[dir16_off..dir16_off + g.spc as usize * g.bps as usize];
+        assert_eq!(dir_scan(dir16, &mut 0, None, &mut |n, _| { names.push(n.to_vec()); true }), DirScan::End);
+        assert_eq!(names, vec![b"NOTE.TXT".to_vec()]);
+    }
+
+    #[test]
+    fn mbr_fat_lba_cases() {
+        let mut mbr = [0u8; 512];
+        assert_eq!(mbr_fat_lba(&mbr), None); // 无 0x55AA
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+        assert_eq!(mbr_fat_lba(&mbr), None); // 全空槽
+        // 槽 0 放非 FAT（0xDA），槽 1 放 FAT16 LBA（0x0E）@ LBA 2048
+        mbr[446 + 4] = 0xDA;
+        mbr[446 + 8..446 + 12].copy_from_slice(&16u32.to_le_bytes());
+        mbr[446 + 12..446 + 16].copy_from_slice(&100u32.to_le_bytes());
+        let o1 = 446 + 16;
+        mbr[o1 + 4] = 0x0E;
+        mbr[o1 + 8..o1 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        mbr[o1 + 12..o1 + 16].copy_from_slice(&32768u32.to_le_bytes());
+        assert_eq!(mbr_fat_lba(&mbr), Some(2048));
+        // 零扇区数的表项忽略。
+        mbr[o1 + 12..o1 + 16].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(mbr_fat_lba(&mbr), None);
     }
 }

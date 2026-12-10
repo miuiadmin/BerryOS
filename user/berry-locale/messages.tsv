@@ -1,0 +1,44 @@
+# berry-locale 的界面文案——两种语言各一列，制表符分隔。由 tools/genlocale.py 读它烘进
+# user/berry-locale/src/tables.rs（汉字写成字节转义），漂移守卫 `python3 tools/genlocale.py --check`。
+#
+# 列：键（ASCII）、简体中文、英文。键按字节序升序，一个键一行；文字里没有转义。
+#
+# 为什么走生成器而不直接写在 Rust 源里：源码字串字面量里新出现的汉字会让开机日志字形门的
+# 重产对拍红（那道门把 kernel/、user/、drivers/ 下 .rs 的字面量扫成开机日志的字形子集）；
+# 界面文案走矢量字库，不需要进那张表——所以汉字只在生成器里以 \xNN 的形式进 .rs。
+#
+# 范围：设置应用的行标签与取值、状态栏的上下午、语言的自称、桌面与应用切换器里的应用名。
+# 别的应用的文案归 i18n 总体设计（.blp 本地化包），不在这里。
+app.browser	浏览器	Browser
+app.camera	相机	Camera
+app.contacts	联系人	Contacts
+app.files	文件	Files
+app.mms	信息	Messages
+app.photos	照片	Photos
+app.settings	设置	Settings
+app.terminal	终端	Terminal
+lang.self.en	English	English
+lang.self.zh	简体中文	简体中文
+meridiem.am	上午	AM
+meridiem.pm	下午	PM
+settings.auto_sync	自动同步	Auto-sync
+settings.bluetooth	蓝牙	Bluetooth
+settings.brightness	亮度	Brightness
+settings.corner_radius	圆角	Corner radius
+settings.dark_theme	深色模式	Dark theme
+settings.display	显示	Display
+settings.display_scale	显示大小	Display size
+settings.font_scale	字体大小	Font size
+settings.lang_time	语言与时间	Language & time
+settings.language	语言	Language
+settings.recents	多任务卡片	Recent apps
+settings.recents.floating	悬浮卡片	Floating
+settings.recents.stacked	卡片堆叠	Stacked
+settings.region	地区	Region
+settings.time_format	时间格式	Time format
+settings.time_format.12	12 小时制	12-hour
+settings.time_format.24	24 小时制	24-hour
+settings.time_format.auto	自动	Auto
+settings.time_zone	时区	Time zone
+settings.title	设置	Settings
+settings.wifi	Wi-Fi	Wi-Fi

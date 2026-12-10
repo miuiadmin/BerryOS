@@ -34,8 +34,6 @@
 #![no_std]
 #![allow(clippy::missing_safety_doc)] // FFI 边界：指针语义在 ABI 文档成文
 
-use core::arch::asm;
-
 // —— 基础类型（§8.4；宽度属 G2 冻结面：handle u32 / rights u64 / status i32 / time u64）——
 
 pub type Handle = u32;
@@ -93,8 +91,106 @@ pub const fn is_ok(s: Status) -> bool {
     s == 0
 }
 
-/// SVC 封装：`x0` = 号（入）/返回值（出），`x1..x6` = 参。
-/// `nostack`：SVC 不动用户 SP（内核侧自切栈，eret 原样恢复）。
+// —— channel send 四态判别（2026-11-24 通道 DEAD 错误面清偿）——
+//
+// 通道令牌永生刀（391ba2c6）起，端点外部引用归零即 DEAD，向 DEAD 端点
+// send 得 -EBADSTATE——旧政策下这一步「成功」（消息滞留死队列）。全仓
+// 发送点自此都要分四态处置，分类只许出自本处：各服务应答 helper、
+// berry-exec feeder、libc 不再各自比对错误码字面（「非 BUSY 即 trap」的
+// 写法正是对端先死即服务自陷的病根）。
+
+/// `berry_channel_send` 返回码的四态（[`classify_send`] 是唯一构造点）。
+///
+/// 判读序与内核 `sys_channel_send` 一致：对端 DEAD **先于**满检，再才是
+/// 随行与载荷面——所以落入 [`SendOutcome::PeerGone`] 时消息必未入队、
+/// 随行句柄必未被 take。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// 0：消息已入队，随行句柄已迁出调用方表。
+    Queued,
+    /// -EBUSY：对端队列满——等 WRITABLE 后重试（阻塞重发；自旋是雷 2）。
+    Busy,
+    /// -EBADSTATE：对端端点 DEAD（外部引用已归零，无人能再收）——停发。
+    /// **被拒消息的随行句柄仍留在发送者自己的表里**：带随行的调用方须
+    /// 逐个 close 再返回，否则泄漏表槽。
+    PeerGone,
+    /// 其余错码（-EBADF/-EACCES/-EINVAL/-EFAULT 等）：契约破缺或链断，
+    /// 原码随行——调用方按各自纪律自陷或降级。
+    Fatal(Status),
+}
+
+/// send 返回码四态分类（全仓 send 结果分类的唯一判定源）。
+#[inline]
+pub const fn classify_send(s: Status) -> SendOutcome {
+    match s {
+        0 => SendOutcome::Queued,
+        BERRY_ERR_BUSY => SendOutcome::Busy,
+        BERRY_ERR_BAD_STATE => SendOutcome::PeerGone,
+        other => SendOutcome::Fatal(other),
+    }
+}
+
+// EL0 唯一受信任的 `svc #0` 跳板桩（8 字节：`svc #0; ret`）。
+//
+// 将用户态所有 `berry-sys` 系统调用收敛到单处 `.text.berry_svc` 节，配合
+// `berry_lock_svc_trampoline()`（`0x44 op=4`）在内核侧锁定 `ELR_EL1` 合法范围，
+// 阻断应用内嵌汇编/第三方 libc 片段直接触发裸 `svc #0`。
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+core::arch::global_asm!(
+    ".section .text.berry_svc,\"ax\",@progbits",
+    ".balign 4",
+    ".global berry_svc_trampoline_start",
+    ".global __berry_svc_trampoline",
+    ".global berry_svc_trampoline_end",
+    "berry_svc_trampoline_start:",
+    "__berry_svc_trampoline:",
+    "    svc #0",
+    "    ret",
+    "berry_svc_trampoline_end:",
+);
+
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+extern "C" {
+    fn __berry_svc_trampoline(
+        n: usize,
+        a1: usize,
+        a2: usize,
+        a3: usize,
+        a4: usize,
+        a5: usize,
+        a6: usize,
+    ) -> Status;
+    static berry_svc_trampoline_start: u8;
+    static berry_svc_trampoline_end: u8;
+}
+
+/// 返回用户态受信任 `svc #0` 跳板区间 `[start, end)`（非目标平台返回 `(0, 0)`）。
+#[inline]
+pub fn svc_trampoline_range() -> (usize, usize) {
+    #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+    {
+        (
+            core::ptr::addr_of!(berry_svc_trampoline_start) as usize,
+            core::ptr::addr_of!(berry_svc_trampoline_end) as usize,
+        )
+    }
+    #[cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))]
+    {
+        (0, 0)
+    }
+}
+
+/// 不可逆锁定当前进程的 EL0 `svc #0` 合法入口至 [`svc_trampoline_range()`]。
+#[inline]
+pub fn berry_lock_svc_trampoline() -> Status {
+    let (start, end) = svc_trampoline_range();
+    if start == 0 || end <= start {
+        return BERRY_ERR_NOT_SUPPORTED;
+    }
+    berry_process_pledge(0, PLEDGE_SVC_TRAMPOLINE, start as u64, end as u64)
+}
+
+/// SVC 封装：`x0` = 号（入）/返回值（出），`x1..x6` = 参（AAPCS64 直接透传至单一跳板）。
 #[inline]
 unsafe fn sys(
     n: usize,
@@ -105,19 +201,15 @@ unsafe fn sys(
     a5: usize,
     a6: usize,
 ) -> Status {
-    let ret: usize;
-    // SAFETY: 调用方（下方 wrapper）保证参数 marshalling 与 ABI §8.3 一致；
-    // svc 是 EL0 进入内核的唯一合法入口，无内存副作用发生在用户侧。
+    #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
     unsafe {
-        asm!(
-            "svc #0",
-            inlateout("x0") n => ret,
-            in("x1") a1, in("x2") a2, in("x3") a3,
-            in("x4") a4, in("x5") a5, in("x6") a6,
-            options(nostack)
-        );
+        __berry_svc_trampoline(n, a1, a2, a3, a4, a5, a6)
     }
-    ret as Status
+    #[cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))]
+    {
+        let _ = (n, a1, a2, a3, a4, a5, a6);
+        BERRY_ERR_NOT_SUPPORTED
+    }
 }
 
 // —— handle / 通用对象（§8.3「handle / 通用对象」段）——
@@ -257,7 +349,9 @@ pub extern "C" fn berry_vmo_cache_op(vmo: Handle, op: u32, offset: u64, len: u64
     }
 }
 
-/// v1 rights 须恰 READ|WRITE（UserRo 留 v2）；options 折叠（见段首注）。
+/// rights 两档：`RIGHT_READ | RIGHT_WRITE` 是可写映射，`RIGHT_READ` 是只读映射
+/// （共享的只读资产用——系统字库）；其余取值内核拒（缺 READ -ENOTSUP、外位
+/// -EINVAL）。options 折叠（见段首注，须 0）。
 #[no_mangle]
 pub extern "C" fn berry_vmar_map(
     vmar: Handle,
@@ -321,7 +415,11 @@ pub extern "C" fn berry_vmar_allocate(
 ///（`VMO_OPT_DEMAND` 创建附加权——普通 dup 面不能冒充 pager）；`src` = 0
 /// → 零页供给，否则须 Vmo+READ + `src_off` 页对齐界内 + 源页已提交
 ///（供给链零缺页）。出口恒唤 faulter：供给失败 = 其重试再 fault 再武装，
-/// pager 重调本号自愈；不再调 = faulter 永久阻塞（fail loud-on-hang）。
+/// pager 重调本号自愈；不再调 = faulter 睡到 30 秒看门狗截止期后重验，仍缺页被 fault 杀。
+/// 睡下等有一个前提：请求池全空。池里有**别人的**武装请求而还没有属于 `vmo`
+/// 的，不睡、立刻返回 `-EINVAL` 让位（属主过滤取只取属本 VMO 的请求）——单窗
+/// 供给者要小睡后重收（svcmgr 的 dpg 族经 `svcmgr::dpgyield`，boot pager 的
+/// 恒扫环自带），把它当致命错放弃的话自己的子进程会被看门狗杀。
 #[no_mangle]
 pub extern "C" fn berry_pager_supply_pages(vmo: Handle, src: Handle, src_off: u64) -> Status {
     unsafe { sys(nr::PAGER_SUPPLY_PAGES, vmo as usize, src as usize, src_off as usize, 0, 0, 0) }
@@ -390,7 +488,8 @@ pub extern "C" fn berry_process_create(
 }
 
 /// bootstrap 非 0 时从调用者表 take 迁入子表（原值立即 -EBADF），子入口
-/// `x0` = 子表内新 handle 值。
+/// `x0` = 子表内新 handle 值。源句柄须持 `RIGHT_TRANSFER`：死值 -9、缺位
+/// -13，拒时调用者表不变。
 ///
 /// `tls_desc`（appspawn TLS 寄存器协议刀 2026-11-22）：指向四 u64 TLS
 /// 描述符（vaddr/filesz/memsz/align——装载侧从 ELF 首 PT_TLS 解析）或
@@ -434,6 +533,40 @@ pub extern "C" fn berry_process_exit(code: i32) -> ! {
 #[no_mangle]
 pub extern "C" fn berry_process_get_exit_code(process: Handle, code: *mut i32) -> Status {
     unsafe { sys(nr::PROCESS_GET_EXIT_CODE, process as usize, code as usize, 0, 0, 0, 0) }
+}
+
+/// 0x64（CP-14 stats 查询面 v1）：按进程聚合的运行账快照——56B
+/// [`ProcessStatsV1`]。门控 Process `RIGHT_MANAGE`；聚合面 = 三并集在役任务
+/// 按 `proc_tag == &Process.ht` 过滤，Σ 四原子字段；内存域 v1 恒 0。
+#[no_mangle]
+pub extern "C" fn berry_process_stats(process: Handle, stats: *mut ProcessStatsV1) -> Status {
+    unsafe { sys(nr::PROCESS_STATS, process as usize, stats as usize, 0, 0, 0, 0) }
+}
+
+/// 0x65（CP-10 PM governor 写面首刀）：PM 服务把聚合后的最终频率帽写进
+/// 内核 DVFS 聚合器的 `CAP_SRC_PM` 槽。门控 Process `RIGHT_MANAGE`；
+/// `tier` = 0..=3（Little/Mid/Big/Prime）；`cap_khz` = 0 解除本来源限频、
+/// >0 上限（内核聚合面取非零最小值）。
+#[no_mangle]
+pub extern "C" fn berry_power_cap_commit(
+    process: Handle,
+    tier: u8,
+    cap_khz: u32,
+) -> Status {
+    unsafe { sys(nr::POWER_CAP_COMMIT, process as usize, tier as usize, cap_khz as usize, 0, 0, 0) }
+}
+
+/// 0x66（CP-10 PM governor 剩余件：uclamp 内核写通道）：PM 服务把全局
+/// UClamp 下限写进内核调度器。门控 Process `RIGHT_MANAGE`；
+/// `uclamp_min` = 0 解除本来源提频、1..=1024 全局下限（所有任务的
+/// effective_uclamp_min 与它取 max，再受各自 uclamp_max 钳位——不破
+/// 后台/维护档的上限钳位）。
+#[no_mangle]
+pub extern "C" fn berry_power_uclamp_commit(
+    process: Handle,
+    uclamp_min: u32,
+) -> Status {
+    unsafe { sys(nr::POWER_UCLAMP_COMMIT, process as usize, uclamp_min as usize, 0, 0, 0, 0) }
 }
 
 /// 0x42（cbox 刀 1，`plans/cbox/design.md`）：黑匣子崩溃记录排液——全量快照
@@ -508,6 +641,30 @@ pub extern "C" fn berry_thread_sleep(deadline: Time) -> Status {
     unsafe { sys(nr::THREAD_SLEEP, deadline as usize, 0, 0, 0, 0, 0) }
 }
 
+/// 0x63 timer_set（Wave 2CJ——CP-11 剩余项「zx_timer_set 形三元组 syscall
+/// ABI」的 v1 单形）。
+///
+/// - `deadline`：绝对 MONOTONIC 纳秒（已过点立即返 0——poll 语义）
+/// - `slack_ns`：本任务**下一次睡眠**的显式 timer slack 帽（LATE-only；
+///   0 = exact 逃生舱；上限 999,999,999 ns）
+/// - `slack_policy`：v1 单形 LATE-only（恒 0；非 0 → -ENOTSUP）
+///
+/// 零 handle（当前线程自面）。
+#[no_mangle]
+pub extern "C" fn berry_timer_set(deadline: Time, slack_ns: u64, slack_policy: u8) -> Status {
+    unsafe {
+        sys(
+            nr::TIMER_SET,
+            deadline as usize,
+            slack_ns as usize,
+            slack_policy as usize,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
 /// 调度 1.1（0x3C）：声明/更新调度属性。目标可为 Thread（覆盖）或 Process
 ///（该进程线程默认）；需 `RIGHT_SET_POLICY`。S1 存储面，S2/S5 消费。
 #[no_mangle]
@@ -516,7 +673,12 @@ pub extern "C" fn berry_sched_setattr(target: Handle, attr: *const SchedAttr) ->
 }
 
 /// 调度 1.1（0x3D）：查询 effective 调度属性。目标可为 Thread/Process；
-/// 需 `RIGHT_INSPECT`。`attr.size` 入参 = 调用方缓冲长度。
+/// 需 `RIGHT_INSPECT`。`attr.size` 入参 = 调用方缓冲长度。目标已退出
+///（进程已退；或线程已退，或线程的属主进程已退）→ -EBADSTATE，是合法
+/// 返码不是链断；线程自退只会发生在 start 之后，但属主进程可以在本线程
+/// start 之前被 terminate，此时同样得 -EBADSTATE。自查（目标 = 调用线程
+/// 自身）且为 deadline 任务时，`deadline_ns` 与 `budget_ns` 覆写为绝对
+/// MONOTONIC 截止时刻与剩余预算。
 #[no_mangle]
 pub extern "C" fn berry_sched_getattr(target: Handle, attr: *mut SchedAttr) -> Status {
     unsafe { sys(nr::SCHED_GETATTR, target as usize, attr as usize, 0, 0, 0, 0) }
@@ -562,12 +724,13 @@ const TELEMETRY_OPEN_NR: usize = 0x84;
 /// procstat_hdr_read/procstat_row_read）随同转发——消费方解析走同一具
 ///（U1 解析契约）。
 pub use berry_telface::{
-    MemstatRec, ProcStatHdrV1, ProcStatRecV1, RingSegV1, RingsHdrV1, RING_FAMILY_SWITCH,
-    RING_FAMILY_WAKE, REASON_SIGNALED, REASON_TIMEOUT, SwitchRec, TELEMETRY_OP_KLOG,
-    TELEMETRY_OP_MEMSTAT, TELEMETRY_OP_PROCSTAT, TELEMETRY_OP_RINGS, TELEMETRY_OP_WSRC,
-    TELEMETRY_RINGS_MAX, TELEMETRY_WSRC_MAX, TELEMETRY_PROCSTAT_MAX, WakeRec, WakeSrcRecV1,
-    WsrcHdrV1, procstat_hdr_read, procstat_row_read, ring_seg_read, rings_hdr_read,
-    wsrc_hdr_read, wsrc_row_read,
+    MemstatRec, ProcStatHdrV1, ProcStatRecV1, ProcessStatsV1, RingSegV1, RingsHdrV1,
+    RING_FAMILY_SWITCH, RING_FAMILY_WAKE, REASON_SIGNALED, REASON_TIMEOUT, SwitchRec,
+    TELEMETRY_OP_KLOG, TELEMETRY_OP_MEMSTAT, TELEMETRY_OP_PROCSTAT, TELEMETRY_OP_RINGS,
+    TELEMETRY_OP_RINGS_V2, TELEMETRY_OP_WSRC, TELEMETRY_RINGS_MAX, TELEMETRY_RINGS_V2_MAX,
+    TELEMETRY_WSRC_MAX, TELEMETRY_PROCSTAT_MAX, WakeRec, WakeSrcRecV1, WsrcHdrV1,
+    process_stats_read, process_stats_write, procstat_hdr_read, procstat_row_read,
+    ring_seg_read, rings_hdr_read, wsrc_hdr_read, wsrc_row_read,
 };
 
 /// `berry_telemetry_klog_snapshot(buf, len)`（0x84 op=0，阶段五第 17 步
@@ -615,6 +778,21 @@ pub extern "C" fn berry_telemetry_memstat_snapshot(out: *mut MemstatRec) -> Stat
 #[no_mangle]
 pub extern "C" fn berry_telemetry_rings_snapshot(buf: *mut u8, len: usize) -> Status {
     unsafe { sys(TELEMETRY_OPEN_NR, TELEMETRY_OP_RINGS as usize, buf as usize, len, 0, 0, 0) }
+}
+
+/// `berry_telemetry_rings_snapshot_v2(buf, len)`（0x84 op=7，Wave 2BP——
+/// 16 核全域双族环快照）：布局与 op=2 同形（32B 头 + 每环 24B 段 + 变长
+/// 载荷），差异只在段数（32 段：2 族 × 16 CPU）与头（`version=2`、
+/// `ring_cpus=16`）。**返回实写字节数（≥ 32 头自证）**或负 errno 透传；
+/// len < 32 → -EINVAL（内核执法），无上帽（变长填充返回值自证）。
+///
+/// V1 op=2 ABI 冻结不动（旧消费方恒收 2 环 v1 前缀）；全域 16 核读口
+/// 走本 op。头/段解析契约 = [`berry_telface`] 编解码纯函数
+///（[`rings_hdr_read`]/[`ring_seg_read`]——host 钉板即单源）。零 handle
+/// 零权利位（系统级遥测读面——klog/rings 同族口径）。
+#[no_mangle]
+pub extern "C" fn berry_telemetry_rings_snapshot_v2(buf: *mut u8, len: usize) -> Status {
+    unsafe { sys(TELEMETRY_OPEN_NR, TELEMETRY_OP_RINGS_V2 as usize, buf as usize, len, 0, 0, 0) }
 }
 
 /// `berry_telemetry_wsrc_snapshot(buf, len)`（0x84 op=3，槽表读口刀——
@@ -677,6 +855,106 @@ pub extern "C" fn berry_telemetry_procstat_snapshot(buf: *mut u8, len: usize) ->
     unsafe { sys(TELEMETRY_OPEN_NR, TELEMETRY_OP_PROCSTAT as usize, buf as usize, len, 0, 0, 0) }
 }
 
+// —— 开机双模式（契约 2026-11-30 §6.2）：0x84 op=5 klog 跟随读、op=6 开机事件
+// 环读、0x43 boot_event 投递与授予——op 号/头形状/记录编解码单源 berry-telface
+// 转发（消费方解析走同一具；内核派发同引）。——
+
+/// 0x84 op=5/6/8 的形状与编解码（`KLOG_FOLLOW_HDR`=48、`KlogFollowHdr`、
+/// `BOOT_EV_HDR`=16、`BootRec`、`BOOT_EV_CAP`、`KLOG_FOLLOW_V2_HDR`=328、
+/// `KlogFollowHdrV2`）随同转发。
+pub use berry_telface::{
+    klog_follow_hdr_read, klog_follow_hdr_write, klog_follow_hdr_v2_read,
+    klog_follow_hdr_v2_write, boot_ev_hdr_read, boot_ev_hdr_write, boot_rec_read,
+    boot_rec_write, KlogFollowHdr, KlogFollowHdrV2, BootRec, KLOG_FOLLOW_CPUS,
+    KLOG_FOLLOW_CPUS_V2, KLOG_FOLLOW_HDR, KLOG_FOLLOW_V2_HDR, KLOG_FOLLOW_V2_MAX, BOOT_EV_CAP,
+    BOOT_EV_HDR, BOOT_EV_REC, BOOT_EV_RING, TELEMETRY_OP_KLOGFOLLOW, TELEMETRY_OP_BOOTEV,
+    TELEMETRY_OP_KLOGFOLLOW_V2,
+};
+
+/// `berry_telemetry_klog_follow(buf, len)`（0x84 op=5，开机双模式滚日志面——
+/// guifbd bootlog 面消费）：`buf[0..48]` 是 `KlogFollowHdr`（调用方填 `cur*`，
+/// 首次填 0 = 从环尾最新处开始），其后是数据段。内核逐 CPU Acquire 读 pos
+/// 快照、`cur` 落后超过环长置 `gap`（bit i = 第 i 环）并从最旧一条起给、否则
+/// 拷 `[cur, pos)` 增量；回填 `pos*`、`n*`、`gap`，数据按 CPU 序（先 CPU0 的
+/// `n0` 字节、再 CPU1 的 `n1` 字节）。**返回实写总字节（头 + 数据）**；不丢
+/// 128B 热尾（静默后末行 `LAUNCH ok` 读得到）。拒绝面：len<48 → -EINVAL、坏
+/// 指针 → -EFAULT（已写段诚实保留、头未回填——调用方游标不动重试即重取）。
+/// 零 handle 零权利位（系统级遥测读面）。
+#[no_mangle]
+pub extern "C" fn berry_telemetry_klog_follow(buf: *mut u8, len: usize) -> Status {
+    unsafe { sys(TELEMETRY_OPEN_NR, TELEMETRY_OP_KLOGFOLLOW as usize, buf as usize, len, 0, 0, 0) }
+}
+
+/// `berry_telemetry_klog_follow_v2(buf, len)`（0x84 op=8，Wave 2BR——
+/// 16 核全域 klog 跟随读）：`buf[0..328]` 是 `KlogFollowHdrV2`
+///（调用方填 `cur*`，首次填 0 = 从环尾最新处开始），其后是数据段。
+/// 内核逐 CPU Acquire 读 pos 快照、`cur` 落后超过环长置 `gap`
+///（bit i = 第 i 环）并从最旧一条起给、否则拷 `[cur, pos)` 增量；
+/// 回填 `pos*`、`n*`、`gap`，数据按 CPU 序（CPU0..CPU15）。
+/// **返回实写总字节（头 + 数据）**；不丢 128B 热尾。拒绝面：
+/// len<328 → -EINVAL、坏指针 → -EFAULT（已写段诚实保留、头未回填）。
+/// 零 handle 零权利位（系统级遥测读面）。
+///
+/// Wave 2BS 起 `guifbd` bootlog 文字面默认走本读口（16 核全域——
+/// `berry-bootlog::follow_v2` 消费；V1 op=5 ABI 冻结仍只导前 2 环，
+/// 旧消费方恒收 2 环前缀）。
+#[no_mangle]
+pub extern "C" fn berry_telemetry_klog_follow_v2(buf: *mut u8, len: usize) -> Status {
+    unsafe { sys(TELEMETRY_OPEN_NR, TELEMETRY_OP_KLOGFOLLOW_V2 as usize, buf as usize, len, 0, 0, 0) }
+}
+
+/// `berry_telemetry_bootev_follow(buf, len)`（0x84 op=6，开机事件环读——
+/// guifbd 开机面消费）：`buf[0..16]` 是 `{ cursor u64, 保留零 }`（调用方填上次
+/// 返回的 cursor，首次 0），其后是 `BootRec` 数组（16B/条）。**返回自 cursor
+/// 起的新记录条数**（非字节——契约 §6.2）并回填新 cursor；游标落后超过环长
+/// （256）从最老一条起给（条数 = 缓冲装得下的，最多 256）。len<16 → -EINVAL。
+/// 所有进程可读、只读、零 handle 零权利位。
+#[no_mangle]
+pub extern "C" fn berry_telemetry_bootev_follow(buf: *mut u8, len: usize) -> Status {
+    unsafe { sys(TELEMETRY_OPEN_NR, TELEMETRY_OP_BOOTEV as usize, buf as usize, len, 0, 0, 0) }
+}
+
+/// `berry_boot_event(hproc_or_0, id, arg)`（0x43，开机双模式契约 §6.2）：开机
+/// 事件环投递与角色授予，按首参分两用——
+/// - `hproc_or_0 == 0` 是**投递**：要求调用方进程的 `boot_role` 为真（否则
+///   -EACCES），`id` 必须是用户态可投的阶段 20..=28（否则 -EINVAL），内核查
+///   表、盖时戳入环、返回 0。真值由表算出，投递者不自带数值。
+/// - `hproc_or_0 != 0` 且 `id == 0` 是**授予**：要求调用者持目标 Process 的
+///   `RIGHT_SET_POLICY`（与 `berry_sched_setattr` 同口径），把该进程的
+///   `boot_role` 置真并返回 0；`id != 0` → -EINVAL。
+///
+/// 角色是进程级旗标，不继承子进程；授予点在 berry-exec（`SpawnSpec.boot_role`，
+/// process_create 到 process_start 之间替调用方打一次）。阶段号常量见
+/// `berry_telface::STAGE_*`。
+#[no_mangle]
+pub extern "C" fn berry_boot_event(hproc_or_0: Handle, id: u32, arg: u32) -> Status {
+    unsafe { sys(nr::BOOT_EVENT, hproc_or_0 as usize, id as usize, arg as usize, 0, 0, 0) }
+}
+
+/// `berry_process_pledge` op：收紧第 `0..=3` 个 64-bit syscall 位图字。
+pub const PLEDGE_MASK_W0: u32 = 0;
+pub const PLEDGE_MASK_W1: u32 = 1;
+pub const PLEDGE_MASK_W2: u32 = 2;
+pub const PLEDGE_MASK_W3: u32 = 3;
+/// `berry_process_pledge` op：单次不可逆锁定 EL0 `svc #0` 跳板 PC 区间 `[start, end)`。
+pub const PLEDGE_SVC_TRAMPOLINE: u32 = 4;
+
+/// 0x44：进程系统调用位图单调收紧与 EL0 `svc` 跳板区间不可逆锁定（API 1 防绕过底座）。
+#[no_mangle]
+pub extern "C" fn berry_process_pledge(hproc_or_0: Handle, op: u32, arg1: u64, arg2: u64) -> Status {
+    unsafe {
+        sys(
+            nr::PROCESS_PLEDGE,
+            hproc_or_0 as usize,
+            op as usize,
+            arg1 as usize,
+            arg2 as usize,
+            0,
+            0,
+        )
+    }
+}
+
 // —— 策略注入（0x83：机制在内核、策略可插拔的带内接口——表形面（COMMIT/
 // SHADOW_COMMIT）+ STATUS 面逐 op 包装）——
 
@@ -718,6 +996,28 @@ pub const POLICY_EPP_HAS: u8 = 1 << 0;
 /// 镜像内核 `PE_EPP_VAL`。
 pub const POLICY_EPP_VAL: u8 = 1 << 1;
 
+/// 用户态 band 位写路条目（16B——与内核 `PolicyBandEntryAbi`
+/// （`kernel/src/syscall.rs`）逐字段一致，`#[repr(C)]` 镜像；
+/// op=9 BAND_COMMIT 专用）。`band` 值域 0..=4（0 = 撤销覆盖，
+/// 1..=4 = 显式带id）；`_pad` 非 0 → -EINVAL（options 纪律）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PolicyBandEntry {
+    pub key: u64,
+    pub band: u8,
+    pub _pad: [u8; 7],
+}
+const _: () = assert!(core::mem::size_of::<PolicyBandEntry>() == 16);
+const _: () = assert!(core::mem::align_of::<PolicyBandEntry>() == 8);
+// C-2a 钉板：偏移逐字段钉死（key@0/band@8/_pad@9——对内核
+// copy_from_user 后 from_le_bytes 的手工解码位对位）。
+const _: () = {
+    use core::mem::offset_of;
+    assert!(offset_of!(PolicyBandEntry, key) == 0);
+    assert!(offset_of!(PolicyBandEntry, band) == 8);
+    assert!(offset_of!(PolicyBandEntry, _pad) == 9);
+};
+
 /// op 词汇表（内核 0x83 dispatch 已扩至六臂，S6-e）：1 COMMIT / 2 STATUS /
 /// 3 PROMOTE / 4 DEMOTE / 5 UNBIND / 6 SHADOW_COMMIT——本 crate 按消费面逐
 /// op 包装（先 COMMIT/STATUS，其余随需求落）。
@@ -725,6 +1025,12 @@ pub const POLICY_EPP_VAL: u8 = 1 << 1;
 /// `op = 1`：COMMIT——整表提交为活跃策略快照（表形参走
 /// [`berry_policy_bind`]；op=6 SHADOW_COMMIT 同形，比照对象换 shadow 谱系）。
 pub const POLICY_OP_COMMIT: u64 = 1;
+
+/// `op = 9`：BAND_COMMIT——band 位写路（CP-13 v3 / Wave 2DC）：
+/// `PolicyBandEntry` 合并式换装（活跃快照整份拷贝 + 逐键改 band——
+/// 既有键保 weight/EPP/placement、缺席键 band-only 插入；
+/// `band = 0` 撤销覆盖）。见 [`berry_policy_bind_band`]。
+pub const POLICY_OP_BAND_COMMIT: u64 = 9;
 
 /// `op = 2`：STATUS——双谱系世代 + 调用者自身策略键一次读全（见
 /// [`berry_policy_status`]）。
@@ -742,7 +1048,8 @@ const POLICY_BIND_NR: usize = 0x83;
 /// 合法——「接口在位、表空」）；内核 copy_from_user 整表拷入（无 TOCTOU）后
 /// 逐条转换提交。`gen` = 世代数，**陈旧拒收**：gen ≤ 活跃世代 → -EAGAIN
 /// （写者重放/乱序到达的旧表不得覆盖新表；活跃快照未动，调用方对账 gen 后
-/// 携新 gen 重试）。门控（arch-r2 起 2026-11-11，全 op 面）：`auth` = 持
+/// 携新 gen 重试；内核侧策略表满槽未受理同样 → -EAGAIN，三槽至多两核下不可达，
+/// 此形活跃快照未动、同 gen 重试即成）。门控（arch-r2 起 2026-11-11，全 op 面）：`auth` = 持
 /// `RIGHT_MANAGE` 权的 Process handle——内核三门控（在表 / 类型 Process /
 /// 权利 MANAGE）在 op 分派之前，坏值/类型不符（含 auth=0 裸调）→ -EBADF、
 /// 缺 MANAGE → -EACCES（对象不消费，纯资格面；持权者通常是 svcmgr/初始化
@@ -765,6 +1072,36 @@ pub extern "C" fn berry_policy_bind(
             count as usize,
             gen as usize,
             rsv as usize,
+        )
+    }
+}
+
+/// `berry_policy_bind_band(auth, tbl, count, gen)`（0x83 op=9 BAND_COMMIT，
+/// CP-13 v3 / Wave 2DC——band 位写路）：用户态 band 覆盖条目注入。
+///
+/// `tbl` = `&[PolicyBandEntry]` 首址、`count` = 条目数（0 = 空合并合法）；
+/// 内核 copy_from_user 整表拷入（无 TOCTOU）后逐条转换提交。合并语义：
+/// 活跃快照整份拷贝 + 逐键改 band（既有键保 weight/EPP/placement、
+/// 缺席键 band-only 插入）；`band = 0` 撤销覆盖（回 `intent_effective`
+/// 派生）。`gen` 须严格大于当前活跃世代（陈旧 → -EAGAIN，活跃快照未动，
+/// 重读 STATUS 携新 gen 重试）。门控同 [`berry_policy_bind`]（全 op 面：
+/// `auth` = 持 `RIGHT_MANAGE` 权的 Process handle）。
+#[no_mangle]
+pub extern "C" fn berry_policy_bind_band(
+    auth: Handle,
+    tbl: *const PolicyBandEntry,
+    count: u64,
+    gen: u64,
+) -> Status {
+    unsafe {
+        sys(
+            POLICY_BIND_NR,
+            auth as usize,
+            POLICY_OP_BAND_COMMIT as usize,
+            tbl as usize,
+            count as usize,
+            gen as usize,
+            0,
         )
     }
 }
@@ -860,14 +1197,73 @@ pub extern "C" fn berry_channel_recv(
     }
 }
 
-/// 批量收（W3-Q97 排空式 0x57）：`ch` 的队列一次最多 `k_max` 条到
-/// `msgs` 槽位数组。槽距 = 304B：头 16B（nbytes/nhandles u64 出参）+
-/// 载荷 256B + handle 值 32B。成功返 0 且 `*n_recv` = 实收数（0=队空
-/// poll 语义同单发）；非 0 = 错误码（-EAGAIN 同单发）。
+/// `channel_recv_n` 槽布局镜像。真源 = kernel chanface `recvn.rs` 的
+/// `RECV_N_MAX` / `RECV_N_SLOT_STRIDE` 与 `CHAN_MSG_MAX` / `CHAN_HND_MAX`
+/// ——改值 = ABI 事故，真源同批改。这里是手抄而非依赖：berry-sys 属发布族
+/// （CI 硬门 2b 对它的 path 依赖线计数钉死、path-only 零容忍），为四个冻结
+/// 常量加一条跨工作区依赖不值当，沿用 netdproto 镜像 `CHAN_MSG_MAX` 的
+/// 先例。两侧各用字面量钉冻结值（chanface 的 `stride_layout` 与本文件
+/// `layout_mirrors_chanface` 都钉 304）——改真源必红一侧的测试。
+pub const RECV_N_MAX: usize = 16;
+/// 槽头长：`nbytes:u64` + `nhandles:u64` 出参（小端）。
+pub const RECV_N_HDR_LEN: usize = 16;
+/// 槽载荷区长（通道 inline 帽满形预储——任何合法消息恒容得下）。
+pub const RECV_N_PAYLOAD_LEN: usize = 256;
+/// 槽 handle 值区长（字节）。
+pub const RECV_N_HANDLES_LEN: usize = 32;
+/// 每槽 handle 值容量。
+pub const RECV_N_HANDLES_MAX: usize = RECV_N_HANDLES_LEN / 4;
+/// 槽距（镜像 kernel chanface `RECV_N_SLOT_STRIDE`）。
+pub const RECV_N_SLOT_STRIDE: usize = RECV_N_HDR_LEN + RECV_N_PAYLOAD_LEN + RECV_N_HANDLES_LEN;
+
+/// `channel_recv_n` 槽（8 字节对齐——槽距为 8 的倍数，槽数组逐槽对齐）。
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct RecvNSlot(pub [u8; RECV_N_SLOT_STRIDE]);
+
+impl RecvNSlot {
+    pub const ZERO: RecvNSlot = RecvNSlot([0; RECV_N_SLOT_STRIDE]);
+
+    /// 槽头解码：`(nbytes, nhandles)`。任一越出本区容量 → `None`（腐坏槽，
+    /// 调用方按病面弃置）。
+    pub fn head(&self) -> Option<(usize, usize)> {
+        let nbytes = u64::from_le_bytes(self.0[0..8].try_into().ok()?) as usize;
+        let nhandles = u64::from_le_bytes(self.0[8..16].try_into().ok()?) as usize;
+        if nbytes > RECV_N_PAYLOAD_LEN || nhandles > RECV_N_HANDLES_MAX {
+            return None;
+        }
+        Some((nbytes, nhandles))
+    }
+
+    /// 载荷实长切片（头须先经 [`Self::head`] 判合法）。
+    pub fn payload(&self) -> &[u8] {
+        let (nbytes, _) = match self.head() {
+            Some(h) => h,
+            None => return &self.0[RECV_N_HDR_LEN..RECV_N_HDR_LEN],
+        };
+        &self.0[RECV_N_HDR_LEN..RECV_N_HDR_LEN + nbytes]
+    }
+
+    /// 第 `i` 个 handle 值（已入调用者句柄表的新值，小端）。
+    pub fn handle(&self, i: usize) -> Option<Handle> {
+        // 全程 checked：i 是 pub 入参，巨值不得回绕进载荷区读出伪句柄。
+        let base = RECV_N_HDR_LEN
+            .checked_add(RECV_N_PAYLOAD_LEN)?
+            .checked_add(i.checked_mul(4)?)?;
+        let raw = self.0.get(base..base.checked_add(4)?)?.try_into().ok()?;
+        Some(u32::from_le_bytes(raw))
+    }
+}
+
+/// 批量收（W3-Q97 排空式 0x57）：`ch` 的队列一次最多 `k_max`（1..=
+/// [`RECV_N_MAX`]）条到 `msgs` 槽位数组（槽型 [`RecvNSlot`]，槽距
+/// [`RECV_N_SLOT_STRIDE`]）。
 ///
-/// 性能面（TCP 泵化配套）：单发 recv 每条 1 syscall——K 窗客户端收
-/// K 条应答付 K syscall；recv_n 摊销为 1 syscall/批。TCG 域 ~1ms/syscall，
-/// K=3 省 2ms/管道周期 ≈ 11% 投影。
+/// 返回 0 = 成功，`*n_recv` = 实收条数：`0` = 队空（**不返 `-EAGAIN`**，
+/// 与单发 recv 的队空语义不同），`1..=k_max` = 实收数，每槽头回写该条的
+/// `nbytes`/`nhandles`。消息携句柄时句柄已入调用者句柄表，新值在槽的
+/// handle 值区——调用方不接管须逐个关闭。中途失败（第 i 条消费出错）=
+/// 返回错误码且 `*n_recv` = i-1（前 i-1 条已消费不回滚，败条原样留队）。
 #[no_mangle]
 pub extern "C" fn berry_channel_recv_n(
     ch: Handle,
@@ -885,6 +1281,71 @@ pub extern "C" fn berry_channel_recv_n(
             0,
             0,
         )
+    }
+}
+
+#[cfg(test)]
+mod recv_n_tests {
+    use super::*;
+
+    /// 造一个槽：头 + 载荷前缀 + 句柄值区。
+    fn slot_with(nbytes: u64, nhandles: u64, payload: &[u8], handles: &[u32]) -> RecvNSlot {
+        let mut s = RecvNSlot::ZERO;
+        s.0[0..8].copy_from_slice(&nbytes.to_le_bytes());
+        s.0[8..16].copy_from_slice(&nhandles.to_le_bytes());
+        s.0[RECV_N_HDR_LEN..RECV_N_HDR_LEN + payload.len()].copy_from_slice(payload);
+        for (i, h) in handles.iter().enumerate() {
+            let base = RECV_N_HDR_LEN + RECV_N_PAYLOAD_LEN + i * 4;
+            s.0[base..base + 4].copy_from_slice(&h.to_le_bytes());
+        }
+        s
+    }
+
+    #[test]
+    fn layout_mirrors_chanface() {
+        // kernel chanface recvn.rs：16 + CHAN_MSG_MAX(256) + CHAN_HND_MAX(8)*4。
+        assert_eq!(RECV_N_SLOT_STRIDE, 304);
+        assert_eq!(RECV_N_HDR_LEN + RECV_N_PAYLOAD_LEN + RECV_N_HANDLES_LEN, 304);
+        assert_eq!(RECV_N_HANDLES_MAX, 8);
+        assert_eq!(RECV_N_MAX, 16);
+        // 三段各自钉字面量（不只钉和）。
+        assert_eq!(RECV_N_HDR_LEN, 16);
+        assert_eq!(RECV_N_PAYLOAD_LEN, 256);
+        assert_eq!(RECV_N_HANDLES_LEN, 32);
+        assert_eq!(core::mem::size_of::<RecvNSlot>(), RECV_N_SLOT_STRIDE);
+        assert!(core::mem::align_of::<RecvNSlot>() >= 8);
+        assert!(RecvNSlot::ZERO.0.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn head_decodes_and_bounds() {
+        let ok = slot_with(253, 0, &[0xAB; 253], &[]);
+        assert_eq!(ok.head(), Some((253, 0)));
+        assert_eq!(ok.payload().len(), 253);
+        // 满幅合法。
+        assert_eq!(slot_with(256, 8, &[0; 256], &[7; 8]).head(), Some((256, 8)));
+        // 越界拒；头腐坏时 payload() 返空切片（不读载荷区）。
+        assert_eq!(slot_with(257, 0, &[], &[]).head(), None);
+        assert!(slot_with(257, 0, &[0xCD; 8], &[]).payload().is_empty());
+        assert_eq!(slot_with(0, 9, &[], &[]).head(), None);
+        // 零长消息：头合法（调用方按非应答弃置）。
+        assert_eq!(RecvNSlot::ZERO.head(), Some((0, 0)));
+        assert!(RecvNSlot::ZERO.payload().is_empty());
+    }
+
+    #[test]
+    fn handle_values_little_endian() {
+        let s = slot_with(4, 3, &[1, 2, 3, 4], &[0x11, 0x22, 0x33]);
+        assert_eq!(s.handle(0), Some(0x11));
+        assert_eq!(s.handle(2), Some(0x33));
+        // 界 = 值区容量（8），不是本条 nhandles——实取几个由调用方按头循环。
+        assert_eq!(s.handle(3), Some(0));
+        assert_eq!(s.handle(RECV_N_HANDLES_MAX), None); // 越过值区
+        // 巨 i 乘法加法全程 checked：回绕进载荷区的伪句柄值不得出现。
+        assert_eq!(s.handle(usize::MAX), None);
+        assert_eq!(s.handle(usize::MAX / 4), None);
+        assert_eq!(s.handle(usize::MAX / 4 - 64), None);
+        assert_eq!(s.payload(), &[1, 2, 3, 4]);
     }
 }
 
@@ -966,4 +1427,85 @@ pub extern "C" fn berry_signal_take(pending: *mut u64) -> Status {
 #[no_mangle]
 pub extern "C" fn berry_power_off() -> Status {
     unsafe { sys(nr::POWER_OFF, 0, 0, 0, 0, 0, 0) }
+}
+
+/// Wave 0 W0-8c：从内核 ChaCha20 CSPRNG 抽取密码学级随机字节（单次上限 4096 字节）。
+#[no_mangle]
+pub extern "C" fn berry_cprng_draw(buf: *mut u8, len: usize) -> Status {
+    unsafe { sys(nr::CPRNG_DRAW, buf as usize, len, 0, 0, 0, 0) }
+}
+
+// —— 四态判别的宿主单元测试（berry-winplan 同款：`#![no_std]` 不变，测试
+//    只用 core）。跑法 `cargo test --manifest-path user/berry-sys/Cargo.toml
+//    --target <宿主三元组>`——须显式 host target（仓内 `.cargo/config.toml`
+//    默认 target 是 aarch64-unknown-none）；aarch64 专属 asm 在 arm64 宿主
+//    可编译、x86 宿主不可（berry-fsclient 经传递依赖跑 host 测试同前提）——
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 守住的性质：0 且仅 0 是成功。破坏方式 = 把 0 臂并进通配臂（或改成
+    /// `s >= 0` 之类的宽判）——全仓调用方把每次成功当链断自陷，本断言先红。
+    #[test]
+    fn zero_is_queued() {
+        assert_eq!(classify_send(0), SendOutcome::Queued);
+    }
+
+    /// 守住的性质：-EBUSY 是背压不是故障。破坏方式 = BUSY 臂并入通配臂——
+    /// 调用方在满队时自陷（雷 2 的反面：阻塞重发整族退化成 trap），本断言
+    /// 先红。
+    #[test]
+    fn busy_is_busy() {
+        assert_eq!(classify_send(BERRY_ERR_BUSY), SendOutcome::Busy);
+    }
+
+    /// 守住的性质：对端 DEAD 的 -EBADSTATE 必须单列成 PeerGone。破坏方式
+    /// = 删掉 BAD_STATE 臂（退回「非 BUSY 即致命」）——对端先死即发送方
+    /// 自陷的病根原样复活，本断言先红。顺带钉死该码就是内核 send 对 DEAD
+    /// 端点返的 -37（ktest F7 钉内核侧，此处钉用户侧镜像——两端同值才对得上）。
+    #[test]
+    fn bad_state_is_peer_gone() {
+        assert_eq!(BERRY_ERR_BAD_STATE, -37);
+        assert_eq!(classify_send(BERRY_ERR_BAD_STATE), SendOutcome::PeerGone);
+    }
+
+    /// 守住的性质：三个具名码两两不同——同值会让 match 的后一臂不可达，
+    /// 而「不可达模式」只是警告不是错误，PeerGone 会静默退化成别的态。
+    /// 破坏方式 = 再生 abi.toml 时错把两个错误码写成同值，本断言先红。
+    #[test]
+    fn named_codes_pairwise_distinct() {
+        assert_ne!(0, BERRY_ERR_BUSY);
+        assert_ne!(0, BERRY_ERR_BAD_STATE);
+        assert_ne!(BERRY_ERR_BUSY, BERRY_ERR_BAD_STATE);
+    }
+
+    /// 守住的性质：三个具名码之外的一切（含正数——`Status` 约定负为错，
+    /// 正数不该被当成成功）都是 Fatal 且**原码随行不失真**。破坏方式 =
+    /// 通配臂改成丢码（`Fatal(0)`/固定码）或把某个区间误并入 Queued/
+    /// PeerGone——调用方的诊断行与降级分诊失去真值，本断言先红。
+    #[test]
+    fn other_codes_are_fatal_with_code_intact() {
+        let others = [
+            BERRY_ERR_BAD_HANDLE,
+            BERRY_ERR_INVALID_ARG,
+            BERRY_ERR_E2BIG,
+            BERRY_ERR_NO_MEMORY,
+            BERRY_ERR_ACCESS_DENIED,
+            BERRY_ERR_NOT_FOUND,
+            BERRY_ERR_TIMEDOUT,
+            BERRY_ERR_AGAIN,
+            BERRY_ERR_NOT_SUPPORTED,
+            BERRY_ERR_OUT_OF_RANGE,
+            BERRY_ERR_FAULT,
+            -1,
+            1,
+            7,
+            i32::MAX,
+            i32::MIN,
+        ];
+        for s in others {
+            assert_eq!(classify_send(s), SendOutcome::Fatal(s), "s={}", s);
+        }
+    }
 }

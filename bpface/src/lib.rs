@@ -8,7 +8,7 @@
 //! 为什么 host 钉板此前不可达：`kernel/src/bootparams.rs` 全模块在
 //! kernel crate（no_std + HAL/alloc 环境），host 测试面不链接——cpio
 //! newc 定址查找的几何推进律（魔数/页垫/TRAILER 自终止/checked 防回卷）
-//! 与 TOML 子集解析的执法面（schema 门/三键值域/未知键宽严分工/行数帽）
+//! 与 TOML 子集解析的执法面（schema 门/三键值域 + gui 布尔键/未知键宽严分工/行数帽）
 //! 此前只有 ktest `test_bootparams`（QEMU boot 相）+ 真镜像 eco 行两路
 //! 间接覆盖。本 crate 把两面按纯字节面抽成纯函数 + 表驱动测试——语义
 //! （判序/边界/诊断码）逐字对齐 kernel 侧，改这里的语义 = 改 boot 行为。
@@ -26,7 +26,8 @@
 //! - [`parse`]: TOML 子集解析（schema = 1 头 + `key = value` 行；容忍
 //!   空行/`#` 注释/两侧空白/CR；重复键后者胜；未知键跳过不弃段；坏键
 //!   回缺省 + 首错诊断 [`Outcome::diag`]）。
-//! - [`parse_u32`]/[`intent_code`]: 纯数字执法 + 引号词表查找。
+//! - [`parse_u32`]/[`intent_code`]/[`parse_bool`]: 纯数字执法 + 引号词表查找 +
+//!   布尔字面量。
 //!
 //! 不在此 crate（留 kernel 壳）：`Src::Vmo` 物理臂（VMO 只读 read 走
 //! kernel vmo.rs）、`alloc::vec![0u8; len]` 内容缓冲、`apply_and_report`
@@ -80,29 +81,46 @@ pub const INTENT_WORDS: [(&[u8], u8); 6] = [
     (b"maintenance", INTENT_MAINTENANCE),
 ];
 
-/// 解析产物（全 Option——坏键回 None + 首错诊断；三键独立应用）。
+/// 解析产物（全 Option——坏键回 None + 首错诊断；四键独立应用）。
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct Outcome {
     pub slice_hz: Option<u32>,
     pub intent: Option<u8>,
     /// CP-11 第三键：系统缺省 timer slack（纳秒）。
     pub timer_slack: Option<u32>,
+    /// 第四键（CLI/GUI 分离，2026-12-03）：GUI 服务开关。`Some(false)` = 帧缓冲
+    /// 在席也不拉起 GUI 服务（内核经 spawn x1 env 旗标递 svcmgr——
+    /// `USER_ENV_GUI_OFF`）；`Some(true)` 与 `None` 同义 = 现行为零漂移（位不置、
+    /// svcmgr 各臂不新增行）。
+    pub gui: Option<bool>,
+    /// 第五键（CP-19 管家核，Wave 2CW）：`reserved_cpu`——单核保留位（u32
+    /// CPU 下标，域 `[0,31]`）。`Some(n)` = CPU n 保留给 housekeeping /
+    /// advisor；`None` = 无保留核（现行为零漂移）。消费面 = sched
+    /// `set_reserved_cpu` → `Topo.reserved_mask` → LB/偷取/放置绕行。
+    pub reserved_cpu: Option<u32>,
     /// 首错诊断（ASCII 静态串——eco 诊断行载荷；None = 干净）。
     pub diag: Option<&'static str>,
 }
 
 impl Outcome {
     /// 干净缺省态（件缺/全弃 = 调用方静默）。
-    pub const CLEAN: Outcome = Outcome { slice_hz: None, intent: None, timer_slack: None, diag: None };
+    pub const CLEAN: Outcome =
+        Outcome { slice_hz: None, intent: None, timer_slack: None, gui: None, reserved_cpu: None, diag: None };
 
-    /// 全段弃（schema 拒面：三键皆空 + 诊断 schema——防 v2 语义被 v1
+    /// 全段弃（schema 拒面：四键皆空 + 诊断 schema——防 v2 语义被 v1
     /// 内核误用，§1.6-4「超界即弃段用缺省」）。
-    pub const DISCARD_SCHEMA: Outcome =
-        Outcome { slice_hz: None, intent: None, timer_slack: None, diag: Some("schema") };
+    pub const DISCARD_SCHEMA: Outcome = Outcome {
+        slice_hz: None,
+        intent: None,
+        timer_slack: None,
+        gui: None,
+        reserved_cpu: None,
+        diag: Some("schema"),
+    };
 
     /// 坏件诊断形（size/read 几何面——scan 消费）。
     pub const fn bad(cause: &'static str) -> Outcome {
-        Outcome { slice_hz: None, intent: None, timer_slack: None, diag: Some(cause) }
+        Outcome { slice_hz: None, intent: None, timer_slack: None, gui: None, reserved_cpu: None, diag: Some(cause) }
     }
 }
 
@@ -156,9 +174,15 @@ pub fn hex8(s: &[u8]) -> Option<u64> {
 ///
 /// 输入 = 头字段（filesize/namesize）与当前头偏移；输出 = (name_off,
 /// data_off, data_end, next)。总长界检归 [`find_in`]（此处只算几何）。
+///
+/// 回卷拒的**全**域（P0 巡检 URG-20261207-040514）：`pos + HDR` 与
+/// `name_off + namesize` 旧形是裸加——`pos` 贴 u64 顶时 debug 面 panic、
+/// release 面回卷出「合法」几何（name_off 缠回小值）。经 [`find_in`] 不可
+/// 达（循环顶已保 `pos + HDR ≤ total`），本函数是 pub 面、头注「全 checked」
+/// 由这三处 `checked_add` 兑现。
 pub fn entry_geometry(pos: u64, filesize: u64, namesize: u64) -> Option<EntryGeometry> {
-    let name_off = pos + HDR as u64;
-    let data_off = (name_off + namesize).checked_add(4095)? & !4095;
+    let name_off = pos.checked_add(HDR as u64)?;
+    let data_off = name_off.checked_add(namesize)?.checked_add(4095)? & !4095;
     let data_end = data_off.checked_add(filesize)?;
     let next = data_end.checked_add(4095)? & !4095;
     Some(EntryGeometry { name_off, data_off, data_end, next })
@@ -232,7 +256,7 @@ pub fn find_in<S: ByteSource + ?Sized>(src: &S, target: &[u8]) -> Option<(usize,
 /// 胜（TOML 语义本应拒重复——最小解析器不执法，投放面键序确定性已杜
 /// 绝）。
 pub fn parse(c: &[u8]) -> Outcome {
-    let mut out = Outcome { slice_hz: None, intent: None, timer_slack: None, diag: None };
+    let mut out = Outcome { slice_hz: None, intent: None, timer_slack: None, gui: None, reserved_cpu: None, diag: None };
     let mut schema: Option<u32> = None;
     let mut lines = 0;
     for line in c.split(|&b| b == b'\n') {
@@ -275,6 +299,19 @@ pub fn parse(c: &[u8]) -> Outcome {
             b"timer_slack" => match parse_u32(val) {
                 Some(v) => out.timer_slack = Some(v),
                 None => out.diag = out.diag.or(Some("range")),
+            },
+            // 第四键（CLI/GUI 分离）：GUI 服务开关——只收裸 `true`/`false`
+            // （TOML 布尔字面量；带引号的 "true" 一律拒，与 intent 带引号词
+            // 分工不混）。坏值回缺省 + 「gui」诊断；其余键不连坐。
+            b"gui" => match parse_bool(val) {
+                Some(v) => out.gui = Some(v),
+                None => out.diag = out.diag.or(Some("gui")),
+            },
+            // 第五键（CP-19 管家核）：u32 CPU 下标，域 [0,31]（PERCPU_SLOTS
+            // 32 位掩码口径）。坏值回缺省 + 「range」诊断；其余键不连坐。
+            b"reserved_cpu" => match parse_u32(val) {
+                Some(v) if v <= 31 => out.reserved_cpu = Some(v),
+                _ => out.diag = out.diag.or(Some("range")),
             },
             _ => out.diag = out.diag.or(Some("key")),
         }
@@ -334,4 +371,14 @@ pub fn intent_code(val: &[u8]) -> Option<u8> {
         .iter()
         .find(|(w, _)| *w == word)
         .map(|&(_, c)| c)
+}
+
+/// TOML 布尔字面量（裸 `true` / `false`——大小写敏感、无引号、无 0/1/on/off
+/// 简写；投放面序列化器只产此形）。
+pub fn parse_bool(s: &[u8]) -> Option<bool> {
+    match s {
+        b"true" => Some(true),
+        b"false" => Some(false),
+        _ => None,
+    }
 }

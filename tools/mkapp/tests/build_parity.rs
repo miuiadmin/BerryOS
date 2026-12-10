@@ -91,8 +91,26 @@ fn mk_stage(base: &Path, id: &str, manifest: &str, elf_pad: usize) -> PathBuf {
     let dir = base.join(id);
     fs::create_dir_all(dir.join("bin")).unwrap();
     fs::write(dir.join("manifest.toml"), manifest).unwrap();
-    let mut elf = b"\x7fELF".to_vec();
-    elf.extend(std::iter::repeat(0xA5u8).take(elf_pad));
+    let mut elf = vec![0u8; 64 + 56 + elf_pad];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // ELFDATA2LSB
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+    elf[24..32].copy_from_slice(&0x1000u64.to_le_bytes()); // e_entry
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    // 1x PT_LOAD (PF_R | PF_X, NOP code tail)
+    elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+    elf[68..72].copy_from_slice(&5u32.to_le_bytes());
+    elf[72..80].copy_from_slice(&120u64.to_le_bytes());
+    elf[80..88].copy_from_slice(&0x1000u64.to_le_bytes()); // p_vaddr
+    elf[96..104].copy_from_slice(&(elf_pad as u64).to_le_bytes());
+    elf[104..112].copy_from_slice(&(elf_pad as u64).to_le_bytes());
+    for chunk in elf[120..].chunks_exact_mut(4) {
+        chunk.copy_from_slice(&0xd503_201fu32.to_le_bytes()); // NOP
+    }
     fs::write(dir.join("bin").join(id.to_lowercase()), elf).unwrap();
     dir
 }

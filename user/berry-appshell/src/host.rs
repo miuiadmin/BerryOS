@@ -3,7 +3,7 @@
 //! appshell 不直连 berry-libc（其 crt0 `global_asm!` 为 ELF 目标写法、
 //! libc 同名符号对 host libSystem 插入——结构性不可 host `cargo test`，
 //! berry-libc lib.rs「实况勘定」注记；user 工作区成员 crate 依赖它无先例
-//! 且不可行）。凡是落在 libc 侧的面——诊断输出（eprintln）、常驻 park、
+//! 且不可行）。凡是落在 libc 侧的面——诊断输出（eprintln）、致命失败收口、
 //! FAT 数据盘 fd 操作——都以 fn 指针进 [`Host`]，由 std musl 消费者在
 //! boot 期 [`bind`] 一次、进程终身不变（boot 单线程无竞态面，Acquire/
 //! Release 配对纯形式纪律）。
@@ -23,8 +23,9 @@ pub struct Host {
     pub tag: &'static str,
     /// 诊断一行（不含换行——launcher 绑 `|s| eprintln!("{s}")`）。
     pub diag: fn(&str),
-    /// 常驻收口（失败不退出：监督/重启归 svcmgr 域——launcher 绑
-    /// `berry_libc::park`）。
+    /// 致命失败收口（不返回）：槽名沿用；launcher 自 GUI 根修 D03 起绑非零
+    /// 退出——svcmgr 的崩溃监督只认进程终止，常驻 park 形等于把失败藏成永久
+    /// 停摆（一次重启帽归 svcmgr 域）。
     pub park: fn() -> !,
     /// FAT 数据盘 fd 面（`None` = 冻结相无 fs gift——conf 面结构性缺席，
     /// 调用方以 readiness 门先导）。

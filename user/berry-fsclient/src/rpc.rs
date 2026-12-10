@@ -1,19 +1,39 @@
-//! fs RPC 会话机 + fd 面分片 op（C-1 刀 1 自 bsh 迁居，语义逐字保真）。
+//! fs RPC 会话机 + fd 面分片 op（C-1 刀 1 自 bsh 迁居；2026-11-30 fs 私有
+//! 应答通道刀重写收发面）。
 //!
-//! 迁居面：`fs_rpc`（严格串行 RPC 单趟：EBUSY 阻塞重试 + 收侧 READABLE 帽
-//! + **会话毒化位**——任一收侧超时即作废整个会话）、`fs_rpc_status`
-//! （应答恰 [`HDR`] 字节 st 面）、双帽（常规 [`TIMEOUT_NS`] 10s / commit 面
-//! [`FS_COMMIT_CAP_NS`] 90s——分片 PUT 与 TRUNC 都走 commit 帽：跨名 PUT
-//! 对保留 staging 槽隐式重跑整链 commit，P6 A-6/A-7 对抗审查实抓）。bsh
-//! 刀 4 删自有面，改经 libc（刀 2 消费此处）——「不长第二套」的终点形态。
+//! **应答私有（每个请求一条一次性通道）**：请求仍发到全系统共用的请求端
+//! （只有 fsmgr 一个人读请求，本来就安全）；发之前新建一对通道，把其中
+//! 一端随请求递给 fsmgr，它往这一端答、答完即关；本端在另一端收、收完
+//! 即关。任何两个读者（别的进程，或本进程的另一个线程）都读不到对方的
+//! 应答——共用队列时代「他者的应答被本端读走、真主按帽干等」的互劫，
+//! 从机制上没有了。请求号（txid）仍在应答里回显核对：私有通道上对不上
+//! 就是协议破缺。建不出应答通道 = 本次请求失败（不回落共用队列——那条
+//! 路已经关死，服务端对不带应答通道的请求不应答）。
 //!
-//! **txid（P1-1 请求号）**：每请求自增取号（[`next_txid`]，0 保留），应答
-//! 由 fsmgr 原样回显，收侧按号匹配（[`rpc`]）——不匹配 = 他者/迟到应答，
-//! 弃收续等，不再静默错配。毒化位姿态**保留零漂移**（迟到应答现可由
-//! txid 甄别，理论上可解封；解除属行为变更，随 v2 裁决）。注意 txid 是
-//! 甄别位不是路由位：共享 fs_a 队列（svcmgr 对多 client dup 授能）里被
-//! 本会话错收的他者应答弃收后其真主收不到（其会话按超时面诚实失败）；
-//! 多 client 全并发须 per-client channel（v2 再议）。
+//! **会话不再毒化**：收侧超时只让本次请求失败（[`FsErr::Rpc`]）。毒化位
+//! 是共用队列时代的防线（迟到的应答会被下一条请求错读）；应答各走各的
+//! 通道之后没有迟到应答可错读，超时之后的下一条请求照常。
+//!
+//! **写事务（一次只许一个）**：写请求（分片 PUT 与 TRUNC）在请求号之后
+//! 多带 4 字节 `held`（本进程手里攥着的写事务号，0 = 没有），并随行多带
+//! 一份本进程 Process 句柄的 TRANSFER 副本（服务端用它认主人死活）。没有
+//! 自身句柄的进程（开机手搭的 svcmgr）不带——它的事务服务端按租期回收。
+//! 服务端的成功
+//! 应答回「这次写之后你攥着的事务号」，本模块记进进程全局的 [`HELD`]
+//! （libc 单线程、一次一个在途请求，静态位即会话位）。写事务被别的**活着
+//! 的**进程占着时服务端回 [`ST_BUSY`]，本模块退避一小段再发，到本次操作
+//! 自己的帽才上交 [`FsErr::Busy`]。
+//!
+//! **闲置落盘之后的续写（2026-12-01）**：本进程的事务停了半秒没续写，服务端替它
+//! 落盘、把槽让给了别人；下一次写照旧带着旧事务号发出去，服务端把文件读回接着写、
+//! 在应答里换发新事务号（记进 [`HELD`]，调用方看不见）。落盘之后这个文件被别的写者
+//! 重写过的，这一次写回 [`ST_CONFLICT`] → [`FsErr::Conflict`]（不重试）。
+//!
+//! 双帽不变：常规 [`TIMEOUT_NS`] 10 秒；commit 面 [`crate::FS_COMMIT_CAP_NS`]
+//! 90 秒（分片 PUT 与 TRUNC 都走它——服务端落盘是一串串行扇区 RPC；走盘的
+//! MKDIR / UNLINK 与走目录簇链的 LOOKUP / READDIR / STAT / STATFS 同帽）。
+//! 两顶帽与「哪个 op 取哪顶」住在根模块（[`op_cap`]），宿主可测；本模块各
+//! 入口一律经 `op_cap(Op::…)` 取帽。
 //!
 //! fd 面 op（libc 刀 2 的原料，全部零分配——berry-libc 是纯 core crate）：
 //! - 读：`get_chunk(path, off)` 单片 GET（≤CHUNK 短读合法，POSIX 短读面；
@@ -21,47 +41,45 @@
 //! - 写：`put_chunk(path, off, data)` 单片 PUT（data ≤CHUNK）+ close 时
 //!   `commit(path, size)` = TRUNC——**写通道 commit 点 = close**（C-1 裁决
 //!   2，bsh `>` 两段式同款）。
-//! - 状态五 op：lookup / mkdir / unlink / readdir / stat。
+//! - 状态五 op：lookup / mkdir / unlink / readdir（分页：`readdir_page`
+//!   一页、`readdir_each` 整目录）/ stat。
 //! - 卷级：`statfs()` → [`Statfs`]（C-2 刀 2——df/statfs 桩的原料，无路径
 //!   参：v1 单 FAT 卷、卷级）。
 //!
 //! `cfg(not(test))` 整模块：berry-sys 的 syscall 符号在宿主不存在——host
-//! 测试只盖 lib.rs 纯函数面；none target 编译由 workspace `cargo build`
-//! （build-user pass2）覆盖、真执行由 QEMU 面（刀 2/3/4 标记）覆盖。
+//! 测试只盖 lib.rs 纯函数面（写应答的归类 [`crate::wr_next`]）；none target
+//! 编译由 workspace `cargo build`（build-user pass2）覆盖、真执行由 QEMU
+//! 面覆盖。
 
 use berry_fsproto::{
     encode_get, encode_lookup, encode_mkdir, encode_put, encode_readdir, encode_stat,
-    encode_statfs, encode_trunc, encode_unlink, hdr_txid, parse_reply_get, parse_reply_list,
-    parse_reply_stat, parse_reply_statfs, Statfs, HDR, ST_OK,
+    encode_statfs, encode_trunc, encode_unlink, hdr_txid, parse_reply_dir, parse_reply_get,
+    parse_reply_stat, parse_reply_statfs, parse_reply_wr, Statfs, DIR_HDR, HDR, ST_OK,
 };
 use berry_sys::{
-    berry_channel_recv, berry_channel_send, berry_clock_read, berry_object_wait_one, Handle,
-    BERRY_ERR_AGAIN, BERRY_ERR_BUSY, CLOCK_MONOTONIC, SIGNAL_READABLE, SIGNAL_WRITABLE,
+    berry_channel_create, berry_channel_recv, berry_channel_send, berry_clock_read,
+    berry_handle_close, berry_handle_duplicate, berry_object_wait_one, berry_thread_sleep,
+    Handle, BERRY_ERR_AGAIN, BERRY_ERR_BUSY, CLOCK_MONOTONIC, RIGHT_TRANSFER, SIGNAL_READABLE,
+    SIGNAL_WRITABLE,
 };
 
-use crate::{st_to_err, FsErr};
+use crate::{dir_each, op_cap, put_frames, st_to_err, wr_next, FsErr, Op, WrNext, RPC_BUF, TIMEOUT_NS};
 
-/// 通道等待帽（活动帽：常规 op——RAM 面/单片 GET）；commit 面（PUT 分片/
-/// TRUNC/LOOKUP/READDIR/STAT 的 FAT 回落链走查）走 [`FS_COMMIT_CAP_NS`]。
-pub const TIMEOUT_NS: u64 = 10 * 1_000_000_000;
-
-/// fs 写请求（分片 PUT + TRUNC——FAT 层 commit 载体）的收侧帽：commit 在
-/// fsmgr 侧是一串**串行扇区 RPC**（16KiB 帽文件 worst ≈ 22 次），TCG 下
-/// 每次往返 ~0.8s——10s 常规帽**结构性误杀**（P6 A-6 实踩：服务没死只是
-/// 慢，晚到应答还会毒化会话）。跨名 PUT 也会先对保留的旧 staging 槽隐式
-/// 重跑同款 commit——故 PUT 分片同帽（对抗审查实抓首版只给 TRUNC 扩帽漏
-/// 了 PUT 面）。90s 覆盖帽文件 worst 仍有 4x 余量；真挂死由 smoke 侧标记
-/// 帽兜底，交互面 v1 接受单命令阻塞（异步 commit/后台 flush 随 v2）。
-pub const FS_COMMIT_CAP_NS: u64 = 90 * 1_000_000_000;
-
-/// RPC 请求/应答缓冲（PUT worst = 头 6 + 名 48 + off/dlen 5 + CHUNK 192
-/// = 251B；bsh 同值）。
-pub const RPC_BUF: usize = 256;
+/// 写事务回忙（别的活进程占着暂存槽）之后的退避：20 毫秒。写事务通常
+/// 几毫秒到一秒内落盘；退避太密白耗请求端队列，太疏把交互面的写拖慢。
+pub const BUSY_BACKOFF_NS: u64 = 20 * 1_000_000;
 
 /// txid 发号器（P1-1）：0 保留——fsmgr 对取不出 txid 的截断帧回显 0，真
 /// 请求永不取 0（错配即弃，诚实超时面）；fetch_add 回绕跳 0。libc 单进程
 /// 长驻（单线程根基），静态位即会话位。
 static NEXT_TXID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// 本进程的 Process 句柄（env 块 gift[3]，libc 启动时经 [`set_self_proc`]
+/// 登记；0 = 未交付——写请求就不带主人句柄）。
+static SELF_PROC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// 本进程手里攥着的写事务号（服务端在每次写的成功应答里告知；0 = 没有）。
+static HELD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// 取下一请求号（≥1；回绕跳 0）。
 fn next_txid() -> u32 {
@@ -74,18 +92,20 @@ fn next_txid() -> u32 {
     }
 }
 
-/// fs 会话健康位：任一收侧超时即作废（见 [`rpc`] 文档注释）——libc 单进程
-/// 长驻，静态位即会话位。诊断访问器 [`session_ok`]。
-static SESSION_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
-
-/// 会话健康查询（毒化后 fs 面确定性降级「fs unreachable」，恢复面随 v2）。
-pub fn session_ok() -> bool {
-    SESSION_OK.load(core::sync::atomic::Ordering::Relaxed)
+/// 登记「自己的 Process 句柄」（libc 启动时调一次）。写请求随行带它的一份
+/// TRANSFER 副本，服务端据此认写事务的主人死活——主人死了，它留在暂存
+/// 槽里的半截内容由下一个写者触发落盘回收。
+pub fn set_self_proc(h: Handle) {
+    SELF_PROC.store(h, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// now = clock_read；**失败按 0 处理 → deadline = 帽值绝对时刻、真 now 已
-/// 过 → 立即超时**（fail-fast loud；bsh 版此处 park 冻结，libc 侧无 park
-/// 依赖故降级为快速失败——两形态都把时钟不可用当死路，不静默自旋）。
+/// 本进程此刻攥着的写事务号（诊断访问器；0 = 没有）。
+pub fn held_txn() -> u32 {
+    HELD.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// now = clock_read；**失败按 0 处理**——调用方见 0 即按死路处理（时钟
+/// 不可用时请求没有可等的期限，快速失败不静默自旋）。
 fn now() -> u64 {
     let mut t = 0u64;
     if berry_clock_read(CLOCK_MONOTONIC, &mut t) != 0 {
@@ -94,86 +114,103 @@ fn now() -> u64 {
     t
 }
 
-/// 严格串行 RPC 单趟（返回应答长度入 buf；None = 断链）。`txid` = 本请求
-/// 请求号（调用方编码进请求的同一值）；`cap` = 收侧 READABLE 帽（常规
-/// [`TIMEOUT_NS`]；commit 链走 [`FS_COMMIT_CAP_NS`]）。
+/// 一次请求（返回应答长度入 buf；None = 断链）。`txid` = 本请求请求号
+/// （调用方编码进请求的同一值）；`deadline` = 收侧 READABLE 的绝对期限
+/// （调用方按帽算好）；`wr` = 写请求（随行多带一份自身 Process 句柄）。
 ///
 /// 发送侧：EBUSY → 阻塞等 WRITABLE（10s 帽重臂——console_write 同款契约，
-/// 雷 2 纪律：不自旋）；发送侧超时**不毒化**（请求未发出、无迟到应答）。
+/// 雷 2 纪律：不自旋）；发送侧失败**不毒化**（请求未发出、无应答可迟
+/// 到），随行句柄没被拿走、自己关掉。
 ///
-/// **txid 收侧匹配**（P1-1）：应答帧的 txid 与本请求不符 → 他者/迟到应答
-/// （共享 fs_a 队列的并发 client 或毒化前遗留），弃收续等本请求的应答；
-/// 帧 < [`HDR`] 取不出 txid = 协议破缺，原样上交（op 解析面拒 → Rpc）。
+/// 收侧：只在本请求的私有应答端上收；空队阻塞等 READABLE 到 `deadline`
+/// 为止，超时 = None（只是这一次失败）。应答帧的 txid 与本请求不符 = 协
+/// 议破缺（私有通道上不存在「他者的应答」）。
 ///
-/// **会话毒化**（P6 A-1 对抗审查实抓，txid 前时代的防线）：任一**收侧**
-/// 超时即作废整个会话：后续 fs op 确定性降级「fs unreachable」（确定性
-/// 失败优于无告警错数据）。txid 落地后迟到应答已可甄别弃收，理论上可
-/// 解封——行为变更留 v2 裁决，本刀零漂移保留。
+/// 用完的应答端必关：两端都关了内核才把这一对连同队列销毁（每次请求建
+/// 拆一对，任何一条路径漏关都是按请求次数累积的泄漏）。
 fn rpc(
     h: Handle,
     buf: &mut [u8; RPC_BUF],
     reqlen: usize,
     txid: u32,
-    cap: u64,
+    deadline: u64,
+    wr: bool,
 ) -> Option<usize> {
-    if !session_ok() {
-        return None;
+    let mut cli: Handle = 0;
+    let mut srv: Handle = 0;
+    if berry_channel_create(0, &mut cli, &mut srv) != 0 {
+        return None; // 建不出应答通道（每进程端点帽满等）= 本次请求失败
     }
-    let mut deadline = 0u64;
-    loop {
-        let s = berry_channel_send(h, buf.as_ptr(), reqlen, core::ptr::null(), 0);
-        if s == 0 {
-            break;
-        }
-        if s != BERRY_ERR_BUSY {
-            return None;
-        }
-        if deadline == 0 {
-            deadline = now() + TIMEOUT_NS;
-        }
-        let mut obs = 0u64;
-        if berry_object_wait_one(h, SIGNAL_WRITABLE, deadline, &mut obs) != 0 {
-            return None;
-        }
-        deadline = 0; // 重臂（命中后若仍满则续等——公平排队）
-    }
-    // 应答：空队阻塞等 READABLE（cap 帽——严格串行下一请求一应答，应答
-    // 必先于下一请求到队；他者应答被弃收后重臂续等，见他注）。
-    loop {
-        let mut nb = buf.len();
-        let mut nh = 0usize;
-        let s = berry_channel_recv(h, buf.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh);
-        if s == 0 {
-            match hdr_txid(&buf[..nb]) {
-                Some(t) if t == txid => return Some(nb), // 本请求应答
-                // 他者/迟到应答：弃收续等（其真主的超时面见模块头注——
-                // txid 是甄别位不是路由位）。
-                Some(_) => continue,
-                // <HDR 短帧：协议破缺，上交 op 解析面拒（Rpc）。
-                None => return Some(nb),
+    let mut hs = [0 as Handle; 2];
+    let mut nh = 1usize;
+    hs[0] = srv;
+    if wr {
+        let p = SELF_PROC.load(core::sync::atomic::Ordering::Relaxed);
+        if p != 0 {
+            let mut proc: Handle = 0;
+            if berry_handle_duplicate(p, RIGHT_TRANSFER, &mut proc) == 0 {
+                hs[1] = proc;
+                nh = 2;
             }
         }
-        if s != BERRY_ERR_AGAIN {
-            return None;
+    }
+    let mut wr_deadline = 0u64;
+    let sent = loop {
+        let s = berry_channel_send(h, buf.as_ptr(), reqlen, hs.as_ptr(), nh);
+        if s == 0 {
+            break true;
+        }
+        if s != BERRY_ERR_BUSY {
+            break false;
+        }
+        if wr_deadline == 0 {
+            wr_deadline = now() + TIMEOUT_NS;
         }
         let mut obs = 0u64;
-        if berry_object_wait_one(h, SIGNAL_READABLE, now() + cap, &mut obs) != 0 {
-            SESSION_OK.store(false, core::sync::atomic::Ordering::Relaxed); // 收侧超时 = 会话作废
-            return None;
+        if berry_object_wait_one(h, SIGNAL_WRITABLE, wr_deadline, &mut obs) != 0 {
+            break false;
         }
+        wr_deadline = 0; // 重臂（命中后若仍满则续等——公平排队）
+    };
+    if !sent {
+        // 请求没发出去：随行句柄原样在本进程表里（内核「任一步失败 = 调用
+        // 者表零变化」），连同应答端一起自己收尾。
+        for i in 0..nh {
+            let _ = berry_handle_close(hs[i]);
+        }
+        let _ = berry_handle_close(cli);
+        return None;
     }
+    let out = loop {
+        let mut nb = buf.len();
+        let mut nh_rep = 0usize;
+        let s = berry_channel_recv(cli, buf.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh_rep);
+        if s == 0 {
+            break match hdr_txid(&buf[..nb]) {
+                Some(t) if t == txid => Some(nb), // 本请求应答
+                _ => None,                         // 私有通道上号不对 = 协议破缺
+            };
+        }
+        if s != BERRY_ERR_AGAIN {
+            break None; // 应答端坏了（对端死了应答不来 = 等到期限；别的错 = 断链）
+        }
+        let mut obs = 0u64;
+        if berry_object_wait_one(cli, SIGNAL_READABLE, deadline, &mut obs) != 0 {
+            break None; // 到期限：这一次失败，会话不作废
+        }
+    };
+    let _ = berry_handle_close(cli);
+    out
 }
 
-/// st 应答单趟（应答恰 [`HDR`] 字节 st+txid；PUT/TRUNC 面）。长度破缺 =
-/// 协议面 Rpc。
-fn rpc_status(
-    h: Handle,
-    buf: &mut [u8; RPC_BUF],
-    reqlen: usize,
-    txid: u32,
-    cap: u64,
-) -> Result<(), FsErr> {
-    let n = rpc(h, buf, reqlen, txid, cap).ok_or(FsErr::Rpc)?;
+/// st 应答单趟（应答恰 [`HDR`] 字节 st+txid；读面与状态面）。长度破缺 =
+/// 协议面 Rpc。帽 = `cap`（相对时长）。
+fn rpc_status(h: Handle, buf: &mut [u8; RPC_BUF], reqlen: usize, txid: u32, cap: u64) -> Result<(), FsErr> {
+    let t = now();
+    if t == 0 {
+        return Err(FsErr::Rpc);
+    }
+    let n = rpc(h, buf, reqlen, txid, t + cap, false).ok_or(FsErr::Rpc)?;
     if n == HDR {
         if buf[0] == ST_OK {
             return Ok(());
@@ -181,6 +218,43 @@ fn rpc_status(
         return Err(st_to_err(buf[0]));
     }
     Err(FsErr::Rpc)
+}
+
+/// 写操作（分片 PUT 与 TRUNC 共用）：`enc(buf, txid)` 把请求编进缓冲、回
+/// 长度；忙就退避重试，直到本次操作自己的帽（`cap`）才上交
+/// [`FsErr::Busy`]；成功后把服务端告知的事务号记进 [`HELD`]。返回这次写
+/// 之后攥着的事务号。
+fn write_op(
+    h: Handle,
+    cap: u64,
+    mut enc: impl FnMut(&mut [u8; RPC_BUF], u32) -> Option<usize>,
+) -> Result<u32, FsErr> {
+    let mut buf = [0u8; RPC_BUF];
+    let t0 = now();
+    if t0 == 0 {
+        return Err(FsErr::Rpc); // 时钟不可用：没有可等的期限，快速失败
+    }
+    let deadline = t0 + cap;
+    loop {
+        let txid = next_txid();
+        let l = enc(&mut buf, txid).ok_or(FsErr::Rpc)?;
+        // 断链或应答解析不出来都是 None（归 Rpc）；应答里的状态码原样交给归类。
+        let reply = rpc(h, &mut buf, l, txid, deadline, true).and_then(|n| parse_reply_wr(&buf[..n]));
+        match wr_next(reply) {
+            WrNext::Hold(now) => {
+                HELD.store(now, core::sync::atomic::Ordering::Relaxed);
+                return Ok(now);
+            }
+            WrNext::Retry => {
+                let t = now();
+                if t == 0 || t.saturating_add(BUSY_BACKOFF_NS) >= deadline {
+                    return Err(FsErr::Busy); // 到帽：写事务一直被别人占着
+                }
+                let _ = berry_thread_sleep(t + BUSY_BACKOFF_NS);
+            }
+            WrNext::Fail(e) => return Err(e),
+        }
+    }
 }
 
 /// GET 单片（fd read 面）：`GET(path, off)` → 数据搬进 `buf[0..len]`（≤
@@ -196,9 +270,13 @@ pub fn get_chunk(
     if h == 0 {
         return Err(FsErr::NoFs);
     }
+    let t = now();
+    if t == 0 {
+        return Err(FsErr::Rpc);
+    }
     let txid = next_txid();
     let l = encode_get(buf, txid, path, off).ok_or(FsErr::Rpc)?;
-    let n = rpc(h, buf, l, txid, TIMEOUT_NS).ok_or(FsErr::Rpc)?;
+    let n = rpc(h, buf, l, txid, t + op_cap(Op::Get), false).ok_or(FsErr::Rpc)?;
     // 数据在应答帧中部——前移到 buf[0..]（copy_within：源/目的同缓冲重叠，
     // copy_from_slice 对自重叠是 memcpy 契约 UB——P6 A-7 实踩雷）。
     let (len, more, src) = match parse_reply_get(&buf[..n]).ok_or(FsErr::Rpc)? {
@@ -216,32 +294,43 @@ pub fn get_chunk(
 }
 
 /// PUT 单片（fd write 面）：`PUT(path, off, data)`——off 超现长零填充扩容
-/// （staging）；data ≤CHUNK 由调用方分片。帽 = [`FS_COMMIT_CAP_NS`]（跨名
-/// PUT 对保留 staging 槽隐式重跑 commit——见模块头）。
+/// （staging）；data ≤CHUNK 由调用方分片。帽 = [`crate::FS_COMMIT_CAP_NS`]（服务
+/// 端落盘是一串扇区 RPC；写事务回忙时也在同一顶帽内退避重试）。
+///
+/// 路径长到一帧装不下整片时（wire 路径 ≥ 50 字节：`15 + 路径 + 192 > 256`）由
+/// [`put_frames`] 按帧上限自动拆成多帧、每帧各发一次写请求（各带此刻攥着的事务号）——
+/// 此前这种路径上整片 PUT 编不进请求缓冲，写恒回 `Rpc`（2026-12-08 storage-fs 车道实抓）。
 pub fn put_chunk(h: Handle, path: &[u8], off: u32, data: &[u8]) -> Result<(), FsErr> {
     if h == 0 {
         return Err(FsErr::NoFs);
     }
-    let mut buf = [0u8; RPC_BUF];
-    let txid = next_txid();
-    let l = encode_put(&mut buf, txid, path, off, data).ok_or(FsErr::Rpc)?;
-    rpc_status(h, &mut buf, l, txid, FS_COMMIT_CAP_NS)
+    put_frames(RPC_BUF, path.len(), off, data, |at, piece| {
+        let held = HELD.load(core::sync::atomic::Ordering::Relaxed);
+        write_op(h, op_cap(Op::Put), |buf, txid| encode_put(buf, txid, held, path, at, piece)).map(|_| ())
+    })
 }
 
 /// 写通道 commit（close 面，C-1 裁决 2）：`TRUNC(path, size)`——staging 落
 /// 定；空数据文件 = size 0（`echo > f` 建空文件面）。帽同 [`put_chunk`]。
+///
+/// 落盘请求因续写撞车被拒（[`FsErr::Conflict`]）时，事务到此为止：把 [`HELD`] 清零
+/// ——之后本进程再写，从新事务起（不然带着旧事务号再去写同一个文件，服务端还会
+/// 把它当成那个已被别人重写的事务的续写，照拒）。分片写被拒时不清：这个句柄关闭时的
+/// 落盘请求还要带着旧事务号去被拒，别人重写的文件才不会被它的关闭截掉。
 pub fn commit(h: Handle, path: &[u8], size: u32) -> Result<(), FsErr> {
     if h == 0 {
         return Err(FsErr::NoFs);
     }
-    let mut buf = [0u8; RPC_BUF];
-    let txid = next_txid();
-    let l = encode_trunc(&mut buf, txid, path, size).ok_or(FsErr::Rpc)?;
-    rpc_status(h, &mut buf, l, txid, FS_COMMIT_CAP_NS)
+    let held = HELD.load(core::sync::atomic::Ordering::Relaxed);
+    let r = write_op(h, op_cap(Op::Trunc), |buf, txid| encode_trunc(buf, txid, held, path, size)).map(|_| ());
+    if matches!(r, Err(FsErr::Conflict)) {
+        HELD.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+    r
 }
 
 /// LOOKUP `<path>`（存在性探针 = open 快速失败面；RAM 树 → FAT 回落，
-/// 帽按链走查 worst = [`FS_COMMIT_CAP_NS`]）。
+/// 帽按链走查 worst = [`crate::FS_COMMIT_CAP_NS`]）。
 pub fn lookup(h: Handle, path: &[u8]) -> Result<(), FsErr> {
     if h == 0 {
         return Err(FsErr::NoFs);
@@ -249,11 +338,13 @@ pub fn lookup(h: Handle, path: &[u8]) -> Result<(), FsErr> {
     let mut buf = [0u8; RPC_BUF];
     let txid = next_txid();
     let l = encode_lookup(&mut buf, txid, path).ok_or(FsErr::Rpc)?;
-    rpc_status(h, &mut buf, l, txid, FS_COMMIT_CAP_NS)
+    rpc_status(h, &mut buf, l, txid, op_cap(Op::Lookup))
 }
 
-/// MKDIR `<path>`（RAM 目录树；已存在 → Exists）。纯 RAM 面（fsmgr 不回落
-/// FAT）→ [`TIMEOUT_NS`]。
+/// MKDIR `<path>`（已存在 → Exists）。全大写 8.3 路径且父目录在 FAT 盘上时
+/// 服务端真落盘（写新目录簇、双 FAT、父目录项；父目录恰需长簇时更多），
+/// 帽同 [`crate::FS_COMMIT_CAP_NS`]（2026-12-09 起——此前沿用 10s 常规帽，是
+/// 2026-12-03 落盘化时漏改的）；小写名进 RAM 树，快路径不受影响。
 pub fn mkdir(h: Handle, path: &[u8]) -> Result<(), FsErr> {
     if h == 0 {
         return Err(FsErr::NoFs);
@@ -261,11 +352,12 @@ pub fn mkdir(h: Handle, path: &[u8]) -> Result<(), FsErr> {
     let mut buf = [0u8; RPC_BUF];
     let txid = next_txid();
     let l = encode_mkdir(&mut buf, txid, path).ok_or(FsErr::Rpc)?;
-    rpc_status(h, &mut buf, l, txid, TIMEOUT_NS)
+    rpc_status(h, &mut buf, l, txid, op_cap(Op::Mkdir))
 }
 
-/// UNLINK `<path>`：文件或**空**目录（非空目录 → NotEmpty）。→
-/// [`TIMEOUT_NS`]。
+/// UNLINK `<path>`：文件或**空目录**（非空目录 → NotEmpty）。FAT 面的删除
+/// 要走目录簇链判空（至多 16 簇）再落盘（目录项、双 FAT），帽同
+/// [`crate::FS_COMMIT_CAP_NS`]（2026-12-09 起，缘由同 [`mkdir`]）。
 pub fn unlink(h: Handle, path: &[u8]) -> Result<(), FsErr> {
     if h == 0 {
         return Err(FsErr::NoFs);
@@ -273,27 +365,53 @@ pub fn unlink(h: Handle, path: &[u8]) -> Result<(), FsErr> {
     let mut buf = [0u8; RPC_BUF];
     let txid = next_txid();
     let l = encode_unlink(&mut buf, txid, path).ok_or(FsErr::Rpc)?;
-    rpc_status(h, &mut buf, l, txid, TIMEOUT_NS)
+    rpc_status(h, &mut buf, l, txid, op_cap(Op::Unlink))
 }
 
-/// READDIR `<dir>`：子名 blob（NUL 连接）搬进 `buf[0..len]`（dirent_next
-/// 消费）；文件目标 → Bad。FAT 目录回落 = 链走查 → [`FS_COMMIT_CAP_NS`]。
-pub fn readdir(h: Handle, path: &[u8], buf: &mut [u8; RPC_BUF]) -> Result<usize, FsErr> {
+/// READDIR 一页（2026-11-29 分页刀）：请求带 `start`（目录内项序，0 = 首页）。
+/// 成功 = (子名 blob 长, 本页项数, more)：子名 blob（NUL 连接）落在
+/// `buf[0..len]`，类型字节数组（每名一字节 TYPE_FILE/TYPE_DIR，与名同序）
+/// 紧随其后 `buf[len..len+cnt]`。文件目标 → Bad；FAT 目录回落 = 链走查
+/// → [`crate::FS_COMMIT_CAP_NS`]。整目录的循环取用 [`readdir_each`]。
+pub fn readdir_page(
+    h: Handle,
+    path: &[u8],
+    start: u32,
+    buf: &mut [u8; RPC_BUF],
+) -> Result<(usize, usize, bool), FsErr> {
     if h == 0 {
         return Err(FsErr::NoFs);
     }
+    let t = now();
+    if t == 0 {
+        return Err(FsErr::Rpc);
+    }
     let txid = next_txid();
-    let l = encode_readdir(buf, txid, path).ok_or(FsErr::Rpc)?;
-    let n = rpc(h, buf, l, txid, FS_COMMIT_CAP_NS).ok_or(FsErr::Rpc)?;
-    let (len, src) = match parse_reply_list(&buf[..n]).ok_or(FsErr::Rpc)? {
-        Ok(names) => {
-            let src = names.as_ptr() as usize - buf.as_ptr() as usize;
-            (names.len(), src)
-        }
+    let l = encode_readdir(buf, txid, path, start).ok_or(FsErr::Rpc)?;
+    let n = rpc(h, buf, l, txid, t + op_cap(Op::Readdir), false).ok_or(FsErr::Rpc)?;
+    let (nl, k, more) = match parse_reply_dir(&buf[..n]).ok_or(FsErr::Rpc)? {
+        Ok(p) => (p.names.len(), p.ty.len(), p.more),
         Err(st) => return Err(st_to_err(st)),
     };
-    buf.copy_within(src..src + len, 0);
-    Ok(len)
+    // 搬到缓冲头（调用方按 buf[0..nl] / buf[nl..nl+k] 取）：names 左移
+    // DIR_HDR 字节——目的区右端 nl 不超过 ty 源区左端 DIR_HDR + nl，不碰
+    // ty；再搬 ty。
+    buf.copy_within(DIR_HDR..DIR_HDR + nl, 0);
+    buf.copy_within(DIR_HDR + nl..DIR_HDR + nl + k, nl);
+    Ok((nl, k, more))
+}
+
+/// READDIR 全目录（严格串行会话内逐页取到 more=0）：每一项按目录内项序
+/// 交给 `sink(name, ty)`（ty = TYPE_FILE/TYPE_DIR）；sink 返回 false = 够
+/// 了，不再取后续页。任一页失败 → Err（此前已交给 sink 的项不收回——
+/// 调用方整体作废：libc opendir 失败、files 应用清空后报错）。循环本体
+/// 是纯函数 [`dir_each`]（宿主可测）。
+pub fn readdir_each<F>(h: Handle, path: &[u8], sink: F) -> Result<(), FsErr>
+where
+    F: FnMut(&[u8], u8) -> bool,
+{
+    let mut buf = [0u8; RPC_BUF];
+    dir_each(&mut buf, sink, |start, buf| readdir_page(h, path, start, buf))
 }
 
 /// STAT `<path>`：`(TYPE_FILE, 字节数)` / `(TYPE_DIR, 子项数)`——libc 的
@@ -303,10 +421,14 @@ pub fn stat(h: Handle, path: &[u8]) -> Result<(u8, u32), FsErr> {
     if h == 0 {
         return Err(FsErr::NoFs);
     }
+    let t = now();
+    if t == 0 {
+        return Err(FsErr::Rpc);
+    }
     let mut buf = [0u8; RPC_BUF];
     let txid = next_txid();
     let l = encode_stat(&mut buf, txid, path).ok_or(FsErr::Rpc)?;
-    let n = rpc(h, &mut buf, l, txid, FS_COMMIT_CAP_NS).ok_or(FsErr::Rpc)?;
+    let n = rpc(h, &mut buf, l, txid, t + op_cap(Op::Stat), false).ok_or(FsErr::Rpc)?;
     match parse_reply_stat(&buf[..n]).ok_or(FsErr::Rpc)? {
         Ok(r) => Ok(r),
         Err(st) => Err(st_to_err(st)),
@@ -314,17 +436,21 @@ pub fn stat(h: Handle, path: &[u8]) -> Result<(u8, u32), FsErr> {
 }
 
 /// 卷级几何/空闲真值（STATFS——C-2 刀 2，df/statfs 桩的原料；请求无路径
-/// 参：v1 单 FAT 卷、卷级）。帽 = [`FS_COMMIT_CAP_NS`]：服务端一次性走全
+/// 参：v1 单 FAT 卷、卷级）。帽 = [`crate::FS_COMMIT_CAP_NS`]：服务端一次性走全
 /// FAT 扇区 RPC（比单链走查更重的 worst 路径——「收侧帽按服务端 worst
 /// 路径成本定值」纪律，P6 A-6）。
 pub fn statfs(h: Handle) -> Result<Statfs, FsErr> {
     if h == 0 {
         return Err(FsErr::NoFs);
     }
+    let t = now();
+    if t == 0 {
+        return Err(FsErr::Rpc);
+    }
     let mut buf = [0u8; RPC_BUF];
     let txid = next_txid();
     let l = encode_statfs(&mut buf, txid).ok_or(FsErr::Rpc)?;
-    let n = rpc(h, &mut buf, l, txid, FS_COMMIT_CAP_NS).ok_or(FsErr::Rpc)?;
+    let n = rpc(h, &mut buf, l, txid, t + op_cap(Op::Statfs), false).ok_or(FsErr::Rpc)?;
     match parse_reply_statfs(&buf[..n]).ok_or(FsErr::Rpc)? {
         Ok(s) => Ok(s),
         Err(st) => Err(st_to_err(st)),

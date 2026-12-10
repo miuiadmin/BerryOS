@@ -614,8 +614,8 @@ enum Sec {
 
 // ---- SDK-1a 词表/值域（mkapp.py FS_SCOPES/NET_SCOPES/SEC_RE 镜像）----
 
-/// fs 作用域 v1 词表闭集（v2 增 `$appdata` 等 = add-only 扩表）。
-const FS_SCOPES: &[&[u8]] = &[b"rootfs"];
+/// fs 作用域闭集（v1: rootfs 全局共享 / $appdata 每应用私有 `/DATA/<APP_ID>/`）。
+const FS_SCOPES: &[&[u8]] = &[b"rootfs", b"$appdata"];
 /// net 作用域 v1 词表闭集。
 const NET_SCOPES: &[&[u8]] = &[b"client"];
 /// [security] 值域长度帽（字符集 `[a-z0-9-]`）。
@@ -1866,10 +1866,12 @@ stack_pages = 16
     // 28. fs 作用域：词表内过；词表外/空元素/多元素/非数组一律 bad scope。
     #[test]
     fn fs_scope() {
-        let s = BASE.replace("console = true", "console = true\nfs = [\"rootfs\"]");
-        let m = ok(&s);
-        assert_eq!(m.fs, Some("rootfs"));
-        for v in ["tmpfs", "$appdata", ""] {
+        for v in ["rootfs", "$appdata"] {
+            let s = BASE.replace("console = true", &format!("console = true\nfs = [\"{v}\"]"));
+            let m = ok(&s);
+            assert_eq!(m.fs, Some(v));
+        }
+        for v in ["tmpfs", "$system", ""] {
             let s = BASE.replace("console = true", &format!("console = true\nfs = [\"{v}\"]"));
             assert_eq!(bad(&s).reason_str(), "bad scope", "fs = {v:?}");
         }
@@ -2307,6 +2309,10 @@ stack_pages = 16
         // F3 +net（单独形态）
         let f3 = f0.replace("console = true", "console = true\nnet = [\"client\"]");
         assert_eq!(ok(&f3).net, Some("client"));
+
+        // F3b +fs=["$appdata"]（每应用目录私有沙箱词）
+        let f_appdata = format!("{f0}fs = [\"$appdata\"]\n");
+        assert_eq!(ok(&f_appdata).fs, Some("$appdata"));
 
         // F4 +[security]（尾部追加；ADR #82 V3 起三键形）
         let f4 = format!(

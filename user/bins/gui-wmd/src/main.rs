@@ -44,6 +44,10 @@
 //! 零新鲜度损失——serve 单线程，中继透传（present/hdi RPC）阻塞期间不可
 //! 能处理另一 CREATE/SET，TABLE_GET/TABLE_WAIT 应答携带的快照与请求到达
 //! 时表态一致；gfxdemo 期 wm 客户端恰一个（严格串行 RPC 更无并发两请求）。
+//! **present 让位队列（GUI 根修 D03）**：闸门判 Busy 的 SUBMIT 不快答，进
+//! [`WaitQueue`] 等属主事务收口——serve 顶在每次 on_wm 返回后的回环顶先服务
+//! 队首（闸口放行即转发，先于一切新到请求），队首在席时等待帽夹到属主租约
+//! 到期（挂死属主由队首的 DrainForward 抢占）；条目的通道摘表即弃置。
 //! **K1 I1 起 per-app 多客户端成为常态**（launcher + 各 [ui] app 独占
 //! 通道）：中继阻塞期间对端可变更表 → TABLE_GET 应答快照与「请求到达
 //! 时」表态可能有出入（新鲜度窗口 = 一次中继时长）；某 app 的长 park
@@ -64,16 +68,21 @@
 use berry_guiproto as gp;
 #[cfg(target_os = "linux")]
 use berry_sys::{
-    berry_channel_create, berry_channel_recv, berry_channel_send, berry_clock_read,
+    berry_boot_event, berry_channel_create, berry_channel_recv, berry_channel_send, berry_clock_read,
     berry_handle_close, berry_handle_duplicate, berry_object_wait_many,
-    berry_object_wait_one, Handle, BERRY_ERR_AGAIN, BERRY_ERR_BUSY, BERRY_ERR_TIMEDOUT,
-    CLOCK_MONOTONIC, RIGHT_TRANSFER, SIGNAL_READABLE, SIGNAL_WRITABLE,
+    berry_object_wait_one, berry_thread_yield, Handle, BERRY_ERR_AGAIN, BERRY_ERR_BAD_STATE,
+    BERRY_ERR_BUSY, BERRY_ERR_TIMEDOUT, CLOCK_MONOTONIC, RIGHT_DUPLICATE, RIGHT_READ, RIGHT_TRANSFER, SIGNAL_READABLE,
+    SIGNAL_WRITABLE,
 };
+// 开机双模式（契约 §6.1 第 22 行）：就绪点投 `SYS_WMD`——阶段号取 berry-telface
+// 的号镜像（内核车道 `berry_boot_event` 文档所指，与 berry-bootprogress::stage 同值互钉）。
+#[cfg(target_os = "linux")]
+use berry_telface::STAGE_SYS_WMD;
 
 #[cfg(target_os = "linux")]
 use gui_wmd::{AppRecv, Port, SendEvtStatus};
 #[cfg(target_os = "linux")]
-use gui_wmd::presarb::{self, ArbGate, PresentArb, PresentOp};
+use gui_wmd::presarb::{self, ArbGate, PresentArb, PresentOp, WaitQueue};
 #[cfg(target_os = "linux")]
 use gui_wmd::relay::{self, Domain, RelayIo, RelayState};
 #[cfg(target_os = "linux")]
@@ -190,6 +199,7 @@ impl RelayIo for ChanPort {
         match s {
             0 => relay::ChSend::Sent,
             BERRY_ERR_BUSY => relay::ChSend::Busy,
+            BERRY_ERR_BAD_STATE => relay::ChSend::Dead,
             s => relay::ChSend::Err(s),
         }
     }
@@ -228,6 +238,9 @@ impl RelayIo for ChanPort {
 impl Port for ChanPort {
     fn now_ns(&mut self) -> u64 {
         now_ns()
+    }
+    fn trace(&mut self, line: &str) {
+        println!("{line}");
     }
     fn send(&mut self, ch: Handle, rep: &[u8]) {
         send_rep(ch, rep)
@@ -285,6 +298,22 @@ impl Port for ChanPort {
             None
         }
     }
+    fn dup_read_hold(&mut self, h: Handle) -> Option<Handle> {
+        let mut alias = 0 as Handle;
+        if berry_handle_duplicate(h, RIGHT_READ | RIGHT_TRANSFER | RIGHT_DUPLICATE, &mut alias) == 0 && alias != 0 {
+            Some(alias)
+        } else {
+            None
+        }
+    }
+    fn dup_read_send(&mut self, h: Handle) -> Option<Handle> {
+        let mut alias = 0 as Handle;
+        if berry_handle_duplicate(h, RIGHT_READ | RIGHT_TRANSFER, &mut alias) == 0 && alias != 0 {
+            Some(alias)
+        } else {
+            None
+        }
+    }
     fn close(&mut self, h: Handle) {
         let _ = berry_handle_close(h);
     }
@@ -306,23 +335,26 @@ impl Port for ChanPort {
 /// present 1..=8 → **presarb 单飞闸门后** present_cli 透传（refresh 刀3
 /// A6：0x07 INPUT_PULSE 入域；刀4 P3：0x08 FRAME_TIMING 入域——呈现回执
 /// 查询面；云桌面根治刀：SUBMIT/RELEASE 事务边界 op 受属主闸门——他客
-/// 户端事务在途 ST_BUSY 快答不转发〔随行关收，alias 未达 guifbd 零孤儿〕，
+/// 户端事务在途时不转发：SUBMIT 进让位队列等属主事务收口（GUI 根修 D03），
+/// 队满与非属主 RELEASE 快答 ST_BUSY〔随行关收，alias 未达 guifbd 零孤儿〕，
 /// 属主挂死租约帽外先 drain_orphans 清场再放行）；hdi 0x40..=0x45 →
 /// hdi_cli 透传（refresh 刀1-6：0x44 PANEL_CAPS / 0x45 VBLANK_TIMING
 /// 入域；桌面客户端只用 PANEL_CAPS 即答面——v1 不入闸门）；**0x69 ATTACH
 /// 在 wm 域分发之前开口**（恰 1B + 随行恰 1 执法在本层——table::
 /// handle_wm 的零随行一刀切门之前，wm 域唯一合法随行 op：随行 = 对端
 /// srv 端，迁入 apps 表，ack/ST_FULL 经新通道回）；wm 0x60..=0x7F →
-/// 本地表处理（0x60..=0x6A 十一枚中十枚：GETINFO/CREATE/DESTROY/SET/
+/// 本地表处理（0x60..=0x6C 十三枚中十一枚：GETINFO/CREATE/DESTROY/SET/
 /// TABLE_GET/TABLE_WAIT + 波3 FOCUS 0x66/BACK 0x67/SUBSCRIBE 0x68 + K1
-/// DETACH 0x6A；0x6B..=0x7F 未定形 → 1B ST_BAD）；**其余一切 op（含
+/// DETACH 0x6A + 根修 SESSION 0x6C + SNAPSHOT 0x6D + 安全区契约 INSETS 0x6E/
+/// BAR_STYLE 0x6F/SCROLL_TOP 0x70；0x6B ATTACH_ROLE 在上方自有开口；0x71..=0x7F 未定形 → 1B
+/// ST_BAD）；**其余一切 op（含
 /// 0x20..=0x22 input 域错投、0x90..=0x9F 事件帧型错投）→ 1B ST_BAD +
 /// close 随行**。`ch` = 帧来源通道（wm_srv 或 app 通道——应答参数化回
 /// 它，多客户端隔离的结构基础；present 属主身份也以此为本）。中继臂过
 /// [`RelayState`]（毒化账跨轮驻留——serve 循环持单例）+ [`PresentArb`]
-/// （单飞属主账）。
+/// （单飞属主账）+ [`WaitQueue`]（Busy 的 SUBMIT 让位队列）。
 #[cfg(target_os = "linux")]
-fn on_wm(table: &mut WmTable, rstate: &mut RelayState, arb: &mut PresentArb,
+fn on_wm(table: &mut WmTable, rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueue,
          present_cli: Handle, hdi_cli: Handle, ch: Handle, msg: &[u8], hs: &[Handle]) {
     match msg.first() {
         Some(&op) if (gp::OP_GETINFO..=gp::OP_FRAME_TIMING).contains(&op) => {
@@ -342,32 +374,13 @@ fn on_wm(table: &mut WmTable, rstate: &mut RelayState, arb: &mut PresentArb,
                 st_rep(ch, gp::ST_BUSY);
                 return;
             }
-            match arb.gate(now_ns(), ch, pop) {
-                ArbGate::Busy => {
-                    // 他客户端事务在途（租约窗内）——快答不转发（alias
-                    // 零孤儿面；客户端 pump 侧步进重试）。
-                    close_all(hs);
-                    st_rep(ch, gp::ST_BUSY);
-                }
-                ArbGate::DrainForward => {
-                    // 属主挂死/空闲帽外——先代发 RELEASE_WAIT 清场（held/
-                    // parked 残留全量回收 + owner=None），成则放行本请求。
-                    // 毒化在席 = 清场禁发（协议配对红线）——ST_BUSY 降级，
-                    // serve 顶既有清淤路自愈后再试。
+            if pop == PresentOp::Submit && !hs.is_empty() {
+                if let Some(sid) = gp::parse_submit_surface_id(msg) {
                     let mut port = ChanPort;
-                    if presarb::drain_orphans(rstate, arb, &mut port, Domain::Present, present_cli) {
-                        arb.on_sent(now_ns(), ch, PresentOp::Release);
-                        relay_dispatch(rstate, arb, Domain::Present, ch, pop, present_cli, msg, hs);
-                    } else {
-                        println!("gui-wmd: presarb drain 未成（毒化/帽到点——快答 ST_BUSY present）");
-                        close_all(hs);
-                        st_rep(ch, gp::ST_BUSY);
-                    }
-                }
-                ArbGate::Forward => {
-                    relay_dispatch(rstate, arb, Domain::Present, ch, pop, present_cli, msg, hs);
+                    table.record_frame(&mut port, ch, sid, hs[0]);
                 }
             }
+            present_gate(rstate, arb, wq, present_cli, ch, msg, hs, pop);
         }
         Some(&op) if (gp::OP_REG_VBLANK..=gp::OP_VBLANK_TIMING).contains(&op) => {
             // hdi 域不入闸门（PresentOp::Other 只作属主活跃刷新面——owner
@@ -385,6 +398,25 @@ fn on_wm(table: &mut WmTable, rstate: &mut RelayState, arb: &mut PresentArb,
                 st_rep(ch, gp::ST_BAD);
             }
         }
+        // 0x6B 带角色挂接（GUI 根修——桌面壳经它认出）：控制通道门、恰 2B +
+        // 随行恰 1、畸形 ST_BAD + close 随行、ack（携会话号）走新通道——四件
+        // 全在 WmTable::attach_role_dispatch（第二轮驳斥：门在策略核才进 host
+        // 单测面）。
+        Some(&op) if op == gp::OP_WM_ATTACH_ROLE => {
+            let mut port = ChanPort;
+            table.attach_role_dispatch(&mut port, ch, msg, hs);
+        }
+
+        // 0x6A 死亡面诊断行（wmd 收割断链刀验收面）：DETACH = 死 app 的
+        // per-app 通道注销到达（svcmgr app_reap_tail 恒发），摘表 + 关
+        // 端点 + 销僵尸窗在 table::app_detach（0x6A 帧的既有分发臂）。
+        // 每轮 recycle 恰一行 = wmd 侧收割可数面（对拍 svcmgr 侧
+        // `eco: app … killed` 行）。
+        Some(&op) if op == gp::OP_WM_DETACH => {
+            println!("WMDEAD ok detach");
+            let mut port = ChanPort;
+            table.handle_wm(&mut port, ch, msg, hs);
+        }
         Some(&op) if (gp::OP_WM_GETINFO..=0x7F).contains(&op) => {
             let mut port = ChanPort;
             table.handle_wm(&mut port, ch, msg, hs);
@@ -392,6 +424,69 @@ fn on_wm(table: &mut WmTable, rstate: &mut RelayState, arb: &mut PresentArb,
         _ => {
             close_all(hs);
             st_rep(ch, gp::ST_BAD);
+        }
+    }
+}
+
+/// present 域闸门裁决与动作（新到请求与让位队首共用）：Busy 的 SUBMIT 按
+/// [`presarb::busy_action`] 入让位队列不快答（队满、同通道重复入队失败 → 退回快答
+/// ST_BUSY）；非属主 RELEASE 的 Busy（boot 跨代清账）与域毒化在席仍快答；
+/// DrainForward/Forward 同原面。
+#[cfg(target_os = "linux")]
+fn present_gate(rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueue,
+                present_cli: Handle, ch: Handle, msg: &[u8], hs: &[Handle], pop: PresentOp) {
+    match arb.gate(now_ns(), ch, pop) {
+        ArbGate::Busy => {
+            if presarb::busy_action(pop, rstate.poisoned(Domain::Present)) == presarb::BusyAction::Enqueue
+                && wq.push(now_ns(), ch, msg, hs)
+            {
+                return; // 入队：应答推迟到属主事务收口（serve 顶服务队首）
+            }
+            // 他客户端事务在途（租约窗内）——快答不转发（alias 零孤儿面；
+            // 客户端 pump 侧步进重试）。
+            close_all(hs);
+            st_rep(ch, gp::ST_BUSY);
+        }
+        ArbGate::DrainForward => {
+            // 属主挂死/空闲帽外——先代发 RELEASE_WAIT 清场（held/parked
+            // 残留全量回收 + owner=None），成则放行本请求。毒化在席 = 清场
+            // 禁用（协议配对红线）——ST_BUSY 降级，serve 顶既有清淤路自愈
+            // 后再试（队首条目留在队里）。
+            let mut port = ChanPort;
+            if presarb::drain_orphans(rstate, arb, &mut port, Domain::Present, present_cli) {
+                arb.on_sent(now_ns(), ch, PresentOp::Release);
+                relay_dispatch(rstate, arb, Domain::Present, ch, pop, present_cli, msg, hs);
+            } else {
+                println!("gui-wmd: presarb drain 未成（毒化/帽到点——快答 ST_BUSY present）");
+                close_all(hs);
+                st_rep(ch, gp::ST_BUSY);
+            }
+        }
+        ArbGate::Forward => {
+            relay_dispatch(rstate, arb, Domain::Present, ch, pop, present_cli, msg, hs);
+        }
+    }
+}
+
+/// 让位队列服务（serve 顶、每次 on_wm 返回后的回环顶——属主事务收口的下一拍
+/// 即到）：每一步的裁决在 [`presarb::wait_serve_step`]（纯逻辑、host 单测盖住：
+/// 弃置已摘表的通道、闸口放行即出队转发、其余留队），本函数只做 I/O——弃置
+/// 时随行 alias 关收，放行时打一行非标记证据（等待时长 = 入队到转发）再走
+/// [`present_gate`]（DrainForward 在那里清场抢占），Hold 即收。
+#[cfg(target_os = "linux")]
+fn serve_waiters(table: &WmTable, rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueue,
+                 present_cli: Handle, wm_srv: Handle) {
+    loop {
+        match presarb::wait_serve_step(arb, wq, rstate.poisoned(Domain::Present), wm_srv, |c| app_alive(table, c), now_ns()) {
+            presarb::WaitStep::Discard(e) => {
+                close_all(&e.hs[..e.nh]);
+                println!("gui-wmd: 让位弃置 ch={}（通道已摘）", e.ch);
+            }
+            presarb::WaitStep::Release(e) => {
+                println!("gui-wmd: 让位放行 ch={} wait_ms={}", e.ch, now_ns().saturating_sub(e.enq_ns) / 1_000_000);
+                present_gate(rstate, arb, wq, present_cli, e.ch, &e.msg[..e.len], &e.hs[..e.nh], PresentOp::Submit);
+            }
+            presarb::WaitStep::Hold => break,
         }
     }
 }
@@ -525,13 +620,22 @@ fn main() {
     // WAIT(0) 恒立即答；epoch = 启动单调钟派生 u8——无持久化下唯一跨
     // 启动区分源）。
     let mut table = WmTable::new(info.display_w as u16, info.display_h as u16, now_ns());
+    // 控制通道登记（GUI 根修第二轮）：带角色挂接与会话寻址只许从 wm_srv
+    // （svcmgr 的 dup 源）到达。
+    table.set_control_channel(wm_srv);
     // 中继毒化账（停摆根治刀 §1.2——present/hdi 独立标记，跨轮驻留）。
     let mut rstate = RelayState::new();
     // present 单飞仲裁账（云桌面根治刀——单事务属主 + 租约 + 死亡对账）。
     let mut arb = PresentArb::new();
+    // present 让位队列（GUI 根修 D03——Busy 的 SUBMIT 等属主事务收口）。
+    let mut wq = WaitQueue::new();
 
     // —— 启动序⑤：诊断行转 serve（小写 wmd 前缀——永不进 MARKERS）。
     println!("gui-wmd: up");
+    // 开机事件环（契约 §6.1 第 22 行「SYS_WMD | gui-wmd | 就绪」）：与 `gui-wmd: up`
+    // 同一时刻投一条——本进程由 svcmgr 经 SpawnSpec.boot_role 授予角色；返回非零
+    // 一律忽略（无角色 -EACCES / 老内核无 0x43 号），零新增串口行。
+    let _ = berry_boot_event(0, STAGE_SYS_WMD, 0);
 
     // —— serve poll-first：每轮顶 = ⓪poisoned 通道非阻塞清淤（§1.2——
     // 清到即丢+诊断行+解污染）+ 返回兜底软定时检查 + 事件通道收割
@@ -539,6 +643,18 @@ fn main() {
     // apps 通道段确定性轮询（各路至多一条）；全 EAGAIN 才 wait_many 并等
     // （deadline 进调用本身）。命中/到点皆回环顶重询（poll-first 无丢唤醒）。
     loop {
+        // ⓪.minus 排水泵（wmd 收割断链刀，2026-11-23 定谳）：每圈一次协作
+        // yield——`yield_now` 的 CPU0 尾部 drain（REAPQ Task Box/内核栈 +
+        // HT_DRAINQ 死进程表拆链 → Process/Vmar/VMO 释链）是「环形忙转下
+        // idle 可能长期不来」的既定兜底面（sched.rs yield 尾注）。GUI 常驻
+        // 集下存在永不阻塞的 UNSPEC 任务（实测 picks ~100/s 恒续、runqueue
+        // 永不空——idle_loop 排水点结构性饿死），死 app 的退出尾账
+        // （terminate → 退出钩子 → HT_DRAINQ 移交）无人收口 ⇒ 每轮 recycle
+        // 漏一个 Process（PROCESS_LIVE 单调爬顶 64 帽）+ 整幅子 AS
+        // （frame VMO 469 页 + 像 VMO 18 页 ≈ 487 页/轮）。wmd 常驻且 serve
+        // 每圈必经此处 = 死亡拍后一圈内排水闭合。yield 自身零语义（无可跑
+        // 任务即返）；排水的重活（AS 拆链）只在真有死者时发生。
+        let _ = berry_thread_yield();
         // ⓪ poisoned 清淤（健康期 Clean fast path 零 I/O）。
         match rstate.drain(&mut port, Domain::Present, present_cli) {
             relay::DrainStale::Cleared => {
@@ -576,8 +692,12 @@ fn main() {
                 }
             }
         }
+        // 让位队列服务（GUI 根修 D03）：属主事务收口后的回环顶先于一切新到请求。
+        if !wq.is_empty() {
+            serve_waiters(&table, &mut rstate, &mut arb, &mut wq, present_cli, wm_srv);
+        }
         if let Some((msg, hs)) = poll(wm_srv) {
-            on_wm(&mut table, &mut rstate, &mut arb, present_cli, hdi_cli, wm_srv, &msg.0[..msg.1], &hs.0[..hs.1]);
+            on_wm(&mut table, &mut rstate, &mut arb, &mut wq, present_cli, hdi_cli, wm_srv, &msg.0[..msg.1], &hs.0[..hs.1]);
             continue;
         }
         if let Some((msg, hs)) = poll(push_srv) {
@@ -587,7 +707,7 @@ fn main() {
         // apps 轮询段（K1 I1）：一路至多一帧（串行 RPC 纪律同上；命中帧
         // 同走 on_wm——应答参数化回该通道；病态通道在段内 close+摘表）。
         if let Some(f) = table.poll_apps(&mut port) {
-            on_wm(&mut table, &mut rstate, &mut arb, present_cli, hdi_cli, f.ch, &f.msg[..f.n], &f.hs[..f.nh]);
+            on_wm(&mut table, &mut rstate, &mut arb, &mut wq, present_cli, hdi_cli, f.ch, &f.msg[..f.n], &f.hs[..f.nh]);
             continue;
         }
         // wait 集 = [wm_srv, push_srv] + 事件通道（属主+订阅者）+ apps，
@@ -610,6 +730,14 @@ fn main() {
         }
         if need > WAIT_SET_MAX {
             n = WAIT_SET_MAX;
+            deadline = deadline.min(now + WMD_EVT_OVERFLOW_POLL_NS);
+        }
+        // 让位队首在席：等待帽夹到属主租约到期（presarb::clamp_to_lease）——
+        // 挂死属主不被等成永久，到点回环顶的闸门判 DrainForward，抢占清场后
+        // 放行队首。
+        deadline = presarb::clamp_to_lease(deadline, now, wq.oldest_enq_ns(), arb.lease_expiry_ns());
+        // 有欠发的可见性事件：短帽回环重试（属主排空通道后补发）。
+        if table.has_vis_pending() {
             deadline = deadline.min(now + WMD_EVT_OVERFLOW_POLL_NS);
         }
         let mut idx = 0usize;

@@ -13,7 +13,12 @@
 //! 块布局：`[Block 头 16B | payload]`，`size` 记 payload 字节数。
 
 use core::ptr;
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+use berry_sys::{
+    berry_handle_close, berry_vmar_map, berry_vmo_commit, berry_vmo_create, RIGHT_READ,
+    RIGHT_WRITE,
+};
 
 use crate::{c_int, c_void, size_t};
 
@@ -24,6 +29,11 @@ pub const HEAP_SIZE: usize = if cfg!(feature = "heap-4m") {
 } else {
     1024 * 1024
 };
+
+/// 动态 VMAR 堆增长单次最小粒度（256 KiB）与单进程增长上限（32 MiB，防失控耗尽系统帧）。
+const VMAR_CHUNK_MIN: usize = 256 * 1024;
+const DYNAMIC_HEAP_MAX: usize = 32 * 1024 * 1024;
+static DYNAMIC_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// 堆互斥（futex 化：0 = 空、1 = 持有）。**不可重入**——持锁路径只走
 /// inner_* 私函数，public 面（malloc/free/…）不得嵌套互调。
@@ -128,8 +138,86 @@ unsafe fn inner_malloc(n: usize) -> *mut u8 {
             prev = cur;
             cur = (*cur).next;
         }
+        // 静态 .bss 堆耗尽时按需向内核申请严格 W^X（RW-only）的动态 VMAR 堆块。
+        if grow_vmar_heap(need) {
+            return inner_malloc_no_grow(need);
+        }
         ptr::null_mut()
     }
+}
+
+/// 仅扫描既有空闲链表（不递归扩堆）。
+unsafe fn inner_malloc_no_grow(need: usize) -> *mut u8 {
+    unsafe {
+        let mut prev: *mut Block = ptr::null_mut();
+        let mut cur = FREE_HEAD;
+        while !cur.is_null() {
+            let min_split = need + core::mem::size_of::<Block>() + 32;
+            if (*cur).size >= need {
+                if (*cur).size >= min_split {
+                    let rest = (block_payload(cur) as *mut Block).add(need / core::mem::size_of::<Block>());
+                    (*rest).size = (*cur).size - need - core::mem::size_of::<Block>();
+                    (*rest).next = (*cur).next;
+                    if prev.is_null() {
+                        FREE_HEAD = rest;
+                    } else {
+                        (*prev).next = rest;
+                    }
+                    (*cur).size = need;
+                } else if prev.is_null() {
+                    FREE_HEAD = (*cur).next;
+                } else {
+                    (*prev).next = (*cur).next;
+                }
+                (*cur).next = ptr::null_mut();
+                return block_payload(cur);
+            }
+            prev = cur;
+            cur = (*cur).next;
+        }
+        ptr::null_mut()
+    }
+}
+
+/// 通过 `vmo_create` + `vmo_commit` + `vmar_map(RW)` 扩展动态堆块并插回空闲链。
+/// `free_insert` 仅在 `block_end(prev) == b` 时合并，物理/虚拟不连续的扩展块不会误合并。
+unsafe fn grow_vmar_heap(need: usize) -> bool {
+    let hv = crate::io::self_vmar_h();
+    if hv == 0 {
+        return false;
+    }
+    let min_bytes = match need.checked_add(core::mem::size_of::<Block>()) {
+        Some(v) => v,
+        None => return false,
+    };
+    let aligned = (min_bytes + 4095) & !4095;
+    let chunk = aligned.max(VMAR_CHUNK_MIN);
+    let cur_dyn = DYNAMIC_BYTES.load(Ordering::Relaxed);
+    if cur_dyn.saturating_add(chunk) > DYNAMIC_HEAP_MAX {
+        return false;
+    }
+    let mut vmo: berry_sys::Handle = 0;
+    if berry_vmo_create(chunk as u64, 0, &mut vmo) != 0 || vmo == 0 {
+        return false;
+    }
+    if berry_vmo_commit(vmo, 0, chunk as u64) != 0 {
+        let _ = berry_handle_close(vmo);
+        return false;
+    }
+    let mut va: usize = 0;
+    let mapped = berry_vmar_map(hv, 0, vmo, 0, &mut va, chunk, RIGHT_READ | RIGHT_WRITE);
+    let _ = berry_handle_close(vmo);
+    if mapped != 0 || va == 0 {
+        return false;
+    }
+    DYNAMIC_BYTES.fetch_add(chunk, Ordering::Relaxed);
+    unsafe {
+        let blk = va as *mut Block;
+        (*blk).size = chunk - core::mem::size_of::<Block>();
+        (*blk).next = ptr::null_mut();
+        free_insert(blk);
+    }
+    true
 }
 
 #[no_mangle]
@@ -188,7 +276,7 @@ pub extern "C" fn realloc(p: *mut c_void, n: size_t) -> *mut c_void {
 #[no_mangle]
 pub extern "C" fn calloc(n: size_t, sz: size_t) -> *mut c_void {
     let bytes = match n.checked_mul(sz) {
-        Some(b) if b <= HEAP_SIZE => b,
+        Some(b) if b <= HEAP_SIZE + DYNAMIC_HEAP_MAX => b,
         _ => {
             crate::set_errno(crate::ENOMEM);
             return ptr::null_mut();
@@ -253,5 +341,6 @@ pub fn heap_free_bytes() -> usize {
 
 /// 堆占用字节数（T-1：只读导出——pthread 自检/容量观测面）。
 pub fn used() -> usize {
-    HEAP_SIZE - heap_free_bytes()
+    let total = HEAP_SIZE + DYNAMIC_BYTES.load(Ordering::Relaxed);
+    total.saturating_sub(heap_free_bytes())
 }

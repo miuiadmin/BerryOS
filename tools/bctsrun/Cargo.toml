@@ -2,6 +2,7 @@
 name = "bctsrun"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
 
 # 彻底 Rust 化轨道 b 层 #7 刀序末档（bcts-run）首刀：Tier 1 冻结件 schema
 # 校验器镜像（PYEOF①段 = tools/bcts/t1_check.py 现役单源）。独立小工作区
@@ -9,6 +10,10 @@ edition = "2021"
 # 零外部依赖纯 std。
 
 [dependencies]
+
+# 十五刀（步⑤结果包编排面）：SHA-256 摘要 = mkapp cpio::sha256_hex 单解释器
+# 直连（berryassemble anchor 先例——path 依赖纯 std，零外部依赖纪律不破）。
+mkapp = { path = "../mkapp" }
 
 # 独立小工作区（根 workspace 逃逸——mkcpio/mkapp/berryassemble 同款纪律）。
 [workspace]

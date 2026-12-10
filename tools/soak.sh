@@ -49,10 +49,16 @@
 # 冲突死状 = client 重试环打满 240s 总帽 FAIL（boot 尾收口处 loud）。
 # 调试：SOAK_KEEP_LOG=1 保留串口日志不删（成功也留；FAIL 恒留）。
 set -u
+export LC_ALL=C # 语区钉（2026-12-05，markers.sh 自检机查）：BSD grep/tr 在 UTF-8 语区遇串口非法字节会漏判标记或截断摘录——按字节判。
 
 # 内核路径解析收敛在 paths.sh（单一事实源，justfile/CI 同源；含非交互 PATH 修补）。
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 cd "$SCRIPT_DIR/.."
+# 致命行零次（反向标记）助手单源 tools/markers.sh 的 kernel_panic_check：boot
+# 覆盖与心跳轮询里见致命行即红（soak-smp.sh 同款）——只数标记、只看 QEMU 活
+# 不活的门对内核停机零鉴别力：停机只停当核，他核续跑，QEMU 照常活着。
+# source 只落定义，无副作用。
+source "$SCRIPT_DIR/markers.sh"
 source "$SCRIPT_DIR/paths.sh"
 KERNEL=$(berryos_kernel debug)
 
@@ -236,10 +242,21 @@ SKT_LOG=$(mktemp "${TMPDIR:-/tmp}/berryos-sktclient.XXXXXX")
   exec python3 tools/evsclient.py 18083 SKT ) > "$SKT_LOG" 2>&1 &
 SKT_PID=$!
 
+# fw_cfg 多卷发现环（smoke.sh 同款：rootfs0..9 连续前缀拼接，缺席回落旧名单
+# 单卷；soak-smp.sh 同改——A1-3b 多卷产链之后旧名单的单卷 rootfs.cpio 超过单卷帽，
+# 内核打 `ROOTFS vmo=none`、生态标记永远到不了）。
+FWCFG=""
+vi=0
+while [ -f "rootfs$vi.cpio" ]; do
+  FWCFG="$FWCFG -fw_cfg name=opt/berry/rootfs$vi,file=rootfs$vi.cpio"
+  vi=$((vi+1))
+done
+[ -n "$FWCFG" ] || FWCFG="-fw_cfg name=opt/berry/rootfs,file=rootfs.cpio"
+
 # —— QEMU（run-rootfs 全量形态 + soak 门控键；stdin /dev/null）——
 echo "soak: QEMU 启动（$MINUTES 拍；首拍帽 ${FIRST_BEAT_CAP}s / 单拍帽 ${PER_BEAT_CAP}s / 总帽 ${TOTAL_CAP}s）"
 "$QEMU" -machine virt -cpu cortex-a72 -m 128M -nographic -kernel "$KERNEL" \
-  -fw_cfg name=opt/berry/rootfs,file=rootfs.cpio \
+  $FWCFG \
   -fw_cfg name=opt/berry/soak,string=1 \
   -global virtio-mmio.force-legacy=false \
   -drive if=none,id=drv0,format=raw,file=disk.soak.img,cache.writeback=off \
@@ -261,6 +278,7 @@ t0=$(date +%s)
 COVER=("SOAK gate on" "ECO ok" "VIRTIO ok" "SKT ok n=" "FAT ok n=" "NET ok ping=" "DNS ok addr=" "TCP ok echo=" "TCPS ok echo=" "EVS ok n=2")
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 提前退出（boot 期崩溃？）"
+  kernel_panic_check "soak boot" "$LOG"
   missing=""
   for m in "${COVER[@]}"; do
     grep -aqF "$m" "$LOG" || missing="${missing:+$missing }$m"
@@ -314,6 +332,7 @@ summary="(无拍)"
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null \
     || fail "QEMU 中途退出（崩溃/panic？——心跳表与日志尾部见上）"
+  kernel_panic_check "soak" "$LOG"
   now=$(date +%s)
   [ $(( now - tq )) -gt "$TOTAL_CAP" ] && fail "总帽 ${TOTAL_CAP}s 破（已收 ${last_n}/${MINUTES} 拍）"
   n=$(beats_raw | wc -l | tr -d ' ')

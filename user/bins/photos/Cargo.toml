@@ -26,14 +26,11 @@ license = "Apache-2.0"
 [workspace]
 
 [dependencies]
-# heap-4m：样张 slab `vec![0u32; PHOTO_N*PHOTO_PX]` = 12×240×240×4 =
-# 2'764'800B，默认 1MiB 静态堆（berry-libc alloc.rs HEAP_SIZE）分配即 abort
-#（`memory allocation of 2764800 bytes failed`）；launcher 同款 feature 提档
-# 4MiB（slab 2.64MiB + UiMain 等仍 < 4MiB）。
-berry-libc = { path = "../../berry-libc", features = ["heap-4m"] }
-berry-sys = { path = "../../berry-sys" }
-berry-guiproto = { path = "../../berry-guiproto" }
-berry-ui = { path = "../../berry-ui" }
+# 十维 S2（ui-sdk 设计第七节）：GUI 运行时收编进 berry-sdk::gui、相册持久化走
+# berry-sdk::storage——本应用不再直接依赖 berry-libc / berry-sys / berry-appwin / berry-guiproto。
+# 样张像素板启动期一次性堆置 2'764'800B——须经 SDK 透传的 heap-4m 档（默认 1MiB 堆分配即 abort）。
+berry-sdk = { path = "../../berry-sdk", features = ["heap-4m"] }
+berry-ui = { path = "../../berry-ui", features = ["vector"] }
 berry-gfx = { path = "../../berry-gfx" }
 
 [profile.release]

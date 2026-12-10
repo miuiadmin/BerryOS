@@ -1,0 +1,15 @@
+[package]
+name = "berry-rspproto"
+version.workspace = true
+edition = "2021"
+# devtools §一（.agents/plans/devtools/design.md 契约一条款 2「内核级早期联调桩 kgdb-stub」
+# 与条款 1 的四类调试异常）：GDB 远程串行协议（RSP）的编解码纯核——帧层是 `$body#cs` 帧
+# （两位十六进制校验和）、`}` 转义、`+`/`-` 应答、粘包切分与半包续读状态；包体层是 `?`、
+# `g`、`G`、`m`、`M`、`c`、`s`、`D`、`qSupported`、`Z`/`z` 请求包的解析与拒包应答（空包、
+# `OK`、`E NN`）、停止应答（`T` 包）的编解码；另有 AArch64 寄存器号位。no_std 零堆分配，
+# 畸形与截断输入零 panic 且 loud 拒。客机 debugserver 与内核 kgdb-stub 共用这一份协议单源。
+# 家族形态照 berry-aiproto（纯函数、零 unsafe、零依赖、零 IO）；cfg_attr(not(test), no_std)：
+# 库本体 no_std（workspace none-target 全量构建可编），test 构建放开 std 仅为测试挂具。
+# host 测试经 justfile test-host 显式行跑。
+description = "BerryOS GDB remote serial protocol core: framing, request packets with reject replies, stop replies and AArch64 register numbers (devtools contract 1, kgdb-stub)"
+license = "Apache-2.0"

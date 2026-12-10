@@ -15,6 +15,9 @@
 //!     哨兵==MAGIC（join 面：码错/超时/哨兵缺 → exit 9）；
 //!  ④ 复启已 TERMINATED 线程必须 -EBADSTATE（-37）——错码/0 都 exit 9；
 //!  ⑤ process_exit(7)——t1 是末线程，此刻才收口进程（码 7 传播给父侧）。
+//! A2 两轮冻结循环之后（调度审计 S27 的 EL0 样本）：t3 真退之后对它的 Thread 柄
+//!  `sched_getattr` 须返 -EBADSTATE——退出钩子先置 exited 再唤醒 TERMINATED，
+//!  等醒时位已置；返别的即 exit 9。
 //! 任何一步失败 exit 9；父 svcmgr 按 `7` 打 `THR ok`、否则
 //!  `eco: thr exit <n>` 降级行（标记缺席 = smoke FAIL 执法）。
 #![no_std]
@@ -157,6 +160,15 @@ pub extern "C" fn _start(self_proc: Handle) -> ! {
             || obs3 != SIGNAL_TERMINATED
             || core::ptr::read_volatile(core::ptr::addr_of!(SENTINEL3)) != SENTINEL3_MAGIC
         {
+            berry_process_exit(9);
+        }
+        // 真自退形（调度审计 S27 的 EL0 样本）：t3 真退之后对它的 Thread 柄
+        // getattr 须返 -EBADSTATE。ktest 的 GETATTR-K3 是手搭置 exited 位，这里
+        // 走的是退出钩子的真置位；返 0 或别的即 exit 9（THR ok 与 FRZ ok 随之
+        // 缺席）。
+        let mut dead_attr = SchedAttr::default();
+        dead_attr.size = core::mem::size_of::<SchedAttr>() as u32;
+        if berry_sched_getattr(t3, &mut dead_attr) != BERRY_ERR_BAD_STATE {
             berry_process_exit(9);
         }
 

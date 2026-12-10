@@ -43,7 +43,9 @@ v0 范围（最小可用，不做镜像全产线）——对照九步（设计�
   - 步① 清单校验：product 键子集（预装集/品牌资源路径/默认应用）全量执法；
     platform 键 v0 只做存在性 + 枚举轻校验（深合同执法随 #83 落册后的工具升版）。
     `[platform.boot.params]` 词表执法（Q2：键 ⊆ 启动参数词表、未知键硬拒——
-    词表 v1 = sched_slice_hz/intent_default/timer_slack 三键，§1.6+CP-11）。
+    词表 v1 = sched_slice_hz/intent_default/timer_slack 三键 + gui 布尔键
+    + reserved_cpu 管家核键，
+    §1.6+CP-11+CLI/GUI 分离）。
   - 步② 白名单校验·V15 半（收编注记：曾于实施轮二实装、rebase 事故冲掉后
     重放，源 = 21 号 §5 结构记录）：`[product.apps.priv_grants]`
     {app_id → [能力键]} 全量执法——app_id 对账 preset 预装集（白名单只授
@@ -100,7 +102,7 @@ v0 范围（最小可用，不做镜像全产线）——对照九步（设计�
     etc/boot-params.toml 条目（etc/locale.toml 投放先例同款「投放面最小」
     ——条目名+内容定形进计划；**--emit 模式 = 最小产件面**：同清单复验后
     实写 <out-dir>/etc/boot-params.toml，格式 = schema=1 头 + 键值对，
-    词表 v1 三键直映 BOOT_PARAMS_SPEC，读者 = 内核 bootparams 消费端
+    词表 v1 四键直映 BOOT_PARAMS_SPEC，读者 = 内核 bootparams 消费端
     〔kernel/src/bootparams.rs，TOML 子集：u32 裸值 / intent 带引号〕
     ——镜像全产线步⑥（locale 等余投放件 + just 配方接线）仍归 V13
     后续刀）。消费设计 = 设计文档 §1.6-补（内核启动序列早期 cpio 查找 →
@@ -134,6 +136,8 @@ import os
 import re
 import sys
 
+from pathlib import Path
+
 try:
     import tomllib
 except ModuleNotFoundError:  # CLT python3=3.9 无 tomllib（mkapp/gen_abi 同款门）
@@ -141,7 +145,7 @@ except ModuleNotFoundError:  # CLT python3=3.9 无 tomllib（mkapp/gen_abi 同�
     sys.exit(1)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from mkcpio import load_manifest  # noqa: E402（V13 数据化接口复用——单加载器纪律）
+from mkcpio import LINK_PREFIX, load_manifest_full, validate_symlinks  # noqa: E402（V13 数据化接口复用——单加载器纪律）
 
 ROOT = os.path.dirname(os.path.abspath(__file__))            # .../tools
 REPO = os.path.dirname(ROOT)
@@ -152,7 +156,7 @@ DEFAULT_USER_DIR = os.path.join(REPO, "user")                # 基座表 path �
 APP_SLOTS = 10         # berry-manifest APP_SLOTS（设计文档 §1.4 引 :120；mkapp 镜像同款）
 NAME_MAX = 24          # product.name 帽（ID_MAX 同规，§1.4）
 VENDOR_MAX = 16        # product.vendor lineage 帽（SDK-2 §二轨道）
-BOARDS = ("qemu-virt",)                    # v0 板表单值（§1.4；板表=平台仓数据文件）
+BOARDS = ("qemu-virt", "qcom-sdm660-r11s")   # 板表数据文件目录 tools/boards/*.toml
 ARCHES = ("aarch64", "x86_64")             # x86_64=最小集（§1.3）
 FEATURE_LEVELS = ("rich",)                 # Q7：v0 只 rich 在册（骨架 add-only）
 BUILD_TYPES = ("eng", "userdebug", "user")
@@ -170,6 +174,10 @@ PARAMS_MAX = 32        # params 子表条目帽（§1.6-4 解析面定界：INIT
 # locked 键「出现即拒」由未知键拒面先行覆盖）。CP-11（2026-11-15）词表 v1
 # 扩第三键 timer_slack（§3.8 机制面——policy 三元组 (slice, intent_default,
 # timer_slack) 补全；slackface PolicyTriple 同形）。
+# CLI/GUI 分离（2026-12-03）词表 v1 扩第四键 gui：bool 裸 true/false（内核
+# bpface `parse_bool` 对读——带引号/0/1 一律拒）；缺省（键缺）与 true 同义 =
+# 现行为；false = 帧缓存在席也不拉 GUI 服务（读者 = kernel bootparams
+# GUI_OFF → spawn env bit 2 → svcmgr 门）。
 BOOT_PARAMS_SPEC = {
     "sched_slice_hz": ("u32", (16, 1024)),  # free 档（缺省归上游编译期常量）
     "intent_default": ("intent", None),     # free 档（六档词表；缺省 utility）
@@ -177,6 +185,10 @@ BOOT_PARAMS_SPEC = {
     #   上界 = 内核 parse_u32 九位帽对读，全域 < slackface SLACK_MAINTENANCE_NS
     #   10s 帽；读者 = sched 全局 set_timer_slack_ns → block_current LATE-only
     #   顺延（intent >= UTILITY 档 +slack、交互档恒等））
+    "gui": ("bool", None),                  # free 档（缺省 true = 现行为零漂移）
+    "reserved_cpu": ("u32", (0, 31)),       # free 档（CPU 下标；缺省 = 无保留核
+    #   ——现行为零漂移；读者 = sched set_reserved_cpu → Topo.reserved_mask
+    #   → LB/偷取/放置绕行〔CP-19 裁十缝三〕）
 }
 
 # V15 特权白名单能力键闭集（priv_grants 值域——步②）。对账锚两源同集：
@@ -190,8 +202,16 @@ ANCHOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*@sha256:[0-9a-fA-F]{64}$")
 
 # 各节 v0 键集 + 在册未收录键（§1.2-1.5 全量减 v0 子集——拒面分档的数据源）
 TOP_KEYS = {"schema", "product", "platform"}
-PRODUCT_KEYS = {"name", "vendor", "board", "apps", "branding", "defaults",
-                "source", "trust"}
+# v4 设备分级 P0 刀1（2026-12-09）：形态/档位双轴词表（add-only 扩键——
+# form 归 [product] 自由面、profile 归 [platform] 合同面；两键均可选
+# （缺省 = rich 基线兼容——旧 product.toml 零改动过门）。形态与档位
+# 正交：form=server 可配 t6（无头满算力），form=watch 可配 t1。
+CANONICAL_FORMS = ("server-headless", "watch", "phone", "tablet", "desktop")
+FORMS = CANONICAL_FORMS + ("pc", "server")
+TIER_MODES = ("legacy-profile", "berry-tierface")
+TIER_PROFILES = ("t1", "t2", "t3", "t4", "t5", "t6")
+PRODUCT_KEYS = {"name", "vendor", "board", "form", "desktop_env", "apps", "branding",
+                "defaults", "source", "trust"}
 PRODUCT_DEFERRED = {"services"}                          # [product.services.replace]
 APPS_KEYS = {"preset", "priv_grants", "override"}        # G1：override = OEM 三包输入
 APPS_DEFERRED = set()                                     # （priv_grants 原在此，已移入 KEYS）
@@ -199,7 +219,17 @@ BRANDING_KEYS = {"wallpaper", "icon_mask"}
 BRANDING_DEFERRED = {"tokens"}                           # §1.4 token 闭集
 DEFAULTS_KEYS = {"launcher", "locale"}                   # G6：locale 八键收录（§1.5）
 DEFAULTS_DEFERRED = {"scheduler"}                        # §1.5-i18n 已转正；scheduler 归升版
-PLATFORM_KEYS = {"arch", "feature_level", "build_type", "sideload", "boot", "storage"}
+PLATFORM_KEYS = {"arch", "feature_level", "build_type", "sideload", "boot",
+                 "storage", "profile", "tier_mode"}
+
+
+def normalize_form(form: str) -> str:
+    """历史别名规范化（pc -> desktop，server -> server-headless）。"""
+    if form == "pc":
+        return "desktop"
+    if form == "server":
+        return "server-headless"
+    return form
 BOOT_KEYS = {"kernel", "params"}
 STORAGE_KEYS = {"image_size_mib", "rootfs_split_mib", "min_power_atomicity"}
 # SDK-2 P2：[product.source] 官方源节（步⑦½ 透传面；schema 家推断——
@@ -242,7 +272,7 @@ TRUST_PK_ENTRY = "etc/trust-pk"   # 装载守卫锚归档名（svcmgr cpio_find 
 # G5：boot.params 序列化投放归档名——[platform.boot.params] 非空 → 计划面
 # etc/boot-params.toml 条目（etc/locale.toml 投放先例同款「投放面最小」：
 # 条目名+内容定形进计划，生成件归全产线步⑥）。文件格式 v1 = schema=1 头
-# + 键值对（词表 v1 三键直映 BOOT_PARAMS_SPEC；键序 = 字典序——确定性
+# + 键值对（词表 v1 四键直映 BOOT_PARAMS_SPEC；键序 = 字典序——确定性
 # 纪律，同输入同计划行）；空 params = 不投放（缺省零扰动）。
 # 读者 = 内核启动序列早期 cpio 查找（消费设计 = 设计文档 §1.6-补；
 # sched_slice_hz 换算 slice_cycles / intent_default 新任务缺省 intent
@@ -262,6 +292,10 @@ class Product:
         self.name = ""
         self.vendor = ""
         self.board = ""
+        self.form = ""             # 形态轴（五正交规范形态 + 兼容别名；缺省空=未声明）
+        self.desktop_env = None    # 可选 bool：可插拔桌面开关（headless 禁止为 true）
+        self.profile = ""          # 旧 1D 档位轴（t1..t6；兼容保留）
+        self.tier_mode = ""        # 六维能力分级模式（legacy-profile | berry-tierface）
         self.arch = ""
         self.feature_level = ""
         self.build_type = ""
@@ -282,6 +316,7 @@ class Product:
         self.locale = {}           # [product.defaults.locale] 过检视图（G6 八键 → 值；
                                    #   空表 = 节缺省——etc/locale.toml 条目随之不产）
         self.kernel_measured = False   # G7：锚是否已对包内件现算对账（件缺 = False）
+        self.kernel_measured_sha = None  # v4 刀2：仓内建内核现算 sha（--product 对账面）
         self.source_instance = ""   # [product.source].instance（SDK-2 P2 透传位）
         self.src_dir = ""           # product.toml 所在目录（branding 相对基准）
 
@@ -587,6 +622,21 @@ def _check_product_section(prod: Product, sect: dict, src_dir: str,
     if not isinstance(board, str) or not board:
         raise Reject(f"product.board: 应为非空字符串（got {type(board).__name__}）")
     prod.board = board
+
+    # v4 刀1：[product].form 形态轴（可选——缺省 = 未声明（rich 基线兼容））
+    form = sect.get("form")
+    if form is not None:
+        if not isinstance(form, str) or form not in FORMS:
+            raise Reject(f"product.form: 枚举外值 {form!r}"
+                         f"（词表 {list(FORMS)}——v4 蓝图 §1 形态轴；缺省 = 未声明）")
+        prod.form = form
+    desktop_env = sect.get("desktop_env")
+    if desktop_env is not None:
+        if type(desktop_env) is not bool:
+            raise Reject(f"product.desktop_env: 应为 bool（got {type(desktop_env).__name__}）")
+        if prod.form and normalize_form(prod.form) == "server-headless" and desktop_env:
+            raise Reject("product.desktop_env: server-headless 形态严禁启用 desktop_env")
+        prod.desktop_env = desktop_env
     if prod.board not in BOARDS:
         raise Reject(f"product.board: 不在板表 {list(BOARDS)}（v0 板表单值——"
                      f"板表=平台仓数据文件，P8 前治理见 18 号增补 A；got {prod.board!r}）")
@@ -672,6 +722,20 @@ def _check_platform_section(prod: Product, sect: dict) -> None:
         v = sect[key]
         if not isinstance(v, str) or v not in vocab:
             raise Reject(f"platform.{key}: 枚举外值 {v!r}（词表 {list(vocab)}——{why}）")
+    # v4 刀1：[platform].profile 档位轴（可选——缺省 = 未声明；引用
+    # profiles/<t>.toml 装配面归刀2 resolved-plan，本面只冻结词表）
+    profile = sect.get("profile")
+    if profile is not None:
+        if not isinstance(profile, str) or profile not in TIER_PROFILES:
+            raise Reject(f"platform.profile: 枚举外值 {profile!r}"
+                         f"（词表 {list(TIER_PROFILES)}——v4 蓝图 §3 六级档位；"
+                         f"缺省 = 未声明）")
+        prod.profile = profile
+    tier_mode = sect.get("tier_mode")
+    if tier_mode is not None:
+        if not isinstance(tier_mode, str) or tier_mode not in TIER_MODES:
+            raise Reject(f"platform.tier_mode: 枚举外值 {tier_mode!r}（词表 {list(TIER_MODES)}）")
+        prod.tier_mode = tier_mode
     sideload = sect.get("sideload")
     if type(sideload) is not bool:
         raise Reject(f"platform.sideload: 应为 bool（got {type(sideload).__name__}）")
@@ -706,6 +770,14 @@ def _check_platform_section(prod: Product, sect: dict) -> None:
         kind, rng = BOOT_PARAMS_SPEC[key]
         if kind == "u32":
             prod.params[key] = _need_u32("platform.boot.params", key, val, *rng)
+        elif kind == "bool":
+            # TOML true/false → Python bool。整数 0/1 不收（bool 是 int 子类，
+            # isinstance 分不清——内核 parse_bool 只认裸 true/false，投放面同
+            # 口径）。
+            if not isinstance(val, bool):
+                raise Reject(f"platform.boot.params.{key}: 应为布尔 true/false"
+                             f"（got {val!r}）")
+            prod.params[key] = val
         else:  # intent 六档
             if not isinstance(val, str) or val not in INTENTS:
                 raise Reject(f"platform.boot.params.{key}: 不在六档词表 {INTENTS}"
@@ -762,6 +834,347 @@ def load_product(path: str, lite: bool = False) -> Product:
                            prod.src_dir, lite)
     _check_platform_section(prod, _need_table(doc, "platform", "platform"))
     return prod
+
+
+# ---------------------------------------------------------------------------
+# v4 设备分级 P0 刀1：档位/板卡两层数据装载器（三层 schema 冻结——
+# products（product.toml 28+2 键）× profiles（t1..t6 六维预算）× boards
+# （板卡事实）。设计依据 plans/2026-12-09-设备分级与机型移植v4蓝图.md §1-§3。
+# 阈值全部占位（实测定标归首机）；本面只做键集/类型/值域/词表执法——
+# 与 product.toml 同款 Reject 一行理由纪律。Rust 侧镜像随刀2 装配消费落
+# （Python 先行——locale 八键先例同构）。
+# ---------------------------------------------------------------------------
+
+TIER_SECTIONS = ("cpu", "memory", "compute", "power", "display", "effects")
+TIER_TOP_KEYS = {"schema", "tier"} | set(TIER_SECTIONS)  # 六节名同为顶层键
+TIER_SCHED_MODES = ("ultra_saver", "balanced", "performance", "gaming")
+TIER_RENDER_BACKENDS = ("soft", "hw-gpu")
+TIER_BATTERIES = ("none", "small", "large")
+TIER_RENDER_SCALES = ("1.0", "0.83", "0.67")
+TIER_CPU_KEYS = {"sched_mode", "uclamp_min", "uclamp_max"}
+TIER_MEMORY_KEYS = {"reserve_mib", "cache_app_mib", "cache_glyph_mib"}
+TIER_COMPUTE_KEYS = {"render_backend"}
+TIER_POWER_KEYS = {"battery"}
+TIER_DISPLAY_KEYS = {"refresh_hz_cap", "render_scale"}
+TIER_EFFECTS_KEYS = {"animator_scale_pm", "window_scale_pm", "activity_scale_pm",
+                     "snapshot_max_bytes"}
+
+BOARD_TOP_KEYS = {"schema", "board"}
+BOARD_KEYS = {"id", "soc", "arch", "compatible", "boot", "memory"}
+BOARD_BOOT_KEYS = {"format"}
+BOARD_MEMORY_KEYS = {"ram_default_mib"}
+BOARD_BOOT_FORMATS = ("direct", "uefi")
+
+
+class TierProfile:
+    """过检后的 profiles/<t>.toml 视图（六维预算表——刀2 装配面消费）。"""
+
+    def __init__(self):
+        self.tier = ""
+        self.sched_mode = ""
+        self.uclamp_min = 0
+        self.uclamp_max = 1024
+        self.reserve_mib = 0
+        self.cache_app_mib = 0
+        self.cache_glyph_mib = 0
+        self.render_backend = "soft"
+        self.battery = "large"
+        self.refresh_hz_cap = 60
+        self.render_scale = "1.0"
+        self.animator_scale_pm = 1000
+        self.window_scale_pm = 1000
+        self.activity_scale_pm = 1000
+        self.snapshot_max_bytes = 0
+
+
+class Board:
+    """BSP 富 schema（tools/boards/<id>.toml）装配视图薄提取（板卡事实
+    ——刀4 板级桥消费；schema 校验单源 = tools/board_check.py）。"""
+
+    def __init__(self):
+        self.id = ""
+        self.soc = ""
+        self.arch = ""
+        self.boot_format = "direct"
+        self.ram_default_mib = 0
+
+
+def _need_u32_range(sect_name: str, key: str, val, lo: int, hi: int) -> int:
+    """u32 值域执法（type 精确 int、非 bool、区间内）。"""
+    if type(val) is not int or isinstance(val, bool):
+        raise Reject(f"{sect_name}.{key}: 应为 u32 整数（got {type(val).__name__}）")
+    if not lo <= val <= hi:
+        raise Reject(f"{sect_name}.{key}: 值 {val} 越域 [{lo},{hi}]（占位阈值——"
+                     f"v4 蓝图 §3 定标归首机）")
+    return val
+
+
+def load_tier_profile(path: str) -> TierProfile:
+    """profiles/<t>.toml → 过检六维预算视图。拒面：坏 TOML/未知顶层键/
+    schema ≠ 1/tier 与文件名不符/缺六节/节内未知键/类型错/枚举外/值域外/
+    uclamp 交叉。"""
+    import tomllib
+    try:
+        with open(path, "rb") as f:
+            doc = tomllib.load(f)
+    except Exception as e:  # 坏 TOML/读失败
+        raise Reject(f"tier 档位文件读失败 {path}: {e}")
+    _reject_unknown("tier 顶层", doc, TIER_TOP_KEYS, set())
+    if doc.get("schema") != 1:
+        raise Reject(f"tier 档位 schema ≠ 1（got {doc.get('schema')!r}）")
+    fname = os.path.basename(path).removesuffix(".toml")
+    tier = doc.get("tier")
+    if not isinstance(tier, str) or tier not in TIER_PROFILES:
+        raise Reject(f"tier.tier: 枚举外值 {tier!r}（词表 {list(TIER_PROFILES)}——"
+                     f"须与文件名 {fname}.toml 同名）")
+    if tier != fname:
+        raise Reject(f"tier.tier: 值 {tier!r} 与文件名 {fname}.toml 不符"
+                     f"（防错挂——档位文件名 = 档位身份）")
+    tp = TierProfile()
+    tp.tier = tier
+    for sect_name in TIER_SECTIONS:
+        sect = doc.get(sect_name)
+        if not isinstance(sect, dict):
+            raise Reject(f"缺 [tier.{sect_name}] 节（六维预算全节必填——"
+                         f"v4 蓝图 §3 六面一体）")
+    _reject_unknown("tier.cpu", doc["cpu"], TIER_CPU_KEYS, set())
+    sm = doc["cpu"].get("sched_mode")
+    if not isinstance(sm, str) or sm not in TIER_SCHED_MODES:
+        raise Reject(f"tier.cpu.sched_mode: 枚举外值 {sm!r}"
+                     f"（词表 {list(TIER_SCHED_MODES)}——对齐现役 sched/em.rs 四档）")
+    tp.sched_mode = sm
+    tp.uclamp_min = _need_u32_range("tier.cpu", "uclamp_min",
+                                    doc["cpu"]["uclamp_min"], 0, 1024)
+    tp.uclamp_max = _need_u32_range("tier.cpu", "uclamp_max",
+                                    doc["cpu"]["uclamp_max"], 0, 1024)
+    if tp.uclamp_min > tp.uclamp_max:
+        raise Reject(f"tier.cpu.uclamp_min {tp.uclamp_min} > uclamp_max "
+                     f"{tp.uclamp_max}（钳制对交叉——上下限倒挂）")
+    _reject_unknown("tier.memory", doc["memory"], TIER_MEMORY_KEYS, set())
+    tp.reserve_mib = _need_u32_range("tier.memory", "reserve_mib",
+                                     doc["memory"]["reserve_mib"], 1, 65535)
+    tp.cache_app_mib = _need_u32_range("tier.memory", "cache_app_mib",
+                                       doc["memory"]["cache_app_mib"], 0, 65535)
+    tp.cache_glyph_mib = _need_u32_range("tier.memory", "cache_glyph_mib",
+                                         doc["memory"]["cache_glyph_mib"], 0, 65535)
+    _reject_unknown("tier.compute", doc["compute"], TIER_COMPUTE_KEYS, set())
+    rb = doc["compute"].get("render_backend")
+    if not isinstance(rb, str) or rb not in TIER_RENDER_BACKENDS:
+        raise Reject(f"tier.compute.render_backend: 枚举外值 {rb!r}"
+                     f"（词表 {list(TIER_RENDER_BACKENDS)}）")
+    tp.render_backend = rb
+    _reject_unknown("tier.power", doc["power"], TIER_POWER_KEYS, set())
+    bat = doc["power"].get("battery")
+    if not isinstance(bat, str) or bat not in TIER_BATTERIES:
+        raise Reject(f"tier.power.battery: 枚举外值 {bat!r}"
+                     f"（词表 {list(TIER_BATTERIES)}——none=外接/无电池降级）")
+    tp.battery = bat
+    _reject_unknown("tier.display", doc["display"], TIER_DISPLAY_KEYS, set())
+    tp.refresh_hz_cap = _need_u32_range("tier.display", "refresh_hz_cap",
+                                        doc["display"]["refresh_hz_cap"], 1, 240)
+    rs = doc["display"].get("render_scale")
+    if not isinstance(rs, str) or rs not in TIER_RENDER_SCALES:
+        raise Reject(f"tier.display.render_scale: 枚举外值 {rs!r}"
+                     f"（词表 {list(TIER_RENDER_SCALES)}——字符串形避免语面"
+                     f"引入 float）")
+    tp.render_scale = rs
+    _reject_unknown("tier.effects", doc["effects"], TIER_EFFECTS_KEYS, set())
+    for key in ("animator_scale_pm", "window_scale_pm", "activity_scale_pm"):
+        setattr(tp, key, _need_u32_range("tier.effects", key,
+                                         doc["effects"][key], 0, 1000))
+    tp.snapshot_max_bytes = _need_u32_range("tier.effects", "snapshot_max_bytes",
+                                             doc["effects"]["snapshot_max_bytes"],
+                                             0, 64 * 1024 * 1024)
+    return tp
+
+
+def load_board(path: str) -> Board:
+    """tools/boards/<id>.toml（BSP 富 schema）→ 装配视图薄提取。
+
+    板卡 schema 校验单源 = tools/board_check.py（justfile test-host 接线，
+    禁第二份校验器——mkcpio load_manifest 单解释器纪律同构）。本装载器
+    只提取装配面五字段（id/soc/arch/boot_protocol.kind/dram_policy.min_ram_mib）
+    + 身份自洽检查（id ↔ 文件名、arch 词表）。拒面 = 提取字段缺席/型错
+    （富 schema 的完整拒面归 board_check）。"""
+    import tomllib
+    try:
+        with open(path, "rb") as f:
+            doc = tomllib.load(f)
+    except Exception as e:
+        raise Reject(f"板卡文件读失败 {path}: {e}")
+    sect = doc.get("board")
+    if not isinstance(sect, dict):
+        raise Reject(f"缺 [board] 节（BSP 富 schema——{path}）")
+    bid = sect.get("id")
+    if not isinstance(bid, str) or not bid:
+        raise Reject(f"board.id: 应为非空字符串（got {type(bid).__name__}）")
+    fname = os.path.splitext(os.path.basename(path))[0]
+    if bid != fname:
+        raise Reject(f"board.id: 值 {bid!r} 与文件名 {fname}.toml 不符"
+                     f"（防错挂——文件名 = 板卡身份）")
+    b = Board()
+    b.id = bid
+    soc = sect.get("soc")
+    if not isinstance(soc, str) or not soc:
+        raise Reject(f"board.soc: 应为非空字符串（got {type(soc).__name__}）")
+    b.soc = soc
+    arch = sect.get("arch")
+    if not isinstance(arch, str) or arch not in ARCHES:
+        raise Reject(f"board.arch: 枚举外值 {arch!r}（词表 {list(ARCHES)}）")
+    b.arch = arch
+    boot = doc.get("boot_protocol")
+    if not isinstance(boot, dict):
+        raise Reject("缺 [boot_protocol] 节（BSP 富 schema 装配面必读）")
+    kind = boot.get("kind")
+    if not isinstance(kind, str) or not kind:
+        raise Reject(f"boot_protocol.kind: 应为非空字符串"
+                     f"（got {type(boot.get('kind')).__name__}）")
+    b.boot_format = kind
+    dram = doc.get("dram_policy")
+    if not isinstance(dram, dict):
+        raise Reject("缺 [dram_policy] 节（BSP 富 schema 装配面必读）")
+    ram = dram.get("min_ram_mib")
+    if not isinstance(ram, int) or not 1 <= ram <= 65535:
+        raise Reject(f"dram_policy.min_ram_mib: 应为 u32 域 [1,65535]"
+                     f"（got {ram!r}）")
+    b.ram_default_mib = ram
+    return b
+
+# ---------------------------------------------------------------------------
+# v4 刀2（P0-2）：三层拼装解析 + resolved-plan.json（Python oracle 先行——
+# Rust 镜像随刀2b 落）。注册表严格面：products/ 目录内产品 form/profile
+# 双轴必填（schema 层可选、注册表层严格——acme 演练件不在 products/ 故
+# 不受约）。跨层对账：板/产品 arch 同值、引用实件在席。
+# ---------------------------------------------------------------------------
+
+import json as _json
+
+
+def resolve_product(product_id: str, repo_root: str = "."):
+    """三层拼装解析：products/<id>/product.toml → 档位 → 板卡全链装载。
+
+    返回 (prod, tier, board)。拒面：未知产品/注册表双轴缺一/引用实件
+    缺席/跨层 arch 不符。
+    """
+    root = Path(repo_root)
+    prod_path = root / "products" / product_id / "product.toml"
+    if not prod_path.is_file():
+        raise Reject(f"未知产品 {product_id!r}（{prod_path} 不在席——"
+                     f"products/ 目录 = 可组装产品注册表）")
+    prod = load_product(str(prod_path))
+    if not prod.form:
+        raise Reject(f"products/{product_id}: product.form 必填缺失"
+                     f"（注册表严格面——v4 三层产品双轴齐备；schema 层"
+                     f"可选仅为旧语面兼容）")
+    if not prod.profile and prod.tier_mode != "berry-tierface":
+        raise Reject(f"products/{product_id}: platform.profile 必填缺失（或配置 tier_mode=berry-tierface）"
+                     f"（注册表严格面——v4 三层产品双轴齐备）")
+    tier_ref = prod.profile or ("t6" if normalize_form(prod.form) in ("server-headless", "desktop") else "t3")
+    tier_path = root / "profiles" / f"{tier_ref}.toml"
+    if not tier_path.is_file():
+        raise Reject(f"products/{product_id}: 档位引用 {tier_ref} 实件缺席"
+                     f"（{tier_path}）")
+    tier = load_tier_profile(str(tier_path))
+    board_path = root / "tools" / "boards" / f"{prod.board}.toml"
+    if not board_path.is_file():
+        raise Reject(f"products/{product_id}: 板卡引用 {prod.board} 实件缺席"
+                     f"（{board_path}）")
+    board = load_board(str(board_path))
+    if board.arch != prod.arch:
+        raise Reject(f"products/{product_id}: 跨层 arch 不符"
+                     f"（board {board.arch!r} ≠ platform {prod.arch!r}）")
+    return prod, tier, board
+
+
+def resolved_plan_json(prod, tier, board) -> str:
+    """resolved-plan.json 序列化（确定性：sort_keys + 缩进 2 + 尾换行——
+    同输入同字节，火车账本可对账）。"""
+    doc = {
+        "product": {
+            "name": prod.name, "vendor": prod.vendor, "board": prod.board,
+            "form": prod.form, "profile": prod.profile,
+        },
+        "platform": {
+            "arch": prod.arch, "feature_level": prod.feature_level,
+            "build_type": prod.build_type, "sideload": prod.sideload,
+        },
+        "tier": {
+            "tier": tier.tier,
+            "cpu": {"sched_mode": tier.sched_mode,
+                    "uclamp_min": tier.uclamp_min,
+                    "uclamp_max": tier.uclamp_max},
+            "memory": {"reserve_mib": tier.reserve_mib,
+                       "cache_app_mib": tier.cache_app_mib,
+                       "cache_glyph_mib": tier.cache_glyph_mib},
+            "compute": {"render_backend": tier.render_backend},
+            "power": {"battery": tier.battery},
+            "display": {"refresh_hz_cap": tier.refresh_hz_cap,
+                        "render_scale": tier.render_scale},
+            "effects": {"animator_scale_pm": tier.animator_scale_pm,
+                        "window_scale_pm": tier.window_scale_pm,
+                        "activity_scale_pm": tier.activity_scale_pm,
+                        "snapshot_max_bytes": tier.snapshot_max_bytes},
+        },
+        "board": {
+            "id": board.id, "soc": board.soc, "arch": board.arch,
+            "boot": {"format": board.boot_format},
+            "memory": {"ram_default_mib": board.ram_default_mib},
+        },
+        "kernel": {"name": prod.kernel_name, "sha": prod.kernel_sha,
+                   "measured": prod.kernel_measured,
+                   "measured_sha": prod.kernel_measured_sha},
+        "storage": {
+            "image_size_mib": prod.image_size_mib,
+            "rootfs_split_mib": prod.rootfs_split_mib,
+            "min_power_atomicity": prod.min_power_atomicity,
+        },
+        "apps": {"preset": list(prod.preset),
+                 "override": dict(prod.apps_override)},
+        "params": dict(prod.params),
+    }
+    return _json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+
+
+def _repo_kernel_sha(repo_root: str) -> str | None:
+    """仓内建内核现算 sha256（tools/paths.sh kernel 单源路径；件缺 = None
+    ——清单先行/工件后置合法时序）。占位零锚 + 现件在席 = 刀2 真锚对账面：
+    plan 携 measured_sha，实产（刀3 组装消费）以现算值为准。"""
+    import subprocess
+    try:
+        r = subprocess.run(["bash", "tools/paths.sh", "kernel"],
+                           cwd=repo_root, capture_output=True, text=True,
+                           timeout=30)
+        kpath = r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return None
+    if not kpath or not os.path.isfile(kpath):
+        return None
+    h = hashlib.sha256()
+    with open(kpath, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def do_product(product_id: str, out_dir: str, repo_root: str = ".") -> str:
+    """--product 模式：三层解析 → resolved-plan.json 落盘（每产品独立
+    产物目录防混装）。kernel 真锚对账：仓内建内核在席 → plan 携现算
+    sha（measured_sha）；声明锚占位零（清单先行）时以现算值为产线准绳。"""
+    prod, tier, board = resolve_product(product_id, repo_root)
+    ksha = _repo_kernel_sha(repo_root)
+    if ksha is not None:
+        prod.kernel_measured = True
+        prod.kernel_measured_sha = ksha
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    plan_path = out / "resolved-plan.json"
+    plan_path.write_text(resolved_plan_json(prod, tier, board),
+                         encoding="utf-8")
+    print(f"resolved-plan: {plan_path}"
+          f"（product={prod.name} form={prod.form} tier={tier.tier}"
+          f" board={board.id} kernel_measured={prod.kernel_measured}"
+          f"{' sha=' + ksha[:12] if ksha else ''}）")
+    return str(plan_path)
 
 
 def measure_kernel_anchor(prod: Product) -> bool:
@@ -852,9 +1265,13 @@ def resolve_entries(prod: Product, base_manifest: str, user_dir: str):
     load 面按包内基准验存在，此处对账绝对路径直查；条目文件存在性逐条
     对账；launcher 须在终表。排序 = 整条 name=path 字符串（mkcpio CLI
     现役语义——确定性单点，勿改成按名排序再拼接）。
+
+    符号链接（基座表可选 [symlinks] 节，uubox 多入口刀）：全量随终表，产件
+    行形 `name=->target`（mkcpio CLI 位置参数同形）；基座条目数含链接；目标
+    是被 preset 筛掉的 app 条目即悬空——mkcpio validate_symlinks 同律拒。
     """
     try:
-        base = load_manifest(base_manifest)
+        base, symlinks = load_manifest_full(base_manifest)
     except SystemExit as e:  # mkcpio 拒面是 SystemExit——转本工具 Reject 单一口径
         raise Reject(f"基座条目表加载失败：{e}")
     base_apps = {n: p for n, p in base.items() if n.startswith("app/")}
@@ -864,7 +1281,7 @@ def resolve_entries(prod: Product, base_manifest: str, user_dir: str):
                      f"（tools/rootfs-manifest.toml app/ 条目——纯新增归 "
                      f"#83 键位定形；替换已声明 app 走 [product.apps.override]）")
     final = {n: p for n, p in base.items() if not n.startswith("app/")}
-    n_base = len(final)
+    n_base = len(final) + len(symlinks)
     for entry in prod.preset:
         app_id = entry[len("app/"):-len(".bap")]
         if app_id in prod.apps_override:  # G1：终表路径取 OEM 自有件（包内绝对）
@@ -881,10 +1298,17 @@ def resolve_entries(prod: Product, base_manifest: str, user_dir: str):
                    if os.path.isabs(path)
                    else "基座表 path 相对 user/——先 just build-user")
             raise Reject(f"rootfs 条目 {name}: 构建树缺席 {local}（{why}）")
-    if prod.launcher not in final:
+    if prod.launcher not in final and prod.launcher not in symlinks:
         raise Reject(f"product.defaults.launcher: {prod.launcher!r} 不在 rootfs 终表"
                      f"（须指向预装集 app/ 条目或基座 bin/ 条目——schema §1.4）")
-    return sorted(f"{n}={p}" for n, p in final.items()), n_base
+    if symlinks:
+        try:
+            validate_symlinks([f"{n}={p}" for n, p in final.items()], symlinks)
+        except SystemExit as e:
+            raise Reject(f"rootfs 符号链接校验失败：{e}")
+    items = [f"{n}={p}" for n, p in final.items()]
+    items += [f"{n}={LINK_PREFIX}{t}" for n, t in symlinks.items()]
+    return sorted(items), n_base
 
 
 def build_plan(prod: Product, items: list, n_base: int, pr: int, level: int,
@@ -909,7 +1333,9 @@ def build_plan(prod: Product, items: list, n_base: int, pr: int, level: int,
     ]
     for item in items:
         name, _, path = item.partition("=")
-        if os.path.isabs(path):  # override/trust：包内已解析绝对路径（load 面验在）
+        if path.startswith(LINK_PREFIX):  # 符号链接（uubox 多入口刀）
+            lines.append(f"  {name} -> {path[len(LINK_PREFIX):]}  ← 符号链接")
+        elif os.path.isabs(path):  # override/trust：包内已解析绝对路径（load 面验在）
             tag = "override（OEM 自有件）" if name in ovr_names else "trust 锚"
             lines.append(f"  {name} = {path}  ← {tag}")
         else:
@@ -1036,7 +1462,9 @@ def serialize_boot_params(prod: Product) -> bytes:
     lines = ["schema = 1"]
     for key in sorted(prod.params):
         val = prod.params[key]
-        if isinstance(val, str):        # intent 六档（带引号形）
+        if isinstance(val, bool):        # gui 布尔（裸 true/false——先于 str/int
+            lines.append(f"{key} = {'true' if val else 'false'}")  # 分型：bool 是 int 子类）
+        elif isinstance(val, str):       # intent 六档（带引号形）
             lines.append(f'{key} = "{val}"')
         else:                           # u32（裸数字形）
             lines.append(f"{key} = {val}")
@@ -1104,6 +1532,9 @@ kernel = "KERNEL.ELF@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495
 # timer_slack = 50000000           # 词表 v1 扩第三键（CP-11）：u32 ns [0,999999999]
 #                                  #   系统缺省 timer slack——非交互档（utility 及以下）
 #                                  #   到期顺延上界、交互档恒等；缺省 0 = 无松弛零漂移
+# gui = false                      # 词表 v1 扩第四键（CLI/GUI 分离）：bool true/false；
+#                                  #   false = 帧缓存在席也不拉 GUI 服务（命令行在串口，屏面
+#                                  #   停在装载器最后一帧）；缺省/true = 现行为零漂移
 
 [platform.storage]
 image_size_mib      = 96          # 现役值（[48,1024]）
@@ -1389,6 +1820,12 @@ def selftest() -> int:
              KERNEL_LINE + PARAMS_BLOCK + 'intent_default = "turbo"', "六档词表"),
             ("params timer_slack 域外（CP-11）", KERNEL_LINE,
              KERNEL_LINE + PARAMS_BLOCK + "timer_slack = 1000000000", "timer_slack"),
+            ("params gui 非布尔（带引号）", KERNEL_LINE,
+             KERNEL_LINE + PARAMS_BLOCK + 'gui = "false"', "应为布尔"),
+            ("params gui 非布尔（整数）", KERNEL_LINE,
+             KERNEL_LINE + PARAMS_BLOCK + "gui = 0", "应为布尔"),
+            ("params reserved_cpu 域外（CP-19）", KERNEL_LINE,
+             KERNEL_LINE + PARAMS_BLOCK + "reserved_cpu = 32", "reserved_cpu"),
             ("storage 缺键", 'min_power_atomicity = "p0"', "", "必填缺失"),
             ("image_size_mib 域外", "image_size_mib      = 96",
              "image_size_mib      = 47", "image_size_mib"),
@@ -1708,6 +2145,51 @@ def selftest() -> int:
                 "对读；0 缺省语义 = 不投放/投放 0 值均合法）")
         except Reject as e:
             leg(False, f"CP-11 正例被拒（词表漂移）：{e}")
+        # CLI/GUI 分离（词表 v1 扩第四键 gui）：正例 load + 序列化黄金字节
+        #（bool 裸 true/false——内核 bpface parse_bool 合同对读；true 与缺省
+        # 同义 = 内核位不置）。
+        try:
+            p4 = load_product(write_prod(SELFTEST_PRODUCT
+                                         + "\n\n[platform.boot.params]\ngui = false\n",
+                                         "g5-4.toml"))
+            leg(p4.params == {"gui": False},
+                "load params 第四键 gui（词表 v1 扩——CLI/GUI 分离；false = "
+                "帧缓存在席也不拉 GUI 服务）")
+            leg(serialize_boot_params(p4) == b"schema = 1\ngui = false\n",
+                "serialize 第四键黄金字节（bool 裸字面量——内核 TOML 子集"
+                "parse_bool 对读）")
+            leg(serialize_boot_params(load_product(write_prod(
+                SELFTEST_PRODUCT + "\n\n[platform.boot.params]\ngui = true\n",
+                "g5-4t.toml"))) == b"schema = 1\ngui = true\n",
+                "serialize gui=true 黄金字节（与缺省同义——内核位不置）")
+            leg(serialize_boot_params(load_product(write_prod(
+                SELFTEST_PRODUCT + "\n\n[platform.boot.params]\ngui = false\n"
+                "timer_slack = 50000000\n", "g5-4m.toml")))
+                == b"schema = 1\ngui = false\ntimer_slack = 50000000\n",
+                "serialize 四键混排字典序（bool 在 u32 前——键序非值型）")
+        except Reject as e:
+            leg(False, f"CLI/GUI 分离正例被拒（词表漂移）：{e}")
+        # CP-19（词表 v1 扩第五键 reserved_cpu）：正例 load + 序列化黄金字节
+        #（u32 裸数字形——与 sched_slice_hz/timer_slack 同形；0 = CPU0 保留
+        #——显式声明形；缺省 = 键缺 = 无保留核）。
+        try:
+            p5 = load_product(write_prod(SELFTEST_PRODUCT
+                                         + "\n\n[platform.boot.params]\n"
+                                         "reserved_cpu = 5\n",
+                                         "g5-5.toml"))
+            leg(p5.params == {"reserved_cpu": 5},
+                "load params 第五键 reserved_cpu（词表 v1 扩——CP-19 管家核；"
+                "域 [0,31]）")
+            leg(serialize_boot_params(p5)
+                == b"schema = 1\nreserved_cpu = 5\n",
+                "serialize 第五键黄金字节（u32 裸值——内核 TOML 子集合同对读）")
+            leg(serialize_boot_params(load_product(write_prod(
+                SELFTEST_PRODUCT + "\n\n[platform.boot.params]\n"
+                "reserved_cpu = 0\n", "g5-5z.toml")))
+                == b"schema = 1\nreserved_cpu = 0\n",
+                "serialize reserved_cpu=0 黄金字节（CPU0 保留——显式声明形）")
+        except Reject as e:
+            leg(False, f"CP-19 正例被拒（词表漂移）：{e}")
         # G5 产件面（--emit）：序列化黄金字节（内核 bootparams parse 合同：
         # schema=1 头 + 键值对、字典序、u32 裸值/intent 带引号）+ do_emit
         # 实写/空 params 零产件——产品链最后一毫米的自检钉。
@@ -1836,6 +2318,334 @@ def selftest() -> int:
         except Reject as e:
             leg(False, f"内置样例被拒（模板漂移）：{e}")
 
+        # ---- v4 刀1：形态/档位双轴（form/profile 两键执法腿）----
+        base_txt = SELFTEST_PRODUCT
+        # form/profile 注入：在 [product] 节尾部插 form；platform 节插 profile
+        fp_txt = base_txt.replace('board   = "qemu-virt"',
+                                  'board   = "qemu-virt"\nform    = "phone"')
+        fp_txt = fp_txt.replace('[platform]\n',
+                                '[platform]\nprofile = "t3"\n', 1)
+        try:
+            fp = load_product(write_prod(fp_txt, "fp.toml"))
+            leg(fp.form == "phone" and fp.profile == "t3",
+                "v4 双轴提取（product.form / platform.profile）")
+        except Reject as e:
+            leg(False, f"v4 双轴正例被拒：{e}")
+        leg_reject("form 枚举外", "product.form: 枚举外值",
+                   lambda: load_product(write_prod(
+                       fp_txt.replace('form    = "phone"', 'form    = "phablet"'),
+                       "fpb.toml")))
+        leg_reject("profile 枚举外", "platform.profile: 枚举外值",
+                   lambda: load_product(write_prod(
+                       fp_txt.replace('profile = "t3"', 'profile = "t9"'),
+                       "fpb2.toml")))
+        leg_reject("profile 类型错", "platform.profile: 枚举外值",
+                   lambda: load_product(write_prod(
+                       fp_txt.replace('profile = "t3"', 'profile = 3'),
+                       "fpb3.toml")))
+        # ---- 十维整顿 Wave 26：五规范形态 + berry-tierface + 无头禁桌面 ----
+        sh_txt = (fp_txt
+                  .replace('form    = "phone"', 'form    = "server-headless"\ndesktop_env = false')
+                  .replace('profile = "t3"\n', 'tier_mode = "berry-tierface"\n'))
+        try:
+            sh = load_product(write_prod(sh_txt, "sh.toml"))
+            leg(normalize_form(sh.form) == "server-headless"
+                and sh.tier_mode == "berry-tierface"
+                and sh.desktop_env is False,
+                "十维整顿 server-headless + berry-tierface + desktop_env=false")
+        except Reject as e:
+            leg(False, f"server-headless 正例被拒：{e}")
+        leg_reject("server-headless 禁启用 desktop_env",
+                   "server-headless 形态严禁启用 desktop_env",
+                   lambda: load_product(write_prod(
+                       sh_txt.replace("desktop_env = false", "desktop_env = true"),
+                       "sh_bad.toml")))
+
+        # ---- v4 刀1：档位装载器（夹具正/拒面）----
+        good_tier = """schema = 1
+tier = "t3"
+[cpu]
+sched_mode = "balanced"
+uclamp_min = 128
+uclamp_max = 1024
+[memory]
+reserve_mib = 48
+cache_app_mib = 48
+cache_glyph_mib = 16
+[compute]
+render_backend = "soft"
+[power]
+battery = "large"
+[display]
+refresh_hz_cap = 60
+render_scale = "1.0"
+[effects]
+animator_scale_pm = 500
+window_scale_pm = 500
+activity_scale_pm = 500
+snapshot_max_bytes = 0
+"""
+        tier_path = os.path.join(td, "t3.toml")
+        with open(tier_path, "w", encoding="utf-8") as f:
+            f.write(good_tier)
+        try:
+            tp = load_tier_profile(tier_path)
+            leg(tp.tier == "t3" and tp.sched_mode == "balanced"
+                and tp.uclamp_min == 128 and tp.uclamp_max == 1024
+                and tp.render_scale == "1.0" and tp.animator_scale_pm == 500,
+                "tier 装载正例（六维全字段提取）")
+        except Reject as e:
+            leg(False, f"tier 正例被拒：{e}")
+        with open(tier_path, "w", encoding="utf-8") as f:
+            f.write(good_tier.replace('tier = "t3"', 'tier = "t4"'))
+        leg_reject("tier 名不符", "与文件名 t3.toml 不符",
+                   lambda: load_tier_profile(tier_path))
+        with open(tier_path, "w", encoding="utf-8") as f:
+            f.write(good_tier.replace("uclamp_max = 1024",
+                                      "uclamp_max = 64"))
+        leg_reject("uclamp 交叉", "钳制对交叉",
+                   lambda: load_tier_profile(tier_path))
+        with open(tier_path, "w", encoding="utf-8") as f:
+            f.write(good_tier.replace("sched_mode = \"balanced\"",
+                                      "sched_mode = \"turbo\""))
+        leg_reject("sched_mode 枚举外", "枚举外值",
+                   lambda: load_tier_profile(tier_path))
+        with open(tier_path, "w", encoding="utf-8") as f:
+            f.write(good_tier.replace("[power]\nbattery = \"large\"",
+                                      "[power]\nbattery = \"nuclear\""))
+        leg_reject("battery 枚举外", "枚举外值",
+                   lambda: load_tier_profile(tier_path))
+        with open(tier_path, "w", encoding="utf-8") as f:
+            f.write(good_tier.replace("render_scale = \"1.0\"",
+                                      "render_scale = 1.0"))
+        leg_reject("render_scale 非 str", "应为 u32 整数" if False else "枚举外值",
+                   lambda: load_tier_profile(tier_path))
+        with open(tier_path, "w", encoding="utf-8") as f:
+            f.write(good_tier.replace("snapshot_max_bytes = 0",
+                                      "snapshot_max_bytes = 999999999"))
+        leg_reject("snapshot 越域", "越域",
+                   lambda: load_tier_profile(tier_path))
+        # 缺节拒面（删掉 [effects] 整节）
+        no_eff = good_tier.split("[effects]")[0]
+        with open(tier_path, "w", encoding="utf-8") as f:
+            f.write(no_eff)
+        leg_reject("tier 缺六节之一", "缺 [tier.effects] 节",
+                   lambda: load_tier_profile(tier_path))
+
+        # ---- v4 刀1→刀收口：板卡装载器（BSP 富 schema 夹具正/拒面）----
+        good_board = """schema = 1
+[board]
+id = "qemu-virt"
+soc = "virt"
+arch = "aarch64"
+[boot_protocol]
+kind = "uefi-berryboot"
+[dram_policy]
+min_ram_mib = 128
+"""
+        board_path = os.path.join(td, "qemu-virt.toml")
+        with open(board_path, "w", encoding="utf-8") as f:
+            f.write(good_board)
+        try:
+            b = load_board(board_path)
+            leg(b.id == "qemu-virt" and b.soc == "virt" and b.arch == "aarch64"
+                and b.boot_format == "uefi-berryboot"
+                and b.ram_default_mib == 128,
+                "board 装载正例（BSP 富 schema 五字段薄提取）")
+        except Reject as e:
+            leg(False, f"board 正例被拒：{e}")
+        with open(board_path, "w", encoding="utf-8") as f:
+            f.write(good_board.replace('id = "qemu-virt"', 'id = "other"'))
+        leg_reject("board id 不符文件名", "与文件名 qemu-virt.toml 不符",
+                   lambda: load_board(board_path))
+        with open(board_path, "w", encoding="utf-8") as f:
+            f.write(good_board.replace('kind = "uefi-berryboot"', ""))
+        leg_reject("boot_protocol.kind 缺", "boot_protocol.kind",
+                   lambda: load_board(board_path))
+        with open(board_path, "w", encoding="utf-8") as f:
+            f.write(good_board.replace('min_ram_mib = 128', 'min_ram_mib = 0'))
+        leg_reject("dram 域外", "应为 u32 域 [1,65535]",
+                   lambda: load_board(board_path))
+
+        # ---- v4 刀1：仓内三层实文件 schema 门（字段校验门本体）----
+        # 仓根相对（test-host 现役 CWD = 仓根——justfile 同行先例）。
+        for t in TIER_PROFILES:
+            try:
+                tp = load_tier_profile(os.path.join("profiles", f"{t}.toml"))
+                leg(tp.tier == t, f"仓内档位 {t} 过检")
+            except Reject as e:
+                leg(False, f"仓内档位 {t} 被拒：{e}")
+        try:
+            t1 = load_tier_profile(os.path.join("profiles", "t1.toml"))
+            t6 = load_tier_profile(os.path.join("profiles", "t6.toml"))
+            leg(t1.animator_scale_pm == 0 and t6.animator_scale_pm == 1000
+                and t1.uclamp_max <= t6.uclamp_max
+                and t1.reserve_mib < t6.reserve_mib,
+                "档位阶梯单调哨兵（t1 零动效/小保留 → t6 满动效/大保留）")
+        except Reject as e:
+            leg(False, f"档位哨兵被拒：{e}")
+        try:
+            b = load_board(os.path.join("tools", "boards",
+                                        "qemu-virt.toml"))
+            leg(b.id == "qemu-virt" and b.ram_default_mib == 128,
+                "仓内板卡 qemu-virt 过检（RAM 缺省 128MiB 同 mm.rs 现值）")
+        except Reject as e:
+            leg(False, f"仓内板卡被拒：{e}")
+        for pid, want_form, want_profile in (
+                ("qemu-virt-rich", "pc", "t4"),
+                ("qemu-virt-headless", "server", "t6")):
+            try:
+                pr_ = load_product(os.path.join("products", pid, "product.toml"))
+                leg(pr_.form == want_form and pr_.profile == want_profile
+                    and pr_.board == "qemu-virt",
+                    f"仓内产品 {pid} 过检（form={want_form}/profile="
+                    f"{want_profile}——占位锚归刀2）")
+            except Reject as e:
+                leg(False, f"仓内产品 {pid} 被拒：{e}")
+        # 三层引用一致性：产品引用的档位/板卡在仓内有同名实件（刀2 装配前的
+        # 静态防错挂）
+        try:
+            for pid in ("qemu-virt-rich", "qemu-virt-headless"):
+                pr_ = load_product(os.path.join("products", pid, "product.toml"))
+                tp_path = os.path.join("profiles", f"{pr_.profile}.toml")
+                bd_path = os.path.join("tools", "boards",
+                                       f"{pr_.board}.toml")
+                leg(os.path.isfile(tp_path) and os.path.isfile(bd_path),
+                    f"三层引用一致（{pid} → {pr_.profile}/{pr_.board} 实件在席）")
+                # 板 arch 与产品 platform.arch 同值（跨层几何对账）
+                b_ = load_board(bd_path)
+                leg(b_.arch == pr_.arch,
+                    f"跨层 arch 对账（{pid}: board.arch == platform.arch）")
+        except Reject as e:
+            leg(False, f"三层引用对账被拒：{e}")
+
+        # ---- v4 刀2：三层解析 + resolved-plan（解析面/注册表面/确定性）----
+        try:
+            prod, tp, b = resolve_product("qemu-virt-rich", ".")
+            leg(prod.form == "pc" and tp.tier == "t4" and b.id == "qemu-virt"
+                and b.arch == prod.arch,
+                "resolve 正例（rich：pc/t4/qemu-virt 三层拼装）")
+        except Reject as e:
+            leg(False, f"resolve rich 被拒：{e}")
+        try:
+            prod, tp, b = resolve_product("qemu-virt-headless", ".")
+            leg(prod.form == "server" and tp.tier == "t6"
+                and len(prod.preset) == 0,
+                "resolve 正例（headless：server/t6/零 GUI preset）")
+        except Reject as e:
+            leg(False, f"resolve headless 被拒：{e}")
+        leg_reject("未知产品", "未知产品",
+                   lambda: resolve_product("no-such", "."))
+        # 夹具仓（tempdir）：注册表严格面 + 引用缺件 + 跨层不符
+        mini_repo = os.path.join(td, "mini")
+        os.makedirs(os.path.join(mini_repo, "products", "x"), exist_ok=True)
+        os.makedirs(os.path.join(mini_repo, "tools", "boards"),
+                    exist_ok=True)
+        tier_dir = os.path.join(mini_repo, "profiles")
+        os.makedirs(tier_dir, exist_ok=True)
+        with open(os.path.join(tier_dir, "t3.toml"), "w",
+                  encoding="utf-8") as f:
+            f.write(good_tier)
+        with open(os.path.join(mini_repo, "tools", "boards",
+                               "qemu-virt.toml"), "w", encoding="utf-8") as f:
+            f.write(good_board)
+        # 双轴齐备最小产品（无 branding——迷你仓零资产依赖）
+        x_prod = """schema = 1
+[product]
+name = "mini-x"
+vendor = "o"
+board = "qemu-virt"
+form = "phone"
+[platform]
+profile = "t3"
+arch = "aarch64"
+feature_level = "rich"
+build_type = "eng"
+sideload = false
+[platform.boot]
+kernel = "KERNEL.ELF@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+[platform.storage]
+image_size_mib = 96
+rootfs_split_mib = 32
+min_power_atomicity = "p0"
+[product.apps]
+preset = []
+[product.defaults]
+launcher = "bin/berry-launcher"
+"""
+        with open(os.path.join(mini_repo, "products", "x", "product.toml"),
+                  "w", encoding="utf-8") as f:
+            f.write(x_prod)
+        try:
+            prod, tp, b = resolve_product("x", mini_repo)
+            leg(prod.form == "phone" and tp.tier == "t3",
+                "夹具仓 resolve 正例（三层齐备）")
+        except Reject as e:
+            leg(False, f"夹具仓正例被拒：{e}")
+        no_prof = x_prod.replace('profile = "t3"', '')
+        with open(os.path.join(mini_repo, "products", "x", "product.toml"),
+                  "w", encoding="utf-8") as f:
+            f.write(no_prof)
+        leg_reject("注册表档位缺", "profile 必填缺失",
+                   lambda: resolve_product("x", mini_repo))
+        no_form = x_prod.replace('form = "phone"', '')
+        with open(os.path.join(mini_repo, "products", "x", "product.toml"),
+                  "w", encoding="utf-8") as f:
+            f.write(no_form)
+        leg_reject("注册表形态缺", "form 必填缺失",
+                   lambda: resolve_product("x", mini_repo))
+        # 引用缺件：板卡目录清空
+        os.rename(os.path.join(mini_repo, "tools", "boards", "qemu-virt.toml"),
+                  os.path.join(mini_repo, "tools", "boards",
+                               "qemu-virt.toml.bak"))
+        with open(os.path.join(mini_repo, "products", "x", "product.toml"),
+                  "w", encoding="utf-8") as f:
+            f.write(x_prod)
+        leg_reject("板卡引用缺件", "板卡引用 qemu-virt 实件缺席",
+                   lambda: resolve_product("x", mini_repo))
+        os.rename(os.path.join(mini_repo, "tools", "boards",
+                               "qemu-virt.toml.bak"),
+                  os.path.join(mini_repo, "tools", "boards",
+                               "qemu-virt.toml"))
+        # 跨层 arch 不符：x86 板夹具 + aarch64 产品
+        x86_board = good_board.replace('arch = "aarch64"', 'arch = "x86_64"')
+        with open(os.path.join(mini_repo, "tools", "boards",
+                               "qemu-virt.toml"), "w", encoding="utf-8") as f:
+            f.write(x86_board)
+        leg_reject("跨层 arch 不符", "跨层 arch 不符",
+                   lambda: resolve_product("x", mini_repo))
+        # 恢复 aarch64 板 → do_product 落盘确定性
+        with open(os.path.join(mini_repo, "tools", "boards",
+                               "qemu-virt.toml"), "w", encoding="utf-8") as f:
+            f.write(good_board)
+        try:
+            o1 = os.path.join(td, "plan1")
+            o2 = os.path.join(td, "plan2")
+            do_product("x", o1, mini_repo)
+            do_product("x", o2, mini_repo)
+            b1 = open(os.path.join(o1, "resolved-plan.json"), "rb").read()
+            b2 = open(os.path.join(o2, "resolved-plan.json"), "rb").read()
+            leg(b1 == b2 and len(b1) > 400, "resolved-plan 确定性（同输入同字节）")
+            doc = _json.loads(b1.decode("utf-8"))
+            leg(doc["tier"]["tier"] == "t3" and doc["board"]["id"] == "qemu-virt"
+                and doc["product"]["form"] == "phone",
+                "resolved-plan 结构（product/tier/board 三顶层段）")
+        except Reject as e:
+            leg(False, f"do_product 被拒：{e}")
+        # v4 刀2 真锚对账：仓内建内核在席 → plan kernel 段携 measured_sha
+        try:
+            o3 = os.path.join(td, "plan3")
+            do_product("qemu-virt-rich", o3, ".")
+            b3 = open(os.path.join(o3, "resolved-plan.json"), "rb").read()
+            d3 = _json.loads(b3.decode("utf-8"))
+            k3 = d3["kernel"]
+            leg(k3["measured"] is True
+                and isinstance(k3["measured_sha"], str) and len(k3["measured_sha"]) == 64
+                and k3["measured_sha"] != k3["sha"],
+                "kernel 真锚对账（仓内建内核现算 sha 进 plan——占位声明锚并存）")
+        except Reject as e:
+            leg(False, f"真锚对账被拒：{e}")
+
     if bad:
         print(f"berry-assemble selftest: FAIL x{bad}")
         return 1
@@ -1850,6 +2660,29 @@ def main() -> int:
     if args == ["--sample"]:
         sys.stdout.write(SAMPLE_PRODUCT)
         return 0
+    # v4 刀2：--product <id> [--out-dir <dir>]（三层解析 + resolved-plan
+    # 落盘——默认 out/products/<id>/ 独立产物目录）
+    if args and args[0] == "--product":
+        if len(args) < 2:
+            sys.stderr.write("berry-assemble: --product 需要 <id> 参数\n")
+            return 2
+        product_id = args[1]
+        out_dir = "out/products/" + product_id
+        j = 2
+        while j < len(args):
+            if args[j] == "--out-dir" and j + 1 < len(args):
+                out_dir = args[j + 1]
+                j += 2
+                continue
+            sys.stderr.write(f"berry-assemble: 未知参数 {args[j]!r}"
+                             f"（--product <id> [--out-dir <dir>]）\n")
+            return 2
+        try:
+            do_product(product_id, out_dir)
+            return 0
+        except Reject as e:
+            sys.stderr.write(f"berry-assemble: {e}\n")
+            return 1
     pr = 0
     mode = None
     path = None

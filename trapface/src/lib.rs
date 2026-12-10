@@ -37,6 +37,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod debug;
+
 /// EC=0x15：SVC（AArch64 Supervisor Call——两 EL 同号，`syscall::dispatch`）。
 pub const EC_SVC: u32 = 0x15;
 /// EC=0x3C：BRK（软件断点——G0 判据可恢复路径：dump 后 ELR+=4）。

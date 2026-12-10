@@ -1,8 +1,8 @@
 //! 命令队列（六件套的回放半边）：[`Queue::submit`] = soft 光栅核的
 //! 唯一执行入口——把 pass 当**屏障照跑**（语义不特化，六件套 ①纪律）：
 //!
-//! 1. **先验后写**：缓冲长度 / dirty 合法性 / blit 源界 / 图像位恰长
-//!    四道拒面全过才动笔（出错零半执行面——目标缓冲不留半个 pass 的
+//! 1. **先验后写**：缓冲长度 / dirty 合法性 / blit 源界 / 图像位与蒙版
+//!    恰长四道拒面全过才动笔（出错零半执行面——目标缓冲不留半个 pass 的
 //!    笔迹）；
 //! 2. `load_op`（Clear 只铺 dirty ∩ 纹理界；Load 不动）；
 //! 3. 逐命令回放（全部裁剪到 纹理界 ∩ dirty 区——dirty 区外结构性
@@ -11,6 +11,21 @@
 //!
 //! v1 soft 单队列零内态（`Queue` 单元结构——API 形态锚点）；真后端
 //! （virtio-gpu）双队列/异步提交留后续刀，接口面不变。
+//!
+//! # 透明底清屏（alpha 目标面，add-only）
+//!
+//! `LoadOp::Clear { r, g, b }` 在两种面上都清成**不透明**纯色（alpha 目标面
+//! A = 255）。把 alpha 目标面清成全零透明的入口是 [`Queue::clear_transparent`]
+//! （只清）与 [`Queue::submit_clear_transparent`]（先验后清屏再回放——与
+//! `submit` 同一套四道拒面与裁剪环，出错零落笔）；两者都按 `dirty` 裁剪、
+//! 不碰行尾 padding。`LoadOp` 枚举与 `submit` 的既有调用面零变化。
+//!
+//! # 整层不透明度（回放态，add-only）
+//!
+//! [`Cmd::SetAlpha`] 改回放环里的一格透明度（初值 255），之后的落笔命令带着
+//! 当前的值进 `raster::exec`——255 时各核走原来的代码，逐字节不变。它是整个
+//! 回放的全局态：裁剪段的压栈出栈、damage 的分段都不恢复它，录了不到 255 的
+//! 值就要自己录回 255。清屏不受它影响（清屏在逐命令回放之前）。
 
 use crate::cmd::{Cmd, DisplayList, ImageSrc, Rect};
 use crate::color::{DescError, TextureDesc};
@@ -40,6 +55,17 @@ pub enum SubmitError {
     /// 长切片尾随静默丢，两者都禁）。图标槽位面不在此门（实现契约 +
     /// `bit()`/`get()` 防御采样兜）。
     ImagePixelMismatch { index: usize },
+    /// FillMask 蒙版畸形（`index` = 命令序号）：`mask.rows.len() != w·h`
+    /// （同族恰长先验——与 `ImagePixelMismatch` 分列，诊断行能直接点名
+    /// 蒙版面）。u64 中转算 `w·h`，巨参手搓在乘法上无溢出假象。
+    MaskPixelMismatch { index: usize },
+}
+
+/// 回放起始清屏模式（内部收口：`submit` 与透明清屏入口共用同一套先验与回放环）。
+enum ClearMode {
+    Load,
+    Opaque { r: u8, g: u8, b: u8 },
+    Transparent,
 }
 
 /// 命令队列（soft 后端：submit = 同步整列表回放，无内态）。
@@ -52,6 +78,8 @@ impl Queue {
     }
 
     /// 回放一个显示列表到目标纹理（pass 屏障语义——模块头四步）。
+    /// `LoadOp::Clear { r, g, b }` 在 alpha 目标面上清成不透明纯色（A = 255），
+    /// 在不透明目标面上保留字节写 0。
     pub fn submit<'a>(
         &mut self,
         dl: &DisplayList<'a>,
@@ -59,13 +87,68 @@ impl Queue {
         desc: &TextureDesc,
         pass: &PassDescriptor,
     ) -> Result<(), SubmitError> {
-        // —— 先验后写：四道拒面（零半执行面）——
-        // 第四拒面：check_buf 只可能返 BufferTooSmall（其余变体在
-        // TextureDesc::new 构造期已拦，字段私有不可绕）。
+        let clear = match pass.load_op {
+            LoadOp::Clear { r, g, b } => ClearMode::Opaque { r, g, b },
+            LoadOp::Load => ClearMode::Load,
+        };
+        self.submit_inner(dl, target, desc, clear, pass.dirty)
+    }
+
+    /// 透明底清屏：把 `dirty ∩ 纹理界`（`None` = 整帧）清成全零（0x0000_0000，
+    /// alpha 目标面即全透明 `(0, 0, 0, 0)`），脏区外与行尾 padding 一字节不碰；
+    /// 缓冲不足或非法 `dirty` 先验即拒（零落笔）。对不透明目标面等价于
+    /// `LoadOp::Clear { r: 0, g: 0, b: 0 }`（全零像素的保留字节本就恒 0）。
+    pub fn clear_transparent(
+        &mut self,
+        target: &mut [u8],
+        desc: &TextureDesc,
+        dirty: Option<Rect>,
+    ) -> Result<(), SubmitError> {
         if let Err(DescError::BufferTooSmall { need, got }) = desc.check_buf(target.len()) {
             return Err(SubmitError::BufferTooSmall { need, got });
         }
-        if let Some(d) = &pass.dirty {
+        if let Some(d) = &dirty {
+            if !d.is_valid() {
+                return Err(SubmitError::BadDirtyRect);
+            }
+        }
+        let frame = Rect::new(0, 0, desc.w() as i32, desc.h() as i32);
+        let base_clip = match dirty {
+            Some(d) => d.intersect(&frame).unwrap_or(Rect::new(0, 0, 0, 0)),
+            None => frame,
+        };
+        raster::clear_transparent(target, desc, &base_clip);
+        Ok(())
+    }
+
+    /// 透明底清屏并原子回放显示列表：先验四道拒面（出错零落笔，不留已清屏的
+    /// 半执行面），再把 `dirty ∩ 纹理界` 清成全零透明，随后按同一 `dirty` 裁剪
+    /// 逐命令回放 `dl`。用于 alpha 目标面（如状态栏/导航带墨面）的一趟重绘。
+    pub fn submit_clear_transparent<'a>(
+        &mut self,
+        dl: &DisplayList<'a>,
+        target: &mut [u8],
+        desc: &TextureDesc,
+        dirty: Option<Rect>,
+    ) -> Result<(), SubmitError> {
+        self.submit_inner(dl, target, desc, ClearMode::Transparent, dirty)
+    }
+
+    fn submit_inner<'a>(
+        &mut self,
+        dl: &DisplayList<'a>,
+        target: &mut [u8],
+        desc: &TextureDesc,
+        clear: ClearMode,
+        dirty: Option<Rect>,
+    ) -> Result<(), SubmitError> {
+        // —— 先验后写：四道拒面（零半执行面）——
+        // 第四拒面：check_buf 只可能返 BufferTooSmall（其余变体在
+        // TextureDesc::new / new_alpha 构造期已拦，字段私有不可绕）。
+        if let Err(DescError::BufferTooSmall { need, got }) = desc.check_buf(target.len()) {
+            return Err(SubmitError::BufferTooSmall { need, got });
+        }
+        if let Some(d) = &dirty {
             if !d.is_valid() {
                 return Err(SubmitError::BadDirtyRect);
             }
@@ -109,6 +192,52 @@ impl Queue {
                         return Err(SubmitError::ImagePixelMismatch { index: i });
                     }
                 }
+                Cmd::DrawImage { src: ImageSrc::PremulArgb { w, h, px }, .. } => {
+                    if (*w as u64) * (*h as u64) != px.len() as u64 {
+                        return Err(SubmitError::ImagePixelMismatch { index: i });
+                    }
+                }
+                Cmd::DrawImage { src: ImageSrc::PremulScaledArgb { sw, sh, dw, dh, px }, .. } => {
+                    if *sw == 0
+                        || *sh == 0
+                        || *dw == 0
+                        || *dh == 0
+                        || (*sw as u64) * (*sh as u64) != px.len() as u64
+                    {
+                        return Err(SubmitError::ImagePixelMismatch { index: i });
+                    }
+                }
+                Cmd::DrawImage {
+                    src: ImageSrc::RectArgb { sw, sh, sx, sy, cw, ch, dw, dh, px, .. },
+                    ..
+                } => {
+                    if *sw == 0
+                        || *sh == 0
+                        || *cw == 0
+                        || *ch == 0
+                        || *dw == 0
+                        || *dh == 0
+                        || (*sw as u64) * (*sh as u64) != px.len() as u64
+                        || (*sx as u64) + (*cw as u64) > *sw as u64
+                        || (*sy as u64) + (*ch as u64) > *sh as u64
+                    {
+                        return Err(SubmitError::ImagePixelMismatch { index: i });
+                    }
+                }
+                Cmd::FillMask { mask, .. } | Cmd::FillMaskScaled { mask, .. } => {
+                    if (mask.w as u64) * (mask.h as u64) != mask.rows.len() as u64 {
+                        return Err(SubmitError::MaskPixelMismatch { index: i });
+                    }
+                }
+                Cmd::FillMasks { masks, bytes, .. } => {
+                    // 每条记录的 w·h 字节都要整段落在 bytes 里（u64 中转——巨参
+                    // 不在加法上溢出成假小值）；空记录不读字节。
+                    for m in masks.iter() {
+                        if !m.is_empty() && u64::from(m.off) + m.len() as u64 > bytes.len() as u64 {
+                            return Err(SubmitError::MaskPixelMismatch { index: i });
+                        }
+                    }
+                }
                 Cmd::DrawImage { .. } => {}
                 _ => {}
             }
@@ -116,16 +245,22 @@ impl Queue {
 
         // —— 屏障照跑：clip = 纹理界 ∩ dirty 区（None = 整帧）——
         let frame = Rect::new(0, 0, desc.w() as i32, desc.h() as i32);
-        let base_clip = match pass.dirty {
+        let base_clip = match dirty {
             Some(d) => d.intersect(&frame).unwrap_or(Rect::new(0, 0, 0, 0)),
             None => frame,
         };
 
-        // load_op：Clear 只铺 base_clip（u32 pack 后走统一写口——padding
-        // 列结构性不可达）；Load 不动。
-        if let LoadOp::Clear { r, g, b } = pass.load_op {
-            let px = desc.format().pack(r, g, b);
-            raster::fill_rect(target, desc, &base_clip, px, &base_clip);
+        // load_op：Opaque 只铺 base_clip（alpha 目标面 A=255，不透明面保留字节=0）；
+        // Transparent 清 base_clip 为全零；Load 不动。
+        match clear {
+            ClearMode::Opaque { r, g, b } => {
+                let px = desc.pack_opaque(r, g, b);
+                raster::fill_rect(target, desc, &base_clip, px, &base_clip);
+            }
+            ClearMode::Transparent => {
+                raster::clear_transparent(target, desc, &base_clip);
+            }
+            ClearMode::Load => {}
         }
 
         // 逐命令回放（raster 内部逐像素裁到 clip）。波 2 横向原语④：
@@ -134,11 +269,16 @@ impl Queue {
         // 其余命令以收窄后的当前 clip 执行。栈深帽 [`CLIP_STACK_MAX`]
         // ——超帽 push 折 no-op（保持现 clip 不再收窄）+ debug_assert
         // loud；空栈 pop = no-op 防御（多弹不炸、不越 base 界）。
+        //
+        // 整层不透明度同环维护：`cur_alpha` 是回放态的一格（初值 255），
+        // `SetAlpha` 改它，其余落笔命令带着它进光栅核（模块头）。
         let mut clip_stack = [Rect::new(0, 0, 0, 0); CLIP_STACK_MAX];
         let mut clip_depth = 0usize;
         let mut cur_clip = base_clip;
+        let mut cur_alpha = 255u8;
         for cmd in dl.iter() {
             match cmd {
+                Cmd::SetAlpha { alpha } => cur_alpha = *alpha,
                 Cmd::PushClip { rect } => {
                     if clip_depth < CLIP_STACK_MAX {
                         clip_stack[clip_depth] = cur_clip;
@@ -161,7 +301,7 @@ impl Queue {
                         debug_assert!(false, "PopClip 空栈（配对破缺）");
                     }
                 }
-                _ => raster::exec(target, desc, cmd, &cur_clip),
+                _ => raster::exec(target, desc, cmd, &cur_clip, cur_alpha),
             }
         }
 
@@ -532,10 +672,12 @@ mod tests {
         }
     }
 
-    // —— 与 berry-fbcon 蜂格路径逐字节共识（两套独立代码、像素必同）——
-    // —— 波 2 横向原语③：行 LUT 圆角填充的像素 golden（手算字面基准） ——
+    // —— 波 2 横向原语③（圆角填充，2026-12-02 起解析抗锯齿）：像素 golden ——
+    // 8×8 半径 4 = 直径 8 的整圆。旧版整数行内缩的「y0 空行、y1 x∈[2,6)」
+    // 字面表已废；现在的钉法是几何可手算的锚点 + 结构性质 + 与半透明臂
+    // alpha=255 逐字节同（两臂共核）。覆盖率的数值对拍在 tests/rounded_aa.rs。
     #[test]
-    fn fill_rounded_row_lut_golden() {
+    fn fill_rounded_opaque_golden() {
         let d = desc16();
         let mut fb = vec![0u8; d.need_bytes()];
         let mut enc = CommandEncoder::new();
@@ -544,25 +686,32 @@ mod tests {
         Queue::new()
             .submit(&dl, &mut fb, &d, &PassDescriptor::clear(0, 0, 0))
             .unwrap();
-        // r=4 行内缩期望（radius_row_inset 公式手算）：
-        // y0/y7 内缩 4（空行）；y1/y6 内缩 2 → x∈[2,6)；
-        // y2..y5 内缩 1 → x∈[1,7)。行主序字面 golden 对拍。
-        let expect_row = |y: i32| -> (i32, i32) {
-            match y {
-                0 | 7 => (4, 4), // 空区间
-                1 | 6 => (2, 6),
-                _ => (1, 7),
-            }
-        };
-        for y in 0..8 {
-            let (x0, x1) = expect_row(y);
-            for x in 0..8 {
-                let inside = x >= x0 && x < x1;
-                let expect = if inside { 0x00FF_0000 } else { 0 };
-                assert_eq!(px(&fb, 64, x, y), expect, "@({x},{y})");
+        // 四角 (0,0) 在圆外（离弧心 (4,4) 最近点 4.24 > 4）→ 不写。
+        for (x, y) in [(0, 0), (7, 0), (0, 7), (7, 7)] {
+            assert_eq!(px(&fb, 64, x, y), 0, "角外 @({x},{y})");
+        }
+        // 中心 2×2 全覆盖（任一点离弧心 ≤ 1.19 < 4）。
+        for y in 3..5 {
+            for x in 3..5 {
+                assert_eq!(px(&fb, 64, x, y), 0x00FF_0000, "中心全覆盖 @({x},{y})");
             }
         }
-        // 半径超 min(w,h)/2 → 钳到内切半圆（与显式 r=4 逐字节同）。
+        // 顶行 (3,0) 被弧切到：是红与黑的混合（通道值严格介于两者之间）；
+        // 左右镜像 (4,0) 同值；(2,0) 也是过渡色且比 (3,0) 暗（沿行向右覆盖不减）。
+        let r3 = (px(&fb, 64, 3, 0) >> 16) as u8;
+        let r2 = (px(&fb, 64, 2, 0) >> 16) as u8;
+        assert!(r3 > 0 && r3 < 255, "(3,0) 须是过渡色：{r3}");
+        assert!(r2 > 0 && r2 < 255, "(2,0) 须是过渡色：{r2}");
+        assert!(r2 < r3, "沿顶行向右覆盖不减：{r2} vs {r3}");
+        assert_eq!(px(&fb, 64, 4, 0), px(&fb, 64, 3, 0), "左右镜像");
+        // 转置对称（圆的对称）：同一块面积在顶行按 64 子行、在第 3 行按 16
+        // 子行采样，各自四舍五入后可差 1 级。
+        let r03 = (px(&fb, 64, 0, 3) >> 16) as i32;
+        assert!((r03 - r3 as i32).abs() <= 1, "转置对称：{r03} vs {r3}");
+        assert_eq!(px(&fb, 64, 3, 7), px(&fb, 64, 3, 0), "上下镜像");
+        // 保留字节恒 0。
+        assert_eq!(fb[3], 0);
+        // 半径超 min(w,h)/2 → 钳到内切圆（与显式 r=4 逐字节同）。
         let mut fb2 = vec![0u8; d.need_bytes()];
         let mut enc = CommandEncoder::new();
         enc.fill_rect_rounded(Rect::new(0, 0, 8, 8), 9_999, RED).unwrap();
@@ -571,17 +720,26 @@ mod tests {
             .submit(&dl, &mut fb2, &d, &PassDescriptor::clear(0, 0, 0))
             .unwrap();
         assert_eq!(fb[..], fb2[..], "半径钳 min(w,h)/2");
-        // radius=0 = FillRect 同义（整铺）。
+        // 与半透明臂 alpha=255 逐字节同（同一共核）。
         let mut fb3 = vec![0u8; d.need_bytes()];
         let mut enc = CommandEncoder::new();
-        enc.fill_rect_rounded(Rect::new(0, 0, 8, 8), 0, RED).unwrap();
+        enc.fill_rect_rounded_a(Rect::new(0, 0, 8, 8), 4, RED, 255).unwrap();
         let dl = enc.finish();
         Queue::new()
             .submit(&dl, &mut fb3, &d, &PassDescriptor::clear(0, 0, 0))
             .unwrap();
+        assert_eq!(fb[..], fb3[..], "不透明臂与 alpha=255 臂逐字节同");
+        // radius=0 = FillRect 同义（整铺，无过渡色）。
+        let mut fb4 = vec![0u8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        enc.fill_rect_rounded(Rect::new(0, 0, 8, 8), 0, RED).unwrap();
+        let dl = enc.finish();
+        Queue::new()
+            .submit(&dl, &mut fb4, &d, &PassDescriptor::clear(0, 0, 0))
+            .unwrap();
         for y in 0..8 {
             for x in 0..8 {
-                assert_eq!(px(&fb3, 64, x, y), 0x00FF_0000);
+                assert_eq!(px(&fb4, 64, x, y), 0x00FF_0000);
             }
         }
     }
@@ -633,6 +791,39 @@ mod tests {
             .unwrap();
         assert_eq!(px(&fb2, 64, 0, 0), 0x00FF_00FF, "dirty ∩ clip 内照写");
         assert_eq!(px(&fb2, 64, 5, 5), 0, "dirty 区外结构性不写");
+    }
+
+    // —— 整层不透明度：回放态跨裁剪段保持、Present 不复位；每次 submit 从 255 起 ——
+    #[test]
+    fn set_alpha_is_replay_state() {
+        let d = desc16();
+        let mut fb = vec![0u8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        enc.set_alpha(128).unwrap();
+        enc.push_clip(Rect::new(0, 0, 1, 16)).unwrap();
+        enc.fill_rect(Rect::new(0, 0, 16, 16), WHITE).unwrap(); // clip 内 (0,0)：一半白
+        enc.pop_clip().unwrap();
+        enc.present(Rect::new(0, 0, 16, 16)).unwrap();
+        enc.fill_rect(Rect::new(2, 0, 1, 16), WHITE).unwrap(); // 裁剪段外、呈现后：仍是一半白
+        enc.set_alpha(255).unwrap();
+        enc.fill_rect(Rect::new(4, 0, 1, 16), WHITE).unwrap(); // 录回 255 之后：整白
+        let dl = enc.finish();
+        Queue::new()
+            .submit(&dl, &mut fb, &d, &PassDescriptor::load())
+            .unwrap();
+        let col = |fb: &[u8], x: i32| (px(fb, 64, x, 3) >> 16) as u8;
+        assert_eq!(col(&fb, 0), 128, "alpha applies inside the clip");
+        assert_eq!(col(&fb, 1), 0, "outside the clip: untouched");
+        assert_eq!(col(&fb, 2), 128, "alpha survives PopClip and Present");
+        assert_eq!(col(&fb, 4), 255, "SetAlpha(255) restores opaque");
+        // 新的一次 submit 从 255 起：同一条白线不录 SetAlpha 就是整白。
+        let mut enc = CommandEncoder::new();
+        enc.fill_rect(Rect::new(2, 0, 1, 16), WHITE).unwrap();
+        let dl = enc.finish();
+        Queue::new()
+            .submit(&dl, &mut fb, &d, &PassDescriptor::load())
+            .unwrap();
+        assert_eq!(col(&fb, 2), 255, "replay state starts at 255 on every submit");
     }
 
     #[test]

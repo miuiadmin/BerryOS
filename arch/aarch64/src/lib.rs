@@ -10,6 +10,8 @@
 //! 仅 `#![no_std]`；`panic_handler` / `no_main` 由最终 bin crate（`kernel/`）提供。
 #![no_std]
 
+pub mod amu;
+pub use berry_dtbface::board;
 mod boot;
 pub mod fwcfg;
 pub mod gic;
@@ -27,6 +29,7 @@ pub mod task;
 pub mod tlbshoot;
 pub mod timer;
 pub mod trap;
+pub mod uaccess;
 pub mod uart;
 pub mod wake;
 pub mod wake_gen;
@@ -40,10 +43,14 @@ pub use uart::{uart_put_dec, uart_put_hex64, uart_putc, uart_puts};
 
 /// 物理内存起点（QEMU `virt` RAM）。
 pub const RAM_BASE: usize = 0x4000_0000;
-/// 物理内存**最大**窗口（256MiB）：boot 页表/probe 上界；实际可用顶由
-/// handoff `dram_top` 决定（128MiB 默认，`-m 256M` 时 256MiB）。
-pub const RAM_TOP: usize = 0x5000_0000;
-/// 无 handoff（QEMU `-kernel`）时的默认 RAM 顶（128MiB）。
+/// 物理内存**最大**窗口（1GiB——一张 L2 表的 2MiB 块数恰盖满；2026-12-03 自 256MiB
+/// 扩）：boot 页表、交接面界检与帧窗的上界。实际帧窗顶按启动路定——EFI 路取
+/// 交接结构 `dram_top` 与 EFI 内存图 Conventional 段最大末址的较大者、再以内存图
+/// 里 RAM 类段最大末址封顶（小内存机不被 128MiB 模板顶出界；`berry_mm::ramtop`），
+/// 都夹在本窗内；无交接结构（QEMU `-kernel` / Linux boot 协议直入）时取设备树
+/// `/memory`、其次 fw_cfg `opt/berry/ram-mib`、都缺席取 [`RAM_TOP_DEFAULT`]。
+pub const RAM_TOP: usize = 0x8000_0000;
+/// 无交接结构且无设备树/键可读时的缺省 RAM 顶（128MiB）。
 pub const RAM_TOP_DEFAULT: usize = 0x4800_0000;
 /// QEMU `virt` PL011 UART0 基址。
 pub const UART0_BASE: usize = 0x0900_0000;
@@ -66,6 +73,12 @@ pub const PL061_BASE: usize = 0x0903_0000;
 pub const GICD_BASE: usize = 0x0800_0000;
 /// GICv2 CPU interface 基址（QEMU `virt`）。
 pub const GICC_BASE: usize = 0x0801_0000;
+/// GICv3 redistributor 基址（QEMU `virt`，`dumpdtb` 实证：单 region，`0x080A_0000`）。
+pub const GICR_BASE: usize = 0x080A_0000;
+/// GICv3 redistributor 槽距（QEMU `virt`：`GICV3_REDIST_SIZE = 0x20000`）。
+pub const GICR_STRIDE: usize = 0x20000;
+/// GICv3 redistributor 整窗幅（QEMU `virt` `dumpdtb`：`0xF6_0000`）。
+pub const GICR_SIZE: usize = 0x00F6_0000;
 /// virtio-mmio 传输层窗口基 PA（QEMU `virt` 板 32 槽之槽 0）。板子按槽
 /// 31→0 倒序创建总线、首个 `-device` 落**最高槽**（monitor `info qtree`
 /// 实证：virtio-blk 挂 virtio-mmio-bus.31 = 0x0A00_3E00）——**设备落位随
@@ -109,9 +122,20 @@ pub fn asid_bits() -> u32 {
     mmu::asid_bits()
 }
 
-/// F0-2：返回双核当前在硬件 `TTBR0_EL1` 上激活的 ASID 快照（供 ASID
-/// 分配器钉死防撞）。
-pub fn active_cpu_asids() -> [u16; 2] {
+/// 读回 `TCR_EL1` 原值（`enable_mmu` 写入值的读面——启动自检比对用）。
+pub fn tcr_el1() -> u64 {
+    mmu::tcr_el1()
+}
+
+/// `TCR_EL1.AS`（bit 36）读回：`true` = 硬件按 16 位解释 ASID。mm 总体设计第二节
+/// 第 1 项：`asid_bits()` 等于 16 当且仅当本位为 1（启动自检由内核侧首个取号者做）。
+pub fn tcr_as_set() -> bool {
+    mmu::tcr_as_set()
+}
+
+/// F0-2：返回全部在线核当前在硬件 `TTBR0_EL1` 上激活的 ASID 快照
+/// （Wave 2BC 起全域 16 槽；供 ASID 分配器钉死防撞与页表帧回收 I3 判据）。
+pub fn active_cpu_asids() -> [u16; crate::smp::MAX_CPUS_V2] {
     mmu::active_cpu_asids()
 }
 
@@ -204,6 +228,12 @@ pub fn current_asid() -> u16 {
     mmu::current_asid()
 }
 
+/// `CONTEXTIDR_EL1` 软件镜像的环回自检（ktest 用）：写入 `asid`、经 [`current_asid`]
+/// 读回、原值复原，返回读回值。
+pub fn contextidr_roundtrip(asid: u16) -> u16 {
+    mmu::contextidr_roundtrip(asid)
+}
+
 /// F0-1：PoU 指令/数据缓存一致性同步——内核经高半直映 `kva` 写代码页后、装入
 /// 有效可执行 PTE 前调用（`dc cvau` + `dsb ish` + `ic ivau`/`ic ialluis` + `dsb ish` + `isb`）。
 pub fn sync_icache_pou(kva: usize, len: usize) {
@@ -228,6 +258,8 @@ pub fn reset_virtio_mmio_window(pa_base: usize, size: usize) {
 // 描述符构造导出（2b-2 起内核侧填用户页表用；boot 建表在 crate 内部直接用）。
 // P6 A-2 起加 ATTR_DEVICE/SH_NONE：用户侧 MMIO 窗口叶（Device-nGnRnE + 不
 // 共享——内核直映 MMIO 同款，见 mmu.rs）。
+pub use mmu::{page_descriptor_kernel_rw_xn, tlbi_vaae1is, ttbr1_install_l2};
+
 pub use paging::{
     page_descriptor, table_descriptor, AP_RO, AP_USER_RO, AP_USER_RW, ATTR_DEVICE, ATTR_NORMAL,
     PXN, SH_INNER, SH_NONE, UXN,
@@ -364,6 +396,34 @@ pub unsafe fn selftrap_probe() -> Option<SelftrapProbe> {
     SELFTRAP_PROBE
 }
 
+// ---- EL0 故障站点取证仪表槽（HAL→内核取证面，同上反转模式）----
+//
+// EL0 致命故障杀链上 `exception_sync_el0` 在寄存器全集之后经此槽回调内核：内核侧
+// 打当前 TTBR0_EL1/CONTEXTIDR 与任务账面上的页表基址/ASID、按页表走查 PC（D-abort
+// 另加 FAR）的各级描述符与叶的物理页、PC 处经虚址与经物理直映读到的指令字——分辨
+// 「任务跑在别人的页表上」「影子 TLB 里串了别人的翻译」「页表本身指到了别人的页」。
+// 零行为面：槽未装 = 杀链原样。
+
+/// 故障站点回调类型：`pc`/`far`/`esr` = 故障帧的 ELR/FAR/ESR 原值。同步异常上下文
+/// 调用（PSTATE.I=1、svc_enter KERN 窗内）。
+pub type FaultSiteProbe = unsafe extern "C" fn(pc: usize, far: usize, esr: usize);
+
+static mut FAULT_SITE_PROBE: Option<FaultSiteProbe> = None;
+
+/// 注册故障站点回调。须在**首个用户任务被调度之前**调用一次（boot 屏蔽窗）。
+pub fn set_fault_site_probe(f: FaultSiteProbe) {
+    // SAFETY: 启动单线程、DAIF 屏蔽；无并发 IRQ、无竞态。
+    unsafe { FAULT_SITE_PROBE = Some(f) };
+}
+
+/// 取已注册的故障站点回调（trap.rs EL0 杀链用）。未注册时返回 `None`。
+///
+/// # Safety
+/// 读 `static mut`。仅同步异常上下文（单核顺序）调用；boot 后槽恒定只读。
+pub unsafe fn fault_site_probe() -> Option<FaultSiteProbe> {
+    FAULT_SITE_PROBE
+}
+
 // ---- G4-1 按需调页故障探针槽（HAL→内核 mm，同上反转模式）----
 //
 // D-abort（current-EL 0x25 / lower-EL 0x24）在杀链**之前**先问此槽：
@@ -375,8 +435,11 @@ pub unsafe fn selftrap_probe() -> Option<SelftrapProbe> {
 /// demand 只认翻译缺页 fsc 4..=7，权限/访问标志 fault 归原杀链，G4-1 三镜
 /// mech-M-2 活锁株）；`far` = 故障 VA；`true` = 已处理（fault 线程已
 /// 阻塞又唤醒、页已供给），eret 重试即可；`false` = 非 demand 面，调用方
-/// 走原路径。实现契约：同步异常上下文调用；**实现方自管 IRQ 屏蔽/KL 窗**
-///（same-EL 异常不自动置 PSTATE.I——taken-to-higher-EL 才置；三镜 P1-1）；
+/// 走原路径。实现契约：同步异常上下文调用，入口 DAIF 恒全屏蔽（异常入
+/// EL1 时硬件置 DAIF，same-EL 与 lower-EL 同律）；**实现方自管 KL 窗，且
+/// 返回时须交还入口屏蔽态**——放锁不得解蔽：调用方 `load_frame` 把
+/// `ELR_EL1`/`SPSR_EL1` 写回之后到 `eret` 之间不许开中断（嵌套 IRQ 会改写
+/// 二者，`kern_lock::KlockIrqSaveGuard` 头注的竞态；三镜 P1-1 的上下文纪律）；
 /// 返回 true 前须完成供给（或保证重试指令再 fault 时有出路——递归防线归
 /// 内核侧）。
 pub type DemandFaultProbe = unsafe extern "C" fn(esr: usize, far: usize) -> bool;
@@ -443,6 +506,103 @@ pub fn set_svc_exit_checkpoint(f: fn()) {
     unsafe { SVC_EXIT_CHECKPOINT = Some(f) };
 }
 
+// ---- SVC 入口钩子槽（HAL→kernel 反转，同上方检查点槽模式）：`syscall::dispatch`
+// 在按类取锁**之前**调用的钩子；kernel boot 期注册用户缓冲预缺页（那里可以睡：
+// 零锁持有态下走缺页探针同款的武装、睡、被唤）。槽空 = 平凡跳过。----
+static mut SVC_ENTRY_HOOK: Option<fn(&mut crate::trap::TrapFrame)> = None;
+
+/// 注册 SVC 入口钩子（kernel boot 在首个用户任务被调度前调用一次；槽空 = 入口平凡跳过）。
+pub fn set_svc_entry_hook(f: fn(&mut crate::trap::TrapFrame)) {
+    // SAFETY: boot 单线程（IRQ 未开）注册，此后全系统只读。
+    unsafe { SVC_ENTRY_HOOK = Some(f) };
+}
+
+// ---- SVC 许可守卫槽（API 1 防绕过底座：进程 syscall_mask + 跳板区间校验）----
+// 在 `SVC_ENTRY_HOOK` 与按类取锁之前执行，零锁持有；使用 AtomicUsize 存储函数指针
+// 避免新增 static mut 全局变量，返回 false 时直接拒绝并写 `-EACCES`。
+static SVC_ALLOW_GATE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// 注册 SVC 许可守卫（kernel boot 单线程期调用）。
+pub fn set_svc_allow_gate(f: fn(&crate::trap::TrapFrame, usize) -> bool) {
+    SVC_ALLOW_GATE.store(f as usize, core::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn check_svc_allow_gate(tf: &crate::trap::TrapFrame, nr: usize) -> bool {
+    let addr = SVC_ALLOW_GATE.load(core::sync::atomic::Ordering::Acquire);
+    if addr == 0 {
+        return true;
+    }
+    // SAFETY: addr 由 set_svc_allow_gate 写入有效的 `fn(&TrapFrame, usize) -> bool`。
+    let gate: fn(&crate::trap::TrapFrame, usize) -> bool = unsafe { core::mem::transmute(addr) };
+    gate(tf, nr)
+}
+
+// SVC 派发尾回收钩子槽（上方检查点槽的同款反转模式）：`syscall::dispatch`
+// 在 TLB 回执点之后、抢占检查点之前调用——kernel boot 期注册
+// `process::exit_reclaim_svc_tail`（忙核上的退出回收驱动点，2026-11-24：
+// REAPQ 有界弹出加 HT_DRAINQ 小拍；零积压时付 REAPQ_LEN 的一次原子读加
+// HT_DRAINQ_LEN 的一次单字读）。槽空（注册前/未注册）= 平凡跳过。
+static mut SVC_TAIL_REAP: Option<fn()> = None;
+
+/// 注册 SVC 派发尾回收钩子（kernel boot 在 enable_irq / 首个用户任务被调度
+/// 前调用一次）。
+pub fn set_svc_tail_reap(f: fn()) {
+    // SAFETY: boot 单线程（IRQ 未开）注册，此后全系统只读。
+    unsafe { SVC_TAIL_REAP = Some(f) };
+}
+
+/// 清空 SVC 派发尾回收钩子槽（ktest 接线钉板恢复测前值用）。
+///
+/// # Safety
+/// 仅限单核、IRQ 屏蔽、无并发派发的语境调用（ktest 窗）。
+pub unsafe fn clear_svc_tail_reap() {
+    unsafe { SVC_TAIL_REAP = None };
+}
+
+/// 读 SVC 派发尾回收钩子槽的当前值。
+///
+/// # Safety
+/// 读 `static mut`。仅限单核、IRQ 屏蔽的语境调用（boot 注册自证、ktest 窗）。
+pub unsafe fn svc_tail_reap_slot() -> Option<fn()> {
+    // SAFETY: 调用点合同见函数文档（单核 IRQ 屏蔽窗）。
+    unsafe { SVC_TAIL_REAP }
+}
+
+/// 新任务首切钩子槽：两个首切蹦床（内核任务的 `task_entry_trampoline` 与用户
+/// 任务的 `user_entry_trampoline`，`task.rs`）起步的第一件事——槽非空即经
+/// C-ABI 调一次。现役注册件 = `sched::departed_flush_hook`（把本核离场槽里
+/// 已离场的任务压进 REAPQ）：新任务首切落在蹦床、不经过任何切换返回点，没有
+/// 这一处，本核上一枚离场任务要滞留到下一次恢复点。槽空（注册前）= 蹦床跳过。
+/// 符号 `FIRST_RUN_HOOK` 供两个蹦床的汇编按名取址（`#[no_mangle]`）；
+/// `Option<unsafe extern "C" fn()>` 无值时字面为零，蹦床以 `cbz` 判空。
+#[no_mangle]
+static mut FIRST_RUN_HOOK: Option<unsafe extern "C" fn()> = None;
+
+/// 注册新任务首切钩子（kernel boot 在 enable_irq 与副核拉起之前调用一次）。
+///
+/// # Safety
+/// 仅限单核、IRQ 屏蔽、无并发首切的语境调用（boot 窗、ktest 窗）。
+pub unsafe fn set_first_run_hook(f: unsafe extern "C" fn()) {
+    unsafe { FIRST_RUN_HOOK = Some(f) };
+}
+
+/// 读新任务首切钩子槽的当前值。
+///
+/// # Safety
+/// 读 `static mut`。仅限单核、IRQ 屏蔽的语境调用（boot 注册自证、ktest 窗）。
+pub unsafe fn first_run_hook_slot() -> Option<unsafe extern "C" fn()> {
+    // SAFETY: 调用点合同见函数文档（单核 IRQ 屏蔽窗）。
+    unsafe { FIRST_RUN_HOOK }
+}
+
+/// 清新任务首切钩子槽（回到注册前的空槽；ktest 临时装槽后恢复测前值用）。
+///
+/// # Safety
+/// 仅限单核、IRQ 屏蔽、无并发首切的语境调用（ktest 窗）。
+pub unsafe fn clear_first_run_hook() {
+    unsafe { FIRST_RUN_HOOK = None };
+}
 /// 解蔽 IRQ（`daifclr #2`，清 DAIF.I）。解蔽序的最后一步（VBAR→GIC→timer→此）。
 pub fn enable_irq() {
     // SAFETY: 写 DAIF 标志位；EL1。

@@ -1,4 +1,5 @@
 /target
+/.target/
 
 # kernel/ 仓内默认 target（取证时代仓内直跑残留，正式构建走共享 ~/.cargo-target）
 /kernel/target/
@@ -198,3 +199,11 @@ cargo-target-build/
 # W3 隔离构建面（五百八十八判例）：隔离 HOME 与 target 目录不进库
 .home-q110/
 .target-host-*/
+
+# 2026-11-16 与 11-19 两次合龙误入的宿主构建目录（仓内直跑 cargo 的残留，共 765 个
+# 中间件：.o/.rlib/.rmeta/.d/.fingerprint；没有源文件，justfile、tools、CI 都不引用）。
+# 撤出跟踪（2026-11-30）；各工作树里留着的原地不动，新的不再入库。
+/htgt/
+/ktgt/
+/utgt/
+/tools/.berry-verify/

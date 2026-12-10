@@ -35,6 +35,22 @@ fn fills(dl: &DisplayList) -> Vec<(i32, i32, i32, i32, Color)> {
         .collect()
 }
 
+/// 圆角填充序列：(x, y, w, h, radius, color)——两个变体都收（解析抗锯齿圆角：按钮的
+/// 胶囊底、Chip 底、Card 的阴影与卡面、开关与滑块的轨和手柄、输入面族的圆角框）。
+fn roundeds(dl: &DisplayList) -> Vec<(i32, i32, i32, i32, u32, Color)> {
+    dl.iter()
+        .filter_map(|c| match c {
+            Cmd::FillRectRoundedA { rect, radius, color, .. } => {
+                Some((rect.x, rect.y, rect.w, rect.h, *radius, *color))
+            }
+            Cmd::FillRectRounded { rect, radius, paint } => {
+                Some((rect.x, rect.y, rect.w, rect.h, *radius, paint.color))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn glyphs(dl: &DisplayList) -> Vec<(u8, i32, i32)> {
     let mut out = Vec::new();
     for c in dl.iter() {
@@ -76,14 +92,12 @@ fn select_layout_and_paint_golden() {
     let (mut ui, sel) = select_scene(3, 1);
     assert_eq!(ui.bounds(sel).unwrap(), berry_ui::damage::RectI::new(0, 0, 200, 48));
     let dl = paint_full(&mut ui);
-    let f = fills(&dl);
-    // 框描边（2px 四边）+ 白底。
-    assert!(f.contains(&(0, 0, 200, 2, SELECT_BORDER)), "顶边：{f:?}");
-    assert!(f.contains(&(0, 46, 200, 2, SELECT_BORDER)), "底边：{f:?}");
-    assert!(f.contains(&(0, 2, 2, 44, SELECT_BORDER)), "左边：{f:?}");
-    assert!(f.contains(&(198, 2, 2, 44, SELECT_BORDER)), "右边：{f:?}");
-    assert!(f.contains(&(2, 2, 196, 44, SELECT_BG)), "白底：{f:?}");
+    // 圆角框（圆角 20）：外框 = 描边色，内缩 2 = 白底（圆角同步减 2）。
+    let r = roundeds(&dl);
+    assert!(r.contains(&(0, 0, 200, 48, 20, SELECT_BORDER)), "外框：{r:?}");
+    assert!(r.contains(&(2, 2, 196, 44, 18, SELECT_BG)), "白底：{r:?}");
     // v 箭头（右端 16px 带内三行）。
+    let f = fills(&dl);
     assert!(f.contains(&(184, 20, 8, 2, SELECT_FG)), "箭头行 1：{f:?}");
     assert!(f.contains(&(186, 22, 4, 2, SELECT_FG)), "箭头行 2：{f:?}");
     assert!(f.contains(&(187, 24, 2, 2, SELECT_FG)), "箭头行 3：{f:?}");

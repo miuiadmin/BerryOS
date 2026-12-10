@@ -1,0 +1,8 @@
+[package]
+name = "berry-splashlogo"
+version = "0.1.0"
+edition = "2021"
+description = "开机画面字模单源——wordmark 与百分比 HD 字模（物理文件在 kernel/src，由生成器维护）"
+license = "Apache-2.0"
+
+[dependencies]

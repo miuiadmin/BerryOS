@@ -65,11 +65,6 @@ unsafe fn stream_le32() -> u32 {
     mmio::read(DATA)
 }
 
-/// 顺序读一个 BE u32（目录的 count/size 等数值字段）。
-unsafe fn stream_be32() -> u32 {
-    stream_le32().swap_bytes()
-}
-
 /// fw_cfg 文件目录项。
 #[derive(Debug, PartialEq, Eq)]
 pub struct FileEntry {
@@ -202,10 +197,10 @@ unsafe fn put_be64(p: *mut u8, v: u64) {
 }
 
 #[inline]
-unsafe fn get_be32(p: *const u8) -> u32 {
-    let mut b = [0u8; 4];
-    core::ptr::copy_nonoverlapping(p, b.as_mut_ptr(), 4);
-    u32::from_be_bytes(b)
+unsafe fn get_be32_volatile(p: *const u8) -> u32 {
+    // SAFETY: 调用方传入 64B 对齐的 `RAMFB_CFG` 起始地址，按对齐 u32 volatile 读，
+    // 防止 LLVM 在优化/LTO 剖面将 DMA 完成轮询提升出循环导致永久超时。
+    u32::from_be((p as *const u32).read_volatile())
 }
 
 /// 写 ramfb 配置项：descriptor {control,length,address} + 28B cfg 同块。
@@ -216,18 +211,21 @@ unsafe fn dma_write(select: u16, data_pa: u64, len: u32) -> bool {
     put_be32(base, ctrl);
     put_be32(base.add(4), len);
     put_be64(base.add(8), data_pa);
-    // 描述符先落到 RAM，再敲 8B DMA 门铃（门铃值 = descriptor PA）。
-    core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+    // Wave 2K 修复：外设 DMA 门铃前升级为全系统 `dsb sy`（非仅核间 `dsb ish`），
+    // 确保描述符与 cfg 载荷对外部 DMA 主设备绝对可见。
+    core::arch::asm!("dsb sy", options(nostack, preserves_flags));
     let desc_pa = base as usize - KERNEL_VA_BASE;
     mmio::write_u64(DMA_REG, (desc_pa as u64).to_be());
     for _ in 0..1_000_000 {
-        let v = get_be32(base);
+        let v = get_be32_volatile(base);
         if v & DMA_CTRL_ERROR != 0 {
             return false;
         }
         if v == 0 {
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
             return true;
         }
+        core::hint::spin_loop();
     }
     false
 }
@@ -262,7 +260,7 @@ pub fn ramfb_set(fb_pa: u64, width: u32, height: u32, stride: u32) -> bool {
         if !ok {
             let base = core::ptr::addr_of_mut!(RAMFB_CFG.0) as *mut u8;
             crate::uart_puts(b"ramfb: dma fail ctrl=");
-            crate::uart_put_hex64(get_be32(base) as u64);
+            crate::uart_put_hex64(get_be32_volatile(base) as u64);
             crate::uart_puts(b" desc_pa=");
             crate::uart_put_hex64((base as usize - KERNEL_VA_BASE) as u64);
             crate::uart_puts(b" cfg_pa=");

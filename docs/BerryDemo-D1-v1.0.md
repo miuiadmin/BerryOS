@@ -1,5 +1,7 @@
 # Berry Demo D1
 
+> 【历史归档·2026-12-09 十维整顿标记】Berry Demo（`BERRYDEMO`）与验收仪器 `uitest` 的目录 `user/bins/berrydemo`、`user/bins/uitest` 已于同日删除（十维 Wave 42：二者依赖已不存在的 `berry-ui` feature 与已退位的 `berry-room`）。现行控件橱窗与系统标准放大器为 `appdemo（`APPDEMO`），验收以 `tools/gui8-smoke.py` 为准；本文件只作考古，勿当现状引用。
+
 > 版本：**1.0**｜2026-11-12
 >
 > 定位：BerryOS 系统级演示应用现行规格。执行序权威 = [GUI框架地基路线-v1.20.md](GUI框架地基路线-v1.20.md)；取代早期“Rich Controls Demo”命名规格 = [BerryControls-D1RichControlsDemo-v1.0.md](BerryControls-D1RichControlsDemo-v1.0.md)。

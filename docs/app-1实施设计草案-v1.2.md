@@ -3,7 +3,7 @@
 > 版本：**1.2**（v1.2）｜2026-11-08
 
 > **修订记录**：v1.0 立稿同日；v1.1 = 对抗审查全量收编（workflow 64 agents：55 raw → 47 收编/8 refuted）；**v1.2 = 双线调和回灌**（workflow `app1-reconcile-audit`——兄弟线 a-1（提交 ba11596，按 v1.0+H 系审查）与本稿对照；吸收 H 系七条独有发现 + D5/D7/D8 改文配方；**段 b-1/b-2 以本版为唯一基准**；三 MAJOR 分歧与 D 系配方全文 = `research/app-1调和审计-2026-11.md`）。
-> **依据**：`应用模型设计-v1.0.md` §4/§4.1 + `应用规范-v1.0.md` §4.1/§4.1-5 + ADR #64（调点 1.1 S3 freeze 已落内核侧；调点调度-v1.1.md §5.5/§5.6/§5.8）+ `research/AM-01-墓碑模式开源对标-v1.0.md`（开源谱系四层+八判据，本刀裁形业界互证基座）+ `.agents/plans/am/design.md` v0.3.0（am↔app-1 梯度互证：段 a=L2 freeze-first、段 b=L3 v0）+ ADR #67（双钟）。
+> **依据**：`应用模型设计-v1.0.md` §4/§4.1 + `应用规范-v1.0.md` §4.1/§4.1-5 + ADR #64（调点 1.1 S3 freeze 已落内核侧；调点调度-v1.1.md §5.5/§5.6/§5.8）+ `research/AM-01-墓碑模式开源对标-v1.0.md`（开源谱系四层+八判据，本刀裁形业界互证基座）+ [am 总体设计](../.agents/plans/am/design.md) v0.3.0 时点版（am↔app-1 梯度互证：段 a=L2 freeze-first、段 b=L3 v0；该件现行 Version 2.0.0——`edf3d6261` 2026-11-18 莓核 2.0 升格重锚，梯度表与五级处置改写，v0.3.0 时点口径仅作本草案立稿依据，现行终态以该件头块为准）+ ADR #67（双钟）。
 > **时点**：GUI-8 段④ 收官窗后、SDK-2 开刀前——appd 域纯用户态一刀。
 > **形态先例**：`app-0实施设计草案-v1.0.md` + T-1 `thr_selftest`（标记/帽/eco 形）+ app_launch/app_serve_spawn（spawn 面）。
 > **DEADLINE 核账（2026-11-08）**：rootfs 相 600s 帽 − 在案 EFI 窗 ≈270s − tomb 串行睡预算 ≈23s（8s 窗+10s deadline+5s 帽）≈ 余量 307s，充足。

@@ -29,26 +29,42 @@
 //!   协议头注）；
 //! - **回收（Plan B v0.5）**：成功返 [`ChildHandles`]，调用方收完输出后
 //!   `reap()`（wait TERMINATED →（X-3c：demand 槽注销先于 close）→ unmap×3
-//!   〔+零尾域〕 → close×5〔+zvmo〕——P6 A-2 起含 MMIO 窗口）
-//!   ——完整回收映像/栈帧与对象 Box；不 reap = 有界泄漏（root Vmar L1/PT
-//!   帧与 ASID v1 恒泄漏，见 [`ChildHandles::reap`] 注释）。
+//!   〔+零尾域〕 → close×5〔+zvmo〕——P6 A-2 起含 MMIO 窗口 → 协作让出
+//!   一拍——已退进程句柄表排水的绕行，适用面与撤销判据见
+//!   [`ChildHandles::reap_with_timeout`] 尾注）——完整回收映像/栈帧与对象
+//!   Box；不 reap = 有界泄漏（root Vmar L1/PT 帧与 ASID v1 恒泄漏，见
+//!   [`ChildHandles::reap`] 注释）；
+//! - **对端终局态**（通道令牌永生刀 391ba2c6 起的错误面，2026-11-24 清偿）：
+//!   stdin feeder 遇对端 DEAD（send 得 -EBADSTATE = 子先退）即停投喂、EOF
+//!   不发——不是链断，**不得自陷**（旧行为下这一步静默成功；照旧自陷 =
+//!   子进程早夭反杀 spawner）。决策核 [`feed_step`]/[`feed_all`] 与 I/O 缝
+//!   [`FeedIo`] 分离，syscall 面本体 `cfg(not(test))` 门控（host 可测）。
 
 #![no_std]
 
+// 纯面不门控：类型别名与四态判别单源（`classify_send`）——feeder 决策核
+// 与其 host 测试都要用；无 syscall 面，宿主可编译。
+use berry_sys::{classify_send, Handle, SendOutcome, Status};
+// syscall 面本体 `cfg(not(test))` 门控（berry-appshell `rpc.rs` 与 gui-wmd
+// `relay.rs` 的 `RelayIo` 先例：host 测试只编纯决策核，不链接 `svc #0` 面）
+// ——凡引用下列符号的条目同门控（漏一处即 host 测试构建 E0425/E0433）。
+#[cfg(not(test))]
 use berry_sys::{
-    berry_channel_create, berry_channel_send, berry_clock_read, berry_handle_close,
+    berry_boot_event, berry_channel_create, berry_channel_send, berry_clock_read, berry_handle_close,
     berry_handle_duplicate, berry_object_wait_one, berry_process_create,
     berry_process_get_exit_code, berry_process_start, berry_sched_setattr, berry_thread_create,
     berry_vmar_map, berry_vmar_unmap, berry_vmo_commit, berry_vmo_create, berry_vmo_get_size,
-    berry_vmo_read, berry_vmo_write, Handle, SchedAttr, BERRY_ERR_BAD_HANDLE, BERRY_ERR_BUSY,
-    BERRY_ERR_NO_MEMORY, CLOCK_MONOTONIC, RIGHT_DUPLICATE, RIGHT_MANAGE, RIGHT_MAP, RIGHT_READ,
-    RIGHT_SEND, RIGHT_TRANSFER, RIGHT_WRITE, SIGNAL_TERMINATED, SIGNAL_WRITABLE,
-    SCHED_FLAG_INTENT, VMO_OPT_DEMAND,
+    berry_vmo_read, berry_vmo_write, SchedAttr, BERRY_ERR_BAD_HANDLE, BERRY_ERR_NO_MEMORY,
+    CLOCK_MONOTONIC, RIGHT_DUPLICATE, RIGHT_EXECUTE, RIGHT_MANAGE, RIGHT_MAP, RIGHT_READ,
+    RIGHT_SEND, RIGHT_TRANSFER, RIGHT_WRITE, SIGNAL_TERMINATED, SIGNAL_WRITABLE, SCHED_FLAG_INTENT,
+    VMO_OPT_DEMAND,
 };
 // X-5 窗规划纯面（`plan_wins`/`WinPlan`/`WinKind`）自本 crate 外迁
 // berry-winplan（host 可测——原处内嵌 FFI 是不可测根因），此处单源引回。
 // WinPlan/WinKind 维持原私有可见性（原 crate 内即私有）；WIN_MAX 原为
-// pub const，经 re-export 保住下游可见性零漂移。
+// pub const，经 re-export 保住下游可见性零漂移。两类型只被 syscall 面
+// 引用（见上方门控注）。
+#[cfg(not(test))]
 use berry_winplan::{WinKind, WinPlan};
 pub use berry_winplan::WIN_MAX;
 
@@ -58,6 +74,25 @@ static mut ELF_WIN: [u8; 4096] = [0; 4096];
 static mut PUMP_WIN: [u8; 4096] = [0; 4096];
 /// cpio 步进窗（cpio_find 用）：头 110B + 名（mkcpio 名 ≤ 56B 绰绰）。
 static mut STEP_WIN: [u8; 512] = [0; 512];
+
+/// 内核往用户缓冲拷进数据之前，先把缓冲跨的每一页触一遍。内核的
+/// `copy_to_user`/`copy_from_user` 以 `access_ok` 走查页表、**缺叶即拒**
+/// （-EFAULT，不替用户态缺页）：demand 装载的进程里从没被碰过的静态窗，
+/// 第一次用就是被内核写，必拒。读一次再挥发写回（读故障映射页、写故障落
+/// 可写叶——之后内核拷贝查得到可写叶）；页已映射时只是一次存储。
+/// 页集按窗的实际地址范围算（[`berry_spawngeo::prefault_each_page`]——首
+/// 字节所在页到末字节所在页）：三扇静态窗都不对齐，4096 窗跨两页，只触
+/// 首字节所在页时第二页仍缺叶（第二轮驳斥者的插窗突变体实证——此前能过
+/// 全靠三扇窗在 .bss 里首尾相接的布局巧合）。
+fn prefault_pages(buf: &mut [u8]) {
+    berry_spawngeo::prefault_each_page(buf.as_ptr() as usize, buf.len(), |pa| {
+        // SAFETY: 本窗归调用方独占（各窗 SAFETY 头注同款纪律）；pa 落在本窗
+        // 的地址范围内；写回的是刚读到的值。
+        unsafe {
+            core::ptr::write_volatile(pa as *mut u8, core::ptr::read_volatile(pa as *const u8));
+        }
+    });
+}
 
 // —— X-3c/X-5 demand 装载钩子面 ——
 //
@@ -137,6 +172,7 @@ impl Drop for EagerGuard {
 /// `berry_vmo_get_size` 现查——查不到（无 rootfs 面）= None，eager 由
 /// 调用方 pump 报。纯几何与 congruent 门 (a')-(e') 全在 berry-winplan
 /// （host 测试盖，tests/plan.rs）。
+#[cfg(not(test))]
 fn demand_plan_wins(
     h: &berry_loader::ElfHead,
     base: u64,
@@ -154,6 +190,7 @@ fn demand_plan_wins(
 
 /// `ChildHandles::reap` 的等待帽（绝对）：EOF 先行约定下子进程退出在
 /// EOF 后微秒量级，30s 帽只兜挂死面（未退出 = Err 交调用方定死法）。
+#[cfg(not(test))]
 const REAP_TIMEOUT_NS: u64 = 30 * 1_000_000_000;
 
 /// MMIO 窗口映射 VA（P6 A-2）：[`SpawnSpec::mmio_vmo`] 的落位——远离映像
@@ -215,6 +252,17 @@ pub struct ChildHandles {
     /// 只清叶失效 TLB）。
     pub mmio_base: u64,
     pub mmio_len: u64,
+    /// feeder 终局：`Fed` = 数据与 EOF 全部入队（未配 stdin 的调用无投喂，
+    /// 也是它）；`PeerGone` = 对端 DEAD，投喂中止、EOF 未发。要区分「喂完」
+    /// 与「对端先走」的调用方读它（svcmgr `FEEDDEAD` 自验臂的判别面）。
+    pub feed: FeedStep,
+    /// 开机角色授予的回执（开机双模式契约 §6.2；决策核 [`grant_boot_role`]）：
+    /// `None` = [`SpawnSpec::boot_role`] 未请求——零新系统调用，现行为零漂；
+    /// `Some(0)` = `boot_event(hproc, 0, 0)` 返 0，子进程持 `boot_role`，可在
+    /// 自己的就绪点往开机事件环投阶段；`Some(非零)` = 授予被拒或系统调用缺席
+    /// （-EACCES 无 SET_POLICY、老内核无 0x43 号），**不致命**——子进程照常拉起，
+    /// 其投递届时按契约被投递点忽略。记进返回值、不打串口（契约 §0 零新增串口行）。
+    pub boot_role: Option<Status>,
 }
 
 impl ChildHandles {
@@ -225,16 +273,19 @@ impl ChildHandles {
     /// 窗口幅 0 = 无第三刀）→ close
     /// 栈/映像 VMO（destroy-close 不再拒，Drop 还帧）→ close thread/vmar/
     /// process（对象 Box 释放；root Vmar 的 L1/PT 帧与 ASID v1 仍泄漏——
-    /// `process.rs` PROCESS_MAX 注释同口径）。任一步失败返 `Err`（句柄留存
+    /// `process.rs` PROCESS_MAX 注释同口径）。收尾链后协作 yield 一拍（函数尾注——已退进程的
+    /// 异步排水靠这一拍做完，否则 Process 对象滞留）。任一步失败返 `Err`（句柄留存
     /// = 有界泄漏，死法交调用方：标记缺失 / 续走警告）。wait 已过但读码失败
     /// （0x3A 异常面）= `Err`：子已死句柄照收（后续 close 仍执行）…… 简化
     /// 起见读码失败即整链 Err 返（句柄留存有界，不二段收）。
+    #[cfg(not(test))]
     pub fn reap(&self) -> Result<i32, ()> {
         self.reap_with_timeout(REAP_TIMEOUT_NS)
     }
 
     /// 定帽回收（gfxdemo k4 统计段先例：TCG+宿主争用下演示件墙钟可数倍
     /// 于 30s 常规帽——per-arm 抬帽面，其余 arm 零扰动）。
+    #[cfg(not(test))]
     pub fn reap_with_timeout(&self, timeout_ns: u64) -> Result<i32, ()> {
         let mut now = 0u64;
         if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 {
@@ -294,6 +345,28 @@ impl ChildHandles {
         {
             ok = false;
         }
+        // 回收后协作让出一拍——绕行，不是根治：内核把已退进程的句柄表排水
+        // （HT_DRAINQ）放在 CPU0 的 idle 环与 yield 尾；场内有常驻就绪任务时
+        // idle 永不来、也没人主动 yield，排水饿死——已回收的子进程 Process
+        // 对象滞留，累积到撞 PROCESS_MAX 后一切 spawn 恒返 -ENOMEM（串口冒烟
+        // 拓扑的 bsh boot 自验链实抓）。回收者让出一次，`yield_now_impl` 尾的
+        // reap_drain 即把排水做完（内核零触碰；内核侧根治——如
+        // process_create 全局帽拒面排空后重试、或抢占路径也排水——不属本
+        // 刀）。两条内核不变量撑着「一拍做完」：reap_drain 的后处理钩子
+        // （REAP_POST_HOOK）在 REAPQ 为空时也调用——回收者让出时 REAPQ 多半
+        // 已空，没有这一条排不到 HT_DRAINQ；每次回收恰入队一条、每拍至多排
+        // HT_DRAINQ_CHUNK（32）条。适用面：单核与 CPU0 恒达；SMP 参与态下
+        // 回收者是 process 根（process_start 拉起的任务 spread=false、放 CPU0
+        // 且不可偷）；唤醒迁核的资格门不让它离 CPU0，让出后的排水照做。资格门
+        // 之前 eas_wake_pick 不读 spread，双门一过即把回收者迁到副核并改写
+        // home_cpu（此后每次唤醒都从副核出发），副核上让出后 yield_now_impl 尾
+        // 的排水被 cpu_id()==0 门挡住、那一拍不排水——与不加时同形。内核侧的
+        // 根治另在：系统调用派发尾的回收驱动点（`process::exit_reclaim_svc_tail`，
+        // 仅 CPU0，两条延迟队列各带上限）接住「忙核上没人让出」的形态；这一拍
+        // 是其外的冗余，留到撤销判据在合并后的线上核过再收。撤销判据：撤掉
+        // 下一行之后 klog 的
+        // `proc: create refused global` 仍为零且其 `exited=` 稳态近零。
+        let _ = berry_sys::berry_thread_yield();
         if !ok {
             return Err(());
         }
@@ -303,6 +376,7 @@ impl ChildHandles {
 
 /// 建通道对（两端均授 SEND|RECV|DUPLICATE；返回 (本端, 交接端)）。syscall
 /// 失败自陷（通道是启动关键原语——失败 = 系统级异常）。
+#[cfg(not(test))]
 pub fn channel_pair() -> (Handle, Handle) {
     let mut a = 0 as Handle;
     let mut b = 0 as Handle;
@@ -318,6 +392,7 @@ pub fn channel_pair() -> (Handle, Handle) {
 /// 个可见死法）→ 返 `None`（调用方拒起新 app，**不 trap**——内核资源
 /// 枯竭不再升格 svcmgr 全服务连灭）；其余非 0 仍自陷（options=0 无
 /// EINVAL 面，表满/gen 尽属系统级异常，链断 loud 纪律不变）。
+#[cfg(not(test))]
 pub fn channel_pair_try() -> Option<(Handle, Handle)> {
     let mut a = 0 as Handle;
     let mut b = 0 as Handle;
@@ -369,31 +444,116 @@ pub fn spawn_nomem_take() -> Option<SpawnNomem> {
     }
 }
 
-/// feeder 发送（P5 v0.5）：-EBUSY（对端满队）→ 阻塞等 WRITABLE 10s 重臂
-/// （libc `console_write` 同款契约——`recv` 腾位经 `wake_matching(对端,
-/// WRITABLE)` 唤醒，匹配键 = ObjRef 地址，跨 handle 别名互通）；其余非 0
-/// 错误自陷（feeder 链断 = 系统级异常，标记缺失 loud 兜底）。零长发送
-/// （EOF 标记）同路——满队时 EOF 也要排队。
-fn send_retry(h: Handle, p: *const u8, n: usize) {
-    let mut deadline = 0u64;
+// —— feeder 决策核（纯面，host 可测）——
+//
+// 抽自 spawn 尾部 feeder（2026-11-24 通道 DEAD 错误面清偿配套）：决策表与
+// I/O 缝分离——[`feed_step`]/[`feed_all`] 只依赖 [`FeedIo`] 三个原语，
+// guest 侧 [`SysFeedIo`] 接真 syscall，host 测试用脚本化 mock 逐拍断言
+// 决策序（此前 feeder 修复零测试：ktest F7/F7b 只盖内核语义，跑不到这里）。
+
+/// feeder 分片（消息 inline 帽 256 内；libc `console_write` 同粒度——
+/// >256B 输入单发 -EINVAL、多发必中途满队）。
+pub const FEED_CHUNK: usize = 192;
+
+/// feeder 单次等待的轮询步长（ns，约 250 毫秒）。
+///
+/// 对端 DEAD **不唤醒任何等待者**（wait 面无 PEER_CLOSED 派生位——内核
+/// `channel.rs` 模块头自认缺口）：若照旧一臂等满 10s，子进程在等待中
+/// 死掉就要干等满一个 deadline 才由重发的 -EBADSTATE 自赎。改短轮询：
+/// 每拍到点回头重发一次即探活，DEAD 的发现延迟上界 = 一个步长。
+/// **总时长不设帽**——慢读者（子进程逐片处理输入）不该被超时：BUSY 是
+/// 合法背压不是故障，步长只决定「多久回头重验一次」。常态下 `recv` 腾位
+/// 经 `wake_matching(对端, WRITABLE)` 即时唤醒（匹配键 = ObjRef 地址，跨
+/// handle 别名互通），并不靠到点。
+pub const FEED_POLL_NS: u64 = 250_000_000;
+
+/// feeder I/O 缝（guest [`SysFeedIo`] 与 host 测试 mock 双实现）。
+pub trait FeedIo {
+    /// 非阻塞单发（随行恒空）：返内核 Status 原值——分类归 `classify_send`
+    /// 单源，本缝不做判读。
+    fn send(&mut self, h: Handle, chunk: &[u8]) -> Status;
+    /// 等 WRITABLE 至 `deadline`（MONOTONIC 绝对时刻）：true = 命中信号，
+    /// false = 到点或错码——**返回值不作判据**，重发重验才是（等待面不看
+    /// DEAD，命中与否都须回头 send 一次）。
+    fn wait_writable(&mut self, h: Handle, deadline: u64) -> bool;
+    /// 单调钟现值（ns）。
+    fn now(&mut self) -> u64;
+}
+
+/// 一片投喂步进（[`feed_step`]）的决策结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedStep {
+    /// 本片已入队。
+    Fed,
+    /// 对端 DEAD（send 得 -EBADSTATE）：子进程先退、其句柄表 drain 关掉
+    /// 子端——「对端已走、停止投喂」，**不是链断**，调用方即停并照常关
+    /// 本端。旧政策下这一步「成功」（消息滞留死队列，正是通道刀根除的
+    /// 令牌永生面）；若照旧自陷 = 子进程早夭反杀 spawner（svcmgr/bsh）。
+    PeerGone,
+    /// 非 BUSY 非 DEAD 的错码：feeder 链断 = 系统级异常——真实现自陷
+    /// （标记缺失 loud 兜底），测试面只记录原码。
+    Trap(Status),
+}
+
+/// 单片步进（纯决策核）：发一次 → 四态分类；BUSY 则短轮询一步
+/// （[`FEED_POLL_NS`]）后重发，直到入队或判出终局。零长片 = EOF 标记，
+/// 同路（满队时 EOF 也要排队）。
+pub fn feed_step<R: FeedIo>(io: &mut R, h: Handle, chunk: &[u8]) -> FeedStep {
     loop {
-        let s = berry_channel_send(h, p, n, core::ptr::null(), 0);
-        if s == 0 {
-            return;
+        match classify_send(io.send(h, chunk)) {
+            SendOutcome::Queued => return FeedStep::Fed,
+            SendOutcome::PeerGone => return FeedStep::PeerGone,
+            SendOutcome::Fatal(s) => return FeedStep::Trap(s),
+            SendOutcome::Busy => {}
         }
-        if s != BERRY_ERR_BUSY {
-            trap();
+        // 饱和加：时钟野值不该让等待面变成算术溢出（no_std 下 panic = 静默击杀）。
+        let deadline = io.now().saturating_add(FEED_POLL_NS);
+        io.wait_writable(h, deadline);
+    }
+}
+
+/// 全量投喂 + EOF：数据按 [`FEED_CHUNK`] 分片依次 [`feed_step`]，全部入队
+/// 后**恰发一次**零长 EOF（libc read 的 EOF 约定，d-3b）。任一片得
+/// PeerGone/Trap 即返——其后的片与 EOF 都不再发（EOF 无处可投；失败片
+/// 之后推进偏移是死存储，故本函数不设偏移量）。
+pub fn feed_all<R: FeedIo>(io: &mut R, h: Handle, data: &[u8]) -> FeedStep {
+    let mut rest = data;
+    while !rest.is_empty() {
+        let (chunk, tail) = rest.split_at(FEED_CHUNK.min(rest.len()));
+        match feed_step(io, h, chunk) {
+            FeedStep::Fed => rest = tail,
+            stop => return stop,
         }
-        if deadline == 0 {
-            let mut now = 0u64;
-            if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 {
-                trap();
-            }
-            deadline = now + 10_000_000_000;
-        }
+    }
+    feed_step(io, h, &[])
+}
+
+/// [`FeedIo`] 的 guest 实现：真 syscall 面（host 测试构建不编译）。
+#[cfg(not(test))]
+struct SysFeedIo;
+
+#[cfg(not(test))]
+impl FeedIo for SysFeedIo {
+    fn send(&mut self, h: Handle, chunk: &[u8]) -> Status {
+        // 零长片传 null：与旧 `send_retry(in_s, null, 0)` 逐字节同形
+        // （hello null+0 现役先例；空片 `as_ptr()` 是悬垂非空值，不冒险）。
+        let p = if chunk.is_empty() {
+            core::ptr::null::<u8>()
+        } else {
+            chunk.as_ptr()
+        };
+        berry_channel_send(h, p, chunk.len(), core::ptr::null(), 0)
+    }
+    fn wait_writable(&mut self, h: Handle, deadline: u64) -> bool {
         let mut obs = 0u64;
-        let _ = berry_object_wait_one(h, SIGNAL_WRITABLE, deadline, &mut obs);
-        deadline = 0; // 重臂（命中后若仍满则续等——公平排队）
+        berry_object_wait_one(h, SIGNAL_WRITABLE, deadline, &mut obs) == 0
+    }
+    fn now(&mut self) -> u64 {
+        let mut t = 0u64;
+        if berry_clock_read(CLOCK_MONOTONIC, &mut t) != 0 {
+            trap(); // 时钟面 syscall 失败 = 链断（原 send_retry 同判）
+        }
+        t
     }
 }
 
@@ -431,10 +591,12 @@ pub struct SpawnSpec<'a> {
     /// 预拉分种）。**全被 send take**，调用方保留原值者先 duplicate。
     /// 空片 = 无 extras（nhandles ∈ {1} ∪ {4..=8} 单调门控）。
     pub extra_gifts: &'a [Handle],
-    /// MMIO 物理窗口 VMO（P6 A-2，boot 授能面——virtio-mmio 窗口）：Some 时
-    /// 在栈页之后把它映到 [`VIRTIO_MMIO_VA`]（rights 恰 READ|WRITE，v1
-    /// vmar_map 唯一档）——子进程驱动探测/编程面。调用方自留原值（map 不
-    /// take 句柄；回收 unmap 由 [`ChildHandles::reap`] 按 `mmio_len` 执行）。
+    /// 专用窗口 VMO（P6 A-2，boot 授能面——virtio-mmio 窗口；GUI-1 起帧缓冲窗
+    /// 与系统的字库窗同字段面）：Some 时在栈页之后把它映到 [`Self::mmio_va`]
+    /// ——子进程只拿映射、不拿句柄。映射权限两档（[`SpawnOpts::window_read_only`]）：
+    /// 缺省可写（设备窗口的探测/编程面，`vmar_map` 的 `READ|WRITE`）；只读档给
+    /// 全系统共享的只读资产（系统字库：一份物理页、谁也改不了）。调用方自留原值
+    /// （map 不 take 句柄；回收 unmap 由 [`ChildHandles::reap`] 按 `mmio_len` 执行）。
     pub mmio_vmo: Option<Handle>,
     /// [`Self::mmio_vmo`] 的映射落位 VA（GUI-1 参数化：virtio 窗用
     /// [`VIRTIO_MMIO_VA`]、fb 窗用 [`FB_VA`]——同字段面第二消费者）。
@@ -456,7 +618,8 @@ pub struct SpawnSpec<'a> {
     /// 会毒化 0x21 全局取货（rvmo≠dv 身份错配 EINVAL 单发 bail）+ hold
     /// 期供给暂停挂常驻子（首轮 X-5 smoke 实炸：`eco: dpg sup` 后死寂 /
     /// INPUT 步挂死）。短命测试族保持 demand（X-5 足迹收益主体）；dpg 自
-    /// 测族子必须 false（0x21 测试本体）。
+    /// 测族子必须 false（0x21 测试本体）。启动器同属此列（2026-12-01 改急装：
+    /// 开机只走一遍的冷页逐页绕供页线程，是桌面首帧迟到的主要来源）。
     pub force_eager: bool,
     /// 导出环境变量集（processargs v1.1 消息二）：每项 = 完整预拼 KEY=VALUE
     /// 字节串，续装律单源 `berry_argv::env_blob`（帽 256B = CHAN_MSG_MAX
@@ -465,6 +628,134 @@ pub struct SpawnSpec<'a> {
     /// boot 非阻塞 recv 探测，-EAGAIN = 确定无）。空片 = 现行为零漂：消息流
     /// 逐字节恒等、无第二条 send（`args` 字段同款空片惯例）。
     pub env: &'a [&'a [u8]],
+    /// 开机角色（开机双模式契约 §6.2、设计稿 §2.2「显式授予的任务角色」）：
+    /// `true` = 在 `process_create` 成功之后、`process_start` 之前替调用方打一次
+    /// `berry_boot_event(hproc, 0, 0)`（授予臂——要求本进程持目标 Process 的
+    /// `RIGHT_SET_POLICY`，与 [`SpawnSpec::intent`] 经 `sched_setattr` 的先例同窗），
+    /// 子进程自此可在自己的就绪点投开机阶段（20..=28）。**缺省假**：既有构造点
+    /// 全填 `false`，零新系统调用、行为零漂。显式白名单、不靠继承——内核
+    /// `Process::new` 恒 `boot_role=false`，只有本字段为真的那几次 spawn 拿到角色
+    /// （svcmgr 只在 vblk/guifbd/gui-wmd/gui-inputd/fsmgr/vnet/berry-launcher
+    /// 七个服务上置真；bsh、devmgr、应用批拉起的进程拿不到投递权）。
+    /// 授予失败不致命：结果记进 [`ChildHandles::boot_role`]，不打串口。
+    pub boot_role: bool,
+}
+
+/// [`spawn_rootfs_elf`] 的选项面——`SpawnSpec` 之外、多数调用方不必逐处填的开关；
+/// 全缺省（`Default`）就是 [`spawn_rootfs_elf`]。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpawnOpts {
+    /// [`SpawnSpec::mmio_vmo`] 的窗口按**只读**映射（`vmar_map` 的 `READ` 档）：给全系统
+    /// 共享的只读资产用（系统字库）——同一枚 VMO 映进每个子进程，物理页全系统一份，
+    /// 子进程读得到、写不了。句柄归调用方终身持有：子进程只拿映射不拿句柄，本库
+    /// 不关它。缺省 `false` = 可写映射（设备窗口：virtio、帧缓冲——要句柄带 WRITE）。
+    pub window_read_only: bool,
+    /// API 1 防绕过底座：启动子进程前下发的 `0x44 process_pledge` 4×64-bit
+    /// 系统调用允许位图（`None` = 不收紧，保持兼容）。
+    pub syscall_mask: Option<[u64; 4]>,
+}
+
+/// 生成普通第三方/沙箱应用的默认最小系统调用放行位图（4×64-bit = 0x00..=0xFF）。
+///
+/// 放行：基础对象句柄 (`0x01..=0x07`)、VMO/VMAR 用户态内存管理 (`0x11..=0x1A`, `0x1C`)、
+/// 自身退出与线程/同步 (`0x33..=0x39`, `0x3D..=0x3F`)、遥测快照/黑匣子/pledge (`0x40..=0x42`, `0x44`)、
+/// 通道/事件/futex (`0x51..=0x57`)、时钟定时器 (`0x61..=0x63`) 与只读遥测/证明/信号/随机数 (`0x84..=0x87`, `0x89`)。
+/// 拦截：`vmo_get_phys(0x1B)`、`pager_*(0x21..=0x24)`、`process_create/start/terminate(0x31,0x32,0x3A..=0x3C)`、
+/// `boot_event(0x43)`、`restricted_*(0x4A,0x4B)`、`irq/mmio(0x71..=0x73)`、`microvm(0x77..=0x79)`、
+/// `namespace_*/policy_bind(0x81..=0x83)` 与 `power_off(0x88)`。
+pub const fn standard_app_syscall_mask() -> [u64; 4] {
+    const fn bit(nr: u8) -> u64 {
+        1u64 << (nr & 63)
+    }
+    let w0 = bit(0x01)
+        | bit(0x02)
+        | bit(0x03)
+        | bit(0x04)
+        | bit(0x05)
+        | bit(0x06)
+        | bit(0x07)
+        | bit(0x11)
+        | bit(0x12)
+        | bit(0x13)
+        | bit(0x14)
+        | bit(0x15)
+        | bit(0x16)
+        | bit(0x17)
+        | bit(0x18)
+        | bit(0x19)
+        | bit(0x1A)
+        | bit(0x1C)
+        | bit(0x33)
+        | bit(0x34)
+        | bit(0x35)
+        | bit(0x36)
+        | bit(0x37)
+        | bit(0x38)
+        | bit(0x39)
+        | bit(0x3D)
+        | bit(0x3E)
+        | bit(0x3F);
+    let w1 = bit(0x40)
+        | bit(0x41)
+        | bit(0x42)
+        | bit(0x44)
+        | bit(0x51)
+        | bit(0x52)
+        | bit(0x53)
+        | bit(0x54)
+        | bit(0x55)
+        | bit(0x56)
+        | bit(0x57)
+        | bit(0x61)
+        | bit(0x62)
+        | bit(0x63);
+    let w2 = bit(0x84) | bit(0x85) | bit(0x86) | bit(0x87) | bit(0x89);
+    [w0, w1, w2, 0]
+}
+
+/// 查询 `4×64-bit` 位图是否放行系统调用 `nr`。
+#[inline]
+pub const fn syscall_allowed(mask: &[u64; 4], nr: u8) -> bool {
+    let word = (nr >> 6) as usize;
+    let bit = (nr & 63) as u32;
+    ((mask[word] >> bit) & 1) != 0
+}
+
+impl SpawnOpts {
+    /// 返回已预装标准沙箱收紧位图的 `SpawnOpts`。
+    pub const fn sandbox_app() -> Self {
+        Self {
+            window_read_only: false,
+            syscall_mask: Some(standard_app_syscall_mask()),
+        }
+    }
+}
+
+/// 开机角色授予的决策核（开机双模式契约 §6.2；宿主可测——系统调用面由调用方
+/// 经闭包注入，本函数不碰 `svc`）：
+/// - `requested` 为假 → 返 `None`，**不调** `grant`（现行为零漂——零新系统调用）；
+/// - `requested` 为真 → 以 `(hp, 0, 0)` 调 `grant` **恰一次**（0x43 的授予臂形：
+///   首参 = 目标 Process 句柄、`id == 0`），返回码原样包进 `Some`——任何非零
+///   （-EACCES 无 `RIGHT_SET_POLICY`、老内核 -ENOSYS、`id != 0` 的 -EINVAL）都
+///   不致命，由调用方读 [`ChildHandles::boot_role`] 自行分诊。
+///
+/// 调用位 = `process_create` 成功之后（`hp != 0` 已由上游 trap 保证）、
+/// `process_start` 之前（契约「create 到 start 之间替调用方打一次」）。
+pub fn grant_boot_role<F>(requested: bool, hp: Handle, grant: F) -> Option<Status>
+where
+    F: FnOnce(Handle, u32, u32) -> Status,
+{
+    if requested {
+        Some(grant(hp, 0, 0))
+    } else {
+        None
+    }
+}
+
+/// 按规格拉起 rootfs 里的一个 ELF——[`spawn_rootfs_elf_with`] 的全缺省选项形。
+#[cfg(not(test))]
+pub fn spawn_rootfs_elf(h_rootfs: Handle, spec: &SpawnSpec) -> Result<ChildHandles, ()> {
+    spawn_rootfs_elf_with(h_rootfs, spec, SpawnOpts::default())
 }
 
 /// rootfs ELF 流式拉起（页铺平单 VMO，同 `tools/elf2flat.py` 语义）：
@@ -482,8 +773,13 @@ pub struct SpawnSpec<'a> {
 ///
 /// 解析/首窗读失败返 Err（调用方可见降级续走归档）；syscall 面失败自陷
 /// ——链断 loud（标记缺失兜底）。成功返 [`ChildHandles`]（Plan B v0.5：
-/// 调用方收完输出后 `reap()` 完整回收；不回收 = 有界泄漏）。
-pub fn spawn_rootfs_elf(h_rootfs: Handle, spec: &SpawnSpec) -> Result<ChildHandles, ()> {
+/// 调用方收完输出后 `reap()` 完整回收；不回收 = 有界泄漏）。选项面见 [`SpawnOpts`]。
+#[cfg(not(test))]
+pub fn spawn_rootfs_elf_with(
+    h_rootfs: Handle,
+    spec: &SpawnSpec,
+    opts: SpawnOpts,
+) -> Result<ChildHandles, ()> {
     let SpawnSpec {
         name,
         data_off,
@@ -499,12 +795,24 @@ pub fn spawn_rootfs_elf(h_rootfs: Handle, spec: &SpawnSpec) -> Result<ChildHandl
         intent,
         force_eager,
         env,
+        boot_role,
     } = spec;
     // 约束②分诊旗入口恒清（见 SPAWN_NOMEM 头注）：本次调用的 Err 面零陈值。
     SPAWN_NOMEM.store(0, core::sync::atomic::Ordering::Relaxed);
     assert!(
         stdin_feed.is_none() || stdin_handle.is_none(),
         "spawn: stdin_feed/stdin_handle 互斥"
+    );
+    // 交给内核去读的源缓冲先触页（纵深防御；根修在内核侧——内核拷贝替调用方
+    // 缺页）：stdin_feed 整片经 send_retry 交内核 copy_from_user，demand 装载的
+    // 调用方里用户态自己从没读过的页（独占一页的字面量）第一次用就是被内核
+    // 读，缺叶即 -EFAULT → send_retry 自陷 → 调用方被击杀。name/args/env 经
+    // argv_blob/env_blob 用户态拼进栈上 blob 后才交内核（用户态读自己缺页即
+    // 供给），本就不经内核读源页——一并先触，四类源同一条路。只读形（源页
+    // 只需可读叶；.rodata 页写不得）。
+    berry_spawngeo::prefault_sources(
+        &berry_spawngeo::SpawnSources { name, args, env, stdin_feed: *stdin_feed },
+        berry_spawngeo::read_touch,
     );
     // 标量字段解包一次（SpawnSpec 经引用传入，后续按值用）。
     let (data_off, data_len, stdout, stack_pages, mmio_va, intent) =
@@ -514,6 +822,14 @@ pub fn spawn_rootfs_elf(h_rootfs: Handle, spec: &SpawnSpec) -> Result<ChildHandl
     let win: &mut [u8] = unsafe {
         core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(ELF_WIN) as *mut u8, 4096)
     };
+    // 两扇 4KiB 窗先触页：下面 vmo_read 直接往 ELF_WIN 写（缺叶即 -EFAULT），
+    // 段泵送段的 PUMP_WIN 同理。
+    prefault_pages(win);
+    // SAFETY: 同上（PUMP_WIN 独占）。
+    let pump_win: &mut [u8] = unsafe {
+        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(PUMP_WIN) as *mut u8, 4096)
+    };
+    prefault_pages(pump_win);
     if berry_vmo_read(h_rootfs, win.as_mut_ptr(), data_off, want) != 0 {
         return Err(());
     }
@@ -565,6 +881,19 @@ pub fn spawn_rootfs_elf(h_rootfs: Handle, spec: &SpawnSpec) -> Result<ChildHandl
     }
     if s != 0 || hp == 0 || hv == 0 {
         trap();
+    }
+    // —— 开机角色授予（开机双模式契约 §6.2；决策核 [`grant_boot_role`]）：
+    //    process_create 成功之后、process_start 之前替调用方打一次
+    //    `boot_event(hproc, 0, 0)`——仅 [`SpawnSpec::boot_role`] 为真的 spawn
+    //    发系统调用（七服务白名单），其余构造点 `None` 零漂。失败不致命、
+    //    不打串口：回执随 [`ChildHandles::boot_role`] 交调用方。此刻 Process
+    //    已在表、零已建子面对象——后续任何 spawn_nomem_exit/Err 路整面回收，
+    //    角色旗随 Process 对象同寿，无独立回滚面。
+    let boot_role = grant_boot_role(*boot_role, hp, |h, id, arg| berry_boot_event(h, id, arg));
+    if let Some(mask) = opts.syscall_mask {
+        for (i, &word) in mask.iter().enumerate() {
+            let _ = berry_sys::berry_process_pledge(hp, i as u32, word, 0);
+        }
     }
     // —— X-5 demand 装载（多窗 congruent 门 + 钩子在位才走；bsh 无钩子恒
     //    eager）：映像幅 [base, base+len) 按 `demand_plan_wins` 分解为升序
@@ -703,47 +1032,134 @@ pub fn spawn_rootfs_elf(h_rootfs: Handle, spec: &SpawnSpec) -> Result<ChildHandl
         }
     }
     if nwin == 0 {
-        // —— eager 原路（全量铺 + 全幅一次 commit/map；v1 既有行为零漂移）——
-        let mut vmo = 0 as Handle;
-        if berry_vmo_create(len, 0, &mut vmo) != 0 || vmo == 0 {
-            trap();
-        }
-        if berry_vmo_commit(vmo, 0, len) != 0 {
-            trap();
-        }
-        // 段文件字节泵：rootfs VMO [data_off+file_off, +filesz) → 子 VMO。
-        // SAFETY: 同上，泵窗独占。
+        // —— eager 原路 + Wave 0 W0-6b 分段 W^X 升级 ——
+        // 当全部 PT_LOAD 段页不重叠且无单段 W+X 且段数 ≤ WIN_MAX 时，按段独立建 VMO
+        // 并按 p_flags 以严格 W^X 映射（RX → READ|EXECUTE、RO → READ、RW → READ|WRITE）；
+        // 历史共享页 ELF 保持单 VMO 铺平兜底，零回归。
         let pump: &mut [u8] = unsafe {
             core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(PUMP_WIN) as *mut u8, 4096)
         };
-        for seg in h.segments() {
-            let mut off = 0u64;
-            while off < seg.filesz {
-                let n = ((seg.filesz - off).min(pump.len() as u64)) as usize;
-                if berry_vmo_read(h_rootfs, pump.as_mut_ptr(), data_off + seg.file_off + off, n)
-                    != 0
-                {
+        if h.wx_segments_page_disjoint() && h.segments().len() <= WIN_MAX {
+            for seg in h.segments() {
+                let seg_base = berry_loader::page_floor(seg.vaddr);
+                let seg_end = berry_loader::page_ceil(seg.vaddr + seg.memsz);
+                let seg_len = seg_end - seg_base;
+                let mut sv = 0 as Handle;
+                let s = berry_vmo_create(seg_len, 0, &mut sv);
+                if s == BERRY_ERR_NO_MEMORY {
+                    return spawn_nomem_exit(
+                        hp, hv, 0, 0, &wins, nwin, 0, 0, None, 0, 0, None, false,
+                    );
+                }
+                if s != 0 || sv == 0 {
                     trap();
                 }
-                if berry_vmo_write(vmo, pump.as_ptr(), seg.vaddr - base + off, n) != 0 {
+                let s = berry_vmo_commit(sv, 0, seg_len);
+                if s == BERRY_ERR_NO_MEMORY {
+                    let _ = berry_handle_close(sv);
+                    return spawn_nomem_exit(
+                        hp, hv, 0, 0, &wins, nwin, 0, 0, None, 0, 0, None, false,
+                    );
+                }
+                if s != 0 {
                     trap();
                 }
-                off += n as u64;
+                let mut off = 0u64;
+                while off < seg.filesz {
+                    let n = ((seg.filesz - off).min(pump.len() as u64)) as usize;
+                    if berry_vmo_read(
+                        h_rootfs,
+                        pump.as_mut_ptr(),
+                        data_off + seg.file_off + off,
+                        n,
+                    ) != 0
+                    {
+                        trap();
+                    }
+                    if berry_vmo_write(sv, pump.as_ptr(), (seg.vaddr - seg_base) + off, n) != 0 {
+                        trap();
+                    }
+                    off += n as u64;
+                }
+                let rights = if seg.is_exec() {
+                    RIGHT_READ | RIGHT_EXECUTE
+                } else if seg.is_write() {
+                    RIGHT_READ | RIGHT_WRITE
+                } else {
+                    RIGHT_READ
+                };
+                let mut vaddr = seg_base as usize;
+                let s = berry_vmar_map(hv, 0, sv, 0, &mut vaddr, seg_len as usize, rights);
+                if s == BERRY_ERR_NO_MEMORY {
+                    let _ = berry_handle_close(sv);
+                    return spawn_nomem_exit(
+                        hp, hv, 0, 0, &wins, nwin, 0, 0, None, 0, 0, None, false,
+                    );
+                }
+                if s != 0 || vaddr != seg_base as usize {
+                    trap();
+                }
+                wins[nwin] = ChildWin {
+                    vmo: sv,
+                    start: seg_base,
+                    len: seg_len,
+                    demand: false,
+                };
+                nwin += 1;
             }
+        } else {
+            let mut vmo = 0 as Handle;
+            let s = berry_vmo_create(len, 0, &mut vmo);
+            if s == BERRY_ERR_NO_MEMORY {
+                return spawn_nomem_exit(hp, hv, 0, 0, &wins, 0, 0, 0, None, 0, 0, None, false);
+            }
+            if s != 0 || vmo == 0 {
+                trap();
+            }
+            let s = berry_vmo_commit(vmo, 0, len);
+            if s == BERRY_ERR_NO_MEMORY {
+                let _ = berry_handle_close(vmo);
+                return spawn_nomem_exit(hp, hv, 0, 0, &wins, 0, 0, 0, None, 0, 0, None, false);
+            }
+            if s != 0 {
+                trap();
+            }
+            for seg in h.segments() {
+                let mut off = 0u64;
+                while off < seg.filesz {
+                    let n = ((seg.filesz - off).min(pump.len() as u64)) as usize;
+                    if berry_vmo_read(
+                        h_rootfs,
+                        pump.as_mut_ptr(),
+                        data_off + seg.file_off + off,
+                        n,
+                    ) != 0
+                    {
+                        trap();
+                    }
+                    if berry_vmo_write(vmo, pump.as_ptr(), seg.vaddr - base + off, n) != 0 {
+                        trap();
+                    }
+                    off += n as u64;
+                }
+            }
+            let mut vaddr = base as usize;
+            let s = berry_vmar_map(hv, 0, vmo, 0, &mut vaddr, len as usize, RIGHT_READ | RIGHT_WRITE);
+            if s == BERRY_ERR_NO_MEMORY {
+                let _ = berry_handle_close(vmo);
+                return spawn_nomem_exit(hp, hv, 0, 0, &wins, 0, 0, 0, None, 0, 0, None, false);
+            }
+            if s != 0 || vaddr != base as usize {
+                trap();
+            }
+            wins[0] = ChildWin {
+                vmo,
+                start: base,
+                len,
+                demand: false,
+            };
+            nwin = 1;
         }
-        let mut vaddr = base as usize; // 映射基址提示（in-out 槽预写）
-        if berry_vmar_map(hv, 0, vmo, 0, &mut vaddr, len as usize, RIGHT_READ | RIGHT_WRITE) != 0
-            || vaddr != base as usize
-        {
-            trap(); // v1 无重排：回写须 == 请求基址
-        }
-        wins[0] = ChildWin {
-            vmo,
-            start: base,
-            len,
-            demand: false,
-        };
-        nwin = 1;
     }
     // 栈页映在映像之上——中间隔一页**保护页**：栈用穿 = 踩未映射页 → 干净
     // D-abort 被杀（dump SP/FAR 直指祸首）；无保护页时下行栈会静默扎进
@@ -759,7 +1175,7 @@ pub fn spawn_rootfs_elf(h_rootfs: Handle, spec: &SpawnSpec) -> Result<ChildHandl
     // 全量回收 + `Err`（Fresh 形——此刻 gifts 未 send 原值都在调用方表，
     // ht=0（thread 未建）、通道面全 0（env 对未建），回收序按 0 值自然跳过）；
     // 非 -ENOMEM 错仍 trap（链断 loud 不变）。映像装载各站（上方 eager 段）
-    // 不在本降级面。
+    // 自约束②扩面四起同在降级面。
     let mut svmo = 0 as Handle;
     let s = berry_vmo_create(stack_len, 0, &mut svmo);
     if s == BERRY_ERR_NO_MEMORY {
@@ -800,15 +1216,28 @@ pub fn spawn_rootfs_elf(h_rootfs: Handle, spec: &SpawnSpec) -> Result<ChildHandl
     // —— MMIO 物理窗口（P6 A-2；GUI-1 起 VA 参数化）：boot 授能的 MMIO VMO
     //    （virtio 窗 / fb 窗同字段面）映到 [`SpawnSpec::mmio_va`]（高带定值；
     //    与映像/栈带的重叠已在 process_create 前置 Err 降级——rootfs 输入面
-    //    纪律，栈顶前置同族）。rights 恰 READ|WRITE（v1 vmar_map 唯一档）。
+    //    纪律，栈顶前置同族）。rights 两档：缺省 READ|WRITE（设备窗口——
+    //    virtio、帧缓冲的探测/编程面），[`SpawnOpts::window_read_only`] 时
+    //    READ（共享的只读资产：系统字库——内核登记只读叶，子进程写不了）。
     //    map 不 take 句柄（调用方自留）；子进程只拿映射、不拿 handle——
     //    设备窗口能力不出 svcmgr 表。窗口幅 mmio_len 来自前置 get_size
     //    （boot 授能契约面）。
     if let Some(mh) = *mmio_vmo {
         let mut maddr = mmio_va as usize;
-        if berry_vmar_map(hv, 0, mh, 0, &mut maddr, mmio_len as usize, RIGHT_READ | RIGHT_WRITE) != 0
-            || maddr != mmio_va as usize
-        {
+        let rights = if opts.window_read_only { RIGHT_READ } else { RIGHT_READ | RIGHT_WRITE };
+        let s = berry_vmar_map(hv, 0, mh, 0, &mut maddr, mmio_len as usize, rights);
+        if s == BERRY_ERR_NO_MEMORY {
+            // 约束②扩面三（2026-11-29 字库窗口实抓）：窗口映射站同样 -ENOMEM 降级
+            // ——帧池见底时页表帧也分配不到，内核在这里返 -12；原自陷在 svcmgr
+            // 里就是 init 自杀、整桌连灭（每个图形进程一枚私有字库窗口的形下，
+            // 泄漏把帧池吃干之后必达这一站）。窗口此刻没映射上：几何传 None。
+            // 照栈三站：全量回收已建的子面对象后 Err（Fresh 形），调用方的
+            // Err 臂照收；其余错误仍是授能契约的链断，自陷不变。
+            return spawn_nomem_exit(
+                hp, hv, 0, svmo, &wins, nwin, stack_va, stack_len, None, 0, 0, None, false,
+            );
+        }
+        if s != 0 || maddr != mmio_va as usize {
             trap();
         }
     }
@@ -1009,29 +1438,33 @@ pub fn spawn_rootfs_elf(h_rootfs: Handle, spec: &SpawnSpec) -> Result<ChildHandl
     // —— feeder：数据分片 + 零长 EOF 标记（libc read 的 EOF 约定，d-3b）。
     //    P5 v0.5 分片化：消息 inline 帽 256 且队列深 8——>256B 输入（管道自验
     //    参照要喂 ~659B）单发即 -EINVAL / 多发必中途满队 -EBUSY。按 192B
-    //    分片（libc `console_write` 同粒度）+ EBUSY 阻塞等 WRITABLE（10s 重
-    //    臂，A-2 修订同款——自旋是雷 2 形态）：子进程 recv 腾位即唤醒公平
-    //    续泵。EOF 同一重试（满队时 EOF 也得排队）。
+    //    分片（libc `console_write` 同粒度）+ EBUSY 阻塞等 WRITABLE（短轮询
+    //    重臂——自旋是雷 2 形态）：子进程 recv 腾位即唤醒公平续泵。EOF 同
+    //    一重试（满队时 EOF 也得排队）。决策核 = `feed_all`（纯面 host 可
+    //    测，步长与不设总帽的理由见 `FEED_POLL_NS`）。
     //    **互锁门限（对抗审查核实，改此块前必读）**：feeder 内联于本函数、
     //    返回前调用方进不了 collect——子进程 stdout 队（8×192B）先满则双侧
     //    互等死锁。安全前提 = 子进程在 stdout 灌满前消费到 feeder 收尾
     //    （≈ L−1536B）；hexyl 8KB BufWriter 下实测门限 L≥2689B（首 flush 点
     //    ≈ 已收 1344B）。**stdin 面调用方喂 >2KB 量级前先核此账**；根修 =
     //    feeder 移出 spawn + 收发交错泵（v2，随多线程/关闭检测）。
+    let mut feed = FeedStep::Fed; // 未配 stdin = 无投喂
     if let (Some((in_s, _)), Some(data)) = (stdin_pair, stdin_feed) {
-        let mut off = 0usize;
-        while off < data.len() {
-            let n = core::cmp::min(192, data.len() - off);
-            let p = unsafe { data.as_ptr().add(off) };
-            send_retry(in_s, p, n);
-            off += n;
-        }
-        send_retry(in_s, core::ptr::null(), 0);
+        feed = match feed_all(&mut SysFeedIo, in_s, data) {
+            // 全量入队 + EOF 已投。
+            FeedStep::Fed => FeedStep::Fed,
+            // 对端 DEAD（子先退）：停投喂、EOF 不发，照常关本端——本端一关
+            // 即双端归零，内核终局排空释放滞留令牌（通道刀 last-one-out-
+            // frees）。不得因新错误面升格为 spawner 自杀。
+            FeedStep::PeerGone => FeedStep::PeerGone,
+            FeedStep::Trap(_) => trap(), // feeder 链断 = 系统级异常
+        };
         if berry_handle_close(in_s) != 0 {
             trap();
         }
     }
     Ok(ChildHandles {
+        feed,
         hp,
         hv,
         ht,
@@ -1042,13 +1475,52 @@ pub fn spawn_rootfs_elf(h_rootfs: Handle, spec: &SpawnSpec) -> Result<ChildHandl
         stack_len,
         mmio_base: if mmio_len > 0 { mmio_va } else { 0 },
         mmio_len,
+        boot_role,
     })
+}
+
+/// 把系统盘 VMO 的一段拷进另一枚 VMO 的开头，经段字节泵窗 [`PUMP_WIN`] 分块
+/// （4KiB 一次——不添静态缓冲：平像程序的 `.bss` 余量以字节计）。调用方保证此刻
+/// 没有别的调用在用 `spawn_rootfs_elf`（同一进程单线程顺序调用即满足——泵窗
+/// 是它独占的那一扇）。读或写失败返 `false`，已经拷进去的部分留在目标 VMO 里。
+#[cfg(not(test))]
+pub fn vmo_pump_from_rootfs(h_rootfs: Handle, off: u64, len: u64, dst: Handle) -> bool {
+    vmo_pump_from_rootfs_at(h_rootfs, off, len, dst, 0)
+}
+
+/// [`vmo_pump_from_rootfs`] 落在目标 VMO 的 `dst_off` 处（系统资产 VMO：字库在前、
+/// 符号包接在后面）。独占泵窗的约定同上。
+#[cfg(not(test))]
+pub fn vmo_pump_from_rootfs_at(h_rootfs: Handle, off: u64, len: u64, dst: Handle, dst_off: u64) -> bool {
+    // SAFETY: 调用方单线程顺序调用；泵窗此刻独占。
+    let pump: &mut [u8] = unsafe {
+        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(PUMP_WIN) as *mut u8, 4096)
+    };
+    prefault_pages(pump);
+    let mut done = 0u64;
+    while done < len {
+        let n = (len - done).min(pump.len() as u64) as usize;
+        if berry_vmo_read(h_rootfs, pump.as_mut_ptr(), off + done, n) != 0
+            || berry_vmo_write(dst, pump.as_ptr(), dst_off + done, n) != 0
+        {
+            return false;
+        }
+        done += n as u64;
+    }
+    true
 }
 
 /// cpio 单点查询（bsh 的 `run <name>`）：全档步进找 `name`（如
 /// `bin/hexyl`），返回 (data_off, data_len)。无 rootfs（get_size 失败）/
 /// 档坏/未命中 → None（调用方打 not found，不死——查询面无自陷）。
 /// 归档永不整档驻留（步进窗 512B，同 svcmgr 遍历纪律）。
+///
+/// 符号链接跟随（uubox 多入口刀）：命中 POSIX 符号链接条目（`bin/ls -> uubox`）
+/// 就沿链走下去，回**终点文件**的数据窗——调用方拿它拉起 ELF，`SpawnSpec.name`
+/// 仍是调用方要的名（`bin/ls`，即 argv[0]——多入口程序按它选入口）。判定核
+/// （目标词法解析、跳数帽）在 `berry_loader::resolve_link`，这里只接 VMO 的
+/// 查档与读链接两臂。悬空/成环/目标坏一律 None（与查无此名同面）。
+#[cfg(not(test))]
 pub fn cpio_find(h_rootfs: Handle, name: &[u8]) -> Option<(u64, u64)> {
     let mut cap = 0u64;
     if berry_vmo_get_size(h_rootfs, &mut cap) != 0 {
@@ -1058,24 +1530,70 @@ pub fn cpio_find(h_rootfs: Handle, name: &[u8]) -> Option<(u64, u64)> {
     let win: &mut [u8] = unsafe {
         core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(STEP_WIN) as *mut u8, 512)
     };
-    let mut pos = 0u64;
-    while pos < cap {
-        let want = ((cap - pos).min(win.len() as u64)) as usize;
-        if berry_vmo_read(h_rootfs, win.as_mut_ptr(), pos, want) != 0 {
+    prefault_pages(win);
+    // SAFETY: 同 STEP_WIN——调用方独占、单线程顺序调用；静态窗不吃调用方栈
+    // （svcmgr 栈紧）。每格开窗前触页（demand 进程的没碰过的页内核拒写）。
+    let work: &mut [[u8; berry_loader::CPIO_SYMLINK_MAX]; 3] = unsafe {
+        &mut *core::ptr::addr_of_mut!(LINK_WORK)
+    };
+    for slot in work.iter_mut() {
+        prefault_pages(slot);
+    }
+    let mut store = VmoRootfs { h: h_rootfs, cap, win };
+    let hit = berry_loader::resolve_link(&mut store, name, work)?;
+    Some((hit.data_off, hit.data_len))
+}
+
+/// 链接跟随的三页暂存（两个名交替写、一个放链接内容）——[`cpio_find`] 独占。
+#[cfg(not(test))]
+static mut LINK_WORK: [[u8; berry_loader::CPIO_SYMLINK_MAX]; 3] =
+    [[0; berry_loader::CPIO_SYMLINK_MAX]; 3];
+
+/// rootfs VMO 的查档/读链接两臂（`berry_loader::LinkStore` 的 VMO 实现）。
+#[cfg(not(test))]
+struct VmoRootfs<'a> {
+    h: Handle,
+    cap: u64,
+    win: &'a mut [u8],
+}
+
+#[cfg(not(test))]
+impl berry_loader::LinkStore for VmoRootfs<'_> {
+    fn lookup(&mut self, target: &[u8]) -> Option<berry_loader::CpioHit> {
+        let mut pos = 0u64;
+        while pos < self.cap {
+            let want = ((self.cap - pos).min(self.win.len() as u64)) as usize;
+            if berry_vmo_read(self.h, self.win.as_mut_ptr(), pos, want) != 0 {
+                return None;
+            }
+            match berry_loader::cpio_step(&self.win[..want], pos, self.cap) {
+                Ok(berry_loader::StepOutcome::End) => return None,
+                Ok(berry_loader::StepOutcome::Entry(s)) => {
+                    if s.name.as_bytes() == target {
+                        return Some(berry_loader::CpioHit {
+                            mode: s.mode,
+                            data_off: s.data_off,
+                            data_len: s.data_len,
+                        });
+                    }
+                    pos = s.next_off;
+                }
+                Err(_) => return None, // 档坏：查询面诚实返 None（不杀 shell）
+            }
+        }
+        None
+    }
+    fn read_link(&mut self, hit: &berry_loader::CpioHit, buf: &mut [u8]) -> Option<usize> {
+        let n = hit.data_len as usize;
+        let end = hit.data_off.checked_add(hit.data_len)?;
+        if n == 0 || n > buf.len() || end > self.cap {
             return None;
         }
-        match berry_loader::cpio_step(&win[..want], pos, cap) {
-            Ok(berry_loader::StepOutcome::End) => return None,
-            Ok(berry_loader::StepOutcome::Entry(s)) => {
-                if s.name.as_bytes() == name {
-                    return Some((s.data_off, s.data_len));
-                }
-                pos = s.next_off;
-            }
-            Err(_) => return None, // 档坏：查询面诚实返 None（不杀 shell）
+        if berry_vmo_read(self.h, buf.as_mut_ptr(), hit.data_off, n) != 0 {
+            return None;
         }
+        Some(n)
     }
-    None
 }
 
 /// cpio 目录前缀枚举（C-4 Tab 补全命令名候选源）：步进走档收集 name 以
@@ -1084,6 +1602,7 @@ pub fn cpio_find(h_rootfs: Handle, name: &[u8]) -> Option<(u64, u64)> {
 /// 档坏 → 中途返（已收部分保留——补全候选的非完整性无正确性面，静默）。
 /// 回调形（`&mut dyn FnMut`）保 no_std 零 alloc：收集容器归调用方（bsh
 /// std 侧 Vec）。
+#[cfg(not(test))]
 pub fn cpio_names(h_rootfs: Handle, dir: &[u8], f: &mut dyn FnMut(&[u8])) {
     let mut cap = 0u64;
     if berry_vmo_get_size(h_rootfs, &mut cap) != 0 {
@@ -1093,6 +1612,7 @@ pub fn cpio_names(h_rootfs: Handle, dir: &[u8], f: &mut dyn FnMut(&[u8])) {
     let win: &mut [u8] = unsafe {
         core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(STEP_WIN) as *mut u8, 512)
     };
+    prefault_pages(win);
     let mut pos = 0u64;
     while pos < cap {
         let want = ((cap - pos).min(win.len() as u64)) as usize;
@@ -1145,6 +1665,7 @@ fn trap() -> ! {
 /// `#[inline(never)]` 文件尾（位置敏感纪律）：spawn 大函数增量钉在 match
 /// 臂级（<500B），回收体不进热路径。
 #[inline(never)]
+#[cfg(not(test))]
 fn spawn_nomem_exit(
     hp: Handle,
     hv: Handle,
@@ -1205,4 +1726,309 @@ fn spawn_nomem_exit(
         core::sync::atomic::Ordering::Relaxed,
     );
     Err(())
+}
+
+// —— feeder 决策核的宿主单元测试（gui-wmd `relay.rs` 的 `RelayIoMock` 同法：
+//    脚本化 mock 喂真决策函数，逐拍断言 send 序）。只盖决策表，不证内核
+//    落点——端到端真触发路径是 svcmgr 的 boot 自验臂 `FEEDDEAD ok`。——
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use berry_sys::{BERRY_ERR_BAD_STATE, BERRY_ERR_BUSY, BERRY_ERR_INVALID_ARG};
+
+    /// 流水容量（最长用例 42 拍）——越界或脚本耗尽一律 mock 自身 panic，
+    /// 不给「决策核多发」留静默截断的面。
+    const LOG_CAP: usize = 64;
+    /// 任意句柄值：mock 不看句柄，只透传。
+    const H: Handle = 7;
+
+    /// 脚本化 mock：`send` 按脚本逐拍返码并记录片长；`wait_writable` 记
+    /// 次数与 deadline；`now` 每次读数后自增一拍。脚本自有拷入（定长
+    /// 数组——用例可在运行期拼脚本）。
+    struct Mock {
+        script: [Status; LOG_CAP],
+        slen: usize,
+        /// 已发起的 send 次数（= 已消费的脚本下标）。
+        sends: usize,
+        /// 每次 send 的片长流水（未用槽 = `usize::MAX` 哨兵）。
+        lens: [usize; LOG_CAP],
+        /// `wait_writable` 调用次数。
+        waits: usize,
+        /// 最近一次 `now()` 读数 / 紧随其后的 wait deadline（判步长）。
+        last_now: u64,
+        last_deadline: u64,
+        /// 时钟：`now()` 先给读数再按 `step` 自增（默认 1ns——多数用例只看
+        /// 拍数；要验「按经过时长设帽」的回归时把步长调成真实轮询步长）。
+        clock: u64,
+        /// 每次 `now()` 读数后时钟前进的纳秒数。
+        step: u64,
+        /// `wait_writable` 的返回值（命中/到点）——决策核不得以它为判据。
+        wait_hit: bool,
+    }
+
+    impl Mock {
+        fn new(script: &[Status]) -> Self {
+            assert!(script.len() <= LOG_CAP, "mock: 脚本超流水容量");
+            let mut s = [0; LOG_CAP];
+            s[..script.len()].copy_from_slice(script);
+            Mock {
+                script: s,
+                slen: script.len(),
+                sends: 0,
+                lens: [usize::MAX; LOG_CAP],
+                waits: 0,
+                last_now: 0,
+                last_deadline: 0,
+                clock: 1,
+                step: 1,
+                wait_hit: false,
+            }
+        }
+
+        /// 零长（EOF）片的发起次数。
+        fn zero_sends(&self) -> usize {
+            self.lens.iter().filter(|&&n| n == 0).count()
+        }
+
+        /// send 次数与片长流水一并比对。
+        fn expect_lens(&self, want: &[usize]) {
+            assert_eq!(self.sends, want.len(), "send 次数");
+            assert_eq!(&self.lens[..want.len()], want, "片长流水");
+        }
+    }
+
+    impl FeedIo for Mock {
+        fn send(&mut self, _h: Handle, chunk: &[u8]) -> Status {
+            let i = self.sends;
+            assert!(i < LOG_CAP, "mock: 流水越界——决策核多发");
+            self.lens[i] = chunk.len();
+            self.sends += 1;
+            if i >= self.slen {
+                panic!("mock: 脚本耗尽于第 {} 次 send——决策核多发", i + 1);
+            }
+            self.script[i]
+        }
+        fn wait_writable(&mut self, _h: Handle, deadline: u64) -> bool {
+            self.waits += 1;
+            self.last_deadline = deadline;
+            self.wait_hit
+        }
+        fn now(&mut self) -> u64 {
+            self.last_now = self.clock;
+            self.clock = self.clock.wrapping_add(self.step);
+            self.last_now
+        }
+    }
+
+    /// 守住的性质：中段遇 PeerGone 即停——DEAD 那一拍之后零次 send，EOF
+    /// 不发。破坏方式 = PeerGone 臂落进循环续发、或 `feed_all` 在失败片后
+    /// 仍推进并补发 EOF（上一轮遗留的「失败片后 off 推进 + EOF 二次赋值」
+    /// 形态）——`sends` 多于 DEAD 拍 +1 或 `zero_sends` 变 1，本断言先红。
+    #[test]
+    fn peer_gone_midstream_stops_and_skips_eof() {
+        // 972B = 6 片（5×192 + 12）：第 4 片先 BUSY、到点重发撞 DEAD——第 5/6
+        // 片与 EOF 都不该再发。
+        let data = [0x42u8; 972];
+        let mut m = Mock::new(&[0, 0, 0, BERRY_ERR_BUSY, BERRY_ERR_BAD_STATE]);
+        assert_eq!(feed_all(&mut m, H, &data), FeedStep::PeerGone);
+        m.expect_lens(&[192, 192, 192, 192, 192]);
+        assert_eq!(m.zero_sends(), 0, "EOF 不得发出");
+        assert_eq!(m.waits, 1);
+    }
+
+    /// 守住的性质：全程成功时 EOF 恰在末尾发**一次**（含空数据——子的
+    /// read 面靠零长消息收 EOF 约定）。破坏方式 = `feed_all` 多发/漏发
+    /// EOF，或空数据时跳过 EOF——`zero_sends` 不为 1 或末拍非零，本断言
+    /// 先红。
+    #[test]
+    fn all_queued_sends_eof_exactly_once_at_tail() {
+        // 500B = 192 + 192 + 116，三片后恰一次 EOF。
+        let data = [0x5au8; 500];
+        let mut m = Mock::new(&[0, 0, 0, 0]);
+        assert_eq!(feed_all(&mut m, H, &data), FeedStep::Fed);
+        m.expect_lens(&[192, 192, 116, 0]);
+        assert_eq!(m.zero_sends(), 1);
+        assert_eq!(m.waits, 0, "全程 0 不该等待");
+
+        // 空数据：零数据片，仍恰一次 EOF。
+        let mut e = Mock::new(&[0]);
+        assert_eq!(feed_all(&mut e, H, &[]), FeedStep::Fed);
+        e.expect_lens(&[0]);
+        assert_eq!(e.zero_sends(), 1);
+    }
+
+    /// 守住的性质：非 BUSY 非 DEAD 的错码必须上报 Trap（guest 侧自陷），
+    /// 不得当成已入队、也不得静默停。破坏方式 = 通配臂改成 Fed 或
+    /// PeerGone——链断被吞成假成功/假「对端已走」，本断言先红。
+    #[test]
+    fn non_busy_non_dead_is_trap() {
+        for code in [BERRY_ERR_INVALID_ARG, -9, -13, 1] {
+            let data = [1u8; 10];
+            let mut m = Mock::new(&[code]);
+            assert_eq!(feed_all(&mut m, H, &data), FeedStep::Trap(code));
+            m.expect_lens(&[10]);
+            assert_eq!(m.zero_sends(), 0, "Trap 后 EOF 不发");
+            assert_eq!(m.waits, 0, "Trap 不等待");
+        }
+    }
+
+    /// 守住的性质：BUSY 之后到点重发撞 DEAD 仍判 PeerGone（不是 Trap、
+    /// 不是续等），且单次等待是 ~250ms 短步长。破坏方式 = 等待改回 10s
+    /// 单臂（`last_deadline - last_now` 变大——对端在等待中死掉要干等满
+    /// 一个 deadline），或 BUSY 臂后不回头重发；wait 命中/到点两形同判
+    /// （以 wait 返回值为判据的写法会在其中一形出错），本断言先红。
+    #[test]
+    fn busy_then_timeout_then_dead_is_peer_gone() {
+        let data = [0u8; 192];
+        for hit in [false, true] {
+            let mut m = Mock::new(&[BERRY_ERR_BUSY, BERRY_ERR_BAD_STATE]);
+            m.wait_hit = hit;
+            assert_eq!(feed_all(&mut m, H, &data), FeedStep::PeerGone);
+            m.expect_lens(&[192, 192]);
+            assert_eq!(m.waits, 1);
+            assert_eq!(m.zero_sends(), 0);
+            assert_eq!(m.last_deadline, m.last_now + FEED_POLL_NS);
+        }
+    }
+
+    /// 守住的性质：BUSY 可以持续任意多拍而不设总帽——慢读者不该被超时
+    /// （40 拍 × 250ms = 10s：旧单臂 10s 的写法下此刻还睡在第一觉里，
+    /// 根本没有重验机会）。破坏方式 = 给步进加总时长或重试次数帽（返
+    /// Trap/PeerGone）——连续 BUSY 被误判，本断言先红。
+    #[test]
+    fn busy_is_uncapped_slow_reader_is_not_timed_out() {
+        // 数据片：40 拍 BUSY 后第 41 拍入队；随后 EOF 片一拍入队（脚本共 42 拍）。
+        let mut script = [0; 42];
+        for s in &mut script[..40] {
+            *s = BERRY_ERR_BUSY;
+        }
+        let data = [0u8; 192];
+        let mut m = Mock::new(&script);
+        // 时钟按真实轮询步长走：40 次等待 = 10 秒「墙钟」——给步进加总时长
+        // 帽（旧单臂 10s 的等价物）的回归在此红，而不是因为 mock 时钟几乎
+        // 不走而恒绿。
+        m.step = FEED_POLL_NS;
+        assert_eq!(feed_all(&mut m, H, &data), FeedStep::Fed);
+        let mut lens = [192; 42];
+        lens[41] = 0;
+        m.expect_lens(&lens);
+        assert_eq!(m.waits, 40);
+        assert_eq!(m.last_deadline, m.last_now + FEED_POLL_NS);
+    }
+
+    /// 守住的性质：分片几何 = 逐片 192B、末片取余、EOF 零长——喂给
+    /// 「起来即退不读 stdin」的子进程时要超过 8×192B 才会撞满队
+    /// （svcmgr `FEEDDEAD ok` 臂的夹具前提）。破坏方式 = 改动
+    /// `FEED_CHUNK` 或 `split_at` 的取余写法（截片/丢尾字节），本断言先红。
+    #[test]
+    fn chunk_geometry_is_192_with_tail_remainder_then_eof() {
+        assert_eq!(FEED_CHUNK, 192);
+        let big = [0u8; 1728]; // 恰 9 片
+        let mut m = Mock::new(&[0; 10]);
+        assert_eq!(feed_all(&mut m, H, &big), FeedStep::Fed);
+        m.expect_lens(&[192, 192, 192, 192, 192, 192, 192, 192, 192, 0]);
+
+        let odd = [0u8; 193]; // 192 + 1
+        let mut m = Mock::new(&[0, 0, 0]);
+        assert_eq!(feed_all(&mut m, H, &odd), FeedStep::Fed);
+        m.expect_lens(&[192, 1, 0]);
+    }
+
+    /// 守住的性质：EOF 那一拍本身撞 DEAD 也判 PeerGone（数据片已全入队，
+    /// 但 EOF 未投出——不得报 Fed 假成功）。破坏方式 = EOF 步进的结果被
+    /// 丢弃（写死返 Fed），本断言先红。
+    #[test]
+    fn dead_on_eof_chunk_is_peer_gone() {
+        let data = [0u8; 192];
+        let mut m = Mock::new(&[0, BERRY_ERR_BAD_STATE]);
+        assert_eq!(feed_all(&mut m, H, &data), FeedStep::PeerGone);
+        m.expect_lens(&[192, 0]);
+    }
+
+    /// 守住的性质：deadline 用饱和加——时钟野值不该让等待面变成算术溢出
+    /// （no_std 下 panic = 静默击杀）。破坏方式 = 改回裸 `+`（release 档
+    /// 回卷成过去的时刻 = 等待立即到点的忙轮询；debug 档直接 panic），
+    /// 本断言先红。
+    #[test]
+    fn clock_saturation_does_not_wrap_deadline() {
+        let data = [0u8; 192];
+        // 数据片：BUSY 一拍后入队；EOF 片：一拍入队。
+        let mut m = Mock::new(&[BERRY_ERR_BUSY, 0, 0]);
+        m.clock = u64::MAX;
+        assert_eq!(feed_all(&mut m, H, &data), FeedStep::Fed);
+        m.expect_lens(&[192, 192, 0]);
+        assert_eq!(m.waits, 1);
+        assert_eq!(m.last_now, u64::MAX);
+        assert_eq!(m.last_deadline, u64::MAX);
+    }
+
+    /// 守住的性质：步长常量钉在 ~250ms 量级（发现 DEAD 的延迟上界；太大
+    /// = svcmgr `FEEDDEAD ok` 臂退回秒级）。破坏方式 = 调回 10s 量级或调
+    /// 成 0（0 = 忙轮询，雷 2），本断言先红。
+    #[test]
+    fn poll_step_is_quarter_second() {
+        assert_eq!(FEED_POLL_NS, 250_000_000);
+    }
+
+    // —— 开机角色授予决策核（开机双模式契约 §6.2、任务书 V1）——
+
+    /// 守住的性质：`boot_role=false`（缺省）不发系统调用、回执 `None`——
+    /// 既有 40 处构造点的现行为零漂。破坏方式 = 无条件调 grant（或把缺省
+    /// 判反），本断言先红。
+    #[test]
+    fn boot_role_not_requested_issues_no_syscall() {
+        let mut calls = 0usize;
+        let r = grant_boot_role(false, H, |_h, _id, _arg| {
+            calls += 1;
+            0
+        });
+        assert_eq!(r, None);
+        assert_eq!(calls, 0, "未请求角色不得发 boot_event");
+    }
+
+    /// 守住的性质：`boot_role=true` 恰调一次，实参 = (目标 Process 句柄, 0, 0)
+    /// ——0x43 授予臂的字面形（首参非 0、id == 0）；返回码原样透传（0 = 已授予）。
+    #[test]
+    fn boot_role_requested_calls_grant_once_with_hp_zero_zero() {
+        // no_std：定长流水代替 Vec（一次调用恰一行）。
+        let mut seen = [(0 as Handle, 0u32, 0u32); 4];
+        let mut calls = 0usize;
+        let r = grant_boot_role(true, 0x1234, |h, id, arg| {
+            seen[calls] = (h, id, arg);
+            calls += 1;
+            0
+        });
+        assert_eq!(r, Some(0));
+        assert_eq!(calls, 1, "授予臂恰调一次");
+        assert_eq!(seen[0], (0x1234, 0, 0));
+    }
+
+    /// 守住的性质：授予被拒（-EACCES = 13 的负值、老内核 -ENOSYS = -38）与
+    /// 其它非零码都原样包进 `Some`——不 panic、不改写为 0（调用方要能分诊
+    /// 「已授予」与「未授予」；投递面届时 -EACCES 由各投递点按契约忽略）。
+    #[test]
+    fn boot_role_grant_failure_is_passed_through_not_fatal() {
+        for st in [-13i32, -38, -22, 7] {
+            let r = grant_boot_role(true, 9, |_h, _id, _arg| st);
+            assert_eq!(r, Some(st), "码 {st} 须原样透传");
+        }
+    }
+
+    #[test]
+    fn standard_app_syscall_mask_enforces_sandbox_boundary() {
+        let mask = standard_app_syscall_mask();
+        assert_eq!(SpawnOpts::sandbox_app().syscall_mask, Some(mask));
+        for ok_nr in [
+            0x01u8, 0x04, 0x11, 0x16, 0x33, 0x34, 0x44, 0x51, 0x52, 0x53, 0x61, 0x89,
+        ] {
+            assert!(syscall_allowed(&mask, ok_nr), "app syscall {ok_nr:#x} 应放行");
+        }
+        for denied_nr in [
+            0x1Bu8, 0x21, 0x22, 0x23, 0x24, 0x31, 0x32, 0x3B, 0x3C, 0x43, 0x4A, 0x4B, 0x71, 0x72,
+            0x73, 0x77, 0x78, 0x79, 0x81, 0x82, 0x83, 0x88, 0xC0,
+        ] {
+            assert!(!syscall_allowed(&mask, denied_nr), "高危 syscall {denied_nr:#x} 必须拦截");
+        }
+    }
 }

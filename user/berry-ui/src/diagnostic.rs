@@ -1,4 +1,4 @@
-//! BerryUI F2 诊断面：布局与命中测试的确定性 dump。
+//! BerryUI F2 诊断面：布局与命中测试的确定性 dump（Wave 10 恢复编译接入 AI 观测面）。
 //!
 //! 这不是渲染协议，也不进 guest wire；它把引擎内部保留树、布局盒、
 //! dirty 位和 topmost 命中结论投影成 Plain Data，供 host 测试、F5 uitest
@@ -143,7 +143,7 @@ pub(crate) fn hit_test(
         return Err(UiError::NodeFull);
     }
     for (i, &(x, y)) in points.iter().enumerate() {
-        let node = hit::node_at(nodes, root, hit::u32_to_i32_sat(x), hit::u32_to_i32_sat(y));
+        let node = hit::node_at(nodes, root, &[], hit::u32_to_i32_sat(x), hit::u32_to_i32_sat(y));
         let mut kind = None;
         let mut bounds = None;
         if let Some(id) = node {

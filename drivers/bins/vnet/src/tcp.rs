@@ -45,6 +45,10 @@ use berry_netdproto as ndp;
 use berry_netproto as np;
 use berry_sys::{berry_vmo_read, berry_vmo_write, Handle};
 use berry_tcp as bt;
+// 属主值的家在 lib 面（`vnet::EpId`、`vnet::EP_SHARED`、`vnet::EP_NONE`）：
+// 本模块只存取属主值、不做判定——判定（`vnet::owner_allows`）与执法在
+// serve 分派。guest 面与 lib 面同包，bin 自动可 `use vnet::`。
+use vnet::{EpId, EP_NONE, EP_SHARED};
 
 /// echod 端口（宿主 127.0.0.1:18080，`tools/echod.py` 定值）——自验目标。
 const ECHO_PORT: u16 = 18080;
@@ -195,7 +199,8 @@ pub(crate) enum RtRes {
 
 /// 一次 TCP 会话：状态机 + 四元组 + RTO/TIME_WAIT 挂臂。session-0 独占
 /// （草案 §8：v1 并发 TCP 无面）——serve() 持 `Option<Sess>`，OPEN 撞在席
-/// 会话 ST_BUSY；段③ 起表会话（TcpMux 槽）另持副本，rx 面见下。
+/// 会话 ST_BUSY（在席会话已死则由 serve 接管腾位，见
+/// [`Sess::reclaimable`]）；段③ 起表会话（TcpMux 槽）另持副本，rx 面见下。
 #[derive(Clone, Copy)]
 pub(crate) struct Sess {
     conn: bt::Conn,
@@ -226,9 +231,10 @@ pub(crate) struct Sess {
 }
 
 /// RTO 挂臂对账：snd_una wrapping 覆盖段尾（差值落在前半 = 已越过）或会话
-/// 已终（LastAck 的 ACK 不推进 snd_una，靠 Closed 兜）即清。
+/// 已终（LastAck 的 ACK 不推进 snd_una，靠 Closed 兜）即清。判据本体是 lib
+/// 面的 [`vnet::arm_settled`]（可宿测），这里只做形变。
 fn arm_settled(conn: &bt::Conn, arm: &Arm) -> bool {
-    conn.state == bt::State::Closed || conn.snd_una.wrapping_sub(arm.end) < 0x8000_0000
+    vnet::arm_settled(conn.state == bt::State::Closed, conn.snd_una, arm.end)
 }
 
 /// 组一个 TCP 段进 IOB 批槽（四刀 P10：帧布局偏移 slot×TX_FRAME_STEP，
@@ -327,6 +333,19 @@ impl Sess {
         }
         self.rx[self.rx_len..self.rx_len + del.len()].copy_from_slice(del);
         self.rx_len += del.len();
+    }
+
+    /// 是否可被下一次 OPEN 接管（死会话接管）：Closed（RST / 重传到帽 /
+    /// 挥手收口）或 CloseWait（对端已 FIN）。CloseWait 计入的依据：本栈
+    /// 该态不可收发——berry-tcp `Conn::send` 要求 Established、
+    /// [`RtPipe::enqueue`] 同拒，对端流已尽故挂起 op 等不到回显。接管只取
+    /// 这两态的会话，接管动作本身不夺活连接（被腾的会话已不可收发）。
+    /// 接管后的属主换成来料端点（serve 分派臂记 `sess0_owner` 并改
+    /// [`RtPipe::reset`] 的属主）——旧属主若仍持 Client fd，其后的 RT 与
+    /// CLOSE 过不了 `vnet::owner_allows`，落不到新属主的 session-0 上；仅
+    /// 当新旧属主同为 legacy（共享端）时才是现状行为（分不出来料者）。
+    pub(crate) fn reclaimable(&self) -> bool {
+        matches!(self.conn.state, bt::State::Closed | bt::State::CloseWait)
     }
 
     /// 挂臂对账 + 发送暂存紧缩 + TIME_WAIT 按状态重挂（原 step 尾内联段，
@@ -488,21 +507,102 @@ impl Sess {
         table: &mut TcpMux,
         deadline: u64,
     ) -> bool {
+        self.shutdown_impl(d, regs, mac, gw_mac, table, deadline, true, &mut [])
+    }
+
+    /// 线上收口形（属主离场路径：RELEASE、属主回收、死会话接管）：与
+    /// [`Sess::shutdown`] 同一段握手，差别三处。其一，推进到本端 FIN 被对端
+    /// 确认即返（[`Sess::wire_settled`]：FinWait2 时对端视角已见 EOF，它关
+    /// 不关是它的事；TimeWait 时四帧已齐）——不等对端关闭（没有上界），也
+    /// 不等 TIME_WAIT 计满（离场的属主没人等这条收口，每多等一秒都是全系
+    /// 统网络面的停摆）。其二，FIN 入环
+    /// 由 [`fin_step`] 逐步补（属主死时环里可能还有未被确认的数据，规则见
+    /// 该函数）。其三，收帧缓冲由调用方给、须取 [`RT_ECHO_MAX`] 幅——离场
+    /// 路径没有 legacy CLOSE 的收集相，K 窗多 op 在途时宿主的拼段回显（至
+    /// 多 750B）会在握手里到达，250B 的缓冲会在准入预检上拒段、对端重传再
+    /// 拒直到帽。返回 true = 达成态（Closed、FinWait2 或 TimeWait）；false =
+    /// 帽到，会话停
+    /// 在当时的态（FIN 若已入环则已在线上、RTO 在帽内重发过；若环里的数据
+    /// 始终未被确认则 FIN 未能入环——对端连数据都不确认，属静默失联面）。
+    pub(crate) fn shutdown_tw(
+        &mut self,
+        d: &mut Dma,
+        regs: *mut u32,
+        mac: &[u8; 6],
+        gw_mac: &[u8; 6],
+        table: &mut TcpMux,
+        deadline: u64,
+        rcv: &mut [u8],
+    ) -> bool {
+        self.shutdown_impl(d, regs, mac, gw_mac, table, deadline, false, rcv)
+    }
+
+    /// 线上收口对它有意义的状态：已建成、对端已 FIN、或本端已在关。握手
+    /// 未完成的态（SynSent / SynRcvd）与 Listen 无从挥手，Closed 已无需。
+    pub(crate) fn wire_closable(&self) -> bool {
+        matches!(
+            self.conn.state,
+            bt::State::Established
+                | bt::State::CloseWait
+                | bt::State::FinWait1
+                | bt::State::FinWait2
+                | bt::State::LastAck
+                | bt::State::TimeWait
+        )
+    }
+
+    /// 线上收口已达成：本端 FIN 已被对端确认（FinWait2：对端视角已见 EOF，它
+    /// 关不关是它的事，稍后到达的 FIN 会得到本端的 RST；TimeWait：四帧握手已
+    /// 齐），或会话已 Closed。不等对端关闭——那没有上界，离场的属主也不需要等。
+    pub(crate) fn wire_settled(&self) -> bool {
+        matches!(
+            self.conn.state,
+            bt::State::Closed | bt::State::TimeWait | bt::State::FinWait2
+        )
+    }
+
+    /// 握手核（[`Sess::shutdown`] 与 [`Sess::shutdown_tw`] 共用）。legacy 形
+    /// （`through_tw` 为真）的调用序列自四刀 P8 起逐语句未变：close 一次入
+    /// 环、收帧缓冲取本地 250B、推进到 Closed 才返。离场形：FIN 交给
+    /// [`fin_step`] 逐步补、收帧缓冲取调用方的、推进到本端 FIN 被对端确认
+    /// 即返。
+    #[allow(clippy::too_many_arguments)]
+    fn shutdown_impl(
+        &mut self,
+        d: &mut Dma,
+        regs: *mut u32,
+        mac: &[u8; 6],
+        gw_mac: &[u8; 6],
+        table: &mut TcpMux,
+        deadline: u64,
+        through_tw: bool,
+        rcv_ext: &mut [u8],
+    ) -> bool {
         if self.conn.state == bt::State::Closed {
             return true; // 幂等收口（前次 op 已终）
         }
-        let ev = self.conn.close();
-        self.act(d, regs, mac, gw_mac, ev.action, &[]);
+        let mut scratch = [0u8; ndp::TCP_DATA_MAX];
+        let rcv: &mut [u8] = if through_tw { &mut scratch } else { rcv_ext };
+        if through_tw {
+            let ev = self.conn.close();
+            self.act(d, regs, mac, gw_mac, ev.action, &[]);
+        }
         // 幅 = TCP_DATA_MAX：挥手相对端末段数据 ≤250 可交付（FIN 同段捎带
         // 面）；越幅 = 准入拒段靠对端重传。取舍：可交付 ≠ 被消费——泵期
         // 交付字节被静默丢弃（rcv_nxt 已推进 + 已 ACK，对端不再重传，
-        // 挥手相带尾数据无人承接），echod/SLIRP 域挥手空载结构性不达。
-        let mut scratch = [0u8; ndp::TCP_DATA_MAX];
+        // 挥手相带尾数据无人承接），echod/SLIRP 域握手空载结构性不达。
+        // （离场形的幅见 [`Sess::shutdown_tw`] 注。）
         loop {
             if self.conn.state == bt::State::Closed {
                 return true;
             }
-            match self.step(d, regs, mac, gw_mac, table, deadline, &mut scratch) {
+            if !through_tw {
+                if self.wire_settled() {
+                    return true; // 本端 FIN 已被对端确认——线上收口即返
+                }
+                fin_step(self, d, regs, mac, gw_mac);
+            }
+            match self.step(d, regs, mac, gw_mac, table, deadline, rcv) {
                 Ok(_) => {} // 交付字节弃置（取舍见上注释）
                 Err(()) => return false,
             }
@@ -671,13 +771,15 @@ impl Sess {
         data: &[u8],
         q: &mut TxBatch,
     ) {
-        // 臂端 wrapping 取更晚（只进不退：重发队头不改尾、新段扩尾）。
+        // 臂端 wrapping 取更晚（只进不退：重发队头不改尾、新段扩尾）——判据
+        // 本体是 lib 面的 [`vnet::arm_end`]（可宿测）。2026-12-08 之前这里写
+        // 反了（恒取更早者）：多段在途时臂只罩最老一段，它一被确认臂就清，
+        // 环里余下的段没人再为它们重传。
         let arm_extend = |prev: Option<Arm>, end: u32, backoff: u8| {
-            let end = match prev {
-                Some(a) if end.wrapping_sub(a.end) < 0x8000_0000 => a.end,
-                _ => end,
-            };
-            Arm { end, deadline: now() + bt::rto_ms(backoff) * 1_000_000 }
+            Arm {
+                end: vnet::arm_end(prev.map(|a| a.end), end),
+                deadline: now() + bt::rto_ms(backoff) * 1_000_000,
+            }
         };
         // 批槽占位（满批自动 flush——批容量 = TX_SLOTS 恒 ≥ 单突发帧数上界，
         /// 防御帽）。
@@ -806,16 +908,21 @@ enum Slot {
 }
 
 /// 单收发线程会话多路复用表：Listen 口 + 被动/主动会话并存，每帧四元组
-/// 反查（`route_seg`）。
+/// 反查（`route_seg`）。`owners` 与 `slots` 平行——每槽的属主端点（lib 面
+/// `EpId`：共享端 0 是 legacy 属主、1 到 15 是登记端点、[`EP_NONE`] 是无属
+/// 主）；本表只存取，判定在 serve 分派（`vnet::owner_allows`）。
 pub(crate) struct TcpMux {
     slots: [Slot; SLOTS],
+    owners: [EpId; SLOTS],
 }
 
 /// 表单例（首刀几何注：Sess rx 512→2048 后 8 槽表 ≈ 17KB；连带 IOB 扩容，
 /// .bss 实测增量 +9.5KB——boot 冒烟面，128M 帧边敏感见 NET-01 环境战记。
 /// Sess.tx 发送暂存二刀 250B/槽起，四刀 P5 跨 op 扩 TX_CAP=512、五刀③
-/// 环扩至 1024B/槽（8 槽累计 ≈8KB,五刀③自身增量 +4KB）。
-static mut TCPTABLE: TcpMux = TcpMux { slots: [Slot::Free; SLOTS] };
+/// 环扩至 1024B/槽（8 槽累计 ≈8KB,五刀③自身增量 +4KB）。属主表 8 槽
+/// 8B，全 [`EP_NONE`] 起；自验期（`listen_selftest`）建出的槽属主记共享
+/// 端，serve 起点的 `reset` 归零后才接待客户端。
+static mut TCPTABLE: TcpMux = TcpMux { slots: [Slot::Free; SLOTS], owners: [EP_NONE; SLOTS] };
 
 /// 全局表单例（vnet 单线程：自验与 serve() 串行，无并发面——SAFETY：无
 /// 别名窗口，每个函数体经此入口取唯一 &mut；`addr_of_mut!` 绕开
@@ -961,11 +1068,13 @@ fn route_seg(
     }
     // ② 无匹配 SYN × Listen 口 → 被动打开。
     if seg.flags.syn && !seg.flags.rst {
-        let lport = (0..SLOTS).find_map(|li| match table.slots[li] {
-            Slot::Listen { port } if port == dport => Some(port),
+        // 同时取监听槽下标与口：新槽属主继承监听槽属主（裁决单 1a-4）——
+        // 只取回 `port` 会把 `li` 丢掉，继承无从取值。
+        let listen = (0..SLOTS).find_map(|li| match table.slots[li] {
+            Slot::Listen { port } if port == dport => Some((li, port)),
             _ => None,
         });
-        if let Some(port) = lport {
+        if let Some((li, port)) = listen {
             if table.ready_on(port) < bt::ACCEPT_Q_MAX {
                 if let Some(fi) = (0..SLOTS).find(|&j| matches!(table.slots[j], Slot::Free)) {
                     let iss = now() as u32;
@@ -974,6 +1083,7 @@ fn route_seg(
                         s.act(d, regs, mac, gw_mac, out.action, &[]); // SYN-ACK + RTO 挂臂
                         s.post_account();
                         table.slots[fi] = Slot::Pending(s);
+                        table.owners[fi] = table.owners[li];
                     }
                 }
             }
@@ -1073,6 +1183,30 @@ pub(crate) fn drive_until(
     true
 }
 
+/// 离场收口的 FIN 入环一步（[`Sess::shutdown_tw`] 与
+/// [`TcpMux::fin_owner_slots`] 共用）：对会话 `s` 发 FIN。Established：环有
+/// 空位即入环，排在未确认数据之后（满环时 berry-tcp 的 `close()` 被拒且不
+/// 动状态，下一步再试——环位随 ACK 腾出，FinWait1 态的 ACK 处理会弹已确认
+/// 的数据段）。CloseWait：须环空才入环——转 LastAck 之后入段处理只认环头
+/// 的 FIN、不弹已确认的数据段，FIN 排在数据之后就永远到不了环头；环里的
+/// 数据先由 ACK（CloseWait 仍走共路处理）与 RTO 重发收干净。其余态无动作
+/// （已 Closed 直过；FinWait / LastAck / TimeWait 的 FIN 已在环上）。
+fn fin_step(s: &mut Sess, d: &mut Dma, regs: *mut u32, mac: &[u8; 6], gw_mac: &[u8; 6]) {
+    let ready = match s.conn.state {
+        bt::State::Established => true,
+        bt::State::CloseWait => s.conn.tx_inflight() == 0,
+        _ => false,
+    };
+    if !ready {
+        return;
+    }
+    let ev = s.conn.close();
+    if !matches!(ev.action, bt::Action::None) {
+        s.act(d, regs, mac, gw_mac, ev.action, &[]);
+        s.post_account();
+    }
+}
+
 // ==================== session-0 RT 流水线（四刀 P6/P8/P9）====================
 //
 // 「入环即注册挂起 op，应答延迟至完成」：libc Client 臂 K 窗（
@@ -1097,9 +1231,13 @@ struct SessOp {
     timed_out: bool,
 }
 
-/// 完成记录（serve 应答面——echo 数据内联，槽位复用不悬空）。
+/// 完成记录（serve 应答面——echo 数据内联，槽位复用不悬空）。`src` 是请
+/// 求的来料端点：应答恒发来料端点，完成是异步的（入环与应答之间隔着
+/// 若干泵步），来料端点只有入环时知道——故在入完成队列时戳上（裁决单
+/// 1a-9）；`src` 在完成时已不是活端点的完成项由 drain 弃置。
 #[derive(Clone, Copy)]
 pub(crate) struct RtDone {
+    pub(crate) src: EpId,
     pub(crate) seq: Option<u8>,
     pub(crate) st: u8,
     pub(crate) echo: [u8; ndp::TCP_DATA_MAX],
@@ -1109,6 +1247,10 @@ pub(crate) struct RtDone {
 /// session-0 挂起 op 队列 + 完成队列（定槽环 ×2——零分配家法）。单例
 /// 静态（vnet 单线程：自验与 serve 串行；session-0 独占——表会话无此面）。
 pub(crate) struct RtPipe {
+    /// 挂起 op 的属主端点：session-0 的属主，OPEN 成功时随 [`RtPipe::reset`]
+    /// 置，接管与回收时随之变。它是完成项 `src` 的唯一来源——入环的 RT
+    /// 请求在分派臂已过属主校验，故 `owner` 即来料端点。
+    owner: EpId,
     ops: [Option<SessOp>; ndp::RT_PIPE_K],
     ops_head: usize,
     ops_tail: usize,
@@ -1126,6 +1268,7 @@ pub(crate) struct RtPipe {
 }
 
 static mut RTPIPE: RtPipe = RtPipe {
+    owner: EP_NONE,
     ops: [None; ndp::RT_PIPE_K],
     ops_head: 0,
     ops_tail: 0,
@@ -1144,7 +1287,11 @@ pub(crate) fn rtpipe() -> &'static mut RtPipe {
 }
 
 impl RtPipe {
-    pub(crate) fn reset(&mut self) {
+    /// 清场并改记属主：session-0 的新纪元起点（OPEN 成功、或可接管会话
+    /// 被腾位后建新会话）。`owner` 取本次 OPEN 的来料端点——此后入环的
+    /// RT 请求须过 `owner_allows(src, owner)`，完成项的 `src` 戳它。
+    pub(crate) fn reset(&mut self, owner: EpId) {
+        self.owner = owner;
         self.ops = [None; ndp::RT_PIPE_K];
         self.ops_head = 0;
         self.ops_tail = 0;
@@ -1193,15 +1340,17 @@ impl RtPipe {
     fn push_done(&mut self, seq: Option<u8>, st: u8, echo: &[u8]) {
         let t = self.done_tail;
         if self.done_len == ndp::RT_PIPE_K {
-            // 完成队列满：serve 每循环头 drain 后才可能 enqueue——结构性
-            // 不可达，防御 loud。
+            // 完成队列满：不变量「每 op 终身至多一条终局应答」破——两次
+            // drain 之间曾在挂起环里的 op 不超过 K 个（收口环内不入环、
+            // serve 两次 drain 之间至多一次分派入环），[`RtPipe::poll`] 的
+            // 死臂又跳过已答 TIMEOUT 的记录，done_len 至多 K。防御 loud。
             println!("vnet: rt done 队列满（防御面不应到达）");
             trap();
         }
         let mut e = [0u8; ndp::TCP_DATA_MAX];
         let n = echo.len().min(e.len());
         e[..n].copy_from_slice(&echo[..n]);
-        self.done[t] = Some(RtDone { seq, st, echo: e, len: n });
+        self.done[t] = Some(RtDone { src: self.owner, seq, st, echo: e, len: n });
         self.done_tail = (t + 1) % ndp::RT_PIPE_K;
         self.done_len += 1;
     }
@@ -1345,25 +1494,22 @@ impl RtPipe {
 
     /// 完成收割（回显流严格有序 ⇒ 只有队头 op 可完成）：echo 齐 + snd_una
     /// 覆盖末段 → OK；帽到 → TIMEOUT 应答但记录保留（流位对齐）；已超时
-    /// op 的迟到 echo 收齐 → 静默弃置；会话死（RST/重传到帽）→ 全挂起 op
-    /// 即刻 BAD 收口。
+    /// op 的迟到 echo 收齐 → 静默弃置。会话死（Closed：RST／重传到帽；
+    /// CloseWait：对端已 FIN，该态不可收发，判据同 [`Sess::reclaimable`]）
+    /// → 余下尚未答过的挂起 op 即刻 BAD 收口；已答过 TIMEOUT 的记录
+    /// 只弹不答（每个 op 终身至多一条终局应答——收口环内 TIMEOUT 与
+    /// BAD 可叠加，由死臂跳过已答记录保证完成队列不被撑爆）。
+    ///
+    /// 次序是「先收割、后判死」：对端回显完就关连接时，回显与 FIN 会在同一
+    /// 突发里到齐——回显已在流里的 op 是真完成，必须答 OK；先判死会把它们
+    /// 一律打成 BAD（CloseWait 入可接管集后新开的回归面）。死臂不读钟。
     pub(crate) fn poll(&mut self, sess: &Sess) {
-        if sess.conn.state == bt::State::Closed {
-            while self.ops_len > 0 {
-                let op = self.ops[self.ops_head].unwrap();
-                self.push_done(op.seq, ndp::ST_BAD, &[]);
-                self.ops[self.ops_head] = None;
-                self.ops_head = (self.ops_head + 1) % ndp::RT_PIPE_K;
-                self.ops_len -= 1;
-            }
-            return;
-        }
-        let t = now();
+        // 第一遍：只收已经齐备的完成项，不读钟、不判超时。
         loop {
             if self.olen() == 0 {
                 return;
             }
-            let mut op = self.ops[self.ops_head].unwrap();
+            let op = self.ops[self.ops_head].unwrap();
             if op.timed_out {
                 if op.echo_got >= op.len {
                     // 迟到 echo 收齐——流位对齐后弃置，下一 op 干净。
@@ -1372,7 +1518,7 @@ impl RtPipe {
                     self.ops_len -= 1;
                     continue;
                 }
-                return; // 等迟到回显（帽内）
+                break; // 等迟到回显（帽内）
             }
             let covered = sess.conn.snd_una.wrapping_sub(op.end) < 0x8000_0000;
             if op.echo_got >= op.len && covered {
@@ -1385,14 +1531,32 @@ impl RtPipe {
                 self.ops_len -= 1;
                 continue;
             }
-            if t >= op.deadline {
-                op.timed_out = true;
-                self.ops[self.ops_head] = Some(op);
-                self.push_done(op.seq, ndp::ST_TIMEOUT, &[]);
-                continue;
-            }
-            return; // 队头未完成——后面必然也未完成（流序不变式）
+            break; // 队头未完成——后面必然也未完成（流序不变式）
         }
+        if sess.reclaimable() {
+            while self.ops_len > 0 {
+                let op = self.ops[self.ops_head].unwrap();
+                // 已答过 TIMEOUT 的记录只弹不答：每个 op 终身至多一条终局
+                // 应答（OK、TIMEOUT、BAD 三取一）——CLOSE 收口环内不 drain，
+                // 叠答会把完成队列撑到 K 条以上。
+                if !op.timed_out {
+                    self.push_done(op.seq, ndp::ST_BAD, &[]);
+                }
+                self.ops[self.ops_head] = None;
+                self.ops_head = (self.ops_head + 1) % ndp::RT_PIPE_K;
+                self.ops_len -= 1;
+            }
+            return;
+        }
+        // 队头未完成且会话仍活：只对队头判帽（已报过 TIMEOUT 的队头只等
+        // 迟到回显，不再读钟）。
+        let mut op = self.ops[self.ops_head].unwrap();
+        if op.timed_out || now() < op.deadline {
+            return;
+        }
+        op.timed_out = true;
+        self.ops[self.ops_head] = Some(op);
+        self.push_done(op.seq, ndp::ST_TIMEOUT, &[]);
     }
 }
 
@@ -1411,7 +1575,8 @@ fn rtpipe_done_snapshot() -> bool {
 /// serve 泵步（四刀 P8/P9）：session-0 挂起 op 在席时的驱动面——突发
 /// 收帧（帧已在环即连步不睡）、纯 ACK 暂存突发尾一次 flush（每突发一
 /// 发送量子）、RtPipe 完成收割。sess None 时退化为表泵（hostfwd 面，
-/// 零漂移）。
+/// 零漂移）。返回本步是否消费到帧（按 `recv_frame` 返 Some 计——CLOSE
+/// 收口环据此决定睡不睡；serve 的 EAGAIN 泵路不读返回值）。
 pub(crate) fn pump_serve(
     d: &mut Dma,
     regs: *mut u32,
@@ -1420,10 +1585,14 @@ pub(crate) fn pump_serve(
     table: &mut TcpMux,
     sess: &mut Option<Sess>,
     scratch: &mut [u8],
-) {
+) -> bool {
+    // 「消费到帧」判据：recv_frame 每返一次 Some 恰把 rx_harvested 推进
+    // 一次（收割对账的自由运行计数），步前后取值比较即得——不必改
+    // step_q 的返回形（帧与定时到点在它的返回值里同为 Ok(0)，分不开）。
+    let harvested0 = d.rx_harvested;
     let Some(s) = sess else {
         pump_once(d, regs, mac, gw_mac, table, 0);
-        return;
+        return d.rx_harvested != harvested0;
     };
     let rtp = rtpipe();
     s.hold_ack = true;
@@ -1452,6 +1621,7 @@ pub(crate) fn pump_serve(
     s.ack_flush(d, regs, mac, gw_mac);
     rtp.poll(s);
     s.hold_ack = false;
+    d.rx_harvested != harvested0
 }
 
 impl TcpMux {
@@ -1464,13 +1634,37 @@ impl TcpMux {
         }
     }
 
-    /// 清场（selftest / serve() 起点确定性）。
+    /// 清场（selftest / serve() 起点确定性）：槽与属主一并归零。
     pub(crate) fn reset(&mut self) {
         self.slots = [Slot::Free; SLOTS];
+        self.owners = [EP_NONE; SLOTS];
     }
 
-    /// LISTEN：占一 Free 槽记口；同口重听 Dup、无空槽 Full。
-    pub(crate) fn listen(&mut self, port: u16) -> Result<u32, ListenErr> {
+    /// 槽 `sid` 的属主端点：Listen 槽与各会话槽返其属主；Free 槽与越界
+    /// sid 返 `None`——调用方按无属主处置（`vnet::owner_allows` 对
+    /// [`EP_NONE`] 恒假，即拒收：空槽上的引用没有任何来料方能通过）。
+    pub(crate) fn owner_of(&self, sid: u32) -> Option<EpId> {
+        let i = Self::idx_of(sid)?;
+        match self.slots[i] {
+            Slot::Free => None,
+            _ => Some(self.owners[i]),
+        }
+    }
+
+    /// 改记在册槽的属主（ACCEPT 以监听槽当时的属主显式覆写数据槽——裁决
+    /// 单 1a-4）。Free 槽与越界 sid 不动：属主只随槽的生命周期走，写空槽
+    /// 会让下一次 `listen` 之前的槽带上陈属主。
+    pub(crate) fn set_owner(&mut self, sid: u32, owner: EpId) {
+        if let Some(i) = Self::idx_of(sid) {
+            if !matches!(self.slots[i], Slot::Free) {
+                self.owners[i] = owner;
+            }
+        }
+    }
+
+    /// LISTEN：占一 Free 槽记口并把属主记为 `owner`（来料端点——新监听
+    /// 槽的属主取来料端点）；同口重听 Dup、无空槽 Full。
+    pub(crate) fn listen(&mut self, port: u16, owner: EpId) -> Result<u32, ListenErr> {
         let mut free: Option<usize> = None;
         for i in 0..SLOTS {
             match self.slots[i] {
@@ -1481,13 +1675,16 @@ impl TcpMux {
         }
         let i = free.ok_or(ListenErr::Full)?;
         self.slots[i] = Slot::Listen { port };
+        self.owners[i] = owner;
         Ok(i as u32 + 1)
     }
 
-    /// lsid → 监听口（非 Listen 槽 None）。
-    fn listen_port_of(&self, lsid: u32) -> Option<u16> {
-        match self.slots.get(Self::idx_of(lsid)?)? {
-            Slot::Listen { port } => Some(*port),
+    /// lsid → (监听槽下标, 监听口)（非 Listen 槽 None）。下标给 ACCEPT 取
+    /// 监听槽属主用。
+    fn listen_slot_of(&self, lsid: u32) -> Option<(usize, u16)> {
+        let i = Self::idx_of(lsid)?;
+        match self.slots[i] {
+            Slot::Listen { port } => Some((i, port)),
             _ => None,
         }
     }
@@ -1504,11 +1701,13 @@ impl TcpMux {
     }
 
     /// ACCEPT：先回收该口 Closed 弃置（Pending/Ready 死会话——无人认领，
-    /// 留位只挤占容量）→ Free，再取首条活 Ready → Data（**槽位不变 → sid
-    /// 不变**——accept 只改种类）。无活就绪 Again；lsid 非 Listen 槽
-    /// NoSession。
+    /// 留位只挤占容量）→ Free（属主随之清），再取首条活 Ready → Data
+    /// （**槽位不变 → sid 不变**——accept 只改种类；属主以监听槽**当时**
+    /// 的属主显式覆写：被动打开时新槽已继承过一次，但监听槽若其间被
+    /// CLOSE 再由另一端点重听，两值分叉，以认领时的监听槽为准）。无活就
+    /// 绪 Again；lsid 非 Listen 槽 NoSession。
     pub(crate) fn accept(&mut self, lsid: u32) -> Result<u32, AcceptErr> {
-        let port = self.listen_port_of(lsid).ok_or(AcceptErr::NoSession)?;
+        let (li, port) = self.listen_slot_of(lsid).ok_or(AcceptErr::NoSession)?;
         for i in 0..SLOTS {
             let dead = match &self.slots[i] {
                 Slot::Pending(s) | Slot::Ready(s) => {
@@ -1518,6 +1717,7 @@ impl TcpMux {
             };
             if dead {
                 self.slots[i] = Slot::Free;
+                self.owners[i] = EP_NONE;
             }
         }
         for i in 0..SLOTS {
@@ -1531,6 +1731,8 @@ impl TcpMux {
                     _ => unreachable!("探测已保证 Ready"),
                 };
                 self.slots[i] = Slot::Data(s);
+                let lowner = self.owners[li];
+                self.set_owner(i as u32 + 1, lowner);
                 return Ok(i as u32 + 1);
             }
         }
@@ -1816,6 +2018,7 @@ impl TcpMux {
         let is_listen = matches!(self.slots[i], Slot::Listen { .. });
         if is_listen {
             self.slots[i] = Slot::Free;
+            self.owners[i] = EP_NONE;
             return Some(true);
         }
         if matches!(self.slots[i], Slot::Free) {
@@ -1849,12 +2052,90 @@ impl TcpMux {
             deadline,
         );
         self.slots[i] = Slot::Free; // 无论成败释槽
+        self.owners[i] = EP_NONE;
         Some(ok)
+    }
+
+    /// 属主 `owner` 名下的在册槽数（纯读）：回收路径据此决定要不要走槽收口。
+    pub(crate) fn owner_slot_count(&self, owner: EpId) -> usize {
+        (0..SLOTS)
+            .filter(|&i| self.owners[i] == owner && !matches!(self.slots[i], Slot::Free))
+            .count()
+    }
+
+    /// 属主离场的槽收口·第一步：撤掉属主为 `owner` 的槽里无需在线上收口的
+    /// ——Listen 槽，以及无从挥手的会话槽（握手未成的 Pending / Ready、已
+    /// Closed 的）。先撤监听口：此后入站 SYN 配不到监听槽，不会再有新槽被
+    /// 记到这个属主名下（入站被动打开继承监听槽的属主）。返回撤掉的槽数。
+    pub(crate) fn drop_owner_inert(&mut self, owner: EpId) -> usize {
+        let mut n = 0;
+        for i in 0..SLOTS {
+            if self.owners[i] != owner || matches!(self.slots[i], Slot::Free) {
+                continue;
+            }
+            let closable = matches!(&self.slots[i],
+                Slot::Pending(s) | Slot::Ready(s) | Slot::Data(s) if s.wire_closable());
+            if !closable {
+                self.slots[i] = Slot::Free;
+                self.owners[i] = EP_NONE;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// 属主离场的槽收口·第二步（非阻塞，驱动环每泵一步调一次）：给属主为
+    /// `owner` 的会话槽补 FIN（规则见 [`fin_step`]）。返回这些槽是否都已
+    /// 达成线上收口（[`Sess::wire_settled`]）；属主名下没有槽时为真。静默
+    /// 撤表会让对端留一条对端自己关不掉的半开连接。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fin_owner_slots(
+        &mut self,
+        d: &mut Dma,
+        regs: *mut u32,
+        mac: &[u8; 6],
+        gw_mac: &[u8; 6],
+        owner: EpId,
+    ) -> bool {
+        let mut settled = true;
+        for i in 0..SLOTS {
+            if self.owners[i] != owner {
+                continue;
+            }
+            if let Slot::Pending(s) | Slot::Ready(s) | Slot::Data(s) = &mut self.slots[i] {
+                if !s.wire_settled() {
+                    settled = false;
+                    fin_step(s, d, regs, mac, gw_mac);
+                }
+            }
+        }
+        settled
+    }
+
+    /// 属主离场的槽收口·第三步：撤掉属主为 `owner` 的全部槽，返回（撤掉
+    /// 的槽数，其中未达成线上收口的数）。未达成的是帽到截断的槽——FIN 已
+    /// 发出，等不到对端确认。
+    pub(crate) fn drop_owner_rest(&mut self, owner: EpId) -> (usize, usize) {
+        let (mut n, mut open) = (0, 0);
+        for i in 0..SLOTS {
+            if self.owners[i] != owner || matches!(self.slots[i], Slot::Free) {
+                continue;
+            }
+            n += 1;
+            if matches!(&self.slots[i],
+                Slot::Pending(s) | Slot::Ready(s) | Slot::Data(s) if !s.wire_settled())
+            {
+                open += 1;
+            }
+            self.slots[i] = Slot::Free;
+            self.owners[i] = EP_NONE;
+        }
+        (n, open)
     }
 
     /// 表上主动打开（自验客户端面 / serve 不用——client 走 legacy session-0
     /// 或 A2-3 事件循环）：Conn::open + SYN（act 含 RTO 挂臂）→ Data 槽；
-    /// 无空槽 None。
+    /// 无空槽 None。属主记共享端（自验方即 legacy 属主）。
     fn open_active(
         &mut self,
         d: &mut Dma,
@@ -1871,6 +2152,7 @@ impl TcpMux {
         s.act(d, regs, mac, gw_mac, out.action, &[]); // SYN + RTO 挂臂
         s.post_account();
         self.slots[i] = Slot::Data(s);
+        self.owners[i] = EP_SHARED;
         Some(i as u32 + 1)
     }
 
@@ -1913,15 +2195,15 @@ pub(crate) fn listen_selftest(d: &mut Dma, regs: *mut u32, mac: &[u8; 6], gw_mac
     table.reset();
     let cap = now() + LSN_CAP_NS;
 
-    // ⓪ LISTEN + 同口重听 Dup 拒。
-    let lsid = match table.listen(LSN_PORT) {
+    // ⓪ LISTEN + 同口重听 Dup 拒（自验方即 legacy 属主：共享端）。
+    let lsid = match table.listen(LSN_PORT, EP_SHARED) {
         Ok(sid) => sid,
         Err(e) => {
             println!("vnet: lsn ⓪ listen 失败 {:?}", e);
             trap();
         }
     };
-    if !matches!(table.listen(LSN_PORT), Err(ListenErr::Dup)) {
+    if !matches!(table.listen(LSN_PORT, EP_SHARED), Err(ListenErr::Dup)) {
         println!("vnet: lsn ⓪ 同口重听未拒");
         trap();
     }
@@ -2124,6 +2406,22 @@ fn selftest_once(
             println!(
                 "vnet: tcp 自验超时（roundtrip）state={:?}（第 {} 次）",
                 sess.conn.state, attempt
+            );
+            // 线上收口再重试：这条会话在 echod 眼里是活的——宿主侧的 echod
+            // 是串行服务（一回连接一 accept、收到对端 FIN 才 accept 下一条），
+            // 静默丢弃会让它停在这条连接的 recv 上，重试的握手线上成功、回
+            // 显永不来（F122 的三次重试结构上不可能成功）。有界握手（帽取
+            // 离场收口帽）：FIN 发出、推进到本端 FIN 被对端确认，帽到即弃置。
+            // 自验载荷 64B，回显单段恒在 250B 收窗内。
+            let mut rcv = [0u8; ndp::TCP_DATA_MAX];
+            sess.shutdown_tw(
+                d,
+                regs,
+                mac,
+                gw_mac,
+                table,
+                now() + crate::RELEASE_CLOSE_CAP_NS,
+                rcv.as_mut_slice(),
             );
             return Err(Transient);
         }

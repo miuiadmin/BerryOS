@@ -69,7 +69,7 @@ pub struct ProcGateInput {
     pub caller_tokens: u32,
     /// 目标进程状态（Exited 门）。
     pub state: ProcStateP,
-    /// pager 供给在飞数（D6：冻 pager = 缺页者永久阻塞）。
+    /// pager 供给在飞数（D6：冻 pager = 缺页者卡到看门狗到时被杀）。
     pub pager_load: u32,
     /// 目标进程当前嵌套深度（互斥门 + depth 帽门）。
     pub freeze_depth: u32,
@@ -105,7 +105,7 @@ pub fn proc_admission(g: &ProcGateInput) -> Admission {
         return Admission::BadState;
     }
     if g.pager_load > 0 {
-        return Admission::Busy; // D6：冻 pager = 缺页者永久阻塞
+        return Admission::Busy; // D6：冻 pager = 缺页者卡到看门狗到时被杀
     }
     // 单一位图不能同时表达进程冻与线程冻的交叉 close；两种粒度互斥。
     if g.freeze_depth == 0 && g.thread_freezes > 0 {
@@ -256,8 +256,10 @@ pub const fn drop_effect(d: &DropInput) -> DropEffect {
 
 /// depth++ 装配段投影（admission Ok 后的记账步）：入参 depth 上限保护
 /// 由 admission 帽门保证（< FREEZE_DEPTH_CAP 才 Ok），装配恒 +1。
+/// 饱和加：越过 admission 直接调到 u32 顶值时不回绕成 0（回绕 = 冻着的目标
+/// 账面变成「没冻」，Drop 永不解冻；同 [`drop_effect`] 的「防御 0 不下溢」）。
 pub const fn depth_push(depth: u32) -> u32 {
-    depth + 1
+    depth.saturating_add(1)
 }
 
 /// freeze_by_pinned 返回 0 的回滚判定（进程臂 :2050-2058——扫描命中 0
@@ -485,5 +487,150 @@ mod tests {
         // ABI 冻结值钉死：帽值变化 = 行为变化（S5.12 / S3 嵌套语义）。
         assert_eq!(SUSPEND_TOKEN_CAP, 64);
         assert_eq!(FREEZE_DEPTH_CAP, 8);
+    }
+
+    // ---- 真值表穷举、Drop 全扫、depth++ 的溢出面 ----
+
+    /// 进程六门真值表穷举（540 形，取值带到 u32 顶值）：期望值按文档判序逐门判、
+    /// 首个红门定类。每条门的等号侧（63/64、深度 7/8）与互斥门的「首个 token」语义
+    /// 都在表里。
+    #[test]
+    fn proc_admission_truth_table_exhaustive() {
+        let mut forms = 0u32;
+        for caller_tokens in [63u32, 64, u32::MAX] {
+            for state in [ProcStateP::Running, ProcStateP::Exited] {
+                for pager_load in [0u32, 1, u32::MAX] {
+                    for freeze_depth in [0u32, 1, 7, 8, u32::MAX] {
+                        for thread_freezes in [0u32, 1, u32::MAX] {
+                            for precheck in [true, false] {
+                                let g = ProcGateInput {
+                                    caller_tokens,
+                                    state,
+                                    pager_load,
+                                    freeze_depth,
+                                    thread_freezes,
+                                    precheck,
+                                };
+                                let expect = if caller_tokens >= SUSPEND_TOKEN_CAP {
+                                    Admission::Busy
+                                } else if state == ProcStateP::Exited {
+                                    Admission::BadState
+                                } else if pager_load > 0 {
+                                    Admission::Busy
+                                } else if freeze_depth == 0 && thread_freezes > 0 {
+                                    Admission::Busy
+                                } else if freeze_depth >= FREEZE_DEPTH_CAP {
+                                    Admission::Busy
+                                } else if !precheck {
+                                    Admission::Busy
+                                } else {
+                                    Admission::Ok
+                                };
+                                assert_eq!(proc_admission(&g), expect, "{g:?}");
+                                forms += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(forms, 3 * 2 * 3 * 5 * 3 * 2);
+    }
+
+    /// 单线程七门真值表穷举（2304 形）：token 帽 → 未启动/已退 → owner 门 → pager →
+    /// FREEZE_READY → 互斥 → 深度帽 → precheck，首个红门定类。
+    #[test]
+    fn thread_admission_truth_table_exhaustive() {
+        let mut forms = 0u32;
+        for caller_tokens in [63u32, 64, u32::MAX] {
+            for started in [true, false] {
+                for exited in [true, false] {
+                    for owner_state in [ProcStateP::Running, ProcStateP::Exited] {
+                        for owner_started in [true, false] {
+                            for pager_load in [0u32, 1] {
+                                for freeze_ready in [true, false] {
+                                    for freeze_depth in [0u32, 1, 8] {
+                                        for owner_freeze_depth in [0u32, 1] {
+                                            for precheck in [true, false] {
+                                                let g = ThreadGateInput {
+                                                    caller_tokens,
+                                                    started,
+                                                    exited,
+                                                    owner: ThreadOwnerGate {
+                                                        owner_state,
+                                                        owner_started,
+                                                        pager_load,
+                                                        owner_freeze_depth,
+                                                    },
+                                                    freeze_ready,
+                                                    freeze_depth,
+                                                    precheck,
+                                                };
+                                                let expect = if caller_tokens >= SUSPEND_TOKEN_CAP {
+                                                    Admission::Busy
+                                                } else if !started || exited {
+                                                    Admission::BadState
+                                                } else if owner_state == ProcStateP::Exited || !owner_started {
+                                                    Admission::BadState
+                                                } else if pager_load > 0 {
+                                                    Admission::Busy
+                                                } else if !freeze_ready {
+                                                    Admission::Busy
+                                                } else if freeze_depth == 0 && owner_freeze_depth > 0 {
+                                                    Admission::Busy
+                                                } else if freeze_depth >= FREEZE_DEPTH_CAP {
+                                                    Admission::Busy
+                                                } else if !precheck {
+                                                    Admission::Busy
+                                                } else {
+                                                    Admission::Ok
+                                                };
+                                                assert_eq!(thread_admission(&g), expect, "{g:?}");
+                                                forms += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(forms, 3 * 2 * 2 * 2 * 2 * 2 * 2 * 3 * 2 * 2);
+    }
+
+    /// Drop 判定全扫（两种目标 × 深度 1..=2000 与顶值）：非零减一、恰在 1 上触发全解冻、
+    /// 0 不下溢。
+    #[test]
+    fn drop_effect_sweep_matches_subtract_model() {
+        for kind in [TargetKind::Process, TargetKind::Thread] {
+            assert_eq!(
+                drop_effect(&DropInput { kind, freeze_depth: 0 }),
+                DropEffect { depth_after: 0, fully_thawed: false },
+                "深度 0 不下溢"
+            );
+            for depth in 1..=2000u32 {
+                assert_eq!(
+                    drop_effect(&DropInput { kind, freeze_depth: depth }),
+                    DropEffect { depth_after: depth - 1, fully_thawed: depth == 1 },
+                    "深度 {depth}"
+                );
+            }
+            assert_eq!(
+                drop_effect(&DropInput { kind, freeze_depth: u32::MAX }),
+                DropEffect { depth_after: u32::MAX - 1, fully_thawed: false }
+            );
+        }
+    }
+
+    /// depth++ 装配段：帽内恒 +1；u32 顶值不许回绕——回绕成 0 = 冻着的目标账面变成
+    /// 「没冻」，Drop 再也不会触发解冻。
+    #[test]
+    fn depth_push_never_wraps_to_zero() {
+        for depth in 0..FREEZE_DEPTH_CAP {
+            assert_eq!(depth_push(depth), depth + 1);
+        }
+        assert_eq!(depth_push(u32::MAX), u32::MAX, "顶值饱和，不回绕");
     }
 }

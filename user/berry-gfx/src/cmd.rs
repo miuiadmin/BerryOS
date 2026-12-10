@@ -5,7 +5,7 @@
 //! v1 操作集边界（规划钦定最小面，防过度设计）：fill_rect / line /
 //! blit（纹理内区域拷贝）/ glyph-run / draw_image（段②：单色位图图像/
 //! 图标——与字形同一位法、任意几何；ARGB 彩色面——BYI1 解码产物的
-//! 绘制消费口，A 位 1-bit 透明键）/ present——fbcon 六原语超集 +
+//! 绘制消费口，预乘 SrcOver 合成）/ present——fbcon 六原语超集 +
 //! 文本/图像位；AA/宽色域/compute/3D 可后补。
 //!
 //! 坐标域：全 i32。[`Rect`] 负宽/负高 = 非法（push 期 loud 拒
@@ -14,6 +14,14 @@
 //!
 //! 内存纪律：命令表定容（[`MAX_CMDS`]），满表 push → `CmdError::Full`
 //! loud（零 alloc 的执法点，绝不静默丢命令）。
+//!
+//! 混合与抗锯齿面（add-only）：[`Cmd::FillRectA`]、[`Cmd::FillRectRoundedA`]、
+//! [`Cmd::FillMask`]、[`Cmd::FillMasks`] 与 [`ImageSrc::PremulArgb`]、
+//! [`ImageSrc::PremulScaledArgb`]
+//! 是带透明度的新变体——既有命令与既有 [`ImageSrc`] 变体的像素语义逐字节
+//! 不变（1 位透明键的 `Argb` 族保持原语义，预乘混合走新变体）。
+//! 整层不透明度 [`Cmd::SetAlpha`]（add-only 的回放态）：录了它之后的落笔命令
+//! 按它给的透明度合成；不录它，全部命令与此前逐字节相同。
 
 /// 单显示列表命令容量（定容数组的静态上界；`Caps::max_cmds` 同源引用）。
 pub const MAX_CMDS: usize = 256;
@@ -118,6 +126,146 @@ impl core::fmt::Debug for GlyphRun<'_> {
     }
 }
 
+/// 8 位覆盖率蒙版（A8）：行主序、每像素一字节，0 = 不着墨、255 = 全覆盖。
+/// 文字形、符号图标与任意抗锯齿形状共用的形状载体——着色与混合由
+/// [`Cmd::FillMask`] 的参数决定（一条落笔口，三处消费）。
+///
+/// 恰长铁律：`rows.len()` 必须等于 `w·h`（短切片缺像素、长切片尾随静默
+/// 丢，两者都禁）——`Queue::submit` 期 `MaskPixelMismatch` 硬门。零宽或
+/// 零高 = 合法空蒙版（`rows` 须为空切片——绘制 no-op）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mask<'a> {
+    /// 蒙版像素宽。
+    pub w: u32,
+    /// 蒙版像素高。
+    pub h: u32,
+    /// 覆盖率行主序（`w·h` 字节）。
+    pub rows: &'a [u8],
+}
+
+/// [`Cmd::FillMasks`] 的一条记录：一张 `w·h` 的八位覆盖率蒙版在 `bytes` 里
+/// 从 `off` 起共 `w·h` 字节（行主序、步长 `w`），画到 `(x, y)`。记录不带引用
+/// ——一批记录同出一处字节缓冲，缓冲由命令引用一次。零宽或零高 = 空记录
+/// （回放 no-op，`off` 不读）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaskRef {
+    /// 蒙版左上角的横坐标。
+    pub x: i32,
+    /// 蒙版左上角的纵坐标。
+    pub y: i32,
+    /// 蒙版像素宽。
+    pub w: u16,
+    /// 蒙版像素高。
+    pub h: u16,
+    /// 蒙版字节在 `bytes` 里的起点。
+    pub off: u32,
+}
+
+impl MaskRef {
+    /// 蒙版字节数（`w·h`）。
+    pub fn len(&self) -> usize {
+        usize::from(self.w) * usize::from(self.h)
+    }
+
+    /// 空记录（零宽或零高——回放 no-op）。
+    pub fn is_empty(&self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+}
+
+/// 蒙版着色的混合方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskBlend {
+    /// 文字形蒙版：线性光混合（[`crate::blend::text`]）——黑底白字与
+    /// 白底黑字的笔画观感对称。
+    Text,
+    /// 形状边缘蒙版：sRGB 域直混（[`crate::blend::solid`]）。
+    Shape,
+}
+
+/// 图像采样缩放模式（源矩形映射到目标框的方式，纯整数零浮点）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleMode {
+    /// 铺满目标框，允许改变纵横比。
+    Stretch,
+    /// 保持纵横比完整装进目标框，留边居中（信箱/柱箱）。
+    Contain,
+    /// 保持纵横比填满目标框，裁剪源图超出的一边并居中（壁纸/封面）。
+    Cover,
+}
+
+/// 按缩放模式把 `sw×sh` 源图适配进 `dw×dh` 目标框，返回 `((sx, sy, cw, ch), (dx_off, dy_off, out_w, out_h))`：
+/// 前半是源子矩形（恒落在 `[0, sw)×[0, sh)` 内且非零），后半是目标框内的落点偏移与目标宽高（非零）。
+/// 任一维度为零返 `None`。
+pub const fn fit_image_rects(
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+    mode: ScaleMode,
+) -> Option<((u32, u32, u32, u32), (i32, i32, u32, u32))> {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return None;
+    }
+    match mode {
+        ScaleMode::Stretch => Some(((0, 0, sw, sh), (0, 0, dw, dh))),
+        ScaleMode::Contain => {
+            let lhs = (sw as u64) * (dh as u64);
+            let rhs = (sh as u64) * (dw as u64);
+            if lhs >= rhs {
+                let mut out_h = ((dw as u64) * (sh as u64) + (sw as u64) / 2) / (sw as u64);
+                if out_h < 1 {
+                    out_h = 1;
+                }
+                if out_h > dh as u64 {
+                    out_h = dh as u64;
+                }
+                let out_h = out_h as u32;
+                let dy = ((dh - out_h) / 2) as i32;
+                Some(((0, 0, sw, sh), (0, dy, dw, out_h)))
+            } else {
+                let mut out_w = ((dh as u64) * (sw as u64) + (sh as u64) / 2) / (sh as u64);
+                if out_w < 1 {
+                    out_w = 1;
+                }
+                if out_w > dw as u64 {
+                    out_w = dw as u64;
+                }
+                let out_w = out_w as u32;
+                let dx = ((dw - out_w) / 2) as i32;
+                Some(((0, 0, sw, sh), (dx, 0, out_w, dh)))
+            }
+        }
+        ScaleMode::Cover => {
+            let lhs = (sw as u64) * (dh as u64);
+            let rhs = (sh as u64) * (dw as u64);
+            if lhs >= rhs {
+                let mut cw = ((sh as u64) * (dw as u64) + (dh as u64) / 2) / (dh as u64);
+                if cw < 1 {
+                    cw = 1;
+                }
+                if cw > sw as u64 {
+                    cw = sw as u64;
+                }
+                let cw = cw as u32;
+                let sx = (sw - cw) / 2;
+                Some(((sx, 0, cw, sh), (0, 0, dw, dh)))
+            } else {
+                let mut ch = ((sw as u64) * (dh as u64) + (dw as u64) / 2) / (dw as u64);
+                if ch < 1 {
+                    ch = 1;
+                }
+                if ch > sh as u64 {
+                    ch = sh as u64;
+                }
+                let ch = ch as u32;
+                let sy = (sh - ch) / 2;
+                Some(((0, sy, sw, ch), (0, 0, dw, dh)))
+            }
+        }
+    }
+}
+
 /// 图像位来源（段② `DrawImage` 的载荷）：直接位图 或 图标图集槽位。
 ///
 /// 位法与字形同一条（[`crate::font::GlyphBits`]：行主序、每行
@@ -145,9 +293,10 @@ pub enum ImageSrc<'a> {
     /// ——`ImagePixelMismatch`）。
     ///
     /// **A 位 = 1-bit 透明键**：`A==0` 跳过不写（透明）、`A!=0` 一律
-    /// 不透明覆盖 RGB——这不是 blend（半透明混合留位；与 mono 面
-    /// `bg=None` 透明底同族先例）。[`Cmd::DrawImage`] 的 `fg/bg` 参数
-    /// 对本变体不适用（像素自带色，绘制忽略）。
+    /// 不透明覆盖 RGB——这不是 blend（与 mono 面 `bg=None` 透明底同族
+    /// 先例）；带过渡色的像素走预乘一族（[`ImageSrc::PremulArgb`]）。
+    /// [`Cmd::DrawImage`] 的 `fg/bg` 参数对本变体不适用（像素自带色，
+    /// 绘制忽略）。
     Argb {
         w: u32,
         h: u32,
@@ -171,6 +320,68 @@ pub enum ImageSrc<'a> {
         dh: u32,
         px: &'a [u32],
     },
+    /// 预乘 ARGB 彩色位图（1:1 合成）：`px` = `0xAARRGGBB` row-major
+    /// 借用切片，RGB 已乘过 alpha（每通道不超过 A）。绘制 = Porter-Duff
+    /// SrcOver 合到目标（[`crate::blend::premul`]）——半透明边缘与阴影
+    /// 原样合成，不再二值化。源恰长门同 [`ImageSrc::Argb`]；违例的
+    /// 非预乘像素（通道大于 A）结果饱和夹取、不回绕。
+    /// [`Cmd::DrawImage`] 的 `fg/bg` 对本变体不适用。
+    PremulArgb {
+        w: u32,
+        h: u32,
+        px: &'a [u32],
+    },
+    /// 预乘 ARGB 缩放面：源 `sw×sh` 按请求几何 `dw×dh` 合成。放大轴走
+    /// 三角权重（线性插值），缩小轴走面积权重（盒式低通——缩小不走样）；
+    /// 权重在预乘域里取，透明底不向边缘渗色。源恰长门同
+    /// [`ImageSrc::ScaledArgb`]；`dw/h` 零值在 submit 期拒绝。
+    PremulScaledArgb {
+        sw: u32,
+        sh: u32,
+        dw: u32,
+        dh: u32,
+        px: &'a [u32],
+    },
+    /// ARGB 子矩形缩放面：从 `sw×sh` 源图取 `(sx, sy, cw, ch)` 缩放落到目标 `dw×dh`
+    /// （放大轴线性、缩小轴面积盒式低通）；`premul` 为真时走预乘 SrcOver 合成，为假时走
+    /// 不透明加一位透明键（与 `SmoothArgb` 同律，且缩小自带低通不走样）。
+    /// `sw·sh == px.len()`、子矩形落在源图内且 `cw/ch/dw/dh > 0` 在 submit 期硬门校验。
+    RectArgb {
+        sw: u32,
+        sh: u32,
+        sx: u32,
+        sy: u32,
+        cw: u32,
+        ch: u32,
+        dw: u32,
+        dh: u32,
+        premul: bool,
+        px: &'a [u32],
+    },
+}
+
+impl<'a> ImageSrc<'a> {
+    /// 按缩放模式构造适配进 `dw×dh` 目标框的 [`ImageSrc::RectArgb`] 及目标框内落点偏移 `(dx_off, dy_off)`。
+    pub const fn fitted(
+        sw: u32,
+        sh: u32,
+        dw: u32,
+        dh: u32,
+        px: &'a [u32],
+        mode: ScaleMode,
+        premul: bool,
+    ) -> Option<(ImageSrc<'a>, i32, i32)> {
+        let Some(((sx, sy, cw, ch), (dx_off, dy_off, out_w, out_h))) =
+            fit_image_rects(sw, sh, dw, dh, mode)
+        else {
+            return None;
+        };
+        Some((
+            ImageSrc::RectArgb { sw, sh, sx, sy, cw, ch, dw: out_w, dh: out_h, premul, px },
+            dx_off,
+            dy_off,
+        ))
+    }
 }
 
 impl core::fmt::Debug for ImageSrc<'_> {
@@ -205,6 +416,29 @@ impl core::fmt::Debug for ImageSrc<'_> {
                 .field("dh", dh)
                 .field("px", &px.len())
                 .finish(),
+            ImageSrc::PremulArgb { w, h, px } => f
+                .debug_struct("ImageSrc::PremulArgb")
+                .field("w", w)
+                .field("h", h)
+                .field("px", &px.len())
+                .finish(),
+            ImageSrc::PremulScaledArgb { sw, sh, dw, dh, px } => f
+                .debug_struct("ImageSrc::PremulScaledArgb")
+                .field("sw", sw)
+                .field("sh", sh)
+                .field("dw", dw)
+                .field("dh", dh)
+                .field("px", &px.len())
+                .finish(),
+            ImageSrc::RectArgb { sw, sh, sx, sy, cw, ch, dw, dh, premul, px } => f
+                .debug_struct("ImageSrc::RectArgb")
+                .field("sw", sw)
+                .field("sh", sh)
+                .field("src", &(sx, sy, cw, ch))
+                .field("dst", &(dw, dh))
+                .field("premul", premul)
+                .field("px", &px.len())
+                .finish(),
         }
     }
 }
@@ -237,8 +471,10 @@ pub enum Cmd<'a> {
     /// 位图图像绘制（段②）：`src` 位图画到 `(x,y)`，出界裁剪。两族
     /// 语义按变体分派：单色面（`Bits`/`Icon`）走 `raster::mono_blit`
     /// 共核——着墨位 fg、零位 bg（`None` = 透明不写），像素语义与
-    /// glyph-run 同一条；ARGB 面（`Argb`）走 `raster::argb_blit`——
-    /// 像素自带色，`fg/bg` 不适用（A 位 1-bit 透明键，见变体注）。
+    /// glyph-run 同一条；ARGB 面像素自带色、`fg/bg` 不适用，按变体
+    /// 分派：`Argb` 一族走 `raster::argb_blit`（一位透明键），预乘一族
+    /// 走 `raster::premul_blit` 与 `raster::premul_scaled_blit`
+    /// （SrcOver——见各变体注）。
     DrawImage {
         src: ImageSrc<'a>,
         x: i32,
@@ -252,13 +488,66 @@ pub enum Cmd<'a> {
     Present { rect: Rect },
     /// 圆角矩形填充（波 2 横向原语③——add-only 新变体，[`Cmd::FillRect`]
     /// 语义零漂移）：四角同半径 `radius`（px）；回放期 `radius` 钳
-    /// `min(w,h)/2` 与 raster LUT 帽（见 `raster` 模块）后按**行 LUT 内缩**
-    /// 逐行铺——圆区外不写、无 AA（整数行内缩，`radius_row_inset` 单源）。
+    /// `min(w,h)/2` 与半径帽（见 `raster` 模块）后按解析弧位逐行铺——弧切到
+    /// 的像素按子行覆盖率合成（抗锯齿），全内像素整段写；圆区外不写。
     /// `radius == 0` 与 FillRect 逐像素等价（走本变体亦无罚）。
     FillRectRounded {
         rect: Rect,
         radius: u32,
         paint: PaintDesc,
+    },
+    /// 半透明矩形（混合面新变体）：`color` 按覆盖率 `alpha` 合到目标
+    /// （[`crate::blend::solid`]）。`alpha == 255` 与 [`Cmd::FillRect`]
+    /// 逐像素等价；`alpha == 0` 不写。
+    FillRectA {
+        rect: Rect,
+        color: Color,
+        alpha: u8,
+    },
+    /// 圆角矩形填充（解析抗锯齿加透明度）：四角同半径 `radius`（px），
+    /// 弧上像素按 16 个子行采样的面积覆盖率合成（圆边有过渡色，不再是
+    /// 整数内缩的锯齿）；`color` 按覆盖率 `alpha` 合到目标。半径钳制同
+    /// [`Cmd::FillRectRounded`]。`radius == 0` 与 [`Cmd::FillRectA`] 逐像素
+    /// 等价。
+    FillRectRoundedA {
+        rect: Rect,
+        radius: u32,
+        color: Color,
+        alpha: u8,
+    },
+    /// 8 位覆盖率蒙版着色（文字形、符号图标与任意抗锯齿形状共用的落笔
+    /// 口）：蒙版画到 `(x, y)`，`color` 按逐像素覆盖率与 `blend` 选定的
+    /// 方式合到目标；出界裁剪。蒙版恰长门在 submit 期（`MaskPixelMismatch`）。
+    FillMask {
+        mask: Mask<'a>,
+        x: i32,
+        y: i32,
+        color: Color,
+        blend: MaskBlend,
+    },
+    /// 一批带落点的蒙版着色：`masks` 的每一条是「`bytes` 里从 `off` 起的
+    /// `w·h` 字节是一张蒙版，画到 `(x, y)`」，`color` 与 `blend` 对整批
+    /// 同 [`Cmd::FillMask`]，逐条依次合成、各自出界裁剪。一条命令画一批小
+    /// 蒙版（文字的一个个字形），命令表的条数不随字形数涨；`bytes` 只被
+    /// 引用、不被拷贝。每条记录不越出 `bytes` 的先验在 submit 期
+    /// （`MaskPixelMismatch`）。空的 `masks` 是合法空操作。
+    FillMasks {
+        masks: &'a [MaskRef],
+        bytes: &'a [u8],
+        color: Color,
+        blend: MaskBlend,
+    },
+    /// 8 位覆盖率蒙版缩放着色：把 `mask` 经双线性放大 / 面积盒式缩小落到 `(x, y)` 处
+    /// `dw×dh` 像素，按 `color` 与 `blend` 合到目标。`dw == mask.w && dh == mask.h` 时与
+    /// [`Cmd::FillMask`] 逐像素等价；零尺寸合法空操作；恰长在 submit 期硬门（`MaskPixelMismatch`）。
+    FillMaskScaled {
+        mask: Mask<'a>,
+        x: i32,
+        y: i32,
+        dw: u32,
+        dh: u32,
+        color: Color,
+        blend: MaskBlend,
     },
     /// 裁剪栈压入（波 2 横向原语④——add-only 新变体）：回放期把当前
     /// clip 与 `rect` 求交压栈（空交 = 零矩形 clip，后续绘制结构性
@@ -267,6 +556,19 @@ pub enum Cmd<'a> {
     PushClip { rect: Rect },
     /// 裁剪栈弹出（配对 [`Cmd::PushClip`]；空栈弹出 = no-op 防御）。
     PopClip,
+    /// 整层不透明度（回放态——add-only 新变体）：把它之后的每条落笔命令的有效
+    /// 透明度设为 `alpha`（0..=255；回放开始时是 255），直到下一条 `SetAlpha`。
+    /// 落笔命令一律按「自己的覆盖率 × `alpha / 255`（四舍五入）」合成：实心与
+    /// 圆角矩形、线、自带透明度的矩形（两次相乘）、蒙版着色（覆盖率入口乘一次）、
+    /// 预乘图像（四通道同乘再 SrcOver）、一位透明键的位图与 glyph-run（被写的
+    /// 像素按覆盖率 `alpha` 合成）、纹理内拷贝（源像素按 `alpha` 合到目的）。
+    /// `alpha == 255` 时各条命令逐像素与不录本命令相同；`alpha == 0` 时落笔命令
+    /// 一律不写。裁剪栈、呈现与清屏不受它影响——清屏发生在回放之前。一条命令
+    /// 画一批的（`FillMasks`）整批同一个 `alpha`；要一组内容整体淡出，把它们
+    /// 夹在两条 `SetAlpha` 之间（界面库按节点登记的不透明度就这么发）。它是逐条命令的：
+    /// 同一个 `alpha` 下互相叠压的几条命令各按 `alpha` 合成，不是先画成一张再整体淡出
+    /// （成组压平要离屏层，本命令不做）。
+    SetAlpha { alpha: u8 },
 }
 
 /// 显示列表录入错误（loud——零分配定容与先验执法的两个拒面）。
@@ -402,6 +704,61 @@ impl<'a> CommandEncoder<'a> {
         self.record(Cmd::FillRectRounded { rect, radius, paint: PaintDesc { color } })
     }
 
+    /// 半透明矩形（[`Cmd::FillRectA`]）：`alpha` 0 到 255。
+    pub fn fill_rect_a(&mut self, rect: Rect, color: Color, alpha: u8) -> Result<(), CmdError> {
+        self.record(Cmd::FillRectA { rect, color, alpha })
+    }
+
+    /// 圆角矩形填充（解析抗锯齿加透明度，[`Cmd::FillRectRoundedA`]）。
+    pub fn fill_rect_rounded_a(
+        &mut self,
+        rect: Rect,
+        radius: u32,
+        color: Color,
+        alpha: u8,
+    ) -> Result<(), CmdError> {
+        self.record(Cmd::FillRectRoundedA { rect, radius, color, alpha })
+    }
+
+    /// 8 位覆盖率蒙版着色（[`Cmd::FillMask`]）。蒙版几何的恰长先验在
+    /// submit 期硬门（`MaskPixelMismatch`）；此处无矩形可先验（出界裁剪）。
+    pub fn fill_mask(
+        &mut self,
+        mask: Mask<'a>,
+        x: i32,
+        y: i32,
+        color: Color,
+        blend: MaskBlend,
+    ) -> Result<(), CmdError> {
+        self.record(Cmd::FillMask { mask, x, y, color, blend })
+    }
+
+    /// 一批带落点的蒙版着色（[`Cmd::FillMasks`]）。每条记录不越出 `bytes`
+    /// 的先验在 submit 期（`MaskPixelMismatch`）；此处无矩形可先验。
+    pub fn fill_masks(
+        &mut self,
+        masks: &'a [MaskRef],
+        bytes: &'a [u8],
+        color: Color,
+        blend: MaskBlend,
+    ) -> Result<(), CmdError> {
+        self.record(Cmd::FillMasks { masks, bytes, color, blend })
+    }
+
+    /// 8 位覆盖率蒙版缩放着色（[`Cmd::FillMaskScaled`]）。
+    pub fn fill_mask_scaled(
+        &mut self,
+        mask: Mask<'a>,
+        x: i32,
+        y: i32,
+        dw: u32,
+        dh: u32,
+        color: Color,
+        blend: MaskBlend,
+    ) -> Result<(), CmdError> {
+        self.record(Cmd::FillMaskScaled { mask, x, y, dw, dh, color, blend })
+    }
+
     /// 裁剪栈压入（波 2 横向原语④）：与 [`CommandEncoder::present`] 间
     /// 可任意交错；配对 [`CommandEncoder::pop_clip`]。
     pub fn push_clip(&mut self, rect: Rect) -> Result<(), CmdError> {
@@ -411,6 +768,12 @@ impl<'a> CommandEncoder<'a> {
     /// 裁剪栈弹出。
     pub fn pop_clip(&mut self) -> Result<(), CmdError> {
         self.record(Cmd::PopClip)
+    }
+
+    /// 整层不透明度（[`Cmd::SetAlpha`]）：之后的落笔命令按 `alpha` 合成，
+    /// 直到下一条 `set_alpha`。
+    pub fn set_alpha(&mut self, alpha: u8) -> Result<(), CmdError> {
+        self.record(Cmd::SetAlpha { alpha })
     }
 
     /// 终结为不可变显示列表（记录/回放分离的形态面：记录期结束）。
@@ -435,9 +798,15 @@ fn rect_of<'a>(cmd: &'a Cmd<'_>) -> Option<&'a Rect> {
         Cmd::Present { rect } => Some(rect),
         Cmd::FillRectRounded { rect, .. } => Some(rect),
         Cmd::PushClip { rect } => Some(rect),
-        Cmd::DrawLine { .. } | Cmd::DrawGlyphRun { .. } | Cmd::DrawImage { .. } | Cmd::PopClip => {
-            None
-        }
+        Cmd::FillRectA { rect, .. } | Cmd::FillRectRoundedA { rect, .. } => Some(rect),
+        Cmd::DrawLine { .. }
+        | Cmd::DrawGlyphRun { .. }
+        | Cmd::DrawImage { .. }
+        | Cmd::FillMask { .. }
+        | Cmd::FillMasks { .. }
+        | Cmd::FillMaskScaled { .. }
+        | Cmd::PopClip
+        | Cmd::SetAlpha { .. } => None
     }
 }
 
@@ -539,6 +908,28 @@ mod tests {
         assert!(matches!(it.next(), Some(Cmd::PushClip { .. })));
         assert!(matches!(it.next(), Some(Cmd::PopClip)));
         assert!(it.next().is_none());
+    }
+
+    // —— 整层不透明度：编码器面 → finish 保真；无矩形可先验 ——
+    #[test]
+    fn set_alpha_roundtrip_and_no_rect_gate() {
+        let c = Color { r: 1, g: 2, b: 3 };
+        let mut enc = CommandEncoder::new();
+        enc.set_alpha(128).unwrap();
+        enc.fill_rect(Rect::new(0, 0, 4, 4), c).unwrap();
+        enc.set_alpha(255).unwrap();
+        let dl = enc.finish();
+        assert_eq!(dl.len(), 3);
+        let mut it = dl.iter();
+        assert!(matches!(it.next(), Some(Cmd::SetAlpha { alpha: 128 })));
+        assert!(matches!(it.next(), Some(Cmd::FillRect { .. })));
+        assert!(matches!(it.next(), Some(Cmd::SetAlpha { alpha: 255 })));
+        assert!(it.next().is_none());
+        // 字面录入同一形态；两个端点都合法。
+        let mut dl2 = DisplayList::new();
+        assert!(dl2.push(Cmd::SetAlpha { alpha: 0 }).is_ok());
+        assert!(dl2.push(Cmd::SetAlpha { alpha: 255 }).is_ok());
+        assert_eq!(dl2.len(), 2);
     }
 
     // —— intersect：交叠/相离/包含/边界恰触 ——

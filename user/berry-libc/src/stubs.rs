@@ -466,6 +466,13 @@ pub extern "C" fn utimes() -> c_int {
     0
 }
 
+// lutimes：不跟随符号链接的设时——同 no-op 成功桩（上游 filetime crate 的
+// `set_symlink_file_times` 路径引用；本系统无符号链接目标上的时间戳面）。
+#[no_mangle]
+pub extern "C" fn lutimes() -> c_int {
+    0
+}
+
 /// musl 的 strerror_r 即 XPG int 版（glibc 才有双版）——libc crate 对
 /// musl 恒引用本名，`__xpg_strerror_r` 单独在册不够。
 #[no_mangle]
@@ -903,29 +910,58 @@ pub extern "C" fn unsetenv(name: *const c_char) -> c_int {
 
 // —— strerror 面 ——
 
-#[no_mangle]
-pub extern "C" fn strerror(errnum: c_int) -> *const c_char {
-    let s: &[u8] = match errnum {
+/// errno → 文案（strerror 与 __xpg_strerror_r 的单一表；措辞取 musl 的同名条目）。
+/// 2026-12-03 起补齐 libc 自己会产出的那几个 errno（FAT 子目录写入刀上机实抓：
+/// `rmdir` 删非空目录回 ENOTEMPTY，外部程序印的是「Unknown error」）。
+fn strerror_bytes(errnum: c_int) -> &'static [u8] {
+    match errnum {
         1 => b"Operation not permitted\0",
         2 => b"No such file or directory\0",
+        3 => b"No such process\0",
+        4 => b"Interrupted system call\0",
+        5 => b"I/O error\0",
         9 => b"Bad file descriptor\0",
+        10 => b"No child process\0",
         11 => b"Resource temporarily unavailable\0",
         12 => b"Out of memory\0",
         13 => b"Permission denied\0",
+        14 => b"Bad address\0",
+        16 => b"Resource busy\0",
+        17 => b"File exists\0",
+        19 => b"No such device\0",
+        20 => b"Not a directory\0",
+        21 => b"Is a directory\0",
         22 => b"Invalid argument\0",
+        24 => b"Too many open files\0",
         25 => b"Inappropriate ioctl for device\0",
+        28 => b"No space left on device\0",
+        29 => b"Illegal seek\0",
+        32 => b"Broken pipe\0",
+        34 => b"Result too large\0",
+        36 => b"File name too long\0",
         38 => b"Function not implemented\0",
+        39 => b"Directory not empty\0",
+        93 => b"Protocol not supported\0",
+        94 => b"Socket type not supported\0",
         95 => b"Operation not supported\0",
+        97 => b"Address family not supported by protocol\0",
+        98 => b"Address in use\0",
+        101 => b"Network is unreachable\0",
         110 => b"Connection timed out\0",
+        116 => b"Stale file handle\0",
         _ => b"Unknown error\0",
-    };
-    s.as_ptr() as *const c_char
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn strerror(errnum: c_int) -> *const c_char {
+    strerror_bytes(errnum).as_ptr() as *const c_char
 }
 
 /// XPG 版（返 int 非 glibc 指针版）。
 #[no_mangle]
 pub extern "C" fn __xpg_strerror_r(_errnum: c_int, buf: *mut c_char, buflen: size_t) -> c_int {
-    let s = b"Unknown error\0";
+    let s = strerror_bytes(_errnum);
     unsafe {
         let n = core::cmp::min(s.len(), if buflen == 0 { 0 } else { buflen - 1 });
         crate::strmem::memcpy_volatile(buf as *mut u8, s.as_ptr(), n);

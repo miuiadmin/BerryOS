@@ -42,6 +42,11 @@ fn fill_colors(dl: &[Cmd]) -> Vec<Color> {
     dl.iter()
         .filter_map(|c| match c {
             Cmd::FillRect { paint, .. } => Some(paint.color),
+            // 控件外形走圆角填充与符号蒙版（开关的轨、滑块、复选框、单选钮）——
+            // 取色面同样随档位换。
+            Cmd::FillRectRoundedA { color, .. }
+            | Cmd::FillMask { color, .. }
+            | Cmd::FillMaskScaled { color, .. } => Some(*color),
             _ => None,
         })
         .collect()

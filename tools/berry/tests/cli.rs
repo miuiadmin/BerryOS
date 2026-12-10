@@ -180,3 +180,46 @@ fn crash_log_json_face_and_exit_codes() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn inspect_cli_json_and_missing_session() {
+    let dir = fence("inspect");
+    let run_dir = dir.join("run-1");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::write(
+        run_dir.join("meta.json"),
+        r#"{"v":1,"profile":"desktop","accel":"hvf","memory_mib":256,"display_mode":"1080x1920@60"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        run_dir.join("events.jsonl"),
+        "{\"v\":1,\"t\":\"window.open\",\"window\":\"home\"}\n{\"v\":1,\"t\":\"wakeup\",\"source\":\"irq\",\"count\":2}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        run_dir.join("serial.log"),
+        "[boot] ok\n[ready] shell\nWM ok\n",
+    )
+    .unwrap();
+
+    let run_arg = run_dir.display().to_string();
+    let out = berry(&["--json", "inspect", "--run", &run_arg, "--tail", "10", "--filter", "window"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["schema"], "berry.inspect.v1");
+    assert_eq!(v["run_id"], "run-1");
+    assert_eq!(v["profile"]["id"], "desktop");
+    assert_eq!(v["profile"]["accel"], "hvf");
+    assert_eq!(v["display"]["width"], 1080);
+    assert_eq!(v["display"]["height"], 1920);
+    assert_eq!(v["ready_markers"]["boot"], true);
+    assert_eq!(v["ready_markers"]["ready"], true);
+    assert_eq!(v["ready_markers"]["wm"], true);
+    assert_eq!(v["recent_events"].as_array().unwrap().len(), 1);
+    assert_eq!(v["wakeup_summary"]["steady_wakeups"], 2);
+
+    let miss = berry(&["inspect", "--run", "nonexistent-inspect-session-xyz"]);
+    assert_eq!(miss.status.code(), Some(3));
+
+    std::fs::remove_dir_all(&dir).ok();
+}

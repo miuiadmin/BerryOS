@@ -1012,4 +1012,77 @@ for name, png in cases:
         // a=0,b=0,c=255: p=-255 → pa=255,pb=255,pc=510 → c? |p-c|=|-255-255|=510;pa=255;pb=255 → pc 最大 → a or b：pa<=pb → a
         assert_eq!(paeth(0, 0, 255), 0);
     }
+
+    /// 一枚 BYI 图标里的透明度画像：(像素数, 半透明像素数, 半透明取值种数)。
+    fn alpha_profile(byi: &[u8]) -> (usize, usize, usize) {
+        let mut px = 0usize;
+        let mut partial = 0usize;
+        let mut kinds = std::collections::BTreeSet::new();
+        let mut off = 10usize;
+        while off + 6 <= byi.len() {
+            let count = u16::from_le_bytes([byi[off], byi[off + 1]]) as usize;
+            let a = byi[off + 5];
+            px += count;
+            if a != 0 && a != 255 {
+                partial += count;
+                kinds.insert(a);
+            }
+            off += 6;
+        }
+        (px, partial, kinds.len())
+    }
+
+    /// 收齐 `dir` 之下所有 `icons/icon.png`（应用图标源——mkapp 逐个编成 `icons/<名>.byi` 入包）。
+    fn collect_icons(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                collect_icons(&p, out);
+            } else if p.file_name().is_some_and(|n| n == "icon.png")
+                && p.parent().is_some_and(|d| d.file_name().is_some_and(|n| n == "icons"))
+            {
+                out.push(p);
+            }
+        }
+    }
+
+    /// 入库的应用图标源（`user/bins/**/icons/icon.png`）编成 BYI 之后透明度还是八位的：每枚都有
+    /// 半透明像素（抗锯齿的边与圆角），半透明的取值不止两三种。图标在生成期被阈值化，这里先红
+    /// （首跑抓到两枚演示应用的图标：圆角处只有 0 与 255）。下限取实测最低的一百强弱：只有圆角处
+    /// 有过渡色的圆角方块图标，半透明像素占百分之一点五上下、取值二十种上下。
+    /// 量具的负样本：把一枚图标的透明度按 128 二值化，画像里半透明归零。
+    /// 枚数下限 = 地板 6（不是实测枚数——2026-12-09 深夜收口，取代 Wave 42 的「= 实测 9」）。
+    #[test]
+    fn committed_icons_keep_eight_bit_alpha() {
+        let mut icons = Vec::new();
+        collect_icons(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../user/bins"), &mut icons);
+        icons.sort();
+        // 语料地板（2026-12-09 深夜收口）：应用图标集是舰队移动资产——
+        // 应用退役/新增随班流转（今日观测 7~10 枚波动），硬钉实测值在异步
+        // 合并下结构性翻（Wave42 抬钉后舰队退役应用即红）。地板语义：
+        // 防「灾难性静默缩水」（打包丢图标面），精确枚数交给 retire/add
+        // 同刀改钉的舰队纪律（同宽钉家族律——语料变更必同枝改钉）。
+        assert!(icons.len() >= 6, "入库图标只找到 {} 枚（地板 6——灾难缩水面）", icons.len());
+        for png_path in &icons {
+            let png = std::fs::read(png_path).unwrap();
+            let name = png_path.display().to_string();
+            let byi = png_to_byi(&png, &name).unwrap();
+            let (px, partial, kinds) = alpha_profile(&byi);
+            assert!(px >= 64 * 64, "{name}: {px} 像素");
+            assert!(partial * 100 >= px, "{name}: 半透明像素 {partial}/{px} 不到百分之一");
+            assert!(kinds >= 8, "{name}: 半透明取值只有 {kinds} 种");
+        }
+        let byi = png_to_byi(&std::fs::read(&icons[0]).unwrap(), "icon.png").unwrap();
+        let binarized: Vec<u8> = byi[..10]
+            .iter()
+            .copied()
+            .chain(byi[10..].chunks(6).flat_map(|run| {
+                let mut r = run.to_vec();
+                r[5] = if r[5] >= 128 { 255 } else { 0 };
+                r
+            }))
+            .collect();
+        assert_eq!(alpha_profile(&binarized), (alpha_profile(&byi).0, 0, 0), "二值化之后半透明该归零");
+    }
 }

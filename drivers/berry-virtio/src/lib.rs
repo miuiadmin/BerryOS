@@ -18,6 +18,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod gpu;
 pub mod input;
 
 /// split 描述符表项：addr u64 + len u32 + flags u16 + next u16 = 16B（规范 §2.6.1）。
@@ -55,6 +56,25 @@ pub const ST_ACKNOWLEDGE: u32 = 1;
 pub const ST_DRIVER: u32 = 2;
 pub const ST_DRIVER_OK: u32 = 4;
 pub const ST_FEATURES_OK: u32 = 8;
+/// 设备「活着交接」的判据：四个状态位全置——装载器把显示设备驱动到
+/// DRIVER_OK 之后离开、没复位。恰等于这个值的设备才许续用（见
+/// [`LIVE_CTRL_PUBLISHED`]）；多一位少一位都按「不是装载器留下的」走复位初始化。
+pub const ST_LIVE: u32 = ST_ACKNOWLEDGE | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK;
+
+/// 显示设备活着交接时，控制队列上已发布的命令数（装载器 → 显示服务）。
+///
+/// 装载器退出 Boot Services 之后自己驱动 virtio-gpu 把第 0 帧挂成扫描源，离开时
+/// 不复位设备——复位会把扫描输出拆掉，屏上立刻换成 QEMU 的
+/// `Display output is not active.` 占位图。显示服务接管时读设备状态：恰为
+/// [`ST_LIVE`] 就不复位，把控制队列换到自己的环上，新环的 `avail.idx` 与
+/// `used.idx` 从这个数续起（[`seed_live`]）。设备侧的消费游标停在装载器发布完
+/// 的位置，新环的序号必须与之衔接：对不上，设备把首个缓冲当成六万多条积压而
+/// 自断。
+///
+/// 两头各有测试钉着：装载器侧断言收尾序恰好发布这么多条
+/// （`bootloader/berryboot/app/src/scanout.rs`），显示服务侧断言续用序按它
+/// 播种（`user/bins/guifbd/src/guest.rs` 的宿主测试）。
+pub const LIVE_CTRL_PUBLISHED: u16 = 5;
 
 /// virtio-blk 请求头（规范 §5.2.6）：type u32（0 IN 读 / 1 OUT 写 / …）+
 /// reserved u32 + sector u64 = 16B。响应 = 单字节状态（0 OK，其余错）。
@@ -98,7 +118,11 @@ impl RingLayout {
     /// qsize 建布局。拒绝：0 / 非 2 的幂 / 超单页（页内布局是本 crate 的
     /// 承诺面——超页布局留 v2 连续分配刀）。
     pub fn new(qsize: usize) -> Option<Self> {
-        if qsize == 0 || !qsize.is_power_of_two() {
+        // qsize > 256 先拒：256 起本就装不下一页（下面的 end 门同样会拒），而旧形对 2 的幂
+        // 只判到「是 2 的幂」就做乘加——qsize ≥ 2^60 时 `DESC_SZ * qsize` 越过 usize
+        // （debug panic）；2^63 时各项回卷成 0，一份 {desc@0, avail@0, used@0} 的假布局
+        // 被放行（P0 巡检 URG-20261207-083605-21c1a9）。先拒，后面的乘加不再碰 usize 顶。
+        if qsize == 0 || !qsize.is_power_of_two() || qsize > 256 {
             return None;
         }
         let avail_off = DESC_SZ * qsize;
@@ -113,46 +137,52 @@ impl RingLayout {
         Some(Self { qsize, desc_off: 0, avail_off, used_off })
     }
 
-    /// 布局总幅（字节，页内）。
+    /// 布局总幅（字节，页内）。字段是 pub 的——调用方自己拼的布局可能越出算术域，
+    /// 这里饱和不 panic（合法布局下与裸算逐位相同）。
     pub fn span(&self) -> usize {
-        self.used_off + USED_HDR + USED_ENT * self.qsize + 2
+        self.used_off
+            .saturating_add(USED_HDR)
+            .saturating_add(USED_ENT.saturating_mul(self.qsize))
+            .saturating_add(2)
     }
 }
 
 /// LE 定宽读写（virtio 全域 LE，规范 §2.6.1；本 crate 不用 usize 拼字节——
-/// 宽度即语义）。越界拒绝 None（「编不出就拒绝」）。
+/// 宽度即语义）。越界拒绝 None（「编不出就拒绝」）。`off + n` 走 checked：
+/// `off` 贴 usize 顶时旧形裸加在 debug 面 panic（release 面倒序区间碰巧
+/// 返 None）；pub 面对任意偏移都得是全函数（P0 巡检 URG-20261207-083605-21c1a9）。
 fn put_u16(buf: &mut [u8], off: usize, v: u16) -> Option<()> {
-    let b = buf.get_mut(off..off + 2)?;
+    let b = buf.get_mut(off..off.checked_add(2)?)?;
     b.copy_from_slice(&v.to_le_bytes());
     Some(())
 }
 
 fn put_u32(buf: &mut [u8], off: usize, v: u32) -> Option<()> {
-    let b = buf.get_mut(off..off + 4)?;
+    let b = buf.get_mut(off..off.checked_add(4)?)?;
     b.copy_from_slice(&v.to_le_bytes());
     Some(())
 }
 
 fn put_u64(buf: &mut [u8], off: usize, v: u64) -> Option<()> {
-    let b = buf.get_mut(off..off + 8)?;
+    let b = buf.get_mut(off..off.checked_add(8)?)?;
     b.copy_from_slice(&v.to_le_bytes());
     Some(())
 }
 
 /// avail/used idx 等半字读：`buf[off..off+2]` LE u16。
 pub fn get_u16(buf: &[u8], off: usize) -> Option<u16> {
-    let b = buf.get(off..off + 2)?;
+    let b = buf.get(off..off.checked_add(2)?)?;
     Some(u16::from_le_bytes([b[0], b[1]]))
 }
 
 pub fn get_u32(buf: &[u8], off: usize) -> Option<u32> {
-    let b = buf.get(off..off + 4)?;
+    let b = buf.get(off..off.checked_add(4)?)?;
     Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 /// 读 LE u64（blk config 的 capacity 字段等）。
 pub fn get_u64(buf: &[u8], off: usize) -> Option<u64> {
-    let b = buf.get(off..off + 8)?;
+    let b = buf.get(off..off.checked_add(8)?)?;
     let mut v = [0u8; 8];
     v.copy_from_slice(b);
     Some(u64::from_le_bytes(v))
@@ -172,7 +202,7 @@ pub fn put_desc(
     if idx >= lay.qsize {
         return None;
     }
-    let off = lay.desc_off + idx * DESC_SZ;
+    let off = lay.desc_off.checked_add(idx.checked_mul(DESC_SZ)?)?;
     put_u64(ring, off, addr)?;
     put_u32(ring, off + 8, len)?;
     put_u16(ring, off + 12, flags)?;
@@ -183,16 +213,31 @@ pub fn put_desc(
 /// （单请求发布面——批量发布留 v2）。**idx 是自由运行 u16**（规范 §2.6.7：
 /// 环绕在 65536，不在 qsize——环下标恒 `% qsize`；「单在途同步等」纪律由
 /// 调用方保证，本函数不记账在途数）。调用方随后 `dmb ish` 再 QueueNotify。
+///
+/// `lay` 的字段是 pub 的：qsize = 0（取余的除零）或段偏移贴 usize 顶的自拼布局
+/// 拒 None，不 panic（合法布局下逐位同旧形；P0 巡检 URG-20261207-083605-21c1a9）。
 pub fn publish(ring: &mut [u8], lay: &RingLayout, head: u16) -> Option<()> {
-    let old = get_u16(ring, lay.avail_off + 2)? as usize;
+    if lay.qsize == 0 {
+        return None;
+    }
+    let old = get_u16(ring, lay.avail_off.checked_add(2)?)? as usize;
     let slot = old % lay.qsize;
-    put_u16(ring, lay.avail_off + 4 + 2 * slot, head)?;
-    put_u16(ring, lay.avail_off + 2, (old.wrapping_add(1)) as u16)
+    put_u16(ring, lay.avail_off.checked_add(4)?.checked_add(2 * slot)?, head)?;
+    put_u16(ring, lay.avail_off.checked_add(2)?, (old.wrapping_add(1)) as u16)
 }
 
 /// 收割面：used.idx（已完成的环下标——驱动侧与 avail.idx 对齐数比）。
 pub fn used_idx(ring: &[u8], lay: &RingLayout) -> Option<u16> {
-    get_u16(ring, lay.used_off + 2)
+    get_u16(ring, lay.used_off.checked_add(2)?)
+}
+
+/// 把一页新环的序号播到「设备已消费 `published` 条」的续点：`avail.idx` 与
+/// `used.idx` 都写成 `published`，其余字节不动（调用方给的是清过零的页）。
+/// 之后第一条 [`publish`] 得到 `published + 1`，与设备写回的 `used.idx` 对齐。
+/// `published` 为零是空操作的等价形（复位初始化的路也走它，不分叉）。
+pub fn seed_live(ring: &mut [u8], lay: &RingLayout, published: u16) -> Option<()> {
+    put_u16(ring, lay.avail_off.checked_add(2)?, published)?;
+    put_u16(ring, lay.used_off.checked_add(2)?, published)
 }
 
 /// used ring 第 `i` 项（id u32 + len u32）——id = 完成请求的头描述符号。
@@ -200,8 +245,40 @@ pub fn used_ent(ring: &[u8], lay: &RingLayout, i: usize) -> Option<(u32, u32)> {
     if i >= lay.qsize {
         return None;
     }
-    let off = lay.used_off + USED_HDR + USED_ENT * i;
+    let off = lay
+        .used_off
+        .checked_add(USED_HDR)?
+        .checked_add(i.checked_mul(USED_ENT)?)?;
     Some((get_u32(ring, off)?, get_u32(ring, off + 4)?))
+}
+
+/// 等设备应答的下一步（[`wait_step`] 的结论）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitStep {
+    /// 不睡，再读一次。
+    Poll,
+    /// 睡一步再读（步长由调用方定）。
+    Sleep,
+    /// 到帽，放弃。
+    GiveUp,
+}
+
+/// 已经等了 `waited_ns`、帽是 `cap_ns`、自旋窗是 `spin_ns`：到帽放弃；自旋窗内
+/// 继续紧凑轮询；其后一步一睡。帽比自旋窗短时帽说了算。
+///
+/// 发完请求「首查不中就睡」在开机那一会儿最亏：设备几十微秒就答完了，可这一睡把
+/// 处理器让了出去，醒来排到同优先级其它任务后面——开机时它们多半正整片占着处理器，
+/// 一次让出就是一个时间片。自旋窗取「设备答完的正常时长再加余量」：窗内等到就一刻
+/// 没让；设备真慢，窗满之后照旧一步一睡。窗与步长由消费者各定：vblk 的 `blk_op`、
+/// guifbd 的 `Vgpu::wait_used`。
+pub fn wait_step(waited_ns: u64, cap_ns: u64, spin_ns: u64) -> WaitStep {
+    if waited_ns >= cap_ns {
+        WaitStep::GiveUp
+    } else if waited_ns < spin_ns {
+        WaitStep::Poll
+    } else {
+        WaitStep::Sleep
+    }
 }
 
 /// virtio-mmio 传输层寄存器偏移（规范 §4.2.2，冻结值；LE 32 位访问，
@@ -263,7 +340,7 @@ pub mod mmio {
 
 /// 编 virtio-blk 请求头（type/reserved/sector → 16B）。
 pub fn put_blk_hdr(buf: &mut [u8], off: usize, typ: u32, sector: u64) -> Option<()> {
-    let b = buf.get_mut(off..off + BLK_HDR_SZ)?;
+    let b = buf.get_mut(off..off.checked_add(BLK_HDR_SZ)?)?;
     b.copy_from_slice(&[0u8; BLK_HDR_SZ]); // reserved 恒 0（显式清，不赌调用方）
     let mut o = off;
     put_u32(buf, o, typ)?;

@@ -11,6 +11,16 @@
 //! 坐标域约定（全 crate）：位置与尺寸一律 i32；`desc.w/h > i32::MAX`
 //! 构造期拒（[`DescError::TooLarge`]）——光栅核的裁剪/交叠算术因此恒
 //! 在 i32/i64 安全界内，无需逐写点防御。
+//!
+//! # 两种目标面
+//!
+//! [`TextureDesc::new`] 造的是不透明面：像素的保留字节（X）恒 0，与
+//! [`TextureFormat::pack`] 写出的像素逐字节同形。[`TextureDesc::new_alpha`]
+//! 造的是带透明度的目标面（墨面——启动器把状态栏/导航带的符号画成
+//! 「透明底、只留墨」的那一层）：保留字节当透明度 A，缓冲是**预乘**的
+//! ARGB/BGRA（各颜色通道 ≤ A）。几何事实与拒面两者完全相同，差别只在
+//! [`TextureDesc::alpha`] 这一个位——光栅核的每个写口据此决定保留字节
+//! 写什么（`raster` 模块的「alpha 模式的像素口径」段）。
 
 /// 纹理像素格式（UEFI `EFI_GRAPHICS_PIXEL_FORMAT` 原值对齐，判别值即
 /// 协议值——同 fbcon `PixelFormat`；v1 soft 后端两格式都支持）。
@@ -42,6 +52,13 @@ impl TextureFormat {
             TextureFormat::Bgrx => (b as u32) << 16 | (g as u32) << 8 | r as u32,
         }
     }
+
+    /// RGBA 四元组 → 32 位像素值：保留字节（bits 24..31，小端序最末字节）
+    /// 写 `a`，RGB 通道序与 [`Self::pack`] 相同（`a == 0` 时逐位等价于 `pack`）。
+    #[inline]
+    pub fn pack_a(&self, r: u8, g: u8, b: u8, a: u8) -> u32 {
+        self.pack(r, g, b) | ((a as u32) << 24)
+    }
 }
 
 /// 纹理几何拒面错误（loud 拒——畸形几何绝不带病进光栅核）。
@@ -64,8 +81,8 @@ pub enum DescError {
 
 /// 纹理几何描述：soft 光栅核的全部几何事实。
 ///
-/// 只能经 [`TextureDesc::new`] 构造（字段私有——拒面不变量构造期钉死，
-/// 后继 `check_buf`/光栅核直索引全部由此导出）。
+/// 只能经 [`TextureDesc::new`] 或 [`TextureDesc::new_alpha`] 构造（字段私有
+/// ——拒面不变量构造期钉死，后继 `check_buf`/光栅核直索引全部由此导出）。
 #[derive(Debug, Clone, Copy)]
 pub struct TextureDesc {
     w: usize,
@@ -75,22 +92,18 @@ pub struct TextureDesc {
     format: TextureFormat,
     /// `stride*(h-1) + w*4`（构造期 checked 算好钉死——全 crate 按此执法）。
     need: usize,
+    /// `false` = 不透明目标面（保留字节恒 0）；`true` = 预乘 alpha 目标面
+    /// （保留字节当透明度 A，各颜色通道 ≤ A）。
+    alpha: bool,
 }
 
 impl TextureDesc {
-    /// 几何验收 + 构造。拒面（前四条照抄 fbcon `Fbcon::new`）：
-    /// - `w < 8 || h < 16`：容纳不下一个字形蜂格；
-    /// - `w > i32::MAX || h > i32::MAX`：超坐标域（本 crate 独有第五条，
-    ///   敌意巨参 loud 拒）；
-    /// - `stride < w*4`：一行像素都铺不下；
-    /// - 乘加溢出 usize：`Overflow`。
-    /// 缓冲长度不足（第四条）与缓冲相关，构造后由 [`Self::check_buf`]
-    /// 在拿到缓冲处执法。
-    pub fn new(
+    fn build(
         w: usize,
         h: usize,
         stride: usize,
         format: TextureFormat,
+        alpha: bool,
     ) -> Result<TextureDesc, DescError> {
         if w < 8 {
             return Err(DescError::TooNarrow);
@@ -110,7 +123,37 @@ impl TextureDesc {
             .ok_or(DescError::Overflow)?
             .checked_add(row_bytes)
             .ok_or(DescError::Overflow)?;
-        Ok(TextureDesc { w, h, stride, format, need })
+        Ok(TextureDesc { w, h, stride, format, need, alpha })
+    }
+
+    /// 几何验收 + 构造（不透明目标面，[`Self::alpha`] 为 `false`）。拒面
+    /// （前四条照抄 fbcon `Fbcon::new`）：
+    /// - `w < 8 || h < 16`：容纳不下一个字形蜂格；
+    /// - `w > i32::MAX || h > i32::MAX`：超坐标域（本 crate 独有第五条，
+    ///   敌意巨参 loud 拒）；
+    /// - `stride < w*4`：一行像素都铺不下；
+    /// - 乘加溢出 usize：`Overflow`。
+    /// 缓冲长度不足（第四条）与缓冲相关，构造后由 [`Self::check_buf`]
+    /// 在拿到缓冲处执法。
+    pub fn new(
+        w: usize,
+        h: usize,
+        stride: usize,
+        format: TextureFormat,
+    ) -> Result<TextureDesc, DescError> {
+        Self::build(w, h, stride, format, false)
+    }
+
+    /// 几何验收 + 构造带透明度的预乘目标面（[`Self::alpha`] 为 `true`）。
+    /// 拒面与 [`Self::new`] 完全相同；保留字节当透明度 A（小端序第 3 字节），
+    /// 各颜色通道按预乘口径维护（≤ A）。
+    pub fn new_alpha(
+        w: usize,
+        h: usize,
+        stride: usize,
+        format: TextureFormat,
+    ) -> Result<TextureDesc, DescError> {
+        Self::build(w, h, stride, format, true)
     }
 
     /// 像素宽。
@@ -131,6 +174,23 @@ impl TextureDesc {
     /// 像素格式。
     pub fn format(&self) -> TextureFormat {
         self.format
+    }
+
+    /// 是否带透明度通道（`false` = 现网不透明面，保留字节恒 0；`true` =
+    /// 预乘 ARGB/BGRA 目标面，保留字节当透明度 A）。
+    pub fn alpha(&self) -> bool {
+        self.alpha
+    }
+
+    /// 不透明像素打包：不透明目标面的保留字节写 0（与 [`TextureFormat::pack`]
+    /// 逐位同）；alpha 目标面的保留字节写 255（A = 255）。
+    #[inline]
+    pub(crate) fn pack_opaque(&self, r: u8, g: u8, b: u8) -> u32 {
+        if self.alpha {
+            self.format.pack_a(r, g, b, 255)
+        } else {
+            self.format.pack(r, g, b)
+        }
     }
 
     /// 缓冲长度下界：`stride*(h-1) + w*4`（最后像素尾字节恰触末尾的
@@ -225,5 +285,60 @@ mod tests {
         // getter 钉板。
         assert_eq!((d.w(), d.h(), d.stride()), (16, 16, 80));
         assert_eq!(d.format(), TextureFormat::Rgbx);
+        assert!(!d.alpha());
+    }
+
+    // —— new_alpha 与 new 拒面一致、alpha() 旗分立 ——
+    #[test]
+    fn new_alpha_matches_new_rejects_and_flag() {
+        assert_eq!(
+            TextureDesc::new_alpha(7, 16, 28, TextureFormat::Rgbx).unwrap_err(),
+            DescError::TooNarrow
+        );
+        assert_eq!(
+            TextureDesc::new_alpha(8, 15, 32, TextureFormat::Rgbx).unwrap_err(),
+            DescError::TooShort
+        );
+        assert_eq!(
+            TextureDesc::new_alpha(64, 32, 255, TextureFormat::Bgrx).unwrap_err(),
+            DescError::StrideTooSmall
+        );
+        assert_eq!(
+            TextureDesc::new_alpha(1 << 40, 16, 1 << 44, TextureFormat::Rgbx).unwrap_err(),
+            DescError::TooLarge
+        );
+        assert_eq!(
+            TextureDesc::new_alpha(8, 16, usize::MAX, TextureFormat::Bgrx).unwrap_err(),
+            DescError::Overflow
+        );
+        let d = TextureDesc::new_alpha(16, 16, 80, TextureFormat::Bgrx).unwrap();
+        assert!(d.alpha());
+        assert_eq!((d.w(), d.h(), d.stride()), (16, 16, 80));
+        assert_eq!(d.format(), TextureFormat::Bgrx);
+        assert_eq!(d.need_bytes(), 80 * 15 + 64);
+        assert_eq!(
+            d.check_buf(1263),
+            Err(DescError::BufferTooSmall { need: 1264, got: 1263 })
+        );
+        assert!(d.check_buf(1264).is_ok());
+    }
+
+    // —— pack_a 与 pack_opaque：保留字节为透明度通道 ——
+    #[test]
+    fn pack_a_and_pack_opaque() {
+        let (r, g, b) = (0xAAu8, 0xBB, 0xCC);
+        assert_eq!(TextureFormat::Rgbx.pack_a(r, g, b, 0), TextureFormat::Rgbx.pack(r, g, b));
+        assert_eq!(TextureFormat::Bgrx.pack_a(r, g, b, 0), TextureFormat::Bgrx.pack(r, g, b));
+        assert_eq!(TextureFormat::Rgbx.pack_a(r, g, b, 0x80), 0x80AA_BBCC);
+        assert_eq!(TextureFormat::Bgrx.pack_a(r, g, b, 0x80), 0x80CC_BBAA);
+        assert_eq!(TextureFormat::Rgbx.pack_a(r, g, b, 0xFF).to_le_bytes(), [0xCC, 0xBB, 0xAA, 0xFF]);
+        assert_eq!(TextureFormat::Bgrx.pack_a(r, g, b, 0xFF).to_le_bytes(), [0xAA, 0xBB, 0xCC, 0xFF]);
+
+        let opaque = TextureDesc::new(8, 16, 32, TextureFormat::Rgbx).unwrap();
+        let alpha = TextureDesc::new_alpha(8, 16, 32, TextureFormat::Rgbx).unwrap();
+        assert_eq!(opaque.pack_opaque(r, g, b), 0x00AA_BBCC);
+        assert_eq!(alpha.pack_opaque(r, g, b), 0xFFAA_BBCC);
+        let alpha_bgr = TextureDesc::new_alpha(8, 16, 32, TextureFormat::Bgrx).unwrap();
+        assert_eq!(alpha_bgr.pack_opaque(r, g, b), 0xFFCC_BBAA);
     }
 }

@@ -6,6 +6,7 @@
 > 母案：`docs/SMP设计草案-v1.0.md` §2.1（E0 三边界 = 规格源头，本立稿是细化不是推翻）+ §4 S-2 行 + §6 风险。
 > 输入：五路侦察 2026-10-31（入口/退出面、睡眠/切换面、IRQ 与内核任务面、副核执行面、验收与纪律面——/tmp/s2-scout-*.md，已全文消化并入本文）。
 > 话术限定（母案 §7）：E0 BKL 双核 = **内核串行 + 用户并行**，不是「SMP 内核」——S-3 才可说内核并发；本文一切「双核」表述受此限定。
+> 行号口径：本文对兄弟 docs 件（测试策略 / VM 里程碑 / SMP 设计草案）的六处行号锚 2026-11-25 按语义目标重核随迁现值（立稿笔 `af6d107fe` 2026-10-31 写入后目标件各自插行 +2 至 +10）；本文自身代码锚（sched.rs 放锁单点 / trap.rs fault 臂 / arch dispatch 回写尾 / 退出三 handler）同日按语义目标重核改现值，原值以括注保留；其余行号未重核。2026-11-26 并线后，上述现值里落在本轮改动文件上的 20 处再按并线树改值（逐处核过私密尖端旧行与合并树新行同文）；下文第 111 行的八个 `main.rs` 裸行号是立稿基线的值，在并线前的私密尖端的树上就不指任务尾，未动。2026-11-27 内核小刀第二批分支并入后，落在 `syscall.rs` 上的三处现值锚（TERM kill 行、`process_exit` 与 `thread_exit` 两条）再按合并树改值。
 
 ## §0 定位与边界
 
@@ -18,7 +19,7 @@
 | 禁项 | 归属 | 本刀替代形态 |
 |------|------|--------------|
 | per-CPU runqueue / 负载均衡 / 放置策略 | S-3 | RUNQUEUE 全局单队 + KERN_LOCK 串行（E0「内核串行」语义本体） |
-| 细粒度锁拆分（对象系/表/分配器分锁） | S-3 | 一把 KERN_LOCK + 一把打印锁（两把为度——测试策略-v1.0.md:35-38 纪律③「自旋锁+per-CPU+原子计数三件套为度」） |
+| 细粒度锁拆分（对象系/表/分配器分锁） | S-3 | 一把 KERN_LOCK + 一把打印锁（两把为度——测试策略-v1.0.md:37-40 纪律③「自旋锁+per-CPU+原子计数三件套为度」） |
 | IPI/SGI、跨核唤醒快通道 | S-3 | 副核 wfi + 周期 tick 探测（唤醒延迟 ≤1 slice，E0 接受、§6 R2 记账） |
 | TLB shootdown / canary 页 | S-4 | 不涉及（用户任务 vmar 操作全在锁内；shootdown 需求随 S-3 per-CPU 页表态才出现） |
 | lockdep / 全抢占内核 | S-5/非目标 | 注释纪律执法（§6 R8） |
@@ -28,11 +29,11 @@
 1. **IRQ_TICKS/SWITCHES 原子化 + USER_KILLS/LAST_KILLED 原子化**（sched.rs:20/:23/:325/:329，tick 路径 :1188/:1204 裸 RMW、kill 链 :339-340 裸写）：写点全在 KERN_LOCK 窗内（tick 协议 §2.2 / kill 链 :383 收口）= BKL 下已串行零竞争——**原子化的执法对象是锁外读者**（watchdog 忙等读 F37、`switches=` 金丝雀打印 A2）的撕裂读 + `static mut` 别名 UB 封死；金丝雀的**数据源本身**要先正确（§5.2）。per-CPU 化**否决**：BKL 下无并行增量可丢，per-CPU + 聚合打印/聚合读三块连带面全数蒸发（立稿后审查裁决——与初稿前置件 1 遥测双环矛盾面同源，见下注）。
 2. **CPU0 per-CPU 块 + LAST_VCT per-CPU 化**（SmpCpu 现仅副核有，TPIDR_EL1 只 secondary_entry 写一次——smp.rs:113-137；LAST_VCT class.rs:29）：per-CPU 遥测采样/PAR 见证/CURRENT 访问器都要本核身份，主核侧补块是前置；**LAST_VCT 随块 per-CPU 化是双 tick 的结构性必须**（两核共享全局 LAST_VCT 时每核 tick 只向当前任务计「自对方核上次 tick 以来的增量」——slice 约半速且随交错不确定燃烧 = 单核不可能交错序列，§3.4 红线违例；母案 §1.2 点名项随本刀收账，原 E1 行提前）。
 
-> **初稿「遥测双环 per-CPU 化」前置件撤销记录**：其必要性论证（「切走/唤醒记录点大多在 KERN_LOCK 之外」）与 §3.3 舞蹈表直接矛盾——note_switch 五点（:295/:382/:830/:998/:1206）与 note_wake 两点（:857/:1027）分别随 wake_matching/tick/切换原语全在锁窗内，BKL 串行下单环即正确（负延迟/vct 单调断言安全：CNTVCT 两核同源全局单调）；唯一锁外读者 = watchdog 环走查，收进 KERN_LOCK 窗（F37 处置升级）。per-CPU 双环归 S-3（母案 E1 原位——拆锁后的并行化前提，非本刀面）。
+> **初稿「遥测双环 per-CPU 化」前置件撤销记录**：其必要性论证（「切走/唤醒记录点大多在 KERN_LOCK 之外」）与 §3.3 舞蹈表直接矛盾——note_switch 五点（现行 :1587/:1784/:2997/:3372/:4300，立稿时 `:295/:382/:830/:998/:1206`）与 note_wake 两点（现行 :3064/:3409，立稿时 `:857/:1027`）分别随 wake_matching/tick/切换原语全在锁窗内，BKL 串行下单环即正确（负延迟/vct 单调断言安全：CNTVCT 两核同源全局单调）；唯一锁外读者 = watchdog 环走查，收进 KERN_LOCK 窗（F37 处置升级）。per-CPU 双环归 S-3（母案 E1 原位——拆锁后的并行化前提，非本刀面）。
 
 以上两项均为「E0 结构性必须的最小 per-CPU/原子面」，不是 runqueue 拆分——刀面归属在此裁定记录，S-3 不重复做。
 
-**非目标**：G2 过关宣称（S-2 只是通往 G2 的中间刀——测试策略-v1.0.md:23 的「负载均衡对/shootdown 对」是 S-3/S-4 验收项）；RX/FAT/持久化/B4 相进 smoke-smp（本刀验收面 = 裸相 + rootfs 相两相，母案 §4 S-2 行原文——侦察⑤ E6）；FAST ok 时序基线复制到 -smp 2（母案 §6：BKL 让跨核唤醒变慢，FAST 只锚单核相）。
+**非目标**：G2 过关宣称（S-2 只是通往 G2 的中间刀——测试策略-v1.0.md:25 的「负载均衡对/shootdown 对」是 S-3/S-4 验收项）；RX/FAT/持久化/B4 相进 smoke-smp（本刀验收面 = 裸相 + rootfs 相两相，母案 §4 S-2 行原文——侦察⑤ E6）；FAST ok 时序基线复制到 -smp 2（母案 §6：BKL 让跨核唤醒变慢，FAST 只锚单核相）。
 
 ## §1 共享面盘点总表（全草案地基）
 
@@ -53,14 +54,14 @@
 | A9 | `expire_timeouts` | sched.rs:1015-1031 | IRQ 语境 | tick 锁窗内（§2.2 tick 协议） |
 | A10 | `kill_all_tasks_by_pinned` | sched.rs:483-557 | SVC，零切换零让出 | **KERN_LOCK 锁内全程**（「零阻塞零让出」设计在 E0 的红利：无需中途放锁） |
 | A11 | `LAST_VCT` | class.rs:29（RR.tick 读写） | 单核 IRQ 串行 | **per-CPU 化**（SmpCpu 单字段，前置件 2——双 tick 结构性必须：共享全局时每核 tick 只计「自对方核上次 tick 的增量」，slice 约半速不确定燃烧 = 单核不可能交错，§3.4 红线违例、母案 §1.2 点名「slice 记账错乱」；本核只写本核块） |
-| A12 | `USER_KILLS`/`LAST_KILLED` | sched.rs:325/:329（kill 链写 :339-340、读者 :1089/:1095） | 单核 | **原子化**（AtomicU64/AtomicPtr，前置件 1——写点全在 kill 链锁窗（A10/:383 收口），读者 watchdog 忙等锁外 → 原子读封撕裂；本行即初稿悬空「E2」引用的归属落位） |
+| A12 | `USER_KILLS`/`LAST_KILLED` | sched.rs:325/:329（kill 链写 :339-340、读者 :1089/:1095） | 单核 | **原子化**（AtomicU64/AtomicPtr，前置件 1——写点全在 kill 链锁窗（A10/:1790 收口，立稿 `:383`），读者 watchdog 忙等锁外 → 原子读封撕裂；本行即初稿悬空「E2」引用的归属落位） |
 
 ### B. 切换原语与唤醒面（sched.rs；切走点全仓恰 5 处）
 
 | # | 项 | 位置 | 现访问纪律 | 处置档 |
 |---|----|------|-----------|--------|
-| B11 | `context_switch` 5 调用点 | :296（yield_now）/ :384（switch_away_forever_with，不归）/ :835（block_current）/ :1000（try_preempt）/ :1222（on_irq_tick） | 「永不在 PSTATE.I=0 下到达」（task.rs:108-139 纯叶子 asm） | 放/取舞蹈集中 5 原语实现（§3.3 表——**该表即 S-3 拆锁取放点地图，直接移交**） |
-| B12 | `note_switch`→`on_switch` | sched.rs:597-605 → telemetry.rs:77-91；五调用点（:295/:382/:830/:998/:1206） | 静态环零分配 | **单环维持**：五调用点全在锁窗内（§3.3——yield/block/preempt/:383/tick 均随切换原语锁窗）→ BKL 串行免竞争；per-CPU 双环撤销（前置件撤销记录）、归 S-3 母案 E1 原位 |
+| B11 | `context_switch` 5 调用点 | 现行 :1599（yield_now）/ :1792（switch_away_forever_with，不归）/ :3002（block_current）/ :3377（try_preempt）/ :4315（on_irq_tick），立稿时 `:296/:384/:835/:1000/:1222`；S-2b 起另有副核 park 切点三处（:1615/:1761/:2944）不在本表 | 「永不在 PSTATE.I=0 下到达」（arch/aarch64/src/task.rs:184-304 两 asm 块 `switch_full`/`switch_no_fp`——立稿时单块 `:108-139`，fp 分诊刀后拆二） | 放/取舞蹈集中 5 原语实现（§3.3 表——**该表即 S-3 拆锁取放点地图，直接移交**） |
+| B12 | `note_switch`→`on_switch` | sched.rs:597-605 → telemetry.rs:77-91；五调用点（:295/:382/:830/:998/:1206） | 静态环零分配 | **单环维持**：五调用点全在锁窗内（§3.3——yield/block/preempt/:1790〔立稿 `:383`〕/tick 均随切换原语锁窗）→ BKL 串行免竞争；per-CPU 双环撤销（前置件撤销记录）、归 S-3 母案 E1 原位 |
 | B13 | `note_wake`→`on_wake` | sched.rs:627-634 → telemetry.rs:198-240（负延迟 panic :218-223） | 同上 | **单环维持**（同 B12——:857/:1027 两写点分别随 wake_matching/tick 锁窗，BKL 串行下负延迟 panic/vct 单调断言安全：CNTVCT 两核同源全局单调）；锁外读者收口见 F37 |
 | B14 | `wake_matching` | sched.rs:875-899 | 三方调用：SVC / IRQ（rx_irq_notify main.rs:1799）/ 内核任务直调（task_waker main.rs:1502） | **KERN_LOCK 锁内**（三方全收口：SVC 入口锁、IRQ 经 §2.2 tick/RX 协议、直调包络升级 F31） |
 | B15 | `find_single_waiter`/`fast_wake` | sched.rs:909-948 | fastpath，指针「同屏蔽窗有效」 | 锁内免费；契约注释改「同锁窗有效」（§3.4） |
@@ -94,7 +95,7 @@
 | E27 | `rx_irq_notify` | main.rs:1791-1801（Event.signal + wake_matching :1799） | IRQ 语境 | **KERN_LOCK 短窗**：IRQ33 只投 CPU0，而 CPU0 持锁期本核 IRQ 不可达（入口 DAIF 屏蔽 + tick 窗内 PSTATE.I=1）→ **同核自旋结构性不可能**；跨核等待有界（持锁者永不睡，§3）；wake_matching 入锁窗后 Event.signals 维持非原子（C21） |
 | E28 | GIC banked GICC / GICD | gic.rs:60-111 | 主核 init 一次 | **维持**（GICC 天然 per-CPU；GICD 全局只 boot 期碰——副核新中断源走 banked ISENABLER0 自己的 bank，绝不碰 GICD 全局面，S-1 纪律 smp.rs:225-239 延续） |
 | E29 | timer CNTV/CVAL/CNTVCT | timer.rs:66-122 | 主核 arm | **维持**（CNTV/CVAL 系统寄存器天然 per-CPU；CNTVCT 两核同源只读——遥测跨核 vct 戳可比；副核自 arm_slice + banked PPI27 使能，§2.3） |
-| E30 | 未知源分支 `UNKNOWN_SEEN` | trap.rs:428-440 | 已 AtomicU32 | **维持（已原子）**；首 4 loud 打印走打印锁 |
+| E30 | 未知源分支 `UNKNOWN_SEEN` | trap.rs:719-741（立稿时 `:428-440`）| 已 AtomicU32 | **维持（已原子）**；首 4 loud 打印走打印锁 |
 
 ### F. 内核任务直调面（「入口取锁」的覆盖洞——侦察① §6 W1-W6 全清）
 
@@ -107,7 +108,7 @@
 | F35 | console RX 消费包络 | main.rs:1943-1947 | 同核单消费者 | **钉核维持**（E26 契约面；console 的 wait/recv/send 全走 SVC 天然锁内） |
 | F36 | pi_probe 扫描包络 | main.rs:1661-1673 | 同上 | 包络升级（B16） |
 | F37 | watchdog（唯一非 SVC 忙读者） | user.rs:1260-1339 | 忙等读 static mut | **读侧收口**：包络升级 `klock_enter/klock_exit` 短窗（环走查 check/wake_check/wake_hist 与 USER_KILLS/SWITCHES/遥测 total 快照同窗——B12/B13 单环 + BKL 写者串行 = 断言面与单核同构）+ 计数快照走原子读（A1/A2/A12/I50——锁外残余读者只剩原子面）；忙等空转在窗外；打印走打印锁 |
-| F38 | 各内核任务尾 exit_current 直调（~15 处） | main.rs:1484/:1509/:1570/:1632/:1682/:1728/:2092/:2850 等 | 不持锁 | **零改动**：放锁统一在 :383 单点 + Task 位分诊（§2.3——非持锁者放锁幂等跳过） |
+| F38 | 各内核任务尾 exit_current 直调（~15 处） | main.rs:1484/:1509/:1570/:1632/:1682/:1728/:2092/:2850 等 | 不持锁 | **零改动**：放锁统一在 :1790 单点〔立稿 `:383`〕 + Task 位分诊（§2.3——非持锁者放锁幂等跳过） |
 | F39 | task_intent_probe 扫描包络 | main.rs:2261-2289（for_each_sleeper 断言 :2277 + INTENT_* 计数读） | 同核屏蔽窗 | **包络升级 klock**（B16 同族——for_each_sleeper「IRQ 屏蔽窗」契约双核升格锁窗）；计数读走原子（I50） |
 | F40 | task_ai_probe 扫描包络 | main.rs:2712-2725（64 轮 for_each_sleeper 循环——与 CPU1 tick 的 expire_timeouts 同扫 SLEEPQ） | 同上 | **包络升级 klock**（B16——S-2b 副核真跑 tick 后「本核屏蔽挡不住他核走查」即活面） |
 | F41 | ai_demo policy::bind/unbind | main.rs:2653-2669（写 policy.rs:45 `static mut TABLE`） | 同核屏蔽窗 | **包络升级 klock**：TABLE 写与 CPU1 tick 锁窗内 pick_next→policy::apply（policy.rs:81 读）构成跨核竞速——写点入锁窗即 BKL 串行 |
@@ -118,7 +119,7 @@
 | # | 项 | 位置 | 现访问纪律 | 处置档 |
 |---|----|------|-----------|--------|
 | G43 | uart_putc/puts/hex64/put_dec 底座 | uart.rs:68-78（MMIO 逐字节直写） | 单写者 | **打印锁（PRINT_LOCK）**：TX 自旋锁、粒度 = **整条消息**（行完整性）、const-init（boot 最早打印前可用）、嵌套次序 **KERN→PRINT 单向**（持 KERN_LOCK 者可打印，持 PRINT_LOCK 者禁再取 KERN_LOCK）、**PANIC bypass**（panic 路径绕锁直写 + 关中断一次性防重入——panic 于持锁中不死锁；SMP halt 只停本核 v1 接受，IPI 停核挂 v2）。**irqsave 纪律（审查实抓的死锁面）**：任务态取锁前 save DAIF.I + disable、放锁后 restore（Linux `spin_lock_irqsave` 同构）；IRQ 上下文天然 PSTATE.I=1 直接 acquire——反例死锁形态 = 任务态**裸持** PRINT_LOCK 打印者被本核 tick 打断 → on_irq_tick 的 `switches=` 行（IRQ 上下文）自旋于被中断者持有的锁 → **同核硬死锁**（IRQ 上下文不可抢占、持锁者冻结直至 tick 返回——间歇性、全系统冻结面）。**拼行 API**：`with_print_lock(closure)` 唯一入口形态——多调用整行（BENCHRT 七调 main.rs:2830-2842、BENCHWAKE 十二调 user.rs:1301-1319、AIDEMO 行 main.rs:2685-2691、矩阵任务行、TERM kill 行 syscall.rs:1228-1245）一律经 closure 整行原子 + irqsave 一次成对（裸 TTAS 无此形态即埋同核死锁 + 双核撕行两个雷） |
-| G44 | IRQ/异常上下文打印者 | tick `switches=` 行 sched.rs:1213-1218 / 未知源 loud trap.rs:428-440 / dump 族 trap.rs:344-382 / TERM kill 行 syscall.rs:1228-1245 | 屏蔽窗 | 打印锁内可同锁论证——临界区 = TX FIFO 就绪轮询，不睡眠、长度有界（FIFO drain 速率界）；**同核安全性来源分层**（审查修正：不可笼统说「持锁期本核 IRQ 不可达」——那只对 IRQ 态持有者成立）：IRQ 上下文持有者天然本核 IRQ 不可达（入口 PSTATE.I=1）；**任务态持有者靠 G43 irqsave 纪律**封死「持锁期被本核 tick 打断」窗；KERN_LOCK 持有者（SVC 入口硬件屏蔽 / klock_enter 屏蔽）同理本核不可打断；跨核自旋等对方 drain 有界（持锁者永不睡 §3 + 临界区有界）；console drain 的 256B 段按「一整段一条消息」粒度入锁 |
+| G44 | IRQ/异常上下文打印者 | tick `switches=` 行 sched.rs:95-99（`bump_switches` 内 `print_lock_raw` 后，立稿 `:1213-1218`）/ 未知源 loud trap.rs:719-741（立稿 `:428-440`）/ dump 族 trap.rs:530-574（立稿 `:344-382`）/ TERM kill 行 syscall.rs:2675-2697（立稿 `:1228-1245`） | 屏蔽窗 | 打印锁内可同锁论证——临界区 = TX FIFO 就绪轮询，不睡眠、长度有界（FIFO drain 速率界）；**同核安全性来源分层**（审查修正：不可笼统说「持锁期本核 IRQ 不可达」——那只对 IRQ 态持有者成立）：IRQ 上下文持有者天然本核 IRQ 不可达（入口 PSTATE.I=1）；**任务态持有者靠 G43 irqsave 纪律**封死「持锁期被本核 tick 打断」窗；KERN_LOCK 持有者（SVC 入口硬件屏蔽 / klock_enter 屏蔽）同理本核不可打断；跨核自旋等对方 drain 有界（持锁者永不睡 §3 + 临界区有界）；console drain 的 256B 段按「一整段一条消息」粒度入锁 |
 
 ### H. boot 窗口（结构性单核，零改动）
 
@@ -151,7 +152,7 @@ release(): store(false, Release)
 ```
 
 - **屏障论证——不手写 dmb/dsb**：`Acquire`/`Release` 序在 aarch64 映射为 LL/SC 的 LDAXR/STLXR（带 acquire/release 语义的独占访问），临界区与锁外访问的序由这两个序语义保证——手写 dmb 属重复发明。cortex-a72 无 LSE（ARMv8.0——outline-atomics 先例），`compare_exchange` 走 LL/SC 循环正确；内层 `load(Relaxed)` 只探测释放、不参与序。**dsb 唯一保留场景** = S-1 门铃序（store→dsb sy→sev，smp.rs:408-418）——KERN_LOCK 不经邮箱传递，acquire 本身即同步点，无需 dsb。
-- **TAS vs TTAS vs wfe 裁决**：TAS（每轮 compare_exchange）= 争用时 LL/SC 对失败重试风暴、TCG 下每轮走原子慢路径；**TTAS** = 等 holder 释放期间只本地缓存行自旋 + `spin_loop()` hint，释放时一次 Acquire CAS——**选 TTAS**。**wfe/sev 否决**：TCG 的 `wfe` = 立即返回的 hint（S-1 spins 疯涨、拖主核 ~40% 吞吐实测——CLAUDE.md Gotchas），wfe 环在 QEMU 上退化为忙转还多一层跳转；真机 wfe 需 DSB 门铃序配套。按「少发明原语」（测试策略-v1.0.md:35-38 纪律③）E0 用纯 TTAS——若出现长自旋即 E0 违约信号（临界区 = syscall 主体本该短，§6 R1 观测面）。
+- **TAS vs TTAS vs wfe 裁决**：TAS（每轮 compare_exchange）= 争用时 LL/SC 对失败重试风暴、TCG 下每轮走原子慢路径；**TTAS** = 等 holder 释放期间只本地缓存行自旋 + `spin_loop()` hint，释放时一次 Acquire CAS——**选 TTAS**。**wfe/sev 否决**：TCG 的 `wfe` = 立即返回的 hint（S-1 spins 疯涨、拖主核 ~40% 吞吐实测——CLAUDE.md Gotchas），wfe 环在 QEMU 上退化为忙转还多一层跳转；真机 wfe 需 DSB 门铃序配套。按「少发明原语」（测试策略-v1.0.md:37-40 纪律③）E0 用纯 TTAS——若出现长自旋即 E0 违约信号（临界区 = syscall 主体本该短，§6 R1 观测面）。
 - **const-init**：`static` + `AtomicBool::new(false)` 常量初始化——无 init 调用，boot 最早路径（含 ktest/bench 窗）即可用；单核非竞争路径 = 每次 SVC 一对原子操作的开销。
 - **放置与依赖方向**：原语落 `arch/`（hal）——sched 与 kernel 都可引用的最底层。但 **sched 是架构无关 crate**（CLAUDE.md「架构无关优先」）不直接引 arch 符号：sched 侧切换原语的放/取舞蹈经**函数指针槽**注入（`sched::set_klock_ops`——EXIT_HOOK sched.rs:361 / irq_dispatch main.rs:1367 同款先例），kernel main 在 ktest 前安装；槽空 = 直通零开销（null-safe，覆盖 install 前窗口）。打印锁同文件伴生（独立实例 + panic bypass 通道），调用面直引（kernel/主核侧）。
 
@@ -159,9 +160,9 @@ release(): store(false, Release)
 
 | 入口/语境 | 取锁点 | 放锁点 |
 |-----------|--------|--------|
-| SVC（EL0/EL1 两路汇流） | arch/aarch64/src/syscall.rs:47-58 dispatch 内、handler 调用前——**单点覆盖两向量入口**（trap.rs:275/:323 EC 0x15 臂零改动） | dispatch 返回后、`regs[0]` 写回（:56）前后——栈写不触共享结构 |
-| `-> !` 退出（0x33/0x36） | 同上（进入时取） | **sched.rs:383 单点**（EXIT_HOOK 之后、context_switch :384 之前；handler 尾 = 不可达死码勿补放——Plan B v0.5） |
-| EL0 致命 fault kill 链 | trap.rs exception_sync_el0 fault 臂（:328-341）入口、dump 前——与 SVC 同构（硬件 PSTATE.I=1、不睡眠） | 同 :383（共用尾） |
+| SVC（EL0/EL1 两路汇流） | arch/aarch64/src/syscall.rs:70-110 dispatch 内、handler 调用（:86）前——**单点覆盖两向量入口**（trap.rs:364/:432 EC 0x15 臂零改动，立稿时 `:275/:323`） | dispatch 返回后、`regs[0]` 写回（:108，立稿 `:56`）前后——栈写不触共享结构 |
+| `-> !` 退出（0x33/0x36） | 同上（进入时取） | **sched.rs:1790 单点**〔立稿时 `:383`——同日 `d1cf130a2` 段 A 落码时实落 `:494`，其后下移〕（EXIT_HOOK 之后、context_switch :1792 之前；handler 尾 = 不可达死码勿补放——Plan B v0.5） |
+| EL0 致命 fault kill 链 | trap.rs exception_sync_el0 fault 臂（:437-527，立稿时 `:328-341`）入口、dump 前——与 SVC 同构（硬件 PSTATE.I=1、不睡眠） | 同 :1790（共用尾） |
 | IRQ tick | on_irq_tick 入口（:1186） | :1221（switch :1222 前）；**切走后不重取**（被打断者可被抢占 = 不在屏蔽窗 = 不持锁） |
 | IRQ RX（rx_irq_notify） | notify 入口（:1791）——仅 wake_matching 段 | notify 尾 |
 | 内核任务直调点（F31-F36/F39-F42） | `klock_enter()`（= 屏蔽 IRQ + 取锁 + 置 Task 位，一次完成） | `klock_exit()` 对称 |
@@ -172,8 +173,8 @@ release(): store(false, Release)
 
 **双入口汇流（S-2 最难点——侦察② §0 结论 4）**：`block_current` 同时被 SVC 路径（syscall.rs:370/:1809/:1941，持锁）与内核任务直调（main.rs 八处，不持锁）调进同一函数——非重入自旋锁在函数内「无脑取锁」= 自死锁。**裁决：Task 携带 `klock_window: bool` 位**：
 
-- 语义 = 「本任务当前处于持锁义务窗」**随任务走**（不放 per-CPU）：新任务 trampoline 起步 IRQ 未屏、天然无锁（task.rs:141-158，:154 `msr daifclr,#2`——侦察① §2 已核，无需出生路径补锁）；wait 多轮睡眠的重复放/取靠随 Task 位不错配（侦察② #34 指出的 R5 面）。
-- 置位/清位：arch dispatch 取锁时置、放锁清；`-> !` :383 放锁清；`klock_enter/exit` 对称。
+- 语义 = 「本任务当前处于持锁义务窗」**随任务走**（不放 per-CPU）：新任务 trampoline 起步 IRQ 未屏、天然无锁（arch/aarch64/src/task.rs:306-323，:319 `msr daifclr,#2`；立稿时 `:141-158`（`:154`）——侦察① §2 已核，无需出生路径补锁）；wait 多轮睡眠的重复放/取靠随 Task 位不错配（侦察② #34 指出的 R5 面）。
+- 置位/清位：arch dispatch 取锁时置、放锁清；`-> !` :1790 放锁清；`klock_enter/exit` 对称。
 - sched 切换原语内分诊（经 §2.1 槽，5 原语集中实现）：切前「位=1 则 release」、切回「位=1 则 reacquire」——**~31 个 syscall handler 零改动**；直调睡者在包络内置位 → 切前放/醒后取同样正确（**悬垂持锁者睡去 = 跨核死锁面结构性封死**）；非持锁者（F38 任务尾、ktest 手搭）位=0 → 放锁幂等跳过。
 - **方案 B（KERN_LOCK + SCHED_RAW 双锁）否决理由**：两锁单向嵌套 = 第二套原语发明（违纪律③）；SCHED_RAW 只盖队列手术、不盖 wait 重验的 signal_state 对象读——还得把语义面加回锁 = 分层收益为负；方案 A 的 sched「长出锁知识」经槽注入保持在位分层（EXIT_HOOK 同款张力先例）。
 
@@ -200,8 +201,8 @@ release(): store(false, Release)
 
 | # | 锚 | 动作 |
 |---|-----|------|
-| 3.1-1 | arch/aarch64/src/syscall.rs:47-58（nr 界检 :50、handler :52、写回 :56） | :52 前 acquire + 置 Task 位；:56 前后 release + 清位——EL0（trap.rs:325）与 EL1（:277）两入口单点覆盖 |
-| 3.1-2 | trap.rs exception_sync_el0 fault 臂 :328-341 | dump（:329-331）前 acquire；kill 链走 :383 收口（dump 打印 = KERN→PRINT 单向嵌套） |
+| 3.1-1 | arch/aarch64/src/syscall.rs:70-110（nr 界检 :78、handler :86、写回 :108；立稿时 `:47-58`，界检 `:50`、handler `:52`、写回 `:56`） | :86 前 acquire + 置 Task 位（现行 `svc_enter_class` :85）；:108 前后 release + 清位（现行 `svc_exit_class` :87）——EL0（trap.rs:432，立稿 `:325`）与 EL1（:364，立稿 `:277`）两入口单点覆盖 |
+| 3.1-2 | trap.rs exception_sync_el0 fault 臂 :437-527（立稿时 `:328-341`）| dump（:504-505，立稿时 `:329-331`）前 acquire（现行 `svc_enter` :503）；kill 链走 :1790 收口（dump 打印 = KERN→PRINT 单向嵌套） |
 | 3.1-3 | sched.rs on_irq_tick :1186 入口 | acquire；:1221 release；:1222 切走后不重取（被打断者不持锁） |
 | 3.1-4 | main.rs rx_irq_notify :1791 | wake_matching 段（:1799）acquire/release 短窗（同核自旋不可能性论证 = E27） |
 | 3.1-5 | F31-F42 直调点 | `klock_enter/klock_exit`（§2.3） |
@@ -210,14 +211,14 @@ release(): store(false, Release)
 
 | # | 路径 | 入口 | 放锁点 |
 |---|------|------|--------|
-| 3.2-1 | `process_exit`(0x33) | syscall.rs:1115-1134 → kill_all(:1131) → exit_current_with(:1133) | **sched.rs:383**：EXIT_HOOK/task_exit_hook（:361-365，syscall.rs:1080-1113——wake_matching/ht.drain 必须在锁内）+ dequeue/reapq_push/pick/arm_slice/CURRENT/note_switch（:366-382）全在锁内；放锁后仅剩 context_switch 纯 asm 不触共享 |
-| 3.2-2 | `thread_exit`(0x36) | syscall.rs:1136-1143 | 同 :383 |
-| 3.2-3 | EL0 fault kill 链 | trap.rs:336-339 → user_fault_exit（sched.rs:337-347） | 同 :383（USER_KILLS/LAST_KILLED 写在锁内、随 A12 原子化；dump 打印走打印锁） |
-| 3.2-4 | 内核任务直调 exit_current（~15 处） | main.rs 各任务尾 | 同 :383（Task 位=0 幂等跳过；直调点零改动 F38） |
-| — | `process_terminate`(0x39) 返回型 | kill_all 后正常返回 | **不经 :383**——锁内跑完杀链、dispatch 尾正常放（不误伤） |
-| — | halt 面（unexpected/fatal） | trap.rs:374-382 等 | 机器已停不放（全核冻结面非 S-2 对象） |
+| 3.2-1 | `process_exit`(0x33) | syscall.rs:2466-2485（立稿时 `:1115-1134`）→ kill_all(:2483，立稿 `:1132`) → exit_current_with(:2485，立稿 `:1134`) | **sched.rs:1790**〔立稿时 `:383`〕：EXIT_HOOK/task_exit_hook（:1724-1728，立稿 `:361-365`；syscall.rs:2396-2465（立稿时 `:1080-1113`）——wake_matching/ht.drain 必须在锁内）+ dequeue/reapq_push/pick/arm_slice/CURRENT/note_switch（:1733-1784，立稿 `:366-382`）全在锁内；放锁后仅剩 context_switch 纯 asm 不触共享 |
+| 3.2-2 | `thread_exit`(0x36) | syscall.rs:2487-2495（立稿时 `:1136-1143`）| 同 :1790 |
+| 3.2-3 | EL0 fault kill 链 | trap.rs:522-525（立稿时 `:336-339`）→ user_fault_exit（sched.rs:1673-1683，立稿 `:337-347`） | 同 :1790（USER_KILLS/LAST_KILLED 写在锁内、随 A12 原子化；dump 打印走打印锁） |
+| 3.2-4 | 内核任务直调 exit_current（~15 处） | main.rs 各任务尾 | 同 :1790（Task 位=0 幂等跳过；直调点零改动 F38） |
+| — | `process_terminate`(0x39) 返回型 | kill_all 后正常返回 | **不经 :1790**——锁内跑完杀链、dispatch 尾正常放（不误伤） |
+| — | halt 面（unexpected/fatal） | trap.rs:567-574 `exception_unexpected`，立稿时 `:374-382` | 机器已停不放（全核冻结面非 S-2 对象） |
 
-**handler 尾补放 = 不可达死码**（`-> !` 经 context_switch 切走不归，arch/syscall.rs:52-56 写回结构性不可达——Plan B v0.5）：放锁只落 :383 一处。
+**handler 尾补放 = 不可达死码**（`-> !` 经 context_switch 切走不归，arch/syscall.rs:108 写回结构性不可达〔立稿时 `:52-56`〕——Plan B v0.5）：放锁只落 :1790 一处。
 
 ### 3.3 边界③——睡眠点放锁/醒后重取清单（逐 file:line）
 
@@ -237,7 +238,7 @@ release(): store(false, Release)
 | yield_now | :296 | :295 | :297 | reap_drain（:303）需再入锁窗（drain 摸分配器 D23）再放 |
 | block_current | :835 | :834（note_sleepq_changed :833 之后） | :836 | 双入口按 Task 位分诊；wait 重验循环 = 每轮一对 |
 | try_preempt | :1000 | :999 | :1001 | find_single_waiter/fast_wake 指针「同锁窗有效」（B15）；切回后遥测计数在重取后的锁内 |
-| switch_away_forever_with | :384 | :383（note_switch :382 后） | **无（不归）** | 边界②收口点 |
+| switch_away_forever_with | :1792（立稿时 `:384`） | :1790（立稿 `:383`；note_switch :1784 后，立稿 `:382`） | **无（不归）** | 边界②收口点 |
 | on_irq_tick | :1222 | :1221 | 无需 | 被打断者不持锁（§2.2） |
 
 **直调睡点**（F31-F33）：包络置位 → block_current 内位分诊自动舞蹈；rt_probe 例外顺序「切回 → 读 wake_vct（:2800）→ 重取锁」。
@@ -248,13 +249,13 @@ release(): store(false, Release)
 
 - KERN_LOCK 把「两核并发进内核」归约为「单核串行进内核」——每个锁窗 = 一个**不可分割段**；睡眠点放锁 = 单核「让出 CPU」的同构（锁窗边界即让出点）。**不是**「逐字节串行」（锁窗内指令序、锁窗间交错序仍由调度决定），**也不是**「时序确定」（TCG 双核时序确定性更差——母案 §5）。
 - 推论一：单核下一切成立的不变量（ktest 断言、integrity_check、fastpath 指针契约、PI 语义——母案 §1.2「BKL 下语义不变」）在 E0 双核下逐条保持；契约注释从「IRQ 屏蔽窗内有效」改「KERN_LOCK 锁窗内有效」（注释对齐面，侦察⑤ E4——ktest J/L 段随实施刀对齐，行为零变化）。
-- 推论二：**放锁后零共享触达**是本口径的执法面——dispatch 尾收口点后仅剩 TrapFrame 栈写、:383 后仅剩 context_switch asm；后续任何「dispatch 尾打印/切换前遥测」即破不变量（§6 R8 注释立法）。
+- 推论二：**放锁后零共享触达**是本口径的执法面——dispatch 尾收口点后仅剩 TrapFrame 栈写、:1790 后仅剩 context_switch asm；后续任何「dispatch 尾打印/切换前遥测」即破不变量（§6 R8 注释立法）。
 
 ## §4 拆步（每步独立可验收）
 
 | 步 | 内容 | 验收命令 | 预期 |
 |----|------|----------|------|
-| **S-2a 锁底座 + 单核零扰动 + 裸相** | kern_lock.rs（TTAS + PRINT_LOCK + panic bypass + irqsave/拼行 API G43/G44）+ arch dispatch 取放 + sched 槽 + Task 位 + 五切走点舞蹈（§3.3 表）+ `-> !` :383 + 直调包络升级（F31-F36/F39-F42）+ 前置件两件（计数/kill 计原子化 / CPU0 块 + LAST_VCT per-CPU）+ D24/I50 读侧原子化；**gate 不置位（副核维持 park）** | `just smoke`（八跑）+ `just smoke-smp`（S-1 形态不扩）+ `just test-host` + `just abi-check` + `just build-release`（release 链接守卫 + assert-flip——新增 arch 文件的 ADRP 面）+ `python3 tools/bench.py --icount` 双跑 | 主 smoke 八跑全绿**零漂移**（锁 = 单核非竞争纯开销；BENCH 3x 宽松因子门禁吸收——首跑盯）；smoke-smp 裸相 26 + `SMP ok ncores=2` 照旧（副核 park、锁在单核跑）；icount 双跑同值后 `--update` 基线刷新 diff 随源入册（S-1 先例——锁原子序进 SVC 入口 = 每 syscall 指令数变，L2 门禁必动） |
+| **S-2a 锁底座 + 单核零扰动 + 裸相** | kern_lock.rs（TTAS + PRINT_LOCK + panic bypass + irqsave/拼行 API G43/G44）+ arch dispatch 取放 + sched 槽 + Task 位 + 五切走点舞蹈（§3.3 表）+ `-> !` :383〔立稿位，现 `:1790`〕+ 直调包络升级（F31-F36/F39-F42）+ 前置件两件（计数/kill 计原子化 / CPU0 块 + LAST_VCT per-CPU）+ D24/I50 读侧原子化；**gate 不置位（副核维持 park）** | `just smoke`（八跑）+ `just smoke-smp`（S-1 形态不扩）+ `just test-host` + `just abi-check` + `just build-release`（release 链接守卫 + assert-flip——新增 arch 文件的 ADRP 面）+ `python3 tools/bench.py --icount` 双跑 | 主 smoke 八跑全绿**零漂移**（锁 = 单核非竞争纯开销；BENCH 3x 宽松因子门禁吸收——首跑盯）；smoke-smp 裸相 26 + `SMP ok ncores=2` 照旧（副核 park、锁在单核跑）；icount 双跑同值后 `--update` 基线刷新 diff 随源入册（S-1 先例——锁原子序进 SVC 入口 = 每 syscall 指令数变，L2 门禁必动） |
 | **S-2b 副核参与 + rootfs 相 + 并发金丝雀** | gate 置位 + secondary_main（指针字 + blr + 门控唤醒探测环 §2.3）+ PPI27/副核 arm_slice + pick 过滤（pinned!=0）+ CURRENT per-CPU 访问器（空态契约）+ 主核 idle 改形（§2.3）+ PAR 金丝雀（§5.2）+ smoke-smp rootfs 相 harness（§5.1）+ §5.4 帽 ×2 账面（22 笔） | `just smoke-smp`（扩相：裸 + rootfs 双相）+ `just smoke`（主八跑）+ `just test-host` + `just run-el2` | smoke-smp：裸相 27 + `SMP ok` + **rootfs 相 45 全绿** + PAR 活证（**2026-11-01 验收翻转**：`PAR absent` 行诊断尾 `d1=` 非零即副核 park 派发活证——限频占空比下 witness 不作验收门；`PAR ok c0=… c1=…` 提前命中 = 超预期放行）；主 smoke 零漂移（单核非竞争路径不变）；rootfs 生态面（bsh/uu/THR/MMP/CLK/POLL…）在 -smp 2 全绿 = E0 语义等价的端到端证据。**首跑实录**：R3 三数 boot 6s/金丝雀 ≈0s/行/rootfs 129s——全远低帽 70% 线免升档；PAR witness 限频下仍提前命中（c0=256 c1=2） |
 
 拆步缝 = gate（§2.3）：S-2a 全部改动单核可证；S-2b 才引入第二写核——问题域不混、回退面干净（gate 不置即回 S-2a 形态）。
@@ -279,7 +280,7 @@ release(): store(false, Release)
 
 - **裁决 = 选项 D1（per-CPU 计数见证，内核侧）**：SmpCpu 块加 per-core `el0_ticks`（本核 tick 采样时 CURRENT 为 EL0 用户任务的技术数）+ `switches_local` + `last_task`（tick 采样记本核当前任务 id）——**本核只写本核块**（per-CPU by construction 免锁；与 §2.2 对表不冲突——PAR 见证是本核私有观测数据，非共享内核状态，母案「IRQ 侧收 per-CPU-only」偏好在这类数据上成立）。
 - **粘性 witness 位**：core0 tick 见自身=T1 且读 core1 `last_task==T2` 时单向置位——只在与件观察时置位、无 false-positive；false-negative（采样错过重叠窗）由持续运行的矩阵任务群 + 阈值窗口兜底。内存状态断言非竞速（侦察⑤ D0-6：S-1 SmpReport/哨兵 's' 同形态先例）。
-- **标记形态**：`PAR ok c0=<el0_ticks0> c1=<el0_ticks1>`——打印任务（checkpoint 形态，**spawn_with_tag 私有表**——B13 铁律；ncores==2 才 spawn = 单核相零漂移自动成立）；断言 = 双核 el0_ticks ≥ 阈值 + witness 位置位（阈值首跑定标、宽松下界——TCG 慢夜漂移免疫；计数/旗标谓词，非时序——测试策略-v1.0.md:86 口径）。
+- **标记形态**：`PAR ok c0=<el0_ticks0> c1=<el0_ticks1>`——打印任务（checkpoint 形态，**spawn_with_tag 私有表**——B13 铁律；ncores==2 才 spawn = 单核相零漂移自动成立）；断言 = 双核 el0_ticks ≥ 阈值 + witness 位置位（阈值首跑定标、宽松下界——TCG 慢夜漂移免疫；计数/旗标谓词，非时序——测试策略-v1.0.md:89 口径）。
 - **话术限定（B19）**：无 affinity/getcpu（ABI 无此号；MPIDR_EL1 EL0 读 = 陷阱）下只能诚实断言「双核都执行过用户任务 + tick 粒度重叠见证」；严格钉核断言留 S-3（per-CPU runqueue + 放置）。
 - **反选项/可选项记录**：D3（console 输出来源核标记）**否决**——console 行汇到钉核 0 的 console 任务，不反映生产者所在核，零鉴别力；D2（共享 VMO 双任务进度见证）**可选不强制**——单核抢占交错也能过，证的是用户态共享面正确性非「同时执行」，与 D1 互补、按需追加。母案 §5 四件清单中 canary 页归 S-4、分配器完整性跨核探针归 S-5、ping-pong 对在无 affinity 下无法保证每核一个（以 D1 替代）——按拆步表归后续刀。
 - **打印任务行为面（审查 accept 补——「观测窗没等到」与「真单核执行」要可区分）**：spawn 后每 2s 巡一轮双核块（klock 短窗读快照 + witness 位），60s 预算；预算内 witness 置位且双核 el0_ticks ≥ 阈值 → 打 `PAR ok …`；预算尽未见 → 先打一行降级诊断 `PAR: no-witness c0=<n> c1=<n>` 再退出（THR `eco: thr exit <n>` 降级行先例形态）——裸 FAIL 不带现场数据即丢「问题在参与面还是观测面」的第一手证据。
@@ -310,15 +311,15 @@ boot 序铁锚：ktest（main.rs:451）→ sched::init（:473）→ bench → �
 | R5 | Task 位错配（多轮睡眠重复放/取、trampoline 出生态、直调包络漏置位） | 位随 Task 走 + 出生 0 + 包络对称置清——§2.3 三处不变量注释立法 |
 | R6 | ktest 契约面「屏蔽窗」表述过时 | 注释对齐随实施刀（行为零变化，侦察⑤ E4）；§3.4 已给等价口径 |
 | R7 | smoke-smp rootfs 相 20-25min worst | 不进 CI（挂 S-5 G2 过关再议——母案 §4/§5）；周跑/手跑 soak 化 |
-| R8 | 「放锁后零共享触达」被后续提交无声破环 | dispatch 尾/:383/两收口点注释立法（CLAUDE.md Gotchas 随实施刀增补——本立稿不动） |
+| R8 | 「放锁后零共享触达」被后续提交无声破环 | dispatch 尾/:383〔立稿位，现 `:1790`〕/两收口点注释立法（CLAUDE.md Gotchas 随实施刀增补——本立稿不动） |
 | R9 | watchdog 断言形态（遥测环走查 check/wake_check 单调）误报 | 环走查入 KERN_LOCK 短窗（F37——与 B12/B13 锁窗写者 BKL 串行，断言面与单核同构）+ 计数快照原子读（A1/A2/A12/I50）；首跑定标复核 |
 | R10 | 副核 32KiB boot 栈深度（真 SVC 深路径 + IRQ 嵌套；栈含主核 boot 残留但单写者复用已核——boot.rs:93-94） | 首跑栈水位探针；**触发器** = 水位 >24KiB（75%）或任何副核栈溢出 dump（FAR 落栈界）⇒ 换 64KiB 专属栈（.bss.boot 段） |
 | R11 | bringup 5s 心跳窗（smp.rs:370/:419）在双核慢夜 + 更重内核下不够 | S-1 实测默认机型 OK；**触发器** = `SMP ok` 行 5s 心跳窗超时（hb2 timeout FAIL 形态）⇒ 5s→10s 一处定值改（同 §5.4 口径，不牵连他帽） |
 
 **kill criteria（双线并引，不互相替代）**：
 
-- **S-2 单刀冻结线（Station-2 形）**：连续两提交周期 >50% 主线工时投入 S-2 未收官 → 冻结顺延（`docs/VM里程碑设计草案-v1.0.md:148`——本刀处于 VM 里程碑 Station 语境的任务书线）。
-- **SMP 线整体冻结线（母案）**：SMP 线占用 >20% 主线工时且无对应里程碑产出 → 回单核冻结（`docs/SMP设计草案-v1.0.md:259-260`）。
+- **S-2 单刀冻结线（Station-2 形）**：连续两提交周期 >50% 主线工时投入 S-2 未收官 → 冻结顺延（`docs/VM里程碑设计草案-v1.0.md:150`——本刀处于 VM 里程碑 Station 语境的任务书线）。
+- **SMP 线整体冻结线（母案）**：SMP 线占用 >20% 主线工时且无对应里程碑产出 → 回单核冻结（`docs/SMP设计草案-v1.0.md:269-270`）。
 
 ## §7 遗留与 S-3 交接口
 
@@ -326,7 +327,7 @@ boot 序铁锚：ktest（main.rs:451）→ sched::init（:473）→ bench → �
 - **留给 S-3**：per-CPU RUNQUEUE/负载均衡/放置、IPI/SGI（R2 根治 + tickless idle 恢复）、CURRENT 真体化（S-2b 访问器为过渡形态）、tick 面最终形态（S-2 tick 仍全局锁窗——per-CPU 化随 runqueue 走；**LAST_VCT/CPU0 块已随本刀前置件 2 收账**）、遥测双环 per-CPU 化（母案 E1 原位——BKL 下单环锁窗串行即正确，per-CPU 是拆锁后的并行化前提）、`frames()` 类型面真修（D25）、Event.signals AtomicU64 化（C21 备选）、打印锁争用剖面（A/B 矩阵高频面——真机数据后再裁）。
 - **留给 S-4**：TLB shootdown、canary 页金丝雀（母案 §5 清单归位）。
 - **留给 S-5**：分配器完整性跨核探针、lockdep（非目标重申）、G2 过关判定（「负载均衡对/shootdown 对/无竞态」全绿才是 G2）。
-- **文档义务**：实施刀落地时 CLAUDE.md Gotchas 增补锁纪律三条（持锁永不睡永不切 / `-> !` :383 单点放锁 / 放锁后零共享触达）；进展追记 `docs/阶段沿革.md`（本立稿不回写任何代码/CLAUDE 面）。
+- **文档义务**：实施刀落地时 CLAUDE.md Gotchas 增补锁纪律三条（持锁永不睡永不切 / `-> !` :383 单点放锁〔立稿位，现 `:1790`〕 / 放锁后零共享触达）；进展追记 `docs/阶段沿革.md`（本立稿不回写任何代码/CLAUDE 面）。
 
 ---
 

@@ -17,21 +17,39 @@
 
 pub mod abipr;
 pub mod args;
+pub mod copypack;
 pub mod efiboot;
 pub mod gates;
+pub mod imgexec;
+pub mod imglaunch;
+pub mod legexec;
 pub mod live;
 pub mod load;
 pub mod markers;
+pub mod orchestr;
+pub mod pipeline;
 pub mod reconcile;
+pub mod runner;
+pub mod selftest;
+pub mod sigclean;
+pub mod smokeexec;
+pub mod smokeload;
 pub mod t2;
+pub mod t2echo;
 pub use abipr::{abi_level, img_pr_check};
 pub use args::{resolve_args, ArgsOutcome, Mode, Resolved};
 pub use gates::{gate_log_name, host_gates, GateOutcome};
 pub use live::build_live_tsv;
 pub use load::{dry_echo, load_entries, LoadOutcome};
 pub use markers::{assert_marker, exit_code, reconcile, result_text, tail_lines_verdict, verdict_line, ReconcileOutcome, ResultInput};
+pub use selftest::{final_lines, format_diff_head, format_tail2, leg, live_count_leg, snapshot_cmp_leg, t1_meta_expect, t2_meta_expect, t2_mut_drop_case, t2_mut_rename_op, LegBook, LegOutcome};
+pub use smokeload::{concat_corpus, count_nonempty, n_logs, serial_log_paths};
+pub use orchestr::{run_pack, sha256_of, ImageInput, PackInput, PackOutcome};
+pub use pipeline::{gate_log, no_serial_logs_line, run_image, run_standard, ImageArmInput, PipelineOutcome};
+pub use copypack::{boot_name, cleanup_paths, copy_plan_image, copy_plan_standard, CopyPlan};
 pub use reconcile::{reconcile_t2, ReconcileReport};
 pub use t2::{check_t2, parse_frozen_toml_t2, T2Contract, T2Doc, T2Val};
+pub use t2echo::{t2_dry_echo, t2_load, t2_pass_line, t2_run_head};
 
 use std::collections::HashSet;
 

@@ -8,7 +8,7 @@
 //!   → TTBR0 现读 asid → vmar 反查登记表 → demand 区间命中
 //!   → 武装请求面（零分配单槽）→ 唤 pager → block_current 睡 fault 键
 //! pager（内核任务）poll-first 收请求
-//!   → supply_page（pt_lock 窗 commit + 填叶 + tlbi + broadcast）
+//!   → supply_page_global（pt_lock 窗 commit + 填叶 + tlbi + broadcast）
 //!   → 经 VMO direct map 写 magic → wake faulter → 回睡
 //! faulter 醒（block_current 返回）→ 探针返 true → eret 重试（ELR 不动）
 //!   → 读到 magic → 自证 → `DPG ok`
@@ -19,9 +19,10 @@
 //! 深度帽/多 faulter 面 = G4-3 压测档。
 //!
 //! 死锁防线（G4-1 三镜 P1-1/P2-2① 修后口径）：探针**两段式 klock 窗**——
-//! same-EL 同步异常不自动屏蔽 PSTATE.I（硬件只在 taken-to-higher-EL 置位；
-//! trampoline `daifclr,#2` 起步即解蔽），klock_enter = disable_irq + 全谱
-//! 结构锁即 block_current 契约的「显式 disable_irq」。第一段 asid 反查留
+//! 异常入 EL1 时硬件置 DAIF 全屏蔽（same-EL 与 lower-EL 同律），窗由
+//! `klock_enter_irqsave` 守卫取：disable_irq + 全谱结构锁即 block_current
+//! 契约的「显式 disable_irq」，出口恢复入口 DAIF——屏蔽态保持到 `eret`，出口
+//! 自证见 [`EXIT_IRQ_OPEN`]。第一段 asid 反查留
 //! KL 外（**hint-only**，G4-2 修批后口径——注销面已落，锁外读不保证指针
 //! 仍活，只作快路径 hint；miss 零锁即拒）；第二段（命中臂）全程 KL 窗
 //! ——**根槽 fresh 重查** + regions 权威重验（M-3 两段式纪律升格到根槽）
@@ -39,12 +40,12 @@
 //! 0x21/0x23 收货走 `el0_take_for(vd)` **属主过滤取**：错配窗 -EINVAL 让位
 //! 不消费（「错配消耗舞」修刀，详函数注）。
 
-use crate::mm;
 use crate::vmar::{self, Perm, Vmar};
 use crate::vmo::Vmo;
 use berry_hal_aarch64 as hal;
 use berry_mm::va::PAGE_SIZE;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 /// fault-in-fault 递归帽（草案 §2.2 防线 3，G4-3 落地）：per-CPU 深度 >N
 /// → panic fail loud——防线 1/2（pager AS 全 eager + 处理路径零分配零用户页
@@ -55,15 +56,25 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 /// 各自只占活跃窗瞬间，不灌计数；窗内深度 ≥2 只可能是真嵌套异常（防线破）。
 const DPG_DEPTH_CAP: u32 = 2; // 草案 N=2 起步：容忍一层嵌套，第三层响雷
 
-// per-CPU 深度（`cpu_id` 索引；Relaxed——异常上下文同核串行，跨核各自独立；
-// v1 双核定容，越界即 panic = 不存在配置的 fail loud）。
-static DEPTH: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+/// Lock Model #62 Wave 2C 修复：原 `[AtomicU32; 2]` 在 >=4 核 SMP 上 CPU 2+ 缺页必
+/// 越界 panic 且双核同行伪共享；升级为 64B 缓存行对齐数组（零伪共享、无越界崩溃）。
+///
+/// 槽宽 = `berry_sched::PERCPU_SLOTS`（2026-12-10 升宽三查③）：Wave 2CC 把槽宽
+/// 升到 32 时这里还另钉 16，16..31 号核经下方 `.min()` 折到 15 号槽——多核并发
+/// 缺页被记成同核嵌套，误响「fault-in-fault 深度 > 帽」雷。宽度本体单源
+/// `PERCPU_SLOTS`，这里不再钉常数（`.min()` 留作野核号护栏）。
+#[repr(align(64))]
+struct AlignedDepth(AtomicU32);
+
+const DPG_MAX_CPUS: usize = berry_sched::PERCPU_SLOTS;
+static DEPTH: [AlignedDepth; DPG_MAX_CPUS] = [const { AlignedDepth(AtomicU32::new(0)) }; DPG_MAX_CPUS];
 /// 峰值观测（活证面：正常链恒 1；boot 证据行 `DPG dm=` 读出，非 markers 面）。
 static DEPTH_MAX: AtomicU32 = AtomicU32::new(0);
 
 /// 探针入深（异常上下文，提交路径入口）：>帽 = 防线 1/2 破，panic 响雷。
 fn depth_enter() {
-    let d = DEPTH[hal::smp::cpu_id()].fetch_add(1, Ordering::Relaxed) + 1;
+    let cpu = hal::smp::cpu_id().min(DPG_MAX_CPUS - 1);
+    let d = DEPTH[cpu].0.fetch_add(1, Ordering::Relaxed) + 1;
     DEPTH_MAX.fetch_max(d, Ordering::Relaxed);
     assert!(
         d <= DPG_DEPTH_CAP,
@@ -75,7 +86,8 @@ fn depth_enter() {
 
 /// 探针出深（`block_current` 前/返回前各一次——shape (a) 睡不计）。
 fn depth_exit() {
-    DEPTH[hal::smp::cpu_id()].fetch_sub(1, Ordering::Relaxed);
+    let cpu = hal::smp::cpu_id().min(DPG_MAX_CPUS - 1);
+    DEPTH[cpu].0.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// faulter AS 内 demand 区间 VA（页 1——root Vmar 管辖界下界；本 AS 无其他
@@ -103,17 +115,274 @@ static DONE_KEY: u8 = 0; // faulter 自证毕停泊（无人唤醒——park 形
 static REQ_FAR: AtomicU64 = AtomicU64::new(0);
 static REQ_ASID: AtomicU16 = AtomicU16::new(0);
 static REQ_ARMED: AtomicBool = AtomicBool::new(false);
+/// Scheduler v2.0 Wave 3+4：EL1 按需调页器延迟隔离 boost 提示（由 [`probe`] 在
+/// `REQ_ARMED` Release 前写入，由 [`dpg_pager`] 在 Acquire 后消费并随供给闭环复原）。
+static REQ_BOOST_PRIO: AtomicI32 = AtomicI32::new(0);
+static REQ_BOOST_UCLAMP: AtomicU32 = AtomicU32::new(0);
+
+/// Scheduler v2.0 Wave 3+4：按需调页器（pager）延迟隔离 boost 提示。
+///
+/// 当高优或延迟敏感档（`prio_effective > 0 || intent_effective == INTENT_LATENCY_CRITICAL
+/// || intent_effective == INTENT_INTERACTIVE`）的 faulter 触发按需缺页时，
+/// 在 pager 唤醒路径记录并传递 faulter 的优先级 / 容量下限（`uclamp_min`）提示，
+/// 避免高优/交互任务因低优 pager 被压在小核或排在后台任务之后而产生尾部延迟抖动。
+///
+/// 零回归契约：普通 faulter（`prio_effective <= 0` 且非 LC/INTERACTIVE，包括 boot
+/// 自检的 `dpg_faulter`/`dpg_press` 与默认 `INTENT_UNSPECIFIED` 任务）返 [`Self::NONE`]，
+/// 指令流与既有 DPG/DPGPRESS/ktest 断言完全一致；全程零分配、零新锁。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PagerBoostHint {
+    pub prio: i32,
+    pub uclamp_min: u32,
+}
+
+impl PagerBoostHint {
+    pub const NONE: Self = Self { prio: 0, uclamp_min: 0 };
+
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        self.prio > 0 || self.uclamp_min > 0
+    }
+}
+
+/// 读取当前运行任务（faulter）的延迟隔离 boost 提示。
+///
+/// 仅当 faulter 具备 `prio_effective > 0 || intent_effective == INTENT_LATENCY_CRITICAL
+/// || intent_effective == INTENT_INTERACTIVE` 时返回有效提示；`cpu0_init`/`sched::init`
+/// 之前（ktest 窗）安全返回 [`PagerBoostHint::NONE`]。
+fn current_faulter_boost_hint() -> PagerBoostHint {
+    let Some(slot) = hal::smp::current_slot() else {
+        return PagerBoostHint::NONE;
+    };
+    // SAFETY: `current_slot()` 指向本核 `SmpCpu.current`；调用点位于 KL 全谱锁窗内，
+    // 非空指针即本核当前运行任务的稳定 TCB（只读字段，不改调度链表）。
+    let cur = unsafe { slot.read_volatile() as *const berry_sched::Task };
+    if cur.is_null() {
+        return PagerBoostHint::NONE;
+    }
+    // SAFETY: `cur` 非空且在当前核执行流中存活。
+    let t = unsafe { &*cur };
+    let is_urgent = t.prio_effective > 0
+        || t.intent_effective == berry_sched::INTENT_LATENCY_CRITICAL
+        || t.intent_effective == berry_sched::INTENT_INTERACTIVE;
+    if !is_urgent {
+        return PagerBoostHint::NONE;
+    }
+    let prio = if t.prio_effective > 0 { t.prio_effective } else { 0 };
+    let intent_floor = match t.intent_effective {
+        berry_sched::INTENT_LATENCY_CRITICAL => 512,
+        berry_sched::INTENT_INTERACTIVE => 256,
+        _ => 0,
+    };
+    let prio_floor = if prio > 0 { 512 } else { 0 };
+    let uclamp_min = t
+        .effective_uclamp_min()
+        .max(intent_floor)
+        .max(prio_floor)
+        .min(1024);
+    PagerBoostHint { prio, uclamp_min }
+}
+
+/// 在 pager 唤醒路径上传递延迟隔离 boost 提示（须在 KL 全谱锁窗内调用）。
+///
+/// - 若 `!hint.is_active()`，退化为原始 `wake_matching(pager_key, DPG_WAKE_BIT)`（零开销、
+///   对既有非紧急任务与 ktest 零扰动）；
+/// - 若 `hint.is_active()`：先在 SLEEPQ 上经 `berry_sched::boost_sleeper_uclamp` 给等待
+///   `pager_key` 的 pager 写入 `pi_uclamp_min`（同步维护 `PI_BOOSTED_SLEEPERS` 入/出队
+///   配平，避免 `wake_matching` 摘队时 `u32` 下溢）并写 `prio_effective`（不改
+///   `pi_inherited`），使 `wake_matching` 内部的 `eas_wake_pick` 能据此把 pager 放到大核；
+///   随后执行 `wake_matching`，并在同一全谱锁窗内对刚被唤醒的 Ready pager 复写一次，
+///   防止 `wake_matching` 尾部的 PI 全图重推将其临时 boost 抹平。
+fn wake_pager_with_boost(pager_key: usize, hint: PagerBoostHint) {
+    if !hint.is_active() {
+        berry_sched::wake_matching(pager_key, DPG_WAKE_BIT);
+        return;
+    }
+    let mut woken: [Option<NonNull<berry_sched::Task>>; 4] = [None; 4];
+    let mut n_woken = 0usize;
+    berry_sched::for_each_sleeper(|t| {
+        if t.wait_obj == pager_key && (t.wait_signals & DPG_WAKE_BIT) != 0 {
+            berry_sched::boost_sleeper_uclamp(t, hint.uclamp_min);
+            if hint.prio > t.prio_effective {
+                t.prio_effective = hint.prio;
+            }
+            if n_woken < woken.len() {
+                woken[n_woken] = Some(NonNull::from(t));
+                n_woken += 1;
+            }
+        }
+    });
+    berry_sched::wake_matching(pager_key, DPG_WAKE_BIT);
+    // 仍在同一 KL 全谱锁窗（SQ|RQ0|RQ1|REAPQ|TABLE 已持、IRQ 屏蔽），刚入环的
+    // pager 不会被对核出队或回收；若 `wake_matching` 触发了 `pi::recompute_locked`，
+    // 在此复写以保持延迟隔离 boost 直到供给完成。
+    for ptr in woken.iter().take(n_woken).flatten() {
+        // SAFETY: 同窗冻结下指针有效；仅写非链表字段，且校验任务处于 Ready 态。
+        let t = unsafe { &mut *ptr.as_ptr() };
+        if t.state == berry_sched::TaskState::Ready {
+            if hint.uclamp_min > t.pi_uclamp_min {
+                t.pi_uclamp_min = hint.uclamp_min;
+            }
+            if hint.prio > t.prio_effective {
+                t.prio_effective = hint.prio;
+            }
+        }
+    }
+}
+
+/// 在当前运行的 pager 任务上施加延迟隔离 boost（KL 全谱锁窗内调用）。
+fn apply_current_pager_boost(hint: PagerBoostHint) {
+    if !hint.is_active() {
+        return;
+    }
+    let Some(slot) = hal::smp::current_slot() else {
+        return;
+    };
+    // SAFETY: `current_slot()` 指向本核 `SmpCpu.current`；KL 窗内仅修改当前任务的
+    // 非链表调度提示字段。
+    let cur = unsafe { slot.read_volatile() as *mut berry_sched::Task };
+    if cur.is_null() {
+        return;
+    }
+    // SAFETY: `cur` 非空且在当前核执行流中存活。
+    let t = unsafe { &mut *cur };
+    if hint.uclamp_min > t.pi_uclamp_min {
+        t.pi_uclamp_min = hint.uclamp_min;
+    }
+    if hint.prio > t.prio_effective {
+        t.prio_effective = hint.prio;
+    }
+}
+
+/// 供给收尾时按剩余待处理请求复原当前 pager 任务的临时 boost（置于 `try_preempt`
+/// 之前，使高优 faulter 被唤醒后可立即直切夺回 CPU）。
+fn restore_current_pager_boost(remain: PagerBoostHint) {
+    let Some(slot) = hal::smp::current_slot() else {
+        return;
+    };
+    // SAFETY: 同 `apply_current_pager_boost`。
+    let cur = unsafe { slot.read_volatile() as *mut berry_sched::Task };
+    if cur.is_null() {
+        return;
+    }
+    // SAFETY: `cur` 非空且在当前核执行流中存活。
+    let t = unsafe { &mut *cur };
+    t.pi_uclamp_min = remain.uclamp_min;
+    berry_sched::refresh_effective(t);
+    if remain.prio > t.prio_effective {
+        t.prio_effective = remain.prio;
+    }
+}
+
+/// 读取当前记录的 EL1 pager boost 提示（观测/诊断面）。
+#[allow(dead_code)]
+pub(crate) fn el1_pager_boost_hint() -> PagerBoostHint {
+    PagerBoostHint {
+        prio: REQ_BOOST_PRIO.load(Ordering::Relaxed),
+        uclamp_min: REQ_BOOST_UCLAMP.load(Ordering::Relaxed),
+    }
+}
+
+/// EL1 面累计供给自耗时（Σ〔供给毕 − 取走请求〕，[`dpg_pager`] 每处理一个
+/// 请求记一笔）。与 AM-2 台账的区别：台账记 faulter「睡前 → 续行」，pager
+/// 与 faulter 排队等 CPU 的时间都算在内；本量只记 pager 处理请求到页就绪
+/// 的那一段。dpg_press 反向臂据此区分「供给链停顿」与「排队等 CPU」（F8，
+/// 详反向臂块注）。
+static SUPPLY_CYC: AtomicU64 = AtomicU64::new(0);
+
+/// EL1 面累计供给自耗时读口（dpg_press 反向臂 F8 归因面）。
+pub(crate) fn supply_cyc_total() -> u64 {
+    SUPPLY_CYC.load(Ordering::Relaxed)
+}
+
+// ---- K9 看门狗自证探针（boot 门控：fw_cfg 具名键 `opt/berry/wdprobe` 在位
+// 时 main.rs 于 dpg::init 前置位；dpg_press 改跑两样本后停机，详
+// [`wdprobe_run`]。常规靴三静态恒 false——pager 环与供给链零行为差）----
+
+/// 探针模式开关（dpg_press 入口读一次）。
+static WDPROBE: AtomicBool = AtomicBool::new(false);
+/// 探针钩子①：扣住 pager——取走请求不供给（模拟 pager 挂死）。
+static HOLD_PAGER: AtomicBool = AtomicBool::new(false);
+/// 探针钩子②：pager 供给但不唤醒（模拟丢唤醒——页在而唤不到）。
+static SKIP_WAKE: AtomicBool = AtomicBool::new(false);
+
+/// 置位看门狗探针模式（仅 boot 门控调用，须早于 [`init`]）。
+pub(crate) fn arm_wdprobe() {
+    WDPROBE.store(true, Ordering::Relaxed);
+}
+
+// ---- 探针出口自证（K10）----
+
+/// DAIF 的 I 位（置位 = IRQ 屏蔽）。
+const DAIF_IRQ_MASKED: u64 = 1 << 7;
+
+/// 两臂探针返回异常入口时 IRQ 仍解蔽的累计次数，下标 0 = EL1 臂 [`probe`]、
+/// 1 = EL0 臂 [`probe_el0`]。两臂的全谱锁窗由 `klock_enter_irqsave` 守卫取，
+/// 出口恢复入口 DAIF 而不是解蔽；异常入口 DAIF 恒全屏蔽，屏蔽态因此保持到
+/// trap.rs 的 `eret` 弹 SPSR。旧 `klock_exit` 无条件解蔽：`load_frame` 把
+/// `ELR_EL1`/`SPSR_EL1` 写回之后、`eret` 之前开着中断，嵌套 IRQ 把二者改写成
+/// 它自己的返回地址（kern_lock.rs `KlockIrqSaveGuard` 头注的竞态）。本量恒 0，
+/// [`dpg_press`] 收尾断言。做成执法面而不只写注释：同一守卫随 01a19415 落过
+/// 地，7848bf63 整文件复原时无声丢失。
+static EXIT_IRQ_OPEN: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// 两臂探针出口的累计次数（断言的样本量——零次出口时的零不算数）。
+static EXIT_N: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// EL1 探针经看门狗自愈过（[`probe`] 的到时醒而页已在臂置位）。[`dpg_press`]
+/// 收尾断言它为假：被看门狗救回的丢唤醒是约 30 秒的真实停顿，进台账与墙钟
+/// 却不进供给自耗时 Σs——反向臂按 Σs 归因的软豁免会让它静默通过，故单列。
+/// 探针模式（[`wdprobe_run`] 样本一故意造一次）不走到那条断言。
+static WD_RESCUED: AtomicBool = AtomicBool::new(false);
+
+/// `dpg_faulter` 自证毕（打完 `DPG ok` 后置位）。[`wdprobe_run`] 等它：两者
+/// 首触同一 EL1 单槽请求面（[`REQ_ARMED`] 无条件覆写），faulter 的供给往返
+/// 必须先闭环，探针的钩子才不会截到它的请求。
+static FAULTER_DONE: AtomicBool = AtomicBool::new(false);
+
+/// 探针出口记账（[`probe_slot`] 与 [`probe_el0_slot`] 在臂返回之后调——此时
+/// 守卫已析构，DAIF 就是交还给异常入口的那一份）。
+fn note_exit(arm: usize) {
+    EXIT_N[arm].fetch_add(1, Ordering::Relaxed);
+    if hal::irq_save() & DAIF_IRQ_MASKED == 0 {
+        EXIT_IRQ_OPEN[arm].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// EL1 探针槽（trap.rs current-EL D-abort 臂调）：[`probe`] 加出口自证。
+unsafe extern "C" fn probe_slot(esr: usize, far: usize) -> bool {
+    let r = probe(esr, far);
+    note_exit(0);
+    r
+}
+
+/// EL0 探针槽（trap.rs lower-EL 臂调）：[`probe_el0`] 加出口 TLB 闩收口与自证。
+/// Lock Model #62 Wave 2C 修复：EL0 按需供页/ZFOD 路径可能在无 SVC 派发尾的情况下
+/// 触发 `tlbshoot::broadcast()` 置起 `LATCH_TLB`，返回 `eret` 前调用零锁 `sched_exit_check()`
+/// 收割本核待等闩，消除悬挂 `LATCH_TLB` 跨 `eret` 泄漏至下次 syscall。
+unsafe extern "C" fn probe_el0_slot(esr: usize, far: usize) -> bool {
+    let r = probe_el0(esr, far);
+    if r {
+        hal::tlbshoot::sched_exit_check();
+    }
+    note_exit(1);
+    r
+}
 
 /// fault 探针（hal `DemandFaultProbe` 槽注册；异常上下文调用）。
 ///
-/// 返回 true = 已处理（fault 线程已睡又醒、页已供给），eret 重试即命中；
+/// 返回 true = 已处理（fault 线程已睡又醒、eret 重试即命中或再进探针自愈）；
 /// false = 非 demand 面（非翻译缺页 / 未登记 asid / FAR 未落 demand 区间），
-/// 原杀链不变量保持。
+/// 原杀链不变量保持；或 K9 看门狗到时醒而页仍缺（pager 挂死或被轮转饿死）——落 trap.rs
+/// 既有致命异常转储与停机（内核任务无 fault 杀链）。停机是真停：出口经守卫
+/// 交还入口屏蔽态，trap.rs 致命臂的 `halt` 循环不再被 IRQ 唤醒（K10 之前出口
+/// 解蔽，楔死的只有当前任务，系统照跑）。停的只是当核——双核形态下对核照跑。
 ///
-/// 上下文纪律（G4-1 三镜 P1-1/P2-2① 修）：same-EL 同步异常**不**自动屏蔽
-/// PSTATE.I——命中路径全程 klock 窗（disable_irq + 全谱结构锁 =
-/// block_current 契约「内核任务显式 disable_irq」），且与 pager 供给窗
-///（KL）互斥：SMP 双向丢唤窗（FAULT/PAGER 两键方向）闭。**两段式**
+/// 上下文纪律（G4-1 三镜 P1-1/P2-2① 修）：命中路径全程 klock 窗（disable_irq
+/// + 全谱结构锁 = block_current 契约「内核任务显式 disable_irq」），且与 pager
+/// 供给窗（KL）互斥：SMP 双向丢唤窗（FAULT/PAGER 两键方向）闭。窗由
+/// `klock_enter_irqsave` 守卫取、单出口交析构（K10——出口恢复入口 DAIF 而
+/// 不是解蔽，理由见 [`EXIT_IRQ_OPEN`]）。**两段式**
 ///（f4 复核推荐形；G4-2 修批 P0-1 面 b 升格）：asid 反查表查找留 KL 外
 /// **降为 hint-only**（注销面已落——`Vmar::Drop` KL 窗清槽后对象释放，
 /// 锁外读得的指针不保证仍活，**零解引用零依赖**，仅「值得入锁一查」；
@@ -126,8 +395,9 @@ static REQ_ARMED: AtomicBool = AtomicBool::new(false);
 ///
 /// fsc 滤（三镜 mech-M-2）：只收翻译缺页（fsc 4..=7，L0-L3）——权限/
 /// 访问标志 fault（已映射只读页写等）走原杀链；否则 armed→供给幂等短路→
-/// 回 block = 活锁株。醒后重验 = eret 重试天然重验（供给失败则再 fault
-/// 再进探针——pager 侧 fail loud 兜底）。
+/// 回 block = 活锁株。睡限 = [`PAGER_WATCHDOG_SECS`] 看门狗（K9——原
+/// `u64::MAX` 死限）：信号醒保持旧律（返 true，eret 重试天然重验、供给失败
+/// 再 fault 再进探针自愈）；到时醒探针内重验页表叶，仍缺页 → 错误行 + false。
 unsafe extern "C" fn probe(esr: usize, far: usize) -> bool {
     // DFSC = ISS[5:0] = ESR[5:0]（ISS 占 ESR[24:0]——低 6 位直达，勿移位）。
     // W3-Q24：fsc 滤形单源 `berry-dpgface::fsc_is_translation`（位域
@@ -145,23 +415,26 @@ unsafe extern "C" fn probe(esr: usize, far: usize) -> bool {
     // 第二段（KL 窗）：根槽 **fresh 重查**（M-3 升格——窗内查得即窗内活：
     // 注销与对象释放都在 KL 窗内发生，他核注销须先取同把 KL）+ regions
     // 权威重验（变更方经 PT 锁嵌 KL 同序，锁外快查与入锁间的变更由本窗
-    // 收口）。
-    hal::kern_lock::klock_enter();
+    // 收口）。守卫 `_kl` 取窗并快照入口 DAIF，全函数唯一的放锁点是它的析构
+    //（函数出口）——臂内不再手写 `klock_exit`：手写一次守卫再析构一次 =
+    // `svc_exit_class` 双放，held 位断言必炸（01a19415 实证）。
+    let _kl = hal::kern_lock::klock_enter_irqsave();
     let Some(root) = vmar::demand_root(asid) else {
-        hal::kern_lock::klock_exit();
         return false; // stage-1 stale 命中折 None——原杀链
     };
     // SAFETY: root = 本 KL 窗内 fresh 查得（窗内活，见上）；region 查只读。
     if unsafe { (*root).demand_region_at(far).is_none() } {
-        hal::kern_lock::klock_exit();
         return false;
     }
     // 命中 = 提交路径：入深（G4-3 深度帽——此后至 block 前的活跃窗计深度）。
     depth_enter();
-    // 命中：武装请求面（far/asid 先行、armed 收口 Release——pager 侧
-    // Acquire 读 armed 后 far/asid 必可见）。
+    // 命中：武装请求面（far/asid/boost 先行、armed 收口 Release——pager 侧
+    // Acquire 读 armed 后 far/asid/boost 必可见）。
+    let boost_hint = current_faulter_boost_hint();
     REQ_FAR.store(far as u64, Ordering::Relaxed);
     REQ_ASID.store(asid, Ordering::Relaxed);
+    REQ_BOOST_PRIO.store(boost_hint.prio, Ordering::Relaxed);
+    REQ_BOOST_UCLAMP.store(boost_hint.uclamp_min, Ordering::Relaxed);
     REQ_ARMED.store(true, Ordering::Release);
     // 唤 pager（KL 窗内 SQ 嵌套 = SVC 同构；双序通吃：已睡 → 摘队，未睡 →
     // 位/槽锁存 + pager poll-first 追平——f4 F1 纪律同源）。
@@ -174,20 +447,25 @@ unsafe extern "C" fn probe(esr: usize, far: usize) -> bool {
     // ②丢唤醒死锁窗——FAULT_KEY 是裸键无位锁存（wake_matching 只摘队上
     // 睡眠者）；若本点切走（舞蹈放 KL、REQ_ARMED 已可见），pager 供给毕
     // wake_matching(FAULT_KEY) 时本者尚未入 SLEEPQ（被抢占置 Ready）→
-    // 唤醒丢失 → 续行 block_current 永睡。「arm+wake+block 同一 KL 窗连续
-    // 执行」正是丢唤窗闭锁，插切换点即破。直切收益在 pager 侧线1d 兑现
-    //（dpg_pager/pager_supply* 唤 faulter 点）。
-    berry_sched::wake_matching(&PAGER_KEY as *const u8 as usize, DPG_WAKE_BIT);
+    // 唤醒丢失 → 续行 block_current 睡到看门狗到时〔K9 后：到时醒重验页表
+    // 叶，页已被供给 → 自愈续行，只赔约 30 秒停顿并打 Warn 行；仍缺页才致命
+    // 停机〕。
+    // 「arm+wake+block 同一 KL 窗连续执行」正是丢唤窗闭锁，插切换点即破。
+    // 直切收益在 pager 侧线1d 兑现（dpg_pager/pager_supply* 唤 faulter 点）。
+    wake_pager_with_boost(&PAGER_KEY as *const u8 as usize, boost_hint);
     // 出深再睡（shape (a)：睡眠不计——并发在飞 faulter 不灌计数）；舞蹈放
     // KL 入队、醒后重取。
     depth_exit();
     // AM-2 等页停顿记时点①（睡前沿快照；醒后差值入 telemetry——cntvct 纯读
     // 无锁无分配，KL 窗内安全）。
     let stall_t0 = hal::timer::cntvct();
+    // K9 挂死看门狗：死限 `u64::MAX` → [`PAGER_WATCHDOG_SECS`] 有限限（算式
+    // 同 EL0 槽键臂：饱和乘 + wrapping 加的 CNTVCT 绝对时刻）；信号醒保持
+    // 旧律直接返真，只有到时醒才走下方重验。
     let r = berry_sched::block_current(
         &FAULT_KEY as *const u8 as usize,
         DPG_WAKE_BIT,
-        u64::MAX,
+        stall_t0.wrapping_add(hal::timer::cntfrq().saturating_mul(PAGER_WATCHDOG_SECS)),
     );
     let stall_now = hal::timer::cntvct();
     crate::telemetry::dpg_stall_note(stall_now.wrapping_sub(stall_t0));
@@ -195,13 +473,54 @@ unsafe extern "C" fn probe(esr: usize, far: usize) -> bool {
     crate::telemetry::dpg_stall_fold(stall_now);
     // 醒 = 活跃窗重开（收尾段计深度——此窗内嵌套异常同样响雷）。
     depth_enter();
-    hal::kern_lock::klock_exit();
+    // 醒因门：Pending 于续行点不可达（task.rs `WakeReason` 注）——仍见 =
+    // 唤醒面破损，fail loud。Signaled = 供给毕广播醒，保持旧律；Timeout =
+    // 看门狗到时醒，进下方重验。
     assert!(
-        matches!(r, berry_sched::WakeReason::Signaled),
-        "dpg probe: 醒因非 Signaled（fault 键无超时/无他者——唤醒面破损）"
+        !matches!(r, berry_sched::WakeReason::Pending),
+        "dpg probe: 醒因 Pending（续行点不可达——唤醒面破损）"
     );
+    // K9 分叉点（KL 在身——`block_current` 续行重取；守卫尚未析构）。
+    // 信号醒保持旧律：直接返 true，由 eret 重试天然重验——供给失败则再 fault
+    // 再进探针重新武装（pager 重调 0x21 自愈），这条自愈环不动；正常路径也不
+    // 多付页表走查。只有到时醒（Timeout）才重验：根槽 **fresh 重查**（睡前
+    // 指针作废——M-3 纪律，EL0 臂同款）+ 重验**页表叶**（`supply_page_global` 幂等
+    // 保叶查询即终判）：叶在 → 页已供给（信号与到期同窗竞速先到先摘），返
+    // true；仍缺页 = 看门狗期内零进展（pager 挂死或被轮转饿死）——内核任务无 fault 杀
+    // 链，错误行后返 false，走 trap.rs 既有致命异常转储与停机。
+    if !matches!(r, berry_sched::WakeReason::Timeout) {
+        depth_exit();
+        return true; // `_kl` 析构：放 KL + 恢复入口 DAIF
+    }
+    let va = far & !(PAGE_SIZE - 1);
+    let supplied = vmar::demand_root(asid).is_some_and(|root| {
+        // SAFETY: root = 醒后 KL 窗内 fresh 查得（窗内活——注销与释放都在
+        // KL 窗内发生，他核注销须先取同把 KL）；只读 l1_pa 字段，零解引用
+        // 深度。
+        vmar::walk_leaf(unsafe { (*root).ttbr0_pa() }, va).is_some()
+    });
+    if supplied {
+        // 自愈臂：页已供给而唤不到（丢唤醒，或信号与到期同窗竞速先到先摘）。
+        // 约 30 秒的停顿进台账与墙钟却不进供给自耗时 Σs，反向臂的软豁免盖不住
+        // 它——置 [`WD_RESCUED`] 交 [`dpg_press`] 收尾断言，并打 Warn 行留痕。
+        WD_RESCUED.store(true, Ordering::Relaxed);
+        crate::klog!(
+            Warn,
+            "dpg probe: pager watchdog: 到时醒而页已在（丢唤醒自愈——约 {}s 停顿）far={:#x} asid={}",
+            PAGER_WATCHDOG_SECS,
+            far,
+            asid
+        );
+    } else {
+        crate::klog!(
+            Error,
+            "dpg probe: pager watchdog: 到时仍缺页（pager 挂死或被轮转饿死——fail loud）far={:#x} asid={}",
+            far,
+            asid
+        );
+    }
     depth_exit();
-    true
+    supplied // `_kl` 析构：放 KL + 恢复入口 DAIF
 }
 
 // ---- G4-2 EL0 面（§5-③ 裁决：0x21 阻塞收货；与 EL1 面分槽，内核 dpg_pager
@@ -213,8 +532,9 @@ unsafe extern "C" fn probe(esr: usize, far: usize) -> bool {
 /// 镜像对齐——X-5 每子 ~5 臂多窗并存时 8 槽高发错配/池满）。选型不变：
 /// N > K 才有溢出 convoy 面天然压过（免死码；K=8 时代 C-full soak N=15 实测
 /// ovfl=7 档，K=32 后现役拓扑 N≤15 < K → 零发，历史档存照）；池满 faulter 睡
-/// [`EOVERFLOW_KEY`]，take 侧消费放槽即唤、重扫续环（poll-first 同构，
-/// §5-⑤ 挂死帽语义不变）。容量值与 `berry-dpgface::SLOTS` 三源镜像
+/// [`EOVERFLOW_KEY`]，take 侧消费放槽即唤、重扫续环（poll-first 同构；
+/// §5-⑤「MAX deadline 永久阻塞」裁决 K9 起由看门狗取代——睡限 =
+/// [`PAGER_WATCHDOG_SECS`]）。容量值与 `berry-dpgface::SLOTS` 三源镜像
 /// （W3-Q24 钉板锚点）。
 pub(crate) const EREQ_SLOTS: usize = 32;
 
@@ -230,18 +550,62 @@ struct EReqSlot {
     far: AtomicU64,
     asid: AtomicU16,
     armed: AtomicBool,
+    boost_prio: AtomicI32,
+    boost_uclamp: AtomicU32,
 }
 
 const fn ereq_slot() -> EReqSlot {
-    EReqSlot { far: AtomicU64::new(0), asid: AtomicU16::new(0), armed: AtomicBool::new(false) }
+    EReqSlot {
+        far: AtomicU64::new(0),
+        asid: AtomicU16::new(0),
+        armed: AtomicBool::new(false),
+        boost_prio: AtomicI32::new(0),
+        boost_uclamp: AtomicU32::new(0),
+    }
 }
 
 const EREQ_INIT: EReqSlot = ereq_slot();
 
 static EREQ: [EReqSlot; EREQ_SLOTS] = [EREQ_INIT; EREQ_SLOTS];
 
+/// Scheduler v2.0 Wave 3+4：EL0 槽池聚合延迟隔离 boost 提示（所有武装槽的 max）。
+static EPAGER_BOOST_PRIO: AtomicI32 = AtomicI32::new(0);
+static EPAGER_BOOST_UCLAMP: AtomicU32 = AtomicU32::new(0);
+/// 当前 EL0 pager 是否正携带由高优/低延迟 faulter 触发的临时 boost（默认 false，
+/// 非紧急 faulter 与 ktest 零额外开销）。
+static EL0_PAGER_BOOST_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 读取当前 EL0 pager 聚合延迟隔离 boost 提示。
+pub(crate) fn el0_pager_boost_hint() -> PagerBoostHint {
+    PagerBoostHint {
+        prio: EPAGER_BOOST_PRIO.load(Ordering::Relaxed),
+        uclamp_min: EPAGER_BOOST_UCLAMP.load(Ordering::Relaxed),
+    }
+}
+
+/// 在 KL 窗内重算 EL0 武装槽池的聚合 boost 提示（消费/超时放槽后调用）。
+fn refresh_el0_pager_boost_hint() -> PagerBoostHint {
+    let mut max_prio = 0i32;
+    let mut max_uclamp = 0u32;
+    for s in EREQ.iter() {
+        if s.armed.load(Ordering::Relaxed) {
+            let p = s.boost_prio.load(Ordering::Relaxed);
+            let u = s.boost_uclamp.load(Ordering::Relaxed);
+            if p > max_prio {
+                max_prio = p;
+            }
+            if u > max_uclamp {
+                max_uclamp = u;
+            }
+        }
+    }
+    EPAGER_BOOST_PRIO.store(max_prio, Ordering::Relaxed);
+    EPAGER_BOOST_UCLAMP.store(max_uclamp, Ordering::Relaxed);
+    PagerBoostHint { prio: max_prio, uclamp_min: max_uclamp }
+}
+
 static EFAULT_KEYS: [u8; EREQ_SLOTS] = [0; EREQ_SLOTS]; // faulter[i] 睡此（0x21 供给毕**定向**唤醒——认领直路径 N-1 错醒清零；池满溢出者睡 EOVERFLOW_KEY 另计）
-static EOVERFLOW_KEY: u8 = 0; // 槽池满的 faulter 睡此（take 消费放槽即唤——convoy N>K 时 ≤N-K 有界，N≤K 恒空）
+static EOVERFLOW_KEY: u8 = 0; // 槽池满的 faulter 睡此（take 消费放槽即唤——convoy N>K 时 ≤N-K 有界，N≤K 恒空；睡限 = 看门狗，到时仍满走杀链——K9）
 static EPAGER_KEY: u8 = 0; // EL0 pager 睡此（0x21 无请求时；探针武装后唤醒）
 
 /// P2-3 pager 挂死看门狗时限（秒）。睡 [`EFAULT_KEYS`] 的 faulter 旧用
@@ -249,6 +613,12 @@ static EPAGER_KEY: u8 = 0; // EL0 pager 睡此（0x21 无请求时；探针武�
 /// 改 `cntvct() + cntfrq() * 本值` 有限限（CNTVCT 周期，CNTFRQ 运行时读
 /// 不硬编码——QEMU virt 62.5MHz 下 30s = 1.875e9 周期）。正常供给往返
 /// << 1s，30s 极宽裕零虚警；超时醒分诊见 [`probe_el0`] Timeout 臂。
+/// K9 起盖三处等待：①[`probe_el0`] 槽键睡（P2-3——截止期自认领到槽起
+/// 算）；②[`probe_el0`] 池满溢出等待（[`EOVERFLOW_KEY`]——截止期自入提交
+/// 路径起算，与 ① 各算各的；到时重扫仍无空槽 → 错误行 + fault 杀链）；
+/// ③[`probe`] 的 EL1 面（[`FAULT_KEY`]——截止期自睡前起算；到时醒重验
+/// 页表叶，仍缺页 → 错误行 + false 走致命异常停机）。dpg_pager 的
+/// PAGER_KEY 空等与两处停泊键不在盖面。
 const PAGER_WATCHDOG_SECS: u64 = 30;
 
 /// EL0 fault 探针（hal 第二槽 `*_el0`；`exception_sync_el0` D-abort 臂）。
@@ -256,12 +626,16 @@ const PAGER_WATCHDOG_SECS: u64 = 30;
 /// 请求槽 + 唤 EL0 pager 键 + 睡 EL0 fault 键——常规唤醒者 = 0x21 供给毕
 ///（§5-⑤）；P2-3 起睡限 = [`PAGER_WATCHDOG_SECS`] 看门狗（30s）——pager
 /// 挂死不再永久阻塞：超时醒重验页表叶分诊（页已在 → 重试；仍缺页 →
-/// 警告 + fault kill 失败隔离，详睡点注）。EL0 异常
-/// taken-to-higher-EL **自动**屏蔽 PSTATE.I（与 same-EL 臂的差异）——KL
-/// 窗仍取（SMP 与 0x21 供给窗的互斥面同 [`probe`]，P2-2①）。
+/// 警告 + fault kill 失败隔离，详睡点注）。K9 起池满溢出等待
+///（[`EOVERFLOW_KEY`]）同盖——自带一份截止期，到时重扫仍无空槽 → 错误行
+/// + fault kill（详溢出臂注）。EL0 异常入 EL1 时硬件置 DAIF 全屏蔽（与 EL1
+/// 臂同律）——KL 窗仍取（SMP 与 0x21 供给窗的互斥面同 [`probe`]，P2-2①），
+/// 窗由 `klock_enter_irqsave` 守卫取、出口恢复入口 DAIF（K10，同 [`probe`]）。
+/// 未命中的 EL0 故障由此带着屏蔽态进 trap.rs 杀链——杀链按「IRQ 上下文
+/// PSTATE.I=1 同构」设计。
 ///
 /// P1-3 ZFOD 快路径（arm 链**之前**）：命中区间属匿名零页 demand VMO
-///（零臂供给学习置位，`Vmo::zfod`）→ KL 窗内 `supply_page` 内核直供
+///（零臂供给学习置位，`Vmo::zfod`）→ KL 窗内 `supply_page_global` 内核直供
 /// 新零页即返——不过 pager（省 2 调度片 + IPC 往返）；有内容后备区间
 ///（零臂未证）原链零漂移。详臂内注。
 unsafe extern "C" fn probe_el0(esr: usize, far: usize) -> bool {
@@ -276,21 +650,21 @@ unsafe extern "C" fn probe_el0(esr: usize, far: usize) -> bool {
     if vmar::demand_root(asid).is_none() {
         return false; // KL 外零锁快拒（rogue fault 不付全谱窗）
     }
-    hal::kern_lock::klock_enter();
+    // 守卫 `_kl` 取窗并快照入口 DAIF，全函数唯一的放锁点是它的析构（函数
+    // 出口）——臂内不再手写 `klock_exit`（同 [`probe`] 注）。
+    let _kl = hal::kern_lock::klock_enter_irqsave();
     // stage-2 根槽 fresh 重查（同 [`probe`]——窗内查得即窗内活；stale
     // 命中折 None → 原杀链）。
     let Some(root) = vmar::demand_root(asid) else {
-        hal::kern_lock::klock_exit();
         return false;
     };
     // SAFETY: root = 本 KL 窗内 fresh 查得（窗内活）；regions 权威重验在本窗。
     let Some((rvmo, _, _)) = (unsafe { (*root).demand_region_at(far) }) else {
-        hal::kern_lock::klock_exit();
         return false;
     };
     // P1-3 ZFOD 快路径：命中区间属**匿名零页** demand VMO（零臂供给学习
     // 置位——`Vmo::zfod` 字段注：0x21/0x23/0x24 `src=0` 供给成功 = pager
-    // 亲证本 VMO 无内容后备）→ KL 窗内直接 `supply_page`（出帧清零 +
+    // 亲证本 VMO 无内容后备）→ KL 窗内直接 `supply_page_global`（出帧清零 +
     // 填叶 + tlbi/broadcast——与 pager 零臂产物**逐字节等价**的任务书
     // 「简化方案」形：非共享新零页，免全局零页 + COW 面）→ 探针返 true
     // → eret 重试即命中。省原链整段往返：arm → 唤 pager → pager 上 CPU
@@ -298,7 +672,7 @@ unsafe extern "C" fn probe_el0(esr: usize, far: usize) -> bool {
     // IPC）折叠为单异常往返；heap/stack/bss 类匿名首触从此不过 pager。
     //
     // 锁面 = pager 供给窗同链（KL 窗内 pt_lock 嵌套正序、幂等门在
-    // `supply_page` 内）；供给毕**不**唤 pager 不 arm——本页已了，零
+    // `supply_page_global` 内）；供给毕**不**唤 pager 不 arm——本页已了，零
     // 丢唤面。EL1 面（[`probe`]）刻意不加：内核 dpg_pager 供给后写
     // magic（有内容语义），其 VMO 永不经供给面学习置位。
     //
@@ -308,14 +682,14 @@ unsafe extern "C" fn probe_el0(esr: usize, far: usize) -> bool {
         // 入深同款 shape (a)（活跃窗计深度——窗内嵌套异常同样响雷）。
         depth_enter();
         let va = far & !(PAGE_SIZE - 1);
-        // SAFETY: root 窗内活；supply_page = pt_lock 嵌 KL 正序（pager
-        // 供给窗同链），幂等（叶已在 → Ok 零动作）。
-        let r = unsafe { (*root).supply_page(mm::frames(), va) };
+        // SAFETY: root 窗内活；supply_page_global = pt_lock 嵌 KL 正序，帧经
+        // ALLOC_LOCK（PT → ALLOC 正序；pager 供给窗同链），幂等（叶已在 → Ok
+        // 零动作）。
+        let r = unsafe { (*root).supply_page_global(va) };
         match r {
             Ok(()) => {
-                hal::kern_lock::klock_exit();
                 depth_exit();
-                return true; // eret 重试命中新零叶（ELR 不动——同醒后重试形）
+                return true; // `_kl` 析构放窗；eret 重试命中新零叶（ELR 不动——同醒后重试形）
             }
             // 直供失败（帧耗尽/建表失败）：KL 仍持，降级续走下方 pager
             // 武装链（= 快路径从未发生的原语义；pager 侧供给失败 fail
@@ -325,10 +699,18 @@ unsafe extern "C" fn probe_el0(esr: usize, far: usize) -> bool {
     }
     // 命中 = 提交路径：入深（G4-3 深度帽，shape (a) 同 [`probe`]）。
     depth_enter();
+    // K9：溢出等待的看门狗截止期——入提交路径时起算一次（plans/mm/design.md
+    // 第五节第 3 项；溢出臂内反复续睡共用它，不续杯）。槽键睡的截止期另在
+    // 认领到槽之后起算一份完整预算（见下方槽键臂注）——两段等待各有一个
+    // 时限，不共用同一个绝对时刻。算式同 P2-3 槽键臂原式（cntvct +
+    // cntfrq×秒，饱和乘 + wrapping 加）。
+    let ovfl_deadline = hal::timer::cntvct()
+        .wrapping_add(hal::timer::cntfrq().saturating_mul(PAGER_WATCHDOG_SECS));
     // B 刀键化认领环：扫槽池取空闲槽武装（KL 全谱串行——扫描/写槽原子，
     // C3 口径；far/asid 先行、armed Release 收口）；池满睡溢出 convoy 键，
     // take 侧消费放槽即唤、醒后重扫（block_current 放锁入队/醒后重取同
     // 舞蹈——重扫仍在 KL 窗，无丢唤窗）。
+    let boost_hint = current_faulter_boost_hint();
     let slot = loop {
         // W3-Q24：空闲槽选择判定律单源 `berry-dpgface::claim_free_slot`
         //（最低索引空闲槽扫描序 host 钉板）；Some 臂 = store + Release
@@ -337,6 +719,12 @@ unsafe extern "C" fn probe_el0(esr: usize, far: usize) -> bool {
             Some(i) => {
                 EREQ[i].far.store(far as u64, Ordering::Relaxed);
                 EREQ[i].asid.store(asid, Ordering::Relaxed);
+                EREQ[i].boost_prio.store(boost_hint.prio, Ordering::Relaxed);
+                EREQ[i].boost_uclamp.store(boost_hint.uclamp_min, Ordering::Relaxed);
+                if boost_hint.is_active() {
+                    EPAGER_BOOST_PRIO.fetch_max(boost_hint.prio, Ordering::Relaxed);
+                    EPAGER_BOOST_UCLAMP.fetch_max(boost_hint.uclamp_min, Ordering::Relaxed);
+                }
                 EREQ[i].armed.store(true, Ordering::Release);
                 break i;
             }
@@ -357,16 +745,38 @@ unsafe extern "C" fn probe_el0(esr: usize, far: usize) -> bool {
                 depth_exit();
                 // AM-2 等页停顿记时点③（池满 convoy 等待段——同入停顿台账）。
                 let stall_t0 = hal::timer::cntvct();
-                let _ = berry_sched::block_current(
+                // K9：死限 `u64::MAX` → 溢出截止期 `ovfl_deadline`（醒因不再
+                // 丢弃——到时醒走下方分诊）。
+                let r = berry_sched::block_current(
                     &EOVERFLOW_KEY as *const u8 as usize,
                     DPG_WAKE_BIT,
-                    u64::MAX,
+                    ovfl_deadline,
                 );
                 let stall_now = hal::timer::cntvct();
                 crate::telemetry::dpg_stall_note(stall_now.wrapping_sub(stall_t0));
                 // AM-2b：note 点惰性翻卷（裁决④——同上①，语境 = 内核任务）。
                 crate::telemetry::dpg_stall_fold(stall_now);
                 depth_enter();
+                // K9 分诊：醒后回环顶重扫——有空槽照常认领（Signaled/Timeout
+                // 皆然）；**到时醒（Timeout）且池仍满** = 看门狗预算内始终无槽
+                // 可认领（pager 挂死，或池被持续过载占满、本者优先级最低抢不到槽）
+                // → 错误行 + 放 KL + 出深 + false，走
+                // fault 杀链（槽键到时臂同款——本者未占槽，无需放槽唤
+                // convoy）。未到时（Signaled 而槽被抢先）→ 带同一截止期续睡
+                //（不续杯；截止期已过则下一 tick 扫描即到时）。到时而池有空
+                // 槽 → 照常认领，槽键睡另有完整预算（见槽键臂注）。
+                if matches!(r, berry_sched::WakeReason::Timeout)
+                    && (0..EREQ_SLOTS).all(|i| EREQ[i].armed.load(Ordering::Relaxed))
+                {
+                    crate::klog!(
+                        Error,
+                        "dpg probe_el0: pager watchdog: 溢出等待到时仍无空槽（pager 挂死或池持续过载——走 fault 杀链）far={:#x} asid={}",
+                        far,
+                        asid
+                    );
+                    depth_exit();
+                    return false; // `_kl` 析构放窗——杀链带着入口屏蔽态
+                }
             }
         }
     };
@@ -374,13 +784,17 @@ unsafe extern "C" fn probe_el0(esr: usize, far: usize) -> bool {
     // 位/槽锁存 + pager poll-first 追平——f4 F1 纪律同源）。P0-1 线1b
     // 裁定同 [`probe`] 唤 pager 点：不加 try_preempt（零收益 + 裸键丢唤
     // 死锁窗，判词见彼注）；直切在 pager 供给侧线1d 兑现。
-    berry_sched::wake_matching(&EPAGER_KEY as *const u8 as usize, DPG_WAKE_BIT);
+    wake_pager_with_boost(&EPAGER_KEY as *const u8 as usize, boost_hint);
     // 出深再睡（shape (a)：睡眠不计）。
     depth_exit();
     // AM-2 等页停顿记时点②（EL0 槽键睡眠段——svcmgr 供给链的等页面）。
     let stall_t0 = hal::timer::cntvct();
-    // P2-3 挂死看门狗：死限 u64::MAX → 30s 有限限（`PAGER_WATCHDOG_SECS`
-    // 注）；超时醒走下方 Timeout 臂分诊（重验页表叶——竞败/代供/真挂死）。
+    // P2-3 挂死看门狗：睡限 = 自本点起算的完整预算（`PAGER_WATCHDOG_SECS`
+    // 注；cntvct + cntfrq×秒）；超时醒走下方 Timeout 臂分诊（重验页表叶——
+    // 竞败/代供/真挂死）。认领到槽之后才起算，不沿用溢出等待的截止期：
+    // 溢出排队耗尽预算的 faulter 若带着已过的截止期入睡，下一 tick 即按
+    // Timeout 摘队——此刻请求刚武装、pager 尚未来得及供给，会被当成挂死
+    // 误杀。
     let r = berry_sched::block_current(
         &EFAULT_KEYS[slot] as *const u8 as usize,
         DPG_WAKE_BIT,
@@ -404,7 +818,7 @@ unsafe extern "C" fn probe_el0(esr: usize, far: usize) -> bool {
     // P2-3 分诊：Timeout 非必挂死（signal 与到期同窗竞速先到先摘——
     // `block_current` 契约「唤醒后必须重验条件」），KL 在身（block_current
     // 续行重取）重验**页表叶**（而非槽位——他 faulter 同页代供时本槽仍
-    // armed 但页已在，槽位非充分判据；`supply_page` 幂等保叶查询即终判）：
+    // armed 但页已在，槽位非充分判据；`supply_page_global` 幂等保叶查询即终判）：
     // 叶在 → 页已供给（唤醒竞败 / 同页代供 / 区间重映射为 eager 叶）→
     // true，eret 重试 load 指令即命中；仍缺页 → pager 30s 零进展 = 挂死
     // 面：放槽 + 恒唤溢出 convoy（`el0_take_for` 消费放槽同款不变量——
@@ -422,9 +836,36 @@ unsafe extern "C" fn probe_el0(esr: usize, far: usize) -> bool {
                 vmar::walk_leaf(unsafe { (*root).ttbr0_pa() }, va).is_some()
             });
             if supplied {
+                // Wave 0：同页代供 / 信号与到期竞速先到先摘时，本槽可能仍处于
+                // armed==true（未由 pager 消费）；必须释放槽位并唤醒溢出等待者，
+                // 防止每次超时竞态永久泄漏一枚全局 EREQ 槽。
+                if EREQ[slot].armed.swap(false, Ordering::AcqRel) {
+                    EREQ[slot].boost_prio.store(0, Ordering::Relaxed);
+                    EREQ[slot].boost_uclamp.store(0, Ordering::Relaxed);
+                    if el0_pager_boost_hint().is_active() {
+                        refresh_el0_pager_boost_hint();
+                    }
+                    berry_sched::wake_matching(
+                        &EOVERFLOW_KEY as *const u8 as usize,
+                        DPG_WAKE_BIT,
+                    );
+                }
+                // 同页代供 / 信号与到期竞速先到先摘——良性，但 30 秒停顿留痕。
+                crate::klog!(
+                    Warn,
+                    "dpg probe_el0: pager watchdog: 到时醒而页已在（同页代供或竞速先摘——约 {}s 停顿）far={:#x} asid={}",
+                    PAGER_WATCHDOG_SECS,
+                    far,
+                    asid
+                );
                 true
             } else {
+                EREQ[slot].boost_prio.store(0, Ordering::Relaxed);
+                EREQ[slot].boost_uclamp.store(0, Ordering::Relaxed);
                 EREQ[slot].armed.store(false, Ordering::Release);
+                if el0_pager_boost_hint().is_active() {
+                    refresh_el0_pager_boost_hint();
+                }
                 berry_sched::wake_matching(
                     &EOVERFLOW_KEY as *const u8 as usize,
                     DPG_WAKE_BIT,
@@ -438,10 +879,214 @@ unsafe extern "C" fn probe_el0(esr: usize, far: usize) -> bool {
         // 醒因门已滤——不可达（matches! 全集穷尽外的防御臂）。
         berry_sched::WakeReason::Pending => true,
     };
-    hal::kern_lock::klock_exit();
     depth_exit();
-    ok
+    ok // `_kl` 析构：放 KL + 恢复入口 DAIF
 }
+
+/// 系统调用入口预缺页的一页（`prefault` 模块调）：调用方 = 正在发系统调用的 EL0 任务，零锁持有态（HAL 派发在按类取锁之前调钩子）。
+/// 与 [`probe_el0`] 同一条「武装、睡、被唤」路：KL 全谱窗内重验叶与按需区间 → 匿名零页 VMO 直供 → 认领请求槽、唤 pager、睡槽键（看门狗同 [`PAGER_WATCHDOG_SECS`]）→ 醒后重验页表叶。
+/// pager 侧是恒唤（供给成功与失败都唤 faulter），所以醒后页可能仍未供上：回环顶重验叶，仍缺则再认领，至 `PREFULT_RETRY_CAP` 次止。
+/// 返回 `true` = 叶已在（页可供本次调用读写）；`false` = 不在按需区间、看门狗到时仍缺页、或重试帽尽——调用方照常走系统调用，缺叶由拷贝路径按原语义拒 -EFAULT。
+/// 睡死了看得见：看门狗到时打一行点名任务、地址与系统调用号（计数进 [`PREFAULT_WD_FIRED`]）；重试帽尽另打一行（计数进 [`PREFAULT_GAVE_UP`]）。
+pub(crate) fn supply_or_wait(far: usize, nr: u64) -> bool {
+    /// pager 恒唤下「醒而仍缺」的重试帽（每次 = 一趟 pager 往返；pager 侧供给持续失败到这个次数即判为供不上，不再空转）。
+    const PREFULT_RETRY_CAP: u32 = 16;
+    let asid = hal::current_asid();
+    // stage-1 hint-only（同 [`probe_el0`]）：无按需区间登记的地址空间零锁即返。
+    if vmar::demand_root(asid).is_none() {
+        return false;
+    }
+    // 守卫 `_kl` 取全谱窗并快照入口 DAIF，全函数唯一的放锁点是它的析构。
+    let _kl = hal::kern_lock::klock_enter_irqsave();
+    let Some(root) = vmar::demand_root(asid) else {
+        return false;
+    };
+    let va = far & !(PAGE_SIZE - 1);
+    let mut tries: u32 = 0;
+    loop {
+        // 叶已在（锁外快查后的竞速、同页代供、上一轮供给已落地）→ 页可供。
+        if vmar::walk_leaf(unsafe { (*root).ttbr0_pa() }, va).is_some() {
+            return true;
+        }
+        let Some((rvmo, _, _)) = (unsafe { (*root).demand_region_at(far) }) else {
+            return false;
+        };
+        // SAFETY: root = 本 KL 窗内 fresh 查得；rvmo 经 Region 取得，只读判位。
+        if unsafe { (*rvmo).is_zfod() } {
+            depth_enter();
+            // SAFETY: 同 probe_el0 的 ZFOD 臂（supply_page_global = pt_lock 嵌 KL 正序、幂等）。
+            let r = unsafe { (*root).supply_page_global(va) };
+            depth_exit();
+            if r.is_ok() {
+                return true;
+            }
+            // 直供失败（帧耗尽/建表失败）：降级续走下方 pager 武装链。
+        }
+        tries += 1;
+        if tries > PREFULT_RETRY_CAP {
+            PREFAULT_GAVE_UP.fetch_add(1, Ordering::Relaxed);
+            crate::klog!(
+                Warn,
+                "prefault: pager supply kept failing nr={:#x} far={:#x} asid={} (giving up, syscall proceeds and faults its copy)",
+                nr,
+                far,
+                asid
+            );
+            return false;
+        }
+        depth_enter();
+        let ovfl_deadline = hal::timer::cntvct()
+            .wrapping_add(hal::timer::cntfrq().saturating_mul(PAGER_WATCHDOG_SECS));
+        // 认领请求槽（同 probe_el0：最低索引空闲槽；池满睡溢出键，醒后重扫）。
+        let boost_hint = current_faulter_boost_hint();
+        let slot = loop {
+            match (0..EREQ_SLOTS).find(|i| !EREQ[*i].armed.load(Ordering::Relaxed)) {
+                Some(i) => {
+                    EREQ[i].far.store(far as u64, Ordering::Relaxed);
+                    EREQ[i].asid.store(asid, Ordering::Relaxed);
+                    EREQ[i].boost_prio.store(boost_hint.prio, Ordering::Relaxed);
+                    EREQ[i].boost_uclamp.store(boost_hint.uclamp_min, Ordering::Relaxed);
+                    if boost_hint.is_active() {
+                        EPAGER_BOOST_PRIO.fetch_max(boost_hint.prio, Ordering::Relaxed);
+                        EPAGER_BOOST_UCLAMP.fetch_max(boost_hint.uclamp_min, Ordering::Relaxed);
+                    }
+                    EREQ[i].armed.store(true, Ordering::Release);
+                    break i;
+                }
+                None => {
+                    crate::klog!(Warn, "DPG ovfl");
+                    depth_exit();
+                    let r = berry_sched::block_current(
+                        &EOVERFLOW_KEY as *const u8 as usize,
+                        DPG_WAKE_BIT,
+                        ovfl_deadline,
+                    );
+                    depth_enter();
+                    if matches!(r, berry_sched::WakeReason::Timeout)
+                        && (0..EREQ_SLOTS).all(|i| EREQ[i].armed.load(Ordering::Relaxed))
+                    {
+                        crate::klog!(
+                            Error,
+                            "dpg supply_or_wait: pager watchdog: 溢出等待到时仍无空槽 far={:#x} asid={}",
+                            far,
+                            asid
+                        );
+                        depth_exit();
+                        return false;
+                    }
+                }
+            }
+        };
+        // 唤 pager，出深再睡（shape (a)：睡眠不计）。
+        wake_pager_with_boost(&EPAGER_KEY as *const u8 as usize, boost_hint);
+        depth_exit();
+        let stall_t0 = hal::timer::cntvct();
+        let r = berry_sched::block_current(
+            &EFAULT_KEYS[slot] as *const u8 as usize,
+            DPG_WAKE_BIT,
+            stall_t0.wrapping_add(hal::timer::cntfrq().saturating_mul(PAGER_WATCHDOG_SECS)),
+        );
+        let stall_now = hal::timer::cntvct();
+        crate::telemetry::dpg_stall_note(stall_now.wrapping_sub(stall_t0));
+        crate::telemetry::dpg_stall_fold(stall_now);
+        depth_enter();
+        let go_on = match r {
+            // 供给毕定向唤：回环顶重验叶（在 → true；仍缺 → 再认领）。
+            berry_sched::WakeReason::Signaled => true,
+            berry_sched::WakeReason::Timeout => {
+                let supplied = vmar::demand_root(asid).is_some_and(|root| {
+                    // SAFETY: root = 本 KL 窗内 fresh 查得；只读 l1_pa 字段。
+                    vmar::walk_leaf(unsafe { (*root).ttbr0_pa() }, va).is_some()
+                });
+                if supplied {
+                    // Wave 0：同 probe_el0——若本槽仍 armed 则释槽并唤溢出队，消除槽泄漏。
+                    if EREQ[slot].armed.swap(false, Ordering::AcqRel) {
+                        EREQ[slot].boost_prio.store(0, Ordering::Relaxed);
+                        EREQ[slot].boost_uclamp.store(0, Ordering::Relaxed);
+                        if el0_pager_boost_hint().is_active() {
+                            refresh_el0_pager_boost_hint();
+                        }
+                        berry_sched::wake_matching(
+                            &EOVERFLOW_KEY as *const u8 as usize,
+                            DPG_WAKE_BIT,
+                        );
+                    }
+                    crate::klog!(
+                        Warn,
+                        "dpg supply_or_wait: pager watchdog: 到时醒而页已在（约 {}s 停顿）far={:#x} asid={}",
+                        PAGER_WATCHDOG_SECS,
+                        far,
+                        asid
+                    );
+                    true
+                } else {
+                    EREQ[slot].boost_prio.store(0, Ordering::Relaxed);
+                    EREQ[slot].boost_uclamp.store(0, Ordering::Relaxed);
+                    EREQ[slot].armed.store(false, Ordering::Release);
+                    if el0_pager_boost_hint().is_active() {
+                        refresh_el0_pager_boost_hint();
+                    }
+                    berry_sched::wake_matching(
+                        &EOVERFLOW_KEY as *const u8 as usize,
+                        DPG_WAKE_BIT,
+                    );
+                    PREFAULT_WD_FIRED.fetch_add(1, Ordering::Relaxed);
+                    PREFAULT_WD_ASID.store(asid, Ordering::Relaxed);
+                    PREFAULT_WD_FAR.store(far as u64, Ordering::Relaxed);
+                    crate::klog!(
+                        Warn,
+                        "prefault: pager watchdog fired nr={:#x} far={:#x} asid={} task={}",
+                        nr,
+                        far,
+                        asid,
+                        berry_sched::current_task_name()
+                            .and_then(|n| core::str::from_utf8(n).ok())
+                            .unwrap_or("?")
+                    );
+                    false
+                }
+            }
+            berry_sched::WakeReason::Pending => true,
+        };
+        depth_exit();
+        if !go_on {
+            return false;
+        }
+    }
+}
+
+/// 入口预缺页的看门狗到时计数（自起机累计；ktest 钉板读回，串口点名行的机读对账）。
+static PREFAULT_WD_FIRED: AtomicU32 = AtomicU32::new(0);
+/// 最近一次看门狗到时的地址空间与地址（ktest 钉板据此查那一槽确已放掉）。
+static PREFAULT_WD_ASID: AtomicU16 = AtomicU16::new(0);
+static PREFAULT_WD_FAR: AtomicU64 = AtomicU64::new(0);
+/// 入口预缺页的重试帽尽计数（同上）。
+static PREFAULT_GAVE_UP: AtomicU32 = AtomicU32::new(0);
+
+/// ktest 读回：入口预缺页看门狗到时次数。
+pub(crate) fn prefault_watchdog_fired() -> u32 {
+    PREFAULT_WD_FIRED.load(Ordering::Relaxed)
+}
+
+/// ktest 读回：最近一次看门狗到时的 `(asid, far)`。
+pub(crate) fn prefault_watchdog_site() -> (u16, u64) {
+    (PREFAULT_WD_ASID.load(Ordering::Relaxed), PREFAULT_WD_FAR.load(Ordering::Relaxed))
+}
+
+/// ktest 读回：入口预缺页重试帽尽次数。
+pub(crate) fn prefault_gave_up() -> u32 {
+    PREFAULT_GAVE_UP.load(Ordering::Relaxed)
+}
+
+/// ktest 读回：请求池里有没有武装着的 `(asid, far)` 槽（看门狗到时臂须把那一槽放掉）。
+pub(crate) fn ktest_slot_armed(asid: u16, far: u64) -> bool {
+    (0..EREQ_SLOTS).any(|i| {
+        EREQ[i].armed.load(Ordering::Relaxed)
+            && EREQ[i].asid.load(Ordering::Relaxed) == asid
+            && EREQ[i].far.load(Ordering::Relaxed) == far
+    })
+}
+
 
 // ---- 0x21 面小件（syscall.rs `sys_pager_supply_pages` 用；键/槽私有，经
 // 函数面外借——SVC 面不触裸键纪律）----
@@ -512,6 +1157,11 @@ pub(crate) fn el0_take_for(vd: *mut Vmo) -> El0Take {
             // 不置 any_armed（消费后池态如实：无他臂则 PoolEmpty）。
             None => {
                 if s.armed.swap(false, Ordering::Acquire) {
+                    s.boost_prio.store(0, Ordering::Relaxed);
+                    s.boost_uclamp.store(0, Ordering::Relaxed);
+                    if el0_pager_boost_hint().is_active() {
+                        refresh_el0_pager_boost_hint();
+                    }
                     el0_wake_faulter(i);
                     berry_sched::wake_matching(
                         &EOVERFLOW_KEY as *const u8 as usize,
@@ -527,6 +1177,21 @@ pub(crate) fn el0_take_for(vd: *mut Vmo) -> El0Take {
         // 可抢先；false 臂 = KL 契约破的防御跳过，零 panic 零半态）。
         if !s.armed.swap(false, Ordering::Acquire) {
             continue;
+        }
+        let slot_boost = PagerBoostHint {
+            prio: s.boost_prio.swap(0, Ordering::Relaxed),
+            uclamp_min: s.boost_uclamp.swap(0, Ordering::Relaxed),
+        };
+        if slot_boost.is_active() || el0_pager_boost_hint().is_active() {
+            let remain = refresh_el0_pager_boost_hint();
+            let eff = PagerBoostHint {
+                prio: slot_boost.prio.max(remain.prio),
+                uclamp_min: slot_boost.uclamp_min.max(remain.uclamp_min),
+            };
+            if eff.is_active() {
+                apply_current_pager_boost(eff);
+                EL0_PAGER_BOOST_ACTIVE.store(true, Ordering::Relaxed);
+            }
         }
         berry_sched::wake_matching(&EOVERFLOW_KEY as *const u8 as usize, DPG_WAKE_BIT);
         return El0Take::Supplied { far, asid, slot: i };
@@ -547,6 +1212,8 @@ pub(crate) fn ktest_arm_el0(far: usize, asid: u16) -> usize {
         .expect("dpg: ktest_arm_el0 池满（ktest 独占池——容量用例满装后须先 take 放槽）");
     EREQ[i].far.store(far as u64, Ordering::Relaxed);
     EREQ[i].asid.store(asid, Ordering::Relaxed);
+    EREQ[i].boost_prio.store(0, Ordering::Relaxed);
+    EREQ[i].boost_uclamp.store(0, Ordering::Relaxed);
     EREQ[i].armed.store(true, Ordering::Release);
     i
 }
@@ -558,9 +1225,19 @@ pub(crate) fn el0_pager_key() -> usize {
 
 /// 唤本槽 EL0 faulter（B 刀键化：**定向唤**——单槽单键，N-1 广播错醒
 /// 清零；0x21 出口恒唤语义不变：成功 = eret 命中新叶；失败 = 重试再
-/// fault 再认领，pager 重调 0x21 自愈；不再调 = 永久阻塞 §5-⑤）。
+/// fault 再认领，pager 重调 0x21 自愈；不再调 = 看门狗到时走杀链〔§5-⑤ 永久阻塞裁决 K9 起退役〕）。
 pub(crate) fn el0_wake_faulter(slot: usize) {
     berry_sched::wake_matching(&EFAULT_KEYS[slot] as *const u8 as usize, DPG_WAKE_BIT);
+    // Scheduler v2.0 Wave 3+4：若本 EL0 pager 正持有由紧急 faulter 触发的临时
+    // 延迟隔离 boost，则在唤醒 faulter 后、调用方 `try_preempt()` 之前按剩余
+    // 待处理请求复原（无剩余紧急槽时落回本任务基础优先级，保证高优 faulter 立即直切）。
+    if EL0_PAGER_BOOST_ACTIVE.load(Ordering::Relaxed) {
+        let remain = el0_pager_boost_hint();
+        if !remain.is_active() {
+            EL0_PAGER_BOOST_ACTIVE.store(false, Ordering::Relaxed);
+        }
+        restore_current_pager_boost(remain);
+    }
 }
 
 /// 0x21 源拷贝缓冲（4K 静态：ADR #9 零分配 + SVC 栈预算）。独占窗 = 调用方
@@ -583,6 +1260,8 @@ extern "C" fn dpg_pager(_arg: usize) -> ! {
         //（查位与入队同 KL 窗，无丢唤醒窗）。
         let armed = REQ_ARMED.swap(false, Ordering::Acquire);
         if !armed {
+            // 若唤醒时施加了临时延迟隔离 boost 但请求已被竞争消费，休眠前先复原防泄漏。
+            restore_current_pager_boost(PagerBoostHint::NONE);
             // block_current 返回已重取 KL（soakmon 包络同款）——醒后同窗
             // 续环再 poll（虚醒/位锁存均被下一轮 swap 收割）。
             let _ = berry_sched::block_current(
@@ -593,10 +1272,29 @@ extern "C" fn dpg_pager(_arg: usize) -> ! {
             hal::kern_lock::klock_exit();
             continue;
         }
+        // Scheduler v2.0 Wave 3+4：消费本次 EL1 请求携带的延迟隔离 boost 提示。
+        let boost = PagerBoostHint {
+            prio: REQ_BOOST_PRIO.swap(0, Ordering::Relaxed),
+            uclamp_min: REQ_BOOST_UCLAMP.swap(0, Ordering::Relaxed),
+        };
+        if boost.is_active() {
+            apply_current_pager_boost(boost);
+        }
+        // 看门狗探针钩子①（常规靴恒 false）：扣住——取走请求不供给。
+        if HOLD_PAGER.load(Ordering::Relaxed) {
+            if boost.is_active() {
+                restore_current_pager_boost(PagerBoostHint::NONE);
+            }
+            hal::kern_lock::klock_exit();
+            continue;
+        }
+        // 供给段自耗时起算（F8 归因面）：从取走请求记到 magic 写毕——pager
+        // 排队等 CPU 的时间在此之前，不计入。
+        let svc_t0 = hal::timer::cntvct();
         let far = REQ_FAR.load(Ordering::Relaxed) as usize;
         let asid = REQ_ASID.load(Ordering::Relaxed);
-        // 供给链全 KL 窗内（SVC vmar_map 同构：pt_lock 嵌 KL 正序、分配器
-        // KL 串行）——G4-2 的 0x21 SVC 面即把本窗搬进 syscall 派发。
+        // 供给链全 KL 窗内（SVC vmar_map 同构：pt_lock 嵌 KL 正序；帧经第 5 层
+        // `ALLOC_LOCK`，PT → ALLOC 正序）——G4-2 的 0x21 SVC 面即把本窗搬进 syscall 派发。
         // expect 保留（G4-2 修批后改据）：本 pager 服务的 faulter AS = dpg::
         // init 的 boot 装配（Box::leak 永不 Drop → 该登记永不注销）；且本点
         // 在 KL 窗内 fresh 查——窗内查得即窗内活（注销/释放同窗互斥）。
@@ -605,25 +1303,33 @@ extern "C" fn dpg_pager(_arg: usize) -> ! {
         let (vmo, vmo_off, base) = unsafe { (*root).demand_region_at(far) }
             .expect("dpg_pager: 请求 VA 已不在 demand 区间（unmap 竞窗）");
         let va = far & !(PAGE_SIZE - 1);
-        unsafe { (*root).supply_page(mm::frames(), va) }
-            .expect("dpg_pager: supply_page 失败（帧耗尽/建表失败——fail loud）");
+        unsafe { (*root).supply_page_global(va) }
+            .expect("dpg_pager: supply_page_global 失败（帧耗尽/建表失败——fail loud）");
         // 数据面：供给页是清零页——写 magic（经 VMO direct map 写路径；
         // faulter 经其 VA 读同 PA——跨核可见性 = 供给窗 dsb ish + tlbi/
-        // broadcast 在场〔supply_page 链〕，KL 全谱串行同 C3 口径）。
+        // broadcast 在场〔supply_page_global 链〕，KL 全谱串行同 C3 口径）。
         let off = vmo_off + (va - base);
         // SAFETY: Region 的 vmo 指针有效性 = init 泄漏持有（boot 装配恒活）
         // × demand 钉防线（G4-2 修批——handle 层销毁拒面第二分量）双保险。
         unsafe { (*vmo).write(off, &DPG_MAGIC.to_le_bytes()) }
             .expect("dpg_pager: 写 magic 失败（供给页未提交？）");
-        // 供给毕唤 faulter（KL 窗内 SQ 嵌套 = SVC 同构）。
-        berry_sched::wake_matching(&FAULT_KEY as *const u8 as usize, DPG_WAKE_BIT);
+        SUPPLY_CYC.fetch_add(hal::timer::cntvct().wrapping_sub(svc_t0), Ordering::Relaxed);
+        // 供给毕唤 faulter（KL 窗内 SQ 嵌套 = SVC 同构）。看门狗探针钩子②
+        //（常规靴恒 false）：供给但不唤醒。
+        if !SKIP_WAKE.load(Ordering::Relaxed) {
+            berry_sched::wake_matching(&FAULT_KEY as *const u8 as usize, DPG_WAKE_BIT);
+        }
+        // 在 `try_preempt()` 之前解除本次请求的临时 boost，确保高优 faulter 立即直切。
+        if boost.is_active() {
+            restore_current_pager_boost(PagerBoostHint::NONE);
+        }
         // P0-1 线1d fastpath 直切：唤醒只入环不抢占——被唤 faulter eff
         // 严格更高时立即直切（seL4 direct switch 的 dpg 形，IPC 4-4
         // fastpath 同款参照）。KL 窗内可安全切走：klock_enter 即
         // svc_enter_class(ALL) 记账 held 位，try_preempt 舞蹈
         //（klock_release_switch）按位放锁/切回重取——与本函数睡 PAGER_KEY
         // 的 block_current 同一舞蹈（KL 窗内切换的既有先例）；供给临界段
-        //（supply_page + magic 写）已在唤醒点前收口，直切不打断锁窗口。
+        //（supply_page_global + magic 写）已在唤醒点前收口，直切不打断锁窗口。
         // 同层 FIFO 不插队（严格更高才切，§A43）；sched::init 前 CURRENT
         // null 早退（ktest 护栏内置）。W3-Q59：直切判序三门（null 护栏/
         // 出选门控〔幻影出选防线——无严格更高不 pick；机会一②
@@ -663,6 +1369,7 @@ extern "C" fn dpg_faulter(_arg: usize) -> ! {
         hal::uart_put_dec(DEPTH_MAX.load(Ordering::Relaxed) as u64);
         hal::uart_puts(b"\n");
     });
+    FAULTER_DONE.store(true, Ordering::Relaxed);
     // 自证毕停泊（v1 任务不退出——sleeper 族 park 形；DONE 键无人唤醒）。
     hal::kern_lock::klock_enter();
     let _ = berry_sched::block_current(
@@ -707,13 +1414,16 @@ extern "C" fn dpg_faulter(_arg: usize) -> ! {
 //   结构性不可达压 → 页预算耗尽 panic loud（θ_p/供给速度标定漂移，重校
 //   需求不假绿）。
 // - **反向臂（不误报）**：净场少量单页缺页（3+1 页，停顿 Σ 远低于阈）→
-//   位不置。前提断言面 = 自证缺页墙钟 Σw（stall ≤ wall，外来混不进）：
-//   Σw ≥ θ_p·W = 少量缺页即达压——θ_p 误报判据前提破 panic loud；位置而
-//   Σw < 阈 = 外来真停顿混入（位语义正确非误报）——清位静默重试，耗尽则
-//   观测行 x=N 记软轮不 panic（忙相 attribution 结构性不可得，杀之即错杀）。
-//   裸相静默场恒 x=0 全严格形态（实跑锚点：n≈244-251、c≈880-887K、
-//   r≈26-65K << θ_p·W=437.5K）。**SMP 形例外（AM-2e）**：绝对阈前提仅
-//   单核独占静默场成立——多消费者形态下 wall 结构性混入外来排队等待
+//   位不置。前提断言面 = 自证缺页供给自耗时 Σs（pager 取走请求到供给毕——
+//   外来计值停顿与 pager、faulter 排队等 CPU 的时间都混不进；F8 起）：
+//   Σs ≥ θ_p·W = 少量缺页即达压——θ_p 误报判据前提破 panic loud；位置而
+//   Σs < 阈 = 外来真停顿或排队等 CPU 混入（非供给标定漂移）——清位静默
+//   重试，耗尽则观测行 x=N 记软轮不 panic（忙相 attribution 结构性不可得，
+//   杀之即错杀）。墙钟 Σw 仍随 ok 行打印（w=），只作观测。
+//   无 CPU 争用的单核净场 x=0 全严格形态（实跑锚点：n≈244-251、
+//   c≈880-887K、r≈26-65K << θ_p·W=437.5K）；带 EL0 舰队时排队等 CPU
+//   可合法计软轮（F8 第六形态）。**SMP 形例外（AM-2e）**：Σs 阈前提仅
+//   单核成立——多消费者形态下 wall 结构性混入外来排队等待
 //   （KL/调度器共享管道），硬 panic 降软（详 ⑤ 块注）。
 
 /// 压力自验 demand 区间基 VA（本任务私有 AS——与 dpg_faulter 的 DEMAND_VA
@@ -760,15 +1470,18 @@ fn press_sleep(cyc: u64) {
 
 /// 触一页真缺页：读未供给页 → D-abort → `probe` 睡 FAULT_KEY 等 pager 供给
 /// → eret 重试读到 magic（dpg_faulter 首触同链；供给竞窗自愈 = eret 重试
-/// 再 fault 再武装，读返回即已闭环）。错值非安全问题是正确性问题。
+/// 再 fault 再武装，读返回即已闭环；K9 起睡限为看门狗——pager 挂死到时醒
+/// 仍缺页才致命停机）。错值非安全问题是正确性问题。
 /// 返回**本页缺页往返墙钟**（t1−t0，CNTVCT 周期）——stall ≤ wall 的自有
-/// 可测上界：外来**计值**停顿（他者 probe 的台账笔）混不进来（判「自证
-/// 停顿量级」的判据基座，忙相防错杀——台账 Δ 含外来 EL0 停顿，忙相不可
-/// 作断言面）。**例外（AM-2e SMP 形，详 ⑤ 块注）**：多消费者形态下排队
-/// 等待结构性计入 wall——probe 二段 KL 自旋（TTAS 无公平）+ pager 唤醒
-/// →上 CPU 迟延 + pager 供给窗 KL 争用 + 醒后重取 KL，全排在对核 0x21
-/// 供给窗（4K 拷贝整窗持 KL）与双核舰队之后——「wall ≈ 自证停顿量级」
-/// 仅单核独占静默场成立。
+/// 可测上界：外来**计值**停顿（他者 probe 的台账笔）混不进来。用途：前向臂
+/// 严格/软的分类量（`wall >= θ`），反向臂只作 `wall < θ` 软条件——F8 起反向
+/// 臂的归因面是供给自耗时 Σs（[`supply_cyc_total`]）。wall 不是供给停顿的
+/// 近似：单核下 pager 取走前排到上 CPU、供给毕唤后本者排到上 CPU，两段都进
+/// wall 与台账笔而不进 Σs（F8 第六形态，详反向臂块注）；wall 只在无 CPU
+/// 争用的场近似供给停顿。**例外（AM-2e SMP 形，详 ⑤ 块注）**：多消费者
+/// 形态下排队等待结构性计入 wall——probe 二段 KL 自旋（TTAS 无公平）+ pager
+/// 唤醒→上 CPU 迟延 + pager 供给窗 KL 争用 + 醒后重取 KL，全排在对核 0x21
+/// 供给窗（4K 拷贝整窗持 KL）与双核舰队之后。
 fn press_touch(idx: usize) -> u64 {
     let va = PRESS_VA + idx * PAGE_SIZE;
     let t0 = hal::timer::cntvct();
@@ -840,16 +1553,87 @@ fn press_flush(win: u64, partial: u64, h: u32, page: &mut usize) -> bool {
     false
 }
 
+/// K9 看门狗两样本自证（探针模式——boot 门控，跑完即停机，不入常规靴）。
+///
+/// 样本 1（良性到时臂——丢唤醒自愈面）：pager 供给但**不唤醒**（钩子②）→
+/// 本者睡到 [`PAGER_WATCHDOG_SECS`] 到时醒 → 探针重验页表叶在 → 返 true →
+/// eret 重试读到 magic；断言续行不早于到时。
+/// 样本 2（挂死到时臂——fail loud 面）：扣住 pager（钩子①，取走请求不供给）
+/// → 缺页 → 到时醒 → 仍缺页 → 错误行 + false → trap.rs 致命异常转储与停机
+///（**预期终点**）。样本 2 的读若返回 = 钩子失效或到时臂未触发——panic。
+/// 时长 = 两个看门狗时限——只供人工门控靴与取证，不进 smoke。
+fn wdprobe_run() -> ! {
+    let freq = hal::timer::cntfrq();
+    let wd = freq.saturating_mul(PAGER_WATCHDOG_SECS);
+    // 先等 `dpg_faulter` 自证毕（spawn 序 pager、faulter、press——出选次序不
+    // 保证 press 后上 CPU）：钩子②会让 faulter 的首触也睡满一个看门狗时限，
+    // 三靴实测都是 faulter 先闭环，把这份隐含顺序钉成条件（10ms 一询）。
+    let mut waited_done = 0u32;
+    while !FAULTER_DONE.load(Ordering::Relaxed) {
+        assert!(
+            waited_done < 3000,
+            "wdprobe: dpg_faulter 30s 内未自证毕（DPG ok 未打——供给链破损）"
+        );
+        press_sleep(freq / 100);
+        waited_done += 1;
+    }
+    assert!(
+        !REQ_ARMED.load(Ordering::Acquire),
+        "wdprobe: 入场时 EL1 请求槽仍武装（faulter 的请求未闭环）"
+    );
+    SKIP_WAKE.store(true, Ordering::Relaxed);
+    let t0 = hal::timer::cntvct();
+    // SAFETY: 读自身 AS 的 demand 页（未供给 = 翻译缺页 → probe 闭环）。
+    let v = unsafe { core::ptr::read_volatile(PRESS_VA as *const u64) };
+    let waited = hal::timer::cntvct().wrapping_sub(t0);
+    SKIP_WAKE.store(false, Ordering::Relaxed);
+    assert_eq!(
+        v, DPG_MAGIC,
+        "wdprobe: 样本 1 重试读非供给值（良性到时臂未按预期返 true）"
+    );
+    // 到时后两个看门狗时限内必须续行（下界证睡到了到时，上界证到时臂真
+    // 走通而非卡死在别处才被唤醒）。
+    assert!(
+        waited >= wd && waited < wd.saturating_mul(2),
+        "wdprobe: 样本 1 须在到时后一个看门狗时限内续行（waited={}，时限={}）",
+        waited,
+        wd
+    );
+    crate::klog!(
+        Info,
+        "WDPG s1 ok waited={}（样本 1 良性到时臂：供给在而唤不到 → 到时醒重验页在 → 续行）",
+        waited
+    );
+    HOLD_PAGER.store(true, Ordering::Relaxed);
+    crate::klog!(
+        Info,
+        "WDPG hold on（样本 2：扣住 pager——预期 {}s 后看门狗到时仍缺页 → 致命停机）",
+        PAGER_WATCHDOG_SECS
+    );
+    // SAFETY: 同上（另一未供给页）。
+    let v2 = unsafe { core::ptr::read_volatile((PRESS_VA + PAGE_SIZE) as *const u64) };
+    panic!(
+        "wdprobe: 样本 2 读返回（值 {:#x}）——看门狗到时臂未触发或钩子①失效",
+        v2
+    )
+}
+
 /// AM-2b 真链路自验任务（spawn 形参照 dpg_faulter；arg = 压力 Event 的
 /// bootstrap 表 handle——boot 插取，任务侧真 SVC 全链消费）。恒跑（同
 /// dpg_faulter 形——dpg::init 无条件 spawn）；全过打**非标记观测行**
-/// `DPGPRESS ok n= c= r= x= w=`（`DPG dm=` 族证据行——不进 markers.sh，
+/// `DPGPRESS ok n= c= r= x= w= s=`（`DPG dm=` 族证据行——不进 markers.sh，
 /// smoke canon 零漂移；n=前向臂缺页数 c=前向臂台账停顿周期 r=反向臂台账
-/// 停顿周期 x=外来混入软轮数——单核裸相静默场恒 x=0 全严格形态；SMP 形
-/// 共享管道排队延迟可合法计软轮 x>0，AM-2e，详 ⑤ 块注）。
+/// 停顿周期 x=软轮数（外来停顿、排队等 CPU 等混入——无 CPU 争用的单核
+/// 净场 x=0 全严格形态；带 EL0 舰队时排队等 CPU 可合法计软轮，F8；SMP 形
+/// 另含共享管道排队延迟，AM-2e，详 ⑤ 块注）w=末轮反向臂自证缺页墙钟
+/// s=末轮反向臂自证供给自耗时）。
 extern "C" fn dpg_press(arg: usize) -> ! {
     use crate::syscall::{NR_CLOCK_READ, NR_HANDLE_CLOSE, NR_OBJECT_WAIT_ONE};
     use crate::telemetry;
+    // K9 看门狗探针模式（boot 门控）：改跑两样本自证，不进 AM-2b 双臂。
+    if WDPROBE.load(Ordering::Relaxed) {
+        wdprobe_run();
+    }
     let h = arg as u32;
     let partial = crate::am2b_partial_bit();
     assert_eq!(
@@ -873,7 +1657,9 @@ extern "C" fn dpg_press(arg: usize) -> ! {
     //    → 真置位 → am 消费形全链收位（poll-first 命中在席位即归，observed
     //    出满足集——真 SVC 等待面，非直读）。外来混入分类（忙相防错杀）：
     //    位置位时自证缺页墙钟 Σw ≥ θ_p·W = **严格过**（净场下被判窗以自证
-    //    停顿为主——裸相恒此形态）；Σw < θ_p·W = 外来 EL0 真压力搬运
+    //    停顿为主——裸相恒此形态；分类量仍是墙钟——stall ≤ wall 的必要条件
+    //    式，不做 Σs 归因：F8 形下自证页墙钟被等 CPU 撑大的位在此记成严格、
+    //    在反向臂记成软轮，只损观测不出红）；Σw < θ_p·W = 外来 EL0 真压力搬运
     //    （位语义正确）——清位重冲软重试，耗尽记账 x 不 panic（忙相
     //    attribution 结构性不可得，杀之即错杀真压力）。硬 panic 仅一处：
     //    页预算耗尽而位从未置 = 真缺页结构性不可达压（占空比 < θ_p——
@@ -967,9 +1753,11 @@ extern "C" fn dpg_press(arg: usize) -> ! {
     press_flush(win, partial, h, &mut page);
 
     // ⑤ 反向臂：净场少量单页缺页（远低于阈）→ 位不置。前提断言面 = 自证
-    //    缺页墙钟 Σw（stall ≤ wall，外来计值停顿混不进）：位置而 Σw ≥
+    //    缺页供给自耗时 Σs（pager 取走请求到供给毕——外来计值停顿与
+    //    pager、faulter 排队等 CPU 的时间混不进，F8 起；此前取墙钟 Σw）：
+    //    位置而 Σs ≥
     //    θ_p·W = 少量缺页即达压——θ_p 误报判据前提破，panic loud；位置而
-    //    Σw < 阈 = 外来真压力混入（位语义正确非误报）——清位静默重试，耗尽
+    //    Σs < 阈 = 外来真压力或排队等 CPU 混入——清位静默重试，耗尽
     //    记账 x 不 panic。
     //
     //    **SMP 多消费者形态降软（AM-2e，尸检 out/smoke-smp-fail.20261111-
@@ -992,9 +1780,11 @@ extern "C" fn dpg_press(arg: usize) -> ! {
     //    语义与机制面（telemetry/θ_p/折卷）零改动。
     let mut rev_cyc = 0u64;
     let mut wall = 0u64; // 末轮反向臂自证缺页墙钟（ok 行 w= 打印口径，每轮清零）
+    let mut supply = 0u64; // 末轮反向臂自证供给自耗时 Σs（ok 行 s= 打印口径，F8 归因面）
     for _ in 0..PRESS_REV_RETRIES {
         let quiet = press_quiesce(win, 4); // 净场复检（外来停顿退坡）；!quiet=供给面仍动
         let base = telemetry::dpg_stall_cyc_total();
+        let sup_base = supply_cyc_total();
         wall = 0;
         for _ in 0..PRESS_REV_FAULTS {
             assert!(page < PRESS_PAGES, "dpg_press: 反向臂页预算耗尽");
@@ -1006,6 +1796,16 @@ extern "C" fn dpg_press(arg: usize) -> ! {
         wall = wall.wrapping_add(press_touch(page)); // note → 折卷判 [少量停顿] 窗
         page += 1;
         rev_cyc = telemetry::dpg_stall_cyc_total().wrapping_sub(base);
+        supply = supply_cyc_total().wrapping_sub(sup_base);
+        // 阳性对照：Σs 恒零时下方 `supply < θ` 恒真，硬 panic 面整体失效而全树
+        // 无一处红。本轮 4 笔供给都在场（零值 = SUPPLY_CYC 插桩破损），且每笔
+        // 供给窗落在对应 press_touch 的墙钟内（Σs ≤ Σw）。
+        assert!(
+            supply > 0 && supply <= wall,
+            "dpg_press: 反向臂供给自耗时 Σs={}（墙钟 Σw={}）——零值或越出墙钟，SUPPLY_CYC 插桩破损",
+            supply,
+            wall
+        );
         if crate::am2b_pressure_bits() & partial == 0 {
             break; // 位不置 = θ_p 不误报自证过
         }
@@ -1044,19 +1844,62 @@ extern "C" fn dpg_press(arg: usize) -> ! {
         // !quiet）= 供给面仍在动。同文件先例 press_flush 827-828「净场不可
         // 得不 panic」——走软路径（清位重冲 + x 记账），θ_p 语义与标定面零
         // 改动。
+        // F8（2026-11-24，K9 落地刀程判例）第六形态降软：**排队等 CPU**——
+        // pager 处理请求到供给毕只花数千周期，但供给前后排队等 CPU 的时间
+        // 被台账整段吸收：pager 排在其他任务之后才上 CPU（队头阻塞），或
+        // pager 供给毕唤醒本者后、同层早已就绪的任务先于本者上 CPU（判例：
+        // EL0 `user_spawner` 独占 CPU 约 26 ms，其后 ponger/child/svcmgr/
+        // console 依次轮转——它不是被 pager 的唤醒吵醒的：它只等 console 写
+        // 端的 SIGNAL_WRITABLE，键与请求位同 FAULT_KEY 的唤醒都不相交，是
+        // 唤醒前就在就绪环里）——本者续行时
+        // 探针才落台账，位由自己的台账笔置起、墙钟同跨阈，旧判据（位置 ∧
+        // 墙钟 ≥ 阈 即硬 panic）把它判成标定漂移。判据改按**供给自耗时**
+        // Σs（pager 取走请求到供给毕，[`supply_cyc_total`] 读口）归因：
+        // Σs ≥ 阈 = 少量缺页的供给时间自身达压（真标定漂移，硬 panic 面保
+        // 持）；Σs < 阈而墙钟 ≥ 阈 = 超出部分是排队等 CPU（CPU 争用，非
+        // 缺页供给）——与 F5 回场 Burst 同构，走软路径（清位重冲 + x 记账），
+        // θ_p 语义与台账口径零改动。
         let slow_host = rev_cyc >= theta_w.saturating_mul(10);
         assert!(
-            wall < theta_w || hal::smp::par_enabled() || berry_sched::any_armed() || slow_host || !quiet,
-            "dpg_press: 反向臂自证缺页墙钟 Σ={} ≥ θ_p·W={}（单核独占形：少量缺页即达压——单页供给停顿标定漂移，θ_p 误报判据前提破）",
+            wall < theta_w
+                || supply < theta_w
+                || hal::smp::par_enabled()
+                || berry_sched::any_armed()
+                || slow_host
+                || !quiet,
+            "dpg_press: 反向臂自证缺页供给自耗时 Σs={}（墙钟 Σw={}）≥ θ_p·W={}（单核独占形：少量缺页即达压——单页供给停顿标定漂移，θ_p 误报判据前提破）",
+            supply,
             wall,
             theta_w
         );
-        soft += 1; // 外来真停顿混入（SMP 形含共享管道排队延迟）——清位重试
+        soft += 1; // 外来真停顿或排队等 CPU 混入（单核 F8 形；SMP 形另含共享管道排队延迟）——清位重试
         press_svc_clear(h, partial, "反向臂外来轮");
     }
     if crate::am2b_pressure_bits() & partial != 0 {
         press_svc_clear(h, partial, "反向臂收尾（末轮外来混入）");
     }
+
+    // 看门狗救回过的丢唤醒不记软轮：约 30 秒的真实停顿，进台账与墙钟却不进
+    // Σs（[`WD_RESCUED`] 注）——K9 之前这里是永睡，不能让 K9 加 F8 把它变成
+    // 静默通过。
+    assert!(
+        !WD_RESCUED.swap(false, Ordering::Relaxed),
+        "dpg_press: 自验期间 EL1 探针经看门狗自愈（丢唤醒——约 {}s 停顿，供给链异常）",
+        PAGER_WATCHDOG_SECS
+    );
+    // K10 出口自证：本任务自己的缺页往返都经 EL1 臂出口（样本量下界 1）；两臂
+    // 出口「IRQ 仍解蔽」的累计须为 0（理由见 [`EXIT_IRQ_OPEN`]）。
+    let (el1_n, el0_n) = (EXIT_N[0].load(Ordering::Relaxed), EXIT_N[1].load(Ordering::Relaxed));
+    let (el1_open, el0_open) =
+        (EXIT_IRQ_OPEN[0].load(Ordering::Relaxed), EXIT_IRQ_OPEN[1].load(Ordering::Relaxed));
+    assert!(
+        el1_n >= 1 && el1_open == 0 && el0_open == 0,
+        "dpg_press: 缺页探针出口 IRQ 仍解蔽（EL1 臂 {}/{} 次、EL0 臂 {}/{} 次——eret 前嵌套中断会踩踏 ELR/SPSR）",
+        el1_open,
+        el1_n,
+        el0_open,
+        el0_n
+    );
 
     // ⑥ 收尾：close 插取 handle（retain 令牌归还）+ 非标记观测行。
     assert_eq!(
@@ -1074,9 +1917,12 @@ extern "C" fn dpg_press(arg: usize) -> ! {
         hal::uart_puts(b" x=");
         hal::uart_put_dec(soft as u64);
         // w= 末轮反向臂自证缺页墙钟（F6b「判据跟打印同变量」前馈——rootfs
-        // 基线靴可据此采真实反向臂 wall）。
+        // 基线靴可据此采真实反向臂 wall）；s= 末轮反向臂自证供给自耗时 Σs
+        //（F8——w= 与 s= 的差 = pager 醒后等 CPU + 本者醒后等 CPU + 探针开销）。
         hal::uart_puts(b" w=");
         hal::uart_put_dec(wall);
+        hal::uart_puts(b" s=");
+        hal::uart_put_dec(supply);
         hal::uart_puts(b"\n");
     });
 
@@ -1093,7 +1939,6 @@ extern "C" fn dpg_press(arg: usize) -> ! {
 /// boot 装配（main.rs 于 task_a/task_b spawn 后、用户进程 spawn 前调用——
 /// 探针注册须先于任何可能触 demand 访问的任务）。
 pub fn init() {
-    let fa = mm::frames();
     // 对象先泄漏后映射（Region.vmo 指针存的是调用方对象地址——栈对象移入
     // 堆会悬空；MiniAspace 面的 vmo 指针无解引用点故先例无害，本刀有解引用
     // 点〔pager 写 magic〕，故走「先泄漏后映射」正序）。
@@ -1104,7 +1949,7 @@ pub fn init() {
     let asid = crate::aspace::alloc_asid();
     let vmar: &'static mut Vmar =
         alloc::boxed::Box::leak(alloc::boxed::Box::new(
-            Vmar::new_root(fa, asid).expect("dpg: 建 root Vmar"),
+            Vmar::new_root_global(asid).expect("dpg: 建 root Vmar"),
         ));
     vmar.map_demand(vmo, DEMAND_VA, 0, PAGE_SIZE, Perm::Rw)
         .expect("dpg: map_demand");
@@ -1112,8 +1957,8 @@ pub fn init() {
         .expect("dpg: 登记 demand root（G4-2 Result 化——boot 面满表/冲突即响雷）");
     // 探针注册（boot DAIF 屏蔽窗——首个可能触 demand 访问的任务调度前）；
     // G4-2：EL0 臂第二槽（process demand 装载面由此臂服务）。
-    hal::set_demand_fault_probe(probe);
-    hal::set_demand_fault_probe_el0(probe_el0);
+    hal::set_demand_fault_probe(probe_slot);
+    hal::set_demand_fault_probe_el0(probe_el0_slot);
     // pager 先入队（faulter 首触时 pager 在席；双序竞速由 poll-first 兜底）。
     berry_sched::spawn(dpg_pager, 0, b"dpg_pager");
     berry_sched::spawn_as(dpg_faulter, 0, b"dpg_flt", vmar.ttbr0_pa(), vmar.asid());
@@ -1137,7 +1982,7 @@ pub fn init() {
         let asid_p = crate::aspace::alloc_asid();
         let vmar_p: &'static mut Vmar =
             alloc::boxed::Box::leak(alloc::boxed::Box::new(
-                Vmar::new_root(fa, asid_p).expect("dpg: 建压力自验 root Vmar"),
+                Vmar::new_root_global(asid_p).expect("dpg: 建压力自验 root Vmar"),
             ));
         vmar_p
             .map_demand(vmo_p, PRESS_VA, 0, PRESS_PAGES * PAGE_SIZE, Perm::Rw)
@@ -1151,6 +1996,13 @@ pub fn init() {
             b"dpg_press",
             vmar_p.ttbr0_pa(),
             vmar_p.asid(),
+        );
+    } else if WDPROBE.load(Ordering::Relaxed) {
+        // 探针键与 noktest 同靴：探针的宿主是 dpg_press，门下它不出场——错误行
+        // 指路，不让跑架空等到超时（键冲突是靴参错，内核照 noktest 生产形态起）。
+        crate::klog!(
+            Error,
+            "wdprobe: 与 noktest 同靴——dpg_press 不出场，探针无从跑（去掉 opt/berry/noktest 键重靴）"
         );
     }
 }

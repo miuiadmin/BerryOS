@@ -1,0 +1,19 @@
+[package]
+name = "berry-pkgtx"
+version.workspace = true
+edition = "2021"
+# pkgmgr §四（.agents/plans/pkgmgr/design.md 契约四「五方两阶段零残留原子卸载」）：卸载意图
+# 日志 v1 编解码与五方顺序状态机首刀——持久化卸载意图日志（应用标识、步进游标、五方确认
+# 位；校验和经 path 依赖复用 berry-lifecycle::crc32 防半写）；派发严格按条款 1 到 5 的顺序，
+# 前一步未确认不发下一步，越序确认 loud 拒；掉电重放从首个未确认步续跑、已确认步不重发；
+# 五方全确认才允许擦除日志，提前擦除 loud 拒；日志损坏 loud 拒。同 crate 的 audit 模块是
+# 五方清单表与水位对账核（表序即派发序；日志未擦除时恒拒）。草案 v1、非冻结面——意图
+# 日志布局由本刀定。零 unsafe、零 IO、零堆分配；唯一依赖是仓内 berry-lifecycle；
+# cfg_attr(not(test), no_std)：库本体 no_std（workspace none-target 全量构建可编），test
+# 构建放开 std 仅为测试挂具。五方的真实 RPC 不在本 crate。
+description = "BerryOS uninstall intent log v1 codec and five-party ordered transaction core (pkgmgr contract 4)"
+license = "Apache-2.0"
+
+[dependencies]
+# 校验和：仓内 path 依赖，不是外部件
+berry-lifecycle = { path = "../berry-lifecycle" }

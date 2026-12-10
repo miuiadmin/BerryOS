@@ -117,6 +117,22 @@ fn fills(dl: &DisplayList) -> Vec<(i32, i32, i32, i32, Color)> {
         .collect()
 }
 
+/// 解析抗锯齿圆角填充序列值级抽取：(x, y, w, h, radius, color)——控件外形
+/// （开关的轨与手柄、滑块的轨与手柄）走这条命令。
+fn roundeds(dl: &DisplayList) -> Vec<(i32, i32, i32, i32, u32, Color)> {
+    dl.iter()
+        .filter_map(|c| match c {
+            Cmd::FillRectRoundedA { rect, radius, color, .. } => {
+                Some((rect.x, rect.y, rect.w, rect.h, *radius, *color))
+            }
+            Cmd::FillRectRounded { rect, radius, paint } => {
+                Some((rect.x, rect.y, rect.w, rect.h, *radius, paint.color))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// GlyphRun 字形抽取：(ch, x, y)。
 fn glyphs(dl: &DisplayList) -> Vec<(u8, i32, i32)> {
     let mut out = Vec::new();
@@ -153,46 +169,49 @@ fn four_widgets_layout_intrinsic_and_paint_golden() {
 
     let dl = paint_full(&mut ui);
 
-    // 填充序列逐值对拍（画家序：Button 底 → Toggle 轨 3 + 滑块 3 →
-    // Slider 轨/填充/圆 3 → Progress 轨/填充）。
+    // 矩形填充序列逐值对拍（画家序：Progress 轨/填充——按钮底是圆角填充）。
     let f = fills(&dl);
     assert_eq!(
         f,
         vec![
-            // Button Filled：ACCENT 底
-            (0, 0, 64, 48, ACCENT),
-            // Toggle 关轨胶囊（TRACK_OFF）：左帽/中段/右帽
-            (0, 56, 10, 16, TRACK_OFF),
-            (10, 48, 32, 32, TRACK_OFF),
-            (42, 56, 10, 16, TRACK_OFF),
-            // 滑块白（关位左侧）：八角三片
-            (10, 52, 12, 8, KNOB),
-            (4, 60, 24, 8, KNOB),
-            (10, 68, 12, 8, KNOB),
-            // Slider：底轨 + 填充（250‰ → 行程 45 + inset 10 = 55 宽）
-            (0, 100, 200, 4, TRACK_DIM),
-            (0, 100, 55, 4, ACCENT),
-            // 拖动圆（圆心 x = 10 + 180×250/1000 = 55）：八角三片
-            (50, 92, 10, 6, KNOB),
-            (45, 98, 20, 8, KNOB),
-            (50, 106, 10, 6, KNOB),
             // Progress：底轨 + 500‰ 填充
             (0, 124, 200, 8, TRACK_DIM),
             (0, 124, 100, 8, ACCENT),
         ],
-        "填充序列值级（固定色板 + 原语组合）"
+        "矩形填充序列值级（固定色板 + 原语组合）"
+    );
+    // 圆角填充序列逐值对拍（画家序：Button 胶囊底 → Toggle 轨 + 手柄 → Slider 底轨 + 填充 + 手柄）。
+    let r = roundeds(&dl);
+    assert_eq!(
+        r,
+        vec![
+            // Button Filled：ACCENT 胶囊底（r=h/2=24）
+            (0, 0, 64, 48, 24, ACCENT),
+            // Toggle 关轨（TRACK_OFF）：真胶囊 r=h/2=16；手柄白：24×24 的圆（r=12），关位在左
+            (0, 48, 52, 32, 16, TRACK_OFF),
+            (4, 52, 24, 24, 12, KNOB),
+            // Slider：圆头条底轨（r=2）+ 填充（250‰ → 行程 45 + inset 10 = 55 宽）
+            (0, 100, 200, 4, 2, TRACK_DIM),
+            (0, 100, 55, 4, 2, ACCENT),
+            // 拖动圆（圆心 x = 10 + 180×250/1000 = 55）：20×20 的圆（r=10）
+            (45, 92, 20, 20, 10, KNOB),
+        ],
+        "圆角填充序列值级（控件外形恒走解析抗锯齿圆角）"
     );
 
     // Button 标签："OK" 16px 宽居中 64 宽 → x=24；16px 高居中 48 → y=16。
     assert_eq!(glyphs(&dl), vec![(b'O', 24, 16), (b'K', 32, 16)], "标签双轴居中");
 
-    // 尾 Present + 首命令 = Button 底（发射序前序钉板）。
+    // 尾 Present + 首命令 = Button 胶囊底（发射序前序钉板）。
     let cmds: Vec<&Cmd> = dl.iter().collect();
-    assert_eq!(cmds.len(), 16, "2 Button + 6 Toggle + 5 Slider + 2 Progress + Present");
+    assert_eq!(cmds.len(), 10, "1 Button + 2 Toggle + 3 Slider + 2 Progress + Present");
     assert!(matches!(cmds.last(), Some(Cmd::Present { .. })));
     match cmds[0] {
-        Cmd::FillRect { paint, .. } => assert_eq!(paint.color, ACCENT),
-        other => panic!("cmd0 应为 Button 底 FillRect，实为 {other:?}"),
+        Cmd::FillRectRoundedA { radius, color, .. } => {
+            assert_eq!(*color, ACCENT);
+            assert_eq!(*radius, 24, "胶囊：圆角直径 = 高");
+        }
+        other => panic!("cmd0 应为 Button 胶囊底 FillRectRoundedA，实为 {other:?}"),
     }
     // 标签前景 = Filled 白（ON_ACCENT）。
     for c in cmds.iter() {
@@ -245,8 +264,10 @@ fn toggle_click_flips_checked_and_fires_on_change() {
     ui.paint(&mut scr, &mut enc);
     let dl = enc.finish();
     let f = fills(&dl);
-    assert!(f.contains(&(10, 0, 32, 32, ACCENT)), "开轨 ACCENT 中段：{f:?}");
+    let r = roundeds(&dl);
+    assert!(r.contains(&(0, 0, 52, 32, 16, ACCENT)), "开轨 ACCENT 胶囊：{r:?}");
     assert!(!f.iter().any(|&(_, _, _, _, c)| c == TRACK_OFF), "关轨灰不再出现");
+    assert!(!r.iter().any(|&(_, _, _, _, _, c)| c == TRACK_OFF), "关轨灰不再出现");
 
     // 第二击：true → false（事件 value=0，轨色还原）。
     pump_one(&mut ui, PHASE_DOWN, 26, 16, 3_000_000);
@@ -260,7 +281,7 @@ fn toggle_click_flips_checked_and_fires_on_change() {
     let mut scr = [GlyphPos { ch: 0, x: 0, y: 0 }; 16];
     let mut enc = CommandEncoder::new();
     ui.paint(&mut scr, &mut enc);
-    assert!(fills(&enc.finish()).contains(&(10, 0, 32, 32, TRACK_OFF)));
+    assert!(roundeds(&enc.finish()).contains(&(0, 0, 52, 32, 16, TRACK_OFF)));
 
     // take 语义：取走即清。
     assert!(ui.take_events().is_empty());
@@ -350,7 +371,7 @@ fn slider_drag_follows_and_fires_on_change() {
     let mut scr = [GlyphPos { ch: 0, x: 0, y: 0 }; 16];
     let mut enc = CommandEncoder::new();
     ui.paint(&mut scr, &mut enc);
-    assert!(fills(&enc.finish()).contains(&(0, 20, 190, 4, ACCENT)), "满值填充宽 = 圆心 190");
+    assert!(roundeds(&enc.finish()).contains(&(0, 20, 190, 4, 2, ACCENT)), "满值填充宽 = 圆心 190");
     // 布局零扰动（value 纯绘面——几何不变）。
     assert_eq!(ui.bounds(sld).unwrap(), RectI::new(0, 0, 200, 44));
 }
@@ -383,7 +404,7 @@ fn set_props_updates_all_four_and_rejects_bad_values() {
     let mut scr = [GlyphPos { ch: 0, x: 0, y: 0 }; 16];
     let mut enc = CommandEncoder::new();
     ui.paint(&mut scr, &mut enc);
-    assert!(fills(&enc.finish()).contains(&(10, 48, 32, 32, ACCENT)), "checked → ACCENT 轨");
+    assert!(roundeds(&enc.finish()).contains(&(0, 48, 52, 32, 16, ACCENT)), "checked → ACCENT 轨");
 
     // —— Slider：value 1000 → 填充满行程 ——
     ui.set_props(
@@ -394,7 +415,7 @@ fn set_props_updates_all_four_and_rejects_bad_values() {
     let mut scr = [GlyphPos { ch: 0, x: 0, y: 0 }; 16];
     let mut enc = CommandEncoder::new();
     ui.paint(&mut scr, &mut enc);
-    assert!(fills(&enc.finish()).contains(&(0, 100, 190, 4, ACCENT)), "1000‰ → 填充宽 190");
+    assert!(roundeds(&enc.finish()).contains(&(0, 100, 190, 4, 2, ACCENT)), "1000‰ → 填充宽 190");
 
     // —— Progress：value 900 → 填充 180 ——
     ui.set_props(prg, Props::Progress(ProgressProps { value: 900, style: ProgressStyle::Linear }))
@@ -404,19 +425,15 @@ fn set_props_updates_all_four_and_rejects_bad_values() {
     ui.paint(&mut scr, &mut enc);
     assert!(fills(&enc.finish()).contains(&(0, 124, 180, 8, ACCENT)), "900‰ → 填充宽 180");
 
-    // —— 同值 set_props：几何等价 → 零重测（双面分录——bench_s7 同形）：
-    // A 面 props_geom_equal 四臂精确判定 → measured==0；B 面（s7）
-    // mask::props_diff 未随本批扩表——组件对落保守失配臂（GEOM ∪
-    // PAINT 全置）→ 重排路径 measured≥1（正确但保守，扩表面挂 S7
-    // 后续刀；本文件不改 mask.rs——约束面）。
+    // —— 同值 set_props：零重测（两面同律）：A 面 props_geom_equal 判几何等价 →
+    // 同界重绘；B 面（s7）props_diff 补了 Progress 行（2026-12-10）→ 同值得空
+    // 掩码、零操作。此前 s7 面落保守失配臂重排（measured≥1，「保守臂（文档化）」），
+    // 随补行收掉。
     ui.layout(); // 先结账
     ui.set_props(prg, Props::Progress(ProgressProps { value: 900, style: ProgressStyle::Linear }))
         .unwrap();
     let st = ui.layout();
-    #[cfg(not(feature = "s7"))]
     assert_eq!(st.measured, 0, "纯绘值变零重测（Measure 保留）");
-    #[cfg(feature = "s7")]
-    assert!(st.measured >= 1, "s7 面保守臂重排（props_diff 未扩表——文档化）");
 
     // —— 拒面：permille 域 / min>max / kind 失配（add + set_props 两口）——
     assert_eq!(

@@ -55,11 +55,29 @@ pub enum LoadError {
 
 // ==================== cpio newc ====================
 
-/// cpio 条目（名字不含 NUL；data 为字节切片借用）。
+/// POSIX cpio `c_mode` 类型掩码（`S_IFMT`）。
+pub const CPIO_MODE_TYPE_MASK: u32 = 0o170000;
+/// POSIX 普通文件类型位（`S_IFREG`）。
+pub const CPIO_MODE_REG: u32 = 0o100000;
+/// POSIX 符号链接类型位（`S_IFLNK`）。
+pub const CPIO_MODE_LNK: u32 = 0o120000;
+/// 符号链接目标路径字节上限（与消费端 `berry-exec` 追随窗同口径）。
+pub const CPIO_SYMLINK_MAX: usize = 256;
+
+/// cpio 条目（名字不含 NUL；data 为字节切片借用；mode 为 POSIX `c_mode`）。
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct CpioEntry<'a> {
     pub name: &'a str,
+    pub mode: u32,
     pub data: &'a [u8],
+}
+
+impl CpioEntry<'_> {
+    /// 是否为 POSIX 符号链接条目（`S_IFLNK`）。
+    #[inline]
+    pub const fn is_symlink(&self) -> bool {
+        (self.mode & CPIO_MODE_TYPE_MASK) == CPIO_MODE_LNK
+    }
 }
 
 /// `TRAILER!!!` 条目名（归档终止符；walk 到此返回 `None`）。
@@ -120,9 +138,9 @@ impl<'a> Iterator for CpioIter<'a> {
             }
             Ok(v)
         };
-        let (filesize, namesize) = match (field(6), field(11)) {
-            (Ok(f), Ok(n)) => (f, n), // u64 全程算，恶意巨值 checked 兜住
-            (Err(e), _) | (_, Err(e)) => {
+        let (mode, filesize, namesize) = match (field(1), field(6), field(11)) {
+            (Ok(m), Ok(f), Ok(n)) => (m as u32, f, n), // u64 全程算，恶意巨值 checked 兜住
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                 self.done = true;
                 return Some(Err(e));
             }
@@ -176,7 +194,7 @@ impl<'a> Iterator for CpioIter<'a> {
             self.done = true;
             return None;
         }
-        Some(Ok(CpioEntry { name, data }))
+        Some(Ok(CpioEntry { name, mode, data }))
     }
 }
 
@@ -304,14 +322,23 @@ pub enum StepOutcome<'a> {
 }
 
 /// cpio 单条目几何：`data_off`/`data_len` 是**归档内**的文件数据窗口，
-/// `next_off` 是下一条目头位置。消费端按 data_off 分块泵送，永不需要
-/// 整档驻留。
+/// `next_off` 是下一条目头位置，`mode` 是 POSIX `c_mode`。消费端按
+/// data_off 分块泵送，永不需要整档驻留。
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct CpioStep<'a> {
     pub name: &'a str,
+    pub mode: u32,
     pub data_off: u64,
     pub data_len: u64,
     pub next_off: u64,
+}
+
+impl CpioStep<'_> {
+    /// 是否为 POSIX 符号链接条目（`S_IFLNK`）。
+    #[inline]
+    pub const fn is_symlink(&self) -> bool {
+        (self.mode & CPIO_MODE_TYPE_MASK) == CPIO_MODE_LNK
+    }
 }
 
 /// 解析 `window`（= 归档内 `pos` 处开窗读到的字节，约定
@@ -357,9 +384,9 @@ pub fn cpio_step(window: &[u8], pos: u64, archive_len: u64) -> Result<StepOutcom
         }
         Ok(v)
     };
-    let (filesize, namesize) = match (field(6), field(11)) {
-        (Ok(f), Ok(n)) => (f, n),
-        (Err(e), _) | (_, Err(e)) => return Err(e),
+    let (mode, filesize, namesize) = match (field(1), field(6), field(11)) {
+        (Ok(m), Ok(f), Ok(n)) => (m as u32, f, n),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Err(e),
     };
     if namesize == 0 {
         return Err(LoadError::BadField);
@@ -400,10 +427,173 @@ pub fn cpio_step(window: &[u8], pos: u64, archive_len: u64) -> Result<StepOutcom
     }
     Ok(StepOutcome::Entry(CpioStep {
         name,
+        mode,
         data_off,
         data_len: filesize,
         next_off: next,
     }))
+}
+
+// ==================== 符号链接（cpio 归档内的别名条目）====================
+//
+// 多入口程序（uubox：一份 ELF 顶二十几个命令）靠符号链接条目把每个命令名指到同
+// 一份 ELF——条目 `mode` 带 `S_IFLNK`、数据 = 目标路径（不带 NUL）。本节只放
+// **判定核**（宿主可测）：目标路径的词法解析、跟随链的状态机（跳数帽 = 环与悬
+// 空链的出口）。查档与读链接内容的 IO 臂由消费方经 [`LinkStore`] 注入
+// （berry-exec 的 VMO 实现、这里的测试内存实现）。
+
+/// 链接跟随的跳数帽：超过即判找不到（POSIX `ELOOP` 语义）。
+pub const SYMLINK_HOP_MAX: usize = 8;
+/// 一条归档名的路径段数帽（词法解析的栈深；归档名 ≤ [`CPIO_SYMLINK_MAX`] 字节，
+/// 单字符段最多 128 段，256 绰绰有余）。
+const COMPONENT_MAX: usize = 256;
+
+/// 是否为符号链接类型位（`S_IFLNK`）。
+#[inline]
+pub const fn mode_is_symlink(mode: u32) -> bool {
+    (mode & CPIO_MODE_TYPE_MASK) == CPIO_MODE_LNK
+}
+
+/// 路径的非空段迭代：起止偏移（相对入参）。`a//b/` 与 `a/b` 同段。
+fn components<'a>(path: &'a [u8]) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let mut rest = path;
+    let mut base = 0usize;
+    core::iter::from_fn(move || {
+        while let Some(pos) = rest.iter().position(|&c| c == b'/') {
+            if pos > 0 {
+                let s = base;
+                base += pos + 1;
+                rest = &rest[pos + 1..];
+                return Some((s, s + pos));
+            }
+            base += 1;
+            rest = &rest[1..];
+        }
+        if rest.is_empty() {
+            None
+        } else {
+            let s = base;
+            let e = base + rest.len();
+            rest = &[];
+            Some((s, e))
+        }
+    })
+}
+
+/// 词法解析一跳：`link` 是链接自己的归档名（`bin/ls`），`target` 是链接内容
+/// （`uubox`、`../bin/uubox`、`/bin/uubox`），解析出的归档名写进 `out`、回长度。
+/// 绝对目标从归档根起算（队首 `/` 剥掉——归档名不带队首斜杠）；相对目标从链接
+/// 所在目录起算；`.` 跳过、`..` 抵掉一段。目标空、含 NUL、`..` 回到根之上、解到
+/// 根本身、名超出 `out`、段数超 [`COMPONENT_MAX`]——一律 `None`（坏链按找不到处
+/// 理，零 panic）。纯词法：不查档、不看中间目录是否真是目录。
+pub fn symlink_resolve(link: &[u8], target: &[u8], out: &mut [u8]) -> Option<usize> {
+    if target.is_empty() || target.contains(&0) || link.contains(&0) {
+        return None;
+    }
+    let mut stack = [(false, 0usize, 0usize); COMPONENT_MAX]; // (来自 target, 起, 止)
+    let mut depth = 0usize;
+    if target[0] != b'/' {
+        // 链接所在目录 = link 去掉末段。
+        let dir_end = link.iter().rposition(|&c| c == b'/').unwrap_or(0);
+        for (s, e) in components(&link[..dir_end]) {
+            if depth == COMPONENT_MAX {
+                return None;
+            }
+            stack[depth] = (false, s, e);
+            depth += 1;
+        }
+    }
+    for (s, e) in components(target) {
+        match &target[s..e] {
+            b"." => {}
+            b".." => {
+                depth = depth.checked_sub(1)?;
+            }
+            _ => {
+                if depth == COMPONENT_MAX {
+                    return None;
+                }
+                stack[depth] = (true, s, e);
+                depth += 1;
+            }
+        }
+    }
+    if depth == 0 {
+        return None; // 解到根本身：根不是可拉起的条目
+    }
+    let mut w = 0usize;
+    for (from_target, s, e) in &stack[..depth] {
+        if w > 0 {
+            if w >= out.len() {
+                return None;
+            }
+            out[w] = b'/';
+            w += 1;
+        }
+        let seg: &[u8] = if *from_target { &target[*s..*e] } else { &link[*s..*e] };
+        if w + seg.len() > out.len() {
+            return None;
+        }
+        out[w..w + seg.len()].copy_from_slice(seg);
+        w += seg.len();
+    }
+    Some(w)
+}
+
+/// 一个归档条目的数据窗（跟随链上每一步的命中）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpioHit {
+    pub mode: u32,
+    pub data_off: u64,
+    pub data_len: u64,
+}
+
+/// 跟随链的 IO 臂（消费方注入——判定核不碰 VMO）。
+pub trait LinkStore {
+    /// 按归档名查条目；无此名回 `None`。
+    fn lookup(&mut self, name: &[u8]) -> Option<CpioHit>;
+    /// 把符号链接条目的内容（目标路径）读进 `buf`，回字节长；读不出回 `None`。
+    fn read_link(&mut self, hit: &CpioHit, buf: &mut [u8]) -> Option<usize>;
+}
+
+/// 跟随符号链接直到非链接条目，回终点的数据窗（归档内偏移与长度）。
+/// `name` 是调用方要的名（`bin/ls`）；中途任一步查不到、读不出、目标坏、跳数
+/// 超 [`SYMLINK_HOP_MAX`]（成环）——回 `None`。`work` 是三页暂存（两个名交替
+/// 写、一个放链接内容），每格 ≥ [`CPIO_SYMLINK_MAX`] 字节。
+pub fn resolve_link<S: LinkStore>(store: &mut S, name: &[u8], work: &mut [[u8; CPIO_SYMLINK_MAX]; 3]) -> Option<CpioHit> {
+    let (names, link_tail) = work.split_at_mut(2);
+    let (head, tail) = names.split_at_mut(1);
+    let (even, odd): (&mut [u8], &mut [u8]) = (&mut head[0], &mut tail[0]);
+    let linkbuf: &mut [u8] = &mut link_tail[0];
+    enum Cur {
+        Orig,
+        Even(usize),
+        Odd(usize),
+    }
+    let mut cur = Cur::Orig;
+    for _ in 0..=SYMLINK_HOP_MAX {
+        let hit = match cur {
+            Cur::Orig => store.lookup(name)?,
+            Cur::Even(n) => store.lookup(&even[..n])?,
+            Cur::Odd(n) => store.lookup(&odd[..n])?,
+        };
+        if !mode_is_symlink(hit.mode) {
+            return Some(hit);
+        }
+        if hit.data_len == 0 || hit.data_len as usize > linkbuf.len() {
+            return None;
+        }
+        let n = store.read_link(&hit, linkbuf)?;
+        if n == 0 || n > linkbuf.len() {
+            return None;
+        }
+        cur = match cur {
+            Cur::Orig => Cur::Even(symlink_resolve(name, &linkbuf[..n], even)?),
+            Cur::Even(l) => Cur::Odd(symlink_resolve(&even[..l], &linkbuf[..n], odd)?),
+            Cur::Odd(l) => Cur::Even(symlink_resolve(&odd[..l], &linkbuf[..n], even)?),
+        };
+    }
+    None // 跳数到帽仍是链接：成环或链太深
 }
 
 // ==================== ELF64 头面（流式装载几何，G-eco-d d-1b） ====================
@@ -412,13 +602,34 @@ pub fn cpio_step(window: &[u8], pos: u64, archive_len: u64) -> Result<StepOutcom
 // .bss 堆——实测 stdhello 0x41241），文件字节只占其中前端。本节从
 // 「首页字节 + 声称的文件长」解析装载几何，段文件字节由消费端分块泵送。
 
-/// 一个 PT_LOAD 段的装载几何（文件字节位置 + 映射位置/长度）。
+/// ELF `p_flags` 权限位（ELF64 标准定义）。
+pub const PF_X: u32 = 1 << 0;
+pub const PF_W: u32 = 1 << 1;
+pub const PF_R: u32 = 1 << 2;
+pub const PT_DYNAMIC: u32 = 2;
+pub const PT_INTERP: u32 = 3;
+
+/// 一个 PT_LOAD 段的装载几何（文件字节位置 + 映射位置/长度 + ELF 权限位）。
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct SegHead {
     pub file_off: u64,
     pub vaddr: u64,
     pub filesz: u64,
     pub memsz: u64,
+    /// ELF64 `p_flags`（`PF_R` / `PF_W` / `PF_X`，Wave 0 W0-6b 分段 W^X 依据）。
+    pub flags: u32,
+}
+
+impl SegHead {
+    #[inline]
+    pub const fn is_exec(&self) -> bool {
+        (self.flags & PF_X) != 0
+    }
+
+    #[inline]
+    pub const fn is_write(&self) -> bool {
+        (self.flags & PF_W) != 0
+    }
 }
 
 /// 流式装载几何：入口 + 段表 + 三个推导量（全 checked，host 单测盖）。
@@ -455,6 +666,66 @@ impl ElfHead {
     pub fn segments(&self) -> &[SegHead] {
         &self.segs[..self.count]
     }
+
+    /// Wave 0 W0-6b：判断全部 PT_LOAD 段是否满足页不重叠且无单段同时 W+X，
+    /// 满足时装载器可按段独立以严格 W^X（RX/RO/RW）映射，避免单 VMO 铺平混权。
+    pub fn wx_segments_page_disjoint(&self) -> bool {
+        let segs = self.segments();
+        if segs.is_empty() {
+            return false;
+        }
+        for i in 0..segs.len() {
+            let a = &segs[i];
+            if a.is_write() && a.is_exec() {
+                return false;
+            }
+            let a_lo = page_floor(a.vaddr);
+            let a_hi = page_ceil(a.vaddr.saturating_add(a.memsz));
+            if a_hi <= a_lo {
+                return false;
+            }
+            for b in &segs[i + 1..] {
+                let b_lo = page_floor(b.vaddr);
+                let b_hi = page_ceil(b.vaddr.saturating_add(b.memsz));
+                if a_lo < b_hi && b_lo < a_hi {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// 校验入口点 `e_entry` 必须落入至少一个具备 `PF_X` 执行权限的 `PT_LOAD` 段内。
+    pub fn entry_in_exec_segment(&self) -> bool {
+        self.segments().iter().any(|s| {
+            s.is_exec()
+                && self.entry >= s.vaddr
+                && s.vaddr.checked_add(s.memsz).is_some_and(|end| self.entry < end)
+        })
+    }
+}
+
+/// 设备侧严格 ELF64 防旁路门控（对账 `tools/mkapp/src/elf.rs`）：
+/// 除 `elf_head` 几何检查外，强制拒收 `PT_DYNAMIC`/`PT_INTERP`、违 `W^X` 段或重叠页权限、
+/// 以及 `e_entry` 落入非可执行段。
+pub fn elf_head_strict(head: &[u8], file_len: u64) -> Result<ElfHead, LoadError> {
+    let h = elf_head(head, file_len)?;
+    let phoff = rd_u64(head, 32) as usize;
+    let phnum = rd_u16(head, 56) as usize;
+    for i in 0..phnum {
+        let p = &head[phoff + i * 56..phoff + (i + 1) * 56];
+        let p_type = rd_u32(p, 0);
+        if p_type == PT_DYNAMIC || p_type == PT_INTERP {
+            return Err(LoadError::NotSupported);
+        }
+    }
+    if !h.wx_segments_page_disjoint() {
+        return Err(LoadError::BadSegment);
+    }
+    if !h.entry_in_exec_segment() {
+        return Err(LoadError::BadField);
+    }
+    Ok(h)
 }
 
 /// 页底对齐（vmar_map 基址粒度）。
@@ -502,7 +773,7 @@ pub fn elf_head(head: &[u8], file_len: u64) -> Result<ElfHead, LoadError> {
     if phend > head.len() {
         return Err(LoadError::Truncated); // phdr 越出首窗
     }
-    let mut segs = [SegHead { file_off: 0, vaddr: 0, filesz: 0, memsz: 0 }; MAX_SEGMENTS];
+    let mut segs = [SegHead { file_off: 0, vaddr: 0, filesz: 0, memsz: 0, flags: 0 }; MAX_SEGMENTS];
     let mut count = 0usize;
     let mut image_min = u64::MAX;
     let mut image_max_end = 0u64;
@@ -528,6 +799,7 @@ pub fn elf_head(head: &[u8], file_len: u64) -> Result<ElfHead, LoadError> {
         if rd_u32(p, 0) != 1 {
             continue; // 非 PT_LOAD
         }
+        let flags = rd_u32(p, 4);
         let file_off = rd_u64(p, 8);
         let vaddr = rd_u64(p, 16);
         let filesz = rd_u64(p, 32);
@@ -546,7 +818,7 @@ pub fn elf_head(head: &[u8], file_len: u64) -> Result<ElfHead, LoadError> {
         if fend > file_len {
             return Err(LoadError::Truncated); // 声称的文件长盖不住段
         }
-        segs[count] = SegHead { file_off, vaddr, filesz, memsz };
+        segs[count] = SegHead { file_off, vaddr, filesz, memsz, flags };
         count += 1;
         image_min = image_min.min(vaddr);
         image_max_end = image_max_end.max(vend);
@@ -1200,8 +1472,29 @@ mod tests {
         assert_eq!(h.file_len_min, 0x9040);
         assert_eq!(
             h.segments()[2],
-            SegHead { file_off: 0x9000, vaddr: 0x2098c0, filesz: 0x40, memsz: 0x41241 }
+            SegHead { file_off: 0x9000, vaddr: 0x2098c0, filesz: 0x40, memsz: 0x41241, flags: PF_R | PF_X }
         );
+        // Wave 0 W0-6b：测试分段 W^X 页不重叠判据（RX/RO/RW 页独立 → true；页重叠或 W+X → false）。
+        let mut ph_wx = phdr(1, 0, 0x200000, 0x1000, 0x1000);
+        ph_wx[4..8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+        let mut ph_ro = phdr(1, 0x1000, 0x201000, 0x800, 0x800);
+        ph_ro[4..8].copy_from_slice(&PF_R.to_le_bytes());
+        let mut ph_rw = phdr(1, 0x2000, 0x202000, 0x400, 0x1200);
+        ph_rw[4..8].copy_from_slice(&(PF_R | PF_W).to_le_bytes());
+        ph_wx.extend_from_slice(&ph_ro);
+        ph_wx.extend_from_slice(&ph_rw);
+        let mut head_wx = ehdr(64, 3, &ph_wx, 2, 183);
+        head_wx[24..32].copy_from_slice(&0x200000u64.to_le_bytes());
+        let h_wx = elf_head(&head_wx, 0x3000).unwrap();
+        assert!(h_wx.wx_segments_page_disjoint());
+        assert!(h_wx.segments()[0].is_exec() && !h_wx.segments()[0].is_write());
+        assert!(!h_wx.segments()[1].is_exec() && !h_wx.segments()[1].is_write());
+        assert!(!h_wx.segments()[2].is_exec() && h_wx.segments()[2].is_write());
+        // 违 W^X（单段同时 W+X）必拒
+        ph_wx[4..8].copy_from_slice(&(PF_R | PF_W | PF_X).to_le_bytes());
+        let mut head_bad = ehdr(64, 3, &ph_wx, 2, 183);
+        head_bad[24..32].copy_from_slice(&0x200000u64.to_le_bytes());
+        assert!(!elf_head(&head_bad, 0x3000).unwrap().wx_segments_page_disjoint());
         // 装载端推导：基址 = 页底(min)，页数 = 页顶(span)。
         assert_eq!(page_floor(h.image_min), 0x200000);
         assert_eq!(page_ceil(h.image_span), 0x4B000);
@@ -1493,6 +1786,134 @@ mod tests {
     }
 
     #[test]
+    fn cpio_symlink_mode_parsed_in_walk_and_step() {
+        // 符号链接条目（mode = 0o120777 = 0x0000A1FF）与普通文件（0o100755 = 0x000081ED）
+        // 在 cpio_walk 与 cpio_step 双路上都准确回传 mode 与 is_symlink()。
+        let mut sym = cpio_entry("bin/ls", b"bin/uubox", 1);
+        sym[14..22].copy_from_slice(&hex8(0o120777));
+        let mut arc = sym;
+        arc.extend_from_slice(&cpio_entry("bin/uubox", b"\x7fELF", 2));
+        arc.extend_from_slice(&cpio_entry(CPIO_TRAILER, b"", 0));
+
+        let got: Vec<_> = cpio_walk(&arc).map(|r| r.unwrap()).collect();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].name, "bin/ls");
+        assert_eq!(got[0].mode, 0o120777);
+        assert!(got[0].is_symlink());
+        assert_eq!(got[0].data, b"bin/uubox");
+        assert_eq!(got[1].name, "bin/uubox");
+        assert_eq!(got[1].mode, 0o100755);
+        assert!(!got[1].is_symlink());
+
+        // cpio_step 同归档步进对拍
+        let total = arc.len() as u64;
+        let s0 = match cpio_step(&arc[..512], 0, total).unwrap() {
+            StepOutcome::Entry(s) => s,
+            StepOutcome::End => panic!("unexpected end"),
+        };
+        assert_eq!(s0.name, "bin/ls");
+        assert_eq!(s0.mode, 0o120777);
+        assert!(s0.is_symlink());
+        assert_eq!(&arc[s0.data_off as usize..(s0.data_off + s0.data_len) as usize], b"bin/uubox");
+
+        let p1 = s0.next_off as usize;
+        let s1 = match cpio_step(&arc[p1..p1 + 512], s0.next_off, total).unwrap() {
+            StepOutcome::Entry(s) => s,
+            StepOutcome::End => panic!("unexpected end"),
+        };
+        assert_eq!(s1.name, "bin/uubox");
+        assert!(!s1.is_symlink());
+
+        // 损坏的 mode 字段必须报 BadField
+        let mut bad = cpio_archive(&[("bin/a", b"x")]);
+        bad[14..22].copy_from_slice(b"ZZZZZZZZ");
+        assert_eq!(cpio_walk(&bad).next(), Some(Err(LoadError::BadField)));
+        assert_eq!(cpio_step(&bad[..512], 0, bad.len() as u64), Err(LoadError::BadField));
+    }
+
+    #[test]
+    fn symlink_resolve_lexical_cases() {
+        let mut out = [0u8; CPIO_SYMLINK_MAX];
+        let res = |l: &str, t: &str, buf: &mut [u8]| -> Option<String> {
+            let n = symlink_resolve(l.as_bytes(), t.as_bytes(), buf)?;
+            Some(core::str::from_utf8(&buf[..n]).unwrap().to_string())
+        };
+        // 同目录相对目标（标准 POSIX：`bin/ls -> uubox` → `bin/uubox`）
+        assert_eq!(res("bin/ls", "uubox", &mut out).as_deref(), Some("bin/uubox"));
+        assert_eq!(res("bin/ls", "./uubox", &mut out).as_deref(), Some("bin/uubox"));
+        assert_eq!(res("bin/ls", "../bin/uubox", &mut out).as_deref(), Some("bin/uubox"));
+        // 绝对目标从归档根起算
+        assert_eq!(res("bin/ls", "/bin/uubox", &mut out).as_deref(), Some("bin/uubox"));
+        assert_eq!(res("a/b/c", "/x//y/./z", &mut out).as_deref(), Some("x/y/z"));
+        // 根级链接相对目标
+        assert_eq!(res("top", "bin/uubox", &mut out).as_deref(), Some("bin/uubox"));
+        // 拒面：空、含 NUL、越出根、解到根本身、缓冲不够
+        assert_eq!(res("bin/ls", "", &mut out), None);
+        assert_eq!(res("bin/ls", "uu\0box", &mut out), None);
+        assert_eq!(res("bin/ls", "../../etc", &mut out), None);
+        assert_eq!(res("bin/ls", "/", &mut out), None);
+        assert_eq!(res("bin/ls", "..", &mut out), None);
+        let mut tiny = [0u8; 4];
+        assert_eq!(symlink_resolve(b"bin/ls", b"uubox", &mut tiny), None);
+    }
+
+    #[test]
+    fn resolve_link_chains_cycles_and_dangling() {
+        struct MemStore(Vec<(String, u32, Vec<u8>)>);
+        impl LinkStore for MemStore {
+            fn lookup(&mut self, name: &[u8]) -> Option<CpioHit> {
+                let s = core::str::from_utf8(name).ok()?;
+                self.0.iter().enumerate().find(|(_, (n, _, _))| n == s).map(|(i, (_, m, d))| {
+                    CpioHit { mode: *m, data_off: (i as u64 + 1) * 4096, data_len: d.len() as u64 }
+                })
+            }
+            fn read_link(&mut self, hit: &CpioHit, buf: &mut [u8]) -> Option<usize> {
+                let idx = (hit.data_off / 4096).checked_sub(1)? as usize;
+                let data = &self.0.get(idx)?.2;
+                if data.len() > buf.len() { return None; }
+                buf[..data.len()].copy_from_slice(data);
+                Some(data.len())
+            }
+        }
+        let mut st = MemStore(vec![
+            ("bin/uubox".into(), 0o100755, b"\x7fELF".to_vec()),
+            ("bin/ls".into(), 0o120777, b"uubox".to_vec()),
+            ("bin/dir".into(), 0o120777, b"ls".to_vec()),
+            ("bin/abs".into(), 0o120777, b"/bin/uubox".to_vec()),
+            ("bin/cyc1".into(), 0o120777, b"cyc2".to_vec()),
+            ("bin/cyc2".into(), 0o120777, b"cyc1".to_vec()),
+            ("bin/dang".into(), 0o120777, b"missing".to_vec()),
+            ("bin/esc".into(), 0o120777, b"../../outside".to_vec()),
+        ]);
+        let mut work = [[0u8; CPIO_SYMLINK_MAX]; 3];
+        let target = st.lookup(b"bin/uubox").unwrap();
+        // 普通文件直中
+        assert_eq!(resolve_link(&mut st, b"bin/uubox", &mut work), Some(target));
+        // 一跳 / 两跳 / 绝对目标全落到 uubox
+        assert_eq!(resolve_link(&mut st, b"bin/ls", &mut work), Some(target));
+        assert_eq!(resolve_link(&mut st, b"bin/dir", &mut work), Some(target));
+        assert_eq!(resolve_link(&mut st, b"bin/abs", &mut work), Some(target));
+        // 成环 / 悬空 / 越根 / 查无此名全 None
+        assert_eq!(resolve_link(&mut st, b"bin/cyc1", &mut work), None);
+        assert_eq!(resolve_link(&mut st, b"bin/dang", &mut work), None);
+        assert_eq!(resolve_link(&mut st, b"bin/esc", &mut work), None);
+        assert_eq!(resolve_link(&mut st, b"bin/nope", &mut work), None);
+
+        // 跳数边界：恰 SYMLINK_HOP_MAX 跳通，SYMLINK_HOP_MAX + 1 跳拒
+        let mut chain = vec![("bin/t".into(), 0o100755, b"ok".to_vec())];
+        for i in 0..=SYMLINK_HOP_MAX {
+            let next = if i == 0 { "t".to_string() } else { format!("h{}", i - 1) };
+            chain.push((format!("bin/h{i}"), 0o120777, next.into_bytes()));
+        }
+        let mut cst = MemStore(chain);
+        let tok = cst.lookup(b"bin/t").unwrap();
+        let ok_name = format!("bin/h{}", SYMLINK_HOP_MAX - 1);
+        let over_name = format!("bin/h{}", SYMLINK_HOP_MAX);
+        assert_eq!(resolve_link(&mut cst, ok_name.as_bytes(), &mut work), Some(tok));
+        assert_eq!(resolve_link(&mut cst, over_name.as_bytes(), &mut work), None);
+    }
+
+    #[test]
     fn boot_span_real_kernel_five_loads() {
         // 真身五段全量（2026-10-24 dump：boot 头段/.bss.boot fsz=0/三个高半
         // 镜像段）→ [0x4000_0000, 0x4006_6000) = 0x66 页——BerryBoot 刀 3
@@ -1508,5 +1929,39 @@ mod tests {
         let b = boot_parse(&f, PB, PT).unwrap();
         assert_eq!(b.segments().len(), 5);
         assert_eq!(b.span(), Some((0x4000_0000, 0x4006_6000)));
+    }
+
+    #[test]
+    fn elf_head_strict_enforces_wx_dynamic_interp_and_entry() {
+        // 正例：RX + RW 页分离，entry 落在 RX 段内
+        let mut ph = phdr(1, 0, 0x200000, 0x1000, 0x1000);
+        ph[4..8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+        let mut rw = phdr(1, 0x1000, 0x201000, 0x400, 0x1000);
+        rw[4..8].copy_from_slice(&(PF_R | PF_W).to_le_bytes());
+        ph.extend_from_slice(&rw);
+        let mut head = ehdr(64, 2, &ph, 2, 183);
+        head[24..32].copy_from_slice(&0x200100u64.to_le_bytes());
+        assert!(elf_head_strict(&head, 0x2000).is_ok());
+
+        // 负例 1：entry 落在 RW 不可执行段
+        let mut bad_entry = head.clone();
+        bad_entry[24..32].copy_from_slice(&0x201010u64.to_le_bytes());
+        assert_eq!(elf_head_strict(&bad_entry, 0x2000), Err(LoadError::BadField));
+
+        // 负例 2：单段违 W^X (R|W|X)
+        let mut ph_wx = ph.clone();
+        ph_wx[4..8].copy_from_slice(&(PF_R | PF_W | PF_X).to_le_bytes());
+        let mut bad_wx = ehdr(64, 2, &ph_wx, 2, 183);
+        bad_wx[24..32].copy_from_slice(&0x200100u64.to_le_bytes());
+        assert_eq!(elf_head_strict(&bad_wx, 0x2000), Err(LoadError::BadSegment));
+
+        // 负例 3 & 4：PT_DYNAMIC 与 PT_INTERP 必拒
+        for ptype in [PT_DYNAMIC, PT_INTERP] {
+            let mut ph_dyn = ph.clone();
+            ph_dyn.extend_from_slice(&phdr(ptype, 0x1000, 0x201000, 0x10, 0x10));
+            let mut bad_dyn = ehdr(64, 3, &ph_dyn, 2, 183);
+            bad_dyn[24..32].copy_from_slice(&0x200100u64.to_le_bytes());
+            assert_eq!(elf_head_strict(&bad_dyn, 0x2000), Err(LoadError::NotSupported));
+        }
     }
 }

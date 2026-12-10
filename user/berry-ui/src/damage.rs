@@ -376,7 +376,7 @@ pub struct RectSet<const N: usize> {
 }
 
 /// 单矩形挖洞的余片（≤4 条带：上/下/左/右）。无交 → 原样一片。
-fn subtract_one(target: RectI, hole: RectI) -> ([RectI; 4], usize) {
+pub(crate) fn subtract_one(target: RectI, hole: RectI) -> ([RectI; 4], usize) {
     let inter = target.intersect(&hole);
     if inter.is_empty() {
         return ([target, RECTI_ZERO, RECTI_ZERO, RECTI_ZERO], 1);
@@ -432,17 +432,18 @@ impl<const N: usize> RectSet<N> {
         if r.is_empty() {
             return;
         }
+        // 单个输入最多拆成四片，输出可能追过读游标；必须读原集，不能重读刚写的余片。
+        let original = self.rects;
         let mut write = 0usize;
-        let mut read = 0usize;
-        while read < self.len {
-            let cur = self.rects[read];
-            read += 1;
+        for &cur in &original[..self.len] {
             let (pieces, np) = subtract_one(cur, r);
-            for k in 0..np {
-                if write < N {
-                    self.rects[write] = pieces[k];
-                    write += 1;
-                } // else 余片丢弃（保守）
+            for &piece in &pieces[..np] {
+                if write == N {
+                    self.len = write;
+                    return; // 满帽仅丢余片，不会凭空扩大遮挡。
+                }
+                self.rects[write] = piece;
+                write += 1;
             }
         }
         self.len = write;
@@ -518,5 +519,253 @@ impl<const N: usize> RectSet<N> {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(x: i32, y: i32, w: i32, h: i32) -> RectI {
+        RectI::new(x, y, w, h)
+    }
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// 回归：既有片被挖成多条带时，后写的余片盖掉了还没读到的下一片——覆盖面丢一片、
+    /// 另一片重复入集。A(0,0,100,100)、B(0,0,100,10) 先入集，C(40,40,20,20) 把首片
+    /// 挖成四条带时曾盖掉 B：面积虚高到 13_000、B 失记、x∈[100,110) 这条无覆盖带被
+    /// 误判全盖（误判全盖 = 遮挡剔除丢画面）。
+    #[test]
+    fn rectset_subtract_must_not_overwrite_unread_entries() {
+        let mut rs: RectSet<16> = RectSet::new();
+        assert!(rs.add(r(0, 0, 100, 100)));
+        assert!(rs.add(r(0, 0, 100, 10)));
+        assert!(rs.add(r(40, 40, 20, 20)));
+        assert_eq!(rs.len(), 6);
+        assert_eq!(rs.area(), 10_000, "A 并 B 并 C = A");
+        let pieces = [
+            r(0, 10, 100, 30),
+            r(0, 60, 100, 40),
+            r(0, 40, 40, 20),
+            r(60, 40, 40, 20),
+            r(0, 0, 100, 10),
+            r(40, 40, 20, 20),
+        ];
+        for i in 0..rs.len() {
+            assert_eq!(rs.rects[i], pieces[i], "余片 {i}");
+        }
+        assert!(rs.is_covered(&r(0, 0, 100, 10)), "B 仍在集里");
+        assert!(rs.is_covered(&r(40, 30, 20, 40)));
+        assert!(!rs.is_covered(&r(90, 60, 20, 20)), "x∈[100,110) 无覆盖——误判全盖即视觉洞");
+    }
+
+    /// 位图模型对拍（种子写死）：12×12 格上随机加格对齐矩形。容量不溢出时集的面积
+    /// 必须等于模型的覆盖格数；`is_covered` 当且仅当模型里 r 的格子全覆盖；集内两两
+    /// 不相交；`visible` 的余片不碰任何已盖格——「只剔真被盖住的」是遮挡剔除的安全线。
+    #[test]
+    fn rectset_matches_bitmap_model_under_random_overlap() {
+        const G: usize = 12;
+        let mut state = 0x2026_1207_D00D_FEEDu64;
+        let mut adds = 0u32;
+        for round in 0..40 {
+            let mut rs: RectSet<512> = RectSet::new();
+            let mut model = [[false; G]; G];
+            for step in 0..14 {
+                let x = (splitmix64(&mut state) % G as u64) as usize;
+                let y = (splitmix64(&mut state) % G as u64) as usize;
+                let w = ((splitmix64(&mut state) % G as u64) as usize + 1).min(G - x);
+                let h = ((splitmix64(&mut state) % G as u64) as usize + 1).min(G - y);
+                assert!(rs.add(r(x as i32, y as i32, w as i32, h as i32)), "余片至多 13×13 格，容量 512 不溢出");
+                adds += 1;
+                for row in &mut model[y..y + h] {
+                    for cell in &mut row[x..x + w] {
+                        *cell = true;
+                    }
+                }
+                let covered: u64 = model.iter().flat_map(|row| row.iter()).filter(|&&c| c).count() as u64;
+                assert_eq!(rs.area(), covered, "round {round} step {step}：面积须等于覆盖格数");
+                for i in 0..rs.len() {
+                    for j in (i + 1)..rs.len() {
+                        assert!(rs.rects[i].intersect(&rs.rects[j]).is_empty(), "集内须两两不相交");
+                    }
+                }
+                for yy in 0..G {
+                    for xx in 0..G {
+                        assert_eq!(rs.is_covered(&r(xx as i32, yy as i32, 1, 1)), model[yy][xx], "格 ({xx},{yy})");
+                    }
+                }
+                // 整宽横带与整高竖带：全覆盖才判盖住。
+                for yy in 0..G {
+                    for h in 1..=(G - yy) {
+                        let whole = model[yy..yy + h].iter().all(|row| row.iter().all(|&c| c));
+                        assert_eq!(rs.is_covered(&r(0, yy as i32, G as i32, h as i32)), whole, "横带 y={yy} h={h}");
+                        let vis = rs.visible(&r(0, yy as i32, G as i32, h as i32));
+                        assert_eq!(vis.is_empty(), whole, "全盖才无可见片");
+                        for i in 0..rs.len() {
+                            assert!(rs.rects[i].intersect(&vis).is_empty(), "可见片不许碰遮挡片");
+                        }
+                        for cy in vis.y..vis.bottom() {
+                            for cx in vis.x..vis.right() {
+                                assert!(!model[cy as usize][cx as usize], "可见片落在已盖格上");
+                            }
+                        }
+                    }
+                }
+                for xx in 0..G {
+                    for w in 1..=(G - xx) {
+                        let whole = (0..G).all(|yy| model[yy][xx..xx + w].iter().all(|&c| c));
+                        assert_eq!(rs.is_covered(&r(xx as i32, 0, w as i32, G as i32)), whole, "竖带 x={xx} w={w}");
+                    }
+                }
+            }
+        }
+        assert_eq!(adds, 40 * 14);
+    }
+
+    /// 挖洞余片的几何边界：边贴边与零面积不算相交（原样一片）；角交两条带；贴边交三条带；
+    /// 内部交四条带；全盖零片。每种情形面积守恒（target − 交）。
+    #[test]
+    fn subtract_one_band_boundaries() {
+        let t = r(10, 10, 20, 20);
+        for hole in [r(30, 10, 5, 5), r(10, 30, 5, 5), r(0, 0, 5, 5), r(29, 29, 0, 5), r(0, 0, 0, 0)] {
+            let (p, n) = subtract_one(t, hole);
+            assert_eq!((n, p[0]), (1, t), "边贴边/零面积：{hole:?}");
+        }
+        // 角交（右下角 2×2）：上带 + 左带。
+        let (p, n) = subtract_one(t, r(28, 28, 4, 4));
+        assert_eq!(n, 2);
+        assert_eq!((p[0], p[1]), (r(10, 10, 20, 18), r(10, 28, 18, 2)));
+        // 贴下边交（x∈[15,25)、y∈[26,30)）：上带 + 左翼 + 右翼。
+        let (p, n) = subtract_one(t, r(15, 26, 10, 4));
+        assert_eq!(n, 3);
+        assert_eq!((p[0], p[1], p[2]), (r(10, 10, 20, 16), r(10, 26, 5, 4), r(25, 26, 5, 4)));
+        // 内部交（4×4 居中）：四条带。
+        let (p, n) = subtract_one(t, r(18, 18, 4, 4));
+        assert_eq!(n, 4);
+        assert_eq!((p[0], p[1], p[2], p[3]), (r(10, 10, 20, 8), r(10, 22, 20, 8), r(10, 18, 8, 4), r(22, 18, 8, 4)));
+        // 全盖 → 零片。
+        assert_eq!(subtract_one(t, r(0, 0, 100, 100)).1, 0);
+        assert_eq!(subtract_one(t, t).1, 0);
+
+        // 面积守恒：遍历 target 附近的所有格对齐洞。
+        for hy in 0..=30 {
+            for hx in 0..=30 {
+                for (hw, hh) in [(0, 1), (1, 0), (1, 1), (5, 5), (20, 20), (31, 31), (5, 31)] {
+                    let hole = r(hx, hy, hw, hh);
+                    let (p, n) = subtract_one(t, hole);
+                    let mut sum: u64 = 0;
+                    for k in 0..n {
+                        assert!(!p[k].is_empty(), "空片不入族");
+                        assert!(p[k].intersect(&hole).is_empty(), "余片不许碰洞");
+                        for m in (k + 1)..n {
+                            assert!(p[k].intersect(&p[m]).is_empty(), "余片须两两不相交");
+                        }
+                        sum += p[k].area();
+                    }
+                    assert_eq!(sum + t.intersect(&hole).area(), t.area(), "面积守恒 {hole:?}");
+                }
+            }
+        }
+    }
+
+    /// 极端坐标零 panic：i32 边值与巨尺寸的笛卡儿积上挖洞——不 panic、余片不碰洞、两两
+    /// 不相交、非空片才入族；右/下界不饱和的 target 上面积守恒。
+    #[test]
+    fn subtract_one_extreme_coordinates_do_not_panic() {
+        const V: [i32; 6] = [i32::MIN, i32::MIN + 1, -1, 0, i32::MAX - 1, i32::MAX];
+        const S: [i32; 4] = [0, 1, 2, i32::MAX];
+        let mut cases = 0u32;
+        for &tx in &V {
+            for &ty in &V {
+                for &tw in &S {
+                    for &th in &S {
+                        let t = r(tx, ty, tw, th);
+                        let exact = tx.checked_add(tw).is_some() && ty.checked_add(th).is_some();
+                        if t.is_empty() {
+                            // 零面积 target：与谁都不相交，原样一片（空）。
+                            assert_eq!((subtract_one(t, r(0, 0, 5, 5)).1, subtract_one(t, r(0, 0, 5, 5)).0[0]), (1, t));
+                            continue;
+                        }
+                        for &hx in &V {
+                            for &hy in &V {
+                                for &hw in &S {
+                                    for &hh in &S {
+                                        let hole = r(hx, hy, hw, hh);
+                                        let (p, n) = subtract_one(t, hole);
+                                        cases += 1;
+                                        let mut sum: u128 = 0;
+                                        for k in 0..n {
+                                            assert!(!p[k].is_empty());
+                                            assert!(p[k].intersect(&hole).is_empty(), "余片不许碰洞：t={t:?} hole={hole:?}");
+                                            sum += p[k].area() as u128;
+                                        }
+                                        if exact {
+                                            assert_eq!(
+                                                sum + t.intersect(&hole).area() as u128,
+                                                t.area() as u128,
+                                                "面积守恒：t={t:?} hole={hole:?}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 非空 target：36 个位置 × 9 种尺寸（宽高各取 1 / 2 / i32::MAX）；洞：36 × 16 种。
+        assert_eq!(cases, 36 * 9 * 36 * 16);
+    }
+
+    /// 容量溢出保守少记：余片超帽时后写的丢弃、装不下的新片拒入——只会少记覆盖
+    /// （`is_covered` 更常 false → 多画不少画），永不把没盖住的判成盖住。
+    #[test]
+    fn rectset_capacity_overflow_only_under_reports() {
+        let mut rs: RectSet<4> = RectSet::new();
+        assert!(rs.add(r(0, 0, 1, 8)));
+        assert!(rs.add(r(2, 0, 1, 8)));
+        assert!(rs.add(r(4, 0, 1, 8)));
+        // 横带 (0,3,8,1) 把三根竖条各切成两段：六片超帽 4——竖条 x=4 的两段被丢，
+        // 集已满，横带自己也进不来。
+        assert!(!rs.add(r(0, 3, 8, 1)), "满帽拒入");
+        assert_eq!(rs.len(), 4);
+        assert_eq!(
+            (rs.rects[0], rs.rects[1], rs.rects[2], rs.rects[3]),
+            (r(0, 0, 1, 3), r(0, 4, 1, 4), r(2, 0, 1, 3), r(2, 4, 1, 4))
+        );
+        assert_eq!(rs.area(), 14, "真覆盖 29，少记不多记");
+        assert!(rs.is_covered(&r(0, 0, 1, 3)));
+        assert!(!rs.is_covered(&r(4, 0, 1, 3)), "丢掉的竖条：少记 → 不剔");
+        assert!(!rs.is_covered(&r(0, 3, 8, 1)), "拒入的横带：少记 → 不剔");
+        assert_eq!(rs.visible(&r(4, 0, 1, 8)), r(4, 0, 1, 8), "整条竖条仍可见");
+    }
+
+    /// `visible` 边界：全盖 → 零尺寸；居中挖洞 → 面积最大的那条带（上下等面积取先到的
+    /// 上带）；多片遮挡后取剩余最大片。
+    #[test]
+    fn visible_returns_largest_remaining_piece() {
+        let mut rs: RectSet<8> = RectSet::new();
+        assert_eq!(rs.visible(&r(10, 10, 20, 20)), r(10, 10, 20, 20), "空集全可见");
+        assert!(rs.add(r(10, 10, 20, 20)));
+        assert_eq!(rs.visible(&r(10, 10, 20, 20)), RECTI_ZERO, "全盖");
+        assert_eq!(rs.visible(&r(12, 12, 4, 4)), RECTI_ZERO, "子块全盖");
+
+        let mut rs: RectSet<8> = RectSet::new();
+        assert!(rs.add(r(18, 18, 4, 4)));
+        assert_eq!(rs.visible(&r(10, 10, 20, 20)), r(10, 10, 20, 8), "上带 160 与下带 160 等面积，取先到的");
+        assert_eq!(rs.visible(&r(0, 0, 0, 5)), RECTI_ZERO, "零面积查询");
+
+        let mut rs: RectSet<8> = RectSet::new();
+        assert!(rs.add(r(10, 10, 20, 8)));
+        assert!(rs.add(r(10, 26, 20, 4)));
+        assert_eq!(rs.visible(&r(10, 10, 20, 20)), r(10, 18, 20, 8), "只剩中段 160");
     }
 }

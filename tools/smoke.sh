@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # BerryOS 无人值守冒烟测试 —— CI 与本地同一入口（just smoke）。
 #
-# 做八件事：
+# 做九件事：
 #   1. 后台拉起 QEMU virt（-kernel ELF 直加载），串口重定向到临时日志；
 #   2. 断言 boot 标记全部出现（BerryOS boot / GIC ok / … / ktest done）；
 #   3. switches=N 金丝雀为诊断轴：足量时严格递增；TCG 冷启动不足则降级警告（标记链仍是硬门）；
@@ -33,9 +33,10 @@
 #      C-3 起含 PS ok n=/BC ok——ps 查询 RPC + berryctl 三子命令（svcmgr
 #      ps_selftest/bc_selftest：账本全表编码 + 家名单断言 + ver/ps/mem
 #      三 op 渲染行逐字节对拍，rootfs 相第 31/32 标记）。
-#      C-4 起含 TAB ok——bsh Tab 补全 + 行编辑接管自验九步（console 退化
+#      C-4 起含 TAB ok——bsh Tab 补全 + 行编辑接管自验十二步（console 退化
 #      逐字节透传、编辑/echo/历史/Tab 全归 bsh editor：FakeSrc 状态机
-#      回归面 ⓪-⑥ + 真源两钉 ⑦⑧（cpio bin/ps + libc /etc/mtab）），
+#      回归面 ⓪-⑥ + 真源两钉 ⑦⑧（cpio bin/ps + libc /etc/mtab）+ UTF-8
+#      边界面 ⑨-⑪），
 #      rootfs 相第 33 标记。
 #      C-4b 起含 INT ok——Ctrl-C kill 面自验四步（editor 0x03 作废行/
 #      ESC 序列两态共存/Interrupt 后续用 + 前台杀链真机面：spawn
@@ -43,12 +44,19 @@
 #      TERMINATED 收口（EOF 缺口活证——内核杀不走 libc exit 族）→
 #      reap 130 即 $? 真码），rootfs 相第 34 标记（链序同 TAB 排 fat
 #      族前——EFI 路无盘亦打）。
+#   9. reaplb 取证相（第九跑，全相收尾；SMOKE_PHASES=reaplb 时改在裸相与金丝雀
+#      之后单跑即收）：fw_cfg 键 opt/berry/reaplb 加 noktest 在位——内核任务探针
+#      在常驻忙任务占核的形态下成批派生一上来就退的任务，断言每幕采样到的
+#      最大队列长度小于 64、收尾后终值为 0、溢出计数不涨、忙任务全退；打
+#      `REAPLB gate on` 与判决行 `REAPLB ok bursts=10 max=<n> max2=<n>`，
+#      判不过打 `REAPLB FAIL`（相体见 reaplb_phase；回收排水刀）。
 #   5. P5 RX 交互相（**rootfs+FIFO 合相**，P5 A-1 起为第三跑；注入序列
 #      P5 v0 起扩为编辑三段、P6 A-6 起四段、C-0 刀 4 起五段、C-1 刀 5 起六段、
 #      C-4b 起七段、GUI-4 段② 起八段（+h QMP 注入往返）、sim-S1 M3 起
 #      +serial1 battery 快照四流（OK×2/BAD/STALE，ACK 宿主逐字节对拍））：
 #      三拉 QEMU 带 -fw_cfg rootfs + FIFO stdin（holder 子进程占住写端防 EOF），
-#      88 基础标记 + RX 专属 SIMBAT/BATT/PWRKEY（boot 32 + rootfs 56——PIPE ok/VIRTIO ok/VBLK ok/BLKD ok/FAT ok/
+#      89 基础标记 + RX 专属 SIMBAT/BATT/PWRKEY（boot 32 + rootfs 56 + 自验臂 1
+#      ——PIPE ok/VIRTIO ok/VBLK ok/BLKD ok/FAT ok/
 #      FATW ok/NET ok ping=/DNS ok addr=/TCP ok echo=/LSN ok n=7/TCPS ok echo=/
 #      APP ok n=/APPUI ok n=/
 #      DIR ok n=/U1 ok/U2 ok/U3 ok/B1 ok n=4/DF ok/U4 ok/TAB ok/INT ok/POLL ok/
@@ -60,7 +68,7 @@
 #      消费链/[ui] 资产面对账/RAM 目录树 v2 五 op 自验/uutils core 家族
 #      空文件元数据九步链 + echo/true/false 执行六步链 + text 批六步执行链
 #      （sort|uniq 步与四段链 T-1 回收）+ EL0 四项微基准格式断言收口（B-1）
-#      + 深坑六件八步执行链（U4——C-2c 挂账刀）+ Tab 补全九步（TAB——C-4）
+#      + 深坑六件八步执行链（U4——C-2c 挂账刀）+ Tab 补全十二步（TAB——C-4）
 #      + Ctrl-C kill 链四步（INT——C-4b）+ 多路等待聚合器四步（POLL——A2-1，
 #      bsh poll_selftest）+ 事件循环 echo server 两连接对拍（EVS——A2-3，
 #      bsh evs_selftest 经 netd 会话面）+ socket fd 皮三段整链（SKT——A3-3，
@@ -110,16 +118,21 @@
 #      破坏屏蔽态/EOI 漏发类 bug 的死状 = 冻而不死，kill -0 活性检抓不到）。
 #   6. C-0 刀 4 FAT 子目录相（第四跑）：盘 = mkfat **--fixture 模式**（fixture
 #      专列 DATA/ 目录 + DATA/NOTE.TXT——默认盘不含，默认盘字节零漂移硬线
-#      不破；独立盘 disk_dirs.img，与 disk.img 链零交集），88 标记载明全链
+#      不破；独立盘 disk_dirs.img，与 disk.img 链零交集），89 标记载明全链
 #      在目录盘上照跑后注入三段（断言与注入行互非子串 + 顺序防回声）：
 #      `ls DATA` → grep 'NOTE.TXT'（READDIR FAT 回落链走查——断言先于一切
 #      含 NOTE.TXT 的注入行回显）→ `cat DATA/NOTE.TXT` → grep
 #      'subdir note'（多段 GET 全链：bsh→fsmgr resolve→子目录表→簇读→vblk）
 #      → `cat DATA` → grep 'bsh: cat: DATA: bad path'（目录 GET → ST_BAD
-#      类型冲突面）。
+#      类型冲突面）。2026-12-03 起续注入三行验 FAT 子目录写入（内容与目录名经
+#      `$?` 展开造出来、注入行不含——同款消回声）：`echo sdw$?-ok >
+#      DATA/W.TXT; cat DATA/W.TXT` → grep 'sdw1-ok'（多段 PUT + commit +
+#      读回）→ `mkdir DATA/S$?B; cd DATA/S$?B; pwd` → grep '/DATA/S0B'
+#      （FAT 建目录 + cd）→ `echo deep-$? > D.TXT; cat D.TXT` → grep
+#      'deep-0'（子目录内相对路径写读）。
 #   7. P6 A-6 FAT 持久化相（第五跑）：**不重造盘**（复用第 5 相已写的
 #      disk.img——mkfat 重产 = 持久化零验收；disk_dirs.img 不复用——无
-#      跨盘盘混），88 标记载明写过的盘再起（bsh FATW 自验走覆写路径 =
+#      跨盘盘混），89 标记载明写过的盘再起（bsh FATW 自验走覆写路径 =
 #      旧链回收/新链分配幂等重过）+ 注入 `cat OUT.TXT` → grep 'f42t'——
 #      `>` 落的是真扇区、跨 boot 存活。盘 cache writeback=off：QEMU 由
 #      SIGTERM 终止，writeback 模式可能不刷页缓存（所有 -drive 行统一，
@@ -153,6 +166,7 @@
 # 调试：SMOKE_KEEP_LOG=1 just smoke 保留串口日志不删（M1 起失败自动保留
 # ——非零退出码即留，无需手动设变量）。
 set -u
+export LC_ALL=C # 语区钉（2026-12-05，markers.sh 自检机查）：BSD grep/tr 在 UTF-8 语区遇串口非法字节会漏判标记或截断摘录——按字节判。
 
 # 内核路径解析收敛在 paths.sh（单一事实源，justfile/CI 同源；含非交互 PATH 修补）。
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -242,7 +256,8 @@ DEADLINE_BOOTA=600   # 秒：B4 掉电 Boot A FAT ok 到齐（FAT 5000 前缀段
                      # ~10-15%——链再加即重蹈；300 = 阶梯对齐链深（A 守 FAT
                      # 前缀 < B 守 FATW < C 守全链 CD），帽只兜结构性挂死。
                      # 300→600（2026-11-09，CI 首跑 B4）：ubuntu-latest TCG 实测
-                     # 同源 88 标记链 boot→到齐 ~6m30s（rootfs/RX/FAT 子目录/
+                     # 同源 88 标记链（当时口径；现为 89——boot 32 + rootfs 56 +
+                     # 自验臂 1，长度以 markers.sh 数组为准）boot→到齐 ~6m30s（rootfs/RX/FAT 子目录/
                      # 持久化四相一致），300s 结构性必红；对齐 DEADLINE_ROOTFS
                      # 同帽口径（A/B/C 同步抬，B4 相 CI 首验实录 Boot A @300s
                      # 仅至 SIG ok——bsh 自验族尚余 PS/BC/M3DEMO/FAT 5000）。
@@ -261,11 +276,27 @@ LOG=$(mktemp "${TMPDIR:-/tmp}/berryos-smoke.XXXXXX")
 # per-boot 串口轮转：每 QEMU boot 一份日志，$LOG 恒指当前 boot。此前 8
 # boot 顺序截断同文件——后 boot 抹前 boot 现场（S-5 终验金丝雀证据无法
 # 独立复验的根因）；本刀起各相 launch 前 rotate_log 换档，SMOKE_KEEP_LOG=1
-# 时 8 boot 各留档。
+# 时 9 boot 各留档。
+# PHASE = 当前靴的相名；LOG_PHASES 与 LOGS 同下标记每份日志属于哪一靴——见行
+# 即红三助手（markers.sh 的 reclaim_overflow_check、feeddead_fail_check 与
+# kernel_panic_check）的
+# 报错靠它点名相。
 LOGS=("$LOG")
+PHASE="裸相"
+LOG_PHASES=("$PHASE")
 rotate_log() {
+  # 换档前核上一靴（各调用点都在上一只 QEMU 停妥之后、日志已落定）。标记到齐
+  # 即 break 的轮询体盖不到的窗口——各相标记到齐之后到下一靴启动之间的尾段
+  # ——在这里被核到；$1 = 即将启动的相名。
+  reclaim_overflow_check "$PHASE"
+  feeddead_fail_check "$PHASE"
+  kernel_panic_check "$PHASE"
+  dpg_degrade_check "$PHASE"
+  ai_takeover_check "$PHASE"
   LOG=$(mktemp "${TMPDIR:-/tmp}/berryos-smoke.XXXXXX")
   LOGS+=("$LOG")
+  PHASE="$1"
+  LOG_PHASES+=("$PHASE")
 }
 QEMU_PID=""
 RX_FIFO=""
@@ -392,6 +423,25 @@ fail() {
   exit 1
 }
 
+# ai_probe 探针刀（2026-12-04）：开机演示绑定策略表的窗口内，表若被别的写者（berry-power
+# 的提交）顶过，内核只观测不断——probe 与演示各打一行 `policy table replaced during the
+# bind window`，收官标记写 `clamp=skipped(table replaced)`。修前这种情形是整机 panic
+# （kernel_panic_check 抓）；修后靴照走、夹取执法那一验被跳过——自检形里它必须一次都
+# 不发生，发生了就红，不许静默少测。挂法同那几个停机行助手：rotate_log 里核刚停的那一靴
+# （相名取 ${PHASE} —— 它才是刚停的相；rotate_log 的入参是即将启动的相），收尾全量扫再逐靴
+# 核一遍。裸靴没有 rootfs、berry-power 不出场，恒零。
+ai_takeover_check() {
+  local label="$1" log="${2:-$LOG}" failfn="${3:-fail}" got
+  got=$(LC_ALL=C grep -acF 'policy table replaced during the bind window' "$log" 2>/dev/null)
+  [ "$?" -le 1 ] || got=""
+  case "$got" in
+    ''|*[!0-9]*) "$failfn" "策略表顶替观测行无从判起（${label}——串口日志缺席或读失败：${log:-未传}）"; return 1 ;;
+  esac
+  [ "$got" -eq 0 ] && return 0
+  "$failfn" "开机演示的窗口内策略表被别的写者顶过（${label}，观测行 ${got} 行）——夹取执法那一验被跳过；查 berry-power 的提交时刻与宿主载荷：$(LC_ALL=C grep -a -F 'policy table replaced during the bind window' "$log" | LC_ALL=C tr -d '\000' | head -2 | tr '\n' ' ')"
+  return 1
+}
+
 # A2-3 EVS client 对（每相起/收）：起 = QEMU 前后台拉起（client 自带重试
 # 环——guest LISTEN 未起时 connect 失败重试，240s 总帽内必达）；收 =
 # guest 侧 EVS ok 已到齐后等 client 对拍完成行（compare 与 guest 打标
@@ -454,6 +504,11 @@ skt_client_wait() {
   echo "smoke: $tag SKT client 对拍完成（fd 皮 server 段两连接 64B/24B 逐字节）"
 }
 
+# 见行即红三助手（退出回收队列溢出行、svcmgr 自验臂失败行、内核断言停机行）单源
+# = tools/markers.sh 的 reclaim_overflow_check、feeddead_fail_check 与
+# kernel_panic_check（相名实参报错
+# 点名；调用位 = 各靴标记轮询体、rotate_log 换档与打 PASS 前的收尾全量扫）。
+
 # 标记断言：DEMO ok 是 AIDEMO ok 的子串（4-6 起既有混叠）——裸 grep -qF 会被
 # 先行的「J AIDEMO ok: …」行满足，DEMO ok 缺失时验收盲区（talker 链唯一关卡
 # 失去鉴别力）。对该一项负向断言（前缀非 I 即真 DEMO）；其余标记两两互非
@@ -475,8 +530,10 @@ assert_marker() {
   fi
 }
 
+# 内存可调（同码自一致门的 128M/256M 两腿走这里）：SMOKE_MEM 未设即 128M，
+# 行为不变。只开 boot 相这一处——后续各相的内存随相定，不归本旋钮。
 echo "smoke: QEMU 启动（${KERNEL}）"
-"$QEMU" -machine virt -cpu cortex-a72 -m 128M -nographic -kernel "$KERNEL" \
+"$QEMU" -machine virt -cpu cortex-a72 -m "${SMOKE_MEM:-128M}" -nographic -kernel "$KERNEL" \
   < /dev/null > "$LOG" 2>&1 &
 QEMU_PID=$!
 
@@ -486,6 +543,9 @@ while :; do
   kill -0 "$QEMU_PID" 2>/dev/null \
     || fail "QEMU 提前退出（崩溃？）；日志尾部：$(tail -5 "$LOG" | tr '\n' ' ')"
   missing=""
+  reclaim_overflow_check "$PHASE"
+  kernel_panic_check "$PHASE"
+  dpg_degrade_check "$PHASE"
   for m in "${MARKERS[@]}"; do
     # 累积全部缺失（旧写法 missing="$m" 只剩最后一个，诊断误导）。
     assert_marker "$m" || missing="${missing:+$missing }$m"
@@ -514,6 +574,9 @@ grep -m1 'BerryOS boot' "$LOG" | grep -q 'nogit' \
   && fail "boot banner ident 为 nogit：nogit 标识产物不得对外发布/进发布链（版本管理标准 §6——无归因能力的构建仅限本地调试）；实得：$(grep -m1 'BerryOS boot' "$LOG")"
 echo "smoke: boot 标记 ${#MARKERS[@]}/${#MARKERS[@]} 到齐"
 
+kernel_panic_check "裸相 guest panic"
+dpg_degrade_check "裸相 guest panic"
+
 # —— 分相门控（CI 分层用）：SMOKE_PHASES=boot 时 boot 相绿即收——
 # 自托管慢 runner（无 KVM x86_64 TCG）跑不完四相全链 wall-clock，CI 分层：
 # 服务器跑 boot 相（轻），四相全链在快机（Mac 本地/后续 KVM 机）跑。
@@ -534,6 +597,8 @@ while :; do
   n=$(grep -c 'switches=' "$LOG" || true)
   [ "${n:-0}" -ge 3 ] && break
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在金丝雀阶段退出"
+  kernel_panic_check "裸相金丝雀 guest panic"
+  dpg_degrade_check "裸相金丝雀 guest panic"
   if [ $(( $(date +%s) - t1 )) -gt "$DEADLINE_CANARY" ]; then
     echo "smoke: 金丝雀 ${DEADLINE_CANARY}s 内不足 3 条（现有 ${n:-0}）——TCG 冷启动诊断降级，标记链继续执法" >&2
     break
@@ -548,6 +613,129 @@ if [ "${n:-0}" -ge 3 ]; then
   ' || fail "switches 序列非严格递增：$(grep -o 'switches=[0-9]*' "$LOG" | tr '\n' ' ')"
 else
   echo "smoke: switches 序列不足 3 条，跳过严格递增诊断（现有 ${n:-0}）" >&2
+fi
+
+# —— reaplb 取证相（回收排水刀：常驻忙任务占核时退出回收仍推进的单核守卫）——
+# 相体一个、两个调用点：全相收尾的第九跑，与 SMOKE_PHASES=reaplb 时紧随裸相
+# 与金丝雀的单跑。
+# 探针在常驻忙任务占核的形态下成批派生一上来就退的内核任务，采样本核
+# REAPQ 槽长度（判据 < 64、收尾归零、溢出计数不涨）。ktest 在 sched::init
+# 之前跑（无 CURRENT、无 tick），回收样本碰不到 tick 与环顶的排水接线，
+# 性质只能靠靴级探针钉。**判据面**：单核上这条性质由三处排水点合成——CPU0
+# 的 tick 入口排水（W3-KL4-b，每拍一排，按锁序前提让位）、idle 环顶排水、
+# 片燃尽拍的回收让点（把 cur 逼回环顶）——本相钉的是三者的合取，任一处
+# 单独撤掉它照绿（回收让点整支撤掉时 tick 入口排水照常清空队列，读数恒
+# 0）；回收让点自己的牙在副核（副核没有 tick 入口排水——smoke-smp 相 11
+# 的 park=0）。
+# 探针让路：驱动任务先等开机验收链走完（`task_intent_probe` 收尾置
+# `INTENT_CHAIN_DONE`）再起忙任务——忙任务与驱动任务优先级 9、10，开机即起会把
+# 这条链本身压住 7.4 秒，`it_probe` 的在线断言就在判决行之后撞上还没走完的链
+# （换基到 4ecc622a2 之后首靴实抓 `E INTENT probe saw mid/a/b/slow=1/1/0/1`；
+# 等旗标之后同形连起十二靴零停机）。
+# 探针是内核任务、开机即跑，只有 fw_cfg 键 `opt/berry/reaplb` 在位才
+# spawn，所以单起一靴：加 noktest（本相只验探针；开机双模式之后 noktest 即
+# 生产形，自检链整段不跑），不带 rootfs 卷、盘、网卡与输入设备（探针不消
+# 费），不占端口族；探针窗内（两幕各约 3.7 秒）忙任务与驱动任务（优先级
+# 9、10）压住全体优先级不高于 8 的任务，所以不与别的相同靴。
+# 硬断言 = 门控行与判决行在场、判决行恰一次、零 FAIL 行；`REAPLB FAIL` 或
+# `KERNEL PANIC` 一出即红，不等帽。判决行到齐后再留一段（缺省五秒——探针
+# 窗把开机验收链压住了，链在判决之后才续跑，开机自检的断言若炸落在这一
+# 段；生产形靴没有自检链的终局标记可等），然后杀 QEMU、等真退，对定稿日
+# 志再查一遍 `KERNEL PANIC`——盖到判决行之后才落盘的 panic（循环内那次快
+# 红只盖到判决行为止）。
+# 相专属标记是本脚本本地数组（PWR_MARKERS 先例——markers.sh 四表之外的专属
+# 相，不进 BCTS 清单）；相起先对四表做两向互非子串机查，叠对即拒。本相
+# 不借批谓词（判据是探针自己的行）。
+REAPLB_MARKERS=("REAPLB gate on" "REAPLB ok bursts=10")
+DEADLINE_REAPLB="${SMOKE_DEADLINE_REAPLB:-300}"  # 秒：reaplb 取证相两标记到齐（开机加探针窗两幕
+                     # 各约 3.7 秒）。帽只兜结构性挂死不赌快；慢机经
+                     # SMOKE_DEADLINE_REAPLB 放宽（SMOKE_DEADLINE_BOOT 同款）。
+reaplb_phase() {
+  local m va t missing tail_n reaplb_ok_n reaplb_line
+  local want=("${REAPLB_MARKERS[@]}")
+  for m in "${REAPLB_MARKERS[@]}"; do
+    for va in "${MARKERS[@]}" "${ROOTFS_MARKERS[@]}" "${RX_MARKERS[@]}" "${ECO_MARKERS[@]}"; do
+      [ "$m" = "$va" ] && continue
+      case "$m" in *"$va"*)
+        fail "reaplb 取证相标记以现役标记为子串：'${va}' ⊂ '${m}'（互非子串是入表门槛——改名）" ;;
+      esac
+      case "$va" in *"$m"*)
+        fail "现役标记以 reaplb 取证相标记为子串：'${m}' ⊂ '${va}'（互非子串是入表门槛——改名）" ;;
+      esac
+    done
+  done
+  kill "$QEMU_PID" 2>/dev/null
+  wait "$QEMU_PID" 2>/dev/null
+  rotate_log "reaplb 取证相"
+  echo "smoke: QEMU 启动（reaplb 取证相：单核，fw_cfg reaplb 键 + noktest，无 rootfs 卷无盘无网）"
+  # shellcheck disable=SC2086
+  "$QEMU" -machine virt -cpu cortex-a72 -m 128M -nographic -kernel "$KERNEL" \
+    -fw_cfg name=opt/berry/reaplb,string=1 \
+    -fw_cfg name=opt/berry/noktest,string=1 \
+    < /dev/null > "$LOG" 2>&1 &
+  QEMU_PID=$!
+  t=$(date +%s)
+  while :; do
+    kill -0 "$QEMU_PID" 2>/dev/null \
+      || fail "QEMU 提前退出（reaplb 取证相）；日志尾部：$(tail -5 "$LOG" | tr '\n' ' ')"
+    # 快红两形（帽是兜底）：探针判决行是 FAIL（忙任务占核下 REAPQ 按批累积、
+    # 收尾不归零或撞帽溢出——回收让点回归）；内核 panic（探针断言或别处）。
+    if grep -aqF 'REAPLB FAIL' "$LOG"; then
+      fail "reaplb 取证相判不过（常驻忙任务下 REAPQ 排水不推进——tick 入口排水、idle 环顶排水与回收让点三处合取的回归）：$(grep -am1 'REAPLB FAIL' "$LOG")；两幕读数：$(grep -am1 'REAPLB acts' "$LOG")"
+    fi
+    kernel_panic_check "reaplb 取证相轮询 guest panic"
+    dpg_degrade_check "reaplb 取证相轮询 guest panic"
+    missing=""
+    for m in "${want[@]}"; do
+      assert_marker "$m" || missing="${missing:+$missing }$m"
+    done
+    [ -z "$missing" ] && break
+    [ $(( $(date +%s) - t )) -gt "$DEADLINE_REAPLB" ] \
+      && fail "reaplb 取证相 ${DEADLINE_REAPLB}s 标记未到齐，缺：$missing"
+    sleep 1
+  done
+  # 定稿日志：判决行之后还有尾段——留固定的一段让开机验收链续跑、末几行落盘
+  # （生产形靴没有自检链的终局标记可等），QEMU 自己退了也照常定稿；然后杀
+  # QEMU 并等真退；收尾断言一律对着定稿的日志做。tools/smoke-smp.sh 的各
+  # 门控相是查后再杀，本相反过来，为的是判决行之后落盘的 panic 不漏；成功
+  # 路 cleanup 删日志之前证据已查过。
+  tail_n=0
+  while [ "$tail_n" -lt $(( ${SMOKE_TAIL_GRACE_REAPLB:-5} * 2 )) ]; do
+    kill -0 "$QEMU_PID" 2>/dev/null || break
+    sleep 0.5
+    tail_n=$((tail_n + 1))
+  done
+  kill "$QEMU_PID" 2>/dev/null
+  wait "$QEMU_PID" 2>/dev/null
+  QEMU_PID=""
+  # 收尾断言：判决行恰一次（探针一次性——多打 = 重复 spawn 或判决段重入）、
+  # 零 FAIL 行与零 panic 行（轮询内的快红是早响，这里是定论）。
+  reaplb_ok_n=$(grep -acF 'REAPLB ok bursts=10' "$LOG" || true)
+  [ "$reaplb_ok_n" -eq 1 ] \
+    || fail "reaplb 取证相判决行非恰一次（实得 ${reaplb_ok_n}——探针重复 spawn 或判决段重入）"
+  if grep -aqF 'REAPLB FAIL' "$LOG"; then
+    fail "reaplb 取证相出了 FAIL 行：$(grep -am1 'REAPLB FAIL' "$LOG")"
+  fi
+  # 停机行判读走单源助手（markers.sh 自检：三脚本不得硬拷贝判读串；停机行
+  # 助手的下一行须是实参相同的降级行助手）。定稿日志上四枚助手各过一遍——
+  # 单跑档之后没有下一相的 rotate_log 替本相做换档核。
+  kernel_panic_check "reaplb 取证相定稿 guest panic"
+  dpg_degrade_check "reaplb 取证相定稿 guest panic"
+  reclaim_overflow_check "reaplb 取证相"
+  feeddead_fail_check "reaplb 取证相"
+  reaplb_line=$(grep -am1 'REAPLB ok bursts=10' "$LOG")
+  echo "smoke: reaplb 取证相 ${#want[@]}/${#want[@]} 到齐（REAPLB gate on 在席 + 判决行恰一次：${reaplb_line}）"
+}
+
+
+# —— 分相门控第四档：SMOKE_PHASES=reaplb 时裸相与金丝雀之后只跑 reaplb 取证相即收——
+# 相体与全相收尾是同一个函数；不造盘、不起 echod、不占端口族。未设或其他值 =
+# 继续全相（取证相改在全相收尾跑）。
+if [ "${SMOKE_PHASES:-all}" = "reaplb" ]; then
+  reaplb_phase
+  echo "smoke: SMOKE_PHASES=reaplb 止于 reaplb 取证相"
+  cleanup 2>/dev/null || true
+  exit 0
 fi
 
 # —— 阶段 3：G-eco rootfs 全链（G-eco-c 起）——
@@ -598,7 +786,7 @@ while ! grep -q 'listening on' "$ECHO_LOG" 2>/dev/null; do
 done
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
-rotate_log  # rootfs 相起 per-boot 轮转（§5.1 同刀收尾：不再复用截断同一文件）
+rotate_log "rootfs 相"  # rootfs 相起 per-boot 轮转（§5.1 同刀收尾：不再复用截断同一文件）
 # A2-3：EVS client 先于 QEMU 起（client 自带重试环吃 hostfwd 未就绪态）。
 evs_client_start
 skt_client_start
@@ -612,8 +800,18 @@ echo "smoke: QEMU 启动（rootfs 相：fw_cfg rootfs 卷（A1-3b 多卷名）+ 
 # 分类认领门（指针恰 1 + 键盘至多 1，keyboard 无则 kb=none 降级）每 boot
 # 实跑；键盘倒序建取更低槽，tablet 槽位仍零漂移。gui8-smoke 不挂（触摸
 # 交互几何面，键盘非其验证面）。
+# 调度域遗漏审计 S27 的消费者侧守卫（回读等待门，本相恒注 `opt/berry/
+# itwait`——键表 tools/fwcfg-keys.toml）：内核对 sched_getattr 的已退出目标返
+# -EBADSTATE 之后，svcmgr `app_launch` 的回读把这一码当「子在读回之前已退」
+# 放行（打 `it --`），不再自陷。门开 = svcmgr 开机批的回读之前先等子线程
+# TERMINATED，这一支每靴必走（boot 批真拉起的只有 APPQUIET）。硬断言见本相
+# 标记到齐之后（`ITW gate on` / `ITW ok n=` 在场、`ITW miss` 与 svcmgr 被杀
+# 零席）。原设计是带 noktest 的单独一靴；开机双模式之后 noktest 即生产形、
+# 生产形不跑开机批，故并入本相（零新增靴；其余各相不带键 = `it XX` 正向
+# 回读照旧每靴实跑）。`SMOKE_PHASES=itwait` = 本相绿即收。
 "$QEMU" -machine virt -cpu cortex-a72 -m 128M -nographic -kernel "$KERNEL" \
   $FWCFG \
+  -fw_cfg name=opt/berry/itwait,string=1 \
   -global virtio-mmio.force-legacy=false \
   -drive if=none,id=drv0,format=raw,file=disk.img,cache.writeback=off \
   -device virtio-blk-device,drive=drv0 \
@@ -792,9 +990,10 @@ QEMU_PID=$!
 # 对拍后打 `BC ok`）。零 fs 盘面（rootfs 内 ELF spawn + 纯 RAM RPC），
 # EFI 路可达同面——rootfs 相第 31/32 标记（状态谓词；两 spawn + 4 RPC
 # ≈ +10-20s TCG，DEADLINE_ROOTFS 帽不动）。
-# TAB（C-4）：bsh tab_selftest 九步——⓪-⑥ FakeSrc 喂键断言编辑器状态机
+# TAB（C-4）：bsh tab_selftest 十二步——⓪-⑥ FakeSrc 喂键断言编辑器状态机
 # （唯一补全/多候选列示/历史召回环/退格/Ctrl-U/ESC 非 final 复位落下/
-# 路径位），⑦⑧ 真源两钉（cpio bin/ 含 ps、libc /etc/ 含 mtab）。零 fs
+# 路径位），⑦⑧ 真源两钉（cpio bin/ 含 ps、libc /etc/ 含 mtab），⑨-⑪
+# UTF-8 边界面（多字节退格整单元/行帽整字符收拒/野续字节与残缺序列成组退格）。零 fs
 # 盘面、零 spawn（纯内存面），链序排 fat 族前（EFI 路亦打）——rootfs 相
 # 第 33 标记。断言走 assert_marker 特例（TAGTAB ok 子串假阳性面）。
 # INT（C-4b）：bsh int_selftest 四步——⓪ editor 常态 0x03（作废行/清缓
@@ -821,7 +1020,7 @@ QEMU_PID=$!
 # → M3DEMO 结构性不打（smoke-image ECO canon 零变化）——rootfs 相第
 # 35 标记（"M3DEMO ok n=5" 与现役标记两两互非子串——M3 前缀族唯一）。
 # T-1 §2（多线程首刀消费面）：+ THR ok——svcmgr thr_selftest 拉起 thrchild
-# （内嵌镜像 bootstrap 自句柄形态：dup(hp, MANAGE|DUPLICATE) 经
+# （内嵌镜像 bootstrap 自句柄形态：dup(hp, MANAGE|DUPLICATE|TRANSFER) 经
 # process_start x0 递入，进程内 thread_create/thread_start/join/复启
 # -EBADSTATE/末线程收口五步链）等 TERMINATED + 真码 7 才打，错码打
 # `eco: thr exit <n>` 降级行——rootfs 相第 36 标记。镜像内嵌零 rootfs
@@ -953,16 +1152,17 @@ QEMU_PID=$!
 # SIG）；无拓扑降级门，失败即 park loud。"SIG ok" 与现役标记两两互非子串
 # （现役无 `XSIG ok` 形态在册——前邻特例不需要）。
 # 命令行体验刀：+ CLI ok n= / + TERM ok n=——bsh 六内建（clear/uname/
-# uptime/sleep/type/history）行为面 + 哑终端管道契约钉板（CLI 十六步：
-# ⓪clear `\x1b[2J\x1b[H` 7B 逐字节对拍+带参照打幂等 ①uname 前缀+
+# uptime/sleep/type/history）行为面 + 哑终端管道契约钉板（CLI 二十六步：
+# ⓪clear `\x1b[2J\x1b[H` 7B 逐字节对拍+带参拒 2 ①uname 前缀+
 # 带参拒 ②uptime `up <N>s` 数值域+带参拒 ③sleep 1s 时钟差分 [1s,30s]
 # TCG 宽带+拒面四连（缺失/非数字/负数/超 60s 帽）+sleep 0 域内放行
 # ④type 三分支逐字节对拍（内建档 echo/bin 档 hello——int_selftest 同款
-# 依赖/not-found 档码 1 空数据）+缺参拒+BUILTINS 单源新内建在册（体验刀
-# 六名 + 完善刀 unset 七名）
+# 依赖/not-found 档码 1 空数据）+缺参拒+help 文案与 BUILTINS 段首名双向
+# 探针+逐行 191 字节帽+help 数据面与 `help > F` 落盘
 # ⑤history 两条目 `N  cmd` 环回读+空环空输出+带参拒；完善刀（2026-11-17）
 # 四步：⑥`>>` 三态 RAM 树三跑 ⑦`||` 链对拍+左结合判别形 ⑧unset 五断言
-# ⑨管道切词对拍+带参真码链；TERM 三步：⓪spawn
+# ⑨管道切词对拍+带参真码链；export ⑩/作业控制 ⑪/free ⑫/引号 ⑬/ps ⑮/
+# source 与分号注释 ⑯；全栈遗漏清偿刀 ⑰ 至 ㉖ 十步；TERM 三步：⓪spawn
 # 子 bsh（--no-selftest 跳链直进交互循环+stdin_feed 喂两命令+尾字节
 # \x03+fs_gifts 四元同参 run_capture_fs 先例）私有 stdout 收齐 `bsh> `/
 # 回显行/berryterm 结果行/BerryOS aarch64 结果行——提示符/回显/结果混流同一
@@ -1015,16 +1215,37 @@ while :; do
   kill -0 "$QEMU_PID" 2>/dev/null \
     || fail "QEMU 提前退出（rootfs 相）；日志尾部：$(tail -5 "$LOG" | tr '\n' ' ')"
   missing=""
-  for m in "${ROOTFS_MARKERS[@]}"; do
+  # 自验臂成功行（ARM_MARKERS）与标记同轮询：只判失败行时，自验臂整条被
+  # 跳过（夹具缺席早返、调用点被删）冒烟照绿。
+  reclaim_overflow_check "$PHASE"
+  kernel_panic_check "$PHASE"
+  dpg_degrade_check "$PHASE"
+  for m in "${ROOTFS_MARKERS[@]}" "${ARM_MARKERS[@]}"; do
     assert_marker "$m" || missing="${missing:+$missing }$m"
   done
   # vmo 行须非降级形态（=none 即 seam 断：内核没把 rootfs 包进 VMO）。
   if [ -z "$missing" ] && grep -q 'ROOTFS vmo=none' "$LOG"; then
     fail "ROOTFS vmo=none（rootfs 在但 VMO 交付缺席——入机侧 seam 断）"
   fi
+  # svcmgr 自验臂的响亮失败行见行即红（tools/markers.sh 的 feeddead_fail_check
+  # ——kernel/src/process.rs HT_DRAINQ 块头注）：成功行与失败行互斥，只等成功
+  # 行要等满标记帽且尾摘录早已不含该行。
+  feeddead_fail_check "$PHASE"
+  kernel_panic_check "$PHASE"
+  dpg_degrade_check "$PHASE"
+  # 回读等待门的批尾对账行已出而不是 ok 行（没等到样本，或等到的次数与 `it --`
+  # 条数对不上——内核对已退目标的返码或 svcmgr 放行支回归）：见行即红，不等帽。
+  if grep -aqF 'ITW miss' "$LOG"; then
+    fail "回读等待门对账未过（$(grep -am1 'ITW miss' "$LOG")）"
+  fi
+  # 放行支回退成自陷的旧形：svcmgr 被内核杀死——`ITW` 与 `APP ok` 随之缺席，
+  # 只等标记要等满帽；见行即红。
+  if grep -aqF "kill user task 'user_svcmgr'" "$LOG"; then
+    fail "svcmgr 被杀（回读拿到 -EBADSTATE 即 trap 的旧形？——查其前的异常现场）"
+  fi
   [ -z "$missing" ] && break
   # 相内含 FATW 整链 commit + T-d TCP 三 op 全走真网卡——比较须用
-  # DEADLINE_ROOTFS（现 420s；与文案一致。历史上写 BOOT 是笔误：比较 120s
+  # DEADLINE_ROOTFS（现 600s；与文案一致。历史上写 BOOT 是笔误：比较 120s
   # 文案当时 240s，>120s 到齐会被误杀）。
   [ $(( $(date +%s) - t2 )) -gt "$DEADLINE_ROOTFS" ] \
     && fail "rootfs 相 ${DEADLINE_ROOTFS}s 标记未到齐，缺：$missing"
@@ -1057,16 +1278,43 @@ for id in APPDEMO SETTINGS FILES PHOTOS CAMERA CONTACTS MMS BROWSER TERMINAL; do
   grep -q "app $id gui deferred" "$LOG" \
     || fail "app $id gui deferred 缺失（裁决 B 入册记账——boot 批未见 [ui] 槽入册；查 eco: app 行）"
 done
+# 调度域遗漏审计 S27 消费者侧守卫（回读等待门——本相恒注 `opt/berry/itwait`，
+# 见本相 launch 注）：门控行、放行行、批尾对账行三样同时在场才算这一支有靴证。
+# 对账行是「开机批全过 ∧ 每一枚『等到已退』都走了 `it --` 放行支 ∧ 至少一枚」
+# 才打的 ok 行（`ITW miss` 与 svcmgr 被杀两形已在标记环里见行即红）。
+grep -aqF 'ITW gate on' "$LOG" \
+  || fail "回读等待门未开（本相恒注 itwait 键——内核 ITW gate on 行缺席：fw_cfg 键没递到或内核门读错）"
+grep -aqF 'eco: app APPQUIET it --' "$LOG" \
+  || fail "开机批回读没走到放行支（eco: app APPQUIET it -- 缺席——门没等到子退，或内核对已退目标不再返 -EBADSTATE）"
+grep -aqF 'ITW ok n=' "$LOG" \
+  || fail "回读等待门批尾对账 ok 行缺席（查 ITW miss 与其前的异常现场）"
 # A2-3：guest EVS ok 已在标记面到齐——收本相 client 对拍结果（30s 帽只盖
 # 透传余量；compare 与 guest 打标几乎同时）。
 evs_client_wait "rootfs 相"
 # A3-3：guest SKT ok 已到齐——收本相 fd 皮 client 对拍结果（30s 帽同上）。
 skt_client_wait "rootfs 相"
 
+# —— 分相门控第三档：SMOKE_PHASES=itwait 时 rootfs 相（含回读等待门取证）绿即收——
+# 单跑这一档要看的是 S27 消费者侧守卫（裸相 + rootfs 相两靴）；未设或其他值 =
+# 继续全相。收前把本相日志过一遍见行即红助手（全相里这一步由下一相起时的
+# rotate_log 做）。
+if [ "${SMOKE_PHASES:-all}" = "itwait" ]; then
+  kill "$QEMU_PID" 2>/dev/null
+  wait "$QEMU_PID" 2>/dev/null
+  reclaim_overflow_check "$PHASE"
+  feeddead_fail_check "$PHASE"
+  kernel_panic_check "$PHASE"
+  dpg_degrade_check "$PHASE"
+  echo "smoke: SMOKE_PHASES=itwait 止于 rootfs 相（回读等待门取证：ITW ok 在场）"
+  cleanup 2>/dev/null || true
+  exit 0
+fi
+
 # —— 阶段 4：P5 RX 交互相（rootfs+FIFO 合相：内核 RX 中断 + console 行编辑
 # + bsh stdin 转发 + bsh 应答）——
-# stdin 换 FIFO：holder（sleep 占写端）防 EOF 断流；boot 32 + rootfs 56 = 88
-#（sim-S2 A2 双载体：EL1 ktest +FRZCYC / EL0 thrchild+svcmgr +FRZ）
+# stdin 换 FIFO：holder（sleep 占写端）防 EOF 断流；boot 32 + rootfs 56 + 自验臂 1
+# = 89（数组长度以 ${#ALL_MARKERS[@]} 为准；sim-S2 A2 双载体：EL1 ktest +FRZCYC
+# / EL0 thrchild+svcmgr +FRZ）
 # 标记到齐（PIPE ok 在列 = bsh selftest 全过、已进交互读循环——注入的行才
 # 有人收；VIRTIO/VBLK/BLKD/FAT/FATW/NET ok 在列 = MMIO 探测、块设备 IO、块
 # 设备服务消费链、FAT 只读底座+落盘写与网络往返全过（DNS ok addr= = 网络
@@ -1088,13 +1336,13 @@ skt_client_wait "rootfs 相"
 # 检盲区），只有切换序列还动才真活着。
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
-rotate_log
+rotate_log "RX 相"
 RX_FIFO=$(mktemp "${TMPDIR:-/tmp}/berryos-rx.XXXXXX")
 rm -f "$RX_FIFO"
 mkfifo "$RX_FIFO" || fail "mkfifo 失败"
 # holder 帽 1800s：C-0 刀 4 起 FIFO 面横跨三跑（RX + FAT 子目录 + 持久化，
-# 每跑 DEADLINE_ROOTFS=420s 帽 + 注入段 0.5s/字节——900s 只盖两跑结构性
-# 见底；30min 盖三跑 worst 仍有 ~2x 余量）。
+# 每跑 DEADLINE_ROOTFS=600s 帽 + 注入段 0.5s/字节——三跑标记帽合计 1800s 与
+# 本帽同值；余量来自常态到齐远早于帽，三跑同时贴帽的形态未另设门）。
 ( sleep 1800 ) > "$RX_FIFO" &
 RX_HOLDER=$!
 # 盘重造 + LBA0 印章重落（rootfs 相的 FATW 落盘写（RW.TXT）会脏卷面——
@@ -1130,14 +1378,17 @@ SIM_SOCK="$QMP_DIR/sim1"   # sim-S1 serial1（与 QMP 同临时目录统一 clea
   < "$RX_FIFO" > "$LOG" 2>&1 &
 QEMU_PID=$!
 
-# 注入口先备好读端存在的证据：88 标记全到 = QEMU 正常跑且 bsh 就位（exec 3>
+# 注入口先备好读端存在的证据：89 标记全到 = QEMU 正常跑且 bsh 就位（exec 3>
 # 对 FIFO 阻塞直至有读者——QEMU 死则上面 marker 轮询先 loud 失败，不卡在这）。
-ALL_MARKERS=("${MARKERS[@]}" "${ROOTFS_MARKERS[@]}")
+ALL_MARKERS=("${MARKERS[@]}" "${ROOTFS_MARKERS[@]}" "${ARM_MARKERS[@]}")
 t3=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null \
     || fail "QEMU 提前退出（RX 相）；日志尾部：$(tail -5 "$LOG" | tr '\n' ' ')"
   missing=""
+  reclaim_overflow_check "$PHASE"
+  kernel_panic_check "$PHASE"
+  dpg_degrade_check "$PHASE"
   for m in "${ALL_MARKERS[@]}"; do
     assert_marker "$m" || missing="${missing:+$missing }$m"
   done
@@ -1145,6 +1396,10 @@ while :; do
   if [ -z "$missing" ] && grep -q 'ROOTFS vmo=none' "$LOG"; then
     fail "ROOTFS vmo=none（rootfs 在但 VMO 交付缺席——入机侧 seam 断）"
   fi
+  # 自验臂失败行见行即红（ALL_MARKERS 含成功行——只等成功行要等满标记帽）。
+  feeddead_fail_check "$PHASE"
+  kernel_panic_check "$PHASE"
+  dpg_degrade_check "$PHASE"
   [ -z "$missing" ] && break
   # 比较用 DEADLINE_ROOTFS（同上 rootfs 相注——RX 相含 FATW 落盘写）。
   [ $(( $(date +%s) - t3 )) -gt "$DEADLINE_ROOTFS" ] && fail "RX 相 ${DEADLINE_ROOTFS}s 标记未到齐，缺：$missing"
@@ -1235,6 +1490,8 @@ fi
 t4=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 SIMBAT 阶段退出"
+  kernel_panic_check "SIMBAT 阶段 guest panic"
+  dpg_degrade_check "SIMBAT 阶段 guest panic"
   n_sim=$(grep -aoF 'SIMBAT ok seq=' "$LOG" | wc -l | tr -d ' ')
   grep -aqF 'SIMBAT ok seq=1' "$LOG" && grep -aqF 'SIMBAT ok seq=2' "$LOG" \
     && [ "$n_sim" -eq 2 ] && break
@@ -1283,6 +1540,8 @@ t4=$(date +%s)
 until grep -aqF 'PWRKEY unowned n=' "$LOG"; do
   kill -0 "$QEMU_PID" 2>/dev/null \
     || fail "QEMU 在 PWRKEY 阶段退出（无主 IRQ 击杀 = A4② 反例红）"
+  kernel_panic_check "PWRKEY 阶段 guest panic"   # 环内快败：致命行落地即红，不等 60 秒帽
+  dpg_degrade_check "PWRKEY 阶段 guest panic"
   [ $(( $(date +%s) - t4 )) -gt 60 ] && fail \
     "PWRKEY 60s 未达（注入 ${pm_inj} 次无标记——查 SIM gate on 与 SPI39 使能）"
   pm_inj=$((pm_inj + 1))
@@ -1307,6 +1566,8 @@ printf '\n' >&3
 t4=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 RX ok 阶段退出（注入链断？）"
+  kernel_panic_check "RX ok 阶段 guest panic"
+  dpg_degrade_check "RX ok 阶段 guest panic"
   grep -qF "RX ok" "$LOG" && break
   [ $(( $(date +%s) - t4 )) -gt 60 ] \
     && fail "RX ok 60s 未出现（注入丢失/overrun/中断号错——查 irq? 行与 echo 字节）"
@@ -1327,6 +1588,8 @@ printf '\n' >&3
 t4=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 hellq 应答阶段退出"
+  kernel_panic_check "hellq 应答阶段 guest panic"
+  dpg_degrade_check "hellq 应答阶段 guest panic"
   grep -qF 'bsh: hellq: not found' "$LOG" && break
   [ $(( $(date +%s) - t4 )) -gt 60 ] \
     && fail "bsh: hellq: not found 60s 未出现（转发链断？查 echo 字节与 fdrop 计数）"
@@ -1343,6 +1606,8 @@ printf '\n' >&3
 t4=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 hellq! 应答阶段退出"
+  kernel_panic_check "hellq! 应答阶段 guest panic"
+  dpg_degrade_check "hellq! 应答阶段 guest panic"
   grep -qF 'bsh: hellq!: not found' "$LOG" && break
   [ $(( $(date +%s) - t4 )) -gt 60 ] \
     && fail "bsh: hellq!: not found 60s 未出现（ESC[A 历史召回链断？）"
@@ -1362,6 +1627,8 @@ inject_line 'cat OUT.TXT'
 t4=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 FAT 落盘链阶段退出"
+  kernel_panic_check "FAT 落盘链阶段 guest panic"
+  dpg_degrade_check "FAT 落盘链阶段 guest panic"
   grep -aq 'f42t' "$LOG" && break
   [ $(( $(date +%s) - t4 )) -gt 60 ] \
     && fail "f42t 60s 未出现（FAT 写链断？查 bsh: 行与 fsmgr: fat 诊断）"
@@ -1382,6 +1649,8 @@ inject_line 'cat d1/Z.TXT'
 t4=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 RAM 目录链阶段退出"
+  kernel_panic_check "RAM 目录链阶段 guest panic"
+  dpg_degrade_check "RAM 目录链阶段 guest panic"
   grep -aqF 'd127x' "$LOG" && break
   [ $(( $(date +%s) - t4 )) -gt 60 ] \
     && fail "d127x 60s 未出现（多段重定向/读链断？查 bsh: 行）"
@@ -1391,6 +1660,8 @@ inject_line 'cat d1'
 t4=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在目录类型面阶段退出"
+  kernel_panic_check "目录类型面阶段 guest panic"
+  dpg_degrade_check "目录类型面阶段 guest panic"
   grep -aqF 'bsh: cat: d1: bad path' "$LOG" && break
   [ $(( $(date +%s) - t4 )) -gt 60 ] \
     && fail "bsh: cat: d1: bad path 60s 未出现（目录 GET 的 ST_BAD 面断？）"
@@ -1401,6 +1672,8 @@ inject_line 'cat d1/Z.TXT'
 t4=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 UNLINK 验证阶段退出"
+  kernel_panic_check "UNLINK 验证阶段 guest panic"
+  dpg_degrade_check "UNLINK 验证阶段 guest panic"
   grep -aqF 'bsh: cat: d1/Z.TXT: not found' "$LOG" && break
   [ $(( $(date +%s) - t4 )) -gt 60 ] \
     && fail "bsh: cat: d1/Z.TXT: not found 60s 未出现（UNLINK 断？查 bsh: 行）"
@@ -1418,6 +1691,8 @@ inject_line 'pwd'
 t4=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 cd/pwd 阶段退出"
+  kernel_panic_check "cd/pwd 阶段 guest panic"
+  dpg_degrade_check "cd/pwd 阶段 guest panic"
   grep -aqF '/d1' "$LOG" && break
   [ $(( $(date +%s) - t4 )) -gt 60 ] \
     && fail "/d1 60s 未出现（cd/pwd 链断？查 bsh: 行）"
@@ -1441,6 +1716,8 @@ printf '\x03' >&3; sleep 0.5
 t4=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 Ctrl-C 杀链阶段退出"
+  kernel_panic_check "Ctrl-C 杀链阶段 guest panic"
+  dpg_degrade_check "Ctrl-C 杀链阶段 guest panic"
   grep -aqF 'i130t' "$LOG" && break
   [ $(( $(date +%s) - t4 )) -gt 60 ] \
     && fail "i130t 60s 未出现（Ctrl-C 交互杀链断？查 TERM/^C 行与 bsh: 诊断）"
@@ -1461,6 +1738,8 @@ inject_line 'inputpoll'
 t4=$(date +%s)
 while ! grep -qF 'INPUTP ok n=3' "$LOG"; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 INPUTP 阶段退出"
+  kernel_panic_check "INPUTP 阶段 guest panic"
+  dpg_degrade_check "INPUTP 阶段 guest panic"
   [ $(( $(date +%s) - t4 )) -gt 90 ] \
     && fail "INPUTP ok n=3 90s 未出现（查 gui-inputd: up 行（ABS 域）与 inputpoll 逐事件诊断）"
   sleep 1
@@ -1474,6 +1753,8 @@ while :; do
   n=$(grep -c 'switches=' "$LOG" || true)
   [ "${n:-0}" -ge 3 ] && break
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 RX 金丝雀阶段退出"
+  kernel_panic_check "RX 金丝雀阶段 guest panic"
+  dpg_degrade_check "RX 金丝雀阶段 guest panic"
   if [ $(( $(date +%s) - t5 )) -gt "$DEADLINE_CANARY" ]; then
     echo "smoke: RX 相金丝雀 ${DEADLINE_CANARY}s 内不足 3 条（现有 ${n:-0}）——诊断降级，标记链继续执法" >&2
     break
@@ -1494,7 +1775,7 @@ fi
 # DATA/NOTE.TXT = `berryos fat subdir note\n`——与 berry-fatfs host 共识
 # 基准同源字节）；**独立盘 disk_dirs.img**：disk.img（RX 相已写、阶段 6
 # 持久化相将复用）零扰动——默认盘字节零漂移硬线不破（子目录只在 fixture
-# 模式，正是刀 3 的设计面）。88 标记载明全链在目录盘上照跑（DIR/CD ok 自验
+# 模式，正是刀 3 的设计面）。89 标记载明全链在目录盘上照跑（DIR/CD ok 自验
 # + FATW/RW.TXT 覆写幂等 + FAT 基准读）后注入三段，断言三重防回声：
 # ① `ls DATA` → grep 'NOTE.TXT'——断言先于一切含 NOTE.TXT 的注入行回显
 #   （顺序防线：本注入行自身只含 'ls DATA'，NOTE.TXT 只能来自 READDIR
@@ -1505,10 +1786,12 @@ fi
 #   类型冲突面，`bsh: ` 前缀回显不可达。
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
+kernel_panic_check "RX 相 guest panic"
+dpg_degrade_check "RX 相 guest panic"
 # QEMU 由 SIGTERM 终止后仍存活数秒并继续刷盘——盘取证/复用前等真退
 #（P6 A-6 实测纪律；此处 disk.img 阶段 6 要复用）。
 sleep 3
-rotate_log
+rotate_log "FAT 子目录相"
 FX_BIN=$(mktemp "${TMPDIR:-/tmp}/berryos-fx.XXXXXX")
 "$MKFAT" disk_dirs.img --fixture "$FX_BIN" || fail "mkfat 造目录盘失败"
 rm -f "$FX_BIN"
@@ -1531,6 +1814,10 @@ while :; do
   kill -0 "$QEMU_PID" 2>/dev/null \
     || fail "QEMU 提前退出（FAT 子目录相）；日志尾部：$(tail -5 "$LOG" | tr '\n' ' ')"
   missing=""
+  reclaim_overflow_check "$PHASE"
+  feeddead_fail_check "$PHASE"
+  kernel_panic_check "$PHASE"
+  dpg_degrade_check "$PHASE"
   for m in "${ALL_MARKERS[@]}"; do
     assert_marker "$m" || missing="${missing:+$missing }$m"
   done
@@ -1543,13 +1830,15 @@ while :; do
     && fail "FAT 子目录相 ${DEADLINE_ROOTFS}s 标记未到齐，缺：$missing"
   sleep 1
 done
-echo "smoke: FAT 子目录相 ${#ALL_MARKERS[@]}/${#ALL_MARKERS[@]} 到齐，注入三段（ls/cat/cat）"
+echo "smoke: FAT 子目录相 ${#ALL_MARKERS[@]}/${#ALL_MARKERS[@]} 到齐，注入三段（ls/cat/cat）与子目录写入三行"
 evs_client_wait "FAT 子目录相"
 skt_client_wait "FAT 子目录相"
 inject_line 'ls DATA'
 t6=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 ls DATA 阶段退出"
+  kernel_panic_check "ls DATA 阶段 guest panic"
+  dpg_degrade_check "ls DATA 阶段 guest panic"
   grep -aqF 'NOTE.TXT' "$LOG" && break
   [ $(( $(date +%s) - t6 )) -gt 60 ] \
     && fail "NOTE.TXT 60s 未出现（READDIR FAT 回落链断？查 bsh: ls: 行）"
@@ -1559,6 +1848,8 @@ inject_line 'cat DATA/NOTE.TXT'
 t6=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 cat DATA/NOTE.TXT 阶段退出"
+  kernel_panic_check "cat DATA/NOTE.TXT 阶段 guest panic"
+  dpg_degrade_check "cat DATA/NOTE.TXT 阶段 guest panic"
   grep -aqF 'subdir note' "$LOG" && break
   [ $(( $(date +%s) - t6 )) -gt 60 ] \
     && fail "subdir note 60s 未出现（多段 GET 链断？查 bsh: cat: 行）"
@@ -1568,18 +1859,59 @@ inject_line 'cat DATA'
 t6=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 cat DATA 阶段退出"
+  kernel_panic_check "cat DATA 阶段 guest panic"
+  dpg_degrade_check "cat DATA 阶段 guest panic"
   grep -aqF 'bsh: cat: DATA: bad path' "$LOG" && break
   [ $(( $(date +%s) - t6 )) -gt 60 ] \
     && fail "bsh: cat: DATA: bad path 60s 未出现（目录 GET 的 ST_BAD 面断？）"
   sleep 1
 done
-echo "smoke: FAT 子目录到齐（READDIR + 多段 GET + 目录类型面）"
+# FAT 子目录写入（2026-12-03 刀）：子目录里建文件并读回、建目录、进目录、在里面
+# 按相对路径写读——三行，内容与目录名都经 `$?` 展开造出来（注入行不含它们，消
+# 回声；一行里的几个 `$?` 在解析时同值）。上面 `cat DATA` 回 bad path 码 1 → 第一
+# 行的 `$?` = 1；之后行行成功 → `$?` = 0。盘是 fixture 盘（本相之后不复用），这里
+# 只验「当靴写读闭环」；跨靴存活由下一相的 OUT.TXT 正证（根文件），子目录的跨靴
+# 存活在刀的验收靴台上量过（见笔记）。
+inject_line 'echo sdw$?-ok > DATA/W.TXT; cat DATA/W.TXT'
+t6=$(date +%s)
+while :; do
+  kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在写读 DATA/W.TXT 阶段退出"
+  kernel_panic_check "写读 DATA/W.TXT 阶段 guest panic"
+  dpg_degrade_check "写读 DATA/W.TXT 阶段 guest panic"
+  grep -aqF 'sdw1-ok' "$LOG" && break
+  [ $(( $(date +%s) - t6 )) -gt 60 ] \
+    && fail "sdw1-ok 60s 未出现（子目录写读闭环断？查 bsh: 行）"
+  sleep 1
+done
+inject_line 'mkdir DATA/S$?B; cd DATA/S$?B; pwd'
+t6=$(date +%s)
+while :; do
+  kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 mkdir/cd DATA/S0B 阶段退出"
+  kernel_panic_check "mkdir/cd DATA/S0B 阶段 guest panic"
+  dpg_degrade_check "mkdir/cd DATA/S0B 阶段 guest panic"
+  grep -aqF '/DATA/S0B' "$LOG" && break
+  [ $(( $(date +%s) - t6 )) -gt 60 ] \
+    && fail "/DATA/S0B 60s 未出现（FAT 建目录或 cd 断？查 bsh: 行）"
+  sleep 1
+done
+inject_line 'echo deep-$? > D.TXT; cat D.TXT'
+t6=$(date +%s)
+while :; do
+  kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在子目录内写读 D.TXT 阶段退出"
+  kernel_panic_check "子目录内写读 D.TXT 阶段 guest panic"
+  dpg_degrade_check "子目录内写读 D.TXT 阶段 guest panic"
+  grep -aqF 'deep-0' "$LOG" && break
+  [ $(( $(date +%s) - t6 )) -gt 60 ] \
+    && fail "deep-0 60s 未出现（子目录内相对路径写读断？查 bsh: 行）"
+  sleep 1
+done
+echo "smoke: FAT 子目录到齐（READDIR + 多段 GET + 目录类型面 + 子目录写入三行）"
 
 # —— 阶段 6：P6 A-6 FAT 持久化相（第五跑：写过的盘再起）——
 # **不重造盘**（复用 RX 相已写的 disk.img——mkfat 重产 = 持久化零验收；
 # disk_dirs.img 本相不复用——两盘链零混）；
 # 不关 fd3（本相注入完 cat 行后 FIFO 再无消费者——阶段 7 掉电相三 boot
-# 均 stdin=/dev/null，exec 3>&- 移到阶段 7 尾）。88 标记载明
+# 均 stdin=/dev/null，exec 3>&- 移到阶段 7 尾）。89 标记载明
 # 全链在「脏盘」上照跑：bsh FATW 自验走**覆写路径**（RW.TXT 旧链 collect →
 # 新链分配 → 旧链释放——每次 boot 幂等重过），HELLO/PATTERN 基准照读；
 # DF 自验的差分面同走覆写路径（RW.TXT 3000→2048→3000 双向，绝对 free 跨
@@ -1593,7 +1925,7 @@ echo "smoke: FAT 子目录到齐（READDIR + 多段 GET + 目录类型面）"
 # 后者正证仍是 OUT.TXT f42t（自验链不写它，本相读回的必是 RX 相字节）。
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
-rotate_log
+rotate_log "FAT 持久化相"
 evs_client_start
 skt_client_start
 echo "smoke: QEMU 启动（FAT 持久化相：复用已写盘 + FIFO stdin + virtio-net）"
@@ -1612,6 +1944,10 @@ while :; do
   kill -0 "$QEMU_PID" 2>/dev/null \
     || fail "QEMU 提前退出（FAT 持久化相）；日志尾部：$(tail -5 "$LOG" | tr '\n' ' ')"
   missing=""
+  reclaim_overflow_check "$PHASE"
+  feeddead_fail_check "$PHASE"
+  kernel_panic_check "$PHASE"
+  dpg_degrade_check "$PHASE"
   for m in "${ALL_MARKERS[@]}"; do
     assert_marker "$m" || missing="${missing:+$missing }$m"
   done
@@ -1631,6 +1967,8 @@ inject_line 'cat OUT.TXT'
 t6=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在持久化 cat 阶段退出"
+  kernel_panic_check "持久化 cat 阶段 guest panic"
+  dpg_degrade_check "持久化 cat 阶段 guest panic"
   grep -aq 'f42t' "$LOG" && break
   [ $(( $(date +%s) - t6 )) -gt 60 ] \
     && fail "持久化 f42t 60s 未出现（盘写没落/没跨 boot 存活？查 cache.writeback 与 FATW ok）"
@@ -1640,6 +1978,8 @@ inject_line 'cat T3.TXT'
 t6=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 T3.TXT cat 阶段退出"
+  kernel_panic_check "T3.TXT cat 阶段 guest panic"
+  dpg_degrade_check "T3.TXT cat 阶段 guest panic"
   grep -aqF 'x1y' "$LOG" && break
   [ $(( $(date +%s) - t6 )) -gt 60 ] \
     && fail "x1y 60s 未出现（M3DEMO T3.TXT 落盘链断？查 M3DEMO ok 与 bsh: 行）"
@@ -1688,7 +2028,7 @@ echo "smoke: FAT 持久化到齐（跨 boot 读回 f42t + M3DEMO T3.TXT 交互 c
 # 假绿，单面都测不出）。
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
-rotate_log
+rotate_log "B4 掉电 Boot A"
 "$MKFAT" disk.pwr.img || fail "mkfat 造掉电盘失败"
 printf 'BERRYOSVBLK!' | dd of=disk.pwr.img conv=notrunc status=none
 echo "smoke: QEMU 启动（B4 掉电 Boot A：新文件窗采样，无 netdev）"
@@ -1703,6 +2043,10 @@ t7a=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null \
     || fail "QEMU 提前退出（掉电 Boot A）；日志尾部：$(tail -5 "$LOG" | tr '\n' ' ')"
+  reclaim_overflow_check "$PHASE"
+  feeddead_fail_check "$PHASE"
+  kernel_panic_check "$PHASE"
+  dpg_degrade_check "$PHASE"
   grep -qF 'FAT ok n=5000' "$LOG" && break
   [ $(( $(date +%s) - t7a )) -gt "$DEADLINE_BOOTA" ] \
     && fail "掉电 Boot A ${DEADLINE_BOOTA}s FAT ok 未到（bsh fat 链断？查 BSH/TAB/INT ok）"
@@ -1715,6 +2059,9 @@ sleep 18
 kill -9 "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
 # SIGKILL 即时死（无 SIGTERM 的数秒刷盘拖尾）——盘面 = 撕裂前缀原样。
+# 18s 采样窗内的 panic 不改盘面——日志已定型，分类前先断零次。
+kernel_panic_check "掉电 Boot A guest panic"
+dpg_degrade_check "掉电 Boot A guest panic"
 PWR_A=$(python3 tools/pwrcls.py --classify disk.pwr.img) \
   || fail "掉电 Boot A 分类失败（pwrcls 退出非 0——盘面畸形或几何不符）"
 echo "smoke: 掉电采样 A（fatw 新文件窗）: $PWR_A"
@@ -1733,7 +2080,7 @@ else
 fi
 
 # Boot B：覆写 resize 窗采样 + 确定性毒环注入。
-rotate_log
+rotate_log "B4 掉电 Boot B"
 echo "smoke: QEMU 启动（B4 掉电 Boot B：DF resize 窗采样 + 注入）"
 "$QEMU" -machine virt -cpu cortex-a72 -m 128M -nographic -kernel "$KERNEL" \
   $FWCFG \
@@ -1746,6 +2093,10 @@ t7b=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null \
     || fail "QEMU 提前退出（掉电 Boot B）；日志尾部：$(tail -5 "$LOG" | tr '\n' ' ')"
+  reclaim_overflow_check "$PHASE"
+  feeddead_fail_check "$PHASE"
+  kernel_panic_check "$PHASE"
+  dpg_degrade_check "$PHASE"
   grep -qF 'FATW ok n=3000' "$LOG" && break
   [ $(( $(date +%s) - t7b )) -gt "$DEADLINE_BOOTB" ] \
     && fail "掉电 Boot B ${DEADLINE_BOOTB}s FATW ok 未到（fatw 链断？Boot A 留盘 ${PWR_A}）"
@@ -1758,6 +2109,9 @@ grep -q 'ROOTFS vmo=none' "$LOG" \
 sleep 15
 kill -9 "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
+# 15s 采样窗内的 panic 不改盘面——日志已定型，分类前先断零次。
+kernel_panic_check "掉电 Boot B guest panic"
+dpg_degrade_check "掉电 Boot B guest panic"
 PWR_B=$(python3 tools/pwrcls.py --classify disk.pwr.img) \
   || fail "掉电 Boot B 分类失败（pwrcls 退出非 0）"
 echo "smoke: 掉电采样 B（DF resize 窗）: $PWR_B"
@@ -1776,7 +2130,7 @@ esac
 echo "smoke: 毒环注入就位（${PWR_P}）"
 
 # Boot C：毒环盘恢复终验——guest 标记（fsmgr/bsh fat 族 + DF/DIR/CD）+ 盘面双面。
-rotate_log
+rotate_log "B4 掉电 Boot C"
 # sim-S2 A8：Boot C 加 serial1 + simdev 同线配对，毒环后注入电源类别非法帧；
 # A/B 两 boot 保持无门零扰动。sock 独立文件，避免复用 RX 相残留 server 路径。
 SIM_C_SOCK="$QMP_DIR/simc"
@@ -1800,6 +2154,10 @@ while :; do
   kill -0 "$QEMU_PID" 2>/dev/null \
     || fail "QEMU 提前退出（掉电 Boot C 恢复相）；日志尾部：$(tail -5 "$LOG" | tr '\n' ' ')"
   missing=""
+  reclaim_overflow_check "$PHASE"
+  feeddead_fail_check "$PHASE"
+  kernel_panic_check "$PHASE"
+  dpg_degrade_check "$PHASE"
   for m in "${PWR_MARKERS[@]}"; do
     grep -qF "$m" "$LOG" || missing="${missing:+$missing }$m"
   done
@@ -1831,6 +2189,8 @@ echo "smoke: A8 电源类别毒环到齐（非法样本静默 + 恢复帧照打 
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
 sleep 3
+kernel_panic_check "掉电 Boot C guest panic"
+dpg_degrade_check "掉电 Boot C guest panic"
 PWR_C=$(python3 tools/pwrcls.py --classify disk.pwr.img) \
   || fail "掉电终验分类失败（pwrcls 退出非 0）"
 case "$PWR_C" in
@@ -1839,5 +2199,37 @@ case "$PWR_C" in
 esac
 echo "smoke: B4 掉电相到齐（采样 A/B + 毒环注入 + 恢复终验 ${PWR_C}）"
 
+# —— 阶段 9：reaplb 取证相（第九跑——相体见上方 reaplb_phase；exec 3>&- 之后再起，
+# 不碰 RX 相的 FIFO 与端口族）——
+reaplb_phase
+
 exec 3>&-
-echo "smoke: PASS（金丝雀 ${n:-0} 条诊断 + rootfs 相全链 + RX 交互相（A4② PM 微相 PWRKEY 无主对照 + SIMBAT 双正例 + ACK 四流 + RX ok + bsh 退格/历史召回/落盘/RAM 目录链/cd-pwd 五应答）+ FAT 子目录相（fixture 盘 ls/cat DATA 活覆盖）+ FAT 持久化相（跨 boot 读回 f42t + M3DEMO T3.TXT 交互 cat 面）+ B4 掉电相（采样 A/B ∈ 合法集 + 毒环注入 + A8 电源类别毒环 + Boot C 恢复终验盘面 clean））"
+# 收尾全量扫：九靴日志逐份过三枚见行即红助手——各靴轮询体、rotate_log 换档核
+# 与这里的三层互为兜底（后加的靴漏接轮询核或漏调 rotate_log 时仍在这里红）；
+# 报错按 LOG_PHASES 点名相。被核日志多半不是当前靴的 ${LOG}（收尾时它是 B4
+# 掉电 Boot C 那份，本刀起是 reaplb 取证相那份）——缺省 fail 的尾摘录会取错
+# 文件，故配 fail_scan：按
+# SCAN_LOG 摘被核那份的尾部。
+fail_scan() {
+  echo "smoke: FAIL: $1" >&2
+  echo "---- 串口日志尾部（${SCAN_LOG}）----" >&2
+  tail -40 "${SCAN_LOG}" >&2
+  exit 1
+}
+SCAN_LOG=
+for i in "${!LOGS[@]}"; do
+  SCAN_LOG="${LOGS[$i]}"
+  reclaim_overflow_check "收尾全量扫（${LOG_PHASES[$i]}）" "${SCAN_LOG}" fail_scan
+  feeddead_fail_check "收尾全量扫（${LOG_PHASES[$i]}）" "${SCAN_LOG}" fail_scan
+  kernel_panic_check "收尾全量扫（${LOG_PHASES[$i]}）" "${SCAN_LOG}" fail_scan
+  dpg_degrade_check "收尾全量扫（${LOG_PHASES[$i]}）" "${SCAN_LOG}" fail_scan
+  ai_takeover_check "收尾全量扫（${LOG_PHASES[$i]}）" "${SCAN_LOG}" fail_scan
+done
+# —— 可选相：init 注入（SMOKE_INITFAIL 在场才跑）。沿 B4 掉电相的故障注入
+# 先例：非关键服务的 ELF 原位弄坏 → svcmgr 打一行可见降级点名、shell 仍达。
+# tools/smoke-initfail.sh 自带断言与现场打印，不带宿主端口；缺省不跑，
+# CI 与本地 just smoke 逐字零变化。也可单跑它验证本相，不必走完前七相。
+if [ -n "${SMOKE_INITFAIL:-}" ]; then
+  "$SCRIPT_DIR/smoke-initfail.sh" || fail "init 注入相红（现场见上）"
+fi
+echo "smoke: PASS（金丝雀 ${n:-0} 条诊断 + rootfs 相全链 + RX 交互相（A4② PM 微相 PWRKEY 无主对照 + SIMBAT 双正例 + ACK 四流 + RX ok + bsh 退格/历史召回/落盘/RAM 目录链/cd-pwd 五应答）+ FAT 子目录相（fixture 盘 ls/cat DATA 活覆盖）+ FAT 持久化相（跨 boot 读回 f42t + M3DEMO T3.TXT 交互 cat 面）+ B4 掉电相（采样 A/B ∈ 合法集 + 毒环注入 + A8 电源类别毒环 + Boot C 恢复终验盘面 clean）+ reaplb 取证相（回收排水刀：常驻忙任务下 REAPQ 排水推进——REAPLB ok 恰一次））"

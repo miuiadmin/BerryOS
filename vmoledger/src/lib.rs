@@ -32,6 +32,16 @@
 #![cfg_attr(not(test), no_std)]
 #![allow(clippy::result_unit_err)]
 
+pub mod radix;
+pub mod sparse;
+
+pub use radix::{Entry, FANOUT, FANOUT_BITS, MAX_HEIGHT, Radix, TreeStats};
+pub use sparse::{
+    CowError, EvictError, FrameRefs, LockError, PageRefs, PageSlot, PageView,
+    REFS_MAX, RefError, Release, RadixPageLedger, WritePlan, cow_break, cow_snapshot, map_may_write,
+    write_plan,
+};
+
 #[cfg(not(test))]
 extern crate alloc;
 
@@ -128,9 +138,11 @@ pub struct PageRange {
 }
 
 impl PageRange {
-    /// 由字节区间构造（**不校验**——校验在 PageLedger 入口统一做，见
-    /// `pages_in`）。
+    /// 由字节区间构造（**不校验界**——界检在 PageLedger 入口统一做；区间须
+    /// 页对齐且非空：空区间没有页集，含端点表示法也容不下「第 0 页之前的空」，
+    /// `(0, 0)` 会落到 `0 − 1` 下溢——入口判据先拒，见 [`PageLedger::commit_pages`]）。
     pub fn new(offset: usize, len: usize) -> Self {
+        debug_assert!(len > 0, "PageRange::new：空区间没有页集——入口判据须先拒");
         Self {
             first: offset / PAGE_SIZE,
             last: (offset + len) / PAGE_SIZE - 1,
@@ -274,15 +286,18 @@ impl PageLedger {
         if npages > block_pages {
             return Err(VmoError::OutOfRange);
         }
+        // 整块都要落在打包域内（与稀疏账同律；2026-12-08 Wave 3 巡检修）：块尾越出
+        // `2^PA_BITS` 的页号进不了 22 位域——此前 release 构建里整本的页号被截成
+        // 低位，读回的全是「未提交」哨兵或别人的页。
+        if (pa_base >> PAGE_SHIFT).checked_add(npages).is_none_or(|top| top > 1 << PFN_BITS) {
+            return Err(VmoError::OutOfRange);
+        }
         let mut slots = Vec::new();
         slots.try_reserve_exact(npages).map_err(|_| VmoError::NoMem)?;
         for i in 0..npages {
             let pfn = (pa_base as u64 + i as u64 * PAGE_SIZE as u64) / PAGE_SIZE as u64;
             slots.push(slot_pack(pfn, 0));
         }
-        let mut mapcnt = Vec::new();
-        mapcnt.try_reserve_exact(npages).map_err(|_| VmoError::NoMem)?;
-        mapcnt.resize(npages, 0);
         Ok(Self {
             size: npages * PAGE_SIZE,
             mmio_pa: None,
@@ -331,6 +346,21 @@ impl PageLedger {
     /// 容量（字节，已页对齐）。
     pub fn size(&self) -> usize {
         self.size
+    }
+
+    /// 已提交页数（观测/资源账面）。MMIO 窗口恒全量已提交（无 commit 语义
+    /// ——`new_mmio` 即全登记）；匿名/连续账按 `slot_pfn != 0` 计。
+    pub fn committed_count(&self) -> usize {
+        if self.mmio_pa.is_some() {
+            self.mmio_mapcnt.len()
+        } else {
+            self.slots.iter().filter(|&&s| slot_pfn(s) != 0).count()
+        }
+    }
+
+    /// 已提交字节（已提交页数 × [`PAGE_SIZE`]）。
+    pub fn committed_bytes(&self) -> usize {
+        self.committed_count() * PAGE_SIZE
     }
 
     /// 页数。
@@ -382,9 +412,10 @@ impl PageLedger {
 
     // ---- 提交/归还资格（先查后动——不留半截副作用）----
 
-    /// commit 区间资格判：MMIO 拒（NotSupported）；对齐/界内校验；返回
-    /// 需出页的页号集合（已提交页跳过——幂等）。**不执行任何状态迁移**
-    /// ——物理出页由 kernel 臂做，落账走 [`mark_committed`]。
+    /// commit 区间资格判：MMIO 拒（NotSupported）；对齐/界内校验；零长度拒
+    /// （OutOfRange——与稀疏账同律）；返回需出页的页号集合（已提交页跳过
+    /// ——幂等）。**不执行任何状态迁移**——物理出页由 kernel 臂做，落账走
+    /// [`mark_committed`]。
     pub fn commit_pages(&self, offset: usize, len: usize) -> Result<PageRange, VmoError> {
         if self.mmio_pa.is_some() {
             return Err(VmoError::NotSupported);
@@ -393,34 +424,52 @@ impl PageLedger {
             return Err(VmoError::Unaligned);
         }
         check_bounds(self.size, offset, len)?;
+        // 零长度拒（2026-12-07 Wave 3 巡检修）：此前不拒，`PageRange::new(0, 0)` 下溢——
+        // debug 构建溢出 panic，release 构建回绕成 0..=usize::MAX，内核臂一路出帧落账
+        // 到越界下标才 panic（`sys_vmo_commit(vmo, 0, 0)` 一发即中）。
+        if len == 0 {
+            return Err(VmoError::OutOfRange);
+        }
         Ok(PageRange::new(offset, len))
     }
 
     /// 落账一页提交（kernel 臂出页成功后回调；`Some(pa)`）或预登记
-    /// （`None`——预留位语义，测试面用）。**幂等覆写防线**：已提交页
-    /// 覆写 = 丢帧泄漏——debug_assert 拦（生产由 commit_pages 资格判
-    /// 保证不触）。W3-Q109：`None` 落账 = 槽清零（PFN 域归零即未提交）。
-    pub fn mark_committed(&mut self, page_idx: usize, pa: Option<usize>) {
+    /// （`None`——预留位语义，测试面用）。返回是否落了账。
+    /// **幂等覆写防线**：已提交页覆写 = 丢帧泄漏——debug_assert 拦（生产由
+    /// commit_pages 资格判保证不触）。W3-Q109：`None` 落账 = 槽清零
+    /// （PFN 域归零即未提交）。
+    ///
+    /// **越域拒（2026-12-08 Wave 3 巡检修，与稀疏账同律）**：PA 0 或页号超出
+    /// 打包域（PA ≥ `2^PA_BITS`）落不了账，返回 `false`、槽一字不动。此前只有
+    /// [`slot_pack`] 里的 debug_assert 拦：debug 构建直接 panic，release 构建
+    /// （内核的形态）把页号截成低 22 位——落下的页读回别的物理页，跨 VMO 串写。
+    /// 现役不可达（帧分配器的窗远低于 16 GiB）；kernel 的两条提交臂目前不看
+    /// 返回值，真到了那一步是「这一页仍未提交 + 丢一帧」，不再是写坏别人的页。
+    pub fn mark_committed(&mut self, page_idx: usize, pa: Option<usize>) -> bool {
+        let pfn = match pa {
+            // PA 0 低于 RAM_BASE 且首页恒被保留——到了这里就是出帧臂的错；页号 0 又是
+            // 「未提交」哨兵，落了账等于没落。
+            Some(0) => return false,
+            Some(pa) => (pa / PAGE_SIZE) as u64,
+            None => 0,
+        };
+        if pfn >= 1u64 << PFN_BITS {
+            return false;
+        }
         debug_assert!(
             self.page_pa(page_idx).is_none(),
             "mark_committed 覆写已提交页 = 丢帧泄漏"
         );
         let slot = &mut self.slots[page_idx];
-        let pfn = match pa {
-            Some(pa) => pa as u64 / PAGE_SIZE as u64,
-            None => 0,
-        };
         *slot = slot_pack(pfn, slot_mapcnt(*slot));
+        true
     }
 
-    /// decommit 区间资格判（3-2）：MMIO 拒；对齐/界内校验；**先整段验**
-    /// 「全已提交且无映射」再动（先查后动）。返回可归还页号集合与
-    /// 各页 PA——kernel 臂执行还帧后调 [`mark_decommitted`]。
-    pub fn decommit_pages(
-        &self,
-        offset: usize,
-        len: usize,
-    ) -> Result<(PageRange, Vec<(usize, usize)>), VmoError> {
+    /// decommit 区间资格判（Wave 0 零堆分配版）：MMIO/钉死拒；对齐/界内校验；
+    /// **先整段验**「全已提交且无映射」再动（先查后动），仅返回 [`PageRange`]
+    /// ——彻底消除旧 [`decommit_pages`] 为 128MiB VMO 不可失败分配 512KiB 临时
+    /// `Vec` 引发 EL0 可触发内核 OOM panic 的 DoS 面。
+    pub fn decommit_check(&self, offset: usize, len: usize) -> Result<PageRange, VmoError> {
         if self.mmio_pa.is_some() {
             return Err(VmoError::NotSupported);
         }
@@ -433,6 +482,10 @@ impl PageLedger {
             return Err(VmoError::Unaligned);
         }
         check_bounds(self.size, offset, len)?;
+        // 零长度拒（同 commit_pages——与稀疏账同律）。
+        if len == 0 {
+            return Err(VmoError::OutOfRange);
+        }
         let range = PageRange::new(offset, len);
         for page in range.iter() {
             if slot_pfn(self.slots[page]) == 0 {
@@ -442,6 +495,16 @@ impl PageLedger {
                 return Err(VmoError::Mapped);
             }
         }
+        Ok(range)
+    }
+
+    /// decommit 区间资格判（兼容旧宿主机测试签名，内核生产路径改走零分配 [`decommit_check`]）。
+    pub fn decommit_pages(
+        &self,
+        offset: usize,
+        len: usize,
+    ) -> Result<(PageRange, Vec<(usize, usize)>), VmoError> {
+        let range = self.decommit_check(offset, len)?;
         let pas = range
             .iter()
             .map(|p| (p, self.page_pa(p).expect("上已校验全提交")))
@@ -528,12 +591,6 @@ impl PageLedger {
         slot_mapcnt(self.slots[page_idx])
     }
 
-    /// 测试/观测面：已提交页数。
-    #[cfg(test)]
-    pub(crate) fn committed_count(&self) -> usize {
-        self.slots.iter().filter(|&&s| slot_pfn(s) != 0).count()
-    }
-
     /// 测试/观测面：已提交页号集合。
     #[cfg(test)]
     pub(crate) fn committed_pages(&self) -> Vec<usize> {
@@ -591,7 +648,7 @@ impl DemandLedger {
 /// 换序会把设备窗口的 `-ENOTSUP` 折成越界/未提交误码）。
 ///
 /// 纯判定零副作用：物理拷贝由调用方在 [`walk_copy`] 推进环里执行。
-pub fn copy_gate(led: &PageLedger, offset: usize, len: usize) -> Result<(), VmoError> {
+pub fn copy_gate(led: &impl PageSource, offset: usize, len: usize) -> Result<(), VmoError> {
     if led.is_mmio() {
         return Err(VmoError::NotSupported);
     }
@@ -604,7 +661,7 @@ pub fn copy_gate(led: &PageLedger, offset: usize, len: usize) -> Result<(), VmoE
 /// `pos` 步进 = 每步页内剩余与窗尾取小，环恰在窗尾收敛（§A136 同律）。
 ///
 /// 前置：[`copy_gate`] 已过（本函数不重查——先查后拷，不留半截副作用）。
-pub fn walk_copy<F>(led: &PageLedger, offset: usize, buf_len: usize, mut copy: F)
+pub fn walk_copy<F>(led: &impl PageSource, offset: usize, buf_len: usize, mut copy: F)
 where
     F: FnMut(usize, usize, usize),
 {
@@ -613,6 +670,37 @@ where
         let (pa, off, n) = led.page_span(pos, (offset + buf_len) - pos);
         copy(pa, off, n);
         pos += n;
+    }
+}
+
+/// read/write 三道门与分段推进所依赖的页账查询面。稠密 [`PageLedger`] 与
+/// 稀疏 [`RadixPageLedger`] 都实现它——判序与推进律因此只有一份。
+pub trait PageSource {
+    /// 容量（字节，已页对齐）。
+    fn size(&self) -> usize;
+    /// MMIO 物理窗口后备？
+    fn is_mmio(&self) -> bool;
+    /// 校验 `[offset, offset+len)` 全部落已提交页。
+    fn ensure_committed(&self, offset: usize, len: usize) -> Result<(), VmoError>;
+    /// `pos` 所在页的 `(PA, 页内偏移, 本步最多拷贝字节)`（前置：该页已提交）。
+    fn page_span(&self, pos: usize, remaining: usize) -> (usize, usize, usize);
+}
+
+impl PageSource for PageLedger {
+    fn size(&self) -> usize {
+        PageLedger::size(self)
+    }
+
+    fn is_mmio(&self) -> bool {
+        PageLedger::is_mmio(self)
+    }
+
+    fn ensure_committed(&self, offset: usize, len: usize) -> Result<(), VmoError> {
+        PageLedger::ensure_committed(self, offset, len)
+    }
+
+    fn page_span(&self, pos: usize, remaining: usize) -> (usize, usize, usize) {
+        PageLedger::page_span(self, pos, remaining)
     }
 }
 
@@ -894,6 +982,20 @@ mod tests {
     }
 
     #[test]
+    fn committed_bytes_matches_count_times_page() {
+        // 观测面：`committed_count × PAGE_SIZE` 恒等（匿名 3 页 = 12KiB）。
+        let mut led = PageLedger::new_anon(4 * KIB4).unwrap();
+        assert_eq!(led.committed_bytes(), 0, "新账零提交");
+        commit(&mut led, 0, 3 * KIB4, 0x1000_0000);
+        assert_eq!(led.committed_count(), 3);
+        assert_eq!(led.committed_bytes(), 3 * KIB4);
+        // MMIO 窗口恒全量已提交（2 页 = 8KiB）。
+        let mmio = PageLedger::new_mmio(0x4000_0000, 2 * KIB4).unwrap();
+        assert_eq!(mmio.committed_count(), 2);
+        assert_eq!(mmio.committed_bytes(), 2 * KIB4);
+    }
+
+    #[test]
     fn mapcnt_track_untrack_saturating_and_any() {
         // 映射计数：区间 +1/-1 对称；u16 饱和不回卷；any_mapped 判据。
         let mut led = PageLedger::new_anon(4 * KIB4).unwrap();
@@ -1061,6 +1163,111 @@ mod tests {
         assert_eq!(r.count(), 3);
         assert_eq!(r.iter().collect::<Vec<_>>(), vec![2, 3, 4]);
     }
+
+    // 零长度 commit / decommit 必须拒 OutOfRange（与稀疏账同律）——2026-12-07 Wave 3 巡检修。
+    // 此前稠密账不拒：`PageRange::new(0, 0)` 的 `0 / PAGE_SIZE − 1` 下溢——debug 构建溢出
+    // panic，release 构建回绕成 0..=usize::MAX，内核臂把它当成「整本都未提交」一路出帧落账，
+    // 到越界下标才 panic。`sys_vmo_commit(vmo, 0, 0)` 的寄存器值不经校验直达本判据。
+    #[test]
+    fn zero_length_commit_and_decommit_are_refused() {
+        let mut led = PageLedger::new_anon(KIB12).unwrap();
+        for off in [0, PAGE_SIZE, KIB4, KIB12] {
+            assert_eq!(led.commit_pages(off, 0), Err(VmoError::OutOfRange), "commit off={off:#x}");
+            assert_eq!(led.decommit_check(off, 0), Err(VmoError::OutOfRange), "decommit off={off:#x}");
+        }
+        // 尾界外的零长照样 OutOfRange（界检不豁免零长）
+        assert_eq!(led.commit_pages(KIB12 + PAGE_SIZE, 0), Err(VmoError::OutOfRange));
+        // 已提交、无映射的账上同样拒——这种账上此前 decommit_check(0, 0) 会一路走到越界下标
+        led.mark_committed(0, Some(PAGE_SIZE * 0x100));
+        led.mark_committed(1, Some(PAGE_SIZE * 0x101));
+        assert_eq!(led.decommit_check(0, 0), Err(VmoError::OutOfRange));
+        assert_eq!(led.commit_pages(0, 0), Err(VmoError::OutOfRange));
+        assert_eq!(led.committed_count(), 2, "零长请求不得动账");
+        // 对照：一页的区间照常可判
+        assert_eq!(led.commit_pages(PAGE_SIZE, PAGE_SIZE).unwrap().count(), 1);
+        assert!(led.decommit_check(0, 2 * PAGE_SIZE).is_ok());
+        // 判序照稀疏账：MMIO / 钉死的账先拒 NotSupported（类型先于一切）
+        let mmio = PageLedger::new_mmio(PAGE_SIZE, KIB4).unwrap();
+        assert_eq!(mmio.commit_pages(0, 0), Err(VmoError::NotSupported));
+        assert_eq!(mmio.decommit_check(0, 0), Err(VmoError::NotSupported));
+        let contig = PageLedger::new_contiguous(PAGE_SIZE, 0x4000_0000, 0).unwrap();
+        assert_eq!(contig.decommit_check(0, 0), Err(VmoError::NotSupported));
+    }
+
+    // 稠密页账落账越域的 PA（页号超出 22 位打包域，即 PA ≥ 2^PA_BITS = 16 GiB）与 PA 0：
+    // 与稀疏账同律在入口拒。此前只有 slot_pack 里的 debug_assert 拦——debug 构建 panic，
+    // release 构建（内核的形态）把页号截成低 22 位：mark_committed 落下的页读回别的物理页
+    // （仓外副本实测：PA 2^34 + 0x5000 读回 0x5000），连续账的越域基址整本读回「未提交」。
+    #[test]
+    fn dense_ledger_rejects_out_of_domain_pa_like_the_sparse_one() {
+        let mut led = PageLedger::new_anon(2 * PAGE_SIZE).unwrap();
+        assert!(led.mark_committed(1, Some(0x4000_0000)), "对照：域内照常");
+        for pa in [
+            0usize,
+            1usize << PA_BITS,
+            (1usize << PA_BITS) + PAGE_SIZE,
+            1 << 40,
+            usize::MAX & !(PAGE_SIZE - 1),
+        ] {
+            assert!(!led.mark_committed(0, Some(pa)), "pa={pa:#x} 应拒");
+            assert_eq!(led.page_pa(0), None, "pa={pa:#x}：越域的 PA 不留痕");
+            assert_eq!(led.committed_count(), 1, "水位不动");
+        }
+        // 域内顶页照常落账
+        let top = (1usize << PA_BITS) - PAGE_SIZE;
+        assert!(led.mark_committed(0, Some(top)));
+        assert_eq!(led.page_pa(0), Some(top));
+        // 连续账：基址或块尾越出打包域在入口拒；域内末页照常
+        assert_eq!(PageLedger::new_contiguous(PAGE_SIZE, 1usize << PA_BITS, 0).err(), Some(VmoError::OutOfRange));
+        assert_eq!(PageLedger::new_contiguous(2 * PAGE_SIZE, top, 1).err(), Some(VmoError::OutOfRange), "块尾越出一页");
+        assert_eq!(
+            PageLedger::new_contiguous(PAGE_SIZE, usize::MAX & !(PAGE_SIZE - 1), 0).err(),
+            Some(VmoError::OutOfRange)
+        );
+        let ok = PageLedger::new_contiguous(PAGE_SIZE, top, 0).unwrap();
+        assert_eq!(ok.page_pa(0), Some(top));
+    }
+
+    // 稠密账与稀疏账的 commit / decommit 判据同律：同一张输入表上错误码与页号区间逐项相等
+    // （两份实现各写一遍的判据，漂开即是契约缺口——零长度那一条就是先例）。
+    #[test]
+    fn dense_and_sparse_ledgers_judge_ranges_identically() {
+        use crate::sparse::RadixPageLedger;
+        let shape = |r: Result<PageRange, VmoError>| r.map(|r| (r.first(), r.last(), r.count()));
+        let table: &[(usize, usize)] = &[
+            (0, 0),
+            (PAGE_SIZE, 0),
+            (KIB12, 0),
+            (KIB12 + PAGE_SIZE, 0),
+            (0, PAGE_SIZE),
+            (KIB4, KIB4),
+            (0, KIB12),
+            (KIB12 - PAGE_SIZE, PAGE_SIZE),
+            (0, KIB12 + PAGE_SIZE),
+            (PAGE_SIZE - 1, PAGE_SIZE),
+            (0, 1),
+            (1, PAGE_SIZE),
+            (0, usize::MAX),
+            (usize::MAX, PAGE_SIZE),
+        ];
+        for kind in 0..3 {
+            let (dense, sparse): (PageLedger, RadixPageLedger) = match kind {
+                0 => (PageLedger::new_anon(KIB12).unwrap(), RadixPageLedger::new_anon(KIB12).unwrap()),
+                1 => (
+                    PageLedger::new_mmio(0x4000_0000, KIB12).unwrap(),
+                    RadixPageLedger::new_mmio(0x4000_0000, KIB12).unwrap(),
+                ),
+                _ => (
+                    PageLedger::new_contiguous(KIB12, 0x4000_0000, 4).unwrap(),
+                    RadixPageLedger::new_contiguous(KIB12, 0x4000_0000, 4).unwrap(),
+                ),
+            };
+            for &(off, len) in table {
+                assert_eq!(shape(dense.commit_pages(off, len)), shape(sparse.commit_pages(off, len)), "commit kind={kind} off={off:#x} len={len:#x}");
+                assert_eq!(shape(dense.decommit_check(off, len)), shape(sparse.decommit_check(off, len)), "decommit kind={kind} off={off:#x} len={len:#x}");
+            }
+        }
+    }
 }
 #[cfg(test)]
 mod pack_tests {
@@ -1214,5 +1421,38 @@ mod pack_tests {
         commit(&mut led, PAGE_SIZE, PAGE_SIZE, 0x4800_0000);
         assert_eq!(led.page_pa(1), Some(0x4800_0000 + PAGE_SIZE));
         assert_eq!(led.mapcnt_of(1), 0, "重提交不带旧计数");
+    }
+
+    #[test]
+    fn decommit_check_zero_alloc_matches_full_gate() {
+        // Wave 0：decommit_check 零分配与 decommit_pages 门控逐项同律，
+        // 且支持直接在 PageRange 上逐页 mark_decommitted。
+        let mut led = PageLedger::new_anon(4 * PAGE_SIZE).unwrap();
+        commit(&mut led, 0, 4 * PAGE_SIZE, 0x4100_0000);
+        led.track_map(PAGE_SIZE, PAGE_SIZE);
+        assert!(matches!(led.decommit_check(0, 2 * PAGE_SIZE), Err(VmoError::Mapped)));
+        assert!(matches!(led.decommit_check(0, 0x800), Err(VmoError::Unaligned)));
+        led.untrack_map(PAGE_SIZE, PAGE_SIZE);
+        let range = led.decommit_check(PAGE_SIZE, 2 * PAGE_SIZE).unwrap();
+        let mut freed = Vec::new();
+        for p in range.iter() {
+            freed.push((p, led.mark_decommitted(p).unwrap()));
+        }
+        assert_eq!(
+            freed,
+            vec![(1, 0x4100_1000), (2, 0x4100_2000)]
+        );
+        assert_eq!(led.committed_count(), 2);
+        assert!(matches!(led.decommit_check(PAGE_SIZE, PAGE_SIZE), Err(VmoError::NotCommitted)));
+
+        // 连续块 VMO：pinned 拒 decommit_check，映射中 contig_drop_block 返 None 且 is_contiguous 为真。
+        let mut contig = PageLedger::new_contiguous(3 * PAGE_SIZE, 0x4200_0000, 2).unwrap();
+        assert!(contig.is_contiguous());
+        assert!(contig.is_pinned());
+        assert!(matches!(contig.decommit_check(0, PAGE_SIZE), Err(VmoError::NotSupported)));
+        contig.track_map(0, PAGE_SIZE);
+        assert!(contig.contig_drop_block().is_none());
+        contig.untrack_map(0, PAGE_SIZE);
+        assert_eq!(contig.contig_drop_block(), Some((0x4200_0000, 2)));
     }
 }

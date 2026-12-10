@@ -254,3 +254,105 @@ token = "focused"
 background = "#e1ebff"
 foreground = "#001040"
 level = "text"
+
+# ---- 间距、形状、排印、动效令牌（显示适配与设计令牌底座第三步；数值对读 Material 3 与鸿蒙） ----
+# 单源：tools/gen_tokens.py 据此生成 user/berry-ui/src/tokens.rs，--check 逐字节对拍。
+
+# 间距原子（vp）。
+[spacing]
+xs = 2
+sm = 4
+md = 8
+lg = 12
+xl = 16
+xxl = 24
+xxxl = 32
+dialog_pad = 20
+tab_gap = 3
+
+# 间距的语义别名。带消费方的取现役值（栏内距 16、栏内缝 8、副标题缝 4、页签缝 3、悬浮栏边距 16 与 12、
+# 悬浮按钮边距 16、提示条边距 8、对话框内距 20）；屏边距、卡片内边距、文字距卡片边、组间、组内五个
+# 是给应用页面换令牌时用的草案值，页面迁移时按各页现值定。
+[spacing.semantic]
+screen_margin = "xl"
+card_pad = "xl"
+text_to_card = "xl"
+group_gap = "lg"
+item_gap = "md"
+bar_pad = "xl"
+bar_gap = "md"
+subtitle_gap = "sm"
+floating_margin_x = "xl"
+floating_margin_bot = "lg"
+fab_margin = "xl"
+snackbar_margin = "md"
+dialog_pad = "dialog_pad"
+tab_gap = "tab_gap"
+
+# 形状圆角阶梯（vp）：xs 4、sm 8、md 12、lg 16、xl 20、xxl 28、xxxl 32 与 Material 3 的形状阶梯同值，
+# 鸿蒙的通用圆角取其中的 4、8、16、20、32；full 是胶囊与圆（9999，落笔时钳到短边的一半）。
+[shape]
+none = 0
+xs = 4
+sm = 8
+md = 12
+lg = 16
+xl = 20
+xxl = 28
+xxxl = 32
+full = 9999
+
+# 形状的语义别名，全部取现役值：令牌决定设计形状，落笔再乘用户的圆角系数（胶囊以短边的一半为上限）。
+# 按钮与标签片现役就是胶囊（full：设计圆角取短边的一半）；列表行卡片 8、对话框面板 12、输入框族 20、复选框 5、
+# 提示条 8、底部动作表 0。开关的轨与圆钮、滑杆、单选、徽标、圆形悬浮按钮是功能几何，不走令牌换算。
+[shape.semantic]
+button = "full"
+card = "sm"
+check = 5
+chip = "full"
+input = "xl"
+panel = "md"
+sheet = "none"
+snackbar = "sm"
+
+# 排印六级是照 Material 3 的层级定的草案，不是现役值：应用页面换令牌前要上机看过再定。
+[typography.display]
+size_sp = 32
+line_height_sp = 40
+weight = 400
+family = "sans"
+
+[typography.title]
+size_sp = 22
+line_height_sp = 28
+weight = 500
+family = "sans"
+
+[typography.headline]
+size_sp = 17
+line_height_sp = 22
+weight = 500
+family = "sans"
+
+[typography.body]
+size_sp = 15
+line_height_sp = 20
+weight = 400
+family = "sans"
+
+[typography.label]
+size_sp = 13
+line_height_sp = 18
+weight = 500
+family = "sans"
+
+[typography.caption]
+size_sp = 11
+line_height_sp = 16
+weight = 400
+family = "sans"
+
+[motion]
+short_ms = 120
+medium_ms = 240
+long_ms = 400

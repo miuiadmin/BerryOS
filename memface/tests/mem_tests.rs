@@ -202,3 +202,120 @@ fn frozen_anchors() {
     assert_eq!(memcmp_model(&a, &a, 3), 0);
     assert_ne!(memcmp_model(&a, &b, 3), 0);
 }
+
+// ---- ARMv8 缓存与零化寄存器解码面（F0-1；2026-12-08 Wave 3 巡检补——此前零用例）----
+// 期望值按 ARM DDI 0487 的位域手算（DCZID_EL0 D24.2.42、CTR_EL0 D24.2.41），
+// 不取自被测函数。消费点：kernel/src/vmo.rs 的 DC ZVA 零化、arch mmu.rs 的
+// 指令同步与 DMA 缓存维护循环——解码错一位就是步长错、缓存不一致。
+
+#[test]
+fn dczid_decode_table() {
+    // BS = bits[3:0]，块 = 4 << BS；DZP = bit 4。
+    assert_eq!(dczid_block_size(0, 4096), Some(4));
+    assert_eq!(dczid_block_size(5, 4096), Some(128));
+    assert_eq!(dczid_block_size(4, 96), None, "64 不整除 96");
+    assert_eq!(dczid_block_size(4, 128), Some(64));
+    assert_eq!(dczid_block_size(0xF, 1 << 16), None, "BS 顶格 128 KiB 装不进 64 KiB 页");
+    assert_eq!(dczid_block_size(0xF, 1 << 17), Some(4 << 15), "BS 顶格 128 KiB，页要够大");
+    // bit 5 及以上不看（DZP 是 bit 4，不在其内）
+    assert_eq!(dczid_block_size(0xFFFF_FFE5, 4096), Some(128), "bit 5 及以上不看");
+    assert_eq!(dczid_block_size(0xFFFF_FFF5, 4096), None, "bit 4 是 DZP——置位即禁");
+    // DZP = 1：禁止 DC ZVA
+    assert_eq!(dczid_block_size(1 << 4, 4096), None);
+    assert_eq!(dczid_block_size((1 << 4) | 5, 4096), None);
+    // 页为零、块大于页：都拒
+    assert_eq!(dczid_block_size(5, 0), None);
+    assert_eq!(dczid_block_size(0xF, 4096), None);
+    assert_eq!(dczid_block_size(5, 64), None);
+    // 全 BS × 三种页大小：零 panic，结果只有「4 << BS」与 None 两种
+    for bs in 0..=0xFu64 {
+        for page in [4096usize, 16384, 65536] {
+            let got = dczid_block_size(bs, page);
+            assert!(got == None || got == Some(4usize << bs), "bs={bs} page={page} got={got:?}");
+        }
+    }
+}
+
+#[test]
+fn ctr_decode_table() {
+    // CTR_EL0 位域：DIC = 29、IDC = 28、L1Ip = [15:14]、DminLine = [19:16]、IminLine = [3:0]。
+    const DIC: u64 = 1 << 29;
+    const IDC: u64 = 1 << 28;
+    // 全零：两步都要做、步长 4（4 << 0）；L1Ip = 0 按 VIPT 保守处理
+    let p = ctr_pou_plan(0);
+    assert_eq!((p.d_clean_step, p.i_inval_step), (Some(4), Some(4)));
+    assert_eq!(p.icache_policy, IcachePolicy::ViptOrAliasing);
+    // DminLine = 4 → 64 字节；IminLine = 2 → 16 字节；L1Ip = 0b11 → PIPT
+    let ctr = (4u64 << 16) | (0b11 << 14) | 2;
+    let p = ctr_pou_plan(ctr);
+    assert_eq!((p.d_clean_step, p.i_inval_step), (Some(64), Some(16)));
+    assert_eq!(p.icache_policy, IcachePolicy::Pipt);
+    assert_eq!(ctr_dmin_line(ctr), 64);
+    // IDC = 1：免 dc cvau；DIC = 0 仍要失效 I-cache
+    let p = ctr_pou_plan(ctr | IDC);
+    assert_eq!((p.d_clean_step, p.i_inval_step), (None, Some(16)));
+    // DIC = 1：免失效 I-cache；IDC = 0 仍要刷
+    let p = ctr_pou_plan(ctr | DIC);
+    assert_eq!((p.d_clean_step, p.i_inval_step), (Some(64), None));
+    // 两位都置：两步都免
+    let p = ctr_pou_plan(ctr | IDC | DIC);
+    assert_eq!((p.d_clean_step, p.i_inval_step), (None, None));
+    // L1Ip 的另外三种编码都按别名保守处理
+    for l1ip in [0u64, 0b01, 0b10] {
+        assert_eq!(ctr_pou_plan(l1ip << 14).icache_policy, IcachePolicy::ViptOrAliasing, "l1ip={l1ip:b}");
+    }
+    // 别的字段位不干扰步长
+    assert_eq!(ctr_dmin_line(ctr | IDC | DIC | (0xF << 20)), 64);
+    // 顶格：DminLine / IminLine = 15 → 4 << 15 = 128 KiB
+    let top = ctr_pou_plan((0xFu64 << 16) | 0xF);
+    assert_eq!((top.d_clean_step, top.i_inval_step), (Some(4 << 15), Some(4 << 15)));
+}
+
+#[test]
+fn cache_line_span_table() {
+    // 64 字节行：起点向下、终点向上对齐，半开区间
+    assert_eq!(cache_line_span(0x1000, 1, 64), Some((0x1000, 0x1040)));
+    assert_eq!(cache_line_span(0x103F, 1, 64), Some((0x1000, 0x1040)), "行内末字节");
+    assert_eq!(cache_line_span(0x1000, 64, 64), Some((0x1000, 0x1040)), "恰一行");
+    assert_eq!(cache_line_span(0x1000, 65, 64), Some((0x1000, 0x1080)), "多一字节多一行");
+    assert_eq!(cache_line_span(0x103F, 2, 64), Some((0x1000, 0x1080)), "跨行");
+    assert_eq!(cache_line_span(0x1030, 0x100, 64), Some((0x1000, 0x1140)), "非对齐起点");
+    // 零长：空区间，起点原样
+    assert_eq!(cache_line_span(0x103F, 0, 64), Some((0x103F, 0x103F)));
+    // 行宽 1：逐字节
+    assert_eq!(cache_line_span(5, 3, 1), Some((5, 8)));
+    // 非法行宽：零、非 2 的幂
+    assert_eq!(cache_line_span(0x1000, 64, 0), None);
+    assert_eq!(cache_line_span(0x1000, 64, 48), None);
+    assert_eq!(cache_line_span(0x1000, 64, 3), None);
+    // 溢出：尾字节越过 usize 上界，或末行自己顶出上界（半开终点表示不了）——都拒
+    assert_eq!(cache_line_span(usize::MAX - 3, 8, 64), None);
+    assert_eq!(cache_line_span(usize::MAX - 63, 64, 64), None);
+    assert_eq!(cache_line_span(usize::MAX - 63, 1, 64), None);
+    // 顶着上界不越界：末行完整落在上界内
+    let top = usize::MAX - 63;
+    assert_eq!(cache_line_span(top - 0xFC0, 0xFC0, 64), Some((top - 0xFC0, top)));
+    // 覆盖律：区间盖住 [va, va + len)，两端按行对齐，长度是行的整倍数
+    let (mut x, mut y) = (0x5EED_0001u64, 0x1234_5678u64);
+    let mut rng = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        y = y.wrapping_mul(6364136223846793005).wrapping_add(1);
+        x ^ y
+    };
+    for line in [1usize, 2, 4, 8, 16, 32, 64, 128, 4096] {
+        for _ in 0..2000 {
+            let va = (rng() >> 8) as usize;
+            let len = ((rng() >> 40) & 0x7FFF) as usize;
+            let (start, end) = cache_line_span(va, len, line).unwrap();
+            assert_eq!(start % line, 0);
+            assert_eq!(end % line, 0);
+            if len == 0 {
+                assert_eq!((start, end), (va, va));
+            } else {
+                assert!(start <= va && va + len <= end && start < end, "va={va:#x} len={len} line={line}");
+            }
+        }
+    }
+}

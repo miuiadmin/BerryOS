@@ -4,10 +4,12 @@
 //! oracle + gensourceindex `--preset` import 面单源）。本刀收录四个纯面：
 //!
 //! 1. **boot-params 词表执法 + 序列化**（Python `BOOT_PARAMS_SPEC` +
-//!    `serialize_boot_params` 镜像）——`[platform.boot.params]` 三键词表 v1
+//!    `serialize_boot_params` 镜像）——`[platform.boot.params]` 词表 v1
 //!    （`sched_slice_hz` u32 [16,1024] / `intent_default` 六档 / CP-11
-//!    `timer_slack` u32 [0,999_999_999]）+ `etc/boot-params.toml` 单一
-//!    序列化点（schema=1 头 + 字典序键值行，u32 裸数字 / intent 带引号）。
+//!    `timer_slack` u32 [0,999_999_999] / CLI/GUI 分离 `gui` bool / CP-19
+//!    `reserved_cpu` u32 [0,31]）+
+//!    `etc/boot-params.toml` 单一序列化点（schema=1 头 + 字典序键值行，
+//!    u32 裸数字 / intent 带引号 / bool 裸 true/false）。
 //!    读者 = 内核 `kernel/src/bootparams.rs` TOML 子集对读（格式合同）。
 //! 2. **kernel 锚形执法**（Python `ANCHOR_RE` 镜像）——`name@sha256:<64hex>`
 //!    全形 + 64hex 小写归一。
@@ -61,11 +63,15 @@ pub const INTENTS: [&str; 6] = [
     "maintenance",
 ];
 
-/// boot.params 值域两形态（Python `BOOT_PARAMS_SPEC` v1 三键直映）。
+/// boot.params 值域三形态（Python `BOOT_PARAMS_SPEC` v1 五键直映——CP-19 扩
+/// `reserved_cpu`；2026-12-10 补齐：此前只有 Python 侧进了词表，拒面文案与
+/// 产件面两侧漂移，`parity_load_lite_product` 对拍红）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParamVal {
     U32(u32),
     Intent(&'static str),
+    /// CLI/GUI 分离第四键 `gui`：TOML 布尔字面量（序列化裸 true/false）。
+    Bool(bool),
 }
 
 /// 词表 v1（add-only、未知键硬拒——Q2）。restricted/locked 档行随
@@ -79,9 +85,21 @@ pub fn boot_params_spec(key: &str) -> Option<(&'static str, u32, u32)> {
         // free 档（ns；缺省 0=无松弛——上界 = 内核 parse_u32 九位帽对读，
         // 全域 < slackface SLACK_MAINTENANCE_NS 10s 帽）
         "timer_slack" => Some(("u32", 0, 999_999_999)),
+        // free 档（CLI/GUI 分离；缺省 true = 现行为零漂移——false = 帧缓冲
+        // 在席也不拉 GUI 服务）
+        "gui" => Some(("bool", 0, 0)),
+        // free 档（CPU 下标 [0,31]；缺省 = 无保留核——现行为零漂移。CP-19
+        // 词表 v1 扩第五键，与 Python `BOOT_PARAMS_SPEC` 同条；读者 = sched
+        // set_reserved_cpu → Topo.reserved_mask → LB/偷取/放置绕行）
+        "reserved_cpu" => Some(("u32", 0, 31)),
         _ => None,
     }
 }
+
+/// 词表键名清单（拒面文案 `不在启动参数词表 [...]` 的列表段——Python
+/// `sorted(BOOT_PARAMS_SPEC)` 字典序镜像）。
+pub const BOOT_PARAMS_KEYS: [&str; 5] =
+    ["gui", "intent_default", "reserved_cpu", "sched_slice_hz", "timer_slack"];
 
 /// `[platform.boot.params]` 词表执法（Python `_check_platform_section`
 /// params 段镜像：未知键硬拒 + 分型值域 + 越帽 PARAMS_MAX）。
@@ -98,7 +116,8 @@ pub fn check_boot_params(
     for (key, val) in params {
         let Some((kind, lo, hi)) = boot_params_spec(key) else {
             return Err(die(format!(
-                "platform.boot.params.{key}: 不在启动参数词表 ['intent_default', 'sched_slice_hz', 'timer_slack']（Q2：词表 add-only、未知键硬拒——新键进词表走 #83 后续升版）"
+                "platform.boot.params.{key}: 不在启动参数词表 ['{}']（Q2：词表 add-only、未知键硬拒——新键进词表走 #83 后续升版）",
+                BOOT_PARAMS_KEYS.join("', '")
             )));
         };
         if kind == "u32" {
@@ -110,6 +129,16 @@ pub fn check_boot_params(
                 hi,
             )?;
             out.insert(key.clone(), ParamVal::U32(v));
+        } else if kind == "bool" {
+            // Python `not isinstance(val, bool)` 单分支：非布尔（带引号串/整数）
+            // 同文案，got 段 = repr。
+            let Some(b) = val.as_bool() else {
+                return Err(die(format!(
+                    "platform.boot.params.{key}: 应为布尔 true/false（got {}）",
+                    val.py_repr()
+                )));
+            };
+            out.insert(key.clone(), ParamVal::Bool(b));
         } else {
             // intent 六档——Python `not isinstance(val, str) or val not in INTENTS`
             // 单分支：非串与枚举外同文案，got 段 = repr（非串形如实打值）。
@@ -170,14 +199,15 @@ pub fn check_single_u32(
 /// 序列化点——Python `serialize_boot_params` 镜像）。格式合同 = 内核
 /// `bootparams.rs` parse（TOML 子集对读）：`schema = 1` 头 + `key = value`
 /// 行，键序 = 字典序（确定性——同清单同字节），u32 裸数字 / intent 带引号
-/// 字面量；空行/`#` 注释内核侧容忍但本序列化器不产（最小面）。值域已在
-/// `check_boot_params` 词表执法——此处纯直映零再裁。
+/// 字面量 / bool 裸 true/false；空行/`#` 注释内核侧容忍但本序列化器不产
+/// （最小面）。值域已在 `check_boot_params` 词表执法——此处纯直映零再裁。
 pub fn serialize_boot_params(params: &BTreeMap<String, ParamVal>) -> Vec<u8> {
     let mut lines = vec!["schema = 1".to_string()];
     for (key, val) in params {
         match val {
             ParamVal::Intent(s) => lines.push(format!("{key} = \"{s}\"")),
             ParamVal::U32(n) => lines.push(format!("{key} = {n}")),
+            ParamVal::Bool(b) => lines.push(format!("{key} = {}", if *b { "true" } else { "false" })),
         }
     }
     let mut out = lines.join("\n").into_bytes();
@@ -302,6 +332,13 @@ pub mod toml_val {
             }
         }
 
+        pub fn as_bool(&self) -> Option<bool> {
+            match self {
+                Val::Bool(b) => Some(*b),
+                _ => None,
+            }
+        }
+
         /// Python `type(v).__name__` 镜像（拒面文案 `got {…}` 段单源）。
         pub fn type_name(&self) -> &'static str {
             match self {
@@ -373,6 +410,23 @@ mod tests {
         // intent 拒面：非六档字符串 / 非字符串（int 代入）
         assert!(check_boot_params(&m(&[("intent_default", toml_val::Val::Str("bogus".into()))])).is_err());
         assert!(check_boot_params(&m(&[("intent_default", toml_val::Val::Int(3))])).is_err());
+        // CLI/GUI 分离第四键 gui：bool 两值过 + 序列化裸 true/false；与 u32
+        // 混排字典序；非布尔（带引号串/整数）拒 + 文案「应为布尔」。
+        let pg = check_boot_params(&m(&[("gui", toml_val::Val::Bool(false))])).unwrap();
+        assert_eq!(String::from_utf8(serialize_boot_params(&pg)).unwrap(), "schema = 1\ngui = false\n");
+        let pmix = check_boot_params(&m(&[
+            ("gui", toml_val::Val::Bool(true)),
+            ("timer_slack", toml_val::Val::Int(123)),
+        ]))
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(serialize_boot_params(&pmix)).unwrap(),
+            "schema = 1\ngui = true\ntimer_slack = 123\n"
+        );
+        for bad in [toml_val::Val::Str("false".into()), toml_val::Val::Int(0)] {
+            let e = check_boot_params(&m(&[("gui", bad)])).unwrap_err();
+            assert!(e.to_string().contains("应为布尔"), "gui 非布尔拒面文案：{e}");
+        }
         // 帽：33 个未知键越 PARAMS_MAX 前先咬未知键；帽本身由下段独立钉
         // （BTreeMap 键唯一——同键覆盖进 3 键帽内，帽外必为未知键族）
         let mut big = BTreeMap::new();

@@ -489,7 +489,7 @@ fn builder_block_legality_and_payload_rejects() {
     // Image/Icon/Pad 的 size 全拒；Grid/Text/Rect/Image/Icon/Pad 的 align 拒
     let rect = Props::Rect(RectProps { bg: bg(1, 2, 3), w: None, h: None, radius: 0 });
     let text = Props::Text(berry_ui::TextBuf::new(b"h").map(|t| berry_ui::desc::TextProps {
-        style: berry_ui::desc::TextStyle { fg: bg(1, 1, 1), bg: None, scale: berry_gfx::font::FontSize::S8x16 },
+        style: berry_ui::desc::TextStyle { fg: bg(1, 1, 1), bg: None, scale: berry_gfx::font::FontSize::S8x16, px_size: 0 },
         text: t,
     }).unwrap());
     let cases: [(ViewKind, Props); 5] = [

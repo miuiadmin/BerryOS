@@ -6,7 +6,7 @@ version = 4
 name = "appquiet"
 version = "0.2.0"
 dependencies = [
- "berry-libc",
+ "berry-sdk",
 ]
 
 [[package]]
@@ -47,6 +47,15 @@ version = "0.2.0"
 [[package]]
 name = "berry-netdproto"
 version = "0.2.0"
+
+[[package]]
+name = "berry-sdk"
+version = "0.1.0"
+dependencies = [
+ "berry-fsclient",
+ "berry-libc",
+ "berry-sys",
+]
 
 [[package]]
 name = "berry-signal"

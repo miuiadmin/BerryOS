@@ -1,4 +1,4 @@
-//! bsh —— P5 A-2 交互 shell（`docs/shell设计-v1.2.md` v0 最小面 + v0.5 管道，
+//! bsh —— P5 A-2 交互 shell（`docs/shell设计-v1.3.md` v0 最小面 + v0.5 管道，
 //! stdhello 同链：musl target + berry-libc shim + berry-exec 流式拉起）。
 //!
 //! 通道拓扑（boot 手搭，见 main.rs A-2 段）：fd0 = endB2（console 转发键盘
@@ -13,7 +13,7 @@
 //! 空读（libc 10s 帽超时 EOF 化）= 噪声，静默续读不重刷 prompt。
 //!
 //! P5 v0.5 管道（`PIPE ok` = rootfs 相第 10 标记）：`A | B` 相邻段间 channel
-//! 对当 pipe（前段 stdout = 写端 / 后段 stdin = 读端，`docs/shell设计-v1.2.md` §2.2
+//! 对当 pipe（前段 stdout = 写端 / 后段 stdin = 读端，`docs/shell设计-v1.3.md` §2.2
 //! 「channel 即 pipe」）——自验三跑对拍：`hexyl | hexyl` 管道输出 == 同字节
 //! 直喂 `hexyl` 参照**逐字节全等**（证明管道把 A 的 stdout 原样递到 B 的
 //! stdin）+ 全链 EOF 到齐才打标。
@@ -22,8 +22,10 @@
 //! `ls` 内建。**C-1 刀 4 起全量走 berry-libc 文件面**（open/read/write/
 //! close/opendir/readdir/stat/mkdir/unlink 直调——与 stdhello 的 std::fs
 //! 同一条 libc 路，自有 RPC/协议会话机退役迁 berry-fsclient/libc，不再长
-//! 第二套）。**操作符识别纪律不变**：`>`/`>>` 检测在展开前的原始文本上
-//! （`|`/赋值前置）；**诊断/usage/not-found 打真 stdout（stderr 语义——
+//! 第二套）。**操作符识别纪律不变**：`>`/`>>` 检测在展开前的源文本词法层
+//! （[`berry_lex::lex`] 的 Op Item——仅未引号区成 token；`|`/赋值前置同律；
+//! `2>`、`&>`、`<` 三形不受支持，自全栈遗漏清偿刀起 usage 2 拒——不再静默
+//! 成字面）；**诊断/usage/not-found 打真 stdout（stderr 语义——
 //! 不随 `>` 进文件）**，数据字节经 render_cmd 返回调用方定向（直出 = 打
 //! stdout，重定向 = 写入文件）。v2 B1 起：`A >> f` 追加 = 读旧 + 拼接 +
 //! 整写回（无 O_APPEND 面的读改写取舍）；空命令（展开后空）不建/不碰
@@ -34,10 +36,11 @@
 //! resolve 同规则同帽（段字符集白名单、NAME_MAX/DEPTH/PATH_MAX——usage
 //! 预检在 bsh 侧镜像一份，保「坏路径 usage 2 vs 服务错误 1」的旧区分零
 //! 漂移，双侧同步纪律第三镜）；内建 mkdir/rm 与带参 ls（READDIR——RAM
-//! 目录树 + FAT 目录回落，服务端分层）；裸 `ls` = opendir("/")（fsmgr
-//! READDIR 根 = LIST 同源 overlay 全景——RAM + FAT 并合，C-1 刀 4 服务
-//! 侧对齐）。自验 `DIR ok` = 多段读写 RAM 全链（FAT 子目录 QEMU 活覆盖
-//! 在 smoke FAT 子目录相注入段——cat DATA/NOTE.TXT / ls DATA）。
+//! 目录树 + FAT 目录回落，服务端分层）；裸 `ls` 列 cwd（getcwd 绝对化后
+//! opendir——cwd 为根时即 READDIR 根 = LIST 同源 overlay 全景，RAM + FAT
+//! 并合，C-1 刀 4 服务侧对齐）。自验 `DIR ok` = 多段读写 RAM 全链（FAT
+//! 子目录 QEMU 活覆盖在 smoke FAT 子目录相注入段——cat DATA/NOTE.TXT /
+//! ls DATA）。
 //!
 //! C-1 刀 5（cd/pwd）：libc cwd 族（chdir/getcwd——进程级 CWD 静态）；
 //! **相对路径语义自此成立**——cat/`>`/cd 的相对名经 libc resolve 挂 CWD
@@ -54,19 +57,28 @@
 //! 逐字节透传到 stdin（C-4 纯缓冲纪律不破——识别在 bsh，console 零改动）。
 //! 两路径互斥不重入：**feed 循环期**（恒无前台子进程）→ editor `Interrupt`
 //! 作废当前行（清行 + 不入历史 + "^C" 回显 + prompt 重显）；**前台等待期**
-//! （run/pipe 的 collect 窗）→ [`collect_fg`] wait_many 三项
-//! [out:READABLE, proc:TERMINATED, stdin:READABLE]，0x03 到达即
-//! `process_terminate(130)`（POSIX 128+SIGINT 惯例）+ wait TERMINATED →
-//! reap → `$?` = 130。**EOF 缺口（v1 边界）**：terminate 是内核杀不走
-//! libc exit 族（EOF 先行在 exit/_exit/abort 内），被杀者 stdout 的收集方
-//! **收不到零长 EOF**——收口只能靠 wait 的 TERMINATED 项（不赌 10s 活动
-//! 帽），详见 [`collect_fg`] 头注。打字-ahead（等待期收走的非 0x03 字节）
-//! 进 [`TYPEAHEAD`] 缓存，交互循环先于 stdin 消化——不丢键。
+//! （run/pipe 的交互态等待——[`fg_collect`] 两期加 [`wait_exit_fg`]）→
+//! [`collect_fg_cap`] wait_many 三项 [out:READABLE, proc:TERMINATED,
+//! stdin:READABLE]，0x03 到达即对 kill 集 `process_terminate(130)`（POSIX
+//! 128+SIGINT 惯例）+ wait TERMINATED → reap → `$?` = 130（单段命令）。管道
+//! 的 `$?` 取末段退出码：末段被 Ctrl-C 所杀时为 130；末段已自退、回收环
+//! 停在早段的退出等待窗时按 Ctrl-C，被杀的只剩早段，`$?` 仍是末段自退
+//! 码。**EOF 缺口（v1 边界）**：
+//! terminate 是内核杀不走 libc exit 族（EOF 先行在 exit/_exit/abort 内），
+//! 被杀者 stdout 的收集方**收不到零长 EOF**——收口只能靠 wait 的
+//! TERMINATED 项（不赌活动帽），详见 [`collect_fg`] 头注。打字-ahead（等待
+//! 期收走的非 0x03 字节）进 [`TYPEAHEAD`] 缓存，交互循环先于 stdin 消化
+//! ——不丢键。Ctrl-C 可达面：收集期、帽尽后的续等期与回收前置等待三个
+//! 窗口都盯 stdin，stdin 消息是不超过 256B 的纯字节消息时全程可达；队首
+//! 消息本端排不动（超 256B 或带句柄）时该次调用把 stdin 摘出等待集，帽
+//! 照计、Ctrl-C 在该调用内不达（[`fg_stdin_drain`]）。等不到退出即收杀
+//! （[`reap_fg`]）。非交互路（boot 自验与 `bsh <file>` 脚本）不武装
+//! Ctrl-C——10s 活动帽纯收集加盲回收。
 //!
 //! 作业控制 v2 刀（2026-11-19，`&` 后台作业 + jobs/kill + `$!`）：run_line
 //! 入口整行尾缀 `&` 剥离（v2.5 起迁 berry-lex `strip_bg` 引号感知版——
-//! 展开前原始文本操作符识别纪律同 `&&`/`|`/`>`；零引号输入逐字节恒等），
-//! bg 整行进 [`exec_bg`]——
+//! 展开前源文本词法层的操作符识别纪律同 `&&`/`|`/`>`；零引号输入逐字节
+//! 恒等），bg 整行进 [`exec_bg`]——
 //! v2 安全子集＝**单段外部命令异步**（赋值/链/管道/重定向/内建五类拒形，
 //! POSIX list 语义偏差记面；一棵 Job＝一条管道的整树机制归 3.0）。后台
 //! stdout＝`console_h()` 直打（无采集面；承载前提＝berry-exec gift[0] 授位
@@ -81,44 +93,54 @@
 //! 不进前台 kill 集）；通报时机＝下条命令前（Line 臂 [`job_sweep`]——
 //! bash 哑终端本真行为）。
 //!
-//! v1 内建：help / echo / env / run / exit / cat / ls / mkdir / rm / cd / pwd / inputpoll（GUI-4 段② input 域 POLL 消费端）
-//! + 命令行体验刀六件：clear / uname / uptime / sleep / type / history
-//!（单源 [`BUILTINS`]；`--no-selftest` argv 旗 = 子 bsh 跳链直进交互循环
-//!——term_selftest 哑终端驱动面）+ v2 B3 第 20 件 unset（变量生命周期
-//!闭环——赋值/覆盖/撤销）+ export 面刀第 21 件 export（全导出语义——
-//! vars 单表即导出集，赋值/覆盖/撤销/传递子进程四环闭合）+ 作业控制 v2
-//! 刀第 22/23 件 jobs/kill（`&` 后台/jobs 列示/kill %n/`$!`/退出收杀
-//! 五联动）+ 脚本执行与分号注释刀第 26/27 件 source/.（POSIX dot 双名
-//!——当前上下文逐行装载：门序镜像 cat 三段门＋深度帽 8 防递归；同刀
-//! `;` 顺序链入 [`ChainOp::Seq`]、词首 `#` 注释与 `$0` 面在 berry-lex；
-//! argv 第三路 `bsh <file>` 脚本执行在 [`run_script`]——跳自验链＋
-//! environ 播种＋逐行 run_line＋job_exit_sweep 后按末行 status 退）。
-//!（Plan B
-//! v0.5：`exit` 经 std::process::exit
-//! → libc `exit` → 0x33 真退出）。`run` 后 `reap()` 完整回收子进程（Plan B
-//! 前「每次 run 泄漏一个 park 中的子进程」的旧常态退役）。
+//! 内建 27 件（单源 [`BUILTINS`]，编号沿各刀入表序）：v1 十二件 help / exit /
+//! env / echo / run / cat / ls / mkdir / rm / cd / pwd / inputpoll（GUI-4 段②
+//! input 域 POLL 消费端——探针面，交互态无事件时阻塞到服务端帽；
+//! `--no-selftest` argv 旗 = 子 bsh 跳链直进交互循环——term_selftest 哑终端
+//! 驱动面）；命令行体验刀六件 clear / uname / uptime / sleep / type /
+//! history 加 dmesg（第 19 件——内核日志快照）；v2 B3 第 20 件 unset（变量
+//! 生命周期闭环——赋值/覆盖/撤销）；export 面刀第 21 件 export（全导出
+//! 语义——vars 单表即导出集，赋值/覆盖/撤销/传递子进程四环闭合；多赋值
+//! `export A=1 B=2` 逐词落表——全栈遗漏清偿刀）；作业控制 v2 刀第 22/23
+//! 件 jobs/kill（`&` 后台/jobs 列示/kill %n/`$!`/退出收杀五联动）；遥测
+//! memstat 刀第 24 件 free；进程账读口 op4 刀第 25 件 ps；脚本执行与分号
+//! 注释刀第 26/27 件 source/.（POSIX dot 双名——当前上下文逐行装载：门序
+//! 镜像 cat 三段门＋深度帽 8 防递归；同刀 `;` 顺序链入 [`ChainOp::Seq`]、
+//! 词首 `#` 注释与 `$0` 面在 berry-lex；argv 第三路 `bsh <file>` 脚本
+//! 执行在 [`run_script`]——跳自验链＋environ 播种＋逐行 run_line＋
+//! job_exit_sweep 后按末行 status 退）。
+//!（Plan B v0.5：`exit` 经 std::process::exit → libc `exit` → 0x33 真
+//! 退出）。`run` 后 `reap()` 完整回收子进程（Plan B 前「每次 run 泄漏一个
+//! park 中的子进程」的旧常态退役）。
 //!
-//! P5 v0 收官（`docs/shell设计-v1.2.md` §2.3/§2.5）：**环境变量**（shell 局部变量表 +
+//! P5 v0 收官（`docs/shell设计-v1.3.md` §2.1/§2.3——env 传递与 env/export
+//! 内建）：**环境变量**（shell 局部变量表 +
 //! `$NAME`/`$?` 展开 + `env` 内建；子进程 env 传递已落——processargs v1.1
 //! bootstrap 通道第二消息（spawn 产点组 [`build_export_set`] 全导出集喂
 //! spec.env）+ `export` 第 21 内建（裸形/`-p` 与 env 同渲染、`K=V` 赋值
-//! 形、`K` 幂等确认）+ interactive 入口 environ 播种）+ **`&&`/`||` 短路链**（v2 B2 起 `||` 入链：
-//! 原始文本边界扫描产 (段,操作符) 序列，`&&` 需 status==0、`||` 需
+//! 形、`K` 幂等确认；`export  -p` 多空白同为列显）+ interactive 入口 environ
+//! 播种；命令前的赋值词〔`X=1 cmd`〕只进该命令的环境、不落 vars——特殊
+//! 内建〔export/unset/source/`.`/exit〕前的赋值持久，POSIX 2.9.1）+
+//! **`&&`/`||` 短路链**（v2 B2 起 `||` 入链：berry-lex 的 Op(And/Or) Item
+//! 经 [`chain_groups`] 分组产 (段,操作符) 序列，`&&` 需 status==0、`||` 需
 //! status!=0，跳过段不求值不碰 status、左结合；`|` 优先级更高：先切
 //! `&&`/`||`、各 part 再分派处理 `|`；每 part **执行时**才展开变量——
 //! `A=1 && echo $A` 的求值序正确）。**操作符识别（&&/||/|/赋值形）一律
-//! 在展开前的原始文本上**——展开结果只是数据、不当语法重解析（POSIX 分词先于
-//! 展开；对抗审查实抓：`P=a|b` 后 `echo $P` 曾被展开文本里的 `|` 切成管道
-//! 误报 usage、`P=hexyl|hexyl` 后裸 `$P` 会把变量值当语法执行）。状态码 sh
+//! 在展开前的源文本词法层**——操作符只在未引号区成 token，展开结果只是
+//! 数据、不当语法重解析（POSIX 分词先于展开；对抗审查实抓：`P=a|b` 后
+//! `echo $P` 曾被展开文本里的 `|` 切成管道误报 usage、`P=hexyl|hexyl` 后
+//! 裸 `$P` 会把变量值当语法执行）。状态码 sh
 //! 惯例：0 成功 / 2 usage / 126 spawn failed / 127 not found / run|pipe =
 //! 末段子进程真码（reap Err → 1——真码源 = 0x3A `process_get_exit_code`，
 //! P5 扩号）。
 
 use std::io::{Read, Write};
 
-use berry_libc::io::{close, console_h, fs_h, input_h, netd_h, read, rootfs_h, stdin_h, write};
+use berry_libc::io::{
+    close, console_h, fs_h, input_h, netd_cli_h, netd_h, read, rootfs_h, stdin_h, write,
+};
 use berry_libc::{
-    EACCES, EEXIST, EIO, EISDIR, EINVAL, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM,
+    EACCES, EEXIST, EIO, EISDIR, EINVAL, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM,
 };
 use berry_libc::fs::{
     chdir, closedir, getcwd, mkdir, open, opendir, readdir, stat, statfs, unlink, O_CREAT,
@@ -140,19 +162,33 @@ use berry_netdproto as ndp;
 // GUI-4 段②：GUI 输入协议面（INPUT_POLL 请求 / 事件批应答编解码）——
 // inputpoll 消费端的真值断言用 crate 单源 decode，不自造第二套解析。
 use berry_guiproto as gp;
-use berry_exec::{channel_pair, cpio_find, cpio_names, spawn_rootfs_elf, ChildHandles, SpawnSpec};
+use berry_exec::{
+    channel_pair, channel_pair_try, cpio_find, cpio_names, spawn_rootfs_elf, ChildHandles,
+    SpawnSpec,
+};
 // bsh v2.5 引号与统一分词器刀：词法单源 berry-lex（lex 扁平 Item 流＋
 // render/fields/word_texts 三视图＋strip_bg 引号感知版）——本文件解析层
 // 全部词边界/操作符识别经此单源（G6 纪律：main.rs 禁新增裸 contains/
-// strip_prefix 词法扫描；既有内建 arity 匹配消费 render/fields 产物不算）。
-use berry_lex::{Item, Op, Piece, Quote, Word};
+// strip_prefix 词法扫描；内建身份与余文经 `berry_lex::command_head` 单源，
+// 赋值前缀切分与不受支持重定向形同出 berry-lex 纯函数）。
+use berry_lex::{Item, Op};
+// 纯函数面在 lib.rs（宿主可测的那一半）——壳经 `bsh::` 取用。
+use bsh::{
+    BG_EOF_MUTE_ENV, BG_EOF_MUTE_NAME, ChainOp, assignment_of_items, bg_env_set, build_export_set,
+    chain_groups, count_sub, cpath, env_list, exit_code_of, get_var, has_sub, help_seg_head, history_output,
+    is_var_name, rc_line_of, redirect_of, sleep_secs, term_ready, trim_sep, u3_hex, valid_path,
+};
 // C-1 刀 4：fsproto 只余帽常量（usage 预检 + 读面失控兜底）——协议面
 // （encode/parse/ST_*）随自有 RPC 退役，全部走 berry-libc。
-use berry_fsproto::{FILE_SIZE_MAX, NAME_MAX, PATH_DEPTH_MAX, PATH_MAX};
+// 路径三帽（NAME_MAX/PATH_DEPTH_MAX/PATH_MAX）随 `valid_path` 归 lib 纯面；
+// 壳里只剩读面失控兜底与 cli_selftest 的段帽样本。
+use berry_fsproto::{FILE_SIZE_MAX, NAME_MAX};
 
 // C-4：行编辑器（console 退化 = 逐字节透传——echo/退格/历史/Tab 补全归
-// bsh；编辑会话归属裁定兑现，shell设计 §2.4）。
-mod editor;
+// bsh；编辑会话归属裁定兑现，shell设计 §2.4）。编辑器不碰系统调用、不持
+// 句柄，整模块原文照搬归 lib（宿主上立测试）；壳里的 `editor::` 路径经
+// 下面这一行导入照旧。
+use bsh::editor;
 
 // 链接种子（stdhello 同款）：rlib/LTO 按需保留——无引用则 berry-libc 的
 // crt0（含 `_start`）不进链接；`#[used]` 防死码消除。
@@ -178,12 +214,23 @@ const HEXYL_STDIN: [u8; 256] = {
 /// 截断不存——EOF 照收，relay 打警告）。
 const COLLECT_MAX: usize = 32 * 1024;
 /// 通道等待帽（活动帽：每次收包刷新——慢而活着不误杀；超时无 EOF = 断链面）。
+/// boot 自验路（[`collect`]）与 int/sig 自验直调的 [`collect_fg`] 用此值；
+/// 交互态前台等待见 [`FG_STALL_NS`]。
 const TIMEOUT_NS: u64 = 10 * 1_000_000_000;
+/// F179 交互态前台等待帽：收集期活动帽与续等期绝对帽同值（[`fg_collect`]）。
+/// 30s 取齐自验路 uu_cp 宽帽口径（[`collect_cap`] 注：TCG 下 cp 静默约 17s，
+/// 10s 帽假超时）；两期总窗 60s = 自验 cp 帽现值（m3demo `CP_EOF_CAP_NS`）。
+const FG_STALL_NS: u64 = 30 * 1_000_000_000;
+/// F179 交互态退出等待帽（[`wait_exit_fg`]）：取齐 berry-exec `REAP_TIMEOUT_NS`
+/// （私有 const 不可引）——逐子上限与旧 `ChildHandles::reap()` 等值，只是把
+/// 盲等换成盯 stdin。
+const FG_EXIT_NS: u64 = 30 * 1_000_000_000;
 
 /// 一次 `run` 的产物。
 struct RunOut {
     data: Vec<u8>,
-    /// 收到零长 EOF（确定性终点）与否（false = 10s 活动帽耗尽）。
+    /// 收到零长 EOF（确定性终点）与否（false = 活动帽耗尽——boot 自验路 10s；
+    /// 交互态两期帽尽，见 [`fg_collect`]）。
     eof: bool,
     /// 超收集帽被丢弃的字节数。
     dropped: usize,
@@ -322,6 +369,17 @@ fn main() {
     if args.iter().any(|a| a.as_str() == "--no-selftest") {
         interactive(&mut vars, &mut status);
     }
+    // —— 开机双模式（契约 §9 剥自检）：生产形不跑 boot 自验链。svcmgr 在 `noktest`
+    //    在席的靴上（内核 x1 env 的 PROD_FORM 位）经 spawn env 导一行
+    //    `BERRY_PROD_FORM=1`（启动器翻页自测门认的是同一个旗）；本壳读到即直进
+    //    交互循环——与 `--no-selftest` 同一条路（`interactive` 自带 env_seed 与
+    //    rc_load，不依赖自验链留下的任何状态）。自验链是测试面的东西：用户的开机
+    //    路径上它 spawning 几十个测试子进程、刷约 45 条串口标记，还和启动器装字库
+    //    抢 CPU。ktest 形（无 `noktest`、无此变量）照旧全链；脚本路与旗检测在前，
+    //    零漂。取值只看在不在（不解析值——与启动器同口径）。
+    if std::env::var_os("BERRY_PROD_FORM").is_some() {
+        interactive(&mut vars, &mut status);
+    }
     // —— 自驱自验：内部 `run hexyl`，全链（cpio 查询 → 流式拉起 → feeder →
     //    私有 stdout 收齐）即交互 `run` 的同一台机器——自验过 = 交互面可信。
     //    输出绑 `hexyl_out` 留用：fs 自验的 2156B 多片写入样本（P6 A-1）。
@@ -382,8 +440,13 @@ fn main() {
     // —— A2-3：事件循环 echo server 自验（`EVS ok n=2` = rootfs 相第 39
     //    标记，A2 整卡验收线）。**串行状态谓词零竞速**（4-5a 铁律——宿主
     //    evsclient 逐连接对拍，设计 §3.4）；netd gift 缺席（EFI/裸/无盘
-    //    拓扑无 netdev）→ netd_h()==0 静默跳过零扰动。排 fat 族前（U2
-    //    家族链序契约照旧——EFI 路本就静默跳过，链序家族一致性不变）。
+    //    拓扑无 netdev）→ 句柄为 0 静默跳过零扰动。句柄取 `netd_cli_h()`
+    //    （私有应答通道 1b）：bsh 的首个取用点向 vnet 登记端点，登记成功
+    //    后 EVS 与其后 SKT/EPL 的应答走 bsh 自己的私有通道——此前 EVS 在
+    //    共享端 NET_A 上收应答，那条应答队列任何持 dup 的进程都读得到
+    //    （基线上启动期 svcmgr 的自验与 EVS 在这条队列上互相应答）。排 fat
+    //    族前（U2 家族链序契约照旧——EFI 路本就静默跳过，链序家族一致性
+    //    不变）。
     evs_selftest();
     // —— A3-3：socket fd 皮自验（`SKT ok n=3` = rootfs 相第 40 标记，A3
     //    整卡验收线）：evs 七步链同语义换 POSIX fd 入口——libc socket 族
@@ -444,7 +507,7 @@ fn main() {
     //    （失败即 park loud）。
     sig_selftest();
     // —— 命令行体验刀 + v2 B 域 + export 面刀 + 作业控制 v2 刀 + v2.5 引号
-    //    刀：内建与语义步自验（`CLI ok n=16` = rootfs 相第 55 标记；B 域起
+    //    刀：内建与语义步自验（`CLI ok n=26` = rootfs 相第 55 标记；B 域起
     //    6→10——⑥ `>>`/⑦ `||`/⑧ unset/⑨ 管道参数四族步；export 面刀 ⑩
     //    第 21 内建步 10→11；作业控制 v2 刀 ⑪ 第 22/23 内建步 11→12
     //    ——strip_bg 绑定/`&`-jobs-kill-$! 端到端/负形三件；v2.5 引号刀
@@ -453,11 +516,13 @@ fn main() {
     //    ——裸 ps 从外部 bin/ps 转内核真源内建〔行形/键序/Running 因果
     //    弱式＋带参拒〕；脚本执行与分号注释刀 ⑯ 第 26/27 内建与新语法步
     //    15→16——source/. 端到端 RAM 树＋`;` 顺序链＋词首 `#` 注释＋
-    //    $0）。链序契约同 U2/MMP/CLK/SIG
-    //    ——⑥⑯ 走 RAM 树 fs 面（u4 先例同款，非盘面）、⑨⑩⑪ 走 spawn
-    //    （bin/fail/true/echo/grep/env/hello 现档），排 fat 族之前（EFI 路
-    //    无盘亦打 CLI——smoke-image ECO canon 同面）；无拓扑降级门（失败
-    //    即 park loud）。
+    //    $0；全栈遗漏清偿刀 ⑰ 至 ㉖ 十步 16→26——路径面/派发一致性/解析
+    //    拒形/赋值前缀/注入对抗/纯函数/作业与 source 生命周期/收杀与写侧
+    //    放弃面/编辑器纯面/子 bsh 端到端）。链序契约同 U2/MMP/CLK/SIG
+    //    ——fs 面全走 RAM 树（⑥⑩⑬⑯⑰⑲⑳㉑㉓㉖，u4 先例同款非盘面）、
+    //    spawn 面走 rootfs 现档（bin/fail/true/echo/grep/env/hexyl/hello/
+    //    sigchild/bsh），排 fat 族之前（EFI 路无盘亦打 CLI——smoke-image
+    //    ECO canon 同面）；无拓扑降级门（失败即 park loud）。
     cli_selftest();
     // —— 命令行体验刀 + v2 B6：哑终端管道契约钉板（`TERM ok n=3` = rootfs
     //    相第 56 标记；B6 起 2→3——② `^C` 回显步）——spawn 子 bsh
@@ -492,8 +557,9 @@ fn main() {
 /// vars（同名尾置覆盖 = `assignment_of`/`get_var` rev 找最新语义同源；
 /// `#` 注释行跳过）。静默纪律：fs 礼物缺席/文件缺席/坏行/读失败一律
 /// 零输出零致命——boot 自验链的 bsh 输出是 smoke 逐行契约，rc 装载不
-/// 得多行；交互者用 `echo $KEY` 自验生效。受载帽 = 8KiB 总量/64 行/
-/// 键 32B——超帽截断续走（不致命）。
+/// 得多行；交互者用 `echo $KEY` 自验生效。坏行判定在 [`rc_line_of`]（键
+/// 白名单同宿主写端 `berry bshrc set`——非法键不入表）。受载帽 = 8KiB
+/// 总量/64 行/键 32B——超帽截断续走（不致命）。
 fn rc_load(vars: &mut Vec<(String, String)>) {
     if fs_h() == 0 {
         return; // 无 fs 礼物装配（裸相）：零 RPC。
@@ -533,12 +599,7 @@ fn rc_load(vars: &mut Vec<(String, String)>) {
             Some(stripped) => stripped,
             None => line,
         };
-        if let Some(eq) = line.iter().position(|&b| b == b'=') {
-            if eq == 0 || eq > 32 {
-                continue; // 空键/超长键：坏行跳过。
-            }
-            let name = String::from_utf8_lossy(&line[..eq]).into_owned();
-            let value = String::from_utf8_lossy(&line[eq + 1..]).into_owned();
+        if let Some((name, value)) = rc_line_of(line) {
             vars.push((name, value));
             lines += 1;
         }
@@ -553,6 +614,13 @@ fn rc_load(vars: &mut Vec<(String, String)>) {
 /// env → environ 空 → 零行）。
 fn env_seed(vars: &mut Vec<(String, String)>) {
     for (k, v) in std::env::vars_os() {
+        // F219：后台作业环境里的 EOF 静默标记不进变量表（后台子壳的 `env`
+        // 不列显、子件不继承——交互壳与前台子壳的环境里没有它，零漂移）。
+        // 只跳过、不得改成 unsetenv：后台子壳自己退出时的静默靠 libc 的
+        // environ 原样保留这条标记（GUI 终端的采集对把零长消息当子壳退出）。
+        if k == BG_EOF_MUTE_NAME {
+            continue;
+        }
         vars.push((
             k.to_string_lossy().into_owned(),
             v.to_string_lossy().into_owned(),
@@ -565,7 +633,7 @@ fn env_seed(vars: &mut Vec<(String, String)>) {
 /// 门序镜像 [`cat_output`] 三段门（裁决 D2）：valid_path 拒 → eprintln
 /// usage＋exit 2；fs_h()==0 →「fs not available」＋exit 1；get_file Err →
 /// errno_text＋exit errno_code（ENOENT=127 余 1）。读面复用 get_file
-/// （FILE_SIZE_MAX 帽即脚本帽，不另立 8KiB/64 行——那是 BSHRC 专用）。
+/// （SCRIPT_MAX 帽即脚本帽，不另立 8KiB/64 行——那是 BSHRC 专用）。
 /// 裁决 D3：environ 播种（[env_seed]——interactive 同调）；**不装载
 /// BSHRC.CFG**（POSIX 非交互不读 rc；rc_load 装载点零动，守「写端适配
 /// 读端」铁律——交互/脚本起点差异记面）。裁决 D4 逐行循环：split
@@ -576,9 +644,9 @@ fn env_seed(vars: &mut Vec<(String, String)>) {
 /// ）——空脚本/纯注释脚本＝0 自然成立（[source_output] 的显式归零在彼
 /// 侧——进场 status 可非零，两形同果）。收口：job_exit_sweep（exit 内建
 /// 先例——脚本遗留后台作业 terminate＋reap）＋std::process::exit(末行
-/// status)。脚本内 `exit` 内建＝恒码 0 现行为保持记面（exit n 带码挂
-/// 3.0——killList）；脚本路不武装 Ctrl-C（int_arm 仅 interactive——与
-/// 自验链同形记面）。恒不返回。
+/// status）。脚本内 `exit [n]` 带码真退、裸 `exit` 取当前 status（均经
+/// [`exit_arm`] 进程级退出，逐行循环随之终止）；脚本路不武装 Ctrl-C
+/// （int_arm 仅 interactive——与自验链同形记面）。恒不返回。
 fn run_script(path: &str, vars: &mut Vec<(String, String)>, status: &mut i32) -> ! {
     if !valid_path(path) {
         eprintln!("usage: bsh <file>");
@@ -611,14 +679,29 @@ fn run_script(path: &str, vars: &mut Vec<(String, String)>, status: &mut i32) ->
 }
 
 /// 交互循环（化妆面）：**C-4 起行编辑归 bsh**（console 逐字节透传，
-/// echo/退格/历史召回/Tab 补全全在本端——editor.rs）。逐字节 read +
+/// echo/退格/历史召回/Tab 补全全在本端——editor.rs；多字节按整字符退格、
+/// 行帽整字符收拒——F184，纯函数面在 berry-complete）。逐字节 read +
 /// Editor::feed；行定稿走 run_line。空读（fd0 的 10s 帽超时 EOF 化）
 /// = 噪声 → 静默续读，prompt 不重刷（rootfs 相无人敲键盘也不刷屏；
 /// 真交互者敲行即得响应——与 read_line 时代零漂移）。
 /// 命令行体验刀起从 main 尾抽出成函数：`--no-selftest` 子 bsh（term_
 /// selftest 哑终端驱动面）与常规链尾路径共用同一台机器；`vars`/`status`
-/// 由调用方持有（`$?` 跨链尾→交互语义零漂移）。恒不返回（无限循环）。
+/// 由调用方持有（`$?` 跨链尾→交互语义零漂移）。恒不返回——进程级出口
+/// 只有三条（[`exit_arm`]、空提示符 Ctrl-D、入口的 stdin 守卫），其余
+/// 无限循环。
+/// 空提示符 Ctrl-D = EOF 退出（F204——回显 `exit` 后按当前 `$?` 退）。
+/// F195：stdin 通道端缺席即拒进——见函数首守卫。Ctrl-D 与 stdin 守卫两条
+/// 出口由 cli_selftest ㉖ 的两个子 bsh 钉住。
 fn interactive(vars: &mut Vec<(String, String)>, status: &mut i32) -> ! {
+    // F195：stdin 通道端缺席（env 块句柄数 < 2——`bsh --no-selftest &` 等
+    // 无 stdin 的 spawn 面；libc read(0) 走快路径立即返 0）即拒进交互循环：
+    // 空读分支无退避，进去即零输出紧循环烤干 CPU。诊断加退 1（「缺前提
+    // 面」族同码：fs not available / 无控制台输出端）。句柄在位而 EOF
+    // （term_selftest 与哑终端 feeder 尽）是合法形——恒驻不退（TERM ok ①）。
+    if stdin_h() == 0 {
+        eprintln!("bsh: no stdin; interactive needs a console input channel");
+        std::process::exit(1);
+    }
     // export 面刀 B4：environ → vars 播种（继承链闭环——子 bsh `echo $K`/
     // `env` 可见、which 的 PATH 来源链通）。脚本执行与分号注释刀起抽
     // [env_seed] 共享 fn（run_script 同调）；先于 rc_load——rc 后载同名
@@ -681,6 +764,15 @@ fn interactive(vars: &mut Vec<(String, String)>, status: &mut i32) -> ! {
                 out.write_all(&echo).unwrap();
                 out.flush().unwrap();
                 prompt_pending = true;
+            }
+            editor::Flow::Eof(echo) => {
+                // F204：空提示符 Ctrl-D = EOF 退出（POSIX）。回显 `exit\n`
+                // （bash 本真行为）→ 退出收杀（exit 内建同链）→ 按当前 `$?`
+                // 退出（裸 `exit` 同义）。真 EOF（read 返 0）不经此处。
+                out.write_all(&echo).unwrap();
+                out.flush().unwrap();
+                job_exit_sweep(&mut out);
+                std::process::exit(*status);
             }
         }
     }
@@ -751,12 +843,14 @@ impl editor::TabSource for RealSrc {
     }
 }
 
-/// Tab 补全自验（C-4，`TAB ok` = rootfs 相第 33 标记）。九步全确定性：
+/// Tab 补全自验（C-4，`TAB ok` = rootfs 相第 33 标记）。十二步全确定性：
 /// ⓪-⑥ FakeSrc 喂键断言编辑器状态机（唯一补全/多候选列示/历史召回环/
 /// 退格三连与空行无操作/Ctrl-U/ESC 非 final 复位落下/路径位补全——内核
 /// 版语义对齐回归面）；⑦⑧ 真源两钉（cpio bin/ 含 ps、libc /etc 含
-/// mtab——「补全的源是真的」两面各一钉）。失败 eprintln + park（TAB ok
-/// 缺失 → smoke FAIL 兜底）。
+/// mtab——「补全的源是真的」两面各一钉）；⑨-⑪ UTF-8 边界面（F184——
+/// 多字节退格整单元、行帽整字符收拒、野续字节与残缺序列成组退格，
+/// FakeSrc 喂键零 fs）。失败 eprintln + park（TAB ok 缺失 → smoke FAIL
+/// 兜底）。
 fn tab_selftest() {
     use editor::{Editor, Flow, TabSource};
 
@@ -778,7 +872,7 @@ fn tab_selftest() {
         }
     }
 
-    /// 喂键串：收 (echo, lines)——echo = Continue/Interrupt 累计回显字节、
+    /// 喂键串：收 (echo, lines)——echo = Continue/Interrupt/Eof 累计回显字节、
     /// lines = Line 定稿集（Enter 事件按序入列；C-4b Interrupt 计回显）。
     fn feed_all(ed: &mut Editor, src: &mut dyn TabSource, keys: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
         let (mut echo, mut lines) = (Vec::new(), Vec::new());
@@ -787,6 +881,7 @@ fn tab_selftest() {
                 Flow::Continue(e) => echo.extend_from_slice(&e),
                 Flow::Line(l) => lines.push(l),
                 Flow::Interrupt(e) => echo.extend_from_slice(&e),
+                Flow::Eof(e) => echo.extend_from_slice(&e),
             }
         }
         (echo, lines)
@@ -880,6 +975,59 @@ fn tab_selftest() {
             }
         }
         Err(()) => fails.push("⑧ 真源路径面不可用"),
+    }
+
+    // ⑨ 多字节退格整单元（F184）：`ab` 加 `中`(E4 B8 AD) 加 0x7f → 行回
+    //    `ab`、回显 = 入键 5 字节 + 三连 ×3（回擦格数 = 字节数——
+    //    berry-termio 尾段字节=格）；再 0x7f → 行 `a`、三连 ×1。
+    let mut ed = Editor::new();
+    let (e, _) = feed_all(&mut ed, &mut src, b"ab\xe4\xb8\xad\x7f");
+    if ed.line() != b"ab" || e.as_slice() != b"ab\xe4\xb8\xad\x08 \x08\x08 \x08\x08 \x08" {
+        fails.push("⑨ 多字节退格整单元");
+    }
+    let (e, _) = feed_all(&mut ed, &mut src, b"\x7f");
+    if ed.line() != b"a" || e.as_slice() != b"\x08 \x08" {
+        fails.push("⑨ 退格后续用");
+    }
+
+    // ⑩ 行帽整字符收拒（F184）：254 字节后 `中`(3B) 得 257 > 256 → 整字符
+    //    拒收（行长仍 254、零回显、续字节静默吞）；`é`(2B) 恰容 → 256；
+    //    其后 ASCII 与多字节一律静默（ASCII 到顶丢键旧律不变）。
+    let mut ed = Editor::new();
+    let fill = [b'a'; 254];
+    let (e, _) = feed_all(&mut ed, &mut src, &fill);
+    if ed.line().len() != 254 || e.len() != 254 {
+        fails.push("⑩ 行帽前导填充");
+    }
+    let (e, _) = feed_all(&mut ed, &mut src, b"\xe4\xb8\xad");
+    if ed.line().len() != 254 || !e.is_empty() {
+        fails.push("⑩ 行帽整字符拒收");
+    }
+    let (e, _) = feed_all(&mut ed, &mut src, b"\xc3\xa9");
+    if ed.line().len() != 256 || e.as_slice() != b"\xc3\xa9" {
+        fails.push("⑩ 行帽恰容字符放行");
+    }
+    let (e, _) = feed_all(&mut ed, &mut src, b"z\xe4\xb8\xad");
+    if ed.line().len() != 256 || !e.is_empty() {
+        fails.push("⑩ 行帽到顶静默");
+    }
+
+    // ⑪ 野续字节与残缺序列（F184）：`ab` 加野续字节 ×2 → 退格逐个弹、不
+    //    牵连 `b`；`中` 后野续字节 → 退格只弹野字节、`中` 完整；残缺
+    //    `E4 B8` → 一次退格整组弹。
+    let mut ed = Editor::new();
+    let (e, _) = feed_all(&mut ed, &mut src, b"ab\x80\x80\x7f\x7f");
+    if ed.line() != b"ab" || e.as_slice() != b"ab\x80\x80\x08 \x08\x08 \x08" {
+        fails.push("⑪ 野续字节逐个退格");
+    }
+    let (e, _) = feed_all(&mut ed, &mut src, b"\xe4\xb8\xad\x80\x7f");
+    if ed.line() != b"ab\xe4\xb8\xad" || e.as_slice() != b"\xe4\xb8\xad\x80\x08 \x08" {
+        fails.push("⑪ 野续字节不牵连前字符");
+    }
+    let mut ed = Editor::new();
+    let (e, _) = feed_all(&mut ed, &mut src, b"ab\xe4\xb8\x7f");
+    if ed.line() != b"ab" || e.as_slice() != b"ab\xe4\xb8\x08 \x08\x08 \x08" {
+        fails.push("⑪ 残缺序列成组退格");
     }
 
     if !fails.is_empty() {
@@ -1001,6 +1149,7 @@ fn int_selftest() {
         intent: 0,
         force_eager: false,
         env: &[],
+        boot_role: false,
     };
     let child = match spawn_rootfs_elf(rootfs_h(), &spec) {
         Ok(c) => c,
@@ -1195,11 +1344,14 @@ const EVS_PAYLOAD_1: [u8; 24] = {
 /// A2-3 netd RPC 底座：严格串行（请求-应答一一对应、无请求号——P6 A-6
 /// 纪律：**超时不重发**，晚到应答滞留队列只会毒化下一请求）。
 /// encode → send（满队 -EBUSY 阻塞等 WRITABLE 重试——libc console 同款；
-/// bsh 是 netd 队唯一发送者、串行 RPC 稳态至多 1 深在途）→ 应答阻塞帽
-/// 等 READABLE → recv 原长（应答形随 op 三分 Sid/Poll/Tcp，恰长 parse 归
-/// 调用方）。失败返 None——EVS 无降级续走（loud 死 = EVS ok 缺失 → smoke
-/// FAIL 兜底）。cap 按服务端 worst 路径 + 余量定值（P6 A-6「服务慢 ≠
-/// 服务死」：vnet RT/CLOSE 内帽 30s → client 侧 45s；快 op 10s）。
+/// 本函数只跑在 bsh 自己的端点上：登记成功（私有应答通道 1b）时 bsh 是
+/// 这条通道的唯一收发方，串行 RPC 稳态至多 1 深在途；回退态下 `netd`
+/// 是共享端，那条应答队列别的进程也读得到——「唯一」不成立，弃留的
+/// 迟到应答仍可能被邻居读走或读走邻居的）→ 应答阻塞帽等 READABLE →
+/// recv 原长（应答形随 op 三分 Sid/Poll/Tcp，恰长 parse 归调用方）。
+/// 失败返 None——EVS 无降级续走（loud 死 = EVS ok 缺失 → smoke FAIL 兜
+/// 底）。cap 按服务端 worst 路径 + 余量定值（P6 A-6「服务慢 ≠ 服务死」：
+/// vnet RT/CLOSE 内帽 60s → client 侧 90s；快 op 10s）。
 fn netd_rpc(netd: u32, req: ndp::TcpSReq<'_>, session: u32, cap_ns: u64) -> Option<Vec<u8>> {
     let mut buf = [0u8; ndp::REQ_S_LEN_MAX];
     let n = ndp::encode_tcp_s_request(&mut buf, req, session)?;
@@ -1502,12 +1654,14 @@ fn sleep_ms(ev: u32, mask: u64, ms: u64) {
 /// 铁律：串行 = 状态谓词零竞速）。生命周期：LISTEN → 每连接 {accept-wait
 /// → data-wait（CLOSED 旗 loud）→ DRAIN 收割逐字节对拍 → RT 回发（ACK
 /// 帽内 ST_OK）→ CLOSE(dsid)} ×2 → CLOSE(lsid) 撤表。netd gift 缺席
-/// （EFI/裸/无盘拓扑无 netdev）→ netd_h()==0 静默跳过；gift 在位而
-/// LISTEN 答 ST_NODEV（vnet deviceless serve——MMIO 窗在、netdev 缺席
-/// 的 B4 掉电相拓扑）→ 同口径静默跳过（拓扑真值，与装配侧同源）。失败
-/// eprintln + park（EVS ok 缺失 → smoke FAIL 兜底）。
+/// （EFI/裸/无盘拓扑无 netdev）→ `netd_cli_h()==0` 静默跳过（自验链上
+/// 的首个取用点即 bsh 的端点登记点——私有应答通道 1b，登记在 libc 内
+/// 完成，取到句柄时应答通道已决出）；gift 在位而 LISTEN 答 ST_NODEV
+/// （vnet deviceless serve——MMIO 窗在、netdev 缺席的 B4 掉电相拓扑）→
+/// 同口径静默跳过（拓扑真值，与装配侧同源）。失败 eprintln + park
+/// （EVS ok 缺失 → smoke FAIL 兜底）。
 fn evs_selftest() {
-    let netd = netd_h();
+    let netd = netd_cli_h();
     if netd == 0 {
         return;
     }
@@ -1529,8 +1683,8 @@ fn evs_selftest() {
     let lsid = match rep {
         Some(r) if r.st == ndp::ST_OK && r.sid != 0 => r.sid,
         // 无 NIC 拓扑（A2-3：MMIO 窗在而 netdev 缺席——B4 掉电相；vnet
-        // deviceless serve 应答）→ 静默跳过，与 netd_h()==0 同口径（EVS
-        // ok 结构性缺席 = 拓扑真值）。
+        // deviceless serve 应答）→ 静默跳过，与句柄缺席（netd_cli_h()==0）
+        // 同口径（EVS ok 结构性缺席 = 拓扑真值）。
         Some(r) if r.st == ndp::ST_NODEV => return,
         other => bail!("bsh: evs: listen bad {:?}", other.map(|r| (r.st, r.sid))),
     };
@@ -2004,10 +2158,14 @@ fn skt_selftest() {
                 }
                 break dfd;
             };
-            // recv 全长 250 逐字节对拍（POLL+DRAIN 在 libc 内）。四刀 F76
-            // 250B 起入站可拆 2×128 段——libc recv 按就绪量返回（首拉可短），
-            // 循环收齐到全长再对拍；放宽恰长 → 全长：ci==1 槽须能认出迟到
-            // 重发的 P0（下支）。
+            // recv 逐字节对拍（POLL+DRAIN 在 libc 内）。四刀 F76 250B 起入站
+            // 可拆 2×128 段——libc recv 按就绪量返回（首拉可短），循环收齐
+            // 到本连接全长（want.len()——250/24 各自适应，evs data-wait
+            // 「rbytes ≥ want.len()」同口径）；ci==1 收齐 24B 而前缀不符 P1
+            // = 迟到重发 P0 嫌疑，续收到 250 判活重复槽（下支）。原硬编码
+            // 「while n < 250」使 ci==1 (P1=24B) 收齐后永等余量 226B——host
+            // sendall(24B) 后等 echo，45s 单尝试帽烧穿重试的 SYN 又撞
+            // ACCEPT_Q_MAX 帽 = 双向死锁（conn0 恰 250B 不暴露）。
             let mut buf = [0u8; 250];
             let mut n = 0usize;
             let recv_dl = now() + 60_000_000_000;
@@ -2026,6 +2184,13 @@ fn skt_selftest() {
                     bail!("bsh: skt: c{} recv EOF after {}B", ci, n);
                 }
                 n += r as usize;
+                // 收齐本连接全长且（ci==1 时）前缀匹配 P1 → 普通闭环；
+                // ci==1 前缀不符 = P0 嫌疑，续收到 250 交下支判。
+                if n >= want.len()
+                    && !(ci == 1 && &buf[..want.len()] != want)
+                {
+                    break;
+                }
             }
             if ci == 1 && n == 250 && buf == EVS_PAYLOAD_0 {
                 // **活重复载荷槽**（evs ③ 同根同款，详见其注释）：client 45s
@@ -3435,6 +3600,7 @@ fn sig_selftest() {
         intent: 0,
         force_eager: false,
         env: &[],
+        boot_role: false,
     };
     let child = match spawn_rootfs_elf(rootfs_h(), &spec) {
         Ok(c) => c,
@@ -3553,62 +3719,6 @@ fn and_selftest(_vars: &mut Vec<(String, String)>, status: &mut i32) {
     }
 }
 
-/// 变量表查询（后写覆盖：`rev` 找最新——线性表 + 覆盖写，shell 变量量级）。
-fn get_var<'a>(vars: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    vars.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
-}
-
-/// `A=1` 赋值形检测（**原始** trimmed part 上——赋值优先于管道/命令分派；
-/// 值域可含 `|` 等语法字符，落表时才展开）：`[A-Za-z_][A-Za-z0-9_]*=`
-/// 前缀 → Some((name, value))。`echo X=1` 不匹配（名后非 `=`——扫描停在
-/// 空格）。
-fn assignment_of(s: &str) -> Option<(&str, &str)> {
-    let b = s.as_bytes();
-    if b.is_empty() || !(b[0].is_ascii_alphabetic() || b[0] == b'_') {
-        return None;
-    }
-    let mut j = 1;
-    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
-        j += 1;
-    }
-    if j < b.len() && b[j] == b'=' {
-        Some((&s[..j], &s[j + 1..]))
-    } else {
-        None
-    }
-}
-
-/// 变量名白名单整串校验（export 面刀 B1）：`[A-Za-z_][A-Za-z0-9_]*` 全串
-/// 匹配——`export K` 幂等确认形的入参闸（assignment_of 的名扫描段独立成
-/// 布尔面）。
-fn is_var_name(s: &str) -> bool {
-    let b = s.as_bytes();
-    !b.is_empty() && (b[0].is_ascii_alphabetic() || b[0] == b'_')
-        && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
-}
-
-/// 全导出集装配（export 面刀 B2，spawn 产点共用）：rev-unique 同名最新
-/// 胜出（get_var rev 找最新语义同源）、序按最后赋值先后。产物 = 预拼
-/// `KEY=VALUE` 字节串（String 无内嵌 NUL 面——env_blob 内嵌 NUL 断言按
-/// 构造不触）。全导出语义：vars 单表即导出集、无局部/导出二分——env
-/// 内建显示面（render_cmd 全表含覆盖史）与本函数（子件实收面 = 去重
-/// 导出集）分属显示与装配两语义（POSIX 偏差三笔记面）。
-fn build_export_set(vars: &[(String, String)]) -> Vec<Vec<u8>> {
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    // rev 扫描先见同名最新值——已收名（KEY= 尾界判等，前缀名 A/AB 不误撞）
-    // 的旧值跳过；收集完翻回 = 按最后赋值先后的正序。
-    for (k, v) in vars.iter().rev() {
-        if out.iter().any(|e| e.starts_with(k.as_bytes()) && e[k.len()] == b'=') {
-            continue;
-        }
-        let mut e = k.as_bytes().to_vec();
-        e.push(b'=');
-        e.extend_from_slice(v.as_bytes());
-        out.push(e);
-    }
-    out.reverse();
-    out
-}
 
 /// `$NAME` / `$?` / `$!` 展开（未定义变量 → 空串，sh 惯例）。v2.5 引号刀起
 /// 扫描本体退役——词法单源 berry-lex [`berry_lex::render`] 承载（扫描律字节
@@ -3639,99 +3749,6 @@ fn lex_vars<'a>(vars: &'a [(String, String)], status: i32) -> berry_lex::Vars<'a
     }
 }
 
-/// Item 组两端空白段剥离（`part.trim()` 的 Item 等价——Sep 集同冻结
-/// `char::is_whitespace`，零漂；引号内空白是 Word 字面非 Sep 不受动）。
-fn trim_sep(items: &[Item]) -> &[Item] {
-    let mut a = 0usize;
-    let mut b = items.len();
-    while a < b && matches!(items[a], Item::Sep(_)) {
-        a += 1;
-    }
-    while b > a && matches!(items[b - 1], Item::Sep(_)) {
-        b -= 1;
-    }
-    &items[a..b]
-}
-
-/// 链操作符（v2 B2：`&&`/`||` 边界扫描产物；脚本执行与分号注释刀起 `;`
-/// 入第三变体）。
-enum ChainOp {
-    /// `&&`：前段成功（status==0）才执行。
-    And,
-    /// `||`：前段失败（status!=0）才执行。
-    Or,
-    /// `;`：顺序执行（无条件闸——POSIX 2.9.3 顺序表：无条件顺序执行、
-    /// 终态取最后一条命令；闸只读 $? 不改）。
-    Seq,
-}
-
-/// 链切分（v2.5 引号刀起裸 `&&`/`||` 文本扫描退役——berry-lex Op(And)/
-/// Op(Or) Item 分组接替；操作符只在未引号区成 token，引号内 `&&` 是数据）。
-/// 脚本执行与分号注释刀起 Op(Semicolon) 入第三边界——产出 (组, 引导
-/// 操作符) 三元序列：首组 None（无条件执行）、后续组携带引导它的操作符，
-/// 与旧 split_chains 文本切片同构（`a&&&b` 余组 `&b`、`a|||b` 余组 `|b`
-/// ——单 `&`/`|` 词内字面不构成边界；纯函数——⑦ 对拍臂消费）。扁平单趟
-/// 与 POSIX 层级 list 顺序/短路等价（`;` 闸恒真只读 $?）；`;;`＝两枚、
-/// 前导/尾随 `;` 产空组——run_line 空组静默跳过（宽容偏差家族记面，
-/// case 语法挂 3.0）。
-fn chain_groups(items: &[Item]) -> Vec<(&[Item], Option<ChainOp>)> {
-    let mut out: Vec<(&[Item], Option<ChainOp>)> = Vec::new();
-    let mut start = 0usize;
-    let mut pending: Option<ChainOp> = None;
-    for (i, it) in items.iter().enumerate() {
-        let cop = match it {
-            Item::Op(Op::And) => Some(ChainOp::And),
-            Item::Op(Op::Or) => Some(ChainOp::Or),
-            Item::Op(Op::Semicolon) => Some(ChainOp::Seq),
-            _ => None,
-        };
-        if let Some(op) = cop {
-            out.push((&items[start..i], pending.take()));
-            pending = Some(op);
-            start = i + 1;
-        }
-    }
-    out.push((&items[start..], pending));
-    out
-}
-
-/// 赋值形检测（P3——首 Word 首 Piece 为 unquoted Lit 且词源文本起
-/// `^[A-Za-z_][A-Za-z0-9_]*=`；名扫描段沿用 [`assignment_of`] 单源）。
-/// 值域＝名后全部 Item（首词余段＋词后整段含 Sep——`A=1 > f` 值
-/// `"1 > f"` 保形）经 [`berry_lex::render`] **单次展开**（`RC=$?` 进时
-/// status 保形、`A="a b"` 值 a b 新增、`"A"=x` 首段 quoted 非赋值 → 落
-/// 裸名 not found POSIX 形）。返回 (名, 渲染值)；exec_bg 拒形仅消费
-/// Some/None。
-fn assignment_of_items(items: &[Item], v: &berry_lex::Vars) -> Option<(String, String)> {
-    // 首 Item 须 Word（Op/Sep 开头不是赋值形——旧文本扫描首字符非名字
-    // 字符即 None 的 Item 等价：`|B=1`/`>x=1` 不匹配、不跳 Op 找词）。
-    let first = match items.first()? {
-        Item::Word(w) => w,
-        _ => return None,
-    };
-    // 首段须 unquoted Lit（Var/引号段开头都不是赋值形）。
-    let Piece::Lit { text, quote } = first.pieces.first()? else {
-        return None;
-    };
-    if *quote != Quote::None {
-        return None;
-    }
-    let (name, lit_rest) = assignment_of(text)?;
-    // 值组：首 Lit 剩余段＋首词余 Piece 合成一词，再接词后全部 Item——
-    // render 串接即值（Sep 原字节保距）。
-    let mut pieces: Vec<Piece> = Vec::with_capacity(first.pieces.len());
-    if !lit_rest.is_empty() {
-        pieces.push(Piece::Lit {
-            text: lit_rest.to_string(),
-            quote: Quote::None,
-        });
-    }
-    pieces.extend(first.pieces[1..].iter().cloned());
-    let mut value = berry_lex::render(&[Item::Word(Word { pieces })], v);
-    value.push_str(&berry_lex::render(&items[1..], v));
-    Some((name.to_string(), value))
-}
-
 /// 一行命令：按 `&&`/`||`/`;` 边界切段顺序执行（v2 B2 起 `||` 入链——首段
 /// 无条件执行，后续段条件 = `&&` 需 status==0 / `||` 需 status!=0，左结合
 /// 跳过不终止：`a && b || c` 的 a 败后 b 跳过、c 照执行；脚本执行与分号
@@ -3749,7 +3766,9 @@ fn assignment_of_items(items: &[Item], v: &berry_lex::Vars) -> Option<(String, S
 /// split 无条件序贯会执行；POSIX 本形是语法错，两形都非错——现行=左起
 /// 闸的自然延伸）。
 /// v2.5 引号刀：strip_bg 迁 berry-lex 引号感知版（零引号输入逐字节恒等）；
-/// bg=false 后整行首道 [`berry_lex::lex`]——未闭合引号打 `bsh: unclosed
+/// 全栈遗漏清偿刀 F209：strip_bg 先按 lex 同律截掉词首注释再判尾 `&`
+/// （`a & # c` 后台；注释内的尾 `&` 仍不剥）；bg=false 后整行首道
+/// [`berry_lex::lex`]——未闭合引号打 `bsh: unclosed
 /// quote`＋status 2 不执行（单行拒；今日该输入类引号零语义零契约，续行
 /// 3.0 berry-line）；链切分换 [`chain_groups`]（Op(And/Or) 分组——引号内
 /// `&&`/`||` 是数据不切链）。
@@ -3809,13 +3828,15 @@ fn exec_one(
     exec_one_items(&items, vars, status, out, hist)
 }
 
-/// 单段命令（Item 形态——run_line 链分组直调面）：两端 Sep 剥离 → 赋值形
-/// 检测（首 Word 首 Piece unquoted Lit 起 `name=`；值＝余部 render **单次
-/// 展开**）→ unset（首词 word_texts——字面名不展开）→ export（首词
-/// word_texts＋Op 放行守卫）→ Op(Pipe) 管道 → Op(Redirect/Append) 重定向
-/// → render_cmd。检测序与谓词观测逐层保形（v2.5 起谓词从裸 contains 换
-/// Op 谓词——引号内操作符字节是数据）。返回段状态码：0 成功 / 2 usage /
-/// 126 spawn failed / 127 not found / run|pipe = 子进程真码（reap Err → 1）。
+/// 单段命令（Item 形态——run_line 链分组直调面）：两端 Sep 剥离后按
+/// [`berry_lex::split_assignments`] 四分类（F178，POSIX 2.9.1）。None 原样
+/// 分派；Legacy 是赋值词后紧跟操作符，值域吃整段余文（保持——`P=a|b`、
+/// `A=1 > f`）；Bare 逐词落表（`A=1 B=$A` 后词见前词）；Prefix 是赋值词后
+/// 跟命令词——命令词展开致空按纯赋值落表，特殊内建族（export、unset、
+/// source、`.`、exit）前的赋值持久，其余进临时导出集（只进该命令的环境、
+/// 不落 vars）。其余检测序在 [`exec_one_tail`]。返回段状态码：0 成功 / 2
+/// usage / 126 spawn failed / 127 not found / run|pipe = 子进程真码（reap
+/// Err → 1）。
 fn exec_one_items(
     part: &[Item],
     vars: &mut Vec<(String, String)>,
@@ -3827,86 +3848,335 @@ fn exec_one_items(
     if it.is_empty() {
         return 0;
     }
-    let v = lex_vars(vars, *status);
-    // 赋值（优先于管道——`P=a|b` 的 | 进值域；值 render 单次展开——
-    // `RC=$?` 进时 status 保形）。覆盖写 = 同名尾置（get_var rev 找最新）。
-    if let Some((name, value)) = assignment_of_items(it, &v) {
-        vars.push((name, value));
+    match berry_lex::split_assignments(it) {
+        berry_lex::AssignSplit::None => exec_one_tail(it, vars, status, out, hist, &[]),
+        berry_lex::AssignSplit::Legacy => {
+            let v = lex_vars(vars, *status);
+            // 覆盖写 = 同名尾置（get_var rev 找最新）；值 render 单次展开——
+            // `RC=$?` 进时 status 保形。
+            match assignment_of_items(it, &v) {
+                Some((name, value)) => {
+                    vars.push((name, value));
+                    0
+                }
+                // 结构性不可达（首词已判赋值形）——防御直通分派。
+                None => exec_one_tail(it, vars, status, out, hist, &[]),
+            }
+        }
+        berry_lex::AssignSplit::Bare => {
+            assign_words(it, vars, *status);
+            0
+        }
+        berry_lex::AssignSplit::Prefix { count, tail } => {
+            // 赋值词组（偶数下标 0、2……，不含尾 Sep）。
+            let assigns = &it[..2 * count - 1];
+            // 命令词的展开读 vars 原表（`X=1 echo $X` 输出空——POSIX 与 bash
+            // 同形）。
+            let head = berry_lex::command_head(tail, &lex_vars(vars, *status));
+            let special = match head {
+                // 命令名展开致空（`A=1 $空`）：无命令名结果，按纯赋值落表。
+                None => {
+                    assign_words(assigns, vars, *status);
+                    return 0;
+                }
+                Some(h) => matches!(h.name.as_str(), "export" | "unset" | "source" | "." | "exit"),
+            };
+            if special {
+                // 特殊内建族：赋值影响当前环境（POSIX 2.9.1），不走临时集。
+                assign_words(assigns, vars, *status);
+                return exec_one_tail(tail, vars, status, out, hist, &[]);
+            }
+            // 临时导出集：后词展开见前词——局部克隆表逐词追加；vars 原表
+            // 不动。
+            let mut base: Vec<(String, String)> = vars.clone();
+            let mut xenv: Vec<(String, String)> = Vec::with_capacity(count);
+            for w in assigns.iter().step_by(2) {
+                let Item::Word(w) = w else { continue };
+                if let Some((name, value)) =
+                    berry_lex::assignment_of_word(w, &lex_vars(&base, *status))
+                {
+                    base.push((name.clone(), value.clone()));
+                    xenv.push((name, value));
+                }
+            }
+            exec_one_tail(tail, vars, status, out, hist, &xenv)
+        }
+    }
+}
+
+/// 纯赋值落表：逐赋值词（偶数下标）展开后 push——每词展开前重取表，后词见
+/// 前词（`A=1 B=$A` 得 B 等于 1）。
+fn assign_words(items: &[Item], vars: &mut Vec<(String, String)>, status: i32) {
+    for w in items.iter().step_by(2) {
+        let Item::Word(w) = w else { continue };
+        if let Some((name, value)) = berry_lex::assignment_of_word(w, &lex_vars(vars, status)) {
+            vars.push((name, value));
+        }
+    }
+}
+
+/// export 臂的余文分类（纯函数——仓外挂具按符号抽出机检）。`args` 是 Head
+/// 的实参（展开后字段），`extra` 是其中出自命令词自身展开的字段（`$EX`，
+/// EX 的值是 `export K=V`——展开产物，只有字符串；其值按已展开字符串直
+/// 取、不再展开），`tail` 是命令词之后的有效项组（两端 Sep 剥离，展开后
+/// 不产字段的词项已由 [`export_effective_tail`] 剔除（只在因此多余时连带
+/// 剔除旁边一个分隔项）——赋值词组经 Item 面逐词展开落表）。分类序：Op
+/// （组内含管道或重定向族操作符——保持旧值域：赋值词起头时整段余文作值，
+/// 否则直接出臂；未引号
+/// 的 `2>`、`&>` 两形带重定向族操作符落本类、`<` 形落 Mixed，三形的字面
+/// 连同目标名都被吞进值，unset 臂则进名字域——F187 守卫排在三拦截臂之后，
+/// 对两臂不生效）→ Listing（args 为空或恰是 `-p`——展开为空的参数不算带
+/// 参，`export $空` 是裸 export）→ Assign（全是赋值词：`extra` 逐个是赋值
+/// 串、`tail` 是赋值词组〔Bare〕或为空）→ Mixed（首个是赋值词、其后还有
+/// 非赋值词）→ Name（恰一个合法名）→ Usage。赋值词的判法两面各按其源：
+/// `extra` 按字符串（[`berry_lex::assignment_of`]——展开产物没有引号出处），
+/// `tail` 按词项（[`berry_lex::is_assignment_word`] 经
+/// [`berry_lex::split_assignments`]——未引号 `name=` 起头；`export "K=V"`、
+/// `export $X` 仍是杂形 usage 2，F178 的 POSIX 2.9.1 判法不破）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportForm {
+    Op,
+    Listing,
+    Assign,
+    Mixed,
+    Name,
+    Usage,
+}
+
+fn export_form(has_op: bool, args: &[String], extra: &[String], tail: &[Item]) -> ExportForm {
+    if has_op {
+        return ExportForm::Op;
+    }
+    if args.is_empty() || (args.len() == 1 && args[0] == "-p") {
+        return ExportForm::Listing;
+    }
+    let split = berry_lex::split_assignments(tail);
+    let extra_all_assign = extra.iter().all(|a| berry_lex::assignment_of(a).is_some());
+    // tail 为空时 args 非空（Listing 已返），赋值词全在 extra。
+    let tail_all_assign = tail.is_empty() || matches!(split, berry_lex::AssignSplit::Bare);
+    if extra_all_assign && tail_all_assign {
+        return ExportForm::Assign;
+    }
+    let first_assign = extra
+        .first()
+        .map(|a| berry_lex::assignment_of(a).is_some())
+        .unwrap_or(!matches!(split, berry_lex::AssignSplit::None));
+    if first_assign {
+        return ExportForm::Mixed;
+    }
+    if args.len() == 1 && is_var_name(&args[0]) {
+        return ExportForm::Name;
+    }
+    ExportForm::Usage
+}
+
+/// export 臂的有效项组（纯函数）：命令词之后的项组里，展开后不产字段的
+/// 词项（未引号 `$E`，E 未设）剔除，其余原样。字段视图等价于把这个词从原
+/// 文里拿掉再读——两侧的分隔项原样留下，只有因此多余的那一个（连续两个分
+/// 隔项里的后者、组首或组尾的分隔项）连带剔除；分隔段不合并、只留前者
+/// （`K=V $E > f` 的值是 `V > f`，不是拿掉原文后的 `V  > f`），操作符也
+/// 不重新切分（`>$E>` 仍是两个重定向）。「词、分隔、词」的交替结构与字段视
+/// 图保持（`K=V $E> f` 得 `K=V > f`、`> $E f` 得 `> f`，都不粘连），
+/// [`berry_lex::split_assignments`] 与 [`assignment_of_items`] 照常消费。
+/// 判定用 [`berry_lex::fields`] 对单个词项求字段，结果为空即剔除；空引号
+/// 词产一个空字段，不剔除。操作符项原样保留。输入约定：两端 Sep 已剥离的
+/// 组（[`trim_sep`]）。
+fn export_effective_tail(tail: &[Item], v: &berry_lex::Vars) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::with_capacity(tail.len());
+    let mut i = 0usize;
+    while i < tail.len() {
+        let vanished = match &tail[i] {
+            Item::Word(w) => berry_lex::fields(&[Item::Word(w.clone())], v).is_empty(),
+            _ => false,
+        };
+        if !vanished {
+            out.push(tail[i].clone());
+            i += 1;
+            continue;
+        }
+        let prev_sep_or_start = out.is_empty() || matches!(out.last(), Some(Item::Sep(_)));
+        if matches!(tail.get(i + 1), Some(Item::Sep(_))) {
+            // 后邻是分隔项：只有它成了多余的那一个（前一项已是分隔项，或词
+            // 在组首）才连带剔除；词紧贴前面的操作符时保留——否则操作符与
+            // 后词粘连。
+            i += if prev_sep_or_start { 2 } else { 1 };
+        } else {
+            // 后邻是操作符或词在组尾：左侧分隔项只在组尾回收（紧邻操作符时
+            // 保留——否则前词与操作符粘连）。
+            if i + 1 == tail.len() && prev_sep_or_start {
+                out.pop();
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 单段命令分派（赋值已在前层处理）：unset → export → source → 不受支持的
+/// 重定向形（`2>`、`&>`、`<`）→ 管道 → 重定向 → render_cmd。三拦截臂的内建
+/// 身份取 [`berry_lex::command_head`] 的 `name`（展开后 fields 首字段——
+/// F193），余文一律取 `Head.rest`（args 的单空格拼接，与 [`render_cmd_items`]
+/// 同一口径：命令词自身多产的字段进余文——`EX="export K=V"` 后 `$EX` 落表、
+/// `C="cd /etc"` 后 `$C` 执行 cd /etc；行首展开致空的词不占位——`$E unset A`
+/// 臂看到的是 `unset A`）。unset 的名字域仍是命令词下标之后各项的
+/// word_texts 字面不展开（`unset $A` 按字面名；命令词自身多产的字段不进
+/// 名字域——`UN="unset A"` 后 `$UN` 无名可删、返 0）。export 臂按 args 分
+/// 类，赋值词组仍逐词展开落表。`xenv` = 临时导出集，透传到 spawn 产点与
+/// env/export 列显。返回段状态码同旧。
+fn exec_one_tail(
+    part: &[Item],
+    vars: &mut Vec<(String, String)>,
+    status: &mut i32,
+    out: &mut std::io::Stdout,
+    hist: &[Vec<u8>],
+    xenv: &[(String, String)],
+) -> i32 {
+    // 入口自 trim（防御）：两个调用方送进来的都已 trim（None 形是 trim 过的
+    // 组，Prefix 形的 tail 是 trim 过的组的后缀），此处再 trim 是零成本的
+    // 自保——保持「两端 Sep 剥离、首项是词或操作符」的组形
+    // （[`berry_lex::split_assignments`] 的输入约定同形）；现行带参判据是
+    // 展开后的字段数，与首词之后有没有词项无关。
+    let it = trim_sep(part);
+    if it.is_empty() {
         return 0;
     }
+    let head = berry_lex::command_head(it, &lex_vars(vars, *status));
+    let first = head.as_ref().map(|h| h.name.as_str()).unwrap_or_default();
+    // 命令词下标（command_head 为 None 时无臂命中，取 0 只为切片合法）。
+    let cmd_idx = head.as_ref().map(|h| h.cmd_idx).unwrap_or(0);
     // unset（v2 B3；与赋值同优先层——render_cmd 签名持 &vars 不可变，变量
-    // 删减落 exec_one）。首词 word_texts 匹配（剥引号不展开——`unset $A`
-    // 按字面名零漂、`unset 'A'` 新增可用）；裸 `unset` = 无操作 0；余词
-    // 逐名字面 `retain` 全删（Op 融合字面并入——`unset A|B` 一名保距）；
-    // 未定义名静默 0（POSIX 形）。env 显示面零改动（vars 表即源）。
-    let wt = berry_lex::word_texts(it);
-    if wt.first().map(String::as_str) == Some("unset") {
-        for name in &wt[1..] {
+    // 删减落 exec_one）。首词身份取展开后首词；名字域取命令词之后各项的
+    // word_texts（剥引号不展开——`unset $A` 按字面名零漂、`unset 'A'` 新增
+    // 可用）；裸 `unset` = 无操作 0；余词逐名字面 `retain` 全删（Op 融合
+    // 字面并入——`unset A|B` 一名保距；重定向目标名与管道段名也按字面进
+    // 名字域——`unset A > X` 连带删名为 X 的变量、`unset A | X` 删 A、`|`、
+    // X 三名，未引号的 `2>`、`&>`、`<` 三形同被本臂吞进名字域而不报 F187
+    // 的 usage 行——守卫排在三拦截臂之后）；未定义名静默 0（POSIX 形）。
+    // env 显示面零改动（vars 表即源）。
+    if first == "unset" {
+        let wt = berry_lex::word_texts(&it[cmd_idx + 1..]);
+        for name in &wt {
             vars.retain(|(k, _)| k != name);
         }
         return 0;
     }
-    // export 前缀臂（export 面刀 B1 第 21 内建；首词 word_texts 匹配）。
-    // 三形：`export K=V` = 赋值（assignment_of_items 同法——**值域可含
-    // 引号内 `|`/`>`**——`export K="a>b"` 不再放行重定向、落赋值新增正确
-    // 形；未引号 `export K=V > f` 与 `A=1 > f` 同形记面：不落管道/重定向）；
-    // `export K`（合法名）= 幂等确认 0；杂形 usage 2。**列显形与重定向/
-    // 管道形不入本臂**：裸 `export`/`export -p` 与含 Op(Pipe/Redirect/
-    // Append) 的形直落后续检测（B1 承诺——`env > f` 同走 do_redirect；
-    // `export K > f` 落重定向臂后 render_cmd 无 `export K` 匹配 → 裸名
-    // 派发 127（记面——杂形如实））。
-    if wt.first().map(String::as_str) == Some("export") {
-        let first_idx = it
-            .iter()
-            .position(|x| matches!(x, Item::Word(_)))
-            .expect("首词在位（trim_sep 非空组首必 Word）");
-        let rest = trim_sep(&it[first_idx + 1..]);
-        if let Some((name, value)) = assignment_of_items(rest, &v) {
-            vars.push((name, value));
-            return 0;
-        }
-        let has_op = rest.iter().any(|x| {
+    // export 前缀臂（export 面刀 B1 第 21 内建；首词身份同上）。余文按 Head
+    // 的 args 判定，分类在 [`export_form`]（六类依次：Op、Listing、Assign、
+    // Mixed、Name、Usage），项组取有效项组 [`export_effective_tail`]——展开
+    // 后不产字段的词项（未引号 `$E`，E 未设）剔除，只在因此多余时连带剔除
+    // 旁边一个分隔项，与「展开为空的参数不算带参」同口径（`export A=1 $E
+    // B=2` 是 Assign，A 得 1、B 得 2；剔除前被判 Mixed，A 得 `1  B=2` 且 B
+    // 不落表）。Op 形保持旧值域——**原项组**以赋值词起头时整段余文作值
+    // （[`assignment_of_items`]：`export K=V > f`、`export P=a|b` 与 `A=1 >
+    // f` 同形记面，不落管道/重定向；**值域可含引号内 `|`/`>`**——
+    // `export K="a>b"` 落赋值；未引号的 `2>`、`&>` 两形同落本类、`<` 形落
+    // Mixed，字面连同目标名被吞进值而不报 F187 的 usage 行），值取有效项
+    // 组（`export K=V $E > f` 在 E 未设时 K 得 `V > f`，与不带 `$E` 同值）；
+    // 原项组不以赋值词起头（含消失词置前的形——`export $E K=V > f`）则直接
+    // 出臂落后续检测，行为与不带消失词时不同形但逐形不动（B1 承诺——
+    // `env > f` 同走 do_redirect；`export K > f` 落重定向臂后 render_cmd 无
+    // `export K` 匹配 → 裸名派发 127，记面如实）。Assign
+    // 形逐词落表、后词见前词（F178 多赋值子形——原把 `Y=2` 整段吞进 X 的
+    // 值）：命令词自身多产的字段先按字符串落表（值按已展开字符串直取、不
+    // 再展开——`EX='export A=1 B=$A'` 后 `$EX` 的 B 得字面 `$A`；双引号形
+    // 里 `$A` 在给 EX 赋值那一刻已展开一次，B 得的是展开后的值），其后的
+    // 赋值词组经 [`assign_words`] 逐词展开。Mixed 形（`export K=V name`）
+    // 保持旧值域——首个赋值的值是它自己的值加其余余文。`export K`（合法
+    // 名）= 幂等确认 0；杂形 usage 2。
+    if first == "export" {
+        let v = lex_vars(vars, *status);
+        // 命令词之后的项组（两端 Sep 剥离）——有效项组的原料，也是 Op 形的
+        // 取值门槛（首词是不是赋值词看它）。
+        let tail = trim_sep(&it[cmd_idx + 1..]);
+        // 有效项组——分类面与 Op、Assign、Mixed 三形的取值面。
+        let eff = export_effective_tail(tail, &v);
+        // `first == "export"` 蕴含 head 为 Some；None 只在结构上不可达的防御
+        // 面，按空实参处理。
+        let args: &[String] = head.as_ref().map(|h| h.args.as_slice()).unwrap_or(&[]);
+        // 命令词项单独产出的字段去掉命令名——命令词自身多产的字段。
+        let own = berry_lex::fields(&it[cmd_idx..=cmd_idx], &v);
+        let extra: &[String] = own.get(1..).unwrap_or(&[]);
+        let has_op = it.iter().any(|x| {
             matches!(
                 x,
                 Item::Op(Op::Pipe) | Item::Op(Op::Redirect) | Item::Op(Op::Append)
             )
         });
-        if !has_op {
-            let rwt = berry_lex::word_texts(rest);
-            if rwt.is_empty() || (rwt.len() == 1 && rwt[0] == "-p") {
-                // 裸形/`-p` 列显形 → 放行落 render_cmd 精确匹配。
-            } else if rwt.len() == 1 && is_var_name(&rwt[0]) {
-                return 0; // 幂等确认（未赋值保持未赋值——全导出语义坍缩记面）
-            } else {
+        match export_form(has_op, args, extra, &eff) {
+            ExportForm::Op => {
+                // 取值门槛看原项组首词是不是赋值词，值取有效项组。消失词置前
+                // 的形（`export $E K=V > f`、`export $E K=V 2> f`、
+                // `export $E K=V | f`）照旧出臂落后续检测——F187、F188 的拒形
+                // 不因 `$E` 未设而被静默吞进值。
+                let led_by_assign = tail.first().is_some_and(|x| {
+                    matches!(x, Item::Word(w) if berry_lex::assignment_of_word(w, &v).is_some())
+                });
+                if led_by_assign {
+                    if let Some((name, value)) = assignment_of_items(&eff, &v) {
+                        vars.push((name, value));
+                        return 0;
+                    }
+                }
+            }
+            ExportForm::Listing => {
+                // 裸形/`-p`/展开致空形 → 放行落 render_cmd 列显臂。
+            }
+            ExportForm::Assign => {
+                for a in extra {
+                    if let Some((name, value)) = berry_lex::assignment_of(a) {
+                        vars.push((name.to_string(), value.to_string()));
+                    }
+                }
+                assign_words(&eff, vars, *status);
+                return 0;
+            }
+            ExportForm::Mixed => {
+                // 首个赋值是命令词自身多产的字段（`$EX name`）：值 = 自身值
+                // 加单空格加其余 args 的拼接。
+                if !extra.is_empty() {
+                    if let Some((name, own_val)) = berry_lex::assignment_of(&extra[0]) {
+                        vars.push((name.to_string(), format!("{} {}", own_val, args[1..].join(" "))));
+                    }
+                    return 0;
+                }
+                // 项组形（`export K=V name`）：旧值域整段——首词的值加其后
+                // 各项的 render。
+                if let Some((name, value)) = assignment_of_items(&eff, &v) {
+                    vars.push((name, value));
+                }
+                return 0;
+            }
+            ExportForm::Name => return 0, // 幂等确认（未赋值保持未赋值——全导出语义坍缩记面）
+            ExportForm::Usage => {
                 writeln!(out, "usage: export K=V | export K | export（列显）").unwrap();
                 return 2;
             }
         }
     }
-    // source/.（脚本执行与分号注释刀·第 26/27 内建；首词 word_texts 匹配
-    // ——POSIX dot 正名 `.`＋bash 别名 source 双名同臂）。POSIX dot 语义：
-    // bsh 无子 shell，当前上下文逐行 run_line（vars/status 直接共享调用方
-    // 壳——赋值/展开/`$?` 全落本壳，零机制新增）；单参形门序镜像 cat 三段
-    // 门（多参/含 Op 融合字面形如 `source f | x`/`source f > g` 的 rest
-    // 渲染多词 → valid_path 拒 usage 2——unset/export 拦截臂家族同形
-    // 记面）；参数经 render 单次展开（`source $F` 同 cat 面）。分发在此
-    // 非 render_cmd（需 &mut vars/&mut status——render_cmd 签名持只读
-    // 借用）。
-    if wt.first().map(String::as_str) == Some("source")
-        || wt.first().map(String::as_str) == Some(".")
-    {
-        let first_idx = it
-            .iter()
-            .position(|x| matches!(x, Item::Word(_)))
-            .expect("首词在位（trim_sep 非空组首必 Word）");
-        let rest = trim_sep(&it[first_idx + 1..]);
-        let arg = berry_lex::render(rest, &v);
-        return source_output(arg.trim(), vars, status, out, hist);
+    // source/.（脚本执行与分号注释刀·第 26/27 内建；首词身份同上——POSIX
+    // dot 正名 `.`＋bash 别名 source 双名同臂）。POSIX dot 语义：bsh 无子
+    // shell，当前上下文逐行 run_line（vars/status 直接共享调用方壳——赋值/
+    // 展开/`$?` 全落本壳，零机制新增）；实参取 Head.rest（args 的单空格拼接
+    // ——与单参族同口径，命令词自身多产的字段进实参；`source $F` 同 cat
+    // 面）。单参形门序镜像 cat 三段门：多参与含 Op 的形（`source f | x`、
+    // `source f > g`——Op 融合字面进字段，rest 成 `f | x`）由 valid_path 拒
+    // usage 2。分发在此非 render_cmd（需 &mut vars/&mut status——render_cmd
+    // 签名持只读借用）。
+    if first == "source" || first == "." {
+        let arg = head.as_ref().map(|h| h.rest.as_str()).unwrap_or_default();
+        return source_output(arg, vars, status, out, hist);
+    }
+    // 不受支持的重定向形（F187：`2>`、`&>`、`<` 三形）：赋值与三拦截臂之后、
+    // 管道之前（拦截臂先于管道与重定向检测的有意设计不破）；展开产物与引
+    // 内字节是数据不报。
+    if let Some(form) = berry_lex::unsupported_redirect(it) {
+        writeln!(out, "usage: 不支持 {} 重定向（仅 > 与 >>）", form).unwrap();
+        return 2;
     }
     // 管道（Op 谓词——仅未引号区成 token；展开产物永为数据：`P=a|b` 后
     // `echo $P` 的 items 零 Op，`grep "a|b"` 引号内 | 不切管道）。
     if it.iter().any(|x| matches!(x, Item::Op(Op::Pipe))) {
-        return do_pipe_items(it, vars, *status, out);
+        return do_pipe_items(it, vars, *status, out, xenv);
     }
     // 重定向（Op(Redirect/Append) 谓词，同纪律；`|`+`>` 组合先撞管道分支
     // ——B4 起段切词含 args：`a | b > c` 的 `>` `c` 成段 b 的参数而非
@@ -3917,18 +4187,21 @@ fn exec_one_items(
         .iter()
         .any(|x| matches!(x, Item::Op(Op::Redirect) | Item::Op(Op::Append)))
     {
-        return do_redirect_items(it, vars, *status, out, hist);
+        return do_redirect_items(it, vars, *status, out, hist, xenv);
     }
-    let (data, code) = render_cmd_items(it, vars, *status, out, hist);
+    let (data, code) = render_cmd_items(it, vars, *status, out, hist, xenv);
     out.write_all(&data).unwrap();
     out.flush().unwrap();
     code
 }
 
 /// B2 `&` 后台执行面（作业控制 v2）：strip_bg 剥离后的整行进此——检测序
-/// 镜像 [`exec_one`] 先例，**全部在原始文本上**（操作符识别纪律）。拒形
-/// 五类各一行诊断码 1：赋值（进程内落表无 spawn 面）、`&&`/`||` 链
-/// （split_chains 多段形——整链异步需子壳面，POSIX list 语义偏差记面挂
+/// 镜像 [`exec_one`] 先例，拒形谓词全在 [`berry_lex::lex`] 的 Item 流上
+/// （操作符识别纪律：操作符只在未引号的源文本上成 token，展开产物是
+/// 数据）。拒形五类各一行诊断码 1（另：不受支持的重定向形 `2>`/`&>`/`<`
+/// 码 2、内建拒形首词取展开后 fields——全栈遗漏清偿刀，见
+/// [`exec_bg_items`]）：赋值（进程内落表无 spawn 面）、`&&`/`||`/`;` 链
+/// （[`chain_groups`] 多段形——整链异步需子壳面，POSIX list 语义偏差记面挂
 /// 3.0）、`|` 管道与 `>` 重定向（一棵 Job＝一条完整管道的机制归 3.0 刀
 /// 12）、首词内建（`run` 除外——内建在 bsh 进程内执行无 spawn 面，v1 无
 /// fork/线程，sleep 进程内自睡造线程即脚枪）；console 缺席（后台 stdout
@@ -3958,12 +4231,16 @@ fn exec_bg(
     exec_bg_items(&items, rest.trim(), vars, status, out)
 }
 
-/// B2 `&` 后台执行面（Item 形态）：拒形五类谓词 token 化（赋值形/含链
-/// Op(And|Or)/含 Op(Pipe)/含重定向族 Op/首词 word_texts 内建非 run——五条
-/// 诊断文案与码逐字节保形；引号内操作符字节是数据不触发拒形）；通过面
+/// B2 `&` 后台执行面（Item 形态）：拒形谓词 token 化（赋值形、链形〔含
+/// Op(And|Or|Semicolon)——`a ; b &` 同拒〕、含 Op(Pipe)、含重定向族 Op 四类
+/// 码 1；不受支持的重定向形 `2>`、`&>`、`<` 码 2 同前台；首词内建非 run 码
+/// 1——引号内操作符字节是数据不触发拒形）；内建拒形的首词取展开后的 fields
+/// 首字段（F216——`$X 1 &` 不再绕过；`"sleep" 1 &` 引号面照拒）。通过面
 /// [`berry_lex::fields`] 两分类（run 形 target=fields[1]、裸名 fields[0]＋
 /// args——`hexyl "a b" &` 新增可用；展开空吞词返 0 保形）；console/表满
-/// 拒不动；spawn/登记/回显/$! 面零改。
+/// 拒不动；spawn/登记/回显/$! 面零改。后台路恒拒赋值形，故子件环境恒不
+/// 带临时导出集。F191：取号前 [`job_sweep_mode`] 回收已退作业——通知随
+/// [`int_armed`]。
 fn exec_bg_items(
     items: &[Item],
     raw: &str,
@@ -3976,10 +4253,16 @@ fn exec_bg_items(
         return 0; // 防御面（strip_bg true 路径结构性恒非空）
     }
     let v = lex_vars(vars, status);
+    let words = berry_lex::fields(it, &v);
     // 赋值（首词 NAME= 形，优先序同 exec_one——值域保持，拒绝在语法层之后）。
     if assignment_of_items(it, &v).is_some() {
         writeln!(out, "bsh: &: 赋值不可后台").unwrap();
         return 1;
+    }
+    // 不受支持的重定向形：语法层拒，码同前台（2）。
+    if let Some(form) = berry_lex::unsupported_redirect(it) {
+        writeln!(out, "usage: 不支持 {} 重定向（仅 > 与 >>）", form).unwrap();
+        return 2;
     }
     // 链形：Op(And)/Op(Or)/Op(Semicolon)（`a && b &` 只异步末段的半阻塞语义
     // 拒绝整链，裁决 1——引号内 `&&` 是数据不触发；脚本执行与分号注释刀起
@@ -4004,10 +4287,10 @@ fn exec_bg_items(
         writeln!(out, "bsh: &: 重定向不可后台（仅单段外部命令）").unwrap();
         return 1;
     }
-    // 内建（run 除外——run 走通过面 run 形分类）；首词 word_texts（剥引号
-    // 不展开——`"sleep" 1 &` 引号面照拒）。
-    let first = berry_lex::word_texts(it).first().cloned().unwrap_or_default();
-    if first != "run" && BUILTINS.contains(&first.as_str()) {
+    // 内建（run 除外——run 走通过面 run 形分类）；首词取展开后的 fields 首
+    // 字段（F216——与 render_cmd 内建身份同源；引号词剥引号后照判）。
+    let first = words.first().map(String::as_str).unwrap_or("");
+    if first != "run" && BUILTINS.contains(&first) {
         writeln!(out, "bsh: {}: 内建不可后台", first).unwrap();
         return 1;
     }
@@ -4016,6 +4299,13 @@ fn exec_bg_items(
         writeln!(out, "bsh: &: 无控制台输出端").unwrap();
         return 1;
     }
+    // F191：取号之前回收已退作业（poll TERMINATED 命中即出表加有界收割）。
+    // 脚本与 source 循环逐行直调 run_line、没有 interactive Line 臂的通报点
+    // ——此前已退作业占号到脚本末，顺序第 9 条 `cmd &` 即 too many jobs
+    // （JOBS_MAX 从并发帽退化成单脚本累计帽）。通报随会话态：交互态（含
+    // 交互 source）照打 Done 行——Line 臂扫荡后微秒窗内退出的作业通报不丢；
+    // 非交互态静默。
+    job_sweep_mode(out, int_armed());
     // 表满（alloc_id None 在 spawn 前拒——不死 shell）。
     let ids: Vec<u32> = jobs().iter().map(|j| j.n).collect();
     let Some(n) = berry_jobs::alloc_id(&ids) else {
@@ -4024,7 +4314,6 @@ fn exec_bg_items(
     };
     // 通过面：fields 两分类（镜像 render_cmd run 臂/裸名臂形态——展开产物
     // 只是数据不当语法重解析，纪律同 exec_one）。
-    let words = berry_lex::fields(it, &v);
     if words.is_empty() {
         return 0; // 展开后空（如 `$空变量 &`）——POSIX 异步空列表自身状态 0（与
         // run_line 空段跳过不碰 status 的语义不同——bg 段已定形，如实记面）
@@ -4055,7 +4344,22 @@ fn exec_bg_items(
     // v2 限制记面：后台作业无 fs 访问（需 fs 的作业走前台；bg fs 面随
     // fsmgr 多会话化另刀）。stdin 恒 EOF（/dev/null 语义）。
     let argv: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
-    let env_kv = build_export_set(vars);
+    // 赋值形已在语法层拒——临时导出集恒空。
+    // F219：后台作业的 stdout 是壳自己的 stdout 端（下面 `stdout: console_h()`）。
+    // 前台子壳（`bsh 脚本`）的 stdout 是祖壳手里的采集通道，它的后台作业因此
+    // 与子壳共用这条通道——后台作业自退时 libc 的 exit 族补发的零长 EOF 落在
+    // 这里，祖壳的收集把它当成本命令输出的终了：其后子壳的输出全丢，子壳还
+    // 得在回收前置等待帽内退完，否则被收杀（零长消息分不出写者）。环境里带
+    // 静默标记，libc 据此不发。那个端共三形：内核 console（串口控制台下的
+    // 交互壳，零长消息无人当 EOF 读，静默零漂移）、祖壳的采集对（本条）、
+    // berry-term 的采集对（GUI 终端把零长消息当子壳退出，后台作业一自退
+    // 终端就误判 `bsh exited`——一并修掉）。装配走 [`bg_env_set`]：环境
+    // 满帽（16 项或 256 字节）时先被截掉的是标记、不挤真变量，此时打一行诊
+    // 断再照常 spawn——静默不生效是登记在册的边界，不当静默失效。
+    let env_kv = bg_env_set(vars);
+    if env_kv.last().is_none_or(|e| e != BG_EOF_MUTE_ENV) {
+        writeln!(out, "[bsh: &: 环境满帽，后台作业未带 EOF 静默标记——其自退可能截断本命令的输出]").unwrap();
+    }
     let env_set: Vec<&[u8]> = env_kv.iter().map(|e| e.as_slice()).collect();
     let spec = SpawnSpec {
         name: full.as_bytes(),
@@ -4072,6 +4376,7 @@ fn exec_bg_items(
         intent: 0,
         force_eager: false,
         env: &env_set,
+        boot_role: false,
     };
     match spawn_rootfs_elf(rootfs_h(), &spec) {
         Ok(child) => {
@@ -4093,36 +4398,109 @@ fn exec_bg_items(
     }
 }
 
-/// 内建名单单源（命令行体验刀：render_cmd if-else 链的隐式知识升 const）
-/// ——两消费同表：`type` 内建身份查询 / RealSrc Tab 命令位候选。help 文案
-/// 由 [`HELP_LINES`] 承载，cli_selftest ④ 断言「BUILTINS 每名 ∈ HELP_LINES」
-/// 执法（名单或文案单边漂移即红）。分发序本身仍是 render_cmd 的 if-else
-/// （行为面独立——名单只答「是不是内建」）。作业控制 v2 刀 21→23
+/// 三处字面量与 libc 的键逐字节绑定：漂移即编译红。libc 侧的键是 NUL 结尾
+/// 字节串，本侧是「键＝1」的整项与裸键名。
+const _: () = {
+    let key = berry_libc::io::STDOUT_EOF_MUTE_KEY;
+    let name = BG_EOF_MUTE_NAME.as_bytes();
+    let n = name.len();
+    assert!(key.len() == n + 1 && key[n] == 0);
+    assert!(BG_EOF_MUTE_ENV.len() == n + 2 && BG_EOF_MUTE_ENV[n] == b'=' && BG_EOF_MUTE_ENV[n + 1] == b'1');
+    let mut i = 0;
+    while i < n {
+        assert!(key[i] == name[i] && BG_EOF_MUTE_ENV[i] == name[i]);
+        i += 1;
+    }
+};
+
+/// 内建名单单源（命令行体验刀：内建分派链的隐式名单升 const）
+/// ——多消费同表：`type` 内建身份查询 / RealSrc Tab 命令位候选 / 后台与
+/// 管道段的内建拒形（[`exec_bg_items`]、[`push_seg`]）。help 文案由
+/// [`HELP_LINES`] 承载，cli_selftest ④ 以段首名双向探针执法（每名必须是
+/// 某段的段首名、每段段首名必须属本表或 [`HELP_SYNTAX_HEADS`]——名单或
+/// 文案单边漂移即红）。分发是 [`render_cmd_items`] 的 match 臂，
+/// 三拦截臂（[`exec_one_tail`]）与后台拒形同取展开后 fields 首字段为命令
+/// 名（行为面独立——名单只答「是不是内建」）。作业控制 v2 刀 21→23
 /// （jobs/kill）；进程账读口 op4 刀 24→25（ps——裸 ps 从外部 bin/ps〔RPC
 /// 账本〕转内核真源内建；bin/ps 留 rootfs 供显式路径/run 档，两账本互补
 /// 非竞合）；脚本执行与分号注释刀 25→27（source/.——POSIX dot 正名 `.`
 /// ＋bash 别名 source 双名同臂；Tab/type/exec_bg 内建拒经 contains 自动
-/// 收编；分发点在 exec_one_items 拦截臂〔需 &mut vars/status〕非
-/// render_cmd if-else）。
+/// 收编；分发点在 [`exec_one_items`] 的拦截臂 [`exec_one_tail`]〔需 &mut
+/// vars/status〕，不在 [`render_cmd_items`] 的 match 臂）。
 const BUILTINS: &[&str] = &[
     "help", "exit", "env", "export", "echo", "run", "cat", "ls", "mkdir", "rm", "cd", "pwd",
     "inputpoll", "clear", "uname", "uptime", "sleep", "type", "history", "dmesg", "unset", "jobs",
     "kill", "free", "ps", "source", ".",
 ];
 
-/// help 文案四行（A60：192B 控制台原子消息帽——单行装不下全清单，逐条
-/// 拆行各 ≤192B；命令行体验刀 12→19 内建（dmesg 追补第 19 件）后再拆第三行，同帽纪律；
-/// v2 B 域起补 `||`/`>>`/unset 语法面；export 面刀第 21 件 export K=V；
-/// 作业控制 v2 刀补 jobs/kill %n 与 `cmd &` 语法面；v2.5 引号刀补引号
-/// 短句；进程账读口 op4 刀补第 25 件 ps〔进程账〕；脚本执行与分号注释刀
-/// 拆第四行——source/.、`A ; B`、词首 `#` 注释、`$0`、`bsh <file>`）。
-/// 与 [`BUILTINS`] 的名单一致性由 cli_selftest ④ 执法（每名必须出现）。
-const HELP_LINES: [&str; 4] = [
-    "bsh 内建：help | echo <text> | env | export K=V | run <name> | cat <file> | ls | ls <dir> | mkdir <dir> | rm <path> | cd <dir> | pwd | inputpoll",
-    "…续：| clear | uname | uptime | sleep <s> | type <name> | history | dmesg | unset <name> | A | B（rootfs 管道，段可带参）| A && B | A || B | A > file | A >> file | exit",
-    "……续：| 裸名 = bin/<name> 派发（C-2a uu 家族）| jobs | kill %n | cmd &（后台）| free（RAM 面板）| ps（进程账）| 'x' 全字面 | \"x\" 保空格",
-    "……续：| source <file> = . <file>（当前上下文装载）| A ; B（顺序执行）| # 词首注释至行尾 | $0（shell 名）| bsh <file>（脚本执行）",
+/// help 文案六行（A60 的行体帽 191B——行加尾随换行不超过 console_write 的
+/// 192B 分片；cli_selftest ④ 逐行断言。F210 起六行经数据面一次写出，分片
+/// 按整块切，「一行恰一条消息」不再是保证面，帽只是 help 文案的尺寸契约）。
+/// 全栈遗漏清偿刀 4→6：第 1 行补 `echo [-n]`、`run <name> [args]`、路径前导
+/// `/` 与 `..`；第 2 行补 sleep 帽；第 3 行补「管道仅外部命令、内建写
+/// run <名>（逃生口）」与 `2>`/`&>`/`<` 不支持（原 `裸名` 段的出处标签
+/// 让位给逃生口提示）；第 4 行 `exit [n]`；第 5 行 dot 与 source 分段、裸
+/// 赋值与赋值前缀；第 6 行 `$NAME`/`$?`/`$!` 与 inputpoll 探针语义。与
+/// [`BUILTINS`] 的双向一致性由 cli_selftest ④ 探针执法
+/// （[`help_segments`]/[`help_seg_head`]/[`HELP_SYNTAX_HEADS`]）。
+const HELP_LINES: [&str; 6] = [
+    "bsh 内建：help | echo [-n] <text> | env | export K=V | run <name> [args] | cat <file>（可带前导 /）| ls | ls <dir> | mkdir <dir> | rm <path> | cd <dir>（可用 .. 与 /）| pwd",
+    "…续：| clear | uname | uptime | sleep <s>（0..=60 整秒）| type <name> | history | dmesg | unset <name> | free（RAM 面板）| ps（进程账）",
+    "……续：| 裸名 = bin/<name> 派发 | jobs | kill %n | cmd &（后台）| A | B（rootfs 管道，段可带参，仅外部命令，内建写 run <名>）| 2> &> < 不支持（usage 2）",
+    "……续：| A && B | A || B | A ; B（顺序执行）| A > file | A >> file | # 词首注释至行尾 | 'x' 全字面 | \"x\" 保空格 | exit [n]（n = 0..=255）",
+    "……续：| . <file>（POSIX dot）| source <file>（当前上下文装载，同 . <file>）| bsh <file>（脚本执行）| A=1（赋值）| A=1 cmd（只进该命令的环境）",
+    "……续：| $NAME（变量展开，未设为空）| $?（上条状态码）| $!（最近后台作业号）| $0（shell 名）| inputpoll（输入探针，交互态无事件时阻塞）",
 ];
+
+/// help 文案分段视图（④ 双向探针单源）：逐行按 `|` 切段，首段剥
+/// `bsh 内建：` 前缀，以 `续：` 结尾的首段整段丢弃，各段两端 trim，空段
+/// 不收。
+fn help_segments() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for line in HELP_LINES {
+        for (i, seg) in line.split('|').enumerate() {
+            let mut seg = seg.trim();
+            if i == 0 {
+                seg = seg.strip_prefix("bsh 内建：").unwrap_or(seg);
+                if seg.ends_with("续：") {
+                    seg = "";
+                }
+            }
+            if !seg.is_empty() {
+                out.push(seg);
+            }
+        }
+    }
+    out
+}
+
+/// 语法说明段的段首词白名单（文案新增语法段时同批加名；命令段的段首名
+/// 必须在 `BUILTINS`）。
+const HELP_SYNTAX_HEADS: &[&str] = &[
+    "A", "B", "bsh", "cmd", "裸名", "'x'", "\"x\"", "#", "$NAME", "$?", "$!", "$0", "2>",
+];
+
+/// `exit` 内建落地：实参解析 → 诊断与退出码 → `job_exit_sweep`（活作业
+/// terminate(129) 加有界收割——B5）→ 真退出。`rest` = 内建名之后的余文
+/// （空串即裸 `exit`）。裸 `exit` 取当前 `$?`（POSIX 无参语义——`status`
+/// 是本命令执行前的 `$?`）。非法实参打 usage 行后以 2 退出（POSIX 特殊
+/// 内建出错——非交互 shell 须退；交互态同退——bash 本真行为）。
+fn exit_arm(rest: &str, status: i32, out: &mut std::io::Stdout) -> ! {
+    let code = match exit_code_of(rest) {
+        Ok(None) => status,
+        Ok(Some(n)) => n,
+        Err(()) => {
+            writeln!(out, "usage: exit [n]（0..=255）").unwrap();
+            2
+        }
+    };
+    out.flush().unwrap();
+    // B5（作业控制 v2）：退出收杀（空表零改路径——零作业路径字节恒等，
+    // boot 链 term_selftest 零作业路径零漂）。
+    job_exit_sweep(out);
+    // → libc exit → EOF + berry_process_exit(0x33)
+    std::process::exit(code)
+}
 
 /// 内建/外部命令统一渲染（v2.5 引号刀起 &str 入口为冻结签名兼容面——内部
 /// re-lex 后进 [`render_cmd_items`]；既有自验直调零编译涟漪）。
@@ -4139,30 +4517,47 @@ fn render_cmd(
         Ok(l) => l.items,
         Err(_) => Vec::new(),
     };
-    render_cmd_items(&items, vars, status, out, hist)
+    render_cmd_items(&items, vars, status, out, hist, &[])
 }
 
 /// 内建/外部命令统一渲染（Item 形态；P6 A-1 起 `>` 重定向与直出共道）：
 /// 返回 (数据字节, 状态码)。**诊断/usage/not-found/警告打 `out`**（stderr 语义
 /// ——不随 `>` 进文件），数据面字节交调用方定向（直出 = 打 stdout；
 /// 重定向 = put_file 入文件）。`exit` 不重定向照常执行（v1：先于写文件——
-/// POSIX 的 open-before-exec 面随 v2）。词边界纪律：`run `/`echo `/`cat `
-/// （`runfoo` = 未知命令 127）。`hist` = editor 历史环只读透传（`history`
-/// 内建——命令行体验刀）。
-/// v2.5 引号刀：全链匹配面从 expand 文本换 [`berry_lex::render`]（剥引号
-/// ＋`$NAME`/`$?`/`$!` 展开不分词保距——无引号输入下与旧 expand 逐字节
-/// 恒等，恒等契约执法点；`"echo" hi` 今日 not-found 翻案为执行——仅引号
+/// POSIX 的 open-before-exec 面随 v2）。`hist` = editor 历史环只读透传
+/// （`history` 内建——命令行体验刀）。
+/// v2.5 引号刀：匹配面从 expand 文本换 [`berry_lex::render`]（剥引号＋
+/// `$NAME`/`$?`/`$!` 展开；`"echo" hi` 今日 not-found 翻案为执行——仅引号
 /// 输入面 POSIX 形）；裸名派发臂 argv 从 [`berry_lex::fields`]（无引号
 /// 展开分裂＋邻接粘连＋空引号空字段——`hexyl "a b"` 单参新增可用；无引号
 /// 输入下与 split_whitespace(expand) 逐字段恒等）；not-found 消息用 render
 /// 全组文本（`foo   bar` 内距保距零漂）。空命令判从 fields 空判（`$空`
 /// 消词返 0——无引号恒等；`""` 空字段保——落裸名派发 usage 2，裁决 12）。
+/// 全栈遗漏清偿刀 F193：内建身份与带参判据取 [`berry_lex::command_head`]，
+/// 分发是 `match name`。命令名与带参同取展开后的 fields：命令名是首字段
+/// （tab、CR、Unicode 空白分隔的 `cd<TAB>RAM` 同走内建；行首展开致空的词
+/// 不占位——`$E pwd`（E 未设）执行内建 pwd）；带参 = 首字段之外还有字段
+/// （展开致空的参数不算——`uname $空` 是裸 uname）。余文口径只有一条：全部
+/// 取余文的内建都用 `args` 的单空格拼接（[`berry_lex::Head::rest`]）——
+/// echo（首字段 `-n` 不换行并从输出去掉）、`exit` 与单参族（cat、ls、
+/// mkdir、rm、cd、sleep、type、kill）同此一串，命令词自身多产的字段进余文
+/// （`X="exit 3"` 后 `$X` 以 3 退出；`C="cd /etc"` 后 `$C` 执行 cd /etc）；
+/// 无参族（help、env、pwd、inputpoll、clear、uname、uptime、dmesg、ps、
+/// free、history、jobs）带参一律 usage 2，不取余文。单参族在命令词是纯
+/// 未引号字面、实参间恰单空格且无空字段时与旧 `cmd == "名"`/
+/// `strip_prefix("名 ")` 链逐字节同；其余形按字段归一——多空格、tab 与展开
+/// 值内部的空白归一为单空格（`type a  b` 查名 `a b`），空引号字段占一位
+/// （`kill "" %1` 的余文 ` %1` 落 usage 2），引号两端的空白不再 trim
+/// （`cat " f "` 落 usage 2）。三拦截臂（export、source、句点）同取此口径
+/// （[`exec_one_tail`]）。`xenv` = 临时导出集（F178）：进 spawn 产点的环境
+/// 与 env/export 列显。
 fn render_cmd_items(
     items: &[Item],
     vars: &[(String, String)],
     status: i32,
     out: &mut std::io::Stdout,
     hist: &[Vec<u8>],
+    xenv: &[(String, String)],
 ) -> (Vec<u8>, i32) {
     let v = lex_vars(vars, status);
     let f = berry_lex::fields(items, &v);
@@ -4172,245 +4567,297 @@ fn render_cmd_items(
     if cmd.is_empty() && f.is_empty() {
         return (Vec::new(), 0);
     }
-    if cmd == "help" {
-        for line in HELP_LINES {
-            writeln!(out, "{line}").unwrap();
-        }
-        (Vec::new(), 0)
-    } else if cmd == "exit" {
-        out.flush().unwrap();
-        // B5（作业控制 v2）：退出收杀（空表零改路径——今日 exit 字节恒等，
-        // boot 链 term_selftest 零作业路径零漂）。
-        job_exit_sweep(out);
-        // → libc exit → EOF + berry_process_exit(0x33)
-        std::process::exit(0)
-    } else if cmd == "env" || cmd == "export" || cmd == "export -p" {
-        // P5 v0：变量表回显（插入序；覆盖写的旧值也列——get 取最新，回显
-        // 面向人不做去重）。export 面刀 B1：裸 `export`/`export -p`（POSIX
-        // 习惯别名）同臂同渲染——一真相零新代码（裁决 6），⑩a 逐字节同
-        // 断言执法。
-        let mut d = Vec::new();
-        for (k, v) in vars.iter() {
-            d.extend_from_slice(k.as_bytes());
-            d.push(b'=');
-            d.extend_from_slice(v.as_bytes());
-            d.push(b'\n');
-        }
-        (d, 0)
-    } else if let Some(text) = cmd.strip_prefix("echo ") {
-        let mut d = text.trim().as_bytes().to_vec();
-        d.push(b'\n');
-        (d, 0)
-    } else if cmd == "echo" {
-        (b"\n".to_vec(), 0)
-    } else if cmd == "run" {
-        writeln!(out, "usage: run <name>").unwrap();
-        (Vec::new(), 2)
-    } else if let Some(rest) = cmd.strip_prefix("run ") {
-        // export 面刀 B3：导出集两段装配（owned 预拼 + 借用切片，局部生命
-        // 周期覆盖 spawn 调用）喂 run_output 的 env 参。
-        let env_kv = build_export_set(vars);
-        let env_set: Vec<&[u8]> = env_kv.iter().map(|e| e.as_slice()).collect();
-        run_output(rest.trim(), &[], &env_set, out)
-    } else if cmd == "cat" {
-        writeln!(out, "usage: cat <file>").unwrap();
-        (Vec::new(), 2)
-    } else if let Some(rest) = cmd.strip_prefix("cat ") {
-        cat_output(rest.trim(), out)
-    } else if cmd == "ls" {
-        ls_output(out)
-    } else if let Some(rest) = cmd.strip_prefix("ls ") {
-        // 刀 4：带参 ls = READDIR（RAM 目录树 + FAT 目录回落，同一条
-        // libc 路——不长第二套）；坏路径 usage 2（「已知命令+坏参数」
-        // 口径不变，P6 A-1 对抗审查纪律）。
-        ls_path_output(rest.trim(), out)
-    } else if cmd == "mkdir" {
-        writeln!(out, "usage: mkdir <dir>").unwrap();
-        (Vec::new(), 2)
-    } else if let Some(rest) = cmd.strip_prefix("mkdir ") {
-        mkdir_output(rest.trim(), out)
-    } else if cmd == "rm" {
-        writeln!(out, "usage: rm <path>").unwrap();
-        (Vec::new(), 2)
-    } else if let Some(rest) = cmd.strip_prefix("rm ") {
-        rm_output(rest.trim(), out)
-    } else if cmd == "cd" {
-        // C-1 刀 5：裸 cd 无 HOME 概念（v1）——usage 面。
-        writeln!(out, "usage: cd <dir>").unwrap();
-        (Vec::new(), 2)
-    } else if let Some(rest) = cmd.strip_prefix("cd ") {
-        cd_output(rest.trim(), out)
-    } else if cmd == "pwd" {
-        // C-1 刀 5：cwd 渲染行（libc getcwd——进程级 CWD 静态，chdir 改）。
-        let mut buf = [0u8; 160];
-        // SAFETY: buf 可写、长度如参；返回值按 POSIX 检（null = 错）。
-        let r = unsafe { getcwd(buf.as_mut_ptr() as *mut _, buf.len()) };
-        if r.is_null() {
-            // ERANGE 面 160B > PATH_MAX 渲染帽构造性不可达——到这即异常面。
-            writeln!(out, "bsh: pwd: {}", errno_text(errno())).unwrap();
-            (Vec::new(), 1)
-        } else {
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            let mut d = buf[..len].to_vec();
-            d.push(b'\n');
+    // 展开致空而无词（`$SP`，SP 的值是纯空白）：not found 面，消息保全组
+    // render（`$W` W="  b  " 的 fields 非空〔首字段 b〕——仍落下方派发）。
+    let Some(h) = berry_lex::command_head(items, &v) else {
+        writeln!(out, "bsh: {}: not found", cmd).unwrap();
+        return (Vec::new(), 127);
+    };
+    let has = h.has_args;
+    let args: &[String] = &h.args;
+    // 余文：args 的单空格拼接（Head.rest）——echo、exit 与单参族同一串。
+    let rest = h.rest.as_str();
+    match h.name.as_str() {
+        "help" if !has => {
+            // F210：文案走数据面（`help > F` 才能落盘——env/history/jobs 同口径）；
+            // 直出字节与旧 writeln 逐行同（换行逐行追加）。
+            let mut d = Vec::new();
+            for line in HELP_LINES {
+                d.extend_from_slice(line.as_bytes());
+                d.push(b'\n');
+            }
             (d, 0)
         }
-    } else if cmd == "inputpoll" {
-        // GUI-4 段②：input 域 POLL 消费端（无参内建——RPC + 真值断言面）。
-        inputpoll_output(out)
-    } else if cmd == "clear" {
-        // 命令行体验刀：ANSI 清屏 + 光标归位（7B：ESC[2J + ESC[H）——消费
-        // 面 = 哑终端/宿主终端模拟器；serial.log 里转义字节无害。
-        (b"\x1b[2J\x1b[H".to_vec(), 0)
-    } else if let Some(_rest) = cmd.strip_prefix("clear ") {
-        // 无参命令带参照打（幂等面，不拒）——参数忽略，清屏序列照发。
-        (b"\x1b[2J\x1b[H".to_vec(), 0)
-    } else if cmd == "uname" {
-        // 单行身份。版本源 = libc uname（`.berryver` 烙印 semver，ADR #83
-        // 查询面单源）——bsh 不自拼 crate 版本（升版即漂的第二源）。fields
-        // 私有 → mirror 结构 + extern 真身（A7-4 sigaction 镜像钉板同手法；
-        // 符号唯一提供者 = berry-libc rlib——berry-ld 剥 -lc 零 musl 字节，
-        // 见下方 extern 块注释）。
-        let mut u = UtsnameMirror {
-            fields: [[0; 65]; 6],
-        };
-        // SAFETY: u 可写、按 musl utsname 契约（6×65B）传递；返回值按
-        // POSIX 检（非 0 = 失败）。
-        if unsafe { uname(&mut u) } != 0 {
-            writeln!(out, "bsh: uname: {}", errno_text(errno())).unwrap();
-            (Vec::new(), 1)
-        } else {
-            (format!(
-                "{} {} {}\n",
-                u.str(0),
-                u.str(4),
-                u.str(2) // sysname machine release（musl utsname 字段序）
-            )
-            .into_bytes(), 0)
+        "help" => {
+            writeln!(out, "usage: help").unwrap();
+            (Vec::new(), 2)
         }
-    } else if let Some(_rest) = cmd.strip_prefix("uname ") {
-        writeln!(out, "usage: uname").unwrap();
-        (Vec::new(), 2)
-    } else if cmd == "uptime" {
-        // A7-2 语义 boot 起算：CLOCK_MONOTONIC 纳秒换算秒。
-        let mut t = 0u64;
-        if berry_clock_read(CLOCK_MONOTONIC, &mut t) != 0 {
-            writeln!(out, "bsh: uptime: clock read failed").unwrap();
-            (Vec::new(), 1)
-        } else {
-            (format!("up {}s\n", t / 1_000_000_000).into_bytes(), 0)
+        "exit" => exit_arm(rest, status, out),
+        "env" if !has => (env_list(vars, xenv), 0),
+        "env" => {
+            writeln!(out, "usage: env").unwrap();
+            (Vec::new(), 2)
         }
-    } else if let Some(_rest) = cmd.strip_prefix("uptime ") {
-        writeln!(out, "usage: uptime").unwrap();
-        (Vec::new(), 2)
-    } else if cmd == "dmesg" {
-        // 阶段五第 17 步：内核日志尾部（0x84 telemetry_open op=0 klog 快照
-        // ——berry_sys 薄包装；数据面字节走返回值，`dmesg > file` 天然可重定向）。
-        dmesg_output(out)
-    } else if cmd == "free" {
-        free_output(out)
-    } else if let Some(_rest) = cmd.strip_prefix("free ") {
-        writeln!(out, "usage: free").unwrap();
-        (Vec::new(), 2)
-    } else if cmd == "ps" {
-        // 进程账读口 op4 刀：裸 ps 内建化（内核 0x84 op=4 单源人读面——
-        // 外部 bin/ps 的 RPC 拉起账本由 berryctl ps 承接，两账本互补非竞合）。
-        ps_output(out)
-    } else if let Some(_rest) = cmd.strip_prefix("ps ") {
-        // 纯查询无参语义（free/uptime 判例）。
-        writeln!(out, "usage: ps").unwrap();
-        (Vec::new(), 2)
-    } else if let Some(_rest) = cmd.strip_prefix("dmesg ") {
-        // 无参命令带参照打（clear 同款幂等面，不拒）——参数忽略。
-        dmesg_output(out)
-    } else if cmd == "sleep" {
-        writeln!(out, "usage: sleep <s>（0..=60 整秒）").unwrap();
-        (Vec::new(), 2)
-    } else if let Some(rest) = cmd.strip_prefix("sleep ") {
-        sleep_output(rest.trim(), out)
-    } else if cmd == "type" {
-        writeln!(out, "usage: type <name>").unwrap();
-        (Vec::new(), 2)
-    } else if let Some(rest) = cmd.strip_prefix("type ") {
-        type_output(rest.trim(), out)
-    } else if cmd == "history" {
-        history_output(hist)
-    } else if let Some(_rest) = cmd.strip_prefix("history ") {
-        writeln!(out, "usage: history").unwrap();
-        (Vec::new(), 2)
-    } else if cmd == "jobs" {
-        // B4（作业控制 v2）：先扫荡（已退者 Done 通报打 out——stderr 语义）
-        // 后列示（返数据＝running_line 逐行——`jobs > f` 重定向自动成立）；
-        // 空表空数据 0。参数形（-l/-p）挂账。
-        job_sweep(out);
-        let mut d = Vec::new();
-        // 审查 note 修复：列示按作业号升序（Vec push 序在 kill 后低号复用
-        // 时乱序）。
-        let mut js: Vec<(u32, String)> = jobs().iter().map(|j| (j.n, j.cmd.clone())).collect();
-        js.sort_by_key(|(n, _)| *n);
-        for (n, cmd) in &js {
-            berry_jobs::running_line(&mut d, *n, cmd);
+        "export" if args.is_empty() || (args.len() == 1 && args[0] == "-p") => {
+            // P5 v0：变量表回显（插入序；覆盖写的旧值也列——get 取最新，回显
+            // 面向人不做去重）。export 面刀 B1：裸 `export`/`export -p`（POSIX
+            // 习惯别名）同臂同渲染——一真相零新代码（裁决 6），⑩a 逐字节同
+            // 断言执法。`export  -p`（多空白）同落此臂（F193）。
+            (env_list(vars, xenv), 0)
         }
-        (d, 0)
-    } else if let Some(_rest) = cmd.strip_prefix("jobs ") {
-        writeln!(out, "usage: jobs").unwrap();
-        (Vec::new(), 2)
-    } else if cmd == "kill" {
-        writeln!(out, "usage: kill %n（默认 143 = 128+15）").unwrap();
-        (Vec::new(), 2)
-    } else if let Some(rest) = cmd.strip_prefix("kill ") {
-        kill_output(rest.trim(), out)
-    } else {
-        // C-2a：裸名 PATH 派发（内建优先零漂移——到这 = 非内建）：首字段查
-        // bin/<name>，命中即拉起、余字段作 argv[1..]（fields 视图——引号词
-        // 保单参〔`hexyl "a b"`/`cp "x y" z` 新增可用〕、无引号展开分裂与
-        // split_whitespace(expand) 逐字段恒等；uu 家族非内建成员 cp/mv/
-        // touch/rmdir 等经这条进 shell；裸名 ls/rm/mkdir/cd/pwd/cat 被内建
-        // 分支先吃，GNU 全量面经 `run ls` 取）；未命中保持 not found 127
-        // （文案/码不变——RX 相 b/c 断言面；消息用 render 全组文本保内距
-        // 空格零漂）。含 `/` 的词不走派发（v1 PATH 唯一 = bin/，路径形仍
-        // not found）。fields 空（render 非空的纯空白展开——`$W` W="  "）
-        // 落 not found 面＝旧 split_whitespace 零词臂逐字节同；空名
-        // （`""` 独立词——引号空字段）直送 run_output 落 usage 2（裁决 12）。
-        let Some(first) = f.first() else {
-            writeln!(out, "bsh: {}: not found", cmd).unwrap();
-            return (Vec::new(), 127);
-        };
-        let name = first.as_str();
-        if name.is_empty() {
-            let rest: Vec<&str> = f[1..].iter().map(String::as_str).collect();
-            let env_kv = build_export_set(vars);
+        "echo" => {
+            // F186：字段以单空格拼接（引号词保边界——`echo " a "` 得 ` a `）；
+            // 首字段恰为 `-n` 时不换行并从输出去掉。
+            let quiet = args.first().map(String::as_str) == Some("-n");
+            let body: &[String] = if quiet { &args[1..] } else { args };
+            let mut d = body.join(" ").into_bytes();
+            if !quiet {
+                d.push(b'\n');
+            }
+            (d, 0)
+        }
+        "run" => {
+            // F197：fields 切词——名字与参数分开（后台臂 exec_bg_items 与裸名
+            // 派发臂同形；引号词保单参）。臂入口即首词 fields 匹配（F193）。
+            // export 面刀 B3：导出集两段装配（owned 预拼 + 借用切片，局部生命
+            // 周期覆盖 spawn 调用）喂 run_output 的 env 参；F178：同接临时导出集。
+            let env_kv = build_export_set(vars, xenv);
             let env_set: Vec<&[u8]> = env_kv.iter().map(|e| e.as_slice()).collect();
-            return run_output(name, &rest, &env_set, out);
+            match f.split_first() {
+                Some((_, [name, rargs @ ..])) => {
+                    let argv: Vec<&str> = rargs.iter().map(String::as_str).collect();
+                    run_output(name, &argv, &env_set, out)
+                }
+                _ => {
+                    writeln!(out, "usage: run <name>").unwrap();
+                    (Vec::new(), 2)
+                }
+            }
         }
-        if !name.contains('/') {
-            let rest: Vec<&str> = f[1..].iter().map(String::as_str).collect();
-            if cpio_find(rootfs_h(), format!("bin/{}", name).as_bytes()).is_some() {
-                // export 面刀 B3：派发臂同接真值（与 `run ` 臂同集——裸名子件
-                // 与 run 子件环境面同形）。
-                let env_kv = build_export_set(vars);
+        "cat" if !has => {
+            writeln!(out, "usage: cat <file>").unwrap();
+            (Vec::new(), 2)
+        }
+        "cat" => cat_output(rest, out),
+        "ls" if !has => ls_output(out),
+        "ls" => {
+            // 刀 4：带参 ls = READDIR（RAM 目录树 + FAT 目录回落，同一条
+            // libc 路——不长第二套）；坏路径 usage 2（「已知命令+坏参数」
+            // 口径不变，P6 A-1 对抗审查纪律）。
+            ls_path_output(rest, out)
+        }
+        "mkdir" if !has => {
+            writeln!(out, "usage: mkdir <dir>").unwrap();
+            (Vec::new(), 2)
+        }
+        "mkdir" => mkdir_output(rest, out),
+        "rm" if !has => {
+            writeln!(out, "usage: rm <path>").unwrap();
+            (Vec::new(), 2)
+        }
+        "rm" => rm_output(rest, out),
+        "cd" if !has => {
+            // C-1 刀 5：裸 cd 无 HOME 概念（v1）——usage 面。
+            writeln!(out, "usage: cd <dir>").unwrap();
+            (Vec::new(), 2)
+        }
+        "cd" => cd_output(rest, out),
+        "pwd" if !has => {
+            // C-1 刀 5：cwd 渲染行（libc getcwd——进程级 CWD 静态，chdir 改）。
+            let mut buf = [0u8; 160];
+            // SAFETY: buf 可写、长度如参；返回值按 POSIX 检（null = 错）。
+            let r = unsafe { getcwd(buf.as_mut_ptr() as *mut _, buf.len()) };
+            if r.is_null() {
+                // ERANGE 面 160B > PATH_MAX 渲染帽构造性不可达——到这即异常面。
+                writeln!(out, "bsh: pwd: {}", errno_text(errno())).unwrap();
+                (Vec::new(), 1)
+            } else {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let mut d = buf[..len].to_vec();
+                d.push(b'\n');
+                (d, 0)
+            }
+        }
+        "pwd" => {
+            writeln!(out, "usage: pwd").unwrap();
+            (Vec::new(), 2)
+        }
+        "inputpoll" if !has => {
+            // GUI-4 段②：input 域 POLL 消费端（无参内建——RPC + 真值断言面）。
+            inputpoll_output(out)
+        }
+        "inputpoll" => {
+            writeln!(out, "usage: inputpoll").unwrap();
+            (Vec::new(), 2)
+        }
+        "clear" if !has => {
+            // 命令行体验刀：ANSI 清屏 + 光标归位（7B：ESC[2J + ESC[H）——消费
+            // 面 = 哑终端/宿主终端模拟器；serial.log 里转义字节无害。
+            (b"\x1b[2J\x1b[H".to_vec(), 0)
+        }
+        "clear" => {
+            // 无参命令带参照打拒 usage 2（F214——uname/uptime/free/ps/history/
+            // jobs 同口径；F193 起带参判据是展开后的字段数——`uname $E`（E
+            // 未设）不带参）。
+            writeln!(out, "usage: clear").unwrap();
+            (Vec::new(), 2)
+        }
+        "uname" if !has => {
+            // 单行身份。版本源 = libc uname（`.berryver` 烙印 semver，ADR #83
+            // 查询面单源）——bsh 不自拼 crate 版本（升版即漂的第二源）。fields
+            // 私有 → mirror 结构 + extern 真身（A7-4 sigaction 镜像钉板同手法；
+            // 符号唯一提供者 = berry-libc rlib——berry-ld 剥 -lc 零 musl 字节，
+            // 见下方 extern 块注释）。
+            let mut u = UtsnameMirror {
+                fields: [[0; 65]; 6],
+            };
+            // SAFETY: u 可写、按 musl utsname 契约（6×65B）传递；返回值按
+            // POSIX 检（非 0 = 失败）。
+            if unsafe { uname(&mut u) } != 0 {
+                writeln!(out, "bsh: uname: {}", errno_text(errno())).unwrap();
+                (Vec::new(), 1)
+            } else {
+                (format!(
+                    "{} {} {}\n",
+                    u.str(0),
+                    u.str(4),
+                    u.str(2) // sysname machine release（musl utsname 字段序）
+                )
+                .into_bytes(), 0)
+            }
+        }
+        "uname" => {
+            writeln!(out, "usage: uname").unwrap();
+            (Vec::new(), 2)
+        }
+        "uptime" if !has => {
+            // A7-2 语义 boot 起算：CLOCK_MONOTONIC 纳秒换算秒。
+            let mut t = 0u64;
+            if berry_clock_read(CLOCK_MONOTONIC, &mut t) != 0 {
+                writeln!(out, "bsh: uptime: clock read failed").unwrap();
+                (Vec::new(), 1)
+            } else {
+                (format!("up {}s\n", t / 1_000_000_000).into_bytes(), 0)
+            }
+        }
+        "uptime" => {
+            writeln!(out, "usage: uptime").unwrap();
+            (Vec::new(), 2)
+        }
+        "dmesg" if !has => {
+            // 阶段五第 17 步：内核日志尾部（0x84 telemetry_open op=0 klog 快照
+            // ——berry_sys 薄包装；数据面字节走返回值，`dmesg > file` 天然可重定向）。
+            dmesg_output(out)
+        }
+        "dmesg" => {
+            // 无参命令带参照打拒 usage 2（F214——clear 同款）。
+            writeln!(out, "usage: dmesg").unwrap();
+            (Vec::new(), 2)
+        }
+        "free" if !has => free_output(out),
+        "free" => {
+            writeln!(out, "usage: free").unwrap();
+            (Vec::new(), 2)
+        }
+        "ps" if !has => {
+            // 进程账读口 op4 刀：裸 ps 内建化（内核 0x84 op=4 单源人读面——
+            // 外部 bin/ps 的 RPC 拉起账本由 berryctl ps 承接，两账本互补非竞合）。
+            ps_output(out)
+        }
+        "ps" => {
+            // 纯查询无参语义（free/uptime 判例）。
+            writeln!(out, "usage: ps").unwrap();
+            (Vec::new(), 2)
+        }
+        "sleep" if !has => {
+            writeln!(out, "usage: sleep <s>（0..=60 整秒）").unwrap();
+            (Vec::new(), 2)
+        }
+        "sleep" => sleep_output(rest, out),
+        "type" if !has => {
+            writeln!(out, "usage: type <name>").unwrap();
+            (Vec::new(), 2)
+        }
+        // 多词整串作一名（`type echo ls` → `echo ls not found` 码 1，记面保持）。
+        "type" => type_output(rest, out),
+        "history" if !has => history_output(hist),
+        "history" => {
+            writeln!(out, "usage: history").unwrap();
+            (Vec::new(), 2)
+        }
+        "jobs" if !has => {
+            // B4（作业控制 v2）：先扫荡（已退者 Done 通报打 out——stderr 语义）
+            // 后列示（返数据＝running_line 逐行——`jobs > f` 重定向自动成立）；
+            // 空表空数据 0。参数形（-l/-p）挂账。
+            job_sweep(out);
+            let mut d = Vec::new();
+            // 审查 note 修复：列示按作业号升序（Vec push 序在 kill 后低号复用
+            // 时乱序）。
+            let mut js: Vec<(u32, String)> = jobs().iter().map(|j| (j.n, j.cmd.clone())).collect();
+            js.sort_by_key(|(n, _)| *n);
+            for (n, jcmd) in &js {
+                berry_jobs::running_line(&mut d, *n, jcmd);
+            }
+            (d, 0)
+        }
+        "jobs" => {
+            writeln!(out, "usage: jobs").unwrap();
+            (Vec::new(), 2)
+        }
+        "kill" if !has => {
+            writeln!(out, "usage: kill %n（默认 143 = 128+15）").unwrap();
+            (Vec::new(), 2)
+        }
+        "kill" => kill_output(rest, out),
+        _ => {
+            // C-2a：裸名 PATH 派发（内建优先零漂移——到这 = 非内建）：首字段查
+            // bin/<name>，命中即拉起、余字段作 argv[1..]（fields 视图——引号词
+            // 保单参〔`hexyl "a b"`/`cp "x y" z` 新增可用〕、无引号展开分裂与
+            // split_whitespace(expand) 逐字段恒等；uu 家族非内建成员 cp/mv/
+            // touch/rmdir 等经这条进 shell；裸名 ls/rm/mkdir/cd/pwd/cat 被内建
+            // 分支先吃，GNU 全量面经 `run ls -l` 取）；未命中保持 not found 127
+            // （文案/码不变——RX 相 b/c 断言面；消息用 render 全组文本保内距
+            // 空格零漂）。含 `/` 的词不走派发（v1 PATH 唯一 = bin/，路径形仍
+            // not found）。fields 空（render 非空的纯空白展开——`$SP` SP=" "）
+            // 已在 match 前落 not found 面；空名（`""` 独立词——引号空字段）
+            // 直送 run_output 落 usage 2（裁决 12）。
+            let name = h.name.as_str();
+            if name.is_empty() {
+                let argv: Vec<&str> = f[1..].iter().map(String::as_str).collect();
+                let env_kv = build_export_set(vars, xenv);
                 let env_set: Vec<&[u8]> = env_kv.iter().map(|e| e.as_slice()).collect();
-                run_output(name, &rest, &env_set, out)
+                return run_output(name, &argv, &env_set, out);
+            }
+            if !name.contains('/') {
+                let argv: Vec<&str> = f[1..].iter().map(String::as_str).collect();
+                if cpio_find(rootfs_h(), format!("bin/{}", name).as_bytes()).is_some() {
+                    // export 面刀 B3：派发臂同接真值（与 `run ` 臂同集——裸名子件
+                    // 与 run 子件环境面同形）。
+                    let env_kv = build_export_set(vars, xenv);
+                    let env_set: Vec<&[u8]> = env_kv.iter().map(|e| e.as_slice()).collect();
+                    run_output(name, &argv, &env_set, out)
+                } else {
+                    writeln!(out, "bsh: {}: not found", cmd).unwrap();
+                    (Vec::new(), 127)
+                }
             } else {
                 writeln!(out, "bsh: {}: not found", cmd).unwrap();
                 (Vec::new(), 127)
             }
-        } else {
-            writeln!(out, "bsh: {}: not found", cmd).unwrap();
-            (Vec::new(), 127)
         }
     }
 }
 
-/// `run <name>` / 裸名 PATH 派发共用的渲染面（P6 A-1 拆 do_run——直出与
-/// `>` 重定向共道）：cpio 查 `bin/<name>` → 私有 stdout 对拉起（32 页栈 =
+/// `run <name> [args]` / 裸名 PATH 派发共用的渲染面（P6 A-1 拆 do_run——直出
+/// 与 `>` 重定向共道）：cpio 查 `bin/<name>` → 私有 stdout 对拉起（32 页栈 =
 /// musl 128KiB 口径，盖住 clap 级栈深）→ 收齐 EOF → **数据字节返回**交调用
 /// 方定向；警告照打 `out`（stderr 语义）。子进程无 stdin（env 块单 gift，
-/// libc /dev/null 语义——read 即 EOF）。`args` = argv[1..]（C-2a 起：
-/// `run` 恒空片、PATH 派发带余词——cp/mv 双操作数走这条）。export 面刀
-/// B3 起 `env` = 导出集切片（两调用方 build_export_set 组——空片零发第二
-/// 消息零漂移）。返回 (数据, 状态码)：127 not found / 126 spawn failed /
-/// 2 usage / 其余 = 子真码（reap Err → 1——真码源 0x3A）。
+/// libc /dev/null 语义——read 即 EOF）。`args` = argv[1..]（`run` 臂与 PATH
+/// 派发同带余词——cp/mv 双操作数走这条）。export 面刀 B3 起 `env` = 导出集
+/// 切片（两调用方 build_export_set 组——空片零发第二消息零漂移）。返回
+/// (数据, 状态码)：127 not found / 126 spawn failed / 2 usage / 其余 = 子真码
+/// （reap Err → 1——真码源 0x3A）。F179/F185：交互态走 [`fg_collect`] 两期
+/// 收集加 [`reap_fg`] 盯 stdin 回收；采集对建不出按 126 降级。
 fn run_output(
     name: &str,
     args: &[&str],
@@ -4426,6 +4873,14 @@ fn run_output(
         writeln!(out, "bsh: run: {}: not found", name).unwrap();
         return (Vec::new(), 127);
     };
+    // F185：私有 stdout 对走可降级形——channel_create -ENOMEM（per-Process
+    // 通道端点帽 / 端点队列分配）按 spawn failed 126 降级，不 trap 杀 shell
+    // （spawn Err 臂的降级承诺自此覆盖调用方自建的采集对）。装配先于 fs
+    // gifts：此序下 None 臂零收口（此刻零 dup、零 spawn）。
+    let Some((out_s, out_c)) = channel_pair_try() else {
+        writeln!(out, "bsh: run: {}: spawn failed", name).unwrap();
+        return (Vec::new(), 126);
+    };
     // C-2c 挂账刀：fs gift 装配（挂账文档 §② 根因修法——裸 spawn 的子
     // 进程 fs_h()==0，libc 文件 op 全体降级 ENOENT（与文件缺失不可区分）
     //；uu 家族文件参数面（cat <f>/grep <f>/df …）自此真可达）。fs 缺席
@@ -4438,7 +4893,6 @@ fn run_output(
         }
         None => None,
     };
-    let (out_s, out_c) = channel_pair();
     let argv: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
     let spec = SpawnSpec {
         name: full.as_bytes(),
@@ -4457,14 +4911,25 @@ fn run_output(
         intent: 0,
         force_eager: false,
         env,
+        boot_role: false,
     };
     let (data, code) = if let Ok(child) = spawn_rootfs_elf(rootfs_h(), &spec) {
-        // C-4b：交互态 = 前台 Ctrl-C 武装（collect_fg 三项等待）；boot 自验
-        // 链（INT_MODE=false）走纯 collect——C-4r 确定性契约零漂移。
-        let o = if int_armed() {
-            collect_fg(out_s, child.hp, &[child.hp])
+        // C-4b/F179：交互态 = 前台两期收集 + 盯 stdin 回收（Ctrl-C 三窗可达
+        // ——stdin 消息是不超过 256B 的纯字节消息时）；续等期帽尽子仍活 =
+        // Stalled（不再等、直接收杀）。非交互路（boot 自验与脚本，
+        // INT_MODE=false）走纯 collect + 盲 reap——C-4r 确定性契约零漂移。
+        let (o, wait) = if int_armed() {
+            let (o, stalled) = fg_collect(out_s, child.hp, &[child.hp]);
+            (
+                o,
+                if stalled {
+                    FgWait::Stalled
+                } else {
+                    FgWait::Watch { sin: stdin_h() }
+                },
+            )
         } else {
-            collect(out_s)
+            (collect(out_s), FgWait::Blind)
         };
         if !o.eof && !o.killed {
             writeln!(out, "[bsh: run {}: no EOF (timeout)]", name).unwrap();
@@ -4473,16 +4938,20 @@ fn run_output(
             writeln!(out, "[bsh: run {}: {}B dropped]", name, o.dropped).unwrap();
         }
         out.flush().unwrap();
-        // Plan B：收完输出后回收子进程（挂死/帽尽 = 句柄留存有界泄漏，警告
-        // 不死 shell——终验面在 svcmgr `EXIT ok`）。reap 返真退出码（P5）。
-        let code = match child.reap() {
-            Ok(c) => c,
-            Err(()) => {
-                writeln!(out, "[bsh: run {}: reap failed]", name).unwrap();
-                out.flush().unwrap();
+        // Plan B/F179：回收子进程——等不到退出即收杀加 1s 有界收割（孤儿与
+        // 整组句柄不再留表）；reap 返真退出码（P5），收杀与泄漏两形均码 1。
+        let code = match reap_fg(&child, &[child.hp], wait) {
+            FgReap::Code(c) => c,
+            FgReap::Killed => {
+                writeln!(out, "[bsh: run {}: reap failed (killed)]", name).unwrap();
+                1
+            }
+            FgReap::Leak => {
+                writeln!(out, "[bsh: run {}: reap failed (leak)]", name).unwrap();
                 1
             }
         };
+        out.flush().unwrap();
         (o.data, code)
     } else {
         // Err = ELF 坏或资源耗尽（-ENOMEM 降级，PROCESS_MAX 出帽不杀 shell）。
@@ -4506,11 +4975,20 @@ fn run_output(
 /// B4/B5 扫荡（作业控制 v2；jobs 内建「先扫荡后列示」的前半 + interactive
 /// Line 臂「下条命令前通报」——bash 哑终端本真行为，裁决 6）：逐 job
 /// `wait_one(hp, TERMINATED, 0)` 纯 poll（deadline=0 免费——berry-poll 头注
-/// 立法先例）命中→出表＋`reap_with_timeout(1s)`（poll 已命中，帽是防御面）
+/// 立法先例）命中→出表＋`reap_with_timeout(1s)`（poll 已命中，帽是防御面；
+/// 帽只罩 wait，收尾后的协作让出一拍在帽外——berry-exec 同名函数尾注）
 /// →done_line `[n]+ Done(码)` 打 out（stderr 语义——退出码真值保真）；
 /// reap Err＝警告行＋出表（ChildHandles 无 Drop——有界泄漏记面，JOBS_MAX
-/// 定上界）。未退者原位跳过（列示面＝还活着的）。
+/// 定上界）。未退者原位跳过（列示面＝还活着的）。F191：环体见
+/// [`job_sweep_mode`]，本函数是其通报形薄包装。
 fn job_sweep(out: &mut std::io::Stdout) {
+    job_sweep_mode(out, true);
+}
+
+/// [`job_sweep`] 的通报开关形（F191）：`notify=false` 静默扫荡——已退作业
+/// 出表加有界收割、不打 Done 行（非交互路〔脚本与 source 循环〕无交互通报
+/// 语义）；扫荡、收割、泄漏警告三面与通报形逐字同。
+fn job_sweep_mode(out: &mut std::io::Stdout, notify: bool) {
     let table = jobs();
     let mut i = 0;
     while i < table.len() {
@@ -4523,9 +5001,11 @@ fn job_sweep(out: &mut std::io::Stdout) {
         let job = table.remove(i); // 出表在先——reap 后无论成败不回表
         match job.child.reap_with_timeout(1_000_000_000) {
             Ok(code) => {
-                let mut d = Vec::new();
-                berry_jobs::done_line(&mut d, job.n, code, &job.cmd);
-                out.write_all(&d).unwrap();
+                if notify {
+                    let mut d = Vec::new();
+                    berry_jobs::done_line(&mut d, job.n, code, &job.cmd);
+                    out.write_all(&d).unwrap();
+                }
             }
             Err(()) => {
                 writeln!(out, "[bsh: job {}: reap failed（有界泄漏）]", job.n).unwrap();
@@ -4540,7 +5020,8 @@ fn job_sweep(out: &mut std::io::Stdout) {
 /// 直杀无协同投递窗——signal_send 只达 berry-libc 链子，裁决 4）：terminate
 /// (hp, 143)（POSIX kill 默认 TERM→128+15 惯例码；Ctrl-C 的 130 先例同构
 /// 异值）→inline 有界收割 `reap_with_timeout(1s)`（其内 wait TERMINATED
-/// ——表即时清、用户即时反馈，上界 1s）。通报行走**返回数据**（exec_one
+/// ——表即时清、用户即时反馈，上界 1s；收尾后的协作让出一拍在帽外，时长
+/// 取决于环上其他就绪任务）。通报行走**返回数据**（exec_one
 /// 直出＝控制台；`kill %n > f` 随重定向入文件——POSIX 通知归 tty 的偏差
 /// 记面，换取自验 ⑪b 通报字节逐字节可断言）；terminate 返 0＝terminated_
 /// line、返 -EBADSTATE＝已退未收走同链收割 done_line（真码保真——退出码
@@ -4580,12 +5061,13 @@ fn kill_output(ref_s: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     }
 }
 
-/// B5 退出收杀（exit 臂 exit(0) 前）：逐活作业 terminate(hp, 129)
+/// B5 退出收杀（[`exit_arm`] 真退出前）：逐活作业 terminate(hp, 129)
 /// （128+SIGHUP 惯例，zsh HUP 同向——裁决 5：本系统孤儿不可寻不可杀，
 /// 放任＝berry-term respawn 循环下 wedged 孤儿占 PROCESS_MAX=64 永久累积）
 /// ——已退者 -EBADSTATE 忽略（退出码首因不覆写）；逐个
-/// `reap_with_timeout(1s)`（失败＝有界泄漏警告不阻退——上界 8×1s）；空表
-/// 零改路径；bsh 退出码仍 0。
+/// `reap_with_timeout(1s)`（失败＝有界泄漏警告不阻退——上界 8×1s；每次
+/// 回收收尾后的协作让出一拍在帽外）；空表
+/// 零改路径；退出码由调用方定（本函数不改码）。
 fn job_exit_sweep(out: &mut std::io::Stdout) {
     for job in jobs().drain(..) {
         let _ = berry_process_terminate(job.child.hp, 129);
@@ -4625,6 +5107,18 @@ extern "C" {
     fn uname(u: *mut UtsnameMirror) -> i32;
 }
 
+/// EFBIG（POSIX 与 Linux asm-generic 值 27——berry-libc 未导出，bsh 内部分类
+/// 码镜像）。仅 `get_file` 读面置值（客户端自身超帽、与服务端读帽 ENOSPC 的
+/// 归一——[`read_errno`]），不出现在任何 libc 调用的 errno 位——与 `EIO`
+/// （libc 侧 `FsErr::Rpc` 的映射值，真断链）分开。
+const EFBIG: i32 = 27;
+
+/// 脚本与自验读面的整件装载帽（字节）：`source`/`.` 的脚本、内建自验的小文件读面。
+/// 协议与盘上文件的帽自 2026-12-03 起是 `FILE_SIZE_MAX`（1 MiB），内建 cat 与 `>>`
+/// 追加前读回的旧内容跟协议帽；脚本不跟着放大——装载帽即失控链兜底，16 KiB 够写很长
+/// 的脚本，也护住本进程的堆。
+const SCRIPT_MAX: usize = 16 * 1024;
+
 /// errno 读（TLS 直读——失败返回后**立即**取，中间不夹其它可能写 errno
 /// 的调用；诊断/状态码两用）。
 fn errno() -> i32 {
@@ -4632,18 +5126,20 @@ fn errno() -> i32 {
     unsafe { *berry_libc::sys::__errno_location() }
 }
 
-/// errno → 诊断文本（v1 `FsErr::text` 逐字同形——零漂移）：NoFs 面
-/// （fs_h()==0 预检）不在此表（独立常量「fs not available」，见各内建）；
-/// ENOENT 覆盖 Noent；EINVAL 覆盖 Bad（libc 把 ST_BAD 与客户端坏路径同报
-/// EINVAL——usage 预检已把 bsh 侧坏路径先拦，到这里的 EINVAL 即服务面）；
-/// EIO 覆盖 Rpc（断链族）；未见面按断链族显示。
+/// errno → 诊断文本（v1 `FsErr::text` 同形）：NoFs 面（fs_h()==0 预检）
+/// 不在此表（独立常量「fs not available」，见各内建）；ENOENT 覆盖 Noent；
+/// EINVAL 与 ENAMETOOLONG 覆盖 Bad（libc 把 ST_BAD 与客户端坏路径同报
+/// EINVAL——usage 预检已把 bsh 侧坏路径先拦，到这里的 EINVAL 即服务面；
+/// ENAMETOOLONG 是总长帽口径差下过预检的超长形——同归 bad path）；EIO 覆盖
+/// Rpc（断链族）；EFBIG 覆盖 bsh 读面超帽；未见面按断链族显示。
 fn errno_text(e: i32) -> &'static str {
     match e {
         ENOENT => "not found",
-        EISDIR | ENOTDIR | EINVAL => "bad path",
+        EISDIR | ENOTDIR | EINVAL | ENAMETOOLONG => "bad path",
         ENOSPC => "no space",
         EEXIST => "exists",
         ENOTEMPTY => "dir not empty",
+        EFBIG => "file too large",
         _ => "fs unreachable",
     }
 }
@@ -4657,53 +5153,51 @@ fn errno_code(e: i32) -> i32 {
     }
 }
 
-/// shell 路径合法面（usage 预检）：段字符集白名单 `[A-Za-z0-9._-]`（无
-/// 空白/`$`/`/`——未引号 token 面，引号随 v2）+ 帽 NAME_MAX/段、
-/// PATH_DEPTH_MAX 段数、PATH_MAX 总长。与 libc（berry-fsclient
-/// `resolve_path`）/ fsproto `path_valid` 双侧同步纪律第三镜：bsh 侧镜像
-/// 只为保「坏路径 usage 2 vs 服务错误 1」的旧区分零漂移（EINVAL 双义——
-/// 客户端坏路径 vs 服务 ST_BAD——在显示层解歧）。
-fn valid_path(s: &str) -> bool {
-    let mut segs = 0usize;
-    let mut total = 0usize;
-    for seg in s.split('/') {
-        segs += 1;
-        if segs > PATH_DEPTH_MAX {
-            return false;
-        }
-        if seg.is_empty()
-            || seg.len() > NAME_MAX
-            || !seg
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
-        {
-            return false;
-        }
-        total += seg.len();
+/// 读面超帽文案（带该读面的帽值）：EFBIG → 「file too large (max …)」，帽值按
+/// 整 MiB / KiB 写；其余 errno 同 [`errno_text`]（脚本 source 与内建 cat 的帽不同，
+/// 文案各报各的帽——大文件刀，2026-12-03）。
+fn read_err_text(e: i32, max: usize) -> String {
+    if e != EFBIG {
+        return errno_text(e).to_string();
     }
-    total <= PATH_MAX
+    if max >= 1024 * 1024 && max % (1024 * 1024) == 0 {
+        format!("file too large (max {}MiB)", max / (1024 * 1024))
+    } else {
+        format!("file too large (max {}KiB)", max / 1024)
+    }
 }
 
-/// 路径 → NUL 结尾 C 串（`valid_path` 已过——无内嵌 NUL/超长；libc 面
-/// 恒收 C 串）。
-fn cpath(path: &str) -> Vec<u8> {
-    let mut v = Vec::with_capacity(path.len() + 1);
-    v.extend_from_slice(path.as_bytes());
-    v.push(0);
-    v
+/// 读面 errno 归一（[`get_file`] 的 open/read 两失败点）：只读打开与读不
+/// 分配空间，读路上的 ENOSPC 只可能是服务端读帽（盘上文件超
+/// 协议帽，fsmgr GET 回 ST_FULL——libc 映 ENOSPC）——与客户端自身帽
+/// 同归 EFBIG，文案各报该读面的帽（[`read_err_text`]）。写面（[`put_file`]）
+/// 的 ENOSPC 是真容量尽，仍「no space」，不经此归一。
+fn read_errno(e: i32) -> i32 {
+    if e == ENOSPC {
+        EFBIG
+    } else {
+        e
+    }
 }
 
 /// 全量读（cat/自验读面）：open(O_RDONLY) → read 循环至 EOF → close。
 /// Err(errno)：open 失败（Noent→ENOENT / IsDir→EISDIR——libc open_core
-/// 已检）或读失败；累计超 FILE_SIZE_MAX = 失控链兜底（服务端同帽，防御
-/// 面——文本落「fs unreachable」族）。读 fd 的 close 无 commit 面（错误
+/// 已检）或读失败；累计超装载帽（脚本 [`SCRIPT_MAX`]、内建 cat 协议帽）= 失控
+/// 链兜底（防御面）——与服务端读帽（经 libc 报 ENOSPC）同归 EFBIG，文本落
+/// 「file too large (max …)」（[`read_err_text`]）。读 fd 的 close 无 commit 面（错误
 /// 照 close 恒消费——fd 表槽回收优先）。
 fn get_file(path: &str) -> Result<Vec<u8>, i32> {
+    get_file_within(path, SCRIPT_MAX)
+}
+
+/// [`get_file`] 的带帽形：读循环累计超过 `max` 字节即 EFBIG（调用方的装载帽——
+/// 内建 cat 与 `>>` 追加前读回的旧内容传协议帽，脚本传 [`SCRIPT_MAX`]）。
+fn get_file_within(path: &str, max: usize) -> Result<Vec<u8>, i32> {
     let p = cpath(path);
     // SAFETY: p 是 NUL 结尾路径串；fd 按 libc 契约使用。
     let fd = unsafe { open(p.as_ptr() as *const _, O_RDONLY) };
     if fd < 0 {
-        return Err(errno());
+        return Err(read_errno(errno()));
     }
     let mut data: Vec<u8> = Vec::new();
     let mut buf = [0u8; 256];
@@ -4711,7 +5205,7 @@ fn get_file(path: &str) -> Result<Vec<u8>, i32> {
         // read 是安全 fn（io.rs——fd≥3 走 fs::read_fd）；<0 错 / 0 EOF。
         let n = read(fd, buf.as_mut_ptr() as *mut _, buf.len());
         if n < 0 {
-            let e = errno();
+            let e = read_errno(errno());
             close(fd);
             return Err(e);
         }
@@ -4719,9 +5213,9 @@ fn get_file(path: &str) -> Result<Vec<u8>, i32> {
             break; // EOF（libc read_fd：EOF 不前移游标——close 幂等）
         }
         data.extend_from_slice(&buf[..n as usize]);
-        if data.len() > FILE_SIZE_MAX {
+        if data.len() > max {
             close(fd);
-            return Err(EIO);
+            return Err(EFBIG);
         }
     }
     close(fd);
@@ -4835,74 +5329,34 @@ fn unlink_of(path: &str) -> Result<(), i32> {
     }
 }
 
-/// `A > f` / `A >> f` 切分（v2.5 引号刀起裸 `>` 文本计数三态退役——重定向
-/// 族 Op 恰一＋目标恰一词规则接替，三态/混现/不相邻同观测）：组内
-/// Op(Redirect)/Op(Append) **恰一个**（≥2 如 `>>>`、`>`/`>>` 混现、
-/// `a > b > c` 不相邻 → None = usage 面——引号内 `>` 是数据不计数）；
-/// op 后 [`berry_lex::fields`] **恰一词**为目标（零词/多词 → None——旧
-/// `a > b c` valid_path 拒同观测；`> "a b.txt"` 引号保单词后过
-/// [`valid_path`] 照拒 = 三镜墙如实）。返回 (cmd 侧 Item 组, 目标, append)。
-fn redirect_of<'a>(
-    items: &'a [Item],
-    v: &berry_lex::Vars,
-) -> Option<(&'a [Item], String, bool)> {
-    let mut hit: Option<(usize, bool)> = None; // (idx, append)
-    for (i, it) in items.iter().enumerate() {
-        match it {
-            Item::Op(Op::Redirect) => {
-                if hit.is_some() {
-                    return None;
-                }
-                hit = Some((i, false));
-            }
-            Item::Op(Op::Append) => {
-                if hit.is_some() {
-                    return None;
-                }
-                hit = Some((i, true));
-            }
-            _ => {}
-        }
-    }
-    let (idx, append) = hit?;
-    let target_fields = berry_lex::fields(&items[idx + 1..], v);
-    if target_fields.len() != 1 {
-        return None;
-    }
-    let file = target_fields.into_iter().next().unwrap();
-    if !valid_path(&file) {
-        return None;
-    }
-    Some((&items[..idx], file, append))
-}
-
 /// `A > f` / `A >> f`（Item 形态——exec_one 重定向臂直调面）。v2.5 引号刀：
-/// 旧 &str 入口 [`split_redirect`] 三态与「expand(cmd_s) 双调用判空」探针
-/// 退役——重定向族 Op 恰一＋目标恰一词规则与 fields 空判接替（观测等价
-/// 顺手收敛，背景 9 勘误：旧探针弃用结果仅判空、无叠加语义，非行为修）；
+/// 旧 &str 入口的三态切分与「expand 双调用判空」探针退役——重定向族 Op
+/// 恰一＋目标恰一词规则（[`redirect_of`]）与 **render 空判**接替（观测
+/// 等价顺手收敛，背景 9 勘误：旧探针弃用结果仅判空、无叠加语义，非行为
+/// 修；空命令探针取 render 空判而非 fields 空判——纯空白展开形两判分
+/// 歧，G1 恒等契约优先）；旧 &str 包装无第二调用方（唯一调用方
+/// exec_one 重定向臂随接骨迁 items 直调），按零 dead_code 退役不保空壳。
 /// `A > f` 覆写 / `A >> f` 追加重定向（P6 A-1 起；v2 B1 增 append 臂）：
 /// 渲染命令（数据字节**不进 out**）→ put_file 全量入文件（libc open/
 /// write/close——close 即 commit）。诊断/警告照打 out（stderr 语义）；
-/// fs 错误 → 警告 + errno 码。空命令（fields 空——展开空吞词同观测，`> f`
-/// 裸重定向）不建/不碰目标（POSIX `> f` 建空文件——v2 再议）；命令失败
-/// 仍落已产出的部分数据（先渲染后写，非 open-before-exec）。**append 落法
-/// = 读旧 + 拼接 + 整写回**（不走 libc O_APPEND/SEEK_END——berry-libc 写
-/// 打开一律截断、可写 fd SEEK_END 用自身游标均 v1 文档化缺口，fs.rs 头注；
-/// get_file/put_file 件已在零新协议面；FAT 大目标读改写翻倍成本——重定向
-/// 量级 KB 级可受，诚实记面）；目标缺席（Err(ENOENT)）= 空起步（`>>` 新名
-/// 建新面）。刀 4：目标可多段（RAM 树写；FAT 名仍只落根——fsmgr 分层路由）。
-/// v2.5 引号刀：旧 &str 入口 [`split_redirect`] 三态与「expand(cmd_s) 双
-/// 调用判空」探针退役——重定向族 Op 恰一＋目标恰一词规则与 render 空判
-/// 接替（观测等价顺手收敛，背景 9 勘误：旧探针弃用结果仅判空、无叠加
-/// 语义，非行为修；探针取 render 空判非 fields 空判——纯空白展开形两判
-/// 分歧，G1 恒等契约优先）；旧 &str 包装无第二调用方（唯一调用方
-/// exec_one 重定向臂随接骨迁 items 直调），按零 dead_code 退役不保空壳。
+/// fs 错误 → 警告 + errno 码。空命令（render 空——`> f` 裸重定向与
+/// 展开空吞词同观测）不建/不碰目标（POSIX `> f` 建空文件——v2 再议）；
+/// 命令失败仍落已产出的部分数据（先渲染后写，非 open-before-exec）。
+/// **append 落法 = 读旧 + 拼接 + 整写回**（不走 libc O_APPEND/SEEK_END
+/// ——berry-libc 写打开一律截断、可写 fd SEEK_END 用自身游标均 v1 文档化
+/// 缺口，fs.rs 头注；get_file/put_file 件已在零新协议面；FAT 大目标读改
+/// 写翻倍成本——重定向量级 KB 级可受，诚实记面）；读旧按协议帽，旧内容加
+/// 本次数据超协议帽的在拼接之前拒（2026-12-03 大文件刀；堆上的瞬峰是旧件
+/// 与新件各一到两个二幂块，合计不到 2.5 MiB，4 MiB 堆内）；目标缺席
+/// （Err(ENOENT)）= 空起步（`>>` 新名建新面）。刀 4：目标可多段（RAM
+/// 树写；FAT 名仍只落根——fsmgr 分层路由）。
 fn do_redirect_items(
     items: &[Item],
     vars: &[(String, String)],
     status: i32,
     out: &mut std::io::Stdout,
     hist: &[Vec<u8>],
+    xenv: &[(String, String)],
 ) -> i32 {
     let v = lex_vars(vars, status);
     let Some((cmd_items, file_s, append)) = redirect_of(items, &v) else {
@@ -4918,7 +5372,8 @@ fn do_redirect_items(
     if berry_lex::render(cmd_items, &v).is_empty() {
         return 0; // v1：空命令不建/不碰目标（`> f`/`>> f`/`$空 > f`——文档化面）
     }
-    let (data, code) = render_cmd_items(cmd_items, vars, status, out, hist);
+    // F178：临时导出集透传（`X=1 cmd > f` 的子件环境含 X）。
+    let (data, code) = render_cmd_items(cmd_items, vars, status, out, hist, xenv);
     out.flush().unwrap(); // 诊断先落（stderr 语义——数据进文件）
     if fs_h() == 0 {
         // NoFs 预检（libc 无 gift 面会把 open 降级 ENOENT——文本漂移，故
@@ -4929,16 +5384,22 @@ fn do_redirect_items(
         return 1;
     }
     let data = if append {
-        // 记面：目标在席但超 FILE_SIZE_MAX 时 get_file 防御帽 Err loud 拒
-        //（同目标的 `>` 覆写不受影响——读改写面的固有边界）。
-        match get_file(&file_s) {
+        // 读旧按协议帽（2026-12-03 大文件刀起与内建 cat 同帽——此前按脚本帽 16 KiB，
+        // 盘上文件放到 1 MiB 之后 `>>` 到 20 KiB 的日志都会被拒）；旧内容加本次数据
+        // 合计超协议帽的在拼接之前拒——不分配、不写，目标原样。
+        match get_file_within(&file_s, FILE_SIZE_MAX) {
             Ok(mut old) => {
+                if old.len() + data.len() > FILE_SIZE_MAX {
+                    writeln!(out, "bsh: {}: {}", file_s, read_err_text(EFBIG, FILE_SIZE_MAX)).unwrap();
+                    out.flush().unwrap();
+                    return errno_code(EFBIG);
+                }
                 old.extend_from_slice(&data);
                 old
             }
             Err(ENOENT) => data, // 目标缺席 = 空起步（建新面）
             Err(e) => {
-                writeln!(out, "bsh: {}: {}", file_s, errno_text(e)).unwrap();
+                writeln!(out, "bsh: {}: {}", file_s, read_err_text(e, FILE_SIZE_MAX)).unwrap();
                 out.flush().unwrap();
                 return errno_code(e);
             }
@@ -4959,20 +5420,12 @@ fn do_redirect_items(
 /// `sleep <s>`（命令行体验刀，契约 1）：阻塞 `<s>` 秒——100ms 步进 usleep
 /// 环（A7-4 pause 同形；berry-libc 无长睡原语）。v1 不可打断（无异步信号
 /// 抢占面，诚实文档化）。拒面（均 usage 2）：缺失 / 非数字 / 负数 / 超
-/// 60s 帽（防 smoke 挂死）。返回 (空数据, 0)。
+/// 60s 帽（防 smoke 挂死）——判定在 [`sleep_secs`]。返回 (空数据, 0)。
 fn sleep_output(spec: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
-    // v1 记面：i64 FromStr 接受前导 '+'（`sleep +5` 睡 5s）与前导零——
-    // 非数字/负数/小数/超 60 帽均拒，唯 '+' 形随 parse 放行（记面不隐式）。
-    let bad = |out: &mut std::io::Stdout| {
+    let Some(n) = sleep_secs(spec) else {
         writeln!(out, "usage: sleep <s>（0..=60 整秒）").unwrap();
-        (Vec::new(), 2)
+        return (Vec::new(), 2);
     };
-    let Ok(n) = spec.parse::<i64>() else {
-        return bad(out);
-    };
-    if !(0..=60).contains(&n) {
-        return bad(out);
-    }
     extern "C" {
         // A7-2 补桩真身（#[no_mangle]，clk 本地声明同款链接期解析）。
         fn usleep(usec: u32) -> i32;
@@ -5119,23 +5572,8 @@ fn type_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     }
 }
 
-/// `history`（命令行体验刀，契约 1）：回显 editor 历史环——newest-first
-/// 存储序即渲染序，逐行 `N  cmd`（N 从 1 = newest，编号随会话重排）。
-/// editor 历史属本进程交互循环状态，经 [`run_line`] 只读透传（非交互
-/// 调用方传 `&[]` = 空环）。
-fn history_output(hist: &[Vec<u8>]) -> (Vec<u8>, i32) {
-    let mut d = Vec::new();
-    for (i, line) in hist.iter().enumerate() {
-        d.extend_from_slice((i + 1).to_string().as_bytes());
-        d.extend_from_slice(b"  ");
-        d.extend_from_slice(line);
-        d.push(b'\n');
-    }
-    (d, 0)
-}
-
-/// `cat <path>`：get_file 全量 → 数据字节（fs 错误 → 诊断打 out + errno
-/// 码）。刀 4 起多段（RAM 树 → FAT 子目录链，fsmgr 分层）；目录目标 →
+/// `cat <path>`：全量读 → 数据字节（fs 错误 → 诊断打 out + errno
+/// 码；装载帽 = 协议帽 `FILE_SIZE_MAX`）。刀 4 起多段（RAM 树 → FAT 子目录链，fsmgr 分层）；目录目标 →
 /// libc open EISDIR（「bad path」——目录不是读面，v1 同文案）。
 fn cat_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     if !valid_path(name) {
@@ -5146,10 +5584,13 @@ fn cat_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
         writeln!(out, "bsh: cat: {}: fs not available", name).unwrap();
         return (Vec::new(), 1);
     }
-    match get_file(name) {
+    // 大文件刀（2026-12-03）：内建 cat 的装载帽 = 协议帽（1 MiB；本进程堆已放到 4 MiB），
+    // 不再是脚本的 16 KiB——盘上文件能存多大，内建 cat 就能整件读出来（数据面照旧：
+    // `cat A > B` 经本缓冲落盘）。
+    match get_file_within(name, FILE_SIZE_MAX) {
         Ok(d) => (d, 0),
         Err(e) => {
-            writeln!(out, "bsh: cat: {}: {}", name, errno_text(e)).unwrap();
+            writeln!(out, "bsh: cat: {}: {}", name, read_err_text(e, FILE_SIZE_MAX)).unwrap();
             (Vec::new(), errno_code(e))
         }
     }
@@ -5177,7 +5618,7 @@ fn source_depth() -> &'static mut u32 {
 /// vars/status 共享调用方壳（赋值/展开/`$?`/后台作业全落本壳，POSIX dot
 /// 语义零机制新增）。门序镜像 [`cat_output`] 三段门：valid_path 拒 →
 /// usage 2；fs_h()==0 → 码 1；get_file Err → errno 码（ENOENT=127 余 1）。
-/// 读面复用 get_file（FILE_SIZE_MAX 帽即装载帽，不另立 8KiB/64 行——
+/// 读面复用 get_file（SCRIPT_MAX 帽即装载帽，不另立 8KiB/64 行——
 /// 那是 BSHRC 专用）。深度帽 [`SOURCE_DEPTH_MAX`]：超帽诊断＋返 1。
 /// **注释/空行零特判**（词法层统一吞——词首 `#` 即注释，交互/脚本同一
 /// run_line 零分叉）；**sourced 内 `exit`＝杀整 shell**（run_line → exit
@@ -5204,7 +5645,7 @@ fn source_output(
     let data = match get_file(name) {
         Ok(d) => d,
         Err(e) => {
-            writeln!(out, "bsh: source: {}: {}", name, errno_text(e)).unwrap();
+            writeln!(out, "bsh: source: {}: {}", name, read_err_text(e, SCRIPT_MAX)).unwrap();
             return errno_code(e);
         }
     };
@@ -5228,15 +5669,34 @@ fn source_output(
     *status
 }
 
-/// `ls`：dir_lines("/") → 每名一行（空表 = 空输出 0）。裸 `ls` 的根列名
-/// = opendir("/") → fsmgr READDIR 根并合（RAM 根 + FAT 未影子名——与
-/// v1 LIST 同源同序，C-1 刀 4 服务侧对齐）。
+/// getcwd 渲染串（`/` 或 `/seg/…`）——裸 `ls` 列 cwd 的寻址源（cd_selftest
+/// `dir_lines("/")` 同一条 libc 路；cwd 值出自同一条 fs，绝对形必过
+/// `valid_path`）。None = getcwd 失败（ERANGE 面——pwd 臂同口径）。
+fn cwd_str() -> Option<String> {
+    let mut buf = [0u8; 160];
+    // SAFETY: buf 可写、长度如参；返回值按 POSIX 检（null = 错）。
+    let r = unsafe { getcwd(buf.as_mut_ptr() as *mut _, buf.len()) };
+    if r.is_null() {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    core::str::from_utf8(&buf[..len]).ok().map(|s| s.to_owned())
+}
+
+/// `ls`：列 cwd——getcwd 绝对化（[`cwd_str`]）后 dir_lines，每名一行（空表
+/// = 空输出 0）。cwd 为根时即 opendir("/") → fsmgr READDIR 根并合（RAM 根 +
+/// FAT 未影子名——与 v1 LIST 同源同序，C-1 刀 4 服务侧对齐）。
 fn ls_output(out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     if fs_h() == 0 {
         writeln!(out, "bsh: ls: fs not available").unwrap();
         return (Vec::new(), 1);
     }
-    match dir_lines("/") {
+    let Some(cwd) = cwd_str() else {
+        // pwd 臂同口径（ERANGE 面构造性不可达——到这即异常面）。
+        writeln!(out, "bsh: ls: {}", errno_text(errno())).unwrap();
+        return (Vec::new(), 1);
+    };
+    match dir_lines(&cwd) {
         Ok(d) => (d, 0),
         Err(e) => {
             writeln!(out, "bsh: ls: {}", errno_text(e)).unwrap();
@@ -5266,7 +5726,8 @@ fn ls_path_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
 }
 
 /// `mkdir <path>`（刀 4）：RAM 目录树（fsmgr 纯 RAM 面）；已存在 →
-/// EEXIST。静默成功（POSIX 口径；失败才诊断）。
+/// EEXIST。静默成功（POSIX 口径；失败才诊断）。根 `/` 与末段为 `.`/`..`
+/// 的目标拒「bad path」码 1（根不可建——守卫在 fs 预检之后）。
 fn mkdir_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     if !valid_path(name) {
         writeln!(out, "usage: mkdir <dir>").unwrap();
@@ -5275,6 +5736,16 @@ fn mkdir_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     if fs_h() == 0 {
         writeln!(out, "bsh: mkdir: {}: fs not available", name).unwrap();
         return (Vec::new(), 1);
+    }
+    // 根不可建（fsproto 写面对空路径恒拒——libc 侧折成 Rpc/EIO 会误报
+    // 「fs unreachable」）：按目录类型冲突面同文案同码。末段点段守卫同
+    // rm_output：libc 归一化后 `mkdir .`/`mkdir ..`/`mkdir a/..` 的目标落成
+    // cwd 或其上层（根下更归一成空路径——旧态落「fs unreachable」误报或
+    // 「exists」）；POSIX mkdir 对三者均报 EINVAL 或 EEXIST，同拦成
+    // 「bad path」码 1。
+    if name == "/" || matches!(name.rsplit('/').next(), Some(".") | Some("..")) {
+        writeln!(out, "bsh: mkdir: {}: {}", name, errno_text(EISDIR)).unwrap();
+        return (Vec::new(), errno_code(EISDIR));
     }
     match mkdir_of(name) {
         Ok(()) => (Vec::new(), 0),
@@ -5286,7 +5757,8 @@ fn mkdir_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
 }
 
 /// `rm <path>`（刀 4）：UNLINK——文件或**空**目录（非空目录 → ENOTEMPTY；
-/// 目录链上文件先逐个 rm）。静默成功（POSIX 口径）。
+/// 目录链上文件先逐个 rm）。静默成功（POSIX 口径）。根 `/` 与末段为
+/// `.`/`..` 的目标拒「bad path」码 1（守卫在 fs 预检之后）。
 fn rm_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     if !valid_path(name) {
         writeln!(out, "usage: rm <path>").unwrap();
@@ -5295,6 +5767,13 @@ fn rm_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     if fs_h() == 0 {
         writeln!(out, "bsh: rm: {}: fs not available", name).unwrap();
         return (Vec::new(), 1);
+    }
+    // 根不可删（fsproto 写面对空路径恒拒——同 mkdir_output）；末段点段守卫：
+    // libc 归一化后 `rm .`/`rm ..`/`rm a/.` 即 unlink(cwd 或其父)——fstree 对
+    // 空目录真删。POSIX/Linux rmdir 对三者均报类型或参数错，同文案同码。
+    if name == "/" || matches!(name.rsplit('/').next(), Some(".") | Some("..")) {
+        writeln!(out, "bsh: rm: {}: {}", name, errno_text(EINVAL)).unwrap();
+        return (Vec::new(), errno_code(EINVAL));
     }
     match unlink_of(name) {
         Ok(()) => (Vec::new(), 0),
@@ -5753,10 +6232,10 @@ fn cd_selftest() {
 ///    ——fat 族后）断言 HELLO.TXT + PATTERN.BIN 子串（mkfat 恒在件，
 ///    相位无关；行数/次序不断言——RAM 残留与交互落盘随相变化）；
 /// ② cp 复制链：mkdir `t` + put `t/demo.txt`（字面三行）→ uu_cp 双
-///    操作数（C-2a `SpawnSpec::args` 多参面；**collect 帽 30s**——首跑
-///    定标实录：uu_cp TCG 下 spawn→exit ≈17s 慢而活，10s 帽结构性误判
-///    eof=false，svcmgr `U1_EOF_CAP` 同口径）→ get `t/copy.txt` 逐字节
-///    对拍；
+///    操作数（C-2a `SpawnSpec::args` 多参面；**collect 帽 60s**——首跑
+///    定标 30s：uu_cp TCG 下 spawn→exit ≈17s 慢而活，10s 帽结构性误判
+///    eof=false；S-2b 全账面帽 ×2 后与 svcmgr `U1_EOF_CAP` 同为 60s）→
+///    get `t/copy.txt` 逐字节对拍；
 /// ③ 管道：`cat /t/demo.txt | grep beta`——cat 文件参数段骑首段 fs
 ///    gift（v1 单 fs 消费段约束：grep 从 stdin 读零 fs），期望字面
 ///    `m3 beta\n`（自写 grep stdin 读口径无文件名前缀，U4 步⑤同款）；
@@ -5819,9 +6298,10 @@ fn m3demo_selftest(vars: &mut Vec<(String, String)>, status: &mut i32) {
     }
 
     // ② cp 复制链：RAM 树造源 → uu_cp 双操作数 → 读回对拍。**collect 帽
-    //    30s**（首跑定标实录：uu_cp TCG 下 spawn→exit ≈17s——lstat/stat×2/
-    //    读写/fchmod 整链串行 fs RPC 慢而活，10s 帽误判 eof=false；30s =
-    //    svcmgr U1_EOF_CAP 同口径，U1 的 cp 先例五相在档）。
+    //    60s**（首跑定标 30s——uu_cp TCG 下 spawn→exit ≈17s：lstat/stat×2/
+    //    读写/fchmod 整链串行 fs RPC 慢而活，10s 帽误判 eof=false；S-2b
+    //    副核参与段〔eaab6c63〕宿主争用下全账面帽 ×2 抬到 60s，与交互态
+    //    前台两期总窗 [`FG_STALL_NS`]×2 同值）。
     if let Err(e) = mkdir_of("t") {
         m3_fail(2, &format!("mkdir t {}", errno_text(e)));
     }
@@ -5905,65 +6385,43 @@ fn pwd_is(want: &str) -> bool {
     &buf[..len] == want.as_bytes()
 }
 
-/// 子串在场判定（term_selftest 断言用——hay/needle 均非空）。
-fn has_sub(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
-}
-
-/// 子串计数（term_selftest 提示符 ×2 断言用）。
-fn count_sub(hay: &[u8], needle: &[u8]) -> usize {
-    hay.windows(needle.len()).filter(|w| *w == needle).count()
-}
-
-/// 子串首现位置（None = 不在席——`^C` 后 prompt 重显判据用）。
-fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
-}
-
-/// `^C\n` 之后 prompt 已重显在流（审查轮补：`^C\n` 与其后的 `bsh> ` 可能
-/// 分属两条通道消息——谓词只看 `^C\n` 会在重显消息抵达前早退收场，② 的
-/// prompt 重显断言恒红。判据 = 首现 `^C\n` 之后再有一处 `bsh> `）。
-fn prompt_after_ctrl_c(d: &[u8]) -> bool {
-    match find_sub(d, b"^C\n") {
-        None => false,
-        Some(i) => has_sub(&d[i + 3..], b"bsh> "),
-    }
-}
-
-/// 命令行体验刀（`CLI ok n=16` = rootfs 相第 55 标记；v2 B 域起 6→10、
+/// 命令行体验刀（`CLI ok n=26` = rootfs 相第 55 标记；v2 B 域起 6→10、
 /// export 面刀 10→11、作业控制 v2 刀 11→12、v2.5 引号刀 13→14、进程账
-/// 读口 op4 刀 14→15、脚本执行与分号注释刀 15→16）：
-/// 六内建行为面 + v2 四族步 + export 步自验——render_cmd 直调（与交互/重定向同一渲染
-/// 面；诊断/usage 打真 stdout = stderr 语义）。十六步全过才打；败 eprintln
-/// + park（标记缺失 → smoke FAIL 兜底）：
-/// ⓪ clear——`\x1b[2J\x1b[H` 7B 逐字节精确对拍 + 带参照打幂等面；
+/// 读口 op4 刀 14→15、脚本执行与分号注释刀 15→16、全栈遗漏清偿刀 16→26）：
+/// 内建行为面 + v2 四族步 + export 步 + 清偿刀十步自验——render_cmd/run_line
+/// 直调（与交互/重定向同一渲染面；诊断/usage 打真 stdout = stderr 语义）。
+/// 二十六步全过才打；败 eprintln + park（标记缺失 → smoke FAIL 兜底）：
+/// ⓪ clear——`\x1b[2J\x1b[H` 7B 逐字节精确对拍 + 带参拒 usage 2；dmesg
+///    裸形码 0 + 带参拒；
 /// ① uname——`BerryOS aarch64 ` 前缀 + 非空版本单行（libc `.berryver` 单源）+ 带参拒；
 /// ② uptime——`up <N>s` 数值域（数字段非空）+ 带参拒；
 /// ③ sleep——`sleep 1` 前后 CLOCK_MONOTONIC 差分 ∈ [1s,30s]（TCG 宽带，
-/// clk ③ 同口径）+ 拒面四连（缺失/非数字/负数/超 60s 帽）+ `sleep 0`/`sleep 60`
-/// 域内双闭边界放行；
+///    clk ③ 同口径）+ 拒面四连（缺失/非数字/负数/超 60s 帽）+ `sleep 0`
+///    真跑放行 + `sleep 60` 经 [`sleep_secs`] 纯判放行（F180——闭边界回归
+///    钉由纯函数承担，不再真睡 60 秒）；
 /// ④ type——三分支（内建档/bin 档（bin/hello 在册，int_selftest 同款
-///    依赖）/not-found 档 = 码 1 + 空数据）+ 缺参拒 + BUILTINS 单源七
-///    内建全在册 + help 文案 ↔ BUILTINS 逐名互钉；
+///    依赖）/not-found 档 = 码 1 + 空数据）+ 缺参拒 + help 文案 ↔ BUILTINS
+///    段首名双向探针 + 逐行字节帽 + help 数据面与 `help > F` 落盘（F208、
+///    F210）；
 /// ⑤ history——两条目环回读 `N  cmd` 逐字节对拍 + 空环空输出（管道子
 ///    调用方空环面）+ 带参拒；
-/// ⑥ `>>` 追加（B1）——split_redirect 三态纯函数对拍 + RAM 树三跑
+/// ⑥ `>>` 追加（B1）——redirect_of 三态纯函数对拍 + RAM 树三跑
 ///    （覆写建面 → 追加读回 `x\ny\n` → 新名追加建面 → `>` 覆写旧义），
 ///    步尾 unlink 清场；
-/// ⑦ `||` 链（B2）——split_chains 纯函数对拍四形（含 `a&&&b` 恒等
+/// ⑦ `||` 链（B2）——chain_groups 纯函数对拍四形（含 `a&&&b` 恒等
 ///    边缘）+ run_line 直调（失败后 `||` 真段执行 / 成功后 `||` 假段
 ///    跳过且赋值不落表 / `a && b || c` 左结合），段用 `run fail`/
 ///    赋值形——全步零诊断行；
 /// ⑧ unset（B3）——置 A → unset A → `$A` 展开空 + env 不再列 + 双
 ///    同名项全清 + 裸 unset 0 + 未定义名静默 0；
-/// ⑨ 管道参数面（B4）——split_pipe_seg 纯函数对拍（多词/空段拒/名含
+/// ⑨ 管道参数面（B4）——段切词纯函数对拍（fields 视图：多词/空段拒/名含
 ///    `/` 拒/`|` 拒）+ do_pipe 直调（展开注入 `|` 拒 usage 2 + 带参双段
-///    grep -q 真码链 0/1，零输出手法）；
+///    `run echo` 逃生口〔F188：内建名段拒〕grep -q 真码链 0/1，零输出手法）；
 /// ⑩ export（export 面刀 B1/B3）——三面：语义纯面（`export __X=7` 赋值
 ///    等价 + 裸列显与 env 渲染逐字节同（裁决 6 执法）+ 非法名拒 2）+
 ///    run_capture_env 显式端到端（env={"__E=1"} 恰一行精确等值——传递链
-///    全通证）+ do_pipe 真实路径端到端（`env | grep -q __E` 码 0 /
-///    `__NOPE` 码 1——run/管道产点接线活证，⑨ 先例零新机器）；
+///    全通证）+ do_pipe 真实路径端到端（`run env | grep -q __E` 码 0 /
+///    `__NOPE` 码 1——管道产点接线活证，⑨ 先例零新机器）；
 /// ⑪ 作业控制 v2（B7）——三面：⑪a strip_bg 边缘 guest 绑定钉板；⑪b
 ///    `run hello &` 端到端真码链（表空预扫/$!＝1/jobs 列示逐字节/kill %1
 ///    Terminated(143) 逐字节（reap 真码内嵌断言）/表清/kill %2 缺席 1）
@@ -5988,25 +6446,84 @@ fn prompt_after_ctrl_c(d: &[u8]) -> bool {
 ///    本路；render_cmd 端到端经 lex_vars/shell_arg0 接线）；⑯b source/.
 ///    端到端（fs 面——RAM 树小写下划线名，⑥ 同款）：put_file 建脚本 →
 ///    source/`.` 逐行执行（vars 落本壳＋末行 42 终态）→ 纯注释文件归零
-///    （dot 零命令=0 边缘面）→ unlink 清场。**fs 面断言在 fs_h()==0
-///    拓扑降级**（镜像 cat 三段门先例——纯面半恒测；链序契约：cli 在
-///    U2 家族后 fat 族前，EFI 路无盘亦打 ⑯a、⑯b 静默降级，smoke-image
-///    ECO canon 同面）。
+///    （dot 零命令=0 边缘面）→ unlink 清场；⑯c 脚本路真起子 bsh（F177、
+///    F174——`bsh --no-selftest <脚本>` 经 run_capture_fs_soft）：脚本名
+///    作 `$0`、后台作业随脚本收杀不漏（采集数据不含 reap failed）、末行
+///    status 成进程退出码、脚本内 `exit n` 的码与中止；子 bsh 拉不起记
+///    fails 续跑不 park。⑯d 脚本内后台作业自退后采集不截断（F219——
+///    后台作业与子壳共用采集通道，自退时的零长 EOF 原被当成子壳输出
+///    的终了；后台作业的环境带 EOF 静默标记）。fs 面断言以
+///    `fs_h() != 0` 为门——EFI 路无盘但 fs 在位，⑯a、⑯b、⑯c、⑯d 全跑
+///    （镜像 cat 三段门先例——纯面半恒测；链序契约：cli 在 U2 家族后
+///    fat 族前，smoke-image ECO canon 同面）；fs
+///    缺席的靴在链上更早的 [`fs_selftest`] 即带原因行 park、到不了本函数，
+///    本函数内的 fs_h() 门是防御面，现役拓扑下恒开。
+/// ⑰ 路径面（F173）——valid_path 纯面（恒测）、绝对路径内建调用（cat/ls/
+///    cd、`>` 落盘读回删、mkdir/rm、`.` 装载）、Tab 补全产出的绝对路径
+///    直接执行（自建目录 `/__pc`）、裸 ls 与 `ls .` 列 cwd 且两者相等、
+///    `cd .`/`cd ..`/点段、mkdir 与 rm 的根和点段守卫（bad path 码 1）、
+///    中段空段与尾斜杠仍 usage 2（fs 面断言以 fs_h() 门为防御面；步尾
+///    cwd 回根）。
+/// ⑱ 派发一致性（F193/F197/F186）——tab/U+3000/双空格分隔的内建名、
+///    展开首词命中拦截臂、全表 type 探针、`export  -p`；run 带参 argv
+///    透传与拒面；echo 的 -n、引号边界与 field-join；行首展开致空的派发
+///    （`$E pwd`、`$E cat f`、`$E unset V` 只删 V、`$E export K=V` 落表）；
+///    命令词自身多产字段的派发（`C="cd /etc"` 后 `$C`、`L="ls /etc"` 后
+///    `$L`、`EX="export K=V"` 后 `$EX` 落表；cd/ls 两形以 fs_h() 门为
+///    防御面）；
+///    无参族带参拒五形（F214 余面——`help x`/`env x`/`pwd x`/`inputpoll x`/
+///    `jobs x` 码 2 且数据面空，usage 行落串口）；export 臂对展开后不产
+///    字段的词按有效项组分类（`export K=V $E` 落 K=V、`export A=1 $E B=2`
+///    逐词落表）。
+/// ⑲ 解析拒形诊断（F187/F188）——`2>`/`&>`/`<` 报 usage 2 不建文件、
+///    带空格的 `2 >` 保形；内建进管道 usage 2 零 spawn、管道裸 `run` 段
+///    usage 2（逃生口的正向面在 ⑨/⑩c）。
+/// ⑳ 赋值前缀形（F178）——`X=1 cmd` 的赋值只进该命令环境不落 vars、
+///    多赋值与后词见前词、特殊内建族前赋值持久、Legacy 值域整段保形、
+///    裸赋值仍落表；export 的多赋值逐词落表在 ⑩a。
+/// ㉑ 注入对抗形（F194）——值含 `|`/`;`/`#`/`&&`/`>` 时码、vars 表、
+///    status 如常。
+/// ㉒ 纯函数面（F174/F202/F200）——exit 参数解析、BSHRC 行解析白名单、
+///    读面超帽文案与 errno 归一（含 ENAMETOOLONG 归 bad path）。
+/// ㉓ 作业与 source 生命周期（F206/F191/F209/F216/F219）——`$X 1 &` 后台拒、
+///    `cmd & # c`、表满拒、低号复用、Done 扫荡、全表已退后静默出表、
+///    退出收杀、source 深度帽 8；靶 bin/sigchild 零等待。㉓i 后台作业不
+///    发 stdout EOF 的两面：环境装配断言，加同靶 bin/true 两形的 libc 静默
+///    契约（状态谓词等退出，零定时等待）。
+/// ㉔ 收杀与写侧放弃面（F179/F181/F182）——terminate 加有界收割 helper
+///    直调（活靶 bin/hello ×2，句柄已关）；回收原语 Watch 两态（私有
+///    stdin 预置 0x03 得 130、fail 自退得 42）；坏指针写 fd 1 返 -1/EFAULT
+///    （fwrite 返 0）不再原地重试；SIGPIPE 处置为 SIG_IGN（std 启动态）。
+/// ㉕ 编辑器纯面（F184/F204）——Ctrl-D 的 Eof/忽略两态、多字节整字符
+///    退格、行帽不吞半字符、定稿不产替换字符。
+/// ㉖ 子 bsh 端到端（F195/F204）——无 stdin 拒进交互（EOF＋退 1）、
+///    Ctrl-D 按当前 status 退出（42）。
 fn cli_selftest() {
+    /// 子 bsh 起身的收集帽（⑯c/㉖）：起身到退出零输出，10s 活动帽对 TCG
+    /// 载荷窄；帽只在失败路径生效。
+    const BSH_CAP_NS: u64 = 30 * 1_000_000_000;
     fn render(cmd: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
         render_cmd(cmd, &[], 0, out, &[])
     }
     let mut fails: Vec<&str> = Vec::new();
     let mut out = std::io::stdout();
 
-    // ⓪ clear：7B 清屏序列精确对拍；带参照打（幂等面，不拒）。
+    // ⓪ clear：7B 清屏序列精确对拍；带参拒 usage 2（dmesg 同口径：裸形码 0
+    // + 带参拒）。
     let (d, c) = render("clear", &mut out);
     if c != 0 || d.as_slice() != b"\x1b[2J\x1b[H".as_slice() {
         fails.push("⓪ clear 非 7B 清屏序列");
     }
     let (d, c) = render("clear x", &mut out);
-    if c != 0 || d.as_slice() != b"\x1b[2J\x1b[H".as_slice() {
-        fails.push("⓪ clear 带参照打非幂等面");
+    if c != 2 || !d.is_empty() {
+        fails.push("⓪ clear 带参未拒（码 != 2 或仍有数据面）");
+    }
+    if render("dmesg", &mut out).1 != 0 {
+        fails.push("⓪ dmesg 裸形码 != 0");
+    }
+    let (d, c) = render("dmesg x", &mut out);
+    if c != 2 || !d.is_empty() {
+        fails.push("⓪ dmesg 带参未拒（码 != 2 或仍有数据面）");
     }
 
     // ① uname：前缀 + 非空版本单行；带参拒。
@@ -6050,11 +6567,27 @@ fn cli_selftest() {
     if render("sleep 0", &mut out).1 != 0 {
         fails.push("③ sleep 0 域内被拒");
     }
-    if render("sleep 60", &mut out).1 != 0 {
-        fails.push("③ sleep 60 域内被拒（帽区间 0..=60 闭边界）");
+    // F180：域上界改纯判定——原 render("sleep 60") 真睡 60 秒，每次零参
+    // 启动固定多阻塞 61 秒且不可打断；闭边界回归钉由 sleep_secs 承担，
+    // 真睡只留 sleep 1。
+    let ok = sleep_secs("0") == Some(0)
+        && sleep_secs("1") == Some(1)
+        && sleep_secs("60") == Some(60)
+        && sleep_secs("+5") == Some(5)
+        && sleep_secs("007") == Some(7)
+        && sleep_secs("61") == None
+        && sleep_secs("-1") == None
+        && sleep_secs("x") == None
+        && sleep_secs("") == None
+        && sleep_secs("1.5") == None
+        && sleep_secs("1 2") == None
+        && sleep_secs("99999999999999999999") == None;
+    if !ok {
+        fails.push("③ sleep_secs 域判破缺（0/60 闭边界放行、越域与杂形拒）");
     }
 
-    // ④ type：三分支逐字节对拍 + 缺参拒 + BUILTINS 单源钉板。
+    // ④ type：三分支逐字节对拍 + 缺参拒 + help 文案 ↔ BUILTINS 段首名双向
+    //    探针 + 逐行字节帽 + help 数据面（F208、F210）。
     let (d, c) = render("type echo", &mut out);
     if c != 0 || d.as_slice() != b"echo is a shell builtin\n".as_slice() {
         fails.push("④ type 内建档破缺");
@@ -6070,20 +6603,45 @@ fn cli_selftest() {
     if render("type", &mut out).1 != 2 {
         fails.push("④ type 缺参未拒");
     }
-    for b in [
-        "clear", "uname", "uptime", "sleep", "type", "history", "unset", "export", "jobs", "kill", "free", "ps",
-        "source", ".",
-    ] {
-        if !BUILTINS.contains(&b) {
-            fails.push("④ BUILTINS 单源缺新内建");
+    // help 文案 ↔ BUILTINS 双向探针（F208：原子串包含对 `.` 任一句点即过，
+    // 改段首名精确匹配双向；语法段段首词入 HELP_SYNTAX_HEADS 白名单）+
+    // 逐行字节帽（行体 ≤191B——行加换行不超过 console_write 的 192B 分片；
+    // 六行经数据面一次写出，帽是尺寸契约，不保「一行一条消息」）。
+    let segs = help_segments();
+    for b in BUILTINS {
+        if !segs.iter().any(|s| help_seg_head(s) == *b) {
+            fails.push("④ help 文案缺内建名（与 BUILTINS 漂移）");
         }
     }
-    // help 文案 ↔ BUILTINS 名单互钉：每名必须出现在 HELP_LINES（名单或
-    // 文案单边漂移即红——「人工同步」面的机器执法）。
-    let help_all: String = HELP_LINES.concat();
-    for b in BUILTINS {
-        if !help_all.contains(b) {
-            fails.push("④ help 文案缺内建名（与 BUILTINS 漂移）");
+    if segs.iter().any(|s| {
+        let h = help_seg_head(s);
+        !BUILTINS.contains(&h) && !HELP_SYNTAX_HEADS.contains(&h)
+    }) {
+        fails.push("④ help 文案出现非内建命令段首（文案单边漂移）");
+    }
+    if HELP_LINES.iter().any(|l| l.len() > 191) {
+        fails.push("④ help 行超 191B 行体帽（console_write 192B 分片）");
+    }
+    // help 数据面（F210）：直出经返回值，`help > F` 落盘内容与返回值逐字节同。
+    let mut want = Vec::new();
+    for line in HELP_LINES {
+        want.extend_from_slice(line.as_bytes());
+        want.push(b'\n');
+    }
+    let (d, c) = render("help", &mut out);
+    if c != 0 || d.is_empty() || d != want {
+        fails.push("④ help 未走数据面");
+    }
+    if fs_h() != 0 {
+        let mut vv: Vec<(String, String)> = Vec::new();
+        let mut st = 0i32;
+        run_line("help > __hf", &mut vv, &mut st, &mut out, &[]);
+        let good = st == 0 && matches!(get_file("__hf"), Ok(f) if !f.is_empty() && f == d);
+        if !good {
+            fails.push("④ help > F 未落盘（数据面重定向链断）");
+        }
+        if unlink_of("__hf").is_err() {
+            fails.push("④ RAM 树清场失败（残留 __hf）");
         }
     }
 
@@ -6101,16 +6659,17 @@ fn cli_selftest() {
         fails.push("⑤ history 带参未拒");
     }
 
-    // ⑥ `>>` 追加（B1）：重定向切分纯面对拍（v2.5 机械滚动——split_redirect
-    //    退役，redirect_of〔重定向族 Op 恰一＋目标恰一词〕同七形期望接替；
-    //    零串口噪声——usage 走纯函数 None 判定，不打诊断行）+ RAM 树三跑。
-    //    小写下划线名走 RAM 表（fsmgr 名字空间按构造隔离——零盘面，链序
-    //    契约保持）。
+    // ⑥ `>>` 追加（B1）：重定向切分纯面对拍（redirect_of——重定向族 Op
+    //    恰一＋目标恰一词，七形期望；零串口噪声——usage 走纯函数 None
+    //    判定，不打诊断行）+ RAM 树三跑。小写下划线名走 RAM 表（fsmgr
+    //    名字空间按构造隔离——零盘面，链序契约保持）。redirect_of 返回的
+    //    命令侧项组带操作符前的 Sep（do_redirect_items 消费前 trim_sep）——
+    //    对拍闭包同序：render 后 trim。
     let rv6 = berry_lex::Vars { table: &[], status: 0, bang: -1, arg0: "bsh" };
     let redir = |s: &str| -> Option<(String, String, bool)> {
         let l = berry_lex::lex(s).ok()?;
         let (c, f, a) = redirect_of(&l.items, &rv6)?;
-        Some((berry_lex::render(c, &rv6), f, a))
+        Some((berry_lex::render(c, &rv6).trim().to_string(), f, a))
     };
     let ok = matches!(&redir("a > f"), Some((c, f, false)) if c == "a" && f == "f")
         && matches!(&redir("a >> f"), Some((c, f, true)) if c == "a" && f == "f")
@@ -6120,7 +6679,7 @@ fn cli_selftest() {
         && redir("a >>> b").is_none()
         && redir("a >> b >> c").is_none();
     if !ok {
-        fails.push("⑥ split_redirect 三态破缺（覆写/追加/混现与不相邻拒）");
+        fails.push("⑥ redirect_of 三态破缺（覆写/追加/混现与不相邻拒）");
     }
     {
         let mut vv: Vec<(String, String)> = Vec::new();
@@ -6155,11 +6714,10 @@ fn cli_selftest() {
         }
     }
 
-    // ⑦ `||` 链（B2）：链切分纯面对拍四形（v2.5 机械滚动——split_chains
-    //    退役，chain_groups〔Op(And/Or) 分组〕＋render 同期望接替，含
-    //    `a&&&b` 恒等边缘）+ run_line 直调。失败段用 `run fail`（bin/fail
-    //    在档，exit 42 零输出——and_selftest 同款零串口噪声）；成功段用
-    //    赋值形——全步零诊断行。
+    // ⑦ `||` 链（B2）：链切分纯面对拍四形（chain_groups〔Op(And/Or) 分组〕
+    //    ＋render，含 `a&&&b` 恒等边缘）+ run_line 直调。失败段用 `run
+    //    fail`（bin/fail 在档，exit 42 零输出——and_selftest 同款零串口噪
+    //    声）；成功段用赋值形——全步零诊断行。
     let rv7 = berry_lex::Vars { table: &[], status: 0, bang: -1, arg0: "bsh" };
     let chains = |s: &str| -> Vec<(String, Option<ChainOp>)> {
         match berry_lex::lex(s) {
@@ -6185,7 +6743,7 @@ fn cli_selftest() {
             [(a, None), (b, Some(ChainOp::Or))] if a == "a" && b == "|b"
         );
     if !ok {
-        fails.push("⑦ split_chains 对拍破缺（|| 切/混排三段/| 不切/恒等与余段边缘）");
+        fails.push("⑦ chain_groups 对拍破缺（|| 切/混排三段/| 不切/恒等与余段边缘）");
     }
     {
         let mut vv: Vec<(String, String)> = Vec::new();
@@ -6237,11 +6795,12 @@ fn cli_selftest() {
         }
     }
 
-    // ⑨ 管道参数面（B4）：切词纯面对拍（v2.5 机械滚动——split_pipe_seg
-    //    退役，fields 视图＋名终值校验（空/含 `/`/含 `|` 拒）同期望接替）
-    //    + do_pipe 直调（`$P | cat` 拒面打一行滚新 usage 文案——零 smoke
-    //    消费，rg 实证；grep -q 双段零输出真码链——u2 ③④ 同族手法，段名
-    //    从 rootfs 现档择定）。
+    // ⑨ 管道参数面（B4）：段切词纯面对拍（fields 视图＋名终值校验——空/
+    //    含 `/`/含 `|` 拒，push_seg 段装配处消费）+ do_pipe 直调（`$P |
+    //    cat` 拒面打一行 usage 文案——零 smoke 消费，rg 实证；grep -q 双段
+    //    零输出真码链——u2 ③④ 同族手法，段名从 rootfs 现档择定）。F188：
+    //    内建名段不进管道，首段前插 `run ` 走逃生口派外部 bin/echo（期望
+    //    码不变；内建段拒形在 ⑲）。
     let rv9 = berry_lex::Vars { table: &[], status: 0, bang: -1, arg0: "bsh" };
     let seg_fields = |s: &str| -> Vec<String> {
         berry_lex::lex(s).map(|l| berry_lex::fields(&l.items, &rv9)).unwrap_or_default()
@@ -6259,17 +6818,17 @@ fn cli_selftest() {
         && !seg_ok("bin/ls x")
         && !seg_ok("a|b c");
     if !ok {
-        fails.push("⑨ split_pipe_seg 对拍破缺（多词/空段// 与 | 拒）");
+        fails.push("⑨ 管道段切词对拍破缺（多词/空段// 与 | 拒）");
     }
     {
         let pv: Vec<(String, String)> = vec![("P".to_string(), "a|b".to_string())];
         if do_pipe("$P | cat", &pv, 0, &mut out) != 2 {
             fails.push("⑨ 展开注入 | 未拒（防御面破缺）");
         }
-        if do_pipe("echo berry | grep -q berry", &[], 0, &mut out) != 0 {
+        if do_pipe("run echo berry | grep -q berry", &[], 0, &mut out) != 0 {
             fails.push("⑨ 带参双段命中码 != 0");
         }
-        if do_pipe("echo berry | grep -q zzz", &[], 0, &mut out) != 1 {
+        if do_pipe("run echo berry | grep -q zzz", &[], 0, &mut out) != 1 {
             fails.push("⑨ 带参双段无命中码 != 1");
         }
     }
@@ -6315,6 +6874,15 @@ fn cli_selftest() {
         if exec_one("export 9BAD=x", &mut vv, &mut st, &mut out, &[]) != 2 {
             fails.push("⑩a export 非法名未拒（码 != 2）");
         }
+        // F178 多赋值子形：`export X=1 Y=2` 逐词落表、后词见前词——原把
+        // `Y=2` 整段吞进 X 的值（Legacy 形的值域整段保形在 ⑳d）。
+        if exec_one("export __XM=1 __YM=2 __YN=$__YM", &mut vv, &mut st, &mut out, &[]) != 0
+            || get_var(&vv, "__XM") != Some("1")
+            || get_var(&vv, "__YM") != Some("2")
+            || get_var(&vv, "__YN") != Some("2")
+        {
+            fails.push("⑩a export 多赋值破缺（X 与 Y 未各落表或后词未见前词）");
+        }
     }
     // ⑩b 显式端到端：run_capture_env 直传 env={"__E=1"}——传递链全通证
     //    （bsh 组装→berry-exec 发送→libc boot 解析→environ→std vars_os→
@@ -6324,26 +6892,27 @@ fn cli_selftest() {
         Some(_) => fails.push("⑩b run_capture_env 输出破缺（!= __E=1\\n）"),
         None => fails.push("⑩b env 档未命中"),
     }
-    // ⑩c 真实路径端到端：vv 含 __E=1 经 do_pipe 走 run/管道产点——子件
-    //    env 列含 __E（命中 0）/不含 __NOPE（无命中 1）。
+    // ⑩c 真实路径端到端：vv 含 __E=1 经 do_pipe 走管道产点——子件
+    //    env 列含 __E（命中 0）/不含 __NOPE（无命中 1）。F188 滚新：`env`
+    //    是内建名、管道段拒，首段前插 `run ` 走逃生口派外部 bin/env（do_pipe
+    //    产点的导出集接线保住端到端钉板）。
     {
         let vv: Vec<(String, String)> = vec![("__E".to_string(), "1".to_string())];
-        if do_pipe("env | grep -q __E", &vv, 0, &mut out) != 0 {
+        if do_pipe("run env | grep -q __E", &vv, 0, &mut out) != 0 {
             fails.push("⑩c 管道导出集命中码 != 0（产点接线破缺）");
         }
-        if do_pipe("env | grep -q __NOPE", &vv, 0, &mut out) != 1 {
+        if do_pipe("run env | grep -q __NOPE", &vv, 0, &mut out) != 1 {
             fails.push("⑩c 管道导出集无命中码 != 1");
         }
     }
 
-    // ⑪ 作业控制 v2（B7；berry-jobs host 14 测盖算法面，此处 guest 绑定 +
+    // ⑪ 作业控制 v2（B7；berry-jobs host 8 测盖算法面，此处 guest 绑定 +
     //    端到端）。断言只建内部状态与渲染字节（render 辅助先例——不依赖
     //    串口时序）；boot console 新增行＝spawn 回显/Terminated 通报/负形
     //    诊断/hello 自身 13B（bg stdout＝console 直打）。
-    // ⑪a strip_bg 边缘 guest 绑定钉板（G1 恒等契约四边缘代表形——host
-    //    72 测之上钉「bsh 链接的是这份 berry-lex」；v2.5 机械滚动：调用
-    //    目标从 berry_jobs 改绑 berry_lex 同四边缘同期望——盲版语料整迁，
-    //    berry_jobs::strip_bg 已退役）。
+    // ⑪a strip_bg 边缘 guest 绑定钉板（G1 恒等契约四边缘代表形——
+    //    berry_lex::strip_bg 的 host 边缘测之上钉「bsh 链接的是这份
+    //    berry-lex」）。
     {
         let ok = berry_lex::strip_bg("run hello &") == ("run hello", true)
             && berry_lex::strip_bg("a &&") == ("a &&", false)
@@ -6413,9 +6982,10 @@ fn cli_selftest() {
     // 最终验证轮笔记 CLI ok n=13 全过）。
     // ⑫ free（遥测 memstat 刀）：RAM 五域单行快照——⑫a 纯面（`mem: total=`
     //    前缀逐字节 + 换行尾 + 五 token 键序齐 + 值域 ASCII 数字非空）+
-    //    ⑫b 数据面恒等式域（弱式运行窗：total>0、alloc/reserved/committed
-    //    各自 ≤total、free==total−reserved−alloc KiB 域整数重演算——内核
-    //    派生式契约钉板；committed≤alloc 禁断言〔分窗读可造假态〕）+
+    //    ⑫b 数据面恒等式域（弱式运行窗：total>0、alloc/reserved 各自 ≤total、
+    //    free==total−reserved−alloc KiB 域整数重演算——内核派生式契约钉板；
+    //    committed 不设域：它是 VMO 持有页账、可超物理总量，现役内核上
+    //    实测大于 total；committed≤alloc 亦禁断言〔分窗读可造假态〕）+
     //    「free x」带参拒 2；纯 render 直调零外部 bin、静默不打印数据面。
     {
         let (d, c) = render("free", &mut out);
@@ -6447,12 +7017,11 @@ fn cli_selftest() {
         if !ok {
             fails.push("⑫a free 行形/键序/数值域破缺（mem: 单行五 token）");
         } else {
-            let (total, reserved, alloc, mem_free, committed) =
+            let (total, reserved, alloc, mem_free, _committed) =
                 (vals[0], vals[1], vals[2], vals[3], vals[4]);
             let ident = total > 0
                 && alloc <= total
                 && reserved <= total
-                && committed <= total
                 && total
                     .checked_sub(reserved)
                     .and_then(|t| t.checked_sub(alloc))
@@ -6609,8 +7178,9 @@ fn cli_selftest() {
     //    与新语法面端到端）：⑯a 纯面（零 fsmgr 服务面——run_line/
     //    render_cmd 直调，⑦ 同款 `run fail` 零串口噪声）；⑯b source/.
     //    端到端走 RAM 树 fs 面（⑥ 同款小写下划线名——fsmgr 名字空间按
-    //    构造隔离，零盘面；链序契约保持）。fs_h()==0 拓扑降级：⑯b 静默
-    //    跳过（镜像 cat 三段门先例——无 fs 礼物装配的裸相不设门）。
+    //    构造隔离，零盘面；链序契约保持）。fs_h() 门是防御面——EFI 路无盘
+    //    但 fs 在位，⑯b 与 ⑯c 整块执行；fs 缺席的靴在 fs_selftest 即带
+    //    原因行 park、到不了本函数（现役拓扑下门恒开）。
     {
         // ⑯a 纯面：`;` 无条件闸（败段后续照执行、终态=末已执行段）＋注释
         //    行/尾注释 no-op（status 不碰、段不落表）＋$0 展开面（ARG0
@@ -6686,7 +7256,1277 @@ fn cli_selftest() {
                 if unlink_of("__srcs.sh").is_err() || unlink_of("__srcc.sh").is_err() {
                     fails.push("⑯b RAM 树清场失败（残留自验文件）");
                 }
+
+                // ⑯c 脚本路真起子 bsh（F177、F174）：`bsh --no-selftest <脚本>`
+                //     经 run_capture_fs_soft 直起（fs 四元 gift 让子壳读写脚本、
+                //     `run hello`/`run fail` 走 rootfs）。脚本 A：`$0` 落文件是
+                //     脚本名、末行 `run fail` 的 42 即进程退出码、后台作业随脚本
+                //     收杀不漏（子 bsh 的 job_exit_sweep 若 terminate 或收割失败，
+                //     会把 `reap failed` 行打进自己的 stdout——即父壳手里的采集
+                //     数据；hello 是否已自退不在判定里——它 13B 输出的时序不
+                //     定）；脚本 B：`cmd || exit n` 守卫生效且其后行不执行。子
+                //     bsh 的 stdout 与 stderr 同落私有通道（串口零新增行，内核
+                //     一行 TERM 行除外）；除 `reap failed` 外不断言数据内容。
+                //     父壳在 collect_cap 期间不发 fs 请求，子壳独占 fs 会话。
+                //     拉不起（进程配额或资源耗尽）不 park：记一条带原因的
+                //     fails 后续跑，落盘文件的两条断言随子壳未起而跳过。
+                let sa: &[u8] = b"echo $0 > __sa0.txt\nrun hello &\nrun fail\n";
+                let sb: &[u8] = b"run fail || exit 7\necho after > __sb1.txt\n";
+                if put_file("__sa.sh", sa).is_err() || put_file("__sb.sh", sb).is_err() {
+                    fails.push("⑯c 脚本建面失败（RAM 树写）");
+                } else {
+                    let mut sa_ran = false;
+                    match run_capture_fs_soft("bsh", None, &["--no-selftest", "__sa.sh"], BSH_CAP_NS) {
+                        Ok((o, c)) => {
+                            sa_ran = true;
+                            if !(c == 42 && o.eof && o.dropped == 0) {
+                                fails.push("⑯c 脚本 A 末行 status 未成退出码（!= 42 或无 EOF）");
+                            }
+                            if has_sub(&o.data, b"reap failed") {
+                                fails.push("⑯c 脚本 A 后台作业未收杀");
+                            }
+                        }
+                        Err(CapFail::NotFound) => fails.push("⑯c bin/bsh 档未命中"),
+                        Err(CapFail::Exhausted) => {
+                            fails.push("⑯c 子 bsh 拉起失败（进程配额或资源耗尽）")
+                        }
+                    }
+                    if sa_ran && get_file("__sa0.txt") != Ok(b"__sa.sh\n".to_vec()) {
+                        fails.push("⑯c 脚本名未作 $0");
+                    }
+                    let mut sb_ran = false;
+                    match run_capture_fs_soft("bsh", None, &["--no-selftest", "__sb.sh"], BSH_CAP_NS) {
+                        Ok((o, c)) => {
+                            sb_ran = true;
+                            if !(c == 7 && o.eof && o.dropped == 0) {
+                                fails.push("⑯c 脚本内 exit n 码破缺（!= 7 或无 EOF）");
+                            }
+                        }
+                        Err(CapFail::NotFound) => fails.push("⑯c bin/bsh 档未命中"),
+                        Err(CapFail::Exhausted) => {
+                            fails.push("⑯c 子 bsh 拉起失败（进程配额或资源耗尽）")
+                        }
+                    }
+                    if sb_ran && get_file("__sb1.txt") != Err(ENOENT) {
+                        fails.push("⑯c exit 后续行仍执行");
+                    }
+                    // __sb1.txt 预期缺席，缺席名关掉即清场；其余三件必须清掉。
+                    let _ = unlink_of("__sb1.txt");
+                    if unlink_of("__sa.sh").is_err()
+                        || unlink_of("__sb.sh").is_err()
+                        || unlink_of("__sa0.txt").is_err()
+                    {
+                        fails.push("⑯c RAM 树清场失败（残留自验脚本）");
+                    }
+                }
+
+                // ⑯d 脚本内后台作业自退后采集不截断（F219 的端到端形）：脚本 C
+                //     是 `run true &`、`sleep 1`、`echo c-tail`。后台作业的
+                //     stdout 是子壳的 stdout 端（即父壳手里的采集通道），修前
+                //     它自退时 libc 补发的零长 EOF 落进这条通道、被父壳的
+                //     collect 当成本次输出的终了，尾行全丢；交互态同形的后果
+                //     更重（其后输出全丢，子壳超过回收前置等待帽即被收杀）。
+                //     修后采集走到子壳自己的 EOF，数据含尾行。`true` 从拉起到
+                //     自退在 TCG 载荷下是数秒量级，常在 `sleep 1` 内没退成——
+                //     那时脚本收尾把它收杀（内核杀，不经 libc exit 族，本就无
+                //     EOF），本步两种结局都绿，所以它只是机会性的端到端；确
+                //     定性的护栏在 ㉓i（libc 静默契约与环境装配）。串口至多一
+                //     行内核 TERM 行（收杀命中活进程时）；数据与诊断行全落私
+                //     有通道；拉不起同 ⑯c 记 fails 续跑。
+                let sc: &[u8] = b"run true &\nsleep 1\necho c-tail\n";
+                if put_file("__sc.sh", sc).is_err() {
+                    fails.push("⑯d 脚本建面失败（RAM 树写）");
+                } else {
+                    match run_capture_fs_soft("bsh", None, &["--no-selftest", "__sc.sh"], BSH_CAP_NS) {
+                        Ok((o, c)) => {
+                            if !(c == 0 && o.eof && o.dropped == 0) {
+                                fails.push("⑯d 脚本 C 未按自身 EOF 收场（码 != 0 或无 EOF）");
+                            }
+                            if !has_sub(&o.data, b"c-tail\n") {
+                                fails.push("⑯d 后台作业自退后的输出被截断（采集数据无 c-tail）");
+                            }
+                        }
+                        Err(CapFail::NotFound) => fails.push("⑯d bin/bsh 档未命中"),
+                        Err(CapFail::Exhausted) => {
+                            fails.push("⑯d 子 bsh 拉起失败（进程配额或资源耗尽）")
+                        }
+                    }
+                    if unlink_of("__sc.sh").is_err() {
+                        fails.push("⑯d RAM 树清场失败（残留自验脚本）");
+                    }
+                }
             }
+        }
+    }
+
+    // ⑰ 路径面（F173）：绝对路径内建调用、Tab 补全产出的绝对路径直接执行、
+    //     裸 ls 列 cwd、`cd ..` 与 `cd .`、绝对目标写读删与根/点段守卫、拒形
+    //     保形（中段空段与尾斜杠仍 usage 2）。⑰a valid_path 纯面恒测；其余
+    //     以 fs_h() != 0 为门（防御面——fs 缺席的靴到不了本函数，⑯b 同
+    //     门）。cwd 进出必须回根——dir_selftest/
+    //     cd_selftest 在其后以根为起点，步尾 `cd /` 兜底复位。
+    {
+        // ⑰a valid_path 纯面：前导 `/` 放行、根单独放行、`.`/`..` 放行；中段
+        //     空段、尾斜杠、超长名、超深、非白名单字符照拒。
+        let long = format!("/{}", "a".repeat(NAME_MAX + 1));
+        let ok = valid_path("/")
+            && valid_path("/etc/mtab")
+            && valid_path("/a/b/c/d/e/f/g/h")
+            && valid_path("etc/mtab")
+            && valid_path(".")
+            && valid_path("..")
+            && !valid_path("")
+            && !valid_path("/etc/mtab/")
+            && !valid_path("/etc//mtab")
+            && !valid_path("//etc")
+            && !valid_path("/a b")
+            && !valid_path(&long)
+            && !valid_path("/a/b/c/d/e/f/g/h/i");
+        if !ok {
+            fails.push("⑰a valid_path 纯面破缺（前导 / 放行／中段空·尾斜杠·超帽拒）");
+        }
+    }
+    if fs_h() != 0 {
+        let mut vv: Vec<(String, String)> = Vec::new();
+        let mut st = 0i32;
+        if !pwd_is("/") {
+            fails.push("⑰ 前置破缺（cwd != /——链上游残留 chdir）");
+        }
+        // ⑰b 绝对路径内建调用：cat/ls 读面与直读同字节、目录目标码 1。目录
+        //     列举只做包含判定（`/etc` 下有 mtab 一行、根下有 etc 一行）——
+        //     不把 fsmgr 的目录内容钉成恰一项。
+        let mtab = get_file("/etc/mtab");
+        let (d, c) = render("cat /etc/mtab", &mut out);
+        if c != 0 || !matches!(&mtab, Ok(m) if !m.is_empty() && d == *m) {
+            fails.push("⑰b cat /etc/mtab 绝对路径面破缺");
+        }
+        let has_line = |d: &[u8], name: &[u8]| d.split(|&b| b == b'\n').any(|l| l == name);
+        let (d, c) = render("ls /etc", &mut out);
+        if c != 0 || !has_line(&d, b"mtab") {
+            fails.push("⑰b ls /etc 绝对路径面破缺");
+        }
+        let (d, c) = render("ls /", &mut out);
+        if c != 0 || !has_line(&d, b"etc") {
+            fails.push("⑰b ls / 绝对路径面破缺");
+        }
+        if render("cat /etc", &mut out).1 != 1 {
+            fails.push("⑰b cat 目录目标码漂移（EISDIR 面）");
+        }
+        // ⑰c Tab 补全产出的绝对路径直接执行：真源补全 `cat /__pc/m` 得
+        //     `cat /__pc/mnote`（回显与行同步），补全行接重定向执行后读回与
+        //     写入字节同。目录自建（只放一件 m 起头的文件）——不依赖 /etc 的
+        //     现有内容与补全前缀是否撞名；步尾清掉三件。
+        if mkdir_of("/__pc").is_err() || put_file("/__pc/mnote", b"path face\n").is_err() {
+            fails.push("⑰c 自建目录建面失败（/__pc）");
+        } else {
+            use editor::{Editor, Flow};
+            let mut ed = Editor::new();
+            let mut src = RealSrc;
+            let mut echoed = Vec::new();
+            let mut fed = true;
+            for &k in b"cat /__pc/m\t" {
+                match ed.feed(k, &mut src) {
+                    Flow::Continue(e) => echoed.extend_from_slice(&e),
+                    _ => fed = false,
+                }
+            }
+            if !fed || ed.line() != b"cat /__pc/mnote" || echoed != ed.line() {
+                fails.push("⑰c Tab 补全未产出绝对路径 cat /__pc/mnote");
+            }
+            let mut full = ed.line().to_vec();
+            full.extend_from_slice(b" > __p1");
+            let full = String::from_utf8_lossy(&full).into_owned();
+            run_line(&full, &mut vv, &mut st, &mut out, &[]);
+            if st != 0 || get_file("__p1") != Ok(b"path face\n".to_vec()) {
+                fails.push("⑰c 补全行执行破缺（cat /__pc/mnote > __p1 != 写入字节）");
+            }
+            // __p1 预期在场，缺席名关掉即清场；自建目录两件必须清掉。
+            let _ = unlink_of("__p1");
+            if unlink_of("/__pc/mnote").is_err() || unlink_of("/__pc").is_err() {
+                fails.push("⑰c 清场失败（残留 /__pc）");
+            }
+        }
+        // ⑰d cwd 面：cd 绝对路径 → 裸 ls 与 `ls .` 列 cwd → cwd 内相对名与
+        //     点段读回 → `cd .` 原地 → `cd ..` 与 `/etc/..` 回根。裸 ls 与
+        //     `ls .` 之间只断言两者相等，不钉目录内容。
+        if render("cd /etc", &mut out).1 != 0 || !pwd_is("/etc") {
+            fails.push("⑰d cd /etc 破缺");
+        }
+        let (d, c) = render("ls", &mut out);
+        let (d2, c2) = render("ls .", &mut out);
+        if c != 0 || c2 != 0 || d != d2 {
+            fails.push("⑰d 裸 ls 与 ls . 列 cwd 不一致（或码 != 0）");
+        }
+        if render("cat mtab", &mut out).1 != 0
+            || render("cat ./mtab", &mut out).1 != 0
+            || render("cat ../etc/mtab", &mut out).1 != 0
+        {
+            fails.push("⑰d cwd 内相对名与点段读回破缺");
+        }
+        if render("cd .", &mut out).1 != 0 || !pwd_is("/etc") {
+            fails.push("⑰d cd . 破缺");
+        }
+        if render("cd ..", &mut out).1 != 0 || !pwd_is("/") {
+            fails.push("⑰d cd .. 破缺");
+        }
+        if render("cd /etc/..", &mut out).1 != 0 || !pwd_is("/") {
+            fails.push("⑰d cd 点段破缺（/etc/.. 未回根）");
+        }
+        if render("cd /", &mut out).1 != 0 || !pwd_is("/") {
+            fails.push("⑰d cd / 破缺");
+        }
+        // ⑰e 拒形保形：中段空段、尾斜杠、裸 cd 一律 usage 2。
+        if render("cat //etc/mtab", &mut out).1 != 2 {
+            fails.push("⑰e 中段空段未被拒");
+        }
+        if render("cat /etc/", &mut out).1 != 2 || render("cd /etc/", &mut out).1 != 2 {
+            fails.push("⑰e 尾斜杠未被拒");
+        }
+        if render("cd", &mut out).1 != 2 {
+            fails.push("⑰e 裸 cd usage 面漂移");
+        }
+        // ⑰f 绝对目标写读删＋根与点段守卫＋绝对路径装载：`echo abs > /__pa`
+        //     → `cat /__pa` → `rm /__pa`；`mkdir /__pd` 与 stat；`mkdir /`、
+        //     `rm /`、`mkdir .`、`rm ..`、末段点段拒 bad path 码 1（守卫在
+        //     fs 预检之后）；`. /__ps.sh` 落本壳。
+        run_line("echo abs > /__pa", &mut vv, &mut st, &mut out, &[]);
+        let (d, c) = render("cat /__pa", &mut out);
+        if st != 0 || c != 0 || d.as_slice() != b"abs\n" {
+            fails.push("⑰f 绝对目标写读破缺（echo > /__pa 后 cat /__pa != abs）");
+        }
+        run_line("rm /__pa", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || !matches!(get_file("/__pa"), Err(e) if e == ENOENT) {
+            fails.push("⑰f 绝对路径删破缺（rm /__pa 后仍在或码 != 0）");
+        }
+        run_line("mkdir /__pd", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || !matches!(stat_of("/__pd"), Ok((true, 0))) {
+            fails.push("⑰f mkdir 绝对路径破缺（/__pd 未建或非空目录）");
+        }
+        if render("mkdir /", &mut out).1 != 1 || render("rm /", &mut out).1 != 1 {
+            fails.push("⑰f 根守卫破缺（mkdir / 或 rm / 码 != 1）");
+        }
+        if render("mkdir .", &mut out).1 != 1
+            || render("rm ..", &mut out).1 != 1
+            || render("mkdir /__pd/.", &mut out).1 != 1
+        {
+            fails.push("⑰f 点段守卫破缺（mkdir . / rm .. / 末段点段 码 != 1）");
+        }
+        run_line("echo __PS=9 > /__ps.sh", &mut vv, &mut st, &mut out, &[]);
+        run_line(". /__ps.sh", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || get_var(&vv, "__PS") != Some("9") {
+            fails.push("⑰f source 绝对路径破缺（. /__ps.sh 后 __PS != 9）");
+        }
+        run_line("rm /__ps.sh", &mut vv, &mut st, &mut out, &[]);
+        run_line("rm /__pd", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || !matches!(stat_of("/__pd"), Err(e) if e == ENOENT) {
+            fails.push("⑰f 清场破缺（rm /__pd 后仍在或码 != 0）");
+        }
+    }
+    // 步尾无条件回根（断言红也复位——dir_selftest/cd_selftest 以根为起点）。
+    if fs_h() != 0 {
+        let _ = cd_output("/", &mut out);
+        if !pwd_is("/") {
+            fails.push("⑰ 步尾 cwd 未回根");
+        }
+    }
+
+    // ⑱ 派发一致性：⑱a 内建身份按首词 fields（F193——tab、U+3000、双空格
+    //     分隔）加展开首词命中拦截臂加全表 type 探针；⑱b run 带参（F197）；
+    //     ⑱c echo 的 fields 视图（F186）。⑱b 三次轻量 spawn（uu echo、
+    //     true、env），数据面经返回值比对（零串口噪声）。
+    {
+        for sep in ["\t", "\u{3000}", " "] {
+            let cmd = format!("type{sep}echo");
+            let (d, c) = render(&cmd, &mut out);
+            if c != 0 || d.as_slice() != b"echo is a shell builtin\n" {
+                fails.push("⑱a 分隔符内建名落裸名派发");
+            }
+        }
+        if render("sleep\t0", &mut out).1 != 0 {
+            fails.push("⑱a tab 分隔 sleep 未走内建");
+        }
+        if render("uname\tx", &mut out).1 != 2 || render("uptime\u{3000}x", &mut out).1 != 2 {
+            fails.push("⑱a 分隔符后的带参未拒 usage 2");
+        }
+        for b in BUILTINS {
+            let cmd = format!("type {b}");
+            let (d, c) = render(&cmd, &mut out);
+            if c != 0 || d.as_slice() != format!("{b} is a shell builtin\n").as_bytes() {
+                fails.push("⑱a type 全表探针破缺（内建未走内建档）");
+            }
+        }
+        let vk: Vec<(String, String)> = vec![("__K".to_string(), "1".to_string())];
+        let (dp, c) = render_cmd("export  -p", &vk, 0, &mut out, &[]);
+        if c != 0 || dp.as_slice() != b"__K=1\n" {
+            fails.push("⑱a `export  -p`（双空格）未落列显臂");
+        }
+        // 展开后的首词命中拦截臂（F193——身份取展开后 fields 首词，名字域
+        // 仍是字面）。
+        let mut vv: Vec<(String, String)> = vec![
+            ("__U".to_string(), "unset".to_string()),
+            ("__V".to_string(), "export".to_string()),
+            ("__X".to_string(), "1".to_string()),
+        ];
+        let mut st = 0i32;
+        run_line("$__U __X", &mut vv, &mut st, &mut out, &[]);
+        run_line("$__V __Z=3", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || get_var(&vv, "__X").is_some() || get_var(&vv, "__Z") != Some("3") {
+            fails.push("⑱a 展开首词未命中拦截臂（unset/export）");
+        }
+        // ⑱b run 带参：fields 切词——名字与参数分开（引号词保单参）；拒面
+        //     缺参/空格名/含斜杠名 usage 2，未知名带参 127。
+        let (d, c) = render("run echo x y", &mut out);
+        if c != 0 || d.as_slice() != b"x y\n" {
+            fails.push("⑱b run 带参未透传 argv");
+        }
+        let (d, c) = render("run true a b", &mut out);
+        if c != 0 || !d.is_empty() {
+            fails.push("⑱b run 多参码破缺");
+        }
+        let (d, c) = render("run env __RA=1 __RB=2", &mut out);
+        // 行序不钉（POSIX 不规定 environ 序）——恰两行且集合相等；不走 sort
+        // （新类型的排序单例化占产物体积）。
+        let two = d.as_slice() == b"__RA=1\n__RB=2\n".as_slice()
+            || d.as_slice() == b"__RB=2\n__RA=1\n".as_slice();
+        if c != 0 || !two {
+            fails.push("⑱b run 多实参未透传（run env A=1 B=2 != 两行赋值）");
+        }
+        if render("run", &mut out).1 != 2
+            || render("run \"a b\"", &mut out).1 != 2
+            || render("run a/b", &mut out).1 != 2
+        {
+            fails.push("⑱b run 拒面漂移（缺参/空格名/含斜杠名应 usage 2）");
+        }
+        if render("run nope x", &mut out).1 != 127 {
+            fails.push("⑱b run 未知名带参码漂移（!= 127）");
+        }
+        // ⑱c echo 的 fields 视图：字段单空格拼接（引号词保边界）、首字段
+        //     恰为 `-n` 不换行并去掉、无引号展开分词。
+        let (d, c) = render("echo \" a \"", &mut out);
+        if c != 0 || d.as_slice() != b" a \n" {
+            fails.push("⑱c echo 引号两端空白被 trim");
+        }
+        let (d, c) = render("echo -n a b", &mut out);
+        if c != 0 || d.as_slice() != b"a b" {
+            fails.push("⑱c echo -n 未识别或未去掉换行");
+        }
+        let (d, _) = render("echo -n", &mut out);
+        if !d.is_empty() {
+            fails.push("⑱c 裸 echo -n 非空输出");
+        }
+        let (d, _) = render("echo  -n q", &mut out);
+        if d.as_slice() != b"q" {
+            fails.push("⑱c echo 双空格后的 -n 未识别");
+        }
+        let (d, _) = render("echo -n -n", &mut out);
+        if d.as_slice() != b"-n" {
+            fails.push("⑱c echo -n -n 形态漂移");
+        }
+        let (d, c) = render("echo", &mut out);
+        if c != 0 || d.as_slice() != b"\n" {
+            fails.push("⑱c 裸 echo 形态漂移");
+        }
+        let (d, _) = render("echo a  b", &mut out);
+        if d.as_slice() != b"a b\n" {
+            fails.push("⑱c echo 多空格 field-join 未兑现");
+        }
+        let (d, _) = render("echo \"a  b\"", &mut out);
+        if d.as_slice() != b"a  b\n" {
+            fails.push("⑱c echo 引号内多空格未保距");
+        }
+        let (d, _) = render("echo \"\" a", &mut out);
+        if d.as_slice() != b" a\n" {
+            fails.push("⑱c echo 空引号字段未保");
+        }
+        let ve: Vec<(String, String)> = vec![("__VE".to_string(), "x y".to_string())];
+        let (d, _) = render_cmd("echo $__VE", &ve, 0, &mut out, &[]);
+        if d.as_slice() != b"x y\n" {
+            fails.push("⑱c echo 无引号展开双词拼接漂移");
+        }
+    }
+    // ⑱d 行首展开致空的派发（对抗复核 R1-1/R3-1/R6-1）：命令名、带参判据
+    //     与三拦截臂同锚到产出首字段的词项——`$__E`（__E 未设）不占位，
+    //     其后的内建名照常派发。局部变量表；`$__E cat` 的读回只在 fs 在位
+    //     时比对，缺席时跳过（防御面，⑯b 同门——无 fs 的 cat 臂会打诊断行，
+    //     不在自验成功路径上加串口输出）。unset 的名字域取命令词之后——
+    //     同表里名为 unset 的变量不被连删。
+    {
+        let ev: Vec<(String, String)> = Vec::new();
+        let (d0, c0) = render_cmd("pwd", &ev, 0, &mut out, &[]);
+        let (d1, c1) = render_cmd("$__E pwd", &ev, 0, &mut out, &[]);
+        if c0 != 0 || c1 != 0 || d1.is_empty() || d1 != d0 {
+            fails.push("⑱d `$E pwd` 未执行内建 pwd（与直写不同字节）");
+        }
+        if fs_h() != 0 {
+            let (d, c) = render_cmd("$__E cat /etc/mtab", &ev, 0, &mut out, &[]);
+            if c != 0 || !matches!(&get_file("/etc/mtab"), Ok(m) if !m.is_empty() && d == *m) {
+                fails.push("⑱d `$E cat /etc/mtab` 未读回与直读同字节");
+            }
+        }
+        let mut vv: Vec<(String, String)> = vec![
+            ("unset".to_string(), "keep".to_string()),
+            ("__V".to_string(), "1".to_string()),
+        ];
+        let mut st = 0i32;
+        if exec_one("$__E unset __V", &mut vv, &mut st, &mut out, &[]) != 0
+            || get_var(&vv, "__V").is_some()
+            || get_var(&vv, "unset") != Some("keep")
+        {
+            fails.push("⑱d `$E unset V` 未只删 V（码 != 0、V 仍在或 unset 名被连删）");
+        }
+        let r_set = exec_one("$__E export __K=5", &mut vv, &mut st, &mut out, &[]);
+        // 裸 `$__E export` 经拦截臂放行列显——空表零输出（本步成功路径不
+        // 新增串口行）；列显字节经 render_cmd 的返回值比对。
+        let mut blank: Vec<(String, String)> = Vec::new();
+        let r_ls = exec_one("$__E export", &mut blank, &mut st, &mut out, &[]);
+        let (dl, _) = render_cmd("$__E export", &vv, 0, &mut out, &[]);
+        if r_set != 0
+            || r_ls != 0
+            || get_var(&vv, "__K") != Some("5")
+            || dl.as_slice() != b"unset=keep\n__K=5\n"
+        {
+            fails.push("⑱d `$E export K=V` 未落表或 `$E export` 未列显");
+        }
+    }
+    // ⑱e 命令词自身多产字段的派发（收尾轮——单参族与拦截臂的余文统一取
+    //     args 的单空格拼接）：命令词展开出多个字段时首字段是命令名、其余
+    //     进余文——`__C="cd /etc"` 后 `$__C` 执行 cd /etc、`__L="ls /etc"`
+    //     后 `$__L` 列 /etc、`__EX="export __K=V"` 后 `$__EX` 落表。局部
+    //     变量表；cd/ls 两形只在 fs 在位时跑（缺席时两臂打诊断行码 1——
+    //     防御面跳过，不在自验成功路径上加串口输出）；cd 之后无条件回根，
+    //     步尾 cwd 必须是 /。
+    {
+        if fs_h() != 0 {
+            let mut cv: Vec<(String, String)> = vec![("__C".to_string(), "cd /etc".to_string())];
+            let mut st = 0i32;
+            run_line("$__C", &mut cv, &mut st, &mut out, &[]);
+            let (p, pc) = render("pwd", &mut out);
+            // 无条件回根（断言红也复位——后续步骤以根为起点）。
+            let _ = cd_output("/", &mut out);
+            if st != 0 || pc != 0 || p.as_slice() != b"/etc\n" {
+                fails.push("⑱e `$C`（C=cd /etc）未执行 cd /etc（码 != 0 或 pwd != /etc）");
+            }
+            if !pwd_is("/") {
+                fails.push("⑱e 步尾 cwd 未回根");
+            }
+        }
+        if fs_h() != 0 {
+            let lv: Vec<(String, String)> = vec![("__L".to_string(), "ls /etc".to_string())];
+            let (d, c) = render_cmd("$__L", &lv, 0, &mut out, &[]);
+            let has_line = |d: &[u8], name: &[u8]| d.split(|&b| b == b'\n').any(|l| l == name);
+            if c != 0 || !has_line(&d, b"mtab") {
+                fails.push("⑱e `$L`（L=ls /etc）未列 /etc（码 != 0 或数据无 mtab 一行）");
+            }
+        }
+        let mut xv: Vec<(String, String)> = vec![("__EX".to_string(), "export __K=V".to_string())];
+        let mut st = 0i32;
+        if exec_one("$__EX", &mut xv, &mut st, &mut out, &[]) != 0
+            || get_var(&xv, "__K") != Some("V")
+        {
+            fails.push("⑱e `$EX`（EX=export K=V）未落表（码 != 0 或 K != V）");
+        }
+    }
+    // ⑱f 无参族带参拒五形（F214 余面）：clear/dmesg/uname/uptime/history/
+    //     free/ps 的断言在各自步，此处补 help/env/pwd/inputpoll/jobs——码 2
+    //     且数据面空。usage 行走 `out`（stderr 语义，不随返回值——与 ⓪ 的
+    //     `clear x` 等既有拒形断言同形）：成功路径串口各一行，文案入仓外
+    //     canon 机查清单。不占顶层步号。
+    for cmd in ["help x", "env x", "pwd x", "inputpoll x", "jobs x"] {
+        let (d, c) = render(cmd, &mut out);
+        if c != 2 || !d.is_empty() {
+            fails.push("⑱f 无参内建带参未拒（help x/env x/pwd x/inputpoll x/jobs x：码 != 2 或仍有数据面）");
+        }
+    }
+    // ⑱g export 臂对「展开后不产字段的词」的处理：`__E` 未设时
+    //     `export __K=V $__E` 判 Assign、K 恰为 V（原被判 Mixed，K 带尾随
+    //     空格）；`export __A=1 $__E __B=2` 判 Assign、A 为 1 且 B 为 2（原
+    //     A 得 `1  B=2` 且 B 不落表）；`export $__E __K=V` 判 Assign（原落
+    //     usage 2）；连排致空词 `export __K=V $__E $__E` 同得 V；`export
+    //     __K=V $__E __N` 仍判 Mixed、K 得 `V __N`（原得带双空格的
+    //     `V  __N`）；Op 形的值同取有效项组——`export __K=V $__E > f` 得
+    //     `V > f`（原得 `V  > f`）；消失词紧贴操作符的 `export __K=V $__E>
+    //     f` 与 `export __K=V >$__E f` 同得 `V > f`（分隔项只在因此多余时
+    //     连带剔除——钉住规则本身）。Op 形的取值门槛看原项组首词：消失词
+    //     置后的两形照旧出臂——`export $__E __K=V 2> f` 落 F187 守卫、
+    //     `export $__E __K=V | f` 落 F188 守卫，各得 usage 2 且 K 不落表
+    //     （两行 usage 文案入仓外 canon 机查清单，与 ⑲ 的同文）。局部变量
+    //     表；零 spawn、零 fs 面（Op 形不落重定向、不写文件）。不占顶层
+    //     步号。
+    {
+        let mut st = 0i32;
+        // (输入, 期望的 K 值, 红步文案)
+        for (cmd, want, why) in [
+            ("export __K=V $__E", "V", "⑱g `export K=V $E`（E 未设）未判 Assign 或 K != V（含尾随空格）"),
+            ("export $__E __K=V", "V", "⑱g `export $E K=V`（E 未设）未判 Assign（码 != 0 或 K != V）"),
+            ("export __K=V $__E $__E", "V", "⑱g `export K=V $E $E`（E 未设）未判 Assign（码 != 0 或 K != V）"),
+            ("export __K=V $__E > f", "V > f", "⑱g `export K=V $E > f`（E 未设）值未取有效项组（码 != 0 或 K != `V > f`）"),
+            ("export __K=V $__E> f", "V > f", "⑱g `export K=V $E> f`（E 未设）分隔项被多剔（码 != 0 或 K != `V > f`）"),
+            ("export __K=V >$__E f", "V > f", "⑱g `export K=V >$E f`（E 未设）分隔项被多剔（码 != 0 或 K != `V > f`）"),
+        ] {
+            let mut gv: Vec<(String, String)> = Vec::new();
+            if exec_one(cmd, &mut gv, &mut st, &mut out, &[]) != 0 || get_var(&gv, "__K") != Some(want) {
+                fails.push(why);
+            }
+        }
+        let mut gv: Vec<(String, String)> = Vec::new();
+        if exec_one("export __K=V $__E __N", &mut gv, &mut st, &mut out, &[]) != 0
+            || get_var(&gv, "__K") != Some("V __N")
+        {
+            fails.push("⑱g `export K=V $E N`（E 未设）未判 Mixed 或 K != `V __N`");
+        }
+        let mut gv: Vec<(String, String)> = Vec::new();
+        if exec_one("export __A=1 $__E __B=2", &mut gv, &mut st, &mut out, &[]) != 0
+            || get_var(&gv, "__A") != Some("1")
+            || get_var(&gv, "__B") != Some("2")
+        {
+            fails.push("⑱g `export A=1 $E B=2`（E 未设）未判 Assign（A != 1 或 B != 2）");
+        }
+        // Op 形的取值门槛：消失词置后的两形出臂落守卫，usage 2、K 不落表。
+        let mut gv: Vec<(String, String)> = Vec::new();
+        if exec_one("export $__E __K=V 2> f", &mut gv, &mut st, &mut out, &[]) != 2
+            || get_var(&gv, "__K").is_some()
+        {
+            fails.push("⑱g `export $E K=V 2> f`（E 未设）未落 F187 守卫（码 != 2 或 K 落表）");
+        }
+        let mut gv: Vec<(String, String)> = Vec::new();
+        if exec_one("export $__E __K=V | f", &mut gv, &mut st, &mut out, &[]) != 2
+            || get_var(&gv, "__K").is_some()
+        {
+            fails.push("⑱g `export $E K=V | f`（E 未设）未落 F188 守卫（码 != 2 或 K 落表）");
+        }
+    }
+
+    // ⑲ 解析拒形诊断（F187/F188）：`2>`、`&>`、`<` 三形与内建进管道不再
+    //     静默成字面或改派外部件——usage 2、零文件、零 spawn。文件面断言
+    //     以 fs_h() != 0 为门（防御面）。管道裸 `run` 段同 usage 2；`run`
+    //     逃生口的正向面在 ⑨/⑩c（零重复 spawn）。
+    {
+        let mut vv: Vec<(String, String)> = Vec::new();
+        let mut st = 0i32;
+        for cmd in [
+            "echo hi 2> __rj1",
+            "echo hi &> __rj2",
+            "cat __rj3 2> __rj4",
+            "cat < __rj5",
+            "echo a<b",
+        ] {
+            run_line(cmd, &mut vv, &mut st, &mut out, &[]);
+            if st != 2 {
+                fails.push("⑲a `2>`/`&>`/`<` 形未报 usage 2");
+            }
+        }
+        if fs_h() != 0 {
+            for f in ["__rj1", "__rj2", "__rj4", "__rj5"] {
+                if get_file(f) != Err(ENOENT) {
+                    fails.push("⑲a 拒形仍建文件");
+                }
+                let _ = unlink_of(f);
+            }
+        }
+        let (d, c) = render("echo 'a<b'", &mut out);
+        if c != 0 || d.as_slice() != b"a<b\n" {
+            fails.push("⑲a 引号内 `<` 被误拒（保形破缺）");
+        }
+        run_line("echo 2 > __rj6", &mut vv, &mut st, &mut out, &[]);
+        if fs_h() != 0 {
+            let good = st == 0 && get_file("__rj6") == Ok(b"2\n".to_vec());
+            if !good {
+                fails.push("⑲a 带空格的 `2 >` 被误拒（保形破缺）");
+            }
+            let _ = unlink_of("__rj6");
+        }
+        // ⑲b 内建进管道：段首词命中内建表即拒（bin/ 有无同名件都不顶替）；
+        //     管道裸 `run` 段按 run 内建同形 usage 2。
+        for cmd in ["ps | cat", "echo x | cat", "cat y | grep z", "hexyl | ls"] {
+            if do_pipe(cmd, &[], 0, &mut out) != 2 {
+                fails.push("⑲b 内建进管道未拒（码 != 2）");
+            }
+        }
+        if do_pipe("run | cat", &[], 0, &mut out) != 2 {
+            fails.push("⑲b 管道裸 run 段码漂移（!= 2）");
+        }
+    }
+
+    // ⑳ 赋值前缀形（F178）：命令前的赋值词只进该命令环境、不落 vars；裸
+    //     赋值与特殊内建族前的赋值落表；Legacy 值域整段保形。⑳b 两次
+    //     `run env` 轻量 spawn（⑩b 同证法：子件列显即环境真值；行序不钉）。
+    if fs_h() != 0 {
+        let mut vv: Vec<(String, String)> = Vec::new();
+        let mut st = 0i32;
+        run_line("__P=1 run env > __pef", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || get_var(&vv, "__P").is_some() || get_file("__pef") != Ok(b"__P=1\n".to_vec()) {
+            fails.push("⑳b `X=1 cmd` 未执行命令或赋值落表");
+        }
+        // 多赋值：两词都进子件环境、后词见前词（行序不钉——POSIX 不规定
+        // environ 序，两序之一即过）。
+        run_line("__Q=2 __R=$__Q run env > __pef", &mut vv, &mut st, &mut out, &[]);
+        let two = matches!(get_file("__pef"), Ok(f) if f == b"__Q=2\n__R=2\n" || f == b"__R=2\n__Q=2\n");
+        if st != 0 || get_var(&vv, "__Q").is_some() || get_var(&vv, "__R").is_some() || !two {
+            fails.push("⑳b 多赋值前缀破缺（环境集、后词见前词或落表）");
+        }
+        run_line("__S=4 echo hi > __pef", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || get_var(&vv, "__S").is_some() || get_file("__pef") != Ok(b"hi\n".to_vec()) {
+            fails.push("⑳b 内建前赋值前缀破缺");
+        }
+        // 命令词与参数的展开读 vars 原表（`X=1 echo $X` 输出空——POSIX）。
+        run_line("__TC=7 echo v$__TC > __atf", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || get_var(&vv, "__TC").is_some() || get_file("__atf") != Ok(b"v\n".to_vec()) {
+            fails.push("⑳b 命令词展开读到临时表或临时赋值落表");
+        }
+        let _ = unlink_of("__pef");
+        let _ = unlink_of("__atf");
+    }
+    {
+        let mut vv: Vec<(String, String)> = Vec::new();
+        let mut st = 0i32;
+        run_line("__TA=1 __TB=$__TA", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || get_var(&vv, "__TA") != Some("1") || get_var(&vv, "__TB") != Some("1") {
+            fails.push("⑳a 纯赋值多形落表破缺");
+        }
+        run_line("__TC=7 nosuch__cmd", &mut vv, &mut st, &mut out, &[]);
+        if st != 127 || get_var(&vv, "__TC").is_some() {
+            fails.push("⑳a 前缀形命令未执行或临时赋值落表");
+        }
+        // 特殊内建族：赋值影响当前环境（POSIX 2.9.1）。
+        run_line("__TD=1 export __TZ=2", &mut vv, &mut st, &mut out, &[]);
+        run_line("__TE=1 unset __TZ", &mut vv, &mut st, &mut out, &[]);
+        if st != 0
+            || get_var(&vv, "__TD") != Some("1")
+            || get_var(&vv, "__TE") != Some("1")
+            || get_var(&vv, "__TZ").is_some()
+        {
+            fails.push("⑳c 特殊内建族赋值未持久或 unset 未生效");
+        }
+        // Legacy：赋值词后紧跟操作符，值域吃整段余文（不落重定向、不建文件）。
+        run_line("__TL=1 > __alf", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || get_var(&vv, "__TL") != Some("1 > __alf") {
+            fails.push("⑳d 赋值词后操作符值域整段破缺");
+        }
+        run_line("export __XL=1 > __alf", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || get_var(&vv, "__XL") != Some("1 > __alf") {
+            fails.push("⑳d export Legacy 值域整段破缺");
+        }
+        run_line("__T=5", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || get_var(&vv, "__T") != Some("5") {
+            fails.push("⑳a 裸赋值落表回归");
+        }
+        if fs_h() != 0 && get_file("__alf").is_ok() {
+            fails.push("⑳d Legacy 形仍建文件");
+        }
+    }
+
+    // ㉑ 注入对抗形（F194）：变量值含操作符字节时，命令位与重定向目标位
+    //     只是数据——码、vars 表、status 如常，不因值里的 `|`、`;`、`#`、
+    //     `&&`、`>` 改写。`$__A` 一次轻量 spawn（bin/true 带两个参数）。
+    {
+        let mut vv: Vec<(String, String)> = vec![
+            ("__P".to_string(), "a|b".to_string()),
+            ("__S".to_string(), "true;__SX=1".to_string()),
+            ("__H".to_string(), "# __HX=1".to_string()),
+            ("__A".to_string(), "true && __AX=1".to_string()),
+            ("__R".to_string(), "__inj>y".to_string()),
+            ("__W".to_string(), "a b".to_string()),
+        ];
+        let n0 = vv.len();
+        let mut st = 0i32;
+        for (cmd, want) in [("$__P", 127), ("$__S", 127), ("$__H", 127), ("$__A", 0)] {
+            run_line(cmd, &mut vv, &mut st, &mut out, &[]);
+            if st != want {
+                fails.push("㉑ 裸 `$X` 作命令码破缺（值被当语法重解析）");
+            }
+        }
+        for cmd in ["echo hi > $__R", "echo hi > $__W"] {
+            run_line(cmd, &mut vv, &mut st, &mut out, &[]);
+            if st != 2 {
+                fails.push("㉑ `> $X` 重定向目标位未按字面拒");
+            }
+        }
+        if vv.len() != n0 || ["__SX", "__HX", "__AX"].iter().any(|k| get_var(&vv, k).is_some()) {
+            fails.push("㉑ vars 表被值内语法改写");
+        }
+        if fs_h() != 0 && get_file("__inj").is_ok() {
+            fails.push("㉑ 重定向目标被值内 `>` 截断建文件");
+        }
+    }
+
+    // ㉒ 纯函数面：exit 参数解析（F174）、BSHRC 行解析（F202）、读面超帽
+    //     文案与 errno 归一（F200）。`rc_line_of` 只担键长帽与键白名单，
+    //     行长帽与 CR 剥除在 rc_load 调用方（不在此钉）。
+    {
+        let ok = exit_code_of("") == Ok(None)
+            && exit_code_of("  ") == Ok(None)
+            && exit_code_of("0") == Ok(Some(0))
+            && exit_code_of("1") == Ok(Some(1))
+            && exit_code_of("42") == Ok(Some(42))
+            && exit_code_of("255") == Ok(Some(255))
+            && exit_code_of("007") == Ok(Some(7))
+            && exit_code_of("+3") == Ok(Some(3))
+            && exit_code_of("256") == Err(())
+            && exit_code_of("-1") == Err(())
+            && exit_code_of("x") == Err(())
+            && exit_code_of("1.5") == Err(())
+            && exit_code_of("1 2") == Err(())
+            && exit_code_of("0x10") == Err(())
+            && exit_code_of("99999999999999999999") == Err(());
+        if !ok {
+            fails.push("㉒a exit 参数纯判定破缺（域 0..=255、杂形与多参拒）");
+        }
+        let pair = |line: &[u8], k: &str, v: &str| {
+            matches!(&rc_line_of(line), Some((rk, rv)) if rk.as_str() == k && rv.as_str() == v)
+        };
+        let mut k32 = vec![b'K'; 32];
+        k32.extend_from_slice(b"=1");
+        let mut k33 = vec![b'K'; 33];
+        k33.extend_from_slice(b"=1");
+        let ok = pair(b"A=1", "A", "1")
+            && pair(b"A=", "A", "")
+            && pair(b"A=B=C", "A", "B=C")
+            && pair(b"_K=v w", "_K", "v w")
+            && pair(b"A=1 # c", "A", "1 # c")
+            && pair(&k32, &"K".repeat(32), "1")
+            && rc_line_of(&k33).is_none()
+            && rc_line_of(b"").is_none()
+            && rc_line_of(b"# c").is_none()
+            && rc_line_of(b"=1").is_none()
+            && rc_line_of(b"9BAD=x").is_none()
+            && rc_line_of(b"a-b=1").is_none()
+            && rc_line_of(b"a b=1").is_none()
+            && rc_line_of(b"noeq").is_none();
+        if !ok {
+            fails.push("㉒b BSHRC 行纯解析破缺（白名单键、键长 32 帽）");
+        }
+        // 读面超帽：客户端自身帽 EFBIG 与服务端读帽 ENOSPC 同归「file too
+        // large」码 1，带帽文案各报各的帽（脚本 16KiB、内建 cat = 协议帽 1MiB——
+        // 大文件刀 2026-12-03）；写面的 ENOSPC 仍是「no space」；真断链
+        // EIO 仍是「fs unreachable」；ENOENT 仍 127；过 usage 预检而 libc 判
+        // 超长的 ENAMETOOLONG 归「bad path」码 1（全栈遗漏清偿刀的登记面）。
+        if errno_text(EFBIG) != "file too large"
+            || errno_code(EFBIG) != 1
+            || read_err_text(EFBIG, SCRIPT_MAX) != "file too large (max 16KiB)"
+            || read_err_text(EFBIG, FILE_SIZE_MAX) != "file too large (max 1MiB)"
+            || read_err_text(ENOSPC, SCRIPT_MAX) != "no space"
+            || read_errno(ENOSPC) != EFBIG
+            || read_errno(EIO) != EIO
+            || errno_text(ENOSPC) != "no space"
+            || errno_text(EIO) != "fs unreachable"
+            || errno_code(ENOENT) != 127
+            || errno_text(ENAMETOOLONG) != "bad path"
+            || errno_code(ENAMETOOLONG) != 1
+        {
+            fails.push("㉒c 读面超帽文案或 errno 归一破缺");
+        }
+    }
+
+    // ㉓ 作业与 source 生命周期：靶 = bin/sigchild（静默常驻——填表期间
+    //     不会自退，全步零定时等待、零时序依赖）。㉓a `$X 1 &` 展开首词
+    //     内建拒（F216）与 `cmd & # c` 端到端（F209）加填表；㉓b 表满拒；
+    //     ㉓c 全活列示；㉓d 低号复用与 `%n`、`$!` 指向；㉓e 已退未出表的
+    //     Done 通报经 jobs 扫荡；㉓f 全表已退后第 9 条必须成功（F191 静默
+    //     扫荡）；㉓h 收尾（状态谓词等 true 退出后退出收杀、表空）；㉓i
+    //     后台作业不发 stdout EOF 的两面（F219——环境装配与 libc 静默契
+    //     约，确定性）；㉓g source 深度帽（fs 面）。console 在位（后台作
+    //     业的输出端门）。
+    {
+        let mut vv: Vec<(String, String)> = Vec::new();
+        let mut st = 0i32;
+        bg_last_set(-1);
+        if !jobs().is_empty() {
+            fails.push("㉓ 进场作业表非空");
+        }
+        let mut vx: Vec<(String, String)> = vec![("__X".to_string(), "sleep".to_string())];
+        run_line("$__X 1 &", &mut vx, &mut st, &mut out, &[]);
+        if st != 1 || !jobs().is_empty() {
+            fails.push("㉓a `$X 1 &` 展开首词内建未拒后台（码 != 1 或表非空）");
+        }
+        let lines8 = |cmd: &str| -> Vec<u8> {
+            let mut d = Vec::new();
+            for k in 1..=8u32 {
+                berry_jobs::running_line(&mut d, k, cmd);
+            }
+            d
+        };
+        run_line("run sigchild & # tail comment", &mut vv, &mut st, &mut out, &[]);
+        if st != 0
+            || bg_last() != 1
+            || jobs().len() != 1
+            || jobs().first().map(|j| j.cmd.as_str()) != Some("run sigchild")
+        {
+            fails.push("㉓a `cmd & # c` 未后台或登记文本破缺");
+        }
+        for k in 2..=8i32 {
+            run_line("run sigchild &", &mut vv, &mut st, &mut out, &[]);
+            if st != 0 || bg_last() != k {
+                fails.push("㉓a 填表登记破缺");
+            }
+        }
+        run_line("run sigchild &", &mut vv, &mut st, &mut out, &[]);
+        if st != 1 || bg_last() != 8 || jobs().len() != 8 {
+            fails.push("㉓b 表满未拒（码 != 1 或 $! / 表长被改）");
+        }
+        let (d, c) = render("jobs", &mut out);
+        if c != 0 || d != lines8("run sigchild") {
+            fails.push("㉓c jobs 列示破缺（八行 Running）");
+        }
+        let term1: &[u8] = b"[1]+ Terminated(143) run sigchild\n";
+        let (d, c) = render("kill %1", &mut out);
+        if c != 0 || d.as_slice() != term1 || jobs().iter().any(|j| j.n == 1) {
+            fails.push("㉓d kill %1 破缺");
+        }
+        run_line("run sigchild &", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || bg_last() != 1 || !jobs().iter().any(|j| j.n == 1) {
+            fails.push("㉓d 低号未复用");
+        }
+        let (d, c) = render("jobs", &mut out);
+        if c != 0 || d != lines8("run sigchild") {
+            fails.push("㉓d 复用后列示破缺");
+        }
+        let (d, c) = render("kill %1", &mut out);
+        if c != 0 || d.as_slice() != term1 || jobs().iter().any(|j| j.n == 1) {
+            fails.push("㉓d 复用后 %1 指向破缺");
+        }
+        run_line("run sigchild &", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || jobs().len() != 8 {
+            fails.push("㉓d 回满 8 破缺");
+        }
+        // 直杀留表：terminate 不经 kill_output，条目留在表里且已是 Exited；
+        // Done 行由 job_sweep 直接写 out，进程内捕不到返回值，故断言表长、
+        // 缺席与剩余七行的列示字节。
+        let hp2 = jobs().iter().find(|j| j.n == 2).map(|j| j.child.hp);
+        if hp2.is_none_or(|hp| berry_process_terminate(hp, 143) != 0) {
+            fails.push("㉓e 直杀 n=2 非 0");
+        }
+        let mut want7 = Vec::new();
+        for k in [1u32, 3, 4, 5, 6, 7, 8] {
+            berry_jobs::running_line(&mut want7, k, "run sigchild");
+        }
+        let (d, c) = render("jobs", &mut out);
+        if c != 0 || d != want7 || jobs().iter().any(|j| j.n == 2) || jobs().len() != 7 {
+            fails.push("㉓e Done 扫荡破缺（已退未出表条目未通报出表）");
+        }
+        run_line("run sigchild &", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || jobs().len() != 8 {
+            fails.push("㉓f 回满 8 破缺");
+        }
+        for j in jobs().iter() {
+            if berry_process_terminate(j.child.hp, 143) != 0 {
+                fails.push("㉓f 直杀全表非 0");
+            }
+        }
+        run_line("run true &", &mut vv, &mut st, &mut out, &[]);
+        if st != 0 || bg_last() != 1 || jobs().len() != 1 {
+            fails.push("㉓f 全表已退未静默出表（too many jobs 回归）");
+        }
+        // 收尾：等 true 退出是状态谓词（wait TERMINATED，非定时）；退出收杀
+        // 的 terminate 对已退者 -EBADSTATE 忽略、有界收割即回。
+        let hp9 = jobs().first().map(|j| j.child.hp);
+        if let Some(hp) = hp9 {
+            let mut obs = 0u64;
+            if berry_object_wait_one(hp, SIGNAL_TERMINATED, now() + FG_EXIT_NS, &mut obs) != 0 {
+                fails.push("㉓h true 未按期退出");
+            }
+        }
+        job_exit_sweep(&mut out);
+        if !jobs().is_empty() {
+            fails.push("㉓h 收杀后表非空");
+        }
+        bg_last_set(-1);
+        // ㉓i 后台作业不发 stdout EOF 的两面（F219 的确定性护栏——⑯d 是机会性
+        //     的端到端）。环境装配：`bg_env_set` 是导出集加置尾标记；环境满帽
+        //     （16 项）时标记不入、真变量一个不少；变量表里的保留名不进环境。
+        //     libc 静默契约：同一枚 bin/true 两形私有采集对直起，对照形环境
+        //     为空、静默形只带标记。先以状态谓词等它退出（libc 先补发 EOF 再
+        //     调 process_exit，TERMINATED 被观察到时 EOF 若有则必已入队），再
+        //     非阻塞排空采集对数零长消息——对照形恰一条、静默形零条。零定时
+        //     等待；数据全落私有通道，成功路径零串口输出；拉不起记 fails 续跑。
+        {
+            let mk = |k: &str, v: &str| (k.to_string(), v.to_string());
+            let e = bg_env_set(&[mk("__A", "1")]);
+            if e.len() != 2 || e[0] != b"__A=1" || e[1] != BG_EOF_MUTE_ENV {
+                fails.push("㉓i 后台作业环境未带 EOF 静默标记（或真变量被改）");
+            }
+            let full: Vec<(String, String)> = (0..16).map(|i| mk(&format!("__K{i}"), "v")).collect();
+            let e = bg_env_set(&full);
+            if e.len() != 16 || e.last().is_some_and(|x| x == BG_EOF_MUTE_ENV) {
+                fails.push("㉓i 环境满帽时标记未被截掉（或真变量被挤）");
+            }
+            let e = bg_env_set(&[mk(BG_EOF_MUTE_NAME, "0"), mk("__A", "1")]);
+            if e.len() != 2 || e[0] != b"__A=1" || e[1] != BG_EOF_MUTE_ENV {
+                fails.push("㉓i 变量表里的保留名未被封（或真标记被盖）");
+            }
+            if let Some((data_off, data_len)) = cpio_find(rootfs_h(), b"bin/true") {
+                for (env, want_eof, muted) in
+                    [(&[] as &[&[u8]], true, false), (&[BG_EOF_MUTE_ENV] as &[&[u8]], false, true)]
+                {
+                    let Some((out_s, out_c)) = channel_pair_try() else {
+                        fails.push("㉓i 采集对建不出");
+                        break;
+                    };
+                    let spec = SpawnSpec {
+                        name: b"bin/true",
+                        data_off,
+                        data_len,
+                        stdout: out_c,
+                        stack_pages: 32,
+                        stdin_feed: None,
+                        stdin_handle: None,
+                        args: &[],
+                        extra_gifts: &[],
+                        mmio_vmo: None,
+                        mmio_va: 0,
+                        intent: 0,
+                        force_eager: false,
+                        env,
+                        boot_role: false,
+                    };
+                    let child = match spawn_rootfs_elf(rootfs_h(), &spec) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            let _ = berry_handle_close(out_c);
+                            let _ = berry_handle_close(out_s);
+                            fails.push("㉓i 子进程拉起失败（进程配额或资源耗尽）");
+                            break;
+                        }
+                    };
+                    let mut obs = 0u64;
+                    if berry_object_wait_one(child.hp, SIGNAL_TERMINATED, now() + FG_EXIT_NS, &mut obs) != 0 {
+                        fails.push("㉓i true 未按期退出");
+                    }
+                    let mut eofs = 0usize;
+                    let mut msg = [0u8; 256];
+                    loop {
+                        let mut nb = msg.len();
+                        let mut nh = 0usize;
+                        if berry_channel_recv(
+                            out_s,
+                            msg.as_mut_ptr(),
+                            &mut nb,
+                            core::ptr::null_mut(),
+                            &mut nh,
+                        ) != 0
+                        {
+                            break;
+                        }
+                        if nb == 0 {
+                            eofs += 1;
+                        }
+                    }
+                    if eofs != usize::from(want_eof) {
+                        if muted {
+                            fails.push("㉓i 静默形仍收到 stdout EOF（环境标记未生效）");
+                        } else {
+                            fails.push("㉓i 对照形未收到 stdout EOF（exit 族的 EOF 补发面破缺）");
+                        }
+                    }
+                    if child.reap_with_timeout(1_000_000_000).is_err() {
+                        fails.push("㉓i 收割失败");
+                    }
+                    if berry_handle_close(out_c) != 0 || berry_handle_close(out_s) != 0 {
+                        fails.push("㉓i 采集对关不掉");
+                    }
+                }
+            } else {
+                fails.push("㉓i bin/true 档未命中");
+            }
+        }
+    }
+    if fs_h() != 0 {
+        let mut vv: Vec<(String, String)> = Vec::new();
+        let mut st = 0i32;
+        // ㉓g source 深度帽：自递归脚本到帽即拒（码 1），回卷后深度复位。
+        if put_file("__deep.sh", b"source __deep.sh\n").is_err() {
+            fails.push("㉓g 自递归脚本建面失败");
+        } else {
+            run_line("source __deep.sh", &mut vv, &mut st, &mut out, &[]);
+            if st != 1 || *source_depth() != 0 {
+                fails.push("㉓g source 超帽未拒（码 != 1）或深度未复位");
+            }
+            if unlink_of("__deep.sh").is_err() {
+                fails.push("㉓g RAM 树清场失败（残留 __deep.sh）");
+            }
+        }
+    }
+
+    // ㉔ 收杀与写侧放弃面：㉔a（F179/F181）reap 失败臂与管道中段失败臂
+    //     共用的「terminate 加有界收割」helper 直调——活靶 bin/hello 两枚
+    //     （int_selftest ③ 同模板，私有 stdout 零串口噪声）；㉔c（F179）
+    //     回收原语 wait_exit_fg/reap_fg 的 Watch 两态（私有 stdin 预置
+    //     0x03 → 130、fail 自退 → 42，零帽等待）；㉔b（F182）libc
+    //     console_write 的错误面——坏指针写 fd 1 不再原地重试。
+    if let Some((data_off, data_len)) = cpio_find(rootfs_h(), b"bin/hello") {
+        let mut kids: Vec<ChildHandles> = Vec::new();
+        let mut ends: Vec<(Handle, Handle)> = Vec::new();
+        for _ in 0..2 {
+            // 可降级采集对：建不出记 fails 不 trap（自陷形 channel_pair 的
+            // 在册站点数不因本步变）。
+            let Some((out_s, out_c)) = channel_pair_try() else {
+                fails.push("㉔a 采集对建不出");
+                break;
+            };
+            let spec = SpawnSpec {
+                name: b"bin/hello",
+                data_off,
+                data_len,
+                stdout: out_c,
+                stack_pages: 1,
+                stdin_feed: None,
+                stdin_handle: None,
+                args: &[],
+                extra_gifts: &[],
+                mmio_vmo: None,
+                mmio_va: 0,
+                intent: 0,
+                force_eager: false,
+                env: &[],
+                boot_role: false,
+            };
+            match spawn_rootfs_elf(rootfs_h(), &spec) {
+                Ok(c) => {
+                    kids.push(c);
+                    ends.push((out_s, out_c));
+                }
+                Err(_) => {
+                    let _ = berry_handle_close(out_c);
+                    let _ = berry_handle_close(out_s);
+                    fails.push("㉔a hello spawn failed");
+                }
+            }
+        }
+        for c in &kids {
+            if !kill_and_reap(c, 129) {
+                fails.push("㉔a 收杀 helper 有界收割失败");
+            }
+        }
+        for c in &kids {
+            if berry_handle_close(c.hp) == 0 {
+                fails.push("㉔a 收杀后进程句柄未关（泄漏）");
+            }
+        }
+        for (s, e) in &ends {
+            if berry_handle_close(*e) != 0 || berry_handle_close(*s) != 0 {
+                berry_libc::park();
+            }
+        }
+    } else {
+        fails.push("㉔a bin/hello 档未命中");
+    }
+    {
+        // ㉔c 回收原语 Watch 两态（F179 的 wait_exit_fg/reap_fg）：私有 stdin
+        //     对预置 0x03 → Interrupted（kill 集 terminate(130)，boot 链不回显
+        //     `^C`）→ Code(130)；fail 自退 → Exited → Code(42)。两态都是到即
+        //     返的状态谓词，零帽等待；私有 stdin 不碰真 console（C-4r——
+        //     自验子进程不容 stdin 误杀）。
+        let spawn = |name: &'static [u8], pages: u64, oc: Handle| -> Option<ChildHandles> {
+            let (off, len) = cpio_find(rootfs_h(), name)?;
+            let spec = SpawnSpec {
+                name,
+                data_off: off,
+                data_len: len,
+                stdout: oc,
+                stack_pages: pages,
+                stdin_feed: None,
+                stdin_handle: None,
+                args: &[],
+                extra_gifts: &[],
+                mmio_vmo: None,
+                mmio_va: 0,
+                intent: 0,
+                force_eager: false,
+                env: &[],
+                boot_role: false,
+            };
+            spawn_rootfs_elf(rootfs_h(), &spec).ok()
+        };
+        let (kw, kr) = channel_pair_try().unwrap_or((0 as Handle, 0 as Handle));
+        if kw != 0 {
+            let intr = 0x03u8;
+            if berry_channel_send(kw, &intr, 1, core::ptr::null(), 0) != 0 {
+                fails.push("㉔c 0x03 注入 send 失败");
+            }
+        } else {
+            fails.push("㉔c stdin 对建不出");
+        }
+        if let Some((out_s, out_c)) = channel_pair_try() {
+            match spawn(b"bin/hello", 1, out_c) {
+                Some(h2) => {
+                    let got = if kw != 0 {
+                        reap_fg(&h2, &[h2.hp], FgWait::Watch { sin: kr })
+                    } else {
+                        if !kill_and_reap(&h2, 129) {
+                            fails.push("㉔c 收口收杀失败");
+                        }
+                        FgReap::Killed
+                    };
+                    if kw != 0 && got != FgReap::Code(130) {
+                        fails.push("㉔c Watch 撞 Ctrl-C 回收 != Code(130)");
+                    }
+                }
+                None => fails.push("㉔c hello 起身失败"),
+            }
+            if berry_handle_close(out_c) != 0 || berry_handle_close(out_s) != 0 {
+                berry_libc::park();
+            }
+        } else {
+            fails.push("㉔c 采集对建不出");
+        }
+        if kw != 0 && (berry_handle_close(kw) != 0 || berry_handle_close(kr) != 0) {
+            berry_libc::park();
+        }
+        if let Some((out_s, out_c)) = channel_pair_try() {
+            match spawn(b"bin/fail", 32, out_c) {
+                Some(h3) => {
+                    if reap_fg(&h3, &[h3.hp], FgWait::Watch { sin: 0 }) != FgReap::Code(42) {
+                        fails.push("㉔c Watch 自退回收 != Code(42)");
+                    }
+                }
+                None => fails.push("㉔c fail 起身失败"),
+            }
+            if berry_handle_close(out_c) != 0 || berry_handle_close(out_s) != 0 {
+                berry_libc::park();
+            }
+        } else {
+            fails.push("㉔c 采集对建不出");
+        }
+    }
+    {
+        // ㉔b 写侧放弃面（F182）：坏指针写 fd 1——指针界检先于入队，串口
+        //     零字节；write/writev 返 -1 加 EFAULT、fwrite 返 0（修前形态 =
+        //     永久自旋，本步不过即整链无 CLI ok——回归钉）。探针地址取
+        //     用户 VA 上界 2^39（内核 span 门上界拒——el0_span_ok），低于
+        //     isize::MAX（Rust 侧指针模型内）。SIGPIPE 处置回读：Rust std
+        //     启动即 SIG_IGN（1.97.0 musl 目标的 lang_start 内 signal(13,
+        //     SIG_IGN)——反汇编核过），是「EPIPE 不杀 std 程序」的前提。
+        const SIGPIPE: i32 = 13;
+        const SIG_IGN: usize = 1;
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        let bad = (1usize << 39) as *const core::ffi::c_void;
+        // write/writev/fwrite 是 berry-libc 的 Rust 定义函数（调用侧无需
+        // unsafe）；stdout 是 `static mut`（读取在 unsafe 内）。
+        let r = write(1, bad, 4);
+        if r != -1 || errno() != berry_libc::EFAULT {
+            fails.push("㉔b write 坏指针未放弃（非 -1/EFAULT）");
+        }
+        let iov = berry_libc::io::Iovec {
+            base: bad as *mut core::ffi::c_void,
+            len: 4,
+        };
+        let r = berry_libc::io::writev(1, &iov, 1);
+        if r != -1 || errno() != berry_libc::EFAULT {
+            fails.push("㉔b writev 坏指针未放弃（非 -1/EFAULT）");
+        }
+        let r = unsafe { berry_libc::io::fwrite(bad, 1, 4, berry_libc::io::stdout) };
+        if r != 0 {
+            fails.push("㉔b fwrite 坏指针未放弃（非 0）");
+        }
+        let old = unsafe { signal(SIGPIPE, SIG_IGN) };
+        if old != SIG_IGN {
+            fails.push("㉔b SIGPIPE 处置非 SIG_IGN（EPIPE 将终止 std 程序——前提失效）");
+        }
+    }
+
+    // ㉕ 编辑器纯面：Ctrl-D（F204——空行 Eof、非空行忽略）；UTF-8 边界
+    //     （F184——多字节退格与 Ctrl-U 整字符回退、行帽不吞半字符、定稿
+    //     不产替换字符）。零 fs、零 console、零 spawn。
+    {
+        use editor::{Editor, Flow, TabSource};
+        struct NoSrc;
+        impl TabSource for NoSrc {
+            fn commands(&mut self, _out: &mut Vec<Vec<u8>>) {}
+            fn entries(&mut self, _dir: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
+                Err(())
+            }
+        }
+        /// 喂键串收 (累计回显, 定稿行, Eof 次数)——Eof 的回显字节不计入
+        /// echo（调用方自行回显的契约）。
+        fn feed(ed: &mut Editor, src: &mut dyn TabSource, keys: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>, usize) {
+            let (mut echo, mut lines, mut eof) = (Vec::new(), Vec::new(), 0usize);
+            for &k in keys {
+                match ed.feed(k, src) {
+                    Flow::Continue(e) => echo.extend_from_slice(&e),
+                    Flow::Line(l) => lines.push(l),
+                    Flow::Interrupt(e) => echo.extend_from_slice(&e),
+                    Flow::Eof(_) => eof += 1,
+                }
+            }
+            (echo, lines, eof)
+        }
+        let mut src = NoSrc;
+        const ZH: &[u8] = "中".as_bytes();
+        const BS3: &[u8] = b"\x08 \x08\x08 \x08\x08 \x08";
+        let mut ed = Editor::new();
+        let (e, _, eof) = feed(&mut ed, &mut src, b"\x04");
+        if eof != 1 || !e.is_empty() || !ed.line().is_empty() {
+            fails.push("㉕ 空行 Ctrl-D 非 Eof");
+        }
+        let mut ed = Editor::new();
+        feed(&mut ed, &mut src, b"ab");
+        let (e, _, eof) = feed(&mut ed, &mut src, b"\x04");
+        if eof != 0 || !e.is_empty() || ed.line() != b"ab" {
+            fails.push("㉕ 非空行 Ctrl-D 未忽略");
+        }
+        let (_, _, eof) = feed(&mut ed, &mut src, b"\x7f\x7f\x04");
+        if eof != 1 {
+            fails.push("㉕ 退空后 Ctrl-D 非 Eof");
+        }
+        let mut ed = Editor::new();
+        let (e, _, _) = feed(&mut ed, &mut src, ZH);
+        if ed.line() != ZH || e.as_slice() != ZH {
+            fails.push("㉕ 多字节入行破缺");
+        }
+        let (e, _, _) = feed(&mut ed, &mut src, b"\x7f");
+        if !ed.line().is_empty() || e.as_slice() != BS3 {
+            fails.push("㉕ 多字节退格未按字符回退");
+        }
+        let mut ed = Editor::new();
+        let (e, _, _) = feed(&mut ed, &mut src, b"\xe4\xb8\xad\x15");
+        if !ed.line().is_empty() || e.as_slice() != [ZH, BS3].concat().as_slice() {
+            fails.push("㉕ 多字节 Ctrl-U 破缺");
+        }
+        let mut ed = Editor::new();
+        let (e, _, _) = feed(&mut ed, &mut src, &[b'a'; 255]);
+        if ed.line().len() != 255 || e.len() != 255 {
+            fails.push("㉕ 行帽前置破缺");
+        }
+        let (e, _, _) = feed(&mut ed, &mut src, ZH);
+        if ed.line().len() != 255 || !e.is_empty() {
+            fails.push("㉕ 行帽到顶吞半个字符");
+        }
+        let (e, _, _) = feed(&mut ed, &mut src, b"a");
+        if ed.line().len() != 256 || e.as_slice() != b"a" {
+            fails.push("㉕ 行帽单字节到顶破缺");
+        }
+        let mut ed = Editor::new();
+        let (_, lines, _) = feed(
+            &mut ed,
+            &mut src,
+            &[b"echo ".as_slice(), ZH, b"\x7f\n".as_slice()].concat(),
+        );
+        if lines != vec![b"echo ".to_vec()] {
+            fails.push("㉕ 定稿行含残缺序列或替换字符");
+        }
+    }
+
+    // ㉖ 子 bsh 端到端：无 stdin 的 `bsh --no-selftest` 拒进交互循环并带码
+    //     退出（F195——原是零输出紧循环）；喂 `run fail\n\x04` 的子 bsh 在空
+    //     提示符收到 Ctrl-D 后按当前 status 退出（F204）。两者修前都是子
+    //     进程不退、收集帽尽。第一形零 gift 零 stdin（与 `bsh --no-selftest
+    //     &` 的后台 spawn 同形）；第二形要 fs（rc_load 装载面——交互入口的
+    //     真路径），以 fs_h() != 0 为门（防御面）。诊断行与提示符全落私有
+    //     通道。两形都走软降级采集入口：子 bsh 拉不起（进程配额或资源
+    //     耗尽）记 fails 续跑，不 park。
+    match run_capture_soft("bsh", None, &["--no-selftest"], &[], BSH_CAP_NS, &[]) {
+        Ok((o, c)) if o.eof && c == 1 => {}
+        Ok(..) => fails.push("㉖ 无 stdin 子 bsh 未拒退（无 EOF 或码 != 1）"),
+        Err(CapFail::NotFound) => fails.push("㉖ bin/bsh 档未命中"),
+        Err(CapFail::Exhausted) => fails.push("㉖ 子 bsh 拉起失败（进程配额或资源耗尽）"),
+    }
+    if fs_h() != 0 {
+        match run_capture_fs_soft("bsh", Some(b"run fail\n\x04"), &["--no-selftest"], BSH_CAP_NS) {
+            Ok((o, c)) if o.eof && c == 42 && count_sub(&o.data, b"bsh> ") >= 2 => {}
+            Ok(..) => fails.push("㉖ Ctrl-D 未按当前 status 退出（无 EOF 或码 != 42）"),
+            Err(CapFail::NotFound) => fails.push("㉖ bin/bsh 档未命中"),
+            Err(CapFail::Exhausted) => fails.push("㉖ 子 bsh 拉起失败（进程配额或资源耗尽）"),
         }
     }
 
@@ -6695,7 +8535,7 @@ fn cli_selftest() {
         berry_libc::park();
     }
 
-    println!("CLI ok n=16");
+    println!("CLI ok n=26");
 }
 
 /// 命令行体验刀（`TERM ok n=3` = rootfs 相第 56 标记；v2 B 域起 2→3）——哑
@@ -6753,6 +8593,7 @@ fn term_selftest() {
         intent: 0,
         force_eager: false,
         env: &[],
+        boot_role: false,
     };
     let child = match spawn_rootfs_elf(rootfs_h(), &spec) {
         Ok(c) => c,
@@ -6843,18 +8684,6 @@ fn term_collect(h: Handle) -> Vec<u8> {
     data
 }
 
-/// 早退谓词：⓪/② 断言的物证全在席（提示符 ×2/回显行/两结果行——第二
-/// 提示符在第一结果行之后，谓词必经两命令全链；B6 起 + `^C\n` 后 prompt
-/// 重显在流——必经尾字节 \x03 的 Interrupt 回显链，且消 `^C\n` 与重显
-/// 分属两条消息的早退竞速）。
-fn term_ready(d: &[u8]) -> bool {
-    count_sub(d, b"bsh> ") >= 2
-        && has_sub(d, b"echo berryterm")
-        && has_sub(d, b"\nberryterm\n")
-        && has_sub(d, b"BerryOS aarch64")
-        && prompt_after_ctrl_c(d)
-}
-
 /// 管道段切词（v2 B4 纯函数——v2.5 引号刀起退役：`split_whitespace` 分词
 /// 由 [`berry_lex::fields`] 视图接替〔无引号展开分裂＋Op 融合字面并入——
 /// `a>|b` 段名 `a>`、`a | b > c` 段参 `>,c` 保距〕；名终值校验（空/含
@@ -6862,13 +8691,19 @@ fn term_ready(d: &[u8]) -> bool {
 /// [`push_seg`] 段装配处；⑨ 对拍臂机械滚 fields 直调——行为断言全保）。
 ///
 /// `A | B | …` 交互面（v2 B4：各段首词名 + 余词 args——参数面放开）。
-/// 拉起/收集/回收全在 [`pipe_capture`]，此处只切词 + 回放 + 警告。段仍只
-/// 走 bin/ spawn（内建不进管道，政策不变）。
+/// 拉起/收集/回收全在 [`pipe_capture`]，此处只切词 + 回放 + 警告。段只走
+/// bin/ spawn：内建名段 usage 2 拒、不再改派同名外部件（F188——内建在 bsh
+/// 进程内执行无 spawn 面）；逃生口是段首词 `run`——`run echo a | hexyl`、
+/// `run env | grep -q X` 直接派外部同名件（其后的名字不作内建拒形检查）。
+/// `X=1 a | b` 的前缀赋值进全段环境（[`pipe_capture`] 单一 env 片的既有
+/// 设计——POSIX 只属首段，记档偏差）。
 /// **不死 shell 的边界（对抗审查 F3）**：PipeFail（not found / spawn failed
 /// ——含 -ENOMEM 降级）与 EOF/dropped 警告面照打续走；**不退出段**（如
-/// `hello | …`，hello 10s 周期睡眠永循环）= 10s collect 帽 + 30s reap 帽/段
-/// 的可见冻结 + 僵尸留存（v1 无 kill syscall，PROCESS_MAX=64 出帽时新管
-/// spawn failed 拒绝但 shell 活）——kill/监督随 v2。
+/// `hello | …`，hello 10s 周期睡眠永循环）= 交互态 30s 收集帽 + 30s 续等帽
+/// （两期均盯 stdin，Ctrl-C 即杀——stdin 消息是不超过 256B 的纯字节消息
+/// 时）+ 逐段 30s 退出等待帽的可见冻结，等不到即 `terminate(129)` 加有界
+/// 收割（F179/F181——零孤儿）；非交互路（boot 自验与 `bsh <file>` 脚本——
+/// [`int_arm`] 仅在 interactive）10s collect 帽 + 30s 盲 reap 帽，收杀同形。
 /// v2.5 引号刀：&str 入口为冻结签名兼容面（内部 re-lex 进
 /// [`do_pipe_items`]）；Op(Pipe) 分组替 `split('|')`——引号内 `|` 是数据
 /// 不切段（`grep "a|b"` 单参新增可用）。
@@ -6877,15 +8712,17 @@ fn do_pipe(cmd: &str, vars: &[(String, String)], status: i32, out: &mut std::io:
         Ok(l) => l.items,
         Err(_) => Vec::new(), // 管线面不可达（run_line 首道 lex 已拦）
     };
-    do_pipe_items(&items, vars, status, out)
+    do_pipe_items(&items, vars, status, out, &[])
 }
 
-/// `A | B | …`（Item 形态——exec_one 管道臂直调面）。
+/// `A | B | …`（Item 形态——exec_one 管道臂直调面）。`xenv` = 临时导出集
+/// （F178），并入全段同集的导出集。
 fn do_pipe_items(
     items: &[Item],
     vars: &[(String, String)],
     status: i32,
     out: &mut std::io::Stdout,
+    xenv: &[(String, String)],
 ) -> i32 {
     let v = lex_vars(vars, status);
     // 段切分：Op(Pipe) 分组（引号内 | 不切）；段名执行时展开（`$X | hexyl`
@@ -6916,8 +8753,9 @@ fn do_pipe_items(
         .map(|(n, a)| PipeSeg { name: n, args: a.as_slice() })
         .collect();
     // export 面刀 B3：导出集在段装配处预组一次（owned + 借用切片两段、
-    // 局部生命周期覆盖 spawn），全段同集传入（POSIX 管道同形）。
-    let env_kv = build_export_set(vars);
+    // 局部生命周期覆盖 spawn），全段同集传入（POSIX 管道同形）；F178 的
+    // 临时导出集并入。
+    let env_kv = build_export_set(vars, xenv);
     let env_set: Vec<&[u8]> = env_kv.iter().map(|e| e.as_slice()).collect();
     let code = match pipe_capture(&segs, None, &env_set) {
         Ok((o, c)) => {
@@ -6935,7 +8773,9 @@ fn do_pipe_items(
             127
         }
         Err(PipeFail::SpawnFail(n)) => {
-            writeln!(out, "bsh: pipe: {}: spawn failed（先前段有界泄漏）", n).unwrap();
+            // F181/F185：先前段已在 pipe_capture 内收杀（逐段 `killed`/
+            // `(leak)` 行交代），采集对建不出亦归此形——文案取中性。
+            writeln!(out, "bsh: pipe: {}: spawn failed", n).unwrap();
             126
         }
     };
@@ -6947,6 +8787,14 @@ fn do_pipe_items(
 /// 面）：空段（fields 空——`a|`/`|b` 边缘与 `$空` 吞词同观测）或名空/含
 /// `/`/含 `|`（展开注入防御——⑨ 钉板）打 usage 拒 false；过则 push
 /// (名, args) 返 true。usage 文案与旧 None 面逐字节同。
+/// F188：内建名段拒——`ps | cat` 此前静默改派同名外部件（bin/ps 的 RPC 账
+/// 本，`send err -9` 必败），现在打一行诊断 usage 2，bin/ 有无同名件都不
+/// 顶替。拒形只对段首词本身生效、只落本函数（[`pipe_capture`] 是机制层，
+/// u2/u3/u4/m3demo 自验直调它且段名是内建名）。逃生口：段首词是 `run` 时
+/// 其后的名字直接作外部件派发（`run echo a | hexyl`）；`run` 后无名的裸段
+/// 按 `run` 内建同形打 `usage: run <name>`；逃生口段名过 run 面单源白名单
+/// （名空、含空格、含斜杠同打 `usage: run <name>`——与 [`run_output`]、
+/// [`exec_bg_items`] 三面同文案同码）。
 fn push_seg(
     seg: &[Item],
     v: &berry_lex::Vars,
@@ -6955,15 +8803,37 @@ fn push_seg(
 ) -> bool {
     let usage = "usage: <name> [args] | <name> [args]（rootfs bin/ 裸名）";
     let f = berry_lex::fields(seg, v);
-    let Some(name) = f.first() else {
+    let Some(first) = f.first() else {
         writeln!(out, "{usage}").unwrap();
         return false;
+    };
+    let (name, args): (&str, &[String]) = if first.as_str() == "run" {
+        match f.split_first() {
+            Some((_, [n, a @ ..])) => {
+                // run 面单源白名单（run_output/exec_bg_items 同判）。
+                if n.is_empty() || n.contains([' ', '/']) {
+                    writeln!(out, "usage: run <name>").unwrap();
+                    return false;
+                }
+                (n.as_str(), a)
+            }
+            _ => {
+                writeln!(out, "usage: run <name>").unwrap();
+                return false;
+            }
+        }
+    } else {
+        if BUILTINS.contains(&first.as_str()) {
+            writeln!(out, "bsh: pipe: {}: 内建不可进管道", first).unwrap();
+            return false;
+        }
+        (first.as_str(), &f[1..])
     };
     if name.is_empty() || name.contains('/') || name.contains('|') {
         writeln!(out, "{usage}").unwrap();
         return false;
     }
-    segs.push((name.clone(), f[1..].to_vec()));
+    segs.push((name.to_string(), args.to_vec()));
     true
 }
 
@@ -6980,15 +8850,39 @@ enum PipeFail {
     NotFound(String),
     /// 某段拉起失败（ELF 坏 / **资源耗尽 -ENOMEM**——spawn 内 Err 降级，
     /// PROCESS_MAX 出帽反杀 shell 的旧路已断，P5 v0.5 对抗审查）。中链失败：
-    /// 先前段有界泄漏，见 [`pipe_capture`]。
+    /// 先前段已收杀（见 [`pipe_capture`] Err 臂；真泄漏者另有逐段 `(leak)`
+    /// 警告行）。F185：调用方自建通道对建不出同归本变体（零段拉起，name
+    /// 取首段）。
     SpawnFail(String),
 }
 
-/// `A | B | …` 拉起 + 末段 stdout 收集（`docs/shell设计-v1.2.md` §2.2 channel 即 pipe）：
-/// 相邻段间 [`channel_pair`]——前段 stdout = 写端（spawn 内 dup SEND 别名作
-/// gift[0]）、后段 stdin = 读端（`stdin_handle`，被 env send take 迁进子表）；
-/// 末段 stdout = 采集对。EOF 链 = 消息层约定（d-3b）：前段 exit → libc
-/// `send_stdout_eof` → 后段 read 收 0 → 逐级传导 → 末段 EOF 上采集端。
+/// pipe_capture 的通道对装配（F185）：out 对 + `last` 个段间管道对，全走
+/// [`channel_pair_try`]——任一 -ENOMEM 即回收已建对返 None。调用方零收口：
+/// 本函数先于 fs gifts dup 与一切 spawn 调用。
+fn pipe_pairs_make(last: usize) -> Option<((Handle, Handle), Vec<(Handle, Handle)>)> {
+    let out = channel_pair_try()?;
+    let mut pipes: Vec<(Handle, Handle)> = Vec::with_capacity(last);
+    for _ in 0..last {
+        let Some(p) = channel_pair_try() else {
+            for (w, r) in &pipes {
+                let _ = berry_handle_close(*w);
+                let _ = berry_handle_close(*r);
+            }
+            let _ = berry_handle_close(out.0);
+            let _ = berry_handle_close(out.1);
+            return None;
+        };
+        pipes.push(p);
+    }
+    Some((out, pipes))
+}
+
+/// `A | B | …` 拉起 + 末段 stdout 收集（`docs/shell设计-v1.3.md` §2.2 channel 即 pipe）：
+/// 相邻段间经 [`pipe_pairs_make`]（[`channel_pair_try`] 可降级形——F185：
+/// 建不出即 `SpawnFail`，不 trap）——前段 stdout = 写端（spawn 内 dup SEND
+/// 别名作 gift[0]）、后段 stdin = 读端（`stdin_handle`，被 env send take 迁
+/// 进子表）；末段 stdout = 采集对。EOF 链 = 消息层约定（d-3b）：前段 exit
+/// → libc `send_stdout_eof` → 后段 read 收 0 → 逐级传导 → 末段 EOF 上采集端。
 /// export 面刀 B3 起 `env` = 全段同集的导出集切片（do_pipe 装配处预组；
 /// 自验调用方恒 `&[]` 零漂移）。
 ///
@@ -6997,10 +8891,14 @@ enum PipeFail {
 /// = 三方互等（v1 无对端关闭检测，30s 帽白耗 × 段数）。
 ///
 /// 全段 `cpio_find` fail-fast 在任何 spawn 之前（常见错误 = 名字拼错，不该
-/// 拉起半条链才失败）。中链 spawn Err：失败段零副作用（Err 早退点 = 解析/
-/// 几何前置检 + process_create -ENOMEM，均无已建对象、未 take 任何
-/// handle），先前段写无读者管道 = 永堵（libc 写侧 10s 重臂）——跳过 30s
-/// reap 白等，关本表副本，有界泄漏交调用方警告。
+/// 拉起半条链才失败）。中链 spawn Err 分两形（berry-exec 的 Fresh 与
+/// Migrated）：Fresh 形在 env send 之前早退（解析、几何前置检、
+/// process_create -ENOMEM），未 take 任何 handle，失败段零副作用；
+/// Migrated 形在 process_start 返 -ENOMEM 处退场，失败段的 gifts（本段
+/// stdout 的 dup、段号大于 0 时即 `pipes[i-1].1`、首段的 fs gifts）已随
+/// env 消息迁移，回收由 berry-exec 的 `spawn_nomem_exit` 与内核承担，本
+/// 臂随后的 close 得 -EBADF 无害。已起前段在 Err 臂逐个 terminate(129)
+/// 加 1s 有界收割（F181——零孤儿），再关本表副本返 `SpawnFail`。
 fn pipe_capture(
     segs: &[PipeSeg],
     first_feed: Option<&[u8]>,
@@ -7016,7 +8914,12 @@ fn pipe_capture(
         }
     }
     let last = segs.len() - 1;
-    let (out_s, out_c) = channel_pair();
+    // F185：out 对与段间管道对走可降级形（channel_create -ENOMEM → Err，
+    // 不 trap 杀 shell）。装配先于 fs gifts：None 臂零收口；零段拉起，按
+    // 首段名报 spawn failed。
+    let Some(((out_s, out_c), pipes)) = pipe_pairs_make(last) else {
+        return Err(PipeFail::SpawnFail(segs[0].name.to_string()));
+    };
     // C-2c 挂账刀：首段 fs gift 装配（挂账文档 §②；v1 约束「单管道至多
     // 一个 fs 消费段」的结构化落法——gifts 只骑首段，fs 缺席 = 裸形态
     // 降级零漂移）。fail-fast 已过 = 名字全命中，dup 失败不影响 spawn 面。
@@ -7029,10 +8932,6 @@ fn pipe_capture(
         None => None,
     };
     // pipes[i] = 段 i 与段 i+1 之间的通道对（(写端, 读端)）。
-    let mut pipes: Vec<(Handle, Handle)> = Vec::with_capacity(last);
-    for _ in 0..last {
-        pipes.push(channel_pair());
-    }
     let mut children: Vec<ChildHandles> = Vec::with_capacity(segs.len());
     for (i, (full, (data_off, data_len))) in found.iter().enumerate() {
         let argv: Vec<&[u8]> = segs[i].args.iter().map(|a| a.as_bytes()).collect();
@@ -7057,14 +8956,30 @@ fn pipe_capture(
             intent: 0,
             force_eager: false,
             env,
+            boot_role: false,
         };
         match spawn_rootfs_elf(rootfs_h(), &spec) {
             Ok(c) => children.push(c),
             Err(_) => {
-                // 失败段无子进程；读端中只有本段待用的 pipes[i-1].1 未被
-                // take（其余已被后段 spawn 迁走，close 返 -EBADF 忽略之）。
-                // fs gifts 同面：只在首段 spawn 失败时未 take（i>0 时已被
-                // 首段 env send 迁走，照关返 -EBADF 无害）。
+                // F181：已起前段先逐个收杀（[`kill_and_reap`]——terminate 129
+                // 加 1s 有界收割，job_exit_sweep 同形；放任 = 前段可能滞留
+                // 〔等一个不会再来的输入；写进无读者管道要到下一次写才得
+                // EPIPE——对端 DEAD 由内核先于满检判读〕，占 PROCESS_MAX=64
+                // 槽并占父表 Process 柄）。收杀成功
+                // 逐段 `killed` 行、有界收割仍败逐段 `(leak)` 行（真泄漏）。
+                for (k, c) in children.iter().enumerate() {
+                    if kill_and_reap(c, 129) {
+                        eprintln!("bsh: pipe: seg {} killed", k);
+                    } else {
+                        eprintln!("bsh: pipe: seg {} reap failed (leak)", k);
+                    }
+                }
+                // 失败段无子进程；Fresh 形下读端中只有本段待用的
+                // pipes[i-1].1 未被 take（其余已被后段 spawn 迁走，close 返
+                // -EBADF 忽略之）；Migrated 形下它已随本段 env send 迁走，
+                // 照关同返 -EBADF。fs gifts 同面：Fresh 形下只在首段 spawn
+                // 失败时未 take（i>0 时已被首段 env send 迁走，照关返
+                // -EBADF 无害）。
                 if i == 0 && gifts.is_some() {
                     let _ = berry_handle_close(gift_buf[0]);
                     let _ = berry_handle_close(gift_buf[1]);
@@ -7086,32 +9001,45 @@ fn pipe_capture(
             berry_libc::park(); // 关不掉 = 表序错乱，loud（标记缺失兜底）
         }
     }
-    // 死锁序铁律：先收末段 stdout（EOF 链逐级传到采集端）……C-4b：交互态
-    // 前台等待集 = [out:READABLE, **末段** proc:TERMINATED, stdin:READABLE]
-    // ——Ctrl-C 杀**全段**（terminate 逐段 130），但 TERMINATED 只盯末段：
-    // 盯中段会在「中段正常先退、末段仍在产出」的常态 pipe 上提前断收 +
-    // 尾段丢失（EOF 缺口面只对被杀者成立——正常退出者 EOF 先行，idx 序
-    // 保证 READABLE 恒先命中）。boot 自验（INT_MODE=false）走纯 collect
-    // 零漂移。
-    let o = if int_armed() && !children.is_empty() {
-        let kills: Vec<Handle> = children.iter().map(|c| c.hp).collect();
-        collect_fg(out_s, children[last].hp, &kills)
+    // 死锁序铁律：先收末段 stdout（EOF 链逐级传到采集端）……C-4b/F179：交互态
+    // 前台等待 = 两期收集（kill 集全段、TERMINATED 只盯末段——盯中段会在
+    // 「中段正常先退、末段仍在产出」的常态 pipe 上提前断收 + 尾段丢失）；
+    // 续等期帽尽末段仍活 = Stalled（全段直接收杀）。boot 自验（INT_MODE=
+    // false）走纯 collect 零漂移。
+    let kills: Vec<Handle> = children.iter().map(|c| c.hp).collect();
+    let (o, wait) = if int_armed() && !children.is_empty() {
+        let (o, stalled) = fg_collect(out_s, children[last].hp, &kills);
+        (
+            o,
+            if stalled {
+                FgWait::Stalled
+            } else {
+                FgWait::Watch { sin: stdin_h() }
+            },
+        )
     } else {
-        collect(out_s)
+        (collect(out_s), FgWait::Blind)
     };
-    // ……再逐段 reap（此时全员应已退出，30s 帽只兜挂死面；失败 = 句柄
-    // 留存有界泄漏 + 子进程僵尸（v1 无 kill，见 do_pipe 边界注），警告不死
-    // shell——终验面在 svcmgr `EXIT ok`）。末段 reap Ok = 管道状态码（P5
-    // `&&`/`$?` 真码源；reap Err → 1）。
+    // ……再逐段回收（F179：交互态逐段盯 stdin 等退出——Ctrl-C 对全段
+    // terminate(130)，此刻仍活的段才得 130、已自退的段取自退码；等不到即
+    // 收杀加有界收割，不再留僵尸与句柄）。末段 Code = 管道状态码（P5
+    // `&&`/`$?` 真码源；收杀与泄漏两形均 1）——末段先退、回收环停在早段
+    // 的退出等待窗时按 Ctrl-C，`$?` 仍是末段自退码而非 130。
     let mut code = 1;
     for (i, c) in children.iter().enumerate() {
-        match c.reap() {
-            Ok(cc) => {
+        match reap_fg(c, &kills, wait) {
+            FgReap::Code(cc) => {
                 if i == last {
                     code = cc;
                 }
             }
-            Err(()) => {
+            FgReap::Killed => {
+                eprintln!("bsh: pipe: seg {} reap failed (killed)", i);
+                if i == last {
+                    code = 1;
+                }
+            }
+            FgReap::Leak => {
                 eprintln!("bsh: pipe: seg {} reap failed (leak)", i);
                 if i == last {
                     code = 1;
@@ -7216,7 +9144,7 @@ fn pipe_selftest() {
 /// 置 A、`run false && B=1` 短路 → status==1（false 残留）+ A=="1" +
 /// B 未置；⑥ `echo | cat` 管道对拍（PIPE ok 同型；cat 恒无参末段——
 /// extra_gifts 无 fs handle 契约不破）与步 ① 参照逐字节全等。
-fn u2_selftest(vars: &mut Vec<(String, String)>, status: &mut i32) {
+fn u2_selftest(_vars: &mut Vec<(String, String)>, status: &mut i32) {
     // 步 1：echo 多参（argv[1..] = berry/u2——C-2a SpawnSpec::args 面）。
     let echo_ref: Vec<u8> = match run_capture("echo", Some(&[]), &["berry", "u2"]) {
         Some((o, c)) if c == 0 && o.data == b"berry u2\n" && o.eof && o.dropped == 0 => o.data,
@@ -7289,10 +9217,13 @@ fn u2_selftest(vars: &mut Vec<(String, String)>, status: &mut i32) {
         }
     }
     // 步 5：&& 链真码传播（and_selftest 同款——run_line 内部驱动 + 变量表
-    // 断言；true/false 零输出零警告 = 零串口噪声）。
+    // 断言；true/false 零输出零警告 = 零串口噪声）。F190：局部表——原写主
+    // 表使 `A=1` 泄进交互会话 env 与每个子进程 environ（幽灵变量）；status
+    // 仍用调用方的（断言面 `*status != 1` 语义零漂）。
+    let mut vars: Vec<(String, String)> = Vec::new();
     let mut out = std::io::stdout();
-    run_line("run true && A=1", vars, status, &mut out, &[]);
-    run_line("run false && B=1", vars, status, &mut out, &[]);
+    run_line("run true && A=1", &mut vars, status, &mut out, &[]);
+    run_line("run false && B=1", &mut vars, status, &mut out, &[]);
     let get = |n: &str| get_var(&vars, n).map(|s| s.to_string());
     if *status != 1 || get("A").as_deref() != Some("1") || get("B").is_some() {
         eprintln!(
@@ -7465,16 +9396,6 @@ fn u3_bad(step: u8, c: i32, o: &RunOut) -> ! {
     );
     eprintln!("{}", s);
     berry_libc::park()
-}
-
-/// hex 渲染（小写两位——诊断/串口双可读；仅失败路径走）。
-fn u3_hex(d: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(d.len() * 2);
-    for b in d {
-        let _ = write!(s, "{:02x}", b);
-    }
-    s
 }
 
 /// B-1 自验（`B1 ok n=4` = rootfs 相第 28 标记——状态谓词 + 「统计归统计」
@@ -7720,9 +9641,9 @@ fn run_capture(name: &str, stdin: Option<&[u8]>, args: &[&str]) -> Option<(RunOu
 /// 」不可区分——open_core 的 NoFs 降级锚）。gift 排布与 bsh 自身同款
 /// （svcmgr 给 bsh 的四元）：gift[2] = rootfs VMO READ dup、gift[3] = fs
 /// 通道 SEND|RECV dup——libc `fs_h()` 恰读 env hs[3]。dup 别名随 env send
-/// **take 迁移**（成功路径零泄漏；失败 park 不回收）。严格串行 RPC 会话
-/// 纪律不破：df/du 生命周期内它是唯一活动 fs client（bsh 阻在 collect/
-/// reap，不发 fs 请求）。
+/// **take 迁移**（成功路径零泄漏；失败 park 不回收）。串行次序照旧：df/du
+/// 生命周期内它是唯一活动 fs client（bsh 阻在 collect/reap，不发 fs 请求）
+/// ——fs 私有应答通道刀之后应答各走各的通道，并发也不互劫，这只是次序。
 /// fs gift 四元装配（C-2c 挂账刀——挂账文档 §② 修法落地：三个存量
 /// spawn 点 run_output/pipe_capture 接线，样板 = svcmgr `uu_run` 与下方
 /// `run_capture_fs`）：gift[2] = rootfs VMO READ dup、gift[3] = fs 通道
@@ -7731,9 +9652,10 @@ fn run_capture(name: &str, stdin: Option<&[u8]>, args: &[&str]) -> Option<(RunOu
 /// 早退点在 env send 前）= 未 take 留本表，调用方须显式补关双 dup
 ///（Err 面清理见各调用点）。None = fs 服务缺席或 dup 失败——交互面调用
 /// 方降级裸 spawn（零漂移，无 fsmgr 不死 shell）；自验面走 run_capture_fs
-/// 的 park。**v1 约束：单管道至多一个 fs 消费段**——共享单会话 fs 通道
-/// 上双消费者 = 应答偷取/会话错位，故 pipe_capture 只给首段装配（末段
-/// fs 消费 = 文件参数段的组合随 v2）。
+/// 的 park。**v1 约束：单管道至多一个 fs 消费段**——当年共享单会话 fs 通
+/// 道上双消费者 = 应答偷取/会话错位，故 pipe_capture 只给首段装配；fs 私
+/// 有应答通道刀之后应答不再被偷，约束原样保留（末段 fs 消费 = 文件参数
+/// 段的组合随 v2）。
 fn fs_gifts() -> Option<(Handle, Handle)> {
     let mut rootfs_dup = 0 as Handle;
     let mut fs_dup = 0 as Handle;
@@ -7806,6 +9728,21 @@ fn run_capture_fs_cap(
     run_capture_gifts_cap(name, stdin, args, &[rootfs_dup, fs_dup], cap_ns, &[])
 }
 
+/// [`run_capture_fs_cap`] 的软降级形（自验步专用——不 park）：fs gift dup
+/// 失败同归 [`CapFail::Exhausted`]，其余见 [`run_capture_soft`]。
+fn run_capture_fs_soft(
+    name: &str,
+    stdin: Option<&[u8]>,
+    args: &[&str],
+    cap_ns: u64,
+) -> Result<(RunOut, i32), CapFail> {
+    let Some((rootfs_dup, fs_dup)) = fs_gifts() else {
+        return Err(CapFail::Exhausted);
+    };
+    let stdin = stdin.or(Some(&[] as &[u8]));
+    run_capture_soft(name, stdin, args, &[rootfs_dup, fs_dup], cap_ns, &[])
+}
+
 fn run_capture_gifts(
     name: &str,
     stdin: Option<&[u8]>,
@@ -7858,11 +9795,94 @@ fn run_capture_gifts_cap(
         intent: 0,
         force_eager: false,
         env,
+        boot_role: false,
     };
     let child = match spawn_rootfs_elf(rootfs_h(), &spec) {
         Ok(c) => c,
         Err(_) => berry_libc::park(), // 自验面：链断 loud（标记缺失兜底）
     };
+    Some(run_capture_reap(child, out_s, out_c, cap_ns))
+}
+
+/// 自验步的软降级采集入口（不 park）：与 [`run_capture_gifts_cap`] 同一份
+/// 装配与收尾，差别只在失败处置——档未命中、采集对建不出、子进程拉不起
+/// （现役内核的全系统进程帽使 `process_create` 返 -ENOMEM）三形都返 `Err`
+/// 交调用方记失败原因，自验链跑到末尾把失败清单打出来（park 形是零输出
+/// 死等，客机上看不到任何原因行）。采集对走 [`channel_pair_try`]；三处
+/// `Err` 都在返回前补关未被 take 的 gifts（与采集对副本）——自验链续跑，
+/// 不留闲置句柄。
+fn run_capture_soft(
+    name: &str,
+    stdin: Option<&[u8]>,
+    args: &[&str],
+    gifts: &[Handle],
+    cap_ns: u64,
+    env: &[&[u8]],
+) -> Result<(RunOut, i32), CapFail> {
+    let full = format!("bin/{}", name);
+    let Some((data_off, data_len)) = cpio_find(rootfs_h(), full.as_bytes()) else {
+        close_gifts(gifts);
+        return Err(CapFail::NotFound);
+    };
+    let Some((out_s, out_c)) = channel_pair_try() else {
+        close_gifts(gifts);
+        return Err(CapFail::Exhausted);
+    };
+    let argv: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
+    let spec = SpawnSpec {
+        name: full.as_bytes(),
+        data_off,
+        data_len,
+        stdout: out_c,
+        stack_pages: 32,
+        stdin_feed: stdin,
+        stdin_handle: None,
+        args: &argv,
+        extra_gifts: gifts,
+        mmio_vmo: None,
+        mmio_va: 0,
+        intent: 0,
+        force_eager: false,
+        env,
+        boot_role: false,
+    };
+    let child = match spawn_rootfs_elf(rootfs_h(), &spec) {
+        Ok(c) => c,
+        Err(_) => {
+            close_gifts(gifts);
+            let _ = berry_handle_close(out_c);
+            let _ = berry_handle_close(out_s);
+            return Err(CapFail::Exhausted);
+        }
+    };
+    Ok(run_capture_reap(child, out_s, out_c, cap_ns))
+}
+
+/// 未被 take 的 gift 本表副本补关（自验软降级的 Err 路径——自验链续跑，
+/// 不留闲置句柄）。
+fn close_gifts(gifts: &[Handle]) {
+    for g in gifts {
+        let _ = berry_handle_close(*g);
+    }
+}
+
+/// [`run_capture_soft`] 的失败三因（调用方据此写失败清单）。
+enum CapFail {
+    /// `bin/<name>` 档未命中。
+    NotFound,
+    /// 采集链建不起或拉不起：gift dup 失败、采集对建不出、spawn Err——现役
+    /// 内核的全系统进程帽返回 -ENOMEM 是主因。
+    Exhausted,
+}
+
+/// run_capture 两入口共用的收尾：收集 → 回收 → 关采集对。reap 失败臂补
+/// 收杀（[`kill_and_reap`]——terminate(129) 加 1s 有界收割，与
+/// [`job_exit_sweep`] 同形）：内核 terminate 不跑子进程自己的
+/// [`job_exit_sweep`]，留活的子 bsh（交互循环、带后台作业的脚本）会连同它
+/// 持有的 fs 客户端端 dup 一起占进程帽，其后父壳的 fs 请求与它同会话并发
+/// 有应答互偷面。收杀失败是有界泄漏（诊断行已在 reap 处打过，此处不重
+/// 复）。
+fn run_capture_reap(child: ChildHandles, out_s: Handle, out_c: Handle, cap_ns: u64) -> (RunOut, i32) {
     let o = collect_cap(out_s, cap_ns);
     // Plan B：reap 失败 ≠ run 链断（终验面在 svcmgr `EXIT ok`）——诊断可见
     // 即可，BSH ok 语义仍只锚定输出面；真码面 Err → 1（P5）。
@@ -7870,18 +9890,20 @@ fn run_capture_gifts_cap(
         Ok(c) => c,
         Err(()) => {
             eprintln!("bsh: selftest: reap failed");
+            let _ = kill_and_reap(&child, 129);
             1
         }
     };
     if berry_handle_close(out_c) != 0 || berry_handle_close(out_s) != 0 {
         berry_libc::park();
     }
-    Some((o, code))
+    (o, code)
 }
 
 /// 收子进程 stdout 至 EOF / 活动帽（verify_hexyl 同构：满 192B 分片逐条
 /// 入队，空队 wait READABLE 活动帽，零长消息 = EOF 终点）——10s 常规帽
-/// （交互管道/轻量命令）。uu 家族 fs 重命令走 [`collect_cap`] 拿宽帽。
+/// （boot 自验路；交互态见 [`FG_STALL_NS`]）。uu 家族 fs 重命令走
+/// [`collect_cap`] 拿宽帽。
 fn collect(h: Handle) -> RunOut {
     collect_cap(h, TIMEOUT_NS)
 }
@@ -7932,23 +9954,119 @@ fn collect_cap(h: Handle, cap_ns: u64) -> RunOut {
 /// - **idx 1（TERMINATED 先于 EOF）**：子已死而无零长 EOF——**EOF 缺口面
 ///   （v1 边界）**：`process_terminate` 是内核杀**不走 libc exit 族**
 ///   （`send_stdout_eof` 在 exit/_exit/abort 内），被杀者 stdout 的收集方
-///   **收不到 EOF**——收口只能靠本 wait 的 TERMINATED 项（不赌 10s 活动帽；
+///   **收不到 EOF**——收口只能靠本 wait 的 TERMINATED 项（不赌活动帽；
 ///   v1 channel 无对端关闭检测，EOF 语义补全挂 v2）。排空残留队列
 ///   后按 killed 收场；
 /// - **idx 2（stdin 可读）**：排空 stdin 找 0x03——命中即
 ///   `process_terminate(×kill 集, 130)`（POSIX 128+SIGINT 惯例）+ 回显
 ///   `^C`；非 0x03 字节进 [`TYPEAHEAD`]（打字-ahead 不丢——交互循环先于
-///   stdin 消化）。
+///   stdin 消化）；队首消息本端排不动（载荷超 256B 或带句柄）即把 stdin
+///   摘出本调用的等待集——否则 stdin 恒 READABLE、wait_many 立即命中，
+///   帽与 Ctrl-C 一起失效（[`FgDrain::Undrainable`]）。
+/// Ctrl-C 的可达面：stdin 消息是不超过 256B 的纯字节消息时，收集期、续等期
+/// 与回收前置等待三个窗口全程可达（console 逐字节 1B 消息恒在此列）。
 /// 已死者的重复 terminate 返 -EBADSTATE，忽略（退出码首因不覆写）。
 /// kill 集调用方给全（单段 run = 1 / 管道 = 全段）；hp = TERMINATED 盯
 /// 哨（run = 同一 handle / 管道 = 末段——盯中段会在常态 pipe 上误断收）。
+/// F179：环体见 [`collect_fg_cap`]——stdin 端与帽策略经参传入，本函数是其
+/// 10s 活动帽薄包装。
 fn collect_fg(h: Handle, hp: Handle, kill: &[Handle]) -> RunOut {
-    let sin = stdin_h();
+    collect_fg_cap(h, hp, kill, stdin_h(), FgCap::Activity(TIMEOUT_NS))
+}
+
+/// 前台收集帽策略（F179）。
+#[derive(Clone, Copy)]
+enum FgCap {
+    /// 活动帽（collect_fg 旧义）：每次空队等待重臂 `now()+ns`，任何事件刷新。
+    Activity(u64),
+    /// 绝对帽（续等期）：进场一次取 deadline，全程不刷新——帽尽即收场。
+    Absolute(u64),
+}
+
+/// [`fg_stdin_drain`] 的三态。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FgDrain {
+    /// 排空完成，未命中 0x03。
+    Clear,
+    /// 命中 0x03——kill 集已 terminate(130)。
+    Interrupted,
+    /// 本端不可排空：队首消息的载荷超过收缓冲（256B——通道 inline 帽，盖住
+    /// 一切纯字节消息）或带句柄，recv 返 -EINVAL 并把消息压回队首。该消息
+    /// 留在队列里，stdin 恒 READABLE——调用方须把 stdin 摘出等待集，否则
+    /// wait_many 立即命中、时钟不走的无界自旋。
+    Undrainable,
+}
+
+/// C-4b 前台 Ctrl-C 排空臂（[`collect_fg_cap`] idx==2 与 [`wait_exit_fg`]
+/// 共用单源——F179 自 collect_fg 的 idx==2 臂抽出）：排空 `sin` 找 0x03
+/// ——命中即 `^C` 回显（仅交互态 [`int_armed`]——boot 自验链静默）+ kill 集
+/// `process_terminate(130)`（已死者 -EBADSTATE 忽略——退出码首因不覆写）；
+/// 非 0x03 字节进 [`TYPEAHEAD`]。返三态（[`FgDrain`]）：命中 0x03 优先于
+/// 不可排空——杀链已起，killed 必须落账；下一次排空再报不可排空。
+fn fg_stdin_drain(sin: Handle, kill: &[Handle]) -> FgDrain {
+    // stdin：排空找 0x03（console 逐字节 1B 消息、队列深 8——循环收到
+    // -EAGAIN 即队列已空；其它非 0 返码是容量门拒——消息压回队首，本端
+    // 排不动，见 FgDrain::Undrainable）。收缓冲 256B 与 libc read 的收缓冲、
+    // 通道 inline 帽同值：纯字节消息不会撞容量门，撞门的只有带句柄的消息。
+    let mut intr = false;
+    let mut sb = [0u8; 256];
+    // 环以「是否撞容量门」收场（-EAGAIN = 队列已空，false）。
+    let stuck = loop {
+        let mut snb = sb.len();
+        let mut snh = 0usize;
+        let s = berry_channel_recv(
+            sin,
+            sb.as_mut_ptr(),
+            &mut snb,
+            core::ptr::null_mut(),
+            &mut snh,
+        );
+        if s != 0 {
+            break s != BERRY_ERR_AGAIN;
+        }
+        for i in 0..snb {
+            if sb[i] == 0x03 {
+                if int_armed() {
+                    println!("^C"); // Ctrl-C 回显（杀链起点；换行随 println）
+                }
+                // 已死者 -EBADSTATE 忽略——退出码首因不覆写。
+                for &p in kill {
+                    let _ = berry_process_terminate(p, 130);
+                }
+                intr = true;
+            } else {
+                typeahead_push(sb[i]);
+            }
+        }
+    };
+    if intr {
+        FgDrain::Interrupted
+    } else if stuck {
+        FgDrain::Undrainable
+    } else {
+        FgDrain::Clear
+    }
+}
+
+/// [`collect_fg`] 的参数化形（F179）：stdin 端与帽策略经参传入——自验可注入
+/// 私有 stdin 对，交互态传 [`FG_STALL_NS`] 两期。环体与旧 collect_fg 逐语句
+/// 同，仅四处不同：`sin` 取自参数、空队等待的 deadline 按 `cap` 取、idx==2
+/// 臂调 [`fg_stdin_drain`]、排空报「本端不可排空」时把 stdin 摘出本调用的
+/// 等待集（退化为 out 加 TERMINATED 两项——帽恢复计时；Ctrl-C 在本调用内
+/// 不再可达，队首那条消息留给交互循环的 read 去面对）。
+fn collect_fg_cap(h: Handle, hp: Handle, kill: &[Handle], sin: Handle, cap: FgCap) -> RunOut {
     let mut data: Vec<u8> = Vec::new();
     let mut dropped = 0usize;
     let mut eof = false;
     let mut killed = false;
     let mut msg = [0u8; 256];
+    // Absolute：进场一次取 deadline（全程不刷新）；Activity：每次等待再取。
+    let abs_dl = match cap {
+        FgCap::Absolute(ns) => now() + ns,
+        FgCap::Activity(_) => 0,
+    };
+    // 本调用内的 stdin 端：不可排空即置 0 摘出等待集。
+    let mut sin = sin;
     while !eof {
         let mut nb = msg.len();
         let mut nh = 0usize;
@@ -7966,59 +10084,41 @@ fn collect_fg(h: Handle, hp: Handle, kill: &[Handle]) -> RunOut {
         if s != BERRY_ERR_AGAIN {
             break; // 非 -EAGAIN 错误：对端异常，按无 EOF 收场（collect 同款）
         }
-        // 空队：三项等待（10s 活动帽，收包刷新）。stdin 缺席（老 spawn 面）
-        // 退化两项（out + TERMINATED）——Ctrl-C 面不达但 EOF/TERMINATED
-        // 收口仍完整。
+        // 空队：三项等待（帽按 cap——活动帽收包刷新 / 绝对帽不刷新）。stdin
+        // 缺席（老 spawn 面）或本调用内已摘出退化两项（out + TERMINATED）
+        // ——Ctrl-C 面不达但 EOF/TERMINATED 收口仍完整。
         let hs = [h, hp, sin];
         let sigs = [SIGNAL_READABLE, SIGNAL_TERMINATED, SIGNAL_READABLE];
         let n = if sin != 0 { 3 } else { 2 };
+        let dl = match cap {
+            FgCap::Activity(ns) => now() + ns,
+            FgCap::Absolute(_) => abs_dl,
+        };
         let (mut idx, mut obs) = (0usize, 0u64);
         if berry_object_wait_many(
             hs.as_ptr(),
             sigs.as_ptr(),
             n,
-            now() + TIMEOUT_NS,
+            dl,
             &mut idx,
             &mut obs,
         ) != 0
         {
-            break; // 活动帽尽：与 collect 同收场（eof=false 交调用方警告）
+            break; // 帽尽：与 collect 同收场（eof=false 交调用方警告）
         }
         if idx == 2 {
-            // stdin：排空找 0x03（console 逐字节 1B 消息、队列深 8——循环
-            // 收到 -EAGAIN；超容量非 -EAGAIN 返码同面出循环）。
-            let mut sb = [0u8; 64];
-            loop {
-                let mut snb = sb.len();
-                let mut snh = 0usize;
-                if berry_channel_recv(
-                    sin,
-                    sb.as_mut_ptr(),
-                    &mut snb,
-                    core::ptr::null_mut(),
-                    &mut snh,
-                ) != 0
-                {
-                    break;
-                }
-                for i in 0..snb {
-                    if sb[i] == 0x03 {
-                        println!("^C"); // Ctrl-C 回显（杀链起点；换行随 println）
-                        for &p in kill {
-                            // 已死者 -EBADSTATE 忽略——退出码首因不覆写。
-                            let _ = berry_process_terminate(p, 130);
-                        }
-                        killed = true;
-                    } else {
-                        typeahead_push(sb[i]);
-                    }
-                }
+            // 命中 0x03 即置 killed（旧 idx==2 臂同义——Ctrl-C 收场是 EOF 缺口
+            // 面的合法无 EOF）。
+            match fg_stdin_drain(sin, kill) {
+                FgDrain::Interrupted => killed = true,
+                FgDrain::Undrainable => sin = 0,
+                FgDrain::Clear => {}
             }
             continue; // 回外层：杀后 wait_many 撞 TERMINATED（idx 1）收口
         }
         if idx == 1 {
-            // TERMINATED 先于 EOF：EOF 缺口面（头注）——排空残留后收场。
-            // 残留里恰有零长 EOF（窄竞速窗内正常退出）也照收——eof 置真。
+            // TERMINATED 先于 EOF：EOF 缺口面（collect_fg 头注）——排空残留后
+            // 收场。残留里恰有零长 EOF（窄竞速窗内正常退出）也照收——eof 置真。
             killed = true;
             loop {
                 let mut nb = msg.len();
@@ -8046,6 +10146,162 @@ fn collect_fg(h: Handle, hp: Handle, kill: &[Handle]) -> RunOut {
         // idx == 0：out 数据可读——外层 recv
     }
     RunOut { data, eof, dropped, killed }
+}
+
+/// 两期收集结果并账（F179）：数据续接受同一个 [`COLLECT_MAX`] 约束，
+/// 并不下存的部分记 dropped；eof 与 killed 各取或。
+fn fg_merge(dst: &mut RunOut, src: RunOut) {
+    let keep = src.data.len().min(COLLECT_MAX.saturating_sub(dst.data.len()));
+    dst.data.extend_from_slice(&src.data[..keep]);
+    dst.dropped += src.dropped + (src.data.len() - keep);
+    dst.eof |= src.eof;
+    dst.killed |= src.killed;
+}
+
+/// 交互态前台收集两期（F179）：收集期 = 活动帽 [`FG_STALL_NS`]（任何事件
+/// 刷新）；帽尽仍无 EOF 与 TERMINATED 则进续等期 = 绝对帽 [`FG_STALL_NS`]
+/// （自续等期进场起算、不随事件刷新——晚到输出照收，免得子写满 8×192B
+/// 队列自堵）。两期同一三项等待集与同一 Ctrl-C 臂（stdin 报本端不可排空
+/// 时各期内各自摘出，续等期进场再试排一次）。返 (并账后的 RunOut,
+/// 是否续等期帽尽而子仍活)。
+fn fg_collect(h: Handle, hp: Handle, kill: &[Handle]) -> (RunOut, bool) {
+    let sin = stdin_h();
+    let mut o = collect_fg_cap(h, hp, kill, sin, FgCap::Activity(FG_STALL_NS));
+    let mut stalled = !o.eof && !o.killed;
+    if stalled {
+        fg_merge(&mut o, collect_fg_cap(h, hp, kill, sin, FgCap::Absolute(FG_STALL_NS)));
+        stalled = !o.eof && !o.killed;
+    }
+    (o, stalled)
+}
+
+/// 前台退出等待三态（[`wait_exit_fg`]）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaitExit {
+    /// proc TERMINATED 命中（入参序 proc 在前——已置即返，不吞 stdin）。
+    Exited,
+    /// stdin 0x03 命中——kill 集已 terminate(130)，收割交调用方。
+    Interrupted,
+    /// 帽尽或等待出错（防御面同归收杀臂）。
+    TimedOut,
+}
+
+/// F179 交互态回收前置等待：wait_many `[proc:TERMINATED, stdin:READABLE]`
+/// 绝对帽（进场取一次，stdin 事件不刷新）。入参序 proc 在前，与 collect_fg
+/// 「TERMINATED 排 stdin 前」同序——子刚退时敲下的 0x03 留给提示符，不在空行
+/// 上误回显。stdin 命中走 [`fg_stdin_drain`]：0x03 即 Interrupted，其余字节
+/// 入 [`TYPEAHEAD`] 后续等。`sin==0`（stdin 缺席）退化 `wait_one` 两态
+/// （collect_fg 两项退化同款）；排空报「本端不可排空」时本调用内把 stdin
+/// 摘出等待集，只剩 proc 一项等到帽（[`collect_fg_cap`] 同款退化）。
+fn wait_exit_fg(sin: Handle, hp: Handle, kill: &[Handle], cap_ns: u64) -> WaitExit {
+    let deadline = now() + cap_ns;
+    if sin == 0 {
+        let mut obs = 0u64;
+        return if berry_object_wait_one(hp, SIGNAL_TERMINATED, deadline, &mut obs) == 0 {
+            WaitExit::Exited
+        } else {
+            WaitExit::TimedOut
+        };
+    }
+    let mut sin = sin;
+    loop {
+        let hs = [hp, sin];
+        let sigs = [SIGNAL_TERMINATED, SIGNAL_READABLE];
+        let n = if sin != 0 { 2 } else { 1 };
+        let (mut idx, mut obs) = (0usize, 0u64);
+        if berry_object_wait_many(hs.as_ptr(), sigs.as_ptr(), n, deadline, &mut idx, &mut obs) != 0
+        {
+            return WaitExit::TimedOut;
+        }
+        if idx == 0 {
+            return WaitExit::Exited;
+        }
+        match fg_stdin_drain(sin, kill) {
+            FgDrain::Interrupted => return WaitExit::Interrupted,
+            FgDrain::Undrainable => sin = 0,
+            FgDrain::Clear => {}
+        }
+    }
+}
+
+/// 前台回收的等待前置（F179）。
+#[derive(Clone, Copy)]
+enum FgWait {
+    /// boot 自验路：`ChildHandles::reap()` 30s 盲等（C-4r 确定性契约零漂移）。
+    Blind,
+    /// 交互路：[`wait_exit_fg`] 盯 stdin 等退出（`sin` = 所盯的 stdin 端）。
+    Watch { sin: Handle },
+    /// 交互路续等期已帽尽（子仍活）：不再等，直接收杀。
+    Stalled,
+}
+
+/// 前台回收三态（[`reap_fg`]）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FgReap {
+    /// 等到了退出：真码（Ctrl-C 杀链 = 130，自退 = 自身码）。
+    Code(i32),
+    /// 等不到：shell 收杀 `terminate(129)` 后 1s 有界收割成功（码按契约取 1）。
+    Killed,
+    /// 收杀后的有界收割仍失败：句柄留存（有界泄漏）。
+    Leak,
+}
+
+/// 收杀加有界收割（F179 与 F181 两处 reap 失败臂共用的单源；
+/// [`job_exit_sweep`] 同形）：`terminate(hp, code)`——已退者 -EBADSTATE 与
+/// 其它非 0 返码一并忽略（退出码首因不覆写、收杀尽力而为）——后
+/// `reap_with_timeout(1s)`（帽只罩 wait，收尾后的协作让出一拍在帽外）。
+/// 返 true = 收割成功（hp 等句柄已关）；false =
+/// 有界收割仍失败 = 句柄留存（真泄漏，调用方打 leak 警告）。
+fn kill_and_reap(child: &ChildHandles, code: i32) -> bool {
+    let _ = berry_process_terminate(child.hp, code);
+    child.reap_with_timeout(1_000_000_000).is_ok()
+}
+
+/// 前台回收（F179——run_output 与 pipe_capture 共用单源）。按 `wait` 先等
+/// 退出：Blind 走原 `reap()`；Watch 走 [`wait_exit_fg`]（Ctrl-C 即 kill 集
+/// terminate(130)）；Stalled 不等。等到者（含 Ctrl-C 杀链——kill 集已
+/// terminate(130)，不重杀）`reap_with_timeout(1s)` 收割（TERMINATED 已观察，
+/// 帽是防御面——job_sweep 同款；帽只罩 wait，收尾后的协作让出一拍在帽
+/// 外）；等不到者走 [`kill_and_reap`]（terminate
+/// (129) 加 1s 有界收割——[`job_exit_sweep`] 同形），成即 Killed、败即 Leak。
+fn reap_fg(child: &ChildHandles, kill: &[Handle], wait: FgWait) -> FgReap {
+    let (exited, intr) = match wait {
+        FgWait::Blind => match child.reap() {
+            Ok(c) => return FgReap::Code(c),
+            Err(()) => (false, false),
+        },
+        FgWait::Watch { sin } => match wait_exit_fg(sin, child.hp, kill, FG_EXIT_NS) {
+            WaitExit::Exited => (true, false),
+            WaitExit::Interrupted => (false, true),
+            WaitExit::TimedOut => (false, false),
+        },
+        FgWait::Stalled => (false, false),
+    };
+    if exited || intr {
+        return reap_bounded(child);
+    }
+    // 等不到退出：收杀前先 poll 一次——Stalled 管道里早已正常退出的早段此刻
+    // 已 TERMINATED，取真码、不落 killed 诊断（帽尽瞬间自退者同路）。
+    // [`kill_and_reap`] 的 bool 形不携带「terminate 返 -EBADSTATE = 已退」
+    // 这一位，故在本函数补判；poll 与收杀之间只剩微秒竞窗。
+    let mut obs = 0u64;
+    if berry_object_wait_one(child.hp, SIGNAL_TERMINATED, 0, &mut obs) == 0 {
+        return reap_bounded(child);
+    }
+    if kill_and_reap(child, 129) {
+        FgReap::Killed
+    } else {
+        FgReap::Leak
+    }
+}
+
+/// 等到退出后的收割（[`reap_fg`]）：TERMINATED 已观察，1s 帽是防御面
+/// （[`job_sweep_mode`] 同款）；Err = 句柄留存（有界泄漏）。
+fn reap_bounded(child: &ChildHandles) -> FgReap {
+    match child.reap_with_timeout(1_000_000_000) {
+        Ok(c) => FgReap::Code(c),
+        Err(()) => FgReap::Leak,
+    }
 }
 
 /// now = clock_read（失败按当前时刻 0 处理 → 立即超时，活证死路 loud）。

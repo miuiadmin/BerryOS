@@ -3,7 +3,9 @@
 Wire protocol for the [BerryOS](https://github.com/miuiadmin/BerryOS)
 network service RPC (experimental, aarch64-first research OS): strict
 request/reply byte layouts for DNS and TCP round-trip ops — pure no_std
-encoder/parser, host-testable.
+encoder/parser, host-testable. It also defines the endpoint-control ops
+of the private reply channel (`ATTACH`/`RELEASE`/`SYNC`, 1-byte requests
+with 2-byte control replies `[0xEE][result]`).
 
 **Status: experimental (0.1.0).** The API is unstable and tracks the
 BerryOS v1 wire format. Protocol-only: channel/wait semantics live at

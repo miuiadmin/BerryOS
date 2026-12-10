@@ -1,6 +1,11 @@
 # BerryUI SEM-A1 Semantic Tree Sidecar
 
-> 版本：**1.0**｜2026-11-12｜状态：**superseded**｜取代：[BerryUI-SEMA1SemanticTreeSidecar-v1.1.md](BerryUI-SEMA1SemanticTreeSidecar-v1.1.md)
+Type: standard
+Status: historical
+Updated: 2026-12-09
+Version: 1.0.0
+
+> 版本：**1.0**｜2026-11-12｜历史档案（现行版见 [BerryUI-SEMA1SemanticTreeSidecar-v1.1.md](BerryUI-SEMA1SemanticTreeSidecar-v1.1.md)；因 v1.1 暂为无类型头块自由文档，本稿按 Curia 规范置为 `historical`）
 >
 > 定位：SEM-A1 现行实施规格。执行序权威 = [GUI框架地基路线-v1.20.md](GUI框架地基路线-v1.20.md)；上游词表 = [BerrySession-P0SurfaceMode协议-v1.0.md](BerrySession-P0SurfaceMode协议-v1.0.md) §6；焦点权威 = [BerryUI-C1ComponentFocusNavigation-v1.0.md](BerryUI-C1ComponentFocusNavigation-v1.0.md)；文本来源 = [BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md](BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md)；研究依据 = [../research/GUI-15-官方SDK与UI架构一手源深研-2026-11.md](../research/GUI-15-官方SDK与UI架构一手源深研-2026-11.md)。
 >

@@ -109,7 +109,7 @@ fn build_col_scene() -> (UiMain, berry_ui::NodeId, berry_ui::NodeId, berry_ui::N
                 kind: ViewKind::Text,
                 key: 0,
                 props: Props::Text(TextProps {
-                    style: TextStyle { fg: FG, bg: None, scale: FontSize::S8x16 },
+                    style: TextStyle { fg: FG, bg: None, scale: FontSize::S8x16, px_size: 0 },
                     text: TextBuf::new(b"AB").unwrap(),
                 }),
             },
@@ -508,7 +508,7 @@ fn icon_unregistered_empty_paint_no_crash() {
                 kind: ViewKind::Text,
                 key: 0,
                 props: Props::Text(TextProps {
-                    style: TextStyle { fg: FG, bg: None, scale: FontSize::S8x16 },
+                    style: TextStyle { fg: FG, bg: None, scale: FontSize::S8x16, px_size: 0 },
                     text: TextBuf::new(b"hi").unwrap(),
                 }),
             },
@@ -544,7 +544,7 @@ fn image_icon_never_occlusion_sources() {
                 kind: ViewKind::Text,
                 key: 0,
                 props: Props::Text(TextProps {
-                    style: TextStyle { fg: FG, bg: None, scale: FontSize::S8x16 },
+                    style: TextStyle { fg: FG, bg: None, scale: FontSize::S8x16, px_size: 0 },
                     text: TextBuf::new(b"A").unwrap(),
                 }),
             },
@@ -596,7 +596,7 @@ fn grid_container_walk_emits_children_only() {
                 kind: ViewKind::Text,
                 key: 0,
                 props: Props::Text(TextProps {
-                    style: TextStyle { fg: FG, bg: None, scale: FontSize::S8x16 },
+                    style: TextStyle { fg: FG, bg: None, scale: FontSize::S8x16, px_size: 0 },
                     text: TextBuf::new(b"hi").unwrap(),
                 }),
             },
@@ -659,7 +659,7 @@ fn hd_proportional_glyph_positions_vs_monospace() {
                     kind: ViewKind::Text,
                     key: 0,
                     props: Props::Text(TextProps {
-                        style: TextStyle { fg: FG, bg: None, scale },
+                        style: TextStyle { fg: FG, bg: None, scale, px_size: 0 },
                         text: TextBuf::new(b"Browser Settings").unwrap(),
                     }),
                 },

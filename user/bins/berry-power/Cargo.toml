@@ -26,23 +26,21 @@ license = "Apache-2.0"
 
 [workspace]
 
-# bin 面（musl/berry-libc 链）host 不可链接（berry-libc 含 aarch64 专属
-# asm——bin 自检壳用 println/park 家族原语经 shim）——挂 required-features
-# 门（berry-thermal 同款）：host 测试相（无 --features）整跳过 bin，产线
-# 构建相（build-user PM 段）开 `--features wired` 落 musl 链；纯核全在
-# lib，host 单测盖。
+# bin 面（常驻事件循环，电源热控闭环线任务 1）：目标机真编——旧 required-
+# features 门随 no_std 改造撤（`#![no_std] #![no_main]` 自持 `_start`，零
+# berry-libc/std 依赖，`cargo check --target aarch64-unknown-none` 直接编
+# 本 bin——「防漏编目标机 bin」的闸不再靠 feature 开关绕开）。host 测试
+# 相照旧跳 bin（test = false；纯核全在 lib）。
 [[bin]]
 name = "berry-power"
 path = "src/main.rs"
 test = false
-required-features = ["wired"]
 
 [features]
-# wired = bin 壳接上 berry-libc（println/park 家族原语）+ berry-sys（CP-08
-# util 通道首环——sched_util_snapshot 0x40 快照读）；host 测试不需要
-# （04 号复核 F4「bin 无 berry-libc shim」缺注随前刀收口；berry-sys 同门
-# ——host 测试相纯核全在 lib，零 EL0 面零 syscall 依赖）。
-wired = ["dep:berry-libc", "dep:berry-sys"]
+# wired = 历史门位（build-user musl 段仍传 `--features wired`）。no_std
+# 改造后 bin 直用 berry-sys、不再经 berry-libc shim——feature 保留为空以
+# 兼容既有构建命令，无行为面。
+wired = []
 
 [dependencies]
 # 契约单源：sim 三设备快照协议（帧/ACK/流式解码——ADR #68 ③ SDK 面零新
@@ -55,12 +53,15 @@ berry-emface = { path = "../../../emface" }
 # 与权重包络（WEIGHT_MAX=±64）——kernel `sched/policy.rs` 同源消费
 # （polface re-export），hint 产面零第二实现。
 berry-polface = { path = "../../../polface" }
-# bin 壳（optional，wired 门）：console 诊断行 + park 常驻原语。
-berry-libc = { path = "../../berry-libc", optional = true }
-# util 通道首环（optional，wired 门）：sched_util_snapshot 0x40 快照读
-# wrapper——内核 per-CPU EWMA → 本服务消费（CP-08 刀③；simbattery 同款
-# berry-sys 依赖先例）。
-berry-sys = { path = "../../berry-sys", optional = true }
+# bin 壳常驻循环（no_std 改造后为**常驻依赖**）：sched_util_snapshot 0x40
+# 快照读 / policy_bind 0x83 四动作提交 / clock/sleep/yield/channel 原语
+# ——内核 ABI 手写镜像（simbattery 同款依赖先例；none 与 musl 双相可编）。
+berry-sys = { path = "../../berry-sys" }
+
+# no_std bin 在 musl target 的 dev 相也要 abort（core 预编 unwind——dev 轮廓
+# 默认 unwind 直接拒编；release 相 panic=abort 早已在）。
+[profile.dev]
+panic = "abort"
 
 [profile.release]
 opt-level = "z"

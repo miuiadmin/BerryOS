@@ -3,8 +3,8 @@
 //! 守卫 = `just abi-check`（`tools/gen_abi.py --check`，挂 build/smoke 前置）。
 //! 与内核侧 `kernel/src/abi_gen.rs` 同源生成（两端 u32/u64 类型约定见
 //! `tools/gen_abi.py` 头注——那是 ABI 决策不是漂移）。
-//! 预算四元组（生成器执法，ADR #11 帽）：nr_total=42 / nr_defined=46 /
-//! nr_registered=45 / nr_ceiling=46（口径与内核侧头注同源同值）。
+//! 预算四元组（生成器执法，ADR #11 帽）：nr_total=49 / nr_defined=53 /
+//! nr_registered=52 / nr_ceiling=53（口径与内核侧头注同源同值）。
 
 use crate::{Handle, Rights, Status, Time};
 
@@ -64,7 +64,8 @@ pub const CHAN_OPT_NO_INTENT: u32 = 1 << 0;
 /// `vmo_create` options bit0（G4-2，§5-① 裁决）：按需后备 VMO——创建即
 /// demand 对象属性 + 额外授 RIGHT_SET_POLICY（在册未消费位首消费；0x21 pager 面
 /// 门权）。映射走 vmar_map 对象级分流 map_demand（首触缺页由 EL0 pager 供给）。
-/// 其余位保留（非 0 尾 → -EINVAL，options 纪律）。
+/// 与 `VMO_OPT_CONTIGUOUS`/`VMO_OPT_PINNED` 互斥：同时置位 → -EINVAL；三位之外
+/// 的位仍 → -EINVAL（options 纪律）。
 pub const VMO_OPT_DEMAND: u32 = 1 << 0;
 /// `vmo_create` options bit1（F0-4）：物理连续 DMA 后备 VMO——创建时按 2 的幂阶
 /// 立即分配物理连续页块并清零钉死（禁止与 `VMO_OPT_DEMAND` 混用，禁止 `decommit`）。
@@ -149,8 +150,8 @@ pub(crate) mod nr {
     /// G4-2 首形（§5-③ 裁决）＝阻塞收货：无武装缺页请求时 poll-first 后睡 pager
     /// 裸键，fault 探针武装 EL0 请求槽 + 唤醒即递送——ADR #9 缺页路径零分配。供给 =
     /// pt_lock 窗 commit + 填叶 + tlbi/broadcast（vmar_map 同款）+ 唤 faulter。
-    /// 源数据 VMO 页须 pre-commit（§2.2 防线 4）。pager 崩溃语义 = faulter 永久阻塞
-    /// （§5-⑤ 裁决）。
+    /// 源数据 VMO 页须 pre-commit（§2.2 防线 4）。pager 不再供给时 faulter 睡到 30 秒看门狗
+    /// 截止期，重验页表叶后仍缺页走 fault 杀。
     pub(crate) const PAGER_SUPPLY_PAGES: usize = 0x21;
     /// X-3（exec 装载 demand 化）供给面：0x21 收货前钉死 src_off 单偏移，真 ELF
     /// 多段装载需按请求页选源页——源偏 = demand 页偏 + 常量 delta（门 C 裁 A 形
@@ -202,6 +203,14 @@ pub(crate) mod nr {
     pub(crate) const SCHED_UTIL_SNAPSHOT: usize = 0x40;
     /// cbox 刀 1（`plans/cbox/design.md`）：异常 fatal 路径（EL0 kill 链 / EL1 halt 前）RAM 记录表的用户态排液口。无 right 门（诊断几何面——`process_get_exit_code` need=0 惯例）；表读写面零结构锁（seqlock 快照），syscall 整体走 SVC_CLASS_TABLE 在册取锁（同全体 syscall）。（2026-11-16 跨根并回：main 显示线 cbox 刀 1 并入调度线）
     pub(crate) const CBOX_DRAIN: usize = 0x42;
+    /// 开机双模式（契约 2026-11-30 §6；design-arch-v2 §2.2/§2.3 甲11 防伪造对齐）：
+    /// 真值源从「解析串口文本」改为结构化开机事件环（内核静态 256 条 BootRec），
+    /// 内核里程碑内核自写，用户态服务经受角色门控的本号投递——普通应用拿不到投递权。
+    /// add-only 加号先例 0x42/0x88；号面帽 nr_ceiling 随之 46→47（[meta] 同批滚）。锁类 SVC_CLASS_TABLE
+    /// （授予臂走 handle 表三门控：Thread 句柄认 RIGHT_SET_POLICY、Process 句柄认 RIGHT_MANAGE；投递臂零锁——只读 current 进程旗标与
+    /// 原子分槽写环）。环读口与 klog 跟随读走 0x84 op=6/op=5（add-only，不占新号）。
+    pub(crate) const BOOT_EVENT: usize = 0x43;
+    pub(crate) const PROCESS_PLEDGE: usize = 0x44;
     pub(crate) const CHANNEL_CREATE: usize = 0x51;
     pub(crate) const CHANNEL_SEND: usize = 0x52;
     pub(crate) const CHANNEL_RECV: usize = 0x53;
@@ -210,10 +219,16 @@ pub(crate) mod nr {
     /// W3-Q97 add-only 加号（先例 0x21/0x23/0x24/0x83/0x84/0x88）：排空式批量 recv。槽距常量 `RECV_N_SLOT_STRIDE` = 304B（berry-chanface recvn 模块单源，kernel/user 两端消费——头 16B〔nbytes/nhandles 出参〕+ 载荷 256B〔CHAN_MSG_MAX〕+ handle 值 32B〔CHAN_HND_MAX×4〕）；批量帽 RECV_N_MAX = 16（2×CHAN_DEPTH——队列深两倍，一次批量窗必能排空任意满队）。判据面 = chanface recvn host 钉板（k 域/槽地址/唤醒判）。
     pub(crate) const CHANNEL_RECV_N: usize = 0x57;
     pub(crate) const CLOCK_READ: usize = 0x61;
-    /// SEC-01 §4.5 件 11（2026-10）：号位按在册模式冻结预留（度量链零实现——底料 SEC-3；防 ABI 冻结后再挤号）；ktest B 段「在册未实现真号」-ENOTSUP 样本挂 kernel 解冻（ktest.rs 兄弟 WIP 冻结中；沿用既有纪律勿拿未知号 0x99 冒充——二者 -ENOTSUP 成因不同）。
+    pub(crate) const TIMER_SET: usize = 0x63;
+    pub(crate) const PROCESS_STATS: usize = 0x64;
+    pub(crate) const POWER_CAP_COMMIT: usize = 0x65;
+    pub(crate) const POWER_UCLAMP_COMMIT: usize = 0x66;
+    /// SEC-01 §4.5 件 11（2026-10）：号位按在册模式冻结预留（度量链零实现——底料 SEC-3；防 ABI 冻结后再挤号）；ktest B 段「在册未实现真号」-ENOTSUP 样本已立（2026-11-24，K3 桩改口同批落 kernel/src/ktest.rs test_syscall B 段；沿用既有纪律勿拿未知号 0x99 冒充——二者 -ENOTSUP 成因不同）。
     // 在册未实现：无 berry_* wrapper 消费（§8.3 原型层 v2 挂账）——豁免 dead_code。
     #[allow(dead_code)]
     pub(crate) const BERRY_ATTEST: usize = 0x85;
+    /// Wave 0 W0-8c add-only 加号（2026-12-06）：替换用户态 `berry-libc::getrandom` 的 `CNTVCT` 播种 `xorshift64*` 弱伪随机面。
+    pub(crate) const CPRNG_DRAW: usize = 0x89;
     /// A7-4 段② 翻真（2026-10-31，门 C 裁定 A add-only）：h=0 当前进程 raise 面 / h≠0 门控 MANAGE；sig ∈ 1..=64 界检；幂等位置位、不唤醒目标（协同式用户态投递）。设计 = `docs/事件循环A7-4信号面实施设计草案-v1.0.md` §3.1。
     pub(crate) const SIGNAL_SEND: usize = 0x86;
     /// A7-4 段② 翻真（2026-10-31，与 0x86 同刀）：swap(0) 语义取走当前进程 pending 集；出参写失败不消费（先写后清）。投递中新到位置回内核 pending（下轮 take）——竞态免设计。

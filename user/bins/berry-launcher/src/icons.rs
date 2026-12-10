@@ -147,7 +147,7 @@ pub fn init(app_h: Handle) {
     match pull(app_h) {
         Some(entries) => set_registry(entries),
         None => {
-            eprintln!("launcher: app list unavailable -- empty registry");
+            elog!("launcher: app list unavailable -- empty registry");
             set_registry(Box::leak(Vec::new().into_boxed_slice()));
             let _ = FACES.set(Box::leak(status_faces().into_boxed_slice()));
         }
@@ -160,7 +160,7 @@ fn decoded_face(blob: &[u8]) -> IconFace {
     let need = match decode(blob, &mut []) {
         Err(IconError::BufferTooSmall { need, .. }) => need,
         _ => {
-            eprintln!("launcher: builtin icon probe bad");
+            elog!("launcher: builtin icon probe bad");
             return IconFace { w: 1, h: 1, px: vec![0] };
         }
     };
@@ -168,7 +168,7 @@ fn decoded_face(blob: &[u8]) -> IconFace {
     match decode(blob, &mut px) {
         Ok(desc) => IconFace { w: desc.w, h: desc.h, px },
         Err(e) => {
-            eprintln!("launcher: builtin icon decode {e:?}");
+            elog!("launcher: builtin icon decode {e:?}");
             IconFace { w: 1, h: 1, px: vec![0] }
         }
     }
@@ -233,28 +233,28 @@ fn pull(app_h: Handle) -> Option<&'static [AppEntry]> {
             for i in 0..nh {
                 crate::close_h(rhs[i]);
             }
-            eprintln!("launcher: app list reply carries handles");
+            elog!("launcher: app list reply carries handles");
             return None;
         }
         if let Some(()) = ap::parse_err_reply(&rep, n) {
-            eprintln!("launcher: app list st=bad");
+            elog!("launcher: app list st=bad");
             return None;
         }
         let frame = match dec.feed(&rep, n) {
             Some(f) => f,
             None => {
-                eprintln!("launcher: app list stream corrupt at {}", entries.len());
+                elog!("launcher: app list stream corrupt at {}", entries.len());
                 return None;
             }
         };
         match frame {
             ap::ListFrame::Entry { id, label, icon_w, icon_h, blob_len } => {
                 if entries.len() >= REG_MAX {
-                    eprintln!("launcher: app list > {REG_MAX} entries");
+                    elog!("launcher: app list > {REG_MAX} entries");
                     return None;
                 }
                 if blob_len as usize > BLOB_MAX {
-                    eprintln!("launcher: app icon blob {blob_len} > cap");
+                    elog!("launcher: app icon blob {blob_len} > cap");
                     return None;
                 }
                 let _ = (icon_w, icon_h); // 尺寸真值源 = blob 头（decode 产物）
@@ -278,7 +278,7 @@ fn pull(app_h: Handle) -> Option<&'static [AppEntry]> {
                     Some(pe) => pe.blob.extend_from_slice(data),
                     // decoder 已执法「无待收拒 CHUNK」——此臂结构性不可达。
                     None => {
-                        eprintln!("launcher: app chunk without entry");
+                        elog!("launcher: app chunk without entry");
                         return None;
                     }
                 }
@@ -320,7 +320,7 @@ fn finish_entry(entries: &mut Vec<AppEntry>, faces: &mut Vec<IconFace>, px_used:
         Ok(_) => {} // w*h ≥ 1 恒不可达（空缓冲必 BufferTooSmall）
         Err(IconError::BufferTooSmall { need, .. }) => {
             if *px_used + need as u64 > PX_CAP {
-                eprintln!("launcher: icon residency cap hit (need {need} px) -- label only");
+                elog!("launcher: icon residency cap hit (need {need} px) -- label only");
             } else {
                 let mut px = vec![0u32; need];
                 match decode(&pe.blob, &mut px) {
@@ -329,11 +329,11 @@ fn finish_entry(entries: &mut Vec<AppEntry>, faces: &mut Vec<IconFace>, px_used:
                         icon = faces.len() as u16;
                         faces.push(IconFace { w: desc.w, h: desc.h, px });
                     }
-                    Err(e) => eprintln!("launcher: icon decode {e:?}"),
+                    Err(e) => elog!("launcher: icon decode {e:?}"),
                 }
             }
         }
-        Err(e) => eprintln!("launcher: icon decode {e:?}"),
+        Err(e) => elog!("launcher: icon decode {e:?}"),
     }
     entries.push(AppEntry {
         id: pe.id,

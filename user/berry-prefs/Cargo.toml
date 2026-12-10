@@ -1,0 +1,20 @@
+[package]
+name = "berry-prefs"
+version.workspace = true
+edition = "2021"
+# 桌面三件（2026-12-03）：设置应用持久文件 SETTINGS.CFG 的纯数据面——十键状态、canonical 字节、
+# 受控解析（fail-closed）与旧两形（五键、六键带时区偏移）的读法。此前规范形与解析只住在设置
+# 应用里，启动器另写一份「在文件里找 ,"tz":」的宽容读法——两处各一份、那边改了写法这边就跟。
+# 现在写法与读法只有这一份：设置应用的 settings_io 只留读写文件，启动器 init 读一次也走它。
+# 依赖 berry-locale（语言、地区、时间制的值域）与 berry-tzdb（给旧的时区偏移找一个地区）。
+# 2026-12-05 起另依赖 berry-guiproto：显示适配与设计令牌底座第 4 步——深色模式与显示大小、字体大小、
+# 圆角三键构成全局界面样式，由窗口管理器持有；设置档与样式（`WmStyle`、有理数密度）的互转只有这一份，
+# 启动器（起机推进）与设置应用（滑杆推进、收广播）都走它。
+# 家族形态照 berry-aiproto：客机那一侧 no_std（放开 alloc），零 unsafe、零 IO。
+description = "BerryOS settings file (SETTINGS.CFG) pure data face: thirteen-key state, window style conversion, canonical bytes, fail-closed parse, legacy forms"
+license = "Apache-2.0"
+
+[dependencies]
+berry-locale = { path = "../berry-locale" }
+berry-guiproto = { path = "../berry-guiproto" }
+berry-tzdb = { path = "../berry-tzdb" }

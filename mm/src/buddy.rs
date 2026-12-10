@@ -225,20 +225,78 @@ impl<'a> BuddyAllocator<'a> {
         if self.order[p] != order as u8 {
             return Err(AllocError::OrderMismatch);
         }
-        // 置为空闲块头（order 字段已 == order，保持），入阶位图。
+        // 置为空闲块头并向上合并；仅对最终合并阶写入位图一次（消 2×hops 冗余位图+摘要写）。
         self.free[p] = true;
-        self.bm_set(order, p);
-        // 逐阶向上合并。
         self.merge_up(p, order);
         // D24 水位：释放成功 −2^order（merge_up 净零——合并只动空闲集合）。
         self.allocated.fetch_sub(1usize << order, Ordering::Relaxed);
         Ok(())
     }
 
-    /// 把阶 `order` 的空闲块头 `head` 逐阶向上与 buddy 合并（`free` 与
-    /// [`release_range`] 共用的合并环——单一实现，不长第二套）。
+    /// Lock Model #62 Wave 2D：批量分配 order-0 物理页（一次 `allocated` 原子递增）。
+    /// 返回实得页数（OOM 时提前返回，已得页保留在 `out[..n]`）。
+    pub fn alloc_zero_batch(&mut self, out: &mut [usize]) -> usize {
+        let mut n = 0usize;
+        while n < out.len() {
+            let Some(p) = self.alloc_order_uncounted(0) else {
+                break;
+            };
+            out[n] = p;
+            n += 1;
+        }
+        if n > 0 {
+            self.allocated.fetch_add(n, Ordering::Relaxed);
+        }
+        n
+    }
+
+    /// Lock Model #62 Wave 2D：批量释放 order-0 物理页（一次 `allocated` 原子递减；
+    /// 遇非法/重复页跳过不中断，返回实还页数）。
+    pub fn free_zero_batch(&mut self, pfns: &[usize]) -> usize {
+        let mut freed = 0usize;
+        for &p in pfns {
+            if p >= self.num_pages || self.free[p] || self.order[p] != 0 {
+                continue;
+            }
+            self.free[p] = true;
+            self.merge_up(p, 0);
+            freed += 1;
+        }
+        if freed > 0 {
+            self.allocated.fetch_sub(freed, Ordering::Relaxed);
+        }
+        freed
+    }
+
+    #[inline]
+    fn alloc_order_uncounted(&mut self, order: usize) -> Option<usize> {
+        let mut cur = order;
+        let p = loop {
+            if let Some(head) = self.find_free_head(cur) {
+                break head;
+            }
+            if cur == MAX_ORDER {
+                return None;
+            }
+            cur += 1;
+        };
+        self.bm_clear(cur, p);
+        self.free[p] = false;
+        while cur > order {
+            cur -= 1;
+            let buddy = p + (1usize << cur);
+            self.free[buddy] = true;
+            self.order[buddy] = cur as u8;
+            self.bm_set(cur, buddy);
+        }
+        self.order[p] = order as u8;
+        Some(p)
+    }
+
+    /// 把阶 `order` 的新空闲块头 `head`（尚未入位图）逐阶向上与 buddy 合并，
+    /// 仅在最终合并阶执行**单次** `bm_set(o, head)`，省去中间各阶的 `bm_set`/`bm_clear` 冗余写。
     ///
-    /// 前置：`head` 已是阶 `order` 空闲头（free=true、位图已置）。
+    /// 前置：`self.free[head] == true && self.order[head] == order as u8` 且 `head` 不在任何阶位图内。
     fn merge_up(&mut self, head: usize, order: usize) {
         let mut o = order;
         let mut head = head;
@@ -251,23 +309,20 @@ impl<'a> BuddyAllocator<'a> {
             {
                 // 新头 = min(head, buddy) = 清掉第 o 位；另一页退为块内尾页。
                 let new_head = head & !(1usize << o);
+                // 只有 buddy 此前在 o 阶位图中（head 尚未入位图），只需清除 buddy。
+                self.bm_clear(o, buddy);
                 let tail = if new_head == head { buddy } else { head };
-                // tail 退为尾页：离开 o 阶空闲集合。
-                self.bm_clear(o, tail);
                 self.free[tail] = false;
                 self.order[tail] = TAIL;
-                // new_head 从 o 阶升 (o+1) 阶（head/buddy 中非 tail 的一方，
-                // 合并前本是 o 阶空闲头——先出 o 阶位图再入 o+1）。
-                self.bm_clear(o, new_head);
                 self.free[new_head] = true;
                 self.order[new_head] = (o + 1) as u8;
-                self.bm_set(o + 1, new_head);
                 head = new_head;
                 o += 1;
             } else {
                 break;
             }
         }
+        self.bm_set(o, head);
     }
 
     /// Boot 期保留：把页号区间 `[a, b)` 从空闲结构中永久剔除（V-1b）。
@@ -345,11 +400,9 @@ impl<'a> BuddyAllocator<'a> {
                 p += 1;
                 continue;
             }
-            // RESERVED 单页 → order-0 空闲头，入位图，向上合并（相邻
-            // RESERVED 页随后逐页到达，合并环自然拼接出大块）。
+            // RESERVED 单页 → order-0 空闲头，向上合并（由 merge_up 在最终阶单次入位图）。
             self.free[p] = true;
             self.order[p] = 0;
-            self.bm_set(0, p);
             self.merge_up(p, 0);
             released += 1;
             // 遥测 reserved 水位：实还页同步递减（与 released 同点累计）。
@@ -1272,5 +1325,264 @@ mod tests {
         ba.free(p, 5).unwrap();
         // 回收后窗完整恢复。
         assert!(ba.alloc_order(5).is_ok(), "回收后 order-5 必须恢复");
+    }
+
+    #[test]
+    fn batch_zero_alloc_free_parity_and_coalesce() {
+        let mut ba = make(128);
+        let mut buf = [0usize; 64];
+        let got = ba.alloc_zero_batch(&mut buf);
+        assert_eq!(got, 64);
+        assert_eq!(ba.allocated_pages(), 64);
+        // 再批量取 80 页（只剩 64 页）→ 精确截断返 64
+        let mut buf2 = [0usize; 80];
+        let got2 = ba.alloc_zero_batch(&mut buf2);
+        assert_eq!(got2, 64);
+        assert_eq!(ba.allocated_pages(), 128);
+        // 乱序分两批释放全部 128 页，须完美合并回完整 order-7（128 页）块！
+        assert_eq!(ba.free_zero_batch(&buf[..got]), 64);
+        assert_eq!(ba.free_zero_batch(&buf2[..got2]), 64);
+        assert_eq!(ba.allocated_pages(), 0);
+        // 重复释放与越界页须安全跳过返 0
+        assert_eq!(ba.free_zero_batch(&[0, 999]), 0);
+        assert_eq!(ba.alloc_order(7), Ok(0), "批量归还后须完全合并为单块 order-7");
+    }
+
+    // ---- 2026-12-08 Wave 3 巡检补钉板（突变对拍 34 个里 7 个存活的非等价部分）----
+
+    /// 后备留在测试手里的构造：分配器离开作用域后，可以直接读 `free` / `order` 后备。
+    fn backing(n: usize) -> (Vec<bool>, Vec<u8>, Vec<u64>, Vec<u64>) {
+        let bw = (n + 63) / 64;
+        let sw = (bw + 63) / 64;
+        (
+            vec![false; n],
+            vec![0u8; n],
+            vec![0u64; (MAX_ORDER + 1) * bw],
+            vec![0u64; (MAX_ORDER + 1) * sw],
+        )
+    }
+
+    // 批量分配与逐页分配等价：k 页批出来之后，`free` / `order` 两片后备与逐页 alloc k 次
+    // 的逐字节相同，页号序列也相同——拆出的每一阶 buddy 的阶字段都得记对（记错了只在
+    // 之后走合并 / 保留路径时才显形，只看「批完再全还」的终态看不出来）。
+    #[test]
+    fn batch_alloc_leaves_the_same_shape_as_sequential_alloc() {
+        for n in [1usize, 3, 16, 64, 100, 1000] {
+            for k in 0..=n.min(70) {
+                let (mut f1, mut o1, mut b1, mut s1) = backing(n);
+                let (mut f2, mut o2, mut b2, mut s2) = backing(n);
+                let mut seq = Vec::new();
+                {
+                    let mut a = BuddyAllocator::new(&mut f1, &mut o1, &mut b1, &mut s1);
+                    for _ in 0..k {
+                        seq.push(a.alloc().unwrap());
+                    }
+                    assert_eq!(a.allocated_pages(), k);
+                }
+                let mut got = vec![usize::MAX; k];
+                {
+                    let mut a = BuddyAllocator::new(&mut f2, &mut o2, &mut b2, &mut s2);
+                    assert_eq!(a.alloc_zero_batch(&mut got), k);
+                    assert_eq!(a.allocated_pages(), k);
+                }
+                assert_eq!(got, seq, "n={n} k={k}：批量拿到的页号与逐页分配相同");
+                assert_eq!(f1, f2, "n={n} k={k}：free 后备不同");
+                assert_eq!(o1, o2, "n={n} k={k}：order 后备不同");
+            }
+        }
+        // 批量之后接着逐页分配，序列与顺序版接得上
+        let mut by_batch = make(64);
+        let mut out = [usize::MAX; 5];
+        assert_eq!(by_batch.alloc_zero_batch(&mut out), 5);
+        let mut rest = Vec::new();
+        while let Ok(p) = by_batch.alloc() {
+            rest.push(p);
+        }
+        assert_eq!((out.to_vec(), rest), ((0..5).collect::<Vec<_>>(), (5..64).collect::<Vec<_>>()));
+        assert_eq!(by_batch.allocated_pages(), 64);
+    }
+
+    // 批量释放对重复页免疫：同一页在批里出现多次只还一次、结构不坏。第二次若也并，
+    // 同一页会同时挂在两层位图上——之后被分配两次。
+    #[test]
+    fn batch_free_ignores_duplicates_and_foreign_pages() {
+        let n = 16;
+        let batches: &[&[usize]] = &[
+            &[0, 1, 1, 2, 3],       // 重复页紧挨着（首页并掉之后它已是尾页）
+            &[0, 2, 0, 1, 3],       // 重复时首页还是一枚独立的 order-0 空闲头
+            &[0, 2, 2, 0, 1, 3],    // 两页各重复一次，都还独立站着
+            &[0, 0, 0, 1, 2, 3],    // 三连
+        ];
+        for batch in batches {
+            let mut ba = make(n);
+            let mut pages = [usize::MAX; 4];
+            assert_eq!(ba.alloc_zero_batch(&mut pages), 4);
+            assert_eq!(ba.free_zero_batch(batch), 4, "batch={batch:?}：重复页只计一次");
+            assert_eq!(ba.allocated_pages(), 0, "batch={batch:?}：水位不因重复页多减");
+            assert_eq!(ba.debug_free_heads(), vec![(0, 4)], "batch={batch:?}：四页全还后并回整块");
+            assert_bitmap_invariants(&ba);
+            assert_eq!(ba.alloc_order(4), Ok(0), "batch={batch:?}：整块可分配");
+        }
+        // 外来页：越界、块内尾页、多阶块头、保留页——一律跳过、不计数、不动
+        let mut ba = make(n);
+        let mut first = [usize::MAX; 4];
+        assert_eq!(ba.alloc_zero_batch(&mut first), 4);
+        let blk = ba.alloc_order(2).unwrap(); // [4,8)
+        let single = ba.alloc().unwrap(); // 8
+        ba.reserve_range(10, 11);
+        assert_eq!(
+            ba.free_zero_batch(&[n, n + 7, usize::MAX, blk + 1, blk + 3, blk, 10, single, single, single]),
+            1,
+            "只还那一枚单页"
+        );
+        assert_eq!(ba.allocated_pages(), 8, "先前批出去的四页加多阶块四页；单页已还");
+        assert_eq!(ba.reserved_pages(), 1);
+        assert_eq!(ba.free(blk, 2), Ok(()), "多阶块仍按原阶可还");
+        assert_bitmap_invariants(&ba);
+    }
+
+    // 分配选最小页号（位图索引与旧线性扫同返回）：逐页是 0,1,2…，还掉中间几页之后
+    // 下一次拿到的是最小的那页；高阶同理。
+    #[test]
+    fn allocation_picks_the_lowest_free_block() {
+        let mut ba = make(64);
+        assert_eq!(ba.alloc_order(3), Ok(0)); // [0,8)
+        assert_eq!(ba.alloc_order(1), Ok(8)); // 最小够用阶的头在 8
+        let singles: Vec<usize> = (0..5).map(|_| ba.alloc().unwrap()).collect();
+        assert_eq!(singles, vec![10, 11, 12, 13, 14], "先 [10,12)，再拆 [12,16)");
+        assert_eq!(ba.debug_free_heads(), vec![(15, 0), (16, 4), (32, 5)]);
+        ba.free(0, 3).unwrap();
+        ba.free(10, 0).unwrap();
+        ba.free(11, 0).unwrap(); // 与 10 并成 [10,12) order-1
+        ba.free(13, 0).unwrap();
+        assert_eq!(
+            ba.debug_free_heads(),
+            vec![(0, 3), (10, 1), (13, 0), (15, 0), (16, 4), (32, 5)]
+        );
+        let next: Vec<usize> = (0..9).map(|_| ba.alloc().unwrap()).collect();
+        assert_eq!(next, vec![13, 15, 10, 11, 0, 1, 2, 3, 4], "零阶先挑最小页号，用尽才拆高一阶");
+        assert_eq!(ba.debug_free_heads(), vec![(5, 0), (6, 1), (16, 4), (32, 5)]);
+        assert_eq!(ba.alloc_order(3), Ok(16));
+        assert_eq!(ba.alloc_order(3), Ok(24));
+        assert_eq!(ba.alloc_order(3), Ok(32));
+        assert_eq!(ba.alloc_order(3), Ok(40));
+        assert_eq!(ba.alloc_order(4), Ok(48));
+        assert_bitmap_invariants(&ba);
+    }
+
+    // reserve 越过已分配块：整块跳过，块本身原封不动（阶与占用保持），周围的页照常保留；
+    // 之后该块仍按原阶可还，合并只到保留页为止；全部回收后并回整窗。
+    #[test]
+    fn reserve_skips_whole_allocated_blocks_and_leaves_them_intact() {
+        // 跳过已占用块的路径若步长写错会原地打转（而不是报错）：把 reserve 放进线程里跑，
+        // 3 秒不回即判红——留一条有界的失败形，不挂死整套。
+        let worker = std::thread::spawn(|| {
+            let mut ba = make(64);
+            let a = ba.alloc_order(2).unwrap(); // [0,4)
+            let b = ba.alloc().unwrap(); // 4
+            let c = ba.alloc_order(1).unwrap(); // [6,8)
+            ba.reserve_range(2, 12);
+            (ba, a, b, c)
+        });
+        let started = std::time::Instant::now();
+        let (mut ba, a, b, c) = loop {
+            if worker.is_finished() {
+                break worker.join().unwrap();
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "reserve_range 越过已分配块时原地打转"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!((a, b, c), (0, 4, 6));
+        // 实标的是 5、8、9、10、11（页 7 是 [6,8) 块的尾页，随块跳过）；
+        // 已占用的 [0,4)、4、[6,8) 一页没动
+        assert_eq!(ba.reserved_pages(), 5);
+        assert_eq!(ba.allocated_pages(), 7);
+        assert_eq!(ba.free(2, 0), Err(AllocError::OrderMismatch), "块内尾页仍拒");
+        assert_eq!(ba.free(5, 0), Err(AllocError::OrderMismatch), "保留页仍拒");
+        assert_eq!(ba.free(b, 0), Ok(()));
+        assert_eq!(ba.free(c, 1), Ok(()));
+        assert_eq!(ba.free(a, 2), Ok(()));
+        assert_eq!(ba.allocated_pages(), 0);
+        assert_eq!(
+            ba.debug_free_heads(),
+            vec![(0, 2), (4, 0), (6, 1), (12, 2), (16, 4), (32, 5)],
+            "保留页 5、10、11 挡住跨界合并"
+        );
+        assert_bitmap_invariants(&ba);
+        assert_eq!(ba.release_range(5, 6), 1);
+        assert_eq!(ba.debug_free_heads()[0], (0, 3));
+        assert_eq!(ba.release_range(8, 12), 4, "8、9、10、11 四页都曾实标");
+        assert_eq!(ba.debug_free_heads(), vec![(0, 6)]);
+        assert_eq!((ba.allocated_pages(), ba.reserved_pages()), (0, 0));
+        assert_bitmap_invariants(&ba);
+    }
+
+    // free 的错误码判序：阶越界 > 页号或块尾越窗 > 双释放 > 阶不符。
+    #[test]
+    fn free_error_code_precedence() {
+        let mut ba = make(64);
+        let p = ba.alloc().unwrap();
+        assert_eq!(ba.free(0, MAX_ORDER + 1), Err(AllocError::OrderTooLarge));
+        assert_eq!(ba.free(usize::MAX, MAX_ORDER + 5), Err(AllocError::OrderTooLarge));
+        // 页号在窗内、块尾越出窗：OutOfRange（先于阶不符）
+        assert_eq!(ba.free(63, 1), Err(AllocError::OutOfRange));
+        assert_eq!(ba.free(63, MAX_ORDER), Err(AllocError::OutOfRange));
+        assert_eq!(ba.free(60, 3), Err(AllocError::OutOfRange));
+        assert_eq!(ba.free(64, 0), Err(AllocError::OutOfRange));
+        assert_eq!(ba.free(usize::MAX, 0), Err(AllocError::OutOfRange));
+        assert_eq!(ba.free(usize::MAX, MAX_ORDER), Err(AllocError::OutOfRange));
+        // 已分配单页按更高的阶来还：页号与块都在窗内 → 阶不符
+        assert_eq!(ba.free(p, 1), Err(AllocError::OrderMismatch));
+        assert_eq!(ba.free(p, MAX_ORDER), Err(AllocError::OutOfRange), "顶格阶的块尾越窗先于阶不符");
+        assert_eq!(ba.allocated_pages(), 1, "被拒的释放不动水位");
+        // 释放之后再释放：双释放（先于阶不符）
+        assert_eq!(ba.free(p, 0), Ok(()));
+        assert_eq!(ba.free(p, 0), Err(AllocError::DoubleFree));
+        assert_eq!(ba.free(p, 1), Err(AllocError::DoubleFree));
+        assert_eq!(ba.allocated_pages(), 0);
+        // 这些拒绝一个都没动结构
+        assert_bitmap_invariants(&ba);
+        assert_eq!(ba.debug_free_heads(), vec![(0, 6)]);
+    }
+
+    // 结构不变量：块内尾页不得带「空闲头」标志——合并时被并掉的那半必须摘掉 free 标记。
+    // 这枚脏位不改任何公开判定的返回值（分配走位图、回收只认 RESERVED），只在 free[]
+    // 后备里留疤：从测试自己持有的后备里直读。
+    #[test]
+    fn tail_pages_never_carry_the_free_head_flag() {
+        let n = 64;
+        let (mut f, mut o, mut b, mut s) = backing(n);
+        {
+            let mut a = BuddyAllocator::new(&mut f, &mut o, &mut b, &mut s);
+            let mut pages = Vec::new();
+            while let Ok(p) = a.alloc() {
+                pages.push(p);
+            }
+            // 乱序逐页全还：合并在各个阶上都会发生
+            for &p in pages.iter().rev() {
+                a.free(p, 0).unwrap();
+            }
+            assert_eq!(a.debug_free_heads(), vec![(0, 6)]);
+        }
+        assert_eq!(o[0], 6, "整窗并回一块 order-6");
+        for p in 0..n {
+            if p != 0 {
+                assert_eq!(o[p], TAIL, "整块的尾页：p={p}");
+            }
+            assert!(f[p] == (p == 0), "只有头页 0 带 free：p={p}");
+        }
+        let (mut f, mut o, mut b, mut s) = backing(n);
+        {
+            let mut a = BuddyAllocator::new(&mut f, &mut o, &mut b, &mut s);
+            a.alloc_order(3).unwrap();
+        }
+        let tails: Vec<usize> = (0..n).filter(|&p| o[p] == TAIL).collect();
+        assert_eq!(tails.len(), 60, "7 + 7 + 15 + 31：四个块（一已分配三空闲）的尾页");
+        for p in tails {
+            assert!(!f[p], "尾页带 free 标记：p={p}");
+        }
     }
 }

@@ -29,6 +29,7 @@
 # QEMU 生命周期同 smoke.sh 纪律：后台拉起 + 按记录 PID kill（多会话共享本机，
 # 禁 pkill）；-no-reboot 让早期三重故障直接退出（否则 SeaBIOS 重启循环刷日志）。
 set -u
+export LC_ALL=C # 语区钉（2026-12-05，markers.sh 自检机查）：BSD grep/tr 在 UTF-8 语区遇串口非法字节会漏判标记或截断摘录——按字节判。
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 cd "$SCRIPT_DIR/.."

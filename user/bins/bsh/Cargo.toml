@@ -16,26 +16,26 @@ license = "Apache-2.0"
 [workspace]
 
 [dependencies]
-berry-libc = { path = "../../berry-libc" }
 berry-sys = { path = "../../berry-sys" }
 berry-exec = { path = "../../berry-exec" }
 berry-fsproto = { path = "../../berry-fsproto" }
-# C-4：Tab 补全纯函数面（token 切分/前缀匹配/列示——host 10 测）。
+# C-4：Tab 补全纯函数面（token 切分/前缀匹配/列示 + UTF-8 行编辑纯函数
+# 面——host 22 测）。
 berry-complete = { path = "../../berry-complete" }
 # A2-1：多路等待聚合器（wait_many n≤16 翻越——批切分 + poll-first 收割；
 # host 13 测盖算法面，bsh poll_selftest 盖 guest 绑定面 `POLL ok`）。
 # no_std + extern crate alloc 形态在 std 消费侧照常链接（alloc 由 std 提供）。
 berry-poll = { path = "../../berry-poll" }
-# 作业控制 v2 刀：bsh 后台作业纯函数面（`&` 尾缀剥离/最低空位编号/%n
-# 解析/四渲染行——host 14 测全盖；job 表与 terminate/wait/reap syscall
-# 面留 bsh）。no_std + extern crate alloc 形态在 std 消费侧照常链接
-# （alloc 由 std 提供，berry-poll 同款）。
+# 作业控制 v2 刀：bsh 后台作业纯函数面（最低空位编号/%n 解析/四渲染行
+# ——host 8 测全盖；行尾 `&` 剥离律归 berry-lex；job 表与 terminate/
+# wait/reap syscall 面留 bsh）。no_std + extern crate alloc 形态在 std
+# 消费侧照常链接（alloc 由 std 提供，berry-poll 同款）。
 berry-jobs = { path = "../../berry-jobs" }
 # bsh v2.5 引号与统一分词器刀：词法单源（单遍零回溯 Item 流＋render/
-# fields/word_texts 三视图＋strip_bg 引号感知版——host 72 测全盖引号三件
-# 与恒等金样族；bsh 解析层词边界/操作符识别全经此单源）。no_std +
-# extern crate alloc 形态在 std 消费侧照常链接（alloc 由 std 提供，
-# berry-jobs 同款）。
+# fields/word_texts 三视图＋strip_bg 引号与注释感知版＋简单命令头助手
+# ——host 106 测全盖引号三件、恒等金样族与命令头各形；bsh 解析层词边界/
+# 操作符识别全经此单源）。no_std + extern crate alloc 形态在 std 消费侧
+# 照常链接（alloc 由 std 提供，berry-jobs 同款）。
 berry-lex = { path = "../../berry-lex" }
 # A2-3：netd 会话化协议（LISTEN/ACCEPT/POLL/DRAIN/RT/CLOSE 编解码）——
 # EVS echo server 自验（`EVS ok n=2`）的 RPC 面。仅协议层纯函数，
@@ -45,6 +45,14 @@ berry-netdproto = { path = "../../berry-netdproto" }
 # inputpoll 消费端（`INPUTP ok n=3` smoke RX 注入相标记）的 RPC 面。
 # 仅协议层纯函数，零 syscall/IO 依赖（berry-netdproto 同形态）。
 berry-guiproto = { path = "../../berry-guiproto" }
+
+# 客机面依赖（musl/linux 侧才在场——devmgr / berryctl 同款按靶门控）：berry-libc 的 crt0 与
+# 内联汇编在 macOS 宿主的测试构建里编不过，不门控的话整包连 lib 的宿主测试都建不起来。
+# 只 `src/main.rs` 用；宿主上 `cargo nextest run --lib` 只建 lib 纯面（见 src/lib.rs）。
+# 大文件刀（2026-12-03）：堆放到 4 MiB——内建 cat 的装载帽跟协议帽（1 MiB），整件缓冲
+# 加扩容瞬时要 1.5 MiB 上下，1 MiB 的缺省堆装不下；堆是静态数组、按需调页，没碰到的页不占物理内存。
+[target.'cfg(target_os = "linux")'.dependencies]
+berry-libc = { path = "../../berry-libc", features = ["heap-4m"] }
 
 [profile.release]
 opt-level = "z"

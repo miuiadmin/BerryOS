@@ -34,6 +34,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def write_vars_store(path) -> None:
+    """每靴一份的固件变量存储：零状态加一条 Timeout = 0 的种子（tools/mkvars.py）。"""
+    subprocess.run([sys.executable, str(ROOT / "tools/mkvars.py"), str(path)], check=True)
+
+
+
 @dataclass
 class ArmResult:
     backend: str
@@ -688,7 +694,7 @@ def run_arm(
     work = run_dir / label
     work.mkdir(parents=True)
     vars_path = work / "vars.fd"
-    vars_path.write_bytes(b"\xff" * (64 << 20))
+    write_vars_store(vars_path)
     data = work / "data.img"
     subprocess.run(
         [sys.executable, str(ROOT / "tools/make_desktop_disk.py"), str(data)],

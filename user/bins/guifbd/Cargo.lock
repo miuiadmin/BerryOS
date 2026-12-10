@@ -7,6 +7,17 @@ name = "berry-argv"
 version = "0.2.0"
 
 [[package]]
+name = "berry-bootlog"
+version = "0.1.0"
+
+[[package]]
+name = "berry-bootprogress"
+version = "0.1.0"
+dependencies = [
+ "berry-splashlogo",
+]
+
+[[package]]
 name = "berry-exec"
 version = "0.2.0"
 dependencies = [
@@ -46,6 +57,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "berry-hofface"
+version = "0.2.0"
+
+[[package]]
 name = "berry-libc"
 version = "0.2.0"
 dependencies = [
@@ -80,6 +95,10 @@ name = "berry-netdproto"
 version = "0.2.0"
 
 [[package]]
+name = "berry-progface"
+version = "0.2.0"
+
+[[package]]
 name = "berry-signal"
 version = "0.2.0"
 
@@ -89,6 +108,10 @@ version = "0.2.0"
 dependencies = [
  "berry-loader",
 ]
+
+[[package]]
+name = "berry-splashlogo"
+version = "0.1.0"
 
 [[package]]
 name = "berry-strmem"
@@ -107,6 +130,10 @@ name = "berry-telface"
 version = "0.2.0"
 
 [[package]]
+name = "berry-tierface"
+version = "0.2.0"
+
+[[package]]
 name = "berry-tls"
 version = "0.2.0"
 
@@ -119,6 +146,7 @@ name = "berry-virtio"
 version = "0.2.0"
 dependencies = [
  "berry-gpuproto",
+ "berry-tierface",
 ]
 
 [[package]]
@@ -132,11 +160,15 @@ dependencies = [
 name = "guifbd"
 version = "0.2.0"
 dependencies = [
+ "berry-bootlog",
+ "berry-bootprogress",
  "berry-exec",
  "berry-fbcon",
  "berry-gpuproto",
  "berry-guiproto",
+ "berry-hofface",
  "berry-libc",
+ "berry-progface",
  "berry-sys",
  "berry-virtio",
 ]

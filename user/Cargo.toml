@@ -163,6 +163,64 @@
 # 页对齐张量段的结构执法面，零拷贝零分配；.agents/plans/ai-runtime/
 # design.md 契约一.1；消费 = airtd 模型池（后续刀）；host 测试经
 # justfile test-host 显式行跑）。
+# backup-sync §四：berry-crdt（无冲突复制数据类型纯函数 crate——LWW-Element-Set
+# 与 OR-Set 两型的增删查与合并，合并满足三律、同一批操作以任意次序到达后各副本
+# 状态逐字相等；家族形态照 berry-aiproto，状态天然动态故放开 alloc；
+# .agents/plans/backup-sync/design.md 契约四；消费 = backupd 多端同步引擎
+# （后续刀）；host 测试经 justfile test-host 显式行跑）。
+# backup-sync §一 条款 1 + 条款 2 首刀：berry-snapcore（备份快照协调纯核——
+# 打快照前的静默握手状态机：后台已冻结应用保持静止为前置事实，有唯一前台
+# 应用时下发检查点通知并限时 50ms 等刷空确认，确认到达或到时之后才发
+# CREATE_RO_SNAPSHOT 意图，无前台直接打点、多前台拒、到时未确认只暴露超时；
+# 升级锚点保留策略核：跨主版本 OTA 前必钉本地快照锚点，72 小时窗内恒保留并
+# 作回指目标，满窗列后台释放候选，释放只及不再引用的差量块；家族形态照
+# berry-aiproto（零 unsafe 零依赖零 IO 零分配），时间与事件由调用方给，库
+# 不读钟、不碰 BerryFS / am 的冻结机制 / OTA 面；.agents/plans/backup-sync/
+# design.md 契约一；消费 = backupd（后续刀）；host 测试经 justfile test-host
+# 显式行跑）。
+# backup-sync §二：berry-pack（内容定义分块去重加密纯核——分块级的内容定义
+# 分块器：Gear 滚动哈希加归一化切点，均值 64KiB 为契约钉值，最小 16KiB、最大
+# 256KiB（本刀定：均值的四分之一与四倍），流式喂入、分块器自己不存数据、抗
+# 插入移位；代数差量剪枝核：抽象树自水位下钻，子树最大代数不大于水位的整枝
+# 剪掉，以访问节点计数钉板；零知识信封布局与文件名长度填充（草案 v1、非冻结
+# 面：认证加密经注入的 Aead trait 的 seal、open 两口）；沙箱排除与重封装分诊核；
+# 家族形态照 berry-aiproto，不碰内核、ABI、外部依赖、BerryFS、keystored 与哈希
+# 加密原语本体；.agents/plans/backup-sync/design.md 契约二；消费 = backupd 备份
+# 流（后续刀）；host 测试经 justfile test-host 显式行跑）。
+# pkgmgr §一：berry-cas（流式 Merkle 验签与引用登记簿纯核——按块号序喂入、每块当场判，只留 O(log n)
+# 个节点哈希不留块体，块齐后折叠出根比对已签名的根，树形 v1 照 RFC 6962 的树哈希定义；引用登记簿以块
+# 哈希为键记引用、归零列可回收、负计数拒，块池、版本视图与安装位的路径单源拼装；叶哈希取 berry-crypto
+# 的 digest256（仓内 path 依赖）；.agents/plans/pkgmgr/design.md 契约一条款 1 与条款 2；
+# no_std 零堆分配，host 测试经 justfile test-host 显式行跑）。
+# verif §三 条款 2 首刀：berry-shrink（确定性缩减的纯函数核——对日程条目类型泛型，拿一份日程与调用方
+# 注入的复现判定，交出仍触发的最小子日程；判定调用次数有帽；.agents/plans/verif/design.md 契约三条款 2；
+# no_std 放开 alloc，host 测试经 justfile test-host 显式行跑）。
+# devtools §一：berry-rspproto（GDB 远程串行协议的编解码纯函数 crate——`$body#cs`
+# 帧、`}` 转义、`+`/`-` 应答、粘包切分与半包续读的零分配收包状态机；请求包解析与拒包
+# 应答、停止应答编解码、AArch64 寄存器号位；客机 debugserver 与内核 kgdb-stub 共用这一份
+# 协议单源；.agents/plans/devtools/design.md 契约一条款 1 与条款 2；
+# no_std 零堆分配，host 测试经 justfile test-host 显式行跑）。
+# i18n-a11y §二 条款 2 双向算法核首刀：berry-bidi（UAX #9 的段落级纯函数实现——嵌入级解析、
+# 视觉重排与排字用的视觉运行、逻辑方向；字符属性经 PropSource 闭包注入，零依赖零分配；
+# .agents/plans/i18n-a11y/design.md 契约二条款 2；验收 = 官方 BidiTest.txt 与
+# BidiCharacterTest.txt 全过；host 测试经 justfile test-host 显式行跑）。
+# i18n-a11y §二 条款 3 数据面首刀：berry-ucd（Unicode 字符数据库 18.0.0 的属性表与建在表上的派生算法——
+# 规范化、字素簇、词、简单大小写；表由 tools/genucd.py 从入库原包 UCD-18.0.0.zip 烘出、随源入册；
+# .agents/plans/i18n-a11y/design.md 契约二条款 3；架构决策 #108；no_std 零堆分配，官方一致性测试与
+# 逐码点对拍都从原包里读；host 测试经 justfile test-host 显式行跑）。
+# i18n-a11y §一 条款 2 共享时区表：berry-tzdb（读面 v1——按 UTC 时刻在烘好的跳变表上二分出
+# 偏移与是否夏令时、末次跳变之后按规则串推，零拷贝零依赖零分配；构建器在特性 bake 后面：入库
+# 快照 tzdata-2026f.tar 的 TZif → 读面布局，读写单源互为镜像；生成物 tables/tzdb.bin 随源入册、
+# 带漂移守卫；.agents/plans/i18n-a11y/design.md 契约一；host 测试经 justfile test-host 显式行跑）。
+# 桌面三件（2026-12-03）：berry-locale（语言与地区的纯数据面——地区目录〔ISO 3166-1 两字代码、
+# 简体中文与英文下的名称、名下的时区、默认时区、首选小时制〕、界面文案、时刻写法；表由
+# tools/genlocale.py 从入库的数据源烘出：时区数据快照、names.tsv、messages.tsv 与生成器里手写的
+# 多时区国家默认时区，带 --check 漂移守卫与 --selftest；零 unsafe 零依赖零分配；host 测试经
+# justfile test-host 显式行跑）。
+# 桌面三件（2026-12-03）：berry-prefs（设置文件 SETTINGS.CFG 的纯数据面——十键状态、canonical
+# 字节、fail-closed 解析、旧五键与六键两形的读法；此前规范形与解析只住设置应用、启动器另写一份
+# 宽容读法，现在写法与读法只有这一份；no_std 放开 alloc，零 unsafe 零 IO；host 测试经 justfile
+# test-host 显式行跑）。
 members = ["berry-sys", "berry-loader", "berry-libc", "berry-exec", "berry-winplan", "berry-argv", "berry-strmem", "berry-fsproto", "berry-fstree", "berry-fsclient", "berry-blkproto", "berry-gpuproto", "berry-vdsoface", "berry-partition",
     "berry-termio",
     "berry-tensor",
@@ -170,12 +228,34 @@ members = ["berry-sys", "berry-loader", "berry-libc", "berry-exec", "berry-winpl
     "berry-hnsw",
     "berry-jsonmask",
     "berry-amgrad",
+    "berry-storeproto", # pkgmgr §三 条款 1 首刀：商店协议 wire
+    "berry-pkgtx", # pkgmgr §四 首刀：卸载意图日志与五方顺序状态机纯核
     "berry-wakeflood",
+    # recovery §一 条款 1 首刀：berry-recmenu（多语言图形救援菜单的纯函数导航核——
+    # 三项菜单/音量键上下/电源键确认/恢复出厂二次确认；不出图、不读钟、零依赖）
+    "berry-recmenu",
     "berry-npuproto",
+    "berry-cas", # pkgmgr §一：流式 Merkle 验签与引用登记簿纯核
+    "berry-pkgstage", # pkgmgr §二 条款 2 首刀：预装切代状态机纯核
+    "berry-delta", # pkgmgr §二 条款 1 首刀：块级差量计划纯核
+    "berry-shrink", # verif §三 条款 2 首刀：确定性缩减纯核
+    "berry-unwind", # devtools §二.1 首刀：零分配 DWARF CFI 栈展开纯核
+    "berry-crdt", # backup-sync §四 首刀：集合型 CRDT（LWW-Element-Set 与 OR-Set）纯核
+    "berry-rspproto", # devtools §一：GDB 远程串行协议的帧层、包体与停止应答纯核
+    "berry-i18n", # i18n-a11y §二 条款 1：页对齐多语言包 .blp 的读面、构建器（build 特性）与占位符一致性检查核
+    "berry-bidi", # i18n-a11y §二 条款 2 首刀：UAX #9 双向算法纯核
+    "berry-ucd", # i18n-a11y §二 条款 3 首刀：Unicode 字符数据库 18.0.0 的属性表与派生算法
+    "berry-tzdb", # i18n-a11y §一 条款 2：时区规则表读面、构建器与 IANA 向量门
+    "berry-clockadj", # i18n-a11y §一 条款 1：timed 校准的纯函数核——对阶对微调的门限判与斜率积分核
+    "berry-a11y", # i18n-a11y §三 条款 1：读屏的纯函数核——阅读序、滑移移焦点、双击触发动作、播报，加长按双音量键 3 秒的识别器
+    "berry-locale", # 桌面三件：语言与地区——地区目录（时区、默认时区、首选小时制）、界面文案、时刻写法
+    "berry-prefs", # 桌面三件：设置文件 SETTINGS.CFG 的纯数据面——十键状态、canonical、受控解析、旧两形
+    "berry-snapcore", # backup-sync §一 条款 1 + 条款 2 首刀：备份快照协调纯核（静默握手状态机 + 升级锚点保留策略）
+    "berry-pack", # backup-sync §二 首刀：内容定义分块去重加密纯核（FastCDC 一族的内容定义分块器）
     "berry-anrwatch",
     "berry-vqvec",
-    "berry-fatfs", "berry-netproto", "berry-netdproto", "berry-tcp", "berry-manifest", "berry-layout", "berry-psproto", "berry-complete", "berry-tls", "berry-mmap", "berry-signal", "berry-fbcon", "berry-gfx", "berry-poll",
-    "berry-jobs", "berry-lex", "berry-guiproto", "berry-ui", "berry-appshell", "berry-softime", "berry-appproto", "berry-cbox", "berry-pwproto", "berry-lifecycle", "berry-crypto", "berry-spawngeo", "berry-driver", "berry-hal", "berry-rtc", "berry-watchdog", "berry-aiproto", "bins/abuser", "bins/berry-verify", "bins/echo", "bins/hello", "bins/talker", "bins/svcmgr", "bins/thrchild", "bins/dpgp", "bins/policydemo"]
+    "berry-fatfs", "berry-netproto", "berry-netdproto", "berry-tcp", "berry-manifest", "berry-layout", "berry-psproto", "berry-complete", "berry-tls", "berry-mmap", "berry-signal", "berry-fbcon", "berry-bootprogress", "berry-splashlogo", "berry-bootlog", "berry-gfx", "berry-text", "berry-poll",
+    "berry-jobs", "berry-lex", "berry-guiproto", "berry-ui", "berry-appshell", "berry-softime", "berry-appproto", "berry-keystore", "berry-svcctl", "berry-cbox", "berry-pwproto", "berry-lifecycle", "berry-crypto", "berry-spawngeo", "berry-driver", "berry-hal", "berry-rtc", "berry-watchdog", "berry-aiproto", "bins/abuser", "bins/berry-verify", "bins/echo", "bins/hello", "bins/talker", "bins/svcmgr", "bins/thrchild", "bins/dpgp", "bins/policydemo"]
 exclude = ["bins/stdhello", "bins/appdemo", "bins/appquiet", "bins/apptomb", "bins/devmgr"]
 
 # cbox 刀 2：berry-cbox（黑匣子账本纯函数 crate，「解析器即产品」——排液

@@ -53,18 +53,50 @@
 //! ——详「V10 boot 期验签携面」段注）；两件全缺 = 零行零扰动（默认无签
 //! 镜像），验败/半装 = loud 降级（QEMU 占位语义，真机拒跳随闸 E）。
 //!
+//! 开机双模式刀（契约 `ev/CONTRACT.md` §2 到 §4、§8；任务书 B1 到 B12）：
+//! - B1 `Timeout` 归零（固件启动管理器的等待时长，自愈持久存储与真机）；
+//! - B2 到 B4 读启动配置（fw_cfg `opt/berry/display`/`bootmode`，缺席读各卷根
+//!   `BOOT.JSN`）、定几何、GOP 普查（BltOnly 可见面 / 线性帧缓冲）；
+//! - B5 到 B7 自取目标几何的第 0 帧缓冲（`AllocateMaxAddress(DRAM_TOP)`，内核
+//!   映射窗内）、画第 0 帧（`berry-bootprogress::Renderer`，胶囊为空——装载器
+//!   不以字节计数推条）、固件可见面清黑（EBS 前、最后一行信息之后）；
+//! - B8 装载器日志页（每行 LF 追加、帽 2048）；
+//! - B9 交接帧 v4（384 B 头：§3.4 规划九字段原位落 + 本刀七字段；版本门 =
+//!   内核 ELF 的 `PT_NOTE` 名 `BERRY` 类型 4，读到且 ≥ 4 才写 v4，否则写 v3
+//!   走今天的路，串口行与今天逐字节相同）；
+//! - B10 EBS 后、缓存关后：先 virtio-gpu 复起扫描输出（把固件复位留下的占位图
+//!   压到几毫秒；`scanout.rs`，失败全是跳过），再 ramfb 编程到第 0 帧缓冲
+//!   （fw_cfg DMA）；离开时不复位设备，显示服务续用（`berry-virtio` 的
+//!   `ST_LIVE` 与 `LIVE_CTRL_PUBLISHED`）；
+//! - B11 清刷集加第 0 帧缓冲与日志页；B12 verbose 形自证行 `frame0:`。
+//! 新状态全在栈与 `AllocatePages` 的内存里（本仓 EFI 镜像 `.data` 全局异常的
+//! 纪律——甲 16）；读不到、认不出、做不了的输入一律降级成今天的行为。
+//!
 //! 纪律：引导链零 panic（panic handler = 死循环）；一切协议调用失败打
 //! **状态码诊断行**（机器可读缺席报告——AI 测试友好：`locate fail r=0x…e`
 //! = EFI_NOT_FOUND 即「此固件配置无 GOP 实例」），不炸链；横幅首行本身
 //! 即「镜像被执行」的阳证。
 #![cfg_attr(not(test), no_std)]
 
+mod bootcfg;
+mod efi_ext;
+mod frame0;
+mod fwcfg_mmio;
+mod memmap_buffer;
+mod scanout;
+
+use bootcfg::{
+    boot_jsn_key, parse_bootmode, parse_display, ticks_to_ms, LoaderClock, LoaderLog, LoaderMarks, BOOT_FACE_SPLASH,
+    BOOT_FACE_VERBOSE, BOOT_FACE_HEADLESS, LOADER_MS_N, MS_DISPLAY, MS_FRAME0, MS_INITRD, MS_KERNEL, MS_LOAD,
+};
+use frame0::{slice_mut, Frame0, GopSurvey};
+
 use berry_efi::{
-    fmt_u32_dec, fmt_u64_hex, utf16_encode, utf16_to_ascii, EfiFileInfo,
+    file_info_file_size, fmt_u32_dec, fmt_u64_hex, utf16_encode, utf16_to_ascii,
     EfiFileProtocol, EfiGraphicsOutputModeInfo, EfiGraphicsOutputProtocol,
     EfiLoadedImageProtocol, EfiMemoryDescriptor, EfiSimpleFileSystemProtocol,
-    EfiStatus, EfiSystemTable, EFI_ALLOCATE_ADDRESS, EFI_ALLOCATE_ANY_PAGES,
-    EFI_BOOT_SERVICES_SIGNATURE, EFI_BUFFER_TOO_SMALL, EFI_FILE_INFO_GUID,
+    EfiStatus, EfiSystemTable, EFI_ALLOCATE_ADDRESS,
+    EFI_BOOT_SERVICES_SIGNATURE, EFI_FILE_INFO_GUID,
     EFI_FILE_MODE_CREATE, EFI_FILE_MODE_READ, EFI_FILE_MODE_WRITE,
     EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID,
     EFI_LOADED_IMAGE_PROTOCOL_GUID, EFI_LOADER_DATA, EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
@@ -83,10 +115,74 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 /// 对拍——host 测试 hello_fixture_consensus 钉同步）。
 const EXPECTED_HELLO: &[u8] = b"BERRYBOOT HELLO FIXTURE v0a\n";
 
-/// V-0b 刀 2：DRAM 装载窗 `[DRAM_BASE, DRAM_TOP)`——QEMU virt `-m 128M`
-/// （run-efi recipe 同源；改 -m 容量须同步此处）。
+/// V-0b 刀 2 + 2026-12-03 动态内存：内核高半直映窗 `[DRAM_BASE, DRAM_WINDOW_MAX)`
+/// = 1GiB（与 HAL `RAM_TOP` 同值）；`DRAM_TOP` 仅作读不到内存图时的 128MiB 兜底，
+/// 正常启动由 `final_boot` 按 UEFI `GetMemoryMap` 实探写进 `handoff.dram_top`。
 const DRAM_BASE: u64 = 0x4000_0000;
 const DRAM_TOP: u64 = 0x4800_0000;
+const DRAM_WINDOW_MAX: u64 = 0x8000_0000;
+
+/// 从 `GetMemoryMap` 原始缓冲按固件步长读第 `i` 条描述符的三个消费字段。
+///
+/// # Safety
+/// 调用方须保证第 `i` 条描述符的 `kind`、`physical_start`、`number_of_pages`
+/// 都在同一可读缓冲内且已初始化；步长不要求按 8 字节对齐。
+#[inline]
+unsafe fn memdesc_tuple_at(base: *const u8, stride: usize, i: usize) -> (u32, u64, u64) {
+    let p = base.add(i * stride).cast::<EfiMemoryDescriptor>();
+    // SAFETY: 只读协议已定义的三个字段；不构造固件内存引用，也不读填充。
+    unsafe {
+        (
+            (&raw const (*p).kind).read_unaligned(),
+            (&raw const (*p).physical_start).read_unaligned(),
+            (&raw const (*p).number_of_pages).read_unaligned(),
+        )
+    }
+}
+
+/// 把同一份已校验的快照写入交接结构，并据它折叠物理 RAM 顶。
+///
+/// # Safety
+/// `h` 须是可写的交接帧，`map` 必须来自对此 `buf` 的最后一次成功取图。
+unsafe fn publish_memmap(
+    h: *mut BerryHandoff,
+    buf: &memmap_buffer::Buffer,
+    map: &memmap_buffer::Snapshot,
+) {
+    (*h).memmap_pa = buf.pa();
+    (*h).memmap_size = map.size;
+    (*h).memmap_desc_size = map.stride;
+    (*h).memmap_desc_version = map.version;
+    let dsize = map.stride as usize;
+    let n = map.size as usize / dsize;
+    let base = buf.pa() as *const u8;
+    (*h).dram_top = bootcfg::probe_dram_top_from_map(
+        (0..n).map(|i| unsafe { memdesc_tuple_at(base, dsize, i) }),
+        DRAM_BASE,
+        DRAM_WINDOW_MAX,
+        DRAM_TOP,
+    );
+}
+
+fn print_memmap_error(line: &mut Line<128>, phase: &str, err: memmap_buffer::Error) {
+    use memmap_buffer::Error;
+    line.push_str("mmap: ");
+    line.push_str(phase);
+    let (stage, status) = match err {
+        Error::Allocate(s) => ("alloc", s),
+        Error::Free(s) => ("free", s),
+        Error::Get(s) => ("get", s),
+        Error::TooSmall(_) => ("get", berry_efi::EFI_BUFFER_TOO_SMALL),
+        Error::InvalidLayout => {
+            line.push_str("invalid buffer or descriptor geometry");
+            return;
+        }
+    };
+    line.push_str(stage);
+    line.push_str(" r=0x");
+    let mut t = [0u8; 16];
+    line.push(fmt_u64_hex(status as u64, &mut t));
+}
 
 /// 引导链诊断行用的错误短名（`berry_loader::LoadError` → ASCII，机器可读
 /// 缺席报告；无 Display——库本体 no_std，短名面由消费端给）。
@@ -110,10 +206,21 @@ fn boot_err_name(e: berry_loader::LoadError) -> &'static str {
 
 /// 魔数：LE u32 读出 = ASCII "BRYH"。
 pub const HANDOFF_MAGIC: u32 = 0x4252_5948;
-/// 协议版本：v2 = 2（V10 尾追加度量/签名槽留位——ADR #82 附录一，全零 =
-/// 未度量/未占用，v1 行为零变）；v1 = 1（A1-3b init 分段递送）；v0 = 0
-/// 冻结于 V-0b 刀 3（扩字段 = bump version，内核认 ≤ 当前版）。
-pub const HANDOFF_VERSION: u32 = 3;
+/// 协议版本：v4 = 4（开机双模式：§3.4 规划九字段原位落 @232..312 + 本刀七
+/// 字段 @312..384，契约 §4）；v3 = 3（G0 刀 3 槽位三面，头 232 B）；v2 = 2
+/// （V10 尾追加度量/签名槽留位——ADR #82 附录一，全零 = 未度量/未占用）；v1 = 1
+/// （A1-3b init 分段递送）；v0 = 0 冻结于 V-0b 刀 3（扩字段 = bump version，
+/// 内核认 ≤ 当前版）。**写出版本经版本门**：内核 ELF 带 `PT_NOTE`（名 `BERRY`
+/// 类型 4）且描述 ≥ 4 才写 4，否则写 3（[`handoff_version_for`]）——同盘
+/// 任一槽内核认的版本不得低于写出版本（`.agents/plans/bootloader/design.md`
+/// §3.4 第 3 条）。
+pub const HANDOFF_VERSION: u32 = 4;
+/// v3 头长（写 v3 时的分段数组基址）。
+pub const SEGS_BASE_OFF_V3: usize = 232;
+/// v4 头长 = 分段数组基址（`384 + 32 × 16 = 896 < 4096`，单页自含）。
+pub const SEGS_BASE_OFF_V4: usize = 384;
+/// 当前版头长（与 `hofface::HANDOFF_SIZE` 同值）。
+pub const HANDOFF_SIZE: usize = 384;
 
 /// 分段描述符数上限（与内核侧同值——handoff 单页自含的执法点）。
 pub const INIT_SEGS_MAX: usize = 32;
@@ -199,7 +306,87 @@ const _: () = {
     assert!(offset_of!(BerryHandoff, meas_root) == 128);
     assert!(offset_of!(BerryHandoff, sig_slot_off) == 160);
     assert!(offset_of!(BerryHandoff, sig_slot_len) == 168);
+    // v3 尾三面 + 保留位（design.md §3.4 第 4 条的 DEFERRED 项在此清偿）。
+    assert!(offset_of!(BerryHandoff, slot_active) == 176);
+    assert!(offset_of!(BerryHandoff, _r2) == 180);
+    assert!(offset_of!(BerryHandoff, ramoops_pa) == 184);
+    assert!(offset_of!(BerryHandoff, ramoops_len) == 192);
+    assert!(offset_of!(BerryHandoff, rng_seed) == 200);
+    assert!(SEGS_BASE_OFF_V3 == size_of::<BerryHandoff>());
 };
+
+// ==================== BerryHandoff v4（开机双模式；契约 §4） ====================
+//
+// 头 384 B = v3 的 232 B 原样 + `.agents/plans/bootloader/design.md` §3.4 已规划
+// 的九字段原位落 @232..312（BerryBoot 现阶段填得出的只有 `early_uart_*`，其余
+// 置零）+ 本刀七字段 @312..384。只增不减；v3 读者按 `version` 分派看不到后半。
+
+/// v4 头（`v3` 是前 232 B 的原样前缀——同一张表的两种视图，偏移由断言钉）。
+#[repr(C)]
+pub struct BerryHandoffV4 {
+    pub v3: BerryHandoff,              // @0..232
+    pub boot_state: u32,               // @232 验证态（0 未汇成/1 verified/2 self-signed/3 unverified/4 failed）
+    pub boot_reason: u32,              // @236 启动原因（0 冷上电…0xFFFFFFFF 未知）
+    pub early_uart_paddr: u64,         // @240 早期串口寄存器基（0=无）
+    pub early_uart_baud: u32,          // @248 波特率
+    pub early_uart_type: u32,          // @252 0 禁用/1 16550/2 PL011
+    pub fdt_paddr: u64,                // @256 设备树 Blob PA（0=无）
+    pub initrd_meas_root: [u8; 32],    // @264 initrd 度量根（全零=未度量）
+    pub initrd_sig_off: u64,           // @296 initrd 签名缓冲 PA（与 len 同判，双零=未占用）
+    pub initrd_sig_len: u64,           // @304 initrd 签名缓冲字节长
+    pub boot_face: u32,                // @312 0 splash/1 verbose/2 headless/3+ 内核按 0
+    pub fb_flags: u32,                 // @316 bit0 logo_drawn/bit1 fb_owned/bit2 fb_is_blt_only
+    pub fb_hz: u32,                    // @320 刷新率
+    pub loader_log_len: u32,           // @324 装载器日志字节数（帽 2048）
+    pub loader_log_pa: u64,            // @328 装载器日志页 PA（整页、EfiLoaderData）
+    pub logo_rect: [u32; 4],           // @336 wordmark 包围盒 x、y、w、h（像素）
+    pub loader_ms: [u32; LOADER_MS_N], // @352 五段终点相对 efi_main 入口毫秒数（[5] 保留零）
+    pub _r4: u64,                      // @376 保留零
+}
+
+/// 布局执法表（与 kernel/src/handoff.rs、hofface/src/lib.rs 逐行相同——三面同表）。
+const _: () = {
+    assert!(size_of::<BerryHandoffV4>() == HANDOFF_SIZE);
+    assert!(offset_of!(BerryHandoffV4, v3) == 0);
+    assert!(offset_of!(BerryHandoffV4, boot_state) == 232);
+    assert!(offset_of!(BerryHandoffV4, boot_reason) == 236);
+    assert!(offset_of!(BerryHandoffV4, early_uart_paddr) == 240);
+    assert!(offset_of!(BerryHandoffV4, early_uart_baud) == 248);
+    assert!(offset_of!(BerryHandoffV4, early_uart_type) == 252);
+    assert!(offset_of!(BerryHandoffV4, fdt_paddr) == 256);
+    assert!(offset_of!(BerryHandoffV4, initrd_meas_root) == 264);
+    assert!(offset_of!(BerryHandoffV4, initrd_sig_off) == 296);
+    assert!(offset_of!(BerryHandoffV4, initrd_sig_len) == 304);
+    assert!(offset_of!(BerryHandoffV4, boot_face) == 312);
+    assert!(offset_of!(BerryHandoffV4, fb_flags) == 316);
+    assert!(offset_of!(BerryHandoffV4, fb_hz) == 320);
+    assert!(offset_of!(BerryHandoffV4, loader_log_len) == 324);
+    assert!(offset_of!(BerryHandoffV4, loader_log_pa) == 328);
+    assert!(offset_of!(BerryHandoffV4, logo_rect) == 336);
+    assert!(offset_of!(BerryHandoffV4, loader_ms) == 352);
+    assert!(offset_of!(BerryHandoffV4, _r4) == 376);
+    assert!(SEGS_BASE_OFF_V4 == HANDOFF_SIZE);
+    assert!(SEGS_BASE_OFF_V3 < SEGS_BASE_OFF_V4);
+    assert!(SEGS_BASE_OFF_V4 + INIT_SEGS_MAX * size_of::<InitSeg>() <= 4096);
+};
+
+/// 版本门（B9）：内核注记读到的值 → 写出版本。≥ 4 写 4；读不到或更小写 3。
+pub const fn handoff_version_for(kernel_note: Option<u32>) -> u32 {
+    match kernel_note {
+        Some(v) if v >= 4 => HANDOFF_VERSION,
+        _ => 3,
+    }
+}
+
+/// 版本门注记的名字与类型（契约 §4：`PT_NOTE` 名 `BERRY`、类型 4、描述一个 u32）。
+pub const HANDOFF_NOTE_NAME: &[u8] = b"BERRY";
+pub const HANDOFF_NOTE_TYPE: u32 = 4;
+/// 早期串口（QEMU virt PL011 @0x0900_0000——与 `uart_line` 同址）。
+const EARLY_UART_PADDR: u64 = 0x0900_0000;
+const EARLY_UART_BAUD: u32 = 115_200;
+const EARLY_UART_TYPE_PL011: u32 = 2;
+/// `boot_reason` 的「未知」值（bootloader design §3.4 规划表）。
+const BOOT_REASON_UNKNOWN: u32 = 0xFFFF_FFFF;
 
 /// 刀 1 骨架行：ASCII + CRLF（EFI ConOut 惯例——部分终端只认 CRLF）。
 const BANNER: &str = "BerryBoot EFI skeleton (V-0a)\r\n";
@@ -346,7 +533,7 @@ fn write_ctl_file(
 
 fn read_exact_fat_file(
     bs: &berry_efi::EfiBootServices,
-    con_out: &berry_efi::EfiSimpleTextOutputProtocol,
+    out: &mut Out,
     root: *mut EfiFileProtocol,
     root_ref: &EfiFileProtocol,
     name: &[u8],
@@ -375,7 +562,7 @@ fn read_exact_fat_file(
     if r_gi != EFI_SUCCESS || info_len < 80 {
         // 判读边界外收句柄（kfile 面纪律——错误路径也不漏 close）。
         unsafe { (file_ref.close)(file) };
-        print_line(con_out, |l| {
+        out.line(|l| {
             l.push_str("sig: info ");
             l.push(name);
             l.push_str(" r=0x");
@@ -384,10 +571,10 @@ fn read_exact_fat_file(
         });
         return None;
     }
-    let fsize = unsafe { (*(info_buf.as_ptr() as *const EfiFileInfo)).file_size } as usize;
+    let fsize = file_info_file_size(&info_buf).unwrap_or(0) as usize;
     if fsize != want {
         unsafe { (file_ref.close)(file) };
-        print_line(con_out, |l| {
+        out.line(|l| {
             l.push_str("sig: size ");
             l.push(name);
             l.push_str(" got=");
@@ -401,7 +588,7 @@ fn read_exact_fat_file(
     let r_ap = unsafe { (bs.allocate_pool)(EFI_LOADER_DATA, fsize, &mut buf) };
     if r_ap != EFI_SUCCESS || buf.is_null() {
         unsafe { (file_ref.close)(file) };
-        print_line(con_out, |l| {
+        out.line(|l| {
             l.push_str("sig: alloc ");
             l.push(name);
             l.push_str(" r=0x");
@@ -428,7 +615,7 @@ fn read_exact_fat_file(
     }
     unsafe { (file_ref.close)(file) };
     if r_rd != EFI_SUCCESS || got != fsize {
-        print_line(con_out, |l| {
+        out.line(|l| {
             l.push_str("sig: read ");
             l.push(name);
             l.push_str(" got=");
@@ -453,21 +640,32 @@ fn read_exact_fat_file(
 /// pages=<n> ok` 并返 `Some(hpa)`（handoff 物理地址——刀 4 终段消费）；
 /// 任一步失败打状态码诊断行返 `None`（终标缺席即失败面——机器可读缺席
 /// 报告）。零 panic：一切失败走诊断行返回。
+///
+/// 开机双模式（B9）：`version` 由版本门定（[`handoff_version_for`]）：4 写 384 B
+/// 头 + 分段数组 @384，`gop_*`/`fb_flags` 先写回退值（今天的 GOP 事实、只有
+/// 可见面位）——`fb_owned`/`logo_drawn` 与 `gop_*` 指向自取缓冲与否都取决于
+/// EBS 后 ramfb 编程的结果，由 `final_boot` 在缓存关后补终值；3 写 232 B 头 +
+/// 分段数组 @232，与今天逐字节相同（`f0` 的第 0 帧事实一概不进交接帧）。
+#[allow(clippy::too_many_arguments)]
 fn load_kernel(
     bs: &berry_efi::EfiBootServices,
-    con_out: &berry_efi::EfiSimpleTextOutputProtocol,
+    out: &mut Out,
     kbuf: *mut c_void,
     bo: &berry_loader::BootElf,
-    gop: &GopFacts,
     isegs: &[InitSeg],
     sig: &SigFacts,
     slot_active: u32,
+    f0: &Frame0,
+    version: u32,
+    log_pa: u64,
+    log_len: usize,
+    ms: &[u32; LOADER_MS_N],
 ) -> Option<u64> {
     let segs = bo.segments();
     // 整窗认领（AllocateAddress 对已占用页返错不覆盖——kbuf/固件数据若
     // 压进 span，此处干净报 EFI 状态码而非静默腐化）。
     let Some((span_base, span_end)) = bo.span() else {
-        print_line(con_out, |l| l.push_str("load: span none"));
+        out.line(|l| l.push_str("load: span none"));
         return None;
     };
     let pages = ((span_end - span_base) / 4096) as usize;
@@ -475,7 +673,7 @@ fn load_kernel(
     let r_ap =
         unsafe { (bs.allocate_pages)(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA, pages, &mut got) };
     if r_ap != EFI_SUCCESS || got != span_base {
-        print_line(con_out, |l| {
+        out.line(|l| {
             l.push_str("load: claim r=0x");
             let mut t = [0u8; 16];
             l.push(fmt_u64_hex(r_ap as u64, &mut t));
@@ -507,73 +705,111 @@ fn load_kernel(
         let dst =
             unsafe { core::slice::from_raw_parts(s.paddr as *const u8, s.filesz as usize) };
         if src != dst {
-            print_line(con_out, |l| {
+            out.line(|l| {
                 l.push_str("load: verify i=");
                 l.push_u32_dec(i as u32);
             });
             return None;
         }
     }
-    // handoff 页：任意页一页 EfiLoaderData（不 FreePages——刀 4 跳 entry
-    // 时 x0 指向它，内核接管后经 memmap 纳管）。
-    let mut hpa: u64 = 0;
-    let r_h = unsafe { (bs.allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, 1, &mut hpa) };
+    // handoff 页：一页 EfiLoaderData，上限 `DRAM_WINDOW_MAX`（1GiB 映射窗内——
+    // 即使真机插了 4GiB+ 内存也不落窗外；不 FreePages，跳 entry 时 x0 指向它）。
+    let mut hpa: u64 = DRAM_WINDOW_MAX;
+    let r_h = unsafe {
+        (bs.allocate_pages)(efi_ext::EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, 1, &mut hpa)
+    };
     if r_h != EFI_SUCCESS || hpa == 0 {
-        print_line(con_out, |l| {
+        out.line(|l| {
             l.push_str("load: hoff r=0x");
             let mut t = [0u8; 16];
             l.push(fmt_u64_hex(r_h as u64, &mut t));
         });
         return None;
     }
+    // 分段数组基址按写出版本分派（v4 @384 / v3 @232——内核 init_segs 按「恰为
+    // hpa + 该版头长」自相对契约校验）。
+    let segs_base = if version >= HANDOFF_VERSION { SEGS_BASE_OFF_V4 as u64 } else { SEGS_BASE_OFF_V3 as u64 };
+    let gop = f0.gop_handoff(false); // 先写回退值（今天的 GOP 事实）；终值见 final_boot
+    let v3 = BerryHandoff {
+        magic: HANDOFF_MAGIC,
+        version,
+        entry: bo.entry,
+        dram_base: DRAM_BASE,
+        dram_top: DRAM_TOP,
+        memmap_pa: 0,
+        memmap_size: 0,
+        memmap_desc_size: 0,
+        memmap_desc_version: 0,
+        _r0: 0,
+        gop_fb_pa: gop.fb_pa,     // V-6a：banner 期 QueryMode 快照（零=缺席）
+        gop_width: gop.width,
+        gop_height: gop.height,
+        gop_stride: gop.stride,
+        gop_format: gop.format,
+        init_blob_pa: 0, // v1 置零不读（分段数组是唯一 init 事实源）
+        init_blob_len: 0,
+        cmdline_pa: 0,
+        cmdline_len: 0,
+        init_segs_pa: if isegs.is_empty() { 0 } else { hpa + segs_base },
+        init_segs_count: isegs.len() as u32,
+        _r1: 0,
+        // V10 验签槽（P3 启用，ADR #82 附录一预埋位的消费面）：
+        // 验过 = 填 meas_root + sig_slot（SigFacts 填充源——设计
+        // §1.2 步 3/§4.1 决策表第三行）；未度量/验败 = 恒全零
+        //（决策表第一行 unverified——现状语义，无签镜像零扰动）。
+        meas_root: sig.meas_root,
+        sig_slot_off: sig.slot_pa,
+        sig_slot_len: sig.slot_len,
+        // G0 刀 3：v3 尾追加三面（旧值语义：旧单槽=0xFFFFFFFF、
+        // Ramoops EFI 域未保留=0、RNG 未采集=全零——v1 域面）。
+        slot_active,
+        _r2: 0,
+        ramoops_pa: 0,
+        ramoops_len: 0,
+        rng_seed: [0; 32],
+    };
     unsafe {
-        (hpa as *mut BerryHandoff).write(BerryHandoff {
-            magic: HANDOFF_MAGIC,
-            version: HANDOFF_VERSION,
-            entry: bo.entry,
-            dram_base: DRAM_BASE,
-            dram_top: DRAM_TOP,
-            memmap_pa: 0,
-            memmap_size: 0,
-            memmap_desc_size: 0,
-            memmap_desc_version: 0,
-            _r0: 0,
-            gop_fb_pa: gop.fb_pa,     // V-6a：banner 期 QueryMode 快照（零=缺席）
-            gop_width: gop.width,
-            gop_height: gop.height,
-            gop_stride: gop.stride,
-            gop_format: gop.format,
-            init_blob_pa: 0, // v1 置零不读（分段数组是唯一 init 事实源）
-            init_blob_len: 0,
-            cmdline_pa: 0,
-            cmdline_len: 0,
-            init_segs_pa: if isegs.is_empty() { 0 } else { hpa + 232 },
-            init_segs_count: isegs.len() as u32,
-            _r1: 0,
-            // V10 验签槽（P3 启用，ADR #82 附录一预埋位的消费面）：
-            // 验过 = 填 meas_root + sig_slot（SigFacts 填充源——设计
-            // §1.2 步 3/§4.1 决策表第三行）；未度量/验败 = 恒全零
-            //（决策表第一行 unverified——现状语义，无签镜像零扰动）。
-            meas_root: sig.meas_root,
-            sig_slot_off: sig.slot_pa,
-            sig_slot_len: sig.slot_len,
-            // G0 刀 3：v3 尾追加三面（旧值语义：旧单槽=0xFFFFFFFF、
-            // Ramoops EFI 域未保留=0、RNG 未采集=全零——v1 域面）。
-            slot_active,
-            _r2: 0,
-            ramoops_pa: 0,
-            ramoops_len: 0,
-            rng_seed: [0; 32],
-        });
-        // 描述符数组随 handoff 同页 @232（G0 刀 3 v3 头 176→232B；§3.2.1
-        // 单页自含：32×16B+232B = 744B < 4KiB——内核 init_segs 按「恰为
-        // hpa+232」自相对契约校验，v2 旧装载器 @176/v1 @128 由版本分派认）。
-        let dst = (hpa + 232) as *mut InitSeg;
+        if version >= HANDOFF_VERSION {
+            // v4：规划九字段原位落（BerryBoot 现阶段填得出的只有 early_uart_*——
+            // PL011 @0x0900_0000、115200、类型 2；其余置零）+ 本刀七字段。
+            // `logo_rect` 只在第 0 帧确实画进缓冲时才有意义（ramfb 失败时终值
+            // 归零，见 final_boot）。
+            (hpa as *mut BerryHandoffV4).write(BerryHandoffV4 {
+                v3,
+                boot_state: 0,
+                // 启动原因写「未知」：BerryBoot 不读复位原因，而规划表里 0 是「冷上电」——
+                // 没据可依时不得冒认。早期串口三字段只在 QEMU virt（fw_cfg 在位）上填
+                // PL011 事实，其余平台全零（0 = 无）：那是 QEMU virt 的外设地址。
+                boot_reason: BOOT_REASON_UNKNOWN,
+                early_uart_paddr: if f0.fwcfg_present { EARLY_UART_PADDR } else { 0 },
+                early_uart_baud: if f0.fwcfg_present { EARLY_UART_BAUD } else { 0 },
+                early_uart_type: if f0.fwcfg_present { EARLY_UART_TYPE_PL011 } else { 0 },
+                fdt_paddr: 0,
+                initrd_meas_root: [0; 32],
+                initrd_sig_off: 0,
+                initrd_sig_len: 0,
+                boot_face: f0.face,
+                fb_flags: f0.fb_flags_pre_ebs(),
+                fb_hz: f0.fb_hz(),
+                loader_log_len: log_len as u32,
+                loader_log_pa: log_pa,
+                logo_rect: if f0.logo_drawn { f0.logo_rect } else { [0; 4] },
+                loader_ms: *ms,
+                _r4: 0,
+            });
+        } else {
+            // v3：与今天逐字节相同（232 B）。
+            (hpa as *mut BerryHandoff).write(v3);
+        }
+        // 描述符数组随 handoff 同页（v3 @232 / v4 @384；§3.2.1 单页自含：
+        // v3 32×16B+232B = 744B、v4 896B，都 < 4KiB——内核 init_segs 按「恰为
+        // hpa + 该版头长」自相对契约校验，v2 旧装载器 @176/v1 @128 由版本分派认）。
+        let dst = (hpa + segs_base) as *mut InitSeg;
         for (i, s) in isegs.iter().enumerate() {
             dst.add(i).write(InitSeg { pa: s.pa, len: s.len });
         }
     }
-    print_line(con_out, |l| {
+    out.line(|l| {
         l.push_str("load: segs=");
         l.push_u32_dec(segs.len() as u32);
         l.push_str(" pages=");
@@ -603,8 +839,8 @@ fn uart_line(msg: &[u8]) {
 /// PL011 直写的行打印（同 print_line 的组装器形态，发射端换直访硬件）。
 /// EBS 尝试环内/后的诊断一律走此面：ConOut 调用既是「动内存图让 map key
 /// 过期」的源，又可能在 EBS 半拆状态下已死——观测面不依赖被测对象。
-fn uart_print(f: impl FnOnce(&mut Line)) {
-    let mut l = Line::new();
+fn uart_print(f: impl FnOnce(&mut Line<128>)) {
+    let mut l = Line::<128>::new();
     f(&mut l);
     l.push_str("\r\n");
     uart_line(&l.buf[..l.n]);
@@ -624,13 +860,45 @@ fn dcache_clean(base: u64, len: u64) {
     unsafe { core::arch::asm!("dsb sy") };
 }
 
+/// dcache 按地址清刷并失效（`dc civac`，64B 步长）：给 EBS 后要经非缓存读写
+/// 的页用——留着的干净旧线会让轮询读到陈旧值、逐出时写回盖掉非缓存写入。
+/// 与 `dcache_clean` 同纪律（不标 nomem）。
+fn dcache_flush(base: u64, len: u64) {
+    let mut a = base & !0x3fu64;
+    let end = base + len;
+    while a < end {
+        unsafe { core::arch::asm!("dc civac, {0}", in(reg) a) };
+        a += 64;
+    }
+    unsafe { core::arch::asm!("dsb sy") };
+}
+
+/// `CNTVCT_EL0` 现值（装载器计时源；与内核 `cntvct()` 同寄存器）。
+pub(crate) fn cntvct() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v) };
+    v
+}
+
+/// `CNTFRQ_EL0`（Hz；0 = 读不到——`loader_ms` 全零）。
+fn cntfrq() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) v) };
+    v
+}
+
+/// 装载器时钟快照（`efi_main` 入口调一次）。
+fn clock_now() -> LoaderClock {
+    LoaderClock { freq: cntfrq(), t0: cntvct() }
+}
+
 /// 行 8 + 终段（V-0b 刀 4）：内存图取回 → handoff memmap_* 落值 →
 /// EBS → 整备跳 entry。成功路径**永不返回**（EBS 后固件全死，`br entry`
-/// 把控制权交内核）；任一步失败打状态码诊断行返回（此时必在 EBS
-/// 前——ConOut 仍活，诊断行走正常打印面；终标缺席即失败面）。
+/// 把控制权交内核）。尝试 EBS 前的失败可返回；尝试后的失败只报串口并停机，
+/// 不能再把控制权交给可能已部分拆除的固件服务。
 ///
-/// - GetMemoryMap：首探 4096B 缓冲，`EFI_BUFFER_TOO_SMALL` 按出参所需
-///   长扩容重试（帽两轮）；非 SUCCESS 非扩容错 = 诊断行拒。
+/// - GetMemoryMap：首探一页，`EFI_BUFFER_TOO_SMALL` 后按所需长加一页余量
+///   扩容一次；两次都在内核直映窗内分配 LoaderData 页。
 /// - EBS 重试协议（spec 惯例）：**key 有效期 = 取图到 EBS 之间零 boot
 ///   service 调用**（环内零打印零协议——ConOut 也算动图源）；被拒即
 ///   key 过期 → 重取图（handoff memmap_* 随之更新）再试，帽三轮；环内
@@ -639,26 +907,44 @@ fn dcache_clean(base: u64, len: u64) {
 /// - CurrentEL 预检 ≠ EL1 拒跳（AAVMF virt 默认 EL1；本函数的 sctlr_el1
 ///   整备只对 EL1 语境成立——内核自带的 EL2 降级路预期的是 QEMU 复位
 ///   态而非 EFI 态，错态跳转两头皆坑）。
-/// - EBS 后序列：直写 PL011 `BERRYBOOT ok`（标记 = 含 EBS 全链真过的
-///   状态谓词）→ DAIF 全屏蔽 → dcache 清刷（span + handoff 页 + memmap
-///   缓冲）→ SCTLR_EL1 清 M/A/C/I + dsb/isb → `ic iallu` + `tlbi
-///   vmalle1`（全失效——MMU 已关后的收尾防线）→ `br entry`（x0 =
+/// - EBS 后序列：DAIF 全屏蔽 → dcache 清刷（handoff 页 + memmap 缓冲；内核
+///   映像、init 分段与第 0 帧在 EBS 之前已清）→ SCTLR_EL1 清 M/A/C/I +
+///   dsb/isb → `ic iallu` + `tlbi vmalle1`（全失效——MMU 已关后的收尾防线）
+///   → 复起 virtio-gpu 扫描输出 → 直写 PL011 `mmap: n=` 与 `BERRYBOOT ok`
+///   （标记 = 含 EBS 全链真过的状态谓词）→ ramfb → 交接帧终值 → `br entry`（x0 =
 ///   handoff PA、x1..x3 = 0，对齐 QEMU `-kernel` 入场寄存器形态——内核
 ///   x19 抢救后按 DTB 探测分流，BRYH 魔数与 0xd00dfeed 互不碰撞）。
+///
+/// 开机双模式（B7、B10 到 B12）：取图前把固件的可见面清黑（最后一行信息
+/// `load:` 之后、GetMemoryMap 之前——只一次 VideoFill，不分配，不碰 key 有效期）；
+/// 清刷集加第 0 帧缓冲全部页与日志页（B11，`cvac`）与 DMA 两页（`civac`——
+/// 它们随后经非缓存写读写，不能留旧线）。清刷分两段：内核映像、init 分段与
+/// 第 0 帧在 EBS 之前清（终值已定，清刷不动内存图），EBS 之后只清交接帧页、
+/// 内存图与日志页——固件在 EBS 回调里复位 virtio-gpu，屏上从那一刻起是占位图，
+/// EBS 之后到装载器复起扫描输出之间的每一步都在拉长它。**MMU 与缓存都关
+/// 之后**第一件事是复起 virtio-gpu 扫描输出（DMA 描述符无需再清缓存），其后
+/// 才打两行串口、编程 ramfb（fw_cfg DMA）；交接
+/// 帧的 `fb_flags`/`gop_*`/`logo_rect`/`loader_log_len` 终值在 ramfb 结果出来
+/// 后补写并对该页 `civac`（页里可能有清刷前留下的干净旧线）；verbose 形最后
+/// 经 PL011 打一行 `frame0:` 自证。两条 EBS 后路任一失败都只是「内核走今天
+/// 的路」或「占位图照旧」，不是死机。
+#[allow(clippy::too_many_arguments)]
 fn final_boot(
     bs: &berry_efi::EfiBootServices,
-    con_out: &berry_efi::EfiSimpleTextOutputProtocol,
+    out: &mut Out,
     image_handle: *mut c_void,
     hpa: u64,
     bo: &berry_loader::BootElf,
     isegs: &[InitSeg],
-    slot_active: u32,
+    f0: &Frame0,
+    clock: &LoaderClock,
+    marks: &mut LoaderMarks,
 ) {
     // CurrentEL 预检（EL 编码在位 [3:2]：EL1 → 0x4）。
     let el: u64;
     unsafe { core::arch::asm!("mrs {}, CurrentEL", out(reg) el) };
     if (el >> 2) & 3 != 1 {
-        print_line(con_out, |l| {
+        out.line(|l| {
             l.push_str("boot: el=");
             l.push_u32_dec(((el >> 2) & 3) as u32);
         });
@@ -668,86 +954,57 @@ fn final_boot(
     // 中途重启整机——EBS 不豁免它，GRUB 同款显式关闭。
     let r_wd = unsafe { (bs.set_watchdog_timer)(0, 0, 0, core::ptr::null()) };
     if r_wd != EFI_SUCCESS {
-        print_line(con_out, |l| {
+        out.line(|l| {
             l.push_str("boot: wd r=0x");
             let mut t = [0u8; 16];
             l.push(fmt_u64_hex(r_wd as u64, &mut t));
         });
         return;
     }
-    // 内存图缓冲：AllocatePool(EfiLoaderData)（EBS 后保活，内核经
-    // handoff 纳管——不 FreePool）。
-    let mut mm_cap: usize = 4096;
-    let mut mm_buf: *mut c_void = core::ptr::null_mut();
-    let r_ap =
-        unsafe { (bs.allocate_pool)(EFI_LOADER_DATA, mm_cap, &mut mm_buf) };
-    if r_ap != EFI_SUCCESS || mm_buf.is_null() {
-        print_line(con_out, |l| {
-            l.push_str("mmap: alloc r=0x");
-            let mut t = [0u8; 16];
-            l.push(fmt_u64_hex(r_ap as u64, &mut t));
-        });
+    // B7：清掉可见面上的固件文字（splash 形）——此刻最后一行信息 `load:` 已打完，
+    // VideoFill 清黑之后到 EBS 不再往固件控制台写字，文字不会留到第 0 帧上屏。
+    f0.clear_visible();
+    // 终图会经 handoff 递给内核，不能像临时文件池一样分配到直映窗外。
+    let Some(free_pages) = efi_ext::typed::<efi_ext::EfiFreePages>(bs.free_pages) else {
+        out.line(|l| l.push_str("mmap: missing FreePages"));
         return;
-    }
-    // GetMemoryMap：出参 mm_size 回带所需长（含表尾换页余量）。
-    let mut mm_size: usize = mm_cap;
-    let mut map_key: usize = 0;
-    let mut dsize: usize = 0;
-    let mut dver: u32 = 0;
-    let mut r_mm = EFI_BUFFER_TOO_SMALL;
-    for _ in 0..2 {
-        mm_size = mm_cap;
-        r_mm = unsafe {
-            (bs.get_memory_map)(
-                &mut mm_size,
-                mm_buf as *mut EfiMemoryDescriptor,
-                &mut map_key,
-                &mut dsize,
-                &mut dver,
-            )
-        };
-        if r_mm == EFI_SUCCESS {
-            break;
+    };
+    let mut get_map = |raw: &mut memmap_buffer::RawMap, ptr| unsafe {
+        (bs.get_memory_map)(&mut raw.size, ptr, &mut raw.key, &mut raw.stride, &mut raw.version)
+    };
+    let (mm_buf, mut map) = match memmap_buffer::capture(
+        |kind, mem_type, pages, pa| unsafe { (bs.allocate_pages)(kind, mem_type, pages, pa) },
+        |pa, pages| unsafe { free_pages(pa, pages) },
+        &mut get_map,
+    ) {
+        Ok(got) => got,
+        Err(err) => {
+            out.line(|l| print_memmap_error(l, "", err));
+            return;
         }
-        if r_mm != EFI_BUFFER_TOO_SMALL {
-            break;
-        }
-        mm_cap = mm_size + 64;
-        let r_grow =
-            unsafe { (bs.allocate_pool)(EFI_LOADER_DATA, mm_cap, &mut mm_buf) };
-        if r_grow != EFI_SUCCESS || mm_buf.is_null() {
-            r_mm = r_grow; // 落到下方统一诊断行
-            break;
-        }
-    }
-    if r_mm != EFI_SUCCESS || dsize == 0 {
-        print_line(con_out, |l| {
-            l.push_str("mmap: get r=0x");
-            let mut t = [0u8; 16];
-            l.push(fmt_u64_hex(r_mm as u64, &mut t));
-        });
-        return;
-    }
-    // handoff memmap_* 四字段落值 + EBS 重试协议。**map key 的有效期 =
-    // 取图到 EBS 之间零 boot service 调用**（spec 惯例——任何服务调用
-    // 都可能动内存图让 key 过期；ConOut 打印也算）：取图 → 直写 handoff
-    // → 立即 EBS，环内零协议调用零打印；被拒（EFI_INVALID_PARAMETER =
-    // key 过期）→ 重取图（复用同缓冲）再试，帽三轮。环内外诊断一律
-    // PL011 直写（uart_print）：不依赖可能已死的 ConOut，也不会自己
-    // 弄过期 key。
+    };
+    // 取图 → 写 handoff → 缓存维护 → EBS；期间零固件服务调用。
     let h = hpa as *mut BerryHandoff;
-    unsafe {
-        (*h).memmap_pa = mm_buf as u64;
-        (*h).memmap_size = mm_size as u32;
-        (*h).memmap_desc_size = dsize as u32;
-        (*h).memmap_desc_version = dver;
+    unsafe { publish_memmap(h, &mm_buf, &map) };
+    // 内核要读的大块此刻已是终值、之后没人再写（内核映像整窗、init 分段、第
+    // 0 帧缓冲）：清刷推着脏线落 DRAM，赶在关缓存之前做。放在 EBS 之前是为了
+    // 屏上那一刀——固件在 EBS 回调里复位显示设备，屏上即刻换成占位图，EBS 之后
+    // 到装载器把第 0 帧重新挂上扫描源之间的每一毫秒都在亮占位图。EBS 之后只留
+    // 必须等 EBS 成功才能定值的小件（内存图、交接帧、日志页、DMA 页）。全部
+    // identity 映射 VA=PA，cvac 按 VA 有效；清刷不动内存图（不是协议调用）。
+    if let Some((sb, se)) = bo.span() {
+        dcache_clean(sb, se - sb);
+    }
+    // init 段页入刷集——读入经固件 CPU 拷贝，A1-3b 分段形态段间物理不连续，逐段各清。
+    for s in isegs {
+        dcache_clean(s.pa, (s.len + 4095) & !4095u64);
+    }
+    if f0.buf_pa != 0 {
+        dcache_clean(f0.buf_pa, (f0.buf_pages as u64) * 4096);
     }
     let mut ebs_done = false;
-    for _att in 0..3u32 {
-        // 环内常态路径零打印（PL011 MMIO 直写不动内存图、技术上不碍
-        // key——但首试即成是常态，不留调试噪声）；失败诊断走环内 EBS
-        // 前后的 uart_print 两侧（ebs: r= / mmap: reget=）。
-        let r_ebs = unsafe { (bs.exit_boot_services)(image_handle, map_key) };
+    for attempt in 0..3 {
+        let r_ebs = unsafe { (bs.exit_boot_services)(image_handle, map.key) };
         if r_ebs == EFI_SUCCESS {
             ebs_done = true;
             break;
@@ -757,60 +1014,47 @@ fn final_boot(
             let mut t = [0u8; 16];
             l.push(fmt_u64_hex(r_ebs as u64, &mut t));
         });
-        let mut rsize: usize = mm_cap;
-        let r_re = unsafe {
-            (bs.get_memory_map)(
-                &mut rsize,
-                mm_buf as *mut EfiMemoryDescriptor,
-                &mut map_key,
-                &mut dsize,
-                &mut dver,
-            )
+        if attempt == 2 {
+            break; // 不取一张再无调用者消费的图。
+        }
+        map = match mm_buf.read(&mut get_map) {
+            Ok(next) => next,
+            Err(err) => {
+                uart_print(|l| print_memmap_error(l, "reget ", err));
+                break;
+            }
         };
-        if r_re != EFI_SUCCESS || rsize > mm_cap || dsize == 0 {
-            uart_print(|l| {
-                l.push_str("mmap: reget r=0x");
-                let mut t = [0u8; 16];
-                l.push(fmt_u64_hex(r_re as u64, &mut t));
-            });
-            break;
-        }
-        mm_size = rsize;
-        unsafe {
-            (*h).memmap_size = rsize as u32;
-            (*h).memmap_desc_size = dsize as u32;
-            (*h).memmap_desc_version = dver;
-        }
+        unsafe { publish_memmap(h, &mm_buf, &map) };
     }
     if !ebs_done {
+        // 首次 EBS 可能已部分拆除 Boot Services。不能返回让上层 Close 文件/卷。
         uart_line(b"ebs: retry fail\r\n");
-        return;
+        unsafe { core::arch::asm!("msr daifset, #0xf") };
+        loop {
+            unsafe { core::arch::asm!("wfe", options(nomem, nostack)) };
+        }
     }
     // ===== EBS 已过：固件服务全死——以下只许直访硬件，零协议调用 =====
-    // 行 8 标记在 EBS 后经 PL011 打出：n = EBS 接受的那张终图的描述符数
-    // （重试路径下与首图不同——报终值才是状态谓词）。
-    let ndesc = (mm_size / dsize) as u32;
-    uart_print(|l| {
-        l.push_str("mmap: n=");
-        l.push_u32_dec(ndesc);
-        l.push_str(" ok");
-    });
-    uart_line(b"BERRYBOOT ok\r\n");
+    // [4] LOADER_LOAD 终点 = EBS 完成后、跳内核前（契约 §6.1：解析、装载、
+    // mmap、EBS）；此刻缓存仍开，交接帧的补写经清刷集落 DRAM。
+    marks.mark(MS_LOAD, clock, cntvct());
+    if f0.v4 {
+        unsafe { (*(hpa as *mut BerryHandoffV4)).loader_ms = marks.ms };
+    }
     // DAIF 全屏蔽（D/A/I/F 四位——immediate = 直写该四位组）。
     unsafe { core::arch::asm!("msr daifset, #0xf") };
-    // dcache 清刷：内核映像整窗 + handoff 页 + memmap 缓冲（全部
-    // identity 映射 VA=PA，cvac 按 VA 有效）。
-    if let Some((sb, se)) = bo.span() {
-        dcache_clean(sb, se - sb);
-    }
+    // dcache 清刷（EBS 之后才定值的小件）：交接帧页 + memmap 缓冲（identity
+    // 映射 VA=PA，cvac 按 VA 有效）。DMA 两页用 civac（清 + 失效）：缓存关后
+    // CPU 对它们是非缓存读写，留下的干净旧线会让轮询读到陈旧值、或在逐出时
+    // 把旧数据写回盖掉非缓存写入。内核映像、init 分段与第 0 帧缓冲在 EBS 之前
+    // 已清过（见 EBS 之前的清刷块）。
+    let t_flush0 = cntvct();
     dcache_clean(hpa, 4096);
-    dcache_clean(mm_buf as u64, mm_size as u64);
-    // V-1c/A1-3b：init 段页入刷集——读入经固件 CPU 拷贝、脏线随 SCTLR.C 清零
-    // 而丢 = 内核读到旧内存（与内核映像/handoff/memmap 同一条纪律）。逐段
-    // 各自入刷（段间物理不连续——A1-3b 分段形态）。
-    for s in isegs {
-        dcache_clean(s.pa, (s.len + 4095) & !4095u64);
+    dcache_clean(mm_buf.pa(), u64::from(map.size));
+    if f0.dma_pa != 0 {
+        dcache_flush(f0.dma_pa, (frame0::DMA_PAGES as u64) * 4096);
     }
+    let flush_ms = ticks_to_ms(cntvct().wrapping_sub(t_flush0), clock.freq);
     // SCTLR_EL1 清 M(0)/A(1)/C(2)/I(12)：MMU 关（内核自带页表从零建）、
     // 对齐检查关、icache/dcache 关——对齐内核 boot asm 为 QEMU `-kernel`
     // 复位态写的入场假设。
@@ -827,8 +1071,163 @@ fn final_boot(
         core::arch::asm!("tlbi vmalle1");
         core::arch::asm!("dsb sy");
         core::arch::asm!("isb");
-        // 跳：x0 = handoff PA、x1..x3 = 0（对齐 QEMU `-kernel` 入场寄存器
-        // 形态）；entry 永不返回（内核自设 SP——boot asm 链接栈）。
+    }
+    // ===== 关 MMU 之后的第一件事：virtio-gpu 复起扫描输出 =====
+    // 固件在 EBS 回调里复位了这台设备，屏上从那一刻起就是占位图；这里每晚报
+    // 一步，占位图就多亮一步。所以它排在 ramfb 编程、交接帧终值与两条串口行
+    // 之前——那些都不影响屏上内容。只在 fw_cfg 在位的 QEMU 上做（virtio-mmio
+    // 窗是 QEMU virt 的外设段，真机零 MMIO 风险）。离开时设备是活的（状态位
+    // 四位全置、扫描输出指着 1 号资源）——guifbd 读到这个状态就不复位，屏上
+    // 不再闪第二次。
+    let (fw, fh, fs) = f0.geom.map_or((0u32, 0u32, 0u32), |g| (g.width, g.height, g.stride));
+    let mut scan_buf = [0u8; 40];
+    let mut scan_info = scanout::FailInfo::default();
+    let scan: &str = if f0.v4 && f0.buf_pa != 0 && f0.dma_pa != 0 && f0.fwcfg_present {
+        let mut why: &'static str = "";
+        let out = match scanout::scan(|base, off| unsafe { ((base + off) as *const u32).read_volatile() }) {
+            scanout::Scan::Found(base) => {
+                let ring = slice_mut(f0.dma_pa + frame0::DMA_RING_OFF as u64, 4096);
+                let dma = slice_mut(f0.dma_pa + 4096, 4096);
+                let mut dev = scanout::MmioDev { base };
+                scanout::attach_why(
+                    &mut dev,
+                    ring,
+                    f0.dma_pa + frame0::DMA_RING_OFF as u64,
+                    dma,
+                    f0.dma_pa + 4096,
+                    frame0::DMA_CMD_OFF - 4096,
+                    frame0::DMA_RESP_OFF - 4096,
+                    f0.buf_pa,
+                    fw,
+                    fh,
+                    fs,
+                    // 等应答的时间帽：50 ms（时基 62.5 MHz 时约 312 万滴答）。
+                    cntfrq() / 20,
+                    &mut why,
+                    &mut scan_info,
+                )
+            }
+            scanout::Scan::Legacy | scanout::Scan::None => scanout::Outcome::Skip,
+        };
+        // 自证行取值：ok、skip，或 fail-<步名加错类>——失败原因进自证行，靴上看得到。
+        let head: &[u8] = match out {
+            scanout::Outcome::Ok => b"ok",
+            scanout::Outcome::Skip => b"skip",
+            scanout::Outcome::Fail => b"fail-",
+        };
+        let mut k = head.len();
+        scan_buf[..k].copy_from_slice(head);
+        if matches!(out, scanout::Outcome::Fail) {
+            let w = why.as_bytes();
+            let n = w.len().min(scan_buf.len() - k);
+            scan_buf[k..k + n].copy_from_slice(&w[..n]);
+            k += n;
+        }
+        core::str::from_utf8(&scan_buf[..k]).unwrap_or("fail")
+    } else {
+        "skip"
+    };
+    // 行 8 标记在 EBS 后经 PL011 打出：n = EBS 接受的那张终图的描述符数
+    // （重试路径下与首图不同——报终值才是状态谓词）。两条 EBS 后行同样进
+    // 日志页（B8）。
+    let ndesc = map.size / map.stride;
+    out.uart_line(|l| {
+        l.push_str("mmap: n=");
+        l.push_u32_dec(ndesc);
+        l.push_str(" ok");
+    });
+    out.uart_line(|l| l.push_str("BERRYBOOT ok"));
+    let log_len = out.log_len();
+    if f0.v4 {
+        unsafe { (*(hpa as *mut BerryHandoffV4)).loader_log_len = log_len as u32 };
+    }
+    // 日志页此刻才定值：清刷推落 DRAM。
+    if let Some(pa) = out.log_pa() {
+        dcache_clean(pa, 4096);
+    }
+    // ===== B10：ramfb 编程到第 0 帧缓冲（MMU 与缓存都已关——DMA 描述符与配置
+    // 经非缓存写入直接落 DRAM）。排在 virtio-gpu 之后：VNC 面向先声明的图形
+    // 设备（virtio-gpu），屏上内容到上一步已经回来；ramfb 是无显示设备形态
+    // 与显示服务落档时的保活面。
+    let ramfb_ok = if f0.v4 && f0.buf_pa != 0 {
+        match (f0.ramfb_select, f0.dma_pa != 0) {
+            (Some(sel), true) => {
+                let mut fwdev = fwcfg_mmio::Mmio::at_default();
+                let page = slice_mut(f0.dma_pa, frame0::DMA_PAGES * 4096);
+                fwcfg_mmio::ramfb_program(
+                    &mut fwdev,
+                    page,
+                    f0.dma_pa,
+                    frame0::DMA_FWCFG_DESC_OFF,
+                    frame0::DMA_RAMFB_CFG_OFF,
+                    sel,
+                    f0.buf_pa,
+                    fw,
+                    fh,
+                    fs,
+                )
+            }
+            // 没有 etc/ramfb（或没有 DMA 页）：不编程——内核走今天的路。
+            _ => false,
+        }
+    } else {
+        false
+    };
+    // 交接帧终值：ramfb 编程成功 → gop_* 指向自取缓冲、fb_owned（画过再加
+    // logo_drawn）置位；失败 → gop_* 维持今天的 GOP 事实、两位清零。
+    if f0.v4 {
+        let flags = f0.fb_flags_final(ramfb_ok);
+        let g = f0.gop_handoff(ramfb_ok);
+        let h = hpa as *mut BerryHandoffV4;
+        unsafe {
+            (*h).fb_flags = flags;
+            (*h).v3.gop_fb_pa = g.fb_pa;
+            (*h).v3.gop_width = g.width;
+            (*h).v3.gop_height = g.height;
+            (*h).v3.gop_stride = g.stride;
+            (*h).v3.gop_format = g.format;
+            (*h).logo_rect = if flags & bootcfg::FB_FLAG_LOGO_DRAWN != 0 { f0.logo_rect } else { [0; 4] };
+        }
+        // 该页在清刷集里刷过但缓存里可能还留着干净旧线：清 + 失效一次，保证
+        // 内核开缓存后读到的是终值。
+        dcache_flush(hpa, 4096);
+    }
+    let ramfb_word = if f0.v4 && f0.buf_pa != 0 {
+        if ramfb_ok {
+            "ok"
+        } else {
+            "fail"
+        }
+    } else {
+        "na"
+    };
+    // B12：自证行只在 verbose 形（splash 形零新增串口行）。
+    if f0.face == BOOT_FACE_VERBOSE {
+        out.uart_line_wide(|l| f0.format_line(l, &marks.ms, flush_ms, ramfb_word, scan, log_len));
+    }
+    // 调试面（verbose 形）：scanout 失败时的设备现场。
+    if f0.face == BOOT_FACE_VERBOSE && matches!(scan, s if s.starts_with("fail")) {
+        let i = &scan_info;
+        out.uart_line_wide(|l| {
+            l.push_str("scanout-dbg: used=");
+            l.push_u32_dec(i.used as u32);
+            l.push_str(" status=");
+            l.push_u64_hex(i.status as u64);
+            l.push_str(" isr=");
+            l.push_u64_hex(i.isr as u64);
+            l.push_str(" qready=");
+            l.push_u32_dec(i.qready);
+            l.push_str(" qnum=");
+            l.push_u32_dec(i.qnum);
+            l.push_str(" rtype=");
+            l.push_u64_hex(i.rtype as u64);
+            l.push_str(" polls=");
+            l.push_u32_dec(i.polls);
+        });
+    }
+    // 跳：x0 = handoff PA、x1..x3 = 0（对齐 QEMU `-kernel` 入场寄存器
+    // 形态）；entry 永不返回（内核自设 SP——boot asm 链接栈）。
+    unsafe {
         core::arch::asm!(
             "br {target}",
             in("x0") hpa,
@@ -842,15 +1241,16 @@ fn final_boot(
     loop {}
 }
 
-/// 单行组装器：定长栈缓冲，零分配；越界即截断（引导语境纪律）。
-struct Line {
-    buf: [u8; 128],
-    n: usize,
+/// 单行组装器：定长栈缓冲（容量 `N`，零分配；越界即截断——引导语境纪律）。
+/// 信息行用 128（ConOut 的 UTF-16 缓冲 96 单位在前），自证行用 256。
+pub(crate) struct Line<const N: usize> {
+    pub(crate) buf: [u8; N],
+    pub(crate) n: usize,
 }
 
-impl Line {
-    fn new() -> Line {
-        Line { buf: [0; 128], n: 0 }
+impl<const N: usize> Line<N> {
+    fn new() -> Line<N> {
+        Line { buf: [0; N], n: 0 }
     }
     fn push(&mut self, s: &[u8]) {
         let m = s.len().min(self.buf.len() - self.n);
@@ -871,28 +1271,84 @@ impl Line {
     }
 }
 
-/// ConOut 打一行：Line 组装（ASCII）→ UTF-16 编码 → OutputString。
-fn print_line(
-    con_out: &berry_efi::EfiSimpleTextOutputProtocol,
-    parts: impl FnOnce(&mut Line),
-) {
-    let mut line = Line::new();
-    parts(&mut line);
-    line.push_str("\r\n");
-    let mut wbuf = [0u16; 96];
-    let s = utf16_encode_bytes(&line.buf[..line.n], &mut wbuf);
-    unsafe { (con_out.output_string)(con_out as *const _ as *mut _, s.as_ptr()) };
+/// 行出口（B8）：信息行的出口不变（仍走 ConOut），每打一行同时把该行以 LF
+/// 行尾、不带 ANSI 追加进装载器日志页（帽 2048，超出的整行丢弃）。EBS 后
+/// ConOut 已死，走 [`Out::uart_line`]（PL011 直写）——同样进日志页。
+pub(crate) struct Out<'a> {
+    con_out: &'a berry_efi::EfiSimpleTextOutputProtocol,
+    log: Option<&'a mut LoaderLog<'static>>,
+    /// 日志页 PA（交接帧 `loader_log_pa`；`None` = 没分到页）。
+    log_pa: Option<u64>,
 }
 
-/// ASCII 字节面 → UTF-16（横幅全 ASCII，逐字节拓宽即合法 UCS-2）。
-fn utf16_encode_bytes<'a>(src: &[u8], out: &'a mut [u16]) -> &'a mut [u16] {
-    let mut n = 0;
-    for &b in src {
-        if n >= out.len() {
-            break;
+impl<'a> Out<'a> {
+    fn new(
+        con_out: &'a berry_efi::EfiSimpleTextOutputProtocol,
+        log: Option<&'a mut LoaderLog<'static>>,
+        log_pa: Option<u64>,
+    ) -> Out<'a> {
+        Out { con_out, log, log_pa }
+    }
+
+    /// 日志有效字节数（交接帧 `loader_log_len`）。
+    fn log_len(&self) -> usize {
+        self.log.as_ref().map_or(0, |l| l.len)
+    }
+
+    /// 日志页 PA（清刷集用）。
+    fn log_pa(&self) -> Option<u64> {
+        self.log_pa
+    }
+
+    /// 只进日志页不出串口（横幅那行是既有直打，这里补日志）。
+    fn log_only(&mut self, text: &[u8]) {
+        if let Some(log) = self.log.as_deref_mut() {
+            log.append_line(text);
         }
-        out[n] = b as u16;
-        n += 1;
+    }
+
+    /// ConOut 打一行：Line 组装（ASCII）→ 日志页 → UTF-16 编码 → OutputString。
+    fn line(&mut self, parts: impl FnOnce(&mut Line<128>)) {
+        let mut line = Line::<128>::new();
+        parts(&mut line);
+        self.log_only(&line.buf[..line.n]);
+        line.push_str("\r\n");
+        let mut wbuf = [0u16; 96];
+        let s = utf16_encode_bytes(&line.buf[..line.n], &mut wbuf);
+        unsafe { (self.con_out.output_string)(self.con_out as *const _ as *mut _, s.as_ptr()) };
+    }
+
+    /// EBS 后的行：PL011 直写 + 日志页（观测面不依赖已死的 ConOut）。
+    fn uart_line(&mut self, parts: impl FnOnce(&mut Line<128>)) {
+        let mut line = Line::<128>::new();
+        parts(&mut line);
+        self.log_only(&line.buf[..line.n]);
+        line.push_str("\r\n");
+        uart_line(&line.buf[..line.n]);
+    }
+
+    /// EBS 后的自证行（容量 256，不出日志页——它在日志页清刷之后才打）。
+    fn uart_line_wide(&mut self, parts: impl FnOnce(&mut Line<256>)) {
+        let mut line = Line::<256>::new();
+        parts(&mut line);
+        line.push_str("\r\n");
+        uart_line(&line.buf[..line.n]);
+    }
+}
+
+/// ASCII 字节面 → NUL 结尾的 UTF-16（横幅全 ASCII，逐字节拓宽即合法 UCS-2）。
+///
+/// 至多写 `out.len() − 1` 个单位、紧随其后的一格恒置 NUL，返回不含 NUL 的前段——交给
+/// 固件的串（`OutputString` 的行、`Open` 的文件名）都以 NUL 收尾。旧形把缓冲写满为止、
+/// NUL 全靠缓冲初值是零：`Out::line` 的行到 96 字节就把 96 槽占满，固件顺着栈往下读出界
+/// 去找零——「越界即截断、不可炸」在最后一格上失守。现役最长的一行约 90 字节，差 4 格
+/// （自主巡检，2026-12-08）。
+fn utf16_encode_bytes<'a>(src: &[u8], out: &'a mut [u16]) -> &'a mut [u16] {
+    let cap = out.len().saturating_sub(1);
+    let n = src.len().min(cap);
+    out[..n].iter_mut().zip(src).for_each(|(slot, &b)| *slot = b as u16);
+    if let Some(slot) = out.get_mut(n) {
+        *slot = 0;
     }
     &mut out[..n]
 }
@@ -923,14 +1379,60 @@ pub extern "C" fn efi_main(
         return EFI_SUCCESS;
     }
     let con_out = unsafe { &*st.con_out };
+    // 开机双模式：计时源在入口取一次（loader_ms 的零点）；BootServices 有效性
+    // 在此判一次（下面的日志页分配、GOP 普查、SFS 开卷都靠它）。
+    let clock = clock_now();
+    let mut marks = LoaderMarks::new();
+    let bs = st.boot_services;
+    let bs_ok = !bs.is_null() && unsafe { (*bs).hdr.signature } == EFI_BOOT_SERVICES_SIGNATURE;
+    let bs_ref: Option<&berry_efi::EfiBootServices> = if bs_ok { Some(unsafe { &*bs }) } else { None };
+    // B8：装载器日志页（一页 EfiLoaderData，落内核映射窗；分不到就只是没有
+    // 日志——信息行照打）。
+    let log_pa = bs_ref.and_then(frame0::Frame0::alloc_log_page);
+    let mut log = log_pa.map(|pa| LoaderLog::new(slice_mut(pa, 4096)));
+    let mut out = Out::new(con_out, log.as_mut(), log_pa);
 
-    // 行 1：骨架横幅（刀 1 面不变）。
+    // 行 1：骨架横幅（刀 1 面不变——直打 OutputString，字节与今天相同）。
     let mut wbuf = [0u16; 64];
     let s = utf16_encode(BANNER, &mut wbuf);
     unsafe { (con_out.output_string)(con_out as *const _ as *mut _, s.as_ptr()) };
+    out.log_only(b"BerryBoot EFI skeleton (V-0a)");
+
+    // B1：`Timeout` 归零——固件启动管理器的等待时长是 UEFI 全局变量
+    // （UINT16，缺省 5 秒；契约 §1）。读到不是 0 或读不到就写成 0（NV、BS、
+    // RT）；失败忽略（下一靴再治）。
+    if let Some(rs) = efi_ext::runtime_services(st) {
+        timeout_zero(rs);
+    }
+
+    // B2：启动配置——fw_cfg MMIO 只读口探签名，读 display 与 bootmode 键；顺带
+    // 记下 `etc/ramfb` 项的键（B10 要用）。bootmode 键缺席时枚举 SFS 卷读
+    // 各卷根 `BOOT.JSN`。任何读失败都是 splash。真机无 fw_cfg：探签名读回
+    // 不是 "QEMU"（内核 `fwcfg::find_file` 每靴同样读这一段）。
+    let mut fwdev = fwcfg_mmio::Mmio::at_default();
+    let fwcfg_present = fwcfg_mmio::present(&mut fwdev);
+    let mut display: Option<bootcfg::Geometry> = None;
+    let mut face = BOOT_FACE_SPLASH;
+    let mut ramfb_select: Option<u16> = None;
+    if fwcfg_present {
+        let mut dbuf = [0u8; 64];
+        if let Some(n) = fwcfg_mmio::read_small(&mut fwdev, "opt/berry/display", &mut dbuf) {
+            display = parse_display(&dbuf[..n]);
+        }
+        let mut bbuf = [0u8; 32];
+        let bootmode = fwcfg_mmio::read_small(&mut fwdev, "opt/berry/bootmode", &mut bbuf);
+        ramfb_select = fwcfg_mmio::find_file(&mut fwdev, "etc/ramfb").map(|e| e.select);
+        face = match bootmode {
+            Some(n) => parse_bootmode(&bbuf[..n]),
+            None => bs_ref.map(boot_jsn_face).unwrap_or(BOOT_FACE_SPLASH),
+        };
+    } else {
+        // 真机无 fw_cfg：仍读各卷根 `BOOT.JSN`（此前被关在 `if fwcfg_present` 内）。
+        face = bs_ref.map(boot_jsn_face).unwrap_or(BOOT_FACE_SPLASH);
+    }
 
     // 行 2：固件厂商/修订（SystemTable 直读；厂商 UCS-2 → ASCII 有损）。
-    print_line(con_out, |l| {
+    out.line(|l| {
         l.push_str("fw: ");
         if !st.firmware_vendor.is_null() {
             let mut vbuf = [0u8; 48];
@@ -950,11 +1452,10 @@ pub extern "C" fn efi_main(
     // V-6a：GOP 事实快照（banner 期一次性收——load_kernel 写 handoff
     // gop_* 随行递送；各失败臂保持 ABSENT，缺席语义见 GopFacts 注释）。
     let mut gop_facts = GopFacts::ABSENT;
-    let bs = st.boot_services;
-    if !bs.is_null() && unsafe { (*bs).hdr.signature } == EFI_BOOT_SERVICES_SIGNATURE {
+    if let Some(bs_ref) = bs_ref {
         let mut gop: *mut c_void = core::ptr::null_mut();
         let r = unsafe {
-            ((*bs).locate_protocol)(
+            (bs_ref.locate_protocol)(
                 &EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID as *const _ as *mut _,
                 core::ptr::null_mut(),
                 &mut gop,
@@ -990,7 +1491,7 @@ pub extern "C" fn efi_main(
                             };
                         }
                     }
-                    print_line(con_out, |l| {
+                    out.line(|l| {
                         l.push_str("gop: ");
                         l.push_u32_dec(i.horizontal_resolution);
                         l.push(b"x");
@@ -1004,8 +1505,10 @@ pub extern "C" fn efi_main(
                         l.push_str(" fb=");
                         l.push_u64_hex(m.frame_buffer_base);
                     });
+                    // Info 是固件分配的池——读完即 FreePool（同 frame0 纪律）。
+                    unsafe { (bs_ref.free_pool)(info as *mut c_void) };
                 } else {
-                    print_line(con_out, |l| {
+                    out.line(|l| {
                         l.push_str("gop: query fail rq=0x");
                         let mut t = [0u8; 16];
                         l.push(fmt_u64_hex(rq as u64, &mut t));
@@ -1014,10 +1517,10 @@ pub extern "C" fn efi_main(
                     });
                 }
             } else {
-                print_line(con_out, |l| l.push_str("gop: mode ptr null"));
+                out.line(|l| l.push_str("gop: mode ptr null"));
             }
         } else {
-            print_line(con_out, |l| {
+            out.line(|l| {
                 l.push_str("gop: locate fail r=0x");
                 let mut t = [0u8; 16];
                 l.push(fmt_u64_hex(r as u64, &mut t));
@@ -1026,11 +1529,24 @@ pub extern "C" fn efi_main(
             });
         }
     } else {
-        print_line(con_out, |l| {
+        out.line(|l| {
             l.push_str("gop: bs null?=");
             l.push_u32_dec(bs.is_null() as u32);
         });
     }
+
+    // B3/B4：GOP 普查（BltOnly 可见面 / 块数）+ 几何裁定 → 第 0 帧事实集。
+    // [0] LOADER_DISPLAY 终点 = GOP 枚举完、几何定了。
+    let survey: GopSurvey = bs_ref.map(frame0::survey_gops).unwrap_or_default();
+    let mut f0 = Frame0::empty(face, gop_facts);
+    f0.faces = survey.faces;
+    f0.blt = survey.blt_only;
+    f0.blt_only = survey.visible.is_some();
+    f0.visible = survey.visible;
+    f0.fwcfg_present = fwcfg_present;
+    f0.ramfb_select = ramfb_select;
+    f0.geom = Frame0::decide_geometry(display, &gop_facts);
+    marks.mark(MS_DISPLAY, &clock, cntvct());
 
     // 行 4–7：SFS 开卷四段——LoadedImage(image handle) → DeviceHandle
     // → SFS → OpenVolume → 根句柄（各段共用）→ 行 4 HELLO.TXT 对拍（刀 3
@@ -1038,8 +1554,8 @@ pub extern "C" fn efi_main(
     // （V-0b 刀 2，kfile 缓冲就地消费）+ 行 7 段装载（V-0b 刀 3）→ Close。
     // 全段过才打 `BERRYBOOT ok`（验收标记 = 状态谓词）；任一步失败打
     // `fs:`/`kfile:`/`elf:`/`load: <step> r=0x…/e=…` 诊断行。
-    if !bs.is_null() && unsafe { (*bs).hdr.signature } == EFI_BOOT_SERVICES_SIGNATURE {
-        let hp = unsafe { (*bs).handle_protocol };
+    if let Some(bs_ref) = bs_ref {
+        let hp = bs_ref.handle_protocol;
         let mut li: *mut c_void = core::ptr::null_mut();
         let r_li = unsafe {
             hp(
@@ -1090,13 +1606,13 @@ pub extern "C" fn efi_main(
                             && n == EXPECTED_HELLO.len()
                             && &buf[..n] == EXPECTED_HELLO
                         {
-                            print_line(con_out, |l| {
+                            out.line(|l| {
                                 l.push_str("fs: HELLO.TXT ");
                                 l.push_u32_dec(n as u32);
                                 l.push_str("B match");
                             });
                         } else {
-                            print_line(con_out, |l| {
+                            out.line(|l| {
                                 l.push_str("fs: mismatch read=");
                                 l.push_u32_dec(n as u32);
                                 l.push_str(" expect=");
@@ -1107,7 +1623,7 @@ pub extern "C" fn efi_main(
                             });
                         }
                     } else {
-                        print_line(con_out, |l| {
+                        out.line(|l| {
                             l.push_str("fs: open r=0x");
                             let mut t = [0u8; 16];
                             l.push(fmt_u64_hex(r_open as u64, &mut t));
@@ -1143,7 +1659,7 @@ pub extern "C" fn efi_main(
                                         // （自比对恒过——留 G2 OTA 时接真候选）。
                                         // 现值语义：大于等于另一槽 rb 时无降级面。
 
-                                        print_line(con_out, |l| {
+                                        out.line(|l| {
                                     l.push_str("slot: ");
                                     l.push(if arb.chosen == 0 { b"A" } else { b"B" });
                                     l.push_str(" pri=");
@@ -1165,20 +1681,20 @@ pub extern "C" fn efi_main(
                                             .unwrap_or(0);
                                 let target = if authoritative_is_1 { b"BOOTCTL2.DAT" } else { b"BOOTCTL1.DAT" };
                                 if !write_ctl_file(root, root_ref, target, &wb) {
-                                    print_line(con_out, |l| {
+                                    out.line(|l| {
                                         l.push_str("slot: ctl write FAIL");
                                     });
                                 }
                             }
                             None => {
-                                print_line(con_out, |l| {
+                                out.line(|l| {
                                     l.push_str("slot: recovery-trigger");
                                 });
                             }
                         },
                         None => {
                             if got1 || got2 {
-                                print_line(con_out, |l| {
+                                out.line(|l| {
                                     l.push_str("slot: ctl-corrupt fallback");
                                 });
                             }
@@ -1188,10 +1704,10 @@ pub extern "C" fn efi_main(
 
                     // 行 5（V-0b 刀 1）：KERNEL.ELF 整档读入——GetInfo 探
                     // file_size → AllocatePool(EfiLoaderData) 按长整档缓冲 →
-                    // 循环 Read 收齐（got == file_size 才算过）。缓冲**不
-                    // FreePool**：刀 2 ELF 解析 / 刀 3 段拷贝就地消费，应用
-                    // 返回后由固件回收。帽 64MiB：荒谬长先拒（VMO_MAX_SIZE
-                    // 同精神——防无界分配把引导面炸成 panic）。
+                    // 循环 Read 收齐（got == file_size 才算过）。缓冲在
+                    // 读败/解析败/装载败/进内核前四条出口各自 FreePool；
+                    // 帽 64MiB：荒谬长先拒（VMO_MAX_SIZE 同精神——防无界
+                    // 分配把引导面炸成 panic）。
                     let mut name16k = [0u16; 16];
                     let kname = utf16_encode_bytes(kernel_name, &mut name16k);
                     let mut kfile = core::ptr::null_mut();
@@ -1212,12 +1728,11 @@ pub extern "C" fn efi_main(
                         };
                         // 定长头 80B（到 attribute；name 变长不入面）。
                         if r_gi == EFI_SUCCESS && info_len >= 80 {
-                            let info = info_buf.as_ptr() as *const EfiFileInfo;
-                            let fsize = unsafe { (*info).file_size } as usize;
+                            let fsize = file_info_file_size(&info_buf).unwrap_or(0) as usize;
                             if fsize > 0 && fsize <= 64 * 1024 * 1024 {
                                 let mut kbuf: *mut c_void = core::ptr::null_mut();
                                 let r_ap = unsafe {
-                                    ((*bs).allocate_pool)(EFI_LOADER_DATA, fsize, &mut kbuf)
+                                    (bs_ref.allocate_pool)(EFI_LOADER_DATA, fsize, &mut kbuf)
                                 };
                                 if r_ap == EFI_SUCCESS && !kbuf.is_null() {
                                     let mut got = 0usize;
@@ -1237,7 +1752,7 @@ pub extern "C" fn efi_main(
                                         got += chunk;
                                     }
                                     if r_rd == EFI_SUCCESS && got == fsize {
-                                        print_line(con_out, |l| {
+                                        out.line(|l| {
                                             l.push_str("kfile: ");
                                             l.push_u32_dec(fsize as u32);
                                             l.push_str("B ok");
@@ -1258,10 +1773,11 @@ pub extern "C" fn efi_main(
                                         // ——TCG no-op；final_boot 刷集不
                                         // 含此缓冲，此处自治）。
                                         let mut sig_facts = SigFacts::UNMEASURED;
-                                        let bs_ref = unsafe { &*bs };
+                                        // [2] LOADER_KERNEL 终点 = KERNEL.ELF 读完。
+                                        marks.mark(MS_KERNEL, &clock, cntvct());
                                         let pk_p = read_exact_fat_file(
                                             bs_ref,
-                                            con_out,
+                                            &mut out,
                                             root,
                                             root_ref,
                                             b"TRUSTPK",
@@ -1280,7 +1796,7 @@ pub extern "C" fn efi_main(
                                         };
                                         let mut sig_p = read_exact_fat_file(
                                             bs_ref,
-                                            con_out,
+                                            &mut out,
                                             root,
                                             root_ref,
                                             sig_name,
@@ -1291,7 +1807,7 @@ pub extern "C" fn efi_main(
                                         if sig_p.is_none() && slot_active != 0xFFFF_FFFF {
                                             sig_p = read_exact_fat_file(
                                                 bs_ref,
-                                                con_out,
+                                                &mut out,
                                                 root,
                                                 root_ref,
                                                 b"KERNEL.SIG",
@@ -1334,11 +1850,11 @@ pub extern "C" fn efi_main(
                                                     // 清零前压进 DRAM，init
                                                     // 段页同款防线）。
                                                     dcache_clean(sp, 64);
-                                                    print_line(con_out, |l| {
+                                                    out.line(|l| {
                                                         l.push_str("sig: verified")
                                                     });
                                                 } else {
-                                                    print_line(con_out, |l| {
+                                                    out.line(|l| {
                                                         l.push_str("sig: BAD")
                                                     });
                                                 }
@@ -1352,7 +1868,7 @@ pub extern "C" fn efi_main(
                                                 // mkimage 已 loud 拒半装，此
                                                 // 行 = 手造盘/漂移面的兜底
                                                 // 可见性）。
-                                                print_line(con_out, |l| {
+                                                out.line(|l| {
                                                     l.push_str("sig: half pk?=");
                                                     l.push_u32_dec(pk_p.is_some() as u32);
                                                     l.push_str(" sig?=");
@@ -1399,10 +1915,7 @@ pub extern "C" fn efi_main(
                                                 )
                                             };
                                             if r_igi == EFI_SUCCESS && ilen >= 80 {
-                                                let isize_ = unsafe {
-                                                    (*(ibuf.as_ptr() as *const EfiFileInfo)).file_size
-                                                        as usize
-                                                };
+                                                let isize_ = file_info_file_size(&ibuf).unwrap_or(0) as usize;
                                                 if isize_ > 0 && isize_ <= INIT_TOTAL_MAX {
                                                     // 段宽随折半历史单调降（成功段宽沿用
                                                     // ——后续段不再重掷 8MiB 大段骰子）。
@@ -1411,7 +1924,7 @@ pub extern "C" fn efi_main(
                                                     let mut seg_ok = true;
                                                     while off < isize_ {
                                                         if iseg_n == INIT_SEGS_MAX {
-                                                            print_line(con_out, |l| {
+                                                            out.line(|l| {
                                                                 l.push_str(
                                                                     "init: segs n=32 cap",
                                                                 );
@@ -1424,12 +1937,13 @@ pub extern "C" fn efi_main(
                                                             isize_ - off,
                                                         );
                                                         let mut pages = (want + 4095) / 4096;
-                                                        let mut ipa: u64 = 0;
+                                                        let mut ipa: u64 = DRAM_WINDOW_MAX;
                                                         let mut r_iap: usize;
                                                         loop {
+                                                            ipa = DRAM_WINDOW_MAX;
                                                             r_iap = unsafe {
-                                                                ((*bs).allocate_pages)(
-                                                                    EFI_ALLOCATE_ANY_PAGES,
+                                                                (bs_ref.allocate_pages)(
+                                                                    efi_ext::EFI_ALLOCATE_MAX_ADDRESS,
                                                                     EFI_LOADER_DATA,
                                                                     pages,
                                                                     &mut ipa,
@@ -1445,7 +1959,7 @@ pub extern "C" fn efi_main(
                                                             seg_target = pages * 4096;
                                                         }
                                                         if r_iap != EFI_SUCCESS || ipa == 0 {
-                                                            print_line(con_out, |l| {
+                                                            out.line(|l| {
                                                                 l.push_str("init: alloc r=0x");
                                                                 let mut t = [0u8; 16];
                                                                 l.push(fmt_u64_hex(
@@ -1486,7 +2000,7 @@ pub extern "C" fn efi_main(
                                                             iseg_n += 1;
                                                             off += read_amt;
                                                         } else {
-                                                            print_line(con_out, |l| {
+                                                            out.line(|l| {
                                                                 l.push_str("init: read got=");
                                                                 l.push_u32_dec(igot as u32);
                                                                 l.push_str(" want=");
@@ -1499,7 +2013,7 @@ pub extern "C" fn efi_main(
                                                         }
                                                     }
                                                     if seg_ok && off == isize_ {
-                                                        print_line(con_out, |l| {
+                                                        out.line(|l| {
                                                             l.push_str("init: ");
                                                             l.push_u32_dec(isize_ as u32);
                                                             l.push_str("B ok");
@@ -1512,13 +2026,13 @@ pub extern "C" fn efi_main(
                                                         iseg_n = 0;
                                                     }
                                                 } else {
-                                                    print_line(con_out, |l| {
+                                                    out.line(|l| {
                                                         l.push_str("init: size 帽 size=");
                                                         l.push_u32_dec(isize_ as u32);
                                                     });
                                                 }
                                             } else {
-                                                print_line(con_out, |l| {
+                                                out.line(|l| {
                                                     l.push_str("init: get_info r=0x");
                                                     let mut t = [0u8; 16];
                                                     l.push(fmt_u64_hex(r_igi as u64, &mut t));
@@ -1527,64 +2041,110 @@ pub extern "C" fn efi_main(
                                             // 判读边界外收句柄（同 kfile 面纪律）。
                                             unsafe { (ifile_ref.close)(ifile) };
                                         } else {
-                                            print_line(con_out, |l| l.push_str("init: absent"));
+                                            out.line(|l| l.push_str("init: absent"));
                                         }
                                         // 行 6（V-0b 刀 2）：引导视图解析——
                                         // kfile 缓冲就地借用（零拷贝），
+                                        // [3] LOADER_INITRD 终点 = INITRD.BIN 读完
+                                        // （或确认缺席）。
+                                        marks.mark(MS_INITRD, &clock, cntvct());
                                         // p_paddr 口径出段 + 入口（VMA 高半
                                         // 是链接视图，引导链按 paddr 落内存）。
                                         let kelf = unsafe {
                                             core::slice::from_raw_parts(kbuf as *const u8, fsize)
                                         };
-                                        match berry_loader::boot_parse(kelf, DRAM_BASE, DRAM_TOP)
+                                        match berry_loader::boot_parse(kelf, DRAM_BASE, DRAM_WINDOW_MAX)
                                         {
                                             Ok(bo) => {
-                                                print_line(con_out, |l| {
+                                                out.line(|l| {
                                                     l.push_str("elf: segs=");
                                                     l.push_u32_dec(bo.segments().len() as u32);
                                                     l.push_str(" entry=");
                                                     l.push_u64_hex(bo.entry);
                                                     l.push_str(" ok");
                                                 });
+                                                // B9 版本门：内核 ELF 带 PT_NOTE
+                                                //（名 BERRY、类型 4）且描述 ≥ 4 才认 v4；
+                                                // 读不到（老内核——或内核链接脚本
+                                                // 把 .note* 丢了）走 v3，行为与今天
+                                                // 逐字节相同。
+                                                let kernel_note = bootcfg::elf_note_u32(kelf, HANDOFF_NOTE_NAME, HANDOFF_NOTE_TYPE);
+                                                let version = handoff_version_for(kernel_note);
+                                                f0.v4 = version >= HANDOFF_VERSION;
+                                                // B5/B6：自取第 0 帧缓冲并画（只在 v4
+                                                // 且几何定得出时；分配失败 → 无第 0 帧，
+                                                // gop_* 照今天的 GOP 事实）；DMA 两页
+                                                // 给 EBS 后的 ramfb 编程与 scanout 复起。
+                                                // v4 刀3 P2 收口（真零分配）：headless
+                                                // 态整段跳过——不只关 paint，帧缓冲
+                                                // 与 DMA 全免（审计 §4.3 挂账：假无头
+                                                // 仍分配）。boot_face 随 handoff @312
+                                                // 交内核（消费面 = kernel 侧 fb 相真值，
+                                                // 与本段无耦合）。
+                                                if f0.v4 && f0.face != BOOT_FACE_HEADLESS {
+                                                    if let Some(g) = f0.geom {
+                                                        if let Some((pa, pages)) = Frame0::alloc_buffer(bs_ref, &g) {
+                                                            f0.buf_pa = pa;
+                                                            f0.buf_pages = pages;
+                                                        }
+                                                    }
+                                                    f0.dma_pa = Frame0::alloc_dma(bs_ref).unwrap_or(0);
+                                                    f0.paint();
+                                                }
+                                                // [1] LOADER_FRAME0 终点 = 第 0 帧画好。
+                                                marks.mark(MS_FRAME0, &clock, cntvct());
                                                 // 行 7（V-0b 刀 3）：段装载 +
-                                                // handoff v0（bs 签名已在行 3
-                                                // 前验过）；刀 4 起成功返
-                                                // handoff PA 直进终段——
-                                                // mmap + EBS + 整备跳 entry，
-                                                // 成功即接管（不归此臂）。
-                                                // A1-3b：init 分段描述符数组
-                                                //（行 5b 分段读入产物）随行入
-                                                // handoff v1。
-                                                if let Some(hpa) = load_kernel(
-                                                    unsafe { &*bs },
-                                                    con_out,
+                                                // handoff（bs 签名已在行 3 前验过）；
+                                                // 刀 4 起成功返 handoff PA 直进终段——
+                                                // mmap + EBS + 整备跳 entry，成功即接管
+                                                // （不归此臂）。A1-3b：init 分段描述符数组
+                                                //（行 5b 分段读入产物）随行入 handoff v1。
+                                                let log_pa = out.log_pa().unwrap_or(0);
+                                                let log_len = out.log_len();
+                                                let hpa = load_kernel(
+                                                    bs_ref,
+                                                    &mut out,
                                                     kbuf,
                                                     &bo,
-                                                    &gop_facts,
                                                     &isegs[..iseg_n],
                                                     &sig_facts,
                                                     slot_active,
-                                                ) {
+                                                    &f0,
+                                                    version,
+                                                    log_pa,
+                                                    log_len,
+                                                    &marks.ms,
+                                                );
+                                                // 段拷贝/回读已毕——kbuf 使命结束，
+                                                // 进终段前收池（装载败同路）。
+                                                unsafe { (bs_ref.free_pool)(kbuf) };
+                                                if let Some(hpa) = hpa {
                                                     final_boot(
-                                                        unsafe { &*bs },
-                                                        con_out,
+                                                        bs_ref,
+                                                        &mut out,
                                                         image_handle,
                                                         hpa,
                                                         &bo,
                                                         &isegs[..iseg_n],
-                                                        slot_active,
+                                                        &f0,
+                                                        &clock,
+                                                        &mut marks,
                                                     );
                                                 }
                                             }
                                             Err(e) => {
-                                                print_line(con_out, |l| {
+                                                // 解析败出口收池——kelf 借用已死。
+                                                unsafe { (bs_ref.free_pool)(kbuf) };
+                                                out.line(|l| {
                                                     l.push_str("elf: parse e=");
                                                     l.push_str(boot_err_name(e));
                                                 });
                                             }
                                         }
                                     } else {
-                                        print_line(con_out, |l| {
+                                        // 读败出口收池——错误路径不漏 FreePool。
+                                        unsafe { (bs_ref.free_pool)(kbuf) };
+                                        out.line(|l| {
                                             l.push_str("kfile: read got=");
                                             l.push_u32_dec(got as u32);
                                             l.push_str(" want=");
@@ -1595,7 +2155,7 @@ pub extern "C" fn efi_main(
                                         });
                                     }
                                 } else {
-                                    print_line(con_out, |l| {
+                                    out.line(|l| {
                                         l.push_str("kfile: alloc r=0x");
                                         let mut t = [0u8; 16];
                                         l.push(fmt_u64_hex(r_ap as u64, &mut t));
@@ -1604,13 +2164,13 @@ pub extern "C" fn efi_main(
                                     });
                                 }
                             } else {
-                                print_line(con_out, |l| {
+                                out.line(|l| {
                                     l.push_str("kfile: size 帽 size=");
                                     l.push_u32_dec(fsize as u32);
                                 });
                             }
                         } else {
-                            print_line(con_out, |l| {
+                            out.line(|l| {
                                 l.push_str("kfile: get_info r=0x");
                                 let mut t = [0u8; 16];
                                 l.push(fmt_u64_hex(r_gi as u64, &mut t));
@@ -1621,7 +2181,7 @@ pub extern "C" fn efi_main(
                         // 判读边界外收句柄（同 HELLO 面纪律）。
                         unsafe { (kfile_ref.close)(kfile) };
                     } else {
-                        print_line(con_out, |l| {
+                        out.line(|l| {
                             l.push_str("kfile: open r=0x");
                             let mut t = [0u8; 16];
                             l.push(fmt_u64_hex(r_kopen as u64, &mut t));
@@ -1635,30 +2195,144 @@ pub extern "C" fn efi_main(
                     // 直写 PL011 打出（刀 4：标记 = 含 EBS 全链真过）。
                     unsafe { (root_ref.close)(root) };
                 } else {
-                    print_line(con_out, |l| {
+                    out.line(|l| {
                         l.push_str("fs: open_volume r=0x");
                         let mut t = [0u8; 16];
                         l.push(fmt_u64_hex(r_vol as u64, &mut t));
                     });
                 }
             } else {
-                print_line(con_out, |l| {
+                out.line(|l| {
                     l.push_str("fs: sfs r=0x");
                     let mut t = [0u8; 16];
                     l.push(fmt_u64_hex(r_sfs as u64, &mut t));
                 });
             }
         } else {
-            print_line(con_out, |l| {
+            out.line(|l| {
                 l.push_str("fs: device null li r=0x");
                 let mut t = [0u8; 16];
                 l.push(fmt_u64_hex(r_li as u64, &mut t));
             });
         }
     } else {
-        print_line(con_out, |l| l.push_str("fs: bs absent"));
+        out.line(|l| l.push_str("fs: bs absent"));
     }
     EFI_SUCCESS
+}
+
+/// B1：`Timeout` 归零。GetVariable(L"Timeout", gEfiGlobalVariableGuid)：读到
+/// UINT16 的 0 就不动；读不到、长度不是 2、或不等于 0，就 SetVariable 成 UINT16
+/// 的 0（属性 NV、BS、RT）。任一失败忽略——下一靴再治，不打诊断行（splash 形
+/// 零新增串口行）。
+fn timeout_zero(rs: &efi_ext::EfiRuntimeServices) {
+    // L"Timeout"：UCS-2 + NUL。
+    let name: [u16; 8] = [0x54, 0x69, 0x6D, 0x65, 0x6F, 0x75, 0x74, 0x00];
+    let guid = efi_ext::EFI_GLOBAL_VARIABLE_GUID;
+    let mut val: u16 = 0xFFFF;
+    let mut size: usize = 2;
+    let r = unsafe {
+        (rs.get_variable)(
+            name.as_ptr(),
+            &guid,
+            core::ptr::null_mut(),
+            &mut size,
+            &mut val as *mut u16 as *mut c_void,
+        )
+    };
+    if r == EFI_SUCCESS && size == 2 && val == 0 {
+        return;
+    }
+    let zero: u16 = 0;
+    let attrs = efi_ext::EFI_VARIABLE_NON_VOLATILE | efi_ext::EFI_VARIABLE_BOOTSERVICE_ACCESS | efi_ext::EFI_VARIABLE_RUNTIME_ACCESS;
+    unsafe {
+        (rs.set_variable)(name.as_ptr(), &guid, attrs, 2, &zero as *const u16 as *const c_void);
+    }
+}
+
+/// B2 回退：枚举 SimpleFileSystem 句柄，逐卷根读 `BOOT.JSN`（至多 2 KiB），
+/// 容错解析 `"boot"` 键；第一个带键的卷即真值（启动器写在数据盘根）。没有
+/// 键、读失败、没有卷 → splash。
+fn boot_jsn_face(bs: &berry_efi::EfiBootServices) -> u32 {
+    let mut n: usize = 0;
+    let mut handles: *mut *mut c_void = core::ptr::null_mut();
+    let r = unsafe {
+        (bs.locate_handle_buffer)(
+            berry_efi::EFI_LOCATE_BY_PROTOCOL,
+            &EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID as *const _ as *mut _,
+            core::ptr::null_mut(),
+            &mut n,
+            &mut handles,
+        )
+    };
+    if r != EFI_SUCCESS || handles.is_null() {
+        return BOOT_FACE_SPLASH;
+    }
+    let mut face = BOOT_FACE_SPLASH;
+    for i in 0..n.min(16) {
+        let h = unsafe { *handles.add(i) };
+        if h.is_null() {
+            continue;
+        }
+        let mut sfs: *mut c_void = core::ptr::null_mut();
+        let r_sfs = unsafe {
+            (bs.handle_protocol)(h, &EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID as *const _ as *mut _, &mut sfs)
+        };
+        if r_sfs != EFI_SUCCESS || sfs.is_null() {
+            continue;
+        }
+        let sfs_ref = unsafe { &*(sfs as *mut EfiSimpleFileSystemProtocol) };
+        let mut root: *mut EfiFileProtocol = core::ptr::null_mut();
+        if unsafe { (sfs_ref.open_volume)(sfs as *mut _, &mut root) } != EFI_SUCCESS || root.is_null() {
+            continue;
+        }
+        let root_ref = unsafe { &*root };
+        let mut name16 = [0u16; 16];
+        let name = utf16_encode_bytes(b"BOOT.JSN", &mut name16);
+        let mut file: *mut EfiFileProtocol = core::ptr::null_mut();
+        let r_open = unsafe { (root_ref.open)(root, &mut file, name.as_ptr(), EFI_FILE_MODE_READ, 0) };
+        if r_open == EFI_SUCCESS && !file.is_null() {
+            let file_ref = unsafe { &*file };
+            let mut info_buf = [0u8; 256];
+            let mut info_len = info_buf.len();
+            let r_gi = unsafe {
+                (file_ref.get_info)(
+                    file,
+                    &EFI_FILE_INFO_GUID as *const _,
+                    &mut info_len,
+                    info_buf.as_mut_ptr() as *mut c_void,
+                )
+            };
+            if r_gi == EFI_SUCCESS && info_len >= 80 {
+                let fsize = file_info_file_size(&info_buf).unwrap_or(0) as usize;
+                if fsize > 0 && fsize <= bootcfg::LOADER_LOG_CAP {
+                    let mut buf = [0u8; bootcfg::LOADER_LOG_CAP];
+                    let mut got = 0usize;
+                    let mut r_rd = EFI_SUCCESS;
+                    while got < fsize {
+                        let mut chunk = fsize - got;
+                        r_rd = unsafe {
+                            (file_ref.read)(file, &mut chunk, buf.as_mut_ptr().add(got) as *mut c_void)
+                        };
+                        if r_rd != EFI_SUCCESS || chunk == 0 {
+                            break;
+                        }
+                        got += chunk;
+                    }
+                    if r_rd == EFI_SUCCESS && got == fsize && boot_jsn_key(&buf[..got]).is_some() {
+                        face = boot_jsn_key(&buf[..got]).unwrap_or(BOOT_FACE_SPLASH);
+                        unsafe { (file_ref.close)(file) };
+                        unsafe { (root_ref.close)(root) };
+                        break;
+                    }
+                }
+            }
+            unsafe { (file_ref.close)(file) };
+        }
+        unsafe { (root_ref.close)(root) };
+    }
+    unsafe { (bs.free_pool)(handles as *mut c_void) };
+    face
 }
 
 #[cfg(test)]
@@ -1677,6 +2351,58 @@ mod tests {
         );
     }
 
+    /// 开机双模式：三面常量钉板（与 hofface/src/lib.rs 的字面值逐项相同——
+    /// 漂移在宿主测试期炸响）。
+    #[test]
+    fn handoff_v4_constants_pinned() {
+        assert_eq!(super::HANDOFF_MAGIC, 0x4252_5948);
+        assert_eq!(super::HANDOFF_VERSION, 4);
+        assert_eq!(super::HANDOFF_SIZE, 384);
+        assert_eq!(super::SEGS_BASE_OFF_V4, 384);
+        assert_eq!(super::SEGS_BASE_OFF_V3, 232);
+        assert_eq!(core::mem::size_of::<super::BerryHandoff>(), 232);
+        assert_eq!(core::mem::size_of::<super::BerryHandoffV4>(), 384);
+        assert_eq!((super::HANDOFF_NOTE_NAME, super::HANDOFF_NOTE_TYPE), (b"BERRY".as_slice(), 4));
+        assert_eq!(super::INIT_SEGS_MAX, 32);
+    }
+
+    /// B9 版本门：注记 ≥ 4 写 4；读不到或更小写 3（同盘任一槽内核认的版本
+    /// 不得低于写出版本）。
+    #[test]
+    fn handoff_version_gate() {
+        assert_eq!(super::handoff_version_for(Some(4)), 4);
+        assert_eq!(super::handoff_version_for(Some(5)), 4, "内核认得更多也只写自家上限");
+        assert_eq!(super::handoff_version_for(Some(3)), 3);
+        assert_eq!(super::handoff_version_for(Some(0)), 3);
+        assert_eq!(super::handoff_version_for(None), 3);
+    }
+
+    /// EFI 内存图生产端：按固件步长读三个消费字段，不读填充，也不要求
+    /// 描述符按 8 字节对齐。
+    #[test]
+    fn reads_memdesc_tuple_without_padding() {
+        use core::mem::MaybeUninit;
+
+        #[repr(align(8))]
+        struct Map([MaybeUninit<u8>; 2 * 48]);
+        for stride in [40, 41, 48] {
+            let mut map = Map([MaybeUninit::uninit(); 2 * 48]);
+            let start = 0x4000_5000u64;
+            let mut put = |off: usize, bytes: &[u8]| {
+                for (dst, src) in map.0[stride + off..][..bytes.len()].iter_mut().zip(bytes) {
+                    dst.write(*src);
+                }
+            };
+            put(0, &4u32.to_ne_bytes());
+            put(8, &start.to_ne_bytes());
+            put(24, &2u64.to_ne_bytes());
+
+            // SAFETY: 第二条描述符的三个字段已在缓冲内初始化。
+            let got = unsafe { super::memdesc_tuple_at(map.0.as_ptr().cast(), stride, 1) };
+            assert_eq!(got, (4, start, 2), "stride={stride}");
+        }
+    }
+
     /// V-6a：行字节数换算界检面——fmt≤2 定宽 ×4；BltOnly/非规范/溢出
     /// 一律缺席（宁缺勿猜：错误的 stride 比缺席更伤 fbcon）。
     #[test]
@@ -1688,5 +2414,135 @@ mod tests {
         assert_eq!(super::gop_stride_bytes(800, 4), None); // 非规范 fmt
         assert_eq!(super::gop_stride_bytes(0x4000_0000, 1), None); // 乘 4 溢出宁可缺席
         assert_eq!(super::gop_stride_bytes(0, 1), Some(0)); // ppsl=0 原样收 0——几何零值由快照消费面界检
+    }
+
+    // ---- 自主巡检（2026-12-08）：交给固件的 UTF-16 串必须以 NUL 收尾 ----
+    //
+    // 期望值手算：`Out::line` 的 UTF-16 缓冲是 96 槽，行组装器的容量是 128 字节、行尾再补
+    // CRLF——正文到 94 字节就占满 96 槽。
+
+    type Text = berry_efi::EfiSimpleTextOutputProtocol;
+
+    /// 假 `OutputString` 看到的串长：在调用方缓冲的头 96 格里找 NUL，找不到记 `usize::MAX`。
+    static SEEN_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+    unsafe extern "C" fn fake_output_string(_: *mut Text, s: *const u16) -> berry_efi::EfiStatus {
+        // SAFETY: 只读调用方缓冲自己的 96 格，不多读一格。
+        let units = unsafe { core::slice::from_raw_parts(s, 96) };
+        let seen = units.iter().position(|&u| u == 0).unwrap_or(usize::MAX);
+        SEEN_LEN.store(seen, std::sync::atomic::Ordering::SeqCst);
+        berry_efi::EFI_SUCCESS
+    }
+
+    unsafe extern "C" fn stub_flag(_: *mut Text, _: bool) -> berry_efi::EfiStatus {
+        berry_efi::EFI_SUCCESS
+    }
+
+    unsafe extern "C" fn stub_str(_: *mut Text, _: *const u16) -> berry_efi::EfiStatus {
+        berry_efi::EFI_SUCCESS
+    }
+
+    unsafe extern "C" fn stub_usize(_: *mut Text, _: usize) -> berry_efi::EfiStatus {
+        berry_efi::EFI_SUCCESS
+    }
+
+    unsafe extern "C" fn stub_pair(_: *mut Text, _: usize, _: usize) -> berry_efi::EfiStatus {
+        berry_efi::EFI_SUCCESS
+    }
+
+    unsafe extern "C" fn stub_mode(
+        _: *mut Text,
+        _: usize,
+        _: *mut usize,
+        _: *mut usize,
+    ) -> berry_efi::EfiStatus {
+        berry_efi::EFI_SUCCESS
+    }
+
+    unsafe extern "C" fn stub_bare(_: *mut Text) -> berry_efi::EfiStatus {
+        berry_efi::EFI_SUCCESS
+    }
+
+    /// 假 ConOut：只有 `OutputString` 会数串长，其余槽不调。
+    fn fake_con_out() -> Text {
+        Text {
+            reset: stub_flag,
+            output_string: fake_output_string,
+            test_string: stub_str,
+            query_mode: stub_mode,
+            set_mode: stub_usize,
+            set_attribute: stub_usize,
+            clear_screen: stub_bare,
+            set_cursor_position: stub_pair,
+            enable_cursor: stub_flag,
+            mode: core::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn utf16_encode_bytes_reserves_the_nul_slot() {
+        // 缓冲故意不预清零：NUL 不靠初值。
+        let mut buf = [0xFFFFu16; 8];
+        assert_eq!(super::utf16_encode_bytes(b"AB", &mut buf), &[65, 66]);
+        assert_eq!(buf, [65, 66, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF]);
+        // 写满：8 槽至多 7 个字符，第 8 格是 NUL（旧形写满 8 格、不留零）。
+        assert_eq!(
+            super::utf16_encode_bytes(b"ABCDEFGHIJ", &mut buf),
+            &[65, 66, 67, 68, 69, 70, 71]
+        );
+        assert_eq!(buf, [65, 66, 67, 68, 69, 70, 71, 0]);
+        // 文件名缓冲同律：13 槽收 12 字符的 8.3 名（BOOTCTL1.DAT），第 13 格是 NUL。
+        let mut name16 = [0xFFFFu16; 13];
+        assert_eq!(super::utf16_encode_bytes(b"BOOTCTL1.DAT", &mut name16).len(), 12);
+        assert_eq!(name16[12], 0);
+        // 空串：首格即 NUL。
+        let mut one = [0xFFFFu16; 1];
+        assert_eq!(super::utf16_encode_bytes(b"", &mut one), &[] as &[u16]);
+        assert_eq!(one, [0]);
+        // 放不下任何字符的单格缓冲：不写、不炸，留 NUL。
+        assert_eq!(super::utf16_encode_bytes(b"A", &mut one), &[] as &[u16]);
+        assert_eq!(one, [0]);
+    }
+
+    #[test]
+    fn out_line_hands_firmware_a_terminated_string() {
+        let con_out = fake_con_out();
+        // （行正文字节数，固件看到的串长）：正文加 CRLF，至多 95——第 96 格恒是 NUL。
+        // 94 是旧形的断口：正文 94 加 CRLF 正好占满 96 槽，旧形没有零、固件读出界。
+        for (body, seen) in [(0usize, 2usize), (2, 4), (93, 95), (94, 95), (128, 95), (160, 95)] {
+            let mut out = super::Out::new(&con_out, None, None);
+            out.line(|l| {
+                for _ in 0..body {
+                    l.push(b"a");
+                }
+            });
+            assert_eq!(SEEN_LEN.load(std::sync::atomic::Ordering::SeqCst), seen, "正文 {body} 字节");
+        }
+    }
+
+    // ---- 对拍存活分诊补钉（2026-12-09）：空缓冲与厂商串的长帽 ----
+
+    #[test]
+    fn utf16_encode_bytes_tolerates_an_empty_buffer() {
+        // 零槽缓冲：容量是「长度减一」的饱和减——不写、不炸。
+        let mut none: [u16; 0] = [];
+        assert!(super::utf16_encode_bytes(b"A", &mut none).is_empty());
+    }
+
+    #[test]
+    fn ucs2_cstr_slice_stops_at_nul_or_the_cap() {
+        // SAFETY: 缓冲在测试期内常驻，65 格覆盖读到的每一格（帽 64 之外多留一格）。
+        unsafe {
+            let mut buf = [0u16; 65];
+            assert_eq!(super::ucs2_cstr_slice(buf.as_ptr()), &[] as &[u16], "空串");
+            buf[..3].copy_from_slice(&[0x41, 0x42, 0]);
+            assert_eq!(super::ucs2_cstr_slice(buf.as_ptr()), &[0x41, 0x42], "NUL 之后的内容不看");
+            // 64 格全非零、没有 NUL：恰取帽 64 格，不越界去找零（第 65 格虽也非零，
+            // 多读一格就会把长度算成 65）。
+            for slot in &mut buf[..] {
+                *slot = 0x41;
+            }
+            assert_eq!(super::ucs2_cstr_slice(buf.as_ptr()).len(), 64);
+        }
     }
 }

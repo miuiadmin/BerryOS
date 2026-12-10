@@ -439,7 +439,7 @@ pub fn check_manifest_text(text: &str) -> Result<ManifestView<'static>, Reject> 
     };
     let mut fs = None;
     let mut net = None;
-    for (key, vocab, code) in [("fs", &["rootfs"][..], "manifest.fs.vocab"), ("net", &["client"][..], "manifest.net.vocab")] {
+    for (key, vocab, code) in [("fs", &crate::FS_SCOPES[..], "manifest.fs.vocab"), ("net", &crate::NET_SCOPES[..], "manifest.net.vocab")] {
         if let Some(v) = get(&doc, &format!("capabilities.{key}")) {
             match v {
                 Val::Arr(a) if a.len() == 1 => match as_str(&a[0]) {
@@ -652,6 +652,8 @@ mod gate_tests {
         assert_eq!(v.id, "x.y-z_1");
         assert!(v.console);
         assert_eq!(v.fs, Some("rootfs"));
+        let app_data_m = m(BASE, &[("console = false\n", "console = true\nfs = [\"$appdata\"]\n")]);
+        assert_eq!(check_manifest_text(&app_data_m).unwrap().fs, Some("$appdata"));
         assert_eq!(v.net, Some("client"));
         assert_eq!(v.stack_pages, 64);
         assert_eq!(v.compat, Some(((0, 0, 1), (0, 0, 9), (0, 1, 0))));

@@ -21,12 +21,17 @@ license = "Apache-2.0"
 [workspace]
 
 [dependencies]
-berry-libc = { path = "../../berry-libc" }
+# heap-4m（guifbd/launcher/camera/photos 先例）：FAT16 大卷（至 2GiB）的 FAT 镜像
+# 最大 128KiB + 根目录至 32KiB + 单簇缓存至 32KiB + 暂存与 STATFS 复扫，按需 ZFOD
+# 提交，小卷常驻运存不变、大卷留足余量。
+berry-libc = { path = "../../berry-libc", features = ["heap-4m"] }
 berry-sys = { path = "../../berry-sys" }
 berry-fsproto = { path = "../../berry-fsproto" }
 berry-blkproto = { path = "../../berry-blkproto" }
 berry-fatfs = { path = "../../berry-fatfs" }
 berry-fstree = { path = "../../berry-fstree" }
+# 开机双模式：0x43 投递臂的阶段号常量（SYS_FS），与 berry-bootprogress::stage 同值互钉。
+berry-telface = { path = "../../../telface" }
 
 [profile.release]
 opt-level = "z"

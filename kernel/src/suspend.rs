@@ -44,7 +44,10 @@ impl Drop for SuspendTok {
                 (*p.as_ptr()).obj.as_process().map(|pr| pr.freeze_depth).unwrap_or(0)
             }),
             SuspendTarget::Thread(t) => (berry_susface::TargetKind::Thread, unsafe {
-                (*t.as_ptr()).obj.as_thread_mut().map(|th| th.freeze_depth).unwrap_or(0)
+                match &(*t.as_ptr()).obj {
+                    crate::handle::KernelObj::Thread(th) => th.freeze_depth,
+                    _ => 0,
+                }
             }),
         };
         let eff = berry_susface::drop_effect(&berry_susface::DropInput { kind, freeze_depth: depth });

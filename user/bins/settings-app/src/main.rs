@@ -170,7 +170,7 @@ fn main() {
 
     // —— 设置页 UI（soft 渲）：TopBar 带 + Display/Sound/Boot 三组行。
     //    几何档：big（1080×1920）vs 紧凑（800×600）——launcher 同判据。
-    let big = w >= 600 && h >= 1800;
+    let big = berry_guiproto::big_tier(w as u32, h as u32);
     let topbar_h: i32 = if big { 168 } else { 56 };
     let row_h: i32 = if big { 144 } else { 48 };
     let pad: i32 = if big { 48 } else { 16 };

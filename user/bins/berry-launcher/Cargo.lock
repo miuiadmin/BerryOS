@@ -14,7 +14,10 @@ dependencies = [
  "berry-gfx",
  "berry-guiproto",
  "berry-layout",
+ "berry-locale",
+ "berry-prefs",
  "berry-sys",
+ "berry-tzdb",
  "berry-ui",
 ]
 
@@ -44,6 +47,7 @@ name = "berry-gfx"
 version = "0.2.0"
 dependencies = [
  "berry-fbcon",
+ "berry-tierface",
 ]
 
 [[package]]
@@ -64,7 +68,11 @@ dependencies = [
  "berry-guiproto",
  "berry-layout",
  "berry-libc",
+ "berry-locale",
+ "berry-prefs",
  "berry-sys",
+ "berry-telface",
+ "berry-tzdb",
  "berry-ui",
 ]
 
@@ -91,6 +99,10 @@ name = "berry-lifecycle"
 version = "0.2.0"
 
 [[package]]
+name = "berry-locale"
+version = "0.2.0"
+
+[[package]]
 name = "berry-manifest"
 version = "0.2.0"
 
@@ -101,6 +113,15 @@ version = "0.2.0"
 [[package]]
 name = "berry-netdproto"
 version = "0.2.0"
+
+[[package]]
+name = "berry-prefs"
+version = "0.2.0"
+dependencies = [
+ "berry-guiproto",
+ "berry-locale",
+ "berry-tzdb",
+]
 
 [[package]]
 name = "berry-signal"
@@ -123,7 +144,19 @@ name = "berry-telface"
 version = "0.2.0"
 
 [[package]]
+name = "berry-text"
+version = "0.2.0"
+
+[[package]]
+name = "berry-tierface"
+version = "0.2.0"
+
+[[package]]
 name = "berry-tls"
+version = "0.2.0"
+
+[[package]]
+name = "berry-tzdb"
 version = "0.2.0"
 
 [[package]]
@@ -132,6 +165,7 @@ version = "0.2.0"
 dependencies = [
  "berry-gfx",
  "berry-guiproto",
+ "berry-text",
 ]
 
 [[package]]

@@ -18,15 +18,21 @@
 
 use crate::paging::*;
 use crate::{
-    GICD_BASE, KERNEL_VA_BASE, RAM_BASE, RAM_TOP, UART0_BASE, VIRTIO_MMIO0_PA, VIRTIO_MMIO_LEN,
+    GICD_BASE, GICR_BASE, GICR_SIZE, KERNEL_VA_BASE, RAM_BASE, RAM_TOP, UART0_BASE,
+    VIRTIO_MMIO0_PA, VIRTIO_MMIO_LEN,
 };
-use berry_asidface::{tcr_as_config, ASID_SHIFT};
+use berry_asidface::{contextidr_decode, contextidr_encode, tcr_as_config, ASID_SHIFT, TCR_AS_BIT};
 use berry_memface::{cache_line_span, ctr_dmin_line, ctr_pou_plan, IcachePolicy};
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
-/// 每核当前硬件 `TTBR0_EL1` 激活的 ASID 快照（供 `AsidAllocator` 钉死防撞）。
-static ACTIVE_CPU_ASID: [AtomicU16; 2] = [AtomicU16::new(0), AtomicU16::new(0)];
+/// Lock Model #62 Wave 2L：将每核当前 `TTBR0_EL1` 激活 ASID 镜像扩至 16 核 × 64B 缓存行对齐，
+/// 彻底消除每次上下文切换时的跨核伪共享并支持 4/8/16 核 SMP ASID 钉死防撞。
+#[repr(align(64))]
+struct AlignedCpuAsid(AtomicU16);
+
+static ACTIVE_CPU_ASID: [AlignedCpuAsid; crate::smp::MAX_CPUS_V2] =
+    [const { AlignedCpuAsid(AtomicU16::new(0)) }; crate::smp::MAX_CPUS_V2];
 
 /// 免失效激活档（P0-3 `activate_ttbr0_keep_tlb`）可信度：`true` = 虚拟化层
 /// 不环回 TTBR0 的 ASID 位域（QEMU HVF 实测形态——Hypervisor 自管 guest
@@ -81,6 +87,9 @@ const RETIRE_IDENTITY: bool = true;
 /// TCR_EL1：4KiB granule、39-bit VA（T0SZ=T1SZ=25）、inner shareable、WB 页表走查、IPS=0。
 ///
 /// 逐字段拼（cortex-a72 / ARMv8.0）。TG1 编码与 TG0 不同（4KiB: TG0=00、TG1=10）。
+/// AS 位（bit 36）不在此常量内——[`enable_mmu`] 写入时按 `ID_AA64MMFR0_EL1.ASIDBits`
+/// 运行期或入（`tcr_as_config` 第二元；mm 总体设计第二节第 1 项：分配器位宽与硬件
+/// 解释宽度是同一探测值的两个消费者）。
 const TCR_EL1: u64 = (25 << 0) // T0SZ
     | (0b01 << 8)  // IRGN0（页表走查 inner WB）
     | (0b01 << 10) // ORGN0
@@ -142,12 +151,25 @@ pub unsafe extern "C" fn build_boot_pt() {
     ];
     for pa in dev_blocks {
         let idx = (pa >> 21) & L2_INDEX_MASK;
-        (&raw mut (*l2_low).0[idx]).write_volatile(block_descriptor(pa, ATTR_DEVICE, SH_NONE));
+        (&raw mut (*l2_low).0[idx]).write_volatile(block_descriptor_xn(pa, ATTR_DEVICE, SH_NONE));
+    }
+
+    // GICv3 redistributor 整窗（QEMU `virt` `dumpdtb`：0x080A_0000 + 0xF6_0000
+    // = 0x0900_0000）——16 核槽距 0x20000 全落在 [0x0800_0000, 0x0900_0000)
+    // 的 8 个 2MiB Device 块内。首块与 GICD 块重合（同描述符幂等覆写），
+    // 后 7 块是 GICv3 专属新增——GICv2 机型写同值无副作用（该区域本就保留）。
+    let gicr_lo = GICR_BASE & !(TWO_MB - 1);
+    let gicr_hi = (GICR_BASE + GICR_SIZE + TWO_MB - 1) & !(TWO_MB - 1);
+    let mut pa = gicr_lo;
+    while pa < gicr_hi {
+        let idx = (pa >> 21) & L2_INDEX_MASK;
+        (&raw mut (*l2_low).0[idx]).write_volatile(block_descriptor_xn(pa, ATTR_DEVICE, SH_NONE));
+        pa += TWO_MB;
     }
 
     // RAM L2：[RAM_BASE, RAM_TOP) 逐 2MiB Normal 块（identity）。
-    // BOOT_L2_RAM 由 L1[1] 指向，覆盖 [0x4000_0000, 0x8000_0000)；
-    // pa>>21 & 0x1FF 对 [RAM_BASE, RAM_TOP) 恰落在 [0, 64)。
+    // BOOT_L2_RAM 由 L1[1] 指向，覆盖 [0x4000_0000, 0x8000_0000)（恰 1GiB）；
+    // pa>>21 & 0x1FF 对 [RAM_BASE, RAM_TOP) 恰落在 [0, 512)。
     //
     // K-2：本循环与上方 dev_blocks 循环**必须 volatile 标量写**——release（fat LTO
     // +O3）把全展开后的 64 个编译期常量描述符折叠成 .rodata.cst16 常量池（匿名
@@ -181,7 +203,9 @@ pub unsafe extern "C" fn build_boot_pt() {
 #[link_section = ".text.boot"]
 unsafe extern "C" fn enable_mmu() {
     write_mair_el1(MAIR_EL1);
-    write_tcr_el1(TCR_EL1);
+    // AS 位随 `ID_AA64MMFR0_EL1.ASIDBits`（16 位机置位）——读与判定全内联（本函数
+    // 在开 MMU 之前执行，不得出现高半调用与新 ADRP 目标）。
+    write_tcr_el1(TCR_EL1 | tcr_as_config(read_id_aa64mmfr0_el1()).1);
     // TTBR0 = 身份表（临时，2b-2 退役）；TTBR1 = 高半内核表（2b-0 起）。
     // 表在 .bss.boot 低半（VMA==PA），地址即 PA——2b-2 后新增表才需 virt_to_phys。
     write_ttbr0_el1((&raw const BOOT_L1) as u64);
@@ -207,11 +231,16 @@ pub(crate) fn kva_alias_probe() -> bool {
     let va = (&raw const PROBE_MAGIC) as usize;
     // SAFETY: 只读自身静态量（Normal 直映），读无副作用。
     let ram_ok = unsafe { (va as *const u64).read_volatile() } == PROBE_MAGIC;
-    const GICD_PIDR2: usize = GICD_BASE + 0x0FE8;
+    // 版本判定走 GICD_TYPER（两版都在 0x004，读安全）：
+    // GICv3 QEMU 机型 bits[25:24] 恒 0b11；GICv2 恒 0。
     // SAFETY: 只读外设 ID 寄存器（高半 Device 块；翻译坏则异常挂死，即失败信号）。
-    let pidr2 = unsafe { crate::mmio::read(KERNEL_VA_BASE + GICD_PIDR2) };
-    // PIDR2 bits[7:4] = 架构修订号，GICv2 = 0b0010（ARM IHI 0048）。
-    let gic_ok = (pidr2 >> 4) & 0xf == 0b0010;
+    let typer = unsafe { crate::mmio::read(KERNEL_VA_BASE + GICD_BASE + 0x004) };
+    let is_v3 = typer & (0b11 << 24) == (0b11 << 24);
+    let pidr2_off = if is_v3 { 0x0FFE8 } else { 0x0FE8 };
+    let pidr2 = unsafe { crate::mmio::read(KERNEL_VA_BASE + GICD_BASE + pidr2_off) };
+    // PIDR2 bits[7:4] = 架构修订号（GICv2 = 0b0010、GICv3 = 0b0011）。
+    let want_rev = if is_v3 { 0b0011 } else { 0b0010 };
+    let gic_ok = (pidr2 >> 4) & 0xf == want_rev;
     ram_ok && gic_ok
 }
 
@@ -226,7 +255,22 @@ pub(crate) fn asid_bits() -> u32 {
     tcr_as_config(v).0
 }
 
-/// ASID 在 TTBR0 / `tlbi aside1` 操作数里的移位量：16 位 → [63:48]、8 位 → [63:56]
+/// 读回 `TCR_EL1` 原值——[`enable_mmu`] 写入值的读面（启动自检比对用）。
+pub fn tcr_el1() -> u64 {
+    let v: u64;
+    // SAFETY: 只读系统寄存器。
+    unsafe { asm!("mrs {0}, tcr_el1", out(reg) v, options(nostack, preserves_flags)) };
+    v
+}
+
+/// `TCR_EL1.AS`（bit 36）读回：`true` = 硬件按 16 位解释 ASID。mm 总体设计第二节
+/// 第 1 项的启动自检「`asid_bits()` 等于 16 当且仅当本位为 1」的读点（消费点 =
+/// 内核 `aspace::try_alloc_asid` 首调用与 ktest 样本）。
+pub fn tcr_as_set() -> bool {
+    tcr_el1() & TCR_AS_BIT != 0
+}
+
+/// ASID 在 TTBR0 / `tlbi aside1` 操作数里的移位量：16 位 → [63:48]、8 位 → [55:48]
 /// （TCR.A1=0：硬件 ASID 取自 TTBR0，与 TCR.AS=0 的 8 位取位一致）。
 /// F0-2：ARMv8-A `TTBR0_EL1` 与 `TLBI ASIDE1*` 的 ASID 起始位恒为 bit 48
 /// （8 位模式用 `[55:48]`，16 位模式 `TCR_EL1.AS=1` 用 `[63:48]`；修复此前 8 位错移 56 缺陷）。
@@ -235,12 +279,15 @@ const fn asid_shift() -> u32 {
     ASID_SHIFT
 }
 
-/// 返回双核当前在硬件 `TTBR0_EL1` 上激活的 ASID 快照（供分配器钉死防撞）。
-pub fn active_cpu_asids() -> [u16; 2] {
-    [
-        ACTIVE_CPU_ASID[0].load(Ordering::Acquire),
-        ACTIVE_CPU_ASID[1].load(Ordering::Acquire),
-    ]
+/// 返回全部在线核当前在硬件 `TTBR0_EL1` 上激活的 ASID 快照
+/// （Wave 2BC 起全域 16 槽——旧 `[u16; 2]` 形在 4..16 核上会漏掉 CPU2+ 的
+/// 钉死号，ASID 分配器与页表帧回收的 I3 判据因此误判可复用）。
+pub fn active_cpu_asids() -> [u16; crate::smp::MAX_CPUS_V2] {
+    let mut out = [0u16; crate::smp::MAX_CPUS_V2];
+    for (cpu, slot) in ACTIVE_CPU_ASID.iter().enumerate() {
+        out[cpu] = slot.0.load(Ordering::Acquire);
+    }
+    out
 }
 
 /// 按 ASID 失效（`tlbi aside1is`；IS 口径——单核下与非 IS 等价，多核语义先立对）。
@@ -318,27 +365,44 @@ unsafe fn activate_ttbr0_regs(ttbr0_pa: usize, asid: u16) {
     } else {
         ttbr0_pa
     };
-    let cpu = crate::smp::cpu_id();
-    if cpu < ACTIVE_CPU_ASID.len() {
-        ACTIVE_CPU_ASID[cpu].store(asid, Ordering::Release);
-    }
     let shift = asid_shift();
     let ttbr = (asid as u64) << shift | table as u64;
     write_ttbr0_el1(ttbr);
     // CONTEXTIDR_EL1：PROCID = asid（软件镜像 + trace 关联；写后必跟 isb 保证同核后继 mrs 立即可见）。
+    // 编码单源 berry-asidface（号直接落 PROCID 低 16 位——ARMv8.0 的 PROCID 是 24 位，整个号放得进）。
     asm!(
         "msr contextidr_el1, {0}",
-        in(reg) (asid as u64) << 13,
+        in(reg) contextidr_encode(asid),
         options(nostack, preserves_flags)
     );
     isb();
+    // 镜像**后置**于硬件切换的上下文同步点（页表帧回收刀 K1a 第 6 件）：
+    // 读者 Acquire 见新号 ⇒ 本核 TTBR0 已切到新表（isb 保证后续指令不再用
+    // 旧翻译，其后才发布的镜像不可能先于切换可见）。这是页表帧归还判据 I3
+    // 的正确性前提——「某号不在任一核镜像里 = 无核 TTBR0 在该号的表上」。
+    // 原位（isb 之前）留有几条指令的窗：读者会看到「新号加旧 TTBR0」。
+    // 反向窗（硬件已切、镜像仍是旧号）对两类读者无害：①窗内硬件刚载入的
+    // 新号属正在被激活的活树——其 root Vmar 被运行任务经 Process 钉着，
+    // 结构性不可能同时进入归还判定；②窗内镜像多报的旧号此刻仍在用（它
+    // 刚被换下——号随表帧归还才放，而归还在镜像仍报它时不会发生），故对
+    // 归还判定与分配器钉死掩码只是偏保守（多延迟一拍、少发一个仍在用的
+    // 号），不会跳过任何空闲号，也不会多发任何在用号。两条 `asm!` 均未
+    // 声明 `nomem`，本 store 不会被编译器提到 TTBR0 写入之前。
+    let cpu = crate::smp::cpu_id();
+    if cpu < ACTIVE_CPU_ASID.len() {
+        ACTIVE_CPU_ASID[cpu].0.store(asid, Ordering::Release);
+    }
 }
 
 /// 激活任务地址空间（**免失效档**）：寄存器面同 [`activate_ttbr0`]，但跳过
 /// `tlbi aside1is`+`dsb ish`。调用方合同（P0-3 激活代数消费律）：本核上次
 /// 激活该 ASID 以来**回卷代数未变**——该号在本核 TLB 里的项全为有效项
-///（改叶路径自带按号失效 + 广播；同号复用只经回卷，回卷路径自带全量失效
-/// 且使代数前进）。违约 = 同号旧映射可能残留（§5.1 坑「TLB」）。
+/// （改叶路径自带按号失效 + 广播；同号复用的安全依据**不是**「只经回卷」
+/// ——分配器的 `free` 直接清位图位且不回退游标，跨回卷存活的号迟释放后
+/// 会被前向扫描不经回卷重发〔`rolled=false`〕。真正的依据是上一代持有者
+/// 的根 Vmar `Drop`：整树清零后 `tlbi aside1is`〔Inner Shareable 域广播，
+/// 内含 `dsb ish`〕加 SGI 全核全量失效，把该号的旧项清在前；回卷 quiesce
+/// 只是回卷路径上的兜底）。违约 = 同号旧映射可能残留（§5.1 坑「TLB」）。
 ///
 /// **虚化降级**（2026-11-15 北极星审计修第三刀）：[`ASID_TLB_UNTRUSTED`]
 /// 置位（TTBR0 ASID 位域读回不环回——QEMU HVF 形虚拟化）时**整档退化为
@@ -376,6 +440,47 @@ pub(crate) fn current_ttbr1_pa() -> usize {
     ttbr as usize & 0x0000_FFFF_FFFF_F000
 }
 
+/// Wave 0 W0-8b：在内核高半 `TTBR1_EL1` 根表 `L1[l1_idx]` 挂接一张 L2 表（如 `l1_idx = 2`
+/// 用于 `0xFFFF_FF80_8000_0000` 起的带守卫页内核栈 vmalloc 窗）。
+///
+/// # Safety
+/// `l1_idx` 须在 2..512 之间且尚未被占用；`l2_pa` 须为 4KiB 对齐、已清零的常驻物理页。
+pub unsafe fn ttbr1_install_l2(l1_idx: usize, l2_pa: usize) {
+    debug_assert!((2..PTES_PER_TABLE).contains(&l1_idx));
+    debug_assert_eq!(l2_pa & 0xFFF, 0);
+    let l1 = (current_ttbr1_pa() + KERNEL_VA_BASE) as *mut u64;
+    // SAFETY: 表项清零完毕，先屏障再写 L1 项并再屏障。
+    unsafe {
+        dsb_ish();
+        l1.add(l1_idx).write_volatile(table_descriptor(l2_pa));
+        dsb_ish();
+        isb();
+    }
+}
+
+/// Wave 0 W0-8b：Inner Shareable 域单页内核高半 VA TLB 失效（`tlbi vaae1is`）。
+#[inline]
+pub fn tlbi_vaae1is(va: usize) {
+    let arg = (va as u64 >> 12) & 0x0000_0FFF_FFFF_FFFF;
+    // SAFETY: 特权 TLB 维护指令，EL1 安全执行，无内存副作用。
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi vaae1is, {0}",
+            "dsb ish",
+            "isb",
+            in(reg) arg,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Wave 0 W0-8b：构造 EL1 可读写、双禁执行（`AP_EL1_RW | PXN | UXN`）的 4KiB 内核页描述符。
+#[inline(always)]
+pub const fn page_descriptor_kernel_rw_xn(pa: usize) -> u64 {
+    page_descriptor_kernel(pa, AP_EL1_RW, PXN | UXN)
+}
+
 /// S-4 4-2：当前 ASID——syscall copy 链读者解析 per-AS PT 锁的键；demand
 /// 探针（`dpg::probe`）asid 反查同源。与 [`current_ttbr0_pa`] 同一激活窗
 /// （EL0 syscall 不切 AS，天然 = 调用者 ASID，同窗一致键）。
@@ -386,15 +491,38 @@ pub(crate) fn current_ttbr1_pa() -> usize {
 /// 落 [63:56]，`>>48` 读出的是 `asid<<8`（错键）；②HVF 对 TTBR0_EL1 读回
 /// **丢弃 ASID 位域**（实测写 `1<<56|table` 读回 `0|table`——Hypervisor 自管
 /// shadow TLB 的 ASID，寄存器读面不回真值）。CONTEXTIDR 是激活面
-/// [`activate_ttbr0_regs`] 每次同窗写入的软件镜像（`asid<<13` 编码，
-/// 8 位号 ≤255 时 `<<13` 恒落 ASID 字段 [31:8] 内不溢出），两档均忠实回读
-/// （HVF 实测 0x2000 = 1<<13 ✓）。per-CPU 寄存器 = SMP 各核各自回读各自
-/// 激活值，无共享静态镜像的跨核串键面。
+/// [`activate_ttbr0_regs`] 每次同窗写入的软件镜像——编码单源 berry-asidface 的
+/// `contextidr_encode`（号直接落 `PROCID` 低 16 位：ARMv8.0 的 `PROCID` 是 24 位，
+/// 16 位号整个放得进；早先的 `asid << 13` 只对 8 位号成立，号不小于 2048 即被
+/// `PROCID` 位宽截断），两档加速器均忠实回读。per-CPU 寄存器 = SMP 各核各自回读
+/// 各自激活值，无共享静态镜像的跨核串键面。
 pub(crate) fn current_asid() -> u16 {
     let cid: u64;
     // SAFETY: 特权读；EL1，无副作用。
     unsafe { asm!("mrs {0}, contextidr_el1", out(reg) cid, options(nostack, preserves_flags)) };
-    (cid >> 13) as u16
+    contextidr_decode(cid)
+}
+
+/// `CONTEXTIDR_EL1` 软件镜像的环回自检（ktest 用）：按 [`activate_ttbr0_regs`] 同一编码
+/// 写入 `asid`，经 [`current_asid`] 读回，返回读回值，原值复原。QEMU TCG 忠实保留 32 位，
+/// 新旧编码都过；只有把 `PROCID` 之外的位清掉的 ARMv8.0 真机才分得出——编码律的牙在
+/// berry-asidface 的宿主机钉板，本函数在真机上的读数是行为面的那份。
+pub(crate) fn contextidr_roundtrip(asid: u16) -> u16 {
+    let saved: u64;
+    // SAFETY: 只读系统寄存器；EL1，无副作用。
+    unsafe { asm!("mrs {0}, contextidr_el1", out(reg) saved, options(nostack, preserves_flags)) };
+    // SAFETY: 写 CONTEXTIDR_EL1（软件镜像，不参与地址翻译）；ktest 的单线程屏蔽窗内调用。
+    unsafe {
+        asm!("msr contextidr_el1, {0}", in(reg) contextidr_encode(asid), options(nostack, preserves_flags));
+        isb();
+    }
+    let got = current_asid();
+    // SAFETY: 写回原值；同上窗。
+    unsafe {
+        asm!("msr contextidr_el1, {0}", in(reg) saved, options(nostack, preserves_flags));
+        isb();
+    }
+    got
 }
 
 /// 低半身份表退役（2b-2）：TTBR0 ← 内核空表（ASID 0）+ **全量 TLB 失效**。
@@ -465,60 +593,98 @@ pub fn syscalls_table_ro() -> bool {
 /// boot 单线程调用一次；只写页表项（RAM L2 目标槽 + `SPLIT_L3_SYSCALLS`
 /// 专表，高半 .bss）与 `SYSCALLS_RO` 标记，不触碰任何运行期数据。
 pub unsafe fn freeze_syscalls_table() {
-    // 镜像布局：VMA - KERNEL_VA_BASE == LMA（linker 脚本）。
+    extern "C" {
+        static __text_start: u8;
+        static __text_end: u8;
+        static __rodata_start: u8;
+        static __rodata_end: u8;
+        static __kernel_end: u8;
+    }
+    // 镜像布局：VMA - KERNEL_VA_BASE == LMA（linker 脚本，全段 4KiB 对齐）。
     let sva = crate::syscall::table_addr();
     debug_assert_eq!(sva & 0xFFF, 0, "SYSCALLS 须 4KiB 对齐");
     let spa = sva - KERNEL_VA_BASE;
-    let l2_idx = (spa >> 21) & L2_INDEX_MASK;
+    let tgt_pf = spa >> 12;
 
-    // RAM L2 表基：**运行期从 TTBR1_EL1 walk**（L1[1] → 下级表基 PA），不从
-    // `BOOT_L2_RAM` 符号直取——该表落 `.bss.boot` 低半（VMA==PA），高半
-    // .text 的静态引用必发 ADRP±4GiB 断链（R490 判例：rust-lld
-    // `R_AARCH64_ADR_PREL_PG_HI21 out of range`，CI-light 不编目标机的双盲
-    // 面）。KERNEL_L1[1] 与 BOOT_L1[1] 同指该表（build_boot_pt），TTBR1 写入
-    // 值即其 PA——walk 零静态引用、零额外真值源。walk 读经高半直映别名。
+    let text_start_pa = (&raw const __text_start as usize) - KERNEL_VA_BASE;
+    let text_end_pa = (&raw const __text_end as usize) - KERNEL_VA_BASE;
+    let rodata_start_pa = (&raw const __rodata_start as usize) - KERNEL_VA_BASE;
+    let rodata_end_pa = (&raw const __rodata_end as usize) - KERNEL_VA_BASE;
+    let kernel_end_pa = (&raw const __kernel_end as usize) - KERNEL_VA_BASE;
+
+    let text_start_pf = text_start_pa >> 12;
+    let text_end_pf = text_end_pa >> 12;
+    let rodata_start_pf = rodata_start_pa >> 12;
+    let rodata_end_pf = rodata_end_pa >> 12;
+
+    // 覆盖 [RAM_BASE, align_up(__kernel_end, 2MiB)) 的全部 L2 2MiB 块（上限 16 块 = 32MiB 内核镜像）。
+    const SPLIT_L3_MAX: usize = 16;
+    let img_blocks = ((kernel_end_pa - RAM_BASE) + TWO_MB - 1) / TWO_MB;
+    assert!(
+        img_blocks <= SPLIT_L3_MAX,
+        "freeze_syscalls_table: 内核镜像超过 32MiB L3 拆分上限"
+    );
+    assert!(
+        spa >= RAM_BASE && spa < RAM_BASE + img_blocks * TWO_MB,
+        "freeze_syscalls_table: SYSCALLS 越出内核镜像 L2 拆分范围"
+    );
+
+    // RAM L2 表基：运行期从 TTBR1_EL1 walk（避免 ADRP ±4GiB 断链）。
     let l1_pa = current_ttbr1_pa();
     let l1 = (l1_pa + KERNEL_VA_BASE) as *const u64;
     let l2_desc = unsafe { (&raw const *l1.add(1)).read_volatile() };
     debug_assert_eq!(l2_desc & 0x3, 0b11, "L1[1] 须是有效表描述符");
     let l2 = (((l2_desc & 0x0000_FFFF_FFFF_F000) as usize) + KERNEL_VA_BASE) as *mut L2Table;
 
-    // 分裂专表（高半普通 .bss——boot asm 开 MMU 前按 PA 清零主体 .bss，
-    // 调用时已零；挂表时 VMA−KERNEL_VA_BASE 折算 PA。**不得**学四张 boot
-    // 表落 .bss.boot 低半：高半 .text 的 ADRP 引用断链〔R490 链接红根因〕）。
-    static mut SPLIT_L3_SYSCALLS: L3Table = L3Table([0; PTES_PER_TABLE]);
-    let l3 = &raw mut SPLIT_L3_SYSCALLS;
+    // Wave 0 W0-6a 全核 EL1 W^X 拆分表（高半普通 .bss，boot asm 已清零）：
+    // - [RAM_BASE, __text_start): .text.boot + 早期栈 + .bss.boot → RW + UXN（副核 enable_mmu 仍需执行）
+    // - [__text_start, __text_end): .text → AP_RO + UXN（EL1 只读可执行，禁写代码段）
+    // - [__rodata_start, __rodata_end): .rodata + PT_NOTE → AP_RO + PXN + UXN（只读禁执行）
+    // - SYSCALLS 页 → AP_RO + PXN + UXN（只读禁执行）
+    // - 其余镜像页（.data/.bss/栈/尾页）→ AP_EL1_RW + PXN + UXN（读写禁执行）
+    // - 镜像之后的全部 2MiB RAM 直映块 → 块级置 PXN | UXN（内核堆与物理页帧禁执行）
+    static mut SPLIT_L3_SYSCALLS: [L3Table; SPLIT_L3_MAX] =
+        [const { L3Table([0; PTES_PER_TABLE]) }; SPLIT_L3_MAX];
 
-    // 旧块 PA（清 bits[20:0] 属性位；MMU 开前建表后表项稳定，volatile 防折叠）。
-    let old_block = unsafe { (&raw const (*l2).0[l2_idx]).read_volatile() };
-    debug_assert_eq!(old_block & 0x3, 0b01, "拆分目标须是有效块描述符");
-    let block_pa = (old_block & !0x1F_FFFF) as usize;
-
-    // 512 叶：**只冻表页本体**（表 = 256 槽 × 16B = 4096B，#[repr(C,
-    // align(4096))] wrapper 保证页对齐 + 整页独占——R490 二轮前置），其余
-    // 511 页逐位保真原块 RW。**禁邻页盲冻**（R490 三轮教训）：邻页静态量
-    // 随链接布局漂移换人（debug 布局 = ktest EBUF/HBUF/RNBUF，CI 布局 =
-    // syscall::KLOG_SNAP_STAGE 区带），「邻页无运行期写者」论断不可靠——
-    // 盲冻邻页 = 随机杀 boot（两轮 smoke 红 + reviewer 本地 QEMU 实证）。
-    // 表本页整页独占后写者唯一 = install（boot 单线程窗，freeze 之前），
-    // 冻本页即安全闭环。
-    let tgt_pf = spa >> 12;
-    for i in 0..PTES_PER_TABLE {
-        let pf = (block_pa >> 12) + i;
-        let ap = if pf == tgt_pf { AP_RO } else { AP_EL1_RW };
-        unsafe {
-            (&raw mut (*l3).0[i]).write_volatile(page_descriptor_kernel(pf << 12, ap));
+    for b in 0..img_blocks {
+        let old_block = unsafe { (&raw const (*l2).0[b]).read_volatile() };
+        debug_assert_eq!(old_block & 0x3, 0b01, "拆分目标须是有效 2MiB 块描述符");
+        let block_pa = (old_block & !0x1F_FFFF) as usize;
+        let l3 = unsafe { &raw mut SPLIT_L3_SYSCALLS[b] };
+        for i in 0..PTES_PER_TABLE {
+            let pf = (block_pa >> 12) + i;
+            let (ap, xn) = if pf < text_start_pf {
+                (AP_EL1_RW, UXN)
+            } else if pf < text_end_pf {
+                (AP_RO, UXN)
+            } else if pf >= rodata_start_pf && pf < rodata_end_pf {
+                (AP_RO, PXN | UXN)
+            } else if pf == tgt_pf {
+                (AP_RO, PXN | UXN)
+            } else {
+                (AP_EL1_RW, PXN | UXN)
+            };
+            unsafe {
+                (&raw mut (*l3).0[i]).write_volatile(page_descriptor_kernel(pf << 12, ap, xn));
+            }
         }
     }
 
-    // 标记先置后翻（翻转前单线程窗零观察者）：若 SYSCALLS_RO 恰链进 RO
-    // 三页窗，翻转后自写必 D-abort fatal——置位必须在权限翻转**前**完成。
+    // 标记先置后翻（单线程窗零观察者）。
     SYSCALLS_RO.store(true, Ordering::Release);
 
-    // 先 L3 后 L2（walk 见表项时叶已就绪——无窗口），再屏障 + 全量 TLB
-    // 失效（旧块项是 global，须 vmalle1is 家族）。
+    // 先 L3 后 L2，并将镜像之外的全部直映 RAM 2MiB 块置 PXN | UXN，最后统一刷 TLB。
     unsafe { dsb_ish() };
-    unsafe { (&raw mut (*l2).0[l2_idx]).write_volatile(table_descriptor(l3 as usize - KERNEL_VA_BASE)) };
+    for b in 0..img_blocks {
+        let l3_pa = (unsafe { &raw const SPLIT_L3_SYSCALLS[b] } as usize) - KERNEL_VA_BASE;
+        unsafe { (&raw mut (*l2).0[b]).write_volatile(table_descriptor(l3_pa)) };
+    }
+    for b in img_blocks..PTES_PER_TABLE {
+        let old = unsafe { (&raw const (*l2).0[b]).read_volatile() };
+        if old & 0x3 == 0b01 {
+            unsafe { (&raw mut (*l2).0[b]).write_volatile(old | PXN | UXN) };
+        }
+    }
     unsafe { dsb_ish() };
     unsafe { flush_all_asid() };
 }
@@ -677,6 +843,15 @@ pub(crate) fn reset_virtio_mmio_window(pa_base: usize, size: usize) {
 #[inline(always)]
 unsafe fn write_mair_el1(v: u64) {
     asm!("msr mair_el1, {0}", in(reg) v, options(nostack, preserves_flags));
+}
+/// 读 `ID_AA64MMFR0_EL1`。**必须内联**——唯一调用者 [`enable_mmu`] 在 `.text.boot`
+/// 低半、开 MMU 之前执行，不得出现高半调用与新 ADRP 目标。
+#[inline(always)]
+unsafe fn read_id_aa64mmfr0_el1() -> u64 {
+    let v: u64;
+    // SAFETY: 只读 ID 寄存器；EL1 任意异常级可读，无副作用（开 MMU 前的 boot 窗同样成立）。
+    asm!("mrs {0}, id_aa64mmfr0_el1", out(reg) v, options(nostack, preserves_flags));
+    v
 }
 #[inline(always)]
 unsafe fn write_tcr_el1(v: u64) {

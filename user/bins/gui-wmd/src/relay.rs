@@ -91,6 +91,12 @@ pub enum ChSend {
     Sent,
     /// 对端队列满。
     Busy,
+    /// 对端端点已终局（通道刀 last-one-out-frees 的 DEAD 面，内核
+    /// -EBADSTATE）：帧结构性不可达（对端外部引用归零 = 无人能再收）。
+    /// 收割断链刀配套：死端回程发件降级为丢帧（随行关收）继续，不再
+    /// trap——排水泵（main ⓪.minus）使 DEAD 成为常态可达面（每死一
+    /// app，其通道端点外部引用归零即终局）。
+    Dead,
     /// 余错码（链断——loud 面）。
     Err(i32),
 }
@@ -224,7 +230,8 @@ impl RelayState {
             return RelayOutcome::PoisonedBusy;
         }
         // —— ③ 转发 send 相（§1.1——帽到点：随行关收 + ST_BUSY + 继续
-        //    serve；非 BUSY 错码 = 链断保留 loud）——
+        //    serve；非 BUSY 错码 = 链断保留 loud；对端终局 = 干净失败
+        //    同 SendBusy 面）——
         let deadline = io.now_ns() + RELAY_SEND_CAP_NS;
         loop {
             match io.send_try(cli, msg, hs) {
@@ -235,6 +242,13 @@ impl RelayState {
                         st_rep_cap(io, ch, gp::ST_BUSY);
                         return RelayOutcome::SendBusy;
                     }
+                }
+                ChSend::Dead => {
+                    // guifbd 端终局（服务侧死亡面）：随行关收 + 快答（快答
+                    // 面自身经 send_capped 的 Dead 容错——死客户端不杀服务）。
+                    io.close_all(hs);
+                    st_rep_cap(io, ch, gp::ST_BUSY);
+                    return RelayOutcome::SendBusy;
                 }
                 ChSend::Err(s) => {
                     io.diag("gui-wmd: relay send 失败", s);
@@ -355,6 +369,14 @@ pub fn send_capped<R: RelayIo>(io: &mut R, ch: Handle, rep: &[u8], hs: &[Handle]
                     return SendCap::Dropped;
                 }
             }
+            ChSend::Dead => {
+                // 对端终局（通道刀 DEAD 面）：帧不可达——随行关收 + 丢帧
+                // 继续（死端回程发件不 trap；诊断行单点在此，各调用面
+                // 的 Dropped 分诊行按帽到点口径照打——帧结局同形）。
+                io.diag("gui-wmd: send 对端终局（丢帧关随行继续）", -37);
+                io.close_all(hs);
+                return SendCap::Dropped;
+            }
             ChSend::Err(s) => {
                 io.diag("gui-wmd: send 失败", s);
                 io.fail();
@@ -384,6 +406,11 @@ fn rpc0<R: RelayIo>(io: &mut R, cli: Handle, req: &[u8]) -> ([u8; 256], usize, [
                     io.diag("gui-wmd: rpc send busy 帽到点", 0);
                     io.fail();
                 }
+            }
+            // boot 期对端终局 = 服务链破（guifbd 不在）——与链断同 loud 面。
+            ChSend::Dead => {
+                io.diag("gui-wmd: rpc send 对端终局", -37);
+                io.fail();
             }
             ChSend::Err(s) => {
                 io.diag("gui-wmd: rpc send 失败", s);

@@ -30,7 +30,9 @@ license = "Apache-2.0"
 berry-libc = { path = "../../berry-libc", features = ["heap-4m"] }
 berry-sys = { path = "../../berry-sys" }
 berry-guiproto = { path = "../../berry-guiproto" }
-berry-ui = { path = "../../berry-ui" }
+# `vector`：带上矢量文字引擎的实现（字库读取、排面、字形缓存、光栅）——
+# 启动器的文字经八位覆盖率蒙版落笔；字库是系统字库（拉起方映射进本进程）。
+berry-ui = { path = "../../berry-ui", features = ["vector"] }
 # cbox 刀 2：黑匣子账本纯核（排液快照解码/行编解码/合并轮转 + 跨写者
 # boot id 续号——svcmgr/宿主 berry crash-log 同引单源）。
 berry-cbox = { path = "../../berry-cbox" }
@@ -38,6 +40,15 @@ berry-gfx = { path = "../../berry-gfx" }
 berry-layout = { path = "../../berry-layout" }
 berry-appproto = { path = "../../berry-appproto" }
 berry-appshell = { path = "../../berry-appshell" }
+# 桌面格标签随语言切换（2026-12-03 桌面三件）：应用名的本地化查表。
+berry-locale = { path = "../../berry-locale" }
+# 设置文件的十键解析（init 读一次 SETTINGS.CFG；单源在 berry-prefs）与时区规则表（开机查一次时区句柄）。
+berry-prefs = { path = "../../berry-prefs" }
+berry-tzdb = { path = "../../berry-tzdb" }
+# 开机双模式（契约 §6.1/§6.2）：启动器投 LAUNCH_SPAWN/LAUNCH_READY/LAUNCH_ROUTE/DESKTOP
+# 四条的阶段号常量（号镜像零依赖，已经 berry-sys 传递在席；与 berry-bootprogress::stage
+# 同值互钉）。
+berry-telface = { path = "../../../telface", version = "0.2.0" }
 
 [profile.release]
 opt-level = "z"

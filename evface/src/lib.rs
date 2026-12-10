@@ -27,8 +27,25 @@
 //! 本 crate 只钉其判定律）；Event 本体的原子 RMW（fetch_update CAS 环）
 //! 与写者纪律（SVC/IRQ 上下文）不在此 crate——本面只钉「位怎么判」，
 //! 不钉「原子怎么打」。
+//!
+//! [`port`] 模块（W1-3）：`Port` 完成队列**纯状态机**——32B 定长包
+//! [`port::PortPacket`]、环形就绪队列 [`port::PortQueue`]、绑定表与满队列
+//! 背压闩 [`port::Port`]。信号位空间与命中判（[`wait_hit`]）是它的判据
+//! 底座，故同 crate 分模块；模块头写着五条律（单赢家、入环即定局、边沿
+//! 合并、满队列背压、先看后取）与域界。
 
 #![cfg_attr(not(test), no_std)]
+
+// W1-3：`Port` 完成队列纯状态机（host 钉板；零 unsafe，模块级 forbid）。
+pub mod port;
+
+pub use port::{
+    identity_bucket, BindError, BindOutcome, BindingId, BindingInfo, CancelOutcome, CloseReport,
+    FireOutcome, InjectError, Port, PortPacket, PortQueue, PortSlot, PortStats, QueueFull,
+    Trigger, WaitMode, BINDING_GEN_MAX, PACKET_KIND_INTERRUPT, PACKET_KIND_SIGNAL_EDGE,
+    PACKET_KIND_SIGNAL_ONE, PACKET_KIND_USER, PORT_PACKET_SIZE, PORT_QUEUE_DEPTH, WAIT_ASYNC_EDGE,
+    WAIT_ASYNC_ONCE,
+};
 
 // ---- 信号位（4-2 位空间：低 32 内核派生 + 高 32 用户；ABI §8.2 冻结值镜像）----
 
@@ -42,6 +59,11 @@ pub const SIGNAL_TERMINATED: u64 = 1 << 2;
 /// 命中位）：目标进程冻结期间任一 send 成功入队即置位，全解冻清零。
 pub const SIGNAL_WAKE_PENDING: u64 = 1 << 3;
 /// Channel 对端已关闭（F1-3 内核派生位）：对端最后一枚句柄关闭时单调置位永不清。
+///
+/// 消费面实况（2026-12-07 巡检）：**预留位**——kernel 的 `signal_state` 尚不派生
+/// 此位（Channel 臂只出 READABLE/WRITABLE，对端关闭也不唤醒等待者，见
+/// `kernel/src/channel.rs` 头注的 v1 缺口），`tools/abi.toml` 的 `[[signal]]`
+/// 表也还没有这一项。本 crate 钉的是位值与判据；接线归内核 wait 面。
 pub const SIGNAL_PEER_CLOSED: u64 = 1 << 4;
 /// 用户信号位掩码（Event `object_signal` 只收高 32 位用户位；低 32 位
 /// 保留给内核派生信号——位面冲突由内核执法拒绝）。
@@ -368,5 +390,58 @@ mod tests {
             }
         }
         assert_eq!(first, Some(1)); // 入参序最前命中（idx0 不相交 idx2 双零）
+    }
+    // ---- 对端关闭位（F1-3 预留位）× 同步等待收敛：对抗面（2026-12-07 巡检）----
+
+    // 关闭位置位律：只置不清——穷举低 5 位 × 抽样用户位，置一次 = 并上关闭位，
+    // 再置幂等，且不清 READABLE（幸存端要排干残余应答）；用户 signal 既置不了
+    // 也清不了它（位门拒）。
+    #[test]
+    fn peer_closed_set_is_idempotent_and_keeps_readable() {
+        for low in 0..32u64 {
+            for user in [0u64, 1 << 32, 1 << 63, SIGNAL_USER_MASK] {
+                let cur = low | user;
+                let once = apply_signal(cur, 0, SIGNAL_PEER_CLOSED);
+                assert_eq!(once, cur | SIGNAL_PEER_CLOSED, "cur={cur:#x}");
+                assert_eq!(apply_signal(once, 0, SIGNAL_PEER_CLOSED), once, "重复关闭必须幂等 cur={cur:#x}");
+                assert_eq!(once & SIGNAL_READABLE, cur & SIGNAL_READABLE, "cur={cur:#x}");
+                assert!(!signal_masks_legal(SIGNAL_PEER_CLOSED, 0));
+                assert!(!signal_masks_legal(0, SIGNAL_PEER_CLOSED));
+            }
+        }
+    }
+
+    // 同步调用等待的收敛表：请求位 = READABLE|PEER_CLOSED（超时与取消是别的对象上的
+    // 用户位，走 wait_many）。应答与关闭各自到点、同在时观察值是全满足集（先排干
+    // 应答再认关闭）；WRITABLE 因对端关闭翻灭是清位，不构成唤醒；多个对象同熟时
+    // 入参序最前命中恰返回一个下标。
+    #[test]
+    fn sync_wait_converges_on_reply_or_peer_closed() {
+        let want = SIGNAL_READABLE | SIGNAL_PEER_CLOSED;
+        // (当前, 是否命中, 新置位集, 是否该醒)
+        let cases: &[(u64, bool, u64, bool)] = &[
+            (0, false, 0, false),                                 // 空队、对端在：不到点
+            (SIGNAL_WRITABLE, false, 0, false),                   // 只有可写：等应答的调用方不醒
+            (SIGNAL_READABLE, true, SIGNAL_READABLE, true),       // 应答到
+            (SIGNAL_PEER_CLOSED, true, SIGNAL_PEER_CLOSED, true), // 对端关
+            (SIGNAL_READABLE | SIGNAL_PEER_CLOSED, true, SIGNAL_PEER_CLOSED, true), // 应答在队列里时对端关
+            (SIGNAL_READABLE | SIGNAL_WRITABLE, true, SIGNAL_READABLE, true),
+        ];
+        for &(cur, hit, set, wake) in cases {
+            assert_eq!(wait_hit(cur, want), hit, "cur={cur:#x}");
+            assert_eq!(wake_eligible(want, set), wake, "set={set:#x}");
+        }
+        let both = SIGNAL_READABLE | SIGNAL_PEER_CLOSED;
+        assert_eq!(both & want, both, "同在：观察值是全满足集");
+        assert!(!wake_eligible(want, 0), "清位不唤醒");
+        // 取消与应答同熟：两份读数都命中，调用方按入参序取第一个（恰一个下标）。
+        let objs = [both, 1 << 40, 0];
+        let wants = [want, 1 << 40, 1 << 41];
+        let first = (0..objs.len()).find(|&i| wait_hit(objs[i], wants[i]));
+        assert_eq!(first, Some(0));
+        // 取消在前、应答未到：恰取消这一个到点。
+        let objs = [1 << 40, 0];
+        let wants = [1 << 40, want];
+        assert_eq!((0..objs.len()).find(|&i| wait_hit(objs[i], wants[i])), Some(0));
     }
 }

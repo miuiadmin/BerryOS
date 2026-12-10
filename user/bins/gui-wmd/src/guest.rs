@@ -1,3 +1,13 @@
+//! **【未编译存档件——勿当现役代码引用，勿据此改判】**
+//! 本文件**不在编译面**：lib.rs 只声明 presarb/relay/table，main.rs 无
+//! `mod guest`（lib 与 bin 两个编译目标都不挂本文件）。下文一切代码均为
+//! 存档，不参与任何构建、不运行——包括两处 `send_rep*` 的「非 BUSY 即
+//! trap」写法。通道 DEAD（send 得 -EBADSTATE）的现役语义以 `relay.rs` 的
+//! `send_capped`（`ChSend::Dead` 臂：丢帧、关随行、不自陷）为准，四态
+//! 分类单源是 berry-sys `classify_send`——两者均与本文件无关。前轮排水
+//! 系刀曾把本文件当作现役代码引用（c6ecd952 提交说明自述「前轮所据
+//! guest.rs 是从未编译死码」）；保留文件只为存档，不删（永不删除纪律）。
+//!
 //! gui-wmd —— GUI-5（ADR #61）窗口管理守护：呈现（guifbd）/窗口策略
 //! （本服务）分离。guifbd 零改动；gfxdemo 改连 wm 域（同 op 换端——
 //! present/hdi app-facing 六+四 op 经本服务透传中继，wm 六 op 本地权威处理；
@@ -60,8 +70,9 @@ static CRT0_SEED: unsafe extern "C" fn() = berry_libc::berry_crt0_anchor;
 const WMD_IDLE_CAP_NS: u64 = 10 * 1_000_000_000;
 
 /// 系统字形供给：95 个 ASCII HD A8 字形，恰 32×48×95B。每个 APP
-/// WM_CONNECT 成功应答随行一枚私有填充 VMO（v1 映射恒 UserRw，私有拷贝
-/// 防跨 app 写穿）；rootfs 不再由各 app 重复携带字表。
+/// WM_CONNECT 成功应答随行一枚私有填充 VMO（按可写档映射、每个应用一枚私有
+/// 拷贝——与系统字库的全系统共享只读映射是两条供给路）；rootfs 不再由各 app
+/// 重复携带字表。
 const FONT_GLYPH_BYTES: usize = 32 * 48;
 const FONT_VMO_LEN: usize = 0x24000;
 

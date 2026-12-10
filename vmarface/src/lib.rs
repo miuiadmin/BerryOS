@@ -744,4 +744,966 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].start, 0x50_0000);
     }
+
+    // ———— 大页（2 MiB / 1 GiB）切分与子 Vmar 释放零泄漏：对抗属性 ————
+    // AArch64 4 KiB 粒度下 L2 块是 2 MiB、L1 块是 1 GiB。一张大页要立得住，虚址、区间长度、
+    // VMO 字节偏移三者都得按块大小对齐；区间树只认 4 KiB 页，这三样能不能穿过切分、改权限与
+    // 回收而不漂移，由下面的用例钉住。期望值全部手算或出自独立的逐页 / 扁平表模型。
+
+    /// 2 MiB：512 页。
+    const MIB2: usize = 512 * PAGE_SIZE;
+    /// 1 GiB：512 × 2 MiB。
+    const GIB1: usize = 512 * MIB2;
+    /// 大页用例的根作用域：16 GiB 起、8 GiB 宽（根起点按 1 GiB 对齐）。
+    const HP_BASE: usize = 16 * GIB1;
+    const HP_SPAN: usize = 8 * GIB1;
+    /// 逐页模型里「已解除」的哨兵（权限只取 0..8）。
+    const GONE: u8 = u8::MAX;
+
+    type LeafTuple = (VmarId, usize, usize, LeafKind, u8, (usize, usize));
+    type ScopeTuple = (VmarId, Option<VmarId>, usize, usize);
+    type SubTuple = (VmarId, usize, usize, VmarId);
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn align_down(x: usize, unit: usize) -> usize {
+        x / unit * unit
+    }
+
+    /// 树内全部活跃叶按起点序的规范元组 `(owner, start, len, kind, perm, meta)`。
+    fn leaves_sorted(t: &VmarTree<(usize, usize)>) -> Vec<LeafTuple> {
+        t.active_leaves
+            .values()
+            .map(|l| (l.owner, l.start, l.len, l.kind, l.perm, l.meta))
+            .collect()
+    }
+
+    /// 树内全部作用域 `(id, parent, base, len)`，按 ID 序。
+    fn scopes_sorted(t: &VmarTree<(usize, usize)>) -> Vec<ScopeTuple> {
+        t.scopes.iter().map(|(&id, s)| (id, s.parent, s.base, s.len)).collect()
+    }
+
+    /// 整棵树的规范快照：作用域、子占位、活跃叶三张表。
+    fn snapshot(t: &VmarTree<(usize, usize)>) -> (Vec<ScopeTuple>, Vec<SubTuple>, Vec<LeafTuple>) {
+        let subs = t
+            .scopes
+            .iter()
+            .flat_map(|(&pid, s)| {
+                s.spans.iter().filter_map(move |(&start, span)| match span {
+                    ScopeSpan::SubVmar { len, child_id } => Some((pid, start, *len, *child_id)),
+                    ScopeSpan::Leaf { .. } => None,
+                })
+            })
+            .collect();
+        (scopes_sorted(t), subs, leaves_sorted(t))
+    }
+
+    /// 内部不变量（零泄漏的数据结构面）：
+    /// 1. 叶跨度 ↔ 扁平叶表双射：每张叶跨度在 `active_leaves` 里有同一条目，反之每条活跃叶在
+    ///    它的 owner 作用域里有同一张叶跨度；
+    /// 2. 子占位 ↔ 子作用域双射：每个 `SubVmar` 占位指着在册的子作用域（base / len 相符），
+    ///    每个非根作用域在父里有自己的占位；
+    /// 3. 各跨度落在自己作用域界内、同作用域内两两不交，全空间活跃叶两两不交；
+    /// 4. 作用域表里有且只有根能当根；表空则叶表也空；在册 ID 都小于已发号。
+    fn assert_invariants(t: &VmarTree<(usize, usize)>, at: &str) {
+        for (&id, scope) in &t.scopes {
+            assert!(id < t.next_id, "{at}：在册 ID {id} 不小于已发号 {}", t.next_id);
+            let limit = scope.base + scope.len;
+            match scope.parent {
+                None => assert_eq!(id, ROOT_VMAR_ID, "{at}：无父的作用域 {id} 不是根"),
+                Some(pid) => {
+                    assert_ne!(pid, id, "{at}：作用域 {id} 自指为父");
+                    let parent = t
+                        .scopes
+                        .get(&pid)
+                        .unwrap_or_else(|| panic!("{at}：作用域 {id} 的父 {pid} 已不在册（悬空父指针）"));
+                    match parent.spans.get(&scope.base) {
+                        Some(ScopeSpan::SubVmar { len, child_id }) => assert_eq!(
+                            (*len, *child_id),
+                            (scope.len, id),
+                            "{at}：父 {pid} 在 {:#x} 的占位与子 {id} 不符",
+                            scope.base
+                        ),
+                        _ => panic!("{at}：子 {id} 在父 {pid} 里没有占位（孤儿作用域）"),
+                    }
+                }
+            }
+            let mut prev_end = scope.base;
+            for (&start, span) in &scope.spans {
+                assert!(start >= prev_end, "{at}：作用域 {id} 的跨度 {start:#x} 与前一段重叠");
+                let end = start + span.len();
+                assert!(
+                    start >= scope.base && end <= limit,
+                    "{at}：作用域 {id} 的跨度 [{start:#x}, {end:#x}) 越出 [{:#x}, {limit:#x})",
+                    scope.base
+                );
+                prev_end = end;
+                match *span {
+                    ScopeSpan::Leaf { len, kind, perm, meta } => {
+                        let want = ActiveLeaf { owner: id, start, len, kind, perm, meta };
+                        assert_eq!(
+                            t.active_leaves.get(&start),
+                            Some(&want),
+                            "{at}：叶跨度 {start:#x} 在扁平叶表里没有对等条目（泄漏或漂移）"
+                        );
+                    }
+                    ScopeSpan::SubVmar { len, child_id } => {
+                        let child = t
+                            .scopes
+                            .get(&child_id)
+                            .unwrap_or_else(|| panic!("{at}：占位 {start:#x} 指向已不在册的子 {child_id}（悬空占位）"));
+                        assert_eq!(
+                            (child.parent, child.base, child.len),
+                            (Some(id), start, len),
+                            "{at}：占位与子 {child_id} 的作用域不符"
+                        );
+                    }
+                }
+            }
+        }
+        for (&start, leaf) in &t.active_leaves {
+            assert_eq!(leaf.start, start, "{at}：活跃叶 {start:#x} 的 start 字段是 {:#x}", leaf.start);
+            let owner = t
+                .scopes
+                .get(&leaf.owner)
+                .unwrap_or_else(|| panic!("{at}：活跃叶 {start:#x} 的 owner {} 已不在册（孤儿叶）", leaf.owner));
+            match owner.spans.get(&start) {
+                Some(ScopeSpan::Leaf { len, kind, perm, meta }) => assert_eq!(
+                    (*len, *kind, *perm, *meta),
+                    (leaf.len, leaf.kind, leaf.perm, leaf.meta),
+                    "{at}：活跃叶 {start:#x} 与 owner {} 里的叶跨度不符",
+                    leaf.owner
+                ),
+                _ => panic!("{at}：活跃叶 {start:#x} 在 owner {} 里没有叶跨度", leaf.owner),
+            }
+        }
+        for pair in leaves_sorted(t).windows(2) {
+            assert!(
+                pair[0].1 + pair[0].2 <= pair[1].1,
+                "{at}：活跃叶 {:#x} 与 {:#x} 重叠",
+                pair[0].1,
+                pair[1].1
+            );
+        }
+        if t.scopes.is_empty() {
+            assert!(t.active_leaves.is_empty(), "{at}：作用域表已空，扁平叶表还剩 {} 条", t.active_leaves.len());
+        }
+        assert_eq!(
+            t.scopes.contains_key(&ROOT_VMAR_ID),
+            !t.scopes.is_empty(),
+            "{at}：作用域表里只有根能当根"
+        );
+    }
+
+    /// 整张大页的切分：被切的那张整张摘走，左右各留一整块，虚址 / 长度 / VMO 偏移都还按大页对齐。
+    #[test]
+    fn huge_aligned_cut_keeps_2m_and_1g_alignment() {
+        for huge in [MIB2, GIB1] {
+            let at = format!("huge={huge:#x}");
+            let a = HP_BASE;
+            let (vmo, off0) = (7usize, 3 * huge);
+            let mut t = VmarTree::<(usize, usize)>::new_root(HP_BASE, HP_SPAN);
+            // 四张大页连成一张叶：虚址与 VMO 偏移都按大页对齐。
+            t.insert_leaf(ROOT_VMAR_ID, a, 4 * huge, LeafKind::Mapped, 3, (vmo, off0))
+                .unwrap();
+            let leaf = |idx: usize, pages: usize, perm: u8| {
+                (ROOT_VMAR_ID, a + idx * huge, pages * huge, LeafKind::Mapped, perm, (vmo, off0 + idx * huge))
+            };
+
+            // 整张解除第二张大页：只回流这一张（偏移前推一张），左右各留一整块、不碎成小页。
+            let removed = t.unmap_range(ROOT_VMAR_ID, a + huge, huge).unwrap();
+            assert_eq!(removed.len(), 1, "{at}");
+            assert_eq!(
+                (removed[0].start, removed[0].len, removed[0].kind, removed[0].perm, removed[0].meta),
+                (a + huge, huge, LeafKind::Mapped, 3, (vmo, 4 * huge))
+            );
+            assert_eq!(leaves_sorted(&t), vec![leaf(0, 1, 3), leaf(2, 2, 3)], "{at}");
+            assert_invariants(&t, &at);
+
+            // 整张改第四张大页的权限：返回一片、整张大页；第三张原封不动。
+            let prot = t.protect_range(ROOT_VMAR_ID, a + 3 * huge, huge, 1).unwrap();
+            assert_eq!(prot.len(), 1, "{at}");
+            assert_eq!(
+                (prot[0].start, prot[0].len, prot[0].old_perm, prot[0].new_perm, prot[0].meta),
+                (a + 3 * huge, huge, 3, 1, (vmo, 6 * huge))
+            );
+            assert_eq!(leaves_sorted(&t), vec![leaf(0, 1, 3), leaf(2, 1, 3), leaf(3, 1, 1)], "{at}");
+
+            // 相邻两张权限不同的大页整张解除：跨段回流两片、首尾相接铺满请求区间，各带自己的旧权限。
+            let removed = t.unmap_range(ROOT_VMAR_ID, a + 2 * huge, 2 * huge).unwrap();
+            assert_eq!(removed.len(), 2, "{at}");
+            assert_eq!(
+                (removed[0].start, removed[0].len, removed[0].perm, removed[0].meta),
+                (a + 2 * huge, huge, 3, (vmo, 5 * huge))
+            );
+            assert_eq!(
+                (removed[1].start, removed[1].len, removed[1].perm, removed[1].meta),
+                (a + 3 * huge, huge, 1, (vmo, 6 * huge))
+            );
+            assert_eq!(leaves_sorted(&t), vec![leaf(0, 1, 3)], "{at}");
+            assert!(t.find_leaf_at(a + 2 * huge).is_none() && t.find_leaf_at(a + 4 * huge - PAGE_SIZE).is_none(), "{at}");
+
+            // 腾出来的三张按大页对齐重新登记成 Demand：空洞两头的页都探得到、空洞里探不到。
+            t.insert_leaf(ROOT_VMAR_ID, a + huge, 3 * huge, LeafKind::Demand, 5, (8, 9 * huge))
+                .unwrap();
+            assert_eq!(
+                leaves_sorted(&t),
+                vec![leaf(0, 1, 3), (ROOT_VMAR_ID, a + huge, 3 * huge, LeafKind::Demand, 5, (8, 9 * huge))],
+                "{at}"
+            );
+            assert!(t.demand_hit(a + huge).is_some() && t.demand_hit(a + 4 * huge - PAGE_SIZE).is_some(), "{at}");
+            assert!(t.demand_hit(a).is_none(), "{at}：第一张是 Mapped，不该被当成 Demand 命中");
+            for (_, start, len, _, perm, meta) in leaves_sorted(&t) {
+                assert_eq!(
+                    (start % huge, len % huge, meta.1 % huge),
+                    (0, 0, 0),
+                    "{at}：切分后仍有叶丢了 {huge:#x} 对齐：start={start:#x} len={len:#x} meta={meta:?} perm={perm}"
+                );
+            }
+            assert_invariants(&t, &at);
+        }
+    }
+
+    /// 大页内的小页切分：只降级被碰到的那张大页，其余部分仍是一张叶（不碎成逐页）、
+    /// 每片的 VMO 偏移按虚址精确前推；贴着大页边界跨过去的切分同样如此。
+    #[test]
+    fn sub_huge_cut_demotes_only_the_touched_huge_page() {
+        for huge in [MIB2, GIB1] {
+            let at = format!("huge={huge:#x}");
+            let a = HP_BASE;
+            let (vmo, off0) = (7usize, 5 * huge);
+            let mut t = VmarTree::<(usize, usize)>::new_root(HP_BASE, HP_SPAN);
+            t.insert_leaf(ROOT_VMAR_ID, a, 3 * huge, LeafKind::Mapped, 3, (vmo, off0))
+                .unwrap();
+            // 期望叶：起点与长度照手算，偏移按 `off0 + (start - a)` 铺。
+            let leaf = |start: usize, len: usize, perm: u8| {
+                (ROOT_VMAR_ID, start, len, LeafKind::Mapped, perm, (vmo, off0 + (start - a)))
+            };
+
+            // 在第一张大页里挖掉一页：前缀一页、后缀「余下的两页大页 + 没碰的两张大页」连成一张叶。
+            let removed = t.unmap_range(ROOT_VMAR_ID, a + PAGE_SIZE, PAGE_SIZE).unwrap();
+            assert_eq!(removed.len(), 1, "{at}");
+            assert_eq!(
+                (removed[0].start, removed[0].len, removed[0].meta),
+                (a + PAGE_SIZE, PAGE_SIZE, (vmo, off0 + PAGE_SIZE))
+            );
+            assert_eq!(
+                leaves_sorted(&t),
+                vec![
+                    leaf(a, PAGE_SIZE, 3),
+                    leaf(a + 2 * PAGE_SIZE, 3 * huge - 2 * PAGE_SIZE, 3),
+                ],
+                "{at}"
+            );
+
+            // 贴边跨界：解除 [第一张大页的末页, 第二张大页的首页)：只回流这两页，两边各留一整块。
+            let removed = t.unmap_range(ROOT_VMAR_ID, a + huge - PAGE_SIZE, 2 * PAGE_SIZE).unwrap();
+            assert_eq!(removed.len(), 1, "{at}");
+            assert_eq!(
+                (removed[0].start, removed[0].len, removed[0].meta),
+                (a + huge - PAGE_SIZE, 2 * PAGE_SIZE, (vmo, off0 + huge - PAGE_SIZE))
+            );
+            assert_eq!(
+                leaves_sorted(&t),
+                vec![
+                    leaf(a, PAGE_SIZE, 3),
+                    leaf(a + 2 * PAGE_SIZE, huge - 3 * PAGE_SIZE, 3),
+                    leaf(a + huge + PAGE_SIZE, 2 * huge - PAGE_SIZE, 3),
+                ],
+                "{at}"
+            );
+
+            // 同样的贴边跨界的改权限：只改这两页，第三张大页的后缀还是一张叶、权限不变。
+            let prot = t.protect_range(ROOT_VMAR_ID, a + 2 * huge - PAGE_SIZE, 2 * PAGE_SIZE, 1).unwrap();
+            assert_eq!(prot.len(), 1, "{at}");
+            assert_eq!(
+                (prot[0].start, prot[0].len, prot[0].old_perm, prot[0].new_perm, prot[0].meta),
+                (a + 2 * huge - PAGE_SIZE, 2 * PAGE_SIZE, 3, 1, (vmo, off0 + 2 * huge - PAGE_SIZE))
+            );
+            assert_eq!(
+                leaves_sorted(&t),
+                vec![
+                    leaf(a, PAGE_SIZE, 3),
+                    leaf(a + 2 * PAGE_SIZE, huge - 3 * PAGE_SIZE, 3),
+                    leaf(a + huge + PAGE_SIZE, huge - 2 * PAGE_SIZE, 3),
+                    leaf(a + 2 * huge - PAGE_SIZE, 2 * PAGE_SIZE, 1),
+                    leaf(a + 2 * huge + PAGE_SIZE, huge - PAGE_SIZE, 3),
+                ],
+                "{at}"
+            );
+            // 被改权限的页改回去之后，第三张大页的末页仍按原虚址对回同一个 VMO 偏移。
+            let last = t.find_leaf_at(a + 3 * huge - PAGE_SIZE).unwrap();
+            assert_eq!(
+                (last.start, last.len, last.perm, last.meta),
+                (a + 2 * huge + PAGE_SIZE, huge - PAGE_SIZE, 3, (vmo, off0 + 2 * huge + PAGE_SIZE)),
+                "{at}"
+            );
+            assert_invariants(&t, &at);
+        }
+    }
+
+    /// 该拒的切分一个字节都不动树：未对齐（半页、一字节、零长）先于越界与空洞；
+    /// 越出根界、落在映射之外、长度溢出、碰到 `Demand` 的改权限，都原样拒绝且快照逐位不变。
+    #[test]
+    fn rejected_huge_cuts_leave_the_tree_bit_identical() {
+        for huge in [MIB2, GIB1] {
+            let a = HP_BASE;
+            let end = a + 2 * huge;
+            let mut t = VmarTree::<(usize, usize)>::new_root(HP_BASE, HP_SPAN);
+            t.insert_leaf(ROOT_VMAR_ID, a, 2 * huge, LeafKind::Mapped, 3, (7, 0)).unwrap();
+            t.insert_leaf(ROOT_VMAR_ID, a + 3 * huge, 2 * huge, LeafKind::Demand, 5, (8, 4 * huge))
+                .unwrap();
+            let before = snapshot(&t);
+            // `(vaddr, len, 期望错误)`，解除与改权限两种操作都该这样拒。
+            let bad: [(usize, usize, VmarTreeError); 12] = [
+                (a + huge + PAGE_SIZE + 1, PAGE_SIZE, VmarTreeError::Unaligned),
+                (a + huge, PAGE_SIZE / 2, VmarTreeError::Unaligned),
+                (a + huge, huge + PAGE_SIZE / 2, VmarTreeError::Unaligned),
+                (a + huge, 0, VmarTreeError::Unaligned),
+                // 既越界又未对齐：未对齐优先
+                (a - PAGE_SIZE + 1, PAGE_SIZE, VmarTreeError::Unaligned),
+                (a - PAGE_SIZE, PAGE_SIZE, VmarTreeError::NotMapped),
+                (end, PAGE_SIZE, VmarTreeError::NotMapped),
+                (a, 3 * huge, VmarTreeError::NotMapped),
+                // 长度差一字节到页对齐：未对齐优先于溢出；最大的页对齐长度：加起来溢出
+                (a + huge, usize::MAX - PAGE_SIZE, VmarTreeError::Unaligned),
+                (a + huge, usize::MAX - PAGE_SIZE + 1, VmarTreeError::NotMapped),
+                (HP_BASE - PAGE_SIZE, PAGE_SIZE, VmarTreeError::NotMapped),
+                (HP_BASE + HP_SPAN, PAGE_SIZE, VmarTreeError::NotMapped),
+            ];
+            for (vaddr, len, want) in bad {
+                for protect in [false, true] {
+                    let op = if protect { "protect_range" } else { "unmap_range" };
+                    let got = if protect {
+                        t.protect_range(ROOT_VMAR_ID, vaddr, len, 1).map(|_| ())
+                    } else {
+                        t.unmap_range(ROOT_VMAR_ID, vaddr, len).map(|_| ())
+                    };
+                    let span = span_text(vaddr, len);
+                    assert_eq!(got, Err(want), "huge={huge:#x} {op}{span}");
+                    assert_eq!(snapshot(&t), before, "huge={huge:#x} {op}{span} 被拒后树变了");
+                }
+            }
+            // 改权限碰到 Demand 叶：拒 NotMapped（解除同一区间是合法的，不在此列）
+            assert_eq!(
+                t.protect_range(ROOT_VMAR_ID, a + 3 * huge, huge, 1).map(|_| ()),
+                Err(VmarTreeError::NotMapped),
+                "huge={huge:#x} protect_range 碰 Demand 叶"
+            );
+            assert_eq!(snapshot(&t), before, "huge={huge:#x} protect_range 碰 Demand 叶被拒后树变了");
+            assert_invariants(&t, &format!("huge={huge:#x} 全部拒绝之后"));
+        }
+    }
+
+    /// 逐页模型对区间操作的预判，判序照契约 `Unaligned -> NotMapped`：越出根界、落到映射之外、
+    /// 或含任何一页已解除的，都是 `NotMapped`；通过则返回请求区间在映射里的页下标。
+    fn oracle_range(oracle: &[u8], a: usize, vaddr: usize, len: usize) -> Result<core::ops::Range<usize>, VmarTreeError> {
+        if vaddr % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 || len == 0 {
+            return Err(VmarTreeError::Unaligned);
+        }
+        let end = vaddr.checked_add(len).unwrap_or(usize::MAX);
+        if vaddr < HP_BASE || end > HP_BASE + HP_SPAN || vaddr < a || end > a + oracle.len() * PAGE_SIZE {
+            return Err(VmarTreeError::NotMapped);
+        }
+        let first = (vaddr - a) / PAGE_SIZE;
+        let pages = first + len / PAGE_SIZE;
+        if oracle[first..pages].iter().any(|&p| p == GONE) {
+            return Err(VmarTreeError::NotMapped);
+        }
+        Ok(first..pages)
+    }
+
+    /// 树里的每张叶都落在映射内、偏移线性、整张叶一个权限且与模型逐页一致；
+    /// 模型在册的每一页恰被一张叶盖住，模型已解除的页一张叶都不盖。
+    fn assert_page_view(
+        t: &VmarTree<(usize, usize)>,
+        oracle: &[u8],
+        cover: &mut [u32],
+        a: usize,
+        vmo: usize,
+        off0: usize,
+        at: &str,
+    ) {
+        for c in cover.iter_mut() {
+            *c = 0;
+        }
+        for (owner, start, len, kind, perm, meta) in leaves_sorted(t) {
+            assert_eq!(owner, ROOT_VMAR_ID, "{at}");
+            assert_eq!(kind, LeafKind::Mapped, "{at}");
+            assert!(
+                start >= a && start % PAGE_SIZE == 0 && len % PAGE_SIZE == 0 && len > 0,
+                "{at}：叶 [{start:#x}, {:#x}) 不是映射内的整页",
+                start + len
+            );
+            assert_eq!(meta, (vmo, off0 + (start - a)), "{at}：叶 {start:#x} 的 VMO 偏移漂了");
+            for p in (start - a) / PAGE_SIZE..(start + len - a) / PAGE_SIZE {
+                assert_ne!(oracle[p], GONE, "{at}：树里还留着模型已解除的页 {:#x}", a + p * PAGE_SIZE);
+                assert_eq!(oracle[p], perm, "{at}：页 {:#x} 模型权限 {}、树里 {}", a + p * PAGE_SIZE, oracle[p], perm);
+                cover[p] += 1;
+            }
+        }
+        for (p, (&want, &got)) in oracle.iter().zip(cover.iter()).enumerate() {
+            assert_eq!(
+                got,
+                (want != GONE) as u32,
+                "{at}：页 {:#x} 模型里{}，树里盖了 {got} 层",
+                a + p * PAGE_SIZE,
+                if want == GONE { "已解除" } else { "在册" }
+            );
+        }
+    }
+
+    /// 请求区间的文字形（长度溢出时写「溢出」，断言消息里不再做加法）。
+    fn span_text(vaddr: usize, len: usize) -> String {
+        match vaddr.checked_add(len) {
+            Some(end) => format!("([{vaddr:#x}, {end:#x}))"),
+            None => format!("([{vaddr:#x}, 溢出 {len:#x}))"),
+        }
+    }
+
+    /// 随机切分对拍逐页模型：前五分之一的步一律按大页切（地址与长度都吸到大页边界，解除只占
+    /// 八分之一），之后地址七成锚在大页边界 ±1 页（其中一半吸回边界上）、三成全随机（偶尔探到
+    /// 映射外一页），长度在大页的分数与倍数附近取，各八分之一带半页或一字节偏移。
+    /// 每一步核对返回值（首尾相接铺满请求区间、偏移线性、旧权限对得上）与整棵树。
+    #[test]
+    fn huge_maps_survive_random_cuts_against_page_oracle() {
+        // (大页, 张数, 步数, 种子)
+        const CASES: [(usize, usize, usize, u64); 3] = [
+            (MIB2, 64, 700, 0x5eed_2000_0001),
+            (MIB2, 300, 300, 0x5eed_2000_0002),
+            (GIB1, 6, 240, 0x5eed_1000_0001),
+        ];
+        // 每组一行的覆盖读数 `[解除成功, 改权限成功, Unaligned, NotMapped, 按大页对齐的成功操作, 大页内小页切分的成功操作]`
+        let mut meters: Vec<[usize; 6]> = Vec::new();
+        for (huge, count, steps, seed) in CASES {
+            let ctx = format!("huge={huge:#x} count={count}");
+            let a = HP_BASE;
+            let (vmo, off0) = (7usize, 3 * huge);
+            let pages = count * huge / PAGE_SIZE;
+            let mut t = VmarTree::<(usize, usize)>::new_root(HP_BASE, HP_SPAN);
+            t.insert_leaf(ROOT_VMAR_ID, a, count * huge, LeafKind::Mapped, 3, (vmo, off0))
+                .unwrap();
+            let mut oracle = vec![3u8; pages];
+            let mut cover = vec![0u32; pages];
+            let mut rng = seed;
+            // [解除成功, 改权限成功, Unaligned, NotMapped, 按大页对齐的成功操作, 大页内小页切分的成功操作]
+            let mut m = [0usize; 6];
+            for step in 0..steps {
+                // 按大页切的那一段里解除只占八分之一（否则几张整页一上来就摘光，后面全是空洞）
+                let unmap_die = if step * 5 < steps { 8 } else { 2 };
+                let unmap = splitmix64(&mut rng) % unmap_die == 0;
+                let new_perm = (splitmix64(&mut rng) % 8) as u8;
+                let huge_pages = (huge / PAGE_SIZE) as i64;
+                let roll = splitmix64(&mut rng) % 100;
+                let page: i64 = if roll < 70 {
+                    let edge = (splitmix64(&mut rng) % (count as u64 + 1)) as i64;
+                    let drift = (splitmix64(&mut rng) % 3) as i64 - 1;
+                    (edge * huge_pages + drift).clamp(0, pages as i64)
+                } else {
+                    (splitmix64(&mut rng) % (pages as u64 + 2)) as i64 - 1
+                };
+                let len_pages: i64 = match splitmix64(&mut rng) % 8 {
+                    0 => 1,
+                    1 => huge_pages / 2,
+                    2 => huge_pages,
+                    3 => huge_pages + 1,
+                    4 => 2 * huge_pages,
+                    5 => 0,
+                    _ => (splitmix64(&mut rng) % (2 * huge_pages) as u64) as i64 + 1,
+                };
+                let mut vaddr = (a as i64 + page * PAGE_SIZE as i64) as usize;
+                let mut len = (len_pages * PAGE_SIZE as i64) as usize;
+                if roll < 35 || step * 5 < steps {
+                    // 吸到大页边界（前五分之一的步一律吸，让完整的大页先按大页切）：地址向下、长度向下
+                    // （长度吸成零的照样发，应拒 Unaligned）
+                    vaddr = align_down(vaddr, huge);
+                    len = align_down(len, huge);
+                }
+                // 各八分之一带半页或一字节的偏移：应拒 Unaligned
+                let fault = splitmix64(&mut rng) % 8;
+                if fault == 0 {
+                    vaddr += PAGE_SIZE / 2;
+                } else if fault == 1 {
+                    len += 1;
+                }
+                let want = oracle_range(&oracle, a, vaddr, len);
+                let op = if unmap { "unmap_range" } else { "protect_range" };
+                let at = format!("{ctx} 第 {step} 步 {op}{} new_perm={new_perm}", span_text(vaddr, len));
+                if unmap {
+                    let got = t.unmap_range(ROOT_VMAR_ID, vaddr, len);
+                    match (&want, &got) {
+                        (Err(e), Err(g)) => assert_eq!(e, g, "{at}"),
+                        (Ok(range), Ok(spans)) => {
+                            let mut cursor = vaddr;
+                            for s in spans {
+                                assert_eq!(s.start, cursor, "{at}：回流片段首尾不接");
+                                assert!(s.len >= PAGE_SIZE && s.len % PAGE_SIZE == 0, "{at}：回流片段不是整页");
+                                assert_eq!(
+                                    (s.kind, s.meta),
+                                    (LeafKind::Mapped, (vmo, off0 + (s.start - a))),
+                                    "{at}：回流片段的种类或 VMO 偏移"
+                                );
+                                let old = oracle[range.start + (s.start - vaddr) / PAGE_SIZE];
+                                assert_eq!(s.perm, old, "{at}：回流片段带错了旧权限");
+                                cursor += s.len;
+                            }
+                            assert_eq!(cursor, vaddr + len, "{at}：回流片段没铺满请求区间");
+                            m[0] += 1;
+                        }
+                        _ => panic!("{at}：模型判 {want:?}，区间树判 {:?}", got.as_ref().map(|v| v.len())),
+                    }
+                    if let Ok(range) = &want {
+                        for p in range.clone() {
+                            oracle[p] = GONE;
+                        }
+                    }
+                } else {
+                    let got = t.protect_range(ROOT_VMAR_ID, vaddr, len, new_perm);
+                    match (&want, &got) {
+                        (Err(e), Err(g)) => assert_eq!(e, g, "{at}"),
+                        (Ok(range), Ok(spans)) => {
+                            let mut cursor = vaddr;
+                            for s in spans {
+                                assert_eq!(s.start, cursor, "{at}：改权限片段首尾不接");
+                                assert!(s.len >= PAGE_SIZE && s.len % PAGE_SIZE == 0, "{at}：改权限片段不是整页");
+                                let old = oracle[range.start + (s.start - vaddr) / PAGE_SIZE];
+                                assert_eq!(
+                                    (s.old_perm, s.new_perm, s.meta),
+                                    (old, new_perm, (vmo, off0 + (s.start - a))),
+                                    "{at}：改权限片段的旧权限、新权限或 VMO 偏移"
+                                );
+                                cursor += s.len;
+                            }
+                            assert_eq!(cursor, vaddr + len, "{at}：改权限片段没铺满请求区间");
+                            m[1] += 1;
+                        }
+                        _ => panic!("{at}：模型判 {want:?}，区间树判 {:?}", got.as_ref().map(|v| v.len())),
+                    }
+                    if let Ok(range) = &want {
+                        for p in range.clone() {
+                            oracle[p] = new_perm;
+                        }
+                    }
+                }
+                match &want {
+                    Ok(_) => {
+                        let aligned = vaddr % huge == 0 && len % huge == 0;
+                        m[4] += aligned as usize;
+                        m[5] += (!aligned) as usize;
+                    }
+                    Err(VmarTreeError::Unaligned) => m[2] += 1,
+                    Err(VmarTreeError::NotMapped) => m[3] += 1,
+                    Err(e) => panic!("{at}：区间操作不该产出 {e:?}"),
+                }
+                assert_page_view(&t, &oracle, &mut cover, a, vmo, off0, &at);
+                assert_invariants(&t, &at);
+            }
+            meters.push(m);
+        }
+        // 序列真的走遍了各条路径，才有对拍的意义。
+        let mut report = String::new();
+        let mut all_ok = true;
+        for (i, &[unmap_ok, protect_ok, unaligned, not_mapped, huge_ok, sub_ok]) in meters.iter().enumerate() {
+            let ok = unmap_ok > 3 && protect_ok > 7 && huge_ok > 5 && sub_ok > 4 && unaligned > 0 && not_mapped > 0;
+            all_ok &= ok;
+            report.push_str(&format!(
+                " 第 {i} 组（{} 张，{:#x}）：成功的解除 {unmap_ok}、改权限 {protect_ok}、按大页对齐 {huge_ok}、大页内小页切分 {sub_ok}；拒绝 Unaligned {unaligned}、NotMapped {not_mapped}。",
+                CASES[i].1, CASES[i].0
+            ));
+        }
+        assert!(all_ok, "随机切分的路径没走全：{report}");
+    }
+
+    /// 嵌套用例的参考模型：活作用域与叶各一条扁平数组，判定靠逐条扫，不复用有序树的查询。
+    #[derive(Default)]
+    struct OTree {
+        /// `(id, parent, base, len)`
+        scopes: Vec<ScopeTuple>,
+        leaves: Vec<LeafTuple>,
+        next_id: VmarId,
+    }
+
+    impl OTree {
+        fn new_root() -> Self {
+            Self {
+                scopes: vec![(ROOT_VMAR_ID, None, HP_BASE, HP_SPAN)],
+                leaves: Vec::new(),
+                next_id: ROOT_VMAR_ID + 1,
+            }
+        }
+        fn scope(&self, id: VmarId) -> Option<(Option<VmarId>, usize, usize)> {
+            self.scopes.iter().find(|s| s.0 == id).map(|s| (s.1, s.2, s.3))
+        }
+        fn slot(&self, id: VmarId, vaddr: usize, len: usize) -> Result<(), VmarTreeError> {
+            let Some((_, base, span)) = self.scope(id) else {
+                return Err(VmarTreeError::InvalidVmar);
+            };
+            if vaddr % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 || len == 0 {
+                return Err(VmarTreeError::Unaligned);
+            }
+            match (vaddr.checked_add(len), base.checked_add(span)) {
+                (Some(end), Some(limit)) if vaddr >= base && end <= limit => {}
+                _ => return Err(VmarTreeError::OutOfBounds),
+            }
+            let end = vaddr + len;
+            let hits = |s: usize, l: usize| s < end && vaddr < s + l;
+            let busy = self.leaves.iter().any(|l| l.0 == id && hits(l.1, l.2))
+                || self.scopes.iter().any(|s| s.1 == Some(id) && hits(s.2, s.3));
+            if busy {
+                Err(VmarTreeError::Overlap)
+            } else {
+                Ok(())
+            }
+        }
+        fn allocate_child(&mut self, parent: VmarId, vaddr: usize, len: usize) -> Result<VmarId, VmarTreeError> {
+            self.slot(parent, vaddr, len)?;
+            let child = self.next_id;
+            self.next_id += 1;
+            self.scopes.push((child, Some(parent), vaddr, len));
+            Ok(child)
+        }
+        fn insert_leaf(
+            &mut self,
+            owner: VmarId,
+            vaddr: usize,
+            len: usize,
+            kind: LeafKind,
+            perm: u8,
+            meta: (usize, usize),
+        ) -> Result<(), VmarTreeError> {
+            self.slot(owner, vaddr, len)?;
+            self.leaves.push((owner, vaddr, len, kind, perm, meta));
+            Ok(())
+        }
+        /// 从某叶的起点解除 `head` 字节：回流一片，余下的后缀偏移前推。
+        fn unmap_head(&mut self, owner: VmarId, start: usize, head: usize) -> Option<Vec<(usize, usize, LeafKind, u8, (usize, usize))>> {
+            let i = self.leaves.iter().position(|l| l.0 == owner && l.1 == start)?;
+            let (_, _, len, kind, perm, meta) = self.leaves[i];
+            if head > len {
+                return None;
+            }
+            self.leaves.remove(i);
+            if len > head {
+                self.leaves.push((owner, start + head, len - head, kind, perm, (meta.0, meta.1 + head)));
+            }
+            Some(vec![(start, head, kind, perm, meta)])
+        }
+        fn in_subtree(&self, id: VmarId, top: VmarId) -> bool {
+            let mut cur = Some(id);
+            while let Some(c) = cur {
+                if c == top {
+                    return true;
+                }
+                cur = self.scope(c).and_then(|s| s.0);
+            }
+            false
+        }
+        /// 所在层数（根算 1）。
+        fn depth(&self, id: VmarId) -> usize {
+            let mut d = 1;
+            let mut cur = self.scope(id).and_then(|s| s.0);
+            while let Some(p) = cur {
+                d += 1;
+                cur = self.scope(p).and_then(|s| s.0);
+            }
+            d
+        }
+        /// 销毁：摘掉整棵子树，子树里的叶按起点序各回流一次；不在册的号回流空。
+        fn destroy(&mut self, id: VmarId) -> Vec<(usize, usize, LeafKind, u8, (usize, usize))> {
+            if self.scope(id).is_none() {
+                return Vec::new();
+            }
+            let dead: Vec<VmarId> = self
+                .scopes
+                .iter()
+                .filter(|s| self.in_subtree(s.0, id))
+                .map(|s| s.0)
+                .collect();
+            self.scopes.retain(|s| !dead.contains(&s.0));
+            let mut out = Vec::new();
+            self.leaves.retain(|l| {
+                if dead.contains(&l.0) {
+                    out.push((l.1, l.2, l.3, l.4, l.5));
+                    false
+                } else {
+                    true
+                }
+            });
+            out.sort_by_key(|l| l.0);
+            out
+        }
+    }
+
+    /// 挑作用域：八成从在册的里面挑，两成随机（旧号或没发过的号）。
+    fn pick_scope(o: &OTree, rng: &mut u64) -> VmarId {
+        if splitmix64(rng) % 10 < 8 && !o.scopes.is_empty() {
+            o.scopes[(splitmix64(rng) as usize) % o.scopes.len()].0
+        } else {
+            splitmix64(rng) % (o.next_id + 3)
+        }
+    }
+
+    /// 在作用域里挑槽位：长度取自 `lens`；起点七成吸到对齐单位上（长度按 1 GiB 整除取 1 GiB、
+    /// 按 2 MiB 整除取 2 MiB、作用域装不下或长度太碎就退到页），其余按页随机；
+    /// 九分之一带半页偏移（应拒 `Unaligned`）。只管生成，成不成由两边各自判。
+    fn pick_slot(o: &OTree, id: VmarId, rng: &mut u64, lens: &[usize]) -> (usize, usize) {
+        let len = lens[(splitmix64(rng) as usize) % lens.len()];
+        let Some((_, base, span)) = o.scope(id) else {
+            return (HP_BASE, len);
+        };
+        let limit = base + span;
+        let mut unit = if len % GIB1 == 0 {
+            GIB1
+        } else if len % MIB2 == 0 {
+            MIB2
+        } else if base % MIB2 == 0 {
+            MIB2
+        } else {
+            PAGE_SIZE
+        };
+        let (mut lo, mut hi) = ((base + unit - 1) / unit * unit, limit / unit * unit);
+        if lo >= hi || hi - lo < len {
+            unit = PAGE_SIZE;
+            lo = base;
+            hi = limit;
+        }
+        let slots = (hi - lo) / unit;
+        let vaddr = if slots == 0 {
+            base
+        } else if splitmix64(rng) % 10 < 7 {
+            lo + (splitmix64(rng) as usize % slots) * unit
+        } else {
+            lo + (splitmix64(rng) as usize % ((hi - lo) / PAGE_SIZE + 1)) * PAGE_SIZE
+        };
+        let vaddr = if splitmix64(rng) % 9 == 0 { vaddr + PAGE_SIZE / 2 } else { vaddr };
+        (vaddr, len)
+    }
+
+    /// 子 Vmar 释放零泄漏（脚本化、手算）：三层嵌套、子树里 Demand 与 Mapped 都有、
+    /// 父里紧贴子区间左右都有叶。销毁中层：子树里的叶各回流一次、子树范围逐页探空、
+    /// 父的叶一张不动、整块槽位立即可重新映射；旧号再来销毁是空操作，动不到父的新叶。
+    #[test]
+    fn destroy_child_vmar_returns_each_leaf_once_and_leaks_nothing() {
+        let mut t = VmarTree::<(usize, usize)>::new_root(HP_BASE, HP_SPAN);
+        let b = HP_BASE;
+        let c1b = b + GIB1;
+        let g1b = c1b + 128 * MIB2;
+        let c2b = c1b + GIB1 / 2;
+        // 根：左邻叶 [b, b+2M)；子 c1 = [b+1G, b+2G)；右邻叶 [b+2G, +2M)；再隔一页的叶 [b+3G, +2M)。
+        t.insert_leaf(ROOT_VMAR_ID, b, MIB2, LeafKind::Mapped, 3, (1, 0)).unwrap();
+        let c1 = t.allocate_child(ROOT_VMAR_ID, c1b, GIB1).unwrap();
+        let g1 = t.allocate_child(c1, g1b, 4 * MIB2).unwrap();
+        let c2 = t.allocate_child(c1, c2b, GIB1 / 2).unwrap();
+        t.insert_leaf(ROOT_VMAR_ID, b + 2 * GIB1, MIB2, LeafKind::Mapped, 1, (5, MIB2)).unwrap();
+        t.insert_leaf(ROOT_VMAR_ID, b + 3 * GIB1, MIB2, LeafKind::Mapped, 1, (5, 0)).unwrap();
+        // c1 自己：开头 2 MiB 的 Demand；孙 g1：开头 2 MiB 的 Mapped，后面挂一个空孙 c3；c2：整 512 MiB 一张 Mapped。
+        t.insert_leaf(c1, c1b, MIB2, LeafKind::Demand, 5, (2, MIB2)).unwrap();
+        t.insert_leaf(g1, g1b, MIB2, LeafKind::Mapped, 7, (3, 0)).unwrap();
+        let c3 = t.allocate_child(g1, g1b + 2 * MIB2, MIB2).unwrap();
+        t.insert_leaf(c2, c2b, GIB1 / 2, LeafKind::Mapped, 3, (4, 3 * GIB1)).unwrap();
+        assert_eq!(leaves_sorted(&t).len(), 6, "建树后");
+        assert_eq!(scopes_sorted(&t).len(), 5, "建树后：根、c1、g1、c2、c3");
+        assert_invariants(&t, "建树后");
+
+        let removed = t.destroy_vmar(c1);
+        let got: Vec<(usize, usize, LeafKind, u8, (usize, usize))> =
+            removed.iter().map(|s| (s.start, s.len, s.kind, s.perm, s.meta)).collect();
+        // 手算：c1 的 Demand 2 MiB、孙的 Mapped 2 MiB、c2 的 Mapped 512 MiB（= 256 × 2 MiB）；
+        // 各出现一次、按起点序；空孙 c3 不回流任何东西；根里三张叶一张都不回流。
+        assert_eq!(
+            got,
+            vec![
+                (c1b, MIB2, LeafKind::Demand, 5, (2, MIB2)),
+                (g1b, MIB2, LeafKind::Mapped, 7, (3, 0)),
+                (c2b, GIB1 / 2, LeafKind::Mapped, 3, (4, 3 * GIB1)),
+            ]
+        );
+        // 回流面积 = 子树在册叶面积：258 × 2 MiB = 132096 页（131072 + 512 + 512）
+        let bytes: usize = removed.iter().map(|s| s.len).sum();
+        let pages: usize = removed.iter().map(|s| s.len / PAGE_SIZE).sum();
+        assert_eq!((bytes, pages), (258 * MIB2, 132_096));
+
+        // 零泄漏：子树范围首尾页与每张回流叶的首尾页都探不到；根的三张叶逐位不变。
+        for va in [c1b, c1b + GIB1 - PAGE_SIZE] {
+            assert!(t.find_leaf_at(va).is_none(), "{va:#x} 还探得到叶");
+        }
+        for s in &removed {
+            assert!(t.find_leaf_at(s.start).is_none() && t.find_leaf_at(s.start + s.len - PAGE_SIZE).is_none(), "{:#x} 还探得到叶", s.start);
+        }
+        let root_leaves = vec![
+            (ROOT_VMAR_ID, b, MIB2, LeafKind::Mapped, 3, (1, 0)),
+            (ROOT_VMAR_ID, b + 2 * GIB1, MIB2, LeafKind::Mapped, 1, (5, MIB2)),
+            (ROOT_VMAR_ID, b + 3 * GIB1, MIB2, LeafKind::Mapped, 1, (5, 0)),
+        ];
+        assert_eq!(leaves_sorted(&t), root_leaves);
+        assert_eq!(scopes_sorted(&t), vec![(ROOT_VMAR_ID, None, HP_BASE, HP_SPAN)]);
+        for dead in [c1, g1, c2, c3] {
+            assert_eq!(t.scope_bounds(dead), None, "{dead} 还在册");
+            assert_eq!(t.check_slot(dead, c1b, PAGE_SIZE), Err(VmarTreeError::InvalidVmar), "{dead} 的号还没作废");
+        }
+        assert_invariants(&t, "销毁 c1 后");
+
+        // 父区间整块立即可重新映射（占位没残留）；映射之后旧号再来销毁是空操作，动不到父的新叶。
+        assert_eq!(t.check_slot(ROOT_VMAR_ID, c1b, GIB1), Ok(c1b + GIB1));
+        t.insert_leaf(ROOT_VMAR_ID, c1b, GIB1, LeafKind::Mapped, 3, (9, 0)).unwrap();
+        for stale in [c3, g1, c2, c1, ROOT_VMAR_ID + 50] {
+            assert!(t.destroy_vmar(stale).is_empty(), "旧号 {stale} 的销毁回流了东西");
+        }
+        assert_eq!(t.find_leaf_at(c1b).unwrap().meta, (9, 0));
+        assert_eq!(t.find_leaf_at(c1b + GIB1 - PAGE_SIZE).unwrap().len, GIB1);
+        assert_eq!(leaves_sorted(&t).len(), 4);
+        assert_invariants(&t, "重映射后旧号销毁");
+        // 重复销毁幂等：整棵树原样，销毁根的旧号……根还活着，拆根见下。
+        assert_eq!(t.destroy_vmar(c1).len(), 0);
+
+        // 拆根：四张叶各回流一次、按起点序；两表皆空；此后排空返回空、根号也作废。
+        let all = t.destroy_vmar(ROOT_VMAR_ID);
+        let starts: Vec<usize> = all.iter().map(|s| s.start).collect();
+        assert_eq!(starts, vec![b, c1b, b + 2 * GIB1, b + 3 * GIB1]);
+        let lens: Vec<usize> = all.iter().map(|s| s.len).collect();
+        assert_eq!(lens, vec![MIB2, GIB1, MIB2, MIB2]);
+        assert!(t.active_leaves.is_empty() && t.scopes.is_empty(), "拆根后还有残留");
+        assert!(t.drain_all().is_empty());
+        assert!(t.find_leaf_at(b).is_none());
+        assert_eq!(t.scope_bounds(ROOT_VMAR_ID), None);
+        assert_eq!(t.check_slot(ROOT_VMAR_ID, b, PAGE_SIZE), Err(VmarTreeError::InvalidVmar));
+        assert_eq!(t.destroy_vmar(ROOT_VMAR_ID).len(), 0);
+        assert_invariants(&t, "拆根后");
+    }
+
+    /// 随机嵌套树上的释放对拍：子 Vmar 与叶都按大页尺寸生成，销毁八成落在在册的非根作用域上、
+    /// 其余随机发号（旧号、没发过的号、根）。每一步核对返回值、作用域表、叶表与内部不变量，
+    /// 并钉一条守恒账：登记进来的页 = 回流出去的页 + 还在册的页。
+    #[test]
+    fn child_vmar_release_conserves_every_page_over_random_nested_trees() {
+        // [切子成功, 其中 1 GiB 对齐, 登记叶成功, 其中 2 MiB 整页, 其中 1 GiB 整页,
+        //  非空销毁, 空销毁（旧号或没发过的号）, 销毁过的最深子树层数]
+        let mut m = [0usize; 8];
+        for seed in 1..=24u64 {
+            let mut t = VmarTree::<(usize, usize)>::new_root(HP_BASE, HP_SPAN);
+            let mut o = OTree::new_root();
+            let mut rng = 0x5eed_c0de_0000 + seed;
+            // 守恒账（页）
+            let (mut inserted, mut returned) = (0usize, 0usize);
+            // 每个种子的根里先登记一张 1 GiB 整页叶（虚址、长度、VMO 偏移都按 1 GiB 对齐），
+            // 保证「大页尺寸的叶随子树一起回收」这条路径每个种子都走到。
+            let (gig_at, gig_meta) = (HP_BASE + 5 * GIB1, (1usize, 2 * GIB1));
+            t.insert_leaf(ROOT_VMAR_ID, gig_at, GIB1, LeafKind::Mapped, 3, gig_meta).unwrap();
+            assert_eq!(o.insert_leaf(ROOT_VMAR_ID, gig_at, GIB1, LeafKind::Mapped, 3, gig_meta), Ok(()));
+            inserted += GIB1 / PAGE_SIZE;
+            m[2] += 1;
+            m[4] += 1;
+            for step in 0..220 {
+                if o.scopes.is_empty() {
+                    // 根被拆了：两边同时从新的根开始
+                    t = VmarTree::new_root(HP_BASE, HP_SPAN);
+                    o = OTree::new_root();
+                }
+                let at = format!("种子 {seed} 第 {step} 步");
+                let roll = splitmix64(&mut rng) % 100;
+                let id = pick_scope(&o, &mut rng);
+                if roll < 34 {
+                    let (vaddr, len) = pick_slot(&o, id, &mut rng, &[MIB2, 4 * MIB2, 64 * MIB2, 256 * MIB2, GIB1, 2 * GIB1]);
+                    let want = o.allocate_child(id, vaddr, len);
+                    let got = t.allocate_child(id, vaddr, len);
+                    assert_eq!(got, want, "{at}：allocate_child({id}, {vaddr:#x}, {len:#x})");
+                    if got.is_ok() {
+                        m[0] += 1;
+                        m[1] += (vaddr % GIB1 == 0 && len % GIB1 == 0) as usize;
+                    }
+                } else if roll < 72 {
+                    let (vaddr, len) =
+                        pick_slot(&o, id, &mut rng, &[PAGE_SIZE, 3 * PAGE_SIZE, MIB2, MIB2 + PAGE_SIZE, 3 * MIB2, GIB1 / 2, GIB1]);
+                    let kind = if splitmix64(&mut rng) % 3 == 0 { LeafKind::Demand } else { LeafKind::Mapped };
+                    let perm = (splitmix64(&mut rng) % 8) as u8;
+                    let meta = ((splitmix64(&mut rng) % 4) as usize, (splitmix64(&mut rng) % 64) as usize * MIB2);
+                    let want = o.insert_leaf(id, vaddr, len, kind, perm, meta);
+                    let got = t.insert_leaf(id, vaddr, len, kind, perm, meta);
+                    assert_eq!(got, want, "{at}：insert_leaf({id}, {vaddr:#x}, {len:#x})");
+                    if got.is_ok() {
+                        inserted += len / PAGE_SIZE;
+                        m[2] += 1;
+                        m[3] += (vaddr % MIB2 == 0 && len % MIB2 == 0 && meta.1 % MIB2 == 0) as usize;
+                        m[4] += (vaddr % GIB1 == 0 && len % GIB1 == 0 && meta.1 % GIB1 == 0) as usize;
+                    }
+                } else if roll < 92 {
+                    // 销毁：八成落在在册的非根作用域上，其余随机发号（旧号、没发过的号、根）。
+                    let non_root: Vec<VmarId> = o.scopes.iter().map(|s| s.0).filter(|&x| x != ROOT_VMAR_ID).collect();
+                    let target = if !non_root.is_empty() && splitmix64(&mut rng) % 10 < 8 {
+                        non_root[(splitmix64(&mut rng) as usize) % non_root.len()]
+                    } else {
+                        splitmix64(&mut rng) % (o.next_id + 3)
+                    };
+                    let was = o.scope(target);
+                    let depth = o.scopes.iter().filter(|s| o.in_subtree(s.0, target)).map(|s| o.depth(s.0)).max().unwrap_or(0);
+                    let want = o.destroy(target);
+                    let got = t.destroy_vmar(target);
+                    let got: Vec<(usize, usize, LeafKind, u8, (usize, usize))> =
+                        got.iter().map(|s| (s.start, s.len, s.kind, s.perm, s.meta)).collect();
+                    assert_eq!(got, want, "{at}：destroy_vmar({target})");
+                    // 回流出来的每一叶，首尾页都探不到（没有残留在扁平叶表里）。
+                    for (start, len, ..) in &want {
+                        assert!(
+                            t.find_leaf_at(*start).is_none() && t.find_leaf_at(start + len - PAGE_SIZE).is_none(),
+                            "{at}：destroy_vmar({target}) 回流了 {start:#x}，树里还探得到"
+                        );
+                    }
+                    if want.is_empty() {
+                        m[6] += 1;
+                    } else {
+                        m[5] += 1;
+                        m[7] = m[7].max(depth);
+                        returned += want.iter().map(|l| l.1 / PAGE_SIZE).sum::<usize>();
+                    }
+                    // 非根销毁后，整块槽位在父里立即可用（占位没残留）。
+                    if let Some((parent @ Some(_), base, len)) = was {
+                        assert_eq!(t.check_slot(parent.unwrap(), base, len), Ok(base + len), "{at}：{target} 销毁后槽位没腾干净");
+                    }
+                } else if let Some((owner, start, len, ..)) = o.leaves.get((splitmix64(&mut rng) as usize) % o.leaves.len().max(1)).copied() {
+                    // 解除某张在册叶的整张或前半（大叶的前半取到 2 MiB 边界）
+                    let head = if splitmix64(&mut rng) % 2 == 0 {
+                        len
+                    } else if len >= 2 * MIB2 {
+                        align_down(len / 2, MIB2)
+                    } else {
+                        (len / 2 / PAGE_SIZE).max(1) * PAGE_SIZE
+                    };
+                    let want = o.unmap_head(owner, start, head);
+                    let got = t.unmap_range(owner, start, head);
+                    let got: Option<Vec<(usize, usize, LeafKind, u8, (usize, usize))>> =
+                        got.ok().map(|v| v.iter().map(|s| (s.start, s.len, s.kind, s.perm, s.meta)).collect());
+                    assert_eq!(got, want, "{at}：unmap_range({owner}, {start:#x}, {head:#x})");
+                    assert_eq!(want.as_ref().map(|v| v.len()), Some(1), "{at}：单叶内切分应只回流一片");
+                    returned += head / PAGE_SIZE;
+                }
+                let mut want_scopes = o.scopes.clone();
+                want_scopes.sort_by_key(|s| s.0);
+                assert_eq!(scopes_sorted(&t), want_scopes, "{at}：作用域表");
+                let mut want_leaves = o.leaves.clone();
+                want_leaves.sort_by_key(|l| l.1);
+                assert_eq!(leaves_sorted(&t), want_leaves, "{at}：叶表");
+                assert_invariants(&t, &at);
+                let alive: usize = o.leaves.iter().map(|l| l.2 / PAGE_SIZE).sum();
+                assert_eq!(inserted, returned + alive, "{at}：页守恒被破（登记 {inserted}、回流 {returned}、在册 {alive}）");
+            }
+        }
+        // 整批跑完页守恒始终成立（上面的逐步断言），所以登记数就是对拍里流转过的总页数。
+        assert!(m[2] > 0, "对拍里没登记过叶：{m:?}");
+        // 序列真的走遍了各条路径，才有对拍的意义。
+        let [child_ok, gig_child, leaf_ok, mib2_leaf, gig_leaf, destroy_full, destroy_empty, depth] = m;
+        assert!(
+            child_ok > 400 && gig_child > 20 && leaf_ok > 700 && mib2_leaf > 200 && gig_leaf >= 24,
+            "切子 {child_ok}（1 GiB 对齐 {gig_child}）、登记叶 {leaf_ok}（2 MiB 整页 {mib2_leaf}、1 GiB 整页 {gig_leaf}）；{m:?}"
+        );
+        assert!(
+            destroy_full > 120 && destroy_empty > 400 && depth >= 4,
+            "非空销毁 {destroy_full}、空销毁 {destroy_empty}、最深子树层数 {depth}；{m:?}"
+        );
+    }
 }

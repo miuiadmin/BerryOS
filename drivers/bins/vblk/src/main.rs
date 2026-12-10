@@ -32,6 +32,14 @@
 //! 首次 MMIO 读（HAL 内 volatile）的 D-abort、只死自己，到不了 negotiate()。真威胁 =
 //! svcmgr 重复拉起或未来获窗服务；设备命名/独占执法随 v2。
 //!
+//! **无块设备的拓扑**（EFI 镜像靴的冒烟主靴不挂 virtio——MMIO 窗在、设备
+//! 缺席）：[`find_device`] 数到零个 block 槽即转入 [`serve_nodev`]——收请求、
+//! 回收随行句柄、每条请求答 1B `ST_RANGE`（无设备 = 容量零，任何扇区都越
+//! 界），常驻不退出。vnet 的 A2-3 同款：blk 端已随 env gift[2] 迁入本表、
+//! svcmgr 侧已把 `vblk` 登记为在役——自陷只死自己，却让开机自测的看门狗
+//! 多记一杀（G1.5 判停机）、`ps` 自验的 `vblk alive` 缺席。块槽多于一、魔
+//! 数不符、版本或容量不符照旧自陷（那是真错）。
+//!
 //! **服务纪律**（fsmgr 同款）：静默常驻（启动自验行外无输出）；空队
 //! wait READABLE 10s 帽**超时重臂**（client 长空闲合法——超时非死亡面，
 //! 真断链 = recv 非 -EAGAIN 错码 trap 只死自己）；应答 send 满队 EBUSY →
@@ -61,12 +69,15 @@
 
 use berry_exec::{VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_STRIDE, VIRTIO_MMIO_VA};
 use berry_sys::{
-    berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close,
+    berry_boot_event, berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close,
     berry_object_wait_one, berry_thread_sleep, berry_vmo_commit, berry_vmo_create,
-    berry_vmo_get_phys, berry_vmo_read, berry_vmo_write, Handle, BERRY_ERR_AGAIN, BERRY_ERR_BUSY,
-    CLOCK_MONOTONIC, SIGNAL_READABLE, SIGNAL_WRITABLE,
+    berry_vmo_get_phys, berry_vmo_read, berry_vmo_write, classify_send, Handle, BERRY_ERR_AGAIN,
+    BERRY_ERR_BUSY, CLOCK_MONOTONIC, SIGNAL_READABLE, SIGNAL_WRITABLE, SendOutcome,
 };
 use berry_virtio as vio;
+// 开机双模式（契约 §6.1 第 20 行）：就绪点投 `SYS_VBLK`——阶段号取 berry-telface
+// 的号镜像（内核车道 `berry_boot_event` 文档所指，与 berry-bootprogress::stage 同值互钉）。
+use berry_telface::STAGE_SYS_VBLK;
 // A-4：服务协议 + env 块 gift[2] 服务端端（fsmgr 同槽惯例）。
 use berry_blkproto::{encode_reply, parse_request, Req, SECTOR_SZ, ST_BAD, ST_OK, ST_RANGE};
 use berry_libc::io::gift2_h;
@@ -90,8 +101,9 @@ static CRT0_SEED: unsafe extern "C" fn() = berry_libc::berry_crt0_anchor;
 const LBA0_MAGIC: &[u8; 12] = b"BERRYOSVBLK!";
 /// LBA1 写入 pattern（写后读回对拍——16B 即可证字节落盘往返）。
 const LBA1_PATTERN: &[u8; 16] = b"berryos-vblk-w1!";
-/// 盘容断言：1MiB / 512B = 2048 扇区（smoke/run-rootfs 造 1MiB 盘）。
-const EXPECT_SECTORS: u64 = 2048;
+/// 盘容下限：至少 32 扇区（16KiB，容得下 16 扇区保留区与最小卷）；2026-12-03 起
+/// 不再钉死 2048（1MiB 冒烟盘），放行 16MiB–2GiB 的 FAT16 数据盘与标准 MBR 盘。
+const MIN_SECTORS: u64 = 32;
 /// 队列深（QEMU virtio-blk QueueNumMax 远大于此；2 的幂、整环落一页）。
 const QSIZE: u16 = 16;
 /// DMA VMO 几何：页 0 = virtqueue，页 1 = 请求缓冲（hdr 16 + data 512 +
@@ -104,7 +116,16 @@ const DATA_OFF: u64 = BUF_PAGE + vio::BLK_HDR_SZ as u64;
 const STATUS_OFF: u64 = BUF_PAGE + 528;
 /// poll 帽：10s（设备完成在 ms 级——超帽 = 传输层/几何断了，loud）。
 const POLL_CAP_NS: u64 = 10_000_000_000;
-/// poll 步进：1ms 绝对 deadline 睡（让出 CPU，不空转烧 slice）。
+/// 请求等应答的自旋窗：门铃之后这么久之内不睡，紧凑轮询（判步 `vio::wait_step`）。
+///
+/// QEMU 的块请求自门铃到答完 15 到 133 微秒（三靴 90 个请求，中位 30 微秒上下）。旧形首查不中就睡
+/// 1 毫秒，请求与下一个请求隔 1.1 到 2.8 毫秒；开机那一会儿处理器被别的任务整片
+/// 占着时，这一睡还要等占着的任务时间片走完才排得回来。窗取一毫秒：罩得住常态
+/// 并留余量，设备真慢（真机盘毫秒级）时每个请求最多多烧这一毫秒，之后照旧一步
+/// 一睡。2026-11-30 迹点实测：改之后驱动起立的四个请求 0.12 毫秒内走完（改前这一段
+/// 跨 199.8 毫秒）。
+const POLL_SPIN_NS: u64 = 1_000_000;
+/// poll 步进：自旋窗满之后 1ms 绝对 deadline 睡（让出 CPU，不空转烧 slice）。
 const POLL_STEP_NS: u64 = 1_000_000;
 /// STATUS 复位回读帽：1s（真机复位 ms 级；QEMU 同步即 0）。
 const RESET_CAP_NS: u64 = 1_000_000_000;
@@ -138,8 +159,10 @@ static mut CLAIMED_SLOT: Option<usize> = None;
 
 /// 扫 32 槽定位唯一 block 设备（vprobe 同款判据——**按设备类计数**：只认
 /// did==block 恰一，其它占用槽不算；A-7 起同窗的 net 槽合法同席，未知 did
-/// 的 loud 面由 vprobe 全窗扫描兜）。细节见 vprobe 头注。
-fn find_device() -> usize {
+/// 的 loud 面由 vprobe 全窗扫描兜）。零个 block 槽返回 `None`（无块设备的
+/// 拓扑——调用方转 [`serve_nodev`]）；多于一或鉴定不过照旧自陷。细节见
+/// vprobe 头注。
+fn find_device() -> Option<usize> {
     // 每槽授窗（vprobe 同款）：窗基 = VA + slot×STRIDE、窗长 = STRIDE（0x200）
     // ——逐字 volatile 与窗界检（4 对齐 + off+4 ≤ 窗长）收敛在 berry-hal 的
     // VirtioMmio 内部，经 Mmio trait 契约面调用，纯安全。本函数只读
@@ -165,6 +188,12 @@ fn find_device() -> usize {
     }
     let slot = match (n, occupied) {
         (1, Some(s)) => s,
+        (0, None) => {
+            // 无块设备（MMIO 窗在、设备缺席）：不是驱动的错——转入无设备
+            // 应答环（模块头「无块设备的拓扑」）。
+            println!("vblk: block absent — deviceless serve (ST_RANGE)");
+            return None;
+        }
         _ => {
             println!(
                 "vblk: block slots = {}（占用共 {}，block 须恰 1）",
@@ -182,7 +211,7 @@ fn find_device() -> usize {
         println!("vblk: slot {} ver={} did={}", slot, ver, did);
         trap(); // legacy 模式（缺 force-legacy=false）或非 block
     }
-    slot
+    Some(slot)
 }
 
 /// 占用槽的寄存器窗（berry-hal `VirtioMmio`——基址 = VA + slot×STRIDE，
@@ -387,14 +416,15 @@ fn blk_op(d: &Dma, regs: &mut VirtioMmio, typ: u32, sector: u64, wr_data: Option
     // SAFETY: 纯屏障指令，无内存操作数。
     unsafe { core::arch::asm!("dmb ish") };
     wr(regs, vio::mmio::Q_NOTIFY, 0);
-    // —— poll：used.idx 前进 + status 归零（10s 帽；1ms 步进让出 CPU）。
+    // —— poll：used.idx 前进 + status 归零（10s 帽；先紧凑轮询 `POLL_SPIN_NS`，
+    // 再 1ms 步进让出 CPU——判步 `vio::wait_step`）。
     // idx 短读 2 字节、偏移 used_off+2——used_off 本身是 flags 位（无
     // EVENT_IDX 时恒 0），读错位 = 恒不前进的假超时（排障实踩）。
     let mut now = 0u64;
     if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 {
         trap();
     }
-    let deadline = now + POLL_CAP_NS;
+    let start = now;
     loop {
         let mut u = [0u8; 2];
         if berry_vmo_read(d.vmo, u.as_mut_ptr(), RING_PAGE + d.lay.used_off as u64 + 2, 2) != 0 {
@@ -403,12 +433,20 @@ fn blk_op(d: &Dma, regs: &mut VirtioMmio, typ: u32, sector: u64, wr_data: Option
         if u[0] as u16 | (u[1] as u16) << 8 == expect {
             break;
         }
-        if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 || now >= deadline {
-            println!("vblk: sector {} used ring 超时（期 idx={}）", sector, expect);
+        if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 {
             trap();
         }
-        if berry_thread_sleep(now + POLL_STEP_NS) != 0 {
-            trap();
+        match vio::wait_step(now.saturating_sub(start), POLL_CAP_NS, POLL_SPIN_NS) {
+            vio::WaitStep::Poll => continue,
+            vio::WaitStep::Sleep => {
+                if berry_thread_sleep(now + POLL_STEP_NS) != 0 {
+                    trap();
+                }
+            }
+            vio::WaitStep::GiveUp => {
+                println!("vblk: sector {} used ring 超时（期 idx={}）", sector, expect);
+                trap();
+            }
         }
     }
     let mut st = [0u8; 1];
@@ -444,7 +482,9 @@ fn lba0_table_type(sector: &[u8]) -> Option<u8> {
 }
 
 fn main() {
-    let slot = find_device();
+    let Some(slot) = find_device() else {
+        serve_nodev();
+    };
     // 认领落值（find_device 之后、negotiate 之前）：negotiate 的 STATUS=0 起
     // 设备进入驱动掌控、setup_queue 后持 DMA 帧——此后任一 trap 点先复位
     // 再自陷（见 trap 文档）。认领之前的 trap 行为不变。
@@ -453,11 +493,12 @@ fn main() {
     let mut regs = mmio(slot);
     negotiate(&mut regs);
     let d = setup_queue(&mut regs);
-    // 盘容（config capacity u64 = 两寄存器拼）——smoke 造 1MiB 盘 = 2048 扇区。
+    // 盘容（config capacity u64 = 两寄存器拼）：放行 ≥ MIN_SECTORS 的任意盘容
+    // （1MiB 冒烟盘 2048 扇区照旧通过；FAT16 大数据盘 32768..4194304 扇区同路服务）。
     let cap = (rd(&regs, vio::mmio::CONFIG) as u64)
         | ((rd(&regs, vio::mmio::CONFIG + 4) as u64) << 32);
-    if cap != EXPECT_SECTORS {
-        println!("vblk: capacity={} 期 {}", cap, EXPECT_SECTORS);
+    if cap < MIN_SECTORS {
+        println!("vblk: capacity={} < 最小 {}", cap, MIN_SECTORS);
         trap();
     }
     // 队制就绪——此后设备可消费 avail（规范序：DRIVER_OK 最后置）。
@@ -499,30 +540,32 @@ fn main() {
         },
         SECTOR_SZ as u64,
     );
-    // ①读 LBA0：对拍 justfile/smoke 落盘印章（无条件——只读，对分区盘无害）。
+    // ①读 LBA0：先判是否带 MBR 分区表（跳写与免印章判据只看 LBA0 自身事实）。
+    // 标准 MBR 盘（如外部造的 FAT16 数据盘 / 整盘镜像）LBA0 是引导代码而非 BerryOS
+    // 印章——跳过印章断言与 LBA1 自验写，只读放行；无分区表的盘（1MiB 冒烟盘与
+    // mkfat --data 盘）照旧验 `BERRYOSVBLK!` 印章 + LBA1 写读回对拍。
     blk_op(&d, &mut regs, vio::BLK_T_IN, 0, None);
-    // SAFETY: 单线程，读回数据在 IOB[16..]。
-    let got: &[u8] = unsafe {
-        let iob: &[u8; 544] = &*core::ptr::addr_of!(IOB);
-        &iob[vio::BLK_HDR_SZ..vio::BLK_HDR_SZ + LBA0_MAGIC.len()]
-    };
-    if got != &LBA0_MAGIC[..] {
-        println!("vblk: LBA0 魔数不符（got={:?}）", &got[..4]);
-        trap();
-    }
-    // 跳写判定只看 LBA0 事实（见上）：此刻 LBA0 全扇区仍在 IOB[16..528]。
     // SAFETY: 单线程；上一步 blk_op 已把 LBA0 读回 IOB[16..528]。
     let table_type = unsafe {
         let iob: &[u8; 544] = &*core::ptr::addr_of!(IOB);
         lba0_table_type(&iob[vio::BLK_HDR_SZ..vio::BLK_HDR_SZ + SECTOR_SZ])
     };
     if let Some(t) = table_type {
-        // 有表：LBA1（或任何扇区）都不写——见上「探测必须先于一切写」。
+        // 有表：不要求 LBA0 印章，LBA1（或任何扇区）都不写——保护分区表与首分区引导扇区。
         println!(
             "vblk: LBA0 带 MBR 分区表（槽 type={:#04x}），跳过 LBA1 自验写",
             t
         );
     } else {
+        // SAFETY: 单线程，读回数据在 IOB[16..]。
+        let got: &[u8] = unsafe {
+            let iob: &[u8; 544] = &*core::ptr::addr_of!(IOB);
+            &iob[vio::BLK_HDR_SZ..vio::BLK_HDR_SZ + LBA0_MAGIC.len()]
+        };
+        if got != &LBA0_MAGIC[..] {
+            println!("vblk: LBA0 魔数不符（got={:?}）", &got[..4]);
+            trap();
+        }
         // ②写 LBA1 pattern → ③读回逐字节对拍（写读往返 = 块设备双向活证）。
         blk_op(&d, &mut regs, vio::BLK_T_OUT, 1, Some(&LBA1_PATTERN[..]));
         blk_op(&d, &mut regs, vio::BLK_T_IN, 1, None);
@@ -545,10 +588,74 @@ fn main() {
         Err(e) => println!("vblk: 分区表解析 {}（按整盘服务）", e),
     }
     println!("VBLK ok cap={} slot={}", cap, slot);
+    // 开机事件环（契约 §6.1 第 20 行「SYS_VBLK | vblk | 就绪」）：与 `VBLK ok` 同一
+    // 时刻投一条——本进程由 svcmgr 经 SpawnSpec.boot_role 授予角色；返回非零一律
+    // 忽略（无角色 -EACCES / 老内核无 0x43 号），零新增串口行。
+    let _ = berry_boot_event(0, STAGE_SYS_VBLK, 0);
     // A-4：自验毕即转常驻服务（A-3 的 main 返回 = exit(0) + svcmgr reap
     // 退役）——DMA VMO 不再 close（服务存续期间恒用；无映射零 unmap 面，
     // 表槽随服务生命周期常驻 = 有界）。
     serve(&d, &mut regs, cap);
+}
+
+/// 无块设备拓扑的常驻应答环（模块头「无块设备的拓扑」；vnet `serve_nodev`
+/// 的 A2-3 同款）：[`find_device`] 数到零个 block 槽时 main 转入此处。
+/// 严格串行 RPC 的收、回收随行别名、应答三步与 [`serve`] 逐字同形，只是
+/// 没有设备面——请求解析得过且随行恰 1 个句柄答 `ST_RANGE`（无设备 =
+/// 容量零，任何扇区都越界：客户端的既有分诊面零改动——svcmgr 的 BLKD
+/// 自验落 `eco: blkd write` 降级行、fsmgr 拿不到已过门的端点走 RAM-only），
+/// 随行句柄数不符或解析不过答 `ST_BAD`（协议面拒）。常驻纪律同 [`serve`]：
+/// 不退出、client 错误一律应答服务不死、空队 wait 超时重臂。
+fn serve_nodev() -> ! {
+    let h = gift2_h();
+    if h == 0 {
+        // 同 serve()：env 块无 gift[2] = 没走 A-4 拓扑——无端可听，park。
+        berry_libc::park();
+    }
+    // 开机事件环：无设备拓扑也「就绪」（应答环已在位——ST_RANGE 语义），照投
+    // `SYS_VBLK` 一次，进度条不因拓扑缺块设备而卡在这一站（契约 §6.1「就绪」）。
+    let _ = berry_boot_event(0, STAGE_SYS_VBLK, 0);
+    let mut msg = [0u8; 256];
+    let mut rep = [0u8; 1];
+    let mut hs = [0 as Handle; 6];
+    loop {
+        let mut nb = msg.len();
+        let mut nh = hs.len();
+        let s = berry_channel_recv(h, msg.as_mut_ptr(), &mut nb, hs.as_mut_ptr(), &mut nh);
+        if s != 0 {
+            if s == BERRY_ERR_AGAIN {
+                // 空队：wait READABLE（10s 帽**重臂**——空闲合法面）。
+                let mut obs = 0u64;
+                let _ = berry_object_wait_one(h, SIGNAL_READABLE, now() + SVC_IDLE_NS, &mut obs);
+                continue;
+            }
+            trap(); // 非 -EAGAIN 错码 = 通道链断（真死亡面，不重臂）
+        }
+        let mut st = if nh != 1 {
+            ST_BAD // 随行 VMO 缺（0）或多带（2+）——协议面拒
+        } else if parse_request(&msg[..nb]).is_some() {
+            ST_RANGE // 合法请求、无设备：任何扇区都越界
+        } else {
+            ST_BAD
+        };
+        // 随行别名一律回收（serve() 同款：fresh dup per 请求；EBUSY = client
+        // 送出已映射进其地址空间的唯一 handle——降级 ST_BAD，令牌留本表
+        // 有界泄漏，服务不死）。
+        for i in 0..nh {
+            if hs[i] != 0 {
+                let s = berry_handle_close(hs[i]);
+                if s == BERRY_ERR_BUSY {
+                    st = ST_BAD;
+                } else if s != 0 {
+                    trap();
+                }
+            }
+        }
+        if encode_reply(&mut rep, st).is_none() {
+            trap(); // 1B + 在册 st 恒成立；防御面
+        }
+        send_reply(h, &rep);
+    }
 }
 
 /// 服务循环（常驻不归）：严格串行 RPC——recv（空队重臂）→ 解析 → VMO
@@ -632,18 +739,20 @@ fn serve(d: &Dma, regs: &mut VirtioMmio, cap: u64) -> ! {
     }
 }
 
-/// 应答发送（满 -EBUSY → wait WRITABLE 重臂；其余错码 trap）。严格串行
-/// RPC 下 client 恒阻塞等应答、队列深 1 用量——EBUSY 实战不可达，重臂
-/// 只是防御形态（fsmgr 同款）。
+/// 应答发送（满 -EBUSY → wait WRITABLE 重臂；对端 DEAD 丢掉这条应答即返
+/// ——client 先死不杀常驻服务，分类单源 `classify_send`；其余错码 trap）。
+/// 严格串行 RPC 下 client 恒阻塞等应答、队列深 1 用量——EBUSY 实战不可达，
+/// 重臂只是防御形态（fsmgr 同款）。
 fn send_reply(h: Handle, rep: &[u8; 1]) {
     let mut obs = 0u64;
     loop {
         let s = berry_channel_send(h, rep.as_ptr(), 1, core::ptr::null(), 0);
-        if s == 0 {
-            return;
-        }
-        if s != BERRY_ERR_BUSY {
-            trap();
+        match classify_send(s) {
+            SendOutcome::Queued => return,
+            // 对端 DEAD：无人能再收，状态字节无处可投——丢弃即返（无随行句柄）。
+            SendOutcome::PeerGone => return,
+            SendOutcome::Fatal(_) => trap(),
+            SendOutcome::Busy => {}
         }
         let _ = berry_object_wait_one(h, SIGNAL_WRITABLE, now() + SVC_IDLE_NS, &mut obs);
     }

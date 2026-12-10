@@ -631,3 +631,220 @@ pub fn build_disk() -> Result<(Vec<u8>, Geo), MkfatError> {
     disk[RESERVED_ZONE * SECTOR..].copy_from_slice(&vol);
     Ok((disk, geo))
 }
+
+/// 数据盘根目录项数（16 扇区——2026-12-03 FAT16 扩容：默认冒烟盘的 16 项只够自检）。
+pub const DATA_ROOT_ENTRIES: usize = 512;
+/// 数据盘卷标（11B）。
+pub const DATA_LABEL: &[u8; 11] = b"BERRYDATA  ";
+/// vblk 启动自验对拍的 LBA0 印章（justfile/smoke 的 `printf | dd` 同串）。
+pub const VBLK_STAMP: &[u8; 12] = b"BERRYOSVBLK!";
+
+/// 数据盘几何与宽度摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataDisk {
+    pub fat16: bool,
+    pub geo: Geo,
+}
+
+/// 构建数据盘（2026-12-03）：`[16 扇区 vblk 保留区（LBA0 盖印章）][卷 @LBA16，
+/// hidden=16]`——与默认冒烟盘同布局，三点不同：根目录 [`DATA_ROOT_ENTRIES`]
+/// 项、宽度按簇数自适应（簇数 < [`FAT16_MIN_CLUSTERS`] 即 FAT12，否则 FAT16）、
+/// 扇区数任意（至 FAT16 域顶，约 2GiB）。`puts` = 可选烘焙的根文件（8.3 名、
+/// 扁平）。确定性：无时刻输入、簇序 = 名序。盘太小装不下保留区 + 卷 → 拒。
+#[allow(clippy::too_many_lines)]
+pub fn build_data_disk(
+    puts: &[(Vec<u8>, Vec<u8>)],
+    disk_sectors: usize,
+) -> Result<(Vec<u8>, DataDisk), MkfatError> {
+    let vol_sectors = disk_sectors
+        .checked_sub(RESERVED_ZONE)
+        .filter(|v| *v > 0)
+        .ok_or_else(|| MkfatError::Geometry(format!("{disk_sectors} 扇区装不下保留区 + 卷")))?;
+    let root_secs = DATA_ROOT_ENTRIES * 32 / SECTOR;
+    // 根项校验与查重：接受 `/NAME.EXT` 或 `NAME.EXT`，归一化成大写根短名（禁止多段子路径）。
+    let mut sorted: BTreeMap<Vec<u8>, &[u8]> = BTreeMap::new();
+    for (raw_name, data) in puts {
+        let with_slash: Vec<u8> = if raw_name.starts_with(b"/") {
+            raw_name.clone()
+        } else {
+            let mut v = Vec::with_capacity(raw_name.len() + 1);
+            v.push(b'/');
+            v.extend_from_slice(raw_name);
+            v
+        };
+        let comps = fat_path_comps(&with_slash)?;
+        if comps.len() != 1 {
+            return Err(MkfatError::Puts(format!(
+                "数据盘只收根文件名（不支持多段路径 {}）",
+                String::from_utf8_lossy(raw_name)
+            )));
+        }
+        let leaf = comps.into_iter().next().unwrap();
+        if sorted.insert(leaf, data.as_slice()).is_some() {
+            return Err(MkfatError::Puts(format!(
+                "重复路径 {}",
+                String::from_utf8_lossy(raw_name)
+            )));
+        }
+    }
+    if sorted.len() + 1 > DATA_ROOT_ENTRIES {
+        return Err(MkfatError::Puts(format!(
+            "根项 {} 超帽 {}",
+            sorted.len() + 1,
+            DATA_ROOT_ENTRIES
+        )));
+    }
+    // 几何收敛：同一 SPC 下先按 FAT12 试（簇数 < 4085 即成立），不成立按 FAT16；
+    // 两种都不在域内则 SPC 翻倍（≤ 64）。
+    let mut spc = SPC;
+    let (fat16, fat_sz, data_start, clusters) = loop {
+        let try_wide = |wide: bool| -> Option<(usize, usize, u32)> {
+            let mut fsz = 2usize;
+            loop {
+                let ds = 1 + NUM_FATS * fsz + root_secs;
+                if ds >= vol_sectors {
+                    return None;
+                }
+                let cl = ((vol_sectors - ds) / spc) as u32;
+                let need = if wide {
+                    ((cl as usize + 2) * 2 + SECTOR - 1) / SECTOR
+                } else {
+                    ((((cl as usize + 2) * 3 + 1) / 2) + SECTOR - 1) / SECTOR
+                };
+                if need <= fsz {
+                    return Some((fsz, ds, cl));
+                }
+                fsz = need;
+            }
+        };
+        if let Some((f12, d12, c12)) = try_wide(false) {
+            if c12 >= 1 && c12 < FAT16_MIN_CLUSTERS {
+                break (false, f12, d12, c12);
+            }
+        }
+        if let Some((f16, d16, c16)) = try_wide(true) {
+            if (FAT16_MIN_CLUSTERS..=FAT16_MAX_CLUSTERS).contains(&c16) {
+                break (true, f16, d16, c16);
+            }
+        }
+        spc *= 2;
+        if spc > 64 {
+            return Err(MkfatError::Geometry(format!(
+                "{disk_sectors} 扇区超 FAT16 可表达域（SPC>64）"
+            )));
+        }
+    };
+    if clusters < 1 {
+        return Err(MkfatError::Puts("卷太小：装不下数据区".into()));
+    }
+
+    let mut disk = vec![0u8; disk_sectors * SECTOR];
+    disk[0..VBLK_STAMP.len()].copy_from_slice(VBLK_STAMP);
+    let vol = &mut disk[RESERVED_ZONE * SECTOR..];
+    // —— boot 扇区（BPB）——build_volume_puts 同形，差异：卷标 BERRYDATA、
+    // 根项 512、hidden=16（卷前是 vblk 保留区）。
+    let mut b = [0u8; SECTOR];
+    b[0..3].copy_from_slice(b"\xEB\x3C\x90");
+    b[3..11].copy_from_slice(b"BERRYOS ");
+    b[11..13].copy_from_slice(&u16b(SECTOR as u16));
+    b[13] = spc as u8;
+    b[14..16].copy_from_slice(&u16b(1));
+    b[16] = NUM_FATS as u8;
+    b[17..19].copy_from_slice(&u16b(DATA_ROOT_ENTRIES as u16));
+    if vol_sectors < 0x10000 {
+        b[19..21].copy_from_slice(&u16b(vol_sectors as u16)); // total16
+    } else {
+        b[19..21].copy_from_slice(&u16b(0)); // total16=0 + total32 合成
+        b[32..36].copy_from_slice(&u32b(vol_sectors as u32));
+    }
+    b[21] = 0xF0; // media：可移介质（build_volume_puts 同值——读侧已验证域）
+    b[22..24].copy_from_slice(&u16b(fat_sz as u16));
+    b[24..26].copy_from_slice(&u16b(63));
+    b[26..28].copy_from_slice(&u16b(255));
+    b[28..32].copy_from_slice(&u32b(RESERVED_ZONE as u32));
+    b[36] = 0x00;
+    b[38] = 0x29;
+    b[39..43].copy_from_slice(&u32b(VOLUME_ID));
+    b[43..54].copy_from_slice(DATA_LABEL);
+    b[54..62].copy_from_slice(if fat16 { b"FAT16   " } else { b"FAT12   " });
+    b[510..512].copy_from_slice(b"\x55\xAA");
+    vol[0..SECTOR].copy_from_slice(&b);
+
+    let mut fat = vec![0u8; fat_sz * SECTOR];
+    let mut next_clus: u32 = 2;
+    let mut placements: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut root_entries: Vec<[u8; 32]> = Vec::new();
+    // 根文件按名序（上方已入 BTreeMap 保序——同输入同字节）。
+    for (name, data) in &sorted {
+        let nclus = if data.is_empty() {
+            0
+        } else {
+            (data.len() + spc * SECTOR - 1) / (spc * SECTOR)
+        };
+        let first = if nclus == 0 {
+            0
+        } else {
+            let f = next_clus;
+            for i in 0..nclus {
+                let v = (f + i as u32 + 1) as u16;
+                if fat16 {
+                    fat16_set(&mut fat, (f + i as u32) as usize, v);
+                } else {
+                    fat12_set(&mut fat, (f + i as u32) as usize, v);
+                }
+            }
+            if fat16 {
+                fat16_set(&mut fat, (f + nclus as u32 - 1) as usize, FAT16_EOC);
+            } else {
+                fat12_set(&mut fat, (f + nclus as u32 - 1) as usize, 0xFFF);
+            }
+            next_clus += nclus as u32;
+            place(&mut placements, f, data, spc);
+            f
+        };
+        root_entries.push(dir_entry(&name_to_11(name), 0x20, first as u16, data.len() as u32));
+    }
+    // FAT[0]/FAT[1] 保留项（空盘也要写——vblk/fsmgr 链走查读它们判介质）。
+    if fat16 {
+        fat16_set(&mut fat, 0, 0xFF00 | 0xF0);
+        fat16_set(&mut fat, 1, 0xFFFF);
+    } else {
+        fat12_set(&mut fat, 0, 0xF00 | 0xF0);
+        fat12_set(&mut fat, 1, 0xFFF);
+    }
+    if next_clus - 2 > clusters {
+        return Err(MkfatError::Puts(format!(
+            "簇 {} 超帽 {}",
+            next_clus - 2,
+            clusters
+        )));
+    }
+    for i in 0..NUM_FATS {
+        let s = (1 + i * fat_sz) * SECTOR;
+        vol[s..s + fat_sz * SECTOR].copy_from_slice(&fat);
+    }
+    let mut rootdir = vec![0u8; root_secs * SECTOR];
+    rootdir[0..32].copy_from_slice(&dir_entry(DATA_LABEL, 0x08, 0, 0));
+    for (i, e) in root_entries.iter().enumerate() {
+        rootdir[(i + 1) * 32..(i + 2) * 32].copy_from_slice(e);
+    }
+    let rs = (data_start - root_secs) * SECTOR;
+    vol[rs..rs + root_secs * SECTOR].copy_from_slice(&rootdir);
+    for (clus, pad) in &placements {
+        let off = (data_start + (*clus as usize - 2) * spc) * SECTOR;
+        vol[off..off + pad.len()].copy_from_slice(pad);
+    }
+    Ok((
+        disk,
+        DataDisk {
+            fat16,
+            geo: Geo {
+                clusters,
+                fat_sz,
+                data_start,
+                next_clus,
+                spc,
+            },
+        },
+    ))
+}

@@ -18,16 +18,25 @@
 //! - **fork 前缀共享**：[`Session::fork_prefix`] 产新会话共享前 n 块
 //!   （引用计数 +1），物理块恒一份——「跨会话共享只读 KvBlock」的机器
 //!   形态；n 越界即 [`PoolError::BadPrefix`]。
+//! - **会话句柄独占**：`Session` 不实现 `Copy`、`Clone`。复制出来的第二份视图
+//!   不会多出引用计数，两份各回收一次就是双放——块在别人还持着的时候回了
+//!   空闲表。要第二个持有者走 [`Session::fork_prefix`]。
 //! - **回收**：[`Session::drop_by`]（no_std 无 Drop 消费边的显式回收口）
 //!   逐块引用计数 -1，归零即槽位回空闲表；容量帽尽即
 //!   [`PoolError::PoolFull`]（loud——内存水位联动回收归 airtd，本层只
-//!   报实况）。
+//!   报实况）。回收口全有全无：返回时会话必为空，块号有坏账也只是报错、
+//!   不留半截——重试是空操作，不会把放过的再放一遍。
+//! - [`Session::fork_prefix`] 同样全有全无：半途失败把刚加的引用退回去，
+//!   不漏引用计数。
 //! - 块内 token 数达 [`KV_TOKENS_PER_BLOCK`] 即满（append 隐式开新块——
 //!   除共享尾外，独占尾块可续写）。
 
 #![cfg_attr(not(test), no_std)]
 
 use core::fmt;
+
+#[cfg(test)]
+mod boundary;
 
 /// 每块 Token 数（契约钉值）。
 pub const KV_TOKENS_PER_BLOCK: usize = 16;
@@ -145,7 +154,10 @@ impl<const CAP: usize> KvPool<CAP> {
 }
 
 /// 会话视图 = 块链（前缀可共享，尾块独占时可续写）。
-#[derive(Debug, Clone, Copy)]
+///
+/// 会话是它那一份额度的唯一句柄：不实现 `Copy`、`Clone`——复制出来的视图
+/// 不带引用计数，等于给回收埋双放。要第二个持有者用 [`Session::fork_prefix`]。
+#[derive(Debug)]
 pub struct Session {
     blocks: [BlockId; SESSION_MAX_BLOCKS],
     len: usize,
@@ -196,6 +208,7 @@ impl Session {
     }
 
     /// fork 前缀：新会话共享本会话前 n 块（引用计数 +1，物理恒一份）。
+    /// 半途失败把已加的引用退回去——要么整段共享，要么一个引用计数都不动。
     pub fn fork_prefix<const CAP: usize>(
         &self,
         pool: &mut KvPool<CAP>,
@@ -206,7 +219,13 @@ impl Session {
         }
         let mut out = Session::empty();
         for i in 0..n {
-            pool.acquire(self.blocks[i])?;
+            if let Err(e) = pool.acquire(self.blocks[i]) {
+                // 半途失败：把刚加上的引用退回去——要么整段共享，要么一个引用计数都不动。
+                for done in 0..i {
+                    let _ = pool.release(self.blocks[done]);
+                }
+                return Err(e);
+            }
             out.blocks[i] = self.blocks[i];
         }
         out.len = n;
@@ -214,15 +233,23 @@ impl Session {
     }
 
     /// 显式回收（no_std 无 Drop 消费边）：逐块引用计数 -1，归零回空闲。
+    /// 返回时会话必为空。块号有坏账（某块已被别处多放）也照放完其余的块、
+    /// 照清空，再把头一个错报出来——重试是空操作，不会把放过的再放一遍。
     pub fn drop_by<const CAP: usize>(
         &mut self,
         pool: &mut KvPool<CAP>,
     ) -> Result<(), PoolError> {
+        let mut first_err = None;
         for i in 0..self.len {
-            pool.release(self.blocks[i])?;
+            if let Err(e) = pool.release(self.blocks[i]) {
+                first_err.get_or_insert(e);
+            }
         }
         self.len = 0;
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 

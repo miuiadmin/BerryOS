@@ -12,10 +12,11 @@
 //!
 //! 语面 = bash 数组赋量子集（markers.sh 现役形全集）：行首 `NAME=(` 顶层
 //! 赋值 + `"…"`/`'…'` 引号元素 + `\` 续行 + 裸跨行体 + 全行/体内 `#` 注释
-//! + 同键后写覆盖。守卫序 = 真文件 `[ ${#MARKERS[@]} … ECO_MARKERS[@] ]`
-//! && 链逐项求值：缺席 → unbound 崩（`<src>: 行 N: NAME: 未绑定的变量`，
-//! N = 守卫行——首个引用位）；任一空 → 空集守卫文案；短路序精确镜像
-//! （前项空/false 即止，后项缺失不暴露）。
+//! + 同键后写覆盖。守卫序 = 真文件非空守卫 && 链五项逐项求值（MARKERS、
+//! ROOTFS_MARKERS、RX_MARKERS、ECO_MARKERS、ARM_MARKERS——与 GUARD_ORDER 同序）：
+//! 缺席 → unbound（`<src>: 行 N: NAME: 未绑定的变量`，N = 该数组 `${#NAME[@]}`
+//! 首个引用所在的物理行——bash 对跨物理行的 && 链报失败展开所在行）；任一空
+//! → 空集守卫文案；短路序精确镜像（前项空/false 即止，后项缺失不暴露）。
 //!
 //! 诚实分歧注记（reconcile 三刀「崩溃面诚实处理」同款先例，parity 钉板）：
 //! ①非引号元素/`$` 展开/glob/行内多赋值/转义面——bash 侧合法（展开语义）
@@ -27,8 +28,15 @@
 use crate::Reject;
 use std::collections::HashMap;
 
-/// 守卫序四数组（真文件守卫 && 链求值序；ECO 不进 TSV 但进守卫面）。
-const GUARD_ORDER: [&str; 4] = ["MARKERS", "ROOTFS_MARKERS", "RX_MARKERS", "ECO_MARKERS"];
+/// 守卫序五数组（真文件守卫 && 链求值序；ECO 与 ARM 不进 TSV 但进守卫面——
+/// ARM_MARKERS 是自验臂成功行小表，只进冒烟断言面）。
+const GUARD_ORDER: [&str; 5] = [
+    "MARKERS",
+    "ROOTFS_MARKERS",
+    "RX_MARKERS",
+    "ECO_MARKERS",
+    "ARM_MARKERS",
+];
 /// TSV 三数组（相名 = id 前缀）。
 const TSV_ARRAYS: [(&str, &str); 3] = [
     ("MARKERS", "bare"),
@@ -173,9 +181,19 @@ fn scan_defs(text: &str) -> Result<Vec<(String, Vec<String>)>, Reject> {
     Ok(defs)
 }
 
-/// 守卫行号（首个 `${#MARKERS[@]}` 引用位；守卫缺席 = 0）。
-fn guard_line(text: &str) -> u32 {
-    for (idx, l) in text.split('\n').enumerate() {
+/// 守卫行号 = 缺席数组的 `${#NAME[@]}` 首个引用所在物理行（bash 对跨物理行的
+/// && 链报失败展开所在的物理行——真文件的 ARM 项在续行上，与前四项不同行）；
+/// 语料里没有该名的引用时退回首个 `${#MARKERS[@]}` 行（守卫在场形的最小语料）；
+/// 守卫整体缺席 = 0。
+fn guard_line(text: &str, name: &str) -> u32 {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let needle = format!("${{#{name}[@]}}");
+    for (idx, l) in lines.iter().enumerate() {
+        if l.contains(&needle) {
+            return (idx + 1) as u32;
+        }
+    }
+    for (idx, l) in lines.iter().enumerate() {
         if l.contains("${#MARKERS[@]}") {
             return (idx + 1) as u32;
         }
@@ -198,7 +216,7 @@ pub fn build_live_tsv(markers_text: &str, src_path: &str) -> Result<String, Reje
             None => {
                 return Err(rej(format!(
                     "{src_path}: 行 {}: {name}: 未绑定的变量",
-                    guard_line(markers_text)
+                    guard_line(markers_text, name)
                 )));
             }
             Some(v) if v.is_empty() => {
@@ -224,7 +242,7 @@ pub fn build_live_tsv(markers_text: &str, src_path: &str) -> Result<String, Reje
 mod tests {
     use super::*;
 
-    const GOOD: &str = "MARKERS=(\"a1\" \"a2\")\nROOTFS_MARKERS=(\"r1 ok src=\" \\\n  # 相内注释\n  \"r2 (p) x\" \\\n  \"\")\nRX_MARKERS=(\"x#y 中文\")\nECO_MARKERS=(\"e\")\n[ \"${#MARKERS[@]}\" -gt 0 ] && echo ok\n";
+    const GOOD: &str = "MARKERS=(\"a1\" \"a2\")\nROOTFS_MARKERS=(\"r1 ok src=\" \\\n  # 相内注释\n  \"r2 (p) x\" \\\n  \"\")\nRX_MARKERS=(\"x#y 中文\")\nECO_MARKERS=(\"e\")\nARM_MARKERS=(\"a ok\")\n[ \"${#MARKERS[@]}\" -gt 0 ] && echo ok\n";
 
     #[test]
     fn live_basics() {
@@ -241,7 +259,7 @@ mod tests {
         let text = "MARKERS=(\"old\")\nMARKERS=("
             .to_string()
             + &vec!["\"m\""; 100].join(" ")
-            + ")\nROOTFS_MARKERS=(\"r\")\nRX_MARKERS=(\"x\")\nECO_MARKERS=(\"e\")\n";
+            + ")\nROOTFS_MARKERS=(\"r\")\nRX_MARKERS=(\"x\")\nECO_MARKERS=(\"e\")\nARM_MARKERS=(\"a\")\n";
         let tsv = build_live_tsv(&text, "/m.sh").unwrap();
         assert!(tsv.contains("MARK\tbare\tbare-100\tm\n"));
         assert!(!tsv.contains("old"));
@@ -275,6 +293,58 @@ mod tests {
             r.0,
             "bcts: REJECT: 活树清单合成失败（markers.sh 非空守卫拒或数组缺席）：\nmarkers.sh: 标记数组为空（单源被误清？）——拒跑防假绿"
         );
+    }
+
+    #[test]
+    fn live_guard_arm() {
+        // ARM 进守卫面（真文件守卫链第五项）：置空 → 空集守卫文案；缺席 →
+        // unbound 拒（本语料无 ARM 引用，行号退回 MARKERS 引用行——续行形另见
+        // live_guard_line_follows_reference）；短路序——前项 ECO 空先于 ARM 缺失。
+        let r = build_live_tsv(
+            "MARKERS=(\"a\")\nROOTFS_MARKERS=(\"r\")\nRX_MARKERS=(\"x\")\nECO_MARKERS=(\"e\")\nARM_MARKERS=()\n[ \"${#MARKERS[@]}\" -gt 0 ] && echo ok\n",
+            "/m.sh",
+        )
+        .unwrap_err();
+        assert_eq!(
+            r.0,
+            "bcts: REJECT: 活树清单合成失败（markers.sh 非空守卫拒或数组缺席）：\nmarkers.sh: 标记数组为空（单源被误清？）——拒跑防假绿"
+        );
+        let r = build_live_tsv(
+            "MARKERS=(\"a\")\nROOTFS_MARKERS=(\"r\")\nRX_MARKERS=(\"x\")\nECO_MARKERS=(\"e\")\n[ \"${#MARKERS[@]}\" -gt 0 ] && echo ok\n",
+            "/m.sh",
+        )
+        .unwrap_err();
+        assert_eq!(
+            r.0,
+            "bcts: REJECT: 活树清单合成失败（markers.sh 非空守卫拒或数组缺席）：\n/m.sh: 行 5: ARM_MARKERS: 未绑定的变量"
+        );
+        let r = build_live_tsv(
+            "MARKERS=(\"a\")\nROOTFS_MARKERS=(\"r\")\nRX_MARKERS=(\"x\")\nECO_MARKERS=()\n[ \"${#MARKERS[@]}\" -gt 0 ] && echo ok\n",
+            "/m.sh",
+        )
+        .unwrap_err();
+        assert!(r.0.ends_with("标记数组为空（单源被误清？）——拒跑防假绿"), "{}", r.0);
+    }
+
+    #[test]
+    fn live_guard_line_follows_reference() {
+        // 守卫行号跟失败展开所在的物理行：ARM 项在续行上（真文件形）→ 报续行，
+        // 不报 && 链的起始行；语料无该名引用 → 退回首个 MARKERS 引用行。
+        let r = build_live_tsv(
+            "MARKERS=(\"a\")\nROOTFS_MARKERS=(\"r\")\nRX_MARKERS=(\"x\")\nECO_MARKERS=(\"e\")\n[ \"${#MARKERS[@]}\" -gt 0 ] \\\n  && [ \"${#ARM_MARKERS[@]}\" -gt 0 ] || {\n  echo x >&2\n  exit 1\n}\n",
+            "/m.sh",
+        )
+        .unwrap_err();
+        assert_eq!(
+            r.0,
+            "bcts: REJECT: 活树清单合成失败（markers.sh 非空守卫拒或数组缺席）：\n/m.sh: 行 6: ARM_MARKERS: 未绑定的变量"
+        );
+        let r = build_live_tsv(
+            "MARKERS=(\"a\")\n[ \"${#MARKERS[@]}\" -gt 0 ] \\\n  && [ \"${#ARM_MARKERS[@]}\" -gt 0 ]\n",
+            "/m.sh",
+        )
+        .unwrap_err();
+        assert!(r.0.ends_with("\n/m.sh: 行 2: ROOTFS_MARKERS: 未绑定的变量"), "{}", r.0);
     }
 
     #[test]

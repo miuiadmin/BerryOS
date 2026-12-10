@@ -55,6 +55,10 @@ SECTIONS {
         __secondary_main_ptr = .;
         QUAD(secondary_main)
     }
+    /* 开机双模式：内核交接版本门注记（PT_NOTE，名 BERRY 类型 4，描述里一个 u32 = 内核认的
+       HANDOFF_VERSION）——必须单独成节（SHT_NOTE，lld 才生成 PT_NOTE；并进 .rodata 只剩字节），
+       随 .rodata 同段只读；KEEP 防 --gc-sections。装载器读它定交接帧写 v3 还是 v4。 */
+    .note.berry.handoff : AT(ADDR(.note.berry.handoff) - KERNEL_VA_BASE) { KEEP(*(.note.berry.handoff)) }
     . = ALIGN(4096);
     __rodata_end = .;
 

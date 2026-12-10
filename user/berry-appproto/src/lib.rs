@@ -25,7 +25,12 @@
 //!     （BYI1 原样字节，launcher 侧 decode——两端零解码逻辑重复；图标
 //!     ≤65536px 帽由 BYI1 域执法，本 crate 不管）+ 终帧
 //!     `APP_LIST_END(0x12) [op][n u32 LE]`。
-//!   - APP_SPAWN 应答 = `APP_SPAWN_ACK(0x13) [op][ok u8][err u32 LE]`。
+//!   - APP_SPAWN 应答 = `APP_SPAWN_ACK(0x13) [op][ok u8][err u32 LE]`，字节面恒 6B。
+//!     **随行句柄律**（GUI 根修简报 S5）：err=1 与 err=2 以外的回执——ok=1（拉起成立）与
+//!     err=3（同 id 已活）——随行恰一枚句柄 = 该应用输入通道服务端的一份 dup（启动器代答
+//!     应用 INPUT_POLL 的通道端）；没建输入通道时这两种回执也不带随行。err=1 与 err=2
+//!     恒不带。句柄只在发送侧 `channel_send` 的随行数组里，不占字节面；本 crate 的编码器
+//!     与解析器管字节、不管句柄（[`encode_spawn_ack`] 与 [`parse_spawn_ack`] 的签名与字节不变）。
 //! - id/label 定宽字段 **NUL 补齐纪律**：内容 1..=宽、无内嵌 NUL、首 NUL
 //!   后恒零。id 宽 24 = `berry-manifest::ID_MAX` 同源同值（注释锚 + 测试
 //!   钉，不引依赖）；label 宽 64 = 草案冻结 wire 值（源头 manifest
@@ -64,6 +69,9 @@ pub const OP_APP_SPAWN_REQ: u8 = 2;
 /// 运行期增删物理通道）。常量在册保号 add-only；**请求面拒**（解析侧
 /// 不在册，编码器无此面）。
 pub const OP_APP_EVENT: u8 = 3;
+/// 请求：查询此刻活着的 GUI 应用清单（2026-12-03 卡片多任务——按最近使用降序，
+/// 单帧应答 [`OP_APP_LIVE_REP`]）。
+pub const OP_APP_LIVE_REQ: u8 = 4;
 
 /// 应答帧：app 条目头（定长 [`ENTRY_LEN`]；后随该条目 blob 分片帧）。
 pub const OP_APP_ENTRY: u8 = 0x10;
@@ -73,6 +81,13 @@ pub const OP_APP_CHUNK: u8 = 0x11;
 pub const OP_APP_LIST_END: u8 = 0x12;
 /// 应答帧：spawn 回执（`{ok, err}` 耦合律见模块注）。
 pub const OP_APP_SPAWN_ACK: u8 = 0x13;
+/// 应答帧：活应用清单（单帧 `[op][count]` + `count` 项 `[sid u16 LE][flags][id_len][id..]`）。
+pub const OP_APP_LIVE_REP: u8 = 0x14;
+
+/// 活应用清单单帧条目上限（2 + 8 × (4 + 24) = 226 ≤ [`FRAME_MAX`]）。
+pub const LIVE_MAX: usize = 8;
+/// [`LiveEntry`] 旗标：该应用此刻有可见应用窗。
+pub const LIVE_F_VISIBLE: u8 = 1 << 0;
 
 /// 应答状态码（u8 协议错误空间，非 errno；psproto 同族）。
 pub const ST_OK: u8 = 0;
@@ -126,6 +141,13 @@ pub fn encode_list_request(buf: &mut [u8]) -> usize {
     REQUEST_LEN
 }
 
+/// 编码 APP_LIVE_REQ（buf ≥ [`REQUEST_LEN`]；恒成功——定宽 1B）。
+pub fn encode_live_request(buf: &mut [u8]) -> usize {
+    assert!(!buf.is_empty(), "appproto: live req buf too short");
+    buf[0] = OP_APP_LIVE_REQ;
+    REQUEST_LEN
+}
+
 /// 编码 APP_SPAWN_REQ：id 1..=[`ID_LEN`] 且无内嵌 NUL（NUL 补齐到定宽）
 /// 才收；buf 不足 / id 野值返 None——调用方降级（编码器 None 契约）。
 pub fn encode_spawn_request(buf: &mut [u8], id: &[u8]) -> Option<usize> {
@@ -136,14 +158,14 @@ pub fn encode_spawn_request(buf: &mut [u8], id: &[u8]) -> Option<usize> {
     Some(SPAWN_REQ_LEN)
 }
 
-/// 解析请求（服务端分派）：恰 1B 且 op 在册（LIST/SPAWN；APP_EVENT 留位
+/// 解析请求（服务端分派）：恰 1B 且 op 在册（LIST/SPAWN/LIVE；APP_EVENT 留位
 /// 拒——零实施面不进请求分派）；否则 None（服务端以 1B `[ST_BAD]` 拒）。
 pub fn parse_request(buf: &[u8], len: usize) -> Option<u8> {
     if len != REQUEST_LEN || buf.len() < len {
         return None;
     }
     match buf[0] {
-        OP_APP_LIST_REQ | OP_APP_SPAWN_REQ => Some(buf[0]),
+        OP_APP_LIST_REQ | OP_APP_SPAWN_REQ | OP_APP_LIVE_REQ => Some(buf[0]),
         _ => None,
     }
 }
@@ -382,8 +404,18 @@ impl ListDecoder {
 
 // ---------- APP_SPAWN 回执 ----------
 
+/// APP_SPAWN 回执带不带随行句柄（随行句柄律的判别单源，模块头）：err=1 与 err=2 以外的回执
+/// ——ok=1（err=0）与 err=3（已活）以及值域内其余理由码——带恰一枚（该应用输入通道
+/// 服务端的 dup）；没建输入通道时发送侧带 0 枚，接收侧两种都当合法。err=1 与 err=2 恒不带。
+pub const fn spawn_ack_carries_handle(ok: bool, err: u32) -> bool {
+    ok || (err != 1 && err != 2)
+}
+
 /// 编码 APP_SPAWN_ACK：耦合律执法（合法形 ⟺ `ok == (err == 0)`——ok=1
 /// ⇒ err=0；ok=0 ⇒ err≠0，失败必携理由码）；buf 不足 / 耦合失配返 None。
+/// 只编字节面（恒 [`ACK_LEN`]）：err=1 与 err=2 以外的回执随行恰一枚句柄（该应用
+/// 输入通道服务端的 dup，见模块头「随行句柄律」），句柄由发送侧放进 `channel_send`
+/// 的随行数组，不进这里。
 pub fn encode_spawn_ack(buf: &mut [u8], ok: bool, err: u32) -> Option<usize> {
     if buf.len() < ACK_LEN || ok != (err == 0) {
         return None;
@@ -395,7 +427,8 @@ pub fn encode_spawn_ack(buf: &mut [u8], ok: bool, err: u32) -> Option<usize> {
 }
 
 /// 解析 APP_SPAWN_ACK：恰 [`ACK_LEN`]、ok∈{0,1}、耦合律同执法；返回
-/// `(ok, err)`。
+/// `(ok, err)`。只解析字节面：err=1 与 err=2 以外的回执随行恰一枚句柄（该应用
+/// 输入通道服务端的 dup），由接收侧从 `channel_recv` 的随行数组里取，本函数不管。
 pub fn parse_spawn_ack(buf: &[u8], len: usize) -> Option<(bool, u32)> {
     if len != ACK_LEN || len > buf.len() || buf[0] != OP_APP_SPAWN_ACK {
         return None;
@@ -410,6 +443,81 @@ pub fn parse_spawn_ack(buf: &[u8], len: usize) -> Option<(bool, u32)> {
         return None; // ok=1 携 err / ok=0 零 err 皆拒（耦合律同执法）
     }
     Some((ok, err))
+}
+
+/// 活应用清单的一条（卡片多任务）：应用 id、wmd 会话号与此刻是否有可见应用窗。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveEntry<'a> {
+    pub id: &'a [u8],
+    pub sid: u16,
+    pub visible: bool,
+}
+
+/// 编码 APP_LIVE_REP：按调用方给的顺序（svcmgr 排好最近使用降序）写进单帧；
+/// 超 [`LIVE_MAX`]、任一条 `id` 空/超 [`ID_LEN`]/含 NUL 或缓冲不足返 `None`。
+pub fn encode_live_reply(buf: &mut [u8], entries: &[LiveEntry<'_>]) -> Option<usize> {
+    if entries.len() > LIVE_MAX || buf.len() < 2 {
+        return None;
+    }
+    buf[0] = OP_APP_LIVE_REP;
+    buf[1] = entries.len() as u8;
+    let mut at = 2usize;
+    for e in entries {
+        if e.id.is_empty() || e.id.len() > ID_LEN || e.id.contains(&0) {
+            return None;
+        }
+        let need = 4 + e.id.len();
+        if at + need > buf.len() || at + need > FRAME_MAX {
+            return None;
+        }
+        buf[at..at + 2].copy_from_slice(&e.sid.to_le_bytes());
+        buf[at + 2] = if e.visible { LIVE_F_VISIBLE } else { 0 };
+        buf[at + 3] = e.id.len() as u8;
+        buf[at + 4..at + 4 + e.id.len()].copy_from_slice(e.id);
+        at += need;
+    }
+    Some(at)
+}
+
+/// 解析 APP_LIVE_REP：写进 `out` 并返回条数（严格按 `len` 截界，未知旗标位、空/超长/含 NUL
+/// 的 id、截断或尾随垃圾一律 `None`）。
+pub fn parse_live_reply<'a>(
+    buf: &'a [u8],
+    len: usize,
+    out: &mut [LiveEntry<'a>; LIVE_MAX],
+) -> Option<usize> {
+    if len < 2 || len > buf.len() || len > FRAME_MAX || buf[0] != OP_APP_LIVE_REP {
+        return None;
+    }
+    let count = buf[1] as usize;
+    if count > LIVE_MAX {
+        return None;
+    }
+    let mut at = 2usize;
+    for slot in out.iter_mut().take(count) {
+        if at + 4 > len {
+            return None;
+        }
+        let sid = u16::from_le_bytes([buf[at], buf[at + 1]]);
+        let flags = buf[at + 2];
+        if flags & !LIVE_F_VISIBLE != 0 {
+            return None;
+        }
+        let id_len = buf[at + 3] as usize;
+        if id_len == 0 || id_len > ID_LEN || at + 4 + id_len > len {
+            return None;
+        }
+        let id = &buf[at + 4..at + 4 + id_len];
+        if id.contains(&0) {
+            return None;
+        }
+        *slot = LiveEntry { id, sid, visible: flags & LIVE_F_VISIBLE != 0 };
+        at += 4 + id_len;
+    }
+    if at != len {
+        return None;
+    }
+    Some(count)
 }
 
 // ---------- 内部：定宽字段 + LE 取数 ----------
@@ -510,13 +618,17 @@ mod tests {
         // 恰长执法：尾随字节 / 空全拒。
         assert_eq!(parse_request(&buf, 2), None);
         assert_eq!(parse_request(&buf, 0), None);
-        // 野 op：0（st 值域泄漏）/ 4（在册之外）/ 0x10（应答面泄漏进请求）。
+        // 野 op：0（st 值域泄漏）/ 5（在册之外）/ 0x10（应答面泄漏进请求）。
         assert_eq!(parse_request(&[0], 1), None);
-        assert_eq!(parse_request(&[OP_APP_EVENT + 1], 1), None);
+        assert_eq!(parse_request(&[OP_APP_LIVE_REQ + 1], 1), None);
         assert_eq!(parse_request(&[OP_APP_ENTRY], 1), None);
         // APP_EVENT 留位钉：op=3 常量在册但请求面拒（零实施）。
         assert_eq!(OP_APP_EVENT, 3);
         assert_eq!(parse_request(&[OP_APP_EVENT], 1), None);
+        // LIVE（2026-12-03 卡片多任务）：恰 1B 请求在册。
+        assert_eq!(OP_APP_LIVE_REQ, 4);
+        assert_eq!(encode_live_request(&mut buf), REQUEST_LEN);
+        assert_eq!(parse_request(&buf, REQUEST_LEN), Some(OP_APP_LIVE_REQ));
     }
 
     #[test]
@@ -899,6 +1011,35 @@ mod tests {
         assert_eq!(parse_spawn_ack(&who, ACK_LEN), None);
     }
 
+    /// 随行句柄律与字节面钉板：带随行的两种回执（ok=1、err=3）字节面各恒 6B、黄金钉板逐字节
+    /// 不变（随行句柄只在发送侧的随行数组里，不进帧）；err=1 与 err=2 不带随行；判别单源
+    /// [`spawn_ack_carries_handle`] 对四种回执的真值。
+    #[test]
+    fn spawn_ack_handle_ride_rule_and_byte_face() {
+        let mut buf = [0xAA; ACK_LEN];
+        // ok=1：拉起成立——带随行。
+        assert_eq!(encode_spawn_ack(&mut buf, true, 0), Some(6));
+        assert_eq!(buf, [0x13, 1, 0, 0, 0, 0]);
+        assert_eq!(parse_spawn_ack(&buf, ACK_LEN), Some((true, 0)));
+        assert!(spawn_ack_carries_handle(true, 0));
+        // err=3：同 id 已活——带随行。
+        assert_eq!(encode_spawn_ack(&mut buf, false, 3), Some(6));
+        assert_eq!(buf, [0x13, 0, 3, 0, 0, 0]);
+        assert_eq!(parse_spawn_ack(&buf, ACK_LEN), Some((false, 3)));
+        assert!(spawn_ack_carries_handle(false, 3));
+        // err=1：守卫/拉起败——不带随行。
+        assert_eq!(encode_spawn_ack(&mut buf, false, 1), Some(6));
+        assert_eq!(buf, [0x13, 0, 1, 0, 0, 0]);
+        assert!(!spawn_ack_carries_handle(false, 1));
+        // err=2：id 不在册——不带随行。
+        assert_eq!(encode_spawn_ack(&mut buf, false, 2), Some(6));
+        assert_eq!(buf, [0x13, 0, 2, 0, 0, 0]);
+        assert!(!spawn_ack_carries_handle(false, 2));
+        // 帧长与帧头钉死：随行句柄不进字节面。
+        assert_eq!(ACK_LEN, 6);
+        assert_eq!(OP_APP_SPAWN_ACK, 0x13);
+    }
+
     #[test]
     fn err_reply_roundtrip() {
         let mut buf = [0u8; 2];
@@ -989,5 +1130,74 @@ mod tests {
         assert!(f2[CHUNK_HEAD..].iter().all(|&b| b == 0), "败帧须零填");
         assert_eq!(idx(f3), 2);
         assert!(f3[CHUNK_HEAD..].iter().all(|&b| b == 0), "败帧须零填");
+    }
+
+    #[test]
+    fn live_apps_roundtrip_and_rejects() {
+        let mut req = [0u8; 4];
+        assert_eq!(encode_live_request(&mut req), REQUEST_LEN);
+        assert_eq!(parse_request(&req, REQUEST_LEN), Some(OP_APP_LIVE_REQ));
+
+        let mut buf = [0u8; FRAME_MAX];
+        // Empty list.
+        let n = encode_live_reply(&mut buf, &[]).unwrap();
+        assert_eq!(n, 2);
+        {
+            let mut out = [LiveEntry { id: b"", sid: 0, visible: false }; LIVE_MAX];
+            assert_eq!(parse_live_reply(&buf, n, &mut out), Some(0));
+        }
+
+        // Four apps in MRU order.
+        let src = [
+            LiveEntry { id: b"SETTINGS", sid: 12, visible: true },
+            LiveEntry { id: b"BROWSER", sid: 7, visible: false },
+            LiveEntry { id: b"FILES", sid: 5, visible: false },
+            LiveEntry { id: b"BERRY-TERM", sid: 3, visible: false },
+        ];
+        let n = encode_live_reply(&mut buf, &src).unwrap();
+        {
+            let mut out = [LiveEntry { id: b"", sid: 0, visible: false }; LIVE_MAX];
+            assert_eq!(parse_live_reply(&buf, n, &mut out), Some(4));
+            assert_eq!(&out[..4], &src);
+        }
+
+        // Max 8 full-width IDs fit in one 256B frame.
+        let max_id = [b'X'; ID_LEN];
+        let full = [LiveEntry { id: &max_id, sid: 0x1234, visible: true }; LIVE_MAX];
+        let n_full = encode_live_reply(&mut buf, &full).unwrap();
+        assert!(n_full <= FRAME_MAX);
+        {
+            let mut out = [LiveEntry { id: b"", sid: 0, visible: false }; LIVE_MAX];
+            assert_eq!(parse_live_reply(&buf, n_full, &mut out), Some(LIVE_MAX));
+            assert_eq!(&out[..], &full[..]);
+        }
+
+        // Rejects: bad op, count > LIVE_MAX, unknown flag, empty/NUL/oversize id, truncation, trailing.
+        assert_eq!(encode_live_reply(&mut buf, &[LiveEntry { id: b"", sid: 1, visible: false }]), None);
+        assert_eq!(encode_live_reply(&mut buf, &[LiveEntry { id: b"A\0B", sid: 1, visible: false }]), None);
+        assert_eq!(encode_live_reply(&mut buf, &[LiveEntry { id: &[b'A'; ID_LEN + 1], sid: 1, visible: false }]), None);
+        let mut bad = [0u8; FRAME_MAX];
+        let n = encode_live_reply(&mut bad, &src[..1]).unwrap();
+        for cut in 0..n {
+            let mut out = [LiveEntry { id: b"", sid: 0, visible: false }; LIVE_MAX];
+            assert_eq!(parse_live_reply(&bad, cut, &mut out), None);
+        }
+        bad[n] = 0;
+        {
+            let mut out = [LiveEntry { id: b"", sid: 0, visible: false }; LIVE_MAX];
+            assert_eq!(parse_live_reply(&bad, n + 1, &mut out), None);
+        }
+        bad[4] = 2; // unknown flag bit
+        {
+            let mut out = [LiveEntry { id: b"", sid: 0, visible: false }; LIVE_MAX];
+            assert_eq!(parse_live_reply(&bad, n, &mut out), None);
+        }
+        bad[4] = 0;
+        bad[0] = OP_APP_SPAWN_ACK;
+        {
+            let mut out = [LiveEntry { id: b"", sid: 0, visible: false }; LIVE_MAX];
+            assert_eq!(parse_live_reply(&bad, n, &mut out), None);
+            assert_eq!(parse_live_reply(&[OP_APP_LIVE_REP, (LIVE_MAX + 1) as u8], 2, &mut out), None);
+        }
     }
 }

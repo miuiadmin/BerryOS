@@ -25,3 +25,6 @@ berry-virtio = { path = "../../berry-virtio" }
 # guest 面依赖（musl/linux 侧）：gift2_h/park/crt0 锚（vnet 同款）。
 [target.'cfg(target_os = "linux")'.dependencies]
 berry-libc = { path = "../../../user/berry-libc" }
+# 开机双模式（契约 §6.1/§6.2）：就绪点投 SYS_INPUTD 的阶段号常量（号镜像零依赖，
+# 已经 berry-sys 传递在席；与 berry-bootprogress::stage 同值互钉）。只在 guest 面 import。
+berry-telface = { path = "../../../telface", version = "0.2.0" }

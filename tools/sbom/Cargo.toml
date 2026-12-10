@@ -7,4 +7,14 @@ license = "Apache-2.0"
 
 [workspace]
 
+# W1（2026-11-25）：lib/bin 拆——纯函数面全在 lib（cargo test 走 lib），
+# bin 只做 --scan/--check 分发。
+[lib]
+name = "berry_sbom"
+path = "src/lib.rs"
+
+[[bin]]
+name = "berry-sbom"
+path = "src/main.rs"
+
 [dependencies]

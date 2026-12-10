@@ -75,6 +75,38 @@ pub struct Caps {
     pub max_cmds: usize,
 }
 
+use berry_tierface::{
+    classify, derive_compute_coupling, derive_policies, BlurMode, ComputeCoupling, EffectsPolicy,
+    GpuTier, HardwareCaps, RuntimePressure, ScreenPolicy, GPU_FALLBACK_DEADLINE_MS,
+    GPU_TDR_TIMEOUT_MS,
+};
+
+/// 六维分级驱动的渲染策略投影（衔接 `berry-tierface` CPU×GPU / Effects / Screen 域）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TierRenderPlan {
+    pub caps: Caps,
+    pub gpu_tier: GpuTier,
+    pub coupling: ComputeCoupling,
+    pub effects: EffectsPolicy,
+    pub screen: ScreenPolicy,
+    pub tdr_timeout_ms: u16,
+    pub fallback_deadline_ms: u16,
+}
+
+impl TierRenderPlan {
+    pub const fn allow_blur(&self) -> bool {
+        !matches!(self.effects.blur_mode, BlurMode::None) && self.effects.glass_passes > 0
+    }
+
+    pub const fn headless_zero_gpu(&self) -> bool {
+        matches!(self.coupling, ComputeCoupling::Headless)
+    }
+
+    pub const fn neon_fallback_budget_ok(&self) -> bool {
+        self.fallback_deadline_ms <= GPU_FALLBACK_DEADLINE_MS
+    }
+}
+
 /// 逻辑设备（六件套的入口句柄）。v1 soft 无真设备语义——`Device` 是
 /// API 形态锚点：能力查询 + 队列获取；真后端（virtio-gpu）时此处持
 /// 设备会话，接口面不变。
@@ -85,6 +117,26 @@ impl Device {
     /// 构造（v1 无失败面；真后端此处可返 Err——接口留位）。
     pub fn new() -> Device {
         Device
+    }
+
+    /// 按 `berry-tierface` 六维硬件能力与运行期压力生成不可越界升档的渲染执行计划。
+    pub fn tier_render_plan(
+        &self,
+        hw: &HardwareCaps,
+        pressure: &RuntimePressure,
+    ) -> TierRenderPlan {
+        let base = classify(hw);
+        let pol = derive_policies(base, pressure);
+        let coupling = derive_compute_coupling(pol.profile.cpu, pol.profile.gpu);
+        TierRenderPlan {
+            caps: self.caps(),
+            gpu_tier: pol.profile.gpu,
+            coupling,
+            effects: pol.effects,
+            screen: pol.screen,
+            tdr_timeout_ms: GPU_TDR_TIMEOUT_MS,
+            fallback_deadline_ms: GPU_FALLBACK_DEADLINE_MS,
+        }
     }
 
     /// 能力查询：soft v1 定值快照。
@@ -141,5 +193,50 @@ mod tests {
         assert_eq!(Usage::Transient, Usage::Transient);
         assert_eq!(Usage::Transient as u32, 0, "唯一变体判别值 0");
         assert_eq!(Msaa::None, Msaa::None);
+    }
+
+    #[test]
+    fn tier_render_plan_scales_effects_and_respects_headless_and_thermal() {
+        let dev = Device::new();
+        // 1) 无头服务器 -> Headless + 零模糊
+        let mut srv = HardwareCaps::zeroed();
+        srv.has_display = false;
+        srv.nr_cpus = 16;
+        srv.gpu_kind = GpuTier::G0None;
+        let plan_srv = dev.tier_render_plan(&srv, &RuntimePressure::nominal());
+        assert!(plan_srv.headless_zero_gpu());
+        assert!(!plan_srv.allow_blur());
+
+        // 2) 手表低配 -> 无实时背景模糊与弹簧物理
+        let mut watch = HardwareCaps::zeroed();
+        watch.has_display = true;
+        watch.nr_cpus = 2;
+        watch.max_cpu_capacity = 400;
+        watch.ram_mib = 512;
+        watch.primary_width_vp = 240;
+        watch.gpu_kind = GpuTier::G1SwRaster;
+        watch.shell_kind = berry_tierface::ShellKind::Watch as u8;
+        let plan_watch = dev.tier_render_plan(&watch, &RuntimePressure::nominal());
+        assert!(!plan_watch.allow_blur());
+        assert!(!plan_watch.effects.spring_physics);
+        assert!(plan_watch.neon_fallback_budget_ok());
+
+        // 3) 旗舰设备在正常温控 vs 临界温控下的单调降档
+        let mut flag = HardwareCaps::zeroed();
+        flag.has_display = true;
+        flag.nr_cpus = 8;
+        flag.max_cpu_capacity = 1024;
+        flag.is_symmetric_domains = true;
+        flag.ram_mib = 8192;
+        flag.primary_width_vp = 1280;
+        flag.power_kind = berry_tierface::PowerTier::P0MainsServer;
+        flag.gpu_kind = GpuTier::G4FlagshipGpu;
+        flag.shell_kind = berry_tierface::ShellKind::Desktop as u8;
+        let p_nom = dev.tier_render_plan(&flag, &RuntimePressure::nominal());
+        assert!(p_nom.allow_blur());
+        let mut crit = RuntimePressure::nominal();
+        crit.thermal_level = berry_tierface::THERMAL_CRITICAL;
+        let p_crit = dev.tier_render_plan(&flag, &crit);
+        assert!(p_crit.effects.tier <= p_nom.effects.tier);
     }
 }

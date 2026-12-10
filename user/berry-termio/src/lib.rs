@@ -38,10 +38,13 @@
 //!
 //! **软换行（视图数学）**：完成行超 LINE_MAX 按 64B 切多物理行入环；尾段
 //! 缓冲 TAIL_MAX=320 全容输入行回显（输入行不再截 64B）。视图 = 环行居上
-//! ＋尾段前 K-1 块居下＋末块（K = ceil((tail_len+1)/64)，bsh 词汇表下
+//! ＋尾段前 K-1 块＋末块（K = ceil((tail_len+1)/64)，bsh 词汇表下
 //! ≤5——prompt 5B＋行 256B；病态满容 320B 时 K=6，视图数学同律收缩），
 //! 末块由 UI 层追加光标字节作输入行；环满时可见历史随 K 收缩（顶掉最老行
-//! 保尾段可见——prompt 恒在屏）。
+//! 保尾段可见——prompt 恒在屏）。视图行自视口顶起排：行环未满时输入行
+//! （[`TermCore::input_index`]）紧跟最后一行历史、随输出下移，满环后停在
+//! 视图末行。**行环容量随视口**：[`TermCore::with_rows`]（berry-term 按内容
+//! 带高算可见行数，环容量 = 可见行数 − 1，满环恰占满视口）；
 
 #![cfg_attr(not(test), no_std)]
 
@@ -49,8 +52,16 @@
 /// 信号层级表／SendFeed 三态镜像／Backlog 键路背压状态机）。
 pub mod triage;
 
-/// 行环可见行数（berry-term 行环节点数单源）。
+/// 行环缺省容量（`TermCore::new()` 的行数；host 测试与 term_selftest 口径）。
+/// berry-term 按视口高算行数后走 [`TermCore::with_rows`]。
 pub const TERM_ROWS: usize = 24;
+
+/// 行环容量上限（`with_rows` 夹取；物理槽按此开——定长数组零分配）。
+pub const TERM_ROWS_MAX: usize = 128;
+
+/// 行环容量下限（`with_rows` 夹取）：尾段最坏 K=6 块（TAIL_MAX=320 切 64B）须
+/// 全落在可见行内，cap+1 ≥ K。
+pub const TERM_ROWS_MIN: usize = 7;
 
 /// 单物理行字节帽 = berry-ui `TEXT_INLINE` 现行值 64（TextBuf loud 拒面）。
 pub const LINE_MAX: usize = 64;
@@ -64,13 +75,16 @@ pub const TAIL_MAX: usize = 320;
 /// 生命周期归 berry-term 帧循环独占；`new()` 全零初始化（const fn 可入
 /// 静态段）。
 pub struct TermCore {
-    /// 行环内容（`head` 起逻辑序；满环后 head 推进顶掉最老行）。
-    rows: [[u8; LINE_MAX]; TERM_ROWS],
+    /// 行环内容（`head` 起逻辑序；满环后 head 推进顶掉最老行）。物理槽按
+    /// [`TERM_ROWS_MAX`] 开，逻辑容量是 `cap`（[`TermCore::with_rows`]）。
+    rows: [[u8; LINE_MAX]; TERM_ROWS_MAX],
     /// 各行有效长。
-    lens: [usize; TERM_ROWS],
+    lens: [usize; TERM_ROWS_MAX],
     /// 最老行物理下标。
     head: usize,
-    /// 在册行数（0..=TERM_ROWS）。
+    /// 行环容量（在册行数上限，[`TERM_ROWS_MIN`]..=[`TERM_ROWS_MAX`]）。
+    cap: usize,
+    /// 在册行数（0..=cap）。
     used: usize,
     /// 无 `\n` 尾段（活动行——子 prompt 与回显输入的驻留位，软换行多块
     /// 视图的末块即输入行）。
@@ -86,12 +100,13 @@ pub struct TermCore {
 }
 
 impl TermCore {
-    /// 全零初始化。
+    /// 全零初始化（容量 [`TERM_ROWS`]）。
     pub const fn new() -> TermCore {
         TermCore {
-            rows: [[0u8; LINE_MAX]; TERM_ROWS],
-            lens: [0usize; TERM_ROWS],
+            rows: [[0u8; LINE_MAX]; TERM_ROWS_MAX],
+            lens: [0usize; TERM_ROWS_MAX],
             head: 0,
+            cap: TERM_ROWS,
             used: 0,
             tail: [0u8; TAIL_MAX],
             tail_len: 0,
@@ -99,6 +114,25 @@ impl TermCore {
             csi_two: false,
             csi_any: false,
         }
+    }
+
+    /// 指定容量初始化：`rows` 夹在 [`TERM_ROWS_MIN`]..=[`TERM_ROWS_MAX`]
+    /// （越界取界值——视口极矮/极高时不炸）。
+    pub fn with_rows(rows: usize) -> TermCore {
+        let mut t = TermCore::new();
+        if rows < TERM_ROWS_MIN {
+            t.cap = TERM_ROWS_MIN;
+        } else if rows > TERM_ROWS_MAX {
+            t.cap = TERM_ROWS_MAX;
+        } else {
+            t.cap = rows;
+        }
+        t
+    }
+
+    /// 行环容量。
+    pub fn rows(&self) -> usize {
+        self.cap
     }
 
     /// 子回显喂流：逐字节过解释器（ESC 状态机先于常规字节——序列字节
@@ -203,8 +237,8 @@ impl TermCore {
     /// 单物理行入环（≤LINE_MAX；满环覆写最老行并推进 head）。
     fn push_row(&mut self, bytes: &[u8]) {
         let n = bytes.len();
-        if self.used < TERM_ROWS {
-            let idx = (self.head + self.used) % TERM_ROWS;
+        if self.used < self.cap {
+            let idx = (self.head + self.used) % self.cap;
             self.rows[idx][..n].copy_from_slice(bytes);
             self.lens[idx] = n;
             self.used += 1;
@@ -212,8 +246,22 @@ impl TermCore {
             // 满环：head 位即被顶掉的最老行（覆写 + 推进）。
             self.rows[self.head][..n].copy_from_slice(bytes);
             self.lens[self.head] = n;
-            self.head = (self.head + 1) % TERM_ROWS;
+            self.head = (self.head + 1) % self.cap;
         }
+    }
+
+    /// 环内可见行数（尾段前 K-1 块占掉余位后留给完成行的行数）。
+    fn ring_visible(&self) -> usize {
+        let k = self.tail_blocks();
+        let ring_cap = self.cap.saturating_sub(k - 1);
+        self.used.min(ring_cap)
+    }
+
+    /// 输入行在视图里的行下标 = 环可见行数 + 尾段前 K-1 块；视图总行数 =
+    /// 本值 + 1（输入行之上是历史、之下无行）。行环未满时输入行紧跟最后一
+    /// 行历史（提示符从视口顶起、随输出下移），满环后停在视图末行。
+    pub fn input_index(&self) -> usize {
+        self.ring_visible() + (self.tail_blocks() - 1)
     }
 
     /// 尾段只读视图（T6 探针面：prompt 收尾断言等）。
@@ -234,19 +282,19 @@ impl TermCore {
         (self.tail_len + 1 + LINE_MAX - 1) / LINE_MAX
     }
 
-    /// 可见行内容（屏顶起第 vi 行，0..TERM_ROWS）：逻辑行序 = 环行居上
+    /// 可见行内容（屏顶起第 vi 行，0..cap——cap = [`TermCore::rows`]）：逻辑行序 = 环行居上
     /// ＋尾段前 K-1 块居下（末块归输入行节点，不出现在本视图）；环满时
     /// 顶掉最老行保尾段可见（prompt 恒在屏）。越界/空位返回空切片。
     pub fn view_row(&self, vi: usize) -> &[u8] {
-        if vi >= TERM_ROWS {
+        if vi >= self.cap {
             return &[];
         }
         let k = self.tail_blocks();
-        let ring_cap = TERM_ROWS - (k - 1);
+        let ring_cap = self.cap.saturating_sub(k - 1);
         let skip = self.used.saturating_sub(ring_cap);
         let ring_vis = self.used - skip;
         if vi < ring_vis {
-            let idx = (self.head + skip + vi) % TERM_ROWS;
+            let idx = (self.head + skip + vi) % self.cap;
             &self.rows[idx][..self.lens[idx]]
         } else if vi - ring_vis < k - 1 {
             // 尾段前 K-1 块（全满块——末块才是输入行）。
@@ -257,6 +305,46 @@ impl TermCore {
         } else {
             &[]
         }
+    }
+}
+
+/// 一帧的重画范围（berry-term 帧决策的纯面）：行是透明底 Text、页无底色
+/// 节点，增量帧（Load 不清底）会把被换掉的旧行形留在新行形下面——行环
+/// 滚动后首行两条叠印、末行半截。文字变了的行要先清底（整行宽）再重画：
+/// 本类型只回答「这一帧清哪里、重画哪里」，画在 UI 胶水层。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FramePlan {
+    /// 没有文字变化（不因文字出帧；引擎自己的 damage 另走兜底）。
+    None,
+    /// 第 `first..=last` 行变了：清这几行（整行宽）再重画。
+    Rows { first: usize, last: usize },
+    /// 全部可见行都变了（行环滚动的那一帧）：整帧重画。
+    Full,
+}
+
+impl FramePlan {
+    /// 由「变了的首行、末行」定方案：`n_rows` = 页的可见行数；`first`/`last`
+    /// = 文字变了的行的最小、最大下标（`None` = 没有行变）。首末行都变且
+    /// 张满全部可见行 = [`FramePlan::Full`]；否则 = [`FramePlan::Rows`]（夹到
+    /// `0..n_rows`，`first > last` 视为没变）。
+    pub fn from_dirty_rows(n_rows: usize, first: Option<usize>, last: Option<usize>) -> FramePlan {
+        let (Some(first), Some(last)) = (first, last) else {
+            return FramePlan::None;
+        };
+        if n_rows == 0 || first > last || first >= n_rows {
+            return FramePlan::None;
+        }
+        let last = last.min(n_rows - 1);
+        if first == 0 && last + 1 == n_rows {
+            FramePlan::Full
+        } else {
+            FramePlan::Rows { first, last }
+        }
+    }
+
+    /// 行环滚动的那一帧是整帧：可见行全部变了。
+    pub fn is_full(self) -> bool {
+        matches!(self, FramePlan::Full)
     }
 }
 
@@ -486,6 +574,285 @@ mod tests {
         assert_eq!(t.view_row(0), b"bsh> draft^C"); // ^C 收尾的中断行
         assert_eq!(t.view_row(1), b"");
         assert_eq!(t.tail(), b"bsh> ");
+    }
+
+    // —— 行环容量随视口（行数按内容带的高算）——
+
+    /// 最快节奏下回显与输出逐字节交错（bsh 每键一次 1 字节写、命令输出与提示符各
+    /// 一次写——与 berry-term 每次 out_s 收割喂一批同形）：80 条 `echo sNN⏎` 连发
+    /// 再 `echo tail⏎`，满环滚动后屏上必须恰是最后 24 条命令的回显行与输出行加尾条
+    /// 与输入行，不许有任何两行并成一行。字节流对则屏对——并行只能来自字节流本身
+    /// （丢键），不是解释器或行环（2026-11-29 集成镜像上「echo s72cho s73」的定因
+    /// 钉板）。
+    #[test]
+    fn fast_interleaved_echo_and_output_never_merge_rows() {
+        let mut t = TermCore::with_rows(49);
+        let one = |t: &mut TermCore, s: &str| {
+            // 回显：每键一字节一批；输出与提示符各一批。
+            for b in s.as_bytes() {
+                t.feed(&[*b]);
+            }
+        };
+        for i in 0..80u32 {
+            one(&mut t, &format!("echo s{i:02}\n"));
+            t.feed(format!("s{i:02}\n").as_bytes());
+            t.feed(b"bsh> ");
+        }
+        one(&mut t, "echo tail\n");
+        t.feed(b"tail\n");
+        t.feed(b"bsh> ");
+        // 满环：49 行在册，输入行停在视图末行；可见 = s56 的输出行起（最后 47 行）
+        // 加尾条两行。
+        let mut expect: Vec<Vec<u8>> = Vec::new();
+        for i in 56..80u32 {
+            if i != 56 {
+                expect.push(format!("bsh> echo s{i:02}").into_bytes());
+            }
+            expect.push(format!("s{i:02}").into_bytes());
+        }
+        expect.push(b"bsh> echo tail".to_vec());
+        expect.push(b"tail".to_vec());
+        assert_eq!(t.input_index(), 49);
+        for (vi, want) in expect.iter().enumerate() {
+            assert_eq!(t.view_row(vi), want.as_slice(), "第 {vi} 行");
+        }
+        assert_eq!(t.input_block(), b"bsh> ");
+    }
+
+    /// with_rows 夹取：下限 TERM_ROWS_MIN、上限 TERM_ROWS_MAX、界内原值。
+    #[test]
+    fn with_rows_clamps_to_bounds() {
+        assert_eq!(TermCore::with_rows(0).rows(), TERM_ROWS_MIN);
+        assert_eq!(TermCore::with_rows(1).rows(), TERM_ROWS_MIN);
+        assert_eq!(TermCore::with_rows(30).rows(), 30);
+        assert_eq!(TermCore::with_rows(TERM_ROWS_MAX).rows(), TERM_ROWS_MAX);
+        assert_eq!(TermCore::with_rows(1000).rows(), TERM_ROWS_MAX);
+        assert_eq!(TermCore::new().rows(), TERM_ROWS);
+    }
+
+    /// 小容量环：容量 7——7 行历史恰好占满、第 8 行顶掉最老行；输入行自顶起
+    /// 跟在最后一行历史之后，满环后停在末行。
+    #[test]
+    fn small_ring_scrolls_at_capacity_and_input_follows_history() {
+        let mut t = TermCore::with_rows(7);
+        assert_eq!(t.input_index(), 0, "空终端：输入行在视口顶行");
+        for i in 0..7 {
+            t.feed(format!("L{i}\n").as_bytes());
+            assert_eq!(t.input_index(), i + 1, "输入行紧跟最后一行历史");
+        }
+        assert_eq!(t.view_row(0), b"L0");
+        assert_eq!(t.view_row(6), b"L6");
+        t.feed(b"bsh> ");
+        assert_eq!(t.input_index(), 7, "满环：输入行在视图末行");
+        assert_eq!(t.input_block(), b"bsh> ");
+        t.feed(b"run\nbsh> ");
+        assert_eq!(t.view_row(0), b"L1", "最老行被顶掉");
+        assert_eq!(t.view_row(6), b"bsh> run");
+        assert_eq!(t.input_index(), 7);
+        assert_eq!(t.view_row(7), b"", "容量之外无行");
+    }
+
+    /// 小环滚过两整圈：满环推进的 head 必须按本环容量取模——容量 7 推 21 行
+    /// （7 填满 + 14 两圈）后可见的恰是最后 7 行、行序不乱。
+    #[test]
+    fn small_ring_two_full_cycles_keep_last_rows_in_order() {
+        let mut t = TermCore::with_rows(7);
+        for i in 0..21 {
+            t.feed(format!("L{i:02}\n").as_bytes());
+        }
+        for vi in 0..7 {
+            let want = format!("L{:02}", 14 + vi);
+            assert_eq!(t.view_row(vi), want.as_bytes(), "行 {vi} 应为 {want}");
+        }
+        assert_eq!(t.view_row(7), b"", "容量之外无行");
+        assert_eq!(t.input_index(), 7, "满环：输入行停在视图末行");
+    }
+
+    /// 大容量环（竖屏生产形 49）：缺省 24 行之外的第 24、40、48 行必须可见
+    /// （越界判据按本环容量 cap，不按缺省 TERM_ROWS）。
+    #[test]
+    fn large_cap_rows_beyond_default_are_visible() {
+        let mut t = TermCore::with_rows(49);
+        for i in 0..49 {
+            t.feed(format!("R{i:02}\n").as_bytes());
+        }
+        assert_eq!(t.input_index(), 49, "满环：输入行在视图末行（下标 = 容量）");
+        assert_eq!(t.view_row(24), b"R24");
+        assert_eq!(t.view_row(40), b"R40");
+        assert_eq!(t.view_row(48), b"R48");
+        assert_eq!(t.view_row(49), b"", "容量之外无行");
+        t.feed(b"L49\n");
+        assert_eq!(t.view_row(0), b"R01", "满环后推进：最老行被顶掉");
+        assert_eq!(t.view_row(48), b"L49");
+    }
+
+    /// 行环滚动那一帧：每一行历史的可见内容都变（整帧重画的依据——行是透明底
+    /// Text，增量帧不清底会把旧行形留在新行形下面）。
+    #[test]
+    fn scroll_rewrites_every_history_row() {
+        let mut t = TermCore::with_rows(7);
+        for i in 0..7 {
+            t.feed(format!("L{i:02}\n").as_bytes());
+        }
+        let before: Vec<Vec<u8>> = (0..7).map(|i| t.view_row(i).to_vec()).collect();
+        t.feed(b"bsh> cmd\nbsh> ");
+        let after: Vec<Vec<u8>> = (0..7).map(|i| t.view_row(i).to_vec()).collect();
+        for i in 0..7 {
+            assert_ne!(before[i], after[i], "滚动后第 {i} 行内容必须变");
+        }
+        assert_eq!(after[0], b"L01");
+        assert_eq!(after[5], b"L06");
+        assert_eq!(after[6], b"bsh> cmd");
+    }
+
+    // —— 帧决策纯面（文字变了的行先清底再重画；行环滚动那一帧是整帧）——
+
+    /// 视图快照（UI 胶水层 sync 的同款拼法）：历史行 = view_row，输入行 = 尾段
+    /// 末块 + 自绘光标 `_`，其余空行。
+    fn snap_rows(t: &TermCore, rows: usize) -> Vec<Vec<u8>> {
+        let inp = t.input_index().min(rows - 1);
+        (0..rows)
+            .map(|i| {
+                if i < inp {
+                    t.view_row(i).to_vec()
+                } else if i == inp {
+                    [t.input_block(), b"_"].concat()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect()
+    }
+
+    /// 两张快照间变了的首末行。
+    fn dirty_span(a: &[Vec<u8>], b: &[Vec<u8>]) -> (Option<usize>, Option<usize>) {
+        let mut first = None;
+        let mut last = None;
+        for i in 0..a.len().min(b.len()) {
+            if a[i] != b[i] {
+                first.get_or_insert(i);
+                last = Some(i);
+            }
+        }
+        (first, last)
+    }
+
+    /// 行环滚动的那一帧：每一行历史的可见内容都变（增量帧不清底，旧行形会留
+    /// 在新行形下面——首行两条叠印、末行半截）——变了的是首行到输入行之上的
+    /// 全部历史行；输入行文字没变（同一 prompt）时不必清它。
+    #[test]
+    fn scroll_frame_clears_every_history_row() {
+        let rows = 8usize;
+        let mut t = TermCore::with_rows(rows - 1);
+        for i in 0..(rows - 1) {
+            t.feed(format!("L{i}\n").as_bytes());
+        }
+        t.feed(b"bsh> ");
+        // 满环：历史占前 rows-1 行、输入行在末行——全部可见行都有字。
+        assert_eq!(t.input_index(), rows - 1);
+        let before = snap_rows(&t, rows);
+        t.feed(b"run\nbsh> ");
+        let after = snap_rows(&t, rows);
+        let (first, last) = dirty_span(&before, &after);
+        assert_eq!((first, last), (Some(0), Some(rows - 2)), "滚动后每一行历史都变、输入行文字不变");
+        assert_eq!(FramePlan::from_dirty_rows(rows, first, last), FramePlan::Rows { first: 0, last: rows - 2 });
+        assert_eq!(after[0], b"L1");
+        assert_eq!(after[rows - 2], b"bsh> run");
+        assert_eq!(after[rows - 1], b"bsh> _");
+    }
+
+    /// 滚动连带输入行也变（子换了 prompt）的那一帧：可见行全变 → 整帧重画。
+    #[test]
+    fn scroll_frame_with_changed_prompt_is_full() {
+        let rows = 8usize;
+        let mut t = TermCore::with_rows(rows - 1);
+        for i in 0..(rows - 1) {
+            t.feed(format!("L{i}\n").as_bytes());
+        }
+        t.feed(b"bsh> ");
+        let before = snap_rows(&t, rows);
+        t.feed(b"run\nsh-1$ ");
+        let after = snap_rows(&t, rows);
+        let (first, last) = dirty_span(&before, &after);
+        assert_eq!((first, last), (Some(0), Some(rows - 1)), "可见行全变");
+        assert_eq!(FramePlan::from_dirty_rows(rows, first, last), FramePlan::Full, "这一帧的 damage 是整帧");
+    }
+
+    /// 只动一行的帧（键入一个字符：输入行变长）只清那一行。
+    #[test]
+    fn typing_frame_clears_only_the_input_row() {
+        let rows = 8usize;
+        let mut t = TermCore::with_rows(rows - 1);
+        for i in 0..3 {
+            t.feed(format!("L{i}\n").as_bytes());
+        }
+        t.feed(b"bsh> ");
+        assert_eq!(t.input_index(), 3, "未满环：输入行紧跟最后一行历史");
+        let before = snap_rows(&t, rows);
+        t.feed(b"x");
+        let after = snap_rows(&t, rows);
+        let (first, last) = dirty_span(&before, &after);
+        assert_eq!((first, last), (Some(3), Some(3)));
+        assert_eq!(FramePlan::from_dirty_rows(rows, first, last), FramePlan::Rows { first: 3, last: 3 });
+        // 没有新输出（同一快照）→ 不出帧。
+        assert_eq!(FramePlan::from_dirty_rows(rows, dirty_span(&after, &after).0, dirty_span(&after, &after).1), FramePlan::None);
+    }
+
+    /// from_dirty_rows 的边界：没变 → None；首行变 → Rows 从 0；末行变 → Rows 到
+    /// 末；越界夹取；first > last 当没变；零行页当没变。
+    #[test]
+    fn frame_plan_from_dirty_rows_bounds() {
+        assert_eq!(FramePlan::from_dirty_rows(8, None, None), FramePlan::None);
+        assert_eq!(FramePlan::from_dirty_rows(8, Some(3), None), FramePlan::None);
+        assert_eq!(FramePlan::from_dirty_rows(8, None, Some(3)), FramePlan::None);
+        assert_eq!(FramePlan::from_dirty_rows(8, Some(0), Some(6)), FramePlan::Rows { first: 0, last: 6 });
+        assert_eq!(FramePlan::from_dirty_rows(8, Some(2), Some(7)), FramePlan::Rows { first: 2, last: 7 });
+        assert_eq!(FramePlan::from_dirty_rows(8, Some(0), Some(7)), FramePlan::Full);
+        assert_eq!(FramePlan::from_dirty_rows(8, Some(0), Some(99)), FramePlan::Full, "末行越界夹到末行即张满");
+        assert_eq!(FramePlan::from_dirty_rows(8, Some(5), Some(3)), FramePlan::None, "first > last 视为没变");
+        assert_eq!(FramePlan::from_dirty_rows(8, Some(9), Some(9)), FramePlan::None, "首行越界当没变");
+        assert_eq!(FramePlan::from_dirty_rows(0, Some(0), Some(0)), FramePlan::None);
+        assert_eq!(FramePlan::from_dirty_rows(1, Some(0), Some(0)), FramePlan::Full, "单行页：那一行变就是整帧");
+        assert!(FramePlan::Full.is_full());
+        assert!(!FramePlan::Rows { first: 0, last: 0 }.is_full());
+        assert!(!FramePlan::None.is_full());
+    }
+
+    /// 小容量环 + 长尾段：K 块占位后可见历史按 K 收缩，输入行仍在视图末行。
+    #[test]
+    fn small_ring_long_tail_shrinks_history() {
+        let mut t = TermCore::with_rows(7);
+        for i in 0..7 {
+            t.feed(format!("L{i}\n").as_bytes());
+        }
+        t.feed(&[b'T'; 130]); // K = ceil(131/64) = 3：尾段前 2 块占 2 行
+        assert_eq!(t.view_row(0), b"L2", "可见历史收缩两行");
+        assert_eq!(t.view_row(4), b"L6");
+        assert_eq!(t.view_row(5).len(), LINE_MAX);
+        assert_eq!(t.view_row(6).len(), LINE_MAX);
+        assert_eq!(t.input_index(), 7);
+        assert_eq!(t.input_block().len(), 2);
+    }
+
+    /// 小容量环 + 尾段两块（满环后键入 64 字节以上未换行）：最老一行让位
+    /// 给尾段首块、最新历史行仍在视图里、输入行停在视图末行、末块只剩
+    /// 光标前的余字节——环可见行数按尾段块数收缩的判定在 K=2 形上成立。
+    #[test]
+    fn small_ring_two_block_tail_pushes_out_oldest_row_only() {
+        let mut t = TermCore::with_rows(7);
+        for i in 0..7 {
+            t.feed(format!("L{i}\n").as_bytes());
+        }
+        let mut tail = [b'T'; 70];
+        tail[64..].copy_from_slice(b"tail67");
+        t.feed(&tail); // K = ceil(71/64) = 2：尾段首块占 1 行
+        assert_eq!(t.view_row(0), b"L1", "最老一行 L0 让位，其余历史行顺序不变");
+        assert_eq!(t.view_row(4), b"L5");
+        assert_eq!(t.view_row(5), b"L6", "最新历史行仍在视图里");
+        assert_eq!(t.view_row(6), &tail[..64], "尾段首块整块占一行");
+        assert_eq!(t.input_index(), 7, "输入行仍在视图末行");
+        assert_eq!(t.input_block(), b"tail67");
+        assert_eq!(t.tail().len(), 70);
     }
 
     // —— triage 纯面（2026-11-20 超时会流分诊刀 P4 测试族：九键回归/

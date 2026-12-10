@@ -125,6 +125,73 @@ fn pi_donor_d_eff_pi_component() {
     }
 }
 
+/// Wave 2AR：clamp-only donor 门扩展——uclamp 地板单独抬门。
+///
+/// 旧判据把「有捐赠可传」等价成 `d_eff > 0`，但 `pi_uclamp_min`
+/// 传播面独立于 prio：`uclamp_min` / `pi_uclamp_min` /
+/// INTERACTIVE / LATENCY_CRITICAL 都能给出非零地板。这里钉住
+/// `pi_donor_candidate_uclamp` 在 d_eff=0 但 uclamp_floor>0 时开门，
+/// 且键门/位门仍独立执法。
+#[test]
+fn pi_donor_uclamp_only_gate() {
+    // clamp-only：d_eff=0 但地板非零 → 门开。
+    assert!(
+        pi_donor_candidate_uclamp(1, 3, 0, 1),
+        "uclamp_floor=1 且 d_eff=0 须开门"
+    );
+    assert!(
+        pi_donor_candidate_uclamp(1, 2, 0, 512),
+        "WRITABLE + uclamp_floor=512 须开门"
+    );
+    // 全零稳态仍闭（uclamp_floor=0 且 d_eff=0）。
+    assert!(
+        !pi_donor_candidate_uclamp(1, 3, 0, 0),
+        "全零稳态门须闭"
+    );
+    // 键门/位门不被 uclamp_floor 救活。
+    assert!(
+        !pi_donor_candidate_uclamp(0, 3, 0, 512),
+        "纯睡拒——uclamp 不救键门"
+    );
+    assert!(
+        !pi_donor_candidate_uclamp(crate::WAIT_ANY, 3, 0, 512),
+        "哨兵拒——uclamp 不救键门"
+    );
+    assert!(
+        !pi_donor_candidate_uclamp(1, 0, 0, 512),
+        "纯超时睡拒——uclamp 不救位门"
+    );
+    assert!(
+        !pi_donor_candidate_uclamp(1, 4, 0, 512),
+        "非派生位拒——uclamp 不救位门"
+    );
+    // d_eff 仍可单独开门（prio-only donor 语义保持）。
+    assert!(
+        pi_donor_candidate_uclamp(1, 3, 8, 0),
+        "d_eff=8 且 uclamp_floor=0 须开门"
+    );
+    // 双非零同门（prio + clamp 复合 donor）。
+    assert!(
+        pi_donor_candidate_uclamp(1, 3, 8, 512),
+        "d_eff=8 且 uclamp_floor=512 须开门"
+    );
+    // d_eff 负值 + uclamp 地板非零仍开门（clamp-only 独立于 prio 符号）。
+    assert!(
+        pi_donor_candidate_uclamp(1, 3, -5, 512),
+        "d_eff=-5 且 uclamp_floor=512 仍须开门（clamp-only 独立于 prio 符号）"
+    );
+    // 负 prio 不单独开门：d_eff<0 且地板为 0 → 没有可捐之物，门闭。
+    // 上一条说的是「符号不抹掉地板」，不是把负值当非零放行——判据里得是 `d_eff > 0`。
+    assert!(
+        !pi_donor_candidate_uclamp(1, 3, -5, 0),
+        "d_eff=-5 且 uclamp_floor=0 门须闭——负 prio 单独不开门"
+    );
+    assert!(
+        !pi_donor_candidate_uclamp(1, 3, i32::MIN, 0),
+        "d_eff=i32::MIN 且 uclamp_floor=0 门须闭"
+    );
+}
+
 /// W3-Q94 刀 a 第三收口点扩展：pi_derived_recount_pi 累加器与入队判据
 /// 逐字同源（同一函数消费）——全表对拍 + 全零稳态门闭合端到端。
 #[test]

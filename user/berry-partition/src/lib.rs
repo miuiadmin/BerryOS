@@ -21,8 +21,9 @@
 //!   分区表自身区）或 sectors=0 即 [`Error::BadEntrySpan`]。
 //! - GPT 面：LBA1 头签名 "EFI PART" 失配即 [`Error::BadGptSignature`]；
 //!   my_lba≠1、entry_size≠128、num_entries 越帽（0 或 > [`GPT_ENTRIES_MAX`]）
-//!   全显式拒；type_guid 全零条目跳过（未用槽）；first_lba=0（覆盖
-//!   protective MBR 与头区）或 first>last 即 [`Error::BadEntrySpan`]。
+//!   全显式拒；type_guid 全零条目跳过（未用槽）；first_lba=0、first>last，或
+//!   first_lba 落在条目区尾之前（覆盖 protective MBR、头与条目区——条目区占
+//!   的块数按块长向上取整）即 [`Error::BadEntrySpan`]。
 //! - **不执法面**（教学盘像由宿主工具产出，恒规整）：GPT 头 CRC32 与
 //!   条目区 CRC32 不校验（消费侧可选加强）；分区 LBA 域与盘容量的对账
 //!   （库不知盘尾）归消费侧；MBR/GPT 混合布局（hybrid MBR）不识别——
@@ -119,7 +120,8 @@ pub enum Error {
     BadEntrySize(u32),
     /// GPT 头 num_entries 越帽（0 或 > [`GPT_ENTRIES_MAX`]）。
     TooManyEntries(u32),
-    /// 分区条目 LBA 域病态：first_lba=0（覆盖表区）或 first>last（倒挂）。
+    /// 分区条目 LBA 域病态：first_lba=0（覆盖表区）、first>last（倒挂），或
+    /// GPT 条目的 first_lba 落在条目区尾之前（覆盖 protective MBR、头与条目区）。
     BadEntrySpan {
         /// 表内槽位号（MBR 1..=4 / GPT 条目号）。
         index: u32,
@@ -175,14 +177,14 @@ where
     if block[510] != 0x55 || block[511] != 0xAA {
         return Err(Error::BadMbrSignature);
     }
+    // 保护条优先于普通 MBR 校验：0xEE 可在任意槽，其余槽不得影响 GPT。
+    if (0..MBR_SLOTS).any(|slot| block[MBR_TABLE_OFF + slot * 16 + 4] == MBR_TYPE_GPT_PROTECTIVE) {
+        return parse_gpt(&mut block_reader, block_size, &mut block);
+    }
     let mut parts = Vec::new();
     for slot in 0..MBR_SLOTS as u32 {
         let off = MBR_TABLE_OFF + slot as usize * 16;
         let ptype = block[off + 4];
-        if ptype == MBR_TYPE_GPT_PROTECTIVE {
-            // 保护条：整面转 GPT，其余 MBR 槽位（无论有无内容）忽略。
-            return parse_gpt(&mut block_reader, block_size, &mut block);
-        }
         if ptype == 0 {
             continue; // 空槽。
         }
@@ -270,13 +272,22 @@ where
     if num_entries == 0 || num_entries > GPT_ENTRIES_MAX {
         return Err(Error::TooManyEntries(num_entries));
     }
-    // 条目区不能覆盖头区；+条目区字节宽不溢出（u64 病态头防御）。
+    // 条目区不能覆盖头区；+条目区字节宽不溢出（u64 病态头防御）。向上取整到
+    // 整块：条目区占的块数（4 条 × 128B 在 4KiB 块上仍是整块 LBA2）。
     let entries_bytes = num_entries as u64 * GPT_ENTRY_SIZE as u64;
-    if entry_lba < 2 || entry_lba.checked_add(entries_bytes / block_size).is_none() {
+    let entry_blocks = (entries_bytes + block_size - 1) / block_size;
+    let Some(table_end) = entry_lba.checked_add(entry_blocks) else {
+        return Err(Error::BadHeaderLba(entry_lba));
+    };
+    if entry_lba < 2 {
         return Err(Error::BadHeaderLba(entry_lba));
     }
     let mut parts = Vec::new();
-    let mut cached_lba = u64::MAX; // 同块多条免重读（512B 块恰容 4 条目）。
+    // 同块多条免重读（512B 块恰容 4 条目）。哨兵 u64::MAX 与任何真 LBA 不撞：
+    // 上方已保证 entry_lba + 条目区块数不溢出，循环里的 LBA 恒 < u64::MAX（此前
+    // 头里的条目区 LBA 恰为 u64::MAX 时首块被当成「已缓存」不读盘，拿头块
+    // 的残字节当条目解——2026-12-07 对抗巡检）。
+    let mut cached_lba = u64::MAX;
     for i in 0..num_entries as u64 {
         let byte_off = i * GPT_ENTRY_SIZE as u64;
         let lba = entry_lba + byte_off / block_size; // 域已上方校验，无溢出。
@@ -293,7 +304,10 @@ where
         }
         let first = u64le(&e[32..40]);
         let last = u64le(&e[40..48]);
-        if first == 0 || first > last {
+        // 条目不得覆盖表区：首 LBA 落在条目区尾之前（protective MBR、GPT 头、
+        // 条目区本身）与 0 / 倒挂同拒（2026-12-07 对抗巡检——此前只拒 0，
+        // 「自 LBA1 起」的条目把 GPT 头划进了数据域）。
+        if first == 0 || first > last || first < table_end {
             return Err(Error::BadEntrySpan { index: (i + 1) as u32, first_lba: first, last_lba: last });
         }
         parts.push(Partition {
@@ -462,6 +476,29 @@ mod tests {
         assert_eq!(parts[0].index, 4); // GPT 条目号（槽位 3 零基 +1）。
         assert_eq!(parts[0].kind, PartitionKind::Gpt([1u8; 16]));
         assert_eq!(parts[0].name.as_deref(), Some("only"));
+    }
+
+    #[test]
+    fn protective_mbr_takes_priority_in_every_slot() {
+        for protective_slot in 0..MBR_SLOTS {
+            let mut img = blank_image(3);
+            put_gpt_header(&mut img, 4, GPT_ENTRY_SIZE as u32);
+            for slot in 0..MBR_SLOTS {
+                if slot == protective_slot {
+                    put_mbr_entry(&mut img, slot, MBR_TYPE_GPT_PROTECTIVE, 1, 33);
+                } else {
+                    put_mbr_entry(&mut img, slot, 0x83, 100, 0); // 普通 MBR 会拒绝。
+                }
+            }
+            put_gpt_entry(&mut img, 0, [1u8; 16], 40, 80, "root");
+            let parts = parse(reader(&img), BS).unwrap();
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].kind, PartitionKind::Gpt([1u8; 16]));
+
+            // GPT 损坏仍报告 GPT 错误，不降级到普通 MBR。
+            img[BS as usize] = 0;
+            assert_eq!(parse(reader(&img), BS), Err(Error::BadGptSignature));
+        }
     }
 
     #[test]

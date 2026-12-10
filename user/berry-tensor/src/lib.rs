@@ -36,8 +36,11 @@
 //! - 块数与缓冲长度的匹配是调用方程序员错误面：`assert!` 即时响（零
 //!   静默截断）——与 berry-aiproto 的「外部字节流 loud 拒」分层：本
 //!   crate 输入是已通过 `.bmod` 结构执法的合法张量段。
-//! - 算术域：块内整数内积走 `i32`（32 × 7 × 127 上界 28k，i32 富余），
-//!   scale 乘与跨块累积走 `f32`——Tier 0 基线的确定性来源。
+//! - 算术域：块内整数内积走 `i32`（每权至多 8 × 128，32 权上界 32768；
+//!   Q8 × Q8 至多 128 × 128，上界 524288——i32 富余），scale 乘与跨块
+//!   累积走 `f32`——Tier 0 基线的确定性来源。
+//! - 形状 × 步长：块数、行数乘块字节的守卫走 checked 乘——溢出的形状按
+//!   「缓冲必然不足」报截断，不让守卫自己的乘法先溢出。
 
 #![cfg_attr(not(test), no_std)]
 
@@ -51,6 +54,16 @@ pub const Q8_0_BLOCK: usize = 32;
 pub const Q8_0_BLOCK_BYTES: usize = 34;
 /// 块内整数的 4-bit 存储偏置（存储域 [0,15] ↔ 量化域 [-8,7]）。
 pub const Q4_BIAS: i32 = 8;
+
+/// 形状 × 步长的字节数。溢出时按「缓冲必然不足」报截断——守卫自己的乘法不先溢出
+/// （否则调试构建里报的是乘法溢出、不是这里写的截断；发布构建里回绕后的数还会进比较）。
+#[inline]
+fn extent(shape: usize, stride: usize, what: &str) -> usize {
+    match shape.checked_mul(stride) {
+        Some(n) => n,
+        None => panic!("{what}：{shape} × {stride} 字节放不进 usize"),
+    }
+}
 
 /// f16（IEEE 754 binary16，LE 字节对）→ f32 位级解码（含次正规域）。
 pub fn f16_to_f32(lo: u8, hi: u8) -> f32 {
@@ -105,8 +118,10 @@ pub fn dequant_q8_0(block: &[u8], out: &mut [f32]) {
 /// （`blocks` × 34B）。块内 i32 整数内积、块尾 scale 后乘、f32 顺序
 /// 累积——Tier 0 确定性基线（SIMD/卸载后端对拍锚）。
 pub fn dot_q4_q8(a: &[u8], b: &[u8], blocks: usize) -> f32 {
-    assert!(a.len() >= blocks * Q4_0_BLOCK_BYTES, "Q4_0 段截断：{} < {}", a.len(), blocks * Q4_0_BLOCK_BYTES);
-    assert!(b.len() >= blocks * Q8_0_BLOCK_BYTES, "Q8_0 段截断：{} < {}", b.len(), blocks * Q8_0_BLOCK_BYTES);
+    let need_a = extent(blocks, Q4_0_BLOCK_BYTES, "Q4_0 段截断");
+    let need_b = extent(blocks, Q8_0_BLOCK_BYTES, "Q8_0 段截断");
+    assert!(a.len() >= need_a, "Q4_0 段截断：{} < {}", a.len(), need_a);
+    assert!(b.len() >= need_b, "Q8_0 段截断：{} < {}", b.len(), need_b);
     let mut acc = 0f32;
     for blk in 0..blocks {
         let aq = &a[blk * Q4_0_BLOCK_BYTES..(blk + 1) * Q4_0_BLOCK_BYTES];
@@ -120,6 +135,28 @@ pub fn dot_q4_q8(a: &[u8], b: &[u8], blocks: usize) -> f32 {
             let hi = (byte >> 4) as i32 - Q4_BIAS;
             dot += lo * bq[2 + 2 * j] as i8 as i32;
             dot += hi * bq[2 + 2 * j + 1] as i8 as i32;
+        }
+        acc += sa * sb * dot as f32;
+    }
+    acc
+}
+
+/// Q8_0×Q8_0 对称点积（两向量均 8-bit 分组量化——纯 Q8 模型路径）：
+/// 块内 i32 整数内积、块尾 scale 乘、f32 顺序累积（与 [`dot_q4_q8`]
+/// 同确定性纪律）。
+pub fn dot_q8_q8(a: &[u8], b: &[u8], blocks: usize) -> f32 {
+    let need = extent(blocks, Q8_0_BLOCK_BYTES, "Q8_0 段截断");
+    assert!(a.len() >= need, "Q8_0 a 段截断：{} < {}", a.len(), need);
+    assert!(b.len() >= need, "Q8_0 b 段截断：{} < {}", b.len(), need);
+    let mut acc = 0f32;
+    for blk in 0..blocks {
+        let aq = &a[blk * Q8_0_BLOCK_BYTES..(blk + 1) * Q8_0_BLOCK_BYTES];
+        let bq = &b[blk * Q8_0_BLOCK_BYTES..(blk + 1) * Q8_0_BLOCK_BYTES];
+        let sa = f16_to_f32(aq[0], aq[1]);
+        let sb = f16_to_f32(bq[0], bq[1]);
+        let mut dot: i32 = 0;
+        for i in 0..32 {
+            dot += aq[2 + i] as i8 as i32 * bq[2 + i] as i8 as i32;
         }
         acc += sa * sb * dot as f32;
     }
@@ -147,18 +184,14 @@ pub fn matvec_q4_q8(
     blocks: usize,
     out: &mut [f32],
 ) {
-    assert!(
-        w_q4.len() >= rows * blocks * Q4_0_BLOCK_BYTES,
-        "Q4_0 权重段截断：{} < {}", w_q4.len(), rows * blocks * Q4_0_BLOCK_BYTES
-    );
-    assert!(
-        x_q8.len() >= blocks * Q8_0_BLOCK_BYTES,
-        "Q8_0 激活段截断：{} < {}", x_q8.len(), blocks * Q8_0_BLOCK_BYTES
-    );
+    let row_bytes = extent(blocks, Q4_0_BLOCK_BYTES, "Q4_0 权重段截断");
+    let need_w = extent(rows, row_bytes, "Q4_0 权重段截断");
+    let need_x = extent(blocks, Q8_0_BLOCK_BYTES, "Q8_0 激活段截断");
+    assert!(w_q4.len() >= need_w, "Q4_0 权重段截断：{} < {}", w_q4.len(), need_w);
+    assert!(x_q8.len() >= need_x, "Q8_0 激活段截断：{} < {}", x_q8.len(), need_x);
     assert!(out.len() >= rows, "输出缓冲不足：{} < {}", out.len(), rows);
     for r in 0..rows {
-        let row = &w_q4[r * blocks * Q4_0_BLOCK_BYTES..(r + 1) * blocks * Q4_0_BLOCK_BYTES];
-        out[r] = dot_q4_q8(row, x_q8, blocks);
+        out[r] = dot_q4_q8(&w_q4[r * row_bytes..(r + 1) * row_bytes], x_q8, blocks);
     }
 }
 
@@ -407,6 +440,29 @@ mod tests {
         for i in 0..32 {
             assert_eq!(out[i], q[i] as f32);
         }
+    }
+
+    #[test]
+    fn dot_q8_q8_exact_and_parity() {
+        // 手构两 Q8 块：qa=1..4 域、qb 取反——Σ=-(1+4+9+16)=-30，
+        // sa=1.0、sb=0.5 → -15.0（精确域）。
+        let mut qa = [0i32; 32];
+        let mut qb = [0i32; 32];
+        for i in 0..4i32 {
+            qa[i as usize] = i + 1;
+            qb[i as usize] = -(i + 1);
+        }
+        let a = q8_block(&qa, 0x00, 0x3c);
+        let b = q8_block(&qb, 0x00, 0x38);
+        assert_eq!(dot_q8_q8(&a, &b, 1), -15.0);
+        // 与去量化 f32 参考：整数域逐位一致。
+        let mut da = [0f32; 32];
+        let mut db = [0f32; 32];
+        dequant_q8_0(&a, &mut da);
+        dequant_q8_0(&b, &mut db);
+        assert_eq!(dot_q8_q8(&a, &b, 1), dot_f32(&da, &db));
+        // 空向量 = 0。
+        assert_eq!(dot_q8_q8(&a, &b, 0), 0.0);
     }
 
     #[test]

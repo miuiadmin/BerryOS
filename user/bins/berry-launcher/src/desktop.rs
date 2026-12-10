@@ -22,8 +22,8 @@
 //!   Grid 容器 ROLE_LIST + 当前页 20 格 ROLE_BUTTON + 4 个 Dock 位
 //!   ROLE_BUTTON = 32/32；翻页 take/set 重挂当前页（`rehang_a11y`）。
 //!   press_map v1 不做（视觉反馈归 W2 spawn 回执标记行）。波一刀 B 的
-//!   SIM/UTC 视觉角标**不占 a11y 槽**（32 帽满）——模拟态如实标注折进
-//!   signal/wifi/battery 三件既有 label（in-place 改写）。
+//!   加载/呼吸灯**不占 a11y 槽**（32 帽满；时区只进时钟标签、2026-12-03 起不上屏）；屏上的 SIM 小字
+//!   2026-12-02 随顶栏改主流排布撤出（见下）。
 //!   **波一刀 D 修订**：页容器 ROLE_LIST 4 页全挂改**当前页单挂**
 //!   （`rehang_a11y` 同批 take/set）——腾 3 槽给三键导航 ROLE_BUTTON，
 //!   常态恰满 32（4 状态 + 1 页容器 + 20 格 + 4 dock + 3 键；非当前页
@@ -36,9 +36,11 @@
 //! scrim 衬底（Rect 无 alpha——50% 黑预混壁纸顶色，§3.2 对比达标）；
 //! ②真时钟——`clock: Option<[u8;5]>` 建树参数（main 经
 //! `berry_clock_read(CLOCK_REALTIME)` 单次取值；None = 注入缺席回退
-//! 12:00 静态占位），frameloop 每分钟 set_text 续摆 + UTC 角标；③模拟
-//! 态标注——左组 SIM 小字（QEMU 无真值源：信号/电池恒满格为模拟值，
-//! 如实注）。
+//! 12:00 静态占位），frameloop 每分钟 set_text 续摆；③模拟
+//! 态标注——原先左组挂 SIM 小字（QEMU 无真值源：信号/电池恒满格为模拟
+//! 值）；2026-12-02 顶栏改主流排布（owner：时间最左，右边从右往左电池、
+//! 蜂窝信号、WiFi）后不在屏上，建树后打一行诊断
+//! （`scene::STATUS_ICONS_SIMULATED`）。排布的装配在 appshell::scene。
 //!
 //! 波一刀 D（三键导航，`research/桌面UX审计/02` §6.1 M2）：底部三键
 //! 返回/桌面/关机——返回 v1 = 翻页语义（上一页，page 0 无操作；应用内
@@ -51,22 +53,21 @@
 //! 随 launcher 内容层整层被盖——02 号 §2.3 边界，SYSTEM 窗随 I1）。
 //!
 //! 树规模（最坏满图标）：1 Root + 壁纸 1 + scrim 1 + 内容列 1 + 状态栏
-//! 15（+SIM/UTC/加载/呼吸四文本）+ grid top 1 + pager 10 + 4×(Grid+20
-//! Pad+20 内 Col+20 Icon+20 Text) + filler 1 + Dock 5 + 导航条 4（Row +
-//! 3 键 Icon）= **363 节点** < MAX_NODES=512。
+//! 13（时钟/加载/呼吸三文本 + 三图标 + 状态栏整条、那一行、左右两组、三段留白）+ grid top 1 + pager 10 + 4×(Grid+20
+//! Pad+20 内 Col+20 Icon+20 Text) + filler 1 + Dock 17（Row + 4×(叠层 +
+//! + 段面 + 内缩容器 + 命中面)）+ 导航条 4（Row + 3 键 Icon）+ 带区底图槽 1 = **374 节点**
+//! < MAX_NODES=512。
 
 use berry_appshell as appshell;
 use berry_gfx::cmd::Color;
 use berry_gfx::font::FontSize;
-use berry_layout::{CELL_MAX, PAGE_MAX};
-use berry_ui::desc::{
-    ColProps, GridProps, IconProps, PadProps, RectProps, RowProps, StackAlign, StackProps,
-};
+use berry_ui::desc::{ColProps, GridProps, IconProps, PadProps, RowProps, StackAlign, StackProps};
 use berry_ui::layout::CrossAlign;
 use berry_ui::swipe::SwipePager;
 use berry_ui::{NodeId, Props, TextBuf, UiError, UiMain, ViewKind, ViewSpec, ROLE_BUTTON};
 
-use appshell::scene::{self, text_spec, OH_DENSITY};
+use appshell::launchlayout::{PAGES, SLOTS_PER_PAGE};
+use appshell::scene::{self, text_spec_px};
 
 use crate::icons;
 use crate::icons::{AppEntry, NO_ICON};
@@ -74,50 +75,8 @@ use crate::layout_io::OwnedLayout;
 use crate::settings_io::{BootMode, Settings};
 use crate::syspages;
 
-// —— 桌面视窗常量（默认布局公式同源消费——layout_io::default_layout）——
-
-/// 桌面页数 = berry-layout `PAGE_MAX` 权威 4（裁决三定谳）。
-pub(crate) const PAGES: usize = PAGE_MAX as usize;
-/// 每页网格列数（OH phone 5×4 档）。
-pub(crate) const GRID_COLS: usize = 4;
-/// 每页网格行数。
-pub(crate) const GRID_ROWS: usize = 5;
-/// 每页槽数 = 4×5 = 20（OH 手机 5×4 档；CELL_MAX=48 覆盖前三页）。
-pub(crate) const SLOTS_PER_PAGE: usize = GRID_COLS * GRID_ROWS;
-
-/// 编译期钉视窗覆盖 berry-layout 容量域（4×20 ≥ CELL_MAX=48——第四页
-/// 渲染面可空，持久化域不缩）。
-const _: () = assert!(PAGES * SLOTS_PER_PAGE >= CELL_MAX, "OH 5×4 视窗覆盖布局容量");
-
 // —— 派生几何（字体档单源派生，非屏幕参数硬编——裁决 D 注记）——
 
-/// 页指示器视觉点行高（swipe.rs DOT_SIZE 镜像）。
-const DOT_ROW_H: u32 = 16;
-/// 紧凑档 BottomTabs 条高（pattern.rs BOTTOMTABS_H 紧凑 48px——网格高度
-/// 扣减项，防 800×600 底条与末行格重叠）。
-const TABS_H_COMPACT: u32 = 48;
-/// 格内图标目标边长（OH phone icon 54vp×3；108px 源经 ScaledArgb 采样）。
-const ICON_PX: u32 = 162;
-
-// —— OpenHarmony phone launcher 几何（applications_launcher 源仓
-//    PhonePresetStyleConstants / PhoneSmartDockStyleConfig；1080×1920
-//    = 360×640vp @3x 折算；密度/状态栏几何单源 = appshell::scene）——
-/// 桌面网格左右 margin 12vp。
-const OH_GRID_MARGIN: u32 = 12;
-/// 桌面 app item 80vp（网格 5×4 的行高）。
-const OH_ITEM_H: u32 = 80;
-/// 桌面网格 gap 5.33vp（LayoutViewModel 360vp 宽实算后 ×3）。
-const OH_GRID_GAP: u32 = 16;
-/// 桌面首行 app item 的绝对 top 53.83vp（含状态栏 44vp）。
-const OH_DESKTOP_TOP: u32 = 162;
-/// Dock 视觉高 78vp（不含外层 bottom margin）。
-const OH_DOCK_H: u32 = 78;
-/// Dock 下方保留区 45vp（sysUI bottom 36vp + dock margin 9vp——波3-件⑤
-/// 起该区与 BottomTabs 条区共享，值并入 filler 公式注释，不再单列）。
-/// Dock 源资产密度（目标 3x；源段 167×156 → 目标段 ~250×234）。
-const DOCK_SRC_DENSITY: u32 = 2;
-/// Dock 目标分段宽（167×1.5 四舍分配，和 = 1002）。
-const DOCK_TARGET_W: [u32; DOCK_SLOTS] = [251, 250, 250, 251];
 /// Dock 常驻图标数（PhoneSmartDock max=4）。
 const DOCK_SLOTS: usize = 4;
 
@@ -138,28 +97,19 @@ pub(crate) const ROLE_LIST: u8 = 6;
 /// 20 格超帽时行主序截断——帽内诚实收口面）。
 const A11Y_CELL_CAP: usize = 15;
 
-// —— 五键导航条（owner 2026-11-13 裁定：返回/多任务/桌面/旋转/关机，
-// 键加大）——
-/// 导航键命中区边长：big = 160px（owner「大点」——原 132px 加大）；
-/// 紧凑 = 44px（应用规范 §3.2 触控目标硬指标下限——视觉 = 键块整体，
-/// 命中区不缩）。
-const NAV_KEY_PX_BIG: u32 = 96;
-const NAV_KEY_PX: u32 = 44;
-/// 导航条高：big = 135（波3-件⑤ 起 = OH sysUI 45vp×3——BottomTabs 条
-/// 进驻内容列后 1920 高内须整列收口，原 owner 加高 190px 挤出屏 55px
-/// 的超额让位给条区；键面 160px 不变，条内居中上下溢 12px 视觉可容，
-/// 桌面四件全收口进屏）；紧凑 = 44。
-const NAV_BAR_H_BIG: u32 = 135;
-/// 键间隔：big 48px；紧凑 12px。
-const NAV_GAP_BIG: u32 = 176;
-const NAV_GAP: u32 = 76;
+/// 导航带高（像素；按界面样式里的密度换算——竖屏 45vp、横屏 40vp，经 [`berry_appshell::display`]；
+/// 放大动画的接帧层用它，桌面建树直接取 `spec.nav_h()`）。
+pub fn nav_bar_h(w: u32, h: u32) -> u32 {
+    berry_appshell::display::spec_for(w, h).nav_h()
+}
+
 /// 关机二击确认窗（防误触——两次点击 3s 内才生效；过期回常态）。
 pub const POWER_ARM_WINDOW_NS: u64 = 3 * 1_000_000_000;
 /// a11y 页容器 label。
 const PAGE_LABELS: [&[u8]; PAGES] = [b"page 0", b"page 1", b"page 2", b"page 3"];
 /// 空槽占位 label。
 const PLACEHOLDER: &[u8] = b"";
-/// 常驻 Dock app（Contacts/Messages/Browser/Camera；从网格去重）。
+/// 常驻 Dock app（OH PhonePresetDockItem 官方四件；big 档从网格去重，紧凑档进网格）。
 /// GUI 验收双 app（官方桌面常态隐藏，只保留后台/spawn 面）。
 const TEST_IDS: [&[u8]; 2] = [b"APPDEMO", b"APPQUIET"];
 /// OH PhonePresetDockItem 官方顺序。
@@ -172,11 +122,22 @@ const LABEL_FG: Color = Color { r: 228, g: 228, b: 232 };
 /// 像素；仅 mono/Bits 源着墨。刀 D：frameloop `set_power_face` 复用）。
 pub(crate) const ICON_FG: Color = Color { r: 230, g: 230, b: 235 };
 
-/// 一格桌面的建树产物（W2 帧循环消费面）。
+/// 导航符号的着色（符号蒙版没有颜色——前景色在这里给）。
+pub(crate) fn nav_glyph_color() -> Color {
+    let [r, g, b] = icons::NAV_GLYPH_RGB;
+    Color { r, g, b }
+}
+
+/// 一格桌面的建树产物（W2 帧循环消费面）。四面皆归：格里的 cell、item、icon、label 四类节点
+/// 都归本格（命中映射单源 [`Slot::owns`]）；dock 槽的命中面是一枚显式尺寸的空容器，四类节点
+/// 同指它。
 #[derive(Clone, Copy)]
 pub struct Slot {
-    /// 格容器 Col（a11y ROLE_BUTTON 锚 + hit 容器）。
+    /// 格容器（网格格 = Pad；a11y ROLE_BUTTON 锚 + hit 容器）。
     pub cell: NodeId,
+    /// 装着图标与标签的 item Col（网格格专有；图标左右两侧的空带、图标与标签之间的缝都
+    /// 落在它上面——它不登记，这些部位点下去就开不了应用）。dock 槽同指 cell。
+    pub item: NodeId,
     /// 按压视觉面（cell 下内衬 Rect——press_map 承载，刀 B）。
     pub press_face: Option<NodeId>,
     /// label Text 节点（Click 命中可能是它——最深叶命中面）。
@@ -187,6 +148,22 @@ pub struct Slot {
     pub app: Option<usize>,
     /// a11y label 字节（rehang 重挂单源——建树时定格）。
     label_buf: TextBuf,
+    /// 空槽（横屏每页 12 格之外的槽位）：不归任何节点、不进按压表、不挂读屏。
+    blank: bool,
+}
+
+impl Slot {
+    /// 节点归不归本格（槽命中映射单源——frameloop 的点击路与幂等窗查询面都只认它）：格容器、
+    /// item 容器、按压面、标签、图标五个节点字段里任一与 `node` 相同即归本格；格子之间的缝
+    /// 落在 Grid 容器上，不归任何格。
+    pub fn owns(&self, node: NodeId) -> bool {
+        !self.blank
+            && (node == self.cell
+            || node == self.item
+            || self.press_face == Some(node)
+            || node == self.label_node
+            || self.icon == Some(node))
+    }
 }
 
 /// 桌面静态面句柄（`build` 产物——W2 frameloop 消费）。
@@ -198,9 +175,7 @@ pub struct Desktop {
     /// 常驻 dock 槽（PhoneSmartDock max=4；点击与网格同映射）。
     pub dock: [Slot; DOCK_SLOTS],
     /// 状态栏时钟文本节点（波一刀 B：REALTIME 摆字——frameloop 每分钟
-    /// set_text 等长换文 = 纯 PAINT；a11y label 同步 in-place 覆写）。
-    /// UTC 角标节点建树即定格（在场显字/缺席空文本），运行期无改笔——
-    /// 不入句柄。
+    /// set_text 等长换文 = 纯 PAINT；a11y label 同步 in-place 覆写、带时区）。
     pub clock: NodeId,
     /// 状态栏加载指示灯（塞班式——frameloop spawn 链驱动：点击置字
     /// "*" 点亮、ack 归来清空熄灭；空文本零宽 = 视觉缺席）。
@@ -208,9 +183,16 @@ pub struct Desktop {
     /// 状态栏运行呼吸灯（塞班式——frameloop 1Hz 翻字脉动：活应用窗在
     /// 场期间 "o"↔"" 交替；表查无活窗即熄）。
     pub breath: NodeId,
+    /// 状态栏整套句柄（时钟、两枚指示灯、左组与右组——前台态下左组里的改动标左组整组，
+    /// 见 `appshell::scene::StatusNodes`）。
+    pub status: scene::StatusNodes,
     /// 三键导航（波一刀 D）：返回/桌面/关机 Icon 节点（frameloop
     /// `Msg::Click` 命中面 + 关机 armed 态 set_props 换 id 的锚）。
     pub nav: NavNodes,
+    /// 导航带整行容器节点（透明墨面作用域根之一，覆盖三枚导航键）。
+    pub nav_bar: NodeId,
+    /// 多任务切换器的带区底图槽（壁纸之上、内容列之下的空容器，见 `build` 与 `switcher::open`）。
+    pub band_slot: NodeId,
     /// 页容器节点（刀 D 修订裁决八：ROLE_LIST 单挂当前页——rehang 同批
     /// take/set，32 帽腾 3 槽给导航键）。
     page_nodes: [NodeId; PAGES],
@@ -220,6 +202,9 @@ pub struct Desktop {
     pub tabs: SysTabs,
     /// 波3-件⑤：系统页框（pages 宿主 + 两 sys 页在树态 + 设置真值镜像）。
     pub sys: SysFrame,
+    /// 状态栏高与导航带高（px，供卡片多任务切换器对齐内容带 `[status_h, vp_h - nav_h)`）。
+    pub status_h: u32,
+    pub nav_h: u32,
     /// sys 页 a11y 挂载位（`u8::MAX` = 桌面态——sys 页 a11y 全摘）。
     a11y_sys: u8,
 }
@@ -277,6 +262,9 @@ pub struct NavNodes {
     /// 键命中区边长（px，建树档位定格——frameloop `set_power_face`
     /// 换 id 时 set_props 须携同 w/h，防回落源内在尺寸）。
     pub key_px: u32,
+    /// 返回、多任务、主页三枚键（符号节点、按压面节点、资源号、键面边长——按压反馈见
+    /// `appshell::navkeys`）。
+    pub press: [appshell::navkeys::NavKey; 3],
 }
 
 /// 建树单源槽计划（布局格主三态折算：注册表在册 App/幽灵 Ghost——
@@ -287,6 +275,15 @@ struct SlotPlan<'a> {
     label: &'a [u8],
     icon: Option<u16>,
     app: Option<usize>,
+}
+
+/// dock 格画的面（纯函数，host 测试面）：内建分段面 `DOCK_FACE_IDS`——四格一律是「半透明圆角底板 + 原尺寸图标」烘在一起的那一枚（引擎 v1
+/// 没有 alpha 混合，底板只能来自按 dock 屏幕位置与壁纸预合成的位图；`tools/genohstatus.py`
+/// 产）。不取应用自己的注册表图标：那是 108×108 的裸图标、没有底板，拉到整段就是四个大方块
+/// 顶到屏幕两边（`e98ca8a30` 带进来的回归，2026-11-29 修回）。第四段面里烘的是终端的图标
+/// （本仓原创，见 `user/bins/appstub/ohassets/README.md`），不再是 MMS 的（探索车道 D01）。
+fn dock_face(slot: usize) -> u16 {
+    icons::DOCK_FACE_IDS[slot]
 }
 
 /// 条目图标三态：`NO_ICON` → None（不建节点）；域内 id → Some。
@@ -317,30 +314,32 @@ pub fn build(
     ui: &mut UiMain,
     layout: &OwnedLayout,
     reg: &[AppEntry],
-    clock: Option<[u8; 5]>,
+    clock_text: &[u8],
+    lang: berry_locale::Lang,
     boot: BootMode,
     settings: Settings,
 ) -> Result<Desktop, UiError> {
     let (vp_w, vp_h) = ui.viewport();
-    // OH phone 固定几何只给 1080×1920（360×640vp @3x）；横屏/调试档走
-    // 紧凑分支，防 Dock/top 常量把 1280×720 挤出视口。
-    let big = vp_w >= 600 && vp_h >= 1800;
+    // 统一显示模型单源 `berry_guiproto::display_spec`（无冻结调试档）：所有分辨率与朝向都按
+    // 有理数密度算出系统栏、桌面网格、dock 与导航键几何。
+    // 密度取界面样式（含用户的显示比例，[`berry_appshell::display`]）；档位按显示尺寸判，不随比例。
+    let spec = berry_appshell::display::spec_for(vp_w, vp_h);
+    let big = berry_guiproto::big_tier(vp_w, vp_h);
+    let geom = scene::desktop_geometry(spec).expect("unified display spec yields desktop geometry");
 
-    // OpenHarmony phone 档：1080×1920 = 360×640vp @3x，直接消费 OH
-    // launcher 源仓 phone 常量。800×600 调试档保留紧凑布局。状态栏档位
-    // 表（高/主字号/角标字号）单源 = appshell::scene::status_sizes。
-    let sizes = scene::status_sizes(big);
+    let sizes = scene::status_sizes_at(spec);
     let status_h = sizes.h;
     let label_size = if big { FontSize::S32x48 } else { FontSize::S16x32 };
-    // 800×600 调试档：56px 源采样 + 16px label 恰容 95px 轨高。
-    let icon_px = if big { ICON_PX } else { 56 };
-    let grid_gap = if big { OH_GRID_GAP } else { 12 };
-    let cell_gap = if big { 12 } else { 2 };
+    let icon_px = geom.icon_px;
+    let grid_gap = geom.grid_gap;
+    let cell_gap = geom.cell_gap;
     let root = ui.root();
 
     // OpenHarmony phone 默认壁纸：官方 JPEG 宿主预采样成 135×240
     // 静态源，SmoothArgb 双线性放大到 1080×1920；rodata 直供零堆。
     // 800×600 compact 调试档会拉伸该 9:16 源（非 OH phone 精确面）。
+    // 横屏真机档（2026-12-04）：9:16 的源直接铺到 16:9 上会把画面压扁——壁纸缓存烘焙时按
+    // 「盖住」取源的中段（wallcache 的 `cover_crop`），这里的节点照旧是整幅视口。
     ui.add(
         root,
         ViewSpec {
@@ -354,6 +353,12 @@ pub fn build(
             }),
         },
     )?;
+
+    // 多任务切换器的带区底图槽（2026-12-04）：壁纸之上、内容列之下的常驻空容器。切换器开着时
+    // 往里挂状态栏带与导航带的压暗虚化底图（`switcher::open`）——两条带的字与三枚导航键在
+    // 内容列里、后插，画在它上面、照旧可点；它压不到图标与坞（那两样由切换器挂在根下的内容带
+    // 叠层盖）。平时空着不画，命中面被后插的满屏 `content` 盖住。
+    let band_slot = berry_ui::pattern::stack(ui, root)?;
 
     // 波一刀 B → 刀 2（OH 形）：状态栏 scrim 衬底——壁纸之上、内容列之下的
     // 整宽暗化带，色值 = 壁纸顶区动态采样预混（50% 黑，随壁纸跟随）。
@@ -378,28 +383,32 @@ pub fn build(
         },
     )?;
 
-    // 状态栏整条装配（appshell::scene——OH systemui phone：左 = signal/
-    // wifi（+SIM 模拟态角标），右 = battery/clock（+UTC 角标 + 加载/呼吸
-    // 两枚指示灯空槽）；StatusbarConfig LayoutGroups 1/3，clock
-    // rightmost）。首摆时钟文本对 = scene::clock_texts（真值或 12:00
-    // 占位回退）；返回时钟 + 两灯节点（UTC 角标建树定格不入句柄）。
-    let (clock_text, utc_text) = scene::clock_texts(&clock);
+    // 状态栏整条装配（appshell::scene——owner 2026-12-02 定的主流手机排布、12-03 收口：
+    // 只显时刻在最左，时区不上屏；左 = 时钟 + 加载/呼吸两枚指示灯空槽，右 = WiFi、
+    // 蜂窝信号、电池（电池贴右沿））。首摆时钟文本 = scene::clock_text（真值或 12:00
+    // 占位回退）；返回时钟、两灯、两组与三枚图标的句柄。
     let status_nodes = scene::build_status_bar(
         ui,
         content,
         &scene::StatusBarArgs {
             vp_w,
             status_h,
-            big,
+            density: sizes.density,
             status_size: sizes.main,
-            tag_size: sizes.tag,
+            lamp_size: sizes.lamp,
+            status_px: sizes.main_px,
+            lamp_px: sizes.lamp_px,
             clock_text,
-            utc_text,
         },
     )?;
+    // 模拟态如实标注（波一刀 B 第③条）：信号/WiFi/电池三面没有真值源，恒满格是
+    // 模拟值。屏上的 SIM 小字 2026-12-02 随顶栏改主流排布撤出，这一行诊断接手。
+    if scene::STATUS_ICONS_SIMULATED {
+        elog!("launcher: statusbar icons simulated (signal/wifi/battery: no data source)");
+    }
 
-    // OH calculateDesktop：首 item top 绝对 162px；扣除状态栏 132px。
-    let grid_top = if big { OH_DESKTOP_TOP.saturating_sub(status_h) } else { 8 };
+    // 首行留白：全分辨率统一取自应用壳桌面几何（竖屏 54vp−状态栏；横屏 24vp）。
+    let grid_top = geom.grid_top;
     ui.add(
         content,
         ViewSpec {
@@ -421,10 +430,8 @@ pub fn build(
     //    Stack 顶层——不透明底整面盖住桌面（v1 无 clip/隐藏原语，覆盖
     //    即隐藏——子树保活，pager 翻页态零损），离树 = remove 整页。
     let tabs_h = 0; // 沉浸裁定（owner）：BottomTabs 不占桌面页高度
-    let nav_h = if big { NAV_BAR_H_BIG } else { NAV_KEY_PX };
-    let host_h = vp_h
-        .saturating_sub(status_h + grid_top + tabs_h + nav_h)
-        .saturating_sub(if big { 0 } else { 8 }); // 紧凑档 8px 底垫（原公式同值）
+    let nav_h = spec.nav_h();
+    let host_h = vp_h.saturating_sub(status_h + grid_top + tabs_h + nav_h);
     let pages_host = ui.add(
         content,
         ViewSpec {
@@ -450,9 +457,12 @@ pub fn build(
     let mut pager = SwipePager::new(PAGES as u8);
     pager.attach(ui, desktop_page)?;
 
-    // 布局 → 槽计划；dock 常驻 app 不重复进网格（OH SmartDock 语义）。
-    // 剔除 dock 后非 dock app 按原相对序**紧致重排**——否则默认 9 app
-    // 布局会在网格里留下 dock 取走的洞，不像 OH。
+    // 网格形状与宽高全部分辨率统一取自 `scene::desktop_geometry`：竖屏最多 4 列 × 5 行，行数随页区的高
+    // （显示比例调大后少一行）；横屏列数随逻辑宽、行数随页区的高。每页的格数决定一页装得下几个应用、四页
+    // 装得下多少——槽计划的游标按它走，装不下的应用不进桌面（它们在「应用」页的清单里）。
+    let (grid_cols, grid_rows) = (geom.grid_cols as usize, geom.grid_rows as usize);
+    let cells = grid_cols * grid_rows;
+    // 布局 → 槽计划；dock 常驻 app 不重复进网格（OH SmartDock 语义）——只在 big 档（dock 在屏）：紧凑档 dock 高为 0、不建 dock 面，dock app 照常进网格，否则 CONTACTS/PHOTOS/SETTINGS/TERMINAL 四个应用在横屏 800×600 下没有任何入口。剔除 dock 后非 dock app 按原相对序**紧致重排**——否则默认布局会在网格里留下 dock 取走的洞。
     let mut plan: [[SlotPlan<'_>; SLOTS_PER_PAGE]; PAGES] =
         [[SlotPlan { label: PLACEHOLDER, icon: None, app: None }; SLOTS_PER_PAGE]; PAGES];
     let mut cursor = 0usize;
@@ -463,18 +473,15 @@ pub fn build(
         .iter()
         .any(|c| !is_test_app(c.app_bytes()) && !is_dock_app(c.app_bytes()));
     for c in layout.cells() {
-        if cursor >= PAGES * SLOTS_PER_PAGE
-            || is_dock_app(c.app_bytes())
-            || (official_present && is_test_app(c.app_bytes()))
-        {
+        if cursor >= PAGES * cells || is_dock_app(c.app_bytes()) || (official_present && is_test_app(c.app_bytes())) {
             continue;
         }
-        let page = cursor / SLOTS_PER_PAGE;
-        let slot = cursor % SLOTS_PER_PAGE;
+        let page = cursor / cells;
+        let slot = cursor % cells;
         cursor += 1;
         plan[page][slot] = match reg.iter().position(|e| e.id_bytes() == c.app_bytes()) {
             Some(i) => SlotPlan {
-                label: reg[i].label_bytes(),
+                label: berry_locale::app_name(lang, reg[i].id_bytes()).unwrap_or_else(|| reg[i].label_bytes()),
                 icon: icon_of(&reg[i]),
                 app: Some(i),
             },
@@ -482,28 +489,8 @@ pub fn build(
         };
     }
 
-    // OH 5×4：grid宽 1008px、item 240px、gap 16px（360vp 公式实算 ×3）。
-    // 32px HD label 最长 256px，轨宽 240px 时向 16px gap 两侧各溢 8px，
-    // 不压相邻图标；小屏回落“铺满可用高”。
-    let grid_w = if big {
-        vp_w.saturating_sub(OH_GRID_MARGIN * OH_DENSITY * 2)
-    } else {
-        vp_w
-    };
-    let grid_h = if big {
-        OH_ITEM_H * OH_DENSITY * GRID_ROWS as u32
-            + OH_GRID_GAP * (GRID_ROWS as u32 - 1)
-    } else {
-        // 小屏无 Dock：16px 视觉点行 + 8px 底垫 + BottomTabs 48px + 导航
-        // 条 44px（刀 D——OH 96px 指示区预留仅 phone 档；波3-件⑤b 起底条
-        // 占位并入扣减——末行格与底条不再重叠，cell 高收窄 48px 帽内）。
-        vp_h.saturating_sub(status_h + grid_top + DOT_ROW_H + TABS_H_COMPACT + NAV_KEY_PX + 8)
-    };
-    let cell_h = if big {
-        OH_ITEM_H * OH_DENSITY
-    } else {
-        (grid_h.saturating_sub((GRID_ROWS as u32 - 1) * grid_gap)) / GRID_ROWS as u32
-    };
+    let (grid_w, grid_h) = (geom.grid_w, geom.grid_h);
+    let cell_h = geom.item_h;
     let mut slots: [[Option<Slot>; SLOTS_PER_PAGE]; PAGES] = [[None; SLOTS_PER_PAGE]; PAGES];
     // 页容器收集（刀 D 修订裁决八：ROLE_LIST 单挂当前页——a11y 表尾由
     // rehang_a11y 统一挂/摘，建树期不挂）。
@@ -517,8 +504,8 @@ pub fn build(
                 kind: ViewKind::Grid,
                 key: 0,
                 props: Props::Grid(GridProps {
-                    cols: GRID_COLS as u8,
-                    rows: GRID_ROWS as u8,
+                    cols: grid_cols as u8,
+                    rows: grid_rows as u8,
                     gap: grid_gap,
                     cross: CrossAlign::Stretch,
                     w: Some(grid_w),
@@ -528,11 +515,13 @@ pub fn build(
         )?;
         // 刀 D 修订裁决八：页容器 ROLE_LIST 改 rehang_a11y 单挂当前页
         //（原 4 页全挂 = 32 帽满员，导航三键无槽——非当前页本就非可见页）。
-        for s in 0..SLOTS_PER_PAGE {
+        for s in 0..cells {
             let pn = plan[p][s];
             // OH app item 内边距 3vp×3：240 = 9 + icon162 + gap12 +
-            // label48 + 9。Pad 直接作 Grid 子（内在恰满轨高，命中面整格）。
-            let item_pad = if big { 9 } else { 2 };
+            // label48 + 9。Pad 直接作 Grid 子。命中面整格 = Pad（cell）、其下
+            // 的 item Col、icon、label 四面皆归本格（Slot::owns）——图标左右
+            // 的空带与图标和标签之间的缝落在 item Col 上，同样是这一格。
+            let item_pad = geom.item_pad;
             let cell = ui.add(
                 grid,
                 ViewSpec {
@@ -582,14 +571,33 @@ pub fn build(
                 ),
                 None => None,
             };
-            let label_node = ui.add(item, text_spec(pn.label, LABEL_FG, label_size)?)?;
+            let label_node = ui.add(item, text_spec_px(pn.label, LABEL_FG, label_size, geom.label_px)?)?;
             slots[p][s] = Some(Slot {
                 cell,
+                item,
                 press_face: None, // 沉浸：底块撤，无按压面
                 label_node,
                 icon: icon_node,
                 app: pn.app,
                 label_buf: TextBuf::new(pn.label)?,
+                blank: false,
+            });
+        }
+    }
+    // 横屏每页只有 12 个网格格：槽表余下的位置填空槽（指向那一页的页容器、无主、不可点）——
+    // 槽表的形状不变，命中映射、读屏重挂与按压表都跳过它。
+    for p in 0..PAGES {
+        let blank_cell = page_nodes[p].expect("页容器收集不变量破缺");
+        for s in cells..SLOTS_PER_PAGE {
+            slots[p][s] = Some(Slot {
+                cell: blank_cell,
+                item: blank_cell,
+                press_face: None,
+                label_node: blank_cell,
+                icon: None,
+                app: None,
+                label_buf: TextBuf::new(b"").expect("empty label"),
+                blank: true,
             });
         }
     }
@@ -597,36 +605,25 @@ pub fn build(
     let page_nodes: [NodeId; PAGES] =
         page_nodes.map(|n| n.expect("页容器收集不变量破缺"));
 
-    // OH SmartDock：官方 1002×234 条切成四段内建 Icon——每段是一个命中
-    // 面，拼回仍是整条 radius66 圆角 dock（无容器背景原语也不失真）。
-    let dock_w = icons::DOCK_DIMS
-        .iter()
-        .map(|&(w, _)| w)
-        .sum::<u32>()
-        .saturating_mul(OH_DENSITY)
-        / DOCK_SRC_DENSITY;
-    let dock_h = if big { OH_DOCK_H * OH_DENSITY } else { 0 };
-    if big {
-        // 波3-件⑤：filler = 页区余高扣 pager（grid+点行）与 dock——
-        // BottomTabs 进驻后 dock 整体上移 144px（OH 45vp 底保留区
-        //（sysUI 36vp + margin 9vp）与条区共享；桌面网格/dock 本体几何
-        // 零改动，仅纵向让位）。
-        let before_dock = grid_h + DOT_ROW_H;
-        let filler = host_h.saturating_sub(before_dock + dock_h);
-        ui.add(
-            desktop_page,
-            ViewSpec {
-                kind: ViewKind::Col,
-                key: 0,
-                props: Props::Col(ColProps {
-                    gap: 0,
-                    w: Some(1),
-                    h: Some(filler),
-                    cross: CrossAlign::Center,
-                }),
-            },
-        )?;
-    }
+    // OH SmartDock：全分辨率常驻（owner 裁定横屏与各档 dock 不撤），四段按 `scene::desktop_geometry`
+    // 随密度等比缩放。
+    let dock_w = geom.dock_w;
+    let dock_h = geom.dock_h;
+    let dock_inset = geom.dock_inset;
+    let filler = geom.filler;
+    ui.add(
+        desktop_page,
+        ViewSpec {
+            kind: ViewKind::Col,
+            key: 0,
+            props: Props::Col(ColProps {
+                gap: 0,
+                w: Some(1),
+                h: Some(filler),
+                cross: CrossAlign::Center,
+            }),
+        },
+    )?;
     let dock_row = ui.add(
         desktop_page,
         ViewSpec {
@@ -634,7 +631,7 @@ pub fn build(
             key: 0,
             props: Props::Row(RowProps {
                 gap: 0,
-                w: Some(if big { dock_w } else { 0 }),
+                w: Some(dock_w),
                 h: Some(dock_h),
                 cross: CrossAlign::Center,
             }),
@@ -643,35 +640,62 @@ pub fn build(
     let mut dock = Vec::with_capacity(DOCK_SLOTS);
     for (i, id) in DOCK_IDS.iter().enumerate() {
         let entry_idx = reg.iter().position(|e| e.id_bytes() == *id);
-        let (seg_w, seg_h) = (
-            DOCK_TARGET_W[i],
-            icons::DOCK_DIMS[i].1 * OH_DENSITY / DOCK_SRC_DENSITY,
-        );
-        let icon_node = ui.add(
+        let (seg_w, seg_h) = (geom.dock_seg_w[i], dock_h);
+        let seg = ui.add(
             dock_row,
+            ViewSpec {
+                kind: ViewKind::Stack,
+                key: 0,
+                props: Props::Stack(StackProps { align: StackAlign::Start }),
+            },
+        )?;
+        let _face = ui.add(
+            seg,
             ViewSpec {
                 kind: ViewKind::Icon,
                 key: 0,
                 props: Props::Icon(IconProps {
-                    // 位图库优先（OH sysRes 单枚 66×66 面）；缺名回退
-                    // DOCK_FACE_IDS 分段背板面（位图/内建同域渲染，几何不变）。
-                    id: icons::bitmap_id(icons::DOCK_BITMAP_NAMES[i])
-                        .unwrap_or(icons::DOCK_FACE_IDS[i]),
+                    // DOCK_FACE_IDS 分段面（条底 + 图形烘在一起，几何不变）——见 [`dock_face`]。
+                    // 不取注册表里的裸图标。
+                    id: dock_face(i),
                     fg: ICON_FG,
-                    w: Some(if big { seg_w } else { 0 }),
-                    h: Some(if big { seg_h } else { 0 }),
+                    w: Some(seg_w),
+                    h: Some(seg_h),
+                }),
+            },
+        )?;
+        let inset = ui.add(
+            seg,
+            ViewSpec {
+                kind: ViewKind::Pad,
+                key: 0,
+                props: Props::Pad(PadProps { all: dock_inset }),
+            },
+        )?;
+        let hit = ui.add(
+            inset,
+            ViewSpec {
+                kind: ViewKind::Col,
+                key: 0,
+                props: Props::Col(ColProps {
+                    gap: 0,
+                    w: Some(seg_w.saturating_sub(2 * dock_inset)),
+                    h: Some(seg_h.saturating_sub(2 * dock_inset)),
+                    cross: CrossAlign::Start,
                 }),
             },
         )?;
         let label = entry_idx.map(|idx| reg[idx].label_bytes()).unwrap_or(b"");
-        ui.set_a11y(icon_node, ROLE_BUTTON, label)?;
+        ui.set_a11y(hit, ROLE_BUTTON, label)?;
         dock.push(Slot {
-            cell: icon_node,
+            cell: hit,
+            item: hit,
             press_face: None,
-            label_node: icon_node,
+            label_node: hit,
             icon: None,
             app: entry_idx,
             label_buf: TextBuf::new(label)?,
+            blank: false,
         });
     }
     let dock: [Slot; DOCK_SLOTS] = dock.try_into().ok().expect("dock 恰四槽");
@@ -697,11 +721,12 @@ pub fn build(
     }
 
     // —— 五键导航条（owner 2026-11-13：返回/多任务/桌面/旋转/关机）：
-    //    content 列尾行。键 = Icon 节点整体（Argb 深底圆角块 + 白符号，
-    //    icons::nav_face——fg 不消费）即命中区 big 160px。
-    let nav_key = if big { NAV_KEY_PX_BIG } else { NAV_KEY_PX };
-    let nav_gap = if big { NAV_GAP_BIG } else { NAV_GAP };
-    let nav_h = if big { NAV_BAR_H_BIG } else { NAV_KEY_PX };
+    //    content 列尾行。键 = Icon 节点整体（符号蒙版，前景色着墨——
+    //    `icons::SYMBOL_MASKS` 按键面尺寸出蒙版）即命中区。
+    // 键面、键间与带高都从显示模型取（真机档两个朝向同尺寸的键：96 像素键面、176 像素键间；
+    // 横屏带高 120）。键在带里垂直居中——带高减键面除二就是上下留白。
+    let nav_key = spec.nav_key_px();
+    let nav_gap = spec.nav_gap_px();
     let nav_bar_w = nav_key * 3 + nav_gap * 2;
     let nav_bar = ui.add(
         content,
@@ -717,45 +742,25 @@ pub fn build(
         },
     )?;
     // P0-① 裁决（2026-11-17）：nav 键撤按压 Rect 底块——Icon 即全键
-    //（icons::nav_face 透明底 + 白符号直浮壁纸，argb_blit A==0 穿透）。
+    //（蒙版没有底色块——白符号直浮壁纸，蒙版为 0 的像素不写即穿透）。
     // Pad 承载位形保留（后续按压反馈迭代 = glyph 亮度变化的挂载位）；
     // 返回 icon 触发节点。历史：刀 B 曾以 Pad 叠双子 {Rect 底, Icon 符}
     //（Rect 换底即时反馈）——BadParent 修复 2026-11-15 实证 Rect 须挂
     // 容器为父，故 Pad 承载。
-    let mut nav_icon = |id: u16, label: &[u8]| -> Result<NodeId, UiError> {
-        let cell = ui.add(
-            nav_bar,
-            ViewSpec {
-                kind: ViewKind::Pad,
-                key: 0,
-                props: Props::Pad(PadProps { all: 0 }),
-            },
-        )?;
-        let n = ui.add(
-            cell,
-            ViewSpec {
-                kind: ViewKind::Icon,
-                key: 0,
-                props: Props::Icon(IconProps {
-                    id,
-                    fg: ICON_FG,
-                    w: Some(nav_key),
-                    h: Some(nav_key),
-                }),
-            },
-        )?;
-        ui.set_a11y(n, ROLE_BUTTON, label)?;
-        Ok(n)
-    };
-    let back = nav_icon(icons::NAV_BACK, b"back")?;
-    let home = nav_icon(icons::NAV_HOME, b"home")?;
-    let recents = nav_icon(icons::NAV_RECENTS, b"recents")?;
+    // 按压反馈（2026-12-05）：每枚键是叠层格里的两枚同位同大的 Icon——下面是按压面（平时是空符号、
+    // 什么都不画；按下换成四分之一墨的圆、符号翻深色，抬起撤回），上面是符号。格是 Stack、两枚节点
+    // 尺寸不变：见 `appshell::navkeys` 的头注（上机实抓的两条规矩）。返回这枚键。
+    let mut nav_key_of = |id: u16, label: &[u8]| appshell::navkeys::build(ui, nav_bar, id, nav_key, label);
+    let back_key = nav_key_of(icons::NAV_BACK, b"back")?;
+    let home_key = nav_key_of(icons::NAV_HOME, b"home")?;
+    let recents_key = nav_key_of(icons::NAV_RECENTS, b"recents")?;
+    let (back, home, recents) = (back_key.glyph, home_key.glyph, recents_key.glyph);
     // 三键裁定（owner 2026-11-16）：旋转/关机撤出屏条；别名保 NavNodes。
     let (rotate, power) = (back, back);
-    drop(nav_icon);
+    drop(nav_key_of);
     // 刀 B：press_map 登记——**当前页**（页 0——build 时 snap 基线）20 格
     // （cell → press_face）。nav 键无视觉反馈面不入表（P0-① 裁决撤 Rect
-    // 底块；按压反馈改 glyph 亮度变化留待迭代）——20 对 < PRESS_MAP_MAX=28
+    // 底块；按压反馈 2026-12-05 起走 `appshell::navkeys` 的圆）——20 对 < PRESS_MAP_MAX=28
     // 帽。非当前页格不预登（曾全 4 页登记 85 对炸
     // NodeFull——boot 实证 2026-11-15）；翻页重登记归 frameloop（pager
     // rehang 后按新当前页刷新表）。
@@ -774,6 +779,7 @@ pub fn build(
         clock: status_nodes.clock,
         busy: status_nodes.busy,
         breath: status_nodes.breath,
+        status: status_nodes,
         nav: NavNodes {
             back,
             recents,
@@ -781,7 +787,10 @@ pub fn build(
             rotate,
             power,
             key_px: nav_key,
+            press: [back_key, recents_key, home_key],
         },
+        nav_bar,
+        band_slot,
         page_nodes,
         a11y_page: u8::MAX,
         tabs: SysTabs { bar_host, bar_inst, tab_nodes, cur: 0 },
@@ -796,10 +805,35 @@ pub fn build(
             boot,
             settings,
         },
+        status_h,
+        nav_h,
         a11y_sys: u8::MAX,
     };
     rehang_view(ui, &mut d)?;
     Ok(d)
+}
+
+/// 切换语言时原地刷新桌面网格各应用格的标签与读屏名。
+pub fn relabel_apps(ui: &mut UiMain, d: &mut Desktop, reg: &[AppEntry], lang: berry_locale::Lang) {
+    for page in &mut d.slots {
+        for slot in page {
+            if let Some(i) = slot.app {
+                if let Some(e) = reg.get(i) {
+                    let name = berry_locale::app_name(lang, e.id_bytes()).unwrap_or_else(|| e.label_bytes());
+                    if ui.set_text(slot.label_node, name).is_ok() {
+                        if let Ok(tb) = TextBuf::new(name) {
+                            slot.label_buf = tb;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cur_page = d.a11y_page;
+    if cur_page < PAGES as u8 {
+        d.a11y_page = u8::MAX;
+        let _ = rehang_a11y(ui, d, cur_page);
+    }
 }
 
 /// 波3-件⑤：系统页切换（整树装配面）。
@@ -985,6 +1019,9 @@ fn rehang_press(ui: &mut UiMain, d: &mut Desktop) -> Result<(), UiError> {
             let page = d.pager.page() as usize;
             let mut n = 0usize;
             for s in d.slots[page].iter() {
+                if s.blank {
+                    continue; // 横屏每页 12 格之外的空槽
+                }
                 if n >= entries.len() {
                     break;
                 }
@@ -1044,4 +1081,41 @@ pub fn rehang_a11y(ui: &mut UiMain, d: &mut Desktop, page: u8) -> Result<(), UiE
     ui.set_press_map(&pm)?;
     d.a11y_page = page;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// dock 四格一律画内建分段面（底板加图标烘在一起的那一枚）：不取注册表里的裸图标——那没有
+    /// 底板、撑满整段；第四段面里烘的是终端的图标，不是 MMS 的（探索车道 D01）。
+    #[test]
+    fn dock_face_is_always_the_baked_segment_face() {
+        // 四格都是分段面 id（dock 位不取位图库，直接取 DOCK_FACE_IDS）；与注册表里有没有图标无关。
+        for (i, id) in DOCK_IDS.iter().enumerate() {
+            assert_eq!(dock_face(i), icons::DOCK_FACE_IDS[i], "dock 第 {i} 格（{id:?}）不是分段面");
+            assert_ne!(dock_face(i), icons::NAV_RECENTS, "dock 第 {i} 格落到占位面");
+        }
+        // 四段面两两不同——第四格不可能是设置的面（终端格曾与设置同形）。
+        for a in 0..DOCK_SLOTS {
+            for b in (a + 1)..DOCK_SLOTS {
+                assert_ne!(dock_face(a), dock_face(b), "dock 第 {a} 格与第 {b} 格同面");
+            }
+        }
+        // 四段面都带着底板：源尺寸是整段 167×156，不是裸图标的 108×108。
+        for dim in icons::DOCK_DIMS.iter() {
+            assert_eq!(*dim, (167, 156));
+        }
+    }
+
+    /// 屏条三键请求的两个尺寸（大档与紧凑档）都有符号蒙版——建树换了键面尺寸要
+    /// 同步生成器（`tools/genohstatus.py` 的 NAV_SIZES）。
+    #[test]
+    fn nav_keys_request_sizes_with_symbol_masks() {
+        for id in [icons::NAV_BACK, icons::NAV_HOME, icons::NAV_RECENTS] {
+            for px in [icons::NAV_KEY_BIG_PX, icons::NAV_KEY_SMALL_PX] {
+                assert!(icons::symbol_mask(id, px, px).is_some(), "{id} 没有 {px}×{px} 的蒙版");
+            }
+        }
+    }
 }

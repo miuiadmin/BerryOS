@@ -49,8 +49,8 @@ use crate::anim::{self, Easing};
 use crate::desc::{
     BadgeProps, CardProps, ChipProps, ColProps, CollapseProps, DividerProps, DragReorderProps,
     FabProps, GaugeProps, GaugeStyle, GridProps, IconProps, NodeId, Props, QrProps, RectProps,
-    RefreshProps, RowProps, StackAlign, StackProps, SwipeItemProps, TextBuf, TextProps, TextStyle,
-    ViewKind, ViewSpec,
+    RefreshProps, RowProps, SpacerProps, StackAlign, StackProps, SwipeItemProps, TextBuf, TextProps,
+    TextStyle, ViewKind, ViewSpec,
 };
 use crate::layout::CrossAlign;
 use crate::UiMain;
@@ -198,8 +198,9 @@ const fn dim_accent(t: Tokens) -> Color {
     }
 }
 
-/// 模式件引用的图标字形 id 约定域（IconSource 先例：未注册 = 空绘；
-/// 配方一律带显式 w/h 故几何不塌）。
+/// 约定图标号（0x01xx）。这些号的符号由系统符号包供给（[`crate::symbols`]）：应用在图标节点与
+/// 悬浮按钮里直接写这些号就画得出，不必自带像素面；要换样子，经 `IconSource::coverage` 给同号
+/// 同尺寸的蒙版即可盖过它。号段：0x010x 返回、0x011x 确认、0x012x 动作、0x013x 页签、0x014x 对象。
 pub mod icons {
     /// AppBar 返回键。
     pub const BACK: u16 = 0x0101;
@@ -213,6 +214,18 @@ pub mod icons {
     pub const HOME: u16 = 0x0130;
     pub const GRID: u16 = 0x0131;
     pub const SETTINGS: u16 = 0x0132;
+    /// 星（实心）——已收藏。
+    pub const STAR: u16 = 0x0140;
+    /// 删除——垃圾桶。
+    pub const TRASH: u16 = 0x0141;
+    /// 闪光——闪电。
+    pub const FLASH: u16 = 0x0142;
+    /// 翻转——相机前后调头。
+    pub const FLIP: u16 = 0x0143;
+    /// 地球——网页。
+    pub const GLOBE: u16 = 0x0144;
+    /// 星（空心）——未收藏。
+    pub const STAR_OUTLINE: u16 = 0x0145;
 }
 
 // ---------- 波2 扩容：尺寸常数（px @3x；「拟定」= 非 OH 摘录） ----------
@@ -262,6 +275,8 @@ pub const REFRESH_IND: u32 = 16 * DENSITY;
 pub const DRAWER_EDGE_PX: u32 = 16 * DENSITY;
 /// 分隔线厚 1px。
 pub const DIVIDER_H: u32 = 1;
+/// 悬浮动作钮（Fab）与视口右沿及底栏/底部安全区之间的边距（16vp @3x = 48px）。
+pub const FAB_MARGIN: u32 = 16 * DENSITY;
 
 // ---------- mount 小工具（crate 内共享） ----------
 
@@ -279,7 +294,7 @@ pub(crate) fn text_spec(
 ) -> Result<ViewSpec, UiError> {
     Ok(vspec(
         ViewKind::Text,
-        Props::Text(TextProps { style: TextStyle { fg, bg, scale }, text: TextBuf::new(bytes)? }),
+        Props::Text(TextProps { style: TextStyle { fg, bg, scale, px_size: 0 }, text: TextBuf::new(bytes)? }),
     ))
 }
 
@@ -295,8 +310,8 @@ pub(crate) fn a11y<const N: usize>(ui: &mut Ui<N>, node: NodeId, role: u8, label
 
 // ---------- 结构配方三件（源 kit/layout.rs 移植——kind 主树化） ----------
 
-/// 弹性留白（定尺寸空 Col——无视觉、无子；w/h 定值覆盖内在。主树
-/// Spacer kind 无尺寸面（flex 挂后续布局刀）——Col 定尺寸承载）。
+/// 定宽留白（定尺寸空 Col——无视觉、无子；w/h 定值覆盖内在）。要「前件
+/// 靠左、尾件靠右」用 [`flex`]，别手算这里的宽。
 pub fn spacer<const N: usize>(
     ui: &mut Ui<N>,
     parent: NodeId,
@@ -307,6 +322,13 @@ pub fn spacer<const N: usize>(
         parent,
         vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: Some(w), h: Some(h), cross: CrossAlign::Stretch })),
     )
+}
+
+/// 弹性留白（主树 Spacer kind）：在 Row/Col 里按 `weight` 吃掉主轴余量，把
+/// 后面的兄弟推到行尾/列尾；无视觉、不参与命中。所在 Row/Col 自己的主轴尺寸
+/// 不定时吃满父给的分配域，内在尺寸不计它（规则全集见 `layout::FlexSplit`）。
+pub fn flex<const N: usize>(ui: &mut Ui<N>, parent: NodeId, weight: u32) -> Result<NodeId, UiError> {
+    ui.add(parent, vspec(ViewKind::Spacer, Props::Spacer(SpacerProps { flex: weight })))
 }
 
 /// 横向分隔线：主树 Divider kind 直载（厚 1px、宽随父、色单源 paint
@@ -343,9 +365,11 @@ pub fn stack<const N: usize>(ui: &mut Ui<N>, parent: NodeId) -> Result<NodeId, U
 /// AppBar 产物（title 可 `Ui::set_text` 换文）。
 #[derive(Debug, Clone, Copy)]
 pub struct AppBar {
-    /// 声明高容器（Col h=56vp）。
+    /// 声明高容器（Col h = inset_top + 56vp）。
     pub frame: NodeId,
-    /// 内容行（Row cross=Center）。
+    /// 背景矩形（铺满整条顶栏 0..inset_top + 56vp，含顶部安全区）。
+    pub bg: NodeId,
+    /// 内容行（Row cross=Center，高 56vp，落在 y = inset_top）。
     pub bar: NodeId,
     /// 标题文本节点。
     pub title: NodeId,
@@ -353,23 +377,40 @@ pub struct AppBar {
     pub back: Option<NodeId>,
 }
 
-/// AppBar Mini 配方（OH：高 56vp、返回键左上、标题起始 16vp）。
-pub fn app_bar<const N: usize>(
+/// AppBar 内部内核：吃 `inset_top`（状态栏安全区高，像素）。`inset_top == 0`
+/// 时节点结构与旧 [`app_bar`] 逐节点恒等（零漂移、零多余节点）；`> 0` 时
+/// 背景矩形仍自 `y = 0` 铺满 `inset_top + TOPBAR_H`，内容行下移 `inset_top`。
+pub fn app_bar_with_inset<const N: usize>(
     ui: &mut Ui<N>,
     parent: NodeId,
     t: &Tokens,
     title: &[u8],
     back: bool,
+    inset_top: u32,
 ) -> Result<AppBar, UiError> {
+    let total_h = TOPBAR_H.saturating_add(inset_top);
     let frame = ui.add(
         parent,
-        vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: Some(TOPBAR_H), cross: CrossAlign::Stretch })),
+        vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: Some(total_h), cross: CrossAlign::Stretch })),
     )?;
     let layers = stack(ui, frame)?;
-    // 面层（零内在 w/h None——stack max 铁则；终值吃满 stack 分配）。
-    ui.add(layers, vspec(ViewKind::Rect, Props::Rect(RectProps { radius: 0,  bg: t.bg_page, w: None, h: None })))?;
-    let bar = ui.add(
+    // 面层（零内在 w/h None——stack max 铁则；终值吃满 stack 分配，铺到 y = 0）。
+    let bg = ui.add(
         layers,
+        vspec(ViewKind::Rect, Props::Rect(RectProps { radius: 0, bg: t.bg_page, w: None, h: None })),
+    )?;
+    let bar_parent = if inset_top > 0 {
+        let inner = ui.add(
+            layers,
+            vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: Some(total_h), cross: CrossAlign::Stretch })),
+        )?;
+        spacer(ui, inner, 1, inset_top)?;
+        inner
+    } else {
+        layers
+    };
+    let bar = ui.add(
+        bar_parent,
         vspec(ViewKind::Row, Props::Row(RowProps {
             gap: if back { APP_BAR_GAP } else { 0 },
             w: None,
@@ -387,7 +428,18 @@ pub fn app_bar<const N: usize>(
     }
     let t_node = ui.add(bar, text_spec(t.font_primary, None, FontSize::S24x48, title)?)?;
     a11y(ui, t_node, crate::ROLE_TEXT, title);
-    Ok(AppBar { frame, bar, title: t_node, back: back_node })
+    Ok(AppBar { frame, bg, bar, title: t_node, back: back_node })
+}
+
+/// AppBar Mini 配方（OH：高 56vp、返回键左上、标题起始 16vp；`inset_top = 0` 薄别名）。
+pub fn app_bar<const N: usize>(
+    ui: &mut Ui<N>,
+    parent: NodeId,
+    t: &Tokens,
+    title: &[u8],
+    back: bool,
+) -> Result<AppBar, UiError> {
+    app_bar_with_inset(ui, parent, t, title, back, 0)
 }
 
 /// TopBar 产物（波 2 增量件：标题 + 尾随动作位，无返回键语义）。
@@ -403,8 +455,8 @@ pub struct TopBar {
     pub actions: [Option<NodeId>; TOPBAR_ACTIONS_MAX],
 }
 
-/// TopBar 配方（OH 高 56vp；标题起始 16vp + 尾随动作位）。v1 无 flex
-/// ——动作位随标题右移顺排（右对齐挂 flex 先导，诚实标注）。
+/// TopBar 配方（OH 高 56vp；标题起始 16vp + 尾随动作位钉右缘）。动作位之间
+/// 缝 8vp、末位之后留 16vp；标题与动作位之间的余量由一枚弹性占位吸收。
 pub fn top_bar<const N: usize>(
     ui: &mut Ui<N>,
     parent: NodeId,
@@ -429,11 +481,19 @@ pub fn top_bar<const N: usize>(
     let t_node = ui.add(bar, text_spec(t.font_primary, None, FontSize::S24x48, title)?)?;
     a11y(ui, t_node, crate::ROLE_TEXT, title);
     let mut acts = [None; TOPBAR_ACTIONS_MAX];
+    if !actions.is_empty() {
+        flex(ui, bar, 1)?; // 吃掉标题与动作位之间的余量——动作位钉右缘
+    }
     for (i, id) in actions.iter().enumerate() {
-        spacer(ui, bar, TOPBAR_GAP, 1)?; // 标题 → 动作位缝（Row gap=0——标题起始 16vp 不被推）
+        if i > 0 {
+            spacer(ui, bar, TOPBAR_GAP, 1)?; // 动作位之间的缝
+        }
         let a = ui.add(bar, icon_spec(*id, t.font_primary, TOPBAR_ACT, TOPBAR_ACT))?;
         a11y(ui, a, crate::ROLE_BUTTON, b"action");
         acts[i] = Some(a);
+    }
+    if !actions.is_empty() {
+        spacer(ui, bar, APPBAR_TITLE_INSET, 1)?; // 末位之后留 16vp
     }
     Ok(TopBar { frame, bar, title: t_node, actions: acts })
 }
@@ -480,6 +540,268 @@ pub fn scaffold<const N: usize>(
     Ok(Scaffold { frame, top, content, bottom })
 }
 
+// ---------- 认安全区的页面骨架（2026-12-03） ----------
+
+/// 悬浮胶囊底栏左右距屏边留白 16vp（48px @3x）。
+pub const FLOATING_BAR_MARGIN_X: u32 = 16 * DENSITY;
+/// 悬浮胶囊底栏离底部安全区顶沿留白 12vp（36px @3x）。
+pub const FLOATING_BAR_MARGIN_BOT: u32 = 12 * DENSITY;
+/// 悬浮胶囊底栏圆角半径（满胶囊 = `BOTTOMTABS_H / 2`）。
+pub const FLOATING_BAR_RADIUS: u16 = (BOTTOMTABS_H / 2) as u16;
+
+/// 底栏形态（`Full` = 贴底满宽；`Floating` = 离底悬浮胶囊，内容从其下穿过；`None` = 无底栏）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BottomBarStyle {
+    #[default]
+    Full,
+    Floating,
+    None,
+}
+
+/// 系统栏着墨建议：`true` = 浅墨（栏底是深色，系统栏图标/文字用浅色），
+/// `false` = 深墨（栏底是浅色）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InkStyle {
+    pub status_light_ink: bool,
+    pub nav_light_ink: bool,
+}
+
+/// WCAG / Rec.709 相对亮度整数近似阈值（`2126*r + 7152*g + 722*b`，域
+/// `0..=2_550_000`；`1_280_000` 对应 50% 亮度即 128 × 10_000）：低于阈值
+/// 视为深底需浅墨（`true`），否则浅底用深墨（`false`）。
+pub const INK_LUMA_THRESHOLD: u32 = 1_280_000;
+
+/// 按栏背景色计算系统栏着墨：`true` = 浅墨（深底），`false` = 深墨（浅底）。
+///
+/// 口径：Rec.709 / WCAG 通道权重整数近似 `2126 * r + 7152 * g + 722 * b`
+/// （零浮点、const 可编译期求值），阈值 [`INK_LUMA_THRESHOLD`]（`1_280_000`）。
+pub const fn ink_style_for(bg: Color) -> bool {
+    let luma = 2126u32 * (bg.r as u32) + 7152u32 * (bg.g as u32) + 722u32 * (bg.b as u32);
+    luma < INK_LUMA_THRESHOLD
+}
+
+/// 认安全区页面骨架入参（[`page`] 消费）。
+#[derive(Debug, Clone, Copy)]
+pub struct PageSpec<'a> {
+    /// 顶栏标题与返回键开关（`None` = 无顶栏；顶部安全区仍留白防内容钻入状态栏）。
+    pub title: Option<(&'a [u8], bool)>,
+    /// 底栏页签项（`None` 或 `bottom_style == BottomBarStyle::None` 时无底栏）。
+    pub bottom_items: Option<&'a [NavItem<'a>]>,
+    /// 底栏形态（默认 [`BottomBarStyle::Full`]）。
+    pub bottom_style: BottomBarStyle,
+    /// 右下角悬浮动作钮 `(icon_id, on_tap_msg_id)`（`None` = 无 Fab）。
+    pub fab: Option<(u16, u32)>,
+    /// 底栏背景色覆盖（`None` = 用 `t.bg_page`）。
+    pub bottom_bg: Option<Color>,
+}
+
+impl Default for PageSpec<'_> {
+    fn default() -> Self {
+        PageSpec {
+            title: None,
+            bottom_items: None,
+            bottom_style: BottomBarStyle::Full,
+            fab: None,
+            bottom_bg: None,
+        }
+    }
+}
+
+/// 认安全区页面骨架产物（[`page`] 返回）。
+#[derive(Debug, Clone, Copy)]
+pub struct Page {
+    /// 占满视口的根叠层（Stack：`[bg Rect, 主列 Col, 可选 Fab 承载层]`）。
+    pub frame: NodeId,
+    /// 铺满整视口（含四边安全区）的背景矩形。
+    pub bg: NodeId,
+    /// 顶栏产物（`spec.title == None` 时 `None`）。
+    pub top: Option<AppBar>,
+    /// 内容锚（Col cross=Stretch，夹在两栏之间吃满纵向余量，左右受 `insets.left/right` 内缩）。
+    pub content: NodeId,
+    /// 底栏产物（无底栏时 `None`）。
+    pub bottom: Option<BottomTabs>,
+    /// 悬浮动作钮节点（`spec.fab == None` 时 `None`）。
+    pub fab: Option<NodeId>,
+    /// 顶栏/底栏对应的系统栏着墨建议。
+    pub ink: InkStyle,
+}
+
+/// 认安全区的页面骨架配方：读 `ui.insets()` 把页面铺满整视口（含四边安全区），
+/// 顶栏与底栏的背景铺进安全区而内容避开安全区，内容区主轴弹性吃满两栏之间
+/// 余量（并按 `insets.left/right` 左右内缩），可选 `Fab` 浮在底栏或底部安全区
+/// 之上的右下角且其承载容器全程命中透明。现有 [`scaffold`] 保持零改动。
+pub fn page<const N: usize>(
+    ui: &mut Ui<N>,
+    parent: NodeId,
+    t: &Tokens,
+    spec: &PageSpec<'_>,
+) -> Result<Page, UiError> {
+    let insets = ui.insets();
+    let bottom_items = match spec.bottom_style {
+        BottomBarStyle::Full | BottomBarStyle::Floating => spec.bottom_items,
+        BottomBarStyle::None => None,
+    };
+    let is_floating = spec.bottom_style == BottomBarStyle::Floating && bottom_items.is_some();
+    if let Some(items) = bottom_items {
+        if items.is_empty() || items.len() > TABS_MAX {
+            return Err(UiError::NodeBad);
+        }
+    }
+
+    // 1) 占满视口的 Stack + 铺满整视口（含安全区）的底色 Rect。
+    let frame = stack(ui, parent)?;
+    // 骨架拿整幅（根的子默认让开安全区——认安全区的骨架自己处理安全区，登记铺到边）。
+    ui.set_bleed(frame, true)?;
+    let bg = ui.add(
+        frame,
+        vspec(ViewKind::Rect, Props::Rect(RectProps { radius: 0, bg: t.bg_page, w: None, h: None })),
+    )?;
+
+    // 2) 主列 Col：[顶栏 / 顶安全区留白][内容(flex=1)][贴底底栏 / 底安全区留白]。
+    //    Floating 形态下主列底端不留空——内容一直铺到胶囊与导航带背后。
+    let main_col = ui.add(
+        frame,
+        vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch })),
+    )?;
+
+    let top = match spec.title {
+        Some((t_title, back)) => Some(app_bar_with_inset(ui, main_col, t, t_title, back, insets.top)?),
+        None => {
+            if insets.top > 0 {
+                spacer(ui, main_col, 1, insets.top)?;
+            }
+            None
+        }
+    };
+
+    // 内容区主轴弹性吃满余量；insets.left/right 本轮仅作用于内容区（顶栏与贴底底栏满宽）。
+    let content = if insets.left > 0 || insets.right > 0 {
+        let content_row = ui.add(
+            main_col,
+            vspec(ViewKind::Row, Props::Row(RowProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch })),
+        )?;
+        ui.set_flex(content_row, 1)?;
+        if insets.left > 0 {
+            spacer(ui, content_row, insets.left, 1)?;
+        }
+        let c = ui.add(
+            content_row,
+            vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch })),
+        )?;
+        ui.set_flex(c, 1)?;
+        if insets.right > 0 {
+            spacer(ui, content_row, insets.right, 1)?;
+        }
+        c
+    } else {
+        let c = ui.add(
+            main_col,
+            vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch })),
+        )?;
+        ui.set_flex(c, 1)?;
+        c
+    };
+
+    let bottom = if is_floating {
+        // 悬浮胶囊承载层：叠在主列之上，承载容器与四周留白全部命中透明，仅胶囊内页签可命中。
+        let items = bottom_items.unwrap();
+        let float_layer = ui.add(
+            frame,
+            vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch })),
+        )?;
+        ui.set_hit_transparent(float_layer, true)?;
+        flex(ui, float_layer, 1)?;
+
+        let float_row = ui.add(
+            float_layer,
+            vspec(ViewKind::Row, Props::Row(RowProps { gap: 0, w: None, h: Some(BOTTOMTABS_H), cross: CrossAlign::Center })),
+        )?;
+        ui.set_hit_transparent(float_row, true)?;
+        let left_pad = spacer(ui, float_row, insets.left.saturating_add(FLOATING_BAR_MARGIN_X), 1)?;
+        ui.set_hit_transparent(left_pad, true)?;
+        let pill_bg = Some(spec.bottom_bg.unwrap_or(t.bg_comp));
+        let pill = bottom_tabs_floating(ui, float_row, t, items, 0, pill_bg)?;
+        ui.set_flex(pill.frame, 1)?;
+        let right_pad = spacer(ui, float_row, insets.right.saturating_add(FLOATING_BAR_MARGIN_X), 1)?;
+        ui.set_hit_transparent(right_pad, true)?;
+
+        let bot_pad = spacer(ui, float_layer, 1, insets.bottom.saturating_add(FLOATING_BAR_MARGIN_BOT))?;
+        ui.set_hit_transparent(bot_pad, true)?;
+        Some(pill)
+    } else {
+        match bottom_items {
+            Some(items) => Some(bottom_tabs_with_inset(
+                ui,
+                main_col,
+                t,
+                items,
+                0,
+                insets.bottom,
+                spec.bottom_bg,
+                true,
+            )?),
+            None => {
+                if insets.bottom > 0 {
+                    spacer(ui, main_col, 1, insets.bottom)?;
+                }
+                None
+            }
+        }
+    };
+
+    // 3) 可选 Fab 承载层：叠在主列与悬浮底栏之上，承载容器及定位留白全部命中透明，仅 Fab 自身可命中。
+    let fab_node = match spec.fab {
+        Some((icon_id, msg_id)) => {
+            let bottom_base = if is_floating {
+                insets.bottom.saturating_add(FLOATING_BAR_MARGIN_BOT).saturating_add(BOTTOMTABS_H)
+            } else if bottom.is_some() {
+                insets.bottom.saturating_add(BOTTOMTABS_H)
+            } else {
+                insets.bottom
+            };
+            let bottom_off = bottom_base.saturating_add(FAB_MARGIN);
+            let right_off = insets.right.saturating_add(FAB_MARGIN);
+
+            let fab_layer = ui.add(
+                frame,
+                vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch })),
+            )?;
+            ui.set_hit_transparent(fab_layer, true)?;
+            flex(ui, fab_layer, 1)?;
+
+            let fab_row = ui.add(
+                fab_layer,
+                vspec(ViewKind::Row, Props::Row(RowProps { gap: 0, w: None, h: None, cross: CrossAlign::Center })),
+            )?;
+            ui.set_hit_transparent(fab_row, true)?;
+            flex(ui, fab_row, 1)?;
+            let f = fab(ui, fab_row, u32::from(icon_id), b"", msg_id)?;
+            let right_pad = spacer(ui, fab_row, right_off, 1)?;
+            ui.set_hit_transparent(right_pad, true)?;
+
+            let bottom_pad = spacer(ui, fab_layer, 1, bottom_off)?;
+            ui.set_hit_transparent(bottom_pad, true)?;
+            Some(f.node)
+        }
+        None => None,
+    };
+
+    // 4) 系统栏着墨建议：顶栏底色取 t.bg_page；贴底全宽底栏存在时取 bottom_bg 或 t.bg_page，
+    //    悬浮胶囊与无底栏时导航带背后露出的是页面底色，取 t.bg_page。
+    let status_bg = t.bg_page;
+    let nav_bg = if !is_floating && bottom.is_some() {
+        spec.bottom_bg.unwrap_or(t.bg_page)
+    } else {
+        t.bg_page
+    };
+    let ink = InkStyle {
+        status_light_ink: ink_style_for(status_bg),
+        nav_light_ink: ink_style_for(nav_bg),
+    };
+
+    Ok(Page { frame, bg, top, content, bottom, fab: fab_node, ink })
+}
+
 /// 页栈过渡簿记（一次至多一条——SwipePager Snap 同形）。
 struct NavAnim {
     node: NodeId,
@@ -500,13 +822,40 @@ pub struct NavHost {
     pages: [Option<NodeId>; NAV_DEPTH_MAX],
     depth: usize,
     anim: Option<NavAnim>,
-    popped: Option<NodeId>,
+    popped: [Option<NodeId>; NAV_DEPTH_MAX],
+    popped_n: usize,
     vp_w: u32,
 }
 
 impl NavHost {
     pub fn new() -> Self {
-        NavHost { root: None, pages: [None; NAV_DEPTH_MAX], depth: 0, anim: None, popped: None, vp_w: 0 }
+        NavHost {
+            root: None,
+            pages: [None; NAV_DEPTH_MAX],
+            depth: 0,
+            anim: None,
+            popped: [None; NAV_DEPTH_MAX],
+            popped_n: 0,
+            vp_w: 0,
+        }
+    }
+
+    fn enqueue_popped(&mut self, node: NodeId) {
+        if self.popped_n < NAV_DEPTH_MAX {
+            self.popped[self.popped_n] = Some(node);
+            self.popped_n += 1;
+        }
+    }
+
+    /// 立刻收尾在飞过渡：页落到终点 `to`，若为出栈过渡则入待移交队列——防连续 push/pop 覆盖
+    /// 上一段动画导致旧页冻在屏外或弹出页泄漏。
+    fn finish_anim<const N: usize>(&mut self, ui: &mut Ui<N>) {
+        if let Some(a) = self.anim.take() {
+            let _ = ui.set_offset(a.node, a.to, 0);
+            if a.pop_on_done {
+                self.enqueue_popped(a.node);
+            }
+        }
     }
 
     /// 建栈容器（Stack 叠放——全页同起点覆盖）；页宽基准 = 当前视口宽。
@@ -516,11 +865,14 @@ impl NavHost {
         parent: NodeId,
     ) -> Result<NodeId, UiError> {
         let (vp_w, _) = ui.viewport();
-        self.vp_w = vp_w;
         let r = stack(ui, parent)?;
+        self.vp_w = vp_w;
         self.root = Some(r);
         self.pages = [None; NAV_DEPTH_MAX];
         self.depth = 0;
+        self.anim = None;
+        self.popped = [None; NAV_DEPTH_MAX];
+        self.popped_n = 0;
         Ok(r)
     }
 
@@ -534,6 +886,7 @@ impl NavHost {
             return Err(UiError::NodeFull);
         }
         ui.set_offset(page, self.vp_w as i32, 0)?;
+        self.finish_anim(ui);
         self.anim = Some(NavAnim {
             node: page,
             from: self.vp_w as i32,
@@ -552,6 +905,7 @@ impl NavHost {
         if self.depth == 0 {
             return false;
         }
+        self.finish_anim(ui);
         self.depth -= 1;
         let page = self.pages[self.depth];
         self.pages[self.depth] = None;
@@ -580,12 +934,7 @@ impl NavHost {
         };
         let elapsed = now_ns.saturating_sub(start);
         if elapsed >= NAV_ANIM_NS {
-            let (node, to, pop) = (a.node, a.to, a.pop_on_done);
-            let _ = ui.set_offset(node, to, 0);
-            self.anim = None;
-            if pop {
-                self.popped = Some(node);
-            }
+            self.finish_anim(ui);
             return true;
         }
         let v = anim::interp(Easing::CubicOut, a.from, a.to, elapsed, NAV_ANIM_NS);
@@ -593,9 +942,18 @@ impl NavHost {
         true
     }
 
-    /// 取出栈完结页（宿主对其实施 `Ui::remove`）。
+    /// 取出栈完结页（FIFO；宿主对其实施 `Ui::remove`）。
     pub fn take_popped(&mut self) -> Option<NodeId> {
-        self.popped.take()
+        if self.popped_n == 0 {
+            return None;
+        }
+        let out = self.popped[0].take();
+        for i in 1..self.popped_n {
+            self.popped[i - 1] = self.popped[i];
+        }
+        self.popped_n -= 1;
+        self.popped[self.popped_n] = None;
+        out
     }
 
     /// 栈顶页（出栈过渡期 = 新栈顶——逻辑弹栈即时语义）。
@@ -618,6 +976,7 @@ impl Default for NavHost {
 // ---------- 导航件（源 kit/nav.rs 移植；BottomTabs 改名件） ----------
 
 /// 导航项入参（图标 id 按宿主 IconSource 注册面给）。
+#[derive(Debug, Clone, Copy)]
 pub struct NavItem<'a> {
     pub icon: u16,
     pub label: &'a [u8],
@@ -628,6 +987,7 @@ pub struct NavItem<'a> {
 #[derive(Debug, Clone, Copy)]
 struct Cell {
     bg: NodeId,
+    col: NodeId,
     icon: Option<NodeId>,
     icon_id: Option<u16>,
     icon_sz: u32,
@@ -637,7 +997,7 @@ struct Cell {
 
 impl Cell {
     fn hit(&self, node: NodeId) -> bool {
-        self.bg == node || self.label == node || self.icon == Some(node)
+        self.bg == node || self.col == node || self.label == node || self.icon == Some(node)
     }
 }
 
@@ -654,8 +1014,23 @@ fn restyle_cell<const N: usize>(
     idle_bg: Color,
     idle_fg: Color,
 ) {
+    restyle_cell_r(ui, c, on, label_scale, active_bg, active_fg, idle_bg, idle_fg, 0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restyle_cell_r<const N: usize>(
+    ui: &mut Ui<N>,
+    c: &Cell,
+    on: bool,
+    label_scale: FontSize,
+    active_bg: Color,
+    active_fg: Color,
+    idle_bg: Color,
+    idle_fg: Color,
+    radius: u16,
+) {
     let bg = if on { active_bg } else { idle_bg };
-    let _ = ui.set_props(c.bg, Props::Rect(RectProps { radius: 0,  bg, w: None, h: None }));
+    let _ = ui.set_props(c.bg, Props::Rect(RectProps { radius, bg, w: None, h: None }));
     let fg = if on { active_fg } else { idle_fg };
     if let (Some(i), Some(id)) = (c.icon, c.icon_id) {
         let sz = c.icon_sz;
@@ -664,7 +1039,7 @@ fn restyle_cell<const N: usize>(
     let _ = ui.set_props(
         c.label,
         Props::Text(TextProps {
-            style: TextStyle { fg, bg: None, scale: label_scale },
+            style: TextStyle { fg, bg: None, scale: label_scale, px_size: 0 },
             text: c.text,
         }),
     );
@@ -713,7 +1088,7 @@ pub fn tab_bar<const N: usize>(
     active: usize,
 ) -> Result<TabBar, UiError> {
     let n = labels.len();
-    if n == 0 || n > TABS_MAX {
+    if n == 0 || n > TABS_MAX || active >= n {
         return Err(UiError::NodeBad);
     }
     let frame = ui.add(
@@ -753,7 +1128,7 @@ pub fn tab_bar<const N: usize>(
         let buf = TextBuf::new(lb)?;
         let label = ui.add(col, text_spec(fg, None, FontSize::S24x48, lb)?)?;
         a11y(ui, label, crate::ROLE_BUTTON, lb);
-        cells[i] = Some(Cell { bg, icon: None, icon_id: None, icon_sz: 0, label, text: buf });
+        cells[i] = Some(Cell { bg, col, icon: None, icon_id: None, icon_sz: 0, label, text: buf });
     }
     Ok(TabBar { frame, cells, n, active, tokens: *t, state: ItemState::Normal })
 }
@@ -800,7 +1175,7 @@ pub fn seg<const N: usize>(
     active: usize,
 ) -> Result<Seg, UiError> {
     let n = options.len();
-    if n == 0 || n > TABS_MAX {
+    if n == 0 || n > TABS_MAX || active >= n {
         return Err(UiError::NodeBad);
     }
     let frame = ui.add(
@@ -837,7 +1212,7 @@ pub fn seg<const N: usize>(
             text_spec(if on { ON_ACCENT } else { t.font_primary }, None, FontSize::S24x48, lb)?,
         )?;
         a11y(ui, label, crate::ROLE_BUTTON, lb);
-        cells[i] = Some(Cell { bg, icon: None, icon_id: None, icon_sz: 0, label, text: buf });
+        cells[i] = Some(Cell { bg, col, icon: None, icon_id: None, icon_sz: 0, label, text: buf });
     }
     Ok(Seg { frame, cells, n, active, tokens: *t, state: ItemState::Normal })
 }
@@ -899,10 +1274,17 @@ pub fn step<const N: usize>(
 #[derive(Debug, Clone, Copy)]
 pub struct BottomTabs {
     pub frame: NodeId,
+    /// 底栏背景矩形（认安全区页面骨架中始终为 `Some(bg)`，铺满 `BOTTOMTABS_H + insets.bottom`
+    /// 至视口底沿；旧 [`bottom_tabs`] 零漂移入口不增外层容器，为 `None`）。
+    pub bg: Option<NodeId>,
+    /// 底栏内容行（Grid，高 [`BOTTOMTABS_H`]，下沿在 `insets.bottom` 之上）。
+    pub bar: NodeId,
     cells: [Option<Cell>; TABS_MAX],
     pub n: usize,
     pub active: usize,
     tokens: Tokens,
+    idle_bg: Color,
+    cell_radius: u16,
     /// 五态默认（主树查表 [`ItemState`]）。
     pub state: ItemState,
 }
@@ -915,7 +1297,17 @@ impl BottomTabs {
         let t = self.tokens;
         for (idx, on) in [(self.active, false), (i, true)] {
             if let Some(c) = self.cells[idx] {
-                restyle_cell(ui, &c, on, FontSize::S16x32, dim_accent(t), t.brand, t.bg_page, t.font_secondary);
+                restyle_cell_r(
+                    ui,
+                    &c,
+                    on,
+                    FontSize::S16x32,
+                    dim_accent(t),
+                    t.brand,
+                    self.idle_bg,
+                    t.font_secondary,
+                    self.cell_radius,
+                );
             }
         }
         self.active = i;
@@ -926,22 +1318,63 @@ impl BottomTabs {
     pub fn hit(&self, node: NodeId) -> Option<usize> {
         self.cells.iter().position(|c| c.is_some_and(|c| c.hit(node)))
     }
+
+    /// 第 `i` 个页签的图标节点（越界返 `None`）。
+    pub fn cell_icon(&self, i: usize) -> Option<NodeId> {
+        self.cells.get(i).and_then(|c| c.as_ref()).and_then(|c| c.icon)
+    }
+
+    /// 第 `i` 个页签的标签节点（越界返 `None`）。
+    pub fn cell_label(&self, i: usize) -> Option<NodeId> {
+        self.cells.get(i).and_then(|c| c.as_ref()).map(|c| c.label)
+    }
 }
 
-/// BottomTabs 配方（items 空/越帽 → `NodeBad` loud）。
-pub fn bottom_tabs<const N: usize>(
+/// BottomTabs 内部内核：吃 `inset_bottom`（底部导航安全区高，像素）与可选背景色覆盖。
+/// `inset_bottom == 0 && !with_bg_layer` 时节点结构与旧 [`bottom_tabs`] 逐节点恒等
+/// （零漂移、零多余节点）；否则外包 `Col → Stack[bg Rect, 内容 Grid(+底安全区留白)]`，
+/// 背景铺满至视口底沿、内容行下沿位于 `视口高 − inset_bottom`。
+#[allow(clippy::too_many_arguments)]
+pub fn bottom_tabs_with_inset<const N: usize>(
     ui: &mut Ui<N>,
     parent: NodeId,
     t: &Tokens,
     items: &[NavItem<'_>],
     active: usize,
+    inset_bottom: u32,
+    bg_override: Option<Color>,
+    with_bg_layer: bool,
 ) -> Result<BottomTabs, UiError> {
     let n = items.len();
-    if n == 0 || n > TABS_MAX {
+    if n == 0 || n > TABS_MAX || active >= n {
         return Err(UiError::NodeBad);
     }
-    let frame = ui.add(
-        parent,
+    let idle_bg = bg_override.unwrap_or(t.bg_page);
+    let total_h = BOTTOMTABS_H.saturating_add(inset_bottom);
+    let (outer_frame, bg, bar_parent, needs_pad) = if inset_bottom > 0 || with_bg_layer {
+        let frame = ui.add(
+            parent,
+            vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: Some(total_h), cross: CrossAlign::Stretch })),
+        )?;
+        let layers = stack(ui, frame)?;
+        let bg_rect = ui.add(
+            layers,
+            vspec(ViewKind::Rect, Props::Rect(RectProps { radius: 0, bg: idle_bg, w: None, h: None })),
+        )?;
+        if inset_bottom > 0 {
+            let inner = ui.add(
+                layers,
+                vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: Some(total_h), cross: CrossAlign::Stretch })),
+            )?;
+            (Some(frame), Some(bg_rect), inner, true)
+        } else {
+            (Some(frame), Some(bg_rect), layers, false)
+        }
+    } else {
+        (None, None, parent, false)
+    };
+    let bar = ui.add(
+        bar_parent,
         vspec(ViewKind::Grid, Props::Grid(GridProps {
             cols: n as u8,
             rows: 1,
@@ -951,15 +1384,17 @@ pub fn bottom_tabs<const N: usize>(
             h: Some(BOTTOMTABS_H),
         })),
     )?;
+    let frame = outer_frame.unwrap_or(bar);
     let mut cells = [None; TABS_MAX];
     for (i, it) in items.iter().enumerate() {
         let on = i == active;
         let fg = if on { t.brand } else { t.font_secondary };
-        let cell = stack(ui, frame)?;
-        let bg = ui.add(
+        let cell = stack(ui, bar)?;
+        let cell_bg = ui.add(
             cell,
-            vspec(ViewKind::Rect, Props::Rect(RectProps { radius: 0, 
-                bg: if on { dim_accent(*t) } else { t.bg_page },
+            vspec(ViewKind::Rect, Props::Rect(RectProps {
+                radius: 0,
+                bg: if on { dim_accent(*t) } else { idle_bg },
                 w: None,
                 h: None, // 面层零内在（stack max 铁则）
             })),
@@ -981,7 +1416,8 @@ pub fn bottom_tabs<const N: usize>(
         let label = ui.add(col, text_spec(fg, None, FontSize::S16x32, it.label)?)?;
         a11y(ui, label, crate::ROLE_BUTTON, it.label);
         cells[i] = Some(Cell {
-            bg,
+            bg: cell_bg,
+            col,
             icon: Some(icon),
             icon_id: Some(it.icon),
             icon_sz: ICON_SZ,
@@ -989,7 +1425,110 @@ pub fn bottom_tabs<const N: usize>(
             text: buf,
         });
     }
-    Ok(BottomTabs { frame, cells, n, active, tokens: *t, state: ItemState::Normal })
+    if needs_pad {
+        spacer(ui, bar_parent, 1, inset_bottom)?;
+    }
+    Ok(BottomTabs { frame, bg, bar, cells, n, active, tokens: *t, idle_bg, cell_radius: 0, state: ItemState::Normal })
+}
+
+/// 悬浮胶囊底栏配方：外框圆角胶囊 [`FLOATING_BAR_RADIUS`]，内格选中高亮同半径胶囊，
+/// 不在四角戳出直角；用于 [`BottomBarStyle::Floating`]。
+pub fn bottom_tabs_floating<const N: usize>(
+    ui: &mut Ui<N>,
+    parent: NodeId,
+    t: &Tokens,
+    items: &[NavItem<'_>],
+    active: usize,
+    bg_override: Option<Color>,
+) -> Result<BottomTabs, UiError> {
+    let n = items.len();
+    if n == 0 || n > TABS_MAX || active >= n {
+        return Err(UiError::NodeBad);
+    }
+    let idle_bg = bg_override.unwrap_or(t.bg_comp);
+    let r = FLOATING_BAR_RADIUS;
+    let frame = ui.add(
+        parent,
+        vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: Some(BOTTOMTABS_H), cross: CrossAlign::Stretch })),
+    )?;
+    let layers = stack(ui, frame)?;
+    let bg_rect = ui.add(
+        layers,
+        vspec(ViewKind::Rect, Props::Rect(RectProps { radius: r, bg: idle_bg, w: None, h: None })),
+    )?;
+    let bar = ui.add(
+        layers,
+        vspec(ViewKind::Grid, Props::Grid(GridProps {
+            cols: n as u8,
+            rows: 1,
+            gap: 0,
+            cross: CrossAlign::Stretch,
+            w: None,
+            h: Some(BOTTOMTABS_H),
+        })),
+    )?;
+    let mut cells = [None; TABS_MAX];
+    for (i, it) in items.iter().enumerate() {
+        let on = i == active;
+        let fg = if on { t.brand } else { t.font_secondary };
+        let cell = stack(ui, bar)?;
+        let cell_bg = ui.add(
+            cell,
+            vspec(ViewKind::Rect, Props::Rect(RectProps {
+                radius: r,
+                bg: if on { dim_accent(*t) } else { idle_bg },
+                w: None,
+                h: None,
+            })),
+        )?;
+        let col = ui.add(
+            cell,
+            vspec(ViewKind::Col, Props::Col(ColProps {
+                gap: 0,
+                w: None,
+                h: Some(BOTTOMTABS_H),
+                cross: CrossAlign::Center,
+            })),
+        )?;
+        spacer(ui, col, 1, (BOTTOMTABS_H - (ICON_SZ + 8 + 32)) / 2)?;
+        let icon = ui.add(col, icon_spec(it.icon, fg, ICON_SZ, ICON_SZ))?;
+        spacer(ui, col, 1, 8)?;
+        let buf = TextBuf::new(it.label)?;
+        let label = ui.add(col, text_spec(fg, None, FontSize::S16x32, it.label)?)?;
+        a11y(ui, label, crate::ROLE_BUTTON, it.label);
+        cells[i] = Some(Cell {
+            bg: cell_bg,
+            col,
+            icon: Some(icon),
+            icon_id: Some(it.icon),
+            icon_sz: ICON_SZ,
+            label,
+            text: buf,
+        });
+    }
+    Ok(BottomTabs {
+        frame,
+        bg: Some(bg_rect),
+        bar,
+        cells,
+        n,
+        active,
+        tokens: *t,
+        idle_bg,
+        cell_radius: r,
+        state: ItemState::Normal,
+    })
+}
+
+/// BottomTabs 配方（items 空/越帽 → `NodeBad` loud；`inset_bottom = 0` 薄别名）。
+pub fn bottom_tabs<const N: usize>(
+    ui: &mut Ui<N>,
+    parent: NodeId,
+    t: &Tokens,
+    items: &[NavItem<'_>],
+    active: usize,
+) -> Result<BottomTabs, UiError> {
+    bottom_tabs_with_inset(ui, parent, t, items, active, 0, None, false)
 }
 
 // ---------- 列表件（源 kit/list.rs 移植——Card/Collapse kind 容器化） ----------
@@ -1303,8 +1842,9 @@ impl SwipeItem {
         self.open
     }
 
-    /// 直落开/关（无动画语义变体：起吸附）。
+    /// 直落开/关（无动画语义变体：起吸附；若正在拖动则一并取消）。
     pub fn set_open<const N: usize>(&mut self, ui: &mut Ui<N>, open: bool) {
+        self.dragging = false;
         self.begin_snap(ui, open);
     }
 
@@ -1449,11 +1989,11 @@ impl DragReorder {
     pub fn on_msg<const N: usize>(&mut self, ui: &mut Ui<N>, msg: &crate::desc::Msg) -> bool {
         use crate::desc::Msg;
         match msg {
-            Msg::DragStart { axis, y, .. } => {
+            Msg::DragStart { axis, x, y, .. } => {
                 if *axis != crate::desc::Axis::Y {
                     return false;
                 }
-                let Some(row) = self.row_at(ui, *y) else { return false };
+                let Some(row) = self.row_at(ui, *x, *y) else { return false };
                 let idx = self.slots[row];
                 self.drag = Some(Drag { idx, y0: *y, base_ofs: (row as i32 - idx as i32) * self.item_h });
                 true
@@ -1522,25 +2062,45 @@ impl DragReorder {
         self.slots.iter().position(|&s| s == idx).unwrap_or(idx)
     }
 
-    /// 槽移位：拖项 home → target，区间项逆步进；移位项 set_offset 贴新槽。
+    /// 槽移位：拖项 home → target，区间项逆步进（向下拖正序前移、向上拖逆序后移，
+    /// 避免正序覆写丢项与末槽 +1 越界）；移位项 set_offset 贴新槽。
     fn shift<const N: usize>(&mut self, ui: &mut Ui<N>, idx: usize, home: usize, target: usize) {
-        let step = if target > home { -1i32 } else { 1i32 };
-        let (lo, hi) = if target > home { (home + 1, target) } else { (target, home) };
-        for s in lo..=hi {
-            let moved = self.slots[s];
-            self.slots[(s as i32 + step) as usize] = moved;
-            if let Some(n) = self.items[moved] {
-                let new_slot = (s as i32 + step) as usize;
-                let _ = ui.set_offset(n, 0, (new_slot as i32 - moved as i32) * self.item_h);
+        if target > home {
+            for s in (home + 1)..=target {
+                let moved = self.slots[s];
+                let new_slot = s - 1;
+                self.slots[new_slot] = moved;
+                if let Some(n) = self.items[moved] {
+                    let _ = ui.set_offset(n, 0, (new_slot as i32 - moved as i32) * self.item_h);
+                }
+            }
+        } else {
+            for s in (target..home).rev() {
+                let moved = self.slots[s];
+                let new_slot = s + 1;
+                self.slots[new_slot] = moved;
+                if let Some(n) = self.items[moved] {
+                    let _ = ui.set_offset(n, 0, (new_slot as i32 - moved as i32) * self.item_h);
+                }
             }
         }
         self.slots[target] = idx;
     }
 
-    fn row_at<const N: usize>(&self, ui: &Ui<N>, y: u32) -> Option<usize> {
+    /// 行号判定（纵拖几何命中 = 容器 bounds 内）：横坐标须落在容器的绝对界内
+    /// （含 offset）——起拖在容器旁边（同一行高、不同横区）的竖拖不劫持重排。
+    fn row_at<const N: usize>(&self, ui: &Ui<N>, x: u32, y: u32) -> Option<usize> {
+        if self.n == 0 || self.item_h <= 0 {
+            return None;
+        }
         let b = ui.bounds(self.container).ok()?;
+        let x0 = b.x as i64;
+        let x1 = x0 + (b.w as i64).max(0);
+        if (x as i64) < x0 || (x as i64) >= x1 {
+            return None;
+        }
         let rel = y as i64 - b.y as i64;
-        if rel < 0 || self.n == 0 {
+        if rel < 0 {
             return None;
         }
         let row = (rel / self.item_h as i64) as usize;
@@ -1814,8 +2374,9 @@ impl Sheet {
         self.open
     }
 
-    /// 直落开/关（起吸附）。
+    /// 直落开/关（起吸附；若正在拖动则一并取消）。
     pub fn set_open<const N: usize>(&mut self, _ui: &mut Ui<N>, open: bool) {
+        self.dragging = false;
         self.begin_slide(open);
     }
 
@@ -1901,18 +2462,19 @@ impl Drawer {
                 if *axis != crate::desc::Axis::X {
                     return false;
                 }
-                let (x, y) = (*x as i32, *y);
-                if !self.open && x > DRAWER_EDGE_PX as i32 {
-                    return false; // 闭合态：左缘边域起拖才开
-                }
-                if !self.in_strip(ui, x.max(0) as u32, y) {
+                let Ok(fb) = ui.bounds(self.frame) else { return false };
+                if !self.in_strip(ui, *x, *y) {
                     return false;
                 }
+                if !self.open && (*x as i64) > (fb.x as i64) + DRAWER_EDGE_PX as i64 {
+                    return false; // 闭合态：相对 frame 左缘的边域起拖才开
+                }
+                let sx = i32::try_from(*x).unwrap_or(i32::MAX);
                 self.slide = None;
                 self.dragging = true;
                 self.base_ox = self.ox;
-                self.x0 = x;
-                self.last_x = x;
+                self.x0 = sx;
+                self.last_x = sx;
                 true
             }
             Msg::DragMove { x, .. } => {
@@ -1982,8 +2544,9 @@ impl Drawer {
         self.open
     }
 
-    /// 直落开/关（起吸附）。
+    /// 直落开/关（起吸附；若正在拖动则一并取消）。
     pub fn set_open<const N: usize>(&mut self, _ui: &mut Ui<N>, open: bool) {
+        self.dragging = false;
         self.begin_slide(open);
     }
 
@@ -2059,7 +2622,7 @@ impl Refresh {
         use crate::desc::Msg;
         match msg {
             Msg::DragStart { axis, x, y, .. } => {
-                if *axis != crate::desc::Axis::Y || !self.in_strip(ui, *x, *y) {
+                if *axis != crate::desc::Axis::Y || self.refreshing || !self.in_strip(ui, *x, *y) {
                     return false;
                 }
                 self.pulling = true;
@@ -2147,9 +2710,12 @@ impl Refresh {
 fn in_bounds<const N: usize>(ui: &Ui<N>, node: NodeId, x: u32, y: u32) -> bool {
     match ui.bounds(node) {
         Ok(b) => {
-            let (x0, y0) = (b.x.max(0) as u32, b.y.max(0) as u32);
-            let (x1, y1) = ((b.x + b.w).max(0) as u32, (b.y + b.h).max(0) as u32);
-            x >= x0 && x < x1 && y >= y0 && y < y1
+            // 右/下沿在 i64 里求和（与 hit::hit_walk 同口径）：x/y 与 w/h 各可到 i32 顶值，
+            // 裸 i32 加在调试构建 panic、发布构建回绕成负导致命中面失效。
+            let (px, py) = (x as i64, y as i64);
+            let (x0, y0) = (b.x as i64, b.y as i64);
+            let (x1, y1) = (x0 + (b.w as i64).max(0), y0 + (b.h as i64).max(0));
+            px >= x0 && px < x1 && py >= y0 && py < y1
         }
         Err(_) => false,
     }
@@ -2355,7 +2921,9 @@ mod tests {
         let a0 = ui.bounds(tb.actions[0].unwrap()).unwrap();
         let a1 = ui.bounds(tb.actions[1].unwrap()).unwrap();
         assert_eq!((a0.w, a0.h), (72, 72), "动作位 24vp 方寸");
-        assert_eq!(a1.x - a0.x, 72 + 24, "动作位随标题顺排（缝 8vp——v1 无 flex）");
+        // 钉右缘：末位离右沿 16vp（48px）；两枚之间缝 8vp（24px）。
+        assert_eq!((a1.x + a1.w, a0.x), (1080 - 48, 1080 - 48 - 72 - 24 - 72), "动作位钉右缘");
+        assert_eq!(a1.x - (a0.x + a0.w), 24, "动作位之间缝 8vp");
         assert!(tb.actions[2].is_none());
     }
 
@@ -3025,6 +3593,340 @@ mod tests {
         let t: Tk = Tokens::pick(Theme::Light);
         assert_eq!(t.brand, crate::theme::BRAND);
     }
+
+    /// 向上拖排（target < home）：区间须逆序后移，不可正序覆写丢项，也不能在满容末项上越界 panic。
+    #[test]
+    fn drag_reorder_upward_drag_preserves_permutation_and_full_cap_no_oob() {
+        let (mut ui, root) = host();
+        let mut dr = DragReorder::attach(&mut ui, root, 144).unwrap();
+        let mut ids = [NodeId(0); 3];
+        for i in 0..3 {
+            ids[i] = dr
+                .add_item(&mut ui, rect(Color { r: 40, g: 40, b: 40 }, Some(1080), Some(144)), 5)
+                .unwrap();
+        }
+        ui.layout();
+        let c = dr.container;
+        // 项 2 在 y=288..432，向上拖到槽 0（y=40）。
+        assert!(dr.on_msg(&mut ui, &Msg::DragStart { node: c, axis: crate::desc::Axis::Y, x: 100, y: 360 }));
+        assert!(dr.on_msg(&mut ui, &Msg::DragMove { node: c, x: 100, y: 40, resampled: false }));
+        assert!(dr.on_msg(&mut ui, &Msg::DragEnd { node: c, vx: 0, vy: 0 }));
+        let mut order = [0usize; 3];
+        assert_eq!(dr.order(&mut order), 3);
+        assert_eq!(order, [2, 0, 1], "upward drag must preserve permutation");
+        assert_eq!(ui.bounds(ids[2]).unwrap().y, 0);
+        assert_eq!(ui.bounds(ids[0]).unwrap().y, 144);
+        assert_eq!(ui.bounds(ids[1]).unwrap().y, 288);
+
+        // 满 REORDER_MAX（8）项时把末项（槽 7）向上拖到槽 0：不可越界 panic 且置换完整。
+        let (mut ui2, root2) = host();
+        let mut full = DragReorder::attach(&mut ui2, root2, 40).unwrap();
+        for _ in 0..REORDER_MAX {
+            full.add_item(&mut ui2, rect(Color { r: 30, g: 30, b: 30 }, Some(1080), Some(40)), 1).unwrap();
+        }
+        ui2.layout();
+        let c2 = full.container;
+        let last_y = ((REORDER_MAX - 1) as u32) * 40 + 20;
+        assert!(full.on_msg(&mut ui2, &Msg::DragStart { node: c2, axis: crate::desc::Axis::Y, x: 50, y: last_y }));
+        assert!(full.on_msg(&mut ui2, &Msg::DragMove { node: c2, x: 50, y: 10, resampled: false }));
+        assert!(full.on_msg(&mut ui2, &Msg::DragEnd { node: c2, vx: 0, vy: 0 }));
+        let mut full_order = [0usize; REORDER_MAX];
+        assert_eq!(full.order(&mut full_order), REORDER_MAX);
+        assert_eq!(full_order[0], REORDER_MAX - 1);
+        for s in 1..REORDER_MAX {
+            assert_eq!(full_order[s], s - 1, "slot {s}");
+        }
+
+        // item_h == 0：不除零 panic，拒收拖拽。
+        let (mut ui3, root3) = host();
+        let mut zero = DragReorder::attach(&mut ui3, root3, 0).unwrap();
+        zero.add_item(&mut ui3, rect(Color { r: 0, g: 0, b: 0 }, Some(100), Some(10)), 1).unwrap();
+        ui3.layout();
+        assert!(!zero.on_msg(&mut ui3, &Msg::DragStart { node: zero.container, axis: crate::desc::Axis::Y, x: 10, y: 5 }));
+    }
+
+    /// NavHost 过渡途中连续 push / pop 不可冻结旧页在屏外或漏掉已弹出的页；重新 attach 清残态。
+    #[test]
+    fn nav_host_overlapping_transitions_and_reattach_do_not_leak_pages() {
+        let (mut ui, root) = host();
+        let mut nav = NavHost::new();
+        let frame = nav.attach(&mut ui, root).unwrap();
+        let mk_page = |ui: &mut UiMain| {
+            ui.add(frame, vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: Some(1080), h: Some(400), cross: CrossAlign::Stretch })))
+                .unwrap()
+        };
+        let p1 = mk_page(&mut ui);
+        let p2 = mk_page(&mut ui);
+        let p3 = mk_page(&mut ui);
+        // 连续入栈：p1 还没跑完过渡就推 p2，p1 须先落位到 0 而不是冻在屏外 1080。
+        nav.push(&mut ui, p1).unwrap();
+        nav.push(&mut ui, p2).unwrap();
+        assert_eq!(ui.bounds(p1).unwrap().x, 0, "interrupted push settles prior page at x=0");
+        assert_eq!(ui.bounds(p2).unwrap().x, 1080);
+        assert!(nav.tick(&mut ui, 0));
+        assert!(nav.tick(&mut ui, NAV_ANIM_NS));
+        assert_eq!(ui.bounds(p2).unwrap().x, 0);
+
+        // 连续出栈：p2 过渡中再 pop p1，两张弹出页都必须经 take_popped 移交宿主（不漏 p2）。
+        assert!(nav.pop(&mut ui));
+        assert!(nav.tick(&mut ui, 1_000_000));
+        assert!(nav.pop(&mut ui));
+        assert_eq!(nav.take_popped(), Some(p2), "first popped page must not be lost");
+        assert!(nav.tick(&mut ui, 2_000_000));
+        assert!(nav.tick(&mut ui, 2_000_000 + NAV_ANIM_NS));
+        assert_eq!(nav.take_popped(), Some(p1), "second popped page delivered after anim");
+        assert_eq!(nav.take_popped(), None);
+
+        // 出栈途中再 push 新页：被弹出的页照样移交，新页正常滑入。
+        nav.push(&mut ui, p3).unwrap();
+        assert!(nav.tick(&mut ui, 10_000_000));
+        assert!(nav.tick(&mut ui, 10_000_000 + NAV_ANIM_NS));
+        assert!(nav.pop(&mut ui));
+        let p4 = mk_page(&mut ui);
+        nav.push(&mut ui, p4).unwrap();
+        assert_eq!(nav.take_popped(), Some(p3), "pop interrupted by push still hands over popped page");
+
+        // 重新 attach 清空在飞动画与待取弹出页。
+        let _frame2 = nav.attach(&mut ui, root).unwrap();
+        assert!(!nav.tick(&mut ui, 20_000_000), "reattach clears in-flight anim");
+        assert_eq!(nav.take_popped(), None, "reattach clears popped queue");
+    }
+
+    /// 刷新进行中再次下拉或取消不得重复触发，也不得把驻留中的指示器拉回藏起。
+    #[test]
+    fn refresh_ignores_pulls_while_already_refreshing() {
+        let (mut ui, root) = host();
+        let mut rf = Refresh::attach(&mut ui, root, &tok(), 7).unwrap();
+        ui.add(rf.content, rect(Color { r: 255, g: 255, b: 255 }, Some(1080), Some(800))).unwrap();
+        ui.layout();
+        let f = rf.node;
+        assert!(rf.on_msg(&mut ui, &Msg::DragStart { node: f, axis: crate::desc::Axis::Y, x: 100, y: 200 }));
+        assert!(rf.on_msg(&mut ui, &Msg::DragMove { node: f, x: 100, y: 350, resampled: false }));
+        assert!(rf.on_msg(&mut ui, &Msg::DragEnd { node: f, vx: 0, vy: 0 }));
+        assert!(rf.is_refreshing());
+        assert_eq!(ui.bounds(rf.indicator).unwrap().y, 0);
+
+        // 正在刷新时再拉一次超过阈值：DragStart 拒收，不重触、不藏指示器。
+        assert!(!rf.on_msg(&mut ui, &Msg::DragStart { node: f, axis: crate::desc::Axis::Y, x: 100, y: 200 }), "ignore pull while refreshing");
+        assert!(!rf.on_msg(&mut ui, &Msg::DragMove { node: f, x: 100, y: 360, resampled: false }));
+        assert!(!rf.on_msg(&mut ui, &Msg::DragEnd { node: f, vx: 0, vy: 0 }), "must not re-fire refresh");
+        assert!(rf.is_refreshing());
+        assert_eq!(ui.bounds(rf.indicator).unwrap().y, 0, "indicator stays visible while refreshing");
+    }
+
+    #[test]
+    fn tab_bar_seg_and_bottom_tabs_hit_cell_col_anywhere_in_cell() {
+        // TabBar edge tap hits cell content Col and must still map to tab index.
+        let (mut ui, root) = host();
+        let bar = tab_bar(&mut ui, root, &tok(), &[b"A", b"B", b"C"], 0).unwrap();
+        ui.layout();
+        let bf = ui.bounds(bar.frame).unwrap();
+        let cw = bf.w / 3;
+        for i in 0..3 {
+            let hit = ui.node_at((bf.x + i as i32 * cw + 4) as u32, (bf.y + 4) as u32).unwrap();
+            assert_eq!(bar.hit(hit), Some(i), "TabBar cell {i} edge tap must hit");
+        }
+
+        // Seg edge tap hits cell content Col and must still map to segment index.
+        let (mut ui, root) = host();
+        let s = seg(&mut ui, root, &tok(), &[b"X", b"Y"], 0).unwrap();
+        ui.layout();
+        let sf = ui.bounds(s.frame).unwrap();
+        let sw = sf.w / 2;
+        for i in 0..2 {
+            let hit = ui.node_at((sf.x + i as i32 * sw + 4) as u32, (sf.y + 4) as u32).unwrap();
+            assert_eq!(s.hit(hit), Some(i), "Seg cell {i} edge tap must hit");
+        }
+
+        // BottomTabs (docked and floating) edge taps hit cell content Col and must map to index.
+        let items = [
+            NavItem { icon: icons::HOME, label: b"Home" },
+            NavItem { icon: icons::SETTINGS, label: b"Set" },
+        ];
+        for floating in [false, true] {
+            let (mut ui, root) = host();
+            let bt = if floating {
+                bottom_tabs_floating(&mut ui, root, &tok(), &items, 0, None).unwrap()
+            } else {
+                bottom_tabs(&mut ui, root, &tok(), &items, 0).unwrap()
+            };
+            ui.layout();
+            let bbar = ui.bounds(bt.bar).unwrap();
+            let bw = bbar.w / 2;
+            for i in 0..2 {
+                let hit = ui.node_at((bbar.x + i as i32 * bw + 4) as u32, (bbar.y + 4) as u32).unwrap();
+                assert_eq!(bt.hit(hit), Some(i), "BottomTabs floating={floating} cell {i} edge tap must hit");
+            }
+        }
+    }
+
+    #[test]
+    fn tab_bar_seg_and_bottom_tabs_reject_out_of_range_active() {
+        let (mut ui, root) = host();
+        let items = [
+            NavItem { icon: icons::HOME, label: b"Home" },
+            NavItem { icon: icons::SETTINGS, label: b"Set" },
+        ];
+        assert_eq!(tab_bar(&mut ui, root, &tok(), &[b"A", b"B"], 2).unwrap_err(), UiError::NodeBad);
+        assert_eq!(tab_bar(&mut ui, root, &tok(), &[b"A"], 99).unwrap_err(), UiError::NodeBad);
+        assert_eq!(seg(&mut ui, root, &tok(), &[b"X", b"Y"], 2).unwrap_err(), UiError::NodeBad);
+        assert_eq!(bottom_tabs(&mut ui, root, &tok(), &items, 2).unwrap_err(), UiError::NodeBad);
+        assert_eq!(
+            bottom_tabs_floating(&mut ui, root, &tok(), &items, 2, None).unwrap_err(),
+            UiError::NodeBad
+        );
+    }
+
+    #[test]
+    fn drawer_edge_gate_uses_frame_left_edge_and_no_u32_wrap() {
+        let (mut ui, root) = host();
+        let holder = stack(&mut ui, root).unwrap();
+        ui.set_offset(holder, 100, 0).unwrap();
+        let mut dr = Drawer::attach(&mut ui, holder, &tok(), 288, 800).unwrap();
+        ui.layout();
+        // Frame starts at x=100; drag at x=120 is 20px from frame left edge (inside DRAWER_EDGE_PX).
+        assert!(
+            dr.on_msg(&mut ui, &Msg::DragStart { node: dr.frame, axis: crate::desc::Axis::X, x: 120, y: 100 }),
+            "drag within DRAWER_EDGE_PX of frame.x=100 must be accepted"
+        );
+        assert!(dr.on_msg(&mut ui, &Msg::Cancel { node: dr.frame }));
+        // Drag at x=200 is 100px from frame left edge (outside DRAWER_EDGE_PX).
+        assert!(
+            !dr.on_msg(&mut ui, &Msg::DragStart { node: dr.frame, axis: crate::desc::Axis::X, x: 200, y: 100 }),
+            "drag beyond DRAWER_EDGE_PX of frame.x=100 must be rejected"
+        );
+        // u32::MAX must not wrap negative via `as i32` and bypass the edge gate.
+        assert!(
+            !dr.on_msg(&mut ui, &Msg::DragStart { node: dr.frame, axis: crate::desc::Axis::X, x: u32::MAX, y: 100 }),
+            "u32::MAX must not bypass edge gate"
+        );
+    }
+
+    #[test]
+    fn set_open_cancels_in_progress_drag_on_sheet_drawer_and_swipe_item() {
+        // Sheet: start drag -> programmatic set_open(false) -> stale DragMove/DragEnd ignored.
+        let (mut ui, root) = host();
+        let mut sh = Sheet::attach(&mut ui, root, &tok(), 1080, 400).unwrap();
+        ui.layout();
+        sh.set_open(&mut ui, true);
+        assert!(sh.tick(&mut ui, 0));
+        assert!(sh.tick(&mut ui, SNAP_DUR_NS));
+        assert!(sh.on_msg(&mut ui, &Msg::DragStart { node: sh.panel, axis: crate::desc::Axis::Y, x: 100, y: 50 }));
+        sh.set_open(&mut ui, false);
+        assert!(!sh.on_msg(&mut ui, &Msg::DragMove { node: sh.panel, x: 100, y: 60, resampled: false }), "Sheet stale drag move must be ignored");
+        assert!(!sh.on_msg(&mut ui, &Msg::DragEnd { node: sh.panel, vx: 0, vy: -1000 }), "Sheet stale drag end must not reopen");
+        assert!(!sh.is_open());
+
+        // Drawer: start drag -> programmatic set_open(true) -> stale DragMove/DragEnd ignored.
+        let (mut ui, root) = host();
+        let mut dr = Drawer::attach(&mut ui, root, &tok(), 288, 800).unwrap();
+        ui.layout();
+        assert!(dr.on_msg(&mut ui, &Msg::DragStart { node: dr.frame, axis: crate::desc::Axis::X, x: 10, y: 100 }));
+        dr.set_open(&mut ui, true);
+        assert!(!dr.on_msg(&mut ui, &Msg::DragMove { node: dr.frame, x: 20, y: 100, resampled: false }), "Drawer stale drag move must be ignored");
+        assert!(!dr.on_msg(&mut ui, &Msg::DragEnd { node: dr.frame, vx: -1000, vy: 0 }), "Drawer stale drag end must not close");
+        assert!(dr.is_open());
+
+        // SwipeItem: start drag -> programmatic set_open(true) -> stale DragMove/DragEnd ignored.
+        let (mut ui, root) = host();
+        let mut si = SwipeItem::attach(&mut ui, root, &tok(), 1080, 2, 9).unwrap();
+        ui.layout();
+        assert!(si.on_msg(&mut ui, &Msg::DragStart { node: si.frame, axis: crate::desc::Axis::X, x: 500, y: 50 }));
+        si.set_open(&mut ui, true);
+        assert!(!si.on_msg(&mut ui, &Msg::DragMove { node: si.frame, x: 520, y: 50, resampled: false }), "SwipeItem stale drag move must be ignored");
+        assert!(!si.on_msg(&mut ui, &Msg::DragEnd { node: si.frame, vx: 1000, vy: 0 }), "SwipeItem stale drag end must not close");
+        assert!(si.is_open());
+    }
+
+    /// 大档页签条：返回的页位节点是整格的命中面——指示条、图标、标签与四周留白上点下去，命中的都是页位本身
+    /// （消费面按返回的节点号分派点击）。
+    #[test]
+    fn bottom_tabs_slots_cell_is_the_hit_target_across_the_whole_tab() {
+        let (mut ui, root) = host();
+        let slots = [
+            TabSlot { icon: icons::HOME, label: b"Home", selected: true },
+            TabSlot { icon: icons::GRID, label: b"Apps", selected: false },
+            TabSlot { icon: icons::SETTINGS, label: b"Set", selected: false },
+        ];
+        let cells = bottom_tabs_slots(&mut ui, root, &slots).unwrap();
+        ui.layout();
+        for (i, &c) in cells.iter().enumerate().take(3) {
+            let b = ui.bounds(c).unwrap();
+            assert_eq!((b.w, b.h), (360, BOTTOMTABS_H as i32), "cell size matches equal-width tab");
+            // Cover indicator/spacer (y+2), icon (y+40), label (y+88), and cell blanks.
+            for (dx, dy) in [(180i32, 2i32), (180, 40), (180, 88), (18, 136), (342, 7)] {
+                let x = (b.x + dx) as u32;
+                let y = (b.y + dy) as u32;
+                assert_eq!(ui.node_at(x, y), Some(c), "tab {i} hit at ({x},{y}) must return cell");
+            }
+        }
+    }
+
+    /// 大档页签条的项数域：零项与超过返回数组的 8 格都拒（原先超过 8 项写下标越界 panic）。
+    #[test]
+    fn bottom_tabs_slots_reject_empty_and_over_eight() {
+        let (mut ui, root) = host();
+        let slot = TabSlot { icon: icons::HOME, label: b"Home", selected: false };
+        assert_eq!(bottom_tabs_slots(&mut ui, root, &[]).unwrap_err(), UiError::NodeBad, "empty slots");
+        let nine = [slot; 9];
+        assert_eq!(bottom_tabs_slots(&mut ui, root, &nine).unwrap_err(), UiError::NodeBad, "nine slots exceed cap");
+        let eight = [slot; 8];
+        assert!(bottom_tabs_slots(&mut ui, root, &eight).is_ok(), "eight slots accepted");
+    }
+
+    /// 拖拽重排的起拖判定要认横坐标：竖拖起在容器同一行高、却落在容器左右横界之外的位置上
+    /// （容器偏移或不满宽、旁边是别的件），原先只判纵坐标就把手势劫持去重排。
+    #[test]
+    fn drag_reorder_ignores_vertical_drag_start_outside_container_width() {
+        let (mut ui, root) = host();
+        let row = ui
+            .add(
+                root,
+                vspec(ViewKind::Row, Props::Row(RowProps { gap: 0, w: None, h: None, cross: CrossAlign::Start })),
+            )
+            .unwrap();
+        spacer(&mut ui, row, 200, 1).unwrap();
+        let mut dr = DragReorder::attach(&mut ui, row, 144).unwrap();
+        for _ in 0..3 {
+            dr.add_item(&mut ui, rect(Color { r: 40, g: 40, b: 40 }, Some(360), Some(144)), 5).unwrap();
+        }
+        ui.add(row, rect(Color { r: 0, g: 0, b: 0 }, Some(520), Some(432))).unwrap();
+        ui.layout();
+        let b = ui.bounds(dr.container).unwrap();
+        assert_eq!((b.x, b.w), (200, 360), "container spans x=200..560");
+        let c = dr.container;
+        // Inside container horizontal bounds: accepted at both left and right edges.
+        assert!(dr.on_msg(&mut ui, &Msg::DragStart { node: c, axis: crate::desc::Axis::Y, x: 200, y: 72 }));
+        assert!(dr.on_msg(&mut ui, &Msg::DragEnd { node: c, vx: 0, vy: 0 }));
+        assert!(dr.on_msg(&mut ui, &Msg::DragStart { node: c, axis: crate::desc::Axis::Y, x: 559, y: 72 }));
+        assert!(dr.on_msg(&mut ui, &Msg::DragEnd { node: c, vx: 0, vy: 0 }));
+        dr.reset_offsets(&mut ui);
+        // Outside left and right edges (same row y): must be rejected.
+        assert!(!dr.on_msg(&mut ui, &Msg::DragStart { node: c, axis: crate::desc::Axis::Y, x: 199, y: 72 }));
+        assert!(!dr.on_msg(&mut ui, &Msg::DragStart { node: c, axis: crate::desc::Axis::Y, x: 560, y: 72 }));
+        assert!(!dr.on_msg(&mut ui, &Msg::DragStart { node: c, axis: crate::desc::Axis::Y, x: 900, y: 216 }));
+        assert!(!dr.on_msg(&mut ui, &Msg::DragMove { node: c, x: 900, y: 400, resampled: false }));
+        assert!(!dr.on_msg(&mut ui, &Msg::DragEnd { node: c, vx: 0, vy: 0 }));
+        let mut order = [0usize; 3];
+        assert_eq!(dr.order(&mut order), 3);
+        assert_eq!(order, [0, 1, 2], "outside vertical drag must not reorder");
+    }
+
+    /// 几何命中小工具的右/下沿求和不得溢出：节点横/纵坐标逼近 i32 顶值时原先裸 `i32`
+    /// 相加在调试构建 panic、发布构建回绕成负后整条命中面失效。
+    #[test]
+    fn in_bounds_sums_far_edges_in_i64_without_overflow() {
+        let (mut ui, root) = host();
+        let n = ui.add(root, rect(Color { r: 0, g: 0, b: 0 }, Some(10), Some(10))).unwrap();
+        ui.layout();
+        ui.set_offset(n, i32::MAX, 0).unwrap();
+        assert!(in_bounds(&ui, n, i32::MAX as u32, 5), "x at i32::MAX inside");
+        assert!(!in_bounds(&ui, n, (i32::MAX as u32) - 1, 5), "left of x0 outside");
+        assert!(!in_bounds(&ui, n, i32::MAX as u32, 10), "below y1 outside");
+        ui.set_offset(n, 0, i32::MAX).unwrap();
+        assert!(in_bounds(&ui, n, 5, i32::MAX as u32), "y at i32::MAX inside");
+        assert!(!in_bounds(&ui, n, 5, (i32::MAX as u32) - 1), "above y0 outside");
+    }
 }
 
 /// BottomTabs 页位（图标 + 标签竖排；选中态高亮）。
@@ -3046,9 +3948,13 @@ pub fn bottom_tabs_slots(
     parent: NodeId,
     slots: &[TabSlot],
 ) -> Result<[NodeId; 8], UiError> {
+    if slots.is_empty() || slots.len() > 8 {
+        return Err(UiError::NodeBad);
+    }
     let (vp_w, _) = ui.viewport();
+    let cell_w = vp_w / slots.len() as u32;
     // 底条：白底（非沉浸桌面页底色）+ 满宽 144px 高。
-        // 沉浸裁定（owner 2026-11-16）：白底 Rect 撤。
+    // 沉浸裁定（owner 2026-11-16）：白底 Rect 撤。
     let row = ui.add(
         parent,
         ViewSpec {
@@ -3072,14 +3978,16 @@ pub fn bottom_tabs_slots(
                 key: 0,
                 props: Props::Col(ColProps {
                     gap: 2,
-                    w: Some(vp_w / slots.len() as u32),
+                    w: Some(cell_w),
                     h: Some(BOTTOMTABS_H),
                     cross: CrossAlign::Center,
                 }),
             },
         )?;
-        // 选中指示条：顶 2vp 满格宽 brand 色横条。
-        if t.selected {
+        // 顶 2vp 指示条位：选中画 brand 色横条，未选用等高无视觉留白占位，保证
+        // 选中与未选中的图标/标签落在同一条基线；子件均设命中透明，整格点下去
+        // 命中的都是返回的页位节点（消费面按 cell 节点号分派点击）。
+        let ind = if t.selected {
             ui.add(
                 cell,
                 ViewSpec {
@@ -3087,16 +3995,19 @@ pub fn bottom_tabs_slots(
                     key: 0,
                     props: Props::Rect(RectProps {
                         bg: Color { r: 0x00, g: 0x7D, b: 0xFF },
-                        w: Some(vp_w / slots.len() as u32),
+                        w: Some(cell_w),
                         h: Some(2 * DENSITY),
                         radius: 0,
                     }),
                 },
-            )?;
-        }
+            )?
+        } else {
+            spacer(ui, cell, cell_w, 2 * DENSITY)?
+        };
+        ui.set_hit_transparent(ind, true)?;
         // 图标 24vp（43ee844d7 误删补回——撤白底 Rect 时 Icon 节点被
         // 一并裹入删除，导致 big 档页签只剩文字无图标）。
-        let _tab_icon = ui.add(
+        let tab_icon = ui.add(
             cell,
             ViewSpec {
                 kind: ViewKind::Icon,
@@ -3109,23 +4020,25 @@ pub fn bottom_tabs_slots(
                 }),
             },
         )?;
+        ui.set_hit_transparent(tab_icon, true)?;
         // 标签 12vp（选中 = brand，未选 = 灰）。
         let label_color = if t.selected {
             Color { r: 0x00, g: 0x7D, b: 0xFF }
         } else {
             Color { r: 0x99, g: 0x99, b: 0x99 }
         };
-        ui.add(
+        let tab_label = ui.add(
             cell,
             ViewSpec {
                 kind: ViewKind::Text,
                 key: 0,
                 props: Props::Text(TextProps {
-                    style: TextStyle { fg: label_color, bg: None, scale: FontSize::S8x16 },
+                    style: TextStyle { fg: label_color, bg: None, scale: FontSize::S8x16, px_size: 0 },
                     text: TextBuf::new(t.label)?,
                 }),
             },
         )?;
+        ui.set_hit_transparent(tab_label, true)?;
         nodes[i] = cell;
     }
     Ok(nodes)

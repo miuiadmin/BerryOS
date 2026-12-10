@@ -250,6 +250,8 @@ NO_GATE_SYSCALLS = {
     "process_get_exit_code",  # 对象几何非内容：need=0 惯例
     "thread_exit",            # 当前线程自退：零 handle
     "thread_sleep",           # 零 handle
+    "timer_set",              # 零 handle（当前线程 timer slack 三元组——CP-11
+                              # zx_timer_set 形；无对象几何非内容面）
     "thread_yield",           # 零 handle（等价内核 yield_now）
     "channel_create",         # 创建面：产物授位 SEND|RECV|DUPLICATE|TRANSFER 在册
     "event_create",           # 创建面：产物授位 SIGNAL|DUPLICATE|TRANSFER 在册
@@ -265,6 +267,7 @@ NO_GATE_SYSCALLS = {
     "cbox_drain",             # 诊断几何面 need=0 惯例零 handle（同 process_get_exit_code；黑匣子排液读面——快照非
                               # 消费、记录永驻槽位轮转；process_get_exit_code
                               # need=0 同惯例；cbox 刀 1，plans/cbox/design.md）
+    "cprng_draw",             # 零 handle（系统级密码学 CSPRNG 抽取面，Zircon zx_cprng_draw 同形）
 }
 
 
@@ -1014,7 +1017,18 @@ stage = "v1"
     # 35 号件 0x1C vmo_cache_op 加号（F0-4）随刀滚新：41/45/44/45→42/46/45/46
     # （nr_total/defined/registered/帽 各 +1——abi_gen 头注与 abi.toml nr_ceiling
     # 已同批滚至 46，本钉彼批漏更，CI-light selftest 红回补）。
-    check("在册四元组口径", (nt, nd, nr, nc) == (42, 46, 45, 46),
+    # 0x43 boot_event 加号（开机双模式，2026-11-30）随刀滚新：42/46/45/46→43/47/46/47
+    # （nr_total/defined/registered 各 +1，帽 46→47——号面触帽，abi.toml 的 nr_ceiling
+    # 与 abi_gen 头注同批滚；本钉同批滚，免得再走一遍 CI-light selftest 红回补）。
+    # Wave 0 W0-8c 0x89 cprng_draw 加号（2026-12-06）随刀滚新：43/47/46/47→44/48/47/48。
+    # API 1 防绕过底座 0x44 process_pledge 加号（2026-12-09）随刀滚新：44/48/47/48→45/49/48/49。
+    # Wave 2CJ 0x63 timer_set 升 v1（2026-12-09）随刀滚新：45/49/48/49→46/50/49/50。
+    # CP-14 0x64 process_stats 加号（2026-12-09）随刀滚新：46/50/49/50→47/51/50/51。
+    # CP-10 0x65 power_cap_commit 加号（2026-12-09）随刀滚新：47/51/50/51→48/52/51/52。
+    # CP-10 0x66 power_uclamp_commit 加号（2026-12-09）随刀滚新：48/52/51/52→49/53/52/53
+    # （彼批漏更此钉——abi.toml nr_total=49 已同刀滚、钉停在上一号；2026-12-10 合龙火车
+    # 03:14 班整班连坐后本地 test-host 实抓回补）。
+    check("在册四元组口径", (nt, nd, nr, nc) == (49, 53, 52, 53),
           f"got {(nt, nd, nr, nc)}")
     check("在册 wakesrc 空闲段活算", next_free_wakesrc(
         {w["name"]: eval_expr(w["expr"]) for w in real["wakesrc"]}) == 0x08)

@@ -6,7 +6,7 @@
   python3 tools/genhdfont.py --selftest   # 门禁自检（拒面 + 结构钉板；PIL 在位时重产对拍）
 
 默认读取 `user/berry-gfx/fonts/NotoSansCJKsc-Regular-ASCII.otf`，写出
-`user/berry-gfx/src/font_data_hd.rs`。设备仍只消费静态单色点阵；
+`user/berry-gfx/src/font_data_hd.rs`。这一档在设备上是静态单色点阵、不读字库；
 本脚本仅在宿主改字源/字号时手工运行，生成物随源入册。
 
 产物格式（FORMAT_VERSION 版本位钉）：
@@ -134,11 +134,11 @@ def build(font_path: Path) -> str:
 # ——此时跑 `python3 tools/genhdfont.py` 重产后 **有意识** 更新本值（连坐
 # 核对 berry-gfx FontAtlas32x48 消费面几何），防生成物静默换脸。
 # v2 位图段零漂移（advance 損烘焙不动位图）：本哈希不变——如实记录。
-GOLDEN_SHA256 = "57ec8c95b3cbcde25643d6adcb4fdaab8330c0261e9b1918511de90aca1e6b18"
+GOLDEN_SHA256 = "efd0c69b0c2ba6f8b5510db5956a937f263e758f1372f35e20c529e9af016990"
 
 # advance 段独立黄金哈希（95B 串接 sha256）：字源/字号变更必漂移，同上
 # 纪律有意识重钉。v2 首轮生成实测钉入（2026-11-13；位图段哈希零漂移）。
-GOLDEN_ADVANCE_SHA256 = "34cdbfb895f379feb9d6d95ba713e72c0eb9ac88af0b57b0f6bcb2a0ccdc2b2b"
+GOLDEN_ADVANCE_SHA256 = "47a02b751d7fd0040d728d8c08044c4d1131486651512942d5d5a310b5087a05"
 
 _ENTRY = re.compile(r"/\*\s*(\d+)\s+(\S+)\s*\*/\s*\[([^\]]*)\]")
 _ADV_ENTRY = re.compile(r"pub static ADVANCE_HD: \[u8; 95\] = \[(.*?)\];", re.S)

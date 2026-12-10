@@ -93,6 +93,8 @@ pub const CRC_OFF: usize = 16;
 pub const RSV2_OFF: usize = 20;
 
 /// blob magic（`"BTMB"` 的 u32 LE 立值）。
+pub mod warm;
+
 pub const BTMB_MAGIC: u32 = u32::from_le_bytes(*b"BTMB");
 
 // —— CRC32（§3.1：berry-sys 纯 raw syscall 镜像章程塞不得；本 crate 内嵌

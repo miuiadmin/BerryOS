@@ -16,7 +16,7 @@ use std::process::ExitCode;
 
 fn usage_fail(msg: &str) -> ExitCode {
     eprintln!("mkfat: {msg}");
-    eprintln!("用法：mkfat <out.img> [--fixture <path>] [--put <local>:<fat_path> ...] [--size-mib <N>] [--fat16]");
+    eprintln!("用法：mkfat <out.img> [--fixture <path>] [--data --size-mib <N>] [--put <local>:<fat_path> ...] [--size-mib <N>] [--fat16]");
     ExitCode::from(2)
 }
 
@@ -176,6 +176,7 @@ fn main() -> ExitCode {
     let mut put_specs: Vec<String> = Vec::new();
     let mut size_mib: Option<usize> = None;
     let mut fat16 = false;
+    let mut data_mode = false;
     let mut fixture_path: Option<String> = None;
     let mut pos: Vec<String> = Vec::new();
     let mut i = 0;
@@ -209,6 +210,10 @@ fn main() -> ExitCode {
                 fat16 = true;
                 i += 1;
             }
+            "--data" => {
+                data_mode = true;
+                i += 1;
+            }
             _ => {
                 pos.push(args[i].clone());
                 i += 1;
@@ -216,8 +221,55 @@ fn main() -> ExitCode {
         }
     }
     let Some(out_path) = pos.first().cloned() else {
-        return usage_fail("需要 <out.img> 位置参数（裸调/fixture 模式）或 --put 面");
+        return usage_fail("需要 <out.img> 位置参数（裸调/fixture 模式）或 --put/--data 面");
     };
+    if data_mode {
+        if fixture_path.is_some() || fat16 {
+            return usage_fail("--data 与 --fixture/--fat16 互斥（宽度按 --size-mib 自动取 FAT12/FAT16）");
+        }
+        let mib = match size_mib {
+            Some(m) if m >= 1 => m,
+            _ => return usage_fail("--data 需要 --size-mib <N>（N ≥ 1）"),
+        };
+        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for spec in &put_specs {
+            let Some(idx) = spec.find(':') else {
+                return usage_fail(&format!("--put 形如 <local>:<fat_path>（得 {spec:?}）"));
+            };
+            let (local, fat_path) = (&spec[..idx], &spec[idx + 1..]);
+            if local.is_empty() || fat_path.is_empty() {
+                return usage_fail(&format!("--put 形如 <local>:<fat_path>（得 {spec:?}）"));
+            }
+            match std::fs::read(local) {
+                Ok(d) => pairs.push((fat_path.as_bytes().to_vec(), d)),
+                Err(e) => return usage_fail(&format!("读不了 {local}：{e}")),
+            }
+        }
+        let disk_sectors = mib * (1024 * 1024 / mkfat::SECTOR);
+        let (disk, dd) = match mkfat::build_data_disk(&pairs, disk_sectors) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(e) = std::fs::write(&out_path, &disk) {
+            return usage_fail(&format!("写不了 {out_path}：{e}"));
+        }
+        println!(
+            "mkfat: {out_path} {}B (data 盘, {}MiB, {}) vol@LBA{} root={} clusters={} fat={}x{} spc={}",
+            disk.len(),
+            mib,
+            if dd.fat16 { "fat16" } else { "fat12" },
+            mkfat::RESERVED_ZONE,
+            mkfat::DATA_ROOT_ENTRIES,
+            dd.geo.clusters,
+            dd.geo.fat_sz,
+            mkfat::NUM_FATS,
+            dd.geo.spc,
+        );
+        return ExitCode::SUCCESS;
+    }
     if !put_specs.is_empty() {
         if fixture_path.is_some() {
             return usage_fail("--put 与 --fixture 互斥");

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """docs_guard.py —— docs/ 结构与 Curia 桥契约执法器。
 
-形态基线（2026-11-12 终裁起）：Curia 面 1:1 纯上游 2.5.0——AGENTS.md/CLAUDE.md/
-docs/README.md 取上游模板形态；本工具守 docs/ 结构不变量与上游桥契约，不守
-AGENTS.md 内容（内容随上游整目录对拍演进，本地不编辑）。用法：
+形态基线：Curia 面取上游（2026-11-12 终裁起 2.5.0；2026-11-29 换轨 2.7.0；2026-11-30 升 2.7.1、2.7.4）——
+CLAUDE.md 与技能桥取上游桥契约；AGENTS.md 自 2.7.1 起完全归项目自管，Curia 只在顶部占
+3 行引入块，项目自己的红线整条住 AGENTS.md 的「本地追加」节；本工具守 docs/ 结构不变量
+与桥契约，不守 AGENTS.md 正文内容（改它归项目，体量由 G1、G6 执法）。用法：
 
     python3 tools/docs_guard.py            # 全门禁（exit 0 = 过，非 0 = 拒 + 逐条 stderr）
     python3 tools/docs_guard.py --quiet    # 只打 FAIL/WARN 行
 
 门禁：
-  G1  AGENTS.md 行数帽 ≤200（防本地膨胀；上游模板现 45 行）。
+  G1  AGENTS.md 行数帽 ≤200（防本地膨胀；上游模板远在此之下）。
   G3  探针串在位（外部工具依赖的口径串，防误删）：
       AGENTS.md   1 串（Curia 契约锚 .agents/README.md——规格指针必须在位）
       规则/01     外层包安全 API / FPSIMD
@@ -22,7 +23,11 @@ AGENTS.md 内容（内容随上游整目录对拍演进，本地不编辑）。�
       §A38/39/47 / §A10+§A11+§A100 四形态），雷册须有对应 `### §A…` 节标题（B 同理）。
   G5  CLAUDE.md 桥契约：为指向 AGENTS.md 的符号链接（上游 2.5 形态；旧 @import
       裸行指针形态随 2026-11-12 纯 1:1 终裁废弃）。
-  G6  AGENTS.md 总字符预算：>3000 警、>3400 拒（防本地膨胀注入）。
+  G6  AGENTS.md 总字符预算（防本地膨胀注入）：警线与硬帽的数值见下方常量。硬帽随上游骨架的
+      变化等量平移，本地追加节的可用额度不因上游换版而变；警线跟着帽走、保原间距 400——换版时
+      同批改帽，并在决策笔记里记一笔（2026-11-29 换轨 2.7.0：骨架多 221 字符，硬帽 3400 → 3621；
+      2026-11-30 升 2.7.1：骨架少 1943 字符，硬帽 3621 → 1678、警线 3000 → 1278；同日升 2.7.4，撤掉本地保留的
+      子目录规则那一行，骨架再少 46，硬帽 1678 → 1632、警线 1278 → 1232）。
   G7  技能双桥契约：.claude/skills 与 .codex/skills 均为指向 ../.agents/skills
       的符号链接（上游三桥契约的另两桥；替代旧 CLAUDE.md 指针字符帽——链接
       形态天然无正文可抄）。
@@ -52,8 +57,14 @@ DOCS_DIR = ROOT / "docs"
 INDEX_HUB_EXEMPT = "规则/README.md"
 
 AGENTS_MAX_LINES = 200
-AGENTS_MAX_CHARS = 3400
-AGENTS_WARN_CHARS = 3000
+# 硬帽随上游骨架的变化等量平移（本地追加节的额度不变）：2026-11-04 定 3400；2026-11-29 换轨 2.7.0
+# 上游骨架多了 221 字符，帽平移到 3621；2026-11-30 升 2.7.1，骨架压成顶部 3 行引入块、少了 1943 字符，
+# 帽平移到 1678；同日升 2.7.4，撤掉本地保留的子目录规则那一行、骨架再少 46，帽平移到 1632。
+# 警线跟着帽走、保原间距 400（1232）。决策见
+# .agents/notes/implemented/2026-11-30-Curia换轨收尾三裁.md，这两次的记数见
+# .agents/notes/implemented/2026-11-30-Curia2.7.1升级与AGENTS瘦身.md。
+AGENTS_MAX_CHARS = 1632
+AGENTS_WARN_CHARS = 1232
 
 # `--quiet` 只打 FAIL/WARN（docstring 承诺面；CI/本地手跑同口径）。
 QUIET = "--quiet" in sys.argv[1:]

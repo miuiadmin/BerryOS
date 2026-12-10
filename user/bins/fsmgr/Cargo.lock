@@ -94,4 +94,5 @@ dependencies = [
  "berry-fstree",
  "berry-libc",
  "berry-sys",
+ "berry-telface",
 ]

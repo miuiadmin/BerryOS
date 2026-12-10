@@ -32,11 +32,13 @@ license = "Apache-2.0"
 [workspace]
 
 [dependencies]
-berry-libc = { path = "../../berry-libc" }
-berry-sys = { path = "../../berry-sys" }
-berry-guiproto = { path = "../../berry-guiproto" }
-berry-ui = { path = "../../berry-ui" }
+# 十维 S6（ui-sdk 设计第七节）：GUI 运行时收编进 berry-sdk::gui、设置持久化走 berry-sdk::storage；
+# locale / prefs 本就在 SDK 允许集。本应用不再直接依赖 berry-libc / berry-sys / berry-appwin / berry-guiproto。
+berry-sdk = { path = "../../berry-sdk" }
+berry-ui = { path = "../../berry-ui", features = ["vector"] }
 berry-gfx = { path = "../../berry-gfx" }
+berry-locale = { path = "../../berry-locale" }
+berry-prefs = { path = "../../berry-prefs" }
 
 [profile.release]
 opt-level = "z"

@@ -30,8 +30,8 @@
 //! 通道/等待/挂接全留窗（见 main.rs 窗 2）。
 
 use berry_pwproto::{
-    encode_ack, StreamDecoder, Step, Snapshot, DEV_BATTERY, DEV_MODEM, DEV_THERMAL, ST_BAD,
-    ST_OK, ST_STALE,
+    encode_ack, seq_is_newer, StreamDecoder, Step, Snapshot, DEV_BATTERY, DEV_MODEM, DEV_THERMAL,
+    ST_BAD, ST_OK, ST_STALE,
 };
 
 /// 会话产出事件（一帧最多一事件；ACK 编码信息随事件携带）。
@@ -39,7 +39,8 @@ use berry_pwproto::{
 pub enum SessEvent {
     /// 帧未收齐（含流式再同步吞位——静默）。
     NeedMore,
-    /// 帧通过（seq 严格递增）→ 快照移交策略面（ACK = `ST_OK`）。
+    /// 帧通过（seq 为新帧——序列号算术，u16 回卷不误判回退）→ 快照移交策略面
+    /// （ACK = `ST_OK`）。
     Applied { dev: u8, seq: u16, snap: Snapshot },
     /// 帧收齐但拒：值域/ver → `ST_BAD`；seq 回退/重放 → `ST_STALE`
     /// （快照不应用，ACK 照发——宿主可分诊断）。
@@ -84,7 +85,7 @@ impl PwSession {
                         return SessEvent::Rejected { dev: f.dev, seq: f.seq, st: ST_BAD };
                     }
                 };
-                if self.last_seq[slot].map_or(true, |l| f.seq > l) {
+                if self.last_seq[slot].map_or(true, |l| seq_is_newer(f.seq, l)) {
                     self.last_seq[slot] = Some(f.seq);
                     SessEvent::Applied { dev: f.dev, seq: f.seq, snap: f.snap }
                 } else {
@@ -297,5 +298,64 @@ mod tests {
             assert_eq!(dev_slot(d), None);
             assert_eq!(PwSession::new().last_seq(d), None);
         }
+    }
+
+    /// 带指定 seq 的电池帧。
+    fn batt(seq: u16) -> Vec<u8> {
+        let mut buf = [0u8; 64];
+        let n = encode_battery(&mut buf, seq, &battery_sample(80), 0).unwrap();
+        buf[..n].to_vec()
+    }
+
+    fn stale(seq: u16) -> SessEvent {
+        SessEvent::Rejected { dev: DEV_BATTERY, seq, st: ST_STALE }
+    }
+
+    /// seq 回卷：u16 序号每帧递增，65536 帧后从 0xFFFF 回到 0——回卷后的帧是新帧
+    /// （须应用），不是回退。按数值硬比 `seq > last` 会把回卷后的每一帧都判成 STALE，
+    /// 该设备的通道从此永久卡死（u16 再也追不上 0xFFFF）。回卷点上的重放与回看照旧 STALE。
+    #[test]
+    fn seq_wraparound_is_new_not_stale() {
+        let mut s = PwSession::new();
+        feed(&mut s, &batt(0xFFFF));
+        assert_eq!(s.last_seq(DEV_BATTERY), Some(0xFFFF));
+        let evs = feed(&mut s, &batt(0));
+        assert!(
+            matches!(evs.as_slice(), [SessEvent::Applied { dev: DEV_BATTERY, seq: 0, .. }]),
+            "回卷后的 0 是新帧：{evs:?}"
+        );
+        assert_eq!(s.last_seq(DEV_BATTERY), Some(0));
+        let evs = feed(&mut s, &batt(1));
+        assert!(matches!(evs.as_slice(), [SessEvent::Applied { dev: DEV_BATTERY, seq: 1, .. }]));
+        assert_eq!(feed(&mut s, &batt(0)), vec![stale(0)], "回卷后再喂 0 是重放");
+        assert_eq!(feed(&mut s, &batt(0xFFFF)), vec![stale(0xFFFF)], "回卷后回看是回退");
+        assert_eq!(s.last_seq(DEV_BATTERY), Some(1));
+        // 别的设备不受牵连：modem 的 seq 各自独立。
+        let mut m = [0u8; 32];
+        let n = encode_modem(&mut m, 0xFFFF, &modem_sample(), 0).unwrap();
+        assert!(matches!(feed(&mut s, &m[..n]).as_slice(), [SessEvent::Applied { dev: DEV_MODEM, seq: 0xFFFF, .. }]));
+    }
+
+    /// seq 新旧的半域边界（序列号算术）：前向距离 32767 算新、32768 算旧（领先半域
+    /// 与落后半域不可分，取旧——拒面安全）；同号重放恒旧；回看恒旧；跨回卷的小前向
+    /// 距离算新。
+    #[test]
+    fn seq_distance_half_range_boundary() {
+        let mut s = PwSession::new();
+        feed(&mut s, &batt(1000));
+        assert_eq!(feed(&mut s, &batt(1000)), vec![stale(1000)], "同号重放");
+        assert_eq!(feed(&mut s, &batt(1000 + 32768)), vec![stale(33768)], "超前半域：算旧");
+        let evs = feed(&mut s, &batt(1000 + 32767));
+        assert!(matches!(evs.as_slice(), [SessEvent::Applied { seq: 33767, .. }]), "超前半域差一：算新");
+        assert_eq!(feed(&mut s, &batt(33766)), vec![stale(33766)], "回看一帧：算旧");
+
+        let mut s = PwSession::new();
+        feed(&mut s, &batt(65000));
+        let evs = feed(&mut s, &batt(464)); // 65000 + 1000 − 65536：跨回卷前向 1000
+        assert!(matches!(evs.as_slice(), [SessEvent::Applied { seq: 464, .. }]), "跨回卷的小前向距离算新");
+        assert_eq!(feed(&mut s, &batt(463)), vec![stale(463)]);
+        assert_eq!(feed(&mut s, &batt(464)), vec![stale(464)]);
+        assert_eq!(feed(&mut s, &batt(65000)), vec![stale(65000)], "回看 64536 帧：算旧");
+        assert_eq!(s.last_seq(DEV_BATTERY), Some(464));
     }
 }

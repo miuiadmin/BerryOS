@@ -452,6 +452,7 @@ pub fn build(out_path: &str, app_dir: &str) -> Result<BuildSummary, Reject> {
             Some("\"7f454c46\"".to_string()), Some(format!("\"{got}\"")), None,
         ));
     }
+    crate::elf::check_elf_security(&elf, &format!("bin/{bin_name}"))?;
 
     // 条目集：打戳后 manifest + ELF + icons + views → 排序（条目名字节序）
     let mut payload: Vec<Item> = vec![

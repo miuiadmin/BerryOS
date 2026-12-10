@@ -20,9 +20,9 @@ pub const EFI_SUCCESS: EfiStatus = 0;
 pub const EFI_LOAD_ERROR: EfiStatus = 1;
 pub const EFI_INVALID_PARAMETER: EfiStatus = 2;
 pub const EFI_UNSUPPORTED: EfiStatus = 3;
-/// GetMemoryMap 缓冲不足——出参 MemoryMapSize 回填所需字节长（V-0b 刀 4：
-/// 首探即按此扩容重试，帽两轮）。
-pub const EFI_BUFFER_TOO_SMALL: EfiStatus = 5;
+/// GetMemoryMap 缓冲不足——原始 EFI_STATUS 的最高位置位，低位编号 5。
+/// 出参 MemoryMapSize 回填所需字节长。
+pub const EFI_BUFFER_TOO_SMALL: EfiStatus = (1 << (EfiStatus::BITS - 1)) | 5;
 pub const EFI_NOT_FOUND: EfiStatus = 14;
 
 /// System Table 签名（"IBI SYST" 的小端 u64 读出——官方定值）。
@@ -491,6 +491,16 @@ pub struct EfiFileInfo {
     pub name: [u16; 1],            // @80（变长首槽）
 }
 
+/// 从 EFI_FILE_INFO 字节面安全读 `file_size`（@8，LE u64）。
+///
+/// GetInfo 的出参缓冲是调用方给的 `[u8]`——不必对齐到
+/// `align_of::<EfiFileInfo>()`；这里用字节切片按值读，替代
+/// “先 cast 成结构体指针再解引用”的未对齐 UB。
+pub fn file_info_file_size(info: &[u8]) -> Option<u64> {
+    let b = info.get(8..16)?;
+    Some(u64::from_le_bytes(b.try_into().ok()?))
+}
+
 /// UTF-16 → ASCII 有损解码：`src` 逐 u16 映射进 `out`（≥0x80 → '?'，
 /// 与 utf16_encode 的 BMP 外策略对称）。返回写满的子切片。纯函数。
 pub fn utf16_to_ascii<'a>(src: &[u16], out: &'a mut [u8]) -> &'a [u8] {
@@ -784,6 +794,16 @@ mod tests {
         assert_eq!(off!(i, modification_time), 56);
         assert_eq!(off!(i, attribute), 72);
         assert_eq!(off!(i, name), 80);
+    }
+
+    #[test]
+    fn file_info_file_size_from_bytes() {
+        let mut b = [0u8; 88];
+        b[8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(file_info_file_size(&b), Some(0x1122_3344_5566_7788));
+        assert_eq!(file_info_file_size(&b[..16]), Some(0x1122_3344_5566_7788));
+        assert_eq!(file_info_file_size(&b[..15]), None);
+        assert_eq!(file_info_file_size(&[]), None);
     }
 
     #[test]

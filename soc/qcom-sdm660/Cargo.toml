@@ -1,0 +1,9 @@
+[package]
+name = "berry-soc-qcom-sdm660"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+description = "Qualcomm SDM660 (OPPO R11s) Stage 0-2 board descriptor, QUP UARTDM early console, ramoops ring, and DTB no-map sanitizer"
+
+[dependencies]
+berry-dtbface = { path = "../../dtbface" }

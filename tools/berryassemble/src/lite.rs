@@ -32,18 +32,22 @@ pub const APP_SLOTS: usize = 10;
 pub const NAME_MAX: usize = 24;
 pub const VENDOR_MAX: usize = 16;
 
-const BOARDS: [&str; 1] = ["qemu-virt"];
+/// 板表（Python `BOARDS` 镜像——数据文件目录 tools/boards/*.toml）。
+/// 十维 Wave 26：qcom-sdm660-r11s 入表（真机移植 Stage 0–3 主仓内四层隔离期）。
+const BOARDS: [&str; 2] = ["qemu-virt", "qcom-sdm660-r11s"];
 const CAPS_KEYS: [&str; 3] = ["console", "fs", "net"];
 const TOP_KEYS: [&str; 3] = ["platform", "product", "schema"];
 /// Python `PLATFORM_KEYS` 镜像（必填六键——`_check_platform_section` 在场
 /// 性巡检序：arch/feature_level/build_type/sideload/boot/storage）。
-const PLATFORM_KEYS: [&str; 6] = [
+const PLATFORM_KEYS: [&str; 8] = [
     "arch",
     "boot",
     "build_type",
     "feature_level",
+    "profile",
     "sideload",
     "storage",
+    "tier_mode",
 ];
 const ARCHES: [&str; 2] = ["aarch64", "x86_64"];
 const FEATURE_LEVELS: [&str; 1] = ["rich"];
@@ -53,9 +57,22 @@ const SIZE_MIB_RANGE: (u32, u32) = (48, 1024);
 const SPLIT_MIB_RANGE: (u32, u32) = (8, 64);
 const BOOT_KEYS: [&str; 2] = ["kernel", "params"];
 const STORAGE_KEYS: [&str; 3] = ["image_size_mib", "min_power_atomicity", "rootfs_split_mib"];
-const PRODUCT_KEYS: [&str; 8] = [
-    "apps", "board", "branding", "defaults", "name", "source", "trust", "vendor",
+const PRODUCT_KEYS: [&str; 10] = [
+    "apps", "board", "branding", "defaults", "desktop_env", "form", "name", "source", "trust",
+    "vendor",
 ];
+// v4 设备分级 P0 刀1：形态/档位双轴（add-only 扩键——缺省 = 未声明，rich
+// 基线兼容）。形态归 [product] 自由面、档位归 [platform] 合同面，两轴正交。
+// 十维 Wave 26：五规范形态 server-headless/watch/phone/tablet/desktop（去手机
+// 中心论）+ 历史别名 pc/server 兼容（`normalize_form` 归一）。语面序同 Python
+// `CANONICAL_FORMS + ("pc", "server")`——拒面文案逐字对拍靠它，勿自行排序。
+const FORMS: [&str; 7] = [
+    "server-headless", "watch", "phone", "tablet", "desktop", "pc", "server",
+];
+/// 六维能力分级模式（Python `TIER_MODES` 镜像）：legacy-profile = 旧 1D 档位轴
+/// t1..t6；berry-tierface = CPU/调度·内存·GPU 协同·电源·显示·特效六维全栈分级。
+const TIER_MODES: [&str; 2] = ["legacy-profile", "berry-tierface"];
+const TIER_PROFILES: [&str; 6] = ["t1", "t2", "t3", "t4", "t5", "t6"];
 const PRODUCT_DEFERRED: [&str; 1] = ["services"];
 const APPS_KEYS: [&str; 3] = ["override", "preset", "priv_grants"];
 const BRANDING_KEYS: [&str; 2] = ["icon_mask", "wallpaper"];
@@ -575,6 +592,32 @@ fn vocab_check(sect_key: &str, node: &Node, vocab: &[&str], why: &str) -> Result
     Ok(())
 }
 
+/// 同 [`vocab_check`]，但词表后不带「——why」注（Python `platform.tier_mode`
+/// 单分支语面：`枚举外值 {v!r}（词表 {list(TIER_MODES)}）`）。
+fn vocab_check_bare(sect_key: &str, node: &Node, vocab: &[&str]) -> Result<(), Reject> {
+    let ok = matches!(node, Node::Leaf(Val::Str(s)) if vocab.contains(&s.as_str()));
+    if !ok {
+        let vocab_list: Vec<String> = vocab.iter().map(|s| s.to_string()).collect();
+        return Err(Reject(format!(
+            "{sect_key}: 枚举外值 {}（词表 {}）",
+            py_node_repr(node),
+            py_list(&vocab_list)
+        )));
+    }
+    Ok(())
+}
+
+/// 历史形态别名归一（Python `normalize_form` 镜像）：`pc → desktop`、
+/// `server → server-headless`；规范名与未知值原样返回（词表执法归
+/// [`vocab_check`]，本函数只做别名折叠——`desktop_env` 的无头禁令按归一值判）。
+pub fn normalize_form(form: &str) -> &str {
+    match form {
+        "pc" => "desktop",
+        "server" => "server-headless",
+        other => other,
+    }
+}
+
 /// `[platform]` 全节执法（Python `_check_platform_section` 逐枝镜像）。
 fn check_platform_section(p: &mut LiteProduct, sect: &View) -> Result<(), Reject> {
     reject_unknown("platform", sect, &PLATFORM_KEYS, &[])?;
@@ -604,6 +647,22 @@ fn check_platform_section(p: &mut LiteProduct, sect: &View) -> Result<(), Reject
         &BUILD_TYPES,
         "user 型收窄见 §1.7",
     )?;
+    // v4 刀1：[platform].profile 档位轴（可选——缺省 = 未声明；单分支同 Python）
+    if let Some(node) = sect.get("profile") {
+        vocab_check("platform.profile", node, &TIER_PROFILES,
+                    "v4 蓝图 §3 六级档位；缺省 = 未声明")?;
+        if let Node::Leaf(Val::Str(t)) = node {
+            p.profile = t.clone();
+        }
+    }
+    // 十维 Wave 26：[platform].tier_mode 六维分级模式（可选——缺省 = 未声明；
+    // 紧随 profile 之后，同 Python 序）
+    if let Some(node) = sect.get("tier_mode") {
+        vocab_check_bare("platform.tier_mode", node, &TIER_MODES)?;
+        if let Node::Leaf(Val::Str(t)) = node {
+            p.tier_mode = t.clone();
+        }
+    }
     let sideload = match sect.get("sideload") {
         Some(Node::Leaf(Val::Bool(b))) => *b,
         Some(other) => {
@@ -683,6 +742,10 @@ fn check_platform_section(p: &mut LiteProduct, sect: &View) -> Result<(), Reject
             p.params.insert(k, s);
         } else if let Val::Int(n) = v {
             p.params.insert(k, n.to_string());
+        } else if let Val::Bool(b) = v {
+            // bool 串面 = TOML 字面量（true/false）——与 u32 十进制串、intent
+            // 原词三分；序列化/计划 repr 按键词表分型还原（plan.rs）。
+            p.params.insert(k, if b { "true" } else { "false" }.to_string());
         }
     }
     check_platform_storage(p, sect)
@@ -759,6 +822,14 @@ pub struct LiteProduct {
     pub name: String,
     pub vendor: String,
     pub board: String,
+    /// v4 刀1：形态轴（缺省空 = 未声明）。
+    pub form: String,
+    /// v4 刀1：档位轴（缺省空 = 未声明）。
+    pub profile: String,
+    /// 十维 Wave 26：可插拔桌面开关（缺省 None = 未声明；server-headless 形态严禁 true）。
+    pub desktop_env: Option<bool>,
+    /// 十维 Wave 26：六维能力分级模式（缺省空 = 未声明）。
+    pub tier_mode: String,
     pub preset: Vec<String>,
     pub apps_override: BTreeMap<String, String>,
     pub grants_issued_by: String,
@@ -879,6 +950,34 @@ fn check_product_section(p: &mut LiteProduct, sect: &View) -> Result<(), Reject>
         } else {
             p.vendor = v;
         }
+    }
+    // v4 刀1：[product].form 形态轴（可选——缺省 = 未声明；单分支同 Python）。
+    // 十维 Wave 26 起位于 board 之前——Python 次序 name → vendor → form →
+    // desktop_env → board，首拒分支双侧同构靠这个位次。
+    if let Some(node) = sect.get("form") {
+        vocab_check("product.form", node, &FORMS, "v4 蓝图 §1 形态轴；缺省 = 未声明")?;
+        if let Node::Leaf(Val::Str(f)) = node {
+            p.form = f.clone();
+        }
+    }
+    // 十维 Wave 26：[product].desktop_env 可插拔桌面开关（可选 bool）——
+    // server-headless（含 server 别名）形态严禁 true，其余形态自由。
+    if let Some(node) = sect.get("desktop_env") {
+        let on = match node {
+            Node::Leaf(Val::Bool(b)) => *b,
+            other => {
+                return Err(Reject(format!(
+                    "product.desktop_env: 应为 bool（got {}）",
+                    type_name(other)
+                )))
+            }
+        };
+        if !p.form.is_empty() && normalize_form(&p.form) == "server-headless" && on {
+            return Err(Reject(
+                "product.desktop_env: server-headless 形态严禁启用 desktop_env".to_string(),
+            ));
+        }
+        p.desktop_env = Some(on);
     }
     let board = match sect.get("board") {
         Some(Node::Leaf(Val::Str(s))) => s.clone(),

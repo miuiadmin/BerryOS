@@ -1,0 +1,19 @@
+[package]
+name = "berry-i18n"
+version.workspace = true
+edition = "2021"
+# i18n-a11y §二 条款 1 首刀（.agents/plans/i18n-a11y/design.md 契约二
+# 「编译期强类型键与零堆分配格式化」）：页对齐二进制本地化包 `.blp` 的读面
+# 与构建器（读写单源），外加占位符一致性检查核。读面零 unsafe、零依赖、
+# 零分配、零 IO——整包镜像经 `&[u8]` 借入，解析期做完一切界检，套参结果写
+# 进调用方缓冲；`cfg_attr(not(test), no_std)`。构建器在 `build` 特性后面
+# （宿主端用，要 alloc；客机那一侧不开）。`.blp` 页布局是草案 v1、非冻结面。
+# host 测试经 justfile test-host 显式行跑。
+description = "BerryOS zero-copy localization pack (.blp): page-aligned read face, builder and placeholder consistency check (i18n-a11y contract 2.1, draft v1)"
+license = "Apache-2.0"
+
+[features]
+# 构建器：读面与检查核不需要它，客机那一侧不开。
+build = []
+
+[dependencies]

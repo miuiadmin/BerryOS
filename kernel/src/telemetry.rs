@@ -32,6 +32,25 @@
 //! Release 递增**最后**，读者 N 的 Acquire 读**最先**——「桶和 ≥ n」与
 //! 「n>0 ⇒ min≠哨兵」两条形状断言在无锁窗下仍立（读序纪律见 [`wake_hist`]）。
 //!
+//! **Wave 2BP：per-CPU 环全域 16 核**。内部 `NCPUS` 升 16（0..15 全槽；
+//! 2026-12-10 起再升 `PERCPU_SLOTS`，见下段），
+//! V1 op=2 ABI 冻结仍只导出前 2 环（旧消费方恒收 v1 前缀）；全域读口走
+//! 新 op=7（V2——布局同形、`version=2`、`ring_cpus=16`，32 段：2 族 ×
+//! 16 CPU）。
+//!
+//! **2026-12-10 全槽化（读侧跟上 `PERCPU_SLOTS = 32`）**。环槽数 `NCPUS`
+//! 取 `berry_sched::PERCPU_SLOTS` 单源（原先另钉 16——16..31 号核经 `.min()`
+//! 共写 15 号环，单写者环被多写会丢计数）。读侧不再只看 0、1 号环：
+//! `total()` / `span()` / `wake_total()` / `wake_span()` 对全部槽求和，
+//! `last()` / `wake_last()` 按 N 环归并（`berry_telface::ringmerge`——按写
+//! 序号跟链，流数实参化）；`check` / `wake_check` / `wake_reason_mask` 改
+//! 单遍走查（严格形——输出是全局真序的子序列，写方并发追加下不假红）。
+//! G1.5「遥测环未跟上（total < switches_tt）」自此有全槽分子。导出面不动：
+//! op=2 仍 2 环、op=7 仍 16 环（V2 ABI 冻结——16..31 号环只写不导，全域
+//! 导出须另开 op 值）。热计数分片（`TEL_SHARD_CPUS`）与域计费槽
+//! （`BILLING_CPUS`）同批取同一单源（16..31 号核原先折到 15 号槽，多核
+//! 共写一槽）。
+//!
 //! **刀1（PM-17 §5）：per-source 唤醒记账**（[`WAKE_SRC_TABLE`]——归因 =
 //! hal 语境 cell，见 `berry_hal_aarch64::wake`）。**不随 trace_off 关**
 //! （计数器族先例——观测计数 ≠ 环记录面，双跑只切后者）；环条目随之带
@@ -44,23 +63,30 @@ use berry_hal_aarch64::wake_gen::{
 };
 use berry_sched::{SwitchKind, Task, TaskState, WakeReason};
 use berry_telface::{HIST_BUCKETS, MemstatRec};
-use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-/// 环容量（静态预储——2KB 级常驻 .bss，boot 后永不增长；per-CPU 后总量
-/// = 2×两环，仍 2KB 级）。
+/// 环容量（静态预储——boot 后永不增长；per-CPU 后总量 = 2 族 × `NCPUS` 环，
+/// 32 槽下切换环约 49KB、唤醒环约 65KB，.bss 常驻）。
 pub const RING_LEN: usize = 64;
 
-/// per-CPU 环槽数（S-2b 起参与上限 2 核；拓扑真化后扩——遥测环静态定容，
-/// boot 前注册不受 HAL 活性时序影响）。
-const NCPUS: usize = 2;
+/// per-CPU 环槽数：**单源 = `berry_sched::PERCPU_SLOTS`**（2026-12-10 全槽
+/// 化——原先另钉 16，16..31 号核经 `.min()` 共写 15 号环）。V1 op=2 ABI
+/// 冻结仍只导出 `RING_SNAP_CPUS_V1` 两环，V2 op=7 导出前
+/// `TELEMETRY_RINGS_V2_CPUS` 环（其余槽只写不导）。
+const NCPUS: usize = berry_sched::PERCPU_SLOTS;
 
-// M2 cross-const assert：本文件环几何与 berry-telface op=2 快照 V1 几何
-// 同值钉死（快照头/段自述 ring_len/ring_cpus 消费方按头自适应，但内核
-// 装配恒写本几何——拓扑真化/扩容 = 几何 MAJOR 走新 op 值纪律〔挂账 6〕，
-// 双改由本断言强制同批）。
+/// V1 op=2 的导出环数（ABI 冻结——旧消费方按 2 环解段；内部其余槽
+/// 只写不导，全域读口走 op=7）。
+const RING_SNAP_CPUS_V1: usize = 2;
+
+// M2 cross-const assert：本文件环几何与 berry-telface 快照几何同值钉死
+//（V1 ABI 冻结面与 V2 全域面分别对拍——拓扑真化/扩容 = 几何 MAJOR 走
+// 新 op 值纪律〔挂账 6〕，双改由本断言强制同批）。
 const _: () = assert!(RING_LEN == berry_telface::TELEMETRY_RINGS_V1_RING_LEN);
 const _: () = assert!(WAKE_RING_LEN == berry_telface::TELEMETRY_RINGS_V1_RING_LEN);
-const _: () = assert!(NCPUS == berry_telface::TELEMETRY_RINGS_V1_CPUS);
+const _: () = assert!(RING_SNAP_CPUS_V1 == berry_telface::TELEMETRY_RINGS_V1_CPUS);
+// V2 导出面是内部槽的前缀：槽数只许多、不许少于导出环数（少于即越界读）。
+const _: () = assert!(NCPUS >= berry_telface::TELEMETRY_RINGS_V2_CPUS);
 
 /// 单条切换/唤醒记录形状与唤醒原因常量**单源 = berry-telface**（op=2 环
 /// 读口刀迁此——SwitchRec 补显式 `_pad` 尾垫数据域偏移零漂＋24B 断言
@@ -85,54 +111,104 @@ fn kind_code(kind: SwitchKind) -> u8 {
     }
 }
 
-// ---- per-CPU 切换环（B12）----
+// ---- per-CPU 切换环（B12 / Wave 0 零 `static mut` 原子 seqlock 版）----
 
-/// 单核环本体（写方 = 本核钩子**唯一**；读者任意核经 seqlock）。
+#[inline]
+fn switch_to_words(r: SwitchRec) -> [u64; 3] {
+    let w1 = (r.prev as u64) | ((r.next as u64) << 32);
+    let w2 = (r.kind as u64)
+        | ((r.idle_next as u64) << 8)
+        | ((r._pad[0] as u64) << 16)
+        | ((r._pad[1] as u64) << 24)
+        | ((r._pad[2] as u64) << 32)
+        | ((r._pad[3] as u64) << 40)
+        | ((r._pad[4] as u64) << 48)
+        | ((r._pad[5] as u64) << 56);
+    [r.vct, w1, w2]
+}
+
+#[inline]
+fn words_to_switch(w: [u64; 3]) -> SwitchRec {
+    SwitchRec {
+        vct: w[0],
+        prev: w[1] as u32,
+        next: (w[1] >> 32) as u32,
+        kind: w[2] as u8,
+        idle_next: ((w[2] >> 8) as u8) != 0,
+        _pad: [
+            (w[2] >> 16) as u8,
+            (w[2] >> 24) as u8,
+            (w[2] >> 32) as u8,
+            (w[2] >> 40) as u8,
+            (w[2] >> 48) as u8,
+            (w[2] >> 56) as u8,
+        ],
+    }
+}
+
+/// 单核环本体（纯原子 seqlock 槽——写方限本核、读者任意核，零 `static mut`、
+/// 零 `&mut`/`&` 别名与非原子数据竞争 UB）。
 struct SwitchRing {
-    /// seqlock 版本：写方 even→odd（进入）→even（退出）；读者见 odd 或版本
-    /// 变化即重试。
     seq: AtomicU64,
-    /// 下一写入槽（环形 +1；`total < RING_LEN` 时其前全有效）——写方私有。
-    head: usize,
-    /// 累计写入数（不减——wrap 后 [`ring_span`] 给环内有效条数）——写方私有。
-    total: u64,
-    /// 环槽——写方私有（读者经版本号校验后只读）。
-    recs: [SwitchRec; RING_LEN],
+    head: AtomicUsize,
+    total: AtomicU64,
+    recs: [[AtomicU64; 3]; RING_LEN],
 }
 
 impl SwitchRing {
     const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            head: 0,
-            total: 0,
-            recs: [SwitchRec {
-                vct: 0,
-                prev: 0,
-                next: 0,
-                kind: 0,
-                idle_next: false,
-                _pad: [0; 6],
-            }; RING_LEN],
+            head: AtomicUsize::new(0),
+            total: AtomicU64::new(0),
+            recs: [const { [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)] }; RING_LEN],
+        }
+    }
+
+    #[inline]
+    fn write_slot(&self, idx: usize, rec: SwitchRec) {
+        let w = switch_to_words(rec);
+        self.recs[idx][0].store(w[0], Ordering::Relaxed);
+        self.recs[idx][1].store(w[1], Ordering::Relaxed);
+        self.recs[idx][2].store(w[2], Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn read_slot(&self, idx: usize) -> SwitchRec {
+        words_to_switch([
+            self.recs[idx][0].load(Ordering::Relaxed),
+            self.recs[idx][1].load(Ordering::Relaxed),
+            self.recs[idx][2].load(Ordering::Relaxed),
+        ])
+    }
+
+    fn reset(&self) {
+        self.seq.store(0, Ordering::Relaxed);
+        self.head.store(0, Ordering::Relaxed);
+        self.total.store(0, Ordering::Relaxed);
+        for slot in &self.recs {
+            slot[0].store(0, Ordering::Relaxed);
+            slot[1].store(0, Ordering::Relaxed);
+            slot[2].store(0, Ordering::Relaxed);
         }
     }
 }
 
-/// per-CPU 切换环（静态预储；`static mut` + 写方限本核 = 全仓内核静态惯式）。
-static mut SWITCH_RINGS: [SwitchRing; NCPUS] = [SwitchRing::new(), SwitchRing::new()];
+/// per-CPU 切换环（纯原子静态表——零 `static mut`、零 `unsafe`）。
+static SWITCH_RINGS: [SwitchRing; NCPUS] = [const { SwitchRing::new() }; NCPUS];
 
-/// 本核环写入一笔（seqlock 写方协议：odd 进 → 数据 → Release even 出）。
-unsafe fn ring_write(rec: SwitchRec) {
+/// 本核环写入一笔（seqlock 写方协议：odd 进 → 原子槽写 → Release even 出）。
+fn ring_write(rec: SwitchRec) {
     let cpu = cpu_id().min(NCPUS - 1); // 拓扑槽外防御：收敛尾槽（boot 期 mp 不明）
-    // SAFETY: 写方限本核——本核槽无他核写者；读者经 seq 校验不读半写。
-    let r = &mut (*core::ptr::addr_of_mut!(SWITCH_RINGS))[cpu];
+    let r = &SWITCH_RINGS[cpu];
     let s = r.seq.load(Ordering::Relaxed);
     r.seq.store(s + 1, Ordering::Relaxed); // odd：写方进入
     fence(Ordering::Release); // 数据写不得前移出窗
-    r.recs[r.head] = rec;
-    r.head = (r.head + 1) % RING_LEN;
-    r.total = r.total.wrapping_add(1);
-    fence(Ordering::Release);
+    let head = r.head.load(Ordering::Relaxed);
+    r.write_slot(head, rec);
+    r.head.store((head + 1) % RING_LEN, Ordering::Relaxed);
+    let total = r.total.load(Ordering::Relaxed);
+    r.total.store(total.wrapping_add(1), Ordering::Relaxed);
     r.seq.store(s + 2, Ordering::Release); // even：数据先于版本号可见
 }
 
@@ -150,8 +226,7 @@ fn on_switch(prev: &Task, next: &Task, kind: SwitchKind) {
         idle_next: next.kstack.is_none(),
         _pad: [0; 6],
     };
-    // SAFETY: 写方限本核（见 ring_write）；调用点 = 三个切换位。
-    unsafe { ring_write(rec) }
+    ring_write(rec);
 }
 
 /// 注册切换钩子（`rust_main` 在 `berry_sched::init` 后、首个切换前调用一次）。
@@ -189,33 +264,38 @@ pub fn trace_off() -> bool {
     TRACE_OFF.load(Ordering::Acquire) // 与置位 Release 配对〔f4 F11〕
 }
 
-/// seqlock 读者：取 `cpu` 环内第 k 新条目（k=0 最新；空/越界 None；版本
-/// 变化重试）。head/total/槽三读须同窗一致——版本号兜底。
-fn ring_peek(cpu: usize, k: usize) -> Option<SwitchRec> {
-    // SAFETY: 只读；半写窗由 seq 校验排除（重试）。
-    let r = unsafe { &(*core::ptr::addr_of!(SWITCH_RINGS))[cpu] };
-    loop {
-        let s1 = r.seq.load(Ordering::Acquire);
-        if s1 & 1 == 1 {
-            continue; // 写方在窗内
-        }
-        let total = r.total;
-        let head = r.head;
-        if k >= total.min(RING_LEN as u64) as usize {
-            // 版本校验仍要走完（防「早退读了撕裂数据」路径被优化依赖）。
-            fence(Ordering::Acquire);
-            let s2 = r.seq.load(Ordering::Relaxed);
-            if s1 == s2 {
-                return None;
+/// 切换环读面——[`berry_telface::ringmerge::RingStream`] 契约的 kernel
+/// 实现：一条流 = 一个核的环（单写者追加日志；写序号 = 该环累计写入数的
+/// 第几笔）。全原子槽读，零 `unsafe`、零 UB。
+struct SwitchRings;
+
+impl berry_telface::ringmerge::RingStream<SwitchRec> for SwitchRings {
+    /// 该流最新一笔的写序号（空环 → `None`）。`total` 直接读：写方在
+    /// seqlock 窗内才递增 `total`，读到窗前值只是没看见最新一笔——对齐到
+    /// 稍旧的一笔，`read_at` 仍自洽。
+    fn newest(&mut self, stream: usize) -> Option<u64> {
+        SWITCH_RINGS[stream].total.load(Ordering::Relaxed).checked_sub(1)
+    }
+
+    /// seqlock 读者：按写序号取一笔（版本变化重试；已被顶掉 / 还没写 →
+    /// `None`）。定位律单源 [`berry_telface::ringmerge::pos_of_write`]——按
+    /// 写序号定位，不按「倒数第 k 新」的位置（位置在写方追加时会漂）。
+    fn read_at(&mut self, stream: usize, write_no: u64) -> Option<SwitchRec> {
+        let r = &SWITCH_RINGS[stream];
+        loop {
+            let s1 = r.seq.load(Ordering::Acquire);
+            if s1 & 1 == 1 {
+                continue; // 写方在窗内
             }
-            continue;
-        }
-        let idx = (head + RING_LEN - 1 - k) % RING_LEN;
-        let rec = r.recs[idx];
-        fence(Ordering::Acquire); // 槽读不得后移过复检
-        let s2 = r.seq.load(Ordering::Relaxed);
-        if s1 == s2 {
-            return Some(rec);
+            let total = r.total.load(Ordering::Relaxed);
+            let rec = berry_telface::ringmerge::pos_of_write(write_no, total, RING_LEN).map(|k| {
+                let head = r.head.load(Ordering::Relaxed);
+                r.read_slot((head + RING_LEN - 1 - k) % RING_LEN)
+            });
+            fence(Ordering::Acquire); // 槽读不得后移过复检
+            if s1 == r.seq.load(Ordering::Relaxed) {
+                return rec; // 有/无都在同一版本窗内定案
+            }
         }
     }
 }
@@ -224,57 +304,85 @@ fn ring_peek(cpu: usize, k: usize) -> Option<SwitchRec> {
 /// `berry_telface::ringmerge::span_cap`（W3-Q81——环形缓冲「写了 N 条
 /// 只留最近 RING_LEN 条」的几何，host 钉板）。
 fn ring_span(cpu: usize) -> usize {
-    // SAFETY: 只读 total（写方限本核，u64 读撕裂不在单核原子性讨论域）。
-    let t = unsafe { (*core::ptr::addr_of!(SWITCH_RINGS))[cpu].total };
+    let t = SWITCH_RINGS[cpu].total.load(Ordering::Relaxed);
     berry_telface::ringmerge::span_cap(t, RING_LEN)
 }
 
 /// `cpu` 环累计写入数。
 fn ring_total(cpu: usize) -> u64 {
-    // SAFETY: 只读。
-    unsafe { (*core::ptr::addr_of!(SWITCH_RINGS))[cpu].total }
+    SWITCH_RINGS[cpu].total.load(Ordering::Relaxed)
 }
 
-/// 累计写入数（全环求和——每环单调不减，和单调；遥测存活断言用：须 ≥
+/// 累计写入数（**全槽求和**——每环单调不减，和单调；遥测存活断言用：须 ≥
 /// `berry_sched::switches_tt()`——环只记任务↔任务切换，S-6 ① 起分母同口径
-/// 双计数器；SWITCHES 13 位全计含 park 语境〔2026-11-17 机会三勘正〕，非本断言比较面）。
+/// 双计数器；SWITCHES 13 位全计含 park 语境〔2026-11-17 机会三勘正〕，非本断言
+/// 比较面）。2026-12-10 前只加 0、1 号环——分母 `switches_tt()` 是全核计数，
+/// 2 号及以上核的切换进了分母不进分子，4 核起 G1.5 假红（「遥测环未跟上
+/// （total=479 < switches_tt=486）」）。
 pub fn total() -> u64 {
-    ring_total(0) + ring_total(1)
+    (0..NCPUS).map(ring_total).sum()
 }
 
-/// 全环合并有效条数（各环 min(total, RING_LEN) 之和，帽 2×RING_LEN）。
+/// 全环合并有效条数（各环 min(total, RING_LEN) 之和，帽 `NCPUS × RING_LEN`）。
 pub fn span() -> usize {
-    ring_span(0) + ring_span(1)
+    (0..NCPUS).map(ring_span).sum()
 }
 
-/// 按新→旧序取合并第 `i` 条（0 = 最新；两环按 vct 归并——锁序=时序=vct 序
-/// 三位一体（义务⑨），vct 归并序 = 全局真序；越界 None）。归并判定律
-/// 单源 `berry_telface::ringmerge::merged_at`（W3-Q81——vct 大者胜/平局
-/// 取环 0/流尽 None，host 钉板；本壳只注入两环 peek 闭包）。
+/// 按新→旧序取合并第 `i` 条（0 = 最新；`NCPUS` 环按 vct 归并——锁序=时序=vct
+/// 序三位一体（义务⑨），vct 归并序 = 全局真序；越界 None）。归并判定律
+/// 单源 `berry_telface::ringmerge::merged_at`（W3-Q81——vct 大者胜/平局取
+/// 低号环/流尽 None，host 钉板；本壳只注入环读面 [`SwitchRings`]）。
+/// 追新写形单次查询：调用之前读到的 [`span`] 之内恒 `Some`（写方并发追加
+/// 时对齐到更新的写接着走，不出重复条；条间不保证严格新→旧——要判单调走
+/// [`check`] 的单遍走查）。
 pub fn last(i: usize) -> Option<SwitchRec> {
-    berry_telface::ringmerge::merged_at(
-        i,
-        |k| ring_peek(0, k),
-        |k| ring_peek(1, k),
-        |r: &SwitchRec| r.vct,
-    )
+    berry_telface::ringmerge::merged_at::<_, _, _, NCPUS>(NCPUS, i, &mut SwitchRings, |r: &SwitchRec| r.vct)
+}
+
+/// 严格形单遍走查：按新→旧序逐条喂 `f`（回 false 即止），返回到访条数。
+/// 各流从开走那一刻的最新一笔起跟链——前一笔被顶掉即流尽，不追开走之后
+/// 的新写。输出是全局真序的子序列（单调、不重复、各流写序号连续递减），
+/// 所以「新→旧 vct 单调不增」的断言在写方并发追加下不会假红；到访条数
+/// 可以少于 [`span`]（判单调不看条数）。栈上游标 ≈ 2KB（`NCPUS` 个头槽）。
+fn walk_merged<T, S: berry_telface::ringmerge::RingStream<T>>(
+    streams: usize,
+    src: &mut S,
+    mut f: impl FnMut(&T) -> bool,
+    vct_of: fn(&T) -> u64,
+) -> usize {
+    let mut walk = berry_telface::ringmerge::MergeWalk::<T, NCPUS>::new(streams, false, src);
+    let mut n = 0usize;
+    while let Some(rec) = walk.next(src, &vct_of) {
+        n += 1;
+        if !f(&rec) {
+            break;
+        }
+    }
+    n
 }
 
 /// 环健康自检（watchdog 周期断言）：①有货；②vct 从旧到新单调不减（CNTVCT
-/// 只前进——两环各自单调（单写者），vct 归并不破单调）。
+/// 只前进——各环各自单调（单写者），严格形归并的输出是全局真序的子序列，
+/// 不破单调）。单遍走查，首条逆序即止。
+///
+/// 原先是逐对 `last(i)` 重走（O(s²) 次环读），且每对是两趟各自独立的
+/// 位置读——写方并发追加时位置是移动靶，旧位置律在同一趟里就会重出/跳条
+/// （host 钉板 `legacy_positional_cursor_skips_write_between_reads`），两趟
+/// 受扰不等即假红。
 pub fn check() -> bool {
-    let s = span();
-    if s == 0 {
-        return false;
-    }
-    // last(i) 是新→旧；倒着走 = 旧→新，vct 必须单调不减。
-    for i in (1..s).rev() {
-        let (a, b) = (last(i).expect("span 内必有"), last(i - 1).expect("span 内必有"));
-        if b.vct < a.vct {
-            return false;
-        }
-    }
-    true
+    let mut prev = u64::MAX;
+    let mut mono = true;
+    let n = walk_merged(
+        NCPUS,
+        &mut SwitchRings,
+        |rec| {
+            mono = rec.vct <= prev;
+            prev = rec.vct;
+            mono
+        },
+        |rec: &SwitchRec| rec.vct,
+    );
+    n > 0 && mono
 }
 
 // ---- 唤醒环（4-0 配套；block→wake 延迟 = AI调度 §4 第一级「唤醒模式」）----
@@ -293,47 +401,100 @@ fn reason_code(reason: WakeReason) -> u8 {
     }
 }
 
-/// 单核唤醒环（同 [`SwitchRing`] 协议：写方限本核 + seqlock 读者）。
+#[inline]
+fn wake_to_words(r: WakeRec) -> [u64; 4] {
+    let w3 = (r.task_id as u64)
+        | ((r.reason as u64) << 32)
+        | ((r.source as u64) << 40)
+        | ((r._pad[0] as u64) << 48)
+        | ((r._pad[1] as u64) << 56);
+    [r.vct, r.since_vct, r.wait_obj, w3]
+}
+
+#[inline]
+fn words_to_wake(w: [u64; 4]) -> WakeRec {
+    WakeRec {
+        vct: w[0],
+        since_vct: w[1],
+        wait_obj: w[2],
+        task_id: w[3] as u32,
+        reason: (w[3] >> 32) as u8,
+        source: (w[3] >> 40) as u8,
+        _pad: [(w[3] >> 48) as u8, (w[3] >> 56) as u8],
+    }
+}
+
+/// 单核唤醒环（同 [`SwitchRing`] 协议：纯原子 seqlock 槽，零 `static mut`、零 UB）。
 struct WakeRing {
     seq: AtomicU64,
-    head: usize,
-    total: u64,
-    recs: [WakeRec; WAKE_RING_LEN],
+    head: AtomicUsize,
+    total: AtomicU64,
+    recs: [[AtomicU64; 4]; WAKE_RING_LEN],
 }
 
 impl WakeRing {
     const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            head: 0,
-            total: 0,
-            recs: [WakeRec {
-                vct: 0,
-                since_vct: 0,
-                wait_obj: 0,
-                task_id: 0,
-                reason: 0,
-                source: 0,
-                _pad: [0; 2],
+            head: AtomicUsize::new(0),
+            total: AtomicU64::new(0),
+            recs: [const {
+                [
+                    AtomicU64::new(0),
+                    AtomicU64::new(0),
+                    AtomicU64::new(0),
+                    AtomicU64::new(0),
+                ]
             }; WAKE_RING_LEN],
+        }
+    }
+
+    #[inline]
+    fn write_slot(&self, idx: usize, rec: WakeRec) {
+        let w = wake_to_words(rec);
+        self.recs[idx][0].store(w[0], Ordering::Relaxed);
+        self.recs[idx][1].store(w[1], Ordering::Relaxed);
+        self.recs[idx][2].store(w[2], Ordering::Relaxed);
+        self.recs[idx][3].store(w[3], Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn read_slot(&self, idx: usize) -> WakeRec {
+        words_to_wake([
+            self.recs[idx][0].load(Ordering::Relaxed),
+            self.recs[idx][1].load(Ordering::Relaxed),
+            self.recs[idx][2].load(Ordering::Relaxed),
+            self.recs[idx][3].load(Ordering::Relaxed),
+        ])
+    }
+
+    fn reset(&self) {
+        self.seq.store(0, Ordering::Relaxed);
+        self.head.store(0, Ordering::Relaxed);
+        self.total.store(0, Ordering::Relaxed);
+        for slot in &self.recs {
+            slot[0].store(0, Ordering::Relaxed);
+            slot[1].store(0, Ordering::Relaxed);
+            slot[2].store(0, Ordering::Relaxed);
+            slot[3].store(0, Ordering::Relaxed);
         }
     }
 }
 
-static mut WAKE_RINGS: [WakeRing; NCPUS] = [WakeRing::new(), WakeRing::new()];
+static WAKE_RINGS: [WakeRing; NCPUS] = [const { WakeRing::new() }; NCPUS];
 
 /// 本核唤醒环写入一笔（seqlock 写方协议同 [`ring_write`]）。
-unsafe fn wake_ring_write(rec: WakeRec) {
+fn wake_ring_write(rec: WakeRec) {
     let cpu = cpu_id().min(NCPUS - 1);
-    // SAFETY: 写方限本核；读者经 seq 校验。
-    let r = &mut (*core::ptr::addr_of_mut!(WAKE_RINGS))[cpu];
+    let r = &WAKE_RINGS[cpu];
     let s = r.seq.load(Ordering::Relaxed);
     r.seq.store(s + 1, Ordering::Relaxed);
     fence(Ordering::Release);
-    r.recs[r.head] = rec;
-    r.head = (r.head + 1) % WAKE_RING_LEN;
-    r.total = r.total.wrapping_add(1);
-    fence(Ordering::Release);
+    let head = r.head.load(Ordering::Relaxed);
+    r.write_slot(head, rec);
+    r.head.store((head + 1) % WAKE_RING_LEN, Ordering::Relaxed);
+    let total = r.total.load(Ordering::Relaxed);
+    r.total.store(total.wrapping_add(1), Ordering::Relaxed);
     r.seq.store(s + 2, Ordering::Release);
 }
 
@@ -392,8 +553,7 @@ fn on_wake(task: &Task, reason: WakeReason) {
         source: src,
         _pad: [0; 2],
     };
-    // SAFETY: 写方限本核（见 wake_ring_write）；调用点 = 两个唤醒位。
-    unsafe { wake_ring_write(rec) }
+    wake_ring_write(rec);
     // R-0 增量直方图：延迟 = 唤醒时刻 − 入睡时刻（原始周期数——公约 5，
     // 不走 ns 换算）。负延迟 = 时钟倒走 = 睡眠戳/写点 bug → 严格断言
     // panic（写点执法盖**全历史**，比 wake_check 的环内条目更全；设计
@@ -409,18 +569,18 @@ fn on_wake(task: &Task, reason: WakeReason) {
     // 桶律单源 = berry-telface::latency_bucket（W3-Q10——host 钉板全域
     // 边界；此处消费同函数，零第二实现）。
     let idx = berry_telface::latency_bucket(lat);
-    // S-3c B13：直方图原子化（单核直写退役）——写序纪律 = 桶/极值/分计在
-    // 前，N 的 Release 递增**最后**（读者 N 的 Acquire 读最先，见 wake_hist）。
-    WAKE_HIST[idx].fetch_add(1, Ordering::Relaxed);
-    WAKE_HIST_MIN.fetch_min(lat, Ordering::Relaxed);
-    WAKE_HIST_MAX.fetch_max(lat, Ordering::Relaxed);
+    // Lock Model #62 Wave 2D：64B 每核分片直方图（零跨核 RMW 缓存行乒乓）；
+    // 单核写序纪律与旧全局版逐位等价：桶/极值/分计在前，分片 `n` 末位 Release 递增。
+    let shard = &CPU_TEL_SHARDS[tel_cpu_shard()];
+    shard.wake_buckets[idx].fetch_add(1, Ordering::Relaxed);
+    shard.wake_min.fetch_min(lat, Ordering::Relaxed);
+    shard.wake_max.fetch_max(lat, Ordering::Relaxed);
     if rec.reason == REASON_SIGNALED {
-        WAKE_HIST_SIG.fetch_add(1, Ordering::Relaxed);
+        shard.wake_sig.fetch_add(1, Ordering::Relaxed);
     } else {
-        // Timeout（Pending 编码 0 不可达——note_wake 只在置因后发射）。
-        WAKE_HIST_TMO.fetch_add(1, Ordering::Relaxed);
+        shard.wake_tmo.fetch_add(1, Ordering::Relaxed);
     }
-    WAKE_HIST_N.fetch_add(1, Ordering::Release);
+    shard.wake_n.fetch_add(1, Ordering::Release);
 }
 
 // ---- 刀1 per-source 唤醒记账（PM-17 终审 §5；不随 trace_off 关）----
@@ -681,114 +841,113 @@ pub fn wake_src_merge_hal() {
         .store(u, Ordering::Relaxed);
 }
 
-/// seqlock 读者：取 `cpu` 唤醒环内第 k 新条目（同 [`ring_peek`] 协议）。
-fn wake_ring_peek(cpu: usize, k: usize) -> Option<WakeRec> {
-    // SAFETY: 只读；半写窗由 seq 校验排除。
-    let r = unsafe { &(*core::ptr::addr_of!(WAKE_RINGS))[cpu] };
-    loop {
-        let s1 = r.seq.load(Ordering::Acquire);
-        if s1 & 1 == 1 {
-            continue;
-        }
-        let total = r.total;
-        let head = r.head;
-        if k >= total.min(WAKE_RING_LEN as u64) as usize {
-            fence(Ordering::Acquire);
-            let s2 = r.seq.load(Ordering::Relaxed);
-            if s1 == s2 {
-                return None;
+/// 唤醒环读面——[`berry_telface::ringmerge::RingStream`] 契约的 kernel
+/// 实现（同 [`SwitchRings`] 协议，全原子槽读）。
+struct WakeRings;
+
+impl berry_telface::ringmerge::RingStream<WakeRec> for WakeRings {
+    /// 该流最新一笔的写序号（空环 → `None`）。
+    fn newest(&mut self, stream: usize) -> Option<u64> {
+        WAKE_RINGS[stream].total.load(Ordering::Relaxed).checked_sub(1)
+    }
+
+    /// seqlock 读者：按写序号取一笔（版本变化重试；已被顶掉 / 还没写 →
+    /// `None`）。
+    fn read_at(&mut self, stream: usize, write_no: u64) -> Option<WakeRec> {
+        let r = &WAKE_RINGS[stream];
+        loop {
+            let s1 = r.seq.load(Ordering::Acquire);
+            if s1 & 1 == 1 {
+                continue; // 写方在窗内
             }
-            continue;
-        }
-        let idx = (head + WAKE_RING_LEN - 1 - k) % WAKE_RING_LEN;
-        let rec = r.recs[idx];
-        fence(Ordering::Acquire);
-        let s2 = r.seq.load(Ordering::Relaxed);
-        if s1 == s2 {
-            return Some(rec);
+            let total = r.total.load(Ordering::Relaxed);
+            let rec =
+                berry_telface::ringmerge::pos_of_write(write_no, total, WAKE_RING_LEN).map(|k| {
+                    let head = r.head.load(Ordering::Relaxed);
+                    r.read_slot((head + WAKE_RING_LEN - 1 - k) % WAKE_RING_LEN)
+                });
+            fence(Ordering::Acquire); // 槽读不得后移过复检
+            if s1 == r.seq.load(Ordering::Relaxed) {
+                return rec; // 有/无都在同一版本窗内定案
+            }
         }
     }
 }
 
 fn wake_ring_span(cpu: usize) -> usize {
-    // SAFETY: 只读 total。
-    let t = unsafe { (*core::ptr::addr_of!(WAKE_RINGS))[cpu].total };
+    let t = WAKE_RINGS[cpu].total.load(Ordering::Relaxed);
     // 帽律单源 ringmerge::span_cap（W3-Q81——与切换环 ring_span 同一具）。
     berry_telface::ringmerge::span_cap(t, WAKE_RING_LEN)
 }
 
 fn wake_ring_total(cpu: usize) -> u64 {
-    // SAFETY: 只读。
-    unsafe { (*core::ptr::addr_of!(WAKE_RINGS))[cpu].total }
+    WAKE_RINGS[cpu].total.load(Ordering::Relaxed)
 }
 
-/// 唤醒环累计写入数（全环求和；watchdog 断言用——boot sleeper 双路径后
-/// 必 ≥ 2）。
+/// 唤醒环累计写入数（**全槽求和**；watchdog 断言用——boot sleeper 双路径后
+/// 必 ≥ 2。2026-12-10 前只加 0、1 号环，与直方图样本数 `wake_hist().n`
+/// 全核计数不同口径）。
 pub fn wake_total() -> u64 {
-    wake_ring_total(0) + wake_ring_total(1)
+    (0..NCPUS).map(wake_ring_total).sum()
 }
 
-/// 唤醒环合并有效条数（各环 min 之和）。
+/// 唤醒环合并有效条数（各环 min 之和，帽 `NCPUS × WAKE_RING_LEN`）。
 pub fn wake_span() -> usize {
-    wake_ring_span(0) + wake_ring_span(1)
+    (0..NCPUS).map(wake_ring_span).sum()
 }
 
-/// 按新→旧序取合并第 `i` 条（0 = 最新；vct 归并同 [`last`]；越界 None）。
-/// 归并判定律单源 `ringmerge::merged_at`（W3-Q81——与切换环 last 同一具，
-/// 仅 peek 闭包与 vct 访问器不同）。
+/// 按新→旧序取合并第 `i` 条（0 = 最新；vct 归并同 [`last`]——`NCPUS` 环，
+/// 追新写形；越界 None）。归并判定律单源 `ringmerge::merged_at`（W3-Q81
+/// ——与切换环 last 同一具，仅环读面与 vct 访问器不同）。
 pub fn wake_last(i: usize) -> Option<WakeRec> {
-    berry_telface::ringmerge::merged_at(
-        i,
-        |k| wake_ring_peek(0, k),
-        |k| wake_ring_peek(1, k),
-        |r: &WakeRec| r.vct,
-    )
+    berry_telface::ringmerge::merged_at::<_, _, _, NCPUS>(NCPUS, i, &mut WakeRings, |r: &WakeRec| r.vct)
 }
 
 /// 环内出现过的唤醒原因掩码（bit0=Signaled、bit1=Timeout）。watchdog 断言
 /// boot 双路径覆盖用——**仅环未淘汰时有效**（boot 记录被新条目顶掉后，
 /// 掩码只反映环内现状，不再断言；boot 期单核 → 记录全在环 0，per-CPU 化
-/// 不改此断言面）。
+/// 不改此断言面）。单遍严格形走查（全部槽）。
 pub fn wake_reason_mask() -> u8 {
     let mut m = 0u8;
-    for i in 0..wake_span() {
-        let r = wake_last(i).expect("span 内必有");
-        if r.reason == REASON_SIGNALED {
-            m |= 1;
-        } else if r.reason == REASON_TIMEOUT {
-            m |= 2;
-        }
-    }
+    walk_merged(
+        NCPUS,
+        &mut WakeRings,
+        |r| {
+            if r.reason == REASON_SIGNALED {
+                m |= 1;
+            } else if r.reason == REASON_TIMEOUT {
+                m |= 2;
+            }
+            true
+        },
+        |r: &WakeRec| r.vct,
+    );
     m
 }
 
 /// 环健康自检（watchdog 周期断言）：①有货；②每条原因合法（∈
 /// Signaled/Timeout——出现 0 = Pending 漏进环 = 写路径 bug）；③延迟非负
 ///（`vct ≥ since_vct`——唤醒时刻早于入睡 = 戳或环有 bug）；④vct 从旧到新
-/// 单调不减（两环各单调 + vct 归并不破单调）；⑤刀1：归因源合法（∈ 6 真源
-/// ——NONE/UNKNOWN/未定义值进环 = on_wake 断言被绕过或环撕写）。
+/// 单调不减（各环各单调（单写者）+ 严格形归并的输出是全局真序的子序列，
+/// 不破单调）；⑤刀1：归因源合法（∈ 6 真源——NONE/UNKNOWN/未定义值进环 =
+/// on_wake 断言被绕过或环撕写）。单遍走查（全部槽），首条违例即止。
 pub fn wake_check() -> bool {
-    let s = wake_span();
-    if s == 0 {
-        return false;
-    }
-    for i in 0..s {
-        let r = wake_last(i).expect("span 内必有");
-        if (r.reason != REASON_SIGNALED && r.reason != REASON_TIMEOUT)
-            || !wake_src_valid(r.source)
-            || r.vct < r.since_vct
-        {
-            return false;
-        }
-    }
-    for i in (1..s).rev() {
-        let (a, b) =
-            (wake_last(i).expect("span 内必有"), wake_last(i - 1).expect("span 内必有"));
-        if b.vct < a.vct {
-            return false;
-        }
-    }
-    true
+    let mut prev = u64::MAX;
+    let mut ok = true;
+    let n = walk_merged(
+        NCPUS,
+        &mut WakeRings,
+        |r| {
+            ok = (r.reason == REASON_SIGNALED || r.reason == REASON_TIMEOUT)
+                && wake_src_valid(r.source)
+                && r.vct >= r.since_vct
+                && r.vct <= prev;
+            prev = r.vct;
+            ok
+        },
+        |r: &WakeRec| r.vct,
+    );
+    n > 0 && ok
 }
 
 // ---- R-0 唤醒延迟增量直方图（`docs/基准与压力测试设计-v1.0.md` §9；与唤醒环**并存**：
@@ -817,33 +976,78 @@ pub struct WakeHist {
     pub tmo: u64,
 }
 
-// S-3c B13：五计数器 + 桶全原子（拆 KL 后多核并发 fetch_*；KL 纪元单写者
-// 语义不变——fetch_* 是直写的严格上位替代）。
-static WAKE_HIST: [AtomicU64; WAKE_HIST_BUCKETS] =
-    [const { AtomicU64::new(0) }; WAKE_HIST_BUCKETS];
-static WAKE_HIST_N: AtomicU64 = AtomicU64::new(0);
-static WAKE_HIST_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
-static WAKE_HIST_MAX: AtomicU64 = AtomicU64::new(0);
-static WAKE_HIST_SIG: AtomicU64 = AtomicU64::new(0);
-static WAKE_HIST_TMO: AtomicU64 = AtomicU64::new(0);
+/// Lock Model #62 Wave 2D：per-CPU 64B 缓存行对齐遥测热计数分片（每核独占
+/// 独立缓存行，消除每次唤醒与每次 IPC 的跨核原子 RMW 缓存行乒乓）。槽数
+/// 单源 `PERCPU_SLOTS`（2026-12-10 全槽化——原先另钉 16，16..31 号核折到
+/// 15 号分片共写：直方图样本数与 [`wake_total`] 的「恒相等」会错账）。
+const TEL_SHARD_CPUS: usize = berry_sched::PERCPU_SLOTS;
 
-/// 直方图快照（只读）。**读序纪律**（S-3c B13 无锁窗版）：N 先读（Acquire，
-/// 与写方末位 Release 递增配对——凡计入 n 的样本，其桶/极值写已可见）→
-/// 后读的桶之和恒 ≥ n（之后落桶的只增不减，分位扫描必达，不耗尽）→ min
-/// 先于 max 读（min 只减、max 只增，min_read ≤ min_old ≤ max_old ≤
-/// max_read 恒立）——打印端的两条形状断言（n>0 ⇒ min≠哨兵、min≤max）在
-/// 并发窗内也不会假阳性。
-pub fn wake_hist() -> WakeHist {
-    let n = WAKE_HIST_N.load(Ordering::Acquire);
-    let mut buckets = [0u64; WAKE_HIST_BUCKETS];
-    for i in 0..WAKE_HIST_BUCKETS {
-        buckets[i] = WAKE_HIST[i].load(Ordering::Relaxed);
+#[inline]
+fn tel_cpu_shard() -> usize {
+    cpu_id().min(TEL_SHARD_CPUS - 1)
+}
+
+#[repr(align(64))]
+struct CpuTelShard {
+    wake_n: AtomicU64,
+    wake_min: AtomicU64,
+    wake_max: AtomicU64,
+    wake_sig: AtomicU64,
+    wake_tmo: AtomicU64,
+    ipc_fast_hits: AtomicU64,
+    ipc_fast_misses: AtomicU64,
+    ipc_direct: AtomicU64,
+    wake_buckets: [AtomicU64; WAKE_HIST_BUCKETS],
+}
+
+impl CpuTelShard {
+    const fn new() -> Self {
+        Self {
+            wake_n: AtomicU64::new(0),
+            wake_min: AtomicU64::new(u64::MAX),
+            wake_max: AtomicU64::new(0),
+            wake_sig: AtomicU64::new(0),
+            wake_tmo: AtomicU64::new(0),
+            ipc_fast_hits: AtomicU64::new(0),
+            ipc_fast_misses: AtomicU64::new(0),
+            ipc_direct: AtomicU64::new(0),
+            wake_buckets: [const { AtomicU64::new(0) }; WAKE_HIST_BUCKETS],
+        }
     }
-    let min = WAKE_HIST_MIN.load(Ordering::Relaxed);
-    // 须后于 min（见读序纪律）。
-    let max = WAKE_HIST_MAX.load(Ordering::Relaxed);
-    let sig = WAKE_HIST_SIG.load(Ordering::Relaxed);
-    let tmo = WAKE_HIST_TMO.load(Ordering::Relaxed);
+}
+
+static CPU_TEL_SHARDS: [CpuTelShard; TEL_SHARD_CPUS] =
+    [const { CpuTelShard::new() }; TEL_SHARD_CPUS];
+
+/// 直方图快照（只读聚合全槽分片）：逐核先 Acquire 读 `wake_n`，再读桶/极值/分计，
+/// 严格保持 `sum(buckets) >= n` 与 `n > 0 => min <= max && min != u64::MAX`。
+pub fn wake_hist() -> WakeHist {
+    let mut n = 0u64;
+    let mut buckets = [0u64; WAKE_HIST_BUCKETS];
+    let mut min = u64::MAX;
+    let mut max = 0u64;
+    let mut sig = 0u64;
+    let mut tmo = 0u64;
+    for shard in CPU_TEL_SHARDS.iter() {
+        let sn = shard.wake_n.load(Ordering::Acquire);
+        if sn == 0 {
+            continue;
+        }
+        n += sn;
+        for i in 0..WAKE_HIST_BUCKETS {
+            buckets[i] += shard.wake_buckets[i].load(Ordering::Relaxed);
+        }
+        let smin = shard.wake_min.load(Ordering::Relaxed);
+        if smin < min {
+            min = smin;
+        }
+        let smax = shard.wake_max.load(Ordering::Relaxed);
+        if smax > max {
+            max = smax;
+        }
+        sig += shard.wake_sig.load(Ordering::Relaxed);
+        tmo += shard.wake_tmo.load(Ordering::Relaxed);
+    }
     WakeHist { buckets, n, min, max, sig, tmo }
 }
 
@@ -1052,19 +1256,20 @@ static BILLING_CROSS_DOMAIN: core::sync::atomic::AtomicU64 =
 
 // ---- 1.1/S4-b：per-domain CPU 时长账户（区间计费法）----
 
-/// S4-b 区间计费 per-CPU 槽（SMP 数组化——cpu_id() 索引）：recv 侧设
-/// domain + CNTVCT 戳，send 侧算差 → billing_charge。v1 诚实近似：send
-/// 前可能穿插其他任务（wall-clock 而非 pure CPU——精确 per-task 需
-/// TCB 扩字段，留 S5-c 后）。
-pub static BILLING_RECV_DOMAIN: [core::sync::atomic::AtomicU64; 2] = [
-    const { core::sync::atomic::AtomicU64::new(0) }; 2];
-pub static BILLING_RECV_VCT: [core::sync::atomic::AtomicU64; 2] = [
-    const { core::sync::atomic::AtomicU64::new(0) }; 2];
+/// S4-b / Wave 2D 修复：原 2 核定容 + `cpu_id() & 1` 在 >=4 核 SMP 上 CPU 2/3 会静默覆写
+/// CPU 0/1 的域计费时间戳；Wave 2D 扩至 16 核并按 `min(15)` 钳位；2026-12-10
+/// 全槽化起槽数单源 `PERCPU_SLOTS`（`.min()` 留作野核号护栏——32 槽下不再
+/// 有核共写一槽）。
+pub const BILLING_CPUS: usize = berry_sched::PERCPU_SLOTS;
+pub static BILLING_RECV_DOMAIN: [core::sync::atomic::AtomicU64; BILLING_CPUS] = [
+    const { core::sync::atomic::AtomicU64::new(0) }; BILLING_CPUS];
+pub static BILLING_RECV_VCT: [core::sync::atomic::AtomicU64; BILLING_CPUS] = [
+    const { core::sync::atomic::AtomicU64::new(0) }; BILLING_CPUS];
 
-/// 当前 CPU 的计费槽索引（SMP 安全——cpu_id() 本核恒有效）。
+/// 当前 CPU 的计费槽索引（全槽，零跨核槽覆写）。
 #[inline]
 pub fn billing_slot() -> usize {
-    berry_hal_aarch64::smp::cpu_id() as usize & 1 // 2 核帽
+    (berry_hal_aarch64::smp::cpu_id() as usize).min(BILLING_CPUS - 1)
 }
 
 /// 账户表容量（v1 目标 ≤4 deadline 进程 + fair 域——8 槽余量）。值单源
@@ -1193,42 +1398,49 @@ pub fn intent_tally() -> &'static berry_itally::IntentTally {
 // 可观测信号；IRQ 屏蔽路径静态计数，零分配）。S-2 I50 起原子化（同上：
 // 写点锁窗内单写者，读点锁窗外安全）----
 
-/// fastpath 命中数（检查链全过 → 定点唤醒 + 直切判定）。
-static IPC_FAST_HITS: AtomicU64 = AtomicU64::new(0);
-/// slowpath 走数（检查链任一不满足 → `wake_matching` 全匹配——含「无等待者」
-/// 的常态流水线 send；配比 = 快路覆盖率）。
-static IPC_FAST_MISSES: AtomicU64 = AtomicU64::new(0);
-/// 直切发生数（fastpath 唤醒后 `try_preempt` 真的切走——严格更高 eff 才切）。
-static IPC_DIRECT: AtomicU64 = AtomicU64::new(0);
-
-/// 记一次 fastpath 命中（send 检查链全过）。
+/// 记一次 fastpath 命中（64B 本核分片，零跨核缓存行乒乓）。
 pub fn ipc_fast_hit() {
-    IPC_FAST_HITS.fetch_add(1, Ordering::Relaxed);
+    CPU_TEL_SHARDS[tel_cpu_shard()]
+        .ipc_fast_hits
+        .fetch_add(1, Ordering::Relaxed);
 }
 
-/// 记一次 slowpath（检查链不满足或无等待者）。
+/// 记一次 slowpath（64B 本核分片）。
 pub fn ipc_fast_miss() {
-    IPC_FAST_MISSES.fetch_add(1, Ordering::Relaxed);
+    CPU_TEL_SHARDS[tel_cpu_shard()]
+        .ipc_fast_misses
+        .fetch_add(1, Ordering::Relaxed);
 }
 
-/// 记一次直切（`try_preempt` 切走）。
+/// 记一次直切（64B 本核分片）。
 pub fn ipc_direct_switch() {
-    IPC_DIRECT.fetch_add(1, Ordering::Relaxed);
+    CPU_TEL_SHARDS[tel_cpu_shard()]
+        .ipc_direct
+        .fetch_add(1, Ordering::Relaxed);
 }
 
-/// fastpath 命中累计。
+/// fastpath 命中累计（聚合全槽分片）。
 pub fn ipc_fast_hits() -> u64 {
-    IPC_FAST_HITS.load(Ordering::Relaxed)
+    CPU_TEL_SHARDS
+        .iter()
+        .map(|s| s.ipc_fast_hits.load(Ordering::Relaxed))
+        .sum()
 }
 
-/// slowpath 累计。
+/// slowpath 累计（聚合全槽分片）。
 pub fn ipc_fast_misses() -> u64 {
-    IPC_FAST_MISSES.load(Ordering::Relaxed)
+    CPU_TEL_SHARDS
+        .iter()
+        .map(|s| s.ipc_fast_misses.load(Ordering::Relaxed))
+        .sum()
 }
 
-/// 直切累计。
+/// 直切累计（聚合全槽分片）。
 pub fn ipc_direct_total() -> u64 {
-    IPC_DIRECT.load(Ordering::Relaxed)
+    CPU_TEL_SHARDS
+        .iter()
+        .map(|s| s.ipc_direct.load(Ordering::Relaxed))
+        .sum()
 }
 
 // ---- consent 审批事件词汇预留（`AI同意面设计-v1.0.md` §2 审计层事件词汇
@@ -1261,7 +1473,7 @@ pub const CONSENT_EV_EXPIRE: u8 = 4;
 #[allow(dead_code)] // 同上——v1 词汇预留无消费者
 pub const CONSENT_EV_RAN_ANYWAY: u8 = 5;
 
-// ---- 0x84 op=1：memstat 定长快照装配（遥测 v3 首件——`docs/可观测性设计-v1.2.md`
+// ---- 0x84 op=1：memstat 定长快照装配（遥测 v3 首件——`docs/可观测性设计-v1.3.md`
 // §3；RAM 五域读点，bsh free 消费。形状与 op 常量单源 = berry-telface
 // [`MemstatRec`]/`TELEMETRY_OP_MEMSTAT`；双族环快照 op=2 已落地——见文件尾
 // 环快照装配段）----
@@ -1302,32 +1514,30 @@ pub(crate) fn memstat_snapshot() -> MemstatRec {
 /// 同款不占锁死等：保证前进（免 EAGAIN 重试风暴），降级可由
 /// `total>0 ∧ count==0` 判、环安静由 `total==0` 判。
 ///
-/// 协议逐行镜像 [`ring_peek`] 的 fence/复检序（S-3c seqlock 纪律——窗内
-/// fence 序漂移 = 撕裂数据进 ABI）。与 `ring_peek` 的域界：peek 是无上界
-/// 单条读者（watchdog 现役面——现状零改不连坐）；本函数是带上界整段读者
+/// 协议逐行镜像 [`SwitchRings::read_at`] 的 fence/复检序（S-3c seqlock 纪律
+/// ——窗内 fence 序漂移 = 撕裂数据进 ABI）。与它的域界：`read_at` 是按写序号
+/// 取单条的读者（watchdog 现役面）；本函数是带上界整段读者
 /// （op=2 快照专用）。活锁数学：写方限本核，读者 syscall 期间本核切换环
 /// 结构性静止（切换写点在切换路径），竞态面 = 对侧核环＋本核唤醒环 IRQ
 /// 语境两处，单次撞窗概率 p 下 64 连撞 = p^64——上界使活锁结构性不存在。
 pub(crate) fn ring_snap_into(cpu: usize, out: &mut [u8]) -> (u32, u64) {
-    // SAFETY: 只读；半写窗由 seq 校验排除（重试/降级）。
-    let r = unsafe { &(*core::ptr::addr_of!(SWITCH_RINGS))[cpu] };
+    let r = &SWITCH_RINGS[cpu];
     let rec_size = core::mem::size_of::<SwitchRec>();
     let cap = out.len() / rec_size;
-    // 审查修：total 以无原子普通读播种（ring_span :223 惯例）——64 轮全见
-    // odd 的溢出形态也保住 total>0 降级签名（G6 三态可区分不塌缩成空态）。
-    let mut last_total = r.total;
+    // 64 轮全见 odd 的溢出形态也保住 total>0 降级签名（G6 三态可区分不塌缩成空态）。
+    let mut last_total = r.total.load(Ordering::Relaxed);
     for _ in 0..64 {
         let s1 = r.seq.load(Ordering::Acquire);
         if s1 & 1 == 1 {
             continue; // 写方在窗内——计一次重试
         }
-        let total = r.total;
-        let head = r.head;
+        let total = r.total.load(Ordering::Relaxed);
+        let head = r.head.load(Ordering::Relaxed);
         last_total = total;
         let (count, start) = berry_telface::ringmerge::fill_span(total, head, RING_LEN);
         let n = count.min(cap); // 整条粒度截尾（余量尽——返回值自证）
         for i in 0..n {
-            let rec = r.recs[(start + i) % RING_LEN];
+            let rec = r.read_slot((start + i) % RING_LEN);
             let off = i * rec_size;
             out[off..off + 8].copy_from_slice(&rec.vct.to_le_bytes());
             out[off + 8..off + 12].copy_from_slice(&rec.prev.to_le_bytes());
@@ -1347,23 +1557,22 @@ pub(crate) fn ring_snap_into(cpu: usize, out: &mut [u8]) -> (u32, u64) {
 
 /// 唤醒环快照读窗（同 [`ring_snap_into`] 协议——rec 32B 七域）。
 pub(crate) fn wake_ring_snap_into(cpu: usize, out: &mut [u8]) -> (u32, u64) {
-    // SAFETY: 只读；半写窗由 seq 校验排除（重试/降级）。
-    let r = unsafe { &(*core::ptr::addr_of!(WAKE_RINGS))[cpu] };
+    let r = &WAKE_RINGS[cpu];
     let rec_size = core::mem::size_of::<WakeRec>();
     let cap = out.len() / rec_size;
-    let mut last_total = r.total; // 审查修：播种普通读保降级签名（同 switch 侧）
+    let mut last_total = r.total.load(Ordering::Relaxed);
     for _ in 0..64 {
         let s1 = r.seq.load(Ordering::Acquire);
         if s1 & 1 == 1 {
             continue; // 写方在窗内——计一次重试
         }
-        let total = r.total;
-        let head = r.head;
+        let total = r.total.load(Ordering::Relaxed);
+        let head = r.head.load(Ordering::Relaxed);
         last_total = total;
         let (count, start) = berry_telface::ringmerge::fill_span(total, head, WAKE_RING_LEN);
         let n = count.min(cap); // 整条粒度截尾（余量尽——返回值自证）
         for i in 0..n {
-            let rec = r.recs[(start + i) % WAKE_RING_LEN];
+            let rec = r.read_slot((start + i) % WAKE_RING_LEN);
             let off = i * rec_size;
             out[off..off + 8].copy_from_slice(&rec.vct.to_le_bytes());
             out[off + 8..off + 16].copy_from_slice(&rec.since_vct.to_le_bytes());
@@ -1385,19 +1594,35 @@ pub(crate) fn wake_ring_snap_into(cpu: usize, out: &mut [u8]) -> (u32, u64) {
 /// op=2 快照头装配（v1 轻头——version/hdr_bytes/cntfrq/几何三元组；零
 /// static 状态〔generation 已砍，裁决 3 记档〕）。cntfrq 是消费方 vct→ns
 /// 换算唯一源（公约 5 归消费方但因子内核给——防硬编码伪 ABI）。
+/// Wave 2BP 起 `ring_cpus` 恒写 V1 ABI 冻结值 2（内部其余槽只写不导，
+/// 全域读口走 op=7 / [`rings_hdr_v2`]）。
 pub(crate) fn rings_hdr() -> berry_telface::RingsHdrV1 {
     berry_telface::RingsHdrV1 {
         version: berry_telface::RINGS_SNAP_VER,
         hdr_bytes: core::mem::size_of::<berry_telface::RingsHdrV1>() as u32,
         cntfrq: berry_hal_aarch64::timer::cntfrq(),
         ring_len: RING_LEN as u64,
-        ring_cpus: NCPUS as u64,
+        ring_cpus: RING_SNAP_CPUS_V1 as u64,
+    }
+}
+
+/// op=7 快照头装配（V2——布局与 V1 同形、`version=2`、`ring_cpus=16`；
+/// 导出前 16 环——V2 ABI 冻结，`ring_cpus` 写 `TELEMETRY_RINGS_V2_CPUS`
+/// 而非内部槽数 `NCPUS`：2026-12-10 全槽化后内部 32 槽，16..31 号环只写
+/// 不导，全域导出须另开 op 值）。cntfrq 语义同 [`rings_hdr`]。
+pub(crate) fn rings_hdr_v2() -> berry_telface::RingsHdrV1 {
+    berry_telface::RingsHdrV1 {
+        version: berry_telface::RINGS_SNAP_VER_V2,
+        hdr_bytes: core::mem::size_of::<berry_telface::RingsHdrV1>() as u32,
+        cntfrq: berry_hal_aarch64::timer::cntfrq(),
+        ring_len: RING_LEN as u64,
+        ring_cpus: berry_telface::TELEMETRY_RINGS_V2_CPUS as u64,
     }
 }
 
 // ---- ktest 种子口（op=2 环快照对拍专用——**仅 ktest 静止窗合法**
 // （`ktest::run` 先于 `telemetry::init`〔main.rs :1007 < :1140〕：钩子未
-// 注册、四环零写者零并发——test_loadgen 手驱先例族）；生产路径禁调。
+// 注册、各环零写者零并发——test_loadgen 手驱先例族）；生产路径禁调。
 // 种子直写补齐「空窗 ktest 只能测头」的结构性缺口（裁决 8）；用毕必须
 // [`ktest_reset_rings`] 清零——封堵种子对 G1.5 双形态断言（off 臂
 // total()==0 真空执法/on 臂断言基线）的污染（K4）。----
@@ -1406,37 +1631,33 @@ pub(crate) fn rings_hdr() -> berry_telface::RingsHdrV1 {
 /// ——模拟顺序覆写 wrap），同步 head/total。seq 保持 even 不动——静止窗
 /// 无写者，种子即稳定版本（无需开写窗）。
 pub(crate) fn ktest_seed_switch(cpu: usize, recs: &[SwitchRec]) {
-    // SAFETY: ktest 静止窗（钩子未注册）无并发写者/读者；直写槽/head/total。
-    let r = unsafe { &mut (*core::ptr::addr_of_mut!(SWITCH_RINGS))[cpu] };
+    let r = &SWITCH_RINGS[cpu];
     for (i, rec) in recs.iter().enumerate() {
-        r.recs[i % RING_LEN] = *rec;
+        r.write_slot(i % RING_LEN, *rec);
     }
-    r.head = recs.len() % RING_LEN;
-    r.total = recs.len() as u64;
+    r.head.store(recs.len() % RING_LEN, Ordering::Relaxed);
+    r.total.store(recs.len() as u64, Ordering::Release);
 }
 
 /// 种子直写：`cpu` 唤醒环（同 [`ktest_seed_switch`] 协议）。
 pub(crate) fn ktest_seed_wake(cpu: usize, recs: &[WakeRec]) {
-    // SAFETY: ktest 静止窗无并发写者/读者；直写槽/head/total。
-    let r = unsafe { &mut (*core::ptr::addr_of_mut!(WAKE_RINGS))[cpu] };
+    let r = &WAKE_RINGS[cpu];
     for (i, rec) in recs.iter().enumerate() {
-        r.recs[i % WAKE_RING_LEN] = *rec;
+        r.write_slot(i % WAKE_RING_LEN, *rec);
     }
-    r.head = recs.len() % WAKE_RING_LEN;
-    r.total = recs.len() as u64;
+    r.head.store(recs.len() % WAKE_RING_LEN, Ordering::Relaxed);
+    r.total.store(recs.len() as u64, Ordering::Release);
 }
 
-/// 种子清零：四环恢复 `new()` 初值（recs 清零/head=0/total=0/seq 归 0）
+/// 种子清零：各环（全部 `NCPUS` 槽 × 2 族）恢复 `new()` 初值（recs 清零/
+/// head=0/total=0/seq 归 0）
 /// ——种子用毕即清（K4）；清零后 boot 真数据从初值累计，语义零漂移。
 pub(crate) fn ktest_reset_rings() {
-    // SAFETY: ktest 静止窗无并发写者/读者。
-    let rings = unsafe { &mut (*core::ptr::addr_of_mut!(SWITCH_RINGS)) };
-    for r in rings.iter_mut() {
-        *r = SwitchRing::new();
+    for r in &SWITCH_RINGS {
+        r.reset();
     }
-    let rings = unsafe { &mut (*core::ptr::addr_of_mut!(WAKE_RINGS)) };
-    for r in rings.iter_mut() {
-        *r = WakeRing::new();
+    for r in &WAKE_RINGS {
+        r.reset();
     }
 }
 
@@ -1563,7 +1784,8 @@ fn procstat_state_code(s: TaskState) -> u8 {
 
 /// op=4 快照装配（[`berry_telface::ProcStatHdrV1`] 40B 头＋定宽 40B
 /// [`berry_telface::ProcStatRecV1`] 行×行数动态）：[`berry_sched::
-/// for_each_inflight_task`] 任务集三并集遍历（SLEEPQ→RQ0→RQ1 确定性序）
+/// for_each_inflight_task`] 任务集三并集遍历（SLEEPQ→RQ0→RQ1→… 全部 RQ 槽，
+/// 确定性序）
 /// →行落 stage → `now_vct` 行读毕后取 → 头最后装配落笔 offset 0 → 返回
 /// 40+rows×40（≥40 头自证）。
 ///
@@ -1571,11 +1793,12 @@ fn procstat_state_code(s: TaskState) -> u8 {
 /// [`berry_telface::PROCSTAT_ROWS_CAP`] ∧ limit 余量整行（整行粒度截尾
 /// ——半行结构性写不出）；rows=min(seen, (limit−40)/40, 128)。②
 /// `now_vct` 行读毕后取（头锚时序——wsrc 判例）。③ 头最后落笔（op=2 头
-/// 最后落笔判例）。④ 返回 40+rows×40。不重试不设窗（读口零写、四锁窗
+/// 最后落笔判例）。④ 返回 40+rows×40。不重试不设窗（读口零写、包络窗
 /// 内全冻结）。
 ///
-/// **一致性契约（G6——同窗一致快照，0x84 族首例）**：调用契约 = SQ+
-/// RQ0+RQ1+KL 四锁窗（0x84 SVC 入口 SQ_RQ_TABLE 类终态正序预取）内行集
+/// **一致性契约（G6——同窗一致快照，0x84 族首例）**：调用契约 = SQ＋全部
+/// 在线 RQ 环＋KL 的包络窗（0x84 SVC 入口 SQ_RQ_TABLE 类终态正序预取——
+/// 件二十二起在线环升序全取）内行集
 /// 与行内字段同窗定型——强于 op=2 逐环一致/op=3 逐字段非一致。计数器族
 /// Relaxed 读（统计信号无序角色——四锁窗内无并发写者，值即冻结真值）。
 /// **在跑段未结算 = cpu_ticks 诚实上界**：对核 EL0 在跑任务的本段时长

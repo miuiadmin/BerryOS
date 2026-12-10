@@ -11,7 +11,7 @@ edition = "2021"
 # 小工作区 path 依赖，同 stdhello 不入 members——本 crate 零 syscall 面故
 # 入 members 挂 host 测试）与 3.0 bsh-syntax 共用的词法层单源——扫描核即
 # 3.0 Lexer 词法层，禁平行第二套扫描器。
-description = "BerryOS bsh lexer: single-pass Item stream + quote-aware views (render/fields/word_texts) + strip_bg"
+description = "BerryOS bsh lexer: single-pass Item stream + quote-aware views (render/fields/word_texts) + strip_bg + simple-command head helpers"
 license = "Apache-2.0"
 
 [dependencies]

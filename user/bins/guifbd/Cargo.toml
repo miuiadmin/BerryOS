@@ -15,6 +15,7 @@ edition = "2021"
 # 端，vblk VBLK ok 同款）；段②起 park 换 serve 循环收 console 转发上屏。
 # GUI-2 段③（消费侧首刀）：serve 循环升格三路（present→hdi→console 轮询
 # + wait_many n=3 并等，deadline=min(下次软 vsync 点, now+10s) 进调用）；
+# 现为四路 wm→present→hdi→console（批B 起 wm 排最前、n 随 wm 态 3 或 4）。
 # present 域六 op 服务端真身（blit-at-SUBMIT + credits≤2 + 两条 ST_BAD
 # damage 立法 + 拒面 close 随行 handle）+ hdi 域软 vsync 四 op 退化形；
 # console 路恒同步直写 + FULL 纯记账；首个 gfx 帧一次性 `GFXF ok n=`。
@@ -41,11 +42,26 @@ berry-guiproto = { path = "../../berry-guiproto" }
 berry-gpuproto = { path = "../../berry-gpuproto" }
 # B1-c：virtqueue 传输（RingLayout/publish/used + mmio 表 + INDIRECT 位）。
 berry-virtio = { path = "../../../drivers/berry-virtio" }
+# 开机双模式（契约 2026-11-30）：开机面的三纯件加 fbinfo 页单源——
+# berry-bootprogress（阶段词表 BootStage、剖面 Profile、版式 Layout 与增量
+# 绘制器 Renderer——第 0 帧合成与条区增量重画）、berry-progface（整形核心
+# Shaper：真值/时间曲线/显示值三件分离，表驱动下标 = 词表表序）、
+# berry-bootlog（verbose 形文字面：跟随解析、级别表、行环、版式、脏行与
+# 心跳文本）、berry-hofface（fbinfo 页第 10 到 14 域偏移与位布局单源——内核、
+# svcmgr、本服务三方同引）。四个都是 no_std 纯件，host 测试面同吃。
+berry-bootprogress = { path = "../../berry-bootprogress" }
+berry-progface = { path = "../../../progface" }
+berry-bootlog = { path = "../../berry-bootlog" }
+berry-hofface = { path = "../../../hofface" }
 
 # guest 面依赖（musl/linux 侧才在场——gui-inputd 同款门控）：crt0/交接
 # stdin/park（host `cargo test --lib` 只建 lib 纯面，bin 不连 berry-libc）。
 # heap-4m：波3 批B 带缓存 boot 一次性分配贴 1MiB 悬崖（紧凑档 800×160×4×4
 # =1.95MiB、big 档 1080 宽=2.64MiB，均超默认 1MiB 堆——提档同 launcher 先例）。
+# 带缓存门 = 这 4MiB 堆 − 256KiB 保留额 = 3.75MiB（lib `BAND_CACHE_HEAP` /
+# `BAND_CACHE_RESERVE`；留给 fbinfo 页与开机面，verbose 文字面约 128KiB）。
+# 换档须同步 lib 常量：guest.rs 编译期钉板把 `BAND_CACHE_HEAP` 与
+# berry-libc `HEAP_SIZE` 连死，错值即构建红。
 [target.'cfg(target_os = "linux")'.dependencies]
 berry-libc = { path = "../../berry-libc", features = ["heap-4m"] }
 

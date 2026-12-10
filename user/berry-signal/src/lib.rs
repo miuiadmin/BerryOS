@@ -108,6 +108,9 @@ pub const SIGUSR1: i32 = 10;
 pub const SIGUSR2: i32 = 12;
 /// SIGTERM（15）——sigchild 默认动作终止档（collect 143 = 128+15）。
 pub const SIGTERM: i32 = 15;
+/// SIGPIPE（13）——libc 写侧 EPIPE 的配套信号（POSIX `write` 对无读者管道
+/// 钦定；默认动作终止 = 128 加 13 = 141，SIG_IGN/handler 则写者得 -1/EPIPE）。
+pub const SIGPIPE: i32 = 13;
 /// musl `sigset_t` 字节宽（1024 位；语义位仅 1..=64）。
 pub const SIGSET_BYTES: usize = 128;
 

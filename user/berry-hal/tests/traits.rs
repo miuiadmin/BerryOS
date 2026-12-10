@@ -3,7 +3,8 @@
 //! VirtualClock）、trait object 使用（`Box<dyn Mmio>` 等四trait 的 dyn 面
 //! ——统一抽象让驱动经 dyn 持平台实现，mock 与真实现同契约互换）+
 //! VirtioMmio 假面板全套（volatile 读写 roundtrip/界检值不炸/寄存器
-//! 便捷面偏移单源）。
+//! 便捷面偏移单源）+ 蓄水池 `free` 面的池界（半开区间，含池基址、不含
+//! 池尾后一字节）与重复释放饱和。
 
 use berry_hal::{BumpDmaAlloc, Clock, DmaAlloc, HalError, IrqCtl, Mmio, VirtioMmio, VirtualClock};
 use berry_virtio::mmio;
@@ -473,6 +474,23 @@ fn virtio_mmio_roundtrip_and_bounds() {
     assert_eq!(VirtioMmio::new(w.0.as_mut_ptr(), 0).err(), Some(HalError::Invalid));
 }
 
+// P0 巡检（URG-20261207-083605-21c1a9）：基址未 4 对齐 = `read_volatile::<u32>` 的 UB 前提，
+// 建窗即拒——界检只保偏移对齐，基址这一半归构造期（旧形放行，未对齐读是 UB）。
+#[test]
+fn virtio_mmio_rejects_misaligned_base() {
+    let mut w = zero_window();
+    // 页对齐窗内的 +1 / +2 / +3 基址：都在窗内，只是没对齐。
+    for off in [1usize, 2, 3] {
+        let p = unsafe { w.0.as_mut_ptr().add(off) };
+        assert_eq!(VirtioMmio::new(p, 4096 - off).err(), Some(HalError::Invalid), "off={off}");
+    }
+    // 4 对齐的偏移基址照收。
+    let p = unsafe { w.0.as_mut_ptr().add(4) };
+    assert!(VirtioMmio::new(p, 4092).is_ok());
+    // 建窗被拒 = 没有任何读写发生，面板全零。
+    assert!(w.0.iter().all(|&b| b == 0));
+}
+
 #[test]
 fn virtio_mmio_register_semantics() {
     // 鉴定便捷面：偏移单源引 berry_virtio::mmio（面板填啥读啥）。
@@ -549,4 +567,66 @@ fn hal_composition_driver_business_via_dyn() {
     c.spin_us(1000);
     assert_eq!(c.now_us(), 1000);
     assert_eq!(m.read32(mmio::STATUS), ST_ACKNOWLEDGE | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK);
+}
+
+/// `BumpDmaAlloc::free_coherent` 的池界与重复释放（2026-12-09 突变对拍实抓
+/// 三处存活：`in_pool` 的下界、上界，与在册数的饱和减——文档写着「start..end
+/// 半开区间」与「误释放不炸库」，此前没有测试钉住）。
+///
+/// 期望值手算。池基址不外露，按文档规则反推：物理长 = `capacity + DMA_ALIGN - 1`；
+/// 首笔 1 字节分配落在基址之后的首个对齐边界，基址垫片 pad ∈ [0, DMA_ALIGN)，
+/// 分配后 `pool_used() = pad + 1`。于是池基址 = `p1 − pad`，池尾后一字节 =
+/// `p1 − pad + capacity + DMA_ALIGN − 1`。
+///
+/// - 下界：`[p1 − pad, p1]` 这 pad + 1 个地址全在池内（含池基址本身），逐个
+///   释放，在册数恰降 pad + 1。
+/// - 上界：池尾后一字节不在池内，释放被忽略；池内最后一字节照常销账。
+/// - 池外：空指针与栈上地址，忽略。
+/// - 重复释放：同一指针连放两次，在册数停在 0（饱和，不回卷）。
+#[test]
+fn bump_dma_free_pool_bounds_half_open_and_double_free_saturates() {
+    const CAP: usize = 65_536;
+    let mut d = BumpDmaAlloc::new(CAP).unwrap();
+    let p1 = d.alloc_coherent(1).unwrap();
+    let pad = d.pool_used() - 1;
+    assert!(pad < berry_hal::DMA_ALIGN, "基址垫片 pad={pad}");
+
+    // 再放 199 笔 1 字节：在册 200、配额已计 200。物理占用不超过
+    // pad + 1 + 199 × DMA_ALIGN ≤ 63 + 1 + 12736，远在物理长 65599 之内。
+    for _ in 0..199 {
+        assert!(d.alloc_coherent(1).is_ok());
+    }
+    assert_eq!((d.live_count(), d.used()), (200, 200));
+
+    // 下界：池基址到 p1 的 pad + 1 个地址都在池内（释放只销账，不退配额）。
+    for k in 0..=pad {
+        d.free_coherent(p1.wrapping_sub(k));
+    }
+    assert_eq!(d.live_count(), 200 - (pad + 1), "下界含池基址");
+    assert_eq!(d.used(), 200, "释放不退配额");
+
+    // 上界：池尾后一字节被忽略；池内最后一字节照常销账。
+    let base = p1 as usize - pad;
+    let end = base + CAP + berry_hal::DMA_ALIGN - 1;
+    let live = d.live_count();
+    d.free_coherent(end as *mut u8);
+    assert_eq!(d.live_count(), live, "池尾后一字节不在池内");
+    d.free_coherent((end - 1) as *mut u8);
+    assert_eq!(d.live_count(), live - 1, "池内最后一字节在池内");
+
+    // 池外：空指针与栈上地址。
+    let live = d.live_count();
+    let mut on_stack = 0u8;
+    d.free_coherent(core::ptr::null_mut());
+    d.free_coherent(core::ptr::addr_of_mut!(on_stack));
+    assert_eq!(d.live_count(), live, "池外指针忽略");
+
+    // 重复释放：在册数饱和在 0。
+    let mut d2 = BumpDmaAlloc::new(128).unwrap();
+    let p = d2.alloc_coherent(8).unwrap();
+    assert_eq!(d2.live_count(), 1);
+    d2.free_coherent(p);
+    assert_eq!(d2.live_count(), 0);
+    d2.free_coherent(p);
+    assert_eq!(d2.live_count(), 0, "重复释放不回卷");
 }

@@ -145,6 +145,8 @@ impl TaskContext {
     ///（appspawn TLS 寄存器协议刀 2026-11-22：装载侧 PT_TLS
     /// 〔vaddr/filesz/memsz/align〕经 r[4..7] 递入 trampoline 落 x2..x5——crt0
     /// 直读装配 TLS、`__ehdr_start` 走查退役；filesz==0 && memsz==0 = 无 TLS 哨兵）。
+    /// K2（入口寄存器洁净）：eret 前 x6..x18 与 x30 由 trampoline 清零，x27/x28/
+    /// x29 出生即 0（ZERO）；x19..x26 参向量不动，原样带进 EL0。
     ///
     /// EL0 运行期间 SP_EL1 恒留本任务内核栈（eret 前的栈位）——用户态异常/IRQ 入口
     /// （向量 0x400/0x480）硬件强制 SPsel=1，落到的正是该栈，`save_frame_el0` 直接可用。
@@ -189,11 +191,14 @@ global_asm!(
     ".globl switch_full",
     ".type switch_full,%function",
     "switch_full:",
-    // x0 = prev（存当前 callee-saved + sp + FP 面），x1 = next（载入）。纯叶子：
-    // 无 prologue、不压自己的栈帧。x2 仅作 SP 中转（caller-saved，可自由 clobber）。
+    // x0 = prev（存当前 callee-saved + sp + FP 面），x1 = next（载入），
+    // x2 = prev_on_cpu（*const u8，指向 prev 的 AtomicBool 或 NULL）。纯叶子：
+    // 无 prologue、不压自己的栈帧。x2 随后用作 SP/TPIDR/FPCR/FPSR 中转，故
+    // 入口先把 x2 挪进 caller-saved 暂存寄存器 x3。
     // P3-5 起本符号只承载「任一侧 fp_needed=true」的全量路径；双 false 走
     // switch_no_fp（见下方）。GPR/SP/TPIDR 段与快路径逐指令相同（两路径唯一
     // 分岔 = q0..q31+FPCR/FPSR 的存/取段）。
+    "    mov x3, x2",
     "    stp x19, x20, [x0, #0]",
     "    stp x21, x22, [x0, #16]",
     "    stp x23, x24, [x0, #32]",
@@ -228,6 +233,12 @@ global_asm!(
     "    str x2,       [x0, #624]",
     "    mrs x2, fpsr",
     "    str x2,       [x0, #632]",
+    // S19 切换护栏（Scheduler v2.0 Wave 0）：prev 末寄存器落盘后立即以
+    // Release 语义清零 prev_on_cpu（x3 非空时），保证对核只有在 prev 完整
+    // 保存上下文且永不再触碰 prev 栈/TCB 之后才能认领它。
+    "    cbz x3, 9f",
+    "    stlrb wzr, [x3]",
+    "9:",
     "    ldp x19, x20, [x1, #0]",
     "    ldp x21, x22, [x1, #16]",
     "    ldp x23, x24, [x1, #32]",
@@ -274,7 +285,8 @@ global_asm!(
     // **不含任何 FP 指令**（无需 `.arch` 重开——快路径自身即守 SIMD-free 合同）；
     // FP 寄存器原样跨切换保留（残值无人认领：false 档 = 内核任务，合同保证
     // 不读 FP 面）。GPR/SP/TPIDR 段与 switch_full 逐指令相同——两路径唯一
-    // 分岔 = FP 段在/不在。x0/x1/x2 角色同 switch_full。
+    // 分岔 = FP 段在/不在。x0/x1/x2/x3 角色同 switch_full。
+    "    mov x3, x2",
     "    stp x19, x20, [x0, #0]",
     "    stp x21, x22, [x0, #16]",
     "    stp x23, x24, [x0, #32]",
@@ -286,6 +298,11 @@ global_asm!(
     "    str x2,       [x0, #96]",   // sp
     "    mrs x2, tpidr_el0",
     "    str x2,       [x0, #104]",  // tpidr_el0（每任务 TLS 基址——先存 prev 再动寄存器）
+    // S19 切换护栏（Scheduler v2.0 Wave 0）：同 switch_full，prev 末寄存器
+    // 落盘后以 Release 语义清零 prev_on_cpu（x3 非空时）。
+    "    cbz x3, 9f",
+    "    stlrb wzr, [x3]",
+    "9:",
     "    ldp x19, x20, [x1, #0]",
     "    ldp x21, x22, [x1, #16]",
     "    ldp x23, x24, [x1, #32]",
@@ -306,6 +323,18 @@ global_asm!(
     ".globl task_entry_trampoline",
     ".type task_entry_trampoline,%function",
     "task_entry_trampoline:",
+    // 首切钩子（`FIRST_RUN_HOOK` 槽，lib.rs）：新任务起步第一件事——槽非空即经
+    // C-ABI 调一次（现役注册件 = sched 的离场槽冲刷；新任务首切不经过任何切换
+    // 返回点，没有这一处，本核上一枚离场任务要滞留到下一次恢复点）。x16/x17 是
+    // 调用间可毁的 IP 寄存器；x19/x20（entry/arg）是被调方保存寄存器。全程 IRQ
+    // 屏蔽（钩子合同）。五条指令与其后三条的编码由 ktest `test_first_run_hook_pin`
+    // 钉住。
+    "    adrp x16, FIRST_RUN_HOOK",
+    "    add x16, x16, :lo12:FIRST_RUN_HOOK",
+    "    ldr x16, [x16]",
+    "    cbz x16, 1f",
+    "    blr x16",
+    "1:",
     // 首次 switch 进新任务：x19=entry、x20=arg（由 new_kernel 设）。
     // 把 arg 移到 x0（C-ABI 第一参），blr 调 entry。entry 须 `-> !`；
     // 若误返回，落到 task_exited_trap（halt）——Step 1 乒乓 fn 切回前不会返回。
@@ -318,6 +347,9 @@ global_asm!(
     "    blr x19",
     "    bl task_exited_trap",
     ".size task_entry_trampoline, . - task_entry_trampoline",
+    // 末标号导出：[`task_entry_trampoline_code`] 跨 CGU 取址（同下方用户蹦床）。
+    ".globl task_entry_trampoline_end",
+    "task_entry_trampoline_end:",
 );
 
 global_asm!(
@@ -336,28 +368,99 @@ global_asm!(
     // 「整片无 CNTV」不变式侥幸免疫，副核 park 派发在 deadline 到点态 unmask
     // 即刻吃 IRQ 近确定性命中；判例详雷册 §A）。屏蔽态写 ELR/SPSR 后 eret
     // 原子落地，窗口消灭。
+    // 首切钩子（`FIRST_RUN_HOOK` 槽，lib.rs；同 `task_entry_trampoline`）：在
+    // 任何寄存器装填之前调——x0..x18 与 x30 由钩子返回后照常装填或清零，x19..x26
+    // 是被调方保存寄存器。全程 IRQ 屏蔽。
+    "    adrp x16, FIRST_RUN_HOOK",
+    "    add x16, x16, :lo12:FIRST_RUN_HOOK",
+    "    ldr x16, [x16]",
+    "    cbz x16, 1f",
+    "    blr x16",
+    "1:",
     "    mov x0, x20",           // 用户入口第一参（eret 不动 GP 寄存器）
     "    mov x1, x22",           // 用户入口第二参（boot env 旗标——06 号修窗件 1 后半；单参消费者恒 0）
     "    mov x2, x23",           // TLS vaddr（装载侧协议 2026-11-22——x2..x5 四元组）
     "    mov x3, x24",           // TLS filesz（哨兵 = filesz==0 && memsz==0）
     "    mov x4, x25",           // TLS memsz
     "    mov x5, x26",           // TLS align
+    // K2 入口寄存器洁净（2026-11-24）：eret 前 x6..x18 与 x30 清零，x0..x5 保持
+    // arg、flags 与 TLS 四元组，x19..x26 参向量不动。switch 之后这 14 个寄存器
+    // 是切换前上下文的残值（内核地址、Task 指针或前任任务留下的值；x30 = 本
+    // trampoline 的 EL1 地址），而 eret 不动 GP 寄存器，不清即原样带进 EL0。
+    // 清零指令必须在屏蔽态执行（本段全程 PSTATE.I=1，见上），且不得夹在
+    // `msr elr_el1` 与 `eret` 之间——故置于 x0..x5 装填之后、首个 msr 之前。
+    // x27/x28/x29 不加指令：出生即 0（TaskContext::ZERO + switch 的 ldp/ldr 装填）。
+    "    mov x6, xzr",           // K2：x6..x18 与 x30 清零（见上）
+    "    mov x7, xzr",
+    "    mov x8, xzr",
+    "    mov x9, xzr",
+    "    mov x10, xzr",
+    "    mov x11, xzr",
+    "    mov x12, xzr",
+    "    mov x13, xzr",
+    "    mov x14, xzr",
+    "    mov x15, xzr",
+    "    mov x16, xzr",
+    "    mov x17, xzr",
+    "    mov x18, xzr",
+    "    mov x30, xzr",          // 入口误返回 → ret 到 0（页 0 留 NULL 保卫）：照样被杀，dump 里 PC 不再是内核地址
     "    msr sp_el0, x21",       // 用户栈顶
     "    msr elr_el1, x19",      // 用户入口 PC
     "    msr spsr_el1, xzr",     // EL0t、DAIF 全解蔽
     "    eret",                  // 降 EL0，跳 entry(arg)；不归——任务死走 kill 路径
     ".size user_entry_trampoline, . - user_entry_trampoline",
+    // 末标号导出：[`user_entry_trampoline_code`] 跨 CGU 取址（非 globl 时是
+    // 局部符号，链得上只因与取址方同处一个 CGU——LTO 划分一变即断链）。
+    ".globl user_entry_trampoline_end",
+    "user_entry_trampoline_end:",
 );
 
-extern "C" {
-    fn switch_full(prev: *mut TaskContext, next: *const TaskContext);
-    fn switch_no_fp(prev: *mut TaskContext, next: *const TaskContext);
-    fn task_entry_trampoline();
-    fn user_entry_trampoline();
+/// [`user_entry_trampoline`] 机器码的只读视图（ktest 结构钉用——断言入口
+/// 清零指令在位）。长度由上方汇编的末标号界定。
+pub fn user_entry_trampoline_code() -> &'static [u8] {
+    // SAFETY: 两个符号都由本文件的 global_asm! 定义，同处 .text 且末标号在
+    // 后；只读定长代码，切片全程有效。
+    unsafe {
+        let begin = user_entry_trampoline as *const u8;
+        let len = (core::ptr::addr_of!(user_entry_trampoline_end) as *const u8)
+            .offset_from(begin);
+        core::slice::from_raw_parts(begin, len as usize)
+    }
 }
 
-/// 切换出去：把**当前** callee-saved+sp（必要时含 FPSIMD 面）存入 `*prev`，
-/// 载入 `*next` 并 `ret` 进它。
+/// [`task_entry_trampoline`] 机器码的只读视图（ktest 结构钉用——断言首切钩子
+/// 调用序列与其后三条指令在位）。长度由上方汇编的末标号界定。
+pub fn task_entry_trampoline_code() -> &'static [u8] {
+    // SAFETY: 两个符号都由本文件的 global_asm! 定义，同处 .text 且末标号在
+    // 后；只读定长代码，切片全程有效。
+    unsafe {
+        let begin = task_entry_trampoline as *const u8;
+        let len = (core::ptr::addr_of!(task_entry_trampoline_end) as *const u8)
+            .offset_from(begin);
+        core::slice::from_raw_parts(begin, len as usize)
+    }
+}
+
+extern "C" {
+    fn switch_full(prev: *mut TaskContext, next: *const TaskContext, prev_on_cpu: *const u8);
+    fn switch_no_fp(prev: *mut TaskContext, next: *const TaskContext, prev_on_cpu: *const u8);
+    fn task_entry_trampoline();
+    fn user_entry_trampoline();
+    /// 蹦床末标号（长度界——[`user_entry_trampoline_code`] 用）。
+    #[allow(non_upper_case_globals)]
+    static user_entry_trampoline_end: u8;
+    /// 内核任务蹦床末标号（长度界——[`task_entry_trampoline_code`] 用）。
+    #[allow(non_upper_case_globals)]
+    static task_entry_trampoline_end: u8;
+}
+
+// 编译期校 AtomicBool 单字节布局与 asm `stlrb wzr, [x3]` 严格一致。
+const _: () = assert!(core::mem::size_of::<core::sync::atomic::AtomicBool>() == 1);
+
+/// 切换出去并在 `prev` 末寄存器落盘后立即以 Release 语义释放 `prev_on_cpu`
+/// （S19 切换护栏，Scheduler v2.0 Wave 0）：把**当前** callee-saved+sp（必要时含
+/// FPSIMD 面）存入 `*prev`，若 `prev_on_cpu` 非空则执行 `stlrb wzr, [prev_on_cpu]`
+/// 清零之，然后载入 `*next` 并 `ret` 进它。
 ///
 /// P3-5 分诊（X6 裁决书）：双方 `fp_needed` 皆 false → [`switch_no_fp`] 快路径
 /// （跳过 q0..q31+FPCR/FPSR 的 528B 拷贝，省 ~130cy）；任一侧 true →
@@ -369,14 +472,34 @@ extern "C" {
 /// - 调用方保证 `PSTATE.I == 1`（IRQ 屏蔽）：IRQ 路径硬件自动屏蔽；协作路径须
 ///   `disable_irq`/`enable_irq` 包络（Bug 2）。否则 IRQ 打进 switch 中途会损坏状态。
 /// - `prev`/`next` 须有效、可解引用、且不别名。
+/// - `prev_on_cpu` 须为空指针，或指向有效且可原子写入的 `prev` 所属 `AtomicBool`。
+#[inline]
+pub unsafe fn context_switch_release(
+    prev: *mut TaskContext,
+    next: *const TaskContext,
+    prev_on_cpu: *const core::sync::atomic::AtomicBool,
+) {
+    let prev_on_cpu_u8 = prev_on_cpu as *const u8;
+    // SAFETY：调用方合同（PSTATE.I==1、指针有效不别名、prev_on_cpu 为空或指向
+    // 有效 AtomicBool）见上；两 asm 桩同合同。
+    if !(*prev).fp_needed && !(*next).fp_needed {
+        unsafe { switch_no_fp(prev, next, prev_on_cpu_u8) } // 快路径——省 ~130cy
+    } else {
+        unsafe { switch_full(prev, next, prev_on_cpu_u8) } // 全量——保 FP 状态
+    }
+}
+
+/// 切换出去：把**当前** callee-saved+sp（必要时含 FPSIMD 面）存入 `*prev`，
+/// 载入 `*next` 并 `ret` 进它（转发到 [`context_switch_release`]，不写 `on_cpu`）。
+///
+/// # Safety
+/// - 调用方保证 `PSTATE.I == 1`（IRQ 屏蔽）：IRQ 路径硬件自动屏蔽；协作路径须
+///   `disable_irq`/`enable_irq` 包络（Bug 2）。否则 IRQ 打进 switch 中途会损坏状态。
+/// - `prev`/`next` 须有效、可解引用、且不别名。
 #[inline]
 pub unsafe fn context_switch(prev: *mut TaskContext, next: *const TaskContext) {
-    // SAFETY：调用方合同（PSTATE.I==1、指针有效不别名）见上；两 asm 桩同合同。
-    if !(*prev).fp_needed && !(*next).fp_needed {
-        unsafe { switch_no_fp(prev, next) } // 快路径——省 ~130cy
-    } else {
-        unsafe { switch_full(prev, next) } // 全量——保 FP 状态
-    }
+    // SAFETY：同 `context_switch_release`（`prev_on_cpu` 为 null，asm 侧跳过 `stlrb`）。
+    unsafe { context_switch_release(prev, next, core::ptr::null()) }
 }
 
 /// 任务入口误返回的兜底（asm `bl` 调）。正常任务 `-> !`（loop 或 exit 原语），

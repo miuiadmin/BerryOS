@@ -1,0 +1,20 @@
+[package]
+name = "berry-crdt"
+version.workspace = true
+edition = "2021"
+# backup-sync §四（.agents/plans/backup-sync/design.md 契约四「多端无冲突状态
+# 实时同步」）：无冲突复制数据类型（CRDT）纯函数 crate——集合型两型
+# LWW-Element-Set（后写者胜）与 OR-Set（加胜的观察删除集），文本序列
+# TextSeq（RGA：每个字符记前驱与戳，删除只打墓碑），外加一枚 Lamport 逻辑
+# 时钟 Clock；增、删、查与合并，合并满足交换律、结合律与幂等律，同一批操作
+# 以任意次序到达后各副本状态逐字相等。家族形态照 berry-aiproto（纯函数、
+# 零 unsafe、零依赖、零 IO）；状态天然随操作增长，故放开 alloc
+# （BTreeMap/BTreeSet，不引哈希表——同一批操作在任意副本上落成同一棵有序
+# 树）。cfg_attr(not(test), no_std)：库本体 no_std（workspace none-target
+# 全量构建可编），test 构建放开 std 仅为测试挂具。操作带调用方给的时间戳与
+# 副本号，库不读时钟。Op-Log 把三型的操作记成日志、按对端水位出差量并作二进制
+# 编解码〔布局草案 v1、非冻结面，写在 lib.rs 头注〕。消费面（backupd 多端同步
+# 引擎）与传输（berry-link、加密中继）归后续刀。host 测试经 justfile test-host
+# 显式行跑。
+description = "BerryOS conflict-free replicated data types: LWW-Element-Set, OR-Set, RGA text sequence, an op-log with watermark deltas and a Lamport clock (backup-sync contract 4)"
+license = "Apache-2.0"

@@ -68,25 +68,44 @@ import sys
 # _cpio_entries + kernel bootparams + 本文件（单编码器纪律的伴生义务——
 # 改此值五点同步）。
 CPIO_PAD = 4096
+MODE_REG = 0o100755
+MODE_SYMLINK = 0o120777
+SYMLINK_MAX = 256
+SYMLINK_HOP_MAX = 8
+LINK_PREFIX = "->"
 
 
 def hex8(v: int) -> bytes:
     return f"{v:08X}".encode()
 
 
-def entry(name: bytes, data: bytes, ino: int) -> bytes:
+def entry_with_mode(name: bytes, data: bytes, ino: int, mode: int) -> bytes:
     namesize = len(name) + 1  # 含 NUL
     # magic + ino mode uid gid nlink mtime filesize devmaj devmin
     #        rdevmaj rdevmin namesize check（13 × hex8）
     out = b"070701" + b"".join(
         hex8(v)
-        for v in (ino, 0o100755, 0, 0, 1, 0, len(data), 0, 0, 0, 0, namesize, 0)
+        for v in (ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, namesize, 0)
     )
     out += name + b"\0"
     out += b"\0" * (-len(out) % CPIO_PAD)  # 头+名垫到页（entry 内相对）
     out += data
     out += b"\0" * (-len(data) % CPIO_PAD)  # 数据垫到页（data_off 起点页对齐）
     return out
+
+
+def entry(name: bytes, data: bytes, ino: int) -> bytes:
+    return entry_with_mode(name, data, ino, MODE_REG)
+
+
+def build_archive_with_modes(items: list[tuple[bytes, bytes, int]]) -> bytes:
+    """带 POSIX mode 的纯编码器（普通文件 MODE_REG / 符号链接 MODE_SYMLINK）。"""
+    blob = bytearray()
+    for i, (name, data, mode) in enumerate(items):
+        blob += entry_with_mode(name, data, i + 1, mode)
+    blob += entry(b"TRAILER!!!", b"", 0)
+    blob += b"\0" * (-len(blob) % CPIO_PAD)
+    return bytes(blob)
 
 
 def build_archive(items: list[tuple[bytes, bytes]]) -> bytes:
@@ -98,12 +117,7 @@ def build_archive(items: list[tuple[bytes, bytes]]) -> bytes:
     第二份 newc 编码/trailer 逻辑（双编码器 = 漂移面）。CLI main() 的
     排序语义（整条 `name=path` 字符串）与其调用本函数的序保持不变。
     """
-    blob = bytearray()
-    for i, (name, data) in enumerate(items):
-        blob += entry(name, data, i + 1)
-    blob += entry(b"TRAILER!!!", b"", 0)
-    blob += b"\0" * (-len(blob) % CPIO_PAD)
-    return bytes(blob)
+    return build_archive_with_modes([(n, d, MODE_REG) for n, d in items])
 
 
 VOL_SUFFIX = ".cpio"
@@ -162,19 +176,23 @@ def clean_stale_volumes(out_path: str, keep: int) -> int:
 # main() 既有 loud 路爆炸——未知条目行为不变）。
 
 
-def load_manifest(path: str) -> dict:
-    """rootfs-manifest.toml → {name: path} 条目表（V13）。
+def load_manifest_full(path: str) -> tuple[dict, dict]:
+    """rootfs-manifest.toml → ({name: path} 条目表, {name: target} 符号链接表)。
 
     schema（文件头注同源）：
       version = 1          # u32，add-only（V12 schema=1 同先例）；非 1 拒
       [entries]            # 必有非空表；键 = 归档内名、值 = 本地路径
       "app/APPDEMO.bap" = "userbins/app/APPDEMO.bap"
+      [symlinks]           # 可选表（uubox 多入口刀）；键 = 归档内名、值 = 目标路径
+      "bin/ls" = "uubox"   #   （相对路径相对链接所在目录，绝对路径从归档根起）
 
     拒面（一律 SystemExit loud——berry-manifest 未知键硬拒同纪律）：
     未知顶层键 / version ≠ 1 / 缺 [entries] / 空表 / 坏条目名（空、
     绝对路径、含 `=`——与 CLI `name=path` 可达名集同口径）/ 坏路径
-    （非字符串、空）/ 坏 TOML / 读失败。TOML 表键天然去重（tomllib
+    （非字符串、空）/ 坏 TOML / 读失败 / 坏链接名 / 坏链接目标（空、含 NUL、
+    超 SYMLINK_MAX 字节）/ 链接与条目同名。TOML 表键天然去重（tomllib
     重复键即解析错）——撞名只剩 manifest↔CLI 双源面，归 merge_items。
+    链接的悬空与成环在 validate_symlinks（合并后的全表上判）。
     """
     try:
         import tomllib  # Python ≥3.11（gen_abi 同依赖先例；仅本函数导入）
@@ -188,10 +206,10 @@ def load_manifest(path: str) -> dict:
         raise SystemExit(f"mkcpio: FAIL: 读 {path}：{e}")
     except tomllib.TOMLDecodeError as e:
         raise SystemExit(f"mkcpio: FAIL: 坏 TOML {path}：{e}")
-    unknown = sorted(set(data) - {"version", "entries"})
+    unknown = sorted(set(data) - {"version", "entries", "symlinks"})
     if unknown:
         raise SystemExit(f"mkcpio: FAIL: {path} 未知顶层键 {unknown}"
-                         f"（收 version/entries——berry-manifest 未知键硬拒同纪律）")
+                         f"（收 version/entries/symlinks——berry-manifest 未知键硬拒同纪律）")
     if data.get("version") != 1:
         raise SystemExit(f"mkcpio: FAIL: {path} version 须 = 1"
                          f"（got {data.get('version')!r}）")
@@ -205,7 +223,82 @@ def load_manifest(path: str) -> dict:
         if not isinstance(src, str) or not src:
             raise SystemExit(f"mkcpio: FAIL: {path} 条目 {name!r} 坏路径"
                              f" {src!r}（须非空字符串）")
-    return dict(entries)
+    symlinks = data.get("symlinks", {})
+    if not isinstance(symlinks, dict):
+        raise SystemExit(f"mkcpio: FAIL: {path} [symlinks] 须为表")
+    for name, target in symlinks.items():
+        if not isinstance(name, str) or not name or name.startswith("/") or "=" in name:
+            raise SystemExit(f"mkcpio: FAIL: {path} 坏符号链接名 {name!r}"
+                             f"（空/绝对路径/含 = 拒）")
+        if (not isinstance(target, str) or not target or "\x00" in target
+                or len(target.encode()) > SYMLINK_MAX):
+            raise SystemExit(f"mkcpio: FAIL: {path} 符号链接 {name!r} 坏目标"
+                             f" {target!r}（须 1..={SYMLINK_MAX} 字节无 NUL 字符串）")
+        if name in entries:
+            raise SystemExit(f"mkcpio: FAIL: {path} 符号链接与条目撞名 {name!r}"
+                             f"（归档内名须唯一）")
+    return dict(entries), dict(symlinks)
+
+
+def load_manifest(path: str) -> dict:
+    """rootfs-manifest.toml → {name: path} 条目表（V13；符号链接表经
+    load_manifest_full 取——本函数保留给只关心常规条目的消费方）。"""
+    return load_manifest_full(path)[0]
+
+
+def symlink_resolve(link: str, target: str) -> str | None:
+    """POSIX 词法解析符号链接一跳（与 berry-loader `symlink_resolve` 同律）：
+    相对目标相对 `link` 所在目录、绝对目标从归档根；`.` 跳过、`..` 退一级；
+    越根 / 空 / 含 NUL / 超 SYMLINK_MAX 字节均 None。"""
+    if not target or "\x00" in target or len(target.encode()) > SYMLINK_MAX:
+        return None
+    parts: list[str] = []
+    if not target.startswith("/"):
+        if "/" in link:
+            parts += [seg for seg in link.rsplit("/", 1)[0].split("/") if seg]
+    for seg in target.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(seg)
+    if not parts:
+        return None
+    joined = "/".join(parts)
+    return joined if len(joined.encode()) <= SYMLINK_MAX else None
+
+
+def validate_symlinks(items: list, symlinks: dict) -> None:
+    """构建期校验符号链接表（合并后的全表上判）：不与常规条目/保留名撞名、
+    每条目标词法合法、追随 ≤ SYMLINK_HOP_MAX 跳必落到常规条目——悬空/成环
+    一律 loud 拒（归档里留一条拉不起来的命令名 = 运行期才现形的静默坏面）。"""
+    names = [it.partition("=")[0] for it in items]
+    for name in symlinks:
+        if name == BERRYVER_NAME:
+            raise SystemExit(f"mkcpio: FAIL: 符号链接撞名 {BERRYVER_NAME!r}（生成式烙印名保留）")
+        if name in names:
+            raise SystemExit(f"mkcpio: FAIL: 条目撞名 {sorted([name])}"
+                             f"（--manifest 与 CLI 双源同名——归档内名须唯一）")
+    for name, target in symlinks.items():
+        cur, cur_target, landed = name, target, False
+        for _ in range(SYMLINK_HOP_MAX):
+            nxt = symlink_resolve(cur, cur_target)
+            if nxt is None:
+                raise SystemExit(f"mkcpio: FAIL: 符号链接 {name!r} -> {target!r} 目标路径非法")
+            if nxt in names:
+                landed = True
+                break
+            if nxt in symlinks:
+                cur, cur_target = nxt, symlinks[nxt]
+                continue
+            raise SystemExit(f"mkcpio: FAIL: 符号链接 {name!r} -> {target!r} "
+                             f"悬空（解析到 {nxt!r}，归档内无此条目）")
+        if not landed:
+            raise SystemExit(f"mkcpio: FAIL: 符号链接 {name!r} -> {target!r} "
+                             f"成环或超过 {SYMLINK_HOP_MAX} 跳上限")
 
 
 def merge_items(positional: list, manifest: dict) -> list:
@@ -309,6 +402,57 @@ def selftest_manifest() -> int:
             assert False, "缺文件未拒"
         except SystemExit:
             pass
+        # 符号链接表（uubox 多入口刀）：[symlinks] 正例 + 拒面 + 悬空/成环校验
+        # + 解析纯面。正例两条：同目录相对目标、绝对目标。
+        link_toml = ('version = 1\n[entries]\n"bin/uubox" = "x/uubox"\n'
+                     '[symlinks]\n"bin/ls" = "uubox"\n"bin/dir" = "/bin/uubox"\n')
+        ent, lnk = load_manifest_full(write(link_toml, "link.toml"))
+        assert ent == {"bin/uubox": "x/uubox"}, "链接表正例：条目表"
+        assert lnk == {"bin/ls": "uubox", "bin/dir": "/bin/uubox"}, "链接表正例：链接表"
+        assert load_manifest_full(good)[1] == {}, "无 [symlinks] 节 = 空链接表"
+        for k, (bad, why) in enumerate([
+            ('version = 1\n[entries]\n"a" = "b"\n[links]\n"x" = "a"\n', "未知节"),
+            ('version = 1\n[entries]\n"a" = "b"\n[symlinks]\n"a" = "b"\n', "链接与条目撞名"),
+            ('version = 1\n[entries]\n"a" = "b"\n[symlinks]\n"" = "c"\n', "空链接名"),
+            ('version = 1\n[entries]\n"a" = "b"\n[symlinks]\n"/abs" = "c"\n', "绝对路径链接名"),
+            ('version = 1\n[entries]\n"a" = "b"\n[symlinks]\n"x=y" = "c"\n', "链接名含 ="),
+            ('version = 1\n[entries]\n"a" = "b"\n[symlinks]\n"x" = ""\n', "空目标"),
+            ('version = 1\n[entries]\n"a" = "b"\n[symlinks]\n"x" = "a\\u0000"\n', "目标含 NUL"),
+            ('version = 1\n[entries]\n"a" = "b"\n[symlinks]\n"x" = 3\n', "目标非字符串"),
+        ]):
+            try:
+                load_manifest_full(write(bad, f"badlink{k}.toml"))
+            except SystemExit:
+                continue
+            assert False, f"链接拒面未咬：{why}"
+        items = ["bin/uubox=x/uubox", "bin/zz=td/zz"]
+        validate_symlinks(items, {"bin/ls": "uubox"})                        # 一跳
+        validate_symlinks(items, {"bin/dir": "ls", "bin/ls": "../bin/uubox"})  # 两跳 + `..`
+        validate_symlinks(items, {"bin/zz2": "zz"})                          # 与条目同目录异名
+        for bad_links, why in [
+            ({"bin/ls": "nope"}, "悬空"),
+            ({"bin/a": "b", "bin/b": "a"}, "成环"),
+            ({"bin/ls": "../../x"}, "目标越根"),
+            ({"bin/ls": "uubox", "bin/uubox": "ls"}, "链接与条目撞名"),
+            ({".berryver": "uubox"}, "烙印名"),
+        ]:
+            try:
+                validate_symlinks(items, bad_links)
+                assert False, f"链接校验拒面未咬：{why}"
+            except SystemExit:
+                continue
+        assert symlink_resolve("bin/ls", "uubox") == "bin/uubox"
+        assert symlink_resolve("bin/ls", "./uubox") == "bin/uubox"
+        assert symlink_resolve("a/b/c", "../d/./e") == "a/d/e"
+        assert symlink_resolve("top", "/x//y/") == "x/y"
+        assert symlink_resolve("bin/ls", "..") is None
+        assert symlink_resolve("bin/ls", "../../x") is None
+        assert symlink_resolve("bin/ls", "") is None
+        # 链接条目编码：mode 0o120777、数据 = 目标路径（无 NUL）。
+        arc = build_archive_with_modes([(b"bin/ls", b"uubox", MODE_SYMLINK)])
+        assert arc[14:22] == b"0000A1FF", "符号链接 mode 字段"
+        assert arc[54:62] == b"00000005", "符号链接 filesize = 目标路径字节长"
+        assert arc[4096:4096 + 5] == b"uubox", "符号链接数据 = 目标路径"
         # 合并面：无撞名 = 位置 + manifest 全量保序并入（排序归 main）；
         # 撞名 = SystemExit loud。
         m = load_manifest(good)
@@ -325,8 +469,10 @@ def selftest_manifest() -> int:
         # 保质期教训——数漂移是本表职责非守卫职责）。
         real = Path(__file__).resolve().with_name("rootfs-manifest.toml")
         if real.exists():
-            r = load_manifest(str(real))
+            r, rl = load_manifest_full(str(real))
             assert "bin/bsh" in r, "真件缺核心常驻 bin/bsh"
+            assert "bin/uubox" in r, "真件缺多入口盒 bin/uubox"
+            validate_symlinks([f"{n}={p}" for n, p in r.items()], rl)  # 真表链接逐条落到条目
         else:
             raise SystemExit("mkcpio: FAIL: tools/rootfs-manifest.toml 缺席"
                              "（V13 数据源——本刀同笔落库）")
@@ -720,8 +866,10 @@ def main() -> int:
         sys.stderr.write("mkcpio: --manifest 路径仍需 <out.cpio> 位置参数\n")
         return 2
     items = pos[1:]
+    symlinks: dict = {}
     if manifest_path is not None:
-        items = merge_items(items, load_manifest(manifest_path))
+        entries, symlinks = load_manifest_full(manifest_path)
+        items = merge_items(items, entries)
     # P3 数据面案 a：.bap 伴生 .sig 收编（sign-user 产 .bap.sig 与 .bap
     # 共置构建树——伴生在席即随档进 rootfs，缺席零漂移；规则/裁决见
     # sig_companions 头注。位置参数路同收——伴生面 uniform，无表路特例）。
@@ -732,22 +880,47 @@ def main() -> int:
     if any(it.partition("=")[0] == BERRYVER_NAME for it in items):
         raise SystemExit(f"mkcpio: FAIL: 条目撞名 {BERRYVER_NAME!r}"
                          f"（生成式烙印名保留——外部不可注入同名条目）")
+    # 条目分拣：常规 `name=path` 与位置参数形符号链接 `name=->target`
+    # （Rust CLI 同形——链接经 CLI 位置参数直传）。
+    reg_items: list[str] = []
+    for it in items:
+        nm, sep, p = it.partition("=")
+        if sep and p.startswith(LINK_PREFIX):
+            target = p[len(LINK_PREFIX):]
+            if not target or "\x00" in target or len(target.encode()) > SYMLINK_MAX:
+                raise SystemExit(
+                    f"mkcpio: FAIL: 符号链接 {nm!r} -> {target!r} 坏目标（须 1..={SYMLINK_MAX} 字节无 NUL 字符串）"
+                )
+            if nm in symlinks:
+                raise SystemExit(f"mkcpio: FAIL: 符号链接重复名 {nm!r}")
+            symlinks[nm] = target
+        else:
+            reg_items.append(it)
+    items = reg_items
+    # 符号链接表（uubox 多入口刀）：悬空/成环在合并后的全表上 loud 拒。
+    if symlinks:
+        validate_symlinks(items, symlinks)
+    link_items = [f"{n}={t}" for n, t in symlinks.items()]
     parsed = []
     # 烙印裸名（无 = ）与 name=path 同列进**同一次** sorted()——'.'(0x2E)
     # 排在字母/斜杠前 = cpio 名序惯例点开头排前；排序语义单点不破（同窗
-    # 内烙印内容定值，CLI「同输入同字节」确定性不破）。
+    # 内烙印内容定值，CLI「同输入同字节」确定性不破）。符号链接条目以
+    # `name=target` 同列同排（Rust CLI 同序——字节级对拍）。
     berryver = berryver_bytes()
-    for item in sorted([*items, BERRYVER_NAME]):
+    for item in sorted([*items, *link_items, BERRYVER_NAME]):
         name, sep, path = item.partition("=")
         if not sep:  # 生成式条目：无本地 path，内容上方进程内已取数
-            parsed.append((name.encode(), berryver))
+            parsed.append((name.encode(), berryver, MODE_REG))
             continue
         if not name or not sep or "/" in name and name.startswith("/"):
             sys.stderr.write(f"mkcpio: 坏条目 {item!r}\n")
             return 2
+        if name in symlinks:  # 符号链接：数据 = 目标路径（名在两表间唯一，已校验）
+            parsed.append((name.encode(), path.encode(), MODE_SYMLINK))
+            continue
         with open(path, "rb") as f:
-            parsed.append((name.encode(), f.read()))
-    blob = build_archive(parsed)
+            parsed.append((name.encode(), f.read(), MODE_REG))
+    blob = build_archive_with_modes(parsed)
     # 陈卷清理先于写卷（keep 由本次产出卷数定；--split 缺席 = 单档产链，
     # 编号卷一律不该在——全清防内核多卷发现序被陈卷劫持）。
     n_vols = 0

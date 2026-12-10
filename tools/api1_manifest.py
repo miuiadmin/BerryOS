@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""API Level 1 机器契约全栈导出与对账器。
+
+聚合四份单源 TOML 账本：
+  - L0 内核系统调用：`tools/abi.toml`
+  - L1 服务 wire 协议：`tools/wire_api.toml`
+  - L2 UI SDK 冻结面：`tools/sdk_api.toml`
+  - L3 设计令牌：`tools/design_tokens.toml`
+
+输出规范化确定性 JSON：`docs/api1-manifest.json`。
+
+用法：
+  python3 tools/api1_manifest.py --write     # 重产 docs/api1-manifest.json
+  python3 tools/api1_manifest.py --check     # 核对 docs/api1-manifest.json 零漂移
+  python3 tools/api1_manifest.py --selftest  # 6 腿纯合成自检
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_OUT = ROOT / "docs" / "api1-manifest.json"
+
+
+def build_manifest(root: Path) -> dict:
+    abi = tomllib.loads((root / "tools" / "abi.toml").read_text(encoding="utf-8"))
+    wire = tomllib.loads((root / "tools" / "wire_api.toml").read_text(encoding="utf-8"))
+    sdk = tomllib.loads((root / "tools" / "sdk_api.toml").read_text(encoding="utf-8"))
+    tokens = tomllib.loads((root / "tools" / "design_tokens.toml").read_text(encoding="utf-8"))
+
+    syscalls = []
+    for grp in abi.get("group", []):
+        grp_name = grp.get("name", "")
+        for s in grp.get("syscall", []):
+            syscalls.append(
+                {
+                    "nr": int(s["num"]),
+                    "name": s["name"],
+                    "group": grp_name,
+                    "stage": s["stage"],
+                    "implemented": bool(s.get("implemented", True)),
+                }
+            )
+    syscalls.sort(key=lambda x: x["nr"])
+
+    proto_map: dict[str, list[dict]] = {}
+    for entry in wire.get("op", []):
+        pname = entry["proto"]
+        proto_map.setdefault(pname, []).append(
+            {
+                "op": int(entry["op"]),
+                "name": entry["name"],
+                "stability": entry.get("stability", "frozen"),
+            }
+        )
+    protos = []
+    for pname in sorted(proto_map):
+        ops = sorted(proto_map[pname], key=lambda x: (x["op"], x["name"]))
+        protos.append({"name": pname, "ops": ops})
+
+    sdk_items = []
+    for item in sdk.get("item", []):
+        sdk_items.append(
+            {
+                "id": item["id"],
+                "kind": item["kind"],
+                "module": item["module"],
+                "stability": item["stability"],
+                "since": item["since"],
+            }
+        )
+    sdk_items.sort(key=lambda x: x["id"])
+
+    token_pairs = []
+    for pair in tokens.get("pair", []):
+        token_pairs.append(
+            {
+                "scheme": pair["scheme"],
+                "token": pair["token"],
+                "background": pair["background"],
+                "foreground": pair["foreground"],
+                "level": pair["level"],
+            }
+        )
+    token_pairs.sort(key=lambda x: (x["scheme"], x["token"]))
+
+    return {
+        "schema": 1,
+        "platform_level": int(abi["platform"]["level"]),
+        "abi_revision": int(abi.get("meta", {}).get("abi_revision", 1)),
+        "summary": {
+            "syscalls": len(syscalls),
+            "wire_protos": len(protos),
+            "wire_ops": sum(len(p["ops"]) for p in protos),
+            "sdk_items": len(sdk_items),
+            "design_token_pairs": len(token_pairs),
+        },
+        "abi_syscalls": syscalls,
+        "wire_protocols": protos,
+        "ui_sdk": sdk_items,
+        "design_tokens": token_pairs,
+    }
+
+
+def render_manifest_json(data: dict) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2, sort_keys=False) + "\n"
+
+
+def check_manifest(root: Path, out_path: Path) -> list[str]:
+    expected = render_manifest_json(build_manifest(root))
+    if not out_path.exists():
+        return [f"缺失制品 {out_path}（运行 python3 tools/api1_manifest.py --write 生成）"]
+    actual = out_path.read_text(encoding="utf-8")
+    if actual != expected:
+        return [f"{out_path} 与四源 TOML 漂移（运行 python3 tools/api1_manifest.py --write 同步）"]
+    return []
+
+
+def run_selftest() -> int:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        (tmp / "tools").mkdir()
+        (tmp / "docs").mkdir()
+        (tmp / "tools" / "abi.toml").write_text(
+            '[platform]\nlevel = 1\n[meta]\nabi_revision = 1\n'
+            '[[group]]\nname = "process"\n'
+            '[[group.syscall]]\nnum = 0x33\nname = "process_exit"\nstage = "v1"\nimplemented = true\n',
+            encoding="utf-8",
+        )
+        (tmp / "tools" / "wire_api.toml").write_text(
+            '[meta]\nformat = 1\napi_level = 1\n'
+            '[[op]]\nproto = "berry-fsproto"\nname = "OP_PUT"\nop = 0x01\nstability = "frozen"\nsince = "api1"\n',
+            encoding="utf-8",
+        )
+        (tmp / "tools" / "sdk_api.toml").write_text(
+            '[meta]\nformat = 1\n'
+            '[[item]]\nid = "berry_ui::sdk::AppShell"\nkind = "struct"\nmodule = "shell"\nsince = "S3"\nstability = "stable"\n',
+            encoding="utf-8",
+        )
+        (tmp / "tools" / "design_tokens.toml").write_text(
+            'format = 1\n'
+            '[[pair]]\nscheme = "light"\ntoken = "primary"\nbackground = "#0074e0"\nforeground = "#ffffff"\nlevel = "text"\n',
+            encoding="utf-8",
+        )
+        out = tmp / "docs" / "api1-manifest.json"
+        # 1) 缺件拒
+        assert check_manifest(tmp, out), "1) 缺件必须拒"
+        # 2) write 写入 + 确定性
+        txt1 = render_manifest_json(build_manifest(tmp))
+        txt2 = render_manifest_json(build_manifest(tmp))
+        assert txt1 == txt2, "2) 序列化必须逐字节确定"
+        out.write_text(txt1, encoding="utf-8")
+        # 3) check 通过
+        assert check_manifest(tmp, out) == [], "3) 刚写出必须 --check 通过"
+        # 4) 摘要计数正确
+        parsed = json.loads(txt1)
+        assert parsed["summary"] == {
+            "syscalls": 1,
+            "wire_protos": 1,
+            "wire_ops": 1,
+            "sdk_items": 1,
+            "design_token_pairs": 1,
+        }, f"4) summary mismatch: {parsed['summary']}"
+        # 5) 漂移拒
+        out.write_text(txt1 + " ", encoding="utf-8")
+        assert check_manifest(tmp, out), "5) 篡改末尾空格必须 --check 咬出"
+        # 6) 真仓对账可构造
+        live = build_manifest(ROOT)
+        assert (
+            live["platform_level"] == 1
+            and live["summary"]["syscalls"] >= 45
+            and live["summary"]["wire_ops"] >= 70
+            and live["summary"]["sdk_items"] >= 170
+        )
+    print("api1_manifest selftest: 6 腿全绿（缺件/确定性/对账/计数/篡改/真仓）")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--write", action="store_true", help="生成/覆盖 docs/api1-manifest.json")
+    ap.add_argument("--check", action="store_true", help="检查 docs/api1-manifest.json 与四源 TOML 一致")
+    ap.add_argument("--selftest", action="store_true", help="运行 6 腿合成自检")
+    ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    args = ap.parse_args()
+
+    if args.selftest:
+        return run_selftest()
+    if args.write:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(render_manifest_json(build_manifest(ROOT)), encoding="utf-8")
+        m = build_manifest(ROOT)
+        s = m["summary"]
+        print(
+            f"api1_manifest: wrote {args.out} "
+            f"(level={m['platform_level']} syscalls={s['syscalls']} "
+            f"ops={s['wire_ops']} sdk={s['sdk_items']} tokens={s['design_token_pairs']})"
+        )
+        return 0
+    if args.check:
+        errs = check_manifest(ROOT, args.out)
+        if errs:
+            for e in errs:
+                print(f"api1_manifest: FAIL: {e}", file=sys.stderr)
+            return 1
+        m = build_manifest(ROOT)
+        s = m["summary"]
+        print(
+            f"api1_manifest: PASS "
+            f"(level={m['platform_level']} syscalls={s['syscalls']} "
+            f"ops={s['wire_ops']} sdk={s['sdk_items']} tokens={s['design_token_pairs']})"
+        )
+        return 0
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

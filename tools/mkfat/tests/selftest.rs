@@ -218,6 +218,45 @@ fn fat16_faces() {
 }
 
 #[test]
+fn data_disk_fat16_and_fat12() {
+    // 16MiB FAT16 数据盘（32768 扇区）：LBA0 盖 vblk 印章、卷在 LBA16、根 512 项、
+    // 簇数落 FAT16 域、烘焙文件链回读逐字节一致、空文件首簇 0、确定性双跑恒等。
+    let puts = vec![
+        (b"/HELLO.TXT".to_vec(), b"berryos fat16 data disk\n".to_vec()),
+        (b"PATTERN.BIN".to_vec(), pattern_bin(5000)),
+        (b"EMPTY.TXT".to_vec(), Vec::new()),
+    ];
+    let (disk, dd) = build_data_disk(&puts, 16 * 2048).unwrap();
+    let (disk2, _) = build_data_disk(&puts, 16 * 2048).unwrap();
+    assert_eq!(disk, disk2, "数据盘非确定性");
+    assert!(dd.fat16, "16MiB 应自动进 FAT16");
+    assert_eq!(disk.len(), 16 * 1024 * 1024);
+    assert_eq!(&disk[0..VBLK_STAMP.len()], VBLK_STAMP, "LBA0 缺 vblk 印章");
+    let vol = &disk[RESERVED_ZONE * SECTOR..];
+    assert_eq!(&vol[54..62], b"FAT16   ");
+    assert_eq!(u16::from_le_bytes([vol[17], vol[18]]) as usize, DATA_ROOT_ENTRIES);
+    assert_eq!(u32::from_le_bytes([vol[28], vol[29], vol[30], vol[31]]) as usize, RESERVED_ZONE);
+    let fat = &vol[SECTOR..(1 + dd.geo.fat_sz) * SECTOR];
+    let root_secs = DATA_ROOT_ENTRIES * 32 / SECTOR;
+    let root = &vol[(dd.geo.data_start - root_secs) * SECTOR..dd.geo.data_start * SECTOR];
+    let ents = entries_of(root);
+    let find = |n: &[u8; 11]| ents.iter().find(|e| &e.0 == n).copied().unwrap();
+    let h = find(b"HELLO   TXT");
+    assert_eq!(chain_read(vol, &dd.geo, fat, h.2, h.3, true), puts[0].1);
+    let p = find(b"PATTERN BIN");
+    assert_eq!(chain_read(vol, &dd.geo, fat, p.2, p.3, true), puts[1].1);
+    let e = find(b"EMPTY   TXT");
+    assert_eq!((e.2, e.3), (0, 0), "空文件首簇须为 0");
+    // 1MiB 数据盘：自动落 FAT12 域、仍具 512 根项。
+    let (_, dd1) = build_data_disk(&[], 2048).unwrap();
+    assert!(!dd1.fat16, "1MiB 应自动落 FAT12");
+    // 拒面：过小盘、多段子路径、重名。
+    assert!(build_data_disk(&[], RESERVED_ZONE).is_err());
+    assert!(build_data_disk(&[(b"/SUB/A.TXT".to_vec(), b"x".to_vec())], 2048).is_err());
+    assert!(build_data_disk(&[(b"A.TXT".to_vec(), b"1".to_vec()), (b"/A.TXT".to_vec(), b"2".to_vec())], 2048).is_err());
+}
+
+#[test]
 fn default_volume_bake() {
     // 默认盘（Python build_volume 裸调面）：烘焙 ROOT_LISTING 簇锚——
     // HELLO@2 单簇 / PATTERN@3..5 三簇链 / fixture 面子目录簇 6/7。

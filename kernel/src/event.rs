@@ -30,27 +30,34 @@ impl Event {
         Self { signals: AtomicU64::new(0) }
     }
 
-    /// 原子位置/清位（`signals = (signals & !clear) | set`——单条原子 RMW
-    /// 语义，CAS 环实现；无锁窗下并发置/清不丢位）。返回新值。
+    /// 原子位置/清位（`signals = (signals & !clear) | set`），严格返回更新后的**新值**。
+    ///
+    /// Lock Model #62 Wave 2J 修复与优化：
+    /// 1. 修复旧版直接返回 `fetch_update` `Ok(prev)`（旧值而非新值）的契约缺陷；
+    /// 2. 纯置位（`clear_mask == 0`）与纯清位（`set_mask == 0`）直走单指令 `fetch_or`/`fetch_and`
+    ///    （ARM64 免 CAS 环），升级 `AcqRel`/`Acquire` 内存序以匹配细粒度条带等待桶。
     pub fn signal(&self, clear_mask: u64, set_mask: u64) -> u64 {
-        // Relaxed：序由锁窗承担（模块注「原子化纪律」）；RMW 原子性本身
-        // 由 fetch_update 的 compare_exchange 环保证。位律单源
-        // berry-evface::apply_signal（W3-Q7——(cur & !clear) | set 纯投影，
-        // host 钉板）。
+        if clear_mask == 0 {
+            if set_mask == 0 {
+                return self.signals.load(Ordering::Acquire);
+            }
+            return self.signals.fetch_or(set_mask, Ordering::AcqRel) | set_mask;
+        }
+        if set_mask == 0 {
+            return self.signals.fetch_and(!clear_mask, Ordering::AcqRel) & !clear_mask;
+        }
         match self.signals.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
+            Ordering::AcqRel,
+            Ordering::Acquire,
             |cur| Some(berry_evface::apply_signal(cur, clear_mask, set_mask)),
         ) {
-            Ok(new) => new,
-            // 闭包恒 Some → CAS 只因值竞争重试后成功，Err 分支不可达；
-            // 防御面取当前值（返回值现役调用点均忽略）。
+            Ok(prev) => berry_evface::apply_signal(prev, clear_mask, set_mask),
             Err(cur) => cur,
         }
     }
 
-    /// 当前掩码快照（wait 面 poll-first / 重验循环读点）。
+    /// 当前掩码快照（Acquire 同步读，配对 `signal` 的 `AcqRel` 发布）。
     pub fn load(&self) -> u64 {
-        self.signals.load(Ordering::Relaxed)
+        self.signals.load(Ordering::Acquire)
     }
 }

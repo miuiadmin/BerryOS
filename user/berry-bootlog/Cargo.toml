@@ -1,0 +1,16 @@
+[package]
+name = "berry-bootlog"
+version = "0.1.0"
+edition = "2021"
+# 开机双模式 verbose 形的文字面纯 crate（审计包 ev/CONTRACT.md §8、设计稿
+# design-verbose-plumbing-v2 §3.3）：跟随解析、UTF-8 解码、五级级别表、192 B
+# 定长行环、版式几何、每轮脏行区间、心跳文本；非 ASCII 字形是生成的 1bpp 子集
+# （src/cjk16.rs，源 tools/gen-bootlog-cjk.py）。guifbd（aarch64 裸机目标、
+# heap-4m、栈 32 KiB）与将来的 consoled 共用。库本体 no_std + alloc（行环在堆
+# 上）；host 测试放开 std：`cfg_attr(not(test), no_std)` + 显式 `--target <host>`
+# （根 config 锁 aarch64-unknown-none——berry-fbcon 同款 gotcha）；渲染不在本
+# crate，格元解码后由调用方 blit。零依赖。
+description = "BerryOS boot log text face: follow-parse, level table, fixed-size line ring, layout, dirty rows (pure functions, no_std+alloc, host-tested)"
+license = "Apache-2.0"
+
+[dependencies]

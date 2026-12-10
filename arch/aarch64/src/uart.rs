@@ -29,7 +29,6 @@
 use crate::gic;
 use crate::mmio;
 use crate::{KERNEL_VA_BASE, UART0_BASE, UART1_BASE};
-use core::sync::atomic::Ordering;
 
 /// UART0 高半直映基址（2b-2 低半退役：PA 直访必 fault；boot asm 早期打印
 /// 例外——开 MMU 前直写 PA，不走这里）。
@@ -73,21 +72,16 @@ const UART_ICR_STICKY: u32 = UART_ICR_ALL & !(UART_IMSC_RXIM); // RXIC 与 RXIM 
 /// 阶段五第 16 步起每字节先入本核 klog 环（`klog_ring::put`——串口镜像，
 /// 无锁 fetch_add，任何上下文含 panic 绕锁面皆可调；boot asm 三字符标记
 /// 在环外是已知口径，见 klog_ring 模块头）。
+///
+/// 2026-11-30 起回到「入环 + 写 MMIO」两步：boot verbose 形的帧缓冲镜像钩子
+/// （`FB_MIRROR`）整段退役——内核不渲染任何文字（滚日志面归用户态 guifbd
+/// 跟读 klog 环），热路径少一次原子 load 与分支。
 #[inline]
 pub fn uart_putc(c: u8) {
     crate::klog_ring::put(c);
     // unsafe 收敛在此：MMIO 写。
     unsafe { mmio::write(UART, c as u32) }
-    // 镜像钩子（boot verbose——splash 注册；空指针 = 无镜像面直过）。
-    let cbp = FB_MIRROR.load(Ordering::Relaxed);
-    if !cbp.is_null() {
-        unsafe { (*cbp)(c) };
-    }
 }
-
-/// framebuffer 镜像回调（kernel splash 注册；None = 无镜像面）。
-pub static FB_MIRROR: core::sync::atomic::AtomicPtr<fn(u8)> =
-    core::sync::atomic::AtomicPtr::new(0 as *const fn(u8) as *mut fn(u8));
 
 
 /// 输出一段字节串。
@@ -154,20 +148,71 @@ pub fn uart_write_txff(s: &[u8]) {
 /// 被搬空——这是「清 Event 位 ⟺ 环空」不变量的几何前提）。
 pub const RX_RING_SIZE: usize = 256;
 
-/// RX 环形缓冲（IRQ 生产者 / console 消费者；两下标均单调 mod 环长）。
+/// Lock Model #62 Wave 2G 修复：将 RX 环形缓冲升级为无锁 Acquire/Release SPSC 原子环
+/// （`head`/`tail` 分离至独立 64B 缓存行），消除 console/simcon 跨核迁移时与 CPU0 RX IRQ 的
+/// 数据竞争 UB 与丢字节隐患（保留既有 `static mut` 符号，不增改 `writable_globals.txt`）。
 struct RxRing {
-    data: [u8; RX_RING_SIZE],
-    /// 生产者写位（RX IRQ 上下文独占——SPI33 路由钉 CPU0，S-1 §3.4）。
-    head: usize,
-    /// 消费者读位（console 任务的 `disable_irq` 包络内独占——E26/S-2：该
-    /// 包络是**同核**互斥，安全前提 = 生产者与消费者同钉 CPU0（RX 路由 +
-    /// console 钉核，S-2 盒子）；消费者迁核 = 丢更新，S-3 per-CPU 化时重审）。
-    tail: usize,
-    /// 环满丢字节数（bring-up 可见性：console 标记行打印；不丢命只丢字节）。
-    lost: u32,
+    data: [core::sync::atomic::AtomicU8; RX_RING_SIZE],
+    /// 生产者写位（Acquire/Release SPSC，独立 64B 缓存行防与 tail 伪共享）。
+    head: AlignedRxIdx,
+    /// 消费者读位（Acquire/Release SPSC，跨核消费安全）。
+    tail: AlignedRxIdx,
+    /// 环满丢字节数（纯原子诊断计数）。
+    lost: core::sync::atomic::AtomicU32,
 }
 
-static mut RX_RING: RxRing = RxRing { data: [0; RX_RING_SIZE], head: 0, tail: 0, lost: 0 };
+#[repr(align(64))]
+struct AlignedRxIdx(core::sync::atomic::AtomicUsize);
+
+impl RxRing {
+    const fn new() -> Self {
+        Self {
+            data: [const { core::sync::atomic::AtomicU8::new(0) }; RX_RING_SIZE],
+            head: AlignedRxIdx(core::sync::atomic::AtomicUsize::new(0)),
+            tail: AlignedRxIdx(core::sync::atomic::AtomicUsize::new(0)),
+            lost: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn push(&self, c: u8) {
+        use core::sync::atomic::Ordering;
+        let h = self.head.0.load(Ordering::Relaxed);
+        let next = (h + 1) & (RX_RING_SIZE - 1);
+        if next == self.tail.0.load(Ordering::Acquire) {
+            self.lost.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.data[h].store(c, Ordering::Relaxed);
+            self.head.0.store(next, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn pop_all(&self, buf: &mut [u8]) -> usize {
+        use core::sync::atomic::Ordering;
+        let mut t = self.tail.0.load(Ordering::Relaxed);
+        let h = self.head.0.load(Ordering::Acquire);
+        let mut i = 0usize;
+        while t != h && i < buf.len() {
+            buf[i] = self.data[t].load(Ordering::Relaxed);
+            t = (t + 1) & (RX_RING_SIZE - 1);
+            i += 1;
+        }
+        if i > 0 {
+            self.tail.0.store(t, Ordering::Release);
+        }
+        i
+    }
+
+    #[inline]
+    fn lost(&self) -> u32 {
+        self.lost.load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+const _: () = assert!(RX_RING_SIZE.is_power_of_two());
+
+static mut RX_RING: RxRing = RxRing::new();
 
 /// 「RX 到数据」通知槽（HAL→内核反转，`set_irq_dispatch` 同模式）。IRQ 上下文
 /// 调用（PSTATE.I=1）；内核侧实现 = 置 RX Event + `wake_matching`，**返回
@@ -194,35 +239,21 @@ pub fn rx_read_byte() -> u8 {
     unsafe { mmio::read(UART + UART_DR) as u8 }
 }
 
-/// 环满丢字节数（console 标记行打印用）。
+/// 环满丢字节数（console 标记行打印用；纯原子无锁读）。
 pub fn rx_lost() -> u32 {
-    // SAFETY: 单核顺序读；addr_of 取裸指针再解引用（不借用 static mut）。
-    unsafe { (*core::ptr::addr_of!(RX_RING)).lost }
+    // SAFETY: 仅取共享引用访问内部纯原子字段，零 `&mut` 别名。
+    unsafe { (&*core::ptr::addr_of!(RX_RING)).lost() }
 }
 
-/// RX IRQ handler（`exception_irq` 按 INTID=33 分流、**EOIR 之前**调）：drain
-/// FIFO 到 RXFE（电平触发去活铁序——不排空则 EOIR 后线仍高立即重投）→ 清粘滞
-/// （overrun 等）→ 经通知槽叫内核置 Event/唤醒等待者，**返回通知槽的「是否
-/// 唤醒」回报**（G3-2 修复批 F1：trap 臂 EOIR 后用于检查点决策；槽空 = false
-/// ——boot 早期平凡跳过）。全程零分配；FEN=0 下突发多字节 = 多次进 handler
-/// （每次一字节，见模块头）。
+/// RX IRQ handler（`exception_irq` 按 INTID=33 分流、**EOIR 之前**调）：无锁 SPSC 入环。
 pub fn rx_irq() -> bool {
-    // SAFETY: IRQ 上下文（PSTATE.I=1）单生产者；MMIO 读写。
+    // SAFETY: IRQ 上下文单生产者；MMIO 读写 + 共享只读引用写纯原子 SPSC 环。
     unsafe {
+        let r = &*core::ptr::addr_of!(RX_RING);
         while mmio::read(UART + UART_FR) & UART_FR_RXFE == 0 {
             let c = mmio::read(UART + UART_DR) as u8;
-            let r = &mut *core::ptr::addr_of_mut!(RX_RING);
-            let next = (r.head + 1) % RX_RING_SIZE;
-            if next == r.tail {
-                r.lost += 1; // 环满：丢字节计数（消费侧欠账，不崩）
-            } else {
-                r.data[r.head] = c;
-                r.head = next;
-            }
+            r.push(c);
         }
-        // FIFO 已排空。清粘滞但**不清 RXIC**（UART_ICR_STICKY，见常量注释）：
-        // 竞速字节的 INT_RX 锁存保住，EOIR 时电平仍高 → GIC 重投再 drain；
-        // 正常路径的 INT_RX 已被排空 DR 读清（QEMU 源码：count==0 时随读清）。
         mmio::write(UART + UART_ICR, UART_ICR_STICKY);
         if let Some(f) = *core::ptr::addr_of!(RX_NOTIFY) {
             return f();
@@ -231,24 +262,10 @@ pub fn rx_irq() -> bool {
     false
 }
 
-/// 搬空 RX 环（console 侧消费）：环内字节依序写入 `buf`（至多 `buf.len()`），
-/// 返回搬出条数。**必须在 `disable_irq` 包络内调**（与 IRQ 生产者串行——
-/// `ai_probe` 扫 SLEEPQ 同款包络纪律；E26/S-2：disable_irq 只屏蔽**本核**，
-/// 互斥成立的前提 = 生产者（SPI33 钉 CPU0）与消费者 console 同核）；
-/// `buf` ≥ [`RX_RING_SIZE`] 则环必被搬空
-/// ——这是随后清 Event 位成立的前提（「位 0 ⟺ 环空」不变量在包络内闭环）。
+/// 搬空 RX 环（console 侧消费，Acquire/Release 无锁 SPSC，跨核迁移安全）。
 pub fn rx_pop_all(buf: &mut [u8]) -> usize {
-    // SAFETY: 单消费者（console 任务）；调用方保证 IRQ 屏蔽包络。
-    unsafe {
-        let r = &mut *core::ptr::addr_of_mut!(RX_RING);
-        let mut i = 0usize;
-        while r.tail != r.head && i < buf.len() {
-            buf[i] = r.data[r.tail];
-            r.tail = (r.tail + 1) % RX_RING_SIZE;
-            i += 1;
-        }
-        i
-    }
+    // SAFETY: 仅取共享引用访问内部纯原子 SPSC 环，零 `&mut` 别名。
+    unsafe { (&*core::ptr::addr_of!(RX_RING)).pop_all(buf) }
 }
 
 /// 使能 RX 中断（boot 期、DAIF 屏蔽窗内调一次）。次序三段：UART 侧先清粘滞、
@@ -292,7 +309,7 @@ const UART1: usize = KERNEL_VA_BASE + UART1_BASE;
 
 /// UART1 RX 静态环（`RX_RING_SIZE` 同容量——帧帽 98B，256 环 = 整帧 + 余量；
 /// 消费者一次 `uart1_rx_pop_all` 全搬出，环空 ⟺ 可清位的几何前提同 UART0）。
-static mut UART1_RING: RxRing = RxRing { data: [0; RX_RING_SIZE], head: 0, tail: 0, lost: 0 };
+static mut UART1_RING: RxRing = RxRing::new();
 
 /// UART1「RX 到数据」通知槽（`RX_NOTIFY` 同模式；注册先于 `uart1_init`）。
 static mut UART1_NOTIFY: Option<unsafe extern "C" fn() -> bool> = None;
@@ -303,29 +320,20 @@ pub fn set_uart1_notify(f: unsafe extern "C" fn() -> bool) {
     unsafe { *core::ptr::addr_of_mut!(UART1_NOTIFY) = Some(f) };
 }
 
-/// UART1 环满丢字节数（诊断面）。
+/// UART1 环满丢字节数（诊断面；纯原子无锁读）。
 pub fn uart1_rx_lost() -> u32 {
-    // SAFETY: 单核顺序读；addr_of 取裸指针（不借用 static mut）。
-    unsafe { (*core::ptr::addr_of!(UART1_RING)).lost }
+    // SAFETY: 仅取共享引用访问内部纯原子字段。
+    unsafe { (&*core::ptr::addr_of!(UART1_RING)).lost() }
 }
 
-/// UART1 RX IRQ handler（`exception_irq` INTID=40 分流、EOIR 之前调）——
-/// `rx_irq` 逐句同形：drain FIFO 到 RXFE（电平去活铁序）→ 清粘滞不清 RXIC
-/// （`UART_ICR_STICKY` 竞速字节锁存保住，EOIR 时线仍高 → GIC 重投再 drain）
-/// → 通知槽（置 Event + wake），回报「是否唤醒」（EOIR 后检查点决策）。
+/// UART1 RX IRQ handler（`exception_irq` INTID=40 分流、EOIR 之前调）：无锁 SPSC 入环。
 pub fn uart1_rx() -> bool {
-    // SAFETY: IRQ 上下文（PSTATE.I=1）单生产者（SPI40 路由钉 CPU0）；MMIO 读写。
+    // SAFETY: IRQ 上下文单生产者；MMIO 读写 + 共享只读引用写纯原子 SPSC 环。
     unsafe {
+        let r = &*core::ptr::addr_of!(UART1_RING);
         while mmio::read(UART1 + UART_FR) & UART_FR_RXFE == 0 {
             let c = mmio::read(UART1 + UART_DR) as u8;
-            let r = &mut *core::ptr::addr_of_mut!(UART1_RING);
-            let next = (r.head + 1) % RX_RING_SIZE;
-            if next == r.tail {
-                r.lost += 1; // 环满：丢字节计数（消费侧欠账，不崩）
-            } else {
-                r.data[r.head] = c;
-                r.head = next;
-            }
+            r.push(c);
         }
         mmio::write(UART1 + UART_ICR, UART_ICR_STICKY);
         if let Some(f) = *core::ptr::addr_of!(UART1_NOTIFY) {
@@ -335,30 +343,15 @@ pub fn uart1_rx() -> bool {
     false
 }
 
-/// 搬空 UART1 RX 环（task_simcon 消费）——`rx_pop_all` 同形：必须在
-/// `disable_irq` 包络内调（与 IRQ 生产者同核串行——SPI40 钉 CPU0 + 消费任务
-/// 钉核前提，console/S-2 盒子同款边界）。
+/// 搬空 UART1 RX 环（task_simcon 消费，Acquire/Release 无锁 SPSC，跨核迁移安全）。
 pub fn uart1_rx_pop_all(buf: &mut [u8]) -> usize {
-    // SAFETY: 单消费者（task_simcon）；调用方保证 IRQ 屏蔽包络。
-    unsafe {
-        let r = &mut *core::ptr::addr_of_mut!(UART1_RING);
-        let mut i = 0usize;
-        while r.tail != r.head && i < buf.len() {
-            buf[i] = r.data[r.tail];
-            r.tail = (r.tail + 1) % RX_RING_SIZE;
-            i += 1;
-        }
-        i
-    }
+    // SAFETY: 仅取共享引用访问内部纯原子 SPSC 环，零 `&mut` 别名。
+    unsafe { (&*core::ptr::addr_of!(UART1_RING)).pop_all(buf) }
 }
 
-/// UART1 写一字节（ACK 回程；task_simcon 语境）。FR.TXFF 忙则自旋让位——
-/// QEMU 下宿主 sink 排水微秒级、实测不达界；有界自旋（防真机/异常慢 sink
-/// wedge 整核）后丢字节计数（静默——ACK 丢失由宿主 client 超时对拍暴露，
-/// 断链诊断走 client 面）。FEN=0 下 TXFF=保持寄存器忙，逐字节写前必查。
+/// UART1 写一字节（ACK 回程；task_simcon 语境）。
 pub fn uart1_tx(c: u8) {
-    // SAFETY: MMIO 读写。自旋窗 IRQ 仍开（任务态调用）、抢占点照常——
-    // 不构成禁活锁面。
+    // SAFETY: MMIO 读写；有界自旋带 `spin_loop()` 降流水线/功耗压力。
     unsafe {
         let mut spin: u32 = 0;
         while mmio::read(UART1 + UART_FR) & UART_FR_TXFF != 0 {
@@ -367,6 +360,7 @@ pub fn uart1_tx(c: u8) {
                 UART1_TX_LOST.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return;
             }
+            core::hint::spin_loop();
         }
         mmio::write(UART1, c as u32);
     }

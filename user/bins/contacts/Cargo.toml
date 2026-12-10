@@ -30,10 +30,10 @@ license = "Apache-2.0"
 [workspace]
 
 [dependencies]
-berry-libc = { path = "../../berry-libc" }
-berry-sys = { path = "../../berry-sys" }
-berry-guiproto = { path = "../../berry-guiproto" }
-berry-ui = { path = "../../berry-ui" }
+# 十维 S1（ui-sdk 设计第七节）：GUI 运行时收编进 berry-sdk::gui——本应用不再直接
+# 依赖 berry-libc / berry-sys / berry-appwin / berry-guiproto（gui_guard sdk 面执法）。
+berry-sdk = { path = "../../berry-sdk" }
+berry-ui = { path = "../../berry-ui", features = ["vector"] }
 berry-gfx = { path = "../../berry-gfx" }
 
 [profile.release]

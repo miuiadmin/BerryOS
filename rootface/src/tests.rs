@@ -111,6 +111,60 @@ fn segs_total_step_table() {
 }
 
 #[test]
+fn initrd_span_ok_table() {
+    const RB: u64 = 0x4000_0000;
+    const RT: u64 = 0x8000_0000;
+    const KE: u64 = RB + (32 << 20);
+    // 常规区间过。
+    assert!(initrd_span_ok(KE, KE + 4096, RB, RT, KE));
+    // 零长与倒序拒。
+    assert!(!initrd_span_ok(KE, KE, RB, RT, KE));
+    assert!(!initrd_span_ok(KE + 1, KE, RB, RT, KE));
+    // 越 RAM 下界/上界拒。
+    assert!(!initrd_span_ok(RB - 1, KE, RB, RT, KE));
+    assert!(!initrd_span_ok(KE, RT + 1, RB, RT, KE));
+    // 与内核镜像重叠拒。
+    assert!(!initrd_span_ok(KE - 1, KE + 1, RB, RT, KE));
+    // 恰贴内核末端、恰贴 RAM 顶过。
+    assert!(initrd_span_ok(KE, KE + 1, RB, RT, KE));
+    assert!(initrd_span_ok(RT - 1, RT, RB, RT, KE));
+    // 总量帽恰过、越帽拒。
+    assert!(initrd_span_ok(RT - TOTAL_MAX as u64, RT, RB, RT, KE));
+    assert!(!initrd_span_ok(
+        RT - TOTAL_MAX as u64 - 1,
+        RT,
+        RB,
+        RT,
+        KE
+    ));
+    // 敌意巨值不 panic。
+    assert!(!initrd_span_ok(KE, u64::MAX, RB, RT, KE));
+    assert!(!initrd_span_ok(u64::MAX - 1, u64::MAX, RB, RT, KE));
+}
+
+#[test]
+fn dtb_span_ok_table() {
+    const RB: u64 = 0x4000_0000;
+    const RT: u64 = 0x8000_0000;
+    const KE: u64 = RB + (32 << 20);
+    // 常规区间过。
+    assert!(dtb_span_ok(KE, 4096, RB, RT, KE));
+    // 零长拒。
+    assert!(!dtb_span_ok(KE, 0, RB, RT, KE));
+    // 越 RAM 下界/上界拒。
+    assert!(!dtb_span_ok(RB - 1, 4096, RB, RT, KE));
+    assert!(!dtb_span_ok(RT - 4095, 4096, RB, RT, KE));
+    // 与内核镜像重叠拒。
+    assert!(!dtb_span_ok(KE - 1, 4096, RB, RT, KE));
+    // 恰贴内核末端、恰贴 RAM 顶过。
+    assert!(dtb_span_ok(KE, 1, RB, RT, KE));
+    assert!(dtb_span_ok(RT - 4096, 4096, RB, RT, KE));
+    // 回卷拒。
+    assert!(!dtb_span_ok(u64::MAX - 1, 2, RB, RT, KE));
+    assert!(!dtb_span_ok(KE, u64::MAX, RB, RT, KE));
+}
+
+#[test]
 fn segs_end_to_end_model() {
     // 端到端模型：31 段 EFI 图残余 ~200 块的典型 5 段累加 + 对账全过。
     let segs = [

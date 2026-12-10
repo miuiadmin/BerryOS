@@ -1,0 +1,17 @@
+[package]
+name = "berry-releng-gates"
+# releng §5.2 首条（.agents/plans/releng/design.md「商业化验收门禁」）：四条门禁的阈值落成机器可读的判定核——
+# 输入四组已测得的分子分母，按契约阈值判，不用浮点比较；分母为零、分子大于分母即拒，不静默判过；
+# 报告文本确定。纯 std、零外部依赖。实测本身与放行接线归本节等 owner 的那一条。
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace]
+
+# 独立小工作区（tools/sbom 同形）：只有 lib，cargo test 走 lib。
+[lib]
+name = "berry_releng_gates"
+path = "src/lib.rs"
+
+[dependencies]

@@ -34,7 +34,9 @@
 //! → 弃缓存整体降级回逐帧 SmoothArgb 原路径——三面全透传内层，行为
 //! 与今日逐位一致 + 一行失败诊断（失败面 eprintln 惯例）。
 
-use berry_gfx::cmd::{Cmd, Color, DisplayList, ImageSrc};
+use berry_appshell::recents::RECENTS_MAX;
+use berry_appshell::thumb::{self, ShadowSpec};
+use berry_gfx::cmd::{Cmd, Color, DisplayList, ImageSrc, ScaleMode};
 use berry_gfx::color::{TextureDesc, TextureFormat};
 use berry_gfx::pass::{LoadOp, PassDescriptor, StoreOp};
 use berry_gfx::queue::Queue;
@@ -42,9 +44,11 @@ use berry_libc::io::self_vmar_h;
 use berry_libc::mmap::VMO_MAX;
 use berry_sys::{
     berry_handle_close, berry_vmar_map, berry_vmar_unmap, berry_vmo_commit, berry_vmo_create,
-    Handle, RIGHT_READ, RIGHT_WRITE,
+    berry_vmo_read, Handle, RIGHT_READ, RIGHT_WRITE,
 };
-use berry_ui::IconSource;
+use berry_ui::{Coverage, IconSource};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 /// 缓存映射 VA（mmap VA 窗 [0x5000_0000,0x6000_0000) 内固定 +32MiB
 /// ——pump.rs FRAME_VA=0x5100_0000（+16MiB）同款「与假想 first-fit
@@ -54,6 +58,132 @@ use berry_ui::IconSource;
 /// 16MiB 卫返 None 降级挡之）；底段 [0x5000_0000,0x5100_0000) 不相交；
 /// 页对齐）。
 const WALLCACHE_VA: usize = 0x5200_0000;
+/// 多任务背景（预模糊压暗壁纸内容带）固定映射 VA（+80MiB，≤16MiB；避开 +48MiB 旧字库位与
+/// +48MiB/+64MiB 系统字库 `svcmgr::fontgift::FONT_VA = 0x5300_0000`）。
+const BLURCACHE_VA: usize = 0x5500_0000;
+/// 多任务卡片缩略图池固定映射 VA（+112MiB，8 槽 × 2MiB = 16MiB，按槽按需预提交物理页；
+/// +96MiB `0x5600_0000` 留给界面 SDK 透明系统墨面帧缓冲 `INK_FRAME_VA`）。
+const THUMBCACHE_VA: usize = 0x5700_0000;
+/// 每张缩略图槽位容量（2 MiB = 524,288 像素；大档 1/3 缩略图 384×582 ≈ 893 KiB 富余一倍）。
+const THUMB_SLOT_BYTES: usize = 2 * 1024 * 1024;
+
+/// 预模糊压暗壁纸的资源号（多任务切换器底图）：内容带、状态栏带、导航带三段。
+pub const WALLPAPER_BLUR: u16 = 0xFF01;
+pub const WALLPAPER_BLUR_TOP: u16 = 0xFF02;
+pub const WALLPAPER_BLUR_BOT: u16 = 0xFF03;
+/// 卡片缩略图资源号基址（`THUMB_RES_BASE + slot`，`slot < RECENTS_MAX`）。
+pub const THUMB_RES_BASE: u16 = 0xFF10;
+
+/// 缩略图 VMO 池状态（每槽独立一枚预提交并映射的 VMO，首用按槽懒建——内核 `vmar_map` 要求
+/// eager VMO 映射前已全量提交；单槽 1MiB 覆盖 1/3 缩略图 ~893 KiB，未用槽零物理页）。
+struct ThumbPool {
+    mapped: [AtomicBool; RECENTS_MAX],
+    w: [AtomicU32; RECENTS_MAX],
+    h: [AtomicU32; RECENTS_MAX],
+    cap: [AtomicUsize; RECENTS_MAX],
+}
+
+static THUMBS: ThumbPool = ThumbPool {
+    mapped: [const { AtomicBool::new(false) }; RECENTS_MAX],
+    w: [const { AtomicU32::new(0) }; RECENTS_MAX],
+    h: [const { AtomicU32::new(0) }; RECENTS_MAX],
+    cap: [const { AtomicUsize::new(0) }; RECENTS_MAX],
+};
+
+fn ensure_thumb_slot(slot: usize, need_bytes: usize) -> bool {
+    if THUMBS.mapped[slot].load(Ordering::Acquire) {
+        return THUMBS.cap[slot].load(Ordering::Relaxed) >= need_bytes;
+    }
+    let hv = self_vmar_h();
+    if hv == 0 {
+        return false;
+    }
+    // 首用按本槽实际需要页取整、加一档余量（至多 THUMB_SLOT_BYTES）一次提交并映射。
+    let alloc_bytes = need_bytes.max(1024 * 1024).min(THUMB_SLOT_BYTES);
+    let page_len = (alloc_bytes + 0xFFF) & !0xFFF;
+    let mut vmo: Handle = 0;
+    if berry_vmo_create(page_len as u64, 0, &mut vmo) != 0 || vmo == 0 {
+        return false;
+    }
+    if berry_vmo_commit(vmo, 0, page_len as u64) != 0 {
+        let _ = berry_handle_close(vmo);
+        return false;
+    }
+    let want_va = THUMBCACHE_VA + slot * THUMB_SLOT_BYTES;
+    let mut va = want_va;
+    if berry_vmar_map(hv, 0, vmo, 0, &mut va, page_len, RIGHT_READ | RIGHT_WRITE) != 0 || va != want_va {
+        if va != want_va && va != 0 {
+            let _ = berry_vmar_unmap(hv, va, page_len);
+        }
+        let _ = berry_handle_close(vmo);
+        return false;
+    }
+    THUMBS.cap[slot].store(page_len, Ordering::Relaxed);
+    THUMBS.mapped[slot].store(true, Ordering::Release);
+    true
+}
+
+/// 从 wmd 返回的应用帧缓冲只读 VMO 句柄流式采样，把带圆角和投影的 1/3 预乘 ARGB 缩略图
+/// 写进槽 `slot`；成功返 `true` 并记下槽尺寸（`IconSource` 随即可画）。不留存也不关闭 `src_vmo`。
+pub fn thumb_capture(
+    slot: usize,
+    src_vmo: Handle,
+    src_stride: usize,
+    crop: (u32, u32, u32, u32),
+    card_w: u32,
+    card_h: u32,
+    radius: u32,
+) -> bool {
+    if slot >= RECENTS_MAX || src_vmo == 0 {
+        return false;
+    }
+    let shadow = ShadowSpec::CARD_DEFAULT;
+    let (img_w, img_h, _, _) = thumb::card_dims(card_w, card_h, 1, shadow);
+    let px_n = match (img_w as usize).checked_mul(img_h as usize) {
+        Some(n) if n > 0 => n,
+        _ => return false,
+    };
+    let need_bytes = match px_n.checked_mul(4) {
+        Some(b) if b <= THUMB_SLOT_BYTES => (b + 0xFFF) & !0xFFF,
+        _ => return false,
+    };
+    if !ensure_thumb_slot(slot, need_bytes) {
+        return false;
+    }
+    let slot_off = slot * THUMB_SLOT_BYTES;
+    let x_off = (crop.0 as usize).saturating_mul(4);
+    // SAFETY: [THUMBCACHE_VA + slot_off, +need_bytes) 已由 ensure_thumb_slot 预提交并映射；
+    // 启动器主循环单线程写、随后在 render_frame 里只读，无数据竞争。
+    let dst = unsafe { core::slice::from_raw_parts_mut((THUMBCACHE_VA + slot_off) as *mut u32, px_n) };
+    let ok = thumb::downsample_card_rows(crop, card_w, card_h, radius, shadow, dst, |abs_y, row| {
+        let off = (abs_y as u64) * (src_stride as u64) + (x_off as u64);
+        berry_vmo_read(src_vmo, row.as_mut_ptr(), off, row.len()) == 0
+    });
+    if ok {
+        THUMBS.w[slot].store(img_w, Ordering::Relaxed);
+        THUMBS.h[slot].store(img_h, Ordering::Relaxed);
+    } else {
+        THUMBS.w[slot].store(0, Ordering::Relaxed);
+        THUMBS.h[slot].store(0, Ordering::Relaxed);
+    }
+    ok
+}
+
+/// 清空全部缩略图槽位标记（退回桌面时调用，映射留作下次复用）。
+pub fn thumb_clear_all() {
+    for s in 0..RECENTS_MAX {
+        THUMBS.w[s].store(0, Ordering::Relaxed);
+        THUMBS.h[s].store(0, Ordering::Relaxed);
+    }
+}
+
+fn thumb_slot_of(id: u16) -> Option<usize> {
+    if id >= THUMB_RES_BASE && (id - THUMB_RES_BASE) < RECENTS_MAX as u16 {
+        Some((id - THUMB_RES_BASE) as usize)
+    } else {
+        None
+    }
+}
 
 /// 烘好的全尺寸壁纸面（boot 单线程写毕后进程终身只读——经
 /// IconSource 共享引用消费，无再写面）。
@@ -63,21 +193,75 @@ struct WallCache {
     px: &'static [u32],
 }
 
-/// 装饰供件：壁纸 id 换供缓存面，其余 id 原样透传内层（appshell
-/// ShellIcons）；`smooth_scale`/`is_empty` 同透传。降级态（cache=
-/// None）下三面全等价内层 = 今日行为；缓存态下 desktop 壁纸叶请求
-/// 恰 (w,h)=视口 ⇒ paint.rs emit_image `same` 命中 → Argb 直发，
-/// smooth_scale 旗不再被咨询（缓存几何 ≠ 请求几何时自动回退
-/// SmoothArgb 自缓存缩放——结构性不可达的防御面）。
+/// 装饰供件：壁纸、预模糊壁纸与卡片缩略图由缓存面供给，其余 id 原样透传内层（appshell
+/// ShellIcons）；缩略图槽位声明预乘 ARGB（走 `PremulArgb` / `PremulScaledArgb`）。
 struct WallpaperCacheSource {
     inner: &'static dyn IconSource,
     cache: Option<WallCache>,
 }
 
+/// 多任务底图（首次打开切换器时才烘——不占开机链；`OnceLock` 保证只烘一次）：内容带一段，
+/// 状态栏带与导航带各一段（2026-12-04 起整屏压暗——两条带的字与导航键画在底图上面）。
+static BLUR: OnceLock<WallCache> = OnceLock::new();
+static BLUR_TOP: OnceLock<WallCache> = OnceLock::new();
+static BLUR_BOT: OnceLock<WallCache> = OnceLock::new();
+
+/// 顶带底图与底带底图的映射位：自 `BLURCACHE_VA` 起 +12MiB 与 +14MiB（各 ≤ 2MiB；内容带一段
+/// 自基址起须 ≤ 12MiB——三者都落在 [+80MiB, +96MiB) 这 16MiB 窗内，不碰 +96MiB 的透明墨面帧缓冲）。
+const BLURCACHE_VA_TOP: usize = BLURCACHE_VA + 12 * 1024 * 1024;
+const BLURCACHE_VA_BOT: usize = BLURCACHE_VA + 14 * 1024 * 1024;
+
+/// 烘多任务底图：内容带 `[y0, y0 + h)` 的预模糊压暗壁纸，加上它上面的状态栏带 `[0, y0)` 与
+/// 下面的导航带 `[y0 + h, 壁纸高)` 各一段。首次调用时烘（约一帧的代价），之后直返。
+/// 返回内容带那一段是否可用（壁纸缓存降级、几何或内核对象拒 → 永久不可用，切换器退纯暗底）；
+/// 两条带那两段各自可用与否看 [`blur_bands_ready`]。
+pub fn ensure_blur_band(y0: u32, h: u32) -> bool {
+    if let Some(b) = BLUR.get() {
+        return b.h > 0;
+    }
+    let sharp = SHARP.get();
+    let baked = sharp.and_then(|c| bake_blur(c, y0, h, BLURCACHE_VA, 12 * 1024 * 1024));
+    let ok = baked.is_some();
+    let _ = BLUR.set(baked.unwrap_or(WallCache { w: 0, h: 0, px: &[] }));
+    if let (true, Some(c)) = (ok, sharp) {
+        let bot_y0 = y0.saturating_add(h);
+        let _ = BLUR_TOP.set(
+            bake_blur(c, 0, y0, BLURCACHE_VA_TOP, 2 * 1024 * 1024)
+                .unwrap_or(WallCache { w: 0, h: 0, px: &[] }),
+        );
+        let _ = BLUR_BOT.set(
+            bake_blur(c, bot_y0, c.h.saturating_sub(bot_y0), BLURCACHE_VA_BOT, 2 * 1024 * 1024)
+                .unwrap_or(WallCache { w: 0, h: 0, px: &[] }),
+        );
+    } else {
+        let _ = BLUR_TOP.set(WallCache { w: 0, h: 0, px: &[] });
+        let _ = BLUR_BOT.set(WallCache { w: 0, h: 0, px: &[] });
+    }
+    ok
+}
+
+/// 状态栏带与导航带那两段底图是否都烘好了（没烘好时两条带只铺纯暗底）。
+pub fn blur_bands_ready() -> bool {
+    BLUR_TOP.get().is_some_and(|b| b.h > 0) && BLUR_BOT.get().is_some_and(|b| b.h > 0)
+}
+
+/// 清晰壁纸缓存（boot 烘好后的只读面；底图懒烘时从这里取源）。
+static SHARP: OnceLock<WallCache> = OnceLock::new();
+
 impl IconSource for WallpaperCacheSource {
     fn dims(&self, id: u16) -> Option<(u32, u32)> {
         if let (Some(c), true) = (&self.cache, id == crate::icons::WALLPAPER) {
             return Some((c.w, c.h));
+        }
+        if let Some(b) = blur_cache_of(id) {
+            return b.filter(|b| b.h > 0).map(|b| (b.w, b.h));
+        }
+        if let Some(s) = thumb_slot_of(id) {
+            let (w, h) = (THUMBS.w[s].load(Ordering::Relaxed), THUMBS.h[s].load(Ordering::Relaxed));
+            if w > 0 && h > 0 && THUMBS.mapped[s].load(Ordering::Acquire) {
+                return Some((w, h));
+            }
+            return None;
         }
         self.inner.dims(id)
     }
@@ -86,11 +270,54 @@ impl IconSource for WallpaperCacheSource {
         if let (Some(c), true) = (&self.cache, id == crate::icons::WALLPAPER) {
             return Some(c.px);
         }
+        if let Some(b) = blur_cache_of(id) {
+            return b.filter(|b| b.h > 0).map(|b| b.px);
+        }
+        if let Some(s) = thumb_slot_of(id) {
+            let (w, h) = (THUMBS.w[s].load(Ordering::Relaxed), THUMBS.h[s].load(Ordering::Relaxed));
+            if w > 0 && h > 0 && THUMBS.mapped[s].load(Ordering::Acquire) {
+                let n = (w as usize).saturating_mul(h as usize);
+                if n * 4 <= THUMBS.cap[s].load(Ordering::Relaxed) {
+                    // SAFETY: 该槽已映射且提交，paint 期只读访问。
+                    return Some(unsafe {
+                        core::slice::from_raw_parts((THUMBCACHE_VA + s * THUMB_SLOT_BYTES) as *const u32, n)
+                    });
+                }
+            }
+            return None;
+        }
         self.inner.pixels(id)
     }
 
+    fn coverage(&self, id: u16, w: u32, h: u32) -> Option<Coverage<'_>> {
+        if blur_cache_of(id).is_some() || thumb_slot_of(id).is_some() {
+            return None;
+        }
+        self.inner.coverage(id, w, h)
+    }
+
+    fn coverage_nearest(&self, id: u16, w: u32, h: u32) -> Option<(Coverage<'_>, u32, u32)> {
+        if blur_cache_of(id).is_some() || thumb_slot_of(id).is_some() {
+            return None;
+        }
+        self.inner.coverage_nearest(id, w, h)
+    }
+
     fn smooth_scale(&self, id: u16) -> bool {
+        if blur_cache_of(id).is_some() {
+            return false;
+        }
         self.inner.smooth_scale(id)
+    }
+
+    fn premultiplied(&self, id: u16) -> bool {
+        if thumb_slot_of(id).is_some() {
+            return true;
+        }
+        if blur_cache_of(id).is_some() {
+            return false;
+        }
+        self.inner.premultiplied(id)
     }
 
     fn is_empty(&self) -> bool {
@@ -98,20 +325,171 @@ impl IconSource for WallpaperCacheSource {
     }
 }
 
-/// boot 期装配（main 单次，`ui.set_icon_source` 消费位）：内层供件包
-/// 壁纸缓存装饰层并当场烘焙。返 `&'static dyn`（Box::leak 堆置——
-/// 供给槽生命周期面，UiMain 同例）。烘焙失败打一行失败诊断后仍返
-/// 装饰层——cache=None 即全透传，零行为变化。
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 内层供件：id 7 的 2×2 符号蒙版，没有像素面。
+    struct Inner;
+
+    static ROWS: [u8; 4] = [255, 128, 0, 255];
+    static INNER: Inner = Inner;
+
+    impl IconSource for Inner {
+        fn dims(&self, id: u16) -> Option<(u32, u32)> {
+            (id == 7).then_some((2, 2))
+        }
+        fn pixels(&self, _id: u16) -> Option<&[u32]> {
+            None
+        }
+        fn coverage(&self, id: u16, w: u32, h: u32) -> Option<Coverage<'_>> {
+            (id == 7 && w == 2 && h == 2).then_some(Coverage { ox: 0, oy: 0, w, h, rows: &ROWS })
+        }
+        fn premultiplied(&self, _id: u16) -> bool {
+            true
+        }
+    }
+
+    /// 装饰层只换壁纸 id，其余 id 的每一种像素面查询都原样透传内层——漏透传
+    /// 一种（如符号蒙版），屏条与状态栏的符号在客机上就整枚消失。
+    #[test]
+    fn decorator_forwards_every_pixel_face() {
+        let wrapped = WallpaperCacheSource { inner: &INNER, cache: None };
+        assert_eq!(wrapped.dims(7), Some((2, 2)));
+        assert!(wrapped.pixels(7).is_none());
+        assert_eq!(wrapped.coverage(7, 2, 2).map(|c| (c.w, c.h, c.rows)), Some((2, 2, &ROWS[..])));
+        assert!(wrapped.coverage(7, 4, 4).is_none());
+        assert!(wrapped.premultiplied(7));
+        assert!(wrapped.premultiplied(THUMB_RES_BASE));
+        assert!(!wrapped.is_empty());
+    }
+}
+
+/// boot 期装配（main 单次，`ui.set_icon_source` 消费位）：内层供件包壁纸缓存装饰层并当场
+/// 烘清晰壁纸；多任务底图不在这里烘（[`ensure_blur_band`] 首次开切换器时才烘，不占开机链）。
 pub fn wrap(inner: &'static dyn IconSource, vp_w: u32, vp_h: u32) -> &'static dyn IconSource {
     let cache = bake(inner, vp_w, vp_h);
     if cache.is_none() {
-        eprintln!("launcher: wallpaper cache degraded -- per-frame smooth scale");
+        elog!("launcher: wallpaper cache degraded -- per-frame smooth scale");
+    }
+    if let Some(c) = cache.as_ref() {
+        let _ = SHARP.set(WallCache { w: c.w, h: c.h, px: c.px });
     }
     Box::leak(Box::new(WallpaperCacheSource { inner, cache }))
 }
 
+/// 三段多任务底图里 `id` 对应的那一段的缓存（不是底图资源号 = None）。
+fn blur_cache_of(id: u16) -> Option<Option<&'static WallCache>> {
+    match id {
+        WALLPAPER_BLUR => Some(BLUR.get()),
+        WALLPAPER_BLUR_TOP => Some(BLUR_TOP.get()),
+        WALLPAPER_BLUR_BOT => Some(BLUR_BOT.get()),
+        _ => None,
+    }
+}
+
+/// 底图每段向上下各多采的源行数（等效虚化半径 ~16px 的两倍）：三段各在窗内滤波，接缝处只靠
+/// 多采的这一截才连得上——不然每条边的滤波核都被截断，段与段之间是一条看得出的棱。
+const BLUR_EDGE_MARGIN: u32 = 32;
+/// 多任务底图的压暗（[`thumb::blur_wallpaper_in_place`] 的分子、分母）：壁纸虚化后亮度留 75%。iOS 实测
+/// 多任务界面把壁纸压暗到 75%（2026-12-05 调研；此前这里压到 52%，比 iOS 暗二十多个百分点）。
+const BLUR_DARKEN: (u32, u32) = (75, 100);
+
+/// 从已烘好的清晰壁纸截取 `[y0, y0 + h)`（向上下各多采 [`BLUR_EDGE_MARGIN`] 行，越出壁纸的
+/// 按边行补齐），先在堆上缩到 1/4（内容带那段 ~450 KiB，远低于 4 MiB 堆帽，避免整幅 7 MiB 暂存
+/// 爆堆）做两遍盒滤波与压暗（[`BLUR_DARKEN`]），再经 SmoothArgb 双线性拉回原尺寸、整体上移一个
+/// 边距落入 `va_want`（落在目的面之外的行由光栅裁掉），多任务切换器拖卡与弹簧期 1:1 零缩放直拷。
+/// `cap` = 该映射位起允许的最大页取整字节数。
+fn bake_blur(sharp: &WallCache, y0: u32, h: u32, va_want: usize, cap: usize) -> Option<WallCache> {
+    let w = sharp.w;
+    if w < 8 || h < 16 || y0.saturating_add(h) > sharp.h {
+        return None;
+    }
+    let px_count = (w as u64).checked_mul(h as u64)?;
+    let byte_len = px_count.checked_mul(4)?;
+    let page_len = ((byte_len + 0xFFF) & !0xFFF) as usize;
+    if page_len > cap {
+        return None;
+    }
+    // 1/4 缩放源 + 虚化（内容带那段约 272×417 ≈ 450 KiB）：等效全幅半径 ~16px 的奶油毛玻璃虚化。
+    let src_y0 = y0.saturating_sub(BLUR_EDGE_MARGIN);
+    let src_y1 = (y0 + h + BLUR_EDGE_MARGIN).min(sharp.h);
+    let src_h = src_y1 - src_y0;
+    let dw = w;
+    let dh = src_h;
+    let bw = (dw / 4).max(8);
+    let bh = (dh / 4).max(16);
+    let mut small = vec![0u32; (bw as usize) * (bh as usize)];
+    for by in 0..bh as usize {
+        // 缩略源的最后一行可能不足 4 像素：钉在源窗末行，免得采样越过 src_y1。
+        let sy = src_y0 + ((by * (dh as usize)) / (bh as usize)).min(dh as usize - 1) as u32;
+        let srow = (sy as usize) * (w as usize);
+        let drow = by * (bw as usize);
+        for bx in 0..bw as usize {
+            let sx = (bx * (w as usize)) / (bw as usize);
+            small[drow + bx] = sharp.px[srow + sx];
+        }
+    }
+    let radius = if w >= 600 { 4 } else { 3 };
+    if !thumb::blur_wallpaper_in_place(&mut small, bw, bh, radius, BLUR_DARKEN.0, BLUR_DARKEN.1) {
+        return None;
+    }
+    let desc = TextureDesc::new(w as usize, h as usize, (w as usize) * 4, TextureFormat::Rgbx).ok()?;
+    let mut dl = DisplayList::new();
+    dl.push(Cmd::DrawImage {
+        src: ImageSrc::SmoothArgb { sw: bw, sh: bh, dw, dh, px: &small },
+        x: 0,
+        y: src_y0 as i32 - y0 as i32,
+        fg: Color { r: 0, g: 0, b: 0 },
+        bg: None,
+    })
+    .ok()?;
+    let pass = PassDescriptor::new(LoadOp::Load, StoreOp::Store, None);
+
+    let hv = self_vmar_h();
+    if hv == 0 {
+        return None;
+    }
+    let mut vmo: Handle = 0;
+    if berry_vmo_create(page_len as u64, 0, &mut vmo) != 0 || vmo == 0 {
+        return None;
+    }
+    if berry_vmo_commit(vmo, 0, page_len as u64) != 0 {
+        let _ = berry_handle_close(vmo);
+        return None;
+    }
+    let mut va = va_want;
+    if berry_vmar_map(hv, 0, vmo, 0, &mut va, page_len, RIGHT_READ | RIGHT_WRITE) != 0 || va != va_want {
+        if va != va_want && va != 0 {
+            let _ = berry_vmar_unmap(hv, va, page_len);
+        }
+        let _ = berry_handle_close(vmo);
+        return None;
+    }
+    // SAFETY: [va, +page_len) 刚映射并提交，boot 单线程写毕后终身只读。
+    let submitted = unsafe {
+        let buf = core::slice::from_raw_parts_mut(va as *mut u8, page_len);
+        Queue::new().submit(&dl, buf, &desc, &pass).is_ok()
+    };
+    if !submitted {
+        let _ = berry_vmar_unmap(hv, va, page_len);
+        let _ = berry_handle_close(vmo);
+        return None;
+    }
+    unsafe {
+        let px = core::slice::from_raw_parts_mut(va as *mut u32, px_count as usize);
+        for p in px.iter_mut() {
+            *p |= 0xFF00_0000;
+        }
+    }
+    let px: &'static [u32] =
+        unsafe { core::slice::from_raw_parts(va as *const u32, px_count as usize) };
+    Some(WallCache { w, h, px })
+}
+
 /// 一次性烘焙：壁纸源（135×240 rodata，经内层供件取）双线性放大到
-/// 视口几何的 VMO 映射面。任何一步失败 → None（调用方降级）。
+/// 视口几何的 VMO 映射面（横屏真机档先按 `scene::wallpaper_cover_crop` 取源的中段）。任何一步失败 → None
+/// （调用方降级）。
 fn bake(inner: &dyn IconSource, vp_w: u32, vp_h: u32) -> Option<WallCache> {
     // 几何先验：TextureDesc 拒面下界（w≥8/h≥16）+ 单 VMO 帽镜像
     //（berry-mmap VMO_MAX=32MiB——libc 侧保守镜像；内核 VMO_MAX_SIZE
@@ -128,9 +506,7 @@ fn bake(inner: &dyn IconSource, vp_w: u32, vp_h: u32) -> Option<WallCache> {
     // 源面经内层供件取（dims×pixels 恰长由 submit 期硬门复验）。
     let (sw, sh) = inner.dims(crate::icons::WALLPAPER)?;
     let src = inner.pixels(crate::icons::WALLPAPER)?;
-    // 全覆盖先验：smooth 臂 alpha 键 = 四采样加权和 ≥128 才落笔——源含
-    // 透明像素则目标可有未写格（页清零底），盲补 alpha 会把它变成不
-    // 透明黑，与逐帧路径「跳过不写」语义分叉。此时弃缓存保原路径。
+    // 全覆盖先验：源含透明像素则弃缓存保原路径。
     if src.iter().any(|p| p >> 24 == 0) {
         return None;
     }
@@ -139,6 +515,14 @@ fn bake(inner: &dyn IconSource, vp_w: u32, vp_h: u32) -> Option<WallCache> {
     if page_len > 16 * 1024 * 1024 {
         return None;
     }
+    // 全部横屏显示走光栅单源缩放模式 `ScaleMode::Cover`（按盖住取源中段不拉伸）；
+    // 竖屏走既有 `SmoothArgb`（逐字节零漂移）。
+    let spec = berry_guiproto::display_spec(vp_w, vp_h);
+    let img_src = if spec.landscape {
+        ImageSrc::fitted(sw, sh, vp_w, vp_h, src, ScaleMode::Cover, false)?.0
+    } else {
+        ImageSrc::SmoothArgb { sw, sh, dw: vp_w, dh: vp_h, px: src }
+    };
     // 光栅件先构（纯构造零副作用——对抗审查 P2：desc/dl/pass 的 .ok()?
     // 失败口必须位于任何内核对象创建之前，使映射窗内唯一失败口=submit，
     // 该口已有 unmap+close 回滚）。fg/bg 对 ARGB 面不适用（cmd.rs 变体注）。
@@ -146,7 +530,7 @@ fn bake(inner: &dyn IconSource, vp_w: u32, vp_h: u32) -> Option<WallCache> {
         .ok()?;
     let mut dl = DisplayList::new();
     dl.push(Cmd::DrawImage {
-        src: ImageSrc::SmoothArgb { sw, sh, dw: vp_w, dh: vp_h, px: src },
+        src: img_src,
         x: 0,
         y: 0,
         fg: Color { r: 0, g: 0, b: 0 },

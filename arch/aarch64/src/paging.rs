@@ -67,25 +67,28 @@ pub const fn block_descriptor(pa: usize, attr: u64, shareability: u64) -> u64 {
     (pa as u64) | VALID | attr | AP_EL1_RW | shareability | AF
 }
 
+/// 构造带 `PXN | UXN` 禁执行的 2MiB **块描述符**（Wave 0 W0-6a：Device MMIO 与内核外直映 RAM）。
+#[inline(always)]
+pub const fn block_descriptor_xn(pa: usize, attr: u64, shareability: u64) -> u64 {
+    block_descriptor(pa, attr, shareability) | PXN | UXN
+}
+
 /// nG（non-Global，bit[11]）：用户叶子必置 1——per-ASID 语义的地基。global（0）项
 /// **不参与** `tlbi aside1*` 按号失效（§5.1 坑「TLB」），用户映射若 global 会跨 ASID
 /// 泄漏（同 VA 两 ASID 互见旧映射）。
 const NG: u64 = 1 << 11;
 
-/// 构造 4KiB **页描述符**（L3 叶子，用户映射——nG=1、per-ASID）。boot 表暂不用，
-/// Phase 2 动态映射用。
+/// 构造 4KiB **页描述符**（L3 叶子，用户映射——nG=1、per-ASID）。
 #[allow(dead_code)]
 #[inline(always)]
 pub const fn page_descriptor(pa: usize, attr: u64, shareability: u64) -> u64 {
     (pa as u64) | VALID | TABLE_OR_PAGE | attr | AP_EL1_RW | shareability | AF | NG
 }
 
-/// W3-Q104：构造内核高半 4KiB **页描述符**（L3 叶子，块拆分用）——与
-/// [`block_descriptor`](ATTR_NORMAL/SH_INNER 形) 属性逐位同源，仅粒度 4KiB；
-/// AP 与 nG（global，参与按号失效面与块面一致）由调用方传入。禁执行位
-/// （UXN/PXN）不设——与既有内核映射语义一致（NX 留 v2 安全批，paging.rs
-/// 头注既定）。
+/// W3-Q104 / Wave 0 W0-6a：构造内核高半 4KiB **页描述符**（L3 叶子，块拆分用）——
+/// 支持显式 `ap` 与 `xn`（`UXN` 用于 `.text` 只读可执行，`PXN | UXN` 用于
+/// `.rodata` / `SYSCALLS` / `.data` / `.bss` / 栈禁执行）。
 #[inline(always)]
-pub const fn page_descriptor_kernel(pa: usize, ap: u64) -> u64 {
-    (pa as u64) | VALID | TABLE_OR_PAGE | ATTR_NORMAL | SH_INNER | AF | ap
+pub const fn page_descriptor_kernel(pa: usize, ap: u64, xn: u64) -> u64 {
+    (pa as u64) | VALID | TABLE_OR_PAGE | ATTR_NORMAL | SH_INNER | AF | ap | xn
 }

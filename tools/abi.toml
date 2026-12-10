@@ -26,31 +26,13 @@
 # 基线）。与 [compat] 三值域（semver 形，ADR #55）正交并行——互不替代、
 # 各自版本化。----
 [platform]
-level = 1             # 初值 1 = 首个冻结面起点（v1 37 号在册面）
+level = 1             # 初值 1 = 首个冻结面起点（在册号数见下方 [meta] nr_total，不在此写死）
 
 [meta]
 stage = "v1"
-nr_total = 42        # v1 在册号数（生成器校验 = 下方 stage="v1" 行数；含 0x85
-                     # berry_attest 在册未实现预留位——SEC-01 件 11；含 0x86/0x87
-                     # 信号面——A7-4 门 C 裁定 A add-only 加号；含 0x23
-                     # pager_supply_mapped——G4-4 门 C 裁 A add-only 加号；含 0x24
-                     # pager_supply_mapped_table——X-6 刀① 批供表批加号；含
-                     # 0x88 power_off——桌面UX刀D add-only 加号；含 0x40
-                     # sched_util_snapshot——CP-08 util 通道首环 add-only 加号；含
-                     # 0x42 cbox_drain——cbox 刀1 黑匣子排液口（跨根并回））
-implemented = 41     # 已实现（T-1 后在册真语义全实现 + A7-4 段②信号两号翻真 +
-                     # G4-2 0x21 pager_supply_pages v2 号激活 + G4-4 X-3b
-                     # 0x23 pager_supply_mapped 挂派发翻真 + X-6 刀①
-                     # 0x24 pager_supply_mapped_table 挂派发 + CP-08
-                     # 0x40 sched_util_snapshot 快照读面 + 0x42 cbox_drain 排液（跨根并回）；
-                     # 唯 0x85 berry_attest 预留位恒 -ENOTSUP——与未知号同形，
-                     # ABI §8.0 永不 panic 执法）
-nr_ceiling = 46      # syscall 号面帽上界（ADR #11「~30–45」上限端；F0-4 0x1C vmo_cache_op
-                     # add-only 加号 bump 至 46——仍在上限端语义内）。生成器执法
-                     # nr_defined（v1+1.1 常量层行数）≤ 本值，并把四元组
-                     # nr_total/nr_defined/nr_registered/nr_ceiling 打进两端
-                     # abi_gen 头注——预算口径唯一收口处（刀 1 前置 #8：消灭
-                     # 35/39/38 三口径打架的文档面；PM-17 终审 §4 裁 B 机制）
+nr_total = 49        # v1 在册号数（Wave 2CJ 0x63 timer_set 升 v1；API 1 0x44 process_pledge 加号；CP-14 0x64 process_stats 加号；CP-10 0x65 power_cap_commit / 0x66 power_uclamp_commit 加号）
+implemented = 48     # 已实现（唯 0x85 berry_attest 预留位恒 -ENOTSUP）
+nr_ceiling = 53      # syscall 号面帽上界（Wave 2CJ 0x63 timer_set 升 v1；API 1 0x44 process_pledge 加号；CP-14 0x64 process_stats 加号；CP-10 0x65 power_cap_commit / 0x66 power_uclamp_commit 加号——帽 49→53）
 
 # ---- 唤醒源枚举（刀 1：内核 wakeup 记账面；PM-17 终审问①裁 A1 静态穷举）----
 # add-only 纪律：新源只追加（不改值/不改义/不复用退役值）；0x08–0x7E 为预留段
@@ -137,7 +119,8 @@ expr = "1 << 0"
 desc = '''`vmo_create` options bit0（G4-2，§5-① 裁决）：按需后备 VMO——创建即
 demand 对象属性 + 额外授 RIGHT_SET_POLICY（在册未消费位首消费；0x21 pager 面
 门权）。映射走 vmar_map 对象级分流 map_demand（首触缺页由 EL0 pager 供给）。
-其余位保留（非 0 尾 → -EINVAL，options 纪律）。'''
+与 `VMO_OPT_CONTIGUOUS`/`VMO_OPT_PINNED` 互斥：同时置位 → -EINVAL；三位之外
+的位仍 → -EINVAL（options 纪律）。'''
 
 [[option]]
 name = "VMO_OPT_CONTIGUOUS"
@@ -271,11 +254,12 @@ desc = '''用户信号位掩码（Event `object_signal` 只收高 32 位用户�
 执法拒绝）。'''
 
 # ---- AM-2b 内核占用用户位注记（2026-11-08 提案候选①·主会话六裁决③；
-# 纯注记：不产任何常量、不改上表位值/既有行（gen_abi.py 不读注释）。登记
-# 面 = 高 32 位用户位中「内核长期写者」的防撞单源——挑新位前与本注记 +
-# kernel/src/main.rs `USER_SIGNAL_BITS`（在册位清单）一并核对。位空间按
-# 对象隔离：同位异对象无清位/唤醒纠缠，登记语义 = 内核写者在席公示、
-# 非全局排他。----
+# 纯注记：不产任何常量、不改上表位值/既有行（gen_abi.py 不读注释）。位值
+# 登记以 kernel/src/main.rs `USER_SIGNAL_BITS` 为单一事实源；本块只述
+# AM-2b 两位的语义与消费协议（挑新位前查该表，不查本块）。位空间按
+# 对象隔离：同位异对象互不清位，wait_one 互不唤醒；wait_many 哨兵等待者按
+# 请求位并集命中任意对象的同位置位，醒后重验归调用方。登记语义 = 内核写者
+# 在席公示、非全局排他。----
 # 1<<40（系统压力 Event·AM-2b partial 跨阈）：dpg 等页停顿窗口
 #  （70ms，boot 按 CNTFRQ 换算周期数）Σcyc/W ≥ θ_p（初值 10%【推，实测
 #   定标】）时内核任务语境置位 + SQ 窗唤醒（rx_irq_notify 形）；handle
@@ -367,7 +351,7 @@ expr = "-14"
 c_note = "EFAULT：用户指针界检失败（3-2 起 copy_from/to_user 执法）"
 desc = "EFAULT：用户缓冲不可访问（未映射/只读页要写/越出用户区）——3-2 copy 路径。"
 
-# ---- §4 编号表（全 57 行：v1 37 + 1.1 4 + v2 11 + v3 5；title 含 **粗体** 原样）----
+# ---- §4 编号表（行数不在此写死——v1 在册与已实现数见上方 [meta]，各 stage 行数由 gen_abi.py 对表行执法；title 含 **粗体** 原样）----
 # implemented = false ⇒ 在册未实现（内核回落 -ENOTSUP；berry-sys 侧常量照发、
 # 无 wrapper——生成器对无消费者常量豁免 dead_code，wrapper 随 §8.3 原型层 v2 挂账）。
 # enforced_since（路线图 P1-4，2026-11-12）= 该 syscall **现行权利门控集**开始
@@ -424,7 +408,7 @@ title = "**内存 / VMO / Vmar**"
 [[group.syscall]]
 num = 0x11
 name = "vmo_create"
-desc = '建内存对象'
+desc = '建内存对象（匿名后备；options 合法位 = bit0 `VMO_OPT_DEMAND` / bit1 `VMO_OPT_CONTIGUOUS` / bit2 `VMO_OPT_PINNED`——DEMAND 与 bit1、bit2 任一同时置位 → -EINVAL，三位之外的位 → -EINVAL；size ∈ (0, 128MiB]：size 为 0 → -EINVAL，超限 → -ENOMEM；默认授 READ、WRITE、MAP、DUPLICATE、TRANSFER，DEMAND 另授 SET_POLICY）'
 stage = "v1"
 [[group.syscall]]
 num = 0x12
@@ -465,13 +449,13 @@ enforced_since = 2026-10-16  # Vmar RIGHT_MAP + Vmo MAP|READ|WRITE（3b3 M6 补 
 [[group.syscall]]
 num = 0x17
 name = "vmar_unmap"
-desc = '解除映射'
+desc = '解除映射（与 vDSO 页区间相交 -EINVAL）'
 stage = "v1"
 enforced_since = 2026-10-15  # RIGHT_MAP 门（3-2，5c022729）
 [[group.syscall]]
 num = 0x18
 name = "vmar_protect"
-desc = '改权限'
+desc = '改权限（与 vDSO 页区间相交 -EINVAL）'
 stage = "v1"
 enforced_since = 2026-10-15  # RIGHT_MANAGE 门（3-2，5c022729）
 [[group.syscall]]
@@ -490,9 +474,9 @@ note = 'G-eco（svcmgr 消费 rootfs 需要 cpio 总长；通用元数据查询�
 [[group.syscall]]
 num = 0x1B
 name = "vmo_get_phys"
-desc = '查字节物理地址（出参 `*pa` = 所在页后备 PA + 页内偏移；匿名 VMO 该页须已 commit，MMIO 窗口 = pa_base+offset；门控仅类型 need=0，同 get_size 几何惯例；PA 是 u64 出参 8 字节宽）'
+desc = '查字节物理地址（出参 `*pa` = 所在页后备 PA + 页内偏移；匿名 VMO 该页须已 commit，MMIO 窗口 = pa_base+offset；门控 RIGHT_READ，`vmo_get_size` 仍是仅类型门控 need=0；PA 是 u64 出参 8 字节宽）'
 stage = "v1"
-enforced_since = 2026-11-12  # RIGHT_READ 门（arch-r2 M4：need 0→READ 拒零权利观察者，26aa34ba；desc 几何惯例句为门控加强前旧文，语义以本列为准）
+enforced_since = 2026-11-12  # RIGHT_READ 门（arch-r2 M4：need 0→READ 拒零权利观察者，26aa34ba）
 note = 'P6 A-3（用户态 DMA 面：virtqueue 描述符地址是 guest PA，驱动须能查自己 VMO 页的后备；无 IOMMU 板上 PA 披露面 = 已授 MMIO 窗口的设备本可 DMA 全内存，v1 接受并文档化——IOMMU/SMMU 随 `安全与硬件隔离设计-v1.0.md`）。'
 
 [[group]]
@@ -506,8 +490,8 @@ enforced_since = 2026-11-06  # 目标 RIGHT_SET_POLICY + 源 RIGHT_READ 双门�
 note = '''G4-2 首形（§5-③ 裁决）＝阻塞收货：无武装缺页请求时 poll-first 后睡 pager
 裸键，fault 探针武装 EL0 请求槽 + 唤醒即递送——ADR #9 缺页路径零分配。供给 =
 pt_lock 窗 commit + 填叶 + tlbi/broadcast（vmar_map 同款）+ 唤 faulter。
-源数据 VMO 页须 pre-commit（§2.2 防线 4）。pager 崩溃语义 = faulter 永久阻塞
-（§5-⑤ 裁决）。'''
+源数据 VMO 页须 pre-commit（§2.2 防线 4）。pager 不再供给时 faulter 睡到 30 秒看门狗
+截止期，重验页表叶后仍缺页走 fault 杀。'''
 [[group.syscall]]
 num = 0x22
 name = "pager_op_range"
@@ -548,9 +532,9 @@ stage = "v1"
 [[group.syscall]]
 num = 0x32
 name = "process_start"
-desc = '启动首线程（entry/sp；bootstrap = 迁入子进程表的首能力 handle，子入口 x0 收到子表新值；第 6 参 tls_desc = 装载侧 TLS 四元组描述符指针（2026-11-22 add-only），null=缺席，经子入口 x2..x5 递 crt0）'
+desc = '启动首线程（entry/sp；bootstrap = 迁入子进程表的首能力 handle，子入口 x0 收到子表新值；第 6 参 tls_desc = 装载侧 TLS 四元组描述符指针（2026-11-22 add-only），null=缺席，经子入口 x2..x5 递 crt0）；非零 bootstrap 须持 RIGHT_TRANSFER，缺则 -13'
 stage = "v1"
-enforced_since = 2026-10-15  # Process RIGHT_MANAGE 门（3-3，91fb5893）
+enforced_since = 2026-11-24  # 本批加 bootstrap RIGHT_TRANSFER 门（审计 K4 转发权门，迁移前拒）；首门 Process RIGHT_MANAGE（3-3，91fb5893）
 [[group.syscall]]
 num = 0x33
 name = "process_exit"
@@ -594,13 +578,13 @@ stage = "v2"
 [[group.syscall]]
 num = 0x3A
 name = "process_get_exit_code"
-desc = '查进程退出码（`*code` = i32 出参；未退 → -EAGAIN，poll 语义——先 wait TERMINATED 再查）'
+desc = '查进程退出码（`*code` = i32 出参；未退 → -EAGAIN，poll 语义——先 wait TERMINATED 再查；末线程 fault 杀为负故障码）'
 stage = "v1"
 note = 'P5 shell v0 收官（`&&` 的真退出码源）：**ABI 单源管线首次真实扩号**。门控仅类型不查权利位（need=0，同 vmo_get_size「对象几何非内容」惯例）。'
 [[group.syscall]]
 num = 0x3B
 name = "process_terminate"
-desc = '外部终止进程：`code` 落为该进程退出码；目标走与自退出同一收口（TERMINATED 唤醒 / 子表 drain / 任务摘队入 REAPQ），不开第二退出面。门控 Process **MANAGE**；自杀 → -EBADSTATE（退自己走 process_exit）；已退 → -EBADSTATE。'
+desc = '外部终止进程：`code` 落为该进程退出码；目标走与自退出同一收口（TERMINATED 唤醒 / 子表 drain / 任务摘队入 REAPQ），不开第二退出面。多核参与态下对核环上的线程只被标记，由它所在的核在下一个调度点或闲窗消费；调用在内核里等到进程退了才返（返 0 ⟺ 进程已退）。终止发起之后 thread_start → -EBADSTATE。门控 Process **MANAGE**；自杀 → -EBADSTATE（退自己走 process_exit）；已退 → -EBADSTATE；已 start 而群杀三处（SLEEPQ、双环、对核偷取无归属窗）皆空或杀数加首标数不足活线程数 → -EBUSY（可重试；进程仍在），三处皆空而进程已退 → 0；等对核消费到帽进程仍活 → -EBUSY（内核缺陷，另打一行）。'
 stage = "v1"
 enforced_since = 2026-10-28  # Process RIGHT_MANAGE 门（C-4b 入册即门控，e501bc86）
 note = 'C-4b（Ctrl-C/kill 面）落地：VM 草案 R5 预批的唯一扩号。bsh Ctrl-C 杀前台子进程、`kill <pid>` 的内核原语；未 start 的进程可终止（收口免任务面）。'
@@ -675,6 +659,32 @@ implemented = true
 note = 'cbox 刀 1（`plans/cbox/design.md`）：异常 fatal 路径（EL0 kill 链 / EL1 halt 前）RAM 记录表的用户态排液口。无 right 门（诊断几何面——`process_get_exit_code` need=0 惯例）；表读写面零结构锁（seqlock 快照），syscall 整体走 SVC_CLASS_TABLE 在册取锁（同全体 syscall）。（2026-11-16 跨根并回：main 显示线 cbox 刀 1 并入调度线）'
 
 [[group]]
+title = "**开机进度**（开机双模式——开机事件环投递口，契约 2026-11-30 §6.2）"
+[[group.syscall]]
+num = 0x43
+name = "boot_event"
+desc = '开机事件环投递与角色授予，按首参分两用。`hproc_or_0 == 0` 是投递：要求调用方进程的 `boot_role` 为真（否则 -EACCES；无进程面同 -EACCES），`id` 必须是用户态可投的阶段 20..=28（否则 -EINVAL），内核查词表、盖 CNTVCT 时戳入环、返回 0；真值由表算出，投递者不自带数值。`hproc_or_0 != 0` 且 `id == 0` 是授予，认创建者身份两形：Thread 句柄持 RIGHT_SET_POLICY（thread_create 给创建者的出生权，落的是该线程所属进程的旗）或 Process 句柄持 RIGHT_MANAGE（process_create 给创建者的那把，process_start、process_terminate 同门）；两形都不是则 -EBADF（类型不符）或 -EACCES（缺权）；把该进程的 `boot_role` 置真并返回 0；`id != 0` → -EINVAL。角色是进程级旗标，不继承子进程（显式白名单：授予点在 berry-exec 的 `SpawnSpec.boot_role`，svcmgr 只在七个服务上置真）。读口在 0x84 telemetry_open op=6（对所有进程开放、只读）。零串口输出、不取打印锁'
+stage = "v1"
+implemented = true
+enforced_since = 2026-11-30  # 投递 = 调用方 Process boot_role 旗标（-EACCES）；授予 = Thread 的 RIGHT_SET_POLICY 或 Process 的 RIGHT_MANAGE 门
+note = '''开机双模式（契约 2026-11-30 §6；design-arch-v2 §2.2/§2.3 甲11 防伪造对齐）：
+真值源从「解析串口文本」改为结构化开机事件环（内核静态 256 条 BootRec），
+内核里程碑内核自写，用户态服务经受角色门控的本号投递——普通应用拿不到投递权。
+add-only 加号先例 0x42/0x88；号面帽 nr_ceiling 随之 46→47（[meta] 同批滚）。锁类 SVC_CLASS_TABLE
+（授予臂走 handle 表三门控：Thread 句柄认 RIGHT_SET_POLICY、Process 句柄认 RIGHT_MANAGE；投递臂零锁——只读 current 进程旗标与
+原子分槽写环）。环读口与 klog 跟随读走 0x84 op=6/op=5（add-only，不占新号）。'''
+
+[[group]]
+title = "**安全隔离 / syscall 收紧**"
+[[group.syscall]]
+num = 0x44
+name = "process_pledge"
+desc = '进程级系统调用位图单调收紧与受信任 `svc` 跳板区间锁定。`hproc == 0` 针对当前进程，`hproc != 0` 要求 Process 句柄持 `RIGHT_MANAGE`；`op = 0..=3` 将 `syscall_mask[op]` 与 `arg1` 按位与（只缩不扩，`NR_PROCESS_EXIT` 始终保留），`arg2` 须为 0；`op = 4` 单次不可逆锁定 EL0 `svc #0` 合法 PC 区间 `[arg1, arg2)`（4 字节对齐且不越 `USER_VA_END`，重设拒 `-EACCES`）。锁类 `SVC_CLASS_TABLE`'
+stage = "v1"
+implemented = true
+enforced_since = 2026-12-09  # hproc==0 自收紧或 Process 句柄 RIGHT_MANAGE 门控
+
+[[group]]
 title = "**IPC / event / futex**"
 [[group.syscall]]
 num = 0x51
@@ -684,7 +694,7 @@ stage = "v1"
 [[group.syscall]]
 num = 0x52
 name = "channel_send"
-desc = '发消息 + handle 迁移'
+desc = '发消息 + handle 迁移；对端终局态（DEAD——外部引用归零即对死亡）拒发 -EBADSTATE（通道令牌永生刀 2026-11-23）'
 stage = "v1"
 enforced_since = 2026-11-11  # RIGHT_SEND + 随行 handle RIGHT_TRANSFER（arch-r2 M2 补 TRANSFER，2abcfed2；SEND 首门 3-4b 830e7fb9）
 [[group.syscall]]
@@ -733,8 +743,36 @@ stage = "v2"
 [[group.syscall]]
 num = 0x63
 name = "timer_set"
-desc = '设定时刻'
-stage = "v2"
+desc = '设定时刻 + timer slack 三元组（deadline_ns, slack_ns, slack_policy）——v1 单形 LATE-only'
+stage = "v1"
+implemented = true
+
+[[group]]
+title = "**进程资源账**（CP-14 stats 查询面 v1——按进程聚合的运行账快照）"
+[[group.syscall]]
+num = 0x64
+name = "process_stats"
+desc = '按进程聚合的运行账快照：`process_stats(hproc, *stats)`——56B `ProcessStatsV1{version, live_threads, cpu_ticks, switches, wakes, energy_uj, mem_bytes, rsv}`。门控 = Process 句柄持 RIGHT_MANAGE（资源账是受保护内容非几何面）；聚合面 = 三并集在役任务（SLEEPQ+RQ0+RQ1——`for_each_inflight_task` 与 0x84 op=4 同面）按 `proc_tag == &Process.ht` 过滤，Σ 四原子字段（cpu_ticks/switches/wakes/energy_uj）。内存域（Wave 2CR）= 本表在册 VMO 的去重后已提交字节和（duplicate/别名槽按 ObjRef 指针去重；MMIO 窗口恒全量已提交；匿名/连续账按 `slot_pfn != 0` 计）。锁类 SVC_CLASS_SQ_RQ_TABLE（三并集走查须 SQ+RQ0+RQ1 正序预取——0x84 op=4 同律；表三门控在 caller_table/get_raw）。消费面：`berryctl stats [--json]`（self_proc_h 自描述对直调；默认人读单行 / `--json` 纯净 stdout 单对象）'
+stage = "v1"
+implemented = true
+enforced_since = 2026-12-09  # Process RIGHT_MANAGE（资源账受保护内容——与 process_terminate/process_suspend 同族）
+
+[[group]]
+title = "**电源管理**（CP-10 PM governor 写面）"
+[[group.syscall]]
+num = 0x65
+name = "power_cap_commit"
+desc = 'PM 服务把聚合后的最终频率帽写进内核 DVFS 聚合器的 `CAP_SRC_PM` 槽：`power_cap_commit(hproc, tier, cap_khz)`。门控 = Process 句柄持 `RIGHT_MANAGE`（PM 服务自持句柄——berry-power 的 gift[2] 自描述对已给 MANAGE）；`tier` = 0..=3（Little/Mid/Big/Prime），越界 → `-EINVAL`；`cap_khz` = 0 解除本来源限频、>0 上限（内核聚合面取非零最小值）；锁类 `SVC_CLASS_TABLE`（表门控 + DVFS 原子写——无 SQ/RQ 面）'
+stage = "v1"
+implemented = true
+enforced_since = 2026-12-09  # Process RIGHT_MANAGE（PM 服务写面——与 process_terminate/process_suspend 同族）
+[[group.syscall]]
+num = 0x66
+name = "power_uclamp_commit"
+desc = 'PM 服务把全局 UClamp 下限写进内核调度器：`power_uclamp_commit(hproc, uclamp_min)`。门控 = Process 句柄持 `RIGHT_MANAGE`（PM 服务自持句柄——berry-power 的 gift[2] 自描述对已给 MANAGE）；`uclamp_min` = 0 解除本来源提频、1..=1024 全局下限（所有任务的 effective_uclamp_min 与它取 max，再受各自 uclamp_max 钳位——不破后台/维护档的上限钳位）；越界 → `-EINVAL`；锁类 `SVC_CLASS_TABLE`（表门控 + 调度原子写——无 SQ/RQ 面）'
+stage = "v1"
+implemented = true
+enforced_since = 2026-12-09  # Process RIGHT_MANAGE（PM 服务写面——与 power_cap_commit 同族）
 
 [[group]]
 title = '**设备**（因"用户态为主+关键暂留"留内核）'
@@ -772,14 +810,14 @@ title = "**策略注入 / 遥测**（AI 调度，见 `AI调度设计-v1.0.md`）
 [[group.syscall]]
 num = 0x83
 name = "policy_bind"
-desc = '注册 AI 策略注入通道（共享环，SET_POLICY）'
+desc = '注册 AI 策略注入通道（共享环，SET_POLICY）。op 域 add-only 扩至 9：op=1 COMMIT / op=2 STATUS / op=3 PROMOTE / op=4 DEMOTE / op=5 UNBIND / op=6 SHADOW_COMMIT / op=7 PROFILE_COMMIT（IntentProfile 六行整表运行时换装）/ op=8 PRESSURE_COMMIT（运行期压力 16B 快照换装 + 即时重投影）/ op=9 BAND_COMMIT（band 位写路——`PolicyBandEntryAbi` 16B 合并式换装：活跃快照整份拷贝 + 逐键改 band，既有键保 weight/EPP/placement、缺席键 band-only 插入，band=0 撤销覆盖；值域 0..=4）；op=7 / op=8 不吃 AI advisor 门（平台档位/设备情况面非 AI 策略注入，资格仍由 auth MANAGE 门把守）；op=9 消费面 = `class_of_task`（`Task.band_hint` 优先于 `intent_effective`——策略面意见高于 intent 派生），berry-sys `PolicyBandEntry` + `berry_policy_bind_band` 包装在册'
 stage = "v3"
 implemented = true  # v3 提前实现（六臂全挂派发；2026-11-17 系统审计 S1 随刀补标）
 enforced_since = 2026-11-11  # auth Process RIGHT_MANAGE 三门控（arch-r2 H1 补门，55e08b1e——EL0 裸调全拒）
 [[group.syscall]]
 num = 0x84
 name = "telemetry_open"
-desc = '打开遥测环（只读）。翻真首域（阶段五第 16 步）：op=0 klog 快照——telemetry_open(op, buf, len) 读内核日志字节环（per-CPU 双环 CPU 序拼接、环内旧→新、每环贡献最新 min(环内有效字节扣除 128B 热尾容错窗, 余量) 字节），返回实写字节数（0 = 两环皆空/读窗不稳的诚实空，常态 >0）；三拒面：op 域外 -ENOTSUP（op 域 add-only 三档在册：op=1 memstat 定长 40B 五域〔2026-11-19 遥测刀、bsh free 消费〕；op=2 双族环快照〔2026-11-19 环读口刀——32B 轻头+每环 24B 段描述符+变长载荷，SwitchRec/WakeRec CPU 序段序旧→新整条截尾、逐环一致跨环尽力一致、降级段 count=0 total 照出，berryctl trace 消费〕；op=3 WakeSrc 槽表纯镜像〔2026-11-19 槽表刀——40B 轻头+128×64B 定长十字段平镜像、行号即源值、Σ行wakes≥wake_acct_n 装配不变式、逐字段独立原子读非一致快照（单调族无撕裂）、trace_off 表照出，berryctl powertop 消费〕）、len 门按臂分述（op=0：len=0 或超 16KiB → -EINVAL；op=1/2/3：len<冻结下限 40/32/40 → -EINVAL、无上帽——变长填充返回值自证）、copy_out 失败 -EFAULT（已写段诚实保留）。零 handle 零权利位（系统级遥测读面——sched_util_snapshot 同族口径）'
+desc = '打开遥测环（只读）。翻真首域（阶段五第 16 步）：op=0 klog 快照——telemetry_open(op, buf, len) 读内核日志字节环（per-CPU 双环 CPU 序拼接、环内旧→新、每环贡献最新 min(环内有效字节扣除 128B 热尾容错窗, 余量) 字节），返回实写字节数（0 = 两环皆空/读窗不稳的诚实空，常态 >0）；三拒面：op 域外 -ENOTSUP（op 域 add-only 四档在册：op=1 memstat 定长 40B 五域〔2026-11-19 遥测刀、bsh free 消费〕；op=2 双族环快照〔2026-11-19 环读口刀——32B 轻头+每环 24B 段描述符+变长载荷，SwitchRec/WakeRec CPU 序段序旧→新整条截尾、逐环一致跨环尽力一致、降级段 count=0 total 照出，berryctl trace 消费〕；op=3 WakeSrc 槽表纯镜像〔2026-11-19 槽表刀——40B 轻头+128×64B 定长十字段平镜像、行号即源值、Σ行wakes≥wake_acct_n 装配不变式、逐字段独立原子读非一致快照（单调族无撕裂）、trace_off 表照出，berryctl powertop 消费〕；op=4 进程账快照〔2026-11-22 遥测进程账读口 op4 刀——40B 轻头 ProcStatHdrV1 七域（version、hdr_bytes、rec_size、rows、seen、cntfrq、now_vct）＋定宽 40B 行 ProcStatRecV1 九域（comm、name_id、state、kern、home_cpu、intent、cpu_ticks、switches、wakes）按行数变长、帽 128 行满载 5160B、per-TASK 行粒度、同窗一致快照（SQ、RQ0、RQ1、KL 四锁窗——0x84 族首例）、在跑段未结算为 cpu_ticks 诚实上界、计数器族常开 trace_off 同值、锁类 SQ_RQ_TABLE（原 TABLE）、bsh ps 与 berryctl ps --json 消费〕；op=5 klog 跟随读〔2026-11-30 开机双模式滚日志面——48B 头 KlogFollowHdr{cur0,cur1,pos0,pos1,gap,n0,n1,rsv}（契约文本写 40B、字段表之和 48B，按字段表落——单源 berry-telface KLOG_FOLLOW_HDR），调用方填 cur*（首次 0 = 从环尾最新处开始），内核逐 CPU Acquire 读 pos 快照、cur 落后超过环长置 gap 从最旧起、否则拷 [cur,pos) 增量到头后按 CPU 序，不丢 128B 热尾，回填 pos/n/gap，返回实写总字节（含头），guifbd bootlog 面消费〕；op=6 开机事件环读〔2026-11-30 开机双模式——16B 头{cursor u64,保留零}+BootRec{id u32,arg u32,t_ns u64}16B/条，返回自 cursor 起新记录条数并回填新 cursor，游标落后超过环长（256）从最老一条起给，所有进程可读，guifbd 开机面消费〕；op=7 双族环快照 V2〔2026-12-08 Wave 2BP——布局与 op=2 同形、头 `version=2/ring_cpus=16`、段数 32（2 族 × 16 CPU），内核内部 `NCPUS=16` 全槽写；V1 op=2 ABI 冻结仍只导前 2 环，全域读口走本 op；`berry_telemetry_rings_snapshot_v2` 封装在册；berryctl trace 默认走本 op，`--v1` 钉旧面，内核不识时自动回退 V1〕；op=8 klog 跟随读 V2〔2026-12-08 Wave 2BR——16 核全域；328B 头 KlogFollowHdrV2{cur[16],pos[16],gap,n[16],rsv}，字段语义与 op=5 同构、数组 16 槽；内核逐 CPU Acquire 读 pos 快照、cur 落后超过环长置 gap 从最旧起、否则拷 [cur,pos) 增量到头后按 CPU0..15 序，不丢 128B 热尾，回填 pos/n/gap，返回实写总字节（含头）；V1 op=5 ABI 冻结仍只导前 2 环，全域读口走本 op；`berry_telemetry_klog_follow_v2` 封装在册；guifbd bootlog 文字面默认走本 op〕）、len 门按臂分述（op=0：len=0 或超 16KiB → -EINVAL；op=1/2/3/4：len<冻结下限 40/32/40/40 → -EINVAL、无上帽——变长填充返回值自证；op=5：len<48 → -EINVAL；op=6：len<16 → -EINVAL；op=7：len<32 → -EINVAL、无上帽——变长填充返回值自证；op=8：len<328 → -EINVAL、无上帽——变长填充返回值自证）、copy_out 失败 -EFAULT（已写段诚实保留）。零 handle 零权利位（系统级遥测读面——sched_util_snapshot 同族口径）'
 stage = "v3"
 implemented = true
 
@@ -791,7 +829,14 @@ name = "berry_attest"
 desc = '远程证明预留位（SEC-01 件 11，底料 research/sec-notes/SEC-3）：本地取度量摘要 / quote——EAT/CBOR token 形态、PSA initial_attest 同思路；v1 在册未实现恒 -ENOTSUP（与未知号同形——ABI §8.0 永不 panic 执法）'
 stage = "v1"
 implemented = false
-note = 'SEC-01 §4.5 件 11（2026-10）：号位按在册模式冻结预留（度量链零实现——底料 SEC-3；防 ABI 冻结后再挤号）；ktest B 段「在册未实现真号」-ENOTSUP 样本挂 kernel 解冻（ktest.rs 兄弟 WIP 冻结中；沿用既有纪律勿拿未知号 0x99 冒充——二者 -ENOTSUP 成因不同）。'
+note = 'SEC-01 §4.5 件 11（2026-10）：号位按在册模式冻结预留（度量链零实现——底料 SEC-3；防 ABI 冻结后再挤号）；ktest B 段「在册未实现真号」-ENOTSUP 样本已立（2026-11-24，K3 桩改口同批落 kernel/src/ktest.rs test_syscall B 段；沿用既有纪律勿拿未知号 0x99 冒充——二者 -ENOTSUP 成因不同）。'
+[[group.syscall]]
+num = 0x89
+name = "cprng_draw"
+desc = '从内核密码学级 ChaCha20 CSPRNG 抽取随机字节：`cprng_draw(buf, len)`，单次上限 4096 字节（`len > 4096` 返 `-EINVAL`，`len == 0` 幂等返 0）。熵源融合 bootloader 交接种子、ARMv8.5 `RNDR`（如有）与高精度 `CNTVCT_EL0` 抖动，自带 Fast-Key-Erasure 前向安全擦除。零 handle 零权利位。'
+stage = "v1"
+implemented = true
+note = 'Wave 0 W0-8c add-only 加号（2026-12-06）：替换用户态 `berry-libc::getrandom` 的 `CNTVCT` 播种 `xorshift64*` 弱伪随机面。'
 
 [[group]]
 title = "**信号**（POSIX 兼容——libc 协同式投递，A7-4）"
@@ -811,39 +856,46 @@ stage = "v1"
 implemented = true
 note = 'A7-4 段② 翻真（2026-10-31，与 0x86 同刀）：swap(0) 语义取走当前进程 pending 集；出参写失败不消费（先写后清）。投递中新到位置回内核 pending（下轮 take）——竞态免设计。'
 
+[[group]]
 title = "**生态兼容（受限态原语）**"
 [[group.syscall]]
 num = 0x4A
 name = "restricted_enter"
 desc = '进入受限态（EL0 SAN 域——AArch64 PSTATE.PAN/x86-64 SMAP 硬件栅栏）；flags=0 预留'
 stage = "v2"
+implemented = false
 note = 'G2 刀 7：linux_runner 守护进程用——受限态下 guest 进程不可直接访问宿主 EL1 映射'
 [[group.syscall]]
 num = 0x4B
 name = "restricted_kick"
 desc = '将目标任务踢出受限态（紧急逃生/调试面）——target Handle + reason u32'
 stage = "v2"
+implemented = false
 note = 'G2 刀 7：与 0x4A 成对——kick 后任务回普通 EL0 域'
 
 
+[[group]]
 title = "**Hypervisor（MicroVM 基础设施）**"
 [[group.syscall]]
 num = 0x77
 name = "guest_create"
 desc = '创建 guest 物理地址空间（PAS）——入口=IPA 基址+大小；返回 guest Handle'
 stage = "v2"
-note = 'G2 刀 10：EL2 Stage-2 页表域（AArch64 VTTBR_EL0）；QEMU TCG 无 EL2 时 -ENOSYS'
+implemented = false
+note = 'G2 刀 10：EL2 Stage-2 页表域（AArch64 VTTBR_EL0）；v2 在册未实现——内核桩恒返 -ENOTSUP（与未知号同形；QEMU TCG 无 EL2），真机 EL2 面归后续刀'
 [[group.syscall]]
 num = 0x78
 name = "vcpu_create"
 desc = '创建 vCPU——绑定 guest Handle；返回 vcpu Handle（含 EL2 上下文槽）'
 stage = "v2"
+implemented = false
 note = 'G2 刀 10：vCPU=物理 CPU 线程的虚拟化实例（VTTBR/VCPU regs/SCTRL）'
 [[group.syscall]]
 num = 0x79
 name = "vcpu_run"
 desc = '运行 vCPU 直到事件（HLT/异常/IO）——返回 exit_reason；非阻塞式'
 stage = "v2"
+implemented = false
 note = 'G2 刀 10：主循环=ERET 到 guest→trap 回 EL2→读 ESR_EL2 分派'
 
 [[group]]

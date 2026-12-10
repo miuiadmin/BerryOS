@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["user/berry-em"]
+exclude = ["user/berry-em", "user/berry-clfface"]
 members = [
     "arch/aarch64",
     "bandface",
@@ -48,6 +48,11 @@ members = [
     "aokface",
     "asidface",
     "wsrcface",
+    "reapface",
+    "progface",
+    "peltface",
+    "soc/qcom-sdm660",
+    "tierface",
 ]
 resolver = "2"
 [workspace.package]

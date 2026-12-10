@@ -1,0 +1,170 @@
+# tools/boards/qcom-sdm660-r11s.toml —— OPPO R11s（高通骁龙 660）真机参考板级描述符
+#
+# 契约来源：
+#   - .agents/plans/bsp/design.md §2（schema = 1，未知键硬拒）
+#   - docs/BSP与板级平台契约标准-v1.0.md（§2 引导与内存、§3 厂商桥与 EL1 降级、§6 Stage 0-5）
+#   - docs/能力分级与弹性伸缩架构规范-v1.0.md §8.1 & §9.1（[hardware_caps] 对接 berry-tierface）
+#
+# 诚实状态声明：
+#   - 当前 support_level = "L1_ASSEMBLABLE"：仅表示完成板级契约建模与可装配声明，
+#     尚未在 OPPO R11s 实机完成刷机、冷启动或任何 Stage 0-5 真机验证；
+#   - 本机出厂由高通 QHEE / Hyp 独占 EL2，ABL 仅以 EL1 交接内核（entry_el = "el1"），
+#     官方仅支持原生 BerryOS（T1）与 T2 Linux CLI 兼容层，明确不承诺 T3 microVM（S4）；
+#   - 具体物理基址、DRAM 多段表与 /reserved-memory no-map 坐标一律以实机 Stage 1 采集的
+#     ABL 运行时 DTB 为唯一事实源，仓内库存 .dts 与本文件数值均不作运行时交接证据。
+#
+# Stage 0-5 Bring-up 前置说明（严禁跳级宣告，详见 docs/BSP与板级平台契约标准-v1.0.md §6）：
+#   - Stage 0（先救砖后刷机）：须先记录主板修订号与原厂基线固件版本，备份 boot/recovery/
+#     dtbo/modem/persist/efs1/efs2 分区并完成至少一次 fastboot/EDL 9008 原厂回滚演练，
+#     未过演练严禁向真机刷写自定义内核；
+#   - Stage 1（早期可观测与运行时内存图）：先过 QEMU -machine virt,gic-version=3 前置回归
+#     及 i-cache/非一致性 DMA 缓存维护与 no-map 挖空夹具验证，再经 android-aboot-img 入口
+#     以 qcom-uartdm（或 ramoops 黑匣子）采集真机 EL1、运行时 FDT 地址、多段 DRAM 与 no-map 扣减；
+#   - Stage 2（单核 GICv3/定时器与无头 Shell）：初始化 SDM660 GICv3 与 19.2 MHz 通用定时器 IRQ，
+#     内核铸造只读运行时 DTB VMO 交付 devmgr 枚举，完成无头 Shell 串口交互；
+#   - Stage 3（SMP / 存储 / USB / 网络）：经 PSCI smc 拉起 8 核并过 SGI 往返验证，打通 eMMC/UFS
+#     持久读写重启校验与 USB DWC3 网络闭环；
+#   - Stage 4（显示与触控）：点亮 MDSS/MIPI-DSI 面板，打通真实触控中断与熄屏停帧；
+#   - Stage 5（受限厂商 HAL 桥逐项立项）：Adreno 512 GPU、Audio、Camera、Modem、Sensor Hub 与
+#     PIL 固件须按硬件槽位逐项独立验收，严格落实 EL0 Bridge Cage、SMMU（或 ADR-82-D7 显式披露）、
+#     [blob] 五字段披露与缺席/崩溃独立降级，绝不成为基础启动条件。
+
+schema = 1
+
+[board]
+id = "qcom-sdm660-r11s"
+name = "OPPO R11s (Qualcomm SDM660)"
+board_rev = "r11s-pvt"
+arch = "aarch64"
+soc = "qcom-sdm660"
+entry_el = "el1"
+smmu_enforced = false
+smmu_disclosure = "ADR-82-D7: Stage 0-3 bringup without SMMU domain enforcement; Stage 5 bridge requires SMMU or explicit D7 gate"
+tier = "bringup"
+support_level = "L1_ASSEMBLABLE"
+platform_level_req = ">=1, <2"
+
+[soc]
+family = "qcom-sdm660"
+gic_version = "v3"
+psci_conduit = "smc"
+dma_coherent = false
+cache_line_bytes = 64
+timer_freq_fallback_hz = 19200000
+
+[boot_protocol]
+kind = "android-aboot-img"
+entry_abi = "linux-arm64-image-fdt"
+dtb_source = "x0"
+acpi_allowed = false
+image_format = "android-bootimg-v0"
+
+[boot_protocol.early_console]
+kind = "qcom-uartdm"
+base_source = "dt-stdout-path"
+fallback_base = 0
+baud = 115200
+irq_intid = 0
+
+[dram_policy]
+mode = "dynamic-fdt"
+min_ram_mib = 4096
+max_window_mib = 6144
+ramoops_mode = "dt-reserved-node"
+reserved_source = "fdt-memreserve-and-reserved-memory"
+no_map_strict = true
+
+[[dram_policy.expected_reserved_roles]]
+name = "tz-qhee-hyp"
+policy = "no-map"
+source = "runtime-fdt"
+
+[[dram_policy.expected_reserved_roles]]
+name = "mpss-adsp-cdsp-venus-pil"
+policy = "no-map"
+source = "runtime-fdt"
+
+[hardware_caps]
+# 对接 berry-tierface::HardwareCaps 六维能力分级静态基线（对齐规范 §9.1 骁龙 660 画像）：
+#   8 核 big.LITTLE（4+4）、4 GiB RAM、Adreno 512（Stage 5 驱动侧桥）、12 Wh 电池、360vp 60 Hz 屏。
+# 诚实运行期收敛：在 Stage 0-4 尚未接入 Stage 5 Adreno 兼容桥或无头启动阶段，
+# 运行时探测须保守降级为 G1_SW_RASTER（无屏态为 G0_NONE / S0_HEADLESS），严禁凭静态表虚报档位。
+nr_cpus = 8
+max_cpu_capacity = 1024
+is_symmetric_domains = false
+gpu_kind = "G3_MID_GPU"
+power_kind = "P2_MOBILE_BATTERY"
+has_display = true
+shell_kind = "phone"
+ram_mib = 4096
+primary_width_vp = 360
+battery_energy_mwh = 12000
+panel_max_hz = 60
+panel_free_range = false
+
+[[peripherals]]
+id = "early-uart"
+class = "serial"
+bus = "mmio"
+match = ["dt:qcom,msm-uartdm-v1.4"]
+required = false
+absent_policy = "disable-feature"
+
+[[peripherals]]
+id = "storage-emmc-ufs"
+class = "storage"
+bus = "mmio"
+match = ["dt:qcom,sdhci-msm-v4", "dt:qcom,ufshc"]
+required = true
+absent_policy = "fail-not-ready"
+
+[[peripherals]]
+id = "usb-dwc3"
+class = "usb"
+bus = "mmio"
+match = ["dt:qcom,dwc3"]
+required = false
+absent_policy = "disable-feature"
+
+[[peripherals]]
+id = "display-mdss-dsi"
+class = "display"
+bus = "mmio"
+match = ["dt:qcom,mdss-mdp"]
+slot = "drv-display-backend"
+required = false
+absent_policy = "disable-feature"
+
+[[peripherals]]
+id = "gpu-adreno-512"
+class = "gpu"
+bus = "mmio"
+match = ["dt:qcom,adreno-512.0"]
+slot = "drv-gpu-adreno"
+vendor_bridge = true
+required = false
+absent_policy = "disable-feature"
+
+[[firmware_refs]]
+# 占位元数据（Stage 0 提取原厂分区固件后须填实测 sha256 与 size 方可通过发布门禁）；
+# 闭源固件严禁入核心源码仓，须经外部固件源或本地原厂提取脚本提供并随 release.lock.toml 锁定。
+subsystem = "adsp"
+name = "sdm660-adsp-fw"
+role = "pil-firmware"
+version = "stock-r11s-baseline"
+path = "fw/qcom/sdm660/adsp.mdt"
+license = "Proprietary-Qualcomm"
+origin = "stock-r11s-firmware-partition"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+size = 0
+usage = "sdm660-adsp-pil-firmware"
+redistributable = false
+required = false
+
+[recovery]
+method = "fastboot"
+fallback_method = "edl-9008"
+stock_backup_partitions = ["boot", "recovery", "dtbo", "modem", "persist", "efs1", "efs2"]
+restore_runbook = "boards/qcom-sdm660-r11s/RECOVERY.md"
+serial_access = "uart-testpad-or-ramoops"
+brick_risk = "high"

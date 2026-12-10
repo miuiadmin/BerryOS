@@ -40,3 +40,6 @@ berry-partition = { path = "../../../user/berry-partition" }
 # 第二个真消费者）：MMIO volatile 读写与窗界检收敛在 HAL 实现内部，本 bin
 # 零 MMIO unsafe；寄存器偏移仍引 berry-virtio mmio 单源常量。
 berry-hal = { path = "../../../user/berry-hal" }
+# 开机双模式（契约 §6.1/§6.2）：就绪点投 SYS_VBLK 的阶段号常量（号镜像零依赖，
+# 已在 drivers 锁文件里经 berry-sys 传递在席；与 berry-bootprogress::stage 同值互钉）。
+berry-telface = { path = "../../../telface", version = "0.2.0" }

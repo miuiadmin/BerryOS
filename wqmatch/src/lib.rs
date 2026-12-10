@@ -35,6 +35,14 @@ extern crate alloc;
 #[cfg(not(test))]
 use alloc::vec::Vec;
 
+// Lock Model #62 Wave 2B：每对象条带等待桶锁与多对象原子认领唤醒协议（消全局 WAIT_ANY 哨兵）。
+pub mod multiwait;
+pub use multiwait::{
+    lock_bucket_set, wait_bucket_of, BucketSetGuard, CanonicalBuckets, ClaimedWake, MultiWaitPlan,
+    WaitBucketLock, WaitClaim, WaitEntry, CLAIM_REASON_KILLED, CLAIM_REASON_SIGNAL,
+    CLAIM_REASON_TIMEOUT, MULTI_WAIT_MAX,
+};
+
 pub const WAIT_ANY: usize = usize::MAX;
 
 /// 等待键三形（值域钉板：Task.wait_obj 的合法域 + 各形语义）。
@@ -451,5 +459,20 @@ mod tests {
                 }
             }
         }
+    }
+    // 零键唤醒恒不走 fastpath——哪怕等待者带着 Obj(0) 这种不合法的键形（`WaitKey` 的字段是
+    // pub，值域合同靠判据兜底）：`single_waiter` 自带零键防线，与 sched 侧
+    // `wake_matching` 入口的零键拒是两道独立防线。
+    #[test]
+    fn t_single_waiter_zero_key_is_refused_even_for_malformed_keys() {
+        let malformed = WaiterDesc { key: WaitKey::Obj(0), wait_signals: u64::MAX };
+        assert_eq!(single_waiter(&[malformed], 0, u64::MAX), None);
+        assert_eq!(single_waiter(&[malformed, malformed], 0, 1), None);
+        // 零置位集同样恒拒
+        assert_eq!(single_waiter(&[malformed], 0x1000, 0), None);
+        assert_eq!(single_waiter(&[WaiterDesc { key: WaitKey::Obj(0x1000), wait_signals: 1 }], 0x1000, 0), None);
+        // 对照：不合法键形对非零键不匹配；合法键形照常走 fastpath
+        assert_eq!(single_waiter(&[malformed], 0x1000, u64::MAX), None);
+        assert_eq!(single_waiter(&[WaiterDesc { key: WaitKey::Obj(0x1000), wait_signals: 1 }], 0x1000, 1), Some(0));
     }
 }

@@ -5,6 +5,9 @@
 //! console/stdin（`io.rs` 现路径一字不动——R6）；fd≥3 = fs-backed。
 //! C-2 刀 2：+ `statfs`（卷级真值——OP_STATFS RPC 应答整形进 libc statfs
 //! 布局，df/du 面；无路径参，v1 单 FAT 卷）。
+//! 2026-11-29 分页刀：`opendir` 逐页取齐**整个目录**落堆（此前一页 200
+//! 字节、第 18 项之后看不见），dirent 的 `d_type` 按 READDIR 页内的类型
+//! 给 `DT_DIR` / `DT_REG`——bsh ls、tab 补全、find、uu ls/du 一并受益。
 //!
 //! 两裁决（随五刀拆解单批准）：
 //! 1. **fd 表 = 客户端游标**：read→`GET(path,off)`、write→`PUT(path,off)`
@@ -25,9 +28,8 @@
 //!
 //! ## v1 诚实缺口（文档化，v2 再议；与刀 1 crate 头注同源）
 //!
-//! - 无 `.`/`..` 归一化；写打开一律截断语义（close 时 TRUNC(游标)，无
-//!   O_APPEND/不截断打开）；lseek 越 `FILE_SIZE_MAX` 拒 EINVAL（协议 off
-//!   域帽）；dirent `d_type = DT_UNKNOWN`（READDIR blob 只有名）。
+//! - 写打开一律截断语义（close 时 TRUNC(游标)，无 O_APPEND/不截断打开）；
+//!   lseek 越 `FILE_SIZE_MAX` 拒 EINVAL（协议 off 域帽）。
 //! - O_CREAT 的存在性/父目录错误**推迟到 close-commit** 才暴露（open 先
 //!   行成功）——创建延后是裁决 2 的代价，POSIX 语义（open 时报 ENOENT）
 //!   随 v2。
@@ -41,7 +43,7 @@ use core::ptr;
 
 use berry_fsclient::{
     commit, dirent_next, get_chunk, put_chunk, resolve_path, render_cwd, seek_offset, st_mode_of,
-    readdir as rpc_readdir, stat as rpc_stat, statfs as rpc_statfs, mkdir as rpc_mkdir,
+    readdir_each as rpc_readdir_each, stat as rpc_stat, statfs as rpc_statfs, mkdir as rpc_mkdir,
     unlink as rpc_unlink, FdEntry, FdTable, CHUNK, NAME_MAX, PATH_DEPTH_MAX, PATH_MAX, RPC_BUF,
     SEEK_END, TYPE_DIR, FsErr,
 };
@@ -63,8 +65,19 @@ pub const O_NONBLOCK: c_int = 0o4000;
 /// `*at` 族的「相对 cwd」哨兵（std 的调用面恒传它）。
 pub const AT_FDCWD: c_int = -100;
 
-/// dirent d_type（v1 恒未知——需要类型走 STAT）。
+/// dirent d_type：未知。自 2026-11-29 分页刀起 READDIR 页内每名带类型，
+/// 本 libc 的 readdir 不再产这个值（留作常量面——musl 值域）。
 pub const DT_UNKNOWN: u8 = 0;
+/// dirent d_type：目录（musl / Linux 通用值）。
+pub const DT_DIR: u8 = 4;
+/// dirent d_type：普通文件（musl / Linux 通用值）。
+pub const DT_REG: u8 = 8;
+
+/// opendir 的目录 blob 帽（子名 NUL 连接的字节数）：构造上界之内留大
+/// 余量——FAT 目录 ≤ 16 簇 × 64 项、8.3 显示名 ≤ 12 字节（约 13.3 KiB），
+/// RAM 目录 ≤ 26 项。到帽即停止续页，只交帽内已取到的项（v1 几何下到
+/// 不了；堆的硬顶另有 malloc 失败面）。
+pub const DIR_BLOB_MAX: usize = 16 * 1024;
 
 // —— 静态态（单线程：static mut 直写，lib.rs ABI 口径）——
 
@@ -106,6 +119,8 @@ pub(crate) fn errno_of(e: FsErr) -> c_int {
         FsErr::Bad => crate::EINVAL,
         FsErr::Exists => crate::EEXIST,
         FsErr::NotEmpty => crate::ENOTEMPTY,
+        FsErr::Busy => crate::EAGAIN, // 写事务到帽也没轮到（资源暂时不可用）
+        FsErr::Conflict => crate::ESTALE, // 续写撞车：手里这份文件状态已过期（别人重写过）
         FsErr::Rpc => crate::EIO,
     }
 }
@@ -270,15 +285,89 @@ pub struct Dirent {
 }
 
 /// `DIR`（shim 私有形状——FILE 同款先例：全部消费者都经本 crate 的
-/// opendir/readdir/closedir，不与真 musl 互操作）。opendir 一次 READDIR
-/// 拉全目录 blob（bsh ls 同形——服务端无游标面）。
+/// opendir/readdir/closedir，不与真 musl 互操作）。opendir 把整个目录逐页
+/// 取齐（READDIR 分页）落堆：子名 blob（NUL 连接，每名后跟一个 NUL）与
+/// 类型字节数组（每名一字节，同序）；readdir 顺着 blob 逐名出 dirent。
 #[repr(C)]
 pub struct DIR {
-    blob: [u8; RPC_BUF],
-    len: usize,
+    /// 子名 blob（堆；空目录时不分配）与其已用长 / 容量（字节数）。
+    names: *mut u8,
+    names_len: usize,
+    names_cap: usize,
+    /// 类型字节数组（堆；下标 = 名序）与其已用长（= 名数）/ 容量。
+    ty: *mut u8,
+    ty_len: usize,
+    ty_cap: usize,
+    /// blob 内的读游标（d_off 面）。
     pos: usize,
     ent: Dirent,
+    /// 已出名数（d_ino 自 1 起编——出第 n 名时它是 n；兼作类型数组下标 n−1）。
     ino: u64,
+}
+
+/// DIR 的子名 blob 切片（空目录时缓冲未分配 → 空切片）。切片的生命周期
+/// 不挂在 `DIR` 的借用上——blob 缓冲 opendir 之后只读，到 closedir 才释放
+/// （readdir 一边读 blob 一边推 DIR 的游标，两者不冲突）。
+///
+/// # Safety
+/// `d` 须指向有效的 DIR，且调用方保证用切片期间它的 blob 缓冲不被释放
+/// 或改动（opendir 返回之后、closedir 之前恒成立）。
+unsafe fn dir_names<'a>(d: *const DIR) -> &'a [u8] {
+    let d = &*d;
+    if d.names.is_null() || d.names_len == 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(d.names, d.names_len)
+    }
+}
+
+/// DIR 备足容量：blob 还要写 `need_names` 字节、类型数组还要写 `need_ty`
+/// 字节；不够就翻倍续 realloc（起点各取 [`RPC_BUF`] 与其半）。失败返回
+/// false，原缓冲不动。单线程根基——无并发面。
+///
+/// # Safety
+/// `d` 须是调用方独占的 DIR，两块缓冲为 null 或本函数族所分配。
+unsafe fn dir_reserve(d: &mut DIR, need_names: usize, need_ty: usize) -> bool {
+    if d.names_cap - d.names_len < need_names {
+        let want = (d.names_len + need_names).max(d.names_cap * 2).max(RPC_BUF);
+        // SAFETY: names 为 null（realloc 即 malloc）或早先 malloc/realloc 所得。
+        let p = crate::alloc::realloc(d.names as *mut c_void, want) as *mut u8;
+        if p.is_null() {
+            return false;
+        }
+        d.names = p;
+        d.names_cap = want;
+    }
+    if d.ty_cap - d.ty_len < need_ty {
+        let want = (d.ty_len + need_ty).max(d.ty_cap * 2).max(RPC_BUF / 2);
+        // SAFETY: ty 为 null（realloc 即 malloc）或早先 malloc/realloc 所得。
+        let p = crate::alloc::realloc(d.ty as *mut c_void, want) as *mut u8;
+        if p.is_null() {
+            return false;
+        }
+        d.ty = p;
+        d.ty_cap = want;
+    }
+    true
+}
+
+/// DIR 的两块堆缓冲释放并归零（closedir / opendir 失败面）。
+///
+/// # Safety
+/// `d` 须是调用方独占的 DIR，缓冲为 null 或本函数族所分配。
+unsafe fn dir_release(d: &mut DIR) {
+    if !d.names.is_null() {
+        crate::alloc::free(d.names as *mut c_void);
+    }
+    if !d.ty.is_null() {
+        crate::alloc::free(d.ty as *mut c_void);
+    }
+    d.names = ptr::null_mut();
+    d.ty = ptr::null_mut();
+    d.names_len = 0;
+    d.names_cap = 0;
+    d.ty_len = 0;
+    d.ty_cap = 0;
 }
 
 /// stat 的 st_dev 定值：v1 单 FAT 卷主设备号——"FAT" ASCII（0x464154）非零
@@ -759,25 +848,53 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut DIR {
             crate::set_errno(crate::ENOMEM);
             return ptr::null_mut();
         }
-        // blob 兼 RPC 缓冲：readdir 应答数据前移到 [0..n] 恰是存区。
-        let n = match rpc_readdir(crate::io::fs_h(), &wire[..len], &mut (*p).blob) {
-            Ok(n) => n,
-            Err(e) => {
-                // 语义分类：Noent→ENOENT；Bad（目标是文件）→ENOTDIR；
-                // NoFs→ENOENT（降级零漂移）。
-                let errno = match e {
-                    FsErr::Bad => crate::ENOTDIR,
-                    other => errno_of(other),
-                };
-                crate::alloc::free(p as *mut c_void);
-                crate::set_errno(errno);
-                return ptr::null_mut();
+        // SAFETY: p 刚 malloc 得到，本次 opendir 独占；缓冲位先归零（失败面
+        // 统一经 dir_release 收口）。
+        let d = &mut *p;
+        d.names = ptr::null_mut();
+        d.ty = ptr::null_mut();
+        d.names_len = 0;
+        d.names_cap = 0;
+        d.ty_len = 0;
+        d.ty_cap = 0;
+        // 逐页取齐整个目录：每项 = 名 + NUL 追进 blob、类型字节追进类型数组。
+        // 到 blob 帽即停（不再续页）；堆不够记 oom 后停——两者都让 opendir
+        // 整体失败或按帽截断，见下。
+        let mut oom = false;
+        let r = rpc_readdir_each(crate::io::fs_h(), &wire[..len], |name, ty| {
+            if d.names_len + name.len() + 1 > DIR_BLOB_MAX {
+                return false;
             }
-        };
-        (*p).len = n;
-        (*p).pos = 0;
-        (*p).ino = 0;
-        (*p).ent = Dirent {
+            // SAFETY: d 独占；缓冲位已归零或本函数族所分配。
+            if !dir_reserve(d, name.len() + 1, 1) {
+                oom = true;
+                return false;
+            }
+            // SAFETY: 容量刚备足（names 余量 ≥ 名长 + 1、ty 余量 ≥ 1）。
+            ptr::copy_nonoverlapping(name.as_ptr(), d.names.add(d.names_len), name.len());
+            *d.names.add(d.names_len + name.len()) = 0;
+            *d.ty.add(d.ty_len) = ty;
+            d.names_len += name.len() + 1;
+            d.ty_len += 1;
+            true
+        });
+        if r.is_err() || oom {
+            // SAFETY: d 独占，缓冲位已归零或 opendir 内所分配。
+            dir_release(d);
+            crate::alloc::free(p as *mut c_void);
+            // 语义分类：Noent→ENOENT；Bad（目标是文件）→ENOTDIR；
+            // NoFs→ENOENT（降级零漂移）；堆不够→ENOMEM。
+            let errno = match r {
+                Err(FsErr::Bad) => crate::ENOTDIR,
+                Err(other) => errno_of(other),
+                Ok(()) => crate::ENOMEM,
+            };
+            crate::set_errno(errno);
+            return ptr::null_mut();
+        }
+        d.pos = 0;
+        d.ino = 0;
+        d.ent = Dirent {
             d_ino: 0,
             d_off: 0,
             d_reclen: 0,
@@ -794,17 +911,22 @@ pub unsafe extern "C" fn readdir(d: *mut DIR) -> *mut Dirent {
         if d.is_null() {
             return ptr::null_mut();
         }
+        // SAFETY: d 非空（上判）、opendir 交出的有效 DIR；blob 在 closedir 前只读。
+        let names = dir_names(d);
         let d = &mut *d;
-        match dirent_next(&d.blob[..d.len], &mut d.pos) {
+        match dirent_next(names, &mut d.pos) {
             None => ptr::null_mut(), // 目录尾（无 errno 语义）
             Some(name) => {
+                // 类型数组与 blob 的名一一对应（opendir 逐项同写）——下标 = 已出名数。
+                // SAFETY: 有名可出 ⇒ ty 已分配且 ty_len > d.ino。
+                let ty = *d.ty.add(d.ino as usize);
                 d.ino += 1;
                 let nl = core::cmp::min(name.len(), 255);
                 d.ent.d_ino = d.ino;
                 d.ent.d_off = d.pos as i64;
                 // 本项实长（尾按 8 对齐——musl getdents 惯例同形）。
                 d.ent.d_reclen = ((19 + nl + 1 + 7) & !7) as u16;
-                d.ent.d_type = DT_UNKNOWN;
+                d.ent.d_type = if ty == TYPE_DIR { DT_DIR } else { DT_REG };
                 d.ent.d_name = [0; 256];
                 d.ent.d_name[..nl].copy_from_slice(&name[..nl]);
                 &mut d.ent
@@ -819,11 +941,16 @@ pub unsafe extern "C" fn closedir(d: *mut DIR) -> c_int {
         crate::set_errno(crate::EBADF);
         return -1;
     }
+    // SAFETY: d 非空、调用方独占（DIR 由 opendir 交出、closedir 只许一次）；
+    // 缓冲位为 null 或 opendir 内所分配。
+    unsafe {
+        dir_release(&mut *d);
+    }
     crate::alloc::free(d as *mut c_void);
     0
 }
 
-/// opendir 不占 fd（目录 blob 一次拉全）——诚实 EBADF 面。
+/// opendir 不占 fd（目录内容 opendir 时取齐在堆里，不经 fd）——诚实 EBADF 面。
 #[no_mangle]
 pub unsafe extern "C" fn dirfd(_d: *mut DIR) -> c_int {
     crate::set_errno(crate::EBADF);

@@ -185,6 +185,30 @@ impl FontSize {
         GlyphCell { w: self.cell_w(), h: self.cell_h() }
     }
 
+    /// 矢量字体在这个字号档下每 em 的像素数（26.6 定点）。按点阵的大写高对齐：
+    /// 8×16 点阵的大写占第 3 到 12 行、高 10 像素，思源黑体的大写高是 0.733 em，
+    /// 14 像素的 em 得到同样的大写高；两个放大档按倍数走，HD 档沿用它的生成
+    /// 字号 34 像素。
+    pub const fn em26(self) -> i32 {
+        match self {
+            FontSize::S8x16 => 14 * 64,
+            FontSize::S16x32 => 28 * 64,
+            FontSize::S24x48 => 42 * 64,
+            FontSize::S32x48 => 34 * 64,
+        }
+    }
+
+    /// 矢量字体的基线离行框顶的像素数——与点阵的基线行同位（8×16 点阵的
+    /// 大写底在第 12 行，HD 档数字的底在第 37 行）。
+    pub const fn baseline_px(self) -> i32 {
+        match self {
+            FontSize::S8x16 => 13,
+            FontSize::S16x32 => 26,
+            FontSize::S24x48 => 39,
+            FontSize::S32x48 => 38,
+        }
+    }
+
     /// 档位对应静态图集。
     pub fn atlas(self) -> &'static dyn GlyphAtlas {
         match self {

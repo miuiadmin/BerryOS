@@ -1,0 +1,250 @@
+//! 受控文件存储门面（基于 `berry-fsclient` 单源 RPC）。
+//!
+//! 消除应用代码对 `fs_h()`、POSIX `open/read/write` 循环或裸 `fsproto` 帧的直接依赖。
+//! 所有读取均带 `max_bytes` 上限防内存炸弹；写入经 `put_chunk + commit` 原子收口。
+
+pub use berry_fsclient::FsErr;
+
+/// 存储错误（向应用层提供可编程消费的语义枚举）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageErr {
+    /// 未授予 `fs` 能力（`fs_h() == 0`）。
+    NotGranted,
+    /// 路径不存在。
+    NotFound,
+    /// 文件体积超过安全上限。
+    TooLarge,
+    /// 参数或路径非法。
+    InvalidPath,
+    /// 写入冲突或通道异常。
+    Io(FsErr),
+}
+
+impl From<FsErr> for StorageErr {
+    fn from(e: FsErr) -> Self {
+        match e {
+            FsErr::NoFs => StorageErr::NotGranted,
+            FsErr::Noent => StorageErr::NotFound,
+            FsErr::Bad => StorageErr::InvalidPath,
+            other => StorageErr::Io(other),
+        }
+    }
+}
+
+/// 抽象块读写传输（宿主单测可注入内存模拟，目标端直连 `berry-fsclient`）。
+pub trait FsTransport {
+    fn read_chunk(&self, path: &[u8], off: u32, buf: &mut [u8; berry_fsclient::RPC_BUF]) -> Result<(usize, bool), FsErr>;
+    fn write_all_chunks(&self, path: &[u8], data: &[u8]) -> Result<(), FsErr>;
+    fn exists(&self, path: &[u8]) -> Result<bool, FsErr>;
+}
+
+/// 校验沙箱相对路径（拒 `..`、`.`、前导 `/`、双斜杠 `//`、内嵌 NUL 与越界 `DATA/` 逃逸）。
+pub fn validate_sandbox_path(path: &[u8]) -> Result<(), StorageErr> {
+    let trimmed = path.strip_suffix(&[0]).unwrap_or(path);
+    if trimmed.is_empty() || trimmed.contains(&0) || trimmed.starts_with(b"/") {
+        return Err(StorageErr::InvalidPath);
+    }
+    let mut first = true;
+    for seg in trimmed.split(|&b| b == b'/') {
+        if seg.is_empty() || seg == b"." || seg == b".." {
+            return Err(StorageErr::InvalidPath);
+        }
+        if first && seg.eq_ignore_ascii_case(b"DATA") {
+            return Err(StorageErr::InvalidPath);
+        }
+        first = false;
+    }
+    Ok(())
+}
+
+/// 使用抽象传输分片读全文件（带 `max_bytes` 上限）。
+pub fn read_all_with<T: FsTransport>(
+    tr: &T,
+    path: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, StorageErr> {
+    validate_sandbox_path(path)?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; berry_fsclient::RPC_BUF];
+    let mut off = 0u32;
+    loop {
+        match tr.read_chunk(path, off, &mut buf) {
+            Ok((n, more)) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    return Err(StorageErr::TooLarge);
+                }
+                out.extend_from_slice(&buf[..n]);
+                if !more || n == 0 {
+                    break;
+                }
+                off = off.checked_add(n as u32).ok_or(StorageErr::TooLarge)?;
+            }
+            Err(FsErr::Noent) if !out.is_empty() => break,
+            Err(e) => return Err(StorageErr::from(e)),
+        }
+    }
+    Ok(out)
+}
+
+/// 使用抽象传输写文件并提交长度。
+pub fn write_all_with<T: FsTransport>(
+    tr: &T,
+    path: &[u8],
+    data: &[u8],
+) -> Result<(), StorageErr> {
+    validate_sandbox_path(path)?;
+    tr.write_all_chunks(path, data).map_err(StorageErr::from)
+}
+
+/// 运行时默认 fsclient 传输（直连 `berry_libc::io::fs_h()`）。
+pub struct LiveFs;
+
+impl FsTransport for LiveFs {
+    fn read_chunk(
+        &self,
+        path: &[u8],
+        off: u32,
+        buf: &mut [u8; berry_fsclient::RPC_BUF],
+    ) -> Result<(usize, bool), FsErr> {
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        {
+            let h = berry_libc::io::fs_h();
+            if h == 0 {
+                return Err(FsErr::NoFs);
+            }
+            berry_fsclient::get_chunk(h, path, off, buf)
+        }
+        #[cfg(not(all(not(test), target_os = "linux", target_arch = "aarch64")))]
+        {
+            let _ = (path, off, buf);
+            Err(FsErr::NoFs)
+        }
+    }
+
+    fn write_all_chunks(&self, path: &[u8], data: &[u8]) -> Result<(), FsErr> {
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        {
+            let h = berry_libc::io::fs_h();
+            if h == 0 {
+                return Err(FsErr::NoFs);
+            }
+            berry_fsclient::put_chunk(h, path, 0, data)?;
+            berry_fsclient::commit(h, path, data.len() as u32)
+        }
+        #[cfg(not(all(not(test), target_os = "linux", target_arch = "aarch64")))]
+        {
+            let _ = (path, data);
+            Err(FsErr::NoFs)
+        }
+    }
+
+    fn exists(&self, path: &[u8]) -> Result<bool, FsErr> {
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        {
+            let h = berry_libc::io::fs_h();
+            if h == 0 {
+                return Err(FsErr::NoFs);
+            }
+            match berry_fsclient::lookup(h, path) {
+                Ok(()) => Ok(true),
+                Err(FsErr::Noent) => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+        #[cfg(not(all(not(test), target_os = "linux", target_arch = "aarch64")))]
+        {
+            let _ = path;
+            Err(FsErr::NoFs)
+        }
+    }
+}
+
+/// 应用层存储门面（无状态零拷贝入口）。
+pub struct Storage;
+
+impl Storage {
+    pub fn available() -> bool {
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        {
+            berry_libc::io::fs_h() != 0
+        }
+        #[cfg(not(all(not(test), target_os = "linux", target_arch = "aarch64")))]
+        {
+            false
+        }
+    }
+
+    pub fn read_all(path: &[u8], max_bytes: usize) -> Result<Vec<u8>, StorageErr> {
+        read_all_with(&LiveFs, path, max_bytes)
+    }
+
+    pub fn write_all(path: &[u8], data: &[u8]) -> Result<(), StorageErr> {
+        write_all_with(&LiveFs, path, data)
+    }
+
+    pub fn exists(path: &[u8]) -> Result<bool, StorageErr> {
+        validate_sandbox_path(path)?;
+        LiveFs.exists(path).map_err(StorageErr::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    struct MemFs {
+        files: RefCell<BTreeMap<Vec<u8>, Vec<u8>>>,
+    }
+
+    impl FsTransport for MemFs {
+        fn read_chunk(
+            &self,
+            path: &[u8],
+            off: u32,
+            buf: &mut [u8; berry_fsclient::RPC_BUF],
+        ) -> Result<(usize, bool), FsErr> {
+            let map = self.files.borrow();
+            let Some(data) = map.get(path) else {
+                return Err(FsErr::Noent);
+            };
+            let start = off as usize;
+            if start >= data.len() {
+                return Ok((0, false));
+            }
+            let end = (start + 64).min(data.len());
+            let n = end - start;
+            buf[..n].copy_from_slice(&data[start..end]);
+            Ok((n, end < data.len()))
+        }
+
+        fn write_all_chunks(&self, path: &[u8], data: &[u8]) -> Result<(), FsErr> {
+            self.files.borrow_mut().insert(path.to_vec(), data.to_vec());
+            Ok(())
+        }
+
+        fn exists(&self, path: &[u8]) -> Result<bool, FsErr> {
+            Ok(self.files.borrow().contains_key(path))
+        }
+    }
+
+    #[test]
+    fn roundtrip_multi_chunk_and_cap_enforcement() {
+        let fs = MemFs { files: RefCell::new(BTreeMap::new()) };
+        let payload = vec![0x42u8; 200]; // 超过单次 64B 分片，强制多轮迭代
+        write_all_with(&fs, b"CONF.CFG\0", &payload).unwrap();
+        let got = read_all_with(&fs, b"CONF.CFG\0", 512).unwrap();
+        assert_eq!(got, payload);
+
+        let err = read_all_with(&fs, b"CONF.CFG\0", 128).unwrap_err();
+        assert_eq!(err, StorageErr::TooLarge);
+
+        assert_eq!(read_all_with(&fs, b"NOPE\0", 512).unwrap_err(), StorageErr::NotFound);
+        assert_eq!(read_all_with(&fs, b"", 512).unwrap_err(), StorageErr::InvalidPath);
+        assert_eq!(read_all_with(&fs, b"../etc/passwd", 512).unwrap_err(), StorageErr::InvalidPath);
+        assert_eq!(read_all_with(&fs, b"/DATA/OTHER/secret", 512).unwrap_err(), StorageErr::InvalidPath);
+        assert_eq!(write_all_with(&fs, b"DATA/OTHER/x", b"1").unwrap_err(), StorageErr::InvalidPath);
+        assert_eq!(write_all_with(&fs, b"a//b", b"1").unwrap_err(), StorageErr::InvalidPath);
+    }
+}

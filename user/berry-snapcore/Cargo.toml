@@ -1,0 +1,18 @@
+[package]
+name = "berry-snapcore"
+version.workspace = true
+edition = "2021"
+# backup-sync §一条款 1 + 条款 2（.agents/plans/backup-sync/design.md 契约一
+# 「零停顿 O(1) 一致性快照捕获」）：备份快照的协调纯核——打快照前的静默握手
+# 状态机（唯一前台应用限时 50ms 刷空确认，确认或到时之后才发
+# CREATE_RO_SNAPSHOT 意图）与升级锚点保留策略核（跨主版本 OTA 前必钉本地
+# 快照锚点、72 小时窗内恒保留并作回指目标、满窗列释放候选）。家族形态照
+# berry-aiproto（纯函数、零 unsafe、零依赖、零 IO、零分配）：时间与事件由
+# 调用方给，库不读钟、不碰 BerryFS / am 的冻结机制；`cfg_attr(not(test),
+# no_std)`：库本体 no_std（workspace none-target 全量构建可编），test 构建
+# 放开 std 仅为测试挂具。消费 = backupd（后续刀；本刀纯新增不动消费面）。
+# host 测试经 justfile test-host 显式行跑。
+description = "BerryOS backup snapshot coordination core: quiesce handshake state machine and upgrade-anchor retention policy (backup-sync contract 1)"
+license = "Apache-2.0"
+
+[dependencies]

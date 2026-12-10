@@ -17,12 +17,19 @@
 //!
 //! 子程序镜像 `include_bytes!` 内嵌（两遍构建：leaf bins 先产平像再编本
 //! crate，见 justfile `build-user`；改子程序须先重跑 pass 1）。入口 x0 =
-//! console 发端（boot 首插定值 0x0001_0001）；x1 = env 旗标（06 号修窗
-//! 件 1 后半——[`USER_ENV_DEMO_OFF`]）。任何链断 → 自陷被杀 → 标记缺失
-//! = smoke FAIL 兜底。
+//! console 发端（boot 首插定值 0x0001_0001）；x1 = env 旗标（bit0
+//! [`USER_ENV_DEMO_OFF`]、bit1 [`USER_ENV_PROD_FORM`]、bit2 [`USER_ENV_GUI_OFF`]、
+//! bit3 [`USER_ENV_IT_WAIT`]）。任何链断 → 自陷被杀 → 标记缺失 = smoke FAIL 兜底。
 
 #![no_std]
 #![no_main]
+
+// 纯函数面在 lib（同包 lib 加 bin——host 单测腿，见 src/lib.rs 头注）：应用输出尾部的
+// 环形缓冲与按帧切分。
+use svcmgr::apptail::{self, APP_TAIL_SZ};
+use svcmgr::dpgyield;
+use svcmgr::fontgift;
+use svcmgr::wakehints;
 
 use berry_sys::{
     BERRY_ERR_ACCESS_DENIED,
@@ -47,6 +54,7 @@ use berry_sys::{
     SIGNAL_TERMINATED,
     SIGNAL_WAKE_PENDING,
     SIGNAL_WRITABLE,
+    SendOutcome,
     VMO_OPT_DEMAND,
     berry_cbox_drain,
     berry_channel_recv,
@@ -77,14 +85,18 @@ use berry_sys::{
     berry_vmo_get_size,
     berry_vmo_read,
     berry_vmo_write,
+    classify_send,
 };
+
 // A-2：拉起链换轨 berry-exec（「不长第二套」——spawn_rootfs_elf/channel_pair
 // 迁出，bsh 的 run 同链消费；行为逐字等价）。P6 A-1：cpio_find 供 fsmgr
 // 预走查（bsh gift[3] 依赖 fsmgr 先起，而 mkcpio 名序 bsh 首位）。
 use berry_exec::{
     channel_pair, channel_pair_try, cpio_find, set_demand_hooks, spawn_nomem_take,
-    spawn_rootfs_elf, ChildHandles, EagerGuard, SpawnNomem, SpawnSpec, FB_VA, VIRTIO_MMIO_SLOTS,
-    VIRTIO_MMIO_STRIDE, VIRTIO_MMIO_VA,
+    spawn_rootfs_elf, spawn_rootfs_elf_with, vmo_pump_from_rootfs, vmo_pump_from_rootfs_at, ChildHandles,
+    EagerGuard,
+    FeedStep, SpawnNomem, SpawnOpts, SpawnSpec, FB_VA,
+    VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_STRIDE, VIRTIO_MMIO_VA,
 };
 // P6 A-4：vblk 块设备服务消费自验（BLKD ok）的协议面。
 use berry_blkproto::{encode_request, parse_reply, OP_READ, OP_WRITE, SECTOR_SZ, ST_OK};
@@ -106,12 +118,16 @@ use berry_cbox as cbox;
 // cbox 刀 2：CBOX.LOG 整文件读-改-写的 RPC 面（显式 h 的 get_chunk/
 // put_chunk/commit——battery/死亡面两落账窗；berry-libc 同源消费）。
 use berry_fsclient as fsc;
+use berry_fsproto as fsp;
 // GUI-4 段②：GUI wire 协议面（input 域 boot 自验——SUBSCRIBE 请求编码 +
 // 1B 状态应答收口，no_std 纯函数 crate）。
 use berry_guiproto as gp;
 // GUI-8 段②：app 域 RPC 协议面（launcher ↔ svcmgr：APP_LIST/APP_SPAWN
 // 编解码——段① 落库，本刀接 serve 消费侧）。
 use berry_appproto as appp;
+// 开机双模式（契约 §6.1/§6.2）：开机事件由七个服务各自在就绪点投（vblk、guifbd、
+// gui-wmd、gui-inputd、fsmgr、vnet、berry-launcher；经 SpawnSpec.boot_role 授予角色）。
+// svcmgr 自身不投——它是内核直接拉起的常驻任务，没有进程面，投递臂恒 -EACCES。
 // A-8b：vnet 常驻服务 client 端保活槽（单线程 svcmgr，Relaxed 足够）。
 // X-3c-3：pager 寄存表三宽原子（bool/usize/i64——槽 handshake 见 [`PagerReq`]）。
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -142,6 +158,61 @@ const SVC_OK: &[u8; 7] = b"SVC ok\n";
 /// main.rs USER_ENV_DEMO_OFF 两侧对读镜像，RT_PROBE_NAME 同款纪律）。
 /// bit0 = demo-face 门关（06 号修窗件 1 后半——门内让位面见 `_start`）。
 const USER_ENV_DEMO_OFF: usize = 1 << 0;
+/// bit1 = 生产形（开机双模式契约 §9、设计稿 §5.4：`noktest` 在席 = 生产形）。
+/// 内核真值源 = kernel/src/main.rs `PROD_FORM`（同一把 `opt/berry/noktest`
+/// fw_cfg 键），经 spawn_user_env 的 x1 env 字递入——**两侧对读维护**（与
+/// [`USER_ENV_DEMO_OFF`] 同纪律，kernel/src/main.rs `USER_ENV_PROD_FORM`
+/// 同值镜像）。置位 = 自检走查整段不跑（gfxdemo、stdhello/u1/hexyl/vprobe/
+/// devmgr、app 批、apptomb、dns/tcp/ps/bc/feeddead/thr/dpg 族）、`BLKD ok`
+/// 自验改只读探针、启动器翻页自测门补 `noktest` 缺席；七服务拉起、cbox 落账、
+/// bsh 拉起、稳态 loop 不动。
+const USER_ENV_PROD_FORM: usize = 1 << 1;
+/// bit2 = GUI 服务关（CLI/GUI 分离，2026-12-03）：rootfs 内 `etc/boot-params.toml`
+/// 第四键 `gui = false` 在位——帧缓存在席也不拉 GUI 服务。内核真值源 =
+/// kernel/src/bootparams.rs `gui_off`（`apply_and_report` 落位），经同一 x1 env
+/// 字递入——**两侧对读维护**（[`USER_ENV_DEMO_OFF`] 同纪律，kernel/src/main.rs
+/// `USER_ENV_GUI_OFF` 同值镜像）。执法点 = guifbd 预拉臂（打一行 `eco: gui off`）
+/// + gui-inputd 预拉臂（静默——fb 缺席相的 inputd 是让位而非关，这里关掉与
+/// 命令行专用 rootfs 的裁剪面同口径）；gui-wmd / gfxdemo / launcher 的门本就
+/// 依赖 guifbd 起来（present_cli / wm_cli / WMD_CLI_DUP），自然不拉。位不置
+/// （键缺席 / `gui = true`）= 现行为逐字零漂移。
+const USER_ENV_GUI_OFF: usize = 1 << 2;
+/// bit3 = 回读等待门开（kernel/src/main.rs `USER_ENV_IT_WAIT` 同值镜像——内核
+/// fw_cfg 键 `opt/berry/itwait` 在位即置位）：开机批形的 `app_launch` 在
+/// intent 回读之前先等子线程 TERMINATED（帽 [`IT_WAIT_CAP_NS`]），
+/// `sched_getattr` 对已退目标返 -EBADSTATE 时放行打 `it --` 的那一支由此
+/// 有可重复的靴证（调度审计 S27）。门只作用于开机批——SPAWN RPC 形
+///（launcher 点击拉起常驻 app）的 `app_launch` 不吃门，回执不被等待拖住。
+const USER_ENV_IT_WAIT: usize = 1 << 3;
+/// 回读等待门等子线程 TERMINATED 的帽（绝对 deadline = now + 本值）：对齐
+/// `APP_EOF_CAP`（60 秒）；帽到或错码照走原回读、不改判，boot 批尾 `ITW` 行
+/// 如实报（`to=` 记帽到或错码的次数）。
+const IT_WAIT_CAP_NS: u64 = 60 * 1_000_000_000;
+/// 回读等待门四计数（[`USER_ENV_IT_WAIT`]；`_start` 首段单写 `IT_WAIT_ON`，
+/// 只有开机批形 `app_launch` 读它）：`IT_WAIT_N` 记等到已退子、`IT_WAIT_TO` 记
+/// 帽到或错码、`IT_DASH_N` 记 `it --` 放行条数，批尾对账打 `ITW` 行。
+static IT_WAIT_ON: AtomicBool = AtomicBool::new(false);
+static IT_WAIT_N: AtomicUsize = AtomicUsize::new(0);
+static IT_WAIT_TO: AtomicUsize = AtomicUsize::new(0);
+static IT_DASH_N: AtomicUsize = AtomicUsize::new(0);
+
+/// 本靴是不是生产形（见 [`USER_ENV_PROD_FORM`]；`_start` 首段单写，此后只读）。
+static PROD_FORM: AtomicBool = AtomicBool::new(false);
+
+/// 生产形判定（读 [`PROD_FORM`]）。
+#[inline]
+fn prod_form() -> bool {
+    PROD_FORM.load(Ordering::Relaxed)
+}
+
+/// 本靴 GUI 服务是否关（见 [`USER_ENV_GUI_OFF`]；`_start` 首段单写，此后只读）。
+static GUI_OFF: AtomicBool = AtomicBool::new(false);
+
+/// GUI 服务关判定（读 [`GUI_OFF`]）。
+#[inline]
+fn gui_off() -> bool {
+    GUI_OFF.load(Ordering::Relaxed)
+}
 
 const TIMEOUT_NS: u64 = 10 * 1_000_000_000;
 
@@ -151,7 +222,11 @@ const TIMEOUT_NS: u64 = 10 * 1_000_000_000;
 /// kick 行 sw 爬 12 圈/2s 定锚）→ 50-90s 级装载期；且 musl stdio 全缓冲
 /// （HEXYL_PLAIN 2156B < 4096）= exit 单刷，装载期零包不刷帽——10s 帽
 /// 把「慢」误判成「死」（kick dead + no EOF 双跑同脸定谳）。180s = 实测
-/// 最坏 ×2 余量；eager 时代 10s 即足（spawn 全幅预拷）。
+/// 最坏 ×2 余量；eager 时代 10s 即足（spawn 全幅预拷）。现状注（GUI 根修
+/// 第二轮后半 SV-6，2026-11-27）：serve 环里的踢门件（stall_kick 一族）已整段
+/// 删除，verify_hexyl 等 EOF 同等 TERMINATED；现行调用方拉的 hexyl 是急装子
+/// （force_eager，没有分页面），这个 180s 帽只对将来按需装载的 demand 形
+/// 才有意义——急装子要么 EOF 要么 TERMINATED，都远早于帽。
 const HEXYL_EOF_CAP: u64 = 180 * 1_000_000_000;
 /// S-6 ③ 临终诊断用 console 柄快照（_start 首行单写；wait() 自陷前一读）
 /// ——console 逐层传参到不了 wait()（send_retry/roundtrip 均无此参），全局
@@ -234,14 +309,11 @@ const PAGER_REQ_INIT: PagerReq = PagerReq {
 /// = reg false → berry-exec 逐窗回退 eager，不阻塞不等待）。
 static PAGER_REQS: [PagerReq; PAGER_SLOTS] = [PAGER_REQ_INIT; PAGER_SLOTS];
 
-/// pager_main 扫供圈数（X-5 停摆分拣仪）：踢门时前后各快照一次。X-6 锚窗
-/// 泊车起判读基线重标：锚序圈 + 池空时 0x23 常驻泊键（醒 = 有臂落地）→
-/// sw 爬率大降，词义不变——**爬升仍 = pager 活着、冻结仍 = 用户态楔死**
-/// （S2 实测未现；停摆根因词面见 stall_kick 分拣仪注）。停摆签名新形态
-/// （post-72e5789 语义，非 X-6 引入）：stall_kick 自身 0x23 在池空时亦泊
-/// 键——kick 瞬间池空 + 子死 + 无新 arm 时 kick 任务冻在内核，签名从
-/// 「no EOF」变「全标记冻结」（loud fail 可接受，防未来误诊）。Relaxed
-/// 纯取证计数，无同步语义。
+/// pager_main 扫供圈数（X-5 停摆分拣仪的观测源）：`X6 pg=N sw=M` 观测行里 sw
+/// 的取值处，语义 = **爬升仍 = pager 活着、冻结仍 = 用户态楔死**（S2 实测
+/// 未现）。只在 pager 线程里递增，主线程只读——serve 环里没有任何分页供给
+/// 调用（GUI 根修第二轮后半：旧踢门件已整段删除，理由见 `uu_run` 头注）。
+/// Relaxed 纯取证计数，无同步语义。
 static PAGER_SWEEPS: AtomicU64 = AtomicU64::new(0);
 
 /// X-6 刀0 吞吐仪器：供给成功累计页数（回退臂 = 0x23 rc==0 逐窗 +1；
@@ -310,8 +382,9 @@ pub extern "C" fn pager_main() -> ! {
     let mut anchor: Option<usize> = None;
     // X-6 刀① boot 探测（一次性，圈外静序）：0x24(dv:0, n:1)——新核在册
     // 门败 -EBADF / 旧核未注册 -ENOTSUP。唯 -EBADF 立表形主路；其余任何
-    // 返值（-95 / 异码）保守回退现行 0x23 单窗环（回退臂整保留——
-    // stall_kick 钉死 0x23 同依据：kick 任务不得进 0x24 池空泊键面）。
+    // 返值（-95 / 异码）保守回退现行 0x23 单窗环（回退臂整保留——只在 pager
+    // 线程里供给是设计态：池空时泊在内核等新臂落地；主线程的 serve 环里
+    // 不留任何供给调用，见 `uu_run` 头注）。
     let probe = PagerWindow { dv: 0, sv: 0, delta: 0 };
     let table_mode = berry_pager_supply_mapped_table(&probe, 1) == BERRY_ERR_BAD_HANDLE;
     loop {
@@ -414,6 +487,13 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
     // ——OFF 态 idle 环的 svcmgr 税源清零）；ON 态（位清零）逐字零漂移。
     // PM 双服务/guifbd/wmd/launcher 预拉与全部 boot 自验不动（真服务非演示）。
     let demo_off = env & USER_ENV_DEMO_OFF != 0;
+    // 开机双模式 §9：生产形旗（bit1 = `noktest` 在席）——首段单写，此后全程只读。
+    // 置位 = 自检走查整段不跑（见 USER_ENV_PROD_FORM 注与 run_rootfs_child 内各门）。
+    PROD_FORM.store(env & USER_ENV_PROD_FORM != 0, core::sync::atomic::Ordering::Relaxed);
+    // CLI/GUI 分离：GUI 服务关旗（bit2 = rootfs 内 `gui = false`）——同首段单写。
+    GUI_OFF.store(env & USER_ENV_GUI_OFF != 0, core::sync::atomic::Ordering::Relaxed);
+    // 调度审计 S27：回读等待门（bit3 = `opt/berry/itwait`）——只在开机批形生效。
+    IT_WAIT_ON.store(env & USER_ENV_IT_WAIT != 0, core::sync::atomic::Ordering::Relaxed);
     // X-3c-3：demand 装载钩子面开张（pager 任务已由内核 boot 直拉——
     // main.rs X-3c-1；此后本服务 spawn_rootfs_elf 走 congruent→demand
     // 路，bsh 链接副本无钩子恒 eager = exec 面零漂移隔离）。
@@ -431,9 +511,14 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
         spawn_child(ECHO_BIN, end1);
         ps_reg(b"echo", psp::STATE_ALIVE, 0); // 常驻（稳态 'v' 往返对端）
         end0 = e0;
-        send_retry(end0, req.as_ptr(), 8);
+        // echo 契约臂的私有通道：对端 DEAD（send_retry 返 false）= `SVC ok`
+        // 无从打起——照旧自陷（标记缺失 = smoke FAIL 兜底），不因 DEAD 降级
+        // 而静默。
+        if !send_retry(end0, req.as_ptr(), 8) {
+            trap();
+        }
         roundtrip(end0, &mut buf, &req);
-        send_retry(console, SVC_OK.as_ptr(), 7);
+        let _ = send_retry(console, SVC_OK.as_ptr(), 7);
 
         // ---- A 半：talker + echo2，交接双 handle ----
         let (s1, t1) = channel_pair();
@@ -462,74 +547,85 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
     // `STD ok`、`STD err ok`——G-eco-d d-1c）。
     run_rootfs_child(console);
 
-    // ---- P6 A-8c：vnet 服务消费自验（`DNS ok addr=127.0.0.1`，rootfs 相
-    // 第 18 标记）。此刻 vnet 预拉已久（即便自验未毕，请求入队深度 8，
-    // serve() 起来即收）；裸跑 NET_A==0 静默跳过零扰动。----
-    dns_selftest(console);
+    // —— 开机双模式 §9（任务书 V5）：生产形自检走查整段不跑——dns/tcp/ps/bc/feeddead/
+    //    thr/dpg/input/DPGS/DPGN/DPGF/bench/foot/dpgx/x5 十五臂全在门内（逐臂副作用读码：
+    //    零稳态依赖，清单见 services-report 依赖表；PagerHold 只在 dpg 族内取放，门关即不再
+    //    发生）。ktest 形（`noktest` 缺席）照旧逐臂跑，标记面零漂。
+    if !prod_form() {
+        // ---- P6 A-8c：vnet 服务消费自验（`DNS ok addr=127.0.0.1`，rootfs 相
+        // 第 18 标记）。此刻 vnet 预拉已久（即便自验未毕，请求入队深度 8，
+        // serve() 起来即收）；裸跑 NET_A==0 静默跳过零扰动。----
+        dns_selftest(console);
 
-    // ---- T-d：TCP 服务化消费自验（`TCPS ok echo=64`，rootfs 相第 20 标记）
-    // ——netdproto 三 op OPEN/ROUNDTRIP/CLOSE 经 vnet 常驻服务走一轮回显
-    // （echod 由 recipe 起，与 vnet 自验 `TCP ok` 同一宿主服务）；裸跑
-    // NET_A==0 静默跳过零扰动。----
-    tcp_selftest(console);
+        // ---- T-d：TCP 服务化消费自验（`TCPS ok echo=64`，rootfs 相第 20 标记）
+        // ——netdproto 三 op OPEN/ROUNDTRIP/CLOSE 经 vnet 常驻服务走一轮回显
+        // （echod 由 recipe 起，与 vnet 自验 `TCP ok` 同一宿主服务）；裸跑
+        // NET_A==0 静默跳过零扰动。----
+        tcp_selftest(console);
 
-    // ---- C-3 段①：ps 查询 RPC 自验（`PS ok n=`）——此刻常驻全员在位、
-    // app 批/stdhello 已收口（账本状态稳定）。裸跑档缺静默跳过零扰动。----
-    ps_selftest(console);
+        // ---- C-3 段①：ps 查询 RPC 自验（`PS ok n=`）——此刻常驻全员在位、
+        // app 批/stdhello 已收口（账本状态稳定）。裸跑档缺静默跳过零扰动。----
+        ps_selftest(console);
 
-    // ---- C-3 段②：berryctl v0 自验（`BC ok`）——ver/ps/mem 三子命令
-    // 全跑通（psproto 三 op 服务面 + 渲染行断言）。裸跑档缺静默跳过。----
-    bc_selftest(console);
+        // ---- C-3 段②：berryctl v0 自验（`BC ok`）——ver/ps/mem 三子命令
+        // 全跑通（psproto 三 op 服务面 + 渲染行断言）。裸跑档缺静默跳过。----
+        bc_selftest(console);
 
-    // ---- T-1 §2：进程内多线程消费面自验（`THR ok`，rootfs 相第 36 标记）
-    // ——thrchild 内嵌镜像，bootstrap 自句柄形态（dup(hp, MANAGE|DUPLICATE)
-    // 经 process_start x0 递入子表），父侧等 Process TERMINATED + 真码 7。
-    // 镜像内嵌零 rootfs 依赖 = 裸跑/EFI 路同打；链内坏面 = eco 降级行 +
-    // 标记缺失（smoke FAIL 兜底）；账本不入册（hexyl 同例——PS ok n= 零
-    // 漂移）。----
-    thr_selftest(console);
+        // ---- 通道 DEAD 错误面清偿：feeder 对端 DEAD 端到端自验（`FEEDDEAD ok`）
+        // ——子先退不反杀 spawner（berry-exec `feed_all` 的 PeerGone 臂）。裸跑档
+        // 无 `bin/fail` 静默跳过零扰动；账本不入册（PS ok n= 零漂移）。----
+        feeddead_selftest(console);
 
-    // ---- G4-2：pager 服务首形消费自验（`DPGP ok`，rootfs 相第 47 标记）
-    // ——dpgp 内嵌镜像跨进程供给形（本服务即 pager：0x21 阻塞收货给子
-    // demand 页），bootstrap=0 零句柄形态。镜像内嵌零 rootfs 依赖 = 裸跑/
-    // EFI 路同打；链内坏面 = eco 降级行 + 标记缺失（smoke FAIL 兜底）。----
-    dpg_selftest(console);
-    input_selftest(console); // GUI-4 段②：boot 期 input 域 SUBSCRIBE 自验（INPUT ok）
+        // ---- T-1 §2：进程内多线程消费面自验（`THR ok`，rootfs 相第 36 标记）
+        // ——thrchild 内嵌镜像，bootstrap 自句柄形态（dup(hp, MANAGE|DUPLICATE|TRANSFER)
+        // 经 process_start x0 递入子表），父侧等 Process TERMINATED + 真码 7。
+        // 镜像内嵌零 rootfs 依赖 = 裸跑/EFI 路同打；链内坏面 = eco 降级行 +
+        // 标记缺失（smoke FAIL 兜底）；账本不入册（hexyl 同例——PS ok n= 零
+        // 漂移）。----
+        thr_selftest(console);
 
-    // ---- G4-3 C-lite：缺页风暴自愈 N=4（`DPGS ok n=4`，rootfs 相第 49
-    // 标记）——共享三 VMO × 4 子并发首触：K=8 槽池各自认领 + 供给毕定向
-    // 唤（B-1 键化后实况——C-lite 时代的单槽盲覆写/广播错醒面已退役，本
-    // 测留作键化路径回归车）；4× join 7 within 帽。镜像内嵌零 rootfs 依赖
-    // = 裸跑/EFI 路同打；链内坏面 = eco 降级行 + 标记缺失（smoke FAIL
-    // 兜底）。----
-    dpg_storm(console);
+        // ---- G4-2：pager 服务首形消费自验（`DPGP ok`，rootfs 相第 47 标记）
+        // ——dpgp 内嵌镜像跨进程供给形（本服务即 pager：0x21 阻塞收货给子
+        // demand 页），bootstrap=0 零句柄形态。镜像内嵌零 rootfs 依赖 = 裸跑/
+        // EFI 路同打；链内坏面 = eco 降级行 + 标记缺失（smoke FAIL 兜底）。----
+        dpg_selftest(console);
+        input_selftest(console); // GUI-4 段②：boot 期 input 域 SUBSCRIBE 自验（INPUT ok）
 
-    // ---- G4-3 B 刀：0x21 四早退负序（`DPGN ok n=4`，rootfs 相第 50
-    // 标记）——键化后拒绝面单点化：①门（无 SET_POLICY → -EACCES）
-    // ②对齐（soff=1 → -EINVAL）③commit（未提交源 → -EBADSTATE + join 9
-    // 供给先行实锚）④身份验（异 VMO → -EINVAL + 正调自愈 join 7）。
-    // 镜像内嵌零 rootfs 依赖 = 裸跑/EFI 路同打；链内坏面 = eco 降级行 +
-    // 标记缺失（smoke FAIL 兜底）。----
-    dpgn_selftest(console);
+        // ---- G4-3 C-lite：缺页风暴自愈 N=4（`DPGS ok n=4`，rootfs 相第 49
+        // 标记）——共享三 VMO × 4 子并发首触：K=8 槽池各自认领 + 供给毕定向
+        // 唤（B-1 键化后实况——C-lite 时代的单槽盲覆写/广播错醒面已退役，本
+        // 测留作键化路径回归车）；4× join 7 within 帽。镜像内嵌零 rootfs 依赖
+        // = 裸跑/EFI 路同打；链内坏面 = eco 降级行 + 标记缺失（smoke FAIL
+        // 兜底）。----
+        dpg_storm(console);
 
-    // ---- G4-3 C-full：缺页 soak 满配 N=15（`DPGF ok n=15` + C-4 回卷
-    // `DPGF2 ok n=3`）——16 槽登记恰满 + K=8 溢出首压 + CONC-1 真跨核 +
-    // MECH-1 convoy 轮供。**cpio 具名文件 `dpgf.on` 门控**：正装 rootfs/
-    // run/smoke/EFI 缺席 = 静默跳过零扰动零新标记（rootfs 相 50 / 主
-    // smoke 78 / EFI 36 计数零漂——变体卷 = tools/smoke-dpgsoak.sh 专属）；
-    // 链内坏面 = eco 降级行 + 标记缺失（smoke FAIL 兜底）。----
-    dpgf_selftest(console);
-    // G4-3 D/E 刀（bench.py --dpg 通道）：dpgb.on = D 首触延迟 p50/p99 /
-    // dpge.on = E footprint 差分（soakmon pages= 心跳）——cpio 具名门同
-    // dpgf.on 族，正装缺席静默零扰动。
-    dpg_bench(console);
-    dpg_foot(console);
-    // G4 X-4：E 面 exec 装载差分（dpg_foot 同形帧、真 exec 消费者版）——
-    // `dpgx.on` 门（bench E 臂 rootfs 专递，正装/smoke 缺席整段静默零漂移）。
-    dpgx_foot(console);
-    // G4 X-5：同形帧、现役 musl 多段族版（hexyl/grep 双件两胎）——`x5.on`
-    // 门（bench E2 臂 rootfs 专递；多段 k 表逐窗分解新路的首个现役差分面）。
-    x5_foot(console);
+        // ---- G4-3 B 刀：0x21 四早退负序（`DPGN ok n=4`，rootfs 相第 50
+        // 标记）——键化后拒绝面单点化：①门（无 SET_POLICY → -EACCES）
+        // ②对齐（soff=1 → -EINVAL）③commit（未提交源 → -EBADSTATE + join 9
+        // 供给先行实锚）④身份验（异 VMO → -EINVAL + 正调自愈 join 7）。
+        // 镜像内嵌零 rootfs 依赖 = 裸跑/EFI 路同打；链内坏面 = eco 降级行 +
+        // 标记缺失（smoke FAIL 兜底）。----
+        dpgn_selftest(console);
+
+        // ---- G4-3 C-full：缺页 soak 满配 N=15（`DPGF ok n=15` + C-4 回卷
+        // `DPGF2 ok n=3`）——16 槽登记恰满 + K=8 溢出首压 + CONC-1 真跨核 +
+        // MECH-1 convoy 轮供。**cpio 具名文件 `dpgf.on` 门控**：正装 rootfs/
+        // run/smoke/EFI 缺席 = 静默跳过零扰动零新标记（rootfs 相 50 / 主
+        // smoke 78 / EFI 36 计数零漂——变体卷 = tools/smoke-dpgsoak.sh 专属）；
+        // 链内坏面 = eco 降级行 + 标记缺失（smoke FAIL 兜底）。----
+        dpgf_selftest(console);
+        // G4-3 D/E 刀（bench.py --dpg 通道）：dpgb.on = D 首触延迟 p50/p99 /
+        // dpge.on = E footprint 差分（soakmon pages= 心跳）——cpio 具名门同
+        // dpgf.on 族，正装缺席静默零扰动。
+        dpg_bench(console);
+        dpg_foot(console);
+        // G4 X-4：E 面 exec 装载差分（dpg_foot 同形帧、真 exec 消费者版）——
+        // `dpgx.on` 门（bench E 臂 rootfs 专递，正装/smoke 缺席整段静默零漂移）。
+        dpgx_foot(console);
+        // G4 X-5：同形帧、现役 musl 多段族版（hexyl/grep 双件两胎）——`x5.on`
+        // 门（bench E2 臂 rootfs 专递；多段 k 表逐窗分解新路的首个现役差分面）。
+        x5_foot(console);
+    }
 
     // ---- 稳态：节流 + 实证往返 + 'v'（每个 'v' = 一次 ECHO_REQ 往返）+
     // GUI-8 段② 双插面（裁决二/四-d，guifbd wait_many 多路先例）：app 域
@@ -537,9 +633,11 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
     // launcher 监督探活 + SPAWN 活子探活/drain（app_supervise，M-C 异步
     // 收口的稳态兑现点）。三路皆空（APP_SVC==0 且无 launcher 子且子表空
     // ——rootfs/裸跑/重启帽尽形）= **保现状纯 echo 紧环**（50 标记零漂，
-    // n=1 字面落实）；GUI 形才并等（B1 起 n≤4+2×APP_SPAWN_LIVE_MAX=12：
+    // n=1 字面落实）；GUI 形才并等（B1 起必等 n≤1+4+APP_SPAWN_LIVE_MAX+1=12：
     // svc READABLE + launcher/wmd/guifbd/inputd 四 hp TERMINATED + 每活子
-    // out_s READABLE（drain 唤醒面——EOF 后停挂）+ hp TERMINATED）——deadline =
+    // hp TERMINATED；有等通道的稳态诊断行时再加一路 console WRITABLE——余下
+    // 名额给活子 out_s READABLE 的唤醒提示（drain 唤醒面——EOF 后停挂；排
+    // 满时每条都在，排不满时轮转，见 wakehints），总路数 ≤ 内核上限 16）——deadline =
     // now+APP_IDLE_CAP_NS（guifbd min(vb_next, cap) 退化形：节流是忙 spin
     // 非时点，无可对齐的下轮点）；到点 = 合法空闲重臂（真断链面 recv 错码
     // 照 trap——app_serve_one/app_supervise 内执法）。----
@@ -550,9 +648,13 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
         // 门关态圈速兜底改由尾部长睡/并等承担（见 loop 尾）。
         if end0 != 0 {
             throttle();
-            send_retry(end0, req.as_ptr(), 8);
+            // echo 稳态对端断供 = 链断（`wait` 的 WTDIE + trap 同口径）——
+            // DEAD 不降级、不自掩。
+            if !send_retry(end0, req.as_ptr(), 8) {
+                trap();
+            }
             roundtrip(end0, &mut buf, &req);
-            send_retry(console, v.as_ptr(), 1);
+            let _ = send_retry(console, v.as_ptr(), 1);
         }
         // poll-first：先收干再并等（guifbd 三路同序）；SPAWN 帧异步形
         // （M-C）：拉起即 ACK、收口尾入 APP_CHILDREN——app_supervise 探
@@ -584,10 +686,11 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
         // 恒无超时面，-EAGAIN = 空闲心跳）。
         if PRESSURE_ARMED.load(Ordering::Relaxed) != 0 {
             let mut pobs = 0u64;
-            let ps = berry_object_wait_one(H_PRESSURE, PRESSURE_P1, 0, &mut pobs);
+            let h_pressure: Handle = H_PRESSURE_EFF.load(Ordering::Relaxed) as Handle;
+            let ps = berry_object_wait_one(h_pressure, PRESSURE_P1, 0, &mut pobs);
             if ps == 0 {
                 eco_note(console, b"pressure p1");
-                if berry_object_signal(H_PRESSURE, PRESSURE_P1, 0) != 0 {
+                if berry_object_signal(h_pressure, PRESSURE_P1, 0) != 0 {
                     trap(); // 清位面链断（boot 探针后才可能——表/右漂移）
                 }
             } else if ps != BERRY_ERR_AGAIN {
@@ -626,8 +729,8 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
                 APP_SPAWN_LIVE_MAX,
             )
         };
-        let mut hs = [0 as Handle; 5 + 2 * APP_SPAWN_LIVE_MAX];
-        let mut sigs = [0u64; 5 + 2 * APP_SPAWN_LIVE_MAX];
+        let mut hs = [0 as Handle; 6 + 2 * APP_SPAWN_LIVE_MAX];
+        let mut sigs = [0u64; 6 + 2 * APP_SPAWN_LIVE_MAX];
         let mut n = 0usize;
         if svc != 0 {
             hs[n] = svc;
@@ -654,26 +757,71 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
             sigs[n] = SIGNAL_TERMINATED;
             n += 1;
         }
-        for c in children.iter() {
-            if let Some(t) = c {
-                if t.out_s != 0 && !t.eof_seen {
-                    hs[n] = t.out_s;
-                    sigs[n] = SIGNAL_READABLE;
-                    n += 1;
-                }
-                hs[n] = t.child.hp;
-                sigs[n] = SIGNAL_TERMINATED;
-                n += 1;
-            }
+        // 必等先排（至多 1 + 4 + APP_SPAWN_LIVE_MAX + 1 路——常量处的编译期断言
+        // 保证留得出提示的名额）：每活子的退出句柄在这里。
+        for c in children.iter().flatten() {
+            hs[n] = c.child.hp;
+            sigs[n] = SIGNAL_TERMINATED;
+            n += 1;
         }
+        // 有等通道的稳态诊断行（apptail::SteadyDiag）时把 console 的 WRITABLE 也挂进并等集：
+        // 通道一有空位就醒，下一圈 app_supervise 开头补发——不等空闲帽（那会是 10 秒）。
+        if console != 0 && children.iter().flatten().any(|c| c.diag.pending()) {
+            hs[n] = console;
+            sigs[n] = SIGNAL_WRITABLE;
+            n += 1;
+        }
+        // 活子输出通道的唤醒提示：名额是内核上限减已排路数，排得满时每条都在
+        // 并等集里（四个活子的旧形）；排不满时按轮转分、排不进的等下一圈
+        // （wakehints 模块头注）。提示不承担排干——每圈 app_supervise 本就对
+        // 每个活子做机会性非阻塞 drain；它只决定有人写时醒得及不及时。
+        let out_overflow = if n < wakehints::WAIT_MANY_MAX {
+            let mut open = [0 as Handle; APP_SPAWN_LIVE_MAX];
+            let mut n_open = 0usize;
+            for c in children.iter().flatten() {
+                if c.out_s != 0 && !c.eof_seen {
+                    open[n_open] = c.out_s;
+                    n_open += 1;
+                }
+            }
+            let mut cursor = APP_OUT_HINT_CURSOR.load(Ordering::Relaxed);
+            let (k, of) = wakehints::place(
+                &open[..n_open],
+                wakehints::WAIT_MANY_MAX - n,
+                &mut cursor,
+                &mut hs[n..],
+                &mut sigs[n..],
+            );
+            APP_OUT_HINT_CURSOR.store(cursor, Ordering::Relaxed);
+            n += k;
+            of
+        } else {
+            false
+        };
         if n != 0 {
+            // 「见过窗」早看的步进（SV-1）：有活实例还没见过窗、没报过没建窗、也没在
+            // 早看上失败过时，等待帽夹到 APP_WIN_POLL_NS，且不超过它离 10 秒拍点的
+            // 剩余时间——每圈监督查一次会话（查到窗即不再夹）。
+            let t_now = now();
+            let mut cap = APP_IDLE_CAP_NS;
+            for c in children.iter().flatten() {
+                if !c.win_seen && !c.nowin_reported && c.wm_sid != 0 && c.nowin_tries == 0 {
+                    let rem = APP_NOWIN_CAP_NS.saturating_sub(t_now.saturating_sub(c.spawn_ns));
+                    cap = cap.min(rem.min(APP_WIN_POLL_NS).max(APP_WIN_POLL_MIN_NS));
+                }
+            }
+            // 有开着的输出通道这一圈排不进并等集：把帽夹短，有人写也及时排干
+            // （否则要等别的事件或 10 秒空闲帽）。
+            if out_overflow {
+                cap = cap.min(wakehints::APP_OUT_POLL_NS);
+            }
             let mut idx = 0usize;
             let mut obs = 0u64;
             let s = berry_object_wait_many(
                 hs.as_ptr(),
                 sigs.as_ptr(),
                 n,
-                now() + APP_IDLE_CAP_NS,
+                t_now + cap,
                 &mut idx,
                 &mut obs,
             );
@@ -783,7 +931,16 @@ const H_FBPIPE: Handle = 0x0001_0007;
 /// （边沿协议消费沿；恢复沿/真梯度策略挂 v2 am——am 成形经 env 块
 /// extras take 迁交，契约 = `.agents/plans/am/design.md` v0.4.0
 /// 「压力信号」节：自清位 + 窗口长 deadline 再等）。
+/// v4 刀3（boot gifts 解耦 GOP）后压力槽位相感知：fb 相仍 0x0001_0008
+/// （原定值零漂移）；无 fb 相（rootfs-无-GOP/CLI）= 紧随 mmio 第 4 插
+/// 0x0001_0005。装载块按 H_FB 探针解析写入 H_PRESSURE_EFF；本常量保留
+/// 为 fb 相定值锚（文档与断言口径）。
 const H_PRESSURE: Handle = 0x0001_0008;
+
+/// 压力 Event 相感知生效槽（boot 装载块解析后写入；0 = 未解析（裸相
+/// ——装载块不执行，稳态 poll 门恒闭零漂移））。稳态 loop 与装载探针
+/// 同源读本值——槽 5 的类型即相真值（fb VMO vs 压力 Event）。
+static H_PRESSURE_EFF: AtomicU32 = AtomicU32::new(0);
 
 /// 压力 Event 的 partial 跨阈用户位（内核 70ms 窗 θ_p 10% 停顿占比判据
 /// 跨阈置位——提案候选①协议定值）。1<<41 complete 跨阈位**预留——登记
@@ -805,7 +962,12 @@ static PRESSURE_ARMED: AtomicU32 = AtomicU32::new(0);
 /// 常驻政策）。ver-hard 起对拍消费：[`ver_check`]（fb 相门内，kernel
 /// sysver VMO × rootfs .berryver 烙印三元组对拍——eco: VER ok/mix
 /// 观测行，非标记族）。
+/// v4 刀3 后版本槽位相感知：fb 相仍 0x0001_0009；无 fb 相 = 0x0001_0006
+/// （压力 5 之后）。装载块解析写入 H_VER_EFF，ver_check 消费生效值。
 const H_VER: Handle = 0x0001_0009;
+
+/// 版本 VMO 相感知生效槽（同 H_PRESSURE_EFF 口径；0 = 裸相未解析）。
+static H_VER_EFF: AtomicU32 = AtomicU32::new(0);
 
 /// sim-S1 M2-b：boot 手搭 sim 礼物对之**帧通道 RECV 端**第 5 插定值
 /// （`-kernel`+rootfs+fw_cfg `opt/berry/simdev` 门开相——task_simcon 转发
@@ -875,7 +1037,16 @@ static APP_SVC: AtomicU32 = AtomicU32::new(0);
 /// 先例——**不随 bsh 关闭**）。两面消费：app 域 serve 的 fs 授能源
 /// （`app_launch` 的 fs_a 参数——GUI spawn 的 fs 词 app 走 dup 授能，
 /// 裁决四-b「授出端 dup 子自持 + 父收口后再用」）+ 监督重启的 fs gift
-/// 现 dup 源。0 = rootfs 形（bsh Ok 路照旧关 fs_a_h，零漂）。
+/// 现 dup 源。0 = rootfs 形（bsh Ok 路照旧关 fs_a_h，零漂移）。
+///
+/// fs 私有应答通道刀（2026-11-30）之后的现状：fs_a 这条共用端只剩**请求
+/// 方向**（只有 fsmgr 一个人读请求）；应答走每个请求自带的一次性通道，
+/// 并发的 fs 客户端不再互劫应答，写文件由 fsmgr 保证一次只有一个写事
+/// 务（别人的写回忙、客户端库退避重试）。本文件里保留的次序——应用批
+/// 前移、bsh 延后、stdhello 预拉、电池窗、死亡面的 sole 门与 init 窗——
+/// 不再是应答安全的前提，是既定编排（标记次序与资源峰值零漂移）与账本
+/// 写者不交叠的考虑。下文注释里提到「唯一读者 / 单活跃客户 / 回复混流」
+/// 的地方，说的是当年立规矩时的理由。
 static FS_A: AtomicU32 = AtomicU32::new(0);
 
 /// launcher 装配成立标志（Ok 置 1；崩溃收口置 0）——bsh arm 的 fs 让位
@@ -951,8 +1122,14 @@ static GUIFBD_RESTARTED: AtomicU32 = AtomicU32::new(0);
 /// 得，且原 VMO 随首 spawn extras[0] take 迁入 guifbd、其死即随表销毁
 /// ——快照是重启唯一可再生源（vmo_create+commit+write 重建同内容副本
 /// 再 gift，guifbd 侧 vmo_read 面逐字节无感）。SAFETY: boot 期一次性写、
-/// 稳态监督路只读（单线程不交叠）。
-static mut GUIFBD_FBINFO_SNAP: [u8; 72] = [0; 72];
+/// 稳态监督路只读（单线程不交叠）。开机双模式契约 §5：页长从 72 改成整页
+/// 4096（第 10 到 14 域开机面旗与真值 + 页内 512 起装载器日志随快照再生，
+/// 监督重启的 guifbd 读整页才拿得到开机面真值；旧内核 72B 页由读侧回退承接纳）。
+static mut GUIFBD_FBINFO_SNAP: [u8; 4096] = [0; 4096];
+
+/// fbinfo 整页长（契约 §5「一页 4096 字节，只增不减」）；旧内核页只有前 72B。
+const FBINFO_PAGE: usize = 4096;
+const FBINFO_LEGACY_LEN: usize = 72;
 
 /// guifbd 重启装配件 ②fbpipe 哑对对端（B1）：H_FBPIPE（console 上屏
 /// fan-out RECV 端）同因无 DUPLICATE 权不可 dup——首 guifbd 死即随表
@@ -971,13 +1148,26 @@ static mut INPUTD_CHILD: Option<ChildHandles> = None;
 /// inputd 一次重启帽（B1——同 [`GUIFBD_RESTARTED`]）。
 static INPUTD_RESTARTED: AtomicU32 = AtomicU32::new(0);
 
-/// SPAWN RPC 活子表帽（M-C）：GUI app 分钟级活期 × 4 槽 = 同时活 app 上
+/// SPAWN RPC 活子表帽（M-C）：GUI app 分钟级活期 × N 槽 = 同时活 app 上
 /// 限；满表驱逐最老让新（2026-11-21 真机场 4 槽满案：UI 泵循环永不自退的
 /// 结构性槽泄漏下「拒新」= 用户体感死锁——同 id 先回收再开、无同 id 驱逐
 /// last_touch 最老〔LRU 选老序——见 AppSpawnTail.last_touch_ns 字段注〕，
-/// 洪泛点击自驱逐收敛不撑爆监督面）。帽值 = 桌面 4 页
-/// × 每页 1 点击并发面的宽余量（v1 demo 拓扑实活 ≤2）。
-const APP_SPAWN_LIVE_MAX: usize = 4;
+/// 洪泛点击自驱逐收敛不撑爆监督面）。帽值 2026-12-04 起从 4 提到 6
+/// （desktop-boot 总体设计的桌面与多任务门禁写的是六个）。连带同值的三处：
+/// 启动器输入馈送表 `inputfeed::FEEDERS_MAX`、应用壳泵 `pump::EXTRA_WAKE_MAX`；
+/// 窗口表 `WM_APPS_MAX` = 启动器常驻 1 + 6，8 仍有余。稳态并等集的算术随之
+/// 变了——必等路数至多 `1 + 4 + APP_SPAWN_LIVE_MAX + 1`，须留出名额给活子
+/// 输出通道的唤醒提示（`wakehints` 模块头注）；下面两条编译期断言把账钉住。
+const APP_SPAWN_LIVE_MAX: usize = 6;
+/// 必等路数（服务通道 + 四个被监督服务 + 每活子退出句柄 + console）不得把
+/// 内核 `wait_many` 的名额占满——至少给输出通道提示留一路（真机上限见
+/// `wakehints::WAIT_MANY_MAX`；超了在那边是 -EINVAL、这边 `trap()`）。
+const _: () = assert!(1 + 4 + APP_SPAWN_LIVE_MAX + 1 < wakehints::WAIT_MANY_MAX);
+/// 稳态并等集两个定长数组的长度：装得下「必等 + 全部提示」与内核上限二者的大者。
+const _: () = assert!(6 + 2 * APP_SPAWN_LIVE_MAX >= wakehints::WAIT_MANY_MAX);
+/// 输出通道唤醒提示的轮转游标（`wakehints::place` 持有的跨圈状态——单线程
+/// 稳态 loop 独占，Relaxed 即可；它不是同步面，只是不写 `static mut`）。
+static APP_OUT_HINT_CURSOR: AtomicUsize = AtomicUsize::new(0);
 
 /// SPAWN 收口尾子表（M-C γ-分·异步侧）：serve 期插入、稳态 `app_supervise`
 /// 探活兑现后槽位回 None。`[const { None }; N]` 内联常量块 = 非 Copy 元素
@@ -1000,16 +1190,18 @@ static mut CBOX_SEQ: u32 = 0;
 
 /// cbox 轮 2 审计 [5]：gen-2 launcher 重启 init 窗截止（MONOTONIC 时刻，
 /// 0 = 无窗）。重启装配 Ok 后 gen-2 立即重入 init（icons APP_LIST →
-/// layout 装载 → cbox init_flush），持自有 fs dup 发 RPC；app_supervise
+/// layout 装载 → cbox init_flush——对账本 CBOX.LOG 的读改写）；app_supervise
 /// 的 sole 门（表空 = 无并发 fs client）**看不见这个 init**——窗内最后活
-/// app 死亡走死亡排液的话，`cbox_drain_stale(FS_A)` 会把 gen-2 在途应答
-/// 当陈旧帧吃掉（fsproto 单应答队列共享面——一切 fs client 是同一端点
-/// 的 dup）。窗内抑制死亡排液的 fs 写面（`cbox rec` eco 面照发，记录留
-/// 内核 RAM 表延后下个安全窗——与多 app 形同语义）。无 init-done 信号
-/// 可依，时间界是唯一可执法面；帽值见 [`LAUNCHER_INIT_CAP_NS`]。launcher
-/// 死亡时清零——此后队列里的在途应答就是死者孤儿，drain_stale 吃它们
-/// 正是本义。boot 形不设窗：装配先于稳态 loop（app_supervise 首轮时
-/// gen-1 init 早已完成），结构上无交叠。
+/// app 死亡走死亡落账的话，就是两个写者同时对账本做读改写（后写的盖掉
+/// 先写的：内核表已排空的记录就此丢）。fs 私有应答通道刀（2026-11-30）
+/// 之前这里还有第二重理由——死亡面的「陈旧应答排空」会把 gen-2 的在途
+/// 应答当陈旧帧吃掉；应答各走各的通道、写事务一次只许一个之后那一重
+/// 没有了，窗只为账本写者不交叠而留。窗内抑制死亡落账的 fs 写面
+/// （`cbox rec` eco 面照发，记录留内核 RAM 表延后下个安全窗——与多 app
+/// 形同语义）。无 init-done 信号可依，时间界是唯一可执法面；帽值见
+/// [`LAUNCHER_INIT_CAP_NS`]。launcher 死亡时清零。boot 形不设窗：装配
+/// 先于稳态 loop（app_supervise 首轮时 gen-1 init 早已完成），结构上无
+/// 交叠。
 static LAUNCHER_INIT_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 /// init 窗帽：10s = init 现实毫秒级面 + 两个数量级余量；到点自动失效
@@ -1131,7 +1323,7 @@ fn run_rootfs_child(console: Handle) {
         let n = 5 + m;
         line[5..n].copy_from_slice(&why[..m]);
         line[n] = b'\n';
-        send_retry(console, line.as_ptr(), n + 1);
+        let _ = send_retry(console, line.as_ptr(), n + 1);
     };
     // SAFETY: boot 后本进程独占步进窗；顺序写/读，单线程（G-eco-c 同款口径）。
     let step: &mut [u8] = unsafe {
@@ -1170,10 +1362,9 @@ fn run_rootfs_child(console: Handle) {
     // SDK-1a §1.2：bsh 几何记账（延后拉起重排）。None = 归档无 bin/bsh
     // （走查尾兜底关 fs 端点按原序执行）；Some((data_off, data_len)) = 主
     // 走查只记几何，spawn 挪到走查毕 app 批之后（见尾段）——app 批的 fs
-    // 授能要 fs_a_h 仍持，而原 arm 内「spawn Ok 后关 fs_a_h」把 bsh 定为
-    // fs_a 队列唯一读者（防回复混流），app 批必须排它前面才拿得到安全
-    // 端点（fsproto 严格串行无请求号，双读者 = 应答偷取——C-1 刀 3
-    // stdhello 预拉同款机制性论证）。重复 `bin/bsh` 条目防重入 =
+    // 授能要 fs_a_h 仍持，而原 arm 内「spawn Ok 后关 fs_a_h」；当年的第二
+    // 条理由（把 bsh 定为 fs_a 队列唯一读者防回复混流）自应答私有化之后
+    // 已不是约束（见 [`FS_A`] 头注），次序保留为零漂移。重复 `bin/bsh` 条目防重入 =
     // is_some() 判重（H_BSH_STDIN 单用 handle 的死值自陷面由「只记几何
     // 不 spawn」根除；重复条目 = 可见降级，较旧双 spawn 是小收紧）。
     let mut bsh_geom: Option<(u64, u64)> = None;
@@ -1214,6 +1405,7 @@ fn run_rootfs_child(console: Handle) {
                 intent: 0,
                 force_eager: true,
                 env: &[],
+                boot_role: true,
             },
         ) {
             Ok(_child) => {
@@ -1283,6 +1475,7 @@ fn run_rootfs_child(console: Handle) {
                 intent: 0,
                 force_eager: true,
                 env: &[],
+                boot_role: true,
             },
         ) {
             Ok(_child) => {
@@ -1346,6 +1539,7 @@ fn run_rootfs_child(console: Handle) {
                 intent: 0,
                 force_eager: false, // demand 路（simbattery 同款；pager 供页）
                 env: &[],
+                boot_role: false,
             },
         ) {
             Ok(_child) => {
@@ -1373,6 +1567,7 @@ fn run_rootfs_child(console: Handle) {
                 intent: 0,
                 force_eager: false, // demand 路（simbattery 同款；pager 供页）
                 env: &[],
+                boot_role: false,
             },
         ) {
             Ok(_child) => {
@@ -1416,22 +1611,37 @@ fn run_rootfs_child(console: Handle) {
     let mut guifbd_fx_a: Handle = 0;
     if berry_vmo_get_size(H_FB, &mut msz) != 0 {
         eco_skip(b"fb absent");
+    } else if gui_off() {
+        // CLI/GUI 分离：帧缓存在席但产品说不要 GUI（rootfs 内 `gui = false`）——
+        // 与 fb absent 同形的可见降级；present_cli/hdi_cli 留 0 → wmd/gfxdemo/
+        // launcher 三臂门自然不启。fb VMO/info/pipe 三插留表（v1 常驻泄漏政策
+        // ——内核侧 fbpipe 转发 best-effort，无端不阻塞串口主路；屏面停在
+        // 装载器最后一帧，命令行在串口）。
+        eco_skip(b"gui off");
     } else if let Some((data_off, data_len)) = cpio_find(H_ROOTFS, b"bin/guifbd") {
         // 两对 (本端, 交接端)：客户端端本表留（下方 gfxdemo arm 消费），
         // 服务端端随 env 块迁移（fs_b/net_b 先例同款交接端形态）。
         let (p_cli, present_srv) = channel_pair();
         let (h_cli, hdi_srv) = channel_pair();
         let (fbx_a, fbx_b) = channel_pair();
-        // B1：fbinfo 72B 快照（监督重启再生源——必须在 spawn 前：extras[0]
-        // take 后 H_FBINFO 即离本表）。读败 = boot 授能契约破（H_FB 在席相
-        // H_FBINFO 必在且可读——H_PRESSURE 探针同口径 trap）。
+        // B1：fbinfo 整页快照（监督重启再生源——必须在 spawn 前：extras[0]
+        // take 后 H_FBINFO 即离本表）。开机双模式契约 §5：读长 72 → 整页 4096；
+        // 旧内核 72B 页读整页失败则回退读前 72B（余零 = guifbd 侧「缺域读零」
+        // 旧形），两读都败 = boot 授能契约破（H_FB 在席相 H_FBINFO 必在且可读
+        // ——H_PRESSURE 探针同口径 trap）。
         // SAFETY: boot 期一次性写（稳态监督路只读——单线程不交叠）。
         if berry_vmo_read(
             H_FBINFO,
             core::ptr::addr_of_mut!(GUIFBD_FBINFO_SNAP) as *mut u8,
             0,
-            72,
+            FBINFO_PAGE,
         ) != 0
+            && berry_vmo_read(
+                H_FBINFO,
+                core::ptr::addr_of_mut!(GUIFBD_FBINFO_SNAP) as *mut u8,
+                0,
+                FBINFO_LEGACY_LEN,
+            ) != 0
         {
             trap();
         }
@@ -1457,6 +1667,7 @@ fn run_rootfs_child(console: Handle) {
                 intent: 0,
                 force_eager: true,
                 env: &[],
+                boot_role: true,
             },
         ) {
             Ok(child) => {
@@ -1527,8 +1738,17 @@ fn run_rootfs_child(console: Handle) {
     // （「任何链断 → 自陷被杀」同口径，标记缺失 = smoke FAIL 兜底）。
     // 探针过即臂起稳态观测（AM-2e 消费沿门——消费点见 `_start` 稳态
     // loop 的 PRESSURE_ARMED poll 块）。
-    if berry_vmo_get_size(H_FB, &mut msz) == 0 {
-        if berry_object_signal(H_PRESSURE, 0, 0) != 0 {
+    // v4 刀3（boot gifts 解耦 GOP）：门 rootfs 相 + 槽位相感知（内核侧
+    // 压力/版本已迁出 fb 相——rootfs 相无条件在表）。判相 = H_FB 探针
+    // （槽 5 类型即真值：fb VMO → 8/9；压力 Event → 5/6）。裸相（无
+    // rootfs，槽 2 = endB2 通道）整段跳过 = 原惯例零漂移。
+    if berry_vmo_get_size(H_ROOTFS, &mut msz) == 0 {
+        let fb_phase = berry_vmo_get_size(H_FB, &mut msz) == 0;
+        let h_pressure: Handle = if fb_phase { H_PRESSURE } else { 0x0001_0005 };
+        let h_ver: Handle = if fb_phase { H_VER } else { 0x0001_0006 };
+        H_PRESSURE_EFF.store(h_pressure as u32, Ordering::Relaxed);
+        H_VER_EFF.store(h_ver as u32, Ordering::Relaxed);
+        if berry_object_signal(h_pressure, 0, 0) != 0 {
             trap();
         }
         PRESSURE_ARMED.store(1, Ordering::Relaxed);
@@ -1548,8 +1768,9 @@ fn run_rootfs_child(console: Handle) {
     // 扰动（上一块同款门形）；结构链断（读败/任一侧解析败/烙印缺席）
     // = trap（「任何链断 → 自陷被杀」口径——vmo_read 拒即第 9 插接线
     // 漂移，H_PRESSURE 探针同形）。
-    if berry_vmo_get_size(H_FB, &mut msz) == 0 {
-        ver_check(console);
+    if H_VER_EFF.load(Ordering::Relaxed) != 0 {
+        let h_ver: Handle = H_VER_EFF.load(Ordering::Relaxed) as Handle;
+        ver_check(console, h_ver);
     }
     // ---- GUI-5：gui-wmd（窗口管理守护）预拉——紧随 guifbd arm、gfxdemo
     // arm 之前（ADR #61 呈现/策略分离：权威窗口表 + present/hdi 双域透传
@@ -1709,6 +1930,11 @@ fn run_rootfs_child(console: Handle) {
     // inputpoll 面静默降级（input_h()==0 → "input: absent"）。
     if berry_vmo_get_size(H_MMIO, &mut msz) != 0 {
         eco_skip(b"mmio absent");
+    } else if gui_off() {
+        // CLI/GUI 分离：GUI 服务关 → 输入守护也不拉。静默——降级行由 guifbd 臂
+        // 的 `eco: gui off` 统一点名，本臂不重复打。INPUT_A 留 0 → bsh
+        // inputpoll 面「input: absent」、launcher 的 input gift 截断，与 inputd
+        // 缺席形同口径。
     } else if let Some((data_off, data_len)) = cpio_find(H_ROOTFS, b"bin/gui-inputd") {
         let (in_a, in_b) = channel_pair();
         // GUI-5 推送端追加（fsmgr fgifts 条件切片同款）：WMD_PUSH_B 非 0 =
@@ -1740,6 +1966,7 @@ fn run_rootfs_child(console: Handle) {
                 intent: 0,
                 force_eager: true,
                 env: &[],
+                boot_role: true,
             },
         ) {
             Ok(child) => {
@@ -1792,7 +2019,13 @@ fn run_rootfs_child(console: Handle) {
     // 缺失 = smoke FAIL 兜底）。**不 ps_reg**（thr 先例注记——瞬态验收件
     // 不入账，PS ok n= 零漂移）。
     if wm_cli != 0 {
-        if let Some((data_off, data_len)) = cpio_find(H_ROOTFS, b"bin/gfxdemo") {
+        // 开机双模式 §5.2/§9（任务书 V5）：**生产形不拉 gfxdemo**——直接走下方
+        // 「cpio 缺 gfxdemo」分支（回收 wm_cli、`WMD_CLI_DUP` 留给启动器装配），
+        // `FBSERVE ok` 到 `LAUNCH ok` 之间 17 到 18 秒的图形自检与屏上测试图随之
+        // 消失。ktest 形（`noktest` 缺席）照旧拉起并阻塞 reap（smoke-image 与
+        // gui8-smoke 的 `GFX ok`/`GFXF ok` 断言面不变）。
+        let gfxdemo = if prod_form() { None } else { cpio_find(H_ROOTFS, b"bin/gfxdemo") };
+        if let Some((data_off, data_len)) = gfxdemo {
             match spawn_rootfs_elf(
                 H_ROOTFS,
                 &SpawnSpec {
@@ -1814,6 +2047,7 @@ fn run_rootfs_child(console: Handle) {
                     intent: 0,
                     force_eager: false,
                     env: &[],
+                    boot_role: false,
                 },
             ) {
                 Ok(child) => {
@@ -1875,10 +2109,14 @@ fn run_rootfs_child(console: Handle) {
     // ——此后 fsmgr 是 vblk 唯一 client，串行 RPC 无回复抢答面（A-5 语义
     // 零漂：fsmgr 仍只见「已过门」端点，boot 序不变）。未过门 → close 止
     // 损 + blk_cli=0 → fsmgr gift 三元（RAM-only 降级）。
+    // 开机双模式 §9（任务书 V5）：生产形走只读探针 [`blk_probe`]（读 LBA0 印章扇区、
+    // 验应答链回填——不写用户盘），`BLKD ok` 与 BLK_OK 语义不变（数据盘在位 = vblk
+    // 应答读）；ktest 形照旧写 LBA5 读回对拍（smoke 断言面零漂）。
     if blk_cli != 0 {
-        match blk_selftest(blk_cli) {
+        let probe = if prod_form() { blk_probe(blk_cli) } else { blk_selftest(blk_cli) };
+        match probe {
             Ok(()) => {
-                send_retry(console, BLKD_OK.as_ptr(), BLKD_OK.len());
+                let _ = send_retry(console, BLKD_OK.as_ptr(), BLKD_OK.len());
                 // 数据盘在位旗（GUI-8 R1 判别器 v2）：真 virtio-blk 应答写读
                 // LBA5 过才达此（EFI 冻结相 usb-storage 非 vblk 域，自验即
                 // 拒 eco: blkd write → 恒 0）。
@@ -1947,10 +2185,13 @@ fn run_rootfs_child(console: Handle) {
                 intent: 0,
                 force_eager: true,
                 env: &[],
+                boot_role: true,
             },
         ) {
             Ok(_) => {
                 ps_reg(b"fsmgr", psp::STATE_ALIVE, 0); // 拉起即常驻（FAT 降级不影响活性）
+                // 开机事件环的 SYS_FS 由 fsmgr 自己在就绪点投（它经 SpawnSpec.boot_role
+                // 持角色；svcmgr 无进程面，在这里投恒 -EACCES）。
                 fs_a_h = fs_a;
                 fs_client = fs_dup;
                 // blk_cli 已被 take 迁移（旧值必 -EBADF，勿关）——清零防
@@ -1981,18 +2222,34 @@ fn run_rootfs_child(console: Handle) {
     // ---- cbox 刀 2：电池自检落账（battery）——fsmgr Ok 后、launcher 前的机械
     // 唯一 fs client 窗（fs 端点集刚建：本表持 fs_a_h/fs_client；vnet 已起
     // 〔F122 前移臂，vblk 后〕但 gift 面＝net_b 单枚零 fs 端，能力模型下结构性
-    // 不可发 fsproto 请求；launcher/app 未起——fsproto 严格串行无请求号，
-    // 机制性排除交叠非时序赌目；论证前提随 F122 滚新：保护事实从「vnet
-    // 未起」升格为「vnet 零 fs 端持有」的端点持有性形态）。期望 n≥1（boot
+    // 不可发 fsproto 请求；launcher/app 未起——机制性排除交叠非时序赌目
+    // （应答私有化之后交叠也不再混流，窗口次序保留）；论证前提随 F122
+    // 滚新：保护事实从「vnet 未起」升格为「vnet 零 fs 端持有」的端点
+    // 持有性形态）。期望 n≥1（boot
     // 期 rogue 自验件确定性 fault 在册）；fs
     // 缺席形 fs_client==0 = eco 降级行、不发标记；RAM-only 形（EFI 冒烟
     // 路）fsmgr 照起：账本落 RAM 树、标记照发——盘面真值验收走主路
     //（spec 验证节）。----
     if fs_client != 0 {
-        match cbox_flush(fs_client, false) {
+        match cbox_flush(fs_client) {
             Ok(n) => cbox_ok_line(console, n),
             Err(_) => eco_line(console, b"cbox bat"),
         }
+    }
+    // —— 开机双模式 §5.3/§9（任务书 V5）：生产形的 `.bap` 入表 + bsh 几何记账——
+    //    纯目录扫描 [`cpio_catalog_scan`]，在 launcher_assemble **之前**同步跑（毫秒
+    //    级）：走查整段不跑后 `APP_SLOTS_TBL`/`APP_ACCOUNT_N` 的落值改由此处承担
+    //    （稳态 `app_serve_list` 每次 APP_LIST 自带 bap_scan，不依赖 app 批的 ui
+    //    入册——桌面图标数据源只认这两件）。ktest 形照旧由下方走查循环收集。
+    //    扫描失败（vmo 读败/cpio 畸形）= eco 行续走：已入表的槽照用、bsh 不拉起，
+    //    桌面照装配（坏归档不该连坐桌面）。
+    if prod_form() {
+        match cpio_catalog_scan(step, cap, apps, &mut app_n) {
+            Ok(g) => bsh_geom = g,
+            Err(why) => eco_skip(why),
+        }
+        // SAFETY: 单线程，扫描毕一次性落值（下方走查毕同值再写一次，无害）。
+        unsafe { APP_ACCOUNT_N = app_n; }
     }
     // （F122 收敛：vnet／gui-inputd 旧位预拉臂已删——P1-1 前移臂（vblk 后）
     // 与 GUI-4 段②前移臂（wmd 后）为正源；旧位双臂致每次 boot 双拉
@@ -2068,9 +2325,9 @@ fn run_rootfs_child(console: Handle) {
     // ---- C-1 刀 3：stdhello 预拉起——vnet 之后、主走查（bsh spawn）前 ----
     // 原 arm 位置（名序 stdhello 在 bsh/hexyl 后）与 bsh 启动自验（fs 自验
     // PUT/GET + FAT/FATW 链 = 秒级多轮 RPC）并发共用 fs 通道 = 回复混流面
-    // （fsproto 严格串行、无请求号——两客户交叠请求即跨客户错配，断言炸
-    // = FAIL）。预拉到 bsh spawn 前 = fs_a 队列本窗口单活跃客户（机制性
-    // 排除交叠，非时序赌注——「标记不得建立在竞速上」）。fs gift = fs_a
+    // （当年的机制事实：两客户交叠请求即跨客户错配，断言炸 = FAIL——fs
+    // 私有应答通道刀之后应答各走各的通道，不再混流）。预拉到 bsh spawn
+    // 前的次序保留（标记次序零漂移）。fs gift = fs_a
     // 的 SEND|RECV 新 dup，gifts [rootfs dup, fs 端]（gift[3] 位语义同
     // bsh，libc `fs_h()` 消费；rootfs 位占位兼 gift[1] 在位约束）；
     // fs_a_h==0（fsmgr 未起）→ 三元 gift，stdhello 自降级（FILE skip 行，
@@ -2079,7 +2336,10 @@ fn run_rootfs_child(console: Handle) {
     // 旗在此声明兼立（spawn Err 也不给 walk arm 双拉口——bsh_spawned
     // 同款纪律；恒真到 walk arm = 预拉必然先于 walk 执行）。
     let stdhello_spawned = true;
-    if let Some((data_off, data_len)) = cpio_find(H_ROOTFS, b"bin/stdhello") {
+    // 开机双模式 §9（任务书 V5）：生产形整段不跑（stdhello 阻塞 reap + EXIT ok
+    // 是自检件；ktest 形照旧）。
+    let stdhello = if prod_form() { None } else { cpio_find(H_ROOTFS, b"bin/stdhello") };
+    if let Some((data_off, data_len)) = stdhello {
         // d-3b 同款：feeder 泵 64B 确定性 pattern + EOF（read_to_end 残段
         // 缓冲面的活证）。
         const STDIN_DATA: [u8; 64] =
@@ -2113,6 +2373,7 @@ fn run_rootfs_child(console: Handle) {
                 intent: 0,
                 force_eager: false,
                 env: &[],
+                boot_role: false,
             },
         ) {
             Ok(child) => {
@@ -2124,7 +2385,7 @@ fn run_rootfs_child(console: Handle) {
                     Err(()) => eco_skip(b"exit reap"),
                     Ok(0) => {
                         ps_exit(b"stdhello", 0);
-                        send_retry(console, EXIT_OK.as_ptr(), EXIT_OK.len());
+                        let _ = send_retry(console, EXIT_OK.as_ptr(), EXIT_OK.len());
                     }
                     Ok(c) => {
                         ps_exit(b"stdhello", c);
@@ -2147,14 +2408,19 @@ fn run_rootfs_child(console: Handle) {
         }
     }
     // ---- C-2a：uutils core 家族单子验收（`U1 ok` = rootfs 相第 25 标记）。
-    // stdhello 预拉同窗口的 fs 串行纪律：每子 EOF + 阻塞 reap 后才起下一
-    // 个（单活跃客户——fsproto 严格串行无请求号，交叠即混流；bsh arm 在
-    // 本 arm 之后，其 fs 自验与本窗口零交叠）。fsmgr 未起（fs_a_h==0）→
+    // stdhello 预拉同窗口的串行次序：每子 EOF + 阻塞 reap 后才起下一个
+    // （当年是单活跃客户纪律——交叠即混流；应答私有化之后并发也不混流，
+    // 次序保留为标记次序与资源峰值零漂移；bsh arm 在本 arm 之后）。fsmgr 未起（fs_a_h==0）→
     // 静默跳过（rootfs 相 fsmgr 链断本就该 FAIL——U1 缺失 loud）。
-    if fs_a_h != 0 && u1_selftest(console, fs_a_h) {
-        send_retry(console, U1_OK.as_ptr(), U1_OK.len());
+    // 开机双模式 §9（任务书 V5）：生产形整段不跑 uutils 自验（`U1 ok`）。
+    if !prod_form() && fs_a_h != 0 && u1_selftest(console, fs_a_h) {
+        let _ = send_retry(console, U1_OK.as_ptr(), U1_OK.len());
     }
-    while pos < cap {
+    // 开机双模式 §5.3（任务书 V5）：生产形走查循环一次不进——hello/hexyl/
+    // simbattery/vprobe/devmgr 五个 spawn 臂与 .bap 收集臂全在体内；.bap 入表
+    // 与 bsh 几何改由上方 launcher 装配前的 [`cpio_catalog_scan`] 同步承担。
+    // ktest 形（`!prod_form()`）循环体逐字零漂。
+    while !prod_form() && pos < cap {
         let want = ((cap - pos).min(step.len() as u64)) as usize;
         if berry_vmo_read(H_ROOTFS, step.as_mut_ptr(), pos, want) != 0 {
             eco_skip(b"vmo_read failed");
@@ -2184,12 +2450,13 @@ fn run_rootfs_child(console: Handle) {
                             intent: 0,
                             force_eager: false,
                             env: &[],
+                            boot_role: false,
                         },
                     ) {
                         // hello 常驻（10s 周期睡眠不回收）——入账。
                         Ok(_) => {
                             ps_reg(b"hello", psp::STATE_ALIVE, 0);
-                            send_retry(console, ECO_OK.as_ptr(), ECO_OK.len());
+                            let _ = send_retry(console, ECO_OK.as_ptr(), ECO_OK.len());
                             // X-6 观测行（hello = 最小 demand bin）。
                             x6_mark(console)
                         }
@@ -2201,8 +2468,8 @@ fn run_rootfs_child(console: Handle) {
                 } else if name == "bin/stdhello" {
                     // C-1 刀 3：预拉段（vnet 后、walk 前）已 spawn + 阻塞
                     // reap + EXIT ok——fs gift 单客户窗口须在 bsh spawn 前
-                    // （fsproto 无请求号，与 bsh 启动自验并发 = 回复混流），
-                    // 见预拉段注。本 arm 退役为跳过；旗未立 = 预拉段被跳过
+                    // （当年的理由是与 bsh 启动自验并发会回复混流；应答私有化
+                    // 之后不再混流，次序保留），见预拉段注。本 arm 退役为跳过；旗未立 = 预拉段被跳过
                     // 的对抗面，可见降级行。
                     if !stdhello_spawned {
                         eco_skip(b"stdhello not pre-pulled");
@@ -2256,11 +2523,15 @@ fn run_rootfs_child(console: Handle) {
                             // <0.5MiB 且终验后即 reap——128MiB 预算内零险。
                             force_eager: true,
                             env: &[],
+                            boot_role: false,
                         },
                     ) {
                         Err(()) => eco_skip(b"elf bad"),
                         Ok(child) => {
-                            verify_hexyl(out_s, console);
+                            // hp 传入 = 等 EOF 同等 TERMINATED（GUI 根修第二轮 V-2
+                            // 同形）。急装子（上方 force_eager: true）没有分页面，
+                            // EOF 超帽不踢门、直接降级（见 verify_hexyl 头注）。
+                            verify_hexyl(out_s, console, child.hp);
                             // Plan B：终验后 best-effort 回收（Err 静默跳过——
                             // HEXYL ok 语义只锚定输出面，不叠回收成败；30s 帽
                             // 内 EOF 已收 = 子进程退出在即，常态瞬回）。
@@ -2279,9 +2550,10 @@ fn run_rootfs_child(console: Handle) {
                     // 只记包内几何（data_off/data_len），spawn 整体挪到走查毕
                     // app 批之后的 `if let Some((off, len)) = bsh_geom` 段
                     // （原 arm 体逐字迁居，gift 拓扑注释随行）——app 批要给
-                    // app 装 fs gift，结构性拿不到安全端点（原 arm spawn Ok
-                    // 后关 fs_a_h = bsh 自此是 fs_a 队列唯一读者），裁「app
-                    // 批前移、bsh 延后」。重复 `bin/bsh` 条目 = 可见降级。
+                    // app 装 fs gift，结构性拿不到 dup 源（原 arm spawn Ok 后
+                    // 关 fs_a_h；「bsh 自此是 fs_a 队列唯一读者」是当年的第二
+                    // 条理由，应答私有化后已不成立），裁「app 批前移、bsh
+                    // 延后」照旧。重复 `bin/bsh` 条目 = 可见降级。
                     if bsh_geom.is_some() {
                         eco_skip(b"bsh dup");
                     } else {
@@ -2333,6 +2605,7 @@ fn run_rootfs_child(console: Handle) {
                                 intent: 0,
                                 force_eager: false,
                                 env: &[],
+                                boot_role: false,
                             },
                         ) {
                             Ok(_) => ps_reg(b"simbattery", psp::STATE_ALIVE, 0),
@@ -2349,8 +2622,8 @@ fn run_rootfs_child(console: Handle) {
                     // arm 在 rootfs 相必过——新内核下 handle 恒在）。reap
                     // Err → 降级行（标记锚 vprobe 输出不受 reap 成败影响，
                     // hexyl best-effort 同口径）；Ok(_) 码不判（vprobe 断言
-                    // 失败走 trap——fault 杀码 0，码无区分度，诊断靠 vprobe
-                    // 自打 bad regs 行）。mkcpio 名序 vprobe 末位（v > s）
+                    // 失败走 trap——fault 杀退出码 -14，码不分故障种类，诊断
+                    // 靠 vprobe 自打 bad regs 行）。mkcpio 名序 vprobe 末位（v > s）
                     // ——stdhello 预拉段的阻塞 reap 在 walk 前，只延迟不挡
                     // 本 arm。
                     let mut msz = 0u64;
@@ -2374,6 +2647,7 @@ fn run_rootfs_child(console: Handle) {
                                 intent: 0,
                                 force_eager: false,
                                 env: &[],
+                                boot_role: false,
                             },
                         ) {
                             Ok(child) => {
@@ -2422,6 +2696,7 @@ fn run_rootfs_child(console: Handle) {
                                 intent: 0,
                                 force_eager: false,
                                 env: &[],
+                                boot_role: false,
                             },
                         ) {
                             Ok(child) => {
@@ -2472,7 +2747,13 @@ fn run_rootfs_child(console: Handle) {
                                     Some(l) => l,
                                     None => bad_reply(&mut rep),
                                 };
-                                send_retry(q_a, rep.as_ptr(), rl);
+                                // 对端 DEAD（devmgr 未收应答即退，send_retry
+                                // 返 false）：应答丢弃 + 可见降级行，续走 ③
+                                // reap/收口——自验臂不静默、也不为一个自检件
+                                // 自陷。
+                                if !send_retry(q_a, rep.as_ptr(), rl) {
+                                    eco_note(console, b"devmgr reply");
+                                }
                                 // ③ 阻塞 reap（vprobe 同款——枚举报告已由
                                 // devmgr 自打到 console，reap 只收尸；Err →
                                 // 降级行不阻 walk）。
@@ -2500,21 +2781,10 @@ fn run_rootfs_child(console: Handle) {
                     // id 域/BAP_MAX/槽满 = 可见降级不炸 svcmgr（单 app 坏不
                     // 连坐）。BAP_MAX 双端执法（mkapp 生产侧 + 本消费侧同值
                     // ——berry-manifest 单源，a-3 对抗审查 U2）。
-                    let id = &name[4..name.len() - 4]; // ASCII 前后缀剥除
-                    if id.is_empty() {
-                        eco_skip(b"app id empty");
-                    } else if id.len() > ID_MAX {
-                        eco_skip(b"app id long");
-                    } else if data_len > BAP_MAX as u64 {
-                        eco_skip(b"app bap big");
-                    } else if app_n >= APP_SLOTS {
-                        eco_skip(b"app too many");
-                    } else {
-                        apps[app_n].id[..id.len()].copy_from_slice(id.as_bytes());
-                        apps[app_n].id_len = id.len();
-                        apps[app_n].bap_off = data_off;
-                        apps[app_n].bap_len = data_len;
-                        app_n += 1;
+                    // 开机双模式 §5.3（任务书 V5）：收集体抽成 [`bap_collect`]——与生产形
+                    // 的 [`cpio_catalog_scan`]（走查不跑时的同源收集）共用一份守卫。
+                    if let Err(why) = bap_collect(name[4..name.len() - 4].as_bytes(), data_off, data_len, apps, &mut app_n) {
+                        eco_skip(why);
                     }
                 }
                 pos = next;
@@ -2575,7 +2845,16 @@ fn run_rootfs_child(console: Handle) {
     // app 为 fs_a 队列唯一活动客户端：app_launch 对 console=true 阻塞
     // reap、console=false collect_eof+reap，任一时刻至多一个 app 存活
     // 发 fs RPC）。
-    if app_n > 0 {
+    // 开机双模式 §5.3（任务书 V5）：生产形 app 批整体不跑——p3_sig_guard
+    // （berry-verify 预检）、app_launch 守卫链与 [ui] 入册记账行、非 ui app
+    // 拉起与 reap、`APP ok n=`/`APPUI ok n=` 全部缺席；逐臂副作用读码结论：
+    // 零稳态依赖（桌面图标数据源 = APP_SLOTS_TBL + APP_ACCOUNT_N，serve 期
+    // app_serve_list 自带 bap_scan/ui 入窗；见 services-report 依赖表）。
+    // CLI/GUI 分离注：本批不受 `gui_off()` 管——ktest 形下它仍是自检批：[ui] 槽
+    // 只入册不拉起（拉起权归 launcher，GUI 关即 launcher 不在、无人拉），非 ui
+    // 的控制台 app 照由本批拉起并验退出码。与无帧缓冲拓扑同口径（那一拓扑下
+    // 本批照跑）；「GUI 关不拉 GUI」的承诺面 = 五个 GUI 服务预拉臂（生产形）。
+    if app_n > 0 && !prod_form() {
         let mut ok = 0usize;
         // GUI-7：ui 面独立谓词（与拉起成败解耦——失败隔离两方向：ui 元数据
         // 坏不拦拉起、拉起坏不抹 ui 验证；Absent 不计入 decl）。
@@ -2597,6 +2876,8 @@ fn run_rootfs_child(console: Handle) {
                 console,
                 fs_a_h,
                 true, // 裁决 B：boot 批 [ui] app 入册不拉起（头注/W4-RECON §1.7）
+                // 回读等待门只作用于开机批（fw_cfg `opt/berry/itwait` 经 env bit3）。
+                IT_WAIT_ON.load(Ordering::Relaxed),
                 &apps[i].id[..apps[i].id_len],
                 apps[i].bap_off,
                 apps[i].bap_len,
@@ -2609,7 +2890,7 @@ fn run_rootfs_child(console: Handle) {
             // app 串行收口，`APP ok n=` 谓词 = 拉起 ∧ 退出真码 0 不变；
             // killed=false：boot 批无预期击杀形，collect_eof/reap 原样）。
             let launched = match tail {
-                Some(t) => app_reap_tail(console, t, false),
+                Some(t) => app_reap_tail(console, t, false, false),
                 None => launched,
             };
             if launched {
@@ -2640,7 +2921,7 @@ fn run_rootfs_child(console: Handle) {
             line[w] = b'0' + (ok % 10) as u8;
             w += 1;
             line[w] = b'\n';
-            send_retry(console, line.as_ptr(), w + 1);
+            let _ = send_retry(console, line.as_ptr(), w + 1);
         }
         if ui_decl > 0 && ui_ok == ui_decl {
             // GUI-7（rootfs 相 45→46）：`APPUI ok n=`——ui 面全验过才打
@@ -2658,7 +2939,34 @@ fn run_rootfs_child(console: Handle) {
             line[w] = b'0' + (ui_ok % 10) as u8;
             w += 1;
             line[w] = b'\n';
-            send_retry(console, line.as_ptr(), w + 1);
+            let _ = send_retry(console, line.as_ptr(), w + 1);
+        }
+        // 回读等待门的批尾对账（仅门开时出行——`itwait` 键缺席 = 零行）：
+        // `ITW ok n=<d>` = 开机批全过 ∧ 每枚「等到已退」都走 `it --` 放行支 ∧ ≥1；
+        // 否则 `ITW miss w=<w> d=<d> to=<t>`。行名避开裸相 `WAIT ok`。
+        if IT_WAIT_ON.load(Ordering::Relaxed) {
+            let w0 = IT_WAIT_N.load(Ordering::Relaxed);
+            let d0 = IT_DASH_N.load(Ordering::Relaxed);
+            let t0 = IT_WAIT_TO.load(Ordering::Relaxed);
+            let mut line = [0u8; 64];
+            let mut n;
+            if ok == app_n && w0 == d0 && d0 > 0 {
+                n = b"ITW ok n=".len();
+                line[..n].copy_from_slice(b"ITW ok n=");
+                n = push_dec(&mut line, n, d0 as u64);
+            } else {
+                n = b"ITW miss w=".len();
+                line[..n].copy_from_slice(b"ITW miss w=");
+                n = push_dec(&mut line, n, w0 as u64);
+                line[n..n + 3].copy_from_slice(b" d=");
+                n += 3;
+                n = push_dec(&mut line, n, d0 as u64);
+                line[n..n + 4].copy_from_slice(b" to=");
+                n += 4;
+                n = push_dec(&mut line, n, t0 as u64);
+            }
+            line[n] = b'\n';
+            let _ = send_retry(console, line.as_ptr(), n + 1);
         }
     }
     // ---- app-1 段 a-1：freeze-first 自验（tomb_selftest——APPTOMB 走
@@ -2667,7 +2975,12 @@ fn run_rootfs_child(console: Handle) {
     // → RESUME/RESUMED+PROBED 握手，全过打 `FROZEN ok n=1` + `WAKE ok
     // n=1`（+ 段 b 尾 `TOMB ok n=1`）；判据载体 = lifecycle 通道〔审修
     // H1〕）----
-    tomb_selftest(console, step, mf, icons, views);
+    // 开机双模式 §9（任务书 V5）：生产形不跑 apptomb 一族（FROZEN/WAKE/TOMB 标记
+    // 缺席）；TOMB_TBL 只被本自验读写（tomb_put/tomb_take 头注「唯一调用方」），
+    // 零稳态依赖。
+    if !prod_form() {
+        tomb_selftest(console, step, mf, icons, views);
+    }
 
     // ---- A-2：bsh 拉起（SDK-1a §1.2 延后段——原主走查 arm 体逐字迁居，
     // data_off/data_len 换绑 off/len，其余零改动）----
@@ -2677,14 +2990,16 @@ fn run_rootfs_child(console: Handle) {
     // 键盘行转发对端）** / [2] rootfs VMO READ dup（bsh 的 `run <name>`
     // 流式取 ELF，libc `rootfs_h()` 消费）/ [3] P6 A-1：fs 客户端端（fs_a
     // 的 SEND|RECV dup——`>`/`cat`/`ls` 的 RPC 端，libc `fs_h()`；
-    // fs_client==0 = fsmgr 未起）/ [4] A2-3：netd 服务端端（NET_A 的
-    // SEND|RECV dup——EVS echo server 自验的 RPC 面，libc `netd_h()`；
-    // NET_A==0 = vnet 未起 = EFI/裸拓扑，静默不装）；[7] GUI-4 段②：
+    // fs_client==0 = fsmgr 未起）/ [4] A2-3：netd 共享端（NET_A 的
+    // SEND|RECV dup——libc `netd_h()`：ATTACH 登记与回退态的 RPC 走它；
+    // 登记成功的进程其后的 RPC 与 bsh 的 EVS 自验走各自的私有端点，libc
+    // `netd_cli_h()`；NET_A==0 = vnet 未起 = EFI/裸拓扑，静默不装）；[7] GUI-4 段②：
     // input 客户端端（INPUT_A dup——inputd 未起静默不装，只随 net 后
     // 入列守槽序）。栈 16 页（无 clap
     // 链）。`BSH ok` 由 bsh 自打（自驱自验：内部 `run hexyl` 收齐
     // 2156B——rootfs 相第 8 标记）；prompt/交互为化妆面。此刻拉起 =
-    // app 批已收口，bsh 恢复 fs_a 队列唯一读者（下方 Ok 面关 fs_a_h）。
+    // app 批已收口（下方 Ok 面关 fs_a_h；「bsh 恢复 fs_a 队列唯一读者」
+    // 是当年的理由，应答私有化后只是历史）。
     if let Some((off, len)) = bsh_geom {
         // DUPLICATE 位（P3-1 dup 执法）：本 rootfs_dup 流 bsh 成
         // rootfs_h()——bsh fs_gifts/net_gifts 再 dup 铸孙辈 gift（uu/fat/
@@ -2759,7 +3074,12 @@ fn run_rootfs_child(console: Handle) {
                 mmio_va: 0,
                 intent: 0,
                 force_eager: true,
-                env: &[],
+                // 开机双模式 §9（剥自检）：生产形多导一行 `BERRY_PROD_FORM=1`——bsh 据它
+                // 跳过 boot 自验链直进交互循环（同 `--no-selftest` 机理）。自验链 spawning
+                // 几十个测试子进程、约 45 条串口标记，与启动器装字库抢 CPU；ktest 形照旧
+                // 全链（导空片 = 消息流逐字节零漂）。
+                env: if prod_form() { fontgift::prod_form_lines() } else { &[] },
+                boot_role: false,
             },
         )
         .is_err()
@@ -2786,9 +3106,12 @@ fn run_rootfs_child(console: Handle) {
             ps_reg(b"bsh", psp::STATE_ALIVE, 0);
             // Ok：fs_client/netd_dup/input_dup 已被 take 迁移（旧值必 -EBADF，勿关）；
             // 本表 fs_a 用毕关——bsh 的 dup 与本表别名共享同一 ObjRef 队列，
-            // 关别名只减引用（队列由 bsh 侧撑着），bsh 自此是 fs_a 队列唯一
-            // 读者（防回复混流）。NET_A 是本表常驻别名（vnet 复用，ps/bc 等
-            // 后续消费面），不随 bsh 关闭。fs_client/fs_a_h 的旧「置 0 收尾」
+            // 关别名只减引用（队列由 bsh 侧撑着；「bsh 自此是 fs_a 队列唯一
+            // 读者」是当年的理由，应答私有化后只是历史）。NET_A 是本表常驻别名（留表即留命——保
+            // vnet 服务端端的对端；本表只在 `_start` 的 netd 两自验里收该
+            // 队列，其后不再收——netd_dup 在位时，两自验之后这条队列的读者
+            // 只剩回退到共享端的进程：登记成功的进程在私有端点上收自己的
+            // 应答，bsh 的 EVS 自验也走它的私有端点），不随 bsh 关闭。fs_client/fs_a_h 的旧「置 0 收尾」
             // 随 §1.2 迁居成为死写（本块即函数末语）——删。
             // GUI-8 段②：GUI 形（LAUNCHER_LIVE≠0）fs_a_h 让位 FS_A 常驻
             // 别名（NET_A 先例——app 域 serve fs 授能 + 监督重启源，不随
@@ -2804,8 +3127,86 @@ fn run_rootfs_child(console: Handle) {
     // X-6 观测行（boot 尾点）：走查 + app 批毕——尾窗（simbattery/vprobe/
     // app 批拉页）至此收口。恰 {hello, hexyl, 尾} 三点对齐 bench 冻结词形
     // 契约（stdhello/U1 在首行前 = 黑暗基线不发）；walk 早退降级路径不经
-    // 此（该 boot 本已 FAIL，行数即证据）。
-    x6_mark(console);
+    // 此（该 boot 本已 FAIL，行数即证据）。生产形不打（开机双模式 §9：走查与
+    // app 批都不跑，尾点没有观测对象；`tools/bench.py` 只在自检形消费本行）。
+    if !prod_form() {
+        x6_mark(console);
+    }
+}
+
+/// `.bap` 条目收集（app-0 a-2；开机双模式 §5.3 起为走查臂与生产形
+/// [`cpio_catalog_scan`] 的共用体）：id 域/BAP_MAX/槽满 = `Err(eco 素材)`
+/// 可见降级不炸 svcmgr（单 app 坏不连坐）。`id` = 名剥 `app/` 前缀与 `.bap`
+/// 后缀（ASCII 前后缀剥除由调用方做——两处调用点同式）。BAP_MAX 双端执法
+/// （mkapp 生产侧 + 本消费侧同值——berry-manifest 单源，a-3 对抗审查 U2）。
+fn bap_collect(
+    id: &[u8],
+    data_off: u64,
+    data_len: u64,
+    apps: &mut [AppSlot],
+    app_n: &mut usize,
+) -> Result<(), &'static [u8]> {
+    if id.is_empty() {
+        return Err(b"app id empty");
+    }
+    if id.len() > ID_MAX {
+        return Err(b"app id long");
+    }
+    if data_len > BAP_MAX as u64 {
+        return Err(b"app bap big");
+    }
+    if *app_n >= APP_SLOTS {
+        return Err(b"app too many");
+    }
+    let n = *app_n;
+    apps[n].id[..id.len()].copy_from_slice(id);
+    apps[n].id_len = id.len();
+    apps[n].bap_off = data_off;
+    apps[n].bap_len = data_len;
+    *app_n = n + 1;
+    Ok(())
+}
+
+/// 生产形（`noktest` 在席）的 cpio 目录扫描——从走查里剥出来的**纯收集面**
+/// （开机双模式 §5.3、任务书 V5）：只做走查里两件不 spawn 的事——
+/// `app/*.bap` 入 `APP_SLOTS_TBL`（[`bap_collect`]，桌面图标数据源）与
+/// `bin/bsh` 几何记账（延后拉起段消费；重复条目保首个，走查臂「bsh dup」
+/// 同语义但不打行——生产形零新诊断行）。返回 bsh 几何（归档无 bin/bsh =
+/// `None`）。`Err` = H_ROOTFS 读败 / cpio 畸形（走查同款两因；调用方 eco 行
+/// 续走，已入表的槽照用）。步进窗 `step` 与走查共用（生产形走查不进，零交叠）。
+fn cpio_catalog_scan(
+    step: &mut [u8],
+    cap: u64,
+    apps: &mut [AppSlot],
+    app_n: &mut usize,
+) -> Result<Option<(u64, u64)>, &'static [u8]> {
+    let mut bsh_geom: Option<(u64, u64)> = None;
+    let mut pos = 0u64;
+    while pos < cap {
+        let want = ((cap - pos).min(step.len() as u64)) as usize;
+        if berry_vmo_read(H_ROOTFS, step.as_mut_ptr(), pos, want) != 0 {
+            return Err(b"vmo_read failed");
+        }
+        match berry_loader::cpio_step(&step[..want], pos, cap) {
+            Ok(berry_loader::StepOutcome::End) => break,
+            Ok(berry_loader::StepOutcome::Entry(s)) => {
+                let (name, data_off, data_len, next) =
+                    (s.name, s.data_off, s.data_len, s.next_off);
+                if name == "bin/bsh" {
+                    if bsh_geom.is_none() {
+                        bsh_geom = Some((data_off, data_len));
+                    }
+                } else if name.starts_with("app/") && name.ends_with(".bap") {
+                    // 守卫拒面不打行：生产形桌面优先，坏包静默不入表
+                    // （ktest 形由走查臂打 eco 行）。
+                    let _ = bap_collect(name[4..name.len() - 4].as_bytes(), data_off, data_len, apps, app_n);
+                }
+                pos = next;
+            }
+            Err(_) => return Err(b"cpio bad"),
+        }
+    }
+    Ok(bsh_geom)
 }
 
 // ---- VER（ver-hard 乙侧）：版本身份对拍——kernel sysver VMO（第 9 插
@@ -2950,12 +3351,12 @@ fn ver_push_dec(line: &mut [u8], i: &mut usize, v: u32) {
 /// （生成式条目无条件在档）。零本段自有句柄/映射——H_VER/H_ROOTFS 皆
 /// boot 插入原值恒持不关（H_FB 同款 v1 政策），错误清理 = 链断 trap
 /// 口径即全部。
-fn ver_check(console: Handle) {
+fn ver_check(console: Handle, h_ver: Handle) {
     // SAFETY: boot 后本进程独占三窗；顺序读写，单线程（STEP_WIN 同口径）。
     let vwin: &mut [u8] = unsafe {
         core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(VER_WIN) as *mut u8, VER_WIN_LEN)
     };
-    if berry_vmo_read(H_VER, vwin.as_mut_ptr(), 0, VER_WIN_LEN) != 0 {
+    if berry_vmo_read(h_ver, vwin.as_mut_ptr(), 0, VER_WIN_LEN) != 0 {
         trap();
     }
     let Some((vident, vlevel, vsem)) = ver_parse_vmo(vwin) else {
@@ -3015,7 +3416,7 @@ fn ver_check(console: Handle) {
         ver_push_dec(line, &mut i, bsem.2 as u32);
     }
     line[i] = b'\n';
-    send_retry(console, line.as_ptr(), i + 1);
+    let _ = send_retry(console, line.as_ptr(), i + 1);
 }
 
 // ---- C-3 段①：ps 查询 RPC——拉起账本（表驱动真值源）+ ps_selftest ----
@@ -3113,7 +3514,7 @@ fn ps_selftest(console: Handle) {
         let n = 5 + m;
         line[5..n].copy_from_slice(&why[..m]);
         line[n] = b'\n';
-        send_retry(console, line.as_ptr(), n + 1);
+        let _ = send_retry(console, line.as_ptr(), n + 1);
     };
     let (ps_a, ps_b) = channel_pair();
     let (out_s, out_c) = channel_pair();
@@ -3136,6 +3537,7 @@ fn ps_selftest(console: Handle) {
             intent: 0,
             force_eager: false,
             env: &[],
+            boot_role: false,
         },
     ) {
         Ok(c) => c,
@@ -3175,7 +3577,7 @@ fn ps_selftest(console: Handle) {
         let mut obs = 0u64;
         if berry_object_wait_one(ps_a, SIGNAL_READABLE, now() + PS_CAP_NS, &mut obs) != 0 {
             let m = b"ps: no req\n";
-            send_retry(console, m.as_ptr(), m.len());
+            let _ = send_retry(console, m.as_ptr(), m.len());
             let _ = child.reap();
             if berry_handle_close(ps_a) != 0
                 || berry_handle_close(out_c) != 0
@@ -3201,7 +3603,21 @@ fn ps_selftest(console: Handle) {
     } else {
         bad_reply(&mut rep)
     };
-    send_retry(ps_a, rep.as_ptr(), rl);
+    if !send_retry(ps_a, rep.as_ptr(), rl) {
+        // 对端 DEAD（ps 未收应答即退，send_retry 返 false）：渲染行无从收齐
+        // ——走 no EOF 同款降级收口（标记缺失 = smoke FAIL 兜底）。不静默，
+        // 也不干等 ③ 的 60s 帽（DEAD 不唤醒 READABLE 等待者）。
+        let m = b"ps: peer dead\n";
+        let _ = send_retry(console, m.as_ptr(), m.len());
+        let _ = child.reap();
+        if berry_handle_close(ps_a) != 0
+            || berry_handle_close(out_c) != 0
+            || berry_handle_close(out_s) != 0
+        {
+            trap();
+        }
+        return;
+    }
     // ③ 渲染行收齐（EOF = libc exit 族零长消息，d-3b；帽同 60s）。
     // SAFETY: svcmgr 单线程独占（PS_WIN，HEX_WIN 同纪律）。
     let cap: &mut [u8] = unsafe {
@@ -3224,7 +3640,7 @@ fn ps_selftest(console: Handle) {
             } else {
                 if got + nb2 > cap.len() {
                     let m = b"ps: overflow\n";
-                    send_retry(console, m.as_ptr(), m.len());
+                    let _ = send_retry(console, m.as_ptr(), m.len());
                     let _ = child.reap();
                     if berry_handle_close(ps_a) != 0
                         || berry_handle_close(out_c) != 0
@@ -3245,7 +3661,7 @@ fn ps_selftest(console: Handle) {
         let mut obs = 0u64;
         if berry_object_wait_one(out_s, SIGNAL_READABLE, now() + PS_CAP_NS, &mut obs) != 0 {
             let m = b"ps: no EOF\n";
-            send_retry(console, m.as_ptr(), m.len());
+            let _ = send_retry(console, m.as_ptr(), m.len());
             let _ = child.reap();
             if berry_handle_close(ps_a) != 0
                 || berry_handle_close(out_c) != 0
@@ -3315,7 +3731,7 @@ fn ps_selftest(console: Handle) {
     line[8] = b'0' + (n / 10) as u8;
     line[9] = b'0' + (n % 10) as u8;
     line[10] = b'\n';
-    send_retry(console, line.as_ptr(), line.len());
+    let _ = send_retry(console, line.as_ptr(), line.len());
 }
 
 // ---- C-3 段②：berryctl v0——ver/ps/mem 三子命令自验（`BC ok`） ----
@@ -3331,7 +3747,7 @@ fn eco_note(console: Handle, why: &[u8]) {
     let n = 5 + m;
     line[5..n].copy_from_slice(&why[..m]);
     line[n] = b'\n';
-    send_retry(console, line.as_ptr(), n + 1);
+    let _ = send_retry(console, line.as_ptr(), n + 1);
 }
 
 /// bc ver 应答串（svcmgr 编译期标识——env! 取本 crate 版本；系统级版本
@@ -3406,6 +3822,7 @@ fn bc_run_sub(console: Handle, sub: &[u8], data_off: u64, data_len: u64) -> Opti
             intent: 0,
             force_eager: false,
             env: &[],
+            boot_role: false,
         },
     ) {
         Ok(c) => c,
@@ -3443,7 +3860,7 @@ fn bc_run_sub(console: Handle, sub: &[u8], data_off: u64, data_len: u64) -> Opti
         let mut obs = 0u64;
         if berry_object_wait_one(q_a, SIGNAL_READABLE, now() + BC_CAP_NS, &mut obs) != 0 {
             let m = b"bc: no req\n";
-            send_retry(console, m.as_ptr(), m.len());
+            let _ = send_retry(console, m.as_ptr(), m.len());
             let _ = child.reap();
             if berry_handle_close(q_a) != 0
                 || berry_handle_close(out_c) != 0
@@ -3472,7 +3889,21 @@ fn bc_run_sub(console: Handle, sub: &[u8], data_off: u64, data_len: u64) -> Opti
         },
         None => bad_reply(&mut rep),
     };
-    send_retry(q_a, rep.as_ptr(), rl);
+    if !send_retry(q_a, rep.as_ptr(), rl) {
+        // 对端 DEAD（berryctl 未收应答即退，send_retry 返 false）：渲染行
+        // 无从收齐——走 no EOF 同款降级收口返 None（标记缺失 = smoke FAIL
+        // 兜底；不静默、不干等 ③ 的 60s 帽——ps_selftest 同口径）。
+        let m = b"bc: peer dead\n";
+        let _ = send_retry(console, m.as_ptr(), m.len());
+        let _ = child.reap();
+        if berry_handle_close(q_a) != 0
+            || berry_handle_close(out_c) != 0
+            || berry_handle_close(out_s) != 0
+        {
+            trap();
+        }
+        return None;
+    }
     // ③ 渲染行收齐（EOF = libc exit 族零长消息，d-3b；帽同 60s）。
     // SAFETY: svcmgr 单线程独占（PS_WIN 顺序复用，HEX_WIN 同纪律）。
     let cap: &mut [u8] = unsafe {
@@ -3495,7 +3926,7 @@ fn bc_run_sub(console: Handle, sub: &[u8], data_off: u64, data_len: u64) -> Opti
             } else {
                 if got + nb2 > cap.len() {
                     let m = b"bc: overflow\n";
-                    send_retry(console, m.as_ptr(), m.len());
+                    let _ = send_retry(console, m.as_ptr(), m.len());
                     let _ = child.reap();
                     if berry_handle_close(q_a) != 0
                         || berry_handle_close(out_c) != 0
@@ -3516,7 +3947,7 @@ fn bc_run_sub(console: Handle, sub: &[u8], data_off: u64, data_len: u64) -> Opti
         let mut obs = 0u64;
         if berry_object_wait_one(out_s, SIGNAL_READABLE, now() + BC_CAP_NS, &mut obs) != 0 {
             let m = b"bc: no EOF\n";
-            send_retry(console, m.as_ptr(), m.len());
+            let _ = send_retry(console, m.as_ptr(), m.len());
             let _ = child.reap();
             if berry_handle_close(q_a) != 0
                 || berry_handle_close(out_c) != 0
@@ -3603,7 +4034,100 @@ fn bc_selftest(console: Handle) {
         return;
     }
     // ③ 标记。
-    send_retry(console, b"BC ok\n".as_ptr(), 6);
+    let _ = send_retry(console, b"BC ok\n".as_ptr(), 6);
+}
+
+// ---- 通道 DEAD 错误面清偿：feeder 对端 DEAD 的端到端自验（`FEEDDEAD ok`） ----
+
+/// `bin/fail` 的契约退出码（`user/bins/fail`：`ExitCode::from(42)`——`&&`
+/// 自验的确定性非零退出件；刻意无输出、不读 stdin、起来即退）。
+const FEEDDEAD_EXIT_CODE: i32 = 42;
+
+/// feeder 对端 DEAD 的端到端自验（`FEEDDEAD ok`，2026-11-24 通道 DEAD 错误面
+/// 清偿——berry-exec 的 host 纯面测试只盖决策表，内核落点靠本臂）：拉起
+/// **不读 stdin** 的 `bin/fail`，喂 9 片 × 192B（恰比 CHAN_DEPTH=8 的队列深
+/// 多一片——前 8 片入队、第 9 片必进等待），令「子先退 → 其句柄表 drain
+/// 关掉子端 → 端点 DEAD → feeder 重发得 -EBADSTATE」在真内核上触发。
+///
+/// 断言三件：feeder 终局恰为 `PeerGone`（[`ChildHandles::feed`]——全量入队
+/// 的 `Fed` 说明夹具前提破了：队列没满或子读了 stdin，DEAD 面根本没被走到；
+/// feeder 遇 DEAD 不自陷——撤掉 berry-exec `FeedStep::PeerGone` 臂即 svcmgr
+/// 自杀、其后标记全缺）、`reap` 真码 42（子走完正常退出链，不是被喂死或
+/// 栈穿）、打标记。任一不符打 `FEEDDEAD FAIL <因>`（见 [`feeddead_fail`]）。
+/// 成本：feeder 短轮询 250ms 一步，DEAD 的发现延迟上界一步。
+///
+/// DEAD 何时可见：子进程退出后它的句柄表由内核延迟排水（HT_DRAINQ），读端
+/// 要等这次排水才 DEAD。排水有三个驱动点——idle、yield 切回与 SVC 派发尾
+///（kernel/src/process.rs HT_DRAINQ 块头注）；本臂跑在常驻忙任务的 boot 链
+/// 上，前两处到不了，只靠派发尾那一点——所以本臂同时是派发尾排水的门禁：
+/// 撤掉它，本臂的 BUSY 环把 svcmgr 永久卡在这里，其后的标记全缺。
+///
+/// 账本不入册（hexyl/devmgr 同例——`PS ok n=` 零漂移）；cpio 无 `bin/fail`
+/// （手工裁剪档）静默跳过。夹具选取：取在树源码、契约成文的 `fail`——
+/// 退出码 42 可与缺省 0 值区分（uu 家族的 `bin/true` 退 0 且源码不在树）。
+fn feeddead_selftest(console: Handle) {
+    let Some((data_off, data_len)) = cpio_find(H_ROOTFS, b"bin/fail") else {
+        return;
+    };
+    const FEEDDEAD_STDIN: [u8; 9 * 192] = [0x5a; 9 * 192];
+    let stdin: &[u8] = &FEEDDEAD_STDIN;
+    const FEEDDEAD_OK: &[u8; 12] = b"FEEDDEAD ok\n";
+    match spawn_rootfs_elf(
+        H_ROOTFS,
+        &SpawnSpec {
+            name: b"bin/fail",
+            data_off,
+            data_len,
+            stdout: console,
+            // 32 页：与 bsh 通用执行路跑 `fail` 的现役配置同值（`&&` 自验
+            // 已证该退出码链）——栈穿被杀会伪装成「退出码不符」，本臂的
+            // 判别力该留给 DEAD 面，不赌栈深。
+            stack_pages: 32,
+            stdin_feed: Some(stdin),
+            stdin_handle: None,
+            args: &[],
+            extra_gifts: &[],
+            mmio_vmo: None,
+            mmio_va: 0,
+            intent: 0,
+            force_eager: false,
+            env: &[],
+            boot_role: false,
+        },
+    ) {
+        Err(()) => feeddead_fail(console, b"spawn"),
+        Ok(child) => {
+            // 终局先记后 reap：断言的是 feeder 当时看到的结果。
+            let feed = child.feed;
+            match child.reap() {
+                Ok(c) if c == FEEDDEAD_EXIT_CODE => match feed {
+                    // 子先退 → 端点 DEAD → 重发得 -EBADSTATE：DEAD 面走到了。
+                    FeedStep::PeerGone => {
+                        let _ = send_retry(console, FEEDDEAD_OK.as_ptr(), FEEDDEAD_OK.len());
+                    }
+                    // 全量入队：对端没死（或没满队）——DEAD 面零覆盖，恒绿臂。
+                    FeedStep::Fed => feeddead_fail(console, b"fed not dead"),
+                    // feeder 链断在 berry-exec 里已自陷，到这里不可能。
+                    FeedStep::Trap(_) => feeddead_fail(console, b"trap"),
+                },
+                Ok(_) => feeddead_fail(console, b"exit code"),
+                Err(()) => feeddead_fail(console, b"reap"),
+            }
+        }
+    }
+}
+
+/// 自验臂响亮失败行 `FEEDDEAD FAIL <因>`（成功标记与失败行互斥出现；
+/// `why` ≤ 17 字节）。tools/smoke.sh 与 tools/smoke-smp.sh 的标记轮询见
+/// `FEEDDEAD FAIL` 即红——不等标记超时，失败原因直接在串口上。
+fn feeddead_fail(console: Handle, why: &[u8]) {
+    const PRE: &[u8] = b"FEEDDEAD FAIL ";
+    let mut line = [0u8; 32];
+    line[..PRE.len()].copy_from_slice(PRE);
+    let n = PRE.len() + why.len();
+    line[PRE.len()..n].copy_from_slice(why);
+    line[n] = b'\n';
+    let _ = send_retry(console, line.as_ptr(), n + 1);
 }
 
 // ---- T-1 §2：进程内多线程消费面（`THR ok`） ----
@@ -3631,7 +4155,8 @@ const FRZ_OK: &[u8; 11] = b"FRZ ok n=2\n";
 /// T-1 §2 自验：拉起 thrchild（进程内 thread_create/thread_start/join/
 /// 复启拒面/末线程收口五步链，见其 src/main.rs 头注）——bootstrap 自句柄
 /// 是关键形态：process_start 的 bootstrap 迁移面首次承载 **Process 本体**
-/// （dup 裁权 MANAGE|DUPLICATE——子内 thread_create(self) 的门控来源），
+/// （dup 裁权 MANAGE|DUPLICATE|TRANSFER——子内 thread_create(self) 的门控来源；
+/// TRANSFER 过 process_start 迁移门），
 /// x0 即子表新值。父侧等 TERMINATED → get_exit_code：7 打 `THR ok`，错码
 /// 打 `eco: thr exit <n>`（数字形态超 eco_note 18B 帽，单建行）。
 fn thr_selftest(console: Handle) {
@@ -3663,9 +4188,12 @@ fn thr_selftest(console: Handle) {
         return;
     }
     // bootstrap 自句柄：dup 只紧不松，子拿到的是裁权副本（本表 hp 本体不动
-    // ——wait/get_exit_code 仍走全权原件）。
+    // ——wait/get_exit_code 仍走全权原件）。TRANSFER 须保位：process_start
+    // 迁移前验 RIGHT_TRANSFER（K4 转发权门），缺位即 -13 起不来（THR ok 缺席）。
     let mut boot: Handle = 0;
-    if berry_handle_duplicate(hp, RIGHT_MANAGE | RIGHT_DUPLICATE, &mut boot) != 0 || boot == 0 {
+    if berry_handle_duplicate(hp, RIGHT_MANAGE | RIGHT_DUPLICATE | RIGHT_TRANSFER, &mut boot) != 0
+        || boot == 0
+    {
         eco_note(console, b"thr dup");
         return;
     }
@@ -3705,12 +4233,12 @@ fn thr_selftest(console: Handle) {
         trap(); // 已 TERMINATED 的收口面，非 0 = 内核侧异常，loud
     }
     if code == THR_OK_CODE {
-        send_retry(console, THR_OK.as_ptr(), THR_OK.len());
+        let _ = send_retry(console, THR_OK.as_ptr(), THR_OK.len());
         return;
     }
     if code == THR_FRZ2_CODE {
-        send_retry(console, THR_OK.as_ptr(), THR_OK.len());
-        send_retry(console, FRZ_OK.as_ptr(), FRZ_OK.len());
+        let _ = send_retry(console, THR_OK.as_ptr(), THR_OK.len());
+        let _ = send_retry(console, FRZ_OK.as_ptr(), FRZ_OK.len());
         return;
     }
     // 错码降级行：`eco: thr exit <n>\n`（十进制带符号，i32 全域 ≤ 26B）。
@@ -3738,7 +4266,7 @@ fn thr_selftest(console: Handle) {
         i += 1;
     }
     line[i] = b'\n';
-    send_retry(console, line.as_ptr(), i + 1);
+    let _ = send_retry(console, line.as_ptr(), i + 1);
 }
 
 // ---- G4-2：pager 服务首形消费面（`DPGP ok`，跨进程供给形） ----
@@ -3774,6 +4302,26 @@ const DPG_CAP_NS: u64 = 60 * 1_000_000_000;
 /// 裸跑/EFI 路同面）。
 const DPGP_OK: &[u8; 8] = b"DPGP ok\n";
 
+/// dpg 族的单窗阻塞收货（0x21）：内核让位——池里有别人的武装请求、还没有属于本窗的——就小睡一拍再收，
+/// 重收律、帽与来由在 `svcmgr::dpgyield`。dpg 族各供给步的正调都走这里；负序里要的就是 -EINVAL 的那一步
+/// （dpgn ④ 冒充）与入口就拒的两步（dpgn ①门、②对齐）照旧单发直调。
+fn pager_supply_wait(dv: Handle, sv: Handle, soff: u64) -> berry_sys::Status {
+    dpgyield::run(
+        || berry_pager_supply_pages(dv, sv, soff),
+        || {
+            let mut t = 0u64;
+            if berry_clock_read(CLOCK_MONOTONIC, &mut t) == 0 {
+                Some(t)
+            } else {
+                None
+            }
+        },
+        |until| {
+            berry_thread_sleep(until);
+        },
+    )
+}
+
 /// G4-2 自验：**跨进程供给形**（§1.3 exec 装载 demand 化的最小缩影——
 /// 装载器〔本服务〕即 pager）：本服务建三 VMO（源 eager 预写 magic /
 /// 像 eager / demand `VMO_OPT_DEMAND`），像 + demand 映入子 root Vmar
@@ -3782,7 +4330,8 @@ const DPGP_OK: &[u8; 8] = b"DPGP ok\n";
 /// 请求 → 本步收货：源页拷入供给页 → 唤子）→ 子读到 magic → exit 7。
 /// 双序天然安全：子先 fault / 本步先睡两序由 poll-first + 位锁存兜底。
 /// 供给步非 0（身份验/源读错）= 早退降级——子重 fault 再武装后无人收货
-/// = 永久阻塞（§5-⑤ fail loud-on-hang，标记缺席 = smoke FAIL 执法）。
+/// = 子等到 30 秒看门狗到时后被 fault 杀（标记缺席 = smoke FAIL 执法）。
+/// 内核的让位（-EINVAL、还没供上页）不算错：`pager_supply_wait` 重收到供上为止。
 ///
 /// G4-4 X-2 **I-abort 腿**（§5-⑦ 留面兑现）：子改走**第二入口**
 /// `dpgi_start`（0x2000，`_start` 主径零漂移 = storm/negative/soak/
@@ -3879,14 +4428,16 @@ fn dpg_selftest(console: Handle) {
     }
     // 0x21 阻塞收货：无武装请求即睡（子首触武装后唤醒本步）；供给毕恒
     // 唤子（失败亦唤——子重 fault 再武装，本步非 0 早退即 fail loud）。
-    if berry_pager_supply_pages(dv, sv, 0) != 0 {
+    // 池里有别人的武装请求时内核不睡、回 -EINVAL 让位——`pager_supply_wait`
+    // 小睡一拍再收（来由见 `svcmgr::dpgyield`）。
+    if pager_supply_wait(dv, sv, 0) != 0 {
         eco_note(console, b"dpg sup");
         return;
     }
     // X-2 I 腿二供：子先读 magic（exit 前序）后 call 0x7000——父供给序
     // 与子触序同向（magic 页先、代码页后）；双序安全同上（poll-first +
     // 位锁存）。0x20 I-abort 首取指 → 探针武装 → 本供 → eret 重执行 call。
-    if berry_pager_supply_pages(dv2, sv2, 0) != 0 {
+    if pager_supply_wait(dv2, sv2, 0) != 0 {
         eco_note(console, b"dpg sup2");
         return;
     }
@@ -3921,7 +4472,7 @@ fn dpg_selftest(console: Handle) {
         trap(); // 已 TERMINATED 的收口面，非 0 = 内核侧异常，loud
     }
     if code == DPG_OK_CODE {
-        send_retry(console, DPGP_OK.as_ptr(), DPGP_OK.len());
+        let _ = send_retry(console, DPGP_OK.as_ptr(), DPGP_OK.len());
         return;
     }
     // 错码降级行：`eco: dpgp exit <n>\n`（thr_selftest 同款手排十进制）。
@@ -3949,7 +4500,7 @@ fn dpg_selftest(console: Handle) {
         i += 1;
     }
     line[i] = b'\n';
-    send_retry(console, line.as_ptr(), i + 1);
+    let _ = send_retry(console, line.as_ptr(), i + 1);
 }
 
 /// G4-3 C-lite 风暴子数（4 子并发首触同一 demand VMO）。
@@ -4039,7 +4590,7 @@ fn dpg_storm(console: Handle) {
     // 定向唤零错醒——每轮恰喂一子，4 轮收敛 4 叶；供给毕恒唤，失败亦唤
     // ——非 0 早退即 fail loud）。
     for _round in 0..DPGS_N {
-        if berry_pager_supply_pages(dv, sv, 0) != 0 {
+        if pager_supply_wait(dv, sv, 0) != 0 {
             eco_note(console, b"dpgs sup");
             return;
         }
@@ -4083,7 +4634,7 @@ fn dpg_storm(console: Handle) {
     {
         trap();
     }
-    send_retry(console, DPGS_OK.as_ptr(), DPGS_OK.len());
+    let _ = send_retry(console, DPGS_OK.as_ptr(), DPGS_OK.len());
 }
 
 /// G4-3 B 刀负序子数（四早退各一断言——n= 与标记同源，const-assert 钉）。
@@ -4218,7 +4769,7 @@ fn dpgn_selftest(console: Handle) {
         return;
     };
     // 身份验同 VMO 过 → 供给 commit 零页 → src.read(us) NotCommitted 拒。
-    if berry_pager_supply_pages(dv, us, 0) != BERRY_ERR_BAD_STATE {
+    if pager_supply_wait(dv, us, 0) != BERRY_ERR_BAD_STATE {
         eco_note(console, b"dpgn commit");
         return;
     }
@@ -4260,7 +4811,7 @@ fn dpgn_selftest(console: Handle) {
         return;
     }
     // 正调自愈（dv 页已由 ③ commit——幂等门跳过 + ④子填叶 + 源拷贝）。
-    if berry_pager_supply_pages(dv, ss, 0) != 0 {
+    if pager_supply_wait(dv, ss, 0) != 0 {
         eco_note(console, b"dpgn heal");
         return;
     }
@@ -4281,7 +4832,7 @@ fn dpgn_selftest(console: Handle) {
     {
         trap();
     }
-    send_retry(console, DPGN_OK.as_ptr(), DPGN_OK.len());
+    let _ = send_retry(console, DPGN_OK.as_ptr(), DPGN_OK.len());
 }
 
 // ---- G4-3 C-full：缺页 soak 满配（`DPGF ok n=15` + C-4 回卷 `DPGF2 ok n=3`）----
@@ -4504,7 +5055,7 @@ fn dpg_bench(console: Handle) {
     }
     // 32× 0x21 阻塞收货：源 offset 逐页递推（请求序 = 供给序）。
     for i in 0..DPGB_PAGES {
-        if berry_pager_supply_pages(dv, sv, (i * 4096) as u64) != 0 {
+        if pager_supply_wait(dv, sv, (i * 4096) as u64) != 0 {
             eco_note(console, b"dpgb sup");
             return;
         }
@@ -4566,7 +5117,7 @@ fn dpg_bench(console: Handle) {
     line[i..i + 5].copy_from_slice(b" n=32");
     i += 5;
     line[i] = b'\n';
-    send_retry(console, line.as_ptr(), i + 1);
+    let _ = send_retry(console, line.as_ptr(), i + 1);
     // 收口（dpgf_wave 同序：先 unmap 三区再关全柄——Vmar Drop 注销登记
     // 槽）。非 0 = 内核侧异常，loud。
     if berry_vmar_unmap(hv, DPGB_RES_VA, 4096) != 0
@@ -4724,7 +5275,7 @@ fn dpg_foot(console: Handle) {
         return;
     }
     berry_thread_sleep(t0 + DPGE_PREROLL_NS);
-    send_retry(console, DPGE_A.as_ptr(), DPGE_A.len());
+    let _ = send_retry(console, DPGE_A.as_ptr(), DPGE_A.len());
     berry_thread_sleep(now() + DPGE_WINDOW_NS);
     // demand 子：32 页 demand 区（**映射全宽、触面仅前 8**——d 增量 =
     // 8 实供页 + 子映射元），B3_8 触毕打哨停泊。
@@ -4749,7 +5300,7 @@ fn dpg_foot(console: Handle) {
     }
     // 8× 供给（源 1 页 magic 复用——触面前 8 页每页首 8B 同 magic）。
     for _i in 0..8 {
-        if berry_pager_supply_pages(dv, sv, 0) != 0 {
+        if pager_supply_wait(dv, sv, 0) != 0 {
             eco_note(console, b"dpge sup");
             return;
         }
@@ -4759,7 +5310,7 @@ fn dpg_foot(console: Handle) {
         return;
     }
     berry_thread_sleep(now() + DPGE_WINDOW_NS);
-    send_retry(console, DPGE_B.as_ptr(), DPGE_B.len());
+    let _ = send_retry(console, DPGE_B.as_ptr(), DPGE_B.len());
     // eager 子：32 页 eager 区（全 commit + 每页首 8B magic——e 增量含
     // ev 本体 32 页，触面同前 8 零 fault 对照）。
     let mut ev = 0 as Handle;
@@ -4796,9 +5347,9 @@ fn dpg_foot(console: Handle) {
         return;
     }
     berry_thread_sleep(now() + DPGE_WINDOW_NS);
-    send_retry(console, DPGE_C.as_ptr(), DPGE_C.len());
+    let _ = send_retry(console, DPGE_C.as_ptr(), DPGE_C.len());
     berry_thread_sleep(now() + DPGE_WINDOW_NS);
-    send_retry(console, DPGE_E.as_ptr(), DPGE_E.len());
+    let _ = send_retry(console, DPGE_E.as_ptr(), DPGE_E.len());
     // 收尾：两子 terminate（停泊睡者 kill_all 收割；子可先退——d-3b 面，
     // -37 容差见 park_terminate）→ 等 TERMINATED →
     // unmap 三区 → 关全柄（hev 已迁移勿关）；其余非 0 = 内核侧异常，loud。
@@ -4865,6 +5416,7 @@ fn dpgx_spawn_parked(data_off: u64, data_len: u64, console: Handle) -> Option<Dp
             intent: 0,
             force_eager: false,
             env: &[],
+            boot_role: false,
         },
     ) {
         Ok(c) => c,
@@ -4950,7 +5502,7 @@ fn dpgx_foot(console: Handle) {
         return;
     }
     berry_thread_sleep(t0 + DPGE_PREROLL_NS);
-    send_retry(console, DPGX_A.as_ptr(), DPGX_A.len());
+    let _ = send_retry(console, DPGX_A.as_ptr(), DPGX_A.len());
     berry_thread_sleep(now() + DPGE_WINDOW_NS);
     // demand 胎：钩子在位（boot 注入未摘）→ congruent 命中 → demand 装载
     //（映像 fault 后续由内核表供——warm-up 页集 = println+stdin 触的页）。
@@ -4963,7 +5515,7 @@ fn dpgx_foot(console: Handle) {
         return;
     }
     berry_thread_sleep(now() + DPGE_WINDOW_NS);
-    send_retry(console, DPGX_B.as_ptr(), DPGX_B.len());
+    let _ = send_retry(console, DPGX_B.as_ptr(), DPGX_B.len());
     // eager 胎：EagerGuard 摘钩罩住 spawn 窗（装载分支决策点）——同 bin
     // 同形 → eager 全幅 commit；对照面 = 装载分支本身，非 ELF 形状。
     let p2 = {
@@ -4979,9 +5531,9 @@ fn dpgx_foot(console: Handle) {
         return;
     }
     berry_thread_sleep(now() + DPGE_WINDOW_NS);
-    send_retry(console, DPGX_C.as_ptr(), DPGX_C.len());
+    let _ = send_retry(console, DPGX_C.as_ptr(), DPGX_C.len());
     berry_thread_sleep(now() + DPGE_WINDOW_NS);
-    send_retry(console, DPGX_E.as_ptr(), DPGX_E.len());
+    let _ = send_retry(console, DPGX_E.as_ptr(), DPGX_E.len());
     // 收尾：双 terminate（停泊睡者 kill_all 收割；子可先退——d-3b 面，
     // -37 容差见 park_terminate）→ 双 reap（完整回收链，
     // 含 demand 槽注销）→ 关本侧端；其余非 0 = 内核侧异常，loud。
@@ -5036,7 +5588,7 @@ fn x5_foot(console: Handle) {
         return;
     }
     berry_thread_sleep(t0 + DPGE_PREROLL_NS);
-    send_retry(console, X5_A.as_ptr(), X5_A.len());
+    let _ = send_retry(console, X5_A.as_ptr(), X5_A.len());
     berry_thread_sleep(now() + DPGE_WINDOW_NS);
     // demand 双胎（多段 k 表逐窗分解新路——X-5 验收面本体）。
     let p1 = match x5_spawn_parked(b"bin/hexyl", &[], 32, hx_off, hx_len, console) {
@@ -5051,7 +5603,7 @@ fn x5_foot(console: Handle) {
         }
     };
     berry_thread_sleep(now() + DPGE_WINDOW_NS);
-    send_retry(console, X5_B.as_ptr(), X5_B.len());
+    let _ = send_retry(console, X5_B.as_ptr(), X5_B.len());
     // eager 双胎：EagerGuard 摘钩罩 spawn 窗（装载分支决策点）——同 bin
     // 同形 → 全幅 commit；对照面 = 装载分支本身，非 ELF 形状。
     let (p3, p4) = {
@@ -5075,9 +5627,9 @@ fn x5_foot(console: Handle) {
         }
     };
     berry_thread_sleep(now() + DPGE_WINDOW_NS);
-    send_retry(console, X5_C.as_ptr(), X5_C.len());
+    let _ = send_retry(console, X5_C.as_ptr(), X5_C.len());
     berry_thread_sleep(now() + DPGE_WINDOW_NS);
-    send_retry(console, X5_E.as_ptr(), X5_E.len());
+    let _ = send_retry(console, X5_E.as_ptr(), X5_E.len());
     // 收尾：四 terminate（停泊读中被杀 = 干净路径）→ 四 reap（完整回收
     // 链，含 demand 槽注销）→ 关持有端三件套。
     x5_park_drop(&[p1, p2, p3, p4], console);
@@ -5113,6 +5665,7 @@ fn x5_spawn_parked(
             intent: 0,
             force_eager: false,
             env: &[],
+            boot_role: false,
         },
     ) {
         Ok(c) => c,
@@ -5234,7 +5787,7 @@ fn dpgf_wave<const N: usize>(iv: Handle, sv: Handle, dv: Handle) -> Option<u8> {
     // N× 0x21 阻塞收货（poll-first 逐轮取一认领槽；15 请求 > K=8 → 溢出
     // convoy `DPG ovfl` 行首见——B 刀零计断言的镜像反转）。
     for _round in 0..N {
-        if berry_pager_supply_pages(dv, sv, 0) != 0 {
+        if pager_supply_wait(dv, sv, 0) != 0 {
             return Some(2);
         }
     }
@@ -5333,14 +5886,14 @@ fn dpgf_selftest(console: Handle) {
         dpgf_note(console, 1, p);
         return;
     }
-    send_retry(console, DPGF_OK.as_ptr(), DPGF_OK.len());
+    let _ = send_retry(console, DPGF_OK.as_ptr(), DPGF_OK.len());
     // C-4 波 2：登记回落 1（波 1 全子 Vmar Drop）→ 再登记 3 Ok——「并发
     // 帽非终身帽」定谳活证。
     if let Some(p) = dpgf_wave::<DPGF2_N>(iv, sv, dv) {
         dpgf_note(console, 2, p);
         return;
     }
-    send_retry(console, DPGF2_OK.as_ptr(), DPGF2_OK.len());
+    let _ = send_retry(console, DPGF2_OK.as_ptr(), DPGF2_OK.len());
     // 收口三 VMO（dv 钉已随两波子 unmap 归零——关面不 -EBUSY）。
     if berry_handle_close(dv) != 0
         || berry_handle_close(sv) != 0
@@ -5372,6 +5925,10 @@ const BLKD_REPLY_CAP: u64 = 60 * 1_000_000_000;
 /// 自验 LBA1；确定性 pattern 跨相幂等重写，对拍恒过）。
 const BLKD_TEST_LBA: u64 = 5;
 
+/// 生产形只读探针扇区（[`blk_probe`]）：LBA0 = justfile/smoke 落盘印章扇区，
+/// 只读、不写——与 [`BLKD_TEST_LBA`] 的写读对拍分立。
+const BLKD_PROBE_LBA: u64 = 0;
+
 /// commit 整页粒度（内核 `Vmo::commit` 的 Unaligned 执法——offset/len 都
 /// 须页对齐；512B 扇区 → 取整到 4096，vmo_create 容量本就取整同值）。
 const BLKD_COMMIT_LEN: u64 = ((SECTOR_SZ as u64 + 4095) / 4096) * 4096;
@@ -5397,12 +5954,33 @@ const DNS_REPLY_CAP: u64 = 120 * 1_000_000_000;
 /// 服务」口径的区分面）；状态谓词，无竞速面。
 const TCPS_OK: &[u8] = b"TCPS ok echo=64\n";
 
-/// TCP 应答帽：120s（DNS 同值。「client 帽 > 服务帽」纪律：vnet 侧三 op
-/// 各相位帽 OPEN 20s / ROUNDTRIP 60s / CLOSE 60s，逐 op 各等各的应答——
-/// 服务活着只是慢时 ST_TIMEOUT 应答最迟 ~60s 到，本帽只兜 vnet 整个挂死
-/// 的面）。超帽 = 降级行 + 标记缺失 = smoke FAIL（不重发——串行 RPC 队列
-/// 里可能滞留迟到应答错配下一请求，v1 无请求序号，blk_rpc 同款纪律）。
-const TCPS_REPLY_CAP: u64 = 120 * 1_000_000_000;
+/// TCP 应答帽三档（netd 私有应答通道刀 0b-4 起由单值 120s 拆档；「client 帽 >
+/// 服务帽」纪律，逐 op 对照 vnet legacy 臂的服务端相位帽）：OPEN 对握手帽
+/// 20s；ROUNDTRIP 对回显帽 60s；CLOSE 对收口循环 60s **加** shutdown 60s——
+/// 服务活着只是慢时 ST_TIMEOUT 应答最迟 ~120s 到，原单值 120s 在 CLOSE 档
+/// 是零余量（计划稿写的 90s 是负余量）。三档同取 150s：上界由 CLOSE 档定，
+/// 分档是把各 op 的服务帽对照显式化。帽到只兜「合法应答不到」的面：vnet
+/// 整个挂死，或应答在 vnet 侧被有界发送弃置；活着的 vnet 对每个 op 都在
+/// 服务帽内给一条过检应答（OK，或非 OK 的 1B `[st]`——三档同收，见
+/// [`tcp_rpc`]），不吃到本帽。超帽 = 降级行 + 标记缺失 = smoke FAIL（不
+/// 重发——串行 RPC 队列里可能滞留迟到应答错配下一请求，v1 无请求序号，
+/// blk_rpc 同款纪律；滞留的迟到应答留在共享应答队列里，竞速面见
+/// [`tcp_selftest`]）。
+/// **改帽先算自验最坏墙钟**（两自验在 `_start` 里串行，各帽相加；这段墙钟
+/// 顺延 `PS ok` 及其后的 svcmgr 自验）：DNS [`DNS_REPLY_CAP`] 120s + OPEN
+/// 150s + ROUNDTRIP 150s + CLOSE 150s = 570s（OPEN 得 Err 改走补发 CLOSE 的
+/// 路是 120+150+150 = 420s）；tools/smoke.sh 的 `DEADLINE_ROOTFS` 是 600s 且
+/// 自 QEMU 起算——570s 是算术上界，只在「DNS 超时、OPEN 迟到而过、此后
+/// vnet 挂死」的叠加退化下逼近，届时标记本就缺失。
+const TCPS_OPEN_CAP: u64 = 150 * 1_000_000_000;
+const TCPS_RT_CAP: u64 = 150 * 1_000_000_000;
+const TCPS_CLOSE_CAP: u64 = 150 * 1_000_000_000;
+
+/// tcp_rpc 一次调用至多收的帧数（0b-4）：不过检的帧弃置续收，收满此数仍无
+/// 过检帧即 Err。通道队列深度（内核 chanface `CHAN_DEPTH`）8 的两倍——正常
+/// 应答恰 1 帧，迟到应答至多前后各一条；16 帧皆不过检 = 队里的东西不是本
+/// 请求的应答族，续收只是空转。
+const TCPS_RPC_FRAME_MAX: usize = 16;
 
 /// 宿主回显服务端口（`tools/echod.py` bind 127.0.0.1:18080 定值——SLIRP
 /// guest 主动出站 10.0.2.2 同端口转发；vnet tcp.rs `ECHO_PORT` 镜像值）。
@@ -5440,7 +6018,14 @@ const U1_EOF_CAP: u64 = 60 * 1_000_000_000;
 /// 标记）。
 /// X-5 起 EOF 等待帽 = [`HEXYL_EOF_CAP`]（180s——demand 逐页往返装载期，
 /// 见其注；10s 帽时代 = eager 全幅预拷即完）。
-fn verify_hexyl(h: Handle, console: Handle) {
+/// GUI 根修第二轮 V-2 同形（简报 S7）：`hp`（子进程句柄，0 = 不等）非 0 时
+/// 等 EOF 的同时等子进程 TERMINATED——被内核击杀的子永远不发 EOF（G1.5 不发
+/// 通道 EOF、但落 TERMINATED：Process 置 Exited 并唤醒等待者）；TERMINATED
+/// 先到而无 EOF 即打 `hexyl: child killed <code>` 后降级继续（`HEXYL ok`
+/// 缺席 = 红得可见，启动链不停）。EOF 超帽（子活着却不退出）= 直接 no-EOF
+/// 降级，不踢门：hexyl 子是急装子（调用方 force_eager——全幅预拷，没有分
+/// 页面），不存在供给停滞；旧的踢门件已整段删除（理由见 `uu_run` 头注）。
+fn verify_hexyl(h: Handle, console: Handle, hp: Handle) {
     // SAFETY: svcmgr 单线程独占（同 ELF_WIN/PUMP_WIN 纪律）。
     let cap: &mut [u8] =
         unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(HEX_WIN) as *mut u8, 4096) };
@@ -5456,7 +6041,7 @@ fn verify_hexyl(h: Handle, console: Handle) {
                 eof = true;
             } else {
                 if got + nb > cap.len() {
-                    send_retry(console, b"hexyl overflow\n".as_ptr(), 15);
+                    let _ = send_retry(console, b"hexyl overflow\n".as_ptr(), 15);
                     return; // 超收 = 输出面已不等，比对无意义
                 }
                 cap[got..got + nb].copy_from_slice(&msg[..nb]);
@@ -5467,20 +6052,69 @@ fn verify_hexyl(h: Handle, console: Handle) {
         if s != BERRY_ERR_AGAIN {
             trap();
         }
-        // 空队：阻塞等 READABLE（10s 活动帽，收包刷新——慢而不僵不误杀）
+        // 空队：阻塞等 READABLE（活动帽，收包刷新——慢而不僵不误杀）；hp 非 0
+        // 时同等 TERMINATED（uu_run 同款：正常退出 EOF 先于 TERMINATED——EOF 是
+        // 子进程 libc exit 族显式发的零长帧，先入队）。
+        let mut widx = 0usize;
         let mut obs = 0u64;
-        if berry_object_wait_one(h, SIGNAL_READABLE, now() + HEXYL_EOF_CAP, &mut obs) != 0 {
-            // X-5 踢门（u1 同款：复活续收——hexyl 需百页级供给，一轮踢门
-            // ~5 页，多轮 wait→kick 循环缓爬；死寂才降级）。
-            if stall_kick(console, b"hexyl", h) {
-                continue;
-            }
-            send_retry(console, b"hexyl: no EOF\n".as_ptr(), 14);
+        let wr = if hp != 0 {
+            let mut whs = [h, hp];
+            let wsigs = [SIGNAL_READABLE, SIGNAL_TERMINATED];
+            berry_object_wait_many(whs.as_ptr(), wsigs.as_ptr(), 2, now() + HEXYL_EOF_CAP, &mut widx, &mut obs)
+        } else {
+            berry_object_wait_one(h, SIGNAL_READABLE, now() + HEXYL_EOF_CAP, &mut obs)
+        };
+        if wr != 0 {
+            // EOF 超帽：急装子没有分页面，不存在供给停滞——不踢门，直接降级
+            // （GUI 根修第二轮后半，简报 S7 第二句的裁决：serve 环里不留 0x23）。
+            let _ = send_retry(console, b"hexyl: no EOF\n".as_ptr(), 14);
             return; // EOF 永不来 = 子进程断链/卡死（Plan B 起 exit 族必经 EOF——abort 亦先行）——loud 降级
+        }
+        if widx == 1 {
+            // TERMINATED 先到：排干已入队的帧找 EOF（收口面——子已死，溢出
+            // 数据丢弃无妨：输出面已不等，比对必败）。
+            let mut eof_queued = false;
+            loop {
+                let mut nb = msg.len();
+                let mut nh = 0usize;
+                let s = berry_channel_recv(h, msg.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh);
+                if s == BERRY_ERR_AGAIN {
+                    break;
+                }
+                if s != 0 {
+                    trap();
+                }
+                if nb == 0 {
+                    eof_queued = true;
+                    break;
+                }
+                if got + nb <= cap.len() {
+                    cap[got..got + nb].copy_from_slice(&msg[..nb]);
+                    got += nb;
+                }
+            }
+            if !eof_queued {
+                // 被击杀形：诊断行（携退出码——0x3A 在 TERMINATED 已落后即可查，
+                // reap 仍归调用方单点）后降级。`HEXYL ok` 缺失 = 红得可见。
+                let mut code: i32 = 0;
+                let _ = berry_process_get_exit_code(hp, &mut code);
+                let mut line = *b"hexyl: child killed -2147483648\n";
+                let head = 20usize; // "hexyl: child killed " 的字节数
+                let mut n = head;
+                if code < 0 {
+                    line[n] = b'-';
+                    n += 1;
+                }
+                n = push_dec(&mut line, n, code.unsigned_abs() as u64);
+                line[n] = b'\n';
+                send_retry(console, line.as_ptr(), n + 1);
+                return;
+            }
+            eof = true;
         }
     }
     if got == HEXYL_PLAIN.len() && cap[..got] == HEXYL_PLAIN[..got] {
-        send_retry(console, b"HEXYL ok\n".as_ptr(), 9);
+        let _ = send_retry(console, b"HEXYL ok\n".as_ptr(), 9);
         // X-6 观测行（hexyl = demand 面主消费者——clap/fmt 链 ~150-250 页，
         // 装载期末 pg/sw 快照即吞吐判读锚）。
         x6_mark(console);
@@ -5489,7 +6123,7 @@ fn verify_hexyl(h: Handle, console: Handle) {
         let mut line = *b"hexyl mismatch got=0000 want=0000\n";
         put_hex4(&mut line[19..23], got);
         put_hex4(&mut line[30..34], HEXYL_PLAIN.len());
-        send_retry(console, line.as_ptr(), line.len());
+        let _ = send_retry(console, line.as_ptr(), line.len());
         return; // 不回放错表（错表 + 回放 = 两个混淆源）
     }
     // 全表回放（12×192B 分片，与稳态矩阵插花无碍——终验已过，纯展示）
@@ -5497,7 +6131,7 @@ fn verify_hexyl(h: Handle, console: Handle) {
     while off < got {
         let n = core::cmp::min(192, got - off);
         // SAFETY: cap 只读视图的分片指针。
-        send_retry(console, unsafe { cap.as_ptr().add(off) }, n);
+        let _ = send_retry(console, unsafe { cap.as_ptr().add(off) }, n);
         off += n;
     }
 }
@@ -5529,20 +6163,89 @@ fn roundtrip(h: Handle, buf: &mut [u8; 8], req: &[u8; 8]) {
     }
 }
 
-/// 发送（满 -EBUSY → wait WRITABLE 腾位重试；其余自陷）。
-fn send_retry(h: Handle, buf: *const u8, len: usize) {
+/// 发送（四态分类单源 `classify_send`）：0 入队返 `true`；满 -EBUSY →
+/// 短步等 WRITABLE 腾位重试（至 10s 总帽）；**对端 DEAD（-EBADSTATE）返
+/// `false`**；其余错码自陷（链断 loud 不变）。
+///
+/// 通道令牌永生刀（391ba2c6）起 send 对 DEAD 端点不再「成功」（消息滞留
+/// 死队列）——照旧「非 BUSY 即 trap」= 对端先死反杀本服务。故返 `false`
+/// 交调用方分类处置：console 与标记类 `let _ =` 丢弃；rpc/应答面走各自
+/// 既有的 Err/None 降级臂（blk_rpc/fs rpc 口径）；boot 契约臂（echo 两处）
+/// 照旧自陷——不得静默。
+///
+/// 满队等待是短步轮询而不是一次等满帽：对端在等待**中**死掉时，DEAD 不唤醒
+/// WRITABLE 等待者（等待面无 PEER_CLOSED 派生位——通道刀自述的 v1 缺口），
+/// 一次等满 10s 即走 WTDIE 自陷——子进程先退、launcher 中途崩这类形态会把
+/// 本服务整个带走。每 250ms 回头重发一次即得 `PeerGone`（内核判 DEAD 先于
+/// 满检）；对端活着不读时总帽与超时自陷语义不变（berry-exec feeder 同款）。
+fn send_retry(h: Handle, buf: *const u8, len: usize) -> bool {
+    let start = now();
     loop {
         let s = berry_channel_send(h, buf, len, core::ptr::null(), 0);
-        if s == 0 {
-            return;
+        match classify_send(s) {
+            SendOutcome::Queued => return true,
+            SendOutcome::PeerGone => return false, // 对端 DEAD：交调用方处置
+            SendOutcome::Fatal(_) => trap(),
+            SendOutcome::Busy => {}
         }
-        if s != BERRY_ERR_BUSY {
-            trap();
+        if !busy_wait(h, start) {
+            // 总帽已到、对端仍满队不读：链断，WTDIE 自陷（语义同旧）。
+            wtdie(h, SIGNAL_WRITABLE, BERRY_ERR_TIMEDOUT);
         }
-        wait(h, SIGNAL_WRITABLE);
     }
 }
 
+/// 诊断路的 console 端口——[`apptail::DiagPort`] 的 bin 侧实现（GUI 根修第二轮
+/// 后半 SX-3）：发送与等待的纯逻辑（不自陷、先非阻塞试发、整次转储共用一份等
+/// 待预算）在 lib 的 [`apptail::diag_send_budgeted`]，这里只做系统调用。
+struct ConsolePort(Handle);
+
+impl apptail::DiagPort for ConsolePort {
+    fn try_send(&mut self, frame: &[u8]) -> apptail::DiagSend {
+        match berry_channel_send(self.0, frame.as_ptr(), frame.len(), core::ptr::null(), 0) {
+            0 => apptail::DiagSend::Sent,
+            BERRY_ERR_BUSY => apptail::DiagSend::Busy,
+            _ => apptail::DiagSend::Rejected,
+        }
+    }
+    fn now_ns(&mut self) -> u64 {
+        now()
+    }
+    fn wait_writable(&mut self, deadline: u64) -> bool {
+        let mut obs = 0u64;
+        berry_object_wait_one(self.0, SIGNAL_WRITABLE, deadline, &mut obs) == 0
+    }
+}
+
+/// 满队等待（[`send_retry`] 与手写 rpc 发送环共用）：短步轮询到总帽——
+/// 短步让环顶的发送码判出对端 DEAD（DEAD 不唤醒 WRITABLE 等待者，一次等
+/// 满 10s 即 WTDIE 会把本服务带走）。返回 `true` = 还在帽内，调用方回头
+/// 重发，由发送码分诊 DEAD 与 BUSY；返回 `false` = 总帽已到，调用方显式
+/// [`wtdie`]（对端活着却不读 = 链断，语义不变）。
+///
+/// 适用范围：本件是自陷形——步内的非超时错码经 [`wait_step`] 自陷，总帽
+/// 到点由调用方 [`wtdie`]，调用点两处都接（现役调用点同形）。要「帽到
+/// 点即放弃、不自陷」的面（[`wm_detach_rpc`] 的带帽发送）不用本件，自
+/// 带不带自陷的带帽等待。
+///
+/// 每一步都是超时静默的 [`wait_step`]，末步等到总帽的绝对时刻为止（再起一
+/// 个相对 10s 的等待会把 WTDIE 拖到约 20s）——末步到点同样回头重发：对端在
+/// 最后一步等待中死掉时，重发得 -EBADSTATE 即走 `PeerGone` 降级，而不是被
+/// 等待的超时码当成链断（DEAD 的发现延迟上界因此恒为一步）。`start` = 进环
+/// 时刻。
+fn busy_wait(h: Handle, start: u64) -> bool {
+    let deadline = start.wrapping_add(TIMEOUT_NS);
+    let t = now();
+    if t >= deadline {
+        return false;
+    }
+    let step = t + SEND_POLL_NS;
+    wait_step(h, SIGNAL_WRITABLE, if step >= deadline { deadline } else { step });
+    true
+}
+
+/// [`send_retry`] 满队轮询的步长。
+const SEND_POLL_NS: u64 = 250_000_000;
 /// console 发送 = [`send_retry`] 阻塞形态（P5 A-2 起——asm 时代的自旋豁免
 /// 撤销）：82fe305 后全场生产者皆阻塞、WRITABLE 唤醒队列公平；自旋者在大半
 /// 任务阻塞的稳态下反而被 RR 环相位锁死在填槽序末位（A-2 实踩：console
@@ -5550,25 +6253,46 @@ fn send_retry(h: Handle, buf: *const u8, len: usize) {
 /// 见满队、结构性饿死）。G-eco-b 的「boot 竞速」前提（自旋友商抢槽）已随
 /// 82fe305 全场阻塞化消失。
 
-/// 阻塞等信号（10s 绝对帽；超时/错码自陷——对端断供即链断）。
+/// 阻塞等信号（10s 帽；超时/错码自陷——对端断供即链断）。
+fn wait(h: Handle, signals: u64) {
+    wait_until(h, signals, now() + TIMEOUT_NS);
+}
+
+/// 阻塞等信号到绝对时刻（[`wait`] 的带截止形）。超时与错码一律走
+/// [`wtdie`] 自陷——要「超时静默、调用方回头重验」的短步轮询用
+/// [`wait_step`]。
+fn wait_until(h: Handle, signals: u64, deadline: u64) {
+    let mut obs = 0u64;
+    let s = berry_object_wait_one(h, signals, deadline, &mut obs);
+    if s != 0 {
+        wtdie(h, signals, s);
+    }
+}
+
+/// 短步等待（[`busy_wait`] 用）：等到 `deadline`，超时静默返回（调用方
+/// 回头重发探活）；其余非零码走 [`wtdie`] 自陷。
+fn wait_step(h: Handle, signals: u64, deadline: u64) {
+    let mut obs = 0u64;
+    let s = berry_object_wait_one(h, signals, deadline, &mut obs);
+    if s != 0 && s != BERRY_ERR_TIMEDOUT {
+        wtdie(h, signals, s);
+    }
+}
+
 /// S-6 ③ 临终诊断：自陷前把柄/信号/错码一行单发 console（非阻塞单发，
 /// console 本身即断供源时发不出即罢——不递归 send_retry/wait）。定位
 /// 「谁断供」用；定谳后此行退役或转常设 low-noise 诊断。
-fn wait(h: Handle, signals: u64) {
-    let mut obs = 0u64;
-    let s = berry_object_wait_one(h, signals, now() + TIMEOUT_NS, &mut obs);
-    if s != 0 {
-        let c = CONSOLE_H.load(core::sync::atomic::Ordering::Relaxed);
-        if c != 0 {
-            let mut line = *b"WTDIE h=0x00000000 sig=0x0000 e=0x0000\n";
-            put_hex4(&mut line[10..14], (h >> 16) as usize);
-            put_hex4(&mut line[14..18], (h & 0xffff) as usize);
-            put_hex4(&mut line[25..29], signals as usize);
-            put_hex4(&mut line[34..38], s as usize);
-            let _ = berry_channel_send(c as Handle, line.as_ptr(), line.len(), core::ptr::null(), 0);
-        }
-        trap();
+fn wtdie(h: Handle, signals: u64, s: berry_sys::Status) -> ! {
+    let c = CONSOLE_H.load(core::sync::atomic::Ordering::Relaxed);
+    if c != 0 {
+        let mut line = *b"WTDIE h=0x00000000 sig=0x0000 e=0x0000\n";
+        put_hex4(&mut line[10..14], (h >> 16) as usize);
+        put_hex4(&mut line[14..18], (h & 0xffff) as usize);
+        put_hex4(&mut line[25..29], signals as usize);
+        put_hex4(&mut line[34..38], s as usize);
+        let _ = berry_channel_send(c as Handle, line.as_ptr(), line.len(), core::ptr::null(), 0);
     }
+    trap()
 }
 
 /// now = clock_read（失败自陷）。
@@ -5633,6 +6357,46 @@ fn blk_stages(blk: Handle, vmo: Handle, pat: &[u8; SECTOR_SZ]) -> Result<(), &'s
     Ok(())
 }
 
+/// 生产形的只读探针（开机双模式 §9、任务书 V5——「BLKD ok 改只读探针，生产形
+/// 不写用户盘」）：VMO 本体先刷反值 0xA5 → 经服务 OP_READ **LBA0**（justfile/
+/// smoke 落盘印章扇区——vblk 自己的 ① 读也在这一扇区，只读对分区盘无害）→
+/// 读回 VMO 本体。过门判据 = 应答 ST_OK ∧ 本体已**不再全反值**（服务答 OK 却没
+/// 回填别名 = 应答链假绿，`blk_stages` 的反值防线同位）；不比对盘上内容（印章
+/// 只属 smoke 盘，生产数据盘 LBA0 是文件系统头——探针验的是应答链不是盘面）。
+/// 一律不发 OP_WRITE。栈面与 `blk_stages` 同量级（两枚 512B 栈数组）。
+fn blk_probe(blk: Handle) -> Result<(), &'static [u8]> {
+    let mut vmo = 0 as Handle;
+    if berry_vmo_create(SECTOR_SZ as u64, 0, &mut vmo) != 0 || vmo == 0 {
+        return Err(b"blkd vmo");
+    }
+    let r = blk_probe_stage(blk, vmo);
+    let _ = berry_handle_close(vmo);
+    r
+}
+
+/// 探针一段：commit → 刷反值 → OP_READ LBA0 → 读回验「非全反值」。
+fn blk_probe_stage(blk: Handle, vmo: Handle) -> Result<(), &'static [u8]> {
+    if berry_vmo_commit(vmo, 0, BLKD_COMMIT_LEN) != 0 {
+        return Err(b"blkd stage");
+    }
+    let inv = [0xA5u8; SECTOR_SZ];
+    if berry_vmo_write(vmo, inv.as_ptr(), 0, SECTOR_SZ) != 0 {
+        return Err(b"blkd stage");
+    }
+    match blk_rpc(blk, OP_READ, BLKD_PROBE_LBA, vmo) {
+        Ok(ST_OK) => {}
+        _ => return Err(b"blkd read"),
+    }
+    let mut got = [0xA5u8; SECTOR_SZ];
+    if berry_vmo_read(vmo, got.as_mut_ptr(), 0, SECTOR_SZ) != 0 {
+        return Err(b"blkd verify");
+    }
+    if got == inv {
+        return Err(b"blkd cmp");
+    }
+    Ok(())
+}
+
 /// 严格串行 RPC（一请求一应答，`berry-blkproto` 约定）：dup VMO 别名随请求
 /// send（EBUSY → wait WRITABLE 重试；take 只发生在成功路径——EBUSY 时别名
 /// 未被取走，可原值重发）→ 60s 应答帽 wait READABLE → recv 恰 1B 解析。
@@ -5648,6 +6412,7 @@ fn blk_rpc(h: Handle, op: u8, sector: u64, vmo: Handle) -> Result<u8, ()> {
         return Err(());
     }
     let hs = [dup];
+    let start = now(); // 进环时刻：满队等待的总帽锚点（busy_wait）
     loop {
         let s = berry_channel_send(h, req.as_ptr(), n, hs.as_ptr(), 1);
         if s == 0 {
@@ -5658,7 +6423,9 @@ fn blk_rpc(h: Handle, op: u8, sector: u64, vmo: Handle) -> Result<u8, ()> {
             let _ = berry_handle_close(dup);
             return Err(());
         }
-        wait(h, SIGNAL_WRITABLE);
+        if !busy_wait(h, start) {
+            wtdie(h, SIGNAL_WRITABLE, BERRY_ERR_TIMEDOUT);
+        }
     }
     // 应答帽 60s（vblk 启动自验在服务循环前——boot 在途可达数秒；普通
     // wait 是 10s，这里宽帽）。
@@ -5687,6 +6454,7 @@ fn blk_rpc(h: Handle, op: u8, sector: u64, vmo: Handle) -> Result<u8, ()> {
 fn wm_subscribe_rpc(h: Handle) -> Result<Handle, ()> {
     let mut req = [0u8; 4];
     let n = gp::encode_wm_subscribe_req(&mut req);
+    let start = now(); // 进环时刻：满队等待的总帽锚点（busy_wait）
     loop {
         let s = berry_channel_send(h, req.as_ptr(), n, core::ptr::null(), 0);
         if s == 0 {
@@ -5696,7 +6464,9 @@ fn wm_subscribe_rpc(h: Handle) -> Result<Handle, ()> {
             // 非 EBUSY 失败（请求未入队）——Err（wmd 未见请求，零订阅侧残留）。
             return Err(());
         }
-        wait(h, SIGNAL_WRITABLE);
+        if !busy_wait(h, start) {
+            wtdie(h, SIGNAL_WRITABLE, BERRY_ERR_TIMEDOUT);
+        }
     }
     let mut obs = 0u64;
     if berry_object_wait_one(h, SIGNAL_READABLE, now() + BLKD_REPLY_CAP, &mut obs) != 0 {
@@ -5724,9 +6494,13 @@ fn wm_subscribe_rpc(h: Handle) -> Result<Handle, ()> {
 /// [`wm_subscribe_rpc`] → 订阅者事件通道 cli 端经 guifbd 交接对（fx 写端
 /// `fx_a`）随 'm' 投递（1B + 恰 1 handle；EBUSY → wait WRITABLE 重试；
 /// 随行权面现场核——内核 channel 两端恒授全权，直接可发）。全失败面
-/// （dup 败/RPC 败/投递败）= loud 一行 `wmsub: sub fail` + 零 trap——
-/// guifbd 侧 AwaitHandle 帽（> RPC 60s 帽 + 余量——「guifbd 禁用恒晚于
-/// svcmgr 放弃」钉）自落 Disabled 缺省安全，WMSUB 门缺失交 smoke 兜底。
+/// （dup 败/RPC 败/投递败）= loud 一行 `wmsub: sub fail`——除满队总帽
+/// 与等待错码外零 trap：两处发送环（[`wm_subscribe_rpc`] 的发送与本
+/// 函数的投递）满队到 [`busy_wait`] 总帽即 [`wtdie`] 自陷，等待面的非
+/// 超时错码经 [`wait_step`] 同样自陷（对端活着却不读 = 链断）；其余面
+/// （dup 败、发送错码、应答帽到点）只 loud 不 trap。guifbd 侧
+/// AwaitHandle 帽（> RPC 60s 帽 + 余量——「guifbd 禁用恒晚于 svcmgr
+/// 放弃」钉）自落 Disabled 缺省安全，WMSUB 门缺失交 smoke 兜底。
 /// 提取面唯一形差：dup 败 boot 原路 trap，并入 loud（监督重启路「监督
 /// 面自身永不自杀」纪律收窄 boot 面——dup 败 = 表异常 loud 即可见）。
 /// Err 路迟到 ack 收割随件（在途 SUBSCRIBE 驻 wmd 队列不可撤，不收即
@@ -5742,7 +6516,7 @@ fn wm_subscribe_deliver(console: Handle, fx_a: Handle) {
     let mut sub_dup: Handle = 0;
     if berry_handle_duplicate(src, RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER | RIGHT_DUPLICATE, &mut sub_dup) != 0 {
         let m = b"wmsub: sub fail\n";
-        send_retry(console, m.as_ptr(), m.len());
+        let _ = send_retry(console, m.as_ptr(), m.len());
         return;
     }
     // 收割臂并等源：wmd hp 现值（boot 调用点 WMD_CHILD store 先于本调用
@@ -5760,6 +6534,7 @@ fn wm_subscribe_deliver(console: Handle, fx_a: Handle) {
             // 重试，blk_rpc 形）。
             let tag = b"m";
             let hs = [sub_cli];
+            let start = now(); // 进环时刻：满队等待的总帽锚点（busy_wait）
             loop {
                 let s = berry_channel_send(fx_a, tag.as_ptr(), tag.len(), hs.as_ptr(), 1);
                 if s == 0 {
@@ -5769,7 +6544,9 @@ fn wm_subscribe_deliver(console: Handle, fx_a: Handle) {
                 if s != BERRY_ERR_BUSY {
                     break;
                 }
-                wait(fx_a, SIGNAL_WRITABLE);
+                if !busy_wait(fx_a, start) {
+                    wtdie(fx_a, SIGNAL_WRITABLE, BERRY_ERR_TIMEDOUT);
+                }
             }
             if !delivered {
                 // 未被 take（EBUSY 让位/错码）——收口防表槽泄漏（wmd 侧
@@ -5822,7 +6599,7 @@ fn wm_subscribe_deliver(console: Handle, fx_a: Handle) {
     }
     if loud {
         let m = b"wmsub: sub fail\n";
-        send_retry(console, m.as_ptr(), m.len());
+        let _ = send_retry(console, m.as_ptr(), m.len());
     }
     // sub_dup 使命毕收口（wm 端点对象经 WMD_CLI_DUP 常驻源保活；关失败
     // = 系统级异常面，一次性泄漏 1 槽可忍，失败路零 trap 纪律优先）。
@@ -5830,22 +6607,90 @@ fn wm_subscribe_deliver(console: Handle, fx_a: Handle) {
 }
 
 /// wm attach RPC（per-app wm 通道化 K1 §1.3——wm_subscribe_rpc 近亲，对拍
-/// 见 I1 契约）：控制端 `h`（WMD_CLI_DUP 现 dup 临时端）发恰 1B [0x69] +
-/// 随行恰 1 [srv]（EBUSY → wait WRITABLE 重试；srv 持 TRANSFER——channel_
-/// pair 产端全权，直接可发）→ **ack 不在控制端收——在配套 cli 端收**
-/// （双向验证的物理载体：wmd 应答走随行迁入的新通道，svcmgr 在 cli 收到
-/// = 该通道两端已通）→ 恰 1B ST_OK + 恰 1 handle（wmd 自持 srv 端的
-/// TRANSFER 别名）→ Ok(别名 id)——别名柄仅 TRANSFER 权（持有/记值/关闭
-/// 之外无消费面），本函数内即关（id 值已取回）；其余一切面（发送败/
-/// 60s 帽到/非 OK ack/畸形）→ Err，随行 handle 全量收口丢弃（畸形面）。
+/// 见 I1 契约）：控制端 `h`（WMD_CLI_DUP 现 dup 临时端）发 [`gp::OP_WM_ATTACH_ROLE`]
+/// 恰 2B `[0x6B][role]` + 随行恰 1 [srv]（EBUSY → wait WRITABLE 重试；srv 持
+/// TRANSFER——channel_pair 产端全权，直接可发）→ **ack 不在控制端收——在配套
+/// cli 端收**（双向验证的物理载体：wmd 应答走随行迁入的新通道，svcmgr 在 cli
+/// 收到 = 该通道两端已通）→ 恰 4B ST_OK + session u16 + 恰 1 handle（wmd
+/// 自持 srv 端的 TRANSFER 别名）→ `Ok((别名 id, 会话号))`——别名柄仅 TRANSFER
+/// 权（持有/记值/关闭之外无消费面），本函数内即关（id 值已取回）；会话号
+/// 是 wmd 签发的寻址键（跨进程 handle 值不互通——同 id SPAWN 的前台化
+/// 查询 [`app_session_rpc`] 以它寻址，GUI 根修契约 C3）。`role` = 桌面壳
+/// （启动器装配）或普通应用——桌面壳名下窗在窗表里带桌面旗标。其余一切面
+/// （发送败/60s 帽到/非 OK ack/畸形）→ Err，随行 handle 全量收口丢弃（畸形面）。
 /// recv 窗按 ABI 满额（wm_subscribe_rpc 同款——零「窗小回滚滞队」面）。
 /// srv 所有权契约：发送败路本函数内 close（未被 take）；发送成功即随帧
 /// take 迁出（wmd 侧对 ST_FULL/畸形拒收面自行 close 随行）——**两态返回
 /// 后调用方对 srv 零收口义务**；未达本函数的调用方自建失败路自收。
-fn wm_attach_rpc(h: Handle, srv: Handle, cli: Handle) -> Result<u32, ()> {
-    let mut req = [0u8; gp::WM_ATTACH_REQ_LEN];
-    let n = gp::encode_wm_attach_req(&mut req);
+/// `$appdata` 沙箱派生 RPC：向 fsmgr 请求为 `app_id` 派生限域 `/DATA/<APP_ID>/` 的专属 fs 通道。
+fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<Handle> {
+    let (rep_a, rep_b) = channel_pair_try()?;
+    let (sb_a, sb_b) = match channel_pair_try() {
+        Some(p) => p,
+        None => {
+            let _ = berry_handle_close(rep_a);
+            let _ = berry_handle_close(rep_b);
+            return None;
+        }
+    };
+    let mut req = [0u8; 40];
+    let n = match fsp::encode_fork_sandbox(&mut req, 1, app_id) {
+        Some(n) => n,
+        None => {
+            for h in [rep_a, rep_b, sb_a, sb_b] {
+                let _ = berry_handle_close(h);
+            }
+            return None;
+        }
+    };
+    let hs = [rep_b, sb_b];
+    let start = now();
+    loop {
+        let s = berry_channel_send(fs_a, req.as_ptr(), n, hs.as_ptr(), 2);
+        if s == 0 {
+            break;
+        }
+        if s != BERRY_ERR_BUSY {
+            for h in [rep_a, rep_b, sb_a, sb_b] {
+                let _ = berry_handle_close(h);
+            }
+            return None;
+        }
+        if !busy_wait(fs_a, start) {
+            wtdie(fs_a, SIGNAL_WRITABLE, BERRY_ERR_TIMEDOUT);
+        }
+    }
+    let mut obs = 0u64;
+    if berry_object_wait_one(rep_a, SIGNAL_READABLE, now() + BLKD_REPLY_CAP, &mut obs) != 0 {
+        let _ = berry_handle_close(rep_a);
+        let _ = berry_handle_close(sb_a);
+        return None;
+    }
+    let mut rep = [0u8; 32];
+    let mut nb = rep.len();
+    let mut nh = 0usize;
+    let r = berry_channel_recv(rep_a, rep.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh);
+    let _ = berry_handle_close(rep_a);
+    if r == 0 && nb == fsp::HDR && rep[0] == fsp::ST_OK && fsp::hdr_txid(&rep[..nb]) == Some(1) {
+        Some(sb_a)
+    } else {
+        let _ = berry_handle_close(sb_a);
+        None
+    }
+}
+
+fn wm_attach_rpc(h: Handle, srv: Handle, cli: Handle, role: u8) -> Result<(u32, u16), ()> {
+    let mut req = [0u8; gp::WM_ATTACH_ROLE_REQ_LEN];
+    let n = match gp::encode_wm_attach_role_req(&mut req, role) {
+        Some(n) => n,
+        None => {
+            // 角色野值（调用方编程错）：srv 未被 take——显式回收后拒。
+            let _ = berry_handle_close(srv);
+            return Err(());
+        }
+    };
     let hs = [srv];
+    let start = now(); // 进环时刻：满队等待的总帽锚点（busy_wait）
     loop {
         let s = berry_channel_send(h, req.as_ptr(), n, hs.as_ptr(), 1);
         if s == 0 {
@@ -5856,7 +6701,9 @@ fn wm_attach_rpc(h: Handle, srv: Handle, cli: Handle) -> Result<u32, ()> {
             let _ = berry_handle_close(srv);
             return Err(());
         }
-        wait(h, SIGNAL_WRITABLE);
+        if !busy_wait(h, start) {
+            wtdie(h, SIGNAL_WRITABLE, BERRY_ERR_TIMEDOUT);
+        }
     }
     // 发送成功：srv 已随帧 take（wmd 侧自处）——本表零收口面。
     // ack 在新通道 cli 端收（60s 帽——BLKD_REPLY_CAP 同值，TCG 慢靴裕量）。
@@ -5871,10 +6718,15 @@ fn wm_attach_rpc(h: Handle, srv: Handle, cli: Handle) -> Result<u32, ()> {
     if berry_channel_recv(cli, rep.as_mut_ptr(), &mut nb, rh.as_mut_ptr(), &mut nh) != 0 {
         return Err(());
     }
-    if nb == 1 && rep[0] == gp::ST_OK && nh == 1 {
-        let id = rh[0];
-        let _ = berry_handle_close(rh[0]);
-        return Ok(id);
+    if nh == 1 {
+        match gp::parse_wm_attach_role_rep(&rep[..nb]) {
+            Some(Ok(sid)) => {
+                let id = rh[0];
+                let _ = berry_handle_close(rh[0]);
+                return Ok((id, sid));
+            }
+            _ => {}
+        }
     }
     for i in 0..nh {
         let _ = berry_handle_close(rh[i]);
@@ -5958,39 +6810,54 @@ fn wm_detach_rpc(h: Handle) -> bool {
     nb == 1 && rep[0] == gp::ST_OK
 }
 
-/// 同 id 已活判据的 wmd 表查（重开=聚焦刀——`app_serve_spawn` 同 id 命中
-/// 分支的预检件）：控制端临时 dup（WMD_CLI_DUP 现源——wm_subscribe /
-/// wm_attach 同面；svcmgr 单线程独占，控制通道 cli 侧 FIFO 无第二读者，
-/// 应答互截禁例结构性不达）发 OP_WM_TABLE_GET → 短帽收全表快照 →
-/// **可见 ∧ APP 层表项 ≥ 2** = 有应用窗在场。≥2 判据的基准：launcher 恒
-/// 恰一枚 APP 层窗（桌面自窗——状态栏是 SYSTEM 层，SELF_WINS 账
-/// [状态栏 SYSTEM, 桌面 APP]），每 [ui] app 恰补一枚全屏 APP 层窗
-/// （mms-app 形）——APP 层可见窗数 1 = 仅桌面（无应用窗）、≥2 = 至少一
-/// 枚应用窗在场。任何失败面（wmd 未起/dup 败/发送败/帽到/畸形）= false
-/// ——保守归窗不在场走现状回收路（查询失败零新行为面）。
-fn app_alive_win_present() -> bool {
+/// 同 id 已活判据的前台化查询（GUI 根修契约 C3——重开=聚焦刀的换轨：
+/// 旧判据「全表可见 APP 层窗 ≥ 2」靠数数，八个现役应用不建窗时恒假）。
+/// 判据按「这个应用自己的窗」：`sid` = 拉起时 wmd 签发的会话号（attach ack
+/// 携带）→ [`wm_ctl_rpc`] 发 OP_WM_SESSION(SHOW) → wmd 把该会话最上一枚
+/// 自有窗露出来（隐藏则取消隐藏 + 接焦——v1 单可见：当时在前的应用窗随之
+/// 收起）并回 `(n_wins, n_vis)`。返 true = 窗可见（已在前台或刚被露出）→
+/// 调用方走 `alive` 不回收不重拉；false = 该会话名下无窗（没建窗就 park、
+/// 窗被返回键/主页键销掉、表查失败面）或 wmd 未起——维持回收再开现状路
+/// （无窗可露，聚焦无目标；查询失败零新行为面）。转发点在文件尾
+/// （[`app_spawn_alive_gate`]——批3 二分工程解的位置约束）。
+fn app_session_shown(sid: u16) -> bool {
+    app_session_rpc(sid, gp::WM_SESSION_SHOW).map_or(false, |(_, n_vis)| n_vis > 0)
+}
+
+/// 会话可见性只查（驱逐选老用——前台应用不得被踢）：`sid` 名下有可见窗
+/// = 前台。查询失败面 false（与 LRU 选老合流：前台应用恒是最近使用的那
+/// 枚，last_touch 序兜底）。
+fn app_session_visible(sid: u16) -> bool {
+    sid != 0 && app_session_rpc(sid, gp::WM_SESSION_QUERY).map_or(false, |(_, n_vis)| n_vis > 0)
+}
+
+/// OP_WM_SESSION 的 RPC 半程：控制端临时 dup（WMD_CLI_DUP 现源——
+/// wm_subscribe / wm_attach 同面；svcmgr 单线程独占，控制通道 cli 侧 FIFO
+/// 无第二读者，应答互截禁例结构性不达）→ [`wm_ctl_rpc`] → `Ok((n_wins,
+/// n_vis))`；会话号不认识（DETACH 后/从未签发）与其余失败面 = Err。
+fn app_session_rpc(sid: u16, act: u8) -> Result<(u8, u8), ()> {
     let src = WMD_CLI_DUP.load(Ordering::Relaxed);
     if src == 0 {
-        return false; // wmd 未起（rootfs 相）——窗面恒缺席
+        return Err(()); // wmd 未起（rootfs 相）——窗面恒缺席
     }
     let mut ctl: Handle = 0;
     if berry_handle_duplicate(src, RIGHT_SEND | RIGHT_RECV, &mut ctl) != 0 || ctl == 0 {
-        return false;
+        return Err(());
     }
-    let ok = app_alive_win_probe(ctl);
+    let r = wm_ctl_rpc(ctl, sid, act);
     // 用毕即关（sub_dup 先例；关失败 = 一次性 1 槽泄漏可忍，零 trap 纪律）。
     let _ = berry_handle_close(ctl);
-    ok
+    r
 }
 
-/// `app_alive_win_present` 的 RPC 半程（临时 dup 已就位）：预排液 → 带帽
-/// 发送 → 带帽等应答 → 满额窗收 → 快照解析 + 判据。帽复用
-/// `WM_DETACH_CAP_NS`（10s——同值同理由：伙伴服务 RPC 不用 60s 族长帽，
-/// 失败一次不阻回收决策；wmd 健康 = serve 轮询 ms 级回）。预排液先行 =
-/// 应答判读即本函数全部语义（无 DETACH 的「摘除由 wmd 帧序保证」兜底），
-/// 上一轮帽到滞留控制通道 cli 侧的陈旧快照帧必须先清（wm_detach_rpc 同
-/// 款；随行 handle 全量收口丢弃）。
-fn app_alive_win_probe(h: Handle) -> bool {
+/// 控制通道会话 RPC（临时 dup 已就位）：预排液 → 带帽发送 → 带帽等应答 →
+/// 满额窗收 → 三态解析。帽复用 `WM_DETACH_CAP_NS`（10s——同值同理由：伙伴
+/// 服务 RPC 不用 60s 族长帽，失败一次不阻回收决策；wmd 健康 = serve 轮询
+/// ms 级回）。预排液先行 = 应答判读即本函数全部语义，上一轮帽到滞留控制通
+/// 道 cli 侧的陈旧应答必须先清（wm_detach_rpc 同款；随行 handle 全量收口
+/// 丢弃）。会话在册回 4B `(n_wins, n_vis)`；ST_NOENT（会话号不认识）与其余
+/// 非 OK 1B、畸形、发送败、帽到 → Err。
+fn wm_ctl_rpc(h: Handle, sid: u16, act: u8) -> Result<(u8, u8), ()> {
     let mut msg = [0u8; 256];
     let mut hh = [0 as Handle; 8];
     loop {
@@ -6001,50 +6868,47 @@ fn app_alive_win_probe(h: Handle) -> bool {
             break;
         }
         if s != 0 {
-            return false;
+            return Err(());
         }
         for k in 0..nh {
             let _ = berry_handle_close(hh[k]);
         }
     }
-    let mut req = [0u8; 4];
-    let n = gp::encode_wm_table_get_req(&mut req);
+    let mut req = [0u8; gp::WM_SESSION_REQ_LEN];
+    let n = match gp::encode_wm_session_req(&mut req, sid, act) {
+        Some(n) => n,
+        None => return Err(()),
+    };
     loop {
-        let s = berry_channel_send(h, req.as_ptr(), n, core::ptr::null(), 0);
+        let s = berry_channel_send(h, req.as_ptr(), n, core::ptr::null_mut(), 0);
         if s == 0 {
             break;
         }
         if s != BERRY_ERR_BUSY {
-            return false;
+            return Err(());
         }
         let mut obs = 0u64;
         if berry_object_wait_one(h, SIGNAL_WRITABLE, now() + WM_DETACH_CAP_NS, &mut obs) != 0 {
-            return false;
+            return Err(());
         }
     }
     let mut obs = 0u64;
     if berry_object_wait_one(h, SIGNAL_READABLE, now() + WM_DETACH_CAP_NS, &mut obs) != 0 {
-        return false; // 帽到（wmd 楔死形）——本帧成陈旧帧，归下轮预排液清
+        return Err(()); // 帽到（wmd 楔死形）——本帧成陈旧帧，归下轮预排液清
     }
     let mut rep = [0u8; 256];
     let mut rh = [0 as Handle; 8];
     let mut nb = rep.len();
     let mut nh = rh.len();
     if berry_channel_recv(h, rep.as_mut_ptr(), &mut nb, rh.as_mut_ptr(), &mut nh) != 0 {
-        return false;
+        return Err(());
     }
     for i in 0..nh {
         let _ = berry_handle_close(rh[i]);
     }
-    match gp::parse_wm_snapshot_rep(&rep[..nb]) {
-        Some(Ok(snap)) => snap
-            .entries
-            .iter()
-            .take(snap.count)
-            .filter(|e| e.layer == gp::WM_LAYER_APP && e.flags & gp::WM_WIN_F_VISIBLE != 0)
-            .count()
-            >= 2,
-        _ => false,
+    match gp::parse_wm_session_rep(&rep[..nb]) {
+        Some(Ok(v)) => Ok(v),
+        _ => Err(()),
     }
 }
 
@@ -6057,7 +6921,7 @@ fn eco_line(console: Handle, why: &[u8]) {
     let n = 5 + why.len();
     line[5..n].copy_from_slice(why);
     line[n] = b'\n';
-    send_retry(console, line.as_ptr(), n + 1);
+    let _ = send_retry(console, line.as_ptr(), n + 1);
 }
 
 /// app 降级行 `eco: app <id> <why>`——与 eco_skip/eco_line 分立：那两窗
@@ -6077,7 +6941,7 @@ fn eco_app(console: Handle, id: &[u8], why: &[u8]) {
     line[n..n + why.len()].copy_from_slice(why);
     n += why.len();
     line[n] = b'\n';
-    send_retry(console, line.as_ptr(), n + 1);
+    let _ = send_retry(console, line.as_ptr(), n + 1);
 }
 
 /// 裁决 B（波 4 W4-RECON §1.7 铁律）：boot 批对 [ui] app「入册不拉起」
@@ -6094,14 +6958,15 @@ fn app_gui_deferred(console: Handle, id: &[u8]) {
     line[n..n + 13].copy_from_slice(b" gui deferred");
     n += 13;
     line[n] = b'\n';
-    send_retry(console, line.as_ptr(), n + 1);
+    let _ = send_retry(console, line.as_ptr(), n + 1);
 }
 
 // ---- cbox 刀 2（`.agents/plans/cbox/design.md`）：黑匣子排液落账面 ----
 // 纯核（快照解码/行编解码/合并轮转/boot 续号）单源在 berry-cbox；本段 =
 // 会话编排：排液 → 读账本 → boot id → 合并去重 → 分片 PUT staging +
-// TRUNC 收口 → 读回对拍。落账窗安全论证（fsproto 严格串行无请求号 ⇒
-// 唯一活跃客户纪律）：
+// TRUNC 收口 → 读回对拍。落账窗（fs 私有应答通道刀之后：应答各走各的
+// 通道、写事务一次只许一个——下面的窗口不再是应答安全的前提，保留为
+// 账本写者不交叠的编排；「唯一活跃客户」是当年的立规理由）：
 // - battery：fsmgr Ok 后、launcher 前的机械唯一 client 窗（fs 端点集刚建，
 //   vnet 已起〔F122 前移臂〕但零 fs 端持有，launcher/app 未起——机制性
 //   排除交叠，非时序赌目）；
@@ -6226,28 +7091,6 @@ fn cbox_restore_ledger(h: Handle, len: usize) -> Result<(), i64> {
     Ok(())
 }
 
-/// 陈旧应答排空（死亡面前置）：死者若死在 RPC 中途（send 后 wait 前/超时
-/// 后迟归），队列可能残留其应答帧——先收干净再发自己的请求，防首个 recv
-/// 吃到死者的帧（fsproto 无请求号，recv 无法辨别归属）。随行 handle 全量
-/// close 丢弃（app_supervise drain 同纪律）；链异常不 trap（留给后续 RPC
-/// 失败面收口——cbox 失败勿杀 svcmgr）。残余窗（排空时服务端仍在处理
-/// 死者请求）与 bsh「唯一读者」纪律同类——既有系统性挂账，非本刀新增面。
-fn cbox_drain_stale(h: Handle) {
-    let mut msg = [0u8; 256];
-    let mut hh = [0 as Handle; 6];
-    loop {
-        let mut nb = msg.len();
-        let mut nh = hh.len();
-        let s = berry_channel_recv(h, msg.as_mut_ptr(), &mut nb, hh.as_mut_ptr(), &mut nh);
-        if s == BERRY_ERR_AGAIN || s != 0 {
-            return;
-        }
-        for k in 0..nh {
-            let _ = berry_handle_close(hh[k]);
-        }
-    }
-}
-
 /// gui8 冒烟相冻结门（与 berry-launcher `layout_io::smoke_mode` 同一哨兵
 /// `GUI8.SMK` / 载荷 `BERRYOS-GUI8-SMOKE-V1\n`——wire 契约常量双读者，
 /// 单源在 gui8-smoke 夹具）：在席 = fixture 世界，cbox 一切 fs 落账窗
@@ -6272,18 +7115,22 @@ fn cbox_smoke_freeze(h: Handle) -> bool {
 /// [`cbox::boot_pick`] 内容匹配定终身、后续续用——与 launcher init 落账
 /// 三写者同 boot 幂等）→ merge 去重 → 需要时写盘对拍。`Ok(账本现存行
 /// 数)` / `Err`（任一步失败——调用方 eco 降级，监督面照跑）：1=syscall
-/// 2=decode 3=read 4=write。`stale`：battery 窗队列机械纯净（false）；
-/// 死亡面 true（见 [`cbox_drain_stale`]）。
-fn cbox_flush(h: Handle, stale: bool) -> Result<usize, u8> {
+/// 2=decode 3=read 4=write。
+///
+/// fs 私有应答通道刀（2026-11-30）之前这里先做一步「陈旧应答排空」：死亡
+/// 面在发自己的请求前把共用 fs_a 队列收干净（死者死在 RPC 中途留下的应
+/// 答帧）——那一把裸收会把别的活客户端的在途应答一并吃掉（gen-2 启动器
+/// init 窗的抑制门就是为它设的；2026-11-29 云桌面数据盘上关一次设置卡
+/// 90 秒也是它：启动器的 STAT 应答被死亡面读走）。应答各走各的私有通道
+/// 之后，死者的迟到应答落不进任何别人的队列（它的应答端随进程关掉，
+/// 服务端见 DEAD 丢包），没有东西可排，这一步连同它的门害一起删掉。
+fn cbox_flush(h: Handle) -> Result<usize, u8> {
     if h == 0 {
         return Err(0);
     }
-    if stale {
-        cbox_drain_stale(h);
-    }
     // gui8 冒烟相冻结（[`cbox_smoke_freeze`] 头注）：零排液零落账，
     // `Ok(0)` = 空账本语义（battery 标记面 = `CBOX ok n=0`——fixture 世界
-    // 真值：零落账）。stale 排空在门前照走——会话卫生态不随冻结退化。
+    // 真值：零落账）。
     if cbox_smoke_freeze(h) {
         return Ok(0);
     }
@@ -6361,15 +7208,14 @@ fn cbox_ok_line(console: Handle, n: usize) {
     let dn = nb.len() - i;
     line[10..10 + dn].copy_from_slice(&nb[i..]);
     line[10 + dn] = b'\n';
-    send_retry(console, line.as_ptr(), 10 + dn + 1);
+    let _ = send_retry(console, line.as_ptr(), 10 + dn + 1);
 }
 
 /// 死亡面排液（app_supervise TERMINATED 命中后）：`cbox rec` eco 面恒走
 ///（新 seq 在册时——serial 面包屑；全寄存器 dump 串口已有）；fs 落盘只在
-/// `sole`（死者是最后一个活 app——表空 = 无并发 fs client，见模块头安全
-/// 论证）门后。多 app 并存时活者可能正处 fs RPC 中途，此刻写 = 回混毁
-/// 无辜会话，宁缺勿毁——记录延后到下个安全窗，`(boot, seq)` 去重保不重
-/// 不漏。
+/// `sole`（死者是最后一个活 app——表空 = 无并发 fs client，见模块头的
+/// 落账窗）门后。多 app 并存时记录延后到下个安全窗——账本的写者不交叠
+/// （读改写撞了会后写的盖掉先写的）；`(boot, seq)` 去重保不重不漏。
 fn cbox_death_flush(console: Handle, sole: bool) {
     let Ok(snap) = cbox_drain_snap() else {
         return;
@@ -6394,14 +7240,14 @@ fn cbox_death_flush(console: Handle, sole: bool) {
         return;
     }
     // gen-2 init 窗抑制（[5]，见 LAUNCHER_INIT_UNTIL 头注）：窗内 launcher
-    // 正持自有 fs dup 发 init RPC，此刻经 FS_A 排液/写账 = 单应答队列上
-    // 双活跃客户交叠（stale 排空会误吃 gen-2 在途应答）。`cbox rec` eco
-    // 面已在上方照发——记录留 RAM 表延后下个安全窗，(boot, seq) 去重保
-    // 不重不漏。
+    // 的 init 正对账本做读改写（init_flush），此刻再经 FS_A 写账 = 两个写
+    // 者各自读到旧账、各写各的——后写的盖掉先写的（内核表已排空的记录
+    // 就此丢）。`cbox rec` eco 面已在上方照发——记录留 RAM 表延后到下个
+    // 安全窗，(boot, seq) 去重保不重不漏。
     if now() < LAUNCHER_INIT_UNTIL.load(Ordering::Relaxed) {
         return;
     }
-    if cbox_flush(fsa, true).is_err() {
+    if cbox_flush(fsa).is_err() {
         eco_line(console, b"cbox w");
     }
 }
@@ -6502,89 +7348,7 @@ fn u1_selftest(console: Handle, fs_a: Handle) -> bool {
     true
 }
 
-/// U1 单子拉起：fs gift（[rootfs dup, fs 客户端 dup]——gift[2]/[3] 槽位
-/// 语义同 bsh，libc `rootfs_h()`/`fs_h()` 消费，stdhello 预拉同款）+ 私有
-/// stdout（收进 [`U1_WIN`]）+ 阻塞 reap，返 Some((真码, 长度))。失败（档
-/// 缺/spawn Err/无 EOF/reap Err）返 None——步链上层打诊断行（arm 不自
-/// 陷：标记缺失已 loud，诊断留给 u1_diag 汇总）。
-/// X-5 停滞踢门（no-EOF 超帽面专用，happy path 零面）：一次手动供给扫
-/// （pager_main 内环同形——0x23 逐活槽，全 identity 验）+ 5s 二次 READABLE
-/// 等。复活（true）= 供给链竞速丢服务（内核 el0 pager 唤醒面待修——踢门
-/// 即自愈：arm 在池可服务，唯 pager_main 久未轮到；2026-11-07 三跑三形
-/// 实证 + 踢门复现腿定谳），调用方续收不降级；死寂（false）= 子不在缺页
-/// 等待（IPC 等待/更深处），降级路径走僵尸收口。行前缀参数化（u1/hexyl
-/// 两用）；在册窗数一并打（注册表面取证——滞子窗恒在册，0 = 注册已丢）。
-fn stall_kick(console: Handle, tag: &[u8], ch: Handle) -> bool {
-    // 单发踢门：只打**首个活槽**一次 0x23。疗效不在供一页，而在 take→
-    // 唤 faulter→其重武装→唤 el0_pager_key 这条链把「卡睡在旧 0x23 里
-    // 的 pager_main」重新叫醒（丢唤醒后首个新 arm 即复活 pager，后续全
-    // 速续供——hexyl 百页级也一轮即愈）。**单发纪律**：0x23 空池无限
-    // 阻塞——多槽扫会在 arm 耗尽时把本任务吊死；单发只碰确知在池的
-    // 那个 arm，空池窗 = 超帽→踢门间 μs 级（且该窗内 pager 已自愈，
-    // 任意后续 arm 都会放行本调用）。窗数普查（纯原子读零调用）随行。
-    let mut n = 0usize;
-    let mut first = (0 as Handle, 0 as Handle, 0i64);
-    for slot in PAGER_REQS.iter() {
-        if !slot.active.load(Ordering::Acquire) {
-            continue;
-        }
-        if n == 0 {
-            first = (
-                slot.dv.load(Ordering::Relaxed) as Handle,
-                slot.sv.load(Ordering::Relaxed) as Handle,
-                slot.delta.load(Ordering::Relaxed),
-            );
-        }
-        n += 1;
-    }
-    // 分拣仪三件套：0x23 返码（0=供上 / 负 errno：EBADF 陈旧句柄；EINVAL
-    // 刀前=全局取臂错配消耗（repro4 三发实锚）/ 过滤取刀 72e5789 起=本窗
-    // 无武装臂 NoneForVd 快跳——舞已灭）+ 圈数快照（冻结=S2 pager 楔死；
-    // 爬升=活着——语义历两刀不变）。
-    let mut rc = 0i64;
-    let sw0 = PAGER_SWEEPS.load(Ordering::Relaxed);
-    if n > 0 {
-        rc = berry_pager_supply_mapped(first.0, first.1, first.2) as i64;
-    }
-    // 2s 圈数采样窗（兼当早收哨）：pager 若活着，活跃让步 1ms/圈必爬升。
-    let mut obs = 0u64;
-    let _ = berry_object_wait_one(ch, SIGNAL_READABLE, now() + 2_000_000_000, &mut obs);
-    let sw1 = PAGER_SWEEPS.load(Ordering::Relaxed);
-    let ok = berry_object_wait_one(ch, SIGNAL_READABLE, now() + 5_000_000_000, &mut obs) == 0;
-    let head: &[u8] = if ok {
-        b": kick ok rc="
-    } else {
-        b": kick dead rc="
-    };
-    let mut line = [0u8; 72];
-    let mut len = 0usize;
-    line[..tag.len()].copy_from_slice(tag);
-    len += tag.len();
-    line[len..len + head.len()].copy_from_slice(head);
-    len += head.len();
-    if rc < 0 {
-        line[len] = b'-';
-        len += 1;
-    }
-    len = push_dec(&mut line, len, rc.unsigned_abs());
-    line[len..len + 4].copy_from_slice(b" sw=");
-    len += 4;
-    len = push_dec(&mut line, len, sw0);
-    line[len] = b'/';
-    len += 1;
-    len = push_dec(&mut line, len, sw1);
-    line[len..len + 5].copy_from_slice(b" win=");
-    len += 5;
-    line[len] = b'0' + (n / 10) as u8;
-    line[len + 1] = b'0' + (n % 10) as u8;
-    len += 2;
-    line[len] = b'\n';
-    len += 1;
-    send_retry(console, line.as_ptr(), len);
-    ok
-}
-
-/// 十进制无符号追加写（stall_kick 分拣仪行组装用；返回新长度）。
+/// 十进制无符号追加写（诊断行组装用：u1 子被击杀行、X6 观测行；返回新长度）。
 fn push_dec(line: &mut [u8], len: usize, mut v: u64) -> usize {
     let mut tmp = [0u8; 20];
     let mut t = 0usize;
@@ -6602,8 +7366,8 @@ fn push_dec(line: &mut [u8], len: usize, mut v: u64) -> usize {
     len + t
 }
 
-/// X-6 刀0 观测行发射：单行原子 `\nX6 pg=<供给页数> sw=<扫圈数>`（stall_kick
-/// 行组装同形——[0u8;72] 帽 + copy_from_slice 定宽前缀 + push_dec 多位十
+/// X-6 刀0 观测行发射：单行原子 `\nX6 pg=<供给页数> sw=<扫圈数>`（行组装
+/// = [0u8;72] 帽 + copy_from_slice 定宽前缀 + push_dec 多位十
 /// 进制 + 显式换行单发）。恰三点（hello/hexyl/boot 尾各一——bench 冻结
 /// 词形契约；stdhello/U1 在首行前 = 黑暗基线不发）；x5_foot/dpg 相位不经
 /// boot 验证环，发射点天然零发射；行不带钟——页/s 的钟 = 宿主侧 marker
@@ -6623,9 +7387,26 @@ fn x6_mark(console: Handle) {
     len = push_dec(&mut line, len, PAGER_SWEEPS.load(Ordering::Relaxed));
     line[len] = b'\n';
     len += 1;
-    send_retry(console, line.as_ptr(), len);
+    let _ = send_retry(console, line.as_ptr(), len);
 }
 
+/// U1 单子拉起：fs gift（[rootfs dup, fs 客户端 dup]——gift[2]/[3] 槽位
+/// 语义同 bsh，libc `rootfs_h()`/`fs_h()` 消费，stdhello 预拉同款）+ 私有
+/// stdout（收进 [`U1_WIN`]）+ 阻塞 reap，返 Some((真码, 长度))。失败（档
+/// 缺/spawn Err/无 EOF/reap Err）返 None——步链上层打诊断行（arm 不自
+/// 陷：标记缺失已 loud，诊断留给 u1_diag 汇总）。
+///
+/// **没有「停滞踢门」**（GUI 根修第二轮后半——主会话对简报 S7 第二句的裁决：
+/// svcmgr 的 serve 环里不留 0x23 调用）。旧形在 EOF 超帽后向内核发分页供给
+/// 请求 0x23（`berry_pager_supply_mapped`）想把泊着的 pager 叫醒，但现行
+/// 调用方——本函数与启动遍历里的 hexyl——拉的都是急装子（`force_eager`：
+/// 全幅预拷，没有分页面），不存在供给停滞，踢门对它们从不可能对症；而
+/// 0x23 在分页池空时永久泊车（内核 `pager_supply_common`：空池走
+/// `block_current(.., u64::MAX)`，没有超时参量），一旦走到就是把 svcmgr
+/// 的主线程泊死在 EL0 pager 键上。不可达且无帽的内核调用不该留在 init 的
+/// 服务环里，所以整段删除：EOF 超帽 = 直接 no-EOF 降级加僵尸收口。将来若
+/// 真要给按需装载的子进程踢门，需要内核给一个带超时的形（ABI 加号，归
+/// owner），届时再按那个形重写。
 fn uu_run(console: Handle, fs_a: Handle, name: &[u8], args: &[&[u8]]) -> Option<(i32, usize)> {
     let (data_off, data_len) = cpio_find(H_ROOTFS, name)?;
     let (out_s, out_c) = channel_pair();
@@ -6660,6 +7441,7 @@ fn uu_run(console: Handle, fs_a: Handle, name: &[u8], args: &[&[u8]]) -> Option<
             // 面；uu 非长命常驻，槽位/pager 键竞速反而净减）。
             force_eager: true,
             env: &[],
+            boot_role: false,
         },
     ) {
         Ok(c) => c,
@@ -6700,7 +7482,7 @@ fn uu_run(console: Handle, fs_a: Handle, name: &[u8], args: &[&[u8]]) -> Option<
                 eof = true;
             } else {
                 if got + nb > cap.len() {
-                    send_retry(console, b"u1: overflow\n".as_ptr(), 13);
+                    let _ = send_retry(console, b"u1: overflow\n".as_ptr(), 13);
                     // 溢出 = 子活跃面：同款 terminate→reap 收口（免僵尸）。
                     let _ = berry_process_terminate(child.hp, 9);
                     let _ = child.reap();
@@ -6717,20 +7499,72 @@ fn uu_run(console: Handle, fs_a: Handle, name: &[u8], args: &[&[u8]]) -> Option<
         if s != BERRY_ERR_AGAIN {
             trap();
         }
-        let mut obs = 0u64;
-        if berry_object_wait_one(out_s, SIGNAL_READABLE, now() + U1_EOF_CAP, &mut obs) != 0 {
-            // X-5 踢门（诊断+自愈双面）：复活 = 续收不降级（竞速瞬滞 ~5s
-            // 自愈；判决行保留取证）；死寂 = no-EOF 降级 + 僵尸收口。
-            if stall_kick(console, b"u1", out_s) {
-                continue;
-            }
-            send_retry(console, b"u1: no EOF\n".as_ptr(), 11);
+        // GUI 根修第二轮 V-2：等 EOF 的同时等子进程 TERMINATED。被内核击杀的子
+        // （用户态异常 / G1.5）永远不发 EOF——内核 G1.5 不发通道 EOF，但落退出
+        // 钩子（Process 置 Exited 并唤醒 TERMINATED 等待者），所以这里同等
+        // TERMINATED 就能看见它。TERMINATED 先到：把已入队的帧收干——有 EOF 走
+        // 正常收口；没有 = 被击杀形，打 `u1: child killed <code>` 诊断后 reap
+        // 收口返 None（上层再打 `u1: step N code ee00`——`U1 ok` 缺失 = 红得
+        // 可见，启动链继续走）。
+        let mut whs = [out_s, child.hp];
+        let wsigs = [SIGNAL_READABLE, SIGNAL_TERMINATED];
+        let (mut widx, mut wobs) = (0usize, 0u64);
+        if berry_object_wait_many(whs.as_ptr(), wsigs.as_ptr(), 2, now() + U1_EOF_CAP, &mut widx, &mut wobs) != 0 {
+            // EOF 超帽：U1 子全是急装装载（force_eager），没有分页面——不踢门
+            // （见函数头注）；直接 no-EOF 降级 + 僵尸收口。
+            let _ = send_retry(console, b"u1: no EOF\n".as_ptr(), 11);
             let _ = berry_process_terminate(child.hp, 9);
             let _ = child.reap();
             if berry_handle_close(out_c) != 0 || berry_handle_close(out_s) != 0 {
                 trap();
             }
             return None;
+        }
+        if widx == 1 {
+            // TERMINATED 先到：排干已入队的帧找 EOF。排干路上的溢出与正常
+            // READABLE 路同款可见（`u1: overflow`）并按被击杀形收口——不再
+            // 静默丢（第二轮驳斥：两路溢出语义不一致；wait_many 取入参序最
+            // 前者、READABLE 又是队非空即置，widx==1 时队列通常已空，本臂
+            // 实际不可达——留作防御面）。
+            let mut eof_queued = false;
+            let mut overflow = false;
+            loop {
+                let mut nb = msg.len();
+                let mut nh = hh.len();
+                let s = berry_channel_recv(out_s, msg.as_mut_ptr(), &mut nb, hh.as_mut_ptr(), &mut nh);
+                if s == BERRY_ERR_AGAIN {
+                    break;
+                }
+                if s != 0 {
+                    trap();
+                }
+                for k in 0..nh {
+                    let _ = berry_handle_close(hh[k]);
+                }
+                if nb == 0 {
+                    eof_queued = true;
+                    break;
+                }
+                if got + nb > cap.len() {
+                    send_retry(console, b"u1: overflow\n".as_ptr(), 13);
+                    overflow = true;
+                    break;
+                }
+                cap[got..got + nb].copy_from_slice(&msg[..nb]);
+                got += nb;
+            }
+            if !eof_queued {
+                // 被击杀形（或排干溢出）：诊断行 + reap 收口（TERMINATED 已落，reap 瞬回）。
+                let code = child.reap().unwrap_or(0);
+                if !overflow {
+                    u1_killed_diag(console, code);
+                }
+                if berry_handle_close(out_c) != 0 || berry_handle_close(out_s) != 0 {
+                    trap();
+                }
+                return None;
+            }
+            eof = true;
         }
     }
     let code = match child.reap() {
@@ -6759,7 +7593,23 @@ fn u1_diag(console: Handle, step: usize, code: usize) {
     line[10..16].copy_from_slice(b" code ");
     put_hex4(&mut line[16..20], code);
     line[20] = b'\n';
-    send_retry(console, line.as_ptr(), 21);
+    let _ = send_retry(console, line.as_ptr(), 21);
+}
+
+/// U1 子被内核击杀的诊断行（`u1: child killed <code>\n`——GUI 根修第二轮
+/// V-2）：子进程 TERMINATED 已落而 EOF 未到 = 用户态异常 / G1.5 击杀形（不
+/// 跑退出钩子）；`code` = reap 读到的退出码（内核击杀为负值）。
+fn u1_killed_diag(console: Handle, code: i32) {
+    let mut line = [0u8; 40];
+    line[..17].copy_from_slice(b"u1: child killed ");
+    let mut n = 17;
+    if code < 0 {
+        line[n] = b'-';
+        n += 1;
+    }
+    n = push_dec(&mut line, n, code.unsigned_abs() as u64);
+    line[n] = b'\n';
+    send_retry(console, line.as_ptr(), n + 1);
 }
 
 /// U1 子串断言助手（hay 含 needle 与否；ls 输出面）。
@@ -7099,6 +7949,7 @@ fn p3_sig_guard(console: Handle, id: &[u8], bap_off: u64, bap_len: u64, step: &m
             // 短命测试族缺省 demand（X-5 家族常径；像 ~26KB 小窗走查）。
             force_eager: false,
             env: &[],
+            boot_role: false,
         },
     ) {
         Err(()) => {
@@ -7226,6 +8077,89 @@ fn app_read_guards<'a>(
     Some((sc, man, uface))
 }
 
+/// 系统资产（字库在前、系统符号包在后）的共享只读 VMO：第一次拉起图形进程时造
+/// 一次，之后常驻到关机——每次拉起以只读档映进子进程的 [`fontgift::FONT_VA`]，物理
+/// 页全系统一份。句柄留本进程：子进程只拿映射、不拿句柄，谁也改不了里面的内容（内核
+/// 把叶登记成只读，`vmar_protect` 只降不升）。常量、规划与环境变量见 [`fontgift`]
+/// （lib 的纯函数面，规则 17 的「系统字体单源」）。
+static mut FONT_VMO: Option<(Handle, fontgift::Gift)> = None;
+
+/// 字库窗口的拉起选项：只读映射。
+const FONT_WINDOW_RO: SpawnOpts = SpawnOpts { window_read_only: true, syscall_mask: None };
+
+/// API 1 防绕过底座：按应用身份生成最小 syscall 允许位图（剥夺系统管理/设备/特权号）。
+fn app_syscall_mask(id: &[u8]) -> [u64; 4] {
+    let mut w0 = u64::MAX;
+    // 剥夺 pager 供页与挂起原语
+    w0 &= !((1u64 << 0x21) | (1u64 << 0x23) | (1u64 << 0x24) | (1u64 << 0x3E));
+    // 非终端应用剥夺进程创建/启动/强杀能力
+    if id != b"TERMINAL" {
+        w0 &= !((1u64 << 0x31) | (1u64 << 0x32) | (1u64 << 0x3B));
+    }
+    let mut w1 = u64::MAX;
+    // 剥夺 cbox 排液、boot_event、受限态、设备 IRQ/MMIO 与 MicroVM
+    w1 &= !((1u64 << (0x42 - 64))
+        | (1u64 << (0x43 - 64))
+        | (1u64 << (0x4A - 64))
+        | (1u64 << (0x4B - 64))
+        | (1u64 << (0x71 - 64))
+        | (1u64 << (0x72 - 64))
+        | (1u64 << (0x73 - 64))
+        | (1u64 << (0x77 - 64))
+        | (1u64 << (0x78 - 64))
+        | (1u64 << (0x79 - 64)));
+    let mut w2 = u64::MAX;
+    // 剥夺全局策略绑定、遥测打开、远程证明与关机
+    w2 &= !((1u64 << (0x83 - 128))
+        | (1u64 << (0x84 - 128))
+        | (1u64 << (0x85 - 128))
+        | (1u64 << (0x88 - 128)));
+    // 0xC0..=0xFF 未定义高号全封
+    [w0, w1, w2, 0]
+}
+
+/// 取系统资产的共享只读 VMO（造过就直接给），返（句柄，里面装了什么）。字库条目
+/// 不在、读不出、超帽都返 `None`——字库不是生存面，造不出就不映射，子进程的文字照点阵；
+/// 下一次拉起再试。符号包条目不在或读不出只少符号，字库照给。
+fn font_vmo() -> Option<(Handle, fontgift::Gift)> {
+    // SAFETY: svcmgr 单线程；本静态只在这一处读写。
+    if let Some(got) = unsafe { FONT_VMO } {
+        return Some(got);
+    }
+    let got = font_vmo_make()?;
+    // SAFETY: 同上。
+    unsafe { FONT_VMO = Some(got) };
+    Some(got)
+}
+
+/// 造系统资产的 VMO，返（句柄，里面装了什么）；失败面见 [`font_vmo`]。符号包读到
+/// 一半失败：整枚不要（免得给子进程一段缺尾的包——函数库那头装包时会整包拒收，所以
+/// 其实也不致画错，只是白占窗口），下一次拉起连字库一起重造。
+fn font_vmo_make() -> Option<(Handle, fontgift::Gift)> {
+    let (off, len) = cpio_find(H_ROOTFS, fontgift::FONT_ENTRY)?;
+    let symbols = cpio_find(H_ROOTFS, fontgift::SYMBOLS_ENTRY);
+    let gift = fontgift::plan(len, symbols.map(|(_, l)| l))?;
+    let map_len = gift.vmo_len();
+    let mut vmo: Handle = 0;
+    if berry_vmo_create(map_len, 0, &mut vmo) != 0 || vmo == 0 {
+        return None;
+    }
+    // 先提交整段、再往里拷（没提交的区间写不进去）：字库落在 VMO 的开头，符号包落在字库
+    // 页取整之后。拷贝借 berry-exec 的段字节泵窗（4KiB 一次）——svcmgr 是平像，`.bss` 的
+    // 余量以字节计，添不得自己的缓冲。
+    if berry_vmo_commit(vmo, 0, map_len) != 0 || !vmo_pump_from_rootfs(H_ROOTFS, off, len, vmo) {
+        let _ = berry_handle_close(vmo);
+        return None;
+    }
+    if let (Some((s_off, s_len)), Some((dst_off, _))) = (symbols, gift.symbols) {
+        if !vmo_pump_from_rootfs_at(H_ROOTFS, s_off, s_len, vmo, dst_off) {
+            let _ = berry_handle_close(vmo);
+            return None;
+        }
+    }
+    Some((vmo, gift))
+}
+
 /// 单 app 拉起（ADR #43 能力面 + §4.3 生命周期 v0：拉起 → 收口 → reap）。
 /// console=true → stdout 直打串口（子自证输出，无收集面）；false → 私有对
 /// 端作 fd1/2（hexyl 同形：`channel_pair` 的 spawn 侧交付、收集端留本表
@@ -7254,10 +8188,14 @@ fn app_read_guards<'a>(
 /// 点击（SPAWN RPC 形，本函数 defer_gui=false 路径）。理由：常驻
 /// park 形 GUI app 由 boot 批拉起 = app_reap_tail 的 EOF/reap 等待
 /// 永悬（rootfs 形 wm 缺席 park / GUI 形常驻帧循环两形皆然）。
+///
+/// `it_wait` = 回读等待门开（调度审计 S27 取证形，仅开机批按 `opt/berry/itwait`
+/// 传真；SPAWN RPC 形恒传 false，不拖住回执与稳态环）。
 fn app_launch(
     console: Handle,
     fs_a: Handle,
     defer_gui: bool,
+    it_wait: bool,
     id: &[u8],
     bap_off: u64,
     bap_len: u64,
@@ -7316,7 +8254,12 @@ fn app_launch(
     // fsmgr 对 SEND|RECV dup（env hs[5]→GIFT_H[1]→fs_h()）。半途失败两枚
     // 都试关（bsh fs_gifts 同款）；失败清理含 console=false 的 out 对（此
     // 时已分岔——spawn Err 面同款显式关两值）。wants_fs=false 两枚恒 0，
-    // spawn Ok/Err 面的关闭分支不触。
+    // spawn Ok/Err 面的关闭分支不触。RIGHT_DUPLICATE 位（GUI 根修第二轮
+    // V-1）：两柄是应用自己的常驻 dup 源——要再 dup 给孙辈的应用（berry-term
+    // 的 fs_gifts 把两柄 dup 给子 bsh）经内核 sys_handle_duplicate 的 P3-1
+    // 执法（源柄无 DUP 位即 -EACCES）；svcmgr 给 bsh 的同一对柄本就带位。
+    // 放权面：带 fs 词的应用从此可以再 dup 这两柄（句柄配额帽仍在，内核
+    // handle 表 65536 为界）；不带 fs 词的应用不受影响。
     let wants_fs = man.fs.is_some();
     let mut rootfs_dup: Handle = 0;
     let mut fs_dup: Handle = 0;
@@ -7332,7 +8275,7 @@ fn app_launch(
             }
             return (false, uface, None);
         }
-        if berry_handle_duplicate(H_ROOTFS, RIGHT_READ | RIGHT_TRANSFER, &mut rootfs_dup) != 0 {
+        if berry_handle_duplicate(H_ROOTFS, RIGHT_READ | RIGHT_TRANSFER | RIGHT_DUPLICATE, &mut rootfs_dup) != 0 {
             eco_app(console, id, b"fs dup"); // 6B ≤ 24B
             if out_s != 0
                 && (berry_handle_close(out_s) != 0 || berry_handle_close(stdout) != 0)
@@ -7341,7 +8284,25 @@ fn app_launch(
             }
             return (false, uface, None);
         }
-        if berry_handle_duplicate(fs_a, RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER, &mut fs_dup) != 0 {
+        if man.fs == Some("$appdata") {
+            match fs_fork_sandbox_rpc(fs_a, id) {
+                Some(h) => fs_dup = h,
+                None => {
+                    let _ = berry_handle_close(rootfs_dup);
+                    eco_app(console, id, b"fs sb");
+                    if out_s != 0
+                        && (berry_handle_close(out_s) != 0 || berry_handle_close(stdout) != 0)
+                    {
+                        trap();
+                    }
+                    return (false, uface, None);
+                }
+            }
+        } else if berry_handle_duplicate(
+            fs_a,
+            RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER | RIGHT_DUPLICATE,
+            &mut fs_dup,
+        ) != 0 {
             // 半途失败：rootfs_dup 已成，先试关再走 out 对清理。
             let _ = berry_handle_close(rootfs_dup);
             eco_app(console, id, b"fs dup");
@@ -7359,8 +8320,7 @@ fn app_launch(
     //    （wm_attach_rpc：控制端临时 dup、ack 在 cli 端收 = 双向验证已
     //    通）→ cli 落 gifts 槽位。共享 WMD_CLI_DUP 单 FIFO 多读者应答
     //    互截（「submit ack bad」断链本尊）的缺陷面就此退役；input 端
-    //    已撤（④ 撤除记录——INPUT_A 同为多消费者单 FIFO 禁例形，同因
-    //    同判）。门 = [ui] ∧ WMD_CLI_DUP≠0：manifest type
+    //    同样不共享（见下方「输入通道对」）。门 = [ui] ∧ WMD_CLI_DUP≠0：manifest type
     //    无 gui 分类（app/driver 两值域——ADR #82），[ui] 节 = 现行最近
     //    似的 GUI 判别位；rootfs 形/裸相 wmd 未起恒缺席（rootfs smoke
     //    现状零漂）。APPQUIET 无 [ui] 不入此面——其 lifecycle absent
@@ -7369,22 +8329,30 @@ fn app_launch(
     //    [ui]）照授——app 侧无访问器即惰性无害（v1 统一简化）。attach
     //    失败面整体拒起 loud——**禁回退共享 dup**（回退 = 互截缺陷
     //    复活）。
+    //    input 端不共享：INPUT_A 是 inputd 的共享服务端，多消费者单 FIFO 应答互截是定谳禁例形；
+    //    经本函数拉起的 [ui] 应用各得一对专属输入通道（见下方「输入通道对」）。
     let wants_gui = man.ui.is_some();
     let wmd_src = WMD_CLI_DUP.load(Ordering::Relaxed);
     let inp_src = INPUT_A.load(Ordering::Relaxed);
     // slot 布局（前缀紧致律——berry-exec「零 0 洞」与 libc io.rs GIFT_H
-    // 按位落种的对偶）：wants_fs = [rootfs, fs, cli?]（cli 落 [2]
-    // 暂无 app 侧访问器 = 波 4 appshell 裁决 A 位）；!wants_fs = 恰
-    // [cli]（wm_cli_h() = [0]——settings 链 berry-launcher 镜像位）或
-    // 满前缀 [cli, 占位, 占位]（[1]/[2] = dup(cli) 自有别名）。input
-    // 固定位 [3] 已撤（④ 撤除记录）——app 侧 input_h()==0 静态页降级
-    //（与现稳定版桌面行为一致）。
+    // 按位落种的对偶）：wants_fs = [rootfs, fs, cli?]（cli 落 [2]——
+    // berry-libc wm_present_h）或满配 [rootfs, fs, cli, input]；!wants_fs =
+    // 恰 [cli]（wm_cli_h() = [0]——settings 链 berry-launcher 镜像位）或
+    // 满前缀 [cli, 占位, 占位]（[1]/[2] = dup(cli) 自有别名），输入位
+    // 同样是 [3]（libc input_h() = GIFT_H[5]）。输入位只在专属通道对
+    // 建成时装（INPUT_A 在位 ∧ wm 面成立）。
     let mut wm_cli: Handle = 0;
     let mut wm_det: Handle = 0;
     let mut wm_srv_id: u32 = 0;
+    let mut wm_sid: u16 = 0;
     let in_dup: Handle = 0;
     let mut gui_ph0: Handle = 0;
     let mut gui_ph1: Handle = 0;
+    // 输入通道对（简报 S5）：in_cli = 交给应用的客户端那端（随礼物迁移），
+    // in_srv = 本进程留的服务端那端（记进收口尾，回执时 dup 一份随行交
+    // 启动器）。0 = 没建。
+    let mut in_cli: Handle = 0;
+    let mut in_srv: Handle = 0;
     if wants_gui && wmd_src != 0 {
         // 约束②同 out 对站：wm 对 create -12 → fs dup（已建面）+ out 对
         // best-effort 回收（`let _ =`——fs 半途失败关 rootfs_dup 同先例；
@@ -7420,9 +8388,10 @@ fn app_launch(
         // ③ attach RPC（wm_srv 过此调用即归 RPC 收口——发送败 RPC 内
         //    close、发送成随帧 take；置 0 = 下方失败清理面恒零外泄）。
         if !bad {
-            match wm_attach_rpc(ctl, wm_srv, cli) {
-                Ok(id) => {
+            match wm_attach_rpc(ctl, wm_srv, cli, gp::WM_ROLE_APP) {
+                Ok((id, sid)) => {
                     wm_srv_id = id;
+                    wm_sid = sid;
                     attached = true;
                 }
                 Err(()) => bad = true,
@@ -7432,23 +8401,11 @@ fn app_launch(
         if ctl != 0 && berry_handle_close(ctl) != 0 {
             trap();
         }
-        // ④ input dup 撤除记录（2026-11-20 二度撤除）：INPUT_A 是共享
-        //    输入通道服务端，launcher 与各 [ui] app 并发持 dup 即多消费
-        //    者单 FIFO 应答互截——已定谳禁例形（判例：dup(WMD_CLI_DUP)
-        //    单 FIFO 应答互截两路实锤；首撤 = fix#2「应用内全冻与导航
-        //    三键零反应」刀，随全量回退复活后本刀再撤）。本刀起 inp_src
-        //    不再 dup（in_dup 恒 0）：input 位 [3] 恒不装，app 侧
-        //    input_h()==0 静态页降级（与现稳定版桌面行为一致）；私有
-        //    per-app 输入通道归后续 inputfeed 重做刀（重做门：
-        //    .agents/notes/rejected/2026-11-20-云桌面多客户端架构根治.md
-        //    ——armed 后放置十分钟以上的 aged 注入 live 门）。
-        //    占位 dup（[1]/[2] = dup(cli) 自有别名）保留——它服务于满
-        //    前缀语义：重做刀回装 input 时前缀面即位（K1 旧共享端点占位
-        //    的互截面不返）。**占位 dup 掩码必须保 RIGHT_TRANSFER**
-        //    （berry-exec env 块 send 预检律）：占位柄随 gifts[1]/[2]
-        //    进 channel_send 随行迁移，内核逐柄验 TRANSFER——去位即
-        //    -EACCES(-13) 反杀本进程（G1.5 全服务连灭，2026-11-19 云桌面
-        //    CONTACTS 点击实抓：x0=-13/nhandles=8/plen=13）。
+        // ④ 占位 dup（[1]/[2] = dup(cli) 自有别名，!wants_fs 形才建）：输入位 [3] 在礼物数组末尾，
+        //    前面不能有 0 洞（berry-exec「零 0 洞」前缀律），所以 INPUT_A 在位时把 [1]/[2] 撑满，输入位才装得进。
+        //    **占位 dup 掩码必须保 RIGHT_TRANSFER**（berry-exec env 块 send 预检律）：占位柄随 gifts[1]/[2]
+        //    进 channel_send 随行迁移，内核逐柄验 TRANSFER——去位即 -EACCES(-13) 反杀本进程（G1.5 全服务连灭，
+        //    2026-11-19 云桌面 CONTACTS 点击实抓：x0=-13/nhandles=8/plen=13）。
         if !bad && inp_src != 0 {
             let pref_ok = if wants_fs {
                 true
@@ -7491,19 +8448,34 @@ fn app_launch(
         }
         wm_cli = cli;
     }
+    // —— 输入通道对（简报 S5）：wm 面成立且 inputd 在位才建——客户端那端随礼物进应用的输入槽
+    //    （extras[3] → input_h()），服务端那端记进收口尾、回执时 dup 一份随行交启动器代答
+    //    INPUT_POLL。建不出对就不装输入位、照常拉起（应用是静态页），打一行诊断，不 trap
+    //    （内核通道资源枯竭不升格成 init 自陷）。boot 批（[ui] 应用入册不拉起）与无 wm 面
+    //    的应用到这里 wm_cli 为 0，不建。
+    if wm_cli != 0 && inp_src != 0 {
+        let (s, c) = app_input_pair(console, id);
+        in_srv = s;
+        in_cli = c;
+    }
     // gift 数组前置绑定（E0716：字面数组临时值撑不过 SpawnSpec 借用窗）；
     // 无 GUI 面 = 现 fs 双端（或零端）原形。前缀截断纪律（launcher_
-    // assemble / bsh netd-input 条款同源）——input 位 [3] 恒不装（④
-    // 撤除记录）：wants_fs 最大 [rootfs, fs, cli]；!wants_fs 恰 [cli]
-    // 或满前缀 [cli, 占位, 占位]（INPUT_A 在位才撑满前缀）。
+    // assemble / bsh netd-input 条款同源）：wants_fs 最大 [rootfs, fs,
+    // cli, input]；!wants_fs 恰 [cli] 或满前缀 [cli, 占位, 占位, input]
+    // （INPUT_A 在位才撑满前缀）；输入位 [3] 只在专属通道对建成时装。
     let mut gifts = [0 as Handle; 4];
     let gifts: &[Handle] = if wants_fs {
         gifts[0] = rootfs_dup;
         gifts[1] = fs_dup;
         if wm_cli != 0 {
             gifts[2] = wm_cli;
-            // input 位 [3] 恒不装（④ 撤除记录）——尾截断在 [cli]。
-            &gifts[..3]
+            let n = if in_cli != 0 {
+                gifts[3] = in_cli;
+                4
+            } else {
+                3
+            };
+            &gifts[..n]
         } else {
             &gifts[..2]
         }
@@ -7511,21 +8483,33 @@ fn app_launch(
         gifts[0] = wm_cli;
         if gui_ph0 != 0 {
             // 满前缀形占位（[1]/[2] = cli 自有别名，服务于满前缀语义
-            // ——见 ④ 注；input 位 [3] 撤。gui_ph0≠0 ⟹ gui_ph1≠0
-            // 同批成对，零 0 洞保形）。占位别名落 env 位 [5]/[6] →
-            // libc GIFT_H[1]/[4]（fs_h/wm_present_h 同槽族）——
-            // !wants_fs app 禁读这两槽：读到的是 wm cli 别名非 0 假
-            // 在场，非 fs/present 端点（对抗审查 P3 钉板）。
+            // ——见 ④ 注）。占位别名落 env 位 [5]/[6] → libc GIFT_H[1]/
+            // [4]（fs_h/wm_present_h 同槽族）——!wants_fs app 禁读这两槽：
+            // 读到的是 wm cli 别名非 0 假在场，非 fs/present 端点（对抗
+            // 审查 P3 钉板）。gui_ph0≠0 ⟹ gui_ph1≠0 同批成对，零 0 洞保形。
             gifts[1] = gui_ph0;
             gifts[2] = gui_ph1;
-            &gifts[..3]
+            let n = if in_cli != 0 {
+                gifts[3] = in_cli;
+                4
+            } else {
+                3
+            };
+            &gifts[..n]
         } else {
             &gifts[..1]
         }
     } else {
         &[]
     };
-    match spawn_rootfs_elf(
+    // 图形应用带系统字库（fontgift 头注）：启动前把共享的只读字库 VMO 映射进子进程的
+    // 固定地址，范围经环境变量告知。
+    let font = if man.ui.is_some() { font_vmo() } else { None };
+    let font_env: &[&[u8]] = match &font {
+        Some((_, gift)) => gift.env_lines(),
+        None => &[],
+    };
+    let spawned = spawn_rootfs_elf_with(
         H_ROOTFS,
         &SpawnSpec {
             name: man.entry.as_bytes(),
@@ -7541,16 +8525,19 @@ fn app_launch(
             stdin_handle: None,
             args: &[],
             extra_gifts: gifts,
-            mmio_vmo: None,
-            mmio_va: 0,
+            mmio_vmo: font.map(|(h, _)| h),
+            mmio_va: if font.is_some() { fontgift::FONT_VA } else { 0 },
             // Intent M4：manifest 声明值透传（六档 u8 判别值镜像
             // sched/src/intent.rs——berry-manifest Intent 形状钉子）。
             // 0 = 零漂（berry-exec 该值才发 setattr）。
             intent: man.intent as u8,
             force_eager: false,
-            env: &[],
+            env: font_env,
+            boot_role: false,
         },
-    ) {
+        SpawnOpts { window_read_only: FONT_WINDOW_RO.window_read_only, syscall_mask: Some(app_syscall_mask(id)) },
+    );
+    match spawned {
         Err(()) => {
             // spawn Err 默认全在 env send 前（berry-exec 契约）：本表零
             // take，fresh 私有对原值都在——关掉（vblk Err-path close 同款
@@ -7583,9 +8570,15 @@ fn app_launch(
             if !skip_gifts && wm_cli != 0 && berry_handle_close(wm_cli) != 0 {
                 trap();
             }
-            // in_dup 恒 0（④ 撤 dup 后）——此分支不可达但保留清理面
-            // 结构：重做刀回装 input dup 时此收口即复活，勿删。
+            // in_dup 恒 0（历史占位变量）——此分支不可达但保留清理面结构。
             if !skip_gifts && in_dup != 0 && berry_handle_close(in_dup) != 0 {
+                trap();
+            }
+            // 输入通道对：客户端那端在礼物数组里（未迁移形仍在本表），服务端那端恒在本表。
+            if !skip_gifts && in_cli != 0 && berry_handle_close(in_cli) != 0 {
+                trap();
+            }
+            if in_srv != 0 && berry_handle_close(in_srv) != 0 {
                 trap();
             }
             // 占位别名收口（对抗审查 CONFIRMED：spawn Err 面零 take——
@@ -7612,10 +8605,10 @@ fn app_launch(
         Ok(child) => {
             // SDK-1a §5.2 步骤 7：fs 两 dup 已被 take 随 env 块迁移（子表
             // 所有）——本表勿关（旧值已失效，关 = -EBADF；bsh arm 同款
-            // 注释义务）。GUI 面：wm_cli 与占位别名同律随 extras take
-            // 迁入（in_dup 恒零无迁移面）；
-            // wm_det（cli 自留 dup）+ wm_srv_id 留本表随尾账走 reap 面
-            // DETACH。
+            // 注释义务）。GUI 面：wm_cli、占位别名与输入通道的客户端那端
+            // 同律随 extras take 迁入；
+            // wm_det（cli 自留 dup）+ wm_srv_id + in_srv（输入通道服务端）
+            // 留本表随尾账走 reap 面。
             if ledger {
                 ps_reg(id, psp::STATE_ALIVE, 0);
             }
@@ -7625,18 +8618,44 @@ fn app_launch(
             // 份值）→ eco 观测行 `it XX`（十六进制档位）。内核侧状态读回
             // 非自回声——行值 ≠ manifest 声明即断链。ht 恒持 INSPECT
             // （thread_create 出生授位），getattr 失败 = 链断 trap（A-3
-            // 口径；family 诊断族非标记——不 gate smoke）。
+            // 口径）。唯一例外 BERRY_ERR_BAD_STATE：子在读回之前已退（内核对
+            // 已退目标返 -EBADSTATE——调度审计 S27），属合法时序不是链断，打
+            // `it --` 放行不 trap。`it_wait` 真（仅开机批取证形）时先等子线程
+            // TERMINATED，使这一支可重复命中；SPAWN 形恒 false。
+            if it_wait {
+                let mut obs = 0u64;
+                if berry_object_wait_one(
+                    child.ht,
+                    SIGNAL_TERMINATED,
+                    now() + IT_WAIT_CAP_NS,
+                    &mut obs,
+                ) == 0
+                    && obs == SIGNAL_TERMINATED
+                {
+                    IT_WAIT_N.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    IT_WAIT_TO.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             let mut ra = berry_sys::SchedAttr {
                 size: core::mem::size_of::<berry_sys::SchedAttr>() as u32,
                 ..berry_sys::SchedAttr::default()
             };
-            if berry_sched_getattr(child.ht, &mut ra) != 0 {
-                trap();
+            let grc = berry_sched_getattr(child.ht, &mut ra);
+            if grc == BERRY_ERR_BAD_STATE {
+                if it_wait {
+                    IT_DASH_N.fetch_add(1, Ordering::Relaxed);
+                }
+                eco_app(console, id, b"it --");
+            } else {
+                if grc != 0 {
+                    trap();
+                }
+                let mut hx = [0u8; 8];
+                p3_hex8(&mut hx, ra.intent as u64);
+                let it_line = [b'i', b't', b' ', hx[6], hx[7]];
+                eco_app(console, id, &it_line);
             }
-            let mut hx = [0u8; 8];
-            p3_hex8(&mut hx, ra.intent as u64);
-            let it_line = [b'i', b't', b' ', hx[6], hx[7]];
-            eco_app(console, id, &it_line);
             // M-C γ-分：收口尾不在此兑现——原值打包随三元返（boot 批同步
             // 消费 / SPAWN 形入 APP_CHILDREN 异步）。id 拷贝 owned（tail
             // 存活越出本帧，&id 借用撑不过——AppSlot 同款 [u8; ID_MAX]
@@ -7663,11 +8682,20 @@ fn app_launch(
                     // per-app wm 通道自留面（K1）：reap 死亡面 DETACH 用。
                     wm_det,
                     wm_srv_id,
+                    wm_sid,
+                    // 输入通道服务端（简报 S5）：回执随行 dup 的源；reap 面关。
+                    input_srv: in_srv,
                     // 入表时刻（记账面——见字段注）。
                     spawn_ns: spawn_at,
                     // 首触时刻 = 拉起时刻（LRU 驱逐选老序源——使用信号
                     // 刷新归 already-alive 路，见字段注）。
                     last_touch_ns: spawn_at,
+                    tail: [0; APP_TAIL_SZ],
+                    tail_len: 0,
+                    diag: apptail::SteadyDiag::new(),
+                    win_seen: false,
+                    nowin_reported: false,
+                    nowin_tries: 0,
                 }),
             );
         }
@@ -7925,6 +8953,7 @@ fn tomb_selftest(console: Handle, step: &mut [u8], mf: &mut [u8], icons: &mut [U
             intent: 0,
             force_eager: false,
             env: &[],
+            boot_role: false,
         },
     ) {
         Ok(c) => c,
@@ -8046,7 +9075,7 @@ fn tomb_selftest(console: Handle, step: &mut [u8], mf: &mut [u8], icons: &mut [U
             i += 1;
         }
         line[i] = b'\n';
-        send_retry(console, line.as_ptr(), i + 1);
+        let _ = send_retry(console, line.as_ptr(), i + 1);
         let _ = berry_process_terminate(child.hp, 9);
         let _ = child.reap();
         if berry_handle_close(lc_a) != 0 || berry_handle_close(svmo) != 0 {
@@ -8176,7 +9205,7 @@ fn tomb_selftest(console: Handle, step: &mut [u8], mf: &mut [u8], icons: &mut [U
 
     // ⑧ 段 a 标记（独立判——app-0 先例互不连坐，两行各自谓词；段 b-1 起
     // 不 terminate：§2「共用一次生命周期」，pause 收束续走）。
-    send_retry(console, b"FROZEN ok n=1\n".as_ptr(), 14);
+    let _ = send_retry(console, b"FROZEN ok n=1\n".as_ptr(), 14);
 
     // ⑧' AM-1.5 标记（独立判——与 FROZEN/TOMB 互不连坐）：WAKE 判据 =
     // ①冻结窗 send 后 token 通知到位（⑥' wait 命中且 observed 恰等）
@@ -8194,7 +9223,7 @@ fn tomb_selftest(console: Handle, step: &mut [u8], mf: &mut [u8], icons: &mut [U
         return;
     }
     // `WAKE ok n=1\n` = 11 字面 + LF = 12B（行宽先数后写——雷册 §A145）。
-    send_retry(console, b"WAKE ok n=1\n".as_ptr(), 12);
+    let _ = send_retry(console, b"WAKE ok n=1\n".as_ptr(), 12);
 
     // ⑨ pause(save)（§4）。thaw-then-pause 前置不变式已在 ⑦ 兑现（close
     // (token) 解冻 + RESUMED 回帧 = 目标 freeze_depth=0 且活转）——PAUSESV1
@@ -8291,6 +9320,7 @@ fn tomb_selftest(console: Handle, step: &mut [u8], mf: &mut [u8], icons: &mut [U
             intent: 0,
             force_eager: false,
             env: &[],
+            boot_role: false,
         },
     ) {
         Ok(c) => c,
@@ -8356,7 +9386,7 @@ fn tomb_selftest(console: Handle, step: &mut [u8], mf: &mut [u8], icons: &mut [U
     }
     // 段 b 标记（行宽先数后写——雷册 15/14 off-by-one 教训）：
     // `TOMB ok n=1\n` = 11 字面 + LF = 12B。
-    send_retry(console, b"TOMB ok n=1\n".as_ptr(), 12);
+    let _ = send_retry(console, b"TOMB ok n=1\n".as_ptr(), 12);
 }
 
 struct AppSpawnTail {
@@ -8381,6 +9411,16 @@ struct AppSpawnTail {
     /// 已失活——u32=0 裁定见 wm_detach_rpc 头注，真机寻址真值在到达
     /// 通道。保留 = 记账 + 同命名空间 harness 的完备性面）。
     wm_srv_id: u32,
+    /// wmd 签发的会话号（GUI 根修——同 id 再点时以它问 wmd「这个会话的窗
+    /// 可见吗/露出来」，见 `app_session_shown`；0 = 无 wm 面）。
+    wm_sid: u16,
+    /// 输入通道的服务端那端（简报 S5：每个经 APP_SPAWN 拉起的 [ui] 应用一条专属
+    /// 通道，客户端那端随礼物交给应用的 `input_h()`）。APP_SPAWN 回执每次从它 dup
+    /// 一份随行交启动器代答 INPUT_POLL（ok=1 与 err=3 两种回执都带——启动器死了
+    /// 它那份 dup 随之关闭，原值还在，下一次点同一个图标才能再给一份）。应用退场
+    /// 随尾账关掉（[`app_reap_tail`]——三条出表路径都经它）。0 = 没建（输入对
+    /// 建不出，或应用无 wm 面）。
+    input_srv: Handle,
     /// 拉起时刻（`now()` 同源 CLOCK_MONOTONIC ns）：入表序记账（2026-11-21
     /// 真机场 4 槽满案立法面——槽序只反映首空槽扫描序，不可作入表序用；
     /// boot 批同步形同赋值，语义无害——boot 尾不入 APP_CHILDREN）。驱逐
@@ -8393,6 +9433,53 @@ struct AppSpawnTail {
     /// alive 路（该路在本字段落线时刷新——字段与驱逐比较器先行就位）；
     /// 无刷新源时恒等 spawn_ns，驱逐序退化回入表序 FIFO，行为零漂。
     last_touch_ns: u64,
+    /// console=false 应用 stdout/stderr 的尾部环形缓冲（GUI 根修契约 C7——
+    /// 失败可见：应用非零退出 / 启动后没建窗时，把最后几行带 `app <ID>:` 前缀
+    /// 打到串口；稳态 drain 的数据帧不再原样丢弃）。只留尾 [`APP_TAIL_SZ`] B。
+    tail: [u8; APP_TAIL_SZ],
+    /// 缓冲有效长（≤ APP_TAIL_SZ；环形写满后继续累加，读侧按模取——见
+    /// [`apptail::app_tail_frame`]）。
+    tail_len: usize,
+    /// 稳态诊断行组装器（2026-11-30 字体图标线）：输出里带
+    /// [`apptail::STEADY_DIAG_MARKERS`] 的行不等失败，当场带 `app <ID>: ` 前缀转给
+    /// 串口——console=false 的图形应用「文字退回点阵」「字库装不上」在生产形下只有这
+    /// 一条路可见。只攒一行（[`apptail::APP_TAIL_LINE_MAX`] 字节）。
+    diag: apptail::SteadyDiag,
+    /// 已在窗表见到本实例的窗（「没建窗」诊断的一次性门——见 `app_supervise`）。
+    win_seen: bool,
+    /// 「没建窗」诊断已打过（每实例至多一行——不刷屏）。
+    nowin_reported: bool,
+    /// 「没建窗」查询连续失败次数（查询失败不报没建窗、下轮再查；连败到
+    /// [`APP_NOWIN_TRIES_MAX`] 次改打一行 `wm query` 诊断后封门）。
+    nowin_tries: u8,
+}
+
+/// 「没建窗」查询的连续失败帽：wmd 楔死/拒答时不让每轮 serve 都陪一次查询帽。
+const APP_NOWIN_TRIES_MAX: u8 = 3;
+
+/// 「启动后没建窗」判据帽：拉起后这么久 wmd 表里还没有该会话的窗 → 打一行
+/// 诊断 + 输出尾部（TCG 慢靴裕量取 10s——与 APP_IDLE_CAP_NS 同量级）。
+const APP_NOWIN_CAP_NS: u64 = 10 * 1_000_000_000;
+/// 「见过窗」早看的步进（SV-1）：有活实例还没见过窗、也没报过没建窗时，服务环
+/// 的等待帽夹到这么长——每圈监督查一次会话（wmd 健康时查询毫秒级回）。
+const APP_WIN_POLL_NS: u64 = 500 * 1_000_000;
+/// 早看步进的下限：离 10 秒拍点的剩余时间比它还短时也至少等这么久（不为赶拍点
+/// 空转）。
+const APP_WIN_POLL_MIN_NS: u64 = 20 * 1_000_000;
+
+/// 真异常退出的细节行（契约 C7）：`app <ID> exit <code>`（十进制真码——内核
+/// G1.5 击杀与 abort 码同形可见：内核行 + 本行数值对得上是哪个应用）+ 输出
+/// 尾部。一行一帧、发送不自陷、整次转储共用一份等待预算（[`TIMEOUT_NS`]）
+/// ——逻辑与理由在 lib 的 [`apptail::diag_exit_send`]（SX-3 与补刀轮复核 P2）。
+fn app_exit_detail(console: Handle, id: &[u8], code: i32, tail: &[u8; APP_TAIL_SZ], tail_len: usize) {
+    apptail::diag_exit_send(&mut ConsolePort(console), id, code, tail, tail_len, TIMEOUT_NS);
+}
+
+/// 「启动后没建窗」细节行（契约 C7）：`app <ID> no win <N>s` + 输出尾部——用户
+/// 点了图标、应用进程活着、窗表里却没有它的窗 = 点不动的桌面，原因多在应用
+/// 自己启动期的那几行输出里。发送路同 [`app_exit_detail`]。
+fn app_nowin_detail(console: Handle, id: &[u8], secs: u64, tail: &[u8; APP_TAIL_SZ], tail_len: usize) {
+    apptail::diag_nowin_send(&mut ConsolePort(console), id, secs, tail, tail_len, TIMEOUT_NS);
 }
 
 /// `AppSpawnTail` 兑现面（M-C γ-分下半）：collect_eof → 关对 → reap →
@@ -8408,9 +9495,14 @@ struct AppSpawnTail {
 /// reap Ok(c) 打短行 `killed` 而非 `exit code`（预期态击杀与真异常
 /// 自退不同形，串口排障不再被设计路径噪音稀释）。ps 账本仍记真码
 /// （kernel 落的退出码即事实；独立状态位需 psp 协议面扩容，挂账）。
-fn app_reap_tail(console: Handle, t: AppSpawnTail, killed: bool) -> bool {
-    let AppSpawnTail { child, out_s, stdout_c, id, id_len, ledger, eof_seen, wm_det, wm_srv_id: _wm_srv_id, spawn_ns: _spawn_ns, last_touch_ns: _last_touch_ns } = t;
+/// `detail` = 稳态监督路（真异常退出时追加退出码数值行 + 输出尾部——GUI
+/// 根修契约 C7；boot 批与回收路传 false，字节零漂）。
+fn app_reap_tail(console: Handle, t: AppSpawnTail, killed: bool, detail: bool) -> bool {
+    let AppSpawnTail { child, out_s, stdout_c, id, id_len, ledger, eof_seen, wm_det, wm_srv_id: _wm_srv_id, wm_sid: _wm_sid, input_srv, spawn_ns: _spawn_ns, last_touch_ns: _last_touch_ns, tail, tail_len, mut diag, win_seen: _, nowin_reported: _, nowin_tries: _ } = t;
     let id = &id[..id_len];
+    // 等通道的稳态诊断行最后补一次发：这一槽随后销毁，没有下一轮了（还满就随槽丢掉——
+    // 那一行在尾部环形缓冲里，真异常退出的转储照样带出来）。
+    diag.flush(id, &mut ConsolePort(console));
     if out_s != 0 {
         // console=false：子表持的是 stdout 的 dup 别名（spawn 内 dup
         // RIGHT_SEND 随 env 块迁移），原值 c 留本表。collect 门 =
@@ -8443,6 +9535,12 @@ fn app_reap_tail(console: Handle, t: AppSpawnTail, killed: bool) -> bool {
             // 击杀窗内子自然先退（terminate 撞已退出）同形入此——死于
             // 回收语境即预期态，分诊语义无损。
             eco_app(console, id, if killed { b"killed" } else { b"exit code" });
+            // GUI 根修契约 C7（失败可见）：稳态监督路的真异常退出——退出码
+            // 数值行 + 输出尾部（`detail` 只在 app_supervise 传 true：boot 批
+            // 与回收/驱逐路字节零漂）。
+            if detail && !killed {
+                app_exit_detail(console, id, c, &tail, tail_len);
+            }
             false
         }
         Err(()) => {
@@ -8461,6 +9559,12 @@ fn app_reap_tail(console: Handle, t: AppSpawnTail, killed: bool) -> bool {
         if berry_handle_close(wm_det) != 0 {
             trap();
         }
+    }
+    // 输入通道服务端收口（简报 S5）：进程已死，客户端那端随子表销毁；本表的原值关掉。
+    // 启动器那份 dup 不受影响（引用计数），它随启动器的 feeder 表自处。关闭失败不阻 reap、
+    // 不 trap（一次性泄漏 1 槽可忍——输入面是增强面，不为它自陷 init）。
+    if input_srv != 0 && berry_handle_close(input_srv) != 0 {
+        eco_app(console, id, b"input close");
     }
     ok
 }
@@ -8511,8 +9615,10 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
     if berry_handle_duplicate(wmd_dup, RIGHT_SEND, &mut ctl) != 0 {
         trap();
     }
-    let l_wmid = match wm_attach_rpc(ctl, l_srv, l_cli) {
-        Ok(id) => id,
+    // 桌面壳角色（GUI 根修契约 C3）：启动器的窗在窗表里带桌面旗标，wmd 的
+    // 前台真值与单可见执法据此排除它。会话号对启动器无消费面（不入账）。
+    let l_wmid = match wm_attach_rpc(ctl, l_srv, l_cli, gp::WM_ROLE_SHELL) {
+        Ok((id, _sid)) => id,
         Err(()) => {
             let _ = berry_handle_close(ctl);
             // l_srv 已随 RPC 收口（发送败 RPC 内 close/发送成随帧 take——
@@ -8562,25 +9668,33 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
             &lgifts[..3]
         }
     };
-    match spawn_rootfs_elf(
+    // 启动器带系统字库（fontgift 头注）：同 app_launch。
+    // 开机双模式 §9（任务书 V6）：生产形多导一行 `BERRY_PROD_FORM=1`——启动器据它
+    // 把翻页自测 `PAGE ok` 的门补上「`noktest` 缺席」这一臂；字库缺席形也要导
+    // （旗与字库无依赖）。
+    let font = font_vmo();
+    let font_env: &[&[u8]] = match &font {
+        Some((_, gift)) => gift.env_lines_with(prod_form()),
+        None if prod_form() => fontgift::prod_form_lines(),
+        None => &[],
+    };
+    let spawned = spawn_rootfs_elf_with(
         H_ROOTFS,
         &SpawnSpec {
             name: b"bin/berry-launcher",
             data_off,
             data_len,
             stdout: console,
-            // 96 页 = 384KB。原 64 页 = 256KB 是 R5 实测定值（段③ 首验仪器
-            // 定谳：8 页 32KB 下 main+0x1c 序言即穿保护页 D-abort——
-            // `UiMain::new` 构造中间体 LTO 后仍部分落栈 ~29KB + pre-main std
-            // 运行时；帧循环另有 CommandEncoder 18KB/帧（gfxdemo 16 页先例无
-            // berry-ui 链——刀4 k4 统计面自 8 抬，见上方 gfxdemo arm 注）。
-            // 64→96：启动器前台态带内帧收口（frameloop.rs flush_band）多出
-            // 一处 ui.layout() 调用点，relayout 不再内联进 render_frame——
-            // 20KB 重排帧叠在 36KB 渲染帧上，首帧栈峰值高约 16KB 越过保护
-            // 页；64 页下启动器启动即栈溢出（整机起机实证，QEMU TCG：`launcher
-            // died` 两次、崩点为栈探针 `str xzr,[sp]`、`LAUNCH ok` 零次），96
-            // 页后零 died。本处直接填入派生规格 SpawnSpec，不经清单的页数域检
-            // （manifest 1..=64）。
+            // 96 页 = 384KB（2026-11-27 根修第一轮 L-5 实测改值：`cargo rustc
+            // --emit=asm` 帧扫描——main 帧 204272B（UiMain::new 构造中间体
+            // LTO 后仍落栈）+ frameloop::run 2288B + pump::run 38512B +
+            // relayout 22720B（前台态帧收口 flush_band 另调 `ui.layout()`，
+            // relayout 不再内联进 pump::run）+ 首帧路径若干小帧 ≈ 268KB，
+            // 64 页 256KB 必穿保护页；64 页时基线链也在 247KB 左右、余量
+            // 不足 10KB——任何让首帧路径多出一个 ≥16KB 活帧的改动都会复现
+            // 11-24 诊断 Q6 的栈溢出形。R5 旧值 8 页穿保护页的定谳不变。
+            // 根修（缩小 main 的大帧）归启动器 owner，本值是缓解。bsh 32 页
+            // 先例之上；本处直接构造 SpawnSpec，不经 manifest 域检 1..=64）。
             stack_pages: 96,
             // 占位 dummy（空 feeder 立即 EOF；berry-exec assert：extras 非
             // 空须 stdin 槽在位——fsmgr/vnet 同款）。
@@ -8588,13 +9702,24 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
             stdin_handle: None,
             args: &[],
             extra_gifts: lgifts,
-            mmio_vmo: None,
-            mmio_va: 0,
+            mmio_vmo: font.map(|(h, _)| h),
+            mmio_va: if font.is_some() { fontgift::FONT_VA } else { 0 },
             intent: 0,
-            force_eager: false,
-            env: &[],
+            // 急装（X-5 常驻豁免，见 berry-exec `SpawnSpec::force_eager`）：启动器是长命常驻子，
+            // 按需分页时它的冷页（界面库、字模查找、布局这些只在开机走一遍的代码）每一页都要经
+            // 本进程的供页线程绕一趟——2026-12-01 私有验证虚机（hvf）对照实测：入口到
+            // `UiMain::new` 155 毫秒、首帧光栅 40 毫秒，急装后 37 与 26；FS 就绪到桌面首帧
+            // 到达显示服务 0.30 秒降到 0.07 秒，拉起那一段（FS 就绪到 LAUNCH_SPAWN）33 毫秒
+            // 降到 8 毫秒。代价是内存：映像幅 5.1MiB、1309 页（文件 854KiB 加 berry-libc
+            // 的 4MiB 静态堆）全幅提交清零，换来映像页在常驻期内零缺页；只翻这一位的对照
+            // 里常驻期整机 `free` 的 alloc 多约 3.5MB（读数见同名笔记）。
+            force_eager: true,
+            env: font_env,
+            boot_role: true,
         },
-    ) {
+        FONT_WINDOW_RO,
+    );
+    match spawned {
         Ok(child) => {
             ps_reg(b"launcher", psp::STATE_ALIVE, 0); // 常驻入账（帽 18 同刀，见 arm 注）
             // app 域服务端端定局：换新收旧（重启路旧值恒已被 supervise
@@ -8618,6 +9743,11 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
             true
         }
         Err(()) => {
+            // 失败路：字库 VMO 的窗口随子进程的地址空间一起没了，句柄关得掉
+            // （关不掉 = 有界泄漏）。
+            if let Some((h, _)) = font {
+                let _ = berry_handle_close(h);
+            }
             // Err 全在 env send 前——四类 fresh/交接端无一被 take，自建端
             // 全量回收防表槽泄漏（wmd arm Err 路同款枚举）；**fs_gift 归还
             // 不动**（M0 契约：调用方持有，只 close 本函数自建端）。attach
@@ -8675,6 +9805,10 @@ fn app_serve_one(console: Handle) -> bool {
         && appp::parse_request(&buf, nbytes) == Some(appp::OP_APP_LIST_REQ)
     {
         app_serve_list(console, svc);
+    } else if nbytes == appp::REQUEST_LEN
+        && appp::parse_request(&buf, nbytes) == Some(appp::OP_APP_LIVE_REQ)
+    {
+        app_serve_live(svc);
     } else if buf[0] == appp::OP_APP_SPAWN_REQ {
         // **op 门先行**（对抗审查 M-B 裁定）：parse_spawn_request 只验帧长
         // + NUL 补齐、op 字节不参与（段① 冻结面）——无此门则任意 op 的
@@ -8684,13 +9818,14 @@ fn app_serve_one(console: Handle) -> bool {
             Some(id) => app_serve_spawn(console, svc, id),
             None => {
                 let n = appp::encode_err_reply(&mut buf);
-                send_retry(svc, buf.as_ptr(), n);
+                // 拒面回执：对端 DEAD（launcher 已走）即丢——serve 续命。
+                let _ = send_retry(svc, buf.as_ptr(), n);
             }
         }
     } else {
         // 畸形帧（含 1B 裸 SPAWN 头——无 id 段 = 编不出合法请求）：拒面。
         let n = appp::encode_err_reply(&mut buf);
-        send_retry(svc, buf.as_ptr(), n);
+        let _ = send_retry(svc, buf.as_ptr(), n);
     }
     true
 }
@@ -8812,7 +9947,14 @@ fn app_serve_list(console: Handle, svc: Handle) {
         // 条目头 + blob 分片 + 计数（encode None = id/label 野值——walk/parse
         // 双侧执法下理论不可达，防御跳过不炸 serve：单条目坏不连坐）。
         match appp::encode_entry(&mut frame, id, label, icon_w, icon_h, blob_len) {
-            Some(n) => send_retry(svc, frame.as_ptr(), n),
+            Some(n) => {
+                // 对端 DEAD（launcher 已走，send_retry 返 false）：清单流就此
+                // 作废——余下条目不再扫描发送，END 帧也无处可投，即止
+                //（serve 续命；launcher 死亡面由 launcher_supervise 可见化）。
+                if !send_retry(svc, frame.as_ptr(), n) {
+                    return;
+                }
+            }
             None => {
                 eco_app(console, id, b"list skip");
                 continue;
@@ -8836,7 +9978,9 @@ fn app_serve_list(console: Handle, svc: Handle) {
                 }
             };
             while let Some(n) = stream.next(&mut frame, &mut fill) {
-                send_retry(svc, frame.as_ptr(), n);
+                if !send_retry(svc, frame.as_ptr(), n) {
+                    return; // 对端 DEAD：blob 流与 END 帧无处可投，即止
+                }
             }
             if !read_ok {
                 // 13B ≤ 24B eco 帽；条目仍计 sent（头已发，降级可见化）。
@@ -8846,7 +9990,7 @@ fn app_serve_list(console: Handle, svc: Handle) {
         sent += 1;
     }
     let n = appp::encode_list_end(&mut frame, sent);
-    send_retry(svc, frame.as_ptr(), n);
+    let _ = send_retry(svc, frame.as_ptr(), n);
 }
 
 /// SPAWN 槽回收共面（2026-11-21 真机场 4 槽满案立法——同 id 回收再开与
@@ -8873,7 +10017,7 @@ fn app_spawn_recycle(console: Handle, children: &mut [Option<AppSpawnTail>], slo
     if rc != 0 && rc != BERRY_ERR_BAD_STATE {
         eco_app(console, &t.id[..t.id_len], b"term");
     }
-    app_reap_tail(console, t, true);
+    app_reap_tail(console, t, true, false);
     // cbox 刀 2：死亡面排液——`sole` = 被回收者是最后一个活 app（此刻表
     // 全空：本槽 take 后、新尾入表前的窗口），无并发 fs client（同
     // `app_supervise` 死亡面的安全论证；新实例 spawn 在 flush 之后，无
@@ -8917,6 +10061,7 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
             break;
         }
     }
+    let mut ack_h: Handle = 0; // 回执随行的输入服务端 dup（ok=1 与 err=3 两种回执带；见 app_ack_input_dup）
     let (ok, err) = match hit {
         None => (false, 2), // id 不在册（launcher 注册表外的串号/伪造）
         Some((off, len)) => {
@@ -8979,9 +10124,12 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
                         APP_SPAWN_LIVE_MAX,
                     )
                 };
-                // ① 同 id 命中两形（重开=聚焦刀起分野）：**窗在场 = 用户切
-                // 回**（覆盖态下点回图标/多任务键重开——旧序一律回收重杀
-                // = 内容全丢，总审计 P2「重开=杀重启」）→ 不回收不重拉：
+                // ① 同 id 命中两形（重开=聚焦刀起分野）：**该应用自己的窗可见
+                // 或可被露出 = 用户切回**（覆盖态下点回图标/多任务键重开——旧序
+                // 一律回收重杀 = 内容全丢，总审计 P2「重开=杀重启」；GUI 根修：
+                // 被新应用顶下去收起的窗由 wmd 经 OP_WM_SESSION(SHOW) 取消隐藏
+                // + 接焦 + 通知属主重画，v1 单可见下当时在前的应用窗随之收起）
+                // → 不回收不重拉：
                 // eco `alive` 行 + 已活形回执 err=3（值域扩展——appproto
                 // 耦合律零改：ok=0 携非零理由码即合法帧，库头「err 值域
                 // v1 无分类面」明文留位；launcher 消费端特判 3 走 wmd 焦
@@ -8996,8 +10144,19 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
                 let same = (0..APP_SPAWN_LIVE_MAX).find(|&i| {
                     children[i].as_ref().map_or(false, |t| &t.id[..t.id_len] == id)
                 });
-                let already = app_spawn_alive_gate(same.is_some());
-                let (slot, killed) = if already {
+                // 会话号（GUI 根修：判据按该会话自己的窗——见 app_session_shown；
+                // 0 = 同 id 不在表或无 wm 面）。
+                let sid = same.map_or(0, |i| children[i].as_ref().map_or(0, |t| t.wm_sid));
+                let already = app_spawn_alive_gate(sid);
+                // 拉起后的宽限窗（GUI 根修第二轮后半 SV-2）：同 id 实例已拉起、该会
+                // 话的窗还没进表（没见过窗）且拉起不到 APP_NOWIN_CAP_NS——这一小段
+                // 里再点同一个图标或多任务键，不回收重拉，按已活处理（启动器的双
+                // 击去重窗约半秒，罩不住手慢一点的两下；旧形在这里回收重拉，用户
+                // 看到的是「点开就退、又开一次」）。判定体在文件尾
+                // [`app_spawn_in_grace`]（app_spawn_alive_gate 同款位置约束）。
+                let grace = !already
+                    && same.map_or(false, |i| children[i].as_ref().map_or(false, app_spawn_in_grace));
+                let (slot, killed) = if already || grace {
                     if let Some(i) = same {
                         eco_app(console, id, b"alive");
                         // 使用信号刷新（LRU 选老序源）：保留 = 正在使用，
@@ -9007,7 +10166,7 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
                         }
                     }
                     // 已活短路哨兵——slot/killed 无消费面（下方拉起段被
-                    // already 门整体拦截，原槽活实例原样保留）。
+                    // already/grace 门整体拦截，原槽活实例原样保留）。
                     (usize::MAX, false)
                 } else if let Some(i) = same {
                     app_spawn_recycle(console, children, i, b"recycle");
@@ -9015,7 +10174,7 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
                 } else {
                     match (0..APP_SPAWN_LIVE_MAX).find(|&i| children[i].is_none()) {
                         Some(i) => (i, false),
-                        // ② 槽满驱逐最老：无同 id 且四槽全活，last_touch_ns
+                        // ② 槽满驱逐最老：无同 id 且槽全活，last_touch_ns
                         // 最小者让路（选老序源 = 最近使用时刻 LRU，非入表
                         // 序 FIFO——总审计 P3「驱逐选老」2026-11-22 收口：
                         // 正在使用的应用不再被静默踢掉；使用信号刷新面立法
@@ -9024,23 +10183,25 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
                         // 形；None 形以 u64::MAX 退让——全满前提下不可达
                         // 防御面）。
                         None => {
-                            let mut old = 0usize;
-                            for i in 1..APP_SPAWN_LIVE_MAX {
-                                if children[i].as_ref().map_or(u64::MAX, |t| t.last_touch_ns)
-                                    < children[old].as_ref().map_or(u64::MAX, |t| t.last_touch_ns)
-                                {
-                                    old = i;
-                                }
-                            }
+                            let old = app_pick_evict(children);
                             app_spawn_recycle(console, children, old, b"evict");
                             (old, true)
                         }
                     }
                 };
-                if already {
-                    // 已活形回执：拉起面整段跳过（sig_guard/app_launch/
-                    // 槽位写入全零动作——活实例已在目标态，回执 err=3 由
-                    // launcher 特判走焦点面）。
+                if already || grace {
+                    // 已活形回执（宽限期同形）：拉起面整段跳过（sig_guard/
+                    // app_launch/槽位写入全零动作——活实例已在目标态或在拉起
+                    // 途中，回执 err=3 由 launcher 特判走焦点面）。**这道门必须
+                    // 与上面的判定同条件**：只拦 already 时宽限形会带着哨兵槽号
+                    // usize::MAX 走进拉起段，拉起第二个实例后按哨兵写表即
+                    // 下标越界 panic（诊断镜像上实测：svcmgr 被 G1.5 击杀）。
+                    // 回执随行活实例的输入服务端 dup（启动器可能刚重启、feeder 表
+                    // 是空的——再给一份才接得上；宽限期里同 id 实例已在表，same
+                    // 必命中）。
+                    if let Some(i) = same {
+                        ack_h = app_ack_input_dup(console, id, children[i].as_ref().map_or(0, |t| t.input_srv));
+                    }
                     (false, 3)
                 } else {
                     // P3 案 c：装载期验签守卫（调用侧插入——boot 批同源单点，头注/
@@ -9050,6 +10211,7 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
                         console,
                         FS_A.load(Ordering::Relaxed),
                         false, // SPAWN RPC 形：launcher 点击拉起，裁决 B deferral 不适用
+                        false, // 不吃回读等待门：ACK 不被门拖住
                         id,
                         off,
                         len,
@@ -9061,7 +10223,9 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
                     match tail {
                         Some(t) => {
                             // 拉起成立：尾入子表（slot 由预检锁定），ACK 即刻——
-                            // 收口归稳态 app_supervise（M-C 异步形）。
+                            // 收口归稳态 app_supervise（M-C 异步形）。回执随行新实例
+                            // 输入服务端的一份 dup（简报 S5）。
+                            ack_h = app_ack_input_dup(console, id, t.input_srv);
                             // SAFETY: 单线程独占写面（slot 此刻必空——预检后无
                             // 第二插入点）；tuple 首值谓词与 tail 同源（Ok 臂
                             // 恒 (true, _, Some)，Err 臂恒 (false, _, None)）。
@@ -9094,7 +10258,9 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
         Some(n) => n,
         None => trap(), // 耦合律执法面——本侧构造恒合法，不可达防御
     };
-    send_retry(svc, frame.as_ptr(), n);
+    // ACK：对端 DEAD（launcher 点击后已走）即丢——app 已拉起，收口归稳态
+    // app_supervise，不因无人收 ACK 回滚。
+    app_spawn_ack_send(console, svc, id, &frame[..n], ack_h);
 }
 
 /// launcher 监督探活（裁决四-d 最小件）：`berry_object_wait_one(hp,
@@ -9106,7 +10272,8 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
 /// APP_SVC 收口（对端已死，serve 面撤；已 close 值不可复用 → swap 清零）→
 /// LAUNCHER_LIVE 落 0（bsh/fs 已在早前路径定局，此标志只作相真值）→
 /// per-app wm 通道注销（K1：DETACH 回收 wmd apps 槽）→ **一次重启帽**
-/// （LAUNCHER_RESTARTED swap 惯取——帽后再生崩溃 = 终报不再试：循环
+/// （LAUNCHER_RESTARTED swap 惯取——帽后再生崩溃 = 终报不再试、打一行
+/// `eco: launcher restart cap exhausted`：循环
 /// 重启风暴比不重启更伤稳态，kill criteria 5 的对面）。重启 fs gift =
 /// FS_A 常驻别名现 dup（无 fs 装配形 FS_A==0 → 0 直传 = [wm] 截断形，
 /// 同 boot 契约）。
@@ -9164,8 +10331,8 @@ fn launcher_supervise(console: Handle) {
         let mut fs_dup: Handle = 0;
         // R1 判别器 v2 同门（boot arm 同款）：冻结相 BLK_OK=0 → 重启装配
         // 仍 [wm] 截断形——fs_a 别名 dup 交 launcher = park 骨架不读 fs 暂
-        // 无害，段③ 布局读起即成 bsh↔launcher 双读者混流面（fsproto 串行
-        // 无请求号——C-1 刀 3 同款回混危害类），形契约须一次立正。
+        // 无害——当年的形契约：段③ 布局读起即成 bsh↔launcher 双读者混流面
+        // （C-1 刀 3 同款回混危害类）；应答私有化之后不再混流，形契约原样保留。
         let fs_a = if BLK_OK.load(Ordering::Relaxed) != 0 {
             FS_A.load(Ordering::Relaxed)
         } else {
@@ -9191,6 +10358,13 @@ fn launcher_supervise(console: Handle) {
                 Ordering::Relaxed,
             );
         }
+    } else {
+        // 一次重启帽已用：不再重拉，桌面从此没有启动器（屏幕停在最后一帧、
+        // 三键与图标全无反应——SX-2 实测）。这一行是串口上唯一的「不再试」证据
+        // （简报 S6「失败看得见」；非标记行，每靴至多一次）。eco_line 的 24B
+        // 窗装不下本行，直发。
+        let line = *b"eco: launcher restart cap exhausted\n";
+        send_retry(console, line.as_ptr(), line.len());
     }
 }
 
@@ -9224,6 +10398,7 @@ fn wmd_spawn(
             intent: 0,
             force_eager: true,
             env: &[],
+            boot_role: true,
         },
     ) {
         Ok(child) => Some(child),
@@ -9417,8 +10592,10 @@ fn guifbd_supervise(console: Handle) {
     // 无 fbinfo 即 park，宁不拉不拉成僵尸：败 = loud 放弃重启，帽已用即
     // 终态）。
     let mut info_vmo: Handle = 0;
-    // SAFETY: 快照静态 boot 期一次性写、此处只读（单线程不交叠）。
-    let snap: &[u8; 72] = unsafe { &*core::ptr::addr_of!(GUIFBD_FBINFO_SNAP) };
+    // SAFETY: 快照静态 boot 期一次性写、此处只读（单线程不交叠）。整页 4096
+    // （开机双模式契约 §5）——重启的 guifbd 读整页即得开机面第 10 到 14 域与
+    // 装载器日志；VMO 本就 vmo_create(4096)，写长从 72 变 4096 零几何变化。
+    let snap: &[u8; FBINFO_PAGE] = unsafe { &*core::ptr::addr_of!(GUIFBD_FBINFO_SNAP) };
     if berry_vmo_create(4096, 0, &mut info_vmo) != 0
         || berry_vmo_commit(info_vmo, 0, 4096) != 0
         || berry_vmo_write(info_vmo, snap.as_ptr(), 0, snap.len()) != 0
@@ -9470,6 +10647,7 @@ fn guifbd_supervise(console: Handle) {
             intent: 0,
             force_eager: true,
             env: &[],
+            boot_role: true,
         },
     ) {
         Ok(child) => {
@@ -9624,6 +10802,7 @@ fn inputd_supervise(console: Handle) {
             intent: 0,
             force_eager: true,
             env: &[],
+            boot_role: true,
         },
     ) {
         Ok(child) => {
@@ -9663,7 +10842,50 @@ fn inputd_supervise(console: Handle) {
 /// TERMINATED, 0)` 命中 = 尾出表兑现 `app_reap_tail`（EOF/TERMINATED 先
 /// 后序由退出路径保证——EOF 排队先于进程终结可观测，命中面 collect 帽内
 /// 瞬收）+ 槽位回 None。poll 形选形同 `launcher_supervise`（稳态 loop
-/// 每轮调用，阻塞形卡死 echo 紧环）；表扫 O(APP_SPAWN_LIVE_MAX)=4。
+/// 每轮调用，阻塞形卡死 echo 紧环）；表扫 O(APP_SPAWN_LIVE_MAX)。
+///
+/// 数据帧除了进尾环，还过一遍稳态诊断行组装器
+/// （[`apptail::SteadyDiag`]）：带标记的行当场非阻塞转给串口（`console`），
+/// 不等通道——满了进待发位，每轮探活开头补发一次（应用启动时打一行「字库
+/// 装上了」之后可能再也不写，不能等它的下一段输出来触发）。
+fn app_supervise_drain(console: Handle, t: &mut AppSpawnTail) {
+    t.diag.flush(&t.id[..t.id_len], &mut ConsolePort(console));
+    if t.out_s == 0 || t.eof_seen {
+        return;
+    }
+    // drain（collect_eof 骨架的非阻塞形：随行 handle 全量 close 丢弃——P6
+    // A-4 同款；非 -EAGAIN 错码 = 链断 trap）。数据帧不丢：进尾部环形缓冲
+    // （GUI 根修契约 C7——失败时把最后几行打上串口）。
+    let mut msg = [0u8; 256];
+    let mut hh = [0 as Handle; 6];
+    loop {
+        let mut nb = msg.len();
+        let mut nh = hh.len();
+        let s = berry_channel_recv(
+            t.out_s,
+            msg.as_mut_ptr(),
+            &mut nb,
+            hh.as_mut_ptr(),
+            &mut nh,
+        );
+        if s == BERRY_ERR_AGAIN {
+            break;
+        }
+        if s != 0 {
+            trap();
+        }
+        for k in 0..nh {
+            let _ = berry_handle_close(hh[k]); // 多带 handle：丢弃勿 trap
+        }
+        if nb == 0 {
+            t.eof_seen = true; // EOF 已消费——reap 面免再等
+            break;
+        }
+        apptail::app_tail_push(&mut t.tail, &mut t.tail_len, &msg[..nb]);
+        t.diag.push(&t.id[..t.id_len], &msg[..nb], &mut ConsolePort(console));
+    }
+}
+
 fn app_supervise(console: Handle) {
     // SAFETY: APP_CHILDREN 单线程独占（serve 插入/本探活/稳态并等皆顺序
     // 不交叠——PS_TAB 同纪律）。
@@ -9679,39 +10901,63 @@ fn app_supervise(console: Handle) {
             Some(t) => t,
             None => continue,
         };
-        if t.out_s != 0 && !t.eof_seen {
-            // drain（collect_eof 骨架的非阻塞形：数据帧丢弃、随行 handle
-            // 全量 close 丢弃——P6 A-4 同款；非 -EAGAIN 错码 = 链断 trap）。
-            let mut msg = [0u8; 256];
-            let mut hh = [0 as Handle; 6];
-            loop {
-                let mut nb = msg.len();
-                let mut nh = hh.len();
-                let s = berry_channel_recv(
-                    t.out_s,
-                    msg.as_mut_ptr(),
-                    &mut nb,
-                    hh.as_mut_ptr(),
-                    &mut nh,
-                );
-                if s == BERRY_ERR_AGAIN {
-                    break;
-                }
-                if s != 0 {
-                    trap();
-                }
-                for k in 0..nh {
-                    let _ = berry_handle_close(hh[k]); // 多带 handle：丢弃勿 trap
-                }
-                if nb == 0 {
-                    t.eof_seen = true; // EOF 已消费——reap 面免再等
-                    break;
-                }
-            }
-        }
+        app_supervise_drain(console, &mut t);
         let mut obs = 0u64;
         let s = berry_object_wait_one(t.child.hp, SIGNAL_TERMINATED, 0, &mut obs);
         if s == BERRY_ERR_AGAIN {
+            // GUI 根修契约 C7：拉起后 APP_NOWIN_CAP_NS 内窗表里还没有该会话
+            // 的窗 → 一次性诊断行 + 输出尾部（每实例至多一次；见到窗即封
+            // 门）。只对活着的（探活未命中）、有 wm 面的实例（wm_sid≠0）做——
+            // 先探活再查表，刚死的实例不发查询也不误报。只有查询成功且窗数
+            // 为 0 才是「没建窗」；查询失败（dup 败、发送败、帽到、ST_NOENT、
+            // 畸形）不是没建窗的证据——不报、下轮再查，连败到帽另打一行
+            // `wm query`（第二轮契约审查 P3：wmd 一抖就出假诊断）。
+            //
+            // 「见过窗」要早看（GUI 根修第二轮后半 SV-1，简报 S6）：10 秒拍点之前
+            // 每一圈监督都对还没见过窗的实例查一次会话，窗一进表就置 win_seen
+            // ——之后窗被用户关掉也不再报「没建窗」。旧形只在拍点上查一次：拉起
+            // 后 10 秒内被用户关掉的应用，拍点上窗刚没了，这一行照打，尾部里明明
+            // 是「window wid=… first frame … back, closing」。早看失败不报、不
+            // 封门，但记一次连败计数（nowin_tries 置 1）并从此不再早看——拍点
+            // 那一路只剩两次重试就打 `wm query`（GUI 根修第二轮后半修复轮：注
+            // 释原先写「不计数」与代码不符，以代码为准）；服务环的等待帽在早看
+            // 期间夹到 APP_WIN_POLL_NS（见稳态环）。
+            if !t.win_seen && !t.nowin_reported && t.wm_sid != 0 {
+                let age = now().saturating_sub(t.spawn_ns);
+                if age < APP_NOWIN_CAP_NS {
+                    if t.nowin_tries == 0 {
+                        if let Ok((n_wins, _)) = app_session_rpc(t.wm_sid, gp::WM_SESSION_QUERY) {
+                            if n_wins > 0 {
+                                t.win_seen = true;
+                            }
+                        } else {
+                            t.nowin_tries = 1;
+                        }
+                    }
+                    children[i] = Some(t); // 存活常态——回表续监督
+                    continue;
+                }
+                match app_session_rpc(t.wm_sid, gp::WM_SESSION_QUERY) {
+                    Ok((0, _)) => {
+                        t.nowin_reported = true;
+                        app_nowin_detail(
+                            console,
+                            &t.id[..t.id_len],
+                            APP_NOWIN_CAP_NS / 1_000_000_000,
+                            &t.tail,
+                            t.tail_len,
+                        );
+                    }
+                    Ok(_) => t.win_seen = true,
+                    Err(()) => {
+                        t.nowin_tries = t.nowin_tries.saturating_add(1);
+                        if t.nowin_tries >= APP_NOWIN_TRIES_MAX {
+                            t.nowin_reported = true;
+                            eco_app(console, &t.id[..t.id_len], b"wm query"); // 8B ≤ 24B
+                        }
+                    }
+                }
+            }
             children[i] = Some(t); // 存活常态——回表续监督
             continue;
         }
@@ -9721,7 +10967,19 @@ fn app_supervise(console: Handle) {
         // 退出面：尾已在手（槽位 take 后即空）——收口兑现（killed=false：
         // 自然死亡面，EOF 排队先于 TERMINATED 由退出路径保证，collect 帽内
         // 瞬收——60s 帽仅断链/卡死兜底）。
-        app_reap_tail(console, t, false);
+        //
+        // GUI 根修契约 C4（退场可见）：再收一遍（EOF 可能恰在本轮顶 drain
+        // 之后入队）之后 EOF 仍未到 = 内核击杀形（用户态异常 / G1.5——不发通
+        // 道 EOF、但落 TERMINATED 并跑退出钩子，v1 通道又无对端关闭通知）——
+        // EOF 结构性永不会来。旧路在这里死等 60s 帽才 reap，整段时间 svcmgr
+        // 单线程停摆（应用崩了之
+        // 后桌面点不动一分钟，窗口也晚一分钟才销）。按已见 EOF 处理直接收
+        // 口：reap → 退出码行 + 尾部 → DETACH → 窗表销窗。
+        app_supervise_drain(console, &mut t);
+        if !t.eof_seen {
+            t.eof_seen = true;
+        }
+        app_reap_tail(console, t, false, true);
         // cbox 刀 2：死亡面排液——`sole` = 死者是最后一个活 app（此刻表全
         // 空：本槽 take 后回表前窗口），无并发 fs client（见 cbox 模块头
         // 安全论证）。
@@ -9741,7 +10999,7 @@ fn dns_selftest(console: Handle) {
     }
     match dns_rpc(net, b"localhost") {
         Ok(rep) if rep.st == ndp::ST_OK && rep.addr == [127, 0, 0, 1] => {
-            send_retry(console, DNS_OK.as_ptr(), DNS_OK.len());
+            let _ = send_retry(console, DNS_OK.as_ptr(), DNS_OK.len());
         }
         // 应答到了但不是 127.0.0.1/非 OK——链路活着答案错，与链路断分诊。
         Ok(_) => eco_line(console, b"dns reply"),
@@ -9751,21 +11009,28 @@ fn dns_selftest(console: Handle) {
 
 /// DNS 查询 RPC（严格串行，`berry-netdproto` 约定；blk_rpc 同款纪律）：
 /// encode → send（EBUSY → wait WRITABLE 重试——**无随行 handle**，重发零
-/// take 副作用）→ [`DNS_REPLY_CAP`] 应答帽 wait READABLE → recv 恰 5B
-/// 解析。应答帽超时/错码 → Err（请求可能仍在途不重发；收口容量富余 +
-/// 协议恰长由 parse_reply 把关——blk_rpc 8/1 同款）。
+/// take 副作用）→ [`DNS_REPLY_CAP`] 应答帽 wait READABLE → recv 收窗取
+/// [`ndp::CHAN_MSG_MAX`] 满窗（内核容量门 `nbytes <= cap` 不足即 -EINVAL 且
+/// 消息原样压回队首——旧 16B 窗被一条长帧卡死后每次 recv 必 Err；满窗恒过
+/// 门，0b-5）→ `parse_reply` 恰 5B 判形（长帧/短帧/坏 st 一律 Err）。应答帽
+/// 超时/错码 → Err（请求可能仍在途不重发；协议恰长由 parse_reply 把关——
+/// blk_rpc 8/1 同款）。
 fn dns_rpc(h: Handle, name: &[u8]) -> Result<ndp::Reply, ()> {
     let mut req = [0u8; ndp::REQ_LEN_MAX];
     let n = match ndp::encode_request(&mut req, ndp::OP_DNS_QUERY, name) {
         Some(n) => n,
         None => return Err(()),
     };
-    send_retry(h, req.as_ptr(), n);
+    // 对端 DEAD（vnet 已死）：请求未入队——Err 降级（blk_rpc 的非 EBUSY
+    // 口径），不自陷、不空等应答帽。
+    if !send_retry(h, req.as_ptr(), n) {
+        return Err(());
+    }
     let mut obs = 0u64;
     if berry_object_wait_one(h, SIGNAL_READABLE, now() + DNS_REPLY_CAP, &mut obs) != 0 {
         return Err(());
     }
-    let mut rep = [0u8; 16];
+    let mut rep = [0u8; ndp::CHAN_MSG_MAX];
     let mut nb = rep.len();
     let mut nh = 0usize;
     if berry_channel_recv(h, rep.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh) != 0 {
@@ -9808,7 +11073,7 @@ fn input_selftest(console: Handle) {
     let n = gp::encode_input_sub_req(&mut buf, gp::DELIVERY_BATCHED);
     match input_rpc(h, &buf[..n]) {
         Some(st) if st == gp::ST_OK => {
-            send_retry(console, INPUT_OK.as_ptr(), INPUT_OK.len());
+            let _ = send_retry(console, INPUT_OK.as_ptr(), INPUT_OK.len());
         }
         // 应答到了但非 OK——链路活着答案错，与链路断分诊（dns 同款）。
         Some(_) => eco_line(console, b"input sub st"), // 诊断非致命
@@ -9822,7 +11087,10 @@ fn input_selftest(console: Handle) {
 /// SUBSCRIBE 应答 = encode_status_rep 1B，段①烘焙线定形）。应答帽超时/
 /// 错码 → None。no_std 无 alloc：应答不拷 Vec，rpc 层直收口状态字节。
 fn input_rpc(h: Handle, req: &[u8]) -> Option<u8> {
-    send_retry(h, req.as_ptr(), req.len());
+    // 对端 DEAD（gui-inputd 已死）：请求未入队——None 降级（dns_rpc 同口径）。
+    if !send_retry(h, req.as_ptr(), req.len()) {
+        return None;
+    }
     let mut obs = 0u64;
     if berry_object_wait_one(h, SIGNAL_READABLE, now() + INPUT_SUB_CAP_NS, &mut obs) != 0 {
         return None;
@@ -9836,57 +11104,106 @@ fn input_rpc(h: Handle, req: &[u8]) -> Option<u8> {
     gp::parse_status_rep(&rep[..nb])
 }
 
-/// TCP 面 RPC（T-d，dns_rpc 同款纪律）：encode → send（无随行 handle）→
-/// [`TCPS_REPLY_CAP`] 应答帽 wait READABLE → recv 容量富余收口 →
-/// parse_tcp_reply。**回显 data 借用 recv 缓冲——拷出 owned 返回**（返回
-/// 后缓冲即被下一 op 复用；调用方拿 `(st, data, len)` 三件套）。应答帽
-/// 超时/错码 → Err 不重发（串行 RPC 队列里可能滞留迟到应答，v1 无请求
-/// 序号，blk_rpc 同款；自验序列即终，迟到应答滞留无害）。
+/// TCP 面 RPC（T-d，dns_rpc 同款纪律）：encode → send（无随行 handle）→ 按
+/// 请求变体取应答帽（[`TCPS_OPEN_CAP`] / [`TCPS_RT_CAP`] / [`TCPS_CLOSE_CAP`]）
+/// → 同一个 deadline 内 wait READABLE → recv（收窗 [`ndp::CHAN_MSG_MAX`] 满
+/// 窗——内核容量门恒过，253~256B 的 seq 形与命名会话应答不再卡死队首；旧
+/// 252B 窗装不下）→ **按请求变体判应答形**：OPEN 与 CLOSE 恰 1B `[st]`；
+/// ROUNDTRIP 的 OK 形恰 `2 + dlen` 且 `seq.is_none()`（dlen 取自本请求——
+/// 回显等长），非 OK 形恒 1B `[st]`（vnet 对 legacy RT 的一切非 OK 应答
+/// 不携 data——帽到答 TIMEOUT、入环被拒或会话死答 BAD）。不过检的帧弃置
+/// 续收，至多 [`TCPS_RPC_FRAME_MAX`] 帧、共用一个 deadline；收满仍无过检
+/// 帧或帽到 → Err。判形只判长度与 seq 位、不判 st 值：非 OK 的 1B `[st]`
+/// （OPEN 档的 TIMEOUT/BUSY/NODEV/BAD、RT 档的 TIMEOUT/BAD）是合法的负面
+/// 结果，三档同收，原样 `Ok((st, ..))` 交调用方分诊，不当垃圾——RT 档
+/// 收到负面应答即在 vnet 的服务帽内返回（1B `[ST_OK]` 不是 RT 的
+/// 应答形，仍弃置续收）。**回显 data 拷出 owned 返回**（recv 缓冲出函数
+/// 即复用；调用方拿 `(st, data, len)` 三件套）。Err 不重发（串行 RPC
+/// 队列里可能滞留迟到应答，v1 无请求序号，blk_rpc 同款；滞留的迟到应答
+/// 留在共享应答队列里——竞速面见 [`tcp_selftest`] 的补发 CLOSE 说明）。
 fn tcp_rpc(h: Handle, req: ndp::TcpReq<'_>) -> Result<(u8, [u8; ndp::TCP_DATA_MAX], usize), ()> {
+    // 判形只看长度与 seq 位：OPEN/CLOSE 应答恒 1B；ROUNDTRIP 的 OK 形恒
+    // 2+dlen（请求自带的回显长度）、非 OK 形恒 1B [st]。want != 1 即 RT 档，
+    // 另收恰 1B 的帧，但只收非 OK 的（RT 成功必携 data，1B [ST_OK] 不是 RT
+    // 的应答形）。帽按变体三档。先取后编码——TcpReq 按值入 encode。
+    let (want, cap) = match &req {
+        ndp::TcpReq::Open { .. } => (1, TCPS_OPEN_CAP),
+        ndp::TcpReq::Roundtrip { data } => (2 + data.len(), TCPS_RT_CAP),
+        ndp::TcpReq::Close => (1, TCPS_CLOSE_CAP),
+    };
     let mut reqb = [0u8; ndp::REQ_LEN_MAX];
     let n = match ndp::encode_tcp_request(&mut reqb, req) {
         Some(n) => n,
         None => return Err(()),
     };
-    send_retry(h, reqb.as_ptr(), n);
-    let mut obs = 0u64;
-    if berry_object_wait_one(h, SIGNAL_READABLE, now() + TCPS_REPLY_CAP, &mut obs) != 0 {
+    // 对端 DEAD（vnet 已死）：请求未入队——Err 降级（dns_rpc 同口径）。
+    if !send_retry(h, reqb.as_ptr(), n) {
         return Err(());
     }
-    let mut rep = [0u8; ndp::TCP_REP_MAX];
-    let mut nb = rep.len();
-    let mut nh = 0usize;
-    if berry_channel_recv(h, rep.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh) != 0 {
-        return Err(());
+    // deadline 只取一次：弃置续收的每一帧共用同一个帽，不因续收而延长。
+    let deadline = now() + cap;
+    let mut rep = [0u8; ndp::CHAN_MSG_MAX];
+    let mut got = 0usize;
+    loop {
+        let mut obs = 0u64;
+        if berry_object_wait_one(h, SIGNAL_READABLE, deadline, &mut obs) != 0 {
+            return Err(());
+        }
+        let mut nb = rep.len();
+        let mut nh = 0usize;
+        if berry_channel_recv(h, rep.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh) != 0 {
+            return Err(());
+        }
+        got += 1;
+        if nb == want || (want != 1 && nb == 1) {
+            if let Some(pr) = ndp::parse_tcp_reply(&rep[..nb]) {
+                if pr.seq.is_none() && (nb == want || pr.st != ndp::ST_OK) {
+                    let mut out = [0u8; ndp::TCP_DATA_MAX];
+                    out[..pr.data.len()].copy_from_slice(pr.data);
+                    return Ok((pr.st, out, pr.data.len()));
+                }
+            }
+        }
+        if got >= TCPS_RPC_FRAME_MAX {
+            return Err(());
+        }
     }
-    let pr = ndp::parse_tcp_reply(&rep[..nb]).ok_or(())?;
-    let mut out = [0u8; ndp::TCP_DATA_MAX];
-    if pr.data.len() > out.len() {
-        return Err(());
-    }
-    out[..pr.data.len()].copy_from_slice(pr.data);
-    Ok((pr.st, out, pr.data.len()))
 }
 
 /// T-d：vnet TCP 三 op 服务消费自验（`TCPS ok echo=64`，rootfs 相第 20
 /// 标记）——OPEN(18080) → ROUNDTRIP(PATTERN) 逐字节对拍 → CLOSE 三步全
 /// ST_OK 才打（dns_selftest 样板：NET_A==0 静默跳过裸跑零扰动；失败分诊
 /// `tcps rpc` 链路断 / `tcps reply` 链路活答案错）。ROUNDTRIP 失败照走
-/// CLOSE——vnet 侧 Timeout 不销毁会话，收口撤会话不留言体。
+/// CLOSE——vnet 侧 Timeout 不销毁会话，收口撤会话不留言体。**OPEN 得 Err
+/// （帽到/错码/判形不过）也补发一次 CLOSE 再返回**（0b-6）：OPEN 应答可能
+/// 只是迟到而 vnet 侧会话已建，不补则 session-0 留位、bsh 首个 connect 恒
+/// 撞 ST_BUSY。
 fn tcp_selftest(console: Handle) {
     let net = NET_A.load(Ordering::Relaxed);
     if net == 0 {
         return;
     }
-    // ① OPEN：建会话（失败 = 链路断/宿主 echod 缺席，后续 op 无意义）。
+    // ① OPEN：建会话（非 OK = 宿主 echod 缺席/在席/无网卡，vnet 侧会话未建，
+    // 后续 op 无意义）。
     match tcp_rpc(net, ndp::TcpReq::Open { port: TCPS_ECHO_PORT }) {
         Ok((st, _, _)) if st == ndp::ST_OK => {}
         Ok(_) => {
             eco_line(console, b"tcps reply");
             return;
         }
+        // Err：OPEN 应答可能只是迟到而 vnet 侧会话已建——补发一次 CLOSE 撤
+        // 它，结果不看。补发 CLOSE 只保证腾出 session-0（vnet 活着则收口撤
+        // 会话），不保证队列干净：vnet 分派 OPEN 迟于 client 帽、其后活着
+        // 处理 OPEN 与补发 CLOSE 时，迟到的 OPEN 应答与 CLOSE 应答同是 1B
+        // `[st]`，本次 tcp_rpc 先被前者满足而返回，CLOSE 自己的应答要等
+        // vnet 收口挥手完才入队——迟到的应答留在共享应答队列里。这属于启动
+        // 期 svcmgr 自验与 bsh 自验链并发读同一队列的竞速面：由私有应答
+        // 通道（登记端点）闭合，svcmgr 自己留在共享端。vnet 整个挂死则补发
+        // 也无应答，留位待 vnet 侧后续刀解（本刀只保证「活着的服务不被
+        // svcmgr 占位」）。
         Err(()) => {
             eco_line(console, b"tcps rpc");
+            let _ = tcp_rpc(net, ndp::TcpReq::Close);
             return;
         }
     }
@@ -9906,7 +11223,7 @@ fn tcp_selftest(console: Handle) {
     match tcp_rpc(net, ndp::TcpReq::Close) {
         Ok((st, _, _)) if st == ndp::ST_OK => {
             if rt_ok {
-                send_retry(console, TCPS_OK.as_ptr(), TCPS_OK.len());
+                let _ = send_retry(console, TCPS_OK.as_ptr(), TCPS_OK.len());
             }
         }
         Ok(_) => eco_line(console, b"tcps reply"),
@@ -9942,7 +11259,178 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 /// app_alive_win_present() 调用会因函数增长触发确定性 dpg 子崩
 /// （位置敏感非语义；机制疑 ELF 装载边界，深查立内核刀）。经此
 /// 单点转发后 spawn 主体体积回基线，probe 逻辑体落在文件尾安全区。
+/// GUI 根修换轨：入参改会话号（`sid`=0 = 无 wm 面的 app），判据体
+/// = [`app_session_shown`]（该会话自己的窗可见/被露出）。
 #[inline(never)]
-fn app_spawn_alive_gate(same_hit: bool) -> bool {
-    same_hit && app_alive_win_present()
+fn app_spawn_alive_gate(sid: u16) -> bool {
+    sid != 0 && app_session_shown(sid)
+}
+
+/// 拉起后的宽限窗判定（GUI 根修第二轮后半 SV-2——同款位置约束：判定体放
+/// 文件尾，`app_serve_spawn` 体内只留一行转发）：`t` = 同 id 的活实例。宽限
+/// 成立 = 本实例还没见过窗（窗从没进过表——`win_seen` 由监督的早看与 10 秒
+/// 拍点置位）且拉起后不到 [`APP_NOWIN_CAP_NS`]。宽限到「窗进表」（此后同 id
+/// 再点走已活或回收的常轨：窗可见 = 已活，窗没了 = 回收重拉）或「拉起后
+/// 10 秒」二者先到者为止；10 秒还没有窗才回到回收路。
+#[inline(never)]
+fn app_spawn_in_grace(t: &AppSpawnTail) -> bool {
+    !t.win_seen && now().saturating_sub(t.spawn_ns) < APP_NOWIN_CAP_NS
+}
+
+/// 驱逐选老（四槽满、点的是新 id——2026-11-21 真机场 4 槽满案的让路面）：
+/// 在 last_touch_ns 最小者里选，但**前台应用不得被踢**（GUI 根修契约 C3：
+/// 前台真值 = 窗表里有它的可见窗——经 [`app_session_visible`] 逐槽问 wmd）；
+/// 全在前台（v1 单可见下不可达）或查询全败时退回纯 LRU。
+fn app_pick_evict(children: &[Option<AppSpawnTail>]) -> usize {
+    let mut old = usize::MAX;
+    let mut old_any = 0usize;
+    for i in 0..APP_SPAWN_LIVE_MAX {
+        if i != 0 && children[i].as_ref().map_or(u64::MAX, |t| t.last_touch_ns)
+            < children[old_any].as_ref().map_or(u64::MAX, |t| t.last_touch_ns)
+        {
+            old_any = i;
+        }
+        let fg = children[i].as_ref().map_or(false, |t| app_session_visible(t.wm_sid));
+        if !fg
+            && (old == usize::MAX
+                || children[i].as_ref().map_or(u64::MAX, |t| t.last_touch_ns)
+                    < children[old].as_ref().map_or(u64::MAX, |t| t.last_touch_ns))
+        {
+            old = i;
+        }
+    }
+    if old == usize::MAX {
+        old_any
+    } else {
+        old
+    }
+}
+
+// ---- 输入通道对（GUI 根修简报 S5）——三件都放文件尾且 inline(never)：app_launch 与
+// ---- app_serve_spawn 体内不长第二套逻辑（位置敏感的 dpg 子崩判例见 app_spawn_alive_gate 注）----
+
+/// 给经 APP_SPAWN 拉起的 [ui] 应用建一对专属输入通道，返回 `(服务端, 客户端)`；两端都是
+/// `channel_create` 的新鲜端（自带 SEND|RECV|DUPLICATE|TRANSFER——随礼物迁移时内核逐柄验位）。
+/// 任何非零返回码（-ENOMEM 的配额帽与端点分配败、表满等）一律返 `(0, 0)` 并打一行
+/// `eco: app <id> input pair`——调用方不装输入位、照常拉起（应用是静态页），绝不 trap：通道资源
+/// 枯竭不升格成 init 自陷。
+#[inline(never)]
+fn app_input_pair(console: Handle, id: &[u8]) -> (Handle, Handle) {
+    let mut s: Handle = 0;
+    let mut c: Handle = 0;
+    if berry_sys::berry_channel_create(0, &mut s, &mut c) != 0 || s == 0 || c == 0 {
+        eco_app(console, id, b"input pair"); // 10B ≤ 24B eco 帽
+        return (0, 0);
+    }
+    (s, c)
+}
+
+/// APP_SPAWN 回执随行用的输入服务端 dup：源为 0 或 dup 失败返 0（回执不带随行句柄，应用照常当
+/// 静态页）并打一行 `eco: app <id> input dup`。启动器那一端要收应用发来的 INPUT_POLL、要发
+/// 应答，所以要 SEND|RECV；应答不随行句柄，TRANSFER 位只为与通道端 dup 的通行掩码一致。
+#[inline(never)]
+fn app_ack_input_dup(console: Handle, id: &[u8], srv: Handle) -> Handle {
+    if srv == 0 {
+        return 0;
+    }
+    let mut d: Handle = 0;
+    if berry_handle_duplicate(srv, RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER, &mut d) != 0 || d == 0 {
+        eco_app(console, id, b"input dup"); // 9B ≤ 24B eco 帽
+        return 0;
+    }
+    d
+}
+
+/// APP_SPAWN 回执发出帽：启动器的 app 通道队列满时等它腾位的上限。
+const APP_ACK_WAIT_CAP_NS: u64 = 2 * 1_000_000_000;
+
+/// 发 APP_SPAWN 回执：`h != 0` 时随行恰一枚句柄（发送成功即被 take 迁走）；满（-EBUSY）等
+/// WRITABLE 一帽后重发一次。发不出去不 trap——随行 dup 未被 take 就在这里关掉，打一行
+/// `eco: app <id> ack send`，再补发一枚不带句柄的失败回执（ok=0、err=1，等价于「拉起败」）：
+/// 启动器那头这一下点击立刻以可见失败收场（诊断行 `spawn <id> 拒 st=1`），而不是在 RPC 里等到
+/// 300 秒帽；补发也发不出去就只剩启动器的 RPC 帽。init 与其余服务照常。字节面
+///（`[0x13][ok][err le32]`）与不带句柄的回执相同。
+#[inline(never)]
+fn app_spawn_ack_send(console: Handle, svc: Handle, id: &[u8], frame: &[u8], h: Handle) {
+    let hs = [h];
+    let (hp, nh) = if h != 0 { (hs.as_ptr(), 1usize) } else { (core::ptr::null(), 0usize) };
+    let mut s = berry_channel_send(svc, frame.as_ptr(), frame.len(), hp, nh);
+    if s == BERRY_ERR_BUSY {
+        let mut obs = 0u64;
+        if berry_object_wait_one(svc, SIGNAL_WRITABLE, now() + APP_ACK_WAIT_CAP_NS, &mut obs) == 0 {
+            s = berry_channel_send(svc, frame.as_ptr(), frame.len(), hp, nh);
+        }
+    }
+    if s != 0 {
+        if h != 0 {
+            let _ = berry_handle_close(h); // 未被 take——回收
+        }
+        eco_app(console, id, b"ack send"); // 8B ≤ 24B eco 帽
+        let mut fb = [0u8; 8];
+        if let Some(n) = appp::encode_spawn_ack(&mut fb, false, 1) {
+            let _ = berry_channel_send(svc, fb.as_ptr(), n, core::ptr::null(), 0);
+        }
+    }
+}
+
+/// APP_LIVE_REQ 处理（2026-12-03 卡片多任务）：扫 APP_CHILDREN，按 `last_touch_ns` 降序
+/// （最近使用在前）答出此刻在 wmd 仍有窗的活应用（id、wm_sid、是否可见）。放在文件尾且
+/// `#[inline(never)]`，不碰 `app_serve_spawn` 体内排布。
+#[inline(never)]
+fn app_serve_live(svc: Handle) {
+    // SAFETY: 稳态 serve 期单线程独占 APP_CHILDREN。
+    let children: &[Option<AppSpawnTail>] = unsafe {
+        core::slice::from_raw_parts(
+            core::ptr::addr_of!(APP_CHILDREN) as *const Option<AppSpawnTail>,
+            APP_SPAWN_LIVE_MAX,
+        )
+    };
+    let mut order = [0usize; appp::LIVE_MAX];
+    let mut vis = [false; appp::LIVE_MAX];
+    let mut n = 0usize;
+    for (i, slot) in children.iter().enumerate() {
+        let Some(t) = slot.as_ref() else { continue };
+        if t.wm_sid == 0 || t.id_len == 0 || n >= appp::LIVE_MAX {
+            continue;
+        }
+        let Ok((n_wins, n_vis)) = app_session_rpc(t.wm_sid, gp::WM_SESSION_QUERY) else {
+            continue;
+        };
+        if n_wins == 0 {
+            continue;
+        }
+        order[n] = i;
+        vis[n] = n_vis > 0;
+        n += 1;
+    }
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 {
+            let a = children[order[j - 1]].as_ref().map_or(0, |t| t.last_touch_ns);
+            let b = children[order[j]].as_ref().map_or(0, |t| t.last_touch_ns);
+            if b > a {
+                order.swap(j - 1, j);
+                vis.swap(j - 1, j);
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let mut entries = [appp::LiveEntry { id: b"", sid: 0, visible: false }; appp::LIVE_MAX];
+    for k in 0..n {
+        if let Some(t) = children[order[k]].as_ref() {
+            entries[k] = appp::LiveEntry {
+                id: &t.id[..t.id_len],
+                sid: t.wm_sid,
+                visible: vis[k],
+            };
+        }
+    }
+    let mut buf = [0u8; appp::FRAME_MAX];
+    let len = match appp::encode_live_reply(&mut buf, &entries[..n]) {
+        Some(len) => len,
+        None => appp::encode_err_reply(&mut buf),
+    };
+    let _ = send_retry(svc, buf.as_ptr(), len);
 }

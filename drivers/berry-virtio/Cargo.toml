@@ -18,3 +18,6 @@ license = "Apache-2.0"
 # 在 berry-gpuproto（uapi 两源断言冻结）——跨工作区 path 依赖引常量不复制
 # （drivers → user 先例 = vnet 消费 berry-netproto；纯 no_std 面零连锁）。
 berry-gpuproto = { path = "../../user/berry-gpuproto" }
+# Wave 21：将 virtio-gpu 2D 的诚实 G1SwRaster 分级与 50 ms TDR / 60 ms NEON 软光栅
+# 回切状态机单源接通驱动基础库（纯 no_std 零 unsafe，零链路外溢）。
+berry-tierface = { path = "../../tierface" }

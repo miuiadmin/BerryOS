@@ -10,17 +10,17 @@
 //! 写入纪律（异常上下文）：**零分配、零锁、零 uart**——槽位经
 //! `CBOX_NEXT.fetch_add` 分配（NCPUS=2 双核可同时 fault，各自拿槽）；撕裂防护
 //! 用每槽 `stamp` 轻量 seqlock（奇 = 写入中：写者先抬奇、写域、再落偶 Release；
-//! 读者见奇或复读变值 = 以 magic=0 哨兵记录告知排液方跳过）。IRQ 屏蔽面
-//! 分臂如实：EL0 臂 taken-from-EL0 自动 PSTATE.I=1；EL1 臂 same-EL 异常
-//! **不**自动屏蔽（trap.rs 0x25 臂同注）——但 seqlock + 原子分槽本身抢占
-//! 安全（IRQ 只延迟写入；读者见不稳即跳），无需额外屏蔽。
+//! 读者见奇或复读变值 = 以 magic=0 哨兵记录告知排液方跳过）。IRQ 屏蔽面：
+//! 两臂入口同为 PSTATE.I=1（异常入 EL1 时硬件置 DAIF，same-EL 与 lower-EL
+//! 同律）；写入不依赖屏蔽——seqlock + 原子分槽自身抢占安全（IRQ 只延迟
+//! 写入；读者见不稳即跳）。
 //!
 //! 排液语义 = **快照非消费**：记录永驻至槽位轮转；排液方自持 last_seq 去重。
 
 use berry_hal_aarch64::timer::cntvct;
 use berry_hal_aarch64::trap::TrapFrame;
-use core::ptr::{addr_of, addr_of_mut};
-use core::sync::atomic::Ordering;
+use core::ptr::addr_of;
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
 /// 记录 magic（"CBOX" 小端 = 0x58424F43）。
 pub const REC_MAGIC: u32 = 0x5842_4F43;
@@ -102,19 +102,142 @@ const REC_ZERO: CboxRec = CboxRec {
 /// ktest 灌净表面（[REC_ZERO] 本体私有——仅测试借形，非 ABI）。
 pub(crate) const REC_ZERO_FOR_KTEST: CboxRec = REC_ZERO;
 
-// SAFETY 契约：写侧仅异常上下文（EL0 臂 IRQ 自动屏蔽 / EL1 臂 same-EL 不自动
-// 屏蔽——seq 原子分槽 + stamp seqlock 自身抢占安全）；读侧 syscall 上下文
-// （无锁快照——stamp 复读兜底）。写读皆 volatile（Rust 抽象机数据竞争面
-// ——plain load 并发 write_volatile 是 UB，volatile 配对才是规范化读）。
-static mut CBOX_TBL: [CboxRec; SLOTS] = [REC_ZERO; SLOTS];
+/// 单条 `CboxRec` 对应的 64 位原子字数（104B / 8B = 13 字）。
+const CBOX_WORDS: usize = core::mem::size_of::<CboxRec>() / 8;
+const _: () = assert!(core::mem::size_of::<CboxRec>() == CBOX_WORDS * 8);
+
+/// 纯安全小端定宽编解码：`CboxRec` ↔ `[u64; 13]`（零 `transmute`、零未初始化填充字节）。
+#[inline]
+fn rec_to_words(r: CboxRec) -> [u64; CBOX_WORDS] {
+    let w0 = (r.magic as u64)
+        | ((r.kind as u64) << 32)
+        | ((r.ver as u64) << 40)
+        | ((r.rsvd as u64) << 48);
+    let w1 = (r.seq as u64) | ((r.stamp as u64) << 32);
+    let w3 = u64::from_le_bytes([
+        r.name[0], r.name[1], r.name[2], r.name[3], r.name[4], r.name[5], r.name[6], r.name[7],
+    ]);
+    let w4 = u64::from_le_bytes([
+        r.name[8], r.name[9], r.name[10], r.name[11], r.name[12], r.name[13], r.name[14],
+        r.name[15],
+    ]);
+    [
+        w0, w1, r.vct, w3, w4, r.pc, r.far, r.esr, r.lr, r.sp, r.x19, r.x20, r.x21,
+    ]
+}
+
+#[inline]
+fn words_to_rec(w: [u64; CBOX_WORDS]) -> CboxRec {
+    let n0 = w[3].to_le_bytes();
+    let n1 = w[4].to_le_bytes();
+    let mut name = [0u8; 16];
+    name[..8].copy_from_slice(&n0);
+    name[8..].copy_from_slice(&n1);
+    CboxRec {
+        magic: w[0] as u32,
+        kind: (w[0] >> 32) as u8,
+        ver: (w[0] >> 40) as u8,
+        rsvd: (w[0] >> 48) as u16,
+        seq: w[1] as u32,
+        stamp: (w[1] >> 32) as u32,
+        vct: w[2],
+        name,
+        pc: w[5],
+        far: w[6],
+        esr: w[7],
+        lr: w[8],
+        sp: w[9],
+        x19: w[10],
+        x20: w[11],
+        x21: w[12],
+    }
+}
+
+/// Wave 0 零 `static mut` / 零 UB 原子 seqlock 槽：
+/// 以独立 `stamp: AtomicU32` 与 13 枚 `AtomicU64` 载荷字替代 `static mut [CboxRec]` +
+/// `&mut`/`&` + `volatile` 并发读写，在 Rust 抽象机与 Miri 下零数据竞争、零别名 UB。
+/// 64B 缓存行对齐的黑匣子原子槽（消除多核同时崩溃时的跨槽伪共享）。
+#[repr(align(64))]
+struct CboxSlot {
+    stamp: AtomicU32,
+    words: [AtomicU64; CBOX_WORDS],
+}
+
+impl CboxSlot {
+    const fn new() -> Self {
+        let init_w0 = (REC_VER as u64) << 40;
+        let words = [
+            AtomicU64::new(init_w0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+        ];
+        Self {
+            stamp: AtomicU32::new(0),
+            words,
+        }
+    }
+
+    #[inline]
+    fn write_rec(&self, mut rec: CboxRec) {
+        // 原子奇偶推进：先将 stamp 置奇并 Release 发布，再写载荷，末位 Release 置偶。
+        let odd = self.stamp.fetch_add(1, Ordering::AcqRel).wrapping_add(1) | 1;
+        let even = odd.wrapping_add(1);
+        self.stamp.store(odd, Ordering::Release);
+        fence(Ordering::Release);
+        rec.stamp = even;
+        let words = rec_to_words(rec);
+        for (dst, val) in self.words.iter().zip(words.iter()) {
+            dst.store(*val, Ordering::Relaxed);
+        }
+        self.stamp.store(even, Ordering::Release);
+    }
+
+    #[inline]
+    fn read_snapshot(&self, expected_seq: u32) -> CboxRec {
+        // Lock Model #62 Wave 2E：对短暂在途写者最多重试 4 轮，避免把真崩溃记录误折为全零哨兵。
+        for _ in 0..4 {
+            let s0 = self.stamp.load(Ordering::Acquire);
+            if (s0 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let mut raw = [0u64; CBOX_WORDS];
+            for (dst, src) in raw.iter_mut().zip(self.words.iter()) {
+                *dst = src.load(Ordering::Relaxed);
+            }
+            fence(Ordering::Acquire);
+            let s1 = self.stamp.load(Ordering::Acquire);
+            let rec = words_to_rec(raw);
+            if s0 == s1 && rec.seq == expected_seq {
+                return rec;
+            }
+            core::hint::spin_loop();
+        }
+        let mut rec = REC_ZERO;
+        rec.seq = expected_seq;
+        rec
+    }
+}
+
+static CBOX_TBL: [CboxSlot; SLOTS] = [const { CboxSlot::new() }; SLOTS];
 /// 全局单调写序（既是 seq 源也是槽分配器；0 = 未写过）。
-static CBOX_NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static CBOX_NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// HAL 槽入口（`set_cbox_hook` 注册；trap.rs fatal 路调）。kind 语义见
 /// `berry_hal_aarch64::trap::{KIND_EL0, KIND_EL1}`。
 ///
 /// # Safety
-/// 同步异常上下文；本函数零分配零锁零 uart（异常纪律）。
+/// 同步异常上下文；`tf` 须指向有效 `TrapFrame`；本函数零分配零锁零 uart（异常纪律）。
 pub unsafe extern "C" fn on_fault(kind: u8, tf: *const TrapFrame) {
     // saturating 非 +：第 2^32 次 fault 起 fetch_add 回绕（fetch_add 自身回绕
     // 不 panic），朴素 +1 在 dev 剖面（overflow-checks 开）= 异常上下文内算术
@@ -122,8 +245,9 @@ pub unsafe extern "C" fn on_fault(kind: u8, tf: *const TrapFrame) {
     // 2^32 次故障的极远期形态，挂账接受（design.md 边界节），也保住「0 保留」
     // 契约（回绕落 0 会撞哨兵/去重游标语义）。
     let seq = CBOX_NEXT.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-    let slot = ((seq as usize - 1) % SLOTS) as usize;
-    let tf = &*tf;
+    let slot = (seq as usize - 1) % SLOTS;
+    // SAFETY: 调用方契约 `tf` 为当前同步异常帧的有效指针。
+    let tf = unsafe { &*tf };
     let mut name = [0u8; 16];
     match berry_sched::current_task_name() {
         Some(n) => {
@@ -134,44 +258,24 @@ pub unsafe extern "C" fn on_fault(kind: u8, tf: *const TrapFrame) {
         }
         None => name[..6].copy_from_slice(b"(boot)"),
     }
-    // SAFETY: 写侧异常上下文分槽独占（seq 原子——双核同时 fault 各自拿槽；
-    // 本槽上一读者的排液撕裂由 stamp seqlock 兜底）。
-    let tbl = addr_of_mut!(CBOX_TBL);
-    let r: &mut CboxRec = unsafe { &mut (*tbl)[slot] };
-    // seqlock 开写：先抬奇（排液方见奇即跳）；fence 防域 store 先于奇标可见。
-    let odd = (r.stamp.wrapping_add(1)) | 1;
-    // SAFETY: 定宽对齐 u32 单标 store。
-    unsafe { core::ptr::write_volatile(&mut r.stamp, odd) };
-    core::sync::atomic::fence(Ordering::Release);
-    // SAFETY: 域 store 原子性由定宽对齐保证；整记录一次写（stamp 同落奇值）。
-    unsafe {
-        core::ptr::write_volatile(
-            r as *mut CboxRec,
-            CboxRec {
-                magic: REC_MAGIC,
-                kind,
-                ver: REC_VER,
-                rsvd: 0,
-                seq,
-                stamp: odd,
-                vct: cntvct(),
-                name,
-                pc: tf.elr,
-                far: tf.far,
-                esr: tf.esr,
-                lr: tf.regs[30],
-                sp: tf.sp,
-                x19: tf.regs[19],
-                x20: tf.regs[20],
-                x21: tf.regs[21],
-            },
-        );
-    }
-    // seqlock 收口：落偶（Release fence——域 store 对读者先于偶标可见；读者
-    // 侧 Acquire 复读配对）。
-    core::sync::atomic::fence(Ordering::Release);
-    // SAFETY: 同上单标 store。
-    unsafe { core::ptr::write_volatile(&mut r.stamp, odd.wrapping_add(1)) };
+    CBOX_TBL[slot].write_rec(CboxRec {
+        magic: REC_MAGIC,
+        kind,
+        ver: REC_VER,
+        rsvd: 0,
+        seq,
+        stamp: 0,
+        vct: cntvct(),
+        name,
+        pc: tf.elr,
+        far: tf.far,
+        esr: tf.esr,
+        lr: tf.regs[30],
+        sp: tf.sp,
+        x19: tf.regs[19],
+        x20: tf.regs[20],
+        x21: tf.regs[21],
+    });
 }
 
 /// 排液锚：快照窗口上界（`CBOX_NEXT` 快照点）。syscall 两遍排液（先尺寸后
@@ -199,28 +303,9 @@ pub fn drain_with(total: u32, emit: &mut dyn FnMut(&[u8])) {
         return;
     }
     let first = total - stored + 1;
-    // SAFETY: 读侧 syscall 上下文；写侧异常上下文（stamp seqlock——见模块头）。
-    let tbl: &[CboxRec] = unsafe { &*addr_of!(CBOX_TBL) };
     for s in first..=total {
         let slot = ((s - 1) as usize) % SLOTS;
-        // 规范 seqlock 读：stamp 读 → Acquire → 域读 → Acquire → stamp 复读；
-        // 两读一致且偶 = 稳态快照。任一不满足（写入中/撕裂/槽被覆盖）以
-        // magic=0 哨兵记录占位（排液方跳过——seq 序不破）。
-        // SAFETY: 定宽对齐 u32 单标读。
-        let s0 = unsafe { core::ptr::read_volatile(&tbl[slot].stamp) };
-        core::sync::atomic::fence(Ordering::Acquire);
-        // SAFETY: 域读 volatile——与写侧 write_volatile 配对（plain load 并发
-        // 写是 Rust 抽象机数据竞争 UB；104B 定宽 repr(C) 整体读，撕裂由
-        // stamp 复读检测）。
-        let mut rec = unsafe { core::ptr::read_volatile(&tbl[slot]) };
-        core::sync::atomic::fence(Ordering::Acquire);
-        // SAFETY: 同上单标读。
-        let s1 = unsafe { core::ptr::read_volatile(&tbl[slot].stamp) };
-        let stable = s0 == s1 && s0 & 1 == 0 && rec.seq == s;
-        if !stable {
-            rec = REC_ZERO;
-            rec.seq = s; // 序占位（排液方按 seq 去重仍一致）
-        }
+        let rec = CBOX_TBL[slot].read_snapshot(s);
         // SAFETY: 同 hdr。
         emit(unsafe {
             core::slice::from_raw_parts(
@@ -231,24 +316,36 @@ pub fn drain_with(total: u32, emit: &mut dyn FnMut(&[u8])) {
     }
 }
 
+/// 一次排液会写出的字节数（O(1) 公式：12B 头 + 存量记录数 × 104B；Wave 2E 消除原 O(SLOTS) 全环拷贝）。
+pub(crate) fn drain_bytes_needed() -> usize {
+    let stored = drain_total().min(SLOTS as u32) as usize;
+    core::mem::size_of::<CboxHdr>() + stored * core::mem::size_of::<CboxRec>()
+}
+
 /// ktest 排液窗数学面的污染隔离（快存/恢复——黑匣子是生产面，ktest 用例
 /// 不得留痕：灌进的测试记录若留存，battery 窗会照实落账）。返回 (写序, 表)。
 pub(crate) fn ktest_save() -> (u32, [CboxRec; SLOTS]) {
-    let tbl: &[CboxRec; SLOTS] = unsafe { &*addr_of!(CBOX_TBL) };
-    // SAFETY: 读侧 ktest 上下文（无并发写——ktest 在首个用户任务前单线程跑）。
     let mut saved = [REC_ZERO; SLOTS];
     for i in 0..SLOTS {
-        saved[i] = unsafe { core::ptr::read_volatile(&tbl[i]) };
+        let mut raw = [0u64; CBOX_WORDS];
+        for (dst, src) in raw.iter_mut().zip(CBOX_TBL[i].words.iter()) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+        let mut rec = words_to_rec(raw);
+        rec.stamp = CBOX_TBL[i].stamp.load(Ordering::Relaxed);
+        saved[i] = rec;
     }
     (CBOX_NEXT.load(Ordering::Acquire), saved)
 }
 
-/// 快存恢复（[`ktest_save`] 的逆）。SAFETY 契约同其——ktest 单线程窗口。
+/// 快存恢复（[`ktest_save`] 的逆）。
 pub(crate) fn ktest_restore(next: u32, saved: [CboxRec; SLOTS]) {
-    let tbl: &mut [CboxRec; SLOTS] = unsafe { &mut *addr_of_mut!(CBOX_TBL) };
     for i in 0..SLOTS {
-        // SAFETY: 写侧 ktest 单线程（无读者——排液只在 syscall/ktest 上下文）。
-        unsafe { core::ptr::write_volatile(&mut tbl[i], saved[i]) };
+        let words = rec_to_words(saved[i]);
+        for (dst, val) in CBOX_TBL[i].words.iter().zip(words.iter()) {
+            dst.store(*val, Ordering::Relaxed);
+        }
+        CBOX_TBL[i].stamp.store(saved[i].stamp, Ordering::Release);
     }
     CBOX_NEXT.store(next, Ordering::Release);
 }

@@ -1,0 +1,20 @@
+[package]
+name = "berry-cas"
+version.workspace = true
+edition = "2021"
+# pkgmgr §一（.agents/plans/pkgmgr/design.md 契约一条款 1「零双倍空间流式安装」与条款 2「跨应用与
+# 跨用户只读块去重」）：内容寻址块池的纯核——merkle 是流式 Merkle 验签核：按块号序喂入，每块当场判
+# 已接受、坏块、重复、越界或跳号；只留 O(log n) 个节点哈希，不留块体；坏块重拉后可续喂；块齐后折叠
+# 出根，与调用方给的已签名 Merkle 根比对。registry 是引用登记簿：以块哈希为键，一个键一个物理条目，
+# 安装卸载整笔生效，归零列可回收，负计数拒；多用户安装位另记；块池、版本视图与安装位三条路径单源
+# 拼装。叶哈希取 berry-crypto 的 sha512::digest256（仓内 path 依赖，非外部件）；`.sig` 信封与树头表
+# 验签仍走 berry-crypto::admit::verify_signed 单源，本 crate 只收已经验过的根。树形与登记簿的口径 v1
+# 钉在 crate 头注。cfg_attr(not(test), no_std)：库本体 no_std（workspace none-target 全量构建可编），
+# 零 unsafe、零 IO、零堆分配；test 构建放开 std 仅为测试挂具。host 测试经 justfile test-host 显式行跑。
+# 消费 = pkgmgr 流式安装与块池回收（后续刀；本刀纯新增不动消费面）。
+description = "BerryOS streaming Merkle verification core for content-addressed package blocks (pkgmgr contract 1)"
+license = "Apache-2.0"
+
+[dependencies]
+# 叶哈希与节点哈希：仓内 path 依赖，不是外部件
+berry-crypto = { path = "../berry-crypto" }

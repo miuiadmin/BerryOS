@@ -13,7 +13,7 @@
 
 use berry_gfx::cmd::{Cmd, Color, CommandEncoder, DisplayList, GlyphPos};
 use berry_guiproto::{PHASE_DOWN, PHASE_MOVE};
-use berry_ui::desc::{DragReorderProps, GaugeProps, GaugeStyle, Props, QrProps};
+use berry_ui::desc::{DragReorderProps, GaugeProps, GaugeStyle, Props, QrProps, RectProps};
 use berry_ui::hit::PtrEvent;
 use berry_ui::theme::{ACCENT, ON_SURFACE, TRACK_OFF};
 use berry_ui::{Ui, UiError, ViewKind, ViewSpec};
@@ -276,4 +276,41 @@ fn batch_f_set_props_reflects_paint() {
     let st = ui.layout();
     assert_eq!(st.measured, 0, "纯绘值变零重测（Measure 保留）");
     assert_eq!(ui.bounds(qr).unwrap().w, 100, "几何不变");
+    assert!(!ui.damage().is_empty(), "纯换色须标脏重绘");
+}
+
+/// 纯换圆角的 `set_props` 必须标脏重绘、且不重排。两面同律：A 面 `props_geom_equal` 对 Rect 只比
+/// w/h；B 面（s7）的 `props_diff` 得把 `radius` 映进纯绘位——漏了就是空掩码零操作直返，
+/// 旧的一副直角一直留在屏上，直到别的东西碰巧重画这一块。
+#[test]
+fn batch_f_set_props_rect_radius_marks_repaint_without_relayout() {
+    let mut ui = Ui::<64>::new(200, 200);
+    let root = ui.root();
+    let red = Color { r: 0xFF, g: 0, b: 0 };
+    let square = Props::Rect(RectProps { bg: red, w: Some(100), h: Some(50), radius: 0 });
+    let r = ui.add(root, ViewSpec { kind: ViewKind::Rect, key: 0, props: square }).unwrap();
+    ui.layout();
+    assert_eq!((ui.bounds(r).unwrap().x, ui.bounds(r).unwrap().w), (0, 100));
+    assert!(ui.drain_damage().count > 0, "首排有脏");
+
+    ui.set_props(r, Props::Rect(RectProps { bg: red, w: Some(100), h: Some(50), radius: 20 }))
+        .unwrap();
+    let st = ui.layout();
+    assert_eq!(st.measured, 0, "圆角不改内在：零重测");
+    let b = ui.bounds(r).unwrap();
+    assert_eq!((b.x, b.y, b.w, b.h), (0, 0, 100, 50), "几何不变");
+    let d = ui.damage();
+    assert!(!d.is_empty(), "纯换圆角须标脏重绘");
+    let covered = |x: u32, y: u32| d.full || d.iter().any(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
+    assert!(covered(0, 0) && covered(99, 49), "脏区盖住这块的对角");
+
+    // B 面：同 props 再设一次是零操作（D2），不添新脏。A 面对同 props 照旧标脏
+    // （「现状浪费保留」，GUI-6 §10 诚实基线）——只在 s7 面上钉这一条。
+    #[cfg(feature = "s7")]
+    {
+        let _ = ui.drain_damage();
+        ui.set_props(r, Props::Rect(RectProps { bg: red, w: Some(100), h: Some(50), radius: 20 }))
+            .unwrap();
+        assert!(ui.damage().is_empty(), "同 props 零操作");
+    }
 }

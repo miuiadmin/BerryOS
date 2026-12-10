@@ -30,6 +30,8 @@ license = "Apache-2.0"
 [dependencies]
 # 协议纯函数 crate（零 syscall 面，host 测试同链）：ps 账本帧编解码。
 berry-psproto = { path = "../../berry-psproto" }
+# devmgr v2 DTB 枚举与设备树绑定底座（纯 no_std、零 unsafe）。
+berry-dtbface = { path = "../../../dtbface" }
 
 # 设备 ID 单源（`mmio::DEVICE_ID_*`——DRIVER_TABLE 引常量不复制；纯 no_std
 # 面零 syscall）：guifbd 同款跨工作区 path 依赖（user/bins → drivers/），

@@ -1,143 +1,64 @@
-//! BerryUI SDK 冻结面（F2 core + F4 组件 + F5 guest 供给槽）。
+//! BerryUI SDK 门面：现役编译面的公开名，应用开发者从这里引（2026-12-03 界面 SDK 阶段三）。
 //!
-//! F4 组件与 F5 uitest 只从本 facade 引用 core API；新增类型可以先留在
-//! 具体模块，但进入本 `sdk` re-export 前必须满足三件事：Plain Data 或
-//! `&mut self` 引擎门面、host 值级测试、no_std 零分配。要破坏这里的名字
-//! 或签名，先改 F2/F4 对应规格的接口表。
+//! 门面只做再导出：名字都来自编进 `berry-ui` 的模块，写错名字编译不过。公开项登记在
+//! `tools/sdk_api.toml`，由 `tools/sdk_ledger.py --sync` 对着本文件重算、`--check` 在 CI 里对账。
+//!
+//! 进门面前先满足三件事：参数或句柄是纯数据或 `&mut self` 门面、有宿主测试、`no_std`
+//! 零分配。要改这里的名字或签名，先改对应的规格（组件包见
+//! `docs/BerryUI-Shell组件包-v1.0.md`，核心面见 `docs/BerryUI-F2核心盘点-v1.0.md`）。
+//!
+//! 名字冲突的取舍：新旧同名时门面只出新件。`shell::chip`、`shell::list_item`、`shell::divider`
+//! 盖过旧配方里的同名函数；旧配方仍可经 `berry_ui::pattern::` 引到，留给没迁的调用面。
 
-pub use crate::damage::RectI;
+// —— 核心面：描述、布局、度量、主题、引擎门面 ——
+
+pub use crate::damage::DamageSet;
 pub use crate::desc::{
-    Axis, CircleProps, ClipProps, ColProps, FocusDir, GridProps, IconProps, ImageProps, Msg,
-    MsgBuf, NodeId, PadProps, PanelProps, Props, RectProps, RowProps, TextBuf, TextProps,
-    TextStyle, ViewKind, ViewSpec,
+    Axis, ButtonProps, ButtonStyle, CardProps, CheckProps, ChipProps, ColProps, DividerProps, GridProps,
+    IconProps, ImageProps, Insets, InputKind, InputProps, Msg, MsgBuf, NodeId, Orientation, PERMILLE_MAX,
+    PadProps, ProgressProps, ProgressStyle, Props, RectProps, RowProps, ScrollProps, StackAlign,
+    StackProps, TextBuf, TextProps, TextStyle, ToggleProps, ViewKind, ViewSpec,
 };
-pub use crate::diagnostic::{HitDumpEntry, LayoutDumpEntry};
-pub use crate::layout::{BoxConstraints, Constraints, CrossAlign, LayoutStat};
-pub use crate::metrics::{
-    EmptyIconSource, FontSource, IconSource, MonospaceTextMetrics, TextMetrics,
+pub use crate::flow::Pager;
+pub use crate::frame::{VoteBallot, SOFT_RENDER_HEAVY_PX};
+pub use crate::hit::PtrEvent;
+pub use crate::layout::CrossAlign;
+pub use crate::metrics::TextEm;
+pub use crate::step::FixedStep;
+pub use crate::swipe::{SwipePager, SNAP_PAINT_MIN_NS};
+pub use crate::text_edit::KeyAct;
+pub use crate::theme::{Theme, Tokens};
+pub use crate::tokens::{
+    DesignScale, FontFamily, TypeRole, TypeToken, FONT_SCALE_DEFAULT, FONT_SCALE_MAX, FONT_SCALE_MIN,
+    RADIUS_SCALE_DEFAULT, RADIUS_SCALE_MAX, RADIUS_SCALE_MIN,
 };
-pub use crate::navigation::{
-    NavigationIconSource, NAV_ICON_BACK, NAV_ICON_BACK_ACTIVE, NAV_ICON_HOME,
-    NAV_ICON_HOME_ACTIVE, NAV_ICON_TASK, NAV_ICON_TASK_ACTIVE,
-};
-pub use crate::theme::{
-    contrast_meets, contrast_ratio_centi, resolve_color_scheme, ColorPair, ColorPairToken,
-    ColorScheme, ColorSchemePreference, ContrastLevel, Density, InteractionState, RadiusToken,
-    SpacingToken, StateColors, StrokeToken, TextScale, Theme, ThemeColors, ThemeMetrics,
-    TypographyToken,
-};
-pub use crate::text_input::{
-    ime_overlap_px, text_key_intent, TextInputEdit, TextInputKeyOp, TextInputKind,
-    TextInputOutcome, TextInputState, TextSelection, TEXT_INPUT_MAX,
-};
-pub use crate::widgets::{
-    AlertDialog, AppBar, Badge, Button, ButtonEmphasis, Card, Checkbox, Chip, ChipKind,
-    ContextMenu, ContextMenuOutcome, DatePicker, DatePickerValue, DialogAction, EmptyState,
-    FieldMessage, FieldMessageKind, Grid, IconButton, ListDetail,
-    ListDetailSpec, ListTile, ListTileSpec, ListItem, LoadingIndicator, Menu, MenuItemSpec,
-    OverlaySurface, ProgressIndicator, Radio, SafeInsets, Scaffold, ScrollView, ScrollViewAxis,
-    SearchField, Section, SegmentedControl, SegmentedItemSpec, Sheet, Slider, Stepper, Switch,
-    TabBarStyle, TabItemSpec, Tabs, TextPicker, TextVariant, TextField, TextFieldSlots,
-    TextFieldSlotsSpec, TextFieldSpec,
-    TimePicker, TimePickerValue, Toast, WidgetContext, column, days_in_month, divider, icon,
-    image, row, text, DATE_PICKER_YEAR_MAX, DATE_PICKER_YEAR_MIN, SEGMENTED_MAX, TABS_MAX,
-    TEXT_PICKER_MAX,
-};
-pub use crate::swipe::{
-    SwipePager, DOT_OFF, DOT_ON, FLIP_VEL_PX_S, SNAP_DUR_NS, SWIPE_PAGES_MAX,
-};
-pub use crate::text_area::{TextArea, TextAreaSpec, TEXT_AREA_LINES_MAX};
-pub use crate::pull_refresh::{
-    PullRefresh, PullRefreshEvent, PullRefreshPhase, PullRefreshSpec, PULL_REFRESH_DRAG_DIV,
-    PULL_REFRESH_PHASE_NS, PULL_REFRESH_SETTLE_NS,
-};
-pub use crate::nav_stack::{NavEvent, NavStack, NAV_STACK_MAX};
-pub use crate::gesture::{LongPressGesture, LongPressOutcome, LONG_PRESS_NS};
+#[cfg(feature = "vector")]
+pub use crate::vector::{install, records, scratch};
 pub use crate::{
-    a11y_region_roundtrip, FlexBasis, FlexEntry, FlexSpec, FocusEntry, ReapplyStat, SemEntry,
-    SETTLE_DERIVE_MAX,
-    TextWrapEntry, TEXT_WRAP_MAX, Ui, KEYED_DEPTH_MAX, UiError, UiMain, SEM_ACTION_ACTIVATE,
-    SEM_ACTION_ADJUST, SEM_ACTION_FOCUS, SEM_ACTION_TEXT_EDIT, SEM_LABEL_MAX, SEM_MAX,
-    SEM_STATE_CHECKED, SEM_STATE_DISABLED, SEM_STATE_SELECTED,
+    Coverage, Density, IconSource, ProportionalTextMetrics, ROLE_BUTTON, ROLE_IMAGE, ROLE_LIST_ITEM,
+    ROLE_TEXT, ROLE_TOGGLE, TextMetrics, TextProbe, TextScratch, Ui, UiError, UiMain, density_for,
+    drag_slop_px_for, vp, MSG_MAX, PRESS_MAP_MAX, HIT_TRANSPARENT_MAX, FLEX_MAP_MAX, BLEED_MAX,
+    MAX_NODES, TEXT_INLINE,
 };
-pub use berry_guiproto::surface::A11yRegion;
 
-/// L1 自适应槽位判定结果（显式本地基准宽，不读全局屏幕/设备档）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SlotVariant {
-    Compact,
-    Expanded,
-}
+// —— 旧配方里没有后继者的件：结构小工具、页栈、手势件、分段与步进 ——
 
-/// L1 自适应槽位判定：`basis_w >= threshold` → Expanded（半开区间同
-/// RectI 纪律）。basis 由调用方明示（raw 或 usable 均可，口径归调用
-/// 方）；签名无 Ui/Room 参数，编译期不可能隐式读全局屏幕。
-pub fn slot_variant(basis_w: u32, threshold: u32) -> SlotVariant {
-    if basis_w >= threshold {
-        SlotVariant::Expanded
-    } else {
-        SlotVariant::Compact
-    }
-}
+pub use crate::pattern::{
+    flex, spacer, stack, ItemState, NavHost, NavPage, NavStack, Refresh, Seg, Sheet, SwipeItem,
+    DragReorder, Drawer, TabBar, TabSlot, APP_BAR_BACK, ICON_SZ, LISTITEM_H, LISTITEM_PAD_X,
+    LISTITEM_RADIUS, TOPBAR_H,
+};
 
-/// component focus 键意图（纯函数；引擎 FocusDir 与 keycode 分域）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FocusOp {
-    Next,
-    Prev,
-    Activate,
-}
+// —— 组件包：页面骨架、两条栏、列表与表单小件、浮层 ——
 
-/// Linux keymap 最小面：Tab/Shift+Tab 一维导航，Enter/Space 激活。
-/// UP 恒 None；Tab 只认 DOWN（防 REPEAT 连发），Activate 允许 REPEAT。
-pub fn focus_key_intent(code: u8, action: u8, modifiers: u8) -> Option<FocusOp> {
-    use berry_guiproto::{KEY_ACTION_DOWN, KEY_ACTION_REPEAT, KEY_ACTION_UP, KEY_MOD_SHIFT};
-    if action == KEY_ACTION_UP {
-        return None;
-    }
-    match code {
-        15 if action == KEY_ACTION_DOWN => Some(if modifiers & KEY_MOD_SHIFT != 0 {
-            FocusOp::Prev
-        } else {
-            FocusOp::Next
-        }),
-        28 | 57 if action == KEY_ACTION_DOWN || action == KEY_ACTION_REPEAT => {
-            Some(FocusOp::Activate)
-        }
-        _ => None,
-    }
-}
-
-/// C1 + GUI-T1 的总键路由。`text_focused` 由调用方以 C1 component focus
-/// 是否落在 TextField 语义锚判定；窗口焦点仍在 wmd。
-///
-/// 裁决：焦点在 TextField 时，Enter/Space 先进入文本状态机（Submit /
-/// 字面空格），不再合成组件 Activate；Tab/Shift+Tab 永远交还 C1 导航。
-/// 非文本焦点保持既有 C1 keymap 零漂移。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyRoute {
-    Text(TextInputKeyOp),
-    Focus(FocusOp),
-    None,
-}
-
-pub fn key_route(
-    code: u8,
-    action: u8,
-    modifiers: u8,
-    kind: TextInputKind,
-    text_focused: bool,
-) -> KeyRoute {
-    if !text_focused {
-        return match focus_key_intent(code, action, modifiers) {
-            Some(op) => KeyRoute::Focus(op),
-            None => KeyRoute::None,
-        };
-    }
-    match text_key_intent(code, action, modifiers, kind) {
-        Some(TextInputKeyOp::FocusNext) => KeyRoute::Focus(FocusOp::Next),
-        Some(TextInputKeyOp::FocusPrev) => KeyRoute::Focus(FocusOp::Prev),
-        Some(op) => KeyRoute::Text(op),
-        None => KeyRoute::None,
-    }
-}
+pub use crate::shell::{
+    badge, bottom_app_bar, bottom_sheet, dialog, divider, floating_tab_bar, list_item, navigation_bar,
+    progress, scaffold, search_bar, snackbar, snackbar_expired, switch, tabs, tint, title_font, body_font, Type,
+    scrim, top_app_bar, Action, BottomAppBar, BottomBar, BottomBarSpec, Dialog, DialogSpec, FabSpec,
+    FloatingTabBar, ListItem, ListItemSpec, NavButton, NavigationBar, Scaffold, ScaffoldSpec, SearchBar,
+    SearchBarSpec, Snackbar, TabItem, Tabs, TitleAlign, TopAppBar, TopAppBarSpec, Trailing, ACTIONS_MAX,
+    BAR_GAP_VP, BAR_ICON_VP, BAR_PAD_VP, BOTTOM_BAR_VP, DIALOG_PAD_VP, DIALOG_VP, FAB_MARGIN_VP,
+    FLOATING_BAR_MARGIN_BOT_VP, FLOATING_BAR_MARGIN_X_VP, LIST_ITEM_VP, PANEL_RADIUS_VP, SNACKBAR_BG,
+    SNACKBAR_FG, SNACKBAR_MARGIN_VP, SNACKBAR_TTL_NS, SUBTITLE_EXTRA_VP, SUBTITLE_GAP_VP, TAB_GAP_VP,
+    TABS_MAX, TOP_APP_BAR_VP,
+};

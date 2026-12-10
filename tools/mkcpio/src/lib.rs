@@ -63,17 +63,27 @@ fn hex8(v: usize) -> [u8; 8] {
     out
 }
 
-/// 单条 newc 条目（Python `entry()` 逐字节对齐）：magic + 13 × hex8 字段
-/// （ino mode uid gid nlink mtime filesize devmaj devmin rdevmaj rdevmin
-/// namesize check）+ name + NUL，头+名垫到页；data 后垫到页。
-/// 字段全定值（mtime=0/uid=gid=0/mode 0755/nlink 1）——归档字节只随内容变。
-pub fn entry(name: &[u8], data: &[u8], ino: usize) -> Vec<u8> {
+/// 普通可执行文件 POSIX mode（`S_IFREG | 0o755`）。
+pub const MODE_REG: usize = 0o100755;
+/// 符号链接 POSIX mode（`S_IFLNK | 0o777`）。
+pub const MODE_SYMLINK: usize = 0o120777;
+/// 符号链接目标路径字节上限（与 `berry-loader::CPIO_SYMLINK_MAX` 同值）。
+pub const SYMLINK_MAX: usize = 256;
+/// 符号链接最大跟随跳数（与 `berry-loader::SYMLINK_HOP_MAX` 同值）。
+pub const SYMLINK_HOP_MAX: usize = 8;
+/// 位置参数形符号链接前缀：`name=->target`（供 CLI 位置参数直传符号链接）。
+pub const LINK_PREFIX: &str = "->";
+
+/// 单条 newc 条目（可指定 POSIX mode——普通文件 `MODE_REG` 或符号链接 `MODE_SYMLINK`）：
+/// magic + 13 × hex8 字段 + name + NUL，头+名垫到页；data 后垫到页。
+/// 字段全定值（mtime=0/uid=gid=0/nlink 1）——归档字节只随内容与 mode 变。
+pub fn entry_with_mode(name: &[u8], data: &[u8], ino: usize, mode: usize) -> Vec<u8> {
     let namesize = name.len() + 1; // 含 NUL
     let mut out = Vec::with_capacity(CPIO_PAD.max(110 + namesize + data.len()));
     out.extend_from_slice(b"070701");
     for v in [
         ino,        // ino
-        0o100755,   // mode
+        mode,       // mode
         0,          // uid
         0,          // gid
         1,          // nlink
@@ -100,12 +110,16 @@ pub fn entry(name: &[u8], data: &[u8], ino: usize) -> Vec<u8> {
     out
 }
 
-/// 纯编码器（app-0 §4 单编码器纪律）：不排序、按传入序编码、ino = 传入
-/// 序号 + 1——排序归调用方。TRAILER!!! + 尾垫页在内。
-pub fn build_archive(items: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+/// 单条普通文件 newc 条目（Python `entry()` 逐字节对齐；mode 固定 `MODE_REG`）。
+pub fn entry(name: &[u8], data: &[u8], ino: usize) -> Vec<u8> {
+    entry_with_mode(name, data, ino, MODE_REG)
+}
+
+/// 带 mode 的纯编码器：不排序、按传入序编码、ino = 传入序号 + 1；TRAILER!!! + 尾垫页在内。
+pub fn build_archive_with_modes(items: &[(Vec<u8>, Vec<u8>, usize)]) -> Vec<u8> {
     let mut blob = Vec::new();
-    for (i, (name, data)) in items.iter().enumerate() {
-        let e = entry(name, data, i + 1);
+    for (i, (name, data, mode)) in items.iter().enumerate() {
+        let e = entry_with_mode(name, data, i + 1, *mode);
         blob.extend_from_slice(&e);
     }
     blob.extend_from_slice(&entry(b"TRAILER!!!", b"", 0));
@@ -113,6 +127,14 @@ pub fn build_archive(items: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
         blob.push(0);
     }
     blob
+}
+
+/// 纯编码器（app-0 §4 单编码器纪律）：不排序、按传入序编码、ino = 传入
+/// 序号 + 1——排序归调用方。TRAILER!!! + 尾垫页在内。
+pub fn build_archive(items: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let typed: Vec<(Vec<u8>, Vec<u8>, usize)> =
+        items.iter().map(|(n, d)| (n.clone(), d.clone(), MODE_REG)).collect();
+    build_archive_with_modes(&typed)
 }
 
 /// 纯切分器（容量工程前置-A1 §3.3）：只切字节流、不做条目对齐——TRAILER!!!
@@ -146,16 +168,123 @@ pub fn clean_stale_volumes(out_path: &str, keep: usize) -> usize {
 
 // ─── V13（ADR #82 预埋刀）：条目映射数据文件加载面 ─────────────────────
 
-/// rootfs-manifest.toml → {name: path} 条目表（V13）。schema 与拒面同
-/// Python load_manifest：version=1 / 必有非空 [entries] / 坏条目名（空、
-/// 绝对路径、含 `=`）/ 坏路径（非字符串、空）/ 坏 TOML / 读失败，一律
-/// `MkcpioError::Manifest` loud。TOML 解析 = 零依赖子集（本表语法域：
-/// 顶层 `version = 1` + `[entries]` 节内 `"name" = "path"` 行——现役
-/// tools/rootfs-manifest.toml 全量实测过）。
-pub fn load_manifest(text: &str) -> Result<Vec<(String, String)>, MkcpioError> {
+/// `rootfs-manifest.toml` 解析产物：常规文件条目 + 可选符号链接条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestData {
+    pub entries: Vec<(String, String)>,
+    pub symlinks: Vec<(String, String)>,
+}
+
+/// POSIX 词法解析符号链接一跳（与 `berry-loader::symlink_resolve` 同律）：
+/// 相对目标相对 `link` 所在目录、绝对目标相对归档根；`.` 跳过、`..` 退一级；
+/// 越根 / 空 / 含 NUL / 超 [`SYMLINK_MAX`] 均返 `None`。
+pub fn symlink_resolve(link: &str, target: &str) -> Option<String> {
+    if target.is_empty() || target.len() > SYMLINK_MAX || target.as_bytes().contains(&0) {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if !target.starts_with('/') {
+        if let Some(slash) = link.rfind('/') {
+            for seg in link[..slash].split('/') {
+                if !seg.is_empty() {
+                    parts.push(seg);
+                }
+            }
+        }
+    }
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join("/");
+    if joined.len() > SYMLINK_MAX {
+        return None;
+    }
+    Some(joined)
+}
+
+/// 构建期校验符号链接表：不与常规条目/保留名撞名、每条目标词法合法、追随 ≤
+/// [`SYMLINK_HOP_MAX`] 跳必落到 `regular_names` 中的常规条目（悬空/成环一律拒）。
+pub fn validate_symlinks(
+    regular_names: &[String],
+    symlinks: &[(String, String)],
+) -> Result<(), MkcpioError> {
+    let reg: std::collections::BTreeSet<&str> = regular_names.iter().map(String::as_str).collect();
+    let mut sym: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for (name, target) in symlinks {
+        if sym.insert(name.as_str(), target.as_str()).is_some() {
+            return Err(MkcpioError::Manifest(format!(
+                "符号链接重复名 '{name}'"
+            )));
+        }
+    }
+    for (name, _) in symlinks {
+        if name == ".berryver" {
+            return Err(MkcpioError::Manifest(
+                "符号链接撞名 '.berryver'（生成式烙印名保留）".into(),
+            ));
+        }
+        if reg.contains(name.as_str()) {
+            return Err(MkcpioError::Manifest(format!(
+                "条目撞名 ['{name}']（--manifest 与 CLI 双源同名——归档内名须唯一）"
+            )));
+        }
+    }
+    for (name, target) in symlinks {
+        let mut cur = name.clone();
+        let mut cur_target = target.as_str();
+        let mut landed = false;
+        for _ in 0..SYMLINK_HOP_MAX {
+            let Some(next) = symlink_resolve(&cur, cur_target) else {
+                return Err(MkcpioError::Manifest(format!(
+                    "符号链接 '{name}' -> '{target}' 目标路径非法"
+                )));
+            };
+            if reg.contains(next.as_str()) {
+                landed = true;
+                break;
+            }
+            if let Some(&t2) = sym.get(next.as_str()) {
+                cur = next;
+                cur_target = t2;
+                continue;
+            }
+            return Err(MkcpioError::Manifest(format!(
+                "符号链接 '{name}' -> '{target}' 悬空（解析到 '{next}'，归档内无此条目）"
+            )));
+        }
+        if !landed {
+            return Err(MkcpioError::Manifest(format!(
+                "符号链接 '{name}' -> '{target}' 成环或超过 {SYMLINK_HOP_MAX} 跳上限"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// rootfs-manifest.toml → `(entries, symlinks)`（V13 扩展：可选 `[symlinks]` 节）。
+/// schema 与拒面同 Python `load_manifest_full`：version=1 / 必有非空 `[entries]` /
+/// 可选 `[symlinks]` / 坏名（空、绝对路径、含 `=`）/ 坏路径或目标 / 重复键 /
+/// entries 与 symlinks 撞名，一律 `MkcpioError::Manifest` loud。
+pub fn load_manifest_full(text: &str) -> Result<ManifestData, MkcpioError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Top,
+        Entries,
+        Symlinks,
+    }
     let mut version: Option<i64> = None;
     let mut entries: Vec<(String, String)> = Vec::new();
-    let mut in_entries = false;
+    let mut symlinks: Vec<(String, String)> = Vec::new();
+    let mut sec = Section::Top;
     for (lineno, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -163,10 +292,12 @@ pub fn load_manifest(text: &str) -> Result<Vec<(String, String)>, MkcpioError> {
         }
         if line.starts_with('[') {
             if line == "[entries]" {
-                in_entries = true;
+                sec = Section::Entries;
+            } else if line == "[symlinks]" {
+                sec = Section::Symlinks;
             } else {
                 return Err(MkcpioError::Manifest(format!(
-                    "未知节 {line}（收 [entries]——berry-manifest 未知键硬拒同纪律）"
+                    "未知节 {line}（收 [entries]/[symlinks]——berry-manifest 未知键硬拒同纪律）"
                 )));
             }
             continue;
@@ -179,30 +310,50 @@ pub fn load_manifest(text: &str) -> Result<Vec<(String, String)>, MkcpioError> {
         };
         let key = line[..eq].trim();
         let val = line[eq + 1..].trim();
-        if in_entries {
-            let name = unquote(key)?;
-            let path = unquote(val)?;
-            if name.is_empty() || name.starts_with('/') || name.contains('=') {
-                return Err(MkcpioError::Manifest(format!(
-                    "坏条目名 {name:?}（空/绝对路径/含 = 拒——CLI name=path 同口径）"
-                )));
+        match sec {
+            Section::Entries => {
+                let name = unquote(key)?;
+                let path = unquote(val)?;
+                if name.is_empty() || name.starts_with('/') || name.contains('=') {
+                    return Err(MkcpioError::Manifest(format!(
+                        "坏条目名 {name:?}（空/绝对路径/含 = 拒——CLI name=path 同口径）"
+                    )));
+                }
+                if path.is_empty() {
+                    return Err(MkcpioError::Manifest(format!(
+                        "条目 {name:?} 坏路径 {path:?}（须非空字符串）"
+                    )));
+                }
+                entries.push((name, path));
             }
-            if path.is_empty() {
-                return Err(MkcpioError::Manifest(format!(
-                    "条目 {name:?} 坏路径 {path:?}（须非空字符串）"
-                )));
+            Section::Symlinks => {
+                let name = unquote(key)?;
+                let target = unquote(val)?;
+                if name.is_empty() || name.starts_with('/') || name.contains('=') {
+                    return Err(MkcpioError::Manifest(format!(
+                        "坏符号链接名 {name:?}（空/绝对路径/含 = 拒）"
+                    )));
+                }
+                if target.is_empty() || target.len() > SYMLINK_MAX || target.as_bytes().contains(&0) {
+                    return Err(MkcpioError::Manifest(format!(
+                        "符号链接 {name:?} 坏目标 {target:?}（须 1..={SYMLINK_MAX} 字节无 NUL 字符串）"
+                    )));
+                }
+                symlinks.push((name, target));
             }
-            entries.push((name, path));
-        } else if key == "version" {
-            version = Some(
-                val.parse::<i64>().map_err(|_| {
-                    MkcpioError::Manifest(format!("version 非整数：{val:?}"))
-                })?,
-            );
-        } else {
-            return Err(MkcpioError::Manifest(format!(
-                "未知顶层键 {key}（收 version/entries——berry-manifest 未知键硬拒同纪律）"
-            )));
+            Section::Top => {
+                if key == "version" {
+                    version = Some(
+                        val.parse::<i64>().map_err(|_| {
+                            MkcpioError::Manifest(format!("version 非整数：{val:?}"))
+                        })?,
+                    );
+                } else {
+                    return Err(MkcpioError::Manifest(format!(
+                        "未知顶层键 {key}（收 version/entries/symlinks——berry-manifest 未知键硬拒同纪律）"
+                    )));
+                }
+            }
         }
     }
     if version != Some(1) {
@@ -213,17 +364,34 @@ pub fn load_manifest(text: &str) -> Result<Vec<(String, String)>, MkcpioError> {
     if entries.is_empty() {
         return Err(MkcpioError::Manifest("缺非空 [entries] 条目表".into()));
     }
-    // 表键去重（TOML 表键天然去重——Python 侧由 tomllib 解析错兜底，Rust
-    // 子集解析面在此显式拒）。
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen_e = std::collections::BTreeSet::new();
     for (name, _) in &entries {
-        if !seen.insert(name.clone()) {
+        if !seen_e.insert(name.clone()) {
             return Err(MkcpioError::Manifest(format!(
                 "坏 TOML：[entries] 重复键 {name:?}"
             )));
         }
     }
-    Ok(entries)
+    let mut seen_s = std::collections::BTreeSet::new();
+    for (name, _) in &symlinks {
+        if !seen_s.insert(name.clone()) {
+            return Err(MkcpioError::Manifest(format!(
+                "坏 TOML：[symlinks] 重复键 {name:?}"
+            )));
+        }
+        if seen_e.contains(name) {
+            return Err(MkcpioError::Manifest(format!(
+                "符号链接与条目撞名 {name:?}（归档内名须唯一）"
+            )));
+        }
+    }
+    Ok(ManifestData { entries, symlinks })
+}
+
+/// rootfs-manifest.toml → {name: path} 常规条目表（保留旧签名供 berryassemble /
+/// gensourceindex 零改动消费；可选 `[symlinks]` 节同经校验但不混入常规路径表）。
+pub fn load_manifest(text: &str) -> Result<Vec<(String, String)>, MkcpioError> {
+    Ok(load_manifest_full(text)?.entries)
 }
 
 fn unquote(s: &str) -> Result<String, MkcpioError> {

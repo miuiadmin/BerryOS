@@ -71,6 +71,7 @@ version = "0.2.0"
 dependencies = [
  "berry-libc",
  "berry-pwproto",
+ "berry-sys",
 ]
 
 [[package]]

@@ -48,6 +48,21 @@ fn fills(dl: &DisplayList) -> Vec<(i32, i32, i32, i32, Color)> {
         .collect()
 }
 
+/// 解析抗锯齿圆角填充序列：(x, y, w, h, radius, color)——徽标圆点、悬浮按钮的圆底。
+fn roundeds(dl: &DisplayList) -> Vec<(i32, i32, i32, i32, u32, Color)> {
+    dl.iter()
+        .filter_map(|c| match c {
+            Cmd::FillRectRoundedA { rect, radius, color, .. } => {
+                Some((rect.x, rect.y, rect.w, rect.h, *radius, *color))
+            }
+            Cmd::FillRectRounded { rect, radius, paint } => {
+                Some((rect.x, rect.y, rect.w, rect.h, *radius, paint.color))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// GlyphRun 字形抽取。
 fn glyphs(dl: &DisplayList) -> Vec<(u8, i32, i32)> {
     let mut out = Vec::new();
@@ -245,8 +260,7 @@ fn badge_paint_dot_count_and_overflow() {
     let g: Vec<(u8, i32)> = glyphs(&dl).into_iter().map(|(c, x, _)| (c, x)).collect();
     assert!(g.contains(&(b'4', 4)) && g.contains(&(b'2', 12)), "42 双字形（居中偏移 4）：{g:?}");
     assert!(g.contains(&(b'9', 4)) && g.contains(&(b'9', 12)) && g.contains(&(b'+', 20)), "99+ 三字形（居中偏移 4）：{g:?}");
-    let f = fills(&dl);
-    assert!(f.contains(&(0, 5, 16, 6, BADGE_BG)), "圆点八角中片红底（oct3）：{f:?}");
+    assert_eq!(roundeds(&dl), vec![(0, 0, 16, 16, 8, BADGE_BG)], "圆点是 16×16 的圆（r=8）红底");
 }
 
 // ---------- ⑤ Scroll/List 容器语义 ----------
@@ -334,14 +348,14 @@ fn button_press_darkens_and_restores() {
     let mut scr = [GlyphPos { ch: 0, x: 0, y: 0 }; 32];
     let mut enc = CommandEncoder::new();
     ui.paint(&mut scr, &mut enc);
-    assert!(fills(&enc.finish()).contains(&(0, 0, 64, 48, ACCENT)));
+    assert!(roundeds(&enc.finish()).contains(&(0, 0, 64, 48, 24, ACCENT)));
     // Press：暗化底。
     pump_one(&mut ui, PHASE_DOWN, 32, 24, 1_000_000);
     let mut scr = [GlyphPos { ch: 0, x: 0, y: 0 }; 32];
     let mut enc = CommandEncoder::new();
     ui.paint(&mut scr, &mut enc);
     assert!(
-        fills(&enc.finish()).contains(&(0, 0, 64, 48, ACCENT_PRESSED)),
+        roundeds(&enc.finish()).contains(&(0, 0, 64, 48, 24, ACCENT_PRESSED)),
         "Press 底暗化"
     );
     // Release：还原 ACCENT。
@@ -349,7 +363,7 @@ fn button_press_darkens_and_restores() {
     let mut scr = [GlyphPos { ch: 0, x: 0, y: 0 }; 32];
     let mut enc = CommandEncoder::new();
     ui.paint(&mut scr, &mut enc);
-    assert!(fills(&enc.finish()).contains(&(0, 0, 64, 48, ACCENT)), "Release 还原");
+    assert!(roundeds(&enc.finish()).contains(&(0, 0, 64, 48, 24, ACCENT)), "Release 还原");
 }
 
 // ---------- ⑦ 命令面拒面 ----------
@@ -546,14 +560,12 @@ fn display_three_layout_and_paint_golden() {
     assert_eq!(ui.bounds(tip).unwrap(), berry_ui::damage::RectI::new(0, 252, 16, 16));
 
     let dl = paint_full(&mut ui);
-    // 填充序列逐值对拍（画家序 = 文档序）：圆点八角三片、两档红底、
-    // 竖/横轨 + thumb permille 像素映射、Tip 实色衬底。
+    // 填充序列逐值对拍（画家序 = 文档序）：两档红底、竖/横轨 + thumb
+    // permille 像素映射、Tip 实色衬底；圆点是单独一条圆角填充（在它们之前）。
+    assert_eq!(roundeds(&dl), vec![(0, 0, 16, 16, 8, BADGE_BG)], "圆点");
     assert_eq!(
         fills(&dl),
         vec![
-            (4, 0, 8, 5, BADGE_BG),
-            (0, 5, 16, 6, BADGE_BG),
-            (4, 11, 8, 5, BADGE_BG),
             (0, 16, 16, 16, BADGE_BG),
             (0, 32, 32, 16, BADGE_BG),
             (0, 48, 4, 200, SBAR_TRACK),
@@ -586,8 +598,8 @@ fn display_three_layout_and_paint_golden() {
             }
         }
     }
-    // 命令数 = 10 fill + 3 run + Present。
-    assert_eq!(dl.iter().count(), 14);
+    // 命令数 = 1 圆角填充（圆点）+ 7 fill + 3 run + Present。
+    assert_eq!(dl.iter().count(), 12);
 }
 
 // ---------- ⑨ Collapse：Click 翻转 + 子三面守卫（摆位/渲染/命中） ----------
@@ -725,8 +737,9 @@ fn chip_and_fab_click_events_and_visuals() {
     ui.layout();
     // 内在 = 标签 3×8 + 16 留白 ×32 高。
     assert_eq!(ui.bounds(chip).unwrap(), berry_ui::damage::RectI::new(0, 0, 40, 32));
+    // 命令里的半径就是短边的一半（16）：标签片的设计圆角由形状令牌 CHIP（full 即胶囊）定。
     let dl = paint_full(&mut ui);
-    assert_eq!(fills(&dl), vec![(0, 0, 40, 32, TRACK_DIM)], "未选浅底（v1 直角胶囊）");
+    assert_eq!(roundeds(&dl), vec![(0, 0, 40, 32, 16, TRACK_DIM)], "未选浅底（圆角填充，raster 侧钳到 16 = 胶囊）");
     assert_eq!(glyphs(&dl), vec![(b'T', 8, 8), (b'a', 16, 8), (b'g', 24, 8)]);
 
     pump_one(&mut ui, PHASE_DOWN, 20, 16, 1_000_000);
@@ -738,7 +751,7 @@ fn chip_and_fab_click_events_and_visuals() {
         "Click → selected=1 + on_tap"
     );
     let dl = paint_full(&mut ui);
-    assert_eq!(fills(&dl), vec![(0, 0, 40, 32, ACCENT)], "选中 ACCENT 底");
+    assert_eq!(roundeds(&dl), vec![(0, 0, 40, 32, 16, ACCENT)], "选中 ACCENT 底");
 
     pump_one(&mut ui, PHASE_DOWN, 20, 16, 3_000_000);
     pump_one(&mut ui, PHASE_UP, 20, 16, 4_000_000);
@@ -752,7 +765,7 @@ fn chip_and_fab_click_events_and_visuals() {
     pump_one(&mut ui, PHASE_UP, 100, 16, 6_000_000);
     assert!(ui.take_events().is_empty(), "界外击不派发");
 
-    // —— Fab 纯圆形：八角 ACCENT 圆 + '+' 占位图标；Click 恒派发 ——
+    // —— Fab 纯圆形：ACCENT 圆底（解析抗锯齿）+ '+' 占位图标；Click 恒派发 ——
     let mut ui = Ui::<64>::new(120, 120);
     let root = ui.root();
     let fab = ui
@@ -772,11 +785,8 @@ fn chip_and_fab_click_events_and_visuals() {
     ui.layout();
     assert_eq!(ui.bounds(fab).unwrap(), berry_ui::damage::RectI::new(0, 0, 56, 56));
     let dl = paint_full(&mut ui);
-    assert_eq!(
-        fills(&dl),
-        vec![(14, 0, 28, 18, ACCENT), (0, 18, 56, 20, ACCENT), (14, 38, 28, 18, ACCENT)],
-        "八角圆底"
-    );
+    assert!(fills(&dl).is_empty(), "圆底不再用矩形拼片");
+    assert_eq!(roundeds(&dl), vec![(0, 0, 56, 56, 28, ACCENT)], "圆底是 56×56 的圆（r=28）");
     assert_eq!(glyphs(&dl), vec![(b'+', 24, 20)], "图标位文本占位居中");
 
     pump_one(&mut ui, PHASE_DOWN, 28, 28, 7_000_000);
@@ -848,7 +858,7 @@ fn card_shadow_double_fill_and_child_intrinsic() {
                 kind: ViewKind::Text,
                 key: 0,
                 props: Props::Text(TextProps {
-                    style: TextStyle { fg: ON_SURFACE, bg: None, scale: FontSize::S8x16 },
+                    style: TextStyle { fg: ON_SURFACE, bg: None, scale: FontSize::S8x16, px_size: 0 },
                     text: TextBuf::new(b"A").unwrap(),
                 }),
             },
@@ -874,27 +884,25 @@ fn card_shadow_double_fill_and_child_intrinsic() {
         "无子 Card 0×0"
     );
 
-    // 双 fill 阴影：整界阴影色 + 面底右下内缩 4（elevation 2 × 2px）；
+    // 双圆角 fill 阴影：整界阴影色 + 面底右下内缩 4（elevation 2 × 2px）；
     // 子先画盖上（Text 蜂格不计遮挡）。
     let dl = paint_full(&mut ui);
     assert_eq!(
-        fills(&dl),
-        vec![(0, 0, 8, 16, CARD_SHADOW), (0, 0, 4, 12, CARD_BG)],
-        "elevation 2 → off 4 双 fill"
+        roundeds(&dl),
+        vec![(0, 0, 8, 16, 8, CARD_SHADOW), (0, 0, 4, 12, 8, CARD_BG)],
+        "elevation 2 → off 4 双圆角填充（corner_radius 8 入命令，raster 侧钳到短边一半）"
     );
     assert_eq!(glyphs(&dl), vec![(b'A', 0, 0)]);
 
-    // elevation 2→0：纯绘面（A 零重测；s7 保守臂）+ 单 fill。
+    // elevation 2→0：纯绘面——两面零重测（s7 面 props_diff 补了 Card 行：elevation 与
+    // corner_radius 都画在自己的界内）+ 单 fill。
     ui.layout(); // 结账
     ui.set_props(card, Props::Card(CardProps { elevation: 0, corner_radius: 8 }))
         .unwrap();
     let st = ui.layout();
-    #[cfg(not(feature = "s7"))]
     assert_eq!(st.measured, 0, "elevation 纯绘零重测（阴影条在界内）");
-    #[cfg(feature = "s7")]
-    assert!(st.measured >= 1, "s7 面保守臂重排（props_diff 未扩表——文档化）");
     let dl = paint_full(&mut ui);
-    assert_eq!(fills(&dl), vec![(0, 0, 8, 16, CARD_BG)], "零阴影单 fill");
+    assert_eq!(roundeds(&dl), vec![(0, 0, 8, 16, 8, CARD_BG)], "零阴影单圆角填充");
 }
 
 // ---------- ⑫ 第三批命令面：set_props 七 kind 开口 + 拒面 ----------
@@ -929,7 +937,8 @@ fn third_batch_set_props_and_reject_faces() {
     let dl = paint_full(&mut ui);
     assert_eq!(glyphs(&dl), vec![(b'Y', 0, 0), (b'o', 8, 0)], "换文字形");
 
-    // Badge 宽档：5→9 同档纯绘（A 零重测）；9→10 跨档重排。
+    // Badge 宽档：5→9 同档纯绘——两面零重测（s7 面 props_diff 补了 Badge 行：位档
+    // 变才是几何，同档变值只换字形）；9→10 跨档重排。
     let mut ui = Ui::<64>::new(120, 80);
     let root = ui.root();
     let badge = ui
@@ -946,10 +955,7 @@ fn third_batch_set_props_and_reject_faces() {
     ui.layout(); // 结账
     ui.set_props(badge, Props::Badge(BadgeProps { count: 9, show_dot: false })).unwrap();
     let st = ui.layout();
-    #[cfg(not(feature = "s7"))]
     assert_eq!(st.measured, 0, "同宽档纯绘零重测");
-    #[cfg(feature = "s7")]
-    assert!(st.measured >= 1, "s7 面保守臂（文档化）");
     assert_eq!(ui.bounds(badge).unwrap().w, 16);
     ui.set_props(badge, Props::Badge(BadgeProps { count: 10, show_dot: false })).unwrap();
     ui.layout();
@@ -1067,10 +1073,9 @@ fn third_batch_set_props_and_reject_faces() {
     )
     .unwrap();
     let st = ui.layout();
-    #[cfg(not(feature = "s7"))]
+    // 两面同律：s7 面 props_diff 补了 Chip 行（selected → BG|FG，纯绘），此前的
+    // 「保守臂重排（文档化）」随之收掉——A 面一直是这样。
     assert_eq!(st.measured, 0, "selected 纯绘零重测");
-    #[cfg(feature = "s7")]
-    assert!(st.measured >= 1, "s7 面保守臂（文档化）");
 
     // —— 拒面：Sbar thumb 域（set_props + add）/ Card elevation（两口）/
     // kind 失配 / 叶父位 ——

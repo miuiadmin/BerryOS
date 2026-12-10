@@ -1,0 +1,948 @@
+#!/usr/bin/env python3
+"""release_lock.py —— release.lock.toml（schema = 1）确定性生成器与校验器。
+
+契约来源：
+  - .agents/plans/bsp/design.md §3（schema = 1、未知键硬拒、零非确定性字段）
+  - docs/BSP与板级平台契约标准-v1.0.md §5.2（四元组锁定、固件与 [blob] SHA-256、SBOM 摘要）
+  - docs/多形态产品与板级组合规范-v1.0.md（L1_ASSEMBLABLE..L4_SUPPORTED 诚实分级门）
+
+用法：
+  python3 tools/release_lock.py --verify <release.lock.toml> [--root <dir>]
+  python3 tools/release_lock.py --emit <release.lock.toml> --spec <spec.json> [--root <dir>]
+  python3 tools/release_lock.py --selftest
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import re
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 1
+DEFAULT_GENERATOR = "release_lock 1.0.0"
+
+ALLOWED_TOP_KEYS: frozenset[str] = frozenset({
+    "schema",
+    "generated_by",
+    "target_arch",
+    "platform_level",
+    "build_type",
+    "inputs",
+    "firmware",
+    "blobs",
+    "supply_chain",
+    "artifacts",
+    "verification",
+})
+
+ARCH_VALUES: frozenset[str] = frozenset({"aarch64", "x86_64"})
+BUILD_TYPE_VALUES: frozenset[str] = frozenset({"eng", "userdebug", "user"})
+ENTRY_EL_VALUES: frozenset[str] = frozenset({"el1", "el2"})
+CLAIM_LEVELS: tuple[str, ...] = (
+    "L1_ASSEMBLABLE",
+    "L2_SIM_BOOTED",
+    "L3_HW_INSTALLED",
+    "L4_SUPPORTED",
+)
+CLAIM_LEVEL_SET: frozenset[str] = frozenset(CLAIM_LEVELS)
+BCTS_RESULT_VALUES: frozenset[str] = frozenset({"pass", "fail", "not-run"})
+
+INPUT_SECTIONS: tuple[str, ...] = ("core", "soc", "board", "product")
+CORE_KEYS: tuple[str, ...] = ("repo", "version", "git_commit", "artifact_sha256")
+SOC_KEYS: tuple[str, ...] = (
+    "id", "repo", "version", "platform_level_req", "git_commit", "artifact_sha256",
+)
+BOARD_KEYS: tuple[str, ...] = (
+    "id", "board_rev", "entry_el", "smmu_enforced", "smmu_disclosure",
+    "repo", "version", "platform_level_req", "git_commit", "artifact_sha256",
+)
+PRODUCT_KEYS: tuple[str, ...] = (
+    "id", "vendor", "repo", "version", "platform_level_req", "git_commit", "manifest_sha256",
+)
+FIRMWARE_KEYS: tuple[str, ...] = (
+    "subsystem", "path", "license", "origin", "sha256", "size", "usage",
+)
+BLOB_KEYS: tuple[str, ...] = (
+    "slot", "path", "license", "origin", "sha256", "size", "usage",
+)
+SUPPLY_CHAIN_REQUIRED: tuple[str, ...] = (
+    "sbom_format", "sbom_path", "sbom_sha256", "sbom_covers_non_cargo_blobs", "canonical_sha256",
+)
+SUPPLY_CHAIN_ALLOWED: frozenset[str] = frozenset(SUPPLY_CHAIN_REQUIRED) | frozenset({
+    "attestation_format", "attestation_path", "attestation_sha256",
+})
+PARTITION_REQUIRED: tuple[str, ...] = ("name", "format", "size_bytes", "sha256")
+PARTITION_ALLOWED: frozenset[str] = frozenset(PARTITION_REQUIRED) | frozenset({"path"})
+VERIFICATION_ALLOWED: frozenset[str] = frozenset({
+    "claim_level",
+    "bringup_stage",
+    "form_factor",
+    "sim_topology",
+    "sim_evidence_sha256",
+    "recovery_drill_verified",
+    "recovery_evidence_sha256",
+    "device_evidence_sha256",
+    "bcts_frozen_version",
+    "bcts_result",
+    "bcts_report_sha256",
+    "power_budget_report_sha256",
+})
+
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+ZERO_SHA256 = "0" * 64
+REQ_CLAUSE_RE = re.compile(r"^(>=|<=|==|>|<)\s*(\d+)$")
+
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_nonempty_str(v: Any) -> bool:
+    return isinstance(v, str) and len(v.strip()) > 0
+
+
+def _is_hex64(v: Any) -> bool:
+    return isinstance(v, str) and bool(HEX64_RE.match(v))
+
+
+def _is_nonzero_hex64(v: Any) -> bool:
+    return _is_hex64(v) and v != ZERO_SHA256
+
+
+def _is_hex40(v: Any) -> bool:
+    return isinstance(v, str) and bool(HEX40_RE.match(v))
+
+
+def sha256_file(path: Path) -> tuple[str, int]:
+    """计算单个文件的 SHA-256 与字节长度。"""
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
+def check_platform_level_req(level: int, req: str) -> bool:
+    """校验 platform_level 是否满足类似 '>=1, <2' 的兼容区间约束。"""
+    clauses = [c.strip() for c in req.split(",") if c.strip()]
+    if not clauses:
+        return False
+    for clause in clauses:
+        m = REQ_CLAUSE_RE.match(clause)
+        if not m:
+            return False
+        op, num_s = m.groups()
+        num = int(num_s)
+        if op == ">=" and not (level >= num):
+            return False
+        if op == "<=" and not (level <= num):
+            return False
+        if op == "==" and not (level == num):
+            return False
+        if op == ">" and not (level > num):
+            return False
+        if op == "<" and not (level < num):
+            return False
+    return True
+
+
+def _canonical_payload(doc: dict[str, Any]) -> dict[str, Any]:
+    """抽取规范化负载（剔除 supply_chain.canonical_sha256 自身，并固定数组排序）。"""
+    clean = copy.deepcopy(doc)
+    sc = clean.get("supply_chain")
+    if isinstance(sc, dict):
+        sc.pop("canonical_sha256", None)
+    if isinstance(clean.get("firmware"), list):
+        clean["firmware"] = sorted(
+            clean["firmware"], key=lambda x: (str(x.get("subsystem", "")), str(x.get("path", "")))
+        )
+    if isinstance(clean.get("blobs"), list):
+        clean["blobs"] = sorted(
+            clean["blobs"], key=lambda x: (str(x.get("slot", "")), str(x.get("path", "")))
+        )
+    art = clean.get("artifacts")
+    if isinstance(art, dict) and isinstance(art.get("partitions"), list):
+        art["partitions"] = sorted(
+            art["partitions"], key=lambda x: str(x.get("name", ""))
+        )
+    return clean
+
+
+def compute_canonical_sha256(doc: dict[str, Any]) -> str:
+    """使用确定性 JSON 序列化计算 release.lock 全账本摘要（防任意字段静默篡改）。"""
+    payload = _canonical_payload(doc)
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _toml_val(v: Any) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    raise ValueError(f"release_lock: 不支持的 TOML 值类型：{type(v).__name__}")
+
+
+def _emit_table(lines: list[str], header: str, table: dict[str, Any], key_order: tuple[str, ...]) -> None:
+    lines.append(f"[{header}]")
+    seen: set[str] = set()
+    for k in key_order:
+        if k in table:
+            lines.append(f"{k} = {_toml_val(table[k])}")
+            seen.add(k)
+    for k in sorted(table.keys()):
+        if k not in seen:
+            lines.append(f"{k} = {_toml_val(table[k])}")
+    lines.append("")
+
+
+def render_lock(doc: dict[str, Any]) -> str:
+    """确定性渲染 release.lock.toml（固定节序与键序，零非确定性字段）。"""
+    lines: list[str] = [
+        "# 由 tools/release_lock.py 确定性生成（schema = 1）——勿手改。",
+        f"schema = {_toml_val(doc['schema'])}",
+        f"generated_by = {_toml_val(doc['generated_by'])}",
+        f"target_arch = {_toml_val(doc['target_arch'])}",
+        f"platform_level = {_toml_val(doc['platform_level'])}",
+        f"build_type = {_toml_val(doc['build_type'])}",
+        "",
+    ]
+    inputs = doc["inputs"]
+    _emit_table(lines, "inputs.core", inputs["core"], CORE_KEYS)
+    _emit_table(lines, "inputs.soc", inputs["soc"], SOC_KEYS)
+    _emit_table(lines, "inputs.board", inputs["board"], BOARD_KEYS)
+    _emit_table(lines, "inputs.product", inputs["product"], PRODUCT_KEYS)
+
+    for fw in sorted(doc.get("firmware", []), key=lambda x: (x["subsystem"], x["path"])):
+        lines.append("[[firmware]]")
+        for k in FIRMWARE_KEYS:
+            lines.append(f"{k} = {_toml_val(fw[k])}")
+        lines.append("")
+
+    for bl in sorted(doc.get("blobs", []), key=lambda x: (x["slot"], x["path"])):
+        lines.append("[[blobs]]")
+        for k in BLOB_KEYS:
+            lines.append(f"{k} = {_toml_val(bl[k])}")
+        lines.append("")
+
+    sc_order = (
+        "sbom_format", "sbom_path", "sbom_sha256", "sbom_covers_non_cargo_blobs",
+        "attestation_format", "attestation_path", "attestation_sha256", "canonical_sha256",
+    )
+    _emit_table(lines, "supply_chain", doc["supply_chain"], sc_order)
+
+    artifacts = doc.get("artifacts")
+    if isinstance(artifacts, dict) and artifacts.get("partitions"):
+        for part in sorted(artifacts["partitions"], key=lambda x: x["name"]):
+            lines.append("[[artifacts.partitions]]")
+            for k in ("name", "format", "path", "size_bytes", "sha256"):
+                if k in part:
+                    lines.append(f"{k} = {_toml_val(part[k])}")
+            lines.append("")
+
+    ver_order = (
+        "claim_level", "bringup_stage", "form_factor",
+        "sim_topology", "sim_evidence_sha256",
+        "recovery_drill_verified", "recovery_evidence_sha256", "device_evidence_sha256",
+        "bcts_frozen_version", "bcts_result", "bcts_report_sha256",
+        "power_budget_report_sha256",
+    )
+    _emit_table(lines, "verification", doc["verification"], ver_order)
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def generate_lock(spec: dict[str, Any], root_dir: Path | None = None) -> tuple[dict[str, Any], str]:
+    """由规格字典确定性生成已封缄的 release.lock 字典与 TOML 文本。
+
+    若提供 root_dir，会对 firmware / blobs / supply_chain.sbom_path / artifacts.partitions
+    中存在的相对路径现算 SHA-256 与字节长度，锁定真实文件摘要。
+    """
+    doc = copy.deepcopy(spec)
+    doc.setdefault("schema", SCHEMA_VERSION)
+    doc.setdefault("generated_by", DEFAULT_GENERATOR)
+
+    if root_dir is not None:
+        for fw in doc.get("firmware", []):
+            fp = root_dir / fw["path"]
+            if fp.is_file():
+                fw["sha256"], fw["size"] = sha256_file(fp)
+        for bl in doc.get("blobs", []):
+            bp = root_dir / bl["path"]
+            if bp.is_file():
+                bl["sha256"], bl["size"] = sha256_file(bp)
+        sc = doc.get("supply_chain", {})
+        if isinstance(sc, dict) and "sbom_path" in sc:
+            sp = root_dir / sc["sbom_path"]
+            if sp.is_file():
+                sc["sbom_sha256"], _ = sha256_file(sp)
+        art = doc.get("artifacts", {})
+        if isinstance(art, dict):
+            for part in art.get("partitions", []):
+                if "path" in part:
+                    pp = root_dir / part["path"]
+                    if pp.is_file():
+                        part["sha256"], part["size_bytes"] = sha256_file(pp)
+
+    if isinstance(doc.get("firmware"), list):
+        doc["firmware"] = sorted(
+            doc["firmware"], key=lambda x: (str(x.get("subsystem", "")), str(x.get("path", "")))
+        )
+    if isinstance(doc.get("blobs"), list):
+        doc["blobs"] = sorted(
+            doc["blobs"], key=lambda x: (str(x.get("slot", "")), str(x.get("path", "")))
+        )
+    if isinstance(doc.get("artifacts"), dict) and isinstance(doc["artifacts"].get("partitions"), list):
+        doc["artifacts"]["partitions"] = sorted(
+            doc["artifacts"]["partitions"], key=lambda x: str(x.get("name", ""))
+        )
+
+    doc.setdefault("supply_chain", {})
+    doc["supply_chain"]["canonical_sha256"] = compute_canonical_sha256(doc)
+
+    errs = verify_lock(doc, root_dir=root_dir)
+    if errs:
+        raise ValueError("生成前自检未通过：\n  - " + "\n  - ".join(errs))
+
+    return doc, render_lock(doc)
+
+
+def _check_exact_keys(
+    table: Any,
+    where: str,
+    required: tuple[str, ...],
+    allowed: frozenset[str],
+    errors: list[str],
+) -> bool:
+    if not isinstance(table, dict):
+        errors.append(f"{where} 须为表（dict）")
+        return False
+    unknown = sorted(set(table.keys()) - allowed)
+    if unknown:
+        errors.append(f"{where} 含禁止的未知键：{unknown}")
+    missing = [k for k in required if k not in table]
+    if missing:
+        errors.append(f"{where} 缺少必填键：{missing}")
+    return True
+
+
+def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
+    """执行确定性完整性校验，返回全部错误列表（空列表 = 通过）。"""
+    errors: list[str] = []
+    if not isinstance(doc, dict):
+        return ["顶层须为 TOML 表"]
+
+    # 1. 顶层 schema 与未知键硬拒
+    unknown_top = sorted(set(doc.keys()) - ALLOWED_TOP_KEYS)
+    if unknown_top:
+        errors.append(f"禁止未知顶层键：{unknown_top}")
+
+    if not _is_int(doc.get("schema")) or doc["schema"] != SCHEMA_VERSION:
+        errors.append(f"schema 须为整数 {SCHEMA_VERSION}（实际：{doc.get('schema')!r}）")
+    if not _is_nonempty_str(doc.get("generated_by")):
+        errors.append("generated_by 须为非空字符串")
+    if doc.get("target_arch") not in ARCH_VALUES:
+        errors.append(f"target_arch 须属于 {sorted(ARCH_VALUES)}（实际：{doc.get('target_arch')!r}）")
+    platform_level = doc.get("platform_level")
+    if not _is_int(platform_level) or platform_level < 1:
+        errors.append(f"platform_level 须为正整数（实际：{platform_level!r}）")
+    if doc.get("build_type") not in BUILD_TYPE_VALUES:
+        errors.append(f"build_type 须属于 {sorted(BUILD_TYPE_VALUES)}（实际：{doc.get('build_type')!r}）")
+
+    # 2. [inputs] 四元组锁定
+    inputs = doc.get("inputs")
+    if not isinstance(inputs, dict):
+        errors.append("缺少必填节 [inputs]")
+    else:
+        unknown_in = sorted(set(inputs.keys()) - set(INPUT_SECTIONS))
+        if unknown_in:
+            errors.append(f"[inputs] 含未知子节：{unknown_in}")
+        for sec in INPUT_SECTIONS:
+            if sec not in inputs:
+                errors.append(f"缺少必填四元组节 [inputs.{sec}]")
+
+        core = inputs.get("core")
+        if _check_exact_keys(core, "[inputs.core]", CORE_KEYS, frozenset(CORE_KEYS), errors):
+            for k in ("repo", "version"):
+                if k in core and not _is_nonempty_str(core[k]):
+                    errors.append(f"[inputs.core].{k} 须为非空字符串")
+            if "git_commit" in core and not _is_hex40(core["git_commit"]):
+                errors.append("[inputs.core].git_commit 须为 40 位小写十六进制串")
+            if "artifact_sha256" in core and not _is_hex64(core["artifact_sha256"]):
+                errors.append("[inputs.core].artifact_sha256 须为 64 位小写十六进制串")
+
+        soc = inputs.get("soc")
+        if _check_exact_keys(soc, "[inputs.soc]", SOC_KEYS, frozenset(SOC_KEYS), errors):
+            for k in ("id", "repo", "version", "platform_level_req"):
+                if k in soc and not _is_nonempty_str(soc[k]):
+                    errors.append(f"[inputs.soc].{k} 须为非空字符串")
+            if "git_commit" in soc and not _is_hex40(soc["git_commit"]):
+                errors.append("[inputs.soc].git_commit 须为 40 位小写十六进制串")
+            if "artifact_sha256" in soc and not _is_hex64(soc["artifact_sha256"]):
+                errors.append("[inputs.soc].artifact_sha256 须为 64 位小写十六进制串")
+            if _is_int(platform_level) and isinstance(soc.get("platform_level_req"), str):
+                if not check_platform_level_req(platform_level, soc["platform_level_req"]):
+                    errors.append(
+                        f"platform_level={platform_level} 不满足 [inputs.soc].platform_level_req={soc['platform_level_req']!r}"
+                    )
+
+        board = inputs.get("board")
+        if _check_exact_keys(board, "[inputs.board]", BOARD_KEYS, frozenset(BOARD_KEYS), errors):
+            for k in ("id", "board_rev", "repo", "version", "platform_level_req"):
+                if k in board and not _is_nonempty_str(board[k]):
+                    errors.append(f"[inputs.board].{k} 须为非空字符串")
+            if board.get("entry_el") not in ENTRY_EL_VALUES:
+                errors.append(f"[inputs.board].entry_el 须属于 {sorted(ENTRY_EL_VALUES)}")
+            if not isinstance(board.get("smmu_enforced"), bool):
+                errors.append("[inputs.board].smmu_enforced 须为布尔值")
+            elif not board["smmu_enforced"] and not _is_nonempty_str(board.get("smmu_disclosure")):
+                errors.append("[inputs.board].smmu_enforced = false 时须填非空 smmu_disclosure（ADR-82-D7）")
+            if "git_commit" in board and not _is_hex40(board["git_commit"]):
+                errors.append("[inputs.board].git_commit 须为 40 位小写十六进制串")
+            if "artifact_sha256" in board and not _is_hex64(board["artifact_sha256"]):
+                errors.append("[inputs.board].artifact_sha256 须为 64 位小写十六进制串")
+            if _is_int(platform_level) and isinstance(board.get("platform_level_req"), str):
+                if not check_platform_level_req(platform_level, board["platform_level_req"]):
+                    errors.append(
+                        f"platform_level={platform_level} 不满足 [inputs.board].platform_level_req={board['platform_level_req']!r}"
+                    )
+
+        prod = inputs.get("product")
+        if _check_exact_keys(prod, "[inputs.product]", PRODUCT_KEYS, frozenset(PRODUCT_KEYS), errors):
+            for k in ("id", "vendor", "repo", "version", "platform_level_req"):
+                if k in prod and not _is_nonempty_str(prod[k]):
+                    errors.append(f"[inputs.product].{k} 须为非空字符串")
+            if "git_commit" in prod and not _is_hex40(prod["git_commit"]):
+                errors.append("[inputs.product].git_commit 须为 40 位小写十六进制串")
+            if "manifest_sha256" in prod and not _is_hex64(prod["manifest_sha256"]):
+                errors.append("[inputs.product].manifest_sha256 须为 64 位小写十六进制串")
+            if _is_int(platform_level) and isinstance(prod.get("platform_level_req"), str):
+                if not check_platform_level_req(platform_level, prod["platform_level_req"]):
+                    errors.append(
+                        f"platform_level={platform_level} 不满足 [inputs.product].platform_level_req={prod['platform_level_req']!r}"
+                    )
+
+    # 3. 固件与 [blob] 锁定校验（含可选落盘 SHA-256 对账）
+    non_cargo_entries: list[tuple[str, dict[str, Any]]] = []
+    if "firmware" in doc:
+        if not isinstance(doc["firmware"], list):
+            errors.append("[[firmware]] 须为表数组")
+        else:
+            for idx, fw in enumerate(doc["firmware"]):
+                where = f"[[firmware]][{idx}]"
+                if _check_exact_keys(fw, where, FIRMWARE_KEYS, frozenset(FIRMWARE_KEYS), errors):
+                    for k in ("subsystem", "path", "license", "origin", "usage"):
+                        if k in fw and not _is_nonempty_str(fw[k]):
+                            errors.append(f"{where}.{k} 须为非空字符串")
+                    if "sha256" in fw and not _is_hex64(fw["sha256"]):
+                        errors.append(f"{where}.sha256 须为 64 位小写十六进制串")
+                    if "size" in fw and (not _is_int(fw["size"]) or fw["size"] < 0):
+                        errors.append(f"{where}.size 须为非负整数")
+                    non_cargo_entries.append((where, fw))
+
+    if "blobs" in doc:
+        if not isinstance(doc["blobs"], list):
+            errors.append("[[blobs]] 须为表数组")
+        else:
+            for idx, bl in enumerate(doc["blobs"]):
+                where = f"[[blobs]][{idx}]"
+                if _check_exact_keys(bl, where, BLOB_KEYS, frozenset(BLOB_KEYS), errors):
+                    for k in ("slot", "path", "license", "origin", "usage"):
+                        if k in bl and not _is_nonempty_str(bl[k]):
+                            errors.append(f"{where}.{k} 须为非空字符串")
+                    if "sha256" in bl and not _is_hex64(bl["sha256"]):
+                        errors.append(f"{where}.sha256 须为 64 位小写十六进制串")
+                    if "size" in bl and (not _is_int(bl["size"]) or bl["size"] < 0):
+                        errors.append(f"{where}.size 须为非负整数")
+                    non_cargo_entries.append((where, bl))
+
+    if root_dir is not None:
+        for where, entry in non_cargo_entries:
+            if not _is_nonempty_str(entry.get("path")):
+                continue
+            target = root_dir / entry["path"]
+            if not target.is_file():
+                errors.append(f"{where}: 锁定文件缺失：{target}")
+                continue
+            actual_sha, actual_size = sha256_file(target)
+            if actual_sha != entry.get("sha256"):
+                errors.append(
+                    f"{where}: 文件哈希篡改/不匹配（期望 {entry.get('sha256')}，实测 {actual_sha}）"
+                )
+            if actual_size != entry.get("size"):
+                errors.append(
+                    f"{where}: 文件大小不匹配（期望 {entry.get('size')}，实测 {actual_size}）"
+                )
+
+    # 4. [supply_chain] SBOM 摘要与全账本规范化摘要防篡改校验
+    sc = doc.get("supply_chain")
+    if not isinstance(sc, dict):
+        errors.append("缺少必填节 [supply_chain]")
+    else:
+        _check_exact_keys(sc, "[supply_chain]", SUPPLY_CHAIN_REQUIRED, SUPPLY_CHAIN_ALLOWED, errors)
+        for k in ("sbom_format", "sbom_path"):
+            if k in sc and not _is_nonempty_str(sc[k]):
+                errors.append(f"[supply_chain].{k} 须为非空字符串")
+        if "sbom_sha256" in sc and not _is_nonzero_hex64(sc["sbom_sha256"]):
+            errors.append("[supply_chain].sbom_sha256 须为非全零 64 位小写十六进制串")
+        covers = sc.get("sbom_covers_non_cargo_blobs")
+        if not isinstance(covers, bool):
+            errors.append("[supply_chain].sbom_covers_non_cargo_blobs 须为布尔值")
+        elif non_cargo_entries and not covers:
+            errors.append(
+                "[supply_chain].sbom_covers_non_cargo_blobs 须为 true（存在 firmware/blobs 非 Cargo 资产）"
+            )
+        att_present = [k for k in ("attestation_format", "attestation_path", "attestation_sha256") if k in sc]
+        if att_present and len(att_present) != 3:
+            errors.append("[supply_chain] attestation_format/path/sha256 须同时在席或同时缺席")
+        if "attestation_sha256" in sc and not _is_nonzero_hex64(sc["attestation_sha256"]):
+            errors.append("[supply_chain].attestation_sha256 须为非全零 64 位小写十六进制串")
+
+        if root_dir is not None and _is_nonempty_str(sc.get("sbom_path")):
+            sp = root_dir / sc["sbom_path"]
+            if not sp.is_file():
+                errors.append(f"[supply_chain]: SBOM 文件缺失：{sp}")
+            else:
+                actual_sbom, _ = sha256_file(sp)
+                if actual_sbom != sc.get("sbom_sha256"):
+                    errors.append(
+                        f"[supply_chain]: SBOM 哈希篡改/不匹配（期望 {sc.get('sbom_sha256')}，实测 {actual_sbom}）"
+                    )
+
+        # 全账本规范化摘要校验（捕获 TOML 任意字段或哈希篡改）
+        recorded_canon = sc.get("canonical_sha256")
+        if not _is_nonzero_hex64(recorded_canon):
+            errors.append("[supply_chain].canonical_sha256 须为非全零 64 位小写十六进制串")
+        else:
+            expected_canon = compute_canonical_sha256(doc)
+            if recorded_canon != expected_canon:
+                errors.append(
+                    f"[supply_chain].canonical_sha256 校验失败（疑似哈希或字段篡改：记录 {recorded_canon}，重算 {expected_canon}）"
+                )
+
+    # 5. [artifacts] 可选分区镜像摘要
+    if "artifacts" in doc:
+        art = doc["artifacts"]
+        if not isinstance(art, dict):
+            errors.append("[artifacts] 须为表")
+        else:
+            unknown_art = sorted(set(art.keys()) - {"partitions"})
+            if unknown_art:
+                errors.append(f"[artifacts] 含未知键：{unknown_art}")
+            parts = art.get("partitions", [])
+            if not isinstance(parts, list):
+                errors.append("[[artifacts.partitions]] 须为表数组")
+            else:
+                for idx, part in enumerate(parts):
+                    where = f"[[artifacts.partitions]][{idx}]"
+                    if _check_exact_keys(part, where, PARTITION_REQUIRED, PARTITION_ALLOWED, errors):
+                        if "size_bytes" in part and (not _is_int(part["size_bytes"]) or part["size_bytes"] < 0):
+                            errors.append(f"{where}.size_bytes 须为非负整数")
+                        if "sha256" in part and not _is_hex64(part["sha256"]):
+                            errors.append(f"{where}.sha256 须为 64 位小写十六进制串")
+                        if root_dir is not None and _is_nonempty_str(part.get("path")):
+                            pp = root_dir / part["path"]
+                            if not pp.is_file():
+                                errors.append(f"{where}: 分区镜像缺失：{pp}")
+                            else:
+                                actual_sha, actual_sz = sha256_file(pp)
+                                if actual_sha != part.get("sha256") or actual_sz != part.get("size_bytes"):
+                                    errors.append(f"{where}: 分区镜像哈希或大小不匹配")
+
+    # 6. [verification] 与 claim_level 诚实门（L1_ASSEMBLABLE..L4_SUPPORTED，严禁越级虚报）
+    ver = doc.get("verification")
+    if not isinstance(ver, dict):
+        errors.append("缺少必填节 [verification]")
+    else:
+        _check_exact_keys(ver, "[verification]", ("claim_level",), VERIFICATION_ALLOWED, errors)
+        claim = ver.get("claim_level")
+        if claim not in CLAIM_LEVEL_SET:
+            errors.append(
+                f"[verification].claim_level 值 {claim!r} 不在白名单 {list(CLAIM_LEVELS)} 内"
+            )
+        if "bringup_stage" in ver:
+            st = ver["bringup_stage"]
+            if not _is_int(st) or not (0 <= st <= 5):
+                errors.append("[verification].bringup_stage 须为 0..5 整数")
+        if "bcts_result" in ver and ver["bcts_result"] not in BCTS_RESULT_VALUES:
+            errors.append(f"[verification].bcts_result 须属于 {sorted(BCTS_RESULT_VALUES)}")
+        if "recovery_drill_verified" in ver and not isinstance(ver["recovery_drill_verified"], bool):
+            errors.append("[verification].recovery_drill_verified 须为布尔值")
+
+        if claim == "L2_SIM_BOOTED":
+            if not _is_nonempty_str(ver.get("sim_topology")):
+                errors.append("claim_level = L2_SIM_BOOTED 须声明非空 [verification].sim_topology")
+            if not _is_nonzero_hex64(ver.get("sim_evidence_sha256")):
+                errors.append("claim_level = L2_SIM_BOOTED 须提供非全零 [verification].sim_evidence_sha256")
+
+        if claim in ("L3_HW_INSTALLED", "L4_SUPPORTED"):
+            if ver.get("recovery_drill_verified") is not True:
+                errors.append(
+                    f"claim_level = {claim} 须具备实机恢复演练记录（recovery_drill_verified = true）"
+                )
+            if not _is_nonzero_hex64(ver.get("device_evidence_sha256")):
+                errors.append(
+                    f"claim_level = {claim} 须提供非全零实机证据摘要 device_evidence_sha256"
+                )
+            if "recovery_evidence_sha256" in ver and not _is_nonzero_hex64(ver["recovery_evidence_sha256"]):
+                errors.append("[verification].recovery_evidence_sha256 须为非全零 64 位小写十六进制串")
+            for where, entry in non_cargo_entries:
+                if entry.get("sha256") == ZERO_SHA256:
+                    errors.append(
+                        f"claim_level = {claim} 禁止 {where} 使用全零占位 sha256"
+                    )
+
+        if claim == "L4_SUPPORTED":
+            if ver.get("bcts_result") != "pass":
+                errors.append("claim_level = L4_SUPPORTED 须具备 bcts_result = 'pass'")
+            if not _is_nonempty_str(ver.get("bcts_frozen_version")):
+                errors.append("claim_level = L4_SUPPORTED 须声明非空 bcts_frozen_version")
+            if not _is_nonzero_hex64(ver.get("bcts_report_sha256")):
+                errors.append("claim_level = L4_SUPPORTED 须提供非全零 BCTS 报告摘要 bcts_report_sha256")
+            if ver.get("form_factor") == "watch" and not _is_nonzero_hex64(ver.get("power_budget_report_sha256")):
+                errors.append(
+                    "手表形态 claim_level = L4_SUPPORTED 须提供非全零真机能耗报告摘要 power_budget_report_sha256"
+                )
+            # 硬裁决 #1：Stage 5 接入外置 DMA Vendor HAL ([[blobs]]) 升级 L4_SUPPORTED 前
+            # 必须启用硬件 SMMU domain 强制隔离，严禁仅靠 ADR-82-D7 披露宣称 L4_SUPPORTED。
+            if doc.get("blobs") and isinstance(inputs, dict):
+                brd = inputs.get("board")
+                if isinstance(brd, dict) and brd.get("smmu_enforced") is not True:
+                    errors.append(
+                        "Stage 5 接入外置 DMA Vendor HAL ([[blobs]]) 升级 claim_level = L4_SUPPORTED 前"
+                        "须开启 [inputs.board].smmu_enforced = true"
+                    )
+
+    return errors
+
+
+def verify_lock_file(path: Path, root_dir: Path | None = None) -> list[str]:
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return [f"{path}: 读取失败：{exc}"]
+    try:
+        doc = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        return [f"{path}: TOML 解析失败：{exc}"]
+    return verify_lock(doc, root_dir=root_dir)
+
+
+def _sample_spec(claim_level: str = "L4_SUPPORTED") -> dict[str, Any]:
+    ver: dict[str, Any] = {"claim_level": claim_level, "bringup_stage": 5}
+    if claim_level == "L2_SIM_BOOTED":
+        ver["bringup_stage"] = 2
+        ver["sim_topology"] = "qemu-virt-gicv2-headless"
+        ver["sim_evidence_sha256"] = "2" * 64
+    elif claim_level == "L3_HW_INSTALLED":
+        ver["bringup_stage"] = 3
+        ver["recovery_drill_verified"] = True
+        ver["recovery_evidence_sha256"] = "3" * 64
+        ver["device_evidence_sha256"] = "4" * 64
+    elif claim_level == "L4_SUPPORTED":
+        ver["recovery_drill_verified"] = True
+        ver["recovery_evidence_sha256"] = "3" * 64
+        ver["device_evidence_sha256"] = "4" * 64
+        ver["bcts_frozen_version"] = "bcts-1.1.0"
+        ver["bcts_result"] = "pass"
+        ver["bcts_report_sha256"] = "5" * 64
+    else:
+        ver["bringup_stage"] = 0
+
+    return {
+        "schema": 1,
+        "generated_by": DEFAULT_GENERATOR,
+        "target_arch": "aarch64",
+        "platform_level": 1,
+        "build_type": "user",
+        "inputs": {
+            "core": {
+                "repo": "https://example.invalid/berryos/core",
+                "version": "0.1.0",
+                "git_commit": "a" * 40,
+                "artifact_sha256": "1" * 64,
+            },
+            "soc": {
+                "id": "qcom-sdm660",
+                "repo": "https://example.invalid/berryos/soc-qcom",
+                "version": "0.1.0",
+                "platform_level_req": ">=1, <2",
+                "git_commit": "b" * 40,
+                "artifact_sha256": "6" * 64,
+            },
+            "board": {
+                "id": "qcom-sdm660-r11s",
+                "board_rev": "r11s-pvt",
+                "entry_el": "el1",
+                "smmu_enforced": claim_level == "L4_SUPPORTED",
+                "smmu_disclosure": (
+                    "Stage 5 SMMU domain enforcement enabled"
+                    if claim_level == "L4_SUPPORTED"
+                    else "ADR-82-D7: Stage 0-3 bringup without SMMU domain enforcement"
+                ),
+                "repo": "https://example.invalid/berryos/board-r11s",
+                "version": "0.1.0",
+                "platform_level_req": ">=1, <2",
+                "git_commit": "c" * 40,
+                "artifact_sha256": "7" * 64,
+            },
+            "product": {
+                "id": "berry-phone-r11s",
+                "vendor": "BerryOS",
+                "repo": "https://example.invalid/berryos/product-phone",
+                "version": "0.1.0",
+                "platform_level_req": ">=1, <2",
+                "git_commit": "d" * 40,
+                "manifest_sha256": "8" * 64,
+            },
+        },
+        "firmware": [
+            {
+                "subsystem": "adsp",
+                "path": "fw/adsp.mdt",
+                "license": "Proprietary-Qualcomm",
+                "origin": "stock-r11s-firmware-partition",
+                "sha256": "9" * 64,
+                "size": 128,
+                "usage": "sdm660-adsp-pil-firmware",
+            }
+        ],
+        "blobs": [
+            {
+                "slot": "drv-gpu-adreno",
+                "path": "blobs/libadreno.so",
+                "license": "Proprietary-Qualcomm",
+                "origin": "stock-r11s-vendor-partition",
+                "sha256": "e" * 64,
+                "size": 256,
+                "usage": "adreno-512-userland-bridge",
+            }
+        ],
+        "supply_chain": {
+            "sbom_format": "CycloneDX-1.5",
+            "sbom_path": "sbom/release.cdx.json",
+            "sbom_sha256": "f" * 64,
+            "sbom_covers_non_cargo_blobs": True,
+        },
+        "artifacts": {
+            "partitions": [
+                {
+                    "name": "rootfs",
+                    "format": "cpio-newc",
+                    "path": "out/rootfs.cpio",
+                    "size_bytes": 512,
+                    "sha256": "a" * 64,
+                }
+            ]
+        },
+        "verification": ver,
+    }
+
+
+def _selftest() -> int:
+    legs = 0
+    fails = 0
+
+    def leg(name: str, cond: bool, detail: str = "") -> None:
+        nonlocal legs, fails
+        legs += 1
+        if not cond:
+            fails += 1
+            suffix = f"（{detail}）" if detail else ""
+            print(f"release_lock: selftest FAIL: {name}{suffix}", file=sys.stderr)
+
+    # ① 正例：四级 claim_level 确定性生成 + 字节恒等 + 回读校验全过
+    for lvl in CLAIM_LEVELS:
+        spec = _sample_spec(lvl)
+        _, text_a = generate_lock(spec)
+        _, text_b = generate_lock(spec)
+        leg(f"正例 {lvl}：两次生成字节完全一致", text_a == text_b)
+        parsed = tomllib.loads(text_a)
+        errs = verify_lock(parsed)
+        leg(f"正例 {lvl}：回读校验通过", errs == [], "; ".join(errs))
+
+    # ② 落盘实算哈希 + 磁盘篡改 + TOML 篡改拒面
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for rel, content in (
+            ("fw/adsp.mdt", b"ADSP-FIRMWARE-V1"),
+            ("blobs/libadreno.so", b"ADRENO-BRIDGE-BLOB"),
+            ("sbom/release.cdx.json", b'{"bomFormat":"CycloneDX","specVersion":"1.5"}'),
+            ("out/rootfs.cpio", b"070701TRAILER!!!"),
+        ):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(content)
+
+        spec = _sample_spec("L4_SUPPORTED")
+        _, rendered = generate_lock(spec, root_dir=root)
+        lock_path = root / "release.lock.toml"
+        lock_path.write_text(rendered, encoding="utf-8")
+
+        errs = verify_lock_file(lock_path, root_dir=root)
+        leg("落盘正例：--verify 对账实算哈希全过", errs == [], "; ".join(errs))
+
+        # 篡改 TOML 中的核心工件哈希（改 1 个合法 hex 字符，不重算 canonical_sha256）
+        tampered_toml = rendered.replace('artifact_sha256 = "' + "1" * 64 + '"', 'artifact_sha256 = "' + "2" * 64 + '"')
+        tampered_path = root / "tampered.lock.toml"
+        tampered_path.write_text(tampered_toml, encoding="utf-8")
+        errs = verify_lock_file(tampered_path)
+        leg("拒面：篡改 TOML 内哈希被 canonical_sha256 拦下",
+            any("canonical_sha256" in e for e in errs), "; ".join(errs))
+
+        # 篡改磁盘上固件文件字节，重新验原 lock_path
+        (root / "fw/adsp.mdt").write_bytes(b"ADSP-FIRMWARE-TAMPERED")
+        errs = verify_lock_file(lock_path, root_dir=root)
+        leg("拒面：磁盘固件文件篡改被 SHA-256 拦下",
+            any("篡改" in e or "不匹配" in e for e in errs), "; ".join(errs))
+
+    # ③ 越级虚报 L4_SUPPORTED 拒面（缺恢复记录 / 缺 BCTS 摘要 / BCTS 未过 / 全零占位 / 手表缺能耗报告）
+    def expect_invalid(name: str, mutate_fn, expect_substr: str) -> None:
+        base_doc, _ = generate_lock(_sample_spec("L4_SUPPORTED"))
+        mutate_fn(base_doc)
+        # 重封 canonical_sha256，专注检验语义诚实门而非签名门
+        if isinstance(base_doc.get("supply_chain"), dict):
+            base_doc["supply_chain"]["canonical_sha256"] = compute_canonical_sha256(base_doc)
+        errs = verify_lock(base_doc)
+        leg(name, any(expect_substr in e for e in errs), "; ".join(errs))
+
+    expect_invalid(
+        "拒面：L4_SUPPORTED 缺实机恢复记录",
+        lambda d: d["verification"].__setitem__("recovery_drill_verified", False),
+        "recovery_drill_verified",
+    )
+    expect_invalid(
+        "拒面：L4_SUPPORTED 缺 BCTS 摘要",
+        lambda d: d["verification"].pop("bcts_report_sha256", None),
+        "bcts_report_sha256",
+    )
+    expect_invalid(
+        "拒面：L4_SUPPORTED 且 bcts_result = fail",
+        lambda d: d["verification"].__setitem__("bcts_result", "fail"),
+        "bcts_result",
+    )
+    expect_invalid(
+        "拒面：L4_SUPPORTED 用全零占位 BCTS 摘要",
+        lambda d: d["verification"].__setitem__("bcts_report_sha256", ZERO_SHA256),
+        "bcts_report_sha256",
+    )
+    expect_invalid(
+        "拒面：手表形态 L4_SUPPORTED 缺真机能耗报告摘要",
+        lambda d: d["verification"].__setitem__("form_factor", "watch"),
+        "power_budget_report_sha256",
+    )
+    expect_invalid(
+        "拒面：L3_HW_INSTALLED 缺实机证据摘要",
+        lambda d: (
+            d["verification"].__setitem__("claim_level", "L3_HW_INSTALLED"),
+            d["verification"].pop("device_evidence_sha256", None),
+        ),
+        "device_evidence_sha256",
+    )
+    expect_invalid(
+        "拒面：L2_SIM_BOOTED 缺仿真证据摘要",
+        lambda d: (
+            d["verification"].__setitem__("claim_level", "L2_SIM_BOOTED"),
+            d["verification"].__setitem__("sim_topology", "qemu-virt"),
+        ),
+        "sim_evidence_sha256",
+    )
+
+    # ④ 未知键、坏 schema、缺 [blob] 字段、SBOM 未覆盖非 Cargo 资产、platform_level 越界拒面
+    expect_invalid(
+        "拒面：未知顶层键",
+        lambda d: d.__setitem__("rogue_top", 1),
+        "未知顶层键",
+    )
+    expect_invalid(
+        "拒面：[verification] 未知子键",
+        lambda d: d["verification"].__setitem__("fake_badge", True),
+        "未知键",
+    )
+    expect_invalid(
+        "拒面：schema = 2",
+        lambda d: d.__setitem__("schema", 2),
+        "schema",
+    )
+    expect_invalid(
+        "拒面：[[blobs]] 缺 usage 字段",
+        lambda d: d["blobs"][0].pop("usage", None),
+        "usage",
+    )
+    expect_invalid(
+        "拒面：SBOM 未覆盖非 Cargo 资产",
+        lambda d: d["supply_chain"].__setitem__("sbom_covers_non_cargo_blobs", False),
+        "sbom_covers_non_cargo_blobs",
+    )
+    expect_invalid(
+        "拒面：platform_level 超出 board.platform_level_req",
+        lambda d: d.__setitem__("platform_level", 2),
+        "platform_level_req",
+    )
+    expect_invalid(
+        "拒面：Stage 5 外置 DMA Vendor HAL 未开 smmu_enforced 禁报 L4_SUPPORTED",
+        lambda d: d["inputs"]["board"].update({"smmu_enforced": False, "smmu_disclosure": "ADR-82-D7"}),
+        "smmu_enforced",
+    )
+
+    if fails:
+        print(f"release_lock: FAIL: selftest {fails}/{legs} 腿红", file=sys.stderr)
+        return 1
+    print(f"release_lock: selftest ok（{legs} 腿）")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="BerryOS release.lock.toml（schema = 1）生成器与校验器")
+    ap.add_argument("--verify", metavar="FILE", help="校验 release.lock.toml 完整性与诚实门")
+    ap.add_argument("--emit", metavar="OUT", help="由 --spec JSON 确定性生成 release.lock.toml")
+    ap.add_argument("--spec", metavar="JSON", help="配合 --emit 使用的输入规格 JSON 文件")
+    ap.add_argument("--root", metavar="DIR", help="可选：待对账/实算 SHA-256 的工件根目录")
+    ap.add_argument("--selftest", action="store_true", help="运行生成器与校验器自检")
+    args = ap.parse_args(argv)
+
+    if args.selftest:
+        return _selftest()
+
+    root_dir = Path(args.root) if args.root else None
+
+    if args.verify:
+        errs = verify_lock_file(Path(args.verify), root_dir=root_dir)
+        if errs:
+            for e in errs:
+                print(f"release_lock: FAIL: {e}", file=sys.stderr)
+            return 1
+        print(f"release_lock: PASS ({args.verify})")
+        return 0
+
+    if args.emit:
+        if not args.spec:
+            ap.error("--emit 须同时提供 --spec <json>")
+        spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+        _, rendered = generate_lock(spec, root_dir=root_dir)
+        out = Path(args.emit)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(rendered, encoding="utf-8")
+        print(f"release_lock: emitted {out}")
+        return 0
+
+    ap.error("须指定 --verify <file>、--emit <out> --spec <json> 或 --selftest")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

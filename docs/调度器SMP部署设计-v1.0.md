@@ -6,16 +6,74 @@
 > 的刀序与技术口径。（2026-11-14 注：SMPD-3 band 全局原子账〔1869412f〕与
 > SMPD-4 divergence per-CPU 分账〔078073be〕已提前落——见 §2 各刀行内注；
 > X-6 刀① 楔死经裁决书 d0105a060 条件 GO 解冻、soak 复测零挂死，SMPD-0
-> 硬前置的「楔死归零」前提已满足，基线钉板与八相复现仍待。姊妹档
+> 硬前置的「楔死归零」前提已满足，基线钉板与多核全相复现仍待（2026-12-04 注：`tools/smoke-smp.sh` 现为十一相）。姊妹档
 > `调度器设计-v1.2.md` 头部同窗已回填。）
 > 【定位】调点调度 v1.4 = SMP 部署激活——承接 1.3 收官（SMP 三件套 + EAS
 > 四件 + HDR 全落，皆单核等价验证）之后的多核兑现周期：per-CPU runqueue
 > 稳定运行钉板、跨核策略一致性验证、SMP 基准与公平性验收、部署位激活。
 > 【接口起点】`sched/src/policy.rs`（三槽 RCU + gen + hazard-lite +
 > POLICY_LOCK 三件套 + shadow divergence 对账）+ `sched/src/sched.rs`
-> （`PER_CPU_RQ:[Runqueue;2]` + place 路由 + 偷取）+ `sched/src/band.rs`
-> （BandBudget 8 槽，S6-k 单核形态）+ `sched/src/hdr.rs`（per-CPU CpuHdr
-> 双路 + 跨核合并）+ `tools/smoke-smp.sh`（八相线，`-smp 2` 全仓唯一入口）。
+> （`PER_CPU_RQ:[Runqueue;PERCPU_SLOTS=16]`——Wave 2BF 起全域槽宽升 16，
+> 现役双核直索引零漂移 + place 路由 + 偷取；Wave 2AV 起多核延杀
+> / 偷取无归属窗 / PI 重推计数全部按 `PERCPU_SLOTS` 直索引；Wave 2AW
+> 起 place() 深度失衡读全域各环长度、`place_route_multi` 推广至任意核数；
+> Wave 2AX 起偷取/定时拉取共用 `pull_peer_multi` 全域源核选择，
+> `try_steal_one_from(src_cpu)` 拆出按源核形）+
+> `arch/aarch64/src/smp.rs`（Wave 2AY 起 `SMP_SEC_PARK_CTX` 与
+> `SMP_SEC_STACK` 升 `[MAX_CPUS_V2]` 全域槽、按 `cpu_id()` 直索引；
+> Wave 2AZ 起 `SMP_CPU0`/`SMP_CPU1` 合并为 `SMP_CPUS:[SmpCpu;MAX_CPUS_V2]`
+> ——per-CPU 块面全域 16 槽，`cpu0_init`/`secondary_entry` asm ⑩ 钉槽）+
+> `sched/src/lib.rs`（Wave 2BA 起把 `PERCPU_SLOTS`/`UTIL_NR_CPU`/
+> `HDR_NR_CPU` 三宽钉成编译期同宽不变量）+
+> `arch/aarch64/src/smp.rs`（Wave 2BB 起 `SMP_NCPUS`/`set_nr_cpus()`/
+> `nr_cpus()` 提供 HAL 在线核数单源，`smp_bringup` 成功后真化；
+> `sched::topo_smp_online` 读 HAL 单源并逐槽填 `capacity`；
+> Wave 2BC 起 `hal::active_cpu_asids()` 升 `[u16;MAX_CPUS_V2]`
+> ——ASID 钉死与页表帧回收 I3 判据覆盖 CPU2..15；
+> Wave 2BD 起 `secondary_entry` 按 PSCI `context_id` 低 8 位动态选
+> `SMP_CPUS` 槽，副核入口不再钉死 CPU1；
+> Wave 2BE 起 `SMP_HB1`/`SMP_HB2`/`SMP_RELEASE`/`SMP_SEC_SPINS`
+> 升 `[AtomicU64; MAX_CPUS_V2]`，`smp_bringup` 改 `1..MAX_CPUS_V2`
+> 逐核 `CPU_ON` 缺席即停，`set_nr_cpus(1 + brought_up)` 打实际核数）+
+> `arch/aarch64/src/gic.rs`（Wave 2BG 起 `SgiTarget::List` 位图升 `u16`
+> ——调度侧跨核踢的目标核号 0..15 可整装传入；GICv2
+> `GICD_SGIR.CPUTargetList` 仍只有低 8 位（机型核数上限 8），GICv3
+> 路另刀用 `ICC_SGI1R_EL1` 全 16 位）+
+> `arch/aarch64/src/smp.rs`（Wave 2BH 起 bring-up 探针全域化——
+> `SGI ok n=` / `SGI2 ok n=` 从 CPU1 单核扩为 1..`nr_cpus()-1`
+> 全部在线副核，观察轮 `SGI3 others/merge` 同步按副核数改判）+
+> `arch/aarch64/src/trap.rs`（Wave 2BK 起 `CANARY_CPUS` 从 2 升
+> `crate::smp::MAX_CPUS_V2`——TLB canary per-核槽表全域 16 槽，
+> `canary_consume` 在 CPU2..15 上不再越界）+
+> `arch/aarch64/src/gic.rs`（Wave 2BL 起 GICv2/GICv3 双路——版本探测走
+> `GICD_TYPER` bits[25:24]；`init_v3` 清态 + SPI 段 Group 1 + CPU0
+> redistributor + `ICC_*` 系统寄存器；`enable_spi` /
+> `enable_cntv_this_core` / `enable_sgi_this_core` / `send_sgi` /
+> `acknowledge` / `end` / `pmr` / `verify` 全版本分派；QEMU
+> `virt,gic-version=3` `-smp 16` 实靴 `SMP ok ncores=16`、
+> `SGI ok n=15`、`SGI2 ok n=15`）+
+> `arch/aarch64/src/gic.rs`（Wave 2BM 起 `init_v3` 尾部补 CPU0 的
+> PPI27/SGI1/SGI2 使能——此前 CPU0 在 GICv3 路径下无 tick，G1.5
+> watchdog 超时；修后 `-smp 2/8/16` 全绿）+
+> `sched/src/sched.rs`（Wave 2BN 起 `eas_wake_pick` 的对称拓扑回退臂
+> 升 `berry_balface::wake_migrate_multi`：全域最小 util 目标核，双核
+> 等价，16 核不再钉死 1 号核）+
+> `sched/src/sched.rs`（Wave 2BO 起 `eas_wake_pick` 异构路径把
+> `Task.epp == EppHint::Perf` 透传 `eas_pick_v2_kernel` 的 `epp_perf`
+> 位——EPP Perf 独立触发 EAS v2 OpenUp，Efficiency 缺省零漂移）+
+> `kernel/src/telemetry.rs`（Wave 2BP 起内部 `NCPUS=16` 全槽写；
+> V1 op=2 ABI 冻结仍只导前 2 环，全域读口走 0x84 op=7 V2——
+> `version=2/ring_cpus=16/32 段`）+
+> `arch/aarch64/src/klog_ring.rs`（Wave 2BR 起内部 `KLOG_NCPUS=16`
+> 全槽写；V1 op=0/op=5 ABI 冻结仍只导前 2 环，全域跟读走
+> 0x84 op=8 V2——328B 头 `KlogFollowHdrV2` 16 核全域；Wave 2BS 起
+> `guifbd` bootlog 文字面默认走本读口）+
+> `sched/src/band.rs`（BandBudget 8 槽，S6-k 单核形态）+
+> `sched/src/hdr.rs`（per-CPU CpuHdr 双路 + 跨核合并，Wave 2BF 起
+> `HDR_NR_CPU=16`）+ `sched/src/util.rs`（Wave 2BF 起 `UTIL_NR_CPU=16`
+> ——与 `PERCPU_SLOTS`/`Topo::capacity` 同宽）+
+> `tools/smoke-smp.sh`（十一相线，`-smp 2` 全仓唯一入口
+> ——2026-12-04 起相 11 是回收排水刀的副核探针）。
 > 【证据】`调点调度-v1.3.md` §4–§5（三件套已落 + 未竟清单）；`SMP设计草案
 > -v1.0.md` 及 S-2..S-5 子案（E0→E1 纪元 + 执行结果区）；`阶段沿革.md`
 > S-6 定谳条（deadline 跑步机/arm_slice 单调夹取）+ 一百三十~一百三十二
@@ -36,7 +94,8 @@
   shadow/promote/demote 五入口全串行，错误路径同解锁防泄漏）——沿革一百
   三十~一百三十二；单核等价三跑全绿（33/47/30 标记）在册。
 - **已有·per-CPU runqueue 结构与 LB 底座（机制面）**：S-3b 落
-  `PER_CPU_RQ:[Runqueue;2]` + place 直路路由（spread 切分：服务根恒家核、
+  `PER_CPU_RQ:[Runqueue;PERCPU_SLOTS=16]`（Wave 2BF 起全域槽宽升 16——现役
+  双核直索引零漂移）+ place 直路路由（spread 切分：服务根恒家核、
   计算线程 spread=true 直路 rq1）+ 跨核偷取（try_steal_one 只偷 spread=
   true，判据「本核近空闲 len≤1 且对核显著更重」）；S-6 三修（arm_slice
   单调夹取防 deadline 跑步机 / 显式可迁移面 / spawn 先簿记后入环）后矩阵
@@ -65,13 +124,13 @@
 ## 2. 部署步骤（刀序）
 
 - **SMPD-0 基线钉板 + 已知楔死收口（部署前置，零新功能）**：最新 main 树
-  smoke-smp 八相实跑钉板（清偿一百七十二挂账）+ X-6 刀① rq 邻域锁楔死
+  smoke-smp 十一相实跑钉板（清偿一百七十二挂账）+ X-6 刀① rq 邻域锁楔死
   debug 收口（fix-or-withdraw 裁决兑现——疑凶 0x24 批面长 KL 窗 ×
-  exit/reap 锁序）；出口 = 八相 PASS 复现 + ①形二进制 soak 楔死归零或撤
+  exit/reap 锁序）；出口 = 十一相 PASS 复现 + ①形二进制 soak 楔死归零或撤
   刀 + 单核主 smoke 零漂移随跑——本刀不绿，后续刀不开。（2026-11-14 注：
   楔死面前提已变——`X6批供与FPSIMD裁决书-v1.0.md`〔d0105a060〕条件 GO
   解冻：P2-2 退出异步化〔9791a99〕+ P2-3 看门狗双环境变化推翻死锁前提，
-  soak 复测 51s/14000 切换零挂死〔05d128a3/732be0e0〕；八相钉板复现与
+  soak 复测 51s/14000 切换零挂死〔05d128a3/732be0e0〕；十一相钉板复现与
   R'≥18 保 ②① 绑定的数据面仍待收口，本刀未毕。）
 - **SMPD-1 跨核唤醒延迟基准（测量先行，出噪声底）**：test_hdr_wake 方案
   B（boot 序真 sleep/wake）扩跨核形态——唤醒路由到 idle/park 副核（SGI
@@ -83,13 +142,18 @@
   由 hazard-lite publish 扫描 + RCU 读窗保证——验证而非新机制）+ 各核读
   gen 漂移合法窗观测行；出口 = `POLICY-S ok` 相（判据先 QEMU 趋势口径，
   真机分位口径随 RM 线）+ 既有 LB 相零回归。
-- **SMPD-3 band 全局原子账**：BandBudget 跨核一份原子计数（翻期 CAS 单点
-  + 消费 fetch_add）+ lazy pick 执法（选核时读账、不即时回冲——热路径零
-  新锁）+ 超卖界/翻期竞态检测（超卖窗上界 = 一 slice 内每核各一份，界本
-  身进断言）；出口 = `BAND-S ok` 相 + SHD-K/DV-K 既有段零回归 + deadline
-  豁免/intent 即带键语义零漂移。（2026-11-14 已落：全局原子账 1869412f——
-  CONSUMED/DEADLINES 双 [AtomicU64;8]，沿革五十轮；lazy pick 执法仍留
-  SMP 部署刀。）
+- **SMPD-3 band 全局原子账**：BandBudget 跨核一份原子计数（消费与翻期
+  在**每带 64B 合置槽内的公平票锁**成对原子——Wave 2AS 根修旧
+  「deadline CAS 赢家后再清账」窗里他核 fetch_add 被清零吞掉的多核丢账
+  竞态）+ lazy pick 执法（选核时读账、不即时回冲——热路径零新增锁，
+  读者走 Acquire/Relaxed 原子面）+ 超卖界/翻期竞态检测（超卖窗上界 =
+  一 slice 内每核各一份，界本身进断言）；出口 = `BAND-S ok` 相 +
+  SHD-K/DV-K 既有段零回归 + deadline 豁免/intent 即带键语义零漂移。
+  （2026-11-14 已落：全局原子账 1869412f——CONSUMED/DEADLINES 双
+  [AtomicU64;8]，沿革五十轮；lazy pick 执法仍留 SMP 部署刀。2026-12-08
+  Wave 2AS 收口：热账本体迁 `berry-bandface::BandAccount`，票锁内消费/
+  翻期互斥，翻期先清账再 Release 发布新 deadline——读者见新期必见清
+  零后的账。）
 - **SMPD-4 shadow divergence 跨核合账 + A/B 形态裁决**：对账计数 per-CPU
   分账（写方限本核零争用——HDR CpuHdr 同款纪律）+ 读时合并（Σ恒立对拍、
   divergence_rate 分子分母同源合并）；A/B harness SMP 形态按 SMPD-1 噪声
@@ -136,10 +200,10 @@
 
 ## 4. 验收标准
 
-- **smoke-smp 全相通过**：既有八相零漂移（相 1 裸相 32 标记 + 相 2 rootfs
-  51 + LB c0=0/c1≥24/n=4 + ASIDR n≥1 + TLBS n=10 + ALLOC n=320 + HT
-  n=320 + PP a=b=320）+ 本周期新增相（POLICY-S/BAND-S/SMPBENCH）全绿；
-  每刀单核主 smoke 八跑零漂移是硬门（SMP 刀不扰单核——调点 1.3 §12 出口
+- **smoke-smp 全相通过**：既有十一相零漂移（相 1 裸相 32 标记 + 相 2 rootfs
+  56 + LB c0=0/c1≥24/n=4 + ASIDR n≥1 + TLBS n=10 + ALLOC n=320 + HT
+  n=320 + PP a=b=320 + TLDUEL + PTCHURN + REAPSMP）+ 本周期新增相（POLICY-S/BAND-S/SMPBENCH）全绿；
+  每刀单核主 smoke 九跑零漂移是硬门（SMP 刀不扰单核——调点 1.3 §12 出口
   门继承）。
 - **SMP 基准（跨核唤醒延迟）**：SMPBENCH 相出 p50/p99 跨核 vs 单核对拍
   首份基线（HDR merged_percentile 全链；同机相对比值口径——绝对数板间

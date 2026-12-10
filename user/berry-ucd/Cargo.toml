@@ -1,0 +1,17 @@
+[package]
+name = "berry-ucd"
+version.workspace = true
+edition = "2021"
+# i18n-a11y §二 条款 3 数据面首刀（.agents/plans/i18n-a11y/design.md；架构决策 #108 裁决 ④ 与 ⑥）：
+# Unicode 字符数据库 18.0.0 的属性表与建在表上的派生算法——规范化、字素簇、词、简单大小写。家族形态照
+# berry-aiproto：`cfg_attr(not(test), no_std)`，零 unsafe、零 IO、零分配。表由 tools/genucd.py 从入库原包
+# UCD-18.0.0.zip 烘出、随源入册（src/tables.rs 与 tables/*.bin；漂移守卫 `--check` 挂 just test-host）；
+# 镜像里只有生成物。双向算法不在本 crate（另见 berry-bidi，类别经闭包注入；本 crate 依赖它只为搭桥）。
+# 验收 = 官方 NormalizationTest、GraphemeBreakTest、WordBreakTest 全过，外加逐码点对原包文本的对拍；
+# 都从原包里读。host 测试经 justfile test-host 显式行跑。
+description = "BerryOS Unicode character database 18.0.0 tables and derived algorithms (normalization, segmentation, simple case): pure no_std"
+license = "Apache-2.0"
+
+[dependencies]
+# 只为把双向类别与括号接成 berry-bidi 的 CharProps（仓内 path 依赖，不是外部件）。
+berry-bidi = { path = "../berry-bidi" }

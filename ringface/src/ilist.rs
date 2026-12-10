@@ -231,7 +231,7 @@ pub fn run_unlink<S: RingStore>(
 
 /// 全环走查重算 Σ（`resync_vruntime_sum` 走查段同构）：先访当前节点、
 /// 后判回 head（§A136 形状）；步数帽执法单源 [`crate::walk_step_cap`]
-/// （W3-Q12——ring_check/dl_on_ring_walk/resync 三处同律）。
+/// （W3-Q12——ring_check/dl_on_ring_walk/dens_on_ring_walk/resync 四处同律）。
 ///
 /// 值投影由闭包注入（host 测任意 u64；sched 侧投 `Task::vruntime`）。
 /// 返回 (步数, 和)；空环 (0, 0)。帽违约/断链 panic（执行器语义——同
@@ -297,7 +297,9 @@ mod tests {
         }
     }
 
-    /// 从 head 走一圈收集访问序（帽 128——RING_WALK_CAP 同值）。
+    /// 从 head 走一圈收集访问序（帽 128——host 测试助手自带的断链护栏，与
+    /// 生产帽 `sched/src/runqueue.rs` 的 `RING_WALK_CAP`（2026-11-24 起为 2048）
+    /// 不同值：本面只走几十节点的合成环，护栏取小值即可）。
     fn walk(st: &mut MapStore, head: Option<usize>) -> Vec<usize> {
         let Some(h) = head else { return Vec::new() };
         let mut v = Vec::new();

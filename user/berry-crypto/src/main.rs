@@ -4,7 +4,8 @@
 //!
 //! 子命令：
 //! - `berry-sign keygen <sk-out> <pk-out>` —— 产 dev 密钥对：sk 文件 32B
-//!   原始私钥（**权限 0600**）、pk 文件 32B（= `ed25519::public_key`）。
+//!   原始私钥（**权限 0600**——文件已在时也把权限收过去）、pk 文件 32B
+//!   （= `ed25519::public_key`）。
 //!   熵源 = /dev/urandom（host 文件，零 crate 依赖）。**dev/test 面纪律**：
 //!   产出的钥匙只用于开发/自检签发，永不用于真签（真签面 = 平台签发，
 //!   随 #77/P3 落）；测试密钥落 /tmp，不落仓。
@@ -70,7 +71,11 @@
 //! `_cpio_entries` 同口径：magic 070701 + 13×hex8、filesize = 域[6]、
 //! namesize = 域[11]（计尾 NUL）、头+名/数据垫 4096（X-3c）、TRAILER!!!
 //! 终止——只提取 `manifest.toml`，不产不改正文（非第二编码器；guest 侧
-//! svcmgr cpio_walk 为第三对读面，仓内既有格局）。
+//! svcmgr cpio_walk 为第三对读面，仓内既有格局）。读面文法与设备侧装载器
+//! `berry-loader::cpio_walk` 对齐：hex8 只收十六进制数字（不收前导 `+`）、
+//! 条目名必须以 NUL 收尾——签名侧比装载侧宽的话，签得出去的东西装不进
+//! 去，同一份归档还多出两种读法。只查到 manifest 那一条为止，其后的条目
+//! 与终止符归装载器。
 //!
 //! ## 定位注（P1 刀界）
 //!
@@ -99,6 +104,7 @@ mod cli {
     use std::fs;
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::process::ExitCode;
 
     use berry_crypto::ed25519;
@@ -179,6 +185,9 @@ mod cli {
     }
 
     /// sk 落盘 0600（dev 纪律：其余权限面不给——OpenOptions mode 执法）。
+    /// `.mode` 只管新建：文件已在（比如上一次 keygen 留下的 0644）时权限原
+    /// 样，私钥就落进一个旁人可读的文件。所以开出来之后、写入之前，再把权限
+    /// 收到 0600——私钥从不在宽权限的文件里待过。
     fn write_secret(path: &str, sk: &[u8; 32]) -> Result<(), String> {
         std::fs::OpenOptions::new()
             .write(true)
@@ -186,6 +195,10 @@ mod cli {
             .truncate(true)
             .mode(0o600)
             .open(path)
+            .and_then(|f| {
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map(|()| f)
+            })
             .and_then(|mut f| std::io::Write::write_all(&mut f, sk))
             .map_err(|e| format!("keygen: sk 写失败 {path}: {e}"))
     }
@@ -439,13 +452,25 @@ mod cli {
     // ---- cpio(newc) 只读走查（模块头注对读声明）----
 
     /// cpio 头 hex8 域解析（域序：0=c_ino … 6=c_filesize, 11=c_namesize）。
+    /// 八个字节逐位解，只收十六进制数字（大小写都收）——与设备侧装载器
+    /// `berry-loader::cpio_walk` 同一文法。不借 `from_str_radix`：它收前导
+    /// `+`，同一份归档在签名侧与装载侧就成了两种读法。
     fn cpio_field(bap: &[u8], off: usize, idx: usize) -> Result<usize, String> {
-        let s = std::str::from_utf8(&bap[off + 6 + idx * 8..off + 6 + (idx + 1) * 8])
-            .map_err(|_| format!("bap: cpio 坏字段 @ {off} 域{idx}"))?;
-        usize::from_str_radix(s, 16).map_err(|_| format!("bap: cpio 坏字段 @ {off} 域{idx}"))
+        let mut v = 0usize;
+        for &c in &bap[off + 6 + idx * 8..off + 6 + (idx + 1) * 8] {
+            let d = match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'f' => c - b'a' + 10,
+                b'A'..=b'F' => c - b'A' + 10,
+                _ => return Err(format!("bap: cpio 坏字段 @ {off} 域{idx}")),
+            };
+            v = v * 16 + d as usize;
+        }
+        Ok(v)
     }
 
     /// .bap 全字节 → manifest.toml 条目切片（借用输入；越界/坏魔数 loud 拒）。
+    /// 条目名以 NUL 收尾（装载器同样执法）：末字节不是 NUL 的名不剥、直接拒。
     fn cpio_manifest(bap: &[u8]) -> Result<&[u8], String> {
         let mut off = 0usize;
         loop {
@@ -463,6 +488,9 @@ mod cli {
             let name_off = off + 110;
             if name_off + namesize > bap.len() {
                 return Err(format!("bap: cpio 名越界 @ {off}"));
+            }
+            if bap[name_off + namesize - 1] != 0 {
+                return Err(format!("bap: cpio 名无尾 NUL @ {off}"));
             }
             let name = &bap[name_off..name_off + namesize - 1]; // 剥尾 NUL
             let data_off = (name_off + namesize + 4095) & !4095; // 头+名垫页（X-3c）
@@ -1188,6 +1216,301 @@ mod cli {
             let _ = write!(s, "{x:02x}");
         }
         s
+    }
+
+    /// cpio 走查器与私钥落盘权限的对抗用例（宿主单测；`selftest` 腿走的是
+    /// 正路，这里的都是正路之外的形）。
+    #[cfg(test)]
+    mod walker_and_key_tests {
+        use super::*;
+
+        /// cpio(newc) 单条目：13 个字段的拼法由 `spell(域号, 值)` 给（测试要拼
+        /// 出 `+0000001` 这类坏字段）。`name` 原样落盘（正规形含尾 NUL）。几
+        /// 何照 mkcpio：头 + 名垫页、数据垫页（4096）。
+        fn entry(name: &[u8], data: &[u8], spell: &dyn Fn(usize, usize) -> String) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"070701");
+            let vals = [
+                7usize,     // c_ino
+                0o100644,   // c_mode
+                0,          // c_uid
+                0,          // c_gid
+                1,          // c_nlink
+                0,          // c_mtime
+                data.len(), // c_filesize（域 6）
+                0,          // c_devmaj
+                0,          // c_devmin
+                0,          // c_rdevmaj
+                0,          // c_rdevmin
+                name.len(), // c_namesize（域 11）
+                0,          // c_check
+            ];
+            for (i, v) in vals.iter().enumerate() {
+                let s = spell(i, *v);
+                assert_eq!(s.len(), 8, "夹具：域 {i} 必须拼成 8 字节");
+                out.extend_from_slice(s.as_bytes());
+            }
+            out.extend_from_slice(name);
+            while out.len() % 4096 != 0 {
+                out.push(0);
+            }
+            out.extend_from_slice(data);
+            while out.len() % 4096 != 0 {
+                out.push(0);
+            }
+            out
+        }
+
+        fn lower() -> impl Fn(usize, usize) -> String {
+            |_, v| format!("{v:08x}")
+        }
+
+        fn manifest_entry(data: &[u8]) -> Vec<u8> {
+            entry(b"manifest.toml\0", data, &lower())
+        }
+
+        fn archive(entries: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = Vec::new();
+            for e in entries {
+                out.extend_from_slice(e);
+            }
+            out.extend_from_slice(&entry(b"TRAILER!!!\0", b"", &lower()));
+            out
+        }
+
+        #[test]
+        fn valid_archives_yield_the_manifest_bytes() {
+            let mf = b"id = \"demo\"\nversion = \"1.0.0\"\n";
+            // ① manifest 在最前。
+            let a = archive(&[manifest_entry(mf)]);
+            assert_eq!(cpio_manifest(&a), Ok(&mf[..]));
+            // ② manifest 在别的条目之后（名长、数据长都不是页的倍数——走垫页几何）。
+            let odd = entry(b"a.bin\0", &vec![0xAB; 4097], &lower());
+            let odd2 = entry(b"dir/x.y.z-w\0", &[1, 2, 3], &lower());
+            let a = archive(&[odd, odd2, manifest_entry(mf)]);
+            assert_eq!(cpio_manifest(&a), Ok(&mf[..]));
+            // ③ 大写十六进制：与装载器同收。
+            let upper = archive(&[entry(
+                b"manifest.toml\0",
+                mf,
+                &|_: usize, v: usize| format!("{v:08X}"),
+            )]);
+            assert_eq!(cpio_manifest(&upper), Ok(&mf[..]));
+            // ④ 空 manifest 取回空切片；两份 manifest 取先到的那份。
+            assert_eq!(cpio_manifest(&archive(&[manifest_entry(b"")])), Ok(&b""[..]));
+            let a = archive(&[manifest_entry(b"first"), manifest_entry(b"second")]);
+            assert_eq!(cpio_manifest(&a), Ok(&b"first"[..]));
+            // 取回的切片借自输入本身。
+            let s = cpio_manifest(&a).unwrap();
+            assert!(s.as_ptr() >= a.as_ptr());
+            assert!(s.as_ptr() as usize + s.len() <= a.as_ptr() as usize + a.len());
+        }
+
+        /// 六号域（filesize）与十一号域（namesize）是走查器读的两个域：八个字
+        /// 节逐位解，只收十六进制数字。`+0000001` 此前经 `from_str_radix` 能过
+        /// ——签名侧认、装载侧（`berry-loader::cpio_walk`）不认。
+        #[test]
+        fn hex_fields_take_hex_digits_only() {
+            let bads = [
+                "+0000001", " 0000001", "0x000001", "0000000g", "0000_001", "-0000001",
+                "0000000\n", "0000000\0",
+            ];
+            for idx in [6usize, 11] {
+                for bad in bads {
+                    let a = archive(&[entry(
+                        b"manifest.toml\0",
+                        b"m",
+                        &|i: usize, v: usize| if i == idx { bad.to_string() } else { format!("{v:08x}") },
+                    )]);
+                    assert_eq!(
+                        cpio_manifest(&a),
+                        Err(format!("bap: cpio 坏字段 @ 0 域{idx}")),
+                        "域 {idx} 拼成 {bad:?}"
+                    );
+                }
+            }
+            // 前面的条目带坏字段：还没走到 manifest 就拒。
+            let a = archive(&[
+                entry(
+                    b"a.bin\0",
+                    b"x",
+                    &|i: usize, v: usize| if i == 6 { "+0000001".to_string() } else { format!("{v:08x}") },
+                ),
+                manifest_entry(b"m"),
+            ]);
+            assert_eq!(cpio_manifest(&a), Err("bap: cpio 坏字段 @ 0 域6".to_string()));
+            // 逐字节穷举（ASCII 段）：域里出现任何一个非十六进制字节都拒；高位
+            // 字节归变体风暴。
+            for c in 0u8..=127 {
+                let hexdigit = c.is_ascii_hexdigit();
+                let a = archive(&[entry(
+                    b"manifest.toml\0",
+                    b"m",
+                    &|i: usize, v: usize| {
+                        if i == 6 {
+                            let mut s = format!("{v:08x}");
+                            // 只动末位：换成任何十六进制数字都还是个小长度（走查照过），
+                            // 换成别的字节就拒——判的只是「是不是十六进制数字」。
+                            s.replace_range(7..8, &(c as char).to_string());
+                            s
+                        } else {
+                            format!("{v:08x}")
+                        }
+                    },
+                )]);
+                assert_eq!(cpio_manifest(&a).is_ok(), hexdigit, "字节 {c:#04x}");
+            }
+        }
+
+        /// 条目名以 NUL 收尾：末字节不是 NUL 的名不剥、拒（装载器同样执法）。
+        #[test]
+        fn names_must_end_with_a_nul() {
+            let a = archive(&[entry(b"manifest.tomlX", b"m", &lower())]);
+            assert_eq!(cpio_manifest(&a), Err("bap: cpio 名无尾 NUL @ 0".to_string()));
+            // 终止符同理：TRAILER!!! 后面跟的不是 NUL，它就不是终止符。
+            let mut a = entry(b"TRAILER!!!X", b"", &lower());
+            a.extend_from_slice(&archive(&[manifest_entry(b"m")]));
+            assert_eq!(cpio_manifest(&a), Err("bap: cpio 名无尾 NUL @ 0".to_string()));
+            // 前面的条目名坏也拒。
+            let a = archive(&[entry(b"a.binY", b"x", &lower()), manifest_entry(b"m")]);
+            assert_eq!(cpio_manifest(&a), Err("bap: cpio 名无尾 NUL @ 0".to_string()));
+            // namesize 多算一个：末字节不是 NUL → 拒。
+            let a = archive(&[entry(b"manifest.toml\0X", b"m", &lower())]);
+            assert_eq!(cpio_manifest(&a), Err("bap: cpio 名无尾 NUL @ 0".to_string()));
+            // 只有 NUL 的空名不是 manifest，跳过去继续找。
+            let a = archive(&[entry(b"\0", b"", &lower()), manifest_entry(b"m")]);
+            assert_eq!(cpio_manifest(&a), Ok(&b"m"[..]));
+        }
+
+        #[test]
+        fn bounds_and_shape_are_loud() {
+            assert_eq!(cpio_manifest(&[]), Err("bap: cpio 头越界 @ 0".to_string()));
+            let a = archive(&[manifest_entry(b"m")]);
+            // 逐前缀截断：数据凑齐（第 4097 字节）之前一律拒，且拒因分三段。
+            for n in 0..a.len() {
+                let r = cpio_manifest(&a[..n]);
+                if n >= 4097 {
+                    assert_eq!(r, Ok(&b"m"[..]), "前缀 {n}");
+                } else {
+                    let want = if n < 110 {
+                        "bap: cpio 头越界 @ 0"
+                    } else if n < 124 {
+                        "bap: cpio 名越界 @ 0"
+                    } else {
+                        "bap: cpio 数据越界 @ 0"
+                    };
+                    assert_eq!(r, Err(want.to_string()), "前缀 {n}");
+                }
+            }
+            // 坏魔数；070702 装载器认、签名侧不认（更严，保持）。
+            let mut bad = a.clone();
+            bad[5] = b'2';
+            assert_eq!(cpio_manifest(&bad), Err("bap: cpio 坏魔数 @ 0".to_string()));
+            let mut bad = a.clone();
+            bad[0] = b'x';
+            assert_eq!(cpio_manifest(&bad), Err("bap: cpio 坏魔数 @ 0".to_string()));
+            // 名长为 0。
+            let zero = archive(&[entry(
+                b"manifest.toml\0",
+                b"m",
+                &|i: usize, v: usize| if i == 11 { "00000000".to_string() } else { format!("{v:08x}") },
+            )]);
+            assert_eq!(cpio_manifest(&zero), Err("bap: cpio 名长非法 @ 0".to_string()));
+            // 只有终止符；终止符之后的条目不看。
+            assert_eq!(cpio_manifest(&archive(&[])), Err("bap: 缺 manifest.toml 条目".to_string()));
+            let mut after = archive(&[]);
+            after.extend_from_slice(&manifest_entry(b"m"));
+            assert_eq!(cpio_manifest(&after), Err("bap: 缺 manifest.toml 条目".to_string()));
+        }
+
+        /// 变体风暴：对一份合法归档随机改字节、随机截短，走查器只给 Ok 或
+        /// Err，零 panic；Ok 时取回的切片落在输入之内。
+        #[test]
+        fn storm_never_panics() {
+            let mut r = 0x5A17_0001u64;
+            let mut next = || {
+                r ^= r << 13;
+                r ^= r >> 7;
+                r ^= r << 17;
+                r
+            };
+            let base = archive(&[
+                entry(b"a.bin\0", &vec![0x5A; 5000], &lower()),
+                manifest_entry(&vec![0x7A; 3000]),
+                entry(b"z\0", b"tail", &lower()),
+            ]);
+            let want: Vec<u8> = vec![0x7A; 3000];
+            // 原样：取回的正是第二份条目的数据。
+            assert_eq!(cpio_manifest(&base), Ok(&want[..]));
+            let off = {
+                let s = cpio_manifest(&base).unwrap();
+                s.as_ptr() as usize - base.as_ptr() as usize
+            };
+            assert_eq!(off, 16384, "夹具：a.bin 条目占 0..12288，manifest 数据在其名垫页之后");
+            let mut ok_n = 0usize;
+            let (mut truncated, mut touched) = (0usize, 0usize);
+            for _ in 0..20_000 {
+                let mut b = base.clone();
+                // 每件至少改一个字节（只动终止单之后的字节时照样取得到 manifest）。
+                let hits = 1 + (next() % 4) as usize;
+                for _ in 0..hits {
+                    let i = (next() as usize) % b.len();
+                    b[i] = (next() & 0xFF) as u8;
+                }
+                if next() % 4 == 0 {
+                    b.truncate((next() as usize) % (b.len() + 1));
+                    truncated += 1;
+                }
+                if hits > 0 {
+                    touched += 1;
+                }
+                match cpio_manifest(&b) {
+                    Ok(s) => {
+                        ok_n += 1;
+                        assert!(s.as_ptr() >= b.as_ptr());
+                        assert!(s.as_ptr() as usize + s.len() <= b.as_ptr() as usize + b.len());
+                        assert_eq!(s, &b[off..off + s.len()], "取回的切片就是输入里对应那段");
+                    }
+                    Err(_) => {}
+                }
+            }
+            // 不是空转：改到终止单之后的字节时原样取回，改坏了前段的拒。
+            assert!(ok_n > 100, "取到过 manifest：{ok_n}");
+            assert!(truncated > 1_000 && touched > 1_000, "截短 {truncated} 改字节 {touched}");
+        }
+
+        /// keygen：私钥文件不论原先是宽是窄，私钥写进去之前权限先收到 0600。
+        #[test]
+        fn keygen_keeps_the_secret_file_at_0600_even_when_it_already_exists() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = std::env::temp_dir().join(format!("berry-sign-keytest-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let sk = dir.join("sk.bin");
+            let pk = dir.join("pk.bin");
+            let (sk, pk) = (sk.to_str().unwrap(), pk.to_str().unwrap());
+            let mode = |p: &str| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            // ① 新建：0600。
+            cmd_keygen(sk, pk).unwrap();
+            assert_eq!(mode(sk), 0o600);
+            let first = std::fs::read(sk).unwrap();
+            assert_eq!(first.len(), 32);
+            // ② 文件已在、旁人可读：私钥落盘后文件必须是 0600，且确实换成了新钥。
+            for wide in [0o644u32, 0o666, 0o640] {
+                std::fs::write(sk, [0u8; 32]).unwrap();
+                std::fs::set_permissions(sk, std::fs::Permissions::from_mode(wide)).unwrap();
+                cmd_keygen(sk, pk).unwrap();
+                assert_eq!(mode(sk), 0o600, "原先 {wide:o}");
+                let k = std::fs::read(sk).unwrap();
+                assert_eq!(k.len(), 32);
+                assert_ne!(k, vec![0u8; 32], "覆盖掉了旧内容");
+                let mut sk32 = [0u8; 32];
+                sk32.copy_from_slice(&k);
+                assert_eq!(std::fs::read(pk).unwrap(), ed25519::public_key(&sk32));
+            }
+            assert_ne!(std::fs::read(sk).unwrap(), first, "两次 keygen 不是同一把钥");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
 }

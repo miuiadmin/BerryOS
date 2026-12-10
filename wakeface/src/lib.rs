@@ -42,6 +42,12 @@
 //! cell 的原子读写物理臂）、`TLB_SEEN`/`UNKNOWN_SEEN`/`SGI_SEEN` 到达计数
 //! （AtomicU32——G1.5 快照合并面）、`cpu_id` 拓扑槽收敛尾槽的防御臂——本面
 //! 只钉「号怎么归源、保存值域怎么判、槽怎么钳」，不钉「原子怎么打」。
+//!
+//! 姊妹面（文末）：GICv2 分发器寄存器位域四则——[`banks_of`]/[`top_intid_of`]/
+//! [`prio_bits_of`]/[`prio_mask_of`]。与归因面同属 GIC INTID 号域，HAL `gic.rs`
+//! 消费同一函数（内核补全计划：GIC 按 bank 初始化与优先级位宽探测）；位宽探测
+//! 的牙只在本面的 `gic_tests`（QEMU 的 GICv2 实现八位优先级，目标机上探测与
+//! 写死八位不可分）。
 
 #![cfg_attr(not(test), no_std)]
 
@@ -173,6 +179,129 @@ pub fn restore_valid(saved: u8) -> bool {
 #[inline]
 pub fn slot_index(src: u8) -> usize {
     (src as usize).min(SLOTS - 1)
+}
+
+// ---- GICv2 分发器寄存器位域（内核补全计划——GIC 按 bank 初始化与优先级位宽
+// ---- 探测）。与归因链同属 GIC INTID 号域的姊妹面：HAL `gic.rs` 消费同一函数
+// ---- （零第二实现），位宽探测的牙只在下面的 host 钉板——QEMU 的 GICv2 实现
+// ---- 八位优先级，探测与写死八位在目标机上不可分。----
+
+/// 分发器寄存器组数：`GICD_TYPER.ITLinesNumber` 加一（每组 32 条中断），封顶
+/// 32（GICv2 至多 1020 条）。恒不小于 1。
+pub const fn banks_of(it_lines_number: u32) -> usize {
+    let banks = (it_lines_number as usize).saturating_add(1);
+    if banks > 32 {
+        32
+    } else {
+        banks
+    }
+}
+
+/// GICv2 的 INTID 上界：1020 到 1023 是保留号，其优先级字节读作零、写入无效——
+/// 优先级探测的落点不得落进去。
+pub const TOP_INTID_CAP: usize = 1019;
+
+/// `banks` 组覆盖的末位 INTID（最高一组的最高位——初始化后必被清掉的「未使用
+/// SPI」，ktest 样本与优先级探测的落点）。32 组时末位是保留号 1023，夹到
+/// [`TOP_INTID_CAP`]。`banks` 须不小于 1（[`banks_of`] 的值域）。
+pub const fn top_intid_of(banks: usize) -> usize {
+    let top = 32 * banks - 1;
+    if top > TOP_INTID_CAP {
+        TOP_INTID_CAP
+    } else {
+        top
+    }
+}
+
+/// 优先级实现位数：向优先级字节写全 1 后的读回值里前导 1 的个数（架构规定未实现
+/// 的低位读作零）。读回全零不可能是合法位宽（架构至少实现四位）——视作病态、按
+/// 八位：掩码取 `0xFF` 即全放行，与写死八位同值，不把全部中断挡在阈值之外。
+pub const fn prio_bits_of(readback: u8) -> u32 {
+    let mut n = 0u32;
+    let mut bit = 7i32;
+    while bit >= 0 && (readback >> bit) & 1 == 1 {
+        n += 1;
+        bit -= 1;
+    }
+    if n == 0 {
+        8
+    } else {
+        n
+    }
+}
+
+/// 优先级掩码：实现的最高 `bits` 位全 1（架构口径——八位 `0xFF`、五位 `0xF8`；
+/// 写入 `GICC_PMR` 与各中断优先级字节前相与，未实现低位归零）。`bits` 超域（0
+/// 或大于 8）按八位。
+pub const fn prio_mask_of(bits: u32) -> u8 {
+    let n = if bits == 0 || bits > 8 { 8 } else { bits };
+    ((0xFFu16 << (8 - n)) & 0xFF) as u8
+}
+
+#[cfg(test)]
+mod gic_tests {
+    use crate::*;
+
+    // ---- 组数与末位 INTID ----
+
+    #[test]
+    fn banks_of_adds_one_and_caps_at_32() {
+        assert_eq!(banks_of(0), 1);
+        assert_eq!(banks_of(5), 6);
+        assert_eq!(banks_of(31), 32);
+        // 超出 5 位域的输入封顶 32（不回绕成小数）。
+        assert_eq!(banks_of(32), 32);
+        assert_eq!(banks_of(63), 32);
+        assert_eq!(banks_of(u32::MAX), 32);
+    }
+
+    #[test]
+    fn top_intid_is_last_bit_of_last_bank() {
+        assert_eq!(top_intid_of(1), 31);
+        // 六组（192 条）：末位 INTID 191。
+        assert_eq!(top_intid_of(6), 191);
+        // 31 组覆盖到 991；32 组的末位是保留号 1023，夹到 1019。
+        assert_eq!(top_intid_of(31), 991);
+        assert_eq!(top_intid_of(32), 1019);
+        // 全域自洽：31 组以内末位 INTID 落在最高一组的最高位；任何组数都不过保留号。
+        for b in 1..=31usize {
+            let top = top_intid_of(b);
+            assert_eq!(top / 32, b - 1);
+            assert_eq!(top % 32, 31);
+        }
+        for b in 1..=32usize {
+            assert!(top_intid_of(b) <= TOP_INTID_CAP);
+        }
+    }
+
+    // ---- 优先级位宽与掩码 ----
+
+    #[test]
+    fn prio_bits_counts_leading_ones() {
+        assert_eq!(prio_bits_of(0xFF), 8);
+        assert_eq!(prio_bits_of(0xFC), 6);
+        assert_eq!(prio_bits_of(0xF8), 5);
+        assert_eq!(prio_bits_of(0xE0), 3);
+        // 病态读回（全零）按八位——掩码 0xFF 全放行，不把中断挡在阈值外。
+        assert_eq!(prio_bits_of(0x00), 8);
+        // 最高位为 0 的读回同样是病态（合法实现的前导 1 自最高位起）：前导段为
+        // 空 → 按八位。
+        assert_eq!(prio_bits_of(0x7F), 8);
+        assert_eq!(prio_bits_of(0x01), 8);
+    }
+
+    #[test]
+    fn prio_mask_keeps_top_bits() {
+        assert_eq!(prio_mask_of(8), 0xFF);
+        assert_eq!(prio_mask_of(5), 0xF8);
+        // 位宽—掩码—位宽闭环：掩码的前导 1 恰是位宽本身。
+        for n in 1..=8u32 {
+            assert_eq!(prio_bits_of(prio_mask_of(n)), n, "bits={n}");
+        }
+        // 超域按八位。
+        assert_eq!(prio_mask_of(0), 0xFF);
+        assert_eq!(prio_mask_of(9), 0xFF);
+    }
 }
 
 #[cfg(test)]

@@ -40,6 +40,8 @@ pub const HEADER_LEN: usize = 16;
 pub const NODE_LEN: usize = 24;
 /// 节点数上限（单页 4KiB 内自含：16+24*40+payload ≈ 1KiB）。
 pub const MAX_NODES: usize = 40;
+/// payload 区容量（字节）。
+pub const PAYLOAD_CAP: usize = 1024;
 
 /// 节点类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +80,7 @@ pub struct SceneNode {
 pub struct SceneIr {
     pub nodes: [SceneNode; MAX_NODES],
     pub node_count: u16,
-    pub payload: [u8; 1024],
+    pub payload: [u8; PAYLOAD_CAP],
     pub payload_len: u32,
 }
 
@@ -92,7 +94,7 @@ impl SceneIr {
                 payload_off: 0, payload_len: 0,
             }; MAX_NODES],
             node_count: 0,
-            payload: [0; 1024],
+            payload: [0; PAYLOAD_CAP],
             payload_len: 0,
         }
     }
@@ -151,7 +153,14 @@ impl SceneIr {
         out
     }
 
-    /// 反序列化+全验证（compositor 侧消费前必过）。
+    /// 反序列化+全验证（compositor 侧消费前必过）。畸变包一律返 None、不 panic
+    /// （设计 §4.1：畸变数据直接丢弃，严禁导致渲染器崩溃）。验四道：头（魔数、
+    /// 版本、节点数 ≤ [`MAX_NODES`]、payload 长度 ≤ [`PAYLOAD_CAP`]、总长恰等）；
+    /// 节点类型合法；每个节点的子节点区间 `[child_start, child_start +
+    /// child_count)` 落在 `[0, node_count)` 内；每个节点的 payload 区间
+    /// `[payload_off, payload_off + payload_len)` 落在 `[0, payload_len)` 内。
+    /// 过了这四道，按节点里的下标取子节点、切 payload 都不会越界。区间和都按
+    /// 宽于字段的类型算——两个 u16 / u32 加起来不回绕成小数。
     pub fn deserialize(bytes: &[u8]) -> Option<SceneIr> {
         if bytes.len() < HEADER_LEN {
             return None;
@@ -169,6 +178,9 @@ impl SceneIr {
             return None;
         }
         let pl = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if pl as usize > PAYLOAD_CAP {
+            return None;
+        }
         let expected = HEADER_LEN + NODE_LEN * nc as usize + pl as usize;
         if bytes.len() != expected {
             return None;
@@ -194,6 +206,13 @@ impl SceneIr {
             n.child_count = u16::from_be_bytes([bytes[base + 14], bytes[base + 15]]);
             n.payload_off = u32::from_be_bytes([bytes[base + 16], bytes[base + 17], bytes[base + 18], bytes[base + 19]]);
             n.payload_len = u16::from_be_bytes([bytes[base + 20], bytes[base + 21]]);
+            // 引用不越界。
+            if u32::from(n.child_start) + u32::from(n.child_count) > u32::from(nc) {
+                return None;
+            }
+            if u64::from(n.payload_off) + u64::from(n.payload_len) > u64::from(pl) {
+                return None;
+            }
         }
         let payload_start = HEADER_LEN + NODE_LEN * nc as usize;
         ir.payload[..pl as usize].copy_from_slice(&bytes[payload_start..]);
@@ -269,5 +288,120 @@ mod tests {
         assert_eq!(bytes[0..4], [0x53, 0x43, 0x49, 0x52]); // "SCIR"
         assert_eq!(&bytes[4..6], &[0, 1]); // version 1
         assert_eq!(&bytes[6..8], &[0, 2]); // 2 nodes
+    }
+
+    // ---- 畸变包：声称的 payload 长度过容量、节点引用悬空、随机字节流 ----
+
+    /// 节点 i 的 `field` 字段在字节流里的位置（节点定长 24 字节：child_start 在
+    /// +12、child_count 在 +14、payload_off 在 +16、payload_len 在 +20）。
+    fn node_field(bytes: &mut [u8], node: usize, field: usize) -> &mut [u8] {
+        &mut bytes[HEADER_LEN + NODE_LEN * node + field..]
+    }
+
+    /// 回归：payload 长度声称超过 1024 字节的容量，而字节流真有那么长——总长核对
+    /// 通过，此前最后一步往定长区里拷贝时越界 panic（合成器一侧就是渲染器崩溃）。
+    /// 现在整包拒；恰到容量则收。
+    #[test]
+    fn oversized_payload_len_is_rejected_not_panicking() {
+        let mut bytes = sample_scene().serialize();
+        bytes[8..12].copy_from_slice(&1025u32.to_be_bytes());
+        bytes.resize(HEADER_LEN + 2 * NODE_LEN + 1025, 0);
+        assert!(SceneIr::deserialize(&bytes).is_none(), "payload 长度 1025 > 容量 1024");
+        let mut full = sample_scene().serialize();
+        full[8..12].copy_from_slice(&(PAYLOAD_CAP as u32).to_be_bytes());
+        full.resize(HEADER_LEN + 2 * NODE_LEN + PAYLOAD_CAP, 0);
+        let ir = SceneIr::deserialize(&full).unwrap();
+        assert_eq!(ir.payload_len as usize, PAYLOAD_CAP);
+        assert_eq!(ir.serialize(), full, "满容量的场景往返同字节串");
+        // u32 顶值：总长核对就拒；声称的长度再大也不在加法上回绕。
+        let mut huge = sample_scene().serialize();
+        huge[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(SceneIr::deserialize(&huge).is_none());
+    }
+
+    /// 节点里的引用不越界：子节点区间落在节点表 `[0, 2)` 内，payload 区间落在
+    /// `[0, 12)` 内——边界上收、过一格整包拒。样例场景里根节点（0 号）的子节点
+    /// 是 `[1, 2)`，文本节点（1 号）没有子节点、payload 是 `[0, 12)`。
+    #[test]
+    fn dangling_child_and_payload_refs_are_rejected() {
+        let plain = sample_scene().serialize();
+        assert!(SceneIr::deserialize(&plain).is_some(), "基准场景过");
+        const START: usize = 12;
+        const COUNT: usize = 14;
+        const OFF: usize = 16;
+        const LEN: usize = 20;
+        // ([(节点, 字段, 写入的值)], 该不该过)。字段 2 字节（u16）或 4 字节（u32），
+        // 取写入值的低位。
+        let cases: [&[(usize, usize, u32)]; 13] = [
+            &[(1, START, 1)], // 文本：空区间 [1,1)
+            &[(1, START, 2)], // 文本：空区间 [2,2)——恰在表尾
+            &[(1, START, 3)], // 文本：起在表外
+            &[(1, START, 65535)], // 65535 + 0：不按 u16 算
+            &[(1, START, 65535), (1, COUNT, 65535)], // 65535 + 65535
+            &[(0, COUNT, 1)], // 根：[1,2)，原样
+            &[(0, COUNT, 2)], // 根：[1,3) 过一格
+            &[(1, START, 1), (1, COUNT, 1)], // 文本：[1,2)
+            &[(1, OFF, 1)], // payload [1,13) 过一格
+            &[(1, OFF, 12), (1, LEN, 0)], // 空 [12,12)：恰在尾上
+            &[(1, OFF, 13), (1, LEN, 0)], // 空区间起在尾外
+            &[(1, OFF, u32::MAX), (1, LEN, 1)],
+            &[(1, OFF, u32::MAX), (1, LEN, 65535)], // u32 顶值 + 65535
+        ];
+        let accept = [true, true, false, false, false, true, false, true, false, true, false, false, false];
+        for (writes, want) in cases.iter().zip(accept) {
+            let mut bytes = plain.clone();
+            for (node, field, value) in writes.iter() {
+                let width = if *field == OFF { 4 } else { 2 };
+                node_field(&mut bytes, *node, *field)[..width]
+                    .copy_from_slice(&value.to_be_bytes()[4 - width..]);
+            }
+            assert_eq!(SceneIr::deserialize(&bytes).is_some(), want, "写入 {writes:?}");
+        }
+    }
+
+    /// 随机字节流两万条：从不 panic；头合法、总长恰等的那些走到引用核查，收下来
+    /// 的再序列化还能原样读回。
+    #[test]
+    fn random_streams_never_panic() {
+        struct XorShift(u32);
+        impl XorShift {
+            fn next(&mut self) -> u32 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                self.0 = x;
+                x
+            }
+        }
+        let mut rng = XorShift(0x9E37_79B9);
+        let mut accepted = 0usize;
+        for round in 0..20_000u32 {
+            let nc = (rng.next() % (MAX_NODES as u32 + 8)) as u16; // 有时过帽
+            let pl = rng.next() % 3000; // 有时过容量
+            let expected = HEADER_LEN + NODE_LEN * nc as usize + pl as usize;
+            let len = if round % 2 == 0 { expected } else { HEADER_LEN + (rng.next() % 80) as usize };
+            let mut bytes = Vec::new();
+            for _ in 0..len {
+                bytes.push(rng.next() as u8);
+            }
+            if bytes.len() >= HEADER_LEN && round % 4 != 3 {
+                // 四分之三：魔数与版本合法，往下走。
+                bytes[0..4].copy_from_slice(&MAGIC.to_be_bytes());
+                bytes[4..6].copy_from_slice(&VERSION.to_be_bytes());
+                bytes[6..8].copy_from_slice(&nc.to_be_bytes());
+                bytes[8..12].copy_from_slice(&pl.to_be_bytes());
+            }
+            if let Some(ir) = SceneIr::deserialize(&bytes) {
+                accepted += 1;
+                for i in 0..ir.node_count as usize {
+                    let n = &ir.nodes[i];
+                    assert!(u32::from(n.child_start) + u32::from(n.child_count) <= u32::from(ir.node_count));
+                    assert!(u64::from(n.payload_off) + u64::from(n.payload_len) <= u64::from(ir.payload_len));
+                }
+                assert_eq!(SceneIr::deserialize(&ir.serialize()), Some(ir), "第 {round} 条：收下的往返不变");
+            }
+        }
+        assert!(accepted >= 20, "总得有过了全部四道的：{accepted}");
     }
 }

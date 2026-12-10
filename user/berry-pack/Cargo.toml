@@ -1,0 +1,17 @@
+[package]
+name = "berry-pack"
+version.workspace = true
+edition = "2021"
+# backup-sync §二（.agents/plans/backup-sync/design.md 契约二「客户端零知识
+# 端到端加密增量备份契约」）：内容定义分块去重加密库的纯核。首刀 = 分块级——
+# 滚动哈希加归一化切点的内容定义分块器（FastCDC 一族），均值 64KiB 为契约
+# 钉值，流式喂入、不缓存已切块，抗插入移位。家族形态照 berry-aiproto（纯
+# 函数、零 unsafe、零依赖、零 IO、零分配）：`cfg_attr(not(test), no_std)`：
+# 库本体 no_std（workspace none-target 全量构建可编），test 构建放开 std 仅
+# 为测试挂具；不碰内核、ABI、外部依赖与哈希加密原语。消费 = backupd 备份
+# 流（后续刀；本刀纯新增不动消费面）。host 测试经 justfile test-host 显式
+# 行跑。
+description = "BerryOS content-defined chunking dedup encryption core: FastCDC-style chunker (backup-sync contract 2)"
+license = "Apache-2.0"
+
+[dependencies]

@@ -12,7 +12,15 @@
 //!   socket 腿消费）；
 //! - **A3-2 桩批转真**：socket/connect/bind/listen/accept(+4)/send/recv/
 //!   setsockopt/getsockopt 真身（RPC 底座 = bsh netd_rpc 移植——严格
-//!   串行、超时不重发、netd gift = crt0 GIFT_H[4]）；
+//!   串行、超时不重发、共享端 = crt0 GIFT_H[4]）；
+//! - **端点登记（私有应答通道 1b/2a）**：进程首个 netd RPC 入口经
+//!   [`netd_ep`] 取端点——向共享端发 ATTACH 登记一个私有端点，登记
+//!   成功后本进程的 RPC 走私有客户端端（应答发来料端点，别的进程读不
+//!   走）；建制失败累计、登记帽到、ATTACH 被拒（BAD、FULL、NODEV）或 RPC
+//!   连续放弃则入回退态走共享端（即此前行为）。登记状态机纯逻辑在 berry-fsclient `AttachFsm`。
+//!   Private 态下一次 RPC 放弃即欠下一道 SYNC 栅栏：欠账清掉之前，每次
+//!   RPC 入口先在该 RPC 自己的帽内等到栅栏应答才发请求（[`netd_gate`]），
+//!   等不到这一次就不发——放弃的那条 RPC 的陈应答不会被下一条捡到。
 //! - getaddrinfo/freeaddrinfo 真实现（IP 字面量快路 + **DNS 慢路**
 //!   （A4-2）：miss → 预检本地拒 → netd `OP_DNS_QUERY` RPC → 错码
 //!   全表（ST_TIMEOUT → EAI_AGAIN）；netd gift 缺席 = 静默门
@@ -25,7 +33,10 @@
 //!   不静默连到别处）；bind/listen 的本地地址同理忽略（单网卡单址）。
 //! - **无命名出站连接**：「Open 携 sid = 形域外」（vnet serve 域执法）
 //!   ——connect 走 legacy session-0（vnet `sess` 单例，**系统同时至多一个
-//!   客户端会话**，二连 ST_BUSY → EIO）。session-0 无 POLL/DRAIN 面：
+//!   客户端会话**，二连由 vnet ST_BUSY → EBUSY 收口：会话位被占，
+//!   不是链断；在席会话可接管（Closed / CloseWait）时 vnet 先腾位，
+//!   不答 BUSY；libc 侧有界重试至多 3 次、间隔 1s 后把 EBUSY 交给调用
+//!   方）。session-0 无 POLL/DRAIN 面：
 //!   客户端收 = legacy RT 应答随行回显入槽缓冲（`RESIDUE`），recv 缓冲
 //!   空时恒 EAGAIN（独立阻塞收留 v2 协议）；「每写必回等长应答」对端
 //!   （echo/回显族）上 POSIX 写读流同构可用。
@@ -50,28 +61,44 @@
 //!   （`TCP_PIPE_K`=3：K 个 RT op 在途、应答按尾随 seq 配对收割、陈值
 //!   弃、BUSY 同 seq 退避重发——八 op 对外语义零漂移，纯实现面；DNS/
 //!   慢 op/Server 臂保持严格串行 v1 形）；connect 恒阻塞至握手帽（无
-//!   EINPROGRESS 谎报面）。
+//!   EINPROGRESS 谎报面）。私有端点上一窗一批至多 K 条；回退态的共享端
+//!   一批一条（不一次吃走邻居的应答）。
+//!
+//! ## 应答归属（私有应答通道 1b 之后的边界）
+//!
+//! 共享 netd 应答队列是多读者单队列、应答无关联号、唤醒广播。登记端点
+//! 之间这条债已闭合：登记成功的进程只在私有端点上收自己的应答，RPC
+//! 放弃后的陈应答由 SYNC 栅栏（[`netd_ep_sync`]）挡在下一条 RPC 之前。
+//! 回退态（`AttachState::Shared`——建制失败累计、登记帽到、ATTACH 被拒、
+//! RPC 连续放弃）与旧二进制如旧：仍走共享端，同形陈应答不可辨、邻居应答互劫、
+//! 弃置越界即 EIO。
 //!
 //! 本模块无 host 测试（berry-tls 先例：libc 同名符号在 host 测试二进制
 //! 对 libSystem 符号插入劫自旋——test-host recipe 注释）；纯函数面
-//! （错码映射/revents 映射/容量钉板）在 berry-fsclient，钉板全走编译期
-//! const assert + fsclient host 测双执法。
+//! （错码映射/revents 映射/容量钉板/端点登记状态机）在 berry-fsclient，
+//! 钉板全走编译期 const assert + fsclient host 测双执法。
+
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::{c_char, c_int, c_void, ssize_t};
 use berry_fsclient::{
-    poll_revents, sock_domain_err, sock_rpc_errno, dns_name_ok, dns_rpc_eai, EpollCtlErr,
+    poll_revents, sock_domain_err, sock_rpc_errno, dns_name_ok, dns_rpc_eai, dns_cap_covers_svc,
+    DNS_CLIENT_CAP_NS, ATTACH_REG_CAP_NS, ATTACH_RPC_TIMEOUT_MAX, ATTACH_SETUP_FAIL_MAX,
+    ATTACH_SYNC_CAP_NS, EpollCtlErr,
     EpollTable, SockDomErr, SockEntry, SockKind, SockOp, SocketTable, AF_INET, EPOLLERR, EPOLLHUP,
     EPOLL_CTL_DEL, EPOLL_FD_BASE, EPOLL_FD_MAX, IPPROTO_TCP, POLLERR, POLLHUP, POLLIN, POLLOUT,
     SOCK_FD_BASE, SOCK_FD_MAX, SOCK_STREAM, parse_ipv4, EADDRINUSE, EAGAIN, EAI_AGAIN, EAI_NONAME,
-    EIO, EINVAL, ENODEV, EPIPE, ETIMEDOUT,
+    EBUSY, EIO, EINVAL, ENODEV, EPIPE, ETIMEDOUT,
+    AttachDiag, AttachEvent, AttachFsm, AttachState,
 };
 use berry_netdproto as ndp;
 use berry_sys::{
-    berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close,
-    berry_handle_duplicate, berry_object_wait_one, berry_thread_sleep, berry_vmo_commit,
-    berry_vmo_create, berry_vmo_read, berry_vmo_write, BERRY_ERR_AGAIN, BERRY_ERR_BUSY,
-    CLOCK_MONOTONIC, Handle, RIGHT_READ, RIGHT_TRANSFER, RIGHT_WRITE, SIGNAL_READABLE,
-    SIGNAL_WRITABLE,
+    berry_channel_create, berry_channel_recv, berry_channel_recv_n, berry_channel_send,
+    berry_clock_read, berry_handle_close, berry_handle_duplicate, berry_object_wait_one,
+    berry_thread_sleep, berry_vmo_commit, berry_vmo_create, berry_vmo_read, berry_vmo_write,
+    BERRY_ERR_AGAIN, BERRY_ERR_BUSY, CLOCK_MONOTONIC, Handle, RIGHT_READ, RIGHT_TRANSFER,
+    RIGHT_WRITE, SIGNAL_READABLE, SIGNAL_WRITABLE, RecvNSlot, RECV_N_HANDLES_MAX, RECV_N_MAX,
+    RECV_N_PAYLOAD_LEN, RECV_N_SLOT_STRIDE,
 };
 
 // —— 字节序四件（`arpa/inet.h`；小端 AArch64 上 to_be/from_be = 字节
@@ -180,6 +207,7 @@ const _: () = {
     assert!(ENODEV == crate::ENODEV as i32);
     assert!(EADDRINUSE == crate::EADDRINUSE as i32);
     assert!(ETIMEDOUT == crate::ETIMEDOUT as i32);
+    assert!(EBUSY == crate::EBUSY as i32);
     // EAI 面（A4-2 DNS 档映射锚——getaddrinfo 直接返回码，非 errno）。
     assert!(EAI_NONAME == crate::EAI_NONAME as i32);
     assert!(EAI_AGAIN == crate::EAI_AGAIN as i32);
@@ -202,11 +230,32 @@ const GW_ADDR_HOST: u32 = 0x0A00_0202;
 
 /// 快 op 收侧帽（LISTEN/ACCEPT/POLL/DRAIN——bsh netd_rpc 同口径 10s）。
 const CAP_FAST_NS: u64 = 10_000_000_000;
-/// 慢 op 收侧帽（OPEN/RT/CLOSE——vnet 内帽 60s + 余量 30s（S-2b §5.4 整族
-/// ×2）：「服务慢 ≠ 服务死」，P6 A-6 纪律）。
+/// 慢 op 收侧帽（OPEN/RT/CLOSE——vnet 内帽 RT 60s、OPEN 20s，对 60s 档余量
+/// 30s（S-2b §5.4 整族 ×2）：「服务慢 ≠ 服务死」，P6 A-6 纪律）。例外是
+/// legacy CLOSE：vnet 侧是收口环 60s 加 shutdown 60s 两段，最坏 120s，长于
+/// 本帽——close() 在 90s 处带着放弃返回，会话由 vnet 在其后收掉；Private
+/// 态下这次放弃欠一道栅栏，其后的 RPC 在入口闸里等到 vnet 答出 SYNC 才发
+/// （SYNC 排在 CLOSE 之后）。svcmgr 自验的 CLOSE 帽是 150s（其
+/// `TCPS_CLOSE_CAP` 头注）。
 const CAP_SLOW_NS: u64 = 90_000_000_000;
-/// 阻塞循环轮询节拍（accept-wait/data-wait——bsh evs 1s 同款）。
+/// 两帽的 fsclient 镜像（私有应答通道 1b/2a）：登记帽取 CAP_SLOW 同值、
+/// SYNC 栅栏帽取 CAP_FAST 同值——裁决单定值，状态机 crate 立值、本侧
+/// const assert 双执法（DNS_CLIENT_CAP_NS 同款纪律：两处任一漂移编译期
+/// 炸响）。
+const _: () = assert!(ATTACH_REG_CAP_NS == CAP_SLOW_NS);
+const _: () = assert!(ATTACH_SYNC_CAP_NS == CAP_FAST_NS);
+/// DNS 慢路收侧帽不取 CAP_FAST（10s < vnet DNS_CAP_NS 20s 服务帽——
+/// 「服务帽 < client 帽」A-8c 纪律在 libc 第二客户端面漏接线），单源
+/// fsclient [`DNS_CLIENT_CAP_NS`]；本侧 const assert 双执法镜像关系。
+const _: () = assert!(dns_cap_covers_svc(DNS_CLIENT_CAP_NS));
+/// 阻塞循环轮询节拍（accept-wait/data-wait——bsh evs 1s 同款；connect 的
+/// EBUSY 重试间隔同此节拍）。
 const POLL_TICK_NS: u64 = 1_000_000_000;
+
+/// connect 得 EBUSY 的有界重试次数（私有应答通道 1b-5）：至多 3 次——
+/// vnet 对在席且不可接管的会话答 ST_BUSY，等的是在席连接自己收口；重试
+/// 尽仍忙即把 EBUSY 交给调用方。
+const CONNECT_EBUSY_RETRIES: u32 = 3;
 
 /// Client 臂 BUSY 全局帽（F87 liveness 收口）：单 op 自首次 ST_BUSY 起持续
 /// 背压超此时长 → bail EIO。对齐 vnet 侧 op 帽 TCPS_RT_CAP_NS=60s 的语义
@@ -231,60 +280,533 @@ fn sleep_tick() {
     }
 }
 
-/// 严格串行 RPC 的线上层（A2-3 底座；四刀 P2 拆 issue/harvest 两壳）：
-/// encode 产物字节 → send（满队 -EBUSY 阻塞等 WRITABLE 重试）→ 应答阻塞
-/// 帽等 READABLE → recv 原长。**超时不重发**：晚到应答滞留队列毒化下一
-/// 请求是 v1 设计面——四刀起 Client 臂 K 窗（[`sock_send`]）用 seq 配对
-/// 收割（陈值 = seq ∉ 在途集即弃），本单发壳供 DNS/OPEN/CLOSE/慢 op/
-/// Server 臂保持 v1 严格串行。**五刀①（2026-11-17）**：共享通道漂应答
-/// 的毒化面收口——K 窗与单发壳（[`netd_rpc_raw_valid`] 消费面）对非本
-/// 请求形状的外来消息弃置续收（帽内 ≤[`FOREIGN_DROP_MAX`] 条，弃置即
-/// 消费出通道）；同形陈应答（v1 无关联号）仍不可辨——bail 弃留的兄弟
-/// op 迟到应答每具误伤恰一次（跨套接字面，survey F147 口径），dup 通道
-/// 多消费者全偿归 wave10/14 债。netd gift 缺席（netd_h()==0）与链断
-/// 同返 None（调用方按 op 定 errno——gift 面由公开入口先查，此处 None 即
-/// 链断面）。A4-2 抽出：TcpSReq 包装层（[`netd_rpc`]）与 DNS 请求层
-/// （[`dns_query`]——请求形态非 TcpSReq）共用同一线上协议。
-fn netd_rpc_raw(req: &[u8], cap_ns: u64, rep: &mut [u8]) -> Option<usize> {
-    netd_rpc_issue(req)?;
-    netd_rpc_harvest(cap_ns, rep)
-}
-
 /// 外来应答弃置界（五刀①）：单发壳/K 窗收割弹出的消息若非本请求形状
 /// （他请求的迟到应答——共享 netd 通道 wave10/14 已知债的活性面，
 /// 2026-11-17 复现靴活体实证），弃置续收而非立即 EIO——帽内至多
 /// [`FOREIGN_DROP_MAX`] 条，超出 = 真病面（洪泛/协议破缺）loud 返 None。
 /// 弃置即消费：被弃应答出通道（对后续消费者的毒化面顺带清偿一条）。
+/// 私有应答通道 1b 起登记端点之间这条债已闭合（模块头注「应答归属」）：
+/// 回退态的共享端如旧，私有端点上本界只兜协议破缺洪泛。
 const FOREIGN_DROP_MAX: usize = 16;
 
-/// 单发壳的帽内外来弃置收割（五刀① P2）：issue 一次后帽内循环收割——
-/// 每条消息先经 `valid` 判形，非本请求形状弃置续收；链断/帽到/弃置越界
-/// 返 None。收割入 253B 满幅 scratch 再判形（vnet 烘焙线应答 ≤253——
-/// 小幅 rep 直读会被超幅外来消息 EINVAL 误判链断）。
+// —— 端点登记（私有应答通道 1b/2a）——
+//
+// io::netd_h() 是共享端（NET_A 的 dup）：全系统同一条请求队列、同一条应答
+// 队列。登记把本进程的应答引到一条私有通道上——ATTACH 在共享端受理、
+// 应答发在随行的私有通道上，此后请求自私有端发、应答回它（应答发来料
+// 端点是 netdproto 端点控制面的恒等式，ATTACH 是唯一例外）。端点选择与
+// 建制都在 RPC 入口做（[`netd_ep`]），没有后台登记：进程不发 netd RPC 就
+// 不登记。状态机与两条上限的语义见 fsclient `AttachFsm` 头注。
+
+/// 端点快照（1b-3）：一条 RPC 在壳入口取一次，发出相与收割相同用。两相
+/// 各自取句柄会在登记决出的瞬间落在不同端点上（请求发共享端、应答等私
+/// 有端）。`h` = 该用的 netd 句柄（0 = 无 netd gift）；`private` = 私有端
+/// 点（K 窗批收上界与放弃后的 SYNC 栅栏按它分岔）。
+#[derive(Clone, Copy)]
+struct NetdEp {
+    h: Handle,
+    private: bool,
+}
+
+/// 登记状态机字（fsclient `AttachFsm` 的 u32 压形；0 = Unregistered 零
+/// 计数——零初始化的静态量即初值）。AtomicU32 而非 static mut：读写走安全
+/// 原子操作。单线程 ABI 口径同 SOCKETS（lib.rs ABI 口径——socket 面整体
+/// 非线程安全），Relaxed 序即足。
+static ATTACH: AtomicU32 = AtomicU32::new(0);
+
+/// 私有端点的客户端端（0 = 未建出），Private 态下 RPC 的句柄。**ATTACH
+/// 一经发出永不关闭**：vnet 的端点槽要到属主 TERMINATED 才回收——活着时裸关
+/// 只丢自己这一侧，槽照旧占位（vnet 服务端仍持它那一端的引用，通道对不拆
+/// 环；内核的发送面对端 DEAD 即答 -EBADSTATE，vnet 的迟到应答由此被判
+/// PeerGone 静默弃置，不堆进死队列）。登记帽到后它也留着：vnet 可能迟到登记
+/// 成功，只是本进程不再使用。
+static EP_CLI: AtomicU32 = AtomicU32::new(0);
+
+fn attach_load() -> AttachFsm {
+    AttachFsm::from_u32(ATTACH.load(Ordering::Relaxed))
+}
+
+/// 状态机推进一步并写回（字未变不写）；入回退态的诊断在此打（经
+/// io::console_write——回退后本进程重新与旧客户端共读共享应答队列，必须
+/// 可见）。`st` = ReplyBad 的应答码（其余事件无码，传 0）。返回新状态机。
+fn attach_step(ev: AttachEvent, st: u8) -> AttachFsm {
+    let (next, diag) = attach_advance(ev);
+    if let Some(d) = diag {
+        attach_diag(d, st);
+    }
+    next
+}
+
+/// 状态机推进一步并写回（字未变不写），返回（新状态机，入回退态的诊断
+/// 档）——诊断打不打由调用方定（不打的那一处见 [`netd_attach`]）。
+fn attach_advance(ev: AttachEvent) -> (AttachFsm, Option<AttachDiag>) {
+    let fsm = attach_load();
+    let (next, diag) = fsm.step(ev);
+    if next != fsm {
+        ATTACH.store(next.to_u32(), Ordering::Relaxed);
+    }
+    (next, diag)
+}
+
+/// 入回退态的诊断行（loud，整行一条消息——多进程共写 console，分段发会
+/// 被邻进程的输出插行）。`st` 仅 ReplyBad 用：BAD = 验形不过、FULL = 端点
+/// 表满（NODEV 一档不打，见 [`netd_attach`]）。
+fn attach_diag(d: AttachDiag, st: u8) {
+    let mut line = [0u8; 80];
+    let mut n = 0usize;
+    let mut num = [0u8; 24];
+    // 追加一段（越界截断——行短，恒不触发）。
+    fn put(line: &mut [u8], n: &mut usize, s: &[u8]) {
+        let c = s.len().min(line.len() - *n);
+        line[*n..*n + c].copy_from_slice(&s[..c]);
+        *n += c;
+    }
+    put(&mut line, &mut n, b"libc: netd attach: ");
+    match d {
+        AttachDiag::ReplyBad => {
+            put(&mut line, &mut n, b"refused st=");
+            put(&mut line, &mut n, crate::vprintf::utoa_dec(u64::from(st), &mut num));
+        }
+        AttachDiag::RegTimeout => put(&mut line, &mut n, b"no reply before register cap"),
+        AttachDiag::SetupGiveUp => {
+            put(&mut line, &mut n, b"setup failed x");
+            put(
+                &mut line,
+                &mut n,
+                crate::vprintf::utoa_dec(u64::from(ATTACH_SETUP_FAIL_MAX), &mut num),
+            );
+        }
+        AttachDiag::RpcTimeoutGiveUp => {
+            put(&mut line, &mut n, b"rpcs abandoned x");
+            put(
+                &mut line,
+                &mut n,
+                crate::vprintf::utoa_dec(u64::from(ATTACH_RPC_TIMEOUT_MAX), &mut num),
+            );
+        }
+    }
+    put(&mut line, &mut n, b", using shared endpoint\n");
+    crate::io::console_write(&line[..n]);
+}
+
+/// 本进程该用的 netd 端点（公开面 [`netd_cli_h`] 的取值体）：无 netd gift →
+/// 句柄 0；回退态 → 共享端；Private → 私有客户端端；Unregistered → 就地
+/// 登记（阻塞至 ATTACH 应答或登记帽）后按结局定。只许从 netd RPC 路径
+/// 到达——同槽多产面见 [`netd_cli_h`] 注。
+fn netd_ep() -> NetdEp {
+    let shared = crate::io::netd_h();
+    if shared == 0 {
+        return NetdEp { h: 0, private: false };
+    }
+    let shared_ep = NetdEp { h: shared, private: false };
+    match attach_load().state() {
+        AttachState::Shared => shared_ep,
+        AttachState::Private => NetdEp {
+            h: EP_CLI.load(Ordering::Relaxed),
+            private: true,
+        },
+        AttachState::Unregistered => netd_attach(shared),
+        // 登记在 RPC 入口同步完成，别的入口不该见到在途态——见到即上次
+        // 登记没有收尾、私有端不可信：按登记帽到处理入回退态（loud）。
+        AttachState::Pending => {
+            attach_step(AttachEvent::RegTimeout, 0);
+            shared_ep
+        }
+    }
+}
+
+/// netd 端点句柄（io.rs 同名转发——bsh 的 EVS 自验取句柄处）：0 = 无
+/// netd gift（EFI/裸/无盘拓扑）；否则登记已决出——Private 返私有客户端
+/// 端，回退态返共享端。**只能从 netd RPC 路径调**：`GIFT_H[4]` 是同槽多
+/// 产面（对 guifbd/gui-wmd/berry-launcher 是别的通道端，io.rs 注），非
+/// socket 程序调它会把 ATTACH 发进 present/app 通道。
+pub fn netd_cli_h() -> u32 {
+    let ep = netd_ep();
+    // 裸收发方（bsh 的 EVS 自验）在这里过闸：它取队里第一条消息就按自己的
+    // 应答解析，不按形状弃置外来消息——欠着栅栏时先在栅栏帽内等栅栏应答。
+    // 等不到照给句柄（裸方没有「放弃」可走），欠账留给下一次 RPC。
+    if attach_load().sync_owed() && ep_sync_wait(ep.h, now() + ATTACH_SYNC_CAP_NS) {
+        attach_step(AttachEvent::SyncSeen, 0);
+    }
+    ep.h
+}
+
+/// ATTACH 一轮的结局。
+enum AttachTry {
+    /// 收到控制应答：st 取 OK/BAD/FULL/NODEV（`parse_ep_reply` 的域内值）。
+    Reply(u8),
+    /// ATTACH 已发出而登记帽内无应答（或私有端链断）。
+    NoReply,
+}
+
+/// 就地登记（Unregistered 态的 RPC 入口）：建对 → dup 属主 Process 句柄 →
+/// 向共享端发 ATTACH → 只在私有端等应答至登记帽。结局落状态机：OK →
+/// Private；BAD/FULL → Shared（诊断随行打码值）；NODEV → Shared（不打诊
+/// 断——设备缺席相是设计内的跳过信号，见臂注）；登记帽到 → Shared
+/// （loud——混版本镜像的信号）；建制失败（请求确未发出，本地句柄已收
+/// 口）→ [`AttachEvent::SetupFail`]（累计上限归状态机）。ATTACH 发出之前
+/// 的失败关闭全部本地句柄：此时 vnet 手里没有该端点的任何句柄，不存在
+/// 「槽保持 Live」面（[`EP_CLI`] 注的「永不关闭」自发出起算）。
+fn netd_attach(shared: Handle) -> NetdEp {
+    let shared_ep = NetdEp { h: shared, private: false };
+    // 结构上「有 netd gift 必有自身 Process 句柄」（berry-exec 把自描述对
+    // 与 extras 装在同一个条件块里）——为 0 即无法登记。gift 是进程级不变
+    // 事实，每次判定同值，不入状态机：直接按回退态走共享端，无诊断。
+    if crate::io::self_proc_h() == 0 {
+        return shared_ep;
+    }
+    attach_step(AttachEvent::Start, 0);
+    match netd_attach_try(shared) {
+        Ok(AttachTry::Reply(ndp::ST_OK)) => {
+            attach_step(AttachEvent::ReplyOk, 0);
+            NetdEp {
+                h: EP_CLI.load(Ordering::Relaxed),
+                private: true,
+            }
+        }
+        Ok(AttachTry::Reply(ndp::ST_NODEV)) => {
+            // 设备缺席相（vnet 无 NIC 拓扑、serve_nodev 应答）是设计内的跳
+            // 过信号：该拓扑里每个发 netd RPC 的进程都会走到这里，不是混
+            // 版本镜像或配置错——入 Shared 不打诊断（状态机照走 ReplyBad，
+            // 它返的诊断档在此不下发）。
+            attach_advance(AttachEvent::ReplyBad);
+            shared_ep
+        }
+        Ok(AttachTry::Reply(st)) => {
+            attach_step(AttachEvent::ReplyBad, st);
+            shared_ep
+        }
+        Ok(AttachTry::NoReply) => {
+            attach_step(AttachEvent::RegTimeout, 0);
+            shared_ep
+        }
+        Err(()) => {
+            attach_step(AttachEvent::SetupFail, 0);
+            shared_ep
+        }
+    }
+}
+
+/// ATTACH 的建制与收发。Err = 建制失败（请求确未发出，本地句柄已全部收
+/// 口）。收发缓冲全用栈：demand 装载进程的 .bss 页不暖会让首个 RPC 起全
+/// 败且无诊断（HARVEST_SLOTS 注同坑），本面不落静态缓冲。
+fn netd_attach_try(shared: Handle) -> Result<AttachTry, ()> {
+    // 建对：out0 留作客户端端、out1 随行给 vnet（fs_client/net_b 先例——
+    // 对的 out1 侧是服务端端）。失败不 trap（1b-6）：-ENOMEM = per-Process
+    // 通道端点帽 64 或内核堆枯竭，退回共享端；出参先置 0 的种子约定——
+    // 失败即无句柄可漏。
+    let mut cli: Handle = 0;
+    let mut srv: Handle = 0;
+    if berry_channel_create(0, &mut cli, &mut srv) != 0 {
+        return Err(());
+    }
+    // 属主 Process 句柄：TRANSFER-only dup——vnet 只等它的 TERMINATED 与探
+    // 退出码，不能 terminate 也不能再 dup（最小权利）。
+    let mut proc: Handle = 0;
+    if berry_handle_duplicate(crate::io::self_proc_h(), RIGHT_TRANSFER, &mut proc) != 0 {
+        attach_drop(&[srv, cli]);
+        return Err(());
+    }
+    // ATTACH：恰 1B、随行恰 2 句柄（[0] 私有通道的服务端端、[1] 属主
+    // Process 句柄）。满队 -EBUSY 等 WRITABLE 重试（CAP_FAST 总帽）。发送
+    // 失败两句柄仍在手（满检与随行预检都先于 take）——连同客户端端收口。
+    const _: () = assert!(ndp::EP_REQ_LEN == 1 && ndp::EP_ATTACH_HANDLES == 2);
+    let req = [ndp::OP_EP_ATTACH];
+    let hs = [srv, proc];
+    let send_dl = now() + CAP_FAST_NS;
+    loop {
+        let s = berry_channel_send(shared, req.as_ptr(), req.len(), hs.as_ptr(), hs.len());
+        if s == 0 {
+            break;
+        }
+        if s != BERRY_ERR_BUSY {
+            attach_drop(&[srv, proc, cli]);
+            return Err(());
+        }
+        let mut obs = 0u64;
+        if berry_object_wait_one(shared, SIGNAL_WRITABLE, send_dl, &mut obs) != 0 {
+            attach_drop(&[srv, proc, cli]);
+            return Err(());
+        }
+    }
+    // 已发出：srv 与 proc 迁出本表归 vnet；客户端端自此永不关闭。
+    EP_CLI.store(cli, Ordering::Relaxed);
+    // 只在私有端等应答至登记帽——不读共享队列（读即消费别人的应答）。
+    let dl = now() + ATTACH_REG_CAP_NS;
+    let mut msg = [0u8; ndp::CHAN_MSG_MAX];
+    let mut dropped = 0usize;
+    loop {
+        let n = match ep_recv_one(cli, &mut msg) {
+            Ok(Some(n)) => n,
+            Ok(None) => {
+                let mut obs = 0u64;
+                if berry_object_wait_one(cli, SIGNAL_READABLE, dl, &mut obs) != 0 {
+                    return Ok(AttachTry::NoReply); // 登记帽到
+                }
+                continue;
+            }
+            Err(()) => return Ok(AttachTry::NoReply), // 私有端链断：同按无应答
+        };
+        if let Some(st) = ndp::parse_ep_reply(&msg[..n]) {
+            return Ok(AttachTry::Reply(st));
+        }
+        // 非控制应答形：此刻私有端上只该有 ATTACH 应答——弃置续等；越界
+        // 即协议破缺，按无应答收口（帽内不无限收）。
+        dropped += 1;
+        if dropped > FOREIGN_DROP_MAX {
+            return Ok(AttachTry::NoReply);
+        }
+    }
+}
+
+/// 建制失败的本地收口：逐个关闭未迁出的句柄（失败忽略——都是刚建出的
+/// 本表句柄）。
+fn attach_drop(hs: &[Handle]) {
+    for &h in hs {
+        let _ = berry_handle_close(h);
+    }
+}
+
+/// 私有端单条收（栈缓冲满幅 256B/8 句柄——内核容量门：消息装不下即
+/// -EINVAL 压回队首，窄窗会把端点钉死）：Ok(Some(n)) = 收到 n 字节（随行
+/// 句柄已逐个关闭——端点上的应答恒零句柄，携句柄即外来，入表即关防
+/// 漏）；Ok(None) = 队空；Err = 非 EAGAIN 错（链断）。
+fn ep_recv_one(cli: Handle, msg: &mut [u8; ndp::CHAN_MSG_MAX]) -> Result<Option<usize>, ()> {
+    let mut hs = [0 as Handle; RECV_N_HANDLES_MAX];
+    let mut nb = msg.len();
+    let mut nh = hs.len();
+    let s = berry_channel_recv(cli, msg.as_mut_ptr(), &mut nb, hs.as_mut_ptr(), &mut nh);
+    if s == 0 {
+        for &h in hs.iter().take(nh.min(hs.len())) {
+            let _ = berry_handle_close(h);
+        }
+        return Ok((nb > 0).then_some(nb.min(msg.len())));
+    }
+    if s == BERRY_ERR_AGAIN {
+        return Ok(None);
+    }
+    Err(())
+}
+
+/// SYNC 栅栏（2a-1）：Private 态下 RPC 放弃后欠下一道。放弃的那条 RPC 的
+/// 应答可能还在途（帽到先于应答、或链断后服务端照常执行），晚于下一条 RPC
+/// 的应答到达时会被当成下一条的应答（单发壳按形状判、v1 无关联号）。同端
+/// 点 FIFO 保证陈应答都排在 SYNC 之前：发恰 1B 的 OP_EP_SYNC，逐条收到 OK
+/// 控制应答为止，此前的消息一律按陈应答弃置（K 窗里更晚完成的 op 应答带
+/// seq，由下一窗的 seq 配对弃）。
+///
+/// 两段各是一个函数：发出相只在放弃处调一次（已欠着就不再叠发——叠发的
+/// 每一道各有一条控制应答，前一道清欠之后，后几道就成了队里的外来消息）；
+/// 收割相在放弃处（帽 [`ATTACH_SYNC_CAP_NS`]）、RPC 入口闸（帽取该 RPC
+/// 自己的）与公开面 [`netd_cli_h`]（帽同栅栏帽）各调。服务端 SYNC 臂受理
+/// 即答；帽到有两种可能：vnet 还在处理排在前面的长 op，或者端点已经不可
+/// 用（被服务端回收、vnet 挂死）。两种都把欠账留着（fsclient `AttachFsm`
+/// 的欠账位），由下一次 RPC 入口接着等；端点真不可用时每一次 RPC 都在帽内
+/// 等不到、按放弃记账，连续三次即降回共享端——那是唯一的出口。
+///
+/// 两段都只用裸收发，**不调任何 RPC 壳**——壳放弃后会再触发栅栏（递归）。
+fn ep_sync_send(cli: Handle, dl: u64) -> bool {
+    let req = [ndp::OP_EP_SYNC];
+    loop {
+        let s = berry_channel_send(cli, req.as_ptr(), req.len(), core::ptr::null(), 0);
+        if s == 0 {
+            return true;
+        }
+        if s != BERRY_ERR_BUSY {
+            return false;
+        }
+        let mut obs = 0u64;
+        if berry_object_wait_one(cli, SIGNAL_WRITABLE, dl, &mut obs) != 0 {
+            return false;
+        }
+    }
+}
+
+/// SYNC 收割相：`dl` 之内逐条收 [`cli`]，直到 OK 控制应答；此前的消息一律
+/// 按陈应答弃置。排队深度 8 限住了它的条数——越界即协议破缺。返回是否见
+/// 到栅栏应答。
+fn ep_sync_wait(cli: Handle, dl: u64) -> bool {
+    let mut msg = [0u8; ndp::CHAN_MSG_MAX];
+    let mut dropped = 0usize;
+    loop {
+        let n = match ep_recv_one(cli, &mut msg) {
+            Ok(Some(n)) => n,
+            Ok(None) => {
+                let mut obs = 0u64;
+                if berry_object_wait_one(cli, SIGNAL_READABLE, dl, &mut obs) != 0 {
+                    return false;
+                }
+                continue;
+            }
+            Err(()) => return false,
+        };
+        if ndp::parse_ep_reply(&msg[..n]) == Some(ndp::ST_OK) {
+            return true;
+        }
+        dropped += 1;
+        if dropped > FOREIGN_DROP_MAX {
+            return false;
+        }
+    }
+}
+
+/// 放弃处的栅栏（帽 [`ATTACH_SYNC_CAP_NS`]）：发 SYNC、排干到它的应答。
+fn netd_ep_sync(cli: Handle) -> bool {
+    let dl = now() + ATTACH_SYNC_CAP_NS;
+    ep_sync_send(cli, dl) && ep_sync_wait(cli, dl)
+}
+
+/// 最近一次 RPC 的请求确未发出（入口闸拦下，或发出相链断与满队帽到）：只对
+/// 紧随其后的一次 [`netd_ep_release`] 有意义——没发出的 OPEN 不可能建出会
+/// 话，不能为它 RELEASE（会误丢本端点名下已有的 session-0）。每次进闸先
+/// 清、确未发出时置位。单线程 ABI 口径同 [`ATTACH`]。
+static EP_UNISSUED: AtomicBool = AtomicBool::new(false);
+
+/// RPC 入口闸（2a-3）：Private 态下欠着栅栏时，先在 `dl` 之内等到栅栏应答
+/// ——同端点 FIFO 保证 vnet 在栅栏之前处理完的请求的应答都已排在栅栏应答
+/// 之前，见到它，这些陈应答就都已弃置。见到即清欠、放行；到帽仍欠着返回
+/// false，调用方这一次**不发请求**（按放弃记账，了结钩子照走）。不设闸的
+/// 后果（2026-11-25 客机实抓，见实施笔记）：放弃处的栅栏帽只有 10 秒，vnet
+/// 一次 legacy CLOSE 却停摆 60 秒——栅栏等不到应答就返回，陈应答留在队里，
+/// 其后两次 connect 各读到了前一条的应答：对 18080 的 connect 报了
+/// ETIMEDOUT，而 vnet 那边这次 OPEN 其实成功，留下一条无人认领的会话。
+///
+/// 闸只管「栅栏之前处理完的」应答。session-0 的 K 窗回显由 vnet 的泵异步
+/// 完成、应答带 seq，可以晚于栅栏应答到达：单发壳按形状拒 seq 形，下一窗
+/// 按 seq 配对弃陈值（见 [`netd_ep_sync`] 注）。回退态与无 netd 不设闸
+/// （欠账随降级清掉，私有端不再使用）。裸收发方经公开面 [`netd_cli_h`]
+/// 取句柄，那一处过同一道闸。
+fn netd_gate(ep: NetdEp, dl: u64) -> bool {
+    EP_UNISSUED.store(false, Ordering::Relaxed);
+    if !ep.private || !attach_load().sync_owed() {
+        return true;
+    }
+    if !ep_sync_wait(ep.h, dl) {
+        EP_UNISSUED.store(true, Ordering::Relaxed);
+        return false;
+    }
+    attach_step(AttachEvent::SyncSeen, 0);
+    true
+}
+
+/// RPC 了结钩子（三个 RPC 壳——单发壳、随行壳、K 窗——的出口各调一次，
+/// 1b-2/2a-1）：收到状态
+/// 应答 = 了结，给状态机记 RpcOk（连续放弃计数清零）；放弃（收割相帽到、
+/// 链断、弃置越界、入口闸拦下——没有发出或没有收到状态应答）记 RpcTimeout
+/// 并欠下栅栏：这一次放弃是新欠的（推进前不欠）就过一遍栅栏——发 SYNC、
+/// 在栅栏帽内排干到它的应答，见到即清欠；已经欠着（上一道的应答还没到）
+/// 就不再叠发，欠账留给下一次 RPC 的入口闸在该 RPC 自己的帽内接着等。
+/// 这一次放弃恰使状态机降级（连续放弃满三次）时，翻转前先向私有端补发
+/// 一次 RELEASE（[`ep_send_release`]）；欠账随降级作废。共享端上的 RPC 不
+/// 入状态机（回退态即此前行为）。
+fn netd_rpc_settle(ep: NetdEp, ok: bool) {
+    if !ep.private {
+        return;
+    }
+    if !ok {
+        // 降级的那一次：状态翻转前补发 RELEASE。此后本进程走共享端，再也
+        // 关不掉私有端点名下的 session-0（CLOSE 过不了属主校验）——不丢，
+        // 它就占着系统单例到本进程退出，其余端点的 connect 恒 EBUSY。此
+        // 时端点仍登记着，vnet 的 RELEASE 臂丢得掉它。纯函数先判这一步会
+        // 不会降级，不靠事后读态。
+        let giving_up = attach_load().step(AttachEvent::RpcTimeout).0.state()
+            == AttachState::Shared;
+        if giving_up {
+            ep_send_release(ep.h);
+        }
+    }
+    let owed_before = attach_load().sync_owed();
+    let next = attach_step(if ok { AttachEvent::RpcOk } else { AttachEvent::RpcTimeout }, 0);
+    if !ok && next.state() == AttachState::Private && !owed_before && netd_ep_sync(ep.h) {
+        attach_step(AttachEvent::SyncSeen, 0);
+    }
+}
+
+/// 向私有客户端端 `cli` 发恰 1B 的 OP_EP_RELEASE，不等应答（服务端
+/// RELEASE 臂无应答）。best-effort：满队或链断即弃，失败不打断调用方的
+/// 收口。只用裸发送，不走 RPC 壳。
+fn ep_send_release(cli: Handle) {
+    let req = [ndp::OP_EP_RELEASE];
+    let _ = berry_channel_send(cli, req.as_ptr(), req.len(), core::ptr::null(), 0);
+}
+
+/// connect 放弃后的端点释放（1b-5）：OPEN 的应答没收到时会话可能已建成、
+/// 或仍在服务端握手——留在端点上占着 session-0（系统单例：在席且不可接
+/// 管时任何端点的 OPEN 都答 ST_BUSY）。向私有端发 RELEASE 丢弃它。仍在
+/// Private 态才发：降级的那一次放弃已由了结钩子在翻转前补发（此时状态
+/// 已是 Shared，不再发）。请求被入口闸拦下（确未发出）时不发：没发出的
+/// OPEN 建不出会话，RELEASE 反而会误丢本端点名下已有的 session-0——本进
+/// 程另一条已连接的套接字。次序上 SYNC 恒先于 RELEASE 进请求队列：放弃处
+/// 的栅栏见到了应答，队列已净；没见到，欠账由下一次 RPC 的入口闸接着等，
+/// 陈应答不会被 RELEASE 之后的 RPC 捡到。
+fn netd_ep_release() {
+    if attach_load().state() != AttachState::Private || EP_UNISSUED.load(Ordering::Relaxed) {
+        return;
+    }
+    ep_send_release(EP_CLI.load(Ordering::Relaxed));
+}
+
+/// 严格串行 RPC 的线上层（A2-3 底座；四刀 P2 拆 issue/harvest 两壳）：
+/// encode 产物字节 → send（满队 -EBUSY 阻塞等 WRITABLE 重试，见
+/// [`netd_rpc_issue`]）→ 帽内收割判形。**超时不重发**：晚到应答滞留队列
+/// 毒化下一请求是 v1 设计面——四刀起 Client 臂 K 窗（[`sock_send`]）用
+/// seq 配对收割（陈值 = seq ∉ 在途集即弃），本单发壳供 DNS/OPEN/CLOSE/
+/// 慢 op/Server 臂保持 v1 严格串行。**五刀①（2026-11-17）**：共享通道漂
+/// 应答的毒化面收口——K 窗与本壳对非本请求形状的外来消息弃置续收（帽内
+/// ≤[`FOREIGN_DROP_MAX`] 条，弃置即消费出通道）；同形陈应答（v1 无关联
+/// 号）在共享端上仍不可辨——登记端点之间由私有应答通道 1b 闭合（放弃后
+/// 的陈应答过 [`netd_ep_sync`] 栅栏），回退态与旧二进制如旧。无 netd gift
+/// （netd_h()==0）与链断同返 None（调用方按 op 定 errno——gift 面由公开
+/// 入口先查，此处 None 即链断面）。A4-2 抽出：TcpSReq 包装层
+/// （[`netd_rpc_valid`]）与 DNS 请求层（[`dns_query`]——请求形态非
+/// TcpSReq）共用同一线上协议。
+///
+/// 端点快照（1b-3）在入口取一次、下传两相；出口经 [`netd_rpc_settle`]
+/// 给状态机记了结或放弃。
+///
+/// 判形收割（五刀① P2）：issue 一次后帽内循环——每条消息先经 `valid`
+/// 判形，非本请求形状弃置续收；链断/帽到/弃置越界返 None。收割走
+/// [`netd_rpc_harvest_n`]（一次一条）取满幅槽——单发 recv 以 `rep` 幅为
+/// 容量，254-256B 外来消息 `-EINVAL` 回滚钉死队首，此后每次收割即刻
+/// None（收割面永久毒化点）；槽载荷区 256B 满形预储，该错误面结构性
+/// 消失。过检帧须 ≤ `rep` 幅（截断会伪装成合法 v1 形落成功路——审查
+/// 实抓），越幅按外来弃置。
 fn netd_rpc_raw_valid(
     req: &[u8],
     cap_ns: u64,
     rep: &mut [u8],
     valid: fn(&[u8]) -> bool,
 ) -> Option<usize> {
-    netd_rpc_issue(req)?;
+    let ep = netd_ep();
+    let got = netd_rpc_judge(ep, req, cap_ns, rep, valid);
+    netd_rpc_settle(ep, got.is_some());
+    got
+}
+
+/// [`netd_rpc_raw_valid`] 的判形收割体（端点已定）。
+fn netd_rpc_judge(
+    ep: NetdEp,
+    req: &[u8],
+    cap_ns: u64,
+    rep: &mut [u8],
+    valid: fn(&[u8]) -> bool,
+) -> Option<usize> {
+    // 入口闸：欠着栅栏就先在本 RPC 自己的帽内等它的应答；等不到这一次不发。
+    if !netd_gate(ep, now() + cap_ns) {
+        return None;
+    }
+    if netd_rpc_issue(ep.h, req).is_none() {
+        EP_UNISSUED.store(true, Ordering::Relaxed); // 链断或满队帽到：请求确未发出
+        return None;
+    }
     let dl = now() + cap_ns;
-    let mut scratch = [0u8; ndp::RT_SEQ_REP_MAX];
     let mut dropped = 0usize;
     loop {
-        let n = netd_rpc_harvest_dl(dl, &mut scratch)?;
-        if n > rep.len() {
-            // 过检帧超本请求应答幅（如 v1 面弹出 253B seq 形外来帧）——
-            // 截断会伪装成合法 v1 形落成功路（审查 P2 实抓），按外来弃置。
-            dropped += 1;
-            if dropped > FOREIGN_DROP_MAX {
-                return None;
+        netd_rpc_harvest_n(ep.h, dl, 1)?;
+        if let Some(n) = harvest_slot_take(0, rep) {
+            if valid(&rep[..n]) {
+                return Some(n);
             }
-            continue;
-        }
-        if valid(&scratch[..n]) {
-            rep[..n].copy_from_slice(&scratch[..n]);
-            return Some(n);
         }
         dropped += 1;
         if dropped > FOREIGN_DROP_MAX {
@@ -293,7 +815,8 @@ fn netd_rpc_raw_valid(
     }
 }
 
-/// [`netd_rpc`] 的判形收割形（rpc_st/rpc_data/rpc_sid 消费面）。
+/// [`netd_rpc_raw_valid`] 的 TcpSReq 形（rpc_st/rpc_data/rpc_sid 消费面：
+/// encode 委托后走判形收割）。
 fn netd_rpc_valid(
     req: ndp::TcpSReq<'_>,
     session: u32,
@@ -307,10 +830,10 @@ fn netd_rpc_valid(
     netd_rpc_raw_valid(&buf[..n], cap_ns, rep, valid)
 }
 
-/// RPC 发出相（四刀 P2 拆壳）：send 满队 -EBUSY 阻塞等 WRITABLE 重试
-/// （CAP_FAST 帽）；链断 None。K 窗的 issue 相直用。
-fn netd_rpc_issue(req: &[u8]) -> Option<()> {
-    let netd = crate::io::netd_h();
+/// RPC 发出相（四刀 P2 拆壳）：`netd` = 端点快照的句柄（0 = 无 netd，
+/// None——调用方壳入口已取快照，本函数不自己取）；send 满队 -EBUSY 阻塞
+/// 等 WRITABLE 重试（CAP_FAST 帽）；链断 None。K 窗的 issue 相直用。
+fn netd_rpc_issue(netd: Handle, req: &[u8]) -> Option<()> {
     if netd == 0 {
         return None;
     }
@@ -330,31 +853,71 @@ fn netd_rpc_issue(req: &[u8]) -> Option<()> {
     }
 }
 
-/// RPC 收割相（四刀 P2 拆壳）：应答阻塞帽等 READABLE → recv 原长；帽到/
-/// 链断 None（不重发——迟到应答按陈值由 seq 收割面弃）。
-fn netd_rpc_harvest(cap_ns: u64, rep: &mut [u8]) -> Option<usize> {
-    netd_rpc_harvest_dl(now() + cap_ns, rep)
-}
+/// netd 通道收割的批收槽（`channel_recv_n` 一次 syscall 排空至多 K 条：
+/// K 窗一批 K 条，单发壳一次一条——批内余量由调用方栈上游标逐条取用，
+/// 零 syscall）。静态不占栈：RESIDUE 同款 static mut。并发口径是本模块的
+/// 单线程 ABI **约定**而非进程事实（本 crate 明文 pthread_create 为真实现
+/// ——socket 面整体非线程安全，SOCKETS/RESIDUE 等既有静态同暴露，本件不
+/// 新增风险类别）。三个收割面之间不嵌套（K 窗内不发单发/VMO RPC），槽区
+/// 同一时刻只属一个收割面。
+///
+/// 槽区只由内核写（recv_n 的 EL0 写窗）、用户态只读。demand 装载的进程里
+/// .bss 页在 EL0 首触前没有页表叶，而内核收包前的 access_ok 预扫遇缺叶
+/// 直接 -EFAULT 不供页——所以 [`netd_rpc_harvest_n`] 每次收割前先在用户态
+/// 触槽区首尾两页（暖页）；不暖则该进程首个 netd RPC 起全线失败且无诊断。
+const _: () = assert!(ndp::RT_PIPE_K >= 1 && ndp::RT_PIPE_K <= RECV_N_MAX);
+// 载荷区长与 netdproto 的通道 inline 帽镜像系住：两处手抄镜像之一漂移
+// 即编译红（berry-sys 不依赖 kernel chanface，理由见其 lib.rs）。
+const _: () = assert!(RECV_N_PAYLOAD_LEN == ndp::CHAN_MSG_MAX);
+static mut HARVEST_SLOTS: [RecvNSlot; ndp::RT_PIPE_K] = [RecvNSlot::ZERO; ndp::RT_PIPE_K];
 
-/// 收割相的绝对时刻形（K 窗用：收割帽可收到 BUSY 退避时刻——空等帽
-/// 不吞重发窗）。
-fn netd_rpc_harvest_dl(dl: u64, rep: &mut [u8]) -> Option<usize> {
-    let netd = crate::io::netd_h();
+/// netd 通道收割相（四刀 P2 拆壳的收割半边；recv_n 批收形）：排空至多
+/// `k_max`（夹取到 `1..=K`）条到批收槽，返回实收条数（≥ 1——队空则等
+/// READABLE 至 `dl`）。帽到/链断 None（不重发——迟到应答按陈值由各收割
+/// 面弃）。
+///
+/// 内核 0x57 契约与单发 recv 的两处差异：其一，队空返 `0` 且实收数 0
+/// （**不返 `-EAGAIN`**）——与 EAGAIN 同按队空处理，照常等；其二，中途
+/// 失败返错误码且实收数 = 已消费条数——已消费的先交付，败条原样留队由
+/// 下一轮收割重试（败条持续失败即退化为链断 None）。
+///
+/// 全部 netd 收割面（K 窗、单发壳、VMO 随行壳）统一走本函数：单发 recv
+/// 以调用方缓冲幅为容量，254-256B 外来消息 `-EINVAL` 回滚钉死队首——
+/// 此后每次收割即刻 None/bail EIO（收割面永久毒化点，五刀① 同族）；
+/// 批收槽载荷区 256B 满形预储，任何合法消息恒容得下，该错误面结构性
+/// 消失。`netd` = 端点快照的句柄（0 = 无 netd，None——调用方壳入口已取
+/// 快照，须与本 RPC 的发出相同一个）。
+fn netd_rpc_harvest_n(netd: Handle, dl: u64, k_max: usize) -> Option<usize> {
     if netd == 0 {
         return None;
     }
+    // 内核拒 k=0（-EINVAL）；调用方传 1 或 K——夹取防越槽区。
+    let k_max = k_max.clamp(1, ndp::RT_PIPE_K);
+    // 暖页（HARVEST_SLOTS 注）：首尾各一次 volatile 读——槽区至多跨两页；
+    // 两条 load 相对 syscall 可忽略，故每次收割都做（无状态）。
+    // SAFETY: 仅读；地址在静态槽区界内。
+    unsafe {
+        let base = core::ptr::addr_of!(HARVEST_SLOTS).cast::<u8>();
+        let _ = core::ptr::read_volatile(base);
+        let _ = core::ptr::read_volatile(base.add(ndp::RT_PIPE_K * RECV_N_SLOT_STRIDE - 1));
+    }
     loop {
-        let mut nb = rep.len();
-        let mut nhd = 0usize;
-        // rep 可写区 = nb；调用方保证缓冲 ≥ 最大应答。
-        let s =
-            berry_channel_recv(netd, rep.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nhd);
-        if s == 0 {
-            return Some(nb);
+        let mut n = 0usize;
+        // 槽区基址取指针不解引用（addr_of_mut 对静态是安全操作）；独占性
+        // 依 HARVEST_SLOTS 注的口径——收割期间槽区只属本收割面。
+        let base = core::ptr::addr_of_mut!(HARVEST_SLOTS).cast::<u8>();
+        let s = berry_channel_recv_n(netd, base, k_max, &mut n);
+        // 界检加固：实收数上界本由内核契约保证（got ≤ k_max）——夹取使契约
+        // 破缺时不越槽区（否则调用方下标读 .bss 相邻静态）。
+        let n = n.min(k_max);
+        if n > 0 {
+            // 成功，或中途失败但已有消费——已消费的先交付。
+            return Some(n);
         }
-        if s != BERRY_ERR_AGAIN {
+        if s != 0 && s != BERRY_ERR_AGAIN {
             return None; // 坏 handle 类链断——立即死不空等
         }
+        // 队空（0/0；EAGAIN 防御同论）→ 等 READABLE 至 dl。
         let mut obs = 0u64;
         if berry_object_wait_one(netd, SIGNAL_READABLE, dl, &mut obs) != 0 {
             return None; // 帽到无应答 = 断链面（不重发）
@@ -362,14 +925,46 @@ fn netd_rpc_harvest_dl(dl: u64, rep: &mut [u8]) -> Option<usize> {
     }
 }
 
-/// TcpSReq 形 RPC 包装（A2-3 原型——语义逐字保真，encode 委托后走
-/// [`netd_rpc_raw`]）。应答形随 op 三分 Sid/Poll/Tcp，恰长 parse 归调用方
-/// 包装层。
-fn netd_rpc(req: ndp::TcpSReq<'_>, session: u32, cap_ns: u64, rep: &mut [u8]) -> Option<usize> {
-    let mut buf = [0u8; ndp::REQ_S_LEN_MAX];
-    let n = ndp::encode_tcp_s_request(&mut buf, req, session)?;
-    // buf 前 n 字节已初始化（encode 产物）。
-    netd_rpc_raw(&buf[..n], cap_ns, rep)
+/// 取用批收槽 `i`（`i <` 实收数由调用方保证）：载荷拷入 `rep` 返其长；
+/// 非应答形外来槽返 None——载荷零长或越 `rep` 幅、携句柄（netd 应答恒
+/// 零句柄，故携句柄即外来；句柄已入本进程句柄表，逐个关闭防漏）或槽头
+/// 腐坏。零长槽不调判形直接弃。
+///
+/// 取用**即写** `rep`（先拷后由调用方判形）——判形不过时 `rep` 已含该槽
+/// 载荷且尾部可残留前一条外来消息的字节，与旧单发壳「过检才写」不同：
+/// 调用方的失败返回路径不得读 `rep`。同一槽只取用一次（携句柄槽的关闭
+/// 是副作用，二次取用 = 同组句柄关两遍）。
+///
+/// 指向静态槽区的引用只在两个取数块内存续——块内零 syscall、无别名写；
+/// 关句柄的 syscall 在引用消亡之后发（句柄值先拷到栈）。
+fn harvest_slot_take(i: usize, rep: &mut [u8]) -> Option<usize> {
+    // SAFETY: 单线程 static mut 只读取用（RES_LEN 同款）；下标由调用方
+    // 保证；本块内零 syscall。
+    let head = {
+        let slot = unsafe { &*core::ptr::addr_of!(HARVEST_SLOTS).cast::<RecvNSlot>().add(i) };
+        let (nbytes, nhandles) = slot.head()?;
+        let mut handles = [0 as Handle; RECV_N_HANDLES_MAX];
+        for (j, h) in handles.iter_mut().enumerate().take(nhandles) {
+            *h = slot.handle(j).unwrap_or(0);
+        }
+        (nbytes, nhandles, handles)
+    };
+    let (nbytes, nhandles, handles) = head;
+    if nhandles > 0 {
+        for h in handles.iter().take(nhandles) {
+            let _ = berry_handle_close(*h);
+        }
+        return None;
+    }
+    if nbytes == 0 || nbytes > rep.len() {
+        return None;
+    }
+    // SAFETY: 同上——拷贝块内零 syscall。
+    unsafe {
+        let slot = &*core::ptr::addr_of!(HARVEST_SLOTS).cast::<RecvNSlot>().add(i);
+        rep[..nbytes].copy_from_slice(&slot.payload()[..nbytes]);
+    }
+    Some(nbytes)
 }
 
 /// DNS A 查询（A4-2）：name → netd `OP_DNS_QUERY` RPC → 点分序四字节
@@ -378,7 +973,11 @@ fn netd_rpc(req: ndp::TcpSReq<'_>, session: u32, cap_ns: u64, rep: &mut [u8]) ->
 /// 静默门，此处 None = 真链断）与畸形应答（parse_reply 烘焙线拒）同路
 /// **EAI_NONAME**（拓扑降级同 evs/skt——v1 无 EAI_SYSTEM 档，链断对
 /// 调用方 = 「此名此路不可解」，musl 对解析器不可达同用 NONAME 族）。
-/// 帽 = CAP_FAST（快 op——单 A 查询往返，服务侧 20s 帽 < 本帽余量足）。
+/// 帽 = fsclient [`DNS_CLIENT_CAP_NS`]（25s——服务侧 vnet DNS_CAP_NS 20s
+/// + 5s 余量；A-8c「服务帽 < client 帽」纪律）：此前用 CAP_FAST 10s <
+/// 服务帽，服务端 10-20s 间完成的查询被 client 先判死走链断 EAI_NONAME
+/// （W3 run15 实证：vnet W3DNS OK 与 libc W3H0t 同窗，bsh epl gai
+/// r=-2）——ST_TIMEOUT → EAI_AGAIN 映射结构性不可达。
 fn dns_query(name: &[u8]) -> Result<[u8; 4], c_int> {
     let mut req = [0u8; 2 + ndp::NAME_MAX];
     let n = match ndp::encode_request(&mut req, ndp::OP_DNS_QUERY, name) {
@@ -386,7 +985,7 @@ fn dns_query(name: &[u8]) -> Result<[u8; 4], c_int> {
         None => return Err(crate::EAI_NONAME), // 空/越帽——预检已拦，防御面
     };
     let mut rep = [0u8; ndp::REPLY_LEN];
-    let got = netd_rpc_raw_valid(&req[..n], CAP_FAST_NS, &mut rep, |b| {
+    let got = netd_rpc_raw_valid(&req[..n], DNS_CLIENT_CAP_NS, &mut rep, |b| {
         ndp::parse_reply(b).is_some()
     });
     let r = got
@@ -398,23 +997,42 @@ fn dns_query(name: &[u8]) -> Result<[u8; 4], c_int> {
     }
 }
 
+/// RPC 终局失败的二分（私有应答通道 1b-5）：放弃 = 没有收到状态应答
+/// （收割相帽到、链断、弃置越界）；St = 收到状态应答而非 OK。connect 对
+/// 放弃有善后（私有端点上补一次 RELEASE），其余调用方两者同为 errno。
+enum RpcFail {
+    Abandoned,
+    St(c_int),
+}
+
+impl RpcFail {
+    /// errno 投影（放弃 = 链断 loud EIO）。
+    fn errno(self) -> c_int {
+        match self {
+            RpcFail::Abandoned => crate::EIO,
+            RpcFail::St(e) => e,
+        }
+    }
+}
+
 /// Tcp 形应答（OPEN / 命名 RT / DRAIN）的 st-only 消费：ST_OK → Ok；
-/// 非 OK → op 参数化 errno；RPC/parse 失败 → EIO（链断 loud）。五刀①：
-/// 非 Tcp 形外来应答经 [`netd_rpc_valid`] 弃置续收——同形陈应答（v1 无
-/// 关联号）不可辨，维持 wave10/14 边界（头注见 [`netd_rpc_raw`]）。
-fn rpc_st(op: SockOp, req: ndp::TcpSReq<'_>, session: u32, cap_ns: u64) -> Result<(), c_int> {
+/// 非 OK → op 参数化 errno；RPC/parse 失败 → [`RpcFail::Abandoned`]（调用
+/// 方按 EIO loud）。五刀①：非 Tcp 形外来应答经 [`netd_rpc_valid`] 弃置续
+/// 收——同形陈应答（v1 无关联号）在共享端上仍不可辨；登记端点之间由私有
+/// 应答通道 1b 闭合（头注见 [`netd_rpc_raw_valid`]）。
+fn rpc_st(op: SockOp, req: ndp::TcpSReq<'_>, session: u32, cap_ns: u64) -> Result<(), RpcFail> {
     let mut rep = [0u8; ndp::TCP_REP_MAX];
-    // 五刀①（审查收紧）：本面请求恒 v1 无 seq——seq 形应答结构性外来，
-    // 判形加 seq 必 None（否则 253B seq 帧经幅差截断可伪装 v1 落成功路）。
+    // 五刀①（审查收紧）：本面请求恒 v1 无 seq——seq 形应答结构性外来
+    // （≤ rep 幅的 seq 形能走到判形，须在此拒；越幅帧在取用槽时已弃）。
     let n = netd_rpc_valid(req, session, cap_ns, &mut rep, |b| {
         ndp::parse_tcp_reply(b).map_or(false, |r| r.seq.is_none())
     })
-    .ok_or(crate::EIO)?;
-    let r = ndp::parse_tcp_reply(&rep[..n]).ok_or(crate::EIO)?;
+    .ok_or(RpcFail::Abandoned)?;
+    let r = ndp::parse_tcp_reply(&rep[..n]).ok_or(RpcFail::Abandoned)?;
     if r.st == ndp::ST_OK {
         Ok(())
     } else {
-        Err(sock_rpc_errno(op, r.st))
+        Err(RpcFail::St(sock_rpc_errno(op, r.st)))
     }
 }
 
@@ -560,13 +1178,13 @@ enum VmoHarvest {
     OldNetd,
 }
 
-/// RPC 发出相的随行形（blk_rpc 先例）：满队 -EBUSY 阻塞等 WRITABLE 重试
-/// （[`netd_rpc_issue`] 同口径 CAP_FAST 总帽）；成功 = 别名已随行**迁出
-/// 调用者表**（channel_send 迁移语义）——此后禁 close（归服务侧收口）；
-/// 失败 = 别名未被 take 未迁出，本函数收口关闭。false = 请求未达（op
-/// 未被执行，调用方走 legacy 重发安全）。
-fn netd_rpc_issue_h(req: &[u8], dup: Handle) -> bool {
-    let netd = crate::io::netd_h();
+/// RPC 发出相的随行形（blk_rpc 先例）：`netd` = 端点快照的句柄（0 = 无
+/// netd，别名收口关闭、false——调用方壳入口已取快照，本函数不自己取）；
+/// 满队 -EBUSY 阻塞等 WRITABLE 重试（[`netd_rpc_issue`] 同口径 CAP_FAST
+/// 总帽）；成功 = 别名已随行**迁出调用者表**（channel_send 迁移语义）——
+/// 此后禁 close（归服务侧收口）；失败 = 别名未被 take 未迁出，本函数收口
+/// 关闭。false = 请求未达（op 未被执行，调用方走 legacy 重发安全）。
+fn netd_rpc_issue_h(netd: Handle, req: &[u8], dup: Handle) -> bool {
     if netd == 0 {
         let _ = berry_handle_close(dup);
         return false;
@@ -593,9 +1211,12 @@ fn netd_rpc_issue_h(req: &[u8], dup: Handle) -> bool {
 /// VMO 形 RPC 线上层（[`netd_rpc_raw_valid`] 的随行版）：issue（别名
 /// 随行）→ 帽内收割判形——judge 过检帧入 rep；旧 netd 拒形返
 /// [`VmoHarvest::OldNetd`]；其余 = 外来弃置续收（帽 [`FOREIGN_DROP_MAX`]
-/// ——共享通道 wave10/14 活性面，单发壳同纪律）。Err = 链断/帽到/弃置
-/// 越界（**不重发**——请求可能仍在途，blk_rpc 应答帽纪律）。收割入
-/// 满幅 scratch 再判形（超幅外来消息 EINVAL 误判链断——raw_valid 同坑）。
+/// ——共享端上的活性面，单发壳同纪律；登记端点之间由私有应答通道 1b 闭
+/// 合）。Err = 链断/帽到/弃置越界（**不重发**——请求可能仍在途，blk_rpc
+/// 应答帽纪律）。收割走 [`netd_rpc_harvest_n`]（一次一条）取满幅槽——单
+/// 发 recv 以缓冲幅为容量，超幅外来消息 EINVAL 回滚钉死队首（收割面永久
+/// 毒化点）。端点快照（1b-3）在入口取一次下传两相，出口经
+/// [`netd_rpc_settle`] 给状态机记了结（收到应答，含旧 netd 拒形）或放弃。
 fn netd_vmo_rpc(
     req: &[u8],
     dup: Handle,
@@ -603,26 +1224,55 @@ fn netd_vmo_rpc(
     judge: impl Fn(&[u8]) -> bool,
     rep: &mut [u8],
 ) -> Result<VmoHarvest, ()> {
-    if !netd_rpc_issue_h(req, dup) {
+    let ep = netd_ep();
+    let r = netd_vmo_judge(ep, req, dup, cap_ns, judge, rep);
+    netd_rpc_settle(ep, r.is_ok());
+    r
+}
+
+/// [`netd_vmo_rpc`] 的判形收割体（端点已定）。
+fn netd_vmo_judge(
+    ep: NetdEp,
+    req: &[u8],
+    dup: Handle,
+    cap_ns: u64,
+    judge: impl Fn(&[u8]) -> bool,
+    rep: &mut [u8],
+) -> Result<VmoHarvest, ()> {
+    // 入口闸：欠着栅栏就先在本 RPC 自己的帽内等它的应答；等不到这一次不发
+    // （别名未被 take 未迁出，本函数收口关闭——同 issue_h 的失败契约）。
+    if !netd_gate(ep, now() + cap_ns) {
+        let _ = berry_handle_close(dup);
+        return Err(());
+    }
+    if !netd_rpc_issue_h(ep.h, req, dup) {
         return Err(());
     }
     let dl = now() + cap_ns;
-    let mut scratch = [0u8; ndp::RT_SEQ_REP_MAX];
+    // 单次取用暂存：须同时容得下本请求应答（op9 3B/op10 4B）与旧 netd 拒形
+    // （1B/5B，[`vmo_old_netd_reject`]）——5B 拒形可越 rep 幅，故按
+    // REPLY_LEN 幅取一次再分别判，不对同一槽二次取用（取用对携句柄槽有
+    // 关句柄副作用，双调 = 同组句柄关两遍）。
+    const _: () = assert!(ndp::REPLY_LEN >= ndp::VMO_REP_LEN && ndp::REPLY_LEN >= ndp::RT_VMO_REP_LEN);
+    let mut buf = [0u8; ndp::REPLY_LEN];
     let mut dropped = 0usize;
     loop {
-        let n = netd_rpc_harvest_dl(dl, &mut scratch).ok_or(())?;
-        if judge(&scratch[..n]) && n <= rep.len() {
-            rep[..n].copy_from_slice(&scratch[..n]);
-            return Ok(VmoHarvest::Frame);
-        }
-        // 旧 netd 拒形仅在探针未明（VMO_PROBE==0）时作权威信号（审查修：
-        // probe==1 后新 netd 对 op9/op10 恒答 3B/4B 形，任何 1B/5B 拒形帧
-        // 按构造必为外来弃置——计 FOREIGN_DROP 续收，不翻永久回退，防
-        // 陈 ST_BAD 帧致 op9 割量滞丢/op10 线上静默重复）。单线程 ABI
-        // 口径（本模块 :1131 同款）——static mut 直读。
-        let probe = unsafe { core::ptr::read_volatile(&raw const VMO_PROBE) };
-        if probe == 0 && vmo_old_netd_reject(&scratch[..n]) {
-            return Ok(VmoHarvest::OldNetd);
+        netd_rpc_harvest_n(ep.h, dl, 1).ok_or(())?;
+        if let Some(n) = harvest_slot_take(0, &mut buf) {
+            if judge(&buf[..n]) && n <= rep.len() {
+                rep[..n].copy_from_slice(&buf[..n]);
+                return Ok(VmoHarvest::Frame);
+            }
+            // 旧 netd 拒形仅在探针未明（VMO_PROBE==0）时作权威信号（审查修：
+            // probe==1 后新 netd 对 op9/op10 恒答 3B/4B 形，任何 1B/5B 拒形帧
+            // 按构造必为外来弃置——计 FOREIGN_DROP 续收，不翻永久回退，防
+            // 陈 ST_BAD 帧致 op9 割量滞丢/op10 线上静默重复）。单线程 ABI
+            // 口径（`sock_send` Server 臂的 `VMO_PROBE != 2` 读点同款）
+            // ——static mut 直读。
+            let probe = unsafe { core::ptr::read_volatile(&raw const VMO_PROBE) };
+            if probe == 0 && vmo_old_netd_reject(&buf[..n]) {
+                return Ok(VmoHarvest::OldNetd);
+            }
         }
         dropped += 1;
         if dropped > FOREIGN_DROP_MAX {
@@ -771,10 +1421,17 @@ pub extern "C" fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
 /// `connect(2)`：目标 = legacy OP_TCP_OPEN（session-0 恰长形）。**地址
 /// 裁定（v1）**：协议无出站地址域（目的地恒 = SLIRP 网关 10.0.2.2，vnet
 /// 段构造钉死）——sin_addr 非网关 → ENETUNREACH 诚实拒；port 0 →
-/// EINVAL；family 域外 → EAFNOSUPPORT。恒阻塞至握手帽（vnet 30s →
-/// client 45s；O_NONBLOCK 不分岔——无 EINPROGRESS 谎报面，异步连接 v1
-/// 无协议承载）。成功 → Client 表项（sid=0：session-0 系统独占——
-/// 二连由 vnet ST_BUSY → EIO 收口）。
+/// EINVAL；family 域外 → EAFNOSUPPORT。恒阻塞至握手帽（vnet 握手帽
+/// `TCPS_OPEN_CAP_NS` 20s → client 收侧帽 `CAP_SLOW_NS` 90s；O_NONBLOCK
+/// 不分岔——无 EINPROGRESS 谎报面，异步连接 v1 无协议承载）。成功 →
+/// Client 表项（sid=0：session-0 系统独占——二连由 vnet ST_BUSY → EBUSY
+/// 收口：会话位被占不是链断；在席会话已死（Closed/CloseWait）时 vnet 接
+/// 管腾位，不答 BUSY；libc 侧有界重试 [`CONNECT_EBUSY_RETRIES`] 次、间隔
+/// [`POLL_TICK_NS`]，尽仍忙才把 EBUSY 交给调用方）。失败不写表项、fd
+/// 保持未连接；其中 **RPC 放弃**（帽到/链断——不是状态应答）时会话可能
+/// 已在服务端建成，私有端点经 [`netd_ep_release`] 丢弃它；请求被入口闸拦
+/// 下（确未发出）时不发 RELEASE。欠着栅栏时最长阻塞是栅栏等待加本 RPC 的
+/// 帽（各 [`CAP_SLOW_NS`]）。
 #[no_mangle]
 pub unsafe extern "C" fn connect(fd: c_int, addr: *const SockAddr, len: u32) -> c_int {
     let mut e = match sock_entry(fd) {
@@ -801,18 +1458,30 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const SockAddr, len: u32) -> 
     if crate::io::netd_h() == 0 {
         return err_ret(crate::ENODEV); // 无 netd gift（EFI/裸/无盘拓扑）
     }
-    match rpc_st(SockOp::Connect, ndp::TcpSReq::Open { port: sa.port }, 0, CAP_SLOW_NS) {
-        Ok(()) => {
-            e.kind = SockKind::Client;
-            // SAFETY: 短借写回（Copy 值语义——RPC 期间无表操作）。
-            unsafe {
-                if let Some(slot) = SOCKETS.get_mut(fd) {
-                    *slot = e;
+    let mut busy = 0u32;
+    loop {
+        match rpc_st(SockOp::Connect, ndp::TcpSReq::Open { port: sa.port }, 0, CAP_SLOW_NS) {
+            Ok(()) => {
+                e.kind = SockKind::Client;
+                // SAFETY: 短借写回（Copy 值语义——RPC 期间无表操作）。
+                unsafe {
+                    if let Some(slot) = SOCKETS.get_mut(fd) {
+                        *slot = e;
+                    }
                 }
+                return 0;
             }
-            0
+            // 会话位被占：等在席连接自己收口，节拍后重试。
+            Err(RpcFail::St(errno)) if errno == crate::EBUSY && busy < CONNECT_EBUSY_RETRIES => {
+                busy += 1;
+                sleep_tick();
+            }
+            Err(RpcFail::Abandoned) => {
+                netd_ep_release();
+                return err_ret(crate::EIO);
+            }
+            Err(f) => return err_ret(f.errno()),
         }
-        Err(errno) => err_ret(errno),
     }
 }
 
@@ -1123,7 +1792,8 @@ pub(crate) fn sock_send(fd: c_int, buf: *const u8, n: usize) -> ssize_t {
                 let data = unsafe { core::slice::from_raw_parts(buf.add(sent), chunk) };
                 match rpc_st(SockOp::Send, ndp::TcpSReq::Roundtrip { data }, e.sid, CAP_SLOW_NS) {
                     Ok(()) => sent += chunk,
-                    Err(errno) => {
+                    Err(f) => {
+                        let errno = f.errno();
                         return if sent > 0 {
                             sent as ssize_t
                         } else {
@@ -1137,9 +1807,86 @@ pub(crate) fn sock_send(fd: c_int, buf: *const u8, n: usize) -> ssize_t {
     }
 }
 
+/// K 窗出口三态（[`sock_send_win`] 的返回）。
+enum WinOut {
+    /// 全窗回显入槽。
+    Done(usize),
+    /// 中途返回：(已发量, errno, 是否放弃)。op 级状态应答（TIMEOUT/BAD
+    /// 等）是了结、不是放弃；链断/帽到/弃置越界/回显破缺是放弃——放弃的
+    /// 那一窗可能留有在途未了结的 op，要过 SYNC 栅栏。
+    Err(usize, c_int, bool),
+    /// 节奏面：窗空且发不出（槽缓冲余量不足——首片 EAGAIN/部分写）。
+    /// 没有 RPC 在途，不入状态机。
+    Pace(usize),
+}
+
+impl WinOut {
+    /// ABI 返回值（在途 op 的迟到应答按陈值弃——seq 收割面纪律，echo 不再
+    /// 入槽）。Done 恒返已发量（零长写 = 0，不置 errno）；其余两态同旧
+    /// bail 收口：已发部分 → 部分写；首片 → errno（Pace 恒 EAGAIN 档）。
+    fn ret(self) -> ssize_t {
+        let (sent, errno) = match self {
+            WinOut::Done(s) => return s as ssize_t,
+            WinOut::Err(s, e, _) => (s, e),
+            WinOut::Pace(s) => (s, crate::EAGAIN),
+        };
+        if sent > 0 {
+            sent as ssize_t
+        } else {
+            err_ret(errno) as ssize_t
+        }
+    }
+
+    /// 入状态机的了结事件：Some(true) 收到状态应答 / Some(false) 放弃 /
+    /// None 节奏面不入。
+    fn settle(&self) -> Option<bool> {
+        match *self {
+            WinOut::Done(_) => Some(true),
+            WinOut::Err(_, _, abandoned) => Some(!abandoned),
+            WinOut::Pace(_) => None,
+        }
+    }
+}
+
 /// Client 臂 K 窗实现（四刀 P2）。
+///
+/// 收割相走 recv_n 批收（[`netd_rpc_harvest_n`]，一批至多 K 条）：批内
+/// 余量由栈上游标跨迭代持有、逐条零 recv syscall 取用（携句柄槽除外
+/// ——每个句柄一次 close）；全部出口经 `leave!`
+/// 收尾——余槽只可能是陈值/外来（本窗已无可配对的在途 op，或本窗即弃），
+/// 排空只为关掉槽内已入表的句柄，不产生可观察行为（旧单发形下这些消息
+/// 留队由下一次 RPC 弃置——差别仅在下一次 RPC 的外来计数起点更干净）。
+///
+/// 端点快照（1b-3）在入口取一次、整窗持有——一窗跨多次 issue 与 harvest，
+/// 两相必须同一端点。批收上界（1b-4）：私有端点一批至多 K 条；回退态的
+/// 共享端一批一条，一次吃走 K 条会把邻居进程的应答一同弃出。出口经
+/// [`netd_rpc_settle`] 给状态机记了结或放弃（见 [`WinOut`]）。
 fn sock_send_pipe(fd: c_int, buf: *const u8, n: usize) -> ssize_t {
+    if n == 0 {
+        return 0; // 零长写 = 0（不触 RPC——旧形窗口体空转同值；recv 零长读同款）
+    }
+    let ep = netd_ep();
+    let out = sock_send_win(ep, fd, buf, n);
+    if let Some(ok) = out.settle() {
+        netd_rpc_settle(ep, ok);
+    }
+    out.ret()
+}
+
+/// [`sock_send_pipe`] 的窗口体（端点已定）。
+fn sock_send_win(ep: NetdEp, fd: c_int, buf: *const u8, n: usize) -> WinOut {
     let slot = slot_of(fd);
+    // 节奏面前置判据（与下面准入式同式：槽缓冲余量连一片都放不下）：这条出口
+    // 不触 RPC、不入状态机，所以放在入口闸之前——不该在闸里空等，也不该记一次
+    // 放弃。
+    if res_pending(slot) + ndp::TCP_DATA_MAX > RES_MAX {
+        return WinOut::Pace(0);
+    }
+    // 入口闸：欠着栅栏就先在窗口帽内等它的应答；等不到这一窗不发（按放弃
+    // 记——请求确未发出，没有在途 op）。
+    if !netd_gate(ep, now() + CAP_SLOW_NS) {
+        return WinOut::Err(0, crate::EIO, true);
+    }
     let mut sent = 0usize;
     // 窗口槽 FIFO（占用区 head..head+inflight）；seq 滚动发号（回绕距
     // 256 ≫ K——陈值判定 = seq ∉ 在途集即弃，超时 op 的迟到应答不毒化
@@ -1149,16 +1896,23 @@ fn sock_send_pipe(fd: c_int, buf: *const u8, n: usize) -> ssize_t {
     // 五刀①：外来消息（非 Tcp 形/陈 seq）弃置计数——帽内续收，越界
     // （> FOREIGN_DROP_MAX）= 洪泛/协议破缺真病面，loud bail。
     let mut foreign = 0usize;
-    /// 错误返回收口：已发部分 → 部分写；首片 → errno（在途 op 的迟到
-    /// 应答按陈值弃——seq 收割面纪律，echo 不再入槽）。
-    fn bail(sent: usize, errno: c_int) -> ssize_t {
-        if sent > 0 {
-            sent as ssize_t
-        } else {
-            err_ret(errno) as ssize_t
-        }
+    // recv_n 批收游标：`[b_next..b_len)` = 已批收未处理的槽
+    // （netd_rpc_harvest_n → HARVEST_SLOTS），先于下次 syscall 取用。
+    let (mut b_next, mut b_len) = (0usize, 0usize);
+    /// 出口收尾 + 返回：先排空批内余槽——余槽必为陈值/外来（本窗已无
+    /// 可配对的在途 op，或本窗即弃），取用只为关掉槽内已入表的句柄
+    /// （内核已把它们插进本进程句柄表，不走取用即泄漏）；零 recv syscall
+    /// ——槽已在内存，只有携句柄槽逐句柄 close。
+    macro_rules! leave {
+        ($v:expr) => {{
+            while b_next < b_len {
+                let _ = harvest_slot_take(b_next, &mut []);
+                b_next += 1;
+            }
+            return $v;
+        }};
     }
-    while sent < n || inflight > 0 {
+    'win: while sent < n || inflight > 0 {
         // —— issue 相 ——
         // ① BUSY 退避到期：同 seq 重发（请求原文在 echo 前缀——BUSY 即
         //    未入环必无回显覆写）。
@@ -1169,7 +1923,7 @@ fn sock_send_pipe(fd: c_int, buf: *const u8, n: usize) -> ssize_t {
                     if let Some(rn) =
                         ndp::encode_rt_seq_request(&mut req, &op.echo[..op.len], op.seq)
                     {
-                        let _ = netd_rpc_issue(&req[..rn]); // 链断留收割相收口
+                        let _ = netd_rpc_issue(ep.h, &req[..rn]); // 链断留收割相收口
                     }
                     op.retry_dl = 0;
                 }
@@ -1191,9 +1945,9 @@ fn sock_send_pipe(fd: c_int, buf: *const u8, n: usize) -> ssize_t {
                 Some(rn) => rn,
                 None => break, // 参数面（chunk ≤ TCP_DATA_MAX 恒过——防御）
             };
-            if netd_rpc_issue(&req[..rn]).is_none() {
+            if netd_rpc_issue(ep.h, &req[..rn]).is_none() {
                 if inflight == 0 {
-                    return bail(sent, crate::EIO);
+                    leave!(WinOut::Err(sent, crate::EIO, true));
                 }
                 break;
             }
@@ -1208,9 +1962,9 @@ fn sock_send_pipe(fd: c_int, buf: *const u8, n: usize) -> ssize_t {
         //（首片即不足 = EAGAIN——读写节奏面，调用方先读再写）。
         if inflight == 0 {
             if sent >= n {
-                return sent as ssize_t;
+                leave!(WinOut::Done(sent));
             }
-            return bail(sent, crate::EAGAIN);
+            leave!(WinOut::Pace(sent));
         }
         // —— harvest 相：帽内等一应答（有 BUSY 待重发时收割帽收到退避
         // 时刻——空等帽不吞重发窗）；seq 配对，陈值弃续收。——
@@ -1223,28 +1977,53 @@ fn sock_send_pipe(fd: c_int, buf: *const u8, n: usize) -> ssize_t {
             }
         }
         let mut rep = [0u8; ndp::RT_SEQ_REP_MAX];
-        let got = match netd_rpc_harvest_dl(cap, &mut rep) {
-            Some(k) => k,
-            None => {
-                // 帽到：若因退避时刻截短（重发窗到）→ 回 issue 相；真帽到
-                // → 部分写/EIO。
-                let retry_due = win.iter().any(|w| {
-                    w.as_ref().map(|o| o.retry_dl != 0 && now() >= o.retry_dl) == Some(true)
-                });
-                if retry_due {
-                    continue;
+        // —— 取下一条可解析应答：批内有余量 → 零 syscall 取下一槽；批空 →
+        //    recv_n 一次排空一批（帽同上；批幅见函数头注）。外来槽（越幅/
+        //    携句柄——非 Tcp 形）弃置续取，计入弃置界。——
+        let got = loop {
+            if b_next >= b_len {
+                let batch = if ep.private { ndp::RT_PIPE_K } else { 1 };
+                match netd_rpc_harvest_n(ep.h, cap, batch) {
+                    Some(k) => {
+                        b_len = k;
+                        b_next = 0;
+                    }
+                    None => {
+                        // 帽到：若因退避时刻截短（重发窗到）→ 回 issue 相；真帽到
+                        // → 部分写/EIO。
+                        let retry_due = win.iter().any(|w| {
+                            w.as_ref()
+                                .map(|o| o.retry_dl != 0 && now() >= o.retry_dl)
+                                == Some(true)
+                        });
+                        if retry_due {
+                            continue 'win;
+                        }
+                        leave!(WinOut::Err(sent, crate::EIO, true));
+                    }
                 }
-                return bail(sent, crate::EIO);
+            }
+            let i = b_next;
+            b_next += 1;
+            match harvest_slot_take(i, &mut rep) {
+                Some(g) => break g,
+                None => {
+                    // 五刀①同款：非 Tcp 形外来槽弃置续收；越界 = 真病面 loud。
+                    foreign += 1;
+                    if foreign > FOREIGN_DROP_MAX {
+                        leave!(WinOut::Err(sent, crate::EIO, true));
+                    }
+                }
             }
         };
         let r = match ndp::parse_tcp_reply(&rep[..got]) {
             Some(r) => r,
             None => {
-                // 五刀①：非 Tcp 形外来应答（他请求迟到——共享通道活性面）
+                // 五刀①：非 Tcp 形外来应答（他请求迟到——共享端活性面）
                 // 弃置续收，不 bail 本窗口；越界 = 真病面 loud。
                 foreign += 1;
                 if foreign > FOREIGN_DROP_MAX {
-                    return bail(sent, crate::EIO);
+                    leave!(WinOut::Err(sent, crate::EIO, true));
                 }
                 continue;
             }
@@ -1255,7 +2034,7 @@ fn sock_send_pipe(fd: c_int, buf: *const u8, n: usize) -> ssize_t {
         let Some(i) = hit else {
             foreign += 1;
             if foreign > FOREIGN_DROP_MAX {
-                return bail(sent, crate::EIO);
+                leave!(WinOut::Err(sent, crate::EIO, true));
             }
             continue;
         };
@@ -1264,7 +2043,7 @@ fn sock_send_pipe(fd: c_int, buf: *const u8, n: usize) -> ssize_t {
                 let Some(op) = win[i].as_mut() else { continue };
                 if r.data.len() != op.len {
                     // 回显短斤/超长 = 协议破缺（loud 错误面）。
-                    return bail(sent, crate::EIO);
+                    leave!(WinOut::Err(sent, crate::EIO, true));
                 }
                 op.echo[..op.len].copy_from_slice(r.data);
                 op.got = op.len;
@@ -1274,7 +2053,7 @@ fn sock_send_pipe(fd: c_int, buf: *const u8, n: usize) -> ssize_t {
                 // 环/op 容量背压：同 seq 退避重发（1s 节拍，收割帽内）。
                 // F87 liveness 帽：自首次 BUSY 起 60s 仍持续背压（vnet 侧
                 // ops 环占死/对抗形——TIMEOUT 终局被占死吞掉）→ bail，send
-                // 不再无限退避。
+                // 不再无限退避。窗内其余 op 可能仍在途——按放弃收口。
                 let Some(op) = win[i].as_mut() else { continue };
                 let t = now();
                 if op.busy_since == 0 {
@@ -1283,14 +2062,14 @@ fn sock_send_pipe(fd: c_int, buf: *const u8, n: usize) -> ssize_t {
                     // 帽快速 bail 兜底，无 liveness 洞）。
                     op.busy_since = t.max(1);
                 } else if t >= op.busy_since + BUSY_CAP_NS {
-                    return bail(sent, crate::EIO);
+                    leave!(WinOut::Err(sent, crate::EIO, true));
                 }
                 op.retry_dl = t + POLL_TICK_NS;
                 continue;
             }
             st => {
-                // TIMEOUT/BAD 等 op 级错误。
-                return bail(sent, sock_rpc_errno(SockOp::Send, st));
+                // TIMEOUT/BAD 等 op 级错误：状态应答即了结，不是放弃。
+                leave!(WinOut::Err(sent, sock_rpc_errno(SockOp::Send, st), false));
             }
         }
         // —— 队头收割入槽（按 op 序——回显流序不变式）。——
@@ -1308,7 +2087,7 @@ fn sock_send_pipe(fd: c_int, buf: *const u8, n: usize) -> ssize_t {
             inflight -= 1;
         }
     }
-    sent as ssize_t
+    leave!(WinOut::Done(sent))
 }
 
 /// Server 臂大块 RT 的 VMO 形（op10）单片：本体 vmo_write 预填 →

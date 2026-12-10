@@ -234,11 +234,60 @@ fn cli_gen_keys_parity_oracle() {
     let pr = run(&py, &["--gen-keys", skp.to_str().unwrap(), pkp.to_str().unwrap()]);
     assert_eq!(pr.rc, 0, "Python --gen-keys 失败：{}", pr.err);
     assert_eq!(rr.rc, 0, "Rust --gen-keys 失败：{}", rr.err);
-    // stdout 全等（berry-sign 版本行 + 注行——零路径面）。
-    assert_eq!(pr.out.trim(), rr.out.trim(), "--gen-keys stdout 不等");
-    for (f, n) in [(&skr, 64usize), (&pkr, 32)] {
+    // stdout 全等（零路径面）：keygen 行 = berry-sign 透传 `keygen: <pk_path>
+    // pk=<64hex>`——路径（r.pk/p.pk 两目录）与 pk（每次随机）双侧必异，
+    // 归一化为 `<PK-OUT>`/`<HEX64>` 占位后逐行全等；其余行（dev 密钥注行）
+    // 逐字全等。此前直接 assert_eq 全文——berry-sign 在席即必红（冷树
+    // 缺席 skip 遮掩，本机 target-cargo 有 bin 即咬）。
+    fn norm_gen_keys_out(s: &str) -> String {
+        s.lines()
+            .map(|l| {
+                if let Some(rest) = l.strip_prefix("keygen: ") {
+                    if let Some(pkpos) = rest.find(" pk=") {
+                        let hexpart = &rest[pkpos + 4..];
+                        if hexpart.len() == 64 && hexpart.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return format!("keygen: <PK-OUT> pk=<HEX64>");
+                        }
+                    }
+                }
+                l.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    let (prn, rrn) = (norm_gen_keys_out(pr.out.trim()), norm_gen_keys_out(rr.out.trim()));
+    assert!(prn.contains("keygen: <PK-OUT> pk=<HEX64>"), "Python keygen 行形状非预期：{prn}");
+    assert!(rrn.contains("keygen: <PK-OUT> pk=<HEX64>"), "Rust keygen 行形状非预期：{rrn}");
+    assert_eq!(prn, rrn, "--gen-keys stdout 不等（归一化后）");
+    // 产物存在性与长度：sk 32B 原始私钥（0600）+ pk 32B = ed25519::public_key
+    //（berry-sign 头注钉板；sign/sign-raw 消费 read_exact32 同口径）。此前
+    // 断 sk 64B——与 berry-sign 自 SDK-2 P1 落地起的 32B 实现相抵，从未在
+    // berry-sign 在席时绿过（冷树缺席 skip 遮掩）。
+    for (f, n) in [(&skr, 32usize), (&pkr, 32)] {
         let b = fs::read(f).unwrap_or_default();
         assert_eq!(b.len(), n, "{} 长度 {n}B 预期（got {}B）", f.display(), b.len());
+    }
+    // 透传行 pk=<hex> 字段与 pk 产物字节对拍（两侧各一——keygen 行真对应
+    // 本侧产物，非他目录串扰）。
+    for (out, pkf) in [(&pr.out, &pkp), (&rr.out, &pkr)] {
+        let hexline = out
+            .lines()
+            .find_map(|l| l.strip_prefix("keygen: ").and_then(|r| r.rsplit(" pk=").next()))
+            .expect("keygen 行缺 pk= 字段");
+        let want: Vec<u8> = (0..hexline.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hexline[i..i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(want, fs::read(pkf).unwrap(), "keygen 行 pk 字段与 {pkf:?} 产物不等");
+    }
+    // sk 权限 0600（dev 纪律——write_secret mode 执法面；两产物侧同律）。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for f in [&skr, &skp] {
+            let mode = fs::metadata(f).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{f:?} 权限 {mode:o} 非 0600");
+        }
     }
     // 用法错：单参 → 双侧 exit 2。
     let r2 = run(&bin, &["--gen-keys", "only-one"]);

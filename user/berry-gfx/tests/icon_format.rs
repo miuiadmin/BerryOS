@@ -17,10 +17,13 @@
 
 use berry_gfx::icon::{decode, IconError, IconFormat, ImageDesc};
 
-/// A=0x80 的半透明红 / 纯蓝 / 纯绿——alpha 保留面的三常量。
+/// A=0x80 的半透明红 / 纯蓝 / 纯绿——线上的直透明度三常量（蓝、绿带色却
+/// 全透明：预乘出口归零的那一类）。不透明的蓝、绿给几何与线格式测试用。
 const ARGB_HALF_RED: u32 = 0x8000_0080;
 const BLUE: u32 = 0x0000_00FF;
 const GREEN: u32 = 0x0000_FF00;
+const BLUE_OPAQUE: u32 = 0xFF00_00FF;
+const GREEN_OPAQUE: u32 = 0xFF00_FF00;
 
 /// 测试侧手工编码：`byi1(w, h, segs, extra)`——segs 展开 + 尾部夹带
 /// extra 字节（TrailingBytes 面的造源）。**不与 decode 共享任何代码**
@@ -57,33 +60,47 @@ fn remagic(v: &[u8], m: &[u8; 4]) -> Vec<u8> {
 // —— 展开语义：多段 RLE 按段序铺 + desc 回执 ——
 #[test]
 fn byi1_decodes_rle_in_order() {
-    // 3×2，三段 (1,半透红)(2,蓝)(3,绿)——恰 6 像素。
-    let wire = byi1(3, 2, &[(1, ARGB_HALF_RED), (2, BLUE), (3, GREEN)], b"");
+    // 3×2，三段 (1,半透红)(2,不透蓝)(3,不透绿)——恰 6 像素。
+    let wire = byi1(3, 2, &[(1, ARGB_HALF_RED), (2, BLUE_OPAQUE), (3, GREEN_OPAQUE)], b"");
     let mut out = [0xdead_beefu32; 6];
     assert_eq!(decode(&wire, &mut out), Ok(ImageDesc { w: 3, h: 2 }));
     assert_eq!(
         out,
-        [ARGB_HALF_RED, BLUE, BLUE, GREEN, GREEN, GREEN],
-        "段序展开：段内同色、段间按流序"
+        [0x8000_0040, BLUE_OPAQUE, BLUE_OPAQUE, GREEN_OPAQUE, GREEN_OPAQUE, GREEN_OPAQUE],
+        "段序展开：段内同色、段间按流序；不透明像素出口原样"
     );
-    // alpha 位原样保留（解码不消费——A=0x80 逐位到 out）。
-    assert_eq!(out[0] >> 24, 0x80, "A 位不丢不改");
+    // 出口是预乘：半透红（A=0x80）的红色通道乘透明度——(0x80·0x80+127)/255 = 0x40。
+    assert_eq!(out[0] >> 24, 0x80, "透明度不动");
+}
+
+// —— 出口即预乘：带色的全透明像素归零，半透明像素各通道按透明度缩 ——
+#[test]
+fn byi1_decode_output_is_premultiplied() {
+    // 1×3：(带色的全透明蓝)(半透绿)(四分之一透明白)。
+    let wire = byi1(1, 3, &[(1, BLUE), (1, 0x8000_FF00), (1, 0x40FF_FFFF)], b"");
+    let mut out = [0u32; 3];
+    assert_eq!(decode(&wire, &mut out), Ok(ImageDesc { w: 1, h: 3 }));
+    // 半透绿：G = (255·128+127)/255 = 128；四分之一白：三通道都是 (255·64+127)/255 = 64。
+    assert_eq!(out, [0, 0x8000_8000, 0x4040_4040]);
+    for px in out {
+        assert!((px & 0xFF) <= px >> 24 && ((px >> 8) & 0xFF) <= px >> 24 && ((px >> 16) & 0xFF) <= px >> 24);
+    }
 }
 
 // —— 单段满图 + 头十字节各字段（wire 钉板）——
 #[test]
 fn byi1_header_wire_layout_pinned() {
-    // 2×2 单段 (4, 蓝)：手排 wire 的字节序（LE 逐字节钉板）。
-    let wire = byi1(2, 2, &[(4, BLUE)], b"");
+    // 2×2 单段 (4, 不透蓝)：手排 wire 的字节序（LE 逐字节钉板）。
+    let wire = byi1(2, 2, &[(4, BLUE_OPAQUE)], b"");
     assert_eq!(
         &wire[..10],
         &[b'B', b'Y', b'I', b'1', 1, 0, 2, 0, 2, 0],
         "magic 字面序 + version/flags + w/h 双 LE u16"
     );
-    assert_eq!(&wire[10..], &[4, 0, 0xFF, 0, 0, 0], "count LE u16 + pixel LE u32");
+    assert_eq!(&wire[10..], &[4, 0, 0xFF, 0, 0, 0xFF], "count LE u16 + pixel LE u32");
     let mut out = [0u32; 4];
     assert_eq!(decode(&wire, &mut out), Ok(ImageDesc { w: 2, h: 2 }));
-    assert_eq!(out, [BLUE; 4]);
+    assert_eq!(out, [BLUE_OPAQUE; 4]);
     assert_eq!(ImageDesc { w: 2, h: 2 }.pixels(), 4);
 }
 
@@ -91,20 +108,20 @@ fn byi1_header_wire_layout_pinned() {
 #[test]
 fn byi1_accepts_full_cap_256x256() {
     // 单段 count 上限 65535 < 65536 → 帽上图像结构性必须 ≥2 段。
-    let wire = byi1(256, 256, &[(65535, BLUE), (1, GREEN)], b"");
+    let wire = byi1(256, 256, &[(65535, BLUE_OPAQUE), (1, GREEN_OPAQUE)], b"");
     let mut out = vec![0u32; 65536];
     assert_eq!(decode(&wire, &mut out), Ok(ImageDesc { w: 256, h: 256 }));
-    assert_eq!(out[0], BLUE, "首像素");
-    assert_eq!(out[65534], BLUE, "末段前一像素");
-    assert_eq!(out[65535], GREEN, "第二段的恰 1 像素落在最末");
+    assert_eq!(out[0], BLUE_OPAQUE, "首像素");
+    assert_eq!(out[65534], BLUE_OPAQUE, "末段前一像素");
+    assert_eq!(out[65535], GREEN_OPAQUE, "第二段的恰 1 像素落在最末");
     // 1×65535 与 65535×1：单维上界（帽内合法——两维各自 u16 全域；
     // n=65535 < 帽 → 单段可容）。
     for (w, h) in [(1u16, 65535u16), (65535, 1)] {
         let n = w as usize * h as usize;
-        let wire = byi1(w, h, &[(n as u16, BLUE)], b"");
+        let wire = byi1(w, h, &[(n as u16, BLUE_OPAQUE)], b"");
         let mut out = vec![0u32; n];
         assert_eq!(decode(&wire, &mut out), Ok(ImageDesc { w: w as u32, h: h as u32 }));
-        assert_eq!(out[n - 1], BLUE, "单段末像素");
+        assert_eq!(out[n - 1], BLUE_OPAQUE, "单段末像素");
     }
 }
 
@@ -286,26 +303,25 @@ fn byi1_every_error_leaves_out_untouched() {
     }
 }
 
-// —— 端到端：BYI1 wire → decode → DrawImage(Argb) → 像素断言 ——
+// —— 端到端：BYI1 wire → decode → DrawImage(PremulArgb) → 像素断言 ——
 //
-// 段② 资产管线的闭环验收：解码产物经 `cmd::ImageSrc::Argb` 绘制消费
-// （同序直用零转换——decode 的 out 即 Argb 的 px）；A 位 1-bit 透明键
-// 在绘制面执法（数据面只保证 A 原样保留，两半各司其职）。
+// 资产管线的闭环验收：解码出口是预乘 ARGB，经 `cmd::ImageSrc::PremulArgb`
+// 绘制消费——全透明像素不写、不透明像素直写、带透明度的像素按预乘 SrcOver
+// 合到目标（期望值取 berry-gfx 公开的混合函数，逐像素独立复算）。
 #[test]
 fn byi1_to_draw_image_end_to_end() {
+    use berry_gfx::blend;
     use berry_gfx::cmd::{Color, CommandEncoder, ImageSrc};
     use berry_gfx::color::{TextureDesc, TextureFormat};
     use berry_gfx::pass::PassDescriptor;
     use berry_gfx::queue::Queue;
 
-    // 3×2，四段恰 6 像素：[透明, 半透绿, 蓝, 纯绿, 蓝, 蓝]——半透绿
-    // （A=0x80, RGB=绿）与纯绿渲染必须同值（A 只做非零键、无 blend）。
-    // 注意：本文件既有 BLUE/GREEN 常量的 A 位 = 0（decode 面不消费
-    // alpha 故随手定义）——1-bit 键下是透明像素，此处局部带 A=0xFF。
+    // 3×2，四段恰 6 像素：[透明(带色), 半透绿, 蓝, 蓝, 蓝, 纯绿]（第三段
+    // 跨行延续）。首像素线上带着蓝色而透明度是零——出口归零后不写。
     let wire = byi1(
         3,
         2,
-        &[(1, 0x0000_0000), (1, 0x8000_FF00), (3, 0xFF00_00FF), (1, 0xFF00_FF00)],
+        &[(1, BLUE), (1, 0x8000_FF00), (3, BLUE_OPAQUE), (1, GREEN_OPAQUE)],
         b"",
     );
     let mut out = [0u32; 6];
@@ -318,7 +334,7 @@ fn byi1_to_draw_image_end_to_end() {
     let mut fb = vec![0xEEu8; d.need_bytes()];
     let mut enc = CommandEncoder::new();
     enc.draw_image(
-        ImageSrc::Argb { w: desc.w, h: desc.h, px: &out },
+        ImageSrc::PremulArgb { w: desc.w, h: desc.h, px: &out },
         2,
         3,
         Color { r: 255, g: 255, b: 255 }, // fg 不适用面——被忽略
@@ -332,12 +348,17 @@ fn byi1_to_draw_image_end_to_end() {
         let o = y * 64 + x * 4;
         u32::from_le_bytes(fb[o..o + 4].try_into().unwrap())
     };
-    assert_eq!(rd(2, 3), 0xEEEE_EEEE, "A=0 透明键：底穿透");
-    assert_eq!(rd(3, 3), 0x0000_FF00, "半透绿 → 不透明绿（A 只做非零键，无 blend）");
+    // 半透绿：A=0x80、预乘后 G=0x80，合到底色 0xEE 上——期望值由混合函数给
+    // （它收发逻辑序 RGB；纹理字节序是 B,G,R,X，倒回来拼成读数用的 u32）。
+    let mixed = blend::premul([0xEE; 3], [0x00, 0x80, 0x00], 0x80);
+    let mixed = u32::from_le_bytes([mixed[2], mixed[1], mixed[0], 0]);
+    assert_eq!(rd(2, 3), 0xEEEE_EEEE, "全透明（线上带着蓝色）：不写，底穿透");
+    assert_eq!(rd(3, 3), mixed, "半透绿按预乘 SrcOver 合到目标");
+    assert_ne!(rd(3, 3), 0x0000_FF00, "不再是一位透明键的不透明覆盖");
     assert_eq!(rd(4, 3), 0x0000_00FF, "蓝");
     assert_eq!(rd(2, 4), 0x0000_00FF, "蓝（段序展开：第 3 段跨行延续）");
     assert_eq!(rd(3, 4), 0x0000_00FF);
-    assert_eq!(rd(4, 4), 0x0000_FF00, "纯绿——与半透绿同值（no-blend 对照）");
+    assert_eq!(rd(4, 4), 0x0000_FF00, "纯绿");
     assert_eq!(rd(1, 3), 0xEEEE_EEEE, "图像区外未触（左）");
     assert_eq!(rd(2, 2), 0xEEEE_EEEE, "图像区外未触（上）");
     assert_eq!(rd(5, 4), 0xEEEE_EEEE, "图像区外未触（右）");

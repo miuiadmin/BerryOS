@@ -5,10 +5,11 @@
 //! 定时器** + IRQ33 = PL011_RX、IRQ39 = PL061、IRQ40 = PL1_RX 与 SGI 双号
 //!（PPI=16..31、SPI=32+；Phase 1 单核旧注 2026-11-17 系统审计翻正）。
 //!
-//! **GICD 序**（plan Step 7）：`CTLR=0` → 禁/清 pending/去活 ID 0..31
-//! （`ICENABLER0`/`ICPENDR0`/`ICACTIVER0`）→ 设 IRQ27 优先级/target/触发 →
-//! `ISENABLER0 bit27` → `CTLR=1`。**GICC**：`PMR=0xFF` → `CTLR=1`。
-//! DAIF 仍屏蔽——Step 8 才 `daifclr #2`。
+//! **GICD 序**（plan Step 7）：`CTLR=0` → 读 `GICD_TYPER.ITLinesNumber`、逐组
+//! （ID 0..31 与全部 SPI 组）禁/清 pending/去活（`ICENABLER<n>`/`ICPENDR<n>`/
+//! `ICACTIVER<n>`）→ 向最高一组末位 SPI 的优先级字节写全 1 读回、探优先级位宽 →
+//! 设 IRQ27 优先级/target/触发 → `ISENABLER0 bit27` → `CTLR=1`。**GICC**：
+//! `PMR`=探测掩码 → `CTLR=1`。DAIF 仍屏蔽——Step 8 才 `daifclr #2`。
 //!
 //! **IAR-before-EOIR 不变式**：handler 先读 [`acknowledge`]（取 IRQ ID、ack），
 //! 处理完写 [`end`]（同 ID）。漏 EOIR → GIC 卡死不再投递（Step 8 在 timer handler 落地）。
@@ -19,12 +20,20 @@
 //! 写 level 与读回一致。
 
 use crate::mmio;
-use crate::{GICD_BASE, GICC_BASE, KERNEL_VA_BASE};
+use crate::{GICD_BASE, GICC_BASE, GICR_BASE, GICR_STRIDE, KERNEL_VA_BASE};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+/// GICv2 分发器寄存器位域（组数/末位 INTID/优先级位宽/掩码）——单源在
+/// berry-wakeface（host 钉板在那边，位宽探测的牙只在那边；本模块消费同一函数）。
+pub use berry_wakeface::{
+    banks_of, prio_bits_of, prio_mask_of, top_intid_of, TOP_INTID_CAP,
+};
 
 /// MMIO 走高半直映别名（2b-2 低半退役：低半身份不再可用）。物理基址常量留在
 /// `lib.rs` 供 boot 建表（表内容须 PA）。
 const GICD: usize = KERNEL_VA_BASE + GICD_BASE;
 const GICC: usize = KERNEL_VA_BASE + GICC_BASE;
+const GICR: usize = KERNEL_VA_BASE + GICR_BASE;
 
 /// IRQ 编号：CNTV 虚拟定时器（PPI 11，GICv2 ID 27）。
 pub const IRQ_CNTV: usize = 27;
@@ -52,10 +61,13 @@ pub const SPURIOUS: u32 = 1023;
 
 // ---- GICD 寄存器偏移 ----
 const GICD_CTLR: usize = 0x000;
+/// 分发器类型寄存器：bits[4:0] = `ITLinesNumber`（寄存器组数为其值加一）。
+const GICD_TYPER: usize = 0x004;
 const GICD_ISENABLER0: usize = 0x100;
 const GICD_ICENABLER0: usize = 0x180;
 const GICD_ISPENDR0: usize = 0x200;
 const GICD_ICPENDR0: usize = 0x280;
+const GICD_ISACTIVER0: usize = 0x300;
 const GICD_ICACTIVER0: usize = 0x380;
 /// 每 IRQ 一字节。
 const GICD_IPRIORITYR: usize = 0x400;
@@ -74,24 +86,113 @@ const GICC_PMR: usize = 0x004;
 const GICC_IAR: usize = 0x00c;
 const GICC_EOIR: usize = 0x010;
 
-/// IRQ27 优先级（0=最高）。PMR=0xFF 全放行，故任意值通过；取 0xa0 避开 secure 预留口径。
+// ---- GICv3 版本面 ----
+/// GICv3 `GICD_CTLR.ARE_NS`（非安全亲和路由使能）。
+const GICD_CTLR_ARE_NS: u32 = 1 << 4;
+/// GICv3 `GICD_CTLR.EnableGrp1A`（Group 1 非安全聚合使能）。
+const GICD_CTLR_ENABLE_G1A: u32 = 1 << 1;
+/// GICv3 `GICD_CTLR.EnableGrp1`（Group 1 使能）。
+const GICD_CTLR_ENABLE_G1: u32 = 1 << 0;
+/// GICv3 `GICD_IGROUPR` 基址（每 32 条一个字）。
+const GICD_IGROUPR: usize = 0x0080;
+/// GICv3 `GICD_IROUTER` 基址（每 8 字节一条，64 位）。
+const GICD_IROUTER: usize = 0x6000;
+/// GICv3 redistributor `GICR_WAKER` 偏移（RD_base）。
+const GICR_WAKER: usize = 0x0014;
+/// GICv3 redistributor SGI/PPI 段偏移。
+const GICR_SGI_OFFSET: usize = 0x10000;
+/// GICv3 `GICR_IGROUPR0`（SGI/PPI 组寄存器，per-CPU）。
+const GICR_IGROUPR0: usize = GICR_SGI_OFFSET + 0x0080;
+/// GICv3 `GICR_ISENABLER0`（SGI/PPI 使能寄存器，per-CPU）。
+const GICR_ISENABLER0: usize = GICR_SGI_OFFSET + 0x0100;
+/// GICv3 `GICR_ICENABLER0`（SGI/PPI 禁能寄存器，per-CPU）。
+const GICR_ICENABLER0: usize = GICR_SGI_OFFSET + 0x0180;
+/// GICv3 `GICR_ISPENDR0`（SGI/PPI 挂起寄存器，per-CPU）。
+const GICR_ISPENDR0: usize = GICR_SGI_OFFSET + 0x0200;
+/// GICv3 `GICR_ICPENDR0`（SGI/PPI 清挂起寄存器，per-CPU）。
+const GICR_ICPENDR0: usize = GICR_SGI_OFFSET + 0x0280;
+/// GICv3 `GICR_ICACTIVER0`（SGI/PPI 去活寄存器，per-CPU）。
+const GICR_ICACTIVER0: usize = GICR_SGI_OFFSET + 0x0380;
+/// GICv3 `GICR_IPRIORITYR0`（SGI/PPI 优先级字节，per-CPU）。
+const GICR_IPRIORITYR0: usize = GICR_SGI_OFFSET + 0x0400;
+/// GICv3 `GICR_ICFGR1`（PPI 触发配置寄存器，per-CPU）。
+const GICR_ICFGR1: usize = GICR_SGI_OFFSET + 0x0C04;
+/// GICv3 `GICR_IGRPMODR0`（SGI/PPI 组修改寄存器，per-CPU）。
+const GICR_IGRPMODR0: usize = GICR_SGI_OFFSET + 0x0D00;
+/// GICv3 `GICR_WAKER.ProcessorSleep`（bit 1：1 = 睡眠）。
+const GICR_WAKER_PROCESSOR_SLEEP: u32 = 1 << 1;
+/// GIC 版本（2 / 3）——[`init`] 探测后单写点，运行期只读。
+static GIC_VERSION: AtomicU8 = AtomicU8::new(2);
+
+/// IRQ27 优先级（0=最高）。PMR 取探测掩码（QEMU virt 八位全实现 = `0xFF` 全放行，
+/// 故任意值通过）；取 0xa0 避开 secure 预留口径。写入寄存器前由 `set_priority`
+/// 与探测掩码 [`PRIO_MASK`] 相与。
 const PRIO_CNTV: u8 = 0xa0;
 
-/// 初始化 GICv2：distributor + CPU interface，启用 IRQ27。
+/// 优先级掩码——[`init`] 探测后写入：实现的最高若干位全 1（QEMU virt 读回
+/// `0xFF`）。`GICC_PMR` 与各中断优先级字节按它对齐；未探测前取八位全放行。
+static PRIO_MASK: AtomicU8 = AtomicU8::new(0xFF);
+/// 分发器寄存器组数——[`init`] 探测后写入（未初始化为 0）。
+static BANKS: AtomicU8 = AtomicU8::new(0);
+/// 优先级实现位数——[`init`] 探测后写入（未探测按八位）。
+static PRIO_BITS: AtomicU8 = AtomicU8::new(8);
+/// 优先级探测的读回值——[`init`] 写入（未探测为 0）；ktest 样本对它重算位宽。
+static PRIO_READBACK: AtomicU8 = AtomicU8::new(0);
+/// [`ktest_inject`] 改写目标字节前的原值——[`ktest_uninject`] 复原用。
+static KTEST_TARGET_SAVED: AtomicU8 = AtomicU8::new(0);
+/// [`KTEST_TARGET_SAVED`] 是否有效（原值本身可为 0，故另立一位）。
+static KTEST_TARGET_VALID: AtomicBool = AtomicBool::new(false);
+
+/// 当前 GIC 版本是否为 GICv3（[`init`] 探测后真化）。
+pub fn is_v3() -> bool {
+    GIC_VERSION.load(Ordering::Relaxed) == 3
+}
+
+/// 探测 GIC 版本：读 `GICD_TYPER`，GICv3 QEMU 机型 bits[25:24] 恒置 1
+/// （A3V + No1N），GICv2 该两位恒 0（只有 bits[7:5] 的 CPU 数）。
+unsafe fn detect_version() -> u8 {
+    let typer = mmio::read(GICD + GICD_TYPER);
+    if typer & (0b11 << 24) == (0b11 << 24) {
+        3
+    } else {
+        2
+    }
+}
+
+/// 当前核的 GICv3 redistributor 基址（`GICR_BASE + cpu * GICR_STRIDE`）。
+fn redist_base(cpu: usize) -> usize {
+    GICR + cpu * GICR_STRIDE
+}
+
+/// 初始化 GIC（GICv2/GICv3 双路）：distributor + CPU interface，启用 IRQ27。
 ///
 /// **主核（CPU0）boot 期一次、仅此一处**——S-1 起副核**绝不**调用本函数：
 /// GICD 是全局单份，重跑的 `GICD_CTLR=0` 会清光 CPU0 已配的中断（结构性
 /// 灾难）；副核 GICC 面由 secondary_entry asm 内联配置（S-1）、CNTV 使能
-/// 面经 [`enable_cntv_this_core`]（S-2b）。
+/// 面经 [`enable_cntv_this_core`]（S-2b）。唯一例外：ktest 样本 `gic_banks`
+/// 在副核拉起前的屏蔽窗内重跑一次——此刻尚无 SPI 被使能、无他核在跑，重跑
+/// 把样本注入的使能/挂起/活跃三位清掉，并原样重建 IRQ27 与两条 SGI 的配置。
 ///
 /// # Safety
 /// MMIO 写（Device 映射区）；EL1、启动早期、单核。
 pub unsafe fn init() {
-    // ---- distributor：先关，再清状态 ----
-    mmio::write(GICD + GICD_CTLR, 0);
-    mmio::write(GICD + GICD_ICENABLER0, !0); // 禁用 ID 0..31
-    mmio::write(GICD + GICD_ICPENDR0, !0); // 清 pending
-    mmio::write(GICD + GICD_ICACTIVER0, !0); // 去活
+    let v = detect_version();
+    GIC_VERSION.store(v, Ordering::Relaxed);
+    if v == 3 {
+        init_v3();
+    } else {
+        init_v2();
+    }
+}
+
+/// GICv2 初始化（现行路径——Wave 2BL 起从 [`init`] 分流）。
+unsafe fn init_v2() {
+    // ---- distributor：先关，按组清状态，再探优先级位宽 ----
+    let banks = dist_sanitize();
+    BANKS.store(banks as u8, Ordering::Relaxed);
+    let bits = probe_prio_bits(top_intid_of(banks));
+    PRIO_BITS.store(bits as u8, Ordering::Relaxed);
+    PRIO_MASK.store(prio_mask_of(bits), Ordering::Relaxed);
 
     // IRQ27 配置。
     set_priority(IRQ_CNTV, PRIO_CNTV);
@@ -102,7 +203,7 @@ pub unsafe fn init() {
 
     // 启用 IRQ27 + 开 distributor。
     mmio::write(GICD + GICD_ISENABLER0, 1 << IRQ_CNTV);
-    // SGI_RESCHEDULE(1) 本核（CPU0）banked 使能（S-3a）：上方 `ICENABLER0=!0`
+    // SGI_RESCHEDULE(1) 本核（CPU0）banked 使能（S-3a）：上方逐组 `ICENABLER<n>=!0`
     // 把 ID 0..31 全段禁了（含 SGI 0..15），收端必须逐核补——CPU0 此处、
     // 副核 secondary_main 起手（[`enable_sgi_this_core`]，banked 纪律同款）。
     // 单核相零漂移：只使能无发送者，面结构性不触发。
@@ -114,38 +215,301 @@ pub unsafe fn init() {
     mmio::write(GICD + GICD_CTLR, 1);
 
     // ---- CPU interface：全优先级放行 + 开 ----
-    mmio::write(GICC + GICC_PMR, 0xff);
+    mmio::write(GICC + GICC_PMR, prio_mask() as u32);
     mmio::write(GICC + GICC_CTLR, 1);
 }
 
-/// 读回 IRQ27 配置自检（Step 7 信号）。
+/// GICv3 初始化（Wave 2BL 起接入 QEMU `virt` `gic-version=3`）。
+unsafe fn init_v3() {
+    // ① 分发器清态 + 组数/优先级位宽探测（GICv3 的 GICD_TYPER.ITLinesNumber
+    //    与 GICv2 同位；位宽走 `ICC_CTLR_EL1.PRIbits`——系统寄存器是 v3 的
+    //    权威源，Linux 同律；`PRIO_READBACK` 存合成值 = 位宽掩码，ktest 样本
+    //    对它重算位宽仍闭环）。
+    let banks = dist_sanitize();
+    BANKS.store(banks as u8, Ordering::Relaxed);
+    let bits = icc_pri_bits();
+    let mask = prio_mask_of(bits);
+    PRIO_BITS.store(bits as u8, Ordering::Relaxed);
+    PRIO_MASK.store(mask, Ordering::Relaxed);
+    PRIO_READBACK.store(mask, Ordering::Relaxed);
+
+    // ② SPI 段全量置 Group 1（非安全）——GICv3 的 IGROUPR 是 32 位一组。
+    for n in 0..banks {
+        mmio::write(GICD + GICD_IGROUPR + 4 * n, !0);
+    }
+
+    // ③ CPU0 redistributor + CPU interface 系统寄存器。
+    gicv3_init_this_core();
+
+    // ④ 开 distributor：ARE_NS + EnableGrp1A + EnableGrp1（Linux 同款序）。
+    mmio::write(
+        GICD + GICD_CTLR,
+        GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_G1A | GICD_CTLR_ENABLE_G1,
+    );
+
+    // ⑤ CPU0 的 PPI27 / SGI1 / SGI2 补使能——`enable_cntv_this_core` 只在
+    //    secondary_main 起手被副核调用，CPU0 若漏此步即无 tick（G1.5 超时根因）。
+    let rbase = redist_base(0);
+    mmio::write_u8(rbase + GICR_IPRIORITYR0 + IRQ_CNTV, PRIO_CNTV & prio_mask());
+    let cfg_off = rbase + GICR_ICFGR1;
+    let cfg_shift = 2 * (IRQ_CNTV % 16);
+    let mut cfg = mmio::read(cfg_off);
+    cfg &= !(0b11u32 << cfg_shift);
+    cfg |= 0b01u32 << cfg_shift; // level
+    mmio::write(cfg_off, cfg);
+    mmio::write(rbase + GICR_ICPENDR0, 1 << IRQ_CNTV);
+    mmio::write(rbase + GICR_ISENABLER0, 1 << IRQ_CNTV);
+    mmio::write(rbase + GICR_ICPENDR0, 1 << SGI_RESCHEDULE);
+    mmio::write(rbase + GICR_ISENABLER0, 1 << SGI_RESCHEDULE);
+    mmio::write(rbase + GICR_ICPENDR0, 1 << SGI_TLB_SHOOTDOWN);
+    mmio::write(rbase + GICR_ISENABLER0, 1 << SGI_TLB_SHOOTDOWN);
+}
+
+/// GICv3 当前核初始化：redistributor + CPU interface 系统寄存器。
+/// CPU0 由 [`init_v3`] 调；副核由 `secondary_main` 的
+/// [`enable_cntv_this_core`]/[`enable_sgi_this_core`] 首调触发（幂等）。
+unsafe fn gicv3_init_this_core() {
+    let cpu = crate::smp::cpu_id();
+    let rbase = redist_base(cpu);
+
+    // ① 唤醒 redistributor：清 ProcessorSleep（bit1）。
+    let waker = mmio::read(rbase + GICR_WAKER);
+    mmio::write(rbase + GICR_WAKER, waker & !GICR_WAKER_PROCESSOR_SLEEP);
+
+    // ② SGI/PPI 段清态（per-CPU banked）。
+    mmio::write(rbase + GICR_ICENABLER0, !0);
+    mmio::write(rbase + GICR_ICPENDR0, !0);
+    mmio::write(rbase + GICR_ICACTIVER0, !0);
+
+    // ③ SGI/PPI 全量置 Group 1（非安全）——GICv3 的 IGROUPR0 是 per-CPU 的。
+    mmio::write(rbase + GICR_IGROUPR0, !0);
+    mmio::write(rbase + GICR_IGRPMODR0, 0);
+
+    // ④ CPU interface 系统寄存器：先开 SRE（系统寄存器使能），再配 PMR/BPR/IGRPEN1。
+    icc_sre_enable();
+    icc_pmr_write(prio_mask() as u64);
+    icc_bpr1_write(0);
+    icc_igrpen1_write(1);
+}
+
+/// 读 `ICC_SRE_EL1`。
+#[inline]
+unsafe fn icc_sre_read() -> u64 {
+    let v: u64;
+    core::arch::asm!("mrs {}, icc_sre_el1", out(reg) v, options(nostack, preserves_flags));
+    v
+}
+
+/// 读 `ICC_CTLR_EL1`（GICv3 权威优先级位宽源）。
+#[inline]
+unsafe fn icc_ctlr_read() -> u64 {
+    let v: u64;
+    core::arch::asm!("mrs {}, icc_ctlr_el1", out(reg) v, options(nostack, preserves_flags));
+    v
+}
+
+/// 从 `ICC_CTLR_EL1.PRIbits` 取实现位数（字段值 0..7 → 位数 1..8）。
+fn icc_pri_bits() -> u32 {
+    // SAFETY: 只读系统寄存器，无副作用。
+    let v = unsafe { icc_ctlr_read() } as u32;
+    ((v >> 8) & 0x7) as u32 + 1
+}
+
+/// 写 `ICC_SRE_EL1`。
+#[inline]
+unsafe fn icc_sre_write(v: u64) {
+    core::arch::asm!("msr icc_sre_el1, {}", in(reg) v, options(nostack, preserves_flags));
+}
+
+/// 使能 `ICC_SRE_EL1.SRE`（系统寄存器访问使能）。
+#[inline]
+unsafe fn icc_sre_enable() {
+    let v = icc_sre_read() | 1;
+    icc_sre_write(v);
+    core::arch::asm!("isb", options(nostack, preserves_flags));
+}
+
+/// 写 `ICC_PMR_EL1`。
+#[inline]
+unsafe fn icc_pmr_write(v: u64) {
+    core::arch::asm!("msr icc_pmr_el1, {}", in(reg) v, options(nostack, preserves_flags));
+}
+
+/// 读 `ICC_PMR_EL1`。
+#[inline]
+unsafe fn icc_pmr_read() -> u64 {
+    let v: u64;
+    core::arch::asm!("mrs {}, icc_pmr_el1", out(reg) v, options(nostack, preserves_flags));
+    v
+}
+
+/// 写 `ICC_BPR1_EL1`。
+#[inline]
+unsafe fn icc_bpr1_write(v: u64) {
+    core::arch::asm!("msr icc_bpr1_el1, {}", in(reg) v, options(nostack, preserves_flags));
+}
+
+/// 写 `ICC_IGRPEN1_EL1`。
+#[inline]
+unsafe fn icc_igrpen1_write(v: u64) {
+    core::arch::asm!("msr icc_igrpen1_el1, {}", in(reg) v, options(nostack, preserves_flags));
+}
+
+/// 读 `ICC_IGRPEN1_EL1`。
+#[inline]
+unsafe fn icc_igrpen1_read() -> u64 {
+    let v: u64;
+    core::arch::asm!("mrs {}, icc_igrpen1_el1", out(reg) v, options(nostack, preserves_flags));
+    v
+}
+
+/// 读 `ICC_IAR1_EL1`。
+#[inline]
+unsafe fn icc_iar1_read() -> u64 {
+    let v: u64;
+    core::arch::asm!("mrs {}, icc_iar1_el1", out(reg) v, options(nostack, preserves_flags));
+    v
+}
+
+/// 写 `ICC_EOIR1_EL1`。
+#[inline]
+unsafe fn icc_eoir1_write(v: u64) {
+    core::arch::asm!("msr icc_eoir1_el1, {}", in(reg) v, options(nostack, preserves_flags));
+}
+
+/// 写 `ICC_SGI1R_EL1`。
+#[inline]
+unsafe fn icc_sgi1r_write(v: u64) {
+    core::arch::asm!("msr icc_sgi1r_el1, {}", in(reg) v, options(nostack, preserves_flags));
+}
+
+/// 分发器清态（hal 总体设计分发器初始化契约）：关分发器，读 `GICD_TYPER`
+/// 取 `ITLinesNumber`、组数为其值加一，对每一组写 `GICD_ICENABLER<n>`、
+/// `GICD_ICPENDR<n>`、`GICD_ICACTIVER<n>` 全 `1`——禁能、清挂起、去激活覆盖
+/// ID 0..31 与全部 SPI 组。返回组数。
+///
+/// # Safety
+/// MMIO 写（Device 映射区）；仅 [`init`] 调用——EL1、单核、DAIF 屏蔽窗。
+unsafe fn dist_sanitize() -> usize {
+    mmio::write(GICD + GICD_CTLR, 0);
+    let banks = banks_of(mmio::read(GICD + GICD_TYPER) & 0x1F);
+    for n in 0..banks {
+        let off = 4 * n;
+        mmio::write(GICD + GICD_ICENABLER0 + off, !0); // 禁用该组 32 条
+        mmio::write(GICD + GICD_ICPENDR0 + off, !0); // 清 pending
+        mmio::write(GICD + GICD_ICACTIVER0 + off, !0); // 去活
+    }
+    banks
+}
+
+/// 优先级位宽探测（GICv2 契约）：向未使用 SPI `unused_intid` 的优先级字节先存
+/// 原值、写 `0xFF`、读回、写回原值；读回值交 [`prio_bits_of`]（置位的前导位数
+/// 即实现位数）。读回值另存 [`PRIO_READBACK`]（ktest 样本对它重算）。
+/// GICv3 不走本函数——位宽来自 `ICC_CTLR_EL1.PRIbits`，[`PRIO_READBACK`] 存
+/// 合成值 = 位宽掩码（同一 ktest 重算闭环）。
+///
+/// # Safety
+/// MMIO 读写（Device 映射区）；仅 [`init`] 调用——`unused_intid` 须是无设备的
+/// SPI（最高一组的末位）。
+unsafe fn probe_prio_bits(unused_intid: usize) -> u32 {
+    let addr = GICD + GICD_IPRIORITYR + unused_intid;
+    let saved = mmio::read_u8(addr);
+    mmio::write_u8(addr, 0xFF);
+    let readback = mmio::read_u8(addr);
+    mmio::write_u8(addr, saved);
+    PRIO_READBACK.store(readback, Ordering::Relaxed);
+    prio_bits_of(readback)
+}
+
+/// 读回 IRQ27 配置自检（Step 7 信号）。`PMR` 与优先级的比较值随探测掩码走。
 pub fn verify() -> bool {
-    unsafe {
-        let en = mmio::read(GICD + GICD_ISENABLER0) & (1 << IRQ_CNTV) != 0;
-        let dist = mmio::read(GICD + GICD_CTLR) & 1 != 0;
-        let cpuif = mmio::read(GICC + GICC_CTLR) & 1 != 0;
-        let pmr = mmio::read(GICC + GICC_PMR);
-        let prio = mmio::read_u8(GICD + GICD_IPRIORITYR + IRQ_CNTV);
-        en && dist && cpuif && pmr == 0xff && prio == PRIO_CNTV
+    if is_v3() {
+        // SAFETY: 只读 MMIO/系统寄存器，无副作用。
+        unsafe {
+            let dist =
+                mmio::read(GICD + GICD_CTLR) & (GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_G1A | GICD_CTLR_ENABLE_G1) != 0;
+            let rbase = redist_base(crate::smp::cpu_id());
+            let waker = mmio::read(rbase + GICR_WAKER);
+            let redist_ok = waker & GICR_WAKER_PROCESSOR_SLEEP == 0;
+            let cpuif_ok = icc_igrpen1_read() & 1 != 0;
+            dist && redist_ok && cpuif_ok
+        }
+    } else {
+        // SAFETY: 只读 MMIO，无副作用。
+        unsafe {
+            let en = mmio::read(GICD + GICD_ISENABLER0) & (1 << IRQ_CNTV) != 0;
+            let dist = mmio::read(GICD + GICD_CTLR) & 1 != 0;
+            let cpuif = mmio::read(GICC + GICC_CTLR) & 1 != 0;
+            let pmr = mmio::read(GICC + GICC_PMR);
+            let prio = mmio::read_u8(GICD + GICD_IPRIORITYR + IRQ_CNTV);
+            let mask = prio_mask();
+            en && dist && cpuif && pmr == mask as u32 && prio == (PRIO_CNTV & mask)
+        }
     }
 }
 
-/// 读 IAR 应答并取 IRQ ID（1023=无/spurious）。
-#[allow(dead_code)]
-pub fn acknowledge() -> u32 {
-    unsafe { mmio::read(GICC + GICC_IAR) & 0x3ff }
+// ---- 探测结果读口（ktest 样本与诊断面用；[`init`] 之前读到的是上列静态量的初值）----
+
+/// 分发器寄存器组数（[`init`] 探测写入；未初始化为 0）。
+pub fn banks() -> usize {
+    BANKS.load(Ordering::Relaxed) as usize
 }
 
-/// 写 EOIR 结束（必须传 [`acknowledge`] 读到的同一 ID）。
+/// 优先级实现位数（[`init`] 探测写入；未探测按八位）。
+pub fn prio_bits() -> u32 {
+    PRIO_BITS.load(Ordering::Relaxed) as u32
+}
+
+/// 优先级掩码（[`init`] 探测写入；未探测取八位全放行）。
+pub fn prio_mask() -> u8 {
+    PRIO_MASK.load(Ordering::Relaxed)
+}
+
+/// 优先级探测的读回值（[`init`] 写入；未探测为 0）——ktest 样本对它重算位宽。
+pub fn prio_readback() -> u8 {
+    PRIO_READBACK.load(Ordering::Relaxed)
+}
+
+/// 读回本核优先级阈值（GICv2 = `GICC_PMR`；GICv3 = `ICC_PMR_EL1`）。
+pub fn pmr() -> u32 {
+    if is_v3() {
+        // SAFETY: 只读系统寄存器，无副作用。
+        unsafe { icc_pmr_read() as u32 }
+    } else {
+        // SAFETY: 只读 MMIO（GICC_PMR），无副作用。
+        unsafe { mmio::read(GICC + GICC_PMR) }
+    }
+}
+
+/// 读 IAR 应答并取 IRQ ID（1023=无/spurious；GICv2 = `GICC_IAR`、GICv3 = `ICC_IAR1_EL1`）。
+#[allow(dead_code)]
+pub fn acknowledge() -> u32 {
+    if is_v3() {
+        // SAFETY: 只读系统寄存器，无副作用。
+        unsafe { icc_iar1_read() as u32 & 0x3ff }
+    } else {
+        // SAFETY: 只读 MMIO，无副作用。
+        unsafe { mmio::read(GICC + GICC_IAR) & 0x3ff }
+    }
+}
+
+/// 写 EOIR 结束（必须传 [`acknowledge`] 读到的同一 ID；GICv2 = `GICC_EOIR`、GICv3 = `ICC_EOIR1_EL1`）。
 #[allow(dead_code)]
 pub fn end(irq_id: u32) {
-    unsafe { mmio::write(GICC + GICC_EOIR, irq_id & 0x3ff) };
+    if is_v3() {
+        // SAFETY: 只写系统寄存器，无副作用。
+        unsafe { icc_eoir1_write((irq_id & 0x3ff) as u64) };
+    } else {
+        // SAFETY: 只写 MMIO，无副作用。
+        unsafe { mmio::write(GICC + GICC_EOIR, irq_id & 0x3ff) };
+    }
 }
 
 // ---- 单 IRQ 配置原语 ----
 
+/// 写一个中断的优先级字节——与探测掩码 [`prio_mask`] 相与（未实现低位归零）。
 unsafe fn set_priority(irq: usize, prio: u8) {
-    mmio::write_u8(GICD + GICD_IPRIORITYR + irq, prio);
+    mmio::write_u8(GICD + GICD_IPRIORITYR + irq, prio & prio_mask());
 }
 
 unsafe fn set_target(irq: usize, target: u8) {
@@ -176,27 +540,105 @@ unsafe fn set_config(irq: usize, cfg: u32) {
 /// # Safety
 /// MMIO 写；boot 单线程、DAIF 屏蔽窗内调用（使能后首中断须 handler 已就绪）。
 pub unsafe fn enable_spi(irq: usize, prio: u8, target: u8, cfg: u32) {
-    set_priority(irq, prio);
-    set_target(irq, target);
-    set_config(irq, cfg);
-    mmio::write(GICD + GICD_ICPENDR0 + 4 * (irq / 32), 1 << (irq % 32));
-    mmio::write(GICD + GICD_ISENABLER0 + 4 * (irq / 32), 1 << (irq % 32));
+    if is_v3() {
+        // GICv3：SPI 段路由走 64 位 `GICD_IROUTER`（Aff0 = 逻辑核号）。
+        // target 语义沿用 v2 位图（bit0=CPU0），转成首个置位核号。
+        let group_off = GICD + GICD_IGROUPR + 4 * (irq / 32);
+        let mut group = mmio::read(group_off);
+        group |= 1u32 << (irq % 32);
+        mmio::write(group_off, group);
+        let target_cpu = target.trailing_zeros() as u64;
+        mmio::write_u64(GICD + GICD_IROUTER + 8 * irq, target_cpu);
+        mmio::write_u8(GICD + GICD_IPRIORITYR + irq, prio & prio_mask());
+        set_config(irq, cfg);
+        mmio::write(GICD + GICD_ICPENDR0 + 4 * (irq / 32), 1 << (irq % 32));
+        mmio::write(GICD + GICD_ISENABLER0 + 4 * (irq / 32), 1 << (irq % 32));
+    } else {
+        set_priority(irq, prio);
+        set_target(irq, target);
+        set_config(irq, cfg);
+        mmio::write(GICD + GICD_ICPENDR0 + 4 * (irq / 32), 1 << (irq % 32));
+        mmio::write(GICD + GICD_ISENABLER0 + 4 * (irq / 32), 1 << (irq % 32));
+    }
 }
 
 /// 副核使能本核 CNTV（PPI27，S-2b）：INTID<32 的 ISENABLER0/IPRIORITYR 是
 /// **per-CPU banked**——写 GICD 偏移落的是**调用核自己的 bank**，与 CPU0
 /// init 配置互不可见、互不干扰；ICFGR 不 banked（CPU0 已配 level，免配）；
-/// GICD_CTLR/SPI 面一概不碰（S-1 纪律：副核绝不动全局面）。GICC CTLR/PMR
-/// 已由 secondary_entry asm 配好（S-1 §3.2 ⑥）。本核 CVAL 由 secondary_main
-/// 循环的 arm_slice 武装。
+/// GICD_CTLR/SPI 面一概不碰（S-1 纪律：副核绝不动全局面）。GICC CTLR 已由
+/// secondary_entry asm 配好（S-1 §3.2 ⑥）；PMR 由本函数按探测掩码覆盖（asm 的
+/// 字面量 `0xff` 是开 MMU 前的先行值——asm 取不到高半静态量）。本核 CVAL 由
+/// secondary_main 循环的 arm_slice 武装。
 ///
 /// # Safety
 /// MMIO 写；副核 DAIF 屏蔽窗内调用（secondary_main 起手，使能后首中断须
 /// 探测环已就位）。
 pub unsafe fn enable_cntv_this_core() {
-    set_priority(IRQ_CNTV, PRIO_CNTV);
-    mmio::write(GICD + GICD_ICPENDR0, 1 << IRQ_CNTV); // 擦历史 pending
-    mmio::write(GICD + GICD_ISENABLER0, 1 << IRQ_CNTV);
+    if is_v3() {
+        // GICv3：redistributor + CPU interface 系统寄存器（幂等）。
+        gicv3_init_this_core();
+        let rbase = redist_base(crate::smp::cpu_id());
+        // PPI27（GIC INTID 27）优先级 + 触发 + 清历史 pending + 使能。
+        mmio::write_u8(rbase + GICR_IPRIORITYR0 + IRQ_CNTV, PRIO_CNTV & prio_mask());
+        let cfg_off = rbase + GICR_ICFGR1;
+        let cfg_shift = 2 * (IRQ_CNTV % 16);
+        let mut cfg = mmio::read(cfg_off);
+        cfg &= !(0b11u32 << cfg_shift);
+        cfg |= 0b01u32 << cfg_shift; // level（同 v2 模块注）
+        mmio::write(cfg_off, cfg);
+        mmio::write(rbase + GICR_ICPENDR0, 1 << IRQ_CNTV);
+        mmio::write(rbase + GICR_ISENABLER0, 1 << IRQ_CNTV);
+    } else {
+        mmio::write(GICC + GICC_PMR, prio_mask() as u32);
+        set_priority(IRQ_CNTV, PRIO_CNTV);
+        mmio::write(GICD + GICD_ICPENDR0, 1 << IRQ_CNTV); // 擦历史 pending
+        mmio::write(GICD + GICD_ISENABLER0, 1 << IRQ_CNTV);
+    }
+}
+
+// ---- ktest 注入与读回面（内核补全计划：GIC 按 bank 初始化的验收样本）----
+
+/// ktest 注入面：向 `irq` 写使能、挂起、活跃三位（样本自证「初始化前注入、
+/// 初始化后读回为零」）。SPI 的软件挂起只落在该线 `GICD_ITARGETSR` 的目标核位图
+/// 上——复位态单核机为 1、多核机为 0（多核机上不钉目标则挂起位写不进），故先把
+/// 目标字节钉到 CPU0；原目标字节存 [`KTEST_TARGET_SAVED`]，[`ktest_uninject`]
+/// 复原。
+///
+/// # Safety
+/// MMIO 写（Device 映射区）；仅 ktest 于 DAIF 屏蔽窗内对未使用的 SPI 调用。
+pub unsafe fn ktest_inject(irq: usize) {
+    KTEST_TARGET_SAVED.store(mmio::read_u8(GICD + GICD_ITARGETSR + irq), Ordering::Relaxed);
+    KTEST_TARGET_VALID.store(true, Ordering::Relaxed);
+    mmio::write_u8(GICD + GICD_ITARGETSR + irq, 0x01);
+    let bit = 1u32 << (irq % 32);
+    mmio::write(GICD + GICD_ISENABLER0 + 4 * (irq / 32), bit);
+    mmio::write(GICD + GICD_ISPENDR0 + 4 * (irq / 32), bit);
+    mmio::write(GICD + GICD_ISACTIVER0 + 4 * (irq / 32), bit);
+}
+
+/// ktest 注入复原：把 [`ktest_inject`] 改写的目标字节写回原值。
+///
+/// # Safety
+/// 同 [`ktest_inject`]。
+pub unsafe fn ktest_uninject(irq: usize) {
+    if KTEST_TARGET_VALID.load(Ordering::Relaxed) {
+        mmio::write_u8(GICD + GICD_ITARGETSR + irq, KTEST_TARGET_SAVED.load(Ordering::Relaxed));
+        KTEST_TARGET_VALID.store(false, Ordering::Relaxed);
+    }
+}
+
+/// ktest 读回面：`irq` 的三位——bit0 使能、bit1 挂起、bit2 活跃（SPI 位在全核
+/// 位图上判）。
+pub fn ktest_state(irq: usize) -> u8 {
+    // SAFETY: 只读 MMIO（GICD 使能/挂起/活跃寄存器组），无副作用。
+    unsafe {
+        let bit = 1u32 << (irq % 32);
+        let off = 4 * (irq / 32);
+        let en = mmio::read(GICD + GICD_ISENABLER0 + off) & bit;
+        let pend = mmio::read(GICD + GICD_ISPENDR0 + off) & bit;
+        let act = mmio::read(GICD + GICD_ISACTIVER0 + off) & bit;
+        ((en != 0) as u8) | (((pend != 0) as u8) << 1) | (((act != 0) as u8) << 2)
+    }
 }
 
 // ---- S-3a：SGI IPI 面（`docs/SMP-S3实施设计草案-v1.0.md` §2）----
@@ -204,7 +646,11 @@ pub unsafe fn enable_cntv_this_core() {
 /// SGI 目标形态（GICD_SGIR TargetListFilter[25:24] 直映）。
 pub enum SgiTarget {
     /// 0b00：按核位图（affinity 0 簇内每核 1 bit，bit0=CPU0）。
-    List(u8),
+    /// Wave 2BG 起升 16 位；Wave 2CE 起再升 32 位——调度侧 `PERCPU_SLOTS=32`
+    /// 的核号位图可整装传入；GICv2 `GICD_SGIR.CPUTargetList` 只有低 8 位
+    /// （[23:16]），高 24 位在发送时被硬件截断（v2 机型核数上限 8，结构性
+    /// 不越界；GICv3 路按 16 核/簇拆多发，覆盖 32 位全域）。
+    List(u32),
     /// 0b01：除发送核外全体。
     Others,
     /// 0b10：仅发送核自身。
@@ -221,11 +667,49 @@ pub enum SgiTarget {
 /// MMIO 写；任意上下文可调（无锁、零分配、零打印——IRQ 上下文纪律合规；
 /// 不动 distributor 全局面，仅本寄存器写即投递）。
 pub unsafe fn send_sgi(id: u8, target: SgiTarget) {
+    if is_v3() {
+        // GICv3：`ICC_SGI1R_EL1`——target list bits[15:0] 只覆盖本簇（16 核）；
+        // 跨簇（QEMU `virt` 的 16 核/簇布局）按 Aff1 拆多发，32 位全域可达。
+        let (list, cluster_base): (u32, usize) = match target {
+            SgiTarget::List(m) => (m, 0),
+            SgiTarget::Others => {
+                let me = crate::smp::cpu_id();
+                let n = crate::smp::nr_cpus();
+                let mut mask = 0u32;
+                for c in 0..n {
+                    if c != me {
+                        mask |= 1u32 << c;
+                    }
+                }
+                (mask, 0)
+            }
+            SgiTarget::Self_ => (1u32 << crate::smp::cpu_id(), 0),
+        };
+        let clusters = (crate::smp::nr_cpus() + 15) / 16;
+        for c in 0..clusters {
+            let slice = (list >> (16 * c)) as u64 & 0xFFFF;
+            if slice == 0 {
+                continue;
+            }
+            let val = ((id as u64 & 0xf) << 24)
+                | (((c + cluster_base) as u64 & 0xff) << 16)
+                | slice;
+            core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
+            icc_sgi1r_write(val);
+            core::arch::asm!("isb", options(nostack, preserves_flags));
+        }
+        return;
+    }
+
     let (filter, list) = match target {
         SgiTarget::List(m) => (0u32, (m as u32) << 16),
         SgiTarget::Others => (1u32 << 24, 0),
         SgiTarget::Self_ => (2u32 << 24, 0),
     };
+    // Lock Model #62 Wave 2F 修复（ARMv8 真硅序律，同 Linux irq-gic.c::gic_raise_softirq）：
+    // 向 Device-nGnRnE 寄存器 GICD_SGIR 发射核间中断前必须插入 `dsb ishst`，确保此前写入
+    // Normal Inner-Shareable 内存的队列/TLB 请求载荷对目标核 SGI 处理函数绝对可见。
+    core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
     mmio::write(GICD + GICD_SGIR, filter | list | (id as u32 & 0xf));
 }
 
@@ -239,8 +723,17 @@ pub unsafe fn send_sgi(id: u8, target: SgiTarget) {
 /// # Safety
 /// MMIO 写；本核 DAIF 屏蔽窗内调用（收端 handler 就位后再放中断）。
 pub unsafe fn enable_sgi_this_core(id: u8) {
-    mmio::write(GICD + GICD_ICPENDR0, 1 << (id & 0xf)); // 擦历史 pending
-    mmio::write(GICD + GICD_ISENABLER0, 1 << (id & 0xf));
+    if is_v3() {
+        // GICv3：per-CPU 初始化已由 [`enable_cntv_this_core`] 先行完成
+        //（secondary_main 起手序恒先调它），这里只补使能位——重跑 init 会把
+        // 先前使能的 SGI 清掉（实测 16 核 SGI1 被随后 SGI2 的 init 清零）。
+        let rbase = redist_base(crate::smp::cpu_id());
+        mmio::write(rbase + GICR_ICPENDR0, 1 << (id & 0xf));
+        mmio::write(rbase + GICR_ISENABLER0, 1 << (id & 0xf));
+    } else {
+        mmio::write(GICD + GICD_ICPENDR0, 1 << (id & 0xf)); // 擦历史 pending
+        mmio::write(GICD + GICD_ISENABLER0, 1 << (id & 0xf));
+    }
 }
 
 /// 读本核 bank 的 SGI/PPI pending 位（S-3a probe ③）：`GICD_ISPENDR0` 对
@@ -248,8 +741,16 @@ pub unsafe fn enable_sgi_this_core(id: u8) {
 /// 屏蔽窗内发送的 Self SGI 不投递、pending 锁存于此——直读即「锁存后投递」
 /// 语义的**发端**自证（收端版 = probe ①「先发后使能不丢」）。
 pub fn sgi_pending_this_core(id: usize) -> bool {
-    // SAFETY: 只读 MMIO（GICD ISPENDR0 本核 bank），无写面无副作用。
-    unsafe { mmio::read(GICD + GICD_ISPENDR0) & (1 << (id & 0xf)) != 0 }
+    if is_v3() {
+        // SAFETY: 只读 MMIO（GICR_ISPENDR0 本核 bank），无写面无副作用。
+        unsafe {
+            let rbase = redist_base(crate::smp::cpu_id());
+            mmio::read(rbase + GICR_ISPENDR0) & (1 << (id & 0xf)) != 0
+        }
+    } else {
+        // SAFETY: 只读 MMIO（GICD ISPENDR0 本核 bank），无写面无副作用。
+        unsafe { mmio::read(GICD + GICD_ISPENDR0) & (1 << (id & 0xf)) != 0 }
+    }
 }
 
 // ---- S-1：per-源 SPI 路由表（`SMP设计草案.md` §3.4 裁决）----
@@ -278,7 +779,8 @@ pub fn enable_spi_routed(irq: usize) -> bool {
     false
 }
 
-// 副核 GIC 面（§3.2 ⑥）：**只动本核 banked 的 GICC**（PMR=0xff + CTLR=1）
-// ——GICD 全局零触碰（重跑 `gic::init` 的 GICD_CTLR=0 会清光 CPU0 中断）。
-// 实现在 `smp.rs` 副核 asm（PA 直写，开 MMU 前后读面进报告）；此注为
-// 口径锚点：副核对 GIC 的全部写面收敛在 GICC 两寄存器。
+// 副核 GIC 面（§3.2 ⑥）：**只动本核 banked 的 GICC**（PMR + CTLR）——GICD
+// 全局零触碰（重跑 `gic::init` 的 GICD_CTLR=0 会清光 CPU0 中断）。PMR 的 asm
+// 字面量 `0xff` 随后由 `enable_cntv_this_core` 按探测掩码覆盖。实现在 `smp.rs`
+// 副核 asm（PA 直写，开 MMU 前后读面进报告）；此注为口径锚点：副核对 GIC 的
+// 全部写面收敛在 GICC 两寄存器。

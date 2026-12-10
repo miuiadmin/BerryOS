@@ -6,7 +6,7 @@
 //! `mrs`/`msr`、原子 static、`static mut` 留壳）。零依赖纯值域——
 //! host 可测钉板（`cfg_attr(not(test), no_std)` 双面）。
 //!
-//! 六面：
+//! 七面：
 //! 1. [`ns_reciprocal_for`]：tick→ns 倒数乘-移对预计算（最大 shift 精度
 //!    最优 + mul 上界无溢判，`const fn`——编译期可独立钉板）。
 //! 2. [`ns_fast_path`]/[`ns_slow_path`]：ticks→ns 快/慢双路（快路资格判
@@ -14,11 +14,13 @@
 //! 3. [`arm_slice_clamp`]：S-6 deadline 单调夹取律（`now < cur < want`
 //!    保留 `cur`——防块驱动快速切换的 deadline 跑步机饿死 tick）。
 //! 4. [`slice_budget`]：slice 预算再装数学（`freq / SLICE_HZ`；freq==0
-//!    → 0 防御）。
+//!    → 0 只是不除零的保底值，零频的处置在 `timer::init` 的守卫）。
 //! 5. [`slice_cap`]：授片臂收紧律（`0 < grant < slice` 取 grant、否则回落
 //!    slice——arm_slice_cap 的片长帽，arm_slice 收紧刀 2026-11-22）。
 //! 6. [`vct_delta`]：LAST_VCT 回绕窗增量（`last==0` 首读零增量 +
 //!    `wrapping_sub` u64 回绕安全——计数器自然回绕下 delta 仍正确）。
+//! 7. [`ticks_to_ns_exact`]：先商后余的精确换算（两段饱和不 panic——
+//!    调度审计 S25：自查换算的饱和封顶面，host 对拍钉板）。
 //!
 //! 纪律（自 timer.rs 逐字继承）：
 //! - **纯函数、零 panic、零 unsafe**——异常频率（0 / >1GHz）→ (0,0) 只走
@@ -39,6 +41,15 @@ pub const NS_FAST_DOMAIN_TICKS: u64 = 1 << 52;
 /// mul 上界 = 2^(64-52)：`tick < 2^52 ∧ mul < 2^12 ⇒ tick·mul < 2^64`。
 pub const NS_MUL_CAP: u64 = 1 << 12;
 
+/// [`ns_reciprocal_for`] 搜索循环的上界（不含）。循环体里最大的被乘积是
+/// `2^(本值−1)·2e9`，须在 `u64` 内——下方两枚 const 钉板把这个关系锁在编译期。
+const NS_SHIFT_LOOP_MAX: u32 = 34;
+
+// 溢界钉板（const 求值里乘法溢出即编译失败）：循环体的最大被乘积，以及取整式的
+// 最大值 `num + freq/2`（freq 取到 `u64::MAX` 也不溢）。
+const _: u64 = (1u64 << (NS_SHIFT_LOOP_MAX - 1)) * 2_000_000_000;
+const _: u64 = (1u64 << (NS_SHIFT_LOOP_MAX - 1)) * 1_000_000_000 + u64::MAX / 2;
+
 /// 给定 CNTFRQ 预计算 tick→ns 倒数乘-移对：`(tick·mul) >> shift ≈
 /// tick·1e9/freq`。取最大 shift（精度最优）且 mul < [`NS_MUL_CAP`]（与
 /// [`NS_FAST_DOMAIN_TICKS`] 联立保证快路域内单乘无溢）。mul = round(2^shift·
@@ -53,18 +64,23 @@ pub const fn ns_reciprocal_for(freq: u64) -> (u64, u32) {
     }
     // 最大 shift 判据（全整数，免 u128）：round(2^s·1e9/f) ≤ CAP−1
     //   ⟺ 2^s·1e9/f < CAP − 1/2 ⟺ 2^s·2e9 < f·(2·CAP−1)。
-    // 溢界：s ≤ 43 ⇒ 2^s·2e9 ≤ 8.8e18 < 2^64（循环界 44 即防溢界）；
+    // 溢界：循环界 [`NS_SHIFT_LOOP_MAX`] 自身防溢——循环体里最大的被乘积是
+    // 2^33·2e9 ≈ 1.72e19 < 2^64（上方的 const 钉板：界被改大即编译失败）。
+    // 现行守卫 f ≤ 1e9 ⇒ bound ≤ 8.2e12，s 至多走到 12；循环界只在频率守卫被
+    // 放宽时才起作用。原界 44 配的旧注「2^43·2e9 ≤ 8.8e18」算错了：那是
+    // 1.76e22，早已溢出——一直没踩到靠的只是频率守卫。
     // f ≤ 1e9 ⇒ f·(2·CAP−1) < 8.2e12 同无溢（freq 守卫已锁）。
     let bound = freq * (2 * NS_MUL_CAP - 1);
     let mut s: u32 = 0;
-    while s < 44 && (1u64 << s) * 2_000_000_000 < bound {
+    while s < NS_SHIFT_LOOP_MAX && (1u64 << s) * 2_000_000_000 < bound {
         s += 1;
     }
     if s == 0 {
-        return (0, 0); // round(1e9/f) ≥ CAP（频率 <244Hz）：快路给不出精度，弃
+        return (0, 0); // round(1e9/f) ≥ CAP（频率低于 244171 Hz，约 244 kHz）：快路给不出精度，弃
     }
     let num = (1u64 << (s - 1)) * 1_000_000_000;
-    // s−1 ≤ 42 ⇒ num ≤ 4.4e18，+freq/2 ≤ +5e8——无溢。
+    // 循环界下 s−1 ≤ 33 ⇒ num ≤ 8.6e18，再加 freq/2（至多 u64::MAX/2）仍 < 2^64
+    //（上方的第二枚 const 钉板）；现行守卫下 s−1 ≤ 11，num ≤ 2.0e12。
     ((num + freq / 2) / freq, s - 1)
 }
 
@@ -81,16 +97,15 @@ pub const fn ns_fast_path(ticks: u64, mul: u64, shift: u32) -> Option<u64> {
     }
 }
 
-/// ticks→ns 慢路（两除精确式）：`(ticks/freq)·1e9 + (ticks%freq)·1e9/freq`
-/// ——先商后余：余段 `(ticks%freq) < freq ≤ 1e9 ⇒ 余·1e9 ≤ 9.2e17` 无溢
-/// （`freq` 守卫在合同域；`ticks/freq` 商段随输入域收缩，现实 CNTVCT 域
-/// < 2^52 下商·1e9 < 2^64 无溢）。freq==0 → 0（旧契约：帽不触发，方向
-/// 安全）。与旧 timer.rs 内联两除式逐位一致。const fn——编译期钉板可直达。
+/// ticks→ns 慢路（两除精确式＋全域饱和）：`(ticks/freq)·1e9 +
+/// (ticks%freq)·1e9/freq`——先商后余，商段与余段各自
+/// `saturating_mul`、合计 `saturating_add`：`ticks` 取到 `u64::MAX` 也只
+/// 封顶在 `u64::MAX`（单调不降），不出平台值、不 panic。与
+/// [`ticks_to_ns_exact`] 同形（本函数是慢路入口的别名面）；`freq == 0` → 0
+/// 只是不除零的保底值（时间帽因此不触发）；零频的处置在 `timer::init`
+/// 的守卫，本函数不承担。const fn——编译期钉板可直达。
 pub const fn ns_slow_path(ticks: u64, freq: u64) -> u64 {
-    if freq == 0 {
-        return 0;
-    }
-    (ticks / freq) * 1_000_000_000 + ((ticks % freq) * 1_000_000_000) / freq
+    ticks_to_ns_exact(ticks, freq)
 }
 
 /// ticks→ns 双路合流（快路优先，快路资格判失格即慢路）——`timer::
@@ -101,6 +116,24 @@ pub fn ticks_to_ns(ticks: u64, mul: u64, shift: u32, freq: u64) -> u64 {
         Some(v) => v,
         None => ns_slow_path(ticks, freq),
     }
+}
+
+/// CNTVCT 周期 → 纳秒的**先商后余精确换算**（两段饱和、全域不 panic——调度审计
+/// S25：`sched_getattr` 自查臂换算的单源）：`(ticks/freq)·1e9 +
+/// (ticks%freq)·1e9/freq`，商段 `saturating_mul`、合计 `saturating_add`——`ticks`
+/// 取到 `u64::MAX` 也只封顶在 `u64::MAX`（单调不降），不出平台值。对照两种旧形：
+/// 直接 `ticks.saturating_mul(1e9)/freq` 在 `ticks ≥ u64::MAX/1e9`（62.5MHz 下
+/// 开机约 295 秒）即先饱和再相除，商恒为 `u64::MAX/freq` 的平台值（远小于真值
+/// 且恒定）；[`ns_slow_path`] 同式但不饱和，超大 tick 的商段乘法溢出。与
+/// [`ns_slow_path`] 在后者不溢出的域内逐位一致；`freq == 0` → 0（旧契约同款，
+/// 帽不触发、方向安全）。纯 `const fn`——编译期钉板可直达。
+pub const fn ticks_to_ns_exact(ticks: u64, freq: u64) -> u64 {
+    if freq == 0 {
+        return 0;
+    }
+    (ticks / freq)
+        .saturating_mul(1_000_000_000)
+        .saturating_add((ticks % freq).saturating_mul(1_000_000_000) / freq)
 }
 
 /// S-6 deadline 单调夹取判定（arm_slice 资格判）：`cur > now ∧ cur < want`
@@ -134,8 +167,9 @@ pub fn slice_cap(grant: u64, slice: u64) -> u64 {
 }
 
 /// slice 预算再装数学：`freq / SLICE_HZ`（10Hz → 6.25M cycles @62.5MHz）。
-/// freq==0 → 0（防御——init 前调用者拿 0 片，方向安全）。截尾不四舍五入
-/// （与旧 `SLICE = FREQ / SLICE_HZ` 逐位一致）。
+/// freq==0 → 0 只是不除零的保底值（init 前调用者拿 0 片；零片长的武装面由
+/// `timer.rs` `arm_slice_cap` 的守卫拦下，零频的处置在 `timer::init` 的守卫）。
+/// 截尾不四舍五入（与旧 `SLICE = FREQ / SLICE_HZ` 逐位一致）。
 pub fn slice_budget(freq: u64) -> u64 {
     if freq == 0 {
         return 0;
@@ -155,6 +189,46 @@ pub fn vct_delta(now: u64, last: u64) -> u64 {
     } else {
         now.wrapping_sub(last)
     }
+}
+
+/// 取频来源（[`freq_resolve`] 的第二元——`timer::init` 与 ktest 断言的区分面）。
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum FreqOrigin {
+    /// `CNTFRQ_EL0` 寄存器读数。
+    Register,
+    /// 设备树补值（DTB `/timer` 节点的 `clock-frequency`）。
+    Dtb,
+}
+
+/// 取频判定律（hal 总体设计频率契约）：`reg`（寄存器读数）非零取寄存器——设备
+/// 树值不覆盖；`reg` 为零而设备树值非零取设备树；其余 `None`。零频是致命错误、
+/// 由 `timer::init` 拦下（串口报错、保持定时器屏蔽、不返回），本函数只做判定：
+/// 不写静态、不 panic。纯 `const fn`——host 钉板与编译期钉板可直达。
+pub const fn freq_resolve(reg: u64, dtb: Option<u64>) -> Option<(u64, FreqOrigin)> {
+    if reg != 0 {
+        Some((reg, FreqOrigin::Register))
+    } else if let Some(d) = dtb {
+        if d != 0 {
+            Some((d, FreqOrigin::Dtb))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// 频率合理域的下界（Hz）：1MHz。取到的频率低于它即致命——倒数对的快路下限是
+/// 244171Hz（再低乘子为 0），片长在密片频下也逼近零；现役 SoC 的系统计数器在
+/// 1MHz 到 100MHz 量级（QEMU virt 62.5MHz），下界比它们再低一个数量级。
+pub const FREQ_HZ_MIN: u64 = 1_000_000;
+/// 频率合理域的上界（Hz）：`CNTFRQ_EL0` 是 32 位寄存器，这是它能表达的最大值。
+pub const FREQ_HZ_MAX: u64 = u32::MAX as u64;
+
+/// 频率合理域（[`FREQ_HZ_MIN`]，[`FREQ_HZ_MAX`]，两端含）。域外的频率不进调度——
+/// 过小的片长为零、过大的换算溢出，表现都是静默的坏时间。纯 `const fn`。
+pub const fn freq_in_domain(freq: u64) -> bool {
+    freq >= FREQ_HZ_MIN && freq <= FREQ_HZ_MAX
 }
 
 // ---- 编译期钉板（const 求值，零运行时成本）----
@@ -202,6 +276,360 @@ const _: () = {
     let (m2g, s2g) = ns_reciprocal_for(2_000_000_000);
     assert!(m0 == 0 && s0 == 0 && m2g == 0 && s2g == 0, "abnormal freq guard");
 };
+
+// 调度审计 S25 编译期钉板：先商后余精确换算——2e10 周期 @62.5MHz 恰 320e9 ns
+// （旧式先乘饱和得 u64::MAX/freq 平台值）；u64::MAX 封顶不 panic。
+const _: () = {
+    assert!(ticks_to_ns_exact(20_000_000_000, 62_500_000) == 320_000_000_000, "exact 320s");
+    assert!(ticks_to_ns_exact(u64::MAX, 62_500_000) == u64::MAX, "exact saturates at u64::MAX");
+    assert!(ticks_to_ns_exact(12345, 0) == 0, "exact zero freq guard");
+};
+
+// ============================================================================
+// BerryOS Scheduler v2.0: TEO/Menu Hybrid C-State Predictor + Coalescing Slack
+// ============================================================================
+
+/// ARM64 空闲 C-State 描述符（纯值域、零浮点、零分配）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CStateDesc {
+    /// 退出该低功耗状态的最坏唤醒延迟（ns）。
+    pub exit_lat_ns: u64,
+    /// 进入该状态相对更浅状态能回本的最短驻留时间（ns，target residency）。
+    pub min_residency_ns: u64,
+    /// 该状态的稳态功耗估计（mW）。
+    pub power_mw: u32,
+}
+
+/// 默认 4 级 ARM64 C-State 阶梯（由浅到深单调排列）：
+/// - C0：WFI（时钟门控，即时唤醒）
+/// - C1：Core Retention（核心保持态）
+/// - C2：Core Off（PSCI 核心下电，L1 刷回）
+/// - C3：Cluster Off（PSCI 簇下电，L2 刷回）
+pub const DEFAULT_ARM_CSTATES: [CStateDesc; 4] = [
+    // C0: WFI
+    CStateDesc {
+        exit_lat_ns: 1_000,
+        min_residency_ns: 0,
+        power_mw: 500,
+    },
+    // C1: Core Retention
+    CStateDesc {
+        exit_lat_ns: 20_000,
+        min_residency_ns: 80_000,
+        power_mw: 200,
+    },
+    // C2: Core Off
+    CStateDesc {
+        exit_lat_ns: 150_000,
+        min_residency_ns: 600_000,
+        power_mw: 50,
+    },
+    // C3: Cluster Off
+    CStateDesc {
+        exit_lat_ns: 600_000,
+        min_residency_ns: 2_500_000,
+        power_mw: 10,
+    },
+];
+
+/// TEO 区间桶数（与 4 级 ARM C-State 阶梯对齐）。
+pub const TEO_BINS: usize = 4;
+/// Menu 混合预测器的最近实测睡眠时长环形缓冲槽数。
+pub const TEO_HISTORY_LEN: usize = 8;
+
+/// 指数衰减右移位（每次唤醒衰减 1/8，对齐 Linux TEO `DECAY_SHIFT = 3`）。
+const TEO_DECAY_SHIFT: u32 = 3;
+/// 单次唤醒脉冲增量（稳态不动点 ~512，远低于 `u16::MAX` 且高于量化底噪）。
+const TEO_PULSE: u16 = 64;
+
+/// 将睡眠时长（ns）映射到 `[0, TEO_BINS)` 区间桶索引：取满足
+/// `states[i].min_residency_ns <= dur_ns` 的最深状态索引（钳位到 `TEO_BINS`）。
+#[inline]
+const fn duration_to_bin(states: &[CStateDesc], dur_ns: u64) -> usize {
+    let limit = if states.len() < TEO_BINS {
+        states.len()
+    } else {
+        TEO_BINS
+    };
+    let mut bin = 0usize;
+    let mut i = 1usize;
+    while i < limit {
+        if states[i].min_residency_ns <= dur_ns {
+            bin = i;
+        }
+        i += 1;
+    }
+    bin
+}
+
+/// TEO / Menu 混合空闲 C-State 预测器（`#![no_std]`、零浮点、零分配）。
+///
+/// 结合 Linux TEO（Timer Events Oriented）的 4 桶指数衰减非定时中断拦截计数，
+/// 与 Menu 风格的 8 槽最近实测睡眠时长环形缓冲：
+/// - 定时唤醒占优时，直接信任 `next_timer_ns` 选出满足 `exit_lat_ns <= lat_constraint_ns`
+///   与 `min_residency_ns <= next_timer_ns` 的最深 C-State；
+/// - 当近期非定时 IRQ 频繁提前打断深睡（更浅桶拦截权重超过达标权重）时，主动拦下深睡、
+///   结合 TEO 桶下探与 8 槽短睡眠均值重新估计有效驻留，避免白付深睡进出能耗与唤醒延迟。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeoIdleGovernor {
+    /// 各 C-State 桶的达标/定时唤醒衰减命中计数。
+    hits: [u16; TEO_BINS],
+    /// 各 C-State 桶的非定时 IRQ 早醒拦截衰减计数。
+    intercepts: [u16; TEO_BINS],
+    /// 最近 8 次实测睡眠时长环形缓冲（ns）。
+    recent_ns: [u64; TEO_HISTORY_LEN],
+    /// 下一次写入的环槽索引（`0..TEO_HISTORY_LEN`）。
+    ring_idx: u8,
+    /// 已填入的有效环槽数（`0..=TEO_HISTORY_LEN`）。
+    ring_count: u8,
+}
+
+impl TeoIdleGovernor {
+    /// 构造冷启动状态的预测器（全零计数与空历史环）。
+    pub const fn new() -> Self {
+        Self {
+            hits: [0; TEO_BINS],
+            intercepts: [0; TEO_BINS],
+            recent_ns: [0; TEO_HISTORY_LEN],
+            ring_idx: 0,
+            ring_count: 0,
+        }
+    }
+
+    /// 记录一次空闲唤醒样本，更新 TEO 衰减桶与 8 槽最近实测时长环。
+    ///
+    /// - `measured_ns`：本次实际睡眠时长（ns）；
+    /// - `expected_timer_ns`：入睡前编程的下一次定时事件距离（ns）；
+    /// - `non_timer_irq`：是否由非定时中断提前唤醒。
+    pub fn record_wake(
+        &mut self,
+        states: &[CStateDesc],
+        measured_ns: u64,
+        expected_timer_ns: u64,
+        non_timer_irq: bool,
+    ) {
+        let mut i = 0;
+        while i < TEO_BINS {
+            let h = self.hits[i];
+            if h > 0 {
+                let d = (h >> TEO_DECAY_SHIFT).max(1);
+                self.hits[i] = h.saturating_sub(d);
+            }
+            let c = self.intercepts[i];
+            if c > 0 {
+                let d = (c >> TEO_DECAY_SHIFT).max(1);
+                self.intercepts[i] = c.saturating_sub(d);
+            }
+            i += 1;
+        }
+
+        let timer_bin = duration_to_bin(states, expected_timer_ns);
+        let meas_bin = duration_to_bin(states, measured_ns);
+
+        if non_timer_irq && meas_bin < timer_bin {
+            self.intercepts[meas_bin] = self.intercepts[meas_bin].saturating_add(TEO_PULSE);
+        } else {
+            self.hits[meas_bin] = self.hits[meas_bin].saturating_add(TEO_PULSE);
+        }
+
+        self.recent_ns[self.ring_idx as usize] = measured_ns;
+        self.ring_idx = (self.ring_idx + 1) % (TEO_HISTORY_LEN as u8);
+        if (self.ring_count as usize) < TEO_HISTORY_LEN {
+            self.ring_count += 1;
+        }
+    }
+
+    /// 只读访问非定时 IRQ 拦截衰减桶快照（诊断/遥测/单测用）。
+    #[inline]
+    pub const fn intercept_bins(&self) -> [u16; TEO_BINS] {
+        self.intercepts
+    }
+
+    /// 只读访问定时/达标唤醒衰减桶快照（诊断/遥测/单测用）。
+    #[inline]
+    pub const fn hit_bins(&self) -> [u16; TEO_BINS] {
+        self.hits
+    }
+
+    /// 计算最近实测睡眠环中所有严格短于 `ceiling_ns` 的样本整数均值（u128 防溢）。
+    fn recent_short_avg_ns(&self, ceiling_ns: u64) -> Option<u64> {
+        let n = (self.ring_count as usize).min(TEO_HISTORY_LEN);
+        let mut sum: u128 = 0;
+        let mut count: u128 = 0;
+        let mut i = 0;
+        while i < n {
+            let v = self.recent_ns[i];
+            if v < ceiling_ns {
+                sum += v as u128;
+                count += 1;
+            }
+            i += 1;
+        }
+        if count == 0 {
+            None
+        } else {
+            Some((sum / count) as u64)
+        }
+    }
+
+    /// 预测本次空闲的有效驻留时长（ns）。
+    pub fn predicted_residency_ns(&self, states: &[CStateDesc], next_timer_ns: u64) -> u64 {
+        if states.is_empty() {
+            return next_timer_ns;
+        }
+        let timer_bin = duration_to_bin(states, next_timer_ns);
+        if timer_bin == 0 {
+            return next_timer_ns;
+        }
+
+        let mut intercept_below: u32 = 0;
+        let mut i = 0;
+        while i < timer_bin {
+            intercept_below += self.intercepts[i] as u32;
+            i += 1;
+        }
+        let mut reach_at_or_above: u32 = 0;
+        let mut j = timer_bin;
+        while j < TEO_BINS {
+            reach_at_or_above += self.hits[j] as u32 + self.intercepts[j] as u32;
+            j += 1;
+        }
+
+        if intercept_below <= reach_at_or_above {
+            return next_timer_ns;
+        }
+
+        // 非定时早醒占优：从 `timer_bin` 逐级下探至不再被更浅拦截压倒的最深桶。
+        let mut teo_bin = timer_bin;
+        while teo_bin > 0 {
+            let mut below: u32 = 0;
+            let mut k = 0;
+            while k < teo_bin {
+                below += self.intercepts[k] as u32;
+                k += 1;
+            }
+            let mut at_or_above: u32 = 0;
+            let mut m = teo_bin;
+            while m < TEO_BINS {
+                at_or_above += self.hits[m] as u32 + self.intercepts[m] as u32;
+                m += 1;
+            }
+            if below > at_or_above {
+                teo_bin -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let teo_cap = if teo_bin + 1 < states.len() {
+            next_timer_ns.min(states[teo_bin + 1].min_residency_ns.saturating_sub(1))
+        } else {
+            next_timer_ns
+        };
+
+        if let Some(menu_avg) = self.recent_short_avg_ns(next_timer_ns) {
+            teo_cap.min(menu_avg)
+        } else {
+            teo_cap
+        }
+    }
+
+    /// 选出满足退出延迟约束与预测驻留回本条件的最深 C-State 索引。
+    ///
+    /// - 保证满足 `states[idx].exit_lat_ns <= lat_constraint_ns`（除非连 C0 都超限，
+    ///   此时安全回退 C0 = `0`）且 `states[idx].min_residency_ns <= predicted_residency_ns`；
+    /// - `states` 为空时返回 `0`。
+    pub fn select_cstate(
+        &self,
+        states: &[CStateDesc],
+        next_timer_ns: u64,
+        lat_constraint_ns: u64,
+    ) -> usize {
+        if states.is_empty() {
+            return 0;
+        }
+        let predicted_ns = self.predicted_residency_ns(states, next_timer_ns);
+        let mut best = 0usize;
+        let mut i = 1usize;
+        while i < states.len() {
+            if states[i].exit_lat_ns <= lat_constraint_ns
+                && states[i].min_residency_ns <= predicted_ns
+            {
+                best = i;
+            }
+            i += 1;
+        }
+        best
+    }
+}
+
+impl Default for TeoIdleGovernor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 网格对齐聚合定时器松弛（Grid-Aligned Coalescing Timer Slack）。
+///
+/// 将窗口上界 `end = deadline_ns.saturating_add(slack_ns)` 向下对齐到最大二次幂网格
+/// `grid = slack_ns.next_power_of_two() >> 1` 的整数倍（全 `u64` 域无溢出、零 panic）：
+/// - 对一切输入严格保证 `deadline_ns <= result <= deadline_ns.saturating_add(slack_ns)`；
+/// - 将落在同一网格桶内的 N 个零散定时器精确聚合到同一个硬件唤醒时刻，显著降低
+///   空载/轻载唤醒频次与深睡中断次数。
+pub const fn align_timer_slack(deadline_ns: u64, slack_ns: u64) -> u64 {
+    if slack_ns == 0 {
+        return deadline_ns;
+    }
+    let end = deadline_ns.saturating_add(slack_ns);
+    if slack_ns == 1 {
+        return end;
+    }
+    // 最大不大于 slack_ns 的二次幂（覆盖 1..=u64::MAX，精确二次幂 slack 如 1024 直接取 1024 倍增聚合率）。
+    let grid: u64 = 1u64 << (63 - slack_ns.leading_zeros());
+    let aligned = end & !(grid - 1);
+    if aligned < deadline_ns {
+        end
+    } else {
+        aligned
+    }
+}
+
+// v2.0 编译期钉板：align_timer_slack 边界与二次幂网格对齐。
+const _: () = {
+    assert!(align_timer_slack(1_000_000, 0) == 1_000_000, "zero slack identity");
+    let a = align_timer_slack(1_000_000_000, 50_000_000);
+    let g = 50_000_000u64.next_power_of_two() >> 1;
+    assert!(a >= 1_000_000_000 && a <= 1_050_000_000, "50ms slack bounds");
+    assert!(a % g == 0, "50ms slack grid alignment");
+    assert!(align_timer_slack(u64::MAX - 5, 100) == u64::MAX, "saturating upper bound");
+};
+
+/// 网格对齐的 CNTVCT 域消费形（[`align_timer_slack`] 的唯一消费面单源）：把
+/// `deadline_vct` 换算到纳秒、按 [`align_timer_slack`] 对齐到网格边界，再折回
+/// CNTVCT 周期。
+///
+/// 三条保证（宿主钉板 `align_deadline_vct_properties`）：
+/// - **LATE-only**：结果 `>= deadline_vct`——纳秒往返的两次截尾只会偏早，
+///   以 `max` 兜回原截止；
+/// - **不超 `slack_ns`**：纳秒顺延不超过 `slack_ns` 加换算零头（一个周期）；
+/// - **不回绕、不撞无限等哨兵**：封顶 `u64::MAX - 1`。
+///
+/// `slack_ns == 0` / `freq == 0` / `deadline_vct == u64::MAX`（无限等哨兵）原样
+/// 返回。截止顶格、纳秒换算饱和（[`ticks_to_ns_exact`]）时网格无从谈起——退回
+/// 精确 `+delta` 截尾形（`delta = slack_ns · freq / 1e9` 向下取整，同样封顶）。
+pub fn align_deadline_vct(deadline_vct: u64, slack_ns: u64, freq: u64) -> u64 {
+    if slack_ns == 0 || freq == 0 || deadline_vct == u64::MAX {
+        return deadline_vct;
+    }
+    let deadline_ns = ticks_to_ns_exact(deadline_vct, freq);
+    if deadline_ns == u64::MAX {
+        let delta = slack_ns as u128 * freq as u128 / 1_000_000_000;
+        return (deadline_vct as u128 + delta).min((u64::MAX - 1) as u128) as u64;
+    }
+    let aligned_ns = align_timer_slack(deadline_ns, slack_ns);
+    let aligned_vct = (aligned_ns as u128 * freq as u128) / 1_000_000_000;
+    aligned_vct.max(deadline_vct as u128).min((u64::MAX - 1) as u128) as u64
+}
 
 #[cfg(test)]
 mod tests {
@@ -330,7 +758,8 @@ mod tests {
 
     #[test]
     fn slow_path_zero_freq_contract() {
-        // freq==0 → 0（旧契约：帽不触发，方向安全）。
+        // freq==0 → 0 只是不除零的保底值（时间帽因此不触发）；零频的处置在
+        // timer::init 的守卫。
         assert_eq!(ns_slow_path(12345, 0), 0);
         assert_eq!(ticks_to_ns(12345, 0, 0, 0), 0);
     }
@@ -350,6 +779,28 @@ mod tests {
     }
 
     #[test]
+    fn slow_path_u64_max_does_not_panic_and_saturates() {
+        // 长跑钉板：ticks=u64::MAX 时慢路也只封顶在 u64::MAX（不 panic、
+        // 不出平台值）——与 ticks_to_ns_exact 同形（本函数是其慢路别名）。
+        let f = 62_500_000u64;
+        assert_eq!(ns_slow_path(u64::MAX, f), u64::MAX, "全域上界封顶在 u64::MAX");
+        // 单调不降抽样（倍增饱和后停）。
+        let mut t = 1u64;
+        let mut last = 0u64;
+        for _ in 0..128 {
+            let v = ns_slow_path(t, f);
+            assert!(v >= last, "ticks={} 处慢路值回退", t);
+            last = v;
+            let next = t.saturating_mul(2).saturating_add(12345);
+            if next == t {
+                break;
+            }
+            t = next;
+        }
+        assert_eq!(last, u64::MAX, "慢路抽样末值须已封顶");
+    }
+
+    #[test]
     fn ticks_to_ns_dual_path_merge() {
         // 双路合流：mul=0（init 前）→ 恒慢路；域内 → 快路值；域外 → 慢路。
         let (mul, shift) = ns_reciprocal_for(62_500_000);
@@ -366,6 +817,71 @@ mod tests {
             ticks_to_ns(t, mul, shift, 62_500_000),
             ns_slow_path(t, 62_500_000)
         );
+    }
+
+    // ---- ticks_to_ns_exact：先商后余精确换算（调度审计 S25 自查换算面）----
+
+    #[test]
+    fn exact_320s_is_not_saturated() {
+        // vd=2e10（62.5MHz 下开机 320 秒）、f=62.5e6 → 恰 320e9 ns。
+        assert_eq!(ticks_to_ns_exact(20_000_000_000, 62_500_000), 320_000_000_000);
+        // 对照旧式「先乘后除」：2e10·1e9 > u64::MAX → 先饱和 → 商是平台值
+        // u64::MAX/f（远小于真值且此后恒定）。
+        assert_eq!(
+            20_000_000_000u64.saturating_mul(1_000_000_000) / 62_500_000,
+            295_147_905_179
+        );
+        // 真值与平台值须真的分开（差约 25 秒——「不等于 u64::MAX」的恒过式
+        // 断言抓不到的正是这个差）。
+        assert!(320_000_000_000u64 - 295_147_905_179 > 20_000_000_000);
+    }
+
+    #[test]
+    fn exact_u64_max_does_not_panic_and_is_monotone() {
+        let base = ticks_to_ns_exact(20_000_000_000, 62_500_000);
+        let top = ticks_to_ns_exact(u64::MAX, 62_500_000);
+        assert!(top >= base, "vd=u64::MAX 须不小于 vd=2e10 的值");
+        assert_eq!(top, u64::MAX, "全域上界封顶在 u64::MAX（非平台值）");
+        // 单调不降：对数抽样一路到上界（倍增饱和后停）。
+        let mut t = 1u64;
+        let mut last = 0u64;
+        for _ in 0..128 {
+            let v = ticks_to_ns_exact(t, 62_500_000);
+            assert!(v >= last, "ticks={} 处换算值回退", t);
+            last = v;
+            let next = t.saturating_mul(2).saturating_add(12345);
+            if next == t {
+                break;
+            }
+            t = next;
+        }
+        assert_eq!(last, u64::MAX, "抽样末值须已封顶");
+    }
+
+    #[test]
+    fn exact_matches_slow_path_outside_overflow_domain() {
+        // ns_slow_path 不溢出的域内（商段·1e9 不溢：ticks ≤ (u64::MAX/1e9)·freq）
+        // 两式逐位一致——密集 + 对数抽样；频率取 QEMU virt 与真机两档。
+        let lim = u64::MAX / 1_000_000_000;
+        for f in [62_500_000u64, 24_000_000, 19_200_000, 1_000_000] {
+            for t in 0..4096u64 {
+                assert_eq!(ticks_to_ns_exact(t, f), ns_slow_path(t, f), "f={f} t={t}");
+            }
+            let top = lim * f;
+            let mut t = 1u64;
+            while t < top {
+                assert_eq!(ticks_to_ns_exact(t, f), ns_slow_path(t, f), "f={f} t={t}");
+                t = t.saturating_mul(2).saturating_add(12345);
+            }
+            assert_eq!(ticks_to_ns_exact(top, f), ns_slow_path(top, f), "f={f} 域界");
+        }
+    }
+
+    #[test]
+    fn exact_zero_freq_guard() {
+        // freq==0 → 0（旧契约：帽不触发，方向安全）。
+        assert_eq!(ticks_to_ns_exact(12345, 0), 0);
+        assert_eq!(ticks_to_ns_exact(u64::MAX, 0), 0);
     }
 
     // ---- arm_slice_clamp：S-6 单调夹取律 ----
@@ -424,8 +940,8 @@ mod tests {
 
     #[test]
     fn slice_cap_pre_init_zero_slice() {
-        // init 前 SLICE==0（timer::init 前调用的防御面）：恒回落 0——与旧
-        // arm_slice 前置态（want=now+0）同形，不引入新行为。
+        // init 前 SLICE==0：纯函数恒回落 0。片长为零的武装面不归本函数——
+        // timer.rs `arm_slice_cap` 的守卫在这条路上先屏蔽后返回、不写 CVAL。
         assert_eq!(slice_cap(0, 0), 0);
         assert_eq!(slice_cap(123, 0), 0);
     }
@@ -452,6 +968,76 @@ mod tests {
         assert_eq!(slice_budget(24_000_000), 2_400_000);
         assert_eq!(slice_budget(9), 0);
     }
+
+    // ---- freq_resolve：取频判定律（hal 总体设计频率契约三路）----
+
+    #[test]
+    fn freq_resolve_register_wins_over_dtb() {
+        // 寄存器非零：取寄存器——设备树值即使不同也不覆盖。
+        assert_eq!(freq_resolve(62_500_000, None), Some((62_500_000, FreqOrigin::Register)));
+        assert_eq!(
+            freq_resolve(62_500_000, Some(24_000_000)),
+            Some((62_500_000, FreqOrigin::Register))
+        );
+        // 设备树值为零同取寄存器。
+        assert_eq!(freq_resolve(62_500_000, Some(0)), Some((62_500_000, FreqOrigin::Register)));
+    }
+
+    #[test]
+    fn freq_resolve_dtb_fills_zero_register() {
+        // 寄存器为零、设备树非零：取设备树。
+        assert_eq!(freq_resolve(0, Some(24_000_000)), Some((24_000_000, FreqOrigin::Dtb)));
+    }
+
+    #[test]
+    fn freq_resolve_zero_everywhere_is_fatal() {
+        // 寄存器为零且设备树缺席或为零：None——零频致命，由取频的致命臂拦下。
+        assert_eq!(freq_resolve(0, None), None);
+        assert_eq!(freq_resolve(0, Some(0)), None);
+    }
+
+    #[test]
+    fn freq_domain_bounds_are_inclusive() {
+        // 两端含：1MHz 与 32 位宽的顶都在域内；零、1MHz 以下、顶以上都在域外。
+        assert!(freq_in_domain(1_000_000));
+        assert!(freq_in_domain(24_000_000));
+        assert!(freq_in_domain(62_500_000));
+        assert!(freq_in_domain(FREQ_HZ_MAX));
+        assert!(!freq_in_domain(0));
+        assert!(!freq_in_domain(1));
+        assert!(!freq_in_domain(999_999));
+        assert!(!freq_in_domain(FREQ_HZ_MAX + 1));
+        // 域的下界高于倒数对快路的下限：域内的频率快路乘子恒非零，不走慢路。
+        let (mul, _shift) = ns_reciprocal_for(FREQ_HZ_MIN);
+        assert_ne!(mul, 0, "域下界上的频率须仍走 tick→ns 快路");
+        // 域的下界高于最密片频（bootparams 的 `sched_slice_hz` 上限 1024Hz）：片长恒非零。
+        assert!(FREQ_HZ_MIN / 1024 > 0);
+    }
+
+    // 编译期钉板：三路判定律在 const 语境同样成立（判定律不得随构建档漂移）。
+    // Option 比较在 const 语境不稳定——match 展开（None 视为失配）。
+    const _: () = {
+        match freq_resolve(1, None) {
+            Some((1, FreqOrigin::Register)) => {}
+            _ => assert!(false, "register path"),
+        }
+        match freq_resolve(1, Some(2)) {
+            Some((1, FreqOrigin::Register)) => {}
+            _ => assert!(false, "register wins over dtb"),
+        }
+        match freq_resolve(0, Some(2)) {
+            Some((2, FreqOrigin::Dtb)) => {}
+            _ => assert!(false, "dtb path"),
+        }
+        match freq_resolve(0, None) {
+            None => {}
+            _ => assert!(false, "zero everywhere must be fatal"),
+        }
+        match freq_resolve(0, Some(0)) {
+            None => {}
+            _ => assert!(false, "zero dtb value is no fallback"),
+        }
+    };
 
     // ---- vct_delta：LAST_VCT 回绕窗增量 ----
 
@@ -493,5 +1079,350 @@ mod tests {
         assert_eq!(vct_delta(slice, 0 + 1), slice - 1);
         // 早醒（半片）：delta = slice/2。
         assert_eq!(vct_delta(1 + slice / 2, 1), slice / 2);
+    }
+
+    // ---- v2.0 TEO/Menu Hybrid C-State Predictor + Grid-Aligned Coalescing Slack ----
+
+    #[test]
+    fn default_arm_cstates_monotonic_hierarchy() {
+        // C0..C3：退出延迟严格递增、回本驻留严格递增（C0 从 0 起）、功耗严格递减。
+        assert_eq!(DEFAULT_ARM_CSTATES[0].min_residency_ns, 0);
+        for i in 1..DEFAULT_ARM_CSTATES.len() {
+            assert!(
+                DEFAULT_ARM_CSTATES[i].exit_lat_ns > DEFAULT_ARM_CSTATES[i - 1].exit_lat_ns,
+                "exit_lat_ns must increase strictly at C{i}"
+            );
+            assert!(
+                DEFAULT_ARM_CSTATES[i].min_residency_ns
+                    > DEFAULT_ARM_CSTATES[i - 1].min_residency_ns,
+                "min_residency_ns must increase strictly at C{i}"
+            );
+            assert!(
+                DEFAULT_ARM_CSTATES[i].power_mw < DEFAULT_ARM_CSTATES[i - 1].power_mw,
+                "power_mw must decrease strictly at C{i}"
+            );
+        }
+    }
+
+    #[test]
+    fn teo_cold_start_breakeven_selection() {
+        // 冷启动（无早醒拦截）下按 min_residency_ns 精确选取最深回本 C-State。
+        let gov = TeoIdleGovernor::new();
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, 0, u64::MAX), 0);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, 10_000, u64::MAX), 0);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, 79_999, u64::MAX), 0);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, 80_000, u64::MAX), 1);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, 599_999, u64::MAX), 1);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, 600_000, u64::MAX), 2);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, 2_499_999, u64::MAX), 2);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, 2_500_000, u64::MAX), 3);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, 50_000_000, u64::MAX), 3);
+    }
+
+    #[test]
+    fn teo_latency_constraint_respect() {
+        // 下一次定时很远（50ms，足以进 C3），但 QoS 延迟约束逐档截断最深状态。
+        let gov = TeoIdleGovernor::new();
+        let far_timer = 50_000_000;
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, far_timer, 0), 0);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, far_timer, 10_000), 0);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, far_timer, 20_000), 1);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, far_timer, 149_999), 1);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, far_timer, 150_000), 2);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, far_timer, 599_999), 2);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, far_timer, 600_000), 3);
+    }
+
+    #[test]
+    fn teo_early_irq_intercepts_deep_sleep_to_c0() {
+        // 下一次定时 10ms（本应进 C3），但高频非定时 IRQ 每 30us 提前打醒 →
+        // TEO 拦截深睡直接压回 C0-WFI，避免白付 C2/C3 进出功耗与延迟。
+        let mut gov = TeoIdleGovernor::new();
+        let next_timer = 10_000_000;
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, next_timer, u64::MAX), 3);
+
+        for _ in 0..8 {
+            gov.record_wake(&DEFAULT_ARM_CSTATES, 30_000, next_timer, true);
+        }
+        assert!(gov.intercept_bins()[0] > 0);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, next_timer, u64::MAX), 0);
+    }
+
+    #[test]
+    fn teo_early_irq_intercepts_to_c1_matching_bin() {
+        // 非定时 IRQ 稳定在 120us 唤醒（高于 C1 的 80us 回本线，但远低于 C2 600us）：
+        // TEO 精准拦下 C2/C3，停在 C1-CoreRet（不过度保守退回 C0）。
+        let mut gov = TeoIdleGovernor::new();
+        let next_timer = 10_000_000;
+        for _ in 0..8 {
+            gov.record_wake(&DEFAULT_ARM_CSTATES, 120_000, next_timer, true);
+        }
+        assert!(gov.intercept_bins()[1] > gov.intercept_bins()[0]);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, next_timer, u64::MAX), 1);
+    }
+
+    #[test]
+    fn teo_recovers_to_deep_sleep_after_irq_storm_subsides() {
+        // 早醒风暴期压回 C0 → 风暴平息后连续 12 次完整 10ms 定时睡眠 →
+        // 指数衰减桶让达标计数反超拦截计数，平滑恢复进入 C3。
+        let mut gov = TeoIdleGovernor::new();
+        let next_timer = 10_000_000;
+        for _ in 0..8 {
+            gov.record_wake(&DEFAULT_ARM_CSTATES, 30_000, next_timer, true);
+        }
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, next_timer, u64::MAX), 0);
+
+        for _ in 0..12 {
+            gov.record_wake(&DEFAULT_ARM_CSTATES, next_timer, next_timer, false);
+        }
+        assert!(gov.hit_bins()[3] > gov.intercept_bins()[0]);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, next_timer, u64::MAX), 3);
+    }
+
+    #[test]
+    fn teo_menu_ring_refines_mixed_short_wakes() {
+        // 3 次 20us（bin 0）后接 5 次 100us（bin 1）非定时早醒：
+        // 仅看衰减桶 intercepts[1] > intercepts[0] 会允许 C1，但 8 槽 Menu 环
+        // 实测均值 = (3*20us + 5*100us)/8 = 70us < 80us（C1 回本线）→ 压回 C0。
+        let mut gov = TeoIdleGovernor::new();
+        let next_timer = 10_000_000;
+        for _ in 0..3 {
+            gov.record_wake(&DEFAULT_ARM_CSTATES, 20_000, next_timer, true);
+        }
+        for _ in 0..5 {
+            gov.record_wake(&DEFAULT_ARM_CSTATES, 100_000, next_timer, true);
+        }
+        assert!(gov.intercept_bins()[1] > gov.intercept_bins()[0]);
+        assert_eq!(gov.predicted_residency_ns(&DEFAULT_ARM_CSTATES, next_timer), 70_000);
+        assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, next_timer, u64::MAX), 0);
+    }
+
+    #[test]
+    fn teo_empty_states_is_panic_free() {
+        let mut gov = TeoIdleGovernor::new();
+        gov.record_wake(&[], 50_000, 1_000_000, true);
+        assert_eq!(gov.select_cstate(&[], 1_000_000, u64::MAX), 0);
+        assert_eq!(gov.predicted_residency_ns(&[], 1_000_000), 1_000_000);
+    }
+
+    #[test]
+    fn align_timer_slack_bounds_and_overflow_safety() {
+        // 零松弛、单位松弛、二次幂松弛、非二次幂松弛、接近 u64::MAX 饱和、超大松弛
+        // 全域无 panic 且严格满足 deadline <= aligned <= deadline.saturating_add(slack)。
+        assert_eq!(align_timer_slack(123_456, 0), 123_456);
+        assert_eq!(align_timer_slack(0, 0), 0);
+
+        let cases: &[(u64, u64)] = &[
+            (0, 1),
+            (100, 1),
+            (100, 2),
+            (100, 3),
+            (100, 4),
+            (101, 4),
+            (1_000_000, 1024),
+            (1_000_000_000, 50_000_000),
+            (u64::MAX - 5, 100),
+            (u64::MAX, 50_000_000),
+            (0, (1u64 << 63) + 1),
+            (0, u64::MAX),
+            (123_456, u64::MAX),
+        ];
+        for &(d, s) in cases {
+            let aligned = align_timer_slack(d, s);
+            let upper = d.saturating_add(s);
+            assert!(
+                aligned >= d && aligned <= upper,
+                "bounds violated for deadline={d} slack={s}: got {aligned} not in [{d}, {upper}]"
+            );
+            if s >= 2 && s <= (1u64 << 63) && d.checked_add(s).is_some() {
+                let grid = s.next_power_of_two() >> 1;
+                assert_eq!(
+                    aligned % grid,
+                    0,
+                    "deadline={d} slack={s}: aligned={aligned} not a multiple of grid={grid}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn align_timer_slack_coalesces_ten_scattered_timers() {
+        // 10 个零散定时器分布在 50ms 窗内，配 50ms slack：
+        // 全部满足 [d, d + 50ms] 合同、对齐到 grid = 33_554_432ns 整数倍，
+        // 且总唤醒次数从 10 次聚合到 <= 2 次！
+        let slack: u64 = 50_000_000;
+        let grid = slack.next_power_of_two() >> 1;
+        assert_eq!(grid, 33_554_432);
+
+        let deadlines: [u64; 10] = [
+            1_000_000_000,
+            1_005_123_456,
+            1_011_000_000,
+            1_016_789_012,
+            1_022_000_000,
+            1_027_500_000,
+            1_033_333_333,
+            1_038_900_000,
+            1_044_250_000,
+            1_049_000_000,
+        ];
+
+        let mut unique = [0u64; 10];
+        let mut unique_len = 0usize;
+
+        for &d in &deadlines {
+            let wake = align_timer_slack(d, slack);
+            assert!(
+                wake >= d && wake <= d + slack,
+                "timer {d} aligned to {wake} outside [{d}, {}]",
+                d + slack
+            );
+            assert_eq!(wake % grid, 0, "wake {wake} not aligned to grid {grid}");
+            if !unique[..unique_len].contains(&wake) {
+                unique[unique_len] = wake;
+                unique_len += 1;
+            }
+        }
+
+        assert!(
+            unique_len <= 2,
+            "10 scattered timers within 50ms slack must coalesce to <= 2 wakeups, got {unique_len}: {:?}",
+            &unique[..unique_len]
+        );
+    }
+
+    // ---- align_deadline_vct：网格对齐的 VCT 域消费形（2026-12-09 smp-sched 道）----
+
+    /// 手算样本。1 GHz：一拍 = 1 ns，纳秒与拍同数。50 ms 的网格是不大于它的最大
+    /// 二次幂 2^25 = 33_554_432：窗尾向下对齐到它的整数倍，落在原截止之前才取窗尾。
+    /// - D = 1 s + 1 ns：窗尾 1_050_000_001；33_554_432 × 31 = 1_040_187_392 ≤ 窗尾，
+    ///   × 32 = 1_073_741_824 > 窗尾 → 1_040_187_392；
+    /// - D 恰在 1_040_187_392 边界上：窗尾 1_090_187_392 → × 32 = 1_073_741_824；
+    /// - D = 边界 − 1（1_073_741_823）：窗尾 1_123_741_823 → × 33 = 1_107_296_256。
+    /// 500 ms 的网格是 2^28 = 268_435_456：D = 1.3 s，窗尾 1.8 s，
+    /// 268_435_456 × 6 = 1_610_612_736（× 7 = 1_879_048_192 越过窗尾）。
+    /// slack 本身是二次幂（1024）：网格即 1024，D = 1000 → 窗尾 2024，向下取
+    /// 1024 的整数倍是 1024（2048 已越过窗尾）。
+    #[test]
+    fn align_deadline_vct_hand_computed() {
+        assert_eq!(align_deadline_vct(1_000_000_001, 50_000_000, 1_000_000_000), 1_040_187_392);
+        assert_eq!(align_deadline_vct(1_040_187_392, 50_000_000, 1_000_000_000), 1_073_741_824);
+        assert_eq!(align_deadline_vct(1_073_741_823, 50_000_000, 1_000_000_000), 1_107_296_256);
+        assert_eq!(align_deadline_vct(1_300_000_000, 500_000_000, 1_000_000_000), 1_610_612_736);
+        assert_eq!(align_deadline_vct(1000, 1024, 1_000_000_000), 1024);
+    }
+
+    /// 域边界。62.5 MHz：一拍 = 16 ns。62_500_001 拍 = 1 s + 16 ns，窗尾
+    /// 1_050_000_016 ns，对齐 1_040_187_392 ns = 1_040_187_392 / 16 = 65_011_712 拍
+    ///（2_097_152 × 31）；恰 1 s 的截止同归这一拍——两个相邻的定时器聚到一次唤醒。
+    /// 截止顶格（纳秒换算饱和）：退回 +delta 截尾——D = 2e18 拍、slack 50 ms：
+    /// delta = 50_000_000 × 62_500_000 / 1e9 = 3_125_000 拍。再往上加到饱和，封顶
+    /// u64::MAX − 1。恒等三态：零 slack、零频、无限等哨兵。
+    #[test]
+    fn align_deadline_vct_domain_edges() {
+        let f = 62_500_000u64;
+        assert_eq!(align_deadline_vct(62_500_001, 50_000_000, f), 65_011_712);
+        assert_eq!(align_deadline_vct(62_500_000, 50_000_000, f), 65_011_712);
+        assert_eq!(
+            align_deadline_vct(2_000_000_000_000_000_000, 50_000_000, f),
+            2_000_000_000_003_125_000
+        );
+        assert_eq!(align_deadline_vct(u64::MAX - 1, 50_000_000, f), u64::MAX - 1);
+        assert_eq!(align_deadline_vct(1_000_000, 0, f), 1_000_000);
+        assert_eq!(align_deadline_vct(1_000_000, 50_000_000, 0), 1_000_000);
+        assert_eq!(align_deadline_vct(u64::MAX, 50_000_000, f), u64::MAX);
+    }
+
+    /// 性质扫（随机截止、slack、频率）：LATE-only；纳秒顺延不超过 slack 加一个周期的
+    /// 换算零头；不撞无限等哨兵。零 slack / 零频 / 哨兵不在扫内（恒等，见上）。
+    #[test]
+    fn align_deadline_vct_properties() {
+        let freqs = [62_500_000u64, 24_000_000, 19_200_000, 1_000_000, 1_000_000_000, 4_294_967_295];
+        let slacks = [1u64, 2, 3, 1000, 1024, 1025, 10_000_000, 50_000_000, 500_000_000, 10_000_000_000];
+        let mut seed = 0x5eed_2026_1209u64;
+        let mut lcg = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed >> 11
+        };
+        let mut checked = 0usize;
+        for _ in 0..4000 {
+            let f = freqs[(lcg() as usize) % freqs.len()];
+            let s = slacks[(lcg() as usize) % slacks.len()];
+            // 截止取三档量级：小（纳秒级）、中（秒级）、大（贴近换算饱和）。
+            let d = match lcg() % 3 {
+                0 => lcg() % 1_000_000,
+                1 => lcg() % 100_000_000_000,
+                _ => 1_000_000_000_000_000_000 + lcg() % 2_000_000_000_000_000_000,
+            };
+            if d == u64::MAX || f == 0 {
+                continue;
+            }
+            let r = align_deadline_vct(d, s, f);
+            let tick_ns = 1_000_000_000u128 / f as u128 + 1; // 一周期纳秒上取整
+            let d_ns = ticks_to_ns_exact(d, f) as u128;
+            let r_ns = ticks_to_ns_exact(r, f) as u128;
+            assert!(r >= d, "LATE-only broken: d={d} s={s} f={f} → r={r}");
+            assert!(r < u64::MAX, "sentinel hit: d={d} s={s} f={f} → r={r}");
+            if d_ns != u64::MAX as u128 {
+                assert!(
+                    r_ns <= d_ns + s as u128 + 2 * tick_ns,
+                    "over slack: d={d} s={s} f={f} → r={r} (d_ns={d_ns} r_ns={r_ns})"
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked >= 3000, "samples checked: {checked}");
+    }
+
+    /// 聚合本身（v2.0 `align_timer_slack_coalesces_ten_scattered_timers` 的 VCT 域
+    /// 同款十条截止）：50 ms 窗内十个散落截止、slack 50 ms。网格 33_554_432 ns，
+    /// 窗尾向下对齐到它——条条落在 `[d, d + slack]`，不同唤醒时刻 10 → 2，且不晚于
+    /// 精确 `+delta` 形（10 个各不相同的时刻）。两个时刻是 31 × 33_554_432 =
+    /// 1_040_187_392 ns 与 32 × 33_554_432 = 1_073_741_824 ns，折回各频率的拍数
+    /// 向下取整（24 MHz：1_040_187_392 × 0.024 = 24_964_497.408 → 24_964_497）。
+    #[test]
+    fn align_deadline_vct_coalesces_ten_scattered_timers() {
+        const SLACK_NS: u64 = 50_000_000;
+        let deadlines_ns = [
+            1_000_000_000,
+            1_005_123_456,
+            1_011_000_000,
+            1_016_789_012,
+            1_022_000_000,
+            1_027_500_000,
+            1_033_333_333,
+            1_038_900_000,
+            1_044_250_000,
+            1_049_000_000,
+        ];
+        // (频率, 网格 31 × g / 32 × g 折回的拍数)
+        let expected = [
+            (62_500_000u64, [65_011_712u64, 67_108_864u64]),
+            (24_000_000, [24_964_497, 25_769_803]),
+            (19_200_000, [19_971_597, 20_615_843]),
+            (1_000_000, [1_040_187, 1_073_741]),
+            (1_000_000_000, [1_040_187_392, 1_073_741_824]),
+        ];
+        for (freq, wakes) in expected {
+            let deadlines_vct = deadlines_ns.map(|ns| ns * freq / 1_000_000_000);
+            assert!(
+                deadlines_vct.windows(2).all(|w| w[0] < w[1]),
+                "ten distinct deadlines at {freq} Hz"
+            );
+            let slack_ticks = SLACK_NS * freq / 1_000_000_000;
+            let mut unique = [0u64; 10];
+            let mut unique_len = 0usize;
+            for &d in &deadlines_vct {
+                let r = align_deadline_vct(d, SLACK_NS, freq);
+                assert!(r >= d && r <= d + slack_ticks, "{freq} Hz: {d} → {r}");
+                assert!(r <= d + slack_ticks, "{freq} Hz: later than +delta: {d} → {r}");
+                assert!(wakes.contains(&r), "{freq} Hz: {d} → {r} not one of {wakes:?}");
+                if !unique[..unique_len].contains(&r) {
+                    unique[unique_len] = r;
+                    unique_len += 1;
+                }
+            }
+            assert_eq!(unique_len, 2, "{freq} Hz: ten scattered timers");
+        }
     }
 }

@@ -1,10 +1,10 @@
-Type: standard
-Version: 1.14.0
-Status: superseded
-Superseded-by: [BerryUI-TriPlatformControls-v1.15.md](BerryUI-TriPlatformControls-v1.15.md)
-Updated: 2026-11-16
-
 # BerryUI 三方共性控件、浮层、P1 基础件与AOSP导航资产
+
+Type: standard
+Status: superseded
+Updated: 2026-12-09
+Version: 1.14.0
+Superseded-by: iOS与鸿蒙融合液态玻璃及光场交互标准-v2.0.md
 
 ## 1. 范围
 

@@ -144,7 +144,7 @@ fn main() {
     let fb: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, len) };
 
     // —— 会话列表 UI：TopBar + 四会话行（头像色块 + 名字 + 摘要）。
-    let big = w >= 600 && h >= 1800;
+    let big = berry_guiproto::big_tier(w as u32, h as u32);
     let topbar_h: i32 = if big { 168 } else { 56 };
     let row_h: i32 = if big { 144 } else { 48 };
     let pad: i32 = if big { 48 } else { 16 };

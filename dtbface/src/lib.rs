@@ -5,6 +5,10 @@
 //! `kernel/src/dtb.rs` 机械壳消费（`boot_probe` 物理臂——`from_raw_parts`
 //! 直映切片 + RAM 界检——留内核侧）。
 //!
+//! 两个消费面共用一份内部走查器：[`find_initrd`]（`/chosen` 的 initrd 区间）与
+//! [`root_child_prop`]（根的直接子节点属性读——取频补值 `/timer` 的
+//! `clock-frequency`）。
+//!
 //! 纪律（自 dtb.rs 逐字继承）：
 //! - **纯函数、零 panic**——畸形输入（坏魔数/越界偏移/截断/未知 token）
 //!   一律 `None`，boot 侧降级为「无 initrd」存活（ABI §8.0「永不 panic」
@@ -15,15 +19,28 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod board;
+pub mod cpus;
+
 const FDT_MAGIC: u32 = 0xD00D_FEED;
 const FDT_BEGIN_NODE: u32 = 0x1;
 const FDT_END_NODE: u32 = 0x2;
 const FDT_PROP: u32 = 0x3;
 const FDT_NOP: u32 = 0x4;
 const FDT_END: u32 = 0x9;
-/// FDT 头固定 10 个 u32（magic/totalsize/off_mem_rsvmap/off_dt_struct/
-/// off_dt_strings/version/last_comp/boot_cpuid/size_strings/size_struct）。
+/// FDT 头固定 10 个 u32，字节偏移依 FDT 规范 §5.1 的字段序：magic@0、totalsize@4、
+/// off_dt_struct@8、off_dt_strings@12、off_mem_rsvmap@16、version@20、
+/// last_comp_version@24、boot_cpuid_phys@28、size_dt_strings@32、size_dt_struct@36。
+/// 字段序的外部锚是 [`DTC_SAMPLE_DTB`]（标准编译器产出的样件——不经过本 crate 的手搓夹具）。
 const FDT_HEADER_LEN: usize = 40;
+const OFF_TOTALSIZE: usize = 4;
+const OFF_DT_STRUCT: usize = 8;
+const OFF_DT_STRINGS: usize = 12;
+#[cfg(test)]
+const OFF_MEM_RSVMAP: usize = 16;
+/// 保留区终止项长（全零 16 字节；夹具里夹在头与结构块之间——规范布局）。
+#[cfg(test)]
+const RSV_TERM_LEN: usize = 16;
 
 /// 界检大端 u32 读取（`off + 4` 越界即 `None`）。
 pub fn rd32(b: &[u8], off: usize) -> Option<u32> {
@@ -54,15 +71,21 @@ const fn align4(len: usize) -> usize {
     (len + 3) & !3
 }
 
-/// 在合法 FDT 里找 `/chosen`（**根的直接子节点**）的 initrd 区间。
+/// 结构块走查器——[`find_initrd`] 与 [`root_child_prop`] 共用的唯一一份解析。
 ///
-/// 返回 `(start, end)` 物理地址（`end > start`；start==0 视无效——QEMU 不会
-/// 把 initrd 放 0，0 用作「无」哨兵）。
-pub fn find_initrd(dtb: &[u8]) -> Option<(u64, u64)> {
+/// 校验头、取结构块与字符串块，迭代到 `FDT_END`，把**根的直接子节点 `node`**
+/// （深度 2）内的每个属性交给 `visit(属性名, 结构块, 值偏移, 值长)`；`visit`
+/// 返回 `None` 即整次走查 `None`。节点之外的属性只推进偏移、不解析属性名。
+/// 畸形输入（坏魔数、越界偏移、截断、未知 token、深度下溢、节点内属性名偏移
+/// 无效）一律 `None`。
+fn walk_root_child<F>(dtb: &[u8], node: &[u8], mut visit: F) -> Option<()>
+where
+    F: FnMut(&[u8], &[u8], usize, usize) -> Option<()>,
+{
     if rd32(dtb, 0)? != FDT_MAGIC { return None; }
-    let totalsize = rd32(dtb, 4)? as usize;
-    let off_struct = rd32(dtb, 12)? as usize;
-    let off_strings = rd32(dtb, 16)? as usize;
+    let totalsize = rd32(dtb, OFF_TOTALSIZE)? as usize;
+    let off_struct = rd32(dtb, OFF_DT_STRUCT)? as usize;
+    let off_strings = rd32(dtb, OFF_DT_STRINGS)? as usize;
     // 声明超实给 = 截断，视畸形（不悄悄缩水解析）。
     if totalsize < FDT_HEADER_LEN || totalsize > dtb.len() { return None; }
     let dt = &dtb[..totalsize];
@@ -71,9 +94,7 @@ pub fn find_initrd(dtb: &[u8]) -> Option<(u64, u64)> {
 
     let mut off = off_struct;
     let mut depth = 0usize; // 根 BEGIN 后为 1；根的直接子节点为 2
-    let mut in_chosen = false;
-    let mut start: Option<u64> = None;
-    let mut end: Option<u64> = None;
+    let mut in_node = false;
     loop {
         match rd32(dt, off)? {
             FDT_BEGIN_NODE => {
@@ -82,37 +103,543 @@ pub fn find_initrd(dtb: &[u8]) -> Option<(u64, u64)> {
                 // 名字段（含 NUL）向上 4 对齐。
                 off = off.checked_add(align4(len))?;
                 depth += 1;
-                in_chosen = depth == 2 && name == b"chosen";
+                in_node = depth == 2 && name == node;
             }
             FDT_PROP => {
                 let len = rd32(dt, off.checked_add(4)?)? as usize;
                 let nameoff = rd32(dt, off.checked_add(8)?)? as usize;
                 let data_off = off.checked_add(12)?;
                 off = data_off.checked_add(align4(len))?;
-                if in_chosen {
-                    let (name, _) = cstr_at(strings, nameoff)?;
-                    if name == b"linux,initrd-start" {
-                        start = Some(prop_u64(dt, data_off, len)?);
-                    } else if name == b"linux,initrd-end" {
-                        end = Some(prop_u64(dt, data_off, len)?);
-                    }
+                if in_node {
+                    let (pname, _) = cstr_at(strings, nameoff)?;
+                    visit(pname, dt, data_off, len)?;
                 }
             }
             FDT_END_NODE => {
                 off = off.checked_add(4)?;
                 depth = depth.checked_sub(1)?;
-                if depth <= 1 { in_chosen = false; }
+                if depth <= 1 { in_node = false; }
             }
             FDT_NOP => { off = off.checked_add(4)?; }
             FDT_END => break,
             _ => return None, // 未知 token = 畸形
         }
     }
+    Some(())
+}
+
+/// 在合法 FDT 里找 `/chosen`（**根的直接子节点**）的 initrd 区间。
+///
+/// 返回 `(start, end)` 物理地址（`end > start`；start==0 视无效——QEMU 不会
+/// 把 initrd 放 0，0 用作「无」哨兵）。走查经 [`walk_root_child`]（与
+/// [`root_child_prop`] 同一份解析）。
+pub fn find_initrd(dtb: &[u8]) -> Option<(u64, u64)> {
+    let mut start: Option<u64> = None;
+    let mut end: Option<u64> = None;
+    walk_root_child(dtb, b"chosen", |name, dt, data_off, len| {
+        if name == b"linux,initrd-start" {
+            start = Some(prop_u64(dt, data_off, len)?);
+        } else if name == b"linux,initrd-end" {
+            end = Some(prop_u64(dt, data_off, len)?);
+        }
+        Some(())
+    })?;
     match (start, end) {
         (Some(s), Some(e)) if s != 0 && e > s => Some((s, e)),
         _ => None,
     }
 }
+
+/// 读**根的直接子节点** `node` 的属性 `prop`（属性值取 4 或 8 字节大端，经
+/// [`prop_u64`]）。只认深度 2——同名节点或同名属性挂在更深一层、兄弟节点、
+/// 根节点自身都不命中。节点缺席、属性缺席、值长不是 4 或 8 字节、魔数坏、越界、
+/// 截断一律 `None`（走查经 [`walk_root_child`]）。取频补值（DTB `/timer` 的
+/// `clock-frequency`）是现行消费面。
+pub fn root_child_prop(dtb: &[u8], node: &[u8], prop: &[u8]) -> Option<u64> {
+    let mut got: Option<u64> = None;
+    walk_root_child(dtb, node, |name, dt, data_off, len| {
+        if name == prop {
+            got = Some(prop_u64(dt, data_off, len)?);
+        }
+        Some(())
+    })?;
+    got
+}
+
+/// 在合法 FDT 里找根的直接子节点 `/memory` 或 `/memory@*` 的 `reg` 属性，返回
+/// 覆盖 `ram_base` 的物理内存区间末址（`addr + size`；多段时取覆盖 `ram_base`
+/// 者的最大末址）。遵守根节点的 `#address-cells` / `#size-cells`（缺省各 2，
+/// 只收 1 或 2）。畸形、越界、无匹配区间一律 `None`（零 panic）。
+pub fn find_memory_top(dtb: &[u8], ram_base: u64) -> Option<u64> {
+    if rd32(dtb, 0)? != FDT_MAGIC { return None; }
+    let totalsize = rd32(dtb, OFF_TOTALSIZE)? as usize;
+    let off_struct = rd32(dtb, OFF_DT_STRUCT)? as usize;
+    let off_strings = rd32(dtb, OFF_DT_STRINGS)? as usize;
+    if totalsize < FDT_HEADER_LEN || totalsize > dtb.len() { return None; }
+    let dt = &dtb[..totalsize];
+    if off_struct >= dt.len() || off_strings >= dt.len() { return None; }
+    let strings = &dt[off_strings..];
+
+    let mut addr_cells: usize = 2;
+    let mut size_cells: usize = 2;
+    let mut best: Option<u64> = None;
+    let mut off = off_struct;
+    let mut depth = 0usize;
+    let mut in_mem = false;
+    loop {
+        match rd32(dt, off)? {
+            FDT_BEGIN_NODE => {
+                off = off.checked_add(4)?;
+                let (name, len) = cstr_at(dt, off)?;
+                off = off.checked_add(align4(len))?;
+                depth += 1;
+                in_mem = depth == 2 && (name == b"memory" || name.starts_with(b"memory@"));
+            }
+            FDT_PROP => {
+                let len = rd32(dt, off.checked_add(4)?)? as usize;
+                let nameoff = rd32(dt, off.checked_add(8)?)? as usize;
+                let data_off = off.checked_add(12)?;
+                off = data_off.checked_add(align4(len))?;
+                if depth == 1 {
+                    let (pname, _) = cstr_at(strings, nameoff)?;
+                    if pname == b"#address-cells" {
+                        let v = prop_u64(dt, data_off, len)? as usize;
+                        if v != 1 && v != 2 { return None; }
+                        addr_cells = v;
+                    } else if pname == b"#size-cells" {
+                        let v = prop_u64(dt, data_off, len)? as usize;
+                        if v != 1 && v != 2 { return None; }
+                        size_cells = v;
+                    }
+                } else if in_mem {
+                    let (pname, _) = cstr_at(strings, nameoff)?;
+                    if pname == b"reg" {
+                        let ab = addr_cells * 4;
+                        let sb = size_cells * 4;
+                        let stride = ab + sb;
+                        if len == 0 || len % stride != 0 { return None; }
+                        let mut p = data_off;
+                        let end = data_off.checked_add(len)?;
+                        while p < end {
+                            let base = prop_u64(dt, p, ab)?;
+                            let sz = prop_u64(dt, p + ab, sb)?;
+                            if sz > 0 {
+                                if let Some(hi) = base.checked_add(sz) {
+                                    if base <= ram_base && hi > ram_base {
+                                        best = Some(best.map_or(hi, |m| m.max(hi)));
+                                    }
+                                }
+                            }
+                            p += stride;
+                        }
+                    }
+                }
+            }
+            FDT_END_NODE => {
+                off = off.checked_add(4)?;
+                depth = depth.checked_sub(1)?;
+                if depth <= 1 { in_mem = false; }
+            }
+            FDT_NOP => { off = off.checked_add(4)?; }
+            FDT_END => break,
+            _ => return None,
+        }
+    }
+    best
+}
+
+/// 物理内存区段（多段 DRAM 与 `/reserved-memory` `no-map` 扣减公共原语）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemRegion {
+    pub base: u64,
+    pub size: u64,
+}
+
+impl MemRegion {
+    pub const fn end(self) -> Option<u64> {
+        self.base.checked_add(self.size)
+    }
+}
+
+pub const MAX_DRAM_REGIONS: usize = 16;
+
+/// 解析全部根子节点 `/memory` 或 `/memory@*` 的 `reg` 物理内存段，写入 `out` 并返回条数。
+pub fn parse_dram_regions(dtb: &[u8], out: &mut [MemRegion]) -> Option<usize> {
+    if rd32(dtb, 0)? != FDT_MAGIC { return None; }
+    let totalsize = rd32(dtb, OFF_TOTALSIZE)? as usize;
+    let off_struct = rd32(dtb, OFF_DT_STRUCT)? as usize;
+    let off_strings = rd32(dtb, OFF_DT_STRINGS)? as usize;
+    if totalsize < FDT_HEADER_LEN || totalsize > dtb.len() { return None; }
+    let dt = &dtb[..totalsize];
+    if off_struct >= dt.len() || off_strings >= dt.len() { return None; }
+    let strings = &dt[off_strings..];
+
+    let mut addr_cells: usize = 2;
+    let mut size_cells: usize = 2;
+    let mut count = 0usize;
+    let mut off = off_struct;
+    let mut depth = 0usize;
+    let mut in_mem = false;
+    loop {
+        match rd32(dt, off)? {
+            FDT_BEGIN_NODE => {
+                off = off.checked_add(4)?;
+                let (name, len) = cstr_at(dt, off)?;
+                off = off.checked_add(align4(len))?;
+                depth += 1;
+                in_mem = depth == 2 && (name == b"memory" || name.starts_with(b"memory@"));
+            }
+            FDT_PROP => {
+                let len = rd32(dt, off.checked_add(4)?)? as usize;
+                let nameoff = rd32(dt, off.checked_add(8)?)? as usize;
+                let data_off = off.checked_add(12)?;
+                off = data_off.checked_add(align4(len))?;
+                if depth == 1 {
+                    let (pname, _) = cstr_at(strings, nameoff)?;
+                    if pname == b"#address-cells" {
+                        let v = prop_u64(dt, data_off, len)? as usize;
+                        if v != 1 && v != 2 { return None; }
+                        addr_cells = v;
+                    } else if pname == b"#size-cells" {
+                        let v = prop_u64(dt, data_off, len)? as usize;
+                        if v != 1 && v != 2 { return None; }
+                        size_cells = v;
+                    }
+                } else if in_mem {
+                    let (pname, _) = cstr_at(strings, nameoff)?;
+                    if pname == b"reg" {
+                        let ab = addr_cells * 4;
+                        let sb = size_cells * 4;
+                        let stride = ab + sb;
+                        if len == 0 || len % stride != 0 { return None; }
+                        let mut p = data_off;
+                        let end = data_off.checked_add(len)?;
+                        while p < end {
+                            let base = prop_u64(dt, p, ab)?;
+                            let size = prop_u64(dt, p + ab, sb)?;
+                            if size > 0 && base.checked_add(size).is_some() && count < out.len() {
+                                out[count] = MemRegion { base, size };
+                                count += 1;
+                            }
+                            p += stride;
+                        }
+                    }
+                }
+            }
+            FDT_END_NODE => {
+                off = off.checked_add(4)?;
+                depth = depth.checked_sub(1)?;
+                if depth <= 1 { in_mem = false; }
+            }
+            FDT_NOP => { off = off.checked_add(4)?; }
+            FDT_END => break,
+            _ => return None,
+        }
+    }
+    Some(count)
+}
+
+/// 解析 `/reserved-memory/*` 中所有带 `no-map` 属性的禁映区间。
+pub fn parse_nomap_regions(dtb: &[u8], out: &mut [MemRegion]) -> Option<usize> {
+    parse_reserved_children(dtb, out, false)
+}
+
+/// 解析 `/reserved-memory/*` 中 `compatible` 含 `ramoops` 的黑匣子区间。
+pub fn parse_ramoops_region(dtb: &[u8]) -> Option<MemRegion> {
+    let mut one = [MemRegion { base: 0, size: 0 }; 1];
+    let n = parse_reserved_children(dtb, &mut one, true)?;
+    if n > 0 { Some(one[0]) } else { None }
+}
+
+fn bytes_contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return false;
+    }
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn parse_reserved_children(
+    dtb: &[u8],
+    out: &mut [MemRegion],
+    want_ramoops: bool,
+) -> Option<usize> {
+    if rd32(dtb, 0)? != FDT_MAGIC { return None; }
+    let totalsize = rd32(dtb, OFF_TOTALSIZE)? as usize;
+    let off_struct = rd32(dtb, OFF_DT_STRUCT)? as usize;
+    let off_strings = rd32(dtb, OFF_DT_STRINGS)? as usize;
+    if totalsize < FDT_HEADER_LEN || totalsize > dtb.len() { return None; }
+    let dt = &dtb[..totalsize];
+    if off_struct >= dt.len() || off_strings >= dt.len() { return None; }
+    let strings = &dt[off_strings..];
+
+    let mut addr_cells: usize = 2;
+    let mut size_cells: usize = 2;
+    let mut rsv_addr_cells: Option<usize> = None;
+    let mut rsv_size_cells: Option<usize> = None;
+    let mut count = 0usize;
+    let mut off = off_struct;
+    let mut depth = 0usize;
+    let mut in_rsv = false;
+    let mut in_child = false;
+    let mut child_has_nomap = false;
+    let mut child_has_ramoops = false;
+    let mut child_regs = [MemRegion { base: 0, size: 0 }; 4];
+    let mut child_reg_n = 0usize;
+
+    loop {
+        match rd32(dt, off)? {
+            FDT_BEGIN_NODE => {
+                off = off.checked_add(4)?;
+                let (name, len) = cstr_at(dt, off)?;
+                off = off.checked_add(align4(len))?;
+                depth += 1;
+                if depth == 2 {
+                    in_rsv = name == b"reserved-memory" || name.starts_with(b"reserved-memory@");
+                    if in_rsv {
+                        rsv_addr_cells = None;
+                        rsv_size_cells = None;
+                    }
+                } else if depth == 3 && in_rsv {
+                    in_child = true;
+                    child_has_nomap = false;
+                    child_has_ramoops = false;
+                    child_reg_n = 0;
+                }
+            }
+            FDT_PROP => {
+                let len = rd32(dt, off.checked_add(4)?)? as usize;
+                let nameoff = rd32(dt, off.checked_add(8)?)? as usize;
+                let data_off = off.checked_add(12)?;
+                off = data_off.checked_add(align4(len))?;
+                let (pname, _) = cstr_at(strings, nameoff)?;
+                if depth == 1 {
+                    if pname == b"#address-cells" {
+                        let v = prop_u64(dt, data_off, len)? as usize;
+                        if v != 1 && v != 2 { return None; }
+                        addr_cells = v;
+                    } else if pname == b"#size-cells" {
+                        let v = prop_u64(dt, data_off, len)? as usize;
+                        if v != 1 && v != 2 { return None; }
+                        size_cells = v;
+                    }
+                } else if depth == 2 && in_rsv {
+                    if pname == b"#address-cells" {
+                        let v = prop_u64(dt, data_off, len)? as usize;
+                        if v != 1 && v != 2 { return None; }
+                        rsv_addr_cells = Some(v);
+                    } else if pname == b"#size-cells" {
+                        let v = prop_u64(dt, data_off, len)? as usize;
+                        if v != 1 && v != 2 { return None; }
+                        rsv_size_cells = Some(v);
+                    }
+                } else if depth == 3 && in_child {
+                    if pname == b"no-map" {
+                        child_has_nomap = true;
+                    } else if pname == b"compatible" {
+                        let end = data_off.checked_add(len)?;
+                        if bytes_contains(&dt[data_off..end], b"ramoops") {
+                            child_has_ramoops = true;
+                        }
+                    } else if pname == b"reg" {
+                        let ab = rsv_addr_cells.unwrap_or(addr_cells) * 4;
+                        let sb = rsv_size_cells.unwrap_or(size_cells) * 4;
+                        let stride = ab + sb;
+                        if len == 0 || len % stride != 0 { return None; }
+                        let mut p = data_off;
+                        let end = data_off.checked_add(len)?;
+                        while p < end && child_reg_n < child_regs.len() {
+                            let base = prop_u64(dt, p, ab)?;
+                            let size = prop_u64(dt, p + ab, sb)?;
+                            if size > 0 && base.checked_add(size).is_some() {
+                                child_regs[child_reg_n] = MemRegion { base, size };
+                                child_reg_n += 1;
+                            }
+                            p += stride;
+                        }
+                    }
+                }
+            }
+            FDT_END_NODE => {
+                off = off.checked_add(4)?;
+                if depth == 3 && in_child {
+                    let keep = if want_ramoops { child_has_ramoops } else { child_has_nomap };
+                    if keep {
+                        for r in &child_regs[..child_reg_n] {
+                            if count < out.len() {
+                                out[count] = *r;
+                                count += 1;
+                            }
+                        }
+                    }
+                    in_child = false;
+                } else if depth == 2 && in_rsv {
+                    in_rsv = false;
+                }
+                depth = depth.checked_sub(1)?;
+            }
+            FDT_NOP => { off = off.checked_add(4)?; }
+            FDT_END => break,
+            _ => return None,
+        }
+    }
+    Some(count)
+}
+
+/// 从 `dram` 多段物理内存区间中精确扣减所有 `nomap` 禁映洞，结果写入 `usable`。
+pub fn subtract_nomap(dram: &[MemRegion], nomap: &[MemRegion], usable: &mut [MemRegion]) -> usize {
+    let mut n = 0usize;
+    for d in dram {
+        if d.size > 0 && d.end().is_some() && n < usable.len() {
+            usable[n] = *d;
+            n += 1;
+        }
+    }
+    for hole in nomap {
+        let Some(h_end) = hole.end() else { continue };
+        if hole.size == 0 {
+            continue;
+        }
+        let h_start = hole.base;
+        let mut idx = 0usize;
+        while idx < n {
+            let cur = usable[idx];
+            let cur_end = match cur.end() {
+                Some(e) => e,
+                None => {
+                    idx += 1;
+                    continue;
+                }
+            };
+            if h_end <= cur.base || h_start >= cur_end {
+                idx += 1;
+                continue;
+            }
+            if h_start <= cur.base && h_end >= cur_end {
+                // 完全覆盖：删除本段
+                usable[idx] = usable[n - 1];
+                n -= 1;
+                continue;
+            }
+            if h_start <= cur.base {
+                // 截断左前缀
+                usable[idx] = MemRegion {
+                    base: h_end,
+                    size: cur_end - h_end,
+                };
+                idx += 1;
+                continue;
+            }
+            if h_end >= cur_end {
+                // 截断右后缀
+                usable[idx] = MemRegion {
+                    base: cur.base,
+                    size: h_start - cur.base,
+                };
+                idx += 1;
+                continue;
+            }
+            // 中段洞：拆分为左右两段
+            usable[idx] = MemRegion {
+                base: cur.base,
+                size: h_start - cur.base,
+            };
+            if n < usable.len() {
+                usable[n] = MemRegion {
+                    base: h_end,
+                    size: cur_end - h_end,
+                };
+                n += 1;
+            }
+            idx += 1;
+        }
+    }
+    // 升序按 base 整理，确保下游决定性消耗。
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 && usable[j - 1].base > usable[j].base {
+            usable.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    n
+}
+
+// ---- 外部样件：标准编译器 dtc 产出的设备树（头字段序与走查的回归锚）----
+
+/// dtc 1.8.1（`dtc -I dts -O dtb`）对下面这份源文产出的设备树字节，原样入库。
+/// 夹具与走查器同源手搓时，头字段序一旦同错，用例照绿而真设备树读不出；这份
+/// 样件是唯一不经过手搓的输入。宿主机用例与 ktest 样本 `timer_freq_guard`、
+/// `test_dtb` 都以它为锚。源文（重产须逐字节相同）：
+/// ```text
+/// /dts-v1/;
+///
+/// /memreserve/ 0x40000000 0x00100000;
+///
+/// / {
+///     #address-cells = <0x02>;
+///     #size-cells = <0x02>;
+///     compatible = "example,virt-sample";
+///     model = "Sample Board";
+///
+///     chosen {
+///         bootargs = "console=ttyAMA0";
+///         linux,initrd-start = <0x00 0x42800000>;
+///         linux,initrd-end = <0x00 0x42c00000>;
+///     };
+///
+///     timer {
+///         compatible = "arm,armv8-timer";
+///         always-on;
+///         clock-frequency = <0x03b9aca0>;
+///     };
+///
+///     soc {
+///         timer {
+///             clock-frequency = <0xdeadbeef>;
+///         };
+///     };
+/// };
+/// ```
+pub const DTC_SAMPLE_DTB: &[u8] = &[
+    0xd0, 0x0d, 0xfe, 0xed, 0x00, 0x00, 0x01, 0xef, 0x00, 0x00, 0x00, 0x48, 0x00, 0x00, 0x01, 0x7c,
+    0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x73, 0x00, 0x00, 0x01, 0x34, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x02,
+    0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x1b, 0x65, 0x78, 0x61, 0x6d,
+    0x70, 0x6c, 0x65, 0x2c, 0x76, 0x69, 0x72, 0x74, 0x2d, 0x73, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x00,
+    0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x26, 0x53, 0x61, 0x6d, 0x70,
+    0x6c, 0x65, 0x20, 0x42, 0x6f, 0x61, 0x72, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x63, 0x68, 0x6f, 0x73, 0x65, 0x6e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x10,
+    0x00, 0x00, 0x00, 0x2c, 0x63, 0x6f, 0x6e, 0x73, 0x6f, 0x6c, 0x65, 0x3d, 0x74, 0x74, 0x79, 0x41,
+    0x4d, 0x41, 0x30, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x35,
+    0x00, 0x00, 0x00, 0x00, 0x42, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x08,
+    0x00, 0x00, 0x00, 0x48, 0x00, 0x00, 0x00, 0x00, 0x42, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    0x00, 0x00, 0x00, 0x01, 0x74, 0x69, 0x6d, 0x65, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+    0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x1b, 0x61, 0x72, 0x6d, 0x2c, 0x61, 0x72, 0x6d, 0x76,
+    0x38, 0x2d, 0x74, 0x69, 0x6d, 0x65, 0x72, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x59, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x63,
+    0x03, 0xb9, 0xac, 0xa0, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x73, 0x6f, 0x63, 0x00,
+    0x00, 0x00, 0x00, 0x01, 0x74, 0x69, 0x6d, 0x65, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+    0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x63, 0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x02,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x09, 0x23, 0x61, 0x64, 0x64,
+    0x72, 0x65, 0x73, 0x73, 0x2d, 0x63, 0x65, 0x6c, 0x6c, 0x73, 0x00, 0x23, 0x73, 0x69, 0x7a, 0x65,
+    0x2d, 0x63, 0x65, 0x6c, 0x6c, 0x73, 0x00, 0x63, 0x6f, 0x6d, 0x70, 0x61, 0x74, 0x69, 0x62, 0x6c,
+    0x65, 0x00, 0x6d, 0x6f, 0x64, 0x65, 0x6c, 0x00, 0x62, 0x6f, 0x6f, 0x74, 0x61, 0x72, 0x67, 0x73,
+    0x00, 0x6c, 0x69, 0x6e, 0x75, 0x78, 0x2c, 0x69, 0x6e, 0x69, 0x74, 0x72, 0x64, 0x2d, 0x73, 0x74,
+    0x61, 0x72, 0x74, 0x00, 0x6c, 0x69, 0x6e, 0x75, 0x78, 0x2c, 0x69, 0x6e, 0x69, 0x74, 0x72, 0x64,
+    0x2d, 0x65, 0x6e, 0x64, 0x00, 0x61, 0x6c, 0x77, 0x61, 0x79, 0x73, 0x2d, 0x6f, 0x6e, 0x00, 0x63,
+    0x6c, 0x6f, 0x63, 0x6b, 0x2d, 0x66, 0x72, 0x65, 0x71, 0x75, 0x65, 0x6e, 0x63, 0x79, 0x00,
+];
+
+/// [`DTC_SAMPLE_DTB`] 根下 `/timer` 的 `clock-frequency`（深层 `soc/timer` 的同名属性
+/// 不得命中）。
+pub const DTC_SAMPLE_TIMER_HZ: u64 = 62_500_000;
+
+/// [`DTC_SAMPLE_DTB`] `/chosen` 的 initrd 区间。
+pub const DTC_SAMPLE_INITRD: (u64, u64) = (0x4280_0000, 0x42C0_0000);
 
 #[cfg(test)]
 mod tests {
@@ -149,20 +676,22 @@ mod tests {
         }
 
         let mut dt = Vec::new();
-        // 头 10 字段先占位（最后回填）。
+        // 头 10 字段先占位（最后回填）；字段序依规范（OFF_DT_STRUCT 一族的偏移）。
         dt.extend_from_slice(&be32(0)); // magic
         dt.extend_from_slice(&be32(0)); // totalsize
-        dt.extend_from_slice(&be32(48)); // off_mem_rsvmap（头后 8B 保留项×0——仅偏移合法即可）
         let off_struct_pos = dt.len();
         dt.extend_from_slice(&be32(0)); // off_dt_struct
         let off_strings_pos = dt.len();
         dt.extend_from_slice(&be32(0)); // off_dt_strings
+        dt.extend_from_slice(&be32(0)); // off_mem_rsvmap
         dt.extend_from_slice(&be32(17)); // version
-        dt.extend_from_slice(&be32(16)); // last_comp
-        dt.extend_from_slice(&be32(0)); // boot_cpuid
-        dt.extend_from_slice(&be32(0)); // size_strings（本 walker 不读）
-        dt.extend_from_slice(&be32(0)); // size_struct
+        dt.extend_from_slice(&be32(16)); // last_comp_version
+        dt.extend_from_slice(&be32(0)); // boot_cpuid_phys
+        dt.extend_from_slice(&be32(0)); // size_dt_strings（本走查器不读）
+        dt.extend_from_slice(&be32(0)); // size_dt_struct
         assert_eq!(dt.len(), FDT_HEADER_LEN);
+        // 保留区终止项（全零 16 字节）——规范布局夹在头与结构块之间。
+        dt.extend_from_slice(&[0u8; RSV_TERM_LEN]);
 
         // 结构块。
         let off_struct = dt.len();
@@ -199,8 +728,12 @@ mod tests {
         dt[4..8].copy_from_slice(&be32(total));
         dt[off_struct_pos..off_struct_pos + 4].copy_from_slice(&be32(off_struct as u32));
         dt[off_strings_pos..off_strings_pos + 4].copy_from_slice(&be32(off_strings as u32));
+        dt[OFF_MEM_RSVMAP..OFF_MEM_RSVMAP + 4].copy_from_slice(&be32(FDT_HEADER_LEN as u32));
         dt
     }
+
+    /// 夹具里结构块的起点：头 + 保留区终止项。
+    const STRUCT_OFF: usize = FDT_HEADER_LEN + RSV_TERM_LEN;
 
     fn good_dtb() -> Vec<u8> {
         build_dtb(
@@ -318,12 +851,12 @@ mod tests {
         let mut dtb = good_dtb();
         // off_dt_struct 越界（≥ totalsize）。
         let oob = dtb.len() as u32;
-        dtb[12..16].copy_from_slice(&be32(oob));
+        dtb[OFF_DT_STRUCT..OFF_DT_STRUCT + 4].copy_from_slice(&be32(oob));
         assert_eq!(find_initrd(&dtb), None);
         let mut dtb2 = good_dtb();
         // off_dt_strings 越界。
         let oob2 = dtb2.len() as u32;
-        dtb2[16..20].copy_from_slice(&be32(oob2));
+        dtb2[OFF_DT_STRINGS..OFF_DT_STRINGS + 4].copy_from_slice(&be32(oob2));
         assert_eq!(find_initrd(&dtb2), None);
     }
 
@@ -376,7 +909,12 @@ mod tests {
     fn find_initrd_handles_nop_padding() {
         // NOP token = 4 字节直进——插在结构块头不破坏解析。
         let mut dtb = good_dtb();
-        let off_struct = u32::from_be_bytes([dtb[12], dtb[13], dtb[14], dtb[15]]) as usize;
+        let off_struct = u32::from_be_bytes([
+            dtb[OFF_DT_STRUCT],
+            dtb[OFF_DT_STRUCT + 1],
+            dtb[OFF_DT_STRUCT + 2],
+            dtb[OFF_DT_STRUCT + 3],
+        ]) as usize;
         let mut padded = dtb.clone();
         // 在结构块前插 2 个 NOP（重排 = 复制旧块内容前移）。
         let mut out = padded[..off_struct].to_vec();
@@ -384,8 +922,14 @@ mod tests {
         out.extend_from_slice(&be32(FDT_NOP));
         out.extend_from_slice(&padded[off_struct..]);
         // off_dt_struct 不变（NOP 插在指向位置）——但 off_dt_strings 平移 +8。
-        let off_strings = u32::from_be_bytes([out[16], out[17], out[18], out[19]]) as usize + 8;
-        out[16..20].copy_from_slice(&be32(off_strings as u32));
+        let off_strings = u32::from_be_bytes([
+            out[OFF_DT_STRINGS],
+            out[OFF_DT_STRINGS + 1],
+            out[OFF_DT_STRINGS + 2],
+            out[OFF_DT_STRINGS + 3],
+        ]) as usize
+            + 8;
+        out[OFF_DT_STRINGS..OFF_DT_STRINGS + 4].copy_from_slice(&be32(off_strings as u32));
         let total = out.len() as u32;
         out[4..8].copy_from_slice(&be32(total));
         assert_eq!(find_initrd(&out), Some((0x4200_0000, 0x4280_0000)));
@@ -398,7 +942,468 @@ mod tests {
         let mut hdr_only = vec![0u8; FDT_HEADER_LEN];
         hdr_only[0..4].copy_from_slice(&be32(FDT_MAGIC));
         hdr_only[4..8].copy_from_slice(&be32(FDT_HEADER_LEN as u32));
-        hdr_only[12..16].copy_from_slice(&be32(FDT_HEADER_LEN as u32)); // off_struct = 恰 totalsize → 拒
+        hdr_only[OFF_DT_STRUCT..OFF_DT_STRUCT + 4].copy_from_slice(&be32(FDT_HEADER_LEN as u32)); // off_struct = 恰 totalsize → 拒
         assert_eq!(find_initrd(&hdr_only), None);
+    }
+
+    // ---- root_child_prop：根的直接子节点属性读（取频补值消费面）----
+
+    /// 夹具节点：名、属性序列 `(名, 值字节)`、子节点。
+    struct Node<'a> {
+        name: &'a str,
+        props: &'a [(&'a str, &'a [u8])],
+        children: &'a [Node<'a>],
+    }
+
+    /// 通用夹具：根下挂 `children`（任意嵌套）。字符串块按名去重；头 10 字段与
+    /// `build_dtb` 同款。
+    fn build_tree(children: &[Node<'_>]) -> Vec<u8> {
+        fn node_begin(v: &mut Vec<u8>, name: &str) {
+            v.extend_from_slice(&be32(1));
+            v.extend_from_slice(name.as_bytes());
+            v.push(0);
+            while v.len() & 3 != 0 {
+                v.push(0);
+            }
+        }
+        fn emit(
+            st: &mut Vec<u8>,
+            strings: &mut Vec<u8>,
+            name_off: &mut std::collections::HashMap<String, u32>,
+            n: &Node<'_>,
+        ) {
+            node_begin(st, n.name);
+            for (pname, val) in n.props {
+                let off = match name_off.get(*pname) {
+                    Some(&o) => o,
+                    None => {
+                        let o = strings.len() as u32;
+                        strings.extend_from_slice(pname.as_bytes());
+                        strings.push(0);
+                        name_off.insert(pname.to_string(), o);
+                        o
+                    }
+                };
+                st.extend_from_slice(&be32(3));
+                st.extend_from_slice(&(val.len() as u32).to_be_bytes());
+                st.extend_from_slice(&off.to_be_bytes());
+                st.extend_from_slice(val);
+                while st.len() & 3 != 0 {
+                    st.push(0);
+                }
+            }
+            for c in n.children {
+                emit(st, strings, name_off, c);
+            }
+            st.extend_from_slice(&be32(2)); // END_NODE
+        }
+        let mut strings: Vec<u8> = Vec::new();
+        let mut name_off = std::collections::HashMap::<String, u32>::new();
+        let mut st: Vec<u8> = Vec::new();
+        let root = Node { name: "", props: &[], children };
+        emit(&mut st, &mut strings, &mut name_off, &root);
+        st.extend_from_slice(&be32(9)); // FDT_END
+        let mut dtb = Vec::new();
+        dtb.extend_from_slice(&be32(FDT_MAGIC));
+        dtb.extend_from_slice(&((STRUCT_OFF + st.len() + strings.len()) as u32).to_be_bytes()); // totalsize
+        dtb.extend_from_slice(&(STRUCT_OFF as u32).to_be_bytes()); // off_dt_struct
+        dtb.extend_from_slice(&((STRUCT_OFF + st.len()) as u32).to_be_bytes()); // off_dt_strings
+        dtb.extend_from_slice(&(FDT_HEADER_LEN as u32).to_be_bytes()); // off_mem_rsvmap
+        dtb.extend_from_slice(&be32(17)); // version
+        dtb.extend_from_slice(&be32(16)); // last_comp_version
+        dtb.extend_from_slice(&be32(0)); // boot_cpuid_phys
+        dtb.extend_from_slice(&(strings.len() as u32).to_be_bytes());
+        dtb.extend_from_slice(&(st.len() as u32).to_be_bytes());
+        dtb.extend_from_slice(&[0u8; RSV_TERM_LEN]); // 保留区终止项
+        dtb.extend_from_slice(&st);
+        dtb.extend_from_slice(&strings);
+        dtb
+    }
+
+    /// `/timer` 节点夹具：`compatible` 之后跟给定值的 `clock-frequency`。
+    fn timer_with(cf: &[u8]) -> Vec<u8> {
+        build_tree(&[Node {
+            name: "timer",
+            props: &[("compatible", b"arm,armv8-timer\0"), ("clock-frequency", cf)],
+            children: &[],
+        }])
+    }
+
+    #[test]
+    fn root_child_prop_four_byte_value() {
+        // 四字节值：大端取数。
+        let dtb = timer_with(&0x0102_0304u32.to_be_bytes());
+        assert_eq!(root_child_prop(&dtb, b"timer", b"clock-frequency"), Some(0x0102_0304));
+        let dtb = timer_with(&24_000_000u32.to_be_bytes());
+        assert_eq!(root_child_prop(&dtb, b"timer", b"clock-frequency"), Some(24_000_000));
+    }
+
+    #[test]
+    fn root_child_prop_eight_byte_value() {
+        // 八字节值：高 32 位不丢。
+        let dtb = timer_with(&0x0000_0001_0000_0000u64.to_be_bytes());
+        assert_eq!(root_child_prop(&dtb, b"timer", b"clock-frequency"), Some(0x1_0000_0000));
+    }
+
+    #[test]
+    fn root_child_prop_node_or_prop_absent() {
+        // 节点缺席：只有兄弟节点带同名属性 → None。
+        let cf24 = 24_000_000u32.to_be_bytes();
+        let dtb = build_tree(&[Node {
+            name: "chosen",
+            props: &[("clock-frequency", &cf24[..])],
+            children: &[],
+        }]);
+        assert_eq!(root_child_prop(&dtb, b"timer", b"clock-frequency"), None);
+        // 节点在、属性缺席 → None。
+        let dtb = build_tree(&[Node {
+            name: "timer",
+            props: &[("compatible", b"arm,armv8-timer\0")],
+            children: &[],
+        }]);
+        assert_eq!(root_child_prop(&dtb, b"timer", b"clock-frequency"), None);
+        // 属性名差一个后缀、或只给前缀：都不命中。
+        let dtb = timer_with(&cf24);
+        assert_eq!(root_child_prop(&dtb, b"timer", b"clock-frequenc"), None);
+        assert_eq!(root_child_prop(&dtb, b"timer", b"clock"), None);
+    }
+
+    #[test]
+    fn root_child_prop_ignores_deeper_layer() {
+        let cf24 = 24_000_000u32.to_be_bytes();
+        let cf62 = 62_500_000u32.to_be_bytes();
+        // 同名节点挂得更深（/soc/timer，深度 3）：根下无别的 timer → None。
+        let dtb = build_tree(&[Node {
+            name: "soc",
+            props: &[],
+            children: &[Node {
+                name: "timer",
+                props: &[("clock-frequency", &cf24[..])],
+                children: &[],
+            }],
+        }]);
+        assert_eq!(root_child_prop(&dtb, b"timer", b"clock-frequency"), None);
+        // 更深一层夹着同名属性、`timer` 自己还有子节点：只取深度 2 节点自己的属性。
+        let dtb = build_tree(&[Node {
+            name: "timer",
+            props: &[("clock-frequency", &cf62[..])],
+            children: &[Node {
+                name: "timer",
+                props: &[("clock-frequency", &cf24[..])],
+                children: &[],
+            }],
+        }]);
+        assert_eq!(root_child_prop(&dtb, b"timer", b"clock-frequency"), Some(62_500_000));
+    }
+
+    #[test]
+    fn root_child_prop_rejects_bad_value_len() {
+        // 值长不是 4 或 8 字节（0、3、5、12）→ None。
+        for bad in [&b""[..], &[0u8; 3][..], &[0u8; 5][..], &[0u8; 12][..]] {
+            let dtb = timer_with(bad);
+            assert_eq!(
+                root_child_prop(&dtb, b"timer", b"clock-frequency"),
+                None,
+                "值长 {} 须拒",
+                bad.len()
+            );
+        }
+    }
+
+    #[test]
+    fn root_child_prop_rejects_bad_magic_and_truncation() {
+        let good = timer_with(&24_000_000u32.to_be_bytes());
+        assert_eq!(root_child_prop(&good, b"timer", b"clock-frequency"), Some(24_000_000));
+        // 坏魔数。
+        let mut bad = good.clone();
+        bad[0] ^= 0xFF;
+        assert_eq!(root_child_prop(&bad, b"timer", b"clock-frequency"), None);
+        // 截断一：totalsize 声明超实长。
+        let mut over = good.clone();
+        over.truncate(over.len() - 4);
+        assert_eq!(root_child_prop(&over, b"timer", b"clock-frequency"), None);
+        // 截断二：结构块中途断（属性头只余一半）——totalsize 改实长、字符串块
+        // 偏移挪到界内，头检全过、走查中越界 → None。
+        let mut cut = good.clone();
+        let cut_at = STRUCT_OFF + 8 + 12 + 6; // 根 BEGIN+名（8）→ timer BEGIN+名（12）→ 属性头第 6 字节
+        cut.truncate(cut_at);
+        cut[4..8].copy_from_slice(&(cut_at as u32).to_be_bytes());
+        cut[OFF_DT_STRINGS..OFF_DT_STRINGS + 4].copy_from_slice(&(FDT_HEADER_LEN as u32).to_be_bytes());
+        assert_eq!(root_child_prop(&cut, b"timer", b"clock-frequency"), None);
+        // 头都不足。
+        assert_eq!(root_child_prop(&[], b"timer", b"clock-frequency"), None);
+        assert_eq!(root_child_prop(&[0; 8], b"timer", b"clock-frequency"), None);
+    }
+    // ---- 外部样件：dtc 产出的设备树（头字段序以规范为准；走查器与手搓夹具同错时这里红）----
+
+    #[test]
+    fn parses_dtc_produced_blob() {
+        // 头按规范的偏移读得通：结构块与字符串块各自落界内。
+        let off_struct = rd32(DTC_SAMPLE_DTB, OFF_DT_STRUCT).unwrap() as usize;
+        let off_strings = rd32(DTC_SAMPLE_DTB, OFF_DT_STRINGS).unwrap() as usize;
+        assert!(off_struct < DTC_SAMPLE_DTB.len());
+        assert!(off_strings < DTC_SAMPLE_DTB.len());
+        assert_eq!(
+            rd32(DTC_SAMPLE_DTB, 4).unwrap() as usize,
+            DTC_SAMPLE_DTB.len(),
+            "样件 totalsize 须等于实长"
+        );
+        assert_eq!(
+            root_child_prop(DTC_SAMPLE_DTB, b"timer", b"clock-frequency"),
+            Some(DTC_SAMPLE_TIMER_HZ),
+            "dtc 样件的 /timer clock-frequency 须读出"
+        );
+        assert_eq!(
+            find_initrd(DTC_SAMPLE_DTB),
+            Some(DTC_SAMPLE_INITRD),
+            "dtc 样件的 /chosen initrd 区间须读出"
+        );
+        // 深层同名节点不是根的直接子节点：样件里没有第二个根下 timer，换成只存在于深层的名字应 None。
+        assert_eq!(root_child_prop(DTC_SAMPLE_DTB, b"soc", b"clock-frequency"), None);
+    }
+
+    // ---- find_memory_top（2026-12-03 小内存机：设备树 /memory 是无交接结构路的帧窗真值源）----
+
+    /// 构一棵带根属性与多个根直接子节点（各带属性）的最小合法 FDT。
+    fn build_fdt<'a>(
+        root_props: &[(&'a str, Vec<u8>)],
+        children: &[(&'a str, &[(&'a str, Vec<u8>)])],
+    ) -> Vec<u8> {
+        fn intern<'x>(
+            strings: &mut Vec<u8>,
+            map: &mut std::collections::HashMap<&'x str, usize>,
+            name: &'x str,
+        ) {
+            use std::collections::hash_map::Entry;
+            if let Entry::Vacant(e) = map.entry(name) {
+                e.insert(strings.len());
+                strings.extend_from_slice(name.as_bytes());
+                strings.push(0);
+            }
+        }
+        fn push_prop(
+            dt: &mut Vec<u8>,
+            name_off: &std::collections::HashMap<&str, usize>,
+            name: &str,
+            val: &[u8],
+        ) {
+            dt.extend_from_slice(&be32(FDT_PROP));
+            dt.extend_from_slice(&be32(val.len() as u32));
+            dt.extend_from_slice(&be32(name_off[name] as u32));
+            dt.extend_from_slice(val);
+            let pad = (4 - (val.len() & 3)) & 3;
+            dt.extend(std::iter::repeat(0u8).take(pad));
+        }
+        let mut strings: Vec<u8> = Vec::new();
+        let mut name_off = std::collections::HashMap::<&str, usize>::new();
+        for (n, _) in root_props {
+            intern(&mut strings, &mut name_off, n);
+        }
+        for (_, props) in children {
+            for (n, _) in props.iter() {
+                intern(&mut strings, &mut name_off, n);
+            }
+        }
+        let mut dt = Vec::new();
+        for v in [0u32, 0, 0, 0, 0, 17, 16, 0, 0, 0] {
+            dt.extend_from_slice(&be32(v));
+        }
+        dt.extend_from_slice(&[0u8; RSV_TERM_LEN]);
+        let off_struct = dt.len();
+        dt.extend_from_slice(&be32(FDT_BEGIN_NODE));
+        dt.push(0);
+        dt.extend_from_slice(&[0; 3]);
+        for (n, v) in root_props {
+            push_prop(&mut dt, &name_off, n, v);
+        }
+        for (name, props) in children {
+            dt.extend_from_slice(&be32(FDT_BEGIN_NODE));
+            dt.extend_from_slice(name.as_bytes());
+            dt.push(0);
+            while dt.len() & 3 != 0 {
+                dt.push(0);
+            }
+            for (n, v) in props.iter() {
+                push_prop(&mut dt, &name_off, n, v);
+            }
+            dt.extend_from_slice(&be32(FDT_END_NODE));
+        }
+        dt.extend_from_slice(&be32(FDT_END_NODE));
+        dt.extend_from_slice(&be32(FDT_END));
+        while dt.len() & 3 != 0 {
+            dt.push(0);
+        }
+        let off_strings = dt.len();
+        dt.extend_from_slice(&strings);
+        let total = dt.len() as u32;
+        dt[0..4].copy_from_slice(&be32(FDT_MAGIC));
+        dt[4..8].copy_from_slice(&be32(total));
+        dt[8..12].copy_from_slice(&be32(off_struct as u32));
+        dt[12..16].copy_from_slice(&be32(off_strings as u32));
+        dt[16..20].copy_from_slice(&be32(FDT_HEADER_LEN as u32));
+        dt
+    }
+
+    const RB: u64 = 0x4000_0000;
+
+    #[test]
+    fn find_memory_top_qemu_virt_two_cells() {
+        // QEMU virt 形：根 #address-cells=2 / #size-cells=2，memory@40000000 一段。
+        let dtb = build_fdt(
+            &[("#address-cells", be32(2).to_vec()), ("#size-cells", be32(2).to_vec())],
+            &[("memory@40000000", &[("reg", [be64(RB).to_vec(), be64(64 << 20).to_vec()].concat())])],
+        );
+        assert_eq!(find_memory_top(&dtb, RB), Some(0x4400_0000));
+        // 两段 bank（512MiB 机的高半在 0x100000000 上——不覆盖 RAM_BASE 的不参与）。
+        let two = build_fdt(
+            &[("#address-cells", be32(2).to_vec()), ("#size-cells", be32(2).to_vec())],
+            &[("memory@40000000", &[("reg", [
+                be64(RB).to_vec(), be64(0x7_8000_0000u64).to_vec(),
+                be64(0x1_0000_0000u64).to_vec(), be64(0x8000_0000u64).to_vec(),
+            ].concat())])],
+        );
+        assert_eq!(find_memory_top(&two, RB), Some(0x7_8000_0000 + RB));
+    }
+
+    #[test]
+    fn find_memory_top_cells_default_and_one_cell() {
+        // 根没写 cells：按规范缺省 2/2。
+        let d2 = build_fdt(&[], &[("memory", &[("reg", [be64(RB).to_vec(), be64(128 << 20).to_vec()].concat())])]);
+        assert_eq!(find_memory_top(&d2, RB), Some(0x4800_0000));
+        // 1/1 cells（32 位地址 / u32 长度）。
+        let d1 = build_fdt(
+            &[("#address-cells", be32(1).to_vec()), ("#size-cells", be32(1).to_vec())],
+            &[("memory@40000000", &[("reg", [be32(RB as u32).to_vec(), be32(32 << 20).to_vec()].concat())])],
+        );
+        assert_eq!(find_memory_top(&d1, RB), Some(0x4200_0000));
+        // cells 写 3：畸形，None。
+        let bad = build_fdt(
+            &[("#address-cells", be32(3).to_vec())],
+            &[("memory@40000000", &[("reg", [be64(RB).to_vec(), be64(1 << 20).to_vec()].concat())])],
+        );
+        assert_eq!(find_memory_top(&bad, RB), None);
+    }
+
+    #[test]
+    fn find_memory_top_reject_faces() {
+        // 无 /memory 节点。
+        let none = build_fdt(&[], &[("chosen", &[("bootargs", b"x\0".to_vec())])]);
+        assert_eq!(find_memory_top(&none, RB), None);
+        // 名字只是前缀相似（memorycard 不是 memory 节点）。
+        let sim = build_fdt(&[], &[("memorycard", &[("reg", [be64(RB).to_vec(), be64(1 << 20).to_vec()].concat())])]);
+        assert_eq!(find_memory_top(&sim, RB), None);
+        // 区间不覆盖 RAM_BASE（别的设备的内存）。
+        let elsewhere = build_fdt(&[], &[("memory@90000000", &[("reg", [be64(0x9000_0000u64).to_vec(), be64(1 << 20).to_vec()].concat())])]);
+        assert_eq!(find_memory_top(&elsewhere, RB), None);
+        // reg 长度不是整对、空 reg、魔数坏：全 None 零 panic。
+        let odd = build_fdt(&[], &[("memory@40000000", &[("reg", be64(RB).to_vec())])]);
+        assert_eq!(find_memory_top(&odd, RB), None);
+        let empty = build_fdt(&[], &[("memory@40000000", &[("reg", Vec::new())])]);
+        assert_eq!(find_memory_top(&empty, RB), None);
+        let mut broken = build_fdt(&[], &[("memory@40000000", &[("reg", [be64(RB).to_vec(), be64(1 << 20).to_vec()].concat())])]);
+        broken[0] = 0;
+        assert_eq!(find_memory_top(&broken, RB), None);
+        assert_eq!(find_memory_top(&[], RB), None);
+        assert_eq!(find_memory_top(&[0; 64], RB), None);
+        // 深层的 memory 节点不算根的直接子节点。
+        let deep = build_fdt(&[], &[("soc", &[("reg", [be64(RB).to_vec(), be64(1 << 20).to_vec()].concat())])]);
+        assert_eq!(find_memory_top(&deep, RB), None);
+        // 零长 bank 忽略；地址加长度回卷按 None（checked 拒）。
+        let zero = build_fdt(&[], &[("memory@40000000", &[("reg", [be64(RB).to_vec(), be64(0).to_vec()].concat())])]);
+        assert_eq!(find_memory_top(&zero, RB), None);
+    }
+
+    /// dtc 真产的 QEMU virt 形设备树（根 2/2 cells、memory@40000000、多一个无关子节点）——
+    /// 与手搓夹具同错的防线。源：
+    /// ```text
+    /// /dts-v1/;
+    /// / { #address-cells = <0x02>; #size-cells = <0x02>;
+    ///      memory@40000000 { reg = <0x00 0x40000000 0x00 0x10000000>; };
+    ///      timer { clock-frequency = <0x03b9aca0>; }; };
+    /// ```
+    #[test]
+    fn find_memory_top_on_dtc_sample() {
+        if std::process::Command::new("dtc").arg("-v").output().is_err() {
+            eprintln!("dtbface: dtc 缺席——真样件腿 skip（手搓夹具腿兜底）");
+            return;
+        }
+        let src = "/dts-v1/;\n/ { #address-cells = <0x02>; #size-cells = <0x02>;\n  memory@40000000 { reg = <0x00 0x40000000 0x00 0x10000000>; };\n  timer { clock-frequency = <0x03b9aca0>; };\n};\n";
+        let out = std::process::Command::new("dtc")
+            .arg("-I").arg("dts").arg("-O").arg("dtb")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .and_then(|mut c| {
+                use std::io::Write;
+                c.stdin.take().unwrap().write_all(src.as_bytes())?;
+                c.wait_with_output()
+            })
+            .expect("dtc 跑挂");
+        assert!(out.status.success(), "dtc 编译失败");
+        assert_eq!(find_memory_top(&out.stdout, RB), Some(0x5000_0000));
+        assert_eq!(root_child_prop(&out.stdout, b"timer", b"clock-frequency"), Some(62_500_000));
+    }
+
+    #[test]
+    fn multi_dram_nomap_and_ramoops_on_dtc_sample() {
+        if std::process::Command::new("dtc").arg("-v").output().is_err() {
+            return;
+        }
+        let src = r#"/dts-v1/;
+/ {
+    #address-cells = <0x02>;
+    #size-cells = <0x02>;
+    memory@80000000 {
+        reg = <0x00 0x80000000 0x00 0x40000000
+               0x00 0xC0000000 0x00 0x40000000>;
+    };
+    reserved-memory {
+        #address-cells = <0x02>;
+        #size-cells = <0x02>;
+        tz@85800000 {
+            no-map;
+            reg = <0x00 0x85800000 0x00 0x02000000>;
+        };
+        ramoops@8b000000 {
+            compatible = "ramoops";
+            no-map;
+            reg = <0x00 0x8B000000 0x00 0x00100000>;
+        };
+    };
+};
+"#;
+        let out = std::process::Command::new("dtc")
+            .arg("-I").arg("dts").arg("-O").arg("dtb")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .and_then(|mut c| {
+                use std::io::Write;
+                c.stdin.take().unwrap().write_all(src.as_bytes())?;
+                c.wait_with_output()
+            })
+            .expect("dtc 跑挂");
+        assert!(out.status.success(), "dtc 编译失败");
+
+        let mut dram = [MemRegion { base: 0, size: 0 }; MAX_DRAM_REGIONS];
+        let n_dram = parse_dram_regions(&out.stdout, &mut dram).unwrap();
+        assert_eq!(n_dram, 2);
+
+        let mut nomap = [MemRegion { base: 0, size: 0 }; MAX_DRAM_REGIONS];
+        let n_nomap = parse_nomap_regions(&out.stdout, &mut nomap).unwrap();
+        assert_eq!(n_nomap, 2);
+
+        let ramoops = parse_ramoops_region(&out.stdout).unwrap();
+        assert_eq!(ramoops, MemRegion { base: 0x8B00_0000, size: 0x0010_0000 });
+
+        let mut usable = [MemRegion { base: 0, size: 0 }; MAX_DRAM_REGIONS];
+        let n_usable = subtract_nomap(&dram[..n_dram], &nomap[..n_nomap], &mut usable);
+        assert_eq!(n_usable, 4);
+        assert_eq!(usable[0], MemRegion { base: 0x8000_0000, size: 0x0580_0000 });
+        assert_eq!(usable[1], MemRegion { base: 0x8780_0000, size: 0x0380_0000 });
+        assert_eq!(usable[2], MemRegion { base: 0x8B10_0000, size: 0x34F0_0000 });
+        assert_eq!(usable[3], MemRegion { base: 0xC000_0000, size: 0x4000_0000 });
     }
 }

@@ -21,7 +21,8 @@
 //! 本文件零手写 Rect 拼卡、零按压遮罩字面量；散见 Rect 仅两义——
 //! theme token 色板展示格（kind_rect/stack/spacer 演示的视觉载体）与
 //! pattern 叠层语（Stack 面层/bg 带——pattern.rs 自身同款习语）。文案
-//! 全 ASCII（HD 档 95 字模域）。
+//! 除文字样张一节外全 ASCII（HD 档 95 字模域）；样张是汉字一行、中西文
+//! 混排一行、小字一行与一行符号（[`sample_zh`] 起）。
 //!
 //! **v1 无 clip 诚实设计**（Scroll/List kind 已内嵌 clip，Stack/Col 无）：
 //! Sheet 闭合面板下移 / Drawer 闭合面板左移 / Refresh 指示器上藏的
@@ -31,7 +32,8 @@
 //!
 //! **节点预算手账**（MAX_NODES=512 硬帽，NodeFull = loud Err）：页铬
 //! ~13 + pattern 节 ~301（26 格）+ kind 节 ~156（23 格）+ 说明字 ~6
-//! ≈ 476（宿主对拍实测 475，余 37——见 W4-IMPL-APPDEMO.md §四）。
+//! + 文字样张一节 16 ≈ 491（节点帽下实测余 21——`user/berry-ui/tests/gallery_text.rs` 钉着不少于 8；
+//! 不含样张一节时宿主对拍实测 475，见 W4-IMPL-APPDEMO.md §四）。
 //! a11y 表帽 32：pattern 配方内建尽力登记（表满静默跳过——pattern.rs
 //! 契约），本文件不另登记。
 //!
@@ -51,7 +53,7 @@ use berry_ui::desc::{
 use berry_ui::layout::CrossAlign;
 use berry_ui::pattern::{self, DragReorder, NavHost, Refresh, Seg, Sheet, SwipeItem, TabBar, Drawer};
 use berry_ui::theme::{self, Theme, Tokens};
-use berry_ui::{IconSource, NodeId, Props, UiError, UiMain, ViewKind, ViewSpec};
+use berry_ui::{IconSource, NodeId, Props, TextProbe, UiError, UiMain, ViewKind, ViewSpec};
 
 // ---------------------------------------------------------------------------
 // —— 几何常量 ——
@@ -93,13 +95,105 @@ pub const EV_DRAWER_OPEN: u32 = 13;
 pub const EV_DRAWER_CLOSE: u32 = 14;
 
 // ---------------------------------------------------------------------------
-// —— 应用内 glyph 供件（程序化绘制——设计稿 §3.3「v1 = berry-ui 程序化
-//    绘制，不新增位图资产」；contacts crate 同款先例）——
-//    Argb 1-bit 透明键（A==0 跳过），色值 theme token 单源打包；源
-//    24px，pattern 配方请求 72px（24vp@3x）/48px 时由光栅 ScaledArgb
-//    最近邻放大（硬边无走样）。
+// —— 文字与符号样张（第一节——也是界面冒烟的探针：main.rs 首帧之后打一行
+//    [`text_probe_line`]，`tools/gui8-smoke.py` 照它在真屏上量「有墨、有过渡色」、
+//    照读数断「不缺字」）——
 
-/// glyph 源边长（px）。
+/// 三行样张的原文：`samples.txt` 一行一条（UTF-8）——汉字一行、中西文混排一行、小字一行。原文放在
+/// 数据文件里、不写成字面量：开机滚日志的汉字字形子集是按全仓 `.rs` 的字串字面量扫出来的
+/// （`tools/gen-bootlog-cjk.py`），字面量里多一个汉字，那边的在册产物就得重钉。
+const SAMPLES_TXT: &[u8] = include_bytes!("samples.txt");
+
+fn sample_line(k: usize) -> &'static [u8] {
+    SAMPLES_TXT.split(|&b| b == b'\n').filter(|s| !s.is_empty()).nth(k).unwrap_or(&[])
+}
+
+/// 汉字一行（S24x48 档）。
+pub fn sample_zh() -> &'static [u8] {
+    sample_line(0)
+}
+
+/// 中西文混排一行（S16x32 档）。
+pub fn sample_mixed() -> &'static [u8] {
+    sample_line(1)
+}
+
+/// 小字一行（S8x16 档）。
+pub fn sample_small() -> &'static [u8] {
+    sample_line(2)
+}
+/// 三行样张各自的字号档位 id（`Ui::text_probe` 的口径：2/1/0 = S24x48/S16x32/S8x16）。
+const SAMPLE_SCALES: [u8; 3] = [2, 1, 0];
+/// 符号一行：六枚约定图标号（48 像素档）。
+pub const SAMPLE_SYMBOLS: [u16; 6] = [
+    pattern::icons::BACK,
+    pattern::icons::CHECK,
+    pattern::icons::ADD,
+    pattern::icons::REFRESH,
+    pattern::icons::STAR,
+    pattern::icons::SETTINGS,
+];
+
+/// 文字样张一节的句柄（探针面）：三行文字与一行符号的节点。
+#[derive(Clone, Copy)]
+pub struct TextSamples {
+    pub zh: NodeId,
+    pub mixed: NodeId,
+    pub small: NodeId,
+    pub symbols: [NodeId; SAMPLE_SYMBOLS.len()],
+}
+
+/// 节点界的屏上写法 `x,y,w,h`：窗口有效矩形的原点 `(win_x, win_y)` 加节点界。
+fn screen_rect(ui: &UiMain, node: NodeId, win_x: i32, win_y: i32) -> String {
+    match ui.bounds(node) {
+        Ok(b) => format!("{},{},{},{}", b.x.saturating_add(win_x), b.y.saturating_add(win_y), b.w, b.h),
+        Err(_) => String::from("0,0,0,0"),
+    }
+}
+
+/// 探针行（首帧之后打一次；界面冒烟 `tools/gui8-smoke.py` 按这个格式读）：
+/// `appdemo: text probe zh=<x,y,w,h> mixed=<x,y,w,h> small=<x,y,w,h> icons=<x,y,w,h,间距,枚数> glyphs=<n> missing=<n> blank=<n>`。
+/// 位置是样张各节点的屏上界；符号行给第一枚的界、相邻两枚原点的横向间距与枚数。读数是
+/// 三行样张经 `Ui::text_probe` 的合计——字形数、落到零号字形（缺字符）的个数、光栅出来
+/// 没有墨的个数。引擎不在位时三样都是零。
+pub fn text_probe_line(ui: &mut UiMain, s: &TextSamples, win_x: i32, win_y: i32) -> String {
+    let (zh, mixed, small) = (
+        screen_rect(ui, s.zh, win_x, win_y),
+        screen_rect(ui, s.mixed, win_x, win_y),
+        screen_rect(ui, s.small, win_x, win_y),
+    );
+    let icons = match (ui.bounds(s.symbols[0]), ui.bounds(s.symbols[1])) {
+        (Ok(a), Ok(b)) => format!(
+            "{},{},{},{},{},{}",
+            a.x.saturating_add(win_x),
+            a.y.saturating_add(win_y),
+            a.w,
+            a.h,
+            b.x.saturating_sub(a.x),
+            s.symbols.len()
+        ),
+        _ => String::from("0,0,0,0,0,0"),
+    };
+    let mut total = TextProbe { glyphs: 0, missing: 0, blank: 0 };
+    for (bytes, scale) in [sample_zh(), sample_mixed(), sample_small()].into_iter().zip(SAMPLE_SCALES) {
+        if let Some(p) = ui.text_probe(bytes, scale) {
+            total.glyphs += p.glyphs;
+            total.missing += p.missing;
+            total.blank += p.blank;
+        }
+    }
+    format!(
+        "appdemo: text probe zh={zh} mixed={mixed} small={small} icons={icons} glyphs={} missing={} blank={}",
+        total.glyphs, total.missing, total.blank
+    )
+}
+
+// ---------------------------------------------------------------------------
+// —— 应用内图像供件：Image kind 演示的缩略图（程序化绘制，Argb 一位透明键，源
+//    24px，定尺寸时由光标 ScaledArgb 最近邻放大）。pattern::icons 约定域的符号不在这里——
+//    它们由系统符号包供给（main.rs 装包），画出来是带抗锯齿的真符号。
+
+/// 缩略图源边长（px）。
 const GLYPH_N: usize = 24;
 
 /// Image kind 演示的缩略图 res id（自域 0x02xx——pattern::icons 约定域外）。
@@ -112,139 +206,6 @@ const ON_ACCENT: Color = Color { r: 255, g: 255, b: 255 };
 /// Color → RGB 打包（const 面——theme 常量进 const 求值）。
 const fn pack_rgb(c: Color) -> u32 {
     ((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32
-}
-
-/// 点到线段垂距² ≤ r²（整数：cross² ≤ r²·len² 且投影段内；contacts
-/// crate `near_seg` 同形——端点退化按点距判）。
-const fn near_seg(px: i32, py: i32, sx: i32, sy: i32, ex: i32, ey: i32, r2: i32) -> bool {
-    let dx = ex - sx;
-    let dy = ey - sy;
-    let len2 = dx * dx + dy * dy;
-    if len2 == 0 {
-        return (px - sx) * (px - sx) + (py - sy) * (py - sy) <= r2;
-    }
-    let t = (px - sx) * dx + (py - sy) * dy;
-    if t < 0 || t > len2 {
-        return false;
-    }
-    let cross = dx * (py - sy) - dy * (px - sx);
-    cross * cross <= r2 * len2
-}
-
-/// 矩形域内判定（闭开区间 [x0,x1)×[y0,y1)）。
-const fn in_rect(x: i32, y: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
-    x >= x0 && x < x1 && y >= y0 && y < y1
-}
-
-/// 圆环域（r0 ≤ 距心 < r1——齿圈面）。
-const fn in_ring(x: i32, y: i32, cx: i32, cy: i32, r0: i32, r1: i32) -> bool {
-    let d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
-    d2 >= r0 * r0 && d2 < r1 * r1
-}
-
-/// 线段族位图（const 求值落 rodata——零堆零运行期构造）。
-const fn seg_bitmap<const K: usize>(segs: [(i32, i32, i32, i32); K], r2: i32, rgb: u32) -> [u32; GLYPH_N * GLYPH_N] {
-    let mut px = [0u32; GLYPH_N * GLYPH_N];
-    let mut i = 0usize;
-    while i < GLYPH_N * GLYPH_N {
-        let x = (i % GLYPH_N) as i32;
-        let y = (i / GLYPH_N) as i32;
-        let mut on = false;
-        let mut s = 0usize;
-        while s < K {
-            let (sx, sy, ex, ey) = segs[s];
-            if near_seg(x, y, sx, sy, ex, ey, r2) {
-                on = true;
-                break;
-            }
-            s += 1;
-        }
-        px[i] = if on { 0xFF00_0000 | rgb } else { 0 };
-        i += 1;
-    }
-    px
-}
-
-/// 返回箭头「<」（两臂 r=3px——72px 目标下 9px 硬边臂宽；contacts
-/// build_back 同形）。
-const fn back_px(rgb: u32) -> [u32; GLYPH_N * GLYPH_N] {
-    seg_bitmap([(17, 5, 8, 12), (8, 12, 17, 19)], 9, rgb)
-}
-
-/// 勾形（两臂 r=3px——Step 已完成步点字形）。
-const fn check_px(rgb: u32) -> [u32; GLYPH_N * GLYPH_N] {
-    seg_bitmap([(4, 13, 9, 18), (9, 18, 19, 6)], 9, rgb)
-}
-
-/// 加号（两臂 r=2px——Fab/icon_button 常用字形）。
-const fn add_px(rgb: u32) -> [u32; GLYPH_N * GLYPH_N] {
-    seg_bitmap([(12, 5, 12, 19), (5, 12, 19, 12)], 4, rgb)
-}
-
-/// 环形箭头（Refresh 指示）：圆心 (12,12) r=7 的 9 段折线弧（左上
-/// 60° 缺口）+ 缺口终点的两笔箭头羽。
-const fn refresh_px(rgb: u32) -> [u32; GLYPH_N * GLYPH_N] {
-    seg_bitmap(
-        [
-            (6, 9, 5, 12),
-            (5, 12, 6, 15),
-            (6, 15, 9, 18),
-            (9, 18, 12, 19),
-            (12, 19, 15, 18),
-            (15, 18, 18, 15),
-            (18, 15, 19, 12),
-            (19, 12, 18, 9),
-            (18, 9, 16, 6),
-            (16, 6, 12, 5),
-            (16, 6, 19, 9),
-        ],
-        4,
-        rgb,
-    )
-}
-
-/// 房形（BottomTabs Home 席）：两笔屋顶 + 三笔墙体 U（r=2px）。
-const fn home_px(rgb: u32) -> [u32; GLYPH_N * GLYPH_N] {
-    seg_bitmap(
-        [(3, 11, 12, 3), (12, 3, 21, 11), (7, 10, 7, 20), (7, 20, 17, 20), (17, 20, 17, 10)],
-        4,
-        rgb,
-    )
-}
-
-/// 四宫格（Grid 席）：2×2 实心 7×7 块。
-const fn grid_px(rgb: u32) -> [u32; GLYPH_N * GLYPH_N] {
-    let mut px = [0u32; GLYPH_N * GLYPH_N];
-    let mut i = 0usize;
-    while i < GLYPH_N * GLYPH_N {
-        let x = (i % GLYPH_N) as i32;
-        let y = (i / GLYPH_N) as i32;
-        let on = in_rect(x, y, 4, 4, 11, 11)
-            || in_rect(x, y, 13, 4, 20, 11)
-            || in_rect(x, y, 4, 13, 11, 20)
-            || in_rect(x, y, 13, 13, 20, 20);
-        px[i] = if on { 0xFF00_0000 | rgb } else { 0 };
-        i += 1;
-    }
-    px
-}
-
-/// 齿轮（Settings 席）：r∈[5,7) 齿圈 + 东西南北四块 2×4 齿辐。
-const fn settings_px(rgb: u32) -> [u32; GLYPH_N * GLYPH_N] {
-    let mut px = [0u32; GLYPH_N * GLYPH_N];
-    let mut i = 0usize;
-    while i < GLYPH_N * GLYPH_N {
-        let x = (i % GLYPH_N) as i32;
-        let y = (i / GLYPH_N) as i32;
-        let on = in_ring(x, y, 12, 12, 5, 7)
-            || in_rect(x, y, 11, 3, 13, 6)
-            || in_rect(x, y, 11, 18, 13, 21)
-            || in_rect(x, y, 3, 11, 6, 13)
-            || in_rect(x, y, 18, 11, 21, 13);
-        px[i] = if on { 0xFF00_0000 | rgb } else { 0 };
-        i += 1;
-    }
-    px
 }
 
 /// Image kind 演示缩略图（24×24 边框 + 棋盘纹——确定性生成；gallery2
@@ -271,18 +232,10 @@ const fn thumb_px() -> [u32; GLYPH_N * GLYPH_N] {
     px
 }
 
-/// glyph 表（const 求值落 rodata——ink = theme token 打包单源）。
-static BACK_PX: [u32; GLYPH_N * GLYPH_N] = back_px(pack_rgb(theme::FONT_PRIMARY));
-static CHECK_PX: [u32; GLYPH_N * GLYPH_N] = check_px(pack_rgb(theme::BRAND));
-static ADD_PX: [u32; GLYPH_N * GLYPH_N] = add_px(pack_rgb(theme::FONT_PRIMARY));
-static REFRESH_PX: [u32; GLYPH_N * GLYPH_N] = refresh_px(pack_rgb(theme::BRAND));
-static HOME_PX: [u32; GLYPH_N * GLYPH_N] = home_px(pack_rgb(theme::FONT_PRIMARY));
-static GRID_PX: [u32; GLYPH_N * GLYPH_N] = grid_px(pack_rgb(theme::FONT_PRIMARY));
-static SETTINGS_PX: [u32; GLYPH_N * GLYPH_N] = settings_px(pack_rgb(theme::FONT_PRIMARY));
 static THUMB_PX: [u32; GLYPH_N * GLYPH_N] = thumb_px();
 
-/// 本应用 IconSource 真供件（berry-ui D28 供给槽——pattern::icons 约定
-/// 域 7 件 + Image 演示 1 件；域外 id 空绘不炸）。
+/// 本应用 IconSource 真供件（berry-ui D28 供给槽——只有 Image 演示的缩略图一件；
+/// 域外 id 空绘不炸）。
 pub struct GalleryIcons;
 
 /// 供件单例（main.rs `set_icon_source` 注册）。
@@ -291,27 +244,13 @@ pub static ICONS: GalleryIcons = GalleryIcons;
 impl IconSource for GalleryIcons {
     fn dims(&self, id: u16) -> Option<(u32, u32)> {
         match id {
-            pattern::icons::BACK
-            | pattern::icons::CHECK
-            | pattern::icons::ADD
-            | pattern::icons::REFRESH
-            | pattern::icons::HOME
-            | pattern::icons::GRID
-            | pattern::icons::SETTINGS
-            | THUMB => Some((GLYPH_N as u32, GLYPH_N as u32)),
+            THUMB => Some((GLYPH_N as u32, GLYPH_N as u32)),
             _ => None,
         }
     }
 
     fn pixels(&self, id: u16) -> Option<&[u32]> {
         match id {
-            pattern::icons::BACK => Some(&BACK_PX),
-            pattern::icons::CHECK => Some(&CHECK_PX),
-            pattern::icons::ADD => Some(&ADD_PX),
-            pattern::icons::REFRESH => Some(&REFRESH_PX),
-            pattern::icons::HOME => Some(&HOME_PX),
-            pattern::icons::GRID => Some(&GRID_PX),
-            pattern::icons::SETTINGS => Some(&SETTINGS_PX),
             THUMB => Some(&THUMB_PX),
             _ => None,
         }
@@ -330,7 +269,7 @@ fn vspec(kind: ViewKind, props: Props) -> ViewSpec {
 fn text_spec(fg: Color, scale: FontSize, bytes: &[u8]) -> Result<ViewSpec, UiError> {
     Ok(vspec(
         ViewKind::Text,
-        Props::Text(TextProps { style: TextStyle { fg, bg: None, scale }, text: TextBuf::new(bytes)? }),
+        Props::Text(TextProps { style: TextStyle { fg, bg: None, scale, px_size: 0 }, text: TextBuf::new(bytes)? }),
     ))
 }
 
@@ -385,6 +324,8 @@ pub struct Gallery {
     pub swipe: SwipeItem,
     /// DragReorder 演示件（纵拖 on_msg）。
     pub dragr: DragReorder,
+    /// 文字与符号样张（第一节；探针面——[`text_probe_line`]）。
+    pub samples: TextSamples,
 }
 
 /// 格头（Col w=cell_w cross=Stretch + 名称 Text S24x48 主墨——Stretch
@@ -420,6 +361,30 @@ fn section_head(ui: &mut UiMain, parent: NodeId, t: &Tokens, title: &[u8]) -> Re
 fn cell_w_of(ui: &UiMain) -> u32 {
     let (vp_w, _) = ui.viewport();
     vp_w.saturating_sub(2 * PAGE_PAD)
+}
+
+// ---------------------------------------------------------------------------
+// —— 文字与符号样张（第一节：三行文字 + 一行符号，都在首屏里）——
+
+/// 建文字与符号一节：节头之后一个吃满格宽的纵列——汉字一行、中西文混排一行、小字一行
+/// （左贴格缘）、一行六枚系统符号，收一条分隔线。
+fn build_text_section(ui: &mut UiMain, col: NodeId, t: &Tokens) -> Result<TextSamples, UiError> {
+    section_head(ui, col, t, b"Typography")?;
+    let body = ui.add(col, col_spec(CELL_GAP_INNER, Some(cell_w_of(ui)), None, CrossAlign::Stretch))?;
+    let lines = ui.add(body, col_spec(10, None, None, CrossAlign::Start))?;
+    let zh = ui.add(lines, text_spec(t.font_primary, FontSize::S24x48, sample_zh())?)?;
+    let mixed = ui.add(lines, text_spec(t.font_primary, FontSize::S16x32, sample_mixed())?)?;
+    let small = ui.add(lines, text_spec(t.font_secondary, FontSize::S8x16, sample_small())?)?;
+    let r = ui.add(lines, row_spec(24, None, None, CrossAlign::Center))?;
+    let mut symbols = [ui.root(); SAMPLE_SYMBOLS.len()];
+    for (slot, &id) in symbols.iter_mut().zip(&SAMPLE_SYMBOLS) {
+        *slot = ui.add(
+            r,
+            vspec(ViewKind::Icon, Props::Icon(IconProps { id, fg: t.font_primary, w: Some(48), h: Some(48) })),
+        )?;
+    }
+    pattern::divider(ui, body)?;
+    Ok(TextSamples { zh, mixed, small, symbols })
 }
 
 // ---------------------------------------------------------------------------
@@ -890,7 +855,7 @@ fn build_kind_section(
     ui.add(r, vspec(ViewKind::Image, Props::Image(ImageProps { res: THUMB, w: Some(48), h: Some(48) })))?;
     pattern::divider(ui, c)?;
 
-    // — Icon：字形（IconSource 真供件五面——48px 档显式定尺寸）—
+    // — Icon：符号（系统符号包五枚——48px 档显式定尺寸）—
     let c = cell_head(ui, col, t, b"Icon")?;
     let r = ui.add(c, row_spec(32, None, None, CrossAlign::Center))?;
     for id in [
@@ -955,8 +920,9 @@ struct SectionOut {
 }
 
 /// 建树总装（main 一次调用）：页 Stack[滚动层, 铬层]（铬层后画 = 滚动
-/// 溢出遮盖双保险——Scroll clip 已内嵌，此为无 clip 面的保守层）→ 两
-/// 分节 → layout 实测滚动内容总高（手账免——bounds 尾锚真值）→
+/// 溢出遮盖双保险——Scroll clip 已内嵌，此为无 clip 面的保守层）→ 三
+/// 分节（文字与符号样张、pattern、kind）→ layout 实测滚动内容总高（手账
+/// 免——bounds 尾锚真值）→
 /// ScrollProps 收口 + press_map 登记。Err = 容量/文本域违例 → 调用方
 /// fail 收口。
 pub fn build_all(ui: &mut UiMain) -> Result<Gallery, UiError> {
@@ -991,6 +957,7 @@ pub fn build_all(ui: &mut UiMain) -> Result<Gallery, UiError> {
         dragr: None,
         press: Vec::new(),
     };
+    let samples = build_text_section(ui, col, &t)?;
     build_pattern_section(ui, col, &t, &mut out)?;
     build_kind_section(ui, col, &t, &mut out)?;
 
@@ -1024,5 +991,6 @@ pub fn build_all(ui: &mut UiMain) -> Result<Gallery, UiError> {
         refresh: out.refresh.ok_or(UiError::NodeBad)?,
         swipe: out.swipe.ok_or(UiError::NodeBad)?,
         dragr: out.dragr.ok_or(UiError::NodeBad)?,
+        samples,
     })
 }

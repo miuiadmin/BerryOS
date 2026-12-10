@@ -7,15 +7,39 @@ capability_vocab = ["none"]
 owner = "berry-ui"
 
 [[item]]
-id = "berry_ui::sdk::RectI"
-kind = "type"
-module = "diagnostic"
-since = "F2"
+id = "berry_ui::sdk::ACTIONS_MAX"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::APP_BAR_BACK"
+kind = "const"
+module = "pattern"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Action"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
 breaking = []
 
 [[item]]
@@ -31,10 +55,46 @@ spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::CircleProps"
-kind = "type"
-module = "desc"
-since = "GUI-6"
+id = "berry_ui::sdk::BAR_GAP_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::BAR_ICON_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::BAR_PAD_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::BLEED_MAX"
+kind = "const"
+module = "crate"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
@@ -43,10 +103,106 @@ spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::ClipProps"
+id = "berry_ui::sdk::BOTTOM_BAR_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::BottomAppBar"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::BottomBar"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::BottomBarSpec"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ButtonProps"
 kind = "type"
 module = "desc"
-since = "C1-clipping"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ButtonStyle"
+kind = "type"
+module = "desc"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::CardProps"
+kind = "type"
+module = "desc"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::CheckProps"
+kind = "type"
+module = "desc"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ChipProps"
+kind = "type"
+module = "desc"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
@@ -67,15 +223,279 @@ spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::FocusDir"
+id = "berry_ui::sdk::Coverage"
 kind = "type"
-module = "desc"
-since = "C1"
+module = "crate"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = "docs/BerryUI-C1ComponentFocusNavigation-v1.0.md"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::CrossAlign"
+kind = "type"
+module = "layout"
+since = "L1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-L1LocalConstraintsAdaptiveSlot-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::DIALOG_PAD_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::DIALOG_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::DamageSet"
+kind = "type"
+module = "damage"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Density"
+kind = "type"
+module = "crate"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::DesignScale"
+kind = "type"
+module = "tokens"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Dialog"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::DialogSpec"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::DividerProps"
+kind = "type"
+module = "desc"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::DragReorder"
+kind = "type"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Drawer"
+kind = "type"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FAB_MARGIN_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FLEX_MAP_MAX"
+kind = "const"
+module = "crate"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FLOATING_BAR_MARGIN_BOT_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FLOATING_BAR_MARGIN_X_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FONT_SCALE_DEFAULT"
+kind = "const"
+module = "tokens"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FONT_SCALE_MAX"
+kind = "const"
+module = "tokens"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FONT_SCALE_MIN"
+kind = "const"
+module = "tokens"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FabSpec"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FixedStep"
+kind = "type"
+module = "step"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/GUI-6实施设计草案-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FloatingTabBar"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FontFamily"
+kind = "type"
+module = "tokens"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
 breaking = []
 
 [[item]]
@@ -91,6 +511,30 @@ spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
+id = "berry_ui::sdk::HIT_TRANSPARENT_MAX"
+kind = "const"
+module = "crate"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ICON_SZ"
+kind = "const"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
 id = "berry_ui::sdk::IconProps"
 kind = "type"
 module = "desc"
@@ -103,10 +547,178 @@ spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
+id = "berry_ui::sdk::IconSource"
+kind = "type"
+module = "crate"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
 id = "berry_ui::sdk::ImageProps"
 kind = "type"
 module = "desc"
 since = "F2"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::InputKind"
+kind = "type"
+module = "desc"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::InputProps"
+kind = "type"
+module = "desc"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Insets"
+kind = "type"
+module = "desc"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ItemState"
+kind = "type"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::KeyAct"
+kind = "type"
+module = "text_edit"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::LISTITEM_H"
+kind = "const"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::LISTITEM_PAD_X"
+kind = "const"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::LISTITEM_RADIUS"
+kind = "const"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::LIST_ITEM_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ListItem"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ListItemSpec"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::MAX_NODES"
+kind = "const"
+module = "crate"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::MSG_MAX"
+kind = "const"
+module = "crate"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
@@ -139,10 +751,118 @@ spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
+id = "berry_ui::sdk::NavButton"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::NavHost"
+kind = "type"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::NavPage"
+kind = "type"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::NavStack"
+kind = "type"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::NavigationBar"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
 id = "berry_ui::sdk::NodeId"
 kind = "type"
 module = "desc"
 since = "F2"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Orientation"
+kind = "type"
+module = "desc"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::PANEL_RADIUS_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::PERMILLE_MAX"
+kind = "const"
+module = "desc"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::PRESS_MAP_MAX"
+kind = "const"
+module = "crate"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
@@ -163,10 +883,46 @@ spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::PanelProps"
+id = "berry_ui::sdk::Pager"
+kind = "type"
+module = "flow"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ProgressProps"
 kind = "type"
 module = "desc"
-since = "F4"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ProgressStyle"
+kind = "type"
+module = "desc"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ProportionalTextMetrics"
+kind = "type"
+module = "crate"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
@@ -187,6 +943,114 @@ spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
+id = "berry_ui::sdk::PtrEvent"
+kind = "type"
+module = "hit"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::RADIUS_SCALE_DEFAULT"
+kind = "const"
+module = "tokens"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::RADIUS_SCALE_MAX"
+kind = "const"
+module = "tokens"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::RADIUS_SCALE_MIN"
+kind = "const"
+module = "tokens"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ROLE_BUTTON"
+kind = "const"
+module = "crate"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ROLE_IMAGE"
+kind = "const"
+module = "crate"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ROLE_LIST_ITEM"
+kind = "const"
+module = "crate"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ROLE_TEXT"
+kind = "const"
+module = "crate"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ROLE_TOGGLE"
+kind = "const"
+module = "crate"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
 id = "berry_ui::sdk::RectProps"
 kind = "type"
 module = "desc"
@@ -196,6 +1060,18 @@ capability = "none"
 owner = "berry-ui"
 stability = "stable"
 spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Refresh"
+kind = "type"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
 breaking = []
 
 [[item]]
@@ -211,10 +1087,394 @@ spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
+id = "berry_ui::sdk::SNACKBAR_BG"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::SNACKBAR_FG"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::SNACKBAR_MARGIN_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::SNACKBAR_TTL_NS"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::SNAP_PAINT_MIN_NS"
+kind = "const"
+module = "swipe"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::SOFT_RENDER_HEAVY_PX"
+kind = "const"
+module = "frame"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::SUBTITLE_EXTRA_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::SUBTITLE_GAP_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Scaffold"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ScaffoldSpec"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ScrollProps"
+kind = "type"
+module = "desc"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::SearchBar"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::SearchBarSpec"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Seg"
+kind = "type"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Sheet"
+kind = "type"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Snackbar"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::StackAlign"
+kind = "type"
+module = "desc"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::StackProps"
+kind = "type"
+module = "desc"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::SwipeItem"
+kind = "type"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::SwipePager"
+kind = "type"
+module = "swipe"
+since = "TRI-CONTROLS-5"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::TABS_MAX"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::TAB_GAP_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::TEXT_INLINE"
+kind = "const"
+module = "crate"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::TOPBAR_H"
+kind = "const"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::TOP_APP_BAR_VP"
+kind = "const"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::TabBar"
+kind = "type"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::TabItem"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::TabSlot"
+kind = "type"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Tabs"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
 id = "berry_ui::sdk::TextBuf"
 kind = "type"
 module = "desc"
 since = "F2"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::TextEm"
+kind = "type"
+module = "metrics"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::TextMetrics"
+kind = "type"
+module = "crate"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::TextProbe"
+kind = "type"
+module = "crate"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
@@ -235,6 +1495,18 @@ spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
+id = "berry_ui::sdk::TextScratch"
+kind = "type"
+module = "crate"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
 id = "berry_ui::sdk::TextStyle"
 kind = "type"
 module = "desc"
@@ -247,1122 +1519,6 @@ spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::ViewKind"
-kind = "type"
-module = "desc"
-since = "F2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F2核心盘点-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ViewSpec"
-kind = "type"
-module = "desc"
-since = "F2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F2核心盘点-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::HitDumpEntry"
-kind = "type"
-module = "diagnostic"
-since = "F2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F2核心盘点-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::LayoutDumpEntry"
-kind = "type"
-module = "diagnostic"
-since = "F2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F2核心盘点-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Constraints"
-kind = "type"
-module = "layout"
-since = "L1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-L1LocalConstraintsAdaptiveSlot-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::CrossAlign"
-kind = "type"
-module = "layout"
-since = "L1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-L1LocalConstraintsAdaptiveSlot-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::LayoutStat"
-kind = "type"
-module = "layout"
-since = "L1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-L1LocalConstraintsAdaptiveSlot-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::EmptyIconSource"
-kind = "type"
-module = "metrics"
-since = "F2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F2核心盘点-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::FontSource"
-kind = "type"
-module = "metrics"
-since = "F2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F2核心盘点-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::IconSource"
-kind = "type"
-module = "metrics"
-since = "F2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F2核心盘点-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::NavigationIconSource"
-kind = "type"
-module = "navigation"
-since = "OH-SHELL"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/Berry设备平台-OpenHarmonyShell-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::NAV_ICON_BACK"
-kind = "const"
-module = "navigation"
-since = "OH-SHELL"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/Berry设备平台-OpenHarmonyShell-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::NAV_ICON_BACK_ACTIVE"
-kind = "const"
-module = "navigation"
-since = "OH-SHELL"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/Berry设备平台-OpenHarmonyShell-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::NAV_ICON_HOME"
-kind = "const"
-module = "navigation"
-since = "OH-SHELL"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/Berry设备平台-OpenHarmonyShell-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::NAV_ICON_HOME_ACTIVE"
-kind = "const"
-module = "navigation"
-since = "OH-SHELL"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/Berry设备平台-OpenHarmonyShell-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::NAV_ICON_TASK"
-kind = "const"
-module = "navigation"
-since = "OH-SHELL"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/Berry设备平台-OpenHarmonyShell-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::NAV_ICON_TASK_ACTIVE"
-kind = "const"
-module = "navigation"
-since = "OH-SHELL"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/Berry设备平台-OpenHarmonyShell-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::AlertDialog"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::DialogAction"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::OverlaySurface"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Toast"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Menu"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::MenuItemSpec"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Sheet"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextArea"
-kind = "type"
-module = "text_area"
-since = "TRI-CONTROLS-10"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-TriPlatformControls-v1.10.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextAreaSpec"
-kind = "type"
-module = "text_area"
-since = "TRI-CONTROLS-10"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-TriPlatformControls-v1.10.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TEXT_AREA_LINES_MAX"
-kind = "const"
-module = "text_area"
-since = "TRI-CONTROLS-10"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-TriPlatformControls-v1.10.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::PullRefresh"
-kind = "type"
-module = "pull_refresh"
-since = "TRI-CONTROLS-9"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.10.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::PullRefreshSpec"
-kind = "type"
-module = "pull_refresh"
-since = "TRI-CONTROLS-9"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.10.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::PullRefreshPhase"
-kind = "type"
-module = "pull_refresh"
-since = "TRI-CONTROLS-9"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.10.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::PullRefreshEvent"
-kind = "type"
-module = "pull_refresh"
-since = "TRI-CONTROLS-9"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.10.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::PULL_REFRESH_SETTLE_NS"
-kind = "const"
-module = "pull_refresh"
-since = "TRI-CONTROLS-9"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.10.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::PULL_REFRESH_PHASE_NS"
-kind = "const"
-module = "pull_refresh"
-since = "TRI-CONTROLS-9"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.10.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::PULL_REFRESH_DRAG_DIV"
-kind = "const"
-module = "pull_refresh"
-since = "TRI-CONTROLS-9"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.10.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextFieldSlots"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-8"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextFieldSlotsSpec"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-8"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::FieldMessage"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-8"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::FieldMessageKind"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-8"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ContextMenu"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-7"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ContextMenuOutcome"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-7"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::NavStack"
-kind = "type"
-module = "nav_stack"
-since = "TRI-CONTROLS-7"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::NavEvent"
-kind = "type"
-module = "nav_stack"
-since = "TRI-CONTROLS-7"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::NAV_STACK_MAX"
-kind = "const"
-module = "nav_stack"
-since = "TRI-CONTROLS-7"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::LongPressGesture"
-kind = "type"
-module = "gesture"
-since = "TRI-CONTROLS-7"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::LongPressOutcome"
-kind = "type"
-module = "gesture"
-since = "TRI-CONTROLS-7"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::LONG_PRESS_NS"
-kind = "const"
-module = "gesture"
-since = "TRI-CONTROLS-7"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::DatePicker"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-6"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::DatePickerValue"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-6"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TimePicker"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-6"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TimePickerValue"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-6"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::days_in_month"
-kind = "fn"
-module = "widgets"
-since = "TRI-CONTROLS-6"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::DATE_PICKER_YEAR_MIN"
-kind = "const"
-module = "widgets"
-since = "TRI-CONTROLS-6"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::DATE_PICKER_YEAR_MAX"
-kind = "const"
-module = "widgets"
-since = "TRI-CONTROLS-6"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ButtonEmphasis"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-5"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::image"
-kind = "fn"
-module = "widgets"
-since = "TRI-CONTROLS-5"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SwipePager"
-kind = "type"
-module = "swipe"
-since = "TRI-CONTROLS-5"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SWIPE_PAGES_MAX"
-kind = "const"
-module = "swipe"
-since = "TRI-CONTROLS-5"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SNAP_DUR_NS"
-kind = "const"
-module = "swipe"
-since = "TRI-CONTROLS-5"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::FLIP_VEL_PX_S"
-kind = "const"
-module = "swipe"
-since = "TRI-CONTROLS-5"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::DOT_ON"
-kind = "const"
-module = "swipe"
-since = "TRI-CONTROLS-5"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::DOT_OFF"
-kind = "const"
-module = "swipe"
-since = "TRI-CONTROLS-5"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ScrollViewAxis"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Badge"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Chip"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ChipKind"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SearchField"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SegmentedControl"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SegmentedItemSpec"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Stepper"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextPicker"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SEGMENTED_MAX"
-kind = "const"
-module = "widgets"
-since = "TRI-CONTROLS-3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TEXT_PICKER_MAX"
-kind = "const"
-module = "widgets"
-since = "TRI-CONTROLS-3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SEM_STATE_SELECTED"
-kind = "const"
-module = "sem"
-since = "TRI-CONTROLS-3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Checkbox"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Radio"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Slider"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ProgressIndicator"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::LoadingIndicator"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Tabs"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TabItemSpec"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TabBarStyle"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TABS_MAX"
-kind = "const"
-module = "widgets"
-since = "TRI-CONTROLS-1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Section"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Grid"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SafeInsets"
-kind = "type"
-module = "widgets"
-since = "TRI-CONTROLS-1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.7.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::MonospaceTextMetrics"
-kind = "type"
-module = "metrics"
-since = "F2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F2核心盘点-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextMetrics"
-kind = "type"
-module = "metrics"
-since = "F2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F2核心盘点-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Density"
-kind = "type"
-module = "theme"
-since = "F3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryDesign-F3主题与基元-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::InteractionState"
-kind = "type"
-module = "theme"
-since = "F3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryDesign-F3主题与基元-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::RadiusToken"
-kind = "type"
-module = "theme"
-since = "F3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryDesign-F3主题与基元-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SpacingToken"
-kind = "type"
-module = "theme"
-since = "F3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryDesign-F3主题与基元-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::StateColors"
-kind = "type"
-module = "theme"
-since = "F3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryDesign-F3主题与基元-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::StrokeToken"
-kind = "type"
-module = "theme"
-since = "F3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryDesign-F3主题与基元-v1.0.md"
-breaking = []
-
-[[item]]
 id = "berry_ui::sdk::Theme"
 kind = "type"
 module = "theme"
@@ -1372,438 +1528,116 @@ capability = "none"
 owner = "berry-ui"
 stability = "stable"
 spec = "docs/BerryDesign-D2TokenPairContract-v1.0.md"
-breaking = [{ since = "DESIGN-D2", change = "Added scheme field for additive ColorScheme dispatch; light values are frozen.", successor = "Theme::light" }]
+breaking = [
+    { since = "DESIGN-D2", change = "Added scheme field for additive ColorScheme dispatch; light values are frozen.", successor = "Theme::light" },
+]
 
 [[item]]
-id = "berry_ui::sdk::ThemeColors"
+id = "berry_ui::sdk::TitleAlign"
 kind = "type"
-module = "theme"
-since = "F3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryDesign-F3主题与基元-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ThemeMetrics"
-kind = "type"
-module = "theme"
-since = "F3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryDesign-F3主题与基元-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TypographyToken"
-kind = "type"
-module = "theme"
-since = "F3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryDesign-F3主题与基元-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ime_overlap_px"
-kind = "fn"
-module = "text_input"
-since = "GUI-T1"
+module = "shell"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "experimental"
-spec = "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::text_key_intent"
-kind = "fn"
-module = "text_input"
-since = "GUI-T1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextInputEdit"
+id = "berry_ui::sdk::ToggleProps"
 kind = "type"
-module = "text_input"
-since = "GUI-T1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextInputKeyOp"
-kind = "type"
-module = "text_input"
-since = "GUI-T1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextInputKind"
-kind = "type"
-module = "text_input"
-since = "GUI-T1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextInputOutcome"
-kind = "type"
-module = "text_input"
-since = "GUI-T1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextInputState"
-kind = "type"
-module = "text_input"
-since = "GUI-T1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextSelection"
-kind = "type"
-module = "text_input"
-since = "GUI-T1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TEXT_INPUT_MAX"
-kind = "const"
-module = "text_input"
-since = "GUI-T1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::AppBar"
-kind = "type"
-module = "widgets"
-since = "F4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F4组件第一版-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::IconButton"
-kind = "type"
-module = "widgets"
-since = "D3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-AppBarD3-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Button"
-kind = "type"
-module = "widgets"
-since = "F4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F4组件第一版-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Card"
-kind = "type"
-module = "widgets"
-since = "F4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F4组件第一版-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::EmptyState"
-kind = "type"
-module = "widgets"
-since = "F4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F4组件第一版-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ListDetail"
-kind = "type"
-module = "widgets"
-since = "L3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-L3TransposedContainerFlexListDetail-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ListDetailSpec"
-kind = "type"
-module = "widgets"
-since = "L3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-L3TransposedContainerFlexListDetail-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ListTile"
-kind = "type"
-module = "widgets"
-since = "D3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-AppBarD3-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ListTileSpec"
-kind = "type"
-module = "widgets"
-since = "D3"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-AppBarD3-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ListItem"
-kind = "type"
-module = "widgets"
-since = "F4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F4组件第一版-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Scaffold"
-kind = "type"
-module = "widgets"
-since = "F4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-TriPlatformControls-v1.12.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ScrollView"
-kind = "type"
-module = "widgets"
-since = "F4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F4组件第一版-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::Switch"
-kind = "type"
-module = "widgets"
-since = "F4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F4组件第一版-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextVariant"
-kind = "type"
-module = "widgets"
-since = "F4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F4组件第一版-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextField"
-kind = "type"
-module = "widgets"
-since = "GUI-T1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextFieldSpec"
-kind = "type"
-module = "widgets"
-since = "GUI-T1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::WidgetContext"
-kind = "type"
-module = "widgets"
-since = "F4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F4组件第一版-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::column"
-kind = "fn"
-module = "widgets"
-since = "F4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F4组件第一版-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::divider"
-kind = "fn"
-module = "widgets"
-since = "F4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F4组件第一版-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::icon"
-kind = "fn"
-module = "widgets"
-since = "F4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F4组件第一版-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::row"
-kind = "fn"
-module = "widgets"
-since = "F4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F4组件第一版-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::text"
-kind = "fn"
-module = "widgets"
-since = "F4"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-F4组件第一版-v1.1.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::FlexEntry"
-kind = "type"
-module = "crate"
-since = "L2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "stable"
-spec = "docs/BerryUI-LAYOUTL6aFlexSpecAlgebra-v1.0.md"
-breaking = [{ since = "LAYOUT-L6a", change = "Added shrink and basis fields; weight remains the L2-compatible grow field.", successor = "FlexSpec" }]
-
-[[item]]
-id = "berry_ui::sdk::FocusEntry"
-kind = "type"
-module = "crate"
-since = "C1"
+module = "desc"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
 spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Tokens"
+kind = "type"
+module = "theme"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::TopAppBar"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::TopAppBarSpec"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Trailing"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Type"
+kind = "type"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::TypeRole"
+kind = "type"
+module = "tokens"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::TypeToken"
+kind = "type"
+module = "tokens"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
 breaking = []
 
 [[item]]
@@ -1843,10 +1677,10 @@ spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::SlotVariant"
+id = "berry_ui::sdk::ViewKind"
 kind = "type"
-module = "sdk"
-since = "L1"
+module = "desc"
+since = "F2"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
@@ -1855,10 +1689,10 @@ spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::slot_variant"
-kind = "fn"
-module = "sdk"
-since = "L1"
+id = "berry_ui::sdk::ViewSpec"
+kind = "type"
+module = "desc"
+since = "F2"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
@@ -1867,385 +1701,361 @@ spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::FocusOp"
+id = "berry_ui::sdk::VoteBallot"
 kind = "type"
-module = "sdk"
-since = "C1"
+module = "frame"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = "docs/BerryUI-C1ComponentFocusNavigation-v1.0.md"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::focus_key_intent"
+id = "berry_ui::sdk::badge"
 kind = "fn"
-module = "sdk"
-since = "C1"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::body_font"
+kind = "fn"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::bottom_app_bar"
+kind = "fn"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::bottom_sheet"
+kind = "fn"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::density_for"
+kind = "fn"
+module = "crate"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = "docs/BerryUI-C1ComponentFocusNavigation-v1.0.md"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::KeyRoute"
-kind = "type"
-module = "sdk"
-since = "GUI-T1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::key_route"
+id = "berry_ui::sdk::dialog"
 kind = "fn"
-module = "sdk"
-since = "GUI-T1"
+module = "shell"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "experimental"
-spec = "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::A11yRegion"
-kind = "type"
-module = "sem"
-since = "SEM-A1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SemEntry"
-kind = "type"
-module = "sem"
-since = "SEM-A1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SEM_ACTION_ACTIVATE"
-kind = "const"
-module = "sem"
-since = "SEM-A1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SEM_ACTION_ADJUST"
-kind = "const"
-module = "sem"
-since = "SEM-A1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SEM_ACTION_FOCUS"
-kind = "const"
-module = "sem"
-since = "SEM-A1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SEM_ACTION_TEXT_EDIT"
-kind = "const"
-module = "sem"
-since = "SEM-A1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SEM_LABEL_MAX"
-kind = "const"
-module = "sem"
-since = "SEM-A1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SEM_MAX"
-kind = "const"
-module = "sem"
-since = "SEM-A1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SEM_STATE_CHECKED"
-kind = "const"
-module = "sem"
-since = "SEM-A1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SEM_STATE_DISABLED"
-kind = "const"
-module = "sem"
-since = "SEM-A1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::a11y_region_roundtrip"
+id = "berry_ui::sdk::divider"
 kind = "fn"
-module = "sem"
-since = "SEM-A1"
+module = "shell"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "experimental"
-spec = "docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::ColorPair"
-kind = "type"
-module = "theme"
-since = "DESIGN-D2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryDesign-D2TokenPairContract-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ColorPairToken"
-kind = "type"
-module = "theme"
-since = "DESIGN-D2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryDesign-D2TokenPairContract-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ColorScheme"
-kind = "type"
-module = "theme"
-since = "DESIGN-D2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryDesign-D2TokenPairContract-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ColorSchemePreference"
-kind = "type"
-module = "theme"
-since = "DESIGN-D2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryDesign-D2TokenPairContract-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::ContrastLevel"
-kind = "type"
-module = "theme"
-since = "DESIGN-D2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryDesign-D2TokenPairContract-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextScale"
-kind = "type"
-module = "theme"
-since = "DESIGN-D2"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryDesign-D2TokenPairContract-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::contrast_meets"
+id = "berry_ui::sdk::drag_slop_px_for"
 kind = "fn"
-module = "theme"
-since = "DESIGN-D2"
+module = "crate"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryDesign-D2TokenPairContract-v1.0.md"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::contrast_ratio_centi"
+id = "berry_ui::sdk::flex"
 kind = "fn"
-module = "theme"
-since = "DESIGN-D2"
+module = "pattern"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryDesign-D2TokenPairContract-v1.0.md"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::resolve_color_scheme"
+id = "berry_ui::sdk::floating_tab_bar"
 kind = "fn"
-module = "theme"
-since = "DESIGN-D2"
+module = "shell"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "experimental"
-spec = "docs/BerryDesign-D2TokenPairContract-v1.0.md"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::BoxConstraints"
-kind = "type"
-module = "layout"
-since = "LAYOUT-L4"
+id = "berry_ui::sdk::install"
+kind = "fn"
+module = "vector"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = ".agents/plans/2026-11-29-桌面文字与图标渲染体系改造计划.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::list_item"
+kind = "fn"
+module = "shell"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "experimental"
-spec = "docs/BerryUI-LAYOUTL4BoxConstraintsIntrinsicBoundary-v1.0.md"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
 breaking = []
 
 [[item]]
-id = "berry_ui::sdk::ReapplyStat"
-kind = "type"
+id = "berry_ui::sdk::navigation_bar"
+kind = "fn"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::progress"
+kind = "fn"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::records"
+kind = "fn"
+module = "vector"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = ".agents/plans/2026-11-29-桌面文字与图标渲染体系改造计划.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::scaffold"
+kind = "fn"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::scratch"
+kind = "fn"
+module = "vector"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = ".agents/plans/2026-11-29-桌面文字与图标渲染体系改造计划.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::scrim"
+kind = "fn"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::search_bar"
+kind = "fn"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::snackbar"
+kind = "fn"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::snackbar_expired"
+kind = "fn"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::spacer"
+kind = "fn"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::stack"
+kind = "fn"
+module = "pattern"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-TriPlatformControls-v1.15.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::switch"
+kind = "fn"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::tabs"
+kind = "fn"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::tint"
+kind = "fn"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::title_font"
+kind = "fn"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::top_app_bar"
+kind = "fn"
+module = "shell"
+since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-Shell组件包-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::vp"
+kind = "fn"
 module = "crate"
-since = "RUN-K1"
+since = "S3"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-RUNK1KeyedReApplyLifecycle-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::SETTLE_DERIVE_MAX"
-kind = "const"
-module = "crate"
-since = "RUN-K1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-RUNK1KeyedReApplyLifecycle-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::KEYED_DEPTH_MAX"
-kind = "const"
-module = "crate"
-since = "RUN-K1"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-RUNK1KeyedReApplyLifecycle-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TextWrapEntry"
-kind = "type"
-module = "crate"
-since = "LAYOUT-L5"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-LAYOUTL5PerNodeBoxTextWrap-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::TEXT_WRAP_MAX"
-kind = "const"
-module = "crate"
-since = "LAYOUT-L5"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-LAYOUTL5PerNodeBoxTextWrap-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::FlexBasis"
-kind = "type"
-module = "crate"
-since = "LAYOUT-L6a"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-LAYOUTL6aFlexSpecAlgebra-v1.0.md"
-breaking = []
-
-[[item]]
-id = "berry_ui::sdk::FlexSpec"
-kind = "type"
-module = "crate"
-since = "LAYOUT-L6a"
-channel = "in-tree"
-capability = "none"
-owner = "berry-ui"
-stability = "experimental"
-spec = "docs/BerryUI-LAYOUTL6aFlexSpecAlgebra-v1.0.md"
+stability = "stable"
+spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []

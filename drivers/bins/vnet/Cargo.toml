@@ -9,10 +9,28 @@ edition = "2021"
 # berry-libc shim；2026-10-24 自 user/bins/ 迁入 drivers/ 工作区（空
 # [workspace] 自绝表与自带 [profile.release] 随迁退役，profile 集中到
 # drivers/Cargo.toml 根，逐值相同 = 产物零漂移）。
+#
+# **双面 crate**（gui-inputd 先例）：lib = 纯逻辑面（src/lib.rs——netd 私有
+# 应答通道的端点表、等待集、属主判定与收循环核，全部 I/O 走 `Port` 缝，
+# host 单测全盖）；bin = guest 入口（真 virtio-net 源 + berry-netdproto
+# 分派，musl target + berry-libc shim）。
+#
+# **berry-libc 按目标门控**（`cfg(target_os = "linux")`——musl 侧才在场，
+# gui-inputd 同款同因）：berry-libc 的 libc 同名 no_mangle 符号在 host 测试
+# 二进制里对 libSystem 的 write 符号插入劫自旋（T-1 实录，user/Cargo.toml
+# 同因注释）；host `cargo test` 连带构建 bin target，若链接 berry-libc 则
+# 测试 harness 打印即被劫。门控后 host 上 berry-libc 缺席，lib 单测
+# （`cargo test -p vnet --lib`）不被劫；bin 的 guest 面不做目标门控（裁决单
+# 1a-11）——host 测试只建 lib 目标，bin 目标不在 host 编译面，musl 链走
+# build-user；musl 目标下依赖集与门控前逐项相同。
 license = "Apache-2.0"
 
+# 诊断特性（默认关，裁决单 1a-11）：`ep-trace` 打端点登记与回收行
+# （main.rs 的 `ep_trace!`——编译期 `cfg!` 常量，关时分支不进镜像）。
+[features]
+ep-trace = []
+
 [dependencies]
-berry-libc = { path = "../../../user/berry-libc" }
 berry-sys = { path = "../../../user/berry-sys" }
 berry-exec = { path = "../../../user/berry-exec" }
 berry-virtio = { path = "../../berry-virtio" }
@@ -22,3 +40,7 @@ berry-netdproto = { path = "../../../user/berry-netdproto" }
 # T-c：最小 TCP 客户端状态机纯函数 crate（状态/序号推进——IO 驱动在本
 # crate tcp.rs；host 测试）。
 berry-tcp = { path = "../../../user/berry-tcp" }
+
+# guest 面依赖（musl/linux 侧）：gift2_h/park/crt0 锚（gui-inputd 同款）。
+[target.'cfg(target_os = "linux")'.dependencies]
+berry-libc = { path = "../../../user/berry-libc" }

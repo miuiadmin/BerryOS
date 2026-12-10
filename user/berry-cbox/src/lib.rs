@@ -38,6 +38,103 @@ pub const LEDGER_MAX: usize = 4096;
 /// 行缓冲帽：全 16 位十六进制 ×8 + 20 位十进制 ×3 worst ≈ 277B + 换行。
 pub const LINE_MAX: usize = 288;
 
+/// 十维整顿方向 6：与 `berry-trapface::debug::DebugStopRecord` 同源对齐的
+/// 104B 用户态调试停止记录镜像。
+pub const DEBUG_STOP_MAGIC: [u8; 4] = *b"DSTP";
+pub const DEBUG_STOP_SIZE: usize = REC_SIZE;
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DebugStopKind {
+    SoftwareBreakpoint = 1,
+    HardwareBreakpoint = 2,
+    SingleStep = 3,
+    Watchpoint = 4,
+    Fault = 5,
+}
+
+impl DebugStopKind {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::SoftwareBreakpoint),
+            2 => Some(Self::HardwareBreakpoint),
+            3 => Some(Self::SingleStep),
+            4 => Some(Self::Watchpoint),
+            5 => Some(Self::Fault),
+            _ => None,
+        }
+    }
+}
+
+/// 用户态 104B 调试停止记录视图（与内核 `trapface::debug::DebugStopRecord` 逐字节同形）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DebugStopMirror {
+    pub kind: DebugStopKind,
+    pub from_el0: bool,
+    pub brk_imm: u16,
+    pub pc: u64,
+    pub sp: u64,
+    pub esr: u64,
+    pub far: u64,
+    pub x: [u64; 8],
+}
+
+impl DebugStopMirror {
+    pub fn encode(&self, out: &mut [u8; DEBUG_STOP_SIZE]) {
+        out[0..4].copy_from_slice(&DEBUG_STOP_MAGIC);
+        out[4] = self.kind as u8;
+        out[5] = u8::from(self.from_el0);
+        out[6..8].copy_from_slice(&self.brk_imm.to_le_bytes());
+        out[8..16].copy_from_slice(&self.pc.to_le_bytes());
+        out[16..24].copy_from_slice(&self.sp.to_le_bytes());
+        out[24..32].copy_from_slice(&self.esr.to_le_bytes());
+        out[32..40].copy_from_slice(&self.far.to_le_bytes());
+        for (i, reg) in self.x.iter().enumerate() {
+            let s = 40 + i * 8;
+            out[s..s + 8].copy_from_slice(&reg.to_le_bytes());
+        }
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != DEBUG_STOP_SIZE || buf[0..4] != DEBUG_STOP_MAGIC {
+            return None;
+        }
+        let kind = DebugStopKind::from_u8(buf[4])?;
+        let from_el0 = match buf[5] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let brk_imm = u16::from_le_bytes([buf[6], buf[7]]);
+        let rd64 = |o: usize| {
+            u64::from_le_bytes([
+                buf[o],
+                buf[o + 1],
+                buf[o + 2],
+                buf[o + 3],
+                buf[o + 4],
+                buf[o + 5],
+                buf[o + 6],
+                buf[o + 7],
+            ])
+        };
+        let mut x = [0u64; 8];
+        for (i, slot) in x.iter_mut().enumerate() {
+            *slot = rd64(40 + i * 8);
+        }
+        Some(Self {
+            kind,
+            from_el0,
+            brk_imm,
+            pc: rd64(8),
+            sp: rd64(16),
+            esr: rd64(24),
+            far: rd64(32),
+            x,
+        })
+    }
+}
+
 /// 一条崩溃记录（用户态镜像；`kind == 0` = 撕裂哨兵——内容跳过、seq 占位）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Rec {
@@ -110,8 +207,10 @@ impl Snapshot {
     };
 
     /// 存量记录切片（seq 升序；撕裂哨兵在内，`kind == 0` 跳内容）。
+    /// `stored` 是 pub 字段——调用方自己拼的 `Snapshot` 可以越过槽数，取切片处
+    /// 夹到 `SLOTS`（旧形直接切片越界 panic；P0 巡检 URG-20261207-083605-21c1a9）。
     pub fn recs(&self) -> &[Rec] {
-        &self.slots[..self.stored as usize]
+        &self.slots[..(self.stored as usize).min(SLOTS)]
     }
 }
 
@@ -503,7 +602,10 @@ pub fn boot_pick(old: &[u8], snap: &Snapshot) -> u32 {
     if hit {
         max_boot
     } else {
-        max_boot + 1
+        // 饱和：账本末组 boot = u32::MAX（腐坏行，或号耗尽）时「最新 + 1」旧形是裸加——
+        // debug 面 panic、release 面回卷成 0（0 又是 ledger_scan 的空账本哨兵，boot 号
+        // 不再单调）。饱和后落在末组，靠全局单调的 seq 去重。
+        max_boot.saturating_add(1)
     }
 }
 
@@ -531,9 +633,22 @@ pub fn merge(old: &[u8], snap: &Snapshot, boot: u32, out: &mut [u8]) -> MergeSta
         Some(i) => &old[..=i],
         None => &old[..0],
     };
-    out[..useful.len()].copy_from_slice(useful);
-    let mut n = useful.len();
-    let mut st = MergeStat { len: 0, lines: 0, appended: 0, rotated: 0 };
+    // 账本超帽（盘上 CBOX.LOG 的完整行比 out 还长——外写 / 腐坏形）：按年龄序先轮出
+    // 最老的完整行，直到剩下的装得进 out。旧形整段 `copy_from_slice`——越界 panic，
+    // 所有构建面都炸（P0 巡检 URG-20261207-083605-21c1a9）。
+    let mut start = 0usize;
+    let mut rotated = 0usize;
+    if useful.len() > cap {
+        start = useful.len() - cap;
+        match useful[start..].iter().position(|&b| b == b'\n') {
+            Some(i) => start += i + 1,
+            None => start = useful.len(), // out 里装不下任何一条完整行：全轮出
+        }
+        rotated = useful[..start].iter().filter(|&&b| b == b'\n').count();
+    }
+    out[..useful.len() - start].copy_from_slice(&useful[start..]);
+    let mut n = useful.len() - start;
+    let mut st = MergeStat { len: 0, lines: 0, appended: 0, rotated };
     for r in snap.recs() {
         if r.kind == 0 {
             continue;
@@ -801,23 +916,35 @@ mod tests {
 
     #[test]
     fn merge_sentinel_skipped_and_partial_tail_dropped() {
-        let s = rec(1, 1, b"a");
-        let mut sentinel = rec(2, 1, b"b");
-        sentinel.kind = 0; // 哨兵
-        let snap = snap_of(&[s, sentinel], 2);
+        let committed = rec(1, KIND_EL0, b"committed");
+        let pending = rec(3, KIND_EL1, b"pending");
+        let mut wire = enc_bytes(&[committed, rec(2, KIND_EL0, b"torn"), pending], 3);
+        // 内核快照槽只留下序号占位；磁盘上则是另一条记录的行尾被截断。
+        let magic = HDR_SIZE + REC_SIZE;
+        wire[magic..magic + 4].fill(0);
+        let snap = drain_decode(&wire).unwrap();
+        assert_eq!(snap.recs()[1].seq, 2);
+
+        let mut line = [0u8; LINE_MAX];
+        let n = line_encode(&committed, 7, &mut line).unwrap();
+        let mut old = line[..n].to_vec();
+        let n = line_encode(&pending, 7, &mut line).unwrap();
+        let mut expected = old.clone();
+        expected.extend_from_slice(&line[..n]);
+        // 即使内容已写全，缺提交行界的尾行也不能吞掉快照里的同序号记录。
+        old.extend_from_slice(&line[..n - 1]);
+        let boot = boot_pick(&old, &snap);
+        assert_eq!(boot, 7);
+
         let mut out = [0u8; LEDGER_MAX];
-        let st = merge(b"", &snap, 1, &mut out);
-        assert_eq!(st.appended, 1);
-        // 尾部残行（无换行）被丢弃：完整 seq=1 行保留去重，残行不复活。
-        let mut lb = [0u8; LINE_MAX];
-        let n1 = line_encode(&rec(1, 1, b"a"), 1, &mut lb).unwrap();
-        let mut torn: Vec<u8> = lb[..n1].to_vec();
-        torn.extend_from_slice(b"CBOX v1 seq=8"); // 无换行残尾
-        let st2 = merge(&torn, &snap, 1, &mut out);
-        let text = String::from_utf8_lossy(&out[..st2.len]);
-        assert!(text.contains("seq=1 "));
-        assert!(!text.contains("seq=8"));
-        assert_eq!(st2.appended, 0); // seq=1 已在（完整行）——残尾未入册
+        let st = merge(&old, &snap, boot, &mut out);
+        assert_eq!((st.lines, st.appended, st.rotated), (2, 1, 0));
+        assert_eq!(&out[..st.len], expected);
+
+        // 再排液既不能重复记已恢复的行，也不能把占位槽复活成崩溃。
+        let st = merge(&expected, &snap, boot, &mut out);
+        assert_eq!((st.lines, st.appended, st.rotated), (2, 0, 0));
+        assert_eq!(&out[..st.len], expected);
     }
 
     #[test]
@@ -852,5 +979,404 @@ mod tests {
         let (mb, lines) = ledger_scan(&ledger);
         assert_eq!((mb, lines), (2, 1));
         assert_eq!(ledger_scan(b""), (0, 0));
+    }
+
+    // ---- P0 巡检（URG-20261207-083605-21c1a9）：账本与快照都是读回来的字节 ----
+    //
+    // pub 入口对畸形输入须值不炸。期望值手算：`line_encode(rec(seq, el0, "old"), 7)` 的行长
+    // = 244 + seq 的十进制位数（seq ≤ 9 为 244、否则 245）；24 行共 9 × 244 + 15 × 245 = 5871。
+
+    #[test]
+    fn boot_pick_saturates_at_u32_max() {
+        let mut lb = [0u8; LINE_MAX];
+        // 账本末组 boot = u32::MAX（腐坏行 / 号耗尽）：旧形「最新 + 1」裸加——debug panic、
+        // release 回卷成 0。
+        let n = line_encode(&rec(1, 1, b"a"), u32::MAX, &mut lb).unwrap();
+        assert_eq!(boot_pick(&lb[..n], &Snapshot::EMPTY), u32::MAX);
+        // 界内对照：u32::MAX − 1 的下一组恰是 u32::MAX。
+        let n2 = line_encode(&rec(1, 1, b"a"), u32::MAX - 1, &mut lb).unwrap();
+        assert_eq!(boot_pick(&lb[..n2], &Snapshot::EMPTY), u32::MAX);
+    }
+
+    #[test]
+    fn merge_rotates_out_oldest_when_ledger_exceeds_out() {
+        // 盘上账本的完整行比 out 还长：旧形整段拷贝越界 panic（所有构建面都炸）。
+        let mut old = Vec::new();
+        let mut lb = [0u8; LINE_MAX];
+        for seq in 1..=24u32 {
+            let n = line_encode(&rec(seq, 1, b"old"), 7, &mut lb).unwrap();
+            old.extend_from_slice(&lb[..n]);
+        }
+        assert_eq!(old.len(), 5871);
+        let mut out = [0u8; LEDGER_MAX];
+        // 4096 的 out 装不下 5871：从 5871 − 4096 = 1775 之后的第一条完整行起保留 = 第 9 条
+        // 起（前 8 条各 244 字节、第 8 条止于 1952）；余 16 行共 3919 字节。
+        let st = merge(&old, &Snapshot::EMPTY, 7, &mut out);
+        assert_eq!((st.len, st.lines, st.appended, st.rotated), (3919, 16, 0, 8));
+        let text = String::from_utf8_lossy(&out[..st.len]).into_owned();
+        let seqs: Vec<u32> = text
+            .lines()
+            .map(|l| line_parse(l.as_bytes()).unwrap().1.seq)
+            .collect();
+        assert_eq!(seqs, (9..=24).collect::<Vec<_>>());
+        // 之后再并一条：余量 177 不足一行帽 → 再轮出最老一条（第 9 条，244 字节），新行
+        // （245 字节）落尾：3919 − 244 + 245 = 3920。
+        let first = out[..st.len].to_vec();
+        let snap = snap_of(&[rec(30, 1, b"new")], 30);
+        let st2 = merge(&first, &snap, 7, &mut out);
+        assert_eq!((st2.len, st2.lines, st2.appended, st2.rotated), (3920, 16, 1, 1));
+        let last = String::from_utf8_lossy(&out[..st2.len]).lines().last().unwrap().to_string();
+        assert_eq!(line_parse(last.as_bytes()).unwrap().1.seq, 30);
+    }
+
+    #[test]
+    fn snapshot_recs_clamps_out_of_range_stored() {
+        // stored 是 pub 字段：调用方拼出的 Snapshot 可以越过槽数——旧形切片越界 panic。
+        let s = Snapshot { stored: SLOTS as u32 + 1, ..Snapshot::EMPTY };
+        assert_eq!(s.recs().len(), SLOTS);
+        let s = Snapshot { stored: u32::MAX, ..Snapshot::EMPTY };
+        assert_eq!(s.recs().len(), SLOTS);
+        assert_eq!(Snapshot::EMPTY.recs().len(), 0);
+    }
+
+    #[test]
+    fn drain_decode_soup_is_total() {
+        let mut s = 0x2545_F491_4F6C_DD1Du64;
+        for len in 0..=DRAIN_MAX + 8 {
+            let mut c = Vec::new();
+            for _ in 0..len {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                c.push((s >> 33) as u8);
+            }
+            if let Some(snap) = drain_decode(&c) {
+                assert!(snap.stored as usize <= SLOTS);
+                assert_eq!(snap.recs().len(), snap.stored as usize);
+            }
+        }
+        // 满表快照（stored 恰界 8）逐字节翻转：解得出则槽数恒 8，解不出即 None。
+        let base = enc_bytes(&vec![rec(1, KIND_EL0, b"a"); SLOTS], SLOTS as u32);
+        assert_eq!(base.len(), DRAIN_MAX);
+        assert_eq!(drain_decode(&base).unwrap().recs().len(), SLOTS);
+        let mut off = HDR_SIZE;
+        let mut flipped = 0;
+        while off < DRAIN_MAX {
+            let mut m = base.clone();
+            m[off] ^= 0x5a;
+            if let Some(snap) = drain_decode(&m) {
+                flipped += 1;
+                assert_eq!(snap.recs().len(), SLOTS);
+            }
+            off += 7;
+        }
+        assert!(flipped > 0, "多数翻转只动数据字段——仍应解得出");
+    }
+
+    #[test]
+    fn line_parse_adversarial_table() {
+        let good = b"CBOX v1 seq=1 kind=el0 task=a pc=0x0 far=0x0 esr=0x0 lr=0x0 sp=0x0 x19=0x0 x20=0x0 x21=0x0 vct=0 boot=1\n";
+        let (boot, r) = line_parse(good).unwrap();
+        assert_eq!((boot, r.seq, r.kind, r.name[0], r.name[1]), (1, 1, KIND_EL0, b'a', 0));
+        let g = String::from_utf8(good.to_vec()).unwrap();
+        let bad: &[(&str, &str)] = &[
+            ("seq=1", "seq=4294967296"),            // seq > u32
+            ("boot=1", "boot=4294967296"),          // boot > u32
+            ("kind=el0", "kind=k0"),                // k0 不在域
+            ("kind=el0", "kind=k256"),              // > 255
+            ("kind=el0", "kind=el2"),
+            ("kind=el0", "kind=k"),
+            ("kind=el0", "kind=el0x"),
+            ("task=a", "task=a\tb"),                // Tab 不在名域
+            ("task=a", "task=abcdefghijklmnop"),    // 16 字节
+            ("task=a", "task= a"),                  // 空名
+            ("pc=0x0", "pc=0x0g"),
+            ("pc=0x0", "pc=0x10000000000000000"),   // 17 位十六进制
+            ("pc=0x0", "pc=0X0"),                   // 大写前缀
+            ("vct=0", "vct=18446744073709551616"),  // u64 + 1
+            ("vct=0", "vct=+1"),
+            (" vct=", "\n vct="),                   // 行中嵌入换行
+        ];
+        for (from, to) in bad {
+            let s = g.replacen(from, to, 1);
+            assert_ne!(&s[..], &g[..], "替换没生效：{from}");
+            assert!(line_parse(s.as_bytes()).is_none(), "{from} → {to}");
+        }
+        // 两个尾随换行 = 尾随野字节；无尾随换行照收。
+        assert!(line_parse(format!("{g}\n").as_bytes()).is_none());
+        assert!(line_parse(g.trim_end().as_bytes()).is_some());
+    }
+
+    // ---- 突变对拍实抓（2026-12-09 车道自主巡检）：八处存活，两类 ----
+    //
+    // 一类是「畸形输入被读成有效」——对崩溃账本正是要紧的那类；一类是恰界。期望值手算：
+    // 账本行 `line_encode(rec(seq, el0, 名), boot)` 的行长 = 239 + 名长 + seq 位数 + boot 位数
+    // （CBOX 4 + 「 v1」3 + 「 seq=」5 + 「 kind=el0」9 + 「 task=」6 + 十六进制八字段 181
+    // 〔pc/lr/sp 各 22、far/esr 各 23、x19–x21 各 24，含前导空格〕+ 「 vct=」5 + 19 位 vct
+    // + 「 boot=」6 + 换行 1；名 1 字节、seq 与 boot 各一位 = 242）。
+
+    #[test]
+    fn drain_decode_exact_length_buffers_decode() {
+        // 恰长缓冲（无尾随余量）是合法形：只带头（空环——还没崩过）与头 + 一条记录。
+        // 头长门或记录长门误写成 ≤ 时，「还没崩过」会被读成「快照腐坏」。
+        let hdr = enc_bytes(&[], 5);
+        assert_eq!(hdr.len(), HDR_SIZE);
+        let s = drain_decode(&hdr).unwrap();
+        assert_eq!((s.ver, s.total, s.stored), (REC_VER as u32, 5, 0));
+        assert!(s.recs().is_empty());
+        let one = enc_bytes(&[rec(9, KIND_EL1, b"k")], 9);
+        assert_eq!(one.len(), HDR_SIZE + REC_SIZE);
+        let s = drain_decode(&one).unwrap();
+        assert_eq!((s.total, s.stored), (9, 1));
+        assert_eq!(s.recs(), [rec(9, KIND_EL1, b"k")].as_slice());
+        // 差一字节仍然拒。
+        assert!(drain_decode(&hdr[..HDR_SIZE - 1]).is_none());
+        assert!(drain_decode(&one[..one.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn line_parse_empty_and_degenerate_fields_rejected() {
+        let good = b"CBOX v1 seq=1 kind=el0 task=a pc=0x0 far=0x0 esr=0x0 lr=0x0 sp=0x0 x19=0x0 x20=0x0 x21=0x0 vct=0 boot=1\n";
+        let g = String::from_utf8(good.to_vec()).unwrap();
+        // 三个十进制字段的值为空：不得读成 0（seq=0 是保留号、boot=0 是空账本哨兵）。
+        for from in ["seq=1", "vct=0", "boot=1"] {
+            let key = &from[..from.find('=').unwrap() + 1];
+            let s = g.replacen(from, key, 1);
+            assert_ne!(&s[..], &g[..], "替换没生效：{from}");
+            assert!(line_parse(s.as_bytes()).is_none(), "{from} → {key}");
+        }
+        // 十六进制字段的词短于 3 字节（含空词）或前缀不对：拒，且不得越界。
+        for bad in ["pc=x", "pc=0", "pc=0x", "pc=zz11"] {
+            let s = g.replacen("pc=0x0", bad, 1);
+            assert!(line_parse(s.as_bytes()).is_none(), "{bad}");
+        }
+        let s = g.replacen("pc=0x0", "pc=", 1);
+        assert!(line_parse(s.as_bytes()).is_none(), "空词");
+        // 域内最小形与最大形照收。
+        let (boot, r) = line_parse(good).unwrap();
+        assert_eq!((boot, r.seq, r.pc), (1, 1, 0));
+        let full = g.replacen("pc=0x0", "pc=0xffffffffffffffff", 1);
+        assert_eq!(line_parse(full.as_bytes()).unwrap().1.pc, u64::MAX);
+    }
+
+    #[test]
+    fn parse_kind_lexical_domain() {
+        // 词形 `el0|el1|kN`：N 是 1..=255 的十进制，整词不超过 4 字节（k255 是最宽形）。
+        let ok: &[(&[u8], u8)] = &[
+            (b"el0", KIND_EL0),
+            (b"el1", KIND_EL1),
+            (b"k1", 1),
+            (b"k9", 9),
+            (b"k10", 10),
+            (b"k99", 99),
+            (b"k100", 100),
+            (b"k255", 255),
+        ];
+        for (w, k) in ok {
+            assert_eq!(parse_kind(w), Some(*k), "{}", String::from_utf8_lossy(w));
+        }
+        let bad: &[&[u8]] = &[
+            b"", b"e", b"el", b"el2", b"EL0", //
+            b"k", b"k0", b"k00", b"k256", b"k999", b"k1000", b"k0001", //
+            b"1", b"7", b"12", b"77", b"255", b"x7", b"K1", b"kk1", b"k1x", b"k 1", b"k-1", b"k+1",
+        ];
+        for w in bad {
+            assert_eq!(parse_kind(w), None, "{}", String::from_utf8_lossy(w));
+        }
+        // 行级同形：不带 k 前缀的数字词、5 字节的 k 词拒收；k255 收成 255。
+        let good = b"CBOX v1 seq=1 kind=el0 task=a pc=0x0 far=0x0 esr=0x0 lr=0x0 sp=0x0 x19=0x0 x20=0x0 x21=0x0 vct=0 boot=1\n";
+        let g = String::from_utf8(good.to_vec()).unwrap();
+        for bad_kind in ["kind=12", "kind=x7", "kind=k0001"] {
+            let s = g.replacen("kind=el0", bad_kind, 1);
+            assert!(line_parse(s.as_bytes()).is_none(), "{bad_kind}");
+        }
+        let s = g.replacen("kind=el0", "kind=k255", 1);
+        assert_eq!(line_parse(s.as_bytes()).unwrap().1.kind, 255);
+    }
+
+    #[test]
+    fn merge_out_exactly_one_line_cap_is_accepted() {
+        // 调用方契约是 `out.len() ≥ LINE_MAX`：恰等于 LINE_MAX 的 out 是合法的（空账本 + 一条
+        // 记录装得下——行长 242 < 288，零轮出）。契约门误写成严格大于时本测在 debug 面炸。
+        let snap = snap_of(&[rec(1, KIND_EL0, b"a")], 1);
+        let mut out = [0u8; LINE_MAX];
+        let st = merge(b"", &snap, 7, &mut out);
+        assert_eq!((st.len, st.lines, st.appended, st.rotated), (242, 1, 1, 0));
+        let mut lb = [0u8; LINE_MAX];
+        let n = line_encode(&rec(1, KIND_EL0, b"a"), 7, &mut lb).unwrap();
+        assert_eq!(n, 242);
+        assert_eq!(&out[..st.len], &lb[..n]);
+    }
+
+    #[test]
+    fn merge_rotation_boundary_is_strictly_under_one_line_cap() {
+        // 余量恰为一行帽（cap − n == LINE_MAX）：装得下最宽的行，不轮出；少 1 字节才轮出最老一行。
+        // 门误写成 ≤ 时恰界也会多轮一行。
+        let mut lb = [0u8; LINE_MAX];
+        let n = line_encode(&rec(1, KIND_EL0, b"a"), 7, &mut lb).unwrap();
+        let old = lb[..n].to_vec();
+        let n2 = line_encode(&rec(2, KIND_EL0, b"b"), 7, &mut lb).unwrap();
+        let new = lb[..n2].to_vec();
+        let snap = snap_of(&[rec(2, KIND_EL0, b"b")], 2);
+        // 余量 288：旧行与新行都在。
+        let mut out = vec![0u8; old.len() + LINE_MAX];
+        let st = merge(&old, &snap, 7, &mut out);
+        assert_eq!((st.len, st.lines, st.appended, st.rotated), (484, 2, 1, 0));
+        assert_eq!(&out[..st.len], &[old.as_slice(), new.as_slice()].concat());
+        // 余量 287：先轮出旧行，新行落尾。
+        let mut out = vec![0u8; old.len() + LINE_MAX - 1];
+        let st = merge(&old, &snap, 7, &mut out);
+        assert_eq!((st.len, st.lines, st.appended, st.rotated), (242, 1, 1, 1));
+        assert_eq!(&out[..st.len], &new);
+    }
+
+    #[test]
+    fn debug_stop_mirror_roundtrip_and_rejects() {
+        let m = DebugStopMirror {
+            kind: DebugStopKind::SoftwareBreakpoint,
+            from_el0: true,
+            brk_imm: 0x0042,
+            pc: 0x0040_1000,
+            sp: 0x007f_0000,
+            esr: (0x3c << 26) | 0x0042,
+            far: 0,
+            x: [1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let mut wire = [0u8; DEBUG_STOP_SIZE];
+        m.encode(&mut wire);
+        assert_eq!(DebugStopMirror::decode(&wire), Some(m));
+
+        let mut bad_magic = wire;
+        bad_magic[0] = b'X';
+        assert_eq!(DebugStopMirror::decode(&bad_magic), None);
+
+        let mut bad_kind = wire;
+        bad_kind[4] = 9;
+        assert_eq!(DebugStopMirror::decode(&bad_kind), None);
+
+        let mut bad_el = wire;
+        bad_el[5] = 2;
+        assert_eq!(DebugStopMirror::decode(&bad_el), None);
+
+        assert_eq!(DebugStopMirror::decode(&wire[..103]), None);
+    }
+
+    /// 104B 线形的手写样本：照线形说明逐字节排（`[DSTP 4][kind 1][from_el0 1][brk_imm 2]`
+    /// `[pc 8][sp 8][esr 8][far 8][x0..x7 64]`，多字节小端），不取自被测的 encode/decode。
+    /// 上面那条往返测试两头用的是同一份实现：槽位对调、整段改大端、far 写漏，它都看不出来
+    /// （2026-12-10 结构性突变实测五种存活）。镜像的用途是和内核的 `DebugStopRecord` 对读，
+    /// 错的是线形就不是镜像了。各字段取互不相同的非零值——哪个槽写漏、挪位、错序都落在字节上。
+    const DSTP_WIRE: [u8; 104] = [
+        0x44, 0x53, 0x54, 0x50, // 魔数 DSTP
+        0x04, 0x00, // kind = Watchpoint(4)，from_el0 = false
+        0x34, 0x12, // brk_imm = 0x1234
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // pc = 0x0102030405060708
+        0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // sp = 0x1112131415161718
+        0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21, // esr = 0x2122232425262728
+        0x38, 0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31, // far = 0x3132333435363738
+        0x48, 0x47, 0x46, 0x45, 0x44, 0x43, 0x42, 0x41, // x0 = 0x4142434445464748
+        0x58, 0x57, 0x56, 0x55, 0x54, 0x53, 0x52, 0x51, // x1 = 0x5152535455565758
+        0x68, 0x67, 0x66, 0x65, 0x64, 0x63, 0x62, 0x61, // x2 = 0x6162636465666768
+        0x78, 0x77, 0x76, 0x75, 0x74, 0x73, 0x72, 0x71, // x3 = 0x7172737475767778
+        0x88, 0x87, 0x86, 0x85, 0x84, 0x83, 0x82, 0x81, // x4 = 0x8182838485868788
+        0x98, 0x97, 0x96, 0x95, 0x94, 0x93, 0x92, 0x91, // x5 = 0x9192939495969798
+        0xA8, 0xA7, 0xA6, 0xA5, 0xA4, 0xA3, 0xA2, 0xA1, // x6 = 0xA1A2A3A4A5A6A7A8
+        0xB8, 0xB7, 0xB6, 0xB5, 0xB4, 0xB3, 0xB2, 0xB1, // x7 = 0xB1B2B3B4B5B6B7B8
+    ];
+
+    /// 线形逐字节钉板：编码结果等于手写样本，手写样本解回来等于原记录。
+    #[test]
+    fn debug_stop_mirror_wire_layout_is_pinned_byte_for_byte() {
+        let m = DebugStopMirror {
+            kind: DebugStopKind::Watchpoint,
+            from_el0: false,
+            brk_imm: 0x1234,
+            pc: 0x0102_0304_0506_0708,
+            sp: 0x1112_1314_1516_1718,
+            esr: 0x2122_2324_2526_2728,
+            far: 0x3132_3334_3536_3738,
+            x: [
+                0x4142_4344_4546_4748,
+                0x5152_5354_5556_5758,
+                0x6162_6364_6566_6768,
+                0x7172_7374_7576_7778,
+                0x8182_8384_8586_8788,
+                0x9192_9394_9596_9798,
+                0xA1A2_A3A4_A5A6_A7A8,
+                0xB1B2_B3B4_B5B6_B7B8,
+            ],
+        };
+        // 初值取非零：哪个槽没写，留在那儿的就是 0xEE，一眼看得出。
+        let mut out = [0xEE; 104];
+        m.encode(&mut out);
+        assert_eq!(out, DSTP_WIRE);
+        assert_eq!(DebugStopMirror::decode(&DSTP_WIRE), Some(m));
+    }
+
+    /// 解码拒收面的边：比 104 长一字节也拒（往返那条只试了短一字节）；魔数四个字节错哪个都拒；
+    /// kind 只认 1 到 5（0 与 6 都拒）；from_el0 的 1 解回真。
+    #[test]
+    fn debug_stop_mirror_decode_rejects_each_header_byte_on_its_own() {
+        assert_eq!(DebugStopMirror::decode(&DSTP_WIRE[..103]), None);
+        let mut longer = [0u8; 105];
+        longer[..104].copy_from_slice(&DSTP_WIRE);
+        assert_eq!(DebugStopMirror::decode(&longer), None);
+
+        for i in 0..4 {
+            let mut bad = DSTP_WIRE;
+            bad[i] ^= 0xFF;
+            assert_eq!(DebugStopMirror::decode(&bad), None, "魔数第 {i} 字节错了");
+        }
+
+        for kind in [0u8, 6, 0xFF] {
+            let mut bad = DSTP_WIRE;
+            bad[4] = kind;
+            assert_eq!(DebugStopMirror::decode(&bad), None, "kind = {kind}");
+        }
+        for kind in 1u8..=5 {
+            let mut ok = DSTP_WIRE;
+            ok[4] = kind;
+            assert_eq!(
+                DebugStopMirror::decode(&ok).map(|m| m.kind as u8),
+                Some(kind)
+            );
+        }
+
+        let mut el1 = DSTP_WIRE;
+        el1[5] = 1;
+        assert_eq!(
+            DebugStopMirror::decode(&el1).map(|m| m.from_el0),
+            Some(true)
+        );
+    }
+
+    /// 账本现容恰等于 out（不多一字节）不是超帽：一行都不轮出；小写器恰满写得进。
+    #[test]
+    fn merge_at_exact_capacity_rotates_nothing_and_writer_fits_exactly() {
+        let mut lb = [0u8; LINE_MAX];
+        // 行长 = 239 + 名长 + seq 位数 + boot 位数：两行 242 + 256 = 498 字节（第二行名 15 字节）。
+        let n1 = line_encode(&rec(1, KIND_EL0, b"a"), 7, &mut lb).unwrap();
+        assert_eq!(n1, 242);
+        let mut old = lb[..n1].to_vec();
+        let n2 = line_encode(&rec(2, KIND_EL0, b"abcdefghijklmno"), 7, &mut lb).unwrap();
+        assert_eq!(n2, 256);
+        old.extend_from_slice(&lb[..n2]);
+        assert_eq!(old.len(), 498);
+        // 快照里两条都已在册：零新增、零轮出，账本原样。
+        let snap = snap_of(&[rec(1, KIND_EL0, b"a"), rec(2, KIND_EL0, b"abcdefghijklmno")], 2);
+        let mut out = [0u8; 498];
+        let st = merge(&old, &snap, 7, &mut out);
+        assert_eq!((st.len, st.lines, st.appended, st.rotated), (498, 2, 0, 0));
+        assert_eq!(&out, &old[..]);
+        // 小写器：写到恰满成功，满后再写拒绝、不留半写。
+        let mut small = [0u8; 3];
+        let mut w = Wr::new(&mut small);
+        assert_eq!(w.put(b"abc"), Some(()));
+        assert_eq!(w.put(b"d"), None);
+        assert_eq!(&small, b"abc");
+        let mut five = [0u8; 5];
+        let mut w = Wr::new(&mut five);
+        assert_eq!(w.put(b"ab"), Some(()));
+        assert_eq!(w.put(b"cde"), Some(()));
+        assert_eq!(w.n, 5);
+        assert_eq!(&five, b"abcde");
     }
 }

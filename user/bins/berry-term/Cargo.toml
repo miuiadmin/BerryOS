@@ -7,7 +7,7 @@ version = "0.2.0"
 edition = "2021"
 
 # GUI 终端应用（TERMINAL）——settings/files 同链第三件真 GUI app：黑底
-# 定容行环（24 行 × 64B）+ 持久子 bsh 哑终端（2026-11-17 终端刀：本地
+# 行环（每行 64B，行环容量随视口）+ 持久子 bsh 哑终端（2026-11-17 终端刀：本地
 # 第二编辑器退役——键盘任意字节透传子 stdin，显示单源 = 子回显字节经
 # berry-termio TermCore 解释器；子退出自动 respawn + 三击熔断）。链与
 # 形态 = settings 镜像（musl std + berry-libc shim + CRT0 链接种子 +
@@ -27,6 +27,7 @@ license = "Apache-2.0"
 berry-libc = { path = "../../berry-libc" }
 berry-sys = { path = "../../berry-sys" }
 berry-exec = { path = "../../berry-exec" }
+berry-appwin = { path = "../../berry-appwin" }
 berry-guiproto = { path = "../../berry-guiproto" }
 berry-ui = { path = "../../berry-ui" }
 berry-gfx = { path = "../../berry-gfx" }

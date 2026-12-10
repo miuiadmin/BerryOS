@@ -225,15 +225,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cat"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_cat",
-]
-
-[[package]]
 name = "cc"
 version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -359,15 +350,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cp"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_cp",
-]
-
-[[package]]
 name = "cpufeatures"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -428,24 +410,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cut"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_cut",
-]
-
-[[package]]
-name = "date"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_date",
-]
-
-[[package]]
 name = "defmt"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -474,16 +438,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
 dependencies = [
  "thiserror",
-]
-
-[[package]]
-name = "df"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_df",
- "uucore",
 ]
 
 [[package]]
@@ -519,28 +473,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "du"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_du",
-]
-
-[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
-
-[[package]]
-name = "echo"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_echo",
-]
 
 [[package]]
 name = "either"
@@ -555,15 +491,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 
 [[package]]
-name = "env"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_env",
-]
-
-[[package]]
 name = "errno"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -571,15 +498,6 @@ checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
  "windows-sys",
-]
-
-[[package]]
-name = "false"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_false",
 ]
 
 [[package]]
@@ -735,15 +653,6 @@ name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
-
-[[package]]
-name = "head"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_head",
-]
 
 [[package]]
 name = "hex"
@@ -1266,15 +1175,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
-name = "ls"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_ls",
-]
-
-[[package]]
 name = "lscolors"
 version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1310,24 +1210,6 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys",
-]
-
-[[package]]
-name = "mkdir"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_mkdir",
-]
-
-[[package]]
-name = "mv"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_mv",
 ]
 
 [[package]]
@@ -1558,15 +1440,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pwd"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_pwd",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1616,24 +1489,6 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
-]
-
-[[package]]
-name = "rm"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_rm",
-]
-
-[[package]]
-name = "rmdir"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_rmdir",
 ]
 
 [[package]]
@@ -1741,15 +1596,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
 
 [[package]]
-name = "sort"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_sort",
-]
-
-[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1792,15 +1638,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
-]
-
-[[package]]
-name = "tail"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_tail",
 ]
 
 [[package]]
@@ -1867,33 +1704,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "touch"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_touch",
-]
-
-[[package]]
-name = "tr"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_tr",
-]
-
-[[package]]
-name = "true"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_true",
-]
-
-[[package]]
 name = "type-map"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1931,15 +1741,6 @@ name = "unicode-width"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4ac048d71ede7ee76d585517add45da530660ef4390e49b098733c6e897f254"
-
-[[package]]
-name = "uniq"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_uniq",
-]
 
 [[package]]
 name = "unit-prefix"
@@ -2292,8 +2093,6 @@ dependencies = [
 [[package]]
 name = "uu_wc"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e45457ac8613955d62a62e2cea12aab7023a4d015c24a30b4719ee9138d8598d"
 dependencies = [
  "bytecount",
  "clap",
@@ -2304,6 +2103,43 @@ dependencies = [
  "unicode-width",
  "uucore",
 ]
+
+[[package]]
+name = "uubox"
+version = "0.1.0"
+dependencies = [
+ "berry-libc",
+ "rustix",
+ "uu_cat",
+ "uu_cp",
+ "uu_cut",
+ "uu_date",
+ "uu_df",
+ "uu_du",
+ "uu_echo",
+ "uu_env",
+ "uu_false",
+ "uu_head",
+ "uu_ls",
+ "uu_mkdir",
+ "uu_mv",
+ "uu_pwd",
+ "uu_rm",
+ "uu_rmdir",
+ "uu_sort",
+ "uu_tail",
+ "uu_touch",
+ "uu_tr",
+ "uu_true",
+ "uu_uniq",
+ "uu_wc",
+ "uubox-dispatch",
+ "uucore",
+]
+
+[[package]]
+name = "uubox-dispatch"
+version = "0.1.0"
 
 [[package]]
 name = "uucore"
@@ -2423,15 +2259,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23f0c9c52aa7cd7d77769a4cfe2a9adb1b331f489a41d912ce14513d5ab995c6"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "wc"
-version = "0.1.0"
-dependencies = [
- "berry-libc",
- "rustix",
- "uu_wc",
 ]
 
 [[package]]

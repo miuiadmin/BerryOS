@@ -2,14 +2,16 @@
 //!
 //! ①真源面：仓内 `tools/markers.sh` 真跑 heredoc 体（bash -c 子进程——
 //! bcts-run.sh build_live_tsv 逐字同参）vs `build_live_tsv` 读同文件——
-//! stdout 逐行全等（92 行 = 91 MARK + 1 GATE）；
-//! ②拒面/边界族：合成语料 ×N（守卫空集/unbound 短路序/后写覆盖/%02d
-//! 溢出/体内注释/续行）——绿腿 stdout 全等；拒腿「拒分支对齐 + 退 2」
-//! （文案不同源面：unbound 行号随 bash 形浮动——归一后对拍；空集守卫
-//! 文案逐字同源）。
+//! stdout 逐行全等（92 行 = 91 MARK + 1 GATE；ARM_MARKERS 进守卫面、不进
+//! TSV）；
+//! ②拒面/边界族：合成语料 ×N（守卫空集/unbound 短路序/ARM 守卫面/后写
+//! 覆盖/%02d 溢出/体内注释/续行）——绿腿 stdout 全等；拒腿「拒分支对齐 +
+//! 退 2」（文案不同源面：unbound 行号随 bash 形浮动——归一后对拍；空集
+//! 守卫文案逐字同源）。
 //!
 //! bash/python 缺席 = skip（t1 parity 同款守卫）。
 
+mod common;
 use bctsrun::build_live_tsv;
 use std::path::PathBuf;
 use std::process::Command;
@@ -96,10 +98,11 @@ fn live_green_corpus_parity() {
         eprintln!("skip: bash absent");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("bctsrun-live-par-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // 原子占位（common::claim_dir）——旧 `<pid>` 固定名 + create_dir_all 形：单测内仅一次
+    // 分配无同 tick 面，但同 pid 跨次运行残件不隔离（撞名即复用他次现场）。
+    let dir = common::claim_dir("live-par");
     // 绿语料：后写覆盖 + 续行 + 体内注释 + 空串元素 + 单引号 + # 值字符。
-    let c1 = "MARKERS=(\"old\" \"o2\")\nMARKERS=(\"a1\" \"a2 (p) x\")\nROOTFS_MARKERS=(\"r1 ok src=\" \\\n  # 相内注释行\n  \"r2\" \\\n  \"\")\nRX_MARKERS=('sq #x 中文')\nECO_MARKERS=(\"e\")\n[ \"${#MARKERS[@]}\" -gt 0 ] && echo ok\n";
+    let c1 = "MARKERS=(\"old\" \"o2\")\nMARKERS=(\"a1\" \"a2 (p) x\")\nROOTFS_MARKERS=(\"r1 ok src=\" \\\n  # 相内注释行\n  \"r2\" \\\n  \"\")\nRX_MARKERS=('sq #x 中文')\nECO_MARKERS=(\"e\")\nARM_MARKERS=(\"a ok\")\n[ \"${#MARKERS[@]}\" -gt 0 ] && echo ok\n";
     for (name, text) in [("c1.sh", c1)] {
         let p = write_case(&dir, name, text);
         let (out, err, code) = heredoc_live(&p);
@@ -115,7 +118,7 @@ fn live_green_corpus_parity() {
     }
     // %02d ≥100（printf 自然十进制）。
     let m100 = format!(
-        "MARKERS=({})\nROOTFS_MARKERS=(\"r\")\nRX_MARKERS=(\"x\")\nECO_MARKERS=(\"e\")\n",
+        "MARKERS=({})\nROOTFS_MARKERS=(\"r\")\nRX_MARKERS=(\"x\")\nECO_MARKERS=(\"e\")\nARM_MARKERS=(\"a\")\n",
         vec!["\"m\""; 100].join(" ")
     );
     let p = write_case(&dir, "m100.sh", &m100);
@@ -133,8 +136,9 @@ fn live_reject_corpus_parity() {
         eprintln!("skip: bash absent");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("bctsrun-live-rej-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // 原子占位（common::claim_dir）——旧 `<pid>` 固定名 + create_dir_all 形：单测内仅一次
+    // 分配无同 tick 面，但同 pid 跨次运行残件不隔离（撞名即复用他次现场）。
+    let dir = common::claim_dir("live-rej");
     // 空集守卫（MARKERS=()）：heredoc set -u 下 source 即守卫拒（exit 1 杀壳
     // → heredoc 非零），镜像同拒分支——文案逐字同源。
     let empty = "MARKERS=()\nROOTFS_MARKERS=(\"r\")\nRX_MARKERS=(\"x\")\nECO_MARKERS=(\"e\")\n[ \"${#MARKERS[@]}\" -gt 0 ] && [ \"${#ROOTFS_MARKERS[@]}\" -gt 0 ] && [ \"${#RX_MARKERS[@]}\" -gt 0 ] && [ \"${#ECO_MARKERS[@]}\" -gt 0 ] || {\n  echo \"markers.sh: 标记数组为空（单源被误清？）——拒跑防假绿\" >&2\n  exit 1\n}\n";
@@ -178,4 +182,73 @@ fn live_reject_corpus_parity() {
     assert!(r3.0.starts_with(WRAPPER));
     assert!(r3.0.contains("RX_MARKERS: 未绑定的变量"), "{}", r3.0);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// bash unbound 文案归一：locale 词（行/line）与「未绑定的变量」对齐。
+fn norm_unbound(err: &str) -> String {
+    let e = err.replace("未绑定的变量", "unbound variable");
+    let e = e.replace("行 ", "line ");
+    e
+}
+
+#[test]
+fn live_arm_guard_parity() {
+    if !sh_ok() {
+        eprintln!("skip: bash absent");
+        return;
+    }
+    // ARM_MARKERS 进守卫面（真文件非空守卫 && 链第五项）——两面：
+    // ① 置空 = 同果腿：bash 守卫拒（exit 1 杀壳）与镜像空集守卫文案逐字同源；
+    // ② 缺席 = 严拒分歧注记腿（RX unbound 同款形）：bash 静默降级（rc=0、清单
+    //    照发、stderr 报 unbound），镜像严拒——拒面文案与 bash stderr 行（归一后）
+    //    同源，含守卫行号（报该数组引用所在的物理行）。
+    // 两腿语料都从真文件派生（只改 ARM 一面），钉的是真文件形而非合成形。
+    let root = repo_root();
+    let src = root.join("tools/markers.sh");
+    let text = std::fs::read_to_string(&src).unwrap();
+    let dir = std::env::temp_dir().join(format!("bctsrun-live-arm-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // ① 置空。
+    let emptied = text.replace("ARM_MARKERS=(\"FEEDDEAD ok\")", "ARM_MARKERS=()");
+    assert_ne!(emptied.len(), text.len(), "真文件 ARM 定义行锚漂移");
+    let p = write_case(&dir, "arm-empty.sh", &emptied);
+    let (out, err, code) = heredoc_live(&p);
+    assert_eq!(code, Some(1), "ARM 置空应杀壳：{out}");
+    assert!(out.is_empty(), "守卫拒后不得发清单：{out}");
+    let r = build_live_tsv(&emptied, &p).unwrap_err();
+    assert_eq!(
+        r.0,
+        format!("{WRAPPER}\nmarkers.sh: 标记数组为空（单源被误清？）——拒跑防假绿")
+    );
+    assert!(err.contains("标记数组为空（单源被误清？）——拒跑防假绿"), "{err}");
+    // ② 缺席（定义行删去，守卫项原样）。
+    let missing: String = text
+        .split_inclusive('\n')
+        .filter(|l| !l.starts_with("ARM_MARKERS=("))
+        .collect();
+    assert_eq!(missing.lines().count(), text.lines().count() - 1, "真文件 ARM 定义行应恰一行");
+    let p = write_case(&dir, "arm-missing.sh", &missing);
+    let (out, err, code) = heredoc_live(&p);
+    assert_eq!(code, Some(0), "bash 静默降级面（钉板）：{err}");
+    assert_eq!(out.lines().count(), 92, "缺席不进 TSV——清单照发");
+    let errn = norm_unbound(&err);
+    // 行号 = 该数组引用所在的物理行（真文件的 ARM 项在守卫续行上；取删行后的
+    // 语料——bash 与镜像读的是同一份改后文件）。跨物理行的 && 链也报引用行，
+    // 不是命令起始行（bash 3.2 与 5 实测同报此行）。
+    let g = guard_line_no(&missing, "ARM_MARKERS");
+    assert!(errn.contains(&format!("{}: line {g}: ARM_MARKERS: unbound variable", p)), "{errn}");
+    let r = build_live_tsv(&missing, &p).unwrap_err();
+    assert_eq!(
+        r.0,
+        format!("{WRAPPER}\n{p}: 行 {g}: ARM_MARKERS: 未绑定的变量")
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 守卫行号 = 首个含 `${#NAME[@]}` 的物理行（镜像 guard_line 同口径）。
+fn guard_line_no(text: &str, name: &str) -> usize {
+    text.split('\n')
+        .position(|l| l.contains(&format!("${{#{name}[@]}}")))
+        .expect("守卫行")
+        + 1
 }

@@ -246,8 +246,8 @@ fn per_cpu_isolation() {
     assert_eq!((s.read(0), s.read(1)), (128, 32));
 }
 
-/// N 泛化：非默认槽数（N=4）同机械；默认 N=UTIL_NR_CPU=2 与 kernel
-/// static 口径对齐。
+/// N 泛化：非默认槽数（N=4）同机械；默认 N=UTIL_NR_CPU=8 与 kernel
+/// static 口径对齐（Wave 2AU 起全域槽宽升 8）。
 #[test]
 fn generic_n_and_default() {
     let mut s = UtilSlots::<4>::new();

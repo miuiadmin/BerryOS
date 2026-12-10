@@ -31,6 +31,12 @@ from collections import Counter
 from typing import Iterable
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def write_vars_store(path) -> None:
+    """每靴一份的固件变量存储：零状态加一条 Timeout = 0 的种子（tools/mkvars.py）。"""
+    subprocess.run([sys.executable, str(ROOT / "tools/mkvars.py"), str(path)], check=True)
+
 WIDTH = 1080
 HEIGHT = 1920
 
@@ -101,7 +107,7 @@ class ProductRig:
         (self.work / "qmp.sock").unlink(missing_ok=True)
         (self.work / "qemu.log").unlink(missing_ok=True)
         self.vars_fd = self.work / "vars.fd"
-        self.vars_fd.write_bytes(b"\xff" * (64 << 20))
+        write_vars_store(self.vars_fd)
         self.data = self.work / "data.img"
         subprocess.run(
             [

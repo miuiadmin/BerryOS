@@ -1,0 +1,555 @@
+# BerryOS L1 服务 Wire 协议冻结账本（API Level 1）
+# 单源维护：python3 tools/wire_ledger.py --sync --write
+# 守卫检查：python3 tools/wire_ledger.py --check
+
+[meta]
+format = 1
+api_level = 1
+stability_vocab = ["frozen", "stable", "experimental", "deprecated"]
+protos = ["berry-guiproto", "berry-fsproto", "berry-appproto", "berry-netdproto", "berry-blkproto", "berry-svcctl"]
+
+[[op]]
+proto = "berry-appproto"
+name = "OP_APP_LIST_REQ"
+op = 0x01
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-appproto"
+name = "OP_APP_SPAWN_REQ"
+op = 0x02
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-appproto"
+name = "OP_APP_EVENT"
+op = 0x03
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-appproto"
+name = "OP_APP_LIVE_REQ"
+op = 0x04
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-appproto"
+name = "OP_APP_ENTRY"
+op = 0x10
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-appproto"
+name = "OP_APP_CHUNK"
+op = 0x11
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-appproto"
+name = "OP_APP_LIST_END"
+op = 0x12
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-appproto"
+name = "OP_APP_SPAWN_ACK"
+op = 0x13
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-appproto"
+name = "OP_APP_LIVE_REP"
+op = 0x14
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-blkproto"
+name = "OP_READ"
+op = 0x01
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-blkproto"
+name = "OP_WRITE"
+op = 0x02
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-fsproto"
+name = "OP_PUT"
+op = 0x01
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-fsproto"
+name = "OP_TRUNC"
+op = 0x02
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-fsproto"
+name = "OP_GET"
+op = 0x03
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-fsproto"
+name = "OP_LIST"
+op = 0x04
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-fsproto"
+name = "OP_LOOKUP"
+op = 0x05
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-fsproto"
+name = "OP_MKDIR"
+op = 0x06
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-fsproto"
+name = "OP_UNLINK"
+op = 0x07
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-fsproto"
+name = "OP_READDIR"
+op = 0x08
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-fsproto"
+name = "OP_STAT"
+op = 0x09
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-fsproto"
+name = "OP_STATFS"
+op = 0x0A
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-fsproto"
+name = "OP_FORK_SANDBOX"
+op = 0x0B
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_GETINFO"
+op = 0x01
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_SUBMIT"
+op = 0x02
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_FRAME_CALLBACK"
+op = 0x03
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_RELEASE"
+op = 0x04
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_VOTE"
+op = 0x05
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_POWER_MODE"
+op = 0x06
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_INPUT_PULSE"
+op = 0x07
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_FRAME_TIMING"
+op = 0x08
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_INPUT_SUBSCRIBE"
+op = 0x20
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_INPUT_POLL"
+op = 0x21
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_INPUT_INJECT"
+op = 0x22
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_HOST_NOTIFY"
+op = 0x23
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_REG_VBLANK"
+op = 0x40
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_VBLANK_WAIT"
+op = 0x41
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_PREPARE"
+op = 0x42
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_COMMIT"
+op = 0x43
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_PANEL_CAPS"
+op = 0x44
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_VBLANK_TIMING"
+op = 0x45
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_GETINFO"
+op = 0x60
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_CREATE"
+op = 0x61
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_DESTROY"
+op = 0x62
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_SET"
+op = 0x63
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_TABLE_GET"
+op = 0x64
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_TABLE_WAIT"
+op = 0x65
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_FOCUS"
+op = 0x66
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_BACK"
+op = 0x67
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_SUBSCRIBE"
+op = 0x68
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_ATTACH"
+op = 0x69
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_DETACH"
+op = 0x6A
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_ATTACH_ROLE"
+op = 0x6B
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_SESSION"
+op = 0x6C
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_SNAPSHOT"
+op = 0x6D
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_INSETS"
+op = 0x6E
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_BAR_STYLE"
+op = 0x6F
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_SCROLL_TOP"
+op = 0x70
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_STYLE"
+op = 0x71
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-netdproto"
+name = "OP_DNS_QUERY"
+op = 0x01
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-netdproto"
+name = "OP_TCP_OPEN"
+op = 0x02
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-netdproto"
+name = "OP_TCP_ROUNDTRIP"
+op = 0x03
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-netdproto"
+name = "OP_TCP_CLOSE"
+op = 0x04
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-netdproto"
+name = "OP_TCP_LISTEN"
+op = 0x05
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-netdproto"
+name = "OP_TCP_ACCEPT"
+op = 0x06
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-netdproto"
+name = "OP_TCP_POLL"
+op = 0x07
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-netdproto"
+name = "OP_TCP_DRAIN"
+op = 0x08
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-netdproto"
+name = "OP_TCP_DRAIN_VMO"
+op = 0x09
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-netdproto"
+name = "OP_TCP_RT_VMO"
+op = 0x0A
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-netdproto"
+name = "OP_EP_ATTACH"
+op = 0x0B
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-netdproto"
+name = "OP_EP_RELEASE"
+op = 0x0C
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-netdproto"
+name = "OP_EP_SYNC"
+op = 0x0D
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-svcctl"
+name = "OP_SVC_LIST"
+op = 0x01
+stability = "experimental"
+since = "api1"
+
+[[op]]
+proto = "berry-svcctl"
+name = "OP_SVC_START"
+op = 0x02
+stability = "experimental"
+since = "api1"
+
+[[op]]
+proto = "berry-svcctl"
+name = "OP_SVC_STOP"
+op = 0x03
+stability = "experimental"
+since = "api1"
+
+[[op]]
+proto = "berry-svcctl"
+name = "OP_SVC_RESTART"
+op = 0x04
+stability = "experimental"
+since = "api1"
+
+[[op]]
+proto = "berry-svcctl"
+name = "OP_READY_STATE"
+op = 0x05
+stability = "experimental"
+since = "api1"
+
+[[op]]
+proto = "berry-svcctl"
+name = "OP_READY_DIAG"
+op = 0x06
+stability = "experimental"
+since = "api1"
+
+[[op]]
+proto = "berry-svcctl"
+name = "OP_DESKTOP_PLUG"
+op = 0x07
+stability = "experimental"
+since = "api1"

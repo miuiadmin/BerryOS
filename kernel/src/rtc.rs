@@ -33,15 +33,15 @@ const RTC_FWCFG_NAME: &str = "opt/berry/rtc";
 /// 注入串长度帽（十进制 epoch ≤ 11 位 + NUL 填充余量；display 32B 帽同款防畸形大项）。
 const RTC_MAX_LEN: usize = 20;
 
-/// CNTVCT/CNTFRQ → MONOTONIC 纳秒（sys_clock_read 同式：先商后余防
-/// 中间溢出——ticks×1e9 在 ~5 分钟处溢 u64）。
+/// CNTVCT/CNTFRQ → MONOTONIC 纳秒（Wave 2H：改用单源 `ticks_to_ns_exact` 饱和无溢出换算，
+/// 消除长运行时 `(ticks / freq) * 1e9` 溢出 panic/回卷风险）。
 fn vct_to_ns() -> Option<u64> {
     let ticks = berry_hal_aarch64::timer::cntvct();
     let freq = berry_hal_aarch64::timer::cntfrq();
     if freq == 0 {
-        return None; // 频率不可读（真机异常，同 sys_clock_read 语境）
+        return None;
     }
-    Some((ticks / freq) * 1_000_000_000 + ((ticks % freq) * 1_000_000_000) / freq)
+    Some(berry_hal_aarch64::timer::ticks_to_ns_exact(ticks, freq))
 }
 
 /// boot 期单次消费（`rust_main` 早期调用——ktest/svcmgr 之前，EFI 与
@@ -64,8 +64,10 @@ pub fn boot_init() {
         return; // 0 = 哨兵值，视为未注入
     }
     let Some(mono) = vct_to_ns() else { return };
-    EPOCH_S.store(epoch, Ordering::Relaxed);
+    // Wave 2H 发布序：先写 BOOT_MONO_NS 再 Release 发布非零 EPOCH_S，杜绝读者见到
+    // 非零 epoch 却读到未初始化 BOOT_MONO_NS == 0 的撕裂快照。
     BOOT_MONO_NS.store(mono, Ordering::Relaxed);
+    EPOCH_S.store(epoch, Ordering::Release);
     berry_hal_aarch64::uart_puts(b"RTC ok epoch=");
     berry_hal_aarch64::uart_put_dec(epoch);
     berry_hal_aarch64::uart_puts(b"\n");
@@ -73,7 +75,7 @@ pub fn boot_init() {
 
 /// REALTIME 纳秒（`None` = 无注入 → 调用方折 -ENOTSUP）。
 pub fn realtime_ns() -> Option<u64> {
-    let epoch = EPOCH_S.load(Ordering::Relaxed);
+    let epoch = EPOCH_S.load(Ordering::Acquire);
     if epoch == 0 {
         return None;
     }

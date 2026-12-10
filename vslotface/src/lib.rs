@@ -22,6 +22,13 @@
 
 #![no_std]
 
+// Lock Model #62 Wave 2E：有序 VMAR 区间表 O(log N) 二分查找与对齐空洞分配器。
+pub mod sorted;
+pub use sorted::{
+    is_sorted_disjoint, lower_bound_start, sorted_check_slot, sorted_demand_hit, sorted_find_exact,
+    sorted_find_gap, sorted_find_mapped, sorted_overlaps,
+};
+
 use core::result::Result;
 
 /// 页大小（4 KiB = 0x1000）。
@@ -94,12 +101,12 @@ pub const fn aligned_nonzero(vaddr: usize, len: usize) -> bool {
     vaddr % PAGE_SIZE == 0 && len % PAGE_SIZE == 0 && len != 0
 }
 
-/// 查 2：管辖界（含回卷拒）——`Some(端点)` 辖内 / `None` 界外或回卷。
+/// 查 2：管辖界（含回卷拒，Wave 2E 修复 `base + span` 溢过 `usize::MAX` 的边界风险）。
 pub const fn bounds_end(vaddr: usize, len: usize, base: usize, span: usize) -> Option<usize> {
     if aligned_nonzero(vaddr, len) {
         match vaddr.checked_add(len) {
             Some(end) => {
-                if vaddr >= base && end <= base + span {
+                if vaddr >= base && (end - base) <= span {
                     Some(end)
                 } else {
                     None

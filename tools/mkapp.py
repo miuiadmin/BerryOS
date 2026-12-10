@@ -172,7 +172,7 @@ INTENTS = (
 # ---- SDK-1a 常量（对账锚点同上；SDK 级单一事实源 = berry-manifest）----
 SDK_CURRENT = (0, 1, 0)
 SDK_CURRENT_STR = "0.1.0"
-FS_SCOPES = ("rootfs",)
+FS_SCOPES = ("rootfs", "$appdata")
 NET_SCOPES = ("client",)
 VER_RE = re.compile(r"^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$")
 SEC_RE = re.compile(r"^[a-z0-9-]{1,16}$")
@@ -916,6 +916,87 @@ def _ui_cross_check(m: M, icon_names: list[bytes], view_names: list[bytes]) -> N
                      fix="staging 放置同名文件或删该声明")
 
 
+def _check_elf_security(elf: bytes, where: str) -> int:
+    """ELF64 二进制安全与防绕过门禁（与 tools/mkapp/src/elf.rs 单源镜像）。
+
+    <64B 测试桩只过魔数；>=64B 全量强制：
+      1) ELF64 little-endian 头与 phdr 界检；
+      2) 禁 PT_INTERP 动态解释器；
+      3) 强制 W^X（PT_LOAD 禁 PF_W | PF_X）；
+      4) AArch64 可执行段禁 HVC/SMC 特权陷入指令，返回 SVC 指令计数。
+    """
+    if len(elf) < 64:
+        return 0
+    if elf[4] != 2 or elf[5] != 1:
+        raise Reject(
+            f"{where}: 必须为 ELF64 little-endian（class={elf[4]} data={elf[5]}）",
+            code="bap.elf.header", where=where,
+        )
+    e_type = struct.unpack_from("<H", elf, 16)[0]
+    e_machine = struct.unpack_from("<H", elf, 18)[0]
+    if e_type not in (2, 3):
+        raise Reject(f"{where}: 非法 ELF 类型 e_type={e_type}（须 ET_EXEC/ET_DYN）",
+                     code="bap.elf.header", where=where)
+    if e_machine != 183:
+        raise Reject(f"{where}: 不支持的架构 e_machine={e_machine}（须 EM_AARCH64=183）",
+                     code="bap.elf.arch", where=where)
+    e_entry = struct.unpack_from("<Q", elf, 24)[0]
+    e_phoff = struct.unpack_from("<Q", elf, 32)[0]
+    e_phentsize = struct.unpack_from("<H", elf, 54)[0]
+    e_phnum = struct.unpack_from("<H", elf, 56)[0]
+    if e_phnum > 0:
+        if e_phentsize != 56:
+            raise Reject(f"{where}: 非法 ELF64 phentsize={e_phentsize}",
+                         code="bap.elf.header", where=where)
+        ph_end = e_phoff + e_phnum * 56
+        if ph_end > len(elf):
+            raise Reject(f"{where}: ELF phdr 越界（end={ph_end} > len={len(elf)}）",
+                         code="bap.elf.header", where=where)
+    svc_count = 0
+    entry_in_rx = False
+    for i in range(e_phnum):
+        off = e_phoff + i * 56
+        p_type, p_flags = struct.unpack_from("<II", elf, off)
+        p_offset = struct.unpack_from("<Q", elf, off + 8)[0]
+        p_vaddr = struct.unpack_from("<Q", elf, off + 16)[0]
+        p_filesz = struct.unpack_from("<Q", elf, off + 32)[0]
+        p_memsz = struct.unpack_from("<Q", elf, off + 40)[0]
+        if p_type == 3:  # PT_INTERP
+            raise Reject(f"{where}: 禁止含 PT_INTERP 动态解释器段",
+                         code="bap.elf.interp", where=where)
+        if p_type == 2:  # PT_DYNAMIC
+            raise Reject(f"{where}: 禁止含 PT_DYNAMIC 动态链接段（防外部 SO/LD_PRELOAD 注入）",
+                         code="bap.elf.dynamic", where=where)
+        if p_type == 1:  # PT_LOAD
+            if (p_flags & 0x2) and (p_flags & 0x1):
+                raise Reject(
+                    f"{where}: 违反 W^X——PT_LOAD[{i}] 同时可写可执行 (flags={p_flags:#x})",
+                    code="bap.elf.wx", where=where,
+                )
+            if (p_flags & 0x1) and p_memsz > 0 and p_vaddr <= e_entry < p_vaddr + p_memsz:
+                entry_in_rx = True
+            if e_machine == 183 and (p_flags & 0x1) and p_filesz > 0:
+                seg_end = p_offset + p_filesz
+                if seg_end > len(elf):
+                    raise Reject(f"{where}: PT_LOAD[{i}] 文件范围越界",
+                                 code="bap.elf.header", where=where)
+                for pos in range(p_offset, seg_end - 3, 4):
+                    inst = struct.unpack_from("<I", elf, pos)[0]
+                    masked = inst & 0xFFE0001F
+                    if masked in (0xD4000002, 0xD4000003):
+                        kind = "HVC" if masked == 0xD4000002 else "SMC"
+                        raise Reject(
+                            f"{where}: 禁止用户态包含特权陷入指令 {kind}（seg[{i}]+{pos - p_offset:#x} = {inst:#010x}）",
+                            code="bap.elf.priv_trap", where=where,
+                        )
+                    if masked == 0xD4000001:
+                        svc_count += 1
+    if not entry_in_rx:
+        raise Reject(f"{where}: ELF 入口 e_entry={e_entry:#x} 未落在任何可执行 PT_LOAD 段内",
+                     code="bap.elf.entry", where=where)
+    return svc_count
+
+
 def _mk_png(w: int, h: int, color: int = 6, depth: int = 8, interlace: int = 0,
             raw: bytes | None = None,
             extra_chunks: list[tuple[bytes, bytes]] | None = None) -> bytes:
@@ -1104,6 +1185,7 @@ def build(out_path: str, app_dir: str, *, emit: bool = True) -> dict:
         raise Reject(f"{bin_path}: 非 ELF（头 4 字节 {elf[:4]!r}）",
                      code="bin.elf", where=f"bin/{bin_name}",
                      expected="7f454c46", got=elf[:4].hex())
+    _check_elf_security(elf, f"bin/{bin_name}")
 
     payload_items = sorted(
         [
@@ -1173,15 +1255,15 @@ def build(out_path: str, app_dir: str, *, emit: bool = True) -> dict:
 # ---- SDK-1a §4.4：--check（既有 .bap 复验，只验不写）----
 
 
-def _cpio_entries(blob: bytes) -> list[tuple[bytes, bytes]]:
+def _cpio_entries_typed(blob: bytes) -> list[tuple[bytes, int, bytes]]:
     """cpio(newc) 走查器（--check 专用；mkcpio 只产不收、svcmgr 侧在
     guest 内——宿主侧无第二实现可借，本函数对读 mkcpio.entry 的编码
-    几何：magic 070701 + 13 × hex8，filesize = 域[6]、namesize = 域[11]，
-    名起 off+110 不含 NUL，头+名垫页、数据垫页（X-3c：垫 4096，与
-    berry-loader cpio_walk/cpio_step + kernel bootparams 同口径五点
-    一动），TRAILER!!! 终止）。
+    几何：magic 070701 + 13 × hex8，mode = 域[1]、filesize = 域[6]、
+    namesize = 域[11]，名起 off+110 不含 NUL，头+名垫页、数据垫页
+    （X-3c：垫 4096，与 berry-loader cpio_walk/cpio_step + kernel
+    bootparams 同口径五点一动），TRAILER!!! 终止）。回 `(名, mode, 数据)`。
     越界/坏魔数 = Reject（敌意包 loud，不静默截断）。"""
-    out: list[tuple[bytes, bytes]] = []
+    out: list[tuple[bytes, int, bytes]] = []
     off = 0
     while True:
         if off + 110 > len(blob):
@@ -1199,7 +1281,7 @@ def _cpio_entries(blob: bytes) -> list[tuple[bytes, bytes]]:
         except ValueError:
             raise Reject(f"bap: cpio 坏字段 @ {off}",
                          code="bap.cpio.header", where=f"cpio@{off}")
-        filesize, namesize = fields[6], fields[11]
+        mode, filesize, namesize = fields[1], fields[6], fields[11]
         if namesize < 1:
             raise Reject(f"bap: cpio 名长非法 @ {off}",
                          code="bap.cpio.header", where=f"cpio@{off}")
@@ -1214,9 +1296,14 @@ def _cpio_entries(blob: bytes) -> list[tuple[bytes, bytes]]:
                          code="bap.cpio.range", where=f"cpio@{off}")
         if name == b"TRAILER!!!":
             break
-        out.append((name, blob[data_off : data_off + filesize]))
+        out.append((name, mode, blob[data_off : data_off + filesize]))
         off = (data_off + filesize + 4095) & ~4095  # 数据垫页（X-3c）
     return out
+
+
+def _cpio_entries(blob: bytes) -> list[tuple[bytes, bytes]]:
+    """`_cpio_entries_typed` 的 `(名, 数据)` 投影（既有消费面零改动）。"""
+    return [(name, data) for name, _mode, data in _cpio_entries_typed(blob)]
 
 
 def _verify_sums(sums: bytes, payload: list[tuple[bytes, bytes]]) -> None:
@@ -1332,6 +1419,7 @@ def check_bap(path: str, *, emit: bool = True) -> dict:
                      code="bap.elf",
                      where=bin_entries[0].decode("ascii", "replace"),
                      expected="7f454c46", got=elf[:4].hex())
+    _check_elf_security(elf, bin_entries[0].decode("ascii", "replace"))
     # GUI-7 交叉门（build 同源复跑——manifest 声明 ↔ 包内条目互指）
     _ui_cross_check(m, icon_entries, view_entries)
 
@@ -1646,7 +1734,7 @@ SELFTEST_BASELINE = """\
   selftest 拒（预期） : compat-abi-rev-over
   selftest 拒（预期） : compat-min-level-lone
   selftest 拒（预期） : fs-vocab-tmpfs
-  selftest 拒（预期） : fs-vocab-appdata
+  selftest 拒（预期） : fs-vocab-appdata-upper
   selftest 拒（预期） : fs-not-array
   selftest 拒（预期） : net-vocab-server
   selftest 拒（预期） : sec-missing-key
@@ -1682,6 +1770,7 @@ SELFTEST_BASELINE = """\
   selftest 过（预期） : f1-abi-rev id=X
   selftest 过（预期） : stamp-lone-compat id=X
   selftest 过（预期） : f2-fs id=X
+  selftest 过（预期） : f2-fs-appdata id=X
   selftest 过（预期） : f3-net id=X
   selftest 过（预期） : f4-security id=X
   selftest 过（预期） : f6-kitchen-sink id=KITCHEN
@@ -2054,6 +2143,7 @@ def selftest() -> int:
         '\n[compat]\nmin = "0.1.0"\ntarget = "0.1.0"\ncompile = "0.1.0"\n\n[capabilities]',
     )
     f2 = f0.replace("console = true\n", 'console = true\nfs = ["rootfs"]\n')
+    f2_app = f0.replace("console = true\n", 'console = true\nfs = ["$appdata"]\n')
     f3 = f0.replace("console = true\n", 'console = true\nnet = ["client"]\n')
     f4 = f0 + '\n[security]\nprofile = "ed25519-main"\nkey_lineage = "root-2026"\nintegrator = "oem-main"\n'
     f6 = (
@@ -2147,7 +2237,7 @@ def selftest() -> int:
         ("compat-abi-rev-over", f1.replace('compile = "0.1.0"\n', 'compile = "0.1.0"\nabi_revision = 65536\n')),
         ("compat-min-level-lone", f0 + "\n[compat]\nmin_level = 1\n"),
         ("fs-vocab-tmpfs", f2.replace('["rootfs"]', '["tmpfs"]')),
-        ("fs-vocab-appdata", f2.replace('["rootfs"]', '["$appdata"]')),
+        ("fs-vocab-appdata-upper", f2.replace('["rootfs"]', '["$APPDATA"]')),
         ("fs-not-array", f0.replace("console = true\n", 'console = true\nfs = "rootfs"\n')),
         ("net-vocab-server", f3.replace('["client"]', '["server"]')),
         # ---- ADR #82 V3 新增拒面（[security] 三键化：值变异在规范位上
@@ -2240,6 +2330,7 @@ def selftest() -> int:
         ("f1-abi-rev", f1.replace('compile = "0.1.0"\n', 'compile = "0.1.0"\nabi_revision = 1\n')),
         ("stamp-lone-compat", f0.replace("\n[capabilities]", "\n[compat]\nabi_revision = 1\n\n[capabilities]")),
         ("f2-fs", f2),
+        ("f2-fs-appdata", f2_app),
         ("f3-net", f3),
         ("f4-security", f4),
         ("f6-kitchen-sink", f6),
@@ -2492,6 +2583,41 @@ def selftest() -> int:
                 continue
             print(f"  selftest FAIL: {label} 被门禁放行")
             bad += 1
+        # ---- ELF64 安全门禁静默核证（不扰动 130 行人读钉板）----
+        def _mk_elf64(phdrs: list[tuple[int, int, int, int]], code: bytes = b"") -> bytes:
+            phoff = 64
+            code_off = phoff + len(phdrs) * 56
+            total = max(code_off + len(code), 64)
+            buf = bytearray(total)
+            buf[0:4] = b"\x7fELF"
+            buf[4] = 2
+            buf[5] = 1
+            struct.pack_into("<HH", buf, 16, 2, 183)
+            struct.pack_into("<Q", buf, 32, phoff)
+            struct.pack_into("<HH", buf, 54, 56, len(phdrs))
+            for idx, (pt, pf, off, sz) in enumerate(phdrs):
+                p = phoff + idx * 56
+                struct.pack_into("<IIQQ", buf, p, pt, pf, off, 0)
+                struct.pack_into("<QQ", buf, p + 32, sz, sz)
+            if code:
+                buf[code_off : code_off + len(code)] = code
+            return bytes(buf)
+
+        assert _check_elf_security(_mk_elf64([(1, 5, 120, 8)], struct.pack("<II", 0xD503201F, 0xD4000001)), "t") == 1
+        for bad_elf, want_code in [
+            (_mk_elf64([(1, 3, 120, 4)], b"\x00" * 4), "bap.elf.wx"),
+            (_mk_elf64([(3, 4, 120, 4)], b"/ld\x00"), "bap.elf.interp"),
+            (_mk_elf64([(1, 5, 120, 4)], struct.pack("<I", 0xD4000002)), "bap.elf.priv_trap"),
+            (_mk_elf64([(1, 5, 120, 4)], struct.pack("<I", 0xD4000003)), "bap.elf.priv_trap"),
+        ]:
+            try:
+                _check_elf_security(bad_elf, "t")
+                print(f"  selftest FAIL: elf gate {want_code} 未拒")
+                bad += 1
+            except Reject as r:
+                if r.code != want_code:
+                    print(f"  selftest FAIL: elf gate {r.code} != {want_code}")
+                    bad += 1
         # ---- --json 信封腿（刀7 挂账清偿·本刀实装）：schema 断言 + CLI 真跑
         # （verdict 行进 buf——钉板 add-only，尾增 json-* 15 行）。----
         bad += _json_selftest(td)

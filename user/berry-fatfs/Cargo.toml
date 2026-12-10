@@ -14,3 +14,8 @@ description = "BerryOS FAT12 read-only parser: pure BPB/FAT/dir-entry decoding f
 license = "Apache-2.0"
 
 [dependencies]
+
+# 宿主测试专用（2026-11-29 分页刀）：dir_scan 的分页测试用真装配面
+# berry-fsproto::DirPage 当页（两 crate 的契约对拍）。库本体零依赖不变。
+[dev-dependencies]
+berry-fsproto = { path = "../berry-fsproto" }

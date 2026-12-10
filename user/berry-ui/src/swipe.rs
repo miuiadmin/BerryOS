@@ -4,7 +4,8 @@
 //! - **建树**（`attach`）：parent 下两件——页行 `Row`（w=viewport 定值、
 //!   h 随父）+ 页容器 `Col`×page_count（w=viewport 定值——页框 =
 //!   viewport 全宽，v1 无 clip 挂账）+ 圆点行 `Row`（h=DOT_SIZE 定值）+
-//!   圆点 `Rect`×page_count（w=DOT_SIZE、h 随行）。app 经 `page_node`
+//!   圆点 `Rect`×page_count（w=DOT_SIZE、h 随行、radius = 边长的一半
+//!   → 一条抗锯齿圆角填充，画出来是圆）。app 经 `page_node`
 //!   向页容器填内容（GUI-8 launcher 接线面）。
 //! - **跟手**：DragMove 期 `Ui::set_offset(track)` 直写 ox（D31 Transform
 //!   路径免 relayout）；橡皮筋 ×0.5（首/末页越界侧 excess/2）。
@@ -65,6 +66,11 @@ pub const FLIP_VEL_PX_S: i32 = 500;
 
 /// 圆点边长（px）+ 圆点行 gap。
 const DOT_SIZE: u32 = 16;
+
+/// 圆点半径（px）= 边长的一半：圆角填充的半径在 paint 侧再按短边一半
+/// 夹取，所以这个值画出来是圆。建树与翻页换色两处同用——只写一处的话
+/// 换色那一次会把点摆回方的。
+const DOT_RADIUS: u16 = (DOT_SIZE / 2) as u16;
 
 /// 当前页圆点亮色（白）。
 pub const DOT_ON: berry_gfx::cmd::Color = berry_gfx::cmd::Color { r: 255, g: 255, b: 255 };
@@ -169,14 +175,15 @@ impl SwipePager {
     /// 建树挂接（§6 冻结）：parent 下建页行 + 圆点行；页宽 = 当前
     /// `ui.viewport()` 宽。返回**页行 track 节点**（app 可对其再
     /// `set_offset` 覆写——一般无需）。重复 attach = 再建一组（旧组
-    /// 节点仍活——v1 由 app 自管 remove；近帽测试口径按本方法计节点数）。
+    /// 节点仍活——v1 由 app 自管 remove；近帽测试口径按本方法计节点数），
+    /// 按新建的处理：页回 0、拖拽与在飞的吸附清空。整组建成了才落账——
+    /// 建树中途失败（NodeFull）时 pager 原样不动，仍指着原先那一组。
     pub fn attach<const N: usize>(
         &mut self,
         ui: &mut Ui<N>,
         parent: NodeId,
     ) -> Result<NodeId, UiError> {
         let (vp_w, _vp_h) = ui.viewport();
-        self.vp_w = vp_w;
         let track = ui.add(
             parent,
             ViewSpec {
@@ -190,7 +197,7 @@ impl SwipePager {
                 }),
             },
         )?;
-        self.track = track;
+        let mut pages = [None; SWIPE_PAGES_MAX as usize];
         for i in 0..self.page_count {
             let p = ui.add(
                 track,
@@ -205,7 +212,7 @@ impl SwipePager {
                     }),
                 },
             )?;
-            self.pages[i as usize] = Some(p);
+            pages[i as usize] = Some(p);
         }
         let dot_row = ui.add(
             parent,
@@ -220,6 +227,7 @@ impl SwipePager {
                 }),
             },
         )?;
+        let mut dots = [None; SWIPE_PAGES_MAX as usize];
         for i in 0..self.page_count {
             let d = ui.add(
                 dot_row,
@@ -227,16 +235,29 @@ impl SwipePager {
                     kind: ViewKind::Rect,
                     key: 0,
                     props: Props::Rect(RectProps {
-                        radius: 0,
+                        radius: DOT_RADIUS,
                         bg: if i == 0 { DOT_ON } else { DOT_OFF },
                         w: Some(DOT_SIZE),
                         h: None, // 随行（行 h=DOT_SIZE 定值 → 16×16）
                     }),
                 },
             )?;
-            self.dots[i as usize] = Some(d);
+            dots[i as usize] = Some(d);
         }
+        // 整组建成了才落账：建树中途失败（NodeFull）时 pager 原样不动——重新挂接
+        // 失败的 pager 仍指着旧的一组，页号与偏移镜像不破。
+        self.vp_w = vp_w;
+        self.track = track;
+        self.pages = pages;
+        self.dots = dots;
         self.ox = 0;
+        // 重新挂接按新建的处理：这里建的圆点亮的是第 0 个、ox 也归 0，页号、拖拽与
+        // 在飞的吸附一并清空——否则屏上是第 0 页而 `page()` 还报旧页，下一次翻页
+        // 一步跳到旧页 + 1。
+        self.page = 0;
+        self.dragging = false;
+        self.snap = None;
+        self.snap_paint_ns = None;
         self.attached = true;
         Ok(track)
     }
@@ -467,7 +488,7 @@ impl SwipePager {
             let bg = if i == self.page as usize { DOT_ON } else { DOT_OFF };
             let _ = ui.set_props(
                 d,
-                Props::Rect(RectProps { bg, w: Some(DOT_SIZE), h: None, radius: 0 }),
+                Props::Rect(RectProps { bg, w: Some(DOT_SIZE), h: None, radius: DOT_RADIUS }),
             );
         }
     }

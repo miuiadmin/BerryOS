@@ -1,19 +1,21 @@
-Type: standard
-Version: 1.0.0
-Status: current
-Updated: 2026-11-16
-
 # BerryDisplay-SoftwareLTPO-P1-v1.0：软件 LTPO 帧率仲裁
+
+Type: standard
+Status: current
+Updated: 2026-12-09
+Version: 1.0.1
+
+一句话说明：本规范为 [刷新率体系规范](刷新率体系规范-v1.0.md) 在 `vgpud` 软 LTPO 路径下的实现子规范，规定 1080×1920@60 QEMU/virtio-gpu 产品相的软 vblank 帧率仲裁与 `POWER_MODE` 四态执行细节；跨形态整机低功耗与熄屏门禁协同遵循 [手表低功耗与多形态电源管理规范](手表低功耗与多形态电源管理规范-v1.0.md)。
 
 ## 1. 范围
 
-本规格约束 1080×1920@60 QEMU/virtio-gpu 产品相的显示服务软 vblank 帧率仲裁：
+本规格作为 [刷新率体系规范](刷新率体系规范-v1.0.md) 的下位实现子规范，约束 1080×1920@60 QEMU/virtio-gpu 产品相 `vgpud` 显示服务的软 vblank 帧率仲裁：
 
-- VOTE 票面、SUBMIT 活跃度与 POWER_MODE 的聚合规则。
+- VOTE 票面、SUBMIT 活跃度与 `POWER_MODE` 四态（`NORMAL` / `DIM` / `AOD = 1Hz` 冻结帧 / `OFF = 0Hz` 撤拍停帧）的聚合规则，并与 `guifbd` 保持四态语义收敛。
 - 60→30→10→1Hz 的不活跃降档与提交即升档。
 - QEMU 不可硬件 mode-set 时的诚实边界。
 
-它不改变 present wire、HDI 权威、Berry Room 能力模型或 UI 引擎“产票不仲裁”的分工。
+它不改变 present wire、HDI 权威、Berry Room 能力模型或 UI 引擎「产票不仲裁」的分工；如与主规范 [刷新率体系规范](刷新率体系规范-v1.0.md) 冲突，以上位主规范为准。
 
 ## 2. 单源策略
 

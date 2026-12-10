@@ -466,11 +466,19 @@ def run_once(kernel: str, el0: bool = False) -> dict[str, int]:
         "-m", "128M", "-nographic", "-kernel", kernel,
     ]
     if el0:
-        if not ROOTFS.exists():
-            raise SystemExit("bench.py: rootfs.cpio 缺席——先 just build-user")
-        qemu_cmd += [
-            "-fw_cfg", f"name=opt/berry/rootfs,file={ROOTFS.resolve()}",
-        ]
+        # 卷递送同 dpg_boot：多卷产链（A1-3b 起恒 --split 32）的连续前缀 rootfs0..，
+        # 缺席回落单卷旧名。原先只递单卷旧名——rootfs.cpio 超过单卷帽时内核打
+        # `ROOTFS vmo=none`，这一腿永远等不到收尾标记。
+        vols = dpg_volumes()
+        if not vols[0].exists():
+            raise SystemExit("bench.py: rootfs 缺席（rootfs0.cpio 与 rootfs.cpio 都不在）——先 just build-user")
+        if len(vols) == 1:
+            qemu_cmd += ["-fw_cfg", f"name=opt/berry/rootfs,file={vols[0].resolve()}"]
+        else:
+            qemu_cmd += [
+                arg for i, vol in enumerate(vols)
+                for arg in ("-fw_cfg", f"name=opt/berry/rootfs{i},file={vol.resolve()}")
+            ]
     bench_re, done_re = (BENCH1_RE, DONE1_RE) if el0 else (BENCH_RE, DONE_RE)
     timeout = BOOT_TIMEOUT_EL0 if el0 else BOOT_TIMEOUT
 
@@ -1567,6 +1575,15 @@ def _l2_bad(tag: str, metrics: dict[str, int], base: dict[str, int]) -> list[str
     return bad
 
 
+def _dual_base_on(base_on: dict[str, int]) -> dict[str, int]:
+    """双跑（--trace-dual）对拍 on 家族用的基线：摘掉门控行。两臂都 sbench=False，
+    门控行（SBENCH_GATED）按设计不进收割面；而 on 家族文件恒全行（--icount
+    --update 落十行，--trace-dual --update 也保全门控行）——不摘的话 _l2_bad 把
+    门控行记成「从输出消失」，--trace-dual 恒红（门控行保全之后必红；2026-12-01
+    重烘指令数基线时实抓）。非门控行的缺席照旧由 _l2_bad 记红。"""
+    return {k: v for k, v in base_on.items() if k not in SBENCH_GATED}
+
+
 def selftest() -> int:
     """门禁自检（a-3 U4 纪律同款）——bench 对拍器自身的钉板（纯 host 零 QEMU）。
 
@@ -1744,11 +1761,21 @@ def selftest() -> int:
                   len(_l2_bad("t", {"a": 106, "z": 0}, base_l2)) == 1)
             check("l2: tol=0.05 下侧带外红（−6%，双向漂移都是指令流变化）",
                   len(_l2_bad("t", {"a": 94, "z": 0}, base_l2)) == 1)
+            # 门控行摘除（--trace-dual 对拍 on 家族）：门控行不进双臂收割面，不摘即被记成「从输出消失」。
+            gated = {"switch_pair": 327, "a": 100, "z": 0}
+            check("dual-base: 摘掉门控行", _dual_base_on(gated) == {"a": 100, "z": 0})
+            check("dual-base: 不摘时门控行被记成消失",
+                  any("switch_pair" in b and "消失" in b
+                      for b in _l2_bad("on", {"a": 100, "z": 0}, gated)))
+            check("dual-base: 摘后双臂对拍过",
+                  _l2_bad("on", {"a": 100, "z": 0}, _dual_base_on(gated)) == [])
+            check("dual-base: 非门控行的缺席照旧红",
+                  any("a" in b and "消失" in b
+                      for b in _l2_bad("on", {"z": 0}, _dual_base_on(gated))))
         finally:
             (BASELINE, BASELINE_ICOUNT, BASELINE_ICOUNT_OFF, RECEIPT_DIR,
              ICOUNT_TOL) = saved
             shutil.rmtree(RECEIPT_DIR, ignore_errors=True)
-
     # --- 10. 三镜迭代定值 live 对读（「改值三处同步」的宿主执法面） ---
     bench_rs = REPO / "kernel" / "src" / "bench.rs"
     bench1_rs = REPO / "user" / "bins" / "bench1" / "src" / "main.rs"
@@ -2217,13 +2244,15 @@ def main() -> None:
             print(f"bench.py: 基线缺席（{'、'.join(missing)}）——仅出表+帽；"
                   "`python3 tools/bench.py --trace-dual --update` 立双份")
             return
-        l2 = _l2_bad("on", metrics_on, base_on) + _l2_bad("off", metrics_off, base_off)
+        base_on_cmp = _dual_base_on(base_on)
+        l2 = _l2_bad("on", metrics_on, base_on_cmp) + _l2_bad("off", metrics_off, base_off)
         if l2:
             for b in l2:
                 print(f"bench.py: FAIL {b}", file=sys.stderr)
             raise SystemExit(1)
         print(f"bench.py: 双臂 L2 对拍过（ICOUNT_TOL={ICOUNT_TOL}，on/off "
-              f"两家族 {len(base_on) + len(base_off)} 项全在界内）")
+              f"两家族 {len(base_on_cmp) + len(base_off)} 项全在界内；on 家族的门控行 "
+              f"{'、'.join(sorted(SBENCH_GATED))} 不进双臂收割面，不在这里对）")
         return
     # --factor 默认 None（非 3.0）：default 值会淹没「显式传参」信号——上方
     # --rt 组合检测靠 None 区分「用户真传了 --factor」。

@@ -259,11 +259,25 @@ unsafe extern "C" fn berry_snprintf_impl(
 #[no_mangle]
 unsafe extern "C" fn berry_fprintf_impl(f: *mut FILE, fmt: *const c_char, grva: *const u64) -> c_int {
     let mut total: usize = 0;
+    let mut err: Option<crate::c_int> = None;
     let mut out = |bytes: &[u8]| {
-        crate::io::console_write(bytes);
-        total += bytes.len();
+        if err.is_some() {
+            return; // 已断链：后续片段不再发送
+        }
+        let (_, e) = crate::io::console_write_status(bytes);
+        match e {
+            None => total += bytes.len(),
+            Some(e) => err = Some(e),
+        }
     };
     let _ = f; // FILE* 不看：console 是唯一后端（fwrite 同理）
     unsafe { vformat(fmt, grva, 6, &mut out) };
-    total as c_int
+    match err {
+        Some(e) => {
+            crate::io::pipe_signal(e);
+            crate::set_errno(e);
+            -1 // C11：输出错误返负值
+        }
+        None => total as c_int,
+    }
 }

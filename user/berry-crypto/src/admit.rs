@@ -113,10 +113,14 @@ pub enum PolicyFileErr {
     MissingTier,
     /// tier 词未知（保守拒）。
     UnknownTier,
+    /// 重复键（tier 再现——TOML 里同表重复键非法；档位面不取「后者胜」：
+    /// 两个 tier 行的件在别的解析器手里是另一种读法）。
+    DupKey,
 }
 
-/// 策略件解析（`schema = 1` + `tier = "<档>"` 两键闭集；`#` 注释容许——
-/// ledger.rs 行形同款；语义判断单源在本，Python 不持第二份）。
+/// 策略件解析（`schema = 1` + `tier = "<档>"` 两键闭集，各至多一次——重复
+/// 即拒；`#` 注释容许——ledger.rs 行形同款；语义判断单源在本，Python 不持
+/// 第二份）。
 pub fn parse_policy(src: &[u8]) -> Result<Policy, PolicyFileErr> {
     use PolicyFileErr::*;
     if src.len() > POLICY_SRC_MAX {
@@ -161,6 +165,9 @@ pub fn parse_policy(src: &[u8]) -> Result<Policy, PolicyFileErr> {
                 saw_schema = true;
             }
             b"tier" => {
+                if tier.is_some() {
+                    return Err(DupKey); // 重复键：档位面不取「后者胜」
+                }
                 if val.len() < 2 || val[0] != b'"' || val[val.len() - 1] != b'"' {
                     return Err(BadLine);
                 }
@@ -1101,5 +1108,256 @@ mod tests {
                 "账本缺 lineage @ {p:?}"
             );
         }
+    }
+
+    // 12. 首见分支的拒面（2026-12-10 突变对拍补——原测试只走首见正路）：
+    //     顶签名是首见唯一的持钥证明；回声对账逐字节；lineage 帽与 app 帽
+    //     前检（纯函数不产半突变态）；本 id 已有记录时 app 帽不拦。
+    #[test]
+    fn tofu_first_seen_reject_faces() {
+        let sk1 = tkey(0x11);
+        let sk_dev = tkey(0x33);
+        let pk_dev = pk_of(&sk_dev);
+        // official 在册（锚 sk1）；dev-lin 未知 → 首见分支。
+        let official = lin("official", &[anchor(pk_of(&sk1), AnchorType::System)], 1);
+        let led = ledger_with(&[official], &[]);
+        let ctx = AdmitCtx { policy: Policy::Dev, replay_guard: true };
+        let bd = [0xA1; DIGEST_LEN];
+        let md = [0xB2; DIGEST_LEN];
+        let sig = envelope(&[sk_dev], DEV_LIN, 1, &bd, &md);
+        assert!(matches!(
+            admit(&ctx, &led, &face(Some(&sig), DEV_LIN)),
+            Verdict::Mutate { note: Note::TofuFirstSeen { gen: 1 }, .. }
+        ));
+        // (a) 顶签名 = 首见唯一的持钥证明：两摘要任一不符即拒。
+        for f in [
+            LoadFace { bap_digest: [0xA2; DIGEST_LEN], ..face(Some(&sig), DEV_LIN) },
+            LoadFace { manifest_digest: [0xB3; DIGEST_LEN], ..face(Some(&sig), DEV_LIN) },
+        ] {
+            assert_eq!(
+                admit(&ctx, &led, &f),
+                Verdict::Reject(Reason::Sig(SigErr::TopSigBad)),
+                "digest mismatch on first seen"
+            );
+        }
+        // (b) 信封 pk 换成没签过这封的钥（顶签名对不上换过的头）——首见
+        //     不把锚落给没证明持钥的钥。
+        let mut forged = sig.clone();
+        forged[8 + DEV_LIN.len() + 4] ^= 1;
+        assert_eq!(
+            admit(&ctx, &led, &face(Some(&forged), DEV_LIN)),
+            Verdict::Reject(Reason::Sig(SigErr::TopSigBad)),
+            "swapped pk on first seen"
+        );
+        // (c) 回声对账逐字节：信封 lineage ≠ manifest key_lineage 即拒——
+        //     异长（别家 lineage 的信封）与同长异字都拒，不落账、不建锚。
+        let cross = envelope(&[sk1], LIN, 1, &bd, &md);
+        let same_len = envelope(&[sk_dev], b"dev-l1n", 1, &bd, &md);
+        for s in [&cross, &same_len] {
+            assert_eq!(
+                admit(&ctx, &led, &face(Some(s), DEV_LIN)),
+                Verdict::Reject(Reason::Sig(SigErr::LineageEcho)),
+                "lineage echo must compare bytes"
+            );
+        }
+        // (d) 坏信封原样报信封族拒因（不升策略族、不 panic）。
+        assert_eq!(
+            admit(&ctx, &led, &face(Some(&sig[..sig.len() - 1]), DEV_LIN)),
+            Verdict::Reject(Reason::Sig(SigErr::BadLen))
+        );
+        let mut bad_magic = sig.clone();
+        bad_magic[0] ^= 1;
+        assert_eq!(
+            admit(&ctx, &led, &face(Some(&bad_magic), DEV_LIN)),
+            Verdict::Reject(Reason::Sig(SigErr::BadMagic))
+        );
+        // (e) lineage 帽前检：条目已满 → TooManyLineages。
+        let lins: Vec<LineageEntry> = (0..LINEAGES_MAX)
+            .map(|i| {
+                lin(&format!("lin-{i}"), &[anchor(pk_of(&tkey(0x60 + i as u8)), AnchorType::Tofu)], 0)
+            })
+            .collect();
+        let led_lins_full = ledger_with(&lins, &[]);
+        assert_eq!(
+            admit(&ctx, &led_lins_full, &face(Some(&sig), DEV_LIN)),
+            Verdict::Reject(Reason::Ledger(LedgerErr::TooManyLineages))
+        );
+        // (f) app 帽前检：记录已满且本 id 不在 → TooManyApps；本 id 已有
+        //     记录（不需新位）→ 照过，记录刷新、条数不变。
+        let apps: Vec<AppRecord> = (0..APPS_MAX)
+            .map(|i| app_rec(&format!("app-{i:02}"), [0; 32], AppSource::Builtin, 1, 0))
+            .collect();
+        let led_apps_full = ledger_with(&[official], &apps);
+        assert_eq!(
+            admit(&ctx, &led_apps_full, &face(Some(&sig), DEV_LIN)),
+            Verdict::Reject(Reason::Ledger(LedgerErr::TooManyApps))
+        );
+        let mut known = apps;
+        known[0] = app_rec("P3T", [0; 32], AppSource::Builtin, 7, 0);
+        let led_known = ledger_with(&[official], &known);
+        match admit(&ctx, &led_known, &face(Some(&sig), DEV_LIN)) {
+            Verdict::Mutate { ledger: nl, .. } => {
+                let r = nl.find_app(b"P3T").expect("record kept");
+                assert_eq!((nl.apps_len, r.pk, r.boots), (APPS_MAX, pk_dev, 8));
+            }
+            v => panic!("known id on a full app table should pass: {v:?}"),
+        }
+    }
+
+    // 13. 在册分支的突变面（同上补）：到达钥入锚集记 Tofu、帽满不追加
+    //     （水位仍推进）、到达钥已在锚集不重记；app 帽前检两态。
+    #[test]
+    fn registered_mutation_faces() {
+        let sk1 = tkey(0x11);
+        let sk2 = tkey(0x22);
+        let pk1 = pk_of(&sk1);
+        let pk2 = pk_of(&sk2);
+        let bd = [0xA1; DIGEST_LEN];
+        let md = [0xB2; DIGEST_LEN];
+        let ctx = AdmitCtx { policy: Policy::ProductLocked, replay_guard: true };
+        let sig12 = envelope(&[sk1, sk2], LIN, 2, &bd, &md);
+        let official = |anchors: &[Anchor]| lin("official", anchors, 1);
+        // (a) 一节点链 pk1→pk2：到达钥入锚集，记 Tofu（System 是系统件特权
+        //     通道的准入凭据——学来的锚不享受）。
+        let system = anchor(pk1, AnchorType::System);
+        let led = ledger_with(&[official(&[system])], &[]);
+        match admit(&ctx, &led, &face(Some(&sig12), LIN)) {
+            Verdict::Mutate { ledger: nl, .. } => {
+                let e = nl.find_lineage(LIN).unwrap();
+                let want = [system, anchor(pk2, AnchorType::Tofu)];
+                assert_eq!(e.anchors(), &want[..], "learned anchor is Tofu");
+                assert_eq!(e.gen_max, 2);
+            }
+            v => panic!("rotation should Mutate: {v:?}"),
+        }
+        // (b) 锚集已满 + 新到达钥：不追加、不 panic；水位仍推进；原锚集
+        //     不动。
+        let mut full: Vec<Anchor> =
+            (0..ANCHORS_MAX).map(|i| anchor(pk_of(&tkey(0x60 + i as u8)), AnchorType::Tofu)).collect();
+        full[0] = system;
+        let led_full = ledger_with(&[official(&full)], &[]);
+        match admit(&ctx, &led_full, &face(Some(&sig12), LIN)) {
+            Verdict::Mutate { note: Note::Verified { gen: 2 }, ledger: nl } => {
+                let e = nl.find_lineage(LIN).unwrap();
+                assert_eq!(e.anchors(), &full[..], "cap full: anchor set untouched");
+                assert_eq!(e.gen_max, 2, "cap full: watermark still advances");
+            }
+            v => panic!("rotation on a full anchor set should Mutate: {v:?}"),
+        }
+        // (c) 到达钥已在锚集：不重记。
+        let led_both = ledger_with(&[official(&[system, anchor(pk2, AnchorType::Tofu)])], &[]);
+        match admit(&ctx, &led_both, &face(Some(&sig12), LIN)) {
+            Verdict::Mutate { ledger: nl, .. } => {
+                assert_eq!(nl.find_lineage(LIN).unwrap().anchors_len, 2, "arrival key already anchored");
+            }
+            v => panic!("rotation to an anchored key should Mutate: {v:?}"),
+        }
+        // (d) app 帽前检两态（与首见分支同一道帽）。
+        let apps: Vec<AppRecord> = (0..APPS_MAX)
+            .map(|i| app_rec(&format!("app-{i:02}"), [0; 32], AppSource::Builtin, 1, 0))
+            .collect();
+        let led_full_apps = ledger_with(&[official(&[system])], &apps);
+        assert_eq!(
+            admit(&ctx, &led_full_apps, &face(Some(&sig12), LIN)),
+            Verdict::Reject(Reason::Ledger(LedgerErr::TooManyApps))
+        );
+        let mut known = apps;
+        known[0] = app_rec("P3T", pk1, AppSource::Builtin, 7, 0);
+        let led_known = ledger_with(&[official(&[system])], &known);
+        match admit(&ctx, &led_known, &face(Some(&sig12), LIN)) {
+            Verdict::Mutate { ledger: nl, .. } => {
+                let r = nl.find_app(b"P3T").unwrap();
+                assert_eq!((nl.apps_len, r.pk, r.boots), (APPS_MAX, pk2, 8));
+            }
+            v => panic!("known id on a full app table should pass: {v:?}"),
+        }
+    }
+
+    // 14. per-app 记录旧键刷新（同上补）：换钥后记录 pk 跟到链到达钥、
+    //     来源跟到本次装载、boot 计数 +1、ver 水位推进且不降。
+    #[test]
+    fn app_record_refresh() {
+        let sk1 = tkey(0x11);
+        let sk2 = tkey(0x22);
+        let pk1 = pk_of(&sk1);
+        let pk2 = pk_of(&sk2);
+        let sig12 = envelope(&[sk1, sk2], LIN, 2, &[0xA1; DIGEST_LEN], &[0xB2; DIGEST_LEN]);
+        let led = ledger_with(
+            &[lin("official", &[anchor(pk1, AnchorType::System)], 1)],
+            &[app_rec("P3T", pk1, AppSource::Builtin, 5, 1000)],
+        );
+        // dev 档：sideload 开；ver 0.2.0 → 2000。
+        let ctx = AdmitCtx { policy: Policy::Dev, replay_guard: true };
+        let f = LoadFace { ver: 2000, source: AppSource::Sideload, ..face(Some(&sig12), LIN) };
+        match admit(&ctx, &led, &f) {
+            Verdict::Mutate { ledger: nl, .. } => {
+                assert_eq!(nl.apps_len, 1);
+                let r = nl.find_app(b"P3T").unwrap();
+                assert_eq!(r.pk, pk2, "record pk follows the arrival key");
+                assert_eq!(r.source, AppSource::Sideload, "record source follows this load");
+                assert_eq!(r.boots, 6, "boot count +1");
+                assert_eq!(r.ver_max, 2000, "ver watermark advances");
+            }
+            v => panic!("reload should Mutate: {v:?}"),
+        }
+        // ver 回降：水位执法在位 = 拒；不在位 = 照过而水位不降。
+        let low = LoadFace { ver: 500, ..face(Some(&sig12), LIN) };
+        assert_eq!(admit(&ctx, &led, &low), Verdict::Reject(Reason::Ledger(LedgerErr::VerRollback)));
+        let no_guard = AdmitCtx { policy: Policy::Dev, replay_guard: false };
+        match admit(&no_guard, &led, &low) {
+            Verdict::Mutate { ledger: nl, .. } => {
+                let r = nl.find_app(b"P3T").unwrap();
+                assert_eq!(r.ver_max, 1000, "ver watermark never drops");
+            }
+            v => panic!("load without replay guard should Mutate: {v:?}"),
+        }
+    }
+
+    // 15. verify_signed 多节点链与回声字节面（同上补）：两节点链整链从锚
+    //     起逐节点验（第二节点坏也拒）；链头不在锚集（中段钥起）不见证；
+    //     回声对账逐字节（同长异字也拒）。
+    #[test]
+    fn verify_signed_multi_node_faces() {
+        let sk1 = tkey(0x11);
+        let sk2 = tkey(0x22);
+        let sk3 = tkey(0x33);
+        let pk1 = pk_of(&sk1);
+        let pk2 = pk_of(&sk2);
+        let pk3 = pk_of(&sk3);
+        let bd = [0xA1; DIGEST_LEN];
+        let md = [0xB2; DIGEST_LEN];
+        let head = [anchor(pk1, AnchorType::System)];
+        let sig123 = envelope(&[sk1, sk2, sk3], LIN, 2, &bd, &md);
+        match verify_signed(&head, LIN, &bd, &md, &sig123) {
+            Ok(ok) => {
+                assert_eq!((ok.pk, ok.chain_len, ok.gen), (pk3, 2, 2));
+                assert_eq!(ok.lineage(), LIN);
+            }
+            Err(r) => panic!("two-node chain should verify: {r:?}"),
+        }
+        // 第二节点 rot_sig 坏 → RotSigBad（每个节点都验，不止第一个）。偏移 =
+        // 头 8 + lineage + gen 4 + pk 32 + chain_len 1 + 首节点 96 + new_pk 32。
+        let mut bad_second = sig123.clone();
+        bad_second[8 + LIN.len() + 4 + 32 + 1 + 96 + 32] ^= 1;
+        assert_eq!(
+            verify_signed(&head, LIN, &bd, &md, &bad_second),
+            Err(Reason::Sig(SigErr::RotSigBad))
+        );
+        // 链头不是锚（锚集只有中段钥 pk2）：同一封两节点链不见证——链须
+        // 从锚起整条走，不从「链里出现过的钥」起走。
+        let mid = [anchor(pk2, AnchorType::Tofu)];
+        assert_eq!(
+            verify_signed(&mid, LIN, &bd, &md, &sig123),
+            Err(Reason::Sig(SigErr::RotSigBad))
+        );
+        // 对照：从 pk2 起的一节点链（pk2→pk3）由锚 pk2 见证。
+        let sig23 = envelope(&[sk2, sk3], LIN, 2, &bd, &md);
+        assert!(verify_signed(&mid, LIN, &bd, &md, &sig23).is_ok());
+        // 回声对账逐字节：同长异字也拒。
+        let one = envelope(&[sk1], LIN, 1, &bd, &md);
+        assert_eq!(
+            verify_signed(&head, b"officia1", &bd, &md, &one),
+            Err(Reason::Sig(SigErr::LineageEcho))
+        );
     }
 }

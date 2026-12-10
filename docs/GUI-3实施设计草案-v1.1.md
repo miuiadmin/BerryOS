@@ -1,5 +1,7 @@
 # GUI-3 实施设计草案 —— berry-ui 保留树 + 脏区引擎内核（视图 crate）
 
+> 【历史归档·2026-12-09 十维整顿标记】GUI-3 早期实施草案快照；现行渲染与视口规范见 [跨形态GUI与窗口输入基座标准](跨形态GUI与窗口输入基座标准-v1.0.md)。
+
 > 版本：**1.1**（v1.1）｜2026-11-06
 >
 > **v1.1 勘误（2026-11-06 视觉质量刀）**：soft 渲染已落 **8-bit straight-alpha 混合**（ARGB/A8/SmoothArgb）；本文早期「v1 无 alpha 无 blend」表述仅保留为 GUI-3 首刀历史前提。遮挡剔除安全性不变：**只有 Rect 叶计入遮挡源**，Image/Icon/Text/Circle 均不 opaque-cover。

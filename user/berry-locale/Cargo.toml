@@ -1,0 +1,18 @@
+[package]
+name = "berry-locale"
+version.workspace = true
+edition = "2021"
+# 桌面三件（2026-12-03，.agents/plans/2026-12-03-桌面三件实施计划-*.md）：语言与地区的纯数据面——地区目录
+# （ISO 3166-1 两字代码、简体中文与英文下的名称、名下的时区、默认时区、首选小时制）、界面文案
+# （键 → 两种语言各一列）、时刻写法（上下午字样与位置、十二/二十四小时制的换算与定夺）。表由
+# tools/genlocale.py 从入库的数据源烘出（时区数据快照、names.tsv、messages.tsv、生成器里手写的
+# 多时区国家默认时区），带 --check 漂移守卫与 --selftest，都挂 just test-host。家族形态照
+# berry-aiproto：cfg_attr(not(test), no_std)，零 unsafe、零依赖、零分配、零 IO。
+description = "BerryOS language and region tables: region directory with zones and default zones, UI messages, hour-cycle resolution and clock text"
+license = "Apache-2.0"
+
+[dependencies]
+
+[dev-dependencies]
+# 测试里核「地区名下的每个时区在时区规则表里都查得到」——两张表各自生成，交叉面只有这一处。
+berry-tzdb = { path = "../berry-tzdb" }

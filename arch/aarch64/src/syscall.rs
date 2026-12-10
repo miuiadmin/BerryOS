@@ -16,6 +16,8 @@ use crate::trap::TrapFrame;
 
 /// 未实现/未知 syscall 的统一返回（C 风格负数 = -ENOTSUP，ABI §8.2）。
 pub const ERR_NOT_SUPPORTED: i64 = -95;
+/// 进程级 syscall 位图/跳板门控拒绝（-EACCES，ABI §8.2）。
+pub const ERR_ACCESS_DENIED: i64 = -13;
 /// 派发表上界（含）：真 ABI 号 ≤0x87（0x86/0x87 信号面在册——A7-4），
 /// 0x88..0xFF 预留（0xFE/0xFF 调试槽已退役）。
 const NR_MAX: usize = 0xFF;
@@ -41,7 +43,7 @@ extern "C" fn sys_unimplemented(_tf: &mut TrapFrame) -> i64 {
 /// `debug_assert_eq!(sva & 0xFFF, 0)` 炸 + freeze 假设不成立（boot 标记
 /// 大面积缺）。仓内先例：mmu.rs `L1Table`/`L2Table`/`L3Table` 全族同款。
 #[repr(C, align(4096))]
-struct SyscallsTable([(Handler, u8); NR_MAX + 1]);
+pub(crate) struct SyscallsTable([(Handler, u8); NR_MAX + 1]);
 
 pub(crate) static mut SYSCALLS: SyscallsTable = SyscallsTable(
     [(sys_unimplemented as Handler, crate::kern_lock::SVC_CLASS_NONE); NR_MAX + 1],
@@ -69,6 +71,12 @@ pub fn install(nr: usize, h: Handler, class: u8) {
 /// 未知 / 未实现一律 [`ERR_NOT_SUPPORTED`]。
 pub fn dispatch(tf: &mut TrapFrame) -> i64 {
     let nr = tf.regs[0] as usize;
+    // API 1 防绕过守卫：在预缺页与取任何内核锁之前，按进程 syscall_mask 与
+    // 受信任 svc 跳板区间校验；未授权直接返回 -EACCES，零锁开销。
+    if !crate::check_svc_allow_gate(tf, nr) {
+        tf.regs[0] = ERR_ACCESS_DENIED as u64;
+        return ERR_ACCESS_DENIED;
+    }
     // S-3c c-2c slice 2b：SVC 入口按类分档（历史 = 全号无差别 svc_enter/exit
     // 大锁对）——类位集含 TABLE 位才取 KL（过渡态 KL-first，全局序 KL 最外
     // 不变），结构位集经 SVC_WINDOW 槽交 sched 预取；NONE 类零锁直达。
@@ -82,6 +90,12 @@ pub fn dispatch(tf: &mut TrapFrame) -> i64 {
         // 越界号：NONE 类零锁形态下无需入出口对，直接错误返回。
         (sys_unimplemented as Handler, crate::kern_lock::SVC_CLASS_NONE)
     };
+    // 入口钩子（kernel 注册，槽空 = 平凡跳过）：在取任何锁之前调——钩子里可以睡
+    // （EL0 调用方用户缓冲的预缺页：武装、睡、被唤，与 EL0 缺页探针同一条路）。
+    // SAFETY: 只读快照函数指针；set_svc_entry_hook 全在 boot 单线程期。
+    if let Some(hook) = unsafe { crate::SVC_ENTRY_HOOK } {
+        hook(tf);
+    }
     crate::kern_lock::svc_enter_class(class);
     let ret = h(tf);
     crate::kern_lock::svc_exit_class(class);
@@ -96,6 +110,16 @@ pub fn dispatch(tf: &mut TrapFrame) -> i64 {
     // 置位才展开对应旧查（先 TLB 等待后回卷驱动，与旧两连调同序）。每号省
     // 1 次 MRS tpidr 追链 + 1 次闩数组读。
     crate::tlbshoot::exit_checks();
+    // 忙核回收驱动点（2026-11-24）：退出回收的两条延迟队列（kernel
+    // `process::exit_reclaim_svc_tail`——REAPQ 至多 REAPQ_SVC_CHUNK 个 Task、
+    // HT_DRAINQ 至多 HT_DRAINQ_SVC_CHUNK 张表）——idle 与 yield 两处排水点在
+    // 常驻忙核上到不了。位置合同同下方的检查点：KL 与结构锁全放、IRQ 屏蔽；
+    // 放在上方 `exit_checks` 之后（本号自己落下的 TLB 回执闩先由它收割；
+    // 本钩子排水新落下的闩由 `ht_drain_flush_bounded` 尾部自收）。槽空 =
+    // 平凡跳过；槽 static 在 lib.rs 根（同上惯例位）。
+    if let Some(reap) = unsafe { crate::SVC_TAIL_REAP } {
+        reap();
+    }
     // G3-1b 落点①：syscall 返回边界检查点（草案 §8.C——svc_exit_class 毕 =
     // KL+结构锁全放；x0 写回是 TrapFrame 栈写不触共享结构，检查点在其前不
     // 违约）。`-> !` handler（0x33/0x36）不归，本尾对其不可达——不设检查点。

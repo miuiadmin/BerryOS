@@ -60,7 +60,7 @@ fn vspec(kind: ViewKind, props: Props) -> ViewSpec {
 fn text(fg: Color, scale: FontSize, bytes: &[u8]) -> Result<ViewSpec, UiError> {
     Ok(vspec(
         ViewKind::Text,
-        Props::Text(TextProps { style: TextStyle { fg, bg: None, scale }, text: TextBuf::new(bytes)? }),
+        Props::Text(TextProps { style: TextStyle { fg, bg: None, scale, px_size: 0 }, text: TextBuf::new(bytes)? }),
     ))
 }
 
@@ -129,23 +129,37 @@ pub fn dialog<const N: usize>(
     on_cancel: u32,
 ) -> Result<Dialog, UiError> {
     let root = overlay_stack(ui, parent, StackAlign::Center)?;
-    scrim_layer(ui, root, t)?;
-    let card = panel(ui, root, DIALOG_W)?;
-    let col = ui.add(
-        card,
-        vspec(ViewKind::Col, Props::Col(ColProps { gap: 16, w: Some(DIALOG_W), h: None, cross: CrossAlign::Start })),
-    )?;
-    let padded = ui.add(col, vspec(ViewKind::Pad, Props::Pad(pad_props(OVERLAY_PAD))))?;
-    let title_node = ui.add(padded, text(t.font_primary, FontSize::S24x48, title)?)?;
-    ui.set_a11y(title_node, berry_ui::ROLE_TEXT, title)?;
-    ui.add(padded, text(t.font_secondary, FontSize::S16x32, body)?)?;
-    let row = ui.add(
-        padded,
-        vspec(ViewKind::Row, Props::Row(RowProps { gap: 24, w: None, h: None, cross: CrossAlign::Center })),
-    )?;
-    button(ui, row, t, cancel_label, ButtonStyle::Outlined, on_cancel)?;
-    button(ui, row, t, confirm_label, ButtonStyle::Filled, on_confirm)?;
-    Ok(Dialog { node: root, on_confirm, on_cancel })
+    let res = (|| {
+        scrim_layer(ui, root, t)?;
+        let card = panel(ui, root, DIALOG_W)?;
+        let padded = ui.add(card, vspec(ViewKind::Pad, Props::Pad(pad_props(OVERLAY_PAD))))?;
+        let col = ui.add(
+            padded,
+            vspec(
+                ViewKind::Col,
+                Props::Col(ColProps {
+                    gap: 16,
+                    w: Some(DIALOG_W.saturating_sub(2 * OVERLAY_PAD)),
+                    h: None,
+                    cross: CrossAlign::Start,
+                }),
+            ),
+        )?;
+        let title_node = ui.add(col, text(t.font_primary, FontSize::S24x48, title)?)?;
+        ui.set_a11y(title_node, berry_ui::ROLE_TEXT, title)?;
+        ui.add(col, text(t.font_secondary, FontSize::S16x32, body)?)?;
+        let row = ui.add(
+            col,
+            vspec(ViewKind::Row, Props::Row(RowProps { gap: 24, w: None, h: None, cross: CrossAlign::Center })),
+        )?;
+        button(ui, row, t, cancel_label, ButtonStyle::Outlined, on_cancel)?;
+        button(ui, row, t, confirm_label, ButtonStyle::Filled, on_confirm)?;
+        Ok(Dialog { node: root, on_confirm, on_cancel })
+    })();
+    if res.is_err() {
+        let _ = ui.remove(root);
+    }
+    res
 }
 
 fn pad_props(all: u32) -> berry_ui::desc::PadProps {
@@ -172,21 +186,35 @@ pub fn menu<const N: usize>(
     on_pick_base: u32,
 ) -> Result<Menu, UiError> {
     let root = overlay_stack(ui, parent, StackAlign::Center)?;
-    scrim_layer(ui, root, t)?;
-    let card = panel(ui, root, MENU_W)?;
-    let col = ui.add(
-        card,
-        vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: Some(MENU_W), h: None, cross: CrossAlign::Start })),
-    )?;
-    let padded = ui.add(col, vspec(ViewKind::Pad, Props::Pad(pad_props(OVERLAY_PAD / 2))))?;
-    for (i, e) in entries.iter().enumerate() {
-        let row = ui.add(
+    let res = (|| {
+        scrim_layer(ui, root, t)?;
+        let card = panel(ui, root, MENU_W)?;
+        let padded = ui.add(card, vspec(ViewKind::Pad, Props::Pad(pad_props(OVERLAY_PAD / 2))))?;
+        let col = ui.add(
             padded,
-            vspec(ViewKind::Row, Props::Row(RowProps { gap: 12, w: None, h: Some(MENU_ROW_H), cross: CrossAlign::Center })),
+            vspec(
+                ViewKind::Col,
+                Props::Col(ColProps {
+                    gap: 0,
+                    w: Some(MENU_W.saturating_sub(OVERLAY_PAD)),
+                    h: None,
+                    cross: CrossAlign::Start,
+                }),
+            ),
         )?;
-        button(ui, row, t, e, ButtonStyle::Text, on_pick_base + i as u32)?;
+        for (i, e) in entries.iter().enumerate() {
+            let row = ui.add(
+                col,
+                vspec(ViewKind::Row, Props::Row(RowProps { gap: 12, w: None, h: Some(MENU_ROW_H), cross: CrossAlign::Center })),
+            )?;
+            button(ui, row, t, e, ButtonStyle::Text, on_pick_base + i as u32)?;
+        }
+        Ok(Menu { node: root, on_pick_base, len: entries.len() })
+    })();
+    if res.is_err() {
+        let _ = ui.remove(root);
     }
-    Ok(Menu { node: root, on_pick_base, len: entries.len() })
+    res
 }
 
 /// Toast 句柄（宿主帧拍轮询 [`toast_expired`]，到期 `ui.remove(node)`）。
@@ -210,13 +238,19 @@ pub fn toast<const N: usize>(
         parent,
         vspec(ViewKind::Card, Props::Card(CardProps { elevation: 3, corner_radius: OVERLAY_RADIUS })),
     )?;
-    let padded = ui.add(card, vspec(ViewKind::Pad, Props::Pad(pad_props(OVERLAY_PAD / 2))))?;
-    let txt = ui.add(padded, text(TOAST_FG, FontSize::S16x32, msg)?)?;
-    // Card 底色走 kind 默认（bg_comp）——toast 暗底由宿主层叠 TOAST_BG Rect
-    // 或 theme 收编后直载；v1 双层恒色对见模块头注豁免台账。
-    let _ = TOAST_BG;
-    ui.set_a11y(txt, berry_ui::ROLE_TEXT, msg)?;
-    Ok(Toast { node: card, text: txt, born_ms: now_ms })
+    let res = (|| {
+        let padded = ui.add(card, vspec(ViewKind::Pad, Props::Pad(pad_props(OVERLAY_PAD / 2))))?;
+        let txt = ui.add(padded, text(TOAST_FG, FontSize::S16x32, msg)?)?;
+        // Card 底色走 kind 默认（bg_comp）——toast 暗底由宿主层叠 TOAST_BG Rect
+        // 或 theme 收编后直载；v1 双层恒色对见模块头注豁免台账。
+        let _ = TOAST_BG;
+        ui.set_a11y(txt, berry_ui::ROLE_TEXT, msg)?;
+        Ok(Toast { node: card, text: txt, born_ms: now_ms })
+    })();
+    if res.is_err() {
+        let _ = ui.remove(card);
+    }
+    res
 }
 
 /// 到期判定（`born_ms + TOAST_TTL_MS <= now_ms`）。

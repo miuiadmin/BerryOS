@@ -74,15 +74,17 @@ impl DomainManager {
         DomainManager { work_apps: [0; 16], work_count: 0, work_uid_base: 2000 }
     }
 
-    /// 注册应用到工作域。
+    /// 注册应用到工作域。已在域内的应用重复注册恒 true——表满了也一样（它本来
+    /// 就在）；只有表满且是新应用才 false。
     pub fn register_work_app(&mut self, app_id: u32) -> bool {
+        if self.work_apps[..self.work_count].contains(&app_id) {
+            return true;
+        }
         if self.work_count >= self.work_apps.len() {
             return false;
         }
-        if !self.work_apps[..self.work_count].contains(&app_id) {
-            self.work_apps[self.work_count] = app_id;
-            self.work_count += 1;
-        }
+        self.work_apps[self.work_count] = app_id;
+        self.work_count += 1;
         true
     }
 
@@ -164,5 +166,72 @@ mod tests {
         assert!(p.allow_clipboard(&personal, Domain::Work));
         let work = ClipboardEntry { source_domain: Domain::Work, source_app: 100, classification: DataClass::Internal };
         assert!(!p.allow_clipboard(&work, Domain::Personal));
+    }
+
+    /// 工作域表的帽与重复注册：第 17 个应用拒；已在域内的应用表满后重复注册仍
+    /// 是 true（此前先查表满再查重——满了以后连自己人也报 false）；重复注册不占新位。
+    #[test]
+    fn work_table_caps_at_sixteen_and_stays_idempotent() {
+        let mut dm = DomainManager::new();
+        for app in 1..=16u32 {
+            assert!(dm.register_work_app(app), "第 {app} 个应用须入域");
+        }
+        assert!(!dm.register_work_app(99), "第 17 个应用：表满拒");
+        assert!(dm.register_work_app(3), "表满后已在域内的应用重复注册仍是 true");
+        assert_eq!(dm.domain_of(3), Domain::Work);
+        assert_eq!(dm.domain_of(99), Domain::Personal, "被拒的应用不属工作域");
+        let mut dm = DomainManager::new();
+        assert!(dm.register_work_app(7));
+        assert!(dm.register_work_app(7));
+        for app in 8..=22u32 {
+            assert!(dm.register_work_app(app), "重复注册没占位：第 {} 个仍入域", app - 7);
+        }
+        assert!(!dm.register_work_app(99));
+    }
+
+    /// DLP 全矩阵：三种分级 × 两个预置策略 × 两个方向，外加班次自造的两组策略把
+    /// 两个开关分开验。工作域读个人域不看分级；个人域读工作域须 Public 且开关开。
+    #[test]
+    fn dlp_matrix_covers_every_class_policy_and_direction() {
+        let classes = [DataClass::Public, DataClass::Internal, DataClass::Confidential];
+        for class in classes {
+            let personal = ClipboardEntry { source_domain: Domain::Personal, source_app: 1, classification: class };
+            let work = ClipboardEntry { source_domain: Domain::Work, source_app: 100, classification: class };
+            // 严格：两个方向都拦。
+            let strict = DlpPolicy::strict();
+            assert!(!strict.allow_clipboard(&personal, Domain::Work));
+            assert!(!strict.allow_clipboard(&work, Domain::Personal));
+            // 宽松：工作域可读个人域（任何分级）；个人域仍读不了工作域。
+            let moderate = DlpPolicy::moderate();
+            assert!(moderate.allow_clipboard(&personal, Domain::Work));
+            assert!(!moderate.allow_clipboard(&work, Domain::Personal));
+            // 个人域读工作域：只放 Public，且只看 personal_reads_work 这一个开关。
+            let outward = DlpPolicy { work_reads_personal: false, personal_reads_work: true };
+            assert_eq!(
+                outward.allow_clipboard(&work, Domain::Personal),
+                class == DataClass::Public,
+                "分级 {class:?}"
+            );
+            assert!(!outward.allow_clipboard(&personal, Domain::Work));
+            // 同域恒通，与策略和分级无关。
+            assert!(strict.allow_clipboard(&personal, Domain::Personal));
+            assert!(strict.allow_clipboard(&work, Domain::Work));
+        }
+    }
+
+    /// 域判定的边界：UID 恰在基址上属工作域、差一属个人域；基址是公开字段，改成
+    /// 别的值判定跟着走；没登记任何应用时所有应用都属个人域。
+    #[test]
+    fn domain_boundaries_follow_the_uid_base() {
+        let mut dm = DomainManager::new();
+        assert_eq!(dm.domain_of(200), Domain::Personal, "没登记：个人域");
+        dm.register_work_app(200);
+        assert_eq!(dm.domain_of(200), Domain::Work);
+        assert_eq!(dm.domain_of_uid(0), Domain::Personal);
+        assert_eq!(dm.ce_key_slot(u32::MAX), 1);
+        dm.work_uid_base = 5000;
+        assert_eq!(dm.domain_of_uid(4999), Domain::Personal);
+        assert_eq!(dm.domain_of_uid(5000), Domain::Work);
+        assert_eq!(dm.ce_key_slot(2000), 0, "基址抬高后 2000 回到个人域的密钥槽");
     }
 }

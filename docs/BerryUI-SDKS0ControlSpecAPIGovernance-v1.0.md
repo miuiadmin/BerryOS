@@ -1,10 +1,12 @@
 # BerryUI SDK-S0 控件规格与 API 治理基线
 
-> 版本：**1.0**｜2026-11-11
+> 版本：**1.1**｜2026-12-03（1.0：2026-11-11）
+>
+> 1.1 改了什么：门面 `berry_ui::sdk` 从一份没进编译面的地基线清单改成现役编译面的再导出（`user/berry-ui/src/sdk.rs` 编进 crate），账本随之改指门面；新增 `tools/sdk_ledger.py --sync`。
 >
 > 定位：SDK-S0 的现行规格。执行序权威 = [GUI框架地基路线-v1.20.md](GUI框架地基路线-v1.20.md)。本文把 GUI-15 的官方源研究结论落成两件事：BerryUI 控件规格模板、BerryUI SDK API 账本与机器门禁。
 >
-> 范围：`berry_ui::sdk` facade 与 BerryUI 控件规格流程。不修改 berry-ui 运行时行为，不新增 guest payload。
+> 范围：`berry_ui::sdk` facade 与 BerryUI 控件规格流程。门面只做再导出，不修改 berry-ui 运行时行为，不新增 guest payload。
 
 ---
 
@@ -31,7 +33,8 @@ tools/sdk_ledger.py
 运行：
 
 ```bash
-python3 tools/sdk_ledger.py --write   # intentional API change
+python3 tools/sdk_ledger.py --sync    # 门面增删名字之后：账本对齐门面
+python3 tools/sdk_ledger.py --write   # 重写本文的可用性矩阵
 python3 tools/sdk_ledger.py --check   # CI / just check
 ```
 
@@ -70,7 +73,7 @@ API Notes 是 rustdoc/用户文档单源
 Examples 必须能对应 host test 或 GUI8 标记
 ```
 
-首件：`docs/BerryUIControl-TextField-v1.0.md`。
+地基线首件：`docs/BerryUIControl-TextField-v1.0.md`。现役组件包的四份：[Scaffold](BerryUIControl-Scaffold-v1.0.md)、[TopAppBar](BerryUIControl-TopAppBar-v1.0.md)、[TabBar](BerryUIControl-TabBar-v1.0.md)、[FloatingTabBar](BerryUIControl-FloatingTabBar-v1.0.md)，总纲见 [BerryUI 组件包 shell](BerryUI-Shell组件包-v1.0.md)。
 
 ---
 
@@ -83,8 +86,8 @@ Examples 必须能对应 host test 或 GUI8 标记
 ```text
 id          berry_ui::sdk::<Name>
 kind        fn | type | const
-module      desc/diagnostic/layout/metrics/theme/text_input/widgets/crate/sdk
-since       刀片标签（F2/F4/C1/L1/...）；crate semver 后续升档
+module      desc/layout/metrics/theme/pattern/shell/swipe/step/text_edit/hit/frame/damage/crate/vector/sdk
+since       刀片标签（F2/F4/C1/L1/...；S3 = 2026-12-03 账本改指现役编译面时入账）；crate semver 后续升档
 channel     in-tree（crates-io 后续 add-only）
 capability  none（当前 BerryUI facade 不直接授予系统能力）
 owner       berry-ui
@@ -101,6 +104,15 @@ breaking    数组；每条破坏性变更必须有 successor
 experimental 可以调整，但必须保持规格与账本同批更新
 ```
 
+门面与账本的对齐：
+
+```text
+门面是编进 crate 的模块：名字写错编译不过，账本与门面不会再各说各话
+--sync 只动账本：门面有、账本没有的名字补一条（种类按源码定义推断，规格与稳定性按来源模块取）
+             门面没有的名字摘掉；同名而来源模块变了的条目按新入账重写
+已有条目的其余字段（since、spec、stability、breaking）--sync 不碰，手工维护
+```
+
 ---
 
 ## §4 生成矩阵
@@ -111,193 +123,177 @@ experimental 可以调整，但必须保持规格与账本同批更新
 
 | API | kind | since | channel | stability | spec |
 |---|---|---|---|---|---|
-| `berry_ui::sdk::A11yRegion` | type | SEM-A1 | in-tree | experimental | `docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md` |
-| `berry_ui::sdk::AlertDialog` | type | TRI-CONTROLS-2 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::AppBar` | type | F4 | in-tree | stable | `docs/BerryUI-F4组件第一版-v1.1.md` |
+| `berry_ui::sdk::ACTIONS_MAX` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::APP_BAR_BACK` | const | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::Action` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
 | `berry_ui::sdk::Axis` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::Badge` | type | TRI-CONTROLS-3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::BoxConstraints` | type | LAYOUT-L4 | in-tree | experimental | `docs/BerryUI-LAYOUTL4BoxConstraintsIntrinsicBoundary-v1.0.md` |
-| `berry_ui::sdk::Button` | type | F4 | in-tree | stable | `docs/BerryUI-F4组件第一版-v1.1.md` |
-| `berry_ui::sdk::ButtonEmphasis` | type | TRI-CONTROLS-5 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::Card` | type | F4 | in-tree | stable | `docs/BerryUI-F4组件第一版-v1.1.md` |
-| `berry_ui::sdk::Checkbox` | type | TRI-CONTROLS-1 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::Chip` | type | TRI-CONTROLS-3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::ChipKind` | type | TRI-CONTROLS-3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::CircleProps` | type | GUI-6 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::ClipProps` | type | C1-clipping | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::BAR_GAP_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::BAR_ICON_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::BAR_PAD_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::BLEED_MAX` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::BOTTOM_BAR_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::BottomAppBar` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::BottomBar` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::BottomBarSpec` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::ButtonProps` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::ButtonStyle` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::CardProps` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::CheckProps` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::ChipProps` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::ColProps` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::ColorPair` | type | DESIGN-D2 | in-tree | experimental | `docs/BerryDesign-D2TokenPairContract-v1.0.md` |
-| `berry_ui::sdk::ColorPairToken` | type | DESIGN-D2 | in-tree | experimental | `docs/BerryDesign-D2TokenPairContract-v1.0.md` |
-| `berry_ui::sdk::ColorScheme` | type | DESIGN-D2 | in-tree | experimental | `docs/BerryDesign-D2TokenPairContract-v1.0.md` |
-| `berry_ui::sdk::ColorSchemePreference` | type | DESIGN-D2 | in-tree | experimental | `docs/BerryDesign-D2TokenPairContract-v1.0.md` |
-| `berry_ui::sdk::Constraints` | type | L1 | in-tree | stable | `docs/BerryUI-L1LocalConstraintsAdaptiveSlot-v1.0.md` |
-| `berry_ui::sdk::ContextMenu` | type | TRI-CONTROLS-7 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::ContextMenuOutcome` | type | TRI-CONTROLS-7 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::ContrastLevel` | type | DESIGN-D2 | in-tree | experimental | `docs/BerryDesign-D2TokenPairContract-v1.0.md` |
+| `berry_ui::sdk::Coverage` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::CrossAlign` | type | L1 | in-tree | stable | `docs/BerryUI-L1LocalConstraintsAdaptiveSlot-v1.0.md` |
-| `berry_ui::sdk::DATE_PICKER_YEAR_MAX` | const | TRI-CONTROLS-6 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::DATE_PICKER_YEAR_MIN` | const | TRI-CONTROLS-6 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::DOT_OFF` | const | TRI-CONTROLS-5 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::DOT_ON` | const | TRI-CONTROLS-5 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::DatePicker` | type | TRI-CONTROLS-6 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::DatePickerValue` | type | TRI-CONTROLS-6 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::Density` | type | F3 | in-tree | stable | `docs/BerryDesign-F3主题与基元-v1.0.md` |
-| `berry_ui::sdk::DialogAction` | type | TRI-CONTROLS-2 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::EmptyIconSource` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::EmptyState` | type | F4 | in-tree | stable | `docs/BerryUI-F4组件第一版-v1.1.md` |
-| `berry_ui::sdk::FLIP_VEL_PX_S` | const | TRI-CONTROLS-5 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::FieldMessage` | type | TRI-CONTROLS-8 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::FieldMessageKind` | type | TRI-CONTROLS-8 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::FlexBasis` | type | LAYOUT-L6a | in-tree | experimental | `docs/BerryUI-LAYOUTL6aFlexSpecAlgebra-v1.0.md` |
-| `berry_ui::sdk::FlexEntry` | type | L2 | in-tree | stable | `docs/BerryUI-LAYOUTL6aFlexSpecAlgebra-v1.0.md` |
-| `berry_ui::sdk::FlexSpec` | type | LAYOUT-L6a | in-tree | experimental | `docs/BerryUI-LAYOUTL6aFlexSpecAlgebra-v1.0.md` |
-| `berry_ui::sdk::FocusDir` | type | C1 | in-tree | stable | `docs/BerryUI-C1ComponentFocusNavigation-v1.0.md` |
-| `berry_ui::sdk::FocusEntry` | type | C1 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::FocusOp` | type | C1 | in-tree | stable | `docs/BerryUI-C1ComponentFocusNavigation-v1.0.md` |
-| `berry_ui::sdk::FontSource` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::Grid` | type | TRI-CONTROLS-1 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
+| `berry_ui::sdk::DIALOG_PAD_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::DIALOG_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::DamageSet` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::Density` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::DesignScale` | type | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
+| `berry_ui::sdk::Dialog` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::DialogSpec` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::DividerProps` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::DragReorder` | type | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::Drawer` | type | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::FAB_MARGIN_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::FLEX_MAP_MAX` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::FLOATING_BAR_MARGIN_BOT_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::FLOATING_BAR_MARGIN_X_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::FONT_SCALE_DEFAULT` | const | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
+| `berry_ui::sdk::FONT_SCALE_MAX` | const | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
+| `berry_ui::sdk::FONT_SCALE_MIN` | const | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
+| `berry_ui::sdk::FabSpec` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::FixedStep` | type | S3 | in-tree | stable | `docs/GUI-6实施设计草案-v1.0.md` |
+| `berry_ui::sdk::FloatingTabBar` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::FontFamily` | type | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
 | `berry_ui::sdk::GridProps` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::HitDumpEntry` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::IconButton` | type | D3 | in-tree | experimental | `docs/BerryUI-AppBarD3-v1.0.md` |
+| `berry_ui::sdk::HIT_TRANSPARENT_MAX` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::ICON_SZ` | const | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
 | `berry_ui::sdk::IconProps` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::IconSource` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::IconSource` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::ImageProps` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::InteractionState` | type | F3 | in-tree | stable | `docs/BerryDesign-F3主题与基元-v1.0.md` |
-| `berry_ui::sdk::KEYED_DEPTH_MAX` | const | RUN-K1 | in-tree | experimental | `docs/BerryUI-RUNK1KeyedReApplyLifecycle-v1.0.md` |
-| `berry_ui::sdk::KeyRoute` | type | GUI-T1 | in-tree | experimental | `docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md` |
-| `berry_ui::sdk::LONG_PRESS_NS` | const | TRI-CONTROLS-7 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::LayoutDumpEntry` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::LayoutStat` | type | L1 | in-tree | stable | `docs/BerryUI-L1LocalConstraintsAdaptiveSlot-v1.0.md` |
-| `berry_ui::sdk::ListDetail` | type | L3 | in-tree | stable | `docs/BerryUI-L3TransposedContainerFlexListDetail-v1.0.md` |
-| `berry_ui::sdk::ListDetailSpec` | type | L3 | in-tree | stable | `docs/BerryUI-L3TransposedContainerFlexListDetail-v1.0.md` |
-| `berry_ui::sdk::ListItem` | type | F4 | in-tree | stable | `docs/BerryUI-F4组件第一版-v1.1.md` |
-| `berry_ui::sdk::ListTile` | type | D3 | in-tree | experimental | `docs/BerryUI-AppBarD3-v1.0.md` |
-| `berry_ui::sdk::ListTileSpec` | type | D3 | in-tree | experimental | `docs/BerryUI-AppBarD3-v1.0.md` |
-| `berry_ui::sdk::LoadingIndicator` | type | TRI-CONTROLS-1 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::LongPressGesture` | type | TRI-CONTROLS-7 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::LongPressOutcome` | type | TRI-CONTROLS-7 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::Menu` | type | TRI-CONTROLS-2 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::MenuItemSpec` | type | TRI-CONTROLS-2 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::MonospaceTextMetrics` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::InputKind` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::InputProps` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::Insets` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::ItemState` | type | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::KeyAct` | type | S3 | in-tree | stable | `docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md` |
+| `berry_ui::sdk::LISTITEM_H` | const | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::LISTITEM_PAD_X` | const | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::LISTITEM_RADIUS` | const | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::LIST_ITEM_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::ListItem` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::ListItemSpec` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::MAX_NODES` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::MSG_MAX` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::Msg` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::MsgBuf` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::NAV_ICON_BACK` | const | OH-SHELL | in-tree | stable | `docs/Berry设备平台-OpenHarmonyShell-v1.1.md` |
-| `berry_ui::sdk::NAV_ICON_BACK_ACTIVE` | const | OH-SHELL | in-tree | stable | `docs/Berry设备平台-OpenHarmonyShell-v1.1.md` |
-| `berry_ui::sdk::NAV_ICON_HOME` | const | OH-SHELL | in-tree | stable | `docs/Berry设备平台-OpenHarmonyShell-v1.1.md` |
-| `berry_ui::sdk::NAV_ICON_HOME_ACTIVE` | const | OH-SHELL | in-tree | stable | `docs/Berry设备平台-OpenHarmonyShell-v1.1.md` |
-| `berry_ui::sdk::NAV_ICON_TASK` | const | OH-SHELL | in-tree | stable | `docs/Berry设备平台-OpenHarmonyShell-v1.1.md` |
-| `berry_ui::sdk::NAV_ICON_TASK_ACTIVE` | const | OH-SHELL | in-tree | stable | `docs/Berry设备平台-OpenHarmonyShell-v1.1.md` |
-| `berry_ui::sdk::NAV_STACK_MAX` | const | TRI-CONTROLS-7 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::NavEvent` | type | TRI-CONTROLS-7 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::NavStack` | type | TRI-CONTROLS-7 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::NavigationIconSource` | type | OH-SHELL | in-tree | stable | `docs/Berry设备平台-OpenHarmonyShell-v1.1.md` |
+| `berry_ui::sdk::NavButton` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::NavHost` | type | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::NavPage` | type | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::NavStack` | type | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::NavigationBar` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
 | `berry_ui::sdk::NodeId` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::OverlaySurface` | type | TRI-CONTROLS-2 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::PULL_REFRESH_DRAG_DIV` | const | TRI-CONTROLS-9 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.10.md` |
-| `berry_ui::sdk::PULL_REFRESH_PHASE_NS` | const | TRI-CONTROLS-9 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.10.md` |
-| `berry_ui::sdk::PULL_REFRESH_SETTLE_NS` | const | TRI-CONTROLS-9 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.10.md` |
+| `berry_ui::sdk::Orientation` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::PANEL_RADIUS_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::PERMILLE_MAX` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::PRESS_MAP_MAX` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::PadProps` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::PanelProps` | type | F4 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::ProgressIndicator` | type | TRI-CONTROLS-1 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
+| `berry_ui::sdk::Pager` | type | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
+| `berry_ui::sdk::ProgressProps` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::ProgressStyle` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::ProportionalTextMetrics` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::Props` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::PullRefresh` | type | TRI-CONTROLS-9 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.10.md` |
-| `berry_ui::sdk::PullRefreshEvent` | type | TRI-CONTROLS-9 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.10.md` |
-| `berry_ui::sdk::PullRefreshPhase` | type | TRI-CONTROLS-9 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.10.md` |
-| `berry_ui::sdk::PullRefreshSpec` | type | TRI-CONTROLS-9 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.10.md` |
-| `berry_ui::sdk::Radio` | type | TRI-CONTROLS-1 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::RadiusToken` | type | F3 | in-tree | stable | `docs/BerryDesign-F3主题与基元-v1.0.md` |
-| `berry_ui::sdk::ReapplyStat` | type | RUN-K1 | in-tree | experimental | `docs/BerryUI-RUNK1KeyedReApplyLifecycle-v1.0.md` |
-| `berry_ui::sdk::RectI` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::PtrEvent` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::RADIUS_SCALE_DEFAULT` | const | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
+| `berry_ui::sdk::RADIUS_SCALE_MAX` | const | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
+| `berry_ui::sdk::RADIUS_SCALE_MIN` | const | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
+| `berry_ui::sdk::ROLE_BUTTON` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::ROLE_IMAGE` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::ROLE_LIST_ITEM` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::ROLE_TEXT` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::ROLE_TOGGLE` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::RectProps` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::Refresh` | type | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
 | `berry_ui::sdk::RowProps` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::SEGMENTED_MAX` | const | TRI-CONTROLS-3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::SEM_ACTION_ACTIVATE` | const | SEM-A1 | in-tree | experimental | `docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md` |
-| `berry_ui::sdk::SEM_ACTION_ADJUST` | const | SEM-A1 | in-tree | experimental | `docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md` |
-| `berry_ui::sdk::SEM_ACTION_FOCUS` | const | SEM-A1 | in-tree | experimental | `docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md` |
-| `berry_ui::sdk::SEM_ACTION_TEXT_EDIT` | const | SEM-A1 | in-tree | experimental | `docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md` |
-| `berry_ui::sdk::SEM_LABEL_MAX` | const | SEM-A1 | in-tree | experimental | `docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md` |
-| `berry_ui::sdk::SEM_MAX` | const | SEM-A1 | in-tree | experimental | `docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md` |
-| `berry_ui::sdk::SEM_STATE_CHECKED` | const | SEM-A1 | in-tree | experimental | `docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md` |
-| `berry_ui::sdk::SEM_STATE_DISABLED` | const | SEM-A1 | in-tree | experimental | `docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md` |
-| `berry_ui::sdk::SEM_STATE_SELECTED` | const | TRI-CONTROLS-3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::SETTLE_DERIVE_MAX` | const | RUN-K1 | in-tree | experimental | `docs/BerryUI-RUNK1KeyedReApplyLifecycle-v1.0.md` |
-| `berry_ui::sdk::SNAP_DUR_NS` | const | TRI-CONTROLS-5 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::SWIPE_PAGES_MAX` | const | TRI-CONTROLS-5 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::SafeInsets` | type | TRI-CONTROLS-1 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::Scaffold` | type | F4 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.12.md` |
-| `berry_ui::sdk::ScrollView` | type | F4 | in-tree | stable | `docs/BerryUI-F4组件第一版-v1.1.md` |
-| `berry_ui::sdk::ScrollViewAxis` | type | TRI-CONTROLS-4 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::SearchField` | type | TRI-CONTROLS-3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::Section` | type | TRI-CONTROLS-1 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::SegmentedControl` | type | TRI-CONTROLS-3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::SegmentedItemSpec` | type | TRI-CONTROLS-3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::SemEntry` | type | SEM-A1 | in-tree | experimental | `docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md` |
-| `berry_ui::sdk::Sheet` | type | TRI-CONTROLS-2 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::Slider` | type | TRI-CONTROLS-1 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::SlotVariant` | type | L1 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::SpacingToken` | type | F3 | in-tree | stable | `docs/BerryDesign-F3主题与基元-v1.0.md` |
-| `berry_ui::sdk::StateColors` | type | F3 | in-tree | stable | `docs/BerryDesign-F3主题与基元-v1.0.md` |
-| `berry_ui::sdk::Stepper` | type | TRI-CONTROLS-3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::StrokeToken` | type | F3 | in-tree | stable | `docs/BerryDesign-F3主题与基元-v1.0.md` |
+| `berry_ui::sdk::SNACKBAR_BG` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::SNACKBAR_FG` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::SNACKBAR_MARGIN_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::SNACKBAR_TTL_NS` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::SNAP_PAINT_MIN_NS` | const | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::SOFT_RENDER_HEAVY_PX` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::SUBTITLE_EXTRA_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::SUBTITLE_GAP_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::Scaffold` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::ScaffoldSpec` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::ScrollProps` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::SearchBar` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::SearchBarSpec` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::Seg` | type | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::Sheet` | type | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::Snackbar` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::StackAlign` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::StackProps` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::SwipeItem` | type | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
 | `berry_ui::sdk::SwipePager` | type | TRI-CONTROLS-5 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::Switch` | type | F4 | in-tree | stable | `docs/BerryUI-F4组件第一版-v1.1.md` |
-| `berry_ui::sdk::TABS_MAX` | const | TRI-CONTROLS-1 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::TEXT_AREA_LINES_MAX` | const | TRI-CONTROLS-10 | in-tree | experimental | `docs/BerryUI-TriPlatformControls-v1.10.md` |
-| `berry_ui::sdk::TEXT_INPUT_MAX` | const | GUI-T1 | in-tree | experimental | `docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md` |
-| `berry_ui::sdk::TEXT_PICKER_MAX` | const | TRI-CONTROLS-3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::TEXT_WRAP_MAX` | const | LAYOUT-L5 | in-tree | experimental | `docs/BerryUI-LAYOUTL5PerNodeBoxTextWrap-v1.0.md` |
-| `berry_ui::sdk::TabBarStyle` | type | TRI-CONTROLS-1 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::TabItemSpec` | type | TRI-CONTROLS-1 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::Tabs` | type | TRI-CONTROLS-1 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::TextArea` | type | TRI-CONTROLS-10 | in-tree | experimental | `docs/BerryUI-TriPlatformControls-v1.10.md` |
-| `berry_ui::sdk::TextAreaSpec` | type | TRI-CONTROLS-10 | in-tree | experimental | `docs/BerryUI-TriPlatformControls-v1.10.md` |
+| `berry_ui::sdk::TABS_MAX` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::TAB_GAP_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::TEXT_INLINE` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::TOPBAR_H` | const | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::TOP_APP_BAR_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::TabBar` | type | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::TabItem` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::TabSlot` | type | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::Tabs` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
 | `berry_ui::sdk::TextBuf` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::TextField` | type | GUI-T1 | in-tree | experimental | `docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md` |
-| `berry_ui::sdk::TextFieldSlots` | type | TRI-CONTROLS-8 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::TextFieldSlotsSpec` | type | TRI-CONTROLS-8 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::TextFieldSpec` | type | GUI-T1 | in-tree | experimental | `docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md` |
-| `berry_ui::sdk::TextInputEdit` | type | GUI-T1 | in-tree | experimental | `docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md` |
-| `berry_ui::sdk::TextInputKeyOp` | type | GUI-T1 | in-tree | experimental | `docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md` |
-| `berry_ui::sdk::TextInputKind` | type | GUI-T1 | in-tree | experimental | `docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md` |
-| `berry_ui::sdk::TextInputOutcome` | type | GUI-T1 | in-tree | experimental | `docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md` |
-| `berry_ui::sdk::TextInputState` | type | GUI-T1 | in-tree | experimental | `docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md` |
-| `berry_ui::sdk::TextMetrics` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::TextPicker` | type | TRI-CONTROLS-3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
+| `berry_ui::sdk::TextEm` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::TextMetrics` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::TextProbe` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::TextProps` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::TextScale` | type | DESIGN-D2 | in-tree | experimental | `docs/BerryDesign-D2TokenPairContract-v1.0.md` |
-| `berry_ui::sdk::TextSelection` | type | GUI-T1 | in-tree | experimental | `docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md` |
+| `berry_ui::sdk::TextScratch` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::TextStyle` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::TextVariant` | type | F4 | in-tree | stable | `docs/BerryUI-F4组件第一版-v1.1.md` |
-| `berry_ui::sdk::TextWrapEntry` | type | LAYOUT-L5 | in-tree | experimental | `docs/BerryUI-LAYOUTL5PerNodeBoxTextWrap-v1.0.md` |
 | `berry_ui::sdk::Theme` | type | F3 | in-tree | stable | `docs/BerryDesign-D2TokenPairContract-v1.0.md` |
-| `berry_ui::sdk::ThemeColors` | type | F3 | in-tree | stable | `docs/BerryDesign-F3主题与基元-v1.0.md` |
-| `berry_ui::sdk::ThemeMetrics` | type | F3 | in-tree | stable | `docs/BerryDesign-F3主题与基元-v1.0.md` |
-| `berry_ui::sdk::TimePicker` | type | TRI-CONTROLS-6 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::TimePickerValue` | type | TRI-CONTROLS-6 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::Toast` | type | TRI-CONTROLS-2 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::TypographyToken` | type | F3 | in-tree | stable | `docs/BerryDesign-F3主题与基元-v1.0.md` |
+| `berry_ui::sdk::TitleAlign` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::ToggleProps` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::Tokens` | type | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::TopAppBar` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::TopAppBarSpec` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::Trailing` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::Type` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::TypeRole` | type | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
+| `berry_ui::sdk::TypeToken` | type | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
 | `berry_ui::sdk::Ui` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::UiError` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::UiMain` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::ViewKind` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::ViewSpec` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::WidgetContext` | type | F4 | in-tree | stable | `docs/BerryUI-F4组件第一版-v1.1.md` |
-| `berry_ui::sdk::a11y_region_roundtrip` | fn | SEM-A1 | in-tree | experimental | `docs/BerryUI-SEMA1SemanticTreeSidecar-v1.0.md` |
-| `berry_ui::sdk::column` | fn | F4 | in-tree | stable | `docs/BerryUI-F4组件第一版-v1.1.md` |
-| `berry_ui::sdk::contrast_meets` | fn | DESIGN-D2 | in-tree | experimental | `docs/BerryDesign-D2TokenPairContract-v1.0.md` |
-| `berry_ui::sdk::contrast_ratio_centi` | fn | DESIGN-D2 | in-tree | experimental | `docs/BerryDesign-D2TokenPairContract-v1.0.md` |
-| `berry_ui::sdk::days_in_month` | fn | TRI-CONTROLS-6 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::divider` | fn | F4 | in-tree | stable | `docs/BerryUI-F4组件第一版-v1.1.md` |
-| `berry_ui::sdk::focus_key_intent` | fn | C1 | in-tree | stable | `docs/BerryUI-C1ComponentFocusNavigation-v1.0.md` |
-| `berry_ui::sdk::icon` | fn | F4 | in-tree | stable | `docs/BerryUI-F4组件第一版-v1.1.md` |
-| `berry_ui::sdk::image` | fn | TRI-CONTROLS-5 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.7.md` |
-| `berry_ui::sdk::ime_overlap_px` | fn | GUI-T1 | in-tree | experimental | `docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md` |
-| `berry_ui::sdk::key_route` | fn | GUI-T1 | in-tree | experimental | `docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md` |
-| `berry_ui::sdk::resolve_color_scheme` | fn | DESIGN-D2 | in-tree | experimental | `docs/BerryDesign-D2TokenPairContract-v1.0.md` |
-| `berry_ui::sdk::row` | fn | F4 | in-tree | stable | `docs/BerryUI-F4组件第一版-v1.1.md` |
-| `berry_ui::sdk::slot_variant` | fn | L1 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::text` | fn | F4 | in-tree | stable | `docs/BerryUI-F4组件第一版-v1.1.md` |
-| `berry_ui::sdk::text_key_intent` | fn | GUI-T1 | in-tree | experimental | `docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md` |
+| `berry_ui::sdk::VoteBallot` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::badge` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::body_font` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::bottom_app_bar` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::bottom_sheet` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::density_for` | fn | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::dialog` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::divider` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::drag_slop_px_for` | fn | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
+| `berry_ui::sdk::flex` | fn | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::floating_tab_bar` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::install` | fn | S3 | in-tree | stable | `.agents/plans/2026-11-29-桌面文字与图标渲染体系改造计划.md` |
+| `berry_ui::sdk::list_item` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::navigation_bar` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::progress` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::records` | fn | S3 | in-tree | stable | `.agents/plans/2026-11-29-桌面文字与图标渲染体系改造计划.md` |
+| `berry_ui::sdk::scaffold` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::scratch` | fn | S3 | in-tree | stable | `.agents/plans/2026-11-29-桌面文字与图标渲染体系改造计划.md` |
+| `berry_ui::sdk::scrim` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::search_bar` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::snackbar` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::snackbar_expired` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::spacer` | fn | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::stack` | fn | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
+| `berry_ui::sdk::switch` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::tabs` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::tint` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::title_font` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::top_app_bar` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
+| `berry_ui::sdk::vp` | fn | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 
 <!-- END generated:sdk-availability -->
 
@@ -333,7 +329,7 @@ facade 与账本双向 100% 对拍
 ## §6 非目标
 
 ```text
-不治理 berry-ui root re-exports 与 embedder 内部面
+不治理没经门面再导出的 berry-ui root 名字与 embedder 内部面
 不发布 crates.io 新版本
 不引入运行时反射/API 注册表
 不自动解析 Rust doc
@@ -350,5 +346,6 @@ facade 与账本双向 100% 对拍
 - 依据：`research/GUI-15-官方SDK与UI架构一手源深研-2026-11.md`
 - OpenHarmony `.d.ts` `@since/@syscap/@deprecated+@useinstead` 证据：`reference/sdk-ui/cache/openharmony-interface-sdk-js`
 - WinUI spec→docs→Gallery 流程证据：`reference/sdk-ui/cache/microsoft-ui-xaml-specs`
-- 首件控件规格：`docs/BerryUIControl-TextField-v1.0.md`
+- 地基线首件控件规格：`docs/BerryUIControl-TextField-v1.0.md`
+- 门面改指现役编译面的决策：`.agents/notes/implemented/2026-12-03-界面SDK门面与账本改指现役编译面.md`
 - GUI-T1 实施规格：`docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md`

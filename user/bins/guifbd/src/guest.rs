@@ -31,7 +31,7 @@
 //! 只死自己 + `FBSERVE ok` 缺失 = smoke FAIL loud 兜底）。
 //!
 //! 段③（GUI-2 消费侧首刀）：present/hdi 域**服务端真身**——serve 循环
-//! 升格三路（present→hdi→console 确定性轮询，全 EAGAIN 才
+//! 四路（wm→present→hdi→console 确定性轮询，全 EAGAIN 才
 //! `berry_object_wait_many` 并等〔wm 面刀起第四路 + n=4——见下方批B 段
 //! 复活注〕；deadline = min(下次软 vsync 点,
 //! now+10s) **进调用本身**——parked 应答不靠醒后补查，最迟迟答 = 一个
@@ -102,7 +102,8 @@
 //! 不透明键 0xFF——guifbd blit 是无透明语义的原样字节拷，已呈现即不透
 //! 明；批C 真 ARGB 生产者落地时由该刀翻转补键规则）/ 带重放（CPU blit
 //! 毕、vgpu 钩子前，SERVICE→SYSTEM 序，A==0 跳写）；带缓存 boot 一次性
-//! 堆分配（`band_cache_bytes` 4MiB 门，失败禁用带面零回归——**绝不能入
+//! 堆分配（`band_cache_bytes` 门 = 4MiB 堆 − 256KiB 保留额〔留给 fbinfo 页与
+//! 开机面〕，失败禁用带面零回归——**绝不能入
 //! Srv/栈：guifbd 栈仅 32KiB**）。标记 `BANDC ok` / `BANDR ok` 各恰一次
 //! （one-shot latch）。wm 客户端面曾**收线**（批B 对抗审查 CONFIRMED：
 //! dup(WMD_CLI_DUP) 与 launcher/gfxdemo/[ui] apps 同属一条 ChannelEnd，
@@ -116,6 +117,7 @@
 //! 因果与合同见 plan .agents/plans/2026-11-17-wm订阅私有通道RPC面.md。
 
 use berry_exec::{FB_VA, VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_STRIDE, VIRTIO_MMIO_VA};
+use berry_bootlog::FOLLOW_V2_HDR_BYTES;
 use berry_fbcon::font::{self, GLYPH_H};
 use berry_fbcon::render::{Fbcon, PixelFormat};
 use berry_guiproto as gp;
@@ -124,8 +126,8 @@ use berry_sys::{
     berry_channel_recv, berry_channel_send, berry_clock_read, berry_event_create,
     berry_handle_close, berry_object_signal, berry_object_wait_many, berry_object_wait_one,
     berry_thread_sleep, berry_vmo_commit, berry_vmo_create, berry_vmo_get_phys, berry_vmo_get_size,
-    berry_vmo_read, berry_vmo_write, Handle, BERRY_ERR_AGAIN, BERRY_ERR_BUSY,
-    BERRY_ERR_TIMEDOUT, CLOCK_MONOTONIC, SIGNAL_READABLE, SIGNAL_WRITABLE,
+    berry_vmo_read, berry_vmo_write, classify_send, Handle, BERRY_ERR_AGAIN, BERRY_ERR_BUSY,
+    BERRY_ERR_TIMEDOUT, CLOCK_MONOTONIC, SIGNAL_READABLE, SIGNAL_WRITABLE, SendOutcome,
 };
 // B1-b/c：协议 crate（九命令 encode/parse——B1-a 冻结）+ 传输 crate
 // （RingLayout/publish/used + mmio 表 + INDIRECT 位——vblk 先例）+ 本 crate
@@ -133,16 +135,36 @@ use berry_sys::{
 use berry_gpuproto as vgp;
 use berry_virtio as vio;
 use guifbd::{
-    attach_entry, backend_from_handoff, band_cache_bytes, band_replay_plan, batch_resps_ok,
-    chain_put, classify_surface, frame_flush_batch, plan_bands, rects_clip_into, replay_rows_u32,
-    Backend, BandPlan, ChainEnt, SurfaceClass, BAND_H_CAP, BAND_SLOTS, CHAIN_MAX, ACMD_OFF,
-    ACMD_SZ, AIND_OFF, ARESP_OFF, CMD_OFF, DMA_BUF_OFF, DMA_RING_OFF, FLUSH_RECT_MAX,
-    FRAME_CMD_MAX, IND_OFF, RESP_CAP, RESP_OFF,
+    attach_entry, await_verdict, backend_from_handoff, band_cache_bytes, band_cache_rows,
+    band_ink_bit, band_replay_plan, batch_resps_ok, chain_put, class_reads_table, classify_surface,
+    compose_row_u32, fg_app_count, fg_edge_to_edge_ink, frame_flush_batch, ink_rgb_for,
+    pack_ink_px, plan_band_carve, plan_bands, plan_targets, point_in_any, rects_clip_into,
+    replay_rows_u32, table_lagging, under_cov_clear, under_cov_full, under_cov_set, AwaitVerdict,
+    Backend, BandCarve, BandPlan, ChainEnt, ClipScratch, SurfaceClass, ACMD_OFF, ACMD_SZ,
+    AIND_OFF, ARESP_OFF, BAND_ROWS_MIN, BAND_SLOTS, CHAIN_MAX, CLIP_OUT_MAX, CMD_OFF, DMA_BUF_OFF,
+    DMA_RING_OFF, FLUSH_RECT_MAX, FRAME_CMD_MAX, IND_OFF, RESP_CAP, RESP_OFF, UNDER_COV_WORDS,
 };
+// 开机双模式（契约 2026-11-30）：splash 开机面（bootface）与 verbose 文字面
+// （bootlog）——纯面与胶水都在 lib 的两个模块里，本文件只做接线。
+use guifbd::bootface::{blend_px, boot_over, ns_to_ms, DirtyRects, FbInfo, Phase, Reveal as RevealStep, Splash};
+use guifbd::bootlog::{BootLog, StopWhy, LINE_OFF, LINE_ON};
+use berry_progface::State as ShaperState;
 
 /// 批矩形帽互钉：lib 批形状常量 = wire damage 帽（两 crate 均冻结——值
 /// 漂移即编译炸响，防线在编译期非运行期）。
 const _: () = assert!(gp::DAMAGE_MAX == FLUSH_RECT_MAX);
+
+// 带缓存门所依的堆容量与 berry-libc 实堆连死（两处真源）：lib `BAND_CACHE_HEAP` 在宿主测试面
+// 只能钉数值（berry-libc 按目标门控、宿主拿不到），本模块只在 musl 构建里编——berry-libc 换档
+// （heap-4m → 别的）而不改 lib 即构建红。门 = 堆 − 保留额，门等于整堆时 1920 宽的 verbose 文字面
+// 起不来（2026-12-01）。
+const _: () = assert!(guifbd::BAND_CACHE_HEAP == berry_libc::alloc::HEAP_SIZE);
+// 保留额账里 op=8 跟随缓冲那一项（lib 宿主测试按 berry-bootlog
+// `FOLLOW_V2_HDR_BYTES + KLOG_BUF_DATA` 算）与胶水真值同数：glue 的
+// `KLOG_BUF_LEN` 漂了这里先红。
+const _: () = assert!(guifbd::bootlog::KLOG_BUF_LEN
+    == FOLLOW_V2_HDR_BYTES + guifbd::bootlog::KLOG_BUF_DATA);
+const _: () = assert!(guifbd::bootlog::KLOG_DATA_MAX == 16 * 16 * 1024);
 
 // 链接种子（fsmgr 同款）：rlib/LTO 按需保留——无引用则 berry-libc 的 crt0
 // （含 `_start`）不进链接；`#[used]` 防死码消除。
@@ -212,6 +234,82 @@ const CC_MIN_N: u32 = 3;
 const CON_FG: (u8, u8, u8) = (0xFF, 0xFF, 0xFF);
 const CON_BG: (u8, u8, u8) = (0x00, 0x00, 0x00);
 
+// —— 契约 C6 新鲜度暂缓（2026-11-27 GUI 根修第一轮）——
+// 窗表是「通知到了再异步拉」的快照：wmd 建窗先广播 Table 事件再答 CREATE，
+// 应用拿到 wid 时事件早已在订阅通道里、guifbd 也早排过它；新窗首帧 SUBMIT 这一拍
+// 快照里还没有它的现实主因是「拉表在途」（wmd 慢应答）——首帧比建窗晚 34 到 91 ms
+// 才到，拉表往返一般 1 ms 上下，平时走不到；另一形是通知恰在本拍 wm 排水**之后**
+// 才到（窄窗）。对「wid 不在快照」的提交先暂缓（不上屏也不丢），表应答到手即重分类。
+// 暂缓**只在表确实可能滞后时续等**（三个条件任一成立：已排到 Table 通知
+// 还没发拉表〔dirty〕、拉表在途〔inflight〕、帧入途后还没过完一轮 wm 排水
+// 〔grace——覆盖「事件在通道里、本拍还没排到」那一拍；只在 `tick_latch` 用，入途拍
+// 的门不传它，见 S10〕）；三者皆无 = 快照就是通道里的全部真相，wid 仍不在表 = 窗不存在
+// → 当场按 Hidden 呈现，不占在途槽、不压别人的帧（窗被销而进程仍在渲染的形——每帧都走
+// 到这里，续等会把 present 单飞事务占满、启动器 8 秒帽到 fail→park；驳斥者 a6）。
+// 帽 500 ms 只是 wmd 不应答时的保险，正常形等不到它。
+/// 暂缓帽（帽到仍不在表 = Hidden；实测等待见 `guifbd: await-table` 行）。
+const AWAIT_TABLE_CAP_NS: u64 = 500 * 1_000_000;
+/// 暂缓期复查步长（表应答到达由 wait 集叫醒，步长只是兜底）。
+const AWAIT_TABLE_STEP_NS: u64 = 2 * 1_000_000;
+/// 开机面自证两行的等待量（纳秒）：揭幕收尾后等 DESKTOP 终态记录入账的上限。
+const PROOF_WAIT_NS: u64 = 800 * 1_000_000;
+// —— 契约 S10 表新鲜度门（2026-11-27 GUI 根修第二轮后半 PR-1）——
+// 上面那条暂缓只护「wid 不在表」的帧；「wid 在表、表却已经旧了」原先没有防护：应用关掉之后 wmd 广播
+// Table，启动器查表、重画、提交整帧；显示服务的拉表往返（TABLE_GET 发出到快照应答）如果比启动器的
+// 这一拍长（诊断镜像实测：通知到 → 发拉表 +0.6 ms → 启动器整帧入显示服务时拉表仍在途、快照仍是销窗前
+// 那张 → 快照应答 +13.7 ms；集成镜像 int-02 竖屏八开扫掠八次里一次），启动器整帧就按旧表算遮挡集——
+// 刚被销掉的应用窗还在遮挡集里，内容带整段被裁掉，屏上留着应用的旧画面。
+// 门的不变量：**显示服务拿遮挡集裁任何一帧的时候，手里的表不旧于该帧入队之前 wmd 已经发布的表。**
+// 落地：入途拍表可能滞后（lib `table_lagging`）且这一帧的分类要看表（lib `class_reads_table`）→
+// 帧照常收下、token 照常应答，只走暂缓管线（`await_table`，与 C6 同一条路）：`tick_latch` 每拍按
+// lib `await_verdict` 裁，表新鲜即按新快照呈现、帽到（同 `AWAIT_TABLE_CAP_NS`）拿手里的表呈现。
+// **不许改成「表不新鲜就不收 present 面」**：wmd 中继 present 请求是阻塞的（gui-wmd relay 模块头，
+// 应答不归 wmd 不回 serve），显示服务扣着一条中继请求不应答，wmd 就排不到它的 TABLE_GET——
+// 互等到帽到点。**不变量第二条：拉表请求须先于 token 应答发出。**客户端拿到 token 紧随其后的是
+// FRAME_CALLBACK，经 wmd 中继到显示服务（这一帧没呈现就 park 在这里）；拉表请求若排在 token
+// 应答之后，中继先占住 wmd，wmd 排不到 TABLE_GET——扣住的帧等表就是等 wmd、wmd 在等这一帧。
+// 拉表请求先发，wmd 每轮顶的 sweep_evt 就先答表、再去中继 FRAME_CALLBACK。同理**入途帧到 latch 拍
+// 不再过门**：入途拍已过门，入途拍之后表只会更新、不会更旧，按入途拍的表呈现已满足不变量。
+// 服务环 wm 排 present 之前：通道里已有的通知先排到、拉表先发出。服务环「wm 排水 EAGAIN → present
+// 收帧」之间若被抢占，通知恰好落在那一次排水的 EAGAIN 之后、启动器的整帧已经进了 present 通道——
+// 入途拍看到的 dirty/inflight 都是 0，这一拍仍会被当成表新鲜。所以 `poll_present` 收到 SUBMIT 之后、
+// 处理之前**再排一遍 wm 事件通道**（非阻塞 recv，只在 Active 态）：这条 SUBMIT 入队之前 wmd 已发布的
+// 通知此时必在通道里，排到 Table 通知即 dirty、门扣住，并**当场 `wm_pull`**（非阻塞 send，dirty 且
+// 没有在途拉表才发）——再排一遍只排水不发拉表的话，答完 token 到回环顶 `wm_pull` 之间若显示服务被
+// 抢占，启动器紧随 token 的 FRAME_CALLBACK 会经 wmd 中继先到并 park，wmd 排不到显示服务的
+// TABLE_GET，互等到 500 ms 帽、TakeCap 拿销窗前的旧表呈现，整帧按旧表裁（工装实测：门扣住的帧答完
+// token 后让出 2 ms，三靴 36 张关窗后截屏 10 张旧画面，门扣住的 16 次全走 why=cap 566 到 570 ms；
+// 拉表先发后同工装三靴 36 张零旧画面，门扣 18 次全走 why=gate 3.8 到 5.3 ms）；拉表请求先于 token
+// 应答进 wmd 队列，这一拍被抢占也只是一条先到的 TABLE_GET 等着它。多排到了东西就先走一拍 `tick_latch`
+// （快照应答可能已把在途帧裁成空集并置为即拍——PR-2——先让它按原序呈现，再处理手里的 SUBMIT，与
+// 服务环「wm 排 present 之前」同序）。每次 SUBMIT 多一次非阻塞 recv，排到通知多一次非阻塞 send，
+// 不阻塞、不等；表新鲜时零可见差异。残余（未造形、未验）：这里的 `wm_pull` 若撞 EBUSY（wmd 侧通道
+// 满）留拍到回环顶重试，那一拍若又被中继占住，同一条互等仍到帽——通道每轮回环顶排空，撞满要先有
+// 一串通知在排水之后同一瞬挤进来。
+/// `guifbd: wid gone` 行帽：窗已摘或已隐藏的在途帧，表到手那一拍当场按空集呈现（PR-2）；相机 10 fps
+/// 在窗被销之后每秒十帧，靴内很快用尽。
+const DIAG_GONE_LINES: u32 = 32;
+/// P5 COMMIT 面在诊断行里的 surface_id 标记（wire 无 surface 域）。
+const SID_P5: u32 = u32::MAX;
+// —— 提交路径诊断行帽（有帽不刷屏；系统面前若干帧逐帧、非系统面前若干帧
+// 逐帧、每个非系统面帧之后跟看若干帧系统面——回答「应用帧之后谁又写了屏」）——
+const DIAG_SYS_FRAMES: u32 = 24;
+const DIAG_APP_FRAMES: u32 = 96;
+const DIAG_AFTER_APP: u32 = 12;
+const DIAG_TABLE_UPDATES: u32 = 24;
+/// `guifbd: await-table` 行帽（每次暂缓的收尾打一行；窗被销而进程仍渲染的
+/// 形每帧一行，不加帽 67 秒 132 行——驳斥者 a6）。
+const DIAG_AWAIT_LINES: u32 = 16;
+/// `await-table … why=gate` 单独行帽：表新鲜度门扣住的帧是本轮主修，不能被上面那顶与
+/// `why=fresh` 共用的帽淹没（相机在前台时 `why=fresh` 一秒内就用完 16 行，之后门扣住的
+/// 帧在串口上不可见——读码驳斥者 P3）。gate 行从这顶帽走，不占 `DIAG_AWAIT_LINES`。
+const DIAG_GATE_LINES: u32 = 8;
+/// `PANELARB stop` / `PANELARB resume` 证据行合计帽：这两行按仲裁裁决逐帧打，
+/// 动画应用（相机 10 fps）每帧各一行——GUI 根修第二轮实测相机在前台的一靴
+/// 170 秒里 4465 行、占整靴串口七成以上。帽满即静默，仲裁裁决与调度不变；
+/// `PANELARB sw` / `keep` / `lfc` / `nog` / `rej` 是变更触发行，不在帽内。
+const DIAG_ARB_LINES: u32 = 96;
+
 /// 抽样读单像素（界内坐标）——裸指针 `read_volatile`，见模块头（避开
 /// Fbcon 的 slice 借用）。
 fn px(stride: usize, x: usize, y: usize) -> u32 {
@@ -221,15 +319,14 @@ fn px(stride: usize, x: usize, y: usize) -> u32 {
     unsafe { core::ptr::read_volatile((FB_VA as usize + off) as *const u32) }
 }
 
-/// 兼容档带几何单源（AppCompat 裁剪 + [`Srv::band_replan`] fallback 底带
-/// 共此——批B 前散在 blit_and_sample 内联）。几何镜像 launcher 实值单源：
-/// big 档 band_top=117px = appshell scene.rs:34 OH_STATUS_H 39vp×
-/// OH_DENSITY(:31)=3、band_bot=135px = desktop.rs:151 NAV_BAR_H_BIG；紧凑
-/// 档 44/44px = scene.rs:130 紧凑 44 / desktop.rs:146 NAV_KEY_PX=44。互指
-/// 防漂移——改值须与 launcher 真源双侧同步。满档判据同源 vp>=600×1800。
+/// 兼容档带几何（AppCompat 裁剪 + [`Srv::band_replan`] fallback 底带共此）。两条带的高与
+/// launcher 建带窗、桌面画态同一个真源 `berry_guiproto::display_spec`（2026-12-03 横屏适配；
+/// 此前这里与 launcher 各写一份常量互指）：真机档竖屏 117/135px、横屏 72/120px、调试档 44/44px。
+/// band_bot 两处都在用（fallback 底带高、APP 主体的导航带常量）。
+/// wm 面接入后带集以窗表里的状态栏窗与导航带窗为准（[`plan_bands`]）。
 fn band_geometry(w: usize, h: usize) -> (usize, usize) {
-    let big = w >= 600 && h >= 1800;
-    if big { (117, 135) } else { (44, 44) }
+    let spec = berry_guiproto::display_spec(w as u32, h as u32);
+    (spec.status_h() as usize, spec.nav_h() as usize)
 }
 
 /// 快照表项零值（WmFace 定容数组初始化——count 前缀外恒零，非语义面）。
@@ -246,6 +343,33 @@ fn wm_entry_zero() -> gp::WmEntry {
         z: 0,
         flags: 0,
     }
+}
+
+/// 诊断行拼片的定长字节写手（`core::fmt::Write` 对 `&mut [u8]` 没有直接
+/// 实现——只有 `&mut W where W: Write` 的泛型实现——自带一个；无堆）。
+struct ByteBuf<'a> {
+    buf: &'a mut [u8],
+    n: usize,
+}
+
+impl core::fmt::Write for ByteBuf<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.n + s.len();
+        if end > self.buf.len() {
+            return Err(core::fmt::Error);
+        }
+        self.buf[self.n..end].copy_from_slice(s.as_bytes());
+        self.n = end;
+        Ok(())
+    }
+}
+
+/// 诊断行拼片：把「槽号 类型:x,y+w+h 」写进定长字节缓冲，返回写入字节数。
+fn write_rect(out: &mut [u8], slot: usize, tag: &str, r: &gp::Rect) -> usize {
+    use core::fmt::Write as _;
+    let mut w = ByteBuf { buf: out, n: 0 };
+    let _ = write!(w, "{}{}:{},{}+{}+{} ", slot, tag, r.x, r.y, r.w, r.h);
+    w.n
 }
 
 /// 蜂格全对拍：字形 GLYPH_H×8 位图逐像素（bit = glyph[y] & (0x80>>x)，
@@ -280,17 +404,83 @@ fn now_ns() -> u64 {
     t
 }
 
+/// fb 窗字节切片（开机面绘制器 `Renderer` 的入参面）。SAFETY: 与 `px()`/
+/// blit 的裸写同款——Fbcon 持有的 `&mut` 借用与裸指针读写并存是本文件既有
+/// 形制（ramfb DRAM、单线程独占、调用点不在 Fbcon 方法内）；长度 = 跨距×高
+/// （与 main 的 fb 切片同源构造）。
+fn fb_bytes(stride: usize, h: usize) -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(FB_VA as *mut u8, stride * h) }
+}
+
+/// fb 窗像素切片（verbose 文字面画家的入参面；跨距按像素）。SAFETY: 同
+/// [`fb_bytes`]；FB_VA 页对齐、跨距是 4 的倍数（packed 执法），u32 对齐成立。
+fn fb_pixels(stride: usize, h: usize) -> &'static mut [u32] {
+    unsafe { core::slice::from_raw_parts_mut(FB_VA as *mut u32, (stride / 4) * h) }
+}
+
+/// 帧缓冲写自验三步（FBW；只在生产形旗为假时跑——开机双模式契约 §8）：
+/// ①clear 双相位差分（bg0→抽样==pack(bg0)→bg1→同点复验——防「写没生效
+/// 读回恒旧」的 buddy 双写假绿）；②put_str("AB\nCD") 蜂格全对拍（字形
+/// 位图逐像素，MSB=最左列——font 模块约定）；③scroll_up(1) 后行移对拍
+/// （memmove 路径 + 滚出空行=bg）。全过才打 `FBW ok w= h= cells=x`
+/// （stdout = console 发端，vblk `VBLK ok` 同款）。任一步失败 park。
+fn fbw(con: &mut Fbcon, w: usize, h: usize, stride: usize, fmt: PixelFormat) {
+    let bg0 = (0x00u8, 0x00u8, 0x80u8); // 深蓝
+    let bg1 = (0x00u8, 0x00u8, 0x00u8); // 黑
+    let fg = (0xFFu8, 0xFFu8, 0xFFu8); // 白
+    let (cw, chh) = (con.cols() * 8, con.rows() * 16);
+    let pts = [
+        (1usize, 1usize), (cw - 2, 1), (1, chh - 2), (cw - 2, chh - 2),
+        (cw / 2, chh / 2), (cw / 4, chh / 4), (3 * cw / 4, 3 * chh / 4),
+    ];
+    // ① clear 双相位差分。
+    con.clear(bg0);
+    for &(x, y) in &pts {
+        if px(stride, x, y) != fmt.pack(bg0.0, bg0.1, bg0.2) {
+            eprintln!("guifbd: fill phase0 mismatch @{},{}", x, y);
+            berry_libc::park();
+        }
+    }
+    con.clear(bg1);
+    for &(x, y) in &pts {
+        if px(stride, x, y) != fmt.pack(bg1.0, bg1.1, bg1.2) {
+            eprintln!("guifbd: fill phase1 mismatch @{},{}", x, y);
+            berry_libc::park();
+        }
+    }
+    // ② put_str 蜂格全对拍（glyph blit 路径）：A(0,0) B(1,0) '\n'→C(0,1) D(1,1)。
+    con.put_str("AB\nCD", fg, bg1);
+    for (col, row, ch) in [(0usize, 0usize, b'A'), (1, 0, b'B'), (0, 1, b'C'), (1, 1, b'D')] {
+        if !cell_ok(stride, fmt, col, row, ch, fg, bg1) {
+            eprintln!("guifbd: glyph cell mismatch '{}' @{},{}", ch as char, col, row);
+            berry_libc::park();
+        }
+    }
+    // ③ scroll_up(1)：原次行上移对拍（滚出空行 = 最近 bg = bg1）。
+    con.scroll_up(1);
+    if !cell_ok(stride, fmt, 0, 0, b'C', fg, bg1) || !cell_ok(stride, fmt, 1, 0, b'D', fg, bg1) {
+        eprintln!("guifbd: scroll mismatch");
+        berry_libc::park();
+    }
+    println!("FBW ok w={} h={} cells={}x{}", w, h, con.cols(), con.rows());
+}
+
 /// 应答 send（无随行 handle 面；EBUSY → wait WRITABLE 重臂重验，绝不
-/// 空转——gui-inputd `send_rep` 同款）。
+/// 空转——gui-inputd `send_rep` 同款；对端 DEAD 丢掉这条应答即返——
+/// client 先死不杀服务，分类单源 `classify_send`；其余错码自陷）。
 fn send_rep(h: Handle, rep: &[u8]) {
     loop {
         let s = berry_channel_send(h, rep.as_ptr(), rep.len(), core::ptr::null(), 0);
-        if s == 0 {
-            return;
-        }
-        if s != BERRY_ERR_BUSY {
-            println!("guifbd: send 失败 {}", s);
-            trap();
+        match classify_send(s) {
+            SendOutcome::Queued => return,
+            // 对端 DEAD：无人能再收，应答丢弃即返（自陷 = 单个死 client
+            // 杀死常驻服务）。
+            SendOutcome::PeerGone => return,
+            SendOutcome::Fatal(_) => {
+                println!("guifbd: send 失败 {}", s);
+                trap();
+            }
+            SendOutcome::Busy => {}
         }
         let mut obs = 0u64;
         let _ = berry_object_wait_one(h, SIGNAL_WRITABLE, now_ns() + SEND_REARM_NS, &mut obs);
@@ -303,12 +493,20 @@ fn send_rep(h: Handle, rep: &[u8]) {
 fn send_rep_handles(h: Handle, rep: &[u8], hs: &[Handle]) {
     loop {
         let s = berry_channel_send(h, rep.as_ptr(), rep.len(), hs.as_ptr(), hs.len());
-        if s == 0 {
-            return;
-        }
-        if s != BERRY_ERR_BUSY {
-            println!("guifbd: send 失败 {}", s);
-            trap();
+        match classify_send(s) {
+            SendOutcome::Queued => return,
+            // 对端 DEAD：内核判 DEAD **先于** take——随行句柄仍在**本表**
+            //（归还别名已从 held 表摘出、fence 是新建件，别处不再持有），
+            // 不逐个 close 即泄漏表槽；收完即返，不自陷。
+            SendOutcome::PeerGone => {
+                close_all(hs);
+                return;
+            }
+            SendOutcome::Fatal(_) => {
+                println!("guifbd: send 失败 {}", s);
+                trap();
+            }
+            SendOutcome::Busy => {}
         }
         let mut obs = 0u64;
         let _ = berry_object_wait_one(h, SIGNAL_WRITABLE, now_ns() + SEND_REARM_NS, &mut obs);
@@ -414,14 +612,28 @@ struct PendingFrame {
     /// damage 快照（rects 从 SUBMIT 消息拷出——消息缓冲复用）。
     rects: [gp::Rect; gp::DAMAGE_MAX],
     rect_count: usize,
-    /// 波3 批B 带合成面：surface 分类（lib `classify_surface` 六档——SUBMIT
+    /// 波3 批B 带合成面：surface 分类（lib `classify_surface` 七档——SUBMIT
     /// 入途时按本地快照分类随行；P5 面 = InternalRefresh）——latch 呈现时
     /// 随行进 blit_and_sample 共尾。
     class: SurfaceClass,
+    /// wire surface_id（P5 面 = [`SID_P5`]）：C6 暂缓期重分类与诊断行用。
+    surface_id: u32,
     /// latch 拍点（绝对 ns；serve deadline min 臂 + 到点即呈现）。
     latch_ns: u64,
     /// UNSQUASHABLE 位（新 P2 到席时不可压弃——ST_BUSY 挡新帧）。
     unsquashable: bool,
+    /// C6/S10 暂缓位：wid 不在旧快照（C6），或入途拍表可能滞后而这一帧的分类要看表（S10 表新鲜度门）
+    /// ——latch 前每拍裁决，表新鲜即放行；帽到仍不新鲜按手里的表呈现、仍不在表按 Hidden 呈现。
+    await_table: bool,
+    /// 暂缓是因为表新鲜度门（入途拍分类已知、只是表可能滞后）：诊断行 `why=gate`；C6 的 wid 查表形为 false。
+    held_gate: bool,
+    /// 暂缓期下次复查拍（serve deadline 臂——步长 [`AWAIT_TABLE_STEP_NS`]）。
+    await_chk_ns: u64,
+    /// 暂缓帽（绝对 ns）。
+    await_until_ns: u64,
+    /// 入途宽限：置 1 起到下一轮 `poll_wm` 走完才清——「Table 事件在本拍 wm 排水
+    /// 之后才进通道」的那一拍里快照还没来得及变。
+    await_grace: u8,
 }
 
 /// 段③ 服务状态（全静态定容——见模块头⑧注；无堆分配、无生长面）。
@@ -430,6 +642,8 @@ struct Srv<'a> {
     w: usize,
     h: usize,
     stride: usize,
+    /// fb 像素格式（打包两层合成墨色 `ink_px` 用——与 `con` 同源）。
+    fmt: PixelFormat,
     // —— present 域 ——
     /// 呈现谱系序（SUBMIT 与 console **共享抬高**——FRAME_CALLBACK 应答
     /// 禁断言精确值，A2-b）。
@@ -514,7 +728,72 @@ struct Srv<'a> {
     bandc_latched: bool,
     /// `BANDR ok n=` one-shot latch（首重放写数 ≥1 恰一次）。
     bandr_latched: bool,
+    // —— 提交路径诊断面（有帽；GUI 根修第一轮加，常驻可观测）——
+    /// 系统面逐帧行余量 / 非系统面逐帧行余量 / 跟看余量 / 表更新逐项行余量 /
+    /// 暂缓收尾行余量。
+    diag_sys: u32,
+    diag_app: u32,
+    diag_after: u32,
+    diag_tbl: u32,
+    diag_await: u32,
+    /// `await-table … why=gate` 单独行余额（帽 `DIAG_GATE_LINES`，不占 `diag_await`）。
+    diag_gate: u32,
+    /// `PANELARB stop`/`resume` 证据行余额（帽 `DIAG_ARB_LINES`）。
+    diag_arb: u32,
+    /// 裁剪越帽 loud 一次位 / 回退路认不出桌面自窗 loud 一次位 / 回退路在用（无桌面旗标）loud 一次位。
+    diag_overflow_loud: bool,
+    desk_loud: bool,
+    desk_heur_loud: bool,
+    // —— 窗已摘的在途帧当场空集呈现（第二轮后半 PR-2）与带缓存按帧宽分档（PR-3）——
+    /// `guifbd: wid gone` 行余量。
+    diag_gone: u32,
+    /// 带缓存每槽行数（按帧宽分档，lib `band_cache_rows`；缓存禁用 = 0）——行下标 ≥ 它的带行不进缓存。
+    band_rows: usize,
+    /// 带窗高过缓存行帽 loud 一次位（那一槽只靠遮挡集、不重放）。
+    band_rows_loud: bool,
+    // —— 带区两层合成（系统栏与安全区规范 v1.0 第四节；band_cache == None 时整体短路）——
+    /// 带缓存尾段重划（`plan_band_carve` 产物——随 `band_replan` 更新）。
+    carve: [Option<BandCarve>; BAND_SLOTS],
+    /// 每带槽的墨色位（`WM_BAR_F_STATUS_DARK_INK` / `WM_BAR_F_NAV_DARK_INK`，随 `band_replan` 更新）。
+    band_ink_bits: [u8; BAND_SLOTS],
+    /// 每槽应用底层覆盖位图（`BAND_H_CAP = 225` 行 → 4 个 u64；整带宽度写满该行才置 1）。
+    under_cov: [[u64; UNDER_COV_WORDS]; BAND_SLOTS],
+    /// 每槽应用底层是否就绪（全带行自上次清零以来均被当前前台铺到边应用整行写过）。
+    under_ok: [bool; BAND_SLOTS],
+    /// 当前前台铺到边应用 `(wid, ink_bits)`（来自最新快照 `fg_edge_to_edge_ink`）。
+    fg_e2e: Option<(u32, u8)>,
+    /// 每槽两层划不下 loud 一次位图（bit i = 槽 i 已响）。
+    e2e_carve_loud: u8,
+    /// 每槽首次 `under_ok` 就绪行已打位图（bit i = 槽 i 已打）。
+    e2e_ready_loud: u8,
+    // —— 开机双模式（契约 2026-11-30）：splash 开机面 / verbose 文字面 / 桌面揭幕 ——
+    /// splash 开机面（`Some` = 已起面；关闭后 `is_closed()`）。揭幕中由
+    /// `reveal` 驱动，常规 tick 让位。
+    splash: Option<Splash>,
+    /// verbose 文字面（`Some` = 已起面；停绘后 `active()` 假）。
+    blog: Option<BootLog>,
+    /// 桌面揭幕状态机（启动器首个 SysFace 全帧 SUBMIT 到达起、末步原样 blit
+    /// 止；`Some` 期间 FRAME_CALLBACK/RELEASE_WAIT 照 P2 停车）。
+    reveal: Option<RevealRun>,
+    /// 揭幕混合源读失败 loud 一次位。
+    blend_loud: bool,
+    /// 开机面自证两行待打（揭幕收尾置位；读到 DESKTOP 终态记录或到点后打、清位）。
+    proof_pending: bool,
+    /// 自证行最晚打印时刻（纳秒；减去等待量即揭幕收尾时刻）。
+    proof_due_ns: u64,
 }
+
+/// 桌面揭幕在途（纯步进 `RevealStep` + 被扣的那一帧）。
+struct RevealRun {
+    step: RevealStep,
+    frame: PendingFrame,
+}
+
+/// 栈面守卫（编译期）：`Srv` 整个住在 main 的栈帧里（栈 48 KiB = svcmgr
+/// `stack_pages: 12`；bounce 占 16 KiB），开机面三件（`Splash` 约 0.4 KiB、
+/// `BootLog` 约 0.15 KiB、`RevealRun` 约 0.2 KiB）加进来后仍须 ≤ 24 KiB——
+/// 余量留给 blit 的裁剪工作区（约 2 KiB）与消息缓冲（256 B）等嵌套帧。
+const _: () = assert!(core::mem::size_of::<Srv>() <= 24 * 1024);
 
 impl<'a> Srv<'a> {
     fn new(
@@ -522,22 +801,28 @@ impl<'a> Srv<'a> {
         w: usize,
         h: usize,
         stride: usize,
+        fmt: PixelFormat,
         gui: bool,
         vgpu: Option<Vgpu>,
         cfg: gp::softpanel::PanelCfg,
         boot_hz: u16,
         band_cache: Option<&'static mut [u32]>,
+        splash: Option<Splash>,
+        blog: Option<BootLog>,
     ) -> Self {
         // 语义层校验/回退先走（loud 诊断行在 boot_panel_tier），SoftPanel
         // 构造内自查表落周期——period 首值不外传；仲裁器同 boot 档起（A11
         // 无票缺省 = 平台表达档）。
         let (hz, _) = boot_panel_tier(&cfg, boot_hz);
         let arb = gp::arbiter::Arbiter::new(&cfg, hz);
+        // 带缓存每槽行数由分配到的长度反推（lib `band_cache_bytes` = w × 行帽 × 4 × 槽数）。
+        let band_rows = band_cache.as_ref().map_or(0, |c| c.len() / (w * BAND_SLOTS));
         let mut srv = Srv {
             con,
             w,
             h,
             stride,
+            fmt,
             present_seq: 0,
             submit_seq: 0,
             tokens: [gp::FrameTimingRep {
@@ -596,6 +881,32 @@ impl<'a> Srv<'a> {
             band_warn_loud: false,
             bandc_latched: false,
             bandr_latched: false,
+            diag_sys: DIAG_SYS_FRAMES,
+            diag_app: DIAG_APP_FRAMES,
+            diag_after: 0,
+            diag_tbl: DIAG_TABLE_UPDATES,
+            diag_await: DIAG_AWAIT_LINES,
+            diag_gate: DIAG_GATE_LINES,
+            diag_arb: DIAG_ARB_LINES,
+            diag_overflow_loud: false,
+            desk_loud: false,
+            desk_heur_loud: false,
+            diag_gone: DIAG_GONE_LINES,
+            band_rows,
+            band_rows_loud: false,
+            carve: [None; BAND_SLOTS],
+            band_ink_bits: [0; BAND_SLOTS],
+            under_cov: [[0; UNDER_COV_WORDS]; BAND_SLOTS],
+            under_ok: [false; BAND_SLOTS],
+            fg_e2e: None,
+            e2e_carve_loud: 0,
+            e2e_ready_loud: 0,
+            splash,
+            blog,
+            reveal: None,
+            blend_loud: false,
+            proof_pending: false,
+            proof_due_ns: 0,
         };
         // boot 拍落带集（fallback 底带起步——快照真值接入拍〔wm_drain〕
         // 重算是 band_replan 双调用点之二；窗口期 WinApp 重放可能读到旧
@@ -731,18 +1042,85 @@ impl<'a> Srv<'a> {
     /// P2 在途帧到点呈现（每轮回环顶，serve deadline min 臂保证最迟本拍
     /// 醒）：per_frame 形态先扫描（拍 = 扫描，ts 走 DET 虚拟钟）再投递；
     /// 周期形态呈现拍序 = 下一将拍点（与 vblank 同域，T6 一号到底）。
+    /// C6/S10 暂缓帧每拍过表新鲜度门（`await_table`，裁决单源 lib `await_verdict`）：
+    /// 表可能滞后 → 续等；表新鲜 → wid 在表按新快照的分类、原目标拍呈现，不在表
+    /// → 快照就是真相、窗不存在，当场按 Hidden 空集呈现；帽到 → 同上两格的帽到形
+    /// （拿手里的表呈现 / Hidden——wmd 不应答时的保险）。
     fn tick_latch(&mut self) {
-        let Some(pf) = self.pending.as_ref() else { return };
+        let (sid, awaiting, chk, grace, held_gate) = match self.pending.as_ref() {
+            Some(p) => (p.surface_id, p.await_table, p.await_chk_ns, p.await_grace, p.held_gate),
+            None => return,
+        };
+        if awaiting {
+            let now = now_ns();
+            if now < chk {
+                return;
+            }
+            let cls = classify_surface(sid, &self.wm.entries, self.wm.count);
+            let (until, latch_orig) = match self.pending.as_ref() {
+                Some(p) => (p.await_until_ns, p.latch_ns),
+                None => return,
+            };
+            // wm 面半路关闭则按兼容档（与 classify_now 的回退同律）。
+            let wm_on = self.wm.state == WmPrivState::Active && self.wm.wmsub_latched;
+            let verdict = await_verdict(table_lagging(self.wm.dirty, self.wm.get_inflight, grace > 0), now >= until, cls != SurfaceClass::Unknown);
+            let resolved: Option<(SurfaceClass, &'static str)> = match verdict {
+                AwaitVerdict::Hold => None, // 表可能滞后：续等
+                AwaitVerdict::TakeTable => Some((cls, if held_gate { "gate" } else { "table" })),
+                AwaitVerdict::TakeCap => Some((cls, "cap")),
+                AwaitVerdict::GoneFresh => {
+                    let fall = if wm_on { SurfaceClass::Hidden } else { SurfaceClass::AppCompat };
+                    Some((fall, "fresh")) // 快照就是真相：窗不存在
+                }
+                AwaitVerdict::GoneCap => {
+                    let fall = if wm_on { SurfaceClass::Hidden } else { SurfaceClass::AppCompat };
+                    Some((fall, "cap")) // 帽到：wmd 不应答的保险
+                }
+            };
+            match resolved {
+                Some((c, why)) => {
+                    if let Some(p) = self.pending.as_mut() {
+                        p.await_table = false;
+                        p.class = c;
+                        // 快照确认 wid 不在表：不等原目标拍，当场空集呈现、让出在途槽；
+                        // 表到了：按原目标拍（已过即现在）。
+                        p.latch_ns = if matches!(why, "table" | "gate") { latch_orig.max(now) } else { now };
+                        // gate 行走自己的帽（DIAG_GATE_LINES），不与 why=fresh 共用 diag_await。
+                        let budget = if held_gate { &mut self.diag_gate } else { &mut self.diag_await };
+                        if *budget > 0 {
+                            *budget -= 1;
+                            println!(
+                                "guifbd: await-table wid={} ns={} why={} cls={:?}",
+                                sid,
+                                now.saturating_sub(until - AWAIT_TABLE_CAP_NS),
+                                why,
+                                c
+                            );
+                        }
+                    }
+                }
+                None => {
+                    if let Some(p) = self.pending.as_mut() {
+                        // 只差入途宽限（事件在通道里、下一轮 wm 排水就排到）：
+                        // 下一拍立即可判；dirty/inflight 在途则按步长复查。
+                        p.await_chk_ns = if grace > 0 { now } else { now + AWAIT_TABLE_STEP_NS };
+                    }
+                    return;
+                }
+            }
+        }
+        let Some(latch) = self.pending.as_ref().map(|p| p.latch_ns) else { return };
         let now = now_ns();
-        if now < pf.latch_ns {
+        if now < latch {
             return;
         }
         self.latch_fire(now);
     }
 
-    /// 在途帧 latch 拍（serve deadline 臂面——None = 无在途）。
+    /// 在途帧 latch 拍（serve deadline 臂面——None = 无在途；暂缓帧以复查拍
+    /// 为臂）。
     fn pending_ref(&self) -> Option<u64> {
-        self.pending.as_ref().map(|p| p.latch_ns)
+        self.pending.as_ref().map(|p| if p.await_table { p.await_chk_ns } else { p.latch_ns })
     }
 
     /// 呈现时戳裁决（latch 呈现 / 即时呈现共尾）：per_frame = 扫描即拍
@@ -766,16 +1144,22 @@ impl<'a> Srv<'a> {
         }
     }
 
-    /// 在途帧呈现本体：blit + 抽样 + 回执环 + parked 应答（callback /
-    /// release）+ A8 内容节拍窗。blit 读失败 = loud + 弃帧（不 trap——
-    /// 单客户端槽复用竞态是已知面，诚实丢弃好过杀服务）。
+    /// 在途帧呈现本体（P2 latch 拍与桌面揭幕末步共尾）：blit + 抽样 + 回执环
+    /// + parked 应答（callback / release）+ A8 内容节拍窗。blit 读失败 =
+    /// loud + 弃帧（不 trap——单客户端槽复用竞态是已知面，诚实丢弃好过杀服务）。
     fn latch_fire(&mut self, now: u64) {
-        let pf = self.pending.take().unwrap();
+        let Some(pf) = self.pending.take() else { return };
+        self.present_frame(pf, now);
+    }
+
+    /// 一帧的原样呈现（`latch_fire` 的本体；揭幕末步也走这里——与现役提交
+    /// 路径逐字节同、带缓存 seed 与 7 点抽样照跑）。
+    fn present_frame(&mut self, pf: PendingFrame, now: u64) {
         let (presented_ns, seq) = self.present_stamp(now);
         // 带裁剪/vgpu 钩子/带缓存双写/带重放统一在 blit_and_sample 共尾
         //——surface 分类随行（P2 latch 呈现与 SUBMIT 即时面同口径）。
         let (read_ok, all_pass, n_pass) =
-            self.blit_and_sample(pf.vmo, pf.full, &pf.rects, pf.rect_count, pf.class);
+            self.blit_and_sample(pf.vmo, pf.full, &pf.rects, pf.rect_count, pf.class, pf.surface_id);
         if !read_ok {
             // 读失败 = loud + 诚实弃帧（不 trap——单客户端槽复用竞态是已
             // 知面）：环记 DISCARDED、parked callback 答弃、parked release
@@ -968,7 +1352,8 @@ impl<'a> Srv<'a> {
     /// 决策执行面（刀3 A9）：Switch → 软面板切档受理（拒 → 回滚重裁）+
     /// 排点驱动在飞 2 帧窗；StopFrame/Resume → A7 证据行（调度语义即零
     /// 唤醒基线：撤点 = 不排点；Resume 不自排点——活动源（armed/park 排
-    /// 点 / pulse 的 Switch 排点）各持排点权）。证据行无 ` ok` 形态（smoke
+    /// 点 / pulse 的 Switch 排点）各持排点权；撤回在途切档的那一支受理了也不
+    /// 排点，它没有在飞窗）。证据行无 ` ok` 形态（smoke
     /// 标记互撞纪律）。
     fn arb_exec(&mut self, d: gp::arbiter::Decision) {
         if self.arb.take_warn_no_g() {
@@ -977,15 +1362,48 @@ impl<'a> Srv<'a> {
         match d {
             gp::arbiter::Decision::Stay => {}
             gp::arbiter::Decision::Switch { hz, src } => {
+                // 请求与面板现行档相同又被受理：那是软面板撤回在途的那次切档，面板不动。
+                let cancel = self.panel.hz() == hz;
                 if self.panel.request_refresh(hz).is_none() {
-                    self.arb.on_switch_rejected(self.panel.hz());
+                    // 被拒不打 `sw` 行。裁决档对到面板的去向——在途的那一档，没有在途才是
+                    // 现行档（on_switch_rejected）：对到现行档的话，等在途的那次切档落地两者
+                    // 就对不上，这期间的输入脉冲是空操作。留一行证据：脉冲落在切档在途窗里
+                    // 又没起臂时，串口上只看得到「发了脉冲、没有切换行」。
+                    match self.panel.pending_hz() {
+                        Some(pending) => println!(
+                            "PANELARB rej hz={hz} cur={} inflight={pending} src={}",
+                            self.panel.hz(),
+                            arb_src_label(src)
+                        ),
+                        None => println!("PANELARB rej hz={hz} cur={} src={}", self.panel.hz(), arb_src_label(src)),
+                    }
+                    self.arb.on_switch_rejected(self.panel.pending_hz().unwrap_or(self.panel.hz()));
+                } else if cancel {
+                    println!("PANELARB keep hz={} src={}", hz, arb_src_label(src));
                 } else {
                     self.vsync_schedule(); // 在飞 2 帧窗须拍驱动（armed/parked 可双空）
                     println!("PANELARB sw hz={} src={}", hz, arb_src_label(src));
                 }
             }
-            gp::arbiter::Decision::StopFrame => println!("PANELARB stop"),
-            gp::arbiter::Decision::Resume => println!("PANELARB resume"),
+            gp::arbiter::Decision::StopFrame => self.arb_line("PANELARB stop"),
+            gp::arbiter::Decision::Resume => self.arb_line("PANELARB resume"),
+        }
+    }
+
+    /// `PANELARB stop`/`resume` 证据行（有帽：余额为零即静默——裁决照常执行，只是不再打行）。
+    fn arb_line(&mut self, s: &str) {
+        if self.diag_arb > 0 {
+            self.diag_arb -= 1;
+            println!("{}", s);
+        }
+    }
+
+    /// `guifbd: wid gone` 行（有帽）：窗已摘或已隐藏的在途帧，表到手那一拍当场按空集呈现（`src=latch`）。
+    /// 入途拍就不在新鲜表里的提交走 C6 的 `await-table … why=fresh cls=Hidden` 行，不另打。
+    fn gone_line(&mut self, wid: u32, src: &str) {
+        if self.diag_gone > 0 {
+            self.diag_gone -= 1;
+            println!("guifbd: wid gone wid={} src={} cls=Hidden", wid, src);
         }
     }
 
@@ -1004,6 +1422,14 @@ impl<'a> Srv<'a> {
     /// present 域轮询（一路至多一条：严格串行 RPC；返回是否处理过消息）。
     /// **每轮 poll 前重置 nb/nh 容量**（A1-b——recv 出参 in-out，漏重置 =
     /// 容量 0 恒 -EINVAL 死循环）；出参 8 槽（SUBMIT 随行 VMO 别名迁入）。
+    /// S10 门闭窗（模块头注）：收到 SUBMIT 之后、处理之前再排一遍 wm 事件通道（非阻塞，只在
+    /// Active 态）——服务环顶那次排水与本条消息之间若被抢占，Table 通知可能恰好落在排水的
+    /// EAGAIN 之后、启动器的整帧已经进了 present 通道；不多排这一次，`submit` 入途拍看到
+    /// dirty/inflight 都是 0，整帧按旧表裁。排到了东西就当场 `wm_pull`（拉表请求先于 token
+    /// 应答发出——不变量，见模块头 S10 注；不先发，答完 token 到回环顶之间被抢占时，客户端紧随
+    /// token 的 FRAME_CALLBACK 经 wmd 中继先到并占住它，TABLE_GET 排不进 wmd，扣住的帧互等到帽），
+    /// 再走一拍 `tick_latch`（PR-2 的空集帧先按原序呈现），然后处理手里的 SUBMIT。只多一次
+    /// recv 与一次非阻塞 send，不阻塞、不等。
     fn poll_present(&mut self, ch: Handle) -> bool {
         let mut msg = [0u8; 256];
         let mut hout = [0u32; 8];
@@ -1021,6 +1447,10 @@ impl<'a> Srv<'a> {
         }
         if s != 0 {
             trap(); // 非 -EAGAIN 错码 = 通道链断（boot 定值接线，真死亡面）
+        }
+        if nb != 0 && msg[0] == gp::OP_SUBMIT && self.wm.state == WmPrivState::Active && self.wm_drain() {
+            self.wm_pull(); // 排到通知先把拉表发出去：TABLE_GET 先于 token 应答进 wmd 队列（模块头 S10 注）
+            self.tick_latch();
         }
         self.handle_present(ch, &msg[..nb], &hout[..nh]);
         true
@@ -1092,7 +1522,7 @@ impl<'a> Srv<'a> {
         true
     }
 
-    /// wm 私有通道轮询（serve 第四路；**死锁红线**：SUBMIT/COMMIT 处理
+    /// wm 私有通道轮询（serve 首路，排 present 之前；**死锁红线**：SUBMIT/COMMIT 处理
     /// 路径内零 wm 通道 send/recv/wait——本臂与下属全部 wm 面只在 serve
     /// 循环）。AwaitHandle = 'm' 交接接收 + 帽检查；Active = drain 通知/
     /// 应答 + dirty 拉表；Disabled 无臂。返回本拍是否处理过（处理过 =
@@ -1104,6 +1534,11 @@ impl<'a> Srv<'a> {
             WmPrivState::Disabled => false,
         };
         self.wm_pull(); // Active 拉表臂（内部三重门自守；新转入同拍首拉）
+        // C6：本轮 wm 排水走完——通道里原有的事件都已排到（dirty/inflight
+        // 位接手表达「表仍在途」），暂缓帧的入途宽限到此为止。
+        if let Some(p) = self.pending.as_mut() {
+            p.await_grace = 0;
+        }
         acted
     }
 
@@ -1201,9 +1636,123 @@ impl<'a> Srv<'a> {
                         self.wm.version = snap.version;
                         self.wm.get_inflight = false;
                         self.band_replan();
+                        self.e2e_sync_fg();
+                        // C6：表已新鲜——暂缓中的帧下一拍立刻重分类（不等复查步长）。
+                        // PR-2（第二轮后半）：在途的带窗帧若自窗在这张新表里已摘或已隐藏，不等原目标拍——
+                        // 当场按 Hidden 空集呈现、让出在途槽、回执照答 PRESENTED（客户端的事务
+                        // SUBMIT..RELEASE 早一步收口，别人的帧不必等它到拍；客户端的泵只认 PRESENTED，
+                        // 拒答或 DISCARDED 都会让它走 fail）。呈现拍的 plan_targets 本来也会把它裁成空集
+                        // （契约 C6），这里只是把那一拍提前到表到手。
+                        // 触发条件：帧的目标拍在入途拍之后（target_present_ns > 入途拍 lattice，`latch_now=0`）
+                        // 且销窗落在入途期内。现行生产形里应用窗只有建窗后的首帧是在途帧，相机等连续出帧
+                        // 应用的每一帧都即时呈现（latch_now=1），关窗那一刻没有在途帧——这一支在生产形
+                        // 不可达（生产形多靴关窗零行），只在「目标拍推到未来」的工装上打到过；逻辑
+                        // 与 C6 的 why=fresh 同一尾（Hidden 空集、PRESENTED）。
+                        let now = now_ns();
+                        let mut gone: Option<u32> = None;
+                        if let Some(p) = self.pending.as_mut() {
+                            if p.await_table {
+                                p.await_chk_ns = 0;
+                            } else if p.token != 0
+                                && matches!(p.class, SurfaceClass::WinApp | SurfaceClass::WinBand)
+                                && !matches!(
+                                    classify_surface(p.surface_id, &self.wm.entries, self.wm.count),
+                                    SurfaceClass::WinApp | SurfaceClass::WinBand
+                                )
+                            {
+                                p.class = SurfaceClass::Hidden;
+                                p.latch_ns = now;
+                                gone = Some(p.surface_id);
+                            }
+                        }
+                        if let Some(w) = gone {
+                            self.gone_line(w, "latch");
+                        }
                         if !self.wm.wmsub_latched {
                             self.wm.wmsub_latched = true;
                             println!("WMSUB ok");
+                        }
+                        // 表更新可观测行（有帽）：版本、表项数、前台真值（C3：可见 ∧
+                        // APP 层 ∧ 不带桌面旗标 ∧ 几何非空；老 wmd 没有桌面旗标、又认不出
+                        // 桌面而表里还有可见 APP 窗时印 `fg=?`——真值未知，消费者不得当
+                        // 成 0）、桌面自窗 id、带集每槽矩形，再逐项一行（id/层/旗/z/有效
+                        // 几何）——别车道（apps/shell/svc）对拍「窗表里怎么认桌面自窗、
+                        // 怎么认有应用在前台」就看这些行。
+                        let flagged = guifbd::desktop_flag_present(&self.wm.entries, self.wm.count);
+                        let desk = guifbd::desktop_self(&self.wm.entries, self.wm.count, self.w as u32);
+                        // 旗标路（现役）没有失效面，两条 loud 都不响；下面只在回退路（老 wmd 没有旗标）上响。
+                        if !flagged {
+                            match desk {
+                                (Some(si), None) => {
+                                    // 回退路的失效面：认到状态栏、它之后已有别的表项、而紧随的不是 APP 层（别的进程
+                                    // 的建窗插进了两条之间）——此后桌面自窗按普通 APP 窗进 SysFace 遮挡集、桌面画不
+                                    // 出来——loud 一次。表里只有状态栏一条（启动器建两条窗之间那一拍的正常过渡）不算。
+                                    if self.wm.count.min(self.wm.entries.len()) >= si + 2 && !self.desk_loud {
+                                        self.desk_loud = true;
+                                        eprintln!(
+                                            "guifbd: desk self unrecognized sb={:?} desk={:?} n={} (desktop will not paint)",
+                                            desk.0.map(|i| self.wm.entries[i].id),
+                                            desk.1.map(|i| self.wm.entries[i].id),
+                                            self.wm.count
+                                        );
+                                    }
+                                }
+                                (Some(_), _) => {
+                                    // 回退路在用（老 wmd 没有桌面旗标，桌面自窗靠几何启发式认出了自窗对）——loud 一次。
+                                    if !self.desk_heur_loud {
+                                        self.desk_heur_loud = true;
+                                        eprintln!(
+                                            "guifbd: desktop flag absent, desktop self by heuristic sb={:?} desk={:?} n={}",
+                                            desk.0.map(|i| self.wm.entries[i].id),
+                                            desk.1.map(|i| self.wm.entries[i].id),
+                                            self.wm.count
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if self.diag_tbl > 0 {
+                            self.diag_tbl -= 1;
+                            let fg = fg_app_count(&self.wm.entries, self.wm.count, desk.1);
+                            use core::fmt::Write as _;
+                            let mut fg_buf = [0u8; 12];
+                            let fg_len = {
+                                let mut fg_w = ByteBuf { buf: &mut fg_buf, n: 0 };
+                                match fg {
+                                    Some(n) => {
+                                        let _ = write!(fg_w, "{}", n);
+                                    }
+                                    None => {
+                                        let _ = write!(fg_w, "?");
+                                    }
+                                }
+                                fg_w.n
+                            };
+                            let fg_txt = core::str::from_utf8(&fg_buf[..fg_len]).unwrap_or("?");
+                            let mut bands_buf = [0u8; BAND_SLOTS * 24];
+                            let mut bands_n = 0usize;
+                            for (i, b) in self.bands.iter().enumerate() {
+                                let Some(b) = b else { continue };
+                                let t = if b.fallback { "F" } else { "W" };
+                                bands_n += write_rect(&mut bands_buf[bands_n..], i, t, &b.rect);
+                            }
+                            let bands_txt = core::str::from_utf8(&bands_buf[..bands_n]).unwrap_or("");
+                            println!(
+                                "guifbd: tbl v={:x} n={} fg={} desk={} sb={} bands=[{}]",
+                                self.wm.version,
+                                self.wm.count,
+                                fg_txt,
+                                desk.1.map(|i| self.wm.entries[i].id as u32).unwrap_or(0),
+                                desk.0.map(|i| self.wm.entries[i].id as u32).unwrap_or(0),
+                                bands_txt
+                            );
+                            for e in self.wm.entries.iter().take(self.wm.count) {
+                                println!(
+                                    "guifbd: tbl e id={} L={} f={:02b} z={} xywh={},{}+{}+{}",
+                                    e.id, e.layer, e.flags, e.z, e.x, e.y, e.w, e.h
+                                );
+                            }
                         }
                     }
                     _ => {
@@ -1282,7 +1831,373 @@ impl<'a> Srv<'a> {
             self.band_warn_loud = true;
             eprintln!("guifbd: band plan warn (over cap)");
         }
+        // 带窗高过缓存行帽（按帧宽分档，宽幅才有）：那一槽不进缓存、不重放——裁剪与叠序照旧
+        // （遮挡集是第一道防线），loud 一次。
+        if self.band_cache.is_some()
+            && !self.band_rows_loud
+            && bands.iter().flatten().any(|b| b.rect.h as usize > self.band_rows)
+        {
+            self.band_rows_loud = true;
+            eprintln!("guifbd: band rows over cache cap {} (slot uncached)", self.band_rows);
+        }
+        // 带区两层合成重排（不新分配，只在既有 band_cache 尾段划）：带集变化时清全部槽的
+        // 覆盖位图与 under_ok，并清零 mask 位置变了的 two_layer 槽的 mask 字节（防旧布局
+        // 残留字节被误当成覆盖率叠上屏）。带集没变时不碰 mask（保留启动器已存系统墨）。
+        let changed = bands != self.bands;
+        let carve = plan_band_carve(&bands, self.band_rows, self.w);
+        let mut ink_bits = [0u8; BAND_SLOTS];
+        for (slot, b) in bands.iter().enumerate() {
+            if let Some(b) = b {
+                ink_bits[slot] =
+                    band_ink_bit(b, &self.wm.entries, self.wm.count, self.w as u32, self.h as u32);
+            }
+        }
+        if changed {
+            self.under_cov = [[0; UNDER_COV_WORDS]; BAND_SLOTS];
+            self.under_ok = [false; BAND_SLOTS];
+            if let Some(cache) = self.band_cache.as_deref_mut() {
+                let bytes_len = cache.len() * 4;
+                // SAFETY: cache 为独占可变切片，按字节清零不越界（plan_band_carve 保证）。
+                let raw = unsafe {
+                    core::slice::from_raw_parts_mut(cache.as_mut_ptr() as *mut u8, bytes_len)
+                };
+                for slot in 0..BAND_SLOTS {
+                    if let Some(c) = carve[slot] {
+                        if c.two_layer && carve[slot] != self.carve[slot] {
+                            let mlen = c.rows * self.w;
+                            if c.mask_off + mlen <= raw.len() {
+                                raw[c.mask_off..c.mask_off + mlen].fill(0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 接过真实窗表快照（version != 0）后，SYSTEM 层在行帽内的带槽若仍划不下，loud 一次。
+        if self.band_cache.is_some() && self.wm.version != 0 {
+            for slot in 0..BAND_SLOTS {
+                let (Some(b), Some(c)) = (bands[slot], carve[slot]) else { continue };
+                if b.layer == gp::WM_LAYER_SYSTEM
+                    && b.rect.h as usize <= self.band_rows
+                    && !c.two_layer
+                    && self.e2e_carve_loud & (1u8 << slot) == 0
+                {
+                    self.e2e_carve_loud |= 1u8 << slot;
+                    eprintln!("guifbd: e2e carve short slot={}", slot);
+                }
+            }
+        }
         self.bands = bands;
+        self.carve = carve;
+        self.band_ink_bits = ink_bits;
+    }
+
+    /// 两层合成前台同步（`wm_drain` 里 `band_replan` 之后）：
+    /// - 前台铺到边窗 id 变了（含进/出铺到边态）→ 清全部槽覆盖位图与 `under_ok`；
+    /// - 前台铺到边窗没变、墨色位变了 → 立刻用新墨色把墨色位翻转且 `under_ok` 的槽
+    ///   全带行重合成一遍并把带矩形交 vgpu 上传（换主题时墨色即时翻、不等启动器出帧）。
+    /// `band_cache == None` 时整段短路。
+    fn e2e_sync_fg(&mut self) {
+        if self.band_cache.is_none() {
+            self.fg_e2e = None;
+            return;
+        }
+        let next = fg_edge_to_edge_ink(&self.wm.entries, self.wm.count)
+            .map(|(id, ink)| (id as u32, ink));
+        let prev = self.fg_e2e;
+        self.fg_e2e = next;
+        match (prev, next) {
+            (Some((p_id, p_ink)), Some((n_id, n_ink))) if p_id == n_id => {
+                if p_ink != n_ink {
+                    let mut dirty = [gp::Rect { x: 0, y: 0, w: 0, h: 0 }; BAND_SLOTS];
+                    let mut dn = 0usize;
+                    for slot in 0..BAND_SLOTS {
+                        let bit = self.band_ink_bits[slot];
+                        if (p_ink ^ n_ink) & bit == 0 || !self.under_ok[slot] {
+                            continue;
+                        }
+                        let (Some(b), Some(c)) = (self.bands[slot], self.carve[slot]) else {
+                            continue;
+                        };
+                        if !c.two_layer {
+                            continue;
+                        }
+                        let ink_px = pack_ink_px(ink_rgb_for(n_ink & bit != 0), self.fmt);
+                        self.compose_band_rect(slot, b.rect, ink_px);
+                        dirty[dn] = b.rect;
+                        dn += 1;
+                    }
+                    if dn > 0 {
+                        let _ = self.vgpu_upload(&dirty[..dn]);
+                    }
+                }
+            }
+            _ => {
+                if prev != next {
+                    self.under_cov = [[0; UNDER_COV_WORDS]; BAND_SLOTS];
+                    self.under_ok = [false; BAND_SLOTS];
+                }
+            }
+        }
+    }
+
+    /// 按当前前台铺到边窗的墨色位与本槽归属位打包 `ink_px`（字节 3 恒 0）。
+    fn slot_ink_px(&self, slot: usize) -> u32 {
+        let ink = self.fg_e2e.map_or(0, |(_, i)| i);
+        let dark = (ink & self.band_ink_bits[slot]) != 0;
+        pack_ink_px(ink_rgb_for(dark), self.fmt)
+    }
+
+    /// 对 `slot` 内矩形 `r`（按带矩形裁界）逐行用缓存的 `under` 与 `mask` 经
+    /// [`compose_row_u32`] 合成写回 fb。返回写入像素数。
+    fn compose_band_rect(&self, slot: usize, r: gp::Rect, ink_px: u32) -> usize {
+        let Some(cache) = self.band_cache.as_deref() else { return 0 };
+        let (Some(b), Some(c)) = (self.bands[slot], self.carve[slot]) else { return 0 };
+        if !c.two_layer {
+            return 0;
+        }
+        let bx = b.rect.x as usize;
+        let by = b.rect.y as usize;
+        let bw = b.rect.w as usize;
+        let x0 = (r.x as usize).max(bx);
+        let x1 = ((r.x as u64 + r.w as u64).min((bx + bw) as u64).min(self.w as u64)) as usize;
+        let y0 = (r.y as usize).max(by);
+        let y1 = ((r.y as u64 + r.h as u64).min((by + c.rows) as u64).min(self.h as u64)) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return 0;
+        }
+        // SAFETY: cache 为共享只读切片，按字节读 mask 与按 u32 读 under 指向不交区间（plan_band_carve 保证）。
+        let raw = unsafe {
+            core::slice::from_raw_parts(cache.as_ptr() as *const u8, cache.len() * 4)
+        };
+        let w = self.w;
+        let len = x1 - x0;
+        let mut written = 0usize;
+        for y in y0..y1 {
+            let ry = y - by;
+            let u_off = c.under_off + ry * w + x0;
+            let m_off = c.mask_off + ry * w + x0;
+            if u_off + len > cache.len() || m_off + len > raw.len() {
+                break;
+            }
+            let under = &cache[u_off..u_off + len];
+            let mask = &raw[m_off..m_off + len];
+            // SAFETY: dst 落 fb 界内（y < self.h, x1 <= self.w）；cache 在独立堆段，无别名。
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(
+                    (FB_VA as usize + y * self.stride + x0 * 4) as *mut u32,
+                    len,
+                )
+            };
+            written += compose_row_u32(dst, under, mask, ink_px);
+        }
+        written
+    }
+
+    /// 铺到边前台应用行抄进 `two_layer` 槽的 `under` 行并置覆盖位（整带宽度命中才置位；
+    /// 局部更新抄进新像素、保留原覆盖位）。`band_cache == None` 时直接返回。
+    fn e2e_under_row(&mut self, x0: usize, x1: usize, y: usize) {
+        let Some(cache) = self.band_cache.as_deref_mut() else { return };
+        let w = self.w;
+        let bands = self.bands;
+        let carve = self.carve;
+        for slot in 0..BAND_SLOTS {
+            let (Some(b), Some(c)) = (bands[slot], carve[slot]) else { continue };
+            if !c.two_layer {
+                continue;
+            }
+            let (bx, by, bw) = (b.rect.x as usize, b.rect.y as usize, b.rect.w as usize);
+            if y < by || y >= by + c.rows {
+                continue;
+            }
+            let cx0 = x0.max(bx);
+            let cx1 = x1.min(bx + bw);
+            if cx1 <= cx0 {
+                continue;
+            }
+            let row_off = c.under_off + (y - by) * w;
+            if row_off + w > cache.len() {
+                continue;
+            }
+            let row = &mut cache[row_off..row_off + w];
+            for cx in cx0..cx1 {
+                let p = &self.bounce[(cx - x0) * 4..(cx - x0) * 4 + 4];
+                row[cx] = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            }
+            if cx0 == bx && cx1 == bx + bw {
+                under_cov_set(&mut self.under_cov[slot], y - by);
+            }
+        }
+    }
+
+    /// 非铺到边前台帧（桌面/带窗/旧窗/刷新）有像素落进 `two_layer` 带时，清掉该槽这一行的
+    /// 覆盖位并置 `under_ok = false`（底层作废，等铺到边应用整行重写）。
+    fn e2e_invalidate_row(&mut self, x0: usize, x1: usize, y: usize) {
+        if self.band_cache.is_none() {
+            return;
+        }
+        for slot in 0..BAND_SLOTS {
+            let (Some(b), Some(c)) = (self.bands[slot], self.carve[slot]) else { continue };
+            if !c.two_layer {
+                continue;
+            }
+            let (bx, by, bw) = (b.rect.x as usize, b.rect.y as usize, b.rect.w as usize);
+            if y < by || y >= by + c.rows {
+                continue;
+            }
+            let cx0 = x0.max(bx);
+            let cx1 = x1.min(bx + bw);
+            if cx1 <= cx0 {
+                continue;
+            }
+            under_cov_clear(&mut self.under_cov[slot], y - by);
+            self.under_ok[slot] = false;
+        }
+    }
+
+    /// vgpu 矩形集上传共尾：ramfb 返回 `usize::MAX`（诊断行口径）；空集不上传返回 0；
+    /// 片数 ≤ `FLUSH_RECT_MAX` 逐片传，超帽传外接包络。
+    fn vgpu_upload(&mut self, rects: &[gp::Rect]) -> usize {
+        let Some(v) = self.vgpu.as_mut() else {
+            return usize::MAX;
+        };
+        if rects.is_empty() {
+            return 0;
+        }
+        if rects.len() <= FLUSH_RECT_MAX {
+            return v.submit_frame(false, rects, rects.len());
+        }
+        let mut ex0 = u32::MAX;
+        let mut ey0 = u32::MAX;
+        let mut ex1 = 0u32;
+        let mut ey1 = 0u32;
+        for r in rects {
+            if r.w == 0 || r.h == 0 {
+                continue;
+            }
+            ex0 = ex0.min(r.x);
+            ey0 = ey0.min(r.y);
+            ex1 = ex1.max(r.x + r.w);
+            ey1 = ey1.max(r.y + r.h);
+        }
+        if ex1 <= ex0 || ey1 <= ey0 {
+            return 0;
+        }
+        let env = gp::Rect { x: ex0, y: ey0, w: ex1 - ex0, h: ey1 - ey0 };
+        v.submit_frame(false, core::slice::from_ref(&env), 1)
+    }
+
+    /// SysInk 墨面帧处理（启动器提交的透明底系统符号覆盖率面）：
+    /// 1. `targets`（FULL 旗按整屏）与每个 `two_layer` 带槽求交，逐行 `berry_vmo_read`
+    ///    进 bounce，把每像素字节 3 写入该槽 `mask` 行（列取 fb 绝对 x）；
+    /// 2. 槽 `under_ok` 为真 → 立刻用前台墨色经 [`compose_row_u32`] 重合成写回 fb 并记入
+    ///    vgpu 上传集；`under_ok` 为假（桌面态/旧应用前台/底层未齐）→ 只存墨不上屏；
+    /// 3. 把重合成过的矩形交 vgpu 上传；不做七点抽样；诊断行按系统面计。
+    /// `band_cache == None` 时整段短路（只计诊断行）。
+    fn blit_sys_ink(
+        &mut self,
+        hvmo: Handle,
+        full: bool,
+        targets: &[gp::Rect],
+        r0: gp::Rect,
+        surface_id: u32,
+    ) -> (bool, bool, usize) {
+        let mut upload = [gp::Rect { x: 0, y: 0, w: 0, h: 0 }; CLIP_OUT_MAX];
+        let mut up_n = 0usize;
+        let mut px_written = 0usize;
+        if self.band_cache.is_some() {
+            let bands = self.bands;
+            let carve = self.carve;
+            let w = self.w;
+            for slot in 0..BAND_SLOTS {
+                let (Some(b), Some(c)) = (bands[slot], carve[slot]) else { continue };
+                if !c.two_layer {
+                    continue;
+                }
+                let (bx, by, bw) = (b.rect.x as usize, b.rect.y as usize, b.rect.w as usize);
+                let bh = c.rows;
+                for r in targets {
+                    let x0 = (r.x as usize).max(bx);
+                    let y0 = (r.y as usize).max(by);
+                    let x1 =
+                        ((r.x as u64 + r.w as u64).min((bx + bw) as u64).min(w as u64)) as usize;
+                    let y1 = ((r.y as u64 + r.h as u64)
+                        .min((by + bh) as u64)
+                        .min(self.h as u64)) as usize;
+                    if x1 <= x0 || y1 <= y0 {
+                        continue;
+                    }
+                    let len = (x1 - x0) * 4;
+                    for y in y0..y1 {
+                        let off = (y * self.stride + x0 * 4) as u64;
+                        if berry_vmo_read(hvmo, self.bounce.as_mut_ptr(), off, len) != 0 {
+                            eprintln!("guifbd: ink vmo_read fail @y={}", y);
+                            return (false, false, 0);
+                        }
+                        let Some(cache) = self.band_cache.as_deref_mut() else { break };
+                        let bytes_len = cache.len() * 4;
+                        // SAFETY: cache 独占可变切片，写 mask_off + (y-by)*w + x0..x1 在界内。
+                        let raw = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                cache.as_mut_ptr() as *mut u8,
+                                bytes_len,
+                            )
+                        };
+                        let m_base = c.mask_off + (y - by) * w;
+                        if m_base + x1 <= raw.len() {
+                            for cx in x0..x1 {
+                                raw[m_base + cx] = self.bounce[(cx - x0) * 4 + 3];
+                            }
+                        }
+                    }
+                    if self.under_ok[slot] {
+                        let hit = gp::Rect {
+                            x: x0 as u32,
+                            y: y0 as u32,
+                            w: (x1 - x0) as u32,
+                            h: (y1 - y0) as u32,
+                        };
+                        let ink_px = self.slot_ink_px(slot);
+                        px_written += self.compose_band_rect(slot, hit, ink_px);
+                        if up_n < upload.len() {
+                            upload[up_n] = hit;
+                            up_n += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let vg = self.vgpu_upload(&upload[..up_n]);
+        let budget = self.diag_sys > 0 || self.diag_after > 0;
+        if budget {
+            if self.diag_sys > 0 {
+                self.diag_sys -= 1;
+            } else {
+                self.diag_after -= 1;
+            }
+            let ft0 = upload.first().copied().unwrap_or(gp::Rect { x: 0, y: 0, w: 0, h: 0 });
+            println!(
+                "guifbd: F sid={:x} cls={:?} full={} k={} r0={},{}+{}+{} own=0 occ=0 o0=0,0+0+0 nt={} ft0={},{}+{}+{} px={} rp=0 vg={} smp={}/{} bp=0",
+                surface_id,
+                SurfaceClass::SysInk,
+                full as u8,
+                targets.len(),
+                r0.x,
+                r0.y,
+                r0.w,
+                r0.h,
+                up_n,
+                ft0.x,
+                ft0.y,
+                ft0.w,
+                ft0.h,
+                px_written,
+                vg,
+                SAMPLE_N,
+                SAMPLE_N
+            );
+        }
+        (true, true, SAMPLE_N)
     }
 
     /// 带缓存行抄录（SysFace/WinBand 路——blit 行循环内同拍调用）：行区间
@@ -1291,7 +2206,7 @@ impl<'a> Srv<'a> {
     /// 呈现即不透明；berry-gfx pack 已丢 X 位且现网生产者全族 X 恒 0，不补
     /// 键则缓存全 A==0、重放恒零写。补键后重放像素集与原 fb 像素集严格一
     /// 致（零漂移）；批C 真 ARGB 生产者落地时由该刀翻转补键规则）。布局
-    /// = slot×BAND_H_CAP×fb_w + 带内行×fb_w + 列——列取 fb 绝对 x。
+    /// = slot×[`Srv::band_rows`]×fb_w + 带内行×fb_w + 列——列取 fb 绝对 x。
     /// 任一槽 ≥1 行首写打 `BANDC ok`（恰一次）。
     fn band_cache_row(&mut self, x0: usize, x1: usize, y: usize) {
         let Some(cache) = self.band_cache.as_deref_mut() else { return };
@@ -1305,8 +2220,9 @@ impl<'a> Srv<'a> {
             let Some(b) = b else { continue };
             let (bx, by, bw, bh) =
                 (b.rect.x as usize, b.rect.y as usize, b.rect.w as usize, b.rect.h as usize);
-            // 行命中带行域（带高 ≤ BAND_H_CAP 由 plan_bands 形态帽保证）。
-            if y < by || y >= by + bh || y - by >= BAND_H_CAP as usize {
+            // 行命中带行域（带高 ≤ BAND_H_CAP 由 plan_bands 形态帽保证；缓存行帽按帧宽分档
+            // [`Srv::band_rows`]，高出行帽的行不进缓存）。
+            if y < by || y >= by + bh || y - by >= self.band_rows {
                 continue;
             }
             let cx0 = x0.max(bx);
@@ -1314,7 +2230,7 @@ impl<'a> Srv<'a> {
             if cx1 <= cx0 {
                 continue;
             }
-            let row = &mut cache[slot * BAND_H_CAP as usize * w + (y - by) * w..][..w];
+            let row = &mut cache[slot * self.band_rows * w + (y - by) * w..][..w];
             for cx in cx0..cx1 {
                 let p = &self.bounce[(cx - x0) * 4..(cx - x0) * 4 + 4];
                 row[cx] = 0xFF00_0000 | u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
@@ -1344,14 +2260,26 @@ impl<'a> Srv<'a> {
     }
 
     /// 带重放（AppCompat/WinApp 路——CPU blit 毕、vgpu submit_frame 前；
-    /// 另 BANDC 首拍 seed 自验证同走此路）：lib `band_replay_plan` 对原始
+    /// 另 BANDC 首拍 seed 自验证同走此路）：lib `band_replay_plan` 对传入
     /// targets 求交（FULL 恒触发），逐带行 cache→fb（A==0 跳写在
     /// `replay_rows_u32`）。首写数 ≥1 打 `BANDR ok n=`（恰一次——现树
     /// 首触发 = seed 自验证拍；app 提交触发随 launcher×apps 共享队列互截
-    /// 根治另刀解锁）。
-    fn band_replay(&mut self, targets: &[gp::Rect], full: bool) {
-        let Some(cache) = self.band_cache.as_deref_mut() else { return };
+    /// 根治另刀解锁）。返回实际写入像素数。
+    ///
+    /// 2026-11-27 C2 起应用路传入的是**裁剪后的目标集**（遮挡集已把带窗
+    /// 减掉）——带与它零交，重放恒零写；保留调用作第二道防线（遮挡集漏判
+    /// 时仍由缓存把带像素压回去），不再是「应用先盖带、再靠重放还原」的主路。
+    fn band_replay(&mut self, targets: &[gp::Rect], full: bool) -> usize {
+        self.band_replay_inner(targets, full, false)
+    }
+
+    /// 带重放本体：`skip_two_layer = true` 时跳过已启用两层合成的带槽（铺到边前台应用
+    /// 路——这些带行由应用画底层、抽样后再叠系统墨，绝不能让旧带缓存盖掉应用像素）；
+    /// `skip_two_layer = false` 时逐字节保持旧行为（旧窗/AppCompat/BANDC 自验证）。
+    fn band_replay_inner(&mut self, targets: &[gp::Rect], full: bool, skip_two_layer: bool) -> usize {
+        let Some(cache) = self.band_cache.as_deref_mut() else { return 0 };
         let bands = self.bands; // Copy 数组——避开与 cache 借用冲突
+        let carve = self.carve;
         let mut plan =
             [(0usize, gp::Rect { x: 0, y: 0, w: 0, h: 0 }); BAND_SLOTS * gp::DAMAGE_MAX + 2];
         let n = band_replay_plan(
@@ -1365,11 +2293,18 @@ impl<'a> Srv<'a> {
         );
         let mut writes = 0usize;
         for &(slot, r) in &plan[..n] {
+            if skip_two_layer && carve[slot].is_some_and(|c| c.two_layer) {
+                continue;
+            }
             let Some(b) = bands[slot].as_ref() else { continue };
             let band_y = b.rect.y as usize;
             let (rx, ry) = (r.x as usize, r.y as usize);
             for y in ry..ry + r.h as usize {
-                let off = slot * BAND_H_CAP as usize * self.w + (y - band_y) * self.w + rx;
+                // 行下标高出缓存行帽的带行没有缓存（那一槽只靠遮挡集），不重放。
+                if y - band_y >= self.band_rows {
+                    continue;
+                }
+                let off = slot * self.band_rows * self.w + (y - band_y) * self.w + rx;
                 let src = &cache[off..off + r.w as usize];
                 // SAFETY: dst = fb 行切片（y<self.h、rx+r.w≤w 由 plan 界内
                 // 保证；映射幅 = ceil_page(stride×h)——blit 行循环同口径；
@@ -1387,6 +2322,7 @@ impl<'a> Srv<'a> {
             self.bandr_latched = true;
             println!("BANDR ok n={}", writes);
         }
+        writes
     }
 
     /// present 域分发：七 op（刀4 起 + FRAME_TIMING）；一切拒面 close 随行
@@ -1477,8 +2413,11 @@ impl<'a> Srv<'a> {
                     None => {
                         // 环未命中 + 在途同 token = latch 未到——park 到呈现
                         // （latch_fire/squash 届时应答；单车位占用 → ST_BUSY
-                        // ——客户端串行等一帧恒无碰撞）。
-                        if self.pending.as_ref().map_or(false, |p| p.token == frame_token) {
+                        // ——客户端串行等一帧恒无碰撞）。桌面揭幕在途的那一帧
+                        // 同样算在途（揭幕末步原样呈现届时应答）。
+                        let inflight = self.pending.as_ref().map_or(false, |p| p.token == frame_token)
+                            || self.reveal.as_ref().map_or(false, |r| r.frame.token == frame_token);
+                        if inflight {
                             if self.cb_park.is_some() {
                                 st_rep(ch, gp::ST_BUSY);
                             } else {
@@ -1522,7 +2461,8 @@ impl<'a> Srv<'a> {
                 }
                 // P2：在途帧持别名未呈现——RELEASE 须待 latch（防 latch 前
                 // buffer 重写撕帧）；park 到呈现（单车位占用 → ST_BUSY）。
-                if self.pending.is_some() {
+                // 桌面揭幕在途的帧同样持别名未呈现——同停车。
+                if self.pending.is_some() || self.reveal.is_some() {
                     if self.rel_park.is_some() {
                         st_rep(ch, gp::ST_BUSY);
                     } else {
@@ -1606,11 +2546,27 @@ impl<'a> Srv<'a> {
         }
     }
 
+    /// SUBMIT 入途拍的分类（契约 C6）：lib `classify_surface` 七档之上加一条
+    /// 回退——wid 不在快照且 wm 面已接入（Active ∧ 收过快照）→ 返回
+    /// (Hidden, 暂缓=true)，由 `tick_latch` 按表新鲜度裁决：表可能滞后才续等，
+    /// 快照新鲜就当场按 Hidden 呈现；wm 面未接入或半路关闭 → 仍按 AppCompat
+    /// 兼容档呈现（没有表就没有 C6，零回归）。
+    fn classify_now(&self, surface_id: u32) -> (SurfaceClass, bool) {
+        match classify_surface(surface_id, &self.wm.entries, self.wm.count) {
+            SurfaceClass::Unknown if self.wm.state == WmPrivState::Active && self.wm.wmsub_latched => {
+                (SurfaceClass::Hidden, true)
+            }
+            SurfaceClass::Unknown => (SurfaceClass::AppCompat, false),
+            c => (c, false),
+        }
+    }
+
     /// SUBMIT：刀6 P2 统一管线——target_present_ns = 0 / latch 已过 =
     /// **即时呈现**（P1 blit-at-SUBMIT 降格为深度 1 特例，旧客户端零扰
     /// 动）；target 未来 = 记帧入途，latch 拍（≤ target 的最大网格点 /
     /// P6 扫描点）呈现。深度 1：新 P2 压弃旧 P2（UNSQUASHABLE 除外 →
-    /// ST_BUSY）。
+    /// ST_BUSY）。C6 暂缓帧（wid 不在旧快照）一律走入途管线（即时面也让
+    /// 位给表新鲜度门——见 `tick_latch`）。
     fn submit(&mut self, ch: Handle, hs: &[Handle], buffer_id: u32, flags: u8,
               rate_hint: u8, target_present_ns: u64,
               rects: &[gp::Rect; gp::DAMAGE_MAX], rect_count: usize, surface_id: u32) {
@@ -1652,6 +2608,15 @@ impl<'a> Srv<'a> {
             return;
         }
         let now = now_ns();
+        // verbose 文字面停绘条件二：收到第一张整幅 present（契约 §8；与环里
+        // `LAUNCH ok` 行先到者停）。桌面首帧由启动器的 present 覆盖整屏，在它
+        // 之前屏上一直是日志、没有黑帧。
+        if full {
+            let stopped = self.blog.as_mut().and_then(|bl| bl.stop_if_due(true));
+            if let Some(why) = stopped {
+                self.blog_off_line(why);
+            }
+        }
         // latch 拍点裁决（P2/P6 分面）。
         let latch_ns = if target_present_ns == 0 {
             now // 无目标 = 尽快（P1 语义直通——latch 已过即即时）
@@ -1682,13 +2647,69 @@ impl<'a> Srv<'a> {
         self.arb_exec(d);
         self.submit_seq = self.submit_seq.wrapping_add(1);
         let token = self.submit_seq;
-        if latch_ns <= now {
+        // 批B/C6：入途拍按本地快照分类（分类冻结在入途拍 = 与应答同拍语义；
+        // 呈现拍由 lib `plan_targets` 复查带窗帧的自窗——已摘或已隐藏即按
+        // Hidden 空集呈现；暂缓帧例外，见表新鲜度门）。
+        let (class, defer_table) = self.classify_now(surface_id);
+        // 开机双模式 G4（桌面揭幕）：启动器首个 SysFace 全帧 SUBMIT 到达——若
+        // 还没收到终态事件就先喂一条 Terminal——之后这一帧扣在揭幕状态机里
+        // （补满 → 7 步 α 混合 → 末步原样 blit 并应答 FRAME_CALLBACK，见
+        // `tick_reveal`）；token 照常应答（启动器阻塞等 FRAME_CALLBACK，不会
+        // 再来第二帧；别的客户端的帧照常走下面的路）。splash 面没起或已
+        // 关闭、揭幕已在途 → 不扣，走现役路径。
+        if full && !defer_table && class == SurfaceClass::SysFace && self.reveal.is_none() {
+            let take = self.splash.as_mut().map_or(false, |sp| {
+                if sp.is_closed() {
+                    false
+                } else {
+                    sp.begin_reveal(now);
+                    true
+                }
+            });
+            if take {
+                self.squash_pending();
+                let mut rcopy = [gp::Rect { x: 0, y: 0, w: 0, h: 0 }; gp::DAMAGE_MAX];
+                rcopy[..rect_count].copy_from_slice(&rects[..rect_count]);
+                self.held[self.held_n] = (buffer_id, hvmo);
+                self.held_n += 1;
+                self.reveal = Some(RevealRun {
+                    step: RevealStep::new(now),
+                    frame: PendingFrame {
+                        token,
+                        vmo: hvmo,
+                        full,
+                        rects: rcopy,
+                        rect_count,
+                        class,
+                        surface_id,
+                        latch_ns: now,
+                        unsquashable: false,
+                        await_table: false,
+                        held_gate: false,
+                        await_chk_ns: now,
+                        await_until_ns: now,
+                        await_grace: 0,
+                    },
+                });
+                let mut out = [0u8; 8];
+                let n = gp::encode_submit_ack(&mut out, token);
+                send_rep(ch, &out[..n]);
+                return;
+            }
+        }
+        // 契约 S10 表新鲜度门（模块头注）：入途拍表可能滞后（通知已排到未拉 / 拉表在途）而这一帧
+        // 的分类要看表 → 不当场呈现，走暂缓管线（token 照常应答——中继不因它等），
+        // `tick_latch` 表新鲜即按新快照呈现、帽到拿手里的表呈现。wm 面未接入 = 没有遮挡集，不扣。
+        let held_gate = !defer_table
+            && self.wm.state == WmPrivState::Active
+            && table_lagging(self.wm.dirty, self.wm.get_inflight, false)
+            && class_reads_table(class);
+        if latch_ns <= now && !defer_table && !held_gate {
             // —— 即时呈现（P1 特例）：blit + 抽样 + 回执环 + 应答 ——
             // （带裁剪/vgpu 钩子/带缓存/带重放统一在 blit_and_sample 共尾
             //——分类先于可变借用落局部。）
-            let class = classify_surface(surface_id, &self.wm.entries, self.wm.count);
             let (read_ok, all_pass, n_pass) =
-                self.blit_and_sample(hvmo, full, &rects, rect_count, class);
+                self.blit_and_sample(hvmo, full, &rects, rect_count, class, surface_id);
             if !read_ok {
                 let _ = berry_handle_close(hvmo);
                 st_rep(ch, gp::ST_BAD);
@@ -1723,9 +2744,6 @@ impl<'a> Srv<'a> {
         self.squash_pending();
         let mut rcopy = [gp::Rect { x: 0, y: 0, w: 0, h: 0 }; gp::DAMAGE_MAX];
         rcopy[..rect_count].copy_from_slice(&rects[..rect_count]);
-        // 批B：入途时按本地快照分类（latch 呈现时快照可能已推进——分类
-        // 冻结在入途拍 = 与应答同拍语义；错分一拍自愈）。
-        let class = classify_surface(surface_id, &self.wm.entries, self.wm.count);
         self.pending = Some(PendingFrame {
             token,
             vmo: hvmo,
@@ -1733,8 +2751,14 @@ impl<'a> Srv<'a> {
             rects: rcopy,
             rect_count,
             class,
+            surface_id,
             latch_ns,
             unsquashable: flags & gp::SUBMIT_F_UNSQUASHABLE != 0,
+            await_table: defer_table || held_gate,
+            held_gate,
+            await_chk_ns: now,
+            await_until_ns: now + AWAIT_TABLE_CAP_NS,
+            await_grace: defer_table as u8,
         });
         self.held[self.held_n] = (buffer_id, hvmo);
         self.held_n += 1;
@@ -1743,11 +2767,29 @@ impl<'a> Srv<'a> {
         send_rep(ch, &out[..n]);
     }
 
-    /// damage 裁剪 CPU blit + 带缓存双写 + 带重放 + 7 点抽样对拍（P1 即时
-    /// 面与 P2 latch 呈现面共尾；波3 批B 分类口径在共尾内统一执法——lib
-    /// `classify_surface` 六档）。返回 (读成败, 抽样全过, 过数)：读失败 =
-    /// 致命（即时面拒帧/latch 面弃帧——调用方分面处置）；抽样失配 = 验证
-    /// 仪表 loud 不拦。
+    /// damage 裁剪 CPU blit + 遮挡裁剪 + 带缓存双写 / 两层带合成 + 7 点抽样对拍 +
+    /// vgpu 上传（P1 即时面与 P2 latch 呈现面共尾；几何单源 = lib [`plan_targets`]——
+    /// 契约 C2/C6 的四段推导与呈现拍复查都在那里，本函数只执行它算出的矩形集）。
+    /// 返回 (读成败, 抽样全过, 过数)：读失败 = 致命（即时面拒帧/latch 面弃帧——调用方
+    /// 分面处置）；抽样失配 = 验证仪表 loud 不拦。
+    ///
+    /// 三条路的写序（vgpu 上传统一放在抽样与叠墨之后，旧路只读 fb 换序无害）：
+    /// - **SysInk 帧**：直走 [`Self::blit_sys_ink`]——与 `two_layer` 带求交、读字节 3
+    ///   入 `mask` → 若槽 `under_ok` 则按前台墨色 `compose_row_u32` 写回 fb → vgpu 上传
+    ///   重合成矩形；不做七点抽样。
+    /// - **铺到边前台 WinApp 帧**（带 `WM_WIN_F_EDGE_TO_EDGE` 且 `fg_e2e` 匹配本
+    ///   `surface_id`）：CPU blit 并把落入 `two_layer` 带的行抄进 `under` 置覆盖位 →
+    ///   非 `two_layer` 槽照走 `band_replay`（`two_layer` 槽跳过）→ **7 点抽样对拍**
+    ///   （此时 fb 与 VMO 逐字节相同，抽样必须在叠墨前）→ 刷新 `under_ok` 并对本帧抄过
+    ///   的行（刚就绪槽为整带）做 `compose_row_u32` 写回 fb → vgpu 上传（设备看到叠墨后
+    ///   的像素）。
+    /// - **旧窗 / AppCompat / SysFace / WinBand / InternalRefresh 帧**：CPU blit
+    ///   （SysFace/WinBand 同拍抄旧带缓存；落入 `two_layer` 带的行清覆盖位与 `under_ok`）
+    ///   → 旧 `band_replay`（AppCompat/WinApp）→ 7 点抽样对拍 → vgpu 上传。旧路逐字节不变。
+    ///
+    /// 抽样 7 点全取裁后集内、**全部照比，带内点不跳**：铺到边帧抽样在叠墨之前、
+    /// SysFace/WinBand 路不带重放、旧应用路裁后集与带零交，裁后集内 fb 与 VMO 逐字节
+    /// 相同——带内点失配恰是遮挡集漏判或重放越界的报警。
     fn blit_and_sample(
         &mut self,
         hvmo: Handle,
@@ -1755,56 +2797,67 @@ impl<'a> Srv<'a> {
         rects: &[gp::Rect; gp::DAMAGE_MAX],
         rect_count: usize,
         class: SurfaceClass,
+        surface_id: u32,
     ) -> (bool, bool, usize) {
-        let fullrect = gp::Rect { x: 0, y: 0, w: self.w as u32, h: self.h as u32 };
+        let fbw = self.w as u32;
+        let fbh = self.h as u32;
+        let fullrect = gp::Rect { x: 0, y: 0, w: fbw, h: fbh };
         let targets: &[gp::Rect] = if full {
             core::slice::from_ref(&fullrect)
         } else {
-            &rects[..rect_count]
+            &rects[..rect_count.min(gp::DAMAGE_MAX)]
         };
-        // 波3 批B 分类分档（SPEC §1 语义表）：AppCompat（surface_id=0 或
-        // wid 不在快照）保守保护带——Y 裁带逐字保留（几何单源
-        // `band_geometry`，撤裁剪归批C；应用全屏提交不再覆盖系统带 → 状态
-        // 栏/导航条视觉常驻）；Hidden 空集呈现（blit 面=空集、记账照常）；
-        // 余档原样不裁。裁剪只动 damage 面：blit 与抽样（②）同用裁后集，
-        // 抽样点恒落裁后 rect 内 → 与 fb 对拍口径不变。
+        let r0 = targets.first().copied().unwrap_or(gp::Rect { x: 0, y: 0, w: 0, h: 0 });
+        // SysInk 墨面帧不经 plan_targets 与抽样，走专门的两层掩码写入与重合成路。
+        if class == SurfaceClass::SysInk {
+            return self.blit_sys_ink(hvmo, full, targets, r0, surface_id);
+        }
+        // 当前带集（窗口带与 fallback 带都算——SysFace 带行归属与抽样标注都用它）。
+        let mut band_rects = [gp::Rect { x: 0, y: 0, w: 0, h: 0 }; BAND_SLOTS];
+        let mut band_n = 0usize;
+        for b in self.bands.iter().flatten() {
+            band_rects[band_n] = b.rect;
+            band_n += 1;
+        }
+        // 目标集推导（lib 纯函数；工作区 ClipScratch 1.3 KB 与输出 0.5 KB 都在
+        // 本帧栈上——上一笔同处的局部数组约 1.1 KB，净增约 0.8 KB）。
         let (band_top, band_bot) = band_geometry(self.w, self.h);
-        let mut clipped_storage = [gp::Rect { x: 0, y: 0, w: 0, h: 0 }; gp::DAMAGE_MAX + 1];
-        let mut clipped_n = 0usize;
-        let final_targets: &[gp::Rect] = match class {
-            SurfaceClass::AppCompat => {
-                for r in targets {
-                    let mut y0 = r.y as usize;
-                    let mut y1 = (r.y as usize + r.h as usize).min(self.h);
-                    if y1 <= y0 || y0 >= self.h {
-                        continue;
-                    }
-                    // 裁顶带（全宽带：与 rect 求交即弃 y<band_top 段）
-                    if y0 < band_top {
-                        y0 = band_top;
-                    }
-                    // 裁底带
-                    if y1 > self.h - band_bot {
-                        y1 = self.h - band_bot;
-                    }
-                    if y1 <= y0 {
-                        continue; // rect 全在带内 = 空集跳过
-                    }
-                    if clipped_n < clipped_storage.len() {
-                        clipped_storage[clipped_n] =
-                            gp::Rect { x: r.x, y: y0 as u32, w: r.w, h: (y1 - y0) as u32 };
-                        clipped_n += 1;
-                    }
-                }
-                &clipped_storage[..clipped_n]
-            }
-            SurfaceClass::Hidden => &[], // 空集呈现：blit/缓存/重放/上传全空
-            _ => targets,
-        };
+        let mut sc = ClipScratch::new();
+        let mut final_storage = [gp::Rect { x: 0, y: 0, w: 0, h: 0 }; CLIP_OUT_MAX];
+        let plan = plan_targets(
+            class,
+            surface_id,
+            targets,
+            &self.wm.entries,
+            self.wm.count,
+            fbw,
+            fbh,
+            band_top,
+            band_bot,
+            &band_rects[..band_n],
+            &mut sc,
+            &mut final_storage,
+        );
+        // 呈现拍生效的分类（带窗帧自窗已摘/已隐藏 → Hidden）。
+        let class = plan.class;
+        let own_idx = plan.own;
+        let occ_n = plan.occ_n;
+        let final_n = plan.final_n;
+        if plan.overflow && !self.diag_overflow_loud {
+            self.diag_overflow_loud = true;
+            eprintln!("guifbd: clip overflow (pieces dropped) cls={:?}", class);
+        }
+        let final_targets: &[gp::Rect] = &final_storage[..final_n];
+        // 铺到边前台应用判定：带缓存启用 ∧ WinApp ∧ 自窗带铺到边旗 ∧ 前台 id 匹配本帧。
+        let e2e_fg = self.band_cache.is_some()
+            && class == SurfaceClass::WinApp
+            && own_idx.is_some_and(|i| gp::wm_win_edge_to_edge(&self.wm.entries[i]))
+            && self.fg_e2e.is_some_and(|(id, _)| id == surface_id);
         // 批B 带缓存双写面（SysFace/WinBand 路）：行落 fb 后同拍从 bounce
         // 抄录（保 A 位——fb pack 已丢 alpha 禁从 fb 抓；缓存像素 = 客户端
         // 原始 ARGB u32）。
         let cache_write = matches!(class, SurfaceClass::SysFace | SurfaceClass::WinBand);
+        let mut px_written = 0usize;
         for r in final_targets {
             let x0 = r.x as usize;
             let y0 = r.y as usize;
@@ -1814,6 +2867,7 @@ impl<'a> Srv<'a> {
                 continue; // 界外/零面积 rect：裁剪空集跳过
             }
             let len = (x1 - x0) * 4;
+            px_written += (x1 - x0) * (y1 - y0);
             for y in y0..y1 {
                 let off = (y * self.stride + x0 * 4) as u64;
                 if berry_vmo_read(hvmo, self.bounce.as_mut_ptr(), off, len) != 0 {
@@ -1833,32 +2887,28 @@ impl<'a> Srv<'a> {
                 if cache_write {
                     self.band_cache_row(x0, x1, y);
                 }
+                if e2e_fg {
+                    self.e2e_under_row(x0, x1, y);
+                } else {
+                    self.e2e_invalidate_row(x0, x1, y);
+                }
             }
         }
-        // 批B 带重放（AppCompat/WinApp 路）：CPU blit 毕、vgpu submit_frame
-        // 前——重放区 ⊆ 原始 damage 界（band_replay_plan 对**原始 targets**
-        // 求交、FULL 帧恒触发保 marker 确定性）→ vgpu 上传集（下方传原始
-        // rects）自然覆盖。SERVICE→SYSTEM 定序与 A==0 跳写在 lib 纯函数。
-        if matches!(class, SurfaceClass::AppCompat | SurfaceClass::WinApp) {
-            self.band_replay(targets, full);
-        }
-        // B1-b/v2：vgpu 帧提交钩子——blit 落 fb 后、抽样前（设备侧上传与
-        // px() 抽样对拍独立；v2 per-rect：SUBMIT 矩形集直通设备上传——
-        // v1 收到矩形但 flush_full 丢弃的接线收口。ramfb 相 None 恒短路
-        // 零开销）。批B Hidden 档跳过——上传原始 rects 会复活已隐藏窗像素。
-        if !matches!(class, SurfaceClass::Hidden) {
-            if let Some(v) = self.vgpu.as_mut() {
-                v.submit_frame(full, rects, rect_count);
-            }
-        }
-        // ② 抽样对拍（交叉核验强于复算期望——§7-⑤）：SAMPLE_N 点全落
-        // damage 并集内（第 i 点取 final_targets[i%K]——A5-b），px() 读回 vs
-        // vmo_read 同坐标。失配 = 服务端 bug → eprintln loud（标记缺失
-        // = smoke FAIL），不拦应答（抽样 = 验证仪表非协议门）。
+        // 批B 带重放（AppCompat/WinApp 路）：CPU blit 毕、抽样前——铺到边前台帧跳过
+        // two_layer 槽（避免旧带缓存盖掉应用底层），旧窗与非 two_layer 槽照旧重放。
+        let rp = if matches!(class, SurfaceClass::AppCompat | SurfaceClass::WinApp) {
+            self.band_replay_inner(final_targets, false, e2e_fg)
+        } else {
+            0
+        };
+        // ② 抽样对拍（交叉核验强于复算期望——§7-⑤；挪到叠墨与 vgpu 上传之前：铺到边
+        // 应用此时 fb 尚未叠墨、与 VMO 逐字节相同；旧路只读 fb 换序无害）：SAMPLE_N 点
+        // 全落裁后集内（第 i 点取 final_targets[i%K]——A5-b），px() 读回 vs vmo_read 同
+        // 坐标，四个字节全比。失配 = 服务端 bug → eprintln loud（标记缺失 = smoke FAIL），
+        // 不拦应答（抽样 = 验证仪表非协议门）。带内点照比不跳；`bp` 计带内抽样点数。
         let mut n_pass = 0usize;
         let mut all_pass = true;
-        // 抽样与 blit 同用裁后集（final_targets）——空集帧（全在带内）
-        // 跳过抽样恒 pass（无 damage 面 = 无可对拍点）。
+        let mut bp = 0usize;
         if final_targets.is_empty() {
             n_pass = SAMPLE_N; // 空集合法帧：抽样面空转全过
         }
@@ -1876,6 +2926,9 @@ impl<'a> Srv<'a> {
                 .min(self.w - 1);
             let sy = ((r.y as u64 + r.h as u64 * (i as u64 + 1) / (SAMPLE_N as u64 + 1)) as usize)
                 .min(self.h - 1);
+            if point_in_any(&band_rects, band_n, sx as u32, sy as u32) {
+                bp += 1;
+            }
             let want = px(self.stride, sx, sy);
             let mut b4 = [0u8; 4];
             let off = (sy * self.stride + sx * 4) as u64;
@@ -1894,6 +2947,102 @@ impl<'a> Srv<'a> {
                 n_pass += 1;
             }
         }
+        // ③ 两层叠墨（仅铺到边前台帧，在抽样之后、vgpu 上传之前）：
+        // 刷新各 two_layer 槽的 under_ok；刚从假翻真的槽合成整带（补齐分帧写满的前半带），
+        // 原本就绪的槽只合成 final_targets ∩ band.rect（本帧抄过的区间）。
+        let mut extra_rects = [gp::Rect { x: 0, y: 0, w: 0, h: 0 }; BAND_SLOTS];
+        let mut extra_n = 0usize;
+        if e2e_fg {
+            let full_covered = final_n == 1 && final_targets[0] == fullrect;
+            for slot in 0..BAND_SLOTS {
+                let (Some(b), Some(c)) = (self.bands[slot], self.carve[slot]) else { continue };
+                if !c.two_layer {
+                    continue;
+                }
+                let was_ok = self.under_ok[slot];
+                if !was_ok && under_cov_full(&self.under_cov[slot], c.rows) {
+                    self.under_ok[slot] = true;
+                    if self.e2e_ready_loud & (1u8 << slot) == 0 {
+                        self.e2e_ready_loud |= 1u8 << slot;
+                        println!("guifbd: e2e under ready slot={} wid={}", slot, surface_id);
+                    }
+                }
+                if !self.under_ok[slot] {
+                    continue;
+                }
+                let ink_px = self.slot_ink_px(slot);
+                if !was_ok {
+                    // 刚就绪：整带叠墨；非整屏帧把整带矩形补进 vgpu 上传集。
+                    self.compose_band_rect(slot, b.rect, ink_px);
+                    if !full_covered {
+                        extra_rects[extra_n] = b.rect;
+                        extra_n += 1;
+                    }
+                } else {
+                    for r in final_targets {
+                        self.compose_band_rect(slot, *r, ink_px);
+                    }
+                }
+            }
+        }
+        // ④ B1-b/v2：vgpu 帧提交钩子——移至抽样与叠墨之后（设备侧看到叠墨后的像素；
+        // 旧路只读 fb 换序无害）。ramfb 相 None 短路返回 usize::MAX；空集不上传。
+        let vg = if extra_n == 0 {
+            self.vgpu_upload(final_targets)
+        } else {
+            let mut merged = [gp::Rect { x: 0, y: 0, w: 0, h: 0 }; CLIP_OUT_MAX + BAND_SLOTS];
+            merged[..final_n].copy_from_slice(final_targets);
+            merged[final_n..final_n + extra_n].copy_from_slice(&extra_rects[..extra_n]);
+            self.vgpu_upload(&merged[..final_n + extra_n])
+        };
+        // 有帽的常驻可观测行（GUI 根修第一轮定因用，帽满即静默）：来源
+        // surface、呈现拍生效分类、full、原始矩形数与首矩形、自窗在表、遮挡
+        // 片数与首片、裁后片数与首片、写入像素数、重放写数、vgpu 上传片数、
+        // 抽样过数与其中带内点数。
+        let is_sys = matches!(class, SurfaceClass::SysFace | SurfaceClass::InternalRefresh);
+        let budget = if is_sys { self.diag_sys > 0 || self.diag_after > 0 } else { self.diag_app > 0 };
+        if budget {
+            if is_sys {
+                if self.diag_sys > 0 {
+                    self.diag_sys -= 1;
+                } else {
+                    self.diag_after -= 1;
+                }
+            } else {
+                self.diag_app -= 1;
+                self.diag_after = DIAG_AFTER_APP;
+            }
+            let o0 = plan.occ0;
+            let ft0 = final_targets.first().copied().unwrap_or(gp::Rect { x: 0, y: 0, w: 0, h: 0 });
+            println!(
+                "guifbd: F sid={:x} cls={:?} full={} k={} r0={},{}+{}+{} own={} occ={} o0={},{}+{}+{} nt={} ft0={},{}+{}+{} px={} rp={} vg={} smp={}/{} bp={}",
+                surface_id,
+                class,
+                full as u8,
+                targets.len(),
+                r0.x,
+                r0.y,
+                r0.w,
+                r0.h,
+                own_idx.is_some() as u8,
+                occ_n,
+                o0.x,
+                o0.y,
+                o0.w,
+                o0.h,
+                final_n,
+                ft0.x,
+                ft0.y,
+                ft0.w,
+                ft0.h,
+                px_written,
+                rp,
+                vg,
+                n_pass,
+                SAMPLE_N,
+                bp
+            );
+        }
         (true, all_pass, n_pass)
     }
 
@@ -1904,6 +3053,299 @@ impl<'a> Srv<'a> {
             self.gfxf = true;
             println!("GFXF ok n={}", n_pass);
         }
+    }
+
+    // —— 开机双模式（契约 2026-11-30 §2/§8）：开机面节拍 / 桌面揭幕 / 文字面 ——
+
+    /// 续用序的收尾（见 `vio_takeover` 尾注）：装载器那份资源到了时刻就撤，只做一次。
+    /// 帧批平时只在下一次发帧前回收，发过帧之后在途数恒非零——所以到期时先把那一批
+    /// 收掉（到期时刻在接管一秒之后，那一批早已答完，一读即中），环空了再发这条同步
+    /// 命令（同步命令不许与异步批共用环）。提交通道已死就不撤了（同步命令会等到帽）。
+    fn unref_tick(&mut self, now: u64) {
+        let Some(due) = self.vgpu.as_ref().and_then(|v| v.unref_at_ns) else { return };
+        if now < due {
+            return;
+        }
+        let Some(v) = self.vgpu.as_mut() else { return };
+        if v.dead {
+            v.unref_at_ns = None;
+            return;
+        }
+        if !v.reap() {
+            return; // 收批失败：reap 已置 dead，下一拍走上面的分支把到期时刻清掉
+        }
+        v.unref_at_ns = None;
+        if !v.unref_loader_resource() {
+            eprintln!("guifbd: vgpu live adopt unref loader resource failed");
+        }
+    }
+
+    /// 开机面每拍（服务环顶、`tick_latch` 之后；deadline 臂见 [`Self::boot_deadline`]）：
+    /// 揭幕在途 → 揭幕状态机（补满拍或一步混合）；否则 splash 面读事件环（16
+    /// 毫秒节流）+ tick + 条区增量重画；verbose 面跟随（16 毫秒节流）+ 心跳 +
+    /// 停绘判据一。没起面 / 已关闭 / 未到点 = 零工作。
+    fn tick_boot(&mut self) {
+        let now = now_ns();
+        self.unref_tick(now);
+        if self.proof_pending {
+            self.proof_tick(now);
+        }
+        if self.reveal.is_some() {
+            self.tick_reveal(now);
+        } else {
+            let dirty = match self.splash.as_mut() {
+                Some(sp) if !sp.is_closed() => {
+                    sp.poll(now);
+                    sp.tick(now, fb_bytes(self.stride, self.h))
+                }
+                _ => None,
+            };
+            if let Some(d) = dirty {
+                self.push_dirty(&d);
+            }
+        }
+        self.blog_tick(now);
+    }
+
+    /// 揭幕状态机（`RevealStep` 纯步进；画与提交在这里）：
+    /// - **补满拍**：`Splash::tick_reveal` 整形者 tick 并重画条（推脏区）；
+    ///   整形者 Done 且最短可见已满 → 进混合（步 1 立即开始）。
+    /// - **混合步**：到点画第 k 步（k = 1..=7；一个 16.7 毫秒节拍一步），画完
+    ///   第一步超 40 毫秒（tcg 形）或 7 步走完 → 末步原样 blit（`present_frame`）
+    ///   并应答；否则排下一步。状态机由 deadline 驱动，不在环里睡。
+    fn tick_reveal(&mut self, now: u64) {
+        let phase = match self.reveal.as_ref() {
+            Some(r) => r.step.phase,
+            None => return,
+        };
+        match phase {
+            Phase::Fill => {
+                let dirty = match self.splash.as_mut() {
+                    Some(sp) => sp.tick_reveal(now, fb_bytes(self.stride, self.h)),
+                    None => None,
+                };
+                if let Some(d) = dirty {
+                    self.push_dirty(&d);
+                }
+                let ready = match self.splash.as_ref() {
+                    Some(sp) => {
+                        // 补满走完（整形者 Done）或到安全帽（`fill_over`）且最短可见已满 → 进混合。
+                        (sp.shaper_state() == ShaperState::Done || sp.fill_over(now))
+                            && sp.reveal_at_ms().map_or(true, |t| ns_to_ms(now) >= t)
+                    }
+                    None => true,
+                };
+                if ready {
+                    if let Some(r) = self.reveal.as_mut() {
+                        r.step.fill_done(now);
+                    }
+                }
+            }
+            Phase::Blend => {
+                let Some(step) = self.reveal.as_ref().and_then(|r| r.step.blend_due(now)) else { return };
+                let Some((vmo, full, rects, n)) = self.reveal.as_ref().map(|r| (r.frame.vmo, r.frame.full, r.frame.rects, r.frame.rect_count)) else { return };
+                let t0 = now_ns();
+                let ok = self.blend_step(step, vmo, full, &rects, n);
+                let elapsed = now_ns().saturating_sub(t0);
+                let done = !ok || self.reveal.as_mut().map_or(true, |r| r.step.step_done(t0, elapsed));
+                if done {
+                    self.reveal_finish();
+                }
+            }
+            Phase::Done => self.reveal_finish(),
+        }
+    }
+
+    /// 揭幕一步 α 混合（第 k 步，k = 1..=7）：对提交矩形逐行读源缓冲（经行
+    /// 弹舱，一次读满弹舱的若干行）、按 `blend_px` 合进 fb、再推 TRANSFER +
+    /// FLUSH（ramfb 相不推——fb 即屏）。源读失败 = 本步作废（loud 一次）、
+    /// 返回 false 让调用方直接走末步原样 blit（揭幕照常完成）。像素语义见
+    /// lib `blend_px` 注：源当不透明 XRGB、第 k 步源占 k/8。
+    fn blend_step(&mut self, k: u32, hvmo: Handle, full: bool, rects: &[gp::Rect; gp::DAMAGE_MAX], rect_count: usize) -> bool {
+        let fbw = self.w as u32;
+        let fbh = self.h as u32;
+        let fullrect = gp::Rect { x: 0, y: 0, w: fbw, h: fbh };
+        let targets: &[gp::Rect] = if full {
+            core::slice::from_ref(&fullrect)
+        } else {
+            &rects[..rect_count.min(gp::DAMAGE_MAX)]
+        };
+        // 裁进屏内（与 blit 路同构交域语义）。
+        let mut vr = [vgp::Rect::new(0, 0, 0, 0); FLUSH_RECT_MAX];
+        let mut nsrc = 0usize;
+        for r in targets.iter().take(FLUSH_RECT_MAX) {
+            vr[nsrc] = vgp::Rect::new(r.x, r.y, r.w, r.h);
+            nsrc += 1;
+        }
+        let mut cl = [vgp::Rect::new(0, 0, 0, 0); FLUSH_RECT_MAX];
+        let Some((kept, _env)) = rects_clip_into(&mut cl, &vr[..nsrc], fbw, fbh) else { return false };
+        if kept == 0 {
+            return false; // 空集：没什么可混，直接末步
+        }
+        let stride_px = self.stride / 4;
+        let rows_per = (ROW_BOUNCE_MAX / self.stride).max(1);
+        let fb = fb_pixels(self.stride, self.h);
+        for r in &cl[..kept] {
+            let (x0, y0) = (r.x as usize, r.y as usize);
+            let (x1, y1) = ((r.x + r.width) as usize, (r.y + r.height) as usize);
+            let mut y = y0;
+            while y < y1 {
+                let rows = rows_per.min(y1 - y);
+                let len = rows * self.stride;
+                if berry_vmo_read(hvmo, self.bounce.as_mut_ptr(), (y * self.stride) as u64, len) != 0 {
+                    if !self.blend_loud {
+                        self.blend_loud = true;
+                        eprintln!("guifbd: reveal blend vmo_read fail @y={}", y);
+                    }
+                    return false;
+                }
+                for ry in 0..rows {
+                    let sbase = ry * self.stride;
+                    let dbase = (y + ry) * stride_px;
+                    for x in x0..x1 {
+                        let o = sbase + x * 4;
+                        let s = u32::from_le_bytes([self.bounce[o], self.bounce[o + 1], self.bounce[o + 2], self.bounce[o + 3]]);
+                        fb[dbase + x] = blend_px(fb[dbase + x], s, k);
+                    }
+                }
+                y += rows;
+            }
+        }
+        if let Some(v) = self.vgpu.as_mut() {
+            v.submit_frame(full, rects, rect_count);
+        }
+        true
+    }
+
+    /// 揭幕收尾：末步原样呈现（与现役提交路径逐字节同、带缓存 seed 与 7 点
+    /// 抽样、FRAME_CALLBACK/RELEASE_WAIT 届时应答）；随后开机面关闭（G5）。
+    fn reveal_finish(&mut self) {
+        let Some(run) = self.reveal.take() else { return };
+        let RevealRun { step: _, frame } = run;
+        let now = now_ns();
+        self.present_frame(frame, now);
+        if let Some(sp) = self.splash.as_mut() {
+            sp.close();
+            // 自证两行延后打（[`Self::proof_tick`]）：收尾这一刻 DESKTOP 终态记录多半
+            // 还在 16 毫秒读节流里，立刻打时刻表就少最后一格。
+            self.proof_pending = true;
+            self.proof_due_ns = now.saturating_add(PROOF_WAIT_NS);
+        }
+    }
+
+    /// 开机面自证两行（恰一次）：揭幕收尾后每拍再读一次环，读到 DESKTOP（28）或到点
+    /// （800 毫秒兜底——启动器没投终态也要打）即打。第一行是记账：ev = 事件环读到的
+    /// 条数、fed = 喂进整形者的、drop = 号不在词表或本形态不进表的、rej = 整形者拒收的
+    /// （越界或坏真实量，恒 0 才对）、t0 = 首帧时刻、reveal = 揭幕收尾时刻（毫秒，同一
+    /// 钟）、pm = 末笔千分率；第二行是每个阶段号最近一条记录的时刻——对拍串口标记与
+    /// 剖面实测用。两行都是小写 kebab、不带 ` ok`、与 markers 五表互非子串（宿主测试钉板）。
+    fn proof_tick(&mut self, now: u64) {
+        let Some(sp) = self.splash.as_mut() else {
+            self.proof_pending = false;
+            return;
+        };
+        sp.poll_proof(now);
+        if sp.last_t_ms()[28] == 0 && now < self.proof_due_ns {
+            return;
+        }
+        self.proof_pending = false;
+        let reveal_ns = self.proof_due_ns.saturating_sub(PROOF_WAIT_NS);
+        let mut pbuf = [0u8; 160];
+        let pn = guifbd::bootface::proof_line_into(&sp.proof(reveal_ns), &mut pbuf);
+        if pn > 0 {
+            println!("{}", core::str::from_utf8(&pbuf[..pn]).unwrap_or("bootface: ev=?"));
+        }
+        let mut ebuf = [0u8; 512];
+        let en = guifbd::bootface::bootev_line_into(sp.last_t_ms(), &mut ebuf);
+        if en > 0 {
+            println!("{}", core::str::from_utf8(&ebuf[..en]).unwrap_or("bootev: ?"));
+        }
+    }
+
+    /// 推开机面的一拍脏区（条区间、字模区各一块——一批发车：K×TRANSFER +
+    /// 1×FLUSH 包络；ramfb 相 None 短路，fb 即屏）。
+    fn push_dirty(&mut self, d: &DirtyRects) {
+        if d.n == 0 {
+            return;
+        }
+        if let Some(v) = self.vgpu.as_mut() {
+            v.submit_frame(false, &d.rects, d.n);
+        }
+    }
+
+    /// verbose 文字面一拍：跟随（整幅搬或只画脏行）与心跳各出一拍脏区（同拍
+    /// 都有就一批发车——最多两块 TRANSFER 加一个 FLUSH 包络；poll 擦掉旧心跳
+    /// 时 heartbeat 同拍把它画回来，不闪）；停绘判据一（环里出现 `LAUNCH ok`
+    /// 行）先到先停。
+    fn blog_tick(&mut self, now: u64) {
+        let mut dirty: [Option<gp::Rect>; 2] = [None, None];
+        if let Some(bl) = self.blog.as_mut() {
+            if bl.active() {
+                let fb = fb_pixels(self.stride, self.h);
+                dirty[0] = bl.poll(now, fb);
+                dirty[1] = bl.heartbeat(now, fb);
+            }
+        }
+        let mut rects = [gp::Rect { x: 0, y: 0, w: 0, h: 0 }; 2];
+        let mut n = 0usize;
+        for r in dirty.into_iter().flatten() {
+            rects[n] = r;
+            n += 1;
+        }
+        if n > 0 {
+            if let Some(v) = self.vgpu.as_mut() {
+                v.submit_frame(false, &rects, n);
+            }
+        }
+        let stopped = self.blog.as_mut().and_then(|bl| bl.stop_if_due(false));
+        if let Some(why) = stopped {
+            self.blog_off_line(why);
+        }
+    }
+
+    /// 文字面停绘自证行（G7；只在 verbose 形打一次）：
+    /// `bootlog face off why=launch|present rows=N scrolls=S max_ms=M`。
+    fn blog_off_line(&mut self, why: StopWhy) {
+        if let Some(bl) = self.blog.as_ref() {
+            println!("{}{} rows={} scrolls={} max_ms={}", LINE_OFF, why.label(), bl.rows(), bl.scrolls, bl.max_ms);
+        }
+    }
+
+    /// 开机面的 deadline 臂（只在开机面活跃期间）：splash 常规拍 = 距上拍一个
+    /// 节拍；揭幕补满拍同上、混合步 = 下一步时刻；verbose = 距上次读口一个
+    /// 节流周期。全不活跃 → `None`（零唤醒不变量回位）。
+    fn boot_deadline(&self) -> Option<u64> {
+        let mut d: Option<u64> = None;
+        let mut arm = |x: u64| d = Some(d.map_or(x, |o| o.min(x)));
+        match self.reveal.as_ref() {
+            Some(r) => match r.step.phase {
+                Phase::Fill => {
+                    if let Some(sp) = self.splash.as_ref() {
+                        arm(sp.next_tick_ns());
+                    }
+                }
+                Phase::Blend => arm(r.step.next_ns),
+                // Done 不臂：它只在 `step_done` 返回真的同一拍出现，`tick_reveal` 随即 `reveal_finish`
+                // 把 `reveal` 取走——收尾要是挪出同一拍，这里就没有唤醒、揭幕挂死。
+                Phase::Done => {}
+            },
+            None => {
+                if let Some(sp) = self.splash.as_ref() {
+                    if !sp.is_closed() && !sp.is_revealing() {
+                        arm(sp.next_tick_ns());
+                    }
+                }
+            }
+        }
+        if let Some(bl) = self.blog.as_ref() {
+            if bl.active() {
+                arm(bl.next_poll_ns());
+            }
+        }
+        if self.proof_pending {
+            arm(self.proof_due_ns);
+        }
+        d
     }
 
     /// hdi 域分发：四 op 退化形（软 vsync；wire 零改动——§7-②）。
@@ -2021,6 +3463,7 @@ impl<'a> Srv<'a> {
                                 &[gp::Rect { x: 0, y: 0, w: 0, h: 0 }; gp::DAMAGE_MAX],
                                 0,
                                 SurfaceClass::InternalRefresh,
+                                SID_P5,
                             );
                             if read_ok {
                                 let (presented_ns, _seq) = self.present_stamp(now);
@@ -2057,8 +3500,14 @@ impl<'a> Srv<'a> {
                             //（refresh 语义逐字保真；InternalRefresh 口径
                             // 同即时面：不缓存不重放）。
                             class: SurfaceClass::InternalRefresh,
+                            surface_id: SID_P5,
                             latch_ns,
                             unsquashable: false,
+                            await_table: false,
+                            held_gate: false,
+                            await_chk_ns: 0,
+                            await_until_ns: 0,
+                            await_grace: 0,
                         });
                         st_rep(ch, gp::ST_OK);
                     }
@@ -2223,8 +3672,16 @@ impl<'a> Srv<'a> {
 /// 控制队列 qsize（整环落一页——berry-virtio 单页承诺；QEMU QueueNumMax
 /// 远大于此）。
 const VIO_QSIZE: u16 = 16;
-/// framebuffer 资源 id（v1 单资源单 scanout；多资源/动态分辨率挂 v2）。
+/// framebuffer 资源 id（v1 单资源单 scanout；多资源/动态分辨率挂 v2）。复位
+/// 初始化建 1 号；续用装载器留下的活设备时另建 2 号（1 号还在扫描输出上，
+/// 切换之前两份并存）——实例里记的是自己那一份（`Vgpu::res`）。
 const VIO_RES: u32 = 1;
+const VIO_RES_ADOPT: u32 = guifbd::RES_ADOPT;
+/// 续用序验通那一条命令的等应答帽。常态设备在门铃返回前就答完（微秒级）；
+/// 帽只在「设备看着是活的、其实续不上」时走到——显示服务崩溃后被监督重启，
+/// 队列早被上一个实例用到了别的序号，设备把首个缓冲当成积压而自断、不应答。
+/// 50 毫秒是「宿主一忙设备侧就是毫秒级」的十倍，又远短于复位路的 10 秒帽。
+const VIO_ADOPT_CAP_NS: u64 = 50_000_000;
 /// scanout id（QEMU `max_outputs` 默认 1——单屏）。
 const VIO_SCANOUT: u32 = 0;
 /// 控制队列 qidx（QEMU `virtio_gpu_device_realize`：ctrl=0/cursor=1——v1
@@ -2232,10 +3689,14 @@ const VIO_SCANOUT: u32 = 0;
 const VIO_CTRLQ: u32 = 0;
 /// DMA VMO 幅：page0 = virtqueue 整环、page1 = 命令/响应/间接表三缓冲。
 const VIO_DMA_LEN: u64 = 2 * 4096;
-/// used ring 轮询帽（QEMU 2D 全命令即答——常态首查即中；超帽 = 传输层
-/// 断，停刷不杀服务）与 1ms 步进（vblk 同值同义）。
+/// used ring 轮询帽（超帽 = 传输层断：同步命令回 None、帧回收停刷，都不杀服务）。
+/// 等法见 [`Vgpu::wait_used`]——先紧凑轮询再一步一睡，自旋窗与步长是 lib 的
+/// [`guifbd::WAIT_SPIN_NS`] 与 [`guifbd::WAIT_SLEEP_STEP_NS`]。
 const VIO_POLL_CAP_NS: u64 = 10_000_000_000;
+/// 复位等待的睡眠步长（等状态位归零——vblk 同值同义）。
 const VIO_POLL_STEP_NS: u64 = 1_000_000;
+/// 接管完成之后多久撤掉装载器那份资源（见 `vio_takeover` 尾注）：那时桌面已经起来。
+const UNREF_DELAY_NS: u64 = 1_000_000_000;
 /// STATUS 复位回读帽（真机复位 ms 级；QEMU 同步即 0——vblk 同值）。
 const VIO_RESET_CAP_NS: u64 = 1_000_000_000;
 
@@ -2350,8 +3811,17 @@ struct VioDma {
 
 /// 建控制队列（vblk `setup_queue` 直改：Q_SEL/Q_NUM/三址 LOW+HIGH/
 /// Q_READY=1 回读验——modern 序）。
-fn vio_setup_queue(regs: *mut u32) -> Option<VioDma> {
+/// `seed` 是环页暂存里 `avail.idx` 与 `used.idx` 的起点：复位初始化播种零
+/// （原样）；续用装载器留下的活设备时播种契约数（`vio::LIVE_CTRL_PUBLISHED`）
+/// ——设备侧的消费游标停在那里，新环的序号必须与之衔接。整环页随后每发一条
+/// 命令都整体落进 DMA，所以 used.idx 也是从这个暂存值出发的。
+fn vio_setup_queue(regs: *mut u32, seed: u16) -> Option<VioDma> {
     let lay = vio::RingLayout::new(VIO_QSIZE as usize)?;
+    {
+        // SAFETY: 单线程独占窗（模块头 statics 注）；只动两个序号字段。
+        let ring: &mut [u8; 4096] = unsafe { &mut *core::ptr::addr_of_mut!(VIO_RING) };
+        vio::seed_live(ring, &lay, seed)?;
+    }
     let mut vmo = 0 as Handle;
     if berry_vmo_create(VIO_DMA_LEN, 0, &mut vmo) != 0 || vmo == 0 {
         return None;
@@ -2393,6 +3863,11 @@ struct Vgpu {
     dma: VioDma,
     w: u32,
     h: u32,
+    /// 本实例的资源号（命令里填的 `resource_id`）：复位初始化 1 号、续用 2 号。
+    res: u32,
+    /// 占用槽号与 `GET_DISPLAY_INFO` 的首 pmode（只记日志——`FB ok vgpu` 行用）。
+    slot: usize,
+    pmode: (u32, u32),
     /// 停刷位：一次提交通道失败即置——fb 窗同段 ramfb 扫描保屏活（坏设备
     /// 不得杀呈现链），后续提交短路。
     dead: bool,
@@ -2410,15 +3885,127 @@ struct Vgpu {
     /// 常态噪声——per-frame 打点会经 console 管道自激成环，立法禁入）。
     log_rects: bool,
     log_reap: bool,
+    /// 续用序的收尾到期时刻（`CLOCK_MONOTONIC` 纳秒）：Some = 装载器那份资源还没撤。
+    unref_at_ns: Option<u64>,
+}
+
+/// 等设备应答的失败面（[`Vgpu::wait_used`]）。
+enum WaitFail {
+    Clock,
+    Read,
+    Sleep,
+    Timeout,
 }
 
 impl Vgpu {
+    /// 等到 used.idx 追平 `expect`：先紧凑轮询 [`guifbd::WAIT_SPIN_NS`]，再一步一睡，
+    /// 到帽放弃（判步单源 [`vio::wait_step`]）。`cmd_sync_capped` 与 `reap` 共用这一份
+    /// ——发完命令就睡等于把处理器让给同优先级的其它服务，开机那一会儿让出去就要等
+    /// 别人的时间片走完才排得回来。
+    fn wait_used(&self, expect: u16, cap_ns: u64) -> Result<(), WaitFail> {
+        let off = DMA_RING_OFF + self.dma.lay.used_off as u64 + 2;
+        let mut now = 0u64;
+        if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 {
+            return Err(WaitFail::Clock);
+        }
+        let start = now;
+        loop {
+            let mut u = [0u8; 2];
+            if berry_vmo_read(self.dma.vmo, u.as_mut_ptr(), off, 2) != 0 {
+                return Err(WaitFail::Read);
+            }
+            if u16::from_le_bytes(u) == expect {
+                return Ok(());
+            }
+            if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 {
+                return Err(WaitFail::Clock);
+            }
+            match vio::wait_step(now.saturating_sub(start), cap_ns, guifbd::WAIT_SPIN_NS) {
+                vio::WaitStep::Poll => continue,
+                vio::WaitStep::Sleep => {
+                    if berry_thread_sleep(now + guifbd::WAIT_SLEEP_STEP_NS) != 0 {
+                        return Err(WaitFail::Sleep);
+                    }
+                }
+                vio::WaitStep::GiveUp => return Err(WaitFail::Timeout),
+            }
+        }
+    }
+    /// 接管序第二段之前置：整幅 `TRANSFER_TO_HOST_2D`（同步单命令——接管是
+    /// 一次性动作，走 cmd_sync 不走异步批：之后紧接的 SET_SCANOUT 也走
+    /// cmd_sync，同一 ring 的 desc[0] 不许在异步批在途时改写）。契约 §8：
+    /// 先传内容后切扫描源、不清屏。
+    fn transfer_full_sync(&mut self) -> bool {
+        let cmd: &mut [u8; 64] = unsafe { &mut *core::ptr::addr_of_mut!(VIO_CMD) };
+        let Some(n) = vgp::encode_transfer_to_host_2d(
+            cmd,
+            &vgp::CtrlHdr::new(vgp::CMD_TRANSFER_TO_HOST_2D),
+            &vgp::TransferToHost2d { r: vgp::Rect::new(0, 0, self.w, self.h), offset: 0, resource_id: self.res },
+        ) else {
+            return false;
+        };
+        matches!(self.cmd_sync(n), Some(vgp::Resp::OkNodata(_)))
+    }
+
+    /// 接管序第二段：`SET_SCANOUT`（资源已 TRANSFER 后才切扫描源——占位图
+    /// 「Display output is not active.」到此消失）。
+    fn set_scanout_sync(&mut self) -> bool {
+        let cmd: &mut [u8; 64] = unsafe { &mut *core::ptr::addr_of_mut!(VIO_CMD) };
+        let Some(n) = vgp::encode_set_scanout(
+            cmd,
+            &vgp::CtrlHdr::new(vgp::CMD_SET_SCANOUT),
+            &vgp::SetScanout {
+                r: vgp::Rect::new(0, 0, self.w, self.h),
+                scanout_id: VIO_SCANOUT,
+                resource_id: self.res,
+            },
+        ) else {
+            return false;
+        };
+        matches!(self.cmd_sync(n), Some(vgp::Resp::OkNodata(_)))
+    }
+
+    /// 接管序第三段：整幅 `RESOURCE_FLUSH`（同步）——把已上传像素交
+    /// `qemu_console_update`。
+    fn flush_full_sync(&mut self) -> bool {
+        let cmd: &mut [u8; 64] = unsafe { &mut *core::ptr::addr_of_mut!(VIO_CMD) };
+        let Some(n) = vgp::encode_resource_flush(
+            cmd,
+            &vgp::CtrlHdr::new(vgp::CMD_RESOURCE_FLUSH),
+            &vgp::ResourceFlush { r: vgp::Rect::new(0, 0, self.w, self.h), resource_id: self.res },
+        ) else {
+            return false;
+        };
+        matches!(self.cmd_sync(n), Some(vgp::Resp::OkNodata(_)))
+    }
+
+    /// 续用序收尾：撤掉装载器那份资源（1 号——扫描输出已切到本实例的 2 号，
+    /// 它只是设备侧八兆字节的死图像）。由 [`Srv::unref_tick`] 在到期后调，调它
+    /// 之前那一帧批已经收掉。尽力而为：撤不掉不碍显示，下次复位自清。
+    fn unref_loader_resource(&mut self) -> bool {
+        let cmd: &mut [u8; 64] = unsafe { &mut *core::ptr::addr_of_mut!(VIO_CMD) };
+        let Some(n) = vgp::encode_resource_unref(
+            cmd,
+            &vgp::CtrlHdr::new(vgp::CMD_RESOURCE_UNREF),
+            VIO_RES,
+        ) else {
+            return false;
+        };
+        matches!(self.cmd_sync(n), Some(vgp::Resp::OkNodata(_)))
+    }
+
     /// 同步命令车（命令/响应对——QEMU 2D 全命令即答，used ring 收割即
     /// 背压）：调用方已把命令帧编进 VIO_CMD（长 cmd_len）→ 落 DMA → 间接
     /// 链 [cmd|resp] 构表落 DMA → ring desc[0] = INDIRECT 头 → 整 ring 页
     /// 落 DMA → dmb ish → 门铃 → poll used.idx 前进 → 读回响应（24B 头
     /// 分流，DISPLAY_INFO 补整帧）。任一面失败 None（调用方定死法）。
     fn cmd_sync(&mut self, cmd_len: usize) -> Option<vgp::Resp> {
+        self.cmd_sync_capped(cmd_len, VIO_POLL_CAP_NS)
+    }
+
+    /// 同 [`Vgpu::cmd_sync`]，等应答的帽由调用方给（续用序的验通命令用短帽——
+    /// 续不上要尽快退回复位初始化，不在 10 秒帽里干等）。
+    fn cmd_sync_capped(&mut self, cmd_len: usize, cap_ns: u64) -> Option<vgp::Resp> {
         // SAFETY: 单线程独占窗（模块头 statics 注）。
         let ring: &mut [u8; 4096] = unsafe { &mut *core::ptr::addr_of_mut!(VIO_RING) };
         let ind: &mut [u8; CHAIN_MAX * vio::DESC_SZ] =
@@ -2457,33 +4044,8 @@ impl Vgpu {
         // SAFETY: 纯屏障指令（vblk 同款——Normal 写 → Device 门铃写排序）。
         unsafe { core::arch::asm!("dmb ish") };
         vio_wr(self.regs, vio::mmio::Q_NOTIFY, VIO_CTRLQ);
-        // poll used.idx 前进（10s 帽 1ms 步进）。
-        let mut now = 0u64;
-        if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 {
-            return None;
-        }
-        let deadline = now + VIO_POLL_CAP_NS;
-        loop {
-            let mut u = [0u8; 2];
-            if berry_vmo_read(
-                self.dma.vmo,
-                u.as_mut_ptr(),
-                DMA_RING_OFF + self.dma.lay.used_off as u64 + 2,
-                2,
-            ) != 0
-            {
-                return None;
-            }
-            if u[0] as u16 | (u[1] as u16) << 8 == expect {
-                break;
-            }
-            if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 || now >= deadline {
-                return None;
-            }
-            if berry_thread_sleep(now + VIO_POLL_STEP_NS) != 0 {
-                return None;
-            }
-        }
+        // 等应答：先紧凑轮询再一步一睡（`wait_used`）；帽由调用方给。
+        self.wait_used(expect, cap_ns).ok()?;
         // 整洁面：中断状态确认（poll 模型 ACK 清之——vblk 同款）。
         let isr = vio_rd(self.regs, vio::mmio::INT_STATUS);
         if isr != 0 {
@@ -2512,7 +4074,7 @@ impl Vgpu {
     }
 
     /// v2 回收（发车/回执拆分的回执半——「响应桶延迟消费」）：等 used.idx
-    /// 追平 published（10s 帽 1ms 步进，v1 cmd_sync 同参）→ 中断 ACK →
+    /// 追平 published（先紧凑轮询再一步一睡，10 秒帽；v1 cmd_sync 同一份 `wait_used`）→ 中断 ACK →
     /// 响应桶单次读回（pending×24B）→ 逐命令 OK + 末命令（FLUSH）fence
     /// 回显校验。QEMU 2D 控制队列 BH 单轮吃全批（`virtio_gpu_handle_ctrl`
     /// while-pop），发车到回执 = 一个 BH 往返——**正常态下帧间 CPU 工作
@@ -2524,31 +4086,13 @@ impl Vgpu {
             return true; // 闲态短路（init 后首帧/停刷后）
         }
         let t0 = now_ns();
-        let mut now = 0u64;
-        if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 {
-            return self.die("v2 clock");
-        }
-        let deadline = now + VIO_POLL_CAP_NS;
-        loop {
-            let mut u = [0u8; 2];
-            if berry_vmo_read(
-                self.dma.vmo,
-                u.as_mut_ptr(),
-                DMA_RING_OFF + self.dma.lay.used_off as u64 + 2,
-                2,
-            ) != 0
-            {
-                return self.die("v2 used 读回");
-            }
-            if u16::from_le_bytes(u) == self.published {
-                break;
-            }
-            if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 || now >= deadline {
-                return self.die("v2 reap 超时");
-            }
-            if berry_thread_sleep(now + VIO_POLL_STEP_NS) != 0 {
-                return self.die("v2 reap sleep");
-            }
+        if let Err(e) = self.wait_used(self.published, VIO_POLL_CAP_NS) {
+            return self.die(match e {
+                WaitFail::Timeout => "v2 reap 超时",
+                WaitFail::Read => "v2 used 读回",
+                WaitFail::Sleep => "v2 reap sleep",
+                WaitFail::Clock => "v2 clock",
+            });
         }
         // 整洁面：中断状态确认（poll 模型 ACK 清之——vblk/v1 同款；批单次）。
         let isr = vio_rd(self.regs, vio::mmio::INT_STATUS);
@@ -2599,9 +4143,11 @@ impl Vgpu {
     ///   更深流水线（多帧在途+缓冲池+信用记账）挂 v3。
     /// - 全矩形界外（裁剪空集）= blit 零写入 → 零提交（「无 damage 不
     ///   提交」的设备侧同构执法）。
-    fn submit_frame(&mut self, full: bool, rects: &[gp::Rect], rect_count: usize) {
+    fn submit_frame(&mut self, full: bool, rects: &[gp::Rect], rect_count: usize) -> usize {
+        // 返回值 = 上传的 TRANSFER 矩形数（2026-11-27 起给提交路径诊断行用；
+        // dead/空集/停刷路恒 0）。
         if self.dead {
-            return;
+            return 0;
         }
         // ① gp→vgp 矩形换面（full = 单全帧矩形）。
         let mut vr = [vgp::Rect::new(0, 0, 0, 0); FLUSH_RECT_MAX];
@@ -2619,24 +4165,24 @@ impl Vgpu {
         let mut cl = [vgp::Rect::new(0, 0, 0, 0); FLUSH_RECT_MAX];
         let Some((kept, env)) = rects_clip_into(&mut cl, &vr[..n_src], self.w, self.h) else {
             self.die("v2 裁剪超容"); // 理论不可达（wire 帽 ≤ DAMAGE_MAX 互钉）
-            return;
+            return 0;
         };
         if kept == 0 {
-            return; // 全界外：blit 零写入——无 damage 不提交
+            return 0; // 全界外：blit 零写入——无 damage 不提交
         }
         // ③ 编帧批（statics——与设备处理上帧重叠）。
         let fence = self.fence_seq.wrapping_add(1);
         // SAFETY: 单线程独占窗（模块头 statics 注）。
         let cmds: &mut [u8; FRAME_CMD_MAX * ACMD_SZ] =
             unsafe { &mut *core::ptr::addr_of_mut!(VIO_ACMD) };
-        let Some(n) = frame_flush_batch(cmds, VIO_RES, self.w, self.h, &cl[..kept], &env, fence)
+        let Some(n) = frame_flush_batch(cmds, self.res, self.w, self.h, &cl[..kept], &env, fence)
         else {
             self.die("v2 批编帧");
-            return;
+            return 0;
         };
         // ④ 回收上帧回执（发车前——DMA 缓冲复用的正确性序）。
         if !self.reap() {
-            return;
+            return 0;
         }
         // ⑤ 构链：每命令间接链 [cmd_i | resp_i]（resp 24B 设备写槽 = 桶位）。
         let ind: &mut [u8; FRAME_CMD_MAX * 2 * vio::DESC_SZ] =
@@ -2664,7 +4210,7 @@ impl Vgpu {
                 .is_none()
             {
                 self.die("v2 构链");
-                return;
+                return 0;
             }
         }
         // ⑥ 落 DMA（两写——v1 每命令三写 × n 命令 → 批恒两写）。
@@ -2682,7 +4228,7 @@ impl Vgpu {
             ) != 0
         {
             self.die("v2 DMA 写");
-            return;
+            return 0;
         }
         // ⑦ ring：desc[i] = INDIRECT 头（指本命令表）→ publish 全批 → 整
         // ring 页单写 → dmb → **单次门铃**（QEMU ctrl BH 一轮吃全批）。
@@ -2701,13 +4247,13 @@ impl Vgpu {
                 || vio::publish(ring, &self.dma.lay, i as u16).is_none()
             {
                 self.die("v2 ring 构表");
-                return;
+                return 0;
             }
         }
         self.published = self.published.wrapping_add(n as u16);
         if berry_vmo_write(self.dma.vmo, ring.as_ptr(), DMA_RING_OFF, 4096) != 0 {
             self.die("v2 ring 写");
-            return;
+            return 0;
         }
         // SAFETY: 纯屏障指令（vblk/v1 同款——Normal 写 → Device 门铃写排序）。
         unsafe { core::arch::asm!("dmb ish") };
@@ -2727,6 +4273,7 @@ impl Vgpu {
                 kept, env.width, env.height, env.x, env.y, permille
             );
         }
+        kept
     }
 
     /// v2 全帧形入口（console 路 / init 首推 / SUBMIT FULL——v1 `flush_full`
@@ -2736,10 +4283,117 @@ impl Vgpu {
     }
 }
 
-/// 初始化链（lib `INIT_SEQ` 四命令——SET_SCANOUT 殿后：QEMU 对 scanout
-/// 资源 require_backing，序反即 RESP_ERR 族）。每步失败单行诊断 + None
-/// （调用方落 ramfb 保活；gpu 相 `FB ok vgpu` 缺席 = smoke FAIL loud）。
-fn vio_init(w: usize, h: usize, stride: usize, fmt_raw: u32, fb_pa: u64) -> Option<Vgpu> {
+/// 初始化链入口：先试续用装载器留下的活设备（[`vio_adopt`]，屏上不闪），续不
+/// 上再走复位初始化（[`vio_init_reset`]）。`adopt` 为假直接复位初始化——监督
+/// 重启的显示服务（队列早被上一个实例用走）。每步失败单行诊断 + None（调用方
+/// 落 ramfb 保活；gpu 相 `FB ok vgpu` 缺席 = smoke FAIL loud）。
+fn vio_init(w: usize, h: usize, stride: usize, fmt_raw: u32, fb_pa: u64, adopt: bool) -> Option<Vgpu> {
+    if adopt {
+        if let Some(v) = vio_adopt(w, h, stride, fmt_raw, fb_pa) {
+            return Some(v);
+        }
+    }
+    vio_init_reset(w, h, stride, fmt_raw, fb_pa)
+}
+
+/// 续用装载器留下的活设备（开机双模式契约 §8 补刀；两头靠 `berry-virtio` 的
+/// [`vio::ST_LIVE`] 与 [`vio::LIVE_CTRL_PUBLISHED`] 对上）。
+///
+/// 规范的初始化序从复位起，而复位会把扫描输出拆掉——屏上立刻换成 QEMU 的
+/// `Display output is not active.` 占位图，到本服务重新挂上扫描源才换回来
+/// （2026-11-30 迹点实测 117 毫秒，其中约 110 毫秒是旧等法睡了一步之后醒来
+/// 排不上处理器——那时最高优先级上有内核的 `waker` 在忙转）。装载器离开时设备
+/// 是活的：四位置满、扫描输出指着它的 1 号资源、
+/// 控制队列恰好发布了契约那么多条命令。这里就不复位、不重协商：
+///
+/// 1. 状态恰为 [`vio::ST_LIVE`] 才试（`guifbd::device_left_live`）；
+/// 2. 控制队列换到自己的环上，序号从契约数续起（`vio_setup_queue`）；
+/// 3. 第一条命令 `GET_DISPLAY_INFO` 带短帽验通——验的就是「设备侧游标确实
+///    停在装载器停下的地方、`INDIRECT_DESC` 确实协商过」：显示服务被监督
+///    重启时队列早被上一个实例用走，这条命令发不出去，帽到即退；
+/// 4. 另建 2 号资源挂同一块缓冲。1 号还在扫描输出上，屏上内容不变，等
+///    调用方定好首帧、整幅上传之后才切过去（[`vio_takeover`]）。
+///
+/// 任一步不成 → 单行诊断 + None，调用方走复位初始化（那一路屏上会闪一次
+/// 占位图，功能照常）。几何门的诊断归复位路打，这里静默返回。
+fn vio_adopt(w: usize, h: usize, stride: usize, fmt_raw: u32, fb_pa: u64) -> Option<Vgpu> {
+    let declined = |why: &str| -> Option<Vgpu> {
+        eprintln!("guifbd: vgpu live adopt declined why={}", why);
+        None
+    };
+    if stride != w * 4 || vgp::ramfb_fmt_to_gpu(fmt_raw).is_none() {
+        return None;
+    }
+    let slot = vio_scan()?;
+    let regs = vio_regs(slot);
+    if !guifbd::device_left_live(vio_rd(regs, vio::mmio::STATUS)) {
+        return None; // 不是装载器离开时的样子——复位路照常，不算降级
+    }
+    let Some(dma) = vio_setup_queue(regs, vio::LIVE_CTRL_PUBLISHED) else {
+        return declined("queue");
+    };
+    let mut v = Vgpu {
+        regs,
+        dma,
+        w: w as u32,
+        h: h as u32,
+        res: VIO_RES_ADOPT,
+        slot,
+        pmode: (0, 0),
+        dead: false,
+        published: vio::LIVE_CTRL_PUBLISHED,
+        pending: 0,
+        pending_fence: 0,
+        fence_seq: 0,
+        log_rects: false,
+        log_reap: false,
+        unref_at_ns: None,
+    };
+    // 验通：GET_DISPLAY_INFO 带短帽。
+    let cmd: &mut [u8; 64] = unsafe { &mut *core::ptr::addr_of_mut!(VIO_CMD) };
+    let n = vgp::encode_get_display_info(cmd, &vgp::CtrlHdr::new(vgp::CMD_GET_DISPLAY_INFO))?;
+    match v.cmd_sync_capped(n, VIO_ADOPT_CAP_NS) {
+        Some(vgp::Resp::OkDisplayInfo(_, info)) => v.pmode = (info.pmodes[0].r.width, info.pmodes[0].r.height),
+        _ => return declined("probe"),
+    }
+    // 另建 2 号资源（1 号是装载器那份，还在扫描输出上）。
+    let n = vgp::encode_resource_create_2d(
+        cmd,
+        &vgp::CtrlHdr::new(vgp::CMD_RESOURCE_CREATE_2D),
+        &vgp::Create2d {
+            resource_id: VIO_RES_ADOPT,
+            format: vgp::ramfb_fmt_to_gpu(fmt_raw)?,
+            width: w as u32,
+            height: h as u32,
+        },
+    )?;
+    if !matches!(v.cmd_sync(n), Some(vgp::Resp::OkNodata(_))) {
+        return declined("create");
+    }
+    let Some((addr, len)) = attach_entry(fb_pa, (stride * h) as u64) else {
+        return declined("backing-range");
+    };
+    let n = vgp::encode_resource_attach_backing(
+        cmd,
+        &vgp::CtrlHdr::new(vgp::CMD_RESOURCE_ATTACH_BACKING),
+        VIO_RES_ADOPT,
+        &[vgp::MemEntry { addr, length: len }],
+    )?;
+    if !matches!(v.cmd_sync(n), Some(vgp::Resp::OkNodata(_))) {
+        return declined("backing");
+    }
+    println!("guifbd: vgpu live adopt idx={}", vio::LIVE_CTRL_PUBLISHED);
+    Some(v)
+}
+
+/// 初始化链第一段（lib `INIT_SEQ` 前三命令——GET_DISPLAY_INFO → CREATE_2D →
+/// ATTACH_BACKING：建资源加挂 backing）。**SET_SCANOUT 不在这里**（开机双模式
+/// 契约 §8 接管序：先定首帧内容、TRANSFER 整幅，再切扫描输出——第二、三段
+/// 在 [`vio_takeover`]）。每步失败单行诊断 + None（调用方落 ramfb 保活；gpu
+/// 相 `FB ok vgpu` 缺席 = smoke FAIL loud）。
+/// 复位初始化（规范序；[`vio_adopt`] 续不上、监督重启的显示服务、旧装载器都
+/// 走这里——屏上会闪一次占位图）。
+fn vio_init_reset(w: usize, h: usize, stride: usize, fmt_raw: u32, fb_pa: u64) -> Option<Vgpu> {
     let Some(slot) = vio_scan() else {
         return None; // 无设备静默（ramfb 红线）；异常面 vio_scan 自打诊断
     };
@@ -2759,7 +4413,7 @@ fn vio_init(w: usize, h: usize, stride: usize, fmt_raw: u32, fb_pa: u64) -> Opti
         eprintln!("guifbd: vgpu init fail: 协商（VERSION_1+INDIRECT）");
         return None;
     }
-    let Some(dma) = vio_setup_queue(regs) else {
+    let Some(dma) = vio_setup_queue(regs, 0) else {
         eprintln!("guifbd: vgpu init fail: 控制队列建制");
         return None;
     };
@@ -2774,6 +4428,9 @@ fn vio_init(w: usize, h: usize, stride: usize, fmt_raw: u32, fb_pa: u64) -> Opti
         dma,
         w: w as u32,
         h: h as u32,
+        res: VIO_RES,
+        slot,
+        pmode: (0, 0),
         dead: false,
         published: 0,
         pending: 0,
@@ -2781,6 +4438,7 @@ fn vio_init(w: usize, h: usize, stride: usize, fmt_raw: u32, fb_pa: u64) -> Opti
         fence_seq: 0,
         log_rects: false,
         log_reap: false,
+        unref_at_ns: None,
     };
     let cmd: &mut [u8; 64] = unsafe { &mut *core::ptr::addr_of_mut!(VIO_CMD) };
     // ① GET_DISPLAY_INFO（带载荷响应——传输往返首验；pmode[0] 只记日志
@@ -2795,6 +4453,7 @@ fn vio_init(w: usize, h: usize, stride: usize, fmt_raw: u32, fb_pa: u64) -> Opti
             return None;
         }
     };
+    v.pmode = (pw, ph);
     // ② RESOURCE_CREATE_2D（scanout 尺寸 BGRX）。
     let n = vgp::encode_resource_create_2d(
         cmd,
@@ -2821,22 +4480,37 @@ fn vio_init(w: usize, h: usize, stride: usize, fmt_raw: u32, fb_pa: u64) -> Opti
         eprintln!("guifbd: vgpu init fail: ATTACH_BACKING");
         return None;
     }
-    // ④ SET_SCANOUT（r ≥16×16——QEMU `virtio_gpu_do_set_scanout` 执法）。
-    let n = vgp::encode_set_scanout(
-        cmd,
-        &vgp::CtrlHdr::new(vgp::CMD_SET_SCANOUT),
-        &vgp::SetScanout {
-            r: vgp::Rect::new(0, 0, w as u32, h as u32),
-            scanout_id: VIO_SCANOUT,
-            resource_id: VIO_RES,
-        },
-    )?;
-    if !matches!(v.cmd_sync(n), Some(vgp::Resp::OkNodata(_))) {
-        eprintln!("guifbd: vgpu init fail: SET_SCANOUT");
-        return None;
-    }
-    println!("FB ok vgpu slot={} pmode={}x{}", slot, pw, ph);
     Some(v)
+}
+
+/// 接管序第二、三段（开机双模式契约 §8；两种模式共用——调用方已在第一段
+/// 之后把首帧内容定进缓冲：splash 形是 BerryBoot 第 0 帧或 guifbd 自合成的
+/// 第 0 帧，verbose 形是装载器日志加环回放的首屏）：TRANSFER 整幅 →
+/// SET_SCANOUT → RESOURCE_FLUSH。今天的序是 vio_init 里就 SET_SCANOUT、首个
+/// TRANSFER 在其后——BerryBoot 的第 0 帧被清掉、切换瞬间还有一帧没内容；
+/// 改成先传内容后切扫描源。任一段失败 → false（调用方落 ramfb 保活）。
+fn vio_takeover(v: &mut Vgpu) -> bool {
+    if !v.transfer_full_sync() {
+        eprintln!("guifbd: vgpu init fail: TRANSFER_TO_HOST_2D");
+        return false;
+    }
+    // ④ SET_SCANOUT（r ≥16×16——QEMU `virtio_gpu_do_set_scanout` 执法）。
+    if !v.set_scanout_sync() {
+        eprintln!("guifbd: vgpu init fail: SET_SCANOUT");
+        return false;
+    }
+    if !v.flush_full_sync() {
+        eprintln!("guifbd: vgpu init fail: RESOURCE_FLUSH");
+        return false;
+    }
+    // 续用序收尾不在这里做：扫描输出已切到本实例的资源，装载器那份可以撤了，但资源注销
+    // 在设备侧要一毫秒上下、尾部更长——放在这里同步等，等不住就得让出处理器，一让
+    // 就是别人的一个时间片（实测一靴在这里空等 197 毫秒）。记下到期时刻，由
+    // [`Srv::unref_tick`] 在接管完成一秒后撤：先把在途的那一帧批收掉再发这条命令
+    // （撤不掉不碍显示）。
+    v.unref_at_ns = if v.res == VIO_RES_ADOPT { Some(now_ns() + UNREF_DELAY_NS) } else { None };
+    println!("FB ok vgpu slot={} pmode={}x{}", v.slot, v.pmode.0, v.pmode.1);
+    true
 }
 
 pub(crate) fn main() {
@@ -2861,26 +4535,43 @@ pub(crate) fn main() {
         eprintln!("guifbd: no fbinfo gift");
         berry_libc::park();
     }
-    let mut info = [0u8; 72];
-    if berry_vmo_read(h, info.as_mut_ptr(), 0, info.len()) != 0 {
-        eprintln!("guifbd: fbinfo read failed");
+    // 几何 info VMO：一页 4096 字节（开机双模式契约 §5：域 1 到 5 现役
+    // fb_pa/w/h/stride/fmt、第 6 域三态 gui、第 7 域率、第 8/9 域软面板 cfg、
+    // 第 10 到 14 域开机面旗与真值、页内 512 起装载器日志）。读长从 72 改成
+    // 4096；旧 svcmgr 的监督重启路只给 72 字节快照 → 读 4096 失败退读 72
+    // （缺域读零 = 旧内核形，一切退成今天的行为）。页放堆上（栈只 48 KiB）。
+    let mut page: Vec<u8> = Vec::new();
+    if page.try_reserve_exact(4096).is_err() {
+        eprintln!("guifbd: fbinfo page alloc fail");
         berry_libc::park();
     }
-    let rd = |i: usize| {
-        u64::from_le_bytes(info[i * 8..i * 8 + 8].try_into().unwrap()) as usize
+    page.resize(4096, 0);
+    let page_len = {
+        let mut got = 4096usize;
+        if berry_vmo_read(h, page.as_mut_ptr(), 0, 4096) != 0 {
+            page.fill(0);
+            if berry_vmo_read(h, page.as_mut_ptr(), 0, 72) != 0 {
+                eprintln!("guifbd: fbinfo read failed");
+                berry_libc::park();
+            }
+            got = 72;
+        }
+        got
     };
-    let (fb_pa, w, h, stride) = (rd(0), rd(1), rd(2), rd(3));
-    let fmt_raw = (rd(4) as u64 & 0xFFFF_FFFF) as u32;
-    // 第 6 域 = GUI 模式（旧内核只写 40B → 该域读 0 = 兼容旧行为）。
-    let gui = rd(5) != 0;
+    page.truncate(page_len);
+    let info = FbInfo::parse(&page);
+    let (fb_pa, w, h, stride) = (info.fb_pa as usize, info.w as usize, info.h as usize, info.stride as usize);
+    let fmt_raw = info.fmt;
+    // 第 6 域 = GUI 模式（兼容读法：非零即 GUI——旧内核布尔、新内核三态同
+    // 走 `gui_mode != 0`；新代码读第 10 域在 `info.face`）。
+    let gui = info.gui();
     // 第 7 域 = 刷新率（旧内核 48B → 零页域读 0；语义层校验/回退在
     // `boot_panel_tier`——0 与表外值同路 loud 回退 60，规范 §4-1/§4-2）。
-    let boot_hz = rd(6) as u16;
+    let boot_hz = info.hz;
     // 第 8/9 域 = 软面板 cfg（旧内核 56B → 零页域读 0 = 缺省 Tiered/
     // FREE/无故障——add-only 尾插兼容读；位布局单源 guiproto
     // `softpanel::PanelCfg::from_domains`，kernel 打包手镜像对拍钉板）。
-    let rdu = |i: usize| u64::from_le_bytes(info[i * 8..i * 8 + 8].try_into().unwrap());
-    let panel_cfg = gp::softpanel::PanelCfg::from_domains(rdu(7), rdu(8));
+    let panel_cfg = gp::softpanel::PanelCfg::from_domains(info.panel_d7, info.panel_d8);
     if panel_cfg != gp::softpanel::PanelCfg::DEFAULT {
         // 非缺省旋钮到位的证据行（宿主探针取证面；kernel 侧另有
         // `PANEL cfg` 前导行）。
@@ -2905,6 +4596,12 @@ pub(crate) fn main() {
             berry_libc::park();
         }
     };
+    // 行弹舱启动门：几何非 ramfb 基线（stride 越帽）= blit 弹舱越界风险，
+    // 宁可不起服务（FAIL loud）不留未定义行为面。
+    if stride > ROW_BOUNCE_MAX {
+        eprintln!("guifbd: stride {} over bounce cap", stride);
+        berry_libc::park();
+    }
     // fb 窗借用（映射幅 = ceil_page(stride*h) ≥ 本幅——boot 双页对齐执法）。
     // SAFETY: mmio_vmo 映射在 spawn 期由 berry-exec 落位 FB_VA；几何来自
     // boot info VMO（与映射幅同源构造），界内必然已映射。
@@ -2918,90 +4615,14 @@ pub(crate) fn main() {
         }
     };
 
-    // —— 自验三步（确定性抽样点：四角内缩 + 中心 + 两个四分位）——
-    // 抽样面收敛**蜂格区**（cols×8 × rows×16）：fbcon 铁律——右 w%8 /
-    // 底 h%16 sliver 不属 console「一律不触碰」（render.rs 模块头），
-    // clear 只盖蜂格面；首跑实踩 @1,598（600 高 → 蜂格 592，底 sliver
-    // 是固件残留字节）差分误炸——sliver 内容本服务无权假设。
-    let bg0 = (0x00u8, 0x00u8, 0x80u8); // 深蓝
-    let bg1 = (0x00u8, 0x00u8, 0x00u8); // 黑
-    let fg = (0xFFu8, 0xFFu8, 0xFFu8); // 白
-    let (cw, chh) = (con.cols() * 8, con.rows() * 16);
-    let pts = [
-        (1usize, 1usize), (cw - 2, 1), (1, chh - 2), (cw - 2, chh - 2),
-        (cw / 2, chh / 2), (cw / 4, chh / 4), (3 * cw / 4, 3 * chh / 4),
-    ];
-    // ① clear 双相位差分。
-    con.clear(bg0);
-    for &(x, y) in &pts {
-        if px(stride, x, y) != fmt.pack(bg0.0, bg0.1, bg0.2) {
-            eprintln!("guifbd: fill phase0 mismatch @{},{}", x, y);
-            berry_libc::park();
-        }
-    }
-    con.clear(bg1);
-    for &(x, y) in &pts {
-        if px(stride, x, y) != fmt.pack(bg1.0, bg1.1, bg1.2) {
-            eprintln!("guifbd: fill phase1 mismatch @{},{}", x, y);
-            berry_libc::park();
-        }
-    }
-    // ② put_str 蜂格全对拍（glyph blit 路径）：A(0,0) B(1,0) '\n'→C(0,1) D(1,1)。
-    con.put_str("AB\nCD", fg, bg1);
-    for (col, row, ch) in [(0usize, 0usize, b'A'), (1, 0, b'B'), (0, 1, b'C'), (1, 1, b'D')] {
-        if !cell_ok(stride, fmt, col, row, ch, fg, bg1) {
-            eprintln!("guifbd: glyph cell mismatch '{}' @{},{}", ch as char, col, row);
-            berry_libc::park();
-        }
-    }
-    // ③ scroll_up(1)：原次行上移对拍（滚出空行 = 最近 bg = bg1）。
-    con.scroll_up(1);
-    if !cell_ok(stride, fmt, 0, 0, b'C', fg, bg1) || !cell_ok(stride, fmt, 1, 0, b'D', fg, bg1) {
-        eprintln!("guifbd: scroll mismatch");
-        berry_libc::park();
-    }
-    println!("FBW ok w={} h={} cells={}x{}", w, h, con.cols(), con.rows());
-    // —— B1-b：vgpu 后端起链（交接 'w' ∧ 扫窗见设备才走——Ramfb 相此段
-    // 整体短路 = 现役零漂移）。资源 backing = fb 窗**同一物理段**：blit/
-    // 蜂格/px() 读回路径全体零改动（ramfb 与 vgpu 双设备同屏一致）。起链
-    // 即首推一帧（自验三步的屏面上 gpu console）。
-    let vgpu = match backend {
-        Backend::Vgpu => vio_init(w, h, stride, fmt_raw, fb_pa as u64).map(|mut v| {
-            v.submit_full();
-            v
-        }),
-        Backend::Ramfb => None,
-    };
-    // —— 段③：present/hdi 域端点取用（extras[2]/[3]——S2 分发面随行；
-    // 0 值 = 协议破缺面，eprintln+park 兜底同 :81-91 款——GFXF 缺失 =
-    // smoke FAIL loud）——
-    let hpresent = present_srv_h();
-    if hpresent == 0 {
-        eprintln!("guifbd: no present gift");
-        berry_libc::park();
-    }
-    let hhdi = hdi_srv_h();
-    if hhdi == 0 {
-        eprintln!("guifbd: no hdi gift");
-        berry_libc::park();
-    }
-    // 行弹舱启动门：几何非 ramfb 基线（stride 越帽）= blit 弹舱越界风险，
-    // 宁可不起服务（FAIL loud）不留未定义行为面。
-    if stride > ROW_BOUNCE_MAX {
-        eprintln!("guifbd: stride {} over bounce cap", stride);
-        berry_libc::park();
-    }
-    let hpipe = gift3_h();
-    if hpipe == 0 {
-        // svcmgr 探测门后 extras[1] 恒随行——理论不可达；eprintln loud +
-        // park 兜底（FBSERVE ok 缺失 = smoke FAIL）。
-        eprintln!("guifbd: no fb pipe gift");
-        berry_libc::park();
-    }
     // —— 批B：带缓存 boot 一次性堆分配（SPEC §3——**绝不能入 Srv/栈**：
-    // guifbd 栈仅 32KiB〔svcmgr stack_pages:8〕bounce 已占 16KiB。Box::leak
-    // 常驻段先例 launcher main.rs；超 4MiB 门或分配失败 → 带面禁用 loud，
-    // 裁剪与现网行为不变〔仅无缓存/重放〕）——
+    // guifbd 栈只 48KiB〔svcmgr stack_pages:12〕bounce 已占 16KiB。Box::leak
+    // 常驻段先例 launcher main.rs；超门或分配失败 → 带面禁用 loud，
+    // 裁剪与现网行为不变〔仅无缓存/重放〕）。门 = 堆 − 保留额，留给 fbinfo 页
+    // 与开机面（verbose 文字面约 128 KiB——门等于整堆时 1920 宽分完只剩 12,240 B，
+    // 文字面起不来；lib `BAND_CACHE_RESERVE`）。分配次序写死（契约 §0）：带缓存
+    // 先、开机面状态体后——开机面的首帧内容要在接管 TRANSFER 之前定进缓冲，
+    // 所以带缓存提到 FBW/vio_init 之前分配（它只依赖帧宽）。——
     let band_cache: Option<&'static mut [u32]> = match band_cache_bytes(w as u32) {
         Some(bytes) => {
             let mut v: Vec<u32> = Vec::new();
@@ -3017,14 +4638,123 @@ pub(crate) fn main() {
             }
         }
         None => {
-            eprintln!("guifbd: band cache over gate, disabled");
+            // 行帽按帧宽分档后不足下限（约 2101 宽起每槽行数 < BAND_ROWS_MIN）或帧宽未就绪：带面禁用，
+            // 裁剪与现网行为不变（仅无缓存/重放）。2100 宽以下不再走到这里（分档前 1920 宽会）。
+            eprintln!(
+                "guifbd: band cache rows {} under min {}, disabled",
+                band_cache_rows(w as u32),
+                BAND_ROWS_MIN
+            );
             None
         }
     };
-    let mut srv = Srv::new(con, w, h, stride, gui, vgpu, panel_cfg, boot_hz, band_cache);
-    // —— 四路 serve：present→hdi→console→wm 确定性轮询；全 EAGAIN 才
-    // wait_many n=4 并等。deadline = min(下次软 vsync 点, now+10s,
-    // wm 'm' 交接帽) **进调用本身**（A1-a——醒来后补查不够：parked 最长
+
+    // —— 自验三步（确定性抽样点：四角内缩 + 中心 + 两个四分位）——
+    // 抽样面收敛**蜂格区**（cols×8 × rows×16）：fbcon 铁律——右 w%8 /
+    // 底 h%16 sliver 不属 console「一律不触碰」（render.rs 模块头），
+    // clear 只盖蜂格面；首跑实踩 @1,598（600 高 → 蜂格 592，底 sliver
+    // 是固件残留字节）差分误炸——sliver 内容本服务无权假设。
+    // **生产形整段不跑**（开机双模式契约 §8：FBW 的 clear 会清掉 BerryBoot
+    // 的第 0 帧；门 = fbinfo 第 10 域 bit 8，旧内核读零 → 照跑）。
+    if info.wants_fbw() {
+        fbw(&mut con, w, h, stride, fmt);
+    }
+    // —— 开机面（开机双模式契约 §2/§8；G1 到 G6）：首帧内容在接管 TRANSFER
+    // 之前定进缓冲。两种模式共用接管序——先定首帧内容，再 TRANSFER 整幅，
+    // 再 SET_SCANOUT，再 RESOURCE_FLUSH（`vio_takeover`）。旧内核（第 10 到
+    // 12 域全零）、非 GUI、headless → 不起任何开机面，首帧就是缓冲现状
+    // （今天的行为）。——
+    // 监督重启的 guifbd：事件环里已有终态记录 = 开机早就到过桌面，此刻缓冲里是活桌面——
+    // 不起任何开机面（否则 splash 形会把进度条重放到桌面上）。
+    let boot_over = boot_over();
+    let face_on = info.face_wanted() && !boot_over;
+    if info.face_wanted() && boot_over {
+        eprintln!("guifbd: boot face declined why=done");
+    }
+    let mut splash: Option<Splash> = None;
+    let mut blog: Option<BootLog> = None;
+    if face_on && info.splash_wanted() {
+        match Splash::new(info.form(), w, h, stride / 4, info.frame0_in_buffer(), now_ns()) {
+            Some(mut sp) => {
+                // splash 形首帧：`logo_drawn` 置且 FBW 没跑 = 缓冲里就是 BerryBoot
+                // 的第 0 帧，一个像素不动画直接传；否则（老 BerryBoot、写帧失败
+                // 回退、ktest 形跑过 FBW 把缓冲清了）= 自合成第 0 帧（黑底、
+                // wordmark、空胶囊、0%）。
+                let _ = sp.paint_frame0(fb_bytes(stride, h));
+                splash = Some(sp);
+            }
+            // 表或配置不合法：不起开机面、照今天的行为走；计入自证 = 一行降级
+            // 诊断（只在降级路径打，正常 splash 路径零新增串口行）。
+            None => eprintln!("guifbd: boot face declined why=table"),
+        }
+    } else if face_on && info.verbose_wanted() {
+        match BootLog::new(w, h, stride / 4, fmt, info.loader_log(&page), now_ns()) {
+            Some(mut bl) => {
+                // verbose 形首帧：装载器日志 + 环回放的可见窗口画进缓冲（整屏
+                // 先铺黑）。
+                let _ = bl.first_frame(fb_pixels(stride, h));
+                blog = Some(bl);
+            }
+            // 不起文字面时带上堆的真余量：宿主测试里那笔账是按分配器模型算的，这一行是它的对照源。
+            None => eprintln!(
+                "guifbd: boot face declined why=logface free={}",
+                berry_libc::alloc::heap_free_bytes()
+            ),
+        }
+    }
+    // —— B1-b：vgpu 后端起链（交接 'w' ∧ 扫窗见设备才走——Ramfb 相此段
+    // 整体短路 = 现役零漂移）。资源 backing = fb 窗**同一物理段**：blit/
+    // 蜂格/px() 读回路径全体零改动（ramfb 与 vgpu 双设备同屏一致）。接管序
+    // 两段：vio_init 建资源挂 backing → 首帧内容已在缓冲 → vio_takeover
+    // （TRANSFER 整幅 → SET_SCANOUT → FLUSH）。
+    let vgpu = match backend {
+        // 续用装载器留下的活设备：只在开机路上试（监督重启的显示服务不试——
+        // 队列早被上一个实例用走，见 `vio_adopt`）。
+        Backend::Vgpu => vio_init(w, h, stride, fmt_raw, fb_pa as u64, !boot_over).and_then(|mut v| {
+            if vio_takeover(&mut v) {
+                Some(v)
+            } else {
+                None
+            }
+        }),
+        Backend::Ramfb => None,
+    };
+    if splash.is_some() || blog.is_some() {
+        // 接管完成：投递 SYS_GUIFBD（号 21）——角色由 svcmgr 拉起时授予，返回
+        // 非零（旧 svcmgr / 旧内核）就忽略，不计不画。
+        guifbd::bootface::post_sys_guifbd();
+    }
+    if let Some(bl) = &blog {
+        // 自证行（只在 verbose 形打；G7）：首帧后一行。
+        println!("{}{}", LINE_ON, bl.rows());
+    }
+    // —— 段③：present/hdi 域端点取用（extras[2]/[3]——S2 分发面随行；
+    // 0 值 = 协议破缺面，eprintln+park 兜底同 :81-91 款——GFXF 缺失 =
+    // smoke FAIL loud）——
+    let hpresent = present_srv_h();
+    if hpresent == 0 {
+        eprintln!("guifbd: no present gift");
+        berry_libc::park();
+    }
+    let hhdi = hdi_srv_h();
+    if hhdi == 0 {
+        eprintln!("guifbd: no hdi gift");
+        berry_libc::park();
+    }
+    let hpipe = gift3_h();
+    if hpipe == 0 {
+        // svcmgr 探测门后 extras[1] 恒随行——理论不可达；eprintln loud +
+        // park 兜底（FBSERVE ok 缺失 = smoke FAIL）。
+        eprintln!("guifbd: no fb pipe gift");
+        berry_libc::park();
+    }
+    let mut srv = Srv::new(con, w, h, stride, fmt, gui, vgpu, panel_cfg, boot_hz, band_cache, splash, blog);
+    // —— 四路 serve：wm→present→hdi→console 确定性轮询（第二轮后半起 wm 排最前：契约 S10——
+    // 通道里已有的 Table 通知先排到、拉表先发出，present 的帧才轮到；表可能滞后时入途的帧走
+    // 暂缓管线、token 照常应答，见模块头 S10 注——present 面**不扣不收**，wmd 的中继不因它等；
+    // present 面收到 SUBMIT 后再排一遍 wm，补上「排水 EAGAIN 到收帧」之间被抢占的窄窗，见
+    // `poll_present`）；全 EAGAIN 才 wait_many 并等。deadline = min（下次软 vsync 点；now+10s；
+    // wm 'm' 交接帽；暂缓帧复查拍）**进调用本身**（A1-a——醒来后补查不够：parked 最长
     // 迟答 10s 且 smoke 抓不住）；命中/到点皆回环顶四路重询（poll-first
     // 无丢唤醒）。wm 槽：AwaitHandle 态 = stdin（'m' 到达可读）、Active
     // 态 = 订阅者事件通道（通知+应答同队列恒 READABLE——BUSY 留拍重试
@@ -3033,7 +4763,11 @@ pub(crate) fn main() {
     loop {
         srv.tick_vsync();
         srv.tick_latch(); // P2 在途帧到点呈现（deadline 臂保证最迟本拍醒）
+        srv.tick_boot(); // 开机面节拍：splash 整形重画 / 桌面揭幕状态机 / verbose 跟随与心跳
         srv.arb_on_time(); // 仲裁时钟醒（降档驻留 / boost 到期——无拍推进面）
+        if srv.poll_wm() {
+            continue;
+        }
         if srv.poll_present(hpresent) {
             continue;
         }
@@ -3043,13 +4777,23 @@ pub(crate) fn main() {
         if srv.poll_console(hpipe) {
             continue;
         }
-        if srv.poll_wm() {
-            continue;
-        }
         let t = now_ns();
         let mut deadline = t + IDLE_CAP_NS;
         if srv.vb_scheduled && srv.vb_next_ns < deadline {
             deadline = srv.vb_next_ns;
+        }
+        // 开机面活跃期间的节拍臂（splash 每拍 16.7 毫秒 / 揭幕下一步 / verbose
+        // 读口节流）；全不活跃 None 零唤醒。
+        if let Some(d) = srv.boot_deadline() {
+            if d < deadline {
+                deadline = d;
+            }
+        }
+        // 续用序收尾臂（装载器那份资源到了时刻就撤——见 `Srv::unref_tick`）。
+        if let Some(d) = srv.vgpu.as_ref().and_then(|v| v.unref_at_ns) {
+            if d < deadline {
+                deadline = d;
+            }
         }
         // P2 在途 latch 臂（呈现拍最迟醒——parked callback/release 不悬）。
         if let Some(p) = srv.pending_ref() {

@@ -1,0 +1,12 @@
+[package]
+name = "berry-shrink"
+# verif §三 条款 2 首刀（.agents/plans/verif/design.md「一键最小化复现」）：确定性缩减的纯函数核——
+# 输入一份日程与调用方注入的复现判定，输出仍触发故障的最小子日程；对日程条目类型泛型，不预设事件
+# 格式；判定只做判定不碰设备，调用次数有帽。no_std 放开 alloc、零 unsafe、零依赖。确定性：同样的
+# 输入必得同样的结果、同样的调用序列。
+version.workspace = true
+edition = "2021"
+description = "BerryOS deterministic shrinking core: the minimal sub-schedule that still reproduces a fault (verif contract 3, clause 2)"
+license = "Apache-2.0"
+
+[dependencies]

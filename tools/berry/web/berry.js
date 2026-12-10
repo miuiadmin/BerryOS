@@ -13,6 +13,9 @@
     path=<ws uri>                    plaintext run — used verbatim
     host=<h>&port=<p>&encrypt=false  --tls on a plaintext run (https page)
     host=<h>&port=<p>&encrypt=true   TLS run (wss proxy port)
+    (none of them)                   LAN single-port server opened from a
+                                     non-loopback address — same-origin /ws,
+                                     and autoconnect unless autoconnect=false
   Plus: autoconnect, resize=scale|100%|off, view_only=1, and the
   #password= fragment (read once, wiped from the address bar, kept in
   memory only — never localStorage, never logged, never written back).
@@ -20,6 +23,7 @@
 
 import RFB from './novnc/core/rfb.js';
 import { initLogging } from './novnc/core/util/logging.js';
+import { releaseCapture } from './novnc/core/util/events.js';
 import Keyboard from './novnc/core/input/keyboard.js';
 
 initLogging('warn');
@@ -87,7 +91,6 @@ const pathParam = params.get('path') || '';
 const hostParam = params.get('host') || '';
 const portParam = params.get('port') || '';
 const encryptParam = params.get('encrypt') === 'true';
-const autoconnect = params.get('autoconnect') === 'true';
 
 // Form 1: path=<ws uri>. Normalized through new URL() — an empty path
 // (ws://host:port without the trailing "/") leaves QEMU's root-only ws
@@ -98,13 +101,36 @@ const autoconnect = params.get('autoconnect') === 'true';
 // page on 127.0.0.1 goes through.
 // Forms 2/3: build ws:// or wss:// from host/port/encrypt with the
 // root path (QEMU's ws endpoint only accepts "/").
+// Form 0: no target in the URL on a non-loopback origin. The LAN
+// single-port server (`berry vnc web --lan`) serves this page and
+// proxies /ws on that same port, so the dial target is whatever address
+// the page was opened from — a bookmark or home-screen shortcut keeps
+// working when the machine's LAN address changes (the printed URL pins
+// the address of the moment into path=). Loopback without a target stays
+// the legacy local mode (page port and ws port differ there): no target,
+// idle hint as before.
+function isLoopbackHost(h) {
+  return h === 'localhost' || h === '::1' || h === '[::1]' || /^127\./.test(h);
+}
 let wsUrl = null;
+let sameOriginLan = false;
 if (pathParam) {
   wsUrl = new URL(pathParam).href;
 } else if (hostParam && portParam) {
   wsUrl = (encryptParam ? 'wss://' : 'ws://') + hostParam + ':' + portParam + '/';
+} else if (!isLoopbackHost(location.hostname)) {
+  wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+  sameOriginLan = true;
 }
 const encrypted = !!wsUrl && wsUrl.startsWith('wss://');
+// autoconnect: explicit when written. Unwritten on the LAN single-port
+// server it is on — that page has exactly one thing to connect to, so a
+// bookmark of the bare address opens straight into the desktop (the
+// credential dialog still asks for the password); autoconnect=false keeps
+// it idle.
+const autoconnect = params.has('autoconnect')
+  ? params.get('autoconnect') === 'true'
+  : sameOriginLan;
 
 const RESIZE_MODES = ['scale', '100%', 'off'];
 let resizeMode = RESIZE_MODES.includes(params.get('resize'))
@@ -131,6 +157,7 @@ function setState(cls, text) {
 }
 
 const IDLE_HINT = 'URL 缺少连接参数——请用 berry vnc web 打印的 URL 打开';
+const MANUAL_HINT = '未连接——点「连接」开始';
 
 // ------------------------------------------------------------------
 // RFB lifecycle + auto-reconnect (exponential backoff, capped 30s)
@@ -234,6 +261,8 @@ function attemptConnect() {
 
 function onConnected() {
   reconnectAttempt = 0;
+  // 取客机自报的导航键位，给下面那排导航键按钮用（拿不到就退按朝向的兜底表）。
+  refreshNavGeom();
   stopReconnectCycle();
   setState(
     'berry-connected',
@@ -248,6 +277,8 @@ function onConnected() {
 function onDisconnected() {
   rfb = null;
   rfbWaitingCreds = false;
+  navGeomReported = null;
+  navGeomLastTryMs = 0;
   stopResPolling();
   releaseWakeLock();
   if (manualDisconnect) {
@@ -491,37 +522,90 @@ btnConn.addEventListener('click', () => {
 });
 
 // ------------------------------------------------------------------
-// Device deck (bottom bar): nav keys tap the GUEST's own five-key
-// navigation bar (back/recents/home/rotate, launcher-rendered at the
-// screen bottom) through synthesized pointer events — real guest
-// semantics over the public canvas event surface, no key codes. Plus
-// canvas screenshot, guest power over the berry control API, and a
-// fullscreen mirror.
+// Device deck (bottom bar): nav keys tap the GUEST's own navigation
+// bar (back/recents/home, launcher-rendered at the screen bottom)
+// through synthesized pointer events — real guest semantics over the
+// public canvas event surface, no key codes. The key positions come
+// from the guest itself (`GET /api/navgeom`: the launcher reports its
+// key centres on its serial log), so the buttons follow the bar
+// wherever the launcher puts it. Until the guest has reported — or on
+// an older server without the endpoint — a per-orientation fallback
+// table is used. Plus canvas screenshot, guest power over the berry
+// control API, and a fullscreen mirror.
+//
+// 2026-12-04: this table used to hardcode the five-key bar
+// (back/recents/home/rotate/power, 160px keys). The bar became three
+// keys (back 25% / home 50% / recents 75% of the width) on 2026-11-16
+// and the table was never moved: 返回 tapped the wallpaper left of the
+// keys, 多任务 landed inside the back key's hit box — "点了没反应" on
+// the desktop while 重启 (a control-API call) worked. Hence: ask the guest.
 // ------------------------------------------------------------------
 
-// Guest nav-bar geometry (launcher desktop.rs): big mode when the guest
-// is >=600 wide AND >=1800 tall (160px keys, 48px gaps, 190px bar);
-// compact otherwise (44/12/44). The bar is centered horizontally and
-// bottom-anchored; key order is back/recents/home/rotate/power.
+// Key centres in guest pixels as the guest reported them; null = not
+// (yet) reported. Refreshed on every (re)connect, on resolution change,
+// and on a key press that arrives before the first answer.
+let navGeomReported = null;
+let navGeomLastTryMs = 0;
+
+function navGeomLooksValid(g) {
+  return !!g && g.ok === true
+    && Number.isFinite(g.w) && g.w > 0
+    && Number.isFinite(g.h) && g.h > 0
+    && [g.back, g.home, g.recents].every(
+      (p) => Array.isArray(p) && p.length === 2 && p.every((n) => Number.isFinite(n) && n >= 0),
+    );
+}
+
+async function refreshNavGeom() {
+  navGeomLastTryMs = Date.now();
+  try {
+    const r = await fetch('/api/navgeom', { cache: 'no-store' });
+    if (!r.ok) throw new Error(String(r.status));
+    const g = await r.json();
+    navGeomReported = navGeomLooksValid(g) ? g : null;
+  } catch (_e) {
+    navGeomReported = null; // older server / older guest: fall back below
+  }
+  return navGeomReported;
+}
+
+// Fallback for a guest that has not reported its keys (image or server
+// older than 2026-12-04):
+//   Portrait: mirrors launcher desktop.rs (big tier W>=600 && H>=1800:
+//   96px keys + 176px gaps = 272px step, centred in W, cy = H - 68;
+//   compact tier: 44px keys + 76px gaps = 120px step, 8px bottom pad,
+//   cy = H - 30).
+//   Landscape (display base, 1920x1088 up): keys at 688 / 960 / 1232 of
+//   1920, centre line H - 68 * H / 1088.
+function navGeomFallback(W, H) {
+  if (W > H) {
+    const cy = H - (68 * H) / 1088;
+    const xs = [688, 960, 1232].map((x) => (x * W) / 1920);
+    return { back: [xs[0], cy], recents: [xs[2], cy], home: [xs[1], cy] };
+  }
+  const big = W >= 600 && H >= 1800;
+  const step = big ? 272 : 120;
+  const cy = H - (big ? 68 : 30);
+  const mid = W / 2;
+  return {
+    back: [mid - step, cy],
+    recents: [mid + step, cy],
+    home: [mid, cy],
+  };
+}
+
+// Guest nav-bar geometry for the connected canvas: the guest's own
+// report when it is for exactly this display, else the fallback.
 function navGeom() {
   const canvas = holder.querySelector('canvas');
   if (!canvas || !canvas.width || !canvas.height) return null;
   const W = canvas.width;
   const H = canvas.height;
-  const big = W >= 600 && H >= 1800;
-  const key = big ? 160 : 44;
-  const gap = big ? 48 : 12;
-  const barH = big ? 190 : 44;
-  const barW = key * 5 + gap * 4;
-  const margin = (W - barW) / 2;
-  const cy = H - barH / 2;
-  const cx = (i) => margin + i * (key + gap) + key / 2;
-  return {
-    back: [cx(0), cy],
-    recents: [cx(1), cy],
-    home: [cx(2), cy],
-    rotate: [cx(3), cy],
-  };
+  const g = navGeomReported;
+  if (g && g.w === W && g.h === H) {
+    return { back: g.back, recents: g.recents, home: g.home };
+  }
+  return navGeomFallback(W, H);
 }
 
 // Tap a guest pixel: synthesize mousedown/mouseup on the canvas at the
@@ -544,6 +628,11 @@ function guestTap(gx, gy) {
   };
   canvas.dispatchEvent(new MouseEvent('mousedown', { ...base, buttons: 1 }));
   canvas.dispatchEvent(new MouseEvent('mouseup', { ...base, buttons: 0 }));
+  // mousedown calls noVNC's setCapture(canvas), which puts a full-viewport
+  // #noVNC_mouse_capture_elem overlay on top of the page; dispatching mouseup
+  // straight to canvas gets stopPropagation'd inside RFB._handleMouse and
+  // never reaches window's _captureProxy, so release the capture explicitly.
+  releaseCapture();
   canvas.dispatchEvent(new MouseEvent('click', { ...base, buttons: 0 }));
   return true;
 }
@@ -552,11 +641,17 @@ const DECK_KEYS = [
   ['berry-key-back', 'back'],
   ['berry-key-task', 'recents'],
   ['berry-key-home', 'home'],
-  ['berry-key-rotate', 'rotate'],
 ];
 for (const [id, which] of DECK_KEYS) {
   const btn = document.getElementById(id);
-  btn.addEventListener('click', () => {
+  btn.addEventListener('click', async () => {
+    // 还没拿到客机自报的键位，或客机换了分辨率：重新取一次（404 老服务 2 秒内不连发）。
+    const canvas = holder.querySelector('canvas');
+    const dimsChanged = canvas && navGeomReported
+      && (navGeomReported.w !== canvas.width || navGeomReported.h !== canvas.height);
+    if ((!navGeomReported && Date.now() - navGeomLastTryMs >= 2000) || dimsChanged) {
+      await refreshNavGeom();
+    }
     const geom = navGeom();
     if (!geom || !guestTap(geom[which][0], geom[which][1])) {
       flash(btn, '未连接');
@@ -695,6 +790,9 @@ setViewOnly(viewOnly);
 applyResize(resizeMode);
 if (wsUrl && autoconnect) {
   attemptConnect();
+} else if (wsUrl) {
+  setState('berry-disconnected', MANUAL_HINT);
+  btnConn.textContent = '连接';
 } else {
   setState('berry-disconnected', IDLE_HINT);
   btnConn.textContent = '重连';

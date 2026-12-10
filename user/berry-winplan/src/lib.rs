@@ -76,8 +76,12 @@ pub fn plan_wins(
     cap: u64,
     out: &mut [WinPlan],
 ) -> Option<usize> {
-    // (b)：data_off 页对齐。
-    if data_off % PAGE_SIZE as u64 != 0 {
+    // (b)：data_off 页对齐；映像幅两端的页对齐同批验——输出契约是「页对齐窗基、
+    // 页倍数窗幅」，未对齐的 base/len 会产出不合约的首尾零窗，资格层拦死走 eager。
+    if data_off % PAGE_SIZE as u64 != 0
+        || base % PAGE_SIZE as u64 != 0
+        || len % PAGE_SIZE as u64 != 0
+    {
         return None;
     }
     let top = base.checked_add(len)?;

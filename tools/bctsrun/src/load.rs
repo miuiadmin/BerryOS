@@ -233,7 +233,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("tools")).unwrap();
         std::fs::write(
             dir.join("tools/markers.sh"),
-            "MARKERS=(\"a\" \"b\")\nROOTFS_MARKERS=(\"r\")\nRX_MARKERS=(\"x\")\nECO_MARKERS=(\"e\")\n",
+            "MARKERS=(\"a\" \"b\")\nROOTFS_MARKERS=(\"r\")\nRX_MARKERS=(\"x\")\nECO_MARKERS=(\"e\")\nARM_MARKERS=(\"a\")\n",
         )
         .unwrap();
         let r = Resolved {

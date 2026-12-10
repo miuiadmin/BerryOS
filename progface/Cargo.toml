@@ -1,0 +1,20 @@
+[package]
+name = "berry-progface"
+edition.workspace = true
+version.workspace = true
+license = "Apache-2.0"
+description = "开机进度整形算法纯函数面——真值、时间曲线、显示值三件分离的整数核心"
+
+[lib]
+name = "berry_progface"
+path = "src/lib.rs"
+
+# 无外部依赖：开机进度整形核心（真值只由事件改写 / 时间曲线只由时间推进并被
+# 「下一里程碑 − 余量」封顶 / 显示值每拍追两者大者，Q8 千分率、毫秒 u32、中间积
+# u64；事件口 fail-closed；终态补满窗口封顶 650 ms）。`#![no_std]` 零堆，内核与
+# BerryBoot 可直链；表驱动（累计千分率表 + 每段期望时长表切片入参，下标 = 契约
+# §6.1 阶段词表表序）。来源 = 审计包 ev/algo/progface_core.rs 原样入库，与 Python
+# 参考模型 bootprog.py 逐行同构、逐帧对拍。host 钉板走 `tests/host_tests.rs`
+# （cargo test -p berry-progface --target <host>，Python 轨迹 fixtures 逐帧钉死），
+# 形态抄 berry-bpface。
+[dependencies]

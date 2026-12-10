@@ -1,0 +1,18 @@
+[package]
+name = "berry-appwin"
+version = "0.1.0"
+edition = "2021"
+# 应用侧「窗即应用」义务面的共享件（GUI 根修第一轮 · apps 车道）：建窗、查活、
+# 销窗三件归此，八个 musl 档带界面应用共用；不持 RPC 实现、不打印、不 panic。
+license = "Apache-2.0"
+
+# 独立小工作区（空 [workspace] 逃出 user 根工作区，不入 members——九个 musl
+# 档应用及 berry-sdk 经 path 依赖引本件）。
+[workspace]
+
+[dependencies]
+berry-guiproto = { path = "../berry-guiproto" }
+berry-sys = { path = "../berry-sys" }
+
+[features]
+default = []

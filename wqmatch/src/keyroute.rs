@@ -8,6 +8,8 @@
 //! - [`CountKind`] 计数三形分账（纯睡不计数/哨兵独立计数/真键入桶）；
 //! - [`pi_donor_candidate`] PI donor 判据（真键 ∧ 派生位请求）与
 //!   [`pi_boost_counted`]（pi≠0 冻结 boost 清零面）；
+//! - [`pi_donor_candidate_uclamp`] Wave 2AR 扩展（真键 ∧ 派生位请求
+//!   ∧ (prio 或 UClamp 地板任一非零)——clamp-only donor 开门）；
 //! - [`gate_clear`] 门控判据骨架（键桶计数 + 哨兵计数双零 → 可跳全扫；
 //!   [`pi_gate_needed`] PI 重推双零门同构）。
 //!
@@ -86,6 +88,31 @@ pub fn count_kind(obj: usize) -> CountKind {
 #[inline]
 pub fn pi_donor_candidate(obj: usize, signals: u64, d_eff: i32) -> bool {
     key_chainable(obj) && signals & SIG_DERIVED != 0 && d_eff > 0
+}
+
+/// Wave 2AR：PI donor 判据的**容量下限扩展**——d_eff 与 uclamp 地板
+/// 任一非零即开门。
+///
+/// 旧判据把「有捐赠可传」等价成「prio > 0」，但 Wave 3+4 的
+/// `pi_uclamp_min` 传播面独立于 prio：`uclamp_min > 0`、
+/// `INTENT_INTERACTIVE` / `INTENT_LATENCY_CRITICAL` 或 PI 已抬
+/// `pi_uclamp_min` 的睡眠者同样能把容量下限捐给持有对端资源者。
+/// 只看 d_eff 会把这类 clamp-only donor 关在门外，重推整体跳过，
+/// `pi_uclamp_min` 传播永远不发生。
+///
+/// 调用方用任务自身的 `donor_uclamp_floor()` 传 `uclamp_floor`
+/// （单源实现 = `sched/src/task.rs`），本函数保持纯判定律。
+/// `d_eff` 的符号不参与 clamp 面——负 prio 不抹掉容量下限。
+#[inline]
+pub fn pi_donor_candidate_uclamp(
+    obj: usize,
+    signals: u64,
+    d_eff: i32,
+    uclamp_floor: u32,
+) -> bool {
+    key_chainable(obj)
+        && signals & SIG_DERIVED != 0
+        && (d_eff > 0 || uclamp_floor > 0)
 }
 
 /// PI boost 计数判据（pi≠0 冻结 boost 清零面——重推尾回写配对）。

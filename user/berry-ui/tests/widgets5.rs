@@ -37,6 +37,22 @@ fn fills(dl: &DisplayList) -> Vec<(i32, i32, i32, i32, Color)> {
         .collect()
 }
 
+/// 圆角填充序列：(x, y, w, h, radius, color)——两个变体都收（解析抗锯齿圆角：按钮的
+/// 胶囊底、Chip 底、Card 的阴影与卡面、开关与滑块的轨和手柄、输入面族的圆角框）。
+fn roundeds(dl: &DisplayList) -> Vec<(i32, i32, i32, i32, u32, Color)> {
+    dl.iter()
+        .filter_map(|c| match c {
+            Cmd::FillRectRoundedA { rect, radius, color, .. } => {
+                Some((rect.x, rect.y, rect.w, rect.h, *radius, *color))
+            }
+            Cmd::FillRectRounded { rect, radius, paint } => {
+                Some((rect.x, rect.y, rect.w, rect.h, *radius, paint.color))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn glyphs(dl: &DisplayList) -> Vec<(u8, i32, i32)> {
     let mut out = Vec::new();
     for c in dl.iter() {
@@ -83,9 +99,9 @@ fn input_focus_ring_placeholder_and_caret() {
     assert_eq!(ui.bounds(inp).unwrap(), berry_ui::damage::RectI::new(0, 0, 200, 48));
     // 无焦：灰框 + placeholder。
     let dl = paint_full(&mut ui);
-    let f = fills(&dl);
-    assert!(f.contains(&(0, 0, 200, 2, INPUT_BORDER)), "无焦顶边灰：{f:?}");
-    assert!(f.contains(&(2, 2, 196, 44, INPUT_BG)));
+    let r = roundeds(&dl);
+    assert!(r.contains(&(0, 0, 200, 48, 20, INPUT_BORDER)), "无焦环：{r:?}");
+    assert!(r.contains(&(2, 2, 196, 44, 18, INPUT_BG)), "白底：{r:?}");
     let g = glyphs(&dl);
     assert!(
         g.iter().any(|&(c, _, _)| c == b'T'),
@@ -94,13 +110,13 @@ fn input_focus_ring_placeholder_and_caret() {
     // 置焦：ACCENT 环 + caret。
     ui.set_focus(Some(inp)).unwrap();
     let dl = paint_full(&mut ui);
+    assert!(roundeds(&dl).contains(&(0, 0, 200, 48, 20, INPUT_FOCUS_RING)), "焦点环");
     let f = fills(&dl);
-    assert!(f.contains(&(0, 0, 200, 2, INPUT_FOCUS_RING)), "焦点环顶：{f:?}");
     assert!(f.contains(&(6, 16, 2, 16, INPUT_FOCUS_RING)), "caret 竖线（居中同式 +16）：{f:?}");
     // placeholder 让位 caret 同帧（空内容 placeholder 仍显——视觉共存 v1）。
     ui.set_focus(None).unwrap();
     let dl = paint_full(&mut ui);
-    assert!(fills(&dl).contains(&(0, 0, 200, 2, INPUT_BORDER)), "清焦还原灰框");
+    assert!(roundeds(&dl).contains(&(0, 0, 200, 48, 20, INPUT_BORDER)), "清焦还原灰框");
 }
 
 // ---------- ② 内容面：set_input_text + 渲染 + 掩码 ----------
@@ -113,9 +129,10 @@ fn input_text_upsert_mask_and_limits() {
     ui.set_input_text(inp, b"hi").unwrap();
     let dl = paint_full(&mut ui);
     let g = glyphs(&dl);
-    assert!(g.contains(&(b'h', 92, 16)) && g.contains(&(b'i', 100, 16)), "内容前景（区带居中）：{g:?}");
+    // 内容从文字区带左沿起排（与空内容时的光标同位），光标紧跟其后。
+    assert!(g.contains(&(b'h', 6, 16)) && g.contains(&(b'i', 14, 16)), "内容前景（区带左沿起排）：{g:?}");
     let f = fills(&dl);
-    assert!(f.contains(&(22, 16, 2, 16, INPUT_FOCUS_RING)), "caret 随文本尾（居中同式 +16）：{f:?}");
+    assert!(f.contains(&(22, 16, 2, 16, INPUT_FOCUS_RING)), "caret 紧跟内容尾：{f:?}");
     // upsert 覆写。
     ui.set_input_text(inp, b"hey").unwrap();
     assert_eq!(ui.input_text(inp), Some(&b"hey"[..]));
@@ -194,7 +211,7 @@ fn password_mask_edit_canvas_layout_paint() {
     ui.set_input_text(pw, b"abc").unwrap();
     let dl = paint_full(&mut ui);
     let g = glyphs(&dl);
-    assert!(g.contains(&(b'*', 88, 16)) && g.contains(&(b'*', 96, 16)) && g.contains(&(b'*', 104, 16)), "掩码三星（居中）：{g:?}");
+    assert!(g.contains(&(b'*', 6, 16)) && g.contains(&(b'*', 14, 16)) && g.contains(&(b'*', 22, 16)), "掩码三星（区带左沿起排）：{g:?}");
     assert!(!g.iter().any(|&(c, _, _)| c == b'a' && c != b'*'), "明文不显");
     // Canvas 底面。
     assert!(fills(&dl).contains(&(0, 0, 200, 200, CANVAS_BG)), "Canvas 浅底（叠放 z 序 = 后插者盖上——Canvas 最后插入在最顶）");
@@ -286,6 +303,85 @@ fn remove_clears_input_bufs_and_focus() {
     // 焦点环视觉随子树界 damage 收口（remove 后 paint 正常出帧）。
     ui.layout();
     let dl = paint_full(&mut ui);
-    assert!(fills(&dl).contains(&(0, 0, 200, 2, INPUT_BORDER)), "inp2 无焦灰框仍在");
+    assert!(roundeds(&dl).contains(&(0, 0, 200, 48, 20, INPUT_BORDER)), "inp2 无焦灰框仍在");
     let _ = inp2;
+}
+
+// ---------- ⑥ 多行编辑框（点阵路径）：按区带宽换行，光标在末行文字的右沿 ----------
+
+fn edit_scene_64() -> (Ui<64>, berry_ui::NodeId) {
+    let mut ui = Ui::<64>::new(320, 400);
+    let root = ui.root();
+    let ed = ui
+        .add(
+            root,
+            ViewSpec {
+                kind: ViewKind::Edit,
+                key: 0,
+                props: Props::Edit(EditProps {
+                    placeholder: berry_ui::TextBuf::new(b"notes").unwrap(),
+                    max_len: 64,
+                    max_lines: 3,
+                    readonly: false,
+                }),
+            },
+        )
+        .unwrap();
+    ui.layout();
+    (ui, ed)
+}
+
+/// 画一帧，字形位置片给足（点阵路径一个字形占一格；上面那把 32 格的只够短页）。
+fn paint_full_roomy(ui: &mut Ui<64>) -> DisplayList<'static> {
+    ui.drain_damage();
+    ui.wake(0);
+    let scr: &'static mut [GlyphPos] =
+        Box::leak(vec![GlyphPos { ch: 0, x: 0, y: 0 }; 256].into_boxed_slice());
+    let mut enc = CommandEncoder::new();
+    let rep = ui.paint(scr, &mut enc);
+    assert!(rep.cmds > 0);
+    enc.finish()
+}
+
+/// 一行字一条点阵字形段：每段的首字形位置。
+fn run_heads(dl: &DisplayList) -> Vec<(u8, i32, i32)> {
+    let mut out = Vec::new();
+    for c in dl.iter() {
+        if let Cmd::DrawGlyphRun { run } = c {
+            if let Some(first) = run.glyphs.first() {
+                out.push((first.ch, first.x, first.y));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn edit_wraps_text_on_the_bitmap_path() {
+    let (mut ui, ed) = edit_scene_64();
+    ui.set_focus(Some(ed)).unwrap();
+    // 六十个「a」每字 8 像素：区带 188 像素放得下 23 个——三行（23、23、14）。
+    ui.set_input_text(ed, &[b'a'; 60]).unwrap();
+    let dl = paint_full_roomy(&mut ui);
+    let heads = run_heads(&dl);
+    assert_eq!(heads.len(), 3, "三行、一行一段：{heads:?}");
+    assert_eq!(heads[0], (b'a', 6, 12), "首行从区带左沿起、在框上沿之下 12：{heads:?}");
+    assert_eq!(heads[1], (b'a', 6, 32), "次行下移 20：{heads:?}");
+    assert_eq!(heads[2], (b'a', 6, 52), "第三行：{heads:?}");
+    // 光标：末行文字的右沿（14 个字 × 8 像素）。
+    let f = fills(&dl);
+    assert!(f.contains(&(6 + 14 * 8, 52, 2, 16, INPUT_FOCUS_RING)), "caret 在末行文字右沿：{f:?}");
+}
+
+#[test]
+fn edit_honours_newlines_on_the_bitmap_path() {
+    let (mut ui, ed) = edit_scene_64();
+    ui.set_focus(Some(ed)).unwrap();
+    ui.set_input_text(ed, b"first\nsecond\n").unwrap();
+    let dl = paint_full(&mut ui);
+    let heads = run_heads(&dl);
+    assert_eq!(heads, vec![(b'f', 6, 12), (b's', 6, 32)], "显式换行处各起一行：{heads:?}");
+    // 文字以换行符结尾：光标在其后的空行行首。
+    let f = fills(&dl);
+    assert!(f.contains(&(6, 52, 2, 16, INPUT_FOCUS_RING)), "caret 在空行行首：{f:?}");
 }

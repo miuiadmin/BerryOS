@@ -7,9 +7,11 @@
 //! attach 随行 handle 在 send 成功即迁出本表——SUBMIT 每帧需 fresh dup
 //! 别名（pump 消费面）。
 //!
-//! [`fail`] = 诊断一行 + [`Host::park`]（常驻不退出——崩溃监督/一次重启
-//! 帽归 svcmgr 域；诊断前缀 = 绑定表 tag，launcher 绑 "launcher" 与抽取
-//! 前字节一致）。
+//! [`fail`] = 诊断一行 + [`Host::park`] 槽的宿主收口（诊断前缀 = 绑定表
+//! tag，launcher 绑 "launcher" 与抽取前字节一致）。槽名沿用，语义由绑定方
+//! 定：launcher 自 GUI 根修 D03（2026-11-27）起绑非零退出——常驻 park 形让
+//! 致命失败对 svcmgr 的崩溃监督不可见（监督只认进程终止），实抓成桌面永久
+//! 停摆；非零退出交给监督的一次重启帽。
 //!
 //! host 测试面：send/recv 半程的**重试分类谓词**（0/BUSY/其余与
 //! 0/空应答/AGAIN/其余的真值表）——syscall 面本体 `cfg(not(test))`
@@ -27,8 +29,8 @@ use crate::host::{diag, host};
 /// svcmgr 跑完 boot 自验进稳态 app serve，10s 会把 APP_LIST 误判成超时）。
 pub const RPC_CAP_NS: u64 = 300 * 1_000_000_000;
 
-/// 诊断 + park 收口（原 launcher `fail` 的 park 形——常驻不被 reap，
-/// exit 码无消费者；park = stdout EOF + 10s 周期睡眠，消费者经 Host 注入）。
+/// 诊断 + 宿主收口（经 [`Host::park`] 槽——launcher 绑非零退出：常驻不被
+/// reap 的 park 形对崩溃监督不可见；收口函数由消费者经 Host 注入，不返回）。
 pub fn fail(what: &str) -> ! {
     diag(what);
     (host().park)()
@@ -164,7 +166,7 @@ pub fn rpc_recv(ch: Handle, rep: &mut [u8; 256], rhs: &mut [Handle; 8]) -> (usiz
         }
         let mut obs = 0u64;
         if berry_object_wait_one(ch, SIGNAL_READABLE, now() + RPC_CAP_NS, &mut obs) != 0 {
-            fail("rpc reply timeout 10s");
+            fail("rpc reply timeout");
         }
     }
 }

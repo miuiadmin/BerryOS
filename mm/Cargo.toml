@@ -11,3 +11,5 @@ path = "src/lib.rs"
 [dependencies]
 # F0-2：分代位图与在跑核钉死 ASID 分配器纯函数面单源。
 berry-asidface = { path = "../asidface" }
+# ADR #113：六维正交能力分级与内存策略投影纯函数面单源。
+berry-tierface = { path = "../tierface" }

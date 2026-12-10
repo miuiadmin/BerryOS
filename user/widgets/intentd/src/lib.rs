@@ -85,11 +85,14 @@ impl IntentRouter {
         IntentRouter { filters: [IntentFilter { app_id: 0, action: Action::View, category: Category::Default, data_pattern: 0, priority: 0 }; 32], count: 0 }
     }
 
-    /// 注册 intent-filter——同 (app_id, action, category) 覆盖。
+    /// 注册 intent-filter——同 (app_id, action, category) 覆盖（原位更新，不占新位）；
+    /// 表满且是新键 → false。一个应用可以为同一个 action 登记不同 category 的多条
+    /// filter（此前只按 (app_id, action) 查重，第二条 category 的登记会把第一条覆盖
+    /// 掉——应用从此接不到被覆盖那个 category 的 intent）。
     pub fn register(&mut self, filter: IntentFilter) -> bool {
-        // 已有同 (app_id, action) 则更新
+        // 已有同 (app_id, action, category) 则原位更新。
         for f in self.filters[..self.count].iter_mut() {
-            if f.app_id == filter.app_id && f.action == filter.action {
+            if f.app_id == filter.app_id && f.action == filter.action && f.category == filter.category {
                 *f = filter;
                 return true;
             }
@@ -103,29 +106,38 @@ impl IntentRouter {
         }
     }
 
-    /// 路由——返回匹配的 app_id（优先级最高者）；无匹配 → None。
+    /// filter 能不能接这条 intent：action 与 category 都相同，数据模式是通配（0）
+    /// 或恰等于 intent 的数据 hash。`route` 与 `candidates` 共用这一条判据。
+    fn handles(f: &IntentFilter, intent: &Intent) -> bool {
+        f.action == intent.action
+            && f.category == intent.category
+            && (f.data_pattern == 0 || f.data_pattern == intent.data_hash)
+    }
+
+    /// 路由——返回匹配的 app_id（优先级最高者）；无匹配 → None。同优先级取后
+    /// 注册的那个（`max_by_key` 取最后一个最大值——确定性）。
     pub fn route(&self, intent: &Intent) -> Option<u32> {
         self.filters[..self.count]
             .iter()
-            .filter(|f| {
-                f.action == intent.action
-                    && f.category == intent.category
-                    && (f.data_pattern == 0 || f.data_pattern == intent.data_hash)
-            })
+            .filter(|f| Self::handles(f, intent))
             .max_by_key(|f| f.priority)
             .map(|f| f.app_id)
     }
 
-    /// 列出所有能处理此 intent 的应用（候选集）。
+    /// 列出所有能处理此 intent 的应用（候选集）——判据与 [`Self::route`] 同一条
+    /// （此前漏了 category，只按 action 与数据模式筛：接不了这条 intent 的应用也在
+    /// 候选里）。按优先级从高到低，同优先级后注册的在前——首项就是 `route` 会选的
+    /// 那个。（匹配的 filter 都与 intent 同 action、同 category，而 `register` 保证
+    /// 同 (app_id, action, category) 只有一条，所以应用不会重复。）
     pub fn candidates(&self, intent: &Intent) -> Vec<u32> {
-        self.filters[..self.count]
-            .iter()
-            .filter(|f| {
-                f.action == intent.action
-                    && (f.data_pattern == 0 || f.data_pattern == intent.data_hash)
-            })
-            .map(|f| f.app_id)
-            .collect()
+        let mut matched: Vec<(usize, &IntentFilter)> =
+            self.filters[..self.count]
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| Self::handles(f, intent))
+                .collect();
+        matched.sort_by_key(|(i, f)| (core::cmp::Reverse(f.priority), core::cmp::Reverse(*i)));
+        matched.into_iter().map(|(_, f)| f.app_id).collect()
     }
 }
 
@@ -250,5 +262,122 @@ mod tests {
         assert!(c.next(true).is_none());
         c.reset();
         assert!(c.next(true).is_some());
+    }
+
+    // ---- 路由登记键、候选集判据、平局律、表的帽、链的帽 ----
+
+    fn filter(app_id: u32, action: Action, category: Category, data_pattern: u64, priority: u16) -> IntentFilter {
+        IntentFilter { app_id, action, category, data_pattern, priority }
+    }
+
+    fn view(category: Category, data_hash: u64) -> Intent {
+        Intent { action: Action::View, category, data_hash }
+    }
+
+    /// 回归：同一个应用为同一个 action 登记两个 category，两条 filter 都要在。此前
+    /// 查重只看 (app_id, action)，第二条把第一条覆盖掉——应用从此接不到被覆盖那个
+    /// category 的 intent。
+    #[test]
+    fn same_app_keeps_filters_for_different_categories() {
+        let mut r = IntentRouter::new();
+        assert!(r.register(filter(5, Action::View, Category::Browsable, 0, 100)));
+        assert!(r.register(filter(5, Action::View, Category::Default, 0, 100)));
+        assert_eq!(r.route(&view(Category::Browsable, 7)), Some(5), "第一条没被第二条覆盖");
+        assert_eq!(r.route(&view(Category::Default, 7)), Some(5));
+        assert_eq!(r.route(&Intent { action: Action::View, category: Category::Share, data_hash: 7 }), None);
+        // 别的 action 各自独立登记。
+        assert!(r.register(filter(5, Action::Send, Category::Share, 0, 100)));
+        assert_eq!(r.route(&Intent { action: Action::Send, category: Category::Share, data_hash: 7 }), Some(5));
+    }
+
+    /// 同 (app_id, action, category) 再登记是原位更新：路由跟新值走，表不胀。
+    #[test]
+    fn same_key_overwrites_in_place() {
+        let mut r = IntentRouter::new();
+        assert!(r.register(filter(5, Action::View, Category::Default, 0, 10)));
+        assert!(r.register(filter(6, Action::View, Category::Default, 0, 50)));
+        assert_eq!(r.route(&view(Category::Default, 1)), Some(6));
+        // 应用 5 把优先级抬到 900、模式收窄到 0xABC。
+        assert!(r.register(filter(5, Action::View, Category::Default, 0xABC, 900)));
+        assert_eq!(r.candidates(&view(Category::Default, 0xABC)), vec![5, 6], "新值生效、原位在前");
+        assert_eq!(r.route(&view(Category::Default, 0xABC)), Some(5));
+        assert_eq!(r.route(&view(Category::Default, 1)), Some(6), "模式收窄后别的 hash 不再匹配应用 5");
+    }
+
+    /// 候选集的判据与 route 同一条：category 不符的应用不在候选里；候选按优先级
+    /// 从高到低，首项就是 route 选的那个；没候选时 route 报 None。
+    #[test]
+    fn candidates_share_the_route_predicate() {
+        let mut r = IntentRouter::new();
+        r.register(filter(1, Action::View, Category::Default, 0, 100));
+        r.register(filter(2, Action::View, Category::Browsable, 0, 900));
+        r.register(filter(3, Action::View, Category::Default, 0xABC, 500));
+        assert_eq!(r.candidates(&view(Category::Default, 0xABC)), vec![3, 1], "应用 2 的 category 不符，不在候选里");
+        assert_eq!(r.candidates(&view(Category::Default, 0x123)), vec![1]);
+        assert_eq!(r.route(&view(Category::Default, 0xABC)), Some(3));
+        assert_eq!(r.candidates(&view(Category::Browsable, 0xABC)), vec![2]);
+        assert!(r.candidates(&view(Category::Share, 0)).is_empty());
+        assert_eq!(r.route(&view(Category::Share, 0)), None);
+        // 全表扫一遍：每个 intent 的 route 恒等于 candidates 的首项。
+        for category in [Category::Default, Category::Browsable, Category::Launcher, Category::Share] {
+            for hash in [0u64, 0xABC, 0x123] {
+                let intent = view(category, hash);
+                assert_eq!(r.route(&intent), r.candidates(&intent).first().copied(), "{category:?} {hash:#x}");
+            }
+        }
+    }
+
+    /// 平局律：同优先级取后注册的那个（确定性）。
+    #[test]
+    fn route_tie_goes_to_the_most_recently_registered() {
+        let mut r = IntentRouter::new();
+        r.register(filter(1, Action::View, Category::Default, 0, 100));
+        r.register(filter(2, Action::View, Category::Default, 0, 100));
+        r.register(filter(3, Action::View, Category::Default, 0, 100));
+        assert_eq!(r.route(&view(Category::Default, 0)), Some(3));
+        assert_eq!(r.candidates(&view(Category::Default, 0)), vec![3, 2, 1]);
+        // 优先级差 1 就翻回去。
+        r.register(filter(1, Action::View, Category::Default, 0, 101));
+        assert_eq!(r.route(&view(Category::Default, 0)), Some(1));
+    }
+
+    /// 表的帽：第 33 个新键拒；表满后原位更新仍成。
+    #[test]
+    fn router_table_caps_at_32() {
+        let mut r = IntentRouter::new();
+        for app in 1..=32u32 {
+            assert!(r.register(filter(app, Action::View, Category::Default, 0, 0)), "第 {app} 条须入表");
+        }
+        assert!(!r.register(filter(99, Action::View, Category::Default, 0, 0)), "第 33 条：表满拒");
+        assert!(!r.register(filter(1, Action::View, Category::Browsable, 0, 0)), "老应用的新 category 也是新键：表满拒");
+        assert!(r.register(filter(1, Action::View, Category::Default, 0, 5)), "原位更新不占新位");
+        assert_eq!(r.route(&view(Category::Default, 0)), Some(1), "应用 1 的优先级抬到 5：胜出");
+        assert_eq!(r.candidates(&view(Category::Default, 0)).len(), 32);
+    }
+
+    /// 链的帽：第 9 步拒；中断后游标不动，依赖步留着等下一次 last_ok 为真。
+    #[test]
+    fn chain_caps_at_eight_and_interrupt_keeps_the_cursor() {
+        let mut c = IntentChain::new("cap");
+        for i in 0..8u64 {
+            assert!(c.push(IntentStep { intent: view(Category::Default, i), require_success: false, delay_ms: 0 }));
+        }
+        assert!(!c.push(IntentStep { intent: view(Category::Default, 99), require_success: false, delay_ms: 0 }), "第 9 步：链满拒");
+        assert_eq!(c.count, 8);
+        for i in 0..8u64 {
+            assert_eq!(c.next(true).unwrap().intent.data_hash, i, "第 {i} 步");
+        }
+        assert!(c.next(true).is_none());
+        let mut c = IntentChain::new("resume");
+        c.push(IntentStep { intent: view(Category::Default, 1), require_success: false, delay_ms: 0 });
+        c.push(IntentStep { intent: view(Category::Default, 2), require_success: true, delay_ms: 0 });
+        c.next(true);
+        assert!(c.next(false).is_none(), "上一步失败：依赖步不执行");
+        assert_eq!(c.cursor, 1, "游标不动");
+        assert_eq!(c.next(true).unwrap().intent.data_hash, 2, "下一次 last_ok 为真才走");
+        // 首步的 require_success 不看 last_ok。
+        let mut c = IntentChain::new("first");
+        c.push(IntentStep { intent: view(Category::Default, 1), require_success: true, delay_ms: 0 });
+        assert!(c.next(false).is_some());
     }
 }

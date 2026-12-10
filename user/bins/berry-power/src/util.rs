@@ -88,6 +88,19 @@ impl UtilTrack {
         Some(())
     }
 
+    /// 直通全核快照输入口（修复 G-06 二次 EWMA 滞后）：内核生产侧
+    /// `sched_util_snapshot` 产出的样本已经是单源 EWMA，本方法直接写入
+    /// per-CPU 槽位（饱和钳位至 `0..=UTIL_FULL`），不再经 `ewma_fold` 二次
+    /// 平滑，消除二阶响应滞后。
+    ///
+    /// 宽容定界：最多写入 `snap.len().min(UTIL_NR_CPU)` 核，零分配、零 panic。
+    pub fn ingest_snapshot_direct(&mut self, snap: &[u32]) {
+        let n = snap.len().min(UTIL_NR_CPU);
+        for cpu in 0..n {
+            self.ewma[cpu] = snap[cpu].min(UTIL_FULL);
+        }
+    }
+
     /// 某核当前 EWMA（读面宽容：越界 → 0——sched 生产侧 `cpu_util` 同口径；
     /// 坏 cpu 是读面噪声不是契约违例）。
     pub fn est(&self, cpu: usize) -> u32 {
@@ -150,9 +163,83 @@ pub fn schedutil_freq_khz(util: u32, fmax_khz: u32, capacity: u32) -> Option<u32
     Some(f as u32)
 }
 
+/// DSU/L3 内存停顿率提升阈值（Q10 定点：`384 / 1024 = 37.5%`）。
+/// 低于或等于该阈值视为计算受限（DSU 跟随 `max_cluster_khz / 2` 省电）；
+/// 高于该阈值视为访存受限，线性抬升 DSU 频率直至 `dsu_max_khz`。
+pub const DSU_MEM_STALL_THRESH_Q10: u32 = 384;
+
+/// 带 1.25x 裕度的 schedutil 频率映射（OSPM/Linux schedutil 25% headroom）：
+/// 先施加 `util_eff = util + (util >> 2)`（1.25x），再按 `util_eff * fmax_khz / cap`
+/// 缩放到 `[fmin_khz, fmax_khz]`。
+///
+/// 防御约定（零 panic）：
+/// - 若 `fmin_khz > fmax_khz`，地板按 `fmin_khz.min(fmax_khz)` 规整；
+/// - 若 `cap == 0`，返回规整后的地板频率（零除零风险）；
+/// - 使用 u64 饱和乘法防止大输入溢出。
+pub fn schedutil_freq_khz_headroom(util: u32, cap: u32, fmax_khz: u32, fmin_khz: u32) -> u32 {
+    let lo = fmin_khz.min(fmax_khz);
+    if cap == 0 {
+        return lo;
+    }
+    let util_headroom = (util as u64) + ((util >> 2) as u64);
+    let scaled = util_headroom.saturating_mul(fmax_khz as u64) / (cap as u64);
+    let capped = scaled.min(fmax_khz as u64) as u32;
+    capped.max(lo)
+}
+
+/// OSPM 2026 Uncore DSU/L3 频率策略：
+/// - 计算密集型（`mem_stall_q10 <= 384`）：DSU 按 `max_cluster_khz / 2` 比例跟随
+///   （规整至 `[dsu_min_khz, dsu_max_khz]`），降低 ~30% Uncore 动态功耗；
+/// - 访存密集型（`mem_stall_q10 > 384`）：按超阈比例 `(mem_stall_q10 - 384) / 640`
+///   将 DSU 从 `base` 线性抬升至 `dsu_max_khz`，保护 L3/内存带宽吞吐。
+pub fn dsu_target_freq_khz(
+    max_cluster_khz: u32,
+    mem_stall_q10: u32,
+    dsu_min_khz: u32,
+    dsu_max_khz: u32,
+) -> u32 {
+    let lo = dsu_min_khz.min(dsu_max_khz);
+    let hi = dsu_max_khz;
+    let base = (max_cluster_khz / 2).max(lo).min(hi);
+    if mem_stall_q10 <= DSU_MEM_STALL_THRESH_Q10 {
+        return base;
+    }
+    let excess = mem_stall_q10.min(UTIL_FULL) - DSU_MEM_STALL_THRESH_Q10;
+    let span = UTIL_FULL - DSU_MEM_STALL_THRESH_Q10;
+    let headroom = (hi - base) as u64;
+    let boost = (headroom * (excess as u64) / (span as u64)) as u32;
+    base.saturating_add(boost).min(hi)
+}
+
+/// 掉帧预警闭环 uclamp 提频（Jank Early-Warning Closed-Loop Boost）：
+/// - `0` 连续掉帧：回落至 `base_uclamp_min`（饱和钳位 `0..=1024`）；
+/// - `1` 次掉帧：`+128`；
+/// - `2` 次连续掉帧：`+256`；
+/// - `3` 次连续掉帧：`+384`；
+/// - `>= 4` 次连续掉帧：`+512`（总值饱和钳位 `1024`）。
+pub fn jank_boost_uclamp(consecutive_misses: u32, base_uclamp_min: u32) -> u32 {
+    let boost = match consecutive_misses {
+        0 => 0,
+        1 => 128,
+        2 => 256,
+        3 => 384,
+        _ => 512,
+    };
+    base_uclamp_min.saturating_add(boost).min(UTIL_FULL)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 8 槽快照构造器（前两核注入样本、余核 0——`UTIL_NR_CPU` 全域宽的
+    /// 最小非平凡载荷形）。
+    fn snap8(a: u32, b: u32) -> [u32; UTIL_NR_CPU] {
+        let mut s = [0u32; UTIL_NR_CPU];
+        s[0] = a;
+        s[1] = b;
+        s
+    }
 
     /// 折叠数学与 emface 单源对拍：满忙一窗（accum == elapsed →
     /// util_raw = 1024）自 0 起 → 0 + 1024>>3 = 128；影子状态全程对拍
@@ -227,9 +314,9 @@ mod tests {
     }
 
     /// 快照输入口（CP-08 首环载荷面 loopback 扩展）：通道路径 ≡ 逐核
-    /// 单核路径（同初值下 `ingest_snapshot([a,b])` 与逐核 `ingest_sample`
-    /// 逐位一致——快照面不长第二套折叠的构造性钉板）；坏载荷全或无
-    /// （长度错/任一核越界 → None 且状态零改动）。
+    /// 单核路径（同初值下 `ingest_snapshot([a,b,0,..])` 与逐核
+    /// `ingest_sample` 逐位一致——快照面不长第二套折叠的构造性钉板）；
+    /// 坏载荷全或无（长度错/任一核越界 → None 且状态零改动）。
     #[test]
     fn snapshot_ingest_loopback_and_rejects() {
         // 等价主形：两轨同初值，一轨走快照、一轨逐核 sample，逐位一致。
@@ -239,26 +326,30 @@ mod tests {
             t.ingest_sample(0, 300); // 铺非零初值再验（非平凡折叠）
             t.ingest_sample(1, 100);
         }
-        assert_eq!(s.ingest_snapshot(&[1024, 0]), Some(()));
+        assert_eq!(s.ingest_snapshot(&snap8(1024, 0)), Some(()));
         p.ingest_sample(0, 1024);
         p.ingest_sample(1, 0);
         assert_eq!((s.est(0), s.est(1)), (p.est(0), p.est(1)),
             "快照路 ≡ 单核路（CP-08 首环载荷面）");
         assert_eq!(s.max_est(), p.max_est());
         // 多轮等价（EWMA 连续折叠下两轨不漂）。
-        for (k, snap) in [[512u32, 512], [0, 1024], [777, 3]].iter().enumerate() {
-            assert_eq!(s.ingest_snapshot(snap), Some(()), "轮 {k}");
-            p.ingest_sample(0, snap[0]);
-            p.ingest_sample(1, snap[1]);
+        for (k, (a, b)) in [(512u32, 512u32), (0, 1024), (777, 3)].iter().enumerate() {
+            assert_eq!(s.ingest_snapshot(&snap8(*a, *b)), Some(()), "轮 {k}");
+            p.ingest_sample(0, *a);
+            p.ingest_sample(1, *b);
         }
         assert_eq!((s.est(0), s.est(1)), (p.est(0), p.est(1)), "多轮不漂");
-        // 坏载荷全或无：长度错（0/1/3）或任一核 >1024 → None 且零改动。
+        // 坏载荷全或无：长度错（0/1/9）或任一核 >1024 → None 且零改动。
         let before = (s.est(0), s.est(1));
         assert_eq!(s.ingest_snapshot(&[]), None, "空载荷");
         assert_eq!(s.ingest_snapshot(&[512]), None, "缺核");
-        assert_eq!(s.ingest_snapshot(&[512, 512, 512]), None, "超长");
-        assert_eq!(s.ingest_snapshot(&[512, UTIL_FULL + 1]), None, "越界核");
-        assert_eq!(s.ingest_snapshot(&[u32::MAX, 0]), None, "wild 越界核");
+        assert_eq!(
+            s.ingest_snapshot(&[512, 512, 512, 512, 512, 512, 512, 512, 512]),
+            None,
+            "超长"
+        );
+        assert_eq!(s.ingest_snapshot(&snap8(512, UTIL_FULL + 1)), None, "越界核");
+        assert_eq!(s.ingest_snapshot(&snap8(u32::MAX, 0)), None, "wild 越界核");
         assert_eq!((s.est(0), s.est(1)), before, "拒面零改动（全或无）");
     }
 
@@ -295,7 +386,7 @@ mod tests {
         // 通道同律：快照路与逐核路产同 hint。
         let mut s = UtilTrack::new();
         let mut p = UtilTrack::new();
-        s.ingest_snapshot(&[600, 100]).unwrap();
+        s.ingest_snapshot(&snap8(600, 100)).unwrap();
         p.ingest_sample(0, 600);
         p.ingest_sample(1, 100);
         assert_eq!(s.placement_hint(), p.placement_hint(), "快照通道同律");
@@ -349,5 +440,97 @@ mod tests {
         assert_eq!(schedutil_freq_khz(512, 1_000_000, 0), None);
         assert_eq!(schedutil_freq_khz(1025, 1_000_000, 1024), None);
         assert_eq!(schedutil_freq_khz(u32::MAX, 1_000_000, 1024), None);
+    }
+
+    /// 修复 G-06 二次 EWMA 滞后：`ingest_snapshot_direct` 一拍到位，不经二次折叠。
+    #[test]
+    fn ingest_snapshot_direct_eliminates_double_ewma_lag() {
+        let mut direct = UtilTrack::new();
+        let mut legacy = UtilTrack::new();
+        // 内核已平滑好的高负载快照 [800, 400, 0, ...]（全域 8 槽——余核空）：
+        let snap = snap8(800, 400);
+        direct.ingest_snapshot_direct(&snap);
+        legacy.ingest_snapshot(&snap).unwrap();
+        // 直通口一拍精确落位；旧口经 1/8 二次折算严重滞后（仅 100 / 50）。
+        assert_eq!((direct.est(0), direct.est(1)), (800, 400));
+        assert_eq!((legacy.est(0), legacy.est(1)), (100, 50));
+        assert_eq!(direct.max_est(), 800);
+        assert_eq!(direct.placement_hint(), 2, "CPU0 更忙 → 建议放 CPU1");
+
+        // 越界值饱和钳至 UTIL_FULL（1024）；短/长切片不越界不 panic。
+        direct.ingest_snapshot_direct(&[2048, u32::MAX, 999]);
+        assert_eq!((direct.est(0), direct.est(1)), (UTIL_FULL, UTIL_FULL));
+        direct.ingest_snapshot_direct(&[123]);
+        assert_eq!((direct.est(0), direct.est(1)), (123, UTIL_FULL));
+        direct.ingest_snapshot_direct(&[]);
+        assert_eq!((direct.est(0), direct.est(1)), (123, UTIL_FULL));
+    }
+
+    /// 1.25x schedutil 裕度缩放 + [fmin, fmax] 钳位 + 防御边界。
+    #[test]
+    fn schedutil_freq_khz_headroom_scaling_and_clamping() {
+        let fmax = 2_000_000;
+        let fmin = 300_000;
+        // 512 + 128 = 640 → 640 / 1024 * 2GHz = 1.25GHz（较无裕度 1GHz 恰多 25%）。
+        assert_eq!(schedutil_freq_khz_headroom(512, 1024, fmax, fmin), 1_250_000);
+        // 超过 80%（820 * 1.25 = 1025 > 1024）直接顶满 fmax。
+        assert_eq!(schedutil_freq_khz_headroom(820, 1024, fmax, fmin), fmax);
+        assert_eq!(schedutil_freq_khz_headroom(1024, 1024, fmax, fmin), fmax);
+        // 空闲与极低负载兜底 fmin。
+        assert_eq!(schedutil_freq_khz_headroom(0, 1024, fmax, fmin), fmin);
+        assert_eq!(schedutil_freq_khz_headroom(100, 1024, fmax, fmin), fmin);
+        // 非对称小核（cap = 512）：util = 410 → 410+102 = 512 → 满频 fmax。
+        assert_eq!(schedutil_freq_khz_headroom(410, 512, fmax, fmin), fmax);
+        // 防御边界：cap=0 不除零回 fmin；fmin>fmax 不 panic；极大值不溢出。
+        assert_eq!(schedutil_freq_khz_headroom(512, 0, fmax, fmin), fmin);
+        assert_eq!(schedutil_freq_khz_headroom(512, 1024, 500_000, 900_000), 500_000);
+        assert_eq!(schedutil_freq_khz_headroom(u32::MAX, 1, fmax, fmin), fmax);
+    }
+
+    /// OSPM 2026 Uncore DSU/L3 频率策略：计算密集省电 vs 访存密集提频保护。
+    #[test]
+    fn dsu_target_freq_khz_compute_vs_memory_bound() {
+        let dsu_min = 400_000;
+        let dsu_max = 2_000_000;
+        // 计算密集（mem_stall_q10 <= 384）：按 max_cluster_khz / 2 缩放省电。
+        assert_eq!(dsu_target_freq_khz(2_400_000, 0, dsu_min, dsu_max), 1_200_000);
+        assert_eq!(
+            dsu_target_freq_khz(2_400_000, DSU_MEM_STALL_THRESH_Q10, dsu_min, dsu_max),
+            1_200_000
+        );
+        // 低频簇兜底 dsu_min；超高频簇封顶 dsu_max。
+        assert_eq!(dsu_target_freq_khz(600_000, 100, dsu_min, dsu_max), dsu_min);
+        assert_eq!(dsu_target_freq_khz(4_500_000, 100, dsu_min, dsu_max), dsu_max);
+
+        // 访存密集（mem_stall_q10 > 384）：从 base=1.2GHz 线性抬升至 dsu_max=2.0GHz。
+        let mid_stall = DSU_MEM_STALL_THRESH_Q10 + (UTIL_FULL - DSU_MEM_STALL_THRESH_Q10) / 2; // 704
+        assert_eq!(dsu_target_freq_khz(2_400_000, mid_stall, dsu_min, dsu_max), 1_600_000);
+        assert_eq!(dsu_target_freq_khz(2_400_000, UTIL_FULL, dsu_min, dsu_max), dsu_max);
+        assert_eq!(dsu_target_freq_khz(2_400_000, 5000, dsu_min, dsu_max), dsu_max);
+
+        // 单调性验证：随 mem_stall_q10 递增单调不减，且全程位于 [dsu_min, dsu_max]。
+        let mut prev = 0u32;
+        for stall in (0..=1024).step_by(32) {
+            let f = dsu_target_freq_khz(2_400_000, stall, dsu_min, dsu_max);
+            assert!(f >= dsu_min && f <= dsu_max);
+            assert!(f >= prev, "stall={stall}: {f} < {prev}");
+            prev = f;
+        }
+    }
+
+    /// 掉帧预警闭环 uclamp 提频：0 帧回落、1 帧 +128、2+ 帧 +256..+512 封顶 1024。
+    #[test]
+    fn jank_boost_uclamp_closed_loop_escalation_and_decay() {
+        assert_eq!(jank_boost_uclamp(0, 200), 200);
+        assert_eq!(jank_boost_uclamp(1, 200), 328);
+        assert_eq!(jank_boost_uclamp(2, 200), 456);
+        assert_eq!(jank_boost_uclamp(3, 200), 584);
+        assert_eq!(jank_boost_uclamp(4, 200), 712);
+        assert_eq!(jank_boost_uclamp(10, 200), 712);
+        // 饱和封顶 1024（UTIL_FULL）。
+        assert_eq!(jank_boost_uclamp(4, 700), UTIL_FULL);
+        assert_eq!(jank_boost_uclamp(0, 2048), UTIL_FULL);
+        // 帧恢复正常（0 连续掉帧）→ 立即回落到 base_uclamp_min。
+        assert_eq!(jank_boost_uclamp(0, 128), 128);
     }
 }

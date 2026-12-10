@@ -6,7 +6,7 @@
 #
 # 断言面（ EFI 十段/接续形态源自 V-3 收官 run；生态 52 = 对抗审查保留日志
 # 标记普查实证面（B-1 起 +B1 ok n=4；C-2c 挂账刀起 +U4 ok——深坑六件执行
-# 面八步；C-4 起 +TAB ok——编辑器九步 + 真源两钉，零 fs 盘面 EFI 路可达；
+# 面八步；C-4 起 +TAB ok——FakeSrc 编辑器七步 + 真源两钉 + UTF-8 边界面三步，零 fs 盘面 EFI 路可达；
 # T-1 起 +THR ok——进程内多线程消费面，thrchild 镜像内嵌 svcmgr 零
 # rootfs 依赖，EFI 路同打；G4-2 起 +DPGP ok——pager 首形跨进程供给面
 #（dpgp 内嵌镜像 bootstrap=0，0x21 阻塞收货，零 rootfs 依赖 EFI 路同打）；
@@ -37,7 +37,9 @@
 #   2. 内核接续恰一次：HANDOFF ok ver= / MMAP ok segs= / ROOTFS ok
 #      **src=handoff**（handoff 源专属形态——fw_cfg/DTB 路不通于此）；
 #   3. 裸相 32 标记（与 smoke.sh 同一清单——内核行为零漂移的证据；B-0 起
-#      + BENCH ok n=8（04 号审计基线缺口刀起 n=6→n=8——pick_scan/switch_pair
+#      + BENCH ok n=10（04 号 n=6→n=8 pick_scan/switch_pair；W3-Q98 n=8→n=9
+#        send_recv_pair——02 号 IPC 审计落选三；W3-Q102 n=9→n=10
+#        svc_roundtrip——03 号分派审计测量面建议）
 #      两项收口，trailer 迁调度器纪元尾恒发）微基准/churn 金丝雀关卡行；
 #      R-0 起 + BENCHWAKE n=
 #      唤醒延迟直方图形状行；S-2 起 + BENCHXH ok 资源耗尽/恢复六面行）+ EFI 路
@@ -71,6 +73,12 @@
 #   8. VER 哨兵执法（标准 §1 构建标识轨道，审计洞①闭环）：`eco: VER ok`
 #      在席 + `eco: VER mix` 缺席——EFI 相（GOP 相门）是 VER 行唯一实现
 #      场，混合构建 loud 行命中即红。
+#   9. 见行即红（tools/markers.sh 四助手——含按需调页自供族降级行，全链相主 boot 与阶段 8 双 boot 都核）：
+#      退出回收队列溢出行、svcmgr 喂料自验臂失败行 `FEEDDEAD FAIL <因>`、内核
+#      断言停机行 `KERNEL PANIC`；全链相
+#      另把自验臂成功行 `FEEDDEAD ok`（ARM_MARKERS）并入标记清单——只等失败行
+#      时自验臂整条被跳过照绿，只等成功行时失败要等满标记帽。SMOKE_PHASES=
+#      boot 档只带溢出行：生态行不进引导面（ARM_MARKERS 不并入该档）。
 #
 # UTM 手动点验四条（同镜像、UI 无法 CI——清单正文见 docs/开发体验.md §L3）：
 #   ① 插盘：UTM 新建 ARM64 虚机（UEFI）驱动器挂 berryos.img；
@@ -84,6 +92,7 @@
 # ——见下方 vars 生成段注。）
 # 调试：SMOKE_KEEP_LOG=1 just smoke-image 保留串口日志不删。
 set -u
+export LC_ALL=C # 语区钉（2026-12-05，markers.sh 自检机查）：BSD grep/tr 在 UTF-8 语区遇串口非法字节会漏判标记或截断摘录——按字节判。
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 cd "$SCRIPT_DIR/.."
@@ -214,7 +223,7 @@ KERNEL_MARKERS=("${MARKERS[@]}")
 # 实值 16→17——不抬帽先入账 = 表 17 恰满丢 berryctl 自身行（裁决五两件
 # 同刀必做，抬帽 17→18 已兜——REPLY_MAX 254≤256 帧帽内）；rootfs 相
 # launcher 不在册（EFI-only 门）实值不变。
-# C-4 起 +TAB ok（bsh tab_selftest 九步——FakeSrc 状态机 + 真源两钉，零
+# C-4 起 +TAB ok（bsh tab_selftest 十二步——FakeSrc 状态机 + 真源两钉 + UTF-8 边界面，零
 # fs 盘面纯 RAM/cpio 直读，EFI 路可达；断言走 assert_marker 特例防
 # TAGTAB ok 子串假阳性）。
 # C-4b 起 +INT ok（bsh int_selftest 四步——editor 0x03 作废行/ESC 两态
@@ -316,9 +325,11 @@ KERNEL_MARKERS=("${MARKERS[@]}")
 # 无 \n 可与上帧 art 行尾残字拼成 `veco: …`——grep 用无前缀子串）不进
 # canon。裸 grep -qF 足够——"LAUNCH ok"/"PAGE ok n="
 # 与现役 34 枚互非子串（LAUNCH/PAGE 词头独有）。
-# 命令行体验刀 起 +CLI ok n= / +TERM ok n=（bsh cli_selftest 十步——
+# 命令行体验刀 起 +CLI ok n= / +TERM ok n=（bsh cli_selftest 二十六步——
 # 体验刀六步：clear 7B 对拍/uname 前缀/uptime 数值域/sleep 1s 时钟差分/type 三分支
-# /history 环回读；完善刀四步：>> 三态/|| 链/unset/管道切词带参；term_selftest 三步——
+# /history 环回读；完善刀四步：>> 三态/|| 链/unset/管道切词带参；export 面刀 ⑩；
+# 作业控制 ⑪；遥测 free ⑫；引号 ⑬；ps ⑮；source 与分号注释 ⑯；全栈遗漏清偿刀
+# ⑰ 至 ㉖ 十步；term_selftest 三步——
 # spawn 子 bsh（--no-selftest 跳链直进交互循环 + stdin_feed 喂两命令+尾字节 \x03
 # + fs_gifts 四元）私有 stdout 收齐
 # 提示符/回显/两结果行/^C 回显与 prompt 重显（哑终端管道契约——GUI 终端应用地基）→
@@ -453,7 +464,9 @@ canary_ok() {
 # BootOrder/boot entry，拷贝继承陈旧项 → USB 形态下 BDS 试遍旧 entry 尾落
 # EFI Internal Shell（标记全缺）；blank = 固件每跑重新枚举在位设备自举，
 # 真零状态。第 3 参 AAVMF_VARS 仅为接口稳定保留（CI 零改动），不消费）。
-python3 -c "import sys; sys.stdout.buffer.write(b'\xff'*(64<<20))" > "$RUN_DIR/vars.fd" || fail "vars.fd 生成失败"
+# 2026-11-30 起由 tools/mkvars.py 产：同样是每跑一份的零状态存储，只在头一页
+# 预置 UEFI 变量 Timeout = 0——固件不再每靴干等 5 秒（原因与布局见该脚本头注）。
+python3 tools/mkvars.py "$RUN_DIR/vars.fd" || fail "vars.fd 生成失败"
 
 # FIFO stdin（smoke.sh RX 相同款）：holder 持写端防 EOF；帽 1200s 盖全流程
 # worst（360+120+60 + RX 注入段 + 余量 ~2x）。
@@ -486,26 +499,36 @@ echo "smoke-image: QEMU 启动（AAVMF + ${IMAGE}——零 -kernel / 零 fw_cfg�
   < "$RX_FIFO" > "$LOG" 2>&1 &
 QEMU_PID=$!
 
-# —— 阶段 1：全部标记到齐（EFI 十段 + 接续 3 + 裸相 32 + 生态 52 = 97）——
+# —— 阶段 1：全部标记到齐（EFI 十段 + 接续 3 + 裸相 32 + 生态 52 + 自验臂 1
+# = 98）——
 # EFI 段/接续用 ERE 固定串混合面，统一进一个等待循环（到齐是状态谓词，
 # 阶段间无独立验收语义；缺失清单在超时 fail 文案里分组可见）。
 # —— 分相断言集（CI 分层用）：SMOKE_PHASES=boot 时只验引导面——
 # EFI 十段 + 接续 3 + 裸相 32 = 45 标记（引导链完整验收面，慢 runner
 # TCG 可达——run 42624077761 实证到齐）；生态 52 服务链 wall-clock 慢机
 # 跑不完（同 run 实证 360s 帽缺 HE XYL/BSH/APP 族），只进全链相。
-# 未设或非 boot = 全量 97 行为不变。
+# 未设或非 boot = 全量 98 行为。自验臂成功行是生态链上的行（svcmgr 启动链
+# BC ok 之后打），同归全链相——引导档并入即违背分层。
 if [ "${SMOKE_PHASES:-all}" = "boot" ]; then
   P1_MARKERS=("${EFI_FIXED[@]}" "${CONT_MARKERS[@]}" "${KERNEL_MARKERS[@]}")
   ALL_COUNT=$(( ${#EFI_FIXED[@]} + ${#EFI_ERE[@]} + ${#CONT_MARKERS[@]} + ${#KERNEL_MARKERS[@]} ))
+  P1_ARM=0
 else
-  P1_MARKERS=("${EFI_FIXED[@]}" "${CONT_MARKERS[@]}" "${KERNEL_MARKERS[@]}" "${ECO_MARKERS[@]}")
-  ALL_COUNT=$(( ${#EFI_FIXED[@]} + ${#EFI_ERE[@]} + ${#CONT_MARKERS[@]} + ${#KERNEL_MARKERS[@]} + ${#ECO_MARKERS[@]} ))
+  P1_MARKERS=("${EFI_FIXED[@]}" "${CONT_MARKERS[@]}" "${KERNEL_MARKERS[@]}" "${ECO_MARKERS[@]}" "${ARM_MARKERS[@]}")
+  ALL_COUNT=$(( ${#EFI_FIXED[@]} + ${#EFI_ERE[@]} + ${#CONT_MARKERS[@]} + ${#KERNEL_MARKERS[@]} + ${#ECO_MARKERS[@]} + ${#ARM_MARKERS[@]} ))
+  P1_ARM=1
 fi
 t0=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null \
     || fail "QEMU 提前退出（固件/引导崩溃？）；日志尾部：$(tail -5 "$LOG" | tr '\n' ' ')"
   missing=""
+  reclaim_overflow_check "主 boot"
+  kernel_panic_check "主 boot"
+  dpg_degrade_check "主 boot"
+  if [ "$P1_ARM" = 1 ]; then
+    feeddead_fail_check "主 boot"
+  fi
   for m in "${P1_MARKERS[@]}"; do
     assert_marker "$m" || missing="${missing:+$missing }$m"
   done
@@ -533,12 +556,14 @@ grep -m1 'BerryOS boot' "$LOG" | grep -Eq "$BANNER_FORM_RE" \
 # smoke.sh 主路同形同正则。
 grep -m1 'BerryOS boot' "$LOG" | grep -q 'nogit' \
   && fail "boot banner ident 为 nogit：nogit 标识产物不得对外发布/进发布链（版本管理标准 §6——无归因能力的构建仅限本地调试）；实得：$(grep -m1 'BerryOS boot' "$LOG")"
+kernel_panic_check "主靴 guest panic"
+dpg_degrade_check "主靴 guest panic"
 if [ "${SMOKE_PHASES:-all}" = "boot" ]; then
   echo "smoke-image: 引导面标记 ${ALL_COUNT}/${ALL_COUNT} 到齐（EFI 十段 + 接续 + 裸相 32 + banner 形态 + ident 非 nogit；SMOKE_PHASES=boot 分层 CI 轻面，生态 52 + VER 哨兵 + RX + sim 面留快机全链）"
   cleanup 2>/dev/null || true
   exit 0
 fi
-echo "smoke-image: 全标记 ${ALL_COUNT}/${ALL_COUNT} 到齐（EFI 十段 + 接续 + 裸相 32 + 生态 52)"
+echo "smoke-image: 全标记 ${ALL_COUNT}/${ALL_COUNT} 到齐（EFI 十段 + 接续 + 裸相 32 + 生态 52 + 自验臂 1）"
 
 # —— VER 哨兵执法（版本管理标准 §1 构建标识轨道；审计洞①「哨兵哑火」闭环）——
 # EFI 相是 `eco: VER` 行唯一实现场：svcmgr ver_check 门 = H_FB 在席（fb
@@ -581,6 +606,8 @@ while :; do
   n=$(grep -c 'switches=' "$LOG" || true)
   [ "${n:-0}" -ge 3 ] && break
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在金丝雀阶段退出"
+  kernel_panic_check "金丝雀阶段 guest panic"
+  dpg_degrade_check "金丝雀阶段 guest panic"
   [ $(( $(date +%s) - t1 )) -gt "$DEADLINE_CANARY" ] \
     && fail "金丝雀 ${DEADLINE_CANARY}s 内不足 3 条（现有 ${n:-0}）"
   sleep 2
@@ -600,6 +627,8 @@ printf '\n' >&3
 t2=$(date +%s)
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 RX ok 阶段退出（注入链断？）"
+  kernel_panic_check "RX ok 阶段 guest panic"
+  dpg_degrade_check "RX ok 阶段 guest panic"
   grep -qF "RX ok" "$LOG" && break
   [ $(( $(date +%s) - t2 )) -gt "$DEADLINE_RX" ] \
     && fail "RX ok ${DEADLINE_RX}s 未出现（EFI 路 RX 中断链断——查 irq? 行）"
@@ -622,6 +651,8 @@ while :; do
   cur=$(grep -o 'switches=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
   [ "${cur:-0}" -gt "$LAST_CANARY" ] && break
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在注入后复验阶段退出"
+  kernel_panic_check "注入后复验阶段 guest panic"
+  dpg_degrade_check "注入后复验阶段 guest panic"
   [ $(( $(date +%s) - t3 )) -gt "$DEADLINE_CANARY" ] \
     && fail "注入后 ${DEADLINE_CANARY}s 无新金丝雀线（> ${LAST_CANARY}）——RX 注入后冻结（冻而不死面）"
   sleep 2
@@ -638,6 +669,8 @@ n_gate=$(grep -acF 'SIM gate on' "$LOG" || true)
 n_bat=$(grep -acF 'SIMBAT' "$LOG" || true)
 [ "$n_bat" -eq 0 ] \
   || fail "EFI 路 SIMBAT ${n_bat} 行（应 0——门闭相注入面泄漏/静默跳过漂移？）"
+kernel_panic_check "主靴 guest panic"
+dpg_degrade_check "主靴 guest panic"
 
 # —— 阶段 8：刷新率刀6 双 boot 形态面（K-6 起）——
 # 主 boot 已验默认形态（tiered + vrr=NONE + free）；本相串行两次独立 boot，
@@ -652,9 +685,14 @@ n_bat=$(grep -acF 'SIMBAT' "$LOG" || true)
 # 主相 gfxdemo ~165s 佐证 park ≈ 0.3s/拍，重扫形上限再留裕）。
 
 # 主 boot QEMU 收摊（trap cleanup 持续在册——阶段 8 各 boot 复用 QEMU_PID/
-# RX_HOLDER/RX_FIFO 变量位，收摊即换岗）。
+# RX_HOLDER/RX_FIFO 变量位，收摊即换岗）。收摊前核标记到齐之后的尾段（VER
+# 哨兵、金丝雀、RX 注入与注入后复验期间 QEMU 仍在写）——日志停妥后不再有核点。
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
+reclaim_overflow_check "主 boot（标记到齐后的尾段）"
+feeddead_fail_check "主 boot（标记到齐后的尾段）"
+kernel_panic_check "主 boot（标记到齐后的尾段）"
+dpg_degrade_check "主 boot（标记到齐后的尾段）"
 kill "$RX_HOLDER" 2>/dev/null
 wait "$RX_HOLDER" 2>/dev/null
 rm -f "$RX_FIFO"
@@ -679,8 +717,7 @@ run_boot7() {
   shift 2
   LOG7=$(mktemp "${TMPDIR:-/tmp}/berryos-smoke-image7-${tag}.XXXXXX")
   RUN_DIR7=$(mktemp -d "${TMPDIR:-/tmp}/berryos-smoke-image7-${tag}.XXXXXX")
-  python3 -c "import sys; sys.stdout.buffer.write(b'\xff'*(64<<20))" > "$RUN_DIR7/vars.fd" \
-    || fail7 "vars.fd 生成失败（${tag}）"
+  python3 tools/mkvars.py "$RUN_DIR7/vars.fd" || fail7 "vars.fd 生成失败（${tag}）"
   RX_FIFO=$(mktemp "${TMPDIR:-/tmp}/berryos-smoke-image7-fifo.XXXXXX")
   rm -f "$RX_FIFO"
   mkfifo "$RX_FIFO" || fail7 "mkfifo 失败（${tag}）"
@@ -701,6 +738,12 @@ run_boot7() {
     kill -0 "$QEMU_PID" 2>/dev/null \
       || fail7 "QEMU 提前退出（$tag 固件/引导崩溃？）；日志尾部：$(tail -5 "$LOG7" | tr '\n' ' ')"
     missing=""
+    # 见行即红三助手核本 boot 的日志（LOG7 不是当前 ${LOG}——日志路径与失败函数
+    # 都显式传：fail7 的尾摘录取 LOG7）。
+    reclaim_overflow_check "阶段 8（${tag}）" "$LOG7" fail7
+    feeddead_fail_check "阶段 8（${tag}）" "$LOG7" fail7
+    kernel_panic_check "阶段 8（${tag}）" "$LOG7" fail7
+    dpg_degrade_check "阶段 8（${tag}）" "$LOG7" fail7
     for m in "${BOOT7_MARKERS[@]}"; do
       grep -qF -- "$m" "$LOG7" || missing="${missing:+$missing }$m"
     done
@@ -709,6 +752,8 @@ run_boot7() {
       && fail7 "阶段 8（${tag}）标记 ${deadline}s 未到齐，缺：$missing"
     sleep 1
   done
+  kernel_panic_check "阶段 8（${tag}） guest panic" "$LOG7" fail7
+  dpg_degrade_check "阶段 8（${tag}） guest panic" "$LOG7" fail7
   kill "$QEMU_PID" 2>/dev/null
   wait "$QEMU_PID" 2>/dev/null
   kill "$RX_HOLDER" 2>/dev/null
@@ -765,4 +810,4 @@ BOOT7_MARKERS=(
 run_boot7 k6-p6f 660 \
   -fw_cfg name=opt/berry/panel-model,string=freerange:per_frame
 
-echo "smoke-image: PASS（EFI 十段恰一次 + 接续 src=handoff + 裸相 32 + banner 形态 + ident 非 nogit + 生态 52 + VER 哨兵 ok 在席/mix 零席 + 字节对拍 + 金丝雀严格递增 + RX 注入后活性复验 + sim 面零计数 + 刀6 双 boot 形态面）"
+echo "smoke-image: PASS（EFI 十段恰一次 + 接续 src=handoff + 裸相 32 + banner 形态 + ident 非 nogit + 生态 52 + 自验臂 FEEDDEAD ok 在场/FAIL 零席 + 退出回收队列溢出行零席 + VER 哨兵 ok 在席/mix 零席 + 字节对拍 + 金丝雀严格递增 + RX 注入后活性复验 + sim 面零计数 + 刀6 双 boot 形态面）"

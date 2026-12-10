@@ -1,0 +1,21 @@
+[package]
+name = "fsmgr-fat-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# fsmgr FAT 落盘层的宿主挂具：src/lib.rs 经 #[path] 把 ../../src/fat.rs 与
+# dispatch.rs 原样编入，
+# 内核出口走假内核（berry-sys = ../fake-sys）。fsmgr 本体依赖 berry-libc 的 musl 链、
+# 在宿主上编不了——挂具让它不改一行就在宿主上跑起来（先例：sched/host/ 的 #[path] 面板）。
+
+[lib]
+name = "fat_host"
+path = "src/lib.rs"
+
+[dependencies]
+berry-sys = { path = "../fake-sys", package = "fsmgr-fake-sys" }
+berry-fsproto = { path = "../../../../berry-fsproto" }
+berry-fatfs = { path = "../../../../berry-fatfs" }
+berry-blkproto = { path = "../../../../berry-blkproto" }
+berry-fstree = { path = "../../../../berry-fstree" }

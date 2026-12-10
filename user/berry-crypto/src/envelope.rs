@@ -278,6 +278,11 @@ impl SigEnvelopeV1 {
     /// 规范发射（字节级确定序 = 字段表序）。发射前复检结构不变量——
     /// 保证 [`parse`]∘[`encode`](Self::encode) 恒等即 canonical 形封闭。
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, SigErr> {
+        // alg_id 先于一切复核：未在册的值发出去 parse 必拒（BadAlg），
+        // 「parse∘encode 恒等即 canonical 形封闭」对它同样成立。
+        if self.alg_id != ALG_ED25519_SHA512_256 {
+            return Err(SigErr::BadAlg);
+        }
         if self.lineage_len == 0
             || self.lineage_len > LINEAGE_MAX
             || !valid_lineage(&self.lineage[..self.lineage_len])
@@ -570,5 +575,53 @@ mod tests {
         let n1 = sample(6, true, 0).encode(&mut buf).expect("ok");
         assert_eq!(buf[6], FLAG_PENDING);
         assert_eq!(n1 - n0, PK_LEN); // 唯一差 = pending 32B
+    }
+
+    // 6. lineage 长度字节越帽（17..=255，2026-12-10 突变对拍补）：后面的字节
+    //    全在值域内、总长按该长度算得刚刚好——仍 BadLineage（帽是值域的
+    //    一部分），不 panic、不落到别的拒因。
+    #[test]
+    fn oversized_lineage_len_is_bad_lineage() {
+        for pend in [false, true] {
+            for l in (LINEAGE_MAX + 1)..=u8::MAX as usize {
+                let n = envelope_len(l, pend, 0);
+                let mut c = [b'a'; ENVELOPE_MAX];
+                c[..4].copy_from_slice(&MAGIC);
+                c[4] = VER_V1;
+                c[5] = ALG_ED25519_SHA512_256;
+                c[6] = if pend { FLAG_PENDING } else { 0 };
+                c[7] = l as u8;
+                c[8 + l + 4 + PK_LEN + if pend { PK_LEN } else { 0 }] = 0; // chain_len
+                assert_eq!(
+                    SigEnvelopeV1::parse(&c[..n]),
+                    Err(SigErr::BadLineage),
+                    "lineage_len {l} pend {pend}"
+                );
+            }
+        }
+    }
+
+    // 7. 拒因词表全钉（eco 行/CLI 决策行消费面——add-only 与枚举同步）。
+    #[test]
+    fn sig_err_words_pin() {
+        for (e, w) in [
+            (SigErr::TooShort, "too-short"),
+            (SigErr::BadMagic, "bad-magic"),
+            (SigErr::BadVer, "bad-ver"),
+            (SigErr::BadAlg, "bad-alg"),
+            (SigErr::BadFlags, "bad-flags"),
+            (SigErr::BadLineage, "bad-lineage"),
+            (SigErr::BadLen, "bad-len"),
+            (SigErr::BadChainLen, "bad-chain-len"),
+            (SigErr::ChainBroken, "chain-broken"),
+            (SigErr::BadOutLen, "bad-out-len"),
+            (SigErr::BadPkLen, "bad-pk-len"),
+            (SigErr::KeyMismatch, "key-mismatch"),
+            (SigErr::LineageEcho, "lineage-echo"),
+            (SigErr::TopSigBad, "top-sig-bad"),
+            (SigErr::RotSigBad, "rot-sig-bad"),
+        ] {
+            assert_eq!(e.word(), w);
+        }
     }
 }

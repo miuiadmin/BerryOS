@@ -9,7 +9,12 @@ Berry Room + BerryUI。本工具把路线文档的普通 Retained app 禁令机�
 - 数据 RPC 只能经 `berry-fsclient`，且仅限 manifest 授予 fs 能力的 app；
 - app 源码不得直接调用 channel/vmar/vmo/process/handle 等 syscall 面，
   不得解析/编码 WM RPC，不得持 frame/字体固定映射、stride 或像素基元；
-- `berry-nshfont` 是迁移期临时件，F9 后仓库内不得存在。
+- `berry-nshfont` 是迁移期临时件，F9 后仓库内不得存在；
+- 启动器的运行环（`user/bins/berry-launcher/src/frameloop.rs`）不许碰 fs：fs 服务的
+  通道全系统共用、同一时刻只许一个读者（两个读者 = 应答互劫），只有桌面态系统页的
+  设置落盘（`on_sys_click`、`on_widget_event`）是既有例外（`check_launcher_loop_fs`）；
+- 现役八个图形应用一律铺到边建窗、把系统下发的安全区交给界面库、经单源报系统栏墨色；
+  不得带避让旗建窗、手写墨色位、引用启动器壳（`check_edge_to_edge`）。
 
 P0 CanvasSurface / immersive surface 未开放；未来授权 renderer 落地时，
 必须先扩展本工具的授权面（manifest surface role/mode + 独立 allowlist），
@@ -22,21 +27,48 @@ import argparse
 import re
 import sys
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ImportError:
+    print("gui-guard: FAIL: 需要 Python ≥3.11（标准库 tomllib）——macOS 自带的 /usr/bin/python3 是 3.9.6，"
+          "用 brew python3 或别的 3.11 以上版本（仓的 Python 地板见 tools/floor-check.sh）", file=sys.stderr)
+    sys.exit(1)
 from pathlib import Path
 
 KNOWN_GUI_APPS = {
-    "BERRYDEMO",
+    "APPDEMO",
     "SETTINGS",
     "FILES",
     "CONTACTS",
     "BROWSER",
     "PHOTOS",
-    "UITEST",
+    "CAMERA",
+    "MMS",
+    "TERMINAL",
 }
-REQUIRED_DEPENDENCIES = {"berry-room", "berry-ui"}
-OPTIONAL_DEPENDENCIES = {"berry-gfx", "berry-fsclient"}
-FORBIDDEN_SOURCE_PATTERNS: tuple[tuple[str, str], ...] = (
+RETIRED_APP_DIRS = {"berrydemo", "uitest"}
+RETIRED_DEPENDENCIES = {"berry-room", "berry-nshfont"}
+LEGACY_ALLOWED_DEPENDENCIES = {
+    "berry-appwin", "berry-ui", "berry-gfx", "berry-fsclient",
+    "berry-libc", "berry-sys", "berry-guiproto",
+    "berry-locale", "berry-prefs", "berry-exec", "berry-termio",
+}
+SDK_ALLOWED_DEPENDENCIES = {
+    "berry-sdk", "berry-ui", "berry-gfx", "berry-locale", "berry-prefs", "berry-termio",
+}
+COMMON_FORBIDDEN_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("已退役 berry-room 引用", r"\bberry_room\b"),
+    ("已退役 berry-nshfont 引用", r"\bberry_nshfont\b"),
+    ("像素基元 put_px", r"\bput_px\s*\("),
+    ("像素基元 blend_px", r"\bblend_px\s*\("),
+    ("像素基元 round_rect", r"\b(?:round_rect|fill_round_rect)\s*\("),
+    ("像素基元 circle", r"\b(?:circle|fill_circle)\s*\("),
+    ("像素基元 shadow", r"\b(?:shadow|draw_shadow)\s*\("),
+    ("直接光栅 surface 面", r"berry_gfx::surface\b"),
+    ("直接 DisplayList Clip 命令", r"\.(?:push_clip|pop_clip)\s*\("),
+    ("未授权 frame buffer", r"\.(?:frame_mut)\s*\("),
+)
+SDK_STRICT_FORBIDDEN_PATTERNS: tuple[tuple[str, str], ...] = (
     (
         "直接 syscall 调用",
         r"\bberry_(?:channel|vmar|vmo|handle|process|object_wait|clock)"
@@ -47,14 +79,6 @@ FORBIDDEN_SOURCE_PATTERNS: tuple[tuple[str, str], ...] = (
     ("GUI RPC 命名空间", r"\bgp::"),
     ("frame/字体固定映射", r"\b(?:FRAME_VA|FONT_VA)\b"),
     ("frame stride 计算", r"\bstride\b"),
-    ("像素基元 put_px", r"\bput_px\s*\("),
-    ("像素基元 blend_px", r"\bblend_px\s*\("),
-    ("像素基元 round_rect", r"\b(?:round_rect|fill_round_rect)\s*\("),
-    ("像素基元 circle", r"\b(?:circle|fill_circle)\s*\("),
-    ("像素基元 shadow", r"\b(?:shadow|draw_shadow)\s*\("),
-    ("直接光栅 surface 面", r"berry_gfx::surface\b"),
-    ("直接 DisplayList Clip 命令", r"\.(?:push_clip|pop_clip)\s*\("),
-    ("未授权 frame buffer", r"\.(?:frame_mut)\s*\("),
     ("unsafe", r"\bunsafe\b"),
     ("动态分配", r"\balloc::"),
 )
@@ -177,25 +201,31 @@ def read_toml(path: Path) -> dict:
         return tomllib.load(file)
 
 
-AUTHORIZED_SURFACE_ESCAPE = {"UITEST"}
+AUTHORIZED_SURFACE_ESCAPE: set[str] = set()
 
 
-def gui_manifest_surface(manifest: dict) -> str | None:
-    """返回 GUI app surface 形态；None = 非 GUI app。
-
-    P1 起 manifest `[capabilities] surface_escape=true` 是授权真值源；
-    只有显式 allowlist 内的 app 可以获得 Canvas/Immersive token。其他
-    app 一律 fail closed，仍按 Retained 普通 BerryUI 面执法。
-    """
+def gui_manifest_surface(manifest: dict, cargo: dict | None = None) -> str | None:
+    """返回 GUI app surface 形态；None = 非 GUI app。"""
     app = manifest.get("app", {})
     capabilities = manifest.get("capabilities", {})
     if app.get("type") != "app":
         return None
     if capabilities.get("surface_escape") is True:
         return "surface-escape"
-    if capabilities.get("wm") is not True:
-        return None
-    return "retained"
+    if capabilities.get("wm") is True:
+        return "retired-wm"
+    deps = cargo.get("dependencies", {}) if isinstance(cargo, dict) else {}
+    has_sdk_ui = False
+    if "berry-sdk" in deps:
+        sdk_cfg = deps["berry-sdk"]
+        has_sdk_ui = not (isinstance(sdk_cfg, dict) and sdk_cfg.get("default-features") is False)
+        if isinstance(sdk_cfg, dict) and "ui" in sdk_cfg.get("features", []):
+            has_sdk_ui = True
+    if has_sdk_ui:
+        return "sdk"
+    if "berry-ui" in deps or "berry-appwin" in deps:
+        return "legacy-appwin"
+    return None
 
 
 def check_app(app_dir: Path) -> list[str]:
@@ -216,6 +246,7 @@ def check_app(app_dir: Path) -> list[str]:
 
     app_id = str(manifest.get("app", {}).get("id", app_dir.name.upper()))
     dependencies = cargo.get("dependencies", {})
+    surface = gui_manifest_surface(manifest, cargo)
 
     def collect_dependency_names(table: dict) -> set[str]:
         names: set[str] = set()
@@ -231,25 +262,33 @@ def check_app(app_dir: Path) -> list[str]:
     dependency_names = collect_dependency_names(cargo)
     uses_fs = bool(manifest.get("capabilities", {}).get("fs"))
 
-    missing = REQUIRED_DEPENDENCIES - runtime_dependency_names
-    if missing:
-        errors.append(f"{app_id}: 运行时缺普通 GUI 宿主依赖 {sorted(missing)}")
-
-    allowed = REQUIRED_DEPENDENCIES | OPTIONAL_DEPENDENCIES
-    unexpected = dependency_names - allowed
-    if unexpected:
-        errors.append(f"{app_id}: 普通 GUI app 出现非授权直接依赖 {sorted(unexpected)}")
-
-    if "berry-fsclient" in dependency_names and not uses_fs:
-        errors.append(f"{app_id}: 未授 fs 能力却直接依赖 berry-fsclient")
-    if uses_fs and "berry-fsclient" not in runtime_dependency_names:
-        errors.append(f"{app_id}: 已授 fs 能力但缺运行时 berry-fsclient 数据门面")
+    retired_hits = sorted(RETIRED_DEPENDENCIES & dependency_names)
+    if retired_hits:
+        errors.append(f"{app_id}: 出现已退役依赖 {retired_hits}")
 
     ui_dependency = dependencies.get("berry-ui")
     features = ui_dependency.get("features", []) if isinstance(ui_dependency, dict) else []
-    if "guest-font-vmo" not in features:
-        errors.append(f"{app_id}: berry-ui 必须启用 guest-font-vmo")
+    if "guest-font-vmo" in features:
+        errors.append(f"{app_id}: 禁止使用已退役特性 guest-font-vmo")
 
+    if surface == "sdk":
+        unexpected = dependency_names - SDK_ALLOWED_DEPENDENCIES
+        if unexpected:
+            errors.append(f"{app_id}: berry-sdk 应用出现越界直接依赖 {sorted(unexpected)}")
+    else:
+        if "berry-appwin" not in runtime_dependency_names or "berry-ui" not in runtime_dependency_names:
+            errors.append(f"{app_id}: 现役非 SDK 图形应用必须依赖 berry-appwin 与 berry-ui")
+        unexpected = dependency_names - LEGACY_ALLOWED_DEPENDENCIES
+        if unexpected:
+            errors.append(f"{app_id}: 普通 GUI app 出现非授权直接依赖 {sorted(unexpected)}")
+        if "berry-fsclient" in dependency_names and not uses_fs:
+            errors.append(f"{app_id}: 未授 fs 能力却直接依赖 berry-fsclient")
+        if uses_fs and not ({"berry-fsclient", "berry-libc"} & runtime_dependency_names):
+            errors.append(f"{app_id}: 已授 fs 能力但缺运行时 berry-fsclient/berry-libc 数据门面")
+
+    patterns = COMMON_FORBIDDEN_PATTERNS + (
+        SDK_STRICT_FORBIDDEN_PATTERNS if surface == "sdk" else ()
+    )
     source_files = sorted((app_dir / "src").rglob("*.rs")) + [app_dir / "build.rs"]
     for source in source_files:
         if not source.is_file():
@@ -259,7 +298,7 @@ def check_app(app_dir: Path) -> list[str]:
         except (OSError, UnicodeError, ValueError) as error:
             errors.append(f"{app_id}/{source.name}: 源码读取/注释解析失败：{error}")
             continue
-        for label, pattern in FORBIDDEN_SOURCE_PATTERNS:
+        for label, pattern in patterns:
             if re.search(pattern, code):
                 errors.append(f"{app_id}/{source.name}: 出现禁令「{label}」")
 
@@ -267,16 +306,18 @@ def check_app(app_dir: Path) -> list[str]:
 
 
 def check_density_threshold(root: Path) -> list[str]:
-    """LAYOUT-L5：视口密度阈值字面量只能住在 berry-ui/src/theme.rs。
+    """LAYOUT-L5 §7：档位判据的字面量只能住在 berry-guiproto（`big_tier` 单源）。
 
     比较变量名不穷举（w/vp_w/display_w 等历史形态会漂移），直接禁
-    `600/1000` 宽阈值与 `1800` 高阈值同文件共现；theme.rs 是唯一白名单。
+    `600/1000` 宽阈值与 `1800` 高阈值同文件共现；user/berry-guiproto/src/lib.rs
+    是唯一白名单（2026-11-29 起——此前白名单写的 berry-ui/src/theme.rs 与报错
+    文案里的 `Density::for_viewport` 都已随旧主题体系退役）。
     注释先经 strip_rust_comments 去除，历史说明不会误报。
     """
     errors: list[str] = []
     for source in sorted((root / "user").rglob("*.rs")):
         rel = source.relative_to(root)
-        if str(rel) == "user/berry-ui/src/theme.rs" or "/tests/" in str(rel):
+        if str(rel) == "user/berry-guiproto/src/lib.rs" or "/tests/" in str(rel):
             continue
         try:
             code = strip_rust_comments(source.read_text(encoding="utf-8"))
@@ -286,7 +327,214 @@ def check_density_threshold(root: Path) -> list[str]:
         has_width = re.search(r">=\s*(?:600|1000)\b", code) is not None
         has_height = re.search(r">=\s*1800\b", code) is not None
         if has_width and has_height:
-            errors.append(f"{rel}: 私有视口密度阈值必须走 Density::for_viewport")
+            errors.append(f"{rel}: 私有视口密度阈值必须走 berry_guiproto::big_tier")
+    return errors
+
+
+# 系统栏与安全区契约（2026-12-03）——现役八个图形应用的应用侧条款（docs/应用规范-v1.0.md §3.6）。
+# 只扫各应用建窗的那个文件；注释先经 strip_rust_comments 去除，注释里提到旧名字不算。
+EDGE_MAINS: tuple[str, ...] = tuple(
+    f"user/bins/{app}/src/main.rs"
+    for app in ("contacts", "files", "browser", "photos", "camera", "messages", "settings", "berry-term")
+)
+EDGE_APPWIN = "user/berry-appwin/src/lib.rs"
+EDGE_MUSTS: tuple[tuple[str, str], ...] = (
+    ("铺到边建窗", r"\b(?:AppWin::create_edge_to_edge|Gui::open_edge_to_edge)\s*\("),
+    ("把安全区交给界面库", r"\.set_insets\s*\("),
+    ("运行期重读安全区", r"\.take_insets\s*\("),
+    ("经单源报系统栏墨色", r"\bbar_ink_bits\s*\("),
+)
+EDGE_BANS: tuple[tuple[str, str], ...] = (
+    ("带避让旗建窗", r"\bAppWin::create\s*\("),
+    ("手写系统栏墨色位", r"\bWM_(?:BAR|CREATE)_F_(?:STATUS|NAV)_DARK_INK\b"),
+    ("引用启动器壳", r"\bberry_appshell\s*::"),
+)
+
+
+def check_edge_to_edge(root: Path) -> list[str]:
+    """系统栏与安全区契约的应用侧条款（见 [`EDGE_MAINS`] 上方的注释）。
+
+    夹具根里没有 berry-appwin（[`EDGE_APPWIN`] 不在）时只核「经 AppWin 建窗的文件」那几条，
+    文件不在、不建窗都不红——别的门的夹具根里这些应用是空壳；真树上八个文件一个都不许缺、
+    一个都不许不经 AppWin 建窗（不然把建窗那一句删掉就绕过了）。"""
+    errors: list[str] = []
+    real = (root / EDGE_APPWIN).is_file()
+    for rel in EDGE_MAINS:
+        target = root / rel
+        if not target.is_file():
+            if real:
+                errors.append(f"{rel}: 系统栏与安全区契约——现役图形应用的建窗文件不在")
+            continue
+        try:
+            code = strip_rust_comments(target.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as error:
+            errors.append(f"{rel}: 源码读取/注释解析失败：{error}")
+            continue
+        # 建窗两条合规路径：legacy 面经 AppWin；sdk 面经 berry-sdk::gui 的 Gui（十维 S1，
+        # 建窗收编进 SDK，应用源码只出现会话类型）。
+        if re.search(r"\b(?:AppWin|Gui::open_edge_to_edge)\b", code) is None:
+            if real:
+                errors.append(f"{rel}: 系统栏与安全区契约——现役图形应用必须经 berry-appwin 建窗或经 berry-sdk::gui 的 Gui::open_edge_to_edge 建窗")
+            continue
+        for label, pattern in EDGE_MUSTS:
+            if re.search(pattern, code) is None:
+                errors.append(f"{rel}: 系统栏与安全区契约——缺「{label}」")
+        for label, pattern in EDGE_BANS:
+            if re.search(pattern, code) is not None:
+                errors.append(f"{rel}: 系统栏与安全区契约——出现禁令「{label}」")
+    return errors
+
+
+# 启动器运行环里的 fs 入口（按调用面点名，注释先剥）：appshell::conf 的读写、启动器自己的
+# 三个数据面模块、fsclient 的 RPC 面、libc 的 fs 句柄与文件入口。
+LAUNCHER_FS_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("conf 读写入口", r"\b(?:read_key|write_key)\s*\("),
+    ("设置数据面", r"\bsettings_io::[A-Za-z_0-9]+\s*\("),
+    ("布局数据面", r"\blayout_io::[A-Za-z_0-9]+\s*\("),
+    ("黑匣子账本面", r"\bcbox_io::[A-Za-z_0-9]+\s*\("),
+    ("fsclient RPC 面", r"\bberry_fsclient::"),
+    ("裸 fs 句柄", r"\bfs_h\s*\(\s*\)"),
+    (
+        "libc 文件入口",
+        r"\bberry_libc::(?:io|fs)::(?:open|openat|read|write|close|opendir|readdir|"
+        r"closedir|unlink|stat|mkdir|rename)\b",
+    ),
+)
+# 运行环里许碰 fs 的函数只有两个：桌面态系统页的设置落盘（音量滑杆的点击面 `on_sys_click` 与
+# 开关类控件的组件事件面 `on_widget_event`——都是用户在启动器自己的设置页点控件才走到，既有面）。
+# 别的函数——尤其应用进前台、离前台那些事件路——出现 fs 入口即红。
+LAUNCHER_FS_ALLOWED_FNS = frozenset({"on_sys_click", "on_widget_event"})
+LAUNCHER_LOOP = "user/bins/berry-launcher/src/frameloop.rs"
+
+
+def check_launcher_loop_fs(root: Path) -> list[str]:
+    """启动器的运行环（frameloop.rs）不许碰 fs。
+
+    立门的来由（2026-11-29）：fs 服务的通道当时全系统共用一条应答队列，同一时刻只许一个读者；
+    时区刀第一版让启动器在设置应用回到桌面之后读一次 SETTINGS.CFG，云桌面数据盘的拷贝上
+    每次关设置卡满 90 秒（应答被 svcmgr 死亡面的排空读走）。fs 应答通道私有化之后应答各走
+    各的通道，这条门不再是防互劫的唯一防线，照旧保留：帧环里的一次 fs 请求要按帽等
+    （STAT、PUT、TRUNC 的帽是 90 秒），服务一慢桌面就卡住——运行环里不做文件读写。
+
+    只扫实现（`#[cfg(test)]` 之前）；每处命中归到所在函数，函数名不在白名单即红。
+    白名单是「想清楚了才扩」的面：要加函数先回答「这一处卡在 fs 的帽上时桌面会怎样」。
+    """
+    errors: list[str] = []
+    target = root / LAUNCHER_LOOP
+    if not target.is_file():
+        return errors
+    try:
+        code = strip_rust_comments(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as error:
+        return [f"{LAUNCHER_LOOP}: 源码读取/注释解析失败：{error}"]
+    code = code.split("#[cfg(test)]", 1)[0]
+    fns = [(m.start(), m.group(1)) for m in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)", code)]
+    for label, pattern in LAUNCHER_FS_PATTERNS:
+        for m in re.finditer(pattern, code):
+            owner = next((name for pos, name in reversed(fns) if pos < m.start()), "<模块层>")
+            if owner not in LAUNCHER_FS_ALLOWED_FNS:
+                line = code.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"{LAUNCHER_LOOP}:{line}: 运行环的 {owner} 出现 fs 入口「{label}」——"
+                    "运行环里的一次 fs 请求会按帽卡住桌面，启动器在应用相位不碰 fs"
+                )
+    return errors
+
+
+# fs 应答通道私有化（2026-11-30）的形状钉：四处不许退回「共用应答队列」。
+#   客户端（berry-fsclient rpc）：只在本次请求的私有应答端上收（cli），不在共用的请求端上收；
+#     请求必须随行带应答端（不传空句柄数组）。
+#   服务端（fsmgr）：收请求带满额的句柄缓冲；不带应答通道的请求丢弃不应答。
+#   svcmgr：没有共用应答队列上的裸收（当年的 cbox_drain_stale 就是 90 秒卡死的真凶）。
+#   暂存槽（fsmgr fat）：写请求一律先过判法（decide）——一次只许一个写事务，外人回忙。
+#     「外人回忙」只管归 FAT 层的目标：目标不归 FAT 层的写交回 RAM 通道（回 None——槽空时
+#     同一条调用本来也回 None）。两种形状都认（2026-12-10 storage-fs 改形，旧钉只认「忙即
+#     回忙」把整班连坐了两趟）：旧形忙即回忙；新形先看目标归不归 FAT 层，不归回 None、
+#     归则回忙。新形里回忙那一臂丢了照样红；PUT 与 TRUNC 两臂各一钉。
+FS_REPLY_PINS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "客户端在共用的请求端上收应答",
+        "user/berry-fsclient/src/rpc.rs",
+        r"berry_channel_recv\(\s*h\s*,",
+        "应答只在本次请求新建的私有应答端上收（rpc 里的 cli）",
+    ),
+    (
+        "客户端的请求没带应答端",
+        "user/berry-fsclient/src/rpc.rs",
+        r"berry_channel_send\(\s*h\s*,\s*buf\.as_ptr\(\)\s*,\s*reqlen\s*,\s*core::ptr::null",
+        "请求必须随行带本次新建的应答端（hs）",
+    ),
+    (
+        "服务端收请求不带句柄缓冲",
+        "user/bins/fsmgr/src/main.rs",
+        r"berry_channel_recv\(\s*h\s*,\s*msg\.as_mut_ptr\(\)\s*,\s*&mut\s+nb\s*,\s*core::ptr::null_mut\(\)",
+        "要收满额的句柄缓冲（hs），不带应答通道的请求丢弃不应答",
+    ),
+    (
+        "svcmgr 在共用的 fs 端上裸收",
+        "user/bins/svcmgr/src/main.rs",
+        r"berry_channel_recv\(\s*(?:fsa|fs_a_h|fs_client)\s*,",
+        "共用的 fs 端只剩请求方向，谁也不在上面收",
+    ),
+)
+FS_REPLY_MUSTS: tuple[tuple[str, str, str], ...] = (
+    ("客户端只在私有应答端上收", "user/berry-fsclient/src/rpc.rs", r"berry_channel_recv\(\s*cli\s*,"),
+    ("服务端按请求形卡随行句柄的数", "user/bins/fsmgr/src/main.rs", r"if nh == 0 \|\| nh > if is_wr \{ 2 \} else \{ 1 \}"),
+    ("暂存槽的写请求过判法", "user/bins/fsmgr/src/fat.rs", r"decide\(\s*self\.slot_view\(\)\s*,\s*self\.owner_alive\(\)"),
+    (
+        "暂存槽对活着的外人回忙",
+        "user/bins/fsmgr/src/fat.rs",
+        r"WAct::Busy => (?:\{\s*self\.note_busy\(&(?:n11|key)\);\s*\(StageRes::Deny\(ST_BUSY\), 0\)"
+        r"|match self\.target_dir\(&key\) \{\s*Ok\(None\) => return None,\s*_ => \{"
+        r"\s*self\.note_busy\(&key\);\s*\(StageRes::Deny\(ST_BUSY\), 0\)\s*\})",
+    ),
+    (
+        "暂存槽截断对活着的外人回忙",
+        "user/bins/fsmgr/src/fat.rs",
+        r"WAct::Busy => (?:\{\s*self\.note_busy\(&key\);\s*\(ST_BUSY, 0\)"
+        r"|match self\.target_dir\(&key\) \{\s*Ok\(None\) => return None,\s*_ => \{"
+        r"\s*self\.note_busy\(&key\);\s*\(ST_BUSY, 0\)\s*\})",
+    ),
+)
+FS_REPLY_GONE: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "svcmgr 的陈旧应答排空回来了",
+        "user/bins/svcmgr/src/main.rs",
+        r"\bcbox_drain_stale\b",
+        "死者的迟到应答落不进别人的队列，没有东西可排；这一把裸收会吃掉活客户端的在途应答",
+    ),
+)
+
+
+def check_fs_reply_private(root: Path) -> list[str]:
+    """fs 应答通道私有化的形状钉（见 [`FS_REPLY_PINS`] 的注释）。文件不在就跳过那一行
+    （夹具根里没有这些文件）；注释先剥，注释里提到旧名字不算。"""
+    errors: list[str] = []
+    codes: dict[str, str] = {}
+
+    def code_of(rel: str) -> str | None:
+        if rel not in codes:
+            target = root / rel
+            if not target.is_file():
+                codes[rel] = ""
+            else:
+                try:
+                    codes[rel] = strip_rust_comments(target.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, ValueError) as error:
+                    errors.append(f"{rel}: 源码读取/注释解析失败：{error}")
+                    codes[rel] = ""
+        return codes[rel]
+
+    for label, rel, pattern, why in FS_REPLY_PINS + FS_REPLY_GONE:
+        code = code_of(rel)
+        m = re.search(pattern, code)
+        if m:
+            line = code.count("\n", 0, m.start()) + 1
+            errors.append(f"{rel}:{line}: fs 应答通道私有化钉——{label}；{why}")
+    for label, rel, pattern in FS_REPLY_MUSTS:
+        code = code_of(rel)
+        if code and not re.search(pattern, code):
+            errors.append(f"{rel}: fs 应答通道私有化钉——丢了「{label}」")
     return errors
 
 
@@ -295,30 +543,40 @@ def scan_root(root: Path) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     seen_app_ids: set[str] = set()
     for manifest_path in sorted((root / "user" / "bins").glob("*/manifest.toml")):
+        app_dir = manifest_path.parent
+        if app_dir.name in RETIRED_APP_DIRS:
+            continue
+        cargo_path = app_dir / "Cargo.toml"
         try:
             manifest = read_toml(manifest_path)
         except (OSError, tomllib.TOMLDecodeError) as error:
             errors.append(f"{manifest_path}: manifest 解析失败：{error}")
             continue
-        surface = gui_manifest_surface(manifest)
-        app_id = str(manifest.get("app", {}).get("id", manifest_path.parent.name.upper()))
+        cargo: dict = {}
+        if cargo_path.is_file():
+            try:
+                cargo = read_toml(cargo_path)
+            except (OSError, tomllib.TOMLDecodeError) as error:
+                errors.append(f"{cargo_path}: Cargo.toml 解析失败：{error}")
+                continue
+        surface = gui_manifest_surface(manifest, cargo)
+        app_id = str(manifest.get("app", {}).get("id", app_dir.name.upper()))
         if app_id in seen_app_ids:
             errors.append(f"{manifest_path}: app id 重复/冒用 {app_id}")
             continue
         seen_app_ids.add(app_id)
-        capabilities = manifest.get("capabilities", {})
-        if capabilities.get("surface_escape") is True and capabilities.get("wm") is not True:
-            errors.append(f"{manifest_path}: surface_escape=true 需要 wm=true")
+        if surface == "retired-wm":
+            errors.append(f"{manifest_path}: capabilities.wm=true 已退役，改用 [ui] + berry-sdk/berry-ui")
             continue
-        if surface == "retained":
-            apps.append(manifest_path.parent)
+        if surface in ("sdk", "legacy-appwin"):
+            apps.append(app_dir)
         elif surface == "surface-escape":
             if app_id not in AUTHORIZED_SURFACE_ESCAPE:
                 errors.append(
                     f"{manifest_path}: surface_escape 无 P1 授权 allowlist"
                 )
             else:
-                apps.append(manifest_path.parent)
+                apps.append(app_dir)
         elif surface is not None:
             errors.append(f"{manifest_path}: 未知 surface 形态 {surface}")
 
@@ -338,29 +596,38 @@ def scan_root(root: Path) -> tuple[list[str], list[str]]:
     if (root / "user" / "berry-nshfont").exists():
         errors.append("user/berry-nshfont 仍存在：F9 后迁移期临时件必须删除")
     errors.extend(check_density_threshold(root))
+    errors.extend(check_launcher_loop_fs(root))
+    errors.extend(check_fs_reply_private(root))
+    errors.extend(check_edge_to_edge(root))
 
     return [str(app) for app in apps], errors
 
 
 def make_fixture(root: Path, *, valid: bool = True) -> None:
     for name, app_id in (
-        ("settings", "SETTINGS"), ("files", "FILES"), ("contacts", "CONTACTS"),
-        ("browser", "BROWSER"), ("photos", "PHOTOS"), ("berrydemo", "BERRYDEMO"),
-        ("uitest", "UITEST"),
+        ("appdemo", "APPDEMO"), ("settings", "SETTINGS"), ("files", "FILES"),
+        ("contacts", "CONTACTS"), ("browser", "BROWSER"), ("photos", "PHOTOS"),
+        ("camera", "CAMERA"), ("messages", "MMS"), ("berry-term", "TERMINAL"),
     ):
         app = root / "user" / "bins" / name
         (app / "src").mkdir(parents=True)
         (app / "manifest.toml").write_text(
             f'[app]\nid = "{app_id}"\ntype = "app"\n\n'
-            "[capabilities]\nconsole = true\nwm = true\n"
-            + ("surface_escape = true\n" if app_id == "UITEST" else ""),
+            "[capabilities]\nconsole = true\n"
+            "\n[ui]\nlabel = \"X\"\n",
             encoding="utf-8",
         )
-        deps = [
-            'berry-gfx = { path = "../../berry-gfx" }',
-            'berry-room = { path = "../../berry-room" }',
-            'berry-ui = { path = "../../berry-ui", features = ["guest-font-vmo"] }',
-        ]
+        if name == "settings":
+            deps = [
+                'berry-sdk = { path = "../../berry-sdk" }',
+                'berry-ui = { path = "../../berry-ui", features = ["vector"] }',
+            ]
+        else:
+            deps = [
+                'berry-appwin = { path = "../../berry-appwin" }',
+                'berry-gfx = { path = "../../berry-gfx" }',
+                'berry-ui = { path = "../../berry-ui", features = ["vector"] }',
+            ]
         if not valid:
             deps[1] = 'berry-nshfont = { path = "../../berry-nshfont" }'
         (app / "Cargo.toml").write_text(
@@ -408,7 +675,7 @@ def self_test() -> int:
         "像素基元": "fn x() { put_px(core::ptr::null_mut(), 0, 0, 0, [0; 4]); }",
         "unsafe": "fn x() { unsafe { core::ptr::read_volatile(&0); } }",
         "直接 Clip 命令": "fn x(enc: &mut core::fmt::Formatter) { let _ = enc.push_clip(Default::default()); }",
-        "未授权 frame buffer": "fn x(r: &mut berry_room::AppRoom) { let _ = r.frame_mut(); }",
+        "已退役 frame buffer": "fn x(r: &mut x) { let _ = r.frame_mut(); }",
         "raw string # 绕行": 'const S: &str = r#"a "// b"#; fn x() { let _ = berry_vmo_create(1, 0, 0, core::ptr::null_mut()); }',
         "raw string ## 绕行": 'const S: &str = r##"x "# y // z"##; fn x() { let _ = berry_clock_read(0, core::ptr::null_mut()); }',
     }
@@ -464,7 +731,7 @@ def self_test() -> int:
         renderer.mkdir(parents=True)
         (renderer / "manifest.toml").write_text(
             '[app]\nid = "RENDERER"\ntype = "app"\n\n'
-            "[capabilities]\nwm = true\nsurface_escape = true\n",
+            "[capabilities]\nsurface_escape = true\n",
             encoding="utf-8",
         )
         _, errors = scan_root(root)
@@ -476,47 +743,47 @@ def self_test() -> int:
         spoof = root / "user/bins/spoof"
         spoof.mkdir()
         (spoof / "manifest.toml").write_text(
-            '[app]\nid = "UITEST"\ntype = "app"\n\n'
-            "[capabilities]\nwm = true\nsurface_escape = true\n",
+            '[app]\nid = "APPDEMO"\ntype = "app"\n\n'
+            "[capabilities]\nconsole = true\n",
             encoding="utf-8",
         )
         _, errors = scan_root(root)
-        expect_error("重复 app id 冒用 UITEST", errors)
+        expect_error("重复 app id 冒用 APPDEMO", errors)
 
-    with tempfile.TemporaryDirectory(prefix="berry-gui-guard-surface-wm.") as name:
+    with tempfile.TemporaryDirectory(prefix="berry-gui-guard-wm.") as name:
         root = Path(name)
         make_fixture(root, valid=True)
         manifest = root / "user/bins/settings/manifest.toml"
         manifest.write_text(
             manifest.read_text(encoding="utf-8").replace(
+                "console = true",
                 "console = true\nwm = true",
-                "console = true\nsurface_escape = true",
             ),
             encoding="utf-8",
         )
         _, errors = scan_root(root)
-        expect_error("surface_escape 缺 wm", errors)
+        expect_error("已退役 capabilities.wm=true", errors)
 
     with tempfile.TemporaryDirectory(prefix="berry-gui-guard-font.") as name:
         root = Path(name)
         make_fixture(root, valid=True)
-        cargo = root / "user" / "bins" / "settings" / "Cargo.toml"
+        cargo = root / "user" / "bins" / "files" / "Cargo.toml"
         cargo.write_text(
             cargo.read_text(encoding="utf-8").replace(
-                'features = ["guest-font-vmo"]', "features = []"
+                'features = ["vector"]', 'features = ["guest-font-vmo"]'
             ),
             encoding="utf-8",
         )
         _, errors = scan_root(root)
-        expect_error("缺 guest-font-vmo", errors)
+        expect_error("已退役 guest-font-vmo", errors)
 
     with tempfile.TemporaryDirectory(prefix="berry-gui-guard-fs.") as name:
         root = Path(name)
         make_fixture(root, valid=True)
-        manifest = root / "user" / "bins" / "settings" / "manifest.toml"
+        manifest = root / "user" / "bins" / "files" / "manifest.toml"
         manifest.write_text(
             manifest.read_text(encoding="utf-8").replace(
-                "console = true\nwm = true", 'console = true\nfs = ["rootfs"]\nwm = true'
+                "console = true", 'console = true\nfs = ["rootfs"]'
             ),
             encoding="utf-8",
         )
@@ -526,17 +793,15 @@ def self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="berry-gui-guard-buildroom.") as name:
         root = Path(name)
         make_fixture(root, valid=True)
-        cargo = root / "user" / "bins" / "settings" / "Cargo.toml"
+        cargo = root / "user" / "bins" / "files" / "Cargo.toml"
         cargo.write_text(
-            cargo.read_text(encoding="utf-8").replace(
-                'berry-room = { path = "../../berry-room" }\n', ""
-            )
+            cargo.read_text(encoding="utf-8")
             + '[build-dependencies]\n'
             + 'berry-room = { path = "../../berry-room" }\n',
             encoding="utf-8",
         )
         _, errors = scan_root(root)
-        expect_error("build 依赖冒充运行时 berry-room", errors)
+        expect_error("build 依赖冒充 berry-room", errors)
 
     with tempfile.TemporaryDirectory(prefix="berry-gui-guard-density.") as name:
         root = Path(name)
@@ -547,9 +812,246 @@ def self_test() -> int:
         _, errors = scan_root(root)
         expect_error("私有密度阈值", errors)
 
+    # 启动器运行环的 fs 入口门：白名单函数里的落盘过、注释里提到的不红、测试模块里的不红；
+    # 别的函数里四处入口各出一条（另一函数里一处），行号指到实现里的那一行（第 9、10、11、16 行）。
+    with tempfile.TemporaryDirectory(prefix="berry-gui-guard-launcher-fs.") as name:
+        root = Path(name)
+        make_fixture(root, valid=True)
+        loop = root / LAUNCHER_LOOP
+        loop.parent.mkdir(parents=True, exist_ok=True)
+        loop.write_text(
+            "// settings_io::load_tz() 只许在 init 调；fs_h() 在注释里不算。\n"
+            "struct H;\n"
+            "impl H {\n"
+            "    fn on_sys_click(&mut self) -> bool {\n"
+            "        settings_io::save_settings(&x);\n"
+            "        true\n"
+            "    }\n"
+            "    fn on_leave(&mut self) {\n"
+            "        let tz = settings_io::load_tz();\n"
+            "        let _ = read_key(&k);\n"
+            "        let h = fs_h();\n"
+            "    }\n"
+            "}\n"
+            "fn on_widget_event(x: &mut u8) { settings_io::save_boot(y); }\n"
+            "// 名字只差后缀的不算白名单：on_widget_event_x 里的入口要红。\n"
+            "fn on_widget_event_x(x: &mut u8) { let _ = read_key(&z); }\n"
+            "#[cfg(test)]\n"
+            "mod t { fn probe() { let _ = write_key(&k, b\"\"); } }\n",
+            encoding="utf-8",
+        )
+        errors = check_launcher_loop_fs(root)
+        labels = [e for e in errors if "运行环的 on_leave" in e]
+        if len(errors) != 4 or len(labels) != 3:
+            failures += 1
+            print(f"launcher-fs 负样本漏判：{errors}")
+        lines = sorted(int(e.split(":")[1]) for e in errors)
+        if lines != [9, 10, 11, 16]:
+            failures += 1
+            print(f"launcher-fs 行号不对：{errors}")
+
+    # fs 应答通道私有化钉：正样本（四个文件的现行形状）过；五类负样本各出一条——客户端在共用端上收、
+    # 客户端请求不带应答端、服务端收请求不带句柄缓冲、svcmgr 在共用 fs 端上裸收、陈旧应答排空回来；
+    # 再删掉一处「必须在」的形状（判法）也要红；注释里提到旧名字不红；文件不在不红。
+    # 暂存槽回忙两种形状都认（2026-12-10）：旧形（忙即回忙）在上面的正样本里；新形（目标不归
+    # FAT 层回 None、归则回忙）单独一个正样本，新形里回忙那一臂换成回 None 要红。
+    with tempfile.TemporaryDirectory(prefix="berry-gui-guard-fs-reply.") as name:
+        root = Path(name)
+        files = {
+            "user/berry-fsclient/src/rpc.rs": (
+                "fn rpc() {\n"
+                "    let s = berry_channel_send(h, buf.as_ptr(), reqlen, hs.as_ptr(), nh);\n"
+                "    let s = berry_channel_recv(cli, buf.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh_rep);\n"
+                "}\n"
+            ),
+            "user/bins/fsmgr/src/main.rs": (
+                "fn loop_() {\n"
+                "    let s = berry_channel_recv(h, msg.as_mut_ptr(), &mut nb, hs.as_mut_ptr(), &mut nh);\n"
+                "    if nh == 0 || nh > if is_wr { 2 } else { 1 } { continue; }\n"
+                "}\n"
+            ),
+            "user/bins/fsmgr/src/fat.rs": (
+                "fn stage_put(&mut self) {\n"
+                "    let act = decide(self.slot_view(), self.owner_alive(), held, &n11[..]);\n"
+                "    WAct::Busy => { self.note_busy(&n11); (StageRes::Deny(ST_BUSY), 0) }\n"
+                "}\n"
+                "fn stage_trunc(&mut self) {\n"
+                "    WAct::Busy => { self.note_busy(&key); (ST_BUSY, 0) }\n"
+                "}\n"
+            ),
+            "user/bins/svcmgr/src/main.rs": "fn cbox_flush(h: Handle) { let _ = fsc::get_chunk(h, p, 0, &mut b); }\n",
+        }
+        for rel, text in files.items():
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        errors = check_fs_reply_private(root)
+        if errors:
+            failures += 1
+            print(f"fs-reply 正样本误红：{errors}")
+        bad = 0
+        # (文件, 原文, 改成, 应出几条)：第一个样本同时踩「禁形」与「丢了必须在」两条；第四个同时踩裸收与排空回来。
+        samples = (
+            ("user/berry-fsclient/src/rpc.rs", "berry_channel_recv(cli,", "berry_channel_recv(h,", 2),
+            ("user/berry-fsclient/src/rpc.rs", "hs.as_ptr(), nh", "core::ptr::null(), 0", 1),
+            ("user/bins/fsmgr/src/main.rs", "hs.as_mut_ptr(), &mut nh", "core::ptr::null_mut(), &mut nh", 1),
+            (
+                "user/bins/svcmgr/src/main.rs",
+                "fn cbox_flush(h: Handle) {",
+                "fn cbox_drain_stale(h: Handle) { berry_channel_recv(fsa, p, &mut n, x, &mut k); }\nfn cbox_flush(h: Handle) {",
+                2,
+            ),
+            ("user/bins/fsmgr/src/fat.rs", "decide(self.slot_view(), self.owner_alive(),", "decide(None, true,", 1),
+        )
+        for rel, old, new, want in samples:
+            target = root / rel
+            keep = target.read_text(encoding="utf-8")
+            assert old in keep, (rel, old)
+            target.write_text(keep.replace(old, new), encoding="utf-8")
+            errors = check_fs_reply_private(root)
+            if len(errors) != want:
+                failures += 1
+                print(f"fs-reply 负样本漏判（{rel}，应 {want} 条）：{errors}")
+            bad += len(errors)
+            target.write_text(keep, encoding="utf-8")
+        if bad != 7:
+            failures += 1
+            print(f"fs-reply 负样本合计不对：{bad}（应 7）")
+        # 新形正样本：目标不归 FAT 层回 None、归则回忙——PUT 与 TRUNC 两臂都过（中间夹注释）。
+        fat = root / "user/bins/fsmgr/src/fat.rs"
+        new_form = (
+            "fn stage_put(&mut self) {\n"
+            "    let act = decide(self.slot_view(), self.owner_alive(), held, &n11[..]);\n"
+            "    WAct::Busy => match self.target_dir(&key) {\n"
+            "        // 不归 FAT 层：交回 RAM 通道，不看槽的脸色。\n"
+            "        Ok(None) => return None,\n"
+            "        // 归 FAT 层，或走查读不出来：回忙。\n"
+            "        _ => {\n"
+            "            self.note_busy(&key);\n"
+            "            (StageRes::Deny(ST_BUSY), 0)\n"
+            "        }\n"
+            "    },\n"
+            "}\n"
+            "fn stage_trunc(&mut self) {\n"
+            "    WAct::Busy => match self.target_dir(&key) {\n"
+            "        Ok(None) => return None,\n"
+            "        _ => {\n"
+            "            self.note_busy(&key);\n"
+            "            (ST_BUSY, 0)\n"
+            "        }\n"
+            "    },\n"
+            "}\n"
+        )
+        fat.write_text(new_form, encoding="utf-8")
+        errors = check_fs_reply_private(root)
+        if errors:
+            failures += 1
+            print(f"fs-reply 新形正样本误红：{errors}")
+        # 新形里回忙那一臂丢了（归 FAT 层的也回 None）：PUT 一条；TRUNC 那一臂同样要红。
+        for old, want in (
+            ("self.note_busy(&key);\n            (StageRes::Deny(ST_BUSY), 0)", "暂存槽对活着的外人回忙"),
+            ("self.note_busy(&key);\n            (ST_BUSY, 0)", "暂存槽截断对活着的外人回忙"),
+        ):
+            assert old in new_form, old
+            fat.write_text(new_form.replace(old, "return None;"), encoding="utf-8")
+            errors = check_fs_reply_private(root)
+            if len(errors) != 1 or want not in errors[0]:
+                failures += 1
+                print(f"fs-reply 新形负样本漏判（应 1 条「{want}」）：{errors}")
+        fat.write_text(files["user/bins/fsmgr/src/fat.rs"], encoding="utf-8")
+        # 注释里提到旧名字不红；文件不在不红（夹具根里可以没有这些文件）。
+        (root / "user/bins/svcmgr/src/main.rs").write_text(
+            "// 当年的 cbox_drain_stale 已删\nfn cbox_flush(h: Handle) {}\n", encoding="utf-8"
+        )
+        (root / "user/berry-fsclient/src/rpc.rs").unlink()
+        errors = check_fs_reply_private(root)
+        if errors:
+            failures += 1
+            print(f"fs-reply 注释与缺文件的面不对：{errors}")
+
+    # 系统栏与安全区契约的应用侧条款：八个文件的真树形状全过（注释里提到避让旗建窗与手写墨色位不红）；
+    # 七类负样本各出应有的条数（带避让旗建窗那一条同时缺了铺到边建窗，出两条）；真树上文件不在、
+    # 不经 AppWin 建窗各红一条；夹具根（没有 berry-appwin）里文件不在、空壳都不红。
+    with tempfile.TemporaryDirectory(prefix="berry-gui-guard-edge.") as name:
+        root = Path(name)
+        appwin = root / EDGE_APPWIN
+
+        def edge_src(create="create_edge_to_edge", insets="ui.set_insets(ins);",
+                     take="if let Some(i) = win.take_insets() { ui.set_insets(i); }",
+                     ink="let ink = AppWin::bar_ink_bits(true);", extra=""):
+            return (
+                "fn main() {\n"
+                f"    let win = AppWin::{create}(hw, w, h, now(), rpc, ink).unwrap();\n"
+                f"    {ink}\n    {insets}\n    {take}\n{extra}}}\n"
+            )
+
+        for rel in EDGE_MAINS:
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                "// 当年带避让旗建窗：AppWin::create(hw, w, h, now(), rpc)，还手写 gp::WM_BAR_F_STATUS_DARK_INK。\n"
+                + edge_src(),
+                encoding="utf-8",
+            )
+        errors = check_edge_to_edge(root)
+        if errors:
+            failures += 1
+            print(f"edge 正样本误红：{errors}")
+        main = root / "user/bins/settings/src/main.rs"
+        samples = (
+            ("带避让旗建窗", edge_src(create="create"), 2),
+            ("缺交安全区", edge_src(insets="", take="if let Some(i) = win.take_insets() {}"), 1),
+            ("缺运行期重读", edge_src(take=""), 1),
+            ("缺经单源报墨色", edge_src(ink="let ink = 0;"), 1),
+            ("手写墨色位", edge_src(extra="    let k = gp::WM_BAR_F_STATUS_DARK_INK | gp::WM_BAR_F_NAV_DARK_INK;\n"), 1),
+            ("引用启动器壳", edge_src(extra="    let h = berry_appshell::scene::STATUS_H;\n"), 1),
+        )
+        total = 0
+        for label, text, want in samples:
+            main.write_text(text, encoding="utf-8")
+            errors = check_edge_to_edge(root)
+            if len(errors) != want:
+                failures += 1
+                print(f"edge 负样本漏判（{label}，应 {want} 条）：{errors}")
+            total += len(errors)
+        if total != 7:
+            failures += 1
+            print(f"edge 负样本合计不对：{total}（应 7）")
+        # SDK 面合规形态（十维 S1：建窗与墨色经 berry-sdk::gui 收编，应用源码只出现会话类型）：必须不红。
+        main.write_text(
+            "let mut gui = Gui::open_edge_to_edge(session::bar_ink_bits(light)).unwrap();\n"
+            "ui.set_insets(ins);\nif let Some(i) = gui.take_insets() { ui.set_insets(i); }\n",
+            encoding="utf-8",
+        )
+        errors = check_edge_to_edge(root)
+        if errors:
+            failures += 1
+            print(f"edge SDK 面正样本误红：{errors}")
+        main.write_text(edge_src(), encoding="utf-8")
+        # 夹具根：文件不在、空壳都不红。
+        (root / "user/bins/camera/src/main.rs").unlink()
+        (root / "user/bins/files/src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
+        errors = check_edge_to_edge(root)
+        if errors:
+            failures += 1
+            print(f"edge 夹具根误红：{errors}")
+        # 真树：同样的两处各红一条，补回去全绿。
+        appwin.parent.mkdir(parents=True, exist_ok=True)
+        appwin.write_text("", encoding="utf-8")
+        errors = check_edge_to_edge(root)
+        if len(errors) != 2 or not all("建窗文件不在" in e or "必须经 berry-appwin 建窗" in e for e in errors):
+            failures += 1
+            print(f"edge 真树缺文件与空壳的面不对：{errors}")
+        (root / "user/bins/camera/src/main.rs").write_text(edge_src(), encoding="utf-8")
+        (root / "user/bins/files/src/main.rs").write_text(edge_src(), encoding="utf-8")
+        errors = check_edge_to_edge(root)
+        if errors:
+            failures += 1
+            print(f"edge 真树正样本误红：{errors}")
+
     if failures:
         return 1
-    print("gui-guard self-test: 正样本 + 22 类负样本 fail closed 全绿")
+    print("gui-guard self-test: 正样本 + 22 类负样本 fail closed 全绿；启动器运行环 fs 入口门 4 类负样本；fs 应答通道私有化钉 5 类负样本 + 暂存槽回忙新形 2 类；系统栏与安全区契约 7 类负样本")
     return 0
 
 
@@ -557,9 +1059,22 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument(
+        "--edge", action="store_true",
+        help="只扫真树上的系统栏与安全区契约（现役八个图形应用的建窗文件），不跑上面那套普通 app 边界",
+    )
     args = parser.parse_args()
     if args.self_test:
         return self_test()
+    if args.edge:
+        errors = check_edge_to_edge(args.root)
+        if errors:
+            print("gui-guard edge: FAIL")
+            for error in errors:
+                print(f"  {error}")
+            return 1
+        print(f"gui-guard edge: PASS（{len(EDGE_MAINS)} 个现役图形应用全部铺到边建窗、交安全区、运行期重读、经单源报系统栏墨色）")
+        return 0
 
     apps, errors = scan_root(args.root)
     if errors:
@@ -567,7 +1082,7 @@ def main() -> int:
         for error in errors:
             print(f"  {error}")
         return 1
-    print(f"gui-guard: PASS（{len(apps)} 个普通 GUI app 全部走 Berry Room + BerryUI；nshfont 已删除）")
+    print(f"gui-guard: PASS（{len(apps)} 个现役 GUI app 全检通过；berry-room/nshfont/wm=true 已退役拦截）")
     for app in apps:
         print(f"  {app}")
     return 0

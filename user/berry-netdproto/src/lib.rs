@@ -20,6 +20,12 @@
 //! fsmgr/vblk 同款约定）。本库只定字节布局与编解码，通道/等待语义在两端
 //! 各自实现。
 //!
+//! 拓扑续（私有应答通道 1a）：共享匿名端点之外，新客户端经 ATTACH 在 vnet
+//! 登记一个私有端点——**登记端点与共享匿名端点并存**。ATTACH 只在共享端
+//! 受理，应答发在请求随行的私有通道上（不进共享应答队列）；RELEASE 与 SYNC
+//! 只在登记端点受理。应答发来料端点是恒等式，ATTACH 是唯一例外。端点表、
+//! 属主与回收归 vnet，本库只定这三 op 的请求字节形与控制应答形。
+//!
 //! **名字面走 inline 不走 VMO**：DNS 查询名 ≤ [`NAME_MAX`] = 64B ≪ channel
 //! inline 帽 256B——与 berry-blkproto（512B 扇区超帽走 VMO）相反的取舍，
 //! 无数据面即无随行 handle 面。地址应答 4B 同在 inline。
@@ -55,6 +61,12 @@
 //!   请求只携元数据定长帧（5B/8B）、dlen 抬 u16 破 250B inline 帽；应答
 //!   3B/4B 定长无 inline（非 OK 恒零 dlen）；显式 sid 字段 = 命名会话专属
 //!   （0 拒）。
+//! - 端点控制面（私有应答通道 1a）：ATTACH/RELEASE/SYNC 请求皆 `[op]` 恰 1B
+//!   （[`EP_REQ_LEN`]）；ATTACH 随行恰 2 句柄（[`EP_ATTACH_HANDLES`]：`[0]`
+//!   私有通道的服务端端、`[1]` 属主 Process 句柄），句柄数不在字节面、vnet 收
+//!   面核。控制应答恒 2B `[0xEE][result]`（首字节 [`EP_REP_TAG`] 是 st 域外
+//!   的形别，次字节是 result 码 [`EP_RES_OK`] 到 [`EP_RES_NODEV`]；编解码对外
+//!   收发 st 值 OK、BAD、FULL、NODEV，SYNC 恒 OK），RELEASE 无应答。
 //!
 //! **应答烘焙线不变量**：未知 st 拒；DNS 面**非 OK 状态必须携带全零 addr**、
 //! TCP 面**非 OK 状态必须不携 data**（编码/解析两侧对称执法——线上不存在
@@ -86,7 +98,7 @@ pub const ST_BAD: u8 = 1;
 /// 重试型 client 须自实现会话毒化或请求序号（fsproto 族 FS_SESSION_OK
 /// 同款），否则迟到应答错配下一请求 = 无告警错答案。
 pub const ST_TIMEOUT: u8 = 2;
-/// 应答状态：会话被占用（仅 TCP 面——单会话独占，OPEN 撞在席会话时回；
+/// 应答状态：会话被占用（仅 TCP 面——单会话独占，OPEN 撞在席且不可接管的会话时回；
 /// DNS 无会话语义，DNS 面编码器不收此值）。
 pub const ST_BUSY: u8 = 3;
 
@@ -122,6 +134,9 @@ const _: () = assert!(DRAIN_VMO_REQ_LEN <= CHAN_MSG_MAX);
 const _: () = assert!(RT_VMO_REQ_LEN <= CHAN_MSG_MAX);
 const _: () = assert!(VMO_REP_LEN <= CHAN_MSG_MAX);
 const _: () = assert!(RT_VMO_REP_LEN <= CHAN_MSG_MAX);
+// 1a 扩族：端点控制面两帧（请求 1B / 控制应答 2B）同钉。
+const _: () = assert!(EP_REQ_LEN <= CHAN_MSG_MAX);
+const _: () = assert!(EP_REP_LEN <= CHAN_MSG_MAX);
 
 /// 请求线上长度上界（DNS 2+NAME_MAX 与 TCP ROUNDTRIP 2+TCP_DATA_MAX 取大）。
 pub const REQ_LEN_MAX: usize = 2 + TCP_DATA_MAX;
@@ -531,23 +546,28 @@ impl<'a> From<TcpReq<'a>> for TcpSReq<'a> {
 /// 编码会话化请求。session 0 的 Open/Roundtrip/Close 走 v1 编码器原字节
 /// （单源复用——校验与字节面不二次实现）；session ∈ 1..=MAX 追加 4B 尾随。
 /// None 契约：session 越帽 / LISTEN 收 session≠0 / ACCEPT 收 session=0 /
-/// v1 面一切野值（port 0、data 空或越帽）/ out 太短。
+/// v1 面一切野值（port 0、data 空或越帽）/ out 太短。**返回 None 时 `out`
+/// 一字不动**（不落半帧）：v1 帧加尾随 session 放得下才动笔——不然 v1 帧
+/// 写进去之后追加才发现放不下，缓冲里留下的是一个 session 0 的完整 v1 帧。
 pub fn encode_tcp_s_request(out: &mut [u8], req: TcpSReq<'_>, session: u32) -> Option<usize> {
     if session > TCP_SESSIONS_MAX {
         return None;
     }
     match req {
         TcpSReq::Open { port } => {
+            fit(out, 3, session)?;
             let base = encode_tcp_request(out, TcpReq::Open { port })?;
-            append_session(out, base, session)
+            Some(append_session(out, base, session))
         }
         TcpSReq::Roundtrip { data } => {
+            fit(out, 2 + data.len(), session)?;
             let base = encode_tcp_request(out, TcpReq::Roundtrip { data })?;
-            append_session(out, base, session)
+            Some(append_session(out, base, session))
         }
         TcpSReq::Close => {
+            fit(out, 1, session)?;
             let base = encode_tcp_request(out, TcpReq::Close)?;
-            append_session(out, base, session)
+            Some(append_session(out, base, session))
         }
         TcpSReq::Listen { port } => {
             if session != 0 {
@@ -593,14 +613,22 @@ pub fn encode_tcp_s_request(out: &mut [u8], req: TcpSReq<'_>, session: u32) -> O
     }
 }
 
-/// v1 形后追加 4B 尾随 session（session=0 不入此——调用点已前置分流）。
-fn append_session(out: &mut [u8], base: usize, session: u32) -> Option<usize> {
+/// 先量后写：v1 帧（`base` 字节）加尾随 session（session≠0 时 4B）放得下才
+/// 放行。只量容量，不验值——值的校验仍由 v1 编码器单源执。
+fn fit(out: &[u8], base: usize, session: u32) -> Option<()> {
+    let tail = if session == 0 { 0 } else { 4 };
+    base.checked_add(tail).and_then(|need| out.get(..need)).map(|_| ())
+}
+
+/// v1 形后追加尾随 session：session=0 不加（调用点已前置分流），否则 4B。
+/// 容量由 [`fit`] 先量过——这里只写，不再判（两处都判的话，撤掉哪一处
+/// 测试都看不出来）。
+fn append_session(out: &mut [u8], base: usize, session: u32) -> usize {
     if session == 0 {
-        return Some(base);
+        return base;
     }
-    let tail = out.get_mut(base..base + 4)?;
-    tail.copy_from_slice(&session.to_le_bytes());
-    Some(base + 4)
+    out[base..base + 4].copy_from_slice(&session.to_le_bytes());
+    base + 4
 }
 
 /// 解析会话化请求：v1 恰长形 → session 0（v1 解析器原样复用）；+4B 尾随
@@ -1038,6 +1066,200 @@ pub fn parse_rt_vmo_reply(buf: &[u8]) -> Option<(u8, u16, u8)> {
         return None;
     }
     Some((st, dlen, buf[3]))
+}
+
+// ---------- 端点控制面（私有应答通道 1a：ATTACH/RELEASE/SYNC）----------
+//
+// 共享匿名端点（legacy 客户端与 svcmgr 自验方的入口）之外，新客户端用
+// ATTACH 在 vnet 登记一个私有端点：请求随行一条新通道的服务端端 [0] 与
+// 自身 Process 句柄 [1]，vnet 把 [0] 记作该端点的通道句柄（此后该端点的
+// 请求自它来、应答回它）、[1] 记作属主。登记端点与共享匿名端点并存——
+// 应答发来料端点是恒等式，ATTACH 是唯一例外；共享应答队列只剩 legacy
+// 流量。端点表、属主判定、回收与等待集全在 vnet（零内核改动）；本库只
+// 定三 op 的请求字节形与控制应答形。随行句柄数不在字节面：vnet 在收面
+// 按句柄数核（VMO 面「协议层只定字节面不验 handle」同法）。
+//
+// 三 op 无 v1 形各自恰 [`EP_REQ_LEN`] 1B 定形（op 首字节 11/12/13 与既有
+// 十 op 天然可分——既有五个解析器按未知 op 拒，新解析器对首字节不是自己
+// op 的帧一律拒，两个方向都由穷举钉板执法）：
+// - ATTACH [`OP_EP_ATTACH`]：只在共享端受理；应答发在随行 [0] 上。
+// - RELEASE [`OP_EP_RELEASE`]：只在登记端点受理；无应答（出现在共享端
+//   时 vnet 静默丢弃）。
+// - SYNC [`OP_EP_SYNC`]：只在登记端点受理；同端点答 OK 控制应答
+//   （`[EP_REP_TAG][EP_RES_OK]`）——客户端放弃一个 RPC 后的栅栏：同端点
+//   FIFO 保证此前的陈应答都在栅栏之前，排干到它为止。
+//
+// 控制应答取 2B `[EP_REP_TAG][result]`：首字节是形别 [`EP_REP_TAG`] = 0xEE
+// （st 域外），次字节是 result 码（OK、BAD、FULL、NODEV 依次 [`EP_RES_OK`]
+// 到 [`EP_RES_NODEV`]）。不复用 v1 的 1B `[st]`，也不取 `[st][0xA7]` 形，
+// 三个理由：
+// 其一，既有 [`encode_tcp_reply`] 的 st 域不含 [`ST_FULL`]（`tcp_st_known`
+// 不含它，返 None 即 vnet trap）——控制应答须自带 st 域。
+// 其二，旧客户端的 1B 判形（libc `rpc_st`：`parse_tcp_reply` 过且无 seq）
+// 把任何 1B `[st]` 当成自己的 OPEN 或 CLOSE 应答，而 vnet 没有对象同一性
+// 查询面、验不出登记者送来的 [0] 是不是共享服务端的别名——控制应答误落
+// 共享队列时不能被旧客户端读成自己的应答，故不缩成 1B。
+// 其三，`[st][0xA7]` 形里的 BAD 与 NODEV 两值会被旧 [`parse_tcp_reply`]
+// 读成合法的 seq 形（`[st][seq]`），旧 K 窗按 seq 配对时可能吃进一条假的
+// 错误应答——首字节换成域外的 0xEE 后，旧解析器一律在 st 门上拒收。
+// 三条理由由 `ep_reply_form_rationale_pinned` 钉成机器事实，首字节域外由
+// 编译期钉执法（见 [`EP_REP_TAG`]）。对外面：[`encode_ep_reply`] 只收、
+// [`parse_ep_reply`] 只返 ndp 的 st 值，result 码只在字节面。控制应答只
+// 出现在随行私有通道或登记端点上，调用方按所发 op 选解析器（Sid/Poll/
+// VMO 专用形同款）。
+
+/// 端点登记（私有应答通道 1a）：客户端在共享端请求登记一个私有端点，
+/// 应答发在随行 `[0]` 上。
+pub const OP_EP_ATTACH: u8 = 0x0B;
+/// 端点释放（私有应答通道 1a）：属主只丢该端点的 session-0（含挂起 op 与
+/// 完成项），会话表里的槽只随属主回收丢（监听与已接受的连接不受
+/// RELEASE 影响）；端点本身保持登记；只在登记端点受理，无应答。
+pub const OP_EP_RELEASE: u8 = 0x0C;
+/// 端点栅栏（私有应答通道 2a）：客户端放弃一个 RPC 后在私有端排干到 OK
+/// 控制应答（`[EP_REP_TAG][EP_RES_OK]`）为止；只在登记端点受理。
+pub const OP_EP_SYNC: u8 = 0x0D;
+
+/// 端点控制面请求线上长度（三 op 皆 `[op]` 恰 1B——无载荷，首字节即
+/// 全部信息）。
+pub const EP_REQ_LEN: usize = 1;
+/// ATTACH 的随行句柄数：`[0]` 私有通道的服务端端（vnet 记作该端点的应答
+/// 句柄）、`[1]` 属主 Process 句柄。句柄数不在字节面——vnet 在收面核。
+pub const EP_ATTACH_HANDLES: usize = 2;
+/// 控制应答首字节（形别）：取 ndp 全部已知 st 之外的 0xEE——编译期钉它与
+/// 八个已知 st 常量两两不同值（`all_distinct` 的第二个用点）。不取 v1 的
+/// 1B `[st]`：既有 [`encode_tcp_reply`] 的 st 域不含 [`ST_FULL`]，且旧客户
+/// 端的 1B 判形（libc `rpc_st`）把任何 1B `[st]` 当成自己的 OPEN 或 CLOSE
+/// 应答，而 vnet 没有对象同一性查询面、验不出登记者送来的私有端是不是共享
+/// 服务端的别名。不取 `[st][0xA7]`：其中 BAD 与 NODEV 两值会被旧
+/// [`parse_tcp_reply`] 读成合法的 seq 形（`[st][seq]`），旧 K 窗按 seq 配对
+/// 时可能吃进一条假的错误应答；首字节换成域外的 0xEE 后旧解析器一律在
+/// st 门上拒收。
+pub const EP_REP_TAG: u8 = 0xEE;
+
+// 控制应答 result 码（线上次字节，四值依次 0 到 3）：只在字节面——
+// [`encode_ep_reply`] 的入参与 [`parse_ep_reply`] 的出参都是 st 值，调用方
+// 不拿 result 码当状态用。FULL 与 NODEV 的 result 码与同名 st 值异号（2 对
+// 6、3 对 7），错把 st 值写上次字节的帧在解析侧按域外拒收。
+/// result 码：成功（对外 [`ST_OK`]）。
+pub const EP_RES_OK: u8 = 0;
+/// result 码：验形不过（对外 [`ST_BAD`]）。
+pub const EP_RES_BAD: u8 = 1;
+/// result 码：端点表满（对外 [`ST_FULL`]）。
+pub const EP_RES_FULL: u8 = 2;
+/// result 码：设备缺席相（对外 [`ST_NODEV`]）。
+pub const EP_RES_NODEV: u8 = 3;
+
+/// 控制应答线上长度（`[EP_REP_TAG][result]` 恒 2B——非 OK 不缩形）。
+pub const EP_REP_LEN: usize = 2;
+
+// 两两不同值机器钉（add-only 纪律），两个用点：
+// - op 号唯一性：三新 op 互不相同、且不与既有十 op 相撞。既有五个请求
+//   解析器都按首字节分形，撞号 = 新帧被旧臂误受理。
+// - 控制应答首字节域外：`EP_REP_TAG` 与 ndp 八个已知 st 常量两两不同值
+//   ——同值即旧 `parse_tcp_reply` 把控制应答读成 `[st][seq]` 形（本节头注
+//   理由其三）。
+// 逐对比较；日后新增 op 或 st 常量，追加进对应的表即受钉。
+const fn all_distinct(vals: &[u8]) -> bool {
+    let mut i = 0;
+    while i < vals.len() {
+        let mut j = i + 1;
+        while j < vals.len() {
+            if vals[i] == vals[j] {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// 全部 op 号：既有十 op 在前、三新 op 在后（add-only 序）。
+const ALL_OPS: &[u8] = &[
+    OP_DNS_QUERY,
+    OP_TCP_OPEN,
+    OP_TCP_ROUNDTRIP,
+    OP_TCP_CLOSE,
+    OP_TCP_LISTEN,
+    OP_TCP_ACCEPT,
+    OP_TCP_POLL,
+    OP_TCP_DRAIN,
+    OP_TCP_DRAIN_VMO,
+    OP_TCP_RT_VMO,
+    OP_EP_ATTACH,
+    OP_EP_RELEASE,
+    OP_EP_SYNC,
+];
+const _: () = assert!(all_distinct(ALL_OPS));
+const _: () = assert!(all_distinct(&[
+    ST_OK, ST_BAD, ST_TIMEOUT, ST_BUSY, ST_EAGAIN, ST_NOSESSION, ST_FULL, ST_NODEV, EP_REP_TAG,
+]));
+
+/// 三 op 共用的恰长执法：恰 [`EP_REQ_LEN`] 1B 且首字节是对应 op 才
+/// `Some(())`（截断/尾随/坏 op 一并拒）。
+fn parse_ep_request(buf: &[u8], op: u8) -> Option<()> {
+    if buf.len() != EP_REQ_LEN {
+        return None;
+    }
+    if buf[0] != op {
+        return None;
+    }
+    Some(())
+}
+
+/// 解析 ATTACH 请求（恰 1B）。随行句柄数不在字节面：恰
+/// [`EP_ATTACH_HANDLES`] 由 vnet 在收面核。
+pub fn parse_ep_attach_request(buf: &[u8]) -> Option<()> {
+    parse_ep_request(buf, OP_EP_ATTACH)
+}
+
+/// 解析 RELEASE 请求（恰 1B，无随行）。
+pub fn parse_ep_release_request(buf: &[u8]) -> Option<()> {
+    parse_ep_request(buf, OP_EP_RELEASE)
+}
+
+/// 解析 SYNC 请求（恰 1B，无随行）。
+pub fn parse_ep_sync_request(buf: &[u8]) -> Option<()> {
+    parse_ep_request(buf, OP_EP_SYNC)
+}
+
+/// 编码控制应答（恰 [`EP_REP_LEN`] 2B `[EP_REP_TAG][result]`——非 OK 不缩
+/// 形）。对外只收 ndp 的 st 值 OK / BAD / FULL / NODEV，线上写成对应的
+/// result 码（[`EP_RES_OK`] 到 [`EP_RES_NODEV`]）；域外 st（TIMEOUT/BUSY/
+/// EAGAIN/NOSESSION 与未知值）→ None；out 太短 → None，不截断。
+pub fn encode_ep_reply(out: &mut [u8], st: u8) -> Option<usize> {
+    let res = match st {
+        ST_OK => EP_RES_OK,
+        ST_BAD => EP_RES_BAD,
+        ST_FULL => EP_RES_FULL,
+        ST_NODEV => EP_RES_NODEV,
+        _ => return None, // 域外 st
+    };
+    let m = out.get_mut(..EP_REP_LEN)?;
+    m[0] = EP_REP_TAG;
+    m[1] = res;
+    Some(EP_REP_LEN)
+}
+
+/// 解析控制应答：恰 [`EP_REP_LEN`] 2B、首字节是 [`EP_REP_TAG`]、次字节是
+/// 四个 result 码之一才 `Some(st)`——对外返 ndp 的 st 值，result 码只在
+/// 字节面；截断/尾随/首字节错/域外 result 一律 None（与编码侧对称——旧
+/// 1B `[st]` 形、v1 携数据形与 `[st][0xA7]` 形在此恒拒，不致被当成控制
+/// 应答）。
+pub fn parse_ep_reply(buf: &[u8]) -> Option<u8> {
+    if buf.len() != EP_REP_LEN {
+        return None;
+    }
+    if buf[0] != EP_REP_TAG {
+        return None;
+    }
+    match buf[1] {
+        EP_RES_OK => Some(ST_OK),
+        EP_RES_BAD => Some(ST_BAD),
+        EP_RES_FULL => Some(ST_FULL),
+        EP_RES_NODEV => Some(ST_NODEV),
+        _ => None, // 域外 result
+    }
 }
 
 #[cfg(test)]
@@ -2127,6 +2349,242 @@ mod tests {
         assert_eq!(OP_TCP_DRAIN, 8);
         assert_eq!(OP_TCP_DRAIN_VMO, 9);
         assert_eq!(OP_TCP_RT_VMO, 10);
+    }
+
+    // ---------- 端点控制面（私有应答通道 1a）----------
+
+    /// 三 op 的（op 号，解析器）对——逐 op 遍历用。
+    fn ep_request_parsers() -> [(u8, fn(&[u8]) -> Option<()>); 3] {
+        [
+            (OP_EP_ATTACH, parse_ep_attach_request),
+            (OP_EP_RELEASE, parse_ep_release_request),
+            (OP_EP_SYNC, parse_ep_sync_request),
+        ]
+    }
+
+    /// 控制应答黄金对：对外 st 值 ↔ 线上字面字节。次字节写死字面值而不引用
+    /// `EP_RES_*`——result 码取值漂移在此炸响，而不是黄金表跟着一起漂；
+    /// FULL 与 NODEV 两对的 result 码与 st 值异号（2 对 6、3 对 7），对外
+    /// 出参必须是 st 不是 result。
+    const EP_REPLY_GOLDEN: [(u8, [u8; EP_REP_LEN]); 4] = [
+        (ST_OK, [0xEE, 0x00]),
+        (ST_BAD, [0xEE, 0x01]),
+        (ST_FULL, [0xEE, 0x02]),
+        (ST_NODEV, [0xEE, 0x03]),
+    ];
+
+    /// 穷举用载荷模式（首字节之后每字节按位置取值）：常值 0、0xFF、控制应答
+    /// 首字节 0xEE，与三种变值——下标本值、合法 sid 形 `[1,0,0,0]`、合法 RT
+    /// 形 `[dlen=3][data]`（后两种专打「对面 op 的合法定形」）。
+    fn ep_fill_patterns() -> [fn(usize) -> u8; 6] {
+        [
+            |_| 0,
+            |_| 0xFF,
+            |_| EP_REP_TAG,
+            |i| i as u8,
+            |i| u8::from(i == 1),
+            |i| if i == 1 { 3 } else { b'x' },
+        ]
+    }
+
+    /// 穷举用帧：首字节 first，其后每字节按 pat 取值，总长 CHAN_MSG_MAX
+    /// （调用方按需截取前缀）。
+    fn ep_fill_frame(first: u8, pat: fn(usize) -> u8) -> [u8; CHAN_MSG_MAX] {
+        let mut f = [0u8; CHAN_MSG_MAX];
+        f[0] = first;
+        for i in 1..CHAN_MSG_MAX {
+            f[i] = pat(i);
+        }
+        f
+    }
+
+    /// wire 钉板：三 op 号取值 11/12/13（add-only 紧接既有十 op——意外重
+    /// 编号在此炸响）与请求黄金字节 `[op]` 恰 1B；三解析器分形互斥，对面
+    /// op 的黄金字节互拒（首字节错）。
+    #[test]
+    fn ep_ops_wire_pinned() {
+        assert_eq!(OP_EP_ATTACH, 0x0B);
+        assert_eq!(OP_EP_RELEASE, 0x0C);
+        assert_eq!(OP_EP_SYNC, 0x0D);
+        assert_eq!(EP_REQ_LEN, 1);
+        assert_eq!(EP_ATTACH_HANDLES, 2);
+        assert_eq!(parse_ep_attach_request(&[0x0B]), Some(()));
+        assert_eq!(parse_ep_release_request(&[0x0C]), Some(()));
+        assert_eq!(parse_ep_sync_request(&[0x0D]), Some(()));
+        // 首字节错：对面 op 的黄金字节互拒
+        assert_eq!(parse_ep_attach_request(&[0x0C]), None);
+        assert_eq!(parse_ep_attach_request(&[0x0D]), None);
+        assert_eq!(parse_ep_release_request(&[0x0B]), None);
+        assert_eq!(parse_ep_release_request(&[0x0D]), None);
+        assert_eq!(parse_ep_sync_request(&[0x0B]), None);
+        assert_eq!(parse_ep_sync_request(&[0x0C]), None);
+        // 唯一性钉的 const fn 自检（恒真实现会让两处编译期断言空转）
+        assert!(all_distinct(ALL_OPS));
+        let dup = [OP_EP_ATTACH, OP_DNS_QUERY, OP_EP_ATTACH];
+        assert!(!all_distinct(&dup));
+    }
+
+    /// 三 op 恰长执法：截断（0B）与尾随（1B 起，至通道帽）一并拒——三个
+    /// 解析器同法。
+    #[test]
+    fn ep_request_short_and_trailing_rejected() {
+        for (op, parse) in ep_request_parsers() {
+            assert_eq!(parse(&[]), None, "op {op}: 截断");
+            assert_eq!(parse(&[op, 0]), None, "op {op}: 尾随 1B");
+            assert_eq!(parse(&[op, 0, 0]), None, "op {op}: 尾随 2B");
+            assert_eq!(parse(&[op; CHAN_MSG_MAX]), None, "op {op}: 尾随至通道帽");
+        }
+    }
+
+    /// 控制应答往返 + wire 钉板：2B `[0xEE][result]` 四域值各成帧（非 OK 不
+    /// 缩形——v1 1B 形不同款）；对外收发皆是 st 值、result 码只在线上次
+    /// 字节；首字节、次字节与字段序漂移在此炸响。
+    #[test]
+    fn ep_reply_roundtrip_and_wire_pinned() {
+        let mut out = [0u8; EP_REP_LEN];
+        for (st, wire) in EP_REPLY_GOLDEN {
+            let n = encode_ep_reply(&mut out, st).unwrap();
+            assert_eq!(n, EP_REP_LEN);
+            assert_eq!(&out[..n], &wire, "st {st:#04x}");
+            assert_eq!(parse_ep_reply(&wire), Some(st));
+        }
+        assert_eq!(EP_REP_TAG, 0xEE);
+        assert_eq!(EP_REP_LEN, 2);
+        // result 码取值钉板（线上值 0 到 3）
+        assert_eq!(
+            [EP_RES_OK, EP_RES_BAD, EP_RES_FULL, EP_RES_NODEV],
+            [0, 1, 2, 3]
+        );
+    }
+
+    /// 控制应答域与形状执法：域外 st（TIMEOUT/BUSY/EAGAIN/NOSESSION 与未知
+    /// 值）编码拒；截断/尾随/首字节错/域外 result 解析拒；受理集穷举（首
+    /// 字节与次字节各遍历 0 到 255，恰黄金四形受理且出参是对外 st 值）；out
+    /// 不足 None 不截断。
+    #[test]
+    fn ep_reply_domain_and_shapes() {
+        let mut out = [0u8; EP_REP_LEN];
+        for st in [ST_TIMEOUT, ST_BUSY, ST_EAGAIN, ST_NOSESSION, 0xFF] {
+            assert_eq!(encode_ep_reply(&mut out, st), None);
+        }
+        // 恰 2B：截断/尾随拒（旧 1B `[st]` 形非此面）
+        assert_eq!(parse_ep_reply(&[]), None);
+        assert_eq!(parse_ep_reply(&[EP_REP_TAG]), None);
+        assert_eq!(parse_ep_reply(&[EP_REP_TAG, EP_RES_OK, 0]), None);
+        // 首字节错拒：旧应答面的 st 值打头的帧落不了此面
+        for st in [ST_OK, ST_BAD, ST_FULL, ST_NODEV] {
+            assert_eq!(parse_ep_reply(&[st, EP_RES_OK]), None);
+        }
+        // 次字节错拒：域外 result——含把对外 st 值错写上次字节的帧（FULL、
+        // NODEV 的 result 码与 st 值异号，错写即拒，不至于被读成别的状态）
+        assert_eq!(parse_ep_reply(&[EP_REP_TAG, ST_FULL]), None);
+        assert_eq!(parse_ep_reply(&[EP_REP_TAG, ST_NODEV]), None);
+        assert_eq!(parse_ep_reply(&[EP_REP_TAG, 0xFF]), None);
+        // 受理集穷举：2B 帧全空间里恰黄金四形 Some
+        for first in 0..=255u8 {
+            for second in 0..=255u8 {
+                let f = [first, second];
+                let expect = EP_REPLY_GOLDEN.iter().find(|(_, w)| *w == f).map(|(st, _)| *st);
+                assert_eq!(parse_ep_reply(&f), expect, "[{first:#04x}][{second:#04x}]");
+            }
+        }
+        // out 不足/空 out：None 不截断
+        let mut small = [0u8; 1];
+        assert_eq!(encode_ep_reply(&mut small, ST_OK), None);
+        let mut empty: [u8; 0] = [];
+        assert_eq!(encode_ep_reply(&mut empty, ST_OK), None);
+    }
+
+    /// 控制应答形的理由钉成机器事实（穷举钉板）——不取 v1 的 1B `[st]`、
+    /// 首字节取 st 域外的 0xEE，三条理由逐条可执行：
+    /// 其一，`ST_FULL` 过不了既有 `encode_tcp_reply`（v1 st 域不含它）；
+    /// 其二，1B `[st]` 会上旧客户端的 1B 判形——OK/BAD/NODEV 三值的 1B 形
+    /// 都能过 `parse_tcp_reply` 且无 seq（libc `rpc_st` 据此把任何 1B `[st]`
+    /// 当成自己的 OPEN 或 CLOSE 应答），故控制应答不缩成 1B；
+    /// 其三，旧 `parse_tcp_reply` 对 `[0xEE][x]`（x 遍历 0 到 255）恒 None
+    /// ——首字节域外即一律在 st 门上拒收；对照首字节取域内 BAD/NODEV 的
+    /// 2B 帧则逐个被读成 `[st][seq]` 形（`[st][0xA7]` 形被弃的原因：旧 K
+    /// 窗按 seq 配对时可能吃进一条假的错误应答）。
+    /// 其余六个旧应答解析器对控制应答的四种字节形恒 None。
+    #[test]
+    fn ep_reply_form_rationale_pinned() {
+        // 其一：FULL 在 v1 编码域外。
+        let mut out = [0u8; TCP_REP_MAX];
+        assert_eq!(encode_tcp_reply(&mut out, ST_FULL, b"", None), None);
+        // 其二：1B `[st]`（OK/BAD/NODEV）过旧 1B 判形。
+        for st in [ST_OK, ST_BAD, ST_NODEV] {
+            assert_eq!(encode_tcp_reply(&mut out, st, b"", None), Some(1));
+            let f = [st];
+            let r = parse_tcp_reply(&f).unwrap();
+            assert_eq!((r.st, r.seq), (st, None), "1B 形会上旧 1B 判形");
+        }
+        // 其三：首字节域外——旧 parse_tcp_reply 对 [0xEE][x] 恒 None。
+        for x in 0..=255u8 {
+            assert_eq!(parse_tcp_reply(&[EP_REP_TAG, x]), None, "[0xEE][{x:#04x}]");
+        }
+        // 对照：首字节域内（BAD/NODEV）的 2B 帧逐个被读成 seq 形。
+        for st in [ST_BAD, ST_NODEV] {
+            for x in 0..=255u8 {
+                let f = [st, x];
+                let r = parse_tcp_reply(&f).unwrap();
+                assert_eq!((r.st, r.seq), (st, Some(x)), "[{st:#04x}][{x:#04x}]");
+            }
+        }
+        // 其余旧应答解析器：四种控制应答字节形恒 None。
+        for (_, wire) in EP_REPLY_GOLDEN {
+            assert_eq!(parse_reply(&wire), None);
+            assert_eq!(parse_listen_reply(&wire), None);
+            assert_eq!(parse_accept_reply(&wire), None);
+            assert_eq!(parse_poll_reply(&wire), None);
+            assert_eq!(parse_tcp_reply_vmo(&wire), None);
+            assert_eq!(parse_rt_vmo_reply(&wire), None);
+        }
+    }
+
+    /// 穷举钉板（零漂移正向）：既有五个请求解析器对 op 11/12/13 的一切帧形
+    /// 一律拒收——长度 0 到 256 全遍历、载荷取六种模式。既有解析器都按首
+    /// 字节分形，新帧不落任何旧臂 = 旧消费者零接触按构造成立；此钉防日后
+    /// 旧解析器被「顺手」放宽。
+    #[test]
+    fn ep_new_ops_rejected_by_all_legacy_parsers_exhaustive() {
+        for op in [OP_EP_ATTACH, OP_EP_RELEASE, OP_EP_SYNC] {
+            for pat in ep_fill_patterns() {
+                let frame = ep_fill_frame(op, pat);
+                for len in 0..=CHAN_MSG_MAX {
+                    let f = &frame[..len];
+                    assert!(parse_request(f).is_none(), "op {op} len {len}");
+                    assert!(parse_tcp_request(f).is_none(), "op {op} len {len}");
+                    assert!(parse_tcp_s_request(f).is_none(), "op {op} len {len}");
+                    assert!(parse_drain_vmo_request(f).is_none(), "op {op} len {len}");
+                    assert!(parse_rt_vmo_request(f).is_none(), "op {op} len {len}");
+                }
+            }
+        }
+    }
+
+    /// 穷举钉板（零漂移反向）：三个新解析器的受理集恰为各自的黄金字节
+    /// `[op]`——首字节遍历 0 到 255、长度 0 到 256 全遍历、载荷取六种模式，
+    /// 除「长度 1 且首字节是自己的 op」外一律拒收（旧十 op 的帧、彼此的
+    /// 帧、截断与尾随全在遍历内）。
+    #[test]
+    fn ep_new_parsers_accept_only_own_golden_byte_exhaustive() {
+        let parses = ep_request_parsers();
+        for pat in ep_fill_patterns() {
+            let mut frame = ep_fill_frame(0, pat);
+            for len in 0..=CHAN_MSG_MAX {
+                for first in 0..=255u8 {
+                    frame[0] = first;
+                    let f = &frame[..len];
+                    for (op, parse) in parses {
+                        assert_eq!(
+                            parse(f).is_some(),
+                            len == 1 && first == op,
+                            "op {op} first {first:#04x} len {len}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 #[test]

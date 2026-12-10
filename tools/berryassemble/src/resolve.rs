@@ -54,8 +54,10 @@ pub fn resolve_entries(
             py_oserror_str(&e, base_manifest)
         ))
     })?;
-    let base = mkcpio::load_manifest(&text)
+    let manifest = mkcpio::load_manifest_full(&text)
         .map_err(|e| Reject(format!("基座条目表加载失败：{e}")))?;
+    let base = manifest.entries;
+    let symlinks = manifest.symlinks;
     let base_apps: std::collections::BTreeMap<&str, &str> = base
         .iter()
         .filter(|(n, _)| n.starts_with("app/"))
@@ -79,7 +81,7 @@ pub fn resolve_entries(
         .filter(|(n, _)| !n.starts_with("app/"))
         .map(|(n, v)| (n.clone(), v.clone()))
         .collect();
-    let n_base = final_.len();
+    let n_base = final_.len() + symlinks.len();
     for entry in &p.preset {
         let app_id = app_id_of(entry).to_string();
         if let Some(rel) = p.apps_override.get(&app_id) {
@@ -118,16 +120,27 @@ pub fn resolve_entries(
             )));
         }
     }
-    if !final_.contains_key(&p.launcher) {
+    let has_sym = symlinks.iter().any(|(n, _)| n == &p.launcher);
+    if !final_.contains_key(&p.launcher) && !has_sym {
         return Err(Reject(format!(
             "product.defaults.launcher: {} 不在 rootfs 终表（须指向预装集 app/ 条目或基座 bin/ 条目——schema §1.4）",
             py_repr(&p.launcher)
         )));
     }
+    // 符号链接（基座表可选 [symlinks] 节，uubox 多入口刀）：全量随终表；目标是
+    // 被 preset 筛掉的 app 条目即悬空——mkcpio validate_symlinks 同律拒。
+    if !symlinks.is_empty() {
+        let names: Vec<String> = final_.keys().cloned().collect();
+        mkcpio::validate_symlinks(&names, &symlinks)
+            .map_err(|e| Reject(format!("rootfs 符号链接校验失败：{e}")))?;
+    }
     let mut items: Vec<String> = final_
         .iter()
         .map(|(n, v)| format!("{n}={v}"))
         .collect();
+    for (n, t) in &symlinks {
+        items.push(format!("{n}={}{t}", mkcpio::LINK_PREFIX));
+    }
     items.sort();
     Ok((items, n_base))
 }

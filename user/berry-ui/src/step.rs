@@ -61,9 +61,10 @@ impl FixedStep {
         self.acc_ns = self.acc_ns.saturating_add(frame_delta_ns);
         let due = self.acc_ns / STEP_DT_NS;
         self.acc_ns -= due * STEP_DT_NS;
-        // 追帧帽：due 超帽即丢弃（acc 已扣 = 仿真瞬移到墙钟）。
-        let dropped = due.saturating_sub(STEP_CATCHUP_MAX as u64) as u32;
-        let steps = (due as u32).min(STEP_CATCHUP_MAX);
+        // 追帧帽：due 超帽即丢弃（acc 已扣 = 仿真瞬移到墙钟）；先在 u64 上比较/饱和再缩 u32，
+        // 避免 due ≥ 2^32 时 `due as u32` 截断成小值漏掉追帧或误报零丢步。
+        let dropped = u32::try_from(due.saturating_sub(STEP_CATCHUP_MAX as u64)).unwrap_or(u32::MAX);
+        let steps = due.min(STEP_CATCHUP_MAX as u64) as u32;
         self.sim_steps += steps as u64;
         let alpha_permille = (self.acc_ns * 1000 / STEP_DT_NS) as u16;
         StepPlan { steps, alpha_permille, dropped_steps: dropped }
@@ -81,7 +82,7 @@ pub fn quantize_duration_ns(dur_ns: u64, period_ns: u64) -> u64 {
     if period_ns == 0 || dur_ns == 0 {
         return dur_ns;
     }
-    let frames = ((dur_ns + period_ns / 2) / period_ns).max(1);
+    let frames = (dur_ns.saturating_add(period_ns / 2) / period_ns).max(1);
     frames * period_ns
 }
 
@@ -169,5 +170,23 @@ mod tests {
         assert_eq!(quantize_duration_ns(1_000_000, 16_666_667), 16_666_667);
         assert_eq!(quantize_duration_ns(0, 16_666_667), 0);
         assert_eq!(quantize_duration_ns(250_000_000, 0), 250_000_000);
+    }
+
+    #[test]
+    fn advance_large_delta_and_quantize_large_dur_saturate() {
+        // due = 2^32：旧实现先 `due as u32` 截成 0，steps 误返 0 而非追帧帽 8。
+        let mut s = FixedStep::new();
+        let p = s.advance((1u64 << 32) * STEP_DT_NS);
+        assert_eq!(p.steps, STEP_CATCHUP_MAX, "steps must hit catchup cap");
+        assert_eq!(p.dropped_steps, u32::MAX - (STEP_CATCHUP_MAX - 1));
+        // due = 2^32 + 8：due - 8 = 2^32 越 u32::MAX，旧实现强转回绕成 0，须饱和到 u32::MAX。
+        let mut s2 = FixedStep::new();
+        let p2 = s2.advance(((1u64 << 32) + STEP_CATCHUP_MAX as u64) * STEP_DT_NS);
+        assert_eq!(p2.steps, STEP_CATCHUP_MAX);
+        assert_eq!(p2.dropped_steps, u32::MAX, "dropped_steps must saturate");
+        // 极大时长量化：不溢出 panic，落到不越 u64::MAX 的整帧倍数。
+        let period = 16_666_667u64;
+        assert_eq!(quantize_duration_ns(u64::MAX, period), (u64::MAX / period) * period);
+        assert_eq!(quantize_duration_ns(u64::MAX, u64::MAX), u64::MAX);
     }
 }

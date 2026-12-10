@@ -1,0 +1,18 @@
+[package]
+name = "berry-a11y"
+version.workspace = true
+edition = "2021"
+# i18n-a11y §三 条款 1 首刀（.agents/plans/i18n-a11y/design.md 契约三
+# 「AI 赋能系统级无障碍辅助引擎」）：读屏的纯函数核——语义树按文档序深度优先
+# 排出阅读序，单指前后滑移移动焦点，双击触发焦点节点的动作，播报给出角色、
+# 标签与状态；外加长按双音量键 3 秒盲启读屏的识别器。节点取抽象形（角色、
+# 不超过 64 字节的标签、状态位、动作号、孩子），文案的本地化归 berry-i18n；
+# 事件与时间全由调用方给，不读时钟、不碰输入设备。合成器、触摸管线、airtd
+# 与 a11yd 守护进程归后续刀。家族形态照 berry-aiproto：零 unsafe、零依赖、
+# 零分配、零 IO；`cfg_attr(not(test), no_std)`（库本体 no_std，workspace
+# none-target 全量构建可编），test 构建放开 std 仅为测试挂具。host 测试经
+# justfile test-host 显式行跑。
+description = "BerryOS screen reader core: reading order, swipe focus, double-tap activation and announcements for semantic trees, plus the hold-both-volume-keys gesture (i18n-a11y contract 3.1)"
+license = "Apache-2.0"
+
+[dependencies]

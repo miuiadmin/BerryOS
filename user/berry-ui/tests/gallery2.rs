@@ -13,11 +13,13 @@
 //! - pattern 格 = 主树 pattern.rs 值面消费（几何常量 + ItemState 五态
 //!   色表 + NavStack 纯数据；源 23 配方族建树 fn 挂路 2 未合，合入后
 //!   验收轮重生成）；
-//! - 现态诚实项：圆角（Chip/Card/ListItem 全直角——FillRectRounded
-//!   挂路 1）、disabled 档（set_disabled 挂路 1——D 格现态同 N）、
+//! - 圆角与弹性已落（2026-12-02）：Chip/Card/带 radius 的 Rect 缺省走
+//!   抗锯齿圆角填充，按钮是胶囊、输入面族是圆角框，Spacer 按权重吃
+//!   Row/Col 的主轴余量（`tests/flex.rs`）。
+//! - 现态诚实项：disabled 档（set_disabled 挂路 1——D 格现态同 N）、
 //!   Scroll clip（溢出直出——挂路 1）、Progress Circular/Indeterminate
-//!   （v1 统一线性）、Spacer flex（v1 0×0 占位）。上述任一面合入后
-//!   须首跑回填 GOLDEN 表（验收轮重生成）。
+//!   （v1 统一线性）。上述任一面合入后须首跑回填 GOLDEN 表（验收轮
+//!   重生成）。
 //!
 //! 本文件零第三方依赖：PPM（P6）dump 落 `WAVE2-GALLERY/ppm/`
 //! （`WAVE2_GALLERY_DIR` env 可覆盖），`cells.tsv` 记格序/尺寸/像素
@@ -68,58 +70,14 @@ fn rgb(v: u32) -> Color {
 
 // ---------- 供件：图标/图像像素（IconSource 缝，宿主预混） ----------
 
-/// 测试图标 id（主树 pattern.rs 无 icons 面——本文件本地单源）。
-mod icons {
-    pub const BACK: u16 = 1;
-    pub const CHECK: u16 = 2;
-    pub const ADD: u16 = 3;
-    pub const SETTINGS: u16 = 4;
-    pub const HOME: u16 = 5;
-    /// Image kind 的 res id（24×24 缩略图模式）。
-    pub const THUMB: u16 = 9;
-}
+/// 约定图标号：界面库的 `pattern::icons`——符号由系统符号包供给（`render` 装包），画廊里
+/// 画出来的就是真机上的那一枚。
+use berry_ui::pattern::icons;
+/// Image kind 演示的缩略图 res id（应用自有的图像资源——不走系统符号表）。
+const THUMB: u16 = 9;
 
-/// 16×16 行位图（MSB = 左）。on 像素 = 一级文本亮墨（ARGB 面不消费
-/// IconProps.fg——像素即色；light 基线色板上可读——值源
-/// theme::FONT_PRIMARY 同步维护）。
-const INK: u32 = 0xFF_1A_1A_1A;
-
-fn glyph_rows(id: u16) -> Option<[u16; 16]> {
-    let rows: [u16; 16] = match id {
-        icons::BACK => [
-            0b0000000000000000, 0b0000010000000000, 0b0000110000000000, 0b0001110000000000,
-            0b0011111111110000, 0b0111111111111000, 0b1111111111111100, 0b1111111111111100,
-            0b0111111111111000, 0b0011111111110000, 0b0001110000000000, 0b0000110000000000,
-            0b0000010000000000, 0b0000000000000000, 0b0000000000000000, 0b0000000000000000,
-        ],
-        icons::CHECK => [
-            0b0000000000000000, 0b0000000000000000, 0b0000000000000010, 0b0000000000000110,
-            0b0000000010000110, 0b0000000110001100, 0b0000000110011100, 0b0000000011111000,
-            0b0000000011110000, 0b0000000111100000, 0b0000001111000000, 0b0000111110000000,
-            0b0001111000000000, 0b0001110000000000, 0b0000000000000000, 0b0000000000000000,
-        ],
-        icons::ADD => [
-            0b0000000000000000, 0b0000011000000000, 0b0000011000000000, 0b0000011000000000,
-            0b0000011000000000, 0b0000011000000000, 0b0111111111111110, 0b1111111111111111,
-            0b1111111111111111, 0b0111111111111110, 0b0000011000000000, 0b0000011000000000,
-            0b0000011000000000, 0b0000011000000000, 0b0000011000000000, 0b0000000000000000,
-        ],
-        icons::SETTINGS => [
-            0b0000000000000000, 0b0000110000110000, 0b0001111111111000, 0b0011111111111100,
-            0b0111000000001110, 0b0110001100011110, 0b1110011110011111, 0b1110011110001111,
-            0b1110011110001111, 0b1110011110011111, 0b0110001100011110, 0b0111100000001110,
-            0b0011111111111100, 0b0001111111111000, 0b0000110000110000, 0b0000000000000000,
-        ],
-        icons::HOME => [
-            0b0000000000000000, 0b0000001100000000, 0b0000011110000000, 0b0000111111000000,
-            0b0001111111100000, 0b0011111111110000, 0b0111111111111000, 0b1111111111111100,
-            0b1110011001111100, 0b1110011000111100, 0b1110000000111100, 0b1110000000111100,
-            0b1110000000111100, 0b1111111111111100, 0b0000000000000000, 0b0000000000000000,
-        ],
-        _ => return None,
-    };
-    Some(rows)
-}
+/// 在册的系统符号包（`tools/gensymbols.py` 的产物）。
+const PACK: &[u8] = include_bytes!("../symbols/BerrySymbols-Regular.bin");
 
 /// Image res=9 的 24×24 缩略图（边框 + 棋盘纹——确定性生成）。
 fn thumb_pixels() -> Vec<u32> {
@@ -141,39 +99,21 @@ fn thumb_pixels() -> Vec<u32> {
     v
 }
 
+/// 图像供件：只有 Image 演示的缩略图一件。图标节点与悬浮按钮里的约定图标号不经过它——
+/// 由系统符号包直接画。
 struct GalleryIcons;
 
 impl IconSource for GalleryIcons {
     fn dims(&self, id: u16) -> Option<(u32, u32)> {
-        if glyph_rows(id).is_some() {
-            Some((16, 16))
-        } else if id == icons::THUMB {
-            Some((24, 24))
-        } else {
-            None
-        }
+        (id == THUMB).then_some((24, 24))
     }
     fn pixels(&self, id: u16) -> Option<&[u32]> {
+        if id != THUMB {
+            return None;
+        }
         // 泄漏一次 = &'static（宿主供件常量语义；测试进程一次性）。
-        static CACHE: OnceLock<HashMap<u16, &'static [u32]>> = OnceLock::new();
-        let map = CACHE.get_or_init(|| {
-            let mut m: HashMap<u16, &'static [u32]> = HashMap::new();
-            for id in [icons::BACK, icons::CHECK, icons::ADD, icons::SETTINGS, icons::HOME] {
-                if let Some(rows) = glyph_rows(id) {
-                    let v: Box<[u32]> = rows
-                        .iter()
-                        .flat_map(|r| {
-                            (0..16).map(move |b| if r & (1 << (15 - b)) != 0 { INK } else { 0 })
-                        })
-                        .collect();
-                    m.insert(id, &*Box::leak(v));
-                }
-            }
-            let t = thumb_pixels().into_boxed_slice();
-            m.insert(icons::THUMB, &*Box::leak(t));
-            m
-        });
-        map.get(&id).copied()
+        static CACHE: OnceLock<&'static [u32]> = OnceLock::new();
+        Some(*CACHE.get_or_init(|| &*Box::leak(thumb_pixels().into_boxed_slice())))
     }
 }
 
@@ -193,7 +133,7 @@ fn text(fg: Color, scale: FontSize, bytes: &[u8]) -> ViewSpec {
     vspec(
         ViewKind::Text,
         Props::Text(TextProps {
-            style: TextStyle { fg, bg: None, scale },
+            style: TextStyle { fg, bg: None, scale, px_size: 0 },
             text: TextBuf::new(bytes).unwrap(),
         }),
     )
@@ -244,6 +184,7 @@ fn press_hold(ui: &mut UiMain, x: u32, y: u32) {
 fn render(w: u32, h: u32, build: impl FnOnce(&mut UiMain, NodeId)) -> Vec<u8> {
     let mut ui = UiMain::new(w, h);
     ui.set_icon_source(&GALLERY_ICONS);
+    ui.set_symbol_pack(PACK).unwrap();
     let anchor = cell_col(&mut ui);
     build(&mut ui, anchor);
     ui.layout();
@@ -337,7 +278,7 @@ fn build_kind_toggle(ui: &mut UiMain, c: NodeId) {
         .unwrap();
     ui.add(r, vspec(ViewKind::Toggle, Props::Toggle(ToggleProps { checked: true, on_change: 1 })))
         .unwrap();
-    caption(ui, c, b"Toggle off / on (capsule v1 square approx)");
+    caption(ui, c, b"Toggle off / on (pill track + round knob)");
 }
 
 fn build_kind_slider(ui: &mut UiMain, c: NodeId) {
@@ -487,7 +428,7 @@ fn build_kind_spacer(ui: &mut UiMain, c: NodeId) {
     ui.add(r, rect(BRAND, Some(96), Some(72))).unwrap();
     ui.add(r, vspec(ViewKind::Spacer, Props::Spacer(SpacerProps { flex: 1 }))).unwrap();
     ui.add(r, rect(WARNING, Some(96), Some(72))).unwrap();
-    caption(ui, c, b"Spacer flex=1 (v1 0x0 -- split pending)");
+    caption(ui, c, b"Spacer flex=1 (takes the free width)");
 }
 
 fn build_kind_stack(ui: &mut UiMain, c: NodeId) {
@@ -553,7 +494,7 @@ fn build_kind_edit(ui: &mut UiMain, c: NodeId) {
         )
         .unwrap();
     ui.set_input_text(ed, b"hello edit").unwrap();
-    caption(ui, c, b"Edit 200x96 (v1 single run)");
+    caption(ui, c, b"Edit 200x96 (wrapped text)");
 }
 
 fn build_kind_canvas(ui: &mut UiMain, c: NodeId) {
@@ -651,7 +592,7 @@ fn build_kind_chip(ui: &mut UiMain, c: NodeId) {
         vspec(ViewKind::Chip, Props::Chip(ChipProps { label: TextBuf::new(b"Tag").unwrap(), selected: false, on_tap: 2 })),
     )
     .unwrap();
-    caption(ui, c, b"Chip on/off (capsule v1 square approx)");
+    caption(ui, c, b"Chip on/off (capsule, anti-aliased)");
 }
 
 fn build_kind_fab(ui: &mut UiMain, c: NodeId) {
@@ -687,7 +628,7 @@ fn build_kind_card(ui: &mut UiMain, c: NodeId) {
     let lines = ui.add(inner, col(8, CrossAlign::Start)).unwrap();
     ui.add(lines, text(FONT_PRIMARY, FontSize::S24x48, b"Card title")).unwrap();
     ui.add(lines, text(FONT_SECONDARY, FontSize::S16x32, b"secondary line")).unwrap();
-    caption(ui, c, b"Card elev=2 r=24 (v1 square, path-1 rounds)");
+    caption(ui, c, b"Card elev=2 r=24 (rounded, anti-aliased)");
 }
 
 fn build_kind_gauge(ui: &mut UiMain, c: NodeId) {
@@ -736,28 +677,35 @@ fn build_kind_dragreorder(ui: &mut UiMain, c: NodeId) {
 
 fn build_kind_image(ui: &mut UiMain, c: NodeId) {
     let r = ui.add(c, row(32, CrossAlign::Center)).unwrap();
-    ui.add(r, vspec(ViewKind::Image, Props::Image(ImageProps { res: icons::THUMB, w: None, h: None })))
+    ui.add(r, vspec(ViewKind::Image, Props::Image(ImageProps { res: THUMB, w: None, h: None })))
         .unwrap();
-    ui.add(r, vspec(ViewKind::Image, Props::Image(ImageProps { res: icons::THUMB, w: Some(48), h: Some(48) })))
+    ui.add(r, vspec(ViewKind::Image, Props::Image(ImageProps { res: THUMB, w: Some(48), h: Some(48) })))
         .unwrap();
     caption(ui, c, b"Image res=9 24x24 native + sized 48 (blit native)");
 }
 
 fn build_kind_icon(ui: &mut UiMain, c: NodeId) {
-    let r = ui.add(c, row(32, CrossAlign::Center)).unwrap();
-    for id in [icons::BACK, icons::CHECK, icons::ADD, icons::SETTINGS, icons::HOME] {
-        ui.add(
-            r,
-            vspec(ViewKind::Icon, Props::Icon(IconProps {
-                id,
-                fg: FONT_PRIMARY,
-                w: None,
-                h: None,
-            })),
-        )
-        .unwrap();
+    // 系统符号包的十三枚约定号，48 像素档，一行五枚；前景色着墨（最后一行换主色）。
+    let all = [
+        icons::BACK, icons::CHECK, icons::ADD, icons::REFRESH, icons::HOME, icons::GRID, icons::SETTINGS,
+        icons::STAR, icons::TRASH, icons::FLASH, icons::FLIP, icons::GLOBE, icons::STAR_OUTLINE,
+    ];
+    for (k, chunk) in all.chunks(5).enumerate() {
+        let r = ui.add(c, row(24, CrossAlign::Center)).unwrap();
+        for id in chunk {
+            ui.add(
+                r,
+                vspec(ViewKind::Icon, Props::Icon(IconProps {
+                    id: *id,
+                    fg: if k == 2 { BRAND } else { FONT_PRIMARY },
+                    w: Some(48),
+                    h: Some(48),
+                })),
+            )
+            .unwrap();
+        }
     }
-    caption(ui, c, b"Icon 16x16 glyphs (host premix ink)");
+    caption(ui, c, b"Icon: 13 system symbols @48 (shared pack, fg tinted)");
 }
 
 fn build_kind_grid(ui: &mut UiMain, c: NodeId) {
@@ -929,12 +877,12 @@ const CELLS: &[CellDef] = &[
     CellDef { name: "kind_seg", label: "Seg 3 active=1", w: 460, h: 140, build: build_kind_seg },
     CellDef { name: "kind_badge", label: "Badge 5 / 99+ / dot", w: 460, h: 150, build: build_kind_badge },
     CellDef { name: "kind_divider", label: "Divider h + insets", w: 460, h: 190, build: build_kind_divider },
-    CellDef { name: "kind_spacer", label: "Spacer flex=1 (v1 0x0)", w: 460, h: 160, build: build_kind_spacer },
+    CellDef { name: "kind_spacer", label: "Spacer flex=1 (free width)", w: 460, h: 160, build: build_kind_spacer },
     CellDef { name: "kind_stack", label: "Stack z = child order", w: 460, h: 210, build: build_kind_stack },
     CellDef { name: "kind_step", label: "Step 2/8 (- value +)", w: 460, h: 140, build: build_kind_step },
     CellDef { name: "kind_select", label: "Select collapsed (3/4)", w: 460, h: 150, build: build_kind_select },
     CellDef { name: "kind_input", label: "Input placeholder + focused caret", w: 460, h: 220, build: build_kind_input },
-    CellDef { name: "kind_edit", label: "Edit 200x96 (v1 single run)", w: 460, h: 240, build: build_kind_edit },
+    CellDef { name: "kind_edit", label: "Edit 200x96 (wrapped text)", w: 460, h: 240, build: build_kind_edit },
     CellDef { name: "kind_canvas", label: "Canvas 200x200 static face", w: 460, h: 250, build: build_kind_canvas },
     CellDef { name: "kind_tip", label: "Tip bubble", w: 460, h: 180, build: build_kind_tip },
     CellDef { name: "kind_refresh", label: "Refresh pull bar 60% (no-child face, root-mounted)", w: 460, h: 120, build: build_kind_refresh },
@@ -942,14 +890,14 @@ const CELLS: &[CellDef] = &[
     CellDef { name: "kind_datepick", label: "DatePick 2026-11-15", w: 460, h: 150, build: build_kind_datepick },
     CellDef { name: "kind_timepick", label: "TimePick 09:05 / 13:45 (v1 raw)", w: 460, h: 150, build: build_kind_timepick },
     CellDef { name: "kind_collapse", label: "Collapse open/closed", w: 460, h: 300, build: build_kind_collapse },
-    CellDef { name: "kind_chip", label: "Chip on/off (v1 square)", w: 460, h: 150, build: build_kind_chip },
+    CellDef { name: "kind_chip", label: "Chip on/off (capsule)", w: 460, h: 150, build: build_kind_chip },
     CellDef { name: "kind_fab", label: "Fab circle + extended", w: 460, h: 160, build: build_kind_fab },
-    CellDef { name: "kind_card", label: "Card elev=2 r=24 (v1 square)", w: 460, h: 290, build: build_kind_card },
+    CellDef { name: "kind_card", label: "Card elev=2 r=24 (rounded)", w: 460, h: 290, build: build_kind_card },
     CellDef { name: "kind_gauge", label: "Gauge 75% / 30% (v1 bar face)", w: 460, h: 220, build: build_kind_gauge },
     CellDef { name: "kind_qr", label: "Qr module_count=21 (v1 pattern)", w: 460, h: 190, build: build_kind_qr },
     CellDef { name: "kind_dragreorder", label: "DragReorder handles 3 rows", w: 460, h: 250, build: build_kind_dragreorder },
     CellDef { name: "kind_image", label: "Image res=9 (ARGB host source)", w: 460, h: 170, build: build_kind_image },
-    CellDef { name: "kind_icon", label: "Icon 16x16 glyphs (host premix)", w: 460, h: 170, build: build_kind_icon },
+    CellDef { name: "kind_icon", label: "Icon: 13 system symbols @48 (shared pack)", w: 460, h: 270, build: build_kind_icon },
     CellDef { name: "kind_grid", label: "Grid 3x2 gap=8", w: 460, h: 240, build: build_kind_grid },
     CellDef { name: "kind_text", label: "Text scale ladder", w: 460, h: 260, build: build_kind_text },
     CellDef { name: "kind_rect", label: "Rect swatches = theme light tokens", w: 460, h: 160, build: build_kind_rect },
@@ -1008,51 +956,57 @@ fn gallery2_golden_hashes() {
     // 像素哈希 golden（首建回填——改视觉/引擎渲染即红，源画廊双轨
     // 同律；主树 v1 现态（直角/无 disabled/无 clip）钉板——路 1/路 2
     // 合入后须首跑回填（dump 拿新值再钉），验收轮重生成）。
+    // 表里的值取自点阵 a、g、O、Q 四形改形（`tools/genfbfont.py`）之后的画面：带文字的
+    // 37 格随之重钉，不画文字的 6 格哈希未动——重钉的依据是改形前后两版画面的逐格像素差
+    // 只落在这四个字母的字形格内（每格十几到三百像素）。
+    // 控件外形走真形状那一刀重钉六格（开关、滑块、复选框、单选钮、徽标、悬浮按钮）；系统符号包
+    // 那一刀重钉三格（悬浮按钮与底栏页位的图标、图标行改展示十三枚系统符号）——其余格哈希不变。
     const GOLDEN: &[(&str, u64)] = &[
-        ("kind_button", 0x7da323b93cb7317a),
-        ("kind_button_states", 0x64db856aed3b07a1),
-        ("kind_toggle", 0xdb31e96be233ba2a),
-        ("kind_slider", 0x1a74f0304f0c6dbd),
-        ("kind_progress", 0x99bcfc2ea43538d2),
-        ("kind_tabs", 0xa6c827c5f37db73e),
-        ("kind_sbar", 0xd7d5e42f6dc6f36d),
+        ("kind_button", 0xdf48abb62c0c2484),
+        ("kind_button_states", 0x2f4c0678fae8e651),
+        ("kind_toggle", 0x14168349c75f8205),
+        ("kind_slider", 0xb2472b19d2640405),
+        ("kind_progress", 0x16fd069aa81e82ea),
+        ("kind_tabs", 0xf637f9fc994f6a91),
+        ("kind_sbar", 0xd35c5daf0a38e81a),
         ("kind_scroll", 0x2ec3b91393b9c125),
-        ("kind_list", 0x3c0ef7c879957de5),
-        ("kind_check", 0x278b5642bc9812be),
-        ("kind_radio", 0xc694be6ee8cea5b2),
-        ("kind_seg", 0x38a188adb438ed65),
-        ("kind_badge", 0x9271b63f948a2396),
-        ("kind_divider", 0x402098e8c612870a),
-        ("kind_spacer", 0x945e2ba34a5b9c8a),
-        ("kind_stack", 0xde3c446edc32b455),
-        ("kind_step", 0x3804f6dcb9c826e6),
-        ("kind_select", 0xf5988cfc5db90688),
-        // kind_input：B9 caret 居中同式（+14 → (h−16)/2 = +16）重钉。
-        ("kind_input", 0xa9de573fc08899a1),
-        ("kind_edit", 0x95a720941ffbc112),
-        ("kind_canvas", 0xd06ef53af02c0b25),
-        ("kind_tip", 0xcde97a00751db9ac),
+        ("kind_list", 0x437d66b3afa7b6fd),
+        ("kind_check", 0x1aa8244660a9ec9a),
+        ("kind_radio", 0x88adbadcf1bd10aa),
+        ("kind_seg", 0x227b875028cd4e1d),
+        ("kind_badge", 0x80fd266edfecd97e),
+        ("kind_divider", 0x3ed899337cd3bffa),
+        ("kind_spacer", 0x966f99bd139a984d),
+        ("kind_stack", 0xf86e75950290b325),
+        ("kind_step", 0x4fb60d6429a99941),
+        ("kind_select", 0xa163534948439e78),
+        // kind_input、kind_edit：内容从文字区带左沿起排、光标紧跟其后（2026-12-01）重钉——此前内容居中，
+        // 点阵路径的光标却按左沿算，两者对不上。
+        ("kind_input", 0x418d9ca31f112561),
+        ("kind_edit", 0x90889a9c6b1e5e0a),
+        ("kind_canvas", 0xe6fb45576889015d),
+        ("kind_tip", 0x5c96513979ce922c),
         ("kind_refresh", 0xa35fda372c5a80bd),
         ("kind_swipeitem", 0x70daa50f501a34a5),
-        ("kind_datepick", 0xc6335a8da789e470),
-        ("kind_timepick", 0x18c1e721f6ba276b),
-        ("kind_collapse", 0xce0b3704d9e819aa),
-        ("kind_chip", 0xa4abeec93830b25d),
-        ("kind_fab", 0xdd9faa3c5a36d0a5),
-        ("kind_card", 0xdff78874d47d35ad),
-        ("kind_gauge", 0x9db32e13b00969f5),
+        ("kind_datepick", 0x4abb2641a2e0dc8b),
+        ("kind_timepick", 0x735d310af0cf95b8),
+        ("kind_collapse", 0x64f1f34cce0f7d0a),
+        ("kind_chip", 0xbf0d9f31c1ff5232),
+        ("kind_fab", 0xee4d1d710503f342),
+        ("kind_card", 0x87fcf6042db2b919),
+        ("kind_gauge", 0xe83f8e186c82a5a2),
         ("kind_qr", 0xcca026b494e06be5),
-        ("kind_dragreorder", 0xe7857b9f66eadd15),
-        ("kind_image", 0x90d2a30474935a32),
-        ("kind_icon", 0xfcf9c80302fd4391),
-        ("kind_grid", 0xf8aec51d796d3f52),
-        ("kind_text", 0x2ab86b2d5c70dce9),
-        ("kind_rect", 0xe1bd11d439fe16e2),
-        ("kind_layout", 0x7ebae4bd3fa1c155),
-        ("pat_topbar", 0xaa9fb801f49dce37),
-        ("pat_bottomtabs", 0x516ad0dd5d6ce1c4),
-        ("pat_listitem_5state", 0x64d6e985951d9d95),
-        ("pat_navstack", 0x99cd64f3abedebb8),
+        ("kind_dragreorder", 0x2bf6bad279c272f2),
+        ("kind_image", 0x5ba4b91fda30f3d2),
+        ("kind_icon", 0x156ea4de754be835),
+        ("kind_grid", 0xc264189c0cdd2245),
+        ("kind_text", 0xc904dd384d8a718d),
+        ("kind_rect", 0xba2109dd67f488da),
+        ("kind_layout", 0x724641dc838a2fed),
+        ("pat_topbar", 0xb2f7af5ba2193cf4),
+        ("pat_bottomtabs", 0xcee41bf9ef54b076),
+        ("pat_listitem_5state", 0xb8865ccafc14838d),
+        ("pat_navstack", 0x4e1ed123712a4d18),
     ];
     let have: HashMap<&str, u64> = render_all().into_iter().map(|(c, _, h)| (c.name, h)).collect();
     for (name, want) in GOLDEN {

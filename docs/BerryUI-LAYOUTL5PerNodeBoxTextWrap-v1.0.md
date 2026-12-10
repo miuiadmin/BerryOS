@@ -2,6 +2,10 @@
 
 > 版本：**1.0**｜2026-11-12
 >
+> 修订：§7 于 2026-11-29 改写——档位判据的单源落在 `berry-guiproto`，见[档位判据清成单源](../.agents/notes/implemented/2026-11-29-档位判据清成单源.md)。
+>
+> 修订：§7 于 2026-12-04 再改写——两档判据由显示模型接管（横屏适配），见[横屏适配](../.agents/notes/implemented/2026-12-03-横屏适配——显示模型与系统栏按朝向的几何.md)。
+>
 > 定位：LAYOUT-L5 现行实施规格。执行序权威 = [GUI框架地基路线-v1.20.md](GUI框架地基路线-v1.20.md)；前置 = [BerryUI-LAYOUTL4BoxConstraintsIntrinsicBoundary-v1.0.md](BerryUI-LAYOUTL4BoxConstraintsIntrinsicBoundary-v1.0.md)；RUN-K1 生命周期地基 = [BerryUI-RUNK1KeyedReApplyLifecycle-v1.0.md](BerryUI-RUNK1KeyedReApplyLifecycle-v1.0.md)。
 >
 > 核心裁决：**incoming BoxConstraints 在一次后序 measure walk 中按父容器结构向下投影**；本刀只有显式登记 wrap 的 Text 消费 `max_w`。wrap 是 runtime-only 状态，不进 Node/Props/AST/wire；wrap 未登记的树必须与 L4 逐字节等价。
@@ -196,27 +200,22 @@ PanelProps.w + Ui::set_props + geometry damage + relayout
 
 ---
 
-## §7 密度阈值单源
+## §7 显示模型（档位判据单源）
 
 唯一权威：
 
 ```rust
-Density::for_viewport(w, h)
+berry_guiproto::display_spec(w, h)  // DisplaySpec：密度、朝向、档位与两条带的几何
+berry_guiproto::big_tier(w, h)      // display_spec(w, h).phone——旧名字，留给十二处消费面
 ```
 
-旧 launcher 私有：
+2026-12-04 起由显示模型接管（取舍见[横屏适配](../.agents/notes/implemented/2026-12-03-横屏适配——显示模型与系统栏按朝向的几何.md)）。此前的两档判据是「宽 ≥ 600 且高 ≥ 1800 是大档」，横屏 16:9 因此落进调试档。现在按**显示尺寸**算：短边不少于 960 像素的面板是真机档（密度 3，横屏与竖屏同一块面板、同一套件），其余是调试档（密度 1，几何冻结）；真机档里朝向决定两条带的几何——竖屏状态栏 39vp、导航带 45vp，横屏 24vp、40vp。不按视口判——应用的视口是内容带（整屏减状态栏与导航带）。消费面（启动器、guifbd、图形应用、`berry-appwin::big_tier`、`berry-ui`）都调它，不各写字面量。单源放在 `berry-guiproto`：GUI 的全体参与者唯一共同的下游 crate 就是它（`berry-appwin` 不依赖 `berry-ui`）；`berry-ui` re-export 给界面侧的消费者。密度带分子分母、调试档取消与用户显示比例归[显示适配与设计令牌底座实施计划](../.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md)的后续步骤。
 
-```text
-w >= 600 && h >= 1800
-```
-
-删除。600..1000 宽、高 ≥1800 的旧分叉区统一 fail-closed 为 Compact。
-
-`tools/gui_guard.py` 新增静态门禁：
+`tools/gui_guard.py` 的静态门禁：
 
 ```text
 600/1000 宽阈值 + 1800 高阈值
-不得在 theme.rs/tests 之外共现
+不得在 user/berry-guiproto/src/lib.rs 与 tests 之外共现
 ```
 
 负样本进 `--self-test`。

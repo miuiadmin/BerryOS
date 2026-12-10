@@ -7,9 +7,16 @@ The machine-readable truth is tools/sdk_api.toml. This script:
 2. extracts the curated public names from user/berry-ui/src/sdk.rs;
 3. requires 100% facade coverage in both directions;
 4. generates the availability matrix inside
-   docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md.
+   docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md;
+5. `--sync` re-aligns the ledger with the facade: names the facade exports and the ledger
+   lacks are appended (kind inferred from the source definition, module from the re-export,
+   spec/stability/since from the per-module table), ledger names the facade no longer
+   exports are dropped. Existing entries keep their fields.
 
-Use `--check` in CI and `--write` after an intentional sdk.rs/API change.
+The facade is the compiled module `user/berry-ui/src/sdk.rs` (2026-12-03: it used to be an
+uncompiled file listing an unshipped foundation line; that listing lives in git history).
+
+Use `--sync` after adding or removing a facade name, then `--write`; use `--check` in CI.
 """
 
 from __future__ import annotations
@@ -17,12 +24,18 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-import tomllib
+try:
+    import tomllib
+except ImportError:
+    print("sdk ledger: FAIL: 需要 Python ≥3.11（标准库 tomllib）——macOS 自带的 /usr/bin/python3 是 3.9.6，"
+          "用 brew python3 或别的 3.11 以上版本（仓的 Python 地板见 tools/floor-check.sh）", file=sys.stderr)
+    sys.exit(1)
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LEDGER = ROOT / "tools/sdk_api.toml"
 SDK = ROOT / "user/berry-ui/src/sdk.rs"
+SRC_DIR = ROOT / "user/berry-ui/src"
 DOC = ROOT / "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 BEGIN = "<!-- BEGIN generated:sdk-availability -->"
 END = "<!-- END generated:sdk-availability -->"
@@ -35,7 +48,31 @@ class LedgerError(Exception):
 MODULES = {
     "desc", "diagnostic", "gesture", "layout", "metrics", "navigation", "nav_stack", "pull_refresh", "swipe", "text_area",
     "theme", "text_input", "sem", "widgets", "crate", "sdk",
+    # 现役编译面（2026-12-03 账本改指门面之后新增的来源模块）。
+    "shell", "pattern", "step", "text_edit", "hit", "frame", "damage", "vector",
+    # 显示适配与设计令牌底座第三步（2026-12-04）：设计令牌单源模块。
+    "tokens",
+    # 第四步（2026-12-05）：逐行装页。
+    "flow",
 }
+
+# --sync 给新入账的名字补缺省字段：规格与稳定性按来源模块取。
+SPEC_BY_MODULE = {
+    "shell": "docs/BerryUI-Shell组件包-v1.0.md",
+    "pattern": "docs/BerryUI-TriPlatformControls-v1.15.md",
+    "swipe": "docs/BerryUI-TriPlatformControls-v1.15.md",
+    "theme": "docs/BerryUI-TriPlatformControls-v1.15.md",
+    "step": "docs/GUI-6实施设计草案-v1.0.md",
+    "text_edit": "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md",
+    "vector": ".agents/plans/2026-11-29-桌面文字与图标渲染体系改造计划.md",
+    "tokens": ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md",
+    "flow": ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md",
+}
+DEFAULT_SPEC = "docs/BerryUI-F2核心盘点-v1.0.md"
+# 组件包还是实验档；其余名字应用已经在用，按稳定档入账。
+STABILITY_BY_MODULE = {"shell": "experimental"}
+# 入账时间（不等于名字存在的时间）：现役编译面是 2026-12-03 这一刀入账的。
+SYNC_SINCE = "S3"
 
 
 def exported_name(part: str) -> str | None:
@@ -300,9 +337,83 @@ def selftest() -> int:
             mod.DOC = real["DOC"]
             mod.ROOT = real["ROOT"]
 
+    # ⑦ --sync 对齐：合成门面 + 合成源码树 + 合成账本。
+    real_src = mod.SRC_DIR
+    real_root = mod.ROOT
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        (tmp_path / "docs").mkdir()
+        (tmp_path / spec_rel).write_text("spec\n", encoding="utf-8")
+        (tmp_path / mod.DEFAULT_SPEC).write_text("core\n", encoding="utf-8")
+        (tmp_path / mod.SPEC_BY_MODULE["shell"]).write_text("shell\n", encoding="utf-8")
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("pub const fn vp(v: u32) -> u32 { v }\n", encoding="utf-8")
+        (src / "shell.rs").write_text(
+            "pub const TOP: u32 = 1;\npub struct Bar;\npub fn build() {}\n"
+            "pub use crate::pattern::NavItem as TabItem;\n",
+            encoding="utf-8",
+        )
+        (src / "pattern.rs").write_text("pub struct NavItem { pub icon: u16 }\n", encoding="utf-8")
+        ledger = tmp_path / "sdk_api.toml"
+        keep = dict(items[1], id="berry_ui::sdk::Bar", module="shell", stability="experimental")
+        # 同名而来源模块变了：TOP 在旧账里记在 theme 名下（地基线的同名物），对齐后改挂 shell。
+        stale_top = dict(items[0], id="berry_ui::sdk::TOP", kind="const", module="theme", since="F4")
+        ghost = dict(items[0], id="berry_ui::sdk::Ghost")
+        ledger.write_text(
+            item_toml([keep, stale_top, ghost]).replace(
+                'stability_vocab = ["stable", "deprecated"]',
+                'stability_vocab = ["experimental", "stable", "deprecated"]'),
+            encoding="utf-8",
+        )
+        sdk_file = tmp_path / "sdk.rs"
+        sdk_file.write_text(
+            "pub use crate::shell::{TOP, Bar, build, TabItem};\npub use crate::vp;\n",
+            encoding="utf-8",
+        )
+        mod.LEDGER = ledger
+        mod.SDK = sdk_file
+        mod.SRC_DIR = src
+        mod.ROOT = tmp_path
+        try:
+            assert mod.facade_origin() == [
+                ("TOP", "shell"), ("Bar", "shell"), ("build", "shell"), ("TabItem", "shell"), ("vp", "crate"),
+            ], mod.facade_origin()
+            added, rebound, dropped = mod.sync()
+            assert (added, rebound, dropped) == (4, 1, 1), (added, rebound, dropped)
+            synced = mod.validate(mod.load())
+            by_id = {item["id"]: item for item in synced}
+            assert by_id["berry_ui::sdk::Bar"]["stability"] == "experimental", "已有条目的字段原样保留"
+            assert by_id["berry_ui::sdk::Bar"]["since"] == "F2"
+            new = by_id["berry_ui::sdk::TOP"]
+            assert (new["kind"], new["module"], new["since"], new["stability"]) == ("const", "shell", mod.SYNC_SINCE, "experimental"), "同名换模块的旧条目按新入账重写"
+            assert by_id["berry_ui::sdk::TOP"]["spec"] == mod.SPEC_BY_MODULE["shell"]
+            assert by_id["berry_ui::sdk::build"]["kind"] == "fn"
+            assert by_id["berry_ui::sdk::vp"]["kind"] == "fn"
+            assert by_id["berry_ui::sdk::TabItem"]["kind"] == "type", "再导出的别名顺着找到定义"
+            assert by_id["berry_ui::sdk::vp"]["module"] == "crate"
+            assert by_id["berry_ui::sdk::vp"]["spec"] == mod.DEFAULT_SPEC
+            mod.compare_facade(synced)
+            # 幂等：再对齐一次零增零改零减；写回的文件自身能被再次读出。
+            assert mod.sync() == (0, 0, 0)
+            mod.compare_facade(mod.validate(mod.load()))
+            # 推不出种类要出声：门面导出了一个源码树里没有定义的名字。
+            sdk_file.write_text("pub use crate::shell::{TOP, Nowhere};\n", encoding="utf-8")
+            try:
+                mod.sync()
+            except mod.LedgerError as error:
+                assert "cannot infer the kind" in str(error)
+            else:
+                raise AssertionError("推不出种类须拒")
+        finally:
+            mod.LEDGER = real["LEDGER"]
+            mod.SDK = real["SDK"]
+            mod.SRC_DIR = real_src
+            mod.ROOT = real_root
+
     print(
-        "sdk_ledger selftest: 6 腿全绿"
-        "（exported_name 三形/facade 提取/validate 拒面族/双向对账/matrix 黄金形/doc 往返）"
+        "sdk_ledger selftest: 7 腿全绿"
+        "（exported_name 三形/facade 提取/validate 拒面族/双向对账/matrix 黄金形/doc 往返/sync 对齐）"
     )
     return 0
 
@@ -426,6 +537,187 @@ def compare_facade(items: list[dict]) -> None:
         raise LedgerError("; ".join(details))
 
 
+def facade_origin() -> list[tuple[str, str]]:
+    """门面里每个公开名连同它的来源模块：(name, module)，去重保序。
+
+    `pub use crate::a::b::{X, Y}` 的来源是 `a`，`pub use crate::{X}` 与 `pub use crate::f`
+    的来源是 `crate`；非 crate 的再导出和门面文件自己的定义来源记 `sdk`。
+    """
+    text = SDK.read_text(encoding="utf-8")
+    out: list[tuple[str, str]] = []
+    for match in re.finditer(r"^\s*pub\s+use\s+crate::(.+?);", text, re.M | re.S):
+        statement = match.group(0)
+        path = statement[statement.index("crate::") + 7:-1].strip()
+        if "{" in statement and statement.rstrip(";").endswith("}"):
+            head, payload = path.split("{", 1)
+            head = head.strip()
+            module = head[:-2] if head.endswith("::") else head
+            module = (module or "crate").split("::")[0]
+            for part in payload.rsplit("}", 1)[0].split(","):
+                name = exported_name(part)
+                if name:
+                    out.append((name, module))
+            continue
+        name = exported_name(path)
+        if name:
+            segments = path.split("::")[:-1]
+            out.append((name, (segments[0] if segments else "crate")))
+    for match in re.finditer(r"^\s*pub\s+use\s+(?!crate::)([^;]+);", text, re.M | re.S):
+        name = exported_name(match.group(1).strip())
+        if name:
+            out.append((name, "sdk"))
+    for match in re.finditer(
+        r"^\s*pub\s+(?:const\s+)?(?:fn|struct|enum|type|const|trait)\s+"
+        r"([A-Za-z_][A-Za-z0-9_]*)",
+        text,
+        re.M,
+    ):
+        out.append((match.group(1), "sdk"))
+    seen: set[str] = set()
+    unique: list[tuple[str, str]] = []
+    for name, module in out:
+        if name not in seen:
+            seen.add(name)
+            unique.append((name, module))
+    return unique
+
+
+def _kind_in(source: str, name: str) -> str | None:
+    if re.search(rf"^\s*pub\s+const\s+{re.escape(name)}\b", source, re.M):
+        return "const"
+    if re.search(rf"^\s*pub\s+(?:const\s+)?fn\s+{re.escape(name)}\b", source, re.M):
+        return "fn"
+    if re.search(rf"^\s*pub\s+(?:struct|enum|type|trait)\s+{re.escape(name)}\b", source, re.M):
+        return "type"
+    return None
+
+
+def _read(module: str) -> str:
+    """来源模块的源文本（`crate` = lib.rs）；文件不在返回空串。"""
+    file = SRC_DIR / ("lib.rs" if module == "crate" else f"{module}.rs")
+    return file.read_text(encoding="utf-8") if file.is_file() else ""
+
+
+def _alias_in(source: str, name: str) -> tuple[str, str] | None:
+    """模块文件里 `pub use crate::a::b::{X as name}` 或 `pub use crate::a::name;` 形的再导出：
+    返回原名所在的 (模块, 原名)；没有返回 None。"""
+    for match in re.finditer(r"^\s*pub\s+use\s+crate::(.+?);", source, re.M | re.S):
+        statement = match.group(0)
+        path = statement[statement.index("crate::") + 7:-1].strip()
+        if "{" in statement and statement.rstrip(";").endswith("}"):
+            head, payload = path.split("{", 1)
+            head = head.strip()
+            owner = (head[:-2] if head.endswith("::") else head).split("::")[0] or "crate"
+            for part in payload.rsplit("}", 1)[0].split(","):
+                part = part.strip()
+                if " as " in part and part.rsplit(" as ", 1)[1].strip() == name:
+                    return owner, part.split("::")[-1].rsplit(" as ", 1)[0].strip()
+                if " as " not in part and exported_name(part) == name:
+                    return owner, name
+            continue
+        if " as " in path and path.rsplit(" as ", 1)[1].strip() == name:
+            return path.split("::")[0], path.rsplit(" as ", 1)[0].split("::")[-1].strip()
+    return None
+
+
+def source_kind(name: str, module: str) -> str:
+    """按来源模块的源文件推断种类（fn/type/const）。模块文件里只是再导出时顺着再导出找到定义；
+    都找不到再扫全部源文件。"""
+    seen: set[tuple[str, str]] = set()
+    mod, base = module, name
+    while (mod, base) not in seen:
+        seen.add((mod, base))
+        source = _read(mod)
+        kind = _kind_in(source, base)
+        if kind:
+            return kind
+        alias = _alias_in(source, base)
+        if alias is None:
+            break
+        mod, base = alias
+    for path in sorted(SRC_DIR.glob("*.rs")):
+        kind = _kind_in(path.read_text(encoding="utf-8"), name)
+        if kind:
+            return kind
+    raise LedgerError(f"cannot infer the kind of berry_ui::sdk::{name} (module {module})")
+
+
+def _toml_str(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def toml_text(meta: dict, items: list[dict]) -> str:
+    """账本文件的规范形：头部 + 按 id 定序的条目（`--sync` 写回用；手工编辑不必守这个形）。"""
+    vocab = lambda key: "[" + ", ".join(_toml_str(v) for v in meta[key]) + "]"  # noqa: E731
+    lines = [
+        "# BerryUI SDK API ledger (SDK-S0). Single source; see tools/sdk_ledger.py.",
+        "[meta]",
+        "format = 1",
+        f"channel_vocab = {vocab('channel_vocab')}",
+        f"stability_vocab = {vocab('stability_vocab')}",
+        f"capability_vocab = {vocab('capability_vocab')}",
+        f"owner = {_toml_str(meta['owner'])}",
+        "",
+    ]
+    for item in sorted(items, key=lambda value: value["id"]):
+        lines.append("[[item]]")
+        for key in ("id", "kind", "module", "since", "channel", "capability", "owner", "stability", "spec"):
+            lines.append(f"{key} = {_toml_str(item[key])}")
+        breaking = item["breaking"]
+        if not breaking:
+            lines.append("breaking = []")
+        else:
+            lines.append("breaking = [")
+            for change in breaking:
+                fields = ", ".join(f"{k} = {_toml_str(str(v))}" for k, v in change.items())
+                lines.append(f"    {{ {fields} }},")
+            lines.append("]")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def sync() -> tuple[int, int, int]:
+    """把账本对齐到门面。→ (新增条数, 改挂条数, 摘掉条数)。
+
+    已有条目的字段原样保留，只有一种例外：同名而来源模块变了（旧条目记的是没进编译面的
+    地基线里的同名物），按新入账重写——那不是同一个东西，旧字段留着就是错账。
+    """
+    data = load()
+    meta = data.get("meta")
+    if not isinstance(meta, dict):
+        raise LedgerError("missing [meta]")
+    items = validate(data)
+    existing = {item["id"]: item for item in items}
+    aligned: list[dict] = []
+    added = rebound = 0
+    for name, module in facade_origin():
+        item_id = f"berry_ui::sdk::{name}"
+        if item_id in existing:
+            kept = existing.pop(item_id)
+            if kept["module"] == module:
+                aligned.append(kept)
+                continue
+            rebound += 1
+        if module not in MODULES:
+            raise LedgerError(f"{item_id}: unknown module {module!r}")
+        aligned.append({
+            "id": item_id,
+            "kind": source_kind(name, module),
+            "module": module,
+            "since": SYNC_SINCE,
+            "channel": "in-tree",
+            "capability": "none",
+            "owner": "berry-ui",
+            "stability": STABILITY_BY_MODULE.get(module, "stable"),
+            "spec": SPEC_BY_MODULE.get(module, DEFAULT_SPEC),
+            "breaking": [],
+        })
+        added += 1
+    dropped = len(existing)
+    LEDGER.write_text(toml_text(meta, aligned), encoding="utf-8")
+    return added, rebound, dropped
+
+
 def matrix(items: list[dict]) -> str:
     header = (
         "| API | kind | since | channel | stability | spec |\n"
@@ -466,13 +758,21 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--write", action="store_true")
+    parser.add_argument("--sync", action="store_true",
+                        help="把账本对齐到门面（新增补缺省字段、门面里没有的摘掉），之后跑 --write")
     parser.add_argument("--selftest", action="store_true",
                         help="合成自检腿（零真仓依赖）")
     args = parser.parse_args()
     if args.selftest:
         return selftest()
-    if args.check == args.write:
-        parser.error("choose exactly one of --check/--write")
+    if sum([args.check, args.write, args.sync]) != 1:
+        parser.error("choose exactly one of --check/--write/--sync")
+    if args.sync:
+        added, rebound, dropped = sync()
+        print(
+            f"sdk ledger: synced (+{added} ~{rebound} -{dropped}); run --write to refresh the matrix"
+        )
+        return 0
     data = load()
     items = validate(data)
     compare_facade(items)

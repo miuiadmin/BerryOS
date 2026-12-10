@@ -34,8 +34,9 @@ license = "Apache-2.0"
 [dependencies]
 berry-libc = { path = "../../berry-libc" }
 berry-sys = { path = "../../berry-sys" }
+berry-appwin = { path = "../../berry-appwin" }
 berry-guiproto = { path = "../../berry-guiproto" }
-berry-ui = { path = "../../berry-ui" }
+berry-ui = { path = "../../berry-ui", features = ["vector"] }
 berry-gfx = { path = "../../berry-gfx" }
 berry-fsclient = { path = "../../berry-fsclient" }
 

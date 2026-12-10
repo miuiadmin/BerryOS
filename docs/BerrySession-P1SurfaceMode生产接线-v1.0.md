@@ -1,5 +1,7 @@
 # BerrySession P1 Surface Mode 生产接线
 
+> 【历史归档·2026-12-09 十维整顿标记】2026-11-08 阶段接线快照（文中 `capabilities.wm` 与 `UITEST` 已退役）；现行规范见 [BerrySession-P0SurfaceMode协议](BerrySession-P0SurfaceMode协议-v1.0.md) 与 [应用开发指南](应用开发指南.md)。
+
 > 版本：**1.0**｜2026-11-08
 >
 > 定位：P0 Surface Mode 协议的生产消费刀。P0 冻结 `0x67`、IME composition

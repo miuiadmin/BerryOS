@@ -66,6 +66,10 @@ name = "berry-telface"
 version = "0.2.0"
 
 [[package]]
+name = "berry-tierface"
+version = "0.2.0"
+
+[[package]]
 name = "berry-tls"
 version = "0.2.0"
 
@@ -80,4 +84,5 @@ dependencies = [
  "berry-libc",
  "berry-psproto",
  "berry-sys",
+ "berry-tierface",
 ]

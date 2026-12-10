@@ -51,7 +51,7 @@ pub const SEC_KEYS: [&str; 3] = ["profile", "key_lineage", "integrator"];
 pub const SDK_CURRENT: (u32, u32, u32) = (0, 1, 0);
 
 /// fs/net 词表（caps 单元素数组执法后此处只存合法值）。
-pub const FS_SCOPES: [&str; 1] = ["rootfs"];
+pub const FS_SCOPES: [&str; 2] = ["rootfs", "$appdata"];
 pub const NET_SCOPES: [&str; 1] = ["client"];
 
 /// int 三元组 → `x.y.z`（canonical 重发射/诊断行用——文法禁前导零 ⇒
@@ -89,6 +89,9 @@ pub mod new;
 /// W1-Q27 九刀：P1 签名面（`_find_berry_sign`/`_run_berry_sign`/
 /// `_sign_bap`/`_verify_bap_sig` 镜像——berry-sign 子进程封装 + 发现序）。
 pub mod sign;
+
+/// ELF64 二进制安全与防绕过门禁（W^X / PT_INTERP / HVC·SMC 特权陷入扫描）。
+pub mod elf;
 
 /// [security] 三键视图（profile/key_lineage/integrator——齐备或齐缺）。
 #[derive(Debug, Clone, PartialEq, Eq)]

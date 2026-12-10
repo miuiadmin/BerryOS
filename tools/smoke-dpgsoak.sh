@@ -38,6 +38,7 @@
 # 前置：just build（内核内嵌新 svcmgr/dpgp 像）→ rootfs.cpio 在席。
 # FAIL 恒留档；SMOKE_DPGSOAK_KEEP_LOG=1 成功亦留。
 set -u
+export LC_ALL=C # 语区钉（2026-12-05，markers.sh 自检机查）：BSD grep/tr 在 UTF-8 语区遇串口非法字节会漏判标记或截断摘录——按字节判。
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"

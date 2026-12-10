@@ -42,6 +42,10 @@
 //!   轻头＋40B 定宽行×行数动态、帽 128 满载 5160B 字面冻结；行粒度
 //!   per-TASK；运行账三核心量真源 = TCB 四原子字段；头/行 LE 编解码
 //!   纯函数，host 钉板；berryctl ps --json 与 bsh ps 消费）。
+//! - [`ProcessStatsV1`] / [`PROCESS_STATS_VER`] / [`PROCESS_STATS_BYTES`]：
+//!   0x64 process_stats（按进程聚合 stats 查询面 v1）的 56B 定宽单记录
+//!   形状与常量单源（CPU/切换/唤醒/能耗四域先落，内存域 v1 恒 0 留窗；
+//!   LE 编解码纯函数，host 钉板；berry-sys/berryctl 消费）。
 //!
 //! 与冻结面的关系：NR 表/派发面零触碰（0x84 op 域常量与出参形状是唯一
 //! ABI 面，即上条单源项）；环/槽表的原子机械（seqlock 写方
@@ -354,10 +358,31 @@ pub const TELEMETRY_RINGS_V1_RING_LEN: usize = 64;
 /// V1 几何：CPU 数（kernel `NCPUS` cross-const assert 同值钉死）。
 pub const TELEMETRY_RINGS_V1_CPUS: usize = 2;
 
+/// V2 几何：CPU 数（Wave 2BP 起 16 核全域；V1 op=2 保持 2 核 ABI 冻结，
+/// V2 走新 op 值 [`TELEMETRY_OP_RINGS_V2`]——同布局、版本 2、头自述
+/// `ring_cpus=16`）。
+pub const TELEMETRY_RINGS_V2_CPUS: usize = 16;
+
+/// V2 双族环快照头版本（布局与 V1 同形——32B 轻头；`version=2`、
+/// `ring_cpus=16` 是唯一差异）。
+pub const RINGS_SNAP_VER_V2: u32 = 2;
+
+/// op=7 双族环快照 V2（16 核全域读口——Wave 2BP 起；add-only 取号，
+/// 与 op=5/6 不撞）。
+pub const TELEMETRY_OP_RINGS_V2: u64 = 7;
+
 /// op=2 快照满载上界（**字面冻结**：32 头 + 4×24 段 + 2×64×24 切换 +
 /// 2×64×32 唤醒——不随 size_of 动；变长填充下实写由返回值自证，本值是
 /// 内核 stage 与调用方缓冲的容量下界参考）。
 pub const TELEMETRY_RINGS_MAX: usize = 7296;
+
+/// op=7 V2 快照满载上界（16 核全域：32 头 + 2×16×24 段 +
+/// 16×64×24 切换 + 16×64×32 唤醒；变长填充返回值自证，本值是内核
+/// stage 与调用方缓冲的容量下界参考）。
+pub const TELEMETRY_RINGS_V2_MAX: usize = core::mem::size_of::<RingsHdrV1>()
+    + 2 * TELEMETRY_RINGS_V2_CPUS * core::mem::size_of::<RingSegV1>()
+    + TELEMETRY_RINGS_V2_CPUS * TELEMETRY_RINGS_V1_RING_LEN
+        * (core::mem::size_of::<SwitchRec>() + core::mem::size_of::<WakeRec>());
 
 // ---- 头/段 LE 编解码纯函数（host 钉板 round-trip；kernel 装配与
 // berryctl 解析同引此单源。条目（SwitchRec/WakeRec）按域偏移 LE 手解/
@@ -765,8 +790,468 @@ pub fn procstat_hdr_read(buf: &[u8; 40]) -> ProcStatHdrV1 {
     }
 }
 
+// ---- 0x64 process_stats（CP-14 stats 查询面 v1——按进程聚合的运行账快照；
+// 56B 定宽单记录。CPU/切换/唤醒/能耗四域先落，内存域 v1 恒 0 留窗
+//（per-process VMO 聚合面归后续刀）；`rsv` 全零。编码/解码与尺寸常量
+// 单源在此，内核派发与 berry-sys 包装同引——add-only 扩路 = 尾追新版本
+// 域或取新号，禁改旧结构）----
+
+/// 0x64 `process_stats` 出参版本（v1）。
+pub const PROCESS_STATS_VER: u32 = 1;
+
+/// 0x64 `process_stats` 出参字节数（v1 = 56B——`repr(C)` 8B 对齐整）。
+pub const PROCESS_STATS_BYTES: usize = 56;
+
+/// 按进程聚合的运行账快照（0x64 `process_stats` 出参——`#[repr(C)]` 56B 定宽）。
+///
+/// 字段面：
+/// - `version`：= [`PROCESS_STATS_VER`]（消费方按此走读，add-only 扩路锚）；
+/// - `live_threads`：进程当前活线程数（Process.live_threads 原样透出）；
+/// - `cpu_ticks`：该进程全体在役任务的累计在核 CNTVCT 周期（Task.cpu_ticks
+///   Σ——「在跑段未结算 = 诚实上界」口径与 op=4 行级一致；ns 换算归消费方）；
+/// - `switches`：累计让出 CPU 次数（Task.switches Σ——五形全计）；
+/// - `wakes`：累计唤醒次数（Task.wakes Σ——Signaled+Timeout 双因合计）；
+/// - `energy_uj`：累计物理能耗（Task.energy_uj Σ——Scheduler v2.1 能耗
+///   归因账；QEMU 无 PMU 时恒 0，真机起有数）；
+/// - `mem_bytes`：本表在册 VMO 的**去重后已提交字节和**（duplicate/别名
+///   槽按 ObjRef 指针去重；MMIO 窗口恒全量已提交；匿名/连续账按
+///   `slot_pfn != 0` 计——Wave 2CR 起有数）；
+/// - `rsv`：保留零（add-only 扩路锚）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct ProcessStatsV1 {
+    /// 版本（= [`PROCESS_STATS_VER`]）。
+    pub version: u32,
+    /// 进程当前活线程数。
+    pub live_threads: u32,
+    /// 累计在核 CNTVCT 周期（Σ Task.cpu_ticks）。
+    pub cpu_ticks: u64,
+    /// 累计让出 CPU 次数（Σ Task.switches）。
+    pub switches: u64,
+    /// 累计唤醒次数（Σ Task.wakes）。
+    pub wakes: u64,
+    /// 累计物理能耗（Σ Task.energy_uj；QEMU 恒 0）。
+    pub energy_uj: u64,
+    /// 本表在册 VMO 的去重后已提交字节和（Wave 2CR 起有数）。
+    pub mem_bytes: u64,
+    /// 保留零。
+    pub rsv: u64,
+}
+const _: () = assert!(core::mem::size_of::<ProcessStatsV1>() == 56);
+const _: () = assert!(core::mem::align_of::<ProcessStatsV1>() == 8);
+
+/// 56B LE 编码（[`ProcessStatsV1`] → 字节流；数据域恰 56B 整无垫）。
+pub fn process_stats_write(s: &ProcessStatsV1, out: &mut [u8; 56]) {
+    out[0..4].copy_from_slice(&s.version.to_le_bytes());
+    out[4..8].copy_from_slice(&s.live_threads.to_le_bytes());
+    out[8..16].copy_from_slice(&s.cpu_ticks.to_le_bytes());
+    out[16..24].copy_from_slice(&s.switches.to_le_bytes());
+    out[24..32].copy_from_slice(&s.wakes.to_le_bytes());
+    out[32..40].copy_from_slice(&s.energy_uj.to_le_bytes());
+    out[40..48].copy_from_slice(&s.mem_bytes.to_le_bytes());
+    out[48..56].copy_from_slice(&s.rsv.to_le_bytes());
+}
+
+/// 56B LE 解码（字节流 → [`ProcessStatsV1`]；字段合法性归调用方）。
+pub fn process_stats_read(buf: &[u8; 56]) -> ProcessStatsV1 {
+    ProcessStatsV1 {
+        version: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+        live_threads: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+        cpu_ticks: u64::from_le_bytes([
+            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        ]),
+        switches: u64::from_le_bytes([
+            buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+        ]),
+        wakes: u64::from_le_bytes([
+            buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+        ]),
+        energy_uj: u64::from_le_bytes([
+            buf[32], buf[33], buf[34], buf[35], buf[36], buf[37], buf[38], buf[39],
+        ]),
+        mem_bytes: u64::from_le_bytes([
+            buf[40], buf[41], buf[42], buf[43], buf[44], buf[45], buf[46], buf[47],
+        ]),
+        rsv: u64::from_le_bytes([
+            buf[48], buf[49], buf[50], buf[51], buf[52], buf[53], buf[54], buf[55],
+        ]),
+    }
+}
+
 // ---- W3-Q81：环读面（双流 vct 归并/帽律）分模块——见 ringmerge.rs ----
 pub mod ringmerge;
+
+// ---- 开机双模式（契约 2026-11-30 §6.2）：0x84 op=5 klog 跟随读、op=6 开机
+// 事件环读——op 号、缓冲头形状、记录编解码与两段纯算法单源（内核派发与
+// berry-sys 包装同引；HAL `klog_ring::read_since` 只留原子读壳，算法在此
+// host 钉板）。add-only 取号：op=5 归滚日志模式（design-verbose-plumbing-v2
+// §3.2）、op=6 归事件环读口（design-arch-v2 §2.2），两稿不撞号。----
+
+/// 5 = klog 跟随读（游标在调用方缓冲头里进出；不丢热尾、只拷增量）。
+pub const TELEMETRY_OP_KLOGFOLLOW: u64 = 5;
+/// 6 = 开机事件环读（游标在 16B 头里进出，其后 `BootRec` 数组）。
+pub const TELEMETRY_OP_BOOTEV: u64 = 6;
+
+/// op=5 缓冲头字节数。契约文本写「40 字节」但同句字段表
+/// `cur0 u64, cur1 u64, pos0 u64, pos1 u64, gap u32, n0 u32, n1 u32, rsv u32`
+/// 之和是 48——**按字段表落 48**，本常量是唯一事实源（消费方一律引它，别手抄）。
+pub const KLOG_FOLLOW_HDR: usize = 48;
+/// op=5 的环数（每 CPU 一环——HAL `KLOG_NCPUS` 同值）。
+pub const KLOG_FOLLOW_CPUS: usize = 2;
+
+/// op=8 = klog 跟随读 V2（16 核全域——Wave 2BR 起；add-only 取号）。
+pub const TELEMETRY_OP_KLOGFOLLOW_V2: u64 = 8;
+
+/// op=8 的环数（V2 全域 16 核）。
+pub const KLOG_FOLLOW_CPUS_V2: usize = 16;
+
+/// op=8 缓冲头字节数（V2——`cur/pos/n` 各 16 槽 + gap/rsv）。
+pub const KLOG_FOLLOW_V2_HDR: usize = 328;
+
+/// op=8 一次的数据上限（16 环 × 16 KiB）。
+pub const KLOG_FOLLOW_V2_MAX: usize = KLOG_FOLLOW_CPUS_V2 * 16 * 1024;
+
+/// op=5 缓冲头（`#[repr(C)]` 48B 定宽）。调用方填 `cur*`（首次填 0 = 从环尾
+/// 最新处开始）；内核回填 `pos*`（Acquire 快照）、`n*`（实拷字节）、`gap`
+/// （bit i = 第 i 环游标落后超过环长、从最旧一条起给）；数据紧随其后按 CPU 序
+/// （先 CPU0 的 `n0` 字节、再 CPU1 的 `n1` 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KlogFollowHdr {
+    /// 调用方游标（进：上次返回的 `pos*`，首次 0；出：本次数据末尾 = 新游标）。
+    pub cur: [u64; KLOG_FOLLOW_CPUS],
+    /// 环写位快照（出）。
+    pub pos: [u64; KLOG_FOLLOW_CPUS],
+    /// gap 旗（出，bit i = 第 i 环）。
+    pub gap: u32,
+    /// 第 i 环实拷字节数（出）。
+    pub n: [u32; KLOG_FOLLOW_CPUS],
+    /// 保留零。
+    pub rsv: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<KlogFollowHdr>() == KLOG_FOLLOW_HDR);
+    assert!(core::mem::offset_of!(KlogFollowHdr, cur) == 0);
+    assert!(core::mem::offset_of!(KlogFollowHdr, pos) == 16);
+    assert!(core::mem::offset_of!(KlogFollowHdr, gap) == 32);
+    assert!(core::mem::offset_of!(KlogFollowHdr, n) == 36);
+    assert!(core::mem::offset_of!(KlogFollowHdr, rsv) == 44);
+};
+
+/// op=5 头写（LE）。
+pub fn klog_follow_hdr_write(h: &KlogFollowHdr, out: &mut [u8; KLOG_FOLLOW_HDR]) {
+    for i in 0..KLOG_FOLLOW_CPUS {
+        out[i * 8..i * 8 + 8].copy_from_slice(&h.cur[i].to_le_bytes());
+        out[16 + i * 8..16 + i * 8 + 8].copy_from_slice(&h.pos[i].to_le_bytes());
+        out[36 + i * 4..36 + i * 4 + 4].copy_from_slice(&h.n[i].to_le_bytes());
+    }
+    out[32..36].copy_from_slice(&h.gap.to_le_bytes());
+    out[44..48].copy_from_slice(&h.rsv.to_le_bytes());
+}
+
+/// op=5 头读（LE）。
+pub fn klog_follow_hdr_read(buf: &[u8; KLOG_FOLLOW_HDR]) -> KlogFollowHdr {
+    let rd64 = |o: usize| {
+        u64::from_le_bytes([
+            buf[o], buf[o + 1], buf[o + 2], buf[o + 3], buf[o + 4], buf[o + 5], buf[o + 6], buf[o + 7],
+        ])
+    };
+    let rd32 = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+    KlogFollowHdr {
+        cur: [rd64(0), rd64(8)],
+        pos: [rd64(16), rd64(24)],
+        gap: rd32(32),
+        n: [rd32(36), rd32(40)],
+        rsv: rd32(44),
+    }
+}
+
+/// op=8 缓冲头（V2——16 核全域；`#[repr(C)]` 328B 定宽）。字段语义与
+/// [`KlogFollowHdr`] 同构，只是 `cur/pos/n` 各 16 槽。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KlogFollowHdrV2 {
+    /// 调用方游标（进：上次返回的 `pos*`，首次 0；出：本次数据末尾 = 新游标）。
+    pub cur: [u64; KLOG_FOLLOW_CPUS_V2],
+    /// 环写位快照（出）。
+    pub pos: [u64; KLOG_FOLLOW_CPUS_V2],
+    /// gap 旗（出，bit i = 第 i 环）。
+    pub gap: u32,
+    /// 第 i 环实拷字节数（出）。
+    pub n: [u32; KLOG_FOLLOW_CPUS_V2],
+    /// 保留零。
+    pub rsv: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<KlogFollowHdrV2>() == KLOG_FOLLOW_V2_HDR);
+    assert!(core::mem::offset_of!(KlogFollowHdrV2, cur) == 0);
+    assert!(core::mem::offset_of!(KlogFollowHdrV2, pos) == 128);
+    assert!(core::mem::offset_of!(KlogFollowHdrV2, gap) == 256);
+    assert!(core::mem::offset_of!(KlogFollowHdrV2, n) == 260);
+    assert!(core::mem::offset_of!(KlogFollowHdrV2, rsv) == 324);
+};
+
+/// op=8 头写（LE）。
+pub fn klog_follow_hdr_v2_write(h: &KlogFollowHdrV2, out: &mut [u8; KLOG_FOLLOW_V2_HDR]) {
+    for i in 0..KLOG_FOLLOW_CPUS_V2 {
+        out[i * 8..i * 8 + 8].copy_from_slice(&h.cur[i].to_le_bytes());
+        out[128 + i * 8..128 + i * 8 + 8].copy_from_slice(&h.pos[i].to_le_bytes());
+        out[260 + i * 4..260 + i * 4 + 4].copy_from_slice(&h.n[i].to_le_bytes());
+    }
+    out[256..260].copy_from_slice(&h.gap.to_le_bytes());
+    out[324..328].copy_from_slice(&h.rsv.to_le_bytes());
+}
+
+/// op=8 头读（LE）。
+pub fn klog_follow_hdr_v2_read(buf: &[u8; KLOG_FOLLOW_V2_HDR]) -> KlogFollowHdrV2 {
+    let rd64 = |o: usize| {
+        u64::from_le_bytes([
+            buf[o], buf[o + 1], buf[o + 2], buf[o + 3], buf[o + 4], buf[o + 5], buf[o + 6], buf[o + 7],
+        ])
+    };
+    let rd32 = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+    let mut cur = [0u64; KLOG_FOLLOW_CPUS_V2];
+    let mut pos = [0u64; KLOG_FOLLOW_CPUS_V2];
+    let mut n = [0u32; KLOG_FOLLOW_CPUS_V2];
+    for i in 0..KLOG_FOLLOW_CPUS_V2 {
+        cur[i] = rd64(i * 8);
+        pos[i] = rd64(128 + i * 8);
+        n[i] = rd32(260 + i * 4);
+    }
+    KlogFollowHdrV2 {
+        cur,
+        pos,
+        gap: rd32(256),
+        n,
+        rsv: rd32(324),
+    }
+}
+
+/// klog 跟随读单环纯算法（HAL `klog_ring::read_since` 的判定段）：
+/// - `buf` = 环槽（`buf.len()` = 环长 SIZE），`pos` = Acquire 读到的写位快照，
+///   `cur` = 调用方游标，`out` = 本次可写槽；
+/// - `cur == 0` = 首读：从环尾最新处开始——不拷、新游标 = `pos`、无 gap；
+/// - `cur > pos`（调用方乱填或写位回卷）：同首读对齐到 `pos`；
+/// - `pos − cur > SIZE`（落后超过环长）：置 gap，从 `pos − SIZE` 起；
+/// - 拷 `[cur, pos)`，装不下的尾部留下一轮（`new_cur` 随实拷前进）。
+///
+/// 返回 `(new_cur, n, gap)`。**不丢热尾**（与 op=0 的 128B 热尾丢弃相对）：
+/// 读者与写者并发最坏读到半行，行切分归读者（`feed` 只认到最后一个 `\n`
+/// 的完整行）。撕裂窗 = 写者 `fetch_add` 分槽到落字之间的几条指令。
+pub mod klog_follow {
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    /// 纯区间规划单源：返回 `(start, take, gap)` 或早退 `(new_cur, 0, false)`。
+    #[inline]
+    fn plan(size: usize, pos: usize, cur: usize, out_len: usize) -> Result<(usize, usize, bool), (usize, usize, bool)> {
+        if size == 0 {
+            return Err((cur, 0, false));
+        }
+        if cur == 0 || cur > pos {
+            return Err((pos, 0, false));
+        }
+        let mut start = cur;
+        let mut gap = false;
+        if pos - start > size {
+            start = pos - size;
+            gap = true;
+        }
+        let take = (pos - start).min(out_len);
+        Ok((start, take, gap))
+    }
+
+    /// 单环跟读（普通字节切片形，host 测试与纯内存消费）。
+    pub fn read_since(buf: &[u8], pos: usize, cur: usize, out: &mut [u8]) -> (usize, usize, bool) {
+        let size = buf.len();
+        let (start, take, gap) = match plan(size, pos, cur, out.len()) {
+            Ok(v) => v,
+            Err(early) => return early,
+        };
+        for i in 0..take {
+            out[i] = buf[(start + i) % size];
+        }
+        (start + take, take, gap)
+    }
+
+    /// 单环跟读（Wave 0 原子字节切片形——供 HAL `klog_ring` 零 UB 消费，与
+    /// [`read_since`] 共用同一区间规划单源 [`plan`]）。
+    pub fn read_since_atomic(
+        buf: &[AtomicU8],
+        pos: usize,
+        cur: usize,
+        out: &mut [u8],
+    ) -> (usize, usize, bool) {
+        let size = buf.len();
+        let (start, take, gap) = match plan(size, pos, cur, out.len()) {
+            Ok(v) => v,
+            Err(early) => return early,
+        };
+        for i in 0..take {
+            out[i] = buf[(start + i) % size].load(Ordering::Relaxed);
+        }
+        (start + take, take, gap)
+    }
+}
+
+/// op=6 缓冲头 16B（LE）：`cursor u64` + 8 字节保留零；其后 `BootRec` 数组。
+pub const BOOT_EV_HDR: usize = 16;
+/// 内核开机事件环长（契约 §6.2：一页内 256 条）。
+pub const BOOT_EV_RING: usize = 256;
+/// 单条记录 16B。
+pub const BOOT_EV_REC: usize = 16;
+/// op=6 满载上界：头 + 整环。
+pub const BOOT_EV_CAP: usize = BOOT_EV_HDR + BOOT_EV_RING * BOOT_EV_REC;
+
+/// 开机事件记录（`#[repr(C)]` 16B：`id u32, arg u32, t_ns u64`——`t_ns` =
+/// `ticks_to_ns(cntvct())`，装载器转录记录按内核入口锚回推到同一钟）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootRec {
+    pub id: u32,
+    pub arg: u32,
+    pub t_ns: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<BootRec>() == BOOT_EV_REC);
+    assert!(core::mem::offset_of!(BootRec, id) == 0);
+    assert!(core::mem::offset_of!(BootRec, arg) == 4);
+    assert!(core::mem::offset_of!(BootRec, t_ns) == 8);
+    assert!(BOOT_EV_CAP == 16 + 256 * 16);
+};
+
+/// 单条记录写（LE）。
+pub fn boot_rec_write(r: &BootRec, out: &mut [u8; BOOT_EV_REC]) {
+    out[0..4].copy_from_slice(&r.id.to_le_bytes());
+    out[4..8].copy_from_slice(&r.arg.to_le_bytes());
+    out[8..16].copy_from_slice(&r.t_ns.to_le_bytes());
+}
+
+/// 单条记录读（LE）。
+pub fn boot_rec_read(buf: &[u8; BOOT_EV_REC]) -> BootRec {
+    BootRec {
+        id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+        arg: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+        t_ns: u64::from_le_bytes([
+            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        ]),
+    }
+}
+
+/// op=6 头写：游标 + 保留零。
+pub fn boot_ev_hdr_write(cursor: u64, out: &mut [u8; BOOT_EV_HDR]) {
+    out[0..8].copy_from_slice(&cursor.to_le_bytes());
+    out[8..16].fill(0);
+}
+
+/// op=6 头读（游标）。
+pub fn boot_ev_hdr_read(buf: &[u8; BOOT_EV_HDR]) -> u64 {
+    u64::from_le_bytes([
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+    ])
+}
+
+/// 开机事件环读的区间判定（内核 op=6 臂的纯段）：`cur` = 调用方游标，
+/// `pos` = 环写位快照（累计条数），`cap_recs` = 余量装得下的条数。
+/// 返回 `(start, n, gap)`——从 `start` 起给 `n` 条；游标落后超过环长从最老
+/// 一条起给并置 gap；`cur ≥ pos` 无新记录（n = 0，游标不动）。
+pub mod boot_ring {
+    /// 区间判定（见模块注）。
+    pub fn read(cur: usize, pos: usize, cap_recs: usize) -> (usize, usize, bool) {
+        if pos <= cur {
+            return (cur, 0, false);
+        }
+        let mut start = cur;
+        let mut gap = false;
+        if pos - start > super::BOOT_EV_RING {
+            start = pos - super::BOOT_EV_RING;
+            gap = true;
+        }
+        let n = (pos - start).min(cap_recs);
+        (start, n, gap)
+    }
+}
+
+// ---- 阶段词表（契约 §6.1——**单源 `berry-bootprogress::BootStage`**；本 crate 放
+// 号常量供内核打点与读口解码，值与词表同值、host 钉板；语义与剖面归
+// bootprogress）----
+
+/// 1 LOADER_DISPLAY：GOP 枚举完、几何定了（内核转录 `loader_ms[0]`）。
+pub const STAGE_LOADER_DISPLAY: u32 = 1;
+/// 2 LOADER_FRAME0：第 0 帧画好、ramfb 编程完。
+pub const STAGE_LOADER_FRAME0: u32 = 2;
+/// 3 LOADER_KERNEL：KERNEL.ELF 读完。
+pub const STAGE_LOADER_KERNEL: u32 = 3;
+/// 4 LOADER_INITRD：INITRD.BIN 读完。
+pub const STAGE_LOADER_INITRD: u32 = 4;
+/// 5 LOADER_LOAD：解析、装载、mmap、EBS。
+pub const STAGE_LOADER_LOAD: u32 = 5;
+/// 装载器五段（转录序 = `loader_ms[0..5]`）。
+pub const STAGE_LOADER_ALL: [u32; 5] = [1, 2, 3, 4, 5];
+/// 10 KERNEL_ENTRY：`rust_main` 入口。
+pub const STAGE_KERNEL_ENTRY: u32 = 10;
+/// 11 KERNEL_MM：`mm::init` 后。
+pub const STAGE_KERNEL_MM: u32 = 11;
+/// 12 KERNEL_FB：显示几何定局（`FB ok`）。
+pub const STAGE_KERNEL_FB: u32 = 12;
+/// 13 KERNEL_ROOTFS：`ROOTFS ok`。
+pub const STAGE_KERNEL_ROOTFS: u32 = 13;
+/// 14 KERNEL_SCHED：`sched::init` 后。
+pub const STAGE_KERNEL_SCHED: u32 = 14;
+/// 15 KERNEL_SVCMGR：svcmgr 起立后。
+pub const STAGE_KERNEL_SVCMGR: u32 = 15;
+/// 30 KTEST_SELFTEST：ktest 形才有（`ktest done`；生产形剖面里权重为零）。
+pub const STAGE_KTEST_SELFTEST: u32 = 30;
+/// 20 SYS_VBLK：vblk 就绪。
+pub const STAGE_SYS_VBLK: u32 = 20;
+/// 21 SYS_GUIFBD：扫描输出接通、开机面开始整形。
+pub const STAGE_SYS_GUIFBD: u32 = 21;
+/// 22 SYS_WMD：gui-wmd 就绪。
+pub const STAGE_SYS_WMD: u32 = 22;
+/// 23 SYS_INPUTD：gui-inputd 就绪。
+pub const STAGE_SYS_INPUTD: u32 = 23;
+/// 24 SYS_FS：fsmgr 拉起（spawned 非 ready）。
+pub const STAGE_SYS_FS: u32 = 24;
+/// 25 LAUNCH_SPAWN：启动器进程入口。
+pub const STAGE_LAUNCH_SPAWN: u32 = 25;
+/// 26 LAUNCH_READY：字库、图标、布局就绪。
+pub const STAGE_LAUNCH_READY: u32 = 26;
+/// 27 LAUNCH_ROUTE：路由与表订阅完成。
+pub const STAGE_LAUNCH_ROUTE: u32 = 27;
+/// 28 DESKTOP：桌面首帧已呈现（终态，1000 只由它置）。
+pub const STAGE_DESKTOP: u32 = 28;
+
+/// 词表内的号（内核 `bootface::post` 的丢弃判据——号不在词表里丢弃并计数）。
+pub fn stage_known(id: u32) -> bool {
+    matches!(id, 1..=5 | 10..=15 | 20..=28 | 30)
+}
+
+/// 用户态可投递的阶段（20..=28——契约 §6.2 投递门的 `-EINVAL` 面）。
+pub fn stage_user_postable(id: u32) -> bool {
+    (20..=28).contains(&id)
+}
+
+/// 缺省跨度表的**段末千分率**（design-arch-v2 §2.1——装载器加内核纪元
+/// 0..390 / 390..440；用户态段的剖面归 `berry-bootprogress`）。内核建
+/// fbinfo 页时按它把「内核纪元末真值」写进第 11 域；`None` = 非内核侧段。
+pub fn stage_end_permille(id: u32) -> Option<u16> {
+    Some(match id {
+        1 => 10,
+        2 => 60,
+        3 => 200,
+        4 => 370,
+        5 => 390,
+        10 => 400,
+        11 => 405,
+        12 => 410,
+        13 => 425,
+        14 => 432,
+        15 => 440,
+        _ => return None,
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -1056,18 +1541,44 @@ mod tests {
     #[test]
     fn telemetry_op_quint_distinct() {
         assert_eq!(TELEMETRY_OP_PROCSTAT, 4);
+        assert_eq!(TELEMETRY_OP_KLOGFOLLOW, 5);
+        assert_eq!(TELEMETRY_OP_BOOTEV, 6);
+        assert_eq!(TELEMETRY_OP_RINGS_V2, 7);
+        assert_eq!(TELEMETRY_OP_KLOGFOLLOW_V2, 8);
         let quint = [
             TELEMETRY_OP_KLOG,
             TELEMETRY_OP_MEMSTAT,
             TELEMETRY_OP_RINGS,
             TELEMETRY_OP_WSRC,
             TELEMETRY_OP_PROCSTAT,
+            TELEMETRY_OP_KLOGFOLLOW,
+            TELEMETRY_OP_BOOTEV,
+            TELEMETRY_OP_RINGS_V2,
+            TELEMETRY_OP_KLOGFOLLOW_V2,
         ];
         for i in 0..quint.len() {
             for j in i + 1..quint.len() {
                 assert_ne!(quint[i], quint[j], "op 值撞号（{i} vs {j}）");
             }
         }
+    }
+
+    /// Wave 2BP：op=7 双族环快照 V2 常量钉板（add-only 取号 + 16 核全域
+    /// + V2 头版本 + 满载上界算术）。
+    #[test]
+    fn telemetry_rings_v2_constants_pinned() {
+        assert_eq!(TELEMETRY_OP_RINGS_V2, 7, "op=7（add-only 取号）");
+        assert_eq!(RINGS_SNAP_VER_V2, 2, "V2 头版本");
+        assert_eq!(TELEMETRY_RINGS_V2_CPUS, 16, "V2 = 16 核全域");
+        // 满载上界算术钉板：32 头 + 32 段 + 16×64×24 切换 + 16×64×32 唤醒。
+        assert_eq!(
+            TELEMETRY_RINGS_V2_MAX,
+            32 + 32 * 24 + 16 * 64 * 24 + 16 * 64 * 32,
+            "V2 满载上界 = 58144B"
+        );
+        // V1 ABI 冻结面不受 V2 影响（op=2 仍 2 核 / 7296B）。
+        assert_eq!(TELEMETRY_RINGS_V1_CPUS, 2);
+        assert_eq!(TELEMETRY_RINGS_MAX, 7296);
     }
 
     /// SwitchRec 形状钉板：size == 24、字段偏移字面 vct@0/prev@8/next@12/
@@ -1448,5 +1959,263 @@ mod tests {
         };
         assert_eq!(h.rec_size as usize, core::mem::size_of::<ProcStatRecV1>());
         assert_eq!(h.hdr_bytes as usize, core::mem::size_of::<ProcStatHdrV1>());
+    }
+
+    /// 0x64 `process_stats`：56B 定宽形状 + LE 编解码 round-trip
+    ///（kernel 装配 ↔ berry-sys/berryctl 解析同一具——字段序/字节序即 ABI 面）。
+    #[test]
+    fn process_stats_shape_and_codec() {
+        assert_eq!(PROCESS_STATS_VER, 1);
+        assert_eq!(PROCESS_STATS_BYTES, 56);
+        assert_eq!(core::mem::size_of::<ProcessStatsV1>(), 56);
+        // 偏移钉板（repr(C) 无垫：u32×2 + u64×6 = 56B 整）。
+        assert_eq!(core::mem::offset_of!(ProcessStatsV1, version), 0);
+        assert_eq!(core::mem::offset_of!(ProcessStatsV1, live_threads), 4);
+        assert_eq!(core::mem::offset_of!(ProcessStatsV1, cpu_ticks), 8);
+        assert_eq!(core::mem::offset_of!(ProcessStatsV1, switches), 16);
+        assert_eq!(core::mem::offset_of!(ProcessStatsV1, wakes), 24);
+        assert_eq!(core::mem::offset_of!(ProcessStatsV1, energy_uj), 32);
+        assert_eq!(core::mem::offset_of!(ProcessStatsV1, mem_bytes), 40);
+        assert_eq!(core::mem::offset_of!(ProcessStatsV1, rsv), 48);
+
+        let s = ProcessStatsV1 {
+            version: PROCESS_STATS_VER,
+            live_threads: 3,
+            cpu_ticks: 0x0123_4567_89ab_cdef,
+            switches: 7,
+            wakes: 11,
+            energy_uj: 0xfeed_face_dead_f00d,
+            mem_bytes: 0,
+            rsv: 0,
+        };
+        let mut raw = [0xffu8; 56];
+        process_stats_write(&s, &mut raw);
+        // LE 抽查（低字节在前）。
+        assert_eq!(raw[0], 1, "version=1 的 LE 首字节");
+        assert_eq!(raw[4], 3, "live_threads=3 的 LE 首字节");
+        assert_eq!(raw[8], 0xef, "cpu_ticks 低字节在前（LE）");
+        assert_eq!(raw[16], 7, "switches=7 的 LE 首字节");
+        assert_eq!(raw[24], 11, "wakes=11 的 LE 首字节");
+        assert_eq!(raw[32], 0x0d, "energy_uj 低字节在前（LE）");
+        assert_eq!(&raw[40..48], &0u64.to_le_bytes(), "mem_bytes v1 恒 0");
+        assert_eq!(&raw[48..56], &0u64.to_le_bytes(), "rsv 恒 0");
+        assert_eq!(process_stats_read(&raw), s, "round-trip 恒等");
+    }
+
+    // ---- 开机双模式：op=5 头形状/编解码 + 跟读算法（撕裂行、gap、静默后读到
+    // 末行）；op=6 记录编解码 + 环读区间；阶段词表与段末千分率 ----
+
+    #[test]
+    fn klog_follow_hdr_shape_and_codec() {
+        assert_eq!(KLOG_FOLLOW_HDR, 48);
+        assert_eq!(core::mem::size_of::<KlogFollowHdr>(), 48);
+        assert_eq!(KLOG_FOLLOW_CPUS, 2);
+        let h = KlogFollowHdr {
+            cur: [0x1111_2222_3333_4444, 5],
+            pos: [0x5555_6666_7777_8888, 9],
+            gap: 0b10,
+            n: [12, 345],
+            rsv: 0,
+        };
+        let mut raw = [0u8; 48];
+        klog_follow_hdr_write(&h, &mut raw);
+        // 偏移钉板：cur@0/8、pos@16/24、gap@32、n@36/40、rsv@44（全 LE）。
+        assert_eq!(&raw[0..8], &0x1111_2222_3333_4444u64.to_le_bytes());
+        assert_eq!(&raw[24..32], &9u64.to_le_bytes());
+        assert_eq!(&raw[32..36], &2u32.to_le_bytes());
+        assert_eq!(&raw[36..40], &12u32.to_le_bytes());
+        assert_eq!(&raw[40..44], &345u32.to_le_bytes());
+        assert_eq!(klog_follow_hdr_read(&raw), h);
+    }
+
+    /// Wave 2BR：op=8 klog 跟随读 V2 头形状/编解码（16 核全域）。
+    #[test]
+    fn klog_follow_hdr_v2_shape_and_codec() {
+        assert_eq!(TELEMETRY_OP_KLOGFOLLOW_V2, 8, "op=8（add-only 取号）");
+        assert_eq!(KLOG_FOLLOW_CPUS_V2, 16, "V2 = 16 核全域");
+        assert_eq!(KLOG_FOLLOW_V2_HDR, 328, "V2 头 328B");
+        assert_eq!(KLOG_FOLLOW_V2_MAX, 16 * 16 * 1024, "V2 满载 256KiB");
+        assert_eq!(core::mem::size_of::<KlogFollowHdrV2>(), 328);
+        let mut cur = [0u64; 16];
+        let mut pos = [0u64; 16];
+        let mut n = [0u32; 16];
+        for i in 0..16 {
+            cur[i] = 0x1000_0000_0000_0000u64 + i as u64;
+            pos[i] = 0x2000_0000_0000_0000u64 + i as u64;
+            n[i] = 0x0300_0000u32 + i as u32;
+        }
+        let h = KlogFollowHdrV2 {
+            cur,
+            pos,
+            gap: 0b1010_1010_1010_1010,
+            n,
+            rsv: 0,
+        };
+        let mut raw = [0u8; 328];
+        klog_follow_hdr_v2_write(&h, &mut raw);
+        // 抽查偏移钉板：cur[0]@0、cur[15]@120、pos[0]@128、pos[15]@248、
+        // gap@256、n[0]@260、n[15]@320、rsv@324（全 LE）。
+        assert_eq!(&raw[0..8], &cur[0].to_le_bytes());
+        assert_eq!(&raw[120..128], &cur[15].to_le_bytes());
+        assert_eq!(&raw[128..136], &pos[0].to_le_bytes());
+        assert_eq!(&raw[248..256], &pos[15].to_le_bytes());
+        assert_eq!(&raw[256..260], &0b1010_1010_1010_1010u32.to_le_bytes());
+        assert_eq!(&raw[260..264], &n[0].to_le_bytes());
+        assert_eq!(&raw[316..320], &n[14].to_le_bytes());
+        assert_eq!(&raw[320..324], &n[15].to_le_bytes());
+        assert_eq!(&raw[324..328], &0u32.to_le_bytes());
+        assert_eq!(klog_follow_hdr_v2_read(&raw), h);
+    }
+
+    /// 跟读算法：按字节模拟一个 16 字节的环（写者 pos 推进 + 覆盖），
+    /// 读者按 read_since 取段；三用例 + 撕裂行。
+    #[test]
+    fn klog_follow_read_since_cases() {
+        const SZ: usize = 16;
+        let mut ring = [0u8; SZ];
+        let mut pos = 0usize;
+        let put = |s: &[u8], ring: &mut [u8; SZ], pos: &mut usize| {
+            for &b in s {
+                ring[*pos % SZ] = b;
+                *pos += 1;
+            }
+        };
+        // 1) 首读（cur=0）：不拷、新游标对齐到 pos、无 gap。
+        put(b"hello\n", &mut ring, &mut pos);
+        let mut out = [0u8; 64];
+        assert_eq!(klog_follow::read_since(&ring, pos, 0, &mut out), (6, 0, false));
+        // 2) 正常增量：自 cur 起拷到 pos（含末行全部字节——「静默后读到末行」）。
+        put(b"world\n", &mut ring, &mut pos);
+        let (cur, n, gap) = klog_follow::read_since(&ring, pos, 6, &mut out);
+        assert_eq!((cur, n, gap), (12, 6, false));
+        assert_eq!(&out[..n], b"world\n");
+        // 写者静默后再读：无新字节，游标不动。
+        assert_eq!(klog_follow::read_since(&ring, pos, 12, &mut out), (12, 0, false));
+        // 3) 回绕后增量：环内 [cur, pos) 跨过槽 0 边界也按旧→新拼出。
+        put(b"abcdefgh", &mut ring, &mut pos); // pos=20，槽 12..15 + 0..3
+        let (cur, n, gap) = klog_follow::read_since(&ring, pos, 12, &mut out);
+        assert_eq!((cur, n, gap), (20, 8, false));
+        assert_eq!(&out[..n], b"abcdefgh");
+        // 4) gap：游标落后超过环长 → 从 pos−SIZE 起、置 gap、恰拷 SIZE 字节。
+        put(b"0123456789abcdef0123", &mut ring, &mut pos); // pos=40
+        let (cur, n, gap) = klog_follow::read_since(&ring, pos, 5, &mut out);
+        assert_eq!((cur, n, gap), (40, SZ, true));
+        assert_eq!(&out[..n], &ring[(40 - SZ) % SZ..].iter().chain(ring[..40 % SZ].iter()).copied().collect::<Vec<u8>>());
+        // 5) 容量不足：只拷装得下的，新游标随实拷前进（尾部留下一轮）。
+        let mut small = [0u8; 4];
+        let (cur, n, gap) = klog_follow::read_since(&ring, pos, 20, &mut small);
+        assert_eq!((cur, n, gap), (28, 4, true)); // 20 落后 20 字节 > 16 → gap，从 24 起拷 4 → 新游标 28
+        let mut small = [0u8; 4];
+        assert_eq!(klog_follow::read_since(&ring, pos, 36, &mut small), (40, 4, false));
+        // 6) 乱填游标（cur > pos）：对齐到 pos，不拷不 gap。
+        assert_eq!(klog_follow::read_since(&ring, pos, 100, &mut out), (pos, 0, false));
+        // 7) 撕裂行：写者写到半行时读者读到的就是半行（尾部留给下一轮拼接）。
+        let mut r2 = [0u8; SZ];
+        let mut p2 = 0usize;
+        put(b"line1\nlin", &mut r2, &mut p2);
+        let (c, n, _) = klog_follow::read_since(&r2, p2, 0, &mut out);
+        assert_eq!((c, n), (p2, 0));
+        put(b"e2\n", &mut r2, &mut p2);
+        let (_, n, _) = klog_follow::read_since(&r2, p2, c, &mut out);
+        assert_eq!(&out[..n], b"e2\n");
+        // 8) 零长环：不拷不 panic。
+        assert_eq!(klog_follow::read_since(&[], 5, 1, &mut out), (1, 0, false));
+    }
+
+    #[test]
+    fn klog_follow_read_since_atomic_matches_plain() {
+        use core::sync::atomic::{AtomicU8, Ordering};
+        const SZ: usize = 16;
+        let ring = [const { AtomicU8::new(0) }; SZ];
+        let mut plain = [0u8; SZ];
+        let mut pos = 0usize;
+        for &b in b"hello\nworld\nabcdefgh0123456789" {
+            ring[pos % SZ].store(b, Ordering::Relaxed);
+            plain[pos % SZ] = b;
+            pos += 1;
+        }
+        for &(cur, out_len) in &[(0usize, 32usize), (16, 32), (20, 8), (5, 32), (50, 32)] {
+            let mut out_a = vec![0u8; out_len];
+            let mut out_p = vec![0u8; out_len];
+            let ra = klog_follow::read_since_atomic(&ring, pos, cur, &mut out_a);
+            let rp = klog_follow::read_since(&plain, pos, cur, &mut out_p);
+            assert_eq!(ra, rp, "cur={} out_len={}", cur, out_len);
+            assert_eq!(out_a[..ra.1], out_p[..rp.1]);
+        }
+        let mut out_empty = [0u8; 4];
+        assert_eq!(klog_follow::read_since_atomic(&[], 5, 1, &mut out_empty), (1, 0, false));
+    }
+
+    #[test]
+    fn boot_rec_shape_and_codec() {
+        assert_eq!(BOOT_EV_HDR, 16);
+        assert_eq!(BOOT_EV_REC, 16);
+        assert_eq!(BOOT_EV_RING, 256);
+        assert_eq!(BOOT_EV_CAP, 4112);
+        assert_eq!(core::mem::size_of::<BootRec>(), 16);
+        let r = BootRec { id: 28, arg: 0xDEAD_BEEF, t_ns: 0x0123_4567_89AB_CDEF };
+        let mut raw = [0u8; 16];
+        boot_rec_write(&r, &mut raw);
+        assert_eq!(&raw[0..4], &28u32.to_le_bytes());
+        assert_eq!(&raw[4..8], &0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(&raw[8..16], &0x0123_4567_89AB_CDEFu64.to_le_bytes());
+        assert_eq!(boot_rec_read(&raw), r);
+        let mut h = [0xAAu8; 16];
+        boot_ev_hdr_write(0xFEDC_BA98_7654_3210, &mut h);
+        assert_eq!(boot_ev_hdr_read(&h), 0xFEDC_BA98_7654_3210);
+        assert_eq!(&h[8..16], &[0u8; 8], "保留域须写零");
+    }
+
+    #[test]
+    fn boot_ring_read_cases() {
+        // 无新记录：n=0、游标不动、无 gap。
+        assert_eq!(boot_ring::read(7, 7, 16), (7, 0, false));
+        assert_eq!(boot_ring::read(7, 3, 16), (7, 0, false));
+        // 正常增量。
+        assert_eq!(boot_ring::read(0, 5, 16), (0, 5, false));
+        assert_eq!(boot_ring::read(2, 9, 3), (2, 3, false));
+        // 落后超过环长且容量不足：从最老一条（pos−256=44）起给装得下的 10 条、置 gap。
+        assert_eq!(boot_ring::read(0, 300, 10), (44, 10, true));
+        // 落后超过环长：从最老一条（pos−256）起、置 gap。
+        assert_eq!(boot_ring::read(0, 257, 256), (1, 256, true));
+        assert_eq!(boot_ring::read(3, 300, 256), (44, 256, true));
+        // 恰好一环：不算 gap。
+        assert_eq!(boot_ring::read(4, 260, 256), (4, 256, false));
+    }
+
+    #[test]
+    fn stage_table_pinned() {
+        assert_eq!(STAGE_LOADER_ALL, [1, 2, 3, 4, 5]);
+        assert_eq!((STAGE_KERNEL_ENTRY, STAGE_KERNEL_MM, STAGE_KERNEL_FB), (10, 11, 12));
+        assert_eq!((STAGE_KERNEL_ROOTFS, STAGE_KERNEL_SCHED, STAGE_KERNEL_SVCMGR), (13, 14, 15));
+        assert_eq!(STAGE_KTEST_SELFTEST, 30);
+        assert_eq!((STAGE_SYS_VBLK, STAGE_SYS_GUIFBD, STAGE_SYS_WMD), (20, 21, 22));
+        assert_eq!((STAGE_SYS_INPUTD, STAGE_SYS_FS), (23, 24));
+        assert_eq!((STAGE_LAUNCH_SPAWN, STAGE_LAUNCH_READY, STAGE_LAUNCH_ROUTE, STAGE_DESKTOP), (25, 26, 27, 28));
+        // 词表：号段钉板，域外拒。
+        for id in 1..=5 {
+            assert!(stage_known(id), "id={id}");
+            assert!(!stage_user_postable(id));
+        }
+        for id in 10..=15 {
+            assert!(stage_known(id), "id={id}");
+            assert!(!stage_user_postable(id));
+        }
+        for id in 20..=28 {
+            assert!(stage_known(id) && stage_user_postable(id), "id={id}");
+        }
+        assert!(stage_known(30));
+        for id in [0u32, 6, 9, 16, 19, 29, 31, 100, u32::MAX] {
+            assert!(!stage_known(id), "id={id} 须域外");
+            assert!(!stage_user_postable(id), "id={id} 须不可投递");
+        }
+        // 段末千分率：单调递增，装载器纪元末 390、内核纪元末 440；用户态段无值。
+        let ids: Vec<u32> = STAGE_LOADER_ALL.to_vec().into_iter().chain(10..=15).collect();
+        let ends: Vec<u16> = ids.iter().filter_map(|&id| stage_end_permille(id)).collect();
+        assert_eq!(ends, vec![10, 60, 200, 370, 390, 400, 405, 410, 425, 432, 440]);
+        assert!(ends.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(stage_end_permille(30), None);
+        assert_eq!(stage_end_permille(20), None);
+        assert_eq!(stage_end_permille(28), None);
     }
 }

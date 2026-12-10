@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M5 6.5 H19 M10 6.5 V5.1 Q10 4.1 11 4.1 H13 Q14 4.1 14 5.1 V6.5" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M7 6.5 L7.8 18.5 A1.6 1.6 0 0 0 9.4 20 H14.6 A1.6 1.6 0 0 0 16.2 18.5 L17 6.5" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M10.3 10.1 V16.5 M13.7 10.1 V16.5" fill="none" stroke="#000000" stroke-width="1.6" stroke-linecap="round"/>
+  <!-- 删除：桶盖、桶身与两道竖线（纵向居中），线宽 2 与 1.6 -->
+</svg>

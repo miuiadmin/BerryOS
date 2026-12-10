@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "berry-bootprogress"
+version = "0.1.0"
+dependencies = [
+ "berry-splashlogo",
+]
+
+[[package]]
 name = "berry-crypto"
 version = "0.2.0"
 dependencies = [
@@ -11,6 +18,14 @@ dependencies = [
 
 [[package]]
 name = "berry-efi"
+version = "0.2.0"
+
+[[package]]
+name = "berry-fwcfgface"
+version = "0.2.0"
+
+[[package]]
+name = "berry-gpuproto"
 version = "0.2.0"
 
 [[package]]
@@ -26,11 +41,31 @@ name = "berry-slot"
 version = "0.1.0"
 
 [[package]]
+name = "berry-splashlogo"
+version = "0.1.0"
+
+[[package]]
+name = "berry-tierface"
+version = "0.2.0"
+
+[[package]]
+name = "berry-virtio"
+version = "0.2.0"
+dependencies = [
+ "berry-gpuproto",
+ "berry-tierface",
+]
+
+[[package]]
 name = "berryboot"
 version = "0.2.0"
 dependencies = [
+ "berry-bootprogress",
  "berry-crypto",
  "berry-efi",
+ "berry-fwcfgface",
+ "berry-gpuproto",
  "berry-loader",
  "berry-slot",
+ "berry-virtio",
 ]

@@ -8,7 +8,7 @@
 //!
 //! 仍不含全局状态：后备切片由调用方（内核 `mm` 模块）借入的静态 BSS 数组提供。
 
-use crate::buddy::{AllocError, BuddyAllocator};
+use crate::buddy::{AllocError, BuddyAllocator, MAX_ORDER};
 use crate::va::PAGE_SHIFT;
 
 /// 页帧分配器。
@@ -45,9 +45,9 @@ pub fn clip_to_window(
     if lo >= hi {
         return None;
     }
-    // 尾页向上取整（ceil），首页向下取整（floor）——宁多勿少（见模块注）。
+    // 先取商，再按余数补 1；直接给 hi 加页掩码会在 usize 顶界溢出。
     let first = lo >> PAGE_SHIFT;
-    let last = (hi + PAGE_SHIFT_MASK) >> PAGE_SHIFT; // 半开区间末页号（ceil）
+    let last = (hi >> PAGE_SHIFT) + usize::from((hi & PAGE_SHIFT_MASK) != 0);
     Some((first, last))
 }
 
@@ -169,6 +169,116 @@ impl<'a> FrameAllocator<'a> {
 
 /// 页大小掩码（`PAGE_SIZE - 1`）——ceil 除法用。
 const PAGE_SHIFT_MASK: usize = (1usize << PAGE_SHIFT) - 1;
+
+/// 向上对齐到 8 字节（`u64` 位图字的基址要求）。
+const fn align8(v: usize) -> usize {
+    (v + 7) & !7
+}
+
+/// buddy 后备在一块字节池里的线性布局（纯几何，host 钉板）。
+///
+/// 四段后备首尾相接 `[free | order | bmaps | sums]`，各段基址向上对齐到 8 字节；
+/// 段长与 [`FrameAllocator::new`] 断言的三条下限**逐项相等**（不多占一字节）。
+/// 调用方给一块至少 `len` 字节的池，经 [`carve_backing`] 取四段即可构造帧分配器。
+///
+/// 用途：内核的后备从「按 RAM 上限定容的四片静态数组」改成「一块按上限定容的字节池 +
+/// 按本靴实际页数切分」（2026-12-03）——池只有前 `len` 字节在用，其余尾巴整页归还
+/// 帧池；小内存机不再为用不到的窗付元数据（1GiB 窗近 1MiB，36MiB 机只需 34KiB）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackingLayout {
+    /// 本布局服务的页数。
+    pub npages: usize,
+    /// `free` 段基址偏移（恒 0），段长 `npages`。
+    pub free_off: usize,
+    /// `order` 段基址偏移，段长 `npages`。
+    pub order_off: usize,
+    /// `bmaps` 段基址偏移，段长 `(MAX_ORDER + 1) × bmap_words × 8`。
+    pub bmaps_off: usize,
+    /// `sums` 段基址偏移，段长 `(MAX_ORDER + 1) × sum_words × 8`。
+    pub sums_off: usize,
+    /// 在用字节总数（末段尾，已 8 字节对齐）。
+    pub len: usize,
+}
+
+impl BackingLayout {
+    /// 每阶位图字数 = ceil(npages / 64)。
+    pub const fn bmap_words(npages: usize) -> usize {
+        (npages + 63) / 64
+    }
+
+    /// 每阶摘要字数 = ceil(bmap_words / 64)。
+    pub const fn sum_words(npages: usize) -> usize {
+        (Self::bmap_words(npages) + 63) / 64
+    }
+
+    /// `bmaps` 段字节数（全阶位图）。
+    pub const fn bmap_bytes(npages: usize) -> usize {
+        (MAX_ORDER + 1) * Self::bmap_words(npages) * 8
+    }
+
+    /// `sums` 段字节数（全阶摘要）。
+    pub const fn sum_bytes(npages: usize) -> usize {
+        (MAX_ORDER + 1) * Self::sum_words(npages) * 8
+    }
+
+    /// 服务 `npages` 页的布局。
+    pub const fn for_pages(npages: usize) -> Self {
+        let free_off = 0;
+        let order_off = align8(npages);
+        let bmaps_off = align8(order_off + npages);
+        let sums_off = bmaps_off + Self::bmap_bytes(npages);
+        let len = sums_off + Self::sum_bytes(npages);
+        Self {
+            npages,
+            free_off,
+            order_off,
+            bmaps_off,
+            sums_off,
+            len,
+        }
+    }
+
+    /// 在用字节向上对齐到页边界（调用方按此切出可归还整页尾巴的起点）。
+    /// `page_size` 须为 2 的幂（如 4096）。
+    pub const fn used_bytes_aligned(&self, page_size: usize) -> usize {
+        (self.len + page_size - 1) & !(page_size - 1)
+    }
+}
+
+/// 按布局把一块字节池切成四段后备（裸指针转切片）。
+///
+/// # Safety
+/// - `pool` 非空、8 字节对齐，且 `[pool, pool + lay.len)` 在 `'a` 生存期内可写有效；
+/// - `free` 段的现值只能是 0 或 1（`bool` 的合法表示——引用一经建立，整段须持续合法）；
+/// - `lay` 须出自 [`BackingLayout::for_pages`]（段界与对齐由它保证）；
+/// - 调用后池的 `[0, lay.len)` 在 `'a` 内只经返回的四段访问，不得留有别名指针或引用。
+pub unsafe fn carve_backing<'a>(
+    pool: *mut u8,
+    lay: BackingLayout,
+) -> (
+    &'a mut [bool],
+    &'a mut [u8],
+    &'a mut [u64],
+    &'a mut [u64],
+) {
+    let n = lay.npages;
+    // SAFETY: 调用方保证——池覆盖 [0, lay.len)、各段偏移 8 字节对齐（基址 8 对齐 ⇒ 段基址
+    // 对 u64 对齐）、free 段字节全是合法 bool；各段互不相交，返回后原指针不再使用。
+    unsafe {
+        (
+            core::slice::from_raw_parts_mut(pool.add(lay.free_off).cast::<bool>(), n),
+            core::slice::from_raw_parts_mut(pool.add(lay.order_off), n),
+            core::slice::from_raw_parts_mut(
+                pool.add(lay.bmaps_off).cast::<u64>(),
+                (MAX_ORDER + 1) * BackingLayout::bmap_words(n),
+            ),
+            core::slice::from_raw_parts_mut(
+                pool.add(lay.sums_off).cast::<u64>(),
+                (MAX_ORDER + 1) * BackingLayout::sum_words(n),
+            ),
+        )
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -296,6 +406,104 @@ mod tests {
         assert_eq!(got.len(), 64);
     }
 
+    // ---- 2026-12-03 动态内存：后备线性布局与切池钉板 ----
+
+    /// 定容锚点（字节）：128MiB 机与 1GiB 窗上限——手算值，改 `MAX_ORDER` 或布局须同步。
+    const LEN_128M: usize = 32768 + 32768 + 14 * 512 * 8 + 14 * 8 * 8; // 123776
+    const LEN_1G: usize = 262144 * 2 + 14 * 4096 * 8 + 14 * 64 * 8; // 990208
+
+    #[test]
+    fn layout_segments_match_frame_allocator_floor() {
+        // 段界三律：各段偏移与总长 8 字节对齐；free/order 段长恰 = npages（不多占）；
+        // 位图段、摘要段长恰 = FrameAllocator::new 的下限；末段尾即总长。
+        for n in [1usize, 7, 8, 9, 64, 65, 9216, 16384, 32768, 131072, 262143, 262144] {
+            let lay = BackingLayout::for_pages(n);
+            assert_eq!(lay.npages, n);
+            for off in [lay.free_off, lay.order_off, lay.bmaps_off, lay.sums_off, lay.len] {
+                assert_eq!(off % 8, 0, "n={n}：偏移 {off} 未 8 字节对齐");
+            }
+            assert_eq!(lay.free_off, 0);
+            assert_eq!(lay.order_off, align8(n), "n={n}：order 紧随 free（补齐到 8）");
+            assert_eq!(lay.bmaps_off - lay.order_off, align8(n), "n={n}：bmaps 紧随 order（补齐到 8）");
+            assert_eq!(lay.sums_off - lay.bmaps_off, BackingLayout::bmap_bytes(n));
+            assert_eq!(lay.len - lay.sums_off, BackingLayout::sum_bytes(n));
+        }
+        // 定容锚点：128MiB 机 120.9KiB（31 页）、1GiB 窗 966.8KiB（242 页）。
+        assert_eq!(BackingLayout::for_pages(32768).len, LEN_128M);
+        assert_eq!(BackingLayout::for_pages(262144).len, LEN_1G);
+        assert_eq!(BackingLayout::for_pages(32768).used_bytes_aligned(KIB4), 31 * KIB4);
+        assert_eq!(BackingLayout::for_pages(262144).used_bytes_aligned(KIB4), 242 * KIB4);
+        assert_eq!(BackingLayout::for_pages(9216).used_bytes_aligned(KIB4), 9 * KIB4);
+    }
+
+    #[test]
+    fn layout_small_machine_pays_only_what_it_uses() {
+        // 小机不付大窗：36MiB 机的在用字节不到 1GiB 窗定容的 4%；32MiB 机整窗可分配。
+        let small = BackingLayout::for_pages(9216).len;
+        assert!(small * 25 < LEN_1G, "36MiB 机元数据 {small} 字节偏大");
+        assert_eq!(small, 9216 * 2 + 14 * 144 * 8 + 14 * 3 * 8);
+        // 页数单调：窗越大在用越多（尾巴归还的算术前提）。
+        let mut prev = 0;
+        for n in [1usize, 64, 4096, 16384, 32768, 65536, 131072, 262144] {
+            let len = BackingLayout::for_pages(n).len;
+            assert!(len >= prev, "页数 {n} 的布局比更小窗还短");
+            prev = len;
+        }
+    }
+
+    #[test]
+    fn carve_backing_builds_working_allocator_and_leaves_tail_untouched() {
+        // 真切池（与内核 init 同一条路径）：池按 1GiB 窗定容、填哨兵，只切前 lay.len 字节；
+        // 构造 → 保留/回收 → 全量分配再全释放，尾巴哨兵原样、水位归零。
+        const MAXN: usize = 262144;
+        const POOL: usize = align8(BackingLayout::for_pages(MAXN).len) / 8 + 8; // u64 字数，留溢出观察位
+        for n in [1usize, 7, 1000, 9216, 32768, 262144] {
+            let lay = BackingLayout::for_pages(n);
+            let mut words = vec![0xAAAA_AAAA_AAAA_AAAAu64; POOL];
+            // free 段必须是合法 bool：清掉 [0, bmaps_off) 的哨兵（内核里是开机清零）。
+            for w in words.iter_mut().take(lay.bmaps_off / 8) {
+                *w = 0;
+            }
+            let base = words.as_mut_ptr() as *mut u8;
+            // SAFETY: 池 8 字节对齐、长 POOL×8 ≥ lay.len；free/order 段已清零；返回的四段是唯一访问者
+            // （哨兵核对在 drop(fa) 之后进行，无交叠）。
+            let (f, o, bm, sm) = unsafe { carve_backing(base, lay) };
+            assert_eq!(f.len(), n);
+            assert_eq!(o.len(), n);
+            assert_eq!(bm.len(), (MAX_ORDER + 1) * BackingLayout::bmap_words(n));
+            assert_eq!(sm.len(), (MAX_ORDER + 1) * BackingLayout::sum_words(n));
+            let pa = 0x4000_0000usize;
+            let mut fa = FrameAllocator::new(pa, pa + n * KIB4, f, o, bm, sm);
+            // 窗 ≥ 3 页时：保留窗尾 3 页、回收其中前 2 页——留末页 1 页保留，其余全可分配。
+            let kept = if n >= 3 {
+                fa.reserve(pa + (n - 3) * KIB4, 3 * KIB4);
+                assert_eq!(fa.release(pa + (n - 3) * KIB4, 2 * KIB4), 2);
+                1
+            } else {
+                0
+            };
+            let mut got = Vec::new();
+            while let Ok(p) = fa.alloc() {
+                got.push(p);
+            }
+            assert_eq!(got.len(), n - kept, "n={n}：可分配页须 = 窗 − 保留页");
+            if kept == 1 {
+                assert!(got.iter().all(|&p| p != (pa >> 12) + n - 1), "保留页被发出");
+            }
+            assert_eq!(fa.alloc(), Err(AllocError::OutOfMemory));
+            for p in got {
+                fa.free(p, 0).unwrap();
+            }
+            assert_eq!(fa.allocated_pages(), 0, "n={n}：全释放须归零");
+            drop(fa);
+            // 尾巴原样：切池与分配器都没碰 [lay.len, ..)（lay.len 是 8 的倍数 ⇒ 整字核对）。
+            assert!(
+                words[lay.len / 8..].iter().all(|&w| w == 0xAAAA_AAAA_AAAA_AAAA),
+                "n={n}：池尾被改动"
+            );
+        }
+    }
+
     // ---- W3-Q42：clip_to_window 三律钉板（reserve/release 区间算术单源）----
 
     const CB: usize = 0x4000_0000; // 窗基（4KiB 对齐；PFN = 0x40000）
@@ -344,6 +552,21 @@ mod tests {
             clip_to_window(0, usize::MAX, CB, CT).unwrap(),
             (BP, BP + CN),
             "敌意巨长 saturating 不回卷"
+        );
+    }
+
+    #[test]
+    fn clip_partial_last_page_at_usize_max() {
+        let base = usize::MAX - (4 * KIB4 - 1);
+        let first = base >> PAGE_SHIFT;
+        let aligned_top = usize::MAX & !PAGE_SHIFT_MASK;
+        assert_eq!(
+            clip_to_window(base, usize::MAX, base, aligned_top),
+            Some((first, first + 3)),
+        );
+        assert_eq!(
+            clip_to_window(base, usize::MAX, base, usize::MAX),
+            Some((first, first + 4)),
         );
     }
 
@@ -411,5 +634,51 @@ mod tests {
             }
             assert_eq!(got.len(), 32, "回收后整窗全可分配");
         }
+    }
+
+    // ---- 2026-12-08 Wave 3 巡检补钉板 ----
+
+    // 释放的 PFN 落在帧窗之外（窗下一页、更远、窗顶、更远、usize::MAX）：OutOfRange，
+    // 不 panic、不动水位。窗下界那一道若漏，`pfn - base_pfn` 会下溢——开溢出检查的
+    // 构建直接 panic，而不是报错。
+    #[test]
+    fn free_rejects_pfns_outside_the_window_without_panicking() {
+        let base = 0x4000_0000;
+        let base_pfn = base >> 12;
+        let (f, o, bm, sm) = backing(64);
+        let mut fa = FrameAllocator::new(base, base + 64 * KIB4, f, o, bm, sm);
+        let p = fa.alloc().unwrap();
+        assert_eq!(p, base_pfn);
+        let outside = [
+            base_pfn - 1,
+            base_pfn - 5,
+            base_pfn + 64,
+            base_pfn + 1_000_000,
+            usize::MAX,
+        ];
+        for bad in outside {
+            assert_eq!(fa.free(bad, 0), Err(AllocError::OutOfRange), "pfn={bad:#x}");
+            assert_eq!(fa.free(bad, 3), Err(AllocError::OutOfRange), "pfn={bad:#x} order=3");
+        }
+        assert_eq!(fa.allocated_pages(), 1, "被拒的释放不动水位");
+        assert_eq!(fa.free(p, 0), Ok(()));
+        assert_eq!(fa.allocated_pages(), 0);
+        // 窗内但不是单页块头的页（已并回大块的空闲页）：走 buddy 自己的判定
+        assert_eq!(fa.free(base_pfn, 1), Err(AllocError::DoubleFree));
+    }
+
+    // 构造的前置断言：基址没按 4 KiB 对齐、顶低于基——都要响，不静默取整。
+    #[test]
+    #[should_panic(expected = "base_pa 必须 4KiB 对齐")]
+    fn new_rejects_misaligned_base() {
+        let (f, o, bm, sm) = backing(64);
+        let _ = FrameAllocator::new(0x4000_0100, 0x4000_0100 + 64 * KIB4, f, o, bm, sm);
+    }
+
+    #[test]
+    #[should_panic(expected = "top_pa < base_pa")]
+    fn new_rejects_top_below_base() {
+        let (f, o, bm, sm) = backing(64);
+        let _ = FrameAllocator::new(0x4000_0000 + KIB4, 0x4000_0000, f, o, bm, sm);
     }
 }

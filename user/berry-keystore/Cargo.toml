@@ -1,0 +1,6 @@
+[package]
+name = "berry-keystore"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+description = "BerryOS capability-driven keystore isolation, sensitive permission policy, and T1/T2/T3 compat sandbox matrix"

@@ -4,9 +4,10 @@
 //!   产 Release+Click+DoubleClick（Click 不抑制——add-only）；出窗仅
 //!   Release+Click；异节点不成对；成对清锚（三连击 = 新窗首击）。
 //! - 长按阈（450ms，严格超）：DOWN 后 slop 内静止——静止期有事件流
-//!   （微抖 MOVE）随流早发 LongPress；零流由 UP 收尾兜底（Release+
-//!   LongPress，无 Click）；长按消费后的 UP 仅 Release；越 slop 拖拽
-//!   胜出（长按语义失效）；空白按压全程零 Msg 不变。
+//!   （微抖 MOVE）随流早发 LongPress；零流由 UP 收尾兜底（LongPress+
+//!   Release，无 Click）；长按消费后的 UP 仅 Release；越 slop 拖拽
+//!   胜出（长按语义失效）；空白按压全程零 Msg 不变。事件序不变量：同一
+//!   手势 LongPress 恒先于 Release（早出面与兜底面同序）。
 //!
 //! 确定性：pump_input(0) 使重采样惰性（target=0 < 首采样 ts≥1 →
 //! None——坐标原样透传），断言全值级；阈界两侧以 ±1ns 钉（450_000_000
@@ -70,7 +71,8 @@ fn tap_up(ui: &mut Ui<16>, x: u32, y: u32, down_ts: u64, up_ts: u64) -> Vec<Msg>
 
 /// 双击窗值（与 hit.rs DOUBLE_TAP_WINDOW_NS 单源语义——值级钉板）。
 const WINDOW_NS: u64 = 300_000_000;
-/// 长按阈值（与 hit.rs LONG_PRESS_NS 单源语义——值级钉板）。
+/// 长按阈值（值级钉板；与 referee 单源 `berry_ui::hit::LONG_PRESS_NS` 对拍，
+/// 见 `long_press_threshold_is_single_source`）。
 const LONG_NS: u64 = 450_000_000;
 
 // ---------- 双击窗两分支 ----------
@@ -203,7 +205,8 @@ fn long_press_mid_hold_move_stream_threshold_sides() {
 }
 
 /// 兜底面（零事件流）：静止保持到 UP——held 恰 450ms 阈下仍 Click；
-/// +1ns 阈上 UP = Release+LongPress（无 Click）。
+/// +1ns 阈上 UP = LongPress+Release（无 Click；兜底首发也守「LongPress
+/// 先于 Release」的事件序不变量）。
 #[test]
 fn long_press_backstop_at_up_threshold_sides() {
     let m = 1_000_000u64;
@@ -218,14 +221,68 @@ fn long_press_backstop_at_up_threshold_sides() {
         "held 恰 450ms = 阈下（严格超阈）——单击链不变"
     );
 
-    // 阈上：UP@DOWN+450ms+1ns → Release+LongPress 兜底，无 Click。
+    // 阈上：UP@DOWN+450ms+1ns → LongPress+Release 兜底，无 Click。
     let mut ui = Ui::<16>::new(100, 100);
     let (a, _) = two_pane(&mut ui);
     pump_one(&mut ui, PHASE_DOWN, 10, 10, 1 * m);
     assert_eq!(
         pump_one(&mut ui, PHASE_UP, 10, 10, 1 * m + LONG_NS + 1),
-        vec![Msg::Release { node: a, x: 10, y: 10 }, Msg::LongPress { node: a }],
-        "零流静止 held 450ms+1ns：UP 兜底产 LongPress 抑 Click"
+        vec![Msg::LongPress { node: a }, Msg::Release { node: a, x: 10, y: 10 }],
+        "零流静止 held 450ms+1ns：UP 兜底先发 LongPress 再 Release、抑 Click"
+    );
+}
+
+/// 事件序不变量：同一手势的 LongPress 恒先于 Release——早出面（MOVE 越
+/// 阈发 LongPress、其后 UP 只发 Release）与 UP 兜底面（LongPress+Release
+/// 同拍、LongPress 在前）同序。消费端（启动器导航键）据「Release 之前见
+/// 过同节点 LongPress」分辨「长按过的抬起」，无需 Msg 载时戳。
+#[test]
+fn long_press_precedes_release_on_both_paths() {
+    let m = 1_000_000u64;
+    let is_lp = |msg: &Msg| matches!(msg, Msg::LongPress { .. });
+    let is_rel = |msg: &Msg| matches!(msg, Msg::Release { .. });
+
+    // 早出面。
+    let mut ui = Ui::<16>::new(100, 100);
+    let _ = two_pane(&mut ui);
+    let mut seq = pump_one(&mut ui, PHASE_DOWN, 10, 10, 1 * m);
+    seq.extend(pump_one(&mut ui, PHASE_MOVE, 12, 10, 1 * m + LONG_NS + 1));
+    seq.extend(pump_one(&mut ui, PHASE_UP, 12, 10, 2 * m));
+    let lp = seq.iter().position(is_lp).expect("早出面必发 LongPress");
+    let rel = seq.iter().position(is_rel).expect("UP 必发 Release");
+    assert!(lp < rel, "早出面：LongPress（idx {lp}）须先于 Release（idx {rel}）：{seq:?}");
+    assert!(!seq.iter().any(|x| matches!(x, Msg::Click { .. })), "长按后无 Click：{seq:?}");
+
+    // 兜底面。
+    let mut ui = Ui::<16>::new(100, 100);
+    let _ = two_pane(&mut ui);
+    let mut seq = pump_one(&mut ui, PHASE_DOWN, 10, 10, 1 * m);
+    seq.extend(pump_one(&mut ui, PHASE_UP, 10, 10, 1 * m + LONG_NS + 1));
+    let lp = seq.iter().position(is_lp).expect("兜底面必发 LongPress");
+    let rel = seq.iter().position(is_rel).expect("UP 必发 Release");
+    assert!(lp < rel, "兜底面：LongPress（idx {lp}）须先于 Release（idx {rel}）：{seq:?}");
+    assert_eq!(seq.iter().filter(|x| is_lp(x)).count(), 1, "LongPress 恰一发");
+    assert_eq!(seq.iter().filter(|x| is_rel(x)).count(), 1, "Release 恰一发");
+}
+
+/// 长按阈单源：referee 的阈就是公开常量 `berry_ui::hit::LONG_PRESS_NS`——
+/// 以它定阈界两侧（恰达不发、+1ns 发），且它与本钉板值相等。
+#[test]
+fn long_press_threshold_is_single_source() {
+    assert_eq!(berry_ui::hit::LONG_PRESS_NS, LONG_NS, "hit::LONG_PRESS_NS 与钉板值同值");
+    let m = 1_000_000u64;
+    let mut ui = Ui::<16>::new(100, 100);
+    let (a, _) = two_pane(&mut ui);
+    pump_one(&mut ui, PHASE_DOWN, 10, 10, 1 * m);
+    assert_eq!(
+        pump_one(&mut ui, PHASE_MOVE, 12, 10, 1 * m + berry_ui::hit::LONG_PRESS_NS),
+        vec![],
+        "单源值恰达 = 阈下不发"
+    );
+    assert_eq!(
+        pump_one(&mut ui, PHASE_MOVE, 12, 10, 1 * m + berry_ui::hit::LONG_PRESS_NS + 1),
+        vec![Msg::LongPress { node: a }],
+        "单源值 +1ns = 阈上即发"
     );
 }
 

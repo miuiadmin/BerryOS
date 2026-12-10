@@ -43,10 +43,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// 冻结但 v1 不启用的 MAINTENANCE：计数面先落槽，启用日零迁移）。
 pub const INTENT_SLOTS: usize = 6;
 
-/// 单档计数器族（`#[repr(C)]`：将来 `telemetry_open` 映射的 ABI 形状
-/// day-one 定型；字段全定宽）。
+/// 单档计数器族（`#[repr(C, align(64))]`：Wave 2J 64B 缓存行对齐消除不同 intent 档位
+/// 并发结算时的跨核伪共享）。
 #[derive(Debug, Default)]
-#[repr(C)]
+#[repr(C, align(64))]
 pub struct IntentSlot {
     /// 本档结算次数（recv 结算 `intent_effective` 落此档——含 Own 常态与
     /// Borrowed 借入后的档位）。

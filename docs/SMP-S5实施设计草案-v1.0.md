@@ -96,7 +96,7 @@ idle park 计数（SmpCpu 尾插字段）；心跳 v2 `SOAK t= sw= sw0= sw1= par
 ## §5 全程纪律（批评员 + 判例收编）
 
 1. §A32 状态谓词；§A116 with_print_lock 整段包络；§A117 有界帽轮询；
-   §A118 deadline 双轨；§A119 新 VA 全仓双面净区扫描（避 mmap/pthread 区 + 已占 0x4800_0000）；
+   §A118 deadline 双轨；§A119 新 VA 全仓双面净区扫描（避 mmap/pthread 区 + 已占 0x4A00_0000）；
    §A44 ktest 睡眠者在队禁 SVC send；§A120 逐防线单断归因。
 2. 基线快照在参与者 spawn 前（R0 前科：spawn 尾即发 SGI）。
 3. 容量帽对表：PROCESS_MAX=64 / CHAN_HND_MAX=8 / 128MiB RAM 水位窗。

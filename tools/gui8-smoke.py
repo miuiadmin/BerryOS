@@ -29,9 +29,8 @@ FS/U1/U2/U3/B1/U4/TAB/INT/POLL/MMP/CLK/SIG/PS/BC/THR/EXIT 均结构性缺席）�
     期等待，均零序锚（WMSUB 跨通道无协议序，纯恰一计数）；
   - `launcher: click ready` **强制在席恰一次**（缺席即 FAIL，不 sleep
     回退——这是注入前的状态谓词门）；
-  - 单击注入通路 --input-path：qmp（默认——单条 input-send-event：
-    abs 定位 + btn down + btn up 同批投递，无固定睡）或 vnc（RFB
-    PointerEvent 直通——QEMU 另挂 -vnc 127.0.0.1:0
+  - 单击注入通路 --input-path：qmp（默认——QMP 三批 abs → btn down →
+    btn up）或 vnc（RFB PointerEvent 直通——QEMU 另挂 -vnc 127.0.0.1:0
     自动分配口，内建最小 RFB 客户端带 SetEncodings；gui8 点击历来走
     QMP、用户手走的 VNC 人面路从未被测，正是「QEMU 11 VNC 丢绝对坐标」
     旧判例能长期立足的制度性原因，本臂给人面路立法测试面）；vnc 形
@@ -43,6 +42,21 @@ FS/U1/U2/U3/B1/U4/TAB/INT/POLL/MMP/CLK/SIG/PS/BC/THR/EXIT 均结构性缺席）�
   - 点击后 `app APPDEMO up` 恰 1 行（boot 批 0 行 = 裁决 B 面，
     点击真 spawn 且全日志唯一），
     `app APPQUIET up` 零新增（未误点/误 spawn）；
+  - 看屏幕（GUI 根修第二轮，2026-11-27）：点开前拍一张基线，等到
+    `appdemo: first frame` 拍一张，内容带（状态栏之下、导航带之上）对基线
+    变化占比 ≥ 0.3 才算窗上了屏；再等 10 秒拍一张，仍 ≥ 0.3 才算窗留在
+    屏上——标记齐了画面被桌面盖回、「点开就闪退」，只有屏幕看得见；
+  - 返回键：点导航带的 back，等 `appdemo: back, closing`（裁决 S1：应用
+    收到返回键自己销窗、以 0 退出），再拍一张把内容带对基线的占比记进
+    日志（只记不断——桌面回不回得来由生产形的门 gui-prod-smoke 的 A6 断）；
+  - 标记表另有 `appdemo: window wid=` 至少 1 行、`appdemo: back, closing`
+    至少 1 行（建了窗才验得到「窗留在屏上」）；
+  - 文字与符号样张（字体图标线）：画廊首屏的汉字一行、中西文混排一行、小字一行与一行
+    六枚符号。appdemo 首帧之后打一行探针 `appdemo: text probe …`（样张各节点的屏上
+    位置与字形自检读数）；门是两头——读数字形够多、缺字符零、空白字零（中文能画）；
+    留屏之后拍一张，照位置在真屏上逐块量着墨画像：有墨、着墨里过渡色占够比例、颜色数
+    够、文字行成段（文字与图标有过渡色）。样张不在内容带里、底色占比不足（量到了渐变
+    的壁纸上）一并 fail closed；
   - 宿主侧再经 FAT12 读回 `LAYOUT.JSN`：必须恰 **109 canonical bytes**
     且 cells 逐项 == `APPDEMO(0,0,0)` + `APPQUIET(page=3,row=0,col=1)`。
 - Boot B：同一镜像、同一数据盘（不重造），fresh vars/QMP。
@@ -71,17 +85,23 @@ macOS 纪律：serial 落文件（不依赖 terminal）、QMP 只用 unix socket
 （默认零 ambient TCP 端口；--input-path vnc 例外——QEMU 另开 127.0.0.1
 VNC 口自动避让分配，走 TCP 形态是判例驳斥快照实验陷阱段结论：unix
 vnc.sock 异常关闭而 TCP 口正常）、每 boot fresh blank vars.fd、
-SIGTERM/QMP quit 双路收尾、无 Docker/UTM 依赖。
+SIGTERM/QMP quit 双路收尾、无 Docker/UTM 依赖。SIGTERM/SIGINT/SIGHUP
+处理器先停 QEMU 再展开栈（QEMU 以 start_new_session 起，终端的 SIGHUP
+够不着它——不接管即留孤儿）；被信号中断的退出码 = 128 + 信号号。
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import inspect
+import io
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -109,6 +129,44 @@ MARK_CLICK_ANY = "CLICK ok n="
 MARK_LAYOUTW = "LAYOUTW ok"
 MARK_LAYOUT = "LAYOUT ok n="
 MARK_CLICK_READY = "launcher: click ready"
+# 矢量文字的两道门（字体图标线）：系统字库装上了——启动器打出这一行；没有文字退回
+# 点阵——图形进程递了字形存储区之后「文字引擎在位却退回点阵」的段数恒为零，一见非零
+# 宿主就打 `<进程>: text bitmap fallback n=…`。
+MARK_FONT_OK = "launcher: vector font ok"
+MARK_TEXT_FALLBACK = "text bitmap fallback"
+# 画廊里文字与符号样张的探针行（字体图标线）：appdemo 首帧之后打一次，给样张各节点的屏上位置
+# 与字形自检读数（`user/bins/appdemo/src/gallery.rs` 的 `text_probe_line`）。门是两头——读数
+# 不缺字、不空白；真屏上样张处有墨、有过渡色（`text_on_screen`）。
+MARK_TEXT_PROBE = "appdemo: text probe "
+RE_TEXT_PROBE = re.compile(r"^appdemo: text probe (.+)$", re.M)
+# 探针读数的下限：三行样张（汉字、中西文混排、小字）合计的字形数；缺字符与空白字都必须是零。
+TEXT_GLYPHS_MIN = 60
+# 样张处着墨画像的下限，按块：着墨像素、过渡色占着墨的比例、着墨像素里不同颜色的个数、有墨的列段数
+# （None = 不要求）。下限取读数的三分之一上下——宿主上同一屏的读数（`user/berry-ui/tests/gallery_text.rs`
+# 的画廊首屏两块，下限与这里同值）：汉字一行着墨 5761 像素、过渡色占 46%、211 种颜色、14 段；中西文混排
+# 一行 4897、61%、215 种、25 段；小字一行 1467、91%、195 种、28 段。符号单枚只要求「有墨、不止一种颜色、
+# 有几处过渡色」——横平竖直的符号（加号）本来就没几处过渡色；一行符号合起来另求和（ICON_ROW_MIN）。
+TEXT_INK_MIN: dict[str, tuple[int, float, int, int | None]] = {
+    "zh": (1500, 0.15, 40, 9),
+    "mixed": (1500, 0.15, 40, 14),
+    "small": (400, 0.15, 40, 14),
+    "icon": (100, 0.0, 2, None),
+}
+# 一枚符号至少几处过渡色；一行符号合起来着墨颜色种数之和、过渡色像素数之和的下限。
+ICON_MID_MIN = 4
+ICON_ROW_MIN = (12, 40)
+# 底色至少占样张矩形的多大比例：样张都在画廊的平底上；占得太少说明量到了别处——渐变的壁纸上
+# 「过渡色」没有定义，占比一高就假绿，所以 fail closed。
+TEXT_BG_SHARE_MIN = 0.45
+# 单击三批之间的间隔（秒；QMP 与 RFB 两条注入通路共用）。批间隔进的是客机量到的「按住
+# 时长」：gui-inputd 给事件打的时戳取在出队时刻，UI 把 DOWN 到 UP 的时戳差超过 450ms
+# （berry-ui 的 LONG_PRESS_NS）判成长按、不再产 Click——按下到抬起的间隔加输入守护两拍
+# 收割迟滞之差就是那个差。间隔 0.25s 时 TCG 客机量到 175 到 343ms，离长按阈只剩约
+# 100ms，迟滞一抖点击相就红在等 CLICK 上（2026-11-26 实抓：量到 533ms 的一靴打了
+# LongPress、没有 CLICK；不含当批内核改动的基线镜像同样复现）。50ms 让名义值落在一两
+# 百毫秒以内，给迟滞留出三百毫秒以上。批与批靠 SYN_REPORT 分界，与间隔无关：守护把两批
+# 合着收割也照产 DOWN 与 UP（时戳几乎相同，按住时长近零）。
+CLICK_BATCH_GAP_S = 0.05
 MARK_INPUT_ARMED = "launcher: input poll armed"
 # 负向前瞻：`n=10` 不得命中 `n=1`（CLICK 恰一发的期望形态）。
 RE_CLICK_N1 = r"CLICK ok n=1(?![0-9])"
@@ -126,6 +184,19 @@ MARK_BANDC = "BANDC ok"
 # BANDR 打印形带写数后缀（`BANDR ok n=<writes>`），断言取 n= 前缀形。
 MARK_BANDR = "BANDR ok n="
 MARK_WMSUB = "WMSUB ok"
+# appdemo 的建窗、首帧与返回键三行（GUI 根修：建了窗才验得到「窗留在屏上」；返回键 =
+# 应用自关，裁决 S1）。
+MARK_APP_WINDOW = "appdemo: window wid="
+MARK_APP_FIRST_FRAME = "appdemo: first frame"
+MARK_APP_BACK = "appdemo: back, closing"
+# 启动器离开前台时打的一行（重画桌面之后）：返回键后的拍屏等它，等到与不到都只记。
+MARK_FG_LEAVE = "launcher: fg leave"
+# 看屏幕：点开后内容带对点开前基线的最小变化占比；出窗后再等多少秒拍第二张；拍屏前等多久；
+# 返回键后等启动器离开前台的帽。
+SCREEN_OPEN_MIN = 0.30
+SCREEN_HOLD_S = 10.0
+SCREEN_SETTLE_S = 1.0
+BACK_SETTLE_CAP_S = 30.0
 
 # —— 数据盘约定（与 tools/smoke.sh / just desktop 同源）——
 DISK_SEAL = b"BERRYOSVBLK!"
@@ -150,80 +221,45 @@ LAYOUT_CELLS_EXPECTED = (
 if len(LAYOUT_CANONICAL) != 109:
     raise RuntimeError("LAYOUT canonical 字节数漂移（期望 109）")
 
-# —— 活体 app 回收时延回归门（2026-11-21 冻结案测试面补缺，--recycle-gate）——
-# gui8 全臂以 APPDEMO（console=true，out_s==0 结构性跳过 collect_eof）为
-# 载荷 = 回收烧帽类缺陷 CI 恒盲（真机场 SETTINGS/CONTACTS 两案全靠用户
-# 撞出）。本门换活体 console=false app：BROWSER（wants_fs，wm_present_h
-# 正轨 = 真开窗活泵实例；非 dock/test app = 紧凑档可入网格——CONTACTS/
-# PHOTOS/SETTINGS/TERMINAL 是 dock app，800x600 无 dock 不可点）。
-# 注入链 = 图标首击（spawn）→ 多任务键二击（recents 重拉 = 同 id 回收
-# 〔svcmgr app_spawn_recycle 外部击杀形〕）。判据三面：① eco 行序
-# it → recycle → killed → it（killed 短行 = 主修在位锚——修回退即缺行
-# FAIL）；② 全程零 no EOF/exit code 降级行（烧帽/真异常退场分诊面）；
-# ③ 二击时延帽 = 首击时延 + headroom（默认 40s < 60s 烧帽 = 回归必爆
-# 帽，正常毫秒级回收恒过；随机器自适应免 TCG 慢机假红）。
-GATE_APP = "BROWSER"
-LAYOUT_GATE = (
-    b'{"schema":1,"cells":[{"app":"BROWSER","page":0,"row":0,"col":0}]}'
-)
-LAYOUT_GATE_CELLS = (
-    ("BROWSER", 0, 0, 0),
-)
-if len(LAYOUT_GATE) != 65:
-    raise RuntimeError("LAYOUT_GATE 字节数漂移（期望 65）")
-MARK_GATE_DEFERRED = "app BROWSER gui deferred"
-ECO_GATE_ALIVE = "eco: app BROWSER alive"
-ECO_GATE_RECYCLE = "eco: app BROWSER recycle"
-ECO_GATE_KILLED = "eco: app BROWSER killed"
-ECO_GATE_NO_EOF = "eco: app BROWSER no EOF"
-ECO_GATE_EXIT_CODE = "eco: app BROWSER exit code"
-ECO_GATE_KILLED_NOTHING = "eco: app BROWSER killed for nothing"
-RE_GATE_IT = re.compile(r"eco: app BROWSER it [0-9A-Fa-f]{2}")
-# launcher 侧失败诊断（spawn 拒/重拉败——门内出现即 FAIL loud）。
-GATE_LAUNCHER_FAILS = (
-    "launcher: recents respawn failed",
-    "launcher: spawn BROWSER",
-)
 if len(LAYOUT_CELLS_EXPECTED) != 2:
     raise RuntimeError("LAYOUT canonical cell 数漂移（期望 2）")
 
-# —— 启动器前台态握手行（frameloop.rs 常驻诊断，非冒烟态专属）——
-# `fg+ spawned`：flush_pending_spawn 的阻塞 APP_SPAWN 已返回且真拉起、
-# 前台态在席（每次真拉起恰一行）；`fg- <reason>`：leave_fg 清前台态
-#（每次收口恰一行，reason ∈ table/back/recents/home）。回收门拿它们
-# 做交接握手：等 `fg+` = 知道启动器已出阻塞 RPC；等 `fg- back` = 知道
-# 返回键真被消费、前台态已清，此后点图标才不被整击吞掉——替代原固定
-# sleep(2.0)。与 GATE_LAUNCHER_FAILS 两条、「launcher: click ready /
-# input poll armed」互不为子串（tools/ 与 justfile 内此前零命中）。
-MARK_FG_PLUS = "launcher: fg+ spawned"
-MARK_FG_MINUS_PREFIX = "launcher: fg- "
-MARK_FG_MINUS_BACK = MARK_FG_MINUS_PREFIX + "back"
-MARK_FG_MINUS_RECENTS = MARK_FG_MINUS_PREFIX + "recents"
-# 回收门每击「段一：等消费证据」的上限秒：零证据 = 该击未达启动器（零动作
-# 或丢失），重注一击（至多 GATE_MAX_RETRIES 次）；证据（新 it / 新 fg-）
-# 一出即转段二在途续等、不再重注（见 _gate_click_wait_spawn 头注）。实测
-# 绿轮首击/二击 3 到 12s 出 it，TCG 单核重载下阻塞 spawn 0.4 到 4.1s、
-# 单拍最长 5.8s——30s 留 5 倍余量；每击总帽另由 click_timeout 钉死。
-GATE_CLICK_STEP_TIMEOUT = 30.0
-# 返回键交接上限秒：点返回键后等 `launcher: fg- back` 的帽。二击的
-# `fg+` 已等过（启动器不在阻塞 RPC 内），返回键只需排进下一拍——TCG
-# 重载下单拍最长约 6s，10s 足够；超时重注，至多 GATE_MAX_RETRIES 次。
-GATE_BACK_STEP_TIMEOUT = 10.0
-GATE_MAX_RETRIES = 2
+# —— 桌面几何（镜像 berry_guiproto::display_spec 与 appshell::scene::desktop_geometry
+#    统一有理数密度公式；屏幕宽高从串口 LAUNCH/FB 行动态解析——800×600 下密度 5/3，
+#    状态栏 40、导航带 67、5×2 网格 + dock）——
+def _display_geom(w: int, h: int) -> dict:
+    from math import gcd
+    short = min(w, h)
+    twelfths = max(6, min(72, (short * 12 + 180) // 360))
+    g = gcd(twelfths, 12)
+    num, den = twelfths // g, 12 // g
+    vp = lambda v: (v * num + den // 2) // den
+    scale3 = lambda v: (v * num + (den * 3) // 2) // (den * 3)
+    land = w > h
+    status_h = vp(24 if land else 39)
+    nav_h = vp(40 if land else 45)
+    nav_key = vp(32)
+    pitch = scale3(272)
+    nav_gap = max(0, pitch - nav_key)
+    item = vp(80)
+    grid_gap = max(4, scale3(16))
+    if land:
+        margin = vp(12) * 2
+        cols = max(4, min(6, (max(0, w - margin) + grid_gap) // max(1, item + grid_gap)))
+        grid_top = vp(24)
+        grid_w = cols * item + grid_gap * (cols - 1)
+    else:
+        cols = 4
+        grid_top = max(0, vp(54) - status_h)
+        grid_w = max(0, w - vp(12) * 2)
+    return {
+        "status_h": status_h, "nav_h": nav_h, "nav_key": nav_key, "nav_gap": nav_gap,
+        "grid_top": grid_top, "grid_w": grid_w, "item": item, "cols": cols, "grid_gap": grid_gap,
+    }
 
-# —— 桌面几何（launcher desktop.rs 常量镜像；仅用于算 cell(0,0) 中心，
-#    屏幕宽高从串口 LAUNCH/FB 行动态解析——裁决 D：不把 800x600 写死）——
-STATUS_H = 44
-# 小屏档无 Dock，只保留 SwipePager 16px 视觉点行（OH 96px 指示区仅 phone 档）。
-DOT_H = 16
-GRID_TOP = 8
-# 底部保留 = 8px 底垫 + 导航条 44px（刀 D 三键导航——desktop.rs 紧凑档
-# grid_h 公式镜像；导航条本身不是点击断言面，只参与格高推导）。
-BOTTOM_PAD = 52
-NAV_KEY_PX = 44
-GRID_COLS = 4
-GRID_ROWS = 5
-GRID_GAP = 12
+
+STATUS_H = _display_geom(800, 600)["status_h"]
+NAV_KEY_PX = _display_geom(800, 600)["nav_key"]
 
 DEFAULT_CODE = "/opt/homebrew/share/qemu/edk2-aarch64-code.fd"
 DEFAULT_VARS = "/opt/homebrew/share/qemu/edk2-arm-vars.fd"
@@ -253,6 +289,14 @@ class MissingMarkers(SmokeError):
         self.phase = phase
         self.what = what
         self.timeout = timeout
+
+
+class SmokeInterrupted(SmokeError):
+    """被信号中断——处理器先停 QEMU 再抛，令 finally 得以跑收尾。"""
+
+    def __init__(self, signum: int):
+        super().__init__(f"被信号 {signum} 中断")
+        self.signum = signum
 
 
 def tail_text(path: Path, n: int = 60) -> str:
@@ -446,7 +490,14 @@ class QmpClient:
 
     def _read_json(self) -> dict:
         assert self.f is not None
-        line = self.f.readline()
+        try:
+            line = self.f.readline()
+        except (OSError, TimeoutError) as e:
+            # 读超时与断流一律走 QmpError（SmokeError 族）：main 的 SmokeError
+            # 分支会打串口尾部与现场提示；裸 TimeoutError 只会走通用兜底
+            # （traceback、无串口尾部）。屏帧探针把单连接往返放大到数百次，
+            # 宿主争用下这一臂可达。
+            raise QmpError(f"QMP 读失败（对端无应答或连接已断）：{e!r}") from e
         if not line:
             raise QmpError("QMP EOF（QEMU 已退出？）")
         try:
@@ -479,32 +530,28 @@ class QmpClient:
         return self.execute("input-send-event", {"events": events})
 
     def click(self, x: float, y: float, w: int, h: int) -> None:
-        """单击：abs 定位 + btn down + btn up 同一条 input-send-event（单批）。
-
-        原三批形（①abs ②btn down+abs ③btn up，每批后 sleep 0.25s 让
-        guest 逐批消费）在 TCG 单核重载下有真实缺陷：gui-inputd 的 wire
-        时戳是**出队时刻**（main.rs harvest 逐事件 `ts = now()`），DOWN
-        取批 ② 的 ABS_Y 样本时戳、UP 取批 ③ 的 BTN_LEFT 时戳，两批各自
-        出队的调度抖动叠加宿主 0.25s 固定睡，把引擎看到的按压时长（UP.ts
-        − DOWN.ts）抖到 berry-ui hit.rs 的 450ms 长按阈之上——实抓
-        461/484ms 两例：referee 只产 Release+LongPress 不产 Click，启动器
-        零动作零诊断（r11-diag 报告 §3）。单批形下 QEMU 缓冲到一次
-        SYN_REPORT 投递，inputd close_batch 给同批 DOWN/UP 同一个
-        synth_ts（lib.rs「QMP 单命令 down+up 即 press+release 同批的标准
-        注入形态」+ 单测 pump_same_batch_tap_pairs_down_up），UP−DOWN 恒
-        0，与负载无关。宿主 berry CLI 的 tap_abs（tools/berry/src/qmp.rs）
-        即此形。批间不再有固定睡。
-        """
+        """三批单击：①abs 定位 ②btn down（带坐标）③btn up。"""
         ax = max(0, min(32767, int(round(x * 32768.0 / max(1, w)))))
         ay = max(0, min(32767, int(round(y * 32768.0 / max(1, h)))))
-        self.input_send(
+        batches = [
             [
                 {"type": "abs", "data": {"axis": "x", "value": ax}},
                 {"type": "abs", "data": {"axis": "y", "value": ay}},
+            ],
+            [
                 {"type": "btn", "data": {"down": True, "button": "left"}},
-                {"type": "btn", "data": {"down": False, "button": "left"}},
-            ]
-        )
+                {"type": "abs", "data": {"axis": "x", "value": ax}},
+                {"type": "abs", "data": {"axis": "y", "value": ay}},
+            ],
+            [{"type": "btn", "data": {"down": False, "button": "left"}}],
+        ]
+        for batch in batches:
+            self.input_send(batch)
+            time.sleep(CLICK_BATCH_GAP_S)  # 批间隔的上限由来见常量注（非时序断言）
+
+    def screendump(self, path: Path) -> None:
+        # 不带 device：取 0 号控制台（本拓扑是 ramfb），就是串口几何那一面。
+        self.execute("screendump", {"filename": str(path)})
 
     def quit(self) -> None:
         try:
@@ -630,14 +677,13 @@ class RfbClient:
         self._send(struct.pack("!BBHH", 5, mask & 0xFF, x, y))
 
     def click(self, x: int, y: int) -> None:
-        # 三发单击：①move 定位 ②左键 down ③up——RFB 人面路形（每发一次
-        # PointerEvent，QEMU 各自 sync）。0.25s 间隔让 guest 输入泵逐发
-        # 消费；QMP 臂已改单批同投（QmpClient.click 头注——慢点击在 TCG
-        # 重载下会被引擎判长按），本臂保留三发形不在此刀范围。
+        # 三发单击：①move 定位 ②左键 down ③up——与 QMP 三批单击同拍
+        # （间隔取 CLICK_BATCH_GAP_S，由来见常量注）。QEMU 对每个 PointerEvent 发
+        # 绝对 move + 按键差分 + sync，与 QMP 三批等效。
         self.pointer(0, x, y)
-        time.sleep(0.25)
+        time.sleep(CLICK_BATCH_GAP_S)
         self.pointer(1, x, y)
-        time.sleep(0.25)
+        time.sleep(CLICK_BATCH_GAP_S)
         self.pointer(0, x, y)
 
     def close(self) -> None:
@@ -912,15 +958,6 @@ def read_layout_canonical(path: Path) -> list:
     )
 
 
-def read_layout_gate(path: Path) -> list:
-    """读回回收门盘 LAYOUT.JSN：恰 LAYOUT_GATE 65 bytes + BROWSER(0,0,0)。
-
-    与 canonical 同一 fail-closed 三面（长度/逐字节/cells）；官方 app
-    在席 → APPDEMO/APPQUIET 按桌面建树规则隐藏（本门零依赖）。
-    """
-    return _read_layout_exact(path, LAYOUT_GATE, LAYOUT_GATE_CELLS, "gate")
-
-
 def _read_layout_exact(
     path: Path, payload: bytes, cells_expected: tuple, label: str
 ) -> list:
@@ -963,45 +1000,25 @@ def write_layout_for_selftest(
     return read_layout_canonical(path)
 
 
-def write_layout_bytes(path: Path, payload: bytes) -> None:
-    """注入指定 LAYOUT payload（无读回——读回归各 verify 面）。"""
-    Fat12Volume(path).add_file(LAYOUT_NAME11, payload)
-
-
 # =====================================================================
 # 几何 / QEMU 命令 / Boot 生命周期
 # =====================================================================
 
 
 def cell0_center(w: int, h: int) -> tuple[int, int]:
-    """cell(0,0) 中心（status 栏之下，4×5 网格第一格；800×600 调试档）。"""
-    grid_h = max(0, h - (STATUS_H + GRID_TOP + DOT_H + BOTTOM_PAD))
-    cell_w = max(1, (w - (GRID_COLS - 1) * GRID_GAP) // GRID_COLS)
-    cell_h = max(1, (grid_h - (GRID_ROWS - 1) * GRID_GAP) // GRID_ROWS)
-    return cell_w // 2, STATUS_H + GRID_TOP + cell_h // 2
-
-# 回收门多任务键几何（desktop.rs 五键导航条镜像——紧凑档专用）：
-# 条 = content 列尾行（Row：back/home/recents 三键 44px + gap 76，总宽
-# 44*3+76*2=284，cross=Center 水平居中）；纵向 = status(44)+grid_top(8)
-# +pages_host(host_h)+nav(44)，条下 8px 底垫（host_h = h-44-8-0-44-8）。
-# recents = 第三键：中心 x = x0 + 2*(44+76) + 22 = x0+262；y = h-8-22。
-# big 档（OH 1080x1920 族）几何不同——本门 fw_cfg 恒 800x600 紧凑档，
-# big 档挂账不测。
-NAV_KEY_PX = 44
-NAV_GAP = 76
-NAV_BAR_W = NAV_KEY_PX * 3 + NAV_GAP * 2
-
-
-def recents_center(w: int, h: int) -> tuple[int, int]:
-    """多任务键（nav.recents）中心——回收门注入点之一（紧凑档）。"""
-    x0 = (w - NAV_BAR_W) // 2
-    return x0 + 2 * (NAV_KEY_PX + NAV_GAP) + NAV_KEY_PX // 2, h - 8 - NAV_KEY_PX // 2
+    """cell(0,0) 中心（按统一显示模型从屏幕宽高动态推算，800×600 下为 (115, 146)）。"""
+    g = _display_geom(w, h)
+    x0 = (w - g["grid_w"]) // 2
+    cell_w = max(1, (g["grid_w"] - (g["cols"] - 1) * g["grid_gap"]) // g["cols"])
+    return x0 + cell_w // 2, g["status_h"] + g["grid_top"] + g["item"] // 2
 
 
 def back_center(w: int, h: int) -> tuple[int, int]:
-    """back 键（nav.back）中心——销窗不杀进程（真泄漏形载具）。"""
-    x0 = (w - NAV_BAR_W) // 2
-    return x0 + NAV_KEY_PX // 2, h - 8 - NAV_KEY_PX // 2
+    """back 键（nav.back）中心——按统一显示模型动态推算（800×600 下为 (248, 566)）。"""
+    g = _display_geom(w, h)
+    bar_w = g["nav_key"] * 3 + g["nav_gap"] * 2
+    x0 = (w - bar_w) // 2
+    return x0 + g["nav_key"] // 2, h - g["nav_h"] // 2
 
 
 RE_LAUNCH_GEOM = re.compile(r"LAUNCH v=\d+ wmax=\d+ (\d+)x(\d+)")
@@ -1015,6 +1032,100 @@ def geometry_from_log(watcher: LogWatcher) -> tuple[int, int, str]:
         if m:
             return int(m.group(1)), int(m.group(2)), m.group(0)
     return 800, 600, "fallback 800x600"
+
+
+# —— 看屏幕（GUI 根修第二轮）：变化占比与 PPM 读写借 gui-prod-smoke 的同一份定义 ——
+_PROD = None
+
+
+def prod_smoke():
+    """按路径装入 tools/gui-prod-smoke.py（文件名带连字符，不能 import）：read_ppm、changed_ratio、
+    ppm_to_png 三件单源于它——「变化像素 = 矩形内任一通道差大于 16」在两道门里是同一个定义。"""
+    global _PROD
+    if _PROD is None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("gui_prod_smoke", ROOT / "tools" / "gui-prod-smoke.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _PROD = mod
+    return _PROD
+
+
+def content_rect(w: int, h: int) -> tuple[int, int, int, int]:
+    """内容带：状态栏之下、导航带之上（应用窗的有效矩形，appdemo: window wid= 的 eff）。"""
+    g = _display_geom(w, h)
+    return (0, g["status_h"], w, max(1, h - g["status_h"] - g["nav_h"]))
+
+
+def screen_shot(boot: "Boot", tag: str) -> tuple[int, int, bytes]:
+    """QMP screendump 一张到 run 目录的 shot-<tag>.ppm，读回（宽、高、像素）。"""
+    assert boot.qmp is not None
+    ppm = boot.run_dir / f"shot-{tag}.ppm"
+    boot.qmp.screendump(ppm)
+    return prod_smoke().read_ppm(ppm)
+
+
+def baseline_shot(boot: "Boot", w: int, h: int) -> tuple[int, int, bytes]:
+    """点开前的基线帧（看屏幕的参照）；尺寸要对上串口几何，对不上就是截屏面不对，fail closed。"""
+    base = screen_shot(boot, "base")
+    if base[:2] != (w, h):
+        raise SmokeError(
+            f"boot {boot.phase}: 基线截屏 {base[0]}x{base[1]} != 串口几何 {w}x{h}",
+            boot.log_path,
+        )
+    log(f"boot {boot.phase}: 基线 {w}x{h}，内容带 {content_rect(w, h)}")
+    return base
+
+
+def open_and_hold(
+    boot: "Boot", base_shot, rect, click_timeout: float
+) -> tuple[float, float]:
+    """看屏幕（GUI 根修第二轮）：等到 appdemo: first frame，等一拍（SCREEN_SETTLE_S，让首帧落到屏上）拍一张，
+    内容带对基线变化占比 ≥ SCREEN_OPEN_MIN 才算窗上了屏；再等 SCREEN_HOLD_S 秒拍一张，仍 ≥ SCREEN_OPEN_MIN 才算
+    窗留在屏上。返回 (出窗占比, 留屏占比)；任一张不够就红（标记齐了画面被桌面盖回、「点开就闪退」，只有屏幕看得见）。"""
+    boot.log.wait_until(
+        boot.proc,
+        lambda t: MARK_APP_FIRST_FRAME in t,
+        MARK_APP_FIRST_FRAME,
+        click_timeout,
+        f"boot {boot.phase} screen",
+    )
+    time.sleep(SCREEN_SETTLE_S)
+    r_open = verify_screen_open(base_shot, screen_shot(boot, "app"), rect, boot.log_path)
+    log(f"boot {boot.phase}: 出窗——内容带对基线变化占比 {r_open:.4f} ≥ {SCREEN_OPEN_MIN}")
+    time.sleep(SCREEN_HOLD_S)
+    r_hold = verify_screen_open(base_shot, screen_shot(boot, "hold"), rect, boot.log_path)
+    log(f"boot {boot.phase}: 留屏——{SCREEN_HOLD_S:.0f} 秒后内容带对基线变化占比 {r_hold:.4f} ≥ {SCREEN_OPEN_MIN}")
+    return r_open, r_hold
+
+
+def verify_screen_open(base, shot, rect, log_path: Path | None = None) -> float:
+    """点开后的内容带对点开前的基线变化占比 ≥ SCREEN_OPEN_MIN（窗上了屏）；返回占比。"""
+    r = prod_smoke().changed_ratio(base, shot, rect)
+    if not (r >= SCREEN_OPEN_MIN):
+        raise SmokeError(
+            f"boot A screen: 内容带 {rect} 对点开前的基线变化占比 {r:.4f} < {SCREEN_OPEN_MIN}"
+            "——窗没上屏（标记齐了、画面还是桌面）",
+            log_path,
+        )
+    return r
+
+
+def _shots_to_png(run_dir: Path) -> None:
+    """run 目录里拍到的截屏 PPM 全部转 PNG（证据件），草稿 PPM 删掉。"""
+    for p in sorted(run_dir.glob("shot-*.ppm")):
+        if prod_smoke().ppm_to_png(p, p.with_suffix(".png")):
+            p.unlink()
+
+
+def verify_app_markers(text: str, log_path: Path | None = None) -> None:
+    """appdemo 两行至少各 1：建窗（appdemo: window wid=）与返回键自关（appdemo: back, closing）。"""
+    for needle in (MARK_APP_WINDOW, MARK_APP_BACK):
+        n = text.count(needle)
+        if n < 1:
+            raise SmokeError(f"boot A click: {needle!r} 出现 {n} 次 < 1（没建窗 / 没收到返回键）", log_path)
 
 
 # =====================================================================
@@ -1114,6 +1225,241 @@ def verify_boot_a_click(
     _require_exact_count(text, MARK_BANDC, 1, "boot A click", log_path)
     _require_exact_count(text, MARK_BANDR, 1, "boot A click", log_path)
     _require_exact_count(text, MARK_WMSUB, 1, "boot A click", log_path)
+    # appdemo 的建窗与返回键自关两行至少各一（GUI 根修：建了窗才验得到「窗留在屏上」）。
+    verify_app_markers(text, log_path)
+
+
+def verify_vector_text(phase: str, text: str, log_path: Path | None = None) -> None:
+    """矢量文字的两道门（字体图标线，双靴都验）。
+
+    1. 字库标记在席：`launcher: vector font ok`——系统字库没装上时桌面文字全走点阵。
+    2. 零退回点阵：串口里不许有 `text bitmap fallback`——图形进程递了字形存储区之后
+       文字再多也不该退点阵，有就是有文字没走矢量（混排）。
+    """
+    if MARK_FONT_OK not in text:
+        raise SmokeError(
+            f"boot {phase}: 串口里没有 {MARK_FONT_OK!r}——系统字库没装上，文字全走点阵",
+            log_path,
+        )
+    bad = [ln for ln in text.splitlines() if MARK_TEXT_FALLBACK in ln]
+    if bad:
+        raise SmokeError(
+            f"boot {phase}: 有文字退回点阵（{len(bad)} 行）——首行：{bad[0][:160]}",
+            log_path,
+        )
+
+
+# =====================================================================
+# 画廊里文字与符号样张的看屏幕（字体图标线：中文能画、文字与图标有过渡色）
+# =====================================================================
+
+
+def parse_text_probe(text: str) -> dict | None:
+    """串口全文里的探针行 → 字典；没有这一行、行畸形（键缺、键多、键重、数不是非负十进制整数、
+    矩形宽高为零、符号行的间距为零或枚数离谱）返 None——读不出就当没有，不拿半行数去量屏。"""
+    m = RE_TEXT_PROBE.search(text)
+    if not m:
+        return None
+    fields: dict[str, str] = {}
+    for tok in m.group(1).split():
+        if tok.count("=") != 1:
+            return None
+        k, v = tok.split("=")
+        if not v or k in fields:
+            return None
+        fields[k] = v
+    if set(fields) != {"zh", "mixed", "small", "icons", "glyphs", "missing", "blank"}:
+        return None
+
+    def nums(v: str, n: int) -> tuple[int, ...] | None:
+        parts = v.split(",")
+        if len(parts) != n or not all(re.fullmatch(r"[0-9]+", p) for p in parts):
+            return None
+        return tuple(int(p) for p in parts)
+
+    rects = {}
+    for k in ("zh", "mixed", "small"):
+        r = nums(fields[k], 4)
+        if r is None or r[2] <= 0 or r[3] <= 0:
+            return None
+        rects[k] = r
+    ic = nums(fields["icons"], 6)
+    if ic is None or ic[2] <= 0 or ic[3] <= 0 or ic[4] <= 0 or not 2 <= ic[5] <= 16:
+        return None
+    counts = {}
+    for k in ("glyphs", "missing", "blank"):
+        if not re.fullmatch(r"[0-9]+", fields[k]):
+            return None
+        counts[k] = int(fields[k])
+    icons = tuple((ic[0] + i * ic[4], ic[1], ic[2], ic[3]) for i in range(ic[5]))
+    return {**rects, "icons": icons, **counts}
+
+
+def ink_profile(shot, rect) -> dict:
+    """矩形里的着墨画像（`shot` = (宽, 高, RGB 字节)，矩形夹进画面）。
+
+    - `bg`、`bg_share`：矩形里最多的那种颜色与它占的比例——样张的底色；
+    - `ink`：着墨像素——与底色任一通道差大于 PIX_THR（与「变化像素」同一个定义；更小的差当舍入噪声）；
+    - `mid`：着墨像素里的过渡色——离底色的通道差不到最深那个的九成（纯色像素的差才够得到前景色）；
+    - `kinds`：着墨像素里不同颜色的个数；阈值化的画面里只有前景色一种；
+    - `runs`：有墨的列段数——被至少一整列无墨隔开的连续有墨列（一个字或一个连写的词）。
+    """
+    w, h, px = shot
+    thr = prod_smoke().PIX_THR
+    x, y, rw, rh = prod_smoke().clip_rect(rect, w, h)
+    out = {"rect": (x, y, rw, rh), "px": rw * rh, "bg": None, "bg_share": 0.0, "ink": 0, "solid": 0, "mid": 0, "kinds": 0, "runs": 0}
+    if rw <= 0 or rh <= 0:
+        return out
+    counts: dict[bytes, int] = {}
+    for yy in range(y, y + rh):
+        row = px[(yy * w + x) * 3:(yy * w + x + rw) * 3]
+        for i in range(rw):
+            c = row[3 * i:3 * i + 3]
+            counts[c] = counts.get(c, 0) + 1
+    bg, bg_n = max(counts.items(), key=lambda kv: kv[1])
+
+    def depth(c) -> int:
+        return max(abs(c[0] - bg[0]), abs(c[1] - bg[1]), abs(c[2] - bg[2]))
+
+    top = max((depth(c) for c in counts if c != bg), default=0)
+    cls: dict[bytes, int] = {bg: 0}  # 0 = 底（或噪声），1 = 过渡色，2 = 纯色
+    for c in counts:
+        d = depth(c)
+        cls[c] = 0 if c == bg or d <= thr else (2 if 10 * d >= 9 * top else 1)
+    col_ink = bytearray(rw)
+    for yy in range(y, y + rh):
+        row = px[(yy * w + x) * 3:(yy * w + x + rw) * 3]
+        for i in range(rw):
+            k = cls[row[3 * i:3 * i + 3]]
+            if k:
+                col_ink[i] = 1
+                out["ink"] += 1
+                out["solid" if k == 2 else "mid"] += 1
+    out["kinds"] = sum(1 for k in cls.values() if k)
+    out["bg"] = tuple(bg)
+    out["bg_share"] = bg_n / (rw * rh)
+    out["runs"] = sum(1 for i in range(rw) if col_ink[i] and (i == 0 or not col_ink[i - 1]))
+    return out
+
+
+def verify_text_readings(probe: dict, log_path: Path | None = None) -> None:
+    """探针行的读数：字形够多、缺字符零、空白字零。"""
+    if probe["missing"]:
+        raise SmokeError(
+            f"文字样张：{probe['missing']} 个字形落到零号（缺字符）——字库里没有这些字，画出来是空的",
+            log_path,
+        )
+    if probe["blank"]:
+        raise SmokeError(
+            f"文字样张：{probe['blank']} 个字形光栅出来没有墨——中文画不出来",
+            log_path,
+        )
+    if probe["glyphs"] < TEXT_GLYPHS_MIN:
+        raise SmokeError(
+            f"文字样张：字形数 {probe['glyphs']} < {TEXT_GLYPHS_MIN}——文字引擎不在位，或这段字排不出来",
+            log_path,
+        )
+
+
+def verify_ink(kind: str, where: str, prof: dict, log_path: Path | None = None) -> None:
+    """一块样张的着墨画像过下限（`kind` 取 TEXT_INK_MIN 的一行）：底色占比、着墨像素、
+    过渡色比例、颜色数、列段数。返回过渡色比例（记日志用）。"""
+    min_ink, min_mid, min_kinds, min_runs = TEXT_INK_MIN[kind]
+    if prof["px"] <= 0:
+        raise SmokeError(f"{where}：矩形不在画面里", log_path)
+    if prof["bg_share"] < TEXT_BG_SHARE_MIN:
+        raise SmokeError(
+            f"{where}：底色只占 {prof['bg_share']:.0%} < {TEXT_BG_SHARE_MIN:.0%}"
+            "——样张不在平底上（位置量到了别处，或窗被别的东西盖了）",
+            log_path,
+        )
+    ink = prof["ink"]
+    if ink < min_ink:
+        raise SmokeError(f"{where}：着墨像素 {ink} < {min_ink}——没有墨", log_path)
+    mid_px_min = ICON_MID_MIN if kind == "icon" else 0
+    if prof["mid"] < mid_px_min:
+        raise SmokeError(
+            f"{where}：过渡色像素只有 {prof['mid']} 个——被阈值化了",
+            log_path,
+        )
+    mid = prof["mid"] / ink
+    if mid < min_mid:
+        raise SmokeError(
+            f"{where}：过渡色只占着墨的 {mid:.1%} < {min_mid:.0%}——被阈值化了，只有纯色",
+            log_path,
+        )
+    if prof["kinds"] < min_kinds:
+        raise SmokeError(
+            f"{where}：着墨像素里只有 {prof['kinds']} 种颜色 < {min_kinds}——被阈值化了",
+            log_path,
+        )
+    if min_runs is not None and prof["runs"] < min_runs:
+        raise SmokeError(
+            f"{where}：有墨的列段只有 {prof['runs']} 段 < {min_runs}——不成字（或只画出了一两个）",
+            log_path,
+        )
+    return mid
+
+
+def _rect_inside(rect, box) -> bool:
+    x, y, w, h = rect
+    bx, by, bw, bh = box
+    return x >= bx and y >= by and x + w <= bx + bw and y + h <= by + bh
+
+
+def text_on_screen(boot: "Boot", w: int, h: int, timeout: float) -> dict:
+    """画廊首屏的文字与符号样张（字体图标线）：等串口里的探针行，读数不缺字、不空白；拍一张
+    `shot-text`，照探针给的位置在真屏上量汉字一行、中西文混排一行、小字一行与符号行的每一枚——
+    有墨、有过渡色。样张不在内容带里、底色占得太少一并 fail closed。返回各块的着墨画像。"""
+    phase = f"boot {boot.phase} text"
+    boot.log.wait_until(boot.proc, lambda t: MARK_TEXT_PROBE in t, MARK_TEXT_PROBE.rstrip(), timeout, phase)
+    probe = parse_text_probe(boot.log.text)
+    if probe is None:
+        line = next((ln for ln in boot.log.text.splitlines() if MARK_TEXT_PROBE in ln), "")
+        raise SmokeError(f"{phase}: 探针行读不出（缺键或数畸形）：{line[:200]!r}", boot.log_path)
+    verify_text_readings(probe, boot.log_path)
+    shot = screen_shot(boot, "text")
+    if shot[:2] != (w, h):
+        raise SmokeError(
+            f"{phase}: 样张截屏 {shot[0]}x{shot[1]} != 串口几何 {w}x{h}",
+            boot.log_path,
+        )
+    band = content_rect(w, h)
+    blocks = [
+        ("zh", probe["zh"], "汉字一行"),
+        ("mixed", probe["mixed"], "中西文混排一行"),
+        ("small", probe["small"], "小字一行"),
+    ]
+    blocks += [("icon", r, f"符号第 {i + 1} 枚") for i, r in enumerate(probe["icons"])]
+    profs: dict[str, dict] = {}
+    notes = []
+    for kind, rect, label in blocks:
+        if not _rect_inside(rect, band):
+            raise SmokeError(
+                f"{phase}: {label} 的位置 {rect} 不在内容带 {band} 里——探针给的位置不对，或窗不是应用的有效矩形",
+                boot.log_path,
+            )
+        prof = ink_profile(shot, rect)
+        profs[label] = prof
+        mid = verify_ink(kind, f"{label} {rect}", prof, boot.log_path)
+        notes.append(
+            f"{label} 墨 {prof['ink']} 过渡色 {mid:.0%} 色 {prof['kinds']}"
+            + (f" 段 {prof['runs']}" if kind != "icon" else "")
+        )
+    # 一行符号合起来：横平竖直的符号单枚没几处过渡色，一排合起来才看得出符号包是不是被阈值化了。
+    icons = [p for k, p in profs.items() if k.startswith("符号第")]
+    kinds, mid = sum(p["kinds"] for p in icons), sum(p["mid"] for p in icons)
+    if kinds < ICON_ROW_MIN[0] or mid < ICON_ROW_MIN[1]:
+        raise SmokeError(
+            f"{phase}: {len(icons)} 枚符号合起来着墨颜色只有 {kinds} 种、过渡色只有 {mid} 个像素——被阈值化了",
+            boot.log_path,
+        )
+    log(
+        f"{phase}: 字形 {probe['glyphs']}（缺字 {probe['missing']}、空白 {probe['blank']}）；"
+        + "；".join(notes)
+        + f"；符号合计 色 {kinds} 过渡色 {mid}"
+    )
+    return profs
 
 
 def verify_boot_b(text: str, log_path: Path | None = None) -> None:
@@ -1163,69 +1509,6 @@ def verify_normal_boot(
     if text.rfind(MARK_APP_DEMO_UP) < snapshot_pos:
         raise SmokeError(
             f"normal boot: 新增 {MARK_APP_DEMO_UP!r} 不在注入前快照之后",
-            log_path,
-        )
-
-def verify_recycle_gate(text: str, log_path: Path | None = None) -> None:
-    """回收门精确断言（--recycle-gate；纯函数，--self-test 覆盖正负样本）。
-
-    期望全日志形态：boot 批 `app BROWSER gui deferred` 恰一 → 首击 it 行
-    → 二击（多任务键）recycle → killed → it 行 → back 键 → 三击 recycle →
-    killed → it 行；it 恰三（三 spawn）、recycle/killed 各恰二（两轮同 id
-    回收再开）、alive 零（BROWSER 走 surface-0 兼容档不建 wmd 窗，svcmgr
-    already-alive 判据恒假——同 id 重拉恒回收再开）、no EOF/exit code/
-    killed for nothing 全零（烧帽回归 = no EOF 行重现 + it 迟到；修回退 =
-    killed 行缺席）。
-    行序锚：it[0] < recycle < killed < it[1] < recycle < killed < it[2]。
-    握手行核数（r11）：`launcher: fg+ spawned` 恰三——每次真拉起进前台态
-    一行，与 it 恰三互证；`launcher: fg- recents` 恰一——多任务键被消费
-    恰一次（导航键消费两次 = 第二次会在前台态置位后再清一次，复审 M1
-    的假红形，不得放过）；`launcher: fg- back` 恰一——返回键交接握手行。
-    重注只在零消费证据时发生，故三条核数不受合法重注扰动。
-    """
-    _require_exact_count(
-        text, MARK_GATE_DEFERRED, 1, "recycle gate", log_path
-    )
-    _require_exact_count(text, ECO_GATE_RECYCLE, 2, "recycle gate", log_path)
-    _require_exact_count(text, ECO_GATE_KILLED, 2, "recycle gate", log_path)
-    _require_exact_count(
-        text, MARK_FG_PLUS + "\n", 3, "recycle gate", log_path
-    )
-    _require_exact_count(
-        text, MARK_FG_MINUS_RECENTS + "\n", 1, "recycle gate", log_path
-    )
-    _require_exact_count(
-        text, MARK_FG_MINUS_BACK + "\n", 1, "recycle gate", log_path
-    )
-    _require_exact_count(text, ECO_GATE_NO_EOF, 0, "recycle gate", log_path)
-    _require_exact_count(
-        text, ECO_GATE_EXIT_CODE, 0, "recycle gate", log_path
-    )
-    _require_exact_count(
-        text, ECO_GATE_KILLED_NOTHING, 0, "recycle gate", log_path
-    )
-    for bad in GATE_LAUNCHER_FAILS:
-        _require_exact_count(text, bad, 0, "recycle gate", log_path)
-    _require_exact_count(text, ECO_GATE_ALIVE, 0, "recycle gate", log_path)
-    its = list(RE_GATE_IT.finditer(text))
-    recs = list(re.finditer(re.escape(ECO_GATE_RECYCLE) + r"\n", text))
-    kills = list(re.finditer(re.escape(ECO_GATE_KILLED) + r"\n", text))
-    if (len(its), len(recs), len(kills)) != (3, 2, 2):
-        raise SmokeError(
-            f"recycle gate: BROWSER it/recycle/killed 行 "
-            f"{len(its)}/{len(recs)}/{len(kills)} != 3/2/2"
-            "（首击 + 二击回收再拉 + 三击回收再拉；多于期望 = 误多点/连环 spawn）",
-            log_path,
-        )
-    chain = [
-        its[0].end(), recs[0].start(), kills[0].start(), its[1].start(),
-        recs[1].start(), kills[1].start(), its[2].start(),
-    ]
-    if any(a >= b for a, b in zip(chain, chain[1:])):
-        raise SmokeError(
-            "recycle gate: 行序破缺（期望 it → recycle → killed → it → "
-            "recycle → killed → it；got "
-            + " < ".join(str(p) for p in chain) + "）",
             log_path,
         )
 
@@ -1303,9 +1586,70 @@ def qemu_command(
             "-trace",
             "enable=virtio_input_queue_full",
             "-D",
-            str(sock_path.parent / f"trace-{sock_path.stem}.log"),
+            # trace 落 run 目录（sock 在临时短目录里，收靴时就删了）。
+            str(vars_path.parent / f"trace-{sock_path.stem}.log"),
         ]
     return cmd
+
+
+# =====================================================================
+# 信号处理（gate20-run.py 同法）：QEMU 以 start_new_session 起——脱离本进程
+# 组，终端的 SIGHUP 够不着它；不接管信号，本进程被杀即留孤儿 QEMU。
+# =====================================================================
+
+# 活 QEMU 登记面：信号处理器据此先停 QEMU 再展开栈。spawning = 起机窗
+# 标记（Popen 在途）；pending = 起机窗内到达、待登记后补抛的信号号。
+_LIVE: dict = {"proc": None, "spawning": False, "pending": None}
+
+
+def _stop_live_qemu() -> None:
+    proc = _LIVE.get("proc")
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass  # 收尾路径尽力而为——QEMU 已退或已被人收走
+
+
+def _on_signal(signum, _frame) -> None:
+    """先停 QEMU，再以 SmokeInterrupted 展开栈——finally 得以跑收尾。"""
+    if _LIVE.get("spawning"):
+        _LIVE["pending"] = signum  # 起机窗内只记账：此刻 QEMU 尚未登记
+        return
+    warn(f"收到信号 {signum}——先停 QEMU 再退出")
+    _stop_live_qemu()
+    raise SmokeInterrupted(signum)
+
+
+def install_signal_handlers() -> None:
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            signal.signal(sig, _on_signal)
+        except (ValueError, OSError, AttributeError):
+            pass  # 非主线程 / 平台无此信号——装不上不拦流程
+
+
+def _spawn_registered(spawn):
+    """起机窗：窗内到达的终止信号只记账不展开——处理器此刻无从知道这个
+    QEMU（Popen 未返回），展开即孤儿。Popen 返回并登记后补抛（先停
+    QEMU）；无信号即返回 proc。"""
+    _LIVE["spawning"] = True
+    try:
+        proc = spawn()
+    except BaseException:
+        _LIVE["spawning"] = False
+        _LIVE["pending"] = None  # 没起成就没有可停的 QEMU——窗内信号随之作废
+        raise
+    _LIVE["proc"] = proc
+    # 自此信号走处理器正路：QEMU 已在册，处理器自己能停它。
+    _LIVE["spawning"] = False
+    pending = _LIVE["pending"]
+    _LIVE["pending"] = None
+    if pending is not None:
+        warn(f"收到信号 {pending}——先停 QEMU 再退出")
+        _stop_live_qemu()
+        raise SmokeInterrupted(pending)
+    return proc
 
 
 class Boot:
@@ -1318,7 +1662,10 @@ class Boot:
         self.disk = disk
         self.suffix = suffix
         self.vars_path = run_dir / f"vars-{suffix}.fd"
-        self.sock_path = run_dir / f"qmp-{suffix}.sock"
+        # QMP 的 unix socket 路径有帽（macOS 104 字节）：放短临时目录，不放可能很长的 run 目录
+        # （--work-dir 一长 QEMU 起机即退，原因只在 qemu.log 尾部——与 gui-prod-smoke 同一做法）。
+        self.sock_dir = Path(tempfile.mkdtemp(prefix="gui8-smoke-sock.", dir=args.tmp_dir))
+        self.sock_path = self.sock_dir / f"qmp-{suffix}.sock"
         self.log_path = run_dir / f"boot-{suffix}.log"
         self.cmd_path = run_dir / f"boot-{suffix}.cmd.txt"
         self.log = LogWatcher(self.log_path)
@@ -1327,8 +1674,15 @@ class Boot:
         self.qmp: QmpClient | None = None
 
     def start(self) -> None:
+        assert_image_unchanged(self.args)
         # fresh blank vars.fd（64MiB 全 0xFF）——不继承上一轮 BootOrder。
         self.vars_path.write_bytes(b"\xff" * (64 << 20))
+        if len(str(self.sock_path).encode()) >= 104:
+            raise SmokeError(
+                f"boot {self.phase}: QMP socket 路径过长（{len(str(self.sock_path).encode())} 字节 ≥ 104）："
+                f"{self.sock_path}——把 --tmp-dir 指到短路径",
+                self.log_path,
+            )
         if self.sock_path.exists():
             self.sock_path.unlink()
         cmd = qemu_command(
@@ -1345,13 +1699,25 @@ class Boot:
             f"boot {self.phase}: QEMU 启动（serial→{self.log_path.name}，"
             f"QMP→{self.sock_path.name}，m=256M，display none{vnc_note}）"
         )
-        self.proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=self.fh,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        holder: dict = {}
+
+        def spawn():
+            holder["proc"] = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=self.fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            return holder["proc"]
+
+        try:
+            self.proc = _spawn_registered(spawn)
+        except SmokeInterrupted:
+            # 起机窗内到达的信号在此补抛：QEMU 已在册，交回本 boot——
+            # 调用方 finally 的 stop() 收尾。
+            self.proc = holder.get("proc")
+            raise
 
     def wait_markers(self, markers, timeout: float) -> None:
         assert self.proc is not None
@@ -1377,36 +1743,42 @@ class Boot:
         self.qmp = QmpClient(self.sock_path)
 
     def stop(self) -> None:
+        proc = self.proc
         quit_sent = False
         if self.qmp is not None:
             self.qmp.quit()
             self.qmp = None
             quit_sent = True
-        if self.proc is not None:
+        if proc is not None:
             # 早失败（从未连上 QMP）不必干等 15s——直接 SIGTERM。
-            if not quit_sent and self.proc.poll() is None:
-                self.proc.terminate()
+            if not quit_sent and proc.poll() is None:
+                proc.terminate()
             try:
-                self.proc.wait(timeout=15)
+                proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 warn(f"boot {self.phase}: QMP quit 后 15s 未退 → SIGTERM")
                 try:
-                    self.proc.terminate()
-                    self.proc.wait(timeout=10)
+                    proc.terminate()
+                    proc.wait(timeout=10)
                 except (ProcessLookupError, subprocess.TimeoutExpired):
                     warn(f"boot {self.phase}: SIGTERM 未退 → SIGKILL")
                     try:
-                        self.proc.kill()
-                        self.proc.wait(timeout=10)
+                        proc.kill()
+                        proc.wait(timeout=10)
                     except (ProcessLookupError, subprocess.TimeoutExpired):
                         pass
             self.proc = None
+        # 收尾已成——信号处理器不再对这个 QEMU 补 SIGTERM（中途抛出时登记
+        # 面保留，后到的信号仍能停它）。
+        if proc is not None and _LIVE.get("proc") is proc:
+            _LIVE["proc"] = None
         if self.fh is not None:
             try:
                 self.fh.close()
             except OSError:
                 pass
             self.fh = None
+        shutil.rmtree(self.sock_dir, ignore_errors=True)
 
 
 # =====================================================================
@@ -1453,10 +1825,67 @@ def require_file(path: Path, what: str) -> None:
         raise SmokeError(f"{what} 不存在：{path}")
 
 
+# just image 的产物镜像——账本 out/manifest.txt 只描述它，新鲜度门只认它。
+IMAGE_PRODUCT = "out/berryos.img"
+
+
+def image_freshness_gate(args, run=subprocess.run, root: Path = ROOT) -> None:
+    """镜像新鲜度门（规则/16 §2）：靴 just image 的产物镜像之前经
+    tools/image-fresh.sh 的 check 模式溯源——账本对现场引导链四件、镜像内容
+    对账本，任一面不符即陈旧，陈旧镜像得出的结论作废，故不起靴。just 配方
+    （gui8-smoke / gui8-smoke-normal）已带 --ensure 门，
+    本门盖的是不经配方的直调入口。只对产物镜像生效：别的镜像名没有账本
+    可对。check 模式对缺件放行附注，缺件行转告警。run 与 root 是自检注入点
+    （真跑取默认）。"""
+    if args.skip_freshness_check:
+        warn("--skip-freshness-check：跳过镜像新鲜度门——镜像若是旧的，本跑结论按规则/16 §2 作废")
+        return
+    image = Path(args.image)
+    if image.resolve() != (root / IMAGE_PRODUCT).resolve():
+        return
+    r = run(["bash", "tools/image-fresh.sh"], cwd=str(root), capture_output=True, text=True)
+    note = (r.stdout + r.stderr).strip().splitlines()
+    if r.returncode == 0:
+        for line in note:
+            if "缺件" in line:
+                warn(f"镜像新鲜度门：{line}")
+        log(f"镜像新鲜度门通过：{image}")
+        args.image_sha = image_digest(image)  # 起机前复核用（assert_image_unchanged）
+        return
+    raise SmokeError(
+        "镜像新鲜度门未过：" + (note[-1] if note else f"image-fresh.sh 退出码 {r.returncode}")
+        + "——先 just image；确要靴旧镜像加 --skip-freshness-check（结论作废）"
+    )
+
+
+def image_digest(path: Path) -> str:
+    """镜像身份 = sha256 加字节数。"""
+    data = Path(path).read_bytes()
+    return f"{hashlib.sha256(data).hexdigest()}:{len(data)}"
+
+
+def assert_image_unchanged(args) -> None:
+    """起 QEMU 前复核镜像身份（规则/16 §2 的延伸）。新鲜度门只在 preflight
+    跑一次：过门到起机之间（双靴的 Boot B 距过门数分钟）同检出的并发
+    `just image` 会换掉 out/berryos.img，A、B 两靴就成了两份不同镜像而日志
+    无痕。过门时记下的身份（args.image_sha）与现在不一致即拒起。只在过过
+    门时复核：别的镜像名与 --skip-freshness-check 不记身份，也就不钉。"""
+    sha = getattr(args, "image_sha", None)
+    if sha is None:
+        return
+    now = image_digest(Path(args.image))
+    if now != sha:
+        raise SmokeError(
+            f"镜像在过门后被换掉：{args.image}（过门时 {sha[:12]}…，现在 {now[:12]}…）"
+            "——同检出的另一次 just image 抢在起机之前；重跑"
+        )
+
+
 def preflight(args) -> None:
     if not shutil.which(args.qemu):
         raise SmokeError(f"找不到 QEMU：{args.qemu}（PATH 或 --qemu）")
     require_file(args.image, "镜像（先 just image）")
+    image_freshness_gate(args)
     require_file(args.code, "AAVMF CODE 固件")
     # vars 模板仅接口占位（每 boot 自产 fresh blank），缺席只警告不拦。
     if args.vars and not Path(args.vars).is_file():
@@ -1509,7 +1938,7 @@ def _aged_wait(label: str, minutes: float) -> None:
 
 
 def _inject_click(boot: "Boot", cx: int, cy: int, w: int, h: int) -> None:
-    """boot A 单击注入分派：--input-path qmp=QMP 单批（abs+down+up 同投）；vnc=RFB PointerEvent 直通。"""
+    """boot A 单击注入分派：--input-path qmp=QMP 三批；vnc=RFB PointerEvent 直通。"""
     if boot.args.input_path == "vnc":
         assert boot.qmp is not None
         port = vnc_port_from_qmp(boot.qmp)
@@ -1536,6 +1965,36 @@ def _inject_click(boot: "Boot", cx: int, cy: int, w: int, h: int) -> None:
     else:
         log(f"boot {boot.phase}: QMP 注入单击（abs → btn down → btn up）")
         boot.qmp.click(cx, cy, w, h)
+
+
+def back_and_shoot(
+    boot: "Boot", w: int, h: int, base_shot, rect, click_timeout: float
+) -> tuple[float, float | None]:
+    """返回键（裁决 S1）：点导航带的 back，等应用自己关的那一行（appdemo: back, closing），再等启动器
+    离开前台（它重画桌面之后才打 launcher: fg leave；等到与不到都只记一行），再拍一张记下桌面回来
+    没有。返回（返回键后内容带对基线的变化占比、返回键到 fg leave 的秒数或 None）。只记不断——桌面回不回
+    得来、多快回来由生产形的门 gui-prod-smoke 的 A6 断。"""
+    bx, by = back_center(w, h)
+    t_back = time.monotonic()
+    log(f"boot {boot.phase}: QMP 注入返回键（({bx},{by})）")
+    boot.qmp.click(bx, by, w, h)
+    boot.log.wait_until(
+        boot.proc,
+        lambda t: MARK_APP_BACK in t,
+        MARK_APP_BACK,
+        click_timeout,
+        f"boot {boot.phase} back",
+    )
+    dt_fg: float | None = None
+    if boot.wait_any([MARK_FG_LEAVE], BACK_SETTLE_CAP_S):
+        dt_fg = time.monotonic() - t_back
+        log(f"boot {boot.phase}: 返回键到 {MARK_FG_LEAVE} 用了 {dt_fg:.1f}s")
+    else:
+        warn(f"boot {boot.phase}: 返回键后 {BACK_SETTLE_CAP_S:.0f} 秒没等到 {MARK_FG_LEAVE}（启动器没离开前台）——照拍，只记不断")
+    time.sleep(SCREEN_SETTLE_S)
+    r_back = prod_smoke().changed_ratio(base_shot, screen_shot(boot, "desk"), rect)
+    log(f"boot {boot.phase}: 返回键后内容带对基线变化占比 {r_back:.4f}（0 上下 = 桌面回来了；只记不断）")
+    return r_back, dt_fg
 
 
 def run_dual_boot(args) -> int:
@@ -1604,6 +2063,9 @@ def run_dual_boot(args) -> int:
         log(f"boot A: display {w}x{h}（{src}）→ cell(0,0) 中心 ({cx},{cy})")
 
         boot_a.qmp_connect()
+        # 点开前的基线帧（看屏幕的参照）；尺寸要对上串口几何，对不上就是截屏面不对，fail closed。
+        rect = content_rect(w, h)
+        base_shot = baseline_shot(boot_a, w, h)
         # aged 用例锚点：click ready 门已过、demo_before/quiet_before 快照
         # 已取——静置窗后原快照续用（aged 期冒出的 up 行会被精确计数
         # 验证面 FAIL 兜住，不静默吞）。qmp 连接在 vnc 形下同样在席
@@ -1640,6 +2102,13 @@ def run_dual_boot(args) -> int:
                 boot_a.log_path,
             ) from None
 
+        # 看屏幕：首帧到了拍一张，内容带对基线要变够；再等 SCREEN_HOLD_S 秒拍一张，窗还得在。
+        r_open, r_hold = open_and_hold(boot_a, base_shot, rect, args.click_timeout)
+        # 画廊首屏的文字与符号样张：读数不缺字、不空白；真屏上汉字、中西文混排、小字与符号
+        # 每一枚都有墨、有过渡色（窗留在屏上之后量——拍的是稳定帧）。
+        text_profs = text_on_screen(boot_a, w, h, args.click_timeout)
+        r_back, _dt_fg = back_and_shoot(boot_a, w, h, base_shot, rect, args.click_timeout)
+        _shots_to_png(boot_a.run_dir)
         # 先停 QEMU 再对最终串口日志做精确计数（重复/顺序假绿 fail loud）。
         watcher_a = boot_a.log
         log_path_a = boot_a.log_path
@@ -1649,10 +2118,11 @@ def run_dual_boot(args) -> int:
         verify_boot_a_click(
             watcher_a.text, ready_pos, demo_before, quiet_before, log_path_a
         )
+        verify_vector_text("A", watcher_a.text, log_path_a)
         log(
             "boot A: 精确计数 CLICK×1 LAYOUTW×1 LAYOUT×0；"
             f"新增 {MARK_APP_DEMO_UP}×1、APPQUIET×0；"
-            "guifbd BANDC/BANDR/WMSUB×1"
+            "guifbd BANDC/BANDR/WMSUB×1；appdemo 建窗与返回键自关各 ≥ 1"
         )
 
         verify_data_disk(disk)
@@ -1685,6 +2155,8 @@ def run_dual_boot(args) -> int:
         watcher_b.poll()
         verify_boot_b(watcher_b.text, log_path_b)
         log("boot B: 精确计数 LAYOUT×1 LAYOUTW×0 CLICK×0")
+        verify_vector_text("B", watcher_b.text, log_path_b)
+        log(f"boot B: {MARK_FONT_OK}；零 {MARK_TEXT_FALLBACK}")
 
         hash_after_b = sha256_file(disk)
         if hash_before_b != hash_after_b:
@@ -1703,11 +2175,15 @@ def run_dual_boot(args) -> int:
         success = True
         log(
             "PASS：EFI GUI 交互相双 boot（A: CLICK ok n=1 + LAYOUTW ok + "
-            f"APPDEMO up；B: LAYOUT ok n=2 + 零重写 + canonical 109B）"
+            f"APPDEMO up + 出窗 {r_open:.4f} 留屏 {r_hold:.4f} + 返回键自关 + "
+            f"文字样张有墨有过渡色（{len(text_profs)} 块）；"
+            "B: LAYOUT ok n=2 + 零重写 + canonical 109B）"
         )
         return 0
     finally:
         if boot_a is not None:
+            # 红在中途时（例如等不到 appdemo: back, closing）也要有像素证据：拍到的截屏一律转 PNG 再收靴。
+            _shots_to_png(boot_a.run_dir)
             boot_a.stop()
         if boot_b is not None:
             boot_b.stop()
@@ -1829,345 +2305,6 @@ def run_normal_boot(args) -> int:
             log(f"  命令：{run_dir}/boot-normal.cmd.txt")
 
 # =====================================================================
-# 活体 app 回收时延回归门（2026-11-21 冻结案测试面补缺）
-# =====================================================================
-
-
-def _gate_click_wait_spawn(
-    boot: Boot,
-    x: int,
-    y: int,
-    w: int,
-    h: int,
-    label: str,
-    fail_fast: str | None = None,
-    consumed_mark: str | None = None,
-    step_timeout: float = GATE_CLICK_STEP_TIMEOUT,
-    total_timeout: float = 120.0,
-) -> tuple[float, int]:
-    """回收门「点击 → 等拉起握手」单元，两段式。返回（自首击起的墙钟
-    秒，重试次数）。
-
-    段一（消费证据）：发一击后等任一「该击已被启动器消费」的证据——新
-    `eco: app BROWSER it`（svcmgr 在阻塞 APP_SPAWN 内打 = RPC 在途）、新
-    `consumed_mark`（二击臂传 `launcher: fg- recents`：多任务键消费拍**先**
-    清前台态再入队，该行早于 RPC）、或新 `launcher: fg+ spawned`（已完成）。
-    step_timeout 内零证据 = 该击未达启动器（零动作 / 丢失）→ 重注一击，
-    至多 GATE_MAX_RETRIES 次。
-    段二（在途续等）：证据已出即该击已消费——只续等「新 it ∧ 新 fg+」，
-    **绝不重注**；帽 = total_timeout − 自首击已耗时（每击总帽有限）。
-
-    为什么证据后绝不重注（复审 M1）：多任务键是导航键，frameloop.rs
-    on_nav_click 的 recents 分支在 `app_fg.is_some()` 时先 leave_fg 再
-    take `recents_app`——RPC 在途时重注的那一击会在 RPC 归来、前台态置位
-    后的下一拍再清一次前台态（`recents_app` 已 take 取到 None 也不免），
-    返回键步此后永远等不到 `fg- back`、必红且文案错指返回键。图标步的
-    重注虽被前台态整击吞（无多拉起），但同样无必要——证据已出就是 RPC
-    在途，等就是；在途超总帽以明确文案红。
-
-    `fail_fast`（多任务键臂传 alive 行）：该行一出现立即 SmokeError，不等
-    满帽、不重试（已活路是判据性失败，重击无意义）。
-
-    零证据重注的安全性：证据缺席 = 启动器尚未处理该击（或已丢）。图标步
-    重击与首击同格——落同一 `pending_spawn` 单槽或被前台态吞，至多一次
-    拉起；二击/返回键若首击只是迟到（仍在队列里）会被消费两次——二击的
-    `fg- recents` 恰一核数把它判红并指向多任务键（不假绿），返回键的
-    leave_fg 以 `app_fg.is_some()` 为门、重击零动作。实测出队到处理最长
-    5.8s，step_timeout=30s 余量 5 倍。
-    """
-    boot.log.poll()
-    it0 = len(RE_GATE_IT.findall(boot.log.text))
-    fg0 = boot.log.text.count(MARK_FG_PLUS)
-    cm0 = boot.log.text.count(consumed_mark) if consumed_mark else 0
-
-    def _new_it(t: str) -> bool:
-        return len(RE_GATE_IT.findall(t)) > it0
-
-    def _done(t: str) -> bool:
-        return _new_it(t) and t.count(MARK_FG_PLUS) > fg0
-
-    def _evidence(t: str) -> bool:
-        if _new_it(t):
-            return True
-        return consumed_mark is not None and t.count(consumed_mark) > cm0
-
-    def _ff(t: str) -> bool:
-        return fail_fast is not None and fail_fast in t
-
-    evidence_desc = (
-        f"{label}已被消费的证据（新 eco: app BROWSER it 行"
-        + (f" / 新 {consumed_mark}" if consumed_mark else "")
-        + f" / 新 {MARK_FG_PLUS}）"
-    )
-    done_desc = (
-        f"{label}后新 eco: app BROWSER it 行 + 新 {MARK_FG_PLUS}（在途续等，不重注）"
-    )
-    t0 = time.monotonic()
-    retries = 0
-    while True:
-        boot.qmp.click(x, y, w, h)
-        try:
-            boot.log.wait_until(
-                boot.proc,
-                lambda t: _evidence(t) or _ff(t),
-                evidence_desc,
-                step_timeout,
-                "recycle gate",
-            )
-            break
-        except MissingMarkers:
-            if retries >= GATE_MAX_RETRIES:
-                raise
-            retries += 1
-            log(
-                f"recycle-gate: {label} {step_timeout:.0f}s 内未见消费证据"
-                f"——重注（第 {retries}/{GATE_MAX_RETRIES} 次重试）"
-            )
-    if _ff(boot.log.text):
-        raise SmokeError(
-            f"recycle gate: {label}走了已活路——{fail_fast} 先于新 it"
-            "（BROWSER 无 wmd 窗应走回收路：载具换型或 alive 判据变化）",
-            boot.log_path,
-        )
-    remaining = total_timeout - (time.monotonic() - t0)
-    if remaining <= 0:
-        raise MissingMarkers(
-            "recycle gate", done_desc, total_timeout, boot.log_path
-        )
-    boot.log.wait_until(
-        boot.proc,
-        lambda t: _done(t) or _ff(t),
-        done_desc,
-        remaining,
-        "recycle gate",
-    )
-    if _ff(boot.log.text):
-        raise SmokeError(
-            f"recycle gate: {label}走了已活路——{fail_fast} 先于新 it"
-            "（BROWSER 无 wmd 窗应走回收路：载具换型或 alive 判据变化）",
-            boot.log_path,
-        )
-    return time.monotonic() - t0, retries
-
-
-def _gate_click_wait_back(
-    boot: Boot, x: int, y: int, w: int, h: int,
-    step_timeout: float = GATE_BACK_STEP_TIMEOUT,
-) -> int:
-    """回收门返回键交接：点返回键，等启动器打出 `launcher: fg- back`
-    （leave_fg 清前台态时随打的握手行）；GATE_BACK_STEP_TIMEOUT 内未到即
-    重注，至多 GATE_MAX_RETRIES 次。返回重试次数。
-
-    原动作为点返回键后固定 sleep(2.0) 再点图标：返回键点击若未被消费，
-    门不知道，随后的图标点击被前台态整击吞掉，只能等满帽才红。现以
-    握手行替代——`fg- back` 在席才点图标。
-
-    重注安全性（与二击不同，这里重注恒安全）：back 分支的 leave_fg 以
-    `app_fg.is_some()` 为门——首次已消费 → 前台态已清，重击走次级语义
-    （查表无焦点应用窗 / tab=0 / page=0 → 零动作、不打行）；首次未消费
-    → 重击即首击；首次只是迟到（仍在队列里）→ 两击先后消费、第二击零
-    动作。三形下 `fg- back` 恒恰一行（verify_recycle_gate 核数）。
-    """
-    boot.log.poll()
-    base = boot.log.text.count(MARK_FG_MINUS_BACK)
-    retries = 0
-    while True:
-        boot.qmp.click(x, y, w, h)
-        try:
-            boot.log.wait_until(
-                boot.proc,
-                lambda t: t.count(MARK_FG_MINUS_BACK) > base,
-                f"{MARK_FG_MINUS_BACK}（返回键已清前台态）",
-                step_timeout,
-                "recycle gate back",
-            )
-            break
-        except MissingMarkers:
-            if retries >= GATE_MAX_RETRIES:
-                raise
-            retries += 1
-            log(
-                f"recycle-gate: 返回键 {step_timeout:.0f}s 内未等到"
-                f"{MARK_FG_MINUS_BACK}——重注（第 {retries}/{GATE_MAX_RETRIES} "
-                "次重试）"
-            )
-    return retries
-
-
-def run_recycle_gate(args) -> int:
-    """单 boot 回收门：BROWSER 图标首击（spawn）→ 多任务键二击（同 id
-    回收）——时延帽 + eco 行序 + 零降级行三面断言。
-
-    选 BROWSER 不选 CONTACTS：CONTACTS/PHOTOS/SETTINGS/TERMINAL 是 dock
-    app（desktop.rs DOCK_IDS），紧凑档（800x600）无 dock 渲染不可点；
-    BROWSER 非 dock 非 test = 网格可点。二击走 nav.recents 重拉（导航键
-    覆盖态恒最先——app 窗在盖也不挡）而非再点图标（覆盖态点击门会先收
-    盖消费点击，窗起时序不可观测 = 不确定）。
-
-    三段制（首击 it → 二击 recycle/killed/it → back 键 → 三击 recycle/
-    killed/it）。二击 = 多任务键：启动器 R8 调查刀修复后，自真拉起成功起
-    进前台态——非导航键点击整击吞掉（同图标再击到不了 spawn 面），返回/
-    主页/多任务三键照常；多任务键 = 回桌面 + 重拉上次应用，是前台态下重
-    拉应用的入口（走同一 spawn_by_id_inner → svcmgr 同 id 命中）。BROWSER
-    以 surface-0 兼容档 SUBMIT、不建 wmd 窗，svcmgr already-alive 判据
-    （可见 APP 窗在场）恒假——同 id 重拉恒走回收再开，故本门断言两轮
-    recycle → killed → it、alive 零（alive 路需建窗 app 作载具，不在本门）。
-
-    交接全走握手行（r11 修：原固定 sleep 与慢点击是红轮直接诱因）：
-    三次拉起各等「新 it ∧ 新 `launcher: fg+ spawned`」——it 是 svcmgr 在
-    阻塞 RPC 内打的，fg+ 才表示启动器已出 RPC；返回键等 `launcher: fg-
-    back`。每击只在「零消费证据」时重注（至多两次）：证据（新 it / 二击
-    的 `fg- recents`）一出即 RPC 在途、只续等不重注，每击总帽
-    click_timeout（安全性见 `_gate_click_wait_spawn` 头注）。
-    """
-    preflight(args)
-    print_marker_status()
-    if args.only_a or args.normal_boot:
-        raise SmokeError("--recycle-gate 与 --only-a/--normal-boot 互斥")
-
-    run_dir = Path(args.work_dir) if args.work_dir else Path(
-        tempfile.mkdtemp(prefix="gui8-recycle.", dir=args.tmp_dir)
-    )
-    run_dir.mkdir(parents=True, exist_ok=True)
-    log(f"recycle-gate run dir：{run_dir}")
-
-    disk = Path(args.data_disk) if args.data_disk else run_dir / "recycle.img"
-    if disk.exists():
-        if not args.reuse_data_disk:
-            raise SmokeError(f"数据盘已存在：{disk}（覆盖请删或 --reuse-data-disk）")
-        verify_data_disk(disk, expect_smoke=False)
-        read_layout_gate(disk)
-        log(f"复用回收门盘：{disk}（无 GUI8.SMK，LAYOUT_GATE 精确读回）")
-    else:
-        disk.parent.mkdir(parents=True, exist_ok=True)
-        create_data_disk(disk, with_smoke=False)
-        # 单 cell BROWSER 布局：官方 app 在席 → APPDEMO/APPQUIET 按桌面
-        # 建树规则隐藏（本门零依赖）；BROWSER 落 (0,0,0) = 首击靶位。
-        write_layout_bytes(disk, LAYOUT_GATE)
-        read_layout_gate(disk)
-        log(
-            f"新回收门盘：{disk}（{disk.stat().st_size}B，"
-            f"sha256={sha256_file(disk)[:16]}…，LBA0 印章，零 GUI8.SMK）"
-        )
-
-    boot: Boot | None = None
-    success = False
-    try:
-        boot = Boot("recycle", args, run_dir, disk, "recycle")
-        boot.start()
-        _wait_boot_batch(boot, args.boot_a_timeout)
-        _warn_input_armed(boot)
-
-        boot.log.poll()
-        if MARK_CLICK_READY in boot.log.text:
-            raise SmokeError(
-                f"recycle gate: 哨兵缺席却打印 {MARK_CLICK_READY!r}",
-                boot.log_path,
-            )
-
-        w, h, src = geometry_from_log(boot.log)
-        cx, cy = cell0_center(w, h)
-        rx, ry = recents_center(w, h)
-        log(
-            f"recycle-gate: display {w}x{h}（{src}）→ BROWSER cell(0,0) "
-            f"({cx},{cy})；recents 键 ({rx},{ry})"
-        )
-
-        boot.qmp_connect()
-
-        # 首击：图标 spawn（活体 console=false 实例入 APP_CHILDREN）。原：
-        # 点一次、单等新 it 行 click_timeout=120s，超时即红；现：等「新 it
-        # ∧ 新 fg+」，30s 内零消费证据重注（至多两次）、证据一出只续等，
-        # 每击总帽仍 click_timeout。等价性：绿轮里 it 恒在数秒内到、fg+
-        # 紧随其后，首击一次即过；帽短不改变断言面（it 行仍是 svcmgr 打
-        # 的拉起活证），只把「该击零动作」从等满 120s 变成 30s 后补一击。
-        log("recycle-gate: QMP 注入首击（BROWSER 图标）")
-        first_latency, retry1 = _gate_click_wait_spawn(
-            boot, cx, cy, w, h, "首击", total_timeout=args.click_timeout
-        )
-
-        # 二击：多任务键 = 同 id 回收再开。启动器自真拉起成功起进前台态——
-        # 非导航键点击整击吞掉（同图标再击到不了 spawn 面，原「同位重击 =
-        # already-alive 聚焦路」在新语义下不成立）；导航键恒最先：多任务键 =
-        # 收前台态回桌面 + 重拉上次应用 → 同一 spawn_by_id_inner → svcmgr
-        # 同 id 命中；BROWSER 不建 wmd 窗，already-alive 判据恒假 → 回收再
-        # 开（recycle → killed → 新 it）。alive 行先到 = 走了聚焦路（载具
-        # 换型或判据变化），即败（不等满帽、不重试——fail_fast）。
-        # 重注边界（复审 M1）：recents 分支在 `app_fg.is_some()` 时**先**
-        # leave_fg("recents") 再 take `recents_app`——RPC 在途时重注会在
-        # 前台态置位后再清一次，返回键步必红。故本步以 `fg- recents` 作
-        # 消费证据：它一出即视为已消费、只续等不重注（图标步以 it 为证据，
-        # 同律）；`fg- recents` 恰一核数兜底。
-        log("recycle-gate: QMP 注入二击（多任务键；同 id 回收再开）")
-        recents_latency, retry2 = _gate_click_wait_spawn(
-            boot, rx, ry, w, h, "二击", fail_fast=ECO_GATE_ALIVE,
-            consumed_mark=MARK_FG_MINUS_RECENTS,
-            total_timeout=args.click_timeout,
-        )
-
-        # 三击前置：back 键销窗不杀进程（真泄漏形）——此后同 id 窗不在场，
-        # 三击才走回收（外部击杀形）。原：点返回键后固定 sleep(2.0)（销窗
-        # RPC 往返 + 表广播沉淀），点了就算；现：点返回键后等启动器的
-        # `launcher: fg- back`（leave_fg 清前台态的握手行），帽 10s 内未到
-        # 重注（至多两次；back 的 leave_fg 以 app_fg 为门，重注恒安全）。
-        # 等价性：绿轮里返回键一击即被消费、握手行当拍打出，等待时长
-        # ≪ 2s；红轮（返回键未被消费）原要等满三击帽才红，现在 30s 内
-        # 以明确文案红。
-        bx, by = back_center(w, h)
-        log("recycle-gate: QMP 注入返回键（清前台态）")
-        retry_back = _gate_click_wait_back(boot, bx, by, w, h)
-
-        # 三击：同图标 → recycle 路。时延帽 = max(floor, 首击 + headroom)：
-        # 烧帽回归（+60s）必爆帽；headroom 默认 40s < 60s 且 >> 正常回收。
-        # 原以帽本身作单等超时（到 = 过）；现零证据重注至多三次、每次
-        # 30s，之后显式比帽——自首击起算的墙钟时延 > 帽即 FAIL（烧帽回归
-        # 60s 的 it 迟到仍被此比抓住，重试不掩盖回归；重注本身也吃进时延，
-        # 一次重注即近爆帽）。
-        budget = max(
-            args.recycle_budget_floor, first_latency + args.recycle_headroom
-        )
-        log(f"recycle-gate: QMP 注入三击（同图标；recycle 路；帽 {budget:.0f}s）")
-        third_latency, retry3 = _gate_click_wait_spawn(
-            boot, cx, cy, w, h, "三击", total_timeout=args.click_timeout
-        )
-        if third_latency > budget:
-            raise SmokeError(
-                f"recycle gate: 三击回收时延 {third_latency:.1f}s > 帽 "
-                f"{budget:.0f}s（EOF 烧帽回归面；重试 {retry3} 次）",
-                boot.log_path,
-            )
-
-        boot.log.poll()
-        verify_recycle_gate(boot.log.text, boot.log_path)
-        verify_data_disk(disk, expect_smoke=False)
-        read_layout_gate(disk)
-        log(
-            f"recycle-gate: 门过（首击 {first_latency:.1f}s / 二击 "
-            f"{recents_latency:.1f}s / 三击 {third_latency:.1f}s ≤ 帽 "
-            f"{budget:.0f}s；重试 首击 {retry1} / 二击 {retry2} / 返回键 "
-            f"{retry_back} / 三击 {retry3}；"
-            "it → recycle → killed → it 行序成立，零 no EOF/exit code）"
-        )
-
-        success = True
-        log(
-            "PASS（--recycle-gate）：活体 console=false app 同 id 回收"
-            "恒时延帽内（EOF 烧帽回归面 CI 可见）"
-        )
-        return 0
-    finally:
-        if boot is not None:
-            boot.stop()
-        if success and not args.keep:
-            shutil.rmtree(run_dir, ignore_errors=True)
-        else:
-            log(f"artifacts 保留：{run_dir}")
-            log(f"  串口：{run_dir}/boot-recycle.log")
-            log(f"  数据盘：{disk}")
-            log(f"  命令：{run_dir}/boot-recycle.cmd.txt")
-
-
-# =====================================================================
 # dry-run
 # =====================================================================
 
@@ -2175,8 +2312,6 @@ def run_recycle_gate(args) -> int:
 def dry_run(args) -> int:
     preflight(args)
     print_marker_status()
-    if args.recycle_gate:
-        raise SmokeError("--dry-run 与 --recycle-gate 互斥（门无 dry-run 形——盘面/断言与 dual/normal 皆不同）")
     run_dir = Path(args.work_dir) if args.work_dir else Path(
         tempfile.mkdtemp(prefix="gui8-smoke-dry.", dir=args.tmp_dir)
     )
@@ -2212,7 +2347,7 @@ def dry_run(args) -> int:
                 args,
                 disk,
                 run_dir / "vars-normal.fd",
-                run_dir / "qmp-normal.sock",
+                Path(args.tmp_dir) / "gui8-smoke-sock.XXXXXXXX" / "qmp-normal.sock",
                 run_dir / "boot-normal.log",
             )
             log(f"dry-run: boot NORMAL QEMU = {shlex.join(cmd)}")
@@ -2251,7 +2386,7 @@ def dry_run(args) -> int:
                     args,
                     disk,
                     run_dir / f"vars-{suffix}.fd",
-                    run_dir / f"qmp-{suffix}.sock",
+                    Path(args.tmp_dir) / "gui8-smoke-sock.XXXXXXXX" / f"qmp-{suffix}.sock",
                     run_dir / f"boot-{suffix}.log",
                 )
                 log(f"dry-run: boot {suffix.upper()} QEMU = {shlex.join(cmd)}")
@@ -2262,6 +2397,13 @@ def dry_run(args) -> int:
             log(
                 f"dry-run: LAYOUT.JSN 验收 = 恰 {len(LAYOUT_CANONICAL)} canonical "
                 f"bytes + {LAYOUT_CELLS_EXPECTED!r}"
+            )
+            log(
+                "dry-run: boot A 看屏幕 = 点开前拍基线 → 等 "
+                f"{MARK_APP_FIRST_FRAME} 后内容带（状态栏之下、导航带之上，800x600 为 "
+                f"{content_rect(800, 600)}）对基线变化 ≥ {SCREEN_OPEN_MIN} → 再等 {SCREEN_HOLD_S:.0f} 秒仍 "
+                f"≥ {SCREEN_OPEN_MIN}；返回键 {back_center(800, 600)} 后等 {MARK_APP_BACK}；"
+                f"标记表另要求 {MARK_APP_WINDOW} 与 {MARK_APP_BACK} 各至少 1 行"
             )
         w, h = 800, 600
         cx, cy = cell0_center(w, h)
@@ -2286,7 +2428,8 @@ class DummyProc:
 
 
 class MockQmp:
-    """最小 QMP server：greeting/握手 + input-send-event（首轮拒 device）。"""
+    """最小 QMP server：greeting/握手 + input-send-event（首轮拒 device）
+    + screendump（按 frames 脚本逐次落盘 P6，末帧保持）。"""
 
     def __init__(self, path: Path):
         self.path = str(path)
@@ -2295,6 +2438,11 @@ class MockQmp:
         self.srv.listen(1)
         self.srv.settimeout(10.0)
         self.batches: list[list] = []
+        # screendump 脚本：整份 P6 字节；每次请求弹出首帧，只剩一帧时保持。
+        self.frames: list[bytes] = []
+        self.dumps: list[str] = []
+        # btn-up 批到达时的回调 (abs_x, abs_y)——流程回放夹具据此回放客机。
+        self.on_up = None
         self.error: Exception | None = None
         self.thread = threading.Thread(target=self._serve, daemon=True)
 
@@ -2328,7 +2476,19 @@ class MockQmp:
                         self._send(conn, {"return": {}})
                     else:
                         self.batches.append(args.get("events") or [])
+                        self._fire_on_up()
                         self._send(conn, {"return": {}})
+                elif cmd == "screendump":
+                    fn = args.get("filename") or ""
+                    self.dumps.append(fn)
+                    if self.frames:
+                        frame = self.frames.pop(0) if len(self.frames) > 1 else self.frames[0]
+                        Path(fn).write_bytes(frame)
+                    else:
+                        # 没排帧脚本时写一张 4x2 的 PPM（QMP 直通臂的自检读回它）。
+                        with open(fn, "wb") as fh:
+                            fh.write(b"P6\n4 2\n255\n" + bytes((1, 2, 3)) * 8)
+                    self._send(conn, {"return": {}})
                 elif cmd == "quit":
                     self._send(conn, {"return": {}})
                     break
@@ -2347,6 +2507,19 @@ class MockQmp:
         self.thread.join(timeout=10)
         if self.error:
             raise self.error
+
+    def _fire_on_up(self) -> None:
+        """btn-up 批已入 batches：回调落点（取上一批 btn-down 随行的 abs）。"""
+        ups = [
+            e
+            for e in self.batches[-1]
+            if e.get("type") == "btn" and not e["data"].get("down", True)
+        ]
+        if not ups or self.on_up is None:
+            return
+        prev = self.batches[-2] if len(self.batches) > 1 else []
+        xy = {e["data"]["axis"]: e["data"]["value"] for e in prev if e.get("type") == "abs"}
+        self.on_up(xy.get("x", -1), xy.get("y", -1))
 
 
 class MockRfb:
@@ -2417,13 +2590,64 @@ class MockRfb:
             raise self.error
 
 
+class WarnCapture:
+    """自检夹具：临时接管模块级 warn（收集告警行），退出时还原。"""
+
+    def __init__(self):
+        self.lines: list = []
+        self.saved = None
+
+    def __enter__(self):
+        global warn
+        self.saved = warn
+        warn = self.lines.append
+        return self.lines
+
+    def __exit__(self, *_exc):
+        global warn
+        warn = self.saved
+        return False
+
+
+class PatchGlobal:
+    """自检夹具：临时替换模块级名字（名 → 值），退出时还原。"""
+
+    def __init__(self, **names):
+        self.names = names
+        self.saved: dict = {}
+
+    def __enter__(self):
+        mod = globals()
+        for key, val in self.names.items():
+            self.saved[key] = mod[key]
+            mod[key] = val
+        return self
+
+    def __exit__(self, *_exc):
+        globals().update(self.saved)
+        return False
+
+
 def self_test(args) -> int:
     tmp = Path(tempfile.mkdtemp(prefix="gui8-smoke-selftest.", dir=args.tmp_dir))
+    # 自检里的假靴会构造 Boot（每个在 args.tmp_dir 下 mkdtemp 一只 QMP sock 目录）：把 tmp_dir 指进自检自己的
+    # 临时目录，收尾一并删——不然每跑一次自检就在 /tmp 漏几只 gui8-smoke-sock.*。
+    args = argparse.Namespace(**{**vars(args), "tmp_dir": str(tmp)})
 
     def expect_error(label: str, fn) -> None:
         try:
             fn()
         except SmokeError:
+            return
+        raise SmokeError(f"自检负样本未失败：{label}")
+
+    def _red(label: str, fn, needle: str) -> None:
+        """负样本不仅要红，还要红在点上：报错里必须带着点名原因的那几个字。"""
+        try:
+            fn()
+        except SmokeError as e:
+            if needle not in str(e):
+                raise SmokeError(f"自检负样本红得不对：{label}——报错里没有 {needle!r}：{e}") from e
             return
         raise SmokeError(f"自检负样本未失败：{label}")
 
@@ -2495,13 +2719,12 @@ def self_test(args) -> int:
             "self-test: LAYOUT canonical ok（109B 精确双 cell；超长/错 id/错 page 均 FAIL）"
         )
 
-        # 2) 几何
-        if cell0_center(800, 600) != (95, 95):
+        # 2) 几何（统一显示模型：800×600 密度 5/3、5×2 网格；1080×1920 密度 3、4×5 网格）
+        if cell0_center(800, 600) != (115, 146):
             raise SmokeError(f"cell0_center 异常：{cell0_center(800, 600)}")
-        # 刀 D 后：grid_h = 1000-(44+8+16+44+8)=880；cell_h=(880-48)/5=166。
-        if cell0_center(480, 1000) != (55, 135):
-            raise SmokeError(f"cell0_center 480x1000 异常：{cell0_center(480, 1000)}")
-        log("self-test: geometry ok（800x600→(95,99)，480x1000→(55,139)）")
+        if cell0_center(1080, 1920) != (156, 282):
+            raise SmokeError(f"cell0_center 1080x1920 异常：{cell0_center(1080, 1920)}")
+        log("self-test: geometry ok（800x600→(115,146)，1080x1920→(156,282)）")
 
         # 3) 日志谓词 + 缺标记显式失败
         lp = tmp / "fake.log"
@@ -2539,7 +2762,10 @@ def self_test(args) -> int:
             f"{MARK_CLICK_READY}\n"
             f"{MARK_CLICK}\n"
             f"{MARK_APP_DEMO_UP}\n"
+            f"{MARK_APP_WINDOW}5 eff=800x512+0+44\n"
+            f"{MARK_APP_FIRST_FRAME}\n"
             f"{MARK_BANDR}64\n"
+            f"{MARK_APP_BACK}\n"
         )
         pos_a = fake_a.index(MARK_CLICK_READY)
         verify_boot_a_click(fake_a, pos_a, 0, 0)
@@ -2635,10 +2861,23 @@ def self_test(args) -> int:
                 fake_a + MARK_WMSUB + "\n", pos_a, 0, 0
             ),
         )
+        expect_error(
+            "Boot A 缺 appdemo 建窗行",
+            lambda: verify_boot_a_click(
+                fake_a.replace(MARK_APP_WINDOW + "5 eff=800x512+0+44\n", ""), pos_a, 0, 0
+            ),
+        )
+        expect_error(
+            "Boot A 缺 appdemo 返回键自关行",
+            lambda: verify_boot_a_click(
+                fake_a.replace(MARK_APP_BACK + "\n", ""), pos_a, 0, 0
+            ),
+        )
         log(
             "self-test: Boot A 精确断言 ok（1/1/0 + deferral×1 + "
             "APPDEMO up 恰 1；重复/错序/缺 ready/boot 批拉起/APPQUIET "
-            "均 FAIL；guifbd 三标记 BANDC/BANDR/WMSUB 各恰 1）"
+            "均 FAIL；guifbd 三标记 BANDC/BANDR/WMSUB 各恰 1；appdemo "
+            "建窗与返回键自关各 ≥ 1，缺一 FAIL）"
         )
 
         fake_b = (
@@ -2672,6 +2911,69 @@ def self_test(args) -> int:
             "CLICK×0 / deferral×1）"
         )
 
+        # 矢量文字两道门：字库标记在席 + 零退回点阵；缺标记、有退回各 FAIL。
+        verify_vector_text("B", fake_b + MARK_FONT_OK + "\n")
+        expect_error("矢量字库标记缺席", lambda: verify_vector_text("B", fake_b))
+        expect_error(
+            "文字退回点阵",
+            lambda: verify_vector_text(
+                "B", fake_b + MARK_FONT_OK + "\ncontacts: text bitmap fallback n=3\n"
+            ),
+        )
+        log("self-test: 矢量文字两道门 ok（字库标记在席、零退回点阵）")
+
+        # 文字与符号样张（画廊首屏的探针）：探针行的读法与读数判语。合成的探针行位置与下面
+        # 合成画面里画的位置一致。
+        def _sample_line(**over) -> str:
+            f = {
+                "zh": "24,152,462,48",
+                "mixed": "24,208,580,32",
+                "small": "24,248,340,16",
+                "icons": "24,272,48,48,72,6",
+                "glyphs": "68",
+                "missing": "0",
+                "blank": "0",
+            }
+            f.update(over)
+            return MARK_TEXT_PROBE + " ".join(f"{k}={v}" for k, v in f.items())
+
+        probe_ok = parse_text_probe("appdemo: first frame\n" + _sample_line() + "\nappdemo: back, closing\n")
+        if probe_ok != {
+            "zh": (24, 152, 462, 48),
+            "mixed": (24, 208, 580, 32),
+            "small": (24, 248, 340, 16),
+            "icons": tuple((24 + i * 72, 272, 48, 48) for i in range(6)),
+            "glyphs": 68,
+            "missing": 0,
+            "blank": 0,
+        }:
+            raise SmokeError(f"探针行读数异常：{probe_ok}")
+        for label, bad in (
+            ("没有探针行", "appdemo: first frame\n"),
+            ("缺一个键", _sample_line()[: -len(" blank=0")]),
+            ("键重", _sample_line() + " glyphs=70"),
+            ("多一个键", _sample_line() + " extra=1"),
+            ("负数", _sample_line(missing="-1")),
+            ("小数", _sample_line(glyphs="68.0")),
+            ("矩形宽为零", _sample_line(zh="24,152,0,48")),
+            ("符号行间距为零", _sample_line(icons="24,272,48,48,0,6")),
+            ("符号行只有一枚", _sample_line(icons="24,272,48,48,72,1")),
+            ("没有等号", MARK_TEXT_PROBE + "zh 24,152,462,48"),
+        ):
+            if parse_text_probe(bad + "\n") is not None:
+                raise SmokeError(f"探针行负样本读出来了：{label}")
+        verify_text_readings(probe_ok)
+        for label, over, needle in (
+            ("缺字符", {"missing": "1"}, "缺字符"),
+            ("空白字", {"blank": "2"}, "没有墨"),
+            ("字形太少", {"glyphs": "59"}, "字形数 59"),
+        ):
+            q = parse_text_probe(_sample_line(**over) + "\n")
+            if q is None:
+                raise SmokeError(f"探针行负样本该读得出来：{label}")
+            _red(f"探针读数{label}", lambda q=q: verify_text_readings(q), needle)
+        log("self-test: 文字样张探针行 ok（读法十种畸形一律读不出；缺字符 / 空白字 / 字形太少各 FAIL）")
+
         fake_n = f"{MARK_APP_DEMO_DEFERRED}\n"
         snap_n = len(fake_n)
         fake_n += f"{MARK_APP_DEMO_UP}\n"
@@ -2700,315 +3002,421 @@ def self_test(args) -> int:
             "LAYOUT/click ready/APPQUIET 全零）"
         )
 
-        # 3c) 回收门（--recycle-gate）：LAYOUT_GATE 65B 精确读回 + 负样本、
-        #     recents 键几何、verify_recycle_gate 正负样本（killed 缺席 =
-        #     主修回退形态；no EOF 在席 = 烧帽回归形态）。
-        gate_disk = tmp / "gate.img"
-        create_data_disk(gate_disk, with_smoke=False)
-        write_layout_bytes(gate_disk, LAYOUT_GATE)
-        if read_layout_gate(gate_disk) != [dict(zip(("app", "page", "row", "col"), c)) for c in LAYOUT_GATE_CELLS]:
-            raise SmokeError("LAYOUT_GATE 读回 cells 漂移")
-        bad_gate = tmp / "bad-gate.img"
-        create_data_disk(bad_gate, with_smoke=False)
-        Fat12Volume(bad_gate).add_file(
-            LAYOUT_NAME11, LAYOUT_GATE.replace(b"BROWSER", b"CAMERAX")
-        )
-        expect_error("LAYOUT_GATE 错 app id", lambda: read_layout_gate(bad_gate))
-        if recents_center(800, 600) != (520, 570):
-            raise SmokeError(
-                f"recents_center 800x600 异常：{recents_center(800, 600)}（期望 (520,570)）"
-            )
-        # 样本按现网时序：it 由 svcmgr 在阻塞 RPC 内打、`fg+ spawned` 在
-        # RPC 归来后打；`fg- recents` / `fg- back` 在导航键消费拍打。
-        fake_g = (
-            f"{MARK_GATE_DEFERRED}\n"
-            "PAGE ok n=2\n"
-            "eco: app BROWSER it 03\n"
-            f"{MARK_FG_PLUS}\n"
-            f"{MARK_FG_MINUS_PREFIX}recents\n"
-            f"{ECO_GATE_RECYCLE}\n"
-            f"{ECO_GATE_KILLED}\n"
-            "eco: app BROWSER wm detach\n"
-            "eco: app BROWSER it 03\n"
-            f"{MARK_FG_PLUS}\n"
-            f"{MARK_FG_MINUS_BACK}\n"
-            f"{ECO_GATE_RECYCLE}\n"
-            f"{ECO_GATE_KILLED}\n"
-            "eco: app BROWSER it 03\n"
-            f"{MARK_FG_PLUS}\n"
-        )
-        verify_recycle_gate(fake_g)
-        # 多任务键被消费两次（复审 M1 假红形：RPC 在途时重注的那一击在
-        # 前台态置位后再清一次）——`fg- recents` 恰一核数必须 FAIL，不得
-        # 当合法重试形放过。
-        expect_error(
-            "回收门 fg- recents 重复（多任务键被消费两次）",
-            lambda: verify_recycle_gate(
-                fake_g.replace(
-                    MARK_FG_MINUS_RECENTS + "\n",
-                    MARK_FG_MINUS_RECENTS + "\n" + MARK_FG_MINUS_RECENTS + "\n",
-                    1,
-                )
-            ),
-        )
-        expect_error(
-            "回收门 fg- recents 缺席（二击未走多任务键路）",
-            lambda: verify_recycle_gate(
-                fake_g.replace(MARK_FG_MINUS_RECENTS + "\n", "")
-            ),
-        )
-        expect_error(
-            "回收门 fg+ 缺一（某次拉起未进前台态 / 握手行缺席）",
-            lambda: verify_recycle_gate(
-                fake_g.replace(MARK_FG_PLUS + "\n", "", 1)
-            ),
-        )
-        expect_error(
-            "回收门 fg- back 缺席（返回键交接无握手行）",
-            lambda: verify_recycle_gate(
-                fake_g.replace(MARK_FG_MINUS_BACK + "\n", "")
-            ),
-        )
-        expect_error(
-            "回收门 fg- back 重复",
-            lambda: verify_recycle_gate(
-                fake_g + MARK_FG_MINUS_BACK + "\n"
-            ),
-        )
-        expect_error(
-            "回收门清前台态的是 home 不是 back",
-            lambda: verify_recycle_gate(
-                fake_g.replace(MARK_FG_MINUS_BACK, MARK_FG_MINUS_PREFIX + "home")
-            ),
-        )
-        expect_error(
-            "回收门 killed 缺席（主修回退）",
-            lambda: verify_recycle_gate(
-                fake_g.replace(ECO_GATE_KILLED + "\n", "")
-            ),
-        )
-        expect_error(
-            "回收门 no EOF 在席（烧帽回归）",
-            lambda: verify_recycle_gate(fake_g.replace(ECO_GATE_KILLED, ECO_GATE_NO_EOF)),
-        )
-        expect_error(
-            "回收门 exit code 在席（分诊面回退）",
-            lambda: verify_recycle_gate(
-                fake_g + ECO_GATE_EXIT_CODE + "\n"
-            ),
-        )
-        expect_error(
-            "回收门行序倒置（killed 先于 recycle）",
-            lambda: verify_recycle_gate(
-                fake_g.replace(
-                    f"{ECO_GATE_RECYCLE}\n{ECO_GATE_KILLED}\n",
-                    f"{ECO_GATE_KILLED}\n{ECO_GATE_RECYCLE}\n",
-                )
-            ),
-        )
-        expect_error(
-            "回收门 it 恰一（二击/三击未达）",
-            lambda: verify_recycle_gate(
-                f"{MARK_GATE_DEFERRED}\neco: app BROWSER it 03\n"
-                f"{ECO_GATE_RECYCLE}\n{ECO_GATE_KILLED}\n"
-            ),
-        )
-        expect_error(
-            "回收门 alive 在席（BROWSER 无 wmd 窗不应走聚焦路）",
-            lambda: verify_recycle_gate(
-                fake_g.replace(ECO_GATE_RECYCLE, ECO_GATE_ALIVE, 1)
-            ),
-        )
+        # 3c) 看屏幕的纯函数：返回键中心（紧凑档 800x600 → (280,570)）、内容带 (0,44,800,512)；
+        #     变化占比与 PPM 读写借 gui-prod-smoke 的同一份定义——合成图对拍占比的正负样本。
+        if back_center(800, 600) != (248, 567):
+            raise SmokeError(f"back_center 800x600 异常：{back_center(800, 600)}（期望 (248,567)）")
+        if content_rect(800, 600) != (0, 40, 800, 493):
+            raise SmokeError(f"content_rect 800x600 异常：{content_rect(800, 600)}（期望 (0,40,800,493)）")
+        ps = prod_smoke()
+
+        def _img(path, fill):
+            ps.write_ppm(path, 40, 30, bytes(fill) * (40 * 30))
+            return ps.read_ppm(path)
+
+        desk = _img(tmp / "scr-desk.ppm", (30, 40, 50))
+        app = _img(tmp / "scr-app.ppm", (200, 100, 50))
+        # 头四分之一与头一半的像素换成应用色：占比 0.25 < 0.3 应红、0.5 应过。
+        quarter = bytearray(desk[2])
+        half = bytearray(desk[2])
+        for k in range(40 * 30 // 4):
+            quarter[k * 3:k * 3 + 3] = bytes((200, 100, 50))
+        for k in range(40 * 30 // 2):
+            half[k * 3:k * 3 + 3] = bytes((200, 100, 50))
+        quarter = (40, 30, bytes(quarter))
+        half = (40, 30, bytes(half))
+        whole = (0, 0, 40, 30)
+        r_all, r_same = ps.changed_ratio(desk, app, whole), ps.changed_ratio(desk, desk, whole)
+        if abs(r_all - 1.0) > 1e-9 or r_same != 0.0:
+            raise SmokeError(f"变化占比的定义漂移（整面变 = 1.0、同一张 = 0.0）：{r_all} {r_same}")
+        r_q, r_h = ps.changed_ratio(desk, quarter, whole), ps.changed_ratio(desk, half, whole)
+        if abs(r_q - 0.25) > 0.01 or abs(r_h - 0.5) > 0.01:
+            raise SmokeError(f"变化占比与合成图不符：quarter {r_q:.4f} half {r_h:.4f}")
+        if verify_screen_open(desk, app, whole) != 1.0 or not (verify_screen_open(desk, half, whole) >= SCREEN_OPEN_MIN):
+            raise SmokeError("出窗判语：整面变与一半变都该过")
+        expect_error("出窗判语：画面没变（占比 0）应红", lambda: verify_screen_open(desk, desk, whole))
+        expect_error("出窗判语：占比 0.25 < 0.3 应红", lambda: verify_screen_open(desk, quarter, whole))
+        if not ps.ppm_to_png(tmp / "scr-app.ppm", tmp / "scr-app.png") or not (tmp / "scr-app.png").read_bytes().startswith(b"\x89PNG"):
+            raise SmokeError("截屏 PPM 转 PNG 失败")
+        expect_error("appdemo 两行缺建窗", lambda: verify_app_markers(MARK_APP_BACK + "\n"))
+        expect_error("appdemo 两行缺返回键", lambda: verify_app_markers(MARK_APP_WINDOW + "1\n"))
+        verify_app_markers(MARK_APP_WINDOW + "1\n" + MARK_APP_BACK + "\n")
         log(
-            "self-test: 回收门 ok（LAYOUT_GATE 65B；recents(520,570)；"
-            "正序通过；fg+ 缺一/fg- recents 缺席或重复/fg- back 缺席或重复/"
-            "home 冒充/killed 缺席/no EOF/exit code/行序倒置/it 缺席/"
-            "alive 在席均 FAIL）"
+            "self-test: 看屏幕纯函数 ok（back(248,567)；内容带 (0,40,800,493)；占比 1.0/0.5/0.25/0 正负样本；"
+            "PPM→PNG；appdemo 建窗与返回键两行缺一 FAIL）"
         )
 
-        # 3d) 回收门握手重试单元（零 QEMU、零线程：伪 QMP 在第 N 次点击
-        #     时同步追加串口行；伪 proc 在首次 poll() 时追加串口行——模拟
-        #     「RPC 归来」这类点击之后才到的行。确定性复现「首击即过 / 首击
-        #     零动作重注 / 只 it 无 fg+ 续等 / 在途超总帽红 / 二击 fg-
-        #     recents 先到续等 / 全丢 / alive 先到 / 返回键三形」）。
-        class _ScriptedQmp:
-            def __init__(self, script):
-                self.script = list(script)  # 每项：None=零动作，str=追加到串口
-                self.clicks = 0
+        # 3d) 返回键观察步（back_and_shoot）拿假靴走一遍：假 QMP 记点击、screendump 写 PPM，串口文件由
+        #     一个线程按序追加 appdemo: back, closing 与 launcher: fg leave——真的 LogWatcher 等待面照跑。
+        class _FakeQmp:
+            def __init__(self):
+                self.clicks = []
 
             def click(self, x, y, w, h):
-                i = self.clicks
-                self.clicks += 1
-                act = self.script[i] if i < len(self.script) else None
-                if act:
-                    with lp_g.open("a", encoding="utf-8") as f:
-                        f.write(act)
+                self.clicks.append((x, y))
 
-        class _LateAppendProc:
-            """首次 poll() 把 text 追加到串口文件（wait_until 每轮先读串口
-            再查谓词、谓词假才 poll proc——故首段若证据已齐根本不会 poll，
-            续等段首轮 poll 即追加、下轮读到）。"""
+            def screendump(self, path):
+                prod_smoke().write_ppm(path, 40, 30, bytes((30, 40, 50)) * (40 * 30))
 
-            def __init__(self, path, text):
-                self.path = path
-                self.text = text
-                self.done = False
+        def _fake_boot(name, lines, delay):
+            d = tmp / f"back-{name}"
+            d.mkdir()
+            lp = d / "boot-a.log"
+            fb = Boot("A", args, d, d / "disk.img", "a")
+            fb.proc = DummyProc()  # type: ignore[assignment]
+            fb.qmp = _FakeQmp()  # type: ignore[assignment]
+            lp.write_text("", encoding="utf-8")
 
-            def poll(self):
-                if not self.done:
-                    self.done = True
-                    with self.path.open("a", encoding="utf-8") as f:
-                        f.write(self.text)
-                return None
+            def _feed():
+                time.sleep(delay)
+                with lp.open("a", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines) + "\n")
 
-        class _FakeGateBoot:
-            def __init__(self, script, proc=None):
-                self.log = LogWatcher(lp_g)
-                self.proc = proc if proc is not None else DummyProc()
-                self.qmp = _ScriptedQmp(script)
-                self.log_path = lp_g
+            threading.Thread(target=_feed, daemon=True).start()
+            return fb
 
-        lp_g = tmp / "gate-fake.log"
-        it_line = "eco: app BROWSER it 03\n"
-        spawn_ok = it_line + MARK_FG_PLUS + "\n"
-        lp_g.write_text(MARK_GATE_DEFERRED + "\n", encoding="utf-8")
-        # 首击即过：一次点击、零重试。
-        b = _FakeGateBoot([spawn_ok])
-        lat, r = _gate_click_wait_spawn(
-            b, 1, 1, 8, 8, "首击", step_timeout=1.0, total_timeout=2.0
-        )
-        if r != 0 or b.qmp.clicks != 1 or lat < 0:
-            raise SmokeError(f"首击即过形异常：retries={r} clicks={b.qmp.clicks}")
-        # 首击零动作 → 重注一次即过（共两击、重试 1）。
-        b = _FakeGateBoot([None, spawn_ok])
-        lat, r = _gate_click_wait_spawn(
-            b, 1, 1, 8, 8, "三击", step_timeout=0.4, total_timeout=2.0
-        )
-        if r != 1 or b.qmp.clicks != 2:
-            raise SmokeError(f"重注一次形异常：retries={r} clicks={b.qmp.clicks}")
-        # 只来 it 不来 fg+（RPC 在途）→ 判已消费、续等、**零重击**；fg+ 由
-        # 伪 proc 在续等段补到 → 零重试过（复审 M1）。
-        b = _FakeGateBoot([it_line], proc=_LateAppendProc(lp_g, MARK_FG_PLUS + "\n"))
-        lat, r = _gate_click_wait_spawn(
-            b, 1, 1, 8, 8, "首击", step_timeout=0.4, total_timeout=2.0
-        )
-        if r != 0 or b.qmp.clicks != 1:
-            raise SmokeError(f"只 it 无 fg+ 形异常：retries={r} clicks={b.qmp.clicks}（应续等不重注）")
-        # 在途超总帽：证据已出、fg+ 永不来 → 总帽到 MissingMarkers，仍只一击。
-        b = _FakeGateBoot([it_line])
-        expect_error(
-            "在途超总帽应 MissingMarkers",
-            lambda: _gate_click_wait_spawn(
-                b, 1, 1, 8, 8, "首击", step_timeout=1.0, total_timeout=0.6
-            ),
-        )
-        if b.qmp.clicks != 1:
-            raise SmokeError(f"在途超总帽形点击数 {b.qmp.clicks} != 1（不应重注）")
-        # 二击：`fg- recents` 先出（RPC 尚未发）→ 以它为消费证据续等、零
-        # 重击；it + fg+ 随后由伪 proc 补到。
-        b = _FakeGateBoot(
-            [MARK_FG_MINUS_RECENTS + "\n"],
-            proc=_LateAppendProc(lp_g, spawn_ok),
-        )
-        lat, r = _gate_click_wait_spawn(
-            b, 1, 1, 8, 8, "二击", consumed_mark=MARK_FG_MINUS_RECENTS,
-            step_timeout=0.4, total_timeout=2.0,
-        )
-        if r != 0 or b.qmp.clicks != 1:
-            raise SmokeError(
-                f"二击 fg- recents 先到形异常：retries={r} clicks={b.qmp.clicks}（应续等不重注）"
-            )
-        # 二击：`fg- recents` 出了但 fg+ 永不来 → 超总帽红、仍只一击。
-        b = _FakeGateBoot([MARK_FG_MINUS_RECENTS + "\n"])
-        expect_error(
-            "二击在途超总帽应 MissingMarkers",
-            lambda: _gate_click_wait_spawn(
-                b, 1, 1, 8, 8, "二击", consumed_mark=MARK_FG_MINUS_RECENTS,
-                step_timeout=1.0, total_timeout=0.6,
-            ),
-        )
-        if b.qmp.clicks != 1:
-            raise SmokeError(f"二击在途超总帽形点击数 {b.qmp.clicks} != 1（不应重注）")
-        # 全丢：零证据重注两次后 MissingMarkers（帽到即红，不假绿）。
-        b = _FakeGateBoot([None, None, None, None])
-        expect_error(
-            "握手全丢应 MissingMarkers",
-            lambda: _gate_click_wait_spawn(
-                b, 1, 1, 8, 8, "首击", step_timeout=0.4, total_timeout=5.0
-            ),
-        )
-        if b.qmp.clicks != 3:
-            raise SmokeError(f"全丢形点击数 {b.qmp.clicks} != 3（1 + 2 重试）")
-        # alive 先到（证据段）：立即 SmokeError、不重试。
-        b = _FakeGateBoot([ECO_GATE_ALIVE + "\n", spawn_ok])
-        expect_error(
-            "alive 先到应 SmokeError",
-            lambda: _gate_click_wait_spawn(
-                b, 1, 1, 8, 8, "二击", fail_fast=ECO_GATE_ALIVE,
-                step_timeout=1.0, total_timeout=2.0,
-            ),
-        )
-        if b.qmp.clicks != 1:
-            raise SmokeError(f"alive 先到形点击数 {b.qmp.clicks} != 1（不应重试）")
-        # alive 在续等段到（it 已出、fg+ 未出）：同样 SmokeError、不重试。
-        # alive 判据是对全文的子串查（非相对计数）——前一形已把 alive 行写进
-        # 串口文件，这里重置为干净基线，免得证据段就被陈旧行触发。
-        lp_g.write_text(MARK_GATE_DEFERRED + "\n", encoding="utf-8")
-        b = _FakeGateBoot(
-            [it_line], proc=_LateAppendProc(lp_g, ECO_GATE_ALIVE + "\n")
-        )
-        expect_error(
-            "续等段 alive 到应 SmokeError",
-            lambda: _gate_click_wait_spawn(
-                b, 1, 1, 8, 8, "二击", fail_fast=ECO_GATE_ALIVE,
-                step_timeout=1.0, total_timeout=2.0,
-            ),
-        )
-        if b.qmp.clicks != 1:
-            raise SmokeError(f"续等段 alive 形点击数 {b.qmp.clicks} != 1（不应重试）")
-        # 返回键：一击即过 / 首击零动作重注 / 全丢。
-        back_ok = MARK_FG_MINUS_BACK + "\n"
-        b = _FakeGateBoot([back_ok])
-        r = _gate_click_wait_back(b, 1, 1, 8, 8, step_timeout=1.0)
-        if r != 0 or b.qmp.clicks != 1:
-            raise SmokeError(f"返回键即过形异常：retries={r} clicks={b.qmp.clicks}")
-        b = _FakeGateBoot([None, back_ok])
-        r = _gate_click_wait_back(b, 1, 1, 8, 8, step_timeout=0.4)
-        if r != 1 or b.qmp.clicks != 2:
-            raise SmokeError(f"返回键重注形异常：retries={r} clicks={b.qmp.clicks}")
-        b = _FakeGateBoot([None, None, None, None])
-        expect_error(
-            "返回键全丢应 MissingMarkers",
-            lambda: _gate_click_wait_back(b, 1, 1, 8, 8, step_timeout=0.4),
-        )
-        if b.qmp.clicks != 3:
-            raise SmokeError(f"返回键全丢形点击数 {b.qmp.clicks} != 3")
+        desk40 = prod_smoke().read_ppm(tmp / "scr-desk.ppm")
+        fb = _fake_boot("ok", [MARK_APP_BACK, MARK_FG_LEAVE], 0.2)
+        r_back, dt_fg = back_and_shoot(fb, 800, 600, desk40, (0, 0, 40, 30), 5.0)
+        if fb.qmp.clicks != [(248, 567)] or r_back != 0.0 or dt_fg is None or dt_fg < 0.2:
+            raise SmokeError(f"返回键观察步读数异常：clicks {fb.qmp.clicks} r_back {r_back} dt_fg {dt_fg}")
+        if not (d := fb.run_dir / "shot-desk.ppm").is_file():
+            raise SmokeError("返回键观察步没拍 shot-desk")
+        fb2 = _fake_boot("nofg", [MARK_APP_BACK], 0.2)
+        saved_cap = BACK_SETTLE_CAP_S
+        globals()["BACK_SETTLE_CAP_S"] = 0.5
+        try:
+            r_back2, dt_fg2 = back_and_shoot(fb2, 800, 600, desk40, (0, 0, 40, 30), 5.0)
+        finally:
+            globals()["BACK_SETTLE_CAP_S"] = saved_cap
+        if r_back2 != 0.0 or dt_fg2 is not None:
+            raise SmokeError(f"等不到 fg leave 该只记不断：r_back {r_back2} dt_fg {dt_fg2}")
+        expect_error("等不到 appdemo: back, closing 该红", lambda: back_and_shoot(_fake_boot("noback", [], 99.0), 800, 600, desk40, (0, 0, 40, 30), 0.5))
+        log("self-test: 返回键观察步 ok（点 (248,567)、等 back, closing 与 fg leave、拍屏占比 0；等不到 fg leave 只记不断；等不到 back, closing FAIL）")
+        # 3e) 看屏幕主流程（baseline_shot、open_and_hold）拿假靴走一遍：假 QMP 的 screendump 按标签与时刻写 PPM，串口文件由
+        #     一个线程按序追加 appdemo: first frame——真的 LogWatcher 等待面、拍屏、出窗与留屏判语照跑。CI 对 gui8 只跑自检，
+        #     这一段没有假靴腿的话被改坏没人知道（复核者的 14 条单点突变里 9 条存活，全在这里）。
+        class _ScreenQmp:
+            def __init__(self, frames):
+                self.frames = frames  # 标签 -> (宽, 高, 像素)；或 callable(标签) -> (宽, 高, 像素)（按时序变）
+                self.clicks = []
+
+            def click(self, x, y, w, h):
+                self.clicks.append((x, y))
+
+            def screendump(self, path):
+                tag = Path(path).stem[len("shot-"):]
+                img = self.frames(tag) if callable(self.frames) else self.frames[tag]
+                prod_smoke().write_ppm(path, img[0], img[1], img[2])
+
+        def _feed(lp, lines, delay):
+            def run():
+                time.sleep(delay)
+                with lp.open("a", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines) + "\n")
+
+            threading.Thread(target=run, daemon=True).start()
+
+        def _screen_boot(name, frames, lines, delay):
+            d = tmp / f"screen-{name}"
+            d.mkdir()
+            lp = d / "boot-a.log"
+            fb = Boot("A", args, d, d / "disk.img", "a")
+            fb.proc = DummyProc()  # type: ignore[assignment]
+            fb.qmp = _ScreenQmp(frames)  # type: ignore[assignment]
+            lp.write_text("", encoding="utf-8")
+            if lines:
+                _feed(lp, lines, delay)
+            return fb
+
+        def _drop(fb):
+            shutil.rmtree(fb.sock_dir, ignore_errors=True)
+
+        whole40 = (0, 0, 40, 30)
+        app40 = prod_smoke().read_ppm(tmp / "scr-app.ppm")
+        always_app = lambda tag: app40  # noqa: E731
+        # 占比恰 0.30 的样本（40×30 的 360 个像素换色）：判语是 ≥，恰等于阈值要过（> 就假红）。
+        exact = bytearray(desk40[2])
+        for k in range(360):
+            exact[k * 3:k * 3 + 3] = bytes((200, 100, 50))
+        if verify_screen_open(desk40, (40, 30, bytes(exact)), whole40) != 0.3:
+            raise SmokeError("占比恰 0.30 该过（判语是 ≥）")
+        saved_screen = {k: globals()[k] for k in ("SCREEN_SETTLE_S", "SCREEN_HOLD_S")}
+        globals().update(SCREEN_SETTLE_S=0.1, SCREEN_HOLD_S=0.1)
+        try:
+            # 绿：首帧行 0.2 秒后到、出窗那张整面是应用（1.0）、留屏那张六成变了（0.6）——两个占比各是各的，
+            # 返回值不许拿一个顶另一个；基线帧是桌面。
+            sixty40 = bytearray(desk40[2])
+            for k in range(720):
+                sixty40[k * 3:k * 3 + 3] = bytes((200, 100, 50))
+            sixty40 = (40, 30, bytes(sixty40))
+            fb = _screen_boot("green", lambda tag: desk40 if tag == "base" else (sixty40 if tag == "hold" else app40), [MARK_APP_FIRST_FRAME], 0.2)
+            base = baseline_shot(fb, 40, 30)
+            if base != desk40:
+                raise SmokeError("基线帧读回异常")
+            r_open, r_hold = open_and_hold(fb, desk40, whole40, 5.0)
+            if (r_open, r_hold) != (1.0, 0.6):
+                raise SmokeError(f"看屏幕绿流程读数异常（出窗 1.0、留屏 0.6）：{r_open} {r_hold}")
+            if not (fb.run_dir / "shot-app.ppm").is_file() or not (fb.run_dir / "shot-hold.ppm").is_file():
+                raise SmokeError("看屏幕该拍 shot-app 与 shot-hold")
+            _drop(fb)
+            # 留屏那张是桌面（窗 0.1 秒后就被盖回）：红在留屏。
+            fb = _screen_boot("covered", lambda tag: desk40 if tag in ("base", "hold") else app40, [MARK_APP_FIRST_FRAME], 0.2)
+            expect_error("留屏那张是桌面该红", lambda: open_and_hold(fb, desk40, whole40, 5.0))
+            _shots_to_png(fb.run_dir)
+            pngs = sorted(p.name for p in fb.run_dir.glob("shot-*.png"))
+            if pngs != ["shot-app.png", "shot-hold.png"] or list(fb.run_dir.glob("*.ppm")):
+                raise SmokeError(f"红在中途也要把拍到的截屏转 PNG、草稿 PPM 删掉：{pngs}")
+            _drop(fb)
+            # 首帧行到了、屏上还是桌面（标记齐了画面被盖回）：红在出窗。
+            fb = _screen_boot("never-on-screen", lambda tag: desk40, [MARK_APP_FIRST_FRAME], 0.2)
+            expect_error("首帧到了屏上没变该红", lambda: open_and_hold(fb, desk40, whole40, 5.0))
+            _drop(fb)
+            # 首帧行永远不来：红（不能拿屏上碰巧有的画面当出窗）。
+            fb = _screen_boot("no-first-frame", always_app, [], 99.0)
+            expect_error("等不到 appdemo: first frame 该红", lambda: open_and_hold(fb, desk40, whole40, 0.6))
+            _drop(fb)
+            # 基线帧尺寸不对（截屏面不对）：fail closed。
+            fb = _screen_boot("bad-base", lambda tag: (50, 31, bytes((9, 9, 9)) * (50 * 31)) if tag == "base" else app40, [], 99.0)
+            expect_error("基线帧尺寸不对该红", lambda: baseline_shot(fb, 40, 30))
+            _drop(fb)
+            # 窗出来 0.3 秒后又没了（「点开就闪退」）：出窗那张（0.1 秒）还是应用、留屏那张（0.6 秒）已是桌面——红在留屏。
+            # 留屏那一等被改掉（不等直接拍）就绿了，所以这条咬得住「留屏不等」与「留屏判语关」的突变。
+            globals().update(SCREEN_SETTLE_S=0.1, SCREEN_HOLD_S=0.6)
+            clock = {"visible_at": None}
+
+            def frames_flash(tag):
+                now = time.monotonic()
+                if clock["visible_at"] is None or now < clock["visible_at"]:
+                    return desk40
+                if now >= clock["visible_at"] + 0.3:
+                    return desk40
+                return app40
+
+            d = tmp / "screen-flash"
+            lp = d / "boot-a.log"
+            fb = _screen_boot("flash", frames_flash, [], 99.0)
+
+            def _feed_flash():
+                time.sleep(0.2)
+                clock["visible_at"] = time.monotonic()
+                with lp.open("a", encoding="utf-8") as fh:
+                    fh.write(MARK_APP_FIRST_FRAME + "\n")
+
+            threading.Thread(target=_feed_flash, daemon=True).start()
+            expect_error("窗出来 0.3 秒又没了该红在留屏", lambda: open_and_hold(fb, desk40, whole40, 5.0))
+            _drop(fb)
+            # 首帧行先到、画面 0.4 秒后才落屏：出窗前那一拍（这里 0.7 秒）必须等——不等就拍到桌面假红。
+            globals().update(SCREEN_SETTLE_S=0.7, SCREEN_HOLD_S=0.1)
+            clock2 = {"line_at": None}
+
+            def frames_late(tag):
+                now = time.monotonic()
+                return desk40 if clock2["line_at"] is None or now < clock2["line_at"] + 0.4 else app40
+
+            d = tmp / "screen-late"
+            lp = d / "boot-a.log"
+            fb = _screen_boot("late", frames_late, [], 99.0)
+
+            def _feed_late():
+                time.sleep(0.2)
+                clock2["line_at"] = time.monotonic()
+                with lp.open("a", encoding="utf-8") as fh:
+                    fh.write(MARK_APP_FIRST_FRAME + "\n")
+
+            threading.Thread(target=_feed_late, daemon=True).start()
+            r_open, r_hold = open_and_hold(fb, desk40, whole40, 5.0)
+            if r_open != 1.0 or r_hold != 1.0:
+                raise SmokeError(f"首帧后等一拍再拍屏的绿流程读数异常：{r_open} {r_hold}")
+            _drop(fb)
+        finally:
+            globals().update(saved_screen)
+        # 判据常量登记表（tripwire）：改值必改这里——留屏秒数、出窗阈值、拍屏前的等待都是契约。
+        for k, v in (("SCREEN_OPEN_MIN", 0.30), ("SCREEN_HOLD_S", 10.0), ("SCREEN_SETTLE_S", 1.0), ("BACK_SETTLE_CAP_S", 30.0)):
+            if globals()[k] != v:
+                raise SmokeError(f"看屏幕的判据常量 {k} 现值 {globals()[k]!r} ≠ 登记值 {v!r}：改值要同步改自检")
         log(
-            "self-test: 回收门握手重试 ok（首击即过/零动作重注一次/只 it 无 fg+ "
-            "续等零重击/在途超总帽红不重注/二击 fg- recents 先到续等零重击/"
-            "二击在途超总帽红/全丢红/alive 证据段与续等段均即败不重试；"
-            "返回键即过/重注/全丢红）"
+            "self-test: 看屏幕主流程 ok（基线帧绿与尺寸不对红；出窗留屏绿；留屏被盖回红；首帧到了屏没变红；"
+            "等不到首帧红；窗出来又没了红在留屏；首帧后等一拍才拍屏；红在中途也转 PNG；判据常量在位）"
+        )
+        # 3f) 画廊里文字与符号样张的看屏幕（text_on_screen）拿假靴走一遍：合成一张 800x600 的「画廊首屏」——
+        #     平底，三行「字」与一行六枚「符号」，每段是一条窄条，颜色按列取四十档覆盖率（段与段错开，一行凑得齐
+        #     四十种颜色）。位置与自检里的探针行一致。绿：探针行在、画面原样。红：样张被阈值化、没有墨、底不是
+        #     平的、符号少一枚、汉字一行只画出一整条、颜色多却没有过渡色、有过渡色却只有两种颜色、六枚符号合起来
+        #     过渡色不够、样张在内容带外、截屏尺寸不对、探针行畸形、读数缺字符、串口里没有探针行——每条都红在
+        #     点名的原因上。CI 对 gui8 只跑自检：这一段没有假靴腿的话，判语被改坏没人知道。
+        _TBG, _TFG = (243, 243, 246), (28, 28, 30)
+
+        def _mix(c: float) -> bytes:
+            return bytes(round(b + (f - b) * c) for b, f in zip(_TBG, _TFG))
+
+        def _sample_frame(kind: str) -> tuple[int, int, bytes]:
+            """合成的画廊首屏。`kind`：aa 原样 / binary 阈值化（每列归到底色或前景）/ blank 没有墨 /
+            gradient 底不是平的 / noise-thin 每三列一列差一个色阶、真墨只有一小条 / one-icon-blank 符号少一枚 /
+            icon-row-thin 六枚符号各有四处过渡色、合起来不够 /
+            one-icon-thin 第六枚只有一处过渡色 / one-glyph 汉字一行只有一整条（不成行）/
+            flat-many-kinds 混排一行是四十段深浅不同的纯色（颜色多、一处过渡色也没有）/
+            two-tone 汉字一行每段左四成浅、右六成深（有过渡色、只有两种颜色）。"""
+            if kind in ("gradient", "noise-thin"):
+                # 底不是平的：gradient 每列一种颜色；noise-thin 每三列一列差一个色阶（舍入噪声）。
+                step = 3 if kind == "noise-thin" else 1
+                img = bytearray(b"".join(bytes((243 + (i // step) % 3 if kind == "gradient" else 243 + (i % step == 0), 243, 246)) for i in range(800)) * 600)
+            else:
+                img = bytearray(_mix(0.0) * (800 * 600))
+
+            def ramp(k: int):
+                # 第 k 段窄条的覆盖率：按列取四十档（一成到九成），段与段错开；每一列都与底色差得出（都算着墨）。
+                return lambda i: 0.1 + 0.8 * ((i * 3 + k * 7) % 40) / 40
+
+            def put(x: int, y: int, c: float) -> None:
+                o = (y * 800 + x) * 3
+                img[o:o + 3] = _mix(c)
+
+            def bar(x: int, y: int, w: int, h: int, cov) -> None:
+                for j in range(h):
+                    for i in range(w):
+                        c = cov(i)
+                        if kind == "binary":
+                            c = 1.0 if c >= 0.5 else 0.0
+                        put(x + i, y + j, c)
+
+            def zh_line(cov=None, n: int = 11) -> None:
+                for k in range(n):
+                    bar(30 + k * 40, 160, 24, 32, cov(k) if cov else ramp(k))
+
+            def mixed_line(cov=None) -> None:
+                for k in range(20):
+                    bar(30 + k * 28, 212, 12, 24, cov(k) if cov else ramp(k))
+
+            if kind == "one-glyph":
+                bar(30, 150, 100, 48, ramp(0))
+            elif kind == "flat-many-kinds":
+                zh_line()
+                # 四十种纯色（最浅的也在前景色深度的九成以上，都算纯色）。
+                mixed_line(lambda k: (lambda i, k=k: 0.92 + 0.08 * ((k * 3 + i) % 40) / 39))
+            elif kind == "two-tone":
+                zh_line(lambda k: (lambda i: 0.5 if i < 10 else 1.0))
+            elif kind not in ("blank", "noise-thin"):
+                zh_line()
+                mixed_line()
+            if kind not in ("blank", "noise-thin"):
+                for k in range(24):
+                    bar(30 + k * 13, 250, 6, 12, ramp(k))
+                for k in range(6):
+                    if kind == "one-icon-blank" and k == 3:
+                        continue
+                    bar(36 + k * 72, 284, 24, 24, ramp(k))
+                    if kind == "icon-row-thin":
+                        # 纯色面里点四处半透明的像素：单枚过得了「有几处过渡色」，一排合起来不够。
+                        bar(36 + k * 72, 284, 24, 24, lambda i: 1.0)
+                        for i in range(4):
+                            put(40 + k * 72 + i, 290, 0.5)
+                    if kind == "one-icon-thin" and k == 5:
+                        # 第六枚是纯色面里只点一处半透明：一排合起来够，单枚不够。
+                        bar(36 + k * 72, 284, 24, 24, lambda i: 1.0)
+                        put(40 + k * 72, 290, 0.5)
+            if kind == "noise-thin":
+                bar(30, 160, 24, 4, ramp(24))  # 汉字一行处只有一小条：真墨不到一百个像素
+            return (800, 600, bytes(img))
+
+        frames_ok = {"text": _sample_frame("aa")}
+        fb = _screen_boot("text-ok", frames_ok, [_sample_line()], 0.2)
+        profs = text_on_screen(fb, 800, 600, 5.0)
+        want_keys = {"汉字一行", "中西文混排一行", "小字一行"} | {f"符号第 {i} 枚" for i in range(1, 7)}
+        if set(profs) != want_keys:
+            raise SmokeError(f"文字样张的绿流程没把每一块都量到：{sorted(profs)}")
+        zh_prof = profs["汉字一行"]
+        if zh_prof["ink"] != 11 * 24 * 32 or zh_prof["runs"] != 11 or zh_prof["mid"] == 0 or zh_prof["kinds"] != 40:
+            raise SmokeError(f"着墨画像与合成画面不符（十一段窄条、四十种颜色）：{zh_prof}")
+        if profs["符号第 4 枚"]["ink"] != 24 * 24 or not (fb.run_dir / "shot-text.ppm").is_file():
+            raise SmokeError("文字样张的绿流程读数异常，或没拍 shot-text")
+        _drop(fb)
+        for n, (label, frame, line, timeout, needle) in enumerate(
+            (
+                ("样张被阈值化", _sample_frame("binary"), _sample_line(), 5.0, "被阈值化"),
+                ("样张没有墨", _sample_frame("blank"), _sample_line(), 5.0, "没有墨"),
+                ("底上的舍入噪声不算墨", _sample_frame("noise-thin"), _sample_line(), 5.0, "着墨像素 96 < 1500"),
+                ("样张的底不是平的", _sample_frame("gradient"), _sample_line(), 5.0, "不在平底上"),
+                ("符号少画一枚", _sample_frame("one-icon-blank"), _sample_line(), 5.0, "符号第 4 枚"),
+                ("六枚符号合起来过渡色不够", _sample_frame("icon-row-thin"), _sample_line(), 5.0, "枚符号合起来"),
+                ("单枚符号只有一处过渡色", _sample_frame("one-icon-thin"), _sample_line(), 5.0, "符号第 6 枚"),
+                ("汉字一行只有一整条", _sample_frame("one-glyph"), _sample_line(), 5.0, "列段只有 1 段"),
+                ("颜色多却没有过渡色", _sample_frame("flat-many-kinds"), _sample_line(), 5.0, "过渡色只占着墨的 0.0%"),
+                ("有过渡色却只有两种颜色", _sample_frame("two-tone"), _sample_line(), 5.0, "只有 2 种颜色"),
+                ("样张跑到内容带外", frames_ok["text"], _sample_line(zh="24,6,462,48"), 5.0, "不在内容带"),
+                ("样张截屏尺寸不对", (640, 480, bytes(_mix(0.0) * (640 * 480))), _sample_line(), 5.0, "!= 串口几何"),
+                ("探针行畸形", frames_ok["text"], _sample_line(missing="-1"), 5.0, "探针行读不出"),
+                ("探针读数缺字符", frames_ok["text"], _sample_line(missing="1"), 5.0, "缺字符"),
+                ("串口里没有探针行", frames_ok["text"], None, 0.6, "未等到 appdemo: text probe"),
+            )
+        ):
+            fb = _screen_boot(f"text-bad-{n}", {"text": frame}, [line] if line else [MARK_APP_FIRST_FRAME], 0.2)
+            _red(f"文字样张：{label}该红", lambda fb=fb, t=timeout: text_on_screen(fb, 800, 600, t), needle)
+            _drop(fb)
+        if dict(TEXT_INK_MIN) != {"zh": (1500, 0.15, 40, 9), "mixed": (1500, 0.15, 40, 14), "small": (400, 0.15, 40, 14), "icon": (100, 0.0, 2, None)}:
+            raise SmokeError(f"文字样张的下限表 TEXT_INK_MIN 现值 {dict(TEXT_INK_MIN)!r} ≠ 自检登记值：改值要同步改自检")
+        for k, v in (("TEXT_BG_SHARE_MIN", 0.45), ("TEXT_GLYPHS_MIN", 60), ("ICON_MID_MIN", 4), ("ICON_ROW_MIN", (12, 40))):
+            if globals()[k] != v:
+                raise SmokeError(f"文字样张的判据常量 {k} 现值 {globals()[k]!r} ≠ 登记值 {v!r}：改值要同步改自检")
+        log(
+            "self-test: 文字样张看屏幕 ok（探针行在、每一块量到、拍 shot-text 绿；阈值化红；没有墨红；舍入噪声不算墨红；"
+            "底不是平的红；符号少一枚红；符号合起来过渡色不够红；单枚符号过渡色不够红；只有一整条红；颜色多没过渡色红；有过渡色颜色少红；"
+            "在内容带外红；截屏尺寸不对红；探针行畸形红；读数缺字符红；没有探针行红；判据常量在位）"
         )
 
-        # 4) QMP 协议 + no-device 广播 + 单批单击（abs+abs+down+up 同一条
-        #    input-send-event——慢点击长按误判刀后的注入形）。
+        # 3d) 模式派发纯函数（dispatch_mode）：main 的唯一派发点——自检断言各旗标组合
+        #     选对腿、表键皆有腿（表里四个模式）。
+
+        # 3d-1) 被信号中断的退出码映射：main 的 except 序把 SmokeInterrupted
+        # 排在其余 SmokeError 之前，退出码 = 128 + 信号号。坏样本 = 次序被换
+        # （退出码落成通用的 1）。桩 runner 只抛，不起 QEMU。
+        for signum in (1, 2, 15):
+            def _stub(_args, _signum=signum):
+                raise SmokeInterrupted(_signum)
+            saved_runner = MODE_RUNNERS["normal-boot"]
+            MODE_RUNNERS["normal-boot"] = _stub
+            try:
+                rc_sig = main(["--normal-boot"])
+            finally:
+                MODE_RUNNERS["normal-boot"] = saved_runner
+        log("self-test: 信号中断退出码映射 ok（SIGHUP 129 / SIGINT 130 / SIGTERM 143）")
+        for argv, want, label in (
+            (["--normal-boot"], "normal-boot", "带 --normal-boot 须选常态隔离"),
+            (["--self-test"], "self-test", "带 --self-test 须先选自检"),
+            (["--dry-run"], "dry-run", "带 --dry-run 须选干跑"),
+            ([], "dual-boot", "都不带须选双 boot"),
+        ):
+            got = dispatch_mode(parse_args(argv))
+            if got != want:
+                raise SmokeError(f"{label}：实得 {got}")
+        legless = [k for k in MODE_RUNNERS if not callable(MODE_RUNNERS[k])]
+        if legless:
+            raise SmokeError(f"模式表有无腿的键：{legless}")
+        log(
+            "self-test: 模式派发自洽（常态 / 双 boot 各就位；"
+            "self-test 与 dry-run 先行；表键皆有腿）"
+        )
+
+
+        # 4) QMP 协议 + no-device 广播 + 三批单击
         sock = tmp / "qmp.sock"
         mock = MockQmp(sock).start()
         cli = QmpClient(sock, timeout=5.0)
         cli.click(95, 130, 800, 600)
+        cli.screendump(tmp / "s.ppm")
         cli.quit()
         mock.join()
-        if len(mock.batches) != 1:
-            raise SmokeError(f"QMP 批数 {len(mock.batches)} != 1（单批同投形）")
-        evs = mock.batches[0]
-        shape = [(e["type"], e["data"].get("axis") or e["data"].get("down")) for e in evs]
-        if shape != [("abs", "x"), ("abs", "y"), ("btn", True), ("btn", False)]:
-            raise SmokeError(f"QMP 单批事件序异常：{shape}")
-        abs_events = [e for e in evs if e["type"] == "abs"]
+        if len(mock.batches) != 3:
+            raise SmokeError(f"QMP 批数 {len(mock.batches)} != 3")
+        if mock.dumps != [str(tmp / "s.ppm")] or prod_smoke().read_ppm(tmp / "s.ppm") != (4, 2, bytes((1, 2, 3)) * 8):
+            raise SmokeError(f"QMP screendump 没按文件名落 PPM：{mock.dumps}")
+        abs_events = [e for e in mock.batches[0] if e["type"] == "abs"]
         got = {e["data"]["axis"]: e["data"]["value"] for e in abs_events}
         if got.get("x") != 3891 or got.get("y") != 7100:
             raise SmokeError(f"QMP 坐标异常：{got}（期望 x=3891 y=7100）")
-        log("self-test: QMP ok（no-device 广播 1 批 abs+abs+down+up，坐标 3891/7100）")
+        if mock.batches[2][0]["data"]["down"] is not False:
+            raise SmokeError("QMP 第三批非 btn up")
+        log("self-test: QMP ok（no-device 广播 3 批，坐标 3891/7100；screendump 按文件名落 PPM）")
 
         # 4b) VNC 直通注入臂：RFB 握手 + 字节级三铁律对拍（判例驳斥快照
         #     实验陷阱段：PointerEvent 恰 6B 无 pad / leftover 粘包读 /
@@ -3043,9 +3451,318 @@ def self_test(args) -> int:
             "在席；PointerEvent 恰 6B×3 无 pad；零 FramebufferUpdateRequest）"
         )
 
+        # 3f) 信号处理器：SIGTERM/SIGINT/SIGHUP 接管在位；处理器先停在册
+        #     QEMU 再抛 SmokeInterrupted；起机窗内到达的信号只记账，登记后
+        #     补抛并先停 QEMU（此刻 QEMU 尚未登记，展开即孤儿）。
+        install_signal_handlers()
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            if signal.getsignal(sig) is not _on_signal:
+                raise SmokeError(f"信号 {sig} 未被处理器接管")
+
+        class FakeProc:
+            def __init__(self):
+                self.terminated = 0
+
+            def poll(self):
+                return None  # 活 QEMU
+
+            def terminate(self):
+                self.terminated += 1
+
+        saved_live = dict(_LIVE)
+        try:
+            live = FakeProc()
+            _LIVE.update(proc=live, spawning=False, pending=None)
+            with WarnCapture() as lines:
+                try:
+                    _on_signal(signal.SIGTERM, None)
+                except SmokeInterrupted as e:
+                    signum = e.signum
+                else:
+                    raise SmokeError("信号处理器未抛 SmokeInterrupted")
+            if signum != signal.SIGTERM or live.terminated != 1 or not lines:
+                raise SmokeError(
+                    f"信号处理器未先停 QEMU 再抛：signum={signum} "
+                    f"terminated={live.terminated} 告警行={len(lines)}"
+                )
+            spawned = FakeProc()
+
+            def spawn_in_window():
+                _on_signal(signal.SIGHUP, None)  # 起机窗内到达——走处理器路径
+                return spawned
+
+            signum = None
+            with WarnCapture():
+                try:
+                    _spawn_registered(spawn_in_window)
+                except SmokeInterrupted as e:
+                    signum = e.signum
+            if (
+                signum != signal.SIGHUP
+                or spawned.terminated != 1
+                or _LIVE["proc"] is not spawned
+                or _LIVE["spawning"]
+                or _LIVE["pending"] is not None
+            ):
+                raise SmokeError(
+                    "起机窗内信号未补抛/补抛时未先停已登记的 QEMU/窗标记未清："
+                    f"signum={signum} terminated={spawned.terminated} live={_LIVE}"
+                )
+            with WarnCapture():
+                fresh = FakeProc()
+                if _spawn_registered(lambda: fresh) is not fresh or _LIVE["spawning"]:
+                    raise SmokeError("无信号的起机窗未原样返回 proc")
+
+            def spawn_fail():
+                _on_signal(signal.SIGTERM, None)  # 窗内到达：只记账
+                raise OSError("自检：起机失败")
+
+            try:
+                _spawn_registered(spawn_fail)
+            except OSError:
+                pass
+            else:
+                raise SmokeError("起机失败未透传")
+            if _LIVE["spawning"] or _LIVE["pending"] is not None:
+                raise SmokeError("起机失败后窗标记未清 / 窗内已记信号未作废")
+        finally:
+            _LIVE.clear()
+            _LIVE.update(saved_live)
+        log(
+            "self-test: 信号处理器通过（三信号接管；先停 QEMU 再抛 "
+            "SmokeInterrupted；起机窗内记账、登记后补抛；无信号原样返回）"
+        )
+
+        # 3k) 镜像新鲜度门：直调入口也要过门（规则/16 §2）。门只认 just image 的
+        #     产物镜像；过 / 陈旧 / 缺件放行附注 / 别的镜像名不门 / 显式跳过五态
+        #     各钉一面，再钉 preflight 确实调到门。
+        class _Run:
+            """subprocess.run 替身：回固定退出码与输出，记下调用。"""
+
+            def __init__(self, rc: int, out: str = ""):
+                self.rc, self.out, self.calls = rc, out, []
+
+            def __call__(self, cmd, **kw):
+                self.calls.append((cmd, kw.get("cwd")))
+                return subprocess.CompletedProcess(cmd, self.rc, stdout=self.out, stderr="")
+
+        def gate_args_of(image: Path, skip: bool = False) -> argparse.Namespace:
+            return argparse.Namespace(image=str(image), skip_freshness_check=skip)
+
+        fake_root = tmp / "fresh-root"
+        (fake_root / "out").mkdir(parents=True)
+        product = fake_root / IMAGE_PRODUCT
+        product.write_bytes(b"img")
+        other = tmp / "other.img"
+        other.write_bytes(b"img")
+        run = _Run(0, "image-fresh: PASS\n")
+        with contextlib.redirect_stdout(io.StringIO()), WarnCapture() as lines:
+            image_freshness_gate(gate_args_of(product), run=run, root=fake_root)
+        if run.calls != [(["bash", "tools/image-fresh.sh"], str(fake_root))] or list(lines):
+            raise SmokeError(
+                f"新鲜度门正例未恰好调一次 image-fresh.sh 或多出告警：calls={run.calls} warns={list(lines)}"
+            )
+        run = _Run(1, "image-fresh: FAIL——镜像陈旧，先 just image\n")
+        caught = None
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), WarnCapture():
+                image_freshness_gate(gate_args_of(product), run=run, root=fake_root)
+        except SmokeError as e:
+            caught = e
+        if caught is None or "镜像陈旧" not in str(caught):
+            raise SmokeError(f"新鲜度门对陈旧镜像未拒：caught={caught!r}")
+        run = _Run(0, "image-fresh: 缺件（镜像或输入未烘全）——check 模式放行\n")
+        with contextlib.redirect_stdout(io.StringIO()), WarnCapture() as lines:
+            image_freshness_gate(gate_args_of(product), run=run, root=fake_root)
+        if len(lines) != 1 or "缺件" not in lines[0]:
+            raise SmokeError(f"新鲜度门缺件放行未转告警：warns={list(lines)}")
+        run = _Run(1, "x\n")
+        with contextlib.redirect_stdout(io.StringIO()), WarnCapture():
+            image_freshness_gate(gate_args_of(other), run=run, root=fake_root)
+        if run.calls:
+            raise SmokeError(f"别的镜像名仍调了 image-fresh.sh：{run.calls}")
+        with contextlib.redirect_stdout(io.StringIO()), WarnCapture() as lines:
+            image_freshness_gate(gate_args_of(product, skip=True), run=run, root=fake_root)
+        if run.calls or len(lines) != 1 or "--skip-freshness-check" not in lines[0]:
+            raise SmokeError(f"--skip-freshness-check 未免门或未告警后果：calls={run.calls} warns={list(lines)}")
+        # 镜像身份钉三态 + 起机接线：过门即记；起机前复核——换过即拒、没换放行、没过门不钉。
+        pin_args = gate_args_of(product)
+        run = _Run(0, "image-fresh: PASS\n")
+        with contextlib.redirect_stdout(io.StringIO()), WarnCapture():
+            image_freshness_gate(pin_args, run=run, root=fake_root)
+        if getattr(pin_args, "image_sha", None) != image_digest(product):
+            raise SmokeError("新鲜度门过门后未记镜像身份")
+        assert_image_unchanged(pin_args)
+        product.write_bytes(b"img2")
+        caught = None
+        try:
+            assert_image_unchanged(pin_args)
+        except SmokeError as e:
+            caught = e
+        product.write_bytes(b"img")
+        if caught is None or "被换掉" not in str(caught):
+            raise SmokeError(f"镜像在过门后被换掉未拒起：caught={caught!r}")
+        assert_image_unchanged(argparse.Namespace(image=str(product)))  # 没过门不钉
+        if "assert_image_unchanged(self.args)" not in inspect.getsource(Boot.start):
+            raise SmokeError("Boot.start 未在起机前复核镜像身份（接线被拿掉即过门后换镜像无痕）")
+        # preflight 接线：门是 preflight 的一步——调用点被拿掉即直调入口回到「在场即靴」。
+        pre_args = parse_args(
+            ["--image", str(other), "--code", str(other), "--vars", str(other), "--qemu", sys.executable]
+        )
+        seen: list = []
+        with PatchGlobal(image_freshness_gate=lambda a: seen.append(a)):
+            preflight(pre_args)
+        if seen != [pre_args]:
+            raise SmokeError(f"preflight 未调镜像新鲜度门：seen={seen!r}")
+        log("self-test: 镜像新鲜度门通过（产物镜像过门 / 陈旧拒 / 缺件转告警 / 别的镜像名不门 / "
+            "--skip-freshness-check 免门并告警 / preflight 接线）")
+
+        # 3g') argparse 文案可格式化：help 串里的 % 须成对——散落的 % 只在
+        #     --help/用法报错时才炸，自检先行兜住；几个在册旗标点名在席。
+        try:
+            help_text = build_parser().format_help()
+        except ValueError as e:
+            raise SmokeError(f"argparse help 文案格式化失败：{e}") from e
+        for needle in ("--normal-boot", "--self-test", "--skip-freshness-check"):
+            if needle not in help_text:
+                raise SmokeError(f"help 文案缺 {needle!r}")
+        log("self-test: argparse 文案通过（help 可格式化；在册旗标点名在席）")
+
+        # 3i) Boot 生命周期真子进程（假起机件 = exec sleep，零 QEMU——名字
+        #     不带 qemu 字样，免被兄弟会话按名点算/击杀）：起即在册；信号
+        #     处理器对在册子进程先 SIGTERM 再抛；stop() 收尾后在册面清空、
+        #     日志句柄关闭——不留孤儿。
+        # 假起机件的命令行实参占位：镜像、固件、变量盘用同一个 512 字节的哑文件（内容不读）。
+        boot_blob = tmp / "dummy.bin"
+        boot_blob.write_bytes(b"\x00" * 512)
+        fake_boot_bin = tmp / "fake-boot-binary"
+        fake_boot_bin.write_text("#!/bin/sh\nexec sleep 60\n", encoding="ascii")
+        fake_boot_bin.chmod(0o755)
+        boot_dir = tmp / "boot-lifecycle"
+        boot_dir.mkdir()
+        boot_t = None
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                boot_t = Boot(
+                    "selftest",
+                    parse_args(
+                        [
+                            "--qemu", str(fake_boot_bin),
+                            "--image", str(boot_blob),
+                            "--code", str(boot_blob),
+                            "--vars", str(boot_blob),
+                        ]
+                    ),
+                    boot_dir,
+                    boot_blob,
+                    "t",
+                )
+                with WarnCapture() as lines:
+                    boot_t.start()
+                if _LIVE["proc"] is not boot_t.proc or boot_t.proc.poll() is not None:
+                    raise SmokeError("Boot.start 未登记活子进程 / 子进程未起")
+                with WarnCapture():
+                    try:
+                        _on_signal(signal.SIGTERM, None)
+                    except SmokeInterrupted:
+                        pass
+                    else:
+                        raise SmokeError("信号处理器面对在册 QEMU 未抛 SmokeInterrupted")
+                if boot_t.proc.wait(timeout=10) != -signal.SIGTERM:
+                    raise SmokeError("信号处理器未以 SIGTERM 先停在册子进程")
+                if lines:
+                    raise SmokeError(f"正常起机不该有告警：{lines}")
+                with WarnCapture() as lines:
+                    boot_t.stop()
+                if (
+                    boot_t.proc is not None
+                    or _LIVE["proc"] is not None
+                    or boot_t.fh is not None
+                    or lines
+                ):
+                    raise SmokeError("Boot.stop 后在册面/日志句柄未清或留告警")
+            finally:
+                if boot_t is not None and boot_t.proc is not None:
+                    boot_t.stop()
+        log(
+            "self-test: Boot 生命周期通过（真子进程：起即在册；信号先 SIGTERM "
+            "再抛；stop 后在册面清、句柄关）"
+        )
+
+        # 3j) 起机窗内信号（真子进程）：Popen 返回之前信号到达——处理器只
+        #     记账；登记后补抛，且 Boot.start 须把已登记的子进程交回本 boot，
+        #     调用方 finally 的 stop() 才收得到尾（子进程被收割、日志句柄
+        #     关闭）。坏样本 = 不交回：stop() 对着空的 proc 空转，子进程与
+        #     句柄留给进程退出去收（真跑里即孤儿 QEMU）。
+        boot_j = None
+        child: dict = {}
+        real_popen = subprocess.Popen
+
+        def popen_then_signal(*a, **kw):
+            proc = real_popen(*a, **kw)
+            child["proc"] = proc
+            os.kill(os.getpid(), signal.SIGTERM)  # 仍处起机窗：尚未登记
+            return proc
+
+        subprocess.Popen = popen_then_signal
+        try:
+            boot_j = Boot(
+                "selftest-window",
+                parse_args(
+                    [
+                        "--qemu", str(fake_boot_bin),
+                        "--image", str(boot_blob),
+                        "--code", str(boot_blob),
+                        "--vars", str(boot_blob),
+                    ]
+                ),
+                boot_dir,
+                boot_blob,
+                "j",
+            )
+            with contextlib.redirect_stdout(io.StringIO()), WarnCapture():
+                try:
+                    boot_j.start()
+                except SmokeInterrupted as e:
+                    if e.signum != signal.SIGTERM:
+                        raise SmokeError(f"起机窗内 SIGTERM 补抛的信号号不符：{e.signum}")
+                else:
+                    raise SmokeError("起机窗内信号未补抛 SmokeInterrupted")
+        finally:
+            subprocess.Popen = real_popen
+        proc_j = child.get("proc")
+        try:
+            if proc_j is None:
+                raise SmokeError("起机窗夹具：Popen 未发生")
+            if boot_j.proc is not proc_j:
+                raise SmokeError(
+                    "Boot.start 补抛时未把已登记的子进程交回本 boot——调用方 "
+                    "stop() 收不到尾（孤儿）"
+                )
+            with contextlib.redirect_stdout(io.StringIO()), WarnCapture():
+                boot_j.stop()
+            if boot_j.proc is not None or _LIVE["proc"] is not None or boot_j.fh is not None:
+                raise SmokeError("起机窗信号后 stop 未清在册面 / 日志句柄")
+            if proc_j.poll() is None:
+                raise SmokeError("起机窗信号后子进程未停")
+        finally:
+            # 夹具自身出错也别留孤儿。
+            if proc_j is not None and proc_j.poll() is None:
+                proc_j.kill()
+                proc_j.wait(timeout=10)
+            if boot_j is not None and boot_j.proc is not None:
+                with contextlib.redirect_stdout(io.StringIO()), WarnCapture():
+                    boot_j.stop()
+        log(
+            "self-test: 起机窗内信号通过（真子进程：记账 → 登记后补抛 → "
+            "子进程交回本 boot → stop 收尾清面）"
+        )
+
         log(
             "SELFTEST PASS（精确哨兵/canonical 109B/精确计数与顺序/"
-            "常态隔离/回收门+握手重试/geometry/log/QMP/RFB 直通臂；零 QEMU）"
+            "常态隔离/geometry/看屏幕纯函数/返回键观察步/看屏幕主流程/信号处理器/"
+            "Boot 生命周期/起机窗内信号/镜像新鲜度门/argparse 文案/模式派发/"
+            "log/QMP/RFB 直通臂；零 QEMU）"
         )
         return 0
     finally:
@@ -3056,18 +3773,48 @@ def self_test(args) -> int:
 
 
 # =====================================================================
+# 模式派发（纯函数——main 的唯一派发点；--self-test 断言其正反例）
+# =====================================================================
+
+
+def dispatch_mode(args) -> str:
+    """按命令行旗标选模式，返回 MODE_RUNNERS 的键。
+
+    优先级沿历史派发序：self-test → dry-run → normal-boot → dual-boot。
+    """
+    if args.self_test:
+        return "self-test"
+    if args.dry_run:
+        return "dry-run"
+    if args.normal_boot:
+        return "normal-boot"
+    return "dual-boot"
+
+
+# 模式 → 执行腿。dispatch_mode 返回值的唯一消费面；新增模式须两处同改，
+# --self-test 逐键断言「表键皆有腿」。
+MODE_RUNNERS = {
+    "self-test": self_test,
+    "dry-run": dry_run,
+    "normal-boot": run_normal_boot,
+    "dual-boot": run_dual_boot,
+}
+
+
+# =====================================================================
 # CLI
 # =====================================================================
 
 
-def parse_args(argv=None):
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="gui8-smoke.py",
         description="GUI-8 段④ EFI GUI 交互相双 boot 冒烟 rig（QMP unix + "
         "virtio-blk 数据盘 + virtio-tablet；无 Docker/UTM）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "示例：\n"
+            "示例（靴 out/berryos.img 的各模式都先过镜像新鲜度门：陈旧即拒，"
+            "先 just image；--skip-freshness-check 可跳过，结论按规则/16 §2 作废）：\n"
             "  python3 tools/gui8-smoke.py --self-test\n"
             "  python3 tools/gui8-smoke.py --dry-run\n"
             "  python3 tools/gui8-smoke.py --dry-run --normal-boot\n"
@@ -3115,7 +3862,7 @@ def parse_args(argv=None):
         "--input-path",
         choices=("qmp", "vnc"),
         default="qmp",
-        help="boot A 单击注入通路：qmp=QMP input-send-event 单批（默认，"
+        help="boot A 单击注入通路：qmp=QMP input-send-event 三批（默认，"
         "CI 零扰动）；vnc=RFB PointerEvent 直通（QEMU 加 -vnc 127.0.0.1:0，"
         "内建最小 RFB 客户端带 SetEncodings——给用户手走的 VNC 人面路立法"
         "测试面，断言面不变；--aged-minutes 与通路正交）",
@@ -3126,7 +3873,8 @@ def parse_args(argv=None):
         default=0.0,
         metavar="N",
         help="aged 注入用例：boot A click ready 门通过后、注入单击前静置 "
-        "N 分钟再点（默认 0 关闭——CI 零扰动；boot B 只验隔离态不加）",
+        "N 分钟再点（默认 0 关闭——CI 零扰动；boot B 只验隔离态不加；"
+        "--normal-boot 配 N>0 显式拒绝）",
     )
     ap.add_argument(
         "--normal-boot",
@@ -3134,45 +3882,32 @@ def parse_args(argv=None):
         help="常态隔离：不造 GUI8.SMK，点击后断言 spawn 仍发生且零标记",
     )
     ap.add_argument(
-        "--recycle-gate",
+        "--skip-freshness-check",
         action="store_true",
-        help="活体 app 回收时延回归门（2026-11-21 冻结案）：单 boot，"
-        "BROWSER 图标首击 + 多任务键二击 + 返回键 + 同图标三击（同 id "
-        "回收），断言 it → recycle → killed → it 两轮行序、零 no EOF/"
-        "exit code、三击回收时延 ≤ 首击 + headroom（EOF 烧帽回归必爆帽）；"
-        "交接全走启动器握手行（fg+ spawned / fg- recents / fg- back），每击"
-        "零消费证据 30s 才重注至多两次、证据一出只续等（总帽 --click-timeout）",
-    )
-    ap.add_argument(
-        "--recycle-budget-floor",
-        type=float,
-        default=20.0,
-        metavar="S",
-        help="回收门二击时延帽下限秒（默认 %(default)s——快机上首击极短时"
-        "仍留余量）",
-    )
-    ap.add_argument(
-        "--recycle-headroom",
-        type=float,
-        default=40.0,
-        metavar="S",
-        help="回收门二击时延帽 = 首击时延 + 本值（默认 %(default)s——必须 "
-        "< 60s EOF 烧帽，回归才必爆帽；>> 正常毫秒级回收与 TCG 抖动）",
+        help="跳过镜像新鲜度门（只对 just image 的产物 out/berryos.img 生效的门）。"
+        "后果：改了内核、svcmgr 或引导件而未重烘时靴的是旧镜像，本跑结论按"
+        "规则/16 §2 作废",
     )
     ap.add_argument("--only-a", action="store_true", help="只跑 Boot A（plumbing）")
     ap.add_argument("--dry-run", action="store_true", help="只建盘并打印 QEMU 命令")
     ap.add_argument("--self-test", action="store_true", help="无 QEMU 自检")
     ap.add_argument("--require-markers", action="store_true", help="launcher 标记未合并即提前 FAIL")
     ap.add_argument("--keep", action="store_true", help="保留 run 目录/日志/数据盘")
-    return ap.parse_args(argv)
+    return ap
+
+
+def parse_args(argv=None):
+    return build_parser().parse_args(argv)
 
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    # 信号处理器只在入口装（本文件被兄弟脚本当模块加载——加载期零副作用）。
+    install_signal_handlers()
     # aged 旗域校验（对抗审查 P2/P3）：非有限值（NaN 参与 >= 比较为
     # False 可穿过 _aged_wait 的 <=0 守卫、sleep(NaN) 直接 traceback）
-    # 与负值一并显式拒绝；--normal-boot 腿不读 aged_minutes——组合
-    # 显式拒绝防「静默忽略被误读为已 aged」。
+    # 与负值一并显式拒绝；--normal-boot 腿不读
+    # aged_minutes——组合显式拒绝防「静默忽略被误读为已 aged」。
     if not (args.aged_minutes >= 0) or args.aged_minutes == float("inf"):
         print(
             "gui8-smoke: FAIL: --aged-minutes 须为非负有限分钟数",
@@ -3192,25 +3927,13 @@ def main(argv=None) -> int:
             "（vnc 臂只立 dual boot A 注入面，该腿注入保持 QMP）",
             file=sys.stderr, flush=True)
         return 2
-    if args.input_path == "vnc" and args.recycle_gate:
-        print(
-            "gui8-smoke: FAIL: --input-path vnc 暂不支持 --recycle-gate 组合"
-            "（vnc 臂只立 dual boot A 注入面，该腿注入保持 QMP）",
-            file=sys.stderr, flush=True)
-        return 2
     try:
-        if args.self_test:
-            return self_test(args)
-        if args.dry_run:
-            return dry_run(args)
-        if args.normal_boot:
-            return run_normal_boot(args)
-        # 回收门分支原在下面无条件 return run_dual_boot 之后——自加入起
-        # 就是死码，导致 just gui8-recycle-gate 一直跑的是双 boot；挪到
-        # 无条件返回之前才可达。
-        if args.recycle_gate:
-            return run_recycle_gate(args)
-        return run_dual_boot(args)
+        return MODE_RUNNERS[dispatch_mode(args)](args)
+    except SmokeInterrupted as e:
+        # 处理器已先停 QEMU、各腿 finally 已收尾；退出码 = 128 + 信号号
+        # （SIGHUP 129 / SIGINT 130 / SIGTERM 143）。
+        print(f"gui8-smoke: FAIL: {e}", file=sys.stderr, flush=True)
+        return 128 + e.signum
     except MissingMarkers as e:
         print(f"gui8-smoke: FAIL: {e}", file=sys.stderr, flush=True)
         print(

@@ -1,15 +1,17 @@
-//! S-2 E0（BKL 纪元）：KERN_LOCK / PRINT_LOCK —— TTAS 自旋锁对。
+//! S-2 E0（BKL 纪元）：KERN_LOCK / PRINT_LOCK —— 自旋锁对（现为公平 FIFO 票号锁）。
 //! 设计单一事实源 = `docs/SMP-S2实施设计草案-v1.0.md` §2.1/§2.2。
 //!
-//! - **TTAS**（test-and-test-and-set）：争用时只本地 `load(Relaxed)` + `spin_loop()`
-//!   探测释放、释放时一次 Acquire CAS 拿锁——等释放期间不碰共享行（TAS 的 LL/SC
-//!   失败重试风暴、TCG 原子慢路径都绕开）。**wfe 否决**：TCG `wfe` = 立即返回的
-//!   hint（S-1 实测副核忙转拖主核 ~40% 吞吐——雷册 §A99），E0 纯自旋；
-//!   长自旋 = E0 违约信号（草案 §6 R1 观测面）。
-//! - **屏障**：`Acquire`/`Release` 映射 LDAXR/STLXR，临界区与锁外访问的序由序
-//!   语义保证——不手写 dmb（重复发明）；dsb 唯一保留场景 = S-1 门铃序（smp.rs），
-//!   本锁不经邮箱传递。cortex-a72 无 LSE（ARMv8.0——outline-atomics 先例）→
-//!   `compare_exchange` 走 LL/SC 循环，正确。
+//! - **公平 FIFO 票号锁**（#62 Lock-Model Wave 1 起取代 TTAS；原语单源
+//!   `berry_lkface::TicketLock`，下方 re-export 为 [`TicketSpinLock`]）：取锁
+//!   `fetch_add` 领票、只读轮询 `serving` 直到叫号，放锁推进 `serving`。等票期间
+//!   不碰共享行（TAS 的 LL/SC 失败重试风暴、TCG 原子慢路径都绕开），后来者不插队。
+//!   **wfe 否决**不变：TCG `wfe` = 立即返回的 hint（S-1 实测副核忙转拖主核 ~40%
+//!   吞吐——雷册 §A99），纯自旋；长自旋 = 违约信号（草案 §6 R1 观测面）。
+//! - **屏障**：等票读 `serving` 用 `Acquire`、放锁写 `serving` 用 `Release`（映射
+//!   LDAXR/STLXR），临界区与锁外访问的序由序语义保证——不手写 dmb（重复发明）；dsb
+//!   唯一保留场景 = S-1 门铃序（smp.rs），本锁不经邮箱传递。cortex-a72 无 LSE
+//!   （ARMv8.0——outline-atomics 先例）→ `fetch_add` / `compare_exchange` 走 LL/SC
+//!   循环，正确。
 //! - **const-init**：`static` + 常量初值，无 init 调用——boot 最早路径（含
 //!   ktest/bench 窗）即可用；单核非竞争路径 = 每次 SVC 一对原子操作纯开销。
 //! - **PRINT_LOCK**：独立实例，粒度 = 整条消息（多段 uart 拼行原子）；嵌套单向
@@ -29,24 +31,44 @@
 //!   让位不取（同核自旋等不可运行者 = 自死锁）。tick 金丝雀行天然在门后
 //!   （抢占支 go 分支闭门早退），trap 诊断臂自带同款门（errata m1）。
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::cell::UnsafeCell;
+use core::marker::PhantomData;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// 内核各子系统（`KERN_LOCK`、`PRINT_LOCK`、[`IrqSpinLock`] 及 `aspace` / `mm` / `vmar` /
+/// `cprng` 的锁）共用的取锁原语：64B 缓存行独占的公平 FIFO 票号自旋锁（#62
+/// Lock-Model Wave 1/2 起替代各处手写非公平 TTAS `AtomicBool` 循环）。
+///
+/// 单源 = [`berry_lkface::TicketLock`]——宿主可测（互斥、入锁次序 = 票号次序、
+/// `try_acquire` 语义、`u32` 票号回绕都有钉板）；此处 re-export 维持
+/// `kern_lock::TicketSpinLock` 路径零改动，尺寸与对齐的编译期断言随收。
+/// sched 侧 `spin.rs` 按零依赖纪律留着同算法副本，由 lkface 的对拍测试守漂移。
+///
+/// **调用方纪律**（原语不触 `DAIF`、不挂 lockdep、不可重入）：
+/// - 取与放都在 IRQ 屏蔽窗内，或改用自动保恢 `DAIF` + lockdep 执法的 [`IrqSpinLock`]；
+/// - **等票也算取锁**：票号锁下等锁者手里已有一张排了队的票，同核 IRQ 处理程序对同一
+///   把锁做阻塞取锁会排在那张停摆的票后面——同核硬死锁（TTAS 下处理程序可以插到
+///   被打断的等锁者前面，没有这一条）。IRQ / tick 语境只能用 `try_acquire`。
+pub use berry_lkface::TicketLock as TicketSpinLock;
 
 /// 内核入口大锁：一切 syscall 主体 / IRQ tick 主体 / EL0 fault kill 链的临界区
 /// 边界（E0 话术：**内核串行 + 用户并行**——S-3 才可说内核并发）。持锁者
 /// **永不睡眠**——睡眠点先放锁（sched 侧按 Task 位舞蹈，草案 §2.3）。
-static KERN_LOCK: AtomicBool = AtomicBool::new(false);
-/// KERN_LOCK 争用计数（S-3c c-2c 前置微刀）：kern_acquire 外层 CAS 失败体
-/// +1（按趟计非按轮计——轮数计数有观察者效应；快路径零新指令）。消费面 =
-/// on_irq_tick switches= 金丝雀行尾 ` kl=<n>`（C20 KL 收缩前后对照观测，
-/// 非门禁）。Relaxed：纯计数无序语义。
+/// #62 Lock-Model Wave 1 升级为 64B 缓存行对齐的公平 FIFO [`TicketSpinLock`]。
+static KERN_LOCK: TicketSpinLock = TicketSpinLock::new();
+/// KERN_LOCK 争用计数（S-3c c-2c 前置微刀）：kern_acquire 首检发现
+/// `ticket != serving` 时 +1（按趟计非按轮计——轮数计数有观察者效应；快路径零
+/// 新指令）。消费面 = on_irq_tick switches= 金丝雀行尾 ` kl=<n>`（C20 KL 收缩
+/// 前后对照观测，非门禁）。Relaxed：纯计数无序语义。
 static KL_CONTENDED_CAS: AtomicU64 = AtomicU64::new(0);
 /// KERN_LOCK 持有者镜像（3-1b recompute TABLE 子窗位感知判据）：0 = 无人
 /// 持，n+1 = 核 n 持。**为什么任务位不够**：ktest/boot 窗 CURRENT=null 位
 /// 记账不存在，但 SVC 主体 HAL 直取 KL 的物理持有态与位无关
 /// （sys_handle_close 直调 recompute 的重入面）——判据必须问锁本身。
-/// 维护序：acquire CAS 成功即置；release **先清再放**（先放后清 = 别核
+/// 维护序：acquire 领票入主即置；release **先清再放**（先放后清 = 别核
 /// 立刻 acquire 置新值、被本核迟到的清写覆盖 = 记账丢失；先清 = 窗口期
-/// 「holder=0 而 LOCK=true」只对本核可见，本核此刻不会再读）。kl_held
+/// 「holder=0 而 LOCK 已占」只对本核可见，本核此刻不会再读）。kl_held
 /// 读点恒在 IRQ 屏蔽窗（recompute 发射点全在锁窗/屏蔽窗）⇒ 无撕裂窗口。
 static KL_HELD: AtomicUsize = AtomicUsize::new(0);
 // 探针族退役刀（2026-11-19）：S-6 ③b 诊断账面随 spin_bark 全族退役——
@@ -55,29 +77,32 @@ static KL_HELD: AtomicUsize = AtomicUsize::new(0);
 // （自旋看门狗）及 kern_acquire/print_lock 两处 bark 环全撤（「spin!」行
 // 宿主零消费者）；kl_diag_gate 门控维护块同撤。**必保面**：KL_HELD
 // （kl_held 退化判据依赖）+ KL_CONTENDED_CAS→kl_contention（switches= 行
-// 尾 kl= 字段的活消费者——bcts-parkprobe 正则词法依赖）。TTAS 语义零变。
+// 尾 kl= 字段的活消费者——bcts-parkprobe 正则词法依赖）。
 
-/// 打印互斥锁（整条消息粒度）。
-static PRINT_LOCK: AtomicBool = AtomicBool::new(false);
+/// 打印互斥锁（整条消息粒度；64B 缓存行对齐公平 FIFO [`TicketSpinLock`]）。
+static PRINT_LOCK: TicketSpinLock = TicketSpinLock::new();
 
-/// KERN_LOCK 取锁（TTAS）。争用臂记账 KL_CONTENDED_CAS（kl= 字段活消费
-/// 者）；KL_HELD 持有者镜像维护（kl_held 退化判据依赖）。探针族退役刀
-/// （2026-11-19）：S-6 ③b 诊断账面（KL_HELD_SINCE 时间戳/持者点名镜像）
-/// 与自旋看门狗 bark 环随 spin_bark 全族退役——TTAS CAS 序零变。
+/// KERN_LOCK 取锁（公平 FIFO Ticket）。首检 `ticket != serving` 时记账
+/// `KL_CONTENDED_CAS`（`kl=` 字段活消费者）；入主后维护 `KL_HELD` 持有者镜像
+/// （`kl_held` 退化判据依赖）。
 #[inline]
 pub fn kern_acquire() {
+    // 雷 2 纪律执法（debug 面）：解蔽态取 KL = 取锁后可被本核 tick 打断、持锁者被
+    // 切走的同核死锁前形（见 [`klock_enter`] 次序铁则）；现役取点的入口全在
+    // 屏蔽态（异常入口硬件屏蔽 / `disable_irq` 先行 / `TableIrqSaveGuard` 先屏蔽）。
+    debug_assert!(
+        !irq_enabled(),
+        "kern_acquire: IRQ 解蔽态取 KL（雷 2——disable_irq 必须先于一切取锁）"
+    );
     // G3-3 lockdep：物理取点记账（feature 关 = 编译消除；类 = TABLE——七类
     // 全序位 4，KL 类内末取立法）。
     #[cfg(feature = "lockdep")]
     crate::lockdep::acquire(crate::lockdep::CLASS_TABLE);
-    while KERN_LOCK
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
+    // 原子操作序列与内联写法逐条相同：领票（fetch_add）→ 首检 serving → 记账 → 等票。
+    let (ticket, contended) = KERN_LOCK.take_ticket();
+    if contended {
         KL_CONTENDED_CAS.fetch_add(1, Ordering::Relaxed);
-        while KERN_LOCK.load(Ordering::Relaxed) {
-            core::hint::spin_loop();
-        }
+        KERN_LOCK.wait_ticket(ticket);
     }
     KL_HELD.store(crate::smp::cpu_id() + 1, Ordering::Relaxed);
 }
@@ -101,7 +126,7 @@ pub fn kern_release() {
     #[cfg(feature = "lockdep")]
     crate::lockdep::release(crate::lockdep::CLASS_TABLE);
     KL_HELD.store(0, Ordering::Relaxed); // 先清镜像再放锁（见 KL_HELD 注）
-    KERN_LOCK.store(false, Ordering::Release);
+    KERN_LOCK.release();
 }
 
 // ---- SVC 派发包络（草案 3.1-1）：取锁 + 置当前任务持锁义务位 ----
@@ -123,6 +148,13 @@ pub use berry_svcface::{
     SVC_CLASS_ALL, SVC_CLASS_NONE, SVC_CLASS_RQ_TABLE, SVC_CLASS_SQ_RQ,
     SVC_CLASS_SQ_RQ_TABLE, SVC_CLASS_TABLE,
 };
+
+/// 结构锁窗出口与退出钩子入口的清账律（同在 `berry_svcface`，W3-Q67 同款
+/// 单源）：[`svc_exit_clean`]、[`svc_hook_clean`] 只看锁位，
+/// [`HELD_STATE_BITS`]（冻结、限流两位状态位）不计。消费点 = sched
+/// `svc_window` 出口的诊断行与调试断言、退出链进钩子之前的断言；ktest
+/// SVWX-K 经本路径取用并对拍位值单源。
+pub use berry_svcface::{svc_exit_clean, svc_hook_clean, HELD_STATE_BITS};
 
 /// SVC 入口**结构锁窗**槽（slice 2b）：kernel main 装
 /// `berry_sched::svc_window` 对（(class, true)=取 / (class, false)=放）。
@@ -161,7 +193,7 @@ pub fn svc_enter_class(class: u8) {
 }
 
 /// SVC 出口按类包络（slice 3-1b 翻终态对称）：KL **先放**（最内先放）→ 槽侧
-/// 结构降序物理放 + 断言 held==class 清账。取放严格逆序（取 = 结构先行 KL
+/// 结构降序物理放 + 断言锁位 == class 清账（状态位不计，见 `svc_exit_clean`）。取放严格逆序（取 = 结构先行 KL
 /// 末取 / 放 = KL 先行结构后放）——与舞蹈放步同形。`regs[0]` 栈写不触共享
 /// 结构。仅 dispatch 正常返可达。
 pub fn svc_exit_class(class: u8) {
@@ -208,7 +240,7 @@ pub fn klock_enter() {
     svc_enter_class(SVC_CLASS_ALL);
 }
 
-/// 对称出口：KL 先放（最内先放）→ 结构降序物理放 + 断言 held==ALL 清账 →
+/// 对称出口：KL 先放（最内先放）→ 结构降序物理放 + 断言锁位 == ALL 清账（状态位不计）→
 /// 解蔽。`enable_irq` 必须最后——放锁前解蔽则 tick 可在持锁期闯入（同款
 /// 死锁推理，见 [`klock_enter`]）。
 pub fn klock_exit() {
@@ -227,21 +259,14 @@ pub fn print_lock() {
     // 锁」由此自动执法（其后任何取锁 = rank 降 = violation）。
     #[cfg(feature = "lockdep")]
     crate::lockdep::acquire(crate::lockdep::CLASS_PRINT);
-    while PRINT_LOCK
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        while PRINT_LOCK.load(Ordering::Relaxed) {
-            core::hint::spin_loop();
-        }
-    }
+    PRINT_LOCK.acquire();
 }
 
 /// PRINT_LOCK 放锁。
 pub fn print_unlock() {
     #[cfg(feature = "lockdep")]
     crate::lockdep::release(crate::lockdep::CLASS_PRINT);
-    PRINT_LOCK.store(false, Ordering::Release);
+    PRINT_LOCK.release();
 }
 
 /// 读 DAIF.I（bit 7）：true = IRQ 解蔽。（S-3a probe ③ 观测位跨 crate 复用。）
@@ -294,27 +319,32 @@ fn preempt_exit() {
     }
 }
 
-/// 拼行 API（G44）：整条消息在 PRINT_LOCK 内一次拼完（多段 `uart_puts` 原子）。
-/// 窗包络 = preempt 计数对（G43 改版，G3-1c-1 console 写域解蔽）：持锁期 IRQ
-/// 不再定向屏蔽——入口解蔽者（任务态打印，console 域正主）保持解蔽，tick/
-/// SGI 可入不可切（抢占支按计数闭门）；入口屏蔽者（klock 窗/SVC 主体/boot/
-/// ktest——包络不触 DAIF）维持屏蔽，exit 槽按 DAIF 态跳检查点（sched 侧分诊
-/// ——持 KL/结构锁的 SVC 主体窗内切换违七类锁序，切换诉求由 g3-1b 落点①
-/// 派发尾检查点在零锁点承接）。锁语义不变：跨核互斥仍靠 TTAS 自旋；
-/// 「持 PRINT_LOCK 者禁取任何锁」单向序不动。panic 路径 bypass 直写（模块头）。
+/// 拼行 API（G44 / Wave 0 W0-4 死锁根治）：整条消息在 PRINT_LOCK 内一次拼完
+/// （多段 `uart_puts` 原子）。
+///
+/// 窗包络 = preempt 计数对 + **持锁期局部 IRQ 屏蔽（`irq_save` / `disable_irq` →
+/// `print_lock` → `f()` → `print_unlock` → `irq_restore`）**：
+/// - 彻底消除 `PRINT_LOCK` × IRQ `SLEEPQ_LOCK` 跨核 AB-BA 硬死锁（此前持
+///   `PRINT_LOCK` 期间解蔽 IRQ，本核若被 timer `expire_timeouts` 或 UART RX
+///   `wake_matching` 打断去等 `SLEEPQ_LOCK`，而对核正持 `SLEEPQ_LOCK`/KL 等
+///   `PRINT_LOCK`，即构成双核死锁，且 `lockdep` IRQ 地板对该环失明）。
+/// - 保持入口/出口 DAIF 逐位还原（满足 `print_window_exit` 的 DAIF 分诊与
+///   `p1` 哨兵契约）。panic 路径 bypass 直写（模块头）。
 pub fn with_print_lock<R>(f: impl FnOnce() -> R) -> R {
-    // p1 哨兵（errata 批）：包络契约「不触 DAIF」机器化——f() 内改本核
-    // DAIF = 分诊前提失效（exit 槽按出口态选检查点支，enter/exit 态不齐
-    // = 走错支），debug_assert fail loud；release 编译消除。
+    // p1 哨兵（errata 批）：包络契约「出口恢复入口 DAIF」机器化，debug_assert
+    // fail loud；release 编译消除。
     #[cfg(debug_assertions)]
     let daif0 = daif_raw();
     preempt_enter();
+    let saved_daif = crate::irq_save();
+    crate::disable_irq();
     print_lock();
     let r = f();
     print_unlock();
+    crate::irq_restore(saved_daif);
     preempt_exit();
     #[cfg(debug_assertions)]
-    debug_assert_eq!(daif_raw(), daif0, "with_print_lock: f() 内改了 DAIF（包络契约 = 不触 DAIF，分诊前提失效）");
+    debug_assert_eq!(daif_raw(), daif0, "with_print_lock: f() 内改了 DAIF（包络契约 = 出口复原 DAIF，分诊前提失效）");
     r
 }
 
@@ -372,6 +402,143 @@ impl Drop for TableIrqSaveGuard {
         if self.acquired {
             kern_release();
         }
+        crate::irq_restore(self.saved_daif);
+    }
+}
+
+// ---- #62 Lock-Model Wave 1：泛型类型安全 + DAIF 自动保恢 + LockRank 锁秩自旋锁 ----
+
+/// 泛型 IRQ 安全、带静态锁秩标签的公平 FIFO Ticket 自旋锁（#62 Lock-Model Wave 1）。
+///
+/// - **零 `unsafe` 消费面**：将 64B 缓存行对齐的公平 FIFO [`TicketSpinLock`] 与 [`UnsafeCell<T>`]
+///   封装为单一类型；`lock` 占首条 64B 缓存行，`data` 自下一缓存行起始，消除自旋轮询与数据写回
+///   的伪共享；
+/// - **原子 DAIF 生命周期**：[`Self::lock`] / [`Self::try_lock`] 先快照 `DAIF` 再屏蔽 IRQ，
+///   [`IrqSpinGuard::drop`] 析构时自动释放 Ticket、出栈 `lockdep` 并逐位恢复入口 `DAIF`，
+///   早退路径零泄漏；
+/// - **编译期锁秩绑定 + 运行期 lockdep 执法**：类型参数 `R: berry_lkface::LockRank` 将锁类
+///   `R::CLASS_ID` 绑定至锁实例，开启 `--features lockdep` 时自动记账并校验偏序/重入/配平。
+#[repr(C)]
+pub struct IrqSpinLock<T, R: berry_lkface::LockRank> {
+    lock: TicketSpinLock,
+    data: UnsafeCell<T>,
+    _rank: PhantomData<fn() -> R>,
+}
+
+// SAFETY: `IrqSpinLock<T, R>` 通过局部 IRQ 屏蔽与公平 FIFO Ticket 锁保证同一时刻至多一个
+// 执行流访问内部 `UnsafeCell<T>`；只要 `T: Send`，多线程共享 `&IrqSpinLock<T, R>` 并顺序
+// 读写/替换 `T` 不会引发数据竞争或非法所有权转移。`R` 为零尺寸锁秩标签，无运行期值。
+unsafe impl<T: Send, R: berry_lkface::LockRank> Sync for IrqSpinLock<T, R> {}
+// SAFETY: 转移 `IrqSpinLock<T, R>` 所有权仅转移其内部 `T`（`TicketSpinLock` 纯原子、`R` 零尺寸），
+// 故 `T: Send` 即充分保证安全。
+unsafe impl<T: Send, R: berry_lkface::LockRank> Send for IrqSpinLock<T, R> {}
+
+impl<T, R: berry_lkface::LockRank> IrqSpinLock<T, R> {
+    /// const 构造（static / 结构体内嵌组合用）。
+    #[inline]
+    pub const fn new(val: T) -> Self {
+        IrqSpinLock {
+            lock: TicketSpinLock::new(),
+            data: UnsafeCell::new(val),
+            _rank: PhantomData,
+        }
+    }
+
+    /// 保存 `DAIF` → 屏蔽 IRQ → 记录 `lockdep`（`feature = "lockdep"`）→ 获取公平 FIFO
+    /// Ticket 锁，返回 RAII 守卫 [`IrqSpinGuard`]。
+    #[inline]
+    pub fn lock(&self) -> IrqSpinGuard<'_, T, R> {
+        let saved_daif = crate::irq_save();
+        crate::disable_irq();
+        #[cfg(feature = "lockdep")]
+        crate::lockdep::acquire(R::CLASS_ID);
+        self.lock.acquire();
+        IrqSpinGuard {
+            lock: self,
+            saved_daif,
+            _not_send: PhantomData,
+        }
+    }
+
+    /// 非阻塞尝试取锁：保存 `DAIF` → 屏蔽 IRQ → 无等待单次 Ticket CAS；
+    /// - 失败时立即恢复入口 `DAIF` 并返回 `None`（不触发 `lockdep` 记账）；
+    /// - 成功时记录 `lockdep`（`feature = "lockdep"`）并返回 `Some(IrqSpinGuard)`。
+    #[inline]
+    pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T, R>> {
+        let saved_daif = crate::irq_save();
+        crate::disable_irq();
+        if !self.lock.try_acquire() {
+            crate::irq_restore(saved_daif);
+            return None;
+        }
+        #[cfg(feature = "lockdep")]
+        crate::lockdep::acquire(R::CLASS_ID);
+        Some(IrqSpinGuard {
+            lock: self,
+            saved_daif,
+            _not_send: PhantomData,
+        })
+    }
+
+    /// 持有 `&mut Self` 独占借用时免锁获取内部数据的可变引用。
+    #[inline]
+    pub fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
+
+    /// 消耗锁并取出受保护的内部值。
+    #[inline]
+    pub fn into_inner(self) -> T {
+        self.data.into_inner()
+    }
+}
+
+impl<T: Default, R: berry_lkface::LockRank> Default for IrqSpinLock<T, R> {
+    #[inline]
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+/// [`IrqSpinLock<T, R>`] 的 RAII 持锁守卫：提供零 `unsafe` 的 [`Deref`]/[`DerefMut`] 访问，
+/// 并在 [`Drop`] 时按「释放 Ticket → `lockdep::release(R::CLASS_ID)` → 恢复 `DAIF`」顺序收口。
+/// 内嵌 `PhantomData<*const ()>` 强制 `!Send`，确保放锁、`lockdep` 弹栈与 `DAIF` 恢复恒在
+/// 取锁本核配对完成。
+pub struct IrqSpinGuard<'a, T, R: berry_lkface::LockRank> {
+    lock: &'a IrqSpinLock<T, R>,
+    saved_daif: u64,
+    _not_send: PhantomData<*const ()>,
+}
+
+// SAFETY: 当 `T: Sync` 时，共享 `&IrqSpinGuard<'a, T, R>` 仅通过 `Deref` 暴露 `&T`；
+// 守卫本身因 `_not_send: PhantomData<*const ()>` 维持 `!Send`，禁止跨核移交持锁态。
+unsafe impl<T: Sync, R: berry_lkface::LockRank> Sync for IrqSpinGuard<'_, T, R> {}
+
+impl<T, R: berry_lkface::LockRank> Deref for IrqSpinGuard<'_, T, R> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        // SAFETY: 守卫存活期间本核独占持有 `self.lock.lock` 且本核 IRQ 已屏蔽，
+        // 不存在并发可变借用或同核重入竞争。
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T, R: berry_lkface::LockRank> DerefMut for IrqSpinGuard<'_, T, R> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: `&mut self` 与本核独占持锁共同保证对 `UnsafeCell<T>` 的唯一可变借用。
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T, R: berry_lkface::LockRank> Drop for IrqSpinGuard<'_, T, R> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.lock.release();
+        #[cfg(feature = "lockdep")]
+        crate::lockdep::release(R::CLASS_ID);
         crate::irq_restore(self.saved_daif);
     }
 }

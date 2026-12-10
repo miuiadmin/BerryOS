@@ -41,7 +41,7 @@ fn build_rich_tree(ui: &mut Ui<32>) {
         kind: ViewKind::Text,
         key: 0,
         props: Props::Text(TextProps {
-            style: TextStyle { fg: bg(9, 9, 9), bg: Some(bg(4, 5, 6)), scale: FontSize::S8x16 },
+            style: TextStyle { fg: bg(9, 9, 9), bg: Some(bg(4, 5, 6)), scale: FontSize::S8x16, px_size: 0 },
             text: berry_ui::TextBuf::new(b"hi").unwrap(),
         }),
     })
@@ -50,7 +50,7 @@ fn build_rich_tree(ui: &mut Ui<32>) {
         kind: ViewKind::Text,
         key: 0xAA,
         props: Props::Text(TextProps {
-            style: TextStyle { fg: bg(1, 1, 1), bg: None, scale: FontSize::S16x32 },
+            style: TextStyle { fg: bg(1, 1, 1), bg: None, scale: FontSize::S16x32, px_size: 0 },
             text: berry_ui::TextBuf::new(b"yo").unwrap(),
         }),
     })
@@ -77,13 +77,13 @@ fn rich_tree_oracle_bytes() -> Vec<u8> {
         .unwrap();
     b.end().unwrap();
     b.begin(ViewKind::Text, 0, &Props::Text(TextProps {
-        style: TextStyle { fg: bg(9, 9, 9), bg: Some(bg(4, 5, 6)), scale: FontSize::S8x16 },
+        style: TextStyle { fg: bg(9, 9, 9), bg: Some(bg(4, 5, 6)), scale: FontSize::S8x16, px_size: 0 },
         text: berry_ui::TextBuf::new(b"hi").unwrap(),
     }))
     .unwrap();
     b.end().unwrap();
     b.begin(ViewKind::Text, 0xAA, &Props::Text(TextProps {
-        style: TextStyle { fg: bg(1, 1, 1), bg: None, scale: FontSize::S16x32 },
+        style: TextStyle { fg: bg(1, 1, 1), bg: None, scale: FontSize::S16x32, px_size: 0 },
         text: berry_ui::TextBuf::new(b"yo").unwrap(),
     }))
     .unwrap();
@@ -179,7 +179,7 @@ fn rebuilt_tree_semantically_equivalent() {
         kind: ViewKind::Text,
         key: 0,
         props: Props::Text(TextProps {
-            style: TextStyle { fg: bg(9, 9, 9), bg: None, scale: FontSize::S8x16 },
+            style: TextStyle { fg: bg(9, 9, 9), bg: None, scale: FontSize::S8x16, px_size: 0 },
             text: berry_ui::TextBuf::new(b"ab").unwrap(),
         }),
     })
@@ -229,10 +229,11 @@ fn apply_reject_unknown_kind_and_flags() {
     // flags 未知位绊线（GUI-6 D5 改钉）：bit1/2/3 = SIZE/A11Y/ALIGN 合法化
     // 后，未知位域起点 = bit4（0x10 拒；0x80 拒保）；bit1 本体转
     // HAS_SIZE×Root 拒（§8.2 合法域表——UnknownProp 载 kind×块失配）。
-    // 刀 3 后 bit4 = HAS_RADIUS 合法位（radius 扩展块）——0x10 落合法域
-    // 拒面（Root 无 radius 块 → UnknownProp）；未知位绊线起点迁 bit5（0x20）。
+    // 刀 3 后 bit4 = HAS_RADIUS 合法位；显示适配底座第 2 步后 bit5 = HAS_TEXT_PX 合法位——
+    // 0x10/0x20 落合法域拒面（Root 无 radius/text_px 块 → UnknownProp）；未知位绊线迁 bit6（0x40）。
     assert_eq!(ui.apply_desc(&[KIND_ROOT, 0x10]), Err(AstError::UnknownProp { kind: ViewKind::Root, got: 0x10 }));
-    assert_eq!(ui.apply_desc(&[KIND_ROOT, 0x20]), Err(AstError::UnknownFlags { got: 0x20 }));
+    assert_eq!(ui.apply_desc(&[KIND_ROOT, 0x20]), Err(AstError::UnknownProp { kind: ViewKind::Root, got: 0x20 }));
+    assert_eq!(ui.apply_desc(&[KIND_ROOT, 0x40]), Err(AstError::UnknownFlags { got: 0x40 }));
     assert_eq!(ui.apply_desc(&[KIND_ROOT, 0x80]), Err(AstError::UnknownFlags { got: 0x80 }));
     assert_eq!(
         ui.apply_desc(&[KIND_ROOT, 0x02]),

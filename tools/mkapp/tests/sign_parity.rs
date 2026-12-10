@@ -152,8 +152,25 @@ fn sign_parity_oracle_full_flow() {
             m.push_str("\n[security]\nprofile = \"standard\"\nkey_lineage = \"lineage-p\"\nintegrator = \"oem-1\"\n");
         }
         fs::write(d.join("manifest.toml"), m).unwrap();
-        let mut elf = b"\x7fELF".to_vec();
-        elf.extend(std::iter::repeat(0xA5u8).take(64));
+        let mut elf = vec![0u8; 64 + 56 + 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&5u32.to_le_bytes());
+        elf[72..80].copy_from_slice(&120u64.to_le_bytes());
+        elf[80..88].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[96..104].copy_from_slice(&64u64.to_le_bytes());
+        elf[104..112].copy_from_slice(&64u64.to_le_bytes());
+        for chunk in elf[120..].chunks_exact_mut(4) {
+            chunk.copy_from_slice(&0xd503_201fu32.to_le_bytes());
+        }
         fs::write(d.join("bin").join(id), elf).unwrap();
         d
     };

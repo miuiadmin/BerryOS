@@ -26,8 +26,11 @@
 //!   同族纪律），echo 场景（64B 单会话）远离 2^32 回绕点。
 //! - RFC793 已知偏差（F89 钉板，SLIRP 恒 65535 窗域下全为理论面）：① 窗采纳无
 //!   `seg.ack ≥ snd_una` 下界——旧 ACK + 新 seq 段可改窗（RFC793 不可接受 ACK 不
-//!   采窗）；② 弹槽（`on_seg_open` ①）与 LastAck 覆盖判定用非回绕 `>=`（序号域
-//!   4GB 内不可达，其余比较均 wrapping 式）；③ 窗新鲜度等值采纳（同 seq 同 ack
+//!   采窗）；② 弹槽（`on_seg_open` ①）与 LastAck 覆盖判定曾用非回绕 `>=`（序号域
+//!   4GB 内不可达）——2026-12-07 改回绕式 [`seq_ge`]：ISS 取时钟低 32 位时段尾跨
+//!   2^32 周期性可达，旧式在跨点两侧把部分 / 陈旧 ACK 误判成已覆盖（静默丢
+//!   数据；`tests/adversarial.rs` 的 `ack_across_wrap_*` 族钉板）；③ 窗新鲜度
+//!   等值采纳（同 seq 同 ack
 //!   仍采窗、重复段携缩窗可回缩）系有意为之——零窗重开需之，理由见 `on_seg_open`。
 #![no_std]
 
@@ -144,6 +147,15 @@ enum TxSlot {
     Syn,
     Data { seq: u32, len: u32 },
     Fin { seq: u32 },
+}
+
+/// 序号域「a 不早于 b」（RFC793 §3.3 序号比较：b ≤ a < b + 2^31，半窗内循环
+/// 单调）。弹槽（`on_seg_open` ①）与 LastAck 覆盖判定共用——两处原用非回绕
+/// `>=`：环内段尾跨 2^32 时（ISS 取时钟低 32 位则周期性可达），数值大、循环
+/// 序上却落后的部分 / 陈旧 ACK 会被误判「已覆盖」→ 弹掉未确认段、静默丢数据
+/// （`tests/adversarial.rs` 的 `ack_across_wrap_*` 钉板）。
+fn seq_ge(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b) < 0x8000_0000
 }
 
 /// TCP 连接控制块（草案 §3 v0 形状 + 在途环/退避/发送窗记账）。
@@ -280,11 +292,13 @@ impl Conn {
     }
 
     /// 服务端被动打开（A2-2 段②）：收对端 SYN → SynRcvd + 回 SYN|ACK。
-    /// 非 SYN 段 → None（协议层执法，不赌调用方 demux 正确）。ISS 由调用方给定
+    /// 非 SYN 段、带 RST 位的段 → None（协议层执法，不赌调用方 demux 正确）。ISS 由调用方给定
     /// （同 `open` 约定——确定性测试 / vnet 取时钟）；accept 队满的丢弃决策也在
     /// 调用方（`AcceptQueue::is_full` 先验——TCP 规范行为：不应答即丢）。
     pub fn passive_open(iss: u32, syn: &TcpSeg) -> Option<(Conn, EvOut<'static>)> {
-        if !syn.flags.syn {
+        // 带 RST 位的段在任何状态都不是开连接的段（`on_seg` 里 RST 先于一切，
+        // 同律）：协议层执法，不赌调用方 demux 已滤掉 SYN|RST。
+        if !syn.flags.syn || syn.flags.rst {
             return None;
         }
         let mut conn = Conn {
@@ -411,10 +425,15 @@ impl Conn {
         EvOut { action, deliver: None }
     }
 
-    /// TIME_WAIT 到期（vnet 侧 2s 定时）：转 Closed。非 TimeWait 状态调用无操作。
+    /// TIME_WAIT 到期（vnet 侧 2s 定时）：转 Closed 并清环（同 RST / 到帽放弃 /
+    /// LastAck 收口——终态不带在途槽）。非 TimeWait 状态调用无操作。
     pub fn expire_timewait(&mut self) {
         if self.state == State::TimeWait {
             self.state = State::Closed;
+            // 同时挥手形（FinWait1 直入 TimeWait）下环里可能还有未被确认的段：
+            // TimeWait 期间 `on_rto` 照常重发它们，到期即弃——否则 Closed 连接
+            // 带着陈旧槽，`tx_retx_floor` 停在旧段首（vnet 暂存紧缩弃不掉）。
+            self.tx_clear();
         }
     }
 
@@ -502,9 +521,9 @@ impl Conn {
                 }
                 while self.tx_len > 0 {
                     let covered = match self.tx[self.tx_head] {
-                        Some(TxSlot::Syn) => seg.ack >= self.snd_iss.wrapping_add(1),
-                        Some(TxSlot::Data { seq, len }) => seg.ack >= seq.wrapping_add(len),
-                        Some(TxSlot::Fin { seq }) => seg.ack >= seq.wrapping_add(1),
+                        Some(TxSlot::Syn) => seq_ge(seg.ack, self.snd_iss.wrapping_add(1)),
+                        Some(TxSlot::Data { seq, len }) => seq_ge(seg.ack, seq.wrapping_add(len)),
+                        Some(TxSlot::Fin { seq }) => seq_ge(seg.ack, seq.wrapping_add(1)),
                         None => false,
                     };
                     if !covered {
@@ -571,7 +590,7 @@ impl Conn {
     fn on_seg_lastack<'s>(&mut self, seg: &TcpSeg<'s>) -> EvOut<'s> {
         if seg.flags.ack {
             if let Some(TxSlot::Fin { seq }) = self.tx_head_slot() {
-                if seg.ack >= seq.wrapping_add(1) {
+                if seq_ge(seg.ack, seq.wrapping_add(1)) {
                     self.tx_clear();
                     self.rto_backoff = 0;
                     self.state = State::Closed;

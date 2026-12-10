@@ -4,8 +4,9 @@
 //! TLV 超参数表 + 4096B 页对齐只读张量数据段，从格式层根绝反序列化代码
 //! 执行漏洞：没有任意 Pickle、没有脚本、没有嵌套容器，只有定宽头 +
 //! 平铺 TLV + 定宽段表，未知字段一律透传不解释）。「解析器即产品」
-//! 家族形态（berry-fatfs/berry-partition 同款）：零 unsafe、零依赖、
-//! 零 IO、零分配——整文件镜像经 `&[u8]` 借入，全接口零拷贝切片返回；
+//! 家族形态（berry-fatfs/berry-partition 同款）：零 unsafe、零外部依赖
+//! （只依赖仓内的 berry-crypto——签名校验的胶接面用它）、零 IO、零分配——
+//! 整文件镜像经 `&[u8]` 借入，全接口零拷贝切片返回；
 //! `cfg_attr(not(test), no_std)`：库本体 no_std（workspace none-target
 //! 全量构建可编），test 构建放开 std 仅为测试挂具。host 测试经 justfile
 //! test-host 显式行跑。消费面 = airtd 模型池按需调页 VMO 映射（契约
@@ -25,8 +26,9 @@
 //!   零拷贝 mmap 的直接映射前提——不对齐即 [`Error::SegNotPageAligned`]/
 //!   [`Error::SegOffBelowPage`]）；`len > 0` 且 `off + len ≤ 文件长`
 //!   （[`Error::SegOutOfBounds`]）；量化格式 tag 域外即
-//!   [`Error::UnknownQuant`]；条目 reserved 非零即 [`Error::BadReserved`]
-//!   （前向兼容面：未知位必须显式为零，静默吞未知位 = 漂移温床）。
+//!   [`Error::UnknownQuant`]；条目里没定义的六个字节（保留位与填充）非零即
+//!   [`Error::BadReserved`]（前向兼容面：未知位必须显式为零，静默吞未知位
+//!   = 漂移温床）。
 //! - **不执法面**：段间重叠不拒（tied weights 等别名共享是合法形态，
 //!   归消费侧策略）；Ed25519 签名的密码学校验归消费侧（berry-crypto/
 //!   airtd——本库只钉 [`Bmod::signed_span`] 的覆盖域与
@@ -42,7 +44,9 @@
 //! - TLV 区（偏移 96 起 `tlv_len` 字节）：平铺条目 `{tag u8, len u8,
 //!   value[len]}`。
 //! - 段表区（TLV 后 `seg_table_len` 字节）：每条 [`SEG_ENTRY`] = 24B
-//!   `{quant u16, reserved u16（=0）, off u64, len u64}`。
+//!   `{quant u16, reserved[6]（=0）, off u64, len u64}`——保留的六个字节是
+//!   条目内偏移 2 到 7：头两个原本就叫保留位，后四个让 `off` 落在条目内的
+//!   8 字节边界上；写面一律写零，读面一律验零。
 //! - 签名覆盖域 = 除前导外的全文件（偏移 [`PREAMBLE`]..EOF，含页 0 尾
 //!   填充、TLV、段表与全部张量页）——固定前导携签名自身，故排除；
 //!   覆盖域由 [`Bmod::signed_span`] 单源给出。
@@ -106,6 +110,14 @@ impl QuantFormat {
     }
 }
 
+/// 页 0 闭合律：头长不小于「前导 + TLV 区 + 段表」的实际和，且不超过一页。
+/// 和用 64 位算——两个 u32 的长相加会越过 32 位，截断之后巨长的 TLV 区就
+/// 冒充闭合了。
+const fn header_closed(header_len: u32, tlv_len: u32, seg_table_len: u32) -> bool {
+    let body = PREAMBLE as u64 + tlv_len as u64 + seg_table_len as u64;
+    header_len as u64 >= body && header_len <= PAGE
+}
+
 /// 解析失败（loud 拒——每个变体对应一条被执法的结构律）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -115,7 +127,7 @@ pub enum Error {
     BadVersion,
     /// 签名算法 tag 域外（非 0=Ed25519）。
     BadSigAlgo,
-    /// `header_len` 越界（> PAGE 或 < 前导+TLV+段表的实际和）。
+    /// `header_len` 越界（> PAGE 或 < 前导+TLV+段表的实际和；镜像比这个和还短）。
     BadHeaderLen,
     /// 前导 reserved[6] 非全零。
     BadPreambleReserved,
@@ -125,7 +137,7 @@ pub enum Error {
     SegTableLenMismatch,
     /// `seg_count` 为 0（无张量段的模型文件拒收）。
     BadSegCount,
-    /// 段条目 reserved 非零。
+    /// 段条目的保留位或填充非零。
     BadReserved,
     /// 量化格式 tag 域外。
     UnknownQuant,
@@ -148,7 +160,7 @@ impl fmt::Display for Error {
             Self::TruncatedTlv => "TLV 尾部条目截断",
             Self::SegTableLenMismatch => "seg_table_len ≠ 24×seg_count",
             Self::BadSegCount => "seg_count 为 0",
-            Self::BadReserved => "段条目 reserved 非零",
+            Self::BadReserved => "段条目的保留位或填充非零",
             Self::UnknownQuant => "量化格式 tag 域外",
             Self::SegOffBelowPage => "段偏移落在页 0",
             Self::SegNotPageAligned => "段偏移非 4096 对齐",
@@ -208,29 +220,29 @@ impl<'a> Bmod<'a> {
             return Err(Error::BadSigAlgo);
         }
         let header_len = le32(&image[12..16]);
-        let tlv_len = le32(&image[80..84]) as usize;
+        let tlv_len = le32(&image[80..84]);
         let seg_count = le16(&image[84..86]) as usize;
-        let seg_table_len = le32(&image[86..90]) as usize;
+        let seg_table_len = le32(&image[86..90]);
         if image[90..96].iter().any(|&b| b != 0) {
             return Err(Error::BadPreambleReserved);
         }
         // 页 0 闭合律：TLV 有界性的唯一数字帽（单一事实，无第二套上限）。
-        let body = PREAMBLE as usize + tlv_len + seg_table_len;
-        if header_len < body as u32 || header_len > PAGE {
+        if !header_closed(header_len, tlv_len, seg_table_len) {
             return Err(Error::BadHeaderLen);
         }
+        let body = PREAMBLE as usize + tlv_len as usize + seg_table_len as usize;
         if image.len() < body {
             return Err(Error::BadHeaderLen);
         }
         if seg_count == 0 {
             return Err(Error::BadSegCount);
         }
-        if seg_table_len != SEG_ENTRY as usize * seg_count {
+        if seg_table_len as usize != SEG_ENTRY as usize * seg_count {
             return Err(Error::SegTableLenMismatch);
         }
         // TLV 良构：平铺步进必须恰好耗尽全区（尾条目头/value 截断均拒，
         // 读 len 字节前先界检——畸形输入零 panic 是本库底线）。
-        let tlv = &image[PREAMBLE as usize..PREAMBLE as usize + tlv_len];
+        let tlv = &image[PREAMBLE as usize..PREAMBLE as usize + tlv_len as usize];
         let mut p = 0usize;
         while p < tlv.len() {
             if p + 2 > tlv.len() {
@@ -243,7 +255,7 @@ impl<'a> Bmod<'a> {
             return Err(Error::TruncatedTlv);
         }
         let seg_table =
-            &image[PREAMBLE as usize + tlv_len..PREAMBLE as usize + tlv_len + seg_table_len];
+            &image[PREAMBLE as usize + tlv_len as usize..PREAMBLE as usize + tlv_len as usize + seg_table_len as usize];
         let m = Self { image, flags, tlv, seg_table };
         // 段表逐条执法（借构造器复用同一读路径，测试构造镜像同律）。
         for i in 0..seg_count {
@@ -256,7 +268,9 @@ impl<'a> Bmod<'a> {
         let e = &self.seg_table[i * SEG_ENTRY as usize..(i + 1) * SEG_ENTRY as usize];
         let quant = QuantFormat::from_tag(le16(&e[0..2]))
             .ok_or(Error::UnknownQuant)?;
-        if le16(&e[2..4]) != 0 {
+        // 条目里没定义的六个字节全零：两个保留字节，加让 off 落在条目内 8 字节边界上的
+        // 四字节填充。只验头两个的话，后四个就成了没人认领、也没人验的地界。
+        if e[2..8].iter().any(|&b| b != 0) {
             return Err(Error::BadReserved);
         }
         let off = le64(&e[8..16]);
@@ -323,11 +337,19 @@ impl<'a> Bmod<'a> {
     }
 
     /// 段表条目（已执法视图）。
+    ///
+    /// # Panics
+    ///
+    /// 段号越出段表（`i >= seg_count()`）即 panic——那是调用方的错，不是输入的毛病。
     pub fn segment(&self, i: usize) -> Segment {
         self.entry(i).expect("parse 已执法，索引域内恒 Ok")
     }
 
     /// 第 i 段张量字节（零拷贝）。
+    ///
+    /// # Panics
+    ///
+    /// 段号越出段表即 panic，同 [`Bmod::segment`]。
     pub fn tensor(&self, i: usize) -> &'a [u8] {
         let s = self.segment(i);
         &self.image[s.off as usize..(s.off + s.len) as usize]
@@ -359,9 +381,10 @@ impl<'a> BmodBuilder<'a> {
         off
     }
 
-    /// 成件：写入 `buf`（幅足 [`Self::output_len`]），签名经 `signer`
-    /// 对覆盖域（偏移 [`PREAMBLE`]..EOF——与读面 signed_span 同律）计
-    /// 算后落槽。返回错误当且仅当结构律破坏（值超长/无张量段/缓冲不足）。
+    /// 成件：文件写进 `buf` 的前 [`Self::output_len`] 个字节，再往后的字节不碰；
+    /// 签名经 `signer` 对覆盖域（偏移 [`PREAMBLE`]..文件尾——与读面
+    /// signed_span 同律）计算后落槽。返回错误当且仅当结构律破坏（值超长/
+    /// 无张量段/空的张量段/缓冲不足）——凡是读面会拒的，这里就不成件。
     pub fn build(&self, buf: &mut [u8], signer: impl FnOnce(&[u8]) -> [u8; 64]) -> Result<(), Error> {
         if self.tensors.is_empty() {
             return Err(Error::BadSegCount);
@@ -371,7 +394,12 @@ impl<'a> BmodBuilder<'a> {
                 return Err(Error::TruncatedTlv); // 值域超长（u8 len 面）
             }
         }
-        if buf.len() < self.output_len() {
+        // 读面拒段长为 0 的条目：空张量段不成件。
+        if self.tensors.iter().any(|(_, t)| t.is_empty()) {
+            return Err(Error::SegOutOfBounds);
+        }
+        let end = self.output_len();
+        if buf.len() < end {
             return Err(Error::SegOutOfBounds); // 缓冲不足复用界外错误族
         }
         let tlv_len: usize = self.hyper.iter().map(|(_, v)| 2 + v.len()).sum();
@@ -380,7 +408,7 @@ impl<'a> BmodBuilder<'a> {
         if header_len > PAGE as usize {
             return Err(Error::BadHeaderLen);
         }
-        buf.fill(0);
+        buf[..end].fill(0);
         buf[0..4].copy_from_slice(MAGIC);
         buf[4..6].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
         buf[6..10].copy_from_slice(&0u32.to_le_bytes());
@@ -406,8 +434,9 @@ impl<'a> BmodBuilder<'a> {
             buf[off as usize..off as usize + t.len()].copy_from_slice(t);
             off += (t.len() as u64 + PAGE as u64 - 1) / PAGE as u64 * PAGE as u64;
         }
-        // 签名覆盖域 = PREAMBLE..EOF（与读面 signed_span 同一常量单源）。
-        let sig = signer(&buf[PREAMBLE as usize..]);
+        // 签名覆盖域 = PREAMBLE..文件尾（与读面 signed_span 同一常量单源）。缓冲比文件长的
+        // 时候尾巴不算：读面验的是文件，不是调用方的缓冲。
+        let sig = signer(&buf[PREAMBLE as usize..end]);
         buf[16..80].copy_from_slice(&sig);
         Ok(())
     }
@@ -705,5 +734,160 @@ mod tests {
         // 段越界（off+len 越文件尾）而非 panic——截尾镜像 loud 拒。
         assert_eq!(Bmod::parse(m).unwrap_err(), Error::SegOutOfBounds);
         assert_eq!(Bmod::parse(&f.buf[..10]).unwrap_err(), Error::BadMagic);
+    }
+
+    // ——— 对抗巡检（2026-12-08，i18n-cli-ai 车道）———
+
+    #[test]
+    fn the_six_undefined_bytes_of_a_segment_entry_must_be_zero() {
+        // 两条目各 24 字节：条目 0 在偏移 96，条目 1 在 120。逐字节改成三个值。
+        for entry in 0..2usize {
+            for byte in 0..24usize {
+                for value in [1u8, 0x80, 0xFF] {
+                    let mut f = Fixture::new(&[], &[(1, 4096), (2, 8192)]);
+                    f.buf[PREAMBLE as usize + 24 * entry + byte] = value;
+                    // 条目内偏移 2 到 7 是没人定义的六个字节（两个保留位加四字节填充）：非零即拒。
+                    if (2..8).contains(&byte) {
+                        assert_eq!(Bmod::parse(&f.buf).unwrap_err(), Error::BadReserved, "条目 {entry} 偏移 {byte}");
+                    } else if let Err(e) = Bmod::parse(&f.buf) {
+                        // 别的字节改坏了报别的错，唯独不报保留位。
+                        assert_ne!(e, Error::BadReserved, "条目 {entry} 偏移 {byte}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_builder_writes_and_signs_exactly_the_file_even_in_a_longer_buffer() {
+        let sk = [3u8; 32];
+        let pk = berry_crypto::ed25519::public_key(&sk);
+        let tensors = [(QuantFormat::Q4_0, &[0xA5u8; 100][..])];
+        let b = BmodBuilder::new(&[], &tensors);
+        let end = b.output_len();
+        assert_eq!(end, 2 * PAGE as usize, "头一页加一段一页");
+        // 缓冲比文件长 5000 字节，尾巴上带着调用方自己的字节。
+        let mut buf = vec![0xEEu8; end + 5000];
+        let mut signed = 0;
+        b.build(&mut buf, |span| {
+            signed = span.len();
+            berry_crypto::ed25519::sign(&sk, span)
+        })
+        .unwrap();
+        assert_eq!(signed, end - PREAMBLE as usize, "签名盖到文件尾为止");
+        assert!(buf[end..].iter().all(|&byte| byte == 0xEE), "文件之外的字节不碰");
+        // 成的件是缓冲的前 output_len 个字节：读面回读得出、验得过。
+        let m = Bmod::parse(&buf[..end]).unwrap();
+        assert_eq!(m.tensor(0), tensors[0].1);
+        assert!(m.verify_signature(&pk));
+    }
+
+    #[test]
+    fn an_empty_tensor_is_refused_by_the_builder() {
+        let empty: &[u8] = &[];
+        let sixteen = [7u8; 16];
+        // 只有空段；空段夹在后头。读面拒段长为 0 的条目，写面交出去的件必须读得回来。
+        let only = [(QuantFormat::Q8_0, empty)];
+        let mixed = [(QuantFormat::Q8_0, &sixteen[..]), (QuantFormat::Fp16, empty)];
+        for tensors in [&only[..], &mixed[..]] {
+            let b = BmodBuilder::new(&[], tensors);
+            let mut buf = vec![0u8; b.output_len()];
+            assert_eq!(b.build(&mut buf, |_| [0u8; 64]).err(), Some(Error::SegOutOfBounds), "{tensors:?}");
+        }
+    }
+
+    #[test]
+    fn the_page_zero_closure_law_never_wraps() {
+        // 和不越过 32 位：两头都判得出。
+        assert!(header_closed(120, 0, 24));
+        assert!(header_closed(PAGE, 0, 24));
+        assert!(!header_closed(119, 0, 24));
+        assert!(!header_closed(PAGE + 1, 0, 24));
+        assert!(header_closed(PAGE, PAGE - PREAMBLE - 48, 48));
+        assert!(!header_closed(PAGE, PAGE - PREAMBLE - 48 + 1, 48));
+        // 和越过 32 位：96 + u32::MAX + 24 按 32 位截断是 119——截断了，头长 119 到 4096 就冒充闭合。
+        assert!(!header_closed(119, u32::MAX, 24));
+        assert!(!header_closed(PAGE, u32::MAX, 24));
+        assert!(!header_closed(0, u32::MAX, u32::MAX));
+        assert!(!header_closed(PAGE, 1 << 31, 1 << 31));
+    }
+
+    #[test]
+    fn segment_bounds_at_the_edges() {
+        let mut f = Fixture::new(&[], &[(1, 4096)]);
+        let e = PREAMBLE as usize;
+        assert_eq!(f.buf.len(), 8192, "头一页加一段一页");
+        // 段尾恰是文件尾：收。
+        f.buf[e + 8..e + 16].copy_from_slice(&4096u64.to_le_bytes());
+        f.buf[e + 16..e + 24].copy_from_slice(&4096u64.to_le_bytes());
+        let m = Bmod::parse(&f.buf).unwrap();
+        assert_eq!((m.segment(0).off, m.segment(0).len), (4096, 4096));
+        assert_eq!(m.tensor(0).len(), 4096);
+        // 比文件尾多一字节；偏移落在文件尾上；长是 u64 的最大值；偏移是页对齐的极大值。
+        // 都是越界，哪一步都不溢出。
+        let top = u64::MAX - 4095; // 0xFFFF_FFFF_FFFF_F000：页对齐
+        for (off, len) in [(4096u64, 4097u64), (8192, 1), (4096, u64::MAX), (top, 1), (top, u64::MAX)] {
+            f.buf[e + 8..e + 16].copy_from_slice(&off.to_le_bytes());
+            f.buf[e + 16..e + 24].copy_from_slice(&len.to_le_bytes());
+            assert_eq!(Bmod::parse(&f.buf).unwrap_err(), Error::SegOutOfBounds, "偏移 {off} 长 {len}");
+        }
+        // 偏移是 u64 的最大值：先不过对齐那一关。
+        f.buf[e + 8..e + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(Bmod::parse(&f.buf).unwrap_err(), Error::SegNotPageAligned);
+    }
+
+    #[test]
+    fn tlv_edges() {
+        // 空值的条目；同名条目取首条；头长恰是实际和与抬到整页都闭合。
+        let f = Fixture::new(&[(5, &[]), (5, &[1])], &[(1, 4096)]);
+        assert_eq!(f.buf[12..16], (PREAMBLE + 5 + 24).to_le_bytes(), "夹具写的头长恰是实际和：96 + 5 + 24");
+        let m = Bmod::parse(&f.buf).unwrap();
+        let all: Vec<_> = m.hyperparams().map(|h| (h.tag, h.value)).collect();
+        assert_eq!(all, vec![(5, &b""[..]), (5, &b"\x01"[..])]);
+        assert_eq!(m.hyper(5), Some(&b""[..]));
+        let mut padded = f;
+        padded.buf[12..16].copy_from_slice(&PAGE.to_le_bytes());
+        assert!(Bmod::parse(&padded.buf).is_ok(), "头长抬到整页也闭合");
+    }
+
+    #[test]
+    fn every_single_byte_change_and_every_truncation_never_panics() {
+        // 两段：4096 占第 1 页，4100 占第 2、3 页；文件是四页 4096 + 4096 + 8192 = 16384 字节，
+        // 第二段的尾巴在 8192 + 4100 = 12292，往后到文件尾都是填充。逐字节改成三个值、逐长度截断。
+        let f = Fixture::new(&[(1, &[1, 2, 3])], &[(1, 4096), (4, 4100)]);
+        assert_eq!(f.buf.len(), 16384);
+        for at in 0..f.buf.len() {
+            for value in [0x00u8, 0xFF, f.buf[at] ^ 0x01] {
+                let mut image = f.buf.clone();
+                image[at] = value;
+                if let Ok(m) = Bmod::parse(&image) {
+                    for i in 0..m.seg_count() {
+                        assert!(m.tensor(i).len() > 0, "偏移 {at} 改成 {value}: 收下的件里段长恒正");
+                    }
+                }
+            }
+        }
+        for len in 0..f.buf.len() {
+            let got = Bmod::parse(&f.buf[..len]);
+            if len < 12292 {
+                assert!(got.is_err(), "截到 {len} 字节：有段被截掉，拒");
+            } else {
+                assert!(got.is_ok(), "截到 {len} 字节：只截掉尾填充，照收");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn an_out_of_range_segment_index_panics() {
+        let f = Fixture::new(&[], &[(1, 4096)]);
+        let _ = Bmod::parse(&f.buf).unwrap().segment(1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn an_out_of_range_tensor_index_panics() {
+        let f = Fixture::new(&[], &[(1, 4096)]);
+        let _ = Bmod::parse(&f.buf).unwrap().tensor(1);
     }
 }

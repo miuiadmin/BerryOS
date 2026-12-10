@@ -84,6 +84,11 @@ pub const TLS_ARENA_CAP: usize = 4096;
 /// - `data = (base+0x10+align−1) & !(align−1)`（TCB 洞 [TP, TP+0x10)
 ///   让位 + 对齐垫）；TP = data − 0x10；
 /// - `data+memsz > base+cap` → None（溢出 = crt0 运行期 brk / lint 门 F1）。
+///   **算术全程 checked**：旧形这两处用 `wrapping_add`，`memsz` 取
+///   `usize::MAX − k` 一类值时 `data + memsz` 回绕成小数、容量判定被骗过而
+///   返回 `Some(data)`——畸形 PT_TLS 头（`p_memsz = u64::MAX`）走完整条放置
+///   链后 crt0 会去清零整段地址空间；现在任何一步出界都是 None（python
+///   镜像 `tools/tlsscan.py` 用无界整数，本就是「溢出 = None」）。
 ///
 /// 主线程（crt0 静态 arena）与子线程（第二层 malloc 块）**同一算术**
 /// （裁决三「统一算术口径」）。host 单测 + `tools/tlsscan.py` python
@@ -101,8 +106,9 @@ pub fn tls_place(
     if filesz > memsz {
         return None;
     }
-    let data = (base + 0x10 + align - 1) & !(align - 1);
-    if data.wrapping_add(memsz) > base.wrapping_add(cap) {
+    let data = base.checked_add(0x10)?.checked_add(align - 1)? & !(align - 1);
+    let limit = base.checked_add(cap)?;
+    if data.checked_add(memsz)? > limit {
         return None;
     }
     Some(data)

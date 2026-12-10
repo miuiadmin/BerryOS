@@ -65,6 +65,28 @@ pub const fn page_ready(head: [u8; 16]) -> bool {
         ]) != 0
 }
 
+/// K6 vDSO 页防线谓词：请求区间 `[start, start+len)` 是否与 vDSO 数据页
+/// `[VDSO_VA, VDSO_VA + VDSO_PAGE)` 相交。
+///
+/// 相交即真——不等精确命中：页内子段、含页的更大区间、自左右两侧探入均
+/// 算；紧邻（`start+len == VDSO_VA` 或 `start == VDSO_VA + VDSO_PAGE`）不算。
+/// `len == 0` 空段恒假；`start + len` 回绕恒真（保守拒绝——回绕请求本身即
+/// 非法区间，一并按命中处理）。纯判定零副作用，`const fn`；消费点 = 内核
+/// `sys_vmar_protect` / `sys_vmar_unmap` 入口（命中 → -EINVAL，任何 Vmar
+/// 句柄同律——防线在 syscall 层，Vmar 方法不设）。
+pub const fn range_hits_vdso(start: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    match start.checked_add(len) {
+        Some(end) => start < (VDSO_VA + VDSO_PAGE) as u64 && (VDSO_VA as u64) < end,
+        None => true,
+    }
+}
+
+/// 编译期钉：谓词须 const 可用，且整页精确命中为真（no_std 构建同验）。
+const _: () = assert!(range_hits_vdso(VDSO_VA as u64, VDSO_PAGE as u64));
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +143,48 @@ mod tests {
         assert_eq!(VDSO_OFF_FREQ, 8);
         assert_eq!(VDSO_OFF_SEQ, 16);
         assert_eq!(VDSO_MAGIC, 0x4252_5644_4f53_3130); // "BRVDSO10"
+    }
+
+    /// K6 vDSO 页防线谓词：相交矩阵（精确命中 / 左右侧探入 / 包含整页 /
+    /// 紧邻不交 / 空段）。P = 页基，N = 页长。
+    #[test]
+    fn range_hits_vdso_matrix() {
+        const P: u64 = VDSO_VA as u64;
+        const N: u64 = VDSO_PAGE as u64;
+        // 精确命中：整页、页首/页尾各 1 字节、页内后半子段。
+        assert!(range_hits_vdso(P, N), "K6：精确命中整页须判相交");
+        assert!(range_hits_vdso(P, 1), "K6：页首 1 字节须判相交");
+        assert!(range_hits_vdso(P + N - 1, 1), "K6：页尾 1 字节须判相交");
+        assert!(range_hits_vdso(P + 0x800, 0x800), "K6：页内后半子段须判相交");
+        // 左侧相交：请求起于页前、尾段探入页首。
+        assert!(range_hits_vdso(P - 0x800, 0x1000), "K6：左侧探入页首须判相交");
+        assert!(range_hits_vdso(P - 3 * N, 4 * N), "K6：左侧跨三页后探入须判相交");
+        // 右侧相交：请求起于页内、伸出页尾。
+        assert!(range_hits_vdso(P + 0x800, 0x1000), "K6：自页内伸出页尾须判相交");
+        // 包含整页。
+        assert!(range_hits_vdso(P - N, 3 * N), "K6：包含整页的更大区间须判相交");
+        assert!(range_hits_vdso(0x1000, P + N - 0x1000), "K6：自用户区底盖到页尾须判相交");
+        // 相邻不交：下沿、上沿、页首前 1 字节；远离页的普通带。
+        assert!(!range_hits_vdso(P - N, N), "K6：紧邻下沿不交");
+        assert!(!range_hits_vdso(P + N, N), "K6：紧邻上沿不交");
+        assert!(!range_hits_vdso(P - 1, 1), "K6：页首前 1 字节不交");
+        assert!(!range_hits_vdso(0x1000, N), "K6：映像带普通页不交");
+        assert!(!range_hits_vdso(0x5000_0000, 0x1000_0000), "K6：mmap 窗不交");
+        // len 为 0：空段恒不交（起点在页内、页外皆然）。
+        assert!(!range_hits_vdso(P, 0), "K6：len 为 0（起点在页首）不交");
+        assert!(!range_hits_vdso(P + 0x800, 0), "K6：len 为 0（起点在页内）不交");
+    }
+
+    /// K6：`start + len` 回绕的请求按相交处理（保守拒绝）。
+    #[test]
+    fn range_hits_vdso_wraparound_is_hit() {
+        const P: u64 = VDSO_VA as u64;
+        const N: u64 = VDSO_PAGE as u64;
+        assert!(range_hits_vdso(P, u64::MAX), "K6：起于页首、长 u64::MAX 回绕须判相交");
+        assert!(range_hits_vdso(u64::MAX - 0xFFF, 0x2000), "K6：跨地址空间顶回绕须判相交");
+        assert!(range_hits_vdso(u64::MAX, 1), "K6：末地址起 1 字节回绕须判相交");
+        assert!(range_hits_vdso(0, u64::MAX), "K6：盖满 [0, 2^64-1) 不回绕亦相交");
+        // 对照：恰不回绕的顶界区间 [页尾, 2^64-1) 不含页 → 不交。
+        assert!(!range_hits_vdso(P + N, u64::MAX - (P + N)), "K6：[页尾, 2^64-1) 不回绕不交");
     }
 }

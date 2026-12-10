@@ -74,7 +74,9 @@ pub fn build_plan(
             Some((n, r)) => (n, r),
             None => (item.as_str(), ""),
         };
-        if path.starts_with('/') {
+        if let Some(target) = path.strip_prefix(mkcpio::LINK_PREFIX) {
+            lines.push(format!("  {name} -> {target}  ← 符号链接"));
+        } else if path.starts_with('/') {
             // override/trust：包内已解析绝对路径（load 面验在）
             let tag = if ovr_names.iter().any(|k| k == name) {
                 "override（OEM 自有件）"
@@ -151,6 +153,9 @@ pub fn build_plan(
             .map(|(k, v)| {
                 let repr = match crate::boot_params_spec(k).map(|s| s.0) {
                     Some("u32") => v.clone(),
+                    // Python f"{v!r}"：bool 的 repr 首帽（True/False）——串面存的是
+                    // TOML 字面量 true/false。
+                    Some("bool") => py_bool(v == "true").to_string(),
                     _ => py_repr(v),
                 };
                 format!("{k}={repr}")
@@ -209,8 +214,9 @@ pub fn emit_boot_params(
 }
 
 /// `LiteProduct.params`（串面存储——lite.rs 二刀转换桥）→ 序列化键值
-/// 形：u32 键 parse 十进制串（词表执法后恒可达）、intent 键经 INTENTS
-/// 找回 static（值域执法 ⊆ INTENTS——不达标形不可达，缺省首档兜底）。
+/// 形：u32 键 parse 十进制串（词表执法后恒可达）、bool 键认 TOML 字面量
+/// true（其余形词表执法已拒）、intent 键经 INTENTS 找回 static（值域执法
+/// ⊆ INTENTS——不达标形不可达，缺省首档兜底）。
 pub fn params_paramvals(
     prod: &LiteProduct,
 ) -> std::collections::BTreeMap<String, crate::ParamVal> {
@@ -218,6 +224,7 @@ pub fn params_paramvals(
     for (k, v) in &prod.params {
         let val = match crate::boot_params_spec(k).map(|s| s.0) {
             Some("u32") => crate::ParamVal::U32(v.parse().unwrap_or(0)),
+            Some("bool") => crate::ParamVal::Bool(v == "true"),
             _ => crate::ParamVal::Intent(
                 crate::INTENTS
                     .iter()

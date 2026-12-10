@@ -85,7 +85,7 @@ fn assert_usage(out: Output, why: &str) {
     assert!(!out.stderr.is_empty(), "{why}：stderr 须有诊断");
 }
 
-/// usage 拒形矩阵（C4：钉进本文件——cli_flags.rs 属 hermes 活跃 lane 零触）。
+/// usage 拒形矩阵（C4：钉进本文件——当时 cli_flags.rs 属 Hermes 作者车道、约定零触；该车道 2026-11-28 退役，测试留在这）。
 #[test]
 fn usage_rejection_matrix() {
     let dir = fence("usage");

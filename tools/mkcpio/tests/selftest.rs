@@ -306,6 +306,59 @@ fn run_oracle_byte_parity() -> Option<()> {
     let rs = std::fs::read(&rs_out).unwrap();
     assert_eq!(sha256_hex(&py), sha256_hex(&rs), "CLI 归档字节级对拍破（sha256 不等）");
     eprintln!("mkcpio: oracle 对拍 PASS（{}B sha256={}）", py.len(), sha256_hex(&py));
+
+    // 符号链接 manifest 字节级对拍（uubox 多入口刀）：[entries] + [symlinks] 双方
+    // 产出逐字节恒等（含 mode 0o120777、排序序与 .berryver 烙印）。
+    let mf = td.join("manifest.toml");
+    std::fs::write(
+        &mf,
+        format!(
+            "version = 1\n[entries]\n\"bin/uubox\" = \"{}\"\n\"etc/big\" = \"{}\"\n[symlinks]\n\"bin/ls\" = \"uubox\"\n\"bin/dir\" = \"ls\"\n\"bin/cat\" = \"/bin/uubox\"\n",
+            f1.display(),
+            f2.display()
+        ),
+    )
+    .unwrap();
+    let py_sym = td.join("py-sym.cpio");
+    let rs_sym = td.join("rs-sym.cpio");
+    let (ok, _, err) = run_cmd(
+        &["python3", "tools/mkcpio.py", py_sym.to_str().unwrap(), "--manifest", mf.to_str().unwrap()],
+        &repo,
+    );
+    assert!(ok, "Python CLI（符号链接 manifest）跑挂：{err}");
+    let (ok, _, err) = run_cmd(
+        &[rust_bin.to_str().unwrap(), rs_sym.to_str().unwrap(), "--manifest", mf.to_str().unwrap()],
+        &repo,
+    );
+    assert!(ok, "Rust CLI（符号链接 manifest）跑挂：{err}");
+    let py_s = std::fs::read(&py_sym).unwrap();
+    let rs_s = std::fs::read(&rs_sym).unwrap();
+    assert_eq!(sha256_hex(&py_s), sha256_hex(&rs_s), "符号链接 manifest 字节级对拍破");
+    eprintln!("mkcpio: 符号链接 manifest oracle 对拍 PASS（{}B sha256={}）", py_s.len(), sha256_hex(&py_s));
+
     let _ = std::fs::remove_dir_all(&td);
     Some(())
+}
+
+#[test]
+fn symlink_manifest_and_validation() {
+    let mf = "version = 1\n[entries]\n\"bin/uubox\" = \"x/uubox\"\n[symlinks]\n\"bin/ls\" = \"uubox\"\n\"bin/dir\" = \"ls\"\n\"bin/abs\" = \"/bin/uubox\"\n";
+    let parsed = load_manifest_full(mf).unwrap();
+    assert_eq!(parsed.entries.len(), 1);
+    assert_eq!(parsed.symlinks.len(), 3);
+    let reg: Vec<String> = parsed.entries.iter().map(|(n, _)| n.clone()).collect();
+    validate_symlinks(&reg, &parsed.symlinks).unwrap();
+
+    // 悬空、成环、越根、与条目撞名、撞 .berryver 全部拒
+    assert!(validate_symlinks(&reg, &[("bin/ls".into(), "missing".into())]).is_err());
+    assert!(validate_symlinks(&reg, &[("bin/a".into(), "b".into()), ("bin/b".into(), "a".into())]).is_err());
+    assert!(validate_symlinks(&reg, &[("bin/ls".into(), "../../etc".into())]).is_err());
+    assert!(validate_symlinks(&reg, &[("bin/uubox".into(), "uubox".into())]).is_err());
+    assert!(validate_symlinks(&reg, &[(".berryver".into(), "bin/uubox".into())]).is_err());
+
+    // 符号链接条目编码：mode = 0o120777 = 0x0000A1FF
+    let arc = build_archive_with_modes(&[(b"bin/ls".to_vec(), b"uubox".to_vec(), MODE_SYMLINK)]);
+    assert_eq!(&arc[14..22], b"0000A1FF");
+    assert_eq!(&arc[54..62], b"00000005");
+    assert_eq!(&arc[4096..4096 + 5], b"uubox");
 }

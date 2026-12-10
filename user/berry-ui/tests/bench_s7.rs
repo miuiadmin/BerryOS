@@ -49,7 +49,7 @@ fn text(bytes: &[u8], scale: FontSize) -> ViewSpec {
         kind: ViewKind::Text,
         key: 0,
         props: Props::Text(TextProps {
-            style: TextStyle { fg: bg(9, 9, 9), bg: None, scale },
+            style: TextStyle { fg: bg(9, 9, 9), bg: None, scale, px_size: 0 },
             text: berry_ui::TextBuf::new(bytes).unwrap(),
         }),
     }
@@ -116,7 +116,7 @@ fn props_diff_bit_mapping() {
     // Text：等长换文→TEXT；变长→TEXT|W|H（D3）；scale→SCALE；fg/bg
     let t = |s: &str, scale| {
         Props::Text(TextProps {
-            style: TextStyle { fg: bg(1, 1, 1), bg: None, scale },
+            style: TextStyle { fg: bg(1, 1, 1), bg: None, scale, px_size: 0 },
             text: berry_ui::TextBuf::new(s.as_bytes()).unwrap(),
         })
     };

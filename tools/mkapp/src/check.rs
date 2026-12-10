@@ -119,6 +119,7 @@ pub fn check_bap(path: &str) -> Result<CheckSummary, Reject> {
             &String::from_utf8_lossy(bin_entry).into_owned(),
         ));
     }
+    crate::elf::check_elf_security(elf, &String::from_utf8_lossy(bin_entry))?;
 
     // GUI-7 交叉门（build 同源复跑）
     let icon_entries: Vec<&[u8]> = entries

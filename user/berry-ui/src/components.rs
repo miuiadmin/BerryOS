@@ -17,7 +17,6 @@ use crate::desc::{
     RectProps, TextProps, TextStyle, ViewKind, ViewSpec, Props,
 };
 use crate::TextBuf;
-use crate::Ui;
 use berry_gfx::cmd::Color;
 use berry_gfx::font::FontSize;
 
@@ -97,7 +96,7 @@ pub fn topbar_title_spec(title: &[u8], scale: FontSize) -> Result<ViewSpec, crat
         kind: ViewKind::Text,
         key: 0,
         props: Props::Text(TextProps {
-            style: TextStyle { fg: TEXT_PRIMARY, bg: None, scale },
+            style: TextStyle { fg: TEXT_PRIMARY, bg: None, scale, px_size: 0 },
             text: TextBuf::new(title)?,
         }),
     })
@@ -198,7 +197,7 @@ pub fn add_list_item(
             kind: ViewKind::Text,
             key: 0,
             props: Props::Text(TextProps {
-                style: TextStyle { fg: TEXT_PRIMARY, bg: None, scale: FontSize::S16x32 },
+                style: TextStyle { fg: TEXT_PRIMARY, bg: None, scale: FontSize::S16x32, px_size: 0 },
                 text: TextBuf::new(title)?,
             }),
         },
@@ -210,7 +209,7 @@ pub fn add_list_item(
             kind: ViewKind::Text,
             key: 0,
             props: Props::Text(TextProps {
-                style: TextStyle { fg: TEXT_SECONDARY, bg: None, scale: FontSize::S8x16 },
+                style: TextStyle { fg: TEXT_SECONDARY, bg: None, scale: FontSize::S8x16, px_size: 0 },
                 text: TextBuf::new(subtitle)?,
             }),
         },
@@ -253,7 +252,7 @@ pub fn button_spec(density: u32, label: &[u8], pressed: bool) -> Result<(ViewSpe
         kind: ViewKind::Text,
         key: 0,
         props: Props::Text(TextProps {
-            style: TextStyle { fg: ON_ACCENT, bg: None, scale: FontSize::S16x32 },
+            style: TextStyle { fg: ON_ACCENT, bg: None, scale: FontSize::S16x32, px_size: 0 },
             text: TextBuf::new(label)?,
         }),
     };
@@ -519,7 +518,7 @@ pub fn add_app_shell(
                     kind: ViewKind::Text,
                     key: 0,
                     props: Props::Text(TextProps {
-                        style: TextStyle { fg: TEXT_PRIMARY, bg: None, scale: FontSize::S8x16 },
+                        style: TextStyle { fg: TEXT_PRIMARY, bg: None, scale: FontSize::S8x16, px_size: 0 },
                         text: TextBuf::new(label)?,
                     }),
                 },
@@ -537,7 +536,7 @@ fn text_spec_title(text: &[u8], _density: u32) -> Result<ViewSpec, crate::UiErro
         kind: ViewKind::Text,
         key: 0,
         props: Props::Text(TextProps {
-            style: TextStyle { fg: TEXT_PRIMARY, bg: None, scale: TITLE_SCALE },
+            style: TextStyle { fg: TEXT_PRIMARY, bg: None, scale: TITLE_SCALE, px_size: 0 },
             text: TextBuf::new(text)?,
         }),
     })

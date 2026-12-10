@@ -13,26 +13,19 @@
 
 use std::process::ExitCode;
 
-use berry_libc::lifecycle::{
+use berry_sdk::lifecycle::{
     lifecycle_poll, lifecycle_register, state_restore, state_save, LcReg, LcRestore, LcSave,
+    PAYLOAD_CAP,
 };
-
-// 链接种子（stdhello 同款）：无引用则 berry-libc 的 crt0（含 `_start`）
-// 不进链接；`#[used]` 防死码消除。
-#[used]
-static CRT0_SEED: unsafe extern "C" fn() = berry_libc::berry_crt0_anchor;
+use berry_sdk::AppContext;
 
 // app-2 刀2 absent 探针 buf（草案 §6 承诺⑧）：满帽 64KiB-32B——落
 // static 不入栈（§3.2 读侧契约栈面约束：65504B 大于任何常规栈帧）。
-static mut LC_BUF: [u8; berry_libc::lifecycle::PAYLOAD_CAP] =
-    [0; berry_libc::lifecycle::PAYLOAD_CAP];
+static mut LC_BUF: [u8; PAYLOAD_CAP] = [0; PAYLOAD_CAP];
 
-fn main() -> ExitCode {
-    assert_eq!(
-        std::env::args().next().as_deref(),
-        Some("bin/appquiet"),
-        "argv0 should be manifest entry"
-    );
+berry_sdk::app_entry!("bin/appquiet", run);
+
+fn run(_ctx: &AppContext) -> ExitCode {
     // app-2 刀2：lifecycle absent 探针（草案 §6 承诺⑧——零义务兼容律
     // §2.3 的活证）。appquiet 无 fs 词 ∧ 非 lifecycle spawn 面 ⇒
     // GIFT_H[0]/[1] 缺席 ⇒ 五口全 absent no-op：poll 立返 0、register

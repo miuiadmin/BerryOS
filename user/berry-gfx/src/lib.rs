@@ -42,17 +42,31 @@
 //! NN 放大共识测试）、图标格式 + ARGB 解码 + LRU 图集（[`icon`] BYI1
 //! `decode` 数据面 / [`icon`]/[`lru`] 图集面）、`draw_image` 命令面
 //! （[`cmd::ImageSrc`]——mono 位图/图标槽位 + **ARGB 彩色面**：解码
-//! 产物绘制消费口 [`cmd::ImageSrc::Argb`]，A 位 1-bit 透明键，无
-//! blend）。仍留位（本刀不做）：S2' icount 定标、
+//! 产物绘制消费口 [`cmd::ImageSrc::PremulArgb`] 一族，预乘 SrcOver
+//! 合成）。仍留位（本刀不做）：S2' icount 定标、
 //! berry-guiproto（submit/damage/frame_callback/vote 归 proto 层——
 //! 定形锚点留给真正的首个消费者）、guest gfxdemo + smoke 标记、双后端
 //! （soft ↔ virtio-gpu 共识）、**VMO-backed 纹理**（纹理缓冲的 VMO 借
-//! 用面——guest 侧 fb/VMO 映射的接驳口，随真后端/首个消费者定形）、
-//! 半透明真 blend（ARGB 面 A 位目前只做 1-bit 透明键——`A==0` 跳过 /
-//! `A!=0` 不透明覆盖，混合语义随真后端定形）。
+//! 用面——guest 侧 fb/VMO 映射的接驳口，随真后端/首个消费者定形）。
+//!
+//! # 混合与抗锯齿面（add-only——上面 v1 操作集的语义零漂移）
+//!
+//! [`blend`] 是像素算术单源：纯色按覆盖率合成、预乘 SrcOver、文字形
+//! 蒙版的线性光混合。其上的新命令一律新增变体，旧命令逐字节不变（唯一的
+//! 例外是 2026-12-02 圆角填充加抗锯齿：`FillRectRounded` 角上的像素从硬边变成
+//! 过渡色，命令编码与形状不变）：
+//! [`cmd::Cmd::FillRectA`]（半透明矩形）、[`cmd::Cmd::FillRectRoundedA`]
+//! （圆角解析抗锯齿加透明度）、[`cmd::Cmd::FillMask`]（8 位覆盖率蒙版
+//! 着色——文字形、符号图标与任意抗锯齿形状共用的落笔口）、
+//! [`cmd::ImageSrc::PremulArgb`] 与 [`cmd::ImageSrc::PremulScaledArgb`]
+//! （预乘 ARGB 图像的 1:1 与缩放合成）。依据
+//! `docs/GUI合成与SDK终态标准-v2.0.md` 与 `.agents/plans/gfx/design.md`
+//! 契约一。
 #![cfg_attr(not(test), no_std)]
 
+pub mod blend;
 pub mod caps;
+pub use berry_tierface as tier;
 pub mod color;
 pub mod cmd;
 pub mod font;

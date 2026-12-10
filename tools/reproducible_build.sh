@@ -7,7 +7,10 @@
 #   1. SOURCE_DATE_EPOCH 钉时间戳（git log -1 --format=%ct——同一 commit
 #      恒同值；未提交树回退 0=epoch）
 #   2. RUSTFLAGS 注入 -C remap-path-width=4 + --remap-path-prefix（源码
-#      路径→/berryos 抹平；debug 信息内绝对路径统一化）
+#      路径→/berryos 抹平；debug 信息内绝对路径统一化）；CFLAGS 同组——保留
+#      调用方旗标再追加 -ffile-prefix-map=<仓根>=/berryos 与
+#      -fno-canonical-system-headers（releng 总体设计 §3.1 第 2 组；C 编译器
+#      只认 = 连写形，空格形会被当成输入文件）
 #   3. CARGO_NET_OFFLINE=true（密封：网络不可达——已缓存依赖 lock 步进）
 #   4. umask 0022 统一文件模式
 #   5. TZ=UTC（时区敏感工具如 zip/tar）
@@ -38,7 +41,7 @@ SHIM
   chmod +x "$SELF/bin/git"
   printf '#!/bin/sh\nexit 128\n' > "$SELF/bin_nogit/git"
   chmod +x "$SELF/bin_nogit/git"
-  # 垫片 just：回显 exec 落地视图（argv + 五密封环境面 + umask 观测）。
+  # 垫片 just：回显 exec 落地视图（argv + 六密封环境面 + umask 观测）。
   cat > "$SELF/bin/just" <<'SHIM'
 #!/bin/sh
 echo "just-args:$*"
@@ -47,6 +50,7 @@ echo "OFF=${CARGO_NET_OFFLINE-unset}"
 echo "TZV=${TZ-unset}"
 echo "LCV=${LC_ALL-unset}"
 echo "RF=${RUSTFLAGS-unset}"
+echo "CF=${CFLAGS-unset}"
 echo "UM=$(umask)"
 SHIM
   chmod +x "$SELF/bin/just"
@@ -115,6 +119,23 @@ reproducible_build: SOURCE_DATE_EPOCH=0"
   ( PATH="$PNJ" bash "$S" ) >"$SELF/out.log" 2>&1 || RC=$?
   leg "just 缺席 loud 拒（127）" 127 "reproducible_build: SOURCE_DATE_EPOCH=1700000000"
 
+  # 腿 6：CFLAGS 两旗在席（契约 §3.1 第 2 组的 C 一组——路径抹平 + 不规范化系统头路径）。
+  RC=0
+  ( PATH="$PB" bash "$S" ) >"$SELF/out.log" 2>&1 || RC=$?
+  leg "CFLAGS 两旗在席" 0 "CF= -ffile-prefix-map=${REAL_ROOT}=/berryos -fno-canonical-system-headers"
+
+  # 腿 7：CFLAGS 叠加不覆盖（调用方旗标在前，两旗追加在后）。
+  RC=0
+  ( PATH="$PB" CFLAGS="-O0 -g3" bash "$S" ) >"$SELF/out.log" 2>&1 || RC=$?
+  leg "CFLAGS 叠加（调用方旗标保留）" 0 "CF=-O0 -g3 -ffile-prefix-map=${REAL_ROOT}=/berryos -fno-canonical-system-headers"
+
+  # 腿 8：调用方带入非契约的 TZ、LC_ALL、umask——垫片看到的仍是契约值。
+  RC=0
+  ( umask 0077; PATH="$PB" TZ=Asia/Shanghai LC_ALL=en_US.UTF-8 bash "$S" ) >"$SELF/out.log" 2>&1 || RC=$?
+  leg "非契约 TZ/LC_ALL/umask 被契约值顶掉" 0 "TZV=UTC
+LCV=C
+UM=0022"
+
   echo "reproducible_build.sh --selftest: ${legs} 腿，${fails} 红"
   [ "$fails" -eq 0 ] || exit 1
   exit 0
@@ -132,6 +153,9 @@ fi
 # 2. 路径抹平：remap 调用方 PWD → /berryos。
 #    注：不设 CARGO_TARGET_DIR（调用方自管隔离——berryos-dev 技能纪律）。
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix ${ROOT}=/berryos"
+#    C 一组同抹平（契约 §3.1 第 2 组的 CFLAGS）：保留调用方旗标，追加两旗
+#    （= 连写形是契约原文，也是 C 编译器唯一认的形）。
+export CFLAGS="${CFLAGS:-} -ffile-prefix-map=${ROOT}=/berryos -fno-canonical-system-headers"
 
 # 3. 密封网络。
 export CARGO_NET_OFFLINE=true
@@ -143,7 +167,7 @@ export TZ=UTC
 # 5. 统一 LC_ALL（排序/大小写折算确定性）。
 export LC_ALL=C
 
-echo "reproducible_build: SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH PWD→/berryos remapped OFFLINE=true TZ=UTC umask=0022"
+echo "reproducible_build: SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH PWD→/berryos remapped（RUSTFLAGS 与 CFLAGS） OFFLINE=true TZ=UTC umask=0022"
 
 # 6. 执行 just 目标（默认 build）。
 TARGETS="${@:-build}"

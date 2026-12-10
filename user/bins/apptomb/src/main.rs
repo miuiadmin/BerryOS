@@ -40,26 +40,16 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
-use berry_libc::c_int;
-use berry_libc::lifecycle::{self, LcRestore, LcSave, LC_EV_PAUSE};
-
-// 链接种子（appdemo/appquiet 同款）：无引用则 berry-libc 的 crt0（含
-// `_start`）不进链接；`#[used]` 防死码消除（fat-LTO 丢 crt0 先例）。
-#[used]
-static CRT0_SEED: unsafe extern "C" fn() = berry_libc::berry_crt0_anchor;
+use berry_sdk::lifecycle::{self, LcRestore, LcSave, LC_EV_PAUSE};
+use berry_sdk::{app_entry, AppContext};
 
 /// 心跳周期。2s 亦即 PAUSESV1 投递余量的根（§4：poll 型应用自留
 /// ≥1 轮询周期 <10s deadline——v0 值原样继承）。
 const HEARTBEAT_NS: u64 = 2 * 1_000_000_000;
 
-/// 幕① 读档 buf（§3.2 读侧契约：满帽 64KiB-32B——**落 static 不入栈**
-/// （65504B > 栈 4 页 16KiB，launcher 穿保护页先例同警；manifest
-/// stack_pages=4 现值保留待实跑复核——草案 §7 帽表/§4 步3）。
-static mut STATE_BUF: [u8; lifecycle::PAYLOAD_CAP] = [0; lifecycle::PAYLOAD_CAP];
-
 /// 幕② pause 回调（同步执行 + appd 侧 10s 单钟 deadline 内完成）。
 /// 回调内可调集 = {state_save}（全口契约）。
-extern "C" fn on_lc(ev: c_int) {
+extern "C" fn on_lc(ev: i32) {
     if ev == LC_EV_PAUSE {
         // 空态保存（v0 同义——v0 blob 只有头无 payload）：盖 32B v1 头
         // （counter 当拍值 + len=0 + crc(空)=0）→ 写 state VMO → 发
@@ -76,21 +66,14 @@ extern "C" fn on_lc(ev: c_int) {
     // 库代发，counter 当拍值——判据 = 帧本身）。
 }
 
-fn main() -> ExitCode {
-    // 契约①：argv0 = entry 断言（appdemo/appquiet 同款——错值 →
-    // assert 炸 → abort(134) → reap 非 0 → 标记缺失 loud）。
-    assert_eq!(
-        std::env::args().next().as_deref(),
-        Some("bin/apptomb"),
-        "argv0 should be manifest entry"
-    );
+app_entry!("bin/apptomb", run);
 
+fn run(_ctx: &AppContext) -> ExitCode {
     // 幕①启动判读（库化三分型）：Fresh/BadFmt → 库已发 UP c=0；
     // Restored → 库已发 RESTORED c=N+1（counter 续接对账由库兑现——
     // app 侧 c 变量消亡，草案 §4 步2）。
-    // SAFETY: main 线程独占（全口契约——单线程 app 的启动期面）。
-    let buf: &mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(STATE_BUF) };
-    let short_run = match lifecycle::state_restore(buf) {
+    let mut buf = vec![0u8; lifecycle::PAYLOAD_CAP];
+    let short_run = match lifecycle::state_restore(&mut buf) {
         LcRestore::Restored(n) => {
             // v0/v1 兼容读——n ≡ 头中 payload_len（本件恒 0：空态保存）。
             lifecycle::diag_line(b"apptomb restored n=", n as u32);

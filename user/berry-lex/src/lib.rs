@@ -25,18 +25,26 @@
 //! - [`lex`]：单遍扫描 → Item 流（词首 `#` 注释丢弃至行尾；未闭合引号
 //!   `Err(UnclosedQuote)`）；
 //! - [`strip_bg`]：行尾独立 `&` 剥离（引号/注释感知——引号区内与词首
-//!   `#` 注释内尾 `&` 不剥；零引号且零词首 `#` 输入与 berry-jobs 盲版
-//!   逐字节同）；
+//!   `#` 注释内尾 `&` 不剥；`&` 在词首注释之前照剥：`a & # c` 返回
+//!   `("a", true)`；零引号且零词首 `#` 输入与 berry-jobs 原盲版逐字节同——
+//!   盲版本体已于 2026-11-24 随 bsh 全栈遗漏清偿刀删除，剥离律单源在此）；
 //! - [`render`]：剥引号＋`$NAME`/`$?`/`$!`/`$0` 展开**不分词**保距（bsh
 //!   expand 扫描律字节级移植——无引号输入下逐字节恒等，恒等契约执法点）；
 //! - [`fields`]：argv 视图（无引号展开按空白分裂＋邻接粘连＋Op 融合字面
 //!   并入——`a>|b` 段名 `a>`、`a | b > c` 段参 `>,c` 保距）；
 //! - [`word_texts`]：剥引号不展开（Var/Status/Bang/Arg0 还源文本
 //!   `$NAME`/`$?`/`$!`/`$0` 字面——unset 名域/赋值名检测消费）。
+//!
+//! 简单命令头助手：[`assignment_of`]、[`is_assignment_word`]、
+//! [`assignment_of_word`]、[`split_assignments`]、[`unsupported_redirect`]、
+//! [`command_head`]——bsh 的赋值前缀切分、内建身份与余文、不受支持重定向
+//! 形的单源（Item 流上的零展开或单点展开纯函数；bsh 是 bin-only crate 无
+//! host 测，故落本 crate 机测）。
 
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
 
+use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -451,8 +459,9 @@ fn quote_of(state: State) -> Quote {
     }
 }
 
-/// 行尾独立单 `&` 剥离（引号/注释感知版——berry-jobs 盲版语料整迁）。返回
-/// 契约与 berry-jobs 现版逐字节同：false 返**原文切片**（零漂）、true 返
+/// 行尾独立单 `&` 剥离（引号/注释感知版——语料自 berry-jobs 盲版整迁；盲版
+/// 本体已于 2026-11-24 删除，本函数是剥离律单源）。返回契约与原盲版逐字节
+/// 同：false 返**原文切片**（零漂）、true 返
 /// 剥后 trim 口径、循环剥、len 1 裸 `&` 停、前字符 `&` 停。差别仅在引号
 /// 区与词首注释区——尾 `&` 在引号区内/注释内不剥。零引号且零词首 `#` 输入
 /// 下盲/感知版等价（良构引号区尾恒是闭引号字节非 `&`；唯未闭合引号行尾
@@ -462,9 +471,14 @@ fn quote_of(state: State) -> Quote {
 /// `echo "a&`→原文 false（未闭合区内尾 `&` 不剥）。
 /// 注释形（2026-11-22 刀）：`# … &`→原文 false（整行注释＝前台无操作
 /// POSIX 形——注释内尾 `&` 不剥）；`a#b &`/`"x"#y &` 照剥（词中/闭引号
-/// 续词 `#` 非注释）。
+/// 续词 `#` 非注释）。`&` 在词首注释之前照剥：`a & # c`→(`a`, true)、
+/// `run x & # y`→(`run x`, true)——先按 lex 同律的词首判截掉词首注释，再走
+/// 剥离环。
 pub fn strip_bg(line: &str) -> (&str, bool) {
-    let mut rest = line.trim();
+    // `#` 是 ASCII——`line[..cut]` 的切点恒为字符边界。整行注释与注释内尾
+    // `&`（`# … &`、`run x # y &`）截后无尾 `&`，照旧不剥。
+    let cut = comment_start(line).unwrap_or(line.len());
+    let mut rest = line[..cut].trim();
     let mut bg = false;
     loop {
         let b = rest.as_bytes();
@@ -490,19 +504,45 @@ pub fn strip_bg(line: &str) -> (&str, bool) {
     }
 }
 
-/// 行末字节是否在引号区外（三态扫描；双引号内 `\` 跳下一字节；未闭合
-/// 引号 → 末字节视为区内 → false；词首 `#` 后余文视同区内 → false——
-/// 注释截停，注释内尾 `&` 不剥）。词首旗是 strip_bg 侧近似判：行首/未
-/// 引号空白/`&|>;` 字节后为词首，引号开闭与其余词内容字节续词——单 `&`
-/// 在 lex 律是词内字面，此处并入算符字节集（保守偏差：`a&#b &` 判注释
-/// 不剥——少剥不误剥，注释误启只余前台无操作面）。
-fn ends_outside_quotes(s: &str) -> bool {
+/// 词首判口径（[`scan`] 用）：Conservative 是 [`ends_outside_quotes`] 的原判
+/// ——单 `&` 亦作算符字节、多字节不断词，逐字节保持；LexAligned 与 lex 状态
+/// 机同律——单 `&` 是词内字面、`&&` 才断词，Unicode 空白断词。
+#[derive(Clone, Copy, PartialEq)]
+enum WordRule {
+    Conservative,
+    LexAligned,
+}
+
+/// 三态扫描：返回 (首个词首 `#` 的字节下标或 None, 末字节是否在引号区外)。
+/// 遇词首 `#` 即停并返区外 false（其后视同区内）；未闭合引号末字节视为区内。
+fn scan(s: &str, rule: WordRule) -> (Option<usize>, bool) {
     let b = s.as_bytes();
     let mut state = State::Normal;
     let mut word_start = true;
     let mut i = 0usize;
     while i < b.len() {
         match state {
+            State::Normal if rule == WordRule::LexAligned && b[i] >= 0x80 => {
+                // 多字节解 char（字节级取长——不切片，无字符边界 panic 面）。
+                let mut end = i + 1;
+                while end < b.len() && (b[end] & 0xC0) == 0x80 {
+                    end += 1;
+                }
+                match core::str::from_utf8(&b[i..end]) {
+                    Ok(w) => match w.chars().next() {
+                        Some(ch) => {
+                            word_start = ch.is_whitespace();
+                            i += ch.len_utf8();
+                        }
+                        None => i += 1,
+                    },
+                    Err(_) => {
+                        word_start = false;
+                        i += 1;
+                    }
+                }
+                continue;
+            }
             State::Normal => match b[i] {
                 b'\'' => {
                     state = State::Single;
@@ -512,10 +552,18 @@ fn ends_outside_quotes(s: &str) -> bool {
                     state = State::Double;
                     word_start = false;
                 }
-                // 词首 # 截停——余文（含尾 &）视同区内。
-                b'#' if word_start => return false,
+                b'#' if word_start => return (Some(i), false),
                 c if is_ascii_ws(c) => word_start = true,
-                b'&' | b'|' | b'>' | b';' => word_start = true,
+                b'&' if rule == WordRule::Conservative => word_start = true,
+                b'&' => {
+                    if i + 1 < b.len() && b[i + 1] == b'&' {
+                        word_start = true;
+                        i += 1;
+                    } else {
+                        word_start = false;
+                    }
+                }
+                b'|' | b'>' | b';' => word_start = true,
                 _ => word_start = false,
             },
             State::Single => {
@@ -536,7 +584,23 @@ fn ends_outside_quotes(s: &str) -> bool {
         }
         i += 1;
     }
-    state == State::Normal
+    (None, state == State::Normal)
+}
+
+/// 行末字节是否在引号区外（三态扫描的 Conservative 口径；双引号内 `\` 跳下
+/// 一字节；未闭合引号 → 末字节视为区内 → false；词首 `#` 后余文视同区内
+/// → false——注释截停，注释内尾 `&` 不剥）。词首旗是 strip_bg 侧近似判：
+/// 行首/未引号空白/`&|>;` 字节后为词首，引号开闭与其余词内容字节续词——
+/// 单 `&` 在 lex 律是词内字面，此处并入算符字节集（保守偏差：`a&#b &` 判
+/// 注释不剥——少剥不误剥，注释误启只余前台无操作面）。
+fn ends_outside_quotes(s: &str) -> bool {
+    scan(s, WordRule::Conservative).1
+}
+
+/// 首个词首注释 `#` 的字节下标（lex 同律词首判——与 [`lex`] 的 `#` 注释
+/// 判同口径；引号区内与词中 `#` 不算）。
+fn comment_start(s: &str) -> Option<usize> {
+    scan(s, WordRule::LexAligned).0
 }
 
 /// 三视图渲染注入：变量表（**后见者胜**——镜像 bsh get_var rev-find）、
@@ -750,6 +814,201 @@ pub fn word_texts(items: &[Item]) -> Vec<String> {
     fb.finish()
 }
 
+/// `NAME=VALUE` 赋值形检测：`[A-Za-z_][A-Za-z0-9_]*=` 前缀 → Some((名, 名后
+/// 余文))。`echo X=1` 不匹配（名后非 `=`——扫描停在空格）。纯字节扫描。
+pub fn assignment_of(s: &str) -> Option<(&str, &str)> {
+    let b = s.as_bytes();
+    if b.is_empty() || !(b[0].is_ascii_alphabetic() || b[0] == b'_') {
+        return None;
+    }
+    let mut j = 1;
+    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+        j += 1;
+    }
+    if j < b.len() && b[j] == b'=' {
+        Some((&s[..j], &s[j + 1..]))
+    } else {
+        None
+    }
+}
+
+/// 赋值词判（POSIX 2.9.1：仅由未引号 `name=` 起头的词）。
+pub fn is_assignment_word(w: &Word) -> bool {
+    match w.pieces.first() {
+        Some(Piece::Lit { text, quote }) if *quote == Quote::None => assignment_of(text).is_some(),
+        _ => false,
+    }
+}
+
+/// 赋值词取值：名取首段前缀，值是首段余文加首词余段经 render 的单次展开。
+pub fn assignment_of_word(w: &Word, vars: &Vars) -> Option<(String, String)> {
+    let Piece::Lit { text, quote } = w.pieces.first()? else {
+        return None;
+    };
+    if *quote != Quote::None {
+        return None;
+    }
+    let (name, lit_rest) = assignment_of(text)?;
+    let mut pieces: Vec<Piece> = Vec::with_capacity(w.pieces.len());
+    if !lit_rest.is_empty() {
+        pieces.push(Piece::Lit {
+            text: lit_rest.to_string(),
+            quote: Quote::None,
+        });
+    }
+    pieces.extend(w.pieces[1..].iter().cloned());
+    Some((
+        name.to_string(),
+        render(&[Item::Word(Word { pieces })], vars),
+    ))
+}
+
+/// 简单命令的赋值前缀切分（纯语法，零展开）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignSplit<'a> {
+    /// 首词非赋值形（或组空）。
+    None,
+    /// 赋值词后紧跟操作符（紧邻或隔一个空白）：值域吃整段余文的旧语义保持。
+    Legacy,
+    /// 赋值词组直到组尾：纯赋值，全部落表。
+    Bare,
+    /// count 个赋值词（下标 0、2、4……）之后是命令词；tail 自命令词起。
+    Prefix { count: usize, tail: &'a [Item] },
+}
+
+/// 赋值前缀四分类（输入约定：两端 Sep 剥离过的组，首项是词或操作符）。
+/// `echo hi` 是 None；`A=1`、`A=1 B=2` 是 Bare；`P=a|b`、`A=1 > f`、
+/// `A=1 | cat` 是 Legacy；`A=1 cmd`、`A=1 B=2 cmd x y`、`A=1 cmd > f` 是
+/// Prefix。
+pub fn split_assignments(items: &[Item]) -> AssignSplit<'_> {
+    let mut i = 0usize;
+    loop {
+        match items.get(i) {
+            Some(Item::Word(w)) if is_assignment_word(w) => match items.get(i + 1) {
+                None => return AssignSplit::Bare,
+                Some(Item::Op(_)) => return AssignSplit::Legacy,
+                Some(Item::Sep(_)) => match items.get(i + 2) {
+                    None => return AssignSplit::Bare,
+                    Some(Item::Op(_)) => return AssignSplit::Legacy,
+                    Some(Item::Word(_)) => i += 2,
+                    // 空白后紧邻空白：lex 结构性不产（游程并入同一 Sep），防御按前缀处理。
+                    Some(_) => {
+                        return AssignSplit::Prefix { count: i / 2 + 1, tail: &items[i + 2..] }
+                    }
+                },
+                // 词后紧邻词：lex 结构性不产（相邻 Piece 并入同词），防御按前缀处理。
+                Some(Item::Word(_)) => {
+                    return AssignSplit::Prefix { count: i / 2 + 1, tail: &items[i + 1..] }
+                }
+            },
+            _ => {
+                return if i == 0 {
+                    AssignSplit::None
+                } else {
+                    AssignSplit::Prefix { count: i / 2, tail: &items[i..] }
+                }
+            }
+        }
+    }
+}
+
+/// 不受支持的重定向形（纯语法，只看未引号区），左起首命中：重定向族 Op 的
+/// 紧邻前词是全 ASCII 数字的未引号字面词（POSIX io_number，如 `2>`、`2>>`）
+/// 或恰为未引号字面 `&`（bash 合流形 `&>`、`&>>`）→ 返回该形原文；未引号
+/// Lit 段含 `<` → 返回 "<"。展开产物与引号内字节是数据，不报。
+pub fn unsupported_redirect(items: &[Item]) -> Option<String> {
+    let literal_word = |w: &Word| -> Option<String> {
+        let mut s = String::new();
+        for p in &w.pieces {
+            let Piece::Lit { text, quote } = p else {
+                return None;
+            };
+            if *quote != Quote::None {
+                return None;
+            }
+            s.push_str(text);
+        }
+        Some(s)
+    };
+    for (i, it) in items.iter().enumerate() {
+        if let Item::Word(w) = it {
+            if w.pieces.iter().any(|p| {
+                matches!(p, Piece::Lit { text, quote } if *quote == Quote::None && text.contains('<'))
+            }) {
+                return Some("<".to_string());
+            }
+        }
+        if let Item::Op(op) = it {
+            if !matches!(op, Op::Redirect | Op::Append) {
+                continue;
+            }
+            if i == 0 {
+                continue;
+            }
+            if let Item::Word(prev) = &items[i - 1] {
+                if let Some(t) = literal_word(prev) {
+                    if !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit()) {
+                        return Some(format!("{}{}", t, op.text()));
+                    }
+                    if t == "&" {
+                        return Some(format!("&{}", op.text()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 视图 head：命令词、实参、是否带参、余文与命令词下标——四视图同取
+/// [`fields`]（POSIX 正形：命令名与实参是展开分词后的字段，不是源文本的
+/// 首词与其后原文）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Head {
+    /// 命令词——fields 首字段（展开后）。
+    pub name: String,
+    /// 实参——命令词之外的其余字段（fields[1..]）。展开致空的参数不成
+    /// 字段，不在此列；空引号 `""` 的空字段保留。
+    pub args: Vec<String>,
+    /// 是否带参——`args` 非空。
+    pub has_args: bool,
+    /// 余文——`args` 以单空格拼接。bsh 全部取余文的内建（echo、exit、单参
+    /// 族）与 export/source 拦截臂都取此串，命令词自身多产的字段也在其中
+    /// （`C="cd /etc"` 后 `$C` 的余文是 `/etc`）。与已退役的「命令词之后
+    /// 各项 render 再 trim」只在命令词恰产一个字段、实参之间的空白（含无
+    /// 引号展开值内部的空白）恰是一个空格、且无展开致空的词与空引号字段
+    /// 时逐字节同；多空格、tab、展开致空的词与 `""` 使两式分叉（render 式
+    /// 保距、空字段被 trim 或邻接吞掉；本式归一为单空格、空字段占一位）
+    /// ——分叉面由 `command_head_rest_join_vs_render_trim` 留档。
+    pub rest: String,
+    /// 产出 fields 首字段的那个 Word 项的下标——自左向右第一个使
+    /// `fields(&items[..=i])` 非空的 Word 项。行首展开致空的词
+    /// （`$E pwd`，E 未设）不占位：下标指向 `pwd` 那一项。
+    pub cmd_idx: usize,
+}
+
+/// 命令头视图（内建身份单源）：fields 空（无词或展开致空）或组内无词
+/// （`>` 单独——Op 融合字段不算命令词）→ None。四视图对两端的 Sep 不敏
+/// 感（fields 断字段、trim 无关）；调用方约定送两端 Sep 剥离过的组。
+pub fn command_head(items: &[Item], vars: &Vars) -> Option<Head> {
+    let f = fields(items, vars);
+    let name = f.first()?.clone();
+    // 命令词下标：逐前缀重算 fields（组内项数个位数、行长帽 256B——开销
+    // 可忽略）；限定 Word 项，`>` 一类纯操作符组无命令词。
+    let mut cmd_idx = None;
+    for i in 0..items.len() {
+        if matches!(items[i], Item::Word(_)) && !fields(&items[..=i], vars).is_empty() {
+            cmd_idx = Some(i);
+            break;
+        }
+    }
+    let cmd_idx = cmd_idx?;
+    let args = f[1..].to_vec();
+    let has_args = !args.is_empty();
+    let rest = args.join(" ");
+    Some(Head { name, args, has_args, rest, cmd_idx })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,6 +1082,12 @@ mod tests {
             ("W".to_string(), "  b  ".to_string()),
             ("EMPTY".to_string(), String::new()),
             ("PIPE".to_string(), "a|b".to_string()),
+            // F194 分层安全律对抗值：值含 ; / # / && / > 字节（与 bsh cli ㉑
+            // 同语料——既有消费者只按键查值，加键不改任何既有断言）。
+            ("SEMI".to_string(), "true;__SX=1".to_string()),
+            ("HASH".to_string(), "# __HX=1".to_string()),
+            ("AND".to_string(), "true && __AX=1".to_string()),
+            ("RDIR".to_string(), "__inj>y".to_string()),
         ]
     }
     fn vs<'a>(t: &'a [(String, String)]) -> Vars<'a> {
@@ -1890,8 +2155,41 @@ mod tests {
         assert_eq!(r, "a&&#b &");
     }
 
+    #[test]
+    fn strip_bg_amp_before_comment_is_bg() {
+        // F209：`&` 在词首注释之前——先按 lex 同律截注释再走剥离环，照剥。
+        assert_eq!(strip_bg("a & # c"), ("a", true));
+        assert_eq!(strip_bg("run hello & # y"), ("run hello", true));
+        assert_eq!(strip_bg("a& # b"), ("a", true));
+        assert_eq!(strip_bg("a\t& # c"), ("a", true));
+        assert_eq!(strip_bg("a & & # c"), ("a", true));
+        assert_eq!(strip_bg("echo \"a\" & # c"), ("echo \"a\"", true));
+        // U+3000 是 Sep：两枚都紧邻被剥的 `&`，随 trim/trim_end 一并剥掉（与
+        // 无注释形 `a<U+3000>&` 同果）；词间那枚保留。
+        assert_eq!(strip_bg("a\u{3000}&\u{3000}# c"), ("a", true));
+        assert_eq!(strip_bg("a\u{3000}b & # c"), ("a\u{3000}b", true));
+        // 注释后的引号落在注释内，不构成未闭合。
+        assert_eq!(strip_bg("echo \"a\" & # \""), ("echo \"a\"", true));
+    }
 
-    /// berry-jobs 盲版镜像（L4 等价证明的对拍基线——零引号字节语料逐条同果）。
+    #[test]
+    fn strip_bg_comment_forms_still_fg_after_cut() {
+        // 末行是行为翻正：保守扫描不认 Unicode 空白后的注释，旧判把注释内
+        // 的 `&` 当后台符；lex 同律截注释后按前台处理（与 D7 原意一致）。
+        for line in [
+            "# c &", "# &", "run x # y &", "a ; # b &", "a #b &", "  # z &  ", "a&#b &",
+            "a&&#b &", "x &#c", "echo \"a&", "a\u{3000}# c &",
+        ] {
+            let (r, bg) = strip_bg(line);
+            assert!(!bg, "误剥:{line:?}");
+            assert_eq!(r, line);
+            assert!(std::ptr::eq(r, line));
+        }
+    }
+
+
+    /// berry-jobs 原盲版的镜像（L4 等价证明的对拍基线——零引号字节语料逐条
+    /// 同果；盲版本体已于 2026-11-24 删除，镜像留作基线）。
     fn strip_bg_blind(line: &str) -> (&str, bool) {
         let mut rest = line.trim();
         let mut bg = false;
@@ -1967,7 +2265,8 @@ mod tests {
 
     #[test]
     fn golden_assignment_value_domain() {
-        // 赋值值域吃整段余文：`A=1 > f` 值 "1 > f" 不落重定向（保持）。
+        // 赋值值域吃整段余文：`A=1 > f` 值 "1 > f" 不落重定向（保持）。仅限赋值
+        // 词后无命令词的形（Legacy 与 Bare）；后跟命令词时见 `split_assignments`。
         let t = table();
         let v = vs(&t);
         let items = lx("A=1 > f");
@@ -2097,9 +2396,270 @@ mod tests {
 
     #[test]
     fn golden_echo_double_space_distance() {
-        // `echo a  b` 双空格保距——echo rest-of-line 原样（零漂前置）。
+        // `echo a  b` 双空格保距——render 保距（echo 自 F186 起走 fields 拼接，
+        // 多空格不再保距）。
         let t = table();
         let v = vs(&t);
         assert_eq!(render(&lx("echo a  b"), &v), "echo a  b");
+    }
+
+    // ============ 简单命令头助手：赋值前缀/不受支持重定向/命令头 ============
+
+    #[test]
+    fn assignment_of_name_scan() {
+        assert_eq!(assignment_of("A=1"), Some(("A", "1")));
+        assert_eq!(assignment_of("_x9="), Some(("_x9", "")));
+        assert_eq!(assignment_of("A=a=b"), Some(("A", "a=b")));
+        for s in ["", "A", "1A=1", "echo X=1", "A-B=1", "=x", "a b=1"] {
+            assert_eq!(assignment_of(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn is_assignment_word_forms() {
+        // 仅未引号字面 `name=` 起头的词是赋值词：引号名、展开名、裸名、
+        // 数字起头、带连字符的名都不是。
+        let is_a = |s: &str| match lex(s).ok().and_then(|l| l.items.into_iter().next()) {
+            Some(Item::Word(w)) => is_assignment_word(&w),
+            _ => false,
+        };
+        for s in ["A=1", "A=", "A=$?", "A=\"a b\"", "_x=1 y"] {
+            assert!(is_a(s), "{s:?}");
+        }
+        for s in ["\"A\"=x", "'A'=x", "$A=1", "echo", "A", "1A=1", "A-B=1", "=x"] {
+            assert!(!is_a(s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn assignment_of_word_value_domain() {
+        let t = table();
+        let v = vs(&t);
+        let aw = |s: &str| {
+            lex(s).ok().and_then(|l| match l.items.first() {
+                Some(Item::Word(w)) => assignment_of_word(w, &v),
+                _ => None,
+            })
+        };
+        let p = |n: &str, x: &str| Some((n.to_string(), x.to_string()));
+        assert_eq!(aw("A=1"), p("A", "1"));
+        assert_eq!(aw("A=\"a b\""), p("A", "a b"));
+        assert_eq!(aw("RC=$?"), p("RC", "7"));
+        assert_eq!(aw("A=$V"), p("A", "a b"));
+        assert_eq!(aw("A=x$V\"y\""), p("A", "xa by"));
+        assert_eq!(aw("\"A\"=x"), None);
+        assert_eq!(aw("$A=1"), None);
+        assert_eq!(aw("echo"), None);
+    }
+
+    #[test]
+    fn split_assignments_none_forms() {
+        for s in [
+            "", "echo hi", "A", "A B=1", "$A=1 x", "\"A\"=x", "|B=1", ">x=1", "1A=1",
+            "export K=V", "unset A",
+        ] {
+            assert_eq!(split_assignments(&lx(s)), AssignSplit::None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn split_assignments_bare_and_legacy_forms() {
+        for s in ["A=1", "A=1 ", "A=1 B=2", "A=\"x y\"", "A=$?", "A=1 B=$A"] {
+            assert_eq!(split_assignments(&lx(s)), AssignSplit::Bare, "{s:?}");
+        }
+        // 链操作符形在 bsh 侧先被 chain_groups 切走，此处只钉函数层口径。
+        for s in [
+            "P=a|b", "A=1 > f", "A=1 | cat", "A=1 >> f", "A=1>f", "A=1 B=2 > f", "P=a>b",
+            "A=1 ; x",
+        ] {
+            assert_eq!(split_assignments(&lx(s)), AssignSplit::Legacy, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn split_assignments_prefix_forms() {
+        // tail 借自 lx(s) 的临时 Item 流——比对在闭包内完成，不外带借用。
+        let p = |s: &str, count: usize, tail: &str| {
+            match split_assignments(&lx(s)) {
+                AssignSplit::Prefix { count: c, tail: t } => {
+                    assert_eq!(c, count, "{s:?}");
+                    assert_eq!(t, lx(tail).as_slice(), "{s:?}");
+                }
+                other => panic!("应 Prefix: {other:?}"),
+            }
+        };
+        p("A=1 cmd", 1, "cmd");
+        p("A=1 B=2 cmd x y", 2, "cmd x y");
+        p("A=$? echo $A", 1, "echo $A");
+        p("A=1\techo\tx", 1, "echo\tx");
+        p("A=1 cmd > f", 1, "cmd > f");
+        p("A=1 cmd | cat", 1, "cmd | cat");
+        p("A=1 \"$V\"", 1, "\"$V\"");
+        p("A=1 $E", 1, "$E");
+    }
+
+    #[test]
+    fn unsupported_redirect_io_number_and_amp_forms() {
+        assert_eq!(unsupported_redirect(&lx("echo hi 2> F")).as_deref(), Some("2>"));
+        assert_eq!(unsupported_redirect(&lx("echo hi 2>>F")).as_deref(), Some("2>>"));
+        assert_eq!(unsupported_redirect(&lx("cat 33> a")).as_deref(), Some("33>"));
+        assert_eq!(unsupported_redirect(&lx("echo hi &> F")).as_deref(), Some("&>"));
+        assert_eq!(unsupported_redirect(&lx("echo hi &>> F")).as_deref(), Some("&>>"));
+        // 左起首命中：`<` 在 `2>` 之前先报。
+        assert_eq!(unsupported_redirect(&lx("cat < 2> F")).as_deref(), Some("<"));
+    }
+
+    #[test]
+    fn unsupported_redirect_input_lt_forms() {
+        for s in ["cat < F", "cat <F", "sort <<EOF", "echo a<b", "echo hi > a<b"] {
+            assert_eq!(unsupported_redirect(&lx(s)).as_deref(), Some("<"), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn unsupported_redirect_data_not_flagged() {
+        for s in [
+            "a > b", "echo hi 2 > F", "echo a2>b", "echo hi > 2f", "echo hi & > F", "cat 2",
+            "echo 'a<b'", "echo \"a<b\"", "echo $P", "a >> b",
+        ] {
+            assert_eq!(unsupported_redirect(&lx(s)), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn command_head_identity_and_rest() {
+        let t = table();
+        let v = vs(&t);
+        let h = |s: &str| command_head(&lx(s), &v);
+        let want = |name: &str, args: &[&str], cmd_idx: usize| {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let has = !args.is_empty();
+            let rest = args.join(" ");
+            Some(Head { name: name.into(), has_args: has, rest, args, cmd_idx })
+        };
+        assert_eq!(h("echo hi"), want("echo", &["hi"], 0));
+        assert_eq!(h("echo"), want("echo", &[], 0));
+        // 余文是 args 的单空格拼接（不保距）。
+        assert_eq!(h("echo  a  b "), want("echo", &["a", "b"], 0));
+        assert_eq!(h("cat\ta b"), want("cat", &["a", "b"], 0));
+        assert_eq!(h("cd\u{3000}RAM"), want("cd", &["RAM"], 0));
+        assert_eq!(h("export  -p"), want("export", &["-p"], 0));
+        assert_eq!(h("\"echo\" hi"), want("echo", &["hi"], 0));
+        // 展开致空的参数不成字段——不算带参（`uname $EMPTY` 是裸 uname）。
+        assert_eq!(h("uname $EMPTY"), want("uname", &[], 0));
+        assert_eq!(h(""), None);
+        assert_eq!(h("$EMPTY"), None);
+        // W="  b  "：无引号展开按空白分裂，首字段是 b（非展开致空）。
+        assert_eq!(h("$W"), want("b", &[], 0));
+        // 首项是操作符：纯操作符组无命令词 → None；Op 融合字面并入相邻词。
+        assert_eq!(h(">"), None);
+        assert_eq!(h("|B=1"), want("|B=1", &[], 1));
+        // 空引号的空字段保留：命令名是空串、无实参。
+        assert_eq!(h("\"\""), want("", &[], 0));
+    }
+
+    #[test]
+    fn command_head_expansion_first_word() {
+        let t = vec![
+            ("E".to_string(), "echo".to_string()),
+            ("SP".to_string(), " ".to_string()),
+        ];
+        let v = Vars { table: &t, status: 0, bang: -1, arg0: "bsh" };
+        let h = |s: &str| command_head(&lx(s), &v);
+        assert_eq!(h("$E hi"), want_head("echo", &["hi"], 0));
+        assert_eq!(h("$E"), want_head("echo", &[], 0));
+        assert_eq!(h("$SP"), None);
+    }
+
+    /// 测试侧的 Head 构造（四视图自洽：has 取 args 非空、rest 取单空格拼接）。
+    fn want_head(name: &str, args: &[&str], cmd_idx: usize) -> Option<Head> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let has_args = !args.is_empty();
+        let rest = args.join(" ");
+        Some(Head { name: name.into(), has_args, rest, args, cmd_idx })
+    }
+
+    // 行首展开致空：命令名、实参、余文与命令词下标同锚到产出首字段的词项。
+    // 身份取 fields 首字段而余文按源文本首个词项起算，会把命令名混进余文、
+    // 把无参内建判成带参——四视图必须同锚。
+    #[test]
+    fn command_head_vanished_leading_word() {
+        let t = vec![
+            ("E".to_string(), String::new()),
+            ("C".to_string(), "cd /etc".to_string()),
+            ("V".to_string(), "7".to_string()),
+        ];
+        let v = Vars { table: &t, status: 0, bang: -1, arg0: "bsh" };
+        let h = |s: &str| command_head(&lx(s), &v);
+        assert_eq!(h("$E pwd"), want_head("pwd", &[], 2));
+        assert_eq!(h("$E cat f"), want_head("cat", &["f"], 2));
+        assert_eq!(h("$E uname"), want_head("uname", &[], 2));
+        // E 未设（表里没有）与设为空同形。
+        let v0 = Vars { table: &[], status: 0, bang: -1, arg0: "bsh" };
+        assert_eq!(command_head(&lx("$E pwd"), &v0), want_head("pwd", &[], 2));
+        // 命令词自身产出多个字段：首字段是命令名，其余是实参。
+        assert_eq!(h("$C"), want_head("cd", &["/etc"], 0));
+        // 行首纯空白展开同样不占位；连排多个致空词逐个跳过。
+        let t2 = vec![
+            ("E".to_string(), String::new()),
+            ("SP".to_string(), " ".to_string()),
+            ("V".to_string(), "7".to_string()),
+        ];
+        let v2 = Vars { table: &t2, status: 0, bang: -1, arg0: "bsh" };
+        assert_eq!(command_head(&lx("$SP echo x"), &v2), want_head("echo", &["x"], 2));
+        assert_eq!(command_head(&lx("$E $SP echo $V"), &v2), want_head("echo", &["7"], 4));
+        // 致空词夹在实参之间：不占位，余文按字段拼接。
+        assert_eq!(command_head(&lx("echo a $E b"), &v2), want_head("echo", &["a", "b"], 0));
+    }
+
+    // 余文的字段拼接式（bsh 现行口径）与已退役的「命令词之后各项 render 再
+    // trim」的分叉面留档——两式只在单空格、无空字段、无致空词时逐字节同。
+    #[test]
+    fn command_head_rest_join_vs_render_trim() {
+        let t = vec![("E".to_string(), String::new()), ("V".to_string(), "a  b".to_string())];
+        let v = Vars { table: &t, status: 0, bang: -1, arg0: "bsh" };
+        let pair = |s: &str| {
+            let items = lx(s);
+            let h = command_head(&items, &v).expect("应有命令头");
+            let old = render(&items[h.cmd_idx + 1..], &v);
+            (old.trim().to_string(), h.rest, h.args)
+        };
+        // 逐字节同：单空格分隔、无空字段。
+        for s in ["cat f", "cat /etc/mtab", "cat \"a b\"", "cat $E f", "kill %1", "sleep 1 "] {
+            let (old, new, _) = pair(s);
+            assert_eq!(old, new, "{s:?}");
+        }
+        // 分叉：多空格 / tab / 展开值内部多空格 / 空引号字段 / 致空词夹实参。
+        assert_eq!(pair("type a  b"), ("a  b".into(), "a b".into(), vec!["a".into(), "b".into()]));
+        assert_eq!(pair("type a\tb"), ("a\tb".into(), "a b".into(), vec!["a".into(), "b".into()]));
+        assert_eq!(pair("cat $V"), ("a  b".into(), "a b".into(), vec!["a".into(), "b".into()]));
+        assert_eq!(pair("kill \"\" %1"), ("%1".into(), " %1".into(), vec![String::new(), "%1".into()]));
+        assert_eq!(pair("cat \"\" f"), ("f".into(), " f".into(), vec![String::new(), "f".into()]));
+        assert_eq!(pair("sleep \"\" 1"), ("1".into(), " 1".into(), vec![String::new(), "1".into()]));
+        assert_eq!(pair("cat a $E b"), ("a  b".into(), "a b".into(), vec!["a".into(), "b".into()]));
+    }
+
+    #[test]
+    fn golden_injection_adversarial() {
+        // F194：变量值含操作符字节——命令位（裸 `$X`）展开后 items 零 Op
+        // （值里的 `;`/`#`/`&&`/`|` 不成语法）；fields 只按空白分裂、不产
+        // Op；重定向目标位（`echo hi > $RDIR`）唯一 Op 是字面 `>`，目标词
+        // 整体是数据。bsh cli ㉑ 消费同一语料断言码、vars 表、status 不变。
+        let t = table();
+        let v = vs(&t);
+        for src in ["$PIPE", "$SEMI", "$HASH", "$AND", "$RDIR"] {
+            let items = lx(src);
+            assert!(
+                items.iter().all(|it| !matches!(it, Item::Op(_))),
+                "展开产物生 Op:{src}"
+            );
+        }
+        assert_eq!(fields(&lx("$SEMI"), &v), vec!["true;__SX=1"]);
+        assert_eq!(fields(&lx("$HASH"), &v), vec!["#", "__HX=1"]);
+        assert_eq!(fields(&lx("$AND"), &v), vec!["true", "&&", "__AX=1"]);
+        assert_eq!(render(&lx("$AND"), &v), "true && __AX=1");
+        let items = lx("echo hi > $RDIR");
+        assert_eq!(items.iter().filter(|it| matches!(it, Item::Op(_))).count(), 1);
+        assert_eq!(fields(&items, &v), vec!["echo", "hi", ">", "__inj>y"]);
     }
 }

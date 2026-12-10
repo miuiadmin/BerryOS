@@ -209,6 +209,78 @@ pub fn freeze_bit_clear(held_locks: u8) -> u8 {
     held_locks & !HELD_FROZEN
 }
 
+// ---------------------------------------------------------------------------
+// #62 Lock-Model Wave 1：独立原子抑制字（inhibit word）纯函数面
+// ---------------------------------------------------------------------------
+// 动机：`Task::held_locks: u8` 长期混装线程本地锁位（bit1..=5）与跨核
+// 调度抑制状态位（bit6=HELD_FROZEN / bit7=HELD_THROTTLE），导致对核
+// 冻结/限流写与本核 SVC 锁窗入出口形成非原子整字节 RMW 竞态。
+// 本节为 #62 拆位模型建立宿主可测的纯函数与位值单一事实源：
+// - 锁位留在线程本地 `held_locks`（仅由本核任务执行流读写）；
+// - 调度抑制位迁入独立原子字 `inhibit_word`（低三位：FROZEN /
+//   THROTTLED / KILL_DEFERRED），支持跨核 `fetch_or` / `fetch_and`。
+
+/// 独立抑制字 bit0：进程/线程冻结位（对应旧 `HELD_FROZEN`）。
+pub const INHIBIT_FROZEN: u8 = 1 << 0;
+/// 独立抑制字 bit1：预算/带级限流位（对应旧 `HELD_THROTTLE`）。
+pub const INHIBIT_THROTTLED: u8 = 1 << 1;
+/// 独立抑制字 bit2：跨核延杀待办位（对应旧 `TaskDesc::kill_pending`）。
+pub const INHIBIT_KILL_DEFERRED: u8 = 1 << 2;
+/// 不可出选抑制掩码：三位中任一置位即禁止出选且须在让点让出 CPU。
+pub const INHIBIT_MASK_NONRUNNABLE: u8 =
+    INHIBIT_FROZEN | INHIBIT_THROTTLED | INHIBIT_KILL_DEFERRED;
+
+/// 独立抑制字幂等置冻结位（不扰动限流位、延杀位与保留高位）。
+#[inline]
+pub const fn inhibit_freeze_set(word: u8) -> u8 {
+    word | INHIBIT_FROZEN
+}
+
+/// 独立抑制字幂等清冻结位（不扰动限流位、延杀位与保留高位）。
+#[inline]
+pub const fn inhibit_freeze_clear(word: u8) -> u8 {
+    word & !INHIBIT_FROZEN
+}
+
+/// 独立抑制字幂等置限流位（不扰动冻结位、延杀位与保留高位）。
+#[inline]
+pub const fn inhibit_throttle_set(word: u8) -> u8 {
+    word | INHIBIT_THROTTLED
+}
+
+/// 独立抑制字幂等清限流位（不扰动冻结位、延杀位与保留高位）。
+#[inline]
+pub const fn inhibit_throttle_clear(word: u8) -> u8 {
+    word & !INHIBIT_THROTTLED
+}
+
+/// 独立抑制字强制让点判据：当前在跑任务带任一不可出选抑制位
+/// （FROZEN / THROTTLED / KILL_DEFERRED）时须让出 CPU，防止独占核逃逸；
+/// 保留高位（bit3..=7）不触发让点。
+#[inline]
+pub const fn inhibit_yield_due(word: u8) -> bool {
+    (word & INHIBIT_MASK_NONRUNNABLE) != 0
+}
+
+/// 从旧 `held_locks` 位图与 `kill_pending` 标志无损投影独立抑制字：
+/// 剥离 `held_locks` 的全部结构锁位（bit0..=5），仅映射
+/// `HELD_FROZEN -> INHIBIT_FROZEN`、`HELD_THROTTLE -> INHIBIT_THROTTLED`、
+/// `kill_pending -> INHIBIT_KILL_DEFERRED`。
+#[inline]
+pub const fn inhibit_from_legacy_held(held_locks: u8, kill_pending: bool) -> u8 {
+    let mut word = 0u8;
+    if (held_locks & HELD_FROZEN) != 0 {
+        word |= INHIBIT_FROZEN;
+    }
+    if (held_locks & HELD_THROTTLE) != 0 {
+        word |= INHIBIT_THROTTLED;
+    }
+    if kill_pending {
+        word |= INHIBIT_KILL_DEFERRED;
+    }
+    word
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,6 +599,8 @@ mod tests {
 
         // 防呆帽：病态 next_of（永指新节点不闭合）在帽处停。
         let counter = std::cell::Cell::new(0usize);
+        // 消费侧另加一道闸（帽 + 3）：帽要是坏了，这里多收进节点当场红，不靠测试架超时来杀
+        //（对拍实测：帽不递减的突变体原先只会让这一条挂死）。
         let vc: Vec<usize> = ring_visit_order(
             |_n| {
                 100 + counter.replace(counter.get() + 1)
@@ -534,8 +608,235 @@ mod tests {
             0,
             5,
         )
+        .take(8)
         .collect();
         assert_eq!(vc.len(), 6, "帽 5 → 恰访 6 节点后停（帽+1=首个被帽的访）");
         assert_eq!(vc[0], 0);
+    }
+
+    // ---- #62 Lock-Model Wave 1：独立原子抑制字纯函数面钉板 ----
+
+    /// 位值与正交性钉板：三位互不相交、掩码恰为三位之并、置清操作绝不误伤邻位与保留高位。
+    #[test]
+    fn test_inhibit_bits_orthogonality() {
+        assert_eq!(INHIBIT_FROZEN, 1 << 0);
+        assert_eq!(INHIBIT_THROTTLED, 1 << 1);
+        assert_eq!(INHIBIT_KILL_DEFERRED, 1 << 2);
+        assert_eq!(
+            INHIBIT_MASK_NONRUNNABLE,
+            INHIBIT_FROZEN | INHIBIT_THROTTLED | INHIBIT_KILL_DEFERRED
+        );
+        assert_eq!(INHIBIT_MASK_NONRUNNABLE, 0b0000_0111);
+
+        // 三位两两正交。
+        assert_eq!(INHIBIT_FROZEN & INHIBIT_THROTTLED, 0);
+        assert_eq!(INHIBIT_FROZEN & INHIBIT_KILL_DEFERRED, 0);
+        assert_eq!(INHIBIT_THROTTLED & INHIBIT_KILL_DEFERRED, 0);
+
+        // 全域 256 值验证：freeze 操作只动 bit0，throttle 操作只动 bit1。
+        for w in 0u8..=u8::MAX {
+            assert_eq!(
+                inhibit_freeze_set(w) & !INHIBIT_FROZEN,
+                w & !INHIBIT_FROZEN,
+                "inhibit_freeze_set 不得扰动非冻结位: w={w:#x}"
+            );
+            assert_eq!(inhibit_freeze_set(w) & INHIBIT_FROZEN, INHIBIT_FROZEN);
+
+            assert_eq!(
+                inhibit_freeze_clear(w) & !INHIBIT_FROZEN,
+                w & !INHIBIT_FROZEN,
+                "inhibit_freeze_clear 不得扰动非冻结位: w={w:#x}"
+            );
+            assert_eq!(inhibit_freeze_clear(w) & INHIBIT_FROZEN, 0);
+
+            assert_eq!(
+                inhibit_throttle_set(w) & !INHIBIT_THROTTLED,
+                w & !INHIBIT_THROTTLED,
+                "inhibit_throttle_set 不得扰动非限流位: w={w:#x}"
+            );
+            assert_eq!(
+                inhibit_throttle_set(w) & INHIBIT_THROTTLED,
+                INHIBIT_THROTTLED
+            );
+
+            assert_eq!(
+                inhibit_throttle_clear(w) & !INHIBIT_THROTTLED,
+                w & !INHIBIT_THROTTLED,
+                "inhibit_throttle_clear 不得扰动非限流位: w={w:#x}"
+            );
+            assert_eq!(inhibit_throttle_clear(w) & INHIBIT_THROTTLED, 0);
+        }
+    }
+
+    /// 幂等性、交换律与往返闭合钉板（全域 256 值）。
+    #[test]
+    fn test_inhibit_set_clear_idempotence() {
+        for w in 0u8..=u8::MAX {
+            // 置/清幂等。
+            assert_eq!(inhibit_freeze_set(inhibit_freeze_set(w)), inhibit_freeze_set(w));
+            assert_eq!(
+                inhibit_freeze_clear(inhibit_freeze_clear(w)),
+                inhibit_freeze_clear(w)
+            );
+            assert_eq!(
+                inhibit_throttle_set(inhibit_throttle_set(w)),
+                inhibit_throttle_set(w)
+            );
+            assert_eq!(
+                inhibit_throttle_clear(inhibit_throttle_clear(w)),
+                inhibit_throttle_clear(w)
+            );
+
+            // 冻结位与限流位操作完全可交换。
+            assert_eq!(
+                inhibit_freeze_set(inhibit_throttle_set(w)),
+                inhibit_throttle_set(inhibit_freeze_set(w))
+            );
+            assert_eq!(
+                inhibit_freeze_clear(inhibit_throttle_clear(w)),
+                inhibit_throttle_clear(inhibit_freeze_clear(w))
+            );
+            assert_eq!(
+                inhibit_freeze_set(inhibit_throttle_clear(w)),
+                inhibit_throttle_clear(inhibit_freeze_set(w))
+            );
+            assert_eq!(
+                inhibit_freeze_clear(inhibit_throttle_set(w)),
+                inhibit_throttle_set(inhibit_freeze_clear(w))
+            );
+
+            // 初始清位下置后清严格还原。
+            let no_frz = w & !INHIBIT_FROZEN;
+            assert_eq!(inhibit_freeze_clear(inhibit_freeze_set(no_frz)), no_frz);
+            let no_thr = w & !INHIBIT_THROTTLED;
+            assert_eq!(
+                inhibit_throttle_clear(inhibit_throttle_set(no_thr)),
+                no_thr
+            );
+        }
+    }
+
+    /// 强制让点判据 `inhibit_yield_due` 全域 256 值钉板。
+    #[test]
+    fn test_inhibit_yield_due_predicate() {
+        assert!(!inhibit_yield_due(0));
+        assert!(inhibit_yield_due(INHIBIT_FROZEN));
+        assert!(inhibit_yield_due(INHIBIT_THROTTLED));
+        assert!(inhibit_yield_due(INHIBIT_KILL_DEFERRED));
+        assert!(inhibit_yield_due(INHIBIT_MASK_NONRUNNABLE));
+
+        // 保留高位（bit3..=7）单独或组合均不触发让点。
+        for bit in 3..=7u8 {
+            assert!(!inhibit_yield_due(1 << bit), "保留位 bit{bit} 不得触发让点");
+        }
+        assert!(!inhibit_yield_due(0b1111_1000));
+
+        // 全域精确等式。
+        for w in 0u8..=u8::MAX {
+            assert_eq!(
+                inhibit_yield_due(w),
+                (w & INHIBIT_MASK_NONRUNNABLE) != 0,
+                "inhibit_yield_due 全域偏差: w={w:#x}"
+            );
+        }
+    }
+
+    /// 旧 `held_locks` + `kill_pending` 到新抑制字的无损投影钉板（512 全组合）。
+    #[test]
+    fn test_inhibit_from_legacy_held_projection() {
+        // 纯结构锁位（bit0..=5）且无延杀时投影恒零。
+        for lock_bits in 0u8..=0b0011_1111u8 {
+            assert_eq!(
+                inhibit_from_legacy_held(lock_bits, false),
+                0,
+                "结构锁位 {lock_bits:#x} 不得泄漏入抑制字"
+            );
+            assert_eq!(
+                inhibit_from_legacy_held(lock_bits, true),
+                INHIBIT_KILL_DEFERRED
+            );
+        }
+
+        // 全域 256 held_locks × 2 kill_pending 逐位精确核验。
+        for held in 0u8..=u8::MAX {
+            for &kill in &[false, true] {
+                let w = inhibit_from_legacy_held(held, kill);
+                assert_eq!(
+                    w & !INHIBIT_MASK_NONRUNNABLE,
+                    0,
+                    "投影不得置入保留高位: held={held:#x} kill={kill}"
+                );
+                assert_eq!((w & INHIBIT_FROZEN) != 0, (held & HELD_FROZEN) != 0);
+                assert_eq!((w & INHIBIT_THROTTLED) != 0, (held & HELD_THROTTLE) != 0);
+                assert_eq!((w & INHIBIT_KILL_DEFERRED) != 0, kill);
+            }
+        }
+    }
+
+    /// 旧 `freeze_bit_set`/`freeze_bit_clear` 与新 `inhibit_freeze_set`/`clear`
+    /// 在投影映射下的同态等价性 + 编译期 `const` 求值钉板。
+    #[test]
+    fn test_inhibit_legacy_freeze_bit_commutes_with_projection() {
+        for held in 0u8..=u8::MAX {
+            for &kill in &[false, true] {
+                assert_eq!(
+                    inhibit_from_legacy_held(freeze_bit_set(held), kill),
+                    inhibit_freeze_set(inhibit_from_legacy_held(held, kill)),
+                    "freeze_set 同态偏差: held={held:#x} kill={kill}"
+                );
+                assert_eq!(
+                    inhibit_from_legacy_held(freeze_bit_clear(held), kill),
+                    inhibit_freeze_clear(inhibit_from_legacy_held(held, kill)),
+                    "freeze_clear 同态偏差: held={held:#x} kill={kill}"
+                );
+            }
+        }
+
+        // 编译期 const 求值确认六个纯函数均可进 const 上下文。
+        const C_PROJ: u8 = inhibit_from_legacy_held(HELD_FROZEN | 0b0011_1110, true);
+        const C_SET_THR: u8 = inhibit_throttle_set(C_PROJ);
+        const C_CLR_FRZ: u8 = inhibit_freeze_clear(C_SET_THR);
+        const C_CLR_THR: u8 = inhibit_throttle_clear(C_CLR_FRZ);
+        const C_SET_FRZ: u8 = inhibit_freeze_set(0);
+        const C_YIELD: bool = inhibit_yield_due(C_CLR_THR);
+        assert_eq!(C_PROJ, INHIBIT_FROZEN | INHIBIT_KILL_DEFERRED);
+        assert_eq!(C_SET_THR, INHIBIT_MASK_NONRUNNABLE);
+        assert_eq!(C_CLR_FRZ, INHIBIT_THROTTLED | INHIBIT_KILL_DEFERRED);
+        assert_eq!(C_CLR_THR, INHIBIT_KILL_DEFERRED);
+        assert_eq!(C_SET_FRZ, INHIBIT_FROZEN);
+        assert!(C_YIELD);
+    }
+
+    /// 跨 crate 对拍：`berry_frzface::inhibit_from_legacy_held` +
+    /// `berry_ringface::eligible_split` 与旧 `berry_ringface::eligible`
+    /// 全组合真值表 100% 一致，且 `eligible_split(READY, w, false) == !inhibit_yield_due(w)`。
+    #[test]
+    fn test_inhibit_cross_crate_eligible_split_parity() {
+        use berry_ringface::{eligible, eligible_split, TaskDesc, BLOCKED, EXITED, READY, RUNNING};
+
+        for w in 0u8..=u8::MAX {
+            assert_eq!(
+                eligible_split(READY, w, false),
+                !inhibit_yield_due(w),
+                "READY 出选与让点判据必须严格互补: w={w:#x}"
+            );
+        }
+
+        for &state in &[READY, RUNNING, BLOCKED, EXITED] {
+            for &is_my_cur in &[false, true] {
+                for held in 0u8..=u8::MAX {
+                    for &kill in &[false, true] {
+                        let mut d = TaskDesc::new(state, held, 0, 0, 0);
+                        d.kill_pending = kill;
+                        let w = inhibit_from_legacy_held(held, kill);
+                        assert_eq!(
+                            eligible_split(state, w, is_my_cur),
+                            eligible(&d, is_my_cur),
+                            "跨 crate 真值表偏差: state={state} is_my_cur={is_my_cur} held={held:#x} kill={kill}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

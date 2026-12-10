@@ -30,7 +30,7 @@
 //!   集成刀落（[`sha512`] `digest256`/`new_256`——信封 alg_id=1 摘要
 //!   面，两源向量门在册）；②设备侧常时性审计 = P3（当前声明：常数
 //!   时间风格、未审计、不用于在线敌手环境——[`ed25519`] 模块头；
-//!   sc_muladd 尾进位例外见 sc.rs F2 注记，29 号 §F2）。P1 增量：host
+//!   sc_muladd 尾进位传播原是秘密依赖分支，2026-12-07 改定长四轮，29 号 §F2 的例外项已清）。P1 增量：host
 //!   CLI `berry-sign`（bin target，keygen/sign/verify/selftest——mkapp
 //!   `--sign-key`/`--verify-key` 消费面；验签组合逻辑暂居 bin，P3 设备
 //!   侧常驻消费出现时上移 lib）——**P3-0 已兑现上移**：[`admit`] 装载
@@ -78,6 +78,7 @@ pub mod fe;
 pub mod ge;
 pub mod ledger;
 pub mod sc;
+pub mod sha256;
 pub mod sha512;
 pub mod vectors;
 

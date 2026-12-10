@@ -1,0 +1,15 @@
+[package]
+name = "fsmgr-fake-sys"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# fsmgr 宿主挂具的假内核：包名不冒用 berry-sys，库名借它——fat.rs 里的
+# `use berry_sys::{…}` 要原样解析。只被 ../fat-host 依赖。
+
+[lib]
+name = "berry_sys"
+path = "src/lib.rs"
+
+[dependencies]
+berry-blkproto = { path = "../../../../berry-blkproto" }

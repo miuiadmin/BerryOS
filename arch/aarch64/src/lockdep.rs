@@ -41,8 +41,9 @@
 //! 现役八类全挂钩——SQ/RQ0/RQ1/REAPQ/TABLE/PRINT 原批 + PT（S-4 4-2
 //! `vmar::PT_LOCKS`，集中挂 `pt_lock`/`PtGuard::drop` 一对位点覆盖全树
 //! 6 物理取点）+ ASID（S-4 4-3 `aspace::ASID_LOCK`，`asid_lock` 集中取
-//! 点 + 两放点）；ALLOC 预留属实（帧分配器纯 KL 串行——无独立分配器锁
-//! 实例，类号占位，实例出现即挂钩）。
+//! 点 + 两放点）+ ALLOC（`mm::ALLOC_LOCK`，`alloc_lock` 集中取点——堆 `SlabHeap`
+//! 的 alloc/dealloc、`Vmo::drop` 与 `allocated_pages` 都在锁内；KL 窗内经 `mm::frames`
+//! 裸口触帧分配器的调用者不在其内）。
 //!
 //! **Kill criteria**（§3）：debug 构建慢 >3× 或误报率 >10% → 降级取放
 //! trace 面。**panic bypass 对齐**：违约打印直写 UART 不取 PRINT_LOCK
@@ -54,6 +55,79 @@
 pub use berry_lkface::{
     check_acquire, check_irq_exit, check_release, rank, CLASS_ALLOC, CLASS_ASID, CLASS_MAX,
     CLASS_PRINT, CLASS_PT, CLASS_REAPQ, CLASS_RQ0, CLASS_RQ1, CLASS_SQ, CLASS_TABLE, DEPTH_MAX,
+};
+
+// #62 Lock-Model Wave 2：透传 Wave 1 N 核锁模型纯面（编译期锁秩标记 / N 核
+// v2 锁序检查面 / 拆分后的 HeldLockMask 与 TaskInhibitWord / N 核位图 TLB
+// Shootdown 状态机），供内核与上层消费端经 `hal::lockdep::*` 单口引入。
+pub use berry_lkface::{
+    check_acquire_v2, check_release_v2, CanAcquireAfter, HeldLockMask, LockClassV2, LockRank,
+    RankAlloc, RankAsid, RankPrint, RankPt, RankReapq, RankRq, RankSq, RankTable, TaskInhibitWord,
+    TlbShootdownState, DEPTH_MAX_V2,
+};
+
+/// 自检的活性证走的那一串：立法全序的九连（rank 非降序，PT 与 TABLE 同 rank 相邻）。
+/// 它必须盖住 `1..=CLASS_MAX` 的每个类号、每个恰一次——[`CLASS_MAX`] 随新类上调而
+/// 这一串没跟，自检就少证一类，模块头注的「现役各类全挂钩」成了空话。编译期钉见下。
+const SELFTEST_CHAIN: [u8; 9] = [
+    CLASS_SQ,
+    CLASS_RQ0,
+    CLASS_RQ1,
+    CLASS_REAPQ,
+    CLASS_TABLE,
+    CLASS_PT,
+    CLASS_ALLOC,
+    CLASS_ASID,
+    CLASS_PRINT,
+];
+
+/// 同一串倒过来（放锁侧），与 [`SELFTEST_CHAIN`] 逐位互逆。
+const SELFTEST_CHAIN_REV: [u8; 9] = [
+    CLASS_PRINT,
+    CLASS_ASID,
+    CLASS_ALLOC,
+    CLASS_PT,
+    CLASS_TABLE,
+    CLASS_REAPQ,
+    CLASS_RQ1,
+    CLASS_RQ0,
+    CLASS_SQ,
+];
+
+const _: () = {
+    assert!(
+        SELFTEST_CHAIN.len() == CLASS_MAX as usize,
+        "lockdep 自检九连须盖住每个类号（CLASS_MAX 动了，这一串要跟）"
+    );
+    // 每个类号恰走一次。
+    let mut c = 1u8;
+    while c <= CLASS_MAX {
+        let mut hits = 0usize;
+        let mut i = 0usize;
+        while i < SELFTEST_CHAIN.len() {
+            if SELFTEST_CHAIN[i] == c {
+                hits += 1;
+            }
+            i += 1;
+        }
+        assert!(hits == 1, "lockdep 自检九连：每个类号恰走一次");
+        c += 1;
+    }
+    // 活性证走的得是一条合法链：rank 非降序。
+    let mut i = 1usize;
+    while i < SELFTEST_CHAIN.len() {
+        assert!(
+            rank(SELFTEST_CHAIN[i - 1]) <= rank(SELFTEST_CHAIN[i]),
+            "lockdep 自检九连：rank 须非降序"
+        );
+        i += 1;
+    }
+    // 放锁侧是同一串的逆序。
+    let mut i = 0usize;
+    while i < SELFTEST_CHAIN.len() {
+        assert!(SELFTEST_CHAIN_REV[i] == SELFTEST_CHAIN[SELFTEST_CHAIN.len() - 1 - i]);
+        i += 1;
+    }
 };
 
 /// 物理取锁记账 + 三检。**只在物理取点调**（位感知退化支不触——wrapper
@@ -143,31 +217,13 @@ pub fn selftest() -> bool {
             return false; // 非净态——不破坏现场，拒绝自检
         }
         // ① 活性：全序九连（rank 非降序列——PT 与 TABLE 同 rank 4 相邻）真推真弹。
-        for c in [
-            CLASS_SQ,
-            CLASS_RQ0,
-            CLASS_RQ1,
-            CLASS_REAPQ,
-            CLASS_TABLE,
-            CLASS_PT,
-            CLASS_ALLOC,
-            CLASS_ASID,
-            CLASS_PRINT,
-        ] {
+        //    串 = [`SELFTEST_CHAIN`]（盖住每个类号、rank 非降序，编译期钉）。
+        for c in SELFTEST_CHAIN {
             acquire(c);
         }
-        let live = *depth == 9 && *chain.add(8) == CLASS_PRINT;
-        for c in [
-            CLASS_PRINT,
-            CLASS_ASID,
-            CLASS_ALLOC,
-            CLASS_PT,
-            CLASS_TABLE,
-            CLASS_REAPQ,
-            CLASS_RQ1,
-            CLASS_RQ0,
-            CLASS_SQ,
-        ] {
+        let live = *depth == SELFTEST_CHAIN.len() as u8
+            && *chain.add(SELFTEST_CHAIN.len() - 1) == CLASS_PRINT;
+        for c in SELFTEST_CHAIN_REV {
             release(c);
         }
         let balanced = *depth == 0;

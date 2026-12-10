@@ -75,29 +75,55 @@ fn el1_wraparound_rejected() {
 
 #[test]
 fn leaf_ap_read_write_matrix() {
-    // AP ∈ {00,01,10,11} × {read,write} 全表
-    // 00 = EL1 专属读写
-    assert!(leaf_admits(0b00 << 6, false));
-    assert!(leaf_admits(0b00 << 6, true));
-    // 01 = EL0/EL1 共享读写
-    assert!(leaf_admits(0b01 << 6, false));
-    assert!(leaf_admits(0b01 << 6, true));
-    // 10 = EL1 只读：写拒读过
-    assert!(leaf_admits(0b10 << 6, false));
-    assert!(!leaf_admits(0b10 << 6, true));
-    // 11 = EL0 专属：读写均拒
-    assert!(!leaf_admits(0b11 << 6, false));
-    assert!(!leaf_admits(0b11 << 6, true));
+    // AP ∈ {00,01,10,11} × {read,write} 全表（Normal 内存页 AttrIndx=1）——
+    // 读律 AP[1]=1，写律再要 AP[2]=0（K5：11 = EL0/EL1 均只读，读过写拒；
+    // 00/10 纯内核页读写均拒）
+    let n = ATTR_NORMAL_BITS;
+    // 00 = 仅 EL1 读写（纯内核页）
+    assert!(!leaf_admits(n | (0b00 << 6), false), "AP=00 读须拒（纯内核页）");
+    assert!(!leaf_admits(n | (0b00 << 6), true), "AP=00 写须拒（纯内核页）");
+    // 01 = EL0/EL1 均读写
+    assert!(leaf_admits(n | (0b01 << 6), false), "AP=01 读须过");
+    assert!(leaf_admits(n | (0b01 << 6), true), "AP=01 写须过");
+    // 10 = EL1 只读（纯内核页）
+    assert!(!leaf_admits(n | (0b10 << 6), false), "AP=10 读须拒（纯内核页）");
+    assert!(!leaf_admits(n | (0b10 << 6), true), "AP=10 写须拒（纯内核页）");
+    // 11 = EL0/EL1 均只读（UserRo——vDSO 数据页）
+    assert!(leaf_admits(n | (0b11 << 6), false), "AP=11 读须过（EL0/EL1 均只读）");
+    assert!(!leaf_admits(n | (0b11 << 6), true), "AP=11 写须拒（只读页）");
+}
+
+#[test]
+fn leaf_device_mmio_always_rejected() {
+    // Wave 0：Device-nGnRnE（AttrIndx=0）MMIO 映射页不论 AP 均拒——防 EL0 传入
+    // MMIO 缓冲指针触发 EL1 非对齐访存同步异常停机。
+    let dev_base = 0x0000_0000_0A00_0000u64 | 0x0C03; // VALID|PAGE|SH_NONE|AF|nG, AttrIndx=0
+    for ap in 0..4u64 {
+        let d = dev_base | (ap << 6);
+        assert!(!leaf_admits(d, false), "Device MMIO ap={:#b} 读须拒", ap);
+        assert!(!leaf_admits(d, true), "Device MMIO ap={:#b} 写须拒", ap);
+    }
+    // Normal Non-Cacheable（AttrIndx=2）保持放行（由 AP 门裁决）
+    let nc = 2u64 << 2;
+    assert!(leaf_admits(nc | (0b01 << 6), false));
+    assert!(leaf_admits(nc | (0b01 << 6), true));
 }
 
 #[test]
 fn leaf_ap_ignores_other_bits() {
-    // AP 位域外位不干扰（desc 低位有效位/地址位任意）
-    let base = 0x00FF_FFFF_FFFF_F000u64; // 典型叶：地址位 + AF 等
+    // AP/AttrIndx 位域外位不干扰（desc 地址位/AF/SH 等任意）；公式对拍：
+    // Normal 页下读 = AP[1]，写 = AP[1] 且非 AP[2]
+    let base = 0x00FF_FFFF_FFFF_F000u64 | ATTR_NORMAL_BITS; // 典型 Normal 叶：地址位 + AF 等
     for ap in 0..4u64 {
         let d = base | (ap << 6);
-        assert_eq!(leaf_admits(d, false), ap != 0b11);
-        assert_eq!(leaf_admits(d, true), ap < 0b10);
+        assert_eq!(leaf_admits(d, false), (ap & 0b01) == 0b01, "ap={:#b} 读律", ap);
+        assert_eq!(leaf_admits(d, true), ap == 0b01, "ap={:#b} 写律", ap);
+    }
+    // 内核实产用户叶低位（paging.rs `page_descriptor`：VALID|PAGE|ATTR_NORMAL|
+    // SH_INNER|AF|nG = 0xF07）叠四档 AP——位域外低位同样不干扰
+    for (ap, d) in [(0b00u64, 0x0F07u64), (0b01, 0x0F47), (0b10, 0x0F87), (0b11, 0x0FC7)] {
+        assert_eq!(leaf_admits(d, false), (ap & 0b01) == 0b01, "实叶 {:#x} 读律", d);
+        assert_eq!(leaf_admits(d, true), ap == 0b01, "实叶 {:#x} 写律", d);
     }
 }
 
@@ -204,4 +230,48 @@ fn window_walk_zero_len_no_pages() {
     }
     // 零长流不更新缓存语义由消费侧保证——这里只钉哨兵初始态恒走查
     assert_eq!(last, 0x1_0000_0000);
+}
+
+// ---- span_pages：回卷防御是真饱和（2026-12-08 Wave 3 巡检）----
+
+// `ptr + len` 回卷是值域门已拒、走不到这里的形；但本函数是 pub 的页序单源，注记写的
+// 是「saturating 防御」——此前实际是裸加法 `ptr + len - 1`，开溢出检查的构建里直接
+// panic。钉板：任意输入零 panic，回卷跨度只吐首页一页。
+#[test]
+fn span_pages_wrapping_span_saturates_to_first_page() {
+    for (ptr, len) in [
+        (u64::MAX - 10, 100u64),
+        (u64::MAX, u64::MAX),
+        (u64::MAX - 3, 8),
+        (0xFFFF_FFFF_FFFF_F000, 0x2000),
+        (1, u64::MAX),
+    ] {
+        let first = ptr & PAGE_MASK;
+        assert_eq!(
+            span_pages(ptr, len).collect::<Vec<_>>(),
+            vec![first],
+            "ptr={ptr:#x} len={len:#x}"
+        );
+    }
+    // 顶着 u64 上界、不回卷的跨度照常两页（末字节落在末页）
+    assert_eq!(
+        span_pages(0xFFFF_FFFF_FFFF_E800, 0x801).collect::<Vec<_>>(),
+        vec![0xFFFF_FFFF_FFFF_E000, 0xFFFF_FFFF_FFFF_F000]
+    );
+}
+
+// ---- 冻结常量的字面钉板（2026-12-08 Wave 3 巡检补）----
+
+// 上面的用例大多符号引用常量；常量自己挪一位没有用例知道——按 39-bit VA 布局、
+// 4 KiB 粒度与 MAIR AttrIndx 编码的字面值钉死。
+#[test]
+fn frozen_constants_literal() {
+    assert_eq!(NULL_PAGE_BASE, 0x1000);
+    assert_eq!(USER_VA_END, 1 << 39);
+    assert_eq!(USER_VA_END, 0x80_0000_0000);
+    assert_eq!(PAGE_SIZE, 4096);
+    assert_eq!(PAGE_MASK, 0xFFFF_FFFF_FFFF_F000);
+    assert_eq!(SAME_PAGE_NONE, u64::MAX);
+    assert_eq!(ATTR_DEVICE_IDX, 0);
+    assert_eq!(ATTR_NORMAL_BITS, 1 << 2);
 }

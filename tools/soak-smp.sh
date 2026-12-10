@@ -5,7 +5,7 @@
 # 与单核 tools/soak.sh 的差异面（其余全复刻）：
 #   1. `-smp 2` + 双门控键：`opt/berry/soak`（soakmon 心跳 v2）+
 #      `opt/berry/soakload`（S-5d D2 满载载荷 = 内核门控 EL0 churn 舰队：
-#      root 家核 + 2 写者 spread→CPU1 互抢轮转——sw1 严格递增的物理来源；
+#      root 家核 + 2 写者钉到 CPU1（舰队放置目标）互抢轮转——sw1 严格递增的物理来源；
 #      写者恒 Runnable → CPU1 不 idle → park1 停增 = 满载形态〔park 越窗
 #      守卫面，非主判——主判见 ④ Δsw1〕）。载荷零打印
 #      （D2：panic SMP 安全面）；`SOAKLOAD fleet on n=3` = master 在舰队真
@@ -55,11 +55,17 @@
 # 显式 timeout ≥7200000ms（默认帽 1800000ms 恰 30min 必超——S-5 草案 §3 明文）。
 # 调试：SOAK_KEEP_LOG=1 保留串口日志不删（成功也留；FAIL 恒留）。
 set -u
+export LC_ALL=C # 语区钉（2026-12-05，markers.sh 自检机查）：BSD grep/tr 在 UTF-8 语区遇串口非法字节会漏判标记或截断摘录——按字节判。
 
 # 内核路径解析收敛在 paths.sh（单一事实源，justfile/CI 同源；含非交互 PATH 修补）。
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 cd "$SCRIPT_DIR/.."
 source "$SCRIPT_DIR/paths.sh"
+# 致命行零次（反向标记）助手单源 tools/markers.sh 的 kernel_panic_check：boot
+# 覆盖与心跳轮询里快败——只数标记的门对停机行零鉴别力（停机只停当核、他核
+# 续跑、标记照常到齐；舰队 master 的采纳数断言 panic 时只表现为覆盖标记 600s
+# 未到齐）。source 只落定义，无副作用。
+source "$SCRIPT_DIR/markers.sh"
 KERNEL=$(berryos_kernel debug)
 
 MINUTES=${1:-30}
@@ -242,10 +248,22 @@ SKT_LOG=$(mktemp "${TMPDIR:-/tmp}/berryos-sktclient.XXXXXX")
   exec python3 tools/evsclient.py 18083 SKT ) > "$SKT_LOG" 2>&1 &
 SKT_PID=$!
 
+# fw_cfg 多卷发现环（smoke-smp.sh 同款：rootfs0..9 连续前缀拼接，缺席回落旧名单
+# 单卷）。A1-3b 起产链恒走 --split 32 多卷，旧名单的单卷 rootfs.cpio 超过单卷帽时
+# 装载返空、内核打 `ROOTFS vmo=none`，生态标记永远到不了——boot 覆盖在 600 秒
+# 帽上红在缺 ECO ok 等九个标记上（2026-11-27 实抓）。
+FWCFG=""
+vi=0
+while [ -f "rootfs$vi.cpio" ]; do
+  FWCFG="$FWCFG -fw_cfg name=opt/berry/rootfs$vi,file=rootfs$vi.cpio"
+  vi=$((vi+1))
+done
+[ -n "$FWCFG" ] || FWCFG="-fw_cfg name=opt/berry/rootfs,file=rootfs.cpio"
+
 # —— QEMU（soak 全量形态 + -smp 2 + 双门控键；stdin /dev/null）——
 echo "soak-smp: QEMU 启动（-smp 2 + soak/soakload 双门控；$MINUTES 拍；首拍帽 ${FIRST_BEAT_CAP}s / 单拍帽 ${PER_BEAT_CAP}s / park 帽 +${PARK_CAP} / 总帽 ${TOTAL_CAP}s）"
 "$QEMU" -machine virt -cpu cortex-a72 -m 128M -nographic -smp 2 -kernel "$KERNEL" \
-  -fw_cfg name=opt/berry/rootfs,file=rootfs.cpio \
+  $FWCFG \
   -fw_cfg name=opt/berry/soak,string=1 \
   -fw_cfg name=opt/berry/soakload,string=1 \
   -global virtio-mmio.force-legacy=false \
@@ -262,6 +280,7 @@ t0=$(date +%s)
 COVER=("SMP ok ncores=2" "SOAK gate on" "SOAKLOAD fleet on n=3" "ECO ok" "VIRTIO ok" "SKT ok n=" "FAT ok n=" "NET ok ping=" "DNS ok addr=" "TCP ok echo=" "TCPS ok echo=" "EVS ok n=2")
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 提前退出（boot 期崩溃？）"
+  kernel_panic_check "soak-smp boot" "$LOG"
   missing=""
   for m in "${COVER[@]}"; do
     grep -aqF "$m" "$LOG" || missing="${missing:+$missing }$m"
@@ -326,6 +345,7 @@ summary="(无拍)"
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null \
     || fail "QEMU 中途退出（崩溃/panic？——心跳表与日志尾部见上）"
+  kernel_panic_check "soak-smp" "$LOG"
   # S-5e M1 辅面：阶段 2 新增用户线程 kill 零容忍（基线扣除见上注）。
   KILL_NOW=$(grep -ac 'G1.5: kill user task' "$LOG" 2>/dev/null || true)
   KILL_NOW=${KILL_NOW:-0}

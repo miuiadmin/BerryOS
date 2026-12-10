@@ -37,13 +37,14 @@ fn mix_under_endpoints_and_midpoint() {
 // ---------- 圆角 Rect 发射（paint 层命令形态） ----------
 
 #[test]
-fn rounded_rect_emits_banded_fill_cmds() {
+fn rounded_rect_one_antialiased_fill_by_default() {
     use berry_gfx::cmd::{Cmd, CommandEncoder};
     use berry_ui::desc::{Props, RectProps};
     use berry_ui::{ViewKind, ViewSpec};
+    let _guard = CORNER_LOCK.lock().unwrap();
     let mut ui = mk_ui();
     let root = ui.root();
-    // 24×16 卡 radius=4：顶/底各 4 行带 + 中带 = ≤9 条 FillRect。
+    // 24×16 卡 radius=4。
     ui.add(
         root,
         ViewSpec {
@@ -58,23 +59,52 @@ fn rounded_rect_emits_banded_fill_cmds() {
         },
     )
     .unwrap();
-    ui.layout(); // paint 前置：圆角带发射需已布局界
-    ui.wake(0); // FULL → 全树发射
-    let mut scr = [berry_gfx::cmd::GlyphPos { ch: 0, x: 0, y: 0 }; 64];
-    let mut enc = CommandEncoder::new();
-    let rep = ui.paint(&mut scr, &mut enc);
-    // 命令数：radius 带 = 2r 条 + 中带 1 条 + Present 尾 = 10。
-    assert_eq!(rep.cmds, 10, "radius=4 → 2×4 带 + 1 中带 + Present");
-    // 帧头几条命令全是 FillRect（圆角带形态——无整矩形 fill）。
-    let dl = enc.finish();
-    let fills: Vec<&Cmd> = dl.iter().filter(|c| matches!(c, Cmd::FillRect { .. })).collect();
-    assert_eq!(fills.len(), 9, "9 条 FillRect（Present 另 1 条）");
-    // 中带宽 = 全宽（y=4..12 的某条 w=24）。
-    let has_full_width_mid = fills.iter().any(|c| match c {
-        Cmd::FillRect { rect, .. } => rect.w == 24,
-        _ => false,
-    });
-    assert!(has_full_width_mid, "中带必在（整宽 24px）");
+    ui.layout(); // paint 前置：圆角发射需已布局界
+    // 缺省圆角档：一条抗锯齿圆角填充（不再逐行拆带）。
+    {
+        let _on = CornerRestore(berry_ui::paint::set_true_corners(true));
+        ui.wake(0); // FULL → 全树发射
+        let mut scr = [berry_gfx::cmd::GlyphPos { ch: 0, x: 0, y: 0 }; 64];
+        let mut enc = CommandEncoder::new();
+        let rep = ui.paint(&mut scr, &mut enc);
+        assert_eq!(rep.cmds, 2, "radius=4 → 1 条圆角填充 + Present");
+        let dl = enc.finish();
+        let cmds: Vec<&Cmd> = dl.iter().collect();
+        assert!(
+            matches!(cmds[0], Cmd::FillRectRounded { rect, radius, .. } if *rect == berry_gfx::cmd::Rect::new(0, 0, 24, 16) && *radius == 4),
+            "首命令 = 整界的圆角填充：{:?}",
+            cmds[0]
+        );
+        assert!(matches!(cmds.last(), Some(Cmd::Present { .. })));
+    }
+    // 关档回落刀 3 的带状分解：顶/底各 4 行带 + 中带 = 9 条 FillRect（硬边）。
+    {
+        let _off = CornerRestore(berry_ui::paint::set_true_corners(false));
+        ui.wake(0);
+        let mut scr = [berry_gfx::cmd::GlyphPos { ch: 0, x: 0, y: 0 }; 64];
+        let mut enc = CommandEncoder::new();
+        let rep = ui.paint(&mut scr, &mut enc);
+        // 命令数：radius 带 = 2r 条 + 中带 1 条 + Present 尾 = 10。
+        assert_eq!(rep.cmds, 10, "关档：radius=4 → 2×4 带 + 1 中带 + Present");
+        let dl = enc.finish();
+        let fills: Vec<&Cmd> = dl.iter().filter(|c| matches!(c, Cmd::FillRect { .. })).collect();
+        assert_eq!(fills.len(), 9, "9 条 FillRect（Present 另 1 条）");
+        let has_full_width_mid = fills.iter().any(|c| match c {
+            Cmd::FillRect { rect, .. } => rect.w == 24,
+            _ => false,
+        });
+        assert!(has_full_width_mid, "中带必在（整宽 24px）");
+    }
+}
+
+// —— 真圆角档切换的串行化：进程级开关 + 还原守卫（scenes.rs 同形）。 ——
+static CORNER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct CornerRestore(bool);
+impl Drop for CornerRestore {
+    fn drop(&mut self) {
+        berry_ui::paint::set_true_corners(self.0);
+    }
 }
 
 #[test]

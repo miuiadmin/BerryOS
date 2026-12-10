@@ -12,10 +12,10 @@
 | 用户态 | **Berry Space** | 莓空间 | Meihe 之上的完整用户空间：libc/syscall binding、服务、进程、能力与应用模型 | `user/` 总称，暂不建包 |
 | 图形会话 | **Berry Session** | 莓图形会话 | 显示、输入、窗口管理、合成与会话生命周期 | `guifbd` + `gui-inputd` + `gui-wmd` 组成；未来可收敛出 session manager |
 | 桌面 | **Berry Home** | 莓家 | 用户看到的桌面：壁纸、状态栏、图标网格、Dock 与应用启动 | `user/bins/berry-launcher` |
-| 应用运行环境 | **Berry Room** | 莓室 | 单个应用持有的 WM session、窗口、frame VMO、输入队列、系统字形 VMO 与生命周期 | `user/berry-room`，公开类型 `AppRoom` |
+| 应用运行环境 | **Berry Room**（历史原型已退役） | 莓室 | 历史原型曾由 `user/berry-room` 承载单应用 WM/字形绑定；现役已全面收口迁入 `user/berry-appwin` 与 `user/berry-sdk` | `user/berry-room`（历史存档），现役归 `user/berry-appwin` / `user/berry-sdk` |
 | UI 框架 | **BerryUI** | 莓 UI | 声明式 UI：保留树、布局、状态失效、主题与组件 | `user/berry-ui` |
 | UI 语言 | **BUI** | BUI | BerryUI 的可选声明式描述语言；`.bui` 是源/资源文件，不是第二运行时 | 现行入口 = Rust `ViewSpec`/`DescBuilder` + AST TLV；BUI 语法未定形，定形后必须收敛到同一 AST |
-| 开发 SDK | **Berry SDK** | 莓 SDK | crates、工具链、模板、打包、调试与文档的完整开发者套件 | 未来 `berry-sdk` 汇总面 |
+| 开发 SDK | **Berry SDK** | 莓 SDK | crates、工具链、模板、打包、调试与文档的完整开发者套件 | `user/berry-sdk` + `tools/berry` |
 
 ## §2 层级关系
 

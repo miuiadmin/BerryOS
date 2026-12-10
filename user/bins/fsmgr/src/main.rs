@@ -7,12 +7,14 @@
 //! svcmgr 预拉+自验门后交付）；bsh 持对端 fs_a 的 SEND|RECV dup（gift[3]，
 //! libc `fs_h()`）发请求。协议 = berry-fsproto（PUT/TRUNC/GET/LIST + v2
 //! 五 op LOOKUP/MKDIR/UNLINK/READDIR/STAT + C-2 刀 2 STATFS 卷级几何/空闲
-//! ——无路径参，**严格串行 RPC**——一请求一应答，队列深 1 用量，无乱序
+//! ——无路径参；READDIR 自 2026-11-29 分页刀起一页一答（请求带 start、
+//! 应答带类型与 more——目录再大也不丢项），**严格串行 RPC**——一请求一
+//! 应答，队列深 1 用量，无乱序
 //! 死锁面；P1-1 起每应答回显请求 txid（公共头 5 字节——多 client 共享
 //! fs_a 队列时 client 按 txid 甄别弃收他者/迟到应答，见 berry-fsproto
 //! 模块头）；存储 = berry-fstree 目录树
 //! （RAM-fs——C-0 刀 2 起多段 NUL 路径，单段名 v1 语义零漂移；
-//! FILE_COUNT_MAX=9 × FILE_SIZE_MAX=16KiB + DIR_COUNT_MAX=17 静态堆
+//! FILE_COUNT_MAX=9 × RAM_FILE_SIZE_MAX=16KiB + DIR_COUNT_MAX=17 静态堆
 //! 预算内——C-2 刀 2 起含启动预建保留槽（/etc + mtab 各占 1，用户可
 //! 用面保持 8/16 不因系统自占用收窄））+ **FAT12 读写层**（`fat.rs`——A-6 起 8.3 大写名 staging +
 //! TRUNC 即 commit 真写扇区，小写名/多段名走 RAM 树；分层路由与 commit
@@ -34,21 +36,41 @@
 //! `FAT ok` 缺失是 smoke 面，原因先行）。链断 → trap 只死自己（`FS ok`
 //! 缺失 = smoke FAIL 兜底）。stdin 是 svcmgr 占位 dummy（空 feeder + EOF
 //! ——gift[2] 位前的占位项，见 berry-exec gift 注），留队无害、永不读。
+//!
+//! **应答私有**（fs 私有应答通道刀，2026-11-30）：请求仍到 fs_b 这一条
+//! 共用请求端（只有本服务一个人读），应答不再答回共用队列——每个请求
+//! 随行带一条自己新建的应答通道的一端，本服务往它答、答完即关。共用队列
+//! 时代任何持端者都读得走别人的应答（「应答互劫」：受害方按帽干等 10 秒
+//! 或 90 秒），靠「同一时刻只有一个读者」的编排纪律挡着；现在读者各读
+//! 各的通道，纪律退成防御。**不带应答通道的请求丢弃、不应答**（旧式客
+//! 户端没有可以应答的地方；树里的客户端都经 berry-fsclient，同批改完）。
+//! 写请求（PUT/TRUNC）随行再多带一份写者自身的 Process 句柄，暂存槽据
+//! 此认写事务的主人死活（见 `fat.rs` 的 `Staged`）——一次只许一个写事
+//! 务，别人的写回 ST_BUSY。
+//!
+//! **写事务闲置自动落盘**（2026-12-01）：事务 500 毫秒没续写，本服务就替主人把它落
+//! 盘、把槽让出来（`fat.rs` 的 `idle_flush`——服务循环每转一圈看一眼，空转等待的帽
+//! 收到闲置到点为止）；主人带着原事务号回来，读回续写、换发新事务号；落盘之后文件
+//! 已被别的写者重写的回 ST_CONFLICT。
 
+mod dispatch;
 mod fat;
 
 use berry_libc::io::{blk_h, gift2_h};
 use berry_sys::{
-    berry_channel_recv, berry_channel_send, berry_clock_read, berry_object_wait_one, Handle,
-    BERRY_ERR_AGAIN, BERRY_ERR_BUSY, CLOCK_MONOTONIC, SIGNAL_READABLE, SIGNAL_WRITABLE,
+    berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close,
+    berry_object_wait_many, berry_object_wait_one, classify_send, Handle, BERRY_ERR_AGAIN,
+    CLOCK_MONOTONIC, SIGNAL_READABLE, SIGNAL_WRITABLE, SendOutcome,
 };
 use berry_fsproto::{
-    encode_reply_get, encode_reply_list, encode_reply_stat, encode_reply_status, hdr_txid,
-    parse_request, Req, ST_BAD, TYPE_DIR,
+    encode_reply_dir, encode_reply_get, encode_reply_list, encode_reply_stat, encode_reply_status,
+    encode_reply_wr, hdr_txid, parse_request, DirPage, Req, DIR_PAGE_MAX, DIR_PAGE_MAX_CNT,
+    PATH_DEPTH_MAX, PATH_MAX, ST_BAD, ST_EXISTS, ST_FULL, ST_NOENT, ST_OK, TYPE_DIR,
 };
 use berry_fstree::{ReadDirRes, ReadRes, StatRes, Tree};
 
-use fat::{Fat, FatList, FatStat, FatStatfs, GetRes};
+use dispatch::{readdir_reply, root_overlay_count};
+use fat::{Fat, FatStat, FatStatfs, GetRes};
 
 // 链接种子（stdhello/bsh 同款）：rlib/LTO 按需保留——无引用则 berry-libc
 // 的 crt0（含 `_start`）不进链接；`#[used]` 防死码消除。
@@ -58,6 +80,74 @@ static CRT0_SEED: unsafe extern "C" fn() = berry_libc::berry_crt0_anchor;
 /// 空闲重臂帽：wait READABLE 超时 = 重臂续睡（交互 client 长空闲合法），
 /// 非死亡面（echo 的 trap-on-timeout 反例见模块头）。
 const TIMEOUT_NS: u64 = 10 * 1_000_000_000;
+
+/// `$appdata` 隔离沙箱通道上限。
+const SANDBOX_MAX: usize = 12;
+
+#[derive(Clone, Copy)]
+struct SandboxClient {
+    h: Handle,
+    id: [u8; 24],
+    id_len: usize,
+}
+
+impl SandboxClient {
+    const EMPTY: Self = Self {
+        h: 0,
+        id: [0u8; 24],
+        id_len: 0,
+    };
+}
+
+/// 将相对路径重写为 `DATA\0<APP_ID>` 或 `DATA\0<APP_ID>\0<rel>`；超长度或段深上限返 None。
+fn rewrite_sandbox_path<'a>(
+    app_id: &[u8],
+    rel: &[u8],
+    out: &'a mut [u8; PATH_MAX],
+) -> Option<&'a [u8]> {
+    let prefix_len = 5 + app_id.len(); // "DATA\0" + app_id
+    let total = if rel.is_empty() {
+        prefix_len
+    } else {
+        prefix_len + 1 + rel.len()
+    };
+    if total > PATH_MAX {
+        return None;
+    }
+    let mut depth = 2usize;
+    if !rel.is_empty() {
+        depth += 1 + rel.iter().filter(|&&b| b == 0).count();
+    }
+    if depth > PATH_DEPTH_MAX {
+        return None;
+    }
+    out[..5].copy_from_slice(b"DATA\0");
+    out[5..prefix_len].copy_from_slice(app_id);
+    if !rel.is_empty() {
+        out[prefix_len] = 0;
+        out[prefix_len + 1..total].copy_from_slice(rel);
+    }
+    Some(&out[..total])
+}
+
+/// 懒建 `/DATA/<APP_ID>` RAM 目录（不触及 FAT，不与用户根路径混用）。
+fn ensure_appdata_dir(tree: &mut Tree, app_id: &[u8]) -> u8 {
+    let st_root = tree.mkdir(b"DATA");
+    if st_root != ST_OK && st_root != ST_EXISTS {
+        return st_root;
+    }
+    let mut p = [0u8; PATH_MAX];
+    let dir_path = match rewrite_sandbox_path(app_id, b"", &mut p) {
+        Some(s) => s,
+        None => return ST_BAD,
+    };
+    let st_app = tree.mkdir(dir_path);
+    if st_app == ST_OK || st_app == ST_EXISTS {
+        ST_OK
+    } else {
+        st_app
+    }
+}
 
 fn main() {
     let h = gift2_h();
@@ -87,46 +177,217 @@ fn main() {
     // 服务——FAT init 的首读不会撞服务未起）；blk_h()==0 = 无块设备面，
     // RAM-only 降级续走（init 失败同理，诊断行见 fat.rs）。
     let mut fat: Option<Fat> = fat::init(blk_h());
+    // 开机事件环（契约 §6.1 第 24 行 SYS_FS）：文件系统层就绪（FAT 层起好、即将进
+    // 服务环）那一刻投一条——本进程由 svcmgr 经 SpawnSpec.boot_role 授予角色；返回
+    // 非零一律忽略（无角色 -EACCES、老内核无 0x43 号），零新增串口行。RAM-only 降级
+    // 形同投（服务照起，进度条不卡站）。
+    let _ = berry_sys::berry_boot_event(0, berry_telface::STAGE_SYS_FS, 0);
     let mut msg = [0u8; 256];
     let mut rep = [0u8; 256];
+    // 随行句柄缓冲：收的时候必须给满 8 个位置（通道的句柄帽）——窗口短了
+    // 内核回 -EINVAL、消息被推回队头，端点就毒了。
+    let mut hs = [0 as Handle; 8];
+    // READDIR 一页的装配缓冲（循环外备——每请求新起一页，内容不跨请求）。
+    let mut page_names = [0u8; DIR_PAGE_MAX];
+    let mut page_ty = [0u8; DIR_PAGE_MAX_CNT];
+    let mut sandboxes = [SandboxClient::EMPTY; SANDBOX_MAX];
+    let mut sb_len = 0usize;
     loop {
+        // 写事务闲置到点就替主人落盘（闲置落盘刀）：每转一圈看一眼——空转醒来、别的
+        // 写者的请求到了，都算。槽空时零开销（不读钟）。
+        let mut idle_until: Option<u64> = None;
+        if let Some(f) = fat.as_mut() {
+            // FAT 落盘欠账（删除面放链没写成、FAT 扇区没写完整）趁醒来补一次：零欠账时
+            // 零开销；盘仍不可写就留到下一次。
+            f.settle_owed();
+            let t = now();
+            f.idle_flush(t);
+            idle_until = f.idle_deadline();
+        }
         let mut nb = msg.len();
-        let mut nh = 0usize;
-        let s = berry_channel_recv(h, msg.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh);
-        if s != 0 {
-            if s == BERRY_ERR_AGAIN {
-                // 空队：阻塞等 READABLE（10s 帽，超时**重臂**——空闲合法面）。
-                let mut obs = 0u64;
-                let _ = berry_object_wait_one(h, SIGNAL_READABLE, now() + TIMEOUT_NS, &mut obs);
+        let mut nh = hs.len();
+        let s = berry_channel_recv(h, msg.as_mut_ptr(), &mut nb, hs.as_mut_ptr(), &mut nh);
+        if s == BERRY_ERR_AGAIN {
+            // 先非阻塞扫一遍已登记的 `$appdata` 沙箱通道
+            let mut served_sb = false;
+            let mut i = 0usize;
+            while i < sb_len {
+                let mut sb_nb = msg.len();
+                let mut sb_nh = hs.len();
+                let ss = berry_channel_recv(
+                    sandboxes[i].h,
+                    msg.as_mut_ptr(),
+                    &mut sb_nb,
+                    hs.as_mut_ptr(),
+                    &mut sb_nh,
+                );
+                if ss == 0 {
+                    let mut id_copy = [0u8; 24];
+                    let id_len = sandboxes[i].id_len;
+                    id_copy[..id_len].copy_from_slice(&sandboxes[i].id[..id_len]);
+                    serve_sandbox_msg(
+                        &mut tree,
+                        &id_copy[..id_len],
+                        &msg[..sb_nb],
+                        &hs[..sb_nh],
+                        &mut rep,
+                        &mut page_names,
+                        &mut page_ty,
+                    );
+                    served_sb = true;
+                    break;
+                }
+                if ss == BERRY_ERR_AGAIN {
+                    i += 1;
+                    continue;
+                }
+                // 沙箱应用退出 / 通道断开：仅注销该沙箱句柄，绝不牵连 fsmgr 主循环。
+                let _ = berry_handle_close(sandboxes[i].h);
+                sb_len -= 1;
+                sandboxes[i] = sandboxes[sb_len];
+                sandboxes[sb_len] = SandboxClient::EMPTY;
+            }
+            if served_sb {
                 continue;
             }
-            trap(); // 非 -EAGAIN 错码 = 通道链断（真死亡面，不重臂）
+            let mut deadline = now() + TIMEOUT_NS;
+            if let Some(d) = idle_until {
+                deadline = deadline.min(d);
+            }
+            if sb_len == 0 {
+                let mut obs = 0u64;
+                let _ = berry_object_wait_one(h, SIGNAL_READABLE, deadline, &mut obs);
+            } else {
+                let mut whs = [0 as Handle; 1 + SANDBOX_MAX];
+                let wsigs = [SIGNAL_READABLE; 1 + SANDBOX_MAX];
+                whs[0] = h;
+                for j in 0..sb_len {
+                    whs[1 + j] = sandboxes[j].h;
+                }
+                let mut widx = 0usize;
+                let mut obs = 0u64;
+                let _ = berry_object_wait_many(
+                    whs.as_ptr(),
+                    wsigs.as_ptr(),
+                    1 + sb_len,
+                    deadline,
+                    &mut widx,
+                    &mut obs,
+                );
+            }
+            continue;
+        }
+        if s != 0 {
+            trap(); // 非 -EAGAIN 错码 = 主通道链断（真死亡面，不重臂）
         }
         // P1-1 txid 回显：先于 parse 单独取（畸形请求的 ST_BAD 应答也要带
         // 请求号——client 收侧按号匹配）；截到 <HDR 取不出 → 0（真请求
         // 永不取 0，错配即弃，client 走诚实超时面）。
         let txid = hdr_txid(&msg[..nb]).unwrap_or(0);
-        let rep_len: usize = match parse_request(&msg[..nb]) {
-            Some(Req::Put { path: name, off, data }) => {
-                // A-6 路由：8.3 大写名 → FAT 层 staging（TRUNC 点落盘）；其余
-                // （小写/多段）RAM 树不变。and_then 展平——无 FAT 层（fat==None，
-                // RAM-only 降级）与非 FAT 名（stage_put 返 None——多段 NUL 串
-                // 构造性落此）同走 RAM 通道。
-                let st = match fat.as_mut().and_then(|f| f.stage_put(name, off, data)) {
-                    None => tree.put(name, off, data),
-                    Some(fat::StageRes::Staged) => berry_fsproto::ST_OK,
-                    Some(fat::StageRes::Deny(st)) => st,
-                };
-                encode_reply_status(&mut rep, txid, st).unwrap_or_else(|| trap())
+        // 特权控制请求 OP_FORK_SANDBOX：恰 2 句柄 [rep_h, sb_end]，仅主通道 h 受理。
+        if nb > 0 && msg[0] == berry_fsproto::OP_FORK_SANDBOX {
+            if nh != 2 {
+                if nh >= 1 {
+                    if let Some(l) = encode_reply_status(&mut rep, txid, ST_BAD) {
+                        send_reply(hs[0], &rep, l);
+                    }
+                }
+                for j in 0..nh {
+                    let _ = berry_handle_close(hs[j]);
+                }
+                continue;
             }
-            Some(Req::Trunc { path: name, size }) => {
+            let rep_h = hs[0];
+            let sb_end = hs[1];
+            let st = match parse_request(&msg[..nb]) {
+                Some(Req::ForkSandbox { app_id }) => {
+                    if sb_len >= SANDBOX_MAX {
+                        ST_FULL
+                    } else {
+                        let d_st = ensure_appdata_dir(&mut tree, app_id);
+                        if d_st == ST_OK {
+                            let mut entry = SandboxClient::EMPTY;
+                            entry.h = sb_end;
+                            entry.id_len = app_id.len();
+                            entry.id[..app_id.len()].copy_from_slice(app_id);
+                            sandboxes[sb_len] = entry;
+                            sb_len += 1;
+                            ST_OK
+                        } else {
+                            d_st
+                        }
+                    }
+                }
+                _ => ST_BAD,
+            };
+            if let Some(l) = encode_reply_status(&mut rep, txid, st) {
+                send_reply(rep_h, &rep, l);
+            }
+            let _ = berry_handle_close(rep_h);
+            if st != ST_OK {
+                let _ = berry_handle_close(sb_end);
+            }
+            continue;
+        }
+        // 随行句柄的形：读请求恰 1 个（应答通道）；写请求（PUT/TRUNC）1 或
+        // 2 个（[1] = 写者自身 Process 句柄，认主人死活用；没带 = 主人不明的
+        // 写事务，按租期回收——开机手搭的 svcmgr 就是这一种）。不带应答通道的
+        // 旧式请求——丢弃、不应答（它也收不到应答）。应答通道在而句柄数不
+        // 对（读请求多带、写请求带了三个以上）——回一个 ST_BAD 让它别干等。
+        // 两种形都关掉它带来的全部句柄。
+        let is_wr = nb > 0 && (msg[0] == berry_fsproto::OP_PUT || msg[0] == berry_fsproto::OP_TRUNC);
+        if nh == 0 || nh > if is_wr { 2 } else { 1 } {
+            if nh >= 1 {
+                if let Some(l) = encode_reply_status(&mut rep, txid, ST_BAD) {
+                    send_reply(hs[0], &rep, l);
+                }
+            }
+            for i in 0..nh {
+                let _ = berry_handle_close(hs[i]);
+            }
+            continue;
+        }
+        let rep_h = hs[0];
+        // 读请求与没带主人句柄的写请求取 0（hs 缓冲跨请求复用，hs[1] 里可能是
+        // 上一个写请求已关的旧号——句柄号会被内核再发给别人，不能拿去关）。
+        let proc_h = if nh == 2 { hs[1] } else { 0 };
+        let mut proc_taken = false;
+        let rep_len: usize = match parse_request(&msg[..nb]) {
+            Some(Req::Put { path: name, off, data, held }) => {
+                // A-6 路由：全大写 8.3 路径且父目录是盘上目录 → FAT 层暂存槽（写事务，
+                // 见 fat.rs；2026-12-03 起含子目录里的文件）；其余（小写、父目录不在
+                // 盘上的多段路径）RAM 树不变。只有 stage_put 返 Some 时它才接管了
+                // proc_h；返 None 或无 FAT 层时 proc_taken 保持 false，由下方统一 close。
+                let (st, now) = match fat.as_mut() {
+                    Some(f) => match f.stage_put(name, off, data, held, proc_h) {
+                        None => (tree.put(name, off, data), f.txn_now(held)),
+                        Some((fat::StageRes::Staged, now)) => {
+                            proc_taken = true;
+                            (berry_fsproto::ST_OK, now)
+                        }
+                        Some((fat::StageRes::Deny(st), now)) => {
+                            proc_taken = true;
+                            (st, now)
+                        }
+                    },
+                    None => (tree.put(name, off, data), 0),
+                };
+                encode_reply_wr(&mut rep, txid, st, now).unwrap_or_else(|| trap())
+            }
+            Some(Req::Trunc { path: name, size, held }) => {
                 // TRUNC = FAT 名的 commit 触发点（bsh fs_put 尾随 TRUNC 恰合：
                 // 分片 PUT 累积 → TRUNC(len) 落盘）；RAM 名照旧。
-                let st = match fat.as_mut().and_then(|f| f.stage_trunc(name, size)) {
-                    None => tree.trunc(name, size),
-                    Some(st) => st,
+                let (st, now) = match fat.as_mut() {
+                    Some(f) => match f.stage_trunc(name, size, held, proc_h) {
+                        None => (tree.trunc(name, size), f.txn_now(held)),
+                        Some((st, now)) => {
+                            proc_taken = true;
+                            (st, now)
+                        }
+                    },
+                    None => (tree.trunc(name, size), 0),
                 };
-                encode_reply_status(&mut rep, txid, st).unwrap_or_else(|| trap())
+                encode_reply_wr(&mut rep, txid, st, now).unwrap_or_else(|| trap())
             }
             Some(Req::Get { path: name, off }) => match tree.read(name, off) {
                 // 服务端不变量（fstree read 构造保证）：more=true ⇒ dlen ≥ 1；
@@ -173,9 +434,10 @@ fn main() {
             }
             // v2 五 op（C-0 刀 2 服务面接树 / 刀 3 FAT 子目录读面）：
             // LOOKUP/STAT 的 RAM Miss 回落 FAT——单段 8.3 面（内存镜像）+
-            // 多段子目录链（刀 3，盘上子项表）；MKDIR/UNLINK 纯 RAM 面
-            // （FAT 建删目录不在 C-0 盒、FAT 文件删除留 v2）；READDIR 的
-            // RAM Miss 回落 FAT 目录（刀 3）。
+            // 多段子目录链（刀 3，盘上子项表）；READDIR 的 RAM Miss 回落 FAT
+            // 目录（刀 3）。写面自 2026-12-03 起落到盘上：全大写 8.3 路径的
+            // MKDIR 在 FAT 卷上建真目录（RAM 层已有同名项才留 RAM 语义的
+            // ST_EXISTS），UNLINK 在 RAM 未命中后删盘上的文件或空目录。
             Some(Req::Lookup { path: name }) => {
                 // 根（空 wire，C-1 刀 5 立法）：RAM 根构造性存在——恒 OK
                 //（libc `chdir` 的根定向探针走 STAT，此面供 LOOKUP 根问询）。
@@ -194,64 +456,50 @@ fn main() {
                 encode_reply_status(&mut rep, txid, st).unwrap_or_else(|| trap())
             }
             Some(Req::Mkdir { path: name }) => {
-                encode_reply_status(&mut rep, txid, tree.mkdir(name)).unwrap_or_else(|| trap())
+                // 覆盖层优先：RAM 层已有这条路径（文件或目录）= 已存在；RAM 没有、而这条
+                // 路径全大写 8.3 且父目录是盘上的 FAT 目录（或就是根目录）→ 在盘上建
+                // （重启不丢）；其余照旧进 RAM 树（小写名、无盘、父目录在 RAM）。
+                let st = match tree.stat(name) {
+                    StatRes::Ok(..) => berry_fsproto::ST_EXISTS,
+                    StatRes::Noent => match fat.as_mut().and_then(|f| f.mkdir(name)) {
+                        Some(st) => st,
+                        None => tree.mkdir(name),
+                    },
+                };
+                encode_reply_status(&mut rep, txid, st).unwrap_or_else(|| trap())
             }
             Some(Req::Unlink { path: name }) => {
-                encode_reply_status(&mut rep, txid, tree.unlink(name)).unwrap_or_else(|| trap())
+                // 覆盖层优先：先删 RAM 树；RAM 无此名（ST_NOENT）且挂载了 FAT 卷时，
+                // 回落 FAT 真删（0xE5 落盘 + 释放簇链）：根目录或子目录里的文件，或空目录
+                // （非空目录回 ST_NOEMPTY）；2026-12-03。
+                let st = match tree.unlink(name) {
+                    berry_fsproto::ST_NOENT => fat
+                        .as_mut()
+                        .and_then(|f| f.unlink(name, 0))
+                        .unwrap_or(berry_fsproto::ST_NOENT),
+                    other => other,
+                };
+                encode_reply_status(&mut rep, txid, st).unwrap_or_else(|| trap())
             }
-            Some(Req::Readdir { path: name }) => {
-                let mut names = [0u8; 256];
-                // C-1 刀 4：根（空路径）= overlay 全景——RAM 根 + FAT 未影子
-                // 名续列（与 LIST 同源同序，分隔 NUL = READDIR blob 形）。
-                // bsh 裸 `ls` 迁 libc opendir("/") 后 READDIR 是根列名的
-                // 唯一活路径（LIST 无客户端留守——协议冻结不删）；fstree
-                // resolve 把空段当名查 → 根恒 Noent，故根并合在此执法
-                // 而非树层（刀 5 起空 wire 立法进 fsproto，STAT/LOOKUP
-                // 同门）。
-                if name.is_empty() {
-                    let n = root_overlay(&tree, &fat, &mut names);
-                    encode_reply_list(&mut rep, txid, &names[..n]).unwrap_or_else(|| trap())
-                } else {
-                    match tree.readdir(name, &mut names) {
-                        // NUL 连接子名（READDIR 应答 blob = LIST 同形）。
-                        ReadDirRes::Names(n) => {
-                            encode_reply_list(&mut rep, txid, &names[..n]).unwrap_or_else(|| trap())
-                        }
-                        // RAM 未命中 → FAT 目录回落（刀 3：FAT 卷挂 / 的子目录
-                        // 读面；RAM 同名项在树上时恒走上面 Names 臂——overlay
-                        // 上层遮下层，目录内容不并合）。
-                        ReadDirRes::Noent => {
-                            match fat.as_mut().map(|f| f.readdir(name, &mut names)) {
-                                Some(FatList::Names(n)) => {
-                                    encode_reply_list(&mut rep, txid, &names[..n])
-                                        .unwrap_or_else(|| trap())
-                                }
-                                Some(FatList::NotDir) | Some(FatList::Bad) => {
-                                    encode_reply_status(&mut rep, txid, ST_BAD).unwrap_or_else(|| trap())
-                                }
-                                Some(FatList::Noent) | None => encode_reply_status(
-                                    &mut rep,
-                                    txid,
-                                    berry_fsproto::ST_NOENT,
-                                )
-                                .unwrap_or_else(|| trap()),
-                            }
-                        }
-                        ReadDirRes::NotDir => {
-                            encode_reply_status(&mut rep, txid, ST_BAD).unwrap_or_else(|| trap())
-                        }
-                    }
-                }
-            }
+            Some(Req::Readdir { path: name, start }) => readdir_reply(
+                &tree,
+                &mut fat,
+                &mut rep,
+                txid,
+                name,
+                start as usize,
+                &mut page_names,
+                &mut page_ty,
+            ),
             Some(Req::Stat { path: name }) => {
                 // 根（空 wire，C-1 刀 5 立法）：(TYPE_DIR, overlay 全景项数)
                 // ——size 口径与子目录 STAT 同义（子项数），项数与 READDIR
-                // 根并合同源（root_overlay 单一实现）。fstree resolve 把空
-                // wire 当名查 → 根恒 Noent，故根语义在分派层执法。
+                // 根分页同源同序（RAM 根 + FAT 未影子名 + staging 尾项；
+                // 2026-11-29 分页刀起是真项数，不再是截断 blob 的段数）。
+                // fstree resolve 把空 wire 当名查 → 根恒 Noent，故根语义在
+                // 分派层执法。
                 if name.is_empty() {
-                    let mut names = [0u8; 256];
-                    let n = root_overlay(&tree, &fat, &mut names);
-                    encode_reply_stat(&mut rep, txid, TYPE_DIR, nul_count(&names[..n]))
+                    encode_reply_stat(&mut rep, txid, TYPE_DIR, root_overlay_count(&tree, fat.as_ref()))
                         .unwrap_or_else(|| trap())
                 } else {
                     match tree.stat(name) {
@@ -285,50 +533,179 @@ fn main() {
                 None => encode_reply_status(&mut rep, txid, berry_fsproto::ST_NOENT)
                     .unwrap_or_else(|| trap()),
             },
-            None => encode_reply_status(&mut rep, txid, ST_BAD).unwrap_or_else(|| trap()),
+            Some(Req::ForkSandbox { .. }) | None => {
+                encode_reply_status(&mut rep, txid, ST_BAD).unwrap_or_else(|| trap())
+            }
         };
-        send_reply(h, &rep, rep_len);
+        send_reply(rep_h, &rep, rep_len);
+        // 应答端用完即关（客户端那一端收完也关——两端都关，内核才把这一对
+        // 连同队列销毁）；写者句柄没被 Put/Trunc 接管的（畸形请求）也关掉。
+        let _ = berry_handle_close(rep_h);
+        if !proc_taken && proc_h != 0 {
+            let _ = berry_handle_close(proc_h);
+        }
     }
 }
 
-/// 根 overlay 名列（NUL 连接）：RAM 根全列 + FAT 未影子名续列——
-/// READDIR 根并合（刀 4）与 STAT 根项数（刀 5）的**单一实现**（同源
-/// 同序，两应答面不各自演化）。
-fn root_overlay(tree: &Tree, fat: &Option<Fat>, names: &mut [u8; 256]) -> usize {
-    let n = tree.list_root_nul(names);
-    match fat.as_ref() {
-        Some(f) => f.append_names(&tree.root_names(), names, n, 0),
-        None => n,
+/// 处理 `$appdata` 沙箱通道的单条请求：全路径强行冠以 `DATA\0<APP_ID>` 且仅操作内存树 `tree`，
+/// 绝不暴露全局根、`/etc/mtab`、FAT 卷或其他应用数据。
+fn serve_sandbox_msg(
+    tree: &mut Tree,
+    app_id: &[u8],
+    msg: &[u8],
+    hs: &[Handle],
+    rep: &mut [u8; 256],
+    page_names: &mut [u8; DIR_PAGE_MAX],
+    page_ty: &mut [u8; DIR_PAGE_MAX_CNT],
+) {
+    let txid = hdr_txid(msg).unwrap_or(0);
+    let is_wr = !msg.is_empty()
+        && (msg[0] == berry_fsproto::OP_PUT || msg[0] == berry_fsproto::OP_TRUNC);
+    let nh = hs.len();
+    if nh == 0 || nh > if is_wr { 2 } else { 1 } {
+        if nh >= 1 {
+            if let Some(l) = encode_reply_status(rep, txid, ST_BAD) {
+                send_reply(hs[0], rep, l);
+            }
+        }
+        for &ch in hs {
+            let _ = berry_handle_close(ch);
+        }
+        return;
+    }
+    let rep_h = hs[0];
+    let proc_h = if nh == 2 { hs[1] } else { 0 };
+    let mut path_buf = [0u8; PATH_MAX];
+    let rep_len: usize = match parse_request(msg) {
+        Some(Req::Put { path, off, data, held: _ }) => {
+            match rewrite_sandbox_path(app_id, path, &mut path_buf) {
+                Some(scoped) => {
+                    let st = tree.put(scoped, off, data);
+                    encode_reply_wr(rep, txid, st, 0).unwrap_or_else(|| trap())
+                }
+                None => encode_reply_wr(rep, txid, ST_BAD, 0).unwrap_or_else(|| trap()),
+            }
+        }
+        Some(Req::Trunc { path, size, held: _ }) => {
+            match rewrite_sandbox_path(app_id, path, &mut path_buf) {
+                Some(scoped) => {
+                    let st = tree.trunc(scoped, size);
+                    encode_reply_wr(rep, txid, st, 0).unwrap_or_else(|| trap())
+                }
+                None => encode_reply_wr(rep, txid, ST_BAD, 0).unwrap_or_else(|| trap()),
+            }
+        }
+        Some(Req::Get { path, off }) => match rewrite_sandbox_path(app_id, path, &mut path_buf) {
+            Some(scoped) => match tree.read(scoped, off) {
+                ReadRes::Win(slice, more) => {
+                    encode_reply_get(rep, txid, off, slice, more).unwrap_or_else(|| trap())
+                }
+                ReadRes::Miss => encode_reply_status(rep, txid, ST_NOENT).unwrap_or_else(|| trap()),
+                ReadRes::IsDir => encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap()),
+            },
+            None => encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap()),
+        },
+        Some(Req::List) => {
+            let mut names = [0u8; 256];
+            let n = match rewrite_sandbox_path(app_id, b"", &mut path_buf) {
+                Some(scoped) => tree.list_dir(scoped, &mut names),
+                None => 0,
+            };
+            encode_reply_list(rep, txid, &names[..n]).unwrap_or_else(|| trap())
+        }
+        Some(Req::Lookup { path }) => match rewrite_sandbox_path(app_id, path, &mut path_buf) {
+            Some(scoped) => {
+                let st = match tree.stat(scoped) {
+                    StatRes::Ok(..) => ST_OK,
+                    StatRes::Noent => ST_NOENT,
+                };
+                encode_reply_status(rep, txid, st).unwrap_or_else(|| trap())
+            }
+            None => encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap()),
+        },
+        Some(Req::Mkdir { path }) => match rewrite_sandbox_path(app_id, path, &mut path_buf) {
+            Some(scoped) => {
+                let st = match tree.stat(scoped) {
+                    StatRes::Ok(..) => ST_EXISTS,
+                    StatRes::Noent => tree.mkdir(scoped),
+                };
+                encode_reply_status(rep, txid, st).unwrap_or_else(|| trap())
+            }
+            None => encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap()),
+        },
+        Some(Req::Unlink { path }) => match rewrite_sandbox_path(app_id, path, &mut path_buf) {
+            Some(scoped) => {
+                let st = tree.unlink(scoped);
+                encode_reply_status(rep, txid, st).unwrap_or_else(|| trap())
+            }
+            None => encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap()),
+        },
+        Some(Req::Readdir { path, start }) => {
+            match rewrite_sandbox_path(app_id, path, &mut path_buf) {
+                Some(scoped) => {
+                    let mut page = DirPage::new(page_names, page_ty);
+                    match tree.readdir_page(scoped, &mut page, start as usize) {
+                        ReadDirRes::Page { more } => {
+                            encode_reply_dir(rep, txid, page.names(), page.types(), more)
+                                .unwrap_or_else(|| trap())
+                        }
+                        ReadDirRes::NotDir => {
+                            encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap())
+                        }
+                        ReadDirRes::Noent => {
+                            encode_reply_status(rep, txid, ST_NOENT).unwrap_or_else(|| trap())
+                        }
+                    }
+                }
+                None => encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap()),
+            }
+        }
+        Some(Req::Stat { path }) => match rewrite_sandbox_path(app_id, path, &mut path_buf) {
+            Some(scoped) => match tree.stat(scoped) {
+                StatRes::Ok(ty, sz) => {
+                    encode_reply_stat(rep, txid, ty, sz).unwrap_or_else(|| trap())
+                }
+                StatRes::Noent => encode_reply_status(rep, txid, ST_NOENT).unwrap_or_else(|| trap()),
+            },
+            None => encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap()),
+        },
+        Some(Req::Statfs) => encode_reply_status(rep, txid, ST_NOENT).unwrap_or_else(|| trap()),
+        Some(Req::ForkSandbox { .. }) | None => {
+            encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap())
+        }
+    };
+    send_reply(rep_h, rep, rep_len);
+    let _ = berry_handle_close(rep_h);
+    if proc_h != 0 {
+        let _ = berry_handle_close(proc_h);
     }
 }
 
-/// NUL 连接 blob 的段计数（STAT 根 size 口径 = 子项数；空 blob = 0）。
-fn nul_count(blob: &[u8]) -> u32 {
-    if blob.is_empty() {
-        0
-    } else {
-        1 + blob.iter().filter(|&&b| b == 0).count() as u32
-    }
-}
-
-/// 应答发送（EBUSY → wait WRITABLE 10s 重臂——严格串行 RPC 下应答队列
-/// 恒空位（bsh 发请求后必收），此路是纪律性防御；其余错码 trap）。
+/// 应答发送（fs 私有应答通道刀：`h` = 请求随行带来的应答端，来自客户
+/// 端——它可能已经先死、也可能根本不是能发的通道端）。EBUSY → wait
+/// WRITABLE 重臂（客户端一次只有一个在途请求，应答队列恒有空位，此路
+/// 是防御）；对端 DEAD 丢掉这条应答即返（client 先死不杀服务——通道令牌
+/// 永生刀起的 -EBADSTATE 错误面，分类单源 `classify_send`）；其余错码
+/// **同样只丢这一条**——句柄是客户端给的，客户端坏了不该由服务陪葬
+/// （请求端 fs_b 自己的断链在 recv 那一步 trap）。调用方负责关句柄。
 fn send_reply(h: Handle, rep: &[u8; 256], len: usize) {
     let mut deadline = 0u64;
     loop {
         let s = berry_channel_send(h, rep.as_ptr(), len, core::ptr::null(), 0);
-        if s == 0 {
-            return;
-        }
-        if s != BERRY_ERR_BUSY {
-            trap();
+        match classify_send(s) {
+            SendOutcome::Queued => return,
+            // 对端 DEAD：无人能再收，这条应答无处可投——丢弃即返（本 helper
+            // 无随行句柄，无表槽可漏）。
+            SendOutcome::PeerGone => return,
+            SendOutcome::Fatal(_) => return,
+            SendOutcome::Busy => {}
         }
         if deadline == 0 {
             deadline = now() + TIMEOUT_NS;
         }
         let mut obs = 0u64;
         let _ = berry_object_wait_one(h, SIGNAL_WRITABLE, deadline, &mut obs);
-        deadline = 0; // 重臂（超时也重试——服务端不死面只有链断 trap）
+        deadline = 0; // 重臂
     }
 }
 

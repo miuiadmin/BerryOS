@@ -2,7 +2,9 @@
 
 use crate::spin::SpinLock;
 use crate::task::Task;
+use berry_ringface::eevdf_math::DlServer;
 use berry_ringface::ilist::RingStore;
+use berry_tickface::{TeoIdleGovernor, DEFAULT_ARM_CSTATES};
 use core::cell::Cell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -15,6 +17,11 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 ///
 /// 环形：尾节点的 `rq_next == head`、`head.rq_prev == 尾`。`head` 是「下一个将被
 /// pick 的任务」；`rotate()` 返回旧 head 并把游标前移到 `head.next`。
+///
+/// 64B 缓存行对齐（Scheduler v2.0 Wave 0）：保证 `PER_CPU_RQ` 任两槽绝不共享
+/// 缓存行，消除跨核抢锁与账本更新的伪共享（Wave 2AT 起全域槽宽 =
+/// `berry_balface::PERCPU_SLOTS`）。
+#[repr(C, align(64))]
 pub struct Runqueue {
     head: Cell<Option<NonNull<Task>>>,
     /// 环长记账（link_back 增 / unlink 减——均在实际接线后）。`ring_check`
@@ -59,6 +66,25 @@ pub struct Runqueue {
     /// 信号）无涉；`util_count` 是 utility **意图带**在环计数。
     int_count: AtomicUsize,
     util_count: AtomicUsize,
+    /// Wave 2AE：本环当前带 `misfit_up` 标记的在环任务数——忙态
+    /// misfit 拉取门的数据源（大核自身环深 ≥ 2 时，只要对核环上有
+    /// 失配任务，也主动拉取一任务——big.LITTLE 忙态切换的另一半）。
+    ///
+    /// 账点三处闭环：`link_back`/`unlink` 结构原语层读写**当下**
+    /// `misfit_up`；运行期 flag 翻转（`class.rs::update_v2_signals` 与
+    /// `try_steal_one` 清位）经 `sched::misfit_count_add` 同步入账。
+    /// integrity_check 双边等式执法（漏账 = 拉取门漏开/恒开，均响亮失败）。
+    ///
+    /// **这个账本有两个写者**，与 `int_count` / `util_count` 不同：flag 翻转在
+    /// tick 与切出结算里做，不持本环 RQ 锁；入环 / 摘环在 RQ 锁窗内做，而持
+    /// 本环锁的可以是对核（对核唤醒往本环入队、对核偷取从本环摘）。所以三处
+    /// 写点**都得走 [`Self::misfit_count_add`] 的原子加减**——锁内那两处要是
+    /// 「读—改—写」的裸存，与锁外的 CAS 撞上就盖掉一次入账（账本漂移，
+    /// integrity_check 随后 panic）。
+    misfit_count: AtomicUsize,
+    /// 本环当前在环 deadline 任务数（与 `len` 同为 RQ 锁窗内单写者 load+store，
+    /// 供 `Fair::tick` O(1) 免锁判定本核是否存在等待中的 Fair 任务驱动 `dl_server`）。
+    dl_count: AtomicUsize,
     /// Σvruntime 增量账本（1.1/S2b+：EEVDF `avg_vruntime` 的 O(1) 化——
     /// 消费面 = `crate::class::avg_vruntime`，pick_next 热路径少一圈 O(n)
     /// 全环扫描）。账点三处闭环：`link_back` 加 / `unlink` 减（**结构原语
@@ -94,11 +120,29 @@ pub struct Runqueue {
     /// 方向约束否决」的解方即此；彼时注释预告的「S-3c 拆锁时结构再扩」由本
     /// 字段兑现）。过渡态 KL 全量在场 ⇒ 恒零争用（窗形先行，§A108）。
     lock: SpinLock,
+    /// Scheduler v2.1：Linux 6.12+ 5% Fair 防饥饿 CBS 截止期服务器（默认 50ms / 1000ms）。
+    /// 使用 `Cell` 维持与 `head` 一致的免 `RefCell` panic 内部可变性纪律（本核 IRQ 屏蔽单流写）。
+    dl_server: Cell<DlServer>,
+    /// Scheduler v2.1：每核 TEO/Menu 混合 C-State 空闲预测器（嵌于 Runqueue，零额外全局静态）。
+    teo_idle: Cell<TeoIdleGovernor>,
+    /// Scheduler v2.1：副核 `park_recheck` 跨 `wfi()` 测算实测睡眠时长的本核暂存（0 = 无在途）。
+    park_idle_start_vct: Cell<u64>,
+    park_idle_deadline_vct: Cell<u64>,
+    park_idle_expected_ns: Cell<u64>,
 }
 
-/// 环走查步数帽：远大于合法环长（现矩阵 runnable ≤~20），只挡断链死循环
-/// （走不回 head 的形态）——超帽即断言违约。
-pub const RING_WALK_CAP: usize = 128;
+const _: () = assert!(core::mem::align_of::<Runqueue>() == 64);
+
+/// 环走查步数帽：**不低于线程合法总量加内核任务余量**——用户态经合法 API
+/// 可造的线程上限是 `PROCESS_MAX × MAX_THREADS_PER_PROC`（64 × 16 = 1024，
+/// 常量在内核 crate，编译期钉板在 `kernel/src/process.rs`：本帽须 ≥ 该积 +
+/// 64），只挡断链死循环（走不回 head 的形态）——超帽即断言违约。旧值 128
+/// 低于合法规模（调度审计 S03：129 个同环可运行任务或 129 个睡眠者即在下一次
+/// 金丝雀拍点 panic 停机）；2048 与 sched-rt-gfx 设计的目标就绪队列规模同数。
+/// 五处走查同吃本常量，改一处即全覆盖：生产四处是 [`Runqueue::ring_check`]、
+/// `dl_on_ring_walk`、`dens_on_ring_walk` 与 SLEEPQ 链走查，另加仅测试与诊断用的
+/// `resync_vruntime_sum`。
+pub const RING_WALK_CAP: usize = 2048;
 
 /// 入环前置判据：`t` 的链接字段须均 `None`（不在任何环上）。对在环者
 /// `link_back` 会**覆盖写**其 prev/next——把环劈成「头可达活圈 + 孤儿段」
@@ -150,8 +194,15 @@ impl Runqueue {
             len: AtomicUsize::new(0),
             int_count: AtomicUsize::new(0),
             util_count: AtomicUsize::new(0),
+            misfit_count: AtomicUsize::new(0),
+            dl_count: AtomicUsize::new(0),
             sum_vruntime: AtomicU64::new(0),
             lock: SpinLock::new(),
+            dl_server: Cell::new(DlServer::new_default()),
+            teo_idle: Cell::new(TeoIdleGovernor::new()),
+            park_idle_start_vct: Cell::new(0),
+            park_idle_deadline_vct: Cell::new(u64::MAX),
+            park_idle_expected_ns: Cell::new(0),
         }
     }
 
@@ -203,6 +254,37 @@ impl Runqueue {
     /// （命名消歧见字段注——与 utilization EWMA 族无涉）。
     pub fn util_count(&self) -> usize {
         self.util_count.load(Ordering::Relaxed)
+    }
+
+    /// Wave 2AE：本环当前带 `misfit_up` 标记的在环任务数。消费面 =
+    /// `sched::on_irq_tick` 的忙态 misfit 拉取门（对核环失配候选 ≥ 1
+    /// 且本核算力更高时，即使本核环深 ≥ 2 也主动拉取）。口径同
+    /// [`Self::int_count`]（Relaxed 免锁读；本核锁窗内读者值稳定）。
+    pub fn misfit_count(&self) -> usize {
+        self.misfit_count.load(Ordering::Relaxed)
+    }
+
+    /// Wave 2AE：misfit 账本增量——三个写点共用（flag 翻转侧不持锁；
+    /// `link_back`/`unlink` 在 RQ 锁窗内，持锁的可以是对核）。负向饱和到 0
+    /// （账本漏账由 integrity 双边等式响亮捕获，不做静默回绕）。
+    pub(crate) fn misfit_count_add(&self, delta: i32) {
+        let mut old = self.misfit_count.load(Ordering::Relaxed);
+        loop {
+            let new = if delta >= 0 {
+                old.saturating_add(delta as usize)
+            } else {
+                old.saturating_sub((-delta) as usize)
+            };
+            match self.misfit_count.compare_exchange_weak(
+                old,
+                new,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(v) => old = v,
+            }
+        }
     }
 
     /// Σvruntime 账本读（S2b+；消费面 = `crate::class::avg_vruntime`——
@@ -398,6 +480,8 @@ impl Runqueue {
         // 多写者），与结构接线同锁窗（读者可见性同 `len` 的锁全序论证）。
         if crate::class::is_deadline(&*t) {
             DL_ON_RING.fetch_add(1, Ordering::Relaxed);
+            self.dl_count
+                .store(self.dl_count.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         // 机会五③密度账本入账：link 时刻 `intent_effective` 落两现役带槽
         // 即计（单源等价律见字段注——与偷取旧走查的 `band_of_task` match
@@ -415,6 +499,13 @@ impl Runqueue {
                     .store(self.util_count.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
             }
             _ => {}
+        }
+        // Wave 2AE：misfit 账本入账——link 时刻带标记即计（运行期 flag
+        // 翻转由 update_v2_signals / try_steal_one 清位侧的
+        // sched::misfit_count_add 同步补账）。入队走原子加减：持本环锁的
+        // 可以是对核，本核 tick 正锁外翻标记。
+        if (*t).misfit_up.load(Ordering::Relaxed) {
+            self.misfit_count_add(1);
         }
     }
 
@@ -463,6 +554,10 @@ impl Runqueue {
         // 全局账本净零。
         if crate::class::is_deadline(&*t) {
             DL_ON_RING.fetch_sub(1, Ordering::Relaxed);
+            self.dl_count.store(
+                self.dl_count.load(Ordering::Relaxed).saturating_sub(1),
+                Ordering::Relaxed,
+            );
         }
         // 机会五③密度账本出账：判据读**摘线时刻** `intent_effective`（当下
         // 判据——与 DL 的「link 时刻带位==摘线时刻带位」假设不同：密度轴
@@ -482,6 +577,12 @@ impl Runqueue {
                     .store(self.util_count.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
             }
             _ => {}
+        }
+        // Wave 2AE：misfit 账本出账——摘线时刻带标记即减（flag 清位侧
+        // 已减过时此处读 false 不再减；steal 清位先减后摘线 likewise
+        // 不双计）。摘环同样走原子加减，理由同入账。
+        if (*t).misfit_up.load(Ordering::Relaxed) {
+            self.misfit_count_add(-1);
         }
     }
 
@@ -572,6 +673,151 @@ impl Runqueue {
         (ni, nu)
     }
 
+    /// Wave 2AE：本环带 `misfit_up` 标记的在环任务数走查真值（integrity
+    /// 双边等式对账 + 洗账面重数）。调用契约同
+    /// [`Self::dens_on_ring_walk`]（本环 RQ 锁窗内或其串行等价）。
+    pub(crate) fn misfit_on_ring_walk(&self) -> usize {
+        let Some(h) = self.head.get() else {
+            return 0;
+        };
+        // SAFETY: 环走查同款不变式（§A136：先访当前节点、后判回 head）；
+        // 环上任务均调度器拥有（ring_check 扫描同款）。
+        unsafe {
+            let mut cur = h;
+            let mut steps = 0;
+            let mut n = 0usize;
+            loop {
+                steps += 1;
+                assert!(
+                    berry_ringface::walk_step_cap(steps, RING_WALK_CAP),
+                    "misfit_on_ring_walk: ring walk exceeds cap (broken links?)"
+                );
+                if (*cur.as_ptr()).misfit_up.load(Ordering::Relaxed) {
+                    n += 1;
+                }
+                cur = (*cur.as_ptr())
+                    .rq_next
+                    .get()
+                    .expect("misfit_on_ring_walk: on-ring node must have next");
+                if cur == h {
+                    return n;
+                }
+            }
+        }
+    }
+
+    /// Wave 2AE：全环重数 misfit 在环任务数并回写账本（洗账面——仅测试/
+    /// 诊断用；生产路径的 flag 翻转全经 `sched::misfit_count_add` 入账）。
+    /// 调用契约同 [`Self::ring_check`]。
+    pub fn resync_misfit(&self) -> usize {
+        let n = self.misfit_on_ring_walk();
+        self.misfit_count.store(n, Ordering::Relaxed);
+        n
+    }
+
+    /// 本环当前在环 deadline 任务数（免锁 Relaxed 读）。
+    #[inline]
+    pub(crate) fn dl_count(&self) -> usize {
+        self.dl_count.load(Ordering::Relaxed)
+    }
+
+    /// O(1) 免锁判定本环是否存在至少一个等待中的 Fair 任务（`len > dl_count`）。
+    #[inline]
+    pub(crate) fn has_fair_waiting(&self) -> bool {
+        self.len.load(Ordering::Relaxed) > self.dl_count()
+    }
+
+    /// Scheduler v2.1：推进本核 5% Fair 防饥饿 `DlServer`（默认 50ms / 1000ms CBS）。
+    ///
+    /// - `fair_waiting == false`：停止服务器（保留当前周期账本以防快速启停绕过 CBS 上限），返回 `false`；
+    /// - `fair_waiting == true`：按 CBS 规则启动或到期补给，在 `Active` 态下扣减 `delta_ns`；
+    ///   返回本拍推进后服务器是否处于 `Active` 态（可抢占服务 Fair 任务）。
+    ///
+    /// 零分配、零锁、无 `RefCell` panic 风险（IRQ 屏蔽窗本核单流安全）。
+    pub fn dl_server_tick(&self, fair_waiting: bool, delta_ns: u64, now_ns: u64) -> bool {
+        let mut srv = self.dl_server.get();
+        if !fair_waiting {
+            if !srv.is_stopped() {
+                srv.stop();
+                self.dl_server.set(srv);
+            }
+            return false;
+        }
+        if srv.is_stopped() {
+            srv.start(now_ns);
+        } else if srv.is_throttled() {
+            srv.replenish_if_due(now_ns);
+        }
+        if srv.is_active() {
+            if delta_ns > 0 {
+                let _ = srv.account_runtime(delta_ns, now_ns);
+            } else {
+                srv.start(now_ns);
+            }
+        }
+        let active = srv.is_active();
+        self.dl_server.set(srv);
+        active
+    }
+
+    /// Scheduler v2.1：查询本核 `DlServer` 当前是否处于 `Active` 态。
+    #[inline]
+    pub fn dl_server_active(&self) -> bool {
+        self.dl_server.get().is_active()
+    }
+
+    /// Scheduler v2.1：使用本核 TEO/Menu 混合空闲预测器选出满足延迟约束与驻留回本条件的
+    /// 最深 ARM64 C-State（`0..4`），返回选中的状态索引（跨核观测槽由 `sched::CPU_LAST_CSTATE`
+    /// 独立纯原子数组维护，避免跨核借用含 `Cell` 的 `Runqueue`）。
+    #[inline]
+    pub fn select_idle_cstate(&self, next_timer_ns: u64, lat_constraint_ns: u64) -> usize {
+        let gov = self.teo_idle.get();
+        gov.select_cstate(&DEFAULT_ARM_CSTATES, next_timer_ns, lat_constraint_ns)
+    }
+
+    /// Scheduler v2.1：空闲唤醒后向本核 TEO/Menu 预测器回喂实测睡眠时长与唤醒来源，
+    /// 更新 4 桶指数衰减拦截计数与 8 槽最近实测睡眠环。
+    #[inline]
+    pub fn record_idle_wake(&self, measured_ns: u64, expected_ns: u64, non_timer_irq: bool) {
+        let mut gov = self.teo_idle.get();
+        gov.record_wake(
+            &DEFAULT_ARM_CSTATES,
+            measured_ns,
+            expected_ns,
+            non_timer_irq,
+        );
+        self.teo_idle.set(gov);
+    }
+
+    /// Scheduler v2.1：副核 `park_recheck` 退回 `wfi()` 前暂存本轮停泊入睡锚点。
+    #[inline]
+    pub(crate) fn park_idle_begin(
+        &self,
+        start_vct: u64,
+        deadline_vct: Option<u64>,
+        expected_ns: u64,
+    ) {
+        self.park_idle_start_vct.set(start_vct.max(1));
+        self.park_idle_deadline_vct
+            .set(deadline_vct.unwrap_or(u64::MAX));
+        self.park_idle_expected_ns.set(expected_ns);
+    }
+
+    /// Scheduler v2.1：副核 `park_recheck` 醒来入场时消费入睡锚点，返回
+    /// `(measured_vct_ticks, expected_ns, non_timer_irq)`。
+    #[inline]
+    pub(crate) fn park_idle_end(&self, wake_vct: u64) -> Option<(u64, u64, bool)> {
+        let start = self.park_idle_start_vct.get();
+        if start == 0 {
+            return None;
+        }
+        self.park_idle_start_vct.set(0);
+        let dl = self.park_idle_deadline_vct.get();
+        let expected_ns = self.park_idle_expected_ns.get();
+        let non_timer_irq = dl == u64::MAX || wake_vct < dl;
+        Some((wake_vct.saturating_sub(start), expected_ns, non_timer_irq))
+    }
+
     /// 环游标（4-3a：`RoundRobin::pick_next` 环形扫描的起点）。crate 内策略
     /// 实现细节——环形链表的遍历原语，不承载调度语义。
     /// （旧 `rotate()` =「取 head + 游标前移」的纯 FIFO 出选原语，4-3a 起
@@ -656,22 +902,62 @@ impl RingStore for RqStore {
 
 /// CPU 拓扑（capacity 表占位）。G0 单核：一个条目。多核（G2+）由 HAL 填表，
 /// 核心逻辑架构无关（`调度器设计.md` §3.1 的 capacity(0..1023) 抽象 v3 落地）。
-/// S-3b（子案 §9.6 步 b-1）真化：`capacity` 定长数组（v1 = 2 核）由
+/// S-3b（子案 §9.6 步 b-1）真化：`capacity` 定长数组由
 /// `sched::init` 从 HAL `cpu_capacity()` 填——QEMU virt 同核 1024/1024 占位，
-/// 真差异容量（大小核）= EAS 面 v2+。
+/// 真差异容量（大小核）= EAS 面 v2+。Wave 2BF 起槽宽 =
+/// `berry_balface::PERCPU_SLOTS`（32），现役双核直索引零漂移。
 #[derive(Clone, Copy)]
 pub struct Topo {
     /// CPU 数。G0 = 1。
     pub nr_cpus: u32,
     /// 每核算力（0..=1023 同构尺度，Linux `scale_capacity` 口径）。索引 = 核号；
     /// 超出在册核数的槽位恒 0（单核形态只 [0] 有效）。
-    pub capacity: [u32; 2],
+    pub capacity: [u32; berry_balface::PERCPU_SLOTS],
+    /// **CP-19 llc_mask（Wave 2CS）**：每核的「同末级缓存域」位图
+    ///（`llc_mask[cpu]` 的 bit i = CPU i 与该核共享 LLC）。
+    ///
+    /// v1 数据源 = EM 域 `cpu_mask`（性能域与 LLC 在现役 QEMU/单簇形
+    /// 逐位重合；真机 DT/CLIDR 解析后由 boot 换真源——字段与填充链
+    /// 先立，消费面随后接线）。未填槽恒 0。
+    pub llc_mask: [u32; berry_balface::PERCPU_SLOTS],
+    /// **CP-19 reserved 位（Wave 2CS）**：管家核位图（bit i = CPU i 保留
+    /// 给 housekeeping / advisor；LB/偷取/放置须绕行）。
+    ///
+    /// v1 恒 0（未配置——bootparams `reserved_cpu` 键归后续刀）。
+    pub reserved_mask: u32,
 }
 
 impl Topo {
     /// 单核拓扑（G0/G1）。
     pub const fn single() -> Self {
-        Topo { nr_cpus: 1, capacity: [0; 2] }
+        Topo {
+            nr_cpus: 1,
+            capacity: [0; berry_balface::PERCPU_SLOTS],
+            llc_mask: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            reserved_mask: 0,
+        }
+    }
+
+    /// **CP-19 reserved 位（Wave 2CW）**：把 `cpu` 标为管家核
+    ///（`reserved_mask` 置位；域外静默零动作——bootparams 域执法在 bpface）。
+    #[inline]
+    pub fn set_reserved_cpu(&mut self, cpu: u32) {
+        if cpu < 32 {
+            self.reserved_mask |= 1u32 << cpu;
+        }
+    }
+
+    /// 清空保留核位图（ktest 收口 / 缺省态）。
+    #[inline]
+    pub fn clear_reserved(&mut self) {
+        self.reserved_mask = 0;
+    }
+
+    /// 保留核位图读出口（bit i = CPU i 保留）。
+    #[inline]
+    pub const fn reserved_mask(&self) -> u32 {
+        self.reserved_mask
     }
 }
 

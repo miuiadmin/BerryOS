@@ -1,0 +1,25 @@
+[package]
+name = "berry-tzdb"
+version.workspace = true
+edition = "2021"
+# i18n-a11y §一 条款 2（.agents/plans/i18n-a11y/design.md）：共享时区表的读面 v1、时区表构建器与
+# IANA 向量门。读面是客机侧用的那一半：按 UTC 时刻在一张烘好的跳变表里二分出偏移与是否夏令时，
+# 末次跳变之后按规则串推——零 unsafe、零依赖、零 IO、零分配，`cfg_attr(not(test), no_std)`，
+# 家族形态照 berry-aiproto。构建器在特性 `bake` 后面（宿主出表件用 std）：把 IANA 时区数据的
+# TZif 形读进来、写出读面的布局，读写单源互为镜像。数据源是入库的快照 `tzdata-<版本>.tar`
+# （`tools/snap-tzdb.py` 定格），不读宿主的系统数据；生成物 `tables/tzdb.bin` 随源入册，漂移
+# 守卫在 tests/bake.rs。host 测试经 justfile test-host 显式行跑。
+description = "BerryOS time zone rule table: zero-copy read face over a baked transition table, plus a host-side TZif builder behind feature `bake`"
+license = "Apache-2.0"
+
+[features]
+default = []
+# 宿主出表件：tar 快照、TZif 解析与 v1 布局的写出（用 std）。客机侧只开读面，不开这个。
+bake = []
+
+[[bin]]
+name = "tzdb-bake"
+path = "src/bin/tzdb-bake.rs"
+required-features = ["bake"]
+
+[dependencies]

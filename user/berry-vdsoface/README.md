@@ -11,6 +11,10 @@ BerryOS `clock_read` MONOTONIC vDSO 化的单源面（W3-Q106，03 号审计
   溢出），host 可单测。
 - **page_ready 谓词**：magic 校验 + seq 奇偶锁读（宽松读侧），未就绪
   时 fast path 回落 SVC。
+- **`range_hits_vdso` 谓词**（vDSO 页防线）：请求区间与 vDSO 数据页
+  `[VDSO_VA, VDSO_VA + VDSO_PAGE)` 相交即真（不等精确命中，紧邻不算），
+  `len == 0` 为假，`start + len` 回绕为真；消费点是内核
+  `sys_vmar_protect` 与 `sys_vmar_unmap` 入口（命中 → -EINVAL）。
 
 本 crate 零依赖、零 syscall 面，`cfg_attr(not(test), no_std)`，任意
-host 可单测（`tests/` host 5 测，justfile test-host 接线）。
+host 可单测（`src/lib.rs` 内联 7 测，justfile test-host 接线）。

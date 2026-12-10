@@ -7,7 +7,12 @@
 #           下第二个 -serial 只建 chardev 不建设备 → RX 相 uart1_init
 #           external abort；ci.yml 原注释迁此成执法）。
 #   node    >= 18  —— check-docs.mjs 头注契约（Node >= 18）。
-#   python3 >= 3.9 —— docs_guard.py 运行期 list[str] 泛型注解面。
+#   python3 >= 3.11 —— 工具链的 tomllib 面：gen_abi / mkcpio / mkimage / gensourceindex /
+#           mkapp / berry_assemble / gui_guard / design_ledger / sdk_ledger 读 TOML 用标准库
+#           tomllib（3.11 才有）。macOS 命令行工具自带的 /usr/bin/python3 是 3.9.6——装了也不够。
+#           旧值 3.9 只对 docs_guard.py 一个消费者成立，此后十来个构建工具各自把门提到 3.11，
+#           这个数没人跟（2026-11-30 对齐）。地板不只声明、还要自证：tools/pyfloor.py 逐个脚本
+#           证明仓里的 Python 在这个地板上语法过、导得入；改本值必过它（控制面清单）。
 #   just    在场即可 —— 无已知最低版需求（地板 = presence，不虚设数字）。
 # --verify 语义（impossible-os 同款「证不出的地板即失败」）：缺工具、版本
 # 解析不出、低于地板，一律 FAIL。CI 首步与本地同脚本（环境漂移从排查题
@@ -20,7 +25,7 @@ TOOLCHAIN_FILE=${FLOOR_TOOLCHAIN_FILE:-rust-toolchain.toml}
 
 FLOOR_QEMU="10.0"
 FLOOR_NODE="18"
-FLOOR_PY="3.9"
+FLOOR_PY="3.11"
 
 fails=0
 
@@ -38,9 +43,10 @@ ver_le() {
   return 0
 }
 
-# need_ver <工具> <实得版本串> <地板>：空串/非数值形态即解析失败红
+# need_ver <工具> <实得版本串> <地板> [怎么办]：空串/非数值形态即解析失败红；第四个参数是低于地板时
+# 顺手告诉人怎么换（有的工具「装了也不够」，光说低于地板等于没说）。
 need_ver() {
-  local tool=$1 got=$2 floor=$3
+  local tool=$1 got=$2 floor=$3 hint=${4:-}
   if [ -z "$got" ] || ! printf '%s' "$got" | grep -Eq '^[0-9]+(\.[0-9]+)*$'; then
     echo "floor-check FAIL: $tool 版本解析不出（实得 '${got:-空}'）——证不出的地板即失败" >&2
     fails=$((fails + 1)); return
@@ -48,7 +54,7 @@ need_ver() {
   if ver_le "$floor" "$got"; then
     echo "floor-check: ok  $tool ${got}（地板 ${floor}）"
   else
-    echo "floor-check FAIL: $tool $got 低于地板 $floor" >&2
+    echo "floor-check FAIL: $tool $got 低于地板 $floor${hint:+——$hint}" >&2
     fails=$((fails + 1))
   fi
 }
@@ -65,7 +71,8 @@ run_floors() {
   need_ver rustc "$(rustc --version 2>/dev/null | awk '{print $2}')" "${channel:-0}"
   need_ver qemu-system-aarch64 "$(qemu-system-aarch64 --version 2>/dev/null | awk '{print $4}' | head -1)" "$FLOOR_QEMU"
   need_ver node "$(node --version 2>/dev/null | sed 's/^v//')" "$FLOOR_NODE"
-  need_ver python3 "$(python3 --version 2>/dev/null | awk '{print $2}')" "$FLOOR_PY"
+  need_ver python3 "$(python3 --version 2>/dev/null | awk '{print $2}')" "$FLOOR_PY" \
+    "工具链读 TOML 要标准库 tomllib（3.11 才有）；macOS 命令行工具自带的 /usr/bin/python3 是 3.9.6——用 brew python3 或别的 3.11 以上版本"
   if command -v just >/dev/null 2>&1; then
     echo "floor-check: ok  just $(just --version 2>/dev/null | head -1)（地板 = presence）"
   else
@@ -85,7 +92,7 @@ case "${1:-}" in
     mk_stub rustc 'rustc 1.96.0 (xxxx 2026-01-01)'
     mk_stub qemu-system-aarch64 'QEMU emulator version 8.2.0'
     mk_stub node 'v16.20.0'
-    mk_stub python3 'Python 3.8.2'
+    mk_stub python3 'Python 3.9.6'   # macOS 命令行工具自带的那个：装了也不够
     mk_stub just 'just 1.0.0'
     PATH="$T/bin:$PATH" FLOOR_TOOLCHAIN_FILE="$T/rust-toolchain.toml" bash "$0" >/dev/null 2>&1 \
       && { echo "floor-check 自检 FAIL: 低版腿未红" >&2; exit 1; }
@@ -93,14 +100,21 @@ case "${1:-}" in
     mk_stub rustc 'rustc 9.9.9 (xxxx 2026-01-01)'
     mk_stub qemu-system-aarch64 'QEMU emulator version 11.0.3'
     mk_stub node 'v18.19.0'
-    mk_stub python3 'Python 3.9.6'
+    mk_stub python3 'Python 3.11.9'
     PATH="$T/bin:$PATH" FLOOR_TOOLCHAIN_FILE="$T/rust-toolchain.toml" bash "$0" >/dev/null 2>&1 \
       || { echo "floor-check 自检 FAIL: 达标腿未过" >&2; exit 1; }
+    # 腿 2b：Python 地板的两侧边界（2026-11-30 对齐到 3.11 时补）——只差一个小版本必红、恰等于地板必过。
+    mk_stub python3 'Python 3.10.9'
+    PATH="$T/bin:$PATH" FLOOR_TOOLCHAIN_FILE="$T/rust-toolchain.toml" bash "$0" >/dev/null 2>&1 \
+      && { echo "floor-check 自检 FAIL: 只差一个小版本的 python 腿未红" >&2; exit 1; }
+    mk_stub python3 'Python 3.11.0'
+    PATH="$T/bin:$PATH" FLOOR_TOOLCHAIN_FILE="$T/rust-toolchain.toml" bash "$0" >/dev/null 2>&1 \
+      || { echo "floor-check 自检 FAIL: 恰等于地板的 python 腿未过" >&2; exit 1; }
     # 腿 3：版本串畸形（解析不出）→ 必红
     mk_stub qemu-system-aarch64 'weird output'
     PATH="$T/bin:$PATH" FLOOR_TOOLCHAIN_FILE="$T/rust-toolchain.toml" bash "$0" >/dev/null 2>&1 \
       && { echo "floor-check 自检 FAIL: 畸形版本腿未红" >&2; exit 1; }
-    echo "floor-check 自检：PASS（低版 / 达标 / 畸形三腿全触发）"
+    echo "floor-check 自检：PASS（低版 / 达标 / Python 边界两侧 / 畸形——各腿全触发）"
     ;;
   --verify|"")
     run_floors

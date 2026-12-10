@@ -32,7 +32,13 @@ berry-appproto = { path = "../berry-appproto" }
 # berry-layout 编解码，本 crate 只供单簇原子读写面）。
 berry-layout = { path = "../berry-layout" }
 # 引擎（scene 建树/pump 帧循环的 retained 树与 damage 面）。
-berry-ui = { path = "../berry-ui" }
+berry-ui = { path = "../berry-ui", features = ["vector"] }
 # 渲染消费面（Color/FontSize/CommandEncoder/Queue——pump 光栅提交）+
 # overlay 混色单源（scrim 预混 + toast 恒色对）。
 berry-gfx = { path = "../berry-gfx" }
+# 语言与时刻写法（2026-12-03 桌面三件：状态栏 12 小时制上下午字样与前后序单源；locale 模块的
+# 语言地区时间制状态）。
+berry-locale = { path = "../berry-locale" }
+# 设置文件的十键状态（locale 模块由它建启动器状态）与时区规则表（时区句柄、含夏令时的偏移）。
+berry-prefs = { path = "../berry-prefs" }
+berry-tzdb = { path = "../berry-tzdb" }

@@ -3,7 +3,8 @@
 //! 根 W4-RECON.md §四 APPDEMO 行）。
 //!
 //! **使命**：berry-ui pattern.rs 模式件 + 引擎核心 ViewKind 的活体验收
-//! 场——`src/gallery.rs` 建树（pattern 26 格 + kind 22 格，格子清单口径
+//! 场——`src/gallery.rs` 建树（文字与符号样张一节 + pattern 26 格 + kind
+//! 22 格，格子清单口径
 //! 对齐 `user/berry-ui/tests/gallery2.rs`），Scroll 拖滚翻览，交互件全走
 //! 引擎内建面（widget_react / press_map+PressedVis），app 侧只接四件：
 //! 页滚动 / Seg·TabBar 换档 / Sheet·Drawer 开合 / Refresh·SwipeItem·
@@ -28,12 +29,21 @@
 //! **v1 降解面**（3b 未落——完整清单见 W4-IMPL-APPDEMO.md）：无
 //! berry-appshell（RPC 半程手拼 + 自管帧循环）；Toast/Dialog/Menu 三
 //! 演示位降级为应用内 Sheet/Drawer/Collapse 器件近似（Stack 叠层语）；
-//! 无系统 back 链（画廊单页滚动形态无页栈——back 消费面天然缺席）。
+//! 无系统 back 链（画廊单页滚动形态无页栈——返回键 = 关应用：销窗并以 0
+//! 退出，GUI 根修裁决 S1）。
+//!
+//! **窗口义务**（契约 C1）：`appdemo: wm v=…` 之后经
+//! `berry-appwin` 向 wmd 建一枚 APP 层窗（`appdemo: window wid=… eff=…`
+//! 一行，不与既定断言行互撞），视口 = 窗的有效矩形、SUBMIT 以 wid 作
+//! `surface_id`——gui8 冒烟拿它当点开对象，建了窗才验得到「窗留在屏上」。
 //!
 //! **输出面**：manifest console=true → stdout 走 console 服务（串口可
 //! 见，两自证行构成既定断言面）；eprintln 族 = 诊断面。首帧呈现回执
-//! 一行 `appdemo: first frame`（非标记形态）。
+//! 一行 `appdemo: first frame`（非标记形态），紧随一行文字样张的探针
+//! `appdemo: text probe …`（样张的屏上位置与字形自检读数——
+//! `gallery::text_probe_line`；界面冒烟照它在真屏上量文字与符号）。
 
+use berry_appwin::{AppWin, Poll, WinErr};
 use berry_gfx::cmd::{CommandEncoder, GlyphPos, Rect as GfxRect};
 use berry_gfx::color::{TextureDesc, TextureFormat};
 use berry_gfx::pass::{LoadOp, PassDescriptor, StoreOp};
@@ -44,7 +54,7 @@ use berry_sys::{
     berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close,
     berry_handle_duplicate, berry_object_wait_many, berry_object_wait_one, berry_vmar_map,
     berry_vmo_commit, berry_vmo_create, Handle, BERRY_ERR_AGAIN, BERRY_ERR_BUSY,
-    BERRY_ERR_TIMEDOUT, CLOCK_MONOTONIC, RIGHT_READ, RIGHT_TRANSFER, RIGHT_WRITE,
+    BERRY_ERR_TIMEDOUT, CLOCK_MONOTONIC, RIGHT_READ, RIGHT_WRITE,
     SIGNAL_READABLE, SIGNAL_WRITABLE,
 };
 use berry_ui::desc::{Axis, ScrollProps};
@@ -94,10 +104,32 @@ const CLEAR_BG: berry_gfx::cmd::Color = berry_ui::theme::BG_PAGE;
 /// 弹；appshell Toast「2s 短驻留」同拍量级）。
 const REFRESH_SPIN_NS: u64 = 1_500_000_000;
 
+/// 建窗后的 (wid, 属主事件通道) 登记（0 = 未建窗）：`fail` 据此先销窗再 park。
+static LIVE_WIN: std::sync::Mutex<(u16, Handle)> = std::sync::Mutex::new((0, 0));
+
 /// 诊断 + park 收口（settings `fail` 同形——app 常驻不被 reap；崩溃
-/// 监督归 svcmgr app_supervise 域，本进程不自救）。
+/// 监督归 svcmgr app_supervise 域，本进程不自救）。建窗之后的 fail 先销窗：
+/// park 的进程不会被 svcmgr 的 DETACH 收口，窗留着就是一块盖住桌面的黑内容带
+/// （返回键、主页键与系统销窗三条出口走 `berry_appwin::exit`，进程退了窗由
+/// DETACH 对账销毁，不经这里）。
 fn fail(what: &str) -> ! {
     eprintln!("appdemo: {what}");
+    let (wid, evt) = LIVE_WIN.lock().map(|mut g| std::mem::replace(&mut *g, (0, 0))).unwrap_or((0, 0));
+    if wid != 0 {
+        let hw = wm_present_h();
+        let mut req = [0u8; 16];
+        let mut rep = [0u8; 256];
+        let mut rhs = [0 as Handle; 8];
+        let n = gp::encode_wm_destroy_req(&mut req, wid);
+        let (n, nh) = rpc(hw, &req[..n], &[], &mut rep, &mut rhs);
+        let _ = gp::parse_status_rep(&rep[..n]);
+        for h in rhs.iter().take(nh) {
+            let _ = berry_handle_close(*h);
+        }
+        if evt != 0 {
+            let _ = berry_handle_close(evt);
+        }
+    }
     berry_libc::park()
 }
 
@@ -183,7 +215,9 @@ fn rpc(
 
 /// presarb ST_BUSY 步进等待（vsync 拍一步）：hw 通道无自发帧面（本端
 /// 未订阅事件推送），READABLE 短等到帽恒超时 = 睡满一拍；提前醒（异常
-/// 来帧）无害——重试侧 rpc 严格一问一答自对账。
+/// 来帧）无害——本端未订阅事件推送、RPC 严格串行，hw 上不该有异常帧；真
+/// 出现即协议破缺，下一趟 rpc 的应答解析会 fail loud（rpc_recv 不做请求
+/// 与应答的对账）。
 fn busy_step(hw: Handle) {
     let mut obs = 0u64;
     berry_object_wait_one(hw, SIGNAL_READABLE, now() + VSYNC_NS, &mut obs);
@@ -334,13 +368,49 @@ fn main() {
         input_h()
     );
 
+    // —— 建窗（契约 C1「窗即应用」，berry-appwin）：APP 层 + AVOID_SYS + 整屏
+    //    申请矩形，有效几何（状态栏与导航带之间的内容带）由 wmd 推导；之后
+    //    每帧 SUBMIT 以 wid 作 surface_id。失败 = 诊断行 + park（两自证行已
+    //    打，本件 fail 形不变）。
+    let win = match AppWin::create(hw, info.disp_w, info.disp_h, now(), rpc) {
+        Ok(w) => w,
+        Err(e) => match e {
+            WinErr::Create(st) => fail(&format!("{} st={st}", e.as_str())),
+            _ => fail(e.as_str()),
+        },
+    };
+    {
+        let (ex, ey, ew, eh) = win.eff();
+        eprintln!("appdemo: window wid={} eff={}x{}+{}+{}", win.wid(), ew, eh, ex, ey);
+        if let Ok(mut g) = LIVE_WIN.lock() {
+            *g = (win.wid(), win.evt());
+        }
+    }
+
     // —— UI arena 堆置（settings 同形：UiMain 构造中间体 LTO 后部分落
     //    栈 ~29KB——8 页栈穿先例，Box::leak = 常驻无回收语义）。比例
-    //    文本供件 + glyph 真供件（画廊 pattern::icons 域 7 件 + 缩略图）。
-    let ui: &'static mut UiMain =
-        Box::leak(Box::new(UiMain::new(info.disp_w as u32, info.disp_h as u32)));
+    //    文本供件 + 图像供件（画廊 Image 演示的缩略图）。
+    //    视口 = 窗的有效矩形（裁决 S4）。
+    let (vw, vh) = win.viewport();
+    let ui: &'static mut UiMain = Box::leak(Box::new(UiMain::new(vw, vh)));
     static TEXT_METRICS: ProportionalTextMetrics = ProportionalTextMetrics;
     ui.set_text_metrics(&TEXT_METRICS);
+    // 系统字库在位（拉起方映射进本进程的私有字库）就装矢量文字引擎——量与画都
+    // 走真字形；不在位照点阵。
+    if let Some(bytes) = berry_libc::io::system_font_bytes() {
+        // 板缓存给零：文字走字形存储那一路（见帧循环前的 `text_arena`），整段并图的缓存
+        // 用不上。
+        berry_ui::vector::install(ui, bytes, 0);
+    }
+    // 系统符号包在位（拉起方和字库装在同一枚只读 VMO 里映进本进程）就装上——画廊里
+    // 图标行、悬浮按钮与各模式件的约定图标号都由它画出符号。
+    if let Some(pack) = berry_libc::io::system_symbol_pack() {
+        let _ = ui.set_symbol_pack(pack);
+    }
+    // 手指闲散按显示档位取（视口是内容带，不拿它判档）：大档 24 像素、紧凑档 8 像素。
+    ui.set_drag_slop_px(berry_ui::drag_slop_px_for(win.big_tier()));
+    // 圆角系数属于全局界面样式，取窗口管理器下发的那一份。
+    ui.set_radius_scale(win.style().radius_permille);
     ui.set_icon_source(&gallery::ICONS);
 
     // —— 建树（Err = 容量/文本域违例 → fail 收口；NodeFull = 节点预
@@ -351,13 +421,13 @@ fn main() {
     };
 
     // —— 帧循环（常驻义务——永不返回）。
-    run(hw, input_h(), ui, &mut g);
+    run(hw, input_h(), ui, &mut g, win);
 }
 
 /// 帧循环 + 输入 + 事件消费（settings 食谱 + 画廊四增量：拖滚 / 手势
 /// 器件 Msg 转发（SwipeItem·Refresh·DragReorder 自判几何命中）/ 吸附
 /// tick 族 / Sheet·Drawer 按钮 · Seg·TabBar 换档）。
-fn run(hw: Handle, hi_in: Handle, ui: &'static mut UiMain, g: &mut Gallery) -> ! {
+fn run(hw: Handle, hi_in: Handle, ui: &'static mut UiMain, g: &mut Gallery, mut win: AppWin) -> ! {
     // —— present GETINFO（wmd 中继同端）：能力面轻断言 + 几何一致性。
     let mut req = [0u8; 256];
     let mut rep = [0u8; 256];
@@ -380,11 +450,11 @@ fn run(hw: Handle, hi_in: Handle, ui: &'static mut UiMain, g: &mut Gallery) -> !
             pinfo.version_present, pinfo.format_bits, pinfo.max_credits
         ));
     }
-    let (vp_w, vp_h) = ui.viewport();
-    if pinfo.display_w != vp_w || pinfo.display_h != vp_h {
+    let (dw, dh) = win.disp();
+    if pinfo.display_w != dw as u32 || pinfo.display_h != dh as u32 {
         fail(&format!(
             "disp mismatch wm {}x{} present {}x{}",
-            vp_w, vp_h, pinfo.display_w, pinfo.display_h
+            dw, dh, pinfo.display_w, pinfo.display_h
         ));
     }
 
@@ -420,15 +490,26 @@ fn run(hw: Handle, hi_in: Handle, ui: &'static mut UiMain, g: &mut Gallery) -> !
     {
         fail("vmar map");
     }
-    let desc = match TextureDesc::new(w, h, stride, TextureFormat::Rgbx) {
+    // 窗矩形是整屏纹理的子视图（裁决 S4）：宽高取有效矩形，行距仍是整屏行距——
+    // 渲染落点由此偏到窗原点，帧 VMO 仍是整屏。
+    let (vw, vh) = win.viewport();
+    let desc = match TextureDesc::new(vw as usize, vh as usize, stride, TextureFormat::Rgbx) {
         Ok(d) => d,
         Err(e) => fail(&format!("texture desc {e:?}")),
     };
     // SAFETY: [FRAME_VA, FRAME_VA+len) 刚由 vmar_map 落位且整段已
     // commit（settings/launcher 同形）；run 永不返回——fb 终身持有。
-    let fb: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, len) };
+    let fb_off = win.fb_offset(stride);
+    let fb: &mut [u8] =
+        unsafe { core::slice::from_raw_parts_mut((va + fb_off) as *mut u8, len.saturating_sub(fb_off)) };
 
     // —— glyph scratch 堆置（DisplayList 'a 钉调用方 scratch）。
+    // 矢量文字的字形存储区与落笔清单：字形蒙版跨帧留在存储区里（进程里的一块静态区，
+    // 写到哪一页才提交哪一页），文字再多也不退点阵。取不到存储区（进程里已经发过一次）
+    // 是空片，文字退回整段并图；引擎没装时两片都用不上，文字走点阵。
+    let text_bytes = berry_appwin::text_arena().unwrap_or(&mut []);
+    let text_records = berry_ui::vector::records();
+    let mut text_fb = 0u64; // 已经出过声的「退回点阵」累计数
     let scratch: &'static mut [GlyphPos] =
         Box::leak(vec![GlyphPos { ch: 0, x: 0, y: 0 }; SCRATCH_GLYPHS].into_boxed_slice());
 
@@ -439,6 +520,7 @@ fn run(hw: Handle, hi_in: Handle, ui: &'static mut UiMain, g: &mut Gallery) -> !
     let mut last_expected: u64 = 0; // pump 重采样 target（上帧 expected 轨）
     let mut last_vote: Option<berry_ui::frame::VoteBallot> = None; // 票面变化才发
     let mut presented: u64 = 0; // FRAME_CALLBACK 过链计数（首帧诊断门）
+    let mut force_full = false; // 露出后的第一帧要整帧（收起期间帧缓冲没被提交过）
     let mut buf_id: u32 = 1; // SUBMIT buffer 代际
     let mut hi = hi_in; // input 端（失效面置 0——静态页续活）
     let mut input_pending = false; // INPUT_POLL 在途
@@ -450,6 +532,50 @@ fn run(hw: Handle, hi_in: Handle, ui: &'static mut UiMain, g: &mut Gallery) -> !
     loop {
         let t_now = now();
 
+        // —— 窗在场核对（契约 C4/C6）：窗被系统销掉（主页键、被新应用顶下、wmd
+        //    兜底）即停帧退出，不再往屏上提交；返回键一到自己关（裁决 S1）。
+        match win.poll(hw, t_now, rpc) {
+            Poll::Alive => {}
+            // 画廊单页没有「应用内后退」：销自己的窗、以 0 退出；wmd 的 500 毫秒
+            // 兜底不再被走到（裁决 S1）。
+            Poll::Back => {
+                eprintln!("appdemo: back, closing");
+                win.destroy(hw, rpc);
+                berry_appwin::exit(berry_appwin::EXIT_WINDOW_GONE);
+            }
+            // 收起（主页键、被新应用顶下）：停帧驻留、不退出——窗与进程留在后台，等露出。
+            // 收起期间不跑帧循环：只等属主事件通道（露出、表变更）或一秒的兜底拍，回循环顶
+            // 再查表。
+            Poll::Hidden => {
+                if let Err(wst) = win.wait_hidden(now() + berry_appwin::CHECK_PERIOD_NS) {
+                    fail(&format!("wait hidden err={wst}"));
+                }
+                continue;
+            }
+            // 露出：整帧重画（damage 清空后 wake 置 FULL；提交也按整帧走）。
+            Poll::Shown => {
+                force_full = true;
+                let _ = ui.drain_damage();
+                ui.wake(now());
+            }
+            Poll::Gone => {
+                eprintln!("appdemo: window gone (destroyed by system), exiting");
+                berry_appwin::exit(berry_appwin::EXIT_WINDOW_GONE);
+            }
+            // 界面样式变更（窗口管理器广播）：圆角系数只影响落笔，当场跟；密度、字号比例与主题档本演示页不认。
+            Poll::Style(style) => {
+                ui.set_radius_scale(style.radius_permille);
+            }
+            // 状态栏轻点回顶：本页没有可回顶的主滚动视图，无事可做。
+            Poll::ScrollTop => {}
+            // 有效矩形在运行期变了（系统层窗增减）：视口与渲染原点建窗后冻结，照旧提交
+            // 就是错位的帧——打诊断行、销窗、以失败码退出（svcmgr 转 exit 行与尾部，失败看得见）。
+            Poll::Moved(g) => {
+                eprintln!("appdemo: window geometry moved to {g:?} (viewport frozen), exiting");
+                win.destroy(hw, rpc);
+                berry_appwin::exit(berry_appwin::EXIT_FAIL);
+            }
+        }
         // —— 真实输入（settings 同形）：先收上一轮 INPUT_POLL 应答，再
         //    挂下一轮 poll；事件逐条 push 进引擎（widget_react 在
         //    pump_input 期同拍消费——Toggle/Check/Radio/Seg/Tabs/Step/
@@ -473,6 +599,11 @@ fn run(hw: Handle, hi_in: Handle, ui: &'static mut UiMain, g: &mut Gallery) -> !
                     Some(Ok(view)) => {
                         for i in 0..view.count() {
                             if let Some(ev) = view.event(i) {
+                                // 键盘帧（device_id = DEV_KEYBOARD、x = 字节）不是指针事件：本应用不收键，跳过——
+                                // 读成 (x=字节, y=0) 的指针按下是幻影点击，还会把引擎的手势态卡在「按下」。
+                                if ev.device_id == gp::DEV_KEYBOARD {
+                                    continue;
+                                }
                                 let pe = berry_ui::hit::PtrEvent::from_wire(
                                     ev.phase,
                                     ev.pointer_id,
@@ -645,12 +776,18 @@ fn run(hw: Handle, hi_in: Handle, ui: &'static mut UiMain, g: &mut Gallery) -> !
 
         // —— 渲染（damage 空集零提交——跳过帧零 RPC）。
         let mut enc = CommandEncoder::new();
-        let out = ui.render_frame(t_now, scratch, &mut enc);
+        let out = ui.render_text_frame(t_now, scratch, berry_ui::TextScratch { bytes: text_bytes, glyphs: text_records }, &mut enc);
+        // 文字引擎在位却退回点阵的段数变了就出声（现役进程里恒为零）。
+        if ui.text_tally().fallbacks != text_fb {
+            text_fb = ui.text_tally().fallbacks;
+            eprintln!("appdemo: text bitmap fallback n={}", text_fb);
+        }
         last_expected = out.expected_present_ns;
         if out.drew {
             let dmg = out.damage;
             // K>0 xor FULL 立法兜底：count==0 非空集视同整帧。
-            let full = dmg.full || dmg.count == 0;
+            let full = force_full || dmg.full || dmg.count == 0;
+            force_full = false;
             let pass = if full {
                 PassDescriptor::clear(CLEAR_BG.r, CLEAR_BG.g, CLEAR_BG.b)
             } else {
@@ -665,22 +802,29 @@ fn run(hw: Handle, hi_in: Handle, ui: &'static mut UiMain, g: &mut Gallery) -> !
             // SUBMIT：fresh READ dup 别名随行（send 即 take——原 vmo 留
             // 表；TRANSFER 保位——随行预检执法）。
             let mut alias: Handle = 0;
-            if berry_handle_duplicate(vmo, RIGHT_READ | RIGHT_TRANSFER, &mut alias) != 0
+            if berry_handle_duplicate(vmo, berry_appwin::FRAME_ALIAS_RIGHTS, &mut alias) != 0
                 || alias == 0
             {
                 fail("dup alias");
             }
-            let (flags, rects, k) = if full {
-                (
-                    gp::SUBMIT_F_DAMAGE_FULL,
-                    [gp::Rect { x: 0, y: 0, w: 0, h: 0 }; gp::DAMAGE_MAX],
-                    0usize,
-                )
+            // SUBMIT 的 damage 用屏幕坐标（加上窗原点——裁决 S4；guifbd 不平移、按窗表裁到
+            // 自窗）：整帧 = 窗矩形一条；增量帧 = 引擎的窗内 damage 逐条平移并裁到窗。
+            let mut rects = [gp::Rect { x: 0, y: 0, w: 0, h: 0 }; gp::DAMAGE_MAX];
+            let k = if full {
+                rects[0] = win.full_rect();
+                1usize
             } else {
-                (0u8, dmg.rects, dmg.count as usize)
+                win.to_screen(&dmg.rects, dmg.count as usize, &mut rects)
             };
+            let k = if k == 0 {
+                rects[0] = win.full_rect();
+                1
+            } else {
+                k
+            };
+            let flags = 0u8;
             let sreq = gp::PresentReq::Submit {
-                surface_id: 0,
+                surface_id: win.surface_id(),
                 buffer_id: buf_id,
                 flags,
                 rate_hint: out.rate_hint_hz,
@@ -709,7 +853,7 @@ fn run(hw: Handle, hi_in: Handle, ui: &'static mut UiMain, g: &mut Gallery) -> !
                         }
                         busy_step(hw);
                         waited += VSYNC_NS;
-                        if berry_handle_duplicate(vmo, RIGHT_READ | RIGHT_TRANSFER, &mut alias)
+                        if berry_handle_duplicate(vmo, berry_appwin::FRAME_ALIAS_RIGHTS, &mut alias)
                             != 0
                             || alias == 0
                         {
@@ -774,6 +918,10 @@ fn run(hw: Handle, hi_in: Handle, ui: &'static mut UiMain, g: &mut Gallery) -> !
                 // 首帧呈现回执过链（诊断面——console=true 串口可见，非
                 // 标记形态）。
                 println!("appdemo: first frame");
+                // 文字样张的探针行：样张在屏上的位置与字形自检读数——界面冒烟照它
+                // 在真屏上量「有墨、有过渡色」（gallery::text_probe_line）。
+                let (ex, ey, _, _) = win.eff();
+                println!("{}", gallery::text_probe_line(ui, &g.samples, i32::from(ex), i32::from(ey)));
             }
         }
 
@@ -807,12 +955,17 @@ fn run(hw: Handle, hi_in: Handle, ui: &'static mut UiMain, g: &mut Gallery) -> !
         if let Some(dl) = refresh_until {
             deadline = deadline.min(dl);
         }
-        let mut hs = [hw, 0 as Handle];
-        let ss = [SIGNAL_READABLE, SIGNAL_READABLE];
+        let mut hs = [hw, 0 as Handle, 0 as Handle];
+        let ss = [SIGNAL_READABLE, SIGNAL_READABLE, SIGNAL_READABLE];
         let mut n = 1usize;
         if hi != 0 && input_pending {
-            hs[1] = hi;
-            n = 2;
+            hs[n] = hi;
+            n += 1;
+        }
+        // 窗表变更 / 返回键事件经属主事件通道即醒（查活在循环顶按表裁决）。
+        if win.evt() != 0 {
+            hs[n] = win.evt();
+            n += 1;
         }
         let mut idx = 0usize;
         let mut obs = 0u64;

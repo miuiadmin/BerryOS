@@ -38,6 +38,13 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+// Lock Model #62 Wave 2B：按需调页 64B 分桶公平锁与同页缺页合并状态机。
+pub mod bucket;
+pub use bucket::{
+    fault_bucket_of, FaultBucketGuard, FaultBucketLock, FaultCoalesceSlot, FaultComplete,
+    FaultEnter,
+};
+
 // ---------------------------------------------------------------------------
 // fsc 滤形（probe / probe_el0 入口同款——DFSC = ISS[5:0] = ESR[5:0]）
 // ---------------------------------------------------------------------------

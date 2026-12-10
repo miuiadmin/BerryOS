@@ -13,7 +13,8 @@
 //! = 故障定位面（GFXF 缺 = 服务端 blit/抽样/记账炸；GFXF 在而 GFX 缺 =
 //! 客户端 RPC 链炸）。刀3 起序中插仲裁活证三段（INPUT_PULSE boost /
 //! Maintenance 降档驻留 / Background 停帧恢复——`gfx: arb1/arb2` 客户端
-//! 断言 + `PANELARB` 服务端串口证据行）。
+//! 断言 + `PANELARB` 服务端串口证据行；arb1 那一读晚了会重新起臂再读，见
+//! [`arb1_boost`]）。
 //!
 //! **端点拓扑**（GUI-5 §2/§7 Q12）：svcmgr 在 wmd 预拉段 channel_pair()
 //! 接线，wm 客户端端随本程序 env extras 直递（5/8：console/stdin/
@@ -40,9 +41,10 @@
 //! 层（GUI-8 裁决四-e）非 wmd 系统窗，「有效几何 == 申请」恒等面不破
 //! ——真系统窗/避让裁剪刀再随改。
 //!
-//! **RPC 纪律**（§9 A6-a 收侧 10s 帽，fsclient `fs_rpc` 同形）：严格串行
-//! 一请求一应答；发送 -EBUSY 阻塞重试（WRITABLE 10s 重臂）；收侧空队 →
-//! READABLE 10s 帽——超时/错码 eprintln + exit(1)（svcmgr 阻塞 reap 收码
+//! **RPC 纪律**（§9 A6-a 收侧帽，fsclient `fs_rpc` 同形；帽是 300 秒——2026-11-06 的
+//! `e3dabfd46`「中继帽抬升」抬上来的，fsclient 那边仍是 10 秒）：严格串行
+//! 一请求一应答；发送 -EBUSY 阻塞重试（WRITABLE 同一帽重臂）；收侧空队 →
+//! READABLE 同一帽——超时/错码 eprintln + exit(1)（svcmgr 阻塞 reap 收码
 //! 打 eco 行，FAIL loud 非挂死）。**send 即 take**（§9 A6-b）：随行 handle
 //! 在 send 成功即迁出本表——SUBMIT/PREPARE 各需 fresh dup，RELEASE 应答
 //! 随行归还的别名 handle 须即关。
@@ -61,6 +63,7 @@ use berry_sys::{
     berry_vmo_commit, berry_vmo_create, Handle, BERRY_ERR_AGAIN, BERRY_ERR_BUSY,
     CLOCK_MONOTONIC, RIGHT_READ, RIGHT_TRANSFER, RIGHT_WRITE, SIGNAL_READABLE, SIGNAL_WRITABLE,
 };
+use core::sync::atomic::{AtomicU16, Ordering};
 use std::process::exit;
 
 // 链接种子（guifbd 同款）：rlib/LTO 按需保留——无引用则 berry-libc 的 crt0
@@ -68,7 +71,7 @@ use std::process::exit;
 #[used]
 static CRT0_SEED: unsafe extern "C" fn() = berry_libc::berry_crt0_anchor;
 
-/// RPC 收侧 READABLE 帽（fsclient `TIMEOUT_NS` 同值 10s——A6-a 形态：死法
+/// RPC 收侧 READABLE 帽（A6-a 形态：死法
 /// = FAIL loud 非挂死，smoke 侧标记缺失兜底）。
 const RPC_CAP_NS: u64 = 300 * 1_000_000_000;
 
@@ -97,11 +100,39 @@ const PARTIAL_ENVELOPE: bool = true;
 /// 位；页对齐（vmar_map 口径）。
 const FRAME_VA: usize = 0x5100_0000;
 
-/// FAIL loud 收口：诊断行（stderr = console 发端）+ exit(1)——svcmgr 阻塞
-/// reap 收非零码打 eco 行；`GFX ok` 缺失 = smoke-image FAIL 兜底。
+/// 本程序建下的那扇窗的窗口号（0 = 没有在册的窗）：CREATE 应答那一刻记入，
+/// 此后每一条退场路（`fail`、正常收尾、panic 钩子）都从这里取号销窗，不靠
+/// `main` 的局部变量。
+static OWNED_WIN: AtomicU16 = AtomicU16::new(0);
+
+/// FAIL loud 收口：诊断行（stderr = console 发端）→ 销掉自己建下的窗（见
+/// [`destroy_owned_win`]，尽力而为、不拦退场）→ exit(1)——svcmgr 阻塞 reap
+/// 收非零码打 eco 行；`GFX ok` 缺失 = smoke-image FAIL 兜底。
 fn fail(what: &str) -> ! {
     eprintln!("gfxdemo: {what}");
+    destroy_owned_win();
     exit(1)
+}
+
+/// 尽力而为销掉本程序建下的窗（退场路上唯一的销窗口，`fail`、正常收尾与
+/// panic 钩子三处共用）：先取走窗口号再发请求——本趟无论成败窗口号都已清
+/// 零，再进来即空操作，销窗自己的失败不会绕回 `fail` 再销一遍；运输走
+/// [`rpc_try`] 而非 [`rpc`]，错码、超时与非 OK 应答都只打一行诊断，不进
+/// `fail`、不拦退场。
+fn destroy_owned_win() {
+    let wid = OWNED_WIN.swap(0, Ordering::SeqCst);
+    if wid == 0 {
+        return;
+    }
+    let mut req = [0u8; 256];
+    let mut rep = [0u8; 256];
+    let mut rhs = [0 as Handle; 8];
+    let m = gp::encode_wm_destroy_req(&mut req, wid);
+    match rpc_try(wm_cli_h(), &req[..m], &[], &mut rep, &mut rhs) {
+        Ok((n, _)) if gp::parse_status_rep(&rep[..n]) == Some(gp::ST_OK) => {}
+        Ok(_) => eprintln!("gfx: wm destroy id={wid} st={}", rep[0]),
+        Err(e) => eprintln!("gfx: wm destroy id={wid} {e}"),
+    }
 }
 
 /// now = clock_read；失败按 0 → deadline 即刻到期 = fail-fast（fsclient
@@ -138,19 +169,21 @@ fn record(r: Result<(), CmdError>, what: &str) {
     }
 }
 
-/// 严格串行 RPC 单趟（fsclient `fs_rpc` 同形；本程序单发单收、exit 即终，
-/// 无会话毒化面）。发送侧：-EBUSY → 阻塞等 WRITABLE（10s 帽重臂，雷 2
-/// 纪律不自旋；send 原子性——EBUSY/错码时随行 handle 零迁移）。收侧：空
-/// 队 -EAGAIN → 阻塞等 READABLE（`RPC_CAP_NS` 帽）。返回 `(应答长, 随行
-/// handle 数)`；`rhs` 出参 = 重挂本表的应答随行 handle（RELEASE 归还别名
-/// / PREPARE fence）。
-fn rpc(
+/// 严格串行 RPC 单趟的运输核（fsclient `fs_rpc` 同形；本程序单发单收、exit
+/// 即终，无会话毒化面）：错码与超时原样上抛（文案即 `rpc` 收口前的诊断文
+/// 案），死法由调用方定——`rpc` 交给 `fail`，退场路上的销窗只打一行诊断。
+/// 发送侧：-EBUSY → 阻塞等 WRITABLE（`RPC_CAP_NS` 帽重臂，雷 2 纪律不自
+/// 旋；send 原子性——EBUSY/错码时随行 handle 零迁移）。收侧：空队 -EAGAIN
+/// → 阻塞等 READABLE（`RPC_CAP_NS` 帽）。成功返回 `(应答长, 随行 handle
+/// 数)`；`rhs` 出参 = 重挂本表的应答随行 handle（RELEASE 归还别名 / PREPARE
+/// fence）。
+fn rpc_try(
     ch: Handle,
     req: &[u8],
     attach: &[Handle],
     rep: &mut [u8; 256],
     rhs: &mut [Handle; 8],
-) -> (usize, usize) {
+) -> Result<(usize, usize), String> {
     let (hptr, hn) = if attach.is_empty() {
         (core::ptr::null(), 0)
     } else {
@@ -163,14 +196,14 @@ fn rpc(
             break;
         }
         if s != BERRY_ERR_BUSY {
-            fail(&format!("rpc send err={s}"));
+            return Err(format!("rpc send err={s}"));
         }
         if deadline == 0 {
             deadline = now() + RPC_CAP_NS;
         }
         let mut obs = 0u64;
         if berry_object_wait_one(ch, SIGNAL_WRITABLE, deadline, &mut obs) != 0 {
-            fail("rpc send wait timeout");
+            return Err("rpc send wait timeout".to_string());
         }
         deadline = 0; // 重臂（命中后仍满则续等——公平排队）
     }
@@ -181,17 +214,31 @@ fn rpc(
         let s = berry_channel_recv(ch, rep.as_mut_ptr(), &mut nb, rhs.as_mut_ptr(), &mut nh);
         if s == 0 {
             if nb == 0 {
-                fail("rpc empty reply");
+                return Err("rpc empty reply".to_string());
             }
-            return (nb, nh);
+            return Ok((nb, nh));
         }
         if s != BERRY_ERR_AGAIN {
-            fail(&format!("rpc recv err={s}"));
+            return Err(format!("rpc recv err={s}"));
         }
         let mut obs = 0u64;
         if berry_object_wait_one(ch, SIGNAL_READABLE, now() + RPC_CAP_NS, &mut obs) != 0 {
-            fail("rpc reply timeout 10s");
+            return Err("rpc reply timeout 300s".to_string());
         }
+    }
+}
+
+/// [`rpc_try`] 的 FAIL loud 形：运输错码与超时走 `fail` 收口。
+fn rpc(
+    ch: Handle,
+    req: &[u8],
+    attach: &[Handle],
+    rep: &mut [u8; 256],
+    rhs: &mut [Handle; 8],
+) -> (usize, usize) {
+    match rpc_try(ch, req, attach, rep, rhs) {
+        Ok(r) => r,
+        Err(e) => fail(&e),
     }
 }
 
@@ -232,6 +279,118 @@ fn panel_caps(hw: Handle) -> gp::PanelCapsRep {
 /// 现行档便捷读（k4 既有口径）。
 fn caps_cur_hz(hw: Handle) -> u16 {
     panel_caps(hw).current_hz
+}
+
+/// A6 加速档的期望读数（Tiered 表内 120 档；服务端 boost 目标是
+/// `BOOST_HZ` 落进全局区间后的档）。
+const ARB1_EXPECT_HZ: u16 = 120;
+/// A6 加速档至多读几回。第一回之外的都是「上一回读晚了」的续读：要续读，得
+/// 上一回的读回离补脉冲满了一个可观测窗（或两个脉冲之间隔了一个窗）——那一跳
+/// 被拖了一点五秒以上；连着三回都这样，这一靴慢到验不了，照旧红。三回的请求
+/// 加起来十秒上下，远在冒烟给这一靴的 360 秒之内。
+const ARB1_TRIES: usize = 3;
+
+/// 量时长用的钟：读不到就当死路（[`now`] 的 0 回落只服务超时帽，量出来的时长
+/// 会错——时钟坏了会记成「读晚了」）。
+fn clock() -> u64 {
+    let t = now();
+    if t == 0 {
+        fail("clock");
+    }
+    t
+}
+
+/// 发一个输入脉冲。量时长的时刻由调用方在发之前取（[`clock`]）——从应答起算会把窗沿
+/// 往后挪一个回程时延，读回与脉冲的处理时刻就都对不上了。
+fn arb1_pulse(hw: Handle, req: &mut [u8; 256], rep: &mut [u8; 256], rhs: &mut [Handle; 8], what: &str) {
+    let m = enc_req(gp::encode_present_req(req, &gp::PresentReq::InputPulse));
+    expect_ok(hw, &req[..m], &[], rep, rhs, what);
+}
+
+/// A6 加速档读回（刀3 仲裁活证面第一段）：发一个输入脉冲 → 过两个拍点（切档
+/// 生效窗）→ 读回现行档，读到 [`ARB1_EXPECT_HZ`] 才算过。
+///
+/// 这一段的面板状态自己会到期：加速窗一过就起降档驻留，最迟
+/// `gp::arbiter::A6_OBSERVE_NS` 之后回降档。探针的进度却是处理器时间：官方
+/// 形的靴（只有 ramfb、演示面开着）里，单核软件模拟上这条经 wmd 中继的请求链
+/// 一跳要走三百到八百毫秒，演示面的活性矩阵与 console 字母流还一直在跑；两个
+/// 拍点加读回被拖过那个窗时，读到的别的档是「面板按设计回降了」，不是「加速
+/// 没起作用」（2026-11-30、12-01 两次实抓：`sw hz=120 src=boost` 之后紧跟
+/// `sw hz=60 src=dwell`，然后 `arb1 hz=60 expect=120`）。演示面关掉、带显示设备的
+/// 靴法里这一读只要 30 毫秒（差着两个变量，不是单变量对照）。所以每一回是「两个
+/// 拍点 → 补一个脉冲 → 读回」：
+///
+/// - **落地看得见**（第一回）：第二个等拍的应答带着这一拍的面板周期，它是 120
+///   的周期才算过——读回再晚、补脉冲再起臂，也替不了它。它验的不是「脉冲之后
+///   恰两拍」：第一个等拍的请求要等脉冲的应答回来才发出，官方形下到服务端已是
+///   十几二十拍之后，所以上界是一个请求往返。咬得住的是「第一个脉冲没起臂」与
+///   「落地慢过一个请求往返」；慢一拍到慢十拍咬不住（那一族由软面板的宿主测试
+///   钉着）。第一个脉冲发出到这个拍点应答不足一个可观测窗时它才作数（过了窗，
+///   面板可能已经回降过）；那时这一条验不了，交给下面两条。
+/// - **补的脉冲**让加速窗重新起算：面板在加速档时它是空操作（裁决 Stay，不出
+///   切换行、不重发生效窗）；降到别的档的切档在途时它把那次切档撤回（打一行
+///   `keep` 行，面板原地不动）；升档在途时它是空操作（裁决档已是 120）；回了别的
+///   档时它是重新升档。读回那一跳由它重开的窗护着。
+/// - **读回按两个时长分判**（判法单源 `gp::arbiter::a6_read_class`）：上一个
+///   脉冲发出到这一个脉冲应答、这一个脉冲发出到读回，都不足可观测窗时这一读
+///   有效，读到别的档就是仲裁没把面板切上去——直接红，行形不变
+///   （`arb1 hz=<hz> expect=120`）。别的情况下读到别的档，这一读不作数，打一行
+///   `gfx: arb1 late hz=<hz> try=<第几回> arm=<ms>ms read=<ms>ms`，接着再读一回
+///   （下一回的两个拍点让这一次补脉冲的升档落地）。至多 [`ARB1_TRIES`] 回，回回
+///   都不作数才红，行尾多带 `late tries=…`。
+/// - 读到期望档一律算读到，读晚了也算。
+///
+/// 读到时打 `gfx: arb1 hz=<hz> try=<第几回> t=<从第一个脉冲到读回的毫秒数>`：
+/// 以后看串口分得清是一回读到还是续读才读到，也量得出这一读有多慢。
+fn arb1_boost(hw: Handle, req: &mut [u8; 256], rep: &mut [u8; 256], rhs: &mut [Handle; 8]) {
+    let want_ns = gp::softpanel::period_of(ARB1_EXPECT_HZ);
+    let t_first = clock();
+    arb1_pulse(hw, req, rep, rhs, "input pulse");
+    let mut t_prev = t_first;
+    let mut last_hz = 0u16;
+    let mut last_arm = 0u64;
+    let mut last_read = 0u64;
+    for try_no in 1..=ARB1_TRIES {
+        let _ = vb_point(hw);
+        // 第二个拍点取三元组：这一拍的 refresh 就是面板此刻的周期。
+        let (_seq, _ts, refresh_ns) = vb_timing_point(hw);
+        let t_tick = clock();
+        if try_no == 1
+            && t_tick.saturating_sub(t_first) < gp::arbiter::A6_OBSERVE_NS
+            && u64::from(refresh_ns) != want_ns
+        {
+            fail(&format!("arb1 refresh={refresh_ns}ns tick=2 expect={want_ns}"));
+        }
+        let t_send = clock();
+        arb1_pulse(hw, req, rep, rhs, "input pulse 2");
+        let t_reply = clock();
+        let hz = caps_cur_hz(hw);
+        let t_read = clock();
+        let arm = t_reply.saturating_sub(t_prev);
+        let read = t_read.saturating_sub(t_send);
+        match gp::arbiter::a6_read_class(arm, read, hz, ARB1_EXPECT_HZ) {
+            gp::arbiter::A6Read::Boost => {
+                let t = t_read.saturating_sub(t_first) / 1_000_000;
+                println!("gfx: arb1 hz={hz} try={try_no} t={t}ms");
+                return;
+            }
+            gp::arbiter::A6Read::Miss => fail(&format!("arb1 hz={hz} expect={ARB1_EXPECT_HZ}")),
+            gp::arbiter::A6Read::Late => {
+                let arm_ms = arm / 1_000_000;
+                let read_ms = read / 1_000_000;
+                println!("gfx: arb1 late hz={hz} try={try_no} arm={arm_ms}ms read={read_ms}ms");
+                t_prev = t_send;
+                last_hz = hz;
+                last_arm = arm;
+                last_read = read;
+            }
+        }
+    }
+    fail(&format!(
+        "arb1 hz={last_hz} expect={ARB1_EXPECT_HZ} late tries={ARB1_TRIES} arm={}ms read={}ms",
+        last_arm / 1_000_000,
+        last_read / 1_000_000
+    ))
 }
 
 /// VBLANK_WAIT 单趟——等一个拍点（返回 seq；刀3 切档生效窗 = request 后
@@ -401,6 +560,14 @@ fn resid_p99(dts: &[u64], period: u64) -> (u64, u64) {
 }
 
 fn main() {
+    // —— panic 也是一条退场路（本 crate panic=abort，钩子先于 abort 跑）：建窗
+    // 之后任何 panic 都先销掉自己建下的窗，再交给缺省钩子打原诊断。
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        destroy_owned_win();
+        default_hook(info);
+    }));
+
     // —— 降级门：wm 客户端端未交付（rootfs 相 wmd 随 fb 探测门不被拉起
     // → 本程序不被拉起；bsh 手跑无 extras）→ 一行诊断 + exit(0)（netd
     // 双门先例同款——非错误面，`gfx: wm absent` 永不进 MARKERS）。present/
@@ -455,6 +622,9 @@ fn main() {
         Some(id) if id != 0 => id,
         _ => fail(&format!("wm create ack bad st={}", rep[0])),
     };
+    // 建窗成功这一刻记入退场路的销窗面：从这一行起到退场，任何一条退场路
+    // 都先经 destroy_owned_win 销窗。
+    OWNED_WIN.store(wid, Ordering::SeqCst);
 
     // ③ SET(GEOM)：同几何回写（20B 掩码式定长——masked-out 槽位 vis/z
     // 仍编码合法值：「编什么收什么」，Q17）；成功形 1B OK。
@@ -802,18 +972,12 @@ fn main() {
     expect_ok(hw, &req[..m], &[], &mut rep, &mut rhs, "vote neutral");
 
     // (a) A6 触摸加速：脉冲 → 服务端即时 `sw hz=120 src=boost`；拍点过
-    // 2 个 = 生效窗提交 → caps 断言 120。
-    let m = enc_req(gp::encode_present_req(&mut req, &gp::PresentReq::InputPulse));
-    expect_ok(hw, &req[..m], &[], &mut rep, &mut rhs, "input pulse");
-    let _ = vb_point(hw);
-    let _ = vb_point(hw);
-    let hz1 = caps_cur_hz(hw);
-    if hz1 != 120 {
-        fail(&format!("arb1 hz={hz1} expect=120"));
-    }
-    println!("gfx: arb1 hz={hz1}");
-    // boost 窗尾让净（500ms 帽 + 100ms 裕）——否则 (b) 的降档驻留锚点被
-    // boost 目标期顶住（A5 同向换目标即重锚），时序测算失据。
+    // 2 个 = 生效窗提交 → caps 断言 120。读回的判法、补脉冲与读晚了的续读见
+    // [`arb1_boost`]。
+    arb1_boost(hw, &mut req, &mut rep, &mut rhs);
+    // boost 窗尾让净（500ms 帽 + 100ms 裕，从 arb1 最后一个脉冲算起——读回那
+    // 一跳已经先过了一段）——否则 (b) 的降档驻留锚点被 boost 目标期顶住（A5
+    // 同向换目标即重锚），时序测算失据。
     sleep_ns(600_000_000);
 
     // (b) A5 降档驻留：Maintenance 票 pref=30 → 服务端 1s 驻留（客户端睡
@@ -1585,18 +1749,17 @@ fn main() {
 
     // 客户端全链断言过（服务端真值 GFXF ok n= 由 guifbd 首呈现时打出）
     // ——结构性恰一次：svcmgr 单次预拉 + 阻塞 reap + 单 println。打在销窗
-    // 之前：销窗 RPC 传输失败走 rpc→fail 收口，不得连带扣住本标记。
+    // 之前：本标记只证断言链，销窗是退场清理（尽力而为、不进 fail），顺序
+    // 上仍先打标记再清理。
     println!("GFX ok");
 
     // —— DESTROY（wm 域四步之尾：本程序建的全屏 APP 层窗随进程退场显式
     //    销毁——本程序走 wm_srv 非 apps 通道，svcmgr 无 `destroy_owned` 死亡
-    //    对账兜底；不销 = 幽灵窗常驻窗口表，launcher `on_covered_tap` 把此后
-    //    每一击都当「覆盖态收盖」吞掉（桌面点击无反应），且 recents/back 的
-    //    APP 层判据全部被它污染）。失败不拦退场——打诊断行即可。
-    let m = gp::encode_wm_destroy_req(&mut req, wid);
-    let (n, _) = rpc(hw, &req[..m], &[], &mut rep, &mut rhs);
-    if gp::parse_status_rep(&rep[..n]) != Some(gp::ST_OK) {
-        eprintln!("gfx: wm destroy id={} st={}", wid, rep[0]);
-    }
+    //    对账兜底；不销 = 幽灵窗常驻窗口表，启动器的前台真值（协议单源
+    //    `wm_foreground_app`：表里有可见的非桌面 APP 层窗）从此恒真，内容带
+    //    的每一击都被前台门整击吞掉——桌面看得见、点不动，recents/back 的
+    //    APP 层判据也全被它污染）。与 fail 路同一个出口 destroy_owned_win：
+    //    尽力而为、不拦退场——打诊断行即可。
+    destroy_owned_win();
     exit(0);
 }

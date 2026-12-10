@@ -14,13 +14,23 @@
 //! 排水窗口被占优者垄断 = 长跑饱和下结构性饿死（雷 2，`user.rs` 八站点
 //! 同款修法）；阻塞者经 recv 侧 `wake_matching` 公平分槽。分片 ≤192B
 //! （channel inline 帽 256）。
+//!
+//! **非 BUSY 即弃（F182，2026-11-24）**：`channel_send` 返 `-EBADSTATE`（对端
+//! DEAD——391ba2c6 令牌永生刀起）、`-EFAULT`（调用方
+//! 缓冲不可访问）、`-EBADF`（句柄无效，含 env 块破缺的 console=0）等一律放弃
+//! 本次写并回报 errno（EPIPE / EFAULT / EIO）——重试在这些错误上无出路，形态
+//! 是热自旋（写者从睡等退化为永久占满时间片，直到重启）。EPIPE 另按 POSIX 发
+//! SIGPIPE：默认动作终止（141）；SIG_IGN 或 handler（Rust std 启动即 SIG_IGN）
+//! 则写者得 -1/EPIPE。对端 DEAD 由内核 `sys_channel_send` 先于满检判读：
+//! 读端退出且其句柄表排空之后，写者至多睡等一个 10s 帽即得 EPIPE；读端
+//! 句柄尚未排空的那一窗里队满仍走上面的 EBUSY 睡等。
 
 use core::ptr;
 
 use berry_fsclient::AliasTable;
 use berry_sys::{berry_channel_recv, berry_channel_send, berry_clock_read,
-                berry_object_wait_one, BERRY_ERR_BUSY, CLOCK_MONOTONIC, SIGNAL_READABLE,
-                SIGNAL_WRITABLE};
+                berry_object_wait_one, BERRY_ERR_BAD_STATE, BERRY_ERR_BUSY, BERRY_ERR_FAULT,
+                CLOCK_MONOTONIC, SIGNAL_READABLE, SIGNAL_WRITABLE, Status};
 
 use crate::{c_char, c_int, c_long, c_void, size_t, ssize_t, FILE};
 
@@ -29,8 +39,9 @@ static mut STDIN_H: u32 = 0; // d-3b 预留（env 块 handles[1]；read 面随�
 // A-2/P6：env 块 extras 四槽（gift[4..] 位）——extras[0] = rootfs VMO
 // READ dup（bsh）或 P6 A-1 第三/四位（fsmgr 得服务端端 `gift2_h()`、bsh
 // 得 fs 客户端端 `fs_h()`——同槽两位经 spawn 侧的 gift 排布区分，见
-// berry-exec 注）；A2-3 第三位 = netd 服务端端（bsh EVS 自验——
-// `netd_h()`）；GUI-4 段② 第四位 = input 客户端端（bsh `inputpoll`——
+// berry-exec 注）；A2-3 第三位 = netd 服务端端 NET_A dup（socket ABI 与
+// bsh EVS 自验——登记入口取 `netd_cli_h()`，裸共享端 `netd_h()`）；GUI-4
+// 段② 第四位 = input 客户端端（bsh `inputpoll`——
 // `input_h()`）；GUI-2 段③ 起 extras 首/次位再挂 gfxdemo 的 present/hdi
 // 客户端端（`present_h()`/`hdi_h()`）、第三/四位再挂 guifbd 的 present/
 // hdi 服务端端（`present_srv_h()`/`hdi_srv_h()`）；GUI-5 起首位再产两枚
@@ -85,13 +96,18 @@ pub static mut BERRY_ARGV: *const *const c_char = ptr::null();
 /// 子侧两收：首收解析 argv 落 static 后返回 argc（argv 基址经
 /// `BERRY_ARGV` 交汇编）；尾随第二收（同窗复用 blob/hs）探测 env 消息
 /// ——非阻塞，返非 0（-EAGAIN = 产侧确定未发；其余错误码同桶防御）→
-/// 空环境继续 boot（env 非生存面不杀进程——与 argv 破缺 argc=0 自旋死
-/// 语义分档：argv 破缺 loud、env 缺席合法形）；返 0 → NUL 串逐项解析
+/// 空环境继续 boot（env 非生存面不杀进程；argv 破缺也不再是 loud 对静默
+/// 的分档：libc 写返 -1 加 EIO——Rust std 程序的 `println!` 与
+/// `write().unwrap()` 在首次打印即 panic，`panic = abort` 下退 134，只有
+/// 自查写返回值的程序才跑完，可观察面只剩标记缺失——env 缺席仍是合
+/// 法形）；返 0 → NUL 串逐项解析
 /// （无 '=' 项跳过）落 `ENV_STR`/`ENV_PTR`（16 项帽＋NULL 终结、整项
 /// 或零项截断同律），`environ` 恒置位＝`ENV_PTR` 基指针（空表 = 合法
 /// NULL 终结数组——post-boot environ 永非 NULL 不变式）。
-/// 协议破缺（首收失败/无 handle）→ argc=0 + console=0：后续任何打印在
-/// handle 0 上自旋死 → 标记缺失 = smoke FAIL 兜底（loud 不静默）。
+/// 协议破缺（首收失败/无 handle）→ argc=0 + console=0：后续任何打印 libc
+/// 返 -1 加 EIO（F182 起不再自旋死）——Rust std 程序的 `println!` 在首次
+/// 打印即 panic，`panic = abort` 下零输出退 134；只有自查写返回值的程序
+/// 才静默跑完，标记缺失 = smoke FAIL 兜底。
 #[no_mangle]
 pub extern "C" fn berry_libc_boot(env: u32, sp0: usize) -> c_int {
     unsafe {
@@ -139,6 +155,9 @@ pub extern "C" fn berry_libc_boot(env: u32, sp0: usize) -> c_int {
         if nh >= 8 {
             GIFT_H[5] = hs[7]; // GUI-4 段②：input 端（svcmgr 预拉分种）
         }
+        // fs 私有应答通道刀：把自身 Process 句柄登记给 fs 客户端——写请求随行
+        // 带它的一份副本，fsmgr 据此认写事务的主人死活（未交付 = 0，照登）。
+        berry_fsclient::set_self_proc(GIFT_H[2]);
         // argv 解析：NUL 分隔字节串逐个拷进名区、记指针。
         let (mut argc, mut i, mut o) = (0usize, 0usize, 0usize);
         while i < nb && argc < 16 {
@@ -165,13 +184,16 @@ pub extern "C" fn berry_libc_boot(env: u32, sp0: usize) -> c_int {
         BERRY_ARGV = ARGV_PTR.as_ptr();
         // processargs v1.1 第二收（env 消息）：argv 解析落位后同窗复用
         // （blob/hs）探测——空队 -EAGAIN = 产侧确定未发（bsh run/管道/
-        // run_capture 三产点已接真值、其余 spawn 点空导出集不发送；空队
+        // run_capture 四产点已接真值、其余 spawn 点空导出集不发送；空队
         // recv 纯查询、内核队列状态与产侧发送序逐字节恒等零漂；environ
         // 指空 NULL 终结
         // 数组，std::env::vars_os 首项即停零行、getenv 扫零项恒 NULL，
         // uu env 无命令面输出与旧桩逐字节同）；其余错误码同桶防御降级空
-        // 环境（env 非生存面不杀进程——argc=0 自旋死是 argv 破缺的 loud
-        // 档，env 缺席是合法形，语义分档）。
+        // 环境（env 非生存面不杀进程——argv 破缺同样不再有 loud 死法：
+        // libc 写返 -1 加 EIO，Rust std 程序的 `println!` 首次打印即
+        // panic、`panic = abort` 下退 134，只有自查写返回值的程序才跑完，
+        // 可观察面只剩标记缺失；env 缺席是合法形，两者不再是 loud 对静默
+        // 的分档）。
         nb = blob.len();
         nh = hs.len();
         if berry_channel_recv(env, blob.as_mut_ptr(), &mut nb, hs.as_mut_ptr(), &mut nh) == 0 {
@@ -225,10 +247,23 @@ pub extern "C" fn berry_libc_park_after_main(code: c_int) -> ! {
 /// svcmgr 收到 EOF 才知输出终了（确定性验收，不赌超时）；对真 console 端
 /// （stdhello 等）只是 0 字节消息，console 排水写 0 字节无扰。满队阻塞等
 /// WRITABLE（`console_write` 同款，A-2 修订——自旋是雷 2 形态）；其余错误
-/// 码放弃（协议破缺面自有更 loud 的死法）。
+/// 码放弃——协议破缺面没有更响的兜底，EOF 补发静默失败（对端 DEAD、句柄
+/// 无效时重发恒错，原地重试是热自旋）。
+///
+/// 共享 stdout 端的进程不发（环境变量 [`STDOUT_EOF_MUTE_KEY`] 取值恰为
+/// `1`）：bsh 以 `&` 起的后台作业拿的是壳自己的 stdout 端，那个端有三形。
+/// 内核 console（串口控制台下的交互壳）：零长消息无人当 EOF 读，本就无扰。
+/// 祖壳的采集对（前台子壳 `bsh 脚本` 的后台作业）：后台作业自退时的 EOF
+/// 会被祖壳当成本命令输出的终了——其后子壳的输出全丢，子壳还得在回收前
+/// 置等待帽内退完，否则被收杀。berry-term 的采集对（GUI 终端里的常驻
+/// bsh）：帧循环把零长消息当子壳退出，后台作业一自退终端就误判 `bsh
+/// exited`、杀掉重生。零长消息分不出写者，只能在写侧不发（bsh 清偿刀
+/// F219）。两条契约边界：静默是 environ 属性、不看 stdout 是谁——继承了
+/// 标记又给自己的子进程挂私有采集对的程序须自行 unsetenv，否则那个读者
+/// 等不到 EOF；清环境（如 `env -i`）即解除静默。
 pub fn send_stdout_eof() {
     let h = unsafe { CONSOLE_H };
-    if h == 0 {
+    if h == 0 || stdout_eof_muted() {
         return;
     }
     let z = 0u8;
@@ -249,6 +284,82 @@ pub fn send_stdout_eof() {
         let _ = berry_object_wait_one(h, SIGNAL_WRITABLE, deadline, &mut obs);
         deadline = 0;
     }
+}
+
+/// stdout 端 EOF 的静默标记：环境变量名（静态 NUL 结尾字节串）。取值恰为
+/// `1` 时 [`send_stdout_eof`] 不发；缺席或其余值照发。bsh 给后台作业的环境
+/// 带它（`user/bins/bsh/src/main.rs` 的 `exec_bg_items`）。
+pub const STDOUT_EOF_MUTE_KEY: &[u8] = b"BERRY_NO_STDOUT_EOF\0";
+
+/// 向后兼容旧版 stdout 端 EOF 静默环境变量名（静态 NUL 结尾字节串）。
+pub const LEGACY_STDOUT_EOF_MUTE_KEY: &[u8] = b"BERRYOS_NO_STDOUT_EOF\0";
+
+/// [`STDOUT_EOF_MUTE_KEY`] 或 [`LEGACY_STDOUT_EOF_MUTE_KEY`] 是否取值恰为 `1`。
+fn stdout_eof_muted() -> bool {
+    // SAFETY: 键是静态 NUL 结尾字节串；getenv 只读（ENV_PTR 线性扫，命中返
+    // 值内指针，指向 NUL 结尾的静态区字节），每项末字节位置恒有 NUL 或整项
+    // 边界，撕裂态下最远停在 ENV_STR 内。与另一线程的 setenv 重建并发属
+    // POSIX 未定义的 getenv/setenv 并发类，同既有 getenv 调用面；本仓纪律
+    // 面（unwrap、expect、切片、索引）零新增。
+    unsafe {
+        let is_one = |key: &[u8]| {
+            let v = crate::stubs::getenv(key.as_ptr() as *const c_char);
+            !v.is_null() && *v == b'1' && *v.add(1) == 0
+        };
+        is_one(STDOUT_EOF_MUTE_KEY) || is_one(LEGACY_STDOUT_EOF_MUTE_KEY)
+    }
+}
+
+/// 系统字库的字节。拉起方（svcmgr 的 fontgift）在进程启动之前把一枚全系统共享的只读 VMO
+/// 映射进了本进程——字库在前、系统符号包在后——并用两个环境变量 `BERRY_FONT_VA` 与
+/// `BERRY_FONT_LEN` 告知字库那一段的范围。没有这两个变量（拉起方没给、或者不是图形进程）、
+/// 值不成一个页对齐的非空范围，都返 `None`——调用方照点阵画文字。
+pub fn system_font_bytes() -> Option<&'static [u8]> {
+    mapped_env(b"BERRY_FONT_VA\0", b"BERRY_FONT_LEN\0", 4 << 20)
+}
+
+/// 系统符号包的字节（全系统一份的界面符号，`tools/gensymbols.py` 的产物）。它接在字库
+/// VMO 里字库的后面，范围由 `BERRY_SYMBOLS_VA` 与 `BERRY_SYMBOLS_LEN` 告知。没有这两个
+/// 变量（系统盘里没有符号包、拉起方没给）、值不成一个页对齐的非空范围，都返 `None`——
+/// 调用方照旧：约定图标号不画。
+pub fn system_symbol_pack() -> Option<&'static [u8]> {
+    mapped_env(b"BERRY_SYMBOLS_VA\0", b"BERRY_SYMBOLS_LEN\0", 256 << 10)
+}
+
+/// 环境变量给的一段只读映射（地址与长度各一个十进制变量）：页对齐、非空、不超过 `max` 才算数。
+fn mapped_env(va_name: &[u8], len_name: &[u8], max: usize) -> Option<&'static [u8]> {
+    const PAGE: usize = 4096;
+    let va = env_usize(va_name)?;
+    let len = env_usize(len_name)?;
+    if va == 0 || va % PAGE != 0 || len == 0 || len > max {
+        return None;
+    }
+    // SAFETY: 范围由拉起方在进程启动前映射并填好，进程终身有效；这里起只读。
+    Some(unsafe { core::slice::from_raw_parts(va as *const u8, len) })
+}
+
+/// 环境变量取十进制正整数：没有、空、带非数字字符、溢出都返 `None`。
+fn env_usize(name: &[u8]) -> Option<usize> {
+    // SAFETY: `name` 以 NUL 结尾（调用点的字面量）；`getenv` 返回的串属 libc 的环境表，
+    // 只读、以 NUL 结尾、进程终身有效。本库的 `c_char` 恒为 u8（宿主测试面上与
+    // `core::ffi::c_char` 不是同一个类型）。
+    let v = unsafe {
+        let p = crate::stubs::getenv(name.as_ptr() as *const crate::c_char);
+        if p.is_null() {
+            return None;
+        }
+        core::ffi::CStr::from_ptr(p as *const core::ffi::c_char).to_bytes()
+    };
+    if v.is_empty() || v.len() > 20 {
+        return None;
+    }
+    v.iter().try_fold(0usize, |acc, &d| {
+        if d.is_ascii_digit() {
+            acc.checked_mul(10)?.checked_add(usize::from(d - b'0'))
+        } else {
+            None
+        }
+    })
 }
 
 /// env 块 handles[1] 的 stdin 通道端（C-4b Ctrl-C 杀链消费：bsh 前台等待
@@ -416,14 +527,29 @@ pub fn wm_push_srv_h() -> u32 {
 }
 
 /// env 块 extras[2]（gift[6] 位）访问器（A2-3：netd 服务端端 NET_A dup——
-/// svcmgr 拉起 bsh 时随 extras 第三位交付，bsh 的 EVS 自验（echo server）
-/// 经它发 berry-netdproto RPC；0 = 未交付 = 无 vnet 链（EFI 路/裸跑），
-/// EVS 静默跳过）。GUI-2 段③ 起与 [`present_srv_h`] 同槽不同名（第三位
-/// 对 bsh 承载 netd 端 / 对 guifbd 承载 present 服务端端——多产面惯例
-/// 回填 extras[0]/[1]）。
+/// svcmgr 拉起 bsh 时随 extras 第三位交付；0 = 未交付 = 无 vnet 链
+/// （EFI 路/裸跑），socket ABI 与 EVS 静默跳过）。私有应答通道 1b 起
+/// 这一端是**共享端**：全系统同一条请求队列与应答队列，两个用途——
+/// 登记入口（socket ABI 路径的 RPC 壳经它发 ATTACH——端点选择在 net.rs 的
+/// `netd_ep`，即公开面 [`netd_cli_h`] 的取值体）与旧客户端（不经 libc
+/// socket ABI 的裸 RPC 方、回退态进程）的共享收发端；「netd 在席」的门
+/// （`netd_h() != 0`）也只看它。GUI-2 段③ 起与
+/// [`present_srv_h`] 同槽不同名（第三位对 bsh 承载 netd 端 / 对 guifbd
+/// 承载 present 服务端端——多产面惯例回填 extras[0]/[1]）。
 pub fn netd_h() -> u32 {
     // SAFETY: 只读；唯一写点在 crt0 `berry_libc_boot`（先于 main）。
     unsafe { GIFT_H[4] }
+}
+
+/// netd 端点句柄（私有应答通道 1b）：[`netd_h`] 在席时登记已决出后该用
+/// 的句柄——登记成功返私有客户端端，回退态返共享端（即 [`netd_h`]）；
+/// [`netd_h`] 为 0（无 netd gift）返 0。首次调用就地登记（阻塞至 ATTACH
+/// 应答或登记帽），所以取到句柄时端点已决出：登记成功的话此后的应答只
+/// 会是自己的。**只供 netd RPC 路径**（libc socket ABI 内部与 bsh 的 EVS
+/// 自验）：同槽多产面同 [`netd_h`]，非 socket 程序调它会把 ATTACH 发进
+/// 别的通道。真身在 `net.rs`（建制、状态机与诊断），此处同名转发。
+pub fn netd_cli_h() -> u32 {
+    crate::net::netd_cli_h()
 }
 
 /// env 块 extras[2]（gift[6] 位）的同槽访问器（GUI-2 段③：guifbd 的
@@ -519,8 +645,19 @@ pub fn self_vmar_h() -> u32 {
     unsafe { GIFT_H[3] }
 }
 
-/// console 发送：分片 + EBUSY 阻塞等 WRITABLE（见模块头契约，A-2 修订）。
+/// console 发送（尽力面）：结果丢弃——abort/assert 与 SIGABRT 默认终止档的
+/// 诊断行、simbattery 标记行的消费形（终止路径与 best-effort 标记无错误处置
+/// 面）。数据面写者（write/writev/fwrite/fprintf）走 [`console_write_status`]。
 pub fn console_write(bytes: &[u8]) {
+    console_write_status(bytes);
+}
+
+/// console 发送本体：分片 ≤192B 加 EBUSY 阻塞等 WRITABLE（见模块头契约）；
+/// **非 BUSY 错误即放弃本次写**——返回 `(已入队字节数, Some(errno))`，全部
+/// 写完返回 `(bytes.len(), None)`。分片是原子单位（channel_send 单发全有或全
+/// 无）：出错分片整片不入队，其前已入队分片不回滚（POSIX write 部分写语义
+/// ——短计返回，错误留待下一次写报告）。
+pub fn console_write_status(bytes: &[u8]) -> (usize, Option<c_int>) {
     let mut off = 0usize;
     while off < bytes.len() {
         let n = core::cmp::min(192, bytes.len() - off);
@@ -532,9 +669,11 @@ pub fn console_write(bytes: &[u8]) {
                 break;
             }
             if s != BERRY_ERR_BUSY {
-                // -EAGAIN 对 send 不发生；其余错误码（handle 失效等）阻塞
-                // 等也无出路——原地重试（协议破缺面自有更 loud 的死法）。
-                continue;
+                // 非 BUSY：重试无出路——对端 DEAD（-EBADSTATE：读端已全关，
+                // 管道下游早退或父壳关读端）时重发恒错，原地重试是热自旋
+                // （写者从睡等退化为永久占满时间片）；句柄无效、缓冲不可访问
+                // 同理。放弃本次写，errno 交调用方（EPIPE/EFAULT/EIO）。
+                return (off, Some(send_errno(s)));
             }
             // -EBUSY（满）：阻塞等 WRITABLE（10s 帽，醒来/超时都重臂）——
             // 雷 2：自旋者永不出 runqueue，长跑饱和下结构性饿死。
@@ -555,6 +694,27 @@ pub fn console_write(bytes: &[u8]) {
             deadline = 0; // 重臂（命中后若仍满则续等——公平排队）
         }
         off += n;
+    }
+    (bytes.len(), None)
+}
+
+/// `channel_send` 非 BUSY 状态 → errno（F182）：对端 DEAD 映 EPIPE（POSIX
+/// `write` 对无读者管道的钦定码）；缓冲不可访问映 EFAULT；其余（句柄无效
+/// `-EBADF`、权限 `-EACCES`、参数 `-EINVAL` 等结构性不可达面）映 EIO。
+fn send_errno(s: Status) -> c_int {
+    match s {
+        BERRY_ERR_BAD_STATE => crate::EPIPE,
+        BERRY_ERR_FAULT => crate::EFAULT,
+        _ => crate::EIO,
+    }
+}
+
+/// 写侧致命错误的 POSIX 信号面（F182）：仅 EPIPE 发 SIGPIPE——默认动作终止 =
+/// 退出码 141（128 加 SIGPIPE）；SIG_IGN 或 handler（Rust std 启动即 SIG_IGN）
+/// 则照常返回，调用方得 -1/EPIPE。其余 errno 不发信号。
+pub(crate) fn pipe_signal(err: c_int) {
+    if err == crate::EPIPE {
+        crate::signal::raise(berry_signal::SIGPIPE);
     }
 }
 
@@ -626,8 +786,18 @@ fn write_inner(fd: c_int, buf: *const c_void, n: size_t) -> ssize_t {
         return 0;
     }
     let bytes = unsafe { core::slice::from_raw_parts(buf as *const u8, n) };
-    console_write(bytes);
-    n as ssize_t
+    let (w, e) = console_write_status(bytes);
+    match e {
+        None => n as ssize_t,
+        Some(err) => {
+            if w > 0 {
+                return w as ssize_t; // 部分写：短计返回，错误留待下一次写报告
+            }
+            pipe_signal(err);
+            crate::set_errno(err);
+            -1
+        }
+    }
 }
 
 #[no_mangle]
@@ -691,8 +861,16 @@ fn writev_inner(fd: c_int, iov: *const Iovec, cnt: c_int) -> ssize_t {
         let v = unsafe { &*iov.add(i) };
         if v.len > 0 {
             let bytes = unsafe { core::slice::from_raw_parts(v.base as *const u8, v.len) };
-            console_write(bytes);
-            total += v.len as ssize_t;
+            let (w, e) = console_write_status(bytes);
+            total += w as ssize_t;
+            if let Some(err) = e {
+                if total > 0 {
+                    return total; // 部分写：短计返回
+                }
+                pipe_signal(err);
+                crate::set_errno(err);
+                return -1;
+            }
         }
     }
     total
@@ -875,8 +1053,18 @@ pub extern "C" fn fwrite(ptr_: *const c_void, size: size_t, nmemb: size_t, f: *m
         return 0;
     }
     let bytes = unsafe { core::slice::from_raw_parts(ptr_ as *const u8, size * nmemb) };
-    console_write(bytes);
-    nmemb
+    let (w, e) = console_write_status(bytes);
+    match e {
+        None => nmemb,
+        Some(err) => {
+            let items = w / size;
+            if items == 0 {
+                pipe_signal(err);
+                crate::set_errno(err);
+            }
+            items
+        }
+    }
 }
 
 #[no_mangle]

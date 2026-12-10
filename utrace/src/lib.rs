@@ -56,8 +56,8 @@ pub enum TickOutcome {
 /// per-CPU util 槽纯投影（窗口机盒）。
 ///
 /// 三数组与 `sched/src/util.rs` 的 static 一一对应；`N` 默认
-/// [`berry_emface::UTIL_NR_CPU`]（v1 = 2 核）。const 全零构造——
-/// host/ktest/boot 均可静态初始化。
+/// [`berry_emface::UTIL_NR_CPU`]（Wave 2AU 起全域槽宽升 8——现役双核
+/// 直索引零漂移）。const 全零构造——host/ktest/boot 均可静态初始化。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UtilSlots<const N: usize = { berry_emface::UTIL_NR_CPU }> {
     /// 当前 EWMA（0..=1024，PM 读面）——kernel 侧 `UTIL_EWMA`。

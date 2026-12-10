@@ -45,8 +45,18 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from mkapp import Reject, _cpio_entries  # noqa: E402（解码单源：X-3c 4096 垫几何）
-from mkcpio import build_archive  # noqa: E402（单编码器纪律：合成档复用，不长第二套 newc 编码）
+from mkapp import Reject, _cpio_entries, _cpio_entries_typed  # noqa: E402（解码单源：X-3c 4096 垫几何）
+from mkcpio import (  # noqa: E402（单编码器纪律：合成档与链接词法复用，不长第二套）
+    MODE_REG,
+    MODE_SYMLINK,
+    SYMLINK_HOP_MAX,
+    build_archive,
+    build_archive_with_modes,
+    symlink_resolve,
+)
+
+S_IFMT = 0o170000
+S_IFLNK = 0o120000
 
 # ---- python 侧镜像（对账锚点：user/berry-tls/src/lib.rs）----
 # 改本常量/算术必须同步 rust 侧（义务注记双向点名）。
@@ -72,6 +82,14 @@ def tls_place(base: int, cap: int, filesz: int, memsz: int, align: int):
 # ---- cpio newc 解码（单源 = mkapp._cpio_entries，宿主侧唯一解码器；
 #      X-3c 起头+名/数据垫 4096。本地旧 4 垫步进 = 几何第二套，rootfs
 #      垫页化后即撞（build-user 实证），已删）----
+
+
+def parse_cpio_typed(blob: bytes):
+    """newc 归档 → [(name bytes, mode int, data bytes)]；walk 到 TRAILER!!! 即停。"""
+    try:
+        return _cpio_entries_typed(blob)
+    except Reject as e:
+        raise ValueError(f"cpio: {e}") from e
 
 
 def parse_cpio(blob: bytes):
@@ -264,42 +282,81 @@ def census_line(name: str, blob: bytes) -> str:
 
 
 def iter_rootfs(path: str):
-    """rootfs.cpio → [(entry name str, ELF bytes or None)]；app/*.bap 递归。"""
+    """rootfs.cpio → [(entry name str, ELF bytes or None, err str or None, mode int)]；app/*.bap 递归。"""
     with open(path, "rb") as fh:
         blob = fh.read()
-    for name, data in parse_cpio(blob):
+    for name, mode, data in parse_cpio_typed(blob):
         n = name.decode("ascii", "replace")
-        if n.startswith("app/") and n.endswith(".bap"):
+        if n.startswith("app/") and n.endswith(".bap") and (mode & S_IFMT) != S_IFLNK:
             try:
-                inner = parse_cpio(data)
+                inner = parse_cpio_typed(data)
             except ValueError as e:
-                yield (n, None, f"（.bap 解析失败：{e}）")
+                yield (n, None, f"（.bap 解析失败：{e}）", mode)
                 continue
-            for iname, idata in inner:
+            for iname, imode, idata in inner:
                 if iname.startswith(b"bin/"):
-                    yield (f"{n}!{iname.decode('ascii', 'replace')}", idata, None)
+                    yield (f"{n}!{iname.decode('ascii', 'replace')}", idata, None, imode)
         else:
-            yield (n, data, None)
+            yield (n, data, None, mode)
 
 
 def do_check(path: str) -> int:
     fails = []
     n_elf = 0
-    for name, data, err in iter_rootfs(path):
+    n_sym = 0
+    # 第一趟收全归档顶层名表（用于校验 bin/* 符号链接最终必须落到一个合法 ELF）。
+    items = list(iter_rootfs(path))
+    reg_elfs: set[str] = set()
+    symlinks: dict[str, str] = {}
+    for name, data, err, mode in items:
         if err is not None:
             fails.append(f"{name}: {err}")
             continue
+        if (mode & S_IFMT) == S_IFLNK:
+            n_sym += 1
+            try:
+                target = data.decode("utf-8")
+            except UnicodeDecodeError:
+                fails.append(f"{name}: 符号链接目标非 UTF-8")
+                continue
+            if not target or "\x00" in target:
+                fails.append(f"{name}: 符号链接目标空或含 NUL")
+                continue
+            symlinks[name] = target
+            continue
         if data[:4] == b"\x7fELF":
             n_elf += 1
+            reg_elfs.add(name)
             fails += check_elf(name, data)
         elif name.startswith("bin/"):
             fails.append(f"{name}: bin/ 条目非 ELF（头 4 字节 {data[:4]!r}）")
+    # 校验每条 bin/* 符号链接：必须 ≤ SYMLINK_HOP_MAX 跳落到一个真 ELF 条目。
+    for name, target in symlinks.items():
+        if not name.startswith("bin/"):
+            continue
+        cur, cur_target, landed = name, target, False
+        for _ in range(SYMLINK_HOP_MAX):
+            nxt = symlink_resolve(cur, cur_target)
+            if nxt is None:
+                fails.append(f"{name}: 符号链接目标非法（{target!r}）")
+                break
+            if nxt in reg_elfs:
+                landed = True
+                break
+            if nxt in symlinks:
+                cur, cur_target = nxt, symlinks[nxt]
+                continue
+            fails.append(f"{name}: 符号链接悬空或未指向 ELF（{target!r} -> {nxt!r}）")
+            break
+        else:
+            fails.append(f"{name}: 符号链接成环或超过 {SYMLINK_HOP_MAX} 跳上限（{target!r}）")
     if fails:
         for f in fails:
             print(f"tlsscan: FAIL {f}")
         print(f"tlsscan: {len(fails)} 处 FAIL（F1/F2/F3 门）")
         return 1
-    print(f"tlsscan: {os.path.basename(path)} x{n_elf} ELF 全过（F1 放置/F2 自指针/F3 头在段）")
+    sym_note = f" + x{n_sym} 符号链接" if n_sym else ""
+    print(f"tlsscan: {os.path.basename(path)} x{n_elf} ELF{sym_note} 全过（F1 放置/F2 自指针/F3 PT_TLS 装载侧可提取）")
     return 0
 
 
@@ -308,7 +365,10 @@ def do_audit(path: str) -> int:
         print(f"tlsscan audit: 跳过（{path} 缺席——先 just build-user）")
         return 0
     print(f"tlsscan audit: census（恒绿——拷贝式后 .tbss∩文件字节无害，只审计）")
-    for name, data, err in iter_rootfs(path):
+    for name, data, err, mode in iter_rootfs(path):
+        if (mode & S_IFMT) == S_IFLNK:
+            print(f"  {name}: 符号链接 -> {data.decode('utf-8', 'replace')}")
+            continue
         if err is not None or data[:4] != b"\x7fELF":
             print(f"  {name}: 非 ELF/畸形——不判")
             continue
@@ -438,6 +498,33 @@ def selftest() -> int:
             with open(tmp, "wb") as fh:
                 fh.write(build_archive(items))
             with contextlib.redirect_stdout(io.StringIO()):  # 静音内层门输出
+                got = do_check(tmp)
+            bad += expect(label, got, want)
+        # 符号链接门（uubox 多入口刀）：合法链接放行，悬空/成环/指向非 ELF 一律 FAIL。
+        sym_cases = [
+            ("bin/ 符号链接落合法 ELF 全过", [
+                (b"bin/uubox", good, MODE_REG),
+                (b"bin/ls", b"uubox", MODE_SYMLINK),
+                (b"bin/dir", b"ls", MODE_SYMLINK),
+            ], 0),
+            ("bin/ 符号链接悬空 FAIL", [
+                (b"bin/uubox", good, MODE_REG),
+                (b"bin/ls", b"missing", MODE_SYMLINK),
+            ], 1),
+            ("bin/ 符号链接成环 FAIL", [
+                (b"bin/uubox", good, MODE_REG),
+                (b"bin/a", b"b", MODE_SYMLINK),
+                (b"bin/b", b"a", MODE_SYMLINK),
+            ], 1),
+            ("bin/ 符号链接指向非 ELF FAIL", [
+                (b"etc/note", b"hello", MODE_REG),
+                (b"bin/ls", b"../etc/note", MODE_SYMLINK),
+            ], 1),
+        ]
+        for label, items, want in sym_cases:
+            with open(tmp, "wb") as fh:
+                fh.write(build_archive_with_modes(items))
+            with contextlib.redirect_stdout(io.StringIO()):
                 got = do_check(tmp)
             bad += expect(label, got, want)
     finally:

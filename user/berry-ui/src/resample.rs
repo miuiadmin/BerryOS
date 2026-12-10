@@ -101,7 +101,7 @@ pub fn resample_to_target(hist: &[Sample], target_ns: u64) -> Option<Sample> {
     }
     // 前向外推：视界帽 min(跨度/2, MAX_PREDICTION)，按尾两采样斜率
     let cap = core::cmp::min(span / 2, berry_guiproto::RESAMPLE_MAX_PREDICTION_MS * MS);
-    let clamped_target = core::cmp::min(target_ns, last.ts_ns + cap);
+    let clamped_target = core::cmp::min(target_ns, last.ts_ns.saturating_add(cap));
     let prev = &hist[n - 2];
     let den = last.ts_ns.checked_sub(prev.ts_ns)?;
     if den == 0 {

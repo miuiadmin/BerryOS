@@ -1,5 +1,7 @@
 # BerryUI F5 系统验收
 
+> 【历史归档·2026-12-09 十维整顿标记】GUI F5 阶段验收快照（含已退役的 `uitest` 记录）；现行验收以 `tools/gui8-smoke.py` 与 [AI工程面设计](AI工程面设计-v1.0.md) 为准。
+
 > 版本：**1.0**｜2026-11-08
 >
 > 定位：GUI F5 的真实消费者验收记录与现行边界。执行序权威 = [GUI框架地基路线-v1.20.md](GUI框架地基路线-v1.20.md)；组件与主题契约见 [BerryUI-F4组件第一版-v1.1.md](BerryUI-F4组件第一版-v1.1.md) 与 [BerryDesign-F3主题与基元-v1.0.md](BerryDesign-F3主题与基元-v1.0.md)。本文只描述已落地的 `uitest` 验收面；Surface Mode、IME、a11y sidecar 与安全区的协议词表已由 P0 冻结。

@@ -7,7 +7,7 @@
 //! 依赖全部 stub），行面前缀（build_plan 计划行）已由 plan_parity 钉板
 //! ——本刀只对拍 emit 尾段。Python 缺席 = skip。
 //!
-//! 腿面：① 全席 params（u32 + intent 双形——三键词表 v1 全键）② 空
+//! 腿面：① 全席 params（u32 + intent + bool 三形——词表 v1 四键全键）② 空
 //! params（缺省零扰动合同——零产件零目录）③ 嵌套 out-dir 深位形
 //! （makedirs 递归建 etc/）④ 拒面前置（坏 product.toml——emit 尾段
 //! 不可达，计划面拒行前置钉板）⑤ IO 失败（out-dir 被普通文件占位
@@ -49,7 +49,7 @@ fn setup(tag: &str, product: &str) -> (PathBuf, PathBuf) {
     (tmp, pkg)
 }
 
-/// params 全席最小清单（三键词表 v1 全键——u32 双键 + intent）。
+/// params 全席最小清单（词表 v1 四键全键——u32 双键 + intent + bool）。
 fn product_params_full() -> String {
     [
         "schema = 1\n",
@@ -69,13 +69,13 @@ fn product_params_full() -> String {
     ]
     .concat()
         + KERNEL_SHA_EMPTY
-        + "\"\n[platform.boot.params]\nsched_slice_hz = 250\nintent_default = \"interactive\"\ntimer_slack = 500000\n"
+        + "\"\n[platform.boot.params]\nsched_slice_hz = 250\nintent_default = \"interactive\"\ntimer_slack = 500000\ngui = false\n"
         + "[platform.storage]\nimage_size_mib = 96\nrootfs_split_mib = 32\nmin_power_atomicity = \"p0\"\n"
 }
 
 fn product_params_empty() -> String {
     product_params_full().replacen(
-        "[platform.boot.params]\nsched_slice_hz = 250\nintent_default = \"interactive\"\ntimer_slack = 500000\n",
+        "[platform.boot.params]\nsched_slice_hz = 250\nintent_default = \"interactive\"\ntimer_slack = 500000\ngui = false\n",
         "",
         1,
     )
@@ -202,7 +202,7 @@ fn emit_parity_tail() {
         return;
     }
 
-    // 腿①：全席 params（三键全——u32 双键 + intent）
+    // 腿①：全席 params（四键全——u32 双键 + intent + bool）
     {
         let (tmp, pkg) = setup("t1", &product_params_full());
         let base = tmp.join("base.toml");
@@ -228,11 +228,11 @@ fn emit_parity_tail() {
         let r_blob = std::fs::read(r_out.join("etc/boot-params.toml")).unwrap();
         assert_eq!(py_blob, r_blob, "产件字节漂移");
         assert_eq!(sha256_hex(&r_blob), sha256_hex(&py_blob));
-        // 内容自证：schema 头 + 字典序 + u32 裸数字/intent 引号。
+        // 内容自证：schema 头 + 字典序 + bool/u32 裸字面量/intent 引号。
         let text = String::from_utf8_lossy(&r_blob).into_owned();
         assert_eq!(
             text,
-            "schema = 1\nintent_default = \"interactive\"\nsched_slice_hz = 250\ntimer_slack = 500000\n"
+            "schema = 1\ngui = false\nintent_default = \"interactive\"\nsched_slice_hz = 250\ntimer_slack = 500000\n"
         );
         std::fs::remove_dir_all(&tmp).ok();
     }

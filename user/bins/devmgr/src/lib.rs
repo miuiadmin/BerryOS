@@ -25,6 +25,8 @@
 
 extern crate alloc;
 
+pub mod dtb;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;

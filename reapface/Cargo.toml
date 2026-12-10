@@ -1,0 +1,14 @@
+[package]
+name = "berry-reapface"
+edition.workspace = true
+version.workspace = true
+license = "Apache-2.0"
+
+[lib]
+name = "berry_reapface"
+path = "src/lib.rs"
+
+# 无外部依赖：回收排水面判定律纯函数面（host 单测走 `cfg(test)` 链 std，
+# 形态抄 berry-balface / berry-frzface）。sched（tick 入口 CPU0 门 + REAPQ
+# 双检/容量律）与 kernel（HT_DRAINQ 分块/同步回退律）crate 消费即唯一
+# 事实源——机械壳化，W3-Q2/Q82 同款纪律。

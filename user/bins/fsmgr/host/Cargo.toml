@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["fake-sys", "fat-host"]
+
+# fsmgr FAT 落盘层的宿主挂具（独立小工作区，2026-12-08）：fat.rs 经 #[path] 原样编入
+# fat-host，内核出口走 fake-sys（假内核 + 同步假 vblk）。跑法在 justfile 的 test-host：
+#   cargo test --locked --manifest-path user/bins/fsmgr/host/Cargo.toml --target <host>

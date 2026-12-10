@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "berry-appwin"
+version = "0.1.0"
+dependencies = [
+ "berry-guiproto",
+ "berry-sys",
+]
+
+[[package]]
 name = "berry-argv"
 version = "0.2.0"
 
@@ -39,6 +47,7 @@ name = "berry-gfx"
 version = "0.2.0"
 dependencies = [
  "berry-fbcon",
+ "berry-tierface",
 ]
 
 [[package]]
@@ -113,6 +122,7 @@ version = "0.2.0"
 name = "berry-term"
 version = "0.2.0"
 dependencies = [
+ "berry-appwin",
  "berry-exec",
  "berry-gfx",
  "berry-guiproto",
@@ -124,6 +134,10 @@ dependencies = [
 
 [[package]]
 name = "berry-termio"
+version = "0.2.0"
+
+[[package]]
+name = "berry-tierface"
 version = "0.2.0"
 
 [[package]]

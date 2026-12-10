@@ -1,0 +1,536 @@
+//! berry-svcctl —— 可插拔桌面与服务热替换控制协议、就绪四态与 `.bui` 热重载门控纯函数库。
+//!
+//! 遵循十维整顿硬裁决 #3 与 #5：
+//! - **独立协议**：不挤占已冻结 256B/18 槽的 `berry-psproto` v1，以 [`SVCCTL_MAGIC`]（`0x53`）
+//!   定界服务控制面与 `desktop-env` 插拔控制面；
+//! - **四态就绪合同**：[`ProductReadyState`]（`Booting`/`Ready`/`Degraded`/`Unready`）配结构化
+//!   [`ReadyDiag`] 诊断帧（绝不静默伪装就绪）；
+//! - **零残留桌面插拔**：[`DesktopEnvOverlay`] 以引用计数 + `[slot]` 清单驱动可逆启停/卸载，
+//!   卸载完成必可机检归零回退纯无头命令行形态（`is_pure_headless() == true`）；
+//! - **热重载沙箱边界**：[`authorize_reload`] 严守 `W^X` 与 `PT_DYNAMIC` 禁令，仅在
+//!   `build_type != User && debuggable` 时放行纯数据 `.bui` TLV（`BUI1`）原地热刷新，
+//!   Rust 代码与静态 ELF 走 `svcmgr` 温重启 + `berry-lifecycle` VMO 恢复，动态 `.so`/JIT 一律拒。
+
+#![cfg_attr(not(test), no_std)]
+
+pub const SVCCTL_MAGIC: u8 = 0x53; // 'S'
+pub const SVCCTL_VERSION: u8 = 1;
+pub const SVCCTL_FRAME_MAX: usize = 256;
+pub const SLOT_NAME_MAX: usize = 16;
+
+pub const OP_SVC_LIST: u8 = 1;
+pub const OP_SVC_START: u8 = 2;
+pub const OP_SVC_STOP: u8 = 3;
+pub const OP_SVC_RESTART: u8 = 4;
+pub const OP_READY_STATE: u8 = 5;
+pub const OP_READY_DIAG: u8 = 6;
+pub const OP_DESKTOP_PLUG: u8 = 7;
+
+pub const DESKTOP_ACTION_INSTALL: u8 = 1;
+pub const DESKTOP_ACTION_UNINSTALL: u8 = 2;
+pub const DESKTOP_ACTION_STATUS: u8 = 3;
+
+pub const ST_OK: u8 = 0;
+pub const ST_NOENT: u8 = 1;
+pub const ST_BAD: u8 = 2;
+pub const ST_BUSY: u8 = 3;
+pub const ST_DENIED: u8 = 4;
+pub const ST_FULL: u8 = 5;
+pub const ST_IN_USE: u8 = 6;
+
+/// 产品四态就绪状态（硬裁决 #3：无头/桌面共用单源状态机）。
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProductReadyState {
+    Booting = 0,
+    Ready = 1,
+    Degraded = 2,
+    Unready = 3,
+}
+
+impl ProductReadyState {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Booting),
+            1 => Some(Self::Ready),
+            2 => Some(Self::Degraded),
+            3 => Some(Self::Unready),
+            _ => None,
+        }
+    }
+}
+
+/// 就绪诊断信息（恰 27B 固定 wire）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadyDiag {
+    pub state: ProductReadyState,
+    pub degraded_mask: u32,
+    pub err_code: i32,
+    pub failed_slot_len: u8,
+    pub failed_slot: [u8; SLOT_NAME_MAX],
+}
+
+impl ReadyDiag {
+    pub const WIRE_LEN: usize = 27; // [st=0][state 1][degraded 4][err 4][len 1][slot 16] = 27
+
+    pub fn new(state: ProductReadyState, degraded_mask: u32, err_code: i32, slot: &[u8]) -> Option<Self> {
+        if slot.len() > SLOT_NAME_MAX {
+            return None;
+        }
+        if !slot.is_empty() && !slot_name_valid(slot) {
+            return None;
+        }
+        let mut failed_slot = [0u8; SLOT_NAME_MAX];
+        failed_slot[..slot.len()].copy_from_slice(slot);
+        Some(Self {
+            state,
+            degraded_mask,
+            err_code,
+            failed_slot_len: slot.len() as u8,
+            failed_slot,
+        })
+    }
+
+    pub fn failed_slot_bytes(&self) -> &[u8] {
+        &self.failed_slot[..usize::from(self.failed_slot_len)]
+    }
+}
+
+/// 校验服务槽位名：`1..=16B` ASCII `[a-z0-9_-]`，首字符为小写字母或数字。
+pub fn slot_name_valid(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > SLOT_NAME_MAX {
+        return false;
+    }
+    if !(name[0].is_ascii_lowercase() || name[0].is_ascii_digit()) {
+        return false;
+    }
+    name.iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvcCtlReq<'a> {
+    List,
+    Start { slot: &'a [u8] },
+    Stop { slot: &'a [u8] },
+    Restart { slot: &'a [u8] },
+    ReadyState,
+    ReadyDiag,
+    DesktopPlug { action: u8 },
+}
+
+/// 编码 `SvcCtlReq`：帧格式 `[magic=0x53][ver=1][op][...]`。
+pub fn encode_req(out: &mut [u8], req: SvcCtlReq<'_>) -> Option<usize> {
+    if out.len() < 3 {
+        return None;
+    }
+    out[0] = SVCCTL_MAGIC;
+    out[1] = SVCCTL_VERSION;
+    match req {
+        SvcCtlReq::List => {
+            out[2] = OP_SVC_LIST;
+            Some(3)
+        }
+        SvcCtlReq::ReadyState => {
+            out[2] = OP_READY_STATE;
+            Some(3)
+        }
+        SvcCtlReq::ReadyDiag => {
+            out[2] = OP_READY_DIAG;
+            Some(3)
+        }
+        SvcCtlReq::DesktopPlug { action } => {
+            if !matches!(
+                action,
+                DESKTOP_ACTION_INSTALL | DESKTOP_ACTION_UNINSTALL | DESKTOP_ACTION_STATUS
+            ) || out.len() < 4
+            {
+                return None;
+            }
+            out[2] = OP_DESKTOP_PLUG;
+            out[3] = action;
+            Some(4)
+        }
+        SvcCtlReq::Start { slot } | SvcCtlReq::Stop { slot } | SvcCtlReq::Restart { slot } => {
+            if !slot_name_valid(slot) || out.len() < 4 + slot.len() {
+                return None;
+            }
+            out[2] = match req {
+                SvcCtlReq::Start { .. } => OP_SVC_START,
+                SvcCtlReq::Stop { .. } => OP_SVC_STOP,
+                _ => OP_SVC_RESTART,
+            };
+            out[3] = slot.len() as u8;
+            out[4..4 + slot.len()].copy_from_slice(slot);
+            Some(4 + slot.len())
+        }
+    }
+}
+
+/// 严格解析 `SvcCtlReq`（截断/尾随/野魔数/非法槽名一律 `None`）。
+pub fn parse_req(buf: &[u8]) -> Option<SvcCtlReq<'_>> {
+    if buf.len() < 3 || buf[0] != SVCCTL_MAGIC || buf[1] != SVCCTL_VERSION {
+        return None;
+    }
+    match buf[2] {
+        OP_SVC_LIST => (buf.len() == 3).then_some(SvcCtlReq::List),
+        OP_READY_STATE => (buf.len() == 3).then_some(SvcCtlReq::ReadyState),
+        OP_READY_DIAG => (buf.len() == 3).then_some(SvcCtlReq::ReadyDiag),
+        OP_DESKTOP_PLUG => {
+            if buf.len() != 4 {
+                return None;
+            }
+            let action = buf[3];
+            matches!(
+                action,
+                DESKTOP_ACTION_INSTALL | DESKTOP_ACTION_UNINSTALL | DESKTOP_ACTION_STATUS
+            )
+            .then_some(SvcCtlReq::DesktopPlug { action })
+        }
+        op @ (OP_SVC_START | OP_SVC_STOP | OP_SVC_RESTART) => {
+            let len = usize::from(*buf.get(3)?);
+            if buf.len() != 4 + len {
+                return None;
+            }
+            let slot = &buf[4..];
+            if !slot_name_valid(slot) {
+                return None;
+            }
+            Some(match op {
+                OP_SVC_START => SvcCtlReq::Start { slot },
+                OP_SVC_STOP => SvcCtlReq::Stop { slot },
+                _ => SvcCtlReq::Restart { slot },
+            })
+        }
+        _ => None,
+    }
+}
+
+/// 编码 `ReadyDiag` 应答（恰 27B）：`[ST_OK][state][degraded_mask LE][err_code LE][slot_len][slot 16B zero-padded]`。
+pub fn encode_ready_diag_rep(out: &mut [u8], diag: &ReadyDiag) -> Option<usize> {
+    let len = usize::from(diag.failed_slot_len);
+    if len > SLOT_NAME_MAX || out.len() < ReadyDiag::WIRE_LEN {
+        return None;
+    }
+    if len > 0 && !slot_name_valid(&diag.failed_slot[..len]) {
+        return None;
+    }
+    if diag.failed_slot[len..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    out[0] = ST_OK;
+    out[1] = diag.state as u8;
+    out[2..6].copy_from_slice(&diag.degraded_mask.to_le_bytes());
+    out[6..10].copy_from_slice(&diag.err_code.to_le_bytes());
+    out[10] = diag.failed_slot_len;
+    out[11..11 + SLOT_NAME_MAX].copy_from_slice(&diag.failed_slot);
+    Some(ReadyDiag::WIRE_LEN)
+}
+
+pub fn parse_ready_diag_rep(buf: &[u8]) -> Option<Result<ReadyDiag, u8>> {
+    if buf.is_empty() {
+        return None;
+    }
+    let st = buf[0];
+    if st != ST_OK {
+        return (buf.len() == 1).then_some(Err(st));
+    }
+    if buf.len() != ReadyDiag::WIRE_LEN {
+        return None;
+    }
+    let state = ProductReadyState::from_u8(buf[1])?;
+    let degraded_mask = u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]);
+    let err_code = i32::from_le_bytes([buf[6], buf[7], buf[8], buf[9]]);
+    let len = usize::from(buf[10]);
+    if len > SLOT_NAME_MAX {
+        return None;
+    }
+    if len > 0 && !slot_name_valid(&buf[11..11 + len]) {
+        return None;
+    }
+    if buf[11 + len..ReadyDiag::WIRE_LEN].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let mut failed_slot = [0u8; SLOT_NAME_MAX];
+    failed_slot[..len].copy_from_slice(&buf[11..11 + len]);
+    Some(Ok(ReadyDiag {
+        state,
+        degraded_mask,
+        err_code,
+        failed_slot_len: buf[10],
+        failed_slot,
+    }))
+}
+
+// ---- 可插拔桌面 `desktop-env` 引用计数与零残留卸载状态机（支柱 4） ----
+
+pub const DESKTOP_SLOTS: [&[u8]; 4] = [b"guifbd", b"gui-inputd", b"gui-wmd", b"berry-launcher"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopEnvOverlay {
+    installed: bool,
+    running_mask: u8,
+    active_refs: u16,
+    mounted_assets: u8,
+}
+
+impl DesktopEnvOverlay {
+    /// 初始态为纯净无头命令行（零桌面槽、零挂载资产）。
+    pub const fn new_headless() -> Self {
+        Self {
+            installed: false,
+            running_mask: 0,
+            active_refs: 0,
+            mounted_assets: 0,
+        }
+    }
+
+    pub const fn is_pure_headless(&self) -> bool {
+        !self.installed && self.running_mask == 0 && self.active_refs == 0 && self.mounted_assets == 0
+    }
+
+    pub fn install(&mut self) -> Result<(), u8> {
+        if self.installed {
+            return Ok(());
+        }
+        self.installed = true;
+        self.mounted_assets = 3; // fonts + symbols + desktop-bap
+        Ok(())
+    }
+
+    pub fn start_slot(&mut self, slot_idx: usize) -> Result<(), u8> {
+        if !self.installed {
+            return Err(ST_NOENT);
+        }
+        if slot_idx >= DESKTOP_SLOTS.len() {
+            return Err(ST_BAD);
+        }
+        self.running_mask |= 1u8 << slot_idx;
+        Ok(())
+    }
+
+    pub fn stop_all_slots(&mut self) {
+        self.running_mask = 0;
+    }
+
+    pub fn acquire_ref(&mut self) -> Result<u16, u8> {
+        if !self.installed {
+            return Err(ST_NOENT);
+        }
+        self.active_refs = self.active_refs.checked_add(1).ok_or(ST_FULL)?;
+        Ok(self.active_refs)
+    }
+
+    pub fn release_ref(&mut self) -> Result<u16, u8> {
+        if self.active_refs == 0 {
+            return Err(ST_BAD);
+        }
+        self.active_refs -= 1;
+        Ok(self.active_refs)
+    }
+
+    /// 零残留卸载：仅当全部桌面服务已停且活跃 GUI 引用归零时放行，彻底清除挂载资产。
+    pub fn uninstall(&mut self) -> Result<(), u8> {
+        if !self.installed {
+            return Err(ST_NOENT);
+        }
+        if self.active_refs != 0 || self.running_mask != 0 {
+            return Err(ST_IN_USE);
+        }
+        self.installed = false;
+        self.mounted_assets = 0;
+        Ok(())
+    }
+}
+
+// ---- 分层热重载与沙箱硬防线兼容门控（硬裁决 #5：支柱 6 vs 9-10） ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildType {
+    User,
+    UserDebug,
+    Eng,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadPayloadKind {
+    PureBuiTlv,
+    RustStaticElf,
+    DynamicSoOrJit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadDenyReason {
+    UserBuildForbidden,
+    DebuggableRequired,
+    DynamicCodeForbidden,
+    InvalidBuiTlv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadRoute {
+    HotReloadInPlace,
+    WarmRestartViaSvcmgr,
+    Denied(ReloadDenyReason),
+}
+
+pub const BUI_MAGIC: [u8; 4] = *b"BUI1";
+pub const BUI_VERSION: u16 = 1;
+pub const BUI_MAX_NODES: u16 = 256;
+
+/// 严格校验纯数据 `.bui` TLV 负荷：`[BUI1][ver u16][node_count u16]` 后接紧凑 `[tag u8][len u16][val...]`。
+/// 禁止任何越界长度、尾随字节或 `tag >= 0x80`（保留给禁止的原语/代码注射标）。
+pub fn validate_bui_tlv(blob: &[u8]) -> bool {
+    if blob.len() < 8 || blob[0..4] != BUI_MAGIC {
+        return false;
+    }
+    let ver = u16::from_le_bytes([blob[4], blob[5]]);
+    let nodes = u16::from_le_bytes([blob[6], blob[7]]);
+    if ver != BUI_VERSION || nodes == 0 || nodes > BUI_MAX_NODES {
+        return false;
+    }
+    let mut off = 8usize;
+    let mut seen = 0u16;
+    while off < blob.len() {
+        let Some(&tag) = blob.get(off) else {
+            return false;
+        };
+        if tag >= 0x80 {
+            return false;
+        }
+        let Some(hi) = blob.get(off + 2).copied() else {
+            return false;
+        };
+        let lo = blob[off + 1];
+        let vlen = usize::from(u16::from_le_bytes([lo, hi]));
+        off = match off.checked_add(3).and_then(|x| x.checked_add(vlen)) {
+            Some(next) if next <= blob.len() => next,
+            _ => return false,
+        };
+        seen = seen.saturating_add(1);
+    }
+    seen >= nodes && off == blob.len()
+}
+
+/// 分层热重载路由仲裁（严守 `W^X` 与 `PT_DYNAMIC` 禁令）。
+pub fn authorize_reload(
+    build: BuildType,
+    debuggable: bool,
+    kind: ReloadPayloadKind,
+    bui_blob: &[u8],
+) -> ReloadRoute {
+    if matches!(build, BuildType::User) {
+        return ReloadRoute::Denied(ReloadDenyReason::UserBuildForbidden);
+    }
+    if !debuggable {
+        return ReloadRoute::Denied(ReloadDenyReason::DebuggableRequired);
+    }
+    match kind {
+        ReloadPayloadKind::DynamicSoOrJit => {
+            ReloadRoute::Denied(ReloadDenyReason::DynamicCodeForbidden)
+        }
+        ReloadPayloadKind::RustStaticElf => ReloadRoute::WarmRestartViaSvcmgr,
+        ReloadPayloadKind::PureBuiTlv => {
+            if validate_bui_tlv(bui_blob) {
+                ReloadRoute::HotReloadInPlace
+            } else {
+                ReloadRoute::Denied(ReloadDenyReason::InvalidBuiTlv)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svcctl_req_roundtrip_and_rejects() {
+        let mut buf = [0u8; 64];
+        for req in [
+            SvcCtlReq::List,
+            SvcCtlReq::ReadyState,
+            SvcCtlReq::ReadyDiag,
+            SvcCtlReq::DesktopPlug { action: DESKTOP_ACTION_INSTALL },
+            SvcCtlReq::DesktopPlug { action: DESKTOP_ACTION_UNINSTALL },
+            SvcCtlReq::Start { slot: b"gui-wmd" },
+            SvcCtlReq::Stop { slot: b"guifbd" },
+            SvcCtlReq::Restart { slot: b"berry-launcher" },
+        ] {
+            let n = encode_req(&mut buf, req).expect("encode");
+            assert_eq!(parse_req(&buf[..n]), Some(req));
+            assert_eq!(parse_req(&buf[..n - 1]), None, "truncated");
+            let mut ext = [0u8; 65];
+            ext[..n].copy_from_slice(&buf[..n]);
+            assert_eq!(parse_req(&ext[..n + 1]), None, "trailing");
+        }
+        assert_eq!(encode_req(&mut buf, SvcCtlReq::Start { slot: b"BAD_SLOT" }), None);
+        assert_eq!(encode_req(&mut buf, SvcCtlReq::DesktopPlug { action: 99 }), None);
+        assert_eq!(parse_req(&[0x50, 1, OP_SVC_LIST]), None);
+    }
+
+    #[test]
+    fn ready_diag_codec_roundtrip_and_padding_check() {
+        let diag = ReadyDiag::new(ProductReadyState::Degraded, 0x05, -16, b"gui-wmd").unwrap();
+        let mut out = [0u8; 32];
+        let n = encode_ready_diag_rep(&mut out, &diag).unwrap();
+        assert_eq!(n, ReadyDiag::WIRE_LEN);
+        assert_eq!(parse_ready_diag_rep(&out[..n]), Some(Ok(diag)));
+
+        // 非零尾垫片必须拒
+        out[26] = 1;
+        assert_eq!(parse_ready_diag_rep(&out[..n]), None);
+        // 错误码单字节面
+        assert_eq!(parse_ready_diag_rep(&[ST_IN_USE]), Some(Err(ST_IN_USE)));
+    }
+
+    #[test]
+    fn desktop_env_overlay_refcount_and_zero_residue_uninstall() {
+        let mut ov = DesktopEnvOverlay::new_headless();
+        assert!(ov.is_pure_headless());
+        ov.install().unwrap();
+        ov.start_slot(0).unwrap();
+        ov.acquire_ref().unwrap();
+        assert_eq!(ov.uninstall(), Err(ST_IN_USE));
+        ov.release_ref().unwrap();
+        assert_eq!(ov.uninstall(), Err(ST_IN_USE), "slot still running");
+        ov.stop_all_slots();
+        ov.uninstall().unwrap();
+        assert!(ov.is_pure_headless());
+    }
+
+    #[test]
+    fn bui_hot_reload_sandbox_matrix() {
+        let valid_bui = [
+            b'B', b'U', b'I', b'1', // magic
+            1, 0, // ver=1
+            1, 0, // node_count=1
+            0x01, 2, 0, b'o', b'k', // tag=1 len=2 "ok"
+        ];
+        assert_eq!(
+            authorize_reload(BuildType::UserDebug, true, ReloadPayloadKind::PureBuiTlv, &valid_bui),
+            ReloadRoute::HotReloadInPlace
+        );
+        assert_eq!(
+            authorize_reload(BuildType::User, true, ReloadPayloadKind::PureBuiTlv, &valid_bui),
+            ReloadRoute::Denied(ReloadDenyReason::UserBuildForbidden)
+        );
+        assert_eq!(
+            authorize_reload(BuildType::Eng, false, ReloadPayloadKind::PureBuiTlv, &valid_bui),
+            ReloadRoute::Denied(ReloadDenyReason::DebuggableRequired)
+        );
+        assert_eq!(
+            authorize_reload(BuildType::Eng, true, ReloadPayloadKind::DynamicSoOrJit, &[]),
+            ReloadRoute::Denied(ReloadDenyReason::DynamicCodeForbidden)
+        );
+        assert_eq!(
+            authorize_reload(BuildType::Eng, true, ReloadPayloadKind::RustStaticElf, &[]),
+            ReloadRoute::WarmRestartViaSvcmgr
+        );
+        let evil_tag = [b'B', b'U', b'I', b'1', 1, 0, 1, 0, 0x80, 1, 0, 0];
+        assert_eq!(
+            authorize_reload(BuildType::Eng, true, ReloadPayloadKind::PureBuiTlv, &evil_tag),
+            ReloadRoute::Denied(ReloadDenyReason::InvalidBuiTlv)
+        );
+    }
+}

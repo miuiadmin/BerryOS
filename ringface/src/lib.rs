@@ -12,23 +12,25 @@
 //!
 //! 抽离面（与 sched 侧逐字对齐，改这里的语义 = 改 sched 行为）：
 //! - [`TaskDesc`]：环走查逐节点读的**纯值域投影**（state/held_locks/
-//!   prio_effective/vruntime/vdeadline）——sched 侧从 `*mut Task` 投影，
+//!   prio_effective/vruntime/vdeadline/kill_pending）——sched 侧从
+//!   `*mut Task` 投影，
 //!   本面不钉「链怎么接」（裸指针机械留 sched），只钉「游标怎么走、
 //!   谁能出选、扫描序不变量」。
 //! - [`RUNNING`]/[`BLOCKED`]/[`EXITED`]/[`READY`]：TaskState 四值的
 //!   纯值域形（判等面只有「是否 Running」被消费——`eligible` 单比较）。
 //! - [`HELD_FROZEN`]/[`HELD_THROTTLE`]：过滤双位（自 task.rs 单源迁此，
 //!   sched `pub use` re-export——位值是 ABI 冻结面，见 task.rs 字段注）。
-//! - [`eligible`]：出选资格（S-3b 单臂形 + 1.1/S3 冻结位）——非
-//!   Running（或 Running 但正是 my_cur）且未冻结/未限流。指针恒等判
-//!   以 `is_cur` bool 注入（sched 侧 `(t as *mut Task) != my_cur`）。
+//! - [`eligible`]：出选资格（S-3b 单臂形 + 1.1/S3 冻结位 + 延杀位）——非
+//!   Running（或 Running 但正是 my_cur）、未冻结/未限流、且不带延杀待办。
+//!   指针恒等判以 `is_cur` bool 注入（sched 侧 `(t as *mut Task) != my_cur`）。
 //! - [`advance_past`]：环游标前移律——`next(node)`（单元素环时
 //!   next==node，游标不变）；纯值域形返回目标游标，sched 侧包
 //!   `head.set`。
 //! - [`PickKey`]/[`pick_better`]：带内 EEVDF 出选比较——eligible 优先、
 //!   键 `(vdeadline, vruntime)` 严格 `<` 保首见（`None` 兜底选中）。
 //! - [`walk_step_cap`]：走查步数帽执法判——`steps <= cap` 恒真者放行，
-//!   到帽即断言违约（sched 侧 ring_check/dl_on_ring_walk 三处消费）。
+//!   到帽即断言违约（消费点四处：sched 侧 `ring_check`、`dl_on_ring_walk`、
+//!   `dens_on_ring_walk` 与本 crate 的 `run_resync`）。
 //!
 //! 与冻结面的关系：`SchedClass` trait 冻结签名零触碰；SLEEPQ/RQ 物理
 //! 结构不在此 crate（`Cell<Option<NonNull>>` 链接字段机械留 sched——本
@@ -36,9 +38,13 @@
 //! HAL/时基零依赖——纯面无环境依赖。
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 #![allow(clippy::result_unit_err)]
 
+pub mod eevdf_math;
 pub mod ilist;
+pub mod minheap;
+pub mod rbtree;
 // W3-Q51：scan_filtered 单圈合并扫描骨架（ScanAcc 三分支带序状态机）。
 pub mod scan;
 
@@ -81,6 +87,10 @@ pub struct TaskDesc {
     pub vruntime: u64,
     /// EEVDF 虚拟截止期（带内第一排序键）。
     pub vdeadline: u64,
+    /// 延杀待办位（多核延杀刀）：带标者不出选。对核群杀够不着的线程只被
+    /// 打标记、由归属核消费；带标的 Ready 者若照常出选，会先白跑满一个片才
+    /// 在自己的片燃尽拍死——同核 N 枚带标忙者就是 N 个片。
+    pub kill_pending: bool,
 }
 
 impl TaskDesc {
@@ -99,21 +109,47 @@ impl TaskDesc {
             prio_effective,
             vruntime,
             vdeadline,
+            kill_pending: false,
         }
     }
 }
 
-/// 出选资格（S-3b 单臂形 + 1.1/S3 冻结位）：非 Running（或 Running 但
-/// 正是 `my_cur`——`is_cur` 注入指针恒等判），且未被冻结/限流。
+/// 出选资格（S-3b 单臂形 + 1.1/S3 冻结位 + 延杀位）：非 Running（或 Running
+/// 但正是 `my_cur`——`is_cur` 注入指针恒等判），未被冻结/限流，且不带延杀
+/// 待办。
 ///
 /// 与 `class.rs::eligible` 逐字同律：Running-elsewhere 臂（pick 选中后
 /// 任务仍留环，环上恰有「正在跑」的本核 cur——扫描须跳过；my_cur 自
 /// 豁免）+ FROZEN/THROTTLE 双位过滤（冻结任务留在环上但永不出选——
-/// thaw 后恢复）。
+/// thaw 后恢复）+ 延杀位（多核延杀刀：三臂独立 AND，带标的 `my_cur`
+/// 也不豁免）。
+///
+/// 延杀位为什么在出选律里：对核群杀够不着的线程只被打标记、由归属核在
+/// 消费点收——当前任务在自己的检查点死，闲者在闲窗被收割。带标的 Ready
+/// 者若照常出选，它得先上核、白跑满一个片、才轮到自己的片燃尽拍；同核 N
+/// 枚带标忙者就是 N 个片，群杀方在内核里同步等进程退的上限会被拖穿。不
+/// 出选之后归属核的下一拍就空下来（或落 idle/park 环顶），闲窗一次收尽，
+/// 群杀等待与带标忙者的人数无关。带标者从此只有两个去处：它自己正在跑
+/// （由检查点收）或留环等收割。
 #[inline]
 pub fn eligible(desc: &TaskDesc, is_cur: bool) -> bool {
     !(desc.state == RUNNING && !is_cur)
         && desc.held_locks & (HELD_FROZEN | HELD_THROTTLE) == 0
+        && !desc.kill_pending
+}
+
+/// 拆位态出选资格谓词（#62 Lock-Model Wave 1）：将出选过滤与 `Task::held_locks`
+/// 线程本地锁位彻底解耦，仅消费运行态 `state`、独立原子抑制字 `inhibit_word`
+/// 与本核自豁免标志 `is_my_cur`。
+///
+/// `inhibit_word` 低三位镜像 `berry_frzface::INHIBIT_MASK_NONRUNNABLE`
+/// （bit0 = FROZEN，bit1 = THROTTLED，bit2 = KILL_DEFERRED；跨 crate
+/// 逐位一致性由 `berry-frzface` 宿主单测钉板核验）。结构锁位不再进入
+/// 出选谓词，抑制字保留高位（bit3..=7）亦不阻断出选。
+#[inline]
+pub const fn eligible_split(state: u8, inhibit_word: u8, is_my_cur: bool) -> bool {
+    const INHIBIT_MASK_NONRUNNABLE: u8 = (1 << 0) | (1 << 1) | (1 << 2);
+    !(state == RUNNING && !is_my_cur) && (inhibit_word & INHIBIT_MASK_NONRUNNABLE) == 0
 }
 
 /// 环游标前移律（4-3a）：pick 选中 `node` 后游标前移到其后继。
@@ -173,15 +209,16 @@ pub fn pick_better(
     }
 }
 
-/// 走查步数帽执法判（ring_check/dl_on_ring_walk/resync 三处同律）：
-/// `steps <= cap` 恒真（走查回 head 闭合即止）；`steps > cap` = 走不回
-/// head 的断链形态——返回 false 由调用侧 assert 响亮失败。
+/// 走查步数帽执法判（ring_check/dl_on_ring_walk/dens_on_ring_walk/resync
+/// 四处同律）：`steps <= cap` 恒真（走查回 head 闭合即止）；`steps > cap` =
+/// 走不回 head 的断链形态——返回 false 由调用侧 assert 响亮失败。
 ///
-/// 纯函数化的意义：三处环走查的步数帽执法此前是三份逐字拷贝的
-/// `assert!(steps <= RING_WALK_CAP, ...)`，语义漂移面三倍；单源后帽值
-/// 与判据一处钉死（RING_WALK_CAP 常量仍留 runqueue.rs——它同时是
-/// sched.rs integrity_check 的对账界，迁移会动 ktest 引用面，本件
-/// 不扩）。
+/// 纯函数化的意义：环走查的步数帽执法单源化之前是各处逐字拷贝的
+/// `assert!(steps <= RING_WALK_CAP, ...)`，语义漂移面随消费点数倍增；单源
+/// 后帽值与判据一处钉死（RING_WALK_CAP 常量仍留 runqueue.rs——它同时是
+/// sched.rs integrity_check 的对账界；全局 SLEEPQ 是单链、在 sched.rs
+/// sleepq_check 内直接以同一常量比较，不经本函数；迁移会动 ktest 引用面，
+/// 本件不扩）。
 #[inline]
 pub fn walk_step_cap(steps: usize, cap: usize) -> bool {
     steps <= cap
@@ -235,6 +272,30 @@ mod tests {
         assert!(eligible(&t, false) == false); // 仍 Running 他核
         t.state = READY;
         assert!(eligible(&t, false), "清位 + Ready 复原出选资格");
+    }
+
+    #[test]
+    fn eligible_kill_pending_arm() {
+        // 延杀位（多核延杀刀）：带标者不出选——三臂独立 AND。
+        // 便利形 `new` 的缺省是无标（既有调用点零改动）。
+        let mut t = desc(READY, 0, 0, 0, 0);
+        assert!(!t.kill_pending, "缺省无标");
+        assert!(eligible(&t, false), "无标 Ready 出选");
+        t.kill_pending = true;
+        assert!(!eligible(&t, false), "带标 Ready 不出选");
+        // 与 Running 臂独立：带标的 my_cur 不自豁免（当前带标者由它自己的
+        // 检查点收，或让出核之后留环等收割——不靠再次出选）。
+        t.state = RUNNING;
+        assert!(!eligible(&t, true), "带标 my_cur 不自豁免");
+        // 与冻结/限流位独立：清标之后冻结位仍拒、双清复原。
+        t.state = READY;
+        t.kill_pending = false;
+        t.held_locks = HELD_FROZEN;
+        assert!(!eligible(&t, false), "清标不清冻结位仍拒");
+        t.held_locks = HELD_THROTTLE;
+        assert!(!eligible(&t, false), "清标不清限流位仍拒");
+        t.held_locks = 0;
+        assert!(eligible(&t, false), "清标 + 清位复原出选资格");
     }
 
     // ---- advance_past：游标前移律 ----
@@ -473,5 +534,65 @@ mod tests {
         // avg=200：双落后 → 纯键比较，键优者 (100,100) 胜。
         assert!(ring[0].vruntime <= 200);
         assert_eq!(scan(&ring, 0, 200, &is_cur), Some(0));
+    }
+
+    // ---- #62 Lock-Model Wave 1：eligible_split 拆位谓词真值表全等价钉板 ----
+
+    #[test]
+    fn eligible_split_truth_table_equivalence() {
+        // 穷举全组合：state（4 值）× is_my_cur（2 值）× HELD_FROZEN（2 值）×
+        // HELD_THROTTLE（2 值）× kill_pending（2 值）× 结构锁位样本（3 形）×
+        // 抑制字保留高位样本（2 形）= 384 组，证明 eligible_split 与 eligible
+        // 100% 真值表等价且与 held_locks 结构锁位完全解耦。
+        let states = [READY, RUNNING, BLOCKED, EXITED];
+        let struct_lock_samples = [0u8, 0b0011_1110u8, 0b0011_1111u8];
+        let reserved_high_samples = [0u8, 0b1111_1000u8];
+
+        for &state in &states {
+            for &is_my_cur in &[false, true] {
+                for &frozen in &[false, true] {
+                    for &throttled in &[false, true] {
+                        for &kill_pending in &[false, true] {
+                            let inhibit_core = (if frozen { 1u8 << 0 } else { 0 })
+                                | (if throttled { 1u8 << 1 } else { 0 })
+                                | (if kill_pending { 1u8 << 2 } else { 0 });
+
+                            for &struct_bits in &struct_lock_samples {
+                                let held_locks = struct_bits
+                                    | (if frozen { HELD_FROZEN } else { 0 })
+                                    | (if throttled { HELD_THROTTLE } else { 0 });
+                                let mut d = desc(state, held_locks, 0, 0, 0);
+                                d.kill_pending = kill_pending;
+                                let legacy = eligible(&d, is_my_cur);
+
+                                for &hi in &reserved_high_samples {
+                                    let split = eligible_split(state, inhibit_core | hi, is_my_cur);
+                                    assert_eq!(
+                                        split, legacy,
+                                        "state={state} is_my_cur={is_my_cur} frozen={frozen} \
+                                         throttled={throttled} kill={kill_pending} \
+                                         struct_bits={struct_bits:#x} hi={hi:#x}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 编译期 const 求值确认。
+        const CLEAN_READY: bool = eligible_split(READY, 0, false);
+        const OTHER_RUNNING: bool = eligible_split(RUNNING, 0, false);
+        const SELF_RUNNING: bool = eligible_split(RUNNING, 0, true);
+        const SELF_FROZEN: bool = eligible_split(RUNNING, 1 << 0, true);
+        const SELF_THROTTLED: bool = eligible_split(RUNNING, 1 << 1, true);
+        const SELF_KILL_DEF: bool = eligible_split(RUNNING, 1 << 2, true);
+        assert!(CLEAN_READY);
+        assert!(!OTHER_RUNNING);
+        assert!(SELF_RUNNING);
+        assert!(!SELF_FROZEN);
+        assert!(!SELF_THROTTLED);
+        assert!(!SELF_KILL_DEF);
     }
 }

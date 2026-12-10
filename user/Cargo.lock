@@ -10,6 +10,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "berry-a11y"
+version = "0.2.0"
+
+[[package]]
 name = "berry-aiproto"
 version = "0.2.0"
 dependencies = [
@@ -36,7 +40,10 @@ dependencies = [
  "berry-gfx",
  "berry-guiproto",
  "berry-layout",
+ "berry-locale",
+ "berry-prefs",
  "berry-sys",
+ "berry-tzdb",
  "berry-ui",
 ]
 
@@ -45,15 +52,45 @@ name = "berry-argv"
 version = "0.2.0"
 
 [[package]]
+name = "berry-bidi"
+version = "0.2.0"
+
+[[package]]
 name = "berry-blkproto"
 version = "0.2.0"
+
+[[package]]
+name = "berry-bootlog"
+version = "0.1.0"
+
+[[package]]
+name = "berry-bootprogress"
+version = "0.1.0"
+dependencies = [
+ "berry-splashlogo",
+]
+
+[[package]]
+name = "berry-cas"
+version = "0.2.0"
+dependencies = [
+ "berry-crypto",
+]
 
 [[package]]
 name = "berry-cbox"
 version = "0.1.0"
 
 [[package]]
+name = "berry-clockadj"
+version = "0.2.0"
+
+[[package]]
 name = "berry-complete"
+version = "0.2.0"
+
+[[package]]
+name = "berry-crdt"
 version = "0.2.0"
 
 [[package]]
@@ -61,6 +98,13 @@ name = "berry-crypto"
 version = "0.2.0"
 dependencies = [
  "berry-manifest",
+]
+
+[[package]]
+name = "berry-delta"
+version = "0.2.0"
+dependencies = [
+ "berry-crypto",
 ]
 
 [[package]]
@@ -85,6 +129,9 @@ dependencies = [
 [[package]]
 name = "berry-fatfs"
 version = "0.2.0"
+dependencies = [
+ "berry-fsproto",
+]
 
 [[package]]
 name = "berry-fbcon"
@@ -115,6 +162,7 @@ name = "berry-gfx"
 version = "0.2.0"
 dependencies = [
  "berry-fbcon",
+ "berry-tierface",
 ]
 
 [[package]]
@@ -140,11 +188,19 @@ name = "berry-hnsw"
 version = "0.2.0"
 
 [[package]]
+name = "berry-i18n"
+version = "0.2.0"
+
+[[package]]
 name = "berry-jobs"
 version = "0.2.0"
 
 [[package]]
 name = "berry-jsonmask"
+version = "0.2.0"
+
+[[package]]
+name = "berry-keystore"
 version = "0.2.0"
 
 [[package]]
@@ -182,6 +238,13 @@ name = "berry-loader"
 version = "0.2.0"
 
 [[package]]
+name = "berry-locale"
+version = "0.2.0"
+dependencies = [
+ "berry-tzdb",
+]
+
+[[package]]
 name = "berry-manifest"
 version = "0.2.0"
 
@@ -202,12 +265,36 @@ name = "berry-npuproto"
 version = "0.2.0"
 
 [[package]]
+name = "berry-pack"
+version = "0.2.0"
+
+[[package]]
 name = "berry-partition"
 version = "0.2.0"
 
 [[package]]
+name = "berry-pkgstage"
+version = "0.2.0"
+
+[[package]]
+name = "berry-pkgtx"
+version = "0.2.0"
+dependencies = [
+ "berry-lifecycle",
+]
+
+[[package]]
 name = "berry-poll"
 version = "0.2.0"
+
+[[package]]
+name = "berry-prefs"
+version = "0.2.0"
+dependencies = [
+ "berry-guiproto",
+ "berry-locale",
+ "berry-tzdb",
+]
 
 [[package]]
 name = "berry-psproto"
@@ -218,6 +305,14 @@ name = "berry-pwproto"
 version = "0.2.0"
 
 [[package]]
+name = "berry-recmenu"
+version = "0.2.0"
+
+[[package]]
+name = "berry-rspproto"
+version = "0.2.0"
+
+[[package]]
 name = "berry-rtc"
 version = "0.2.0"
 dependencies = [
@@ -225,7 +320,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "berry-shrink"
+version = "0.2.0"
+
+[[package]]
 name = "berry-signal"
+version = "0.2.0"
+
+[[package]]
+name = "berry-snapcore"
 version = "0.2.0"
 
 [[package]]
@@ -243,7 +346,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "berry-splashlogo"
+version = "0.1.0"
+
+[[package]]
+name = "berry-storeproto"
+version = "0.2.0"
+
+[[package]]
 name = "berry-strmem"
+version = "0.2.0"
+
+[[package]]
+name = "berry-svcctl"
 version = "0.2.0"
 
 [[package]]
@@ -271,8 +386,27 @@ name = "berry-termio"
 version = "0.2.0"
 
 [[package]]
+name = "berry-text"
+version = "0.2.0"
+
+[[package]]
+name = "berry-tierface"
+version = "0.2.0"
+
+[[package]]
 name = "berry-tls"
 version = "0.2.0"
+
+[[package]]
+name = "berry-tzdb"
+version = "0.2.0"
+
+[[package]]
+name = "berry-ucd"
+version = "0.2.0"
+dependencies = [
+ "berry-bidi",
+]
 
 [[package]]
 name = "berry-ui"
@@ -280,7 +414,12 @@ version = "0.2.0"
 dependencies = [
  "berry-gfx",
  "berry-guiproto",
+ "berry-text",
 ]
+
+[[package]]
+name = "berry-unwind"
+version = "0.2.0"
 
 [[package]]
 name = "berry-vdsoface"
@@ -301,6 +440,7 @@ name = "berry-virtio"
 version = "0.2.0"
 dependencies = [
  "berry-gpuproto",
+ "berry-tierface",
 ]
 
 [[package]]
@@ -362,6 +502,7 @@ dependencies = [
  "berry-cbox",
  "berry-exec",
  "berry-fsclient",
+ "berry-fsproto",
  "berry-guiproto",
  "berry-loader",
  "berry-manifest",

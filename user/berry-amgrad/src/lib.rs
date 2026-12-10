@@ -6,6 +6,10 @@
 //! 归内核机制与 appd 接线刀，本层只钉「哪一级」的判定语义（防 appd 与
 //! 内核两侧各拼一套梯度判定的漂移面）。
 //!
+//! [`offload`] 模块是 pkgmgr 契约三条款 2「零数据丢失自动归档」的瘦身执行计划核：
+//! 以 [`choose`] 的 L4 判定为上游输入，产出只读的释放集与保留集（本层只到计划，
+//! 释放物理块与桌面图标归 pkgmgr 与 GUI）。
+//!
 //! ## 梯度语义（表语义的代码投影）
 //!
 //! - RAM 梯度（L0 < L2 < L1 < L3——升格序，`Tier` 的偏序即此）：
@@ -27,6 +31,8 @@
 
 use core::fmt;
 
+pub mod offload;
+
 /// 防抖窗默认值（契约钉值：退后台超此窗且零租约 → L2 冰封候选）。
 pub const DEBOUNCE_MS: u32 = 3_000;
 /// 内存紧缺档防抖窗（契约钉值：紧缺时 0s 立即冰封候选）。
@@ -36,9 +42,12 @@ pub const JUST_BG_WINDOW_MS: u32 = 1_000;
 /// 冷应用阈值（契约钉值：90 天未启动）。
 pub const COLD_APP_DAYS: u32 = 90;
 
-/// 处置梯度（RAM 升格序 L0 < L2 < L1 < L3；L4 磁盘正交——序值仅表
-/// RAM 谱系，L4 不参与 RAM 偏序比较）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// 处置梯度。RAM 谱系有升格序 L0 < L2 < L1 < L3（[`Tier::ram_rank`]）；L4 是磁盘
+/// 梯度，与 RAM 谱系**正交**——不参与 RAM 偏序，与 RAM 梯度同时成立时让位给 RAM
+/// 梯度。本类型因此不实现 `Ord`：派生序会把 L4 排在 L3 之上（「磁盘瘦身比杀进程
+/// 更重」），与契约「RAM 回收先于磁盘瘦身」正相反——要比较只用 [`Tier::ram_rank`]
+/// （L4 回 `None`，比不了）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
     /// L0 瞬时弃页：回收 discardable 缓存页。
     L0,
@@ -140,6 +149,20 @@ pub fn choose(f: &Facts) -> Option<Tier> {
         return Some(Tier::L4);
     }
     None
+}
+
+impl Tier {
+    /// RAM 谱系里的升格序（越大越重）：L0 = 0、L2 = 1、L1 = 2、L3 = 3。
+    /// L4 不在 RAM 谱系里，回 `None`。
+    pub const fn ram_rank(self) -> Option<u8> {
+        match self {
+            Tier::L0 => Some(0),
+            Tier::L2 => Some(1),
+            Tier::L1 => Some(2),
+            Tier::L3 => Some(3),
+            Tier::L4 => None,
+        }
+    }
 }
 
 impl fmt::Display for Tier {
@@ -277,10 +300,26 @@ mod tests {
 
     #[test]
     fn tier_ordering_partial() {
-        // RAM 谱系偏序：L0 < L2 < L1 < L3（L4 不比——正交）。
-        assert!(Tier::L0 < Tier::L2);
-        assert!(Tier::L2 < Tier::L1);
-        assert!(Tier::L1 < Tier::L3);
+        // RAM 谱系偏序：L0 < L2 < L1 < L3；L4 不在 RAM 谱系里，没有序值（正交）。
+        assert_eq!(Tier::L0.ram_rank(), Some(0));
+        assert_eq!(Tier::L2.ram_rank(), Some(1));
+        assert_eq!(Tier::L1.ram_rank(), Some(2));
+        assert_eq!(Tier::L3.ram_rank(), Some(3));
+        assert_eq!(Tier::L4.ram_rank(), None);
+        let ram = [Tier::L0, Tier::L2, Tier::L1, Tier::L3];
+        for w in ram.windows(2) {
+            assert!(w[0].ram_rank() < w[1].ram_rank(), "{:?} 须轻于 {:?}", w[0], w[1]);
+        }
+        // RAM 谱系里最重的是 L3：同事实叠加时 choose 给的最高档恒不超过它。
+        for facts in [
+            Facts { pressure: Pressure::High, reclaim_exhausted: true, ..calm() },
+            Facts { resident_over_cap: true, ..calm() },
+            Facts { frozen: true, psi_rising: true, ..calm() },
+            Facts { just_backgrounded: true, ..calm() },
+        ] {
+            let t = choose(&facts).expect("这些事实都触发 RAM 梯度");
+            assert!(t.ram_rank().is_some_and(|r| r <= Tier::L3.ram_rank().unwrap()));
+        }
         assert_eq!(format!("{}", Tier::L3), "L3 杀进程+墓碑");
     }
 }

@@ -29,9 +29,9 @@ use berry_sys::{
     berry_object_wait_one, berry_thread_sleep, berry_thread_yield,
     berry_vmo_commit, berry_vmo_create,
     berry_vmar_map, berry_vmo_get_phys, berry_vmo_get_size, berry_vmo_read,
-    berry_vmo_write, Handle, BERRY_ERR_AGAIN, BERRY_ERR_BUSY, BERRY_ERR_TIMEDOUT,
+    berry_vmo_write, classify_send, Handle, BERRY_ERR_AGAIN, BERRY_ERR_TIMEDOUT,
     CLOCK_MONOTONIC, RIGHT_READ, RIGHT_WRITE, RIGHT_SIGNAL, SIGNAL_READABLE,
-    SIGNAL_WRITABLE,
+    SIGNAL_WRITABLE, SendOutcome,
 };
 use berry_virtio as vio;
 
@@ -2082,11 +2082,13 @@ fn serve_present(d: &Dma, regs: *mut u32, w: u32, h: u32, face: Face) -> ! {
 fn send_rep(h: Handle, rep: &[u8]) {
     loop {
         let st = berry_channel_send(h, rep.as_ptr(), rep.len(), core::ptr::null(), 0);
-        if st == 0 {
-            return;
-        }
-        if st != BERRY_ERR_BUSY {
-            trap();
+        match classify_send(st) {
+            SendOutcome::Queued => return,
+            // 对端 DEAD（wmd/client 已走）：应答无处可投，丢弃即返——自陷 =
+            // 单个死 client 杀死常驻服务（分类单源 `classify_send`）。
+            SendOutcome::PeerGone => return,
+            SendOutcome::Fatal(_) => trap(),
+            SendOutcome::Busy => {}
         }
         let mut obs = 0u64;
         let _ = berry_object_wait_one(h, SIGNAL_WRITABLE, now() + SEND_REARM_NS, &mut obs);
@@ -2104,11 +2106,17 @@ fn send_callback_rep(h: Handle, rep: &[u8]) {
 fn send_rep_handles(h: Handle, rep: &[u8], hs: &[Handle]) {
     loop {
         let st = berry_channel_send(h, rep.as_ptr(), rep.len(), hs.as_ptr(), hs.len());
-        if st == 0 {
-            return;
-        }
-        if st != BERRY_ERR_BUSY {
-            trap();
+        match classify_send(st) {
+            SendOutcome::Queued => return,
+            // 对端 DEAD：内核判 DEAD **先于** take——随行句柄仍在**本表**
+            //（RELEASE 别名已从 held 表摘出、fence 是新建件，本服务别处不再
+            // 持有），不逐个 close 即泄漏表槽；收完即返，不自陷。
+            SendOutcome::PeerGone => {
+                close_all(hs);
+                return;
+            }
+            SendOutcome::Fatal(_) => trap(),
+            SendOutcome::Busy => {}
         }
         let mut obs = 0u64;
         let _ = berry_object_wait_one(h, SIGNAL_WRITABLE, now() + SEND_REARM_NS, &mut obs);

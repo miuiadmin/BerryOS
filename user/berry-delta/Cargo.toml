@@ -1,0 +1,19 @@
+[package]
+name = "berry-delta"
+version.workspace = true
+edition = "2021"
+# pkgmgr §二（.agents/plans/pkgmgr/design.md 契约二条款 1「块级差分下载」）：差量计划纯核——
+# 输入本地 @old 与远端 @new 两份块哈希清单，产出取块计划：同哈希块复用、新哈希块取回、带
+# 旧块基线的补丁合成；合成核以注入闭包施加补丁字节，再用 berry-crypto::sha512::digest256
+# 复核目标块哈希，不符即拒；key_lineage 防降级水位与「异钥覆盖同名包须持合法轮换证明链」
+# 不另立判定，胶接到 berry-crypto::admit::verify_signed 与 ledger::check_ver 单源；完整
+# Merkle 根复验归 berry-cas 流式验证核的接线刀。补丁字节视为不透明（zstd 字典补丁的
+# 编解码归 owner 裁决）。零 unsafe、零 IO、零堆分配；唯一依赖是仓内 berry-crypto；
+# cfg_attr(not(test), no_std)：库本体 no_std（workspace none-target 全量构建可编），test
+# 构建放开 std 仅为测试挂具。host 测试经 justfile test-host 显式行跑。
+description = "BerryOS block-level delta plan core for package hot updates (pkgmgr contract 2, clause 1)"
+license = "Apache-2.0"
+
+[dependencies]
+# 哈希、验签与水位：仓内 path 依赖，不是外部件
+berry-crypto = { path = "../berry-crypto" }

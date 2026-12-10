@@ -7,9 +7,13 @@
 //!
 //! ## 本片边界（朴素形，诚实注记）
 //!
-//! - 建图邻居选择 = 贪心候选直连 + 容量赶最远；ef-construction 束建与
-//!   邻居多样性启发式随后续刀（导航性下界已由测试钉：1D/2D 度量最近邻
-//!   全命中）。
+//! - 建图邻居选择 = 每层束候选直连 + 容量赶最远（`insert`），或经多样性
+//!   启发式挑邻居（`insert_heuristic`）。导航性下界已由测试钉：1D/2D 度量
+//!   下、插入次序单调（升或降）或乱序时，每个节点自入口可达、最近邻全
+//!   命中。下界之外是已知缺口：直连建图（`insert`）遇到新点总落在已建
+//!   范围边上的插入次序（由外向内）会让层 0 断连，一部分节点检索不到
+//!   （启发式建图在这类次序下没测过）——修法候选见笔记
+//!   `.agents/notes/proposed/2026-12-07-hnsw前沿插入次序断连的修法候选.md`。
 //! - 确定性律：同插入序列恒同图（splitmix 种子 = 节点序号，无环境熵）；
 //!   束搜 tie-break 按节点号升序——检索结果可复现（vault 审计账本的
 //!   前提之一）。
@@ -20,6 +24,9 @@
 #![cfg_attr(not(test), no_std)]
 
 use core::fmt;
+
+#[cfg(test)]
+mod boundary;
 
 /// 图节点容量帽（const 泛型外的静态帽——两层防越界写）。
 pub const MAX_NODES: usize = 256;
@@ -62,7 +69,8 @@ fn splitmix64(state: &mut u64) -> u64 {
 
 /// 指数分层：u ∈ (0,1) → floor(-ln(u) / ln(16))，帽 [`MAX_LAYERS`]。
 pub fn layer_for(node: usize) -> Result<usize, HnswError> {
-    let mut st = node as u64 + 0x1234_5678_9abc_def0;
+    // 回绕加：序号大到加上种子会溢出时也只回绕，公开入口对整个 usize 域都是全函数。
+    let mut st = (node as u64).wrapping_add(0x1234_5678_9abc_def0);
     let bits = splitmix64(&mut st);
     // u = (bits >> 11) as f32 / 2^53——(0,1) 开域（全零概率 ~2^-53 忽略，
     // 落零按层 0 处理——防 ln(0) 溢出的保底分支）。
@@ -352,13 +360,14 @@ impl Hnsw {
     /// 最近邻检索：自顶贪心下降至层 1，层 0 束搜（`ef` 候选宽度）；
     /// 结果按 (dist, node) 升序写 `out`，返回写入数（≤ out.len）。
     /// tie-break 节点号升序——确定性检索。
+    /// 空图、`ef` 为 0、`out` 为空：没事可做，返 0，`out` 不动、也不量距离。
     pub fn search(
         &self,
         dist: impl Fn(usize) -> f32,
         ef: usize,
         out: &mut [(usize, f32)],
     ) -> Result<usize, HnswError> {
-        if self.count == 0 {
+        if self.count == 0 || ef == 0 || out.is_empty() {
             return Ok(0);
         }
         let mut cur = self.entry;

@@ -1,0 +1,15 @@
+[package]
+name = "berry-storeproto"
+version.workspace = true
+edition = "2021"
+# pkgmgr §三（.agents/plans/pkgmgr/design.md 契约三条款 1「按需流式挂载扩展包」）：商店协议 wire
+# 首刀——AssetPack 请求族编解码：应用发请求（包标识与版本），pkgmgr 回五态状态流（排队、下载
+# 进度、验签中、就绪并带只读子目录句柄与子路径、失败带理由）；句柄即热注入 /app/assets/ 视图
+# 的凭据面；op 值表单源（取值契约未写，由本刀定并落决策行）；同 crate 钉核心包 < 20MiB 帽
+# 判定。零 unsafe、零依赖、零 IO、零堆分配；cfg_attr(not(test), no_std)：库本体 no_std
+# （workspace none-target 全量构建可编），test 构建放开 std 仅为测试挂具。host 测试经
+# justfile test-host 显式行跑。下载与验签的执行面不在本 crate。
+description = "BerryOS asset-pack store protocol wire codec (pkgmgr contract 3, clause 1)"
+license = "Apache-2.0"
+
+[dependencies]

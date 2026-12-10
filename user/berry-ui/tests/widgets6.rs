@@ -32,6 +32,22 @@ fn fills(dl: &DisplayList) -> Vec<(i32, i32, i32, i32, Color)> {
         .collect()
 }
 
+/// 圆角填充序列：(x, y, w, h, radius, color)——两个变体都收（解析抗锯齿圆角：按钮的
+/// 胶囊底、Chip 底、Card 的阴影与卡面、开关与滑块的轨和手柄、输入面族的圆角框）。
+fn roundeds(dl: &DisplayList) -> Vec<(i32, i32, i32, i32, u32, Color)> {
+    dl.iter()
+        .filter_map(|c| match c {
+            Cmd::FillRectRoundedA { rect, radius, color, .. } => {
+                Some((rect.x, rect.y, rect.w, rect.h, *radius, *color))
+            }
+            Cmd::FillRectRounded { rect, radius, paint } => {
+                Some((rect.x, rect.y, rect.w, rect.h, *radius, paint.color))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn glyphs(dl: &DisplayList) -> Vec<(u8, i32, i32)> {
     let mut out = Vec::new();
     for c in dl.iter() {
@@ -136,10 +152,10 @@ fn datepick_timepick_paint_golden() {
     for &b in time_str.iter() {
         assert!(g.iter().any(|&(c, _, _)| c == b), "TimePick 字形 {b}{}：{g:?}", b as char);
     }
-    // 框底白 + 边灰。
-    let f = fills(&dl);
-    assert!(f.contains(&(0, 0, 96, 2, PICK_BORDER)));
-    assert!(f.contains(&(2, 2, 92, 44, PICK_BG)));
+    // 圆角框（圆角 20）：外框边灰 + 内缩 2 的白底。
+    let r = roundeds(&dl);
+    assert!(r.contains(&(0, 0, 96, 48, 20, PICK_BORDER)), "{r:?}");
+    assert!(r.contains(&(2, 2, 92, 44, 18, PICK_BG)), "{r:?}");
 }
 
 // ---------- ③ 命令面开口 + 值域拒 ----------

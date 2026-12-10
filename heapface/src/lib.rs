@@ -10,11 +10,14 @@
 //!   9 类），`class_index(eff)` 返回首个 `≥ eff` 的 class 下标；
 //!   `eff > MAX_CLASS (2048)` → `None`（路由到整页路径）。
 //! - **align 修正律**：`eff = max(size, align)`——对齐需求可把请求抬进
-//!   更高 class，但 align > 2048 同样走整页。
+//!   更高 class，但 align > 2048 同样走整页；整页路径的页数同样按 `eff`
+//!   算——对齐超过一页时靠抬阶满足对齐（buddy 块按 `2^order × PAGE_SIZE`
+//!   自然对齐；2026-12-07 Wave 3 巡检修：此前只按 `size` 算页数，
+//!   `size < align > PAGE_SIZE` 的布局会拿到对齐不足的一页）。
 //! - **slab 切页几何**：`nslots = PAGE_SIZE / class`——4KiB 页对全部
 //!   9 类恰整除（无尾浪费）；切页后槽 1..nslots 推入 freelist、槽 0
 //!   即时返回。
-//! - **整页路径算术**：`npages = ceil(size/PAGE_SIZE)`（`div_round_up`）
+//! - **整页路径算术**：`npages = ceil(eff/PAGE_SIZE)`（`div_round_up`）
 //!   + `order_for(npages)` = 使 `2^order ≥ npages` 的最小阶——buddy
 //!   分配器形状约束的直接体现。
 //!
@@ -28,6 +31,13 @@
 //!   恰除（n 是 d 的倍数时商恰 n/d——无 +1 虚胖）。
 
 #![cfg_attr(not(test), no_std)]
+
+// Lock Model #62 Wave 2C：Per-CPU Slab 弹匣几何与滞回策略单源纯面。
+pub mod magazine;
+pub use magazine::{
+    mag_cap, mag_drain_batch, mag_refill_batch, needs_drain, needs_refill, per_cpu_mag_worst_bytes,
+    MAG_CAPS, MAG_CPUS_MAX, PER_CPU_MAG_BUDGET_BYTES,
+};
 
 /// size-class（2 的幂，字节）。每类一条 freelist。
 pub const SLAB_CLASSES: [usize; 9] = [8, 16, 32, 64, 128, 256, 512, 1024, 2048];
@@ -46,11 +56,18 @@ pub fn effective_size(size: usize, align: usize) -> usize {
 }
 
 /// 返回 `>= eff` 的最小 class 下标；`eff > MAX_CLASS` 时 None（走整页）。
+/// Lock Model #62 Wave 2C：无分支 `leading_zeros()` O(1) 计算（与 `[8..=2048]` 逐值等价，
+/// 保 `eff == 0 => Some(0)`）。
+#[inline]
 pub fn class_index(eff: usize) -> Option<usize> {
     if eff > MAX_CLASS {
         return None;
     }
-    SLAB_CLASSES.iter().position(|&c| c >= eff)
+    if eff <= 8 {
+        return Some(0);
+    }
+    let bits = (usize::BITS - (eff - 1).leading_zeros()) as usize;
+    Some(bits - 3)
 }
 
 /// 每页槽位数：`PAGE_SIZE / class`（9 类全整除，无尾浪费）。
@@ -65,10 +82,12 @@ pub fn slots_per_page(class: usize) -> Option<usize> {
     }
 }
 
-/// 向上取整除法。
+/// 向上取整除法（`d ≥ 1`）。写成溢出无关的 `n / d + (n % d != 0)`：
+/// 旧式 `(n + d − 1) / d` 在 n 逼近 usize 上界时加法回绕、商变小——整页路由
+/// 会把「几乎无穷大」的请求路由成零页（2026-12-07 Wave 3 巡检修）。
 #[inline]
 pub fn div_round_up(n: usize, d: usize) -> usize {
-    (n + d - 1) / d
+    n / d + usize::from(n % d != 0)
 }
 
 /// `npages` 页所需 buddy 阶（最小 `2^order >= npages`）。`npages >= 1`。
@@ -106,7 +125,8 @@ pub fn route(size: usize, align: usize) -> Option<Route> {
             slots: PAGE_SIZE / SLAB_CLASSES[ci],
         }),
         None => {
-            let npages = div_round_up(size, PAGE_SIZE);
+            // 页数按有效占用算：对齐超过一页时（align > PAGE_SIZE）靠抬阶满足对齐。
+            let npages = div_round_up(eff, PAGE_SIZE);
             Some(Route::Pages {
                 npages,
                 order: order_for(npages),

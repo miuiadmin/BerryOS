@@ -25,9 +25,14 @@
 
 use berry_mm::va::{phys_to_virt, PAGE_SHIFT};
 
-pub fn run() {
+// 内核补全计划小刀第二批起的样本（子模块可用 `super::` 助手；run() 末位调用）。
+mod knives;
+
+/// `efi_boot` = 启动路（rust_main 的「有交接结构」判断）：需要不取自被测模块的
+/// 启动路对照的样本经它拿（test_dtb 的帧窗顶来历位对拍）。
+pub fn run(efi_boot: bool) {
     // boot splash：ktest 相位进度（8 步等分——ktest 是 boot 黑屏期的大头）。
-    crate::splash::step(1, b"ktest: early boot (gic/frame/heap/syscall/fp)");
+    crate::splash::step(1);
     test_gic();
     test_frame();
     test_memmap();
@@ -35,9 +40,11 @@ pub fn run() {
     test_syscall();
     test_switch();
     test_fp();
-    crate::splash::step(2, b"ktest: aspace/vmo/handle/policy");
+    crate::splash::step(2);
     test_aspace();
     test_vmo();
+    // 取指一致性钉（装页与供给两形，同步被关时在 hvf 上红——见 test_icache_page 头注）。
+    test_icache_page();
     test_handle();
     test_policy();
     test_policy_v3();
@@ -47,7 +54,7 @@ pub fn run() {
     test_policy_divergence();
     test_policy_reject_stats();
     test_policy_yield_return();
-    crate::splash::step(3, b"ktest: rq/pi/intent/band/freeze");
+    crate::splash::step(3);
     test_placement_hint();
     test_rq_ring2();
     test_rq_ring3();
@@ -65,20 +72,30 @@ pub fn run() {
     // AM-1.5（「IPC × 冻结」Q1 裁决）：wake-pending 全链（FREEZE 族续——
     // FRZCYC 后紧邻，同 SLEEPQ/表基座纪律）。
     test_wake_pending();
-    crate::splash::step(4, b"ktest: billing/sched/deadline");
+    crate::splash::step(4);
     test_billing_overflow();
     test_sched_attr_negative();
+    test_band_admission();
+    test_band_overrun_stats();
     test_sched_perf();
     test_sched_fairness();
     test_sched_attr();
     test_wake_src();
-    test_dtb();
-    crate::splash::step(5, b"ktest: EAS em/util/hdr");
+    test_dtb(efi_boot);
+    crate::splash::step(5);
     // sim-S3（PM-16 §4.4 步3）：末位新号（ktest done 前；既有序不动）——
     // PSCI 探测已在 boot 早期跑，request_deep_sleep 读缓存降级。
     test_deep_sleep_degrade();
     // v1.3 §7 EAS：EM 表形状（同款末位新号纪律——BAND 后族序不动）。
     test_em();
+    // Wave 2AH：DVFS 目标/应用频率按 EM 域落账（同层多簇互不覆盖）。
+    test_dvfs_domain_state();
+    // Wave 2CS：CP-19 llc_mask（Topo LLC 域位图 + reserved 位）。
+    test_topo_llc_mask();
+    // Wave 2AQ：切换上核即刻刷新 DVFS（短突发不等 tick）。
+    test_dvfs_switchin();
+    // Wave 2CK：运行期设备情况 → DVFS 频率帽（功耗预算自适应面）。
+    test_runtime_pressure_dvfs();
     // v1.3 §6/§7 EAS：per-CPU util EWMA（调度器→PM 频率信号；同款末位新号）。
     test_util();
     // v1.3 §7 EAS：overutilized 回退（EM × util 首个交叉消费者——EAS 放置
@@ -90,12 +107,12 @@ pub fn run() {
     // v1.3 §9 三路基准之路 2 首刀：定时器唤醒延迟基准（cyclictest 口径的
     // 忙等简化）——HDR 首个真实消费者，record_wake_lat → 合并分位全链验证。
     test_hdr_wake();
-    crate::splash::step(6, b"ktest: scheduler integration");
+    crate::splash::step(6);
     // 全栈交叉验证（末位新号纪律——单面钉板之后、ktest done 之前）：一个
     // 场景串起 freeze × policy × band × deadline × billing × EAS，验
     // 「两两同席不打架」（单面钉板验「各自对」，本测验组合面）。
     test_scheduler_integration();
-    crate::splash::step(7, b"ktest: pressure/sysver/bootparams");
+    crate::splash::step(7);
     // AM-2b（2026-11-08 提案候选①·主会话六裁决）：压力窗口聚合 + 系统压力
     // Event 用户位出口（末位新号纪律——ktest done 前；sched::init 前跑，
     // SLEEPQ 空扫 = 出口唤醒面恒 n=0，合法）。
@@ -112,6 +129,13 @@ pub fn run() {
     // CP-11（§3.8 机制面）：timer slack LATE-only 顺延律差分钉板（同
     // test_bootparams 位——纯函数面 + 全局往返，静默执法零输出行）。
     test_timer_slack();
+    test_timer_slack_tiered();
+    test_timer_slack_coalesce();
+    test_timer_set();
+    test_intent_profile_runtime();
+    test_tier_slack();
+    test_tier_runtime_pressure();
+    test_runtime_placement_bias();
     // 调度深水区收官·任务②（M4 首批 band 激活 2026-11-16 ×4→×2；CP-09
     // EAS M2 批次 2026-11-17 ×2→×4 四带全开——06 号 §2 Top-3 ③）：
     // band_enabled 现役集 + class_fair_intent 四带参数差异断言
@@ -125,6 +149,7 @@ pub fn run() {
     // util EWMA）端到端（末位新号纪律——ktest done 前；sched::init 前跑，
     // par 门恒关 = 只测决策面，place() 路由面归 SMP 相）。
     test_eas_place();
+    test_eas_wake_task_util();
     // 阶段五第 16 步：0x84 telemetry_open klog 快照翻真——真号行为静默盖
     //（末位新号纪律，ktest done 前；定义在 test_sysver 后）。
     test_telemetry_open();
@@ -174,6 +199,10 @@ pub fn run() {
     // cbox 刀1（黑匣子崩溃记录表）排液窗数学钉板——main 线增量（末位新号
     // 纪律——ktest done 前；定义在文件尾）。
     test_cbox();
+    // 开机双模式（2026-11-30）：开机事件环——回绕/游标门/无角色 -EACCES/授予旗标/
+    // op=6 与 op=5 读口 ABI 面（末位新号纪律——ktest done 前；定义在文件尾；
+    // 静默盖零输出行，环快存恢复不留痕）。
+    test_bootface();
     // 机会五③密度账本化（2026-11-19）：per-RQ int/util 两在环计数器挂
     // link_back/unlink 结构原语层 + settle 在环改档 density_reclass 重登
     // + integrity 双边等式执法的配套钉板（本地 Runqueue；末位新号纪律
@@ -184,8 +213,112 @@ pub fn run() {
     // 复活，27 号刀②）。末位新号纪律——ktest done 前。
     test_f0_3();
     test_f0_4();
+    // 审计小刀第一批（2026-11-24）ktest 样本（末位新号纪律——ktest done 前；
+    // sched::init 前跑、零 spawn 面：K1 钉未 start 终止、其余只碰对象与页表）。
+    // 全部静默执法（零新输出行）：K1 回归钉 / K2 蹦床清零指令结构钉 / K5
+    // vDSO 叶读准入 / K6 vDSO 页防线 / K7 映射界检 svc 面 / K8 写原子性
+    //（K3、K4 在 test_syscall，K7 直调面在 test_vmo）/ 首切钩子结构钉（两个
+    // 首切蹦床的钩子调用序列与内核蹦床其后的三条）。
+    test_k1_fault_exit_code_pin();
+    test_process_stats();
+    test_power_cap_commit();
+    test_power_uclamp_commit();
+    test_intent_classifier();
+    test_per_thread_policy_key();
+    test_policy_band_write();
+    test_k2_trampoline_zeroing_pin();
+    test_first_run_hook_pin();
+    test_k5_vdso_leaf_admits();
+    test_k6_vdso_guard();
+    test_k7_map_bounds();
+    test_k8_vmo_write_atomic();
+    // 页表帧回收刀（K1a）：地址空间死亡后 L1 加 L2/L3 表树帧归还、ASID 同
+    // 点放号（PT1 到 PT4）。静默执法（fail = panic 停机冒烟自然红，零输出行
+    // 保 boot 相逐行零漂移）；末位新号纪律——ktest done 前、sched::init 前跑
+    // （单核：I3 只看本核镜像，延迟队列形态由 PT3 手工造）。须在 test_vmo
+    // 之后——其收尾已把本核 TTBR0 回内核空表，本测的即时归还判据依赖之。
+    test_pt_tree();
+    // 孤儿表（内核第二段件 1，2026-11-24）：跨表生命周期倒挂的零泄漏闭合
+    // （OR1 正向、OR2 反向、OR3 unmap 重扫点、OR4a 续接链、OR4b 回落臂）。静默
+    // 执法；末位新号
+    // 纪律——ktest done 前、sched::init 前跑（单核屏蔽窗即孤儿表的互斥窗）。
+    test_orphan();
+    // 创建侧排水助推（内核第二段件 2）：HT_DRAINQ 积压 → 助推排到帽下
+    // （DA1 直调面；DA2 经 process_create 的接线面；DA3 挑排面；DA4 自表
+    // 自引用面；DA5 满队列摘栈顶）。静默执法；末位新号。
+    test_drain_assist();
+    // SVC 派发尾排水（忙核回收驱动点）：HT_DRAINQ 积压 → 派发尾分拍排空、
+    // 通道端点 DEAD 面、注册件整拍上限、离场槽契约与 KL 窗内 drop（ST1
+    // 拍帽；ST2 通道 DEAD 面；ST3 接线；ST4 注册件整拍上限；ST5 离场槽与
+    // KL 窗内 drop）。静默执法；末位新号。
+    test_svc_tail_drain();
+    // 强杀配平（睡眠钉登记与群杀两臂代放）：SP0 空语境、SP1 睡眠队列臂、
+    // SP2 runqueue 臂、SP3 契约与全终局水位、SP4 钉是最后对外引用（代放经
+    // release_with_note 的牙口）与收尾对拍。静默执法；末位新号。
+    test_sleep_pin_release();
+    // 两侧样本的次序：上面五组在前——`test_pt_tree` 的即时归还判据依赖本核
+    // TTBR0 已回内核空表（`test_vmo` 收尾），且先于下面会建树、映页的样本；
+    // 内核小刀第二批样本（子模块 knives）在后。全组静默执法；末位新号。
+    // 内核小刀第二批（2026-11-25）样本（末位新号纪律——ktest done 前；sched::init
+    // 前跑；定义在子模块 knives）：TCR.AS 读回、CONTEXTIDR 环回、取频判定律与取频口、
+    // GIC 按 bank、堆入 ALLOC_LOCK、Vmar::Drop 守卫、锁版提交与连续 VMO 的 committed
+    // 水位、锁版孪生与系统调用调用点的帧窗计数、TLBS 模板立即数钉——全部静默执法
+    //（零新输出行）。
+    knives::run_batch2();
+    // 卡住看得见（stuck 面，2026-11-27）：判定律同源钉板 + 开关往返（末位新号
+    // 纪律——ktest done 前；sched::init 前跑，纯函数面用合成频率，零睡眠队列
+    // 触碰；静默执法零输出行）。
+    test_stuckface();
+    // 调度域遗漏审计小刀四把（2026-11-24 立、2026-12-04 随 H2 并线落地；定义在
+    // 文件尾「调度域遗漏审计小刀四把」段）：先落样本与测试缝隙、修法随后，未修树
+    // 上各样本各自变红。末位新号纪律——ktest done 前；sched::init 前跑。S34 的样本
+    // 例外（须在 timer::init 之后——由 main.rs 直调 `timer_mask_keepcur_late`）。
+    // S03：环走查步数帽（RINGCAP-K / SLEEPQCAP-K）。
+    test_walk_cap();
+    // S34（深 park 后保 cur 支解屏蔽）不在此序列——须在 timer::init 之后才有片长，
+    // 由 main.rs 直调 `timer_mask_keepcur_late`（TMRMASK-K，落在 BENCH 行之后）。
+    // S25：sched_getattr 自查换算精确（GETATTR-K2）。
+    test_sched_getattr_self_exact();
+    // S27：sched_getattr 对已退出目标 -EBADSTATE（GETATTR-K3）。
+    test_sched_getattr_exited();
+    // S22：策略表满槽止血（POLHZ-K）。
+    test_policy_hazard_park();
+    // 回收排水刀（2026-11-24 立、2026-12-04 随 H2 并线落地）：ktest 钉板，末位新号纪律。
+    // 先落的两枚只看句柄排水队列的观测位：HTPEND-K（入队置待办位；`reap_drain`
+    // 的空门支照调尾钩子冲空、冲空后清假）、HTCHUNK-K（分块帽下未冲空时待办位
+    // 保持真）。REAPQ 一侧的样本随后几笔。
+    test_ht_drain_pending();
+    test_ht_drain_chunk();
+    // REAPQ 一侧（每核一份）：REAP-K（往返与累计排水）、REAPOV-K（溢出三路：非
+    // current 的本核槽条目同步释放、计数）、REAPLK-K（溢出支的 current 条目泄漏）。
+    test_reapq_roundtrip();
+    test_reapq_overflow();
+    test_reapq_overflow_current();
+    // SVWX-K（2026-12-05）：系统调用结构锁窗出口与退出钩子入口只按锁位清账，两位
+    // 状态位不计（二十轮门第 18 轮的停机形）。
+    test_svc_exit_state_bits();
+    // 多核延杀（2026-12-05 立项落地）：ktest 钉板三枚，末位新号纪律——ktest done
+    // 前；sched::init 前跑；单核手搭（跨核的真形态由门控探针 opt/berry/term
+    // 钉）。静默执法零输出行。TERMM（群杀第三臂只标记对核环上的持键者与
+    // 对核无归属窗里的那一枚；带标者不出选、标记消费之后复原）、TERMH（闲者收割两形：CURRENT 空走回落账本、
+    // CURRENT 非空走任务位；Running 者与当前者不收）、TERMG（terminating 位拒
+    // thread_start；残余窗两态的返回码映射）。
+    test_term_mark_ring();
+    test_term_harvest();
+    test_term_gate();
+    test_term_yield_park();
+    // 遥测环分子先行律（G1.5 断言面的根修）：末位新号纪律——ktest done 前。
+    test_tel_den_after_ring();
+    // Wave 0 W0-7b/W0-8：extable 容错 uaccess、4KiB 内核栈守卫页、ChaCha20 CSPRNG、
+    // 不透明单调策略键与 PRIO_DEADLINE 护栏硬件实测（末位新号，ktest done 前）。
+    test_wave0_hardening();
+    // Wave 2AI：PI 侧路置位/清位并入 misfit 账本单源。
+    test_pi_misfit_ledger();
     berry_hal_aarch64::uart_puts(b"ktest done\n");
-    crate::splash::step(8, b"ktest done");
+    crate::splash::step(8);
+    // 开机事件环里程碑 KTEST_SELFTEST（契约 §6.1：ktest 形才有，`ktest done`；
+    // 生产形剖面里权重为零——stage_end_permille 为 None，不推进内核纪元末真值）。
+    crate::bootface::post(berry_telface::STAGE_KTEST_SELFTEST, 0);
     // Step 6：异常向量 + TrapFrame save/restore/eret 全链路验证（放最后）。
     test_exc();
 }
@@ -195,7 +328,8 @@ pub fn run() {
 /// 用例：调试槽退役面（4-5a：0xFE/0xFF 随 console 服务落地回落 -ENOTSUP——
 /// EL0 输出改走 channel_send 真 IPC）；未知号 0x99 -ENOTSUP（3-1 政策：错误码
 /// 自理、永不杀调用者；**T-1 起在册 31 号全实现——「未实现真号」样本随 0x35
-/// 退役**）；clock_read（MONOTONIC）两次读单调；handle 三操作经 syscall 全链路
+/// 退役**；B1 段立在册未实现面——0x85 预留位 + 五个 v2 桩同返 -ENOTSUP，K3）；
+/// clock_read（MONOTONIC）两次读单调；handle 三操作经 syscall 全链路
 /// 门控（close/duplicate + 旧值/坏 handle 拒）；3-4a per-process 表拆分（G 段）：
 /// 两表隔离 + take/insert_ref 迁移原语 + 子进程出生自带空表；3-4b channel 三号
 /// （H 段）：非阻塞队列语义 + handle 随消息迁移的原子序（「两进程交换一句消息」
@@ -254,9 +388,28 @@ fn test_syscall() {
     // B. 未知号（越界 0x99）一律 -ENOTSUP 存活——3-1 撤「畸形号杀」政策的
     //    EL1 侧正向断言。**「未实现真号」样本 0x35 已随 T-1 thread_start 实现
     //    退役**（样本断言会打到真 handler）；亦勿拿不在册的 0x38/0x39 冒充——
-    //    其 -ENOTSUP 成因与未知号相同，「在册未实现」覆盖点不存在；v2 新号
-    //    入册时若暂未实现，再立新样本（勿拿已实现号 0x33——会真退出杀 ktest）。
+    //    其 -ENOTSUP 成因与未知号相同；「在册未实现」覆盖点在下方 B1 段（0x85
+    //    预留位与五个 v2 桩，K3）；v2 新号入册时若暂未实现，在 B1 段立新样本
+    //    （勿拿已实现号 0x33——会真退出杀 ktest）。
     assert_eq!(svc4(0x99, 0, 0, 0), -95, "SYSCALL：未知号须 -ENOTSUP");
+
+    // B1. 在册未实现面（K3 桩改口，审计 2026-11-24）：-ENOTSUP 成因与 B 的未知号
+    //     不同——0x85 berry_attest 是在册预留位，未注册故落默认槽；0x4A/0x4B 与
+    //     0x77/0x78/0x79 是注册在册的 v2 桩（旧律：前两号恒返 0、后三号返
+    //     -ENOSYS）。六号一律 -ENOTSUP（ABI §8.0 永不 panic）。五号 handler 不取
+    //     句柄、不触 CURRENT，ktest 期可安全调用；静默断言零新输出行。
+    assert_eq!(svc4(crate::abi_gen::NR_BERRY_ATTEST as u64, 0, 0, 0), -95,
+        "SYSCALL：0x85 berry_attest 在册未实现须 -ENOTSUP（默认槽成因）");
+    assert_eq!(svc4(0x4A, 0, 0, 0), -95,
+        "SYSCALL：0x4A restricted_enter 在册未实现桩须 -ENOTSUP（不再恒返 0）");
+    assert_eq!(svc4(0x4B, 0, 0, 0), -95,
+        "SYSCALL：0x4B restricted_kick 在册未实现桩须 -ENOTSUP（不再恒返 0）");
+    assert_eq!(svc4(0x77, 0, 0, 0), -95,
+        "SYSCALL：0x77 guest_create 在册未实现桩须 -ENOTSUP（不再 -ENOSYS）");
+    assert_eq!(svc4(0x78, 0, 0, 0), -95,
+        "SYSCALL：0x78 vcpu_create 在册未实现桩须 -ENOTSUP（不再 -ENOSYS）");
+    assert_eq!(svc4(0x79, 0, 0, 0), -95,
+        "SYSCALL：0x79 vcpu_run 在册未实现桩须 -ENOTSUP（不再 -ENOSYS）");
 
     // B2. 信号面参数拒面（A7-4 段②，0x86/0x87 参数面样本——成功路径不测：
     // ktest 期 current 无 Process（0x35 先例），happy path 交 EL0 + smoke 兜底）。
@@ -351,7 +504,7 @@ fn test_syscall() {
         NR_VMAR_ALLOCATE, NR_VMAR_MAP, NR_VMAR_PROTECT, NR_VMAR_UNMAP, NR_VMO_COMMIT,
         NR_VMO_DECOMMIT, NR_VMO_GET_PHYS, NR_VMO_GET_SIZE, NR_VMO_READ, NR_VMO_WRITE,
     };
-    use crate::vmar::Vmar;
+    use crate::vmar::{Perm, Vmar};
     static mut EBUF: [u8; 16] = [0; 16]; // write 源 / read 目的（内核直映区）
     const PATTERN: u64 = 0x00C0_FFEE_0000_0055;
 
@@ -468,13 +621,19 @@ fn test_syscall() {
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv as u64, 0, 0), -16,
         "SYSCALL：映射中 close 须 -EBUSY");
     assert_eq!(
-        svc6(NR_VMAR_PROTECT as u64, hvm as u64, 1, crate::aspace::USER_VA as u64,
+        svc6(NR_VMAR_PROTECT as u64, hvm as u64, 2, crate::aspace::USER_VA as u64,
              PAGE_SIZE as u64, 0, 0),
         -95,
-        "SYSCALL：protect 缺 WRITE 须 -ENOTSUP（v1 只支持 R|W）"
+        "SYSCALL：protect 缺 READ 须 -ENOTSUP（只收 READ 与 READ|WRITE 两档）"
     );
     assert_eq!(
-        svc6(NR_VMAR_PROTECT as u64, hvm as u64, 5, crate::aspace::USER_VA as u64,
+        svc6(NR_VMAR_PROTECT as u64, hvm as u64, 7 /* READ|WRITE|EXECUTE */, crate::aspace::USER_VA as u64,
+             PAGE_SIZE as u64, 0, 0),
+        -13,
+        "SYSCALL：protect 同时 W|X 须 -EACCES（W^X）"
+    );
+    assert_eq!(
+        svc6(NR_VMAR_PROTECT as u64, hvm as u64, 1 << 10, crate::aspace::USER_VA as u64,
              PAGE_SIZE as u64, 0, 0),
         -22,
         "SYSCALL：protect 外位 rights 须 -EINVAL"
@@ -524,6 +683,293 @@ fn test_syscall() {
     );
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hdv as u64, 0, 0), 0,
         "SYSCALL：unmap 后 close demand vmo 放行（钉已放）");
+
+    // E3d. 只读映射档（系统字库全系统共享一份——一份物理页只读映进多个进程，
+    //      规则 17「系统字体单源」的零拷贝形）：
+    //      ① 可写映射仍要句柄带 WRITE；② rights=READ 只要 MAP|READ 的句柄，区间
+    //      登记为 UserRo、叶属性真是只读（切到这张根的页表实测：写必缺页、读得通）；
+    //      ③ protect 只降不升——只读区间请求可写 -EACCES（登记不变）、同档放行；
+    //      ④ 生来可写的区间降到只读之后同样升不回去（降权前后写通与缺页的对照）；
+    //      ⑤ demand VMO 不收只读映射（-ENOTSUP、零副作用）；⑥ 缺 READ -ENOTSUP、
+    //      外位 -EINVAL。
+    /// 借出引导表里的根 Vmar 给 `f`（ktest 单线程；借用随 `f` 结束，不跨 svc 调用）。
+    fn on_root(ht: &crate::handle::HandleTable, hvm: u32, f: impl FnOnce(&mut Vmar)) {
+        let (ovr, _) = ht
+            .get_raw(hvm, crate::handle::ObjType::Vmar, 0)
+            .expect("SYSCALL：E3d get root vmar");
+        // SAFETY: get_raw 已验槽在表、代号匹配、类型为 Vmar；ktest 单线程，这次借用
+        // 只做查询或切表，随 f 结束。
+        let vm = unsafe { &mut (*ovr.as_ptr()).obj }
+            .as_vmar_mut()
+            .expect("SYSCALL：E3d root vmar 本体");
+        f(vm);
+    }
+    // SAFETY: 同上。
+    unsafe { OUT = 0 };
+    assert_eq!(
+        svc6(NR_VMO_CREATE as u64, PAGE_SIZE as u64, 0, &raw mut OUT as u64, 0, 0, 0),
+        0,
+        "SYSCALL：E3d vmo_create"
+    );
+    let hsrc = unsafe { OUT } as u32;
+    assert_eq!(svc6(NR_VMO_COMMIT as u64, hsrc as u64, 0, PAGE_SIZE as u64, 0, 0, 0), 0,
+        "SYSCALL：E3d vmo_commit");
+    // SAFETY: 同上。
+    unsafe { OUT = 0 };
+    assert_eq!(
+        svc4(NR_HANDLE_DUPLICATE as u64, hsrc as u64, 9 /* MAP|READ */, &raw mut OUT as u64),
+        0,
+        "SYSCALL：E3d dup 收紧到 MAP|READ（共享只读资产的句柄形——不带 WRITE）"
+    );
+    let hro = unsafe { OUT } as u32;
+    let va_ro = crate::aspace::USER_VA; // E3 已 unmap——无重叠
+    // SAFETY: 同上（请求 VA 预写）。
+    unsafe { OUT = va_ro as u64 };
+    assert_eq!(
+        svc6(NR_VMAR_MAP as u64, hvm as u64, hro as u64, 0, &raw mut OUT as u64,
+             PAGE_SIZE as u64, 3 /* READ|WRITE */),
+        -13,
+        "SYSCALL：E3d ① 可写映射要句柄带 WRITE 须 -EACCES"
+    );
+    // SAFETY: 同上。
+    unsafe { OUT = va_ro as u64 };
+    assert_eq!(
+        svc6(NR_VMAR_MAP as u64, hvm as u64, hro as u64, 0, &raw mut OUT as u64,
+             PAGE_SIZE as u64, 1 /* READ */),
+        0,
+        "SYSCALL：E3d ② 只读映射"
+    );
+    assert_eq!(unsafe { OUT } as usize, va_ro, "SYSCALL：E3d ② 回写实际 VA");
+    // 区间登记的权限每次现查（svc 那一侧要可变借用同一个对象——借用不跨 svc 调用）。
+    let perm_now = |ht: &crate::handle::HandleTable| {
+        let mut got = None;
+        on_root(ht, hvm, |vm| got = vm.perm_of(va_ro, PAGE_SIZE).ok());
+        got
+    };
+    assert_eq!(perm_now(&ht), Some(Perm::UserRo), "SYSCALL：E3d ② 区间登记为只读");
+    // 硬件面：登记之外，叶属性也得真是只读——切到这张根的页表实测。EL1 与 EL0 查的
+    // 是同一个 AP 位，在 EL1 探与进程在 EL0 写等价。期望故障槽的读法：写之前武装、
+    // 写完槽被消费 = 真缺页了；读之前武装、读完槽还在 = 读没缺页。
+    let probe: u64 = 0x524F_5F50_524F_4245; // 「RO_PROBE」
+    on_root(&ht, hvm, |vm| vm.activate());
+    berry_hal_aarch64::trap::arm_expected_fault(va_ro);
+    // SAFETY: 预期 Permission fault（期望故障槽已武装，FAR 命中即恢复）；真写进去也
+    // 只落在本用例自己的 VMO 页上。
+    unsafe { core::ptr::write_volatile(va_ro as *mut u64, probe) };
+    assert!(
+        !berry_hal_aarch64::trap::fault_armed(),
+        "SYSCALL：E3d ② 只读映射的页写入居然没缺页"
+    );
+    berry_hal_aarch64::trap::arm_expected_fault(va_ro);
+    // SAFETY: 已映射的已提交页；读若缺页会命中期望槽（不致内核崩），由下一行点名。
+    let ro_read = unsafe { core::ptr::read_volatile(va_ro as *const u64) };
+    assert!(berry_hal_aarch64::trap::fault_armed(), "SYSCALL：E3d ② 只读映射的页读居然缺页");
+    assert_ne!(ro_read, probe, "SYSCALL：E3d ② 被拒的那笔写入没有落进页里");
+    berry_hal_aarch64::trap::arm_expected_fault(0);
+    assert_eq!(
+        svc6(NR_VMAR_PROTECT as u64, hvm as u64, 3, va_ro as u64, PAGE_SIZE as u64, 0, 0),
+        -13,
+        "SYSCALL：E3d ③ 只读区间升可写须 -EACCES"
+    );
+    assert_eq!(perm_now(&ht), Some(Perm::UserRo), "SYSCALL：E3d ③ 升权被拒后登记不变");
+    assert_eq!(
+        svc6(NR_VMAR_PROTECT as u64, hvm as u64, 1, va_ro as u64, PAGE_SIZE as u64, 0, 0),
+        0,
+        "SYSCALL：E3d ③ 同档放行"
+    );
+    // 同档放行之后叶属性照旧只读（升权被拒的那一次没有留下半截可写）。
+    berry_hal_aarch64::trap::arm_expected_fault(va_ro);
+    // SAFETY: 同上——预期 Permission fault。
+    unsafe { core::ptr::write_volatile(va_ro as *mut u64, probe) };
+    assert!(
+        !berry_hal_aarch64::trap::fault_armed(),
+        "SYSCALL：E3d ③ 同档放行后页仍须只读，写入居然没缺页"
+    );
+    assert_eq!(
+        svc6(NR_VMAR_UNMAP as u64, hvm as u64, va_ro as u64, PAGE_SIZE as u64, 0, 0, 0),
+        0,
+        "SYSCALL：E3d 只读区间 unmap"
+    );
+    berry_hal_aarch64::activate_aspace(0, 0);
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hro as u64, 0, 0), 0, "SYSCALL：E3d close 只读句柄");
+    // SAFETY: 同上。
+    unsafe { OUT = va_ro as u64 };
+    assert_eq!(
+        svc6(NR_VMAR_MAP as u64, hvm as u64, hsrc as u64, 0, &raw mut OUT as u64,
+             PAGE_SIZE as u64, 3 /* READ|WRITE */),
+        0,
+        "SYSCALL：E3d ④ 可写映射"
+    );
+    assert_eq!(perm_now(&ht), Some(Perm::UserRw), "SYSCALL：E3d ④ 登记为可写");
+    on_root(&ht, hvm, |vm| vm.activate());
+    // SAFETY: 可写映射的已提交页；这一笔不武装期望槽——真缺页就是内核崩，是最响的信号。
+    unsafe { core::ptr::write_volatile(va_ro as *mut u64, probe) };
+    // SAFETY: 同上；写后读回。
+    let rw_read = unsafe { core::ptr::read_volatile(va_ro as *const u64) };
+    assert_eq!(rw_read, probe, "SYSCALL：E3d ④ 可写映射写通");
+    assert_eq!(
+        svc6(NR_VMAR_PROTECT as u64, hvm as u64, 1, va_ro as u64, PAGE_SIZE as u64, 0, 0),
+        0,
+        "SYSCALL：E3d ④ 降到只读"
+    );
+    berry_hal_aarch64::trap::arm_expected_fault(va_ro);
+    // SAFETY: 预期 Permission fault（已降到只读；期望故障槽已武装）。
+    unsafe { core::ptr::write_volatile(va_ro as *mut u64, !probe) };
+    assert!(
+        !berry_hal_aarch64::trap::fault_armed(),
+        "SYSCALL：E3d ④ 降到只读后页写入居然没缺页"
+    );
+    berry_hal_aarch64::trap::arm_expected_fault(va_ro);
+    // SAFETY: 同上；读若缺页会命中期望槽。
+    let kept = unsafe { core::ptr::read_volatile(va_ro as *const u64) };
+    assert!(berry_hal_aarch64::trap::fault_armed(), "SYSCALL：E3d ④ 降到只读后页读居然缺页");
+    assert_eq!(kept, probe, "SYSCALL：E3d ④ 降权不动页里的内容");
+    berry_hal_aarch64::trap::arm_expected_fault(0);
+    assert_eq!(
+        svc6(NR_VMAR_PROTECT as u64, hvm as u64, 3, va_ro as u64, PAGE_SIZE as u64, 0, 0),
+        -13,
+        "SYSCALL：E3d ④ 升回去须 -EACCES（只降不升）"
+    );
+    berry_hal_aarch64::activate_aspace(0, 0);
+    assert_eq!(
+        svc6(NR_VMAR_UNMAP as u64, hvm as u64, va_ro as u64, PAGE_SIZE as u64, 0, 0, 0),
+        0,
+        "SYSCALL：E3d ④ unmap"
+    );
+    assert_eq!(svc6(NR_VMO_DECOMMIT as u64, hsrc as u64, 0, PAGE_SIZE as u64, 0, 0, 0), 0,
+        "SYSCALL：E3d decommit（映射已解除）");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hsrc as u64, 0, 0), 0, "SYSCALL：E3d close vmo");
+    // SAFETY: 同上。
+    unsafe { OUT = 0 };
+    assert_eq!(
+        svc6(NR_VMO_CREATE as u64, PAGE_SIZE as u64, 1, &raw mut OUT as u64, 0, 0, 0),
+        0,
+        "SYSCALL：E3d ⑤ vmo_create demand"
+    );
+    let hdro = unsafe { OUT } as u32;
+    // SAFETY: 同上。
+    unsafe { OUT = va_ro as u64 };
+    assert_eq!(
+        svc6(NR_VMAR_MAP as u64, hvm as u64, hdro as u64, 0, &raw mut OUT as u64,
+             PAGE_SIZE as u64, 1 /* READ */),
+        -95,
+        "SYSCALL：E3d ⑤ demand 只读映射须 -ENOTSUP"
+    );
+    assert_eq!(
+        svc6(NR_VMAR_UNMAP as u64, hvm as u64, va_ro as u64, PAGE_SIZE as u64, 0, 0, 0),
+        -2,
+        "SYSCALL：E3d ⑤ 零副作用（区间没登记）"
+    );
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hdro as u64, 0, 0), 0,
+        "SYSCALL：E3d ⑤ close demand vmo（没登记，放行）");
+    // ⑥ rights 面（Wave 0 W0-6b 硬件 W^X）：先于一切查表——句柄实参随意。
+    assert_eq!(
+        svc6(NR_VMAR_MAP as u64, hvm as u64, 0xDEAD, 0, &raw mut OUT as u64,
+             PAGE_SIZE as u64, 2 /* 只有 WRITE */),
+        -95,
+        "SYSCALL：E3d ⑥ map 缺 READ 须 -ENOTSUP"
+    );
+    assert_eq!(
+        svc6(NR_VMAR_MAP as u64, hvm as u64, 0xDEAD, 0, &raw mut OUT as u64,
+             PAGE_SIZE as u64, 7 /* READ|WRITE|EXECUTE — 违 W^X */),
+        -13,
+        "SYSCALL：E3d ⑥ map 同时请求 W|X 须 -EACCES（W^X）"
+    );
+    assert_eq!(
+        svc6(NR_VMAR_MAP as u64, hvm as u64, 0xDEAD, 0, &raw mut OUT as u64,
+             PAGE_SIZE as u64, 1 << 10 /* 外位 */),
+        -22,
+        "SYSCALL：E3d ⑥ map 外位 rights 须 -EINVAL"
+    );
+    // ⑦ Wave 0 W0-6b EL0 UserRx 完整 W^X 生命周期：
+    //   a) 映射 RIGHT_READ|RIGHT_EXECUTE → 登记为 UserRx、写缺页读通、禁退回 RW；
+    //   b) 降到 UserRo 后禁再升回 UserRx；
+    //   c) 映射 RW 写入后经 vmar_protect 封口为 UserRx → 写入缺页、读保留原值。
+    {
+        use crate::handle::RIGHT_EXECUTE;
+        let mut hwx: u32 = 0;
+        assert_eq!(
+            svc4(NR_VMO_CREATE as u64, PAGE_SIZE as u64, 0, &raw mut hwx as u64),
+            0,
+            "SYSCALL：E3d ⑦ vmo_create"
+        );
+        assert_eq!(
+            svc4(NR_VMO_COMMIT as u64, hwx as u64, 0, PAGE_SIZE as u64),
+            0,
+            "SYSCALL：E3d ⑦ vmo_commit"
+        );
+        let va_wx = 0x19_0000usize;
+        unsafe { OUT = va_wx as u64 };
+        assert_eq!(
+            svc6(NR_VMAR_MAP as u64, hvm as u64, hwx as u64, 0, &raw mut OUT as u64,
+                 PAGE_SIZE as u64, RIGHT_READ | RIGHT_EXECUTE),
+            0,
+            "SYSCALL：E3d ⑦ UserRx 映射须成功"
+        );
+        // 切到该根页表后实测硬件只读权限异常
+        on_root(&ht, hvm, |vm| vm.activate());
+        berry_hal_aarch64::trap::arm_expected_fault(va_wx);
+        unsafe { (va_wx as *mut u64).write_volatile(0x1122_3344_5566_7788) };
+        assert!(!berry_hal_aarch64::trap::fault_armed(), "SYSCALL：E3d ⑦ UserRx 写入须缺页");
+        // UserRx → UserRw 须 -EACCES（已封口代码不可再写）
+        assert_eq!(
+            svc6(NR_VMAR_PROTECT as u64, hvm as u64, RIGHT_READ | RIGHT_WRITE,
+                 va_wx as u64, PAGE_SIZE as u64, 0, 0),
+            -13,
+            "SYSCALL：E3d ⑦ UserRx→UserRw 须 -EACCES"
+        );
+        assert_eq!(
+            svc6(NR_VMAR_PROTECT as u64, hvm as u64, RIGHT_READ | RIGHT_WRITE | RIGHT_EXECUTE,
+                 va_wx as u64, PAGE_SIZE as u64, 0, 0),
+            -13,
+            "SYSCALL：E3d ⑦ protect W|X 须 -EACCES"
+        );
+        assert_eq!(
+            svc6(NR_VMAR_PROTECT as u64, hvm as u64, RIGHT_READ,
+                 va_wx as u64, PAGE_SIZE as u64, 0, 0),
+            0,
+            "SYSCALL：E3d ⑦ UserRx→UserRo 降级放行"
+        );
+        assert_eq!(
+            svc6(NR_VMAR_PROTECT as u64, hvm as u64, RIGHT_READ | RIGHT_EXECUTE,
+                 va_wx as u64, PAGE_SIZE as u64, 0, 0),
+            -13,
+            "SYSCALL：E3d ⑦ UserRo→UserRx 升权须 -EACCES"
+        );
+        assert_eq!(
+            svc4(NR_VMAR_UNMAP as u64, hvm as u64, va_wx as u64, PAGE_SIZE as u64),
+            0,
+            "SYSCALL：E3d ⑦ unmap rx"
+        );
+        // W→X 装载后封口：RW 写入 → protect(UserRx) → 写缺页、读保真
+        unsafe { OUT = va_wx as u64 };
+        assert_eq!(
+            svc6(NR_VMAR_MAP as u64, hvm as u64, hwx as u64, 0, &raw mut OUT as u64,
+                 PAGE_SIZE as u64, RIGHT_READ | RIGHT_WRITE),
+            0,
+            "SYSCALL：E3d ⑦ W→X 先映 RW"
+        );
+        let seal_val = 0xD503_201F_D65F_03C0u64;
+        unsafe { (va_wx as *mut u64).write_volatile(seal_val) };
+        assert_eq!(
+            svc6(NR_VMAR_PROTECT as u64, hvm as u64, RIGHT_READ | RIGHT_EXECUTE,
+                 va_wx as u64, PAGE_SIZE as u64, 0, 0),
+            0,
+            "SYSCALL：E3d ⑦ UserRw→UserRx 封口放行"
+        );
+        berry_hal_aarch64::trap::arm_expected_fault(va_wx);
+        unsafe { (va_wx as *mut u64).write_volatile(0) };
+        assert!(!berry_hal_aarch64::trap::fault_armed(), "SYSCALL：E3d ⑦ 封口后写入须缺页");
+        let got_seal = unsafe { (va_wx as *const u64).read_volatile() };
+        assert_eq!(got_seal, seal_val, "SYSCALL：E3d ⑦ 封口后原内容须保真");
+        assert_eq!(
+            svc4(NR_VMAR_UNMAP as u64, hvm as u64, va_wx as u64, PAGE_SIZE as u64),
+            0,
+            "SYSCALL：E3d ⑦ unmap seal"
+        );
+        berry_hal_aarch64::activate_aspace(0, 0);
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hwx as u64, 0, 0), 0, "SYSCALL：E3d ⑦ close vmo");
+    }
 
     // E4. vmar_allocate：子 Vmar 入表授父 rights；子界内 map 成功面（只验状态，
     //     映射本体 E3 已覆盖）。
@@ -1056,7 +1502,7 @@ fn test_syscall() {
         //
         // **dpg 供给面记账与「demand 注销序先于还帧」证明**（帧归还刀件 C
         // ——NR_PAGER_SUPPLY_MAPPED_TABLE 的 PTE 面）：④/⑤/⑥ 供给的页
-        // 全经 `Vmar::supply_page` 填叶，mapcnt 记账在 VMO ledger——
+        // 全经 `Vmar::supply_page_global` 填叶，mapcnt 记账在 VMO ledger——
         // **「Region 记账外」的真实面 = dpg 池侧引用**：armed EL0 槽只持
         // far/asid 数字（不持 mapcnt/demand_pins 记账），属主解析全走
         // `demand_root(asid)` 反查。故 teardown 序的安全性锚在**注销先行
@@ -1420,6 +1866,52 @@ fn test_syscall() {
         "SYSCALL：process_start sp 未 16 对齐须 -EINVAL"
     );
 
+    // F3a. K4 转发权门负例（审计 2026-11-24）：bootstrap 迁移即能力委托——活值
+    //      缺 RIGHT_TRANSFER 须 -EACCES，且**迁前拒**（检在 take 之前）。fixture
+    //      自建：手插带 TRANSFER 的 VMO 句柄，经 duplicate 收紧成无 TRANSFER 的
+    //      活别名（H9 同形）。门未落地时本调用走成功路径 spawn（ktest 在
+    //      sched::init 前——CURRENT 为空），故样本与门同批落。三证拒后零变化：
+    //      调用者句柄原值仍活 / 子表仍空 / 进程未起。
+    let hk4 = ht
+        .insert(
+            KernelObj::Vmo(Vmo::create(PAGE_SIZE).expect("ktest：装配 VMO（可信语境）")),
+            RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_TRANSFER,
+        )
+        .expect("SYSCALL：insert 带 TRANSFER 的 VMO（K4 fixture）");
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    // dup 出参槽（原子量形态——本批新增样本不添 `static mut`、不添 unsafe 块）。
+    static K4_OUT: AtomicU32 = AtomicU32::new(0);
+    K4_OUT.store(0, Ordering::Relaxed);
+    assert_eq!(
+        svc4(NR_HANDLE_DUPLICATE as u64, hk4 as u64, RIGHT_READ, &raw const K4_OUT as u64),
+        0,
+        "SYSCALL：K4 前置——dup 收紧去 TRANSFER"
+    );
+    let hk4_ro = K4_OUT.load(Ordering::Relaxed);
+    assert_ne!(hk4_ro, 0, "SYSCALL：K4 dup 须回填新 handle");
+    assert_eq!(
+        svc6(NR_PROCESS_START as u64, hp as u64, hth as u64, 0x1000, 0x4000, hk4_ro as u64, 0),
+        -13,
+        "SYSCALL：K4 process_start 的 bootstrap 缺 TRANSFER 须 -EACCES（迁前拒）"
+    );
+    // 三证（任一不成立 = 门检在 take 之后，或拒后仍有迁移）。
+    assert!(
+        ht.get(hk4_ro, ObjType::Vmo, RIGHT_READ).is_ok(),
+        "SYSCALL：K4 拒后调用者句柄原值须仍活（零 take，代号不变）"
+    );
+    let (k4p, _) = ht.get(hp, ObjType::Process, 0).expect("SYSCALL：K4 get process");
+    let k4proc = k4p.as_process().expect("SYSCALL：K4 hp 须指 Process");
+    assert_eq!(k4proc.ht.used_count(), 0, "SYSCALL：K4 拒后子表须仍空（零迁入）");
+    assert!(!k4proc.started, "SYSCALL：K4 拒后进程须仍未 start");
+    assert_eq!(
+        svc6(NR_THREAD_START as u64, hth as u64, 0x1000, 0x4000, 0, 0, 0),
+        -37,
+        "SYSCALL：K4 拒后 thread_start 须仍 -EBADSTATE（进程未起——行为面佐证）"
+    );
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hk4_ro as u64, 0, 0), 0, "SYSCALL：K4 close 别名");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hk4 as u64, 0, 0), 0, "SYSCALL：K4 close 源 VMO");
+
     // F3b. thread_start 门控面（T-1 0x35 四参）：与 process_start 同校验序的
     //      错误臂——ktest 在 berry_sched::init 之前跑，成功路径会 spawn
     //      （不可测，交 EL0 运行期自验）。坏 handle / 对 Vmar → -EBADF；
@@ -1635,10 +2127,12 @@ fn test_syscall() {
     //     （带 Mapped Region）+ VMO **不显式 unmap 直接 drain**——phase-1
     //     Vmar::Drop 兜底清账（clear_leaves 先于 untrack_map → mapcnt 归零
     //     ）→ phase-2 VMO 泄漏判据放行（any_mapped==false）→ 真销毁 →
-    //     Vmo::Drop 还帧。水位差 = VMO 数据页 2（表树帧不回收——v1 政策
-    //     ，clear_leaves 只清叶不还中间表）；asid 归还（root）与 Region
-    //     清账由断言①/② 的组合路径覆盖。此用例即 A 线主罪的微缩复现与
-    //     修复验证（旧语义此处 2 页全泄漏）。
+    //     Vmo::Drop 还帧。水位差 = VMO 数据页 2 **加表树帧 3**（页表帧回收刀
+    //     K1a：映射 0x5600_0000 落 L1 槽 1，树 = L1 一帧 + 该槽下一张 L2 +
+    //     一张 L3；drain 时本核在内核空表上、无核钉着本树号，Vmar::Drop 内
+    //     就地归还并放 ASID）；asid 归还由末持有者 Drop 执行（不再限根——
+    //     子活过根时号随树扣到末持有者）。此用例即 A 线主罪的微缩复现与
+    //     修复验证（旧语义此处 2 页全泄漏；表树帧不回收时代差值恒 2）。
     let mut ht_fr = crate::handle::HandleTable::new();
     let hfr_v = ht_fr
         .insert(
@@ -1672,10 +2166,433 @@ fn test_syscall() {
     }
     let fr_before_drain = crate::mm::allocated_pages();
     ht_fr.drain();
+    // 守住的性质：drain 须把 VMO 数据页与整棵表树的帧全数还给伙伴分配器。
+    // 变红形态——表树帧不回收（差值退回 2）；Drop 少还一张表（3 或 4）；
+    // 多还（> 5：把仍在用的帧还了，或 L1 重复归还）。
     assert_eq!(
         fr_before_drain - crate::mm::allocated_pages(),
-        2,
-        "SYSCALL：drain 双相须还帧 2 页（phase-1 Vmar Drop 清账 + phase-2 Vmo Drop 还帧——帧归还刀断言②）"
+        5,
+        "SYSCALL：drain 双相须还帧 5 页（VMO 数据页 2 + 表树帧 3〔L1 加 L2 加 L3，页表帧回收刀〕——帧归还刀断言②）"
+    );
+
+    // F6b/F6c. committed 聚合水位配平（2026-11-24 遗漏审计清偿——VMO_
+    //     COMMITTED_PAGES 注释与遥测规格 V2 均承诺「Drop 逐页 −1」，实现
+    //     自 0f7d6f92 起 Drop 两臂均无出账〔水位只增不减，bsh free 的
+    //     committed 随跑随虚高〕；contig 建账臂则从未入账）。本组断言
+    //     「没补实现就红」：直接构造→drop，水位须回初值。
+    //     F6b 匿名臂：commit 3 页 → +3；drop（无映射，全页 droppable）
+    //     → 实还 3 → −3。
+    let cp0 = crate::vmo::committed_pages();
+    let mut v6b = Vmo::create(3 * PAGE_SIZE).expect("SYSCALL：F6b 建 VMO（可信语境）");
+    v6b.commit(crate::mm::frames(), 0, 3 * PAGE_SIZE)
+        .expect("SYSCALL：F6b commit 3 页");
+    assert_eq!(
+        crate::vmo::committed_pages(),
+        cp0 + 3,
+        "SYSCALL：F6b commit 后 committed 水位须 +3（建账面——存量行为钉板）"
+    );
+    drop(v6b);
+    assert_eq!(
+        crate::vmo::committed_pages(),
+        cp0,
+        "SYSCALL：F6b 无映射 VMO drop 后 committed 水位须回初值（Drop 匿名 drain 臂逐页出账）"
+    );
+    //     F6c contig 臂：建账按 npages 入账、drop 按 npages 出账（遥测规格
+    //     V1/V2 口径——3 页请求占 order-2 阶块 4 页，阶块尾 1 页浪费留在
+    //     alloc − committed 差额里可见，不入 committed）。帧池余量先行断言
+    //     （order-2 块 4 页加 64 页余量），建账失败即响亮 panic——本臂此前
+    //     `if let Ok` 静默跳过，帧池紧张态下防线空过恒绿。
+    let (tot_f6c, rsv_f6c, alc_f6c) = crate::mm::memstat_frame_counts();
+    let free_f6c = tot_f6c.saturating_sub(rsv_f6c).saturating_sub(alc_f6c);
+    // 红：帧池余量不足以让本臂真跑（此前形态是静默跳过——恒绿无活性）。
+    assert!(
+        free_f6c >= 4 + 64,
+        "SYSCALL：F6c 前置——帧池余量 {free_f6c} 页不足（total {tot_f6c} reserved \
+         {rsv_f6c} allocated {alc_f6c}）；本臂不得静默跳过"
+    );
+    let v6c = Vmo::create_contiguous_global(3 * PAGE_SIZE).unwrap_or_else(|e| {
+        panic!(
+            "SYSCALL：F6c contig 建账失败 {e:?}——帧池余量 {free_f6c} 页仍取不到 \
+             order-2 块（碎片态）；本臂不得静默跳过"
+        )
+    });
+    // 红：建账回退整阶口径（+4）；建账臂漏挂（+0）。
+    assert_eq!(
+        crate::vmo::committed_pages(),
+        cp0 + 3,
+        "SYSCALL：F6c contig 建账须按 npages 入账（3 页请求 → committed +3；阶块第 4 页是 buddy 尾浪费，不入 committed）"
+    );
+    drop(v6c);
+    // 红：Drop 的 contig 臂口径与建账不一致（按整阶出账 → 比初值少 1；漏出账
+    // → 比初值多 3）；出账取的是 2^order 而非建账 npages。
+    assert_eq!(
+        crate::vmo::committed_pages(),
+        cp0,
+        "SYSCALL：F6c contig drop 后 committed 水位须回初值（出账 npages 与建账配平）"
+    );
+
+    // F7. 环破与队列排空（通道令牌永生根治刀，2026-11-23——B 面 469 页/轮
+    //     表面泄漏的微缩复现与修复验证）：携 handle 的消息滞留通道 → 双端
+    //     handle 全关 → 全终局（last-one-out-frees）排空释放令牌 → VMO refs
+    //     归零 → 既有 Vmo::Drop 还帧（水位口径同 F4d/F6：mm::allocated_pages）
+    //     + 环破双端销毁（队列预储 Box 走整页路径如实还）；负例：对端 DEAD
+    //     后发件得 -EBADSTATE（ABI §8.2 现役码——环破刀 send 错误面）。
+    //     旧语义此处两数据页 + 双端对象全泄漏（互钉成环 + 令牌无释放面）。
+    static mut F7_HND: [u32; 8] = [0; 8];
+    static mut F7_BUF: [u8; 16] = [0; 16];
+    let f7_used_before = ht.used_count();
+    // 队列预储页数确定性证书：Message×CHAN_DEPTH > 2048（slab 帽）走整页
+    // 路径、每端 ceil 到整页——水位差可精确断言（heap.rs「大对象页如实归还」）。
+    const _: () = assert!(
+        core::mem::size_of::<crate::channel::Message>() * crate::channel::CHAN_DEPTH > 2048
+            // 上界冻结（审查 P2-1 修复回写 2026-11-23）：≤1 页时 ceil 与堆
+            // 2^order 幂次恰等——超过则两式发散，本断言把几何钉死在此界内。
+            && core::mem::size_of::<crate::channel::Message>() * crate::channel::CHAN_DEPTH
+                <= PAGE_SIZE
+    );
+    let f7_queue_pages =
+        (core::mem::size_of::<crate::channel::Message>() * crate::channel::CHAN_DEPTH
+            + PAGE_SIZE
+            - 1)
+            / PAGE_SIZE;
+    // 正例主体：新端点对 + 2 页已 commit 未映射 VMO（令牌滞留形——能力全权
+    // 交给消息、无人映射它）→ send 携 handle（take 出表，令牌随消息入队）。
+    // SAFETY: svc 同步异常；F7 系静态本函数私有。
+    unsafe { OUT = 0; CHILD_OUT = 0 };
+    assert_eq!(
+        svc4(crate::syscall::NR_CHANNEL_CREATE as u64, 0,
+             &raw mut OUT as u64, &raw mut CHILD_OUT as u64),
+        0,
+        "SYSCALL：F7 建 strand 用端点对"
+    );
+    let (f7c0, f7c1) = (unsafe { OUT } as u32, unsafe { CHILD_OUT } as u32);
+    let hf7o = ht
+        .insert(
+            KernelObj::Vmo(Vmo::create(2 * PAGE_SIZE).expect("SYSCALL：F7 建 VMO（可信语境）")),
+            RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER,
+        )
+        .expect("SYSCALL：F7 insert VMO（TRANSFER 面随行迁移资格）");
+    let (ovo, _) = ht
+        .get_raw(hf7o, ObjType::Vmo, 0)
+        .expect("SYSCALL：F7 取 VMO 引用");
+    // SAFETY: get_raw 门控后取本体；ktest 单核 boot 屏蔽窗（F6 同款）。
+    unsafe {
+        (*ovo.as_ptr())
+            .obj
+            .as_vmo_mut()
+            .unwrap()
+            .commit(crate::mm::frames(), 0, 2 * PAGE_SIZE)
+            .expect("SYSCALL：F7 commit 2 页");
+    }
+    // SAFETY: 同上（send 源/随行数组走 EL1 高半直映）。
+    unsafe { F7_HND[0] = hf7o };
+    assert_eq!(
+        svc6(crate::syscall::NR_CHANNEL_SEND as u64, f7c0 as u64,
+             &raw const F7_BUF as u64, 4, &raw const F7_HND as u64, 1, 0),
+        0,
+        "SYSCALL：F7 携 handle send（令牌滞留对端队列）"
+    );
+    // 双端全关：close f7c0（对外归零 → 标 DEAD，无帧面）→ close f7c1（对端
+    // 已 DEAD → 全终局：排空释放滞留令牌 → VMO refs 0 → Vmo::Drop 还 2 页；
+    // 拆环双销毁 → 双队列预储页如实还）。
+    let fr_before_f7 = crate::mm::allocated_pages();
+    assert_eq!(
+        svc4(NR_HANDLE_CLOSE as u64, f7c0 as u64, 0, 0),
+        0,
+        "SYSCALL：F7 close end0（标 DEAD）"
+    );
+    assert_eq!(
+        crate::mm::allocated_pages(),
+        fr_before_f7,
+        "SYSCALL：F7 单端关不得还帧（对端仍活——终局未到）"
+    );
+    assert_eq!(
+        svc4(NR_HANDLE_CLOSE as u64, f7c1 as u64, 0, 0),
+        0,
+        "SYSCALL：F7 close end1（触发全终局）"
+    );
+    assert_eq!(
+        fr_before_f7 - crate::mm::allocated_pages(),
+        2 + 2 * f7_queue_pages,
+        "SYSCALL：F7 全终局须还帧 = VMO 数据页 2 + 双端队列页（排空释放滞留令牌 + 环破双销毁）"
+    );
+    assert_eq!(
+        ht.used_count(),
+        f7_used_before,
+        "SYSCALL：F7 终局后表槽数复原（端点对 + VMO 槽全净）"
+    );
+    // 负例：对端 DEAD 后发件 → -EBADSTATE（-37）。新端点对，关一端后从
+    // 另一端发（目的端 = 已 DEAD 端）。
+    // SAFETY: 同上。
+    unsafe { OUT = 0; CHILD_OUT = 0 };
+    assert_eq!(
+        svc4(crate::syscall::NR_CHANNEL_CREATE as u64, 0,
+             &raw mut OUT as u64, &raw mut CHILD_OUT as u64),
+        0,
+        "SYSCALL：F7 建负例端点对"
+    );
+    let (f7d0, f7d1) = (unsafe { OUT } as u32, unsafe { CHILD_OUT } as u32);
+    assert_eq!(
+        svc6(crate::syscall::NR_CHANNEL_SEND as u64, f7d0 as u64,
+             &raw const F7_BUF as u64, 4, 0, 0, 0),
+        0,
+        "SYSCALL：F7 负例前置——对端活时发件得 0"
+    );
+    assert_eq!(
+        svc4(NR_HANDLE_CLOSE as u64, f7d1 as u64, 0, 0),
+        0,
+        "SYSCALL：F7 关负例对端（标 DEAD）"
+    );
+    assert_eq!(
+        svc6(crate::syscall::NR_CHANNEL_SEND as u64, f7d0 as u64,
+             &raw const F7_BUF as u64, 4, 0, 0, 0),
+        -37,
+        "SYSCALL：F7 对端 DEAD 后发件须 -EBADSTATE（环破刀 send 错误面）"
+    );
+    assert_eq!(
+        svc4(NR_HANDLE_CLOSE as u64, f7d0 as u64, 0, 0),
+        0,
+        "SYSCALL：F7 负例清场（终任一端全终局收口）"
+    );
+    assert_eq!(
+        ht.used_count(),
+        f7_used_before,
+        "SYSCALL：F7 负例清场后表槽数复原"
+    );
+
+    // F7b. drain 面（通道刀审查 P1-2 修复回写，2026-11-23——**动机路径的
+    //      自动化防线**）：同 F7 滞留令牌形，但双端不经 close 而随**整表
+    //      drain** 走（进程死亡的真实路径：terminate/HT_DRAINQ →
+    //      `p.ht.drain()` → phase-2 钩子 → 全终局）——F7 只盖 close 钩子面
+    //      ，本用例防 drain 钩子回归（写错则 ktest 全绿也抓不到动机场景）。
+    //      几何口径与 F7 同式：VMO 数据页 2 + 双端队列页。
+    // SAFETY: F7 系静态复用（本函数私有）。
+    unsafe { OUT = 0; CHILD_OUT = 0 };
+    assert_eq!(
+        svc4(crate::syscall::NR_CHANNEL_CREATE as u64, 0,
+             &raw mut OUT as u64, &raw mut CHILD_OUT as u64),
+        0,
+        "SYSCALL：F7b 建 drain 用端点对"
+    );
+    let (f7bc0, f7bc1) = (unsafe { OUT } as u32, unsafe { CHILD_OUT } as u32);
+    let hf7bo = ht
+        .insert(
+            KernelObj::Vmo(Vmo::create(2 * PAGE_SIZE).expect("SYSCALL：F7b 建 VMO（可信语境）")),
+            RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER,
+        )
+        .expect("SYSCALL：F7b insert VMO");
+    let (ovo_b, _) = ht
+        .get_raw(hf7bo, ObjType::Vmo, 0)
+        .expect("SYSCALL：F7b 取 VMO 引用");
+    // SAFETY: get_raw 门控后取本体；ktest 单核 boot 屏蔽窗（F7 同款）。
+    unsafe {
+        (*ovo_b.as_ptr())
+            .obj
+            .as_vmo_mut()
+            .unwrap()
+            .commit(crate::mm::frames(), 0, 2 * PAGE_SIZE)
+            .expect("SYSCALL：F7b commit 2 页");
+    }
+    // SAFETY: send 源/随行走 EL1 高半直映（F7 同款）。
+    // 槽位勘误（2026-11-24 遗漏审计 F7b 清偿——本用例落库后首次真执行即
+    // -EBADF panic）：随行指针恒取 `&F7_HND`（=&[0]），handle 须写槽 0。
+    // 原稿写槽 [1] 而指针仍指槽 0 ⇒ send 取到 F7 已 take 作废的旧值。
+    // 判例：抄改测试时「槽下标」与「取址基」必须同改；从未执行的测试
+    // 不是防线。
+    unsafe { F7_HND[0] = hf7bo };
+    assert_eq!(
+        svc6(crate::syscall::NR_CHANNEL_SEND as u64, f7bc0 as u64,
+             &raw const F7_BUF as u64, 4, &raw const F7_HND as u64, 1, 0),
+        0,
+        "SYSCALL：F7b 携 handle send（令牌滞留对端队列）"
+    );
+    // 双端 take → insert_ref 迁入本地表（G0 迁移原语——进程死亡的 bootstrap
+    // /gift 同构形），再整表 drain。
+    let (e0obj, e0r) = ht.take(f7bc0).expect("SYSCALL：F7b take 端点 0");
+    let (e1obj, e1r) = ht.take(f7bc1).expect("SYSCALL：F7b take 端点 1");
+    let mut ht_f7b = crate::handle::HandleTable::new();
+    let _ = ht_f7b.insert_ref(e0obj, e0r).expect("SYSCALL：F7b 迁入端点 0");
+    let _ = ht_f7b.insert_ref(e1obj, e1r).expect("SYSCALL：F7b 迁入端点 1");
+    let fr_before_f7b = crate::mm::allocated_pages();
+    ht_f7b.drain();
+    assert_eq!(
+        fr_before_f7b - crate::mm::allocated_pages(),
+        2 + 2 * f7_queue_pages,
+        "SYSCALL：F7b 整表 drain 须还帧 = VMO 数据页 2 + 双端队列页（drain phase-2 钩子 → 全终局排空——通道刀动机路径防线）"
+    );
+    assert_eq!(
+        ht.used_count(),
+        f7_used_before,
+        "SYSCALL：F7b 后本表槽数复原（端点对与 VMO 槽全净——VMO 令牌被排空释放）"
+    );
+
+    // F7c. 深链终局级联（2026-12-10——级联迭代化的回归钉板）：N 对端点串成链
+    //      ——把第 k+1 对的 0 端复制一份、从第 k 对的 0 端发过去（令牌落进第 k
+    //      对 1 端的队列、攥着引用）；链上各对的表柄陆续全关（各对停在「1 端
+    //      DEAD、0 端只剩互钉 + 那枚令牌」）；最后关第 1 对——它的排空释放第 2
+    //      对的令牌，连锁拆到第 N 对。旧形「赢单即递归」每个连锁对多压约 1 KiB
+    //      内核栈（release 1088B / debug 1024B），N=270 时连锁 269 层、合计约
+    //      269 KiB；新形赢到的对进待办栈、栈深恒定。
+    //      造链分批：每进程 channel 端点配额 64（`process::MAX_CHANNEL_PER_PROC`），
+    //      一次造不满 N 对——每批 29 对（58 端点），批内先连，再接到上一批的尾
+    //      对上，然后把已经「持令牌、已发件」的对的表柄关掉腾配额；全程在表里
+    //      的 channel 端点至多 4 + 58 < 64（第 1 对两端 + 上一批尾对两端——尾对
+    //      的 1 端要留到它发完件：对端 DEAD 的发件得 -EBADSTATE）。
+    //      （提案原稿 N=256 一次造齐——实靴在「建链上第 32 对端点」-12：配额帽；
+    //      第一版分批先把尾对的 1 端关了——实靴在「第 29 对携令牌发件」-37。）
+    const F7C_BATCH: usize = 29;
+    const F7C_BATCHES: usize = 10;
+    const F7C_N: usize = F7C_BATCH * F7C_BATCHES;
+    // 栈水位探针（2026-12-10 实靴补）：开机栈下方没有守卫页——把级联改回「赢单即
+    // 递归」时 289 层约 289 KiB 一路写穿到静态区（突变实抓：GIC 的 BANKS 静态量被
+    // 清零，远处的 gic_banks 断言才红，本测自己不响）。在本帧之下另起一帧铺
+    // 192 KiB 花纹再返回，级联后查它的低段 160 KiB：迭代形栈深恒定（几 KiB，全落
+    // 在预留的高段 32 KiB 内）；递归形必然写进低段——在本测里当场红。
+    const F7C_PROBE: usize = 192 * 1024;
+    const F7C_PROBE_HEADROOM: usize = 32 * 1024;
+    fn f7c_pattern(off: usize) -> u8 {
+        (off as u8) ^ ((off >> 8) as u8) ^ 0xA5
+    }
+    #[inline(never)]
+    fn f7c_probe_fill() -> (usize, usize) {
+        let mut probe = [0u8; F7C_PROBE];
+        let base = probe.as_mut_ptr() as usize;
+        // SAFETY: 本帧私有数组，下标不越界；volatile 写防优化。
+        unsafe {
+            for i in 0..F7C_PROBE {
+                core::ptr::write_volatile(probe.as_mut_ptr().add(i), f7c_pattern(i));
+            }
+        }
+        core::hint::black_box(probe.as_ptr());
+        (base, base + F7C_PROBE)
+    }
+    let (f7c_probe_lo, f7c_probe_hi) = f7c_probe_fill();
+    let f7c_used_before = ht.used_count();
+    // 造一对端点。
+    let f7c_pair = |k: usize| -> (u32, u32) {
+        // SAFETY: svc 同步异常；OUT / CHILD_OUT 系本函数私有静态。
+        unsafe { OUT = 0; CHILD_OUT = 0 };
+        assert_eq!(
+            svc4(crate::syscall::NR_CHANNEL_CREATE as u64, 0,
+                 &raw mut OUT as u64, &raw mut CHILD_OUT as u64),
+            0,
+            "SYSCALL：F7c 建链上第 {k} 对端点"
+        );
+        // SAFETY: svc 返回后读出参。
+        unsafe { (OUT as u32, CHILD_OUT as u32) }
+    };
+    // 把第 k_dst 对的 0 端（dst0）复制一份、从第 k_src 对的 0 端（src0）发过去。
+    let f7c_link = |k_src: usize, src0: u32, dst0: u32, k_dst: usize| {
+        // SAFETY: 同上。
+        unsafe { OUT = 0 };
+        assert_eq!(
+            svc4(NR_HANDLE_DUPLICATE as u64, dst0 as u64,
+                 (crate::handle::RIGHT_SEND | crate::handle::RIGHT_RECV
+                    | crate::handle::RIGHT_DUPLICATE | crate::handle::RIGHT_TRANSFER) as u64,
+                 &raw mut OUT as u64),
+            0,
+            "SYSCALL：F7c 复制第 {k_dst} 对的 0 端"
+        );
+        // SAFETY: 随行数组恒取槽 0（槽下标与取址基同取——F7b 判例）。
+        unsafe { F7_HND[0] = OUT as u32 };
+        assert_eq!(
+            svc6(crate::syscall::NR_CHANNEL_SEND as u64, src0 as u64,
+                 &raw const F7_BUF as u64, 4, &raw const F7_HND as u64, 1, 0),
+            0,
+            "SYSCALL：F7c 第 {k_src} 对携令牌发件（令牌落对端队列）"
+        );
+    };
+    // 关一个表柄（k = 链上第几对，从 1 数；end = 哪一端）。
+    let f7c_close = |h: u32, k: usize, end: &str| {
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, h as u64, 0, 0), 0, "SYSCALL：F7c 关第 {k} 对的 {end}");
+    };
+    let (mut f7c_head0, mut f7c_head1) = (0u32, 0u32);
+    let (mut f7c_prev0, mut f7c_prev1) = (0u32, 0u32);
+    for b in 0..F7C_BATCHES {
+        let base = b * F7C_BATCH;
+        let (mut ha, mut hb) = ([0u32; F7C_BATCH], [0u32; F7C_BATCH]);
+        for i in 0..F7C_BATCH {
+            let (a, e) = f7c_pair(base + i);
+            ha[i] = a;
+            hb[i] = e;
+        }
+        for i in 0..F7C_BATCH - 1 {
+            f7c_link(base + i, ha[i], ha[i + 1], base + i + 1);
+        }
+        let keep_first = b == 0;
+        if keep_first {
+            f7c_head0 = ha[0];
+            f7c_head1 = hb[0];
+        } else {
+            // 上一批尾对 → 本批首对。上一批尾对此刻「持令牌、已发件」——1 端先关
+            //（标 DEAD），0 端后关（只剩互钉 + 令牌，未终局）。
+            f7c_link(base - 1, f7c_prev0, ha[0], base);
+            f7c_close(f7c_prev1, base, "1 端（上一批尾对——已持令牌、已发件）");
+            f7c_close(f7c_prev0, base, "0 端（上一批尾对）");
+        }
+        // 本批除首尾外的各对：1 端先关（标 DEAD；对端仍有表柄——未终局），0 端
+        // 后关（只剩互钉 + 令牌，refs==2——未终局）。第 1 对（首批首对）留到最后。
+        for i in usize::from(keep_first)..F7C_BATCH - 1 {
+            f7c_close(hb[i], base + i + 1, "1 端");
+            f7c_close(ha[i], base + i + 1, "0 端");
+        }
+        // 本批尾对：两端都留着——它要给下一批（或给收尾）发件，对端 DEAD 的发件
+        // 得 -EBADSTATE。
+        f7c_prev0 = ha[F7C_BATCH - 1];
+        f7c_prev1 = hb[F7C_BATCH - 1];
+    }
+    assert_eq!(
+        ht.used_count(),
+        f7c_used_before + 4,
+        "SYSCALL：F7c 链成后在表 = 基线 + 第 1 对两端 + 尾对两端"
+    );
+    let f7c_fr_before = crate::mm::allocated_pages();
+    // 链尾（末批尾对）：持令牌、未发件——未终局。它的表柄留着不影响级联（第 N 对
+    // 要等链传到它才终局）；此刻一对都不许还帧。
+    assert_eq!(
+        crate::mm::allocated_pages(),
+        f7c_fr_before,
+        "SYSCALL：F7c 链上各对未终局——不许还帧"
+    );
+    // 最后关第 1 对：0 端标 DEAD；1 端关下即全终局，排空释放第 2 对的令牌 →
+    // 连锁拆到第 N 对。旧形在这一步踩守卫页。末批尾对的两端表柄仍在——它的
+    // 终局要等链传到（令牌被第 N-1 对的排空释放）之后才发生，不靠关表柄。
+    f7c_close(f7c_head0, 1, "0 端");
+    f7c_close(f7c_head1, 1, "1 端（触发 N 对连锁终局）");
+    // 级联停在链尾：前 N-1 对已还帧，链尾仍未终局（两端表柄在席）——它那一对
+    // 的帧此刻不许还。
+    assert_eq!(
+        f7c_fr_before - crate::mm::allocated_pages(),
+        2 * (F7C_N - 1) * f7_queue_pages,
+        "SYSCALL：F7c 级联拆到链尾止——前 N-1 对还帧，尾对两端表柄在席不还"
+    );
+    f7c_close(f7c_prev0, F7C_N, "0 端（链尾）");
+    f7c_close(f7c_prev1, F7C_N, "1 端（链尾——全终局）");
+    // 栈水位：探针低段（离底 160 KiB）的花纹须原样。从底往上查到第一处被改动，
+    // 报的是级联往栈下长进低段的深度。
+    let f7c_low_len = F7C_PROBE - F7C_PROBE_HEADROOM;
+    let mut f7c_overrun = 0usize;
+    // SAFETY: 探针区间在本帧之下的开机栈里——递归形曾写穿 289 KiB 仍映射，读回安全。
+    for off in 0..f7c_low_len {
+        if unsafe { ((f7c_probe_lo + off) as *const u8).read_volatile() } != f7c_pattern(off) {
+            f7c_overrun = f7c_low_len - off;
+            break;
+        }
+    }
+    assert_eq!(
+        f7c_overrun, 0,
+        "SYSCALL：F7c 级联往栈下长进探针低段 {} 字节（探针区间 {:#x}..{:#x}）——回「赢单即递归」形了",
+        f7c_overrun, f7c_probe_lo, f7c_probe_hi
+    );
+    assert_eq!(
+        f7c_fr_before - crate::mm::allocated_pages(),
+        2 * F7C_N * f7_queue_pages,
+        "SYSCALL：F7c 连锁终局须还帧 = N 对 × 双端队列预储页"
+    );
+    assert_eq!(
+        ht.used_count(),
+        f7c_used_before,
+        "SYSCALL：F7c 连锁终局后表槽数复原"
     );
 
     // G. 3-4a per-process 表拆分：两表隔离 + take/insert_ref 迁移原语 + 子进程
@@ -1862,7 +2779,8 @@ fn test_syscall() {
         -16,
         "SYSCALL：满队 send 须 -EBUSY"
     );
-    // 清场：两端 close（互钉成环 → 对象泄漏，channel.rs 安全向政策）。
+    // 清场：两端 close（环破刀后 = 全终局：排空 8 条无令牌消息 + 拆环双销毁，
+    // 对象与队列页如实归还——旧「互钉成环对象泄漏」政策已随终局态退役）。
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hq0 as u64, 0, 0), 0, "SYSCALL：close end0");
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hq1 as u64, 0, 0), 0, "SYSCALL：close end1");
 
@@ -2099,12 +3017,12 @@ fn test_syscall() {
         "SYSCALL：recv_n 新值三门控可查（rights 随令牌走）"
     );
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, newh as u64, 0, 0), 0, "SYSCALL：close RN 迁移值");
-    // 清场（RN fixture 两端 + H7 残余——hgd/hc0/hc1 互钉环泄漏，安全向；
+    // 清场（RN fixture 两端 + H7 残余——hgd/hc0/hc1 两端 close 即全终局销毁〔通道令牌永生刀起〕；
     // hr0/hr1 余 1 条消息在队随对象同沉）。
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hr0 as u64, 0, 0), 0, "SYSCALL：close hr0");
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hr1 as u64, 0, 0), 0, "SYSCALL：close hr1");
 
-    // 清场（两端 close → 互钉环泄漏，安全向）。
+    // 清场（两端 close → 全终局销毁并还队列页——通道令牌永生刀起）。
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hgd as u64, 0, 0), 0, "SYSCALL：close hgd");
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hc0 as u64, 0, 0), 0, "SYSCALL：close hc0");
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hc1 as u64, 0, 0), 0, "SYSCALL：close hc1");
@@ -2289,7 +3207,7 @@ fn test_syscall() {
     let hcx2 = unsafe { H_HND[0] };
     assert_ne!(hcx2, 0, "SYSCALL：SEC-C 迁回 handle 须非零");
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hcx2 as u64, 0, 0), 0, "SYSCALL：close SEC-C 迁回值");
-    // fixture 通道对清场（两端 close → 互钉环泄漏，安全向）。
+    // fixture 通道对清场（两端 close → 全终局销毁并还队列页——通道令牌永生刀起）。
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hpa as u64, 0, 0), 0, "SYSCALL：close hpa");
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hpb as u64, 0, 0), 0, "SYSCALL：close hpb");
 
@@ -2299,7 +3217,7 @@ fn test_syscall() {
     //      一张，计数面直拍）。循环 create 至帽（每 create 入 2 端点——奇偶
     //      基数都收敛到 ≥ 帽）→ 再 create 须 -ENOMEM（fail-fast 先于两端
     //      CHAN_DEPTH 队列预储分配）；随后全量 close 清场——表槽全回收不污
-    //      后续段（I 段 event 等），对象互钉环泄漏是 channel.rs 安全向政策。
+    //      后续段（I 段 event 等），对象两端 close 后即全终局销毁（通道令牌永生刀起；本段清场不留对象）。
     const H_QUOTA_CAP: usize = 66; // 帽 64 + 奇基数余量（每轮 +2，实测 ≤64 枚）
     static mut H_QUOTA: [u32; H_QUOTA_CAP] = [0; H_QUOTA_CAP];
     let mut nq = 0usize;
@@ -2323,7 +3241,7 @@ fn test_syscall() {
         -12,
         "SYSCALL：超配额 create 须 -ENOMEM（SEC-D 帽执法）"
     );
-    // 清场：全量 close（表槽回收；互钉环对象泄漏——安全向）。
+    // 清场：全量 close（表槽回收；通道端点随之全终局销毁——通道令牌永生刀起）。
     for i in 0..nq {
         assert_eq!(
             svc4(NR_HANDLE_CLOSE as u64, unsafe { H_QUOTA[i] } as u64, 0, 0),
@@ -2386,7 +3304,7 @@ fn test_syscall() {
         "SYSCALL：尾槽复用后载荷须精确（残句覆盖钉板）"
     );
     assert_eq!(unsafe { H_NH }, 0, "SYSCALL：H12 零随行 handle");
-    // 清场（互钉环泄漏，安全向）。
+    // 清场（两端 close → 全终局销毁并还队列页——通道令牌永生刀起）。
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hy0 as u64, 0, 0), 0, "SYSCALL：close hy0（H12）");
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hy1 as u64, 0, 0), 0, "SYSCALL：close hy1（H12）");
 
@@ -2651,7 +3569,7 @@ fn test_syscall() {
         SIGNAL_READABLE | SIGNAL_WRITABLE,
         "SYSCALL：全满足集须 READABLE|WRITABLE"
     );
-    // 清场（两端 close——互钉环泄漏，channel.rs 安全向政策；队内消息无令牌）。
+    // 清场（两端 close → 全终局销毁并还队列页〔通道令牌永生刀起〕；队内消息无令牌）。
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hw0 as u64, 0, 0), 0, "SYSCALL：close hw0");
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hw1 as u64, 0, 0), 0, "SYSCALL：close hw1");
 
@@ -2769,11 +3687,11 @@ fn test_syscall() {
         use crate::syscall::NR_SCHED_UTIL_SNAPSHOT;
         use berry_sched::{util_accumulate, util_reset, util_tick_window, util_window_vct,
                           UTIL_NR_CPU};
-        static mut UBUF: [u32; 8] = [0; 8];
-        // F1 参数拒面：count=0 / 1 皆 < UTIL_NR_CPU(2) → -EINVAL（槽位不足
+        static mut UBUF: [u32; 33] = [0; 33];
+        // F1 参数拒面：count=0 / 1 皆 < UTIL_NR_CPU(32) → -EINVAL（槽位不足
         //    拒收——快照全核原子语义，无半写面）。
         // SAFETY: svc 同步异常；UBUF 为本函数私有静态。
-        unsafe { UBUF = [0; 8] };
+        unsafe { UBUF = [0; 33] };
         assert_eq!(svc4(NR_SCHED_UTIL_SNAPSHOT as u64, &raw mut UBUF as u64, 0, 0), -22,
             "SYSCALL：util_snapshot count=0 须 -EINVAL");
         assert_eq!(svc4(NR_SCHED_UTIL_SNAPSHOT as u64, &raw mut UBUF as u64, 1, 0), -22,
@@ -2789,20 +3707,22 @@ fn test_syscall() {
         util_accumulate(0, w); // 一窗满账（accum == 窗长）
         util_tick_window(0, 1_000 + w); // elapsed == w → 精确折叠
         assert_eq!(berry_sched::cpu_util(0), 128, "SYSCALL：F2 泵窗后 CPU0 ewma 须 128");
-        // F3 快照真值：count=8（> 核数）→ rc = 2（实写槽位数 = 探核数
+        // F3 快照真值：count=33（> 核数 32）→ rc = 32（实写槽位数 = 探核数
         //    count-wins 口径同 0x24 表批）；[0]=128（泵窗真值过 copy_out 链）
-        //    / [1]=0（未记账核）；余槽不动（UBUF[2] 哨兵 0xAA 保位）。
+        //    / [1]=0（未记账核）；余槽不动（UBUF[32] 哨兵 0xAA 保位）。
         // SAFETY: svc 同步异常；UBUF 为本函数私有静态。
-        unsafe { UBUF = [0xAA; 8] };
+        unsafe { UBUF = [0xAA; 33] };
         assert_eq!(
-            svc4(NR_SCHED_UTIL_SNAPSHOT as u64, &raw mut UBUF as u64, 8, 0),
+            svc4(NR_SCHED_UTIL_SNAPSHOT as u64, &raw mut UBUF as u64, 33, 0),
             UTIL_NR_CPU as i64,
-            "SYSCALL：util_snapshot 须返实写槽位数（恰 = 核数）"
+            "SYSCALL：util_snapshot 须返实写槽位数（恰 = 核数 32）"
         );
         // SAFETY: 只读比对。
         assert_eq!(unsafe { UBUF[0] }, 128, "SYSCALL：快照 CPU0 须 128（真值过 copy_out）");
         assert_eq!(unsafe { UBUF[1] }, 0, "SYSCALL：快照 CPU1 未记账须 0");
-        assert_eq!(unsafe { UBUF[2] }, 0xAA, "SYSCALL：余槽须不动");
+        assert_eq!(unsafe { UBUF[2] }, 0, "SYSCALL：离线槽须 0");
+        assert_eq!(unsafe { UBUF[31] }, 0, "SYSCALL：CPU31 离线槽须 0");
+        assert_eq!(unsafe { UBUF[32] }, 0xAA, "SYSCALL：余槽须不动");
         // F4 收口：回未启态（后续 UTIL/OU/INTEG 族零态前提不破）。
         for c in 0..UTIL_NR_CPU {
             util_reset(c);
@@ -2982,7 +3902,7 @@ fn test_memmap() {
         // SAFETY: 同上。
         let d = unsafe { desc_at(pa as u64, 40, i) };
         assert_eq!(
-            desc_range(d, RAM_BASE as u64, RAM_TOP as u64),
+            desc_range(&d, RAM_BASE as u64, RAM_TOP as u64),
             *e,
             "desc_range[{i}] 决策不符"
         );
@@ -3486,8 +4406,8 @@ fn test_aspace() {
     // 关卡记录（§5.2）：ASID 实测宽度（QEMU virt/cortex-a72）。
     let width = hal::asid_bits();
 
-    let a = MiniAspace::new(crate::mm::frames(), crate::aspace::alloc_asid(), MAGIC_A);
-    let b = MiniAspace::new(crate::mm::frames(), crate::aspace::alloc_asid(), MAGIC_B);
+    let a = MiniAspace::new(crate::aspace::alloc_asid(), MAGIC_A);
+    let b = MiniAspace::new(crate::aspace::alloc_asid(), MAGIC_B);
 
     // 激活 A：读到自己的 magic；写入改值、读回。
     a.activate();
@@ -3598,6 +4518,15 @@ fn test_vmo() {
         child.map(fa, &mut vmo, 0x30_0000, 0, PAGE_SIZE, Perm::Rw),
         Err(VmarError::OutOfBounds),
         "VMO：子 Vmar 越界映射必须拒"
+    );
+    // K7（审计 2026-11-24）：eager map 的 VMO 侧越尾须 OutOfBounds——
+    // `vmo_offset+len` 越出 VMO 容量先于一切填叶副作用，与界内页未提交的
+    // VmoNotCommitted 分家（旧形：越尾页 page_pa 返 None 折 VmoNotCommitted）。
+    // vmo 两页仅页 0 提交：自页 1 起映两页即越出容量。
+    assert_eq!(
+        root.map(fa, &mut vmo, 0x30_0000, PAGE_SIZE, PAGE_SIZE * 2, Perm::Rw),
+        Err(VmarError::OutOfBounds),
+        "VMO：eager map vmo_offset+len 越出 VMO 容量须 OutOfBounds（K7）"
     );
     assert_eq!(
         root.map(fa, &mut vmo, 0x20_1000, 0, PAGE_SIZE, Perm::Rw),
@@ -3720,6 +4649,174 @@ fn test_vmo() {
     // 收尾：回内核空表（与 idle/无 AS 任务的 ttbr0=0 状态对齐）。
     hal::activate_aspace(0, 0);
     berry_hal_aarch64::uart_puts(b"VMO ok\n");
+}
+
+/// 取指一致性钉：同一页帧、同一虚址上连续装入不同的指令并取指执行，每一轮都必须执行到自己刚写进去的字节。被调函数是 `mov w0, #轮次 ; ret`，返回值就是读回的字节。四形各走一遍——急装形（写字节 → 装叶 → 取指，spawn 的 eager 路径）、供给形（叶已在 → 普通写 → 取指，按需供给的拷贝尾与一切对已映射 VMO 的内核写）、跨地址空间形（同一帧同一虚址换 ASID 重装再取指——自然停摆是 cat 与 rm 各有各的 ASID，I-cache 行不带 ASID 标签）、零页供给形（按需零页供给装出的帧上一轮被执行过，卸叶再供给后装叶，装叶后经 `Vmo::write` 写新指令）。hvf 真硬件上 I-cache 不随 D 侧写一致：同步被关掉（fw_cfg `opt/berry/noicsync`）时上一轮执行的行还留在缓存里，取回上一轮的返回值而红；tcg 没有独立的指令缓存模型，本例恒绿。ktest 起不了 EL0（`test_k1_fault_exit_code_pin` 头注），取指由 EL1 经同一份用户页表做——取指走的是同一套硬件翻译与缓存；页权限取 EL1 专属的 `Perm::Rw`（hvf 实测 EL1 从 EL0 可访问页取指落三级翻译故障），I-cache 行的取舍与 AP 位无关。行首 `ICACHE ctr` 打 CTR_EL0 的策略位（l1ip、idc、dic、指令缓存行宽）——HAL 的 `sync_icache_pou` 按这些位决定做不做 `dc cvau`。
+#[allow(clippy::unwrap_used)]
+fn test_icache_page() {
+    use crate::aspace::{alloc_asid, USER_VA};
+    use crate::vmar::{icache_sync_off, Perm, Vmar};
+    use crate::vmo::Vmo;
+    use berry_hal_aarch64 as hal;
+    use berry_mm::va::PAGE_SIZE;
+
+    const ROUNDS: usize = 64;
+    /// 跨地址空间形与零页供给形的虚址（与急装形、供给形的 `USER_VA` 不同页，两边的行不互相顶替）。
+    const VA_X: usize = USER_VA + PAGE_SIZE;
+
+    /// 本轮的被调函数：`movz w0, #n ; ret`（返回 n）。
+    fn code(n: usize) -> [u8; 8] {
+        let movz = 0x5280_0000u32 | ((n as u32) << 5);
+        let ret = 0xD65F_03C0u32;
+        let mut b = [0u8; 8];
+        b[..4].copy_from_slice(&movz.to_le_bytes());
+        b[4..].copy_from_slice(&ret.to_le_bytes());
+        b
+    }
+
+    /// IRQ 屏蔽包络内激活 `root` 并经其 TTBR0 在 `va` 取指调用，返回 w0（切换会把 TTBR0 换走）。
+    unsafe fn call_in(root: &Vmar, va: usize) -> usize {
+        let daif = hal::irq_save();
+        root.activate();
+        // SAFETY: 调用方保证 va 处已装入本轮写的 8 字节函数（本页仅含 movz/ret）。
+        let f: unsafe extern "C" fn() -> usize = unsafe { core::mem::transmute(va) };
+        // SAFETY: 同上；函数不改状态、不碰栈。
+        let r = unsafe { f() };
+        hal::irq_restore(daif);
+        r
+    }
+
+    /// 记一次坏轮（首坏记轮次与取回值）。
+    fn tally(bad: &mut [usize; 4], first: &mut [(usize, usize); 4], form: usize, n: usize, got: usize) {
+        if bad[form] == 0 {
+            first[form] = (n, got);
+        }
+        bad[form] += 1;
+    }
+
+    // CTR_EL0 策略位：l1ip（0=PIPT 2=VIPT 3=VPIPT）、idc、dic、指令缓存行宽。
+    let ctr: u64;
+    // SAFETY: ctr_el0 只读，无副作用。
+    unsafe { core::arch::asm!("mrs {0}, ctr_el0", out(reg) ctr, options(nostack, preserves_flags)) };
+    hal::uart_puts(b"ICACHE ctr l1ip=");
+    hal::uart_put_dec((ctr >> 14) & 3);
+    hal::uart_puts(b" idc=");
+    hal::uart_put_dec((ctr >> 28) & 1);
+    hal::uart_puts(b" dic=");
+    hal::uart_put_dec((ctr >> 29) & 1);
+    hal::uart_puts(b" iline=");
+    hal::uart_put_dec(1u64 << (((ctr >> 16) & 0xf) + 2));
+    hal::uart_puts(b"\n");
+
+    let fa = crate::mm::frames();
+    let mut bad = [0usize; 4];
+    let mut first = [(0usize, 0usize); 4];
+
+    // 先声明 vmo 再声明 root：Drop 序 = root 先落（清账解引用 vmo）→ vmo 后落（还帧）。
+    let mut vmo = Vmo::create(PAGE_SIZE).expect("ICACHE：建 VMO（ktest 可信语境）");
+    vmo.commit(fa, 0, PAGE_SIZE).expect("ICACHE：commit");
+    let mut root = Vmar::new_root(fa, alloc_asid()).expect("ICACHE：建 root Vmar（ktest 可信语境）");
+    root.activate();
+
+    // 急装形：每轮写字节（VMO 未映射，写不同步）→ 装叶（装叶前同步）→ 取指 → 卸叶；页帧不变。
+    for n in 1..=ROUNDS {
+        vmo.write(0, &code(n)).expect("ICACHE：急装写字节");
+        root.map(fa, &mut vmo, USER_VA, 0, PAGE_SIZE, Perm::Rw).expect("ICACHE：急装装叶");
+        let got = unsafe { call_in(&root, USER_VA) };
+        root.unmap(USER_VA, PAGE_SIZE).expect("ICACHE：急装卸叶");
+        if got != n {
+            tally(&mut bad, &mut first, 0, n, got);
+        }
+    }
+
+    // 供给形：叶已在 → 每轮普通写（VMO 已映射，写后同步）→ 取指；叶不卸。
+    root.map(fa, &mut vmo, USER_VA, 0, PAGE_SIZE, Perm::Rw).expect("ICACHE：供给形装叶");
+    for n in ROUNDS + 1..=2 * ROUNDS {
+        vmo.write(0, &code(n)).expect("ICACHE：供给形写字节");
+        let got = unsafe { call_in(&root, USER_VA) };
+        if got != n {
+            tally(&mut bad, &mut first, 1, n, got);
+        }
+    }
+    root.unmap(USER_VA, PAGE_SIZE).expect("ICACHE：供给形卸叶");
+    drop(root);
+    drop(vmo);
+
+    // 跨地址空间形：同一帧、同一虚址，每轮一个新地址空间——写入时 VMO 未映射（写不同步），装叶前同步是唯一的同步；上一轮在别的 ASID 里执行过的行不许被这一轮取到。
+    let mut vmo = Vmo::create(PAGE_SIZE).expect("ICACHE：跨地址空间形建 VMO");
+    vmo.commit(fa, 0, PAGE_SIZE).expect("ICACHE：跨地址空间形 commit");
+    for n in 2 * ROUNDS + 1..=3 * ROUNDS {
+        let mut r = Vmar::new_root(fa, alloc_asid()).expect("ICACHE：跨地址空间形建 root");
+        vmo.write(0, &code(n)).expect("ICACHE：跨地址空间形写字节");
+        r.map(fa, &mut vmo, VA_X, 0, PAGE_SIZE, Perm::Rw).expect("ICACHE：跨地址空间形装叶");
+        let got = unsafe { call_in(&r, VA_X) };
+        r.unmap(VA_X, PAGE_SIZE).expect("ICACHE：跨地址空间形卸叶");
+        drop(r);
+        if got != n {
+            tally(&mut bad, &mut first, 2, n, got);
+        }
+    }
+    drop(vmo);
+
+    // 零页供给形：按需零页供给（`supply_page_global` 清零装叶，装叶前同步）装出的帧上一轮被执行过——每轮卸叶、再登记、再供给（VMO 页不随卸叶归还，帧不变），装叶后经 `Vmo::write` 写新指令（已映射，写后同步；`pager_supply_one` 同序）→ 取指须是新指令。写入必须在同步之后或自带同步：装叶同步之后只经直映写而不再同步的形，靴上同步在位时也有约一成轮次取回上一轮的值（失效后的行在内容落地前被重新填成旧值）。
+    let mut reused = 0usize;
+    let mut vmo2 = Vmo::create_demand(PAGE_SIZE).expect("ICACHE：零页供给形建 demand VMO");
+    let mut r2 = Vmar::new_root(fa, alloc_asid()).expect("ICACHE：零页供给形建 root");
+    let mut frame2 = 0usize;
+    for k in 0..ROUNDS {
+        let n = 3 * ROUNDS + k + 1;
+        r2.map_demand(&mut vmo2, VA_X, 0, PAGE_SIZE, Perm::Rw).expect("ICACHE：零页供给形登记 demand 区间");
+        r2.supply_page_global(VA_X).expect("ICACHE：零页供给形供给");
+        let pa = vmo2.page_pa(0).expect("ICACHE：零页供给形供给后已提交");
+        if k == 0 {
+            frame2 = pa;
+        }
+        if pa == frame2 {
+            reused += 1;
+            vmo2.write(0, &code(n)).expect("ICACHE：零页供给形写字节");
+            let got = unsafe { call_in(&r2, VA_X) };
+            if got != n {
+                tally(&mut bad, &mut first, 3, n, got);
+            }
+        }
+        r2.unmap(VA_X, PAGE_SIZE).expect("ICACHE：零页供给形卸叶");
+    }
+    drop(r2);
+    drop(vmo2);
+
+    // 收尾：回内核空表。
+    hal::activate_aspace(0, 0);
+    assert!(
+        bad == [0; 4],
+        "ICACHE：取指读到旧行（急装 {}/{} 首坏 n={} 取回={}；供给 {}/{} 首坏 n={} 取回={}；跨地址空间 {}/{} 首坏 n={} 取回={}；零页供给 {}/{} 帧不变 {} 首坏 n={} 取回={}；同步开关关={}）",
+        bad[0],
+        ROUNDS,
+        first[0].0,
+        first[0].1,
+        bad[1],
+        ROUNDS,
+        first[1].0,
+        first[1].1,
+        bad[2],
+        ROUNDS,
+        first[2].0,
+        first[2].1,
+        bad[3],
+        reused,
+        reused,
+        first[3].0,
+        first[3].1,
+        icache_sync_off()
+    );
+    hal::uart_puts(b"ICACHE ok n=");
+    hal::uart_put_dec((3 * ROUNDS + reused) as u64);
+    hal::uart_puts(b" off=");
+    hal::uart_put_dec(icache_sync_off() as u64);
+    hal::uart_puts(b" zpage=");
+    hal::uart_put_dec(reused as u64);
+    hal::uart_puts(b"/");
+    hal::uart_put_dec(ROUNDS as u64);
+    hal::uart_puts(b"\n");
 }
 
 /// 3-0：handle 表 + rights 语义（`能力模型设计.md` §2/§4，决策 #28 位域）——
@@ -4011,6 +5108,9 @@ fn test_policy() {
 /// - **PV3-5 O(1) 满表查表**：bind 128 条目（TBL_MAX 满载，键域
 ///   {1..=130}\\{7,9}——黄金比散列实测全入槽零拒收）：key 8 命中（+32 独占）、
 ///   key 7 首轮可观测不命中零写入（满表开放寻址的缺席判定）。
+/// - **PV3-7 留底与还原**（2026-12-06）：临时写者 `bind_stashed` 留底在位的表再绑
+///   自己的，`restore_stash_if_gen` 在位的还是自己那一代时把留底以新世代发回去
+///   （原本未绑则解回未绑；被别人顶过则不动、留底作废）。
 ///
 /// 五次发布依次轮转槽 1→2→0→1→2（空表/A/B/PV3-4 gen 换表/满表）——三槽全
 /// 历 + 最早槽复用路径顺带覆盖。进程调度 crate 无 host 测试面（HAL aarch64
@@ -4144,6 +5244,88 @@ fn test_policy_v3() {
         // 观察：gen() 现在应等于 cur_gen + 1。
         assert_eq!(policy::gen(), cur_gen + 1,
             "PV3-4：gen() 须反映新世代");
+    }
+
+    // PV3-6 按世代解绑（2026-12-04 ai_probe 探针刀）：活跃的不是自己那一代就不解
+    // ——boot 演示的窗口被别的写者（berry-power 一类的 policy_bind）顶过之后，无条件
+    // unbind 等于替它清表；是自己的那一代才解。
+    {
+        let mine = policy::gen(); // = 上面表 B 那一代
+        // 旧世代（上一代）→ 不解：表仍在、世代不动。
+        assert!(!policy::unbind_if_gen(mine.saturating_sub(1)), "PV3-6：旧世代不得解绑");
+        assert!(policy::bound(), "PV3-6：旧世代被拒后表须仍在");
+        assert_eq!(policy::gen(), mine, "PV3-6：旧世代被拒后世代须不动");
+        // 自己的世代 → 解：回未绑。
+        assert!(policy::unbind_if_gen(mine), "PV3-6：本世代解绑须生效");
+        assert!(!policy::bound(), "PV3-6：本世代解绑后须未绑");
+        // 未绑态：没有表可解。
+        assert!(!policy::unbind_if_gen(0), "PV3-6：未绑态没有表可解");
+        assert!(!policy::bound(), "PV3-6：未绑态解绑后仍未绑");
+    }
+
+    // PV3-7 留底与还原（2026-12-06 berry-power 策略表刀）：临时写者（boot 演示）绑自己的表
+    // 之前把在位的表留底、解自己的表时还回去——此前它顶掉在位的别人的表之后只解不还原，
+    // 生产形里 berry-power 的单发提交每一靴都丢。三形：
+    //   甲 在位有别人的表 → 留底、绑自己的 → 还原后别人的表回来（内容逐轮可验）、世代是新的；
+    //   乙 原本未绑 → 还原回未绑；
+    //   丙 窗口内被别的写者顶过 → 不动别人的表、留底作废；顶上来的那位自己来「还原」
+    //      （它没留过底）= 解自己的表。
+    // 红的面：⑦ 改回只解不还原 → 甲红（报「解为未绑」）；还原不认世代 → 丙红（动了别人的表）。
+    {
+        // 甲：表 A 是「别人的表」。
+        policy::bind(&TAB_A);
+        let other_gen = policy::gen();
+        policy::bind_stashed(&TAB_B); // 临时写者：留底在位的表 A、绑自己的表 B（同一把写者锁窗）
+        let tmp_gen = policy::gen();
+        assert!(tmp_gen > other_gen, "PV3-7 甲：绑自己的表须发新世代");
+        assert_eq!(
+            policy::restore_stash_if_gen(tmp_gen),
+            Some(true),
+            "PV3-7 甲：留底时在位有表，还原须报「还原了一张表」"
+        );
+        assert!(policy::bound(), "PV3-7 甲：还原后须仍绑");
+        let back_gen = policy::gen();
+        assert!(back_gen > tmp_gen, "PV3-7 甲：还原须发新世代（不倒灌）");
+        let (rq7a, rr7a, topo7a, _t7a) = setup();
+        let seq7a = probe(&rq7a, &rr7a, &topo7a);
+        for i in 0..ROUNDS {
+            assert_eq!(seq7a[i].0, b"p7".as_slice(), "PV3-7 甲：还原后须是表 A 的内容——p7 独占（第 {} 轮）", i);
+            assert_eq!(seq7a[i].1, 32, "PV3-7 甲：还原后 p7 eff 须 = 32（第 {} 轮）", i);
+        }
+        // 乙：原本未绑。
+        policy::unbind();
+        policy::bind_stashed(&TAB_B);
+        let tmp_gen = policy::gen();
+        assert_eq!(
+            policy::restore_stash_if_gen(tmp_gen),
+            Some(false),
+            "PV3-7 乙：留底时未绑，还原须报「还原为未绑」"
+        );
+        assert!(!policy::bound(), "PV3-7 乙：还原后须未绑");
+        assert_eq!(policy::gen(), 0, "PV3-7 乙：还原为未绑后世代须是哨兵态的 0");
+        // 丙：窗口内被别的写者顶过。
+        policy::bind(&TAB_A);
+        policy::bind_stashed(&TAB_B);
+        let tmp_gen = policy::gen();
+        assert!(policy::bind_gen(&TAB_A, policy::gen() + 1), "PV3-7 丙：别的写者顶上来须受理");
+        let foreign_gen = policy::gen();
+        assert_eq!(
+            policy::restore_stash_if_gen(tmp_gen),
+            None,
+            "PV3-7 丙：在位的不是自己那一代，不得动"
+        );
+        assert_eq!(policy::gen(), foreign_gen, "PV3-7 丙：被拒后世代须不动");
+        assert!(policy::bound(), "PV3-7 丙：被拒后别人的表须仍在");
+        // 顶上来的那位没留过底：它的「还原」= 解自己的表。
+        assert_eq!(
+            policy::restore_stash_if_gen(foreign_gen),
+            Some(false),
+            "PV3-7 丙：没留过底的写者解自己的表须报「解为未绑」"
+        );
+        assert!(!policy::bound(), "PV3-7 丙：顶上来的那位解完须未绑");
+        // 留底已在丙的头一步作废；此刻未绑：谁再来都没有表可动。
+        assert_eq!(policy::restore_stash_if_gen(tmp_gen), None, "PV3-7 丙：未绑态没有表可还原");
+        policy::unbind();
     }
 
     // PV3-5：128 条目满表（TBL_MAX 满载，键域 {1..=130}\{7,9}——黄金比散列
@@ -4616,7 +5798,7 @@ fn test_policy_shadow() {
     // SH-5（物理前置——「空 shadow」态只在首次 bind_gen_shadow 前存在）：
     // active 空 + 无 shadow → promote() → false，且 ACTIVE 不动（仍哨兵）
     //——无表可转正的防御面。
-    assert!(!policy::promote(), "SH-5：空 shadow promote 须 false（防御面）");
+    assert_eq!(policy::promote(), Ok(false), "SH-5：空 shadow promote 须 false（防御面）");
     assert!(!policy::bound(), "SH-5：false 转正后 active 须不动（仍哨兵）");
 
     // SH-1 前半：基线（active 接口缺席——12 轮参照序列）。
@@ -4643,7 +5825,7 @@ fn test_policy_shadow() {
 
     // SH-2：promote 转正——shadow 表即刻成为 active：p7 +32 独占 12 轮（含
     // 首轮：head 即 p7，出选即 apply 写 eff=32）；gen() 随转正 = shadow gen。
-    assert!(policy::promote(), "SH-2：非空 shadow promote 须 true");
+    assert_eq!(policy::promote(), Ok(true), "SH-2：非空 shadow promote 须 true");
     assert!(policy::bound(), "SH-2：转正后须已绑（shadow 表成为 active）");
     assert_eq!(policy::gen(), 1, "SH-2：转正后 active gen 须 = shadow gen");
     let (rq_2, rr_2, topo_2) = setup2();
@@ -4693,7 +5875,7 @@ fn test_policy_shadow() {
     //    ——低半区只留 active gen 低 32 位（3）、高半区只留 shadow gen 低 32
     //    位（4）；对调（0x3_0000_0004）/ gen 侧截断缺失（0x5_0000_0003）/
     //    位移宽度错三变异全判别（shadow 侧掩码因 <<32 溢出丢弃天然冗余）。
-    assert!(policy::promote(), "SH-6：复转正前提（shadow gen=1 非空）");
+    assert_eq!(policy::promote(), Ok(true), "SH-6：复转正前提（shadow gen=1 非空）");
     assert!(policy::bind_gen(&tab_a, 0x1_0000_0003),
         "SH-6：跨 2^32 gen 须受理（0x1_0000_0003 > 活跃 1）");
     assert!(policy::bind_gen_shadow(&tab_b, 0x1_0000_0004),
@@ -5074,7 +6256,7 @@ fn test_policy_divergence() {
     //→ 双表同源：新对账期 12 轮仍零分歧 + 转正表真在用（首轮 head p7 无
     // 意见零写入、次轮起 p8 独占 eff=32——SH-2 同观测口径）。
     assert_eq!(policy::divergence_count(), ROUNDS as u64, "DV-4：前提——DV-3 遗留非零分子");
-    assert!(policy::promote(), "DV-4：非空 shadow promote 须 true");
+    assert_eq!(policy::promote(), Ok(true), "DV-4：非空 shadow promote 须 true");
     assert!(policy::bound(), "DV-4：转正后须已绑");
     assert_eq!(policy::gen(), g_shd3, "DV-4：转正后 active gen 须 = shadow gen");
     assert_eq!(policy::divergence_count(), 0, "DV-4：promote 轨道切换须清零分子");
@@ -5331,7 +6513,9 @@ fn test_rq_ring3() {
 /// 链式两跳（d_eff 实时读 pi——只读 prio_effective 会截死一跳）/ 持有环收敛
 /// / 11 节点链 × 轮帽 8（倒序入队每轮恰好一跳，第 9/10 跳到不了）/ WAIT_ANY
 /// 与 Event donor 跳过 / 冻结随行（离队不清）+ 重入队回落 / 共享表粒度
-/// （内核任务持有面 = 内核侧共享表，boot 场景同款语义）。
+/// （内核任务持有面 = 内核侧共享表，boot 场景同款语义）/ 建相趟表主序
+/// 一遍扫（J16 多捐赠者多持有表同场、J17 一遍扫判定对拍 holder_has、
+/// J18 四条溢出回退分支）。
 #[allow(clippy::unwrap_used)]
 /// 1.1/S3-a：冻结机制纯函数面（HELD_FROZEN 位 + eligible 过滤 + freeze/thaw）。
 /// 本地环手搭（同 RING2/RING3 模式）；非 smoke 标记（断言炸 = panic 兜底）。
@@ -6156,8 +7340,8 @@ fn test_wake_pending() {
     assert!(t1.held_locks & HELD_FROZEN == 0, "WAKEP：④最后一枚全解冻");
 
     // 清场：受害任务摘队；唤醒后推 RQ 的等待者走 kill 全链摘队（F8 形）；
-    // 受害表先 drain（真退出序）+ bootstrap 表 drain 收口（通道对互钉成环
-    // = 两端安全泄漏，channel.rs 模块注政策）。
+    // 受害表先 drain（真退出序）+ bootstrap 表 drain 收口（通道对随两表
+    // drain 双端归零即全终局销毁——通道令牌永生刀起）。
     berry_sched::sleepq_unlink(t1);
     berry_sched::sleepq_unlink(t2);
     // SAFETY: F8 同款（真 ObjRef 簿记 + 单核屏蔽窗）。
@@ -6293,7 +7477,20 @@ fn test_sysver() {
     );
     let (ident, rustc, level, semver) =
         sysver::parse(&buf).expect("SYSVER：parse 须过（hdr_ver/rsv/字符串段结构面）");
-    assert_eq!(ident, sysver::GIT_IDENT, "SYSVER：git ident 须同源（build.rs 注入）");
+    assert_eq!(ident, sysver::git_ident(), "SYSVER：git ident 须同源（build.rs 注入）");
+    // 定宽存放面（2026-12-01，标识不随长度挪 ELF 排布的根修）：有效长小于容量由 sysver.rs 的
+    // const 断言在编译期执法——运行期再比那两个常量是恒真（连 panic 块一起被剔出镜像），不设。
+    // 定宽数组少抄或多抄由上面那条同源断言抓（git_ident() 与页像里的标识对不上即红）；下面
+    // 一条钉有效长之后全 0。
+    for i in sysver::GIT_IDENT_LEN..sysver::GIT_IDENT_CAP {
+        assert_eq!(
+            sysver::GIT_IDENT_BYTES[i],
+            0,
+            "SYSVER：git ident 定宽数组第 {} 格（有效长 {} 之后）须为 0",
+            i,
+            sysver::GIT_IDENT_LEN
+        );
+    }
     assert_eq!(rustc, sysver::RUSTC_VER, "SYSVER：rustc 短版须同源（build.rs 注入）");
     assert_eq!(
         level,
@@ -6725,18 +7922,71 @@ fn test_telemetry_open() {
             assert_eq!(b[o + 16], want.kind);
         }
 
-        // K3 负例：op=2 len 冻结下限门（len<32 → -EINVAL）＋op=5 域外恒
-        // -ENOTSUP（add-only 自执法——op=4 已翻真返数据，域外负例迁下一值；
-        // 既有 op=99 与 op=0/1 族负例零改零漂移）。
+        // K3 负例：op=2 len 冻结下限门（len<32 → -EINVAL）＋域外恒 -ENOTSUP
+        // （add-only 自执法——op=5 klog 跟随读、op=6 开机事件环读与
+        // op=8 klog 跟随读 V2 已翻真，域外负例迁下一值 9；既有 op=99 与
+        // op=0/1 族负例零改零漂移）。
         assert_eq!(snap_rings(0), -22, "TELEMETRY：op=2 len=0 须 -EINVAL");
         assert_eq!(snap_rings(8), -22, "TELEMETRY：op=2 len=8（<32）须 -EINVAL");
         assert_eq!(snap_rings(31), -22, "TELEMETRY：op=2 len=31（头下限−1）须 -EINVAL");
         assert_eq!(
             // RSNAP 私有静态（ktest 单核窗）——SNAP 负例同形零 unsafe 块。
-            svc4(0x84, 5, &raw mut RSNAP as u64, 7296),
+            svc4(0x84, 9, &raw mut RSNAP as u64, 7296),
             -95,
-            "TELEMETRY：op=5 域外须 -ENOTSUP"
+            "TELEMETRY：op=9 域外须 -ENOTSUP（op=8 已被 V2 占号）"
         );
+
+        // ---- op=7 双族环快照 V2（Wave 2BP——16 核全域读口）----
+        // 前置清零：本测只要 CPU15 一条——CPU0/1 上族序残留会进 V2 全域面。
+        crate::telemetry::ktest_reset_rings();
+        // 种子：CPU15 各一条（V1 op=2 只导 CPU0/1，V2 op=7 须见 CPU15）。
+        static mut RSNAP2: [u8; 58144] = [0; 58144];
+        crate::telemetry::ktest_seed_switch(15, &s_seed[..1]);
+        crate::telemetry::ktest_seed_wake(15, &w_seed[..1]);
+        let n2 = svc4(0x84, 7, &raw mut RSNAP2 as u64, 58144);
+        // 头 + 32 段 + 1×24 + 1×32 = 856（只种 CPU15 两条）。
+        assert_eq!(n2, 856, "TELEMETRY：op=7 V2 须恰 856（n={}）", n2);
+        let b2: &[u8] = unsafe {
+            &*core::ptr::slice_from_raw_parts(
+                core::ptr::addr_of!(RSNAP2) as *const u8,
+                n2 as usize,
+            )
+        };
+        let mut hb2 = [0u8; 32];
+        hb2.copy_from_slice(&b2[..32]);
+        let h2 = berry_telface::rings_hdr_read(&hb2);
+        assert_eq!(h2.version, 2, "TELEMETRY：V2 头 version==2");
+        assert_eq!(h2.hdr_bytes, 32, "TELEMETRY：V2 头 hdr_bytes==32");
+        assert_eq!(h2.ring_len, 64, "TELEMETRY：V2 ring_len==64");
+        assert_eq!(h2.ring_cpus, 16, "TELEMETRY：V2 ring_cpus==16（全域）");
+        // 段游标走 32 段（16 switch + 16 wake），CPU15 各 1 条。
+        let mut cur2 = 32usize;
+        let mut switch15 = None;
+        let mut wake15 = None;
+        for i in 0..32 {
+            let s = seg_at(b2, cur2);
+            if i < 16 {
+                assert_eq!(s.family, 0, "TELEMETRY：V2 前 16 段 family=switch");
+                assert_eq!(s.cpu, i as u32, "TELEMETRY：V2 switch 段 cpu 序");
+                if i == 15 {
+                    switch15 = Some(s);
+                }
+            } else {
+                assert_eq!(s.family, 1, "TELEMETRY：V2 后 16 段 family=wake");
+                assert_eq!(s.cpu, (i - 16) as u32, "TELEMETRY：V2 wake 段 cpu 序");
+                if i == 31 {
+                    wake15 = Some(s);
+                }
+            }
+            cur2 += 24 + s.count as usize * s.rec_size as usize;
+        }
+        assert_eq!(cur2, n2 as usize, "TELEMETRY：V2 段游标自描述走完须恰 n");
+        let s15 = switch15.expect("TELEMETRY：V2 switch CPU15 段在席");
+        assert_eq!(s15.count, 1, "TELEMETRY：V2 switch CPU15 count==1");
+        assert_eq!(s15.total, 1, "TELEMETRY：V2 switch CPU15 total==1");
+        let w15 = wake15.expect("TELEMETRY：V2 wake CPU15 段在席");
+        assert_eq!(w15.count, 1, "TELEMETRY：V2 wake CPU15 count==1");
+        assert_eq!(w15.total, 1, "TELEMETRY：V2 wake CPU15 total==1");
 
         // K4 用毕即清：四环归零 → 快照恰 128（头＋四空段描述符）且段
         // count/total 全零——封堵种子对 G1.5 断言面的污染（清零后 boot 真
@@ -7287,6 +8537,69 @@ fn test_bootparams() {
         assert!(o.diag.is_some(), "BP：slack 坏值 {} 须 loud", bad);
     }
 
+    // CLI/GUI 分离第四键 gui：裸 true/false 过；带引号/简写/大小写变体/空值
+    // 拒 + loud「gui」且不连坐；缺席 = None。生效面 = GUI_OFF 原子位（ktest
+    // 跑在真实配置之后——先存后还原，不吞产品的 gui = false）。
+    for (txt, want) in [("false", false), ("true", true)] {
+        let mut c = alloc::vec::Vec::new();
+        c.extend_from_slice(b"schema = 1\ngui = ");
+        c.extend_from_slice(txt.as_bytes());
+        c.push(b'\n');
+        let o = bootparams::parse(&c);
+        assert_eq!(o.gui, Some(want), "BP：gui {} 过", txt);
+        assert!(o.diag.is_none(), "BP：gui {} 零诊断", txt);
+    }
+    assert!(bootparams::parse(b"schema = 1\n").gui.is_none(), "BP：gui 缺席 None");
+    for bad in ["\"false\"", "0", "off", "False", ""] {
+        let mut c = alloc::vec::Vec::new();
+        c.extend_from_slice(b"schema = 1\ntimer_slack = 50000000\ngui = ");
+        c.extend_from_slice(bad.as_bytes());
+        c.push(b'\n');
+        let o = bootparams::parse(&c);
+        assert!(o.gui.is_none(), "BP：gui 坏值 {} 须拒", bad);
+        assert_eq!(o.diag, Some("gui"), "BP：gui 坏值 {} 须 loud", bad);
+        assert_eq!(o.timer_slack, Some(50_000_000), "BP：gui 坏值不连坐");
+    }
+    let saved_gui_off = bootparams::gui_off();
+    bootparams::set_gui_off(true);
+    assert!(bootparams::gui_off(), "BP：GUI_OFF 置位读回");
+    bootparams::set_gui_off(false);
+    assert!(!bootparams::gui_off(), "BP：GUI_OFF 清位读回");
+    bootparams::set_gui_off(saved_gui_off);
+
+    // CP-19 管家核第五键 reserved_cpu：u32 CPU 下标 [0,31]——域界两端过、
+    // 越界/坏值拒 + loud；缺席 = None。生效面 = sched 全局 set_reserved_cpu
+    //（ktest 先存后还原——ktest 跑在真实配置之后）。
+    for good in ["0", "31"] {
+        let mut c = alloc::vec::Vec::new();
+        c.extend_from_slice(b"schema = 1\nreserved_cpu = ");
+        c.extend_from_slice(good.as_bytes());
+        c.push(b'\n');
+        let o = bootparams::parse(&c);
+        assert_eq!(o.reserved_cpu, Some(good.parse().unwrap()), "BP：reserved_cpu 域内过");
+        assert!(o.diag.is_none(), "BP：reserved_cpu 域内零诊断");
+    }
+    assert!(bootparams::parse(b"schema = 1\n").reserved_cpu.is_none(), "BP：reserved_cpu 缺席 None");
+    for bad in ["32", "-1", "abc", "999999"] {
+        let mut c = alloc::vec::Vec::new();
+        c.extend_from_slice(b"schema = 1\ntimer_slack = 50000000\nreserved_cpu = ");
+        c.extend_from_slice(bad.as_bytes());
+        c.push(b'\n');
+        let o = bootparams::parse(&c);
+        assert!(o.reserved_cpu.is_none(), "BP：reserved_cpu 坏值 {} 须拒", bad);
+        assert_eq!(o.diag, Some("range"), "BP：reserved_cpu 坏值 {} 须 loud", bad);
+        assert_eq!(o.timer_slack, Some(50_000_000), "BP：reserved_cpu 坏值不连坐");
+    }
+    let saved_reserved_cpu = berry_sched::reserved_cpu();
+    berry_sched::set_reserved_cpu(3);
+    assert_eq!(berry_sched::reserved_cpu(), Some(3), "BP：RESERVED_CPU 置位读回");
+    berry_sched::set_reserved_cpu(7);
+    assert_eq!(berry_sched::reserved_cpu(), Some(7), "BP：RESERVED_CPU 覆写读回");
+    match saved_reserved_cpu {
+        Some(c) => berry_sched::set_reserved_cpu(c),
+        None => berry_sched::set_reserved_cpu(u32::MAX),
+    }
+
     // schema 拒面：头缺失 / =2（未来版本）/ 坏值 → 全段弃（已拾键清空
     // ——§1.6-4「超界即弃段用缺省」；防 v2 语义被 v1 内核误用）。
     let no_schema = bootparams::parse(b"sched_slice_hz = 250\n");
@@ -7454,6 +8767,768 @@ fn test_timer_slack() {
     set_timer_slack_ns(saved);
 }
 
+/// Wave 2BT：per-intent 分级 timer slack（全局帽帽住 IntentProfile 表值）
+/// 的差分钉板。帽语义三面：①帽 0 = 恒等零漂移（缺省态）；②帽 > 表值 =
+/// 表值胜（INTERACTIVE=10ms、UNSPEC=UTIL=50ms、BG=500ms、MAINT=10s）；
+/// ③帽 < 表值 = 帽胜（收紧只可能更省电——顺延更短或不变，永不放大表值）。
+/// LC 恒 0（表值即 exact 逃生舱）。词表外（0x06..）直接用全局帽（保守回
+/// exact 的对偶：不借表值优势）。save/restore 同 test_timer_slack。
+fn test_timer_slack_tiered() {
+    use berry_sched::{
+        set_timer_slack_ns, timer_slack_defer_for_intent, timer_slack_ns,
+        timer_slack_ns_for_intent, INTENT_BACKGROUND, INTENT_INTERACTIVE,
+        INTENT_LATENCY_CRITICAL, INTENT_MAINTENANCE, INTENT_UNSPECIFIED, INTENT_UTILITY,
+    };
+    const FQ: u64 = 62_500_000;
+    const D: u64 = 1_000;
+    // 表值（ns→tick 截尾）：10ms→625_000；50ms→3_125_000；500ms→31_250_000；
+    // 10s→625_000_000。
+    const IA_T: u64 = 625_000;
+    const UT_T: u64 = 3_125_000;
+    const BG_T: u64 = 31_250_000;
+    const MT_T: u64 = 625_000_000;
+    // ①帽 0（缺省）= 恒等零漂移——六档全 exact（现役行为逐位不变）。
+    for i in [
+        INTENT_UNSPECIFIED,
+        INTENT_LATENCY_CRITICAL,
+        INTENT_INTERACTIVE,
+        INTENT_UTILITY,
+        INTENT_BACKGROUND,
+        INTENT_MAINTENANCE,
+    ] {
+        assert_eq!(
+            timer_slack_defer_for_intent(i, D, 0, FQ),
+            D,
+            "TST：帽 0 恒等（i={i:#x}）"
+        );
+    }
+    // ②帽 = 10s（大于全部非 LC 表值）→ 表值全胜（六档分级聚合窗）。
+    const CAP_10S: u64 = 10_000_000_000;
+    assert_eq!(
+        timer_slack_defer_for_intent(INTENT_LATENCY_CRITICAL, D, CAP_10S, FQ),
+        D,
+        "TST：LC exact（表值 0）"
+    );
+    assert_eq!(
+        timer_slack_defer_for_intent(INTENT_INTERACTIVE, D, CAP_10S, FQ),
+        D + IA_T,
+        "TST：IA +10ms 表值"
+    );
+    assert_eq!(
+        timer_slack_defer_for_intent(INTENT_UNSPECIFIED, D, CAP_10S, FQ),
+        D + UT_T,
+        "TST：UNSPEC +50ms 表值"
+    );
+    assert_eq!(
+        timer_slack_defer_for_intent(INTENT_UTILITY, D, CAP_10S, FQ),
+        D + UT_T,
+        "TST：UTIL +50ms 表值"
+    );
+    assert_eq!(
+        timer_slack_defer_for_intent(INTENT_BACKGROUND, D, CAP_10S, FQ),
+        D + BG_T,
+        "TST：BG +500ms 表值"
+    );
+    assert_eq!(
+        timer_slack_defer_for_intent(INTENT_MAINTENANCE, D, CAP_10S, FQ),
+        D + MT_T,
+        "TST：MAINT +10s 表值"
+    );
+    // ③帽 = 100ms（小于 BG/MAINT 表值、大于 IA/UNSPEC/UTIL）→ 帽胜收紧
+    //（只可能更省电：顺延更短或不变）。
+    const CAP_100MS: u64 = 100_000_000;
+    const CAP_100MS_T: u64 = 6_250_000;
+    assert_eq!(
+        timer_slack_defer_for_intent(INTENT_LATENCY_CRITICAL, D, CAP_100MS, FQ),
+        D,
+        "TST：LC 帽下恒 exact"
+    );
+    assert_eq!(
+        timer_slack_defer_for_intent(INTENT_INTERACTIVE, D, CAP_100MS, FQ),
+        D + IA_T,
+        "TST：IA 表值 < 帽 → 表值胜"
+    );
+    assert_eq!(
+        timer_slack_defer_for_intent(INTENT_UNSPECIFIED, D, CAP_100MS, FQ),
+        D + UT_T,
+        "TST：UNSPEC 表值 < 帽 → 表值胜"
+    );
+    assert_eq!(
+        timer_slack_defer_for_intent(INTENT_UTILITY, D, CAP_100MS, FQ),
+        D + UT_T,
+        "TST：UTIL 表值 < 帽 → 表值胜"
+    );
+    assert_eq!(
+        timer_slack_defer_for_intent(INTENT_BACKGROUND, D, CAP_100MS, FQ),
+        D + CAP_100MS_T,
+        "TST：BG 表值 > 帽 → 帽胜（收紧）"
+    );
+    assert_eq!(
+        timer_slack_defer_for_intent(INTENT_MAINTENANCE, D, CAP_100MS, FQ),
+        D + CAP_100MS_T,
+        "TST：MAINT 表值 > 帽 → 帽胜（收紧）"
+    );
+    // ④词表外（0x06..）→ 直接用全局帽（不借表值优势——保守回 exact 的
+    // 对偶）；帽 0 恒等已在 ①覆盖。
+    assert_eq!(
+        timer_slack_defer_for_intent(0x06, D, CAP_100MS, FQ),
+        D + CAP_100MS_T,
+        "TST：保留域直接用全局帽"
+    );
+    assert_eq!(
+        timer_slack_defer_for_intent(0xFF, D, CAP_100MS, FQ),
+        D + CAP_100MS_T,
+        "TST：顶保留域直接用全局帽"
+    );
+    // ⑤表值读取（timer_slack_ns_for_intent）单源自证：六档表值逐位对拍；
+    // 词表外（0x06..）回全局帽（下方 ⑥）。
+    let saved = timer_slack_ns();
+    let table = [
+        (INTENT_UNSPECIFIED, 50_000_000u64),
+        (INTENT_LATENCY_CRITICAL, 0),
+        (INTENT_INTERACTIVE, 10_000_000),
+        (INTENT_UTILITY, 50_000_000),
+        (INTENT_BACKGROUND, 500_000_000),
+        (INTENT_MAINTENANCE, 10_000_000_000),
+    ];
+    for (i, want) in table {
+        assert_eq!(
+            timer_slack_ns_for_intent(i),
+            want,
+            "TST：表值读取（i={i:#x}）"
+        );
+    }
+    // ⑥词表外回全局帽（timer_slack_ns_for_intent 的保守回退面）：
+    // 全局帽 = 0 时恒 0（①已覆盖帽语义），此处钉 0 再还原配置态。
+    set_timer_slack_ns(0);
+    assert_eq!(timer_slack_ns_for_intent(0x06), 0, "TST：保留域回全局 0");
+    assert_eq!(timer_slack_ns_for_intent(0xFF), 0, "TST：顶保留域回全局 0");
+    set_timer_slack_ns(saved);
+}
+
+/// Wave 2CI：timer slack 网格聚合编排（CP-11 剩余项「聚合分桶」的内核
+/// 消费面钉板）。
+///
+/// 三面：
+/// ①聚合函数（`timer_slack_defer_for_intent_coalesce`）：8ms slack →
+///   104.8576ms 网格对齐（4.194304ms 网格；旧精确顺延 = 108ms——两条
+///   路径的差分钉板）；
+/// ②交互零牺牲：INTERACTIVE / LATENCY_CRITICAL 两档在聚合函数内恒
+///   精确（intent 门）；
+/// ③运行期门（`timer_coalesce_enabled`）：严重压力（热严重 + AOD +
+///   电量储备 + 唤醒洪泛）→ true；复位回 nominal → false（ktest 期
+///   aggressive_deep_idle 静态缺省 false）。
+fn test_timer_slack_coalesce() {
+    use berry_sched::{
+        runtime_pressure, runtime_pressure_reset, set_runtime_pressure, timer_coalesce_enabled,
+        timer_slack_defer_for_intent, timer_slack_defer_for_intent_coalesce, RuntimePressure,
+        INTENT_INTERACTIVE, INTENT_LATENCY_CRITICAL, INTENT_UTILITY,
+    };
+
+    const FQ: u64 = 1_000_000_000; // ticks == ns
+    const D: u64 = 100_000_000; // 100ms
+    const S: u64 = 8_000_000; // 8ms（grid = 2^22 = 4.194304ms）
+    const GRID_ALIGNED: u64 = 104_857_600; // 108ms 向下对齐 4.194304ms 网格（25×2^22 ns）
+    const PRECISE: u64 = 108_000_000; // 旧路径：deadline + 8ms
+
+    // ①聚合函数：8ms 恰二次幂 slack → 104ms（网格对齐），旧路径 = 108ms。
+    assert_eq!(
+        timer_slack_defer_for_intent_coalesce(INTENT_UTILITY, D, S, FQ),
+        GRID_ALIGNED,
+        "TSC：UTILITY 聚合须 104.8576ms（4.194304ms 网格对齐）"
+    );
+    assert_eq!(
+        timer_slack_defer_for_intent(INTENT_UTILITY, D, S, FQ),
+        PRECISE,
+        "TSC：旧精确顺延须 108ms（差分对照）"
+    );
+    // ②交互零牺牲：INTERACTIVE / LC 恒精确（intent 门内不聚合）。
+    assert_eq!(
+        timer_slack_defer_for_intent_coalesce(INTENT_INTERACTIVE, D, S, FQ),
+        D,
+        "TSC：INTERACTIVE 聚合须恒精确"
+    );
+    assert_eq!(
+        timer_slack_defer_for_intent_coalesce(INTENT_LATENCY_CRITICAL, D, S, FQ),
+        D,
+        "TSC：LC 聚合须恒精确"
+    );
+
+    // ③运行期门：严重压力 → true；nominal → false。
+    let saved = runtime_pressure();
+    let severe = RuntimePressure {
+        thermal_level: 3,
+        battery_pct: 10,
+        on_ac_power: false,
+        power_reserve: true,
+        power_mode: 2,
+        mem_pressure: 3,
+        wake_flood_active: true,
+        gpu_fault_fallback: false,
+        reduce_motion: false,
+        reduce_transparency: false,
+        _pad: [0; 2],
+    };
+    let _ = set_runtime_pressure(&severe);
+    assert!(
+        timer_coalesce_enabled(),
+        "TSC：严重压力（热严重 + AOD + 储备 + 洪泛）聚合门须开"
+    );
+    runtime_pressure_reset();
+    assert!(
+        !timer_coalesce_enabled(),
+        "TSC：nominal（无激进深睡）聚合门须关"
+    );
+    let _ = set_runtime_pressure(&saved);
+}
+
+/// Wave 2CJ：`zx_timer_set` 形三元组 syscall ABI（0x63 timer_set——CP-11
+/// 剩余项收口）钉板。
+///
+/// 三面（ktest 语境不睡——deadline 取往昔值走 poll 语义臂）：
+/// ①`slack_policy != 0` → `-ENOTSUP`（v1 单形 LATE-only）；
+/// ②`slack_ns > 999,999,999` → `-EINVAL`（与 bootparams `timer_slack`
+///   同域）；
+/// ③往昔 deadline + 合法三元组 → `0`（已过点立即返回——poll 语义）。
+fn test_timer_set() {
+    use crate::syscall::NR_TIMER_SET;
+    const PAST: u64 = 0; // MONOTONIC 0 = 必然已过（clock_read 单调非零起步）
+    const VALID_SLACK: u64 = 8_000_000; // 8ms
+    const BAD_SLACK: u64 = 1_000_000_000; // >999,999,999
+    const BAD_POLICY: u64 = 1; // 非 LATE-only
+
+    // ①policy 域外：v1 单形 LATE-only。
+    assert_eq!(
+        svc6(
+            NR_TIMER_SET as u64,
+            PAST,
+            VALID_SLACK,
+            BAD_POLICY,
+            0,
+            0,
+            0
+        ),
+        -95,
+        "TSET：slack_policy != 0 须 -ENOTSUP（LATE-only 单形）"
+    );
+    // ②slack 域外：与 bootparams timer_slack 同域（u32 ns 上界）。
+    assert_eq!(
+        svc6(NR_TIMER_SET as u64, PAST, BAD_SLACK, 0, 0, 0, 0),
+        -22,
+        "TSET：slack_ns > 999,999,999 须 -EINVAL"
+    );
+    // ③往昔 deadline + 合法三元组：立即返回（poll 语义）。
+    assert_eq!(
+        svc6(
+            NR_TIMER_SET as u64,
+            PAST,
+            VALID_SLACK,
+            0,
+            0,
+            0,
+            0
+        ),
+        0,
+        "TSET：往昔 deadline 合法三元组须 0（poll 语义）"
+    );
+}
+
+/// Wave 2CG：IntentProfile 表运行时换装 + 保守回退（CP-11 §3.8「表运行时
+/// 更新」钉板）。
+///
+/// 三面：
+/// ①缺省快照逐位等价手表表（零漂移）；
+/// ②合法整表换装 → 快照/消费面（timer slack / uclamp）同步换新；
+/// ③违表（`weight_floor > weight_ceiling`）→ 拒收 + 安装槽整体回落
+///   `FALLBACK_PROFILE_TABLE`（宁可不省、不可错放）；收口复位回手表表。
+fn test_intent_profile_runtime() {
+    use berry_iprofile::{FALLBACK_PROFILE_TABLE, WATCH_PROFILE_TABLE};
+    use berry_sched::intent::{
+        profile_table_install, profile_table_reset, profile_table_snapshot,
+    };
+    use berry_sched::{timer_slack_ns_for_intent, uclamp_of_intent, INTENT_INTERACTIVE};
+
+    // ①缺省快照 = 手表表（零漂移）。
+    assert_eq!(
+        profile_table_snapshot(),
+        WATCH_PROFILE_TABLE,
+        "IPR：缺省快照须逐位等价手表表"
+    );
+
+    // ②合法整表换装：interactive slack 20ms、uclamp (64, 512)。
+    let mut custom = WATCH_PROFILE_TABLE;
+    custom[INTENT_INTERACTIVE as usize].timer_slack_ns = 20_000_000;
+    custom[INTENT_INTERACTIVE as usize].uclamp_min = 64;
+    custom[INTENT_INTERACTIVE as usize].uclamp_max = 512;
+    assert!(
+        profile_table_install(&custom),
+        "IPR：合法表须被受理"
+    );
+    assert_eq!(
+        profile_table_snapshot(),
+        custom,
+        "IPR：换装后快照须等价新表"
+    );
+    assert_eq!(
+        timer_slack_ns_for_intent(INTENT_INTERACTIVE),
+        20_000_000,
+        "IPR：换装后 interactive timer slack 须 20ms"
+    );
+    assert_eq!(
+        uclamp_of_intent(INTENT_INTERACTIVE),
+        (64, 512),
+        "IPR：换装后 interactive uclamp 须 (64, 512)"
+    );
+
+    // ③违表（weight_floor > weight_ceiling）→ 拒收 + 整表回落保守表。
+    let mut bad = WATCH_PROFILE_TABLE;
+    bad[INTENT_INTERACTIVE as usize].weight_floor = 1024;
+    bad[INTENT_INTERACTIVE as usize].weight_ceiling = 512;
+    assert!(
+        !profile_table_install(&bad),
+        "IPR：违表须被拒收"
+    );
+    assert_eq!(
+        profile_table_snapshot(),
+        FALLBACK_PROFILE_TABLE,
+        "IPR：违表后安装槽须整体回落保守表"
+    );
+
+    // ④收口复位回手表表（后续测试零漂移）。
+    profile_table_reset();
+    assert_eq!(
+        profile_table_snapshot(),
+        WATCH_PROFILE_TABLE,
+        "IPR：复位后快照须回手表表"
+    );
+    assert_eq!(
+        timer_slack_ns_for_intent(INTENT_INTERACTIVE),
+        WATCH_PROFILE_TABLE[INTENT_INTERACTIVE as usize].timer_slack_ns,
+        "IPR：复位后 interactive timer slack 须回表值"
+    );
+    assert_eq!(
+        uclamp_of_intent(INTENT_INTERACTIVE),
+        (
+            WATCH_PROFILE_TABLE[INTENT_INTERACTIVE as usize].uclamp_min as u32,
+            WATCH_PROFILE_TABLE[INTENT_INTERACTIVE as usize].uclamp_max as u32,
+        ),
+        "IPR：复位后 interactive uclamp 须回表值"
+    );
+}
+
+/// Wave 2BU/2BV/2BX/2BY/2BZ/2CA/2CB：`berry-tierface` 的调度侧首接——per-intent
+/// timer slack 的 utility/bg 两档从 CPU 分级投影；EAS 异构拓扑门（对称拓扑
+/// 无能量收益）、AI advisor 策略门（`0x83 policy_bind` 写面——`C0`/`C1`
+/// 禁写）、众核尾延迟守卫（C4 服务器对称众核——深睡退出延迟帽 C2 150µs）、
+/// `slice_hz` 缺省（bootparams 缺席时 DTB 早读 → `SchedPolicy.slice_hz`——
+/// C3 20Hz / 其余 10Hz）、FairBand 后台严格带门（C1/C2 移动与穿戴
+///〔+ 热严重/唤醒洪泛/电量储备态〕——`sched::init` 自动武装 BACKGROUND
+/// 带预算）与激进深睡驻留倍率（C1 穿戴——预测驻留 ×2，更深 C-State
+/// 提前回本）从同一分级单源落位。
+/// 三面钉板：
+/// ①纯投影（`sched_policy_from_caps` 合成 `HardwareCaps` 直测——五档
+///   CPU 分级各自的 utility/bg slack µs→ns 换算 + EAS/AI/深睡退出延迟帽
+///   + slice_hz + FairBand 严格后台位 + 激进深睡位）；
+/// ②集成（`tier_init` + HAL 16 核对称 1024 容量 → C3HighMulti →
+///   3ms/50ms/EAS false/AI true/深睡无帽/严格后台 false/驻留倍率 1；1 核
+///   1024 → C0LowSingle → 10ms/20ms/EAS false/AI false/深睡无帽/严格后台
+///   false/驻留倍率 1；2 核对称 1024 → C2MobileHetero → 15ms/200ms/EAS
+///   true/AI true/深睡无帽/严格后台 true/驻留倍率 1；2 核 300 →
+///   C1EfficiencySmall → 100ms/1s/激进深睡 true/驻留倍率 2——save/restore
+///   HAL 在线核数与容量表，ktest 纪元的其余面零漂移）；
+/// ③路由面（`place()` 吃 `eas_hetero_enabled` 门；`0x83 policy_bind` 写面
+///   吃 `ai_advisor_enabled` 门——STATUS 只读不受门；`idle_loop` 的
+///   `select_idle_cstate` 吃 `idle_lat_constraint_ns` 门 + `idle_residency_scale`
+///   驻留倍率；bootparams `sched_slice_hz` 缺席时 `main.rs` 吃
+///   `tierface_early_slice_hz` 缺省；`sched::init` 吃 `fair_band_strict_bg`
+///   门自动武装 BACKGROUND 带预算；`eas_place`/`eas_pick_place` 决策面
+///   不吃，`test_eas_place` 纯函数面零漂移）。
+fn test_tier_slack() {
+    use berry_hal_aarch64::smp::{cpu_capacity, nr_cpus, set_cpu_capacity, set_nr_cpus};
+    use berry_sched::{
+        ai_advisor_enabled, aggressive_deep_idle, eas_hetero_enabled, em_domain, em_register,
+        em_register_qemu_virt, fair_band_strict_bg, idle_lat_constraint_ns,
+        idle_lat_constraint_ns_of, idle_residency_scale, sched_policy_from_caps,
+        slack_background_ns, slack_utility_ns, tier_init, EmPoint, EM_DOMAINS_MAX, HardwareCaps,
+        IDLE_RESIDENCY_AGGRESSIVE_SCALE,
+    };
+
+    // ---- ① 纯投影：五档 CPU 分级的 utility/bg slack（µs → ns）----
+    let caps = |n: u16, cap: u16, sym: bool| HardwareCaps {
+        nr_cpus: n,
+        max_cpu_capacity: cap,
+        is_symmetric_domains: sym,
+        ..HardwareCaps::zeroed()
+    };
+    // 1 核 1024 对称 → C0LowSingle → 10ms / 20ms。
+    let p0 = sched_policy_from_caps(&caps(1, 1024, true));
+    assert_eq!(p0.timer_slack_utility_us, 10_000, "TIER：C0 utility 10ms");
+    assert_eq!(p0.timer_slack_bg_us, 20_000, "TIER：C0 bg 20ms");
+    // 2 核 1024 对称 → C2MobileHetero（classify_cpu 保守分界）→ 15ms / 200ms。
+    let p2 = sched_policy_from_caps(&caps(2, 1024, true));
+    assert_eq!(p2.timer_slack_utility_us, 15_000, "TIER：C2 utility 15ms");
+    assert_eq!(p2.timer_slack_bg_us, 200_000, "TIER：C2 bg 200ms");
+    assert_eq!(p2.slice_hz, 10, "TIER：C2 slice_hz 10Hz");
+    assert!(p2.fair_band_strict_bg, "TIER：C2 FairBand 严格后台须 true");
+    assert!(!p2.aggressive_deep_idle, "TIER：C2 激进深睡须 false");
+    // 2 核 300 对称 → C1EfficiencySmall → 100ms / 1s / 激进深睡（不设帽）。
+    let p1 = sched_policy_from_caps(&caps(2, 300, true));
+    assert_eq!(p1.timer_slack_utility_us, 100_000, "TIER：C1 utility 100ms");
+    assert_eq!(p1.timer_slack_bg_us, 1_000_000, "TIER：C1 bg 1s");
+    assert!(p1.aggressive_deep_idle, "TIER：C1 激进深睡须 true");
+    assert_eq!(
+        IDLE_RESIDENCY_AGGRESSIVE_SCALE,
+        2,
+        "TIER：激进深睡驻留倍率须 2"
+    );
+    assert_eq!(
+        idle_lat_constraint_ns_of(&p1),
+        u64::MAX,
+        "TIER：C1 深睡退出延迟须不设帽（激进深睡）"
+    );
+    assert_eq!(p1.slice_hz, 10, "TIER：C1 slice_hz 10Hz");
+    assert!(p1.fair_band_strict_bg, "TIER：C1 FairBand 严格后台须 true");
+    // 8 核 1024 对称 → C3HighMulti → 3ms / 50ms（P0MainsServer → 非电池档）。
+    let p3 = sched_policy_from_caps(&caps(8, 1024, true));
+    assert_eq!(p3.timer_slack_utility_us, 3_000, "TIER：C3 utility 3ms");
+    assert_eq!(p3.timer_slack_bg_us, 50_000, "TIER：C3 bg 50ms");
+    assert_eq!(p3.slice_hz, 20, "TIER：C3 slice_hz 20Hz");
+    assert!(!p3.fair_band_strict_bg, "TIER：C3 FairBand 严格后台须 false");
+    // 17 核 1024 对称 → C4ServerManycore → 500µs / 1ms / 尾延迟守卫 150µs。
+    let p4 = sched_policy_from_caps(&caps(17, 1024, true));
+    assert_eq!(p4.timer_slack_utility_us, 500, "TIER：C4 utility 500µs");
+    assert_eq!(p4.timer_slack_bg_us, 1_000, "TIER：C4 bg 1ms");
+    assert!(p4.prefer_tail_latency_guard, "TIER：C4 尾延迟守卫须 true");
+    assert_eq!(
+        idle_lat_constraint_ns_of(&p4),
+        150_000,
+        "TIER：C4 深睡退出延迟帽须 C2 150µs"
+    );
+    assert_eq!(p4.slice_hz, 10, "TIER：C4 slice_hz 10Hz");
+    assert!(!p4.fair_band_strict_bg, "TIER：C4 FairBand 严格后台须 false");
+    // 非对称 4 核 → C2MobileHetero（容量界不看对称位）。
+    let p_asym = sched_policy_from_caps(&caps(4, 1024, false));
+    assert_eq!(p_asym.timer_slack_utility_us, 15_000, "TIER：非对称 utility 15ms");
+    assert_eq!(p_asym.timer_slack_bg_us, 200_000, "TIER：非对称 bg 200ms");
+    assert_eq!(p_asym.slice_hz, 10, "TIER：非对称 slice_hz 10Hz");
+
+    // ---- ② 集成：tier_init + HAL/EM（save/restore）----
+    // 保存 HAL 在线核数与 16 槽容量表；保存全部 EM 域快照（Copy）。
+    let saved_nr = nr_cpus();
+    let mut saved_caps = [0u32; 16];
+    for c in 0..16 {
+        saved_caps[c] = cpu_capacity(c as u32);
+    }
+    let saved_domains: [Option<berry_sched::EmDomain>; EM_DOMAINS_MAX] = {
+        let mut d = [None; EM_DOMAINS_MAX];
+        for i in 0..EM_DOMAINS_MAX {
+            d[i] = em_domain(i);
+        }
+        d
+    };
+    // 清场：域 0 重注册 QEMU 默认（对称 1024 / mask 0xFFFF_FFFF），域 1..=3
+    // 全部死掩码（1<<31）——`em_is_symmetric_online(16)` 只见域 0。
+    // 32 位全域掩码下在线核数 16 时仍按 `online_cpu_mask` 截取（0..15）。
+    assert!(em_register_qemu_virt(), "TIER：清场域 0 须回 QEMU 默认");
+    let dead_pt = [EmPoint { freq_khz: 1, power_mw: 1, capacity: 1 }];
+    for d in 1..EM_DOMAINS_MAX {
+        assert!(em_register(d, 1 << 31, &dead_pt), "TIER：清场域 {d} 死掩码须受理");
+    }
+    // 16 核对称 1024 → C3HighMulti → 3ms / 50ms / EAS 门 false。
+    set_nr_cpus(16);
+    for c in 0..16 {
+        set_cpu_capacity(c as u32, 1024);
+    }
+    tier_init();
+    assert_eq!(slack_utility_ns(), 3_000_000, "TIER：16 核 utility 3ms");
+    assert_eq!(slack_background_ns(), 50_000_000, "TIER：16 核 bg 50ms");
+    assert!(!eas_hetero_enabled(), "TIER：16 核对称 EAS 门须 false");
+    assert!(ai_advisor_enabled(), "TIER：16 核 AI advisor 门须 true");
+    assert!(!fair_band_strict_bg(), "TIER：16 核 FairBand 严格后台须 false");
+    assert!(!aggressive_deep_idle(), "TIER：16 核激进深睡须 false");
+    assert_eq!(idle_residency_scale(), 1, "TIER：16 核驻留倍率须 1");
+    assert_eq!(
+        idle_lat_constraint_ns(),
+        u64::MAX,
+        "TIER：16 核深睡退出延迟须不设帽（C3 非众核守卫档）"
+    );
+    // 1 核 1024 → C0LowSingle → 10ms / 20ms / EAS 门 false / AI 门 false。
+    set_nr_cpus(1);
+    tier_init();
+    assert_eq!(slack_utility_ns(), 10_000_000, "TIER：1 核 utility 10ms");
+    assert_eq!(slack_background_ns(), 20_000_000, "TIER：1 核 bg 20ms");
+    assert!(!eas_hetero_enabled(), "TIER：1 核 EAS 门须 false");
+    assert!(!ai_advisor_enabled(), "TIER：1 核 AI advisor 门须 false");
+    assert!(!fair_band_strict_bg(), "TIER：1 核 FairBand 严格后台须 false");
+    assert!(!aggressive_deep_idle(), "TIER：1 核激进深睡须 false");
+    assert_eq!(idle_residency_scale(), 1, "TIER：1 核驻留倍率须 1");
+    assert_eq!(
+        idle_lat_constraint_ns(),
+        u64::MAX,
+        "TIER：1 核深睡退出延迟须不设帽（C0 非众核守卫档）"
+    );
+    // 2 核对称 1024 → C2MobileHetero → 15ms / 200ms / EAS 门 true / AI 门 true。
+    set_nr_cpus(2);
+    for c in 0..2 {
+        set_cpu_capacity(c as u32, 1024);
+    }
+    tier_init();
+    assert_eq!(slack_utility_ns(), 15_000_000, "TIER：2 核 utility 15ms");
+    assert_eq!(slack_background_ns(), 200_000_000, "TIER：2 核 bg 200ms");
+    assert!(eas_hetero_enabled(), "TIER：2 核对称 EAS 门须 true");
+    assert!(ai_advisor_enabled(), "TIER：2 核 AI advisor 门须 true");
+    assert!(fair_band_strict_bg(), "TIER：2 核 FairBand 严格后台须 true");
+    assert!(!aggressive_deep_idle(), "TIER：2 核 1024 激进深睡须 false");
+    assert_eq!(idle_residency_scale(), 1, "TIER：2 核 1024 驻留倍率须 1");
+    assert_eq!(
+        idle_lat_constraint_ns(),
+        u64::MAX,
+        "TIER：2 核深睡退出延迟须不设帽（C2 非众核守卫档）"
+    );
+    // 2 核 300 → C1EfficiencySmall → 激进深睡（预测驻留 ×2）。
+    set_nr_cpus(2);
+    for c in 0..2 {
+        set_cpu_capacity(c as u32, 300);
+    }
+    tier_init();
+    assert_eq!(slack_utility_ns(), 100_000_000, "TIER：2 核 300 utility 100ms");
+    assert_eq!(slack_background_ns(), 1_000_000_000, "TIER：2 核 300 bg 1s");
+    assert!(aggressive_deep_idle(), "TIER：2 核 300 激进深睡须 true");
+    assert_eq!(
+        idle_residency_scale(),
+        IDLE_RESIDENCY_AGGRESSIVE_SCALE,
+        "TIER：2 核 300 驻留倍率须 2（激进深睡）"
+    );
+    assert_eq!(
+        idle_lat_constraint_ns(),
+        u64::MAX,
+        "TIER：2 核 300 深睡退出延迟须不设帽（C1 激进深睡）"
+    );
+    // 还原到 C2（2 核 1024）——后续 ktest（EASPROD 等）吃
+    // `ai_advisor_enabled` 门，须在离开本测时回到 true。
+    set_nr_cpus(2);
+    for c in 0..2 {
+        set_cpu_capacity(c as u32, 1024);
+    }
+    tier_init();
+    // 还原 HAL 与 EM（ktest 其余面零漂移）。
+    set_nr_cpus(saved_nr);
+    for c in 0..16 {
+        set_cpu_capacity(c as u32, saved_caps[c]);
+    }
+    for (d, snap) in saved_domains.iter().enumerate() {
+        if let Some(dom) = snap {
+            assert!(
+                em_register(d, dom.cpu_mask, &dom.points[..dom.npoints]),
+                "TIER：还原域 {d} 须受理"
+            );
+        }
+    }
+}
+
+/// Wave 2CH：运行期压力换装（「该省电时省电、该爆发时爆发」）钉板。
+///
+/// 三面：
+/// ①纯投影（`sched_policy_from_caps_and_pressure`）：16 核对称 1024 +
+///   常态压力 → C3 基线；同一 caps + 严重压力（热临界/电量储备/唤醒
+///   洪泛/GPU 回落/无障碍全开）→ AI advisor 门关、FairBand 严格后台
+///   开、激进深睡开、utility/bg slack 不减（省电方向）；
+/// ②运行期存储（`runtime_pressure` / `set_runtime_pressure`）：整份
+///   换装 + 读回一致；
+/// ③收口复位（`runtime_pressure_reset`）回 nominal + 还原入场压力
+///   （后续测试零漂移）。
+fn test_tier_runtime_pressure() {
+    use berry_hal_aarch64::smp::{cpu_capacity, nr_cpus, set_cpu_capacity, set_nr_cpus};
+    use berry_sched::{
+        runtime_pressure, runtime_pressure_reset, sched_policy_from_caps_and_pressure,
+        set_runtime_pressure, tier_init, HardwareCaps, RuntimePressure,
+    };
+
+    // ①纯投影：16 核对称 1024（C3 基线）× 常态 vs 严重压力。
+    let caps = HardwareCaps {
+        nr_cpus: 16,
+        max_cpu_capacity: 1024,
+        is_symmetric_domains: true,
+        ..HardwareCaps::zeroed()
+    };
+    let nominal = RuntimePressure::nominal();
+    let severe = RuntimePressure {
+        thermal_level: 4,
+        battery_pct: 10,
+        on_ac_power: false,
+        power_reserve: true,
+        power_mode: 3,
+        mem_pressure: 3,
+        wake_flood_active: true,
+        gpu_fault_fallback: true,
+        reduce_motion: true,
+        reduce_transparency: true,
+        _pad: [0; 2],
+    };
+    let p_base = sched_policy_from_caps_and_pressure(&caps, &nominal);
+    let p_severe = sched_policy_from_caps_and_pressure(&caps, &severe);
+    assert!(
+        p_base.ai_advisor_enabled,
+        "TIERP：常态 16 核 AI advisor 门须开"
+    );
+    assert!(
+        !p_severe.ai_advisor_enabled,
+        "TIERP：严重压力（热临界 + 电量储备）AI advisor 门须关"
+    );
+    assert!(
+        p_severe.fair_band_strict_bg,
+        "TIERP：严重压力 FairBand 严格后台须开"
+    );
+    assert!(
+        p_severe.aggressive_deep_idle,
+        "TIERP：严重压力激进深睡须开"
+    );
+    assert!(
+        p_severe.timer_slack_utility_us >= p_base.timer_slack_utility_us,
+        "TIERP：严重压力 utility slack 须不减（省电方向）"
+    );
+    assert!(
+        p_severe.timer_slack_bg_us >= p_base.timer_slack_bg_us,
+        "TIERP：严重压力 bg slack 须不减（省电方向）"
+    );
+
+    // ②运行期存储：整份换装 + 读回一致。
+    // HAL 面：ktest 纪元 `nr_cpus` 恒 1（SMP bring-up 在 ktest 之后），而
+    // 后续 `test_eas_prod` 吃的是「2 核 1024 → AI 门 true」的静态投影。
+    // 故本测先 save/restore HAL 前两位容量，末尾以 2 核 1024 重跑
+    // `tier_init` 把静态投影还原到 EASPROD 期望态，再回 HAL 原值。
+    let saved_nr = nr_cpus();
+    let mut saved_caps = [0u32; 2];
+    for c in 0..2 {
+        saved_caps[c] = cpu_capacity(c as u32);
+    }
+    let saved = runtime_pressure();
+    let _ = set_runtime_pressure(&severe);
+    assert_eq!(
+        runtime_pressure(),
+        severe,
+        "TIERP：运行期压力换装后读回须一致"
+    );
+
+    // ③收口：复位回 nominal，再还原入场压力（后续测试零漂移）。
+    runtime_pressure_reset();
+    assert_eq!(
+        runtime_pressure(),
+        RuntimePressure::nominal(),
+        "TIERP：复位后运行期压力须回 nominal"
+    );
+    let _ = set_runtime_pressure(&saved);
+
+    // ④静态投影收口：2 核 1024 → C2MobileHetero（AI 门 true——EASPROD
+    // /后续 ktest 的既有期望态），随后还原 HAL 原值。
+    set_nr_cpus(2);
+    for c in 0..2 {
+        set_cpu_capacity(c as u32, 1024);
+    }
+    tier_init();
+    set_nr_cpus(saved_nr);
+    for c in 0..2 {
+        set_cpu_capacity(c as u32, saved_caps[c]);
+    }
+}
+
+/// Wave 2CL：运行期设备情况 → EAS 放置偏置（「该省电时省电」的放置面）钉板。
+///
+/// 三面：
+/// ①nominal → `0`（无偏置——`hint==0 → None 不进 EAS 面` 现役行为零漂移）；
+/// ②热严重 / 熄屏 AOD / 电量储备 → `1`（偏 little——与 DVFS 频率帽 512/256
+///   档同源，小核散热压力小 / 无交互面能效优先）；
+/// ③唤醒洪泛 / 内存压力（768 档）→ `0`（那是「降频」不是「改放置」——
+///   偏置面不越权）。
+fn test_runtime_placement_bias() {
+    use berry_hal_aarch64::smp::{cpu_capacity, nr_cpus, set_cpu_capacity, set_nr_cpus};
+    use berry_sched::{
+        runtime_placement_bias, runtime_pressure, set_runtime_pressure, tier_init, RuntimePressure,
+    };
+
+    let nominal = RuntimePressure::nominal();
+    let thermal = RuntimePressure {
+        thermal_level: 3, // THERMAL_SEVERE
+        ..nominal
+    };
+    let aod = RuntimePressure {
+        power_mode: 2, // POWER_MODE_AOD
+        ..nominal
+    };
+    let reserve = RuntimePressure {
+        power_reserve: true,
+        ..nominal
+    };
+    let flood = RuntimePressure {
+        wake_flood_active: true,
+        ..nominal
+    };
+    let mempress = RuntimePressure {
+        mem_pressure: 2,
+        ..nominal
+    };
+
+    let saved = runtime_pressure();
+    // HAL 面：ktest 纪元 `nr_cpus` 恒 1；本测末尾须以 2 核 1024 重投影回
+    // EASPROD 期望态（`set_runtime_pressure` 重投影吃 HAL 面——1 核会把
+    // AI advisor 门投成 false，后续 EASPROD 的 COMMIT 会被 -EACCES 拒）。
+    let saved_nr = nr_cpus();
+    let mut saved_caps = [0u32; 2];
+    for c in 0..2 {
+        saved_caps[c] = cpu_capacity(c as u32);
+    }
+
+    assert_eq!(
+        runtime_placement_bias(),
+        0,
+        "RPB：nominal 须无偏置（0——hint==0 不进 EAS 面）"
+    );
+    let _ = set_runtime_pressure(&thermal);
+    assert_eq!(
+        runtime_placement_bias(),
+        1,
+        "RPB：热严重须偏 little（1）"
+    );
+    let _ = set_runtime_pressure(&aod);
+    assert_eq!(
+        runtime_placement_bias(),
+        1,
+        "RPB：熄屏 AOD 须偏 little（1）"
+    );
+    let _ = set_runtime_pressure(&reserve);
+    assert_eq!(
+        runtime_placement_bias(),
+        1,
+        "RPB：电量储备须偏 little（1）"
+    );
+    let _ = set_runtime_pressure(&flood);
+    assert_eq!(
+        runtime_placement_bias(),
+        0,
+        "RPB：唤醒洪泛不偏放置（0——降频面不越权改放置）"
+    );
+    let _ = set_runtime_pressure(&mempress);
+    assert_eq!(
+        runtime_placement_bias(),
+        0,
+        "RPB：内存压力不偏放置（0——降频面不越权改放置）"
+    );
+
+    // 收口：先拨 2 核 1024 再回 saved 压力（nominal）——`set_runtime_pressure`
+    // 的重投影/静态存刷新落在 C2MobileHetero（AI 门 true），随后 `tier_init`
+    // 固化同态；最后还原 HAL 原值（后续测试零漂移）。
+    set_nr_cpus(2);
+    for c in 0..2 {
+        set_cpu_capacity(c as u32, 1024);
+    }
+    let _ = set_runtime_pressure(&saved);
+    tier_init();
+    set_nr_cpus(saved_nr);
+    for c in 0..2 {
+        set_cpu_capacity(c as u32, saved_caps[c]);
+    }
+}
+
 /// sim-S3（PM-16 §4.4 步3）：深睡降级断言（run() 末位新号——ktest done 前；
 /// probe 已在 boot 早期跑过、缓存面就位）。TCG 路探测 `PSCI susp=0` ⇒
 /// `request_deep_sleep` 走 freeze 原语降级：**真冻结证据链** = degrade/
@@ -7605,6 +9680,92 @@ fn test_sched_attr_negative() {
 
     let _ = mk_attr; // 消 unused 警
     berry_hal_aarch64::uart_puts(b"ATTR-NEG-K ok\n");
+}
+
+/// CP-14 admission 补写：band 预算显式计入 deadline admission 头寸。
+/// 面钉：①武装 band 7（50% = 2048/4096）后，0.5 的 deadline 申请
+/// （2048/4096）须 `-EBUSY`（2048+2048 > 3891）；②关带后同一申请须过。
+fn test_band_admission() {
+    use crate::syscall::sa_parse;
+    use berry_sched::{configure, total_util_q12};
+
+    const BAND: u8 = 7; // 全 ktest 未占用的冷槽（BD0 只测越界，不占 7）
+    const NOW: u64 = 0;
+    const QUOTA: u64 = 5_000_000; // 50%
+    const PERIOD: u64 = 10_000_000;
+
+    // 静态 attr 槽（deadline 形：budget=5ms / period=10ms = 50%）。
+    static mut ATTR_BUF: [u8; 56] = [0; 56];
+    unsafe {
+        ATTR_BUF[0..4].copy_from_slice(&56u32.to_le_bytes());
+        ATTR_BUF[4..6].copy_from_slice(&1u16.to_le_bytes()); // version
+        ATTR_BUF[6..8].copy_from_slice(&0x0084u16.to_le_bytes()); // POLICY|BUDGET
+        ATTR_BUF[8..12].copy_from_slice(&100u32.to_le_bytes()); // weight
+        ATTR_BUF[12] = 3; // policy = deadline
+        ATTR_BUF[40..48].copy_from_slice(&QUOTA.to_le_bytes()); // budget
+        ATTR_BUF[48..56].copy_from_slice(&PERIOD.to_le_bytes()); // period
+    }
+    let ptr = core::ptr::addr_of!(ATTR_BUF) as u64;
+
+    // ①关带基线：同一 deadline 申请须过（admission 面不因 band 项误伤）。
+    assert!(!configure(BAND, 0, 0, NOW), "BADM：关带须受理（Off 态返 false）");
+    assert_eq!(total_util_q12(), 0, "BADM：全关基线 band 项须 0");
+    assert!(sa_parse(true, ptr).is_ok(), "BADM：关带基线 50% deadline 须过");
+
+    // ②武装 band 7（50%）后：0.5 的 deadline 申请须 -EBUSY。
+    assert!(configure(BAND, QUOTA, PERIOD, NOW), "BADM：武装 50% 带须受理");
+    assert_eq!(total_util_q12(), 2048, "BADM：50% 带 band 项须 2048/4096");
+    assert_eq!(sa_parse(true, ptr), Err(-16), "BADM：band+deadline 双账超 0.95 须 -EBUSY");
+
+    // ③关带后恢复：同一申请须再过。
+    assert!(!configure(BAND, 0, 0, NOW), "BADM：再关带须受理（Off 态返 false）");
+    assert_eq!(total_util_q12(), 0, "BADM：关带后 band 项须回 0");
+    assert!(sa_parse(true, ptr).is_ok(), "BADM：关带后 50% deadline 须再过");
+
+    berry_hal_aarch64::uart_puts(b"BADM-K ok\n");
+}
+
+/// **Wave 2DF（CP-14 超支可观测首刀）**：per-band 预算首越线计数
+/// （`band_overruns`）——`SCHED` 行 `ovr=` 消费面的 ktest 钉板。
+///
+/// 四面：
+/// ①首越线入账 +1（`consume` 返 true 恰一次）；
+/// ②同期再消费不再入账（已 throttled，`consume` 返 false）；
+/// ③翻期后再越线再入账（`period_check` 清账 → 新期首越线 +1）；
+/// ④越界带号读出口恒 0（防御面）。
+fn test_band_overrun_stats() {
+    use berry_sched::{band_overruns, configure, consume, period_check};
+
+    const BAND: u8 = 7; // 全 ktest 未占用的冷槽（BD0 只测越界，不占 7）
+    const NOW: u64 = 0;
+    const QUOTA: u64 = 100;
+    const PERIOD: u64 = 1_000;
+
+    // 起测前关带清场（BADM 同款——重配即清账翻期）。
+    assert!(!configure(BAND, 0, 0, NOW), "BOST：关带清场须受理");
+
+    // ①首越线：quota=100，consume 100 → 恰越线 → 计数 +1。
+    assert!(configure(BAND, QUOTA, PERIOD, NOW), "BOST：武装带须受理");
+    assert!(consume(BAND, QUOTA), "BOST：首笔恰越线须返 true");
+    assert!(band_overruns(BAND) >= 1, "BOST：首越线须入账 ≥1");
+
+    // ②同期再消费：已 throttled，`consume` 返 false，计数不再增长。
+    let before = band_overruns(BAND);
+    assert!(!consume(BAND, 50), "BOST：同期再消费须返 false");
+    assert_eq!(band_overruns(BAND), before, "BOST：同期再消费不得重复入账");
+
+    // ③翻期后再越线：`period_check` 清账 → 新期首越线再 +1。
+    assert!(period_check(BAND, NOW + PERIOD), "BOST：到点翻期须返 true");
+    assert!(consume(BAND, QUOTA), "BOST：新期首笔恰越线须返 true");
+    assert!(band_overruns(BAND) >= before + 1, "BOST：翻期后再越线须再入账");
+
+    // ④越界带号读出口恒 0（防御面）。
+    assert_eq!(band_overruns(8), 0, "BOST：越界带号须恒 0");
+
+    // 收口：关带（BADM 同款——不外泄到后续测试与单核 boot）。
+    assert!(!configure(BAND, 0, 0, NOW + PERIOD), "BOST：收口关带须受理");
+
+    berry_hal_aarch64::uart_puts(b"BOST-K ok\n");
 }
 
 /// 1.1 性能基准：调度器核心操作 cycles 开销（CNTVCT 前后差）。
@@ -7836,6 +9997,62 @@ fn test_sched_attr() {
     // flags=0 = 清除覆盖：effective 回 Process 默认。
     let cleared = SchedAttr::merge(base, SchedAttr::default());
     assert_eq!(cleared, base);
+
+    // Wave 2AM：EL0 SETATTR intent 入口旁路收口——实际 TCB 消费面。
+    // 旧缺陷：只写 declared/effective，不重导 UClamp；BACKGROUND/MAINTENANCE
+    // 保留 boot 缺省 (0,1024)。本测直接调 `apply_sched_attr_to_task`，钉住
+    // 「档位写点与区间写点同窗」。
+    extern "C" fn attr_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+    let task = berry_sched::Task::new_kernel(attr_dummy, 0, b"attr_kt");
+    let tp = alloc::boxed::Box::into_raw(task) as usize;
+    let bg_attr = SchedAttr {
+        flags: SA_FLAG_INTENT,
+        intent: berry_sched::INTENT_BACKGROUND,
+        ..SchedAttr::default()
+    };
+    crate::syscall::apply_sched_attr_to_task(tp, bg_attr);
+    let (bg_min, bg_max) = berry_sched::uclamp_of_intent(berry_sched::INTENT_BACKGROUND);
+    unsafe {
+        assert_eq!((*(tp as *mut berry_sched::Task)).intent_declared,
+                   berry_sched::INTENT_BACKGROUND,
+                   "ATTR-K：BACKGROUND 声明档须写入");
+        assert_eq!((*(tp as *mut berry_sched::Task)).intent_effective,
+                   berry_sched::INTENT_BACKGROUND,
+                   "ATTR-K：BACKGROUND 生效档须写入");
+        assert_eq!((*(tp as *mut berry_sched::Task)).uclamp_min, bg_min,
+                   "ATTR-K：BACKGROUND 下限须重导");
+        assert_eq!((*(tp as *mut berry_sched::Task)).uclamp_max, bg_max,
+                   "ATTR-K：BACKGROUND 上限须重导");
+    }
+    // 显式 UNSPECIFIED 必须回落缺省 (0,1024)，不得保留 BG 的旧区间。
+    let un_attr = SchedAttr {
+        flags: SA_FLAG_INTENT,
+        intent: berry_sched::INTENT_UNSPECIFIED,
+        ..SchedAttr::default()
+    };
+    crate::syscall::apply_sched_attr_to_task(tp, un_attr);
+    unsafe {
+        assert_eq!((*(tp as *mut berry_sched::Task)).uclamp_min, 0,
+                   "ATTR-K：UNSPECIFIED 须清下限");
+        assert_eq!((*(tp as *mut berry_sched::Task)).uclamp_max, 1024,
+                   "ATTR-K：UNSPECIFIED 须回满上限");
+    }
+    // 未置 SA_FLAG_INTENT 时不得碰区间（继承调用前状态）。
+    let keep_attr = SchedAttr {
+        flags: 0,
+        intent: berry_sched::INTENT_BACKGROUND,
+        ..SchedAttr::default()
+    };
+    crate::syscall::apply_sched_attr_to_task(tp, keep_attr);
+    unsafe {
+        assert_eq!((*(tp as *mut berry_sched::Task)).uclamp_min, 0,
+                   "ATTR-K：无 intent flag 须保留原下限");
+        assert_eq!((*(tp as *mut berry_sched::Task)).uclamp_max, 1024,
+                   "ATTR-K：无 intent flag 须保留原上限");
+        drop(alloc::boxed::Box::from_raw(tp as *mut berry_sched::Task));
+    }
     berry_hal_aarch64::uart_puts(b"ATTR-K ok\n");
 }
 
@@ -8099,7 +10316,7 @@ fn test_deadline() {
     }
     {
         // B4-3：空环。
-        let mut rqe = Runqueue::new();
+        let rqe = Runqueue::new();
         assert!(rr.pick_next_if_above(&rqe, &topo, core::ptr::null_mut(), 0).is_none(),
                 "DL：B4-3 空环须不出选（哨兵门假）");
         // 全过滤环：唯一节点 = my_cur 自身（cur 自豁免；新任务新环——
@@ -8249,6 +10466,33 @@ fn test_pi() {
         t
     }
 
+    /// Wave 2AR：clamp-only donor 睡眠者——prio=0 但 `uclamp_min` 非零。
+    ///
+    /// 旧 PI 门只看 `d_eff > 0`，这类睡眠者会被关在重推门外；
+    /// 本 helper 钉住「地板单独抬门」的端到端传播面。
+    fn clamp_sleeper(
+        name: &'static [u8],
+        prio: i32,
+        obj: usize,
+        signals: u64,
+        tag: usize,
+        uclamp_min: u32,
+    ) -> &'static mut Task {
+        let mut t = Task::new_kernel(pi_dummy, 0, name);
+        t.prio_base = prio;
+        t.prio_effective = prio;
+        t.proc_tag = tag;
+        t.wait_obj = obj;
+        t.wait_signals = signals;
+        t.wait_deadline = u64::MAX;
+        t.uclamp_min = uclamp_min;
+        t.uclamp_max = 1024;
+        t.pi_uclamp_min = 0;
+        let t: &'static mut Task = Box::leak(t);
+        sleepq_insert(t);
+        t
+    }
+
     /// 私有 handle 表（leak 常驻；返回裸指针兼作 sleeper 的 proc_tag——3-4a
     /// 「proc_tag → 所属进程表指针」同一约定）。
     fn priv_table() -> usize {
@@ -8268,6 +10512,18 @@ fn test_pi() {
             )
             .expect("PI：端点进表");
         ht.get_raw(h, ObjType::Channel, 0).expect("PI：取端点").0.as_ptr() as usize
+    }
+
+    /// 把已在别的表里的端点以别名再放进 `ht` 指的表（`insert_ref`——同一
+    /// ObjRef 多表持有），返回传入的端点地址（便于链式书写）。
+    fn alias(ht: usize, obj: usize, rights: crate::handle::Rights) -> usize {
+        // SAFETY: ht 来自 priv_table/bootstrap_table 的 leak 常驻表——ktest
+        // 单核顺序访问，无别名；obj 是此前 chan_end 返回的 ObjRef 地址（表
+        // 持引用，存活）。
+        let ht = unsafe { &mut *(ht as *mut HandleTable) };
+        let p = core::ptr::NonNull::new(obj as *mut ObjRef).expect("PI：别名端点指针");
+        ht.insert_ref(p, rights).expect("PI：别名端点进表");
+        obj
     }
 
     /// 配对两端（SAFETY：两个端点各自刚 insert + get_raw——鲜活且互不重复）。
@@ -8502,21 +10758,24 @@ fn test_pi() {
     sleepq_unlink(k10);
     berry_sched::rq_unlink_kt(r8);
 
-    // J9. W3-Q94 刀 a 门收紧钉板（d_eff>0 三合判据 + 尾趟重登 ① 配对）：
+    // J9. W3-Q94 刀 a 门收紧钉板（d_eff>0 三合判据 + 尾趟重登 ① 配对）
+    //     + Wave 2AR clamp-only donor 扩展：
     //     A. 全零稳态——prio 0 的派生位睡眠者不再钉死门（刀 a 前的门语义
     //        缺陷面：等派生位即开门，常驻服务稳态睡 READABLE 全系统每次
     //        唤醒都跑全图重推）；B. 真 donor 门开 + 冻结随行 + 清零闭环；
     //     C. 欠账必补——入队 d_eff=0 睡眠中被传播抬 pi 的链式中转者，
-    //        尾趟 pi_derived_recount 重登 ①（离队减法不误减下溢）。
+    //        尾趟 pi_derived_recount 重登 ①（离队减法不误减下溢）；
+    //     D. clamp-only donor（prio=0 但 uclamp_min>0）开门 + 容量下限
+    //        传播 + 边消失清零闭环（Wave 2AR）。
     {
         // A. 全零稳态：d_eff=0 donor 不入账 ① → 门闭（pi_recompute_needed
         //    == false 是行为锚——门闭 ⇒ recompute 整体跳过）。
-        let htA9 = priv_table();
+        let ht_a9 = priv_table();
         let zc9 = chan_end(ktbl, RIGHT_SEND);
-        let zs9 = chan_end(htA9, RIGHT_RECV);
+        let zs9 = chan_end(ht_a9, RIGHT_RECV);
         pair_up(zc9, zs9);
         let d8 = sleeper(b"j9_zero", 0, zc9, SIGNAL_WRITABLE, 0);
-        let v8 = sleeper(b"j9_v", 0, 0, 0, htA9);
+        let v8 = sleeper(b"j9_v", 0, 0, 0, ht_a9);
         assert!(
             !berry_sched::pi_recompute_needed(),
             "PI：J9a 全零稳态门须闭（d_eff=0 donor 不入账——W3-Q94 刀 a）"
@@ -8527,12 +10786,12 @@ fn test_pi() {
         sleepq_unlink(v8);
 
         // B. 真 donor 门开 → 受捐 → 离队冻结（②撑门）→ 清零 → 门闭闭环。
-        let htB9 = priv_table();
+        let ht_b9 = priv_table();
         let wc9 = chan_end(ktbl, RIGHT_SEND);
-        let ws9 = chan_end(htB9, RIGHT_RECV);
+        let ws9 = chan_end(ht_b9, RIGHT_RECV);
         pair_up(wc9, ws9);
         let d9 = sleeper(b"j9_hi", 24, wc9, SIGNAL_WRITABLE, 0);
-        let v9 = sleeper(b"j9_w", 0, 0, 0, htB9);
+        let v9 = sleeper(b"j9_w", 0, 0, 0, ht_b9);
         assert!(
             berry_sched::pi_recompute_needed(),
             "PI：J9b 真 donor（d_eff=24）门须开"
@@ -8557,17 +10816,17 @@ fn test_pi() {
         //    （mid 私有表持 endY_s）后 mid 的 d_eff=max(0,20)=20 成为
         //    真 donor，再传给 low（low 持 endX_s）。尾趟重登 ① 须含 mid
         //    ——mid 离队的 ①减法才不误减下溢（刀 a 的全部复杂度即此）。
-        let htMid = priv_table();
-        let htLow = priv_table();
+        let ht_mid = priv_table();
+        let ht_low = priv_table();
         let yc9 = chan_end(ktbl, RIGHT_SEND); // hi 等 Y
-        let ys9 = chan_end(htMid, RIGHT_RECV); // mid 持
+        let ys9 = chan_end(ht_mid, RIGHT_RECV); // mid 持
         let xc9 = chan_end(ktbl, RIGHT_SEND); // mid 等 X（入队 d_eff=0）
-        let xs9 = chan_end(htLow, RIGHT_RECV); // low 持
+        let xs9 = chan_end(ht_low, RIGHT_RECV); // low 持
         pair_up(yc9, ys9);
         pair_up(xc9, xs9);
         let hi9 = sleeper(b"j9_hi2", 20, yc9, SIGNAL_WRITABLE, 0);
-        let mid9 = sleeper(b"j9_mid", 0, xc9, SIGNAL_WRITABLE, htMid);
-        let low9 = sleeper(b"j9_low", 0, 0, 0, htLow);
+        let mid9 = sleeper(b"j9_mid", 0, xc9, SIGNAL_WRITABLE, ht_mid);
+        let low9 = sleeper(b"j9_low", 0, 0, 0, ht_low);
         crate::pi::recompute();
         assert_eq!(mid9.pi_inherited, 20, "PI：J9c mid 受捐 20（hi 的边）");
         assert_eq!(low9.pi_inherited, 20, "PI：J9c mid 成真 donor 再传 low 20");
@@ -8591,22 +10850,61 @@ fn test_pi() {
         sleepq_unlink(low9);
     }
 
+    // J9D. Wave 2AR：clamp-only donor（prio=0 但 uclamp_min=300）开门 +
+    //     容量下限传播 + 边消失清零闭环。
+    {
+        let ht_d9 = priv_table();
+        let cc9 = chan_end(ktbl, RIGHT_SEND);
+        let cs9 = chan_end(ht_d9, RIGHT_RECV);
+        pair_up(cc9, cs9);
+        let d9c = clamp_sleeper(b"j9d_clamp", 0, cc9, SIGNAL_WRITABLE, 0, 300);
+        let v9c = sleeper(b"j9d_v", 0, 0, 0, ht_d9);
+        assert!(
+            berry_sched::pi_recompute_needed(),
+            "PI：J9d clamp-only donor（uclamp=300）门须开"
+        );
+        crate::pi::recompute();
+        assert_eq!(
+            v9c.pi_uclamp_min, 300,
+            "PI：J9d clamp-only donor 须传容量下限 300"
+        );
+        assert_eq!(
+            v9c.pi_inherited, 0,
+            "PI：J9d clamp-only donor 不得伪传优先级"
+        );
+        sleepq_unlink(d9c);
+        crate::pi::recompute();
+        assert_eq!(
+            v9c.pi_uclamp_min, 0,
+            "PI：J9d 边消失后容量下限须清零"
+        );
+        assert_eq!(
+            v9c.pi_inherited, 0,
+            "PI：J9d 边消失后优先级须保持 0"
+        );
+        assert!(
+            !berry_sched::pi_recompute_needed(),
+            "PI：J9d 清零后全零稳态门须闭"
+        );
+        sleepq_unlink(v9c);
+    }
+
     // J10. W3-Q99 刀 b 边缓存钉板（缓存形传播 vs 原路径语义等价 + 环/
     // 链拓扑 + 共享表 runnable 护栏照旧）：真边缓存形 recompute 与原路径
     // 在同一拓扑上终态一致——链式两跳（J9c 同款拓扑重打）。
     {
         let ktbl = priv_table();
-        let htMid = priv_table();
-        let htLow = priv_table();
+        let ht_mid = priv_table();
+        let ht_low = priv_table();
         let yc10 = chan_end(ktbl, RIGHT_SEND);
-        let ys10 = chan_end(htMid, RIGHT_RECV);
+        let ys10 = chan_end(ht_mid, RIGHT_RECV);
         let xc10 = chan_end(ktbl, RIGHT_SEND);
-        let xs10 = chan_end(htLow, RIGHT_RECV);
+        let xs10 = chan_end(ht_low, RIGHT_RECV);
         pair_up(yc10, ys10);
         pair_up(xc10, xs10);
         let hi10 = sleeper(b"j10_hi", 20, yc10, SIGNAL_WRITABLE, 0);
-        let mid10 = sleeper(b"j10_mid", 0, xc10, SIGNAL_WRITABLE, htMid);
-        let low10 = sleeper(b"j10_low", 0, 0, 0, htLow);
+        let mid10 = sleeper(b"j10_mid", 0, xc10, SIGNAL_WRITABLE, ht_mid);
+        let low10 = sleeper(b"j10_low", 0, 0, 0, ht_low);
         crate::pi::recompute();
         assert_eq!(mid10.pi_inherited, 20, "PI：J10 链式两跳 mid 受捐 20（缓存形）");
         assert_eq!(low10.pi_inherited, 20, "PI：J10 链式两跳 low 终态 20（缓存形）");
@@ -8617,16 +10915,16 @@ fn test_pi() {
     // J10b. 持有环（A 持 e1 睡 e2、B 持 e2 睡 e1）：max 单调有界 + 轮帽
     // 兜底——缓存形在环拓扑上的收敛终态（max 双方）。
     {
-        let htA = priv_table();
-        let htB = priv_table();
-        let e1 = chan_end(htA, RIGHT_RECV);
-        let e1p = chan_end(htB, RIGHT_SEND);
-        let e2 = chan_end(htB, RIGHT_RECV);
-        let e2p = chan_end(htA, RIGHT_SEND);
+        let ht_a = priv_table();
+        let ht_b = priv_table();
+        let e1 = chan_end(ht_a, RIGHT_RECV);
+        let e1p = chan_end(ht_b, RIGHT_SEND);
+        let e2 = chan_end(ht_b, RIGHT_RECV);
+        let e2p = chan_end(ht_a, RIGHT_SEND);
         pair_up(e1, e1p);
         pair_up(e2, e2p);
-        let a10 = sleeper(b"j10_a", 6, e2p, SIGNAL_WRITABLE, htA);
-        let b10 = sleeper(b"j10_b", 8, e1p, SIGNAL_WRITABLE, htB);
+        let a10 = sleeper(b"j10_a", 6, e2p, SIGNAL_WRITABLE, ht_a);
+        let b10 = sleeper(b"j10_b", 8, e1p, SIGNAL_WRITABLE, ht_b);
         crate::pi::recompute();
         // 环边：A 等 e2p 满 → 解锁 = RECV peer（= e2，在 B 表）⇒ 边 A→B；
         // B 等 e1p 满 → 解锁 = RECV peer（= e1，在 A 表）⇒ 边 B→A。第 1 轮
@@ -8636,6 +10934,322 @@ fn test_pi() {
         assert_eq!(b10.pi_inherited, 8, "PI：J10b 环拓扑 B 终态 8（max 收敛）");
         sleepq_unlink(a10);
         sleepq_unlink(b10);
+    }
+
+    // J16. 建相趟表主序一遍扫（2026-11-25）钉板：多捐赠者 × 多持有表同场
+    //     ——候选者按持有表去重、每表对全部键只扫一遍后，边须与原嵌套扫描
+    //     同解。五个内核任务捐赠者 D1(30)/D2(22)/D3(17)/D4(9)/D5(60) 分别等
+    //     c1..c5:WRITABLE；peer 落点 s1→T1、s2→T2、s3→T3（别名进 T2 与 T4）、
+    //     s4→共享表、s5→T5 但只带 SEND（错向——D5 无边）。受捐候选者：U1(T1，
+    //     自身又等 cy:WRITABLE——受捐后 d_eff 抬到 30 成真 donor，同轮两跳到
+    //     V(T6))、U2(T2)、U3(T3，另持 s1 别名)、U4(T4)、U5(T5)、K(共享表)；
+    //     在环者 R3(T3) 受捐、R0(共享表) 不捐（喷洒护栏）。共享表睡眠者
+    //     （D1..D5、K）互算持有 s4——全到 9。
+    //     期望 pi：D1..D5 与 K = 9、U1 = 30、V = 30、U2 = max(22,17) = 22、
+    //     U3 = max(17,30) = 30、U4 = 17、U5 = 0、R3 = 30（eff 同）、R0 = 0。
+    //     回退计数不动——本段走的须是表主序路径本体。
+    {
+        let fb0 = crate::pi::fallback_count();
+        let (t1, t2, t3, t4, t5, t6) = (
+            priv_table(),
+            priv_table(),
+            priv_table(),
+            priv_table(),
+            priv_table(),
+            priv_table(),
+        );
+        let c1 = chan_end(ktbl, RIGHT_SEND);
+        let s1 = chan_end(t1, RIGHT_RECV);
+        pair_up(c1, s1);
+        let c2 = chan_end(ktbl, RIGHT_SEND);
+        let s2 = chan_end(t2, RIGHT_RECV);
+        pair_up(c2, s2);
+        let c3 = chan_end(ktbl, RIGHT_SEND);
+        let s3 = chan_end(t3, RIGHT_RECV);
+        pair_up(c3, s3);
+        let c4 = chan_end(ktbl, RIGHT_SEND);
+        let s4 = chan_end(ktbl, RIGHT_RECV);
+        pair_up(c4, s4);
+        let c5 = chan_end(ktbl, RIGHT_SEND);
+        let s5 = chan_end(t5, RIGHT_SEND); // 错向 right
+        pair_up(c5, s5);
+        let cy = chan_end(ktbl, RIGHT_SEND);
+        let sy = chan_end(t6, RIGHT_RECV);
+        pair_up(cy, sy);
+        alias(t2, s3, RIGHT_RECV);
+        alias(t4, s3, RIGHT_RECV);
+        alias(t3, s1, RIGHT_RECV);
+        let d1 = sleeper(b"j16_d1", 30, c1, SIGNAL_WRITABLE, 0);
+        let d2 = sleeper(b"j16_d2", 22, c2, SIGNAL_WRITABLE, 0);
+        let d3 = sleeper(b"j16_d3", 17, c3, SIGNAL_WRITABLE, 0);
+        let d4 = sleeper(b"j16_d4", 9, c4, SIGNAL_WRITABLE, 0);
+        let d5 = sleeper(b"j16_d5", 60, c5, SIGNAL_WRITABLE, 0);
+        let u1 = sleeper(b"j16_u1", 0, cy, SIGNAL_WRITABLE, t1);
+        let v16 = sleeper(b"j16_v", 0, 0, 0, t6);
+        let u2 = sleeper(b"j16_u2", 0, 0, 0, t2);
+        let u3 = sleeper(b"j16_u3", 0, 0, 0, t3);
+        let u4 = sleeper(b"j16_u4", 0, 0, 0, t4);
+        let u5 = sleeper(b"j16_u5", 0, 0, 0, t5);
+        let k16 = sleeper(b"j16_k", 0, 0, 0, 0);
+        let mut r3 = Task::new_kernel(pi_dummy, 0, b"j16_r3");
+        r3.proc_tag = t3;
+        let r3: &'static mut Task = Box::leak(r3);
+        berry_sched::rq_insert_kt(r3);
+        let r0: &'static mut Task = Box::leak(Task::new_kernel(pi_dummy, 0, b"j16_r0"));
+        berry_sched::rq_insert_kt(r0);
+        crate::pi::recompute();
+        assert_eq!(
+            (d1.pi_inherited, d2.pi_inherited, d3.pi_inherited, d4.pi_inherited, d5.pi_inherited, k16.pi_inherited),
+            (9, 9, 9, 9, 9, 9),
+            "PI：J16 共享表睡眠者经 s4 互捐到 9"
+        );
+        assert_eq!(
+            (u1.pi_inherited, v16.pi_inherited),
+            (30, 30),
+            "PI：J16 U1 受捐 30 并成真 donor，两跳到 V"
+        );
+        assert_eq!(
+            (u2.pi_inherited, u3.pi_inherited, u4.pi_inherited, u5.pi_inherited),
+            (22, 30, 17, 0),
+            "PI：J16 多捐赠者按持有表取最大；错向 right 无边"
+        );
+        assert_eq!(
+            (r3.pi_inherited, r3.prio_effective, r0.pi_inherited),
+            (30, 30, 0),
+            "PI：J16 在环私有表者受捐、共享表在环者不捐"
+        );
+        // 边序钉：外捐赠者（SLEEPQ 序）、内候选者（睡眠者序 → 在环私有表者
+        // 序），逐条对拍手写序列——边序一变，传播「同轮实时可见」的中间态
+        // 就变，帽语义随之漂（宿主对拍钉值域面，这里钉内核壳的接线）。
+        let a = |t: &Task| t as *const Task as usize;
+        let want: [(usize, usize); 15] = [
+            (a(d1), a(u1)),
+            (a(d1), a(u3)),
+            (a(d1), a(r3)),
+            (a(d2), a(u2)),
+            (a(d3), a(u2)),
+            (a(d3), a(u3)),
+            (a(d3), a(u4)),
+            (a(d3), a(r3)),
+            (a(d4), a(d1)),
+            (a(d4), a(d2)),
+            (a(d4), a(d3)),
+            (a(d4), a(d4)),
+            (a(d4), a(d5)),
+            (a(d4), a(k16)),
+            (a(u1), a(v16)),
+        ];
+        let mut got = [(0usize, 0usize); 15];
+        assert_eq!(crate::pi::ktest_last_edges(&mut got), 15, "PI：J16 边数");
+        assert_eq!(got, want, "PI：J16 边序须为外捐赠者、内候选者（与原嵌套扫描逐条同序）");
+        assert_eq!(
+            crate::pi::fallback_count(),
+            fb0,
+            "PI：J16 须走表主序路径本体——回退计数不动"
+        );
+        for t in [d1, d2, d3, d4, d5, u1, v16, u2, u3, u4, u5, k16] {
+            sleepq_unlink(t);
+        }
+        berry_sched::rq_unlink_kt(r3);
+        berry_sched::rq_unlink_kt(r0);
+    }
+
+    // J17. 一遍扫判定对拍：真表实表上 `holder_hits` 对一键集的每一位须等于
+    //     逐键 `holder_has`。键集混入对向与错向 right、需求位为零、不在表的
+    //     端点、非 channel 对象、重复键，以及**与在表端点预筛位号撞车的不在
+    //     表指针**（按生产位号 `berry_piface::obj_bit` 找——位图假阳性，只许
+    //     多比较、不许改结果）。
+    {
+        let ta = priv_table();
+        let ts = priv_table();
+        let a1 = chan_end(ta, RIGHT_RECV);
+        let a2 = chan_end(ta, RIGHT_SEND);
+        // SAFETY: ta 是 priv_table 的 leak 常驻表——ktest 单核顺序访问。
+        let hta = unsafe { &mut *(ta as *mut HandleTable) };
+        let hev = hta
+            .insert(
+                KernelObj::Event(crate::event::Event::new()),
+                crate::handle::RIGHT_SIGNAL,
+            )
+            .expect("PI：J17 Event 进表");
+        let ev = hta.get_raw(hev, ObjType::Event, 0).expect("PI：J17 取 Event").0.as_ptr() as usize;
+        let scratch: Vec<usize> = (0..256).map(|_| chan_end(ts, RIGHT_RECV)).collect();
+        let col = scratch
+            .iter()
+            .copied()
+            .find(|o| berry_piface::obj_bit(*o) == berry_piface::obj_bit(a1))
+            .expect("PI：J17 须找到位号撞车样本（256 个样本里必有）");
+        let mut keys: Vec<(usize, crate::handle::Rights)> = Vec::from([
+            (a1, RIGHT_RECV),
+            (a1, RIGHT_SEND),
+            (a2, RIGHT_SEND),
+            (a2, RIGHT_RECV),
+            (col, RIGHT_RECV),
+            (a1, 0),
+            (ev, crate::handle::RIGHT_SIGNAL),
+            (ev, RIGHT_SEND),
+            (a1, RIGHT_RECV),
+        ]);
+        for o in &scratch[..50] {
+            keys.push((*o, RIGHT_SEND)); // 不在 ta、错向 right
+        }
+        keys.push((scratch[7], RIGHT_RECV)); // 在 ts 不在 ta
+        assert_eq!(keys.len(), 60, "PI：J17 键集规模");
+        for tbl in [ta, ts, ktbl] {
+            // SAFETY: 三张表都是 leak 常驻表——ktest 单核顺序访问。
+            let ht = unsafe { &*(tbl as *const HandleTable) };
+            let hits = ht.holder_hits(&keys);
+            for (i, (o, n)) in keys.iter().enumerate() {
+                let p = core::ptr::NonNull::new(*o as *mut ObjRef).expect("PI：J17 键对象指针");
+                assert_eq!(
+                    hits >> i & 1 != 0,
+                    ht.holder_has(p, *n),
+                    "PI：J17 第 {} 键（表 {:x}）",
+                    i,
+                    tbl
+                );
+            }
+        }
+    }
+
+    // J18. 建相趟溢出回退钉板（任一超限整趟回退原路径 propagate_full——
+    //     语义零损失）：a 边帽——真边数超 64（一个捐赠者的 peer 落共享表，
+    //     65 个内核任务睡眠者全是受捐者）；b 捐赠者帽——调小到 8，9 个捐赠
+    //     者同指一个私有表受捐者；c 候选者帽——调小到 4，1 个捐赠者加 4 个
+    //     共享表睡眠者；d 表帽——调小到 2，三张私有表各持同一 peer 的别名。
+    //     每臂断言回退计数恰加一（证明确实走了回退分支，而非恰好零边的
+    //     缓存形）；b/c/d 复位容量后重推结果不变、回退计数不再动。
+    {
+        let fb0 = crate::pi::fallback_count();
+        // a. 边帽。
+        let cx = chan_end(ktbl, RIGHT_SEND);
+        let sx = chan_end(ktbl, RIGHT_RECV);
+        pair_up(cx, sx);
+        let mut herd: Vec<&'static mut Task> = Vec::new();
+        herd.push(sleeper(b"j18_a", 21, cx, SIGNAL_WRITABLE, 0));
+        for _ in 0..65 {
+            herd.push(sleeper(b"j18_ak", 0, 0, 0, 0));
+        }
+        crate::pi::recompute();
+        assert!(
+            herd.iter().all(|t| t.pi_inherited == 21),
+            "PI：J18a 边溢出回退后 66 个睡眠者全到 21"
+        );
+        assert_eq!(crate::pi::fallback_count(), fb0 + 1, "PI：J18a 须走回退分支");
+        for t in herd {
+            sleepq_unlink(t);
+        }
+
+        // b. 捐赠者帽。
+        let tb = priv_table();
+        let cb = chan_end(ktbl, RIGHT_SEND);
+        let sb = chan_end(tb, RIGHT_RECV);
+        pair_up(cb, sb);
+        let vb = sleeper(b"j18_bv", 0, 0, 0, tb);
+        let mut ds: Vec<&'static mut Task> = Vec::new();
+        for p in 1..=9i32 {
+            ds.push(sleeper(b"j18_bd", p, cb, SIGNAL_WRITABLE, 0));
+        }
+        crate::pi::ktest_set_build_caps(8, usize::MAX, usize::MAX);
+        crate::pi::recompute();
+        assert_eq!(vb.pi_inherited, 9, "PI：J18b 捐赠者溢出回退后受捐者到最大捐赠者 9");
+        assert_eq!(crate::pi::fallback_count(), fb0 + 2, "PI：J18b 须走回退分支");
+        crate::pi::ktest_reset_build_caps();
+        crate::pi::recompute();
+        assert_eq!(vb.pi_inherited, 9, "PI：J18b 容量复位后结果不变");
+        assert_eq!(crate::pi::fallback_count(), fb0 + 2, "PI：J18b 容量复位后不再回退");
+        sleepq_unlink(vb);
+        for t in ds {
+            sleepq_unlink(t);
+        }
+
+        // c. 候选者帽。
+        let cc = chan_end(ktbl, RIGHT_SEND);
+        let sc = chan_end(ktbl, RIGHT_RECV);
+        pair_up(cc, sc);
+        let dc = sleeper(b"j18_c", 33, cc, SIGNAL_WRITABLE, 0);
+        let mut ks: Vec<&'static mut Task> = Vec::new();
+        for _ in 0..4 {
+            ks.push(sleeper(b"j18_ck", 0, 0, 0, 0));
+        }
+        crate::pi::ktest_set_build_caps(usize::MAX, 4, usize::MAX);
+        crate::pi::recompute();
+        assert!(
+            ks.iter().all(|t| t.pi_inherited == 33),
+            "PI：J18c 候选者溢出回退后 4 个共享表睡眠者全到 33"
+        );
+        assert_eq!(crate::pi::fallback_count(), fb0 + 3, "PI：J18c 须走回退分支");
+        crate::pi::ktest_reset_build_caps();
+        crate::pi::recompute();
+        assert!(ks.iter().all(|t| t.pi_inherited == 33), "PI：J18c 容量复位后结果不变");
+        assert_eq!(crate::pi::fallback_count(), fb0 + 3, "PI：J18c 容量复位后不再回退");
+        sleepq_unlink(dc);
+        for t in ks {
+            sleepq_unlink(t);
+        }
+
+        // d. 表帽。
+        let (tx, ty, tz) = (priv_table(), priv_table(), priv_table());
+        let cd = chan_end(ktbl, RIGHT_SEND);
+        let sd = chan_end(tx, RIGHT_RECV);
+        pair_up(cd, sd);
+        alias(ty, sd, RIGHT_RECV);
+        alias(tz, sd, RIGHT_RECV);
+        let dd = sleeper(b"j18_d", 27, cd, SIGNAL_WRITABLE, 0);
+        let hx = sleeper(b"j18_x", 0, 0, 0, tx);
+        let hy = sleeper(b"j18_y", 0, 0, 0, ty);
+        let hz = sleeper(b"j18_z", 0, 0, 0, tz);
+        crate::pi::ktest_set_build_caps(usize::MAX, usize::MAX, 2);
+        crate::pi::recompute();
+        assert_eq!(
+            (hx.pi_inherited, hy.pi_inherited, hz.pi_inherited),
+            (27, 27, 27),
+            "PI：J18d 表溢出回退后三张表的持有者全到 27"
+        );
+        assert_eq!(crate::pi::fallback_count(), fb0 + 4, "PI：J18d 须走回退分支");
+        crate::pi::ktest_reset_build_caps();
+        crate::pi::recompute();
+        assert_eq!(
+            (hx.pi_inherited, hy.pi_inherited, hz.pi_inherited),
+            (27, 27, 27),
+            "PI：J18d 容量复位后结果不变"
+        );
+        assert_eq!(crate::pi::fallback_count(), fb0 + 4, "PI：J18d 容量复位后不再回退");
+        for t in [dd, hx, hy, hz] {
+            sleepq_unlink(t);
+        }
+        crate::pi::ktest_reset_build_caps();
+    }
+
+    // J19. 句柄迁移与入环之后的显式重推——结构钉（源码文本，2026-11-28）：
+    //     进程启动（bootstrap 句柄迁进子进程表加首线程入环）与线程启动（新线程
+    //     带进程表入环）在入环之后须各调一次 `crate::pi::recompute()`，两个系统
+    //     调用的类目须含 SQ（重推进 SQ 窗）。行为面在单核自测窗立不出样本
+    //     （要真起一个进程），归任务语境的冒烟；这里钉的是调用与类目在位。
+    {
+        let src = include_str!("syscall.rs");
+        for name in ["fn sys_thread_start(", "fn sys_process_start("] {
+            let body = &src[src.find(name).expect("PI：J19 找不到系统调用")..];
+            let enq = body
+                .find("enqueue_prepared_user(task_ptr)")
+                .expect("PI：J19 找不到入环点");
+            let end = body[enq..].find("\n    0\n}").expect("PI：J19 找不到函数尾") + enq;
+            assert!(
+                body[enq..end].contains("crate::pi::recompute();"),
+                "PI：J19 {name} 入环之后须重推"
+            );
+        }
+        for (nr, h) in [("NR_PROCESS_START", "sys_process_start"), ("NR_THREAD_START", "sys_thread_start")] {
+            let head = alloc::format!("reg({nr}, {h},");
+            let line = src
+                .lines()
+                .find(|l| l.trim_start().starts_with(&head))
+                .expect("PI：J19 找不到登记行");
+            assert!(
+                line.contains("SVC_CLASS_SQ_RQ_TABLE"),
+                "PI：J19 {nr} 的类目须含 SQ（重推进 SQ 窗）：{line}"
+            );
+        }
     }
 
     // 清场：SLEEPQ 还给 boot（真睡眠者按 deadline 升序入队——脏节点会破坏
@@ -8783,7 +11397,7 @@ fn test_pilat() {
         .expect("PILAT：PL-2 跳 1 环非空须有出选");
     assert!(core::ptr::eq(p1 as *const Task, low as *const Task),
             "PILAT：PL-2 跳 1 出选须是 low（32 压过 inf(8)——无 slice 等待）");
-    let t1 = cntvct();
+    let _t1 = cntvct();
 
     // 跳 2（low 发原料 → mid 醒）：low 出环（发完即睡到下轮）。
     class_of_task(low).dequeue(low, &mut rq);
@@ -8799,7 +11413,7 @@ fn test_pilat() {
         .expect("PILAT：PL-2 跳 2 环非空须有出选");
     assert!(core::ptr::eq(p2 as *const Task, mid as *const Task),
             "PILAT：PL-2 跳 2 出选须是 mid（链第二跳先于干扰者）");
-    let t2 = cntvct();
+    let _t2 = cntvct();
 
     // 跳 3（mid 发回复 → hi 醒）：mid 出环（发完回等待位）。
     class_of_task(mid).dequeue(mid, &mut rq);
@@ -8869,7 +11483,7 @@ fn test_pilat() {
 /// options 面）。EL0 全链验收在 main.rs 六任务对打（`INTENT ok`）。
 #[allow(clippy::unwrap_used)]
 fn test_intent() {
-    use berry_sched::intent::{settle, snapshot, MsgIntent, SettleOut, SnapOut};
+    use berry_sched::intent::{settle, snapshot, uclamp_of_intent, MsgIntent, SettleOut, SnapOut};
     use berry_sched::{Task, INTENT_BACKGROUND, INTENT_CHAIN_BUDGET_NS, INTENT_HOP_BUDGET_NS,
                       INTENT_HOP_MAX, INTENT_INTERACTIVE, INTENT_LATENCY_CRITICAL,
                       INTENT_UNSPECIFIED, INTENT_UTILITY, intent_valid};
@@ -8934,23 +11548,35 @@ fn test_intent() {
                      false, NOW);
     assert_eq!(out, SettleOut::Borrowed, "INTENT：K4 借入生效");
     assert_eq!(t.intent_effective, INTENT_LATENCY_CRITICAL, "INTENT：K4 eff 须 0x01");
+    assert_eq!((t.uclamp_min, t.uclamp_max), uclamp_of_intent(INTENT_LATENCY_CRITICAL),
+               "INTENT：K4 借入 LC 须重导 uclamp");
     assert_eq!((t.intent_hop, t.intent_since, t.intent_acc), (2, NOW, 500),
                "INTENT：K4 随消息头记录");
 
     // K5. 未声明 = 最强档（XNU 式）+ 每消息重导（非单调累积）：declared 0x04
     //     收 0x00 → 借入到 0x00（未分类不设限的保守方向）；再收弱消息 0x04 →
     //     Own 回落 declared（QNX 粘性膨胀在机制上不可能）。
+    //     Wave 2AG：UClamp 随 effective 档位同步重导——BACKGROUND(0x04) 的
+    //     uclamp_max=512 借入 UNSPECIFIED(0x00) 时放开到 1024，弱消息回落时
+    //     再收紧回 512；pi_uclamp_min 独立保留（PI 抬升不随 intent 回落清零）。
     let mut t = it_task(INTENT_BACKGROUND, INTENT_LATENCY_CRITICAL);
+    t.pi_uclamp_min = 700;
     let out = settle(&mut t, MsgIntent { intent: INTENT_UNSPECIFIED, hop: 0, acc_ns: 0 },
                      false, NOW);
     assert_eq!(out, SettleOut::Borrowed, "INTENT：K5 未声明须借入");
     assert_eq!(t.intent_effective, INTENT_UNSPECIFIED,
                "INTENT：K5 未声明须借入到最强档（保守方向）");
+    assert_eq!((t.uclamp_min, t.uclamp_max), (0, 1024),
+               "INTENT：K5 借入 UNSPECIFIED 须放开 uclamp_max");
     let out = settle(&mut t, MsgIntent { intent: INTENT_BACKGROUND, hop: 0, acc_ns: 0 },
                      false, NOW);
     assert_eq!(out, SettleOut::Own, "INTENT：K5 弱消息");
     assert_eq!(t.intent_effective, INTENT_BACKGROUND,
                "INTENT：K5 弱消息自然回落（每消息重导）");
+    assert_eq!((t.uclamp_min, t.uclamp_max), (0, 512),
+               "INTENT：K5 回落 BACKGROUND 须收紧 uclamp_max");
+    assert_eq!(t.pi_uclamp_min, 700,
+               "INTENT：K5 pi_uclamp_min 须独立保留");
 
     // K6. opt-out（五件套之 4）：拒借 + 重导回落（含清掉他途借入）。
     let mut t = it_task(INTENT_UTILITY, INTENT_LATENCY_CRITICAL); // 他途借入 0x01
@@ -8959,6 +11585,8 @@ fn test_intent() {
     assert_eq!(out, SettleOut::Own, "INTENT：K6 opt-out Own");
     assert_eq!(t.intent_effective, INTENT_UTILITY,
                "INTENT：K6 opt-out 须回落 declared（清掉借入）");
+    assert_eq!((t.uclamp_min, t.uclamp_max), uclamp_of_intent(INTENT_UTILITY),
+               "INTENT：K6 opt-out 须重导 UTILITY uclamp");
 
     // K7. 跳数帽：hop=8 恰顶 → CappedHop 拒传播回落；hop=7 放行。
     let mut t = it_task(INTENT_UTILITY, INTENT_UTILITY);
@@ -8967,10 +11595,14 @@ fn test_intent() {
                      false, NOW);
     assert_eq!(out, SettleOut::CappedHop, "INTENT：K7 hop 帽拒");
     assert_eq!(t.intent_effective, INTENT_UTILITY, "INTENT：K7 回落 declared");
+    assert_eq!((t.uclamp_min, t.uclamp_max), uclamp_of_intent(INTENT_UTILITY),
+               "INTENT：K7 超帽回落须重导 UTILITY uclamp");
     let out = settle(&mut t, MsgIntent { intent: INTENT_LATENCY_CRITICAL,
                                          hop: INTENT_HOP_MAX - 1, acc_ns: 0 },
                      false, NOW);
     assert_eq!(out, SettleOut::Borrowed, "INTENT：K7 hop=7 须放行");
+    assert_eq!((t.uclamp_min, t.uclamp_max), uclamp_of_intent(INTENT_LATENCY_CRITICAL),
+               "INTENT：K7 hop=7 放行须重导 LC uclamp");
 
     // K8. 链累计封顶：acc > 封顶 → CappedBudget；acc == 封顶恰不触发（>
     //     判据——含边界值语义与文档一致）。
@@ -8980,11 +11612,15 @@ fn test_intent() {
                      false, NOW);
     assert_eq!(out, SettleOut::CappedBudget, "INTENT：K8 链累计帽拒");
     assert_eq!(t.intent_effective, INTENT_UTILITY, "INTENT：K8 回落 declared");
+    assert_eq!((t.uclamp_min, t.uclamp_max), uclamp_of_intent(INTENT_UTILITY),
+               "INTENT：K8 超帽回落须重导 UTILITY uclamp");
     let mut t = it_task(INTENT_UTILITY, INTENT_UTILITY);
     let out = settle(&mut t, MsgIntent { intent: INTENT_LATENCY_CRITICAL, hop: 0,
                                          acc_ns: INTENT_CHAIN_BUDGET_NS },
                      false, NOW);
     assert_eq!(out, SettleOut::Borrowed, "INTENT：K8 恰在封顶须放行");
+    assert_eq!((t.uclamp_min, t.uclamp_max), uclamp_of_intent(INTENT_LATENCY_CRITICAL),
+               "INTENT：K8 恰在封顶须重导 LC uclamp");
 
     // K9. SVC options 面：channel_create(options, *out0, *out1)——bit0 opt-out
     //     合法（端点 no_intent 可查）、bit1 起及 !0 拒 -EINVAL（event_create
@@ -9587,6 +12223,24 @@ fn test_band_m4() {
         );
         let (mut dl_ia, mut dl_ut) = (0u64, 0u64); // 上次观测 deadline（0=未武装）
         let cap1 = cntvct() + ns2cyc(800_000_000); // 安全墙（LOADGEN 纪律）
+        // 净拍判据（TCG 慢宿主免疫，2026-11-17 BANDM4 判例）：本拍 delta 从上一拍的
+        // 基准读数起算，所以净拍从上一拍记账之前的戳量到本拍记账之后。只量跑段的
+        // 话，落在两拍之间（上一拍读数到本拍起点）的宿主停顿不进净拍判据却进了
+        // delta——12ms 跑段加 8ms 停顿就让 20ms 的片燃尽，这一拍还按净拍计。
+        // 首拍的基准也在样本里：入环后先把记账基准打成当下读数（`prime_tick_base`
+        // 只写基准、不记账），锚紧接着取。不打底时首拍的 delta 从更早的测试留下的
+        // 读数起算，那一段在锚之前，净拍窗口盖不住它——首拍出选 utility 时片照样
+        // 被陈旧的 delta 燃尽，还被按净拍计。
+        berry_sched::prime_tick_base(cntvct());
+        let mut prev_stamp = cntvct();
+        let clean_cyc = ns2cyc(G1_SPIN_NS + 2_000_000);
+        // 前提钉：净拍窗口有上界（跑段加余量），utility 的片须在这个上界之上再留出
+        // 余量。片不比窗口长的话净拍里片也燃不尽，「不到期」断言就检不出任何东西。
+        assert!(
+            g_ut > clean_cyc + ns2cyc(2_000_000),
+            "BANDM4：G1 utility 片须比净拍上界长出 2ms 以上（片 {g_ut} 净拍 {clean_cyc} 周期）"
+        );
+        let mut g1_clean_ut = 0u64; // utility 的净拍数（「不到期」断言的样本下限）
         for _ in 0..G1_ROUNDS {
             // (1) 带翻期扫（生产 = sched::tick 入口 band_period_sweep；
             //     此处手驱逐带同形：period_check → unthrottle_all）。
@@ -9614,21 +12268,26 @@ fn test_band_m4() {
             // (5) 真记账（per-task tick——FairBand 差异化热路径：VD 带
             //     参数重臂 + consume→throttle_all 带预算执法）。
             let is_ia = next.intent_effective == INTENT_INTERACTIVE;
-            let run_end = cntvct();
+            let stamp = cntvct();
             class_of_task(&*next).tick(&mut *next, &mut rq);
+            let after = cntvct();
+            // 净拍：从上一拍记账之前的戳到本拍记账之后在界内（见循环前的注）。
+            let clean = after.wrapping_sub(prev_stamp) <= clean_cyc;
             if next.slice_left == 0 {
                 if is_ia {
                     exh_ia += 1;
-                } else if run_end.wrapping_sub(run_start) <= ns2cyc(G1_SPIN_NS) {
-                    // TCG 慢宿主免疫（2026-11-17 BANDM4 判例）：spin 跑段
-                    // 被 TCG 线程停顿超射时，单次 tick 记账会把「超射多跑
-                    // 的墙钟」当片耗尽记账——假证据（slice 语义 = 调度窗
-                    // 内预算，非 spin 墙钟）。真燃尽判据 = 跑段不超射时
-                    //（HVF/真机正常态）slice_left 归零；超射轮弃记
-                    //（IA 臂不受影响：10ms 片 12ms 跑段恒真燃尽）。
+                } else if clean {
+                    // 净拍（跑段没有超射、两拍之间也没有停顿）里 slice_left 归零
+                    // 才是真燃尽；非净拍的燃尽是「多跑的墙钟」被单次 tick 记账
+                    // 当成片耗尽——假证据（slice 语义 = 调度窗内预算，非 spin
+                    // 墙钟），弃记（IA 臂不受影响：10ms 片 12ms 跑段恒真燃尽）。
                     exh_ut += 1;
                 }
             }
+            if !is_ia && clean {
+                g1_clean_ut += 1;
+            }
+            prev_stamp = stamp;
             // (6) 观测：越线 = throttled 镜像 false→true 边沿；翻期 =
             //     deadline 推进量 ÷ period（整数倍精确——全路径覆盖）。
             let (s_ia, s_ut) = (state(INTENT_INTERACTIVE), state(INTENT_UTILITY));
@@ -9666,6 +12325,10 @@ fn test_band_m4() {
             exh_ia >= 3,
             "BANDM4：G1 interactive 短片（10ms<12ms 跑段）须频繁到期（实得 {}）",
             exh_ia
+        );
+        assert!(
+            g1_clean_ut >= 3,
+            "BANDM4：G1 utility 净拍样本须足（实得 {g1_clean_ut}——宿主停顿异常？）"
         );
         assert_eq!(
             exh_ut, 0,
@@ -9774,7 +12437,9 @@ fn test_band_m4() {
             "BANDM4：G 收口后两带槽须回 OFF"
         );
 
-        // 观测行（QEMU 证据面：差异化计数对拍）。
+        // 观测行（QEMU 证据面：差异化计数对拍）。exh= 两个数口径不对称：interactive
+        // 无条件计燃尽，utility 只计净拍里的燃尽；clean= utility 的净拍数，即
+        // 「不到期」断言的样本下限（断言只在样本不足时才把数带出来，所以这里上串口）。
         berry_hal_aarch64::uart_puts(b"BANDM4G diff exh=");
         berry_hal_aarch64::uart_put_dec(exh_ia);
         berry_hal_aarch64::uart_puts(b"/");
@@ -9787,6 +12452,8 @@ fn test_band_m4() {
         berry_hal_aarch64::uart_put_dec(cross_ia);
         berry_hal_aarch64::uart_puts(b"/");
         berry_hal_aarch64::uart_put_dec(cross_ut);
+        berry_hal_aarch64::uart_puts(b" clean=");
+        berry_hal_aarch64::uart_put_dec(g1_clean_ut);
         berry_hal_aarch64::uart_puts(b"\n");
     }
 
@@ -9800,8 +12467,9 @@ fn test_band_m4() {
 /// 污染）。算法面（compute_energy/FEuC）按裁决留 M2/真机，不在此测。
 fn test_em() {
     use berry_sched::{
-        em_domain, em_max_capacity, em_min_power, em_register, em_register_qemu_virt, em_valid,
-        EmPoint, EM_DOMAINS_MAX, EM_POINTS_MAX,
+        em_domain, em_is_symmetric_online, em_max_capacity, em_max_capacity_of_cpu,
+        em_min_power, em_register, em_register_qemu_virt, em_valid, EmPoint, EM_DOMAINS_MAX,
+        EM_POINTS_MAX,
     };
 
     // —— EM-0：未注册态（ktest 先于 boot 注册——全域须「接口缺席」等价）。
@@ -9818,7 +12486,7 @@ fn test_em() {
     assert!(em_register_qemu_virt(), "EM：EM-1 默认表注册须受理");
     assert!(em_valid(0), "EM：EM-1 注册后域 0 须 valid");
     let d0 = em_domain(0).expect("EM：EM-1 域 0 拷出须 Some");
-    assert_eq!(d0.cpu_mask, 0b11, "EM：EM-1 cpu_mask 须 CPU0-1");
+    assert_eq!(d0.cpu_mask, 0xFFFF_FFFF, "EM：EM-1 cpu_mask 须 CPU0-31（Wave 2CF 全域 32 位）");
     assert_eq!(d0.npoints, 3, "EM：EM-1 三点表");
     assert_eq!(
         d0.points[0],
@@ -9837,10 +12505,17 @@ fn test_em() {
     );
     assert_eq!(d0.points[3], EmPoint { freq_khz: 0, power_mw: 0, capacity: 0 },
                "EM：EM-1 尾槽须零填充（有效前缀外不动）");
+    for i in 3..EM_POINTS_MAX {
+        assert_eq!(d0.points[i], EmPoint { freq_khz: 0, power_mw: 0, capacity: 0 },
+                   "EM：EM-1 尾槽 {i} 须零填充（上限放大后逐槽到末）");
+    }
     assert_eq!(em_max_capacity(0), 1024,
                "EM：EM-1 最高频点容量（Topo::capacity 同口径 1024 满格）");
     assert_eq!(em_min_power(0), 5, "EM：EM-1 最低频点功耗");
     assert!(!em_valid(1), "EM：EM-1 域 1 须仍未注册（QEMU 单域默认）");
+    assert!(em_is_symmetric_online(32), "EM：EM-1 32 核全域对称判定须 true（Wave 2CF）");
+    assert!(em_is_symmetric_online(16), "EM：EM-1 16 核全域对称判定须 true（在线截取路径）");
+    assert!(em_is_symmetric_online(1), "EM：EM-1 单核对称判定须 true（在线截取路径）");
 
     // —— EM-2：形状护栏拒收（空表/超长/零掩码/越界域/非严格升序）。
     let asc: [EmPoint; 2] = [
@@ -9848,13 +12523,23 @@ fn test_em() {
         EmPoint { freq_khz: 800_000, power_mw: 30, capacity: 850 },
     ];
     let empty: [EmPoint; 0] = [];
-    let too_long: [EmPoint; EM_POINTS_MAX + 1] = [
-        EmPoint { freq_khz: 100_000, power_mw: 1, capacity: 100 },
-        EmPoint { freq_khz: 200_000, power_mw: 2, capacity: 200 },
-        EmPoint { freq_khz: 300_000, power_mw: 4, capacity: 300 },
-        EmPoint { freq_khz: 400_000, power_mw: 8, capacity: 400 },
-        EmPoint { freq_khz: 500_000, power_mw: 16, capacity: 500 },
-    ];
+    // 超上限点表按上限生成（上限 +1 个严格升序点）——不手数元素，上限再变测试不动。
+    let mut too_long = [EmPoint { freq_khz: 0, power_mw: 0, capacity: 0 }; EM_POINTS_MAX + 1];
+    for (i, p) in too_long.iter_mut().enumerate() {
+        let k = (i as u32 + 1) * 100_000;
+        *p = EmPoint { freq_khz: k, power_mw: (i as u32 + 1) * (i as u32 + 1), capacity: (i as u32 + 1) * 50 };
+    }
+    // 恰满上限的升序表须受理（上限放大到 16 的正腿：真机一个簇的频点表装得下）。
+    let just_full: [EmPoint; EM_POINTS_MAX] = {
+        let mut a = [EmPoint { freq_khz: 0, power_mw: 0, capacity: 0 }; EM_POINTS_MAX];
+        for (i, p) in a.iter_mut().enumerate() {
+            let k = (i as u32 + 1) * 100_000;
+            *p = EmPoint { freq_khz: k, power_mw: (i as u32 + 1) * (i as u32 + 1), capacity: (i as u32 + 1) * 50 };
+        }
+        a
+    };
+    assert!(EM_POINTS_MAX == 16 && EM_DOMAINS_MAX == 4,
+            "EM：上限须为每域 16 点、4 域（大小核 2、大中小 3、四簇 4）");
     let desc: [EmPoint; 2] = [asc[1], asc[0]];
     let dup: [EmPoint; 2] = [asc[0], asc[0]];
     assert!(!em_register(0, 0b11, &empty), "EM：EM-2 空点表须拒");
@@ -9877,13 +12562,401 @@ fn test_em() {
     assert!(em_register(1, 0b100, &two_pt), "EM：EM-3 域 1 重注册换表须受理");
     assert_eq!(em_min_power(1), 2, "EM：EM-3 重注册后读面须换新表");
 
+    // —— EM-5：四簇全在册（2026-12-05 多核基建与异构核调度实施计划步骤 1——域数上限 2→4）。
+    //         大中小加大核四域：小核 CPU0-1 / 中核 CPU2-3 / 大核 CPU4-5 / 超大核 CPU6-7，各一域。
+    //         四域都注册得上、都读得出、顶容量按各自表、掩码原样；四域满后第 5 域仍越界拒收
+    //        （上限是 4 不是「不限」）；恰满上限的 16 点表真注册得上。
+    //         **收口纪律（ktest 瞬态不外泄）**：EM 无注销面，域一旦有效就回不去；后面七处自测与开机
+    //         都只重注册域 0——这里留下的域 1/2/3 若还罩着 CPU1-7，OU-5 的「无域 CPU（2）须 0」必红、
+    //         开机后选核会看见一台不存在的四簇机器。收口照 OU 的手法：域 1/2/3 全部重注册到
+    //         「死掩码」——挪到现役核数之外的 CPU 位上，使它们对现役双核无成员；并断言收口后
+    //         CPU0/CPU1 的归属回到域 0。核数泛化到 8 时这个手法要换（那时 CPU8 之外没有「死位」），
+    //         归实施计划步骤 1。
+    let mk = |cap_top: u32, mw_top: u32| -> [EmPoint; 3] {
+        [
+            EmPoint { freq_khz: 300_000, power_mw: mw_top / 16, capacity: cap_top / 4 },
+            EmPoint { freq_khz: 600_000, power_mw: mw_top / 4, capacity: cap_top / 2 },
+            EmPoint { freq_khz: 1_000_000, power_mw: mw_top, capacity: cap_top },
+        ]
+    };
+    let tables = [mk(256, 40), mk(512, 160), mk(870, 900), mk(1024, 2400)];
+    let masks: [u32; EM_DOMAINS_MAX] = [0b0000_0011, 0b0000_1100, 0b0011_0000, 0b1100_0000];
+    let tops = [256u32, 512, 870, 1024];
+    for d in 0..EM_DOMAINS_MAX {
+        assert!(em_register(d, masks[d], &tables[d]), "EM：EM-5 第 {d} 域须受理");
+        assert!(em_valid(d), "EM：EM-5 第 {d} 域注册后须 valid");
+        assert_eq!(em_max_capacity(d), tops[d], "EM：EM-5 第 {d} 域顶容量须按各自表");
+    }
+    for d in 0..EM_DOMAINS_MAX {
+        assert_eq!(em_domain(d).map(|x| x.cpu_mask), Some(masks[d]), "EM：EM-5 第 {d} 域掩码须原样");
+    }
+    // 四域全注册后越界域照旧拒收（上限 4 是硬的）。
+    assert!(!em_register(EM_DOMAINS_MAX, 0b11, &asc), "EM：EM-5 四域满后第 5 域须拒");
+    assert!(!em_valid(EM_DOMAINS_MAX), "EM：EM-5 第 5 域须 invalid");
+    // 四簇在册时的按核归属：每根核落在自己的域、容量按各自表。
+    let expect_top = [256u32, 256, 512, 512, 870, 870, 1024, 1024];
+    for (c, want) in expect_top.iter().enumerate() {
+        assert_eq!(em_max_capacity_of_cpu(c), *want, "EM：EM-5 CPU{c} 须落自己的域（顶容量 {want}）");
+    }
+    // 恰满上限的表真的注册得上（16 点）——域 2 换成它再读回点数。
+    assert!(em_register(2, masks[2], &just_full), "EM：EM-5 恰满 16 点的表须受理");
+    assert_eq!(em_domain(2).map(|x| x.npoints), Some(EM_POINTS_MAX), "EM：EM-5 读回点数须 = 上限");
+    // 换表后按核读面跟着换：CPU4-5 的顶容量是恰满表的顶点（上限 × 50）。
+    for c in 4..6u32 {
+        assert_eq!(em_max_capacity_of_cpu(c as usize), EM_POINTS_MAX as u32 * 50,
+                   "EM：EM-5 换恰满表后 CPU{c} 顶容量须随表");
+    }
+    // EM-5 的收口：域 1/2/3 全部挪到死掩码（CPU31——现役核数之外；双核下无成员）。
+    for d in 1..EM_DOMAINS_MAX {
+        assert!(em_register(d, 1 << 31, &asc), "EM：EM-5 收口域 {d} 死掩码重注册须受理（语义注销）");
+        assert_eq!(em_domain(d).map(|x| x.cpu_mask), Some(1 << 31), "EM：EM-5 收口域 {d} 掩码须为死掩码");
+    }
+    // 域 0 此刻仍是 EM-5 的小核表（下面的总收口才换回默认）：CPU0-1 须落域 0，CPU2-7 须无域。
+    assert_eq!(em_max_capacity_of_cpu(0), 256, "EM：EM-5 收口 CPU0 须落域 0（小核表）");
+    assert_eq!(em_max_capacity_of_cpu(1), 256, "EM：EM-5 收口 CPU1 须落域 0（小核表）");
+    for c in 2..8u32 {
+        assert_eq!(em_max_capacity_of_cpu(c as usize), 0, "EM：EM-5 收口 CPU{c} 须无域（等价未注册）");
+    }
+
     // —— 收口：域 1 无「注销」面（无 unregister——EM 表只增不撤，真机
     //         换表走重注册）；域 0 重注册回 QEMU 默认（与 boot 期注册
     //         幂等同形——ktest 瞬态不外泄）。
     assert!(em_register_qemu_virt(), "EM：收口重注册回 QEMU 默认");
     assert_eq!(em_domain(0), Some(d0), "EM：收口后域 0 = 默认表");
+    // 收口完整：CPU0/CPU1 回域 0（顶容量 1024），CPU2-31 也回域 0
+    //（QEMU 默认表掩码 0xFFFF_FFFF——Wave 2CF 起全域 32 位；四簇表不外泄到
+    // 后面的自测与开机）。
+    assert_eq!(em_max_capacity_of_cpu(0), 1024, "EM：收口 CPU0 须回域 0 默认容量");
+    assert_eq!(em_max_capacity_of_cpu(1), 1024, "EM：收口 CPU1 须回域 0 默认容量");
+    for c in 2..32u32 {
+        assert_eq!(em_max_capacity_of_cpu(c as usize), 1024,
+                   "EM：收口 CPU{c} 须回域 0 默认容量（QEMU 全域 32 位）");
+    }
 
     berry_hal_aarch64::uart_puts(b"EM ok\n");
+}
+
+/// Wave 2AI：PI 侧路置位/清位并入 misfit 账本单源。
+///
+/// 场景：CPU0=1024、CPU1=400（异构），任务 `home_cpu=1`、
+/// `pi_uclamp_min=800`。置位支须 `swap` 后入账（重复 kick 不重复计数）；
+/// boost 回落（`pi_uclamp_min=0`）须清位并减账。收口把拓扑与容量复位，
+/// 不外泄到后续测试与单核 boot。
+fn test_pi_misfit_ledger() {
+    use berry_hal_aarch64::smp::{cpu_capacity, nr_cpus, set_cpu_capacity, set_nr_cpus, set_thermal_pressure};
+    use berry_sched::{
+        kick_if_misfit_or_pi_boost, misfit_count_kt, topo_reset_kt, topo_smp_online, Task,
+    };
+
+    extern "C" fn pm_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+    // 在线核数先抬到 2 再设形态（相邻 EM/TIER 用例同款）：`active_topology_asymmetric`
+    // 按在线核数取有效算力表，单核 boot 上 n = 1 恒对称、kick 入口即返回——12-08 晚 SMP
+    // 底座改「在线核数单源」后，本测不设核数即误红（合龙后开机停机实捕，2026-12-10）。
+    let saved_nr = nr_cpus();
+    let (saved_cap0, saved_cap1) = (cpu_capacity(0), cpu_capacity(1));
+    set_nr_cpus(2);
+    // 异构双核形态：CPU0 大核 1024、CPU1 小核 400。
+    set_cpu_capacity(0, 1024);
+    set_cpu_capacity(1, 400);
+    set_thermal_pressure(0, 0);
+    set_thermal_pressure(1, 0);
+    topo_smp_online();
+
+    let mut t = *Task::new_kernel(pm_dummy, 0, b"pm_k");
+    t.home_cpu = 1;
+    t.spread = true;
+    t.ttbr0 = 1;
+    t.uclamp_min = 0;
+    t.pi_uclamp_min = 800;
+
+    assert_eq!(misfit_count_kt(1), 0, "PM：起测前 CPU1 misfit 账本须 0");
+    kick_if_misfit_or_pi_boost(&mut t as *mut Task);
+    assert!(t.misfit_up.load(core::sync::atomic::Ordering::Relaxed),
+            "PM：PI 抬升须置位 misfit_up");
+    assert_eq!(misfit_count_kt(1), 1, "PM：PI 抬升须入账 +1");
+
+    // 重复 kick：swap 形不得重复计数。
+    kick_if_misfit_or_pi_boost(&mut t as *mut Task);
+    assert_eq!(misfit_count_kt(1), 1, "PM：重复 kick 须幂等（不重复入账）");
+
+    // boost 回落：清位支须减账。
+    t.pi_uclamp_min = 0;
+    kick_if_misfit_or_pi_boost(&mut t as *mut Task);
+    assert!(!t.misfit_up.load(core::sync::atomic::Ordering::Relaxed),
+            "PM：boost 回落须清位 misfit_up");
+    assert_eq!(misfit_count_kt(1), 0, "PM：boost 回落须减账回 0");
+
+    // 收口：HAL 与拓扑复位（容量、热压、在线核数各回原值），单核 boot 不被 2 核形态污染。
+    set_cpu_capacity(0, saved_cap0);
+    set_cpu_capacity(1, saved_cap1);
+    set_thermal_pressure(0, 0);
+    set_thermal_pressure(1, 0);
+    set_nr_cpus(saved_nr);
+    topo_reset_kt();
+}
+/// Wave 2AH：DVFS 目标/应用频率按 EM 域落账——同层多簇互不覆盖。
+///
+/// 场景：两个 Big 域（顶容量同为 850）分别挂 CPU0/CPU1，fmax 一个
+/// 1GHz、一个 2GHz；用户态帽 1.5GHz 落下后，域 1 的应用频率停在
+/// 1GHz（freq_scale=1024），域 2 停在 1.5GHz（freq_scale=768）。
+/// 旧 tier 状态形态下后评估者会把两核都写成 768——本测钉住分域。
+fn test_dvfs_domain_state() {
+    use berry_hal_aarch64::smp::cpu_freq_scale;
+    use berry_sched::{
+        em_max_capacity_of_cpu, em_register, em_register_qemu_virt, set_freq_cap, topo_smp_online,
+        CAP_SRC_USER, EmPoint, TIER_BIG,
+    };
+
+    // ktest 先于 SMP bringup——本测要验 CPU0/CPU1 两域分频，先临时把 HAL
+    // 在线核数抬到 2 并让 TOPO 跟着真化（收口时复位回 1，boot 后再由
+    // 真实 bring-up 覆写）。
+    berry_hal_aarch64::smp::set_nr_cpus(2);
+    topo_smp_online();
+
+    let d1: [EmPoint; 3] = [
+        EmPoint { freq_khz: 300_000, power_mw: 30, capacity: 212 },
+        EmPoint { freq_khz: 600_000, power_mw: 90, capacity: 425 },
+        EmPoint { freq_khz: 1_000_000, power_mw: 180, capacity: 850 },
+    ];
+    let d2: [EmPoint; 3] = [
+        EmPoint { freq_khz: 600_000, power_mw: 30, capacity: 212 },
+        EmPoint { freq_khz: 1_200_000, power_mw: 90, capacity: 425 },
+        EmPoint { freq_khz: 2_000_000, power_mw: 180, capacity: 850 },
+    ];
+
+    // 临时拆域：域 0 挪死位，域 1/2 分别挂 CPU0/CPU1（顶容量同为 850
+    // ⇒ 同一 Big 层级）。
+    assert!(em_register(0, 1 << 31, &d1), "DVFS：域 0 挪死位须受理");
+    assert!(em_register(1, 0b0001, &d1), "DVFS：域 1 注册须受理");
+    assert!(em_register(2, 0b0010, &d2), "DVFS：域 2 注册须受理");
+    assert_eq!(em_max_capacity_of_cpu(0), 850, "DVFS：CPU0 须落域 1");
+    assert_eq!(em_max_capacity_of_cpu(1), 850, "DVFS：CPU1 须落域 2");
+
+    // 用户态帽 1.5GHz：域 1 fmax=1GHz ⇒ 应用 1GHz；域 2 fmax=2GHz
+    // ⇒ 应用 1.5GHz。对称在线 + 无 AMU 走 `fmax.min(cap)` 快路径。
+    set_freq_cap(TIER_BIG, CAP_SRC_USER, 1_500_000);
+    assert_eq!(cpu_freq_scale(0), 1024, "DVFS：域 1 须满频 1024");
+    assert_eq!(cpu_freq_scale(1), 768, "DVFS：域 2 须 1.5/2GHz=768");
+
+    // 收口：清帽 + 恢复 QEMU 默认域 0；域 1/2 挪死位不外泄。
+    set_freq_cap(TIER_BIG, CAP_SRC_USER, 0);
+    assert!(em_register(1, 1 << 31, &d1), "DVFS：域 1 收口死位须受理");
+    assert!(em_register(2, 1 << 31, &d2), "DVFS：域 2 收口死位须受理");
+    assert!(em_register_qemu_virt(), "DVFS：域 0 须恢复 QEMU 默认");
+    assert_eq!(em_max_capacity_of_cpu(0), 1024, "DVFS：CPU0 须回默认域");
+    assert_eq!(em_max_capacity_of_cpu(1), 1024, "DVFS：CPU1 须回默认域");
+    assert_eq!(cpu_freq_scale(0), 1024, "DVFS：CPU0 频率须复位");
+    assert_eq!(cpu_freq_scale(1), 1024, "DVFS：CPU1 频率须复位");
+    // 收口：HAL 在线核数复位回 1，TOPO 跟着回单核形态。
+    berry_hal_aarch64::smp::set_nr_cpus(1);
+    topo_smp_online();
+}
+
+/// CP-19 llc_mask（Wave 2CS）：Topo 新增 LLC 域位图与 reserved 位。
+///
+/// 三面：
+/// ①`Topo::single()` 基线：CPU0 自域（mask=1）、无保留核；
+/// ②EM 单域 + 32 核在线：全域共享 LLC（mask=0xFFFF_FFFF）；
+/// ③收口回单核：在线掩码截取后 CPU0 自域（mask=1）。
+fn test_topo_llc_mask() {
+    use berry_sched::{
+        em_register_qemu_virt, set_reserved_cpu, topo_llc_mask, topo_reserved_mask,
+        topo_smp_online, Topo,
+    };
+
+    // ①单核基线。
+    let single = Topo::single();
+    assert_eq!(single.llc_mask[0], 1, "TOPO：单核 CPU0 须自域 mask=1");
+    assert_eq!(single.llc_mask[1], 0, "TOPO：单核 CPU1 须 0");
+    assert_eq!(single.reserved_mask, 0, "TOPO：单核默认无保留核");
+
+    // ②EM 默认单域 + 32 核在线 → 全域 LLC。
+    assert!(em_register_qemu_virt(), "TOPO：QEMU 默认 EM 域须注册");
+    berry_hal_aarch64::smp::set_nr_cpus(32);
+    topo_smp_online();
+    for c in 0..32usize {
+        assert_eq!(topo_llc_mask(c), 0xFFFF_FFFF,
+                   "TOPO：32 核 CPU{c} 须全域 LLC mask=0xFFFF_FFFF");
+    }
+    assert_eq!(topo_llc_mask(32), 0, "TOPO：越界 CPU32 须 0");
+
+    // ③收口回单核：在线掩码截取后 CPU0 自域。
+    berry_hal_aarch64::smp::set_nr_cpus(1);
+    topo_smp_online();
+    assert_eq!(topo_llc_mask(0), 1, "TOPO：收口单核 CPU0 须 mask=1");
+    assert_eq!(topo_llc_mask(1), 0, "TOPO：收口单核 CPU1 须 0");
+
+    // ④CP-19 reserved 位（Wave 2CW）：bootparams `reserved_cpu` →
+    // Topo.reserved_mask / topo_reserved_mask（保留核绕行判据）。
+    set_reserved_cpu(5);
+    topo_smp_online();
+    assert_eq!(topo_reserved_mask(), 1 << 5, "TOPO：reserved_cpu=5 须 mask=1<<5");
+    set_reserved_cpu(u32::MAX);
+    topo_smp_online();
+    assert_eq!(topo_reserved_mask(), 0, "TOPO：reserved_cpu 缺省须 mask=0");
+}
+
+/// Wave 2AQ：切换上核即刻刷新 DVFS——短突发不等下一次 tick。
+///
+/// 场景：单域 fmax=1GHz、用户帽 500kHz、任务夹紧需求 240（1.25x 裕量后
+/// 恰落首 OPP 300k）。
+/// 旧路径只在 tick/switch-out 记账，switch-in 后本核仍按帽值 500kHz
+/// 跑满整段；新路径在 `note_switch_in_v2` 里立刻发布需求，应用频率
+/// 应从 500kHz 落到 300kHz。
+fn test_dvfs_switchin() {
+    use berry_sched::{
+        applied_freq_khz, em_register, em_register_qemu_virt, note_switch_kt, set_freq_cap,
+        EmPoint, SwitchKind, Task, CAP_SRC_USER, TIER_BIG,
+    };
+
+    extern "C" fn ds_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+    fn ds_noop(_prev: &Task, _next: &Task, _kind: SwitchKind) {}
+
+    let d0: [EmPoint; 3] = [
+        EmPoint { freq_khz: 300_000, power_mw: 30, capacity: 300 },
+        EmPoint { freq_khz: 600_000, power_mw: 60, capacity: 600 },
+        EmPoint { freq_khz: 1_000_000, power_mw: 100, capacity: 850 },
+    ];
+    let d1 = d0;
+
+    assert!(em_register(0, 0b0001, &d0), "DS：域 0 注册须受理");
+    assert!(em_register(1, 1 << 31, &d1), "DS：域 1 死位须受理");
+
+    // 用户帽 500kHz：switch-in 前簇需求为 0，应用频率钉在帽值。
+    set_freq_cap(TIER_BIG, CAP_SRC_USER, 500_000);
+    assert_eq!(
+        applied_freq_khz(TIER_BIG),
+        500_000,
+        "DS：switch-in 前应用频率须为帽值 500kHz"
+    );
+
+    let a: *mut Task =
+        alloc::boxed::Box::leak(Task::new_kernel_with_as(ds_dummy, 0, b"ds_a", 0, 0));
+    let b: *mut Task =
+        alloc::boxed::Box::leak(Task::new_kernel_with_as(ds_dummy, 0, b"ds_b", 0, 0));
+    unsafe {
+        (*a).uclamp_min = 0;
+        (*a).uclamp_max = 1024;
+        (*a).pi_uclamp_min = 0;
+        (*b).uclamp_min = 240;
+        (*b).uclamp_max = 1024;
+        (*b).pi_uclamp_min = 0;
+    }
+
+    berry_sched::set_switch_hook(Some(ds_noop));
+    // SAFETY: 两枚独占盒、地址稳定、不在任何环上；IRQ 屏蔽窗内直调。
+    let _ = unsafe { note_switch_kt(a, b, SwitchKind::Yield) };
+    berry_sched::set_switch_hook(None);
+
+    assert_eq!(
+        applied_freq_khz(TIER_BIG),
+        300_000,
+        "DS：switch-in 后应用频率须立即落到 300kHz"
+    );
+
+    // 收口：清帽 + 恢复 QEMU 默认域；域 1 挪死位不外泄。
+    set_freq_cap(TIER_BIG, CAP_SRC_USER, 0);
+    assert!(em_register(1, 1 << 31, &d1), "DS：域 1 收口死位须受理");
+    assert!(em_register_qemu_virt(), "DS：域 0 须恢复 QEMU 默认");
+    // SAFETY: 两枚盒自始至终由本样本独占；一次性收回。
+    unsafe {
+        drop(alloc::boxed::Box::from_raw(a));
+        drop(alloc::boxed::Box::from_raw(b));
+    }
+}
+
+/// Wave 2CK：运行期设备情况 → DVFS 频率帽（「该省电时省电、该爆发时爆发」
+/// 的功耗预算自适应面）钉板。
+///
+/// 三面：
+/// ①纯因子（`runtime_pressure_factor`）：nominal=1024 / 洪泛或内存压力=768 /
+///   热严重或 AOD=512 / 热临界或电量储备=256——判序取最严重档；
+/// ②落账（`apply_runtime_pressure` 经 `set_runtime_pressure` 触发）：QEMU
+///   virt 单域（Prime，fmax=1GHz）× 512 因子 → `effective_freq_cap_khz
+///   = 500_000`（50% 帽）；`cpu_freq_scale` 同步折半（512/1024）；
+/// ③收口（`runtime_pressure_reset`）：nominal 因子 1024 → 帽清零
+///   （`effective_freq_cap_khz = u32::MAX`）+ 频率标度回 1024（零漂移）。
+fn test_runtime_pressure_dvfs() {
+    use berry_sched::dvfs::{
+        apply_runtime_pressure, effective_freq_cap_khz, runtime_pressure_factor, TIER_PRIME,
+    };
+    use berry_sched::{em_register_qemu_virt, RuntimePressure};
+
+    // EM：QEMU virt 单域（max_cap 1024 → Prime；fmax 1GHz）。
+    assert!(
+        em_register_qemu_virt(),
+        "RPD：QEMU virt EM 注册须受理（Prime 单域）"
+    );
+
+    // ①纯因子：判序取最严重档。
+    let nominal = RuntimePressure::nominal();
+    let flood = RuntimePressure {
+        wake_flood_active: true,
+        ..nominal
+    };
+    let aod = RuntimePressure {
+        power_mode: 2, // POWER_MODE_AOD
+        ..nominal
+    };
+    let severe = RuntimePressure {
+        thermal_level: 3, // THERMAL_SEVERE
+        ..nominal
+    };
+    let critical = RuntimePressure {
+        thermal_level: 4, // THERMAL_CRITICAL
+        power_reserve: true,
+        ..nominal
+    };
+    assert_eq!(runtime_pressure_factor(&nominal), 1024, "RPD：nominal 须 1024");
+    assert_eq!(
+        runtime_pressure_factor(&flood),
+        768,
+        "RPD：唤醒洪泛须 768（75%）"
+    );
+    assert_eq!(runtime_pressure_factor(&aod), 512, "RPD：AOD 须 512（50%）");
+    assert_eq!(
+        runtime_pressure_factor(&severe),
+        512,
+        "RPD：热严重须 512（50%）"
+    );
+    assert_eq!(
+        runtime_pressure_factor(&critical),
+        256,
+        "RPD：热临界 + 电量储备须 256（25%）"
+    );
+
+    // ②落账：severe（512）→ Prime 域 1GHz × 512/1024 = 500kHz 帽。
+    // 直调 dvfs 面（不经 set_runtime_pressure——ktest 期 tier 静态投影
+    // 须保持缺省零，后续 timer_slack_tiered 的表值面不漂移）。
+    apply_runtime_pressure(&severe);
+    assert_eq!(
+        effective_freq_cap_khz(TIER_PRIME),
+        500_000,
+        "RPD：severe 压力 Prime 域须 500kHz 帽（1GHz×50%）"
+    );
+    assert_eq!(
+        berry_hal_aarch64::smp::cpu_freq_scale(0),
+        512,
+        "RPD：severe 压力 CPU0 频率标度须 512（50%）"
+    );
+
+    // ③收口：nominal → 帽清零 + 频率标度回满（零漂移）。
+    apply_runtime_pressure(&nominal);
+    assert_eq!(
+        effective_freq_cap_khz(TIER_PRIME),
+        u32::MAX,
+        "RPD：nominal 压力 Prime 域须无帽（u32::MAX）"
+    );
+    assert_eq!(
+        berry_hal_aarch64::smp::cpu_freq_scale(0),
+        1024,
+        "RPD：nominal 压力 CPU0 频率标度须回满 1024"
+    );
 }
 
 /// v1.3 §6「簇 util 通路」最小件 + §7 预研建议④「频率归 PM」（
@@ -10333,7 +13406,9 @@ fn test_hdr() {
 /// - 间隔 = CNTFRQ/1000（~1ms，随探测频率换算不硬编码；TCG 下 CNTV 推进
 ///   ≈ 半速 → 墙钟 ~2ms/轮，tick 口径不变——§A8 纪律）。
 /// - lat 上限**不断言**：宿主停顿会把真实迟到吃进 lat（绝对锚下迟到的
-///   下一轮 deadline 更近——这正是 cyclictest 要测的量，非测试 bug）。
+///   下一轮 deadline 更近——这正是 cyclictest 要测的量，非测试 bug）。max
+///   到了值域上界（2^28 周期，62.5MHz 下约 4.3 秒）也只打一行提示：循环里
+///   一次够长的宿主停顿就能把它顶到上界，门禁会红在宿主停顿上。
 /// - 数值只出数不设门禁（公约 2——统计量归宿主收割）；执法对象 = 接线
 ///   形状（total 精确 == N / 槽隔离 / 双路隔离 / 分位序）。
 fn test_hdr_wake() {
@@ -10394,7 +13469,13 @@ fn test_hdr_wake() {
     let mx = merged_max(LatKind::Wake);
     assert!(mn >= 1, "HDRWAKE：min={mn} 须 ≥1（值域口径）");
     assert!(p50 >= mn && p99 >= p50, "HDRWAKE：分位序破（min={mn} p50={p50} p99={p99}）");
-    assert!(mx < HDR_MAX_VALUE, "HDRWAKE：max={mx} 超值域——长尾被 4.3s 封顶钳位（失真信号）");
+    if mx >= HDR_MAX_VALUE {
+        // 只出数（函数头口径）：max 记的是未钳位的原值，到上界说明长尾进不了桶
+        // （分位读数失真）；宿主停顿与真实长尾在这里分不开，归宿主收割面判读。
+        berry_hal_aarch64::uart_puts(b"HDRWAKE: max=");
+        berry_hal_aarch64::uart_put_dec(mx);
+        berry_hal_aarch64::uart_puts(b" at value-range ceiling -- long tail out of buckets (host stall or real tail); percentiles distorted\n");
+    }
 
     // —— 打印：机器可读单行（p50/p99 = 命中桶保守上界口径；统计量只出数，
     //      宿主侧 bench.py 同表收割——BENCH 行同纪律）。
@@ -10564,10 +13645,10 @@ fn test_fast() {
 }
 
 /// G-eco 入机侧第一刀（M 段）：`dtb::find_initrd` 纯函数面——手搓最小 FDT
-/// fixture（10 字头 + struct + strings；无 memrsvmap——解析器不消费）盖正反面。
-/// QEMU 侧活证 = boot 的 `INITRD ok [..) len=..` trace（`-initrd` 启动、len ==
-/// 文件大小），本段只锁纯函数语义（确定性、无 QEMU 依赖）。
-fn test_dtb() {
+/// fixture（10 字头 + struct + strings；无 memrsvmap——解析器不消费）盖正反面，
+/// 另以外部样件 `berry_dtbface::DTC_SAMPLE_DTB`（标准编译器 dtc 产出——头字段序
+/// 以规范为准，不经过手搓夹具）为锚。本段只锁纯函数语义（确定性、无 QEMU 依赖）。
+fn test_dtb(efi_boot: bool) {
     use alloc::vec::Vec;
     use crate::dtb::find_initrd;
 
@@ -10629,9 +13710,9 @@ fn test_dtb() {
         let mut dtb = Vec::new();
         push_u32(&mut dtb, MAGIC);
         push_u32(&mut dtb, (HDR + st.len() + strings.len()) as u32);
-        push_u32(&mut dtb, 0); // off_mem_rsvmap（不消费）
         push_u32(&mut dtb, HDR as u32); // off_dt_struct
         push_u32(&mut dtb, (HDR + st.len()) as u32); // off_dt_strings
+        push_u32(&mut dtb, 0); // off_mem_rsvmap（走查器不读）
         push_u32(&mut dtb, 17); // version
         push_u32(&mut dtb, 16); // last_comp_version
         push_u32(&mut dtb, 0); // boot_cpuid_phys
@@ -10672,6 +13753,155 @@ fn test_dtb() {
     // M8 中途截断（只剩头半）→ None。
     let trunc: Vec<u8> = fixture(true, false, 8, true)[..24].to_vec();
     assert_eq!(find_initrd(&trunc), None, "DTB：截断");
+    // M9 外部样件（dtc 产出）：手搓夹具与走查器的头字段序同错时，上面各条照绿而
+    // 真设备树读不出——以样件为锚。
+    assert_eq!(
+        find_initrd(berry_dtbface::DTC_SAMPLE_DTB),
+        Some(berry_dtbface::DTC_SAMPLE_INITRD),
+        "DTB：dtc 样件的 initrd 区间须读出（走查器头字段序与规范相抵即红）"
+    );
+    // M10 物理臂 `dtb::boot_slice`（入口 x0 那一路的生产代码，QEMU 上 x0 恒 0、每靴只走
+    // 得到 None 的那一臂）：样件写进一页已提交的 VMO，按物理地址取高半直映切片——逐字节
+    // 等于样件；界外与实际 RAM 之外一律 None，不读。帧窗顶的钉两条启动路都过：`-kernel`
+    // 路是 128MiB 缺省，EFI 路（镜像靴，内存可以多于 128MiB）按交接结构定——只认缺省值
+    // 的钉会让 EFI 路在 ktest 就 panic。
+    {
+        use crate::mm;
+        use crate::vmo::Vmo;
+        use berry_hal_aarch64::{RAM_BASE, RAM_TOP, RAM_TOP_DEFAULT};
+        let mut vmo = Vmo::create(berry_mm::va::PAGE_SIZE).expect("DTB：装一页 VMO");
+        vmo.commit(mm::frames(), 0, berry_mm::va::PAGE_SIZE)
+            .expect("DTB：提交一页");
+        vmo.write(0, berry_dtbface::DTC_SAMPLE_DTB)
+            .expect("DTB：写入样件");
+        let pa = vmo.page_pa(0).expect("DTB：取页物理地址");
+        let slice = crate::dtb::boot_slice(pa).expect("DTB：帧窗内的物理地址须取到切片");
+        assert!(
+            slice == berry_dtbface::DTC_SAMPLE_DTB,
+            "DTB：高半直映切片须逐字节等于样件"
+        );
+        assert_eq!(find_initrd(slice), Some(berry_dtbface::DTC_SAMPLE_INITRD));
+        assert_eq!(crate::dtb::boot_slice(0), None, "DTB：x0=0（-kernel 路）须得 None");
+        assert_eq!(crate::dtb::boot_slice(RAM_BASE - 4), None, "DTB：RAM 基以下须得 None");
+        let top = mm::ram_top();
+        assert!(
+            top > RAM_BASE && top <= RAM_TOP,
+            "DTB：帧窗顶须落在 HAL 窗 (RAM_BASE, RAM_TOP] 内（实得 {top:#x}）"
+        );
+        // 帧窗顶与帧分配器的窗口顶是同一个数：`dtb::boot_slice` 的界取自前者，
+        // 帧从后者出，两个口各存一份时必须一致。
+        let npages = mm::frames().npages();
+        assert_eq!(
+            top,
+            RAM_BASE + npages * berry_mm::va::PAGE_SIZE,
+            "DTB：帧窗顶须等于帧分配器窗口的顶"
+        );
+        // direct_boot_spans：同一物理页上的 DTB 样件，四个值域面——
+        // ① 全域合法（DTB + initrd 都命中）；② initrd 越实际窗顶
+        //（DTB 仍在窗内——只拒 initrd）；③ DTB 本体与“内核末端”重叠
+        //（整树拒——不读 initrd）；④ 无 DTB（x0=0）。
+        {
+            use crate::dtb::direct_boot_spans;
+            let spans = direct_boot_spans(pa, RAM_TOP, RAM_BASE + 0x1000);
+            assert!(spans.dtb.is_some(), "DTB：合法直入路须给出本体区间");
+            assert_eq!(
+                spans.initrd,
+                Some(berry_dtbface::DTC_SAMPLE_INITRD),
+                "DTB：合法直入路须给出 initrd 区间"
+            );
+            // ② initrd 越实际窗顶。样件自带的 initrd 区间是固定地址（0x4280_0000..0x42C0_0000）；
+            // 本页的物理地址由帧分配器给、前面各测用掉多少页都会推高它——页落在样件 initrd
+            // 末址以上时，把窗顶设在样件 initrd 末址下连 DTB 本体一起推出窗（2026-12-10 单核靴
+            // 实抓：ktest 在此必红）。改成页地址相对形：把样件里的 initrd 区间改写到 DTB
+            // 本体之上的下一页、长一页，窗顶取 DTB 本体末址——initrd 越窗顶、DTB 本体恰在窗内。
+            let total = berry_dtbface::DTC_SAMPLE_DTB.len();
+            let mut moved = berry_dtbface::DTC_SAMPLE_DTB.to_vec();
+            // initrd-start / initrd-end 是两条独立属性，值长 4 或 8 字节大端（prop_u64 两种都收）。
+            // 按两种宽度各找一遍，合计恰一处才改。
+            fn locate_prop(dtb: &[u8], v: u64) -> Option<(usize, usize)> {
+                let hits: Vec<(usize, usize)> = (0..=dtb.len() - 8)
+                    .flat_map(|i| {
+                        let w4 = u32::from_be_bytes(dtb[i..i + 4].try_into().unwrap()) as u64 == v;
+                        let w8 = u64::from_be_bytes(dtb[i..i + 8].try_into().unwrap()) == v;
+                        [w4.then_some((i, 4)), w8.then_some((i, 8))].into_iter().flatten()
+                    })
+                    .collect();
+                // 8 字节值的高 4 字节为零时，其后半也像一条 4 字节命中——同址嵌套只算宽的那条。
+                let hits: Vec<(usize, usize)> = hits
+                    .iter()
+                    .copied()
+                    .filter(|(i, w)| !(*w == 4 && hits.contains(&&(i - 4, 8))))
+                    .collect();
+                (hits.len() == 1).then(|| hits[0])
+            }
+            let (off_start, len_start) = locate_prop(&moved, berry_dtbface::DTC_SAMPLE_INITRD.0)
+                .expect("DTB：样件里 initrd-start 须恰一处可定位");
+            let (off_end, len_end) = locate_prop(&moved, berry_dtbface::DTC_SAMPLE_INITRD.1)
+                .expect("DTB：样件里 initrd-end 须恰一处可定位");
+            let moved_start = ((pa + total + 0xFFF) & !0xFFF) as u64;
+            let moved_end = moved_start + 0x1000;
+            assert!(moved_end <= RAM_TOP as u64, "DTB：改写后的 initrd 区间须在 RAM 窗内");
+            if len_start == 4 {
+                moved[off_start..off_start + 4].copy_from_slice(&(moved_start as u32).to_be_bytes());
+            } else {
+                moved[off_start..off_start + 8].copy_from_slice(&moved_start.to_be_bytes());
+            }
+            if len_end == 4 {
+                moved[off_end..off_end + 4].copy_from_slice(&(moved_end as u32).to_be_bytes());
+            } else {
+                moved[off_end..off_end + 8].copy_from_slice(&moved_end.to_be_bytes());
+            }
+            vmo.write(0, &moved).expect("DTB：写回改写了 initrd 区间的样件");
+            let slice = crate::dtb::boot_slice(pa).expect("DTB：改写后仍须取到切片");
+            assert_eq!(find_initrd(slice), Some((moved_start, moved_end)),
+                       "DTB：改写后的 initrd 区间须读出");
+            let spans = direct_boot_spans(pa, pa + total, RAM_BASE + 0x1000);
+            assert!(spans.dtb.is_some(), "DTB：initrd 越窗不得连坐 DTB 本体");
+            assert_eq!(spans.initrd, None, "DTB：initrd 越实际窗顶须拒");
+            vmo.write(0, berry_dtbface::DTC_SAMPLE_DTB).expect("DTB：恢复原样件");
+            let spans = direct_boot_spans(pa, RAM_TOP, pa + 1);
+            assert_eq!(spans.dtb, None, "DTB：本体与内核末端重叠须拒");
+            assert_eq!(spans.initrd, None, "DTB：本体拒后不得读 initrd");
+            let spans = direct_boot_spans(0, RAM_TOP, RAM_BASE + 0x1000);
+            assert_eq!(spans.dtb, None, "DTB：x0=0 须无本体区间");
+            assert_eq!(spans.initrd, None, "DTB：x0=0 须无 initrd 区间");
+        }
+
+        // 来历位自己也要有牙：它在 mm::init 里按「有没有交接结构」写，对照取自启动路的
+        // 同一判断（ktest::run 的 efi_boot 实参）——位恒真在 -kernel 路上红、位恒假在
+        // EFI 路上红，两条启动路各靴一次才都盖住。
+        assert_eq!(
+            mm::ram_top_from_handoff(),
+            efi_boot,
+            "DTB：帧窗顶来历位须与启动路一致（EFI 路为真、-kernel 路为假）"
+        );
+        if !mm::ram_top_from_handoff() && !mm::ram_top_overridden() {
+            assert_eq!(top, RAM_TOP_DEFAULT, "DTB：-kernel 路的帧窗顶须是 128MiB 缺省");
+        }
+        // buddy 后备池尾巴归还（2026-12-03 动态内存）：池按 HAL 最大窗定容，本靴只切用
+        // 「在用字节向上取整到页」的前段，余下整页须恰等于 `mm::init` 的归还数——尾巴页
+        // 若没被内核足迹那一步保到，release 归还 0 页、这里即红。两条启动路同式。
+        {
+            const PAGE: usize = berry_mm::va::PAGE_SIZE;
+            let used_pages = berry_mm::frame::BackingLayout::for_pages(npages).used_bytes_aligned(PAGE) / PAGE;
+            assert_eq!(
+                mm::meta_reclaimed_pages(),
+                mm::FRAME_META_POOL_PAGES - used_pages,
+                "DTB：buddy 后备池未用尾段须整页归还（本靴 {npages} 页在用 {used_pages} 页）"
+            );
+        }
+        assert_eq!(crate::dtb::boot_slice(mm::ram_top()), None, "DTB：帧窗顶须得 None");
+        assert_eq!(
+            crate::dtb::boot_slice(mm::ram_top() - 4),
+            None,
+            "DTB：离帧窗顶不足 8 字节（读不到 totalsize）须得 None"
+        );
+        assert_eq!(
+            crate::dtb::boot_slice(RAM_TOP - 4),
+            None,
+            "DTB：HAL 最大窗内、实际帧窗之外须得 None，不得盲读"
+        );
+    }
 
     berry_hal_aarch64::uart_puts(b"DTB-K ok\n");
 }
@@ -10981,11 +14211,12 @@ fn test_scheduler_integration() {
 /// 数值锚同 berry-em host 测 `pick_cpu_laws`（QEMU 双核表 400/750/1024
 /// 档界、est=128：底景 [350,0] 加 CPU0 跨档 Δ5185 vs CPU1 保档 Δ1600）。
 fn test_eas_place() {
+    use berry_hal_aarch64::smp::{nr_cpus, set_cpu_capacity, set_freq_scale, set_nr_cpus};
     use berry_sched::policy::{self, Directive, Entry};
     use berry_sched::{
-        cpu_util, eas_pick_place, eas_place, em_domain, em_register_qemu_virt,
-        util_accumulate, util_reset, util_tick_window, util_window_vct, EmDomain,
-        EWMA_ALPHA_SHIFT, UTIL_NR_CPU,
+        cpu_util, eas_pick_place, eas_place, em_domain, em_register, em_register_qemu_virt,
+        topo_smp_online, util_accumulate, util_reset, util_tick_window, util_window_vct, EmDomain,
+        EmPoint, EWMA_ALPHA_SHIFT, UTIL_NR_CPU,
     };
 
     // 前置清场（OU 族同款）：EM 幂等重注册 = test_em 收口同表；util 全槽
@@ -11033,8 +14264,60 @@ fn test_eas_place() {
                "EA-6：对核保档严格更省须越 hint（Δ1600 < Δ5185）");
     assert_eq!(eas_pick_place(&[dom], &[0, 350], 2, 128), Some(0),
                "EA-7：镜像底景须对称越 hint 到 CPU0");
+    // EA-8：16 核 4 域（小/中/大/超大）全域槽——`eas_pick_place` 的
+    //      utils 切片长从 2 泛化到 16 后仍可正常决策（Wave 2BW）。
+    let d_little = EmDomain::from_points(
+        0x000F,
+        &[
+            EmPoint { freq_khz: 600_000, power_mw: 18, capacity: 100 },
+            EmPoint { freq_khz: 1_000_000, power_mw: 42, capacity: 170 },
+            EmPoint { freq_khz: 1_400_000, power_mw: 80, capacity: 240 },
+            EmPoint { freq_khz: 1_800_000, power_mw: 150, capacity: 320 },
+        ],
+    );
+    let d_mid = EmDomain::from_points(
+        0x00F0,
+        &[
+            EmPoint { freq_khz: 800_000, power_mw: 75, capacity: 220 },
+            EmPoint { freq_khz: 1_400_000, power_mw: 185, capacity: 380 },
+            EmPoint { freq_khz: 2_000_000, power_mw: 380, capacity: 520 },
+            EmPoint { freq_khz: 2_400_000, power_mw: 650, capacity: 640 },
+        ],
+    );
+    let d_big = EmDomain::from_points(
+        0x0F00,
+        &[
+            EmPoint { freq_khz: 1_000_000, power_mw: 180, capacity: 340 },
+            EmPoint { freq_khz: 1_700_000, power_mw: 420, capacity: 540 },
+            EmPoint { freq_khz: 2_300_000, power_mw: 820, capacity: 710 },
+            EmPoint { freq_khz: 2_800_000, power_mw: 1350, capacity: 850 },
+        ],
+    );
+    let d_prime = EmDomain::from_points(
+        0xF000,
+        &[
+            EmPoint { freq_khz: 1_200_000, power_mw: 300, capacity: 480 },
+            EmPoint { freq_khz: 2_000_000, power_mw: 700, capacity: 800 },
+            EmPoint { freq_khz: 2_600_000, power_mw: 1200, capacity: 1000 },
+            EmPoint { freq_khz: 3_000_000, power_mw: 1800, capacity: 1024 },
+        ],
+    );
+    let utils16 = [100u32; 16];
+    let r16 = eas_pick_place(&[d_little, d_mid, d_big, d_prime], &utils16, 1, 128);
+    assert!(r16.is_some(), "EA-8：16 核 4 域须可出选");
+    assert!(r16.unwrap() < 16, "EA-8：16 核出选须落在 0..16");
 
     // —— EB：现役面收集（eas_place——policy 表 × EM 表 × util EWMA 三源）。
+    // Wave 2BW：utils 快照切片长 = `nr_online_cpus()`——ktest 纪元（sched::init
+    // 前）TOPO 默认单核，EB 族先把 HAL 拨到 2 核并 `topo_smp_online` 真化
+    // 拓扑（save/restore——ktest 其余面零漂移）。
+    let saved_nr = nr_cpus();
+    let mut saved_caps = [0u32; 2];
+    for c in 0..2 {
+        saved_caps[c] = berry_hal_aarch64::smp::cpu_capacity(c as u32);
+    }
+    set_nr_cpus(2);
+    topo_smp_online();
     // 合成时间轴参数（OU 族 fold 同款）：step 下 accum=k×u → util_raw=u。
     let k = util_window_vct() / 1024 + 1;
     let step = k * 1024;
@@ -11067,15 +14350,113 @@ fn test_eas_place() {
     assert!(cpu_util(0) > 819, "EB-2：泵后 CPU0 须越阈（{}）", cpu_util(0));
     assert_eq!(eas_place(7), None, "EB-2：overutil 态须 None（饱和让位负载均衡）");
 
-    // —— EC 收口：unbind + util 全槽清零（OU/EM 族同款——ktest 瞬态不外泄；
-    //      EM 表域 0 即 QEMU 默认，无需换注）。
+    // —— EB-3：Wave 2AJ——占空比 ≠ 不变利用率（降频小核不得误报 overutil）。
+    //      场景：CPU0 满频 1024、CPU1 小核 400 + 频率尺度 512；CPU1 占空比
+    //      泵到 400（域顶 400 的 80% 阈 = 320），但不变利用率只有
+    //      400×512/1024 = 200——旧实现把 400 当不变量会误报饱和让位，
+    //      新实现折算后不过阈，EAS 仍可落 hint 核。
+    util_reset(0);
+    util_reset(1);
+    set_cpu_capacity(0, 1024);
+    set_cpu_capacity(1, 400);
+    set_freq_scale(0, 1024);
+    set_freq_scale(1, 512);
+    let d0: [EmPoint; 3] = [
+        EmPoint { freq_khz: 250_000, power_mw: 5, capacity: 400 },
+        EmPoint { freq_khz: 500_000, power_mw: 15, capacity: 750 },
+        EmPoint { freq_khz: 1_000_000, power_mw: 50, capacity: 1024 },
+    ];
+    let d1: [EmPoint; 3] = [
+        EmPoint { freq_khz: 250_000, power_mw: 2, capacity: 100 },
+        EmPoint { freq_khz: 500_000, power_mw: 6, capacity: 200 },
+        EmPoint { freq_khz: 1_000_000, power_mw: 20, capacity: 400 },
+    ];
+    assert!(em_register(0, 0b0001, &d0), "EB-3：域 0 注册须受理");
+    assert!(em_register(1, 0b0010, &d1), "EB-3：域 1 注册须受理");
+    let mut t0b = 1_000_000u64;
+    util_tick_window(0, t0b); // 开首窗
+    let mut e0b = 0u32;
+    while e0b < 650 {
+        fold(0, 800, &mut t0b, k, step);
+        e0b += (800 - e0b) >> EWMA_ALPHA_SHIFT;
+    }
+    assert!(cpu_util(0) > 649, "EB-3：CPU0 须压到 650 档（{}）", cpu_util(0));
+    let mut t1 = 1_000_000u64;
+    util_tick_window(1, t1); // 开首窗
+    let mut e1 = 0u32;
+    while e1 <= 320 {
+        fold(1, 400, &mut t1, k, step);
+        e1 += (400 - e1) >> EWMA_ALPHA_SHIFT;
+    }
+    assert!(cpu_util(1) > 320, "EB-3：泵后 CPU1 占空比须 >320（{}）", cpu_util(1));
+    assert_eq!(
+        eas_place(7),
+        Some(1),
+        "EB-3：降频小核占空比须折算为不变利用率（不得误报 overutil）"
+    );
+
+    // —— EC 收口：unbind + util 全槽清零 + EM 幂等重注册回 QEMU 默认
+    //      （OU/EM 族同款——ktest 瞬态不外泄；域 1 复位回死掩码）。
     policy::unbind();
     for c in 0..UTIL_NR_CPU {
         util_reset(c);
         assert_eq!(cpu_util(c), 0, "EC：收口须回未启态（CPU{c}）");
     }
+    set_cpu_capacity(0, 1024);
+    set_cpu_capacity(1, 1024);
+    set_freq_scale(0, 1024);
+    set_freq_scale(1, 1024);
+    // Wave 2BW：还原 HAL 在线核数与容量（EB 族 2 核拓扑形态用毕）。
+    set_nr_cpus(saved_nr);
+    for c in 0..2 {
+        berry_hal_aarch64::smp::set_cpu_capacity(c as u32, saved_caps[c]);
+    }
+    topo_smp_online();
+    assert!(em_register_qemu_virt(), "EC：域 0 须恢复 QEMU 默认");
+    assert!(em_register(1, 1 << 31, &d1), "EC：域 1 须复位回死掩码");
 
     berry_hal_aarch64::uart_puts(b"EAS ok\n");
+}
+
+/// Wave 2AM：EAS v2 的加法负载读数必须是**原始工作量**，不是 UClamp
+/// 抬升后的性能/容量底线。min=400、raw=0 的任务不能把省电核伪报成
+/// 400 的负载；`effective_demand()` 才是“至少要多大”的供给底线。
+fn test_eas_wake_task_util() {
+    use berry_sched::{eas_wake_task_util, Task};
+
+    extern "C" fn eas_util_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+    let mut t = *Task::new_kernel(eas_util_dummy, 0, b"eas_raw");
+    t.uclamp_min = 400;
+    t.uclamp_max = 1024;
+    t.pi_uclamp_min = 0;
+
+    assert_eq!(
+        eas_wake_task_util(&t),
+        0,
+        "EAS-RAW：raw=0 的任务不得被 uclamp_min 伪报成 400"
+    );
+    assert_eq!(
+        t.effective_demand(),
+        400,
+        "EAS-RAW：effective_demand 仍须保留性能底线 400"
+    );
+
+    t.pi_uclamp_min = 500;
+    assert_eq!(
+        eas_wake_task_util(&t),
+        0,
+        "EAS-RAW：PI 抬升不得改变本核真实新增占用"
+    );
+    assert_eq!(
+        t.effective_demand(),
+        500,
+        "EAS-RAW：PI 抬升仍须进 effective_demand"
+    );
+
+    berry_hal_aarch64::uart_puts(b"EAS-RAW ok\n");
 }
 
 
@@ -11679,7 +15060,16 @@ fn test_loadgen() {
                     "LOADGEN：{} 组 band 关态须零执法", lg_tag_str(g));
         } else {
             assert!(thr_ut >= 1, "LOADGEN：{} 组 utility 配额须越线（差异化效果）", lg_tag_str(g));
-            assert!(thr_ia == 0, "LOADGEN：{} 组 interactive 配额须不越线（零牺牲）", lg_tag_str(g));
+            // interactive 配额「零牺牲」断言的慢宿主软化（同上方 p50 两条的口径，判的还是 ia_p50 本身）：宿主抢核时 TCG 线程在宿主时间上被整体放慢，interactive 任务的计账时长跟着放大而被判越线——同一放大已经把 ia_p50 推过 5ms 界（上一条走的是软路径）。此时越线计数不可信，降为诊断行；ia_p50 在界内（宿主安静）时断言照旧硬，真标定漂移仍拦。
+            if thr_ia != 0 && ia_p50 > bound5ms {
+                berry_hal_aarch64::uart_puts(b"KTEST LOADGEN SOFT ");
+                berry_hal_aarch64::uart_puts(g.tag);
+                berry_hal_aarch64::uart_puts(b" thr_ia slow-host soft n=");
+                berry_hal_aarch64::uart_put_dec(thr_ia as u64);
+                berry_hal_aarch64::uart_puts(b"\n");
+            } else {
+                assert!(thr_ia == 0, "LOADGEN：{} 组 interactive 配额须不越线（零牺牲）", lg_tag_str(g));
+            }
             assert!(unthr >= 1, "LOADGEN：{} 组限流须被翻期解除（进度面）", lg_tag_str(g));
             if let LgBandMode::Four = g.band {
                 assert!(thr_bk >= 1,
@@ -11795,7 +15185,7 @@ fn test_loadgen() {
         util_reset(c);
         assert_eq!(cpu_util(c), 0, "LOADGEN：收口 util 须回未启态（CPU{c}）");
     }
-    // SAFETY: 写 CNTV_CTL（IMASK）；EL1。
+    // SAFETY: 写 CNTV 系统寄存器（CVAL=u64::MAX + CTL 置 IMASK=1）；EL1。
     unsafe { mask() };
     let mut residual = 0usize;
     let phys = pi_rq_lock();
@@ -11851,10 +15241,11 @@ fn test_loadgen() {
 /// SGI kick 路由面归 SMP 冒烟相。
 fn test_eas_prod() {
     use crate::syscall::{NR_HANDLE_CLOSE, NR_PROCESS_CREATE};
+    use berry_hal_aarch64::smp::{nr_cpus, set_nr_cpus};
     use berry_sched::policy;
     use berry_sched::{
-        any_overutilized, cpu_util, eas_place, em_register_qemu_virt, util_accumulate,
-        util_reset, util_tick_window, util_window_vct, UTIL_NR_CPU,
+        any_overutilized, cpu_util, eas_place, em_register_qemu_virt, topo_smp_online,
+        util_accumulate, util_reset, util_tick_window, util_window_vct, UTIL_NR_CPU,
     };
 
     /// 0x83 COMMIT 表条目 16B ABI 形：内核 `PolicyEntryABI` 私有不可名，
@@ -11897,6 +15288,13 @@ fn test_eas_prod() {
     for c in 0..UTIL_NR_CPU {
         util_reset(c);
     }
+
+    // Wave 2BW：utils 快照切片长 = `nr_online_cpus()`——ktest 纪元（sched::init
+    // 前）TOPO 默认单核，本测先把 HAL 拨到 2 核并 `topo_smp_online` 真化拓扑
+    //（save/restore——ktest 其余面零漂移）。
+    let saved_nr = nr_cpus();
+    set_nr_cpus(2);
+    topo_smp_online();
 
     // EP-A：门内 fixture + STATUS 正向（真 SVC 全走）。
     // SAFETY: svc 同步异常；四个 static 均 ktest 私有（下同）。
@@ -12035,6 +15433,9 @@ fn test_eas_prod() {
         util_reset(c);
         assert_eq!(cpu_util(c), 0, "EASPROD：收口须回未启态（CPU{c}）");
     }
+    // Wave 2BW：还原 HAL 在线核数（EP 族 2 核拓扑形态用毕）。
+    set_nr_cpus(saved_nr);
+    topo_smp_online();
 
     berry_hal_aarch64::uart_puts(b"EASPROD ok\n");
 }
@@ -12090,7 +15491,7 @@ fn test_smp_lazy() {
     const PERIOD: u64 = 10_000;
     let now0 = 1_000_000u64;
     let mut rq = Runqueue::new();
-    let topo = Topo::single();
+    let _topo = Topo::single();
     let tu = mk(b"slut".as_slice(), INTENT_UTILITY); // fair 带成员（执法对象）
     let td = mk(b"sldl".as_slice(), INTENT_UTILITY); // deadline 豁免者（RT 屏蔽）
     td.prio_effective = PRIO_DEADLINE;
@@ -12251,8 +15652,8 @@ fn test_smp_lazy() {
 ///   rq1 挂 utility（长片 20ms/期 50ms），12ms 跑段（介于两带 quantum
 ///   之间——BANDM4-G1 同锚）交错驱动：core0 一轮 + core1 一轮 × 20 轮。
 ///   断言：跨核授片差异（interactive 短片 < utility 长片，各=本带
-///   quantum_ns 周期数）；quantum 消耗差异（interactive 片每轮燃尽 ≥3 次、
-///   utility 长片每派发重授恒不到期）；短周期到期更频繁（interactive 翻期
+///   quantum 消耗差异（interactive 片净轮内燃尽 ≥3 次、utility 长片每派发
+///   重授净轮内不到期）；短周期到期更频繁（interactive 翻期
 ///   ≥4 且 ≥3×utility）；interactive 配额（10ms/8ms 期 >100%）CBS 期内律
 ///   不可越线（BANDM4-G1 同律在双环形状下复证）。
 /// - **BS-3 per-band stats 双环聚合**（stats.rs——「跨核一份全局账」的
@@ -12387,10 +15788,18 @@ fn test_band_smp() {
     const RUN_NS: u64 = 12_000_000;
     let run_cyc = ns2cyc(RUN_NS);
     let idle_cyc = ns2cyc(2_000_000); // 限流窗防御推进粒度（G2 同款）
-    /// 净轮判据余量（跑段 12ms + 扫/授片开销；TCG 虚拟钟随宿主调度可能
-    /// 单步跳前——宿主停顿轮（实测同码双跑一绿一红的判例）不进 quantum
-    /// 律断言，按「净轮」分类执法）。
+    // 净轮判据余量（跑段 12ms + 扫/授片开销；TCG 虚拟钟随宿主调度可能
+    // 单步跳前——宿主停顿轮（实测同码双跑一绿一红的判例）不进 quantum
+    // 律断言，按「净轮」分类执法）。
     let clean_margin = ns2cyc(2_000_000);
+    // 前提钉（BANDM4-G1 同款）：净轮窗口有上界（跑段加余量），utility 的片须在
+    // 这个上界之上再留出余量。片不比窗口长的话净轮里片也燃不尽，「不到期」断言
+    // 就检不出任何东西。
+    assert!(
+        g_ut > run_cyc + 2 * clean_margin,
+        "BAND-SMP：BS-2 utility 片须比净轮上界长出一个余量（片 {g_ut} 净轮 {} 周期）",
+        run_cyc + clean_margin
+    );
     let (mut exh_ia, mut exh_ut) = (0u64, 0u64);
     let (mut clean_ia, mut clean_ut) = (0u64, 0u64);
     let (mut exh_ia_clean, mut exh_ut_clean) = (0u64, 0u64);
@@ -12417,15 +15826,22 @@ fn test_band_smp() {
         let picked0: Option<*mut Task> = Fair
             .pick_next_filtered(&rq0, &topo, core::ptr::null_mut())
             .map(|n| n as *mut Task);
+        // 核1 一轮的起点戳，与本核这一轮有没有 tick 过（0 / false = 没有）。
+        let (mut t1, mut ia_ticked) = (0u64, false);
         if let Some(next_ptr) = picked0 {
             let next = unsafe { &mut *next_ptr };
             next.slice_left = class_of_task(&*next).grant_cycles_of(&*next);
             picks_ia += 1;
             let run_start = cntvct();
             spin_until(run_start + run_cyc);
+            // 核1 一轮的起点戳取在本核 tick 之前（记账基准在本核 tick 里前推，
+            // 起点戳必须不晚于它——见核1 的净轮分类）。
+            t1 = cntvct();
             class_of_task(&*next).tick(&mut *next, &mut rq0);
-            // 净轮分类：本相位实测 elapsed ≤ 跑段+余量 → tick delta 同界
-            //（delta ≤ elapsed——last_vct 必先于本相位），quantum 律按净轮执法。
+            ia_ticked = true;
+            // 净轮分类：本相位实测 elapsed ≤ 跑段+余量。本拍 delta 的基准是上一轮
+            // utility 的 tick 读数，早于本相位，所以 delta 只比本相位 elapsed 长；
+            // interactive 片 10ms<12ms 跑段，净轮内必燃尽——这个方向不制造假证据。
             if cntvct() - t0 <= run_cyc + clean_margin {
                 clean_ia += 1;
                 if next.slice_left == 0 {
@@ -12436,13 +15852,12 @@ fn test_band_smp() {
                 exh_ia += 1;
             }
         } else {
-            // 不可达防御（interactive 配额 >100% 不可越线——CBS 期内律）；
-            // 万一发生，exh_ia 断言自然红。
+            // 不可达防御（interactive 配额 >100% 不可越线——CBS 期内律）：
+            // 本核让核一个 idle 粒度、不 tick——越线本身由 cross_ia 断言拦。
             spin_until(cntvct() + idle_cyc);
         }
         // —— 核1 一轮（rq1）：同形。utility 限流窗内 pick None = 该核
         //    idle 让核形状（G2 pick-None 路），翻期扫解限后回场。
-        let t1 = cntvct();
         for fb in [ib, ub] {
             if fb.period_check(cntvct()) {
                 fb.unthrottle_all(&rq1);
@@ -12459,9 +15874,14 @@ fn test_band_smp() {
             let run_start = cntvct();
             spin_until(run_start + run_cyc);
             class_of_task(&*next).tick(&mut *next, &mut rq1);
-            // 净轮分类（同核0）：净轮内 delta ≤ 14ms < 20ms quantum——
-            // utility 长片净轮不可燃尽（差异化律的无停顿形态）。
-            if cntvct() - t1 <= run_cyc + clean_margin {
+            // 净轮分类：本轮墙钟从本核 tick 之前的戳量到记账之后仍在界内，且本核
+            // 这一轮 tick 过（防御支不 tick，记账基准会一直停在上 utility 轮）。
+            // utility 这一拍的 delta 从本核 tick 的读数起算，读数不早于起点戳，
+            // 所以净轮内 delta ≤ 14ms < 20ms quantum——utility 长片净轮不可燃尽
+            //（差异化律的无停顿形态）。只从本核 tick 之后量的话，落在那个读数与
+            // 起点戳之间的宿主停顿不进净轮判据却进了 delta：12ms 跑段加 8ms
+            // 停顿就让片燃尽，这一轮还按净轮计。
+            if ia_ticked && cntvct() - t1 <= run_cyc + clean_margin {
                 clean_ut += 1;
                 if next.slice_left == 0 {
                     exh_ut_clean += 1;
@@ -12506,7 +15926,7 @@ fn test_band_smp() {
     );
     assert_eq!(cross_ia, 0, "BAND-SMP：BS-2 interactive 配额（10ms/8ms 期>100%）不可越线");
     assert!(cross_ut >= 1, "BAND-SMP：BS-2 utility 单环 duty 100% 须烧穿 20ms/50ms 配额");
-    // 净轮下限（宿主停顿只削样本不削律——净轮占比超半即执法面在席）。
+    // 净轮下限（宿主停顿只削样本不削律——两环各有六轮以上净轮，执法面即在席）。
     assert!(
         clean_ia >= 6 && clean_ut >= 6,
         "BAND-SMP：BS-2 净轮样本须足（ia {clean_ia}/ut {clean_ut} of {ROUNDS}——宿主停顿异常？）"
@@ -12602,7 +16022,8 @@ fn test_band_smp() {
         util_reset(c);
     }
 
-    // 观测行（QEMU 证据面：双环差异化计数对拍；c=净轮样本）。
+    // 观测行（QEMU 证据面：双环差异化计数对拍）。exh= 全轮燃尽数，不带净轮门；
+    // clean= 净轮数；exhC= 净轮内的燃尽数——律断言只看这一组。
     berry_hal_aarch64::uart_puts(b"BAND-SMP diff exh=");
     berry_hal_aarch64::uart_put_dec(exh_ia);
     berry_hal_aarch64::uart_puts(b"/");
@@ -12656,11 +16077,12 @@ fn test_band_smp() {
 /// 清零（EA 族清场）；par 门在 place() 不在 eas_place——决策面独立可测。
 #[allow(clippy::unwrap_used)]
 fn test_eas_prod_smp() {
+    use berry_hal_aarch64::smp::{nr_cpus, set_nr_cpus};
     use berry_sched::policy::{self, Directive, Entry};
     use berry_sched::{
         any_overutilized, cpu_util, eas_place, em_domain, em_register_qemu_virt, for_each_runnable,
-        pi_rq_lock, pi_rq_unlock, rq_unlink_kt, spawn_intent, util_accumulate, util_reset,
-        util_tick_window, util_window_vct, Task, UTIL_NR_CPU, INTENT_INTERACTIVE,
+        pi_rq_lock, pi_rq_unlock, rq_unlink_kt, spawn_intent, topo_smp_online, util_accumulate,
+        util_reset, util_tick_window, util_window_vct, Task, UTIL_NR_CPU, INTENT_INTERACTIVE,
     };
 
     /// 占位入口（spawn 任务永不执行；halt 兜底——BANDM4 同款）。
@@ -12679,6 +16101,13 @@ fn test_eas_prod_smp() {
     for c in 0..UTIL_NR_CPU {
         util_reset(c);
     }
+
+    // Wave 2BW：utils 快照切片长 = `nr_online_cpus()`——ktest 纪元（sched::init
+    // 前）TOPO 默认单核，本测先把 HAL 拨到 2 核并 `topo_smp_online` 真化拓扑
+    //（save/restore——ktest 其余面零漂移）。
+    let saved_nr = nr_cpus();
+    set_nr_cpus(2);
+    topo_smp_online();
 
     // —— ES-1. spawn 路由负控：真 spawn_intent（interactive 带任务）→
     //         ktest 期 par 门恒关 → place() 恒 CPU0 → 真 PER_CPU_RQ[0] 在席
@@ -12824,6 +16253,9 @@ fn test_eas_prod_smp() {
         util_reset(c);
         assert_eq!(cpu_util(c), 0, "EASPROD-SMP：收口须回未启态（CPU{c}）");
     }
+    // Wave 2BW：还原 HAL 在线核数（ES 族 2 核拓扑形态用毕）。
+    set_nr_cpus(saved_nr);
+    topo_smp_online();
 
     berry_hal_aarch64::uart_puts(b"EASPROD-SMP ok n=3\n");
 }
@@ -13274,7 +16706,7 @@ fn test_throttle_yield() {
     assert_eq!(
         nearest_deadline_park(),
         Some(wake_base.map_or(v_near, |b| b.min(v_near))),
-        "THRYLD：T5a nearest_deadline 须并入逐任务 vdeadline（三源 min 律）"
+        "THRYLD：T5a nearest_deadline_park 须并入逐任务 vdeadline（三源 min 律）"
     );
     // (b) duration_hint_ns=0 负控不臂：period=0 的一次性预算 DL 永不被
     // dl_refill 解冻——漏滤并入其过期 vdeadline = arm_at 立即醒自旋活锁
@@ -13833,6 +17265,10 @@ fn test_f0_3() {
     );
 
     let base_pages = crate::mm::allocated_pages();
+    // committed 水位基线：与帧水位并列钉三臂配平（规格 V2「commit_global 逐页
+    // +1、decommit_global 逐页 −1、Drop 逐页 −1」——三臂此前都不记账，本用例
+    // 这条路径上水位不动；只补其中一两头即不配平）。
+    let base_committed = crate::vmo::committed_pages();
     {
         let mut vmo = crate::vmo::Vmo::create(PAGE_SIZE * 2).expect("F0-3: Vmo::create");
         vmo.commit_global(0, PAGE_SIZE * 2)
@@ -13842,6 +17278,13 @@ fn test_f0_3() {
             base_pages + 2,
             "F0-3: commit_global 分配页数不符"
         );
+        // 红：commit_global 臂漏挂 +1（水位停在基线），或多加
+        // （+4：把页数与帧数重复入账）。
+        assert_eq!(
+            crate::vmo::committed_pages(),
+            base_committed + 2,
+            "F0-3: commit_global 后 committed 水位须 +2（逐页入账）"
+        );
         vmo.decommit_global(0, PAGE_SIZE)
             .expect("F0-3: decommit_global");
         assert_eq!(
@@ -13849,11 +17292,25 @@ fn test_f0_3() {
             base_pages + 1,
             "F0-3: decommit_global 退还页数不符"
         );
+        // 红：decommit_global 臂漏挂 −1（水位停在 +2），或多减。
+        assert_eq!(
+            crate::vmo::committed_pages(),
+            base_committed + 1,
+            "F0-3: decommit_global 后 committed 水位须 −1（逐页出账）"
+        );
     }
     assert_eq!(
         crate::mm::allocated_pages(),
         base_pages,
         "F0-3: Vmo::Drop 经 ALLOC_LOCK 回收后页数未归位"
+    );
+    // 红：三臂不配平——任一臂漏挂即净偏（只补了 Drop 一头：按实还 1 页出账
+    // 而前两头不记，末值比基线少 1；只漏 decommit_global 则多 1）。基线形态
+    // 三臂皆不记账时本断言恒绿——牙齿在前两条差分上。
+    assert_eq!(
+        crate::vmo::committed_pages(),
+        base_committed,
+        "F0-3: Vmo::Drop 后 committed 水位须回初值（commit_global/decommit_global/Drop 三臂配平）"
     );
 }
 
@@ -14038,3 +17495,7596 @@ fn test_f0_4() {
     }
 }
 
+/// K1 回归钉（审计 2026-11-24）：负故障码过退出码账面——`process_terminate` 以
+/// -14 终止未 start 进程后，`process_get_exit_code` 读回 -14（i32 经 u32 出参
+/// 位型原样往返，不被折成 0）。取值 = `berry_sched::FAULT_EXIT_CODE`（fault 杀
+/// 的退场码），与 ABI `ERR_FAULT` 同值由 `syscall.rs` 的编译期钉板执法。本枚
+/// 今天就是绿——它是回归钉，不是 K1 的验收：真 fault 杀面需 EL0 在场（ktest
+/// 不可达），归 boot 门控探针。fixture 自建，按 F5 序收尾（无线程——close
+/// 进程 → close root Vmar）；静默执法零输出行。
+fn test_k1_fault_exit_code_pin() {
+    use crate::handle::SIGNAL_TERMINATED;
+    use crate::syscall::{
+        NR_HANDLE_CLOSE, NR_OBJECT_WAIT_ONE, NR_PROCESS_CREATE, NR_PROCESS_GET_EXIT_CODE,
+        NR_PROCESS_TERMINATE,
+    };
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    // svc 出参槽（原子量形态——本文件新增样本不添 `static mut`）。
+    static HP: AtomicU32 = AtomicU32::new(0);
+    static HV: AtomicU32 = AtomicU32::new(0);
+    static CODE: AtomicU32 = AtomicU32::new(0);
+    static OBS: AtomicU64 = AtomicU64::new(0);
+
+    HP.store(0, Ordering::Relaxed);
+    HV.store(0, Ordering::Relaxed);
+    assert_eq!(
+        svc5(NR_PROCESS_CREATE as u64, 0, 0, &raw const HP as u64, &raw const HV as u64),
+        0,
+        "SYSCALL：K1 回归钉 process_create"
+    );
+    let hp = HP.load(Ordering::Relaxed);
+    let hv = HV.load(Ordering::Relaxed);
+    assert_ne!(hp, 0, "SYSCALL：K1 回归钉 process_create 须回填 process handle");
+    assert_ne!(hv, 0, "SYSCALL：K1 回归钉 process_create 须回填 root Vmar handle");
+    // 被测：负码入账（`sys_process_terminate` 取 x2 低 32 位为 i32）。
+    assert_eq!(
+        svc4(NR_PROCESS_TERMINATE as u64, hp as u64, (-14i64) as u64, 0),
+        0,
+        "SYSCALL：K1 回归钉 terminate(-14) 未 start 进程须 0"
+    );
+    OBS.store(0, Ordering::Relaxed);
+    assert_eq!(
+        svc5(NR_OBJECT_WAIT_ONE as u64, hp as u64, SIGNAL_TERMINATED, 0, &raw const OBS as u64),
+        0,
+        "SYSCALL：K1 回归钉 terminated 进程 wait poll 须即中"
+    );
+    assert_eq!(
+        OBS.load(Ordering::Relaxed),
+        SIGNAL_TERMINATED,
+        "SYSCALL：K1 回归钉 observed 须为 TERMINATED（全满足集）"
+    );
+    CODE.store(0, Ordering::Relaxed);
+    assert_eq!(
+        svc4(NR_PROCESS_GET_EXIT_CODE as u64, hp as u64, &raw const CODE as u64, 0),
+        0,
+        "SYSCALL：K1 回归钉 get_exit_code 须 0"
+    );
+    assert_eq!(
+        CODE.load(Ordering::Relaxed) as i32,
+        -14,
+        "SYSCALL：K1 回归钉 负故障码 -14 须原样落退出码账面"
+    );
+    // 收尾（F5 序）。
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hp as u64, 0, 0), 0, "SYSCALL：K1 回归钉 close process");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv as u64, 0, 0), 0, "SYSCALL：K1 回归钉 close root vmar");
+}
+
+/// CP-14 stats 查询面 v1（0x64 process_stats）：按进程聚合的运行账快照。
+///
+/// 三面：
+/// ①合法进程（未 start——live_threads=0、三并集无任务）→ 56B
+///   `ProcessStatsV1` 全零账 + `version=1`；
+/// ②坏 handle（0）→ `-EBADF`；
+/// ③编码/解码 round-trip（telface 单源——kernel 装配与 berry-sys 解析同一具）。
+fn test_process_stats() {
+    use crate::handle::{KernelObj, ObjType, RIGHT_DUPLICATE, RIGHT_MANAGE, RIGHT_READ, RIGHTS_SAME};
+    use crate::syscall::{NR_HANDLE_CLOSE, NR_PROCESS_CREATE, NR_PROCESS_STATS};
+    use crate::vmo::Vmo;
+    use berry_mm::va::PAGE_SIZE;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    static HP: AtomicU32 = AtomicU32::new(0);
+    static HV: AtomicU32 = AtomicU32::new(0);
+
+    HP.store(0, Ordering::Relaxed);
+    HV.store(0, Ordering::Relaxed);
+    assert_eq!(
+        svc5(NR_PROCESS_CREATE as u64, 0, 0, &raw const HP as u64, &raw const HV as u64),
+        0,
+        "PSTATS：process_create 须 0"
+    );
+    let hp = HP.load(Ordering::Relaxed);
+    let hv = HV.load(Ordering::Relaxed);
+    assert_ne!(hp, 0, "PSTATS：process handle 须非零");
+    assert_ne!(hv, 0, "PSTATS：root Vmar handle 须非零");
+
+    // ①合法进程（未 start）：全零账 + version=1。
+    let mut raw = [0xffu8; 56];
+    assert_eq!(
+        svc6(NR_PROCESS_STATS as u64, hp as u64, &raw mut raw as u64, 0, 0, 0, 0),
+        0,
+        "PSTATS：process_stats 须 0（未 start 进程全零账）"
+    );
+    let s = berry_telface::process_stats_read(&raw);
+    assert_eq!(s.version, 1, "PSTATS：version 须 1");
+    assert_eq!(s.live_threads, 0, "PSTATS：未 start 进程 live_threads 须 0");
+    assert_eq!(s.cpu_ticks, 0, "PSTATS：未 start 进程 cpu_ticks 须 0");
+    assert_eq!(s.switches, 0, "PSTATS：未 start 进程 switches 须 0");
+    assert_eq!(s.wakes, 0, "PSTATS：未 start 进程 wakes 须 0");
+    assert_eq!(s.energy_uj, 0, "PSTATS：未 start 进程 energy_uj 须 0");
+    assert_eq!(s.mem_bytes, 0, "PSTATS：空表基线 mem_bytes 须 0");
+    assert_eq!(s.rsv, 0, "PSTATS：rsv 恒 0");
+
+    // ①′内存域（Wave 2CR）：本表在册 VMO 的去重后已提交字节和。
+    //     两柄同一 VMO（duplicate 别名）→ 按指针去重只计一次。
+    let ht = crate::syscall::bootstrap_table();
+    let (obj, _) = ht.get_raw(hp, ObjType::Process, RIGHT_MANAGE).unwrap();
+    let p = unsafe { (*obj.as_ptr()).obj.as_process_mut().unwrap() };
+    let mut v = Vmo::create(2 * PAGE_SIZE).expect("PSTATS：VMO 建账");
+    v.commit_global(0, PAGE_SIZE).expect("PSTATS：VMO 提交一页");
+    let hvm = p
+        .ht
+        .insert(KernelObj::Vmo(v), RIGHT_READ | RIGHT_DUPLICATE)
+        .expect("PSTATS：VMO 入子表");
+    let hdup = p.ht.duplicate(hvm, RIGHTS_SAME).expect("PSTATS：VMO 别名柄");
+    let mut raw2 = [0u8; 56];
+    assert_eq!(
+        svc6(NR_PROCESS_STATS as u64, hp as u64, &raw mut raw2 as u64, 0, 0, 0, 0),
+        0,
+        "PSTATS：process_stats（带 VMO）须 0"
+    );
+    let s2 = berry_telface::process_stats_read(&raw2);
+    assert_eq!(
+        s2.mem_bytes,
+        PAGE_SIZE as u64,
+        "PSTATS：去重后已提交字节和须 4096（两柄同一 VMO 只计一次）"
+    );
+    // 收尾：别名先关、本柄后关 → VMO Drop → mem_bytes 回零。
+    p.ht.close(hdup).expect("PSTATS：close 别名柄");
+    p.ht.close(hvm).expect("PSTATS：close VMO 柄");
+    let mut raw3 = [0u8; 56];
+    assert_eq!(
+        svc6(NR_PROCESS_STATS as u64, hp as u64, &raw mut raw3 as u64, 0, 0, 0, 0),
+        0,
+        "PSTATS：process_stats（VMO 已关）须 0"
+    );
+    let s3 = berry_telface::process_stats_read(&raw3);
+    assert_eq!(s3.mem_bytes, 0, "PSTATS：VMO 关光后 mem_bytes 须回 0");
+
+    // ②坏 handle（0）。
+    let mut bad = [0u8; 56];
+    assert_eq!(
+        svc6(NR_PROCESS_STATS as u64, 0, &raw mut bad as u64, 0, 0, 0, 0),
+        -9,
+        "PSTATS：handle=0 须 -EBADF"
+    );
+
+    // ③编码/解码 round-trip（telface 单源）。
+    let mut again = [0u8; 56];
+    berry_telface::process_stats_write(&s, &mut again);
+    assert_eq!(berry_telface::process_stats_read(&again), s, "PSTATS：round-trip 恒等");
+
+    // 收尾（F5 序）。
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hp as u64, 0, 0), 0, "PSTATS：close process");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv as u64, 0, 0), 0, "PSTATS：close root vmar");
+}
+
+/// CP-10 PM governor 写面首刀（0x65 power_cap_commit）：PM 服务把聚合后的
+/// 最终频率帽写进内核 DVFS 聚合器的 `CAP_SRC_PM` 槽。
+///
+/// 四面：
+/// ①合法写帽：Prime 域 500kHz → `effective_freq_cap_khz` = 500_000、
+///   `cpu_freq_scale(0)` = 512（EM = QEMU virt 单域 1GHz）；
+/// ②清帽（cap=0）→ 帽解除 + 频率标度回满（零漂移）；
+/// ③越界 tier（≥4）→ `-EINVAL`；
+/// ④坏 handle（0）→ `-EBADF`。
+fn test_power_cap_commit() {
+    use crate::syscall::{NR_HANDLE_CLOSE, NR_PROCESS_CREATE, NR_POWER_CAP_COMMIT};
+    use berry_sched::{effective_freq_cap_khz, em_register_qemu_virt, TIER_PRIME};
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    static HP: AtomicU32 = AtomicU32::new(0);
+    static HV: AtomicU32 = AtomicU32::new(0);
+
+    // EM：QEMU virt 单域（max_cap 1024 → Prime；fmax 1GHz）。
+    assert!(
+        em_register_qemu_virt(),
+        "PCC：QEMU virt EM 注册须受理（Prime 单域）"
+    );
+
+    HP.store(0, Ordering::Relaxed);
+    HV.store(0, Ordering::Relaxed);
+    assert_eq!(
+        svc5(NR_PROCESS_CREATE as u64, 0, 0, &raw const HP as u64, &raw const HV as u64),
+        0,
+        "PCC：process_create 须 0"
+    );
+    let hp = HP.load(Ordering::Relaxed);
+    let hv = HV.load(Ordering::Relaxed);
+    assert_ne!(hp, 0, "PCC：process handle 须非零");
+    assert_ne!(hv, 0, "PCC：root Vmar handle 须非零");
+
+    // ①合法写帽：Prime 500kHz。
+    assert_eq!(
+        svc6(
+            NR_POWER_CAP_COMMIT as u64,
+            hp as u64,
+            TIER_PRIME as u64,
+            500_000,
+            0,
+            0,
+            0
+        ),
+        0,
+        "PCC：power_cap_commit 须 0"
+    );
+    assert_eq!(
+        effective_freq_cap_khz(TIER_PRIME),
+        500_000,
+        "PCC：Prime 域须 500kHz 帽"
+    );
+    assert_eq!(
+        berry_hal_aarch64::smp::cpu_freq_scale(0),
+        512,
+        "PCC：CPU0 频率标度须 512（50%）"
+    );
+
+    // ②清帽：cap=0 → 帽解除 + 频率标度回满。
+    assert_eq!(
+        svc6(
+            NR_POWER_CAP_COMMIT as u64,
+            hp as u64,
+            TIER_PRIME as u64,
+            0,
+            0,
+            0,
+            0
+        ),
+        0,
+        "PCC：清帽须 0"
+    );
+    assert_eq!(
+        effective_freq_cap_khz(TIER_PRIME),
+        u32::MAX,
+        "PCC：清帽后 Prime 域须无帽（u32::MAX）"
+    );
+    assert_eq!(
+        berry_hal_aarch64::smp::cpu_freq_scale(0),
+        1024,
+        "PCC：清帽后 CPU0 频率标度须回满 1024"
+    );
+
+    // ③越界 tier：≥4 → -EINVAL。
+    assert_eq!(
+        svc6(NR_POWER_CAP_COMMIT as u64, hp as u64, 4, 100_000, 0, 0, 0),
+        -22,
+        "PCC：tier=4 须 -EINVAL"
+    );
+
+    // ④坏 handle（0）→ -EBADF。
+    assert_eq!(
+        svc6(
+            NR_POWER_CAP_COMMIT as u64,
+            0,
+            TIER_PRIME as u64,
+            100_000,
+            0,
+            0,
+            0
+        ),
+        -9,
+        "PCC：handle=0 须 -EBADF"
+    );
+
+    // 收尾（F5 序）。
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hp as u64, 0, 0), 0, "PCC：close process");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv as u64, 0, 0), 0, "PCC：close root vmar");
+}
+
+/// 0x66 `power_uclamp_commit`（CP-10 PM governor 剩余件）：
+/// 全局 UClamp 下限写通道。
+///
+/// 四面：
+/// ①合法写 512 → 全局下限 512；
+/// ②清 0 → 回 0（零漂移）；
+/// ③越界 1025 → -EINVAL 且全局下限不变；
+/// ④坏 handle（0）→ -EBADF。
+fn test_power_uclamp_commit() {
+    use crate::syscall::{NR_HANDLE_CLOSE, NR_PROCESS_CREATE, NR_POWER_UCLAMP_COMMIT};
+    use berry_sched::class::{uclamp_floor, set_uclamp_floor};
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    /// 占位入口（纯函数面 Task 永不执行；halt 兜底——it_dummy 同款）。
+    extern "C" fn puc_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+    static HP: AtomicU32 = AtomicU32::new(0);
+    static HV: AtomicU32 = AtomicU32::new(0);
+
+    HP.store(0, Ordering::Relaxed);
+    HV.store(0, Ordering::Relaxed);
+    assert_eq!(
+        svc5(NR_PROCESS_CREATE as u64, 0, 0, &raw const HP as u64, &raw const HV as u64),
+        0,
+        "PUC：process_create 须 0"
+    );
+    let hp = HP.load(Ordering::Relaxed);
+    let hv = HV.load(Ordering::Relaxed);
+    assert_ne!(hp, 0, "PUC：process handle 须非零");
+    assert_ne!(hv, 0, "PUC：root Vmar handle 须非零");
+
+    // ①合法写 512：全局下限 = 512。
+    set_uclamp_floor(0);
+    assert_eq!(
+        svc6(NR_POWER_UCLAMP_COMMIT as u64, hp as u64, 512, 0, 0, 0, 0),
+        0,
+        "PUC：power_uclamp_commit 须 0"
+    );
+    assert_eq!(uclamp_floor(), 512, "PUC：全局 UClamp 下限须 512");
+
+    // ①′消费面：全局下限抬升任务 effective_uclamp_min（per-task max 钳位仍执法）。
+    {
+        let mut t = berry_sched::Task::new_kernel(puc_dummy, 0, b"puc");
+        t.uclamp_min = 0;
+        t.uclamp_max = 1024;
+        assert_eq!(t.effective_uclamp_min(), 512, "PUC：effective_uclamp_min 须被全局下限抬到 512");
+        t.uclamp_max = 256;
+        assert_eq!(t.effective_uclamp_min(), 256, "PUC：per-task uclamp_max=256 须钳住全局下限");
+    }
+
+    // ②清 0：回零（现行为零漂移）。
+    assert_eq!(
+        svc6(NR_POWER_UCLAMP_COMMIT as u64, hp as u64, 0, 0, 0, 0, 0),
+        0,
+        "PUC：清全局 UClamp 下限须 0"
+    );
+    assert_eq!(uclamp_floor(), 0, "PUC：清后全局 UClamp 下限须 0");
+
+    // ③越界 1025 → -EINVAL 且全局下限不变。
+    set_uclamp_floor(300);
+    assert_eq!(
+        svc6(NR_POWER_UCLAMP_COMMIT as u64, hp as u64, 1025, 0, 0, 0, 0),
+        -22,
+        "PUC：uclamp=1025 须 -EINVAL"
+    );
+    assert_eq!(uclamp_floor(), 300, "PUC：越界拒后全局 UClamp 下限须不变");
+
+    // ④坏 handle（0）→ -EBADF。
+    assert_eq!(
+        svc6(NR_POWER_UCLAMP_COMMIT as u64, 0, 512, 0, 0, 0, 0),
+        -9,
+        "PUC：handle=0 须 -EBADF"
+    );
+
+    // 收尾（F5 序）。
+    set_uclamp_floor(0);
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hp as u64, 0, 0), 0, "PUC：close process");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv as u64, 0, 0), 0, "PUC：close root vmar");
+}
+
+/// CP-13 v3 首刀：`UNSPECIFIED` intent 运行期定档（wakes/switches 密度比）。
+///
+/// 四面：
+/// ①唤醒密度显著高（16/8）→ INTERACTIVE；
+/// ②切换密度显著高（8/16）→ BACKGROUND；
+/// ③显式声明（UTILITY）不被覆写；
+/// ④样本不足（0/0）→ UNSPECIFIED（不猜）。
+fn test_intent_classifier() {
+    use alloc::boxed::Box;
+    use berry_sched::{Fair, Runqueue, SchedClass, Task};
+    use core::sync::atomic::Ordering;
+
+    /// 占位入口（纯函数面 Task 永不执行；halt 兜底——puc_dummy 同款）。
+    extern "C" fn clf_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+    let mut rq = Runqueue::new();
+
+    // ①唤醒密度显著高 → INTERACTIVE。
+    {
+        let t = Task::new_kernel(clf_dummy, 0, b"clf_i");
+        t.wakes.store(16, Ordering::Relaxed);
+        t.switches.store(8, Ordering::Relaxed);
+        let t: &'static mut Task = Box::leak(t);
+        Fair.enqueue(t, &mut rq);
+        Fair.tick(t, &mut rq);
+        assert_eq!(t.intent_declared, 0x02, "CLF：唤醒密集须定档 INTERACTIVE");
+        assert_eq!(t.intent_effective, 0x02, "CLF：INTERACTIVE effective 须同步");
+        Fair.dequeue(t, &mut rq);
+    }
+
+    // ②切换密度显著高 → BACKGROUND。
+    {
+        let t = Task::new_kernel(clf_dummy, 0, b"clf_b");
+        t.wakes.store(8, Ordering::Relaxed);
+        t.switches.store(16, Ordering::Relaxed);
+        let t: &'static mut Task = Box::leak(t);
+        Fair.enqueue(t, &mut rq);
+        Fair.tick(t, &mut rq);
+        assert_eq!(t.intent_declared, 0x04, "CLF：切换密集须定档 BACKGROUND");
+        assert_eq!(t.intent_effective, 0x04, "CLF：BACKGROUND effective 须同步");
+        Fair.dequeue(t, &mut rq);
+    }
+
+    // ③显式声明不被覆写（UTILITY 保持）。
+    {
+        let mut t = Task::new_kernel(clf_dummy, 0, b"clf_u");
+        t.intent_declared = 0x03;
+        t.intent_effective = 0x03;
+        t.wakes.store(16, Ordering::Relaxed);
+        t.switches.store(8, Ordering::Relaxed);
+        let t: &'static mut Task = Box::leak(t);
+        Fair.enqueue(t, &mut rq);
+        Fair.tick(t, &mut rq);
+        assert_eq!(t.intent_declared, 0x03, "CLF：显式 UTILITY 须保持");
+        assert_eq!(t.intent_effective, 0x03, "CLF：显式 UTILITY effective 须保持");
+        Fair.dequeue(t, &mut rq);
+    }
+
+    // ④样本不足 → UNSPECIFIED（不猜）。
+    {
+        let t = Task::new_kernel(clf_dummy, 0, b"clf_n");
+        t.wakes.store(0, Ordering::Relaxed);
+        t.switches.store(0, Ordering::Relaxed);
+        let t: &'static mut Task = Box::leak(t);
+        Fair.enqueue(t, &mut rq);
+        Fair.tick(t, &mut rq);
+        assert_eq!(t.intent_declared, 0x00, "CLF：样本不足须保持 UNSPECIFIED");
+        assert_eq!(t.intent_effective, 0x00, "CLF：样本不足 effective 须保持 UNSPECIFIED");
+        Fair.dequeue(t, &mut rq);
+    }
+}
+
+/// CP-13 v3（Wave 2DB）：per-thread 不透明单调策略键。
+///
+/// 四面：
+/// ①`thread_policy_key` 优先于 `policy_key` / `proc_tag`；
+/// ②`thread_policy_key == 0` 时回退进程级 `policy_key`；
+/// ③两者皆 0 时回退 `proc_tag`（ktest 手搭形）；
+/// ④`try_prepare_user` 对两个用户线程发号**互异且非零**。
+fn test_per_thread_policy_key() {
+    use alloc::boxed::Box;
+    use berry_sched::Task;
+
+    /// 占位入口（纯函数面 Task 永不执行；halt 兜底——clf_dummy 同款）。
+    extern "C" fn ptp_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+    let saved = berry_sched::current_set_kt(core::ptr::null_mut());
+
+    // ①thread_policy_key 优先。
+    {
+        let mut t = Task::new_kernel(ptp_dummy, 0, b"ptp_a");
+        t.thread_policy_key = 100;
+        t.policy_key = 200;
+        t.proc_tag = 300;
+        let t: &'static mut Task = Box::leak(t);
+        let cur = berry_sched::current_set_kt(t as *mut Task);
+        assert_eq!(
+            berry_sched::current_policy_key(),
+            100,
+            "PTP：thread_policy_key 须优先"
+        );
+        berry_sched::current_set_kt(cur);
+    }
+
+    // ②thread_policy_key == 0 → 回退 policy_key。
+    {
+        let mut t = Task::new_kernel(ptp_dummy, 0, b"ptp_b");
+        t.thread_policy_key = 0;
+        t.policy_key = 200;
+        t.proc_tag = 300;
+        let t: &'static mut Task = Box::leak(t);
+        let cur = berry_sched::current_set_kt(t as *mut Task);
+        assert_eq!(
+            berry_sched::current_policy_key(),
+            200,
+            "PTP：thread 键缺席须回退 policy_key"
+        );
+        berry_sched::current_set_kt(cur);
+    }
+
+    // ③两者皆 0 → 回退 proc_tag（ktest 手搭形）。
+    {
+        let mut t = Task::new_kernel(ptp_dummy, 0, b"ptp_c");
+        t.thread_policy_key = 0;
+        t.policy_key = 0;
+        t.proc_tag = 300;
+        let t: &'static mut Task = Box::leak(t);
+        let cur = berry_sched::current_set_kt(t as *mut Task);
+        assert_eq!(
+            berry_sched::current_policy_key(),
+            300,
+            "PTP：两键皆缺席须回退 proc_tag"
+        );
+        berry_sched::current_set_kt(cur);
+    }
+
+    // ④try_prepare_user 对两个用户线程发号互异且非零。
+    {
+        let daif = berry_hal_aarch64::irq_save();
+        let t1 = berry_sched::try_prepare_user(
+            0x1000, 0, 0, [0; 4], 0x8000, b"ptp_u1", 0, 0, 0x1000, 0, 1, false,
+        )
+        .expect("PTP：try_prepare_user #1 须成功");
+        let t2 = berry_sched::try_prepare_user(
+            0x1000, 0, 0, [0; 4], 0x8000, b"ptp_u2", 0, 0, 0x1000, 0, 2, false,
+        )
+        .expect("PTP：try_prepare_user #2 须成功");
+        berry_hal_aarch64::irq_restore(daif);
+        let k1 = unsafe { (*(t1 as *const Task)).thread_policy_key };
+        let k2 = unsafe { (*(t2 as *const Task)).thread_policy_key };
+        assert_ne!(k1, 0, "PTP：用户线程 #1 须拿到非零 thread 键");
+        assert_ne!(k2, 0, "PTP：用户线程 #2 须拿到非零 thread 键");
+        assert_ne!(k1, k2, "PTP：两用户线程的 thread 键须互异");
+    }
+
+    berry_sched::current_set_kt(saved);
+}
+
+/// CP-13 v3（Wave 2DC）：band 位写路——策略面 band 覆盖优先于 intent 派生。
+///
+/// 四面：
+/// ①`bind_band_gen` 覆盖生效（UTILITY → INTERACTIVE，`band_hint` 落位）；
+/// ②在环改档密度账本重登（`util_count` → `int_count`）；
+/// ③`band = 0` 撤销覆盖（回 intent 派生，账本回到原位）；
+/// ④陈旧 gen 拒收（`gen ≤ 活跃世代` → false）。
+fn test_policy_band_write() {
+    use berry_sched::{class_of_task, policy, Fair, Runqueue, SchedClass, Task, TaskClass, INTENT_UTILITY};
+
+    /// 占位入口（纯函数面 Task 永不执行；halt 兜底——clf_dummy 同款）。
+    extern "C" fn pbw_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+    let mut t = Task::new_kernel(pbw_dummy, 0, b"pbw");
+    t.policy_key = 0x99;
+    t.intent_effective = INTENT_UTILITY;
+    t.intent_declared = INTENT_UTILITY;
+    assert!(
+        matches!(class_of_task(&t), TaskClass::Band(fb) if fb.band_id == 3),
+        "PBW：前置——UTILITY 派生 utility 带（3）"
+    );
+
+    // ①覆盖生效：key=0x99 → INTERACTIVE（0x02）。
+    let entries = [(0x99u64, 0x02u8)];
+    let gen = policy::gen() + 1;
+    assert!(policy::bind_band_gen(&entries, gen), "PBW：band 覆盖提交须受理");
+
+    // ②在环改档密度账本重登。
+    let mut rq = Runqueue::new();
+    Fair.enqueue(t.as_mut(), &mut rq);
+    assert_eq!(rq.util_count(), 1, "PBW：入环时按 UTILITY 计 util_count");
+    policy::apply(t.as_mut(), Some(&rq));
+    assert_eq!(t.band_hint, 0x02, "PBW：band_hint 须落 INTERACTIVE");
+    assert!(
+        matches!(class_of_task(&t), TaskClass::Band(fb) if fb.band_id == 2),
+        "PBW：覆盖后 class_of_task 须派生 INTERACTIVE 带（2）"
+    );
+    assert_eq!(rq.int_count(), 1, "PBW：改档后 int_count 须 +1");
+    assert_eq!(rq.util_count(), 0, "PBW：改档后 util_count 须归零");
+
+    // ③撤销覆盖：band = 0 → 回 intent 派生。
+    let entries = [(0x99u64, 0x00u8)];
+    let gen = policy::gen() + 1;
+    assert!(policy::bind_band_gen(&entries, gen), "PBW：band 撤销提交须受理");
+    policy::apply(t.as_mut(), Some(&rq));
+    assert_eq!(t.band_hint, 0, "PBW：撤销后 band_hint 须清零");
+    assert!(
+        matches!(class_of_task(&t), TaskClass::Band(fb) if fb.band_id == 3),
+        "PBW：撤销后 class_of_task 须回 UTILITY 带（3）"
+    );
+    assert_eq!(rq.int_count(), 0, "PBW：撤销后 int_count 须归零");
+    assert_eq!(rq.util_count(), 1, "PBW：撤销后 util_count 须 +1");
+
+    Fair.dequeue(t.as_mut(), &mut rq);
+    assert!(rq.is_empty(), "PBW：收尾须空环");
+
+    // ④陈旧 gen 拒收。
+    let stale = policy::gen();
+    assert!(!policy::bind_band_gen(&entries, stale), "PBW：陈旧 gen 须拒收");
+
+    policy::unbind();
+}
+
+/// K2 结构钉（审计 2026-11-24）：蹦床入口清零指令在位——机器码偏移 44 起
+///（前 5 条是首切钩子调用序列 [`test_first_run_hook_pin`]，接着 6 条是
+/// `x0..x5` 装填）14 条依次是 `mov x6..x18, xzr` 与 `mov x30, xzr`（编码
+/// `0xAA1F03E0` 或上寄存器号）。entrychk 探针断言的是
+/// 入口值为零：切换残值本来为零的寄存器，删掉对应的 mov 也照样绿——这里
+/// 钉指令本身。静默执法。
+fn test_k2_trampoline_zeroing_pin() {
+    let code = berry_hal_aarch64::task::user_entry_trampoline_code();
+    assert_eq!(
+        code.len(),
+        116,
+        "SYSCALL：K2 蹦床机器码长度须 116 字节（首切钩子 20 + 装填 24 + 14×4 + 尾 16；实得 {}）",
+        code.len()
+    );
+    for k in 0..14usize {
+        let n = if k == 13 { 30 } else { 6 + k };
+        let off = 44 + 4 * k;
+        let insn = u32::from_le_bytes([code[off], code[off + 1], code[off + 2], code[off + 3]]);
+        assert_eq!(
+            insn,
+            0xAA1F_03E0 | n as u32,
+            "SYSCALL：K2 蹦床偏移 {off} 须是 mov x{n}, xzr（实得 {insn:#010x}）"
+        );
+    }
+    // 尾四字：msr SP_EL0, x21 → msr ELR_EL1, x19 → msr SPSR_EL1, xzr → eret。
+    // 清零段（偏移 44..100）在两条 `msr` 之前，`msr elr_el1` 与 `eret` 之间
+    // 不夹任何指令（中间插 `daifclr` 即开 IRQ 窗踩踏 ELR/SPSR）。
+    const TAIL: [u32; 4] = [0xD518_4115, 0xD518_4033, 0xD518_401F, 0xD69F_03E0];
+    for (k, want) in TAIL.iter().enumerate() {
+        let off = 100 + 4 * k;
+        let insn = u32::from_le_bytes([code[off], code[off + 1], code[off + 2], code[off + 3]]);
+        assert_eq!(
+            insn, *want,
+            "SYSCALL：K2 蹦床偏移 {off} 尾段指令须 {want:#010x}（实得 {insn:#010x}）"
+        );
+    }
+}
+
+/// 首切钩子结构钉：两个首切蹦床（内核任务 `task_entry_trampoline`、用户任务
+/// `user_entry_trampoline`）的头五条指令是「取 `FIRST_RUN_HOOK` 槽 → 空则跳过
+/// → 非空即调」——`adrp`、`add`、`ldr`、`cbz`、`blr`。删掉或改写任一条（尤其
+/// `blr` 与 `cbz` 的跳距）在这里红；`adrp` 与 `add` 的立即数随链接地址变，只钉
+/// 操作码位。内核蹦床同时钉其后的 `mov x0, x20`、`msr daifclr, #2`、`blr x19`
+/// 三条——钩子在解蔽 IRQ 之前调。静默执法。
+fn test_first_run_hook_pin() {
+    fn word(code: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([code[off], code[off + 1], code[off + 2], code[off + 3]])
+    }
+    // （掩码，期望）：adrp x16, FIRST_RUN_HOOK；add x16, x16, :lo12:FIRST_RUN_HOOK；
+    // ldr x16, [x16]；cbz x16, +8（越过下一条；imm19 = 8/4 = 2 落在位 5..24，
+    // 即 0xB400_0050）；blr x16。
+    const HOOK: [(u32, u32); 5] = [
+        (0x9F00_001F, 0x9000_0010),
+        (0xFFC0_03FF, 0x9100_0210),
+        (0xFFFF_FFFF, 0xF940_0210),
+        (0xFFFF_FFFF, 0xB400_0050),
+        (0xFFFF_FFFF, 0xD63F_0200),
+    ];
+    for (name, code) in [
+        ("内核", berry_hal_aarch64::task::task_entry_trampoline_code()),
+        ("用户", berry_hal_aarch64::task::user_entry_trampoline_code()),
+    ] {
+        assert!(code.len() >= 20, "SYSCALL：首切钩子钉·{name}蹦床须至少 20 字节（实得 {}）", code.len());
+        for (k, &(mask, want)) in HOOK.iter().enumerate() {
+            let insn = word(code, 4 * k);
+            assert_eq!(
+                insn & mask,
+                want,
+                "SYSCALL：首切钩子钉·{name}蹦床偏移 {} 须 {:#010x}（掩码 {:#010x}；实得 {insn:#010x}）",
+                4 * k,
+                want,
+                mask
+            );
+        }
+    }
+    let code = berry_hal_aarch64::task::task_entry_trampoline_code();
+    assert_eq!(code.len(), 36, "SYSCALL：首切钩子钉·内核蹦床须 36 字节（实得 {}）", code.len());
+    // mov x0, x20 → msr daifclr, #2 → blr x19（末条 `bl task_exited_trap` 的跳距随链接变，不钉）。
+    const REST: [u32; 3] = [0xAA14_03E0, 0xD503_42FF, 0xD63F_0260];
+    for (k, &want) in REST.iter().enumerate() {
+        let off = 20 + 4 * k;
+        let insn = word(code, off);
+        assert_eq!(insn, want, "SYSCALL：首切钩子钉·内核蹦床偏移 {off} 指令须 {want:#010x}（实得 {insn:#010x}）");
+    }
+}
+
+/// K5（审计 2026-11-24）：vDSO 页读准入的内核侧钉板——`process_create` 出的
+/// 地址空间（已映 vDSO 数据页）里该页叶 AP 须为 0b11（EL0/EL1 均只读），且
+/// 准入律 `leaf_admits` 对它读过写拒（旧律 AP=11 读也拒 = 内核代 EL0 读不到
+/// 自己的 vDSO 页）。EL0 端到端读样本不在 ktest：ktest 的 svc 来自 EL1，走
+/// 高半直映面不经 `leaf_admits`。fixture 自建，按 F5 序收尾；静默执法。
+#[allow(clippy::unwrap_used)]
+fn test_k5_vdso_leaf_admits() {
+    use berry_aokface::leaf_admits;
+    use berry_vdsoface::VDSO_VA;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::handle::ObjType;
+    use crate::syscall::{bootstrap_table, NR_HANDLE_CLOSE, NR_PROCESS_CREATE};
+    use crate::vmar::walk_leaf;
+
+    // svc 出参槽（原子量形态——同 test_k1_fault_exit_code_pin）。
+    static HP: AtomicU32 = AtomicU32::new(0);
+    static HV: AtomicU32 = AtomicU32::new(0);
+
+    assert_eq!(
+        svc5(NR_PROCESS_CREATE as u64, 0, 0, &raw const HP as u64, &raw const HV as u64),
+        0,
+        "SYSCALL：K5 process_create"
+    );
+    let (hp, hv) = (HP.load(Ordering::Relaxed), HV.load(Ordering::Relaxed));
+    assert_ne!(hp, 0, "SYSCALL：K5 process_create 须回填 process handle");
+    assert_ne!(hv, 0, "SYSCALL：K5 process_create 须回填 root Vmar handle");
+    // 表根 PA 取自 Process（`ttbr0_pa`）；`walk_leaf` 按物理地址走查任意表树，
+    // 不依赖当前 TTBR0（ktest 期该 AS 未激活）。
+    let l1 = bootstrap_table()
+        .get(hp, ObjType::Process, 0)
+        .expect("SYSCALL：K5 get process")
+        .0
+        .as_process()
+        .expect("SYSCALL：K5 hp 须指 Process")
+        .ttbr0_pa;
+    let d = walk_leaf(l1, VDSO_VA)
+        .expect("SYSCALL：K5 process_create 出的地址空间须已映 vDSO 页");
+    assert_eq!((d >> 6) & 0b11, 0b11, "SYSCALL：K5 vDSO 页叶 AP 须为 0b11（EL0/EL1 均只读）");
+    assert!(leaf_admits(d, false), "SYSCALL：K5 vDSO 页（AP=11）作读缓冲须准入");
+    assert!(!leaf_admits(d, true), "SYSCALL：K5 vDSO 页（AP=11）作写缓冲须拒（只读页）");
+    // 收尾（F5 序：无线程——close 进程 → close root Vmar）。
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hp as u64, 0, 0), 0, "SYSCALL：K5 close process");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv as u64, 0, 0), 0, "SYSCALL：K5 close root vmar");
+}
+
+/// K6（审计 2026-11-24）：vDSO 页防线——`vmar_protect` / `vmar_unmap` 的请求区间
+/// 触及 `[VDSO_VA, VDSO_VA+VDSO_PAGE)` 一律 -EINVAL（相交即拒，判在查句柄表
+/// 之前）。样本走 `process_create` 出的 root Vmar（其地址空间已映 vDSO；
+/// `Vmar::new_root` 手搭的 root 没有该页）：四枚负例后叶描述符整字不变；防
+/// 过拒——同句柄另一区间的 protect 与 unmap 各 0，紧邻不交的 unmap 放行到原
+/// 路径仍 -ENOENT。fixture 自建，按 F5 序收尾；静默执法。
+#[allow(clippy::unwrap_used)]
+fn test_k6_vdso_guard() {
+    use berry_vdsoface::{VDSO_PAGE, VDSO_VA};
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    use crate::handle::ObjType;
+    use crate::syscall::{
+        bootstrap_table, NR_HANDLE_CLOSE, NR_PROCESS_CREATE, NR_VMAR_MAP, NR_VMAR_PROTECT,
+        NR_VMAR_UNMAP, NR_VMO_COMMIT, NR_VMO_CREATE,
+    };
+    use crate::vmar::walk_leaf;
+    use berry_mm::va::PAGE_SIZE;
+
+    // svc 出参槽（原子量形态——同 test_k1_fault_exit_code_pin）：HO = handle，
+    // VA = vmar_map 的 *vaddr（进 = 请求 VA、出 = 实际 VA）。
+    static HP: AtomicU32 = AtomicU32::new(0);
+    static HV: AtomicU32 = AtomicU32::new(0);
+    static HO: AtomicU32 = AtomicU32::new(0);
+    static VA: AtomicU64 = AtomicU64::new(0);
+
+    HP.store(0, Ordering::Relaxed);
+    HV.store(0, Ordering::Relaxed);
+    assert_eq!(
+        svc5(NR_PROCESS_CREATE as u64, 0, 0, &raw const HP as u64, &raw const HV as u64),
+        0,
+        "SYSCALL：K6 process_create"
+    );
+    let (hp, hv) = (HP.load(Ordering::Relaxed), HV.load(Ordering::Relaxed));
+    assert_ne!(hp, 0, "SYSCALL：K6 process_create 须回填 process handle");
+    assert_ne!(hv, 0, "SYSCALL：K6 process_create 须回填 root Vmar handle");
+    let l1 = bootstrap_table()
+        .get(hp, ObjType::Process, 0)
+        .expect("SYSCALL：K6 get process")
+        .0
+        .as_process()
+        .expect("SYSCALL：K6 hp 须指 Process")
+        .ttbr0_pa;
+    let d0 = walk_leaf(l1, VDSO_VA)
+        .expect("SYSCALL：K6 process_create 出的地址空间须已映 vDSO 页");
+
+    // 四枚负例（rights=3 恰 R|W——过 protect 的两道 rights 参数门才到防线）。
+    assert_eq!(
+        svc6(NR_VMAR_PROTECT as u64, hv as u64, 3, VDSO_VA as u64, VDSO_PAGE as u64, 0, 0),
+        -22,
+        "SYSCALL：K6 protect 精确命中 vDSO 页须 -EINVAL（旧律 0 且叶被改成可写）"
+    );
+    assert_eq!(
+        svc4(NR_VMAR_UNMAP as u64, hv as u64, VDSO_VA as u64, VDSO_PAGE as u64),
+        -22,
+        "SYSCALL：K6 unmap 精确命中 vDSO 页须 -EINVAL（旧律 0 且叶被清）"
+    );
+    assert_eq!(
+        svc4(
+            NR_VMAR_UNMAP as u64,
+            hv as u64,
+            (VDSO_VA - VDSO_PAGE) as u64,
+            (2 * VDSO_PAGE) as u64
+        ),
+        -22,
+        "SYSCALL：K6 自左侧相交的 unmap 须 -EINVAL（旧律 -ENOENT）"
+    );
+    assert_eq!(
+        svc6(
+            NR_VMAR_PROTECT as u64,
+            hv as u64,
+            3,
+            VDSO_VA as u64,
+            (2 * VDSO_PAGE) as u64,
+            0,
+            0
+        ),
+        -22,
+        "SYSCALL：K6 向右侧相交的 protect 须 -EINVAL（旧律 -ENOENT）"
+    );
+    // 叶不变：整字相等（AP 仍 0b11、PA 同——protect 没改成可写、unmap 没清叶）。
+    assert_eq!(
+        walk_leaf(l1, VDSO_VA),
+        Some(d0),
+        "SYSCALL：K6 四枚拒后 vDSO 页叶描述符须不变"
+    );
+
+    // 防过拒：同句柄在另一区间（0x9000——映像带，远离 vDSO 页）映一页后
+    // protect 与 unmap 照常成功。
+    HO.store(0, Ordering::Relaxed);
+    assert_eq!(
+        svc6(NR_VMO_CREATE as u64, PAGE_SIZE as u64, 0, &raw const HO as u64, 0, 0, 0),
+        0,
+        "SYSCALL：K6 vmo_create（0x9000 区间载体）"
+    );
+    let hvo = HO.load(Ordering::Relaxed);
+    assert_ne!(hvo, 0, "SYSCALL：K6 vmo_create 须回填非零 handle");
+    assert_eq!(
+        svc6(NR_VMO_COMMIT as u64, hvo as u64, 0, PAGE_SIZE as u64, 0, 0, 0),
+        0,
+        "SYSCALL：K6 vmo_commit"
+    );
+    VA.store(0x9000, Ordering::Relaxed);
+    assert_eq!(
+        svc6(
+            NR_VMAR_MAP as u64,
+            hv as u64,
+            hvo as u64,
+            0,
+            &raw const VA as u64,
+            PAGE_SIZE as u64,
+            3
+        ),
+        0,
+        "SYSCALL：K6 vmar_map 到 0x9000"
+    );
+    assert_eq!(VA.load(Ordering::Relaxed), 0x9000, "SYSCALL：K6 vmar_map 须回写实际 VA");
+    assert_eq!(
+        svc6(NR_VMAR_PROTECT as u64, hv as u64, 3, 0x9000, PAGE_SIZE as u64, 0, 0),
+        0,
+        "SYSCALL：K6 另一区间 protect 须 0（不过拒）"
+    );
+    assert_eq!(
+        svc6(NR_VMAR_UNMAP as u64, hv as u64, 0x9000, PAGE_SIZE as u64, 0, 0, 0),
+        0,
+        "SYSCALL：K6 另一区间 unmap 须 0（不过拒）"
+    );
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hvo as u64, 0, 0), 0, "SYSCALL：K6 close VMO");
+    // 紧邻不交（页下一页）的 unmap 放行到原路径：该区间未映射，仍 -ENOENT。
+    assert_eq!(
+        svc4(
+            NR_VMAR_UNMAP as u64,
+            hv as u64,
+            (VDSO_VA - VDSO_PAGE) as u64,
+            VDSO_PAGE as u64
+        ),
+        -2,
+        "SYSCALL：K6 紧邻不交的 unmap 须仍 -ENOENT（放行到原路径）"
+    );
+    // 次序钉：防线先于句柄查表——坏句柄配 vDSO 区间仍 -EINVAL（挪到查表
+    // 之后即 -9）。
+    assert_eq!(
+        svc4(NR_VMAR_UNMAP as u64, 0xDEAD_BEEF, VDSO_VA as u64, VDSO_PAGE as u64),
+        -22,
+        "SYSCALL：K6 坏句柄配 vDSO 区间的 unmap 须 -EINVAL（防线先于句柄查表）"
+    );
+    assert_eq!(
+        svc6(NR_VMAR_PROTECT as u64, 0xDEAD_BEEF, 3, VDSO_VA as u64, VDSO_PAGE as u64, 0, 0),
+        -22,
+        "SYSCALL：K6 坏句柄配 vDSO 区间的 protect 须 -EINVAL（防线先于句柄查表）"
+    );
+    // 收尾（F5 序：无线程——close 进程 → close root Vmar）。
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hp as u64, 0, 0), 0, "SYSCALL：K6 close process");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv as u64, 0, 0), 0, "SYSCALL：K6 close root vmar");
+}
+
+/// K7 svc 面（审计 2026-11-24）：`vmar_map` 的 `vmo_offset+len` 越出 VMO 容量须
+/// -EOVERANGE 且零副作用——旧形越尾页 `page_pa` 返 None 折 `VmoNotCommitted`
+/// （-37）。单页越尾 / 多页越尾各一枚：拒后该 VA 无叶，同 VA 以偏移 0 重映
+/// 成功（区间未登记——登记即 -22）。直调面见 `test_vmo`。fixture 自建（root
+/// Vmar + VMO 经 svc 链），收尾全 close；静默执法。
+#[allow(clippy::unwrap_used)]
+fn test_k7_map_bounds() {
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    use crate::handle::{KernelObj, RIGHT_MANAGE, RIGHT_MAP};
+    use crate::syscall::{
+        bootstrap_table, NR_HANDLE_CLOSE, NR_VMAR_MAP, NR_VMAR_UNMAP, NR_VMO_COMMIT,
+        NR_VMO_CREATE,
+    };
+    use crate::vmar::{self, Vmar};
+    use berry_mm::va::PAGE_SIZE;
+
+    // svc 出参槽（原子量形态——同 test_k1_fault_exit_code_pin）：HO = handle，
+    // VA = vmar_map 的 *vaddr（进 = 请求 VA、出 = 实际 VA）。
+    static HO: AtomicU32 = AtomicU32::new(0);
+    static VA: AtomicU64 = AtomicU64::new(0);
+
+    let ht = bootstrap_table();
+    let root = Vmar::new_root(crate::mm::frames(), crate::aspace::alloc_asid())
+        .expect("SYSCALL：K7 建 root Vmar（ktest 可信语境）");
+    // 表根 PA 先于入表取值（l1_pa 是值字段，move 不改）——供 walk_leaf 查叶。
+    let l1 = root.ttbr0_pa();
+    let hvm = ht
+        .insert(KernelObj::Vmar(root), RIGHT_MAP | RIGHT_MANAGE)
+        .expect("SYSCALL：K7 insert root vmar");
+    // 建 eager VMO 并提交前 `commit` 字节（svc 链，出参经 HO）→ handle。
+    let mk_vmo = |size: usize, commit: usize| -> u32 {
+        HO.store(0, Ordering::Relaxed);
+        assert_eq!(
+            svc6(NR_VMO_CREATE as u64, size as u64, 0, &raw const HO as u64, 0, 0, 0),
+            0,
+            "SYSCALL：K7 vmo_create"
+        );
+        let h = HO.load(Ordering::Relaxed);
+        assert_ne!(h, 0, "SYSCALL：K7 vmo_create 须回填非零 handle");
+        assert_eq!(
+            svc6(NR_VMO_COMMIT as u64, h as u64, 0, commit as u64, 0, 0, 0),
+            0,
+            "SYSCALL：K7 vmo_commit"
+        );
+        h
+    };
+
+    // ① 单页越尾：1 页全提交 VMO，vmo_offset = 1 页、len = 1 页。
+    let h1 = mk_vmo(PAGE_SIZE, PAGE_SIZE);
+    VA.store(0xA000, Ordering::Relaxed);
+    // 零副作用的帧账面：界检在任何建表之前——拒后已分配页数不变（界检若
+    // 挪到走查建中间表之后，这里会多出中间表帧）；随后的成功重映须让页数
+    // 增加，证本计数对建表敏感（上一断言不是恒真）。
+    let alloc0 = crate::mm::frames().allocated_pages();
+    assert_eq!(
+        svc6(
+            NR_VMAR_MAP as u64,
+            hvm as u64,
+            h1 as u64,
+            PAGE_SIZE as u64,
+            &raw const VA as u64,
+            PAGE_SIZE as u64,
+            3
+        ),
+        -34,
+        "SYSCALL：K7 vmar_map 单页越尾须 -EOVERANGE（旧形 -EBADSTATE）"
+    );
+    // 零副作用：该 VA 无叶；同 VA 以偏移 0 重映成功（区间未登记——登记即 -22）。
+    assert_eq!(vmar::walk_leaf(l1, 0xA000), None, "SYSCALL：K7 单页越尾拒后该 VA 须无叶");
+    assert_eq!(
+        crate::mm::frames().allocated_pages(),
+        alloc0,
+        "SYSCALL：K7 单页越尾拒后已分配页数须不变（界检先于建表）"
+    );
+    VA.store(0xA000, Ordering::Relaxed);
+    assert_eq!(
+        svc6(
+            NR_VMAR_MAP as u64,
+            hvm as u64,
+            h1 as u64,
+            0,
+            &raw const VA as u64,
+            PAGE_SIZE as u64,
+            3
+        ),
+        0,
+        "SYSCALL：K7 同 VA 以偏移 0 重映须成功（区间未登记）"
+    );
+    assert!(
+        crate::mm::frames().allocated_pages() > alloc0,
+        "SYSCALL：K7 成功重映后已分配页数须增（证帧账面对建表敏感）"
+    );
+    assert_eq!(
+        svc6(NR_VMAR_UNMAP as u64, hvm as u64, 0xA000, PAGE_SIZE as u64, 0, 0, 0),
+        0,
+        "SYSCALL：K7 unmap 0xA000"
+    );
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, h1 as u64, 0, 0), 0, "SYSCALL：K7 close 单页 VMO");
+
+    // ② 多页越尾：2 页全提交 VMO，vmo_offset = 1 页、len = 2 页（尾页越出）。
+    let h2 = mk_vmo(2 * PAGE_SIZE, 2 * PAGE_SIZE);
+    VA.store(0xB000, Ordering::Relaxed);
+    assert_eq!(
+        svc6(
+            NR_VMAR_MAP as u64,
+            hvm as u64,
+            h2 as u64,
+            PAGE_SIZE as u64,
+            &raw const VA as u64,
+            (2 * PAGE_SIZE) as u64,
+            3
+        ),
+        -34,
+        "SYSCALL：K7 vmar_map 多页越尾须 -EOVERANGE（旧形 -EBADSTATE）"
+    );
+    assert_eq!(vmar::walk_leaf(l1, 0xB000), None, "SYSCALL：K7 多页越尾拒后首页 VA 须无叶");
+    assert_eq!(
+        vmar::walk_leaf(l1, 0xB000 + PAGE_SIZE),
+        None,
+        "SYSCALL：K7 多页越尾拒后次页 VA 须无叶"
+    );
+    VA.store(0xB000, Ordering::Relaxed);
+    assert_eq!(
+        svc6(
+            NR_VMAR_MAP as u64,
+            hvm as u64,
+            h2 as u64,
+            0,
+            &raw const VA as u64,
+            (2 * PAGE_SIZE) as u64,
+            3
+        ),
+        0,
+        "SYSCALL：K7 同 VA 以偏移 0 重映两页须成功（区间未登记）"
+    );
+    assert_eq!(
+        svc6(
+            NR_VMAR_UNMAP as u64,
+            hvm as u64,
+            0xB000,
+            (2 * PAGE_SIZE) as u64,
+            0,
+            0,
+            0
+        ),
+        0,
+        "SYSCALL：K7 unmap 0xB000"
+    );
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, h2 as u64, 0, 0), 0, "SYSCALL：K7 close 两页 VMO");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hvm as u64, 0, 0), 0, "SYSCALL：K7 close root vmar");
+}
+
+/// K8（审计 2026-11-24）：`vmo_write` VMO 侧原子性——整段预门先于首字节写，任一
+/// 不过即返首错、零字节落盘（旧形逐块过门：块 1 落盘后块 2 才报错）。四臂：
+/// 尾越界 -34 / 提交态 -37 / 越尾与未提交并存 -34（界先于提交态）/ 全提交
+/// 回归 0。臂 1、2 回读 [0xF00, 0x1000) 须仍为预填图样 A；源缓冲 0x200 字节、
+/// 图样异于 A；另一枚 `len == 0`（offset 越容量亦恒 0）。本样本来自 EL1：
+/// EL0 调用方的缓冲预检与分块拷贝同在一个 PT 锁窗内这一面（预检过的页在
+/// 窗内不会被解映射）ktest 不可达，不在本样本面。fixture 自建，收尾全
+/// close；静默执法。
+#[allow(clippy::unwrap_used)]
+fn test_k8_vmo_write_atomic() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::handle::{KernelObj, RIGHT_READ, RIGHT_WRITE};
+    use crate::syscall::{bootstrap_table, NR_HANDLE_CLOSE, NR_VMO_READ, NR_VMO_WRITE};
+    use crate::vmo::Vmo;
+    use berry_mm::va::PAGE_SIZE;
+
+    /// 图样 A（预填）与源图样 S 各取一个 u64 的形态。
+    const A8: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+    const S8: u64 = 0x5A5A_5A5A_5A5A_5A5A;
+    const ZERO: AtomicU64 = AtomicU64::new(0);
+    // FILL_A = 预填源；SRC = 被测写源（0x200 字节，异于 A）；RB = 回读窗
+    // （32 × u64 = 256B）。只读 static 落内核映像、RB 落 .bss——均高半直映，
+    // EL1 调用方面过 access_ok；读写缓冲均不添 `static mut`。
+    static FILL_A: [u8; 0x100] = [0xAA; 0x100];
+    static SRC: [u8; 0x200] = [0x5A; 0x200];
+    static RB: [AtomicU64; 32] = [ZERO; 32];
+
+    let ht = bootstrap_table();
+    // 建 eager VMO 并提交前 `commit` 字节，插表授 R|W → handle（ktest 可信语境）。
+    let mut mk = |size: usize, commit: usize| -> u32 {
+        let mut v = Vmo::create(size).expect("SYSCALL：K8 建 VMO（ktest 可信语境）");
+        v.commit(crate::mm::frames(), 0, commit).expect("SYSCALL：K8 commit");
+        ht.insert(KernelObj::Vmo(v), RIGHT_READ | RIGHT_WRITE).expect("SYSCALL：K8 insert VMO")
+    };
+    // 回读 [0xF00, 0x1000) 入 RB，逐 u64 比对 `want`（任一 u64 被改写即指位）。
+    let read_back = |h: u32, want: u64, what: &str| {
+        assert_eq!(
+            svc6(NR_VMO_READ as u64, h as u64, RB.as_ptr() as u64, 0xF00, 0x100, 0, 0),
+            0,
+            "SYSCALL：K8 回读 vmo_read 状态（{what}）"
+        );
+        for (i, w) in RB.iter().enumerate() {
+            let got = w.load(Ordering::Relaxed);
+            assert_eq!(
+                got,
+                want,
+                "SYSCALL：K8 {what}——[0xF00,0x1000) 第 {i} 个 u64 得 {got:#x}"
+            );
+        }
+    };
+
+    // 臂 1 尾越界：1 页全提交，预填尾页后 256B = A；写 [0xF00, 0x1080) → -34
+    //     且回读仍 A（旧形：块 1 的 [0xF00, 0x1000) 已落盘 S，块 2 才越界报错）。
+    let h1 = mk(PAGE_SIZE, PAGE_SIZE);
+    assert_eq!(
+        svc6(NR_VMO_WRITE as u64, h1 as u64, FILL_A.as_ptr() as u64, 0xF00, 0x100, 0, 0),
+        0,
+        "SYSCALL：K8 臂 1 预填图样 A"
+    );
+    assert_eq!(
+        svc6(NR_VMO_WRITE as u64, h1 as u64, SRC.as_ptr() as u64, 0xF00, 0x180, 0, 0),
+        -34,
+        "SYSCALL：K8 臂 1 尾越界须 -EOVERANGE"
+    );
+    read_back(h1, A8, "臂 1 尾越界拒后尾页须仍为图样 A（已落盘字节 = 写非原子）");
+    // len == 0：空段零门——offset 越出容量也恒 0（旧律保持）。
+    assert_eq!(
+        svc6(NR_VMO_WRITE as u64, h1 as u64, SRC.as_ptr() as u64, 0x2000, 0, 0, 0),
+        0,
+        "SYSCALL：K8 len == 0 须恒 0（空段零门，offset 越容量亦然）"
+    );
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, h1 as u64, 0, 0), 0, "SYSCALL：K8 close 臂 1 VMO");
+
+    // 臂 2 提交态：2 页仅提交页 0，预填同上；写 [0xF00, 0x1100) → -37 且回读
+    //     仍 A（旧形：块 1 已落盘，块 2 撞未提交页才报错）。
+    let h2 = mk(2 * PAGE_SIZE, PAGE_SIZE);
+    assert_eq!(
+        svc6(NR_VMO_WRITE as u64, h2 as u64, FILL_A.as_ptr() as u64, 0xF00, 0x100, 0, 0),
+        0,
+        "SYSCALL：K8 臂 2 预填图样 A"
+    );
+    assert_eq!(
+        svc6(NR_VMO_WRITE as u64, h2 as u64, SRC.as_ptr() as u64, 0xF00, 0x200, 0, 0),
+        -37,
+        "SYSCALL：K8 臂 2 提交态须 -EBADSTATE"
+    );
+    read_back(h2, A8, "臂 2 提交态拒后尾页须仍为图样 A（已落盘字节 = 写非原子）");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, h2 as u64, 0, 0), 0, "SYSCALL：K8 close 臂 2 VMO");
+
+    // 臂 3 越尾与未提交并存：2 页仅提交页 0，写 [0x1F00, 0x2100)——既越出容量
+    //     又含未提交页 1；整段预门取首错 = 界先于提交态 → -34（旧形逐块门：
+    //     块 1 撞未提交页先报 -37）。
+    let h3 = mk(2 * PAGE_SIZE, PAGE_SIZE);
+    assert_eq!(
+        svc6(NR_VMO_WRITE as u64, h3 as u64, SRC.as_ptr() as u64, 0x1F00, 0x200, 0, 0),
+        -34,
+        "SYSCALL：K8 臂 3 越尾与未提交并存须 -EOVERANGE（界先于提交态）"
+    );
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, h3 as u64, 0, 0), 0, "SYSCALL：K8 close 臂 3 VMO");
+
+    // 臂 4 全提交回归：2 页全提交，跨页写 [0xF00, 0x1100) → 0 且内容落盘。
+    let h4 = mk(2 * PAGE_SIZE, 2 * PAGE_SIZE);
+    assert_eq!(
+        svc6(NR_VMO_WRITE as u64, h4 as u64, SRC.as_ptr() as u64, 0xF00, 0x200, 0, 0),
+        0,
+        "SYSCALL：K8 臂 4 全提交跨页写须 0"
+    );
+    read_back(h4, S8, "臂 4 全提交跨页写的尾页须为源图样 S");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, h4 as u64, 0, 0), 0, "SYSCALL：K8 close 臂 4 VMO");
+}
+
+/// 卡住看得见（stuck 面）钉板：判定律单源 berry-balface（经 `berry_sched::stuck`
+/// 转出口消费——与 tick 轮询同一函数，host 侧 balface 另有全表钉板）；命名器的
+/// 信号位门把裸键、哨兵、纯睡、只等用户位的键喂过门（都须拒），真对象带派生位
+/// 放行并取名；开关往返后复原为原值（fw_cfg `opt/berry/nostuck` 在席的靴缺省是
+/// 关——缺省态不许被本测改写）。不调 tick 路径的 `stuck_poll`：它要 tick 语境
+/// （本测在 sched::init 前）；物理臂走查由 boot 后任务 `task_stuck_kt` 钉。静默
+/// 执法：fail = panic 停机冒烟自然红，零输出行保 boot 相逐行零漂移。
+fn test_stuckface() {
+    use crate::handle::KernelObj;
+    use berry_sched::stuck::{
+        stuck_aged, stuck_poll_due, stuck_quiet, stuck_report_allowed, StuckSeen, STUCK_AGE_SECS,
+        STUCK_MAX, STUCK_POLL_SECS, STUCK_QUIET_SECS, STUCK_REPORT_CAP, STUCK_SEEN,
+    };
+    const F: u64 = 1000; // 合成频率：1 秒 = 1000 周期（零频靴也成立——不读硬件）
+    // 常量冻结锚（与 balface host 测同值——改一处两侧同红）。
+    assert_eq!(STUCK_POLL_SECS, 10, "STUCK：轮询周期 10 秒");
+    assert_eq!(STUCK_AGE_SECS, 30, "STUCK：高龄门 30 秒");
+    assert_eq!(STUCK_QUIET_SECS, 30, "STUCK：静默门 30 秒");
+    assert_eq!((STUCK_MAX, STUCK_SEEN, STUCK_REPORT_CAP), (12, 32, 32), "STUCK：三帽");
+    // 轮询门：恰满周期 due、差一拍不 due、零频恒不 due。
+    assert!(!stuck_poll_due(STUCK_POLL_SECS * F - 1, 0, F), "STUCK：周期内不探");
+    assert!(stuck_poll_due(STUCK_POLL_SECS * F, 0, F), "STUCK：恰满周期即探");
+    assert!(!stuck_poll_due(u64::MAX, 0, 0), "STUCK：零频不探");
+    // 高龄门：恰满即高龄、差一拍不高龄、零频恒不高龄。
+    assert!(!stuck_aged(STUCK_AGE_SECS * F - 1, F), "STUCK：门内不点");
+    assert!(stuck_aged(STUCK_AGE_SECS * F, F), "STUCK：恰满门即点");
+    assert!(!stuck_aged(u64::MAX, 0), "STUCK：零频不点");
+    // 静默门：切换数冻结 ∧ 有人就绪 ∧ 窗满 三者缺一不可。
+    let since = 5 * F;
+    assert!(stuck_quiet(7, 7, since, since + STUCK_QUIET_SECS * F, 1, F), "STUCK：三条件全在判静默");
+    assert!(!stuck_quiet(8, 7, since, since + STUCK_QUIET_SECS * F, 1, F), "STUCK：切换数变了不静默");
+    assert!(!stuck_quiet(7, 7, since, since + STUCK_QUIET_SECS * F, 0, F), "STUCK：无就绪不静默");
+    assert!(!stuck_quiet(7, 7, since, since + STUCK_QUIET_SECS * F - 1, 1, F), "STUCK：窗未满不静默");
+    // 去重环：同段一次、新段再来、只读查询不记。
+    let mut seen = StuckSeen::new();
+    assert!(seen.fresh((0x10, 1)), "STUCK：首见即新");
+    assert!(!seen.fresh((0x10, 1)), "STUCK：同段不重");
+    assert!(seen.fresh((0x10, 2)), "STUCK：醒来再睡是新段");
+    assert!(seen.contains((0x10, 2)) && !seen.contains((0x20, 1)), "STUCK：只读查询");
+    assert_eq!(seen.count(), 2, "STUCK：计数只算记过的段");
+    // 报告帽：恰帽拒。
+    assert!(stuck_report_allowed(STUCK_REPORT_CAP - 1) && !stuck_report_allowed(STUCK_REPORT_CAP), "STUCK：报告帽");
+    // 开关往返：先存原值，往返后复原——缺省态不被本测改写。
+    let prev = berry_sched::stuck_enabled();
+    berry_sched::stuck_set_enabled(!prev);
+    assert_eq!(berry_sched::stuck_enabled(), !prev, "STUCK：翻转得住");
+    berry_sched::stuck_set_enabled(prev);
+    assert_eq!(berry_sched::stuck_enabled(), prev, "STUCK：复原原值");
+    // 命名前置门：派生位掩码与 berry-evface 两处同值；门的三条件（非哨兵、对齐、派生位）。
+    use berry_evface::{SIGNAL_READABLE, SIGNAL_WRITABLE};
+    let derived = berry_sched::stuck::DERIVED_BITS;
+    assert_eq!(derived, SIGNAL_READABLE | SIGNAL_WRITABLE, "STUCK：派生位掩码须与 evface 同值");
+    let any = berry_sched::WAIT_ANY;
+    assert!(berry_sched::stuck::stuck_key_is_obj(0x4000, any, SIGNAL_WRITABLE, derived), "STUCK：对象键放行");
+    assert!(!berry_sched::stuck::stuck_key_is_obj(0x4000, any, 1 << 51, derived), "STUCK：只等内核私有位的裸键拒");
+    assert!(!berry_sched::stuck::stuck_key_is_obj(0x4000, any, 1 << 33, derived), "STUCK：只等用户位的键拒");
+    assert!(!berry_sched::stuck::stuck_key_is_obj(any, any, u64::MAX, derived), "STUCK：哨兵拒");
+    assert!(!berry_sched::stuck::stuck_key_is_obj(0x4002, any, derived, derived), "STUCK：不对齐拒");
+    // 命名器本体把裸键喂过门：8 对齐的 u64 静态（走运的对齐——干净树内核里 EOVERFLOW_KEY 一族就是）只等内核位 → 空，不解引用。
+    static KT_BARE_ALIGNED: u64 = 0;
+    let bare = &KT_BARE_ALIGNED as *const u64 as usize;
+    assert_eq!(bare & 0x7, 0, "STUCK：夹具裸键须 8 对齐");
+    assert!(crate::syscall::wait_obj_name(bare, 1 << 51).is_empty(), "STUCK：裸键过门须拒");
+    // 门的边界：带派生位的键一律按对象解引用——门只保证「不带派生位的键不碰」，所以 dpg 一族的裸键永远不带派生位（pi.rs donor_edge 同一前提，这里不拿裸键带派生位去试）。
+    assert!(crate::syscall::wait_obj_name(0, derived).is_empty(), "STUCK：纯睡须拒");
+    assert!(crate::syscall::wait_obj_name(any, derived).is_empty(), "STUCK：哨兵须拒");
+    assert!(crate::syscall::wait_obj_name(0x4002, derived).is_empty(), "STUCK：不对齐须拒");
+    // 真对象：私有表里建一枚 Event，ObjRef 地址带派生位 → 取得名；只等用户位 → 按裸键拒（同一个地址）。
+    let ct: &'static mut crate::handle::HandleTable =
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(crate::handle::HandleTable::new()));
+    let h_ev = ct
+        .insert(KernelObj::Event(crate::event::Event::new()), crate::handle::RIGHT_SIGNAL)
+        .expect("STUCK：夹具 Event 进私有表");
+    let p_ev = ct.get_raw(h_ev, crate::handle::ObjType::Event, 0).expect("STUCK：取夹具 ObjRef").0;
+    let ev_addr = p_ev.as_ptr() as usize;
+    assert_eq!(crate::syscall::wait_obj_name(ev_addr, SIGNAL_READABLE), b"Event", "STUCK：对象键取名");
+    assert!(crate::syscall::wait_obj_name(ev_addr, 1 << 33).is_empty(), "STUCK：同一对象只等用户位按裸键拒");
+}
+
+/// 卡住看得见（stuck 面）物理臂钉板（boot 后任务形——sched::init 之后、tick 在跑；
+/// `main` 只在 ktest 靴 spawn 本任务）。手搭三个睡眠者进 SLEEPQ——对象键（真 Event
+/// 的 ObjRef 地址 + READABLE）、裸键（8 对齐 u64 静态 + 内核私有位）、纯睡——走查
+/// 一遍 [`berry_sched::stuck_probe_sleepers`]：未高龄不采；把走查用的钟拨到高龄门之后三类键各归
+/// 各类、对象名在窗内解析得出、有无地址空间为假；去重环喂进去时同段第二次不采。末段以拨高的钟
+/// 真调一次与 tick 同源的轮询入口，断言报告份数、打到帽的行数与待打余量——这一段在 ktest 靴上打出
+/// 四行 `STUCK` 报告（夹具三类键各一行）。全程 IRQ 屏蔽 + 整窗持 SQ 锁，收尾摘队；轮询用私有记账。
+/// 静默执法：fail = panic。
+///
+/// 整窗持 SQ 锁是 SMP 安全的前提（2026-11-28 终审 P2）：夹具截止给 0 排在 SLEEPQ 队首，本核的 IRQ 屏蔽挡不住他核 tick 的 `expire_timeouts`——它取 SQ 锁后把队首的夹具当到期者摘出入 runqueue，夹具入口的 `unreachable!` 在他核上炸，收尾对已摘节点再做非幂等的 `sleepq_unlink` 就把 SLEEPQ 的头尾打成空、PI 推导跟着失效（同一靴 `pi_probe` 断言失败）。SQ 锁是最外层锁（七类全序 SQ > 队列 > REAPQ > 表 > 分配器 > ASID > 打印），窗内的轮询入口取 RQ（try）与打印锁都是向内取；同任务再取 SQ 走位感知退化形（不物理取）。窗内只有微秒级的走查加四行串口打印，他核最多自旋这几毫秒。
+pub(crate) extern "C" fn task_stuck_kt(_arg: usize) -> ! {
+    use berry_evface::SIGNAL_READABLE;
+    use berry_sched::stuck::{SleeperHit, SleepProbe, WaitKey, STUCK_MAX};
+    use crate::handle::KernelObj;
+    static KT_BARE: u64 = 0;
+    use berry_hal_aarch64 as hal;
+    /// 在走查结果里按任务名找条目。
+    fn named<'a>(p: &'a SleepProbe, name: &'static [u8]) -> Option<&'a SleeperHit> {
+        p.hits[..p.n].iter().find(|h| h.task == name)
+    }
+    hal::disable_irq();
+    // 整窗持 SQ 锁（IRQ 屏蔽窗内取；窗内一切 SQ 取放走同任务退化形，放锁在收尾末了、紧前于解蔽）。
+    let sq_phys = berry_sched::sq_lock();
+    // 夹具对象：私有表里一枚 Event（同 test_stuckface 形）。
+    let ct: &'static mut crate::handle::HandleTable =
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(crate::handle::HandleTable::new()));
+    let h_ev = ct
+        .insert(KernelObj::Event(crate::event::Event::new()), crate::handle::RIGHT_SIGNAL)
+        .expect("stuck_kt：夹具 Event 进私有表");
+    let ev_addr = ct.get_raw(h_ev, crate::handle::ObjType::Event, 0).expect("stuck_kt：取夹具 ObjRef").0.as_ptr() as usize;
+    // 手搭睡眠者（ktest sleeper 同款：Task::new_kernel + 字段 + sleepq_insert；永不执行）。截止给 0：
+    // SLEEPQ 按截止升序，夹具排队首，走查帽内必被采到（整窗持 SQ 锁，他核 tick 的超时扫描进不来、摘不走它）。
+    let mk = |name: &'static [u8], obj: usize, signals: u64, since: u64| -> &'static mut berry_sched::Task {
+        let mut t = berry_sched::Task::new_kernel(stuck_kt_dummy, 0, name);
+        // 走查只看 Blocked 的睡眠者（block_current 的终态）——手搭件须显式置 Blocked，否则不入睡眠者账。
+        t.state = berry_sched::TaskState::Blocked;
+        t.wait_obj = obj;
+        t.wait_signals = signals;
+        t.wait_deadline = 0;
+        t.wait_since = since;
+        let t: &'static mut berry_sched::Task = alloc::boxed::Box::leak(t);
+        t
+    };
+    let freq = hal::timer::cntfrq();
+    let now = hal::timer::cntvct();
+    assert!(freq != 0, "stuck_kt：CNTFRQ 须非零");
+    let s_obj = mk(b"kt_st_obj", ev_addr, SIGNAL_READABLE, now);
+    let s_key = mk(b"kt_st_key", &KT_BARE as *const u64 as usize, 1 << 51, now);
+    let s_sleep = mk(b"kt_st_sleep", 0, 0, now);
+    let ins = |t: &mut berry_sched::Task| {
+        let phys = berry_sched::sq_lock();
+        berry_sched::sleepq_insert(t);
+        berry_sched::sq_unlock(phys);
+    };
+    ins(&mut *s_obj);
+    ins(&mut *s_key);
+    ins(&mut *s_sleep);
+    // 走查一：此刻（真钟）夹具未高龄——睡眠者账含它们，但一条都不采。
+    let p = berry_sched::stuck_probe_sleepers(now, freq, None);
+    assert!(p.sleepers >= 3, "stuck_kt：SLEEPQ 须含三个夹具（sleepers={}）", p.sleepers);
+    for n in [b"kt_st_obj".as_slice(), b"kt_st_key", b"kt_st_sleep"] {
+        assert!(named(&p, n).is_none(), "stuck_kt：未高龄的睡眠者不采（{}）", core::str::from_utf8(n).unwrap_or("?"));
+    }
+    // 走查二：钟拨过高龄门——走查函数的 now 取 31 秒后（夹具入睡时刻不动），年龄即 31 秒；三类键各归各类。
+    let now_aged = now + 31 * freq;
+    let p = berry_sched::stuck_probe_sleepers(now_aged, freq, None);
+    let h_obj = named(&p, b"kt_st_obj").expect("stuck_kt：高龄对象键睡眠者须采到");
+    assert_eq!(h_obj.key, WaitKey::Obj(b"Event"), "stuck_kt：对象键须在窗内解析出类型名");
+    assert_eq!(h_obj.obj, ev_addr, "stuck_kt：对象键原值照记");
+    assert_eq!(h_obj.signals, SIGNAL_READABLE, "stuck_kt：信号位照记");
+    assert_eq!(h_obj.age_s, 31, "stuck_kt：年龄按拨过的钟算");
+    assert!(matches!(h_obj.dl_rel_s, Some(d) if d <= -31), "stuck_kt：已过期的截止按负相对秒打");
+    assert!(!h_obj.has_as, "stuck_kt：内核任务无地址空间");
+    let h_key = named(&p, b"kt_st_key").expect("stuck_kt：高龄裸键睡眠者须采到");
+    assert_eq!(h_key.key, WaitKey::Key, "stuck_kt：只等内核私有位的 8 对齐裸键须按裸键打，不解引用");
+    let h_sleep = named(&p, b"kt_st_sleep").expect("stuck_kt：高龄纯睡须采到");
+    assert_eq!(h_sleep.key, WaitKey::Sleep, "stuck_kt：纯睡归纯睡");
+    assert!(p.n <= STUCK_MAX && p.aged >= 3, "stuck_kt：采到的条数不越帽、高龄总数含夹具");
+    // 走查三：带去重环——同一条睡眠者整窗只采一次；环里记的段数 = 采到的条数。去重与采样帽
+    //（`STUCK_MAX`）各验各的：高龄睡眠者不超过帽时一轮采完、第二轮一条不采；超过帽时前一轮
+    // 超帽的那几条在后续轮次里逐轮采到（并入九刀收口线之后这一刻的高龄睡眠者是 13 条——两条线
+    // 各自都不过帽，所以旧断言「第二轮整段不采」只在并到一起之后才红）。
+    let mut seen = berry_sched::stuck::StuckSeen::new();
+    let id = |h: &SleeperHit| (h.task.as_ptr() as usize, h.obj, h.signals);
+    let mut taken: alloc::vec::Vec<(usize, usize, u64)> = alloc::vec::Vec::new();
+    let mut collect = |p: &berry_sched::stuck::SleepProbe| {
+        for h in p.hits[..p.n].iter() {
+            let k = id(h);
+            assert!(
+                !taken.contains(&k),
+                "stuck_kt：同一条睡眠者被采第二次（{}）",
+                core::str::from_utf8(h.task).unwrap_or("?")
+            );
+            taken.push(k);
+        }
+    };
+    let cap_rounds = (p.aged + STUCK_MAX - 1) / STUCK_MAX;
+    let p1 = berry_sched::stuck_probe_sleepers(now_aged, freq, Some(&mut seen));
+    collect(&p1);
+    let mut rounds = 1usize;
+    let p2 = loop {
+        let pi = berry_sched::stuck_probe_sleepers(now_aged, freq, Some(&mut seen));
+        rounds += 1;
+        collect(&pi);
+        assert!(rounds <= cap_rounds + 1, "stuck_kt：至多 ceil(高龄总数 / 帽) 轮采完，第 {} 轮还在采", rounds);
+        if pi.n == 0 {
+            break pi;
+        }
+    };
+    assert!(named(&p1, b"kt_st_obj").is_some() && named(&p2, b"kt_st_obj").is_none(), "stuck_kt：去重环同段第二次不采");
+    assert!(p1.n > 0 && p1.n == STUCK_MAX.min(p.aged), "stuck_kt：第一轮采到帽内的全部（{}；高龄 {}）", p1.n, p.aged);
+    assert_eq!(taken.len(), p.aged, "stuck_kt：逐轮采到的总条数 = 高龄总数");
+    assert_eq!(seen.count(), p.aged, "stuck_kt：环里记的段数 = 采到的条数");
+    // 收尾：摘队（不幂等——整窗持 SQ 锁，夹具确在队）、放 SQ 锁。
+    let unl = |t: &mut berry_sched::Task| {
+        let phys = berry_sched::sq_lock();
+        berry_sched::sleepq_unlink(t);
+        berry_sched::sq_unlock(phys);
+    };
+    // 轮询四：私有实例用拨高的钟走同一门和采集/打印路径。夹具在 SQ 队首，头行后的三条
+    // 就是对象键、裸键和纯睡。生产 tick 不接触这份记账，无须强制开开关或事后复位。
+    let (reps, seen_n, pend, printed) = berry_sched::stuck_ktest_poll_at(now_aged);
+    let printed = printed as usize;
+    assert_eq!(reps, 1, "stuck_kt：轮询一次须恰记一份报告（reps={}）", reps);
+    assert!(seen_n >= 3, "stuck_kt：轮询须至少采到三枚夹具（{}）", seen_n);
+    assert_eq!(printed, 4, "stuck_kt：轮询一拍须打到帽 4 行（头行加三条；实得 {}）", printed);
+    assert_eq!(pend, seen_n + 1 - printed, "stuck_kt：待打余量须 = 头行加采到条数 − 已打行数（{}）", pend);
+    unl(&mut *s_obj);
+    unl(&mut *s_key);
+    unl(&mut *s_sleep);
+    berry_sched::sq_unlock(sq_phys);
+    hal::enable_irq();
+    berry_sched::exit_current()
+}
+
+/// `task_stuck_kt` 夹具睡眠者的入口（永不执行——入 SLEEPQ 后即被摘队）。
+extern "C" fn stuck_kt_dummy(_arg: usize) -> ! {
+    unreachable!("stuck_kt：夹具睡眠者不许被执行")
+}
+
+// ---- 入口预缺页钉板（`prefault` 模块；ktest 靴的 boot 后任务）：协调任务造一个按需装载的 EL0 子进程，把每个带用户缓冲的系统调用各排一行、缓冲全落在从没被碰过的按需页上；pager 任务在旁边收货供页。子进程跑完退出后协调任务读回每一行的返回值与页面内容逐行核对，打一行 `PREFAULT …`；任一行不合即逐行点名后 panic（静默执法的反面：这颗钉板要的就是红得看得见）。末尾三行与一条直接形另验「睡死了看得见」的两条真路径（重试帽尽、看门狗到时）与 recv 入表中途失败的回滚。----
+
+/// 协调任务写给 pager 任务的共享静态（boot 单写者：协调任务写、spawn pager 之后只读）。
+static PF_DVF: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static PF_DVZ: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static PF_SV: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static PF_DVR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static PF_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static PF_SUPPLIED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static PF_RETRIED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// 文件后备按需区间：子进程 VA 0x10000 起 64 页；匿名零页区间：0x60000 起 8 页。
+const PF_F: u64 = 0x1_0000;
+const PF_F_PAGES: usize = 64;
+const PF_Z: u64 = 0x6_0000;
+const PF_Z_PAGES: usize = 8;
+/// 「pager 取而不供」的按需区间（验 faulter 侧的重试帽）与「pager 从不取」的按需区间（验看门狗）：各 4 页，都是文件后备形（非零页，必经 pager）。
+const PF_R: u64 = 0x8_0000;
+const PF_D: u64 = 0xA_0000;
+const PF_BAD_PAGES: usize = 4;
+const PF_SIG: u64 = 1 << 32; // Event 用户位（低 32 位是内核派生位，用户不可置）
+
+/// 一行调用：名字、系统调用号、x1 到 x6、立即数掩码（位 i 置 = x(i+1) 是立即数）、期望的返回值。
+#[derive(Clone, Copy)]
+struct PfRow {
+    name: &'static [u8],
+    nr: u64,
+    args: [u64; 6],
+    imm: u64,
+    want: i64,
+}
+
+/// 预缺页钉板的 pager：与 0x23 同一收货与供给链但不阻塞——KL 窗内对两个按需 VMO 各取一次货，没货就睡在 EL0 pager 键上两毫秒（预缺页武装请求时会直接把它唤醒），协调任务置完成位即退。另两条故障形：对「取而不供」区间的请求只取不供、恒唤 faulter（pager 侧装叶之前就失败的形，计进 `PF_RETRIED`）；对「从不取」区间的请求根本不看（pager 不来的形）。
+pub(crate) extern "C" fn task_prefault_pager(_arg: usize) -> ! {
+    use core::ptr::NonNull;
+    use core::sync::atomic::Ordering;
+    use berry_hal_aarch64 as hal;
+    let dvf = NonNull::new(PF_DVF.load(Ordering::Relaxed) as *mut crate::handle::ObjRef).expect("pf_pager: 文件后备 VMO 未登记");
+    let dvz = NonNull::new(PF_DVZ.load(Ordering::Relaxed) as *mut crate::handle::ObjRef).expect("pf_pager: 零页 VMO 未登记");
+    let sv = NonNull::new(PF_SV.load(Ordering::Relaxed) as *mut crate::handle::ObjRef);
+    let dvr = NonNull::new(PF_DVR.load(Ordering::Relaxed) as *mut crate::handle::ObjRef);
+    let key = crate::dpg::el0_pager_key();
+    let freq = hal::timer::cntfrq();
+    while !PF_DONE.load(Ordering::Relaxed) {
+        let mut supplied = false;
+        let mut got = false;
+        {
+            let _kl = hal::kern_lock::klock_enter_irqsave();
+            if crate::syscall::ktest_supply_one(dvf, sv, 0) {
+                supplied = true;
+                got = true;
+            }
+            if crate::syscall::ktest_supply_one(dvz, None, 0) {
+                supplied = true;
+                got = true;
+            }
+            if let Some(dvr) = dvr {
+                if crate::syscall::ktest_take_wake_only(dvr) {
+                    PF_RETRIED.fetch_add(1, Ordering::Relaxed);
+                    got = true;
+                }
+            }
+        }
+        if supplied {
+            PF_SUPPLIED.fetch_add(1, Ordering::Relaxed);
+        }
+        if got {
+            continue;
+        }
+        let deadline = hal::timer::cntvct().wrapping_add(freq / 500);
+        // block_current 契约：内核任务先屏蔽 IRQ 再睡（切走点须在屏蔽窗内），续行后自行解蔽。
+        hal::disable_irq();
+        berry_sched::block_current(key, crate::dpg::DPG_WAKE_BIT, deadline);
+        hal::enable_irq();
+    }
+    berry_sched::exit_current()
+}
+
+/// 预缺页钉板的协调任务（main.rs 在 ktest 靴里 `kt_stuck` 之后 spawn）。
+pub(crate) extern "C" fn task_prefault_kt(_arg: usize) -> ! {
+    use berry_hal_aarch64 as hal;
+    use berry_mm::va::PAGE_SIZE;
+    use crate::handle::{ObjType, RIGHT_READ, RIGHT_WRITE};
+    use crate::syscall::*;
+    // 出参槽（内核静态，EL1 调用方走高半直映区）。
+    static mut O: [u64; 4] = [0; 4];
+    let o = core::ptr::addr_of_mut!(O) as u64;
+    let t = bootstrap_table();
+    let vmo_ref = |h: u32| -> core::ptr::NonNull<crate::handle::ObjRef> {
+        t.get_raw(h, ObjType::Vmo, RIGHT_READ).expect("prefault_kt: 取 VMO 本体").0
+    };
+    let write_vmo = |h: u32, off: usize, bytes: &[u8]| {
+        // SAFETY: 句柄在引导表里钉着对象；ktest 语境单写者。
+        unsafe { (*vmo_ref(h).as_ptr()).obj.as_vmo_mut().unwrap().write(off, bytes) }.expect("prefault_kt: 写 VMO");
+    };
+    let mkvmo = |size: u64, demand: bool| -> u32 {
+        // SAFETY: svc 同步异常；O 为本函数私有静态。
+        unsafe { O[0] = 0 };
+        assert_eq!(svc6(NR_VMO_CREATE as u64, size, if demand { 1 } else { 0 }, o, 0, 0, 0), 0, "prefault_kt: vmo_create");
+        let h = unsafe { O[0] } as u32;
+        assert_ne!(h, 0, "prefault_kt: vmo_create 须回填非零 handle");
+        if !demand {
+            assert_eq!(svc6(NR_VMO_COMMIT as u64, h as u64, 0, size, 0, 0, 0), 0, "prefault_kt: vmo_commit");
+        }
+        h
+    };
+    let map = |hvr: u32, hv: u32, va: u64, len: u64| {
+        // SAFETY: 同上。
+        unsafe { O[0] = va };
+        assert_eq!(svc6(NR_VMAR_MAP as u64, hvr as u64, hv as u64, 0, o, len, RIGHT_READ | RIGHT_WRITE), 0, "prefault_kt: vmar_map");
+        // SAFETY: 同上。
+        unsafe { O[0] }
+    };
+
+    // ① 子进程（按需装载形：进程与 root Vmar 句柄落引导表）。
+    // SAFETY: svc 同步异常；O 为本函数私有静态。
+    unsafe { O = [0; 4] };
+    assert_eq!(svc6(NR_PROCESS_CREATE as u64, 0, 0, o, o + 8, 0, 0), 0, "prefault_kt: process_create");
+    let (hp, hvr) = ((unsafe { O[0] }) as u32, (unsafe { O[1] }) as u32);
+    // ② 代码页、描述符页、栈、文件后备源、两个按需 VMO。
+    let h_code = mkvmo(PAGE_SIZE as u64, false);
+    let h_data = mkvmo(PAGE_SIZE as u64, false);
+    let h_stack = mkvmo(4 * PAGE_SIZE as u64, false);
+    let h_src = mkvmo((PF_F_PAGES * PAGE_SIZE) as u64, false);
+    let h_dvf = mkvmo((PF_F_PAGES * PAGE_SIZE) as u64, true);
+    let h_dvz = mkvmo((PF_Z_PAGES * PAGE_SIZE) as u64, true);
+    let h_dvr = mkvmo((PF_BAD_PAGES * PAGE_SIZE) as u64, true);
+    let h_dvd = mkvmo((PF_BAD_PAGES * PAGE_SIZE) as u64, true);
+    write_vmo(h_code, 0, crate::user::user_pf_run_code());
+    assert!(map(hvr, h_code, 0x1000, PAGE_SIZE as u64) == 0x1000, "prefault_kt: 代码页映射");
+    assert!(map(hvr, h_data, 0x2000, PAGE_SIZE as u64) == 0x2000, "prefault_kt: 描述符页映射");
+    assert!(map(hvr, h_stack, 0x4000, 4 * PAGE_SIZE as u64) == 0x4000, "prefault_kt: 栈映射");
+    assert!(map(hvr, h_dvf, PF_F, (PF_F_PAGES * PAGE_SIZE) as u64) == PF_F, "prefault_kt: 文件后备按需区间");
+    assert!(map(hvr, h_dvz, PF_Z, (PF_Z_PAGES * PAGE_SIZE) as u64) == PF_Z, "prefault_kt: 零页按需区间");
+    assert!(map(hvr, h_dvr, PF_R, (PF_BAD_PAGES * PAGE_SIZE) as u64) == PF_R, "prefault_kt: 取而不供区间");
+    assert!(map(hvr, h_dvd, PF_D, (PF_BAD_PAGES * PAGE_SIZE) as u64) == PF_D, "prefault_kt: 从不取区间");
+    // ③ 行表：每行一个调用；`p(i)` = 文件后备区间第 i 页基址，`z(i)` = 零页区间第 i 页基址。
+    let p = |i: usize| PF_F + (i * PAGE_SIZE) as u64;
+    let z = |i: usize| PF_Z + (i * PAGE_SIZE) as u64;
+    let mut rows: [PfRow; 56] = [PfRow { name: b"", nr: 0, args: [0; 6], imm: 0x3F, want: 0 }; 56];
+    let mut nrow = 0usize;
+    let mut row = |name: &'static [u8], nr: u64, args: [u64; 6], imm: u64, want: i64| -> usize {
+        assert!(nrow < rows.len(), "prefault_kt: 行表溢出");
+        rows[nrow] = PfRow { name, nr, args, imm, want };
+        nrow += 1;
+        nrow - 1
+    };
+    // 句柄值按子进程表的插槽序推算（空表起步、最低空槽先分、代号随重用递增）；读回时逐个核对。
+    let (snd, rcv) = (0x0001_0001u64, 0x0001_0002u64);
+    let (ev, hv, hd, ev2) = (0x0001_0003u64, 0x0001_0004u64, 0x0001_0005u64, 0x0001_0006u64);
+    let ev3 = 0x0002_0006u64;
+    let hvx = 0x0002_0003u64; // 随消息迁回的 VMO（落在 ev 让出的最低空槽）
+    let hv3 = 0x0002_0005u64; // 第二个 VMO（落在 hd 让出的槽）
+    // process_create 先插 root Vmar 再插 Process：Vmar 拿低号、Process 拿高号。
+    let (hpg, hvrg, thg, hvidle) = (0x0001_0008u64, 0x0001_0007u64, 0x0001_0009u64, 0x0001_000Au64);
+    let all = 0x3F;
+    let r0 = row(b"channel_create", 0x51, [0, p(0), p(0) + 8, 0, 0, 0], all, 0);
+    let _ = r0;
+    row(b"event_create", 0x54, [0, p(1), 0, 0, 0, 0], all, 0);
+    row(b"vmo_create", 0x11, [PAGE_SIZE as u64, 0, p(2), 0, 0, 0], all, 0);
+    row(b"vmo_commit", 0x12, [p(2), 0, PAGE_SIZE as u64, 0, 0, 0], all & !1, 0);
+    row(b"vmo_write", 0x15, [p(2), p(3), 0, 16, 0, 0], all & !1, 0);
+    row(b"vmo_read", 0x14, [p(2), p(4), 0, 16, 0, 0], all & !1, 0);
+    row(b"vmo_get_size", 0x1A, [p(2), p(5), 0, 0, 0, 0], all & !1, 0);
+    row(b"vmo_get_phys", 0x1B, [p(2), 0, p(6), 0, 0, 0], all & !1, 0);
+    row(b"clock_read", 0x61, [0, p(7), 0, 0, 0, 0], all, 0);
+    row(b"sched_util_snapshot", 0x40, [p(8), berry_sched::UTIL_NR_CPU as u64, 0, 0, 0, 0], all, berry_sched::UTIL_NR_CPU as i64);
+    row(b"handle_duplicate", 0x02, [p(2), RIGHT_READ | RIGHT_WRITE | crate::handle::RIGHT_TRANSFER, p(9), 0, 0, 0], all & !1, 0);
+    row(b"event_create#2", 0x54, [0, p(1) + 16, 0, 0, 0, 0], all, 0);
+    row(b"handle_replace", 0x03, [ev, ev2, p(10), 0, 0, 0], all, 0);
+    row(b"wait_one(poll miss)", 0x04, [ev3, PF_SIG, 0, p(11), 0, 0], all, -11);
+    row(b"object_signal", 0x06, [ev3, 0, PF_SIG, 0, 0, 0], all, 0);
+    row(b"wait_one(poll hit)", 0x04, [ev3, PF_SIG, 0, p(12), 0, 0], all, 0);
+    row(b"wait_many", 0x05, [p(13), p(14), 2, 0, p(15), p(16)], all, 0);
+    row(b"channel_send(+handle)", 0x52, [snd, p(17), 16, p(18), 1, 0], all, 0);
+    row(b"channel_recv", 0x53, [rcv, p(20), p(21), p(22), p(21) + 8, 0], all, 0);
+    row(b"channel_send#2", 0x52, [snd, p(26), 2, 0, 0, 0], all, 0);
+    row(b"channel_send#3", 0x52, [snd, p(26) + 64, 2, 0, 0, 0], all, 0);
+    row(b"channel_recv_n", 0x57, [rcv, p(23), 2, p(25), 0, 0], all, 0);
+    row(b"vmo_create#2", 0x11, [PAGE_SIZE as u64, 0, p(19), 0, 0, 0], all, 0);
+    row(b"vmo_commit#2", 0x12, [p(19), 0, PAGE_SIZE as u64, 0, 0, 0], all & !1, 0);
+    row(b"process_create", 0x31, [0, 0, p(27), p(27) + 8, 0, 0], all, 0);
+    row(b"thread_create", 0x34, [p(27), 0, p(28), 0, 0, 0], all & !1, 0);
+    row(b"vmo_create(idle)", 0x11, [PAGE_SIZE as u64, 0, p(42) + 16, 0, 0, 0], all, 0);
+    row(b"vmo_commit(idle)", 0x12, [p(42) + 16, 0, PAGE_SIZE as u64, 0, 0, 0], all & !1, 0);
+    row(b"vmo_write(idle)", 0x15, [p(42) + 16, p(43), 0, 128, 0, 0], all & !1, 0);
+    row(b"vmar_map(in-out)", 0x16, [p(27) + 8, p(42) + 16, 0, p(41), PAGE_SIZE as u64, RIGHT_READ | RIGHT_WRITE], all & !0b11, 0);
+    row(b"process_start(grandchild)", 0x32, [p(27), p(28), 0x1000, 0x8000, 0, 0], all & !0b11, 0);
+    row(b"sched_setattr", 0x3C, [p(28), p(29), 0, 0, 0, 0], all & !1, 0);
+    row(b"sched_getattr", 0x3D, [p(28), p(30), 0, 0, 0, 0], all & !1, 0);
+    row(b"signal_take", 0x87, [p(40), 0, 0, 0, 0, 0], all, 0);
+    row(b"process_suspend", 0x3E, [p(27), 0, p(32), 0, 0, 0], all & !1, 0);
+    row(b"policy_bind STATUS", 0x83, [p(27), 2, p(34), p(34) + 8, p(34) + 16, 0], all & !1, 0);
+    row(b"policy_bind COMMIT(stale)", 0x83, [p(27), 1, p(35), 1, 0, 0], all & !1, -11);
+    row(b"process_terminate", 0x3B, [p(27), 0, 0, 0, 0, 0], all & !1, 0);
+    row(b"process_get_exit_code", 0x3A, [p(27), p(31), 0, 0, 0, 0], all & !1, 0);
+    row(b"process_start(bad th, tls)", 0x32, [p(27), p(28) + 0x1_0000, 0x1000, 0x8000, 0, p(33)], all & !0b11, -9);
+    row(b"telemetry klog", 0x84, [0, p(36), 512, 0, 0, 0], all, 0);
+    row(b"telemetry memstat", 0x84, [1, p(37), 64, 0, 0, 0], all, 40);
+    row(b"cbox_drain(size query)", 0x42, [p(38), 0, p(39), 0, 0, 0], all, 0);
+    row(b"clock_read(zero page, via pager)", 0x61, [0, z(0), 0, 0, 0, 0], all, 0);
+    row(b"clock_read(zero page, direct)", 0x61, [0, z(1), 0, 0, 0, 0], all, 0);
+    row(b"vmar_allocate", 0x19, [p(27) + 8, 0, p(42), 0x1_0000, p(42) + 8, 0], all & !1, 0);
+    row(b"telemetry rings", 0x84, [2, p(45), 512, 0, 0, 0], all, 0);
+    row(b"telemetry wsrc", 0x84, [3, p(46), 512, 0, 0, 0], all, 0);
+    row(b"telemetry procstat", 0x84, [4, p(47), 512, 0, 0, 0], all, 0);
+    row(b"cbox_drain(buf)", 0x42, [p(48), 0x1_0000, p(49), 0, 0, 0], all, 0);
+    // 睡死了看得见（两形，各 30 秒看门狗与 16 次重试帽的真路径）：pager 取而不供 → 重试帽尽 → -EFAULT；pager 从不取 → 看门狗到时 → -EFAULT；
+    // 之后同一子进程照常用零页（供给链走完后槽已放、深度回零、调用方活着）。
+    row(b"clock_read(pager takes but never supplies)", 0x61, [0, PF_R, 0, 0, 0, 0], all, crate::abi_gen::ERR_FAULT as i64);
+    row(b"clock_read(pager never comes)", 0x61, [0, PF_D, 0, 0, 0, 0], all, crate::abi_gen::ERR_FAULT as i64);
+    row(b"clock_read(zero page, after watchdog)", 0x61, [0, z(2), 0, 0, 0, 0], all, 0);
+    row(b"process_exit", 0x33, [0, 0, 0, 0, 0, 0], all, 0);
+    assert_eq!(nrow, 54, "prefault_kt: 行表条数（下方核对表按这个序号取行）");
+    // 描述符页：每行 64 字节、条数在页尾 0xFF0。
+    let mut data = [0u8; PAGE_SIZE];
+    for (i, r) in rows[..nrow].iter().enumerate() {
+        let d = &mut data[i * 64..i * 64 + 64];
+        for (k, a) in r.args.iter().enumerate() {
+            d[k * 8..k * 8 + 8].copy_from_slice(&a.to_le_bytes());
+        }
+        d[48..56].copy_from_slice(&(r.nr << 16 | r.imm).to_le_bytes());
+    }
+    data[0xFF0..0xFF8].copy_from_slice(&(nrow as u64).to_le_bytes());
+    write_vmo(h_data, 0, &data);
+    // 源页内容：每页一个底色字节；几页带调用方事先放在文件里的数据（结构、容量、句柄数组、孙进程代码）。
+    let mut src = alloc::vec![0u8; PF_F_PAGES * PAGE_SIZE];
+    for i in 0..PF_F_PAGES {
+        let b = (0xC0u8.wrapping_add(i as u8)).max(1);
+        for x in &mut src[i * PAGE_SIZE..(i + 1) * PAGE_SIZE] {
+            *x = b;
+        }
+    }
+    let mut put = |i: usize, off: usize, bytes: &[u8]| src[i * PAGE_SIZE + off..i * PAGE_SIZE + off + bytes.len()].copy_from_slice(bytes);
+    put(3, 0, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x1F, 0x2E]);
+    put(13, 0, &(ev3 as u32).to_le_bytes());
+    put(13, 4, &(rcv as u32).to_le_bytes()); // VMO 不可等（waitable 词表外）——第二个用通道端点（永不命中，只陪跑）
+    put(14, 0, &PF_SIG.to_le_bytes());
+    put(14, 8, &PF_SIG.to_le_bytes());
+    put(17, 0, b"PREFULT-SEND-OK!");
+    put(18, 0, &(hd as u32).to_le_bytes());
+    put(21, 0, &256u64.to_le_bytes());
+    put(21, 8, &4u64.to_le_bytes());
+    put(26, 0, b"m2");
+    put(26, 64, b"m3");
+    put(29, 0, &[0u8; 56]); // sched_attr：保留字节须零，只置 size 与 version
+    put(29, 0, &56u32.to_le_bytes());
+    put(29, 4, &1u16.to_le_bytes());
+    put(30, 0, &56u32.to_le_bytes());
+    put(33, 0, &[0u8; 32]);
+    put(35, 0, &[0u8; 16]);
+    put(41, 0, &0x1000u64.to_le_bytes());
+    put(42, 0, &0x4_0000u64.to_le_bytes());
+    {
+        let idle = crate::user::user_pf_idle_code();
+        assert!(idle.len() <= 128, "prefault_kt: 孙进程空转体超 128 字节");
+        put(43, 0, idle);
+    }
+    write_vmo(h_src, 0, &src);
+    // ④ 线程、pager 静态、起 pager。
+    // SAFETY: svc 同步异常；O 为本函数私有静态。
+    unsafe { O[0] = 0 };
+    assert_eq!(svc4(NR_THREAD_CREATE as u64, hp as u64, 0, o), 0, "prefault_kt: thread_create");
+    let th = unsafe { O[0] } as u32;
+    {
+        use core::sync::atomic::Ordering;
+        PF_DVF.store(vmo_ref(h_dvf).as_ptr() as usize, Ordering::Relaxed);
+        PF_DVZ.store(vmo_ref(h_dvz).as_ptr() as usize, Ordering::Relaxed);
+        PF_SV.store(vmo_ref(h_src).as_ptr() as usize, Ordering::Relaxed);
+        PF_DVR.store(vmo_ref(h_dvr).as_ptr() as usize, Ordering::Relaxed);
+        PF_SUPPLIED.store(0, Ordering::Relaxed);
+        PF_RETRIED.store(0, Ordering::Relaxed);
+        PF_DONE.store(false, Ordering::Relaxed);
+    }
+    hal::disable_irq();
+    berry_sched::spawn(task_prefault_pager, 0, b"kt_pf_pager");
+    hal::enable_irq();
+    // ⑤ 起子进程，等它退出（帽 60 秒：看门狗形要在槽键上真等满 30 秒）。
+    assert_eq!(svc6(NR_PROCESS_START as u64, hp as u64, th as u64, 0x1000, 0x8000, 0, 0), 0, "prefault_kt: process_start");
+    // SAFETY: 同上。
+    unsafe { O[0] = 0 };
+    assert_eq!(svc4(NR_CLOCK_READ as u64, 0, o, 0), 0, "prefault_kt: clock_read");
+    let deadline = unsafe { O[0] } + 60_000_000_000;
+    let wr = svc5(NR_OBJECT_WAIT_ONE as u64, hp as u64, crate::handle::SIGNAL_TERMINATED, deadline, o + 24);
+    PF_DONE.store(true, core::sync::atomic::Ordering::Relaxed);
+    if wr != 0 {
+        hal::uart_puts(b"PREFAULT fail: child did not exit within 60s (wait rc=");
+        hal::uart_put_dec(wr as u64);
+        hal::uart_puts(b")\n");
+        panic!("prefault_kt: 子进程 60 秒内没退出（pager 没供上页，或执行器卡住）");
+    }
+    // ⑥ 读回：每行返回值、若干页内容。页缓冲走静态：协调任务是内核任务，栈只有 16 KiB，页大小的局部数组叠两个就满。
+    static mut RDBUF: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
+    let rdbuf: &mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(RDBUF) };
+    /// 读一页；返回 `false` = VMO 里没有这一页的已提交帧（从没供上）——数据核对对没供上的页不许过，缓冲当整页零只为让汇总行照打再 panic。
+    fn rd(vmo: &crate::vmo::Vmo, off: usize, buf: &mut [u8]) -> bool {
+        match vmo.read(off, buf) {
+            Ok(()) => true,
+            Err(_) => {
+                buf.fill(0);
+                false
+            }
+        }
+    }
+    fn u64at(buf: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+    }
+    fn u32at(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    }
+    let tinted = |buf: &[u8], i: usize, n: usize| buf[..n].iter().any(|&b| b != (0xC0u8.wrapping_add(i as u8)).max(1));
+    let mut red = 0u32;
+    fn check(red: &mut u32, what: &'static [u8], ok: bool) {
+        if !ok {
+            *red += 1;
+            hal::uart_puts(b"PREFAULT data ");
+            hal::uart_puts(what);
+            hal::uart_puts(b"\n");
+        }
+    }
+    // SAFETY: 句柄在引导表里钉着对象（ktest 语境单写者）。
+    let (dvf, dvz, ddata) = unsafe {
+        (
+            (*vmo_ref(h_dvf).as_ptr()).obj.as_vmo().unwrap(),
+            (*vmo_ref(h_dvz).as_ptr()).obj.as_vmo().unwrap(),
+            (*vmo_ref(h_data).as_ptr()).obj.as_vmo().unwrap(),
+        )
+    };
+    let dsrc_ok = rd(ddata, 0, rdbuf);
+    let mut suspend_rc = i64::MIN;
+    for (i, r) in rows[..nrow].iter().enumerate() {
+        let rc = if dsrc_ok { i64::from_le_bytes(rdbuf[i * 64 + 56..i * 64 + 64].try_into().unwrap()) } else { i64::MIN };
+        if r.nr == 0x3E && r.want == 0 {
+            suspend_rc = rc;
+        }
+        // 遥测 klog 快照可以是 0 字节（环读窗不稳时诚实空）——返回值非负即过；冻结在双核形下允许 -EBUSY（目标线程
+        // 正在别核的系统调用窗里）——这一行的出参就落不下，计数单列。
+        let ok = rc == r.want
+            || (r.nr == 0x84 && r.want == 0 && rc >= 0)
+            || (r.nr == 0x3E && rc == crate::abi_gen::ERR_BUSY as i64);
+        if !ok {
+            red += 1;
+            hal::uart_puts(b"PREFAULT row ");
+            hal::uart_put_dec(i as u64);
+            hal::uart_puts(b" ");
+            hal::uart_puts(r.name);
+            hal::uart_puts(b" nr=0x");
+            hal::uart_put_hex64(r.nr);
+            hal::uart_puts(b" rc=");
+            hal::uart_put_dec(rc as u64);
+            hal::uart_puts(b" want=");
+            hal::uart_put_dec(r.want as u64);
+            hal::uart_puts(b"\n");
+        }
+    }
+    // 每条数据核对都带「这一页供上了」：没供上的页（读不出、当整页零）核对必红，不许被 `!= 底色` 或 `!= 0` 这类谓词空判放过。
+    let s = rd(dvf, 0, rdbuf);
+    check(&mut red, b"channel_create out0", s && u32at(rdbuf, 0) as u64 == snd);
+    check(&mut red, b"channel_create out1", s && u32at(rdbuf, 8) as u64 == rcv);
+    let s = rd(dvf, PAGE_SIZE, rdbuf);
+    check(&mut red, b"event_create out", s && u32at(rdbuf, 0) as u64 == ev);
+    check(&mut red, b"event_create#2 out", s && u32at(rdbuf, 16) as u64 == ev2);
+    let s = rd(dvf, 2 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"vmo_create out", s && u32at(rdbuf, 0) as u64 == hv);
+    let s3 = rd(dvf, 3 * PAGE_SIZE, rdbuf);
+    let mut head = [0u8; 16];
+    head.copy_from_slice(&rdbuf[..16]);
+    let s = rd(dvf, 4 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"vmo_write to vmo_read round trip", s3 && s && rdbuf[..16] == head);
+    let s = rd(dvf, 5 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"vmo_get_size out", s && u64at(rdbuf, 0) == PAGE_SIZE as u64);
+    let s = rd(dvf, 6 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"vmo_get_phys out", s && u64at(rdbuf, 0) != 0);
+    let s = rd(dvf, 7 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"clock_read out", s && u64at(rdbuf, 0) > 0);
+    let s = rd(dvf, 9 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"handle_duplicate out", s && u32at(rdbuf, 0) as u64 == hd);
+    let s = rd(dvf, 10 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"handle_replace out", s && u32at(rdbuf, 0) as u64 == ev3);
+    let s = rd(dvf, 11 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"wait_one miss observed cleared", s && u64at(rdbuf, 0) == 0);
+    let s = rd(dvf, 12 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"wait_one hit observed", s && u64at(rdbuf, 0) == PF_SIG);
+    let s = rd(dvf, 15 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"wait_many idx", s && u64at(rdbuf, 0) == 0);
+    let s = rd(dvf, 16 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"wait_many observed", s && u64at(rdbuf, 0) == PF_SIG);
+    let s = rd(dvf, 20 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"channel_recv bytes", s && &rdbuf[..16] == b"PREFULT-SEND-OK!");
+    let s = rd(dvf, 21 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"channel_recv nbytes", s && u64at(rdbuf, 0) == 16);
+    check(&mut red, b"channel_recv nhandles", s && u64at(rdbuf, 8) == 1);
+    let s = rd(dvf, 22 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"channel_recv new handle", s && u32at(rdbuf, 0) as u64 == hvx);
+    let s = rd(dvf, 25 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"channel_recv_n n_recv", s && u64at(rdbuf, 0) == 2);
+    let s = rd(dvf, 23 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"channel_recv_n slot0", s && &rdbuf[16..18] == b"m2");
+    check(&mut red, b"channel_recv_n slot0 nbytes", s && u64at(rdbuf, 0) == 2);
+    check(&mut red, b"channel_recv_n slot1", s && &rdbuf[320..322] == b"m3");
+    let s = rd(dvf, 19 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"vmo_create#2 out", s && u32at(rdbuf, 0) as u64 == hv3);
+    let s = rd(dvf, 27 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"process_create outs", s && u32at(rdbuf, 0) as u64 == hpg && u32at(rdbuf, 8) as u64 == hvrg);
+    let s = rd(dvf, 28 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"thread_create out", s && u32at(rdbuf, 0) as u64 == thg);
+    let s = rd(dvf, 42 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"vmo_create(idle) out", s && u32at(rdbuf, 16) as u64 == hvidle);
+    let s = rd(dvf, 41 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"vmar_map vaddr out", s && u64at(rdbuf, 0) == 0x1000);
+    let s = rd(dvf, 30 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"sched_getattr version", s && u16::from_le_bytes([rdbuf[4], rdbuf[5]]) == 1 && u32at(rdbuf, 0) == 56);
+    let s = rd(dvf, 40 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"signal_take out", s && u64at(rdbuf, 0) == 0);
+    let s = rd(dvf, 32 * PAGE_SIZE, rdbuf);
+    // 冻结令牌：写进来的须是一个真令牌——既不是 0 也不是这一页源底色（0xE0 重复；没写令牌时页里留的就是它）；双核形 -EBUSY 落不下出参，跳过。
+    let tok = u32at(rdbuf, 0);
+    check(&mut red, b"process_suspend token", suspend_rc == crate::abi_gen::ERR_BUSY as i64 || (s && tok != 0 && tok != 0xE0E0_E0E0));
+    let s = rd(dvf, 31 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"process_get_exit_code out", s && u32at(rdbuf, 0) == 0);
+    let s = rd(dvf, 34 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"policy STATUS packed", s && tinted(rdbuf, 34, 24));
+    let s = rd(dvf, 39 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"cbox_drain out", s && u32at(rdbuf, 0) < 0x1_0000);
+    let cbox_need = u32at(rdbuf, 0);
+    // 遥测三臂与带缓冲的排液：页里不能再是源页的底色（内核写过），排液的头与出参自洽（12B 头 + 每条 104B）。
+    let s = rd(dvf, 45 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"telemetry rings wrote header", s && tinted(rdbuf, 45, 32));
+    let s = rd(dvf, 46 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"telemetry wsrc wrote header", s && tinted(rdbuf, 46, 40));
+    let s = rd(dvf, 47 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"telemetry procstat wrote header", s && tinted(rdbuf, 47, 40));
+    let s = rd(dvf, 49 * PAGE_SIZE, rdbuf);
+    let cbox_out = u32at(rdbuf, 0);
+    let s2 = rd(dvf, 48 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"cbox_drain(buf) header ver", s && s2 && u32at(rdbuf, 0) == crate::cbox::REC_VER as u32);
+    check(&mut red, b"cbox_drain(buf) length self-consistent", s && s2 && cbox_out == 12 + u32at(rdbuf, 8) * 104);
+    check(&mut red, b"cbox_drain(buf) same size as query", s && s2 && cbox_out == cbox_need);
+    let s = rd(dvz, 0, rdbuf);
+    check(&mut red, b"zero page clock_read", s && u64at(rdbuf, 0) > 0);
+    let s = rd(dvz, PAGE_SIZE, rdbuf);
+    check(&mut red, b"zero page (direct) clock_read", s && u64at(rdbuf, 0) > 0);
+    let s = rd(dvf, 42 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"vmar_allocate vaddr out", s && u64at(rdbuf, 0) == 0x4_0000);
+    check(&mut red, b"vmar_allocate child out", s && u32at(rdbuf, 8) != 0);
+    let s = rd(dvz, 2 * PAGE_SIZE, rdbuf);
+    check(&mut red, b"zero page clock_read after watchdog", s && u64at(rdbuf, 0) > 0);
+    // 睡死了看得见的两形：机读计数与串口点名行对账——看门狗恰到时一次、重试帽恰尽一次、pager 对「取而不供」页恰取了 16 次；走完后槽全放、深度回零。
+    let wd = crate::dpg::prefault_watchdog_fired();
+    let cap = crate::dpg::prefault_gave_up();
+    let retried = PF_RETRIED.load(core::sync::atomic::Ordering::Relaxed);
+    let (wd_asid, wd_far) = crate::dpg::prefault_watchdog_site();
+    let slot_armed = crate::dpg::ktest_slot_armed(wd_asid, wd_far);
+    check(&mut red, b"watchdog fired exactly once", wd == 1);
+    check(&mut red, b"retry cap gave up exactly once", cap == 1);
+    check(&mut red, b"pager took the retry-cap page 16 times", retried == 16);
+    check(&mut red, b"watchdog released its request slot", wd == 1 && !slot_armed && wd_far == PF_D);
+    // 入表中途失败的回滚（recv_consume_one 直接形）：第 2 枚令牌入表失败 → 第 1 枚已入表的须取回、消息原样回队首；再收两枚都入表、关掉后表空。
+    let rollback_ok = prefault_recv_rollback_check(t);
+    check(&mut red, b"recv rollback on mid-insert failure", rollback_ok);
+    let supplied = PF_SUPPLIED.load(core::sync::atomic::Ordering::Relaxed);
+    hal::uart_puts(b"PREFAULT ");
+    hal::uart_puts(if red == 0 { b"ok" } else { b"FAIL" });
+    hal::uart_puts(b" rows=");
+    hal::uart_put_dec(nrow as u64);
+    hal::uart_puts(b" red=");
+    hal::uart_put_dec(red as u64);
+    hal::uart_puts(b" supplied=");
+    hal::uart_put_dec(supplied as u64);
+    hal::uart_puts(b" wd=");
+    hal::uart_put_dec(wd as u64);
+    hal::uart_puts(b" cap=");
+    hal::uart_put_dec(cap as u64);
+    hal::uart_puts(b"\n");
+    assert!(red == 0, "prefault_kt: {} 行读数不合（入口预缺页没把缓冲页供上，看门狗或重试帽没走通，回滚没复原，或行表与处理函数漂移）", red);
+    berry_sched::exit_current()
+}
+
+/// `channel_recv` 令牌入表中途失败的回滚钉板（EL1 直调 `syscall::ktest_recv_consume_one`）：一条带两枚 Event 令牌的消息，接收方是一张空表；注入「第 2 次 `insert_ref` 失败」——第 1 枚已入表的新句柄必须被取回（回滚传空切片的旧码会把它留在表里又随消息回到队列，同一引用两处持有），消息原样回到队首、两枚令牌还是原来的对象；撤掉注入再收一次，两枚都入表且是原对象，关掉后表空。`t` 是引导表（建通道与 Event 用）。
+fn prefault_recv_rollback_check(t: &mut crate::handle::HandleTable) -> bool {
+    use berry_hal_aarch64 as hal;
+    use crate::handle::{HandleTable, ObjType};
+    use crate::syscall::*;
+    // 出参槽（内核静态，EL1 调用方走高半直映区）。
+    static mut O: [u64; 2] = [0; 2];
+    static mut HND_IN: [u32; 2] = [0; 2];
+    static mut RB_BYTES: [u8; 16] = [0; 16];
+    static mut RB_HND: [u8; 8] = [0; 8];
+    static mut RB_NB: u64 = 0;
+    static mut RB_NH: u64 = 0;
+    let o = core::ptr::addr_of_mut!(O) as u64;
+    // SAFETY: svc 同步异常；三个静态为本函数私有、单核禁切内读写。
+    unsafe { O = [0; 2] };
+    if svc6(NR_CHANNEL_CREATE as u64, 0, o, o + 8, 0, 0, 0) != 0 {
+        return false;
+    }
+    let (ha, hb) = ((unsafe { O[0] }) as u32, (unsafe { O[1] }) as u32);
+    let mk = || -> u32 {
+        // SAFETY: 同上。
+        unsafe { O[0] = 0 };
+        assert_eq!(svc6(NR_EVENT_CREATE as u64, 0, o, 0, 0, 0, 0), 0, "recv_rollback: event_create");
+        (unsafe { O[0] }) as u32
+    };
+    let (he0, he1) = (mk(), mk());
+    // 句柄权利不设门（Event 句柄的权利集里没有 READ）：这里只要对象本体。
+    let obj_of = |h: u32| t.get_raw(h, ObjType::Event, 0).expect("recv_rollback: 取 Event 本体").0;
+    let (e0, e1) = (obj_of(he0), obj_of(he1));
+    let hb_ptr = t.get_raw(hb, ObjType::Channel, 0).expect("recv_rollback: 取接收端点").0;
+    // 两枚句柄随一条零字节消息发到 hb 的队列（令牌 take 出引导表、进消息）。
+    // SAFETY: HND_IN 私有静态；svc 同步异常。
+    unsafe { HND_IN = [he0, he1] };
+    let hi = core::ptr::addr_of_mut!(HND_IN) as u64;
+    if svc6(NR_CHANNEL_SEND as u64, ha as u64, 0, 0, hi, 2, 0) != 0 {
+        return false;
+    }
+    let (bytes, handles, nbytesp, nhandlesp) = (
+        core::ptr::addr_of_mut!(RB_BYTES) as u64,
+        core::ptr::addr_of_mut!(RB_HND) as u64,
+        core::ptr::addr_of_mut!(RB_NB) as u64,
+        core::ptr::addr_of_mut!(RB_NH) as u64,
+    );
+    // SAFETY: hb_ptr 是引导表钉着的活对象（本函数期间不关它）；端点本体经裸指针取，不经表借用。
+    macro_rules! endp_mut {
+        () => {
+            unsafe { (*hb_ptr.as_ptr()).obj.as_channel_mut().expect("recv_rollback: 端点本体") }
+        };
+    }
+    // SAFETY: 同上，只读。
+    macro_rules! qlen {
+        () => {
+            unsafe { (*hb_ptr.as_ptr()).obj.as_channel().expect("recv_rollback: 端点本体").qlen() }
+        };
+    }
+    // SAFETY: 同上，只读队首。
+    macro_rules! front_ok {
+        ($f:expr) => {
+            unsafe { (*hb_ptr.as_ptr()).obj.as_channel().and_then(|e| e.front()).map($f).unwrap_or(false) }
+        };
+    }
+    if qlen!() != 1 {
+        return false;
+    }
+    // 第一次：注入第 2 次 insert_ref 失败。
+    let mut tbl = HandleTable::new();
+    crate::handle::KT_INSERT_REF_FAIL_AT.store(2, core::sync::atomic::Ordering::Relaxed);
+    let msg = endp_mut!().pop();
+    let r1 = ktest_recv_consume_one(&mut tbl, hb_ptr, msg, bytes, handles, nbytesp, nhandlesp);
+    crate::handle::KT_INSERT_REF_FAIL_AT.store(0, core::sync::atomic::Ordering::Relaxed);
+    if r1 != Err(crate::abi_gen::ERR_NO_MEMORY) {
+        hal::uart_puts(b"PREFAULT data recv rollback: first consume did not fail with -ENOMEM\n");
+        return false;
+    }
+    // 回滚后：表里不得留下第 1 枚已入表的新句柄（空表第一次入表拿槽 1、代号 1 = 0x0001_0001）。
+    let leaked = tbl.get_raw(0x0001_0001, ObjType::Event, 0).is_ok();
+    // 消息原样回到队首：一条、两枚令牌、还是原来的两个对象、零字节。
+    let front = qlen!() == 1 && front_ok!(|m: &crate::channel::Message| m.nhandles == 2 && m.handles[0].0 == e0 && m.handles[1].0 == e1 && m.nbytes == 0);
+    // 第二次：撤掉注入再收——两枚都入表、新值有效、是原对象；关掉后表空、两值作废。
+    let msg = endp_mut!().pop();
+    let r2 = ktest_recv_consume_one(&mut tbl, hb_ptr, msg, bytes, handles, nbytesp, nhandlesp);
+    let ok2 = if r2.is_ok() {
+        // SAFETY: 私有静态，消费尾段刚写过；按值拷出（不经引用）。
+        let (h0, h1, nb, nh) = unsafe {
+            let hnd = *core::ptr::addr_of!(RB_HND);
+            (
+                u32::from_le_bytes(hnd[0..4].try_into().unwrap()),
+                u32::from_le_bytes(hnd[4..8].try_into().unwrap()),
+                RB_NB,
+                RB_NH,
+            )
+        };
+        let p0 = tbl.get_raw(h0, ObjType::Event, 0).map(|(p, _)| p == e0).unwrap_or(false);
+        let p1 = tbl.get_raw(h1, ObjType::Event, 0).map(|(p, _)| p == e1).unwrap_or(false);
+        let distinct = h0 != h1 && h0 != 0 && h1 != 0;
+        let closed = tbl.close(h0).is_ok() && tbl.close(h1).is_ok();
+        let gone = tbl.get_raw(h0, ObjType::Event, 0).is_err() && tbl.get_raw(h1, ObjType::Event, 0).is_err();
+        p0 && p1 && distinct && closed && gone && qlen!() == 0 && nb == 0 && nh == 2
+    } else {
+        false
+    };
+    let ok = !leaked && front && ok2;
+    if !ok {
+        hal::uart_puts(b"PREFAULT data recv rollback detail: leaked=");
+        hal::uart_puts(if leaked { b"1" } else { b"0" });
+        hal::uart_puts(b" front_ok=");
+        hal::uart_puts(if front { b"1" } else { b"0" });
+        hal::uart_puts(b" second_ok=");
+        hal::uart_puts(if ok2 { b"1" } else { b"0" });
+        hal::uart_puts(b"\n");
+    }
+    ok
+}
+
+/// 页表帧回收刀（K1a）钉板：地址空间死亡后 L1 根帧与 L2/L3 中间表帧归还
+/// 伙伴分配器、ASID 同点放号（`vmar.rs` 模块头 I1 到 I6）。四段 PT1 到 PT4
+/// （PT3 另带 a 臂：本核脱离）。
+///
+/// 纪律：末位新号（ktest done 前）；静默执法（fail = panic 停机冒烟自然红，
+/// 零输出行保 boot 相逐行零漂移）；sched::init 前跑——单核、`par_enabled()`
+/// 假，I3 判据只看本核镜像，「有核仍钉着本树号」的延迟队列形态由 PT3 用
+/// 「空表载本树号」手工造出。每条断言旁注「守住的性质被怎样破坏时会红」
+/// ——从未执行的测试不是防线。
+///
+/// 水位口径：断言窗内只许出现还帧。窗口起点取在该段一切建对象、建表的堆
+/// 分配之后——小对象堆页可能新占伙伴帧，进窗即噪声；小对象页永不还伙伴
+/// （heap.rs 模块头），故窗内的析构不引入反向噪声。
+fn test_pt_tree() {
+    use crate::aspace::{
+        alloc_asid, asid_active_count, asid_force_near_roll, free_asid, try_alloc_asid,
+    };
+    use crate::vmar::{pt_dead_trees_len, pt_dead_trees_sweep, pt_tree_defer_overflow, Perm, Vmar, VmarError};
+    use crate::vmo::Vmo;
+    use berry_mm::va::PAGE_SIZE;
+
+    /// 三层走查数表（独立于 Vmar 对象与账本的口径）：经直映逐槽读 L1、L2，
+    /// 数有效表描述符（bit1 置位的 next-table 形态）。返回（L2 数、L3 数）。
+    /// 调用方保证树帧均在账未还。
+    fn pt_count_tables(l1_pa: usize) -> (usize, usize) {
+        const ADDR: u64 = 0x0000_FFFF_FFFF_F000;
+        fn rd(pa: usize, i: usize) -> u64 {
+            // SAFETY: 只读页表槽；`pa` 为在账表帧（上方调用方契约），`i < 512`
+            // 落在 4KiB 帧内。
+            unsafe { (phys_to_virt(pa) as *const u64).add(i).read_volatile() }
+        }
+        let (mut l2, mut l3) = (0usize, 0usize);
+        for i in 0..512 {
+            let e0 = rd(l1_pa, i);
+            if e0 & 0b11 != 0b11 {
+                continue;
+            }
+            let l2_pa = (e0 & ADDR) as usize;
+            l2 += 1;
+            for j in 0..512 {
+                if rd(l2_pa, j) & 0b11 == 0b11 {
+                    l3 += 1;
+                }
+            }
+        }
+        (l2, l3)
+    }
+
+    // 全程快照：四段做完须与入口逐项相等（零帧、零号、零槽泄漏）。
+    let (q0, ov0, n0) = (pt_dead_trees_len(), pt_tree_defer_overflow(), asid_active_count());
+
+    // ---- PT1：账本对拍与单核即时归还 ----
+    // 四个 VA 落点：0x1000 与 0x9000 同一 2MiB 段（同一张 L3）、0x20_0000 另
+    // 一段（另一张 L3，同一张 L2）、0x5600_0000 另一 1GiB（另一张 L2、另一张
+    // L3）→ L2 两张、L3 三张，账本 5 帧，加 L1 共 6 帧。
+    let mut vmo1 = Vmo::create(PAGE_SIZE).expect("PT：PT1 建 VMO（可信语境）");
+    vmo1.commit(crate::mm::frames(), 0, PAGE_SIZE)
+        .expect("PT：PT1 commit");
+    let asid1 = alloc_asid();
+    // 红：取号未入位图在用集（分配器记账面坏——后续「放回」对拍失去基准）。
+    assert_eq!(asid_active_count(), n0 + 1, "PT1：取号后在用 ASID 数须加 1");
+    let mut root1 = Vmar::new_root(crate::mm::frames(), asid1)
+        .expect("PT：PT1 建 root Vmar（可信语境）");
+    let l1_1 = root1.ttbr0_pa();
+    for &va in &[0x1000usize, 0x9000, 0x20_0000, 0x5600_0000] {
+        root1
+            .map(crate::mm::frames(), &mut vmo1, va, 0, PAGE_SIZE, Perm::Rw)
+            .expect("PT：PT1 map");
+    }
+    // 红：走查口径本身写错（把叶描述符或无效槽数成表）——后续账本对拍失去意义。
+    assert_eq!(
+        pt_count_tables(l1_1),
+        (2, 3),
+        "PT1：三层走查须数出 2 张 L2 加 3 张 L3（VA 跨 2MiB 段界与 1GiB 槽界）"
+    );
+    // 红：next_table 漏记账本（账本长度小于走查数）或重复入账（大于）——
+    // 归还时前者漏还帧、后者把同一帧还两次。
+    assert_eq!(
+        root1.table_frames(),
+        5,
+        "PT1：账本长度须等于走查数出的中间表数（2 加 3）"
+    );
+    let wm1 = crate::mm::allocated_pages();
+    drop(root1);
+    // 红：表树帧不回收（差 0）；少还一张（差 1 到 5）；多还（差大于 6——
+    // 把仍在用的帧或 L1 重复还了）。单核即时路径：本核在内核空表上、无核
+    // 钉着本树号，Drop 内即还，不得进延迟队列。
+    assert_eq!(
+        wm1 - crate::mm::allocated_pages(),
+        6,
+        "PT1：drop 后整树 6 帧（L1 加 2 张 L2 加 3 张 L3）须即时全还"
+    );
+    // 红：号未放（帧还了号漏了——分配器永久少号）。放号不得早于帧的对照在
+    // PT2（子活过根）与 PT3（仍被钉着）。
+    assert_eq!(asid_active_count(), n0, "PT1：drop 后 ASID 须放回（与还帧同点）");
+    // 红：I3 判据误判本核为钉着（例如把内核空表的 0 号或陈旧镜像当命中）。
+    assert_eq!(pt_dead_trees_len(), q0, "PT1：无核钉着本树号，不得进延迟队列");
+    drop(vmo1);
+    // 红：Vmar::Drop 的 untrack 没做（mapcnt 不归零，Vmo::Drop 拒还数据页）。
+    assert_eq!(
+        wm1 - crate::mm::allocated_pages(),
+        7,
+        "PT1：VMO drop 后数据页随还——水位回基线"
+    );
+
+    // ---- PT2：子活过根——死亡门与末持有者归还 ----
+    let mut vmo2 = Vmo::create(PAGE_SIZE).expect("PT：PT2 建 VMO（可信语境）");
+    vmo2.commit(crate::mm::frames(), 0, PAGE_SIZE)
+        .expect("PT：PT2 commit");
+    let mut dv2 = Vmo::create_demand(PAGE_SIZE).expect("PT：PT2 建 demand VMO（可信语境）");
+    let asid2 = alloc_asid();
+    let n2 = asid_active_count();
+    let mut root2 = Vmar::new_root(crate::mm::frames(), asid2)
+        .expect("PT：PT2 建 root Vmar（可信语境）");
+    let mut child2 = root2
+        .allocate(0x20_0000, 2 * PAGE_SIZE)
+        .expect("PT：PT2 allocate 子 Vmar");
+    child2
+        .map(crate::mm::frames(), &mut vmo2, 0x20_0000, 0, PAGE_SIZE, Perm::Rw)
+        .expect("PT：PT2 子 map");
+    let wm2 = crate::mm::allocated_pages();
+    drop(root2);
+    // 红：根 Drop 无视活着的子直接还帧（旧形「限根」归还——子此后的任何
+    // 走查都落在已易主帧上）；或根 Drop 先放号（子仍持该号）。
+    assert_eq!(
+        crate::mm::allocated_pages(),
+        wm2,
+        "PT2：根死后子仍活——表帧不得还（末持有者判定）"
+    );
+    assert_eq!(asid_active_count(), n2, "PT2：根死后子仍活——ASID 不得放（I5 同点）");
+    assert_eq!(pt_dead_trees_len(), q0, "PT2：树仍有活持有者——不进延迟队列");
+    // 死亡门：子对已拆表树的每个写入口都须拒 Dead 且零副作用。红：任一入口
+    // 漏判——map/map_demand/allocate 会往 regions 写、supply_page 会 commit
+    // 出帧，unmap/protect 会对已归还（可能已易主的）帧落笔。
+    assert_eq!(
+        child2.map(crate::mm::frames(), &mut vmo2, 0x20_1000, 0, PAGE_SIZE, Perm::Rw),
+        Err(VmarError::Dead),
+        "PT2：死树上 map 须拒 Dead"
+    );
+    // 本例无门时会成功（区间未占、demand 后备合法）——区分「门在」与「别的校验碰巧拒」。
+    assert_eq!(
+        child2.map_demand(&mut dv2, 0x20_1000, 0, PAGE_SIZE, Perm::Rw),
+        Err(VmarError::Dead),
+        "PT2：死树上 map_demand 须拒 Dead"
+    );
+    assert_eq!(
+        child2.unmap(0x20_0000, PAGE_SIZE),
+        Err(VmarError::Dead),
+        "PT2：死树上 unmap 须拒 Dead"
+    );
+    assert_eq!(
+        child2.protect(0x20_0000, PAGE_SIZE, Perm::Ro),
+        Err(VmarError::Dead),
+        "PT2：死树上 protect 须拒 Dead"
+    );
+    assert_eq!(
+        child2.allocate(0x20_1000, PAGE_SIZE).err(),
+        Some(VmarError::Dead),
+        "PT2：死树上 allocate 须拒 Dead"
+    );
+    // 本例无门时是 NotMapped（该 VA 非 demand 区间）——区分门在前。
+    assert_eq!(
+        child2.supply_page_global(0x20_0000),
+        Err(VmarError::Dead),
+        "PT2：死树上 supply_page_global 须拒 Dead（早于 commit 与取帧，零副作用）"
+    );
+    // 红：任一被拒入口在拒之前已有副作用（map/allocate 写 regions、
+    // supply_page_global 出帧、unmap/protect 改叶或改 mapcnt）——门没排在一切
+    // 副作用之前。
+    assert_eq!(crate::mm::allocated_pages(), wm2, "PT2：死亡门须零副作用（水位不动）");
+    drop(child2);
+    // 红：末持有者（子）Drop 不还帧（I1 的「末持有者」只认根）；少还。
+    // 树 = L1 加一张 L2（L1 槽 0）加一张 L3。
+    assert_eq!(
+        wm2 - crate::mm::allocated_pages(),
+        3,
+        "PT2：末持有者（子）drop 后整树 3 帧须全还"
+    );
+    // 红：子末持有者 Drop 漏放号（旧形「限根放号」——子作末持有者时号永久泄漏）。
+    assert_eq!(asid_active_count(), n2 - 1, "PT2：末持有者 drop 后 ASID 须放回");
+    drop(vmo2);
+    // 红：子 Drop 在树已死路径下漏 untrack（mapcnt 不归零，数据页永不还）。
+    assert_eq!(
+        wm2 - crate::mm::allocated_pages(),
+        4,
+        "PT2：子 Drop 的 untrack 须使 VMO 数据页随 VMO drop 归还"
+    );
+    drop(dv2);
+
+    // ---- PT3a：本核脱离（I3 的本核侧保证）----
+    // 造形：本树就在本核 TTBR0 上——溢出同步回退的垂死任务仍是当前任务的同款
+    // 形态。Drop 须先把本核换回内核空表再归还；不脱离则 I3 判得「仍被钉着」，
+    // 帧进延迟队列、号不放。
+    let asid3a = alloc_asid();
+    let n3a = asid_active_count();
+    let root3a = Vmar::new_root(crate::mm::frames(), asid3a)
+        .expect("PT：PT3a 建 root Vmar（可信语境）");
+    let l1_3a = root3a.ttbr0_pa();
+    root3a.activate();
+    // 红：装配前提不成立（TTBR0 读值掩码或激活面坏）——后两条断言失去意义。
+    assert_eq!(
+        berry_hal_aarch64::current_ttbr0_pa(),
+        l1_3a,
+        "PT3a：装配前提——本核 TTBR0 须在本树上"
+    );
+    let wm3a = crate::mm::allocated_pages();
+    drop(root3a);
+    // 红：拆树步漏做本核脱离（帧已还而 TTBR0 仍指向已易主帧——此后任何低半
+    // 走查都是野翻译；帧本已还所以「进延迟队列」那支救不了它）。
+    assert_ne!(
+        berry_hal_aarch64::current_ttbr0_pa(),
+        l1_3a,
+        "PT3a：Drop 须把本核 TTBR0 换离本树"
+    );
+    // 红：脱离没做在 I3 判定之前（帧滞留延迟队列、差 0）；或脱离后仍多还少还。
+    assert_eq!(
+        wm3a - crate::mm::allocated_pages(),
+        1,
+        "PT3a：本核脱离后 I3 满足——L1 帧须即时归还"
+    );
+    assert_eq!(pt_dead_trees_len(), q0, "PT3a：本核已脱离——不得进延迟队列");
+    assert_eq!(asid_active_count(), n3a - 1, "PT3a：即时归还须同点放号");
+
+    // ---- PT3：延迟队列——真走排水点 ----
+    // 造形：本核 TTBR0 载内核空表、ASID 填本树号——`current_ttbr0_pa()` 不
+    // 等于 l1_pa（拆树步的本核脱离不触发），而镜像 `ACTIVE_CPU_ASID[0]`
+    // 等于本树号：等价于「对核仍钉着本树号」的 I3 不满足形态。
+    let asid3 = alloc_asid();
+    let n3 = asid_active_count();
+    let root3 = Vmar::new_root(crate::mm::frames(), asid3)
+        .expect("PT：PT3 建 root Vmar（可信语境）");
+    let wm3 = crate::mm::allocated_pages();
+    berry_hal_aarch64::activate_aspace(0, asid3);
+    drop(root3);
+    // 红：I3 判据失效（仍被钉着却就地还帧——钉着的核此后走查已易主帧）；
+    // 或未入队（帧与号凭空滞留，无人再还）。
+    assert_eq!(
+        crate::mm::allocated_pages(),
+        wm3,
+        "PT3：本树号仍被钉着——Drop（含其尾排水点）不得还帧"
+    );
+    assert_eq!(pt_dead_trees_len(), q0 + 1, "PT3：不满足 I3 须进延迟队列");
+    assert_eq!(asid_active_count(), n3, "PT3：帧未还则号不放（I5 同点）");
+    pt_dead_trees_sweep();
+    // 红：排水点不看 I3 直接清槽（SMP 下等于在别的核脚下还帧）。
+    assert_eq!(
+        crate::mm::allocated_pages(),
+        wm3,
+        "PT3：仍钉着时排水点不得还帧"
+    );
+    assert_eq!(pt_dead_trees_len(), q0 + 1, "PT3：仍钉着时排水点不得清槽");
+    berry_hal_aarch64::activate_aspace(0, 0);
+    pt_dead_trees_sweep();
+    // 红：换走 AS 后排水点仍不还（I3 判据把 0 号或不相关的镜像当命中——
+    // 槽永久滞留，下一棵同形死树多占一槽，直至溢出计数）。
+    assert_eq!(
+        wm3 - crate::mm::allocated_pages(),
+        1,
+        "PT3：换走 AS 后排水点须还 L1 帧"
+    );
+    assert_eq!(pt_dead_trees_len(), q0, "PT3：归还后槽须清");
+    assert_eq!(asid_active_count(), n3 - 1, "PT3：排水点还帧须同点放号");
+
+    // ---- PT4：放号恰一次——以重新取到同号为证 ----
+    // 分配器语义（`berry-asidface` `AsidState`）：`free` 只清位图位、不回退
+    // 游标；游标只前进，刚放的号小于游标，要到回卷后的前向扫描才再发放。
+    // 故用测试注入 `asid_force_near_roll`（smoke-smp asidroll 相同的现成钩
+    // 子）把游标推到顶：首次取号落顶号（真回卷），其后前向扫描自 1 起取
+    // 最低空闲号——循环取号直到取回本段放的号，非目标号即取即放（放掉的
+    // 号小于游标，本循环内不会再发，循环必止）。
+    let asid4 = alloc_asid();
+    let n4 = asid_active_count();
+    let root4 = Vmar::new_root(crate::mm::frames(), asid4)
+        .expect("PT：PT4 建 root Vmar（可信语境）");
+    drop(root4);
+    // 红：号未放（计数不减）——下方重取循环必然取不到目标号。
+    assert_eq!(asid_active_count(), n4 - 1, "PT4：末持有者 Drop 须放号（计数回落 1）");
+    asid_force_near_roll();
+    let mut got: Option<u16> = None;
+    for _ in 0..=(1usize << 16) {
+        let Some(x) = try_alloc_asid() else { break };
+        if x == asid4 {
+            got = Some(x);
+            break;
+        }
+        free_asid(x);
+    }
+    // 红：Drop 根本没放号（位图位仍占——回卷扫描永远跳过它，循环耗尽）。
+    assert_eq!(got, Some(asid4), "PT4：放掉的号须能被 try_alloc_asid 重新取到");
+    free_asid(asid4);
+
+    // 全程收口：零帧（各段水位已回基线）、零号、零槽、零溢出。红：任一段
+    // 的还帧或放号路径有单向泄漏。
+    assert_eq!(asid_active_count(), n0, "PT：四段做完在用 ASID 数须回入口值");
+    assert_eq!(pt_dead_trees_len(), q0, "PT：四段做完延迟队列须回入口值");
+    assert_eq!(pt_tree_defer_overflow(), ov0, "PT：四段不得触发延迟队列溢出");
+}
+
+/// 孤儿表钉板（跨表生命周期倒挂的零泄漏闭合，2026-11-24——内核第二段件 1；
+/// 机制全文见 `handle.rs`「孤儿表」节）。表主先死时仍被映射的 VMO 令牌进
+/// 孤儿表，其 Vmar 清账（末持有者 Drop 或 unmap）后由重扫放行还帧。四段：
+/// OR1 正向臂（子表持私有 VMO 且经 root Vmar 映射、父表持 root Vmar 的句柄
+/// 副本——子表先 drain，帧不还、令牌在孤儿表；父关副本后回基线）；OR2 反向
+/// 臂（映像与栈 VMO 的句柄在父表、映射在子空间——父表先 drain，子表后
+/// drain，回基线）；OR3 unmap 重扫点；OR4a 续接链臂（定长槽满后走堆上
+/// 续接链——令牌不丢、不计数，属主清账后照常放行）；OR4b 回落臂（强制续接
+/// 节点分配失败 → 回落旧泄漏处置并计数，不 panic）。
+///
+/// 纪律：末位新号（test_pt_tree 之后、ktest done 前）；静默执法（fail =
+/// panic 停机冒烟自然红，零输出行保 boot 相逐行零漂移）；sched::init 前
+/// 跑——单核屏蔽窗即孤儿表的互斥窗。水位口径同 test_pt_tree：窗口起点取
+/// 在建对象与建表之后，窗内只许出现还帧（小对象堆页不还伙伴，窗内的析构
+/// 不引入反向噪声）。每条断言旁注「守住的性质被怎样破坏时会红」。
+///
+/// 副本迁表的唯一合法形（四段共用）：`duplicate`（refs +1）→ `take`（令牌
+/// 出表）→ 对表 `insert_ref`——直接拿 `get_raw` 的指针去 `insert_ref` 会造
+/// 出「两槽共一枚引用」的账面，末了双放。
+fn test_orphan() {
+    use crate::aspace::asid_active_count;
+    use crate::handle::{
+        orphan_chain_len, orphan_len, orphan_overflow, HandleTable, KernelObj, ObjRef, ObjType,
+        RIGHT_MAP, RIGHT_READ, RIGHT_WRITE, RIGHTS_SAME, ORPHAN_SLOTS_CAP,
+    };
+    use crate::vmar::{Perm, Vmar};
+    use crate::vmo::Vmo;
+    use berry_mm::va::PAGE_SIZE;
+    use core::ptr::NonNull;
+
+    /// 落在 0x5600_0000（L1 槽 1）或低 2MiB 段（L1 槽 0）的单段映射，表树帧
+    /// 恒为 L1 加一张 L2 加一张 L3 = 3（F6 / PT1 同形）。
+    const PT3: usize = 3;
+
+    /// 把 `from` 表的句柄 `h` 复制一份到 `to` 表，返回 `to` 表里的新句柄。
+    fn copy_handle(from: &mut HandleTable, to: &mut HandleTable, h: u32) -> u32 {
+        let h2 = from.duplicate(h, RIGHTS_SAME).expect("OR：duplicate 副本");
+        let (obj, rights) = from.take(h2).expect("OR：take 副本令牌");
+        to.insert_ref(obj, rights).expect("OR：insert_ref 副本")
+    }
+
+    /// 在 `owner` 表的 root Vmar 句柄 `hv` 上映射一个新建的独体 VMO
+    /// （`npages` 页已提交），VMO 句柄落 `owner` 表。返回 VMO 句柄与其
+    /// ObjRef 指针（溢出臂的收尾要它）。
+    fn map_private(
+        owner: &mut HandleTable,
+        hv: u32,
+        va: usize,
+        npages: usize,
+    ) -> (u32, NonNull<ObjRef>) {
+        let mut vmo = Vmo::create(npages * PAGE_SIZE).expect("OR：建私有 VMO");
+        vmo.commit(crate::mm::frames(), 0, npages * PAGE_SIZE)
+            .expect("OR：commit 私有 VMO");
+        let ho = owner
+            .insert(
+                KernelObj::Vmo(vmo),
+                RIGHT_MAP | RIGHT_READ | RIGHT_WRITE,
+            )
+            .expect("OR：insert 私有 VMO");
+        let (ovr, _) = owner.get_raw(hv, ObjType::Vmar, 0).expect("OR：get root Vmar");
+        let (ovo, _) = owner.get_raw(ho, ObjType::Vmo, 0).expect("OR：get 私有 VMO");
+        // SAFETY: get_raw 门控后取本体；两对象互异（类型门控）无别名；ktest
+        // 单核屏蔽窗。VMO 已在表（Box 内地址稳定——Region.vmo 地址恒定契约）。
+        unsafe {
+            let vm = (*ovr.as_ptr()).obj.as_vmar_mut().unwrap();
+            let vo = (*ovo.as_ptr()).obj.as_vmo_mut().unwrap();
+            vm.map(
+                crate::mm::frames(),
+                vo,
+                va,
+                0,
+                npages * PAGE_SIZE,
+                Perm::UserRw,
+            )
+            .expect("OR：map 私有 VMO");
+        }
+        (ho, ovo)
+    }
+
+    /// 建 root Vmar 并以 `RIGHT_MAP` 放进 `t` 表，返回句柄。
+    fn new_root_in(t: &mut HandleTable) -> u32 {
+        let asid = crate::aspace::alloc_asid();
+        let root = Vmar::new_root(crate::mm::frames(), asid).expect("OR：建 root Vmar（可信语境）");
+        t.insert(KernelObj::Vmar(root), RIGHT_MAP).expect("OR：insert root Vmar")
+    }
+
+    let (o0, ov0, c0) = (orphan_len(), orphan_overflow(), orphan_chain_len());
+    let n0 = asid_active_count();
+
+    // ---- OR1：正向臂——子表先死，父关副本后回基线 ----
+    {
+        let (mut parent, mut child) = (HandleTable::new(), HandleTable::new());
+        let hv_p = new_root_in(&mut parent);
+        let hv_c = copy_handle(&mut parent, &mut child, hv_p);
+        let (_ho1, o1) = map_private(&mut child, hv_c, 0x5600_0000, 2);
+        let wm1 = crate::mm::allocated_pages();
+        // 子表先死（父留 root Vmar 副本到 reap——berry-exec 形）。
+        child.drain();
+        // 红：drain 仍丢令牌（旧泄漏臂——孤儿表不收，在册数不加）。
+        assert_eq!(orphan_len(), o0 + 1, "OR1：仍被映射的私有 VMO 令牌须移交孤儿表");
+        // 直证令牌没被吞：对象仍活、只剩移交出去的那一枚引用。执法在这里而
+        // 不在帧断言——映射中的 VMO 走 Drop 不还帧（`Vmo::drop` 只还 mapcnt
+        // 为 0 的页），「早放」不动水位；早放后这一读即是悬空读，读数必非 1
+        // 或当场崩。
+        // SAFETY: o1 活（孤儿表独占持有那一枚引用；上方在册数断言已过）；
+        // 只读；ktest 单核屏蔽窗。
+        assert_eq!(
+            unsafe { (*o1.as_ptr()).refcount() },
+            1,
+            "OR1：子表 drain 后孤儿令牌须仍活且仅孤儿表一枚引用"
+        );
+        assert_eq!(
+            crate::mm::allocated_pages(),
+            wm1,
+            "OR1：子表 drain 后帧未还（私有 VMO 仍被父持的 root Vmar 映射）"
+        );
+        assert_eq!(asid_active_count(), n0 + 1, "OR1：root Vmar 未死——ASID 不放");
+        parent.close(hv_p).expect("OR：OR1 父关 root Vmar 副本");
+        // 红：Vmar::Drop 尾漏重扫（孤儿滞留——帧不还、在册数不回落）；Drop
+        // 的 untrack 漏做（重扫判得仍被映射，同样不还）；少还（差小于 5）；
+        // 多还（差大于 5——把仍在册的帧或 L1 重复归还）。
+        assert_eq!(
+            wm1 - crate::mm::allocated_pages(),
+            2 + PT3,
+            "OR1：父关副本后 VMO 数据页 2 加表树帧 3 须全还"
+        );
+        assert_eq!(orphan_len(), o0, "OR1：放行后孤儿槽须清");
+        assert_eq!(asid_active_count(), n0, "OR1：末持有者 Drop 同点放 ASID");
+    }
+
+    // ---- OR2：反向臂——父表先死（映像与栈 VMO 的句柄在父表），子表后死 ----
+    {
+        let (mut parent, mut child) = (HandleTable::new(), HandleTable::new());
+        let hv_c = new_root_in(&mut child);
+        let hv_p = copy_handle(&mut child, &mut parent, hv_c);
+        let (_h_img, _) = map_private(&mut parent, hv_p, 0x1000, 2);
+        let (_h_stk, _) = map_private(&mut parent, hv_p, 0x7000, 1);
+        let wm2 = crate::mm::allocated_pages();
+        parent.drain();
+        // 红：父表的 drain 把映像/栈 VMO 当普通独体递减（对象先于子空间的
+        // Region 死——子此后清账解引用即悬空），或丢了令牌（孤儿表不收）。
+        assert_eq!(
+            crate::mm::allocated_pages(),
+            wm2,
+            "OR2：父表 drain 后帧未还（映像与栈 VMO 仍被子持的 root Vmar 映射）"
+        );
+        assert_eq!(orphan_len(), o0 + 2, "OR2：两枚仍被映射的 VMO 令牌须移交孤儿表");
+        child.drain();
+        // 红：子表 drain（root Vmar 末持有者 Drop）后不还（孤儿滞留）；少还。
+        assert_eq!(
+            wm2 - crate::mm::allocated_pages(),
+            2 + 1 + PT3,
+            "OR2：子表 drain 后映像 2 页加栈 1 页加表树帧 3 须全还"
+        );
+        assert_eq!(orphan_len(), o0, "OR2：放行后孤儿槽须清");
+        assert_eq!(asid_active_count(), n0, "OR2：末持有者 Drop 同点放 ASID");
+    }
+
+    // ---- OR3：unmap 重扫点——root Vmar 仍活，untrack 之后即放行 ----
+    {
+        let (mut parent, mut child) = (HandleTable::new(), HandleTable::new());
+        let hv_p = new_root_in(&mut parent);
+        let hv_c = copy_handle(&mut parent, &mut child, hv_p);
+        let (_ho3, _) = map_private(&mut child, hv_c, 0x5600_0000, 1);
+        let wm3 = crate::mm::allocated_pages();
+        child.drain();
+        assert_eq!(
+            crate::mm::allocated_pages(),
+            wm3,
+            "OR3：子表 drain 后帧未还（VMO 仍被父持的 root Vmar 映射）"
+        );
+        assert_eq!(orphan_len(), o0 + 1, "OR3：仍被映射的私有 VMO 令牌须移交孤儿表");
+        // 父用副本 unmap：untrack 之后紧跟的重扫是这枚孤儿在 root Vmar 活着
+        // 时唯一等得到的放行点。
+        let (ovr, _) = parent.get_raw(hv_p, ObjType::Vmar, 0).expect("OR：OR3 get root Vmar");
+        // SAFETY: get_raw 门控后取本体；ktest 单核屏蔽窗。
+        let r = unsafe {
+            (*ovr.as_ptr())
+                .obj
+                .as_vmar_mut()
+                .unwrap()
+                .unmap(0x5600_0000, PAGE_SIZE)
+        };
+        r.expect("OR：OR3 unmap");
+        // 红：unmap 尾漏重扫（孤儿滞留——数据页不还、在册数不回落）。
+        // （「unmap 带 PT 锁去取 KL」的锁序面单核钉不住，归读码。）
+        assert_eq!(
+            wm3 - crate::mm::allocated_pages(),
+            1,
+            "OR3：unmap 的 untrack 之后重扫须放行孤儿（数据页 1 还；表树帧随 root Vmar 仍活不还）"
+        );
+        assert_eq!(orphan_len(), o0, "OR3：放行后孤儿槽须清");
+        parent.close(hv_p).expect("OR：OR3 父关 root Vmar 副本");
+        assert_eq!(
+            wm3 - crate::mm::allocated_pages(),
+            1 + PT3,
+            "OR3：父关副本后表树帧 3 须还——水位回基线"
+        );
+    }
+
+    // ---- OR4a：定长槽满——续接链接住其余孤儿，零泄漏、不计溢出 ----
+    {
+        // 128 枚填满定长槽，再加 CHAIN 枚落续接链（一张表可持 256 枚 VMO，
+        // 定长槽单独兜不住「单进程持满私有 VMO 后退出」）。VA = i × 页
+        // （i = 1..=128+CHAIN，同一张 L3）；drain 的 phase-2 按槽序处理。
+        const CHAIN: usize = 3;
+        let (mut parent, mut child) = (HandleTable::new(), HandleTable::new());
+        let hv_p = new_root_in(&mut parent);
+        let hv_c = copy_handle(&mut parent, &mut child, hv_p);
+        let mut o_chain_last = None;
+        for i in 1..=ORPHAN_SLOTS_CAP + CHAIN {
+            let (_h, o) = map_private(&mut child, hv_c, i * PAGE_SIZE, 1);
+            o_chain_last = Some(o);
+        }
+        let wm4 = crate::mm::allocated_pages();
+        child.drain();
+        // 红：续接链没接住（在册数不足 = 第 129 枚起永久泄漏）；或把接住
+        // 的那几枚也计成了溢出。
+        assert_eq!(
+            orphan_len(),
+            o0 + ORPHAN_SLOTS_CAP + CHAIN,
+            "OR4a：定长槽满后续接链须接住其余孤儿"
+        );
+        assert_eq!(orphan_chain_len(), c0 + CHAIN, "OR4a：续接链在册枚数");
+        // 直证链上令牌没被吞（末枚落在续接链上）：对象仍活、只剩链节点那一
+        // 枚引用。帧断言对「早放」恒绿（映射中的 VMO 走 Drop 不还帧），执法
+        // 在这一读。
+        // SAFETY: o_chain_last 活（续接链节点独占持有；上方两条在册数断言已
+        // 过）；只读；ktest 单核屏蔽窗。
+        assert_eq!(
+            unsafe { (*o_chain_last.expect("OR4a：循环至少跑一轮").as_ptr()).refcount() },
+            1,
+            "OR4a：续接链上的末枚令牌须仍活且仅链节点一枚引用"
+        );
+        assert_eq!(orphan_overflow(), ov0, "OR4a：续接链接住的不算溢出");
+        // 判范围不判等值。下界钉「入表不还帧」：水位不降（映射中的 VMO 不许
+        // 被早放）。上界的依据：drain 在这一窗内新分配 3 个续接链节点（各
+        // 16 字节的堆小对象），该尺寸级的空闲链恰空时 slab 向伙伴取页——本
+        // 窗的物理上限是 1 页；加 8 不是本窗的需要，是沿用下方 ret1 范围
+        // 断言的同一个余量（那里容的是关柄时 root Vmar 的 regions Vec 随析构
+        // 还帧）。代价：窗内瞬态多占 2 到 8 页在这里不红，持续多分配由 ret1
+        // 的下界兜。
+        let now4 = crate::mm::allocated_pages();
+        assert!(
+            (wm4..=wm4 + 8).contains(&now4),
+            "OR4a：入表不还帧（仍被映射）——水位 {wm4} → {now4}"
+        );
+        parent.close(hv_p).expect("OR：OR4a 父关 root Vmar 副本");
+        // 红：重扫只走定长槽、不走续接链（少还 CHAIN 页）；或链上节点放行
+        // 后未摘（在册数不回零）。判下界不判等值的理由见下方 OR4b（节点
+        // 是堆小对象，若恰需新开一张 slab 页，差值再少 1 页，仍落在余量内）。
+        let ret1 = wm4 - crate::mm::allocated_pages();
+        assert!(
+            (ORPHAN_SLOTS_CAP + CHAIN + PT3..=ORPHAN_SLOTS_CAP + CHAIN + PT3 + 8)
+                .contains(&ret1),
+            "OR4a：root Vmar 清账后定长槽加续接链的数据页与表树帧 3 须全还（实还 {ret1}）"
+        );
+        assert_eq!(orphan_len(), o0, "OR4a：放行后孤儿表（含续接链）须回入口值");
+        assert_eq!(orphan_chain_len(), c0, "OR4a：续接链须清空");
+    }
+
+    // ---- OR4b：回落臂——续接链节点分配失败才回落旧泄漏处置并计数，不 panic ----
+    {
+        // 真实的内核堆耗尽在自测里无法稳定造形：测试注入强制「槽满即分配
+        // 失败」。128 枚填满定长槽，第 129 枚走回落臂；末插入者最后处理。
+        crate::handle::orphan_test_force_oom(true);
+        let (mut parent, mut child) = (HandleTable::new(), HandleTable::new());
+        let hv_p = new_root_in(&mut parent);
+        let hv_c = copy_handle(&mut parent, &mut child, hv_p);
+        for i in 1..=ORPHAN_SLOTS_CAP {
+            let (_h, _) = map_private(&mut child, hv_c, i * PAGE_SIZE, 1);
+        }
+        let (_h_last, o_last) = map_private(&mut child, hv_c, (ORPHAN_SLOTS_CAP + 1) * PAGE_SIZE, 1);
+        let wm4 = crate::mm::allocated_pages();
+        child.drain();
+        crate::handle::orphan_test_force_oom(false);
+        // 红：在册数不等于容量（入队提前停——扫描漏槽；或超过——位与体失配）。
+        assert_eq!(orphan_len(), o0 + ORPHAN_SLOTS_CAP, "OR4b：表满——在册数恰为容量");
+        // 红：回落不计数（泄漏不可观测）。
+        assert_eq!(orphan_overflow(), ov0 + 1, "OR4b：第 129 枚须计入溢出（不 panic）");
+        // 直证回落臂没有 release 仍被映射的令牌：对象仍活、refs 仍 1。这是
+        // 「回落臂误 release」的执法点——映射中的 VMO 走 Drop 不还帧，下一条
+        // 帧断言对早放恒绿，只钉「没多还」；早放后下面父关 root Vmar 的清账
+        // 即解引用已放对象（悬空写），所以执法必须落在清账之前。
+        // SAFETY: 回落臂未放时 o_last 活（refs 1）；早放时这一读是悬空读，
+        // 读数必非 1 或当场崩；只读；ktest 单核屏蔽窗。
+        assert_eq!(
+            unsafe { (*o_last.as_ptr()).refcount() },
+            1,
+            "OR4b：回落臂须原样保住仍被映射的令牌（refs 仍 1）"
+        );
+        // 红：回落臂把第 129 枚连页一起吞了以外的多还形态（帧在此刻就动）。
+        assert_eq!(
+            crate::mm::allocated_pages(),
+            wm4,
+            "OR4b：回落旧泄漏处置——不还帧（第 129 枚的 Region 仍指着它，对象保活）"
+        );
+        parent.close(hv_p).expect("OR：OR4b 父关 root Vmar 副本");
+        // 红：清账后表内 128 枚不全放行（重扫只放一部分——判据对多枚孤儿
+        // 非单调）；或少还。
+        // 判下界不判等值：root Vmar 自身的 `regions` Vec（129 项，超过堆小
+        // 对象阈值的整段分配直取伙伴帧）随 Vmar 析构一并归还——这不是泄漏
+        // 账，页数随 Region 尺寸与 Vec 增长策略浮动（首跑实测 4 页），故只
+        // 钉「至少全还」加上界余量（粗额多还 = 重复还帧）。「回落那枚仍
+        // 滞留」的精确判据在下方：测试侧放行它时恰多还 1 页。
+        let ret1 = wm4 - crate::mm::allocated_pages();
+        assert!(
+            (ORPHAN_SLOTS_CAP + PT3..=ORPHAN_SLOTS_CAP + PT3 + 8).contains(&ret1),
+            "OR4b：root Vmar 清账后表内 128 数据页加表树帧 3 须还（实还 {ret1}）"
+        );
+        assert_eq!(orphan_len(), o0, "OR4b：放行后孤儿表须空");
+        // 回落令牌的测试侧收尾：此刻它已无 Region 指着（root Vmar 已清
+        // 账），旧泄漏处置下它永远等不到 release——由测试扮演终局放行它，
+        // 使本段零残留（后续用例的绝对帧面不受影响）。
+        // SAFETY: map_private 存下的独体引用——child.drain 的回落臂未入表、
+        // refs 仍为 1（上方断言钉住）；此后本函数不再触该指针。
+        unsafe { ObjRef::release(o_last) };
+        // 恰多还 1 页：这枚的页此刻才落（早落 = 上面 ret1 的实还数会多 1
+        // 且这里为 0；没落 = 回落臂把令牌连页一起吞了）。
+        let ret2 = wm4 - crate::mm::allocated_pages();
+        assert_eq!(
+            ret2 - ret1,
+            1,
+            "OR4b：回落令牌放行后恰多还它的 1 数据页（先 {ret1} 后 {ret2}）"
+        );
+    }
+
+    // 全程收口：零号、零槽。溢出计数只增——OR4b 的那 1 次是刻意造形，此后恒
+    // 为入口值加 1，不是泄漏信号。
+    assert_eq!(orphan_len(), o0, "OR：四段做完孤儿表须回入口值");
+    assert_eq!(orphan_overflow(), ov0 + 1, "OR：溢出计数只增（OR4 的 1 次）");
+    assert_eq!(asid_active_count(), n0, "OR：四段做完在用 ASID 数须回入口值");
+}
+
+/// 创建侧排水助推钉板（内核第二段件 2，2026-11-24——`process::
+/// ht_drain_assist_below`）。根因面：忙核永不进 idle 时 HT_DRAINQ 的积压
+/// 永不排空，`PROCESS_LIVE` 把「已退出未排水」计成活进程，
+/// `sys_process_create` 顶帽假性 -ENOMEM。五段：DA1 直调面（按退出钩子同
+/// 形手工入队 N 条——`retain` 模拟运行钉住、`defer_ht_drain` 移交、父关
+/// process 句柄——助推按 limit 排到帽下即停、队列空零动作）；DA2 接线面
+/// （把活进程数堆到 `PROCESS_MAX`、队列有积压，再经 svc `process_create`：
+/// 帽检查之前的助推须先排一条放行）；DA3 挑排面（不可放行的死进程压在
+/// 可放行条目上面）；DA4 自表自引用面（「排了会归零」判据认出自表持自身
+/// Process 句柄的死进程，父另持引用的对照不被排）；DA5 满队列摘栈顶
+/// （队列灌到 `HT_DRAINQ_CAP`、栈顶可放行——不得越界）。静默执法；末位新
+/// 号；sched::init 前跑（ktest 单核屏蔽窗——助推守卫走「未持 KL 自取」臂）。
+///
+/// 水位口径：窗口起点取在该段一切对象建完之后（每个进程的表树帧 = L1
+/// 加 vDSO 的 L2 加 L3 = 3 帧），其后只许出现还帧——帧断言用「峰值减末
+/// 值」，建进程时的小对象堆页生长落在峰值之前，不入差值。
+fn test_drain_assist() {
+    /// DA2 分拍排空的防死循环帽（每拍至少排 1 条，队列至多 256 条）。
+    const HT_DRAINQ_CAP_BEATS: usize = 300;
+    use crate::abi_gen::{NR_HANDLE_CLOSE, NR_PROCESS_CREATE};
+    use crate::handle::{ObjType, orphan_len};
+    use crate::process::{
+        ht_drain_assist_below, ht_drainq_len, process_live, HT_DRAINQ_CAP, HT_DRAINQ_CHUNK,
+        PROCESS_MAX,
+    };
+    use crate::vmar::pt_dead_trees_len;
+
+    /// 按退出钩子同形把一个未启动进程送进 HT_DRAINQ：运行钉住引用（模拟
+    /// `process_start` 的 retain）移交队列，随后父关 process 句柄——对象
+    /// 此刻只被队列那枚引用钉着，`PROCESS_LIVE` 仍计入。返回 root Vmar 句柄。
+    fn enqueue_dead(idx: usize) -> u32 {
+        let (mut hp, mut hv) = (0u32, 0u32);
+        assert_eq!(
+            svc6(
+                NR_PROCESS_CREATE as u64,
+                0,
+                0,
+                &raw mut hp as u64,
+                &raw mut hv as u64,
+                0,
+                0
+            ),
+            0,
+            "DA：process_create[{idx}]"
+        );
+        let (p, _) = crate::syscall::bootstrap_table()
+            .get_raw(hp, ObjType::Process, 0)
+            .expect("DA：取 Process ObjRef");
+        // SAFETY: get_raw 已验在表且类型 Process；retain 与队列消费侧
+        // （drain_pinned_process 尾的 release）成对；ktest 单核屏蔽窗。
+        unsafe { (*p.as_ptr()).retain() };
+        // SAFETY: 钉住引用所有权移交队列（退出钩子同形）；单核屏蔽窗。
+        unsafe { crate::process::defer_ht_drain(p) };
+        assert_eq!(
+            svc4(NR_HANDLE_CLOSE as u64, hp as u64, 0, 0),
+            0,
+            "DA：close hp[{idx}]"
+        );
+        hv
+    }
+
+    // 入口先清前序积压：退出钩子入队的死进程（3-1 真 ABI 段的 terminate
+    // 用例等）在 ktest 单核屏蔽窗里等不到 idle 排水，不清则本段一切对拍
+    // 基准被它们冲掉。清积压走大拍排水（它逐条排、不挑可放行与否——助推
+    // 只排可放行的，积压里若有父还钉着的死进程，用它清不空）。
+    let mut beats = 0;
+    while ht_drainq_len() > 0 {
+        crate::process::ht_drain_flush();
+        beats += 1;
+        assert!(beats <= HT_DRAINQ_CAP_BEATS, "DA：入口清积压未收敛（已 {beats} 拍）");
+    }
+    let live0 = process_live();
+    let q0 = ht_drainq_len();
+    let a0 = crate::aspace::asid_active_count();
+    let (tq0, oq0) = (pt_dead_trees_len(), orphan_len());
+    // 红：清积压后队列仍非空（大拍 flush 零动作，或排了队列长度不回落）。
+    assert_eq!(q0, 0, "DA：入口清积压后 HT_DRAINQ 须空");
+
+    // ---- DA1：直调面 ----
+    const N: usize = 3;
+    let mut hvs = [0u32; N];
+    for i in 0..N {
+        hvs[i] = enqueue_dead(i);
+    }
+    let wm_peak1 = crate::mm::allocated_pages();
+    assert_eq!(ht_drainq_len(), q0 + N, "DA1：N 个死进程入队后队列须长 N");
+    // 红：入队的不是独占引用（对象被别处多持一枚——flush 侧 release 后仍
+    // 活，PROCESS_LIVE 不随排水回落），或队列丢了条目。
+    assert_eq!(
+        process_live(),
+        live0 + N,
+        "DA1：未排水——活进程数仍含 N 个死进程（对象被队列引用钉着）"
+    );
+    // limit = live0 + 2：排到帽下即停——恰排 N−1 条。
+    // 红：助推无视 limit 排空（队列 0、活数 live0——帽语义坏）；或一条不排。
+    ht_drain_assist_below(live0 + 2);
+    assert_eq!(
+        process_live(),
+        live0 + 1,
+        "DA1：助推须在活进程数降到 limit 之下即停（恰排 N−1）"
+    );
+    assert_eq!(ht_drainq_len(), q0 + 1, "DA1：队列恰余 1 条");
+    ht_drain_assist_below(live0 + 1);
+    assert_eq!(process_live(), live0, "DA1：第二次助推排空——活进程数回落");
+    assert_eq!(ht_drainq_len(), q0, "DA1：队列清空");
+    // 空队列上助推：零动作（条件合取的「队列非空」半边——缺它则下溢越界）。
+    ht_drain_assist_below(0);
+    assert_eq!(ht_drainq_len(), q0, "DA1：空队列上助推须零动作");
+    assert_eq!(process_live(), live0, "DA1：空队列上助推不动活进程数");
+    for i in 0..N {
+        assert_eq!(
+            svc4(NR_HANDLE_CLOSE as u64, hvs[i] as u64, 0, 0),
+            0,
+            "DA1：close hv[{i}]"
+        );
+    }
+    // 红：排水路径上 Vmar::Drop 漏还表树帧（少还）；排水把仍被引用的帧提前
+    // 还了（多还）。
+    assert_eq!(
+        wm_peak1 - crate::mm::allocated_pages(),
+        N * 3,
+        "DA1：三个 root Vmar 末持有者 Drop 须还各 3 帧（L1 加 vDSO 的 L2 加 L3）"
+    );
+    assert_eq!(crate::aspace::asid_active_count(), a0, "DA1：放号配平");
+
+    // ---- DA2：经 process_create 的接线面 ----
+    let live1 = process_live();
+    assert!(
+        live1 + 2 <= PROCESS_MAX,
+        "DA2：前序用例留下的活进程过多，无法在帽下造形（live {live1}）"
+    );
+    let k = PROCESS_MAX - live1;
+    let mut hvs2 = alloc::vec::Vec::new();
+    for i in 0..k {
+        hvs2.push(enqueue_dead(1000 + i));
+    }
+    assert_eq!(process_live(), PROCESS_MAX, "DA2：活进程数须恰顶帽");
+    assert_eq!(ht_drainq_len(), q0 + k, "DA2：队列须长 k");
+    let (mut hp_x, mut hv_x) = (0u32, 0u32);
+    // 红：sys_process_create 漏调助推（帽检查把队列里的死进程当活的 →
+    // -ENOMEM——c6ecd952 的内核根因形态）；或助推调在帽检查之后（同上）。
+    let r = svc6(
+        NR_PROCESS_CREATE as u64,
+        0,
+        0,
+        &raw mut hp_x as u64,
+        &raw mut hv_x as u64,
+        0,
+        0,
+    );
+    assert_eq!(r, 0, "DA2：顶帽且有积压时 process_create 须成功（帽检查之前的助推排水）");
+    // 红：助推不按 limit 停（多排——队列少于 k−1：排空了才放行）。
+    assert_eq!(ht_drainq_len(), q0 + k - 1, "DA2：助推须恰排一条（排到帽下即停）");
+    assert_eq!(process_live(), PROCESS_MAX, "DA2：排一条、建一条——仍顶帽");
+    // 峰值取在 k 加 1 个进程的表树帧全在册之后（新建那枚的小对象堆页生长
+    // 落在峰值之前），其后只许出现还帧。
+    let wm_peak2 = crate::mm::allocated_pages();
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hp_x as u64, 0, 0), 0, "DA2：close hp_x");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv_x as u64, 0, 0), 0, "DA2：close hv_x");
+    // 余下积压分拍排空：助推单拍至多 HT_DRAINQ_CHUNK 条（与 flush 同值——
+    // 一次调用不在 IRQ 屏蔽加 KL 窗内清完整条队列；「父未关柄的死进程不减
+    // PROCESS_LIVE」的形态下没有这个帽就会一次排到队列空）。
+    let q_before = ht_drainq_len();
+    ht_drain_assist_below(0);
+    let drained = q_before - ht_drainq_len();
+    assert!(
+        drained > 0 && drained <= HT_DRAINQ_CHUNK,
+        "DA2：助推单拍须排 1 到 HT_DRAINQ_CHUNK 条（实排 {drained}）"
+    );
+    let mut beats = 1;
+    while ht_drainq_len() > q0 {
+        ht_drain_assist_below(0);
+        beats += 1;
+        assert!(beats <= HT_DRAINQ_CAP_BEATS, "DA2：分拍排空未收敛（已 {beats} 拍）");
+    }
+    assert_eq!(ht_drainq_len(), q0, "DA2：余下积压分拍排空");
+    assert_eq!(process_live(), live1, "DA2：活进程数回段前值");
+    for (i, hv) in hvs2.iter().enumerate() {
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, *hv as u64, 0, 0), 0, "DA2：close hv[{i}]");
+    }
+    // 红：排水路径上 Vmar::Drop 漏还表树帧（少还）；提前归还仍在册的帧（多还）。
+    assert_eq!(
+        wm_peak2 - crate::mm::allocated_pages(),
+        (k + 1) * 3,
+        "DA2：k 加 1 个 root Vmar 须还各 3 帧——水位回段前值"
+    );
+    assert_eq!(crate::aspace::asid_active_count(), a0, "DA2：放号配平");
+    assert_eq!(pt_dead_trees_len(), tq0, "DA：延迟队列不动");
+    assert_eq!(orphan_len(), oq0, "DA：孤儿表不动");
+
+    // ---- DA3：挑排面——不可放行的死进程压在可放行条目上面 ----
+    // 旧实现自栈顶盲弹、单拍至多 HT_DRAINQ_CHUNK 条：栈顶 HT_DRAINQ_CHUNK 条
+    // 全是「已退出但父还钉着句柄」的死进程（排了 PROCESS_LIVE 也不减）时，
+    // 压在底下那一条可放行的排不到——活数不降，process_create 假性
+    // -ENOMEM（svcmgr 的 spawn 把它当硬错即全服务连灭）。现实现跳过不可放行
+    // 的，只排能放行的。父的句柄用「测试多持一枚引用」模拟（同一枚引用的
+    // 钉住效果；不占父的子进程配额）。
+    let live2 = process_live();
+    assert!(
+        live2 + HT_DRAINQ_CHUNK + 2 <= PROCESS_MAX,
+        "DA3：余量不足，无法在帽下造 HT_DRAINQ_CHUNK 加 1 个死进程（live {live2}）"
+    );
+    let wm0 = crate::mm::allocated_pages();
+    let mut hv_r = 0u32;
+    hv_r = enqueue_dead(2000); // 可放行：先入队，压在最底
+    let mut zp = [core::ptr::NonNull::<crate::handle::ObjRef>::dangling(); HT_DRAINQ_CHUNK];
+    let mut zhv = [0u32; HT_DRAINQ_CHUNK];
+    for i in 0..HT_DRAINQ_CHUNK {
+        // 不可放行：后入队压顶——Process 另有一枚引用在身（模拟父的句柄）。
+        let (mut hp, mut hv) = (0u32, 0u32);
+        assert_eq!(
+            svc6(
+                NR_PROCESS_CREATE as u64,
+                0,
+                0,
+                &raw mut hp as u64,
+                &raw mut hv as u64,
+                0,
+                0
+            ),
+            0,
+            "DA3：process_create[{i}]"
+        );
+        let (p, _) = crate::syscall::bootstrap_table()
+            .get_raw(hp, ObjType::Process, 0)
+            .expect("DA3：取 Process ObjRef");
+        // SAFETY: get_raw 已验在表且类型 Process；两枚 retain 分别与测试清场的
+        // release、队列消费侧（drain_pinned_process 尾的 release）成对；ktest
+        // 单核屏蔽窗。
+        unsafe {
+            (*p.as_ptr()).retain();
+            (*p.as_ptr()).retain();
+            crate::process::defer_ht_drain(p);
+        }
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hp as u64, 0, 0), 0, "DA3：close hp[{i}]");
+        zp[i] = p;
+        zhv[i] = hv;
+    }
+    let live_top = process_live();
+    assert_eq!(
+        live_top,
+        live2 + HT_DRAINQ_CHUNK + 1,
+        "DA3：活数须含 HT_DRAINQ_CHUNK 个不可放行的死进程与 1 个可放行的"
+    );
+    // 峰值取在 HT_DRAINQ_CHUNK 加 1 个进程的表树帧全在册之后，其后只许出现还帧。
+    let wm_peak3 = crate::mm::allocated_pages();
+    assert_eq!(ht_drainq_len(), q0 + HT_DRAINQ_CHUNK + 1, "DA3：队列须长 HT_DRAINQ_CHUNK 加 1");
+    // limit = live_top：须越过栈顶 HT_DRAINQ_CHUNK 条不可放行的，排到压在底下
+    // 那一条——活数降一即到帽下。
+    // 红：自栈顶盲弹——排满一拍仍顶帽（活数不降）；或一条不排。
+    ht_drain_assist_below(live_top);
+    assert_eq!(
+        process_live(),
+        live_top - 1,
+        "DA3：助推须排到压在底下那一条可放行的——活数恰降一（盲弹即排满一拍仍顶帽）"
+    );
+    assert_eq!(ht_drainq_len(), q0 + HT_DRAINQ_CHUNK, "DA3：队列恰余 HT_DRAINQ_CHUNK 条不可放行的");
+    // 队列里只剩不可放行的：助推零动作（不白排）。
+    ht_drain_assist_below(live_top);
+    assert_eq!((process_live(), ht_drainq_len()), (live_top - 1, q0 + HT_DRAINQ_CHUNK),
+               "DA3：队列里没有可放行条目时助推须零动作");
+    // 清场：放掉测试持的那一枚引用 → 全部变为可放行 → 大拍排空 → 关 Vmar 句柄。
+    for p in zp {
+        // SAFETY: 与上方第一枚 retain 成对；此后 Process 只剩队列引用（或已随
+        // 先前大拍排水释放——放前复查 refs）。
+        unsafe {
+            if (*p.as_ptr()).refcount() == 2 {
+                crate::handle::ObjRef::release(p);
+            }
+        }
+    }
+    beats = 0;
+    while ht_drainq_len() > 0 {
+        crate::process::ht_drain_flush();
+        beats += 1;
+        assert!(beats <= HT_DRAINQ_CAP_BEATS, "DA3：清场排水未收敛（已 {beats} 拍）");
+    }
+    assert_eq!(process_live(), live2, "DA3：清场后活数回段前值");
+    for (i, hv) in zhv.iter().enumerate() {
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, *hv as u64, 0, 0), 0, "DA3：close zombie hv[{i}]");
+    }
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv_r as u64, 0, 0), 0, "DA3：close hv_r");
+    // 红：排水路径上 Vmar::Drop 漏还表树帧（少还——清场时被跳过的死进程若
+    // 没被 flush 排掉，或 Process Drop 漏放 Vmar 引用，水位即停在段前值之上）；
+    // 提前归还仍在册的帧（多还）。
+    assert_eq!(
+        wm_peak3 - crate::mm::allocated_pages(),
+        (HT_DRAINQ_CHUNK + 1) * 3,
+        "DA3：HT_DRAINQ_CHUNK 加 1 个 root Vmar 末持有者 Drop 须还各 3 帧"
+    );
+    assert_eq!(crate::mm::allocated_pages(), wm0, "DA3：清场后水位回段前值");
+    assert_eq!(crate::aspace::asid_active_count(), a0, "DA3：放号配平");
+    assert_eq!(pt_dead_trees_len(), tq0, "DA3：延迟队列不动");
+    assert_eq!(orphan_len(), oq0, "DA3：孤儿表不动");
+
+    // ---- DA4：自表自引用面——「排了会归零」判据 ----
+    // berry-exec 带 stdin 面拉起的子进程在自己的表里留一枚指向自身的
+    // Process 句柄：父关柄后引用数是 2（队列钉加自柄），排了确能归零——
+    // 只认引用数为 1 的判据对它恒不命中，助推退化为零动作。可放行的一条
+    // 先入队压底；父另持一枚引用的同形死进程（引用数 3）后入队压顶：助推
+    // 须越过它排到底下那一条。
+    // 红：判据改回 `refcount() == 1`（一条不排——活数不降）；或改成不数
+    // 自表引用的宽判据（父钉着的也被摘走——队列长度多减一、活数不降）。
+    let live4 = process_live();
+    assert!(live4 + 2 <= PROCESS_MAX, "DA4：余量不足（live {live4}）");
+
+    /// 建一个自表持自身 Process 句柄的死进程并入队：`process_create` →
+    /// 自柄（retain 后 `insert_ref` 进自己的表）→ 运行钉住移交队列 → 父关
+    /// process 句柄。`extra_retain` = 测试再代「父」多持一枚引用。返回
+    /// （root Vmar 句柄与 Process ObjRef）。
+    fn enqueue_self_refdead(idx: usize, extra_retain: bool) -> (u32, core::ptr::NonNull<crate::handle::ObjRef>) {
+        use crate::handle::{ObjType, RIGHT_MANAGE};
+        let (mut hp, mut hv) = (0u32, 0u32);
+        assert_eq!(
+            svc6(
+                NR_PROCESS_CREATE as u64,
+                0,
+                0,
+                &raw mut hp as u64,
+                &raw mut hv as u64,
+                0,
+                0
+            ),
+            0,
+            "DA4：process_create[{idx}]"
+        );
+        let (p, _) = crate::syscall::bootstrap_table()
+            .get_raw(hp, ObjType::Process, 0)
+            .expect("DA4：取 Process ObjRef");
+        // SAFETY: p 活且类型 Process（get_raw 门控）；进程未启动、子表独占；
+        // 自柄的 retain 与表 drain 的递减成对，运行钉住与队列消费侧的
+        // release 成对；ktest 单核屏蔽窗。
+        unsafe {
+            (*p.as_ptr()).retain();
+            (*p.as_ptr())
+                .obj
+                .as_process_mut()
+                .expect("DA4：Process")
+                .ht
+                .insert_ref(p, RIGHT_MANAGE)
+                .expect("DA4：自柄入自己的表");
+            if extra_retain {
+                (*p.as_ptr()).retain();
+            }
+            (*p.as_ptr()).retain();
+            crate::process::defer_ht_drain(p);
+        }
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hp as u64, 0, 0), 0, "DA4：close hp[{idx}]");
+        (hv, p)
+    }
+
+    let (hv_self, p_self) = enqueue_self_refdead(3000, false); // 可放行——压底
+    let (hv_ctrl, p_ctrl) = enqueue_self_refdead(3001, true); // 父钉着——压顶
+    // 红：造形不对（自柄没进表——引用数仍是 1；或父的那一枚没持上）。
+    // SAFETY: 两对象活（队列钉着）；只读；单核屏蔽窗。
+    unsafe {
+        assert_eq!((*p_self.as_ptr()).refcount(), 2, "DA4：可放行的死进程引用数须为队列钉加自柄");
+        assert_eq!((*p_ctrl.as_ptr()).refcount(), 3, "DA4：父钉着的死进程引用数须再多一枚");
+    }
+    assert_eq!((process_live(), ht_drainq_len()), (live4 + 2, q0 + 2), "DA4：两个死进程入队");
+    let wm_peak4 = crate::mm::allocated_pages();
+    // limit = live4 加 1：须越过栈顶父钉着的那一条，排到压底那一条。
+    ht_drain_assist_below(live4 + 1);
+    assert_eq!(process_live(), live4 + 1, "DA4：助推须排到自表自引用的那一条——活数恰降一");
+    assert_eq!(ht_drainq_len(), q0 + 1, "DA4：父钉着的那一条须留在队列里");
+    // 队列里只剩父钉着的：助推零动作。
+    ht_drain_assist_below(live4 + 1);
+    assert_eq!(
+        (process_live(), ht_drainq_len()),
+        (live4 + 1, q0 + 1),
+        "DA4：队列里没有可放行条目时助推须零动作"
+    );
+    // 清场：父放柄 → 它也可放行 → 助推排掉；关两枚 Vmar 句柄。
+    // SAFETY: 与造形时的 extra retain 成对；此后 Process 只剩队列钉与自柄。
+    unsafe { crate::handle::ObjRef::release(p_ctrl) };
+    ht_drain_assist_below(live4);
+    assert_eq!((process_live(), ht_drainq_len()), (live4, q0), "DA4：清场后回段前值");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv_self as u64, 0, 0), 0, "DA4：close hv_self");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv_ctrl as u64, 0, 0), 0, "DA4：close hv_ctrl");
+    // 红：自柄的 drain 路径漏放（Process 不 Drop——水位不落）；或 Vmar::Drop
+    // 漏还表树帧。
+    assert_eq!(
+        wm_peak4 - crate::mm::allocated_pages(),
+        2 * 3,
+        "DA4：两个 root Vmar 末持有者 Drop 须还各 3 帧"
+    );
+    assert_eq!(crate::aspace::asid_active_count(), a0, "DA4：放号配平");
+    assert_eq!(pt_dead_trees_len(), tq0, "DA4：延迟队列不动");
+    assert_eq!(orphan_len(), oq0, "DA4：孤儿表不动");
+
+    // ---- DA5：满队列摘栈顶 ----
+    // HT_DRAINQ 灌到 HT_DRAINQ_CAP、栈顶恰是可放行条目：摘除时上方条目数
+    // 为零，不得求值 `HT_DRAINQ[idx + 1]`（idx 加一等于容量即越界 panic）。
+    // 队列条目钉的是 Process 对象：255 条指向同一个未启动进程（每条一枚
+    // retain）、1 条可放行的另一进程——只动两个活进程，不撞 PROCESS_MAX。
+    // 红：去掉「上方条目数大于零才 copy」的守卫——本段在 IRQ 屏蔽加 KL
+    // 窗内 panic（下标越界），ktest 停机、冒烟红。
+    let live5 = process_live();
+    assert_eq!(ht_drainq_len(), q0, "DA5：入口队列须空");
+    let (mut hp_f, mut hv_f) = (0u32, 0u32);
+    assert_eq!(
+        svc6(
+            NR_PROCESS_CREATE as u64,
+            0,
+            0,
+            &raw mut hp_f as u64,
+            &raw mut hv_f as u64,
+            0,
+            0
+        ),
+        0,
+        "DA5：process_create（填充者）"
+    );
+    let (p_f, _) = crate::syscall::bootstrap_table()
+        .get_raw(hp_f, ObjType::Process, 0)
+        .expect("DA5：取填充者 ObjRef");
+    // SAFETY: p_f 活且类型 Process；每枚 retain 与队列消费侧的 release 成对；
+    // ktest 单核屏蔽窗。
+    unsafe {
+        for _ in 0..HT_DRAINQ_CAP - 1 {
+            (*p_f.as_ptr()).retain();
+            crate::process::defer_ht_drain(p_f);
+        }
+    }
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hp_f as u64, 0, 0), 0, "DA5：close hp_f");
+    let hv_t = enqueue_dead(4000); // 可放行——后入队即栈顶
+    assert_eq!(ht_drainq_len(), HT_DRAINQ_CAP, "DA5：队列须恰满");
+    assert_eq!(process_live(), live5 + 2, "DA5：活数含填充者与栈顶两个死进程");
+    let wm_peak5 = crate::mm::allocated_pages();
+    // limit = live5 加 1：活数只多一，摘掉栈顶那一条即到帽下。
+    ht_drain_assist_below(live5 + 1);
+    assert_eq!(ht_drainq_len(), HT_DRAINQ_CAP - 1, "DA5：须恰摘栈顶可放行的一条，不越界");
+    assert_eq!(process_live(), live5 + 1, "DA5：活数恰降一");
+    // 清场：余下条目同指填充者——大拍 LIFO 逐条 release，末条即 Drop。
+    beats = 0;
+    while ht_drainq_len() > q0 {
+        crate::process::ht_drain_flush();
+        beats += 1;
+        assert!(beats <= HT_DRAINQ_CAP_BEATS, "DA5：清场排水未收敛（已 {beats} 拍）");
+    }
+    assert_eq!(process_live(), live5, "DA5：清场后活数回段前值");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv_f as u64, 0, 0), 0, "DA5：close hv_f");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv_t as u64, 0, 0), 0, "DA5：close hv_t");
+    assert_eq!(
+        wm_peak5 - crate::mm::allocated_pages(),
+        2 * 3,
+        "DA5：两个 root Vmar 末持有者 Drop 须还各 3 帧"
+    );
+    assert_eq!(crate::aspace::asid_active_count(), a0, "DA5：放号配平");
+
+    // ---- DA6：Thread 属主钉的计数面与定夺帽
+    // 自表持「自身 Process 句柄一枚 + 同一枚未启动 Thread 句柄 n 枚」的死进程：
+    // drain 把该 Thread 在本表的 n 个槽逐一递减，归零即 Thread 析构放属主
+    // 钉——仅当它的引用数恰等于表内槽数（别处没留句柄）才计一枚。n 不超过
+    // `DRAIN_RELEASE_SCAN_CAP` 的可放行：助推排到、活数回段前值；n 超帽的须
+    // 全表扫描才能定夺的槽过多，`drain_release_count` 回 usize::MAX（未知），
+    // 助推零动作，大拍 flush 才收口。对照臂：Thread 另有本表（bootstrap）一
+    // 枚句柄，引用数不等于表内槽数——帽内也不可放行，关掉本表那枚后才可。
+    // 红：Thread 属主钉漏数（帽内与超帽的判法都变——帽内那个不可放行）；查
+    // 重条件写反（对照臂里别处还有句柄的也被排走）；帽丢失或阈值错（超帽
+    // 的被助推排走，或恰在帽上的那个不排）。
+    use crate::abi_gen::NR_THREAD_CREATE;
+    let cap = crate::handle::HandleTable::DRAIN_RELEASE_SCAN_CAP;
+    let live6 = process_live();
+    assert!(live6 + 1 <= PROCESS_MAX, "DA6：余量不足（live {live6}）");
+
+    /// 建上述形态的死进程并入队。`keep_here` = 本表留住 thread_create 回填
+    /// 的那枚句柄（对照臂）。返回（root Vmar 句柄，本表的 Thread 句柄或 0）。
+    fn enqueue_thread_refdead(idx: usize, n: usize, keep_here: bool) -> (u32, u32) {
+        use crate::handle::RIGHT_MANAGE;
+        let (mut hp, mut hv) = (0u32, 0u32);
+        assert_eq!(
+            svc6(
+                NR_PROCESS_CREATE as u64,
+                0,
+                0,
+                &raw mut hp as u64,
+                &raw mut hv as u64,
+                0,
+                0
+            ),
+            0,
+            "DA6：process_create[{idx}]"
+        );
+        let mut hth = 0u32;
+        assert_eq!(
+            svc4(NR_THREAD_CREATE as u64, hp as u64, 0, &raw mut hth as u64),
+            0,
+            "DA6：thread_create[{idx}]"
+        );
+        let (p, _) = crate::syscall::bootstrap_table()
+            .get_raw(hp, ObjType::Process, 0)
+            .expect("DA6：取 Process ObjRef");
+        let (t, _) = crate::syscall::bootstrap_table()
+            .get_raw(hth, ObjType::Thread, 0)
+            .expect("DA6：取 Thread ObjRef");
+        // SAFETY: p、t 活且类型相符（get_raw 门控）；自柄与 n 枚 Thread 句柄
+        // 的 retain 与表 drain 的递减成对；运行钉住与队列消费侧的 release 成
+        // 对；ktest 单核屏蔽窗。
+        unsafe {
+            (*p.as_ptr()).retain();
+            (*p.as_ptr())
+                .obj
+                .as_process_mut()
+                .expect("DA6：Process")
+                .ht
+                .insert_ref(p, RIGHT_MANAGE)
+                .expect("DA6：自柄入自己的表");
+            for _ in 0..n {
+                (*t.as_ptr()).retain();
+                (*p.as_ptr())
+                    .obj
+                    .as_process_mut()
+                    .expect("DA6：Process")
+                    .ht
+                    .insert_ref(t, RIGHT_MANAGE)
+                    .expect("DA6：Thread 句柄入它的属主表");
+            }
+            (*p.as_ptr()).retain();
+            crate::process::defer_ht_drain(p);
+        }
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hp as u64, 0, 0), 0, "DA6：close hp[{idx}]");
+        if !keep_here {
+            assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hth as u64, 0, 0), 0, "DA6：close hth[{idx}]");
+            hth = 0;
+        }
+        (hv, hth)
+    }
+
+    // 对照臂。
+    let (hv_c, hth_c) = enqueue_thread_refdead(5000, 2, true);
+    let live_c = process_live();
+    assert_eq!((live_c, ht_drainq_len()), (live6 + 1, q0 + 1), "DA6（对照）：死进程入队");
+    ht_drain_assist_below(live_c);
+    assert_eq!(
+        (process_live(), ht_drainq_len()),
+        (live_c, q0 + 1),
+        "DA6（对照）：Thread 别处还有句柄——引用数不等于表内槽数，助推须零动作"
+    );
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hth_c as u64, 0, 0), 0, "DA6（对照）：close hth");
+    ht_drain_assist_below(live_c);
+    assert_eq!(
+        (process_live(), ht_drainq_len()),
+        (live6, q0),
+        "DA6（对照）：本表句柄关掉后 Thread 只剩本表引用——助推排到，活数回段前值"
+    );
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv_c as u64, 0, 0), 0, "DA6（对照）：close hv");
+
+    // 帽内：恰 CAP 枚须全表扫描的 Thread 槽。
+    let (hv_in, _) = enqueue_thread_refdead(5001, cap, false);
+    let live_in = process_live();
+    assert_eq!((live_in, ht_drainq_len()), (live6 + 1, q0 + 1), "DA6（帽内）：死进程入队");
+    ht_drain_assist_below(live_in);
+    assert_eq!(
+        (process_live(), ht_drainq_len()),
+        (live6, q0),
+        "DA6（帽内）：须定夺的槽恰在帽上——助推须排到，活数回段前值"
+    );
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv_in as u64, 0, 0), 0, "DA6（帽内）：close hv");
+
+    // 超帽：CAP 加一枚。
+    let (hv_over, _) = enqueue_thread_refdead(5002, cap + 1, false);
+    let live_over = process_live();
+    assert_eq!((live_over, ht_drainq_len()), (live6 + 1, q0 + 1), "DA6（超帽）：死进程入队");
+    ht_drain_assist_below(live_over);
+    assert_eq!(
+        (process_live(), ht_drainq_len()),
+        (live_over, q0 + 1),
+        "DA6（超帽）：须全表扫描的槽超帽——定夺面回未知，助推零动作、条目留队"
+    );
+    beats = 0;
+    while ht_drainq_len() > q0 {
+        crate::process::ht_drain_flush();
+        beats += 1;
+        assert!(beats <= HT_DRAINQ_CAP_BEATS, "DA6：清场排水未收敛（已 {beats} 拍）");
+    }
+    assert_eq!(process_live(), live6, "DA6（超帽）：大拍 flush 收口后活数回段前值");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv_over as u64, 0, 0), 0, "DA6（超帽）：close hv");
+    assert_eq!(crate::aspace::asid_active_count(), a0, "DA6：放号配平");
+}
+
+/// SVC 派发尾排水钉板（忙核回收驱动点，2026-11-24——`process::
+/// exit_reclaim_svc_tail` 与 [`ht_drain_svc_tail`]）。根因面：退出回收的延迟
+/// 排水原先只有 idle 与 yield 切回两个驱动点，常驻忙核上都到不了——通道
+/// DEAD 面随之一并失守：对端末持有者进程已退，它的表排不掉，端点引用不
+/// 归零、永不 DEAD；对它满队短轮询的喂入器（子不读 stdin 即退的形态）无帽
+/// BUSY 环把 spawner 永久卡死在 boot 链上。派发尾在 CPU0 每一次经派发返回
+/// 的系统调用处到达。五段：ST1 拍帽——积压 `2 × HT_DRAINQ_SVC_CHUNK + 1`
+/// 条，单拍恰排一帽、三拍排空、空队列不进慢路；ST2 DEAD 面——通道读端只
+/// 被一个未排水的死进程持有，写端发满队列：排水前 send 得 -EBUSY 且端点
+/// 未 DEAD，派发尾排水之后端点 DEAD、send 得 -EBADSTATE；ST3 接线——HAL
+/// 派发尾确实调槽（计数探针经一次真实系统调用恰加一），槽里装上注册件后
+/// 一次系统调用返回恰排一帽（撤掉 arch 侧派发尾的调用在探针臂红）；ST4
+/// 注册件整拍上限——两条队列同时有积压时单拍恰弹 REAPQ_SVC_CHUNK 个
+/// Task、恰排 HT_DRAINQ_SVC_CHUNK 张表，入口先把 REAPQ 收敛到空（(M, M)
+/// 是绝对断言；把 REAPQ 分支改回整条 `reap_drain` 按构造钉在这一段——
+/// boot 注册自证只比 fn 指针）；ST5 离场槽契约（存后不压队、冲刷恰加一、再
+/// 冲刷零动作、顶占位压旧）、KL 窗内 drop（探针包 KLOCK_OPS 取放、快照页
+/// 水位）与首切实测（真实首切进内核蹦床，蹦床的钩子调用序列把离场槽压
+/// 队）。静默执法；末位新号纪律——ktest done 前、sched::init 前跑（ktest
+/// 单核屏蔽窗；派发尾钩子槽在 ktest 之后才由 main.rs 注册，本测的直调段
+/// 守卫走「未持 KL 自取」臂，ST3 在测内临时装槽并恢复测前值，ST5 同法
+/// 临时装 KLOCK_OPS 探针）。水位口径同 DA：窗口起点取在对象建完之后。
+fn test_svc_tail_drain() {
+    /// 分拍排空的防死循环帽（每拍至少排 1 条，队列至多 256 条）。
+    const CAP_BEATS: usize = 300;
+    use crate::abi_gen::{ERR_BAD_STATE, ERR_BUSY, NR_HANDLE_CLOSE, NR_PROCESS_CREATE};
+    use crate::channel::CHAN_DEPTH;
+    use crate::handle::ObjType;
+    use crate::process::{
+        exit_reclaim_svc_tail, ht_drain_flush, ht_drain_pending, ht_drain_svc_tail,
+        ht_drain_svc_tail_flushes, ht_drainq_len, process_live, HT_DRAINQ_SVC_CHUNK,
+        REAPQ_SVC_CHUNK,
+    };
+    use crate::syscall::{bootstrap_table, NR_CHANNEL_CREATE, NR_CHANNEL_SEND};
+
+    /// 清前序积压：大拍 flush（idle/yield 臂的同款件）到空为止。
+    fn flush_all() {
+        let mut beats = 0;
+        while ht_drain_pending() {
+            ht_drain_flush();
+            beats += 1;
+            assert!(beats <= CAP_BEATS, "ST：入口清积压未收敛（已 {beats} 拍）");
+        }
+    }
+
+    /// 按退出钩子同形把一个未启动进程送进 HT_DRAINQ（同 `test_drain_assist`
+    /// 的件）：运行钉住引用移交队列，父关 process 句柄。返回 root Vmar 句柄。
+    fn enqueue_dead(idx: usize) -> u32 {
+        let (mut hp, mut hv) = (0u32, 0u32);
+        assert_eq!(
+            svc6(
+                NR_PROCESS_CREATE as u64,
+                0,
+                0,
+                &raw mut hp as u64,
+                &raw mut hv as u64,
+                0,
+                0
+            ),
+            0,
+            "ST：process_create[{idx}]"
+        );
+        let (p, _) = bootstrap_table()
+            .get_raw(hp, ObjType::Process, 0)
+            .expect("ST：取 Process ObjRef");
+        // SAFETY: get_raw 已验在表且类型 Process；retain 与队列消费侧
+        // （drain_pinned_process 尾的 release）成对；ktest 单核屏蔽窗。
+        unsafe { (*p.as_ptr()).retain() };
+        // SAFETY: 钉住引用所有权移交队列（退出钩子同形）；单核屏蔽窗。
+        unsafe { crate::process::defer_ht_drain(p) };
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hp as u64, 0, 0), 0, "ST：close hp[{idx}]");
+        hv
+    }
+
+    flush_all();
+    let live0 = process_live();
+    let a0 = crate::aspace::asid_active_count();
+    // 红：清积压后队列仍非空（flush 零动作，或排了队列长度不回落）。
+    assert_eq!(ht_drainq_len(), 0, "ST：入口清积压后 HT_DRAINQ 须空");
+    assert!(!ht_drain_pending(), "ST：空队列须报无积压（免锁慢路门）");
+
+    // ---- ST1：拍帽 ----
+    const N: usize = HT_DRAINQ_SVC_CHUNK * 2 + 1;
+    let mut hvs = [0u32; N];
+    for i in 0..N {
+        hvs[i] = enqueue_dead(i);
+    }
+    let wm_peak = crate::mm::allocated_pages();
+    assert!(ht_drain_pending(), "ST1：N 个死进程入队后须报有积压");
+    assert_eq!(ht_drainq_len(), N, "ST1：队列须长 N");
+    assert_eq!(process_live(), live0 + N, "ST1：未排水——活进程数仍含 N 个死进程");
+    // 红：派发尾一拍排超帽（一次系统调用返回里做完全部 drain）或一条不排。
+    let fl0 = ht_drain_svc_tail_flushes();
+    ht_drain_svc_tail();
+    assert_eq!(
+        ht_drainq_len(),
+        N - HT_DRAINQ_SVC_CHUNK,
+        "ST1：派发尾单拍须恰排 HT_DRAINQ_SVC_CHUNK 条"
+    );
+    assert_eq!(ht_drain_svc_tail_flushes(), fl0 + 1, "ST1：有积压的一拍须进慢路恰一次");
+    assert_eq!(process_live(), live0 + N - HT_DRAINQ_SVC_CHUNK, "ST1：单拍后活进程数同步回落");
+    ht_drain_svc_tail();
+    assert_eq!(ht_drainq_len(), N - 2 * HT_DRAINQ_SVC_CHUNK, "ST1：第二拍再排一帽");
+    ht_drain_svc_tail();
+    assert_eq!(ht_drainq_len(), 0, "ST1：第三拍排空余下 1 条");
+    assert!(!ht_drain_pending(), "ST1：排空后须报无积压");
+    assert_eq!(ht_drain_svc_tail_flushes(), fl0 + 3, "ST1：三拍各进慢路一次");
+    assert_eq!(process_live(), live0, "ST1：活进程数回段前值");
+    // 空队列上派发尾：零动作、不进慢路（免锁慢路门的「有积压」半边——缺它
+    // 则每号系统调用返回白进一趟 KL；慢路计数是这道门的牙口）。
+    let fl3 = ht_drain_svc_tail_flushes();
+    ht_drain_svc_tail();
+    assert_eq!(ht_drain_svc_tail_flushes(), fl3, "ST1：空队列上派发尾不得进慢路");
+    assert_eq!((ht_drainq_len(), process_live()), (0, live0), "ST1：空队列上派发尾须零动作");
+    for hv in hvs {
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv as u64, 0, 0), 0, "ST1：close hv");
+    }
+    // 红：排水路径上 Vmar::Drop 漏还表树帧（少还）；把仍在册的帧提前还了
+    //（多还）。
+    assert_eq!(
+        wm_peak - crate::mm::allocated_pages(),
+        N * 3,
+        "ST1：N 个 root Vmar 末持有者 Drop 须还各 3 帧（L1 加 vDSO 的 L2 加 L3）"
+    );
+    assert_eq!(crate::aspace::asid_active_count(), a0, "ST1：放号配平");
+
+    // ---- ST2：通道 DEAD 面 ----
+    let (mut ha, mut hb) = (0u32, 0u32);
+    assert_eq!(
+        svc4(NR_CHANNEL_CREATE as u64, 0, &raw mut ha as u64, &raw mut hb as u64),
+        0,
+        "ST2：channel_create"
+    );
+    let (mut hp, mut hv) = (0u32, 0u32);
+    assert_eq!(
+        svc6(
+            NR_PROCESS_CREATE as u64,
+            0,
+            0,
+            &raw mut hp as u64,
+            &raw mut hv as u64,
+            0,
+            0
+        ),
+        0,
+        "ST2：process_create"
+    );
+    // 读端 hb 移进死进程的表（take 出本表再插子表——句柄迁移同形，引用计数
+    // 不动）：此后读端的对外引用只剩这一枚。
+    let (p, _) = bootstrap_table()
+        .get_raw(hp, ObjType::Process, 0)
+        .expect("ST2：取 Process ObjRef");
+    let (obj_b, rights_b) = bootstrap_table().take(hb).expect("ST2：take hb");
+    // SAFETY: p 活且类型 Process（get_raw 门控）；子表独占（进程未启动）；
+    // ktest 单核屏蔽窗。
+    unsafe {
+        (*p.as_ptr())
+            .obj
+            .as_process_mut()
+            .expect("ST2：Process")
+            .ht
+            .insert_ref(obj_b, rights_b)
+            .expect("ST2：死进程的表插读端");
+    }
+    // SAFETY: retain 与队列消费侧（drain_pinned_process 尾的 release）成对；
+    // ktest 单核屏蔽窗。
+    unsafe { (*p.as_ptr()).retain() };
+    // SAFETY: 钉住引用所有权移交队列（退出钩子同形）；单核屏蔽窗。
+    unsafe { crate::process::defer_ht_drain(p) };
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hp as u64, 0, 0), 0, "ST2：close hp");
+    assert_eq!(ht_drainq_len(), 1, "ST2：死进程入队、尚未排水");
+    static STBUF: [u8; 8] = [0x5a; 8];
+    for i in 0..CHAN_DEPTH {
+        assert_eq!(
+            svc6(NR_CHANNEL_SEND as u64, ha as u64, &raw const STBUF as u64, 8, 0, 0, 0),
+            0,
+            "ST2：发满队列[{i}]"
+        );
+    }
+    /// 读端的（引用数, 是否 DEAD）。
+    fn peer_state(obj_b: core::ptr::NonNull<crate::handle::ObjRef>) -> (usize, bool) {
+        // SAFETY: obj_b 活（死进程的表与互钉各持一枚引用）；只读；单核屏蔽窗。
+        unsafe {
+            let r = &*obj_b.as_ptr();
+            (r.refcount(), r.obj.as_channel().is_some_and(|e| e.dead()))
+        }
+    }
+    // 红：入队前读端已被别处多持一枚（排水后引用数不归一、永不 DEAD）。
+    assert_eq!(peer_state(obj_b), (2, false), "ST2：排水前——读端被死进程的表钉着，未 DEAD");
+    // 红：DEAD 判读被挪到满检之后（未 DEAD 的满队端点须照常 -EBUSY）。
+    assert_eq!(
+        svc6(NR_CHANNEL_SEND as u64, ha as u64, &raw const STBUF as u64, 8, 0, 0, 0),
+        ERR_BUSY as i64,
+        "ST2：排水前满队 send 须 -EBUSY（喂入器 BUSY 环的返回面）"
+    );
+    // 派发尾排水：死进程的表被 drain，读端对外引用归零——只此一处驱动点
+    //（ktest 屏蔽窗里 idle 与 yield 两处都不在场）。
+    // 红：派发尾排水不排（队列不空、端点不 DEAD——喂入器在真机上无限 BUSY）。
+    ht_drain_svc_tail();
+    assert_eq!(ht_drainq_len(), 0, "ST2：派发尾须把死进程排出队列");
+    assert_eq!(peer_state(obj_b), (1, true), "ST2：排水后——读端仅剩互钉、标 DEAD");
+    assert_eq!(
+        svc6(NR_CHANNEL_SEND as u64, ha as u64, &raw const STBUF as u64, 8, 0, 0, 0),
+        ERR_BAD_STATE as i64,
+        "ST2：排水后 send 须 -EBADSTATE（喂入器 PeerGone 臂的返回面）"
+    );
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, ha as u64, 0, 0), 0, "ST2：close ha");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv as u64, 0, 0), 0, "ST2：close hv");
+    assert_eq!(process_live(), live0, "ST2：活进程数回段前值");
+    assert_eq!(crate::aspace::asid_active_count(), a0, "ST2：放号配平");
+
+    // ---- ST3：接线面 ----
+    // 探针：只计数。fn 项零尺寸，可强转 fn() 指针。
+    static ST3_PROBE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    fn st3_probe() {
+        ST3_PROBE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    // SAFETY: ktest 单核 IRQ 屏蔽窗、无并发派发；读槽保存测前值。
+    let saved = unsafe { berry_hal_aarch64::svc_tail_reap_slot() };
+    assert!(saved.is_none(), "ST3：ktest 期派发尾钩子槽须为空（注册在 ktest 之后）");
+    // (1) HAL 派发尾确实调槽：装探针，发一次必返的系统调用（关 0 号句柄
+    // 恒 -EBADHANDLE，零副作用），探针恰加一。红：arch 侧派发尾的调用被删。
+    berry_hal_aarch64::set_svc_tail_reap(st3_probe);
+    let p0 = ST3_PROBE.load(core::sync::atomic::Ordering::Relaxed);
+    let _ = svc4(NR_HANDLE_CLOSE as u64, 0, 0, 0);
+    assert_eq!(
+        ST3_PROBE.load(core::sync::atomic::Ordering::Relaxed),
+        p0 + 1,
+        "ST3：一次系统调用返回须恰调派发尾钩子一次"
+    );
+    // 清槽后再造积压——造积压的系统调用自己也会过派发尾，槽里若已装注册
+    // 件，积压边造边被排掉。
+    // SAFETY: 同上（ktest 单核 IRQ 屏蔽窗）。
+    unsafe { berry_hal_aarch64::clear_svc_tail_reap() };
+    for i in 0..N {
+        hvs[i] = enqueue_dead(i);
+    }
+    assert_eq!(ht_drainq_len(), N, "ST3：N 个死进程入队、尚未排水");
+    // (2) 槽里装注册件：一次系统调用返回恰排一帽。红：注册件的 REAPQ 分支
+    // 改回整条 reap_drain 且 REAPQ 里恰有前序残留（其尾钩子顺带大拍——一拍
+    // 排超帽；按构造钉这条变异的是 ST4，不靠这里）；或 CPU0 门、积压门坏掉。
+    berry_hal_aarch64::set_svc_tail_reap(crate::process::exit_reclaim_svc_tail);
+    let fl4 = ht_drain_svc_tail_flushes();
+    let _ = svc4(NR_HANDLE_CLOSE as u64, 0, 0, 0);
+    assert_eq!(
+        ht_drainq_len(),
+        N - HT_DRAINQ_SVC_CHUNK,
+        "ST3：经派发尾的一次系统调用返回须恰排 HT_DRAINQ_SVC_CHUNK 条"
+    );
+    assert_eq!(ht_drain_svc_tail_flushes(), fl4 + 1, "ST3：该次返回须进慢路恰一次");
+    let _ = svc4(NR_HANDLE_CLOSE as u64, 0, 0, 0);
+    assert_eq!(ht_drainq_len(), N - 2 * HT_DRAINQ_SVC_CHUNK, "ST3：第二次返回再排一帽");
+    // (3) 恢复测前值，余下积压大拍清掉。
+    // SAFETY: 同上。
+    unsafe { berry_hal_aarch64::clear_svc_tail_reap() };
+    // SAFETY: 恢复后读回核对（同上）。
+    assert!(unsafe { berry_hal_aarch64::svc_tail_reap_slot() }.is_none(), "ST3：槽须恢复测前值");
+    flush_all();
+    for hv in hvs {
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv as u64, 0, 0), 0, "ST3：close hv");
+    }
+    assert_eq!(process_live(), live0, "ST3：活进程数回段前值");
+    assert_eq!(crate::aspace::asid_active_count(), a0, "ST3：放号配平");
+
+    // ---- ST4：注册件整拍上限（两条队列同时有积压） ----
+    // 注册的是 exit_reclaim_svc_tail 而非内层的 ht_drain_svc_tail：真退出一次
+    // 同时压 REAPQ（Task 与 16KiB 栈）与 HT_DRAINQ（句柄表）——单次系统调用
+    // 返回须恰弹 REAPQ_SVC_CHUNK 个 Task、恰排 HT_DRAINQ_SVC_CHUNK 张表。
+    // 红：REAPQ 分支改回整条排空的 reap_drain（经尾钩子顺带大拍 HT_DRAINQ_CHUNK
+    // 张表）——两行长度断言即红；任一支一条不排同红。
+    // 入口前提：下面的 (M, M) 是绝对断言，REAPQ 须为空。前序用例压进 REAPQ
+    // 的条目到 ST3(2) 已被真实系统调用经注册件弹净；这里仍先经有界排水件
+    // 收敛到空——此后夹在 ST3(2) 与本段之间的用例再往 REAPQ 压条目，不会把
+    // 读数冲成 (M 加 k, M) 而指不到真因。红：排水件对非空队列弹不出条目。
+    let mut beats = 0;
+    while berry_sched::reapq_len() > 0 {
+        berry_sched::reap_drain_bounded(REAPQ_SVC_CHUNK);
+        beats += 1;
+        assert!(beats <= CAP_BEATS, "ST4：入口收敛 REAPQ 未收敛（已 {beats} 拍）");
+    }
+    assert_eq!(berry_sched::reapq_len(), 0, "ST4：入口前提——REAPQ 须为空");
+    const M: usize = REAPQ_SVC_CHUNK * 2 + 1;
+    let (live4, a4) = (process_live(), crate::aspace::asid_active_count());
+    let mut own4 = alloc::vec::Vec::new();
+    for _ in 0..M {
+        let (p, t, hp, hth, hv) = reclaim_owner();
+        reclaim_rq_task(b"stRQ".as_slice(), p, t);
+        own4.push((p, hp, hth, hv));
+    }
+    for (p, _, _, _) in own4.iter() {
+        // SAFETY: 属主真对象 + 运行钉住（F8 形）；单核屏蔽窗。
+        unsafe { berry_sched::kill_all_tasks_by_pinned(*p, 0) };
+    }
+    assert_eq!(
+        (berry_sched::reapq_len(), ht_drainq_len()),
+        (M, M),
+        "ST4：M 次真退出须同时压两条队列各 M 条"
+    );
+    exit_reclaim_svc_tail();
+    assert_eq!(
+        (berry_sched::reapq_len(), ht_drainq_len()),
+        (M - REAPQ_SVC_CHUNK, M - HT_DRAINQ_SVC_CHUNK),
+        "ST4：注册件单拍须恰弹 REAPQ_SVC_CHUNK 个 Task、恰排 HT_DRAINQ_SVC_CHUNK 张表"
+    );
+    exit_reclaim_svc_tail();
+    assert_eq!(
+        (berry_sched::reapq_len(), ht_drainq_len()),
+        (M - 2 * REAPQ_SVC_CHUNK, M - 2 * HT_DRAINQ_SVC_CHUNK),
+        "ST4：第二拍再各排一帽"
+    );
+    let mut beats = 0;
+    while berry_sched::reapq_len() > 0 || ht_drainq_len() > 0 {
+        exit_reclaim_svc_tail();
+        beats += 1;
+        assert!(beats <= 3 + M / HT_DRAINQ_SVC_CHUNK + 2, "ST4：分拍排空未收敛（已 {beats} 拍）");
+    }
+    flush_all();
+    for (_, hp, hth, hv) in own4.iter() {
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, *hp as u64, 0, 0), 0, "ST4：close hp");
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, *hth as u64, 0, 0), 0, "ST4：close hth");
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, *hv as u64, 0, 0), 0, "ST4：close hv");
+    }
+    assert_eq!(process_live(), live4, "ST4：活进程数回段前值");
+    assert_eq!(crate::aspace::asid_active_count(), a4, "ST4：放号配平");
+
+    // ---- ST5：离场槽契约与 KL 窗内 drop ----
+    // (1) 离场槽的存取契约（直调；任务 = `try_prepare_user` 产出的独占
+    //     Task，不在任何队列上）：存后未冲刷 REAPQ 条数不变；冲刷恰加一；
+    //     再冲刷零动作。红：`departed_store` 自己压队（存后即加一）；
+    //     `departed_flush` 不清槽（再冲刷再加一）或不压队（冲刷不加一）。
+    // (2) 顶占位：槽里已有一枚时再存，旧占位者须被压进 REAPQ（否则被顶掉
+    //     泄漏 Task 与 16KiB 栈）。红：`departed_store` 不压旧占位者。
+    // (3) KL 窗内 drop：探针包住 KLOCK_OPS 的取放——取后与放前各快照一次
+    //     页水位。弹出段在 REAPQ 锁窗内、不还帧：取 KL 时水位须仍是入口
+    //     值；drop 段须在放 KL 之前做完：放 KL 时水位须已是终值；取放各
+    //     恰一次。红：drop 挪回 REAPQ 锁窗（取锁快照低于入口值）；或挪到
+    //     放锁之后（放锁快照高于终值）；或去掉 KL 取放（计数不动）。本钉钉的
+    //     是两段锁窗的结构——KL 窗对 Task 释放冗余但充分（分配面另有自锁，
+    //     见 `reap_drain` 头注），去掉 KL 取放会红是预期。
+    //     跨核时序（在队即已离栈）单核钉不到，由 SMP 冒烟验证。
+    // (4) 首切实测：真实首切进内核任务蹦床，蹦床的钩子调用序列把离场槽压
+    //     进 REAPQ，入口实参跨钩子调用保真；槽空时首切不动 REAPQ（对照）。
+    //     红：蹦床不调钩子（`blr` 被删、`cbz` 判反、槽读错）；钩子成空壳；
+    //     钩子重复压队；钩子覆写入口实参。
+    let r5 = berry_sched::reapq_len();
+
+    /// 造一个不在任何队列上的独占 Task（16KiB 栈真分配）。
+    fn st5_lone_task(name: &'static [u8]) -> *mut berry_sched::Task {
+        berry_sched::try_prepare_user(
+            0x1000, 0, 0, [0; 4], 0x2000, name, 0, 0, 0, 0, 0, false,
+        )
+        .expect("ST5：造独占 Task（可信语境）") as *mut berry_sched::Task
+    }
+
+    // (1)
+    let t1 = st5_lone_task(b"stSlot1");
+    // SAFETY: t1 独占、不在任何队列、无人的栈在用；存后本测试不再触它；
+    // ktest 单核屏蔽窗、CURRENT 空（存后到冲刷之间没有换栈）。
+    unsafe { berry_sched::departed_store(t1) };
+    assert_eq!(berry_sched::reapq_len(), r5, "ST5(1)：存后未冲刷——REAPQ 条数不变");
+    // SAFETY: IRQ 屏蔽、无物理锁在身。
+    unsafe { berry_sched::departed_flush() };
+    assert_eq!(berry_sched::reapq_len(), r5 + 1, "ST5(1)：冲刷恰压一条");
+    // SAFETY: 同上。
+    unsafe { berry_sched::departed_flush() };
+    assert_eq!(berry_sched::reapq_len(), r5 + 1, "ST5(1)：再冲刷零动作");
+
+    // (2)
+    let t2 = st5_lone_task(b"stSlot2");
+    let t3 = st5_lone_task(b"stSlot3");
+    // SAFETY: 同 (1)；第二次存时槽里的 t2 必已「离栈」（测试语义：存后未
+    // 再触）。
+    unsafe {
+        berry_sched::departed_store(t2);
+        berry_sched::departed_store(t3);
+    }
+    assert_eq!(berry_sched::reapq_len(), r5 + 2, "ST5(2)：顶占位——旧占位者须被压进 REAPQ");
+    // SAFETY: 同 (1)。
+    unsafe { berry_sched::departed_flush() };
+    assert_eq!(berry_sched::reapq_len(), r5 + 3, "ST5(2)：新占位者冲刷后压队");
+
+    // (3)
+    static ST5_ACQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static ST5_REL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static ST5_PAGES_AT_ACQ: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    static ST5_PAGES_AT_REL: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    fn st5_probe_acquire() {
+        berry_hal_aarch64::kern_lock::kern_acquire();
+        ST5_PAGES_AT_ACQ.store(crate::mm::allocated_pages(), core::sync::atomic::Ordering::Relaxed);
+        ST5_ACQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    fn st5_probe_release() {
+        ST5_PAGES_AT_REL.store(crate::mm::allocated_pages(), core::sync::atomic::Ordering::Relaxed);
+        ST5_REL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        berry_hal_aarch64::kern_lock::kern_release();
+    }
+    let saved_ops = berry_sched::klock_ops();
+    let Some(saved_ops) = saved_ops else {
+        panic!("ST5(3)：ktest 期 KLOCK_OPS 须已安装（main 在 ktest 之前注册）");
+    };
+    let (acq0, rel0) = (
+        ST5_ACQ.load(core::sync::atomic::Ordering::Relaxed),
+        ST5_REL.load(core::sync::atomic::Ordering::Relaxed),
+    );
+    let pages_before = crate::mm::allocated_pages();
+    // 装探针后只调排水件本身：中间不得有任何别的 KLOCK_OPS 取放。
+    berry_sched::set_klock_ops(berry_sched::KlockOps {
+        kern_acquire: st5_probe_acquire,
+        kern_release: st5_probe_release,
+        print_lock: saved_ops.print_lock,
+        print_unlock: saved_ops.print_unlock,
+    });
+    let dropped = berry_sched::reap_drain_bounded(1);
+    let pages_after = crate::mm::allocated_pages();
+    berry_sched::set_klock_ops(saved_ops);
+    assert_eq!(dropped, 1, "ST5(3)：单拍须恰弹一条");
+    assert_eq!(
+        (
+            ST5_ACQ.load(core::sync::atomic::Ordering::Relaxed),
+            ST5_REL.load(core::sync::atomic::Ordering::Relaxed),
+        ),
+        (acq0 + 1, rel0 + 1),
+        "ST5(3)：drop 段外须恰开一次 KL 窗（取放各一次）"
+    );
+    assert!(
+        pages_before - pages_after >= 4,
+        "ST5(3)：一个 Task 的 16KiB 栈须还帧（入口 {pages_before}、末值 {pages_after}）"
+    );
+    assert_eq!(
+        ST5_PAGES_AT_ACQ.load(core::sync::atomic::Ordering::Relaxed),
+        pages_before,
+        "ST5(3)：取 KL 之前不得还帧——drop 不在 REAPQ 锁窗内"
+    );
+    assert_eq!(
+        ST5_PAGES_AT_REL.load(core::sync::atomic::Ordering::Relaxed),
+        pages_after,
+        "ST5(3)：放 KL 之前 drop 须做完"
+    );
+    // (4) 首切实测（结构钉 `test_first_run_hook_pin` 只钉字节——这里让真蹦床
+    //     跑一遍）：钩子槽临时装现役注册件 `departed_flush_hook`（boot 在
+    //     ktest 之后才注册；存测前值、段末恢复），离场槽存一枚独占 Task，
+    //     再做一次真实首切——新上下文经 `context_switch` 落进内核任务蹦床，
+    //     对端函数立即切回。回到本函数时入口实参原样（钩子调用夹在上下文
+    //     装载与实参落位之间，不得毁 x20）、REAPQ 恰加一；槽空时再首切一次
+    //     作对照（条数不再变）。红：蹦床的 `blr` 被删、`cbz` 判反、槽读错
+    //     （钩子不被调——条数不变）；`departed_flush_hook` 成空壳（同红）；
+    //     钩子重复压队（条数加二）；入口实参被钩子覆写。用户蹦床的同一段
+    //     调用序列单核自测窗进不了 EL0，只由结构钉与 SMP 冒烟盖。
+    static mut ST5_FR_MAIN: TaskContext = TaskContext::ZERO;
+    static mut ST5_FR_OTHER: TaskContext = TaskContext::ZERO;
+    static mut ST5_FR_STACK: TestStack4096 = TestStack4096([0; 4096]);
+    static ST5_FR_ARG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    extern "C" fn st5_fr_ping(arg: usize) -> ! {
+        // 蹦床在调入口函数之前解蔽 IRQ；本测试走 boot 屏蔽窗——先复蔽
+        //（`switch_ping_fn` 同款）。
+        berry_hal_aarch64::disable_irq();
+        ST5_FR_ARG.store(arg, core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: 当前 DAIF 屏蔽（复蔽于上），满足 context_switch 的
+        // `PSTATE.I==1` 不变式。两 ctx 不别名。
+        unsafe {
+            berry_hal_aarch64::task::context_switch(
+                &raw mut ST5_FR_OTHER,
+                &raw const ST5_FR_MAIN,
+            );
+        }
+        berry_hal_aarch64::halt()
+    }
+    let saved_hook = unsafe { berry_hal_aarch64::first_run_hook_slot() };
+    let r_fr = berry_sched::reapq_len();
+    let t4 = st5_lone_task(b"stFirstRun");
+    // SAFETY: t4 独占（同 (1)）；ktest 单核屏蔽窗；槽在段末恢复测前值。
+    unsafe {
+        berry_hal_aarch64::set_first_run_hook(berry_sched::departed_flush_hook);
+        berry_sched::departed_store(t4);
+    }
+    assert_eq!(berry_sched::reapq_len(), r_fr, "ST5(4)：首切前——REAPQ 条数不变");
+    let fr_stack_top = (&raw const ST5_FR_STACK) as *const u8 as usize
+        + core::mem::size_of::<TestStack4096>();
+    // 首切（带一枚入口实参）：新上下文经蹦床起步，对端函数立即切回。
+    // SAFETY: DAIF 屏蔽（ktest boot 窗）；两 ctx 静态、不别名；栈顶 16 对齐。
+    unsafe {
+        ST5_FR_OTHER = TaskContext::new_kernel(st5_fr_ping, 0x5A5A_5151, fr_stack_top);
+        berry_hal_aarch64::task::context_switch(
+            &raw mut ST5_FR_MAIN,
+            &raw const ST5_FR_OTHER,
+        );
+    }
+    // <- st5_fr_ping 切回 ST5_FR_MAIN 时续行于此。
+    assert_eq!(
+        ST5_FR_ARG.load(core::sync::atomic::Ordering::Relaxed),
+        0x5A5A_5151,
+        "ST5(4)：入口实参须跨钩子调用保真"
+    );
+    assert_eq!(
+        berry_sched::reapq_len(),
+        r_fr + 1,
+        "ST5(4)：新任务首切须经蹦床钩子把离场槽压进 REAPQ——条数恰加一"
+    );
+    // 对照：槽已空，再首切一次，条数不再变（上一个对端函数停在自己的
+    // `context_switch` 调用上、永不被切回——它的上下文与栈由这一次首切重用）。
+    // SAFETY: 同上。
+    unsafe {
+        ST5_FR_OTHER = TaskContext::new_kernel(st5_fr_ping, 0x5A5A_5152, fr_stack_top);
+        berry_hal_aarch64::task::context_switch(
+            &raw mut ST5_FR_MAIN,
+            &raw const ST5_FR_OTHER,
+        );
+    }
+    assert_eq!(
+        ST5_FR_ARG.load(core::sync::atomic::Ordering::Relaxed),
+        0x5A5A_5152,
+        "ST5(4)：对照首切须真的再进一次对端函数"
+    );
+    assert_eq!(
+        berry_sched::reapq_len(),
+        r_fr + 1,
+        "ST5(4)：槽空时首切不动 REAPQ（对照）"
+    );
+    // 恢复钩子槽的测前值。
+    // SAFETY: ktest 单核屏蔽窗，此后没有首切。
+    unsafe {
+        match saved_hook {
+            Some(f) => berry_hal_aarch64::set_first_run_hook(f),
+            None => berry_hal_aarch64::clear_first_run_hook(),
+        }
+    }
+    // 余下三条（t1、t2、t4）照常排掉，队列回入口值。
+    let mut beats = 0;
+    while berry_sched::reapq_len() > r5 {
+        berry_sched::reap_drain_bounded(REAPQ_SVC_CHUNK);
+        beats += 1;
+        assert!(beats <= 3, "ST5：余下条目排水未收敛（已 {beats} 拍）");
+    }
+    assert_eq!(berry_sched::reapq_len(), r5, "ST5：REAPQ 条数回入口值");
+    assert_eq!(process_live(), live4, "ST5：本段不动活进程数");
+    assert_eq!(ht_drainq_len(), 0, "ST5：本段不动 HT_DRAINQ");
+}
+
+/// SVWX-K（2026-12-05）：系统调用结构锁窗出口与退出钩子入口的清账只看锁位。
+/// `Task.held_locks` 一个字节里 bit1 到 bit5 是锁位，bit6、bit7 是状态位（冻结、
+/// 限流）。状态位可以在系统调用体中间变：send/recv 拷贝段的局部解蔽窗里，tick
+/// 的带限流执法扫环置位；或体内任一次任务语境的出选扫描（快路的直切探测、
+/// 段出口检查点）给当前任务补位。两处调试断言原先都比整字节——`svc_window`
+/// 出口 `held == class`、退出钩子入口 `held ⊆ mask`——带着状态位的任务一走到
+/// 就停机：2026-12-05 二十轮门第 18 轮实抓 `held=0xAE class=0x2E`
+/// （`KERNEL PANIC at sched/src/sched.rs:574`）。样本：手搭当前任务过三形
+///（限流、冻结、双位）各进出 `svc_window` 一遍，体内按执法的写形置位；体内
+///（全谱死亡路径的形）与出口之后（内核任务直调的形）各过一次退出钩子入口
+/// 断言。出口之后状态位原样留着、锁位清干净、声明类清零，SLEEPQ 锁可物理
+/// 取。红：出口断言改回比整字节，第一形出口当场停机，停机面
+/// `left: 174 right: 46`；退出钩子入口断言改回比整字节，第一形体内当场停机。
+/// 标记 `SVWX-K ok`（非 smoke 标记）。末位新号纪律——ktest done 前、
+/// sched::init 前跑（单核屏蔽窗）。
+fn test_svc_exit_state_bits() {
+    use berry_hal_aarch64::kern_lock::{
+        svc_exit_clean, svc_hook_clean, SVC_CLASS_ALL, SVC_CLASS_SQ_RQ, SVC_CLASS_SQ_RQ_TABLE,
+        HELD_STATE_BITS,
+    };
+    use berry_sched::{svc_window, Task, HELD_FROZEN, HELD_THROTTLE};
+
+    extern "C" fn svwx_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+    // 掩码单源对拍：svcface 钉的 0xC0 恰是 ringface 的冻结位并限流位。
+    assert_eq!(
+        HELD_STATE_BITS,
+        HELD_FROZEN | HELD_THROTTLE,
+        "SVWX：状态位掩码须恰是冻结位并限流位"
+    );
+    // 实抓的那一枚在两条纯律上都过（宿主 svcface 同款钉，这里钉的是取用路径）。
+    assert!(
+        svc_exit_clean(SVC_CLASS_SQ_RQ_TABLE | HELD_THROTTLE, SVC_CLASS_SQ_RQ_TABLE),
+        "SVWX：带限流位的 0x2E 类出口须判清账"
+    );
+    assert!(
+        svc_hook_clean(SVC_CLASS_ALL | HELD_THROTTLE, SVC_CLASS_ALL),
+        "SVWX：带限流位的全谱死亡路径须判钩子窗外"
+    );
+
+    let cur = Task::new_kernel_with_as(svwx_dummy, 0, b"svwx".as_slice(), 0, 0);
+    assert_eq!(cur.held_locks, 0, "SVWX：手搭当前任务须零持有位");
+    let cur: &'static mut Task = alloc::boxed::Box::leak(cur);
+    let saved = berry_sched::current_set_kt(cur as *mut Task);
+    assert!(saved.is_null(), "SVWX：ktest 期前置 CURRENT 须空");
+
+    // 三形：(声明类, 体内落上来的状态位)。
+    let forms = [
+        (SVC_CLASS_SQ_RQ_TABLE, HELD_THROTTLE),
+        (SVC_CLASS_SQ_RQ, HELD_FROZEN),
+        (SVC_CLASS_ALL, HELD_FROZEN | HELD_THROTTLE),
+    ];
+    for (class, st) in forms {
+        // 每形从零持有位起（上一形留下的状态位先清——形与形互不借位）。
+        cur.held_locks = 0;
+        // SAFETY: 单核屏蔽窗、结构锁无人持有、CURRENT 是上面手搭的盒。
+        unsafe { svc_window(class, true) };
+        assert_eq!(cur.held_locks, class, "SVWX：入口须记声明类");
+        // 体内：状态位落上来（tick 的 IRQ 语境扫环、任务语境出选扫描补位的写形）。
+        cur.held_locks |= st;
+        assert_ne!(
+            cur.held_locks, class,
+            "SVWX：样本前提——整字节此刻不等于声明类"
+        );
+        // 退出钩子入口断言：process_exit、thread_exit、EL0 fault 链在体内就走它
+        //（EL0 被限流的任务转头调 process_exit 的形）。旧谓词比整字节，在这一行停机。
+        berry_sched::assert_exit_hook_windows_closed_kt();
+        // SAFETY: 与上面的入口配对；旧断言（比整字节）在这一行停机。
+        unsafe { svc_window(class, false) };
+        assert_eq!(cur.held_locks, st, "SVWX：出口须只清锁位、状态位留着");
+        assert_eq!(cur.svc_mask, 0, "SVWX：出口须清声明类");
+        // 窗外带着状态位同样过（内核任务直调退出面的形）。
+        berry_sched::assert_exit_hook_windows_closed_kt();
+    }
+
+    // SLEEPQ 锁物理已放：取得到（位已清——是物理取）；RQ 双锁由第二形入口重取
+    // 证得（没放即自旋不归）。
+    let sqp = berry_sched::sq_lock();
+    assert!(sqp, "SVWX：出口之后 SQ 须可物理取");
+    berry_sched::sq_unlock(sqp);
+    let back = berry_sched::current_set_kt(saved);
+    assert!(
+        core::ptr::eq(back, cur as *mut Task),
+        "SVWX：复位前当前任务须仍是手搭者"
+    );
+    assert_eq!(cur.held_locks, HELD_FROZEN | HELD_THROTTLE, "SVWX：末形状态位");
+    // SAFETY: `cur` 是上面 `Box::leak` 所出的独占盒，此刻不在任何环、队列、
+    // 槽上，CURRENT 已复位——由本样本收回。
+    unsafe { drop(alloc::boxed::Box::from_raw(cur as *mut Task)) };
+    berry_hal_aarch64::uart_puts(b"SVWX-K ok\n");
+}
+
+/// 退出回收类钉板共用的真对象属主（F8 形：Process + Thread 落 bootstrap
+/// 表，运行钉住 + 末线程簿记位）——群杀的退出钩子裸解引用 pinned/thread_key，
+/// 伪键必炸。返回 (进程钉键, 线程键, process 句柄, thread 句柄, root Vmar
+/// 句柄)——收尾须把三个句柄都关掉，Vmar 才 Drop 还帧放号。每个属主恰配一个
+/// 任务：钩子的线程放钉与末线程计数按任务各走一次。
+fn reclaim_owner() -> (usize, usize, u32, u32, u32) {
+    use crate::handle::{KernelObj, ObjType, RIGHT_MANAGE};
+    use crate::process::{Process, Thread};
+    use crate::vmar::Vmar;
+    let ht = crate::syscall::bootstrap_table();
+    let vm = Vmar::new_root(crate::mm::frames(), crate::aspace::alloc_asid())
+        .expect("回收钉板：建 root Vmar（可信语境）");
+    let (pa, asid) = (vm.ttbr0_pa(), vm.asid());
+    let hv = ht.insert(KernelObj::Vmar(vm), RIGHT_MANAGE).expect("回收钉板：登记 Vmar");
+    let (vref, _) = ht.get_raw(hv, ObjType::Vmar, 0).expect("回收钉板：取 Vmar 引用");
+    let hp = ht
+        .insert(KernelObj::Process(unsafe { Process::new(vref, pa, asid) }), RIGHT_MANAGE)
+        .expect("回收钉板：登记 Process");
+    let (pref, _) =
+        ht.get_raw(hp, ObjType::Process, RIGHT_MANAGE).expect("回收钉板：取 Process 引用");
+    let hth = ht
+        .insert(KernelObj::Thread(unsafe { Thread::new(pref) }), RIGHT_MANAGE)
+        .expect("回收钉板：登记 Thread");
+    let (tref, _) = ht.get_raw(hth, ObjType::Thread, RIGHT_MANAGE).expect("回收钉板：取 Thread 引用");
+    // SAFETY: 真对象（刚 get_raw）；运行钉住与退出钩子的 release 成对；末线程
+    // 簿记位使钩子走 Process 收口；单核屏蔽窗。
+    unsafe {
+        (*pref.as_ptr()).retain();
+        (*tref.as_ptr()).retain();
+        (*pref.as_ptr()).obj.as_process_mut().unwrap().live_threads = 1;
+    }
+    (pref.as_ptr() as usize, tref.as_ptr() as usize, hp, hth, hv)
+}
+
+/// 给 [`reclaim_owner`] 的属主造一个 runqueue 在席任务（F8 形：entry/sp 伪
+/// VA，不派发；群杀经 runqueue 臂收）。
+fn reclaim_rq_task(name: &'static [u8], p_key: usize, t_key: usize) -> &'static mut berry_sched::Task {
+    let s = berry_sched::try_spawn_user(
+        0x1000, 0, 0, [0; 4], 0x2000, name, 0, 0, 0, p_key, t_key, false,
+    )
+    .expect("回收钉板：造 RQ 在席任务（可信语境）");
+    // SAFETY: try_spawn_user 返回入环的任务指针；ktest 单核屏蔽窗内独占改字段。
+    unsafe { &mut *(s as *mut berry_sched::Task) }
+}
+
+/// 强杀配平钉板（2026-11-25——`Task::sleep_pins` 登记、群杀两臂与自退尾代放）。
+/// 根因面：睡在 wait / 供给号里的任务带着跨睡眠 retain；被 terminate 时永不
+/// 续行，原定出口的放钉不会发生——此前按安全向整枚泄漏：对象永活、无
+/// UAF，但被杀进程的专属通道两端都到不了终局，队列预储页随之永久滞留
+///（GUI 回收路每轮净漏两页）。五段加末段：SP0 无任务语境的登记与清登记空
+/// 操作返回（钉的是判空守卫在位）；SP1 睡眠队列臂——钉数组落在被杀任务自己
+/// 的内核栈上（真几何：放行方经登记指针读另一任务的栈），群杀后钉恰放一次、
+/// 登记清零；SP2 runqueue 臂——已唤醒未续行的在席任务同款（两枚钉、同一
+/// 对象重复合法）；SP3 契约——代放如实返回钉数、重复调用返回 0、无登记的
+/// 任务群杀照常；SP4 钉是最后对外引用（代放必须经 `release_with_note` 的牙
+/// 口）：(1) 两端表柄都先关再群杀，群杀返回前即全终局、恰还两页，此后不再
+/// 读两端指针，(2) 只关一端再群杀，被钉的一端只剩互钉且已标 DEAD，经对端
+/// 发件得 -EBADSTATE，对端表柄关掉后恰还两页；末段全终局——两端表柄关光
+/// 后通道对恰还两页队列预储块。红：把 `release_one_sleep_pin` 里的
+/// `release_with_note` 换成裸 `ObjRef::release`——SP1 到 SP3 与末段照绿（裸
+/// 放同样减一，两页仍由关柄路径还），SP4(1) 红在水位、SP4(2) 红在 DEAD 位
+/// 与发件返回值。登记半边的覆盖面：ktest 期 CURRENT 为空，五个半号的登记
+/// 点与醒来出口的清登记都只走判空早返——写字段、重入断言与「出口先清后
+/// 放」的非空路径在 ktest 不可达，归任务语境的冒烟。收尾对拍：活进程数、
+/// 在用 ASID 数、REAPQ 条数回段前值，六枚被杀任务的栈随 Drop 还帧。静默执
+/// 法；末位新号纪律——ktest done 前、sched::init 前跑（单核屏蔽窗；退出钩子
+/// 与代放钩子已由 install 注册）。
+fn test_sleep_pin_release() {
+    use crate::abi_gen::ERR_BAD_STATE;
+    use crate::channel::ChannelEnd;
+    use crate::handle::{KernelObj, ObjType, RIGHT_RECV, RIGHT_SEND};
+    use crate::process::{ht_drain_flush, ht_drain_pending, process_live, REAPQ_SVC_CHUNK};
+    use crate::syscall::{bootstrap_table, NR_CHANNEL_SEND, NR_HANDLE_CLOSE};
+    use core::ptr::NonNull;
+
+    /// 通道端的引用数。
+    fn refs_of(o: NonNull<crate::handle::ObjRef>) -> usize {
+        // SAFETY: 调用点持活引用（表柄或互钉）；只读；单核屏蔽窗。
+        unsafe { (*o.as_ptr()).refcount() }
+    }
+
+    /// 通道端的（引用数，是否 DEAD）。
+    fn end_state(o: NonNull<crate::handle::ObjRef>) -> (usize, bool) {
+        // SAFETY: 调用点持活引用（互钉在终局前恒在）；只读；单核屏蔽窗。
+        unsafe {
+            let r = &*o.as_ptr();
+            (r.refcount(), r.obj.as_channel().is_some_and(|e| e.dead()))
+        }
+    }
+
+    static SPBUF: [u8; 8] = [0x5a; 8];
+
+    // 段前值（收尾对拍用）：活进程数、在用 ASID 数、REAPQ 条数。页水位不与
+    // 段前值对拍——小对象 slab 页不归还 buddy（heap.rs 模块头），段内新建的
+    // Process/Thread/ChannelEnd/Task 小对象可能留下新 slab 页；还帧面由各臂
+    // 的「恰还两页」与收尾的「每枚 Task 至少还 4 帧」分别钉。
+    let (live0, a0, r0) = (
+        process_live(),
+        crate::aspace::asid_active_count(),
+        berry_sched::reapq_len(),
+    );
+
+    // ---- SP0：无任务语境（ktest 期 CURRENT 为空）——登记/清登记空操作返回 ----
+    // 钉的是判空守卫在位：删掉 set 或 clear 里的判空即对空指针读写字段，EL1
+    // 数据异常落 fatal halt，ktest 当场红。钉数组内容的断言只是辅证（set 与
+    // clear 的任何实现都不写数组）。
+    let mut probe = [0usize; 2];
+    berry_sched::set_current_sleep_pins(probe.as_mut_ptr(), 2);
+    berry_sched::clear_current_sleep_pins();
+    assert_eq!(probe, [0, 0], "SP0：无任务语境的登记与清登记须空操作返回（判空守卫在位）");
+
+    // ---- 布景：一个通道对（两端同落 bootstrap 表）+ 四个属主（每属主恰一
+    // 个任务——退出钩子的线程放钉与末线程计数按任务各走一次）----
+    let ht = bootstrap_table();
+    let (p1, t1k, hp1, hth1, hv1) = reclaim_owner();
+    let (p2, t2k, hp2, hth2, hv2) = reclaim_owner();
+    let (p3, t3k, hp3, hth3, hv3) = reclaim_owner();
+    let (p4, t4k, hp4, hth4, hv4) = reclaim_owner();
+    let (ea, eb) = (
+        ChannelEnd::try_unpaired(false).unwrap(),
+        ChannelEnd::try_unpaired(false).unwrap(),
+    );
+    let ha = ht.insert(KernelObj::Channel(ea), RIGHT_RECV).unwrap();
+    let hb = ht.insert(KernelObj::Channel(eb), RIGHT_SEND | RIGHT_RECV).unwrap();
+    let (aref, _) = ht.get_raw(ha, ObjType::Channel, 0).unwrap();
+    let (bref, _) = ht.get_raw(hb, ObjType::Channel, 0).unwrap();
+    // SAFETY: 两指针刚 get_raw 过（在表、类型 Channel）——create 同款配对。
+    unsafe { ChannelEnd::pair(aref, bref) };
+    assert_eq!((refs_of(aref), refs_of(bref)), (2, 2), "SP：配对后两端各 = 表柄 + 互钉");
+
+    // ---- SP1：睡眠队列臂 ----
+    let sleeper = mk_freeze_task(b"spSlp".as_slice(), p1);
+    sleeper.thread_key = t1k;
+    // 手搭「阻塞在 object_wait_many([A, A])」形态：挂队键 = A 的 ObjRef 地址
+    //（请求位留 0——不入 PI 捐赠图，WAKEP 同款）。
+    sleeper.wait_obj = aref.as_ptr() as usize;
+    // 钉数组落在被杀任务自己的内核栈顶（真几何）。
+    let stack = sleeper.kstack.as_mut().expect("SP1：手搭任务带内核栈");
+    let slot = ((stack.as_ptr() as usize + stack.len() - 2 * core::mem::size_of::<usize>())
+        & !(core::mem::align_of::<usize>() - 1)) as *mut usize;
+    // SAFETY: 两枚钉 = A 的两次 retain（与代放成对）；栈顶两个对齐字未被手搭
+    // 任务使用（永不派发）；单核屏蔽窗。
+    unsafe {
+        (*aref.as_ptr()).retain();
+        (*aref.as_ptr()).retain();
+        slot.write(aref.as_ptr() as usize);
+        slot.add(1).write(aref.as_ptr() as usize);
+    }
+    sleeper.sleep_pins = slot as usize;
+    sleeper.sleep_pins_n = 2;
+    berry_sched::sleepq_insert(sleeper);
+    assert_eq!(refs_of(aref), 4, "SP1：睡者两枚钉在身");
+
+    // ---- SP2：runqueue 臂的布景（已唤醒未续行、钉仍在身的在席任务） ----
+    let s2 = reclaim_rq_task(b"spRQ".as_slice(), p2, t2k);
+    // SAFETY: 两枚钉 = B 的两次 retain（与代放成对）；单核屏蔽窗。
+    unsafe {
+        (*bref.as_ptr()).retain();
+        (*bref.as_ptr()).retain();
+    }
+    let mut pins2 = [bref.as_ptr() as usize; 2];
+    s2.sleep_pins = pins2.as_mut_ptr() as usize;
+    s2.sleep_pins_n = 2;
+    assert_eq!(refs_of(bref), 4, "SP2：在席任务两枚钉在身");
+
+    // ---- SP3 布景：一枚钉的任务（直调契约）+ 无登记任务 ----
+    let s3 = reclaim_rq_task(b"spRQ1".as_slice(), p3, t3k);
+    let mut pins3 = [bref.as_ptr() as usize];
+    // SAFETY: 一枚钉 = B 的 retain（与代放成对）；单核屏蔽窗。
+    unsafe { (*bref.as_ptr()).retain() };
+    s3.sleep_pins = pins3.as_mut_ptr() as usize;
+    s3.sleep_pins_n = 1;
+    assert_eq!(refs_of(bref), 5, "SP3：直调任务的钉在身");
+    // 无登记任务（SP3 的对照）也先造好：水位窗口内只许有放钉、群杀与关柄。
+    let s4 = reclaim_rq_task(b"spRQ0".as_slice(), p4, t4k);
+    let wm_a = crate::mm::allocated_pages();
+
+    // ---- 行动：SP1 群杀（睡眠队列臂） ----
+    // SAFETY: 属主真对象 + 运行钉住（F8 形）；单核屏蔽窗。
+    let killed = unsafe { berry_sched::kill_all_tasks_by_pinned(p1, 0) };
+    assert_eq!(killed, Some((b"spSlp".as_slice(), 1)), "SP1：群杀须恰收 spSlp 一枚");
+    // 红：睡眠队列臂漏调代放——引用数停在 4、登记残留。
+    assert_eq!(refs_of(aref), 2, "SP1：群杀后睡者的两枚钉须恰放一次（回到表柄 + 互钉）");
+    assert_eq!((sleeper.sleep_pins, sleeper.sleep_pins_n), (0, 0), "SP1：代放须清登记");
+
+    // ---- 行动：SP2 群杀（runqueue 臂） ----
+    // SAFETY: 同上。
+    let killed = unsafe { berry_sched::kill_all_tasks_by_pinned(p2, 0) };
+    assert_eq!(killed, Some((b"spRQ".as_slice(), 1)), "SP2：群杀须恰收 spRQ 一枚");
+    // 红：runqueue 臂漏调代放——引用数停在 5（含 SP3 的一枚）。
+    assert_eq!(refs_of(bref), 3, "SP2：群杀后在席任务的两枚钉须恰放一次（表柄 + 互钉 + SP3 一枚）");
+    assert_eq!((s2.sleep_pins, s2.sleep_pins_n), (0, 0), "SP2：代放须清登记");
+
+    // ---- SP3：直调契约 + 无登记任务群杀 ----
+    // 直调合同：s3 在环上但不在 CPU 上跑、此后被杀不续行，钉数组是本函数栈
+    // 上的定值；KL 不在身——这枚钉不是末位引用（B 另有表柄与互钉），钩子只
+    // 减引用、不走 Drop 链。
+    // SAFETY: 合同见上；单核屏蔽窗。
+    assert_eq!(unsafe { berry_sched::release_sleep_pins_of(s3) }, 1, "SP3：代放须如实返回钉数（钩子已注册）");
+    // 红：代放钩子没注册（上一行返回 0）或没经钩子放（引用数不回落）。
+    assert_eq!(refs_of(bref), 2, "SP3：直调代放后钉须已放");
+    // SAFETY: 同上（登记已清——幂等再调）。
+    assert_eq!(unsafe { berry_sched::release_sleep_pins_of(s3) }, 0, "SP3：重复代放须返回 0（幂等）");
+    assert_eq!(refs_of(bref), 2, "SP3：重复代放不得再放钉");
+    // s3（曾带钉、已清）与 s4（从未登记）各群杀一次，照常收恰一枚。
+    // SAFETY: s3 活（在环上）、属主真对象；单核屏蔽窗。
+    let killed = unsafe { berry_sched::kill_all_tasks_by_pinned(p3, 0) };
+    assert_eq!(killed.map(|(_, n)| n), Some(1), "SP3：曾带钉的任务群杀须照常收一枚");
+    assert_eq!((s4.sleep_pins, s4.sleep_pins_n), (0, 0), "SP3：新任务须无登记");
+    // SAFETY: s4 活（在环上）；单核屏蔽窗。
+    assert_eq!(unsafe { berry_sched::release_sleep_pins_of(s4) }, 0, "SP3：无登记须返回 0");
+    // SAFETY: 同上。
+    let killed = unsafe { berry_sched::kill_all_tasks_by_pinned(p4, 0) };
+    assert_eq!(killed.map(|(_, n)| n), Some(1), "SP3：无登记的任务群杀须照常收一枚");
+
+    // ---- 末段：全终局水位 ----
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, ha as u64, 0, 0), 0, "SP：close ha");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hb as u64, 0, 0), 0, "SP：close hb");
+    // 红：任一枚钉没放——端点引用数不归一、全终局不触发，水位不动。代放换
+    // 成裸放时这里照绿（五次钉放的放前引用数都大于 2，不落终局边；两页由
+    // 关柄路径还）——那面的牙口在 SP4。
+    assert_eq!(
+        wm_a - crate::mm::allocated_pages(),
+        2,
+        "SP：两端表柄关光后通道对须全终局、恰还两页队列预储块"
+    );
+
+    // ---- SP4(1)：钉是最后对外引用——两端表柄都先关、再群杀 ----
+    // 睡钉是被钉端最后一枚对外引用：代放须落终局边——标 DEAD、见对端也
+    // 只剩互钉即全终局，两页队列预储块在群杀返回前还清。红：
+    // release_one_sleep_pin 换成裸 ObjRef::release（引用数同样减一、终局不
+    // 触发——水位不动）；runqueue 臂漏调代放（同红）。末行断言之后两端已
+    // 销毁，不再读它们的指针。
+    let (p5, t5k, hp5, hth5, hv5) = reclaim_owner();
+    let (ec, ed) = (
+        ChannelEnd::try_unpaired(false).unwrap(),
+        ChannelEnd::try_unpaired(false).unwrap(),
+    );
+    let hc = ht.insert(KernelObj::Channel(ec), RIGHT_RECV).unwrap();
+    let hd = ht.insert(KernelObj::Channel(ed), RIGHT_SEND | RIGHT_RECV).unwrap();
+    let (cref, _) = ht.get_raw(hc, ObjType::Channel, 0).unwrap();
+    let (dref, _) = ht.get_raw(hd, ObjType::Channel, 0).unwrap();
+    // SAFETY: 两指针刚 get_raw 过（在表、类型 Channel）——create 同款配对。
+    unsafe { ChannelEnd::pair(cref, dref) };
+    assert_eq!((refs_of(cref), refs_of(dref)), (2, 2), "SP4(1)：配对后两端各 = 表柄 + 互钉");
+    let s5 = reclaim_rq_task(b"spLast".as_slice(), p5, t5k);
+    let mut pins5 = [cref.as_ptr() as usize];
+    // SAFETY: 一枚钉 = C 的 retain（与代放成对）；单核屏蔽窗。
+    unsafe { (*cref.as_ptr()).retain() };
+    s5.sleep_pins = pins5.as_mut_ptr() as usize;
+    s5.sleep_pins_n = 1;
+    assert_eq!(refs_of(cref), 3, "SP4(1)：在席任务的钉在身");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hc as u64, 0, 0), 0, "SP4(1)：群杀前先关 hc");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hd as u64, 0, 0), 0, "SP4(1)：群杀前先关 hd");
+    // 两端表柄已关：C = 互钉 + 睡眠钉、未 DEAD；D 只剩互钉、已标 DEAD（对端
+    // 仍有人持有，等它的终局）。全系统对这一对的活引用只剩 s5 的那一枚钉。
+    assert_eq!(end_state(cref), (2, false), "SP4(1)：关柄后 C = 互钉 + 睡眠钉、未 DEAD");
+    assert_eq!(end_state(dref), (1, true), "SP4(1)：关柄后 D 只剩互钉、已标 DEAD");
+    let wm_b = crate::mm::allocated_pages();
+    // SAFETY: 属主真对象 + 运行钉住（F8 形）；单核屏蔽窗。
+    let killed = unsafe { berry_sched::kill_all_tasks_by_pinned(p5, 0) };
+    assert_eq!(killed.map(|(_, n)| n), Some(1), "SP4(1)：群杀须恰收 spLast 一枚");
+    assert_eq!((s5.sleep_pins, s5.sleep_pins_n), (0, 0), "SP4(1)：代放须清登记");
+    assert_eq!(
+        wm_b - crate::mm::allocated_pages(),
+        2,
+        "SP4(1)：钉是最后对外引用——群杀返回前须全终局、恰还两页队列预储块"
+    );
+
+    // ---- SP4(2)：钉是最后对外引用——只关一端、再群杀 ----
+    // 被钉端仍被对端（表柄 + 互钉）保活：代放落终局边只标 DEAD、不全终局。
+    // DEAD 位须在群杀面落定——对端经它发件得 -EBADSTATE；对端表柄关掉后才
+    // 全终局、恰还两页。两枚钉（SP1 同几何）：第一枚放前引用数 3 不落终局
+    // 边，第二枚放前恰为 2。红：同上的裸放变异（引用数同样到 1、DEAD 位不
+    // 置——红在 DEAD 位；发件落进满检得 0）；代放少放一枚（引用数停在 2）。
+    let (p6, t6k, hp6, hth6, hv6) = reclaim_owner();
+    let (ee, ef) = (
+        ChannelEnd::try_unpaired(false).unwrap(),
+        ChannelEnd::try_unpaired(false).unwrap(),
+    );
+    let he = ht.insert(KernelObj::Channel(ee), RIGHT_RECV).unwrap();
+    let hf = ht.insert(KernelObj::Channel(ef), RIGHT_SEND | RIGHT_RECV).unwrap();
+    let (eref, _) = ht.get_raw(he, ObjType::Channel, 0).unwrap();
+    let (fref, _) = ht.get_raw(hf, ObjType::Channel, 0).unwrap();
+    // SAFETY: 两指针刚 get_raw 过（在表、类型 Channel）——create 同款配对。
+    unsafe { ChannelEnd::pair(eref, fref) };
+    assert_eq!((refs_of(eref), refs_of(fref)), (2, 2), "SP4(2)：配对后两端各 = 表柄 + 互钉");
+    let s6 = reclaim_rq_task(b"spLast1".as_slice(), p6, t6k);
+    // SAFETY: 两枚钉 = E 的两次 retain（与代放成对）；单核屏蔽窗。
+    unsafe {
+        (*eref.as_ptr()).retain();
+        (*eref.as_ptr()).retain();
+    }
+    let mut pins6 = [eref.as_ptr() as usize; 2];
+    s6.sleep_pins = pins6.as_mut_ptr() as usize;
+    s6.sleep_pins_n = 2;
+    assert_eq!(refs_of(eref), 4, "SP4(2)：在席任务两枚钉在身");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, he as u64, 0, 0), 0, "SP4(2)：群杀前只关 he");
+    assert_eq!(
+        (refs_of(eref), refs_of(fref)),
+        (3, 2),
+        "SP4(2)：关柄后 E = 互钉 + 两枚睡眠钉，F = 表柄 + 互钉"
+    );
+    let wm_c = crate::mm::allocated_pages();
+    // SAFETY: 属主真对象 + 运行钉住（F8 形）；单核屏蔽窗。
+    let killed = unsafe { berry_sched::kill_all_tasks_by_pinned(p6, 0) };
+    assert_eq!(killed.map(|(_, n)| n), Some(1), "SP4(2)：群杀须恰收 spLast1 一枚");
+    assert_eq!((s6.sleep_pins, s6.sleep_pins_n), (0, 0), "SP4(2)：代放须清登记");
+    // E 只剩对端互钉（对象仍活）且已标 DEAD；F 仍被表柄持有、未 DEAD。
+    assert_eq!(end_state(eref), (1, true), "SP4(2)：钉放尽后 E 须只剩互钉且已标 DEAD");
+    assert_eq!(end_state(fref), (2, false), "SP4(2)：F 仍被表柄持有、未 DEAD");
+    assert_eq!(
+        svc6(NR_CHANNEL_SEND as u64, hf as u64, &raw const SPBUF as u64, 8, 0, 0, 0),
+        ERR_BAD_STATE as i64,
+        "SP4(2)：经对端 hf 向已 DEAD 的 E 发件须 -EBADSTATE"
+    );
+    assert_eq!(wm_c, crate::mm::allocated_pages(), "SP4(2)：对端仍被持有——群杀后不全终局、不还帧");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hf as u64, 0, 0), 0, "SP4(2)：close hf");
+    assert_eq!(
+        wm_c - crate::mm::allocated_pages(),
+        2,
+        "SP4(2)：对端表柄关光后全终局、恰还两页队列预储块"
+    );
+
+    // ---- 清场：属主进程随退出钩子进了 HT_DRAINQ——排空后关属主句柄 ----
+    let mut beats = 0;
+    while ht_drain_pending() {
+        ht_drain_flush();
+        beats += 1;
+        assert!(beats <= 300, "SP：清场排水未收敛（已 {beats} 拍）");
+    }
+    for h in [
+        hp1, hth1, hv1, hp2, hth2, hv2, hp3, hth3, hv3, hp4, hth4, hv4, hp5, hth5, hv5, hp6, hth6,
+        hv6,
+    ] {
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, h as u64, 0, 0), 0, "SP：close 属主句柄");
+    }
+
+    // ---- 收尾对拍：段前值 ----
+    // 六次群杀的六枚 Task 都还在 REAPQ（ktest 窗内没有排水点）——经有界排水
+    // 件排掉，逐枚 Drop 归还 16KiB 栈（每枚至少 4 帧）。红：Task Drop 漏还
+    // 栈（还帧不足）；排水件丢条目或弹而不丢（条数不回落、排掉数不是 6）；
+    // 段内脚手架失衡（活进程数、在用 ASID 数不回段前值）。
+    let wm_d0 = crate::mm::allocated_pages();
+    let (mut dropped, mut beats) = (0, 0);
+    while berry_sched::reapq_len() > r0 {
+        dropped += berry_sched::reap_drain_bounded(REAPQ_SVC_CHUNK);
+        beats += 1;
+        assert!(beats <= 4, "SP：收尾排水未收敛（已 {beats} 拍）");
+    }
+    assert_eq!(dropped, 6, "SP：本段六次群杀的六枚 Task 须在收尾全部排掉");
+    let wm_d1 = crate::mm::allocated_pages();
+    assert!(
+        wm_d0 - wm_d1 >= 4 * 6,
+        "SP：六枚 Task 的 16KiB 栈须随 Drop 还帧（入口 {wm_d0}、末值 {wm_d1}）"
+    );
+    assert_eq!(berry_sched::reapq_len(), r0, "SP：REAPQ 条数回段前值");
+    assert_eq!(process_live(), live0, "SP：活进程数回段前值");
+    assert_eq!(crate::aspace::asid_active_count(), a0, "SP：在用 ASID 数回段前值");
+}
+
+// alloc-gate:runtime-arms-begin
+// ↑ 运行期任务语境样本区（自本行起到文件末；tools/alloc-gate.sh 的判读锚）：这里
+//   的样本由开机块装臂、在中断解蔽之后才以任务身份跑，对核同时在动分配器——
+//   帧分配器的串行点是第 5 层 ALLOC_LOCK，本区不许帧分配器裸口（提交、建表走锁版孪生）。
+
+// ---- PTCHURN：页表帧 churn 的 SMP 验证臂（内核第二段件 4，2026-11-24）----
+//
+// 门控与调用语境：kernel/src/main.rs 相 10 块（fw_cfg `opt/berry/ptchurn` 加
+// `smp_active`）在 boot DAIF 屏蔽窗内调 [`ptchurn_smp_arm`]——本函数只做
+// spawn（prio 8 的 master 挂私有表 tag），臂体在任务语境跑，与 ALLOC/HT/PP
+// 风暴臂同构（门控 spawn → 跨核铺位 → 水位对账 → ok 行）。产物行恰一次：
+// 全过 `PTCHURN ok n=<生灭轮数> leak=<终账帧差>`；任一断言不过先打
+// `PTCHURN FAIL n=<已完成轮数> leak=<帧差>` 再 panic 自报名（SMP 下 panic 面
+// 「先整行后炸」——handle.rs integrity_check 同款纪律）。
+//
+// (a) 确定性跨核延迟归还（`vmar.rs` 模块头 I3/I4 的 SMP 面）：一棵新树钉在
+//     CPU1 的 TTBR0 上（钉子任务持有该核），CPU0 走根 Drop——本核不在树上、
+//     不触发本核脱离；断言入延迟队列且帧未还、号未放；通知 CPU1 换到空表；
+//     CPU0 扫描——断言帧已还、号已放。每一步等待都有超时自报名。
+// (b) 多轮生灭后水位对账：走现成的内核侧用户进程生成路径（svc 链同
+//     main.rs `storm_spawn_fleet`——process_create / 代码与数据 VMO / vmar_map
+//     / process_start 根线程恒家核 / thread_start 写者钉到对核），模板取
+//     `user_latslp_code`（arg=0 = 入口即 thread_exit）：每轮建进程、启动
+//     1 加 1..=2 个线程、全退；随后驱动排水（yield 加直调排水面）直到
+//     HT_DRAINQ、延迟队列、孤儿表三空；关柄后断言 `allocated_pages` 终账
+//     帧差在 [`PTCHURN_LEAK_BAND`] 带内（ok 行打实测值）、活进程数与在用
+//     ASID 数回基线、每个写者都落到了对核（放置目标钉的）
+//     （`thread_start` 返回即刻查本核环不见其钉住键——两核各有退出的结构
+//     证；`sw1` 一类的切换计数在对核忙环互轮转时恒涨，不作证据）。
+//
+// 为什么钉子是「带 AS 的 EL1 内核任务」而不是 EL0 线程：根 Drop 会整树清零
+// （I2）——EL0 线程的下一条取指即翻译故障被杀，「停在有界自旋里」不成立；
+// EL1 任务走高半（TTBR1）不受低半清零影响，能在树上稳住、接令后自己把
+// TTBR0 换到空表。内核任务的 `pinned` 恒 0 使 `place()` 恒路由 CPU0，故钉子
+// 由本臂手工装配（`try_new_kernel_with_as` 加写 `pinned`/`spread`/`prio_*`
+// 后 `enqueue_prepared_user`）：`pinned` 取 master 私有表里的哑 Event ObjRef
+// ——非零即进铺核路由，退出钩子对非 Process 的 `pinned` 原样早返
+// （syscall.rs `task_exit_hook` 的防御面），零簿记。
+//
+// 铺核与独占的两件机械（两段共用——读码可证，不赌时序）：
+// - 路由：舰队放置目标（[`crate::fleet_spawn_counted`]，经 [`ptchurn_fleet_spawn`]
+//   置位）——master 置位期间入队的钉子与写者恒落对核，以两头的采纳数自证。
+//   放置启发式（K=2 深度失衡）读的是两环当下的长度，留下的任务被唤醒迁核或
+//   偷取堆到对核、本核环又短时，目标会整批留在本核（雷册 §A177）；跨核
+//   拓扑是这两段的前置条件，靠构造，不从启发式的读数里等。
+// - 独占：钉子 prio 9 压过对核上的 prio 0 忙环（demo 面 task_a/task_b），
+//   tick 出选恒再选中它——TTBR0 不被轮转切走，「对核钉着本树号」在 master
+//   的整个判定窗内是稳定态。
+//
+// 帧断言的静默窗前提：(a) 段的差值断言要求窗内没有第三方动分配器——master
+// 自旋期间不发系统调用、不让出；能动的只剩 CPU0 tick 入口的
+// 回收排水（W3-KL4-b 起在席），而它只还已退出任务的帧。三道机械把这一条做成
+// 构造性的：取基线之前先把回收队列与句柄表排空队列排空（[`ptchurn_quiesce`]）；
+// 取基线起到末次读数全程屏蔽本核中断，tick 不进；钉子自报 SWITCHED 之后不自退，
+// 等 master 读完 (a) 段全部读数、写下 DONE 才离场（[`task_ptchurn_pin`]）——
+// 解蔽之后窗内新到的条目与钉子才由后续排水点回收。将来再加排水点也不受影响。
+// (b) 段的窗（基线到终账）跨六轮
+// 生灭，带演示面的裸靴上不成立：常驻面在窗内有单向净增减（dpg 供给页、ai
+// bench 轮的任务栈、svcmgr 自验链建进程），沉降（连续三读相等）滤得掉慢
+// 波动、滤不掉单向净量——同 boot 形态的 ALLOC 相已据此把水位断言从等值
+// 改成 ±64 带（main.rs `task_alloc_storm` 水位断言注）。故 (b) 段终账
+// 判带不判等值；带值见 [`PTCHURN_LEAK_BAND`]。
+
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize};
+
+/// 钉子握手相位（master 写 RELEASE、DONE；钉子写 PINNED、SWITCHED、WRONG_*；
+/// 双方 Release 写、Acquire 读）。
+const PTCHURN_PIN_INIT: u32 = 0;
+const PTCHURN_PINNED: u32 = 1;
+const PTCHURN_PIN_RELEASE: u32 = 2;
+const PTCHURN_PIN_SWITCHED: u32 = 3;
+const PTCHURN_PIN_WRONG_CPU: u32 = 4;
+const PTCHURN_PIN_WRONG_TABLE: u32 = 5;
+/// master 读完 (a) 段全部帧差读数之后写——钉子见它才离场（见块头注「帧断言的
+/// 静默窗前提」）。
+const PTCHURN_PIN_DONE: u32 = 6;
+
+static PTCHURN_PIN_L1: AtomicUsize = AtomicUsize::new(0);
+static PTCHURN_PIN_ASID: AtomicU16 = AtomicU16::new(0);
+static PTCHURN_PIN_PHASE: AtomicU32 = AtomicU32::new(PTCHURN_PIN_INIT);
+/// (b) 段水位基线（0 = 尚未立——FAIL 行的 leak 记 0）与已完成轮数。
+static PTCHURN_BASE: AtomicUsize = AtomicUsize::new(0);
+static PTCHURN_DONE: AtomicUsize = AtomicUsize::new(0);
+
+/// (b) 段生灭轮数（每轮一个进程加 1 到 2 个写者线程）。
+const PTCHURN_ROUNDS: usize = 6;
+/// (b) 段终账的全局水位带宽（帧）：判据对称（帧差绝对值不大于 5），容的
+/// 是带演示面的裸靴上常驻面在窗内的双向净涨落。它保证的是正向越带即红
+///（帧差大于 5）；「逐轮 1 帧级泄漏必越带」只在窗内常驻净量不小于 0 时
+/// 成立——常驻面净还 k 帧会掩 k 帧（真漏 6 帧读成 6 减 k，k 在 1 到 11
+/// 之间即落带内），ok 行打的 leak 是泄漏与常驻净量之和、分不开。反向越带
+///（常驻面净还超过 5 帧而无泄漏）同样红，是对称带的假红面。标定读数：带
+/// 演示面、去演示面、去演示面并跳 ktest 三种裸靴各一跑，终账帧差均为 0。
+/// 一轮舰队在册的帧 = 表树 3 加每个写者线程栈 4 加代码与数据页，不少于
+/// 14 帧，整轮泄漏远在带外。严格等值留给活进程数、在用 ASID 数、三队列与
+/// (a) 段的逐帧断言（那些量的窗内没有第三方写者）。
+const PTCHURN_LEAK_BAND: i64 = 5;
+const PTCHURN_WRITERS_MAX: usize = 2;
+/// master 睡眠用的哑信号位（永不被置位——只超时醒）。取 56 号位并在 `main.rs` 的
+/// `USER_SIGNAL_BITS` 登记表里占一行（该表原占到 55 号位）；原取 44 号位，与表里
+/// alloc 哑 Event 同位——同位异对象按对象隔离、功能上无害，位号本身须不相交。
+const PTCHURN_EV_BIT: u64 = 1 << 56;
+
+/// 有符号十进制打印（`uart_put_dec` 只认 u64；FAIL 行的 leak 可为负）。
+fn ptchurn_put_i64(v: i64) {
+    if v < 0 {
+        berry_hal_aarch64::uart_puts(b"-");
+    }
+    berry_hal_aarch64::uart_put_dec(v.unsigned_abs());
+}
+
+/// 失败出口：先整行打 `PTCHURN FAIL n=.. leak=..`（PRINT_LOCK 窗内），再
+/// panic 自报名（panic 行带 file:line:col）。
+fn ptchurn_fail(what: &'static str) -> ! {
+    use core::sync::atomic::Ordering;
+    let base = PTCHURN_BASE.load(Ordering::Relaxed);
+    let leak = if base == 0 {
+        0
+    } else {
+        crate::mm::allocated_pages() as i64 - base as i64
+    };
+    berry_hal_aarch64::kern_lock::with_print_lock(|| {
+        berry_hal_aarch64::uart_puts(b"PTCHURN FAIL n=");
+        berry_hal_aarch64::uart_put_dec(PTCHURN_DONE.load(Ordering::Relaxed) as u64);
+        berry_hal_aarch64::uart_puts(b" leak=");
+        ptchurn_put_i64(leak);
+        berry_hal_aarch64::uart_puts(b"\n");
+    });
+    panic!("PTCHURN: {what}")
+}
+
+fn ptchurn_check(cond: bool, what: &'static str) {
+    if !cond {
+        ptchurn_fail(what);
+    }
+}
+
+/// 置位期间起舰队（[`crate::fleet_spawn_counted`]）并以两头的采纳数自证，不过走
+/// 本臂的响亮失败出口（先整行后炸；main.rs 的 `fleet_spawn` 走断言）：对核上的
+/// 采纳不少于 `expect`（钉子 1 个、写者按数——place() 读到了目标），本核上的采纳
+/// 为零（目标没写成自己所在核）。调用方 = 以「落在对核」为前置条件的两段。
+fn ptchurn_fleet_spawn<R>(what: &'static str, expect: usize, spawn: impl FnOnce() -> R) -> R {
+    let (r, fleet_adopted, master_adopted) = crate::fleet_spawn_counted(spawn);
+    ptchurn_check(fleet_adopted >= expect && master_adopted == 0, what);
+    r
+}
+
+/// 自现在起 `secs` 秒的 CNTVCT 截止（§A118 周期域）。
+fn ptchurn_deadline(secs: u64) -> u64 {
+    berry_hal_aarch64::timer::cntvct() + secs * berry_hal_aarch64::timer::cntfrq()
+}
+
+fn ptchurn_expired(deadline: u64) -> bool {
+    berry_hal_aarch64::timer::cntvct() >= deadline
+}
+
+/// 有界自旋等谓词（零锁语境——用在 master 不得睡眠的窗内）。
+fn ptchurn_wait_until(what: &'static str, secs: u64, pred: impl Fn() -> bool) {
+    let dl = ptchurn_deadline(secs);
+    while !pred() {
+        if ptchurn_expired(dl) {
+            ptchurn_fail(what);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// 睡 `ms` 毫秒（哑 Event 超时醒——storm_poll 同形：klock 窗内 block_current，
+/// 醒因须 Timeout；睡即让出本核给 prio 0 任务与 idle 排水）。
+fn ptchurn_sleep(ev: usize, ms: u64) {
+    let step = berry_hal_aarch64::timer::cntfrq() / 1000 * ms;
+    berry_hal_aarch64::kern_lock::klock_enter();
+    let r = berry_sched::block_current(
+        ev,
+        PTCHURN_EV_BIT,
+        berry_hal_aarch64::timer::cntvct() + step,
+    );
+    berry_hal_aarch64::kern_lock::klock_exit();
+    if r != berry_sched::WakeReason::Timeout {
+        ptchurn_fail("PTCHURN：哑 Event 睡眠醒因非 Timeout（跨表 wake 面破损）");
+    }
+}
+
+/// 水位沉降：连续三次读数相等（50ms 步；帽 60s——帽满按现状续跑，由终账
+/// 断言裁决，ALLOC 臂同款口径）。
+fn ptchurn_settle(ev: usize) {
+    let dl = ptchurn_deadline(60);
+    let (mut last, mut stable) = (usize::MAX, 0);
+    while stable < 3 && !ptchurn_expired(dl) {
+        ptchurn_sleep(ev, 50);
+        let p = crate::mm::allocated_pages();
+        if p == last {
+            stable += 1;
+        } else {
+            stable = 0;
+            last = p;
+        }
+    }
+}
+
+/// 钉子任务（带 AS 的 EL1 内核任务，由 master 手工装配后入队——见块头注）。
+/// 落 CPU1 且本核确在本树上才自报 PINNED；否则自报 WRONG_* 退出（master
+/// 侧响亮）。PINNED 后有界自旋等 RELEASE（prio 9 独占对核——TTBR0 不被切
+/// 走），接令后把本核 TTBR0 换到内核空表、自报 SWITCHED，再等 master 写下
+/// DONE 才退出——(a) 段的帧差读数全读完之前，它的 Task 与栈须恒在册（块头注
+/// 「帧断言的静默窗前提」）；master 已死时有界超时照退，不把对核钉死。
+extern "C" fn task_ptchurn_pin(_arg: usize) -> ! {
+    use berry_hal_aarch64 as hal;
+    use core::sync::atomic::Ordering;
+    if hal::smp::cpu_id() != 1 {
+        PTCHURN_PIN_PHASE.store(PTCHURN_PIN_WRONG_CPU, Ordering::Release);
+        berry_sched::exit_current();
+    }
+    let l1_pa = PTCHURN_PIN_L1.load(Ordering::Acquire);
+    let asid = PTCHURN_PIN_ASID.load(Ordering::Acquire);
+    if hal::current_ttbr0_pa() != l1_pa || hal::active_cpu_asids()[1] != asid {
+        PTCHURN_PIN_PHASE.store(PTCHURN_PIN_WRONG_TABLE, Ordering::Release);
+        berry_sched::exit_current();
+    }
+    PTCHURN_PIN_PHASE.store(PTCHURN_PINNED, Ordering::Release);
+    let t0 = hal::timer::cntvct();
+    let cap = 30 * hal::timer::cntfrq();
+    while PTCHURN_PIN_PHASE.load(Ordering::Acquire) != PTCHURN_PIN_RELEASE {
+        if hal::timer::cntvct().wrapping_sub(t0) > cap {
+            panic!(
+                "PTCHURN: CPU1 钉子等放行超时 30s（master 未在钉住窗内完成根 Drop，或已死）"
+            );
+        }
+        core::hint::spin_loop();
+    }
+    // 换到内核空表：HAL 激活面的契约要求 IRQ 屏蔽窗（切换临界区）。
+    let daif = hal::irq_save();
+    hal::disable_irq();
+    hal::activate_aspace(0, 0);
+    hal::irq_restore(daif);
+    PTCHURN_PIN_PHASE.store(PTCHURN_PIN_SWITCHED, Ordering::Release);
+    // 自报之后不自退：master 读 (a) 段帧差的整段窗里，本任务的 Task 与 16KiB
+    // 栈须恒在册。这是第二道——master 那边已把读数窗全程屏蔽了本核中断，窗内
+    // tick 进不来、没有排水点能碰它；这里等 DONE（master 读完最后一个读数才写）
+    // 是不依赖「窗内没有排水点」的那一道：将来有人撤掉屏蔽、或再加一条不经 tick
+    // 的排水路径，钉子晚退这一层仍然兜着。5 秒兜底，master 已死时不把对核钉死。
+    let t1 = hal::timer::cntvct();
+    let done_cap = 5 * hal::timer::cntfrq();
+    while PTCHURN_PIN_PHASE.load(Ordering::Acquire) != PTCHURN_PIN_DONE {
+        if hal::timer::cntvct().wrapping_sub(t1) > done_cap {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    berry_sched::exit_current()
+}
+
+/// 一轮生灭的句柄集（全在 master 私有表；reap 时按序关）。
+struct PtchurnFleet {
+    hp: u32,
+    hv: u32,
+    hc: u32,
+    hd: u32,
+    /// 线程句柄：[0] = 根，[1..threads] = 写者。
+    hth: [u32; 1 + PTCHURN_WRITERS_MAX],
+    threads: usize,
+    /// 写者数与其中已被 `place()` 路由离核（入对核环或已在对核跑完）的个数
+    /// ——两核参与的结构证（见 [`ptchurn_writer_left_cpu0`]）。
+    writers: usize,
+    routed: usize,
+}
+
+/// 写者任务是否已不在本核环上（= 被 `place()` 路由到了对核，或已在对核
+/// 跑完退出）。`thread_start` 返回后立即调：master 独占本核（prio 8、屏蔽
+/// 窗），未路由的写者只可能静止在本核环上——在本核环上查得见即「未路由」。
+/// `thread_key` = 写者 Thread 的 ObjRef 地址（`thread_start` 的钉住键）。
+fn ptchurn_writer_left_cpu0(thread_key: usize) -> bool {
+    use berry_hal_aarch64::kern_lock::klock_enter_irqsave;
+    // 全谱锁窗（IRQ 屏蔽 + 结构先行 + KL 最内）：本核 RQ 窗走查期间无并发
+    // 出入环；结构位已置使 pi_rq_lock 物理退化（SVC 入口预取同款）。
+    let _kl = klock_enter_irqsave();
+    let mut on_cpu0 = false;
+    let phys = berry_sched::pi_rq_lock();
+    berry_sched::for_each_runnable(|t| {
+        // 走查契约：只读字段。
+        if t.thread_key == thread_key {
+            on_cpu0 = true;
+        }
+    });
+    berry_sched::pi_rq_unlock(phys);
+    !on_cpu0
+}
+
+/// 建一个带独立 root Vmar 的用户进程并启动其 EL0 线程（svc 链同 main.rs
+/// `storm_spawn_fleet`；模板 `user_latslp_code`，arg=0 即入口 thread_exit）。
+/// 根线程 process_start 恒家核（spread=false）；写者 thread_start spread=true，
+/// 经舰队放置目标恒落对核（[`ptchurn_fleet_spawn`]）。
+fn ptchurn_spawn_fleet(writers: usize) -> PtchurnFleet {
+    use crate::abi_gen::{
+        NR_PROCESS_CREATE, NR_PROCESS_START, NR_THREAD_CREATE, NR_THREAD_START, NR_VMAR_MAP,
+        NR_VMO_COMMIT, NR_VMO_CREATE, NR_VMO_WRITE, RIGHT_READ, RIGHT_WRITE,
+    };
+    use crate::handle::ObjType;
+    use crate::user::{user_latslp_code, STORM_DATA_VA, USER_CODE_VA};
+    use berry_hal_aarch64 as hal;
+    let (mut hp, mut hv, mut hc, mut hd) = (0u32, 0u32, 0u32, 0u32);
+    let mut hth = [0u32; 1 + PTCHURN_WRITERS_MAX];
+    let code = user_latslp_code();
+    let rw = (RIGHT_READ | RIGHT_WRITE) as u64;
+    // 出参位：首个使用者（代码段 map）先赋初值再取址。
+    let mut vaddr: u64;
+
+    ptchurn_check(
+        svc6(
+            NR_PROCESS_CREATE as u64,
+            0,
+            0,
+            &raw mut hp as u64,
+            &raw mut hv as u64,
+            0,
+            0,
+        ) == 0,
+        "PTCHURN(b)：process_create 失败",
+    );
+    ptchurn_check(
+        svc4(NR_VMO_CREATE as u64, 0x1000, 0, &raw mut hc as u64) == 0,
+        "PTCHURN(b)：vmo_create[code] 失败",
+    );
+    ptchurn_check(
+        svc4(NR_VMO_COMMIT as u64, hc as u64, 0, 0x1000) == 0,
+        "PTCHURN(b)：vmo_commit[code] 失败",
+    );
+    ptchurn_check(
+        svc6(
+            NR_VMO_WRITE as u64,
+            hc as u64,
+            code.as_ptr() as u64,
+            0,
+            code.len() as u64,
+            0,
+            0,
+        ) == 0,
+        "PTCHURN(b)：vmo_write[code] 失败",
+    );
+    vaddr = USER_CODE_VA as u64;
+    let ok_code = svc6(
+        NR_VMAR_MAP as u64,
+        hv as u64,
+        hc as u64,
+        0,
+        &raw mut vaddr as u64,
+        0x1000,
+        rw,
+    ) == 0
+        && vaddr == USER_CODE_VA as u64;
+    ptchurn_check(ok_code, "PTCHURN(b)：vmar_map[code] 失败或 VA 偏离");
+    // 数据 VMO：(1 + writers) 页——页 0 根窗口，页 1..=writers 写者窗口（SP
+    // 落各自页顶；模板 arg=0 不触栈，仅保 sp 合法）。
+    let data_len = ((1 + writers) * 0x1000) as u64;
+    ptchurn_check(
+        svc4(NR_VMO_CREATE as u64, data_len, 0, &raw mut hd as u64) == 0,
+        "PTCHURN(b)：vmo_create[data] 失败",
+    );
+    ptchurn_check(
+        svc4(NR_VMO_COMMIT as u64, hd as u64, 0, data_len) == 0,
+        "PTCHURN(b)：vmo_commit[data] 失败",
+    );
+    vaddr = STORM_DATA_VA as u64;
+    let ok_data = svc6(
+        NR_VMAR_MAP as u64,
+        hv as u64,
+        hd as u64,
+        0,
+        &raw mut vaddr as u64,
+        data_len,
+        rw,
+    ) == 0
+        && vaddr == STORM_DATA_VA as u64;
+    ptchurn_check(ok_data, "PTCHURN(b)：vmar_map[data] 失败或 VA 偏离");
+    // 根线程（恒家核）。
+    ptchurn_check(
+        svc4(NR_THREAD_CREATE as u64, hp as u64, 0, &raw mut hth[0] as u64) == 0,
+        "PTCHURN(b)：thread_create[root] 失败",
+    );
+    let sp_root = (STORM_DATA_VA + 0xFF0) as u64;
+    ptchurn_check(
+        svc6(
+            NR_PROCESS_START as u64,
+            hp as u64,
+            hth[0] as u64,
+            USER_CODE_VA as u64,
+            sp_root,
+            0,
+            0,
+        ) == 0,
+        "PTCHURN(b)：process_start[root] 失败",
+    );
+    // 写者钉到对核：放置目标置位期间起它们（此时本核环上：master、根线程）。
+    let mut routed = 0usize;
+    ptchurn_fleet_spawn(
+        "PTCHURN(b)：舰队放置目标没被按对核采纳——写者本该全落对核：写者没过 place() 的前四条律、place() 没读到目标，或目标写成了本核",
+        writers,
+        || {
+            for i in 0..writers {
+                ptchurn_check(
+                    svc4(
+                        NR_THREAD_CREATE as u64,
+                        hp as u64,
+                        0,
+                        &raw mut hth[1 + i] as u64,
+                    ) == 0,
+                    "PTCHURN(b)：thread_create[writer] 失败",
+                );
+                let sp = (STORM_DATA_VA + (1 + i) * 0x1000 + 0xFF0 - i * 0x40) as u64;
+                ptchurn_check(
+                    svc6(
+                        NR_THREAD_START as u64,
+                        hth[1 + i] as u64,
+                        USER_CODE_VA as u64,
+                        sp,
+                        0,
+                        0,
+                        0,
+                    ) == 0,
+                    "PTCHURN(b)：thread_start[writer] 失败",
+                );
+                // 两核参与的结构证：写者的钉住键（Thread ObjRef 地址）不在本核环上
+                // = 已被路由到对核（或已在对核跑完）。
+                let thread_key = {
+                    // SAFETY: 本任务的 tag = spawn_with_tag 注入的 Box::leak 常驻私有
+                    // 表指针（`caller_table` 的 EL1 加 tag 分支同一不变量）；本表只有
+                    // 本任务在用，此刻无并发访问。
+                    let t = unsafe {
+                        &mut *(berry_sched::current_tag() as *mut crate::handle::HandleTable)
+                    };
+                    let (th, _) = t
+                        .get_raw(hth[1 + i], ObjType::Thread, 0)
+                        .expect("PTCHURN：取写者 Thread ObjRef");
+                    th.as_ptr() as usize
+                };
+                if ptchurn_writer_left_cpu0(thread_key) {
+                    routed += 1;
+                }
+            }
+        },
+    );
+    PtchurnFleet {
+        hp,
+        hv,
+        hc,
+        hd,
+        hth,
+        threads: 1 + writers,
+        writers,
+        routed,
+    }
+}
+
+/// 收一个舰队：等进程 TERMINATED（轮询加睡眠让出本核），驱动排水（yield 加
+/// 直调排水面）直到 HT_DRAINQ、延迟队列、孤儿表三空，再按序关柄
+/// （root Vmar → 已无映射的 VMO → 线程 → 进程）。
+fn ptchurn_reap(ev: usize, f: PtchurnFleet) {
+    use crate::abi_gen::{NR_HANDLE_CLOSE, NR_OBJECT_WAIT_ONE};
+    use crate::handle::{orphan_len, SIGNAL_TERMINATED};
+    use crate::process::{ht_drain_flush, ht_drainq_len};
+    use crate::vmar::{pt_dead_trees_len, pt_dead_trees_sweep};
+    use berry_hal_aarch64 as hal;
+    let dl = ptchurn_deadline(15);
+    let mut obs: u64 = 0;
+    loop {
+        // 五参形（observed 出参指针在 x4）：svc4 是四参壳，此处须用 svc5。
+        let r = svc5(
+            NR_OBJECT_WAIT_ONE as u64,
+            f.hp as u64,
+            SIGNAL_TERMINATED as u64,
+            0,
+            &raw mut obs as u64,
+        );
+        if r == 0 {
+            break;
+        }
+        if ptchurn_expired(dl) {
+            ptchurn_fail("PTCHURN(b)：等进程退出超时 15s——根线程或写者未跑完 thread_exit");
+        }
+        ptchurn_sleep(ev, 20);
+    }
+    loop {
+        berry_sched::yield_now();
+        {
+            let _kl = hal::kern_lock::klock_enter_irqsave();
+            ht_drain_flush();
+            pt_dead_trees_sweep();
+            crate::handle::orphan_rescan();
+        }
+        hal::tlbshoot::sched_exit_check();
+        if ht_drainq_len() == 0 && pt_dead_trees_len() == 0 && orphan_len() == 0 {
+            break;
+        }
+        if ptchurn_expired(dl) {
+            ptchurn_fail("PTCHURN(b)：排水超时 15s——HT_DRAINQ、延迟队列或孤儿表排不空");
+        }
+        ptchurn_sleep(ev, 20);
+    }
+    for h in [f.hv, f.hd, f.hc] {
+        ptchurn_check(
+            svc4(NR_HANDLE_CLOSE as u64, h as u64, 0, 0) == 0,
+            "PTCHURN(b)：关 Vmar/VMO 句柄失败（Vmar 未死即关 VMO 得 -EBUSY）",
+        );
+    }
+    for i in 0..f.threads {
+        ptchurn_check(
+            svc4(NR_HANDLE_CLOSE as u64, f.hth[i] as u64, 0, 0) == 0,
+            "PTCHURN(b)：关线程句柄失败",
+        );
+    }
+    ptchurn_check(
+        svc4(NR_HANDLE_CLOSE as u64, f.hp as u64, 0, 0) == 0,
+        "PTCHURN(b)：关进程句柄失败",
+    );
+}
+
+/// (a) 确定性跨核延迟归还（见块头注）。
+fn ptchurn_deferred_cross_core(ev: usize) {
+    use crate::aspace::{asid_active_count, try_alloc_asid};
+    use crate::vmar::{
+        pt_dead_trees_len, pt_dead_trees_sweep, pt_tree_defer_overflow, Perm, Vmar,
+    };
+    use crate::vmo::Vmo;
+    use berry_hal_aarch64 as hal;
+    use berry_mm::va::PAGE_SIZE;
+    use core::sync::atomic::Ordering;
+
+    // ⓪ 取基线前的清场（见块头注「帧断言的静默窗前提」）：基线之后的等值断言
+    //    只面对窗内新到的条目。
+    ptchurn_quiesce();
+    let (q0, ov0) = (pt_dead_trees_len(), pt_tree_defer_overflow());
+    // ① 建树（全谱锁窗内；提交与建表的帧走锁版孪生——本臂是任务语境、中断解蔽
+    //    之后才跑，对核同时在动分配器：帧分配器的串行点是第 5 层 ALLOC_LOCK，裸口
+    //    只许单线程 boot 窗）：取号 → root（L1）→ 一页映射（L2 加 L3）。树 =
+    //    3 帧，VMO 1 页。
+    //    VMO 放 Box：被映射的 Vmo 在区间生存期内不得移动地址（`vmar.rs` Region
+    //    注释第四条）。块返回时移出去的是 Box 的指针；原先直接返回栈局部，
+    //    Region.vmo 指着旧栈位，等到 ④ 根 Drop 清账时那一格早被中间几次调用
+    //    的帧覆写，`untrack_map` 读到的是垃圾（2026-11-30 实抓：在
+    //    vmoledger 的 mmio_mapcnt 上越界 panic）。
+    let (root, vmo, asid) = {
+        let _kl = hal::kern_lock::klock_enter_irqsave();
+        let Some(asid) = try_alloc_asid() else {
+            ptchurn_fail("PTCHURN(a)：ASID 取号失败")
+        };
+        let mut vmo = match Vmo::create(PAGE_SIZE).map(alloc::boxed::Box::new) {
+            Ok(v) => v,
+            Err(_) => ptchurn_fail("PTCHURN(a)：建 VMO 失败"),
+        };
+        if vmo.commit_global(0, PAGE_SIZE).is_err() {
+            ptchurn_fail("PTCHURN(a)：VMO commit 失败");
+        }
+        let mut root = match Vmar::new_root_global(asid) {
+            Ok(r) => r,
+            Err(_) => ptchurn_fail("PTCHURN(a)：建 root Vmar 失败"),
+        };
+        if root
+            .map_global(&mut vmo, 0x5600_0000, 0, PAGE_SIZE, Perm::UserRw)
+            .is_err()
+        {
+            ptchurn_fail("PTCHURN(a)：映射失败");
+        }
+        (root, vmo, asid)
+    };
+    // ② 钉子：登记树事实 → 放置目标置位 → 手工装配入队（`place()` 读到目标
+    //    → 落 CPU1 并 SGI 戳醒对核；以采纳数自证）。
+    let l1_pa = root.ttbr0_pa();
+    PTCHURN_PIN_L1.store(l1_pa, Ordering::Release);
+    PTCHURN_PIN_ASID.store(asid, Ordering::Release);
+    PTCHURN_PIN_PHASE.store(PTCHURN_PIN_INIT, Ordering::Release);
+    ptchurn_fleet_spawn(
+        "PTCHURN(a)：舰队放置目标没被按对核采纳——钉子本该落对核：它没过 place() 的前四条律、place() 没读到目标，或目标写成了本核",
+        1,
+        || {
+            // 全谱锁窗：spawn 面契约「IRQ 屏蔽 + KL 窗」（SVC process_start 同款
+            // 包络；入环取 RQ 锁经结构位退化）。
+            let _kl = hal::kern_lock::klock_enter_irqsave();
+            let pin_task = alloc::boxed::Box::leak(
+            berry_sched::Task::try_new_kernel_with_as(
+                task_ptchurn_pin,
+                0,
+                b"ptchurn-pin",
+                l1_pa,
+                asid,
+            )
+                .unwrap_or_else(|| panic!("PTCHURN: 钉子任务装配失败（栈/TCB 分配）")),
+            );
+            pin_task.pinned = ev;
+            pin_task.spread = true;
+            pin_task.prio_base = 9;
+            pin_task.prio_effective = 9;
+            // SAFETY: try_new 产出、尚未入任何 runqueue；簿记字段已写毕；IRQ
+            // 屏蔽加 KL 窗内（上方守卫）。
+            unsafe {
+                berry_sched::enqueue_prepared_user(pin_task as *mut berry_sched::Task as usize)
+            };
+        },
+    );
+    // ③ 等钉子自报（对核下一个 tick 出选即派发——prio 9 压过忙环）。
+    ptchurn_wait_until(
+        "PTCHURN(a)：等钉子落 CPU1 超时 5s（对核未派发——SGI/tick 面或铺核路由失效）",
+        5,
+        || PTCHURN_PIN_PHASE.load(Ordering::Acquire) != PTCHURN_PIN_INIT,
+    );
+    match PTCHURN_PIN_PHASE.load(Ordering::Acquire) {
+        PTCHURN_PINNED => {}
+        PTCHURN_PIN_WRONG_CPU => {
+            ptchurn_fail("PTCHURN(a)：钉子落在 CPU0（放置目标是对核——place() 没读到目标，或入环走错）")
+        }
+        PTCHURN_PIN_WRONG_TABLE => ptchurn_fail(
+            "PTCHURN(a)：钉子在 CPU1 上但 TTBR0/ASID 镜像不指向本树（派发激活面坏）",
+        ),
+        _ => ptchurn_fail("PTCHURN(a)：钉子相位非法"),
+    }
+    let m = hal::active_cpu_asids();
+    ptchurn_check(
+        m[1] == asid && m[0] != asid,
+        "PTCHURN(a)：前置——镜像须报 CPU1 钉着本树号、CPU0 不在",
+    );
+    // ④ 起到 ⑥ 末全程屏蔽本核中断：窗内 tick 不进，回收排水无从还帧（块头注
+    //    「帧断言的静默窗前提」）。段内没有一步依赖本核中断——回执由对核处理
+    //    并计数、本核只轮询（相 9 对飞臂同款），等待的相位是 CPU1 写的原子，
+    //    三处全谱守卫对 DAIF 可重入。
+    let daif = hal::irq_save();
+    hal::disable_irq();
+    // ④ CPU0 走根 Drop（本核不在树上——不触发本核脱离）。钉子的 Task 与栈的
+    //    帧此刻已在册，水位基线取在 Drop 之前。
+    let (wm, n) = (crate::mm::allocated_pages(), asid_active_count());
+    {
+        let _kl = hal::kern_lock::klock_enter_irqsave();
+        drop(root);
+    }
+    // 收割 Drop 内广播的回执：CPU1 已处理本次失效（对核越过静默点的见证）。
+    hal::tlbshoot::sched_exit_check();
+    // 红：I3 判据失效（仍被对核钉着却就地还帧——队列不加、帧已还：钉着核
+    // 此后走查已易主帧）；或未入队（帧与号凭空滞留，无人再还）。
+    ptchurn_check(
+        pt_dead_trees_len() == q0 + 1,
+        "PTCHURN(a)：对核钉着本树号——末持有者 Drop 须入延迟队列",
+    );
+    ptchurn_check(
+        crate::mm::allocated_pages() == wm,
+        "PTCHURN(a)：入延迟队列的树帧不得还",
+    );
+    ptchurn_check(asid_active_count() == n, "PTCHURN(a)：帧未还则号不放（I5 同点）");
+    ptchurn_check(
+        pt_tree_defer_overflow() == ov0,
+        "PTCHURN(a)：不得触发延迟队列溢出",
+    );
+    // ⑤ 通知 CPU1 换到空表。
+    PTCHURN_PIN_PHASE.store(PTCHURN_PIN_RELEASE, Ordering::Release);
+    ptchurn_wait_until(
+        "PTCHURN(a)：等 CPU1 换表超时 5s（钉子未接到 RELEASE 或已死）",
+        5,
+        || PTCHURN_PIN_PHASE.load(Ordering::Acquire) == PTCHURN_PIN_SWITCHED,
+    );
+    ptchurn_check(
+        hal::active_cpu_asids()[1] != asid,
+        "PTCHURN(a)：换表后镜像须不再报本树号",
+    );
+    // ⑥ CPU0 扫描——还帧放号。
+    // 红：排水点不还（帧滞留延迟队列）；少还；多还（差大于 3——把仍在用的
+    // 帧或 L1 重复归还）；换走 AS 后仍不还（I3 把 0 号当命中——槽永久滞留）。
+    {
+        let _kl = hal::kern_lock::klock_enter_irqsave();
+        pt_dead_trees_sweep();
+    }
+    ptchurn_check(
+        crate::mm::allocated_pages() == wm - 3,
+        "PTCHURN(a)：换表后排水点须还整树 3 帧",
+    );
+    ptchurn_check(asid_active_count() == n - 1, "PTCHURN(a)：排水点还帧须同点放号");
+    ptchurn_check(pt_dead_trees_len() == q0, "PTCHURN(a)：归还后槽须清");
+    {
+        let _kl = hal::kern_lock::klock_enter_irqsave();
+        drop(vmo);
+    }
+    ptchurn_check(
+        crate::mm::allocated_pages() == wm - 4,
+        "PTCHURN(a)：VMO drop 后数据页随还——水位回基线",
+    );
+    // (a) 段读数已毕——放钉子离场（它的 Task 与栈由后续排水点回收；(b) 段取基线
+    // 前先沉降），再解蔽。
+    PTCHURN_PIN_PHASE.store(PTCHURN_PIN_DONE, Ordering::Release);
+    hal::irq_restore(daif);
+}
+
+/// (a) 段取基线前的清场（IRQ 屏蔽窗、零锁——派发尾小拍的调用合同）：回收队列与
+/// 句柄表排空队列循环排到空（帽内不收敛即响亮），延迟归还队列扫一遍（仍被钉着
+/// 的树留在队里——(a) 段对队列长度取相对值，不要求它空）。
+fn ptchurn_quiesce() {
+    use berry_hal_aarch64 as hal;
+    let daif = hal::irq_save();
+    hal::disable_irq();
+    let mut beats = 0usize;
+    while berry_sched::reapq_len() > 0 || crate::process::ht_drainq_len() > 0 {
+        crate::process::exit_reclaim_svc_tail();
+        beats += 1;
+        if beats > 4096 {
+            hal::irq_restore(daif);
+            ptchurn_fail("PTCHURN(a)：取基线前的清场不收敛（4096 拍后回收队列仍非空）");
+        }
+    }
+    {
+        let _kl = hal::kern_lock::klock_enter_irqsave();
+        crate::vmar::pt_dead_trees_sweep();
+    }
+    hal::irq_restore(daif);
+}
+
+/// (b) 多轮生灭后水位对账（见块头注）。返回 (轮数, 终账帧差)。
+fn ptchurn_churn(ev: usize) -> (usize, i64) {
+    use crate::aspace::asid_active_count;
+    use crate::handle::orphan_len;
+    use crate::process::{ht_drain_flush, ht_drainq_len, process_live};
+    use crate::vmar::{pt_dead_trees_len, pt_dead_trees_sweep};
+    use berry_hal_aarch64 as hal;
+    use core::sync::atomic::Ordering;
+
+    PTCHURN_DONE.store(1, Ordering::Relaxed);
+    // 预热一轮（吸收首轮的小对象堆页生长）后再沉降取基线。
+    ptchurn_settle(ev);
+    let warm = ptchurn_spawn_fleet(1);
+    ptchurn_reap(ev, warm);
+    ptchurn_settle(ev);
+    let base = crate::mm::allocated_pages();
+    PTCHURN_BASE.store(base, Ordering::Relaxed);
+    let (live0, a0, q0, oq0, dq0) = (
+        process_live(),
+        asid_active_count(),
+        pt_dead_trees_len(),
+        orphan_len(),
+        ht_drainq_len(),
+    );
+    let (mut writers, mut routed) = (0usize, 0usize);
+    for r in 0..PTCHURN_ROUNDS {
+        let f = ptchurn_spawn_fleet(1 + r % PTCHURN_WRITERS_MAX);
+        writers += f.writers;
+        routed += f.routed;
+        ptchurn_reap(ev, f);
+        PTCHURN_DONE.store(2 + r, Ordering::Relaxed);
+    }
+    // 两核参与的结构证：每个写者都落到了对核（放置目标钉的；thread_start
+    // 返回即刻查本核环不见其钉住键——见 ptchurn_writer_left_cpu0），其后在
+    // 对核跑 thread_exit。
+    // 红：写者留在了本核环——退出全落本核，SMP 面没测到。
+    ptchurn_check(
+        routed == writers && writers > 0,
+        "PTCHURN(b)：有写者未被路由到对核（本核环上查得见其钉住键）——两核退出面未测到",
+    );
+    // 终账前再沉降一次（末轮的 REAPQ 回收落在 idle 排水点）并补一次排水。
+    ptchurn_settle(ev);
+    {
+        let _kl = hal::kern_lock::klock_enter_irqsave();
+        ht_drain_flush();
+        pt_dead_trees_sweep();
+        crate::handle::orphan_rescan();
+    }
+    let end = crate::mm::allocated_pages();
+    let leak = end as i64 - base as i64;
+    // 红：活进程数/在用 ASID 数/三队列任一未回基线（线程柄未关致 Process 被
+    // Thread 钉住、放号漏挂、排水不全）。
+    ptchurn_check(process_live() == live0, "PTCHURN(b)：多轮生灭后活进程数须回基线");
+    ptchurn_check(asid_active_count() == a0, "PTCHURN(b)：在用 ASID 数须回基线");
+    ptchurn_check(
+        pt_dead_trees_len() == q0 && orphan_len() == oq0 && ht_drainq_len() == dq0,
+        "PTCHURN(b)：延迟队列、孤儿表、HT_DRAINQ 须回基线",
+    );
+    (1 + PTCHURN_ROUNDS, leak)
+}
+
+/// PTCHURN master（prio 8，私有表 tag；arg = 哑 Event ObjRef 地址）。
+extern "C" fn task_ptchurn(arg: usize) -> ! {
+    use berry_hal_aarch64 as hal;
+    ptchurn_check(
+        hal::smp::cpu_id() == 0,
+        "PTCHURN：master 须在 CPU0（内核任务放置面）",
+    );
+    ptchurn_settle(arg);
+    ptchurn_deferred_cross_core(arg);
+    let (n, leak) = ptchurn_churn(arg);
+    // 红：终账帧差越带（多轮生灭后有帧未还，或把仍在册的帧多还了）。带内
+    // 的非零值 = 泄漏与常驻面窗内净涨落之和（见 [`PTCHURN_LEAK_BAND`] 注），
+    // 如实打进 ok 行。
+    if leak.abs() > PTCHURN_LEAK_BAND {
+        ptchurn_fail("PTCHURN(b)：终账帧差越带——多轮生灭后有帧未还（或多还）");
+    }
+    hal::kern_lock::with_print_lock(|| {
+        hal::uart_puts(b"PTCHURN ok n=");
+        hal::uart_put_dec(n as u64);
+        hal::uart_puts(b" leak=");
+        ptchurn_put_i64(leak);
+        hal::uart_puts(b"\n");
+    });
+    berry_sched::exit_current()
+}
+
+/// PTCHURN 臂入口（main.rs 相 10 块在 boot DAIF 屏蔽窗内调）：建 master 私有
+/// 表（Box::leak 常驻——其他门控臂同合同）与哑 Event（master 睡眠的超时醒
+/// 对象，永不置位；其 ObjRef 地址兼作钉子任务的 `pinned` 非零值），spawn
+/// master（prio 8——压过常驻的 prio 0 面）后即返；臂体与产物行归 master。
+pub fn ptchurn_smp_arm() {
+    use berry_hal_aarch64 as hal;
+    use crate::handle::{HandleTable, KernelObj, ObjType, RIGHT_SIGNAL};
+    let ht: &'static mut HandleTable =
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(HandleTable::new()));
+    // 预扩私有表到高水位：每轮 7 个句柄、预热加 6 轮约 50 槽；槽 Vec 的增长
+    // 是小对象堆分配，若落在 (b) 段基线之后会伪装成帧泄漏——先插后关 80 个
+    // 哑 Event 把 Vec 推到高水位（关后槽按最低空槽复用，此后不再增长）。
+    for _ in 0..80 {
+        let h = ht
+            .insert(KernelObj::Event(crate::event::Event::new()), RIGHT_SIGNAL)
+            .expect("PTCHURN：预扩私有表插哑 Event（boot 可信语境）");
+        ht.close(h).expect("PTCHURN：预扩私有表关哑 Event");
+    }
+    let h_ev = ht
+        .insert(KernelObj::Event(crate::event::Event::new()), RIGHT_SIGNAL)
+        .expect("PTCHURN：哑 Event 进 master 私有表（boot 可信语境）");
+    let ev = ht
+        .get_raw(h_ev, ObjType::Event, 0)
+        .expect("PTCHURN：取哑 Event ObjRef")
+        .0;
+    let daif = hal::irq_save();
+    hal::disable_irq();
+    berry_sched::spawn_with_tag(
+        task_ptchurn,
+        ev.as_ptr() as usize,
+        b"ptchurn",
+        8,
+        ht as *mut HandleTable as usize,
+    );
+    hal::irq_restore(daif);
+}
+
+/// 开机事件环（开机双模式契约 2026-11-30 §6.2）钉板：词表丢弃计数、op=6 游标
+/// 读回（增量/无新/容量截尾/落后超环长 gap/整环回绕序）、`boot_event` 两用
+/// （无进程面投递 -EACCES、域外 id -EINVAL、授予三门控与旗标置真）、op=5 头门
+/// 与首读对齐。**静默盖**（零输出行——smoke boot 相逐行零漂移；fail = panic
+/// 停机冒烟自然红）。**污染隔离**：环是生产面——`bootface::ktest_save/restore`
+/// 快存恢复，用例不留痕（cbox 先例）。「授予后的投递成功」的 EL0 半边（持角色
+/// 进程投递 → 入环）由 EL0 面承担（ktest 期 `current_pinned()==0` 无进程面）。
+fn test_bootface() {
+    use crate::bootface;
+    use crate::handle::ObjType;
+    use crate::syscall::{bootstrap_table, NR_BOOT_EVENT, NR_PROCESS_CREATE};
+    use berry_telface::*;
+
+    let saved = bootface::ktest_save();
+    let pos0 = bootface::pos();
+    // boot 里程碑已入环：ENTRY + 装载器五条 + MM ≥ 7（FB/ROOTFS 视启动路）。
+    assert!(pos0 >= 7, "BOOTFACE：boot 里程碑须已入环（≥7，实 {}）", pos0);
+
+    // A. 词表：域外号丢弃并计数、不入环；词表内入环。
+    let d0 = bootface::dropped();
+    bootface::post(99, 1);
+    bootface::post(0, 1);
+    assert_eq!(bootface::dropped(), d0 + 2, "BOOTFACE：域外号须丢弃并计数");
+    assert_eq!(bootface::pos(), pos0, "BOOTFACE：域外号不入环");
+    bootface::post(STAGE_SYS_VBLK, 7);
+    assert_eq!(bootface::pos(), pos0 + 1, "BOOTFACE：词表内号入环");
+
+    // A1. 装载器五条的转录次序与时戳：纯函数吃实测形的倒挂取样（0、75、14、73、78——
+//     第 0 帧在两个文件读完后才画）须按时刻升序给回、单调不减、不晚于入口、
+//     恰是词表五条；全零形五条同刻；终点晚于入口的坏值钳回入口。
+    {
+        let entry = 5_000_000_000u64;
+        let r = bootface::loader_records(&[0, 75, 14, 73, 78, 0], entry);
+        let ids: alloc::vec::Vec<u32> = r.iter().map(|x| x.0).collect();
+        assert_eq!(ids, alloc::vec![STAGE_LOADER_DISPLAY, STAGE_LOADER_KERNEL, STAGE_LOADER_INITRD, STAGE_LOADER_FRAME0,
+            STAGE_LOADER_LOAD], "BOOTFACE：装载器五条须按时刻升序");
+        assert_eq!(r[0].1, entry - 78_000_000, "BOOTFACE：最早一条回推 78 ms");
+        assert_eq!(r[4].1, entry, "BOOTFACE：终点条即入口时刻");
+        assert!(r.windows(2).all(|w| w[0].1 <= w[1].1), "BOOTFACE：时戳单调不减");
+        assert!(r.iter().all(|x| x.1 <= entry), "BOOTFACE：时戳不晚于入口");
+        let z = bootface::loader_records(&[0; 6], entry);
+        assert!(z.iter().all(|&x| x.1 == entry), "BOOTFACE：全零形五条同刻");
+        assert_eq!(z.iter().map(|x| x.0).collect::<alloc::vec::Vec<u32>>(), STAGE_LOADER_ALL.to_vec(),
+            "BOOTFACE：同刻按词表序");
+        let b = bootface::loader_records(&[5, 9, 3, 400, 100, 0], entry);
+        assert!(b.windows(2).all(|w| w[0].1 <= w[1].1) && b.iter().all(|&x| x.1 <= entry),
+            "BOOTFACE：终点晚于入口的坏值钳回入口仍单调");
+    }
+    // A2. 环首六条的实况：记录 0 是 KERNEL_ENTRY，其后五条恰是装载器五条，时序与
+    //     A1 同律（`-kernel` 直靴的老交接帧五条同刻，也过）。
+    {
+        let mut raw = [0u8; 6 * BOOT_EV_REC];
+        assert_eq!(bootface::encode_range(0, 6, &mut raw), 6, "BOOTFACE：环首六条须可读");
+        let mut recs = [BootRec { id: 0, arg: 0, t_ns: 0 }; 6];
+        for (k, r) in recs.iter_mut().enumerate() {
+            *r = boot_rec_read(raw[k * BOOT_EV_REC..(k + 1) * BOOT_EV_REC].try_into().unwrap());
+        }
+        assert_eq!(recs[0].id, STAGE_KERNEL_ENTRY, "BOOTFACE：环首条须是 KERNEL_ENTRY");
+        for k in 1..6 {
+            assert!(recs[k].t_ns <= recs[0].t_ns, "BOOTFACE：装载器条不晚于入口（第 {} 条）", k);
+        }
+        // 单调不减只比装载器五条彼此（记录 0 是入口，时刻晚于五条——不在序里）。
+        for w in recs[1..6].windows(2) {
+            assert!(w[0].t_ns <= w[1].t_ns, "BOOTFACE：装载器条时戳单调不减（{}@{} → {}@{}）", w[0].id, w[0].t_ns,
+                w[1].id, w[1].t_ns);
+        }
+        let mut ids: alloc::vec::Vec<u32> = recs[1..6].iter().map(|r| r.id).collect();
+        ids.sort();
+        assert_eq!(ids, STAGE_LOADER_ALL.to_vec(), "BOOTFACE：入口之后恰是装载器五条");
+    }
+
+    // B. op=6：len 门 → -EINVAL；自游标 pos0 读回恰 1 条 (20, 7)。
+    static mut BUF: [u8; BOOT_EV_CAP] = [0; BOOT_EV_CAP];
+    let pbuf = &raw mut BUF as u64;
+    assert_eq!(svc4(0x84, TELEMETRY_OP_BOOTEV, pbuf, (BOOT_EV_HDR - 1) as u64), -22,
+        "BOOTFACE：op=6 len<16 须 -EINVAL");
+    let mut hdr = [0u8; BOOT_EV_HDR];
+    boot_ev_hdr_write(pos0 as u64, &mut hdr);
+    // SAFETY: BUF 为本函数私有静态（ktest 单核窗）；头 16B 写入。
+    unsafe { core::ptr::copy_nonoverlapping(hdr.as_ptr(), &raw mut BUF as *mut u8, BOOT_EV_HDR) };
+    let n = svc4(0x84, TELEMETRY_OP_BOOTEV, pbuf, BOOT_EV_CAP as u64);
+    assert_eq!(n, 1, "BOOTFACE：op=6 自 pos0 须回 1 条（n={}）", n);
+    // SAFETY: n=1 → 头 16B + 1 条 16B 已实写；仅共享读。
+    let (cur, r) = unsafe {
+        let b = &*core::ptr::addr_of!(BUF);
+        (
+            boot_ev_hdr_read(b[..BOOT_EV_HDR].try_into().unwrap()),
+            boot_rec_read(b[BOOT_EV_HDR..BOOT_EV_HDR + BOOT_EV_REC].try_into().unwrap()),
+        )
+    };
+    assert_eq!(cur as usize, pos0 + 1, "BOOTFACE：op=6 须回填新游标");
+    assert_eq!((r.id, r.arg), (STAGE_SYS_VBLK, 7), "BOOTFACE：op=6 记录 id/arg");
+    if berry_hal_aarch64::timer::cntfrq() != 0 {
+        assert!(r.t_ns > 0, "BOOTFACE：op=6 记录时戳须 >0");
+    }
+    // 再读无新记录：回 0、游标不动。
+    // SAFETY: 头 16B 写入。
+    unsafe { core::ptr::copy_nonoverlapping(hdr.as_ptr(), &raw mut BUF as *mut u8, BOOT_EV_HDR) };
+    boot_ev_hdr_write(cur, &mut hdr);
+    // SAFETY: 同上。
+    unsafe { core::ptr::copy_nonoverlapping(hdr.as_ptr(), &raw mut BUF as *mut u8, BOOT_EV_HDR) };
+    assert_eq!(svc4(0x84, TELEMETRY_OP_BOOTEV, pbuf, BOOT_EV_CAP as u64), 0,
+        "BOOTFACE：op=6 无新记录须回 0");
+    // SAFETY: 仅共享读头。
+    let cur_after = unsafe { boot_ev_hdr_read((&*core::ptr::addr_of!(BUF))[..BOOT_EV_HDR].try_into().unwrap()) };
+    assert_eq!(cur_after, cur, "BOOTFACE：op=6 无新记录游标不动");
+
+    // B2. 容量截尾：三条新记录、缓冲只装两条 → 回 2、游标 +2；再读余 1 条。
+    bootface::post(STAGE_SYS_GUIFBD, 0);
+    bootface::post(STAGE_SYS_WMD, 0);
+    bootface::post(STAGE_SYS_INPUTD, 0);
+    let mut hdr = [0u8; BOOT_EV_HDR];
+    boot_ev_hdr_write(cur, &mut hdr);
+    // SAFETY: 头 16B 写入。
+    unsafe { core::ptr::copy_nonoverlapping(hdr.as_ptr(), &raw mut BUF as *mut u8, BOOT_EV_HDR) };
+    let n = svc4(0x84, TELEMETRY_OP_BOOTEV, pbuf, (BOOT_EV_HDR + 2 * BOOT_EV_REC) as u64);
+    assert_eq!(n, 2, "BOOTFACE：op=6 容量截尾须回 2（n={}）", n);
+    // SAFETY: 头 16B + 2 条已实写；仅共享读。
+    let (cur2, r0, r1) = unsafe {
+        let b = &*core::ptr::addr_of!(BUF);
+        (
+            boot_ev_hdr_read(b[..BOOT_EV_HDR].try_into().unwrap()),
+            boot_rec_read(b[BOOT_EV_HDR..BOOT_EV_HDR + BOOT_EV_REC].try_into().unwrap()),
+            boot_rec_read(b[BOOT_EV_HDR + BOOT_EV_REC..BOOT_EV_HDR + 2 * BOOT_EV_REC].try_into().unwrap()),
+        )
+    };
+    assert_eq!(cur2 as usize, cur as usize + 2, "BOOTFACE：截尾后游标 +2");
+    assert_eq!((r0.id, r1.id), (STAGE_SYS_GUIFBD, STAGE_SYS_WMD), "BOOTFACE：截尾记录序");
+    let mut hdr = [0u8; BOOT_EV_HDR];
+    boot_ev_hdr_write(cur2, &mut hdr);
+    // SAFETY: 头 16B 写入。
+    unsafe { core::ptr::copy_nonoverlapping(hdr.as_ptr(), &raw mut BUF as *mut u8, BOOT_EV_HDR) };
+    assert_eq!(svc4(0x84, TELEMETRY_OP_BOOTEV, pbuf, BOOT_EV_CAP as u64), 1,
+        "BOOTFACE：截尾余 1 条");
+    // SAFETY: 头 + 1 条已实写。
+    let (cur3, r2) = unsafe {
+        let b = &*core::ptr::addr_of!(BUF);
+        (
+            boot_ev_hdr_read(b[..BOOT_EV_HDR].try_into().unwrap()),
+            boot_rec_read(b[BOOT_EV_HDR..BOOT_EV_HDR + BOOT_EV_REC].try_into().unwrap()),
+        )
+    };
+    assert_eq!((cur3 as usize, r2.id), (cur as usize + 3, STAGE_SYS_INPUTD), "BOOTFACE：余条");
+
+    // C. 整环回绕 + gap：灌 整环 + 10 条（arg = 序号），游标 0 落后超过环长 →
+    // 从最老一条（pos−256）起给恰 256 条、按环序（arg 递增）、游标落到 pos。
+    let base = bootface::pos();
+    for k in 0..(BOOT_EV_RING + 10) {
+        bootface::post(STAGE_SYS_FS, k as u32);
+    }
+    let pos = bootface::pos();
+    assert_eq!(pos, base + BOOT_EV_RING + 10, "BOOTFACE：灌入条数");
+    let mut hdr = [0u8; BOOT_EV_HDR];
+    boot_ev_hdr_write(0, &mut hdr);
+    // SAFETY: 头 16B 写入。
+    unsafe { core::ptr::copy_nonoverlapping(hdr.as_ptr(), &raw mut BUF as *mut u8, BOOT_EV_HDR) };
+    let n = svc4(0x84, TELEMETRY_OP_BOOTEV, pbuf, BOOT_EV_CAP as u64);
+    assert_eq!(n as usize, BOOT_EV_RING, "BOOTFACE：落后超环长须给整环 256 条（n={}）", n);
+    // SAFETY: 整环 4112B 已实写（n=256）；仅共享读。
+    let (cur4, first_arg, last_arg, mono) = unsafe {
+        let b = &*core::ptr::addr_of!(BUF);
+        let c = boot_ev_hdr_read(b[..BOOT_EV_HDR].try_into().unwrap());
+        let mut prev = 0u32;
+        let mut first = 0u32;
+        let mut mono = true;
+        for k in 0..BOOT_EV_RING {
+            let r = boot_rec_read(b[BOOT_EV_HDR + k * BOOT_EV_REC..BOOT_EV_HDR + (k + 1) * BOOT_EV_REC].try_into().unwrap());
+            assert_eq!(r.id, STAGE_SYS_FS, "BOOTFACE：回绕段 id");
+            if k == 0 {
+                first = r.arg;
+            } else if r.arg != prev + 1 {
+                mono = false;
+            }
+            prev = r.arg;
+        }
+        (c, first, prev, mono)
+    };
+    assert_eq!(cur4 as usize, pos, "BOOTFACE：回绕读后游标须落到 pos");
+    assert!(mono, "BOOTFACE：回绕段 arg 须按环序递增");
+    assert_eq!(last_arg, (BOOT_EV_RING + 10 - 1) as u32, "BOOTFACE：回绕段末条 = 最新一条");
+    assert_eq!(first_arg, 10, "BOOTFACE：回绕段首条 = 最旧一条（第 10 条，前 10 条已被追尾）");
+
+    // D. boot_event 两用（ktest 期 current_pinned()==0——无进程面）。
+    //    投递：id 先于角色——域外 -EINVAL；词表内但无进程面 -EACCES；内核侧阶段不可投。
+    assert_eq!(svc4(NR_BOOT_EVENT as u64, 0, 99, 0), -22, "BOOTFACE：投递域外 id 须 -EINVAL");
+    assert_eq!(svc4(NR_BOOT_EVENT as u64, 0, STAGE_KERNEL_ENTRY as u64, 0), -22,
+        "BOOTFACE：内核侧阶段不可投 须 -EINVAL");
+    assert_eq!(svc4(NR_BOOT_EVENT as u64, 0, STAGE_SYS_VBLK as u64, 0), -13,
+        "BOOTFACE：无进程面投递须 -EACCES");
+    assert_eq!(bootface::pos(), pos, "BOOTFACE：被拒投递不入环");
+    //    授予（创建者身份两形，ktest 单核窗内以 bootstrap 表直接持句柄）：
+    //    对 Vmar 句柄 -EBADF（类型门）；id≠0 -EINVAL；坏句柄 -EBADF；
+    //    收紧到只剩 DUPLICATE 的 Process 句柄（无 MANAGE）-EACCES 且旗不动；
+    //    Process 句柄持 MANAGE（process_create 给创建者）→ 0 且旗由 false 翻 true；
+    //    Thread 句柄持 SET_POLICY（thread_create 给创建者）→ 0，落的是所属进程的旗。
+    static mut OUT: u64 = 0;
+    static mut CHILD_OUT: u64 = 0;
+    // SAFETY: OUT/CHILD_OUT 为本函数私有静态（ktest 单核窗）。
+    unsafe { OUT = 0; CHILD_OUT = 0 };
+    assert_eq!(
+        svc5(NR_PROCESS_CREATE as u64, 0, 0, &raw mut OUT as u64, &raw mut CHILD_OUT as u64),
+        0,
+        "BOOTFACE：process_create"
+    );
+    // SAFETY: 同步 svc 返回后仅共享读。
+    let (hp, hv) = unsafe { (OUT as u32, CHILD_OUT as u32) };
+    assert_ne!(hp, 0);
+    let role_of = |h: u32| -> Option<bool> {
+        match bootstrap_table().get(h, ObjType::Process, 0) {
+            Ok((obj, _)) => obj.as_process().map(|p| p.boot_role),
+            Err(_) => None,
+        }
+    };
+    assert_eq!(svc4(NR_BOOT_EVENT as u64, hv as u64, 0, 0), -9, "BOOTFACE：授予对 Vmar 须 -EBADF");
+    assert_eq!(svc4(NR_BOOT_EVENT as u64, hp as u64, 5, 0), -22, "BOOTFACE：授予 id≠0 须 -EINVAL");
+    assert_eq!(svc4(NR_BOOT_EVENT as u64, 0xDEAD_BEEF, 0, 0), -9, "BOOTFACE：坏句柄须 -EBADF");
+    assert_eq!(role_of(hp), Some(false), "BOOTFACE：新进程 boot_role 须默认 false（不继承）");
+    // 收紧权利的副本：只有 DUPLICATE、没有 MANAGE——授予是创建者的权，副本拿不到。
+    let h_narrow = bootstrap_table()
+        .duplicate(hp, crate::handle::RIGHT_DUPLICATE)
+        .expect("BOOTFACE：duplicate 收紧");
+    assert_eq!(svc4(NR_BOOT_EVENT as u64, h_narrow as u64, 0, 0), -13,
+        "BOOTFACE：无 MANAGE 的 Process 句柄须 -EACCES");
+    assert_eq!(role_of(hp), Some(false), "BOOTFACE：被拒的授予不置旗");
+    // Thread 句柄形：thread_create 给创建者 SET_POLICY。
+    // SAFETY: OUT 为本函数私有静态（ktest 单核窗）。
+    unsafe { OUT = 0 };
+    assert_eq!(svc5(crate::syscall::NR_THREAD_CREATE as u64, hp as u64, 0, &raw mut OUT as u64, 0), 0,
+        "BOOTFACE：thread_create");
+    // SAFETY: 同步 svc 返回后仅共享读。
+    let hthr = unsafe { OUT } as u32;
+    assert_ne!(hthr, 0);
+    assert_eq!(svc4(NR_BOOT_EVENT as u64, hthr as u64, 0, 0), 0, "BOOTFACE：经 Thread 句柄授予须 0");
+    assert_eq!(role_of(hp), Some(true), "BOOTFACE：经 Thread 授予后所属进程 boot_role 须 true");
+    // Process 句柄形（MANAGE）：另建一个进程走一遍。
+    // SAFETY: OUT/CHILD_OUT 为本函数私有静态（ktest 单核窗）。
+    unsafe { OUT = 0; CHILD_OUT = 0 };
+    assert_eq!(
+        svc5(NR_PROCESS_CREATE as u64, 0, 0, &raw mut OUT as u64, &raw mut CHILD_OUT as u64),
+        0,
+        "BOOTFACE：process_create（第二个）"
+    );
+    // SAFETY: 同步 svc 返回后仅共享读。
+    let (hp2, hv2) = unsafe { (OUT as u32, CHILD_OUT as u32) };
+    assert_eq!(role_of(hp2), Some(false));
+    assert_eq!(svc4(NR_BOOT_EVENT as u64, hp2 as u64, 0, 0), 0, "BOOTFACE：经 Process 句柄授予须 0");
+    assert_eq!(role_of(hp2), Some(true), "BOOTFACE：经 Process 授予后 boot_role 须 true");
+    //    授予后的投递：ktest 期无 current 进程——持角色的进程不是「调用方」，
+    //    投递臂仍 -EACCES（EL0 半边由 user_spawner/berry-exec 面承担）。
+    assert_eq!(svc4(NR_BOOT_EVENT as u64, 0, STAGE_SYS_VBLK as u64, 1), -13,
+        "BOOTFACE：ktest 期投递臂恒 -EACCES（无进程面）");
+    assert_eq!(bootface::pos(), pos, "BOOTFACE：授予与被拒投递全程不入环");
+    // 用毕即收：先 Thread 后 Process（Thread 持进程引用），收紧副本与子侧句柄一并关。
+    let ht = bootstrap_table();
+    for h in [hthr, h_narrow, hp, hv, hp2, hv2] {
+        let _ = ht.close(h);
+    }
+
+    // E. op=5 klog 跟随读：len<48 → -EINVAL；首读（cur*=0）对齐环尾不拷、回填
+    //    pos* ≥ 0、n*=0、gap=0、返回 48；二读（cur=pos）取增量；乱填 cur>pos 对齐。
+    static mut KBUF: [u8; KLOG_FOLLOW_HDR + 1024] = [0; KLOG_FOLLOW_HDR + 1024];
+    let pk = &raw mut KBUF as u64;
+    assert_eq!(svc4(0x84, TELEMETRY_OP_KLOGFOLLOW, pk, (KLOG_FOLLOW_HDR - 1) as u64), -22,
+        "BOOTFACE：op=5 len<48 须 -EINVAL");
+    let kh = KlogFollowHdr { cur: [0; 2], pos: [0; 2], gap: 0, n: [0; 2], rsv: 0 };
+    let mut kraw = [0u8; KLOG_FOLLOW_HDR];
+    klog_follow_hdr_write(&kh, &mut kraw);
+    // SAFETY: KBUF 为本函数私有静态；头 48B 写入。
+    unsafe { core::ptr::copy_nonoverlapping(kraw.as_ptr(), &raw mut KBUF as *mut u8, KLOG_FOLLOW_HDR) };
+    let n = svc4(0x84, TELEMETRY_OP_KLOGFOLLOW, pk, (KLOG_FOLLOW_HDR + 1024) as u64);
+    assert_eq!(n as usize, KLOG_FOLLOW_HDR, "BOOTFACE：op=5 首读须只回头（n={}）", n);
+    // SAFETY: 头 48B 已实写；仅共享读。
+    let kh1 = unsafe { klog_follow_hdr_read((&*core::ptr::addr_of!(KBUF))[..KLOG_FOLLOW_HDR].try_into().unwrap()) };
+    for i in 0..KLOG_FOLLOW_CPUS {
+        assert_eq!(kh1.n[i], 0, "BOOTFACE：op=5 首读 n 须 0");
+        assert_eq!(kh1.cur[i], kh1.pos[i], "BOOTFACE：op=5 首读游标须对齐 pos");
+    }
+    assert_eq!(kh1.gap, 0, "BOOTFACE：op=5 首读无 gap");
+    assert!(kh1.pos[0] > 0, "BOOTFACE：CPU0 klog 环须已有 boot 串流");
+    // 二读：自 pos 起取增量（串口输出持续，可能有也可能无新字节）。
+    let mut kh = kh1;
+    kh.rsv = 0;
+    klog_follow_hdr_write(&kh, &mut kraw);
+    // SAFETY: 头 48B 写入。
+    unsafe { core::ptr::copy_nonoverlapping(kraw.as_ptr(), &raw mut KBUF as *mut u8, KLOG_FOLLOW_HDR) };
+    let n2 = svc4(0x84, TELEMETRY_OP_KLOGFOLLOW, pk, (KLOG_FOLLOW_HDR + 1024) as u64);
+    assert!(n2 as usize >= KLOG_FOLLOW_HDR, "BOOTFACE：op=5 二读须 ≥ 头");
+    // SAFETY: 头已实写；数据段 n2-48 字节已实写；仅共享读。
+    let (kh2, ascii_ok) = unsafe {
+        let b = &*core::ptr::addr_of!(KBUF);
+        let h = klog_follow_hdr_read(b[..KLOG_FOLLOW_HDR].try_into().unwrap());
+        let data = &b[KLOG_FOLLOW_HDR..n2 as usize];
+        (h, data.iter().all(|&x| x == b'\n' || x == b'\r' || (0x20..0x7f).contains(&x)))
+    };
+    assert_eq!(kh2.gap, 0, "BOOTFACE：op=5 二读无 gap（紧跟首读）");
+    assert!(kh2.pos[0] >= kh1.pos[0], "BOOTFACE：pos 单调");
+    assert!(ascii_ok, "BOOTFACE：op=5 数据段须 ASCII 可印域");
+    // 乱填：cur > pos → 对齐到 pos，不拷不 gap。
+    let mut kh = kh2;
+    kh.cur = [u64::MAX - 1, u64::MAX - 1];
+    kh.rsv = 0;
+    klog_follow_hdr_write(&kh, &mut kraw);
+    // SAFETY: 头 48B 写入。
+    unsafe { core::ptr::copy_nonoverlapping(kraw.as_ptr(), &raw mut KBUF as *mut u8, KLOG_FOLLOW_HDR) };
+    let n3 = svc4(0x84, TELEMETRY_OP_KLOGFOLLOW, pk, (KLOG_FOLLOW_HDR + 1024) as u64);
+    assert_eq!(n3 as usize, KLOG_FOLLOW_HDR, "BOOTFACE：op=5 乱填游标须不拷");
+    // SAFETY: 头已实写。
+    let kh3 = unsafe { klog_follow_hdr_read((&*core::ptr::addr_of!(KBUF))[..KLOG_FOLLOW_HDR].try_into().unwrap()) };
+    assert_eq!(kh3.cur, kh3.pos, "BOOTFACE：op=5 乱填游标须对齐 pos");
+    assert_eq!(kh3.gap, 0, "BOOTFACE：op=5 乱填无 gap");
+
+    bootface::ktest_restore(&saved);
+    assert_eq!(bootface::pos(), pos0, "BOOTFACE：快存恢复后 pos 须归位");
+}
+
+// ---- 调度域遗漏审计小刀四把（2026-11-24 立、2026-12-04 随 H2 并线落地）：ktest 钉板。
+// 先落样本与测试缝隙（`sleepq_check` / `dl_on_ring_walk_kt` / `current_set_kt` /
+// `timer::ctl` / policy 的读标记注入口 / tickface 纯函数；修法落下时另加
+// `timer::write_cval` 供 S34 样本收尾），修法随后——未修树上各样本须各自变红
+//（S03 第 129 个节点 panic、S34 红在机制钉板〔mask 后 CVAL 仍是残留截止；注掉
+// 机制钉板则红在屏蔽位清不掉〕、S25 换算饱和成 295147905179、S27 返 0、S22 第三次
+// promote 撞 expect）。末位新号纪律——ktest done 前；sched::init 前跑。----
+
+/// 调度域遗漏审计 S03（环走查步数帽低于线程合法总量）：`RING_WALK_CAP` 旧值 128
+/// 低于线程合法总量 1024（`PROCESS_MAX × MAX_THREADS_PER_PROC`），129 枚同环可运行
+/// 任务或 129 个睡眠者在下一次金丝雀拍点令 `integrity_check` 的走查在第 129 个
+/// 节点断言 panic 停机。本样本把「合法规模的环与队列走得通」钉进机器断言：本地
+/// `Runqueue` 入 129 枚任务后 `ring_check()` 返 129 且不 panic（密度走查同帽，同步
+/// 走通）；同一批任务清环后手搭成 129 个纯睡睡眠者，经 `sleepq_check()` 走查返
+/// 129；收尾睡眠队列与本环回原状。两段同吃一个常量：未修树上环段先炸、队列段
+/// 被掩——要单独验队列段须临时把环段（入环到 `RINGCAP-K ok`）整段跳过。本地环
+/// 手搭（不动全局 RUNQUEUE——ktest 在 `berry_sched::init` 前）；非 smoke 标记
+///（断言炸 = panic = 后续标记缺失兜底）。标记 `RINGCAP-K ok`（环段）与
+/// `SLEEPQCAP-K ok`（队列段）。任务体两段做完后逐个 `drop(Box::from_raw(..))`
+/// 释放并做页对账（`Task` 无自定义 Drop——释放 = 还内核栈与任务盒，零分配、
+/// 不碰调度器全局态、不取锁，与 `reap_drain` 同一动作；原「v1 无 reap」的头注
+/// 已不成立）：内核栈 16KiB 走大对象路径如实归还 buddy，任务盒回 slab freelist
+///（slab 页不归还 buddy——heap.rs G0 简化），故钉「归还恰为 N×4 页」而非回到
+/// 开跑前水位。
+#[allow(clippy::unwrap_used)]
+fn test_walk_cap() {
+    use berry_mm::va::PAGE_SIZE;
+    use berry_sched::{
+        dens_on_ring_walk_kt, dl_on_ring_walk_kt, Fair, Runqueue, SchedClass, Task, TaskState,
+    };
+
+    /// 占位入口（enqueue 只接线不执行；halt 兜底）。
+    extern "C" fn wc_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+    /// 129 = 旧帽 128 之上一位；线程合法总量 1024 之下。
+    const N: usize = 129;
+
+    // 开跑前水位（释放对账的基线）。
+    let pages0 = crate::mm::allocated_pages();
+
+    // —— 环段：129 枚任务同环。
+    let mut rq = Runqueue::new();
+    let rr = Fair;
+    let mut tasks: alloc::vec::Vec<&'static mut Task> = (0..N)
+        .map(|_| {
+            alloc::boxed::Box::leak(Task::new_kernel_with_as(wc_dummy, 0, b"wc".as_slice(), 0, 0))
+        })
+        .collect();
+    for t in tasks.iter_mut() {
+        rr.enqueue(&mut **t, &mut rq);
+    }
+    assert_eq!(rq.len(), N, "RINGCAP：129 枚任务须全入环");
+    // 走查先于洗账：Σvruntime 账本由 link_back 逐枚入账（enqueue 后即一致），
+    // 第 129 个节点上炸的只能是步数帽（洗账走查同帽——分开两个炸点）。
+    assert_eq!(
+        rq.ring_check(),
+        N,
+        "RINGCAP：129 元环走查步数须 129（帽须不低于线程合法总量；未修：第 129 个节点 panic）"
+    );
+    rq.resync_vruntime_sum();
+    assert_eq!(rq.ring_check(), N, "RINGCAP：洗账后走查步数仍须 129");
+    // 密度走查与 dl 真扫同帽（三处生产环走查一个常量）——密度真值对账本（不写死
+    // (0,0)：新任务出生档随系统缺省 intent 走，账本与走查同步即可）。
+    assert_eq!(
+        dens_on_ring_walk_kt(&rq),
+        (rq.int_count(), rq.util_count()),
+        "RINGCAP：密度走查须同步走通且==账本（同一帽）"
+    );
+    assert_eq!(
+        dl_on_ring_walk_kt(&rq),
+        0,
+        "RINGCAP：deadline 真扫须同步走通（全 fair 零枚——同一帽）"
+    );
+    // 收尾清环（全体摘除 → 空环三对账）。
+    for t in tasks.iter_mut() {
+        rr.dequeue(&mut **t, &mut rq);
+    }
+    assert!(rq.is_empty(), "RINGCAP：收尾须空环");
+    assert_eq!(rq.ring_check(), 0, "RINGCAP：收尾走查须 0");
+    berry_hal_aarch64::uart_puts(b"RINGCAP-K ok\n");
+
+    // —— 队列段：同一批任务手搭成 129 个纯睡睡眠者（ktest 无 block 面——照
+    // RING3/FAST 的 `sleepq_insert` 手搭；纯睡 wait_obj=0：不入键链、不进等待
+    // 计数，insert/unlink 只动 SLEEPQ 本链）。截止期递增 → 每枚都插到队尾。
+    let n0 = berry_sched::sleepq_check();
+    assert_eq!(n0, 0, "SLEEPQCAP：前置 SLEEPQ 须空（前序样本清场纪律）");
+    for (i, t) in tasks.iter_mut().enumerate() {
+        t.state = TaskState::Blocked;
+        t.wait_obj = 0;
+        t.wait_deadline = i as u64 + 1;
+        berry_sched::sleepq_insert(t);
+    }
+    assert_eq!(
+        berry_sched::sleepq_check(),
+        N,
+        "SLEEPQCAP：129 个睡眠者走查步数须 129（未修：第 129 个节点 panic）"
+    );
+    // 收尾：逐个摘队（unlink 不幂等——在队者才摘），队列回前置队长。
+    for t in tasks.iter_mut() {
+        berry_sched::sleepq_unlink(t);
+    }
+    assert_eq!(berry_sched::sleepq_check(), n0, "SLEEPQCAP：收尾须回前置队长");
+    assert!(
+        tasks.iter().all(|t| berry_sched::sleepq_insertable(t)),
+        "SLEEPQCAP：收尾全体系外（insertable 复原）"
+    );
+
+    // —— 释放对账（两段都做完之后）：`Task` 无自定义 Drop——drop 任务盒 = 还内核栈
+    //（16KiB，大对象页如实归还 buddy）+ 还任务盒，零分配、不碰调度器全局态、
+    // 不取锁，与 `reap_drain` 的 `drop(Box::from_raw(p))` 是同一动作。钉两条：
+    // 归还的恰是 N×（内核栈 + 任务盒）整页数；余量不超过任务盒新占的 slab 页
+    // ——任务盒走 slab（≤2048B 的 size class）回 freelist，slab 页全槽空闲也不
+    // 归还 buddy（heap.rs G0 简化），所以不断言回到开跑前水位。两种页数由
+    // heapface 路由单源算出（任务盒每页槽数/整页数）+ 本函数 Vec 缓冲（129×8B，
+    // 至多 1 页）。
+    let stack_pages = N * berry_sched::STACK_SIZE / PAGE_SIZE;
+    let (box_pages, slab_slots) =
+        match berry_heapface::route(core::mem::size_of::<Task>(), core::mem::align_of::<Task>()) {
+            Some(berry_heapface::Route::Slab { slots, .. }) => (0, slots),
+            Some(berry_heapface::Route::Pages { npages, .. }) => (npages, 0),
+            None => (0, 0),
+        };
+    let freed_pages = stack_pages + N * box_pages;
+    let slab_pages_max = if slab_slots == 0 { 0 } else { N.div_ceil(slab_slots) };
+    let pages_peak = crate::mm::allocated_pages();
+    assert!(
+        pages_peak >= pages0 + freed_pages,
+        "RINGCAP：129 枚任务须真从 buddy 取到内核栈页（{} → {}，不足 {}）",
+        pages0,
+        pages_peak,
+        freed_pages
+    );
+    for t in tasks {
+        // SAFETY: `t` 源自本函数 `Box::leak` 的独占盒；环与睡眠队列均已摘净
+        //（本地环不进全局 RUNQUEUE，`sleepq_unlink` 已清链）、无他处引用；
+        // from_raw 收回即 drop，一次性。
+        drop(unsafe { alloc::boxed::Box::from_raw(t as *mut Task) });
+    }
+    let pages_after = crate::mm::allocated_pages();
+    assert!(
+        pages_peak >= pages_after && pages_peak - pages_after == freed_pages,
+        "RINGCAP：释放 129 枚任务须归还恰 N×4 页内核栈（实测归还 {}，应 {}）",
+        pages_peak.saturating_sub(pages_after),
+        freed_pages
+    );
+    assert!(
+        pages_after >= pages0 && pages_after - pages0 <= slab_pages_max + 1,
+        "RINGCAP：释放后水位须不高于开跑前 + Task 体 slab 页上界（实测余量 {}，上界 {}）",
+        pages_after.saturating_sub(pages0),
+        slab_pages_max + 1
+    );
+    berry_hal_aarch64::uart_puts(b"SLEEPQCAP-K ok\n");
+}
+
+
+/// 调度域遗漏审计 S34（深 park 的定时器 mask 之后保 cur 支不解屏蔽）：`mask()` 旧形
+/// 只写 CTL=0b11 不动 CVAL；此后 `arm_slice` 的 S-6 夹取若命中保 cur 支（`now < cur <
+/// want`）则既不写 CVAL 也不写 CTL——定时器带着即将到期的 CVAL 留在屏蔽态，到期
+/// 不投中断、该核没有 tick。修法（已落）：`mask()` 写 CTL 之前先把 CVAL 写成
+/// `u64::MAX`（深 park = 无定时截止），夹取恒落重新武装支解屏蔽。本样本动真定时器：
+/// `arm_at(now + SLICE/2)` → `mask()`（断言 IMASK 已置、CVAL 已成 MAX——机制钉板）
+/// → `arm_slice()`，断言 `ctl() & 0b10 == 0` 且 CVAL 已重臂（行为钉板）。两处断言
+/// 撤修法即红：机制钉板先红在「CVAL 仍为残留截止」，行为钉板红在「屏蔽位清不掉」。
+/// **片长前提与挂点**：保 cur 支要 `want > now`，即 `SLICE > 0`；ktest 相先于
+/// `timer::init`（`SLICE == 0` → `want == now` → 未修树也过，样本无牙），就地补调
+/// `init` 又会让其后的 bench 测量窗走到 tick→ns 快路（`send_recv_pair` 窗内实调
+/// `ticks_to_ns`——今日恒慢路，icount L2 逐值门必漂）。故本样本不进
+/// [`run`] 的调用序列，由 main.rs 在正式 `timer::init` 之后、`cpu0_init` 与
+/// `berry_sched::init` 之前直调（单线程 boot DAIF 屏蔽窗、无 CURRENT 面），
+/// noktest 同门。
+/// **调用点的存盘态**：`timer::init` 不写 CVAL/CTL（不武装）；本点之前唯一的
+/// 寄存器写者是 ktest 序列里 LOADGEN 的收尾 `mask()`（`test_loadgen` 末尾）——修后
+/// 树存盘为 (CVAL=`u64::MAX`, CTL=0b011：ENABLE=1、IMASK=1、ISTATUS=0)；未修树上
+/// 是 (LOADGEN 末次 `arm_at` 的截止, 0b111——截止已过故 ISTATUS=1)。
+/// **收尾**：全程存盘 CVAL 与 CTL，先按存盘的 ENABLE/IMASK 定型控制寄存器、最后
+/// 经 `write_cval` 写回 CVAL，末步复核（CVAL 逐位；CTL 只比 ENABLE 与 IMASK 两位，
+/// bit2 的 ISTATUS 只读）。顺序不可反——定型臂的 `mask()` 会把 CVAL 冲成
+/// MAX，CVAL 必须最后写回。收尾断言不覆盖这个顺序：现行调用点存盘 CVAL
+/// 即 MAX，两序终态等价，顺序的正确性靠读码（依据是上方机制钉板——`mask()`
+/// 改写 CVAL）。定型期
+/// 屏蔽/关闭态下写 CVAL 不投中断（ENABLE=0 输出恒低、IMASK=1 不投），屏蔽窗内
+/// 无残留电平。标记 `TMRMASK-K ok`（落在 BENCH 行之后）。
+pub fn timer_mask_keepcur_late() {
+    use berry_hal_aarch64::timer::{
+        arm_at, arm_slice, cval, cntvct, ctl, mask, slice_cycles, write_cval,
+    };
+
+    let slice = slice_cycles();
+    assert!(
+        slice > 0,
+        "TMRMASK：片长须大于零（SLICE==0 时 want==now、保 cur 支不可达——样本无牙；须挂在 timer::init 之后）"
+    );
+
+    // 存盘：测试前的 CVAL 与控制寄存器原值。
+    let saved_cval = cval();
+    let saved_ctl = ctl();
+
+    // 残留一个「半片后到期」的 CVAL，再进屏蔽态（深 park 形态）。
+    let now = cntvct();
+    // SAFETY: 写 CNTV 系统寄存器；EL1。
+    unsafe { arm_at(now + slice / 2) };
+    // SAFETY: 写 CNTV 系统寄存器（CVAL + CTL）；EL1。
+    unsafe { mask() };
+    assert_eq!(ctl() & 0b10, 0b10, "TMRMASK：mask 后 IMASK 须置位");
+    // 机制钉板（S34 修法本体）：mask 把 CVAL 写成 u64::MAX——深 park 的残留截止
+    // 不复存在，保 cur 支（now < cur < want）对 park 遗留态结构性不可达。
+    assert_eq!(
+        cval(),
+        u64::MAX,
+        "TMRMASK：mask 须把 CVAL 写成 u64::MAX（深 park = 无定时截止；未修：残留截止原样留在 CVAL）"
+    );
+
+    // 样本前提（只在残留截止原样留在 CVAL 里时才有意义——即未修树）：它仍在未来
+    // ——宿主过载把 vCPU 停顿超过半片则保 cur 支不可达（此时未修树也会过），响亮
+    // 说明而非静默。修后树 CVAL 已是 MAX，本块自然跳过。
+    if cval() == now + slice / 2 {
+        assert!(
+            cntvct() < now + slice / 2,
+            "TMRMASK：样本前提——残留 CVAL 须仍在未来（宿主停顿超过半片则保 cur 支不可达）"
+        );
+    }
+
+    // 保 cur 支：now < cur < now+SLICE 成立 → 未修树不写 CVAL/CTL，屏蔽位清不掉；
+    // 修后树 cur=MAX ≥ want 恒落重新武装支。
+    // SAFETY: 读 CNTVCT/CVAL + 写 CNTV 系统寄存器；EL1。
+    unsafe { arm_slice() };
+    assert_eq!(
+        ctl() & 0b10,
+        0,
+        "TMRMASK：mask 后 arm_slice 须解屏蔽（未修：保 cur 支不写 CTL，屏蔽位清不掉）"
+    );
+    assert!(
+        cval() > now + slice / 2,
+        "TMRMASK：arm_slice 后 CVAL 须已重臂到整片终点（不短于残留截止）"
+    );
+
+    // 收尾：恢复成测试前的 CVAL 与控制寄存器。控制寄存器只有三个写者（arm_at
+    // 0b01 / mask 0b11 / disable 0b00——复位值 0b00），存盘态的 ENABLE/IMASK 组合
+    // 可达域即 {00, 01, 11}；**先按存盘位定型、最后写回 CVAL**——修后 mask() 连带
+    // 改写 CVAL，CVAL 必须是最后一步。定型臂：11 → mask()（CVAL 成 MAX，随后重写）；
+    // 01 → arm_at(saved_cval)（顺带写 CVAL，末步重写幂等）；00 → disable() 后重写
+    //（ENABLE=0 输出恒低——过期截止写入也不投中断）。
+    match saved_ctl & 0b11 {
+        0b11 => {
+            // SAFETY: 写 CNTV 系统寄存器（CVAL + CTL）；EL1。
+            unsafe { mask() };
+        }
+        0b01 => {
+            // SAFETY: 写 CNTV 系统寄存器；EL1。
+            unsafe { arm_at(saved_cval) };
+        }
+        0b00 => {
+            // SAFETY: 写 CNTV_CTL；EL1。
+            unsafe { berry_hal_aarch64::timer::disable() };
+        }
+        _ => unreachable!(
+            "TMRMASK：存盘 CTL 的 ENABLE/IMASK 组合须在 {{00,01,11}}（三写者与复位值的可达域），实测 {:#b}",
+            saved_ctl
+        ),
+    }
+    // SAFETY: 写 CNTV 系统寄存器（只写 CVAL）；EL1。
+    unsafe { write_cval(saved_cval) };
+    // 只比 ENABLE 与 IMASK 两位：bit2 是只读的 ISTATUS，随定时器条件成立与否变
+    //——样本执行期间计数器越过 saved_cval 时，写回的截止已过期，读回值会比存盘
+    // 多出这一位（ENABLE=1 的两支都会），它不是可恢复的目标。
+    assert_eq!(
+        ctl() & 0b11,
+        saved_ctl & 0b11,
+        "TMRMASK：收尾 CTL 的 ENABLE 与 IMASK 须恢复"
+    );
+    assert_eq!(cval(), saved_cval, "TMRMASK：收尾 CVAL 须逐位恢复");
+
+    berry_hal_aarch64::uart_puts(b"TMRMASK-K ok\n");
+}
+
+
+/// 调度域遗漏审计 S25（`sched_getattr` 自查换算在开机约 295 秒后饱和封顶）：自查臂
+/// （目标即当前任务）把 vdeadline/slice_left（CNTVCT 周期）换算成纳秒时，旧式
+/// `vd.saturating_mul(1e9) / cntfrq` 先乘饱和——`vd ≥ u64::MAX/1e9`（62.5MHz 下
+/// 开机约 295 秒）起恒回 `u64::MAX / 62.5MHz = 295147905179` 的平台值。本样本走
+/// 真 SVC（EL1 直调，`svc4` 先例）打自查臂：截止期与预算取按频率现算的整秒的周期数
+///（62.5MHz 下为开机 320 秒与 640 秒，vd=2e10），断言 deadline_ns 与 budget_ns 是
+/// 精确值。ktest
+/// 在 `sched::init` 前、CURRENT 恒空，自查判据 `obj == current_thread_key()` 结构性
+/// 不可达——经 `current_set_kt` 手搭一枚当前任务（thread_key 指向被查 Thread 的
+/// ObjRef、deadline 带位、大截止期与预算），SVC 后成对恢复。样本前提自证：旧式
+/// 先乘在该截止期上必饱和（否则无牙）；秒数随 CNTFRQ 现算，这条自证在任何非零
+/// 频率下都成立。非自查对照一支（CURRENT 恢复为空后查同一枚
+/// Thread 柄：存值原样——不查 Process 柄，它出厂不带 INSPECT，`sched_getattr` 的
+/// Process 臂对现役句柄不可达，见审计 S26 与 S53）——自查臂之外零感知的回归面。
+/// 非 smoke 标记。标记 `GETATTR-K2 ok`。
+#[allow(clippy::unwrap_used)]
+fn test_sched_getattr_self_exact() {
+    use berry_safeck::SCHED_ATTR_SIZE;
+    use berry_sched::{Task, PRIO_DEADLINE};
+    use crate::abi_gen::{
+        NR_HANDLE_CLOSE, NR_PROCESS_CREATE, NR_SCHED_GETATTR, NR_THREAD_CREATE,
+    };
+    use crate::handle::ObjType;
+    use berry_hal_aarch64::timer::cntfrq;
+
+    /// 占位入口（手搭的当前任务永不执行；halt 兜底）。
+    extern "C" fn ga_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+    /// getattr 出参缓冲：首 4 字节 = 调用方声明 size（<56 / >256 直接 EINVAL）。
+    fn attr_buf() -> [u8; SCHED_ATTR_SIZE] {
+        let mut a = [0u8; SCHED_ATTR_SIZE];
+        a[0..4].copy_from_slice(&(SCHED_ATTR_SIZE as u32).to_le_bytes());
+        a
+    }
+
+    let ht = crate::syscall::bootstrap_table();
+    let (mut hp, mut hv, mut hth) = (0u32, 0u32, 0u32);
+    assert_eq!(
+        svc5(NR_PROCESS_CREATE as u64, 0, 0, &raw mut hp as u64, &raw mut hv as u64),
+        0,
+        "GETATTR：process_create"
+    );
+    assert_eq!(
+        svc5(NR_THREAD_CREATE as u64, hp as u64, 0, &raw mut hth as u64, 0),
+        0,
+        "GETATTR：thread_create"
+    );
+    // Thread ObjRef 地址 = 自查判据右值（current_thread_key 存的就是它）。
+    let th_ptr = ht
+        .get_raw(hth, ObjType::Thread, 0)
+        .expect("GETATTR：取 Thread ObjRef")
+        .0
+        .as_ptr() as usize;
+
+    // 大截止期/预算：按频率现算的整秒的 CNTVCT 周期数（62.5MHz 下为开机 320 秒与
+    // 640 秒）——取 cntfrq 的整倍，任何频率下精确值都是整秒。秒数取「旧式先乘必
+    // 饱和」的最小值与 320 的较大者：n = u64::MAX / 1e9，(n / f + 1) · f 恒大于 n。
+    let f = cntfrq();
+    assert!(f > 0, "GETATTR：CNTFRQ 须可读");
+    let n = u64::MAX / 1_000_000_000;
+    let secs = (n / f + 1).max(320);
+    let (vd, sl) = (secs * f, 2 * secs * f);
+    assert_eq!(
+        vd.saturating_mul(1_000_000_000),
+        u64::MAX,
+        "GETATTR：样本前提——旧式先乘在此截止期上必饱和（否则样本无牙）"
+    );
+
+    // 手搭当前任务：deadline 带位（current_deadline_state 的非 deadline 早退门）
+    // + 大截止期与预算 + 自查键。
+    let mut cur = Task::new_kernel_with_as(ga_dummy, 0, b"ga_self".as_slice(), 0, 0);
+    cur.thread_key = th_ptr;
+    cur.prio_effective = PRIO_DEADLINE;
+    cur.vdeadline = vd;
+    cur.slice_left = sl;
+    let cur: &'static mut Task = alloc::boxed::Box::leak(cur);
+
+    let saved = berry_sched::current_set_kt(cur as *mut Task);
+    assert!(saved.is_null(), "GETATTR：ktest 期前置 CURRENT 须空");
+    let mut attr = attr_buf();
+    let rc = svc4(
+        NR_SCHED_GETATTR as u64,
+        hth as u64,
+        &raw mut attr as u64,
+        0,
+    );
+    // 先恢复 CURRENT 再断言（成对纪律——断言炸前不留假当前任务）。
+    let back = berry_sched::current_set_kt(saved);
+    assert!(
+        core::ptr::eq(back, cur as *mut Task),
+        "GETATTR：恢复前当前任务须仍是手搭者"
+    );
+    assert_eq!(rc, 0, "GETATTR：自查 getattr 须 0");
+
+    let rd = |off: usize| -> u64 {
+        u64::from_le_bytes(attr[off..off + 8].try_into().expect("GETATTR：8 字节"))
+    };
+    assert_eq!(
+        rd(32),
+        secs * 1_000_000_000,
+        "GETATTR：自查 deadline_ns 须精确 {} 秒（未修：先乘饱和成 u64::MAX 除以 CNTFRQ 的平台值）",
+        secs
+    );
+    assert_eq!(
+        rd(40),
+        2 * secs * 1_000_000_000,
+        "GETATTR：自查 budget_ns 须精确 {} 秒（未修：先乘饱和成 u64::MAX 除以 CNTFRQ 的平台值）",
+        2 * secs
+    );
+
+    // 非自查对照：CURRENT 已恢复为空，查同一枚 Thread 柄即非自查（目标不是当前
+    // 任务）→ 0 且 deadline/budget 保持存值 0。不查 Process 柄——`process_create`
+    // 出厂的 Process 柄不带 RIGHT_INSPECT，查它恒得 -EBADF（审计 S26、S53）。
+    let mut ctl = attr_buf();
+    assert_eq!(
+        svc4(NR_SCHED_GETATTR as u64, hth as u64, &raw mut ctl as u64, 0),
+        0,
+        "GETATTR：非自查 getattr 须 0"
+    );
+    let rd2 = |off: usize| -> u64 {
+        u64::from_le_bytes(ctl[off..off + 8].try_into().expect("GETATTR：8 字节"))
+    };
+    assert_eq!((rd2(32), rd2(40)), (0, 0), "GETATTR：非自查须保持存值（零感知）");
+
+    // 清场（关线程 → 释放对 Process 的钉住；关进程 → 释放 root Vmar 钉住）。
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hth as u64, 0, 0), 0, "GETATTR：close thread");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hp as u64, 0, 0), 0, "GETATTR：close process");
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv as u64, 0, 0), 0, "GETATTR：close vmar");
+
+    // 手搭当前任务体收尾释放（`Task` 无自定义 Drop——drop 盒即还内核栈与任务盒，
+    // 与 `reap_drain` 同一动作；CURRENT 已成对恢复，无他处引用）。
+    // SAFETY: `cur` 源自本函数 `Box::leak` 的独占盒；只挂过 CURRENT 槽且已摘回，
+    // from_raw 收回即 drop，一次性。
+    drop(unsafe { alloc::boxed::Box::from_raw(cur as *mut Task) });
+    berry_hal_aarch64::uart_puts(b"GETATTR-K2 ok\n");
+}
+
+
+/// 调度域遗漏审计 S27（目标已退出时 `sched_getattr` 照返 0 与存值）：规格要的
+/// `-EBADSTATE`（调点调度 v1.1「目标死亡」行）没有落——对象被句柄钉住，已退出目标
+/// 的句柄仍有效，在表/类型/INSPECT 三门全过即返 0。本样本走真 SVC 三形钉：①已
+/// terminate 的未 start 进程（Process 柄经表 API 带 INSPECT 重新入表——出厂柄不
+/// 带，见样本内注）；②已自退线程（ktest 无 spawn 面——退出钩子写的
+/// `Thread::exited` 位手搭置位，判据读的就是这一位）；③属主进程已退而线程自身
+/// 未标退（判据「`th.exited` 或属主 `state != Alive`」的后半支——样本内先自证
+/// 线程确实未标退）；形①②动手前各打一支
+/// 活目标对照（须仍 0——回归面：活着的目标原样过）。非 smoke 标记。标记
+/// `GETATTR-K3 ok`。
+#[allow(clippy::unwrap_used)]
+fn test_sched_getattr_exited() {
+    use berry_safeck::SCHED_ATTR_SIZE;
+    use crate::abi_gen::{
+        ERR_BAD_STATE, NR_HANDLE_CLOSE, NR_PROCESS_CREATE, NR_PROCESS_TERMINATE,
+        NR_SCHED_GETATTR, NR_THREAD_CREATE, RIGHT_DUPLICATE, RIGHT_INSPECT, RIGHT_MANAGE,
+        RIGHT_TRANSFER,
+    };
+    use crate::handle::{KernelObj, ObjType};
+
+    /// getattr 出参缓冲：首 4 字节 = 调用方声明 size。
+    fn attr_buf() -> [u8; SCHED_ATTR_SIZE] {
+        let mut a = [0u8; SCHED_ATTR_SIZE];
+        a[0..4].copy_from_slice(&(SCHED_ATTR_SIZE as u32).to_le_bytes());
+        a
+    }
+
+    /// 对 `h` 走一次 getattr（真 SVC）。
+    fn getattr(h: u32) -> i64 {
+        let mut a = attr_buf();
+        svc4(NR_SCHED_GETATTR as u64, h as u64, &raw mut a as u64, 0)
+    }
+
+    /// 建一个未 start 进程（返回 process 与 root Vmar 两柄）。Process 柄经表 API
+    /// 带 RIGHT_INSPECT 重新入表：`process_create` 出厂柄不带 INSPECT，`sched_getattr`
+    /// 的 Process 臂对它恒 -EBADF（审计 S26、S53：该臂对现役句柄不可达，待裁）。
+    /// take 取回引用令牌（原值作废）、insert_ref 原样放回（引用数不变）。
+    fn mk_proc() -> (u32, u32) {
+        let (mut hp, mut hv) = (0u32, 0u32);
+        assert_eq!(
+            svc5(NR_PROCESS_CREATE as u64, 0, 0, &raw mut hp as u64, &raw mut hv as u64),
+            0,
+            "GETATTR-K3：process_create"
+        );
+        let ht = crate::syscall::bootstrap_table();
+        let (obj, _) = ht.take(hp).expect("GETATTR-K3：take Process 柄");
+        let hp = ht
+            .insert_ref(
+                obj,
+                RIGHT_MANAGE | RIGHT_DUPLICATE | RIGHT_TRANSFER | RIGHT_INSPECT,
+            )
+            .expect("GETATTR-K3：按带 INSPECT 重新入表");
+        (hp, hv)
+    }
+
+    /// 在 `hp` 下建一枚未 start 线程。
+    fn mk_thread(hp: u32) -> u32 {
+        let mut hth = 0u32;
+        assert_eq!(
+            svc5(NR_THREAD_CREATE as u64, hp as u64, 0, &raw mut hth as u64, 0),
+            0,
+            "GETATTR-K3：thread_create"
+        );
+        hth
+    }
+
+    // ① 已 terminate 的未 start 进程。
+    let (hp1, hv1) = mk_proc();
+    assert_eq!(getattr(hp1), 0, "GETATTR-K3：对照——活进程 getattr 须 0");
+    assert_eq!(
+        svc4(NR_PROCESS_TERMINATE as u64, hp1 as u64, 42, 0),
+        0,
+        "GETATTR-K3：terminate 未 start 进程须 0"
+    );
+    assert_eq!(
+        getattr(hp1),
+        ERR_BAD_STATE as i64,
+        "GETATTR-K3：已 terminate 的未 start 进程须 -EBADSTATE（未修：返 0）"
+    );
+
+    // ② 已自退线程（属主进程仍活）。
+    let (hp2, hv2) = mk_proc();
+    let hth2 = mk_thread(hp2);
+    assert_eq!(getattr(hth2), 0, "GETATTR-K3：对照——未退线程 getattr 须 0");
+    let obj2 = crate::syscall::bootstrap_table()
+        .get_raw(hth2, ObjType::Thread, 0)
+        .expect("GETATTR-K3：取 Thread ObjRef")
+        .0;
+    // SAFETY: get_raw 已门控（在表、类型 Thread）；ktest 单线程屏蔽窗独占写
+    //（SVC 写路径 `&mut *obj.as_ptr()` 同形）；只置退出钩子写的 `exited` 一位。
+    unsafe {
+        match &mut (*obj2.as_ptr()).obj {
+            KernelObj::Thread(th) => th.exited = true,
+            _ => unreachable!("GETATTR-K3：类型刚验过"),
+        }
+    }
+    assert_eq!(
+        getattr(hth2),
+        ERR_BAD_STATE as i64,
+        "GETATTR-K3：已自退线程须 -EBADSTATE（未修：返 0）"
+    );
+
+    // ③ 属主已退、线程自身未标退（exited 仍 false）。
+    let (hp3, hv3) = mk_proc();
+    let hth3 = mk_thread(hp3);
+    assert_eq!(
+        svc4(NR_PROCESS_TERMINATE as u64, hp3 as u64, 43, 0),
+        0,
+        "GETATTR-K3：terminate 带线程描述的未 start 进程须 0"
+    );
+    // 样本前提自证：terminate 只改属主的 state，不碰线程的退出位——形③打的
+    // 才是「属主已退、线程自身未标退」的后半支。前提失效（例如日后收口时给
+    // 未 start 线程标退）则形③先命中 `th.exited`、退化成形②的重复，后半支
+    // 失覆盖——在此响亮停机，不悄悄改测前半支。
+    let obj3 = crate::syscall::bootstrap_table()
+        .get_raw(hth3, ObjType::Thread, 0)
+        .expect("GETATTR-K3：取 Thread ObjRef")
+        .0;
+    // SAFETY: get_raw 已门控（在表、类型 Thread）；ktest 单线程屏蔽窗独占读。
+    let exited3 = unsafe {
+        match &(*obj3.as_ptr()).obj {
+            KernelObj::Thread(th) => th.exited,
+            _ => unreachable!("GETATTR-K3：类型刚验过"),
+        }
+    };
+    assert!(
+        !exited3,
+        "GETATTR-K3：样本前提——属主已退后线程仍未标退（否则形③退化成形②，判据后半支失覆盖）"
+    );
+    assert_eq!(
+        getattr(hth3),
+        ERR_BAD_STATE as i64,
+        "GETATTR-K3：属主已退的线程须 -EBADSTATE（未修：返 0）"
+    );
+
+    // 清场。
+    for h in [hth2, hp2, hv2, hth3, hp3, hv3, hp1, hv1] {
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, h as u64, 0, 0), 0, "GETATTR-K3：close 清场");
+    }
+    berry_hal_aarch64::uart_puts(b"GETATTR-K3 ok\n");
+}
+
+
+/// 调度域遗漏审计 S22（策略表三槽 hazard-lite 的「恒有空闲」前提在停泊核下不成立）：
+/// 读者出窗不清读标记，停泊核的位永久停在上次读的槽；`promote` 的 `publish` 不经
+/// 读者协议刷本核位。两次背靠背 PROMOTE 之间本核若读过一次（`thread_yield →
+/// pick → apply → active_snap`），阻塞集 = {对核停泊槽, 本核陈旧读槽, ACTIVE}
+/// 占满三槽，`publish` 的 `expect` 当场 panic（此刻 POLICY_LOCK 在身——当核带锁
+/// 停摆）。本样本单核复刻审计五步序列（单核 ktest 无对核在跑——停泊核的读标记
+/// 手置）：对核读标记置成当前活动槽 s；①绑一份非空 shadow；②PROMOTE 落 t；
+/// ③读一次 `active_snap`（`gen()`）把本核位刷到 t；④PROMOTE 落另一槽；⑤PROMOTE
+/// 背靠背（本核不读）——未修树上 ACTIVE、对核位 s、本核位 t 三槽占满 → panic。
+/// 修后阻塞集恒 ⊆ {ACTIVE, 对核读标记}：三次全转正、落点每次换槽且不落停泊槽，
+/// 停泊槽之外的两槽都轮到（三槽几何下停泊槽按设计永不被选——「三次落在三个
+/// 不同槽号」不可达，可断言的是这个）。第二轮把读者夹在每两次 PROMOTE 之间再跑
+/// 三次（这一形态两树都过——牙只在「背靠背」形态，故落点观察一律走不发 hazard
+/// 的 `active_slot_kt`，`gen()` 只在③与本轮的「读」点出现）。转正以状态观察
+/// （换槽 + gen），不断言 `promote` 的返回值——修法若改其返回型本样本免改。
+/// 收尾读标记与活动槽回原状（活动槽前置态 = 哨兵：前序样本一律收在未绑）；
+/// shadow 表内容沿用前序 DV-K 遗留表、只推进 gen（谱系无清空接口且 gen 严格
+/// 递增——与 SHD-K/DV-K 收尾同口径）；对账计数随轨道切换清零，无后继样本消费。
+/// 非 smoke 标记。标记 `POLHZ-K ok`。
+fn test_policy_hazard_park() {
+    use berry_sched::policy::{self, Directive, Entry};
+
+    /// active 侧非空表（停泊槽须是实槽——先绑一份）。
+    static TAB_ACTIVE: [Entry; 1] = [Entry {
+        task_key: 7,
+        directive: Directive { placement: 0, weight: 32, epp: None },
+    }];
+    /// shadow 表：与前序 DV-K 遗留的 shadow 同表（p8 +32）——本测只推进 gen。
+    static TAB_SHADOW: [Entry; 1] = [Entry {
+        task_key: 8,
+        directive: Directive { placement: 0, weight: 32, epp: None },
+    }];
+
+    // 存盘：两核 ACTIVE 侧读标记。
+    let (h0_save, h1_save) = (policy::hazard_get_kt(0), policy::hazard_get_kt(1));
+
+    // 前置：active 处于哨兵（前序策略样本一律收在未绑——收尾即恢复到本态），再绑
+    // 一份非空表——停泊槽须是实槽 0..=2（哨兵对写者扫描惰性，造不出阻塞集）。
+    assert!(!policy::bound(), "POLHZ：前置须 active 未绑（前序样本收尾纪律）");
+    policy::bind(&TAB_ACTIVE);
+    let s = policy::active_slot_kt();
+    assert!(s < 3, "POLHZ：前置须绑在实槽（实测 {}）", s);
+
+    // 停泊对核：读标记手置成当前活动槽 s；本核也刚读过 s（审计序列②的前置
+    // 两核读标记同槽）。
+    policy::hazard_set_kt(1, s);
+    let _ = policy::gen(); // 读一次 active_snap：本核读标记落 s
+    assert_eq!(policy::hazard_get_kt(0), s, "POLHZ：前置本核读标记须在 s");
+    assert_eq!(policy::hazard_get_kt(1), s, "POLHZ：前置对核读标记须在 s");
+
+    // ① SHADOW_COMMIT：非空 shadow（gen 严格递增）。
+    assert!(
+        policy::bind_gen_shadow(&TAB_SHADOW, policy::shadow_gen() + 1),
+        "POLHZ：非空 shadow 须受理"
+    );
+    let g_shd = policy::shadow_gen();
+
+    // ② PROMOTE：避 ACTIVE=s，落 t。
+    let _ = policy::promote();
+    let a1 = policy::active_slot_kt();
+    assert_ne!(a1, s, "POLHZ：第 1 次 promote 落点须离开停泊槽");
+
+    // ③ 读一次 active_snap（thread_yield → pick → apply 的读者协议本体）：
+    // 本核读标记刷到 a1。
+    assert_eq!(policy::gen(), g_shd, "POLHZ：转正后读到的 gen 须 = shadow gen");
+    assert_eq!(policy::hazard_get_kt(0), a1, "POLHZ：本核读标记须刷到新活动槽");
+
+    // ④ PROMOTE：避 ACTIVE=a1 与对核停泊槽 s。
+    let _ = policy::promote();
+    let a2 = policy::active_slot_kt();
+    assert_ne!(a2, a1, "POLHZ：第 2 次 promote 须换槽");
+    assert_ne!(a2, s, "POLHZ：第 2 次 promote 不得落停泊槽");
+
+    // ⑤ PROMOTE 背靠背（本核两次之间不读）：未修树上三槽占满 → expect panic。
+    let _ = policy::promote();
+    let a3 = policy::active_slot_kt();
+    assert_ne!(a3, a2, "POLHZ：第 3 次 promote 须转正换槽（未修：撞 expect panic）");
+    assert_ne!(a3, s, "POLHZ：第 3 次 promote 不得落停泊槽");
+    assert_eq!(policy::gen(), g_shd, "POLHZ：三次转正后 active gen 须 = shadow gen");
+
+    // 落点：停泊槽与三次落点合起来覆盖全部三槽（= 停泊槽之外的两槽都轮到）——
+    // 槽号并成位图比对（core 无 slice::dedup）。
+    let mut slots = 0u32;
+    for x in [s, a1, a2, a3] {
+        slots |= 1 << x;
+    }
+    assert_eq!(slots, 0b111, "POLHZ：停泊槽与三次落点须覆盖全部三槽");
+
+    // 第二轮：读者夹在每两次 PROMOTE 之间（每次之前读一次 active_snap）——同样
+    // 三次全转正、每次换槽、不落停泊槽。
+    let mut prev = a3;
+    for i in 1..=3 {
+        assert_eq!(policy::gen(), g_shd, "POLHZ：第二轮第 {} 次前读一次 active_snap", i);
+        let _ = policy::promote();
+        let a = policy::active_slot_kt();
+        assert_ne!(a, prev, "POLHZ：第二轮第 {} 次 promote 须换槽", i);
+        assert_ne!(a, s, "POLHZ：第二轮第 {} 次 promote 不得落停泊槽", i);
+        prev = a;
+    }
+
+    // 收尾：读标记与活动槽回原状。
+    policy::hazard_set_kt(0, h0_save);
+    policy::hazard_set_kt(1, h1_save);
+    policy::unbind();
+    assert!(!policy::bound(), "POLHZ：收尾须回未绑");
+    assert_eq!(
+        (policy::hazard_get_kt(0), policy::hazard_get_kt(1)),
+        (h0_save, h1_save),
+        "POLHZ：收尾两核读标记须逐位恢复"
+    );
+
+    berry_hal_aarch64::uart_puts(b"POLHZ-K ok\n");
+}
+
+// ---- 回收排水刀（2026-11-24 立、2026-12-04 随 H2 并线落地）：ktest 钉板。样本只依赖
+// 现成口，不依赖任何只在修法路径上才有的行为——撤掉修法后样本各自变红。压队走
+// ktest 专用静音口 `reapq_push_kt`（回执 `ReapPut`）：样本造的溢出不打 loud 行——
+// 冒烟的见行即红助手 `reclaim_overflow_check` 对 `reapq overflow` 行零容忍，不
+// 静音则每个带 ktest 的靴都红；loud 与分路改由回执的断言钉。末位新号
+// 纪律——ktest done 前；sched::init 前跑（CURRENT 出厂为空，boot DAIF 屏蔽窗——
+// `reap_drain` 的入口契约由此满足；REAP 后处理钩子已由 `syscall::install` 注册，
+// `reap_drain` 尾上连带冲 HT_DRAINQ）。----
+
+/// 回收排水刀样本的件：按退出钩子同形把一个未启动进程送进 HT_DRAINQ
+/// （`test_svc_tail_drain` 的 `enqueue_dead` 同件）：运行钉住引用移交队列，父关
+/// process 句柄。返回 root Vmar 句柄（调用方收尾关——Vmar Drop 清账、还帧、放号）。
+/// `idx` 只进断言文案。
+fn reap_kt_enqueue_dead(idx: usize, tag: &'static str) -> u32 {
+    use crate::abi_gen::{NR_HANDLE_CLOSE, NR_PROCESS_CREATE};
+    use crate::handle::ObjType;
+    let (mut hp, mut hv) = (0u32, 0u32);
+    assert_eq!(
+        svc6(
+            NR_PROCESS_CREATE as u64,
+            0,
+            0,
+            &raw mut hp as u64,
+            &raw mut hv as u64,
+            0,
+            0
+        ),
+        0,
+        "{tag}：process_create[{idx}]"
+    );
+    let (p, _) = crate::syscall::bootstrap_table()
+        .get_raw(hp, ObjType::Process, 0)
+        .expect("取 Process ObjRef");
+    // SAFETY: get_raw 已验在表且类型 Process；retain 与队列消费侧
+    // （drain_pinned_process 尾的 release）成对；ktest 单核屏蔽窗。
+    unsafe { (*p.as_ptr()).retain() };
+    // SAFETY: 钉住引用所有权移交队列（退出钩子同形）；单核屏蔽窗。
+    unsafe { crate::process::defer_ht_drain(p) };
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hp as u64, 0, 0), 0, "{tag}：close hp[{idx}]");
+    hv
+}
+
+/// 回收排水刀样本（待办位与空门支尾钩子；调度审计 S06 的观测位）：一枚死进程
+/// 入队后 `ht_drain_pending()` 为真（入队置位——不置位的修法缺席下红）、移交不触
+/// 溢出支（`ht_drainq_overflow_total()` 不变）、`process_live()` 没降。冲空走
+/// `reap_drain()`，冲空前断言本核 REAPQ 为空——此刻只有空门支可走，冲空全靠
+/// 门后的尾钩子，钉的是「空门短路之后尾钩子照调」这条不变式（tick 回收让点的
+/// 活性靠它：回收让点把 cur 逼回排水点，此刻 REAPQ 常已排空而 HT_DRAINQ 仍
+/// 待办，排水点能推进 HT_DRAINQ 的只有尾钩子）——冲空后待办为假（清假挪进
+/// 非空支的变异下红）、`process_live()` 回到之前的值。标记 `HTPEND-K ok`。
+fn test_ht_drain_pending() {
+    use crate::abi_gen::NR_HANDLE_CLOSE;
+    use crate::process::{ht_drain_pending, ht_drainq_len, ht_drainq_overflow_total, process_live};
+
+    /// 清前序积压的分拍帽（每拍至少排 1 条，队列至多 256 条）。
+    const CAP_BEATS: usize = 300;
+    let mut beats = 0;
+    while ht_drain_pending() {
+        berry_sched::reap_drain();
+        beats += 1;
+        assert!(beats <= CAP_BEATS, "HTPEND：存量冲空未收敛（已 {beats} 拍）");
+    }
+    assert_eq!(ht_drainq_len(), 0, "HTPEND：存量冲空后 HT_DRAINQ 须空");
+    assert!(!ht_drain_pending(), "HTPEND：存量冲空后pending 位须为假");
+    let of0 = ht_drainq_overflow_total();
+    let live0 = process_live();
+
+    let hv = reap_kt_enqueue_dead(0, "HTPEND");
+    assert_eq!(
+        ht_drainq_overflow_total(),
+        of0,
+        "HTPEND：队列为空时入队一枚不得触溢出支（溢出累计不得变）"
+    );
+    assert!(ht_drain_pending(), "HTPEND：入队后pending 位须为真（未修：入队不置位）");
+    assert_eq!(
+        process_live(),
+        live0 + 1,
+        "HTPEND：入队后进程须仍活（钉住引用在队列手里，尚未冲空）"
+    );
+
+    // 冲空经 `reap_drain()`：冲空前钉死「本核 REAPQ 为空」这个前提——此刻只有
+    // 空门支可走，冲空全靠门后的尾钩子（前面若有人插压队，样本就悄悄改走非空
+    // 支、失去牙）。
+    assert_eq!(
+        berry_sched::reapq_len(),
+        0,
+        "HTPEND：冲空前 REAPQ 须空（冲空须经 reap_drain 的空门支）"
+    );
+    berry_sched::reap_drain();
+    assert!(!ht_drain_pending(), "HTPEND：冲空后pending 位须为假");
+    assert_eq!(
+        process_live(),
+        live0,
+        "HTPEND：冲空后活进程数须回到之前的值"
+    );
+    assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv as u64, 0, 0), 0, "HTPEND：close hv");
+
+    berry_hal_aarch64::uart_puts(b"HTPEND-K ok\n");
+}
+
+/// HT_DRAINQ 在分块帽下待办位保持真（回收排水刀评审 T-10、G-4）：入队
+/// `HT_DRAINQ_CHUNK + 1` 枚（单次排水帽加一），一次 `reap_drain()` 只弹一帽条，
+/// 待办位须仍真——未冲空的余量由下一次排水点续冲，tick 的回收让点在两次排水
+/// 之间不会退化成空转；第二次 `reap_drain()` 弹完余下 1 条才清假。清假改成
+/// 无条件清的变异下红在「冲一次后待办位须仍真」。帽值取
+/// `kernel/src/process.rs` 的 `HT_DRAINQ_CHUNK` 现值（32）——改帽须同步改期望与
+/// 两处报错文案里的 32。标记 `HTCHUNK-K ok`。
+fn test_ht_drain_chunk() {
+    use crate::abi_gen::NR_HANDLE_CLOSE;
+    use crate::process::{ht_drain_pending, ht_drainq_len, ht_drainq_overflow_total, process_live, HT_DRAINQ_CHUNK};
+
+    /// 分拍帽（同上）。
+    const CAP_BEATS: usize = 300;
+    const _: () = assert!(HT_DRAINQ_CHUNK == 32, "HTCHUNK：样本按帽 32 写期望，改帽须同步改样本");
+    let N: usize = HT_DRAINQ_CHUNK + 1;
+    let mut beats = 0;
+    while ht_drain_pending() {
+        berry_sched::reap_drain();
+        beats += 1;
+        assert!(beats <= CAP_BEATS, "HTCHUNK：存量冲空未收敛（已 {beats} 拍）");
+    }
+    assert!(!ht_drain_pending(), "HTCHUNK：存量冲空后pending 位须为假");
+    assert_eq!(ht_drainq_len(), 0, "HTCHUNK：存量冲空后 HT_DRAINQ 须空");
+    let of0 = ht_drainq_overflow_total();
+    let live0 = process_live();
+
+    let mut hvs = [0u32; HT_DRAINQ_CHUNK + 1];
+    for (i, slot) in hvs.iter_mut().enumerate() {
+        *slot = reap_kt_enqueue_dead(i, "HTCHUNK");
+    }
+    assert_eq!(
+        ht_drainq_overflow_total(),
+        of0,
+        "HTCHUNK：33 枚入队不得触溢出支（队列帽 256）"
+    );
+    assert!(ht_drain_pending(), "HTCHUNK：入队后pending 位须为真");
+    assert_eq!(ht_drainq_len(), N, "HTCHUNK：入队后队列须长 {}", N);
+    assert_eq!(process_live(), live0 + N, "HTCHUNK：入队 33 枚后活进程数须 +33");
+
+    // 第一次排水：只走空门支（REAPQ 空），尾钩子弹一帽条，余 1 条——待办位保持真。
+    assert_eq!(
+        berry_sched::reapq_len(),
+        0,
+        "HTCHUNK：冲空前 REAPQ 须空（冲空须经 reap_drain 的空门支）"
+    );
+    berry_sched::reap_drain();
+    assert!(
+        ht_drain_pending(),
+        "HTCHUNK：冲一次后pending 位须仍真（未冲空：单次排水帽 32，余量待下一次排水点）"
+    );
+    assert_eq!(ht_drainq_len(), 1, "HTCHUNK：冲一次后队列须只余 1 条");
+    assert_eq!(
+        process_live(),
+        live0 + 1,
+        "HTCHUNK：冲一次后活进程数须只降 32"
+    );
+
+    // 第二次排水：弹完余下 1 条，见到队列为空才清假。
+    berry_sched::reap_drain();
+    assert!(!ht_drain_pending(), "HTCHUNK：第二次冲空后pending 位须为假");
+    assert_eq!(
+        process_live(),
+        live0,
+        "HTCHUNK：第二次冲空后活进程数须回到之前的值"
+    );
+    for hv in hvs {
+        assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hv as u64, 0, 0), 0, "HTCHUNK：close hv");
+    }
+
+    berry_hal_aarch64::uart_puts(b"HTCHUNK-K ok\n");
+}
+
+
+/// 回收排水刀样本的页数折算（`test_walk_cap` 同款对账口径）：返回
+/// `(每枚任务 drop 时归还 buddy 的整页数, 这一批任务盒新占 slab 页的上界)`。
+/// `Task` 没有自定义 Drop——drop 任务盒 = 还内核栈（16KiB，大对象页如实
+/// 归还 buddy）+ 还任务盒（走 slab 的回 freelist，slab 页不归还 buddy——
+/// heap.rs G0 简化），故「回到基线」不恒成立、只能钉余量上界。路由由
+/// heapface 现算，样本里不写死 size class。
+fn reap_kt_pages(n: usize) -> (usize, usize) {
+    use berry_mm::va::PAGE_SIZE;
+    use berry_sched::Task;
+    let stack_pages = berry_sched::STACK_SIZE / PAGE_SIZE;
+    let (box_pages, slab_slots) =
+        match berry_heapface::route(core::mem::size_of::<Task>(), core::mem::align_of::<Task>()) {
+            Some(berry_heapface::Route::Slab { slots, .. }) => (0, slots),
+            Some(berry_heapface::Route::Pages { npages, .. }) => (npages, 0),
+            None => (0, 0),
+        };
+    let slab_pages_max = if slab_slots == 0 { 0 } else { n.div_ceil(slab_slots) };
+    (stack_pages + box_pages, slab_pages_max)
+}
+
+
+/// 回收排水刀样本一（往返）：手搭 8 枚任务盒经 `reapq_push_kt` 压进 REAPQ，
+/// 断言 `reapq_len(0)` 等于 8；`reap_drain()` 后等于 0、累计排水数加 8、帧水位
+/// 回到基线带。
+/// 只依赖现有排水路径与阶段 A 的读口——它是后三枚的地基（证压队口与读口
+/// 本身是通的，后三枚的红才归得到修法缺席头上），未修树上亦绿。开跑前先
+/// `reap_drain()` 排空存量：前序 FREEZE（fzRQ）与 WAKEP（wpWait）两枚群杀
+/// 样本把任务盒压进 REAPQ、把两枚已退进程的钉住引用压进 HT_DRAINQ，ktest
+/// 期无人排，不排空则长度断言混入存量；尾钩子顺带冲空 HT_DRAINQ，后面
+/// HTPEND-K 的冲空断言才是它自己的增量。标记 `REAP-K ok`。
+fn test_reapq_roundtrip() {
+    use berry_sched::Task;
+
+    /// 占位入口（盒不入环不执行；halt 兜底）。
+    extern "C" fn rp_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+    /// 往返枚数。
+    const N: usize = 8;
+
+    assert_eq!(
+        berry_hal_aarch64::irq_save() & 0x80,
+        0x80,
+        "REAP：ktest 须在 DAIF.I 屏蔽态"
+    );
+
+    // 存量排空，水位与累计排水的基线取在排空之后。
+    berry_sched::reap_drain();
+    assert_eq!(berry_sched::reapq_len(), 0, "REAP：存量排空后 REAPQ 须空");
+    let pages0 = crate::mm::allocated_pages();
+    let reaped0 = berry_sched::reapq_len_reaped().1;
+
+    for _ in 0..N {
+        let t: &'static mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+            rp_dummy, 0, b"rpRT".as_slice(), 0, 0,
+        ));
+        // SAFETY: IRQ 屏蔽（boot DAIF 窗）；`t` 是上一行 `Box::leak` 所出的
+        // 独占任务盒（未入环、未入队、无他处引用），所有权自此移交队列。
+        let out = unsafe { berry_sched::reapq_push_kt(t as *mut Task) };
+        assert_eq!(
+            out,
+            berry_sched::ReapPut::Push { kick: false },
+            "REAP：压队回执须为入队且不发 SGI（手搭任务体的家核是本核槽；实得 {:?}）",
+            out
+        );
+    }
+    assert_eq!(berry_sched::reapq_len(), N, "REAP：压 8 枚后队列长度须为 8");
+
+    // 峰值须真含这 8 枚的内核栈页（证任务盒不是空壳）。
+    let pages_peak = crate::mm::allocated_pages();
+    let (freed_per, slab_pages_max) = reap_kt_pages(N);
+    let freed_pages = N * freed_per;
+    assert!(
+        pages_peak >= pages0 + freed_pages,
+        "REAP：8 枚任务须真从 buddy 取到内核栈页（{} → {}，不足 {}）",
+        pages0,
+        pages_peak,
+        freed_pages
+    );
+
+    // 排水：队列归零；归还恰为 8 枚的内核栈页数；余量不超过任务盒 slab 页上界。
+    berry_sched::reap_drain();
+    assert_eq!(berry_sched::reapq_len(), 0, "REAP：排水后队列须空");
+    // 累计排水段（第三轮评审 T-4）：这次排水恰好给累计数加 8——只减占用数、
+    // 不记累计的变异在这里红（REAPSMP 第二幕的排水判据读的也是这一段）。
+    assert_eq!(
+        berry_sched::reapq_len_reaped().1,
+        reaped0 + N,
+        "REAP：排水须给累计排水数加 8（实测 {} → {}）",
+        reaped0,
+        berry_sched::reapq_len_reaped().1
+    );
+    let pages_after = crate::mm::allocated_pages();
+    assert!(
+        pages_peak >= pages_after && pages_peak - pages_after == freed_pages,
+        "REAP：排水须归还恰为 8 枚的内核栈页（实测归还 {}，应 {}）",
+        pages_peak.saturating_sub(pages_after),
+        freed_pages
+    );
+    assert!(
+        pages_after >= pages0 && pages_after - pages0 <= slab_pages_max + 1,
+        "REAP：排水后水位须不高于开跑前 + Task 体 slab 页上界（实测余量 {}，上界 {}）",
+        pages_after.saturating_sub(pages0),
+        slab_pages_max + 1
+    );
+
+    berry_hal_aarch64::uart_puts(b"REAP-K ok\n");
+}
+
+
+/// 回收排水刀样本二（溢出，调度审计 S06）：连续压到帽再加 5 枚，断言
+/// `reapq_overflow_total()` 增了 5、`reapq_len(0)` 等于帽、帧水位与压满
+/// 时相比至多多一页（溢出的 5 枚不是 current，须同步释放、不得滞留栈页）；
+/// `reap_drain()` 后归零、累计排水数加帽内枚数（进位边界）并回到基线带
+/// （归还恰为帽内那部分的页数）。
+/// 未修树上红在第一处「溢出计数须增 5」——溢出支只打四次告警、零计数；
+/// 把那一行注掉则再红在「溢出 5 枚须同步释放」（旧支丢指针，5 份盒与
+/// 16KiB 栈各滞留一份）。帽值取 `sched.rs` 私有常量 `REAPQ_CAP` 的现值
+/// 字面镜像——长度断言与溢出计数断言把它钉住，容量漂移即红。标记
+/// `REAPOV-K ok`。
+fn test_reapq_overflow() {
+    use berry_sched::Task;
+
+    /// 占位入口（盒不入环不执行；halt 兜底）。
+    extern "C" fn ro_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+    /// REAPQ 容量（`sched.rs` `REAPQ_CAP` 的现值镜像）。
+    const CAP: usize = 256;
+    /// 超出容量的枚数。
+    const OVER: usize = 5;
+
+    assert_eq!(
+        berry_hal_aarch64::irq_save() & 0x80,
+        0x80,
+        "REAPOV：ktest 须在 DAIF.I 屏蔽态"
+    );
+
+    berry_sched::reap_drain();
+    assert_eq!(berry_sched::reapq_len(), 0, "REAPOV：存量排空后 REAPQ 须空");
+    let of0 = berry_sched::reapq_overflow_total();
+    let pages0 = crate::mm::allocated_pages();
+    let reaped0 = berry_sched::reapq_len_reaped().1;
+
+    // 压到帽。
+    for i in 0..CAP {
+        let t: &'static mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+            ro_dummy, 0, b"rpOV".as_slice(), 0, 0,
+        ));
+        // SAFETY: IRQ 屏蔽（boot DAIF 窗）；`t` 是上一行 `Box::leak` 所出的
+        // 独占任务盒（未入环、未入队、无他处引用），所有权自此移交队列。
+        let out = unsafe { berry_sched::reapq_push_kt(t as *mut Task) };
+        assert_eq!(
+            out,
+            berry_sched::ReapPut::Push { kick: false },
+            "REAPOV：压到帽的第 {} 枚回执须为入队（实得 {:?}）",
+            i,
+            out
+        );
+    }
+    assert_eq!(
+        berry_sched::reapq_len(),
+        CAP,
+        "REAPOV：压满 {} 枚后队列长度须为 {}（容量镜像漂移）",
+        CAP,
+        CAP
+    );
+    let pages_full = crate::mm::allocated_pages();
+
+    // 再加 5 枚——全部落溢出支。回执钉分路与 loud 额度：非 current 条目走同步
+    // 释放支；loud 只前 `OVERFLOW_LOUD_CAP` 次（防风暴额度的推进在这里有
+    // 断言——ktest 压队口静音，样本造的溢出不落串口，冒烟的见行即红助手才
+    // 不被每个带 ktest 的靴踩红）。
+    for i in 0..OVER {
+        let t: &'static mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+            ro_dummy, 0, b"rpOV".as_slice(), 0, 0,
+        ));
+        // SAFETY: 同上；本枚落溢出支——非 current 条目同步释放，队列不收，`t` 已释放。
+        let out = unsafe { berry_sched::reapq_push_kt(t as *mut Task) };
+        assert_eq!(
+            out,
+            berry_sched::ReapPut::Overflow { loud: i < berry_reapface::OVERFLOW_LOUD_CAP, leak: false },
+            "REAPOV：第 {} 枚溢出回执须为同步释放支，loud 只前额度次（实得 {:?}）",
+            i,
+            out
+        );
+    }
+    assert_eq!(
+        berry_sched::reapq_overflow_total() - of0,
+        OVER,
+        "REAPOV：溢出 5 枚须记 5 次（未修：溢出支零计数）"
+    );
+    assert_eq!(berry_sched::reapq_len(), CAP, "REAPOV：溢出不改队列长度");
+    // 溢出 5 枚须同步释放：压满之后的水位至多多一页（溢出盒短暂占用的一个
+    // slab 页——满 slab 再装一枚才新开页，随后回 freelist 不还 buddy）。
+    let pages_over = crate::mm::allocated_pages();
+    assert!(
+        pages_over <= pages_full + 1,
+        "REAPOV：溢出的 5 枚须同步释放、不得滞留栈页（压满 {} → 溢出后 {}，上界 +1）",
+        pages_full,
+        pages_over
+    );
+
+    // 排水：归零；归还恰为帽内 CAP 枚的页数；余量不超过本批任务盒 slab 页上界。
+    berry_sched::reap_drain();
+    assert_eq!(berry_sched::reapq_len(), 0, "REAPOV：排水后队列须空");
+    // 累计排水段（第三轮评审 T-4）：帽值 256 是占用段的进位边界——加的数是
+    // (256 << 16) - 256，累计数恰加 256；左移位数写错的变异在这里红。
+    assert_eq!(
+        berry_sched::reapq_len_reaped().1,
+        reaped0 + CAP,
+        "REAPOV：排水须给累计排水数加帽内 {} 枚（实测 {} → {}）",
+        CAP,
+        reaped0,
+        berry_sched::reapq_len_reaped().1
+    );
+    let pages_after = crate::mm::allocated_pages();
+    let (freed_per, slab_pages_max) = reap_kt_pages(CAP + OVER);
+    let freed_pages = CAP * freed_per;
+    assert!(
+        pages_over >= pages_after && pages_over - pages_after == freed_pages,
+        "REAPOV：排水须归还恰为帽内 {} 枚的内核栈页（实测归还 {}，应 {}）",
+        CAP,
+        pages_over.saturating_sub(pages_after),
+        freed_pages
+    );
+    assert!(
+        pages_after >= pages0 && pages_after - pages0 <= slab_pages_max + 1,
+        "REAPOV：排水后水位须不高于开跑前 + Task 体 slab 页上界（实测余量 {}，上界 {}）",
+        pages_after.saturating_sub(pages0),
+        slab_pages_max + 1
+    );
+
+    berry_hal_aarch64::uart_puts(b"REAPOV-K ok\n");
+}
+
+
+/// 回收排水刀样本三（溢出支的 current 臂，调度审计 S06）：压到帽之后，经
+/// `current_set_kt` 把一枚手搭盒钉成当前任务再压队——`reapq_push` 的溢出支按
+/// 「条目是 current」分路，current 条目走泄漏那一路、不 drop（自退出者此刻还在
+/// 自己的栈与盒上跑尾码，同步释放即写后释放）。断言：溢出计数恰加 1、
+/// `reapq_len(0)` 仍等于帽、帧水位比压满时至少多一枚任务盒的归还页数（它确实
+/// 滞留、没被同步释放）；随后用自留指针 `Box::from_raw` 收回，水位恰回落那一枚
+/// 的页数；末了 `reap_drain()` 排掉帽内那批，归零并回到基线带。CURRENT 成对
+/// 恢复，`current_set_kt` 换下的旧值须为空（ktest 期前置 CURRENT 空）。把分路
+/// 改成恒走同步释放的变异下红在「current 条目溢出须泄漏」。钉面只有
+/// `reapq_push` 内的分路，钉不住调用面次序——真实自退出者落在这一臂靠的是
+/// `switch_away_forever_with` 的压队排在 `set_current` 之前；压队若挪到
+/// `set_current` 之后，`reapq_push` 一字不改而真实自退出静默落释放臂，本样本
+/// 照绿，钉这一层须靴级样本（先压满本核槽、再派生一枚自退任务，断言溢出增
+/// 1 且不崩）。标记 `REAPLK-K ok`。
+fn test_reapq_overflow_current() {
+    use berry_sched::Task;
+
+    /// 占位入口（盒不入环不执行；halt 兜底）。
+    extern "C" fn rl_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+    /// REAPQ 容量（`sched.rs` `REAPQ_CAP` 的现值镜像）。
+    const CAP: usize = 256;
+
+    assert_eq!(
+        berry_hal_aarch64::irq_save() & 0x80,
+        0x80,
+        "REAPLK：ktest 须在 DAIF.I 屏蔽态"
+    );
+
+    berry_sched::reap_drain();
+    assert_eq!(berry_sched::reapq_len(), 0, "REAPLK：存量排空后 REAPQ 须空");
+    let of0 = berry_sched::reapq_overflow_total();
+    let pages0 = crate::mm::allocated_pages();
+
+    // 压到帽（CURRENT 空，全部是非 current 条目，入队）。
+    for i in 0..CAP {
+        let t: &'static mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+            rl_dummy, 0, b"rpLK".as_slice(), 0, 0,
+        ));
+        // SAFETY: IRQ 屏蔽（boot DAIF 窗）；`t` 是上一行 `Box::leak` 所出的
+        // 独占任务盒（未入环、未入队、无他处引用），所有权自此移交队列。
+        let out = unsafe { berry_sched::reapq_push_kt(t as *mut Task) };
+        assert_eq!(
+            out,
+            berry_sched::ReapPut::Push { kick: false },
+            "REAPLK：压到帽的第 {} 枚回执须为入队（实得 {:?}）",
+            i,
+            out
+        );
+    }
+    assert_eq!(
+        berry_sched::reapq_len(),
+        CAP,
+        "REAPLK：压满 {} 枚后队列长度须为 {}（容量镜像漂移）",
+        CAP,
+        CAP
+    );
+    let pages_full = crate::mm::allocated_pages();
+
+    // 另造一枚手搭盒，裸指针自留：它落溢出支的 current 臂——既不入队也不被
+    // drop，所有权始终只在本指针手里。
+    let cptr: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+        rl_dummy, 0, b"rpLKc".as_slice(), 0, 0,
+    )) as *mut Task;
+
+    // 钉成当前任务。换下的旧值须为空——非空则本枚不是 current、压队即被同步
+    // 释放，收场的自留指针收回就成了二次释放，故这条断言先于压队。
+    let old = berry_sched::current_set_kt(cptr);
+    assert!(old.is_null(), "REAPLK：ktest 期前置 CURRENT 须空");
+    // SAFETY: IRQ 屏蔽（boot DAIF 窗）；`cptr` 是上面 `Box::leak` 所出的独占任务
+    // 盒（未入环、未入队、无他处引用）。本核槽已满，本枚落溢出支的 current 臂：
+    // 不入队、不 drop，所有权留在自留指针上——`reapq_push_kt` 契约里「所有权移交
+    // 队列」在这条路上不发生。
+    let out = unsafe { berry_sched::reapq_push_kt(cptr) };
+    // 先恢复 CURRENT 再断言（成对纪律——断言炸前不留假当前任务）。
+    let back = berry_sched::current_set_kt(old);
+    assert!(
+        core::ptr::eq(back, cptr),
+        "REAPLK：恢复前当前任务须仍是手搭者"
+    );
+
+    assert!(
+        matches!(out, berry_sched::ReapPut::Overflow { leak: true, .. }),
+        "REAPLK：current 条目溢出回执须为泄漏支（实得 {:?}）",
+        out
+    );
+    assert_eq!(
+        berry_sched::reapq_overflow_total() - of0,
+        1,
+        "REAPLK：current 条目溢出须记 1 次"
+    );
+    assert_eq!(berry_sched::reapq_len(), CAP, "REAPLK：溢出不改队列长度");
+    // 泄漏实证：溢出后水位须比压满时至少多一枚任务盒的归还页数——内核栈页
+    // 仍挂在 buddy 账上；被同步释放的变异下这枚栈当场归还，水位退回压满带。
+    let pages_leak = crate::mm::allocated_pages();
+    let (freed_per, _) = reap_kt_pages(1);
+    assert!(
+        pages_leak >= pages_full + freed_per,
+        "REAPLK：current 条目溢出须泄漏、不得同步释放（压满 {} → 溢出后 {}，须至少多 {}）",
+        pages_full,
+        pages_leak,
+        freed_per
+    );
+
+    // 收场一：自留指针收回——水位恰回落一枚任务盒的归还页数。
+    // SAFETY: `cptr` 源自本函数 `Box::leak` 的独占盒；溢出支的 current 臂不入队、
+    // 不 drop，本指针是它唯一的持有者；CURRENT 已成对恢复，无他处引用——
+    // from_raw 收回即 drop，一次性。
+    drop(unsafe { alloc::boxed::Box::from_raw(cptr) });
+    let pages_reclaimed = crate::mm::allocated_pages();
+    assert!(
+        pages_leak >= pages_reclaimed && pages_leak - pages_reclaimed == freed_per,
+        "REAPLK：收回泄漏的 Task 体须归还恰为一枚Task 体的页（实测归还 {}，应 {}）",
+        pages_leak.saturating_sub(pages_reclaimed),
+        freed_per
+    );
+
+    // 收场二：排掉帽内那批——归零；归还恰为帽内 CAP 枚的页数；余量不超过本批
+    // 任务盒 slab 页上界。
+    berry_sched::reap_drain();
+    assert_eq!(berry_sched::reapq_len(), 0, "REAPLK：排水后队列须空");
+    let pages_after = crate::mm::allocated_pages();
+    let slab_pages_max = reap_kt_pages(CAP + 1).1;
+    let freed_pages = CAP * freed_per;
+    assert!(
+        pages_reclaimed >= pages_after && pages_reclaimed - pages_after == freed_pages,
+        "REAPLK：排水须归还恰为帽内 {} 枚的内核栈页（实测归还 {}，应 {}）",
+        CAP,
+        pages_reclaimed.saturating_sub(pages_after),
+        freed_pages
+    );
+    assert!(
+        pages_after >= pages0 && pages_after - pages0 <= slab_pages_max + 1,
+        "REAPLK：排水后水位须不高于开跑前 + Task 体 slab 页上界（实测余量 {}，上界 {}）",
+        pages_after.saturating_sub(pages0),
+        slab_pages_max + 1
+    );
+
+    berry_hal_aarch64::uart_puts(b"REAPLK-K ok\n");
+}
+
+// ============================================================================
+// 多核延杀（延杀刀，2026-12-05 立项落地）：ktest 钉板三枚。
+//
+// `process_terminate` / `process_exit` 的群杀原先够不着对核环上的线程；延杀 =
+// 调用者在对核环的锁窗里**只标记**，由对核在检查点与闲窗消费（sched.rs
+// 「多核延杀」段注）。ktest 在 sched::init 之前、单核屏蔽窗里跑，跨核的真
+// 形态由门控探针 `opt/berry/term`（`-smp 2`，tools/smoke-smp.sh 相 12）钉；
+// 这里钉的是不依赖时序的三面机制——标记面（第三臂的扫描判据、首标计数、
+// 无归属窗）、收割面（两种持有位记法的包络取放配平、Running 者与当前者
+// 不收）、准入面（terminating 位、残余窗返回码）。全部静默执法（零输出
+// 行）；末位新号纪律——ktest done 前、sched::init 前跑。
+//
+// 手搭盒的键：收割面的盒 `pinned == 0`（退出钩子对内核任务直通——假键不是
+// 对象，钩子解引用即崩）；标记面的盒带假键，但样本只标记、直接消费，不让
+// 任何钩子看到它。两面的分工写在各样本头注里。
+
+/// 多核延杀样本一（群杀第三臂的标记面）：对核环上持该键的任务只标记、不
+/// 摘环；本核环上的持键者与对核环上的异键者不碰；对核的偷取无归属窗里
+/// 那一枚也标记；首标计数、再标不计；参与门关着不发踢。
+/// 把第三臂改成「本核环也标」「异键也标」「已标者再标又加全局待办数」
+/// 「不带标记的也算在场待办」「不标无归属窗」「门关也发踢」的变异各自红在
+/// 对应的断言上。静默执法。
+fn test_term_mark_ring() {
+    use berry_sched::{Task, TaskState};
+
+    /// 占位入口（盒不入队执行；halt 兜底）。
+    extern "C" fn tm_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+    /// 假键：群杀只比对、样本不让钩子看到——不是对象地址。
+    const KEY: usize = 0x5445_524D_0000_0001;
+    const KEY2: usize = 0x5445_524D_0000_0002;
+    /// 群杀码。
+    const CODE: i32 = 90;
+
+    /// 样本独占盒的状态位读（所有权移交之后只读）。
+    fn tm_state(t: *mut Task) -> TaskState {
+        // SAFETY: `t` 是本样本 `Box::leak` 所出的盒，收回之前常活；只读。
+        unsafe { (*t).state }
+    }
+
+    /// 样本独占盒的延杀标记读（同上）。
+    fn tm_pending(t: *mut Task) -> bool {
+        // SAFETY: 同上。
+        unsafe { (*t).kill.is_pending() }
+    }
+
+    assert_eq!(
+        berry_hal_aarch64::irq_save() & 0x80,
+        0x80,
+        "TERMM：ktest 须在 DAIF.I 屏蔽态"
+    );
+    assert_eq!(
+        berry_sched::kill_pending_total(),
+        0,
+        "TERMM：开跑前不得有在册待办"
+    );
+    berry_sched::kill_stats_reset_kt();
+    let kicks0 = berry_sched::kill_kicks(1);
+
+    // 对核环三枚：a、b 持键，c 异键；本核环一枚 d 持键；无归属窗一枚 e 持键
+    // （不在任何环上——对核摘走、还没插本环的那一枚）。
+    let a: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+        tm_dummy,
+        0,
+        b"tmA",
+        0,
+        0,
+    ));
+    let b: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+        tm_dummy,
+        0,
+        b"tmB",
+        0,
+        0,
+    ));
+    let c: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+        tm_dummy,
+        0,
+        b"tmC",
+        0,
+        0,
+    ));
+    let d: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+        tm_dummy,
+        0,
+        b"tmD",
+        0,
+        0,
+    ));
+    let e: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+        tm_dummy,
+        0,
+        b"tmE",
+        0,
+        0,
+    ));
+    // SAFETY: boot 屏蔽窗；五枚都是上一段 `Box::leak` 所出的独占盒（不在任何
+    // 环或队列上、无他处引用）；键字段只在标记面比对。
+    unsafe {
+        (*a).pinned = KEY;
+        (*b).pinned = KEY;
+        (*c).pinned = KEY2;
+        (*d).pinned = KEY;
+        (*e).pinned = KEY;
+        berry_sched::rq_link_kt(1, a);
+        berry_sched::rq_link_kt(1, b);
+        berry_sched::rq_link_kt(1, c);
+        berry_sched::rq_link_kt(0, d);
+        berry_sched::steal_transit_set_kt(1, e);
+    }
+    assert_eq!(tm_state(a), TaskState::Ready, "TERMM：入环须置 Ready");
+    assert_eq!(
+        berry_sched::kill_pending_total(),
+        0,
+        "TERMM：挂环不得打标"
+    );
+
+    // 群杀第三臂（生产写点同一函数；调用者持 SQ——全谱类号在手）。
+    let sq = berry_sched::sq_lock();
+    // SAFETY: boot 屏蔽窗、SQ 在手；假键非零。
+    let n = unsafe { berry_sched::kill_mark_ring_kt(0, KEY, CODE) };
+    berry_sched::sq_unlock(sq);
+
+    // 只标对核环上的持键者与无归属窗里的那一枚：2 + 1。
+    assert_eq!(n, 3, "TERMM：首标数须为对核环两枚加无归属窗一枚");
+    assert_eq!(
+        berry_sched::kill_pending_total(),
+        3,
+        "TERMM：全局待办数须等于首标数"
+    );
+    // 只标记、不摘环：被标者仍在环上、仍是 Ready。
+    assert_eq!(tm_state(a), TaskState::Ready, "TERMM：对核环被标者不得被摘环");
+    assert_eq!(tm_state(b), TaskState::Ready, "TERMM：对核环被标者不得被摘环");
+    assert!(
+        tm_pending(a) && tm_pending(b) && tm_pending(e),
+        "TERMM：对核环持键者与无归属窗那一枚须带标"
+    );
+    // 本核环上的持键者归本核臂当场摘杀，第三臂不碰；异键者不碰。
+    assert!(
+        !tm_pending(d),
+        "TERMM：本核环上的持键者不得被第三臂标记"
+    );
+    assert_eq!(tm_state(d), TaskState::Ready, "TERMM：本核环持键者不得被动");
+    assert!(
+        !tm_pending(c),
+        "TERMM：异键者不得被标记"
+    );
+    // 参与门关着（单核）不发踢。
+    assert_eq!(
+        berry_sched::kill_kicks(1),
+        kicks0,
+        "TERMM：参与门关着不得发 SGI"
+    );
+    // 带标者不出选（出选律的延杀位在 sched 侧的投影）：环上带标的 Ready 者
+    // 没有出选资格——归属核的闲窗收割它们，不派发上核；无标者照常。
+    assert!(
+        !berry_sched::eligible_kt(core::ptr::null_mut(), a)
+            && !berry_sched::eligible_kt(core::ptr::null_mut(), b),
+        "TERMM：对核环上带标的 Ready 者不得有出选资格"
+    );
+    assert!(
+        berry_sched::eligible_kt(core::ptr::null_mut(), c)
+            && berry_sched::eligible_kt(core::ptr::null_mut(), d),
+        "TERMM：无标的 Ready 者出选资格不受影响"
+    );
+
+    // 再标一次：都已被标过——返回值是「在场且待办」的枚数（不变），全局待办
+    // 数不动（首标一次没有增加）。
+    let sq = berry_sched::sq_lock();
+    // SAFETY: 同上。
+    let n2 = unsafe { berry_sched::kill_mark_ring_kt(0, KEY, CODE + 1) };
+    berry_sched::sq_unlock(sq);
+    assert_eq!(
+        n2, 3,
+        "TERMM：已标者再标——返回的是在场待办数（仍是三枚），首标一次没有增加"
+    );
+    assert_eq!(
+        berry_sched::kill_pending_total(),
+        3,
+        "TERMM：再标不得改全局待办数"
+    );
+
+    // 收场：带标的三枚直接消费（样本不让它们走钩子——假键不是对象）；首因码
+    // 归首次标记，再标的那一个码没有落上去。
+    // SAFETY: 三枚是本样本的独占盒；消费之后由样本收回。
+    unsafe {
+        assert_eq!(
+            berry_sched::kill_take_kt(a),
+            Some(CODE),
+            "TERMM：首因码须是首次标记的码"
+        );
+        assert_eq!(berry_sched::kill_take_kt(b), Some(CODE), "TERMM：同上");
+        assert_eq!(berry_sched::kill_take_kt(e), Some(CODE), "TERMM：同上");
+        // 再消费：None（标记只能被消费一次）。
+        assert_eq!(
+            berry_sched::kill_take_kt(a),
+            None,
+            "TERMM：标记只能被消费一次"
+        );
+        // 未标者消费：None。
+        assert_eq!(
+            berry_sched::kill_take_kt(c),
+            None,
+            "TERMM：异键者无标记可消费"
+        );
+        assert_eq!(
+            berry_sched::kill_take_kt(d),
+            None,
+            "TERMM：本核环持键者无标记可消费"
+        );
+    }
+    assert_eq!(
+        berry_sched::kill_pending_total(),
+        0,
+        "TERMM：消费之后全局待办数须回零"
+    );
+    // 标记消费之后出选资格复原——位随标记走，不是一道单向门。
+    assert!(
+        berry_sched::eligible_kt(core::ptr::null_mut(), a),
+        "TERMM：标记消费之后出选资格须复原"
+    );
+
+    // 收回五枚盒：先摘环、清槽，再 `Box::from_raw`。
+    // SAFETY: 四枚此刻各自在环上（a/b/c 在环 1，d 在环 0），摘环之后五枚都不在
+    // 任何环、槽、队列上——由本样本逐枚收回，一次性。
+    unsafe {
+        berry_sched::steal_transit_set_kt(1, core::ptr::null_mut());
+        berry_sched::rq_unlink_kt_at(1, a);
+        berry_sched::rq_unlink_kt_at(1, b);
+        berry_sched::rq_unlink_kt_at(1, c);
+        berry_sched::rq_unlink_kt_at(0, d);
+        drop(alloc::boxed::Box::from_raw(a));
+        drop(alloc::boxed::Box::from_raw(b));
+        drop(alloc::boxed::Box::from_raw(c));
+        drop(alloc::boxed::Box::from_raw(d));
+        drop(alloc::boxed::Box::from_raw(e));
+    }
+}
+
+/// 多核延杀样本二（闲者收割面）：本核环上带标的闲者就地收口，两种持有位
+/// 记法各走一遍——形一 CURRENT 为空（ktest 常态；副核 park 环顶同形，持有
+/// 位记在 `NULL_HELD` 本核槽），形二 CURRENT 非空（CPU0 idle 环顶与片燃尽
+/// 拍同形，持有位记在当前任务上）。两种形都钉：收割包络取放配平（收割
+/// 前后持有位读数相等）、带标者离环置 Exited、全局待办数回零、条目压进
+/// 本核 REAPQ 槽、排水归还内核栈页。判据的两半各钉一枚负例：Running 者
+/// （栈在用）不收，当前任务不收。把 `held_mark`/`held_test` 的 CURRENT 空
+/// 分支删掉（回落账本）的变异红在前置一段——取锁记位、内层窗退化、放锁清位
+/// （ktest 的退出钩子对无键盒直通，走不到内层窗，形一的配平断言钉不住它）；
+/// 判据去掉 `state != Running` 或 `t != cur_task` 的变异红在形二的负例上。
+/// 静默执法。
+fn test_term_harvest() {
+    use berry_sched::{Task, TaskState};
+
+    /// 占位入口（盒不入队执行；halt 兜底）。
+    extern "C" fn th_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+
+    /// 样本独占盒的全部持有位读（含冻结位与限流位——这里只看结构位之外还有没有残留）。
+    fn th_held(t: *mut Task) -> u8 {
+        // SAFETY: 同上；只读。
+        unsafe { (*t).held_locks }
+    }
+    /// 延杀码。
+    const CODE: i32 = 77;
+
+    /// 样本独占盒的状态位读（所有权移交之后只读）。
+    fn th_state(t: *mut Task) -> TaskState {
+        // SAFETY: `t` 是本样本 `Box::leak` 所出的盒，收回或被排水之前常活；
+        // 只读（排水之后样本不再读）。
+        unsafe { (*t).state }
+    }
+
+    /// 样本独占盒的延杀标记读（同上）。
+    fn th_pending(t: *mut Task) -> bool {
+        // SAFETY: 同上。
+        unsafe { (*t).kill.is_pending() }
+    }
+
+    assert_eq!(
+        berry_hal_aarch64::irq_save() & 0x80,
+        0x80,
+        "TERMH：ktest 须在 DAIF.I 屏蔽态"
+    );
+    berry_sched::reap_drain();
+    assert_eq!(berry_sched::reapq_len(), 0, "TERMH：存量排空后 REAPQ 须空");
+    assert_eq!(
+        berry_sched::kill_pending_total(),
+        0,
+        "TERMH：开跑前不得有在册待办"
+    );
+    berry_sched::kill_stats_reset_kt();
+    let reaped0 = berry_sched::reapq_len_reaped().1;
+    let pages0 = crate::mm::allocated_pages();
+
+    // ── 前置：CURRENT 空窗的持有位回落账本。取 SQ：账本记位（`sq_is_held` 为真、
+    //    `held_bits_kt` 读到 SQ 位——钩子里的内层窗据此退化）；窗内再取一次 SQ 须
+    //    退化（返假、不再物理取——对一把本核已持有的非重入锁再取就是自锁）；退化
+    //    窗闭不清位；放锁清位。
+    assert!(!berry_sched::sq_is_held(), "TERMH：前置须未持 SQ");
+    let sqp = berry_sched::sq_lock();
+    assert!(sqp, "TERMH：CURRENT 空窗首次取 SQ 须是物理取");
+    assert!(berry_sched::sq_is_held(), "TERMH：取到 SQ 之后回落账本须记位");
+    assert_eq!(
+        berry_sched::held_bits_kt(),
+        0x02,
+        "TERMH：回落账本须恰记 SQ 位"
+    );
+    let sqp2 = berry_sched::sq_lock();
+    assert!(!sqp2, "TERMH：已持 SQ 时内层窗须退化（再物理取即自锁）");
+    berry_sched::sq_unlock(sqp2);
+    assert!(berry_sched::sq_is_held(), "TERMH：退化窗闭不得清位");
+    berry_sched::sq_unlock(sqp);
+    assert!(!berry_sched::sq_is_held(), "TERMH：放锁须清位");
+    assert_eq!(
+        berry_sched::held_bits_kt(),
+        0,
+        "TERMH：放锁之后回落账本须为零"
+    );
+
+    // ── 形一：CURRENT 为空。三枚上本核环，两枚带标。──────────────────────────
+    let x1: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+        th_dummy,
+        0,
+        b"thX1",
+        0,
+        0,
+    ));
+    let x2: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+        th_dummy,
+        0,
+        b"thX2",
+        0,
+        0,
+    ));
+    let x3: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+        th_dummy,
+        0,
+        b"thX3",
+        0,
+        0,
+    ));
+    let x4: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+        th_dummy,
+        0,
+        b"thX4",
+        0,
+        0,
+    ));
+    // SAFETY: boot 屏蔽窗；四枚都是上一段 `Box::leak` 所出的独占盒；`pinned`
+    // 取构造缺省 0（退出钩子直通）。标记走生产写点同一函数（首标成功）。x4 手置
+    // Running：造「留环的 Running」——CURRENT 为空的核上没有任务在执行，这是
+    // 让出者离核时没回 Ready 的陈旧态（生产里由让出臂定形挡在前面，这里是兜底）。
+    unsafe {
+        assert!((*x1).pinned == 0 && (*x2).pinned == 0, "TERMH：收割面的样本须无键");
+        berry_sched::rq_link_kt(0, x1);
+        berry_sched::rq_link_kt(0, x2);
+        berry_sched::rq_link_kt(0, x3);
+        berry_sched::rq_link_kt(0, x4);
+        assert!(berry_sched::kill_mark_kt(x1, CODE), "TERMH：首标 x1");
+        assert!(berry_sched::kill_mark_kt(x2, CODE), "TERMH：首标 x2");
+        assert!(berry_sched::kill_mark_kt(x4, CODE), "TERMH：首标 x4");
+        (*x4).state = TaskState::Running;
+    }
+    assert_eq!(
+        berry_sched::kill_pending_total(),
+        3,
+        "TERMH：三枚带标者的全局待办数"
+    );
+    let held0 = berry_sched::held_bits_kt();
+    assert_eq!(held0, 0, "TERMH：CURRENT 空窗的持有位须为零");
+
+    // 前两次各收一枚 Ready 的；第三次收陈旧的 Running 者（CURRENT 为空的核上照收
+    // ——让出臂定形的兜底层）；第四次没有带标者。
+    // SAFETY: boot 屏蔽窗、本核零锁；x1/x2/x4 是本样本的独占盒。
+    assert!(
+        unsafe { berry_sched::kill_harvest_kt(0) },
+        "TERMH：第一次收割须收到一枚"
+    );
+    assert_eq!(
+        berry_sched::held_bits_kt(),
+        held0,
+        "TERMH：收割之后回落账本须配平"
+    );
+    // SAFETY: 同上。
+    assert!(
+        unsafe { berry_sched::kill_harvest_kt(0) },
+        "TERMH：第二次收割须收到一枚"
+    );
+    // SAFETY: 同上。
+    assert!(
+        unsafe { berry_sched::kill_harvest_kt(0) },
+        "TERMH：CURRENT 为空的核上留环的带标 Running 者须被收（陈旧态兜底）"
+    );
+    // SAFETY: 同上。
+    assert!(
+        !unsafe { berry_sched::kill_harvest_kt(0) },
+        "TERMH：没有带标者时须返假"
+    );
+    assert_eq!(
+        berry_sched::held_bits_kt(),
+        held0,
+        "TERMH：空手而归也不得留持有位"
+    );
+    assert_eq!(th_state(x1), TaskState::Exited, "TERMH：被收者须置 Exited");
+    assert_eq!(th_state(x2), TaskState::Exited, "TERMH：被收者须置 Exited");
+    assert_eq!(
+        th_state(x4),
+        TaskState::Exited,
+        "TERMH：陈旧的 Running 者被收后须置 Exited"
+    );
+    assert_eq!(th_state(x3), TaskState::Ready, "TERMH：未带标者不得被动");
+    assert!(
+        !th_pending(x1) && !th_pending(x2) && !th_pending(x4),
+        "TERMH：被收者的标记须已消费"
+    );
+    assert_eq!(
+        berry_sched::kill_pending_total(),
+        0,
+        "TERMH：全局待办数须回零"
+    );
+    assert_eq!(
+        berry_sched::kill_harvests(0),
+        3,
+        "TERMH：本核收割计数须加 3"
+    );
+    assert_eq!(berry_sched::reapq_len(), 3, "TERMH：三枚须压进本核 REAPQ 槽");
+
+    // 排水：归零、累计排水加 3、帧水位回落三枚内核栈。
+    let pages_full = crate::mm::allocated_pages();
+    berry_sched::reap_drain();
+    assert_eq!(berry_sched::reapq_len(), 0, "TERMH：排水后 REAPQ 须空");
+    assert_eq!(
+        berry_sched::reapq_len_reaped().1,
+        reaped0 + 3,
+        "TERMH：排水须给累计排水数加 3"
+    );
+    let pages_after = crate::mm::allocated_pages();
+    let (freed_per, slab_pages_max) = reap_kt_pages(4);
+    assert!(
+        pages_full >= pages_after && pages_full - pages_after == 3 * freed_per,
+        "TERMH：排水须归还恰为三枚的内核栈页（实测 {}，应 {}）",
+        pages_full.saturating_sub(pages_after),
+        3 * freed_per
+    );
+    // x3 收回：水位再回落一枚；余量不超过这一批任务盒的 slab 页上界。
+    // SAFETY: x3 此刻在本核环上、未带标；摘环之后由本样本收回，一次性。
+    unsafe {
+        berry_sched::rq_unlink_kt_at(0, x3);
+        drop(alloc::boxed::Box::from_raw(x3));
+    }
+    let pages_back = crate::mm::allocated_pages();
+    assert!(
+        pages_after >= pages_back && pages_after - pages_back == freed_per,
+        "TERMH：收回未带标者须归还恰为一枚的页（实测 {}，应 {}）",
+        pages_after.saturating_sub(pages_back),
+        freed_per
+    );
+    assert!(
+        pages_back >= pages0 && pages_back - pages0 <= slab_pages_max,
+        "TERMH：收场后水位须不高于开跑前加任务样本 slab 页上界（实测余量 {}，上界 {}）",
+        pages_back.saturating_sub(pages0),
+        slab_pages_max
+    );
+
+    // ── 形二：CURRENT 非空。当前者带标、y1 带标、y2 未标、z 带标且 Running。──
+    let cur: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+        th_dummy,
+        0,
+        b"thCur",
+        0,
+        0,
+    ));
+    let y1: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+        th_dummy,
+        0,
+        b"thY1",
+        0,
+        0,
+    ));
+    let y2: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+        th_dummy,
+        0,
+        b"thY2",
+        0,
+        0,
+    ));
+    let z: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+        th_dummy,
+        0,
+        b"thZ",
+        0,
+        0,
+    ));
+    // 钉成当前任务：换下的旧值须为空——非空则 ktest 里已有假当前任务，本
+    // 样本的 CURRENT 复位会把它清掉。
+    let old = berry_sched::current_set_kt(cur);
+    assert!(old.is_null(), "TERMH：ktest 期前置 CURRENT 须空");
+    // SAFETY: boot 屏蔽窗；四枚都是本样本的独占盒。入环之后再置 Running——
+    // class 赋值面的入环会置 Ready。
+    unsafe {
+        assert!((*cur).pinned == 0, "TERMH：收割面的样本须无键");
+        berry_sched::rq_link_kt(0, cur);
+        berry_sched::rq_link_kt(0, y1);
+        berry_sched::rq_link_kt(0, y2);
+        berry_sched::rq_link_kt(0, z);
+        (*z).state = TaskState::Running;
+        assert!(berry_sched::kill_mark_kt(cur, CODE), "TERMH：首标当前者");
+        assert!(berry_sched::kill_mark_kt(y1, CODE), "TERMH：首标 y1");
+        assert!(berry_sched::kill_mark_kt(z, CODE), "TERMH：首标 z");
+    }
+    let held_cur0 = berry_sched::held_bits_kt();
+    assert_eq!(held_cur0, 0, "TERMH：当前任务的结构锁位须为零");
+    assert_eq!(
+        berry_sched::kill_pending_total(),
+        3,
+        "TERMH：三枚带标者的全局待办数"
+    );
+
+    // Running 者（栈在用）与当前者都不收——只收 y1。
+    // SAFETY: boot 屏蔽窗、本核零锁。
+    assert!(
+        unsafe { berry_sched::kill_harvest_kt(0) },
+        "TERMH：须收到唯一那枚可收的闲者"
+    );
+    // SAFETY: 同上。
+    assert!(
+        !unsafe { berry_sched::kill_harvest_kt(0) },
+        "TERMH：Running 者与当前任务都不得被收割"
+    );
+    assert_eq!(th_state(y1), TaskState::Exited, "TERMH：y1 须已被收");
+    assert_eq!(th_state(z), TaskState::Running, "TERMH：Running 者不得被动");
+    assert!(
+        th_pending(z),
+        "TERMH：Running 者的标记须留给它自己的检查点"
+    );
+    assert_eq!(th_state(cur), TaskState::Ready, "TERMH：当前任务不得被动");
+    assert!(
+        th_pending(cur),
+        "TERMH：当前任务的标记须留给它自己的检查点"
+    );
+    assert_eq!(th_state(y2), TaskState::Ready, "TERMH：未带标者不得被动");
+    assert_eq!(
+        berry_sched::kill_pending_total(),
+        2,
+        "TERMH：收掉 y1 之后全局待办数须为 2"
+    );
+    // 包络的持有位记在当前任务上：收割之后须配平（位置在当前任务字段上）。
+    assert_eq!(
+        berry_sched::held_bits_kt(),
+        held_cur0,
+        "TERMH：收割之后当前任务的持有位须配平"
+    );
+
+    // z 让出核（被换下核的形态：Running → Ready）：下一次收割收它。
+    // SAFETY: boot 屏蔽窗；写本样本独占盒的状态字段。
+    unsafe {
+        (*z).state = TaskState::Ready;
+        // SAFETY: 同上；本核零锁。
+        assert!(
+            berry_sched::kill_harvest_kt(0),
+            "TERMH：让出核之后的那一枚须被收"
+        );
+    }
+    assert_eq!(th_state(z), TaskState::Exited, "TERMH：z 须已被收");
+    assert_eq!(
+        berry_sched::held_bits_kt(),
+        held_cur0,
+        "TERMH：第二次收割之后持有位须配平"
+    );
+    assert_eq!(
+        berry_sched::kill_harvests(0),
+        5,
+        "TERMH：本核收割计数累计须为 5"
+    );
+
+    // 收场：当前者摘环、消费它的标记，y2 摘环，再把 CURRENT 复位（成对——
+    // 断言都放在复位之后，断言炸前不留假当前任务）。
+    // SAFETY: cur、y2 此刻在本核环上；摘环之后由本样本收回。
+    unsafe {
+        berry_sched::rq_unlink_kt_at(0, cur);
+        assert_eq!(
+            berry_sched::kill_take_kt(cur),
+            Some(CODE),
+            "TERMH：当前者的标记由样本消费"
+        );
+        berry_sched::rq_unlink_kt_at(0, y2);
+    }
+    let back = berry_sched::current_set_kt(old);
+    assert!(
+        core::ptr::eq(back, cur),
+        "TERMH：复位前当前任务须仍是手搭者"
+    );
+    assert_eq!(
+        th_held(cur),
+        0,
+        "TERMH：手搭当前任务的全部持有位须为零"
+    );
+    assert_eq!(
+        berry_sched::kill_pending_total(),
+        0,
+        "TERMH：收场时全局待办数须回零"
+    );
+    assert_eq!(
+        berry_sched::held_bits_kt(),
+        0,
+        "TERMH：CURRENT 复位之后回落账本须为零"
+    );
+    berry_sched::reap_drain();
+    assert_eq!(berry_sched::reapq_len(), 0, "TERMH：排水后 REAPQ 须空");
+    assert_eq!(
+        berry_sched::reapq_len_reaped().1,
+        reaped0 + 5,
+        "TERMH：两形合计排水须为 5"
+    );
+    // SAFETY: cur、y2 从未被收割（不在 REAPQ 上）——由本样本逐枚收回。
+    unsafe {
+        drop(alloc::boxed::Box::from_raw(cur));
+        drop(alloc::boxed::Box::from_raw(y2));
+    }
+    let pages_end = crate::mm::allocated_pages();
+    let (_freed_per, slab_pages_max) = reap_kt_pages(8);
+    assert!(
+        pages_end >= pages0 && pages_end - pages0 <= 2 * slab_pages_max,
+        "TERMH：两形收场后水位须不高于开跑前加两批任务样本 slab 页上界（实测余量 {}，上界 {}）",
+        pages_end.saturating_sub(pages0),
+        2 * slab_pages_max
+    );
+}
+
+/// TERMY（2026-12-06）：让出臂的收尾——让出落空时让出者回 Ready（延杀刀冷读第二轮
+/// 抓的卡死形）。副核出选落空的 park 臂在单核 ktest 里到不了，这里手搭「正在跑的
+/// 让出者」：一枚 Running 的盒挂上本核环，持本核 RQ 锁调让出臂的收尾——收尾之后它
+/// 须是 Ready、走证计数加一（片归还照直切臂，在环才抬）。CURRENT 为空的兜底层在
+/// TERMH 形一（陈旧的 Running 者照收）。红：收尾里去掉回 Ready 那一句——盒仍是
+/// Running，样本当场红。静默执法；末位新号纪律。
+fn test_term_yield_park() {
+    use berry_sched::{Task, TaskState};
+
+    /// 占位入口（盒不入队执行；halt 兜底）。
+    extern "C" fn ty_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+    /// 样本独占盒的状态位读（收回之前只读）。
+    fn ty_state(t: *mut Task) -> TaskState {
+        // SAFETY: `t` 是本样本 `Box::leak` 所出的盒，收回之前常活；只读。
+        unsafe { (*t).state }
+    }
+
+    assert_eq!(
+        berry_hal_aarch64::irq_save() & 0x80,
+        0x80,
+        "TERMY：ktest 须在 DAIF.I 屏蔽态"
+    );
+    assert!(
+        berry_sched::current_set_kt(core::ptr::null_mut()).is_null(),
+        "TERMY：ktest 期前置 CURRENT 须空"
+    );
+    let y: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(
+        ty_dummy,
+        0,
+        b"tyY",
+        0,
+        0,
+    ));
+    // SAFETY: 独占盒；挂环之后由本样本收回。入环置 Ready，再手置 Running——造出
+    // 「正在跑的让出者」。
+    unsafe {
+        assert!((*y).pinned == 0, "TERMY：样本须无键");
+        berry_sched::rq_link_kt(0, y);
+        (*y).state = TaskState::Running;
+    }
+    let arms0 = berry_sched::yield_park_arms();
+    // 持本核 RQ 锁调收尾（生产 park 臂的调用形：出选窗内）。
+    let phys = loop {
+        if let Some(p) = berry_sched::try_rq_lock() {
+            break p;
+        }
+    };
+    // SAFETY: IRQ 屏蔽、持本核 RQ 锁；`y` 在本核环上。
+    unsafe { berry_sched::yield_park_finalize_kt(y) };
+    berry_sched::try_rq_unlock(phys);
+    assert_eq!(
+        ty_state(y),
+        TaskState::Ready,
+        "TERMY：让出落空后让出者须回 Ready"
+    );
+    assert_eq!(
+        berry_sched::yield_park_arms(),
+        arms0 + 1,
+        "TERMY：让出臂走证计数须加一"
+    );
+    // 再调一次幂等：仍是 Ready、计数再加一（重复落空不改变结论）。
+    let phys = loop {
+        if let Some(p) = berry_sched::try_rq_lock() {
+            break p;
+        }
+    };
+    // SAFETY: 同上。
+    unsafe { berry_sched::yield_park_finalize_kt(y) };
+    berry_sched::try_rq_unlock(phys);
+    assert_eq!(ty_state(y), TaskState::Ready, "TERMY：重复收尾仍是 Ready");
+    assert_eq!(
+        berry_sched::yield_park_arms(),
+        arms0 + 2,
+        "TERMY：走证计数逐次加一"
+    );
+    // SAFETY: `y` 此刻在本核环上、无标记；摘环之后由本样本收回，一次性。
+    unsafe {
+        berry_sched::rq_unlink_kt_at(0, y);
+        drop(alloc::boxed::Box::from_raw(y));
+    }
+}
+
+/// 遥测环分子先行律（G1.5 断言面的根修，2026-12-06）：钩子在位时，分母（任务↔任务切换
+/// 计数）须在钩子返回之后才自增——写点先写环、后计分母。两枚手搭盒经 ktest 口直调
+/// `note_switch`，探针钩子在被调的那一刻读分母：须还是调用前的值（原先先计后写，读到的
+/// 已是加一之后的值）。发射点返回那一刻分母恰加一；直调形随后把计数还原——探针钩子不写环，
+/// 这一枚分母留在账上，开机后 G1.5 的 `total >= switches_tt` 就恒差一。静默执法。
+fn test_tel_den_after_ring() {
+    use berry_sched::{SwitchKind, Task};
+
+    /// 探针钩子被调那一刻的分母读数（生产钩子在这一步写环）。
+    static SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static HITS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+    fn probe(_prev: &Task, _next: &Task, _kind: SwitchKind) {
+        HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        SEEN.store(berry_sched::switches_tt(), core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 占位入口（盒不入队执行；halt 兜底）。
+    extern "C" fn td_dummy(_arg: usize) -> ! {
+        berry_hal_aarch64::halt()
+    }
+
+    assert_eq!(
+        berry_hal_aarch64::irq_save() & 0x80,
+        0x80,
+        "TELQ：ktest 须在 DAIF.I 屏蔽态"
+    );
+    let a: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(td_dummy, 0, b"tdA", 0, 0));
+    let b: *mut Task = alloc::boxed::Box::leak(Task::new_kernel_with_as(td_dummy, 0, b"tdB", 0, 0));
+    let before = berry_sched::switches_tt();
+    berry_sched::set_switch_hook(Some(probe));
+    // SAFETY: 两枚独占盒，地址稳定（Box::leak）、不在任何环上；IRQ 屏蔽；钩子已装。直调的是去掉
+    // 唤醒归因基线的那一半（不碰语境格），不写真实的环。直调形
+    // 返回发射点刚返回那一刻的分母计数，随后把计数还原（探针钩子不写环，分母不留账）。
+    let after = unsafe { berry_sched::note_switch_kt(a, b, SwitchKind::Yield) };
+    berry_sched::set_switch_hook(None);
+    assert_eq!(
+        HITS.load(core::sync::atomic::Ordering::Relaxed),
+        1,
+        "TELQ：钩子须恰被调一次"
+    );
+    assert_eq!(
+        SEEN.load(core::sync::atomic::Ordering::Relaxed),
+        before,
+        "TELQ：分母须在钩子返回之后才自增（写点先写环、后计分母）"
+    );
+    // ktest 单核：直调形返回的是本核槽，两槽和就是它。
+    assert_eq!(after, before + 1, "TELQ：钩子在位时每次切换恰计一次");
+    assert_eq!(
+        berry_sched::switches_tt(),
+        before,
+        "TELQ：直调形须把分母计数还原（探针钩子不写环，留账会让 G1.5 恒差一）"
+    );
+    // SAFETY: 两枚盒自始至终由本样本独占；一次性收回。
+    unsafe {
+        drop(alloc::boxed::Box::from_raw(a));
+        drop(alloc::boxed::Box::from_raw(b));
+    }
+}
+
+fn test_term_gate() {
+    use crate::handle::ObjType;
+    use crate::syscall::{bootstrap_table, NR_PROCESS_CREATE, NR_THREAD_CREATE, NR_THREAD_START};
+
+    assert_eq!(
+        berry_hal_aarch64::irq_save() & 0x80,
+        0x80,
+        "TERMG：ktest 须在 DAIF.I 屏蔽态"
+    );
+
+    // 自建进程与线程（bootstrap 表直接持句柄；进程不起、线程不 start）。
+    static mut OUT: u64 = 0;
+    static mut CHILD_OUT: u64 = 0;
+    // SAFETY: OUT/CHILD_OUT 为本函数私有静态（ktest 单核窗）。
+    unsafe { OUT = 0; CHILD_OUT = 0 };
+    assert_eq!(
+        svc5(
+            NR_PROCESS_CREATE as u64,
+            0,
+            0,
+            &raw mut OUT as u64,
+            &raw mut CHILD_OUT as u64
+        ),
+        0,
+        "TERMG：process_create"
+    );
+    // SAFETY: 同步 svc 返回后仅共享读。
+    let (hp, hv) = unsafe { (OUT as u32, CHILD_OUT as u32) };
+    assert_ne!(hp, 0, "TERMG：进程句柄须回填");
+    // SAFETY: OUT 为本函数私有静态（ktest 单核窗）。
+    unsafe { OUT = 0 };
+    assert_eq!(
+        svc5(
+            NR_THREAD_CREATE as u64,
+            hp as u64,
+            0,
+            &raw mut OUT as u64,
+            0
+        ),
+        0,
+        "TERMG：thread_create"
+    );
+    // SAFETY: 同上。
+    let hth = unsafe { OUT } as u32;
+    assert_ne!(hth, 0, "TERMG：线程句柄须回填");
+
+    // 基线：进程未 start → -EBADSTATE（既有门，F3b 已钉；这里只确认落点）。
+    assert_eq!(
+        svc6(
+            NR_THREAD_START as u64,
+            hth as u64,
+            0x1000,
+            0x4000,
+            0,
+            0,
+            0
+        ),
+        -37,
+        "TERMG：未 start 进程的 thread_start 须 -EBADSTATE"
+    );
+
+    // ① 手搭「已 start、终止已发起」：Alive、started 为真、terminating 为真
+    //    ——前两道门都过，只剩 terminating 一道。
+    /// 取样本进程的可变引用（句柄在表、类型门控过；ktest 单核窗）。
+    fn proc_mut(hp: u32) -> &'static mut crate::process::Process {
+        let (p, _) = bootstrap_table()
+            .get_raw(hp, ObjType::Process, 0)
+            .expect("TERMG：取进程对象");
+        // SAFETY: 句柄在 bootstrap 表里持有引用，对象常活；ktest 单核窗内独占。
+        let r = unsafe { &mut *p.as_ptr() };
+        r.obj.as_process_mut().expect("TERMG：hp 须指 Process")
+    }
+    {
+        let proc = proc_mut(hp);
+        proc.started = true;
+        proc.terminating = true;
+    }
+    assert_eq!(
+        svc6(
+            NR_THREAD_START as u64,
+            hth as u64,
+            0x1000,
+            0x4000,
+            0,
+            0,
+            0
+        ),
+        -37,
+        "TERMG：终止已发起的进程 thread_start 须 -EBADSTATE（只剩 terminating 一道门）"
+    );
+    // 拒后零变化：线程未起、活线程数仍为零、位未清。
+    {
+        let (t, _) = bootstrap_table()
+            .get_raw(hth, ObjType::Thread, 0)
+            .expect("TERMG：取线程对象");
+        // SAFETY: 同上（句柄在表、类型门控过；ktest 单核窗内独占）；只读。
+        let thrd = unsafe { &mut *t.as_ptr() }
+            .obj
+            .as_thread_mut()
+            .expect("TERMG：hth 须指 Thread");
+        assert!(
+            !thrd.started,
+            "TERMG：被拒的 thread_start 不得置线程 started"
+        );
+    }
+    {
+        let proc = proc_mut(hp);
+        assert_eq!(
+            proc.live_threads, 0,
+            "TERMG：被拒的 thread_start 不得加活线程数"
+        );
+        assert!(
+            proc.terminating,
+            "TERMG：被拒的 thread_start 不得清 terminating"
+        );
+        // 还原：样本自己的进程回到「未 start、未终止」，后续样本与收尾不受扰。
+        proc.started = false;
+        proc.terminating = false;
+    }
+
+    // ② 残余窗两态的返回码映射。
+    assert_eq!(
+        crate::syscall::terminate_residual_rc(true),
+        0,
+        "TERMG：群杀空手而归、进程已退须返 0"
+    );
+    assert_eq!(
+        crate::syscall::terminate_residual_rc(false),
+        crate::abi_gen::ERR_BUSY as i64,
+        "TERMG：群杀空手而归、进程仍活须返 -EBUSY（可重试）"
+    );
+    assert_ne!(
+        crate::syscall::terminate_residual_rc(false),
+        crate::abi_gen::ERR_AGAIN as i64,
+        "TERMG：仍活不得再报 -EAGAIN"
+    );
+    let _ = (hv, hth);
+}
+
+/// Wave 0 第三批收官硬件自证（W0-7b / W0-8a / W0-8b / W0-8c）：
+/// 1. `extable` 容错 `uaccess`：对未映射地址 0x2000 调用 `copy_from_user` 须经 `extable`
+///    安全恢复返 `false`，不致 EL1 停机；
+/// 2. 硬件 4KiB 守卫页内核栈：新造 `Task` 的 `kstack` 必为 `KStack::Guarded`，触碰栈底前
+///    1 页未映射守卫页必触发硬件 D-abort，析构后物理帧全数归还；
+/// 3. `0x89 cprng_draw` ChaCha20 CSPRNG：连续两笔 32B 抽取均非零且互异、超 4096B 拒 `-EINVAL`；
+/// 4. 不透明 `policy_key` 与 `PRIO_DEADLINE` 策略护栏：负策略权重不得击穿 `PRIO_DEADLINE`。
+fn test_wave0_hardening() {
+    use berry_hal_aarch64 as hal;
+    use crate::syscall::NR_CPRNG_DRAW;
+
+    // 1. W0-8a：extable 容错恢复（未映射低半地址 0x2000 须由 extable 兜底返回 false）。
+    let mut probe = [0xAAu8; 16];
+    let ok = unsafe { hal::uaccess::copy_from_user(&mut probe, 0x2000) };
+    assert!(!ok, "W0-8a：未映射地址 uaccess 须经 extable 恢复返 false");
+
+    // 2. W0-8b：带 4KiB 硬件未映射守卫页的高半内核栈（帧归还零泄漏 + 守卫页硬缺页）。
+    let alloc0 = crate::mm::allocated_pages();
+    {
+        extern "C" fn dummy(_: usize) -> ! {
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        let task = berry_sched::Task::new_kernel(dummy, 0, b"kt_guard");
+        let ks = task.kstack.as_ref().expect("W0-8b：任务须持 KStack");
+        let guard_va = ks.guard_page_va().expect("W0-8b：kstack::init 后须为 KStack::Guarded");
+        // 合法栈页可读可写
+        let top_va = ks.top();
+        unsafe { ((top_va - 16) as *mut u64).write_volatile(0x5A5A_A5A5_1234_5678) };
+        let back = unsafe { ((top_va - 16) as *const u64).read_volatile() };
+        assert_eq!(back, 0x5A5A_A5A5_1234_5678, "W0-8b：守卫栈有效页读写保真");
+        // 触碰 4KiB 未映射守卫页须触发硬件 Translation Fault
+        hal::trap::arm_expected_fault(guard_va);
+        let _ = unsafe { (guard_va as *const u64).read_volatile() };
+        assert!(!hal::trap::fault_armed(), "W0-8b：触碰内核栈守卫页须触发硬件缺页");
+        drop(task);
+    }
+    assert_eq!(
+        crate::mm::allocated_pages(),
+        alloc0,
+        "W0-8b：释放带守卫页内核栈后 4 张物理帧须全数归还"
+    );
+
+    // 3. W0-8c：0x89 cprng_draw ChaCha20 CSPRNG（双抽非零互异 + 越界拒 -EINVAL）。
+    let mut r1 = [0u8; 32];
+    let mut r2 = [0u8; 32];
+    assert_eq!(
+        svc4(NR_CPRNG_DRAW as u64, r1.as_mut_ptr() as u64, r1.len() as u64, 0),
+        0,
+        "W0-8c：cprng_draw 第 1 抽须成功"
+    );
+    assert_eq!(
+        svc4(NR_CPRNG_DRAW as u64, r2.as_mut_ptr() as u64, r2.len() as u64, 0),
+        0,
+        "W0-8c：cprng_draw 第 2 抽须成功"
+    );
+    assert!(r1.iter().any(|&b| b != 0), "W0-8c：第 1 抽不得全零");
+    assert!(r2.iter().any(|&b| b != 0), "W0-8c：第 2 抽不得全零");
+    assert_ne!(r1, r2, "W0-8c：连续两抽须互异（Fast-Key-Erasure 推进）");
+    assert_eq!(
+        svc4(NR_CPRNG_DRAW as u64, r1.as_mut_ptr() as u64, 4097, 0),
+        -22,
+        "W0-8c：cprng_draw 超 4096 字节须 -EINVAL"
+    );
+
+    // 4. W0-7a/W0-7b：PRIO_DEADLINE 策略负权重护栏 + 不透明策略键（非 EL1 堆指针）。
+    {
+        extern "C" fn dummy_dl(_: usize) -> ! {
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        let mut t = berry_sched::Task::new_kernel(dummy_dl, 0, b"kt_dl_shield");
+        t.policy_key = 0x7777;
+        t.prio_base = berry_sched::PRIO_DEADLINE;
+        t.prio_effective = berry_sched::PRIO_DEADLINE;
+        static ENTRIES: [berry_sched::policy::Entry; 1] = [berry_sched::policy::Entry {
+            task_key: 0x7777,
+            directive: berry_sched::policy::Directive {
+                weight: -64,
+                epp: None,
+                placement: 0,
+            },
+        }];
+        let saved_gen = berry_sched::policy::gen();
+        let _ = berry_sched::policy::bind(&ENTRIES);
+        berry_sched::policy::apply(&mut t, None);
+        assert!(
+            t.prio_effective >= berry_sched::PRIO_DEADLINE,
+            "W0-7a：负策略权重不得击穿 PRIO_DEADLINE 护栏"
+        );
+        berry_sched::refresh_effective(&mut t);
+        assert!(
+            t.prio_effective >= berry_sched::PRIO_DEADLINE,
+            "W0-7a：refresh_effective 同样不得击穿 PRIO_DEADLINE 护栏"
+        );
+        berry_sched::policy::unbind();
+        let _ = saved_gen;
+    }
+
+    // 5. API 1 防绕过底座：0x44 process_pledge 位图单调收紧 + 跳板不可逆锁定。
+    {
+        use crate::handle::ObjType;
+        use crate::syscall::{bootstrap_table, NR_PROCESS_CREATE, NR_PROCESS_EXIT, NR_PROCESS_PLEDGE, NR_VMO_CREATE};
+        static mut P_HP: u64 = 0;
+        static mut P_HV: u64 = 0;
+        unsafe { P_HP = 0; P_HV = 0 };
+        assert_eq!(
+            svc5(NR_PROCESS_CREATE as u64, 0, 0, &raw mut P_HP as u64, &raw mut P_HV as u64),
+            0,
+            "PLEDGE：process_create"
+        );
+        let (hp, hv) = unsafe { (P_HP as u32, P_HV as u32) };
+        assert_ne!(hp, 0);
+        // 类型与参数门控
+        assert_eq!(svc4(NR_PROCESS_PLEDGE as u64, hv as u64, 0, 0), -9, "PLEDGE：对 Vmar 须 -EBADF");
+        assert_eq!(svc5(NR_PROCESS_PLEDGE as u64, hp as u64, 0, u64::MAX, 1), -22, "PLEDGE：op=0..=3 arg2!=0 须 -EINVAL");
+        assert_eq!(svc5(NR_PROCESS_PLEDGE as u64, hp as u64, 4, 0x1001, 0x2000), -22, "PLEDGE：跳板未对齐须 -EINVAL");
+        assert_eq!(svc5(NR_PROCESS_PLEDGE as u64, hp as u64, 99, 0, 0), -22, "PLEDGE：未知 op 须 -EINVAL");
+        // 单调收紧：清掉 NR_VMO_CREATE(0x11)，再试图用 u64::MAX 恢复不得回弹
+        let clear_vmo = !(1u64 << NR_VMO_CREATE);
+        assert_eq!(svc5(NR_PROCESS_PLEDGE as u64, hp as u64, 0, clear_vmo, 0), 0);
+        assert_eq!(svc5(NR_PROCESS_PLEDGE as u64, hp as u64, 0, u64::MAX, 0), 0);
+        // 跳板单次锁定：首次 ok，二次改写拒 -EACCES
+        assert_eq!(svc5(NR_PROCESS_PLEDGE as u64, hp as u64, 4, 0x4000, 0x5000), 0);
+        assert_eq!(svc5(NR_PROCESS_PLEDGE as u64, hp as u64, 4, 0x6000, 0x7000), -13, "PLEDGE：跳板二次锁定须 -EACCES");
+        let (obj, _) = bootstrap_table().get(hp, ObjType::Process, 0).unwrap();
+        let proc = obj.as_process().unwrap();
+        let w0 = proc.syscall_mask[0].load(core::sync::atomic::Ordering::Acquire);
+        assert_eq!(w0 & (1u64 << NR_VMO_CREATE), 0, "PLEDGE：已清位不得恢复");
+        assert_ne!(w0 & (1u64 << NR_PROCESS_EXIT), 0, "PLEDGE：PROCESS_EXIT 始终保底");
+        assert_eq!(proc.svc_trampoline_start.load(core::sync::atomic::Ordering::Acquire), 0x4000);
+        assert_eq!(proc.svc_trampoline_end.load(core::sync::atomic::Ordering::Acquire), 0x5000);
+        let _ = bootstrap_table().close(hv);
+        let _ = bootstrap_table().close(hp);
+    }
+    hal::uart_puts(b"WAVE0 ok\n");
+}

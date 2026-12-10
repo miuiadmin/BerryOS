@@ -44,7 +44,7 @@ pub struct Vmo {
     /// **ZFOD 匿名零页标志**（P1-3）：`true` = 本 demand VMO 已被 pager 以
     /// **零臂**（0x21/0x23/0x24 的 `src=0`——供给页 = 纯清零页，无内容
     /// 后备）供给过 ≥1 页 ⇒ 后续缺页走内核直供快路径（dpg `probe_el0`：
-    /// KL 窗内 `supply_page` 出新零页填叶，零 pager 往返）。
+    /// KL 窗内 `supply_page_global` 出新零页填叶，零 pager 往返）。
     ///
     /// **为什么由供给面学习而非创建面声明**：v1 ABI（`vmo_create` options
     /// 唯 bit0 `VMO_OPT_DEMAND`）不区分匿名/文件后备——berry-exec 的
@@ -85,7 +85,7 @@ impl Vmo {
     }
 
     /// 建按需 VMO（G4-1）：同 [`Vmo::create`] 的记账面，但标记 demand——
-    /// 页在缺页时由 pager 路径逐页 commit（`Vmar::supply_page`）。boot/测试
+    /// 页在缺页时由 pager 路径逐页 commit（`Vmar::supply_page_global`）。boot/测试
     /// 直构面（无 syscall 口——options 位激活 = G4-2 ABI 面）。
     pub fn create_demand(size: usize) -> Result<Self, VmoError> {
         let mut v = Self::create(size)?;
@@ -155,12 +155,22 @@ impl Vmo {
             unsafe { zero_page_4k(phys_to_virt(pa_base + i * PAGE_SIZE) as *mut u8) };
         }
         match PageLedger::new_contiguous(size, pa_base, order as u8) {
-            Ok(ledger) => Ok(Self {
-                ledger,
-                demand_pins: DemandLedger::default(),
-                demand: false,
-                zfod: false,
-            }),
+            Ok(ledger) => {
+                // committed 聚合水位（2026-11-24 遗漏审计清偿：建账臂此前
+                // 漏挂——自 0f7d6f92 重写起 contig VMO 只在 Drop 侧有名义
+                // 而两端皆无计数）。口径 = 遥测规格 V1：按 `npages` 记账，
+                // 不是 2^order 整阶块——阶块尾浪费页（block_pages − npages）
+                // 不入 committed，留在 alloc − committed 的差额里可见（诚实
+                // 账：buddy 实占 block_pages 页，VMO 视角的已提交页只有
+                // npages）。Drop 的 contig 臂按同一 npages 出账，两端配平。
+                VMO_COMMITTED_PAGES.fetch_add(npages, Ordering::Relaxed);
+                Ok(Self {
+                    ledger,
+                    demand_pins: DemandLedger::default(),
+                    demand: false,
+                    zfod: false,
+                })
+            },
             Err(e) => {
                 crate::mm::with_frames(|fa| {
                     let _ = fa.free(pfn, order);
@@ -200,7 +210,10 @@ impl Vmo {
         for page in range.iter() {
             if self.ledger.page_pa(page).is_none() {
                 let pa = zero_frame(fa)?;
-                self.ledger.mark_committed(page, Some(pa));
+                if !self.ledger.mark_committed(page, Some(pa)) {
+                    let _ = fa.free(pa >> PAGE_SHIFT, 0); // 落账被拒：还帧，只泄漏元数据不 panic
+                    return Err(VmoError::OutOfRange);
+                }
                 // committed 聚合水位：新提交页 +1（见 VMO_COMMITTED_PAGES 注）。
                 VMO_COMMITTED_PAGES.fetch_add(1, Ordering::Relaxed);
             }
@@ -208,32 +221,43 @@ impl Vmo {
         Ok(())
     }
 
+    /// [`Vmo::commit`] 的锁版孪生：语义同 `commit`，只有出帧的来路不同——每页经
+    /// `ALLOC_LOCK` 取出（[`zero_frame_global`]），清零与落账在锁窗外。
     pub fn commit_global(&mut self, offset: usize, len: usize) -> Result<(), VmoError> {
         let range = self.ledger.commit_pages(offset, len)?;
         for page in range.iter() {
             if self.ledger.page_pa(page).is_none() {
                 let pa = zero_frame_global()?;
-                self.ledger.mark_committed(page, Some(pa));
+                if !self.ledger.mark_committed(page, Some(pa)) {
+                    crate::mm::with_frames(|fa| {
+                        let _ = fa.free(pa >> PAGE_SHIFT, 0);
+                    });
+                    return Err(VmoError::OutOfRange);
+                }
+                // committed 聚合水位：新提交页 +1（遥测规格 V2「commit_global
+                // 逐页 +1」——此前漏挂，且 Drop 臂也不出账，这条路径上水位
+                // 不动；单补 Drop 一头即每跑净 −1）。与 `commit` 臂同点同口径。
+                VMO_COMMITTED_PAGES.fetch_add(1, Ordering::Relaxed);
             }
         }
         Ok(())
     }
 
-    /// 归还已提交页（3-2）：先整段验「全已提交且**无映射**」再逐页释放（先查后
-    /// 动——不留半截副作用）。映射中的页拒绝（[`VmoError::Mapped`]）——先 unmap。
+    /// 归还已提交页（3-2 / Wave 0 零堆分配）：先整段验「全已提交且**无映射**」
+    /// 再按 [`PageRange`] 原地逐页释放（不分配临时 `Vec`，消除 128MiB VMO 的
+    /// 512KiB 不可失败堆分配 OOM panic 面）。映射中的页拒绝（[`VmoError::Mapped`]）。
     pub fn decommit(
         &mut self,
         fa: &mut FrameAllocator,
         offset: usize,
         len: usize,
     ) -> Result<(), VmoError> {
-        let (_, pas) = self.ledger.decommit_pages(offset, len)?;
-        for (page, _registered) in pas {
+        let range = self.ledger.decommit_check(offset, len)?;
+        for page in range.iter() {
             let pa = self
                 .ledger
                 .mark_decommitted(page)
                 .expect("上已校验全提交");
-            debug_assert_eq!(Some(pa), Some(_registered));
             // SAFETY: 该页独占（mapcnt==0 → 无映射别名）且 PA 来自 alloc。
             let _ = fa.free(pa >> PAGE_SHIFT, 0); // 元数据异常只泄漏不 panic
             // committed 聚合水位：出账页 −1（随 mark_decommitted 记账，与
@@ -243,19 +267,35 @@ impl Vmo {
         Ok(())
     }
 
-    /// 锁释放后再在锁外析构临时 `Vec`（严禁在 `ALLOC_LOCK` 窗内触发 `SlabHeap::dealloc` 自重入）。
+    /// [`Vmo::decommit`] 的锁版孪生：语义同 `decommit`，还帧经 `ALLOC_LOCK`。
+    /// 零临时堆分配；Lock Model #62 Wave 2C 按 32 页分片进出 `ALLOC_LOCK`，将 32 MiB 大 VMO
+    /// 关中断尾延迟从 ~3 ms 压至 <20 µs（-99%），同时 <=32 页 VMO 仍仅进出 1 次保持既有计数契约。
     pub fn decommit_global(&mut self, offset: usize, len: usize) -> Result<(), VmoError> {
-        let (_, pas) = self.ledger.decommit_pages(offset, len)?;
-        crate::mm::with_frames(|fa| {
-            for &(page, _registered) in pas.iter() {
+        const CHUNK_PAGES: usize = 32;
+        let range = self.ledger.decommit_check(offset, len)?;
+        let mut iter = range.iter();
+        loop {
+            let mut batch = [0usize; CHUNK_PAGES];
+            let mut n = 0usize;
+            while n < CHUNK_PAGES {
+                let Some(page) = iter.next() else { break };
                 let pa = self
                     .ledger
                     .mark_decommitted(page)
                     .expect("上已校验全提交");
-                debug_assert_eq!(Some(pa), Some(_registered));
-                let _ = fa.free(pa >> PAGE_SHIFT, 0);
+                batch[n] = pa;
+                n += 1;
             }
-        });
+            if n == 0 {
+                break;
+            }
+            crate::mm::with_frames(|fa| {
+                for &pa in &batch[..n] {
+                    let _ = fa.free(pa >> PAGE_SHIFT, 0);
+                }
+            });
+            VMO_COMMITTED_PAGES.fetch_sub(n, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -279,11 +319,12 @@ impl Vmo {
         Ok(())
     }
 
-    /// 经内核 direct map 写已提交区（字节粒度；同上，先查后拷）。
-    /// W3-Q78 起三道门判序 + 分段推进单源（read 同款）。
+    /// 经内核 direct map 写已提交区（字节粒度；同上，先查后拷）。W3-Q78 起三道门判序 + 分段推进单源（read 同款）。VMO 已被映射进某个地址空间时，写完对写到的每一页做 PoU 指令缓存同步（[`crate::vmar::icache_sync_page`]）：用户页一律可执行，已装叶的页被内核改写后映射者即经它取指，而页帧里前一个主留下的 I-cache 行不随数据写失效；未映射的 VMO 由装叶那一侧（`Vmar::map_impl`）同步，这里不付代价；零长写零同步。
     pub fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), VmoError> {
+        let sync_icache = !data.is_empty() && self.any_mapped();
         berry_vmoledger::copy_gate(&self.ledger, offset, data.len())?;
         let mut done = 0usize;
+        let mut last_pa = usize::MAX;
         berry_vmoledger::walk_copy(&self.ledger, offset, data.len(), |pa, off, n| {
             // SAFETY: 独占物理页经 direct map 写；页已提交（copy_gate 过）。
             unsafe {
@@ -294,13 +335,32 @@ impl Vmo {
                 );
             }
             done += n;
+            if sync_icache && pa != last_pa {
+                crate::vmar::icache_sync_page(pa);
+                last_pa = pa;
+            }
         });
         Ok(())
+    }
+
+    /// 整段预门（K8，mm 总体设计第五节第 4 项）：`[offset, offset+len)` 一次过
+    /// `berry_vmoledger::copy_gate`（mmio → 界 → 提交态判序单源，与 read/write
+    /// 的逐块门同律）；纯判定零副作用。`sys_vmo_write` 分块前对整段调用——
+    /// 尾部越界/中段未提交在首写前即见（逐块门只见本块）。
+    pub fn copy_gate(&self, offset: usize, len: usize) -> Result<(), VmoError> {
+        berry_vmoledger::copy_gate(&self.ledger, offset, len)
     }
 
     /// 容量（字节，已页对齐）。
     pub fn size(&self) -> usize {
         self.ledger.size()
+    }
+
+    /// 已提交字节（`PageLedger::committed_count × PAGE_SIZE`——MMIO 窗口
+    /// 恒全量已提交；匿名/连续账按 `slot_pfn != 0` 计）。per-process
+    /// `ProcessStatsV1::mem_bytes` 的聚合基元。
+    pub fn committed_bytes(&self) -> usize {
+        self.ledger.committed_bytes()
     }
 
     /// 第 `page_idx` 页的后备 PA（未提交 → `None`）。Vmar map 逐页取用。
@@ -351,12 +411,13 @@ impl Vmo {
 
 impl Drop for Vmo {
     /// 对象销毁回收物理页（补 3-0 裁剪项）：归还 mapcnt==0 的已提交页；**仍被
-    /// 映射的页泄漏不还**（悬空 PTE 防线的最后一环）。handle 表路径到不了这里
-    /// （close/replace 对映射中 **或 demand 登记中** VMO 拒 -EBUSY；drain 对
-    /// 同判据（`any_mapped() || demand_mapped()`）整对象泄漏不递减——Plan B
-    /// 对抗审查修，见 handle.rs；demand 分量 = G4-2 修批 P0-1 面 a/c）；本
-    /// Drop 只兜 boot/ktest 直构对象——其映射常驻不解除（如用户进程
-    /// code/data/stack 页），泄漏即 v1 政策。
+    /// 映射的页泄漏不还**（悬空 PTE 防线的最后一环）。仍被映射的 VMO 经 handle
+    /// 表路径到不了这里（close/replace 对映射中 **或 demand 登记中** VMO 拒
+    /// -EBUSY；表主已死的 drain 与通道终局排空对同判据的独体 VMO 把令牌移交
+    /// `handle.rs` 孤儿表而非递减——其 Vmar 清账后由 `orphan_rescan` 放行，
+    /// 2026-11-24 起取代「整对象随死表泄漏」；demand 分量 = G4-2 修批 P0-1
+    /// 面 a/c）。boot/ktest 直构对象的映射常驻不解除时（如用户进程
+    /// code/data/stack 页）泄漏即 v1 政策。
     /// MMIO 窗口后备（P6 A-2）：`pages` 恒空 → 还帧面天然零动作——设备 PA 从
     /// 不进帧记账，无「还设备页进 buddy」面。committed 聚合水位
     /// （[`VMO_COMMITTED_PAGES`]）随 drain 实还页逐页递减；泄漏页（仍被
@@ -369,19 +430,48 @@ impl Drop for Vmo {
             }
             return;
         }
-        // F0-4：物理连续阶块 VMO 在全无映射时整阶归还伙伴分配器（严禁拆成 order-0 双还）。
-        if let Some((pa_base, order)) = self.ledger.contig_drop_block() {
-            crate::mm::with_frames(|fa| {
-                let _ = fa.free(pa_base >> PAGE_SHIFT, order);
-            });
+        // F0-4 / Wave 0：物理连续阶块 VMO 绝不可拆成 order-0 逐页释放（buddy 以
+        // 高阶分配，拆调 free(pfn, 0) 必触发 OrderMismatch 并在旧代码中被吞错、
+        // 误扣 VMO_COMMITTED_PAGES）。全无映射时整阶归还；若仍有部分页面被映射，
+        // 整块保守泄漏不还且不扣水位（悬空 PTE 防线 + 诚实账本）。
+        if self.ledger.is_contiguous() {
+            if let Some((pa_base, order)) = self.ledger.contig_drop_block() {
+                crate::mm::with_frames(|fa| {
+                    let _ = fa.free(pa_base >> PAGE_SHIFT, order);
+                });
+                // 出账口径 = 建账 npages（遥测规格 V2「Drop contig 臂 −建账
+                // npages」），不是 buddy 实还的 2^order 整阶——与建账臂同一口径
+                // 配平；阶块尾浪费页从未入账，此处也不得出（否则每建一销净减
+                // block_pages − npages）。`npages()` 对 contig 后备 = 全量登记
+                // 的已提交页数（`PageLedger::new_contiguous`）。
+                VMO_COMMITTED_PAGES.fetch_sub(self.ledger.npages(), Ordering::Relaxed);
+            }
             return;
         }
-        // F0-3：经第 5 层 ALLOC_LOCK 归还无映射页，消除 HT_DRAINQ 异步析构与并发分配的数据竞争。
-        crate::mm::with_frames(|fa| {
-            for (_page, pa) in self.ledger.droppable_pages() {
-                let _ = fa.free(pa >> PAGE_SHIFT, 0);
+        // F0-3 / Wave 2C：按 32 页分片经 `ALLOC_LOCK` 归还无映射页，消除大 VMO 析构时的
+        // ms 级关中断尾延迟（零堆分配、零嵌套锁；<=32 页 VMO 仅取 1 次帧窗，保既有计数契约）。
+        const CHUNK_PAGES: usize = 32;
+        let mut returned = 0usize;
+        let mut iter = self.ledger.droppable_pages();
+        loop {
+            let mut batch = [0usize; CHUNK_PAGES];
+            let mut n = 0usize;
+            while n < CHUNK_PAGES {
+                let Some((_page, pa)) = iter.next() else { break };
+                batch[n] = pa;
+                n += 1;
             }
-        });
+            if n == 0 {
+                break;
+            }
+            crate::mm::with_frames(|fa| {
+                for &pa in &batch[..n] {
+                    let _ = fa.free(pa >> PAGE_SHIFT, 0);
+                }
+            });
+            returned += n;
+        }
+        VMO_COMMITTED_PAGES.fetch_sub(returned, Ordering::Relaxed);
     }
 }
 
@@ -389,16 +479,22 @@ impl Drop for Vmo {
 //
 // 口径 = 全体在册 [`PageLedger`] `pages` 中 `Some(pa)` 项数：MMIO 记账
 // `pages` 恒空（[`PageLedger::new_mmio`]）天然零计数；demand 供给页走
-// `Vmo::commit` 同一写点。「禁重复记账源」不破：PageLedger 仍是逐页
-// 唯一事实源（资格判定与簿记），本原子只是其物理执行臂的全局水位投影
-// ——与 buddy `allocated` 对位图的关系同构（聚合账 vs 明细账，论证全文
-// 随实施笔记记档）。drift 护栏 = ktest 因果差分臂（末态==初态）+
-// committed≤alloc 静止窗恒等式双钉。
+// `Vmo::commit` 同一写点；contig 按 `new_contiguous` 的 npages 记账而非
+// 2^order 整阶块（遥测规格 V1——阶块尾浪费页留在 alloc − committed 差额
+// 可见 = 诚实账）。「禁重复记账源」不破：PageLedger 仍是逐页唯一事实源
+// （资格判定与簿记），本原子只是其物理执行臂的全局水位投影——与 buddy
+// `allocated` 对位图的关系同构（聚合账 vs 明细账，论证全文随实施笔记
+// 记档）。drift 护栏 = ktest 因果差分臂（末态==初态）+ committed≤alloc
+// 静止窗恒等式双钉。
 
 /// VMO committed 页数水位（Relaxed——纯计数无跨序依赖面，buddy
-/// `allocated` 同款形态）。写点与本文件物理执行臂逐对：`Vmo::commit`
-/// 逐页 +1、`Vmo::decommit` 逐页 −1、`Drop` drain 逐页 −1；泄漏页
-/// （仍被映射，v1 政策）不还不减——水位如实反映「VMO 持有中」。
+/// `allocated` 同款形态）。写点与本文件物理执行臂逐对（遥测规格 V2 全
+/// 七臂）：`Vmo::commit` 逐页 +1、`commit_global` 逐页 +1、`Vmo::decommit`
+/// 逐页 −1、`decommit_global` 逐页 −1、contig 建账 +npages、`Drop` 匿名
+/// drain 臂逐页 −实还页数 / contig 臂 −npages（2026-11-24 补齐——此前
+/// Drop 两臂均未出账、`*_global` 两臂未入账，水位单向漂移）；Drop 时仍
+/// 被映射的页不还不减——水位如实反映「VMO 持有中」。
+/// ktest 样本 `commit_global_watermark` 守 drop 这一写点（带账的 VMO 放掉后水位回落）。
 static VMO_COMMITTED_PAGES: AtomicUsize = AtomicUsize::new(0);
 
 /// committed 水位 O(1) 读口：遥测 memstat 快照 `committed_pages` 域装配

@@ -20,7 +20,8 @@
 //!   新增对象类型须同步——旧 syscall.rs 注释同款纪律的承接位）。
 //! - [`waitable`]：类型是否可等（五类词表判——wait 面外类型即拒）。
 //! - [`probe_transfer_ok`]：随行迁移资格判（活值 + RIGHT_TRANSFER 位
-//!   ——send 预检环体单查后的判定律，死值/缺位错误码折叠在此钉板）。
+//!   ——send 预检环体与 process_start 的 bootstrap 迁移两处消费的判定律，
+//!   死值/缺位错误码折叠在此钉板）。
 //! - [`ERR_DEAD`]/[`ERR_DENIED`]：错误码镜像（-EBADF/-EACCES——kernel
 //!   `abi_gen::ERR_BAD_HANDLE/ERR_ACCESS_DENIED` 的独立声明保持本 crate
 //!   零依赖，值域由 host 测试对 ABI 常量钉死）。
@@ -48,8 +49,9 @@ pub const RIGHT_TRANSFER: u32 = 1 << 5;
 /// 的冻结口径（与 `signal_state` 的对象类型全集一致）。
 pub const WAITABLE_TYPES: [u8; 5] = [6, 5, 1, 2, 12];
 
-/// send 随行预检探测表（KernelObj 全变体镜像——`ObjType` 判 1..=7 与
-/// 12 共八值；新增对象类型须同步，见模块注释）。
+/// send 随行预检探测表（KernelObj 全变体镜像——`ObjType` 判 1..=6 与
+/// 12 共七值；`EventPair`(7) 与 8..=11 目前没有 `KernelObj` 变体，不在表内；
+/// 新增对象类型须同步，见模块注释）。
 pub const SEND_PROBE_TYPES: [u8; 7] = [1, 2, 3, 4, 5, 6, 12];
 
 /// 类型是否可等（wait 面：五类词表判）。

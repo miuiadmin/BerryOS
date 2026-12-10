@@ -353,3 +353,64 @@ fn realloc_inplace_full_domain_consistency() {
         }
     }
 }
+
+/// 整页路径的覆盖律（2026-12-07 Wave 3 巡检）：整页块 `2^order` 页必须同时盖住请求的大小
+/// 与对齐，且是最小的这样的块——buddy 块按 `2^order × PAGE_SIZE` 自然对齐，对齐需求超过
+/// 一页时要靠抬阶满足。
+#[test]
+fn pages_route_covers_alignment_not_only_size() {
+    let pages = |npages: usize, order: usize| Some(Route::Pages { npages, order });
+    // 手算期望：页数 = ceil(max(size, align) / 4096)，阶 = 盖住页数的最小 2 的幂
+    assert_eq!(route(16, 8192), pages(2, 1));
+    assert_eq!(route(16, 1 << 16), pages(16, 4));
+    assert_eq!(route(1, 4097), pages(2, 1));
+    assert_eq!(route(8192, 8192), pages(2, 1));
+    assert_eq!(route(8193, 8192), pages(3, 2));
+    // 对齐不超过一页时路由不变
+    assert_eq!(route(1, 4096), pages(1, 0));
+    assert_eq!(route(4097, 8), pages(2, 1));
+    assert_eq!(route(5000, 4096), pages(2, 1));
+    // 覆盖律全域：块盖得住大小与对齐，再小一半就盖不住
+    for align in [1usize, 2, 8, 2048, 4096, 8192, 16384, 32768, 65536] {
+        for size in [1usize, 16, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193, 65536, 65537, 100_000] {
+            let need = size.max(align);
+            match route(size, align) {
+                Some(Route::Slab { class, .. }) => assert!(need <= class, "size={size} align={align} 槽盖不住"),
+                Some(Route::Pages { npages, order }) => {
+                    let block = 1usize << order;
+                    assert!(npages >= 1 && block >= npages, "size={size} align={align}");
+                    assert!(block * PAGE_SIZE >= need, "size={size} align={align} 块盖不住");
+                    assert!(block / 2 * PAGE_SIZE < need, "size={size} align={align} 块过大");
+                }
+                None => panic!("size={size} align={align} 非零请求必须有路由"),
+            }
+        }
+    }
+    // realloc 的原位判同样认对齐：对齐要求抬阶时必须搬移
+    assert_eq!(realloc_inplace(100, 4096, 100, 8192), Some(false));
+    assert_eq!(realloc_inplace(16, 8192, 16, 8192), Some(true));
+    assert_eq!(realloc_inplace(16, 8192, 9000, 8192), Some(false));
+}
+
+/// 向上取整除法不溢出（2026-12-07 Wave 3 巡检）：`n + d − 1` 在 n 逼近 usize 上界时回绕，
+/// 回绕后商变小——整页路由会把「几乎无穷大」的请求路由成零页。溢出无关的写法下，任意 n
+/// 都是数学上的 ceil(n / d)；在不会溢出的全域上与旧式逐点一致。
+#[test]
+fn div_round_up_does_not_overflow() {
+    let top = 1usize << (usize::BITS - 12); // usize 上界按 4096 取整的页数
+    assert_eq!(div_round_up(usize::MAX, PAGE_SIZE), top);
+    assert_eq!(div_round_up(usize::MAX - (PAGE_SIZE - 1), PAGE_SIZE), top - 1);
+    assert_eq!(div_round_up(usize::MAX - (PAGE_SIZE - 2), PAGE_SIZE), top);
+    assert_eq!(div_round_up(usize::MAX, 1), usize::MAX);
+    assert_eq!(div_round_up(usize::MAX, usize::MAX), 1);
+    assert_eq!(div_round_up(usize::MAX, 1 << (usize::BITS - 1)), 2);
+    // 整页路由随之诚实：接近上界的请求要 top 页、阶 BITS−12（内核侧 buddy 拒绝 = OOM），
+    // 而不是回绕后的零页
+    assert_eq!(route(usize::MAX, 1), Some(Route::Pages { npages: top, order: (usize::BITS - 12) as usize }));
+    for n in [0usize, 1, 2, 4095, 4096, 4097, 8192, 12345, 1 << 20, isize::MAX as usize] {
+        for d in [1usize, 2, 3, 7, 64, 4096] {
+            assert_eq!(div_round_up(n, d), (n + d - 1) / d, "n={n} d={d}");
+        }
+    }
+}
+

@@ -40,6 +40,10 @@ extern crate alloc;
 #[cfg(not(test))]
 use alloc::vec::Vec;
 
+// Lock Model #62 Wave 2B：无锁每端点反向持者索引（破除 SQ → RQ → HandleTable 锁序倒挂）。
+pub mod holder_index;
+pub use holder_index::{HolderIndex, HolderQuery, HOLDER_INLINE_SLOTS};
+
 use berry_wqmatch::WaitKey;
 
 // ---- ABI §8.2 冻结值镜像（kernel/src/abi_gen.rs 同值；测试钉死）----
@@ -280,6 +284,101 @@ pub fn propagate_cached(
         }
     }
     pi
+}
+
+// ---- 建相趟表主序一遍扫（2026-11-25）----
+
+/// 持有判定一遍扫的判定单源：`slots` = 某持有面的 `(对象, rights)` 槽流，
+/// 返回位掩码——第 i 位 = 存在槽 `(o, r)` 使 `o == keys[i].0 && r & keys[i].1 != 0`
+/// （逐键语义同 [`HolderFace::holder_has`]：需求位为零的键恒不中）。
+///
+/// 动机：kernel 侧建相趟原为「每个捐赠者 × 每个候选者 × 该候选者整张表」的
+/// 嵌套扫描，代价是 捐赠者 × 候选者 × 槽数；同一张表对全部键只扫一遍槽即
+/// 得同解——候选者共享表时（内核任务的内核侧共享表、同进程线程的进程表）
+/// 降幅是数量级的。
+///
+/// 预筛位图：键对象地址经 [`obj_bit`] 落 64 位图，槽对象的位不在图里即免逐键
+/// 比较。位图只由键集决定——假阳性（位号撞车）只多比较、不改结果。键数超过
+/// 64（位图容量）时返回 0：调用方契约外（kernel 侧捐赠者帽 = 64，超帽整趟
+/// 回退原路径），不静默截断成部分解。
+pub fn holder_hits_scan<'a>(
+    slots: impl Iterator<Item = (ObjId, Rights)>,
+    keys: &[(ObjId, Rights)],
+) -> u64 {
+    let n = keys.len();
+    if n == 0 || n > 64 {
+        return 0;
+    }
+    let mut bloom = 0u64;
+    for (o, _) in keys {
+        bloom |= 1 << obj_bit(*o);
+    }
+    let full = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    let mut hits = 0u64;
+    for (o, r) in slots {
+        if bloom & (1 << obj_bit(o)) == 0 {
+            continue; // 位图未中：本槽对象不是任何键
+        }
+        for (i, (p, need)) in keys.iter().enumerate() {
+            if hits >> i & 1 == 0 && o == *p && r & need != 0 {
+                hits |= 1 << i;
+            }
+        }
+        if hits == full {
+            break; // 全键已中——余槽无关
+        }
+    }
+    hits
+}
+
+/// 预筛位图的位号：对象地址右移 3 位后乘黄金比例常数、取积的高 6 位
+/// （Fibonacci hashing——与调度侧等待键桶 `berry_wqmatch::keyroute::wait_bucket`
+/// 同式）。
+///
+/// 位号必须吃进地址的高位。内核对象至少 256 字节对齐，地址第 4 到 9 位里只有
+/// 第 8、9 两位在变——全体对象只落 4 个位号，同一批分配的对象同位。曾按这
+/// 两位取号：实测开机后候选表的已用槽七成以上被位图放行（真命中只占其中
+/// 一成不到），逐键比较几乎每槽都要走一遍，预筛形同虚设；换成乘移散列后
+/// 同一批对象的放行率回到键数除以 64 的量级。
+///
+/// 位号取 64 位积的高 6 位，编译期钉死位宽。
+pub fn obj_bit(o: ObjId) -> u32 {
+    ((o >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as u32
+}
+
+const _: () = assert!(usize::BITS == 64, "obj_bit：位号取 64 位积的高 6 位");
+
+/// 表主序建相的边序列（kernel 侧建相趟消费的单一事实源）。
+///
+/// 输入：`cand_tables[i]` = 候选者 i 的持有表下标；`hits[t]` = 表 t 对捐赠者
+/// 键集的命中位图（第 d 位 = 表 t 持有第 d 个捐赠者的 peer 且带其所需
+/// right——[`holder_hits_scan`] 的产物）；`out` = 边输出槽，长度即边帽。
+///
+/// 边序 = 「外捐赠者升序、内候选者升序」，与原嵌套扫描（外捐赠者、内候选
+/// 者）逐条同序——传播的「同轮实时可见」中间态因此不随实现形变（反序链
+/// 每轮恰一跳的帽语义靠它，见 `test_propagate_cached_deep_chain_hop_cap_parity`）。
+/// 边数达帽即 `Err`（整趟回退原路径——kernel 侧 `cached = false` 分支同构）。
+/// 返回 `Ok(边数)`；`Err` 携带达帽前已写的边数。
+pub fn edge_build_table_major(
+    cand_tables: &[u8],
+    hits: &[u64],
+    n_donors: usize,
+    out: &mut [(u8, u16)],
+) -> Result<usize, usize> {
+    let mut n = 0usize;
+    for d in 0..n_donors.min(64) {
+        let bit = 1u64 << d;
+        for (c, &t) in cand_tables.iter().enumerate() {
+            if hits.get(t as usize).copied().unwrap_or(0) & bit != 0 {
+                if n == out.len() || c > u16::MAX as usize {
+                    return Err(n); // 溢出：弃缓存整趟回退
+                }
+                out[n] = (d as u8, c as u16);
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
 }
 
 #[cfg(test)]
@@ -870,5 +969,219 @@ mod tests {
         assert_eq!(a[2], 9); // L7：第 8 轮恰达帽内末位
         assert_eq!(a[1], 0); // L8：需第 9 轮 > 帽 → 按已达值（0）
         assert_eq!(a[0], 0); // L9：链尾
+    }
+
+    // ---- 建相趟表主序一遍扫（2026-11-25）：一遍扫判定与边序列展开 ----
+
+    /// 定数伪随机（xorshift64*）——不引外部依赖。
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// 对象地址：步长 0x30（非 2 的幂——地址第 4 到 9 位在下标模 64 上取遍
+    /// 位图 64 位，下标差 64 的两个对象即地址低位撞车）。
+    fn pool_obj(i: u64) -> ObjId {
+        0x4000 + (i * 0x30) as ObjId
+    }
+
+    #[test]
+    fn test_holder_hits_scan_matches_holder_has() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for trial in 0..4000usize {
+            let pool = 1 + rng.below(80); // 对象池大小
+            let slots: Vec<(ObjId, Rights)> = (0..rng.below(60))
+                .map(|_| (pool_obj(rng.below(pool)), rng.below(8) << 8))
+                .collect();
+            let face = HolderFace::from_pairs(&slots);
+            let keys: Vec<(ObjId, Rights)> = (0..rng.below(20))
+                .map(|_| {
+                    // 八成取池内对象、两成取池外（必不持有）；两成需求位为零。
+                    let o = if rng.below(5) < 4 {
+                        pool_obj(rng.below(pool))
+                    } else {
+                        pool_obj(pool + rng.below(50))
+                    };
+                    let need = if rng.below(5) == 0 { 0 } else { rng.below(8) << 8 };
+                    (o, need)
+                })
+                .collect();
+            let got = holder_hits_scan(slots.iter().copied(), &keys);
+            let want: u64 = keys
+                .iter()
+                .enumerate()
+                .map(|(i, (o, n))| if face.holder_has(*o, *n) { 1u64 << i } else { 0 })
+                .sum();
+            assert_eq!(got, want, "trial {}：slots={:?} keys={:?}", trial, slots, keys);
+        }
+    }
+
+    #[test]
+    fn test_holder_hits_scan_boundaries() {
+        // 空键集 / 空槽集：恒 0。
+        let slots = [(pool_obj(1), RIGHT_RECV), (pool_obj(2), RIGHT_SEND)];
+        assert_eq!(holder_hits_scan(slots.iter().copied(), &[]), 0);
+        let none: [(ObjId, Rights); 0] = [];
+        assert_eq!(holder_hits_scan(none.iter().copied(), &[(pool_obj(1), RIGHT_RECV)]), 0);
+
+        // 64 键（位图满）：全中 = 全 1；65 键（超位图容量）= 0，不截断成部分解。
+        let slots64: Vec<(ObjId, Rights)> = (0..64).map(|i| (pool_obj(i), RIGHT_RECV)).collect();
+        let keys64: Vec<(ObjId, Rights)> = (0..64).map(|i| (pool_obj(i), RIGHT_RECV)).collect();
+        assert_eq!(holder_hits_scan(slots64.iter().copied(), &keys64), u64::MAX);
+        let keys65: Vec<(ObjId, Rights)> = (0..65).map(|i| (pool_obj(i), RIGHT_RECV)).collect();
+        assert_eq!(holder_hits_scan(slots64.iter().copied(), &keys65), 0);
+
+        // 需求位为零的键：对象在表也不中（holder_has 同款先拒）；错向 right 不中。
+        let keys = [(pool_obj(1), 0), (pool_obj(1), RIGHT_SEND), (pool_obj(2), RIGHT_SEND)];
+        assert_eq!(holder_hits_scan(slots.iter().copied(), &keys), 1 << 2);
+    }
+
+    #[test]
+    fn test_holder_hits_scan_bloom_false_positive_is_only_a_cost() {
+        // 位图假阳性：表里是 pool_obj(3)，键里的 pool_obj(miss) 与它位号相同但
+        // 不在表——位图放行后逐键比较须判不中；同表同位的真键照中。撞车对象
+        // 按位号搜出来（不写死下标：散列常量调整时测试自随）。
+        let miss = (1..512u64)
+            .map(|i| pool_obj(i))
+            .find(|&o| obj_bit(o) == obj_bit(pool_obj(3)) && o != pool_obj(3))
+            .expect("撞车前提：512 个对象里必有同位号的");
+        let slots = [(pool_obj(3), RIGHT_RECV)];
+        let keys = [(miss, RIGHT_RECV), (pool_obj(3), RIGHT_RECV)];
+        assert_eq!(holder_hits_scan(slots.iter().copied(), &keys), 1 << 1);
+    }
+
+    #[test]
+    fn test_obj_bit_spreads_aligned_neighbors() {
+        // 位号必须吃进高位：对齐的相邻地址（内核对象形态——256 字节步进；再
+        // 压到 32 字节步进）落不少于 56 个位号。按地址低位取号时 256 字节步进的
+        // 全部对象只有 4 个位号，本测试红。
+        for (base, stride) in [(0x4000_0000usize, 0x100usize), (0x4000_0100usize, 0x100usize), (0x8000usize, 0x20usize)] {
+            let mut seen = [false; 64];
+            for i in 0..256usize {
+                seen[obj_bit(base + i * stride) as usize] = true;
+            }
+            let distinct = seen.iter().filter(|b| **b).count();
+            assert!(distinct >= 56, "步进 {stride:#x}：256 个相邻对象只落 {distinct} 个位号");
+        }
+        // 相邻对象不全同位：连续 16 个 256 字节步进的对象至少占 9 个位号（乘移
+        // 散列下这一列实测 11 个；按地址低位取号只有 4 个）。
+        let mut seen = [false; 64];
+        for i in 0..16usize {
+            seen[obj_bit(0x4000_0000usize + i * 0x100) as usize] = true;
+        }
+        assert!(seen.iter().filter(|b| **b).count() >= 9, "16 个相邻对象同位过多");
+    }
+
+    #[test]
+    fn test_holder_hits_scan_clustered_heap_rejects_most() {
+        // 成簇堆上的预筛：表持有 200 个 32 字节步进的相邻对象，键是另一段
+        // 成簇地址里的 8 个相邻对象（都不在表里）。结果须为 0（与逐键判定
+        // 一致）；键集的位号须两两不同——位图只有 64 位，键挤在少数位上等于
+        // 把表里大半的槽放行。
+        let slots: Vec<(ObjId, Rights)> = (0..200).map(|i| (0x5000_0000usize + i * 0x20, RIGHT_RECV)).collect();
+        let keys: Vec<(ObjId, Rights)> = (0..8).map(|i| (0x6000_0000usize + i * 0x20, RIGHT_RECV)).collect();
+        assert_eq!(holder_hits_scan(slots.iter().copied(), &keys), 0);
+        let mut bits = [false; 64];
+        for (o, _) in &keys {
+            bits[obj_bit(*o) as usize] = true;
+        }
+        assert_eq!(bits.iter().filter(|b| **b).count(), keys.len(), "8 个相邻键的位号须两两不同");
+    }
+
+    #[test]
+    fn test_edge_build_table_major_matches_nested_scan() {
+        let mut rng = Rng(0x1234_5678_8765_4321);
+        let (mut saw_overflow, mut saw_empty, mut saw_uncapped) = (0usize, 0usize, 0usize);
+        for trial in 0..4000usize {
+            let n_tables = 1 + rng.below(5) as usize;
+            let tables: Vec<HolderFace> = (0..n_tables)
+                .map(|_| {
+                    let pairs: Vec<(ObjId, Rights)> = (0..rng.below(14))
+                        .map(|_| (pool_obj(rng.below(40)), rng.below(4) << 8))
+                        .collect();
+                    HolderFace::from_pairs(&pairs)
+                })
+                .collect();
+            let cand_tables: Vec<u8> = (0..rng.below(30))
+                .map(|_| rng.below(n_tables as u64) as u8)
+                .collect();
+            let donors: Vec<(ObjId, Rights)> = (0..rng.below(12))
+                .map(|_| {
+                    let need = match rng.below(3) {
+                        0 => RIGHT_RECV,
+                        1 => RIGHT_SEND,
+                        _ => RIGHT_RECV | RIGHT_SEND,
+                    };
+                    (pool_obj(rng.below(40)), need)
+                })
+                .collect();
+            let hits: Vec<u64> = tables
+                .iter()
+                .map(|t| holder_hits_scan(t.slots.iter().copied(), &donors))
+                .collect();
+            // 参照：原嵌套扫描（外捐赠者、内候选者、逐候选者整表 holder_has）。
+            let mut want: Vec<(u8, u16)> = Vec::new();
+            for (d, (peer, need)) in donors.iter().enumerate() {
+                for (c, &t) in cand_tables.iter().enumerate() {
+                    if tables[t as usize].holder_has(*peer, *need) {
+                        want.push((d as u8, c as u16));
+                    }
+                }
+            }
+            // 帽取 0 到 边数+2：恒含「恰溢出」「恰不溢出」两沿与帽零。
+            let cap = rng.below(want.len() as u64 + 3) as usize;
+            let mut out = vec![(0u8, 0u16); cap];
+            match edge_build_table_major(&cand_tables, &hits, donors.len(), &mut out) {
+                Ok(n) => {
+                    assert!(n <= cap, "trial {}", trial);
+                    assert_eq!(&out[..n], &want[..], "trial {}：边序列须逐条同序", trial);
+                    if !want.is_empty() && want.len() < cap {
+                        saw_uncapped += 1;
+                    }
+                }
+                Err(n) => {
+                    assert_eq!(n, cap, "trial {}：达帽前已写边数须恰为帽", trial);
+                    assert!(want.len() > cap, "trial {}：未溢出却报溢出", trial);
+                    assert_eq!(&out[..n], &want[..n], "trial {}", trial);
+                    saw_overflow += 1;
+                }
+            }
+            if want.is_empty() {
+                saw_empty += 1;
+            }
+        }
+        assert!(
+            saw_overflow > 500 && saw_empty > 200 && saw_uncapped > 300,
+            "样本覆盖不足：溢出 {} 空 {} 不溢出 {}",
+            saw_overflow,
+            saw_empty,
+            saw_uncapped
+        );
+    }
+
+    #[test]
+    fn test_edge_build_table_major_shape() {
+        // 零捐赠者 / 零候选者：零边、不溢出（帽零也照常 Ok(0)）。
+        let mut out = [(0u8, 0u16); 2];
+        assert_eq!(edge_build_table_major(&[], &[0], 0, &mut out), Ok(0));
+        assert_eq!(edge_build_table_major(&[], &[], 3, &mut out), Ok(0));
+        assert_eq!(edge_build_table_major(&[0, 1], &[u64::MAX, 1], 64, &mut out), Err(2));
+
+        // 候选者表下标越界（调用方违约面）：按不持有处理，不 panic。
+        let mut out = [(0u8, 0u16); 4];
+        assert_eq!(edge_build_table_major(&[0, 9, 1], &[1, 1], 1, &mut out), Ok(2));
+        assert_eq!(out, [(0, 0), (0, 2), (0, 0), (0, 0)]);
     }
 }

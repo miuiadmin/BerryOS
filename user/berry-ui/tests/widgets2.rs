@@ -6,7 +6,7 @@
 //!   + `_` 臂全幅叠放 + z 序命中、Spacer 0×0 内在 + final 吃满 avail、
 //!   Divider 高 thickness 宽随父）。
 //! - **渲染**：FULL 帧逐 Cmd golden（填充序列值级 + Step 三段字形），
-//!   Check 勾双矩形 / Radio 八片环 + 内圆 / Seg active 高亮随击移段。
+//!   Check 环蒙版换主色底加勾 / Radio 环蒙版换色加内圆 / Seg active 高亮随击移段。
 //! - **交互**：Check 点击翻转两来回、Radio 置位恒派发、Step 半区加减
 //!   step（clamp 贴边零派发）、Seg 击点折段（值变才派发）——Msg 面不
 //!   劫持（Release/Click 原样交 app）。
@@ -25,7 +25,7 @@ use berry_ui::desc::{
 };
 use berry_ui::hit::PtrEvent;
 use berry_ui::layout::CrossAlign;
-use berry_ui::theme::{ACCENT, ON_SURFACE, OUTLINE, TRACK_DIM};
+use berry_ui::theme::{ACCENT, DIVIDER, ON_ACCENT, ON_SURFACE, OUTLINE, TRACK_DIM};
 use berry_ui::{NodeId, Ui, UiError, ViewKind, ViewSpec};
 
 /// 交互四件场景：Root → Col(gap 0, Stretch){Check 未勾 on_change=21,
@@ -111,6 +111,28 @@ fn fills(dl: &DisplayList) -> Vec<(i32, i32, i32, i32, Color)> {
         .collect()
 }
 
+/// 解析抗锯齿圆角填充序列：(x, y, w, h, radius, color)——复选框的选中底、单选钮的内圆。
+fn roundeds(dl: &DisplayList) -> Vec<(i32, i32, i32, i32, u32, Color)> {
+    dl.iter()
+        .filter_map(|c| match c {
+            Cmd::FillRectRoundedA { rect, radius, color, .. } => {
+                Some((rect.x, rect.y, rect.w, rect.h, *radius, *color))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// 符号蒙版着色序列：(w, h, x, y, color)——复选框的环与勾、单选钮的环（恒 24×24）。
+fn masks(dl: &DisplayList) -> Vec<(u32, u32, i32, i32, Color)> {
+    dl.iter()
+        .filter_map(|c| match c {
+            Cmd::FillMask { mask, x, y, color, .. } => Some((mask.w, mask.h, *x, *y, *color)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// GlyphRun 字形抽取：(ch, x, y)。
 fn glyphs(dl: &DisplayList) -> Vec<(u8, i32, i32)> {
     let mut out = Vec::new();
@@ -151,26 +173,11 @@ fn four_interactives_layout_intrinsic_and_paint_golden() {
 
     let dl = paint_full(&mut ui);
 
-    // 填充序列逐值对拍（画家序：Check 框 4 → Radio 环 8 → Step 底+双隔
-    // 线 → Seg 底+active+双隔线）。
+    // 填充序列逐值对拍（画家序：Step 底+双隔线 → Seg 底+active+双隔线）。
     let f = fills(&dl);
     assert_eq!(
         f,
         vec![
-            // Check 未勾方框（OUTLINE 描边四片，t=2）
-            (0, 0, 24, 2, OUTLINE),
-            (0, 22, 24, 2, OUTLINE),
-            (0, 2, 2, 20, OUTLINE),
-            (22, 2, 2, 20, OUTLINE),
-            // Radio 未选八片环（OUTLINE：上下/左右直段 + 四角块）
-            (4, 24, 16, 3, OUTLINE),
-            (4, 45, 16, 3, OUTLINE),
-            (0, 28, 3, 16, OUTLINE),
-            (21, 28, 3, 16, OUTLINE),
-            (2, 26, 3, 3, OUTLINE),
-            (19, 26, 3, 3, OUTLINE),
-            (2, 43, 3, 3, OUTLINE),
-            (19, 43, 3, 3, OUTLINE),
             // Step：底 + 左右区带分隔线（区带 36，隔线钉界内侧）
             (0, 48, 120, 36, TRACK_DIM),
             (34, 48, 2, 36, OUTLINE),
@@ -181,8 +188,15 @@ fn four_interactives_layout_intrinsic_and_paint_golden() {
             (79, 84, 2, 36, OUTLINE),
             (159, 84, 2, 36, OUTLINE),
         ],
-        "填充序列值级（固定色板 + 原语组合）"
+        "矩形填充序列值级（固定色板 + 原语组合）"
     );
+    // 符号蒙版着色序列逐值对拍（画家序：Check 的环 → Radio 的环），都着描边色。
+    assert_eq!(
+        masks(&dl),
+        vec![(24, 24, 0, 0, OUTLINE), (24, 24, 0, 24, OUTLINE)],
+        "Check 未选的环与 Radio 未选的环是 24×24 的符号蒙版"
+    );
+    assert!(roundeds(&dl).is_empty(), "未选的 Check 与 Radio 没有圆角填充");
 
     // Step 三段字形：'-' 区带 [0,36) 居中 x=14；值 5 中段 [36,84) 居中
     // x=56；'+' 区带 [84,120) 居中 x=98；y = 48+(36-16)/2 = 58。
@@ -192,13 +206,15 @@ fn four_interactives_layout_intrinsic_and_paint_golden() {
         "三段字形区带居中"
     );
 
-    // 尾 Present + 首命令 = Check 框顶（发射序前序钉板）。
+    // 尾 Present + 首命令 = Check 的环（发射序前序钉板）。
     let cmds: Vec<&Cmd> = dl.iter().collect();
-    assert_eq!(cmds.len(), 23, "4 Check + 8 Radio + 5 Step + 4 Seg + Present");
+    assert_eq!(cmds.len(), 13, "1 Check + 1 Radio + 6 Step（3 填充 + 3 字形段）+ 4 Seg + Present");
     assert!(matches!(cmds.last(), Some(Cmd::Present { .. })));
     match cmds[0] {
-        Cmd::FillRect { paint, .. } => assert_eq!(paint.color, OUTLINE),
-        other => panic!("cmd0 应为 Check 框顶 FillRect，实为 {other:?}"),
+        Cmd::FillMask { mask, color, .. } => {
+            assert_eq!((*color, mask.w, mask.h), (OUTLINE, 24, 24));
+        }
+        other => panic!("cmd0 应为 Check 环的 FillMask，实为 {other:?}"),
     }
     // Step 字形前景 = ON_SURFACE（TRACK_DIM 底上）。
     for c in cmds.iter() {
@@ -245,14 +261,14 @@ fn check_click_flips_checked_and_fires_on_change() {
         "Click → 翻转 + on_change(checked=1)"
     );
 
-    // 视觉随翻转：框描边 OUTLINE → ACCENT + 双矩形勾。
+    // 视觉随翻转：描边色的环 → ACCENT 圆角底 + 主色底上的勾。
     let mut scr = [GlyphPos { ch: 0, x: 0, y: 0 }; 16];
     let mut enc = CommandEncoder::new();
     ui.paint(&mut scr, &mut enc);
-    let f = fills(&enc.finish());
-    assert!(f.contains(&(5, 12, 4, 4, ACCENT)), "勾短臂：{f:?}");
-    assert!(f.contains(&(8, 6, 3, 9, ACCENT)), "勾长臂：{f:?}");
-    assert!(!f.iter().any(|&(_, _, _, _, c)| c == OUTLINE), "未选灰不再出现");
+    let dl = enc.finish();
+    assert!(roundeds(&dl).contains(&(0, 0, 24, 24, 5, ACCENT)), "选中底：{:?}", roundeds(&dl));
+    assert!(masks(&dl).contains(&(24, 24, 0, 0, ON_ACCENT)), "勾：{:?}", masks(&dl));
+    assert!(!masks(&dl).iter().any(|&(_, _, _, _, c)| c == OUTLINE), "未选灰的环不再出现");
 
     // 第二击：true → false（事件 value=0，勾消框灰还原）。
     pump_one(&mut ui, PHASE_DOWN, 12, 12, 3_000_000);
@@ -266,9 +282,12 @@ fn check_click_flips_checked_and_fires_on_change() {
     let mut scr = [GlyphPos { ch: 0, x: 0, y: 0 }; 16];
     let mut enc = CommandEncoder::new();
     ui.paint(&mut scr, &mut enc);
-    let f = fills(&enc.finish());
-    assert!(f.contains(&(0, 0, 24, 2, OUTLINE)), "框灰还原：{f:?}");
-    assert!(!f.iter().any(|&(_, _, _, _, c)| c == ACCENT), "勾不再出现");
+    let dl = enc.finish();
+    assert!(masks(&dl).contains(&(24, 24, 0, 0, OUTLINE)), "环灰还原：{:?}", masks(&dl));
+    assert!(
+        !roundeds(&dl).iter().any(|&(_, _, _, _, _, c)| c == ACCENT) && !masks(&dl).iter().any(|&(_, _, _, _, c)| c == ON_ACCENT),
+        "底与勾不再出现"
+    );
 
     assert!(ui.take_events().is_empty(), "take 语义：取走即清");
     assert_eq!(ui.lost_widget_events(), 0);
@@ -308,15 +327,13 @@ fn radio_click_selects_and_fires_on_change() {
         "Click → 置 selected + on_change(1)"
     );
 
-    // 视觉：环 ACCENT + 内圆八角三片（d/2=12 居中 (6,6)）。
+    // 视觉：环换 ACCENT（符号蒙版）+ 内圆是 12×12 的圆（d/2=12 居中 (6,6)）。
     let mut scr = [GlyphPos { ch: 0, x: 0, y: 0 }; 16];
     let mut enc = CommandEncoder::new();
     ui.paint(&mut scr, &mut enc);
-    let f = fills(&enc.finish());
-    assert!(f.contains(&(4, 0, 16, 3, ACCENT)), "选中环 ACCENT：{f:?}");
-    assert!(f.contains(&(9, 6, 6, 4, ACCENT)), "内圆顶片");
-    assert!(f.contains(&(6, 10, 12, 4, ACCENT)), "内圆中片");
-    assert!(f.contains(&(9, 14, 6, 4, ACCENT)), "内圆底片");
+    let dl = enc.finish();
+    assert!(masks(&dl).contains(&(24, 24, 0, 0, ACCENT)), "选中环 ACCENT：{:?}", masks(&dl));
+    assert!(roundeds(&dl).contains(&(6, 6, 12, 12, 6, ACCENT)), "内圆：{:?}", roundeds(&dl));
 
     // 已选再击：仍派发（置位恒派发——组互斥裁决在 app 面）。
     pump_one(&mut ui, PHASE_DOWN, 12, 12, 3_000_000);
@@ -546,7 +563,7 @@ fn stack_spacer_divider_layout_semantics() {
         .unwrap();
     ui.layout();
     assert_eq!(ui.bounds(sp).unwrap(), RectI::new(4, 4, 312, 232), "Spacer 吃满 Pad 内余幅");
-    // Col 游标下随主轴内在 0 折叠（flex 权重分配挂后续布局刀——占位不占位）。
+    // 带弹性子的列自己不定高时吃满分配域：Spacer 吃掉纵向余量。
     let col = ui
         .add(
             root,
@@ -574,10 +591,10 @@ fn stack_spacer_divider_layout_semantics() {
         )
         .unwrap();
     ui.layout();
-    // col = Root 直子（`_` 臂同位 (0,0)——与 pad 叠放）；Spacer 主轴零占
-    // （flex 权重分配挂后续布局刀——占位不占位）。
-    assert_eq!(ui.bounds(sp2).unwrap(), RectI::new(0, 0, 0, 0), "Spacer 内在 0×0（主轴零占）");
-    assert_eq!(ui.bounds(r3).unwrap(), RectI::new(0, 0, 10, 10), "后续子游标零推进");
+    // col = Root 直子（`_` 臂同位 (0,0) 全幅给——与 pad 叠放）；Spacer 主轴
+    // = 余量 240 − 10 = 230（十字轴 Start → 宽 0），后续子被推到底。
+    assert_eq!(ui.bounds(sp2).unwrap(), RectI::new(0, 0, 0, 230), "Spacer 主轴 = 纵向余量");
+    assert_eq!(ui.bounds(r3).unwrap(), RectI::new(0, 230, 10, 10), "后续子被推到底部");
 
     // —— Divider：高 thickness 宽随父 + inset 留白 ——
     let mut ui = Ui::<64>::new(320, 240);
@@ -628,7 +645,7 @@ fn stack_spacer_divider_layout_semantics() {
     // 渲染：单 fill_rect 带 inset（x=10、w=320-10-20=290）。
     let dl = paint_full(&mut ui);
     assert!(
-        fills(&dl).contains(&(10, 100, 290, 4, OUTLINE)),
+        fills(&dl).contains(&(10, 100, 290, 4, DIVIDER)),
         "Divider 单线带 inset：{:?}",
         fills(&dl)
     );
@@ -644,12 +661,14 @@ fn set_props_updates_five_kinds_and_rejects_bad_values() {
     ui.wake(0);
     let _ = paint_full(&mut ui); // 结账基线（damage 清面）
 
-    // —— Check：checked 变 → 框 ACCENT + 双矩形勾（纯绘面）——
+    // —— Check：checked 变 → ACCENT 圆角底 + 勾（纯绘面）——
     ui.set_props(chk, Props::Check(CheckProps { checked: true, on_change: 21 })).unwrap();
     let mut scr = [GlyphPos { ch: 0, x: 0, y: 0 }; 16];
     let mut enc = CommandEncoder::new();
     ui.paint(&mut scr, &mut enc);
-    assert!(fills(&enc.finish()).contains(&(5, 12, 4, 4, ACCENT)), "checked → 勾现");
+    let dl = enc.finish();
+    assert!(roundeds(&dl).contains(&(0, 0, 24, 24, 5, ACCENT)), "checked → 底现");
+    assert!(masks(&dl).contains(&(24, 24, 0, 0, ON_ACCENT)), "checked → 勾现");
 
     // —— Radio：selected 变 → 环 ACCENT + 内圆 ——
     ui.set_props(rad, Props::Radio(RadioProps { selected: true, group: 3, on_change: 22 }))
@@ -657,7 +676,7 @@ fn set_props_updates_five_kinds_and_rejects_bad_values() {
     let mut scr = [GlyphPos { ch: 0, x: 0, y: 0 }; 16];
     let mut enc = CommandEncoder::new();
     ui.paint(&mut scr, &mut enc);
-    assert!(fills(&enc.finish()).contains(&(6, 34, 12, 4, ACCENT)), "selected → 内圆中片");
+    assert!(roundeds(&enc.finish()).contains(&(6, 30, 12, 12, 6, ACCENT)), "selected → 内圆");
 
     // —— Step：value 9 → 字形 '9'（纯绘面，无重排）——
     ui.set_props(stp, Props::Step(StepProps { value: 9, min: 0, max: 10, step: 3, on_change: 23 }))
@@ -677,17 +696,14 @@ fn set_props_updates_five_kinds_and_rejects_bad_values() {
     ui.layout();
     assert_eq!(ui.bounds(seg).unwrap(), RectI::new(0, 84, 320, 36), "段数 4 → 4×80 宽");
 
-    // —— 同值 set_props：几何等价 → 零重测（双面分录——首批同形）：
-    // A 面 props_geom_equal 精确判定 → measured==0；B 面（s7）
-    // mask::props_diff 未随本批扩表——组件对落保守失配臂 → measured≥1
-    //（正确但保守，扩表面挂 S7 后续刀）。
+    // —— 同值 set_props：零重测（两面同律）：A 面 props_geom_equal 判几何等价 →
+    // 同界重绘；B 面（s7）props_diff 补了 Check 行（2026-12-10）→ 同值得空
+    // 掩码、零操作。此前 s7 面落保守失配臂重排（measured≥1，「保守臂（文档化）」），
+    // 随补行收掉。
     ui.layout(); // 先结账
     ui.set_props(chk, Props::Check(CheckProps { checked: true, on_change: 21 })).unwrap();
     let st = ui.layout();
-    #[cfg(not(feature = "s7"))]
     assert_eq!(st.measured, 0, "纯绘值变零重测（Measure 保留）");
-    #[cfg(feature = "s7")]
-    assert!(st.measured >= 1, "s7 面保守臂重排（props_diff 未扩表——文档化）");
 
     // —— Divider：thickness 几何面 / inset 纯绘面 ——
     let root = ui.root();
@@ -722,10 +738,9 @@ fn set_props_updates_five_kinds_and_rejects_bad_values() {
     ui.set_props(dv, Props::Divider(DividerProps { thickness: 6, inset_start: 30, inset_end: 30 }))
         .unwrap();
     let st = ui.layout();
-    #[cfg(not(feature = "s7"))]
+    // 两面同律：inset 只改画（线两端留白）不改厚度——s7 面 props_diff 补了 Divider 行
+    //（thickness → H，inset → BG），此前的「保守臂重排（文档化）」随之收掉。
     assert_eq!(st.measured, 0, "inset 纯绘面零重测");
-    #[cfg(feature = "s7")]
-    assert!(st.measured >= 1, "s7 面保守臂重排（文档化）");
 
     // —— 拒面：Step/Seg 值域（set_props + add 两口）——
     assert_eq!(

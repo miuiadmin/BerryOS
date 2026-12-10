@@ -1,10 +1,10 @@
-Type: standard
-Version: 1.2.0
-Status: superseded
-Superseded-by: [Berry设备平台-AndroidImmersiveShell-v1.3.md](Berry设备平台-AndroidImmersiveShell-v1.3.md)
-Updated: 2026-11-15
+# Berry 设备平台 OpenHarmony 式系统壳（v1.2：沉浸全屏）
 
-# Berry 设备平台 OpenHarmony 式系统壳（v1.1：沉浸全屏）
+Type: standard
+Status: superseded
+Updated: 2026-12-09
+Version: 1.2.0
+Superseded-by: iOS与鸿蒙融合液态玻璃及光场交互标准-v2.0.md
 
 ## 1. 范围
 

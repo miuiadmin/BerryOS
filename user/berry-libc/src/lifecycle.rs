@@ -22,12 +22,14 @@
 //! ## 帧发送纪律（§2.2 立法）
 //!
 //! 库代发五帧（UP/RESTORED/SAVED/RESUMED/BEAT，另 AM-1.5 WAKE 臂
-//! PROBED 回环）send 错码三分：`0` 成功；`-EBUSY` **非阻塞自旋重发**
+//! PROBED 回环）send 错码四分：`0` 成功；`-EBUSY` **非阻塞自旋重发**
 //! （满队瞬态由轮转兜底必达——**明文禁 `wait_one(lifecycle_h, ·)`**：
 //! lifecycle app 是冻结判据载体进程本身，句柄入 wait 集即全进程拒冻；
 //! 雷 2 判例对立豁免——lifecycle 通道每 app 单通道低频 8B 帧，非
 //! console 多生产者竞争面）；`-EAGAIN` send 面结构性不发生（chan send
-//! 满语义为 -EBUSY、-EAGAIN 仅 recv 空队）按不可达落死；他错 =
+//! 满语义为 -EBUSY、-EAGAIN 仅 recv 空队）按不可达落死；对端 DEAD
+//! （`-EBADSTATE`，收集端已走——通道令牌永生刀 391ba2c6 起的错误面）帧
+//! 无处可投，直接返回不 park；他错 =
 //! `lifecycle dead` loud 单行诊断后 park（失败归因双通道 D9——app 侧
 //! 诊断行 + svcmgr eco 降级行）。state VMO 写面错码**不 park**——返
 //! `LcSave::IoErr` 归调用方（幕④走零写 exit(0)，安全侧不入表）。
@@ -68,7 +70,7 @@ use berry_lifecycle::{
 };
 use berry_sys::{
     berry_channel_recv, berry_channel_send, berry_vmo_read, berry_vmo_write, BERRY_ERR_AGAIN,
-    BERRY_ERR_BUSY,
+    BERRY_ERR_BUSY, SendOutcome, classify_send,
 };
 
 use crate::c_int;
@@ -191,7 +193,7 @@ pub fn diag_line(prefix: &[u8], v: u32) {
     }
 }
 
-// —— 帧发送（三分纪律）与死亡面 ——
+// —— 帧发送（四分纪律）与死亡面 ——
 
 /// 通道面破缺收口：loud 单行诊断后 park（apptomb v0 `dead()` 的库化；
 /// park = stdout EOF 先行 + 10s 周期睡眠——trap 是 watchdog 错杀违约）。
@@ -200,7 +202,8 @@ fn dead() -> ! {
     crate::park()
 }
 
-/// 库代发一帧（帧发送纪律三分：0/-EBUSY 自旋/他错 park）。
+/// 库代发一帧（帧发送纪律四分：0 即返/-EBUSY 自旋/对端 DEAD 即返/他错
+/// park）。
 fn send_frame(tag: u8, c: u32) {
     let lc = lifecycle_h();
     let mut f = [0u8; FRAME_SZ];
@@ -214,6 +217,12 @@ fn send_frame(tag: u8, c: u32) {
             // 不可达断言（kernel channel.rs 头注：send 满语义 -EBUSY、
             // -EAGAIN 仅 recv 空队）——落死 loud 不静默。
             dead();
+        }
+        if classify_send(s) == SendOutcome::PeerGone {
+            // 对端 DEAD（收集端已走，send 得 -EBADSTATE——通道令牌永生刀
+            // 391ba2c6 起的错误面）：帧无处可投，直接返回。原落「他错 =
+            // lifecycle dead park」= 仅为丢一帧就把应用永久 park。
+            return;
         }
         if s != BERRY_ERR_BUSY {
             dead(); // 他错 = lifecycle dead park

@@ -1,0 +1,11 @@
+[package]
+name = "uubox-dispatch"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# uubox 多入口分派纯核（零依赖、宿主 0.3 秒可测——不拉 23 个上游 uu_* crate 进 test-host）。
+# 盒本体（user/bins/uu/box）经 path 依赖单源消费，并在编译期 const assert 钉死
+# 入口名表与 match 分派臂逐项同源，杜绝漂移。
+
+[dependencies]

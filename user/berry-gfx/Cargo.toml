@@ -20,3 +20,5 @@ license = "Apache-2.0"
 # 像素共识单源：glyph 快速路径与 fbcon 蜂格渲染逐字节对拍共用同一份
 # 8×16 点阵字体表（FONT 95 字形，genfbfont.py 生成勿手改）。
 berry-fbcon = { path = "../berry-fbcon" }
+# Wave 18：六维能力分级单源——把 GPU/ComputeCoupling/Effects/Screen 分级接通到图形后端 Caps。
+berry-tierface = { path = "../../tierface" }

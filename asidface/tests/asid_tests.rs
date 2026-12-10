@@ -1,6 +1,33 @@
 //! `berry-asidface` 宿主机完备性测试钉板（F0-2）。
 
-use berry_asidface::{tcr_as_config, AsidState, ASID_SHIFT, TCR_AS_BIT};
+use berry_asidface::{
+    contextidr_decode, contextidr_encode, tcr_as_config, AsidState, ASID_SHIFT,
+    CONTEXTIDR_PROCID_MASK, TCR_AS_BIT,
+};
+
+#[test]
+fn contextidr_round_trip_survives_armv8_0_procid_width() {
+    // 全部 65536 个号：按 ARMv8.0 的 PROCID 位宽（高 8 位读不回）读回后仍是原号。
+    for asid in 0..=u16::MAX {
+        let read_back = contextidr_encode(asid) & CONTEXTIDR_PROCID_MASK;
+        assert_eq!(contextidr_decode(read_back), asid, "CONTEXTIDR 环回须对 16 位号全成立");
+    }
+}
+
+#[test]
+fn contextidr_old_shift_encoding_loses_high_bits() {
+    // 判例钉：早先的 `asid << 13` 编码在 16 位号上回不来（高 5 位落进 RES0 域）——
+    // 编码律一旦退回移位形，这条与上一条同时红。
+    for asid in [0x0800u16, 0x0801, 0xF321, u16::MAX] {
+        let old = ((asid as u64) << 13) & CONTEXTIDR_PROCID_MASK;
+        assert_ne!((old >> 13) as u16, asid, "旧移位编码在号 {asid} 上必然丢高位");
+    }
+    // 8 位号两种编码等价——旧编码当初只按 8 位号论证过。
+    for asid in 0..=0x00FFu16 {
+        let old = ((asid as u64) << 13) & CONTEXTIDR_PROCID_MASK;
+        assert_eq!((old >> 13) as u16, contextidr_decode(contextidr_encode(asid)));
+    }
+}
 
 #[test]
 fn tcr_as_and_shift_law() {
@@ -94,4 +121,73 @@ fn width16_full_sweep_and_force_near_roll() {
     s.free(2);
     s.free(2);
     assert_eq!(s.active_count(), 3); // 1, 65535, 3
+}
+
+// ---- TCR_EL1.AS 接线三件（mm 总体设计第二节第 1 项）——TCG 上只有读回断言与
+// ---- 本逻辑钉板有牙：跨 255 边界的行为样本在 TCG 上无行为差异（其 TLB 不带
+// ---- ASID 标签），故这里钉的是「位宽 16 必须配 AS 位」这条接线本身。----
+
+/// 硬件 TLB 标签模型（架构语义的转述）：`TCR_EL1.AS` 为假时硬件只取 ASID 的
+/// 低 8 位作标签，为真时取 16 位。
+fn hw_tag(asid: u16, as_set: bool) -> u16 {
+    if as_set {
+        asid
+    } else {
+        asid & 0x00FF
+    }
+}
+
+#[test]
+fn tcr_as_second_element_nonzero_only_for_16bit() {
+    // 16 位机（ASIDBits=2）：第二元 = TCR_EL1.AS 位，非零。
+    let (width, tcr_as) = tcr_as_config(0x20);
+    assert_eq!(width, 16);
+    assert_ne!(tcr_as, 0, "16 位机的 TCR_EL1.AS 取值须非零");
+    assert_eq!(tcr_as, TCR_AS_BIT);
+    // 或进 TCR_EL1 时只许动 bit 36——不得带进别的字段。
+    assert_eq!(tcr_as & !TCR_AS_BIT, 0);
+    // 8 位机（ASIDBits=0）与保留值：第二元为零（AS 位清）。
+    for mmfr0 in [0x00u64, 0x10, 0xF0] {
+        let (width, tcr_as) = tcr_as_config(mmfr0);
+        assert_eq!(width, 8);
+        assert_eq!(tcr_as, 0, "8 位机的 TCR_EL1.AS 取值须为零（mmfr0={mmfr0:#x}）");
+    }
+}
+
+#[test]
+fn width16_alloc_257_without_free_yields_1_and_257() {
+    // 16 位分配器无释放连取 257 次：第 1 次得 1、第 257 次得 257（首次越过
+    // 255 边界），全程不回卷。
+    let mut s = AsidState::new(16).unwrap();
+    let mut first = None;
+    let mut at_257 = None;
+    for n in 1..=257u32 {
+        let (id, rolled) = s.alloc(&[]).expect("16 位机 257 次无释放必可分配");
+        assert!(!rolled, "第 {n} 次取号不得回卷");
+        if n == 1 {
+            first = Some(id);
+        }
+        if n == 257 {
+            at_257 = Some(id);
+        }
+    }
+    assert_eq!(first, Some(1), "16 位机首次取号须得 1");
+    assert_eq!(at_257, Some(257), "16 位机第 257 次取号须得 257");
+    assert_eq!(s.active_count(), 257);
+}
+
+#[test]
+fn hw_tag_collides_low8_only_when_as_clear() {
+    // 第 1 号与第 257 号：`as` 为假时硬件标签只取低 8 位——相撞；`as` 为真
+    // 时取 16 位——不撞。
+    let (_, as_16bit_machine) = tcr_as_config(0x20);
+    let (_, as_8bit_machine) = tcr_as_config(0x00);
+    let as_set = as_16bit_machine != 0;
+    let as_clear = as_8bit_machine != 0;
+    assert!(as_set && !as_clear, "前提：16 位机 AS 位置位、8 位机 AS 位清零");
+    assert_ne!(hw_tag(1, as_set), hw_tag(257, as_set), "16 位标签下 1 与 257 须不撞");
+    assert_eq!(hw_tag(1, as_clear), hw_tag(257, as_clear), "8 位标签下 1 与 257 须相撞");
+    // 同族：256 号的低 8 位是 0——与内核空表（ASID 0）同标签。
+    assert_eq!(hw_tag(256, as_clear), hw_tag(0, as_clear));
+    assert_ne!(hw_tag(256, as_set), hw_tag(0, as_set));
 }

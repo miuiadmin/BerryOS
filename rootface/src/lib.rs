@@ -111,5 +111,51 @@ pub fn assembly_matches(off: usize, total: usize) -> bool {
     off == total
 }
 
+// ---- 5. DTB 直入路区间门 ----
+
+/// DTB `/chosen` initrd 区间门：`start..end` 须在 RAM 窗内、不与内核
+/// 镜像重叠且不越 rootfs 总量帽。
+///
+/// 判序：`start < ram_base` / `end <= start` 拒 → `start < kernel_end`
+/// 拒 → `end > ram_top` 拒 → `end - start > TOTAL_MAX` 拒。
+pub fn initrd_span_ok(
+    start: u64,
+    end: u64,
+    ram_base: u64,
+    ram_top: u64,
+    kernel_end: u64,
+) -> bool {
+    if start < ram_base || end <= start {
+        return false;
+    }
+    if start < kernel_end {
+        return false;
+    }
+    if end > ram_top {
+        return false;
+    }
+    end - start <= TOTAL_MAX as u64
+}
+
+/// DTB 本体区间门：`pa..pa+len` 须在 RAM 窗内、非空且不与内核镜像重叠。
+///
+/// 与 [`initrd_span_ok`] 不同，本门不设总量帽——DTB 长度由
+/// `kernel/src/dtb.rs` 的 `DTB_FWCFG_MAX` 单源约束。
+pub fn dtb_span_ok(
+    pa: u64,
+    len: u64,
+    ram_base: u64,
+    ram_top: u64,
+    kernel_end: u64,
+) -> bool {
+    if pa < ram_base || len == 0 || pa < kernel_end {
+        return false;
+    }
+    match pa.checked_add(len) {
+        Some(end) => end <= ram_top,
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests;

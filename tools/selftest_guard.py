@@ -13,7 +13,7 @@ just test-host，零自动执法。此前的补漏方式是人工三轮扫描（
 selftest 而不接线，CI 直接红。
 
 扫描口径（自我钉板，见 selftest 第 1 面）：
-  1. tools/ 下 *.py / *.sh（符号链接跳过——可能指到仓外）。
+  1. tools/ 与 .agents/tools/ 下 *.py / *.sh / *.mjs（符号链接跳过——可能指到仓外）。
   2. 「有自检」判定 = 文本含字面量 --selftest 或 --self-test（argv 面实装，
      含 --selftest-split）。
   3. 「已接线」判定 = justfile 文本存在 `tools/<basename> --self*` 调用行
@@ -22,7 +22,7 @@ selftest 而不接线，CI 直接红。
 改豁免表 = 显式登记理由，不许静默（G3 探针串同哲学）。
 
 --run 执行面（2026-11-16 立，CI 层缺口收口）：判例族在 CI 侧的同款缺口
-——tools/** 是 CI-light 的触发路径，但轻道六门（docs-guard/check-docs/
+——tools/** 是 CI-light 的触发路径，但轻道当时的六门（docs-guard/check-docs/
 writable-globals/原语 grep/unsafe 台账/shvarcheck）不含任何自检真跑；
 只动 tools/*.py 的 PR 全绿合入而受影响工具的自检从未在 CI 执行过
 （「接线」只保证 justfile 有行，不保证行被执行）。--run 把接线行从
@@ -41,8 +41,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
-# 工程纪律刀阶段 4：扫描面扩 .agents/tools（修「check-docs.mjs 带自检但不在
-# 扫描面」双洞——检测器自身也受「有 selftest 必有接线」执法）。
+# 工程纪律刀阶段 4：扫描面扩 .agents/tools——检测器若带自检同样受『有 selftest 必有接线』执法
+# （Curia 2.7.0 换轨 2026-11-29 起检查器为上游原版、零自检，此面留着兜将来）。
 TOOLS_DIRS = (TOOLS, ROOT / ".agents" / "tools")
 JUSTFILE = ROOT / "justfile"
 
@@ -78,6 +78,8 @@ def scan(
     exempt_hits: list[tuple[str, str]] = []
     dirs = tools_dir if isinstance(tools_dir, (list, tuple)) else [tools_dir]
     for d in dirs:
+        if not d.is_dir():
+            continue  # 目录不在就零件（公开镜像没有 .agents/）——不许在这里崩
         for p in sorted(d.iterdir()):
             if p.is_symlink() or not p.is_file() or p.suffix not in (".py", ".sh", ".mjs"):
                 continue
@@ -114,6 +116,18 @@ def wired_lines(justfile: Path = JUSTFILE) -> list[str]:
         if WIRE_LINE_RE.search(code):
             out.append(code)
     return out
+
+
+def scanned_faces() -> list[Path]:
+    """扫描面里在场的目录（公开镜像没有 .agents/tools，那一面就不在）。"""
+    return [d for d in TOOLS_DIRS if d.is_dir()]
+
+
+def scanned_count() -> int:
+    """汇总行里的「N 件扫描」。目录不在的那一面记零——此前这里是现数一遍 iterdir，恰在「全过」那一支上崩：
+    镜像里只要有没接线的件就走失败支、不崩，镜像越干净越崩（2026-12-01 给同步脚本加镜像自洽核验时抓出）。"""
+    return sum(1 for d in scanned_faces() for p in d.iterdir()
+               if p.suffix in (".py", ".sh", ".mjs") and p.is_file() and not p.is_symlink())
 
 
 def resolve_bash() -> str:
@@ -175,8 +189,9 @@ def main(argv: list[str]) -> int:
                 file=sys.stderr,
             )
         return 1
+    faces = " + ".join("tools" if d == TOOLS else ".agents/tools" for d in scanned_faces())
     print(
-        f"selftest_guard: PASS（{sum(1 for d in TOOLS_DIRS for p in d.iterdir() if p.suffix in ('.py', '.sh', '.mjs') and p.is_file() and not p.is_symlink())} 件扫描（tools + .agents/tools），"
+        f"selftest_guard: PASS（{scanned_count()} 件扫描（{faces}），"
         f"{len(exempt)} 豁免，0 漏接线）"
     )
     return 0
@@ -345,6 +360,32 @@ def selftest() -> int:
         expanded.startswith(b) and "tools/c.sh --selftest" in expanded,
         expanded,
     )
+
+    # S10 扫描面缺一角（公开镜像没有 .agents/）：扫描照常、汇总照常、通过分支不崩（2026-12-01）。
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        (tdp / "tools").mkdir()
+        (tdp / "tools" / "wired.py").write_text("x --selftest\n", encoding="utf-8")
+        (tdp / "justfile").write_text("t:\n    python3 tools/wired.py --selftest\n", encoding="utf-8")
+        faces = (tdp / "tools", tdp / ".agents" / "tools")
+        try:
+            got = scan(tools_dir=faces, justfile=tdp / "justfile")
+            check("S10 扫描面缺 .agents/tools 时扫描照常", got == ([], []), repr(got))
+        except OSError as e:
+            check("S10 扫描面缺 .agents/tools 时扫描照常", False, f"崩了：{type(e).__name__} {e}")
+        try:
+            n = sum(1 for d in [f for f in faces if f.is_dir()] for p in d.iterdir()
+                    if p.suffix in (".py", ".sh", ".mjs") and p.is_file() and not p.is_symlink())
+            check("S10 缺一角时件数只数在场的那一面", n == 1, str(n))
+        except OSError as e:
+            check("S10 缺一角时件数只数在场的那一面", False, f"崩了：{type(e).__name__} {e}")
+        # 端到端：把本件自己放进一棵没有 .agents/ 的小树（justfile 里有它的接线行），不带参数跑——必须走通过支、退 0
+        (tdp / "tools" / "selftest_guard.py").write_text(Path(__file__).read_text(encoding="utf-8"), encoding="utf-8")
+        (tdp / "justfile").write_text("t:\n    python3 tools/wired.py --selftest\n    python3 tools/selftest_guard.py --selftest\n", encoding="utf-8")
+        r = subprocess.run([sys.executable, str(tdp / "tools" / "selftest_guard.py")], capture_output=True, text=True)
+        out = (r.stdout or "") + (r.stderr or "")
+        check("S10 没有 .agents/ 的树上走通过支：退 0 且印汇总", r.returncode == 0 and "PASS（2 件扫描（tools）" in out and "Traceback" not in out,
+              f"rc={r.returncode} {out.strip()[-200:]}")
 
     print(
         f"\nselftest_guard selftest: {'PASS' if not fails else 'FAIL'}"

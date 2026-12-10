@@ -106,6 +106,7 @@ fn text_none_bg_press_sets_and_release_removes() {
                         fg: Color { r: 9, g: 9, b: 9 },
                         bg: None,
                         scale: FontSize::S8x16,
+                        px_size: 0,
                     },
                     text: TextBuf::new(b"AB").unwrap(), // 16×16 @ (0,0)
                 }),

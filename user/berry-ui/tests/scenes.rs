@@ -16,10 +16,11 @@
 //!   双 Button]]——z 序（Card 盖底）、模态（全幅弹层容器吞命中）、
 //!   remove(弹层) 关闭后底层恢复可达。
 //!
-//! 已知组件组合限制（本文件实测钉板，非猜测）：
-//! 1. **Spacer 是 0×0 占位**（flex 权重分配挂后续布局刀）——Row 里
-//!    Spacer 不推位，尾件贴着前件；真实 settings app 与本测试场景 1
-//!    均用「定宽占位 Col」代位（见 `spacer_noop_in_row`）。
+//! 组件组合限制（本文件实测钉板，非猜测）：
+//! 1. **Spacer（flex > 0）吃 Row/Col 的主轴余量**（2026-12-02 起；规则全集
+//!    见 `tests/flex.rs`）——定宽行里尾件被推到行尾（见
+//!    `spacer_flex_pushes_tail_to_row_end`）。场景 1 的设置页仍用「定宽占位
+//!    Col」（值列右对齐的算式是那一页自己的事）。
 //! 2. **Scroll/List 是「随父填充」容器**：Col 主轴给子的可用高 = 子
 //!    内在高——竖排 [AppBar, Scroll, TabBar] 时 Scroll 取 content_height
 //!    整高（不吃「剩余高」），TabBar 被推出视口（见
@@ -61,10 +62,10 @@ use berry_ui::hit::PtrEvent;
 use berry_ui::layout::CrossAlign;
 use berry_ui::metrics::IconSource;
 use berry_ui::theme::{
-    ACCENT, CARD_BG, CARD_SHADOW, KNOB, ON_ACCENT, OUTLINE, TABS_BG, TABS_INDICATOR, TRACK_DIM,
+    ACCENT, CARD_BG, CARD_SHADOW, DIVIDER, KNOB, ON_ACCENT, OUTLINE, TABS_BG, TABS_INDICATOR, TRACK_DIM,
     TRACK_OFF,
 };
-use berry_ui::theme::{BG_PAGE, FONT_PRIMARY, FONT_SECONDARY};
+use berry_ui::theme::{BG_COMP, BG_PAGE, FONT_PRIMARY, FONT_SECONDARY};
 use berry_ui::{NodeId, UiMain, ViewKind, ViewSpec};
 
 // ---------- 事件 ID 面（props on_* 携载——take_events 消费锚） ----------
@@ -89,7 +90,7 @@ fn text_spec(bytes: &[u8], fg: Color, scale: FontSize) -> ViewSpec {
     vspec(
         ViewKind::Text,
         Props::Text(TextProps {
-            style: TextStyle { fg, bg: None, scale },
+            style: TextStyle { fg, bg: None, scale, px_size: 0 },
             text: TextBuf::new(bytes).unwrap(),
         }),
     )
@@ -244,14 +245,36 @@ fn fills(dl: &[Cmd]) -> Vec<(i32, i32, i32, i32, Color)> {
         .collect()
 }
 
+/// 解析抗锯齿圆角填充序列：(x, y, w, h, radius, color)——开关的轨与手柄、滑块。
+fn rounded_a(dl: &[Cmd]) -> Vec<(i32, i32, i32, i32, u32, Color)> {
+    dl.iter()
+        .filter_map(|c| match c {
+            Cmd::FillRectRoundedA { rect, radius, color, .. } => {
+                Some((rect.x, rect.y, rect.w, rect.h, *radius, *color))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// 符号蒙版着色序列：(w, h, x, y, color)——复选框的环与勾。
+fn mask_fills(dl: &[Cmd]) -> Vec<(u32, u32, i32, i32, Color)> {
+    dl.iter()
+        .filter_map(|c| match c {
+            Cmd::FillMask { mask, x, y, color, .. } => Some((mask.w, mask.h, *x, *y, *color)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// 圆角填充计数（Chip/Card 走 FillRectRounded——真圆角档）。
 fn rounded_count(dl: &[Cmd]) -> usize {
     dl.iter().filter(|c| matches!(c, Cmd::FillRectRounded { .. })).count()
 }
 
-// —— 真圆角档（XA opt-in）切换串行化：进程级开关 + 还原守卫（paint.rs
-//    测试面同形——集成测试本地单源）。Cmd 流断言的三测全程序持锁（其
-//    余测试的像素探针均取内点，两档等值——锁外安全）。 ——
+// —— 真圆角档切换串行化：进程级开关 + 还原守卫（paint.rs 测试面同形
+//    ——集成测试本地单源）。Cmd 流断言的测试全程序持锁（其余测试的像素
+//    探针均取内点，两档等值——锁外安全）。 ——
 static CORNER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct CornerRestore(bool);
@@ -261,14 +284,14 @@ impl Drop for CornerRestore {
     }
 }
 
-/// Cmd 流断言测试的全程序串行守卫（保证期间档位恒默认直角）。
+/// Cmd 流断言测试的全程序串行守卫（保证期间档位不被别的测试翻动）。
 fn corner_guard() -> std::sync::MutexGuard<'static, ()> {
     CORNER_LOCK.lock().unwrap()
 }
 
-/// 真圆角档开档（须已持 corner_guard；Drop 还原）。
-fn true_corners_on() -> CornerRestore {
-    CornerRestore(berry_ui::paint::set_true_corners(true))
+/// 真圆角档关档——回落直角近似（须已持 corner_guard；Drop 还原）。
+fn true_corners_off() -> CornerRestore {
+    CornerRestore(berry_ui::paint::set_true_corners(false))
 }
 
 /// 两矩形是否重叠（半开区间）。
@@ -322,9 +345,9 @@ static SCENE_ICONS: SceneIcons = SceneIcons;
 // 前置：组合限制钉板（场景构建里绕开的坑，先单独实测立此存照）
 // ============================================================
 
-/// 限制 1：Spacer 在 Row 里 0×0 不推位（flex 分配挂后续布局刀）。
+/// 限制 1（已修）：Spacer flex=1 在定宽行里吃掉余量，尾件被推到行尾。
 #[test]
-fn spacer_noop_in_row() {
+fn spacer_flex_pushes_tail_to_row_end() {
     let mut ui = UiMain::new(320, 64);
     let root = ui.root();
     let r = ui.add(root, row_spec(8, Some(320), Some(32), CrossAlign::Center)).unwrap();
@@ -340,11 +363,11 @@ fn spacer_noop_in_row() {
         )
         .unwrap();
     ui.layout();
-    // Text 5×16 = 80 宽；Spacer 0×0（占一个子位、吃两侧 gap 但不占宽）；
-    // Toggle 紧贴 Text（x = 80 + 2×gap = 96），不在行尾 320−52 = 268。
+    // Text 5×16 = 80 宽；余量 = 320 − 80 − 52 − 2×gap = 172 全给 Spacer
+    // （十字轴 Center：0 高折 y=16）；Toggle 钉在行尾 320 − 52 = 268。
     assert_eq!(ui.bounds(lb).unwrap(), RectI::new(0, 0, 80, 32));
-    assert_eq!(ui.bounds(sp).unwrap(), RectI::new(88, 16, 0, 0), "Spacer 0×0 占位（Center 折 y=16）");
-    assert_eq!(ui.bounds(tog).unwrap(), RectI::new(96, 0, 52, 32), "Toggle 贴 Text（Spacer 未推位）");
+    assert_eq!(ui.bounds(sp).unwrap(), RectI::new(88, 16, 172, 0), "Spacer = 余量（Center 折 y=16）");
+    assert_eq!(ui.bounds(tog).unwrap(), RectI::new(268, 0, 52, 32), "Toggle 钉在行尾");
 }
 
 /// 限制 3 回归钉板（已修）：List 直接挂行子按 y = i×item_height 排列、
@@ -597,17 +620,18 @@ fn scene1_settings_paint_ops_complete() {
     let save_g: Vec<u8> = g.iter().filter(|&(_, _, y)| *y == 374).map(|&(c, _, _)| c).collect();
     assert_eq!(save_g, b"Save".to_vec(), "按钮标签居中（y = 358+(48−16)/2 = 374）");
 
-    let f = fills(&dl);
-    // Toggle 轨中段（两行关轨灰）。
-    assert!(f.contains(&(438, 57, 32, 32, TRACK_OFF)), "Wi-Fi Toggle 关轨中段");
-    assert!(f.contains(&(438, 101, 32, 32, TRACK_OFF)), "Bluetooth Toggle 关轨中段");
-    // Slider 轨 + 750‰ 填充（圆心 x = 234+135 = 369 → 填充宽 145）。
-    assert!(f.contains(&(224, 165, 200, 4, TRACK_DIM)), "Slider 底轨");
-    assert!(f.contains(&(224, 165, 145, 4, ACCENT)), "Slider 750‰ 填充宽 145");
-    // Check 描边（未选中灰框顶边）。
-    assert!(f.contains(&(0, 258, 24, 2, OUTLINE)), "Check[0] 框顶边");
-    assert!(f.contains(&(0, 322, 24, 2, OUTLINE)), "Check[2] 框顶边");
-    assert!(f.contains(&(0, 358, 64, 48, ACCENT)), "Save Filled 底");
+    let r = rounded_a(&dl);
+    let m = mask_fills(&dl);
+    // Toggle 轨（两行关轨灰的胶囊，r=h/2）。
+    assert!(r.contains(&(428, 57, 52, 32, 16, TRACK_OFF)), "Wi-Fi Toggle 关轨胶囊");
+    assert!(r.contains(&(428, 101, 52, 32, 16, TRACK_OFF)), "Bluetooth Toggle 关轨胶囊");
+    // Slider 圆头条轨 + 750‰ 填充（圆心 x = 234+135 = 369 → 填充宽 145）。
+    assert!(r.contains(&(224, 165, 200, 4, 2, TRACK_DIM)), "Slider 底轨");
+    assert!(r.contains(&(224, 165, 145, 4, 2, ACCENT)), "Slider 750‰ 填充宽 145");
+    // Check 的环（未选中的描边色符号蒙版）。
+    assert!(m.contains(&(24, 24, 0, 258, OUTLINE)), "Check[0] 环");
+    assert!(m.contains(&(24, 24, 0, 322, OUTLINE)), "Check[2] 环");
+    assert!(r.contains(&(0, 358, 64, 48, 24, ACCENT)), "Save Filled 胶囊底");
     // 按钮白字前景（ON_ACCENT）在册。
     assert!(
         dl.iter().any(|c| matches!(c, Cmd::DrawGlyphRun { run } if run.fg == ON_ACCENT)),
@@ -615,7 +639,7 @@ fn scene1_settings_paint_ops_complete() {
     );
 
     // —— 帧缓冲像素探针 ——
-    assert_eq!(px(&fb, 480, 240, 44), rgb(OUTLINE), "分隔线 1px 线");
+    assert_eq!(px(&fb, 480, 240, 44), rgb(DIVIDER), "分隔线 1px 线（分隔线令牌）");
     assert_eq!(px(&fb, 480, 444, 73), rgb(KNOB), "Toggle 关位滑块白（圆心 428+16）");
     assert_eq!(px(&fb, 480, 350, 167), rgb(ACCENT), "Slider 750‰ 填充内");
     assert_eq!(px(&fb, 480, 12, 270), rgb(BG_PAGE), "未选中 Check 内透页底");
@@ -947,7 +971,7 @@ fn scene2_detail_paint_ops_complete() {
     assert_eq!(px(&fb, 360, 5, 3), (0x1A, 0x1A, 0x1A), "返回箭头像素（Icon 供件）");
     assert_eq!(px(&fb, 360, 60, 600), rgb(TABS_BG));
     assert_eq!(px(&fb, 360, 60, 638), rgb(TABS_INDICATOR));
-    assert_eq!(px(&fb, 360, 180, 20), rgb(OUTLINE), "AppBar 下沿分隔线（y=20）");
+    assert_eq!(px(&fb, 360, 180, 20), rgb(DIVIDER), "AppBar 下沿分隔线（y=20，分隔线令牌）");
 
     // —— 滚到底（offset 636）：Card/Chip/Progress 进视口 ——
     ui.set_props(s.scroll, Props::Scroll(ScrollProps { content_height: 1276, offset_y: 636 }))
@@ -955,18 +979,17 @@ fn scene2_detail_paint_ops_complete() {
     ui.layout();
     assert!(!ui.damage().is_empty(), "滚动产生脏区");
     let (fb2, _) = render_fb(&mut ui, 360, 640);
-    let f2 = fills(&dl_of(&mut ui));
-    // 默认直角档：Card 阴影整界 + 面底右下内缩 2（elev 1 × step 2），
-    // Chip 双底直角 FillRect。
-    assert!(f2.contains(&(0, 464, 360, 96, CARD_SHADOW)), "Card 阴影（整界）");
-    assert!(f2.contains(&(0, 464, 358, 94, CARD_BG)), "Card 面（内缩 2）");
-    assert!(f2.contains(&(0, 528, 48, 32, TRACK_DIM)), "Chip1 未选中灰底");
-    assert!(f2.contains(&(56, 528, 48, 32, TRACK_DIM)), "Chip2 未选中灰底");
-    // 真圆角档（XA opt-in）：同面走 FillRectRounded。
+    // 缺省圆角档：Card 阴影 + 面（面底右下内缩 2——elev 1 × step 2）与
+    // Chip 双底都走 FillRectRounded。
+    assert_eq!(rounded_count(&dl_of(&mut ui)), 4, "Card 阴影+面 + Chip×2 FillRectRounded");
+    // 关档回落直角：同面走 FillRect。
     {
-        let _restore = true_corners_on();
-        let dl3 = dl_of(&mut ui);
-        assert_eq!(rounded_count(&dl3), 4, "Card 阴影+面 + Chip×2 FillRectRounded");
+        let _restore = true_corners_off();
+        let f2 = fills(&dl_of(&mut ui));
+        assert!(f2.contains(&(0, 464, 360, 96, CARD_SHADOW)), "Card 阴影（整界）");
+        assert!(f2.contains(&(0, 464, 358, 94, CARD_BG)), "Card 面（内缩 2）");
+        assert!(f2.contains(&(0, 528, 48, 32, TRACK_DIM)), "Chip1 未选中灰底");
+        assert!(f2.contains(&(56, 528, 48, 32, TRACK_DIM)), "Chip2 未选中灰底");
     }
     // Card 细节文本在册（标题 y = 464）。
     let g2 = glyphs(&dl_of(&mut ui));
@@ -1133,29 +1156,32 @@ fn scene3_dialog_layout_and_paint() {
     let _guard = corner_guard();
     let (fb, rep) = render_fb(&mut ui, 320, 480);
     assert!(rep.cmds > 0 && rep.drawn_px > 0);
-    // 默认直角档：Card 阴影整界 + 面底右下内缩 4（elev 2 × step 2）。
-    let f = fills(&dl_of(&mut ui));
-    assert!(f.contains(&(74, 120, 172, 76, CARD_SHADOW)), "Card 阴影（整界）");
-    assert!(f.contains(&(74, 120, 168, 72, CARD_BG)), "Card 面（内缩 4）");
-    // 真圆角档（XA opt-in）：同一双底走 FillRectRounded。
+    // 缺省圆角档：Card 阴影 + 面底（右下内缩 4——elev 2 × step 2）走
+    // FillRectRounded。
+    assert_eq!(rounded_count(&dl_of(&mut ui)), 2, "Card 阴影 + 面 FillRectRounded");
+    // 关档回落直角：同一双底走 FillRect。
     {
-        let _restore = true_corners_on();
-        let dl_r = dl_of(&mut ui);
-        assert_eq!(rounded_count(&dl_r), 2, "Card 阴影 + 面 FillRectRounded");
+        let _restore = true_corners_off();
+        let f = fills(&dl_of(&mut ui));
+        assert!(f.contains(&(74, 120, 172, 76, CARD_SHADOW)), "Card 阴影（整界）");
+        assert!(f.contains(&(74, 120, 168, 72, CARD_BG)), "Card 面（内缩 4）");
     }
     let g = glyphs(&dl_of(&mut ui));
     // 字形面：Files 5 + 底行 4×16 + 弹层文案 17 + Cancel 6 + Delete 6 = 98。
     assert_eq!(g.len(), 98, "全树字形总数");
     let dlg_g: Vec<u8> = g.iter().filter(|&(_, _, y)| *y == 120).map(|&(c, _, _)| c).collect();
     assert_eq!(dlg_g, b"Delete this item?".to_vec(), "弹层文案在 Card 顶（y=120）");
-    let f = fills(&dl_of(&mut ui));
-    assert!(f.contains(&(166, 148, 80, 48, ACCENT)), "Delete Filled 底");
-    assert!(f.contains(&(74, 148, 80, 2, OUTLINE)), "Cancel 描边顶边");
+    // 按钮 = 胶囊（r=h/2=24）：Filled 一枚胶囊底；Outlined = 外胶囊（描边色）
+    // + 内缩 2 的内胶囊（组件面色）。
+    let r = rounded_a(&dl_of(&mut ui));
+    assert!(r.contains(&(166, 148, 80, 48, 24, ACCENT)), "Delete Filled 胶囊底：{r:?}");
+    assert!(r.contains(&(74, 148, 80, 48, 24, OUTLINE)), "Cancel 胶囊环外框：{r:?}");
+    assert!(r.contains(&(76, 150, 76, 44, 22, BG_COMP)), "Cancel 胶囊环内框：{r:?}");
     // 像素探针：Card 面白 / 阴影带（elev 2 → off 4，右缘按钮带上段）/
     // 底层带外。
     assert_eq!(px(&fb, 320, 160, 158), rgb(CARD_BG), "Card 面中心");
     assert_eq!(px(&fb, 320, 244, 130), rgb(CARD_SHADOW), "Card 右缘阴影带（按钮带上段）");
-    assert_eq!(px(&fb, 320, 170, 184), rgb(ACCENT), "Delete 底（文本带下）");
+    assert_eq!(px(&fb, 320, 172, 184), rgb(ACCENT), "Delete 胶囊底（文本带下、圆弧之内）");
     assert_eq!(px(&fb, 320, 300, 40), rgb(BG_PAGE), "Card 外仍是底层页底（标题右空白）");
 }
 

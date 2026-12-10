@@ -29,9 +29,10 @@
 //! arch/aarch64/src/timer.rs `cntvct()` 形态）；**不走 clock_read ns**——
 //! 那是 CNTFRQ 名义换算，TCG 半率下失真 2×，换算舍入还污染被测量。边界：
 //! EL0 读 CNTVCT_EL0 需 CNTKCTL_EL1.EL0VCTEN=1——复位 0 即 EC=0x18 陷阱
-//! 静默杀（fault 杀码 0 无 EOF），内核 timer init 显式开位（B-1 前置修复，
-//! Linux 同款 enable；首跑实踩详见设计 §8 落地注记）；EL2 场另需
-//! CNTHCTL_EL2.EL0VCTEN——run-el2 裸跑无 rootfs 不触本程序（文档化边界）。
+//! 遭 fault 杀（退出码为负故障码 -14、无 EOF；B-1 首跑时码为 0），内核
+//! timer init 显式开位（B-1 前置修复，Linux 同款 enable；首跑实踩详见
+//! 设计 §8 落地注记）；EL2 场另需 CNTHCTL_EL2.EL0VCTEN——run-el2 裸跑无
+//! rootfs 不触本程序（文档化边界）。
 //!
 //! **evt_signal 用户位 = 1<<32**：Event 为本进程私有（event_create 自造、
 //! 仅自己 wait、随进程销毁）——无内核等待者、无跨任务竞争，ktest 瞬态位

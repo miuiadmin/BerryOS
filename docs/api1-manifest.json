@@ -1,0 +1,2400 @@
+{
+  "schema": 1,
+  "platform_level": 1,
+  "abi_revision": 1,
+  "summary": {
+    "syscalls": 73,
+    "wire_protos": 6,
+    "wire_ops": 78,
+    "sdk_items": 171,
+    "design_token_pairs": 36
+  },
+  "abi_syscalls": [
+    {
+      "nr": 1,
+      "name": "handle_close",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 2,
+      "name": "handle_duplicate",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 3,
+      "name": "handle_replace",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 4,
+      "name": "object_wait_one",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 5,
+      "name": "object_wait_many",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 6,
+      "name": "object_signal",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 7,
+      "name": "object_get_info",
+      "group": "",
+      "stage": "v2",
+      "implemented": true
+    },
+    {
+      "nr": 17,
+      "name": "vmo_create",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 18,
+      "name": "vmo_commit",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 19,
+      "name": "vmo_decommit",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 20,
+      "name": "vmo_read",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 21,
+      "name": "vmo_write",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 22,
+      "name": "vmar_map",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 23,
+      "name": "vmar_unmap",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 24,
+      "name": "vmar_protect",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 25,
+      "name": "vmar_allocate",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 26,
+      "name": "vmo_get_size",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 27,
+      "name": "vmo_get_phys",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 28,
+      "name": "vmo_cache_op",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 33,
+      "name": "pager_supply_pages",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 34,
+      "name": "pager_op_range",
+      "group": "",
+      "stage": "v3",
+      "implemented": true
+    },
+    {
+      "nr": 35,
+      "name": "pager_supply_mapped",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 36,
+      "name": "pager_supply_mapped_table",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 49,
+      "name": "process_create",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 50,
+      "name": "process_start",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 51,
+      "name": "process_exit",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 52,
+      "name": "thread_create",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 53,
+      "name": "thread_start",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 54,
+      "name": "thread_exit",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 55,
+      "name": "thread_sleep",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 56,
+      "name": "thread_set_priority",
+      "group": "",
+      "stage": "v2",
+      "implemented": true
+    },
+    {
+      "nr": 57,
+      "name": "thread_set_deadline",
+      "group": "",
+      "stage": "v2",
+      "implemented": true
+    },
+    {
+      "nr": 58,
+      "name": "process_get_exit_code",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 59,
+      "name": "process_terminate",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 60,
+      "name": "sched_setattr",
+      "group": "",
+      "stage": "1.1",
+      "implemented": true
+    },
+    {
+      "nr": 61,
+      "name": "sched_getattr",
+      "group": "",
+      "stage": "1.1",
+      "implemented": true
+    },
+    {
+      "nr": 62,
+      "name": "process_suspend",
+      "group": "",
+      "stage": "1.1",
+      "implemented": true
+    },
+    {
+      "nr": 63,
+      "name": "thread_yield",
+      "group": "",
+      "stage": "1.1",
+      "implemented": true
+    },
+    {
+      "nr": 64,
+      "name": "sched_util_snapshot",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 65,
+      "name": "thread_create_exception_channel",
+      "group": "",
+      "stage": "v2",
+      "implemented": true
+    },
+    {
+      "nr": 66,
+      "name": "cbox_drain",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 67,
+      "name": "boot_event",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 68,
+      "name": "process_pledge",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 74,
+      "name": "restricted_enter",
+      "group": "",
+      "stage": "v2",
+      "implemented": false
+    },
+    {
+      "nr": 75,
+      "name": "restricted_kick",
+      "group": "",
+      "stage": "v2",
+      "implemented": false
+    },
+    {
+      "nr": 81,
+      "name": "channel_create",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 82,
+      "name": "channel_send",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 83,
+      "name": "channel_recv",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 84,
+      "name": "event_create",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 85,
+      "name": "futex_wait",
+      "group": "",
+      "stage": "v2",
+      "implemented": true
+    },
+    {
+      "nr": 86,
+      "name": "futex_wake",
+      "group": "",
+      "stage": "v2",
+      "implemented": true
+    },
+    {
+      "nr": 87,
+      "name": "channel_recv_n",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 97,
+      "name": "clock_read",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 98,
+      "name": "timer_create",
+      "group": "",
+      "stage": "v2",
+      "implemented": true
+    },
+    {
+      "nr": 99,
+      "name": "timer_set",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 100,
+      "name": "process_stats",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 101,
+      "name": "power_cap_commit",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 102,
+      "name": "power_uclamp_commit",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 113,
+      "name": "interrupt_create",
+      "group": "",
+      "stage": "v2",
+      "implemented": true
+    },
+    {
+      "nr": 114,
+      "name": "bind_irq",
+      "group": "",
+      "stage": "v2",
+      "implemented": true
+    },
+    {
+      "nr": 115,
+      "name": "map_device_memory",
+      "group": "",
+      "stage": "v2",
+      "implemented": true
+    },
+    {
+      "nr": 119,
+      "name": "guest_create",
+      "group": "",
+      "stage": "v2",
+      "implemented": false
+    },
+    {
+      "nr": 120,
+      "name": "vcpu_create",
+      "group": "",
+      "stage": "v2",
+      "implemented": false
+    },
+    {
+      "nr": 121,
+      "name": "vcpu_run",
+      "group": "",
+      "stage": "v2",
+      "implemented": false
+    },
+    {
+      "nr": 129,
+      "name": "namespace_open",
+      "group": "",
+      "stage": "v3",
+      "implemented": true
+    },
+    {
+      "nr": 130,
+      "name": "namespace_mount",
+      "group": "",
+      "stage": "v3",
+      "implemented": true
+    },
+    {
+      "nr": 131,
+      "name": "policy_bind",
+      "group": "",
+      "stage": "v3",
+      "implemented": true
+    },
+    {
+      "nr": 132,
+      "name": "telemetry_open",
+      "group": "",
+      "stage": "v3",
+      "implemented": true
+    },
+    {
+      "nr": 133,
+      "name": "berry_attest",
+      "group": "",
+      "stage": "v1",
+      "implemented": false
+    },
+    {
+      "nr": 134,
+      "name": "signal_send",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 135,
+      "name": "signal_take",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 136,
+      "name": "power_off",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    },
+    {
+      "nr": 137,
+      "name": "cprng_draw",
+      "group": "",
+      "stage": "v1",
+      "implemented": true
+    }
+  ],
+  "wire_protocols": [
+    {
+      "name": "berry-appproto",
+      "ops": [
+        {
+          "op": 1,
+          "name": "OP_APP_LIST_REQ",
+          "stability": "frozen"
+        },
+        {
+          "op": 2,
+          "name": "OP_APP_SPAWN_REQ",
+          "stability": "frozen"
+        },
+        {
+          "op": 3,
+          "name": "OP_APP_EVENT",
+          "stability": "frozen"
+        },
+        {
+          "op": 4,
+          "name": "OP_APP_LIVE_REQ",
+          "stability": "frozen"
+        },
+        {
+          "op": 16,
+          "name": "OP_APP_ENTRY",
+          "stability": "frozen"
+        },
+        {
+          "op": 17,
+          "name": "OP_APP_CHUNK",
+          "stability": "frozen"
+        },
+        {
+          "op": 18,
+          "name": "OP_APP_LIST_END",
+          "stability": "frozen"
+        },
+        {
+          "op": 19,
+          "name": "OP_APP_SPAWN_ACK",
+          "stability": "frozen"
+        },
+        {
+          "op": 20,
+          "name": "OP_APP_LIVE_REP",
+          "stability": "frozen"
+        }
+      ]
+    },
+    {
+      "name": "berry-blkproto",
+      "ops": [
+        {
+          "op": 1,
+          "name": "OP_READ",
+          "stability": "frozen"
+        },
+        {
+          "op": 2,
+          "name": "OP_WRITE",
+          "stability": "frozen"
+        }
+      ]
+    },
+    {
+      "name": "berry-fsproto",
+      "ops": [
+        {
+          "op": 1,
+          "name": "OP_PUT",
+          "stability": "frozen"
+        },
+        {
+          "op": 2,
+          "name": "OP_TRUNC",
+          "stability": "frozen"
+        },
+        {
+          "op": 3,
+          "name": "OP_GET",
+          "stability": "frozen"
+        },
+        {
+          "op": 4,
+          "name": "OP_LIST",
+          "stability": "frozen"
+        },
+        {
+          "op": 5,
+          "name": "OP_LOOKUP",
+          "stability": "frozen"
+        },
+        {
+          "op": 6,
+          "name": "OP_MKDIR",
+          "stability": "frozen"
+        },
+        {
+          "op": 7,
+          "name": "OP_UNLINK",
+          "stability": "frozen"
+        },
+        {
+          "op": 8,
+          "name": "OP_READDIR",
+          "stability": "frozen"
+        },
+        {
+          "op": 9,
+          "name": "OP_STAT",
+          "stability": "frozen"
+        },
+        {
+          "op": 10,
+          "name": "OP_STATFS",
+          "stability": "frozen"
+        },
+        {
+          "op": 11,
+          "name": "OP_FORK_SANDBOX",
+          "stability": "frozen"
+        }
+      ]
+    },
+    {
+      "name": "berry-guiproto",
+      "ops": [
+        {
+          "op": 1,
+          "name": "OP_GETINFO",
+          "stability": "frozen"
+        },
+        {
+          "op": 2,
+          "name": "OP_SUBMIT",
+          "stability": "frozen"
+        },
+        {
+          "op": 3,
+          "name": "OP_FRAME_CALLBACK",
+          "stability": "frozen"
+        },
+        {
+          "op": 4,
+          "name": "OP_RELEASE",
+          "stability": "frozen"
+        },
+        {
+          "op": 5,
+          "name": "OP_VOTE",
+          "stability": "frozen"
+        },
+        {
+          "op": 6,
+          "name": "OP_POWER_MODE",
+          "stability": "frozen"
+        },
+        {
+          "op": 7,
+          "name": "OP_INPUT_PULSE",
+          "stability": "frozen"
+        },
+        {
+          "op": 8,
+          "name": "OP_FRAME_TIMING",
+          "stability": "frozen"
+        },
+        {
+          "op": 32,
+          "name": "OP_INPUT_SUBSCRIBE",
+          "stability": "frozen"
+        },
+        {
+          "op": 33,
+          "name": "OP_INPUT_POLL",
+          "stability": "frozen"
+        },
+        {
+          "op": 34,
+          "name": "OP_INPUT_INJECT",
+          "stability": "frozen"
+        },
+        {
+          "op": 35,
+          "name": "OP_HOST_NOTIFY",
+          "stability": "frozen"
+        },
+        {
+          "op": 64,
+          "name": "OP_REG_VBLANK",
+          "stability": "frozen"
+        },
+        {
+          "op": 65,
+          "name": "OP_VBLANK_WAIT",
+          "stability": "frozen"
+        },
+        {
+          "op": 66,
+          "name": "OP_PREPARE",
+          "stability": "frozen"
+        },
+        {
+          "op": 67,
+          "name": "OP_COMMIT",
+          "stability": "frozen"
+        },
+        {
+          "op": 68,
+          "name": "OP_PANEL_CAPS",
+          "stability": "frozen"
+        },
+        {
+          "op": 69,
+          "name": "OP_VBLANK_TIMING",
+          "stability": "frozen"
+        },
+        {
+          "op": 96,
+          "name": "OP_WM_GETINFO",
+          "stability": "frozen"
+        },
+        {
+          "op": 97,
+          "name": "OP_WM_CREATE",
+          "stability": "frozen"
+        },
+        {
+          "op": 98,
+          "name": "OP_WM_DESTROY",
+          "stability": "frozen"
+        },
+        {
+          "op": 99,
+          "name": "OP_WM_SET",
+          "stability": "frozen"
+        },
+        {
+          "op": 100,
+          "name": "OP_WM_TABLE_GET",
+          "stability": "frozen"
+        },
+        {
+          "op": 101,
+          "name": "OP_WM_TABLE_WAIT",
+          "stability": "frozen"
+        },
+        {
+          "op": 102,
+          "name": "OP_WM_FOCUS",
+          "stability": "frozen"
+        },
+        {
+          "op": 103,
+          "name": "OP_WM_BACK",
+          "stability": "frozen"
+        },
+        {
+          "op": 104,
+          "name": "OP_WM_SUBSCRIBE",
+          "stability": "frozen"
+        },
+        {
+          "op": 105,
+          "name": "OP_WM_ATTACH",
+          "stability": "frozen"
+        },
+        {
+          "op": 106,
+          "name": "OP_WM_DETACH",
+          "stability": "frozen"
+        },
+        {
+          "op": 107,
+          "name": "OP_WM_ATTACH_ROLE",
+          "stability": "frozen"
+        },
+        {
+          "op": 108,
+          "name": "OP_WM_SESSION",
+          "stability": "frozen"
+        },
+        {
+          "op": 109,
+          "name": "OP_WM_SNAPSHOT",
+          "stability": "frozen"
+        },
+        {
+          "op": 110,
+          "name": "OP_WM_INSETS",
+          "stability": "frozen"
+        },
+        {
+          "op": 111,
+          "name": "OP_WM_BAR_STYLE",
+          "stability": "frozen"
+        },
+        {
+          "op": 112,
+          "name": "OP_WM_SCROLL_TOP",
+          "stability": "frozen"
+        },
+        {
+          "op": 113,
+          "name": "OP_WM_STYLE",
+          "stability": "frozen"
+        }
+      ]
+    },
+    {
+      "name": "berry-netdproto",
+      "ops": [
+        {
+          "op": 1,
+          "name": "OP_DNS_QUERY",
+          "stability": "frozen"
+        },
+        {
+          "op": 2,
+          "name": "OP_TCP_OPEN",
+          "stability": "frozen"
+        },
+        {
+          "op": 3,
+          "name": "OP_TCP_ROUNDTRIP",
+          "stability": "frozen"
+        },
+        {
+          "op": 4,
+          "name": "OP_TCP_CLOSE",
+          "stability": "frozen"
+        },
+        {
+          "op": 5,
+          "name": "OP_TCP_LISTEN",
+          "stability": "frozen"
+        },
+        {
+          "op": 6,
+          "name": "OP_TCP_ACCEPT",
+          "stability": "frozen"
+        },
+        {
+          "op": 7,
+          "name": "OP_TCP_POLL",
+          "stability": "frozen"
+        },
+        {
+          "op": 8,
+          "name": "OP_TCP_DRAIN",
+          "stability": "frozen"
+        },
+        {
+          "op": 9,
+          "name": "OP_TCP_DRAIN_VMO",
+          "stability": "frozen"
+        },
+        {
+          "op": 10,
+          "name": "OP_TCP_RT_VMO",
+          "stability": "frozen"
+        },
+        {
+          "op": 11,
+          "name": "OP_EP_ATTACH",
+          "stability": "frozen"
+        },
+        {
+          "op": 12,
+          "name": "OP_EP_RELEASE",
+          "stability": "frozen"
+        },
+        {
+          "op": 13,
+          "name": "OP_EP_SYNC",
+          "stability": "frozen"
+        }
+      ]
+    },
+    {
+      "name": "berry-svcctl",
+      "ops": [
+        {
+          "op": 1,
+          "name": "OP_SVC_LIST",
+          "stability": "experimental"
+        },
+        {
+          "op": 2,
+          "name": "OP_SVC_START",
+          "stability": "experimental"
+        },
+        {
+          "op": 3,
+          "name": "OP_SVC_STOP",
+          "stability": "experimental"
+        },
+        {
+          "op": 4,
+          "name": "OP_SVC_RESTART",
+          "stability": "experimental"
+        },
+        {
+          "op": 5,
+          "name": "OP_READY_STATE",
+          "stability": "experimental"
+        },
+        {
+          "op": 6,
+          "name": "OP_READY_DIAG",
+          "stability": "experimental"
+        },
+        {
+          "op": 7,
+          "name": "OP_DESKTOP_PLUG",
+          "stability": "experimental"
+        }
+      ]
+    }
+  ],
+  "ui_sdk": [
+    {
+      "id": "berry_ui::sdk::ACTIONS_MAX",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::APP_BAR_BACK",
+      "kind": "const",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Action",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Axis",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::BAR_GAP_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::BAR_ICON_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::BAR_PAD_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::BLEED_MAX",
+      "kind": "const",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::BOTTOM_BAR_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::BottomAppBar",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::BottomBar",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::BottomBarSpec",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ButtonProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ButtonStyle",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::CardProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::CheckProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ChipProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ColProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::Coverage",
+      "kind": "type",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::CrossAlign",
+      "kind": "type",
+      "module": "layout",
+      "stability": "stable",
+      "since": "L1"
+    },
+    {
+      "id": "berry_ui::sdk::DIALOG_PAD_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::DIALOG_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::DamageSet",
+      "kind": "type",
+      "module": "damage",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Density",
+      "kind": "type",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::DesignScale",
+      "kind": "type",
+      "module": "tokens",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Dialog",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::DialogSpec",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::DividerProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::DragReorder",
+      "kind": "type",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Drawer",
+      "kind": "type",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::FAB_MARGIN_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::FLEX_MAP_MAX",
+      "kind": "const",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::FLOATING_BAR_MARGIN_BOT_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::FLOATING_BAR_MARGIN_X_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::FONT_SCALE_DEFAULT",
+      "kind": "const",
+      "module": "tokens",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::FONT_SCALE_MAX",
+      "kind": "const",
+      "module": "tokens",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::FONT_SCALE_MIN",
+      "kind": "const",
+      "module": "tokens",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::FabSpec",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::FixedStep",
+      "kind": "type",
+      "module": "step",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::FloatingTabBar",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::FontFamily",
+      "kind": "type",
+      "module": "tokens",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::GridProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::HIT_TRANSPARENT_MAX",
+      "kind": "const",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ICON_SZ",
+      "kind": "const",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::IconProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::IconSource",
+      "kind": "type",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ImageProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::InputKind",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::InputProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Insets",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ItemState",
+      "kind": "type",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::KeyAct",
+      "kind": "type",
+      "module": "text_edit",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::LISTITEM_H",
+      "kind": "const",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::LISTITEM_PAD_X",
+      "kind": "const",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::LISTITEM_RADIUS",
+      "kind": "const",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::LIST_ITEM_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ListItem",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ListItemSpec",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::MAX_NODES",
+      "kind": "const",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::MSG_MAX",
+      "kind": "const",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Msg",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::MsgBuf",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::NavButton",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::NavHost",
+      "kind": "type",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::NavPage",
+      "kind": "type",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::NavStack",
+      "kind": "type",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::NavigationBar",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::NodeId",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::Orientation",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::PANEL_RADIUS_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::PERMILLE_MAX",
+      "kind": "const",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::PRESS_MAP_MAX",
+      "kind": "const",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::PadProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::Pager",
+      "kind": "type",
+      "module": "flow",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ProgressProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ProgressStyle",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ProportionalTextMetrics",
+      "kind": "type",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Props",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::PtrEvent",
+      "kind": "type",
+      "module": "hit",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::RADIUS_SCALE_DEFAULT",
+      "kind": "const",
+      "module": "tokens",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::RADIUS_SCALE_MAX",
+      "kind": "const",
+      "module": "tokens",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::RADIUS_SCALE_MIN",
+      "kind": "const",
+      "module": "tokens",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ROLE_BUTTON",
+      "kind": "const",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ROLE_IMAGE",
+      "kind": "const",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ROLE_LIST_ITEM",
+      "kind": "const",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ROLE_TEXT",
+      "kind": "const",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ROLE_TOGGLE",
+      "kind": "const",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::RectProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::Refresh",
+      "kind": "type",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::RowProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::SNACKBAR_BG",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::SNACKBAR_FG",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::SNACKBAR_MARGIN_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::SNACKBAR_TTL_NS",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::SNAP_PAINT_MIN_NS",
+      "kind": "const",
+      "module": "swipe",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::SOFT_RENDER_HEAVY_PX",
+      "kind": "const",
+      "module": "frame",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::SUBTITLE_EXTRA_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::SUBTITLE_GAP_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Scaffold",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ScaffoldSpec",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ScrollProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::SearchBar",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::SearchBarSpec",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Seg",
+      "kind": "type",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Sheet",
+      "kind": "type",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Snackbar",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::StackAlign",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::StackProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::SwipeItem",
+      "kind": "type",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::SwipePager",
+      "kind": "type",
+      "module": "swipe",
+      "stability": "stable",
+      "since": "TRI-CONTROLS-5"
+    },
+    {
+      "id": "berry_ui::sdk::TABS_MAX",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TAB_GAP_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TEXT_INLINE",
+      "kind": "const",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TOPBAR_H",
+      "kind": "const",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TOP_APP_BAR_VP",
+      "kind": "const",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TabBar",
+      "kind": "type",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TabItem",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TabSlot",
+      "kind": "type",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Tabs",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TextBuf",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::TextEm",
+      "kind": "type",
+      "module": "metrics",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TextMetrics",
+      "kind": "type",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TextProbe",
+      "kind": "type",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TextProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::TextScratch",
+      "kind": "type",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TextStyle",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::Theme",
+      "kind": "type",
+      "module": "theme",
+      "stability": "stable",
+      "since": "F3"
+    },
+    {
+      "id": "berry_ui::sdk::TitleAlign",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::ToggleProps",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Tokens",
+      "kind": "type",
+      "module": "theme",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TopAppBar",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TopAppBarSpec",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Trailing",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Type",
+      "kind": "type",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TypeRole",
+      "kind": "type",
+      "module": "tokens",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TypeToken",
+      "kind": "type",
+      "module": "tokens",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Ui",
+      "kind": "type",
+      "module": "crate",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::UiError",
+      "kind": "type",
+      "module": "crate",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::UiMain",
+      "kind": "type",
+      "module": "crate",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::ViewKind",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::ViewSpec",
+      "kind": "type",
+      "module": "desc",
+      "stability": "stable",
+      "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::VoteBallot",
+      "kind": "type",
+      "module": "frame",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::badge",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::body_font",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::bottom_app_bar",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::bottom_sheet",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::density_for",
+      "kind": "fn",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::dialog",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::divider",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::drag_slop_px_for",
+      "kind": "fn",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::flex",
+      "kind": "fn",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::floating_tab_bar",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::install",
+      "kind": "fn",
+      "module": "vector",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::list_item",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::navigation_bar",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::progress",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::records",
+      "kind": "fn",
+      "module": "vector",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::scaffold",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::scratch",
+      "kind": "fn",
+      "module": "vector",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::scrim",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::search_bar",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::snackbar",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::snackbar_expired",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::spacer",
+      "kind": "fn",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::stack",
+      "kind": "fn",
+      "module": "pattern",
+      "stability": "stable",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::switch",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::tabs",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::tint",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::title_font",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::top_app_bar",
+      "kind": "fn",
+      "module": "shell",
+      "stability": "experimental",
+      "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::vp",
+      "kind": "fn",
+      "module": "crate",
+      "stability": "stable",
+      "since": "S3"
+    }
+  ],
+  "design_tokens": [
+    {
+      "scheme": "dark",
+      "token": "background",
+      "background": "#0f141a",
+      "foreground": "#edf2fa",
+      "level": "text"
+    },
+    {
+      "scheme": "dark",
+      "token": "danger",
+      "background": "#ff8a95",
+      "foreground": "#2a0608",
+      "level": "text"
+    },
+    {
+      "scheme": "dark",
+      "token": "disabled",
+      "background": "#1e252f",
+      "foreground": "#8e9aab",
+      "level": "inactive"
+    },
+    {
+      "scheme": "dark",
+      "token": "focused",
+      "background": "#263447",
+      "foreground": "#e5f0ff",
+      "level": "text"
+    },
+    {
+      "scheme": "dark",
+      "token": "normal",
+      "background": "#222b38",
+      "foreground": "#e7eef9",
+      "level": "text"
+    },
+    {
+      "scheme": "dark",
+      "token": "pressed",
+      "background": "#2d3a4c",
+      "foreground": "#dce8fa",
+      "level": "text"
+    },
+    {
+      "scheme": "dark",
+      "token": "primary",
+      "background": "#8abeff",
+      "foreground": "#0f1724",
+      "level": "text"
+    },
+    {
+      "scheme": "dark",
+      "token": "selected",
+      "background": "#31415c",
+      "foreground": "#dceafb",
+      "level": "text"
+    },
+    {
+      "scheme": "dark",
+      "token": "success",
+      "background": "#62d8b5",
+      "foreground": "#071b16",
+      "level": "text"
+    },
+    {
+      "scheme": "dark",
+      "token": "surface",
+      "background": "#1a212b",
+      "foreground": "#edf2fa",
+      "level": "text"
+    },
+    {
+      "scheme": "dark",
+      "token": "surface_variant",
+      "background": "#242d3a",
+      "foreground": "#edf2fa",
+      "level": "text"
+    },
+    {
+      "scheme": "dark",
+      "token": "warning",
+      "background": "#ffc66d",
+      "foreground": "#221200",
+      "level": "text"
+    },
+    {
+      "scheme": "high_contrast_light",
+      "token": "background",
+      "background": "#ffffff",
+      "foreground": "#000000",
+      "level": "text"
+    },
+    {
+      "scheme": "high_contrast_light",
+      "token": "danger",
+      "background": "#9e1b27",
+      "foreground": "#ffffff",
+      "level": "text"
+    },
+    {
+      "scheme": "high_contrast_light",
+      "token": "disabled",
+      "background": "#f3f4f7",
+      "foreground": "#5a626e",
+      "level": "inactive"
+    },
+    {
+      "scheme": "high_contrast_light",
+      "token": "focused",
+      "background": "#e1ebff",
+      "foreground": "#001040",
+      "level": "text"
+    },
+    {
+      "scheme": "high_contrast_light",
+      "token": "normal",
+      "background": "#ffffff",
+      "foreground": "#000000",
+      "level": "text"
+    },
+    {
+      "scheme": "high_contrast_light",
+      "token": "pressed",
+      "background": "#e7eefa",
+      "foreground": "#001a4d",
+      "level": "text"
+    },
+    {
+      "scheme": "high_contrast_light",
+      "token": "primary",
+      "background": "#003e9c",
+      "foreground": "#ffffff",
+      "level": "text"
+    },
+    {
+      "scheme": "high_contrast_light",
+      "token": "selected",
+      "background": "#dce6ff",
+      "foreground": "#001444",
+      "level": "text"
+    },
+    {
+      "scheme": "high_contrast_light",
+      "token": "success",
+      "background": "#00694f",
+      "foreground": "#ffffff",
+      "level": "text"
+    },
+    {
+      "scheme": "high_contrast_light",
+      "token": "surface",
+      "background": "#ffffff",
+      "foreground": "#000000",
+      "level": "text"
+    },
+    {
+      "scheme": "high_contrast_light",
+      "token": "surface_variant",
+      "background": "#f2f5fa",
+      "foreground": "#000000",
+      "level": "text"
+    },
+    {
+      "scheme": "high_contrast_light",
+      "token": "warning",
+      "background": "#8a4b00",
+      "foreground": "#ffffff",
+      "level": "text"
+    },
+    {
+      "scheme": "light",
+      "token": "background",
+      "background": "#f5f7fa",
+      "foreground": "#1b2540",
+      "level": "text"
+    },
+    {
+      "scheme": "light",
+      "token": "danger",
+      "background": "#d02f3d",
+      "foreground": "#ffffff",
+      "level": "text"
+    },
+    {
+      "scheme": "light",
+      "token": "disabled",
+      "background": "#f0f2f5",
+      "foreground": "#a6adba",
+      "level": "inactive"
+    },
+    {
+      "scheme": "light",
+      "token": "focused",
+      "background": "#e9f2ff",
+      "foreground": "#0b2554",
+      "level": "text"
+    },
+    {
+      "scheme": "light",
+      "token": "normal",
+      "background": "#ffffff",
+      "foreground": "#1b2540",
+      "level": "text"
+    },
+    {
+      "scheme": "light",
+      "token": "pressed",
+      "background": "#e1eaf8",
+      "foreground": "#172b49",
+      "level": "text"
+    },
+    {
+      "scheme": "light",
+      "token": "primary",
+      "background": "#0074e0",
+      "foreground": "#ffffff",
+      "level": "text"
+    },
+    {
+      "scheme": "light",
+      "token": "selected",
+      "background": "#d6e4ff",
+      "foreground": "#102a66",
+      "level": "text"
+    },
+    {
+      "scheme": "light",
+      "token": "success",
+      "background": "#008b6f",
+      "foreground": "#000000",
+      "level": "text"
+    },
+    {
+      "scheme": "light",
+      "token": "surface",
+      "background": "#ffffff",
+      "foreground": "#1b2540",
+      "level": "text"
+    },
+    {
+      "scheme": "light",
+      "token": "surface_variant",
+      "background": "#e9edf3",
+      "foreground": "#1b2540",
+      "level": "text"
+    },
+    {
+      "scheme": "light",
+      "token": "warning",
+      "background": "#fb8c00",
+      "foreground": "#1b2540",
+      "level": "text"
+    }
+  ]
+}

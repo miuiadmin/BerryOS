@@ -4,7 +4,8 @@
 //! 即 wire 契约单源（对拍纪律同 berry-virtio gpu.rs：wire 事实注释钉板、
 //! 编不出即拒 None 不截断）。算子语义单源在 berry-tensor（op 值镜像对齐，
 //! 见 [`Op`]）；宿主侧 Metal Compute 桥与 `.bmod` 页帧共享 DMA 归
-//! tools/berry 模拟器面（边界外，owner 声明队列）。
+//! tools/berry 模拟器面（边界外，owner 声明队列）。看门狗降级决策核在
+//! [`watchdog`]（契约二.3：单批次 > 100ms → 硬复位 + 透明改派，Tier 1/2 共用）。
 //!
 //! ## wire 事实（全 LE）
 //!
@@ -12,7 +13,8 @@
 //!   8 caps u32（bit0=matmul_q4、bit1=rmsnorm、bit2=dot_q4_q8）,
 //!   12 max_queues u16, 14 queue_pow2 u8（2..=11）, 15 reserved[5]（零）}`。
 //! - 命令头（24B，virtio-gpu 控制头同形）：`{type u32, flags u32,
-//!   fence_id u64, ctx_id u32, ring u8, pad[3]}`。
+//!   fence_id u64, ctx_id u32, ring u8, pad[3]}`。v1 的描述符不带 ring，
+//!   写面恒写 0；读面不静默吞它——偏移 20 到 23 非零即拒。
 //! - MATVEC 描述符（头 + 32B）：`{w_blob u64, x_blob u64, y_blob u64,
 //!   rows u32, blocks u32}`——blob 句柄指设备侧注册页帧表条目。
 //! - RMSNORM 描述符（头 + 24B）：`{x_blob u64, y_blob u64, len u32,
@@ -22,6 +24,8 @@
 //!   2=超时看门狗复位）、pad u32}`。
 
 #![cfg_attr(not(test), no_std)]
+
+pub mod watchdog;
 
 /// 设备 config 幅。
 pub const CONFIG_SZ: usize = 20;
@@ -113,9 +117,10 @@ pub fn parse_config(buf: &[u8]) -> Option<Config> {
     Some(Config { caps: le32(&buf[8..12]), max_queues: le16(&buf[12..14]), queue_pow2: qp })
 }
 
-/// config 编码（恰 [`CONFIG_SZ`] 字节写入 `out`）。
+/// config 编码（恰 [`CONFIG_SZ`] 字节写入 `out`）。`queue_pow2` 不在 2 到 11
+/// 之间即拒——写面交得出的件，[`parse_config`] 必须读得回。
 pub fn encode_config(c: &Config, out: &mut [u8]) -> Option<()> {
-    if out.len() < CONFIG_SZ {
+    if out.len() < CONFIG_SZ || !(2..=11).contains(&c.queue_pow2) {
         return None;
     }
     out[0..4].copy_from_slice(MAGIC);
@@ -146,7 +151,8 @@ pub fn parse_descriptor(buf: &[u8]) -> Option<Descriptor> {
     }
     let fence = le64(&buf[8..16]);
     let ctx = le32(&buf[16..20]);
-    if buf[21..24].iter().any(|&b| b != 0) {
+    // ring 与三个填充字节：描述符不带 ring，非零就不认——不静默吞掉。
+    if buf[20..24].iter().any(|&b| b != 0) {
         return None;
     }
     match Op::from_tag(op)? {
@@ -334,10 +340,20 @@ pub fn parse_avail_hdr(buf: &[u8]) -> Option<(u16, u16)> {
     Some((le16(&buf[0..2]), le16(&buf[2..4])))
 }
 
+/// 环的容量合法且乘得下：`qsize_pow2` 须是 2 的幂（virtio 的队列大小恒为 2 的
+/// 幂），再乘每槽的字节数——越位也是拒。
+fn ring_bytes(qsize_pow2: usize, entry_sz: usize) -> Option<usize> {
+    if !qsize_pow2.is_power_of_two() {
+        return None;
+    }
+    qsize_pow2.checked_mul(entry_sz)
+}
+
 /// avail 环头编码 + ring 槽写入（`head` = 描述符链头号；`qsize` 幂2
-/// 容量——槽址 = hdr + idx % qsize）。
+/// 容量——槽址 = hdr + idx % qsize）。容量是 0 或不是 2 的幂、缓冲放不下
+/// 整个环：都回 `None`，不动缓冲。
 pub fn avail_push(buf: &mut [u8], qsize_pow2: usize, head: u16) -> Option<u16> {
-    if buf.len() < AVAIL_HDR_SZ + qsize_pow2 * 2 {
+    if buf.len() < AVAIL_HDR_SZ + ring_bytes(qsize_pow2, 2)? {
         return None;
     }
     let (_, idx) = parse_avail_hdr(buf)?;
@@ -348,9 +364,9 @@ pub fn avail_push(buf: &mut [u8], qsize_pow2: usize, head: u16) -> Option<u16> {
     Some(next)
 }
 
-/// used 环条目解码（idx 槽——设备侧完成写回）。
+/// used 环条目解码（idx 槽——设备侧完成写回）。容量的规矩同 [`avail_push`]。
 pub fn used_entry(buf: &[u8], qsize_pow2: usize, idx: u16) -> Option<(u32, u32)> {
-    if buf.len() < AVAIL_HDR_SZ + qsize_pow2 as usize * USED_ENTRY_SZ {
+    if buf.len() < AVAIL_HDR_SZ + ring_bytes(qsize_pow2, USED_ENTRY_SZ)? {
         return None;
     }
     let slot = idx as usize % qsize_pow2;
@@ -504,5 +520,155 @@ mod tests {
         assert_eq!(Op::from_tag(Op::MatvecQ4Q8.tag()), Some(Op::MatvecQ4Q8));
         assert_eq!(Op::from_tag(Op::Rmsnorm.tag()), Some(Op::Rmsnorm));
         assert_eq!(Op::from_tag(0), None);
+    }
+
+    // ——— 对抗巡检（2026-12-08，i18n-cli-ai 车道）———
+
+    #[test]
+    fn a_ring_size_of_zero_or_not_a_power_of_two_is_refused_not_a_panic() {
+        let mut buf = [0u8; AVAIL_HDR_SZ + 4 * 2];
+        // 容量 0：取余的除数是 0——回 None，不 panic。
+        assert!(avail_push(&mut buf, 0, 1).is_none());
+        assert!(used_entry(&buf, 0, 0).is_none());
+        // 容量不是 2 的幂（virtio 的队列大小恒为 2 的幂）：也拒。
+        for bad in [3usize, 5, 6, 12, 100, usize::MAX] {
+            assert!(avail_push(&mut buf, bad, 1).is_none(), "容量 {bad}");
+            assert!(used_entry(&buf, bad, 0).is_none(), "容量 {bad}");
+        }
+        assert_eq!(buf, [0u8; AVAIL_HDR_SZ + 8], "拒了就不碰缓冲");
+    }
+
+    #[test]
+    fn a_huge_ring_size_is_refused_without_overflowing() {
+        // 2 的 63 次方乘每槽 2 字节越了位；2 的 62 次方乘每条 8 字节放不进任何缓冲。都是拒，不溢出。
+        let mut buf = [0u8; 64];
+        assert!(avail_push(&mut buf, 1 << 63, 1).is_none());
+        assert!(avail_push(&mut buf, 1 << 62, 1).is_none());
+        assert!(used_entry(&buf, 1 << 62, 0).is_none());
+        assert!(avail_push(&mut buf, usize::MAX / 2 + 1, 1).is_none());
+        assert_eq!(buf, [0u8; 64]);
+    }
+
+    #[test]
+    fn the_ring_wraps_at_the_smallest_sizes() {
+        // 容量 1：每推一次都落在 0 号槽，序号照加。
+        let mut one = [0u8; AVAIL_HDR_SZ + 2];
+        assert_eq!(avail_push(&mut one, 1, 5), Some(1));
+        assert_eq!(avail_push(&mut one, 1, 6), Some(2));
+        assert_eq!(parse_avail_hdr(&one), Some((0, 2)));
+        assert_eq!(le16(&one[AVAIL_HDR_SZ..]), 6);
+        // 容量 2：交替落槽；序号回绕到 0 的那一推落在 0 号槽。
+        let mut two = [0u8; AVAIL_HDR_SZ + 4];
+        for head in 10u16..14 {
+            avail_push(&mut two, 2, head).unwrap();
+        }
+        assert_eq!(&two[AVAIL_HDR_SZ..], &[12, 0, 13, 0], "末两推落槽 0、1");
+        assert_eq!(parse_avail_hdr(&two), Some((0, 4)));
+        put16(&mut two[2..4], u16::MAX);
+        assert_eq!(avail_push(&mut two, 2, 7), Some(0), "序号回绕");
+        assert_eq!(&two[AVAIL_HDR_SZ..], &[12, 0, 7, 0], "u16::MAX 是奇数：落 1 号槽");
+        assert_eq!(avail_push(&mut two, 2, 8), Some(1));
+        assert_eq!(&two[AVAIL_HDR_SZ..], &[8, 0, 7, 0], "回绕后的 0 落 0 号槽");
+        // 缓冲恰好放得下整个环就行。
+        let mut tight = [0u8; AVAIL_HDR_SZ + 8 * 2];
+        assert_eq!(avail_push(&mut tight, 8, 1), Some(1));
+        assert!(avail_push(&mut tight[..AVAIL_HDR_SZ + 7 * 2], 8, 1).is_none(), "少一格拒");
+    }
+
+    #[test]
+    fn a_descriptor_with_a_nonzero_ring_byte_is_refused() {
+        // 头里偏移 20 是 ring、21 到 23 是填充。描述符不带 ring、写面恒写 0：读面不静默吞掉它。
+        let matvec = Descriptor::MatvecQ4Q8 { fence: 1, ctx: 1, w: 1, x: 2, y: 3, rows: 1, blocks: 1 };
+        let rms = Descriptor::Rmsnorm { fence: 1, ctx: 1, x: 1, y: 2, len: 4, eps_bits: 0x3dcccccd };
+        let mut buf = [0u8; CMD_HDR_SZ + OP_MATVEC_BODY_SZ];
+        encode_descriptor(&matvec, &mut buf).unwrap();
+        assert_eq!(buf[20..24], [0, 0, 0, 0], "写面把 ring 与填充都写成 0");
+        for byte in 20..24 {
+            for value in [1u8, 0xFF] {
+                buf[byte] = value;
+                assert_eq!(parse_descriptor(&buf), None, "头偏移 {byte} 改成 {value}");
+                buf[byte] = 0;
+            }
+        }
+        encode_descriptor(&rms, &mut buf).unwrap();
+        buf[20] = 1;
+        assert_eq!(parse_descriptor(&buf), None);
+    }
+
+    #[test]
+    fn encode_config_refuses_what_parse_config_refuses() {
+        // queue_pow2 的域是 2 到 11：写面交得出的件，读面必须读得回。
+        for bad in [0u8, 1, 12, 100, 255] {
+            let mut buf = [0xEEu8; CONFIG_SZ];
+            let c = Config { caps: 0, max_queues: 1, queue_pow2: bad };
+            assert_eq!(encode_config(&c, &mut buf), None, "queue_pow2 {bad}");
+            assert_eq!(buf, [0xEEu8; CONFIG_SZ], "拒了就不碰缓冲");
+        }
+        for edge in [2u8, 11] {
+            let c = Config { caps: u32::MAX, max_queues: u16::MAX, queue_pow2: edge };
+            let mut buf = [0u8; CONFIG_SZ];
+            encode_config(&c, &mut buf).unwrap();
+            assert_eq!(parse_config(&buf), Some(c), "域的两头 {edge}");
+        }
+        assert_eq!(encode_config(&Config { caps: 0, max_queues: 0, queue_pow2: 2 }, &mut [0u8; CONFIG_SZ - 1]), None, "缓冲不足");
+    }
+
+    #[test]
+    fn every_record_round_trips_at_its_field_extremes_and_every_prefix_is_refused() {
+        let matvec = Descriptor::MatvecQ4Q8 { fence: u64::MAX, ctx: u32::MAX, w: u64::MAX, x: 1, y: 0, rows: u32::MAX, blocks: 0 };
+        let rms = Descriptor::Rmsnorm { fence: u64::MAX, ctx: u32::MAX, x: u64::MAX, y: u64::MAX, len: u32::MAX, eps_bits: u32::MAX };
+        let mut buf = [0u8; CMD_HDR_SZ + OP_MATVEC_BODY_SZ];
+        assert_eq!(encode_descriptor(&matvec, &mut buf), Some(56));
+        assert_eq!(parse_descriptor(&buf), Some(matvec));
+        assert_eq!(encode_descriptor(&rms, &mut buf), Some(48));
+        assert_eq!(parse_descriptor(&buf), Some(rms));
+        assert_eq!(encode_descriptor(&rms, &mut buf[..47]), None);
+        assert_eq!(encode_descriptor(&matvec, &mut buf[..55]), None);
+        // 定长记录：短一号就拒；Rmsnorm 到 48 字节起收、Matvec 到 56 字节起收。
+        encode_descriptor(&rms, &mut buf).unwrap();
+        assert!((0..48).all(|len| parse_descriptor(&buf[..len]).is_none()));
+        assert!((48..=buf.len()).all(|len| parse_descriptor(&buf[..len]) == Some(rms)));
+        encode_descriptor(&matvec, &mut buf).unwrap();
+        assert!((0..56).all(|len| parse_descriptor(&buf[..len]).is_none()));
+        let zeros = [0u8; BLOB_ENTRY_SZ];
+        assert!((0..CONFIG_SZ).all(|len| parse_config(&zeros[..len]).is_none()));
+        assert!((0..BLOB_ENTRY_SZ).all(|len| parse_blob(&zeros[..len]).is_none()));
+        assert!((0..COMPLETION_SZ).all(|len| parse_completion(&zeros[..len]).is_none()));
+        assert!((0..DESC_SZ).all(|len| parse_desc(&zeros[..len]).is_none()));
+        assert!((0..AVAIL_HDR_SZ).all(|len| parse_avail_hdr(&zeros[..len]).is_none()));
+        let blob = BlobEntry { handle: u64::MAX, off: PAGE, len: u64::MAX };
+        encode_blob(&blob, &mut buf).unwrap();
+        assert_eq!(parse_blob(&buf), Some(blob), "长是 u64 的最大值也收（设备侧内存的大小不归这里管）");
+    }
+
+    #[test]
+    fn every_single_byte_change_never_panics() {
+        // 七种记录逐字节改成三个值：零 panic；收下的都还得再读回同一个值。
+        let mut config = [0u8; CONFIG_SZ];
+        encode_config(&Config { caps: CAP_MATVEC | CAP_RMSNORM, max_queues: 2, queue_pow2: 8 }, &mut config).unwrap();
+        let mut desc = [0u8; CMD_HDR_SZ + OP_MATVEC_BODY_SZ];
+        encode_descriptor(&Descriptor::MatvecQ4Q8 { fence: 1, ctx: 1, w: 1, x: 2, y: 3, rows: 4, blocks: 5 }, &mut desc).unwrap();
+        let mut blob = [0u8; BLOB_ENTRY_SZ];
+        encode_blob(&BlobEntry { handle: 5, off: 8192, len: 4096 }, &mut blob).unwrap();
+        let mut done = [0u8; COMPLETION_SZ];
+        encode_completion(77, CompletionStatus::Watchdog, &mut done).unwrap();
+        let mut vdesc = [0u8; DESC_SZ];
+        encode_desc(&mut vdesc, 0x5000, 4096, DESC_F_WRITE, 3).unwrap();
+        let records: [&[u8]; 6] = [&config, &desc, &blob, &done, &vdesc, &config[..AVAIL_HDR_SZ]];
+        for base in records {
+            for at in 0..base.len() {
+                for value in [0x00u8, 0xFF, base[at] ^ 0x80] {
+                    let mut image = base.to_vec();
+                    image[at] = value;
+                    let _ = parse_config(&image);
+                    let _ = parse_descriptor(&image);
+                    let _ = parse_blob(&image);
+                    let _ = parse_completion(&image);
+                    let _ = parse_desc(&image);
+                    let _ = parse_avail_hdr(&image);
+                    let _ = used_entry(&image, 1, u16::MAX);
+                }
+            }
+        }
     }
 }

@@ -1,0 +1,23 @@
+[package]
+name = "berry-repro-diff"
+# releng §2.1 首条（.agents/plans/releng/design.md「确定性可复现构建验证流水线」）：位对位
+# 比对核——compare_bytes 逐字节比对两个产物，compare_manifests 对拍两份 tools/mkimage 产出
+# 的 manifest.txt v1；纯 std、零外部依赖，输出确定（不读时钟、不读环境、不设放行阈值）。
+# 同节第二条：bin repro-diff <a> <b> [--manifests] [--json] 的两个出口（全等退 0 并印 PASS、不等退 1 并印报告）。
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace]
+
+# 独立小工作区（tools/sbom 同形）：纯函数面全在 lib（判法、报告、参数怎么读），cargo test 走 lib 与
+# tests/selftest.rs；读文件、印字、退出去只在 bin。
+[lib]
+name = "berry_repro_diff"
+path = "src/lib.rs"
+
+[[bin]]
+name = "repro-diff"
+path = "src/main.rs"
+
+[dependencies]

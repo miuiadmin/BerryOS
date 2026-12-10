@@ -1,0 +1,16 @@
+[package]
+name = "berry-pkgstage"
+version.workspace = true
+edition = "2021"
+# pkgmgr §二（.agents/plans/pkgmgr/design.md 契约二条款 2「运行态无感预装（Stage-While-Running）」）：
+# 预装切代状态机纯核——新版本整备并预热完成即 PendingSwitch；旧版本仍在前台期间不发任何切代或
+# 杀退动作，待其退后台静默或下次拉起才发原子切换与旧版本孤儿块回收；新版本连续两次启动在
+# 3 秒内崩溃即降级回旧版本，单次存活满 3 秒清零连败；旧版本保留窗 24 小时，窗满才可回收。
+# 时间与事件全由调用方给（不读时钟、不碰进程），只出动作意图；原子切换符号根、回收与预热的
+# 落地归 appd 与 BerryFS 版本视图面（内核 lane）。零 unsafe、零依赖、零 IO、零堆分配；
+# cfg_attr(not(test), no_std)：库本体 no_std（workspace none-target 全量构建可编），test 构建
+# 放开 std 仅为测试挂具。host 测试经 justfile test-host 显式行跑。
+description = "BerryOS stage-while-running version switch state machine core (pkgmgr contract 2, clause 2)"
+license = "Apache-2.0"
+
+[dependencies]

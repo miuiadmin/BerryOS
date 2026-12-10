@@ -427,11 +427,10 @@ fn damage_envelope(
 /// Linear 数值路径与 v1 逐位同式零漂）。StepEnd 恒 from（终点跳变由
 /// tick 完成分支钉板）。
 pub(crate) fn interp(easing: Easing, from: i32, to: i32, elapsed_ns: u64, dur_ns: u64) -> i32 {
-    let e = if dur_ns == 0 {
-        0 // 除零防御：视作零进度（完成跳变由 tick 完成分支承担）
-    } else {
-        elapsed_ns.min(dur_ns)
-    };
+    if dur_ns == 0 {
+        return from; // 除零防御：视作零进度（完成跳变由 tick 完成分支承担）
+    }
+    let e = elapsed_ns.min(dur_ns);
     let span = (to as i64) - (from as i64);
     match easing {
         Easing::Linear => {
@@ -709,5 +708,13 @@ mod tests {
         assert_eq!(kind_of(AnimProp::Width), AnimKind::Layout);
         assert_eq!(kind_of(AnimProp::Height), AnimKind::Layout);
         assert_eq!(kind_of(AnimProp::Gap), AnimKind::Layout);
+    }
+
+    #[test]
+    fn interp_zero_duration_returns_from_without_div_zero() {
+        for easing in [Easing::Linear, Easing::StepEnd, Easing::QuadOut, Easing::CubicOut] {
+            assert_eq!(interp(easing, 42, 100, 0, 0), 42, "{easing:?} elapsed=0");
+            assert_eq!(interp(easing, -17, 50, 10_000, 0), -17, "{easing:?} elapsed>0");
+        }
     }
 }

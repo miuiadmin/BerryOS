@@ -8,18 +8,19 @@
 use berry_gfx::cmd::Color;
 use berry_gfx::font::FontSize;
 use berry_ui::damage::RectI;
-use berry_ui::desc::{ColProps, Props, TextProps, TextStyle, ViewKind, ViewSpec};
+use berry_ui::desc::{ChipProps, ColProps, Props, RectProps, RowProps, TextProps, TextStyle, ViewKind, ViewSpec};
+use berry_ui::layout::CrossAlign;
 use berry_ui::metrics::{
     EmptyIconSource, IconSource, MonospaceTextMetrics, ProportionalTextMetrics, TextMetrics,
 };
-use berry_ui::{TextBuf, UiMain};
+use berry_ui::{Density, KindGeom, NodeId, TextBuf, UiMain};
 
 fn text_spec(bytes: &[u8], scale: FontSize) -> ViewSpec {
     ViewSpec {
         kind: ViewKind::Text,
         key: 0,
         props: Props::Text(TextProps {
-            style: TextStyle { fg: Color { r: 9, g: 9, b: 9 }, bg: None, scale },
+            style: TextStyle { fg: Color { r: 9, g: 9, b: 9 }, bg: None, scale, px_size: 0 },
             text: TextBuf::new(bytes).unwrap(),
         }),
     }
@@ -185,4 +186,283 @@ fn set_text_equal_len_wide_change_remeasures_under_proportional() {
     ui.set_text(t2, b"oy").unwrap(); // 等长换文（S8x16 等宽档）
     ui.layout();
     assert_eq!(ui.bounds(t2).unwrap(), before, "等宽供件等长换文 bounds 零漂移（v1 判据保留）");
+}
+
+/// 带连续像素字号的 Text 规格（`px` 0 = 走档位量宽；非 0 = 走像素量宽）。
+fn sized_text(bytes: &[u8], scale: FontSize, px: u16) -> ViewSpec {
+    ViewSpec {
+        kind: ViewKind::Text,
+        key: 0,
+        props: Props::Text(TextProps {
+            style: TextStyle { fg: Color { r: 9, g: 9, b: 9 }, bg: None, scale, px_size: px },
+            text: TextBuf::new(bytes).unwrap(),
+        }),
+    }
+}
+
+/// `set_props` 面同律：B 面（s7）的 `props_diff` Text 行把「等长换文」判成纯 PAINT，
+/// 前提是度量等宽——比例供件下等长不等宽（"ii" 18 → "WW" 60），不比宽就不重测：
+/// 文字的界滞留在 18、后面的兄弟不让位，而字形已经画到 60。A 面 `props_geom_equal`
+/// 对 Text 比字节，本来就重排——两面同绿。
+#[test]
+fn set_props_equal_len_wide_change_remeasures_under_proportional() {
+    // 三条量宽路各钉一遍：档位路（px_size 0 → 档位量宽）、连续像素路（px_size 34 →
+    // 像素量宽，比例供件折到 HD 档）、带全局字号比例的连续像素路（24 × 1500‰ = 36 →
+    // 同样折到 HD 档；不乘比例则 24 折到等宽档，宽不变——比宽须与布局量宽同一份 em）。
+    for (scale, px, permille) in
+        [(FontSize::S32x48, 0u16, 1000u16), (FontSize::S32x48, 34u16, 1000u16), (FontSize::S16x32, 24u16, 1500u16)]
+    {
+        let mut ui = UiMain::new(640, 64);
+        let _ = ui.set_font_scale(permille);
+        let root = ui.root();
+        let row = ui
+            .add(
+                root,
+                ViewSpec {
+                    kind: ViewKind::Row,
+                    key: 0,
+                    props: Props::Row(RowProps { gap: 0, w: None, h: None, cross: CrossAlign::Start }),
+                },
+            )
+            .unwrap();
+        let t = ui.add(row, sized_text(b"ii", scale, px)).unwrap();
+        let tail = ui
+            .add(
+                row,
+                ViewSpec {
+                    kind: ViewKind::Rect,
+                    key: 0,
+                    props: Props::Rect(RectProps { bg: Color { r: 1, g: 2, b: 3 }, w: Some(8), h: Some(8), radius: 0 }),
+                },
+            )
+            .unwrap();
+        ui.set_text_metrics(&PROP);
+        ui.set_viewport(640, 64);
+        ui.drain_damage();
+        ui.layout();
+        assert_eq!(ui.bounds(t).unwrap().w, 18, "ii = 2×9（px_size {px}）");
+        assert_eq!(ui.bounds(tail).unwrap().x, 18, "兄弟贴在文字右侧");
+
+        // 等长换文宽变（ii→WW）：内在宽 18→60——须重测，兄弟让位到 60。
+        ui.set_props(t, sized_text(b"WW", scale, px).props).unwrap();
+        let st = ui.layout();
+        assert!(st.measured > 0, "宽变须重测（px_size {px}）");
+        assert_eq!(ui.bounds(t).unwrap().w, 60, "WW = 2×30 → 重测生效（px_size {px}）");
+        assert_eq!(ui.bounds(tail).unwrap().x, 60, "兄弟让位（px_size {px}）");
+
+        // 等宽供件对照：等长换文 bounds 零漂移（v1 判据保留）。B 面另钉「等长等宽 =
+        // 纯 PAINT 零重测」；A 面对换文照旧全量重排（现状保留）。
+        ui.set_text_metrics(&MONO);
+        ui.set_viewport(640, 64);
+        ui.drain_damage();
+        ui.layout();
+        let t2 = ui.add(root, sized_text(b"hi", scale, px)).unwrap();
+        ui.layout();
+        let before = ui.bounds(t2).unwrap();
+        ui.set_props(t2, sized_text(b"oy", scale, px).props).unwrap(); // 等长换文（等宽供件）
+        let st = ui.layout();
+        assert_eq!(ui.bounds(t2).unwrap(), before, "等宽供件等长换文 bounds 零漂移（v1 判据保留，px_size {px}）");
+        #[cfg(feature = "s7")]
+        assert_eq!(st.measured, 0, "等长等宽：纯 PAINT 零重测（px_size {px}）");
+    }
+}
+
+/// 带标签的 Chip 规格。
+fn chip_spec(label: &[u8], selected: bool, on_tap: u32) -> ViewSpec {
+    ViewSpec {
+        kind: ViewKind::Chip,
+        key: 0,
+        props: Props::Chip(ChipProps { label: TextBuf::new(label).unwrap(), selected, on_tap }),
+    }
+}
+
+/// 一枚 Chip（标签 `label`）带一个贴右侧的兄弟：密度 `d`、字号比例 `permille`、比例供件下排好。
+fn chip_row(d: Density, permille: u16, label: &[u8]) -> (UiMain, NodeId, NodeId) {
+    let mut ui = UiMain::new(640, 200);
+    let _ = ui.set_density(d);
+    let _ = ui.set_font_scale(permille);
+    let root = ui.root();
+    let row = ui
+        .add(
+            root,
+            ViewSpec {
+                kind: ViewKind::Row,
+                key: 0,
+                props: Props::Row(RowProps { gap: 0, w: None, h: None, cross: CrossAlign::Start }),
+            },
+        )
+        .unwrap();
+    let chip = ui.add(row, chip_spec(label, false, 7)).unwrap();
+    let tail = ui
+        .add(
+            row,
+            ViewSpec {
+                kind: ViewKind::Rect,
+                key: 0,
+                props: Props::Rect(RectProps { bg: Color { r: 1, g: 2, b: 3 }, w: Some(8), h: Some(8), radius: 0 }),
+            },
+        )
+        .unwrap();
+    ui.set_text_metrics(&PROP);
+    ui.set_viewport(640, 200);
+    ui.drain_damage();
+    ui.layout();
+    (ui, chip, tail)
+}
+
+/// Chip 行同律（s7 面 `props_diff` 新补的 Chip 行；A 面 `props_geom_equal` 对照）：标签是
+/// Chip 的内在宽，等长换文与 Text 同律——比例供件下等长不等宽（"ii" 18 → "WW" 60），
+/// 不比宽就不重测：胶囊滞留旧宽、兄弟不让位。另钉 selected 是纯绘（不重排、只标脏自己
+/// 的界）、on_tap 是动作 id（B 面不置位；A 面照旧同界重绘，现状浪费保留）。
+#[test]
+fn chip_set_props_label_width_selection_and_action() {
+    let d = Density::new(5, 2);
+    let pad = KindGeom::at(d).chip_pad_x as i32;
+
+    // (1) 连续像素路：密度 5/2 的标签 em = 14 × 5/2 = 35 → 比例供件折到 HD 档（比例宽）。
+    //     等长换文宽变（ii→WW）：内在宽 18→60——须重测，兄弟让位。
+    let (mut ui, chip, tail) = chip_row(d, 1000, b"ii");
+    assert_eq!(ui.bounds(chip).unwrap().w, 18 + pad, "ii 标签宽 18 + 两侧留白");
+    assert_eq!(ui.bounds(tail).unwrap().x, 18 + pad, "兄弟贴在 Chip 右侧");
+    ui.set_props(chip, chip_spec(b"WW", false, 7).props).unwrap();
+    let _m = ui.layout().measured;
+    assert_eq!(ui.bounds(chip).unwrap().w, 60 + pad, "WW = 2×30 → 重测生效");
+    assert_eq!(ui.bounds(tail).unwrap().x, 60 + pad, "兄弟让位");
+    #[cfg(feature = "s7")]
+    assert!(_m > 0, "宽变须重测");
+
+    // (2) 带全局字号比例的连续像素路：35 × 1200‰ = 42 → 比例供件折到点阵档（等宽）。
+    //     等长等宽 = 纯 PAINT：界不动、零重测。比宽若不乘比例（仍按 35 折到 HD 档），
+    //     这里会被误判成宽变——比宽用的 em 须与布局量宽同一份。
+    let (mut ui, chip, tail) = chip_row(d, 1200, b"ii");
+    let (before, tail_before) = (ui.bounds(chip).unwrap(), ui.bounds(tail).unwrap());
+    ui.set_props(chip, chip_spec(b"WW", false, 7).props).unwrap();
+    let _m = ui.layout().measured;
+    assert_eq!(ui.bounds(chip).unwrap(), before, "等长等宽 bounds 零漂移（字号比例 1200‰）");
+    assert_eq!(ui.bounds(tail).unwrap(), tail_before, "兄弟不动（字号比例 1200‰）");
+    #[cfg(feature = "s7")]
+    assert_eq!(_m, 0, "等长等宽：纯 PAINT 零重测（字号比例 1200‰）");
+
+    // (3) 档位路：整数密度 1× 的标签走 S8x16 档（等宽）——同上，纯 PAINT。
+    let (mut ui, chip, tail) = chip_row(Density::ONE, 1000, b"ii");
+    let (before, tail_before) = (ui.bounds(chip).unwrap(), ui.bounds(tail).unwrap());
+    ui.set_props(chip, chip_spec(b"WW", false, 7).props).unwrap();
+    let _m = ui.layout().measured;
+    assert_eq!(ui.bounds(chip).unwrap(), before, "等长等宽 bounds 零漂移（档位路）");
+    assert_eq!(ui.bounds(tail).unwrap(), tail_before, "兄弟不动（档位路）");
+    #[cfg(feature = "s7")]
+    assert_eq!(_m, 0, "等长等宽：纯 PAINT 零重测（档位路）");
+
+    // (4) 选中态：底色与字色都在自己的界内换——不重排、只标脏自己这一块（不沿父链）。
+    ui.drain_damage();
+    let before = ui.bounds(chip).unwrap();
+    ui.set_props(chip, chip_spec(b"WW", true, 7).props).unwrap();
+    assert_eq!(ui.layout().measured, 0, "选中态不重排");
+    assert_eq!(ui.bounds(chip).unwrap(), before, "选中态不改界");
+    let dmg = ui.drain_damage();
+    let rects: Vec<_> = dmg.rects[..usize::from(dmg.count)]
+        .iter()
+        .filter(|r| r.w > 0 && r.h > 0)
+        .map(|r| (r.x as i32, r.y as i32, r.w as i32, r.h as i32))
+        .collect();
+    assert_eq!(rects, vec![(before.x, before.y, before.w, before.h)], "只标脏 Chip 自己的界");
+
+    // (5) on_tap：动作 id，不进几何也不进落笔——B 面零位置位、零标脏。
+    ui.set_props(chip, chip_spec(b"WW", true, 9).props).unwrap();
+    assert_eq!(ui.layout().measured, 0, "on_tap 不重排");
+    assert_eq!(ui.bounds(chip).unwrap(), before, "on_tap 不改界");
+    #[cfg(feature = "s7")]
+    assert_eq!(ui.drain_damage().count, 0, "on_tap 零标脏");
+}
+
+/// 五行同律（s7 面 `props_diff` 的 Progress / Check / Divider / Badge / Card 行）：结账后的
+/// 帧上，纯绘变只标脏自己的界、不沿父链、零重测；同值 `set_props` 零操作（损伤面空）。
+/// `tests/widgets*.rs` 里那五处只钉了「零重测」——那些测试中途不清损伤面，父链的大矩形
+/// 一直留在里面，少记一位纯绘也照样画得出来（把 Progress 的 value 位摘掉，那三件测试全绿）；
+/// 这里把损伤面钉死。
+#[cfg(feature = "s7")]
+#[test]
+fn five_rows_paint_only_set_props_dirty_own_rect_only() {
+    use berry_ui::desc::{BadgeProps, CardProps, CheckProps, DividerProps, ProgressProps, ProgressStyle};
+
+    fn spec(kind: ViewKind, props: Props) -> ViewSpec {
+        ViewSpec { kind, key: 0, props }
+    }
+    /// 节点自己的界（损伤矩形同型：i32 四元组）。
+    fn own(ui: &UiMain, n: NodeId) -> (i32, i32, i32, i32) {
+        let b = ui.bounds(n).unwrap();
+        (b.x, b.y, b.w, b.h)
+    }
+    /// 取走损伤面里的非空矩形。
+    fn dmg(ui: &mut UiMain) -> Vec<(i32, i32, i32, i32)> {
+        let d = ui.drain_damage();
+        d.rects[..usize::from(d.count)]
+            .iter()
+            .filter(|r| r.w > 0 && r.h > 0)
+            .map(|r| (r.x as i32, r.y as i32, r.w as i32, r.h as i32))
+            .collect()
+    }
+    let progress = |value, style| Props::Progress(ProgressProps { value, style });
+    let check = |checked| Props::Check(CheckProps { checked, on_change: 21 });
+    let divider = |inset_start, inset_end| {
+        Props::Divider(DividerProps { thickness: 4, inset_start, inset_end })
+    };
+    let badge = |count| Props::Badge(BadgeProps { count, show_dot: false });
+    let card = |elevation| Props::Card(CardProps { elevation, corner_radius: 8 });
+
+    // Stretch：Divider 没有内在宽（宽恒随父），Start 对齐下它是零宽、界空。
+    let mut ui = UiMain::new(320, 240);
+    let root = ui.root();
+    let col = ui
+        .add(
+            root,
+            ViewSpec {
+                kind: ViewKind::Col,
+                key: 0,
+                props: Props::Col(ColProps { gap: 8, w: None, h: None, cross: CrossAlign::Stretch }),
+            },
+        )
+        .unwrap();
+    let prg = ui.add(col, spec(ViewKind::Progress, progress(300, ProgressStyle::Linear))).unwrap();
+    let chk = ui.add(col, spec(ViewKind::Check, check(false))).unwrap();
+    let dv = ui.add(col, spec(ViewKind::Divider, divider(0, 0))).unwrap();
+    let bdg = ui.add(col, spec(ViewKind::Badge, badge(5))).unwrap();
+    let crd = ui.add(col, spec(ViewKind::Card, card(2))).unwrap();
+    // Card 只聚子：给它一个 8×16 的子，界才非空。
+    let _ = ui
+        .add(
+            crd,
+            spec(
+                ViewKind::Rect,
+                Props::Rect(RectProps { bg: Color { r: 1, g: 2, b: 3 }, w: Some(8), h: Some(16), radius: 0 }),
+            ),
+        )
+        .unwrap();
+    ui.layout();
+    ui.drain_damage(); // 结账：损伤面清空
+
+    // (1) 同值五连：零操作——零重测、损伤面空。
+    let same = [(prg, progress(300, ProgressStyle::Linear)), (chk, check(false)), (dv, divider(0, 0)), (bdg, badge(5)), (crd, card(2))];
+    for (n, p) in same {
+        ui.set_props(n, p).unwrap();
+    }
+    assert_eq!(ui.layout().measured, 0, "同值不重排");
+    assert_eq!(ui.drain_damage().count, 0, "同值零标脏");
+
+    // (2) 纯绘五连：各只标脏自己的界——界不动、零重测。
+    let steps = [
+        (prg, progress(900, ProgressStyle::Linear), "Progress value"),
+        (chk, check(true), "Check checked"),
+        (dv, divider(30, 30), "Divider inset"),
+        (bdg, badge(9), "Badge 同档变值"),
+        (crd, card(0), "Card elevation"),
+    ];
+    for (n, p, what) in steps {
+        let before = own(&ui, n);
+        assert!(before.2 > 0 && before.3 > 0, "{what}: 界非空");
+        ui.set_props(n, p).unwrap();
+        assert_eq!(ui.layout().measured, 0, "{what}: 纯绘零重测");
+        assert_eq!(own(&ui, n), before, "{what}: 界不动");
+        assert_eq!(dmg(&mut ui), vec![before], "{what}: 只标脏自己的界");
+    }
 }

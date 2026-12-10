@@ -39,6 +39,7 @@
 # 不并入主 smoke 族（ARM64 四跑零扰动纪律——主族 default 面单核；feature
 # 面独立通道）。FAIL 恒留档；SMOKE_LOCKDEP_KEEP_LOG=1 成功亦留。
 set -u
+export LC_ALL=C # 语区钉（2026-12-05，markers.sh 自检机查）：BSD grep/tr 在 UTF-8 语区遇串口非法字节会漏判标记或截断摘录——按字节判。
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"

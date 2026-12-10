@@ -6,7 +6,7 @@
 //! HAL 不依赖内核 crate）。**3-1 政策**（撤 2b-4「EL0 畸形号杀」）：未知/未实现
 //! 编号一律 `-ENOTSUP` 存活、绝不 panic；错误由用户态自理。
 //!
-//! v1 40 号编号全部在册（`abi_gen` 单源生成、经 `pub use` 转发——`tools/abi.toml`）；**39 号已实现（唯 0x85 `berry_attest` 预留位恒 `-ENOTSUP`——T-1 后在册真语义全实现 + A7-4 信号两号 + G4-2 0x21 pager 首形 + G4-4 X-3b 0x23 恒等选源 + X-6 刀① 0x24 批供表批 + 桌面UX刀D 0x88 power_off + CP-08 0x40 util 快照读 + cbox 刀1 0x42 排液〔跨根并回〕）**——
+//! v1 43 号编号全部在册（`abi_gen` 单源生成、经 `pub use` 转发——`tools/abi.toml`）；**42 号已实现（唯 0x85 `berry_attest` 预留位恒 `-ENOTSUP`——T-1 后在册真语义全实现 + A7-4 信号两号 + G4-2 0x21 pager 首形 + G4-4 X-3b 0x23 恒等选源 + X-6 刀① 0x24 批供表批 + 桌面UX刀D 0x88 power_off + CP-08 0x40 util 快照读 + cbox 刀1 0x42 排液〔跨根并回〕+ 开机双模式 0x43 boot_event 投递与授予〔2026-11-30〕）**——
 //! handle 三操作 + clock_read（3-1）+ VMO/Vmar 十一号（3-2 + G-eco get_size +
 //! P6 get_phys 用户态 DMA 面）+
 //! process_create/start/exit + process_get_exit_code（P5——`&&` 真退出码源）+
@@ -18,7 +18,8 @@
 //! （4-2b）+ thread_sleep（4-0，首个阻塞 syscall），全部经 [`HandleTable`]
 //! 能力门控——**权限在 handle 不在对象**。未注册槽由 HAL 默认返
 //! `-ENOTSUP`。**任务退出钩子**（Plan B → T-1 线程版）：任一任务
-//! 退出（含 fault 杀，码 0）经 [`task_exit_hook`] 做 Thread 簿记（join 唤醒）+
+//! 退出（含 fault 杀，码 = `berry_sched::FAULT_EXIT_CODE` 即 -14）经
+//! [`task_exit_hook`] 做 Thread 簿记（join 唤醒）+
 //! 活线程计数——末线程再 Process 收口（Exited + 唤醒 TERMINATED 同步 +
 //! drain 子表异步移交 HT_DRAINQ + release 双钉住——P2-2）——见下方 hook
 //! 注释。
@@ -57,7 +58,7 @@ use crate::handle::{
     ERR_BUSY, ERR_BAD_STATE, ERR_FAULT, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_NOT_SUPPORTED,
     ERR_NO_MEMORY, ERR_OUT_OF_RANGE, ERR_TIMEDOUT, RIGHT_DUPLICATE, RIGHT_MANAGE, RIGHT_MAP,
     RIGHT_TRANSFER, RIGHT_INSPECT,
-    RIGHT_READ, RIGHT_RECV, RIGHT_SEND, RIGHT_SIGNAL, RIGHT_WRITE, SIGNAL_READABLE,
+    RIGHT_READ, RIGHT_RECV, RIGHT_SEND, RIGHT_SIGNAL, RIGHT_WRITE, RIGHT_EXECUTE, SIGNAL_READABLE,
     SIGNAL_TERMINATED, SIGNAL_WRITABLE,
 };
 use crate::process::ProcState;
@@ -79,14 +80,15 @@ use core::ptr::NonNull;
 pub use crate::abi_gen::{
     CHAN_OPT_NO_INTENT, NR_CHANNEL_CREATE, NR_CHANNEL_RECV, NR_CHANNEL_RECV_N, NR_CHANNEL_SEND,
     NR_CLOCK_READ,
-    NR_CBOX_DRAIN, NR_EVENT_CREATE, NR_HANDLE_CLOSE, NR_HANDLE_DUPLICATE, NR_HANDLE_REPLACE, NR_OBJECT_SIGNAL,
+    NR_CBOX_DRAIN, NR_BOOT_EVENT, NR_EVENT_CREATE, NR_HANDLE_CLOSE, NR_HANDLE_DUPLICATE, NR_HANDLE_REPLACE, NR_OBJECT_SIGNAL,
     NR_OBJECT_WAIT_MANY, NR_OBJECT_WAIT_ONE, NR_PAGER_SUPPLY_MAPPED, NR_PAGER_SUPPLY_MAPPED_TABLE,
     NR_PAGER_SUPPLY_PAGES, NR_PROCESS_CREATE,
-    NR_PROCESS_EXIT, NR_PROCESS_GET_EXIT_CODE, NR_PROCESS_START, NR_PROCESS_SUSPEND,
+    NR_PROCESS_EXIT, NR_PROCESS_GET_EXIT_CODE, NR_PROCESS_PLEDGE, NR_PROCESS_START, NR_PROCESS_STATS, NR_PROCESS_SUSPEND,
+    NR_POWER_CAP_COMMIT, NR_POWER_UCLAMP_COMMIT,
     NR_SCHED_GETATTR, NR_SCHED_SETATTR, NR_SCHED_UTIL_SNAPSHOT, NR_THREAD_YIELD,
     NR_PROCESS_TERMINATE,
-    NR_POWER_OFF, NR_SIGNAL_SEND, NR_SIGNAL_TAKE, NR_THREAD_CREATE, NR_THREAD_EXIT,
-    NR_THREAD_SLEEP,
+    NR_POWER_OFF, NR_CPRNG_DRAW, NR_SIGNAL_SEND, NR_SIGNAL_TAKE, NR_THREAD_CREATE, NR_THREAD_EXIT,
+    NR_THREAD_SLEEP, NR_TIMER_SET,
     NR_THREAD_START, NR_VMAR_ALLOCATE, NR_VMAR_MAP,
     NR_VMAR_PROTECT, NR_VMAR_UNMAP, NR_VMO_COMMIT, NR_VMO_CREATE, NR_VMO_DECOMMIT,
     NR_VMO_GET_PHYS, NR_VMO_GET_SIZE, NR_VMO_READ, NR_VMO_WRITE, NR_VMO_CACHE_OP, VMO_CACHE_OP_CLEAN, VMO_CACHE_OP_INVALIDATE, VMO_CACHE_OP_CLEAN_INVALIDATE, VMO_OPT_CONTIGUOUS, VMO_OPT_PINNED};
@@ -128,7 +130,7 @@ pub fn bootstrap_table() -> &'static mut HandleTable {
 /// 解蔽——窗不触表且段计数 >0 禁切，见 `irq_window`）→ 同一表无并发访问；
 /// ③ 每个 handler 同一时刻至多持一张表的 `&mut`（跨表操作如 bootstrap 迁移
 /// 是**两张不同表**的借用，无别名）。
-fn caller_table(tf: &TrapFrame) -> Result<&'static mut HandleTable, i64> {
+pub(crate) fn caller_table(tf: &TrapFrame) -> Result<&'static mut HandleTable, i64> {
     // tag 优先（与 pi::holder_table 同派发）：EL1 常驻内核服务（spawn_with_tag
     // 挂私有表）→ 其表；tag==0（ktest/boot 期/共享表短命任务）→ 内核侧表。
     // ktest 在 sched::init 前跑 → current_tag()==0 → 落共享表，既有 EL1 面不变。
@@ -172,8 +174,8 @@ const COPY_CHUNK: usize = 256;
 
 /// 缓冲指针可访问性整段校验。EL1 调用方 → 只认内核高半直映区（ktest 静态
 /// 缓冲）；EL0 → 用户区 `[0x1000, 2^39)` 且**逐页走查当前 TTBR0**（= 调用者
-/// 自身表）验叶 AP：写需 AP∈{00,01}（EL1 可写），读需 AP≠11（11 = EL0 专属，
-/// 内核读不到）。任一页缺叶/权限不符 → false（调用方折 -EFAULT）。
+/// 自身表）验叶 AP：读写准入律单源 `berry_aokface::leaf_admits`（AP=11 =
+/// EL0/EL1 均只读，读得过写拒）。任一页缺叶/权限不符 → false（折 -EFAULT）。
 fn access_ok(caller_el1: bool, ptr: u64, len: u64, write: bool) -> bool {
     if len == 0 {
         return true;
@@ -201,6 +203,102 @@ fn access_ok(caller_el1: bool, ptr: u64, len: u64, write: bool) -> bool {
             }
         }
         true
+    }
+}
+
+/// EL0 调用方一段缓冲现在读得到吗（值域与逐页走查同一把尺；调用方自持页表锁窗）——`prefault`
+/// 读长度字前的界检用，是 [`access_ok`] 的只读外壳。
+pub(crate) fn user_span_readable(ptr: u64, len: u64) -> bool {
+    access_ok(false, ptr, len, false)
+}
+
+/// 0x84 telemetry_open 各 op 处理函数可能写回调用方缓冲的最大字节数（`op` = x1、`len` = x3）：
+/// 处理函数会先拒的参数返回 `None`，其余按各臂的冻结下限与满载容量取上界——`prefault` 按它供页，
+/// 与处理函数的写回范围同源。
+pub(crate) fn telemetry_out_len(op: u64, len: u64) -> Option<usize> {
+    match op {
+        TELEMETRY_OP_KLOG => {
+            if len == 0 || len as usize > TELEMETRY_SNAPSHOT_MAX {
+                None
+            } else {
+                Some(len as usize)
+            }
+        }
+        TELEMETRY_OP_MEMSTAT => {
+            if (len as usize) < MEMSTAT_REC_V1 {
+                None
+            } else {
+                Some(MEMSTAT_REC_V1)
+            }
+        }
+        TELEMETRY_OP_RINGS => {
+            if (len as usize) < RINGS_SNAP_HDR_V1 {
+                None
+            } else {
+                Some((len as usize).min(berry_telface::TELEMETRY_RINGS_MAX))
+            }
+        }
+        // op=7 双族环快照 V2（Wave 2BP——16 核全域）：len 门 = 32B 头；
+        // 写回上界 = V2 满载 58144B。
+        TELEMETRY_OP_RINGS_V2 => {
+            if (len as usize) < RINGS_SNAP_HDR_V1 {
+                None
+            } else {
+                Some((len as usize).min(berry_telface::TELEMETRY_RINGS_V2_MAX))
+            }
+        }
+        TELEMETRY_OP_WSRC => {
+            if (len as usize) < WSRC_SNAP_HDR_V1 {
+                None
+            } else {
+                Some((len as usize).min(berry_telface::TELEMETRY_WSRC_MAX))
+            }
+        }
+        TELEMETRY_OP_PROCSTAT => {
+            if (len as usize) < PROCSTAT_SNAP_HDR_V1 {
+                None
+            } else {
+                Some((len as usize).min(berry_telface::TELEMETRY_PROCSTAT_MAX))
+            }
+        }
+        // op=5 klog 跟随读（开机双模式）：len 门 = 48B 头；写回上界 = 头 + 两环
+        // 满载（32KiB）——超过部分本臂不写。
+        TELEMETRY_OP_KLOGFOLLOW => {
+            if (len as usize) < berry_telface::KLOG_FOLLOW_HDR {
+                None
+            } else {
+                Some(
+                    (len as usize).min(
+                        berry_telface::KLOG_FOLLOW_HDR
+                            + berry_hal_aarch64::klog_ring::KLOG_SNAPSHOT_CPUS_V1
+                                * TELEMETRY_SNAPSHOT_MAX,
+                    ),
+                )
+            }
+        }
+        // op=8 klog 跟随读 V2（Wave 2BR——16 核全域）：len 门 = 328B 头；
+        // 写回上界 = 头 + 16 环满载（256KiB）——超过部分本臂不写。
+        TELEMETRY_OP_KLOGFOLLOW_V2 => {
+            if (len as usize) < berry_telface::KLOG_FOLLOW_V2_HDR {
+                None
+            } else {
+                Some(
+                    (len as usize).min(
+                        berry_telface::KLOG_FOLLOW_V2_HDR
+                            + berry_hal_aarch64::klog_ring::KLOG_NCPUS * TELEMETRY_SNAPSHOT_MAX,
+                    ),
+                )
+            }
+        }
+        // op=6 开机事件环读：len 门 = 16B 头；写回上界 = 头 + 整环 256 条。
+        TELEMETRY_OP_BOOTEV => {
+            if (len as usize) < berry_telface::BOOT_EV_HDR {
+                None
+            } else {
+                Some((len as usize).min(berry_telface::BOOT_EV_CAP))
+            }
+        }
+        _ => None,
     }
 }
 
@@ -259,14 +357,11 @@ fn copy_from_user_locked(
     if !access_ok_window(caller_el1, src, dst.len() as u64, false, last_page) {
         return Err(ERR_FAULT);
     }
-    // SAFETY: 整段界检过（EL1 = 高半直映；EL0 = 调用者表逐页 AP 验过且
-    // 同窗持锁，见 [`access_ok_window`]）；无本核任务切换切进校验-拷贝间
-    // ——g3-1c-2 起双面：全屏蔽窗号（多数——屏蔽即无切换）；管道拷贝段
-    // 局部解蔽窗（send/recv——段级 preempt_disable 保无切换 §A113，窗在
-    // 调用点非此处内置，见 `irq_window`——内置对 TABLE 类号（vmo 面）还是
-    // tick 面活体违约：SQ 位不在集 ⇒ tick 入窗 expire_timeouts 物理取 SQ
-    // 于 KL 下 = §A126 同款七类锁序逆序，不只是切换面）。
-    unsafe { core::ptr::copy_nonoverlapping(src as *const u8, dst.as_mut_ptr(), dst.len()) };
+    // SAFETY: 整段界检过且经由 Wave 0 W0-8a PAN + extable 容错 `uaccess::copy_from_user`
+    // 拷贝——即便遇硬件非对齐/竞态撤页亦安全折返 -EFAULT 而不致 EL1 停机。
+    if !unsafe { berry_hal_aarch64::uaccess::copy_from_user(dst, src as usize) } {
+        return Err(ERR_FAULT);
+    }
     Ok(())
 }
 
@@ -300,8 +395,10 @@ fn copy_to_user_locked(
     if !access_ok_window(caller_el1, dst, src.len() as u64, true, last_page) {
         return Err(ERR_FAULT);
     }
-    // SAFETY: 同 copy_from_user_locked。
-    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, src.len()) };
+    // SAFETY: 同 copy_from_user_locked——经 PAN + extable 容错写出。
+    if !unsafe { berry_hal_aarch64::uaccess::copy_to_user(dst as usize, src) } {
+        return Err(ERR_FAULT);
+    }
     Ok(())
 }
 
@@ -325,19 +422,26 @@ fn copy_in_u64(caller_el1: bool, ptr: u64) -> Result<u64, i32> {
     if !access_ok(caller_el1, ptr, 8, false) {
         return Err(ERR_FAULT);
     }
-    // SAFETY: 界检过；8 字节对齐风险由页粒度走查容许（v1 非对齐只影响性能）。
-    Ok(unsafe { core::ptr::read_volatile(ptr as *const u64) })
+    // SAFETY: 经 PAN + extable 容错读入 8 字节（容忍非对齐且硬件容错）。
+    let mut buf = [0u8; 8];
+    if !unsafe { berry_hal_aarch64::uaccess::copy_from_user(&mut buf, ptr as usize) } {
+        return Err(ERR_FAULT);
+    }
+    Ok(u64::from_le_bytes(buf))
 }
 
 /// 窗内读一个 u64（调用方**已持**本 AS PT 锁 + 解蔽窗——W3-Q92 recv 容量
-/// 双读并窗的消费面）：同 [`copy_in_u64`] 的走查 + volatile 读，锁窗由
-/// 调用方持有（同 [`copy_from_user_locked`] 纪律）。
+/// 双读并窗的消费面）：同 [`copy_in_u64`] 的走查 + 容错读，锁窗由调用方持有。
 fn copy_in_u64_locked(caller_el1: bool, ptr: u64, last_page: &mut u64) -> Result<u64, i32> {
     if !access_ok_window(caller_el1, ptr, 8, false, last_page) {
         return Err(ERR_FAULT);
     }
-    // SAFETY: 界检过（同 copy_in_u64——8 字节对齐风险由页粒度走查容许）。
-    Ok(unsafe { core::ptr::read_volatile(ptr as *const u64) })
+    // SAFETY: 界检过（同 copy_in_u64——经 PAN + extable 容错读入）。
+    let mut buf = [0u8; 8];
+    if !unsafe { berry_hal_aarch64::uaccess::copy_from_user(&mut buf, ptr as usize) } {
+        return Err(ERR_FAULT);
+    }
+    Ok(u64::from_le_bytes(buf))
 }
 
 /// 窗内写一个 u64 到调用方 out 指针（调用方**已持** PT 锁——W3-Q92 recv
@@ -429,7 +533,14 @@ extern "C" fn sys_handle_replace(tf: &mut TrapFrame) -> i64 {
     match caller_table(tf) {
         Ok(t) => match t.replace(h, repl) {
             Ok(nh) => match copy_out_u32(caller_is_el1(tf), out, nh) {
-                Ok(()) => 0,
+                Ok(()) => {
+                    // 与 0x01 同律（锁类目同、持有面变化同）：replace 末尾的
+                    // close 臂关掉了旧句柄——睡眠者可能刚失去受捐边的 peer
+                    // handle，全图重推让边消失；只升锁类目不重推 = 留一条
+                    // stale boost 到下一个 block/wake 事件。
+                    crate::pi::recompute();
+                    0
+                }
                 Err(e) => e as i64,
             },
             Err(e) => e as i64,
@@ -469,6 +580,34 @@ extern "C" fn sys_clock_read(tf: &mut TrapFrame) -> i64 {
     }
 }
 
+/// Wave 0 W0-8c：`cprng_draw(buf, len)`（0x89）——从内核 ChaCha20 CSPRNG 抽取随机字节。
+/// `len == 0` 幂等返 0；`len > CPRNG_MAX_DRAW (4096)` 返 `-EINVAL`；写目标经 PAN + `extable`
+/// 容错 `copy_to_user`（坏地址返 `-EFAULT`）。
+extern "C" fn sys_cprng_draw(tf: &mut TrapFrame) -> i64 {
+    let (buf, len) = (tf.regs[1], tf.regs[2] as usize);
+    if len == 0 {
+        return 0;
+    }
+    if len > crate::cprng::CPRNG_MAX_DRAW {
+        return ERR_INVALID_ARG as i64;
+    }
+    let el1 = caller_is_el1(tf);
+    // 分块 256 字节从栈缓冲抽取并经 PAN + extable 写出，零堆分配、不占大栈帧。
+    let mut tmp = [0u8; 256];
+    let _pt = if el1 { None } else { Some(crate::vmar::pt_lock_current()) };
+    let mut last_page = SAME_PAGE_NONE;
+    let mut off = 0usize;
+    while off < len {
+        let n = (len - off).min(tmp.len());
+        crate::cprng::draw(&mut tmp[..n]);
+        if let Err(e) = copy_to_user_locked(el1, buf + off as u64, &tmp[..n], &mut last_page) {
+            return e as i64;
+        }
+        off += n;
+    }
+    0
+}
+
 /// `power_off()`（0x88，桌面UX刀D——guest 内关机最小闭环）：PSCI
 /// SYSTEM_OFF（0x84000008）经 HVC conduit。成功 = 整机下电**不归**（QEMU
 /// TCG/KVM 走 `qemu_system_shutdown_request`——PM-10 §1.6 实读）；返回 =
@@ -492,13 +631,15 @@ extern "C" fn sys_power_off(_tf: &mut TrapFrame) -> i64 {
 // 任务快照〔op=4 进程账读口刀——ProcStatHdrV1 40B 轻头＋40B
 // ProcStatRecV1×行数动态，本文件 procstat 臂＋
 // telemetry::procstat_snap_into，berryctl ps --json 与 bsh ps 消费〕；op 域
-// add-only，后续波次自 op=5 起按落地序取号）----
+// add-only，后续波次自 op=9 起按落地序取号）----
 
 /// 0x84 op 域常量**单源 = berry-telface**（klog=0 / memstat=1 / rings=2 /
-/// wsrc=3 / procstat=4——内核派发与 berry-sys 包装同引此，消内核/用户
-/// 双写）；后续波次自 op=5 起按落地序取号（add-only 纪律下预留号无执法值）。
+/// wsrc=3 / procstat=4 / klogfollow=5 / bootev=6 / rings_v2=7 /
+/// klogfollow_v2=8——内核派发与 berry-sys 包装同引此，消内核/用户双写）；
+/// 后续波次自 op=9 起按落地序取号（add-only 纪律下预留号无执法值）。
 use berry_telface::{
-    TELEMETRY_OP_KLOG, TELEMETRY_OP_MEMSTAT, TELEMETRY_OP_PROCSTAT, TELEMETRY_OP_RINGS,
+    TELEMETRY_OP_KLOG, TELEMETRY_OP_KLOGFOLLOW, TELEMETRY_OP_KLOGFOLLOW_V2, TELEMETRY_OP_BOOTEV,
+    TELEMETRY_OP_MEMSTAT, TELEMETRY_OP_PROCSTAT, TELEMETRY_OP_RINGS, TELEMETRY_OP_RINGS_V2,
     TELEMETRY_OP_WSRC,
 };
 
@@ -538,6 +679,14 @@ const WSRC_SNAP_HDR_V1: usize = 40;
 /// **新立不共用**（命名与注释语义绑 klog——stage 命名诚实，裁决 6）。
 static mut RING_SNAP_STAGE: [u8; berry_telface::TELEMETRY_RINGS_MAX] =
     [0; berry_telface::TELEMETRY_RINGS_MAX];
+
+/// op=7 V2 环快照暂存（16 核全域：32 头 + 32 段 + 16×64×24 切换 +
+/// 16×64×32 唤醒——容量 = telface `TELEMETRY_RINGS_V2_MAX` 58144B）。
+/// **单写者 = KL**：本 handler 恒 TABLE 类（KL 全局互斥跨核串行）+ ktest
+/// EL1 面同经 dispatch 取锁——`KLOG_SNAP_STAGE`/`RING_SNAP_STAGE` 同纪律
+/// **新立不共用**（stage 命名诚实，裁决 6 先例）。
+static mut RING_SNAP_STAGE_V2: [u8; berry_telface::TELEMETRY_RINGS_V2_MAX] =
+    [0; berry_telface::TELEMETRY_RINGS_V2_MAX];
 
 /// WakeSrc 槽表快照暂存（全表纯镜像装配 → copy_out 之间的稳定缓冲；容量
 /// = telface `TELEMETRY_WSRC_MAX` 满载 8232B：40 头＋128×64 行——与
@@ -656,6 +805,15 @@ fn rings_seg_put(
 /// [`PROCSTAT_SNAP_HDR_V1`] → -EINVAL；无上帽（变长填充返回值自证，
 /// len=40 单读头探几何〔探针先例〕）。
 ///
+/// op=5 klog 跟随读（开机双模式滚日志面）——48B 头 `KlogFollowHdr` 进出：调用方填
+/// `cur*`（首次 0 = 从环尾最新处开始），内核逐 CPU Acquire 读 pos 快照、落后超过
+/// 环长置 gap 从最旧起、否则拷 `[cur, pos)` 增量到头后按 CPU 序，不丢 128B 热尾；
+/// 回填 pos/n/gap，返回实写总字节（含头）。len 门：len<48 → -EINVAL。
+///
+/// op=6 开机事件环读（开机双模式真值源）——16B 头 `{cursor u64}` 进出，其后
+/// `BootRec` 16B/条；**返回新记录条数**（非字节）并回填新 cursor，游标落后超过
+/// 环长（256）从最老一条起给。所有进程可读、只读。len 门：len<16 → -EINVAL。
+///
 /// 拒面：op 域外 → -ENOTSUP；copy_out 失败 → -EFAULT（klog 臂逐环分段拷贝，
 /// 失败前的段已写——诚实部分读，调用方重试；memstat/rings/wsrc/procstat
 /// 臂单发整段无半写面）。零 handle 零权利位（系统级遥测读面——统计信号非对象
@@ -687,7 +845,7 @@ extern "C" fn sys_telemetry_open(tf: &mut TrapFrame) -> i64 {
             // SAFETY: 单写者 = KL（见 KLOG_SNAP_STAGE 注）；本 handler 全程 KL 窗。
             let stage = unsafe { &mut *core::ptr::addr_of_mut!(KLOG_SNAP_STAGE) };
             let mut total: usize = 0;
-            for cpu in 0..berry_hal_aarch64::klog_ring::KLOG_NCPUS {
+            for cpu in 0..berry_hal_aarch64::klog_ring::KLOG_SNAPSHOT_CPUS_V1 {
                 let rem = len as usize - total;
                 if rem == 0 {
                     break;
@@ -758,6 +916,37 @@ extern "C" fn sys_telemetry_open(tf: &mut TrapFrame) -> i64 {
                 Err(e) => e as i64,      // -EFAULT 透传（单发整段无半写面）
             }
         }
+        // op=7 双族环快照 V2（Wave 2BP——16 核全域）：与 op=2 同装配律，
+        // 差异只在段数（32 段：2 族 × 16 CPU）与头（version=2、
+        // ring_cpus=16）。V1 ABI 冻结不动，全域读口走本 op。
+        TELEMETRY_OP_RINGS_V2 => {
+            if (len as usize) < RINGS_SNAP_HDR_V1 {
+                return ERR_INVALID_ARG as i64;
+            }
+            let el1 = caller_is_el1(tf);
+            // 输出总界 = 用户 len 与 V2 满载容量的 min。
+            let limit = (len as usize).min(berry_telface::TELEMETRY_RINGS_V2_MAX);
+            // SAFETY: 单写者 = KL（见 RING_SNAP_STAGE_V2 注）；本 handler 全程 KL 窗。
+            let stage = unsafe { &mut *core::ptr::addr_of_mut!(RING_SNAP_STAGE_V2) };
+            let mut cursor = RINGS_SNAP_HDR_V1; // 头区预留——头最后落笔
+            for cpu in 0..berry_telface::TELEMETRY_RINGS_V2_CPUS as u32 {
+                rings_seg_put(stage, &mut cursor, limit,
+                    berry_telface::RING_FAMILY_SWITCH, cpu,
+                    crate::telemetry::ring_snap_into);
+            }
+            for cpu in 0..berry_telface::TELEMETRY_RINGS_V2_CPUS as u32 {
+                rings_seg_put(stage, &mut cursor, limit,
+                    berry_telface::RING_FAMILY_WAKE, cpu,
+                    crate::telemetry::wake_ring_snap_into);
+            }
+            let mut hbuf = [0u8; RINGS_SNAP_HDR_V1];
+            berry_telface::rings_hdr_write(&crate::telemetry::rings_hdr_v2(), &mut hbuf);
+            stage[..RINGS_SNAP_HDR_V1].copy_from_slice(&hbuf);
+            match copy_to_user(el1, ptr, &stage[..cursor]) {
+                Ok(()) => cursor as i64, // ≥32 头自证
+                Err(e) => e as i64,      // -EFAULT 透传（单发整段无半写面）
+            }
+        }
         // op=3 WakeSrc 槽表纯镜像（槽表读口刀）：len 冻结下限门 → 全表装配
         //（telemetry::wsrc_table_snap_into——装配序双不变式：N 先读 Acquire
         // →逐槽逐字段 Relaxed 读→now_vct 行读毕后取→头最后落笔）→ 单发
@@ -816,15 +1005,350 @@ extern "C" fn sys_telemetry_open(tf: &mut TrapFrame) -> i64 {
                 Err(e) => e as i64,  // -EFAULT 透传（单发整段无半写面）
             }
         }
-        _ => ERR_NOT_SUPPORTED as i64, // op 域外（后续波次自 op=5 起按落地序取号）
+        // op=5 klog 跟随读（开机双模式滚日志面）：48B 头 copy_in → 逐 CPU 跟读
+        //（区间判定 berry-telface::klog_follow 单源；数据经 KLOG_SNAP_STAGE 单写者
+        // 暂存、按 CPU 序拷到头后）→ 头回填 copy_out。**不取打印锁**（0x84 整号
+        // SQ_RQ_TABLE 类，入口已取 SQ/RQ/KL）；不丢 128B 热尾（静默后末行要能
+        // 读到）。返回实写总字节（头 + 数据）。拒绝面：len<48 → -EINVAL；
+        // copy_in/out 失败 → -EFAULT（数据段已写部分诚实保留，头未回填——
+        // 调用方游标不动，重试即重取）。
+        TELEMETRY_OP_KLOGFOLLOW => {
+            if (len as usize) < berry_telface::KLOG_FOLLOW_HDR {
+                return ERR_INVALID_ARG as i64;
+            }
+            let el1 = caller_is_el1(tf);
+            let mut hraw = [0u8; berry_telface::KLOG_FOLLOW_HDR];
+            if let Err(e) = copy_from_user(el1, ptr, &mut hraw) {
+                return e as i64;
+            }
+            let mut hdr = berry_telface::klog_follow_hdr_read(&hraw);
+            hdr.rsv = 0;
+            let data_cap = (len as usize - berry_telface::KLOG_FOLLOW_HDR)
+                .min(berry_hal_aarch64::klog_ring::KLOG_SNAPSHOT_CPUS_V1 * TELEMETRY_SNAPSHOT_MAX);
+            let mut gap = 0u32;
+            let mut off = 0usize;
+            // SAFETY: 单写者 = KL（见 KLOG_SNAP_STAGE 注）；本 handler 全程 KL 窗。
+            let stage = unsafe { &mut *core::ptr::addr_of_mut!(KLOG_SNAP_STAGE) };
+            for cpu in 0..berry_hal_aarch64::klog_ring::KLOG_SNAPSHOT_CPUS_V1 {
+                let rem = (data_cap - off).min(TELEMETRY_SNAPSHOT_MAX);
+                let (new_cur, n, g, pos) = berry_hal_aarch64::klog_ring::read_since(
+                    cpu,
+                    hdr.cur[cpu],
+                    &mut stage[..rem],
+                );
+                if n > 0 {
+                    match copy_to_user(
+                        el1,
+                        ptr + (berry_telface::KLOG_FOLLOW_HDR + off) as u64,
+                        &stage[..n],
+                    ) {
+                        Ok(()) => off += n,
+                        Err(e) => return e as i64, // -EFAULT 透传（已写段诚实保留）
+                    }
+                }
+                hdr.cur[cpu] = new_cur;
+                hdr.pos[cpu] = pos;
+                hdr.n[cpu] = n as u32;
+                if g {
+                    gap |= 1 << cpu;
+                }
+            }
+            hdr.gap = gap;
+            berry_telface::klog_follow_hdr_write(&hdr, &mut hraw);
+            match copy_to_user(el1, ptr, &hraw) {
+                Ok(()) => (berry_telface::KLOG_FOLLOW_HDR + off) as i64,
+                Err(e) => e as i64,
+            }
+        }
+        // op=8 klog 跟随读 V2（Wave 2BR——16 核全域）：328B 头 copy_in →
+        // 逐 CPU 跟读（区间判定 berry-telface::klog_follow 单源；数据经
+        // KLOG_SNAP_STAGE 单写者暂存、按 CPU 序拷到头后）→ 头回填 copy_out。
+        // **不取打印锁**；不丢 128B 热尾。返回实写总字节（头 + 数据）。
+        // 拒绝面：len<328 → -EINVAL；copy_in/out 失败 → -EFAULT。
+        TELEMETRY_OP_KLOGFOLLOW_V2 => {
+            if (len as usize) < berry_telface::KLOG_FOLLOW_V2_HDR {
+                return ERR_INVALID_ARG as i64;
+            }
+            let el1 = caller_is_el1(tf);
+            let mut hraw = [0u8; berry_telface::KLOG_FOLLOW_V2_HDR];
+            if let Err(e) = copy_from_user(el1, ptr, &mut hraw) {
+                return e as i64;
+            }
+            let mut hdr = berry_telface::klog_follow_hdr_v2_read(&hraw);
+            hdr.rsv = 0;
+            let data_cap = (len as usize - berry_telface::KLOG_FOLLOW_V2_HDR)
+                .min(berry_hal_aarch64::klog_ring::KLOG_NCPUS * TELEMETRY_SNAPSHOT_MAX);
+            let mut gap = 0u32;
+            let mut off = 0usize;
+            // SAFETY: 单写者 = KL（见 KLOG_SNAP_STAGE 注）；本 handler 全程 KL 窗。
+            let stage = unsafe { &mut *core::ptr::addr_of_mut!(KLOG_SNAP_STAGE) };
+            for cpu in 0..berry_hal_aarch64::klog_ring::KLOG_NCPUS {
+                let rem = (data_cap - off).min(TELEMETRY_SNAPSHOT_MAX);
+                let (new_cur, n, g, pos) = berry_hal_aarch64::klog_ring::read_since(
+                    cpu,
+                    hdr.cur[cpu],
+                    &mut stage[..rem],
+                );
+                if n > 0 {
+                    match copy_to_user(
+                        el1,
+                        ptr + (berry_telface::KLOG_FOLLOW_V2_HDR + off) as u64,
+                        &stage[..n],
+                    ) {
+                        Ok(()) => off += n,
+                        Err(e) => return e as i64, // -EFAULT 透传（已写段诚实保留）
+                    }
+                }
+                hdr.cur[cpu] = new_cur;
+                hdr.pos[cpu] = pos;
+                hdr.n[cpu] = n as u32;
+                if g {
+                    gap |= 1 << cpu;
+                }
+            }
+            hdr.gap = gap;
+            berry_telface::klog_follow_hdr_v2_write(&hdr, &mut hraw);
+            match copy_to_user(el1, ptr, &mut hraw) {
+                Ok(()) => (berry_telface::KLOG_FOLLOW_V2_HDR + off) as i64,
+                Err(e) => e as i64,
+            }
+        }
+        // op=6 开机事件环读（开机双模式真值源）：16B 头 copy_in → 按快照 pos 取
+        // 区间（berry-telface::boot_ring 单源：游标落后超过环长从最老一条起给）
+        // → 256B 栈块分块编码（16 条/块，零 static stage）拷到头后 → 头回填
+        // 新游标。**返回新记录条数**（非字节——契约 §6.2）。所有进程可读、只读、
+        // 不取打印锁。拒绝面：len<16 → -EINVAL；copy_in/out 失败 → -EFAULT。
+        TELEMETRY_OP_BOOTEV => {
+            if (len as usize) < berry_telface::BOOT_EV_HDR {
+                return ERR_INVALID_ARG as i64;
+            }
+            let el1 = caller_is_el1(tf);
+            let mut hraw = [0u8; berry_telface::BOOT_EV_HDR];
+            if let Err(e) = copy_from_user(el1, ptr, &mut hraw) {
+                return e as i64;
+            }
+            let cur = berry_telface::boot_ev_hdr_read(&hraw) as usize;
+            let cap_recs =
+                (len as usize - berry_telface::BOOT_EV_HDR) / berry_telface::BOOT_EV_REC;
+            let (start, n, _gap) =
+                berry_telface::boot_ring::read(cur, crate::bootface::pos(), cap_recs);
+            let per = COPY_CHUNK / berry_telface::BOOT_EV_REC;
+            let mut chunk = [0u8; COPY_CHUNK];
+            let mut done = 0usize;
+            while done < n {
+                let k = (n - done).min(per);
+                let got = crate::bootface::encode_range(start + done, k, &mut chunk[..k * berry_telface::BOOT_EV_REC]);
+                if got != k {
+                    break; // 理论不可达（块内余量恰 k 条）
+                }
+                match copy_to_user(
+                    el1,
+                    ptr + (berry_telface::BOOT_EV_HDR + done * berry_telface::BOOT_EV_REC) as u64,
+                    &chunk[..k * berry_telface::BOOT_EV_REC],
+                ) {
+                    Ok(()) => done += k,
+                    Err(e) => return e as i64, // -EFAULT 透传（已写段诚实保留，头未回填）
+                }
+            }
+            berry_telface::boot_ev_hdr_write((start + done) as u64, &mut hraw);
+            match copy_to_user(el1, ptr, &hraw) {
+                Ok(()) => done as i64,
+                Err(e) => e as i64,
+            }
+        }
+        _ => ERR_NOT_SUPPORTED as i64, // op 域外（后续波次自 op=8 起按落地序取号）
+    }
+}
+
+/// `berry_boot_event(hproc_or_0, id, arg)`（0x43，开机双模式契约 §6.2）：开机
+/// 事件环投递与角色授予，按首参分两用——
+/// - `hproc_or_0 == 0` 是**投递**：要求调用方进程的 `boot_role` 为真（无进程面
+///   的内核任务/ktest 期同 -EACCES），`id` 必须是用户态可投的阶段 20..=28
+///   （词表单源 berry-telface::stage_user_postable，否则 -EINVAL），内核查表、盖
+///   CNTVCT 时戳入环、返回 0。真值由表算出，投递者不自带数值（甲11）。
+/// - `hproc_or_0 != 0` 且 `id == 0` 是**授予**，认创建者身份两形（三门控；先 Thread
+///   后 Process，与 `sched_setattr` 同序）：Thread 句柄持 `RIGHT_SET_POLICY`（thread_create
+///   给创建者的出生权）——落的是该线程所属进程的旗；或 Process 句柄持
+///   `RIGHT_MANAGE`（process_create 给创建者的那把，process_start、process_terminate
+///   同门）。两形都不是 -EBADF（类型不符）或 -EACCES（缺权）。把该进程的 `boot_role`
+///   置真并返回 0；`id != 0` → -EINVAL。（初版写的是 Process 的 SET_POLICY——
+///   process_create 给创建者的句柄不带这把权，ktest 靴上实抓 -EACCES 后改。）
+///
+/// 角色是进程级旗标，不继承子进程（`Process::new` 恒 false；显式白名单——
+/// 授予点在 berry-exec 的 `SpawnSpec.boot_role`，svcmgr 只在七个服务上置真）。
+/// 锁类 SVC_CLASS_TABLE（授予臂走 handle 表三门控；投递臂零锁
+/// ——只读 current 进程旗标 + 原子分槽写环）。零串口输出。
+extern "C" fn sys_boot_event(tf: &mut TrapFrame) -> i64 {
+    let (h, id, arg) = (tf.regs[1] as u32, tf.regs[2] as u32, tf.regs[3] as u32);
+    if h == 0 {
+        if !berry_telface::stage_user_postable(id) {
+            return ERR_INVALID_ARG as i64;
+        }
+        let p = berry_sched::current_pinned();
+        if p == 0 {
+            return ERR_ACCESS_DENIED as i64; // 无 Process 面（内核任务/ktest 期）零角色
+        }
+        // SAFETY: current_pinned 指针有效（同 signal_take）；SVC 屏蔽窗内单核读。
+        let has_role = match unsafe { (*(p as *mut ObjRef)).obj.as_process() } {
+            Some(proc) => proc.boot_role,
+            None => return ERR_BAD_HANDLE as i64, // 不可达防御面（钉住源必为 Process）
+        };
+        if !has_role {
+            return ERR_ACCESS_DENIED as i64;
+        }
+        crate::bootface::post(id, arg);
+        0
+    } else {
+        if id != 0 {
+            return ERR_INVALID_ARG as i64;
+        }
+        let Ok(t) = caller_table(tf) else { return ERR_BAD_HANDLE as i64 };
+        // 创建者身份两形（三门控；先 Thread 后 Process，与 sched_setattr 同序）：
+        // Thread 句柄持 RIGHT_SET_POLICY（thread_create 给创建者的出生权）——落的是
+        // 该线程所属进程的旗；或 Process 句柄持 RIGHT_MANAGE（process_create 给创建者
+        // 的那把，process_start、process_terminate 同门）。只认创建者拿得到的那两把权：
+        // 子进程不继承，别的进程经 duplicate 收紧后拿不到。
+        let obj = match t.get_raw(h, ObjType::Thread, RIGHT_SET_POLICY) {
+            Ok((o, _)) => o,
+            Err(e_thread) => match t.get_raw(h, ObjType::Process, RIGHT_MANAGE) {
+                Ok((o, _)) => o,
+                // 两形都不是：第二形是「类型不符」就回报第一形的错（Thread 缺权要
+                // 说 -EACCES）；第二形是 Process 缺 MANAGE 就如实回 -EACCES。
+                Err(e_proc) => {
+                    return if e_proc == ERR_BAD_HANDLE { e_thread } else { e_proc } as i64
+                }
+            },
+        };
+        // SAFETY: get_raw 三门控已过（在表、类型、持权）；Thread::owner 指向在表的
+        // Process（构造即钉住、持引用）；SVC IRQ 屏蔽窗内单核写 plain bool。
+        let set = unsafe {
+            match &mut (*obj.as_ptr()).obj {
+                KernelObj::Thread(th) => (*th.owner().as_ptr()).obj.as_process_mut()
+                    .map(|proc| proc.boot_role = true),
+                KernelObj::Process(proc) => Some(proc.boot_role = true),
+                _ => None,
+            }
+        };
+        if set.is_none() {
+            return ERR_BAD_HANDLE as i64;
+        }
+        0
+    }
+}
+
+/// API 1 防绕过守卫（挂 HAL `SVC_ALLOW_GATE`）：在任何锁与 pre-fault 之前执行。
+///
+/// 1. 只门控 EL0 用户态调用方（EL1/ktest 保留全谱）；
+/// 2. `NR_PROCESS_EXIT (0x33)` 始终放行，保证沙箱进程永不卡死不可退出；
+/// 3. 若进程已通过 `0x44 process_pledge(op=4)` 锁定 `svc_trampoline`，则 `ELR_EL1 - 4`
+///    必须落在 `[start, end)` 内（防止用户代码自写汇编 `svc #0` 绕过标准跳板）；
+/// 4. 校验 `syscall_mask[nr >> 6]` 对应比特是否置位。
+pub(crate) fn svc_allow_gate(tf: &TrapFrame, nr: usize) -> bool {
+    if (tf.spsr >> 2) & 0x3 != 0 {
+        return true;
+    }
+    if nr == NR_PROCESS_EXIT {
+        return true;
+    }
+    let p = berry_sched::current_pinned();
+    if p == 0 {
+        return true;
+    }
+    // SAFETY: current_pinned 为当前活 Process 的钉住指针。
+    let Some(proc) = (unsafe { (*(p as *mut ObjRef)).obj.as_process() }) else {
+        return true;
+    };
+    let start = proc.svc_trampoline_start.load(core::sync::atomic::Ordering::Acquire);
+    let end = proc.svc_trampoline_end.load(core::sync::atomic::Ordering::Acquire);
+    if start < end {
+        let svc_pc = (tf.elr as usize).wrapping_sub(4);
+        if svc_pc < start || svc_pc >= end {
+            return false;
+        }
+    }
+    if nr > 0xFF {
+        return false;
+    }
+    let word = proc.syscall_mask[nr >> 6].load(core::sync::atomic::Ordering::Acquire);
+    (word & (1u64 << (nr & 63))) != 0
+}
+
+/// `process_pledge(hproc, op, arg1, arg2)`（0x44）：进程级系统调用位图单调收紧与
+/// EL0 `svc` 跳板区间单次锁定。
+///
+/// - `hproc == 0`：对当前进程生效；`hproc != 0`：要求 Process 句柄持 `RIGHT_MANAGE`；
+/// - `op = 0..=3`：`syscall_mask[op] &= arg1`（只缩不扩，`op=0` 强保 `NR_PROCESS_EXIT`），
+///   `arg2` 必须为 0；
+/// - `op = 4`：单次不可逆锁定 `svc_trampoline = [arg1, arg2)`（4 字节对齐且 `<= USER_VA_END`）。
+extern "C" fn sys_process_pledge(tf: &mut TrapFrame) -> i64 {
+    let (h, op, arg1, arg2) = (
+        tf.regs[1] as u32,
+        tf.regs[2] as u32,
+        tf.regs[3],
+        tf.regs[4],
+    );
+    let target_ptr: *const ObjRef = if h == 0 {
+        let p = berry_sched::current_pinned();
+        if p == 0 {
+            return ERR_ACCESS_DENIED as i64;
+        }
+        p as *const ObjRef
+    } else {
+        let Ok(t) = caller_table(tf) else { return ERR_BAD_HANDLE as i64 };
+        match t.get_raw(h, ObjType::Process, RIGHT_MANAGE) {
+            Ok((obj, _)) => obj.as_ptr(),
+            Err(e) => return e as i64,
+        }
+    };
+    // SAFETY: target_ptr 来自 current_pinned 或 get_raw 三门控后的有效 Process 对象。
+    let Some(proc) = (unsafe { (*target_ptr).obj.as_process() }) else {
+        return ERR_BAD_HANDLE as i64;
+    };
+    match op {
+        0..=3 => {
+            if arg2 != 0 {
+                return ERR_INVALID_ARG as i64;
+            }
+            let mask = if op == 0 {
+                arg1 | (1u64 << NR_PROCESS_EXIT)
+            } else {
+                arg1
+            };
+            proc.syscall_mask[op as usize].fetch_and(mask, core::sync::atomic::Ordering::AcqRel);
+            0
+        }
+        4 => {
+            if arg1 == 0
+                || arg1 >= arg2
+                || arg2 > USER_VA_END
+                || (arg1 & 3) != 0
+                || (arg2 & 3) != 0
+            {
+                return ERR_INVALID_ARG as i64;
+            }
+            // 不可逆单次锁定：若已设置过，拒绝再次修改。
+            if proc
+                .svc_trampoline_end
+                .load(core::sync::atomic::Ordering::Acquire)
+                != 0
+            {
+                return ERR_ACCESS_DENIED as i64;
+            }
+            proc.svc_trampoline_start
+                .store(arg1 as usize, core::sync::atomic::Ordering::Release);
+            proc.svc_trampoline_end
+                .store(arg2 as usize, core::sync::atomic::Ordering::Release);
+            0
+        }
+        _ => ERR_INVALID_ARG as i64,
     }
 }
 
 /// MONOTONIC 纳秒 → CNTVCT 周期（先商后余防中间溢出，与 [`sys_clock_read`]
 /// 对称——`deadline_ns × 62.5MHz` 直乘在 ~29 年处溢 u64，拆两项后安全）。
-/// `freq==0` → `None`（真机异常，调用方折 -ENOTSUP）。
+/// `freq==0` → `None`——取频在 boot 一开头解析并缓存，零频在那里致命停机，这一臂
+/// 运行期到不了，留着是不除零的保底。
 fn ns_to_vct(ns: u64) -> Option<u64> {
-    // SAFETY: 只读 CNTFRQ（timer::init 后恒有效）。
     let freq = berry_hal_aarch64::timer::cntfrq();
     if freq == 0 {
         return None;
@@ -836,8 +1360,9 @@ fn ns_to_vct(ns: u64) -> Option<u64> {
 /// 计时源）。换算 = `timer::ticks_to_ns`：init 预计算倒数乘-移对（下一代
 /// 优化 #1——热路径 1 mul + 1 shift 消解 2×udiv；send/recv 3 处换算每往返
 /// 省 54-138 cycles）。慢路两除精确式与 `sys_clock_read` 同形；QEMU virt
-/// 62.5MHz（ns/tick=16 二进精准）两路逐位一致。`freq==0` → 0（真机异常
-/// 语境——帽永不触发，方向安全）。
+/// 62.5MHz（ns/tick=16 二进精准）两路逐位一致。`freq==0` → 0 只是不除零的保底值
+/// ——取频（`timer::resolve_freq`，`rust_main` 一开头）之后运行期不可达：零频或合理域
+/// 之外的频率在那里致命停机。
 fn vct_ns() -> u64 {
     berry_hal_aarch64::timer::ticks_to_ns(berry_hal_aarch64::timer::cntvct())
 }
@@ -857,6 +1382,45 @@ extern "C" fn sys_thread_sleep(tf: &mut TrapFrame) -> i64 {
     if target_vct > berry_hal_aarch64::timer::cntvct() {
         // 未到点才睡：已过点立即返回（屏蔽窗契约由 SVC 入口满足）。
         berry_sched::block_current(0, 0, target_vct);
+    }
+    0
+}
+
+/// `timer_set(deadline_ns, slack_ns, slack_policy)`（0x63，Wave 2CJ——
+/// CP-11 剩余项「`zx_timer_set` 形三元组 syscall ABI」的 v1 单形）：
+///
+/// - `deadline_ns`：绝对 MONOTONIC 纳秒（与 `clock_read`/`thread_sleep`
+///   同坐标系；已过点立即返回 0——poll 语义）。
+/// - `slack_ns`：本任务**下一次睡眠**的显式 timer slack 帽（LATE-only；
+///   0 = exact 逃生舱；上限 999,999,999 ns 与 bootparams `timer_slack`
+///   同域）。`u64::MAX` = 未覆写（走全局帽/intent 表）；有限值 =
+///   per-task 覆写，睡醒后自动清回（一次性）。
+/// - `slack_policy`：v1 单形 LATE-only（恒 0；非 0 → `-ENOTSUP`——
+///   Zircon CENTER/EARLY 形留窗，见 slackface 头注）。
+///
+/// 零 handle（当前线程自面）。锁类 = `SVC_CLASS_SQ_RQ`（与
+/// `thread_sleep` 同族——阻塞睡）。睡眠经 `berry_sched::block_current`
+/// （纯 sleep：obj=0 只能超时自醒）；per-task slack 覆写在同一 SQ+RQ
+/// 锁窗内写入/清除（无并发撕裂）。
+extern "C" fn sys_timer_set(tf: &mut TrapFrame) -> i64 {
+    let deadline_ns = tf.regs[1] as u64;
+    let slack_ns = tf.regs[2] as u64;
+    let slack_policy = tf.regs[3] as u8;
+    if slack_policy != 0 {
+        return ERR_NOT_SUPPORTED as i64; // v1 单形 LATE-only；CENTER/EARLY 留窗
+    }
+    if slack_ns > 999_999_999 {
+        return ERR_INVALID_ARG as i64; // 与 bootparams timer_slack 同域（u32 ns 上界）
+    }
+    let Some(target_vct) = ns_to_vct(deadline_ns) else {
+        return ERR_NOT_SUPPORTED as i64; // 频率不可读（真机异常，同 clock_read）
+    };
+    // SAFETY: 只读 CNTVCT。
+    if target_vct > berry_hal_aarch64::timer::cntvct() {
+        // 未到点才睡：已过点立即返回（屏蔽窗契约由 SVC 入口满足）。
+        berry_sched::set_current_timer_slack(slack_ns);
+        berry_sched::block_current(0, 0, target_vct);
+        berry_sched::clear_current_timer_slack();
     }
     0
 }
@@ -887,6 +1451,9 @@ fn vme(e: VmarError) -> i32 {
         VmarError::VmoNotCommitted => ERR_BAD_STATE,
         VmarError::NoFrames => ERR_NO_MEMORY,
         VmarError::NoMem => ERR_NO_MEMORY, // regions try 化（3b3 H2）
+        // 页表帧回收刀死亡门：子 Vmar 活过根之后对已拆表树的写操作——对象
+        // 尚在调用方表里但所属地址空间已销毁，属状态错而非参数错。
+        VmarError::Dead => ERR_BAD_STATE,
     }
 }
 
@@ -969,12 +1536,13 @@ extern "C" fn sys_vmo_create(tf: &mut TrapFrame) -> i64 {
         Err(e) => return voe(e) as i64,
     };
     // G4-2：demand 位附加 SET_POLICY（§5-① 裁决——demand VMO 首消费，
-    // 0x21 双验之一；默认面权利集逐位不变）+ TRANSFER（Zircon 默认携位）。
+    // 0x21 双验之一）+ TRANSFER（Zircon 默认携位）；Wave 0 W0-6b：常规与按需
+    // VMO 均附 RIGHT_EXECUTE 以便装载器按段映射 UserRx（数据 VMO 可经 duplicate 剥离）。
     let rights = if demand {
-        RIGHT_READ | RIGHT_WRITE | RIGHT_MAP | RIGHT_DUPLICATE | RIGHT_SET_POLICY
+        RIGHT_READ | RIGHT_WRITE | RIGHT_EXECUTE | RIGHT_MAP | RIGHT_DUPLICATE | RIGHT_SET_POLICY
             | RIGHT_TRANSFER
     } else {
-        RIGHT_READ | RIGHT_WRITE | RIGHT_MAP | RIGHT_DUPLICATE | RIGHT_TRANSFER
+        RIGHT_READ | RIGHT_WRITE | RIGHT_EXECUTE | RIGHT_MAP | RIGHT_DUPLICATE | RIGHT_TRANSFER
     };
     match t.insert(KernelObj::Vmo(vmo), rights) {
         Ok(h) => match copy_out_u32(el1, out, h) {
@@ -1001,7 +1569,7 @@ extern "C" fn sys_vmo_commit(tf: &mut TrapFrame) -> i64 {
         Ok(t) => match t.get_raw(h, ObjType::Vmo, RIGHT_WRITE) {
             Ok((obj, _)) => {
                 let Some(vmo) = obj_vmo_mut(&obj) else { return ERR_BAD_HANDLE as i64 };
-                match vmo.commit(crate::mm::frames(), off, len) {
+                match vmo.commit_global(off, len) {
                     Ok(()) => 0,
                     Err(e) => voe(e) as i64,
                 }
@@ -1020,7 +1588,7 @@ extern "C" fn sys_vmo_decommit(tf: &mut TrapFrame) -> i64 {
         Ok(t) => match t.get_raw(h, ObjType::Vmo, RIGHT_WRITE) {
             Ok((obj, _)) => {
                 let Some(vmo) = obj_vmo_mut(&obj) else { return ERR_BAD_HANDLE as i64 };
-                match vmo.decommit(crate::mm::frames(), off, len) {
+                match vmo.decommit_global(off, len) {
                     Ok(()) => 0,
                     Err(e) => voe(e) as i64,
                 }
@@ -1112,10 +1680,18 @@ extern "C" fn sys_vmo_read(tf: &mut TrapFrame) -> i64 {
 }
 
 /// `vmo_write(vmo, buf, offset, len)`：内核中介写。门控：WRITE。分块同 read
-/// （前置 access_ok 同为 fail-fast 纯走查，§A113 窗在下方单一 PT 锁分块窗）。
+/// （256B 块防吃内核栈）。**VMO 侧原子**（K8，mm 总体设计第五节第 4 项）：分块
+/// 前整段过一次 `Vmo::copy_gate`（mmio → 界 → 提交态，判序单源同逐块门），
+/// 任一不过即返首错、一字节不写（旧律逐块过门：块 1 落盘后块 2 才报错）。
+/// 错误序：缓冲不可访问 -EFAULT → 句柄/权利 → 整段预门（越尾与未提交并存
+/// 时界先于提交态 = -34）；len==0 恒 0。§A113 窗（K8 起自预检前取）：PT 锁
+/// 覆盖 access_ok 预检到分块拷贝全程——预检不再是锁外纯走查。
 extern "C" fn sys_vmo_write(tf: &mut TrapFrame) -> i64 {
     let (h, buf, off, len) = (tf.regs[1] as u32, tf.regs[2], tf.regs[3] as usize, tf.regs[4] as usize);
     let el1 = caller_is_el1(tf);
+    // K8：PT 锁窗上移到预检之前（KL 在身——TABLE 类；窗内 caller_table/
+    // get_raw/copy_gate 皆不取锁、零阻塞零分配）。
+    let _pt = if el1 { None } else { Some(crate::vmar::pt_lock_current()) };
     if !access_ok(el1, buf, len as u64, false) {
         return ERR_FAULT as i64;
     }
@@ -1127,12 +1703,17 @@ extern "C" fn sys_vmo_write(tf: &mut TrapFrame) -> i64 {
         }
         Err(e) => return e as i64,
     };
+    // K8 整段预门：len==0 空段零门（零字节写恒 0——旧律保持）。
+    if len != 0 {
+        if let Err(e) = vmo.copy_gate(off, len) {
+            return voe(e) as i64;
+        }
+    }
     let mut chunk = [0u8; COPY_CHUNK];
     let mut pos = 0;
     // P1 同页跳过：同 sys_vmo_read——单一 PT 锁窗包整段块流，`last_page`
     // 窗内缓存，同页块免重复三级走查；窗含 `vmo.write`（纯无锁 direct map
-    // 拷贝——不取锁、不分配、不阻塞，无锁序新边）。
-    let _pt = if el1 { None } else { Some(crate::vmar::pt_lock_current()) };
+    // 拷贝——不取锁、不分配、不阻塞，无锁序新边）。锁已在上方预检前取。
     let mut last_page = SAME_PAGE_NONE;
     while pos < len {
         let n = core::cmp::min(COPY_CHUNK, len - pos);
@@ -1228,9 +1809,13 @@ fn obj_vmo_mut(obj: &core::ptr::NonNull<crate::handle::ObjRef>) -> Option<&'stat
 /// stub 校验后不放行非 0）。`*vaddr` 为 in-out：进 = 请求 VA（v1 须显式、页
 /// 对齐），出 = 实际映射基 VA。
 ///
-/// rights 面（v1 只支持恰 `READ|WRITE`=3 = `Perm::UserRw` 映射；`UserRo` 留
-/// v2 AP=11）：外位 → -EINVAL；缺 WRITE → -ENOTSUP。对象门控：**vmar 需
-/// MAP、vmo 需 MAP|WRITE**（映射进去的页可写——WRITE 不外借给映射权）。
+/// rights 面两档：`READ|WRITE`=3 是 `Perm::UserRw` 映射；`READ`=1 是
+/// `Perm::UserRo` 映射（AP=11——子进程读得到、写不了；给全系统共享的只读资产
+/// 用：一份物理页映进多个进程，谁也改不了谁）。其余取值 → -EINVAL、缺 READ →
+/// -ENOTSUP。对象门控：**vmar 需 MAP、vmo 需 MAP|READ，可写映射另需 WRITE**
+/// （映射进去的页可写——WRITE 不外借给映射权；只读映射不要 WRITE，共享资产的
+/// 句柄本身就不带写权）。demand VMO 只收可写映射（按需供给的区间登记与可写叶
+/// 同律）——只读 → -ENOTSUP。
 extern "C" fn sys_vmar_map(tf: &mut TrapFrame) -> i64 {
     let (vh, oh, voff, vaddrp, len, rights) = (
         tf.regs[1] as u32,
@@ -1240,12 +1825,26 @@ extern "C" fn sys_vmar_map(tf: &mut TrapFrame) -> i64 {
         tf.regs[5] as usize,
         tf.regs[6] as Rights,
     );
-    if rights & !(RIGHT_READ | RIGHT_WRITE) != 0 {
+    // Wave 0 W0-6b：EL0 硬件 W^X 权限裁决：
+    // - 同时请求 WRITE | EXECUTE → -EACCES（硬拒可写可执行）；
+    // - 含 R|W|X 之外的外位 → -EINVAL；
+    // - 恰 READ → UserRo；恰 READ|WRITE → UserRw；恰 READ|EXECUTE → UserRx；
+    // - 其余（缺 READ）→ -ENOTSUP。
+    if rights & !(RIGHT_READ | RIGHT_WRITE | RIGHT_EXECUTE) != 0 {
         return ERR_INVALID_ARG as i64;
     }
-    if rights != RIGHT_READ | RIGHT_WRITE {
-        return ERR_NOT_SUPPORTED as i64;
+    if (rights & (RIGHT_WRITE | RIGHT_EXECUTE)) == (RIGHT_WRITE | RIGHT_EXECUTE) {
+        return ERR_ACCESS_DENIED as i64;
     }
+    let perm = if rights == RIGHT_READ {
+        Perm::UserRo
+    } else if rights == RIGHT_READ | RIGHT_WRITE {
+        Perm::UserRw
+    } else if rights == RIGHT_READ | RIGHT_EXECUTE {
+        Perm::UserRx
+    } else {
+        return ERR_NOT_SUPPORTED as i64;
+    };
     let el1 = caller_is_el1(tf);
     let req = match copy_in_u64(el1, vaddrp) {
         Ok(v) => v,
@@ -1258,10 +1857,16 @@ extern "C" fn sys_vmar_map(tf: &mut TrapFrame) -> i64 {
         Ok((o, _)) => o,
         Err(e) => return e as i64,
     };
-    // VMO 门控逐位要求（3b3 M6）：映射产出可读 UserRw 叶 → READ 必须在句柄上，
-    // 否则 duplicate 合法收紧掉 READ 后仍能经映射读（READ 权逃逸）。v1 恒
-    // READ|WRITE 映射，故等价 MAP|READ|WRITE；UserRo 映射留 v2 再按权限拆。
-    let vo = match t.get_raw(oh, ObjType::Vmo, RIGHT_MAP | RIGHT_READ | RIGHT_WRITE) {
+    // VMO 门控逐位要求（3b3 M6 + Wave 0 W0-6b）：映射产出权限逐位受句柄权利约束
+    // （UserRo 需 MAP|READ，UserRw 需 MAP|READ|WRITE，UserRx 需 MAP|READ|EXECUTE）。
+    let need = RIGHT_MAP
+        | RIGHT_READ
+        | match perm {
+            Perm::UserRw => RIGHT_WRITE,
+            Perm::UserRx => RIGHT_EXECUTE,
+            _ => 0,
+        };
+    let vo = match t.get_raw(oh, ObjType::Vmo, need) {
         Ok((o, _)) => o,
         Err(e) => return e as i64,
     };
@@ -1272,27 +1877,34 @@ extern "C" fn sys_vmar_map(tf: &mut TrapFrame) -> i64 {
     let (Some(vmar), Some(vmo)) = pair else {
         return ERR_BAD_HANDLE as i64; // 类型门控后不可达；防御面
     };
-    // G4-2（§5-① 裁决）：demand VMO 对象级分流——登记 Demand 区间不填叶
-    //（首触缺页走 EL0 探针 → 0x21 供给）；eager VMO 原路径逐位不变（全
-    // 提交执法点在 `Vmar::map` 内）。perm 同为 UserRw（供给叶取区间登记权）。
-    // demand 分支另登记 asid 反查表（§5-④——探针第一段 TTBR0 现读 asid →
-    // root Vmar 的唯一来源）；**先登记后映射**：登记失败零副作用早返。映射
-    // 失败留幂等残项（同 (asid, root) 重试 map 复占同槽）——G4-2 修批后
-    // 语义改口（MECH-3 翻案）：残项**不再是终身占位**（`Vmar::Drop` 注销面
-    // 已落，槽随对象销毁可回收），stale 残项最坏 = 探针 stage-2 region 查
-    // miss → 原杀链。
+    // G4-2 / W0-6b：demand VMO 允许 UserRw 与 UserRx，仍拒纯只读 UserRo。
+    if perm == Perm::UserRo && vmo.is_demand() {
+        return ERR_NOT_SUPPORTED as i64;
+    }
+    let root_ptr = vmar as *mut Vmar;
     let r = if vmo.is_demand() {
-        match crate::vmar::register_demand_root(vmar.asid(), vmar as *mut Vmar) {
-            Ok(()) => vmar.map_demand(vmo, req as usize, voff, len, Perm::UserRw),
-            // 满表 = 供给面不可达（静默丢 = demand 页死循环杀链）→ 拒映射；
-            // 异 root 同 asid = 装配面不变量破（防御拒）。
-            Err(crate::vmar::DemandRootError::Full) => return ERR_NO_MEMORY as i64,
-            Err(crate::vmar::DemandRootError::OwnerConflict) => {
-                return ERR_NOT_SUPPORTED as i64
+        if vmar.is_dead() {
+            Err(crate::vmar::VmarError::Dead)
+        } else {
+            match crate::vmar::register_demand_root(vmar.asid(), root_ptr) {
+                Ok(()) => match vmar.map_demand(vmo, req as usize, voff, len, perm) {
+                    ok @ Ok(_) => ok,
+                    err @ Err(crate::vmar::VmarError::Dead) => {
+                        crate::vmar::deregister_demand_root(vmar.asid(), root_ptr);
+                        err
+                    }
+                    err => err,
+                },
+                // 满表 = 供给面不可达（静默丢 = demand 页死循环杀链）→ 拒映射；
+                // 异 root 同 asid = 装配面不变量破（防御拒）。
+                Err(crate::vmar::DemandRootError::Full) => return ERR_NO_MEMORY as i64,
+                Err(crate::vmar::DemandRootError::OwnerConflict) => {
+                    return ERR_NOT_SUPPORTED as i64
+                }
             }
         }
     } else {
-        vmar.map(crate::mm::frames(), vmo, req as usize, voff, len, Perm::UserRw)
+        vmar.map_global(vmo, req as usize, voff, len, perm)
     };
     match r {
         Ok(va) => match copy_out_u64(el1, vaddrp, va as u64) {
@@ -1316,8 +1928,8 @@ extern "C" fn sys_vmar_map(tf: &mut TrapFrame) -> i64 {
 /// 供给 = pt_lock 窗 commit + 填叶 + tlbi/broadcast（vmar_map 同款，
 /// dpg_pager 同链）→ 源拷贝（静态 4K 缓冲，零分配）→ 唤 faulter。出口
 /// **恒唤** faulter：成功 = eret 命中新叶；失败 = 重试再 fault 再武装
-/// （pager 重调 0x21 自愈）；pager 不再调 = faulter 永久阻塞（§5-⑤ 裁决
-/// ——PS 可见/不传染）。
+/// （pager 重调 0x21 自愈）；pager 不再调 = faulter 睡到看门狗截止期
+///（30 秒）后重验页表叶，仍缺页走 fault 杀（PS 可见/不传染）。
 ///
 /// 多 faulter 面（G4-3 B 刀键化后）：K 槽池认领（B 刀 8 → X-5 扩 32）+
 /// 每槽定向唤，错醒仅存池满溢出 convoy（N>K 时 ≤N-K 有界，N≤K 恒空；
@@ -1467,12 +2079,22 @@ extern "C" fn sys_pager_supply_mapped_table(tf: &mut TrapFrame) -> i64 {
         dv_ptrs[i] = match unsafe { (*vds[i].unwrap().as_ptr()).obj.as_vmo_mut() } {
             Some(v) => v as *mut Vmo,
             None => {
-                // SAFETY: 与 retain 段成对（防御臂收尾，同唯一出口）。
+                // SAFETY: 与 retain 段成对（防御臂收尾——在睡眠钉登记之前，
+                // 不走 [`release_sleep_pins`]）。
                 unsafe { release_wins(&vds, &svs) };
                 return ERR_BAD_HANDLE as i64;
             }
         };
     }
+    // 睡眠钉登记（批形：每窗 dv、sv 各一行，sv 可空 = 0；放行方按 2n 代放
+    // ——供给者睡 EL0 pager 键期间被杀时钉不泄漏）。防御臂在其前已返，这里
+    // 起钉恒在身。
+    let mut pins = [0usize; 2 * PAGER_TABLE_MAX];
+    for i in 0..n {
+        pins[2 * i] = vds[i].unwrap().as_ptr() as usize;
+        pins[2 * i + 1] = svs[i].map_or(0, |s| s.as_ptr() as usize);
+    }
+    berry_sched::set_current_sleep_pins(pins.as_mut_ptr(), 2 * n);
     // 收货主环：逐 dv 内环 continue-take 抽干；全表扫毕无池空 → 聚合出环。
     let mut count: usize = 0;
     let mut last_err: Option<i64> = None; // 供给执行体错误（0 供时 errno 候选）
@@ -1536,12 +2158,13 @@ extern "C" fn sys_pager_supply_mapped_table(tf: &mut TrapFrame) -> i64 {
         //（0x23 单发同码面的批形收口）。
         last_err.unwrap_or(ERR_INVALID_ARG as i64)
     };
-    // SAFETY: 与 retain 段成对（唯一出口）。
-    unsafe { release_wins(&vds, &svs) };
+    // SAFETY: pins[..2n] 即 retain 段的各对象（成对、唯一出口；零位跳过）。
+    unsafe { release_sleep_pins(&pins[..2 * n]) };
     ret
 }
 
-/// 0x24 表批 2N ObjRefs 统一释放（单一出口，与整批 retain 成对）。
+/// 0x24 表批 2N ObjRefs 统一释放（防御臂收尾——类型复检失败早退；主出口
+/// 经 [`release_sleep_pins`]）。
 ///
 /// # SAFETY
 /// 各 Some 指针须均经 `get_raw` 门控 + `retain`（与调用方成对，恰释放一次）。
@@ -1564,6 +2187,46 @@ unsafe fn release_wins(
 enum SrcOff {
     Fixed(usize),
     Delta(i64),
+}
+
+/// ktest 供给臂（`ktest::task_prefault_pager` 的 pager 角色）：与 0x23 同一收货与供给链（属主
+/// 过滤取 → `pager_supply_one` → 恒唤本槽 faulter），但不阻塞——池里没有属主匹配 `vd` 的武装
+/// 请求即返 `false`。调用方持 KL 窗（`el0_take_for` 契约）。`sv` 为 `None` = 零页供给（供给成功
+/// 即把该 VMO 记成匿名零页，此后同 VMO 的页走探针直供）。
+pub(crate) fn ktest_supply_one(
+    vd: NonNull<ObjRef>,
+    sv: Option<NonNull<ObjRef>>,
+    delta: i64,
+) -> bool {
+    // SAFETY: 调用方传入的 ObjRef 活（表内句柄钉着）；只取 Vmo 本体地址。
+    let vd_ptr = match unsafe { (*vd.as_ptr()).obj.as_vmo_mut() } {
+        Some(v) => v as *mut Vmo,
+        None => return false,
+    };
+    match crate::dpg::el0_take_for(vd_ptr) {
+        crate::dpg::El0Take::Supplied { far, asid, slot } => {
+            let _ = pager_supply_one(vd, sv, &SrcOff::Delta(delta), far, asid);
+            crate::dpg::el0_wake_faulter(slot);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// ktest 供给臂的「取而不供」形（`ktest::task_prefault_pager` 验 faulter 侧重试帽用）：属主过滤取走本 VMO 的一条武装请求、不供给、恒唤本槽 faulter。pager 侧在装叶之前就失败（区间查不到、身份不符、出帧失败）在 faulter 眼里就是这个形：醒、重验叶仍缺、再认领。调用方持 KL 窗（`el0_take_for` 契约）。
+pub(crate) fn ktest_take_wake_only(vd: NonNull<ObjRef>) -> bool {
+    // SAFETY: 调用方传入的 ObjRef 活（表内句柄钉着）；只取 Vmo 本体地址。
+    let vd_ptr = match unsafe { (*vd.as_ptr()).obj.as_vmo_mut() } {
+        Some(v) => v as *mut Vmo,
+        None => return false,
+    };
+    match crate::dpg::el0_take_for(vd_ptr) {
+        crate::dpg::El0Take::Supplied { slot, .. } => {
+            crate::dpg::el0_wake_faulter(slot);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// 0x21/0x23 共体（阻塞收货主环）：门控先行（错柄 fail fast 不入睡）→
@@ -1607,6 +2270,10 @@ fn pager_supply_common(tf: &mut TrapFrame, vh: u32, sh: u32, sel: SrcOff) -> i64
             return ERR_BAD_HANDLE as i64;
         }
     };
+    // 睡眠钉登记（wait_one 同款）。防御臂在其前已返，这里起钉恒在身。
+    let mut pins = [vd.as_ptr() as usize, sv.map_or(0, |s| s.as_ptr() as usize)];
+    let npins = if sv.is_some() { 2 } else { 1 };
+    berry_sched::set_current_sleep_pins(pins.as_mut_ptr(), npins);
     let ret = loop {
         match crate::dpg::el0_take_for(dv_ptr) {
             crate::dpg::El0Take::Supplied { far, asid, slot } => {
@@ -1621,7 +2288,7 @@ fn pager_supply_common(tf: &mut TrapFrame, vh: u32, sh: u32, sel: SrcOff) -> i64
                 // 条件天然满足：IRQ 屏蔽 + 本号类位集含 SQ/RQ（§A126——
                 // try_preempt 的 rq_lock 退化形）；切走经舞蹈按 held 位放
                 // 锁、切回重取（位保持置位，svc_exit_class 出口断言恒
-                // 成立）；供给锁窗口不受扰——supply_page + 源拷贝已在上
+                // 成立）；供给锁窗口不受扰——supply_page_global + 源拷贝已在上
                 // 行 pager_supply_one 内收口，直切点在临界段外；retain
                 // 钉活跨切换有效。同层 FIFO 不插队（严格更高才切，§A43）。
                 berry_sched::try_preempt();
@@ -1652,11 +2319,8 @@ fn pager_supply_common(tf: &mut TrapFrame, vh: u32, sh: u32, sel: SrcOff) -> i64
             }
         }
     };
-    // SAFETY: 与入口 retain 成对（唯一出口）。
-    unsafe { ObjRef::release(vd) };
-    if let Some(s) = sv {
-        unsafe { ObjRef::release(s) };
-    }
+    // SAFETY: pins[..npins] 即入口 retain 的对象（成对、唯一出口）。
+    unsafe { release_sleep_pins(&pins[..npins]) };
     ret
 }
 
@@ -1682,7 +2346,7 @@ fn pager_supply_one(
     };
     // 目标匹配验（§5-③）：请求区间所属 Vmo 须即调用方 vmo 句柄本体——冒充
     //（异 VMO 供给他人区间）/跨进程请求拒。只取身份不持借（供给窗内
-    // supply_page 经 Region 指针另有 &mut——KL 串行下的既有点名纪律）。
+    // supply_page_global 经 Region 指针另有 &mut——KL 串行下的既有点名纪律）。
     // 地址复用混票面已闭（G4-2 修批）：rvmo 经 demand 钉活（销毁拒面）、
     // dv 经调用方 retain 活——双活对象同址即同体，`!=` 恒判真异体。
     // SAFETY: get_raw 门控后取本体（只取地址）。
@@ -1697,7 +2361,7 @@ fn pager_supply_one(
     // 供给窗（dpg_pager 同链搬进 SVC 面：pt_lock 嵌 KL 正序 + 幂等门 +
     // 填叶 + dsb/tlbi/broadcast + track_map）。
     // SAFETY: root 常驻论证同上；dv_ptr 指针身份已验。
-    if let Err(e) = unsafe { (*root).supply_page(crate::mm::frames(), va) } {
+    if let Err(e) = unsafe { (*root).supply_page_global(va) } {
         return vme(e) as i64;
     }
     // P1-3 ZFOD 学习点：零臂（sv=None——0x21/0x23/0x24 的 src=0）供给
@@ -1732,7 +2396,7 @@ fn pager_supply_one(
         if let Err(e) = src.read(soff, buf) {
             return voe(e) as i64;
         }
-        // SAFETY: dv_ptr 身份已验（Region 同体）；供给窗已提交该页。
+        // SAFETY: dv_ptr 身份已验（Region 同体）；供给窗已提交该页。供给先装叶（`supply_page_global` 装叶前同步 PoU）后写内容，缺页者唤醒即经新叶取指——VMO 已映射，`Vmo::write` 写后对写到的页再同步一次（`write` 头注）。
         if let Err(e) = unsafe { &mut *dv_ptr }.write(toff, buf) {
             return voe(e) as i64;
         }
@@ -1741,8 +2405,15 @@ fn pager_supply_one(
 }
 
 /// `vmar_unmap(vmar, vaddr, len)`：解除映射（精确匹配）。门控：vmar **MAP**。
+/// K6 vDSO 页防线：请求区间触及 `[VDSO_VA, VDSO_VA+VDSO_PAGE)` 一律 -EINVAL
+/// （相交即拒、任何 Vmar 句柄同律；判在查句柄表之前，谓词单源
+/// `berry_vdsoface::range_hits_vdso`——防线在 syscall 层，Vmar 方法不设）。
 extern "C" fn sys_vmar_unmap(tf: &mut TrapFrame) -> i64 {
     let (vh, vaddr, len) = (tf.regs[1] as u32, tf.regs[2] as usize, tf.regs[3] as usize);
+    // K6 vDSO 页防线（函数文档）：命中即拒，先于一切句柄查表。
+    if berry_vdsoface::range_hits_vdso(vaddr as u64, len as u64) {
+        return ERR_INVALID_ARG as i64;
+    }
     match caller_table(tf) {
         Ok(t) => match t.get_raw(vh, ObjType::Vmar, RIGHT_MAP) {
             Ok((obj, _)) => {
@@ -1761,16 +2432,33 @@ extern "C" fn sys_vmar_unmap(tf: &mut TrapFrame) -> i64 {
     }
 }
 
-/// `vmar_protect(vmar, rights, vaddr, len)`：改映射权限。rights 面同 map
-/// （v1 只支持恰 READ|WRITE）。门控：vmar **MANAGE**（改管辖界内页权）。
+/// `vmar_protect(vmar, rights, vaddr, len)`：改映射权限。rights 面同 map 的
+/// 两档：`READ|WRITE` 设 `UserRw`、`READ` 设 `UserRo`。**只降不升**：区间当前
+/// 是只读时请求可写 → -ERR_ACCESS_DENIED（共享的只读资产——如系统字库——映
+/// 进进程后，不许经本号升回可写去改别人也读着的页）。门控：vmar **MANAGE**
+/// （改管辖界内页权）。K6 vDSO 页防线同 `sys_vmar_unmap`：触及 vDSO 数据页
+/// 一律 -EINVAL，判在查句柄表之前。
 extern "C" fn sys_vmar_protect(tf: &mut TrapFrame) -> i64 {
     let (vh, rights, vaddr, len) =
         (tf.regs[1] as u32, tf.regs[2] as Rights, tf.regs[3] as usize, tf.regs[4] as usize);
-    if rights & !(RIGHT_READ | RIGHT_WRITE) != 0 {
+    if rights & !(RIGHT_READ | RIGHT_WRITE | RIGHT_EXECUTE) != 0 {
         return ERR_INVALID_ARG as i64;
     }
-    if rights != RIGHT_READ | RIGHT_WRITE {
+    if (rights & (RIGHT_WRITE | RIGHT_EXECUTE)) == (RIGHT_WRITE | RIGHT_EXECUTE) {
+        return ERR_ACCESS_DENIED as i64; // Wave 0 W0-6b：硬件 W^X 严禁同时 W|X
+    }
+    let perm = if rights == RIGHT_READ {
+        Perm::UserRo
+    } else if rights == RIGHT_READ | RIGHT_WRITE {
+        Perm::UserRw
+    } else if rights == RIGHT_READ | RIGHT_EXECUTE {
+        Perm::UserRx
+    } else {
         return ERR_NOT_SUPPORTED as i64;
+    };
+    // K6 vDSO 页防线（函数文档）：命中即拒，先于一切句柄查表。
+    if berry_vdsoface::range_hits_vdso(vaddr as u64, len as u64) {
+        return ERR_INVALID_ARG as i64;
     }
     match caller_table(tf) {
         Ok(t) => match t.get_raw(vh, ObjType::Vmar, RIGHT_MANAGE) {
@@ -1779,7 +2467,21 @@ extern "C" fn sys_vmar_protect(tf: &mut TrapFrame) -> i64 {
                 let Some(vmar) = (unsafe { &mut (*obj.as_ptr()).obj }).as_vmar_mut() else {
                     return ERR_BAD_HANDLE as i64;
                 };
-                match vmar.protect(vaddr, len, Perm::UserRw) {
+                // 只降不升 + 严格 W^X 迁移矩阵（精确匹配查不到时照 protect 报 NotMapped）：
+                // - UserRo 不可升回 UserRw 或 UserRx；
+                // - UserRx 不可退回可写 UserRw（已封口代码段不可再写）；
+                // - UserRw → UserRx（装载后封口 W→X）与 UserRw/UserRx → UserRo 放行。
+                if let Ok(cur) = vmar.perm_of(vaddr, len) {
+                    let forbidden = matches!(
+                        (cur, perm),
+                        (Perm::UserRo, Perm::UserRw | Perm::UserRx)
+                            | (Perm::UserRx, Perm::UserRw)
+                    );
+                    if forbidden {
+                        return ERR_ACCESS_DENIED as i64;
+                    }
+                }
+                match vmar.protect(vaddr, len, perm) {
                     Ok(()) => 0,
                     Err(e) => vme(e) as i64,
                 }
@@ -1861,36 +2563,127 @@ extern "C" fn sys_process_create(tf: &mut TrapFrame) -> i64 {
     if let Err(e) = copy_out_u32(el1, v_out, 0) {
         return e as i64;
     }
+    // 创建侧排水助推（内核第二段件 2，2026-11-24；F1 `ht_drain_assist_below`
+    // 的增量形）：忙核永不进 idle 时退出尾账排水饿死，HT_DRAINQ 里的死进程
+    // 帧不还、PROCESS_LIVE 不减，下方帽检查会把「已退出未排水」当「活进程」
+    // 假性 -ENOMEM（c6ecd952 只在用户态让 wmd 每圈 yield 绕开）。顶帽且有
+    // 积压就地在 SVC 的 KL 窗内排到帽下（守卫对已持 KL 重入安全）；必须在
+    // 取 `caller_table` 的可变借用之前——drain 链会动别的表、不碰本表。
+    // drain 落下的 Vmar::Drop 的广播闩由本核 dispatch 尾收割（溢出同步
+    // 回退同构）。
+    crate::process::ht_drain_assist_below(crate::process::PROCESS_MAX);
     let Ok(t) = caller_table(tf) else { return ERR_BAD_HANDLE as i64 };
     // P3-3：per-parent spawn 配额——防进程炸弹（全局 64 帽前置的单父分账：
     // 无它则单 EL0 循环 create 即占满全局表、阻止其他服务拉起）。记账 =
     // 本表在册 Process handle 数（`count_type` 扫描——VMO/Channel 帽同款，
     // 随 close/take/drain/迁移天然配平、无退出递减面；sidecar 否决理由与
     // 帽值余量论证见 `process.rs` `MAX_CHILDREN_PER_PROC` 注）。
-    if t.count_type(ObjType::Process) >= crate::process::MAX_CHILDREN_PER_PROC {
+    let n_proc = t.count_type(ObjType::Process);
+    if n_proc >= crate::process::MAX_CHILDREN_PER_PROC {
+        crate::klog!(
+            Warn,
+            "proc: create refused per-parent n={} cap={}",
+            n_proc,
+            crate::process::MAX_CHILDREN_PER_PROC
+        );
         return ERR_NO_MEMORY as i64; // 与全局帽同错误面
     }
-    // 活进程帽（复盘雷 4）：无退出路径 + 创建权未设防 → 循环 create 的
-    // 帧/Box 永不释放——超帽拒 -ENOMEM（`PROCESS_MAX` 见 process.rs）。
-    if crate::process::process_live() >= crate::process::PROCESS_MAX {
+    // 活进程帽（`PROCESS_MAX` 见 process.rs）：帽封**并发**（同时在册的
+    // Process 对象数——含已退出未被父关柄的 Exited 对象）；帧的累计面由
+    // 帧归还刀与页表帧回收刀闭合。上方助推已把队列里「排了就能放行」的
+    // 死进程排到帽下（至多一拍 `HT_DRAINQ_CHUNK` 条；父还钉着句柄的死进程
+    // 排了活数也不减，不在助推里排），走到这里仍顶帽 = 名额被活进程或已
+    // 退出未关柄的进程占着，拒 -ENOMEM。
+    // 拒面同时分诊 klog（帽保留的理由见上；复盘雷 4 的判读面）：
+    let live = crate::process::process_live();
+    if live >= crate::process::PROCESS_MAX {
+        // run22 实证（2026-11-24 串口 P2c6OZ）：`PS ok n=12` 任务面与 live=64
+        // 相差 52——全局帽拒时不可判「真活满」还是「Exited 对象被父表/HT_DRAINQ
+        // 钉住滞留」。同窗口带出 exited 子集（`process_exited_live`：
+        // mark_exited 首置 +1 / Drop −1）——`live−exited` = 真活数；exited 大
+        // = 回收链债（父表未关柄 / drain 滞后），exited 小 = 真撞帽。
+        // run24b/24d 实证（2026-11-24 串口 HcdrTd/tovFni）：同窗口带出 `dq`
+        // （`ht_drainq_len`，NoFrames 分诊同口径）。拒面处的 `dq` 是本函数开头
+        // 创建侧助推挑排之后的剩余深度：助推只摘「排了会归零」的条目，父还
+        // 钉着句柄的死进程原样留队。判读：`dq=0 ∧ exited>0` = 队列已空、滞留
+        // 纯用户侧句柄；`dq≡exited` = 滞留全在队列里——或是死进程全被父表钉
+        // 住（助推摘不动），或是排水点饥饿（条目自 push 起没被任何一处 flush
+        // 排到），单行恒等分不开这两形，须看相邻两次拒面的 `dq` 是否随时间
+        // 不动；`dq<exited` = 两形混合。flush 挂 idle 环、yield 尾、tick 入口与
+        // 系统调用派发尾四处排水点。run24b/24d 实证（两跑六次拒面 `exited≡dq`：49/49、
+        // 52/52，t=362→373s 恒定，且 flush 入口探针 600s 零行）取自排水点只有
+        // idle/yield 的树——恒等形即排水点饥饿（W3-KL4-b 起 tick 入口、派发尾
+        // 刀起系统调用返回边界各多一处，忙核上每拍一排）；本行若仍现恒等形 =
+        // 排水点未生效，须另寻面。
+        let exited = crate::process::process_exited_live();
+        let dq = crate::process::ht_drainq_len();
+        crate::klog!(
+            Warn,
+            "proc: create refused global live={} exited={} dq={} cap={}",
+            live,
+            exited,
+            dq,
+            crate::process::PROCESS_MAX
+        );
         return ERR_NO_MEMORY as i64;
     }
     // 帧耗尽折 -ENOMEM（3b3 H1：new_root 曾内嵌 expect——EL0 一次 process_create
     // 即可让内核 panic 停机）。
     // F0-2：ASID 耗尽诚实返 -ENOMEM（绝不撞号）；建表失败时立即归还刚取出的 ASID。
     let Some(new_asid) = crate::aspace::try_alloc_asid() else {
+        crate::klog!(Warn, "proc: create refused asid exhausted");
         return ERR_NO_MEMORY as i64;
     };
-    let mut vmar = match Vmar::new_root(crate::mm::frames(), new_asid) {
+    // run19 定谳修法②（同树同 boot 序两跑一红一绿：`eco: dpgs create` = svcmgr
+    // dpg_storm process_create 返非 0 早退；run19 同树零拒面行 ⇒ 非确定性瞬态
+    // ENOMEM）。瞬态源 = **异步还帧滞后**：已死进程的表树/映射帧由 HT_DRAINQ
+    // 在 CPU0 idle、yield、tick 与系统调用派发尾四个排水点分块归还（process.rs
+    // `ht_drain_flush`，前三处每拍至多 32 条、派发尾至多 4 张表；滞后上界一个
+    // tick——W3-KL4-b 起 tick 入口排水）——spawn 波（GUI 舰队 + dpg 4 子）恰落在「前一批
+    // 刚死、帧未还」窗内即 NoFrames。本臂 = **帧耗尽时先排空队列再重试一次**：
+    // 死进程的帧本就该还，此刻排空即归还（纯释放零分配；本 handler 为
+    // SVC_CLASS_ALL——KL 在身，flush 的 `kl_held` 门退化为「已持跳取」，flush
+    // 尾的 TLB 回执闩留给返回后的 dispatch 尾收割）。只罩 NoFrames 一臂——
+    // ASID/帽/VmoNotCommitted 等他因零重试；重试仍败 = 真耗尽，诚实 -ENOMEM。
+    let mut vmar = match Vmar::new_root_global(new_asid) {
         Ok(v) => v,
+        Err(VmarError::NoFrames) => {
+            // 水位分诊（串口一行可判读）：free = 排空前空闲页（total−reserved−
+            // allocated，telemetry memstat 同口径〔含 saturating 纯防御同形〕）、
+            // dq = 排空前 HT_DRAINQ 深度——「free≈0 ∧ dq>0 ∧ 重试过」= 滞后帧
+            // 实证命中；「free≈0 ∧ dq=0」= 池真空（重试必败，诚实 -ENOMEM）。
+            let (total, res, alloc0) = crate::mm::memstat_frame_counts();
+            let dq0 = crate::process::ht_drainq_len();
+            crate::process::ht_drain_flush();
+            let (_, _, alloc1) = crate::mm::memstat_frame_counts();
+            crate::klog!(
+                Warn,
+                "proc: create noframes free={} dq={} drain+retry -> free={}",
+                total.saturating_sub(res).saturating_sub(alloc0),
+                dq0,
+                total.saturating_sub(res).saturating_sub(alloc1)
+            );
+            match Vmar::new_root_global(new_asid) {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::klog!(Warn, "proc: create refused new_root {:?}", e);
+                    crate::aspace::free_asid(new_asid);
+                    return vme(e) as i64;
+                }
+            }
+        }
         Err(e) => {
+            crate::klog!(Warn, "proc: create refused new_root {:?}", e);
             crate::aspace::free_asid(new_asid);
             return vme(e) as i64;
         }
     };
     // W3-Q106：vDSO 数据页映入生产 AS（失败同 new_root 折 -ENOMEM 回滚——
-    // vmar 正常 drop 放表树帧，vDSO VMO 永生 static 不受影响）。
-    if let Err(e) = crate::vdso::map_into(crate::mm::frames(), &mut vmar) {
+    // `vmar` 离开作用域即 Drop 还表树帧并放 ASID，本树从未上过任何核的
+    // TTBR0、归还判据恒满足 = 就地归还；vDSO VMO 永生 static 不受影响）。
+    // 运行期路径走全局帧源 [`crate::vdso::map_into_global`]：建中间表的帧经
+    // ALLOC_LOCK 取。
+    if let Err(e) = crate::vdso::map_into_global(&mut vmar) {
         return vme(e) as i64;
     }
     let (ttbr0, asid) = (vmar.ttbr0_pa(), vmar.asid());
@@ -1907,7 +2700,27 @@ extern "C" fn sys_process_create(tf: &mut TrapFrame) -> i64 {
         return ERR_BAD_HANDLE as i64;
     };
     // SAFETY: vobj 在表（刚插入且类型 Vmar）；Process 构造即钉住 vmar。
-    let proc = unsafe { crate::process::Process::new(vobj, ttbr0, asid) };
+    let mut proc = unsafe { crate::process::Process::new(vobj, ttbr0, asid) };
+    // Wave 0 W0-7b（闭合 Ambient Authority 提权）：仅内核态（EL1/ktest）或根服务
+    // （svcmgr，`current_pinned() == 0`）创建的进程才授予 `can_grant_policy`；
+    // 任意普通 EL0 进程调 `sys_process_create(0, 0)` 自造的句柄不带策略资格，
+    // 无法用于劫持 `sys_policy_bind`。
+    proc.can_grant_policy = el1 || berry_sched::current_pinned() == 0;
+    // API 1 防绕过单调继承：若当前在沙箱父进程内创建子进程，子进程自动继承父的
+    // syscall_mask 与 svc_trampoline（防止经 process_create 逃逸 pledge）。
+    let cur_p = berry_sched::current_pinned();
+    if cur_p != 0 {
+        if let Some(parent) = unsafe { (*(cur_p as *mut ObjRef)).obj.as_process() } {
+            for i in 0..4 {
+                let w = parent.syscall_mask[i].load(core::sync::atomic::Ordering::Acquire);
+                proc.syscall_mask[i].store(w, core::sync::atomic::Ordering::Release);
+            }
+            let ts = parent.svc_trampoline_start.load(core::sync::atomic::Ordering::Acquire);
+            let te = parent.svc_trampoline_end.load(core::sync::atomic::Ordering::Acquire);
+            proc.svc_trampoline_start.store(ts, core::sync::atomic::Ordering::Release);
+            proc.svc_trampoline_end.store(te, core::sync::atomic::Ordering::Release);
+        }
+    }
     match t.insert(KernelObj::Process(proc), RIGHT_MANAGE | RIGHT_DUPLICATE | RIGHT_TRANSFER) {
         Ok(hp) => {
             let r1 = copy_out_u32(el1, p_out, hp);
@@ -1982,13 +2795,16 @@ extern "C" fn sys_thread_create(tf: &mut TrapFrame) -> i64 {
 ///  （缺省 = period）换算成绝对 CNTVCT 写 `vdeadline`——Fair 带序 + 带内 VD
 ///   即 EDF；deadline 带的 enqueue/tick 不覆盖 VD。
 /// - `weight` 消费挂 S2b（TCB 不扩字段，映射方案随纯 EEVDF 刀定）。
-fn apply_sched_attr_to_task(task_ptr: usize, attr: crate::process::SchedAttr) {
+pub(crate) fn apply_sched_attr_to_task(task_ptr: usize, attr: crate::process::SchedAttr) {
     let tp = task_ptr as *mut berry_sched::Task;
     if attr.flags & crate::process::SA_FLAG_INTENT != 0 {
         // SAFETY: task 刚由 try_spawn_user 返回且尚未运行（单核 IRQ 屏蔽窗）。
         unsafe {
             (*tp).intent_declared = attr.intent;
             (*tp).intent_effective = attr.intent;
+            // Wave 2AM：EL0 SETATTR 的 intent 入口旁路收口——只写档位不写
+            // UClamp 会让 BACKGROUND/MAINTENANCE 保留 boot 缺省 (0,1024)。
+            berry_sched::apply_uclamp_for_intent(&mut *tp, attr.intent);
         }
     }
     if attr.flags & crate::process::SA_FLAG_POLICY != 0
@@ -2050,8 +2866,8 @@ extern "C" fn sys_thread_start(tf: &mut TrapFrame) -> i64 {
     if thrd.started || thrd.exited {
         return ERR_BAD_STATE as i64; // 单次启动执法（同 process_start 口径）
     }
-    if proc.state != ProcState::Alive || !proc.started {
-        return ERR_BAD_STATE as i64; // 首线程必须经 process_start
+    if proc.state != ProcState::Alive || !proc.started || proc.terminating {
+        return ERR_BAD_STATE as i64; // 首线程必须经 process_start；终止已发起禁新线程
     }
     // per-Process 线程帽（Medium 缺口收口，`process.rs` 帽常量注）：目标进程
     // 已启动线程数（`live_threads`——增点三/减点唯一 = 退出钩子，单核 IRQ
@@ -2102,14 +2918,22 @@ extern "C" fn sys_thread_start(tf: &mut TrapFrame) -> i64 {
         }
     };
     apply_sched_attr_to_task(task_ptr, eff);
+    // Wave 0 W0-7b：注入进程级不透明单调策略键（不暴露 EL1 堆指针）。
+    // SAFETY: task_ptr 刚由 try_prepare_user 返回且尚未入环。
+    unsafe { berry_sched::set_task_policy_key(task_ptr, proc.policy_key) };
     // SAFETY: prepare 后、簿记/属性已毕；本函数全程 IRQ 屏蔽。
     unsafe { berry_sched::enqueue_prepared_user(task_ptr) };
+    // 4-3b：新线程带着进程表入环——持有面多了一个可受捐的候选者，全图重推
+    // 让它拿到兄弟线程已有的受捐额（句柄表内容变化不是重推触发点，入环是
+    // 本路径唯一能挂重推的地方；门闭时整体跳过）。
+    crate::pi::recompute();
     0
 }
 
 /// `process_start(process, thread, entry, sp, bootstrap, tls_desc)`：启动首线程
 /// （把 thread 的执行流放进 process 的地址空间）。门控：process 与 thread
-/// 各 **MANAGE**。
+/// 各 **MANAGE**；bootstrap 非 0 须持 **TRANSFER**（K4 转发权门：缺则 -EACCES，
+/// 迁移前拒）。
 ///
 /// **第 6 参 `tls_desc`（x6——appspawn TLS 寄存器协议刀 2026-11-22）**：
 /// 调用方 32B TLS 描述符指针（四 u64：vaddr/filesz/memsz/align——装载侧
@@ -2121,11 +2945,15 @@ extern "C" fn sys_thread_start(tf: &mut TrapFrame) -> i64 {
 /// **bootstrap 迁移（3-4a 转正，v1 不再恒 0）**：非 0 时从**调用者表** `take`
 /// 出该 handle、`insert_ref` 进**子进程表**——子入口 x0 = 子表内的新 handle
 /// 值（能力随创建流动，Zircon `zx_process_start` 同形；3-3「恒 0」过渡约定
-/// 退役）。迁移原子性：take 失败（-EBADF）时子表未动；insert 失败（表满，
-/// v1 不可达）回滚重插调用者表（handle **值**可能变化——代际推进，语义仍活）。
+/// 退役）。**K4 转发权门**：迁移即能力委托——take 之前验该 handle 持
+/// RIGHT_TRANSFER（判定单源 `probe_transfer_ok`，channel_send 随行预检同律；
+/// bootstrap==0 不经此门），拒时调用者表零变化。迁移原子性：take 失败
+/// （-EBADF）时子表未动；insert 失败（表满，v1 不可达）回滚重插调用者表
+/// （handle **值**可能变化——代际推进，语义仍活）。
 ///
-/// 校验序：`entry`==0 / `sp` 非 16 对齐 → -EINVAL；bootstrap 非 0 但无效 →
-/// -EBADF；thread 非本 process 所属 → -EACCES；已启动 → -EBADSTATE。全过后
+/// 校验序：`entry`==0 / `sp` 非 16 对齐 → -EINVAL；thread 非本 process 所属 →
+/// -EACCES；已启动 → -EBADSTATE；bootstrap 非 0 但无效 → -EBADF、缺
+/// RIGHT_TRANSFER → -EACCES（末位，迁前拒）。全过后
 /// `started=true`、**替运行中的任务再钉一次 Process 与 Thread**（T-1：Thread
 /// 钉住让首线程 join 面成立——退出钩子① 按 `thread_key` 置 `exited`/唤醒/
 /// release；v1 任务不退出永不释放——防 handle 全关后对象被销毁），
@@ -2206,7 +3034,14 @@ extern "C" fn sys_process_start(tf: &mut TrapFrame) -> i64 {
     }
     // bootstrap 迁移：调用者表 → 子进程表（子入口 x0 = 子表新值）。
     // 两张不同表的 &mut（t = 调用者表、proc.ht = 子表）无别名。
+    // K4 转发权门：迁移即能力委托——bootstrap 须持 RIGHT_TRANSFER（判定单源
+    // probe_transfer_ok，channel_send 随行预检同律：无效/已死 -EBADF、活值
+    // 缺位 -EACCES）。检在 take 之前：拒时调用者表零变化。
     let child_x0: usize = if bootstrap != 0 {
+        let probe = t.rights_of(bootstrap).map(|r| r as u32);
+        if let Some(e) = berry_hdlface::probe::probe_transfer_ok(probe) {
+            return e as i64;
+        }
         match t.take(bootstrap) {
             Ok((obj, rights)) => match proc.ht.insert_ref(obj, rights) {
                 Ok(h) => h as usize,
@@ -2271,12 +3106,54 @@ extern "C" fn sys_process_start(tf: &mut TrapFrame) -> i64 {
         }
     };
     apply_sched_attr_to_task(task_ptr, eff);
+    // Wave 0 W0-7b：注入进程级不透明单调策略键（不暴露 EL1 堆指针）。
+    // SAFETY: task_ptr 刚由 try_prepare_user 返回且尚未入环。
+    unsafe { berry_sched::set_task_policy_key(task_ptr, proc.policy_key) };
     // SAFETY: prepare 后、Process/Thread 簿记与 effective 属性已毕。
     unsafe { berry_sched::enqueue_prepared_user(task_ptr) };
+    // 4-3b：持有面变化——bootstrap 句柄从调用者表迁进了子进程表（调用者可能
+    // 刚失去某条受捐边的 peer 句柄，子进程的首线程刚得到它）且首线程入环；
+    // 全图重推让边迁移。回滚臂把句柄搬回原表，无需重推。
+    crate::pi::recompute();
     0
 }
 
+/// 卡住看得见（stuck 面）：等待对象命名器（[`install`] 注册给 sched 的 stuck 轮询）。
+/// `obj` = `Task.wait_obj`、`signals` = `Task.wait_signals`。只有等 READABLE/WRITABLE
+/// 两个派生位的睡眠者，键才保证是该对象的 ObjRef 地址（`wait_one` 的匹配键；
+/// `wait_many` 用 `WAIT_ANY` 哨兵）——过信号位门才解引用（判序同 `pi.rs` 的
+/// `donor_edge`：只等内核私有位的睡眠者键可以是任意裸键）。门没过返空切片；
+/// 过了门只读判别值，不改对象。
+///
+/// # Safety 前提（调用方 sched 侧保证）
+/// 只在 SQ 锁窗内、IRQ 屏蔽下、对正在睡的任务调用：睡眠者在队期间被自己的句柄
+/// 钉住等待对象，窗内无并发销毁路径。信号位门、哨兵门、对齐门都在解引用前。
+pub(crate) fn wait_obj_name(obj: usize, signals: u64) -> &'static [u8] {
+    // 信号位门单源 berry-balface（派生位掩码 = READABLE | WRITABLE）；对齐门留作第二道。
+    if !berry_sched::stuck::stuck_key_is_obj(obj, berry_sched::WAIT_ANY, signals, SIGNAL_READABLE | SIGNAL_WRITABLE)
+        || obj & 0x7 != 0
+    {
+        return b"";
+    }
+    // SAFETY: 上文前提——地址来自在睡任务的 wait_obj（ObjRef 地址，对象被该任务的句柄钉活）；SQ 窗内 IRQ 屏蔽无并发释放；只读 obj 判别值。
+    let r = unsafe { &*(obj as *const ObjRef) };
+    match r.obj.obj_type() {
+        ObjType::Process => b"Process",
+        ObjType::Thread => b"Thread",
+        ObjType::Vmo => b"Vmo",
+        ObjType::Vmar => b"Vmar",
+        ObjType::Channel => b"Channel",
+        ObjType::Event => b"Event",
+        ObjType::SuspendToken => b"SuspendToken",
+        _ => b"Obj",
+    }
+}
+
 // ---- process/thread 退出（Plan B v0.5：0x33/0x36 真实现；T-1 多线程重梳）----
+
+// K1 防漂移钉板：sched 侧 `FAULT_EXIT_CODE` 是 errno 表 `FAULT` 的字面量镜像
+// （sched crate 不依赖内核 crate）——任一侧改值即编译红。
+const _: () = assert!(berry_sched::FAULT_EXIT_CODE == ERR_FAULT);
 
 /// 任务退出钩子（sched `switch_away_forever_with` 在切走前调；`set_exit_hook`
 /// 注册于 [`install`]）。T-1 分序版（每任务一套，语义序 = 安全序——**顺序即
@@ -2318,6 +3195,12 @@ unsafe extern "C" fn task_exit_hook(pinned: usize, thread_key: usize, code: i32)
             let t = &mut *tobj;
             let Some(thrd) = t.obj.as_thread_mut() else { return }; // 防御面（不可达）
             thrd.exited = true; // join 面：永不再跑点置位，单调永不清
+            // S23：线程退出即刻归还 deadline 利用率账本（不等末句柄 Drop；
+            // take 置零保证与 Thread::Drop 幂等，不双扣）。
+            let u = core::mem::take(&mut thrd.dl_util_q12);
+            if u > 0 {
+                dl_util_release(u);
+            }
             berry_sched::wake_matching(thread_key, SIGNAL_TERMINATED);
             // SAFETY: 与 thread_start 的 retain 成对；此后不再触 tobj。
             ObjRef::release(NonNull::new_unchecked(tobj));
@@ -2350,8 +3233,10 @@ unsafe extern "C" fn task_exit_hook(pinned: usize, thread_key: usize, code: i32)
 }
 
 /// `process_exit(code) -> !`（0x33，Plan B v0.5；T-1 重梳全进程语义）：退出
-/// **整个进程**——先静默杀光兄弟线程（`kill_all_tasks_by_pinned(p, 0)`——
-/// 兄弟 code 传 0（诚实语义：非主动退出无自有码，同 fault 杀口径），打印
+/// **整个进程**——先置 `terminating`（此后 `thread_start` → -EBADSTATE），再
+/// 静默杀光兄弟线程（`kill_all_tasks_by_pinned(p, code)`：本核环与 SLEEPQ
+/// 上的当场摘杀，对核环上的带同一个码延杀——末线程可能是它们中的一个，
+/// 进程码由它的钩子落；打印
 /// 上移调用方、process_exit 路静默），再 `exit_current_with(code)` 退自己
 /// （自己走钩子 = 末线程收口：mark_exited + 码 + TERMINATED 同步 +
 /// HT_DRAINQ 移交——drain/release 由 REAP 排水点异步，P2-2）。当前任务非 Process 任务（`current_pinned()==0`——内核任务/
@@ -2363,11 +3248,111 @@ extern "C" fn sys_process_exit(tf: &mut TrapFrame) -> i64 {
     let code = tf.regs[1] as i32;
     let p = berry_sched::current_pinned();
     if p != 0 {
+        // 延杀刀：先置 terminating——本号是全谱类（SQ、双 RQ、KL 全程在手），
+        // 等在 SQ 上的 thread_start 在本号返回之后才进得来，必见此位拒入：
+        // 封「群杀扫描之后新兄弟入环」。顺手记下群杀之前的活线程数。
+        // SAFETY: `p` 是当前任务运行钉住的 ObjRef 地址（退出钩子才放）——
+        // 对象必活；类型在 process_start 时门控过。
+        let live0 = unsafe {
+            (*(p as *mut ObjRef)).obj.as_process().map_or(0, |proc| proc.live_threads)
+        };
+        // SAFETY: 同上。
+        unsafe {
+            if let Some(proc) = (*(p as *mut ObjRef)).obj.as_process_mut() {
+                proc.terminating = true;
+            }
+        }
         // 静默杀兄弟（外层重扫循环消化「钩子内 wake_matching 搬 SLEEPQ」的
         // 队形变化；RUNQUEUE 扫描跳过 CURRENT——自己走 exit_current_with）。
-        unsafe { berry_sched::kill_all_tasks_by_pinned(p, 0) };
+        // 延杀刀起对核环上的兄弟只被标记、带**本进程的退出码**：末线程可能
+        // 是它们中的一个（自己先走完钩子），进程码由它的钩子落——码必须
+        // 是 process_exit 的码，不是旧口径的 0。
+        let killed = unsafe { berry_sched::kill_all_tasks_by_pinned(p, code) };
+        // 全谱锁窗内每枚活线程恰在三处之一（SLEEPQ、某个环、对核的偷取
+        // 无归属窗），群杀三处都扫：杀数加标记数加自己不小于活线程数。不足
+        // = 有兄弟漏在窗外——本号 `-> !` 没有可重试的返回面，dev 构建立红。
+        debug_assert!(
+            killed.map_or(0, |(_, n)| n) + 1 >= live0,
+            "process_exit: 群杀后有同进程线程不在任何一处（杀数加标记数 {} 加自己 1 < 活线程数 {}）",
+            killed.map_or(0, |(_, n)| n),
+            live0
+        );
     }
     berry_sched::exit_current_with(code)
+}
+
+/// `process_terminate` 群杀空手而归（已 start 而三处都扫不到目标线程）时
+/// 的返回码：裁决律单源 `berry_reapface::terminate_residual`（host 钉板），
+/// 本函数只做码值映射——已退 0（幂等成功）、仍活 `-EBUSY`（可重试：偷取
+/// 迁移窗之外的瞬态）。**两种都不落未 start 收口**。
+pub(crate) fn terminate_residual_rc(exited: bool) -> i64 {
+    match berry_reapface::terminate_residual(exited) {
+        berry_reapface::TerminateResidual::Done => 0,
+        berry_reapface::TerminateResidual::Retry => ERR_BUSY as i64,
+    }
+}
+
+/// 群杀之后 `process_terminate` 等目标进程退掉的上限（秒；客机时钟——TCG 下
+/// 等于墙钟）。对核的消费至多一个片加一记踢；忙核上的带标闲者每拍收一小批。
+const TERM_WAIT_S: u64 = 8;
+
+/// 群杀之后等目标进程退掉（多核延杀刀）：对核环上的线程只被标记、由对核
+/// 异步消费；`process_terminate` 的返回面保持同步——**返 0 ⟺ 进程已退**。
+/// 本核环与 SLEEPQ 上的当场摘杀已经让进程 Exited 的（单核恒如此），这里零
+/// 等待直返。等到帽进程仍活（对核的消费没到——内核缺陷，不是调用方的错）
+/// 打一行指路并返 `-EBUSY`（可重试）。
+///
+/// 等法同 `object_wait_one` 等 TERMINATED：末线程的退出钩子（在对核）置
+/// Exited 后 `wake_matching(pinned, TERMINATED)`；查位与入队在同一个 SQ 窗
+/// （本号是全谱类，SQ 位在身），无丢唤醒。
+///
+/// 跨睡眠对目标多持一枚引用：调用方表槽的那一枚在睡眠期间可能被同进程的
+/// 别的线程关掉，醒来却还要读它的 `state`。这一枚登记成睡眠钉（`object_wait_one`
+/// 同款）：等待途中本线程自己被杀——同进程的另一场 terminate、兄弟的
+/// `process_exit`——时由自退链代放，不留一枚永不归还的进程引用。睡眠期间
+/// 本号的全谱锁由 `block_current` 的切换舞蹈放掉、醒来按位重取——所以对核
+/// 的消费点（都要取 SQ、双 RQ、KL）不会被睡着的目标方挡住。
+///
+/// 这段睡眠窗也是 `Process::terminating` 的用武之地：锁放掉了，别的核上拿
+/// 着 Thread 句柄的 `thread_start` 此时进得来——进程仍活（带标线程还没死
+/// 光），没有那一位它就会往一个正在死的进程里再造线程、逃出这一次群杀。
+///
+/// # Safety
+/// 0x3B 主体调用（全谱类号在手、IRQ 屏蔽）；`obj` 是类型门控过的 Process
+/// ObjRef，调用方表槽持有 ≥1 引用（对象常活）。
+unsafe fn term_wait_exited(obj: NonNull<ObjRef>) -> i64 {
+    (&mut *obj.as_ptr()).retain();
+    // 睡眠钉登记：钉数组在本任务内核栈上、覆盖全部睡眠轮次；唯一出口
+    // [`release_sleep_pins`] 先清登记再经它放。
+    let mut pins = [obj.as_ptr() as usize];
+    berry_sched::set_current_sleep_pins(pins.as_mut_ptr(), 1);
+    let cap = berry_hal_aarch64::timer::cntvct()
+        .wrapping_add(berry_hal_aarch64::timer::cntfrq().wrapping_mul(TERM_WAIT_S));
+    let mut stalled = false;
+    loop {
+        let exited = (&*obj.as_ptr())
+            .obj
+            .as_process()
+            .map_or(true, |p| p.state == ProcState::Exited);
+        if exited {
+            break;
+        }
+        if berry_hal_aarch64::timer::cntvct() >= cap {
+            stalled = true;
+            break;
+        }
+        berry_sched::block_current(obj.as_ptr() as usize, SIGNAL_TERMINATED, cap);
+    }
+    // SAFETY: pins[0] 即上方 retain 的对象；成对与经 `release_with_note` 的
+    // 理由见 [`release_sleep_pins`]。此后不再触 obj。
+    unsafe { release_sleep_pins(&pins) };
+    if stalled {
+        berry_hal_aarch64::kern_lock::with_print_lock(|| {
+            berry_hal_aarch64::uart_puts(b"\nTERM: kill wait expired\n");
+        });
+        return ERR_BUSY as i64;
+    }
+    0
 }
 
 /// `thread_exit() -> !`（0x36，Plan B v0.5；T-1 重梳）：仅退**当前线程**——
@@ -2408,6 +3393,117 @@ extern "C" fn sys_process_get_exit_code(tf: &mut TrapFrame) -> i64 {
     }
 }
 
+/// `process_stats(process, *stats)`（0x64，CP-14 stats 查询面 v1）：按进程
+/// 聚合的运行账快照——56B `ProcessStatsV1`（version/live_threads/cpu_ticks/
+/// switches/wakes/energy_uj/mem_bytes/rsv）。
+///
+/// - **门控**：Process 句柄持 `RIGHT_MANAGE`（与 process_terminate/
+///   process_suspend 同族——资源账是受保护内容，不是几何面）；
+/// - **聚合面**：三并集在役任务（SLEEPQ + 双 RQ——`for_each_inflight_task`
+///   与 0x84 op=4 同面）按 `proc_tag == &Process.ht` 过滤，Σ 四原子字段
+///   （cpu_ticks / switches / wakes / energy_uj）；
+/// - **内存域（Wave 2CR）**：本表在册 VMO 的**去重后已提交字节和**
+///   （`HandleTable::vmo_committed_bytes`——duplicate/别名槽按 ObjRef 指针
+///   去重；MMIO 窗口恒全量已提交；匿名/连续账按 `slot_pfn != 0` 计）；
+/// - **锁类**：`SVC_CLASS_SQ_RQ_TABLE`（三并集走查须 SQ+RQ0+RQ1 正序
+///   预取——与 0x84 op=4 同律；表三门控在 caller_table/get_raw）。
+extern "C" fn sys_process_stats(tf: &mut TrapFrame) -> i64 {
+    use berry_telface::{process_stats_write, ProcessStatsV1};
+
+    let (h, out) = (tf.regs[1] as u32, tf.regs[2]);
+    let el1 = caller_is_el1(tf);
+    let Ok(t) = caller_table(tf) else { return ERR_BAD_HANDLE as i64 };
+    let Ok((obj, _)) = t.get(h, ObjType::Process, RIGHT_MANAGE) else {
+        return ERR_BAD_HANDLE as i64;
+    };
+    let Some(p) = obj.as_process() else {
+        return ERR_BAD_HANDLE as i64; // 类型门控后不可达；防御面
+    };
+    // 进程标签 = 子进程句柄表地址（spawn 时注入 Task.proc_tag——与
+    // caller_table 派发同键）。取只读指针，不触表内容。
+    let ht_ptr = &raw const p.ht as *const crate::handle::HandleTable as usize;
+    // 三并集聚合（SQ+RQ0+R1 正序预取已由入口锁类保证）。
+    let (mut cpu_ticks, mut switches, mut wakes, mut energy_uj) = (0u64, 0u64, 0u64, 0u64);
+    berry_sched::for_each_inflight_task(|task| {
+        if task.proc_tag == ht_ptr {
+            cpu_ticks = cpu_ticks.saturating_add(task.cpu_ticks.load(Ordering::Relaxed));
+            switches = switches.saturating_add(task.switches.load(Ordering::Relaxed));
+            wakes = wakes.saturating_add(task.wakes.load(Ordering::Relaxed));
+            energy_uj = energy_uj.saturating_add(task.energy_uj.load(Ordering::Relaxed));
+        }
+    });
+    let stats = ProcessStatsV1 {
+        version: berry_telface::PROCESS_STATS_VER,
+        live_threads: p.live_threads as u32,
+        cpu_ticks,
+        switches,
+        wakes,
+        energy_uj,
+        // CP-14 内存域（Wave 2CR）：本表在册 VMO 的去重后已提交字节和
+        //（`HandleTable::vmo_committed_bytes`——MMIO 恒全量；匿名/连续按
+        // `slot_pfn != 0` 计）。
+        mem_bytes: p.ht.vmo_committed_bytes(),
+        rsv: 0,
+    };
+    let mut raw = [0u8; berry_telface::PROCESS_STATS_BYTES];
+    process_stats_write(&stats, &mut raw);
+    match copy_to_user(el1, out, &raw) {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+/// `power_cap_commit(hproc, tier, cap_khz)`（0x65，CP-10 PM governor 写面首刀）：
+/// PM 服务把**聚合后的最终频率帽**写进内核 DVFS 聚合器的 `CAP_SRC_PM` 槽。
+///
+/// - **门控**：Process 句柄持 `RIGHT_MANAGE`（PM 服务自持句柄——berry-power
+///   的 gift[2] 自描述对已给 MANAGE）；
+/// - **tier**：0..=3（Little/Mid/Big/Prime），越界 → `-EINVAL`；
+/// - **cap_khz**：0 = 解除本来源限频；>0 = 上限（内核聚合面取非零最小值）；
+/// - **锁类**：`SVC_CLASS_TABLE`（表门控 + DVFS 原子写——无 SQ/RQ 面）。
+extern "C" fn sys_power_cap_commit(tf: &mut TrapFrame) -> i64 {
+    let (h, tier, cap) = (tf.regs[1] as u32, tf.regs[2], tf.regs[3]);
+    if tier >= berry_sched::DVFS_TIERS_MAX as u64 || cap >> 32 != 0 {
+        return ERR_INVALID_ARG as i64;
+    }
+    let Ok(t) = caller_table(tf) else { return ERR_BAD_HANDLE as i64 };
+    let Ok((obj, _)) = t.get(h, ObjType::Process, RIGHT_MANAGE) else {
+        return ERR_BAD_HANDLE as i64;
+    };
+    let Some(_) = obj.as_process() else {
+        return ERR_BAD_HANDLE as i64; // 类型门控后不可达；防御面
+    };
+    berry_sched::set_freq_cap(tier as usize, berry_sched::CAP_SRC_PM, cap as u32);
+    0
+}
+
+/// `power_uclamp_commit(hproc, uclamp_min)`（0x66，CP-10 PM governor 剩余件：
+/// uclamp 内核写通道）。
+///
+/// PM 服务把全局 UClamp 下限写进内核调度器：
+/// - **门控**：Process 句柄持 `RIGHT_MANAGE`（PM 服务自持句柄——
+///   berry-power 的 gift[2] 自描述对已给 MANAGE）；
+/// - `uclamp_min`：0 = 解除本来源提频；1..=1024 = 全局下限；
+///   越界 → `-EINVAL`；
+/// - **消费面**：所有任务的 [`Task::effective_uclamp_min`] 与它取
+///   `max`，再受各自 `uclamp_max` 钳位——不破后台/维护档的上限钳位；
+/// - **锁类**：`SVC_CLASS_TABLE`（表门控 + 调度原子写——无 SQ/RQ 面）。
+extern "C" fn sys_power_uclamp_commit(tf: &mut TrapFrame) -> i64 {
+    let (h, uclamp) = (tf.regs[1] as u32, tf.regs[2]);
+    if uclamp > 1024 {
+        return ERR_INVALID_ARG as i64;
+    }
+    let Ok(t) = caller_table(tf) else { return ERR_BAD_HANDLE as i64 };
+    let Ok((obj, _)) = t.get(h, ObjType::Process, RIGHT_MANAGE) else {
+        return ERR_BAD_HANDLE as i64;
+    };
+    let Some(_) = obj.as_process() else {
+        return ERR_BAD_HANDLE as i64; // 类型门控后不可达；防御面
+    };
+    berry_sched::class::set_uclamp_floor(uclamp as u32);
+    0
+}
+
 /// `cbox_drain(buf, cap, *out_len)`（0x42，cbox 刀 1）：黑匣子崩溃记录表全量
 /// 快照 copy-out——12B 头 {ver,total,stored} + 存量 104B 记录按 seq 升序。
 /// cap==0 = 尺寸查询（`*out_len` = 所需字节，返 0）；cap 不足 → -ENOMEM 不
@@ -2417,45 +3513,45 @@ extern "C" fn sys_process_get_exit_code(tf: &mut TrapFrame) -> i64 {
 /// 纪律同全体 syscall，`cbox.rs` 表读写自身无锁——seqlock 快照）。
 
 /// `restricted_enter(flags)`（0x4A，G2 刀 7）：进入受限态。
-/// v1 域面：PSTATE.PAN（AArch64 EL0 SAN）硬件栅栏的内核侧桩——
-/// 置当前任务 restricted 标志，后续 syscall 分派按受限态过滤。
-/// 返回 0=成功；-ENOSYS=硬件不支持。
+/// v2 在册未实现——桩体恒返 -ENOTSUP（与未知号同形，ABI §8.0 永不 panic）。
+/// 真机制（PSTATE.PAN 栅栏 + 任务 restricted 标志 + syscall 分派过滤）归
+/// 后续刀。
 extern "C" fn sys_restricted_enter(tf: &mut TrapFrame) -> i64 {
-    let _flags = tf.regs[0];
-    // AArch64 PAN：PSTATE.PAN=1 时 EL0 不可直接访问 EL1 映射。
-    // v1 桩：置任务标志返回成功（linux_runner 刀 8 消费）。
+    let _flags = tf.regs[1];
     // TODO(G2 刀 8): 设置 task.restricted = true 并在 syscall 分派面过滤。
-    0
+    ERR_NOT_SUPPORTED as i64
 }
 
 /// `restricted_kick(target, reason)`（0x4B，G2 刀 7）：踢出受限态。
-/// v1 域面：清目标任务 restricted 标志。
+/// v2 在册未实现桩（同 0x4A）：恒返 -ENOTSUP；真机制（清目标任务
+/// restricted 标志）归后续刀。
 extern "C" fn sys_restricted_kick(tf: &mut TrapFrame) -> i64 {
-    let _target = tf.regs[0];
-    let _reason = tf.regs[1];
-    // v1 桩：返回成功（G2 刀 8 linux_runner 消费——紧急逃生面）。
-    0
+    let _target = tf.regs[1];
+    let _reason = tf.regs[2];
+    ERR_NOT_SUPPORTED as i64
 }
 
 
 /// `guest_create(ipa_base, ipa_size)`（0x77，G2 刀 10）：创建 guest PAS。
-/// v1 桩：AArch64 QEMU TCG 无 EL2 → -ENOSYS（真机 EL2 面归后续刀）。
+/// v2 在册未实现桩：恒返 -ENOTSUP（QEMU TCG 无 EL2；真机 EL2 面归后续刀）。
 extern "C" fn sys_guest_create(tf: &mut TrapFrame) -> i64 {
-    let _ipa_base = tf.regs[0];
-    let _ipa_size = tf.regs[1];
-    -38 // -ENOSYS
+    let _ipa_base = tf.regs[1];
+    let _ipa_size = tf.regs[2];
+    ERR_NOT_SUPPORTED as i64
 }
 
 /// `vcpu_create(guest_handle)`（0x78，G2 刀 10）：创建 vCPU。
+/// v2 在册未实现桩（同 0x77）：恒返 -ENOTSUP。
 extern "C" fn sys_vcpu_create(tf: &mut TrapFrame) -> i64 {
-    let _guest = tf.regs[0];
-    -38
+    let _guest = tf.regs[1];
+    ERR_NOT_SUPPORTED as i64
 }
 
 /// `vcpu_run(vcpu_handle)`（0x79，G2 刀 10）：运行 vCPU。
+/// v2 在册未实现桩（同 0x77）：恒返 -ENOTSUP。
 extern "C" fn sys_vcpu_run(tf: &mut TrapFrame) -> i64 {
-    let _vcpu = tf.regs[0];
-    -38
+    let _vcpu = tf.regs[1];
+    ERR_NOT_SUPPORTED as i64
 }
 
 extern "C" fn sys_cbox_drain(tf: &mut TrapFrame) -> i64 {
@@ -2514,22 +3610,31 @@ extern "C" fn sys_cbox_drain(tf: &mut TrapFrame) -> i64 {
 /// Exited——幂等语义收口在 wait/get_exit_code，不重复杀。
 ///
 /// 收口（**不开第二退出面**）：
-/// - **已 start**：[`berry_sched::kill_all_tasks_by_pinned`] 群杀（T-1 起进程
-///   可多线程——外层重扫循环消化「钩子内 `wake_matching` 搬 SLEEPQ」的队形
-///   变化），逐任务走与自退出同一退出钩子（末任务钩子完成 Process 收口：
-///   mark_exited + 码 + TERMINATED 唤醒同步 + HT_DRAINQ 移交——drain/
-///   release 由 REAP 排水点异步收口，P2-2）
-///   + 摘队 + REAPQ；观测打一行 `TERM: killed '<名>'`（n>1 追加 ` x<n>`
-///   ——非 smoke 标记）。**terminate 不再做 started 路径的 Process 侧收口**
-///   （末任务钩子已做——重做 = drain 双跑/refs 打穿）。
+/// - **已 start**：先置 `terminating`（此后 `thread_start` → -EBADSTATE），
+///   [`berry_sched::kill_all_tasks_by_pinned`] 群杀（T-1 起进程可多线程——
+///   外层重扫循环消化「钩子内 `wake_matching` 搬 SLEEPQ」的队形变化）：
+///   SLEEPQ 与本核环上的当场摘杀，对核环上的只置延杀标记、由对核在下一个
+///   调度点或闲窗消费（延杀刀；消费是异步的，返回面不动——本号在内核里等到
+///   进程退了才返）。逐任务
+///   走与自退出同一退出钩子（末任务钩子完成 Process 收口：mark_exited +
+///   码 + TERMINATED 唤醒同步 + HT_DRAINQ 移交——drain/release 由 REAP 排水
+///   点异步收口，P2-2）；观测打一行 `TERM: killed '<名>'`（n>1 追加
+///   ` x<n>`——非 smoke 标记）。**terminate 不再做 started 路径的 Process
+///   侧收口**（末任务钩子已做——重做 = drain 双跑/refs 打穿）。**返回面保持
+///   同步：返 0 ⟺ 进程已退**——对核环上的被标者由本号在内核里等到它死
+///   （[`term_wait_exited`]，上限 [`TERM_WAIT_S`]；等到帽仍活是内核缺陷，
+///   打 `TERM: kill wait expired` 并报 -EBUSY）。杀数加标记数不足活线程数
+///   （按不变式走不到）报 -EBUSY 可重试。群杀三处都空时：进程已退 → 0，
+///   仍活 → -EBUSY（可重试）；两种都不落未 start 收口。
 /// - **未 start**：Process 侧收口 = 钩子语义**减 release**（`process_start`
 ///   的运行钉住从未发生，release 会把 refs 打穿 0、在调用方 handle 仍指它时
 ///   销毁对象）；ht 出生为空（bootstrap 迁移在 start 才发生），drain 防御
 ///   保留。ktest 可终止未 start 进程再断言 -EBADSTATE/退出码——无需 spawn。
 ///
 /// 借用纪律：`kill_all_tasks_by_pinned` 返回 `Some` 即钩子内已逐任务
-/// `ObjRef::release`——此后不再解引用 `obj`（调用方表槽持有 ≥1 引用，对象
-/// 活到调用方 close）。
+/// `ObjRef::release`——此后不再经入口处的 `&mut Process` 触对象（调用方表
+/// 槽持有 ≥1 引用，对象活到调用方 close）；三处都空的分支重取引用再读
+/// `state`。
 extern "C" fn sys_process_terminate(tf: &mut TrapFrame) -> i64 {
     let (h, code) = (tf.regs[1] as u32, tf.regs[2] as i32);
     let Ok(t) = caller_table(tf) else { return ERR_BAD_HANDLE as i64 };
@@ -2550,10 +3655,19 @@ extern "C" fn sys_process_terminate(tf: &mut TrapFrame) -> i64 {
             return ERR_BAD_STATE as i64; // 已终止：幂等面在 wait/get_exit_code
         }
         if p.started {
-            // 已 start：目标任务在场（Alive ⟹ 未退出 ⟹ Ready/Blocked；兄弟
-            // 线程任意状态——SLEEPQ/Runqueue 双扫 + 外层重扫循环）。Some 分支
-            // 钩子内已逐任务 release——立即返回，不再触 obj；末任务钩子完成
-            // Process 收口（本函数不再做 started 路径的 Process 侧收口）。
+            // 延杀刀：先置 terminating（本号是全谱类——SQ、双 RQ、KL 全程在
+            // 手；等在 SQ 上的 thread_start 在本号返回之后才进得来，必见此
+            // 位拒入），再记下群杀之前的活线程数。全谱锁窗内每枚活线程恰在
+            // SLEEPQ、某个环、对核的偷取无归属窗三处之一，群杀三处都扫：
+            // 返回的「杀数加标记数」不小于这个数，才是全部活线程都已杀或
+            // 已标。
+            let live0 = p.live_threads;
+            p.terminating = true;
+            // 已 start：SLEEPQ、本核环当场摘杀；对核环只置延杀标记，由对核
+            // 在系统调用返回边界、tick、阻塞入口与闲窗消费（异步 kill
+            // 语义，同 zx_task_kill）。末任务钩子完成 Process 收口（本函数
+            // 不再做 started 路径的 Process 侧收口）。Some 分支钩子内已逐
+            // 任务 release——此后不再经 `p` 触对象。
             if let Some((name, n)) =
                 berry_sched::kill_all_tasks_by_pinned(obj.as_ptr() as usize, code)
             {
@@ -2580,11 +3694,34 @@ extern "C" fn sys_process_terminate(tf: &mut TrapFrame) -> i64 {
                     }
                     berry_hal_aarch64::uart_puts(b"\n");
                 });
-                return 0;
+                // 杀数加标记数小于活线程数 = 有活线程不在三处任何一处（按
+                // 不变式走不到；走到了也不能报 0——那会留下一个「返回成功而
+                // 进程不死」的调用方）。报可重试的忙，调用方再来一次。
+                if n < live0 {
+                    return ERR_BUSY as i64;
+                }
+                // 对核环上的线程只被标记、由对核异步消费——返回面保持同步：
+                // 在内核里等到进程退了再返（零等待直返的常见形 = 全在本核）。
+                // SAFETY: 调用语境 = 0x3B 主体（全谱类号在手）；`obj` 经 get_raw
+                // 门控过、调用方表槽持 ≥1 引用。函数自己跨睡眠再多持一枚。
+                return term_wait_exited(obj);
             }
-            // None + started = 不可达防御面（任务必在场）——落未 start 收口向。
+            // None + started：三处都没有目标线程。进程已退（对核被标者在
+            // 本调用返回前自愿退出并走完末钩子）→ 0；仍活 → 可重试。两种
+            // 都**不得**落进下面的未 start 收口：那会把一个还在跑的进程标
+            // Exited 并当场排空它的句柄表。
+            //
+            // 借用纪律：群杀与它里面的退出钩子可能经 HT_DRAINQ 与对象引用
+            // 写同一个对象——跨调用后重取再读 state，不让编译器把入口处
+            // 的 Alive 值缓存到钩子写面之后。对象此刻必活：调用方表槽持有
+            // ≥1 引用（钩子放掉的只是任务的运行钉住）。
+            let exited = (&*obj.as_ptr())
+                .obj
+                .as_process()
+                .is_some_and(|p| p.state == ProcState::Exited);
+            return terminate_residual_rc(exited);
         }
-        // 未 start（或上述防御面）：Process 侧收口，无 release（无运行钉住）。
+        // 未 start：Process 侧收口，无 release（无运行钉住）。
         if p.mark_exited() {
             p.exit_code = code;
             // 唤醒等本 Process TERMINATED 的睡眠者（ktest 期 SLEEPQ 恒空——
@@ -2751,6 +3888,7 @@ extern "C" fn sys_process_suspend(tf: &mut TrapFrame) -> i64 {
     if thread_key == berry_sched::current_thread_key() {
         return ERR_INVALID_ARG as i64; // 当前线程自冻拒绝
     }
+    let caller_tokens = t.count_type(ObjType::SuspendToken).min(u32::MAX as usize) as u32;
     unsafe {
         let r = &mut *obj.as_ptr();
         let Some(thrd) = r.obj.as_thread_mut() else {
@@ -2758,8 +3896,8 @@ extern "C" fn sys_process_suspend(tf: &mut TrapFrame) -> i64 {
         };
         // 目标所属 Process 必须活着且已启动；pager 义务同进程全冻口径保守拒绝。
         // owner 缺席面保 base 形（EBAD_STATE 拒，不 panic）；七门判序单源在
-        // berry-susface（W3-Q38 host 钉板）——base 形本臂无 token 帽（F1 帽
-        // 只落进程生产者臂），装包恒绿位（0）不引入新拒面。
+        // berry-susface（W3-Q38 host 钉板）——G-09 收口：单线程冻结臂与进程臂
+        // 同受 SUSPEND_TOKEN_CAP（64）帽约束，传入真实 caller_tokens 防绕过。
         let owner = thrd.owner();
         let owner_gate;
         {
@@ -2779,7 +3917,7 @@ extern "C" fn sys_process_suspend(tf: &mut TrapFrame) -> i64 {
             };
         }
         let gate = berry_susface::thread_admission(&berry_susface::ThreadGateInput {
-            caller_tokens: 0,
+            caller_tokens,
             started: thrd.started,
             exited: thrd.exited,
             owner: owner_gate,
@@ -2789,7 +3927,12 @@ extern "C" fn sys_process_suspend(tf: &mut TrapFrame) -> i64 {
         });
         match gate {
             berry_susface::Admission::Ok => {}
-            berry_susface::Admission::Busy => return ERR_BUSY as i64,
+            berry_susface::Admission::Busy => {
+                if caller_tokens >= berry_susface::SUSPEND_TOKEN_CAP {
+                    crate::telemetry::freeze_busy();
+                }
+                return ERR_BUSY as i64;
+            }
             berry_susface::Admission::BadState => return ERR_BAD_STATE as i64,
         }
     }
@@ -2937,12 +4080,16 @@ fn insert_suspend_token(
 // 名对齐 berry-polface SA_FLAG_* 词汇表）；此处 use 消费（getattr 回写臂
 // 用 SCHED_ATTR_SIZE/MAX、admission 记账面用 SA_F_BUDGET/FREEZE_READY，
 // 既有名零改动）。
-use berry_safeck::{SA_F_BUDGET, SA_F_FREEZE_READY, SCHED_ATTR_MAX, SCHED_ATTR_SIZE};
+use berry_safeck::{
+    DL_UTIL_MAX_Q12, SA_F_BUDGET, SA_F_FREEZE_READY, SCHED_ATTR_MAX, SCHED_ATTR_SIZE,
+};
 
-/// 读入并校验一个 `berry_sched_attr`（薄壳——W3-Q22 结构解码+校验纯面单源
-/// 在 `berry-safeck::sa_check`）。返回 `(属性, 调用方声明 size)`——
-/// `getattr` 需要原 size 决定回写尾部长度。
-pub(crate) fn sa_parse(el1: bool, ptr: u64) -> Result<(crate::process::SchedAttr, usize), i32> {
+/// 读入并校验一个 `berry_sched_attr`（带调用方传入的 admission 基线 `cur_u`）。
+fn sa_parse_with_cur(
+    el1: bool,
+    ptr: u64,
+    cur_u: u64,
+) -> Result<(crate::process::SchedAttr, usize), i32> {
     let mut buf = [0u8; SCHED_ATTR_MAX];
     if let Err(e) = copy_from_user(el1, ptr, &mut buf[..SCHED_ATTR_SIZE]) {
         return Err(e);
@@ -2957,10 +4104,9 @@ pub(crate) fn sa_parse(el1: bool, ptr: u64) -> Result<(crate::process::SchedAttr
             return Err(e);
         }
     }
-    // 纯判定面单源调用：cur_u = admission 全局原子快照（Q12）；SaError
-    // 映射回 ERR_* 常量。判定律（size 尾零/version/域门/交叉门/admission
-    // 3891 帽）全部钉板在 berry-safeck host 测试。
-    let cur_u = DL_TOTAL_UTIL_Q12.load(Ordering::Relaxed);
+    // 纯判定面单源调用：SaError 映射回 ERR_* 常量。判定律（size 尾零/version/
+    // 域门/交叉门/admission 3891 帽——CP-14 起 cur_u 已含 band 项）全部钉板在
+    // berry-safeck host 测试。
     berry_safeck::sa_check(&buf[..size], cur_u).map_err(|e| match e {
         berry_safeck::SaError::InvalidArg => ERR_INVALID_ARG,
         berry_safeck::SaError::E2big => ERR_E2BIG,
@@ -2969,10 +4115,38 @@ pub(crate) fn sa_parse(el1: bool, ptr: u64) -> Result<(crate::process::SchedAttr
     })
 }
 
+/// 读入并校验一个 `berry_sched_attr`（薄壳——W3-Q22 结构解码+校验纯面单源
+/// 在 `berry-safeck::sa_check`）。返回 `(属性, 调用方声明 size)`——
+/// `getattr` 需要原 size 决定回写尾部长度。
+pub(crate) fn sa_parse(el1: bool, ptr: u64) -> Result<(crate::process::SchedAttr, usize), i32> {
+    let cur_u = admission_total_q12();
+    sa_parse_with_cur(el1, ptr, cur_u)
+}
+
+/// CP-14 admission 双账合读（Q12 定点——1.0 = 4096）：
+/// `DL_TOTAL_UTIL_Q12 + berry_sched::band::total_util_q12`（饱和加）。
+/// band 项 = 全武装带 `Σ quota×4096/period`（冷配置镜像，configure 唯一写点）。
+#[inline]
+fn admission_total_q12() -> u64 {
+    let dl = DL_TOTAL_UTIL_Q12.load(Ordering::Acquire);
+    let band = berry_sched::total_util_q12();
+    dl.saturating_add(band)
+}
+
 /// S5 admission：deadline 任务总利用率（Q12 定点——1.0 = 4096）。
-/// sched_setattr budget 置位成功 +、清位/覆盖 −（budget_ns=0 覆盖回退）。
+/// sched_setattr budget 置位成功 +、清位/覆盖/线程退出/Thread::Drop −（饱和防下溢）。
 static DL_TOTAL_UTIL_Q12: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+
+/// S23：归还 deadline admission 利用率账本（饱和原子减法——绝不下溢回绕）。
+pub(crate) fn dl_util_release(util_q12: u64) {
+    if util_q12 == 0 {
+        return;
+    }
+    let _ = DL_TOTAL_UTIL_Q12.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        Some(cur.saturating_sub(util_q12))
+    });
+}
 
 /// Thread effective 属性：Process 默认 ∪ Thread 覆盖。位不设 = 继承；位设
 /// 后字段取 Thread 值（含 0=UNSPECIFIED 的显式语义）。
@@ -2989,7 +4163,10 @@ fn sched_effective(th: &crate::process::Thread) -> crate::process::SchedAttr {
 extern "C" fn sys_sched_setattr(tf: &mut TrapFrame) -> i64 {
     let (h, attr_ptr) = (tf.regs[1] as u32, tf.regs[2] as u64);
     let el1 = caller_is_el1(tf);
-    let (attr, _) = match sa_parse(el1, attr_ptr) {
+    // S23 两段校验保错序：先以 cur_u=0 走完指针/size/尾零/version/域门/交叉门/
+    // 单任务帽（100% 保留坏指针/EINVAL 先于 EBADF 的错序），取到目标对象后再扣
+    // 除目标线程既有 dl_util_q12 做真实 admission 判定与原子落账（修自更新假 EBUSY）。
+    let (attr, _) = match sa_parse_with_cur(el1, attr_ptr, 0) {
         Ok(v) => v,
         Err(e) => return e as i64,
     };
@@ -3002,6 +4179,14 @@ extern "C" fn sys_sched_setattr(tf: &mut TrapFrame) -> i64 {
             Err(_) => return e as i64,
         },
     };
+    let new_u = if attr.flags & SA_F_BUDGET != 0 && attr.period_ns > 0 {
+        berry_safeck::dl_util_q12(attr.budget_ns, attr.period_ns)
+    } else {
+        0
+    };
+    // CP-14 admission band 项（Q12）：band 预算显式计入 deadline admission
+    // 头寸（`DL_TOTAL_UTIL_Q12 + band_total ≤ DL_UTIL_MAX_Q12`）。
+    let band_u = berry_sched::total_util_q12();
     // SAFETY: get_raw 已三门控；SVC IRQ 屏蔽窗内单核访问。
     unsafe {
         let r = &mut *obj.as_ptr();
@@ -3009,16 +4194,30 @@ extern "C" fn sys_sched_setattr(tf: &mut TrapFrame) -> i64 {
             KernelObj::Thread(th) => {
                 if attr.flags & SA_F_FREEZE_READY != 0 {
                 }
-                // S5 admission 扣减/累加面：旧 budget 退回 + 新 budget 累加
-                //（原子对——sa_parse 只校验不写，成功尾一次记账防泄漏）。
-                let old = th.sched_attr;
-                if old.flags & SA_F_BUDGET != 0 && old.period_ns > 0 {
-                    let old_u = old.budget_ns as u128 * 4096 / old.period_ns as u128;
-                    DL_TOTAL_UTIL_Q12.fetch_sub(old_u as u64, Ordering::Relaxed);
-                }
-                if attr.flags & SA_F_BUDGET != 0 && attr.period_ns > 0 {
-                    let new_u = attr.budget_ns as u128 * 4096 / attr.period_ns as u128;
-                    DL_TOTAL_UTIL_Q12.fetch_add(new_u as u64, Ordering::Relaxed);
+                // S5/S23 admission 原子更新：先扣本线程既有账本 old_u 再校验
+                // without_old + new_u + band_u ≤ DL_UTIL_MAX_Q12 并一次 CAS 落账；
+                // 失败原样返回 -EBUSY 不污账本，成功同步写 th.dl_util_q12（退出钩
+                // 子与 Thread::Drop 凭此幂等归还）。band_u 只进判面不进 DL 账本
+                // ——分账不分源（band 冷配置镜像独立维护）。
+                let old_u = th.dl_util_q12;
+                if old_u != new_u {
+                    let updated = DL_TOTAL_UTIL_Q12.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |cur| {
+                            let without_old = cur.saturating_sub(old_u);
+                            let next = without_old.checked_add(new_u)?;
+                            if new_u > 0 && next.saturating_add(band_u) > DL_UTIL_MAX_Q12 {
+                                None
+                            } else {
+                                Some(next)
+                            }
+                        },
+                    );
+                    if updated.is_err() {
+                        return ERR_BUSY as i64;
+                    }
+                    th.dl_util_q12 = new_u;
                 }
                 th.sched_attr = attr;
             }
@@ -3026,6 +4225,12 @@ extern "C" fn sys_sched_setattr(tf: &mut TrapFrame) -> i64 {
                 // FREEZE_READY 是 Thread 自证位；对 Process 默认声明非法。
                 if attr.flags & SA_F_FREEZE_READY != 0 {
                     return ERR_INVALID_ARG as i64;
+                }
+                if new_u > 0 {
+                    let cur_u = DL_TOTAL_UTIL_Q12.load(Ordering::Acquire);
+                    if cur_u.saturating_add(new_u).saturating_add(band_u) > DL_UTIL_MAX_Q12 {
+                        return ERR_BUSY as i64;
+                    }
                 }
                 p.sched_attr = attr;
             }
@@ -3037,6 +4242,15 @@ extern "C" fn sys_sched_setattr(tf: &mut TrapFrame) -> i64 {
 
 /// `berry_sched_getattr(handle, attr_ptr)`（0x3D）。返回 effective 属性；
 /// 调用方 size > 内核布局时尾部写零（前向兼容写侧对称）。
+///
+/// 目标已退出 → **-EBADSTATE**（调度审计 S27，2026-11-24——规格调点调度 v1.1 §5.3
+/// 「目标死亡」行；对象被句柄钉住、已退出目标的句柄仍有效，在表/类型/INSPECT 三门
+/// 照过，故须显式看退出位）：Thread 看 `exited` 与属主 Process 的 state，Process 看
+/// state。
+/// 自查（目标 = 调用线程自身）且为 deadline 任务时，`deadline_ns` 与 `budget_ns`
+/// 覆写为绝对 MONOTONIC 截止时刻与剩余预算（纳秒，CNTVCT 周期换算）。换算单源
+/// `ticks_to_ns_exact`（先商后余、两段饱和——调度审计 S25：旧式先乘后除在开机约
+/// 295 秒后饱和封顶成平台值）。
 extern "C" fn sys_sched_getattr(tf: &mut TrapFrame) -> i64 {
     let (h, attr_ptr) = (tf.regs[1] as u32, tf.regs[2] as u64);
     let el1 = caller_is_el1(tf);
@@ -3057,12 +4271,33 @@ extern "C" fn sys_sched_getattr(tf: &mut TrapFrame) -> i64 {
             Err(_) => return e as i64,
         },
     };
-    // SAFETY: get_raw 已门控；只读组合。
+    // SAFETY: get_raw 已门控（在表、类型、INSPECT）；只读组合。Thread 持属主
+    // ObjRef 的 retain（process.rs），SVC 单核窗内对象存活——属主读同 sched_effective。
     let attr = unsafe {
         let r = &*obj.as_ptr();
         match &r.obj {
-            KernelObj::Thread(th) => sched_effective(th),
-            KernelObj::Process(p) => p.sched_attr,
+            KernelObj::Thread(th) => {
+                // S27：线程自身已退，或属主进程已退而线程尚未标退（判据两半支）。
+                if th.exited {
+                    return ERR_BAD_STATE as i64;
+                }
+                let owner_dead = (*th.owner().as_ptr())
+                    .obj
+                    .as_process()
+                    .map(|p| p.state != ProcState::Alive)
+                    .unwrap_or(false);
+                if owner_dead {
+                    return ERR_BAD_STATE as i64;
+                }
+                sched_effective(th)
+            }
+            KernelObj::Process(p) => {
+                // S27：进程已 terminate/exit。
+                if p.state != ProcState::Alive {
+                    return ERR_BAD_STATE as i64;
+                }
+                p.sched_attr
+            }
             _ => return ERR_BAD_HANDLE as i64,
         }
     };
@@ -3084,12 +4319,17 @@ extern "C" fn sys_sched_getattr(tf: &mut TrapFrame) -> i64 {
     // CNTVCT→ns 换算）。非自查（查别的线程）保持存值。
     if obj.as_ptr() as usize == berry_sched::current_thread_key() {
         let (vd, sl) = berry_sched::current_deadline_state();
+        // S25：换算单源 berry-tickface `ticks_to_ns_exact`（经 timer 壳 re-export）
+        // ——先商后余的精确式、两段饱和：vd 取到 u64::MAX 也只封顶在 u64::MAX。
+        // 旧式 `vd.saturating_mul(1e9) / cntfrq` 在 vd ≥ u64::MAX/1e9（62.5MHz 下
+        // 开机约 295 秒）先饱和再相除，回写值恒为 u64::MAX/cntfrq 的平台值。
+        let f = berry_hal_aarch64::timer::cntfrq();
         if vd > 0 {
-            let ns = vd.saturating_mul(1_000_000_000) / berry_hal_aarch64::timer::cntfrq();
+            let ns = berry_hal_aarch64::timer::ticks_to_ns_exact(vd, f);
             raw[32..40].copy_from_slice(&ns.to_le_bytes());
         }
         if sl > 0 {
-            let ns = sl.saturating_mul(1_000_000_000) / berry_hal_aarch64::timer::cntfrq();
+            let ns = berry_hal_aarch64::timer::ticks_to_ns_exact(sl, f);
             raw[40..48].copy_from_slice(&ns.to_le_bytes());
         }
     }
@@ -3238,10 +4478,79 @@ const _: () = assert!(core::mem::size_of::<PolicyEntryABI>() == 16);
 const PE_EPP_HAS: u8 = 1 << 0;
 const PE_EPP_VAL: u8 = 1 << 1;
 
+/// `berry_policy_bind` op=9（band 位写路）用户态行（16B，`#[repr(C)]`）。
+///
+/// - `key`：策略查表键（0 = 哨兵——条目丢弃，与 op=1 同语义）
+/// - `band`：带 id（0 = 撤销覆盖——回 intent 派生；1..=4 = 显式带 id）
+/// - `_pad`：保留恒 0（非 0 → -EINVAL，options 纪律）
+#[repr(C)]
+struct PolicyBandEntryAbi {
+    key: u64,
+    band: u8,
+    _pad: [u8; 7],
+}
+const _: () = assert!(core::mem::size_of::<PolicyBandEntryAbi>() == 16);
+
+/// `berry_policy_bind` op=7（IntentProfile 表换装）用户态行（32B，
+/// `#[repr(C)]`——六行整表 192B）。
+///
+/// - `latency_nice`：i8（-20..19）
+/// - `weight_floor` / `weight_ceiling`：u32（1..1024，floor ≤ ceiling）
+/// - `uclamp_min` / `uclamp_max`：u16（0..1024，min ≤ max）
+/// - `timer_slack_ns`：u64（0 = exact）
+/// - `epp_flags`：bit0 = Perf（0 = Efficiency）；bit1.. 未定义
+/// - `maintenance_eligible`：u8（0/1）
+/// - `_pad0` / `_pad1`：保留恒 0（非 0 → -EINVAL，options 纪律）
+#[repr(C)]
+struct IntentProfileAbi {
+    latency_nice: i8,
+    _pad0: [u8; 3],
+    weight_floor: u32,
+    weight_ceiling: u32,
+    uclamp_min: u16,
+    uclamp_max: u16,
+    timer_slack_ns: u64,
+    epp_flags: u8,
+    maintenance_eligible: u8,
+    _pad1: [u8; 6],
+}
+const _: () = assert!(core::mem::size_of::<IntentProfileAbi>() == 32);
+
+/// `IntentProfileAbi::epp_flags` 位定义：bit0 = Perf（0 = Efficiency）；
+/// bit1.. 未定义（非 0 尾 → -EINVAL，options 纪律）。
+const IP_EPP_PERF: u8 = 1 << 0;
+
+/// `berry_policy_bind` op=8（运行期压力换装）用户态快照（16B，
+/// `#[repr(C)]`）。
+///
+/// - `thermal_level`：u8（0..=5）
+/// - `battery_pct`：u8（0..=100）
+/// - `on_ac_power` / `power_reserve` / `wake_flood_active` /
+///   `gpu_fault_fallback` / `reduce_motion` / `reduce_transparency`：u8
+///   （0/1）
+/// - `power_mode`：u8（0..=3）
+/// - `mem_pressure`：u8（0..=3）
+/// - `_pad`：保留恒 0（非 0 → -EINVAL，options 纪律）
+#[repr(C)]
+struct RuntimePressureAbi {
+    thermal_level: u8,
+    battery_pct: u8,
+    on_ac_power: u8,
+    power_reserve: u8,
+    power_mode: u8,
+    mem_pressure: u8,
+    wake_flood_active: u8,
+    gpu_fault_fallback: u8,
+    reduce_motion: u8,
+    reduce_transparency: u8,
+    _pad: [u8; 6],
+}
+const _: () = assert!(core::mem::size_of::<RuntimePressureAbi>() == 16);
+
 /// 单次收表上限（限流面）：镜像 `sched/policy.rs` 私有 `TBL_MAX = 128`（桶 256
 /// 装载因子 ≤50% 上界）。policy 侧 build 时自会截尾，但那是**内核侧写者的宽容
 /// 面**——用户态超限在此提前诚实拒收（-E2BIG），不做静默截断。
-const POLICY_TBL_MAX: usize = 128;
+pub(crate) const POLICY_TBL_MAX: usize = 128;
 
 /// 空条目（`entries` 栈数组 const 初始化基底）。
 const PE_ZERO: berry_sched::policy::Entry = berry_sched::policy::Entry {
@@ -3285,8 +4594,10 @@ const PE_ZERO: berry_sched::policy::Entry = berry_sched::policy::Entry {
 /// → 0 + copy_out_u64 ×3（任一写失败 → -EFAULT 透传；跳过面不计）。
 ///
 /// op=3 (PROMOTE)：`policy::promote()`——shadow → enforced 原子转正：
-/// true = 0 / false = **-EBADSTATE**（shadow 空——gen == 0 从未
-/// `bind_gen_shadow` 受理，无表可转正，ACTIVE 不动）。
+/// Ok(true) = 0 / Ok(false) = **-EBADSTATE**（shadow 空——gen == 0 从未
+/// `bind_gen_shadow` 受理，无表可转正，ACTIVE 不动）/ Err(PublishFull) =
+/// **-EAGAIN**（策略表三槽满覆盖未转正，ACTIVE 不动、稍后重试即成——调度审计
+/// S22 止血；本机两核三槽下不可达，留作拓扑扩核后的语义位）。
 ///
 /// op=4 (DEMOTE)：`policy::demote()`——enforced → shadow 降级（ACTIVE 回
 /// 哨兵空表、shadow 表保留可复转正）→ 恒 0。
@@ -3297,6 +4608,35 @@ const PE_ZERO: berry_sched::policy::Entry = berry_sched::policy::Entry {
 /// [`policy_tbl_parse`]）→ `policy::bind_gen_shadow(tbl, gen)`：true = 0 /
 /// false = **-EAGAIN**（陈旧拒收——gen ≤ shadow 侧世代，**比照对象换 shadow
 /// 谱系**、与 active 侧 gen 无关；shadow 未动）。
+///
+/// op=7 (PROFILE_COMMIT，Wave 2CG)：p1 = `&[IntentProfileAbi]` 首址（六行
+/// 整表 192B）、p2 = 行数（**恒 6**——六档全行整表换装，禁半表/增量半新
+/// 半旧窗）、p3 = 保留 0、p4 = 保留 0。→ [`intent_profile_tbl_parse`]
+/// 拷入转换（保留位 / 未定义 flags / 非 0/1 布尔 → -EINVAL）→
+/// `berry_sched::intent::profile_table_install`（`berry_iprofile::
+/// sanitize` 整表执法——值域/包络序/uclamp 序任一不合规 → 整表回落
+/// `FALLBACK_PROFILE_TABLE`，宁可不省、不可错放；返回 false → -EINVAL）。
+/// **本 op 不吃 AI advisor 门**（平台档位面非 AI 策略注入；资格仍由
+/// auth MANAGE 门把守）。
+///
+/// op=8 (PRESSURE_COMMIT，Wave 2CH)：p1 = `&RuntimePressureAbi` 首址
+/// （16B）、p2/p3/p4 保留 0。→ [`runtime_pressure_parse`] 拷入换装
+/// （保留位 / 值域越界 → -EINVAL）→ `berry_sched::tier::
+/// set_runtime_pressure`（整份换装 + 即时重投影：`HardwareCaps` ×
+/// 新压力 → `SchedPolicy` → 全部静态存同步刷新——utility/bg slack、
+/// EAS 拓扑门、AI advisor 门、尾延迟守卫、FairBand 严格后台、激进
+/// 深睡）。**本 op 不吃 AI advisor 门**（设备情况面非 AI 策略注入；
+/// 资格仍由 auth MANAGE 门把守）。
+///
+/// op=9 (BAND_COMMIT，Wave 2DC——CP-13 v3 band 位写路)：p1 =
+/// `&[PolicyBandEntryAbi]` 首址（16B/条）、p2 = 条目数、p3 = gen
+/// （世代数，同 op=1 纪律）、p4 保留 0。→ [`policy_band_tbl_parse`]
+/// 拷入转换（保留位非 0 / band > 4 → -EINVAL）→
+/// `berry_sched::policy::bind_band_gen`（**合并式换装**：活跃快照整份
+/// 拷贝 + 逐键改 band——既有键保 weight/EPP/placement，缺席键
+/// band-only 插入；band=0 = 撤销覆盖）。消费面 =
+/// `class_of_task`（`Task.band_hint` 优先于 `intent_effective`）。
+/// 陈旧 gen / 满覆盖 → -EAGAIN（同 op=1）。
 ///
 /// 其他 op → -ENOTSUP。全 op 面 p4 保留 0（非 0 → -EINVAL，options 纪律）。
 ///
@@ -3317,11 +4657,35 @@ extern "C" fn sys_policy_bind(tf: &mut TrapFrame) -> i64 {
     // 不过即拒——对象不消费（纯资格面）。EL0 裸调（auth=0 或无 MANAGE 权
     // handle）在此全 op 面统一拒，不再能注入/转正/拆绑全局策略。
     let Ok(t) = caller_table(tf) else { return ERR_BAD_HANDLE as i64 };
-    if let Err(e) = t.get_raw(auth as u32, ObjType::Process, RIGHT_MANAGE) {
-        return e as i64; // 坏值/类型不符 -EBADF；缺 MANAGE -EACCES
+    let auth_obj = match t.get_raw(auth as u32, ObjType::Process, RIGHT_MANAGE) {
+        Ok((o, _)) => o,
+        Err(e) => return e as i64, // 坏值/类型不符 -EBADF；缺 MANAGE -EACCES
+    };
+    // Wave 0 W0-7b：校验目标 Process 具备根服务/内核授予的策略资格，封死任意 EL0
+    // 经 `sys_process_create(0, 0)` 自造句柄提权调 `sys_policy_bind` 的漏洞。
+    let allowed = unsafe {
+        (*auth_obj.as_ptr())
+            .obj
+            .as_process()
+            .map_or(false, |p| p.can_grant_policy)
+    };
+    if !allowed {
+        return ERR_ACCESS_DENIED as i64;
     }
     if rsv != 0 {
         return ERR_INVALID_ARG as i64; // p4 保留 0（options 纪律，全 op 面）
+    }
+    // Wave 2BX：tierface AI advisor 策略门（能力分级 §2.2——`C0`/`C1` 与
+    // 热临界/电量储备态禁写）。STATUS（op=2）只读不受门；写面
+    //（COMMIT/PROMOTE/DEMOTE/UNBIND/SHADOW_COMMIT）一律 -EACCES。
+    // Wave 2CG/2CH：op=7（IntentProfile 表换装）与 op=8（运行期压力
+    // 换装）**不吃 AI advisor 门**——前者是平台档位面、后者是设备情况
+    // 面（热/电/唤醒洪泛），都不是 AI 策略注入；资格仍由上方 auth
+    // MANAGE 门把守。
+    // `tier_init` 前静态门恒 `true`（ktest 纯函数面零漂移）；`sched::init`
+    // 后按平台 CPU 分级落位。
+    if op != 2 && op != 7 && op != 8 && !berry_sched::tier::ai_advisor_enabled() {
+        return ERR_ACCESS_DENIED as i64;
     }
     let el1 = caller_is_el1(tf);
     match op {
@@ -3334,7 +4698,7 @@ extern "C" fn sys_policy_bind(tf: &mut TrapFrame) -> i64 {
             if berry_sched::policy::bind_gen(&entries[..n], p3) {
                 0
             } else {
-                ERR_AGAIN as i64 // 陈旧拒收：gen ≤ 活跃世代，活跃快照未动
+                ERR_AGAIN as i64 // 陈旧拒收（gen ≤ 活跃世代）或 publish 满覆盖（不可达，见 op=3）：活跃快照未动
             }
         }
         // STATUS：p1 = *out_packed（gen 双谱系）、p2 = *out_self_key（调用者
@@ -3346,10 +4710,9 @@ extern "C" fn sys_policy_bind(tf: &mut TrapFrame) -> i64 {
                 return e as i64;
             }
             if p2 != 0 {
-                // 自身策略键：与 apply/weight_of 消费点同源（v1 key =
-                // Task::proc_tag，current_tag 只读透传；单核屏蔽窗内值稳定）。
-                // 内核任务/ktest 期 = 0——哨兵键语义诚实透出，不伪装。
-                let self_key = berry_sched::current_tag() as u64;
+                // Wave 0 W0-7b：透传不透明单调策略键 `current_policy_key()`，
+                // 彻底消除原始 EL1 HandleTable 堆指针泄露。内核任务/ktest 期 = 0。
+                let self_key = berry_sched::current_policy_key();
                 if let Err(e) = copy_out_u64(el1, p2, self_key) {
                     return e as i64;
                 }
@@ -3364,14 +4727,13 @@ extern "C" fn sys_policy_bind(tf: &mut TrapFrame) -> i64 {
             }
             0
         }
-        // PROMOTE：shadow → enforced 转正；shadow 空 → -EBADSTATE。
-        3 => {
-            if berry_sched::policy::promote() {
-                0
-            } else {
-                ERR_BAD_STATE as i64 // shadow 从未绑定（gen==0）：无表可转正
-            }
-        }
+        // PROMOTE：shadow → enforced 转正；shadow 空 → -EBADSTATE；满槽未转正
+        // → -EAGAIN（调度审计 S22）。
+        3 => match berry_sched::policy::promote() {
+            Ok(true) => 0,
+            Ok(false) => ERR_BAD_STATE as i64, // shadow 从未绑定（gen==0）：无表可转正
+            Err(_) => ERR_AGAIN as i64,        // 三槽满覆盖：ACTIVE 未动，稍后重试（两核三槽下不可达）
+        },
         // DEMOTE：enforced → shadow 降级（幂等面 → 恒 0）。
         4 => {
             berry_sched::policy::demote();
@@ -3392,6 +4754,58 @@ extern "C" fn sys_policy_bind(tf: &mut TrapFrame) -> i64 {
                 0
             } else {
                 ERR_AGAIN as i64 // 陈旧拒收：gen ≤ shadow 世代，shadow 谱系未动
+            }
+        }
+        // Wave 2CG：IntentProfile 表换装（CP-11 §3.8「表运行时更新 + 保守
+        // 回退」）——p1 = `&[IntentProfileAbi]` 首址、p2 = 行数（恒 6）、
+        // p3/p4 保留 0。整表执法 + 保守回退归
+        // `berry_sched::intent::profile_table_install`；违表 = -EINVAL
+        // （调用方可清零修复），合法但值域/序不合规 = -EINVAL（sanitize
+        // 拒收——安装槽整体回落 FALLBACK_PROFILE_TABLE，宁可不省、不可
+        // 错放）。
+        7 => {
+            if p3 != 0 {
+                return ERR_INVALID_ARG as i64;
+            }
+            let profiles = match intent_profile_tbl_parse(el1, p1, p2) {
+                Ok(v) => v,
+                Err(e) => return e as i64,
+            };
+            if berry_sched::intent::profile_table_install(&profiles) {
+                0
+            } else {
+                ERR_INVALID_ARG as i64
+            }
+        }
+        // Wave 2CH：运行期压力换装（「该省电时省电、该爆发时爆发」的
+        // 自适应面）——p1 = `&RuntimePressureAbi` 首址（16B）、p2/p3/p4
+        // 保留 0。值域执法 + 即时重投影归
+        // `berry_sched::tier::set_runtime_pressure`；违值 = -EINVAL
+        // （调用方可清零修复）。
+        8 => {
+            if p2 != 0 || p3 != 0 {
+                return ERR_INVALID_ARG as i64;
+            }
+            let pressure = match runtime_pressure_parse(el1, p1) {
+                Ok(v) => v,
+                Err(e) => return e as i64,
+            };
+            let _ = berry_sched::tier::set_runtime_pressure(&pressure);
+            0
+        }
+        // Wave 2DC：CP-13 v3 band 位写路——p1 = `&[PolicyBandEntryAbi]`
+        // 首址、p2 = 条目数、p3 = gen（世代数，同 op=1 纪律）、p4 保留 0。
+        // 合并式换装：既有键只改 band（weight/EPP/placement 原样保留）、
+        // 缺席键 band-only 插入；band=0 = 撤销覆盖（回 intent 派生）。
+        9 => {
+            let (entries, n) = match policy_band_tbl_parse(el1, p1, p2) {
+                Ok(v) => v,
+                Err(e) => return e as i64,
+            };
+            if berry_sched::policy::bind_band_gen(&entries[..n], p3) {
+                0
+            } else {
+                ERR_AGAIN as i64 // 陈旧拒收（gen ≤ 活跃世代）或满覆盖
             }
         }
         _ => ERR_NOT_SUPPORTED as i64, // 未定义 op（options 纪律）
@@ -3488,7 +4902,197 @@ fn policy_tbl_parse(
     Ok((entries, n))
 }
 
+/// `berry_policy_bind` op=9（band 位写路）整表解析：`tbl_p` = 用户态
+/// `&[PolicyBandEntryAbi]` 首址，`n` = 条目数。
+///
+/// 拒收面全在 handler 侧收口：
+/// - `n > POLICY_TBL_MAX` → **-E2BIG**（限流，与 op=1 同纪律）；
+/// - 拷页失败 → -EFAULT 透传；
+/// - `_pad` 非 0 → **-EINVAL**（保留位纪律）；
+/// - `band > 4` → **-EINVAL**（值域 0..=4：0 = 撤销覆盖、1..=4 = 带id）。
+fn policy_band_tbl_parse(
+    el1: bool,
+    tbl_p: u64,
+    n: u64,
+) -> Result<([(u64, u8); POLICY_TBL_MAX], usize), i32> {
+    if n > POLICY_TBL_MAX as u64 {
+        return Err(ERR_E2BIG);
+    }
+    let n = n as usize;
+    let mut raw = [0u8; POLICY_TBL_MAX * core::mem::size_of::<PolicyBandEntryAbi>()];
+    if let Err(e) = copy_from_user(el1, tbl_p, &mut raw[..n * 16]) {
+        return Err(e);
+    }
+    let mut entries = [(0u64, 0u8); POLICY_TBL_MAX];
+    for i in 0..n {
+        let o = i * 16;
+        let key = u64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
+        let band = raw[o + 8];
+        let pad = &raw[o + 9..o + 16];
+        if pad.iter().any(|&b| b != 0) {
+            return Err(ERR_INVALID_ARG);
+        }
+        if band > 4 {
+            return Err(ERR_INVALID_ARG);
+        }
+        entries[i] = (key, band);
+    }
+    Ok((entries, n))
+}
+
+/// `berry_policy_bind` op=7（IntentProfile 表换装）整表解析：
+/// `tbl_p` = 用户态 `&[IntentProfileAbi]` 首址，`n` = 行数（**恒 6**——
+/// 六档全行整表换装，禁半表/增量半新半旧窗）。
+///
+/// 拒收面全在 handler 侧收口：
+/// - `n != 6` → **-EINVAL**（六档全行整表纪律）；
+/// - 拷页失败 → -EFAULT 透传；
+/// - 保留位 / 未定义 `epp_flags` 尾 / `maintenance_eligible` 非 0/1 →
+///   **-EINVAL**（调用方可清零修复）。
+///
+/// 值域/包络序/uclamp 序的整表执法归 `berry_sched::intent::
+/// profile_table_install`（`berry_iprofile::sanitize`——违表整体回落
+/// `FALLBACK_PROFILE_TABLE`，宁可不省、不可错放）。
+fn intent_profile_tbl_parse(
+    el1: bool,
+    tbl_p: u64,
+    n: u64,
+) -> Result<[berry_iprofile::IntentProfile; berry_iprofile::INTENT_PROFILE_ROWS], i32> {
+    if n != berry_iprofile::INTENT_PROFILE_ROWS as u64 {
+        return Err(ERR_INVALID_ARG);
+    }
+    let mut raw =
+        [0u8; berry_iprofile::INTENT_PROFILE_ROWS * core::mem::size_of::<IntentProfileAbi>()];
+    if let Err(e) = copy_from_user(el1, tbl_p, &mut raw[..]) {
+        return Err(e);
+    }
+    let mut out = [berry_iprofile::IntentProfile {
+        latency_nice: 0,
+        weight_floor: 1,
+        weight_ceiling: 1024,
+        epp: berry_iprofile::EppHint::Efficiency,
+        uclamp_min: 0,
+        uclamp_max: 1024,
+        timer_slack_ns: 0,
+        maintenance_eligible: false,
+    }; berry_iprofile::INTENT_PROFILE_ROWS];
+    for i in 0..berry_iprofile::INTENT_PROFILE_ROWS {
+        let o = i * core::mem::size_of::<IntentProfileAbi>();
+        let a = IntentProfileAbi {
+            latency_nice: raw[o] as i8,
+            _pad0: [raw[o + 1], raw[o + 2], raw[o + 3]],
+            weight_floor: u32::from_le_bytes(raw[o + 4..o + 8].try_into().unwrap()),
+            weight_ceiling: u32::from_le_bytes(raw[o + 8..o + 12].try_into().unwrap()),
+            uclamp_min: u16::from_le_bytes(raw[o + 12..o + 14].try_into().unwrap()),
+            uclamp_max: u16::from_le_bytes(raw[o + 14..o + 16].try_into().unwrap()),
+            timer_slack_ns: u64::from_le_bytes(raw[o + 16..o + 24].try_into().unwrap()),
+            epp_flags: raw[o + 24],
+            maintenance_eligible: raw[o + 25],
+            _pad1: [
+                raw[o + 26], raw[o + 27], raw[o + 28], raw[o + 29], raw[o + 30], raw[o + 31],
+            ],
+        };
+        if a._pad0 != [0, 0, 0]
+            || a._pad1 != [0, 0, 0, 0, 0, 0]
+            || a.epp_flags & !IP_EPP_PERF != 0
+            || a.maintenance_eligible > 1
+        {
+            return Err(ERR_INVALID_ARG);
+        }
+        out[i] = berry_iprofile::IntentProfile {
+            latency_nice: a.latency_nice,
+            weight_floor: a.weight_floor,
+            weight_ceiling: a.weight_ceiling,
+            epp: if a.epp_flags & IP_EPP_PERF != 0 {
+                berry_iprofile::EppHint::Perf
+            } else {
+                berry_iprofile::EppHint::Efficiency
+            },
+            uclamp_min: a.uclamp_min,
+            uclamp_max: a.uclamp_max,
+            timer_slack_ns: a.timer_slack_ns,
+            maintenance_eligible: a.maintenance_eligible != 0,
+        };
+    }
+    Ok(out)
+}
+
+/// `berry_policy_bind` op=8（运行期压力换装）单快照解析：
+/// `p` = 用户态 `&RuntimePressureAbi` 首址（16B）。
+///
+/// 拒收面全在 handler 侧收口：
+/// - 拷页失败 → -EFAULT 透传；
+/// - 保留位 / 值域越界（thermal > 5、battery > 100、power_mode > 3、
+///   mem_pressure > 3、布尔位非 0/1）→ **-EINVAL**（调用方可清零修复）。
+///
+/// 值域执法单源 = `berry-tierface::RuntimePressure` 的字段注（六级温控
+/// 档 / 0..=100 电量 / 0..=3 屏幕电源态与内存压力档 / 布尔位）——本函数
+/// 只做 ABI 面换装，不复制分级表。
+fn runtime_pressure_parse(el1: bool, p: u64) -> Result<berry_sched::RuntimePressure, i32> {
+    let mut raw = [0u8; core::mem::size_of::<RuntimePressureAbi>()];
+    if let Err(e) = copy_from_user(el1, p, &mut raw[..]) {
+        return Err(e);
+    }
+    let a = RuntimePressureAbi {
+        thermal_level: raw[0],
+        battery_pct: raw[1],
+        on_ac_power: raw[2],
+        power_reserve: raw[3],
+        power_mode: raw[4],
+        mem_pressure: raw[5],
+        wake_flood_active: raw[6],
+        gpu_fault_fallback: raw[7],
+        reduce_motion: raw[8],
+        reduce_transparency: raw[9],
+        _pad: [
+            raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        ],
+    };
+    if a._pad != [0, 0, 0, 0, 0, 0]
+        || a.thermal_level > 5
+        || a.battery_pct > 100
+        || a.power_mode > 3
+        || a.mem_pressure > 3
+        || a.on_ac_power > 1
+        || a.power_reserve > 1
+        || a.wake_flood_active > 1
+        || a.gpu_fault_fallback > 1
+        || a.reduce_motion > 1
+        || a.reduce_transparency > 1
+    {
+        return Err(ERR_INVALID_ARG);
+    }
+    Ok(berry_sched::RuntimePressure {
+        thermal_level: a.thermal_level,
+        battery_pct: a.battery_pct,
+        on_ac_power: a.on_ac_power != 0,
+        power_reserve: a.power_reserve != 0,
+        power_mode: a.power_mode,
+        mem_pressure: a.mem_pressure,
+        wake_flood_active: a.wake_flood_active != 0,
+        gpu_fault_fallback: a.gpu_fault_fallback != 0,
+        reduce_motion: a.reduce_motion != 0,
+        reduce_transparency: a.reduce_transparency != 0,
+        _pad: [0; 2],
+    })
+}
+
 // ---- channel（3-4b；对象 = `channel.rs`，端点互钉与环泄漏政策见其模块注）----
+
+/// `intent: … cap` 证据行每靴帽（三种行各计一份）：串口是慢设备，相机这类每秒出十帧的前台应用
+/// 一靴能让发送侧跳预算帽上千次，行照打会把串口刷满。帽满即静默；计数器
+/// （`telemetry::intent_*_capped`）照记，总数仍可从遥测读。
+const INTENT_CAP_LINES: u32 = 16;
+static INTENT_SEND_CAP_LINES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static INTENT_HOP_CAP_LINES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static INTENT_CHAIN_CAP_LINES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// `intent: … cap` 证据行出口：每靴前 [`INTENT_CAP_LINES`] 次照打，此后静默。
+fn intent_cap_line(counter: &core::sync::atomic::AtomicU32, line: &[u8]) {
+    if counter.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < INTENT_CAP_LINES {
+        berry_hal_aarch64::uart_puts(line);
+    }
+}
 
 /// `channel_create(options, *out0, *out1)`（4-3c 起 options 首参，Zircon/
 /// `event_create` 同形）：一次建一对端点（`channel.rs` 两端互指互钉——一端
@@ -3660,6 +5264,13 @@ extern "C" fn sys_channel_send(tf: &mut TrapFrame) -> i64 {
         let Some(peer_end) = (*peer.as_ptr()).obj.as_channel_mut() else {
             return ERR_BAD_HANDLE as i64;
         };
+        if peer_end.dead() {
+            // 环破刀（last-one-out-frees）：对端 DEAD = 对外引用（表柄/睡眠钉/
+            // 在途令牌）已归零——无人能再 recv 它，发件即拒。-EBADSTATE 为
+            // ABI §8.2 现役码（「对象状态不对（未 start / 已关）」——已关正
+            // 是本面），复用不添号；判读先于满检（死端队列状态不再有观察意义）。
+            return ERR_BAD_STATE as i64;
+        }
         if peer_end.queue_full() {
             return ERR_BUSY as i64; // 非阻塞：满即返（阻塞等空位 = wait_one WRITABLE，4-2）
         }
@@ -3755,7 +5366,7 @@ extern "C" fn sys_channel_send(tf: &mut TrapFrame) -> i64 {
         if snap == berry_sched::SnapOut::Capped {
             // 每跳预算帽：降级为不传播（消息头已装自己的 declared）+ 计数 + trace。
             crate::telemetry::intent_budget_capped();
-            berry_hal_aarch64::uart_puts(b"intent: hop budget cap (send)\n");
+            intent_cap_line(&INTENT_SEND_CAP_LINES, b"intent: hop budget cap (send)\n");
         }
     }
     // 1.1/S4：受益者付费——send 侧快照发送者域 ID（= Task.pinned）。
@@ -3846,7 +5457,13 @@ extern "C" fn sys_channel_send(tf: &mut TrapFrame) -> i64 {
             // ——公平/上限不进唤醒选择器（到达序内生闭环判词详
             // `berry_sched::wake_matching` 文档），容量槽公平归放置/偷取面。
             crate::telemetry::ipc_fast_miss();
-            berry_sched::wake_matching(peer_ptr.as_ptr() as usize, SIGNAL_READABLE);
+            // 4-3b：随行句柄已离开发送者表——发送者可能刚失去某条受捐边
+            // 的 peer 句柄。对端无等待者时唤醒零命中、不再重推，这一步补上；
+            // 有等待者时唤醒链自己重推，看到的已是交出后的表。
+            let woken = berry_sched::wake_matching(peer_ptr.as_ptr() as usize, SIGNAL_READABLE);
+            if nhandles != 0 && woken == 0 {
+                crate::pi::recompute_transfer();
+            }
         }
     }
     // AM-1.5 wake-pending（IPC × 冻结，Q1 裁决「唤醒即解冻」机制面）：send
@@ -3929,6 +5546,10 @@ unsafe fn recv_rollback(t: &mut HandleTable, endp: NonNull<ObjRef>, msg: Message
 /// 批量 recv_n = 槽基址（头 16B = nbytes/nhandles 出参、其后载荷区、
 /// 再后 handle 值区——槽距 `RECV_N_SLOT_STRIDE`，窗内已 write 预扫）。
 /// 两种形态都只含「写已预扫过的窗」这一动作，无双轨。
+///
+/// 随行句柄入表之后的全图重推不在本面（4-3b）：本面只经 `moved` 回报「本条
+/// 有随行句柄入表」，调用方在收尾唤醒之后、唤醒零命中时补一次——PT 锁窗内
+/// 不进 SQ/RQ 面；拷出失败的回滚臂把句柄取回表外，不需要重推。
 #[allow(clippy::too_many_arguments)]
 fn recv_consume_one(
     t: &mut HandleTable,
@@ -3940,6 +5561,7 @@ fn recv_consume_one(
     handles: u64,
     nbytesp: u64,
     nhandlesp: u64,
+    moved: &mut bool,
 ) -> Result<(), i32> {
     // 令牌入调用者表（新值收集；任一失败全量回滚——表里已入的 take 回）。
     let mut newvals = [0u32; CHAN_HND_MAX];
@@ -3947,8 +5569,11 @@ fn recv_consume_one(
         match t.insert_ref(msg.handles[i].0, msg.handles[i].1) {
             Ok(nh) => newvals[i] = nh,
             Err(e) => {
-                // SAFETY: 同上（msg 内令牌未动，回滚只需压回）。
-                unsafe { recv_rollback(t, self_ptr, msg, &[]) };
+                // 表满等入表失败：已入表的前 i 枚新值一并 take 回（同一引用不能既留在调用方表里、
+                // 又随消息压回队列——否则调用方之后关它、接收方再收再关，同一引用放两次），
+                // 消息原样压回队首。
+                // SAFETY: 回滚含 take 回已入表的 i 个令牌；msg 内令牌未动。
+                unsafe { recv_rollback(t, self_ptr, msg, &newvals[..i]) };
                 return Err(e);
             }
         }
@@ -3979,7 +5604,26 @@ fn recv_consume_one(
     // (got)` 门）。语义等价律：S-3b b-1 纯广播定谳 + PreemptSpan 全窗
     // 禁切 ⇒ 窗内 k 次与 1 次终态等价（窗内无并发观察者）。
     unsafe { recv_settle_one(self_ptr, &mut msg) };
+    *moved |= n != 0;
     Ok(())
+}
+
+/// ktest 直调形（`ktest::task_prefault_kt` 验令牌入表中途失败的回滚）：EL1 调用方、与 `sys_channel_recv` 同一段守卫（`PreemptSpan`；EL1 无 PT 锁窗），四个出参地址由 ktest 给（内核静态，高半直映区）。`t` 是接收方的表，`self_ptr` 是接收端点（须活）。
+pub(crate) fn ktest_recv_consume_one(
+    t: &mut HandleTable,
+    self_ptr: NonNull<ObjRef>,
+    msg: Message,
+    bytes: u64,
+    handles: u64,
+    nbytesp: u64,
+    nhandlesp: u64,
+) -> Result<(), i32> {
+    let _span = PreemptSpan::new();
+    let mut lp_write = SAME_PAGE_NONE;
+    // `moved`（本条有随行句柄入表）在这里丢弃：直调形的句柄入的是调用方给的表
+    //（ktest 的私有表），没有等这条通道对端的睡眠者，收尾唤醒与全图重推都不做。
+    let mut moved = false;
+    recv_consume_one(t, self_ptr, msg, true, &mut lp_write, bytes, handles, nbytesp, nhandlesp, &mut moved)
 }
 
 /// recv 每消息结算面（billing + intent；W3-Q97 自 `sys_channel_recv`
@@ -4024,11 +5668,11 @@ unsafe fn recv_settle_one(self_ptr: NonNull<ObjRef>, msg: &mut Message) {
             berry_sched::SettleOut::Borrowed => crate::telemetry::intent_borrowed(),
             berry_sched::SettleOut::CappedHop => {
                 crate::telemetry::intent_hop_capped_inc();
-                berry_hal_aarch64::uart_puts(b"intent: hop cap (recv)\n");
+                intent_cap_line(&INTENT_HOP_CAP_LINES, b"intent: hop cap (recv)\n");
             }
             berry_sched::SettleOut::CappedBudget => {
                 crate::telemetry::intent_budget_capped();
-                berry_hal_aarch64::uart_puts(b"intent: chain budget cap (recv)\n");
+                intent_cap_line(&INTENT_CHAIN_CAP_LINES, b"intent: chain budget cap (recv)\n");
             }
             berry_sched::SettleOut::Own => {}
         }
@@ -4119,7 +5763,10 @@ extern "C" fn sys_channel_recv(tf: &mut TrapFrame) -> i64 {
     // 载荷拷出随 W3-Q92 移入尾段同窗（原独立拷出窗退役）。
     // W3-Q97：入表→回写→结算收进 `recv_consume_one`（与批量 recv_n 共用，
     // 语义单源；错误码与回滚面逐位保持——Err 路径的回滚在函数内完成）。
-    if let Err(e) = recv_consume_one(t, self_ptr, msg, el1, &mut lp_write, bytes, handles, nbytesp, nhandlesp) {
+    let mut moved = false;
+    if let Err(e) = recv_consume_one(
+        t, self_ptr, msg, el1, &mut lp_write, bytes, handles, nbytesp, nhandlesp, &mut moved,
+    ) {
         return e as i64;
     }
     // W3-Q97：msg 已随消费序移入 recv_consume_one（按值）——原显式
@@ -4130,8 +5777,15 @@ extern "C" fn sys_channel_recv(tf: &mut TrapFrame) -> i64 {
     // 唤醒——唤醒自 recv_settle_one 剥出；成功路径无条件，时序/锁序与
     // 剥出前基线逐位一致：PT 锁窗外、段收口后）。SAFETY: 本端门控过、
     // 互钉在活；只读对端指针。
+    let mut woken = 0;
     if let Some(peer) = unsafe { (*self_ptr.as_ptr()).obj.as_channel() }.and_then(|e| e.peer()) {
-        berry_sched::wake_matching(peer.as_ptr() as usize, SIGNAL_WRITABLE);
+        woken = berry_sched::wake_matching(peer.as_ptr() as usize, SIGNAL_WRITABLE);
+    }
+    // 4-3b：本条有随行句柄收进调用者表（其中可能有某个睡眠者所等通道的
+    // peer 端——边要出现）而收尾唤醒零命中时，补一次全图重推（handle_close
+    // 让边消失的即时收口同律）；唤醒命中时唤醒链已经重推过。
+    if moved && woken == 0 {
+        crate::pi::recompute_transfer();
     }
     // 段出口检查点（g3-1c-2，f4 裁决对称 = WRITABLE wake 链后、返回前）：
     // 拷贝窗内被双门挡下的切换诉求在唤醒链全毕后兑现（论据同 send 尾注）；
@@ -4210,6 +5864,7 @@ extern "C" fn sys_channel_recv_n(tf: &mut TrapFrame) -> i64 {
     // 批量循环：每条 = recv_consume_one（单发 recv 同函数——语义单源）。
     let mut got: usize = 0;
     let mut ret: i64 = 0;
+    let mut moved = false;
     for i in 0..k_max {
         // SAFETY: get_raw 已门控；段守卫在持；pop 消费，失败路径回滚压回。
         let msg = unsafe {
@@ -4230,7 +5885,7 @@ extern "C" fn sys_channel_recv_n(tf: &mut TrapFrame) -> i64 {
             slot + 8,              // nhandles 出参（头次 8B）
         );
         if let Err(e) = recv_consume_one(
-            t, self_ptr, msg, el1, &mut lp_write, sbytes, shandles, snbytes, snhandles,
+            t, self_ptr, msg, el1, &mut lp_write, sbytes, shandles, snbytes, snhandles, &mut moved,
         ) {
             ret = e as i64; // 第 i 条回滚压回（函数内完成）；前 i-1 条已消费
             break;
@@ -4256,10 +5911,16 @@ extern "C" fn sys_channel_recv_n(tf: &mut TrapFrame) -> i64 {
     // 全窗禁切 ⇒ 窗内 k 次与 1 次终态等价（窗内无并发观察者）；失败路径
     // got>0 也照发（前 got 条已消费腾槽，唤醒真实非虚假）。锁序 = 单发
     // 同构：PT 锁窗外、段收口后。SAFETY: 本端门控过、互钉在活；只读对端指针。
+    let mut woken = 0;
     if recv_n_wake_needed(got) {
         if let Some(peer) = unsafe { (*self_ptr.as_ptr()).obj.as_channel() }.and_then(|e| e.peer()) {
-            berry_sched::wake_matching(peer.as_ptr() as usize, SIGNAL_WRITABLE);
+            woken = berry_sched::wake_matching(peer.as_ptr() as usize, SIGNAL_WRITABLE);
         }
+    }
+    // 4-3b：本批有随行句柄收进调用者表（摊到批尾一次）而收尾唤醒零命中时，
+    // 补一次全图重推；部分失败的批也照补——前几条的句柄已在表。
+    if moved && woken == 0 {
+        crate::pi::recompute_transfer();
     }
     // 段出口检查点（g3-1c-2，f4 裁决同单发 recv：WRITABLE wake 链后、返回前）；
     // 探峰合法 ⇔ RQ 位在集（0x2E ✓，§A126 定谳）。
@@ -4426,6 +6087,10 @@ fn wait_get(t: &HandleTable, h: crate::handle::Handle) -> Result<NonNull<ObjRef>
 /// 期间调用者表乃至全表的 handle 可能被关光（waker 只持有另一表的 handle），
 /// 裸 ObjRef 悬空 = use-after-free（3-3 钉住纪律的跨睡眠版）；唯一出口
 /// release（若期间归零，此处 drop——屏蔽窗内、Drop 链不回表，安全）。
+/// 被杀的任务永不续行、走不到这个出口：钉数组地址登记在
+/// `Task::sleep_pins`，群杀两臂与自退尾经 `release_sleep_pins_of` →
+/// `sleep_pin_release_hook` 代放（漏放 = 睡者钉整枚泄漏，专属通道两端到不了
+/// 终局）。
 ///
 /// 等待**不需权利位**（12 位 rights 表本无 WAIT 位；持有 handle 即可查）。
 extern "C" fn sys_object_wait_one(tf: &mut TrapFrame) -> i64 {
@@ -4456,6 +6121,10 @@ extern "C" fn sys_object_wait_one(tf: &mut TrapFrame) -> i64 {
     // SAFETY: 活对象（表内 handle 钉着）；睡眠期间全表 handle 被关光也不销毁
     //（3-3 钉住纪律的跨睡眠版）。
     unsafe { (*obj.as_ptr()).retain() };
+    // 睡眠钉登记（强杀配平）：钉数组在本任务内核栈上、覆盖全部睡眠轮次；
+    // 唯一出口 [`release_sleep_pins`] 先清登记再经它放。
+    let mut pins = [obj.as_ptr() as usize];
+    berry_sched::set_current_sleep_pins(pins.as_mut_ptr(), 1);
     // AM-1.5：SuspendToken 等待者挂队键 = 目标钉键（`SuspendTok.key`——
     // Process 目标 = 进程 ObjRef 地址 = pinned；Thread 目标 = 线程键）而非
     // token 自身 ObjRef 地址：send 侧 wake-pending 广播以进程钉键唤该进程
@@ -4521,9 +6190,9 @@ extern "C" fn sys_object_wait_one(tf: &mut TrapFrame) -> i64 {
     {
         crate::latsgi_ret(ret);
     }
-    // SAFETY: 与上面的 retain 成对（唯一出口）；若等待期间 handle 全关光，
-    // 此处归零 drop（屏蔽窗内、Drop 链纯指针操作不回表）。
-    unsafe { ObjRef::release(obj) };
+    // SAFETY: pins[0] 即上方 retain 的对象（若等待期间 handle 全关光，此处
+    // 归零 drop）；成对与经 `release_with_note` 的理由见 [`release_sleep_pins`]。
+    unsafe { release_sleep_pins(&pins) };
     ret
 }
 
@@ -4533,7 +6202,8 @@ extern "C" fn sys_object_wait_one(tf: &mut TrapFrame) -> i64 {
 /// poll（`deadline==0`）未命中 -EAGAIN；`deadline≠0` 未命中睡到点 -ETIMEDOUT。
 /// wait 面（Event|Channel）/位空间/醒来重验/睡眠钉住纪律与
 /// [`sys_object_wait_one`] 同源——钉住 = **全部**对象各 retain 一次、唯一出口
-/// 逐个 release。
+/// 逐个 release；被杀时的代放同 wait_one（钉数组前 n 项登记在
+/// `Task::sleep_pins`）。
 ///
 /// **[`berry_sched::WAIT_ANY`] 哨兵**：Task 只有单一 `wait_obj` 匹配键，多对象
 /// 等待者挂哨兵——任何对象的 wake_matching 都命中（虚假唤醒由重验循环兜底；
@@ -4546,7 +6216,7 @@ extern "C" fn sys_object_wait_one(tf: &mut TrapFrame) -> i64 {
 /// 合法（各项独立 retain/release，引用计数守恒）。
 /// wait_many 的 n 上限（ABI §8.3；栈上定长数组零分配的边界——v1 无堆路径，
 /// 16 与 Zircon 同量级）。
-const WAIT_MANY_MAX: usize = 16;
+pub(crate) const WAIT_MANY_MAX: usize = 16;
 
 extern "C" fn sys_object_wait_many(tf: &mut TrapFrame) -> i64 {
     let (handles_p, signals_p, n, deadline, idx_p, observed_p) = (
@@ -4617,6 +6287,12 @@ extern "C" fn sys_object_wait_many(tf: &mut TrapFrame) -> i64 {
         // SAFETY: 活对象（表内 handle 钉着）。
         unsafe { (*o.as_ptr()).retain() };
     }
+    // 睡眠钉登记（wait_one 同款）：前 n 项 = 各对象地址，放行方按 n 代放。
+    let mut pins = [0usize; WAIT_MANY_MAX];
+    for i in 0..n {
+        pins[i] = objs[i].unwrap().as_ptr() as usize;
+    }
+    berry_sched::set_current_sleep_pins(pins.as_mut_ptr(), n);
     let ret = loop {
         // 逐项重验（醒来从头扫——醒因 ≠ 结果；多对象同时就绪取入参序最前者）。
         let mut hit: Option<Result<(usize, u64), i64>> = None;
@@ -4665,11 +6341,65 @@ extern "C" fn sys_object_wait_many(tf: &mut TrapFrame) -> i64 {
         let _reason =
             berry_sched::block_current(berry_sched::WAIT_ANY, want, deadline_vct);
     };
-    for o in objs[..n].iter().flatten() {
-        // SAFETY: 与上面的 retain 成对（唯一出口）；release 后不再触 obj。
-        unsafe { ObjRef::release(*o) };
-    }
+    // SAFETY: pins[..n] 即上方 retain 的 n 个对象（逐枚成对、唯一出口；
+    // release 后不再触 obj）——理由见 [`release_sleep_pins`]。
+    unsafe { release_sleep_pins(&pins[..n]) };
     ret
+}
+
+/// 等待/供给唯一出口的放钉：先清本任务的睡眠钉登记，再**经钉数组本身**
+/// 逐枚 [`crate::channel::release_with_note`]（与入口 retain 成对）。
+///
+/// 经数组放而不经原对象指针放，是为了让钉数组的活期覆盖整个睡眠环——出口
+/// 不读它，编译器就可把该栈槽让给环内别的局部（栈着色），放行方读到的就是
+/// 脏值。先清后放：本出口与放行方（[`berry_sched::release_sleep_pins_of`]）
+/// 不会放同一枚钉——目标在 SLEEPQ 或本核 runqueue 上时不在跑，两方对登记
+/// 的读改写由「任务不在跑」串行。
+///
+/// 必须经 `release_with_note` 而非裸 `ObjRef::release`：端点表柄全关后睡眠
+/// 钉是最后的对外引用，漏钩 = 该端 DEAD 永不落定（环漏在等待面复发）；非
+/// channel 类型在类型门零成本返（pager 供给面的 VMO 即此）。钉板：ktest
+/// `test_sleep_pin_release` 的「钉是最后对外引用」两臂（经代放钩子走同一
+/// 个 [`release_one_sleep_pin`]）——放钉换成裸放即红在 DEAD 位与水位。
+///
+/// # Safety
+/// `pins` 每个非零元素 = 本任务入口 retain 过且尚未放的活 ObjRef 地址；
+/// SVC 屏蔽窗内调用；`pins` 所在栈帧 = 登记时的那一帧。
+unsafe fn release_sleep_pins(pins: &[usize]) {
+    berry_sched::clear_current_sleep_pins();
+    for &p in pins {
+        // SAFETY: 调用点合同（函数文档）。
+        unsafe { release_one_sleep_pin(p) };
+    }
+}
+
+/// 放一枚睡眠钉（0 = 空位跳过——供给面的源行可空）。
+///
+/// # Safety
+/// `p` 为 0 或活 ObjRef 地址；IRQ 屏蔽 + KL 窗内。
+unsafe fn release_one_sleep_pin(p: usize) {
+    if p == 0 {
+        return;
+    }
+    // SAFETY: 非零即入口 retain 过的对象地址。
+    unsafe {
+        crate::channel::release_with_note(NonNull::new_unchecked(p as *mut ObjRef))
+    };
+}
+
+/// 睡眠钉代放钩子（sched 群杀两臂与自退尾的回调；[`install`] 注册）。参数
+/// = 被杀任务登记的钉数组（其内核栈上，元素数 n）。调用语境与
+/// `berry_sched::release_sleep_pins_of` 的 Safety 条款同源：该任务不在跑、
+/// 永不续行——群杀两臂上它已置 Exited、已离 SLEEPQ 与 runqueue、尚未进
+/// REAPQ；自退尾上它就是当前任务、仍在环上、钩子跑在它自己的栈上（多核延杀
+/// 刀起这是真实路径：阻塞入口的延杀检查点让带着登记的自退成立——登记在、还没
+/// 睡，栈活着、钉数组是定值；门控探针的 K2b 钉它）。两种语境下栈与登记内容都是定值，群杀
+/// 两臂的结构锁窗已闭（放钉触发的通道终局可再入 SQ）。
+unsafe extern "C" fn sleep_pin_release_hook(pins: *mut usize, n: usize) {
+    for i in 0..n {
+        // SAFETY: 调用点合同（钩子文档）：pins 指向 n 个有效元素。
+        unsafe { release_one_sleep_pin(*pins.add(i)) };
+    }
 }
 
 // ---- boot 期注册（rust_main 在 ktest 之前调用；HAL install 见其 # Panics）----
@@ -4693,8 +6423,8 @@ extern "C" fn sys_object_wait_many(tf: &mut TrapFrame) -> i64 {
 /// 未列号走 HAL 默认 `-ENOTSUP`。同时注册**任务退出钩子**（Plan B：Process
 /// Exited 落账 + TERMINATED 唤醒 + drain/release 异步移交；T-1 分序版：Thread
 /// 簿记/join 唤醒 + `live_threads` 末线程裁决——见 [`task_exit_hook`]）与
-/// **REAP 后处理钩子**（P2-2：pending ht-drain 队列在 CPU0 idle/yield 排水
-/// 点排空——见 [`crate::process::ht_drain_flush`]）。
+/// **REAP 后处理钩子**（P2-2：pending ht-drain 队列在 CPU0 idle/yield/tick 排水
+/// 点排空——见 [`crate::process::ht_drain_flush`]；tick 入口点 = W3-KL4-b）。
 pub fn install() {
     use berry_hal_aarch64::syscall::install as reg;
     // S-3c c-2c slice 2b：第三参 = SVC 入口锁类位集（`kern_lock::SVC_CLASS_*`，
@@ -4708,28 +6438,54 @@ pub fn install() {
         SVC_CLASS_TABLE,
     };
     berry_sched::set_exit_hook(task_exit_hook);
-    // P2-2 退出异步化：REAP 排水尾钩子——CPU0 idle/yield 点排空 pending
-    // ht-drain 队列（退出钩子的异步半场；注册先于 sched::init/首个任务）。
+    // P2-2 退出异步化：REAP 排水尾钩子——`reap_drain` 的调用面（CPU0 的
+    // idle/yield 点、副核的 park/yield 点）排空 pending ht-drain 队列（退出
+    // 钩子的异步半场；注册先于 sched::init/首个任务）。
     berry_sched::set_reap_post_hook(crate::process::ht_drain_flush);
+    // 回收排水刀：REAP 待办钩子——tick 的回收让点判据经它问「句柄排水队列
+    // 是否有待办」（只读一次原子，零锁零分配；注册先于 sched::init）。
+    berry_sched::set_reap_pending_hook(crate::process::ht_drain_pending);
+    // 卡住看得见（stuck 面）：等待对象命名器——sched 的 stuck 轮询在 SQ 窗内把
+    // 过了信号位门的 `Task.wait_obj`（ObjRef 地址）连同 `wait_signals` 交回内核侧
+    // 取类型名。注册先于 sched::init/首个 tick（namer 槽 boot 单写）。
+    berry_sched::stuck_set_namer(wait_obj_name);
+    // 用户缓冲预缺页：SVC 入口钩子（HAL 派发在按类取锁之前调）——先于首个用户任务注册。
+    crate::prefault::install();
+    // API 1 防绕过守卫：先于预缺页与取锁拦截未授权 syscall / 非跳板 svc。
+    berry_hal_aarch64::set_svc_allow_gate(svc_allow_gate);
+    // 强杀配平：群杀两臂与自退尾代放被杀任务的睡眠钉（wait/供给面跨睡眠
+    // retain——登记见 `Task::sleep_pins`；漏注册 = 睡者钉整枚泄漏）。
+    berry_sched::set_sleep_pin_release_hook(sleep_pin_release_hook);
     // cbox 刀 1：黑匣子排液（0x42）——静态表读零锁，但出参 copy_out 链经
     // walk_leaf 无锁走查本进程页表 = §A113 读者面（0x61/0x87 同链同判）——
     // 升 TABLE 持 KL 与页表写者互斥，NONE 实装号归零不变量（刀 1 初判 NONE
     // 为漏审，刀 2 回改）。
     reg(NR_CBOX_DRAIN, sys_cbox_drain, SVC_CLASS_TABLE);
-    // —— G2 刀 7：受限态原语（0x4A/0x4B）——v1 桩（TABLE：abi_gen 常量面走查）。
-    // v2 号位——abi_gen 常量层只产 v1/1.1 行（gen_abi.py defined 集
-    // 同 0x83 先例），字面量挂。
+    // 开机双模式（2026-11-30）：开机事件环投递与角色授予（0x43）——授予臂走
+    // handle 表三门控（同 sched_setattr 的 TABLE 类）；投递臂零锁（读 current
+    // 进程 boot_role 旗标 + 原子分槽写环）。svcface REGISTRY 镜像表须同批加
+    // (0x43, TABLE)（tools/svc_registry_check 三方对拍 EXPECT_ENTRIES 52→53）。
+    reg(NR_BOOT_EVENT, sys_boot_event, SVC_CLASS_TABLE);
+    // API 1 防绕过底座（0x44 process_pledge）：进程系统调用位图单调收紧与跳板锁。
+    reg(NR_PROCESS_PLEDGE, sys_process_pledge, SVC_CLASS_TABLE);
+    // —— G2 刀 7：受限态原语（0x4A/0x4B）——v2 在册未实现桩，恒返 -ENOTSUP
+    // （类留 TABLE：改类须同步 svcface REGISTRY，归后续刀）。v2 号位——abi_gen
+    // 常量层只产 v1/1.1 行（gen_abi.py defined 集同 0x83 先例），字面量挂。
     reg(0x4A, sys_restricted_enter, SVC_CLASS_TABLE);
     reg(0x4B, sys_restricted_kick, SVC_CLASS_TABLE);
-    // —— G2 刀 10：Hypervisor MicroVM（0x77/0x78/0x79）——v1 桩 -ENOSYS
-    // （QEMU TCG 无 EL2；真机 EL2 面归后续刀）。
+    // —— G2 刀 10：Hypervisor MicroVM（0x77/0x78/0x79）——v2 在册未实现桩
+    // -ENOTSUP（QEMU TCG 无 EL2；真机 EL2 面归后续刀）。
     reg(0x77, sys_guest_create, SVC_CLASS_TABLE);
     reg(0x78, sys_vcpu_create, SVC_CLASS_TABLE);
     reg(0x79, sys_vcpu_run, SVC_CLASS_TABLE);
     // —— SQ+RQ+TABLE（0x2E）：wait/send 族（wake→enqueue 双结构窗 + 表）——
     reg(NR_HANDLE_CLOSE, sys_handle_close, SVC_CLASS_SQ_RQ_TABLE);
     reg(NR_HANDLE_DUPLICATE, sys_handle_duplicate, SVC_CLASS_TABLE);
-    reg(NR_HANDLE_REPLACE, sys_handle_replace, SVC_CLASS_TABLE);
+    // 0x03 replace 内含 close 臂（`HandleTable::replace` 末尾 `self.close(h)?`
+    // ——归零即 drop；通道端点经 `channel::note_refs_released` 入终局释放链
+    // 并触 wake 面）——与 0x01 同律 SQ_RQ_TABLE；svcface REGISTRY 镜像表同档
+    // （`tools/svc_registry_check.py` 三方对拍件）。
+    reg(NR_HANDLE_REPLACE, sys_handle_replace, SVC_CLASS_SQ_RQ_TABLE);
     reg(NR_OBJECT_WAIT_ONE, sys_object_wait_one, SVC_CLASS_SQ_RQ_TABLE);
     reg(NR_OBJECT_WAIT_MANY, sys_object_wait_many, SVC_CLASS_SQ_RQ_TABLE);
     reg(NR_OBJECT_SIGNAL, sys_object_signal, SVC_CLASS_SQ_RQ_TABLE);
@@ -4747,8 +6503,8 @@ pub fn install() {
     // 零 berry_sched 触达（结构位原就未用）；②位集收缩 = 取锁子集不添边
     // （真正的新边 PT 锁恒嵌 KL 窗内取放 = §A108 过渡态合法）；③copy 链跨核
     // 分窗 = 每次调用一窗（256B 分块粒度可续取）；④PT 锁不进 HELD 位图、不
-    // 绑 CURRENT（零镜像面）。KL 留守实义务 = 帧分配器（纯 KL 串行）+
-    // handle 表 + 堆 + 跨 AS 面（同 VMO 映两 AS 的 untrack_map 竞态）。——
+    // 绑 CURRENT（零镜像面）。KL 留守实义务 = handle 表 + 跨 AS 面（同 VMO 映两
+    // AS 的 untrack_map 竞态）；帧分配器与堆由第 5 层 `ALLOC_LOCK` 保护。——
     reg(NR_VMO_CREATE, sys_vmo_create, SVC_CLASS_TABLE);
     reg(NR_VMO_COMMIT, sys_vmo_commit, SVC_CLASS_TABLE);
     reg(NR_VMO_DECOMMIT, sys_vmo_decommit, SVC_CLASS_TABLE);
@@ -4770,23 +6526,37 @@ pub fn install() {
     reg(NR_PAGER_SUPPLY_MAPPED, sys_pager_supply_mapped, SVC_CLASS_SQ_RQ_TABLE);
     reg(NR_PAGER_SUPPLY_MAPPED_TABLE, sys_pager_supply_mapped_table, SVC_CLASS_SQ_RQ_TABLE);
     reg(NR_PROCESS_CREATE, sys_process_create, SVC_CLASS_ALL);
-    // —— RQ+TABLE（0x2C）：start 双号（enqueue 双核升序 + 表）——
-    reg(NR_PROCESS_START, sys_process_start, SVC_CLASS_RQ_TABLE);
+    // —— SQ+RQ+表（0x2E）：start 双号（enqueue 双核升序 + 表；入环之后的优先级
+    // 继承全图重推要进 SQ 窗——类目与 svcface 注册表同改，svc_registry_check 对拍）——
+    reg(NR_PROCESS_START, sys_process_start, SVC_CLASS_SQ_RQ_TABLE);
     // —— ALL：真退出（`-> !`，舞蹈收口）——
     reg(NR_PROCESS_EXIT, sys_process_exit, SVC_CLASS_ALL);
     reg(NR_THREAD_CREATE, sys_thread_create, SVC_CLASS_ALL);
-    reg(NR_THREAD_START, sys_thread_start, SVC_CLASS_RQ_TABLE);
+    reg(NR_THREAD_START, sys_thread_start, SVC_CLASS_SQ_RQ_TABLE);
     reg(NR_THREAD_EXIT, sys_thread_exit, SVC_CLASS_ALL);
     // —— SQ+RQ（0x0E，无表无 KL）：thread_sleep 单号——slice 3-1a 降档
     //（block_current SQ+RQ 双结构面纯睡眠，表触零；入口不取 KL，舞蹈
     // 放/取步按 0x0E 位集不碰 KL——锁序论证见 SVC_CLASS_SQ_RQ 常量注）。
     reg(NR_THREAD_SLEEP, sys_thread_sleep, SVC_CLASS_SQ_RQ);
+    // —— SQ+RQ（Wave 2CJ，0x63）：timer_set 三元组——同 thread_sleep 形
+    //（纯睡眠 + per-task slack 覆写；无表无 KL，锁类同 0x37）。
+    reg(NR_TIMER_SET, sys_timer_set, SVC_CLASS_SQ_RQ);
     // —— TABLE：join 读面（表 + state 平读）——
     reg(NR_PROCESS_GET_EXIT_CODE, sys_process_get_exit_code, SVC_CLASS_TABLE);
+    // —— SQ+RQ+TABLE（CP-14 stats 查询面 v1）：三并集任务走查（SQ+RQ0+RQ1
+    // 正序预取——0x84 op=4 同律）+ caller_table/get_raw 表门控；56B 定宽
+    // 出参 copy_out（§A113 读者面，per-AS PT 锁同窗）。
+    reg(NR_PROCESS_STATS, sys_process_stats, SVC_CLASS_SQ_RQ_TABLE);
+    // —— TABLE（CP-10 PM governor 写面首刀，0x65）：caller_table/get_raw 表门控
+    // + DVFS 原子写（set_freq_cap 纯原子 + EM 域遍历——无 SQ/RQ 面）。
+    reg(NR_POWER_CAP_COMMIT, sys_power_cap_commit, SVC_CLASS_TABLE);
+    reg(NR_POWER_UCLAMP_COMMIT, sys_power_uclamp_commit, SVC_CLASS_TABLE);
     // —— ALL：terminate kill 链（同 fault 面）——
     reg(NR_PROCESS_TERMINATE, sys_process_terminate, SVC_CLASS_ALL);
-    // —— TABLE：suspend（表门控 + freeze 扫描，不触 SQ/RQ 结构面）——
-    reg(NR_PROCESS_SUSPEND, sys_process_suspend, SVC_CLASS_TABLE);
+    // —— SQ+RQ+TABLE（Wave 0 W0-5 / S09）：suspend 的 freeze_precheck/freeze/thaw
+    // 遍历 SLEEPQ+RQ0+RQ1（同 0x84 op=4 先例），入口正序预取 SQ+RQ0+RQ1+TABLE
+    // 消除无锁扫链 UAF 与对核竞争。
+    reg(NR_PROCESS_SUSPEND, sys_process_suspend, SVC_CLASS_SQ_RQ_TABLE);
     // —— TABLE：sched attr 双号（表门控 + Thread 字段写/读）——
     reg(NR_SCHED_SETATTR, sys_sched_setattr, SVC_CLASS_TABLE);
     reg(NR_SCHED_GETATTR, sys_sched_getattr, SVC_CLASS_TABLE);
@@ -4819,6 +6589,7 @@ pub fn install() {
     //    UART/PSCI 诊断面未过审，保守留 TABLE）；成功路不归（整机下电），
     //    失败路正常返还解锁。
     reg(NR_POWER_OFF, sys_power_off, SVC_CLASS_TABLE);
+    reg(NR_CPRNG_DRAW, sys_cprng_draw, SVC_CLASS_TABLE);
     // —— TABLE：S6-b 策略注入最小 COMMIT 面。0x83 policy_bind 在 abi.toml §4
     // 在册但 stage=v3——abi_gen 常量层只产 v1/1.1 行（gen_abi.py defined 集），
     // NR_POLICY_BIND 不存在，故字面量挂派发（v3 常量层落地后换常量名）。

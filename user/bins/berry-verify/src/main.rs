@@ -52,6 +52,7 @@
 use berry_crypto::admit::verify_signed;
 use berry_crypto::envelope::{ENVELOPE_MAX, PK_LEN};
 use berry_crypto::ledger::{Anchor, AnchorType};
+use berry_crypto::sha256::Sha256;
 use berry_crypto::sha512::{digest256, Sha512};
 use berry_manifest::{BAP_MAX, MANIFEST_MAX};
 
@@ -205,9 +206,17 @@ fn key_fields(m: &berry_manifest::Manifest, out: &mut [u8]) -> Option<usize> {
 /// （拒因分族归 lib Reason，本件出口码不细分——dev 档 v1 词面统一
 /// `sig bad`，诊断细分随策略档刀）。
 fn verify_chain(face: &mut dyn Face, g: &Geom) -> bool {
-    if g.bap_len == 0 || g.bap_len > BAP_MAX as u64 || g.sig_len == 0 || g.sig_len as usize > ENVELOPE_MAX
+    // 几何越域（用法面）。末项：bap 的最后一个字节必须落在 u64 之内——bap 摆在
+    // 顶部、bap_len 声明到 2^64 之外时，流式摘要的窗位置会回绕到低位去读别的
+    // 字节（debug 下是加法溢出 panic）；两遍流式走查与 manifest 载荷读的全部
+    // 偏移都在 [bap_off, bap_off + bap_len) 之内，这一道门一并盖住。
+    if g.bap_len == 0
+        || g.bap_len > BAP_MAX as u64
+        || g.sig_len == 0
+        || g.sig_len as usize > ENVELOPE_MAX
+        || g.bap_off.checked_add(g.bap_len - 1).is_none()
     {
-        return false; // 几何越域（用法面）
+        return false;
     }
     let mut pk = [0u8; PK_LEN];
     if !face.read_at(g.pk_off, &mut pk) {
@@ -241,6 +250,9 @@ fn verify_chain(face: &mut dyn Face, g: &Geom) -> bool {
     let mut mf = [0u8; MANIFEST_MAX];
     let mut mf_len = 0usize;
     let mut got = false;
+    let mut sums_buf = [0u8; 2048];
+    let mut sums_len = 0usize;
+    let mut got_sums = false;
     let mut pos = 0u64;
     while pos < g.bap_len {
         let want = ((g.bap_len - pos).min(chunk.len() as u64)) as usize;
@@ -259,6 +271,15 @@ fn verify_chain(face: &mut dyn Face, g: &Geom) -> bool {
                     }
                     mf_len = s.data_len as usize;
                     got = true;
+                } else if s.name == "SHA256SUMS" {
+                    if got_sums || s.data_len as usize > sums_buf.len() {
+                        return false;
+                    }
+                    if !face.read_at(g.bap_off + s.data_off, &mut sums_buf[..s.data_len as usize]) {
+                        return false;
+                    }
+                    sums_len = s.data_len as usize;
+                    got_sums = true;
                 }
                 pos = s.next_off;
             }
@@ -266,6 +287,9 @@ fn verify_chain(face: &mut dyn Face, g: &Geom) -> bool {
         }
     }
     if !got {
+        return false;
+    }
+    if got_sums && !verify_sums_in_bap(face, g.bap_off, g.bap_len, &sums_buf[..sums_len]) {
         return false;
     }
     let Ok(man) = berry_manifest::parse(&mf[..mf_len]) else {
@@ -281,6 +305,118 @@ fn verify_chain(face: &mut dyn Face, g: &Geom) -> bool {
     let md = digest256(&kf[..kn]);
     let anchors = [Anchor { pk, ty: AnchorType::System }];
     verify_signed(&anchors, sec.key_lineage.as_bytes(), &bd, &md, &sig[..g.sig_len as usize]).is_ok()
+}
+
+/// 逐字节核对 `.bap` 内 `SHA256SUMS` 与实际 cpio 条目载荷（零堆分配、流式 512B 窗）。
+/// 格式：`"<64 lowercase hex>  <entry_name>\n"`（`mkapp` 与 GNU `sha256sum` 同形）。
+fn verify_sums_in_bap<F: Face + ?Sized>(face: &mut F, bap_off: u64, bap_len: u64, sums: &[u8]) -> bool {
+    const MAX_SUM_ENTRIES: usize = 24;
+    const MAX_NAME: usize = 64;
+    let mut names = [[0u8; MAX_NAME]; MAX_SUM_ENTRIES];
+    let mut name_lens = [0usize; MAX_SUM_ENTRIES];
+    let mut expected = [[0u8; 32]; MAX_SUM_ENTRIES];
+    let mut seen = [false; MAX_SUM_ENTRIES];
+    let mut count = 0usize;
+
+    let mut start = 0usize;
+    while start < sums.len() {
+        let end = sums[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(sums.len(), |p| start + p);
+        let line = &sums[start..end];
+        start = end + 1;
+        if line.is_empty() {
+            continue;
+        }
+        // 至少 64 hex + "  " + 1B name
+        if line.len() < 67 || &line[64..66] != b"  " {
+            return false;
+        }
+        let mut dig = [0u8; 32];
+        for i in 0..32 {
+            let Some(hi) = hex_nibble_lower(line[i * 2]) else {
+                return false;
+            };
+            let Some(lo) = hex_nibble_lower(line[i * 2 + 1]) else {
+                return false;
+            };
+            dig[i] = (hi << 4) | lo;
+        }
+        let nm = &line[66..];
+        if nm.is_empty() || nm.len() > MAX_NAME || nm == b"SHA256SUMS" {
+            return false;
+        }
+        if (0..count).any(|k| &names[k][..name_lens[k]] == nm) {
+            return false; // 重复条目拒收
+        }
+        if count >= MAX_SUM_ENTRIES {
+            return false;
+        }
+        names[count][..nm.len()].copy_from_slice(nm);
+        name_lens[count] = nm.len();
+        expected[count] = dig;
+        count += 1;
+    }
+    if count == 0 {
+        return false;
+    }
+
+    let mut hdr_chunk = [0u8; 512];
+    let mut data_chunk = [0u8; 512];
+    let mut pos = 0u64;
+    while pos < bap_len {
+        let want = ((bap_len - pos).min(hdr_chunk.len() as u64)) as usize;
+        if !face.read_at(bap_off + pos, &mut hdr_chunk[..want]) {
+            return false;
+        }
+        match berry_loader::cpio_step(&hdr_chunk[..want], pos, bap_len) {
+            Ok(berry_loader::StepOutcome::End) => break,
+            Ok(berry_loader::StepOutcome::Entry(s)) => {
+                if s.name != "SHA256SUMS" {
+                    let Some(idx) = (0..count).find(|&k| &names[k][..name_lens[k]] == s.name.as_bytes()) else {
+                        return false; // 包内存在未纳入 SHA256SUMS 覆盖的条目
+                    };
+                    if seen[idx] {
+                        return false;
+                    }
+                    let mut h = Sha256::new();
+                    let mut rem = s.data_len;
+                    let mut off = g_add(bap_off, s.data_off);
+                    while rem > 0 {
+                        let take = (rem.min(data_chunk.len() as u64)) as usize;
+                        if !face.read_at(off, &mut data_chunk[..take]) {
+                            return false;
+                        }
+                        h.update(&data_chunk[..take]);
+                        off += take as u64;
+                        rem -= take as u64;
+                    }
+                    if h.finalize() != expected[idx] {
+                        return false;
+                    }
+                    seen[idx] = true;
+                }
+                pos = s.next_off;
+            }
+            Err(_) => return false,
+        }
+    }
+    seen[..count].iter().all(|&v| v)
+}
+
+#[inline]
+fn g_add(a: u64, b: u64) -> u64 {
+    a.saturating_add(b)
+}
+
+#[inline]
+fn hex_nibble_lower(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
 }
 
 // ---- 设备本体（none target）：env 块收面 + rootfs 读面 ----
@@ -428,6 +564,93 @@ mod tests {
         assert!(parse_argv(b"\0").is_none());
     }
 
+    /// hex8 逐字节穷举、argv 的多 token / 缺 token / 无尾 NUL 三形，以及
+    /// 「几何越域在读面之前拒」——读面一被碰就炸，证明拒收发生在任何读之前；
+    /// 恰在帽上的两档进了读面（读败即拒）（2026-12-07 车道自主查漏 Wave 3）。
+    /// 贴顶的 u64 值（u64::MAX 一类）编不进 8 位 hex，进不了几何面——贴顶偏移
+    /// 的行为见 `chain_offsets_near_u64_ceiling`。
+    #[test]
+    fn hex8_exhaustive_and_geometry_rejects_before_any_read() {
+        for len in 0..=10usize {
+            assert_eq!(hex8(&vec![b'0'; len]).is_some(), len == 8, "len {len}");
+        }
+        assert_eq!(hex8(b"0000000a"), Some(10));
+        assert_eq!(hex8(b"ffffffff"), Some(u32::MAX as u64));
+        assert_eq!(hex8(b"00000000"), Some(0));
+        assert_eq!(hex8(b"ffffffff").unwrap() >> 32, 0, "hex8 只出 32 位");
+        for at in 0..8 {
+            let mut n_ok = 0usize;
+            for v in 0..=255u8 {
+                let mut s = *b"0000000a";
+                s[at] = v;
+                match hex8(&s) {
+                    None => {}
+                    Some(got) => {
+                        n_ok += 1;
+                        assert!(v.is_ascii_hexdigit() && !v.is_ascii_uppercase(), "偏移 {at} 收下了 0x{v:02x}");
+                        // 独立算一遍期望：小写 hex 的位权；基串其余位是 "0000000a"。
+                        let d = if v.is_ascii_digit() { v - b'0' } else { v - b'a' + 10 } as u64;
+                        let rest = if at == 7 { 0 } else { 10 };
+                        assert_eq!(got, (d << (4 * (7 - at) as u64)) | rest);
+                    }
+                }
+            }
+            assert_eq!(n_ok, 16, "偏移 {at}：恰 16 个十六进制小写字节收");
+        }
+        // 多 token 容忍（产侧单调截断契约下不出现）；去尾 NUL 的末 token 照收；
+        // 第 5 个 token 缺 = None。
+        let mut b = blob_for(&[1, 2, 3, 4, 5]);
+        b.extend_from_slice(b"deadbeef\0cafebabe\0");
+        let g = parse_argv(&b).unwrap();
+        assert_eq!((g.bap_off, g.bap_len, g.sig_off, g.sig_len, g.pk_off), (1, 2, 3, 4, 5));
+        let full = blob_for(&[1, 2, 3, 4, 5]);
+        let no_nul = &full[..full.len() - 1];
+        assert_eq!(parse_argv(no_nul).unwrap().pk_off, 5);
+        assert!(parse_argv(&full[..17 + 4 * 9]).is_none(), "第 5 个 token 缺");
+        // token 里混进空格 / CR / tab / 大写：定宽 hex 不收（不是 trim 面）。
+        for v in [b' ', b'\r', b'\t', b'A', b'x', 0x00, 0xFF] {
+            let mut t = *b"0000000a";
+            t[3] = v;
+            assert!(hex8(&t).is_none(), "0x{v:02x}");
+            let mut b = b"bin/berry-verify\0".to_vec();
+            b.extend_from_slice(&t);
+            assert!(parse_argv(&b).is_none());
+        }
+
+        // 几何越域：读面一被碰就炸。
+        struct Boom;
+        impl Face for Boom {
+            fn read_at(&mut self, _: u64, _: &mut [u8]) -> bool {
+                panic!("几何越域的件不该读面")
+            }
+        }
+        let good = [1u64, 4096, 0x2000, 200, 0x3000];
+        // 几何序 = [bap_off, bap_len, sig_off, sig_len, pk_off]：只动 bap_len 与 sig_len。
+        for (i, v) in [
+            (1usize, 0u64),
+            (1, BAP_MAX as u64 + 1),
+            (3, 0),
+            (3, ENVELOPE_MAX as u64 + 1),
+        ] {
+            let mut g = good;
+            g[i] = v;
+            assert!(!verify_chain(&mut Boom, &parse_argv(&blob_for(&g)).unwrap()), "几何 [{i}] = {v:#x}");
+        }
+        // 恰在帽上：bap_len = BAP_MAX、sig_len = ENVELOPE_MAX 过了几何门、进到读面。
+        struct Blind;
+        impl Face for Blind {
+            fn read_at(&mut self, _: u64, _: &mut [u8]) -> bool {
+                false // 读败
+            }
+        }
+        for g in [
+            [1u64, BAP_MAX as u64, 0x2000, 200, 0x3000],
+            [1, 4096, 0x2000, ENVELOPE_MAX as u64, 0x3000],
+        ] {
+            assert!(!verify_chain(&mut Blind, &parse_argv(&blob_for(&g)).unwrap()));
+        }
+    }
+
     // ---- 验签链（正/篡改/换锚/截断四件——berry-sign selftest 同族）----
 
     /// 测试 manifest（[security] 三键 + [compat] 三值——关键域全覆盖）。
@@ -508,6 +731,7 @@ mod tests {
     }
 
     /// 内存读面（[bap ‖ sig ‖ pk] 平铺——几何按布局派生）。
+    #[derive(Clone)]
     struct Mem(Vec<u8>);
 
     impl Face for Mem {
@@ -601,6 +825,59 @@ mod tests {
         assert!(!verify_chain(&mut face, &g));
     }
 
+    /// 偏移贴顶（2026-12-07 Wave 3）：同一份已签 bap 摆到 u64 顶部。整份都在
+    /// 2^64 之内时验签照过（高位偏移本身不是错）；bap 的最后一个字节探出 2^64
+    /// 就在几何门拒——旧实现在这里做流式窗位置的加法，debug 下溢出 panic、
+    /// release 下回绕到低位去读别的字节。现行调用链的几何来自 hex8（至多 32 位）
+    /// 到不了这里；本用例直接造 `Geom`，钉的是函数对它参数类型的全域。
+    #[test]
+    fn chain_offsets_near_u64_ceiling() {
+        let sk = unhex32(SK_HEX);
+        let pk = unhex32(PK_HEX);
+        let bap = cpio_pack(MF);
+        let sig = sign_envelope(&sk, &bap, 1);
+        // 布景：bap 排在最后（它的尾先探顶）。
+        let mut m = Vec::new();
+        let pk_off = 0u64;
+        m.extend_from_slice(&pk);
+        let sig_off = m.len() as u64;
+        m.extend_from_slice(&sig);
+        let bap_off = m.len() as u64;
+        m.extend_from_slice(&bap);
+        let total = m.len() as u64;
+        /// 布景整体抬高 `lift`；读面按合同先核 `[off, off+len)` 落在 u64 之内。
+        struct Lifted(Mem, u64);
+        impl Face for Lifted {
+            fn read_at(&mut self, off: u64, buf: &mut [u8]) -> bool {
+                if off.checked_add(buf.len() as u64 - 1).is_none() {
+                    return false; // 末字节落在 2^64 之外 = 越界
+                }
+                match off.checked_sub(self.1) {
+                    Some(o) => self.0.read_at(o, buf),
+                    None => false,
+                }
+            }
+        }
+        // 几何字段是裸 u64：抬高用回绕加法造出「探出 2^64」的件（门与读面负责拒）。
+        let geom = |lift: u64| Geom {
+            bap_off: bap_off.wrapping_add(lift),
+            bap_len: bap.len() as u64,
+            sig_off: sig_off.wrapping_add(lift),
+            sig_len: sig.len() as u64,
+            pk_off: pk_off.wrapping_add(lift),
+        };
+        // 末档：整份的最后一个字节恰在 u64::MAX。
+        for lift in [0u64, 1 << 40, u64::MAX - total + 1] {
+            let mut face = Lifted(Mem(m.clone()), lift);
+            assert!(verify_chain(&mut face, &geom(lift)), "lift {lift:#x}");
+        }
+        // 探顶：多一个字节 / 多一个窗 / pk 或 sig 自己就出界。
+        for lift in [u64::MAX - total + 2, u64::MAX - total + 1025, u64::MAX - 1, u64::MAX] {
+            let mut face = Lifted(Mem(m.clone()), lift);
+            assert!(!verify_chain(&mut face, &geom(lift)), "lift {lift:#x}");
+        }
+    }
+
     /// 大数据面（设备实测量级）：380KB 级 .bap——流式摘要 372+ 窗 + 跨窗
     /// manifest 走查（QEMU APPDEMO 件同量级；E2E 首轮 APPDEMO 单件异常的
     /// 排除面——大窗跳步/摘要分片在此纯函数面钉板）。
@@ -663,5 +940,229 @@ mod tests {
             n += 1;
         }
         assert!(n > 0, "E2E: 目录内零 .bap 件");
+    }
+
+    fn cpio_pack_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, payload) in entries {
+            let mut nbuf = name.as_bytes().to_vec();
+            nbuf.push(0);
+            out.extend_from_slice(b"070701");
+            for i in 0..13 {
+                let v = if i == 6 { payload.len() } else if i == 11 { nbuf.len() } else { 0 };
+                out.extend_from_slice(format!("{v:08x}").as_bytes());
+            }
+            out.extend_from_slice(&nbuf);
+            while out.len() % 4096 != 0 {
+                out.push(0);
+            }
+            out.extend_from_slice(payload);
+            while out.len() % 4096 != 0 {
+                out.push(0);
+            }
+        }
+        let trailer = b"TRAILER!!!\0";
+        out.extend_from_slice(b"070701");
+        for i in 0..13 {
+            let v = if i == 11 { trailer.len() } else { 0 };
+            out.extend_from_slice(format!("{v:08x}").as_bytes());
+        }
+        out.extend_from_slice(trailer);
+        while out.len() % 4096 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn hex64(d: [u8; 32]) -> String {
+        let mut s = String::with_capacity(64);
+        for b in d {
+            s.push_str(&format!("{b:02x}"));
+        }
+        s
+    }
+
+    #[test]
+    fn sha256sums_verified_and_tamper_rejected() {
+        let sk = unhex32(SK_HEX);
+        let pk = unhex32(PK_HEX);
+        let bin = b"\x7fELF\x02\x01\x01\x00test-payload-bytes";
+        let sums = format!(
+            "{}  manifest.toml\n{}  bin/p3verify\n",
+            hex64(berry_crypto::sha256::digest(MF)),
+            hex64(berry_crypto::sha256::digest(bin)),
+        );
+        // 1) 正样本：签名与 SHA256SUMS 全匹配
+        let bap_ok = cpio_pack_entries(&[
+            ("manifest.toml", MF),
+            ("bin/p3verify", bin),
+            ("SHA256SUMS", sums.as_bytes()),
+        ]);
+        let sig_ok = sign_envelope(&sk, &bap_ok, 1);
+        let (mut face_ok, g_ok) = stage(&bap_ok, &sig_ok, &pk);
+        assert!(verify_chain(&mut face_ok, &g_ok), "SHA256SUMS + .sig 正链必须通过");
+
+        // 2) 负样本 A：重新签名但载荷被篡改（SHA256SUMS 仍为旧摘要）
+        let tampered_bin = b"\x7fELF\x02\x01\x01\x00evil-payload-bytes";
+        let bap_tamper = cpio_pack_entries(&[
+            ("manifest.toml", MF),
+            ("bin/p3verify", tampered_bin),
+            ("SHA256SUMS", sums.as_bytes()),
+        ]);
+        let sig_tamper = sign_envelope(&sk, &bap_tamper, 1);
+        let (mut face_t, g_t) = stage(&bap_tamper, &sig_tamper, &pk);
+        assert!(!verify_chain(&mut face_t, &g_t), "载荷与 SHA256SUMS 不符必须拒收");
+
+        // 3) 负样本 B：包内含未纳入 SHA256SUMS 覆盖的额外文件
+        let sums_partial = format!("{}  manifest.toml\n", hex64(berry_crypto::sha256::digest(MF)));
+        let bap_extra = cpio_pack_entries(&[
+            ("manifest.toml", MF),
+            ("bin/p3verify", bin),
+            ("SHA256SUMS", sums_partial.as_bytes()),
+        ]);
+        let sig_extra = sign_envelope(&sk, &bap_extra, 1);
+        let (mut face_e, g_e) = stage(&bap_extra, &sig_extra, &pk);
+        assert!(!verify_chain(&mut face_e, &g_e), "漏登记条目必须拒收");
+    }
+
+    // verify_chain 走查段的拒面——负样本一律「如实签名」：签名这一关必过，拒只能
+    // 来自走查自己（突变对拍验过：去掉哪条拒，哪条负样本就漏）。正对照钉尾窗：
+    // 包长不是 1024 的整倍时，两遍走查的末窗都按剩余长度截；装载器认的全零页垫尾
+    // （不足一个头 = 110 B）这里也认——验签助手不得比装载器严。
+    #[test]
+    fn chain_reject_faces() {
+        let sk = unhex32(SK_HEX);
+        let pk = unhex32(PK_HEX);
+        let bin = b"\x7fELF\x02\x01\x01\x00test-payload-bytes";
+        let run = |bap: &[u8]| {
+            let sig = sign_envelope(&sk, bap, 1);
+            let (mut face, g) = stage(bap, &sig, &pk);
+            verify_chain(&mut face, &g)
+        };
+        let mf_only = cpio_pack(MF); // 单条目、无 trailer：头页 + 数据页 = 8192 B
+        let with_tail = |tail: &[u8]| [mf_only.as_slice(), tail].concat();
+
+        assert!(run(&cpio_pack_entries(&[("manifest.toml", MF), ("bin/p3verify", bin)])), "two entries + trailer");
+        assert!(run(&with_tail(&[0u8; 37])), "zero tail, archive not a 1024 multiple");
+        assert!(run(&with_tail(&[0u8; 109])), "zero tail one byte short of a header");
+
+        let sums = format!("{}  manifest.toml\n", hex64(berry_crypto::sha256::digest(MF)));
+        let big_mf = vec![b'#'; MANIFEST_MAX + 1];
+        let big_sums = vec![b'\n'; 2049]; // 帽 = verify_chain 的 sums_buf（2048 B）
+        let mut dirty_tail = mf_only.clone();
+        dirty_tail.extend_from_slice(&[0u8; 36]);
+        dirty_tail.push(0xa5);
+        let mut cut = cpio_pack_entries(&[("manifest.toml", MF), ("bin/p3verify", bin)]);
+        cut.truncate(8192 + 10); // 第二条目只剩头页 + 数据页头 10 B：数据探出包尾
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("no manifest.toml in the archive", cpio_pack_entries(&[("bin/p3verify", bin)])),
+            ("manifest.toml twice", cpio_pack_entries(&[("manifest.toml", MF), ("manifest.toml", MF)])),
+            ("manifest.toml over the cap", cpio_pack_entries(&[("manifest.toml", big_mf.as_slice())])),
+            (
+                "SHA256SUMS twice, valid both",
+                cpio_pack_entries(&[
+                    ("manifest.toml", MF),
+                    ("SHA256SUMS", sums.as_bytes()),
+                    ("SHA256SUMS", sums.as_bytes()),
+                ]),
+            ),
+            ("SHA256SUMS over the cap", cpio_pack_entries(&[("manifest.toml", MF), ("SHA256SUMS", big_sums.as_slice())])),
+            ("zero tail 110 B: a zero-filled header is not padding", with_tail(&[0u8; 110])),
+            ("garbage page after the entry", with_tail(&[0xa5u8; 4096])),
+            ("short non-zero tail", with_tail(&[0xa5u8; 50])),
+            ("non-zero byte at the end of a short zero tail", dirty_tail),
+            ("archive cut inside the second entry's data page", cut),
+        ];
+        for (name, bap) in &cases {
+            assert!(!run(bap), "{name}");
+        }
+
+        // 兜底前提——读败、缺件时留在缓冲里的是零与空：空清单、全零清单都得解析
+        // 不过（走查之后的拒面不靠这几道单独兜）。
+        assert!(berry_manifest::parse(&[]).is_err(), "empty manifest must not parse");
+        assert!(berry_manifest::parse(&[0u8; MANIFEST_MAX]).is_err(), "all-zero manifest must not parse");
+    }
+
+    // SHA256SUMS 的拒面——`verify_sums_in_bap` 直接调（清单字节任给，不必逐例
+    // 重签）：行形、重复、覆盖、帽，每一条都必须拒。两条正对照说明设备侧只认
+    // 内容：不认行序，尾行可以不带 LF（mkapp 产面两样都钉，这里更宽——整个
+    // `.bap` 先过顶层签名，宽出来的两面够不成绕过）。
+    #[test]
+    fn sha256sums_reject_faces() {
+        let bin = b"\x7fELF\x02\x01\x01\x00test-payload-bytes";
+        let dm = hex64(berry_crypto::sha256::digest(MF));
+        let db = hex64(berry_crypto::sha256::digest(bin));
+        let bap = cpio_pack_entries(&[("manifest.toml", MF), ("bin/p3verify", bin)]);
+        let sig = sign_envelope(&unhex32(SK_HEX), &bap, 1);
+        let pk = unhex32(PK_HEX);
+        let line = |d: &str, n: &str| format!("{d}  {n}\n");
+        let good = format!("{}{}", line(&dm, "manifest.toml"), line(&db, "bin/p3verify"));
+        let check = |sums: &[u8]| -> bool {
+            let (mut mem, g) = stage(&bap, &sig, &pk);
+            verify_sums_in_bap(&mut mem, g.bap_off, g.bap_len, sums)
+        };
+        assert!(check(good.as_bytes()), "positive control");
+        assert!(
+            check(format!("{}{}", line(&db, "bin/p3verify"), line(&dm, "manifest.toml")).as_bytes()),
+            "order-free"
+        );
+        assert!(check(good.trim_end_matches('\n').as_bytes()), "last line without LF");
+
+        let mut flipped = db.clone();
+        flipped.replace_range(63..64, if &db[63..64] == "0" { "1" } else { "0" });
+        let too_long = format!("icons/{}.byi", "x".repeat(55)); // 6 + 55 + 4 = 65 字节
+        assert_eq!(too_long.len(), 65);
+        let bad: Vec<(&str, String)> = vec![
+            ("empty", String::new()),
+            ("blank lines only", "\n\n".to_string()),
+            ("garbage", "not-a-sums-line\n".to_string()),
+            ("65-byte line", "a".repeat(65)),
+            ("66-byte line (hash and separator, no name)", format!("{dm}  ")),
+            ("duplicate line", format!("{good}{}", line(&dm, "manifest.toml"))),
+            ("uppercase hex", format!("{}{}", line(&dm.to_uppercase(), "manifest.toml"), line(&db, "bin/p3verify"))),
+            ("non-hex digit", format!("{}{}", line(&format!("g{}", &dm[1..]), "manifest.toml"), line(&db, "bin/p3verify"))),
+            ("short hash", format!("{}{}", line(&dm[..63], "manifest.toml"), line(&db, "bin/p3verify"))),
+            ("long hash", line(&format!("0{dm}"), "manifest.toml")),
+            ("one space everywhere", format!("{dm} manifest.toml\n{db} bin/p3verify\n")),
+            ("three spaces", format!("{dm}   manifest.toml\n{}", line(&db, "bin/p3verify"))),
+            ("tab separator", format!("{dm}\t\tmanifest.toml\n{}", line(&db, "bin/p3verify"))),
+            ("leading space", format!(" {}", line(&dm, "manifest.toml"))),
+            ("empty name", format!("{dm}  \n")),
+            ("CRLF", format!("{}\r\n{}", line(&dm, "manifest.toml").trim_end_matches('\n'), line(&db, "bin/p3verify"))),
+            ("line names SHA256SUMS", format!("{good}{}", line(&dm, "SHA256SUMS"))),
+            ("name 65 bytes", format!("{good}{}", line(&dm, &too_long))),
+            ("name with slash dot", format!("{good}{}", line(&dm, "icons/../bin/p3verify"))),
+            ("listed but absent", format!("{good}{}", line(&dm, "icons/a.byi"))),
+            ("unlisted entry", line(&dm, "manifest.toml")),
+            ("tampered digest", format!("{}{}", line(&dm, "manifest.toml"), line(&dm, "bin/p3verify"))),
+            ("digest off by one hex digit", format!("{}{}", line(&dm, "manifest.toml"), line(&flipped, "bin/p3verify"))),
+            ("25 entries", (0..25).map(|i| line(&dm, &format!("e{i:02}"))).collect::<String>()),
+        ];
+        for (name, sums) in &bad {
+            assert!(!check(sums.as_bytes()), "{name}");
+        }
+
+        // 包内同名条目出现两次：第二次命中已见标记，拒。
+        let bap_dup = cpio_pack_entries(&[("manifest.toml", MF), ("manifest.toml", MF), ("bin/p3verify", bin)]);
+        let (mut mem, g) = stage(&bap_dup, &sig, &pk);
+        assert!(!verify_sums_in_bap(&mut mem, g.bap_off, g.bap_len, good.as_bytes()), "duplicate archive entry");
+    }
+
+    // SHA256SUMS 是可选件：没有它的历史包（mkapp「2 条目历史包」）验签照过；
+    // 有而坏则拒——核验确实接在验签链上，不是一段没人调的代码。
+    #[test]
+    fn sha256sums_absent_ok_but_malformed_entry_rejects_through_chain() {
+        let sk = unhex32(SK_HEX);
+        let pk = unhex32(PK_HEX);
+        let bin = b"\x7fELF\x02\x01\x01\x00test-payload-bytes";
+        let bap_plain = cpio_pack_entries(&[("manifest.toml", MF), ("bin/p3verify", bin)]);
+        let sig = sign_envelope(&sk, &bap_plain, 1);
+        let (mut face, g) = stage(&bap_plain, &sig, &pk);
+        assert!(verify_chain(&mut face, &g), "no SHA256SUMS: historical 2-entry package");
+
+        let bap_bad = cpio_pack_entries(&[("manifest.toml", MF), ("bin/p3verify", bin), ("SHA256SUMS", b"garbage\n")]);
+        let sig_bad = sign_envelope(&sk, &bap_bad, 1);
+        let (mut face, g) = stage(&bap_bad, &sig_bad, &pk);
+        assert!(!verify_chain(&mut face, &g), "malformed SHA256SUMS must reject through the chain");
     }
 }

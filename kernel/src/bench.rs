@@ -14,7 +14,7 @@
 //!    switch_pair 在 `run_sched_epoch()` 的调度器纪元窗（sched init 后、
 //!    telemetry::init 前——04 号审计基线缺口两项，2026-11-17）。
 //! 2. **churn 泄漏金丝雀**（`BENCHCHURN ok frame=0 vmo=0 handle=0`）——
-//!    确定性**严格断言**：反复创建/销毁后 `mm::allocated_pages()` 水位与
+//!    确定性**严格断言**：反复创建/销毁后帧分配器的已分配页水位与
 //!    handle 表在用槽数必须精确归位，泄漏 ≠ 0 → panic。这属于「主干永远
 //!    绿」红线的一部分（每次 boot 都跑），不是可选项。
 //! 3. **S-2 资源耗尽行为**（`BENCHXH ok frame=1 vmo=1 handle=1 chan=1`，
@@ -331,7 +331,8 @@ fn bench_fa<F: FnMut()>(name: &[u8], iters: u32, mut f: F) {
 /// **pick_scan**（04 号审计基线缺口，2026-11-17）：`Fair::pick_next_filtered`
 /// 单圈合并扫描的纯函数成本——本地 `Runqueue` + 20 枚合成 unit 带任务直接
 /// 出选（不真切上下文、不真跑任务体、不占生产环）。环长 20 = 审计附记二
-/// 常态值（128 是 `RING_WALK_CAP` 断言帽非生产形；混合带〔FairBand 分派〕
+/// 常态值（2048 是 `RING_WALK_CAP` 断言帽非生产形——2026-11-24 自 128 抬到线程
+/// 合法总量之上，见 `kernel/src/process.rs` 的编译期钉板；混合带〔FairBand 分派〕
 /// 变体挂账另刀）。setup 同 ktest POLICY 族先例：`Box::leak` + `Fair::
 /// enqueue` 正路入环 + vr=i 铺展（vd 由 enqueue 授）+ `resync_vruntime_sum`
 /// 直改后洗账（S2b+ 账本调和纪律）；一枚置 Running 作 `my_cur`（is_cur
@@ -453,7 +454,9 @@ fn bench_send_recv_pair() {
     );
     // SAFETY: 同上。
     unsafe { NB = 8; NH = 0; }
-    // 清场：两端 close（互钉环泄漏——channel.rs 安全向政策，xh 面同款）。
+    // 清场：两端 close（通道令牌永生刀 2026-11-23 起端点外部引用归零即
+    // 全终局——双队列排空、拆环、双端销毁并归还双队列页；旧「互钉环泄漏」
+    // 安全向政策退役。本面无水位断言，close 真还帧无碍）。
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hc0 as u64, 0, 0), 0, "bench: send_recv_pair close end0");
     assert_eq!(svc4(NR_HANDLE_CLOSE as u64, hc1 as u64, 0, 0), 0, "bench: send_recv_pair close end1");
 }
@@ -654,10 +657,11 @@ fn churn_handle() {
 /// panic、可恢复**（ABI §8.0「永不 panic」承诺的耗尽边界执法，进 smoke 裸相
 /// L0）。公约 6：boot 窗口单线程 IRQ 屏蔽 = 全帧耗尽瞬态无并发分配者，安全。
 ///
-/// **复位对账结构**（S-0 预热立法的 S-2 版）：窗口内三个**永久性**帧效应全部
-/// 预付在全局基线之前——①通道对端点队列（`ChannelEnd::pair` 互 retain →
-/// close 不 drop，队列 Vec ≈2.7KB/端 = 1 页/端永不还——channel.rs 环泄漏
-/// 安全向政策）；②handle 面 4096 槽的 `ObjRef` Box slab 页（G0 政策：slab
+/// **复位对账结构**（S-0 预热立法的 S-2 版）：窗口内的帧效应全部预付在
+/// 全局基线之前——①通道对端点队列（`ChannelEnd::pair` 互 retain，队列
+/// ≈2.7KB/端 = 1 页/端；**2026-11-23 通道令牌永生刀起 close 真还此页**——
+/// 故通道对的 close 必须留在对账断言**之后**，上移会把水位打到基线之下、
+/// 恒等断言反手误伤）；②handle 面 4096 槽的 `ObjRef` Box slab 页（G0 政策：slab
 /// 页永不还 buddy——预热满轮把池扩到位，真轮纯复用）；③BOOTSTRAP_HT 槽位
 /// Vec 残余增长（ktest 期已基本定型，随①落定）。基线后六面只做
 /// 「吃光 → 全量归还」的自愈往返，末尾 `allocated_pages() == base` 恒等。
@@ -714,7 +718,8 @@ fn xh_run() {
         base,
         "bench: xh 复位对账（六面后水位须恒等）"
     );
-    // 通道对两端 close（环对象互钉不 drop——零帧变化；ktest H4 清场同款）。
+    // 通道对两端 close（对账断言**之后**——通道令牌永生刀起 close 归还双
+    // 队列页，不再是「零帧变化」；次序是设计的一部分，勿上移）。
     assert_eq!(
         svc4(NR_HANDLE_CLOSE as u64, hc0 as u64, 0, 0),
         0,

@@ -224,12 +224,41 @@ pub struct RectProps {
     pub radius: u16,
 }
 
-/// 文本样式：fg 着墨 / bg 不透明衬底（`None` = 透明底）/ scale 字号档。
+/// 文本样式：fg 着墨 / bg 不透明衬底（`None` = 透明底）/ scale 四档旧字号 /
+/// `px_size` 连续像素字号（em 像素高，0 = 沿用 `scale`；1..=[`crate::metrics::MAX_TEXT_PX`] =
+/// 矢量引擎直接按任意像素高排布与光栅）。wire 面 `px_size` 走 flags bit5 扩展块
+/// （[`FLAG_HAS_TEXT_PX`]，2B LE，非零才落块——旧流逐字节零漂移）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextStyle {
     pub fg: Color,
     pub bg: Option<Color>,
     pub scale: FontSize,
+    /// 连续像素字号：给的是设计像素（随密度换算过的 em），四档 `scale` 也是设计档位。用户的全局
+    /// 字号比例（`Ui::font_scale`）由界面库在量宽与落笔时恰好乘一次，构造时不要自己乘。
+    pub px_size: u16,
+}
+
+impl TextStyle {
+    /// 按四档旧字号构造（透明底，`px_size = 0`）。
+    pub const fn new(fg: Color, scale: FontSize) -> TextStyle {
+        TextStyle { fg, bg: None, scale, px_size: 0 }
+    }
+
+    /// 按连续像素字号构造（em 像素高，`scale` 折到最接近档位作无矢量引擎兜底）。
+    pub const fn px(fg: Color, px_size: u16) -> TextStyle {
+        TextStyle {
+            fg,
+            bg: None,
+            scale: crate::metrics::font_for_em(px_size),
+            px_size,
+        }
+    }
+
+    /// 追加不透明衬底色。
+    pub const fn with_bg(mut self, bg: Color) -> TextStyle {
+        self.bg = Some(bg);
+        self
+    }
 }
 
 /// 文本叶子属性（内联文本——超长 loud）。
@@ -265,6 +294,29 @@ pub struct RowProps {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PadProps {
     pub all: u32,
+}
+
+/// 安全区（像素）：系统栏不让应用画的四边——状态栏高、导航带高等。
+/// 由嵌入方经 [`crate::Ui::set_insets`] 下发，是运行期侧值：**不进 AST、
+/// 不进 wire**（树描述重建不带它，与视口同族）。配方可经
+/// [`crate::Ui::insets`] 读；[`crate::pattern::page`] 按它把顶栏/底栏的
+/// 背景铺进安全区、内容区夹在两栏之间。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Insets {
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub left: u32,
+}
+
+impl Insets {
+    /// 四边全零（无系统栏——老行为）。
+    pub const ZERO: Insets = Insets { top: 0, right: 0, bottom: 0, left: 0 };
+
+    /// 四边是否全零。
+    pub fn is_zero(&self) -> bool {
+        *self == Insets::ZERO
+    }
 }
 
 /// 网格容器属性（GUI-6 §8.1：cols×rows 格 + 格隙 + 十字轴——**cross 在
@@ -410,8 +462,9 @@ pub struct StackProps {
     pub align: StackAlign,
 }
 
-/// 弹性占位叶属性（剩余空间按 flex 权重等分——1 = 与同权兄弟等分；
-/// 0 = 零权重占位。分配语义挂 Phase 2 布局刀，本层纯数据）。
+/// 弹性占位叶属性（Row/Col 的主轴余量按 flex 权重分——1 = 与同权兄弟
+/// 等分；0 = 零权重占位、不参与分配。分配在 layout，规则见
+/// `layout::FlexSplit` 头注；本层纯数据）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpacerProps {
     pub flex: u32,
@@ -1065,10 +1118,14 @@ pub const FLAG_HAS_A11Y: u8 = 1 << 2;
 /// flags bit3 = has_align（cross u8——仅 Col/Row）。
 pub const FLAG_HAS_ALIGN: u8 = 1 << 3;
 /// 刀 3（OH 形）：radius 扩展块位——Rect 圆角（radius>0 ⟺ 块在；0 无块
-/// = V1 流零漂移）。块 = 2B LE，序在 ALIGN 后（扩展块尾）。
+/// = V1 流零漂移）。块 = 2B LE，序在 ALIGN 后。
 pub const FLAG_HAS_RADIUS: u8 = 1 << 4;
-/// flags 已知位掩码（bit4+ → UnknownFlags 拒——绊线改钉 0x10）。
-pub const FLAG_KNOWN: u8 = FLAG_HAS_KEY | FLAG_HAS_SIZE | FLAG_HAS_A11Y | FLAG_HAS_ALIGN | FLAG_HAS_RADIUS;
+/// 显示适配底座第 2 步：连续像素字号扩展块位——Text 的 `px_size`（em 像素高，
+/// 1..=[`crate::metrics::MAX_TEXT_PX`] ⟺ 块在；0 无块 = V1 流零漂移）。块 = 2B LE，序在 RADIUS 后。
+pub const FLAG_HAS_TEXT_PX: u8 = 1 << 5;
+/// flags 已知位掩码（bit6+ → UnknownFlags 拒——绊线改钉 0x40）。
+pub const FLAG_KNOWN: u8 =
+    FLAG_HAS_KEY | FLAG_HAS_SIZE | FLAG_HAS_A11Y | FLAG_HAS_ALIGN | FLAG_HAS_RADIUS | FLAG_HAS_TEXT_PX;
 
 /// size 块/定长域 `Option<u32>` 的 wire 哨兵（「未定」档——与 Rect 的
 /// OPT_NONE 同值同义，GUI-6 起升 pub 单源名）。
@@ -1893,7 +1950,7 @@ fn parse_props(kind: ViewKind, src: &[u8]) -> Result<(Props, usize), AstError> {
             let text = TextBuf::new(&src[1..1 + tlen])
                 .map_err(|_| AstError::TextTooLong { len: tlen })?;
             let used = 1 + tlen + 5 + if bg.is_some() { 3 } else { 0 };
-            Ok((Props::Text(TextProps { style: TextStyle { fg, bg, scale }, text }), used))
+            Ok((Props::Text(TextProps { style: TextStyle { fg, bg, scale, px_size: 0 }, text }), used))
         }
         ViewKind::Col => {
             need(4)?;
@@ -2507,6 +2564,23 @@ pub(crate) fn parse_node(
         }
         pos += 2;
     }
+    // 连续像素字号块（RADIUS 后）：仅 Text 合法；2B LE；0 或超 MAX_TEXT_PX 拒。
+    if flags & FLAG_HAS_TEXT_PX != 0 {
+        if !matches!(kind, ViewKind::Text) {
+            return Err(AstError::UnknownProp { kind, got: FLAG_HAS_TEXT_PX });
+        }
+        if src.len() < pos + 2 {
+            return Err(AstError::Truncated);
+        }
+        let px = u16::from_le_bytes([src[pos], src[pos + 1]]);
+        if px == 0 || px > crate::metrics::MAX_TEXT_PX {
+            return Err(AstError::BadValue { kind, got: px as u32 });
+        }
+        if let Props::Text(p) = &mut props {
+            p.style.px_size = px;
+        }
+        pos += 2;
+    }
     Ok((ViewSpec { kind, key, props }, pos, a11y))
 }
 
@@ -2689,6 +2763,10 @@ fn emit_node(
     if has_radius {
         flags |= FLAG_HAS_RADIUS;
     }
+    let has_text_px = matches!(&n.props, Props::Text(p) if p.style.px_size > 0);
+    if has_text_px {
+        flags |= FLAG_HAS_TEXT_PX;
+    }
     let mut w = 0usize;
     let base = *cursor;
     let seg = &mut out[base..];
@@ -2716,7 +2794,7 @@ fn emit_node(
         w += put_u8(&mut seg[w..], e.role)?;
         w += put_u8(&mut seg[w..], label.len() as u8)?;
         if seg.len() < w + label.len() {
-            return Err(AstError::TooSmall { need: w + label.len(), got: base + seg.len() });
+            return Err(AstError::TooSmall { need: base + w + label.len(), got: base + seg.len() });
         }
         seg[w..w + label.len()].copy_from_slice(label);
         w += label.len();
@@ -2734,6 +2812,12 @@ fn emit_node(
     if has_radius {
         if let Props::Rect(p) = &n.props {
             w += put_u16le(&mut seg[w..], p.radius)?;
+        }
+    }
+    // 连续像素字号块（RADIUS 后；px_size>0 ⟺ 块在）。
+    if has_text_px {
+        if let Props::Text(p) = &n.props {
+            w += put_u16le(&mut seg[w..], p.style.px_size)?;
         }
     }
     w += put_u8(&mut seg[w..], children as u8)?;
@@ -2934,6 +3018,7 @@ fn build_node(
 const BLK_SIZE: u8 = 1;
 const BLK_A11Y: u8 = 2;
 const BLK_ALIGN: u8 = 4;
+const BLK_TEXT_PX: u8 = 16;
 
 /// AST 流构造器：`begin(kind, key, props)` … `end()` 嵌套描述树，child_count
 /// 由 end 回填（占位-补数——与 apply_tree 读位自洽）。首 begin 必须 Root、
@@ -3001,6 +3086,9 @@ impl DescBuilder {
         if self.len == 0 && kind != ViewKind::Root {
             return Err(AstError::BadParent); // 流首必须 Root
         }
+        if self.len > 0 && self.depth == 0 {
+            return Err(AstError::BadParent); // 根已闭合，禁开第二棵顶层树（否则产尾随字节坏流）
+        }
         // Grid 本体先验：kind×props 失配 / 零维（泛型 begin 面新 kind 收紧）
         let (gcols, grows) = match (kind, props) {
             (ViewKind::Grid, Props::Grid(gp)) => {
@@ -3023,6 +3111,11 @@ impl DescBuilder {
         validate_p0_four(kind, props)?;
         validate_p1_last_five(kind, props)?;
         validate_p2_seven(kind, props)?;
+        // 全 41 种 kind×props 配对兜底（覆盖 Root/Rect/Text/Col/Row/Pad/Image/Icon 基础 kind，
+        // 避免写进不匹配的载荷产出截断/错位坏流）。
+        if !crate::kind_matches_props(kind, props) {
+            return Err(AstError::UnknownProp { kind, got: kind_to_u8(kind) });
+        }
         if self.depth > 0 {
             let parent_kind = self.frames[self.depth - 1].kind;
             if kind == ViewKind::Root {
@@ -3216,6 +3309,24 @@ impl DescBuilder {
         Ok(())
     }
 
+    /// 连续像素字号块（2B LE，1..=[`crate::metrics::MAX_TEXT_PX`]——仅 Text 合法）。
+    pub fn text_px(&mut self, px: u16) -> Result<(), AstError> {
+        let (kind, at) = self.block_pre(BLK_TEXT_PX)?;
+        if !matches!(kind, ViewKind::Text) {
+            return Err(AstError::UnknownProp { kind, got: FLAG_HAS_TEXT_PX });
+        }
+        if px == 0 || px > crate::metrics::MAX_TEXT_PX {
+            return Err(AstError::BadValue { kind, got: px as u32 });
+        }
+        let blk = px.to_le_bytes();
+        self.insert_at(at, &blk)?;
+        let f = &mut self.frames[self.depth - 1];
+        f.count_pos += blk.len();
+        f.blocks |= BLK_TEXT_PX;
+        self.buf[f.base + 1] |= FLAG_HAS_TEXT_PX;
+        Ok(())
+    }
+
     /// 闭层（回填 child_count；父层子数 +1）。无层可闭 → BadParent。
     /// 父层子数帽检在**动状态前**（先验拒——失败零半执行：depth 与
     /// child_count 均未动，原地重试幂等；修复轮 finding 17：先减深度
@@ -3258,5 +3369,87 @@ impl DescBuilder {
 impl Default for DescBuilder {
     fn default() -> Self {
         DescBuilder::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Ui;
+    use berry_gfx::cmd::Color;
+
+    /// DescBuilder 闭掉根节点后再 begin 任何顶层节点须拒（否则拼出带尾随字节的坏流）。
+    #[test]
+    fn builder_rejects_second_top_level_node_after_root_closed() {
+        let mut b = DescBuilder::new();
+        b.begin(ViewKind::Root, 0, &Props::Root).unwrap();
+        b.end().unwrap();
+        let len_after_root = b.len();
+        assert_eq!(b.begin(ViewKind::Root, 0, &Props::Root), Err(AstError::BadParent), "second root rejected");
+        assert_eq!(
+            b.begin(
+                ViewKind::Rect,
+                0,
+                &Props::Rect(RectProps { bg: Color { r: 1, g: 2, b: 3 }, w: None, h: None, radius: 0 })
+            ),
+            Err(AstError::BadParent),
+            "top-level sibling after closed root rejected"
+        );
+        assert_eq!(b.len(), len_after_root, "rejected begin must not append bytes");
+    }
+
+    /// DescBuilder::begin 对基础 kind（Root/Rect/Text/Col/Row/Pad/Image/Icon）同样须拒收 kind 与 props 错配。
+    #[test]
+    fn builder_rejects_core_kind_and_props_mismatch() {
+        let mut b = DescBuilder::new();
+        let rect_p = Props::Rect(RectProps { bg: Color { r: 1, g: 2, b: 3 }, w: None, h: None, radius: 0 });
+        assert!(matches!(b.begin(ViewKind::Root, 0, &rect_p), Err(AstError::UnknownProp { kind: ViewKind::Root, .. })));
+        assert!(b.is_empty(), "mismatched root must not write bytes");
+        b.begin(ViewKind::Root, 0, &Props::Root).unwrap();
+        let len_before = b.len();
+        assert!(matches!(b.begin(ViewKind::Rect, 0, &Props::Root), Err(AstError::UnknownProp { kind: ViewKind::Rect, .. })));
+        assert!(matches!(b.begin(ViewKind::Col, 0, &rect_p), Err(AstError::UnknownProp { kind: ViewKind::Col, .. })));
+        assert_eq!(b.len(), len_before, "mismatched child must not write bytes");
+    }
+
+    /// encode_tree 在非根节点写 a11y 块缓冲不足时，TooSmall.need 须包含前置字节偏移 base（恒 > got）。
+    #[test]
+    fn encode_tree_a11y_too_small_reports_full_need_above_got() {
+        let mut ui = Ui::<8>::new(100, 100);
+        let root = ui.root();
+        let r1 = ui
+            .add(
+                root,
+                ViewSpec {
+                    kind: ViewKind::Rect,
+                    key: 0,
+                    props: Props::Rect(RectProps { bg: Color { r: 1, g: 2, b: 3 }, w: Some(10), h: Some(10), radius: 0 }),
+                },
+            )
+            .unwrap();
+        let r2 = ui
+            .add(
+                root,
+                ViewSpec {
+                    kind: ViewKind::Rect,
+                    key: 0,
+                    props: Props::Rect(RectProps { bg: Color { r: 4, g: 5, b: 6 }, w: Some(10), h: Some(10), radius: 0 }),
+                },
+            )
+            .unwrap();
+        let _ = r1;
+        ui.set_a11y(r2, crate::ROLE_BUTTON, b"long-a11y-label-payload").unwrap();
+        let mut full = [0u8; 128];
+        let full_len = ui.encode_desc(&mut full).unwrap();
+        // Truncate right in the middle of r2's a11y label bytes (a few bytes short of full_len).
+        let short_len = full_len - 5;
+        let mut short = [0u8; 128];
+        match ui.encode_desc(&mut short[..short_len]) {
+            Err(AstError::TooSmall { need, got }) => {
+                assert_eq!(got, short_len, "got must equal output buffer length");
+                assert!(need > got, "need ({need}) must exceed got ({got})");
+            }
+            other => panic!("expected TooSmall, got {other:?}"),
+        }
     }
 }

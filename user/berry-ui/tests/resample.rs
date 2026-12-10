@@ -146,3 +146,13 @@ fn target_from_expected_subtracts_latency() {
     assert_eq!(RESAMPLE_MAX_DELTA_MS, 20);
     assert_eq!(RESAMPLE_MAX_PREDICTION_MS, 8);
 }
+
+#[test]
+fn forward_extrapolation_near_u64_max_does_not_overflow() {
+    // 跨度 9ms（帽 = 4.5ms），末采样距 u64::MAX 仅 1ms：last.ts_ns + cap 越 u64::MAX，须饱和不 panic。
+    let t1 = u64::MAX - 10 * MS;
+    let t2 = u64::MAX - MS;
+    let h = [s(t1, 0, 0), s(t2, 90, 0)];
+    let out = resample_to_target(&h, u64::MAX).unwrap();
+    assert_eq!(out, Sample { ts_ns: u64::MAX, x: 100, y: 0 });
+}

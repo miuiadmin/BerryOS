@@ -76,8 +76,17 @@ pub trait Port {
     fn recv_app(&mut self, ch: Handle, buf: &mut [u8], hout: &mut [Handle]) -> AppRecv;
     /// 枚 TRANSFER 右随行别名（K1 I1 ATTACH ack 随行——send 即 take，
     /// 发自持原柄即失通道，故先 dup 后发、原柄仍持）；None = 内核资源
-    /// 面拒绝。
+    /// 复制一个只带 TRANSFER 权的句柄别名（K1 ATTACH ack 随行——svcmgr 借句柄
+    /// 编号记账、不具备读/写/发送能力）。
     fn dup_transfer(&mut self, h: Handle) -> Option<Handle>;
+    /// 复制一份可读可留存的帧缓冲 VMO 副本（wmd 留作卡片缩略图源；默认 None）。
+    fn dup_read_hold(&mut self, _h: Handle) -> Option<Handle> {
+        None
+    }
+    /// 从留存的帧缓冲副本复制一份只读可传递句柄交给桌面壳（默认 None）。
+    fn dup_read_send(&mut self, _h: Handle) -> Option<Handle> {
+        None
+    }
     /// close 一个 handle（属主通道拆除/拒收随行）。
     fn close(&mut self, h: Handle);
     /// 建通道对：`(wmd 侧端, 客户端端)`；None = 内核资源面拒绝（CREATE
@@ -85,6 +94,9 @@ pub trait Port {
     fn channel_create(&mut self) -> Option<(Handle, Handle)>;
     /// 防御面 loud（不可达分支——真实现 = 自陷只死自己；测试 = panic）。
     fn fail(&mut self) -> !;
+    /// 有帽的诊断行出口（建窗/销窗行——GUI 根修第二轮）：真实现打串口；缺省
+    /// 丢弃（host 测试不读串口，要断言行数的测试自覆写记录）。
+    fn trace(&mut self, _line: &str) {}
     /// close 一组 handle（拒收公共出口——默认逐个 [`Port::close`]）。
     fn close_all(&mut self, hs: &[Handle]) {
         for &h in hs {
@@ -102,7 +114,7 @@ mod tests {
 
     use crate::{AppRecv, Port, SendEvtStatus};
     use crate::relay::{self, Domain, RelayOutcome};
-    use crate::table::{WmTable, WMD_BACK_FALLBACK_NS, WM_APPS_MAX, WM_EVT_SUBS_MAX};
+    use crate::table::{WmTable, WMD_BACK_ACKED_NS, WMD_BACK_FALLBACK_NS, WM_APPS_MAX, WM_EVT_SUBS_MAX};
     use berry_guiproto as gp;
     use std::vec::Vec;
 
@@ -133,6 +145,11 @@ mod tests {
         next_dup: u32,
         /// dup 记录面（(原柄, 别名)——attach ack 断言位）。
         dups: Vec<(u32, u32)>,
+        /// 有序动作日志（("send", 句柄) / ("close", 句柄)，按发生序）——断言
+        /// 「先发后关」一类次序契约用（SV-4）。真 ChanPort 向已关句柄发得
+        /// -EBADF 折 Dead，mock 同形：已关句柄上的 send_nowait 回 Dead、不记
+        /// 事件帧。
+        log: Vec<(&'static str, u32)>,
     }
 
     impl MockPort {
@@ -152,6 +169,7 @@ mod tests {
                 dead: Vec::new(),
                 next_dup: 300,
                 dups: Vec::new(),
+                log: Vec::new(),
             }
         }
 
@@ -169,8 +187,22 @@ mod tests {
         fn events_on(&self, ch: u32) -> Vec<&[u8]> {
             self.events.iter().filter(|(h, _)| *h == ch).map(|(_, b)| b.as_slice()).collect()
         }
+
+        /// 动作日志里 `kind` 作用于 `h` 的全部位置（升序）。
+        fn log_pos(&self, kind: &'static str, h: u32) -> Vec<usize> {
+            self.log.iter().enumerate().filter(|(_, (k, x))| *k == kind && *x == h).map(|(i, _)| i).collect()
+        }
     }
 
+    impl MockPort {
+        /// 假复制：发一个新编号，记进 dups（dup_transfer / dup_read_hold / dup_read_send 共用）。
+        fn mock_dup(&mut self, h: u32) -> Option<u32> {
+            let alias = self.next_dup;
+            self.next_dup += 1;
+            self.dups.push((h, alias));
+            Some(alias)
+        }
+    }
     impl Port for MockPort {
         fn now_ns(&mut self) -> u64 {
             self.now
@@ -182,6 +214,10 @@ mod tests {
             self.gifts.push((ch, rep.to_vec(), hs.to_vec()));
         }
         fn send_nowait(&mut self, ch: u32, frame: &[u8]) -> SendEvtStatus {
+            self.log.push(("send", ch));
+            if self.closed.contains(&ch) {
+                return SendEvtStatus::Dead;
+            }
             self.events.push((ch, frame.to_vec()));
             if self.dead.contains(&ch) {
                 SendEvtStatus::Dead
@@ -223,12 +259,16 @@ mod tests {
             }
         }
         fn dup_transfer(&mut self, h: u32) -> Option<u32> {
-            let alias = self.next_dup;
-            self.next_dup += 1;
-            self.dups.push((h, alias));
-            Some(alias)
+            self.mock_dup(h)
+        }
+        fn dup_read_hold(&mut self, h: u32) -> Option<u32> {
+            self.mock_dup(h)
+        }
+        fn dup_read_send(&mut self, h: u32) -> Option<u32> {
+            self.mock_dup(h)
         }
         fn close(&mut self, h: u32) {
+            self.log.push(("close", h));
             self.closed.push(h);
         }
         fn channel_create(&mut self) -> Option<(u32, u32)> {
@@ -446,8 +486,10 @@ mod tests {
 
     // —— 返回路由（③ OP_WM_BACK → WM_EVT_BACK + BACK_ACK/兜底状态机） ——
 
+    /// BACK 投递到焦点窗属主并武装首道兜底；属主 ACK 后槽不清、改武装更长的
+    /// 第二道（SV-3：不再「应答即解除」）。
     #[test]
-    fn back_routes_to_focus_owner_and_ack_releases() {
+    fn back_routes_to_focus_owner_and_ack_rearms_longer_deadline() {
         let (mut t, mut p) = mk_table();
         let (w1, _, _) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false);
         let (w2, _, Some(srv2)) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false)
@@ -464,12 +506,14 @@ mod tests {
         let s = table_get(&mut t, &mut p);
         assert_eq!(s.count, 2);
         assert_eq!(focused_id(&s), Some(w2));
-        // 属主 ACK → 兜底解除；600ms 后 tick 不摘窗。
+        // 属主 ACK：首道 500ms 兜底解除，改武装更长的第二道（SV-3——不再「应答即
+        // 解除」）；600ms 后 tick 不摘窗。
         let mut ack = [0u8; 1];
         let _ = gp::encode_wm_back_ack(&mut ack);
         p.inject(srv2, &ack);
         t.sweep_evt(&mut p);
-        assert!(t.back_deadline().is_none(), "BACK_ACK 解除兜底");
+        let dl = t.back_deadline().expect("ACK 后第二道看门狗仍武装");
+        assert_eq!(dl, p.now_ns() + WMD_BACK_ACKED_NS, "期限 = 应答时刻 + WMD_BACK_ACKED_NS");
         p.step(600);
         let now = p.now_ns();
         t.on_back_tick(&mut p, now);
@@ -477,6 +521,105 @@ mod tests {
         assert_eq!(s.count, 2, "ACK 后窗存活");
         assert_eq!(focused_id(&s), Some(w2));
         assert!(entry(&s, w1).id == w1);
+    }
+
+    /// SV-3：应答之后属主挂住（不销窗、不退出）——第二道期限到点由兜底销窗；
+    /// 期间无关的表变更（别的窗建/销/SET）不解除已应答的槽；重复 ACK 不延长。
+    #[test]
+    fn back_ack_then_owner_hangs_fallback_destroys_at_longer_deadline() {
+        let (mut t, mut p) = mk_table();
+        let (w1, _, _) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false);
+        let (w2, _, Some(srv2)) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false)
+        else {
+            panic!("应建联事件通道")
+        };
+        assert_eq!(back_req(&mut t, &mut p), gp::ST_OK);
+        let mut ack = [0u8; 1];
+        let _ = gp::encode_wm_back_ack(&mut ack);
+        p.inject(srv2, &ack);
+        t.sweep_evt(&mut p);
+        let dl = t.back_deadline().expect("应答后仍武装");
+        // 首道期限（500ms）过了也不摘：已应答的槽按第二道期限算。
+        p.step(WMD_BACK_FALLBACK_NS / MS + 1);
+        let now = p.now_ns();
+        t.on_back_tick(&mut p, now);
+        assert_eq!(table_get(&mut t, &mut p).count, 2, "首道期限过后窗仍在（已应答）");
+        // 无关的表变更：再建一枚窗（bump）——已应答的槽不解除。
+        let (_w3, _, _) = create_win(&mut t, &mut p, gp::WM_LAYER_SYSTEM, 0, 30, false);
+        assert_eq!(t.back_deadline(), Some(dl), "无关表变更不解除已应答的槽");
+        // 重复 ACK：不延长（应答一次就够）。
+        p.step(100);
+        p.inject(srv2, &ack);
+        t.sweep_evt(&mut p);
+        assert_eq!(t.back_deadline(), Some(dl), "重复 ACK 不延长第二道期限");
+        // 到点前 1ms 不摘；到点摘（属主应答后挂住）。
+        let now = dl - 1;
+        p.now = now;
+        t.on_back_tick(&mut p, now);
+        assert_eq!(table_get(&mut t, &mut p).count, 3, "第二道期限未到不摘");
+        p.now = dl;
+        t.on_back_tick(&mut p, dl);
+        let s = table_get(&mut t, &mut p);
+        assert_eq!(s.count, 2, "第二道期限到点：兜底摘 w2");
+        assert!(s.entries[..s.count as usize].iter().all(|e| e.id != w2));
+        assert!(t.back_deadline().is_none(), "销窗后槽清");
+        assert!(p.closed.contains(&srv2), "属主通道关联关闭");
+        assert!(entry(&s, w1).id == w1, "他窗不误伤");
+    }
+
+    /// SV-3：应答之后属主正常退出（自己销窗）——槽清，之后的 tick 不再动作。
+    #[test]
+    fn back_ack_then_owner_exits_clears_slot() {
+        let (mut t, mut p) = mk_table();
+        let (w1, _, _) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false);
+        let (w2, _, Some(srv2)) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false)
+        else {
+            panic!("应建联事件通道")
+        };
+        assert_eq!(back_req(&mut t, &mut p), gp::ST_OK);
+        let mut ack = [0u8; 1];
+        let _ = gp::encode_wm_back_ack(&mut ack);
+        p.inject(srv2, &ack);
+        t.sweep_evt(&mut p);
+        assert!(t.back_deadline().is_some(), "应答后第二道武装");
+        // 属主自己 DESTROY（berry-appwin 的 Back 分支形）→ 目标窗没了 → 槽清。
+        assert_eq!(destroy_req(&mut t, &mut p, w2), gp::ST_OK);
+        assert!(t.back_deadline().is_none(), "目标窗没了槽清");
+        p.step(WMD_BACK_ACKED_NS / MS + 1);
+        let now = p.now_ns();
+        t.on_back_tick(&mut p, now);
+        let s = table_get(&mut t, &mut p);
+        assert_eq!(s.count, 1, "之后 tick 不再动作");
+        assert_eq!(entry(&s, w1).id, w1);
+        assert_eq!(focused_id(&s), Some(w1));
+    }
+
+    /// 返回键被应用在二级页消费（2026-12-05 返回层级）：属主回 BACK_HANDLED——兜底撤掉、窗留着、焦点不动，
+    /// 过了兜底期限也不销窗；没有在途返回时再来一帧无事。
+    #[test]
+    fn back_handled_clears_the_fallback_and_keeps_the_window() {
+        let (mut t, mut p) = mk_table();
+        let (_w1, _, _) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false);
+        let (w2, _, Some(srv2)) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false)
+        else {
+            panic!("应建联事件通道")
+        };
+        assert_eq!(back_req(&mut t, &mut p), gp::ST_OK);
+        assert!(t.back_deadline().is_some(), "投递后兜底在途");
+        let mut done = [0u8; 1];
+        let _ = gp::encode_wm_back_handled(&mut done);
+        p.inject(srv2, &done);
+        t.sweep_evt(&mut p);
+        assert!(t.back_deadline().is_none(), "应用消费了：兜底撤掉");
+        p.step(WMD_BACK_FALLBACK_NS / MS + 1);
+        let now = p.now_ns();
+        t.on_back_tick(&mut p, now);
+        let s = table_get(&mut t, &mut p);
+        assert_eq!(s.count, 2, "两枚窗都还在");
+        assert_eq!(focused_id(&s), Some(w2), "焦点不动");
+        p.inject(srv2, &done);
+        t.sweep_evt(&mut p);
+        assert!(t.back_deadline().is_none(), "没有在途返回时再来一帧：无事");
     }
 
     #[test]
@@ -607,6 +750,32 @@ mod tests {
         t.sweep_evt(&mut p);
     }
 
+    /// §3 R2 对**未应答**槽仍然成立（SV-3 只改了已应答槽的规则）：BACK 之后属主还没
+    /// 应答，任何表变更——这里是别的窗建起来，目标窗自己还在——都解除首道兜底
+    /// （客户端以表变更自证存活），解除后到点也不摘窗。
+    #[test]
+    fn back_unacked_slot_cleared_by_unrelated_table_change() {
+        let (mut t, mut p) = mk_table();
+        let (w1, _, _) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false);
+        let (_w2, _, Some(srv2)) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false)
+        else {
+            panic!("应建联事件通道")
+        };
+        assert_eq!(back_req(&mut t, &mut p), gp::ST_OK);
+        assert!(t.back_deadline().is_some(), "未应答：首道兜底武装");
+        // 无关表变更：再建一枚系统窗（目标窗 w2 原样在表、仍是焦点）。
+        let (_w3, _, _) = create_win(&mut t, &mut p, gp::WM_LAYER_SYSTEM, 0, 30, false);
+        assert!(t.back_deadline().is_none(), "未应答槽：任何表变更即解除");
+        p.step(WMD_BACK_FALLBACK_NS / MS + 1);
+        let now = p.now_ns();
+        t.on_back_tick(&mut p, now);
+        let s = table_get(&mut t, &mut p);
+        assert_eq!(s.count, 3, "解除之后到点不摘任何窗");
+        assert!(s.entries[..s.count as usize].iter().any(|e| e.id == w1));
+        assert!(s.entries[..s.count as usize].iter().any(|e| e.id == _w2));
+        assert!(!p.closed.contains(&srv2), "w2 的属主通道不关");
+    }
+
     // —— 属主事件通道建联/关闭 + 表变更广播 ——
 
     #[test]
@@ -627,6 +796,83 @@ mod tests {
         // DESTROY 关联关闭。
         assert_eq!(destroy_req(&mut t, &mut p, w1), gp::ST_OK);
         assert!(p.closed.contains(&srv));
+    }
+
+    /// SV-4：销窗先通知属主、再关通道。DESTROY（主页键形——启动器经 wm_srv 摘应用
+    /// 的窗）之后，被摘窗的属主事件通道上多出一帧 WM_EVENT_TABLE，携的 version
+    /// 是摘窗之后的表版本（属主据此查表必得「本窗不在表」），然后通道才关。
+    /// 只关不发的旧形里属主收不到任何信号。
+    #[test]
+    fn destroy_notifies_owner_with_new_version_before_closing_channel() {
+        let (mut t, mut p) = mk_table();
+        let (w1, _, Some(srv1)) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false)
+        else {
+            panic!("应建联事件通道")
+        };
+        let (_w2, _, Some(srv2)) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false)
+        else {
+            panic!("应建联事件通道")
+        };
+        let n1 = p.events_on(srv1).len();
+        assert_eq!(destroy_req(&mut t, &mut p, w1), gp::ST_OK);
+        let after = table_get(&mut t, &mut p);
+        assert_eq!(after.count, 1, "w1 已摘");
+        let evts = p.events_on(srv1);
+        assert_eq!(evts.len(), n1 + 1, "被摘窗的属主事件通道多恰一帧（通知先于关闭）");
+        assert_eq!(
+            gp::parse_wm_evt_table(evts[evts.len() - 1]),
+            Some(after.version),
+            "通知帧携摘窗之后的版本——属主查表必得本窗不在表"
+        );
+        assert!(p.closed.contains(&srv1), "通知之后通道关");
+        // 幸存窗的通道照常收到同一版本的广播，且不被关。
+        let last = *p.events_on(srv2).last().expect("幸存窗收广播");
+        assert_eq!(gp::parse_wm_evt_table(last), Some(after.version));
+        assert!(!p.closed.contains(&srv2));
+        // 兜底销窗路（返回键 500ms 无 ACK）同款：属主先收通知、通道后关。
+        assert_eq!(back_req(&mut t, &mut p), gp::ST_OK);
+        let n2 = p.events_on(srv2).len();
+        p.step(WMD_BACK_FALLBACK_NS / MS + 1);
+        let now = p.now_ns();
+        t.on_back_tick(&mut p, now);
+        let after2 = table_get(&mut t, &mut p);
+        assert_eq!(after2.count, 0, "兜底摘 w2");
+        let evts2 = p.events_on(srv2);
+        assert_eq!(evts2.len(), n2 + 1, "兜底销窗也先通知属主");
+        assert_eq!(gp::parse_wm_evt_table(evts2[evts2.len() - 1]), Some(after2.version));
+        assert!(p.closed.contains(&srv2));
+    }
+
+    /// SV-4 的次序契约钉在端口动作日志上：被摘窗的属主通道上，最后一发 send_nowait
+    /// （通知帧）紧挨在 close 之前——真 ChanPort 向已关句柄发得 -EBADF 折 Dead，先关
+    /// 再发的形里通知静默丢失、整条 SV-4 失效而不崩；mock 对已关句柄同形回 Dead
+    /// 且不记事件帧，所以「多恰一帧」与「日志次序」两条断言都能咬住它。
+    #[test]
+    fn destroy_notify_frame_precedes_channel_close_in_port_log() {
+        let (mut t, mut p) = mk_table();
+        let (w1, _, Some(srv1)) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false)
+        else {
+            panic!("应建联事件通道")
+        };
+        let (_w2, _, _) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false);
+        let n1 = p.events_on(srv1).len();
+        let before = p.log.len();
+        assert_eq!(destroy_req(&mut t, &mut p, w1), gp::ST_OK);
+        let after = table_get(&mut t, &mut p);
+        // 本次销窗对 srv1 的动作：恰一帧通知 + 一次关闭，且关闭紧跟在通知之后。
+        let sends = p.log_pos("send", srv1);
+        let closes = p.log_pos("close", srv1);
+        let sends_here: Vec<&usize> = sends.iter().filter(|i| **i >= before).collect();
+        assert_eq!(sends_here.len(), 1, "销窗对属主通道恰发一帧");
+        assert_eq!(closes.len(), 1, "属主通道恰关一次");
+        assert_eq!(sends_here[0] + 1, closes[0], "日志里通知帧紧挨在 close 之前");
+        assert_eq!(p.log[closes[0]], ("close", srv1));
+        // 通知帧内容 = 摘窗之后的表版本；已关句柄上再发回 Dead 且不记帧。
+        let evts = p.events_on(srv1);
+        assert_eq!(evts.len(), n1 + 1);
+        assert_eq!(gp::parse_wm_evt_table(evts[evts.len() - 1]), Some(after.version));
+        assert_eq!(p.send_nowait(srv1, &[0u8; 4]), SendEvtStatus::Dead, "已关句柄回 Dead");
+        assert_eq!(p.events_on(srv1).len(), n1 + 1, "已关句柄上的发送不记帧");
     }
 
     #[test]
@@ -813,7 +1059,11 @@ mod tests {
         t.sweep_evt(&mut p);
         assert_eq!(p.replies.len(), r0, "属主臂 TABLE_GET 零应答");
         assert_eq!(p.closed.len(), c0, "零关闭");
-        assert!(t.back_deadline().is_none(), "BACK_ACK 照常解除兜底");
+        assert_eq!(
+            t.back_deadline(),
+            Some(p.now_ns() + WMD_BACK_ACKED_NS),
+            "BACK_ACK 照常消费：改武装第二道期限（SV-3）"
+        );
     }
 
     // —— TABLE_WAIT 冻结语义钉板（① 波3设计 §9 立法） ——
@@ -842,11 +1092,65 @@ mod tests {
         }
     }
 
+    /// 界面样式：查询回缺省；设置成功把 `WM_EVT_STYLE` 广播给全体属主与订阅者；值没变幂等不广播；
+    /// 表版本不动；畸形请求 ST_BAD。
+    #[test]
+    fn style_query_set_and_broadcast() {
+        let (mut t, mut p) = mk_table();
+        let mut f = [0u8; 16];
+        // 缺省样式随显示密度（800×600 是 5/3），两个比例都是 1000。
+        assert_eq!(t.style(), gp::WmStyle::at_density(gp::Density::FIVE_THIRDS));
+        let n = gp::encode_wm_style_req(&mut f, None).unwrap();
+        let re = wm(&mut t, &mut p, CH_WM, &f[..n]);
+        assert_eq!(gp::parse_wm_style_rep(re.plain.as_ref().unwrap()), Some(Ok(t.style())));
+        // 订阅者与两枚窗的属主。
+        let mut s = [0u8; 8];
+        let ns = gp::encode_wm_subscribe_req(&mut s);
+        let re = wm(&mut t, &mut p, CH_WM, &s[..ns]);
+        assert_eq!(re.gifted.expect("SUBSCRIBE gift").0, vec![gp::ST_OK]);
+        let sub_srv = p.created[0].0;
+        let (_w1, _, Some(srv1)) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false) else {
+            panic!("应建联事件通道")
+        };
+        let (_w2, _, Some(srv2)) = create_win(&mut t, &mut p, gp::WM_LAYER_APP, 0, 600, false) else {
+            panic!("应建联事件通道")
+        };
+        let seen = |p: &MockPort| (p.events_on(srv1).len(), p.events_on(srv2).len(), p.events_on(sub_srv).len());
+        let before = seen(&p);
+        let ver = table_get(&mut t, &mut p).version;
+        let style = gp::WmStyle { dark: true, density_num: 18, density_den: 5, font_permille: 1300, radius_permille: 500 };
+        let n = gp::encode_wm_style_req(&mut f, Some(&style)).unwrap();
+        assert_eq!(n, gp::WM_STYLE_SET_REQ_LEN);
+        assert_eq!(re_st(&wm(&mut t, &mut p, CH_WM, &f[..n])), gp::ST_OK);
+        assert_eq!(t.style(), style);
+        assert_eq!(seen(&p), (before.0 + 1, before.1 + 1, before.2 + 1), "one style frame reaches every owner and subscriber");
+        for ev in [p.events_on(srv1)[before.0], p.events_on(srv2)[before.1], p.events_on(sub_srv)[before.2]] {
+            assert_eq!(gp::parse_wm_evt(ev), Some(gp::WmEvt::Style(style)));
+        }
+        assert_eq!(table_get(&mut t, &mut p).version, ver, "a style change does not bump the table version");
+        // 幂等：同值重设答 OK、不广播；查询回新值。
+        assert_eq!(re_st(&wm(&mut t, &mut p, CH_WM, &f[..n])), gp::ST_OK);
+        assert_eq!(seen(&p), (before.0 + 1, before.1 + 1, before.2 + 1));
+        let n = gp::encode_wm_style_req(&mut f, None).unwrap();
+        let re = wm(&mut t, &mut p, CH_WM, &f[..n]);
+        assert_eq!(gp::parse_wm_style_rep(re.plain.as_ref().unwrap()), Some(Ok(style)));
+        // 畸形：短帧、未知动作、越界的比例。
+        let n = gp::encode_wm_style_req(&mut f, Some(&style)).unwrap();
+        assert_eq!(re_st(&wm(&mut t, &mut p, CH_WM, &f[..n - 1])), gp::ST_BAD, "a set is exactly 13 bytes");
+        let mut bad = f;
+        bad[1] = 7;
+        assert_eq!(re_st(&wm(&mut t, &mut p, CH_WM, &bad[..n])), gp::ST_BAD, "unknown action");
+        bad = f;
+        bad[9..11].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(re_st(&wm(&mut t, &mut p, CH_WM, &bad[..n])), gp::ST_BAD, "font scale out of range");
+        assert_eq!(t.style(), style, "rejected requests leave the style alone");
+    }
+
     #[test]
     fn unknown_wm_op_still_bad() {
         let (mut t, mut p) = mk_table();
         let mut f = [0u8; 8];
-        f[0] = 0x6B; // 未定形 wm op（K1 I1 后 0x69/0x6A 已定形——真未定形带后移）
+        f[0] = 0x72; // 未定形 wm op（0x6D SNAPSHOT / 0x6E INSETS / 0x6F BAR_STYLE / 0x70 SCROLL_TOP / 0x71 STYLE 已定形——真未定形带后移）
         assert_eq!(re_st(&wm(&mut t, &mut p, CH_WM, &f)), gp::ST_BAD);
         // TABLE_WAIT 保留位不拒（前向兼容锚）——version ≠ last_seen 即答快照。
         f[0] = gp::OP_WM_TABLE_WAIT;
@@ -1082,5 +1386,73 @@ mod tests {
         assert_eq!(rs.drain(&mut rio, Domain::Present, relay::mock::CLI), relay::DrainStale::Still);
         assert_eq!(destroy_req(&mut t, &mut p, w1), gp::ST_OK);
         assert_eq!(table_get(&mut t, &mut p).count, 0);
+    }
+
+    #[test]
+    fn snapshot_captures_latest_frame_enforces_shell_gate_and_closes_on_destroy() {
+        let mut t = WmTable::new(1080, 1920, 1);
+        t.set_control_channel(CH_WM);
+        let mut p = MockPort::new();
+        // Attach a shell channel (ch_shell) and two app channels (ch_a, ch_b).
+        let (ch_shell, ch_a, ch_b) = (101u32, 102u32, 103u32);
+        let mut req = [0u8; 8];
+        let n = gp::encode_wm_attach_role_req(&mut req, gp::WM_ROLE_SHELL).unwrap();
+        t.attach_role_dispatch(&mut p, CH_WM, &req[..n], &[ch_shell]);
+        let n = gp::encode_wm_attach_role_req(&mut req, gp::WM_ROLE_APP).unwrap();
+        t.attach_role_dispatch(&mut p, CH_WM, &req[..n], &[ch_a]);
+        let sid_a = gp::parse_wm_attach_role_rep(&p.gifts.last().unwrap().1).unwrap().unwrap();
+        t.attach_role_dispatch(&mut p, CH_WM, &req[..n], &[ch_b]);
+
+        // App A creates a window.
+        let creq = gp::WmCreateReq {
+            layer: gp::WM_LAYER_APP,
+            flags: 0,
+            parent: 0,
+            group: 0,
+            x: 0,
+            y: 117,
+            w: 1080,
+            h: 1668,
+        };
+        let mut cbuf = [0u8; gp::WM_REQ_MAX];
+        let cn = gp::encode_wm_create_req(&mut cbuf, &creq).unwrap();
+        t.handle_wm(&mut p, ch_a, &cbuf[..cn], &[]);
+        let wid_a = gp::parse_wm_create_ack(&p.gifts.last().unwrap().1).unwrap();
+
+        // Before any SUBMIT: shell gets has_frame=false, zero handles.
+        let mut sreq = [0u8; gp::WM_SNAP_REQ_LEN];
+        let sn = gp::encode_wm_snap_req(&mut sreq, sid_a).unwrap();
+        p.replies.clear();
+        p.gifts.clear();
+        t.handle_wm(&mut p, ch_shell, &sreq[..sn], &[]);
+        let rep0 = gp::parse_wm_snap_rep(&p.replies.last().unwrap().1).unwrap().unwrap();
+        assert_eq!((rep0.wid, rep0.has_frame, rep0.visible), (wid_a, false, true));
+
+        // App A submits frame VMO 700, then replaces it with frame VMO 701 -> first hold is closed.
+        t.record_frame(&mut p, ch_a, wid_a as u32, 700);
+        let hold1 = p.dups.last().unwrap().1;
+        t.record_frame(&mut p, ch_a, wid_a as u32, 701);
+        let hold2 = p.dups.last().unwrap().1;
+        assert!(p.closed.contains(&hold1), "previous frame handle closed on replacement");
+
+        // Shell queries snapshot -> receives WmSnapRep with has_frame=true and 1 dup handle.
+        p.gifts.clear();
+        t.handle_wm(&mut p, ch_shell, &sreq[..sn], &[]);
+        let (rch, ref rbuf, ref rhs) = p.gifts.last().unwrap();
+        assert_eq!(*rch, ch_shell);
+        assert_eq!(rhs.len(), 1);
+        let rep1 = gp::parse_wm_snap_rep(rbuf).unwrap().unwrap();
+        assert_eq!((rep1.wid, rep1.x, rep1.y, rep1.w, rep1.h, rep1.has_frame), (wid_a, 0, 117, 1080, 1668, true));
+
+        // Another app (ch_b) is rejected with ST_BAD.
+        p.replies.clear();
+        t.handle_wm(&mut p, ch_b, &sreq[..sn], &[]);
+        assert_eq!(p.replies.last().unwrap().1, vec![gp::ST_BAD]);
+
+        // Destroying the window closes hold2.
+        let mut dbuf = [0u8; 8];
+        let dn = gp::encode_wm_destroy_req(&mut dbuf, wid_a);
+        t.handle_wm(&mut p, ch_a, &dbuf[..dn], &[]);
+        assert!(p.closed.contains(&hold2), "retained frame handle closed on window destroy");
     }
 }

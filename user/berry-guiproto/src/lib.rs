@@ -58,6 +58,391 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod insets;
+pub mod ltpo;
+
+// ---------- 显示模型（2026-12-03 横屏适配；接管 2026-11-29 的两档判据）----------
+//
+// 两类显示。**真机档**：短边不少于 [`PHONE_MIN_SHORT`] 像素的面板——1080×1920 的竖屏与翻转
+// 成 1920×1080 的横屏是同一块三倍密度面板，密度都是 [`PHONE_DENSITY`]。**调试档**：800×600
+// 一类的低分窗口，密度 1，几何冻结在旧值（只给开发调试窗口与软件模拟门用）。
+// 此前的判据是「宽 ≥ 600 且高 ≥ 1800 才是大档」，横屏 16:9 被判进调试档：密度 1、状态栏与
+// 导航带各 44 像素、桌面图标 56 像素，在 1080P 的屏上整套界面只有竖屏的三分之一大，导航键
+// 还挤在带顶上（owner 2026-12-03 指出的横屏缺陷）。
+//
+// 真机档里朝向决定系统栏的几何。竖屏：状态栏 39vp、导航带 45vp（owner 定的现行值）。横屏：
+// 状态栏 24vp、导航带 40vp——iOS 与 Android 横屏的通行值，横屏的竖向空间只剩 360vp。导航键
+// 两个朝向同尺寸（32vp），三键水平居中。
+//
+// 启动器（建带窗、桌面建树）、guifbd（兼容档带几何）、八个应用（字体档与组件密度）、
+// berry-ui 的手指闲散都从这里取数：全树判档的唯一一处。按**显示尺寸**算，不按视口：应用
+// 的视口是内容带。
+
+/// 真机档的短边下限（像素）：1080P 一类面板的短边是 1080（行距对齐后 1088）。
+pub const PHONE_MIN_SHORT: u32 = 960;
+/// 真机档密度（每 vp 的像素数）。
+pub const PHONE_DENSITY: u32 = 3;
+/// 竖屏状态栏高（vp）。
+pub const STATUS_VP_PORTRAIT: u32 = 39;
+/// 横屏状态栏高（vp）。
+pub const STATUS_VP_LANDSCAPE: u32 = 24;
+/// 竖屏导航带高（vp）。
+pub const NAV_VP_PORTRAIT: u32 = 45;
+/// 横屏导航带高（vp）。
+pub const NAV_VP_LANDSCAPE: u32 = 40;
+/// 导航键边长（vp；两个朝向同值）。
+pub const NAV_KEY_VP: u32 = 32;
+/// 三键的节距（像素）：键面 96 加键间 176。
+pub const NAV_PITCH_PX: u32 = 272;
+/// 调试档状态栏高（像素；冻结值）。
+pub const DEBUG_STATUS_H: u32 = 44;
+/// 调试档导航带高（像素；冻结值）。
+pub const DEBUG_NAV_H: u32 = 44;
+/// 调试档导航键边长与键间（像素；冻结值）。
+pub const DEBUG_NAV_KEY_PX: u32 = 44;
+pub const DEBUG_NAV_GAP_PX: u32 = 76;
+/// 窗口尺寸类的两道门（dp）：宽或高不足 600 是紧凑，600 到 839 是中等，840 起是展开——
+/// Material 3 窗口尺寸类的通行分法。按逻辑宽高算，与朝向无关：手机竖屏是「宽紧凑、高中等」，
+/// 翻转成横屏是「宽中等、高紧凑」。
+pub const SIZE_CLASS_MEDIUM_DP: u32 = 600;
+pub const SIZE_CLASS_EXPANDED_DP: u32 = 840;
+
+/// 窗口尺寸类（按逻辑宽或逻辑高各判一次）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeClass {
+    Compact,
+    Medium,
+    Expanded,
+}
+
+/// 一边的逻辑长度（dp）落在哪一档。
+pub const fn size_class_for_dp(dp: u32) -> SizeClass {
+    if dp >= SIZE_CLASS_EXPANDED_DP {
+        SizeClass::Expanded
+    } else if dp >= SIZE_CLASS_MEDIUM_DP {
+        SizeClass::Medium
+    } else {
+        SizeClass::Compact
+    }
+}
+
+/// 有理数显示密度（每 dp/vp 对应的物理像素数 = `num / den`，恒最简正分数，零浮点）。
+///
+/// 夹在 `[1/2, 6/1]` 之间：覆盖 0.5× 极小调试窗到 4K 加 150% 老人机大档。
+/// 例：1080P = 3/1、1440P = 4/1、720P = 2/1、800×600 = 5/3、1080P 加 120% 显示比例 = 18/5。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Density {
+    pub num: u16,
+    pub den: u16,
+}
+
+const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    if a == 0 { 1 } else { a }
+}
+
+impl Density {
+    pub const MIN: Density = Density { num: 1, den: 2 };
+    pub const ONE: Density = Density { num: 1, den: 1 };
+    pub const THREE_HALVES: Density = Density { num: 3, den: 2 };
+    pub const FIVE_THIRDS: Density = Density { num: 5, den: 3 };
+    pub const TWO: Density = Density { num: 2, den: 1 };
+    pub const THREE: Density = Density { num: 3, den: 1 };
+    pub const FOUR: Density = Density { num: 4, den: 1 };
+    pub const MAX: Density = Density { num: 6, den: 1 };
+
+    /// 构造并约分至最简，夹在 `[MIN, MAX]`；零分子或零分母保守回退 `ONE`。
+    pub const fn new(num: u16, den: u16) -> Density {
+        if num == 0 || den == 0 {
+            return Density::ONE;
+        }
+        let n = num as u64;
+        let d = den as u64;
+        if n * 2 < d {
+            return Density::MIN;
+        }
+        if n > d * 6 {
+            return Density::MAX;
+        }
+        let g = gcd_u64(n, d);
+        Density { num: (n / g) as u16, den: (d / g) as u16 }
+    }
+
+    /// 整数密度（夹在 1..=6）。
+    pub const fn from_int(n: u32) -> Density {
+        let c = if n < 1 { 1 } else if n > 6 { 6 } else { n };
+        Density { num: c as u16, den: 1 }
+    }
+
+    /// 面板声明的每英寸像素数 → 密度 = `dpi / 160` 四舍五入到八分之一（对齐 Android 密度桶）。
+    pub const fn from_dpi(dpi: u32) -> Density {
+        if dpi == 0 {
+            return Density::ONE;
+        }
+        let mut eighths = ((dpi as u64) * 8 + 80) / 160;
+        if eighths < 4 {
+            eighths = 4;
+        }
+        if eighths > 48 {
+            eighths = 48;
+        }
+        Density::new(eighths as u16, 8)
+    }
+
+    /// 未声明 DPI 时按短边折算（手机基准短边 360dp），四舍五入到十二分之一：
+    /// 600 → 5/3（480×360dp）、720 → 2、1080 与行距对齐的 1088 → 3、1440 → 4。
+    pub const fn from_short_side(short_px: u32) -> Density {
+        if short_px == 0 {
+            return Density::ONE;
+        }
+        let mut twelfths = ((short_px as u64) * 12 + 180) / 360;
+        if twelfths < 6 {
+            twelfths = 6;
+        }
+        if twelfths > 72 {
+            twelfths = 72;
+        }
+        Density::new(twelfths as u16, 12)
+    }
+
+    /// 乘上用户显示比例（千分比，1000 = 100%，800..=1400 对应紧凑到老人机大档），
+    /// 约分后仍落在 `[MIN, MAX]`；若约分后越出 u16 则量化到二十四分之一。
+    pub const fn scale_permille(self, permille: u32) -> Density {
+        if permille == 0 {
+            return Density::MIN;
+        }
+        let n = (self.num as u64) * (permille as u64);
+        let d = (self.den as u64) * 1000;
+        if n * 2 < d {
+            return Density::MIN;
+        }
+        if n > d * 6 {
+            return Density::MAX;
+        }
+        let g = gcd_u64(n, d);
+        let (rn, rd) = (n / g, d / g);
+        if rn <= u16::MAX as u64 && rd <= u16::MAX as u64 {
+            Density { num: rn as u16, den: rd as u16 }
+        } else {
+            let t = (n * 24 + d / 2) / d;
+            Density::new(t as u16, 24)
+        }
+    }
+
+    /// 逻辑单位（vp/dp）→ 物理像素（四舍五入，饱和 u32；整数密度下与手乘逐值相同）。
+    pub const fn vp(self, v: u32) -> u32 {
+        let d = self.den as u64;
+        let q = ((v as u64) * (self.num as u64) + d / 2) / d;
+        if q > u32::MAX as u64 { u32::MAX } else { q as u32 }
+    }
+
+    /// 带符号逻辑单位 → 带符号物理像素（向零对称四舍五入，饱和 i32）。
+    pub const fn vp_i32(self, v: i32) -> i32 {
+        let neg = v < 0;
+        let mag = v.unsigned_abs();
+        let d = self.den as u64;
+        let q = ((mag as u64) * (self.num as u64) + d / 2) / d;
+        if neg {
+            if q >= 0x8000_0000 { i32::MIN } else { -(q as i32) }
+        } else if q >= i32::MAX as u64 {
+            i32::MAX
+        } else {
+            q as i32
+        }
+    }
+
+    /// 分数个逻辑单位 → 物理像素：`round(num × 密度 / den)`，与 [`Density::vp`] 同一取整（`vp(v)` 即
+    /// `vp_ratio(v, 1)`）。`den` 给 0 按 1 算。
+    pub const fn vp_ratio(self, num: u32, den: u32) -> u32 {
+        let den = if den == 0 { 1 } else { den };
+        let n = self.den as u64 * den as u64;
+        let q = ((num as u64) * (self.num as u64) + n / 2) / n;
+        if q > u32::MAX as u64 { u32::MAX } else { q as u32 }
+    }
+
+    /// 3 倍屏上的像素基数 → 本密度的像素（`d == 3/1` 时精确等于原值）。现役界面的尺寸多以 3 倍屏
+    /// 像素记录（四档字号的 em 是 14、28、42、34，栏高是 168 一类）；应用要从「3 倍屏挑档」改成
+    /// 按密度连续取值时用它：`Density::vp` 只收整 vp，34 这样的数先除成 11vp 就丢精度了。
+    pub const fn px3(self, v: u32) -> u32 {
+        self.vp_ratio(v, 3)
+    }
+
+    /// `self` 是 `base` 的几倍（`self / base`，约分后仍夹在 `[MIN, MAX]`）：界面样式里的密度除以面板的
+    /// 基准密度就是用户的显示比例。组件仍按 1 倍量尺寸的界面（启动器）只取这个倍率当密度——显示比例
+    /// 100% 时恰是 1 倍，与从前逐值相同。`base` 是手造的零密度（分子或分母为 0）时按 1 倍算。
+    pub const fn ratio_over(self, base: Density) -> Density {
+        let base = if base.num == 0 || base.den == 0 { Density::ONE } else { base };
+        let n = (self.num as u32) * (base.den as u32);
+        let d = (self.den as u32) * (base.num as u32);
+        // 分子分母各自夹到 u16：密度不超过 6、分母不过千出头，乘积远在界内，夹只为 const 里不溢出。
+        let n = if n > u16::MAX as u32 { u16::MAX as u32 } else { n };
+        let d = if d > u16::MAX as u32 { u16::MAX as u32 } else { d };
+        Density::new(n as u16, if d == 0 { 1 } else { d as u16 })
+    }
+
+    /// `self` 相对 `base` 的千分比（四舍五入）——[`Density::ratio_over`] 的百分数形。设置应用的滑杆按
+    /// 5% 一步，从窗口管理器下发的样式里读回显示比例时用它。手造的零密度：`base` 是就按 1 倍算，`self`
+    /// 是就得 1000。
+    pub const fn permille_over(self, base: Density) -> u32 {
+        if self.den == 0 {
+            return 1000; // 自己是零密度：当作没缩放
+        }
+        let base = if base.num == 0 || base.den == 0 { Density::ONE } else { base };
+        let n = (self.num as u64) * (base.den as u64) * 1000;
+        let d = (self.den as u64) * (base.num as u64);
+        ((n + d / 2) / d) as u32
+    }
+
+    /// 物理像素 → 逻辑单位（四舍五入，饱和 u32）。
+    pub const fn px_to_dp(self, px: u32) -> u32 {
+        let n = self.num as u64;
+        let q = ((px as u64) * (self.den as u64) + n / 2) / n;
+        if q > u32::MAX as u64 { u32::MAX } else { q as u32 }
+    }
+
+    /// 最近的整数档（至少 1）。
+    pub const fn round_int(self) -> u32 {
+        let q = (self.num as u32 + self.den as u32 / 2) / self.den as u32;
+        if q < 1 { 1 } else { q }
+    }
+
+    /// Q8 定点表示（`density × 256` 四舍五入）。
+    pub const fn as_x256(self) -> u32 {
+        let d = self.den as u64;
+        (((self.num as u64) * 256 + d / 2) / d) as u32
+    }
+}
+
+impl core::cmp::PartialOrd for Density {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl core::cmp::Ord for Density {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        ((self.num as u64) * (other.den as u64)).cmp(&((other.num as u64) * (self.den as u64)))
+    }
+}
+
+impl core::fmt::Display for Density {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.den == 1 {
+            write!(f, "{}", self.num)
+        } else {
+            write!(f, "{}/{}", self.num, self.den)
+        }
+    }
+}
+
+/// 显示规格：由显示尺寸算出的全部档位量（纯数据，`const` 可算）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplaySpec {
+    /// 显示宽、高（像素）。
+    pub w: u32,
+    pub h: u32,
+    /// 有理数密度（每 vp/dp 的像素数）：1080P = 3/1、1440P = 4/1、800×600 统一模型 = 5/3（过渡调试档 1/1）。
+    pub density: Density,
+    /// 是不是横屏（宽大于高）。
+    pub landscape: bool,
+    /// 是不是真机档（过渡标记：为真时系统栏与桌面走密度公式；为假时沿用调试档冻结像素）。
+    pub phone: bool,
+}
+
+impl DisplaySpec {
+    /// 逻辑宽（dp）。
+    pub const fn dp_w(&self) -> u32 {
+        self.density.px_to_dp(self.w)
+    }
+
+    /// 逻辑高（dp）。
+    pub const fn dp_h(&self) -> u32 {
+        self.density.px_to_dp(self.h)
+    }
+
+    /// 宽的尺寸类。
+    pub const fn width_class(&self) -> SizeClass {
+        size_class_for_dp(self.dp_w())
+    }
+
+    /// 高的尺寸类。
+    pub const fn height_class(&self) -> SizeClass {
+        size_class_for_dp(self.dp_h())
+    }
+
+    /// 状态栏高（像素）：竖屏 39vp、横屏 24vp 乘有理数密度。
+    pub const fn status_h(&self) -> u32 {
+        self.density.vp(if self.landscape { STATUS_VP_LANDSCAPE } else { STATUS_VP_PORTRAIT })
+    }
+
+    /// 导航带高（像素）：竖屏 45vp、横屏 40vp 乘有理数密度。
+    pub const fn nav_h(&self) -> u32 {
+        self.density.vp(if self.landscape { NAV_VP_LANDSCAPE } else { NAV_VP_PORTRAIT })
+    }
+
+    /// 导航键边长（像素）：32vp 乘有理数密度。
+    pub const fn nav_key_px(&self) -> u32 {
+        self.density.vp(NAV_KEY_VP)
+    }
+
+    /// 导航键之间的缝（像素）：按 3× 下的 272 节距随密度等比缩放，密度 3 时恰得 272 − 96 = 176。
+    pub const fn nav_gap_px(&self) -> u32 {
+        let d3 = (self.density.den as u64) * 3;
+        let pitch = ((NAV_PITCH_PX as u64) * (self.density.num as u64) + d3 / 2) / d3;
+        (pitch as u32).saturating_sub(self.nav_key_px())
+    }
+}
+
+/// 统一显示模型（无调试档特例）：按可选 DPI 或短边 360dp 折算基准密度，再乘用户显示比例千分比
+/// （1000 = 100%）。任何显示尺寸都走同一套公式。
+pub const fn display_spec_for(w: u32, h: u32, dpi: Option<u32>, dscale_permille: u32) -> DisplaySpec {
+    let short = if w < h { w } else { h };
+    let base = match dpi {
+        Some(d) => Density::from_dpi(d),
+        None => Density::from_short_side(short),
+    };
+    display_spec_at(w, h, base.scale_permille(dscale_permille))
+}
+
+/// 按给定的（有效）显示密度建显示规格：密度取自界面样式（[`WmStyle`]，已含用户的显示比例）的
+/// 消费面用它——[`display_spec`] 等价于密度取基准值的这一形。
+pub const fn display_spec_at(w: u32, h: u32, density: Density) -> DisplaySpec {
+    DisplaySpec { w, h, density: Density::new(density.num, density.den), landscape: w > h, phone: true }
+}
+
+/// 显示尺寸 `(w, h)` 的显示规格——全树档位量的唯一出处（调试档已取消：所有显示尺寸一律走
+/// `display_spec_for(w, h, None, 1000)` 统一有理数密度公式——800×600 得 5/3 即 480×360dp，
+/// 1080P 横竖屏得 3/1，1440P 得 4/1）。
+pub const fn display_spec(w: u32, h: u32) -> DisplaySpec {
+    display_spec_for(w, h, None, 1000)
+}
+
+/// 历史二值档位投影（密度 ≥ 2× 为真——720P/1080P/1280×800/1440P 为真，800×600 为假，
+/// 供尚未迁令牌的应用挑大号字体档；新代码直接用 [`display_spec`] 的有理数密度与尺寸类）。
+pub const fn big_tier(w: u32, h: u32) -> bool {
+    let d = display_spec(w, h).density;
+    (d.num as u32) >= (d.den as u32) * 2
+}
+
+/// 显示尺寸 `(w, h)` 的有理数密度（每 vp/dp 的像素数）。
+pub const fn density(w: u32, h: u32) -> Density {
+    display_spec(w, h).density
+}
+
+/// 显示尺寸 `(w, h)` 的状态栏高（像素）。
+pub const fn status_bar_h(w: u32, h: u32) -> u32 {
+    display_spec(w, h).status_h()
+}
+
+/// 显示尺寸 `(w, h)` 的导航带高（像素）。
+pub const fn nav_bar_h(w: u32, h: u32) -> u32 {
+    display_spec(w, h).nav_h()
+}
+
 // ---------- op 表（三域）----------
 
 /// present 域：能力/版本/格式协商（per-interface version，Wayland 先例）。
@@ -130,6 +515,57 @@ pub const OP_WM_BACK: u8 = 0x67;
 /// 授权面（谁可注入）执法在 inputd 服务端。
 pub const OP_INPUT_INJECT: u8 = 0x22;
 
+/// 应用通知宿主（启动器）请求。两种键两种帧长，按键分家：
+///
+/// - 键 1 [`HOST_NOTIFY_TZ`]：`[op][key][value i16 小端]`（恰 4B）。
+/// - 键 2 [`HOST_NOTIFY_LOCALE`]：`[op][key][hour][lang][region ×2][zone][保留 = 0]`（恰 8B，
+///   见 [`HostLocaleNotify`]）。
+/// - 键 3 [`HOST_NOTIFY_RECENTS`]：`[op][key][style 0/1][0]`（恰 4B——2026-12-03 卡片多任务的排布）。
+///
+/// 走应用与启动器之间的输入通道——那条通道是应用能主动对启动器说话的唯一现成面（此前只有
+/// INPUT_POLL 一种请求，按首字节分 op、再按第二字节分键）。不走文件的理由是结构性的：fs
+/// 服务那条通道全系统共用、同一时刻只许一个读者（两个读者 = 应答互劫，svcmgr 的「唯一活跃
+/// 客户」纪律），启动器在应用相位不碰 fs（2026-11-29 时区刀第一版让启动器关掉设置后读文件，
+/// 云桌面数据盘的拷贝上每次必卡 90 秒）。
+pub const OP_HOST_NOTIFY: u8 = 0x23;
+
+/// [`OP_HOST_NOTIFY`] 的键：时区偏移（分钟，东正西负；值域单源在 berry-ui 的 `time` 模块）。
+/// 2026-11-29 到 2026-12-03 之间设置应用报这一个键；此后时区由地区定出，改报
+/// [`HOST_NOTIFY_LOCALE`]——这一个键照旧认（协议只增不改）。
+pub const HOST_NOTIFY_TZ: u8 = 1;
+
+/// [`OP_HOST_NOTIFY`] 的键：语言与地区（2026-12-03 桌面三件）。值是定长 8 字节的
+/// [`HostLocaleNotify`]。
+pub const HOST_NOTIFY_LOCALE: u8 = 2;
+/// [`OP_HOST_NOTIFY`] 的键：多任务卡片排布（0 卡片堆叠、1 悬浮卡片——2026-12-04 起对调；4 字节 `[op][3][style][0]`）。
+pub const HOST_NOTIFY_RECENTS: u8 = 3;
+
+/// [`HostLocaleNotify`] 的帧长（含 op 与键）。
+pub const HOST_LOCALE_NOTIFY_LEN: usize = 8;
+
+/// [`HostLocaleNotify::lang`]：简体中文。
+pub const HOST_LANG_ZH_HANS: u8 = 0;
+/// [`HostLocaleNotify::lang`]：英文。
+pub const HOST_LANG_EN: u8 = 1;
+
+/// [`HOST_NOTIFY_LOCALE`] 的值。启动器收到后按它重排状态栏的时刻（上下午字样、十二或
+/// 二十四小时制）与桌面的文案；规范形与值域单源在 `berry-prefs`（设置文件的九键），这里
+/// 只管线上的字节。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostLocaleNotify {
+    /// 时间制那一项：0 自动、1 十二小时制、2 二十四小时制。
+    pub hour: u8,
+    /// 界面语言：[`HOST_LANG_ZH_HANS`] 或 [`HOST_LANG_EN`]。
+    pub lang: u8,
+    /// 地区代码：ISO 3166-1 alpha-2，两个大写 ASCII 字母。
+    pub region: [u8; 2],
+    /// 地区内时区覆盖在该地区名下的序号；[`HOST_ZONE_DEFAULT`] = 不覆盖（取地区的默认时区）。
+    pub zone: u8,
+}
+
+/// [`HostLocaleNotify::zone`]：不覆盖时区。
+pub const HOST_ZONE_DEFAULT: u8 = 255;
+
 /// 窗口层：服务层（软键盘 softime 等——压 SYSTEM 之上、独立合成带）。
 pub const WM_LAYER_SERVICE: u8 = 2;
 
@@ -186,6 +622,87 @@ pub const OP_WM_ATTACH: u8 = 0x69;
 /// handle 值（wmd 命名空间——内核 handle 表按进程私有、随行迁移必重编号，
 /// 跨进程 id 不互通；寻址合同细面见 wmd 侧实现注）。
 pub const OP_WM_DETACH: u8 = 0x6A;
+/// wm 域：带角色的 per-app 通道挂接（GUI 根修 svc 车道——add-only；随行语义
+/// 同 0x69：对端 srv 端随帧迁入 apps 表，应答走新通道）。请求恰 2B
+/// `[op][role u8]` + 随行恰 1 handle；应答 4B `[st=0][session u16 LE][r]` +
+/// 随行恰 1 handle（wmd 自持 srv 端的 TRANSFER 别名，同 0x69）。`session` 是
+/// wmd 签发的会话号（1..=0xFFFF，跳 0）——跨进程 handle 值不互通，会话号是
+/// 控制面（[`OP_WM_SESSION`]）寻址该通道的唯一合法键。角色决定该通道所建
+/// 窗的归类：[`WM_ROLE_SHELL`] 建的窗在快照里带 [`WM_WIN_F_DESKTOP`]。
+/// 只在控制通道受理（[`wm_op_control_only`]）——app 通道发来 ST_BAD。
+pub const OP_WM_ATTACH_ROLE: u8 = 0x6B;
+/// wm 域：按会话号查窗与前台化（控制通道发，零随行——svcmgr 用）。请求 8B
+/// `[op][r][session u16 LE][act u8][r16]`；`act` = [`WM_SESSION_QUERY`] 只查
+/// 不动表、[`WM_SESSION_SHOW`] 把该会话最上一枚自有窗露出来（隐藏则取消
+/// 隐藏并聚焦——v1 单可见应用：其余可见的非桌面 APP 层窗随之收起）。应答
+/// 会话在册 = 4B `[st=0][n_wins u8][n_vis u8][r]`（`n_wins` = 该会话名下窗
+/// 数、`n_vis` = 其中可见窗数，动作之后取值）；会话号不认识 = 1B ST_NOENT
+/// （烘焙线：非 OK 恒 1B）。畸形帧 1B ST_BAD。
+pub const OP_WM_SESSION: u8 = 0x6C;
+/// wm 域：按会话号取最上一枚应用窗的元信息与最近一帧缓冲的只读 VMO 句柄（2026-12-03 卡片
+/// 多任务，桌面壳或控制通道可发，普通应用通道 ST_BAD）。请求 4B `[op][sid u16 LE][0]`；
+/// 应答 18B [`WmSnapRep`]（`has_frame` 为真时随行恰 1 只读 VMO 句柄）；会话无窗 = 1B ST_NOENT。
+pub const OP_WM_SNAPSHOT: u8 = 0x6D;
+
+/// wm 域：动态安全区查询（2026-12-03 系统栏与安全区契约——add-only）。请求恰 4B
+/// `[op][r][r16]` 零随行；成功应答恰 13B `[st=0][status_top u16][nav_bottom u16]
+/// [cutout_left u16][cutout_right u16][ime_bottom u16][src u8]`，非 OK 恒 1B。
+/// 由 wmd 按在场可见 SYSTEM 窗实时推导，客户端与组件库不再硬编码系统栏像素高度。
+pub const OP_WM_INSETS: u8 = 0x6E;
+/// wm 域：更新应用窗系统栏墨色（add-only）。请求恰 8B
+/// `[op][r][r16][window_id u16 LE][bar_flags u8][r]` 零随行；应答 1B ST_OK/ST_NOENT/ST_BAD。
+/// `bar_flags` 位域见 [`WM_BAR_F_STATUS_DARK_INK`]/[`WM_BAR_F_NAV_DARK_INK`]——
+/// 只报深浅墨、不报栏色。
+pub const OP_WM_BAR_STYLE: u8 = 0x6F;
+/// wm 域：状态栏轻点回顶投递（add-only，启动器 → wmd 焦点非桌面 APP 窗属主事件通道）。
+/// 请求恰 4B `[op][r][r16]` 零随行；应答 1B ST_OK/ST_NOENT/ST_BAD。
+pub const OP_WM_SCROLL_TOP: u8 = 0x70;
+/// wm 域：界面样式查询与设置（2026-12-04 显示适配与设计令牌底座第 4 步——add-only）。样式由 wmd
+/// 持有、全体图形进程共用：主题档、显示密度（分子分母，已含用户的显示比例）、字号比例与圆角系数，
+/// 线形见 [`WmStyle`]。查询请求恰 4B `[op][WM_STYLE_GET][r16]` 零随行，成功应答恰 10B
+/// `[st=0][样式体 9B]`，非 OK 恒 1B；设置请求恰 13B `[op][WM_STYLE_SET][r16][样式体 9B]`，应答 1B
+/// ST_OK/ST_BAD。设置成功后 wmd 向全体窗属主与订阅者广播 [`WM_EVT_STYLE`]；值没变也答 OK、不广播。
+pub const OP_WM_STYLE: u8 = 0x71;
+/// 只许在控制通道（wmd 的 wm_srv 端——svcmgr 的 dup 源）受理的 wm 域 op：
+/// [`OP_WM_ATTACH_ROLE`] 与 [`OP_WM_SESSION`]。wmd 对从 app 通道到达的这两
+/// 枚回 1B ST_BAD 并关收随行——挂接进 apps 表的通道不能给自己换角色、不能
+/// 寻址别的会话（第二轮契约审查：协议注写「CREATE 不能自封——只有挂接角色
+/// 能」，挂接角色本身也得有同样的门）。门按**到达通道**判，不按发送者判：
+/// 持有 wm_srv 裸端（或其 dup）的进程照样能发——存量面是开机自检件
+/// gfxdemo（svcmgr 把 wm_cli 直递给它），所以本门挡的是「已挂接的 app」，不是
+/// 「非桌面壳的任何进程」。
+pub fn wm_op_control_only(op: u8) -> bool {
+    op == OP_WM_ATTACH_ROLE || op == OP_WM_SESSION
+}
+/// 挂接角色：普通应用（缺省归类——窗不带桌面旗标）。
+pub const WM_ROLE_APP: u8 = 0;
+/// 挂接角色：桌面壳（启动器——名下窗在快照里带 [`WM_WIN_F_DESKTOP`]，判
+/// 「有应用在前台」时排除）。
+pub const WM_ROLE_SHELL: u8 = 1;
+/// 会话动作：只查（零副作用）。
+pub const WM_SESSION_QUERY: u8 = 0;
+/// 会话动作：前台化（取消隐藏 + 聚焦，单可见执法）。
+pub const WM_SESSION_SHOW: u8 = 1;
+/// [`OP_WM_STYLE`] 的动作：查询。
+pub const WM_STYLE_GET: u8 = 0;
+/// [`OP_WM_STYLE`] 的动作：设置。
+pub const WM_STYLE_SET: u8 = 1;
+/// 样式体长：`[flags][density_num u16 LE][density_den u16 LE][font_permille u16 LE][radius_permille u16 LE]`。
+pub const WM_STYLE_BODY_LEN: usize = 9;
+/// [`OP_WM_STYLE`] 查询成功应答恰长（`[st][样式体]`）。
+pub const WM_STYLE_REP_LEN: usize = 10;
+/// [`OP_WM_STYLE`] 设置请求恰长（`[op][act][r16][样式体]`）。
+pub const WM_STYLE_SET_REQ_LEN: usize = 13;
+/// [`WM_EVT_STYLE`] 帧恰长（`[kind][样式体]`）。
+pub const WM_EVT_STYLE_LEN: usize = 10;
+/// 样式旗标：暗色主题。
+pub const WM_STYLE_F_DARK: u8 = 0x01;
+/// 字号比例的合法范围（千分比）：与界面库 `tokens::FONT_SCALE_MIN`、`tokens::FONT_SCALE_MAX` 逐值相同
+/// （界面库那边有测试对账）。
+pub const WM_STYLE_FONT_PERMILLE_MIN: u16 = 800;
+pub const WM_STYLE_FONT_PERMILLE_MAX: u16 = 2000;
+/// 圆角系数上限（千分比，0 = 全直角）：与界面库 `tokens::RADIUS_SCALE_MAX` 逐值相同。
+pub const WM_STYLE_RADIUS_PERMILLE_MAX: u16 = 1500;
 /// 事件帧型：返回键投递（wmd → 焦点窗属主；`[kind][wid u16][r]`——500ms
 /// 无 BACK_ACK 且无表变更则 wmd 兜底 DESTROY，wire 只管投递不管兜底）。
 pub const WM_EVT_BACK: u8 = 0x90;
@@ -194,6 +711,23 @@ pub const WM_EVT_BACK: u8 = 0x90;
 pub const WM_EVT_TABLE: u8 = 0x91;
 /// 事件帧型：返回应答（属主 → wmd，1B 无域——解除 500ms 兜底槽）。
 pub const WM_EVT_BACK_ACK: u8 = 0x92;
+/// 事件帧型：窗可见性变更通知（wmd → 该窗属主；4B `[kind][wid u16 LE][vis u8]`，
+/// `vis` 取 [`WM_VIS_HIDE`]/[`WM_VIS_SHOW`]——窗被系统收起（单可见执法、
+/// 会话前台化）或重新露出时各发一次。非阻塞 send 满即丢，但 wmd 给该窗
+/// 锁一个待发位（只记最新的 vis 值），属主通道排空后补发；属主已死（通道
+/// 病态）则关通道降级为无通道窗。属主收到 `vis=SHOW` 应重画一帧：共享帧
+/// 缓存下它被收起期间画面已被桌面盖掉。
+pub const WM_EVT_VIS: u8 = 0x93;
+/// 事件帧型：点状态栏回顶通知（wmd → 焦点应用窗属主；恰 4B `[kind][wid u16 LE][r]`，
+/// 与 [`WM_EVT_BACK`] 同形；应用收到后将当前主滚动视图滚回顶部）。
+pub const WM_EVT_SCROLL_TOP: u8 = 0x94;
+/// 事件帧型：界面样式变更通知（wmd → 全体窗属主与订阅者；恰 10B `[kind][样式体 9B]`——尽力而为，
+/// 非阻塞 send 满即丢，真值恒经 [`OP_WM_STYLE`] 查询，丢弃至多迟一拍）。
+pub const WM_EVT_STYLE: u8 = 0x95;
+/// 事件帧型：返回键已被应用在应用内消费（属主 → wmd，1B 无域；2026-12-05 返回层级）。应用在二级页上收到
+/// 返回键、自己退回了一级，回这一帧，wmd 撤掉这一次返回的兜底、窗不动。与 [`WM_EVT_BACK_ACK`] 互斥：
+/// 那一帧的意思是「收到了，我会在两秒内销窗」。
+pub const WM_EVT_BACK_HANDLED: u8 = 0x96;
 
 // ---------- wm 域值域（GUI-5；钦定位域未知位双侧拒）----------
 
@@ -203,6 +737,30 @@ pub const WM_LAYER_APP: u8 = 0;
 pub const WM_LAYER_SYSTEM: u8 = 1;
 /// CREATE flags：申请几何避让系统层（wmd 写有效几何进表，不变量式重推导）。
 pub const WM_CREATE_F_AVOID_SYS: u8 = 1 << 0;
+/// CREATE flags：铺到边全屏窗（有效矩形等于物理显示矩形，与 [`WM_CREATE_F_AVOID_SYS`]
+/// 互斥——双置由 wmd 策略面拒 `ST_BAD`；应用经 [`OP_WM_INSETS`] 避让系统栏）。
+pub const WM_CREATE_F_EDGE_TO_EDGE: u8 = 1 << 1;
+/// CREATE flags：状态栏区域初始使用深色符号墨（0 = 浅色/白墨，1 = 深色/黑墨）。
+pub const WM_CREATE_F_STATUS_DARK_INK: u8 = 1 << 2;
+/// CREATE flags：导航带区域初始使用深色符号墨（0 = 浅色/白墨，1 = 深色/黑墨）。
+pub const WM_CREATE_F_NAV_DARK_INK: u8 = 1 << 3;
+/// 系统层窗角色（承载在 `WM_LAYER_SYSTEM` 窗的 `group` 字段；非系统层与老窗恒 0）。
+pub const WM_SYS_ROLE_NONE: u8 = 0;
+pub const WM_SYS_ROLE_STATUS: u8 = 1;
+pub const WM_SYS_ROLE_NAV: u8 = 2;
+pub const WM_SYS_ROLE_OVERLAY: u8 = 3;
+/// [`OP_WM_BAR_STYLE`] 墨色位域：状态栏使用深色符号墨。
+pub const WM_BAR_F_STATUS_DARK_INK: u8 = 1 << 0;
+/// [`OP_WM_BAR_STYLE`] 墨色位域：导航带使用深色符号墨。
+pub const WM_BAR_F_NAV_DARK_INK: u8 = 1 << 1;
+/// [`WmInsets::src`] 来源位域：状态栏在场可见。
+pub const INSETS_SRC_STATUS: u8 = 1 << 0;
+/// [`WmInsets::src`] 来源位域：导航带在场可见。
+pub const INSETS_SRC_NAV: u8 = 1 << 1;
+/// [`WmInsets::src`] 来源位域：挖孔区生效。
+pub const INSETS_SRC_CUTOUT: u8 = 1 << 2;
+/// [`WmInsets::src`] 来源位域：输入法软键盘在场。
+pub const INSETS_SRC_IME: u8 = 1 << 3;
 /// SET mask 位：几何四槽（x/y/w/h）。
 pub const WM_SET_F_GEOM: u8 = 1 << 0;
 /// SET mask 位：可见槽（vis）。
@@ -217,6 +775,18 @@ pub const WM_VIS_SHOW: u8 = 1;
 pub const WM_WIN_F_VISIBLE: u8 = 1 << 0;
 /// WmEntry flags 位：持焦点（wmd 单焦点窗策略面）。
 pub const WM_WIN_F_FOCUSED: u8 = 1 << 1;
+/// WmEntry flags 位：桌面壳自有窗（启动器经 [`WM_ROLE_SHELL`] 角色通道建的
+/// 窗——桌面自窗与状态栏；GUI 根修契约 C3）。判「有应用在前台」时排除带
+/// 本位的窗（单源函数 [`wm_foreground_app`]）；叠序执法方（显示服务）以本
+/// 位认出「启动器的桌面帧」。CREATE 不能直接置位——只有挂接角色能。
+pub const WM_WIN_F_DESKTOP: u8 = 1 << 2;
+/// WmEntry flags 位：铺到边应用窗（wmd 由 [`WM_CREATE_F_EDGE_TO_EDGE`] 回显——
+/// 显示服务据此不再裁去系统栏带并走两层带合成）。
+pub const WM_WIN_F_EDGE_TO_EDGE: u8 = 1 << 3;
+/// WmEntry flags 位：状态栏符号使用深色墨（显示服务两层带合成即时取色）。
+pub const WM_WIN_F_STATUS_DARK_INK: u8 = 1 << 4;
+/// WmEntry flags 位：导航带符号使用深色墨（显示服务两层带合成即时取色）。
+pub const WM_WIN_F_NAV_DARK_INK: u8 = 1 << 5;
 
 // ---------- 状态码 / 值域 ----------
 
@@ -531,7 +1101,11 @@ const fn wm_layer_known(l: u8) -> bool {
 }
 
 const fn wm_create_flags_known(f: u8) -> bool {
-    f & !WM_CREATE_F_AVOID_SYS == 0
+    f & !(WM_CREATE_F_AVOID_SYS
+        | WM_CREATE_F_EDGE_TO_EDGE
+        | WM_CREATE_F_STATUS_DARK_INK
+        | WM_CREATE_F_NAV_DARK_INK)
+        == 0
 }
 
 /// SET mask 值域：mask=0（「空设置」非法定义在协议层——netdproto port 0 /
@@ -545,7 +1119,21 @@ const fn wm_vis_known(v: u8) -> bool {
 }
 
 const fn wm_win_flags_known(f: u8) -> bool {
-    f & !(WM_WIN_F_VISIBLE | WM_WIN_F_FOCUSED) == 0
+    f & !(WM_WIN_F_VISIBLE
+        | WM_WIN_F_FOCUSED
+        | WM_WIN_F_DESKTOP
+        | WM_WIN_F_EDGE_TO_EDGE
+        | WM_WIN_F_STATUS_DARK_INK
+        | WM_WIN_F_NAV_DARK_INK)
+        == 0
+}
+
+const fn wm_bar_flags_known(f: u8) -> bool {
+    f & !(WM_BAR_F_STATUS_DARK_INK | WM_BAR_F_NAV_DARK_INK) == 0
+}
+
+const fn wm_insets_src_known(s: u8) -> bool {
+    s & !(INSETS_SRC_STATUS | INSETS_SRC_NAV | INSETS_SRC_CUTOUT | INSETS_SRC_IME) == 0
 }
 
 // ---------- LE 读写辅助（私有；encode 侧长度已由 get_mut 定界）----------
@@ -910,6 +1498,14 @@ pub fn encode_present_req(out: &mut [u8], req: &PresentReq) -> Option<usize> {
 /// 解析 present 域请求：七 op 各自恰长执法（截断/尾随 = 野值拒）；rect
 /// 数由帧长推导（越帽拒）/ flags·scene·mode·sticky 值域对称拒；保留位
 /// （off 1/2/3 等）恒不校验。
+/// 从 SUBMIT 请求帧头直接取 `surface_id`（wmd 留存每窗最新帧 VMO 用，零全帧解析开销）。
+pub fn parse_submit_surface_id(buf: &[u8]) -> Option<u32> {
+    if buf.len() < SUBMIT_REQ_HEAD || buf[0] != OP_SUBMIT {
+        return None;
+    }
+    Some(u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]))
+}
+
 pub fn parse_present_req(buf: &[u8]) -> Option<PresentReq> {
     match *buf.first()? {
         OP_GETINFO => {
@@ -1318,6 +1914,88 @@ pub fn parse_input_poll_req(buf: &[u8]) -> Option<u8> {
         return None;
     }
     Some(m)
+}
+
+/// 编码 4 字节形的应用通知请求（恰 4B）：键 1 [`HOST_NOTIFY_TZ`]（值 = 分钟偏移，任意 i16）与
+/// 键 3 [`HOST_NOTIFY_RECENTS`]（值 0 或 1）；键 2 是 8 字节形，走 [`encode_host_locale_notify_req`]。
+/// 别的键、键 3 带野值、buf 不足都是调用方错，assert。
+pub fn encode_host_notify_req(out: &mut [u8], key: u8, value: i16) -> usize {
+    assert!(
+        key == HOST_NOTIFY_TZ || (key == HOST_NOTIFY_RECENTS && (value == 0 || value == 1)),
+        "guiproto: bad host notify key or value"
+    );
+    assert!(out.len() >= 4, "guiproto: host notify buf 不足");
+    out[0] = OP_HOST_NOTIFY;
+    out[1] = key;
+    out[2] = value as u16 as u8;
+    out[3] = (value as u16 >> 8) as u8;
+    4
+}
+
+/// 解析应用通知请求：恰 4B、op 对、键是已分配的键 → `Some((key, value))`；未分配的键与
+/// 别的 op（INPUT_POLL 请求与它同通道）一律 None。只认键 1——键 2 的帧长不同，走
+/// [`parse_host_locale_notify_req`]；两种键都要认的入口是 [`parse_host_notify`]。
+pub fn parse_host_notify_req(buf: &[u8]) -> Option<(u8, i16)> {
+    if buf.len() != 4 || buf[0] != OP_HOST_NOTIFY || buf[1] != HOST_NOTIFY_TZ {
+        return None;
+    }
+    Some((buf[1], i16::from_le_bytes([buf[2], buf[3]])))
+}
+
+/// 编码语言与地区通知请求（恰 [`HOST_LOCALE_NOTIFY_LEN`] 字节；buf 不足 = 调用方错，assert）。
+pub fn encode_host_locale_notify_req(out: &mut [u8], v: &HostLocaleNotify) -> usize {
+    assert!(out.len() >= HOST_LOCALE_NOTIFY_LEN, "guiproto: host locale notify buf too short");
+    out[0] = OP_HOST_NOTIFY;
+    out[1] = HOST_NOTIFY_LOCALE;
+    out[2] = v.hour;
+    out[3] = v.lang;
+    out[4] = v.region[0];
+    out[5] = v.region[1];
+    out[6] = v.zone;
+    out[7] = 0;
+    HOST_LOCALE_NOTIFY_LEN
+}
+
+/// 解析语言与地区通知请求：恰 8B、op 与键都对、保留字节是 0、时间制 0..=2、语言是已分配的
+/// 两个之一、地区代码是两个大写 ASCII 字母 → `Some`；`zone` 原样带回（255 = 不覆盖，其余
+/// 由启动器对着地区表核）。别的 op、别的键、畸形的值一律 None。
+pub fn parse_host_locale_notify_req(buf: &[u8]) -> Option<HostLocaleNotify> {
+    if buf.len() != HOST_LOCALE_NOTIFY_LEN || buf[0] != OP_HOST_NOTIFY || buf[1] != HOST_NOTIFY_LOCALE {
+        return None;
+    }
+    if buf[7] != 0 || buf[2] > 2 || !(buf[3] == HOST_LANG_ZH_HANS || buf[3] == HOST_LANG_EN) {
+        return None;
+    }
+    if ![buf[4], buf[5]].iter().all(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    Some(HostLocaleNotify { hour: buf[2], lang: buf[3], region: [buf[4], buf[5]], zone: buf[6] })
+}
+
+/// 应用通知宿主（启动器）请求的两种键：时区偏移（旧报法）或语言与地区（现行）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostNotify {
+    /// 键 1：时区偏移（分钟，东正西负）。
+    Tz(i16),
+    /// 键 2：语言与地区。
+    Locale(HostLocaleNotify),
+    /// 键 3：卡片多任务排布（0 悬浮、1 堆叠）。
+    Recents(u8),
+}
+
+/// 应用通知请求的总入口：按第二字节的键分家，三种键都认；未分配的键（0、4 起）与别的 op
+/// （INPUT_POLL 请求与它同通道）一律 None。
+pub fn parse_host_notify(buf: &[u8]) -> Option<HostNotify> {
+    match *buf.get(1)? {
+        HOST_NOTIFY_TZ => parse_host_notify_req(buf).map(|(_, v)| HostNotify::Tz(v)),
+        HOST_NOTIFY_LOCALE => parse_host_locale_notify_req(buf).map(HostNotify::Locale),
+        HOST_NOTIFY_RECENTS
+            if buf.len() == 4 && buf[0] == OP_HOST_NOTIFY && buf[3] == 0 && buf[2] <= 1 =>
+        {
+            Some(HostNotify::Recents(buf[2]))
+        }
+        _ => None,
+    }
 }
 
 /// 编码 INPUT_POLL 事件批应答（`[st=0][count u8][r16][count 个
@@ -2053,6 +2731,12 @@ pub mod softpanel {
             self.last_ack
         }
 
+        /// 在途那次切档的去向档位（没有在途是 None）。请求被拒时调用方按它对齐裁决档：
+        /// 面板两拍内会落到这一档；对到现行档的话，在途落地之后两者就对不上。
+        pub fn pending_hz(&self) -> Option<u16> {
+            self.pending.map(|(hz, _, _)| hz)
+        }
+
         /// P6 逐帧扫描形态在席（`freerange:per_frame` boot——§7-P6 刀6）。
         pub fn per_frame(&self) -> bool {
             self.cfg.per_frame
@@ -2089,11 +2773,19 @@ pub mod softpanel {
         }
 
         /// 切档请求（§5 控制面，受理排 2 帧生效窗）：Tiered = 档位表成员
-        /// 制（class 过滤归刀3 仲裁器）；FreeRange = 钳制量化。零档/同档/
-        /// 表外/在途更慢或同速 → None（拒）；**在途更快放行抢占**（换目标
-        /// 重开 2 帧窗）——输入 boost 必须拉回正要睡的面板：per_frame 空闲
-        /// 态生效窗按 1Hz 重扫走 ~2s，run7 k6-p6f arb1 实证 boost 撞未落地
-        /// 的 LFC 降档在途窗被吞（触摸抢占语义——更慢不得反过来打断升路）。
+        /// 制（class 过滤归刀3 仲裁器）；FreeRange = 钳制量化。零档/表外/没有在途
+        /// 时的同档/在途更快或同速 → None（拒）；**在途更慢放行抢占**（换目标重开 2 帧窗）；
+        /// **与现行同档而有在途 → 撤回在途**（见下）——输入 boost 必须拉回正要睡的面板：
+        /// per_frame 空闲态生效窗按 1Hz 重扫走 ~2s，run7 k6-p6f arb1 实证 boost 撞未落地的
+        /// LFC 降档在途窗被吞（触摸抢占语义——更慢不得反过来打断升路）。
+        ///
+        /// 请求与面板**现行**周期相同时，有在途就是撤回那一次切档——放行，清掉在途，
+        /// 面板停在同一档，不生生效拍。此前这样的请求被拒（在途更慢时落到同档检查上，
+        /// 在途更快时落在在途检查上），调用方按「被拒」把裁决档写回面板现行档，等在途
+        /// 的那次切档落地两者就对不上——脉冲落在降档在途窗里就会这样
+        /// （`softpanel_switch_inflight_slower_cancelled`、
+        /// `arb_exec_seq_pulse_during_dwell_inflight_stays_in_sync`）；升档在途时请求现行档
+        /// 是反过来的一形（`softpanel_switch_inflight_faster_cancelled`）。
         pub fn request_refresh(&mut self, hz: u16) -> Option<()> {
             if hz == 0 {
                 return None;
@@ -2109,9 +2801,15 @@ pub mod softpanel {
                 return None;
             }
             if let Some((_, pending_p, _)) = self.pending {
-                if p >= pending_p {
-                    return None;
+                if p == self.period_ns {
+                    self.pending = None;
+                    return Some(());
                 }
+                if p < pending_p {
+                    self.pending = Some((hz, p, 2));
+                    return Some(());
+                }
+                return None;
             }
             if p == self.period_ns {
                 return None;
@@ -2255,6 +2953,47 @@ pub mod arbiter {
     pub const BOOST_HZ: u16 = 120;
     /// A2 无解安全档（Hz；Tiered 表内产品档）。
     pub const SAFE_HZ: u16 = 60;
+    /// A6 可观测窗（ns）：一次输入脉冲之后，没有新脉冲也没有新票时，面板停在
+    /// 加速档至少这么久——加速窗 [`T_TOUCH_BOOST_NS`] 加降档驻留
+    /// [`T_DOWN_DWELL_NS`]（窗到期后先落降档驻留的锚，再过一秒才切回）。
+    /// 反过来读它：相隔不足一个窗的两次脉冲，前一次处理完到后一次处理完之间
+    /// 面板回降不了；窗内补的脉冲是空操作，窗从它重新起算。探针「两个拍点 →
+    /// 补一个脉冲 → 读回」的读数是不是证据，靠 [`a6_read_class`] 按这个窗判。
+    /// 不变量由 `arb_a6_observe_window_invariant` 与
+    /// `arb_a6_rearm_within_observe_window` 钉着。
+    pub const A6_OBSERVE_NS: u64 = T_TOUCH_BOOST_NS + T_DOWN_DWELL_NS;
+
+    /// A6 探针一次读数的判法（[`a6_read_class`]）。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum A6Read {
+        /// 读到了期望的加速档：加速起了作用，并且已经落地。
+        Boost,
+        /// 读到了别的档，这一读又有效：仲裁没把面板切上去，或没在两个拍点内落地。
+        Miss,
+        /// 读到了别的档，但这一读不作数：两个脉冲之间或读回之前，面板可能已经
+        /// 按设计回降过。
+        Late,
+    }
+
+    /// A6 探针读数的判法。探针的每一回是「两个拍点 → 补一个脉冲 → 读回」。
+    /// `arm_ns` 是上一个脉冲发出到这一个脉冲应答的时长；`read_ns` 是这一个
+    /// 脉冲发出到读回应答的时长（都是探针自己量的单调钟，与仲裁器同一只）；
+    /// `hz` 是读回的现行档；`expect_hz` 是期望的加速档。
+    ///
+    /// 两者都不足 [`A6_OBSERVE_NS`] 时这一读有效：上一个脉冲处理完到这一个
+    /// 脉冲处理完不足一个窗，中间回降不了；这一个脉冲重开了窗，读回处理完之前
+    /// 又不足一个窗。有效的一读里读到别的档算 [`A6Read::Miss`]；读到期望档
+    /// 一律算 [`A6Read::Boost`]（读晚了也算读到）；其余读到别的档的读数算
+    /// [`A6Read::Late`]。
+    pub fn a6_read_class(arm_ns: u64, read_ns: u64, hz: u16, expect_hz: u16) -> A6Read {
+        if hz == expect_hz {
+            A6Read::Boost
+        } else if arm_ns < A6_OBSERVE_NS && read_ns < A6_OBSERVE_NS {
+            A6Read::Miss
+        } else {
+            A6Read::Late
+        }
+    }
 
     /// 票面值形（wire `PresentReq::Vote` 五域转递；intent = berry_intent
     /// 判别值 0x00..=0x05）。
@@ -2312,6 +3051,8 @@ pub mod arbiter {
         model: u8,
         /// DET 测试模式 → 测试档可入候选（A3——仅测试拓扑）。
         det_test: bool,
+        /// 显示电源四态（POWER_NORMAL / POWER_DIM / POWER_AOD / POWER_OFF——默认 NORMAL）。
+        power_mode: u8,
         dim: bool,
         /// A11 无票缺省档 = boot 档。
         no_vote_hz: u16,
@@ -2357,6 +3098,7 @@ pub mod arbiter {
             Arbiter {
                 model: cfg.model,
                 det_test: cfg.mode == softpanel::MODE_DETERMINISTIC,
+                power_mode: super::POWER_NORMAL,
                 dim: false,
                 no_vote_hz: boot_hz,
                 cur_hz: boot_hz,
@@ -2379,6 +3121,11 @@ pub mod arbiter {
 
         pub fn stopped(&self) -> bool {
             self.stopped
+        }
+
+        /// 当前显示电源模式（`POWER_NORMAL` / `POWER_DIM` / `POWER_AOD` / `POWER_OFF`）。
+        pub fn power_mode(&self) -> u8 {
+            self.power_mode
         }
 
         /// A6 boost 窗内在席（guifbd 静默汇拢面——boost 窗内禁停帧）。
@@ -2419,6 +3166,10 @@ pub mod arbiter {
         /// 号（A8 振荡护栏原文）。立即执行（内容节拍是慢变量，非拍积
         /// streak 面——进入/退出都是稳态迁移）。
         pub fn on_content_cadence(&mut self, content_hz: u16) -> Decision {
+            if self.power_mode == super::POWER_OFF || self.power_mode == super::POWER_AOD {
+                self.lfc_k = 0;
+                return Decision::Stay;
+            }
             let (gmin, gmax, solvable) = self.g_range();
             if !self.lfc_capable || !solvable || content_hz == 0 || content_hz >= gmin {
                 self.lfc_k = 0;
@@ -2475,8 +3226,16 @@ pub mod arbiter {
             self.evaluate(now, quiet, Kind::Event)
         }
 
-        /// A5 DIM 偏好：POWER_DIM 置位 = 整体偏好降一档。
+        /// 显示电源四态仲裁（B2 收敛：与 `software_ltpo_hz` 及《刷新率体系规范》§3.3 对齐）：
+        /// - `POWER_OFF`：强制停帧（`stopped = true`，拒绝 `on_activity` 与后台重绘唤醒，直至切离 `POWER_OFF`）；
+        /// - `POWER_AOD`：冻结面板支持最低档（LTPO 1Hz / FreeRange `FREERANGE_MIN_HZ`），不因触摸升档；
+        /// - `POWER_DIM`：保持既有 `self.dim = true` 整体偏好降一档语义零变更；
+        /// - `POWER_NORMAL`：恢复常规仲裁。
         pub fn on_power_mode(&mut self, now: u64, quiet: bool, mode: u8) -> Decision {
+            if !super::mode_known(mode) {
+                return Decision::Stay;
+            }
+            self.power_mode = mode;
             self.dim = mode == super::POWER_DIM;
             self.evaluate(now, quiet, Kind::Event)
         }
@@ -2484,7 +3243,11 @@ pub mod arbiter {
         /// A6：输入脉冲——起臂 boost 窗 + 立即裁决（BoostArm 绕 streak）。
         /// 脉冲即活动：停帧态先破停（Resume 证据由调用方经 [`Arbiter::on_activity`]
         /// 先行取走——guifbd 接线序 = on_activity → on_input_pulse）。
+        /// `POWER_OFF` 拒唤醒、`POWER_AOD` 冻结低刷档不因触摸升档。
         pub fn on_input_pulse(&mut self, now: u64, quiet: bool) -> Decision {
+            if self.power_mode == super::POWER_OFF || self.power_mode == super::POWER_AOD {
+                return Decision::Stay;
+            }
             self.stopped = false;
             self.boost_until = now + T_TOUCH_BOOST_NS;
             self.evaluate(now, quiet, Kind::BoostArm)
@@ -2502,6 +3265,9 @@ pub mod arbiter {
         /// 资格三档结构性排除停帧路（A7 资格 = 无票 ∨ 背景类），evaluate
         /// 的 StopFrame 分支不可达。
         pub fn on_present_hint(&mut self, now: u64, quiet: bool, dense: bool) -> Decision {
+            if self.power_mode == super::POWER_OFF || self.power_mode == super::POWER_AOD {
+                return Decision::Stay;
+            }
             let qualifying = dense
                 && match self.ballot {
                     Some(b) => {
@@ -2516,8 +3282,11 @@ pub mod arbiter {
         }
 
         /// A7：活动破除（damage / armed / parked——停帧→恢复；运行期活动
-        /// 无裁决输出）。
+        /// 无裁决输出）。`POWER_OFF` 下强制拒绝后台重绘与活动唤醒直至切离。
         pub fn on_activity(&mut self, now: u64) -> Decision {
+            if self.power_mode == super::POWER_OFF {
+                return Decision::Stay;
+            }
             if self.stopped {
                 self.stopped = false;
                 return Decision::Resume;
@@ -2536,9 +3305,10 @@ pub mod arbiter {
             self.evaluate(now, quiet, Kind::Time)
         }
 
-        /// 切档请求被拒（softpanel 在飞窗/同档）后回滚重裁：`actual` = 面板
-        /// 现档（下一轮评估按真值重走迟滞——升路 streak 清零重数，降路驻留
-        /// 保守侧重计时：commit 已清 down，被拒即等同降档意图重发起点）。
+        /// 切档请求被拒（softpanel 在飞窗/同档）后回滚重裁：`actual` = 面板的去向
+        /// ——有在途是在途那一档（`SoftPanel::pending_hz`），没有在途才是现档
+        /// （下一轮评估按真值重走迟滞——升路 streak 清零重数，降路驻留侧重计时：
+        /// commit 已清 down，被拒即等同降档意图重发起点）。
         pub fn on_switch_rejected(&mut self, actual_hz: u16) {
             self.cur_hz = actual_hz;
             self.up_target = None;
@@ -2579,7 +3349,55 @@ pub mod arbiter {
             }
         }
 
+        /// 面板支持最低档（`POWER_AOD` 冻结目标）：FreeRange 取 `FREERANGE_MIN_HZ`，
+        /// Tiered 取 `softpanel::TIERS` 全表最低档（LTPO 1Hz）。
+        fn aod_hz(&self) -> u16 {
+            if self.model == super::RATE_MODEL_FREERANGE {
+                softpanel::FREERANGE_MIN_HZ
+            } else {
+                let mut lo = u16::MAX;
+                for t in softpanel::TIERS.iter() {
+                    lo = lo.min(t.hz);
+                }
+                if lo == u16::MAX { PLATFORM_FLOOR_HZ } else { lo }
+            }
+        }
+
         fn evaluate(&mut self, now: u64, quiet: bool, kind: Kind) -> Decision {
+            // 显示电源四态优先于 A7 与常规迟滞：
+            // - POWER_OFF：强制停帧、清空迟滞/boost 窗、拒一切唤醒直至切离。
+            if self.power_mode == super::POWER_OFF {
+                self.up_target = None;
+                self.up_streak = 0;
+                self.down = None;
+                self.boost_until = 0;
+                self.lfc_k = 0;
+                if !self.stopped {
+                    self.stopped = true;
+                    return Decision::StopFrame;
+                }
+                return Decision::Stay;
+            }
+            // - POWER_AOD：冻结面板支持最低档，不因触摸/票面升档。
+            if self.power_mode == super::POWER_AOD {
+                self.up_target = None;
+                self.up_streak = 0;
+                self.down = None;
+                self.boost_until = 0;
+                self.lfc_k = 0;
+                let aod = self.aod_hz();
+                if self.stopped {
+                    self.stopped = false;
+                    if self.cur_hz != aod {
+                        return self.commit(aod, Src::Platform);
+                    }
+                    return Decision::Resume;
+                }
+                if self.cur_hz != aod {
+                    return self.commit(aod, Src::Platform);
+                }
+                return Decision::Stay;
+            }
             // A7 先于迟滞：停帧即静默（判据缓存清空）。
             if self.stop_eligible(quiet) {
                 self.up_target = None;
@@ -2872,7 +3690,10 @@ pub struct WmCreateReq {
     pub flags: u8,
     /// 父窗 id（0 = 无父——QNX 缝安全域聚合，v1 字段缝先占）。
     pub parent: u16,
-    /// 组 id（v1 恒 0 合法，字段缝）。
+    /// 组 id（APP 层窗 v1 恒 0 合法，字段缝）；**SYSTEM 层窗在此携带系统窗角色**
+    /// [`WM_SYS_ROLE_NONE`]（0）/ [`WM_SYS_ROLE_STATUS`]（1）/ [`WM_SYS_ROLE_NAV`]（2）/
+    /// [`WM_SYS_ROLE_OVERLAY`]（3）——wmd 据此推导安全区（2026-12-03 起有意义，
+    /// 老窗恒 0 = 无角色）。
     pub group: u8,
     pub x: u16,
     pub y: u16,
@@ -3090,7 +3911,8 @@ pub struct WmEntry {
     pub id: u16,
     /// 父窗 id（0 = 无父）。
     pub parent: u16,
-    /// 组 id（v1 恒 0，字段缝）。
+    /// 组 id（APP 层窗 v1 恒 0，字段缝）；SYSTEM 层窗 = 系统窗角色
+    /// （[`WM_SYS_ROLE_*`]，见 [`wm_win_sys_role`]）。
     pub group: u8,
     /// 有效几何（半开矩形 `[x, x+w) × [y, y+h)`，整数物理像素）。
     pub x: u16,
@@ -3102,7 +3924,8 @@ pub struct WmEntry {
     pub layer: u8,
     /// 同层 Z 序（客户端自选平铺；服务端归一化 = VER_WM 升版面）。
     pub z: u8,
-    /// [`WM_WIN_F_VISIBLE`]/[`WM_WIN_F_FOCUSED`] 位域（未知位双侧拒）。
+    /// [`WM_WIN_F_VISIBLE`]/[`WM_WIN_F_FOCUSED`] 等位域（未知位双侧拒；2026-12-03
+    /// 起位 3..5 = 铺到边能力与系统栏墨色，位 6..7 仍未知）。
     pub flags: u8,
 }
 
@@ -3238,8 +4061,9 @@ pub fn parse_wm_snapshot_rep(buf: &[u8]) -> Option<Result<WmSnapshot, u8>> {
 /// 禁两处手写：算法挨着 `WmEntry` 数据类型随 wire 同刀演进，Q9 裁决）。
 ///
 /// 选举序：仅 [`WM_WIN_F_VISIBLE`] 置位项参选 → layer 降序（系统层压应用
-/// 层）→ z 降序（同层高位在上）→ 点入有效矩形（半开 `[x, x+w) × [y, y+h)`
-/// ——w=0/h=0 恒不中）；layer 与 z 双平局取表序靠前。坐标 x/y 为 u32
+/// 层）→ z 降序（同层高位在上）→ 持焦者优先（与显示面叠序「聚焦者在上」
+/// 对齐——GUI 根修第二轮）→ 点入有效矩形（半开 `[x, x+w) × [y, y+h)`
+/// ——w=0/h=0 恒不中）；四者双平局取表序靠前。坐标 x/y 为 u32
 /// （PointerEvent 口径），表项几何 u16 提升比较（u16+u16 ⊂ u32 无溢出）。
 pub fn wm_hit_test(entries: &[WmEntry], x: u32, y: u32) -> Option<u16> {
     let mut best: Option<&WmEntry> = None;
@@ -3257,11 +4081,51 @@ pub fn wm_hit_test(entries: &[WmEntry], x: u32, y: u32) -> Option<u16> {
         best = match best {
             // 严格大于：平局保表序靠前（先见者胜）。
             Some(b) if e.layer > b.layer || (e.layer == b.layer && e.z > b.z) => Some(e),
+            // layer 与 z 双平局：持焦者在上（同层同 z 的两枚窗叠放时点击归聚焦
+            // 的那枚——显示面叠序同律）。
+            Some(b)
+                if e.layer == b.layer
+                    && e.z == b.z
+                    && e.flags & WM_WIN_F_FOCUSED != 0
+                    && b.flags & WM_WIN_F_FOCUSED == 0 =>
+            {
+                Some(e)
+            }
             Some(b) => Some(b),
             None => Some(e),
         };
     }
     best.map(|e| e.id)
+}
+
+/// 前台真值（GUI 根修契约 C3 单源——wmd 表、svcmgr、输入服务、启动器一律
+/// 以 wmd 窗表为唯一权威）：**表里有可见的非桌面 APP 层窗 = 有应用在前台**。
+/// 本函数是快照持有方（启动器、guifbd、inputd）从 TABLE_GET 快照推答案的
+/// 表外形；wmd 表内以 `is_app_win`、svcmgr 经会话面（`OP_WM_SESSION` 的
+/// n_vis——svcmgr 不拉快照）各是同一定义的表内形。参选位 = [`WM_LAYER_APP`]
+/// ∧ [`WM_WIN_F_VISIBLE`] ∧ 不带 [`WM_WIN_F_DESKTOP`] ∧ **有效几何非空**
+/// （`w > 0 ∧ h > 0`——GUI 根修第二轮后半 SV-7：与显示服务 `fg_app_count`
+/// 同口径；有效几何是 wmd 按 AVOID_SYS 避让系统层窗之后的回显面，被系统
+/// 窗全覆盖的应用窗 w/h 为 0、屏上没有它一个像素，不算在前台——两边口径
+/// 不一致时启动器按「有应用在前台」不进前台态、显示服务却按前台为假放行
+/// 启动器整帧，真值分裂）；wm_srv 直达的 APP 层窗（boot 自验件形——也
+/// 算：它不挂会话、快照分不出，且只在启动器起来之前的那一小段存在，那时
+/// 没有消费方）。选举序 = 持焦者优先、否则表序首枚。返回前台应用窗 id；
+/// `None` = 没有应用在前台（桌面态——空表、只有桌面壳窗、应用窗全被收起
+/// 或全无面积）。
+pub fn wm_foreground_app(entries: &[WmEntry]) -> Option<u16> {
+    let is_app = |e: &WmEntry| {
+        e.layer == WM_LAYER_APP
+            && e.flags & WM_WIN_F_VISIBLE != 0
+            && e.flags & WM_WIN_F_DESKTOP == 0
+            && e.w > 0
+            && e.h > 0
+    };
+    entries
+        .iter()
+        .find(|e| is_app(e) && e.flags & WM_WIN_F_FOCUSED != 0)
+        .or_else(|| entries.iter().find(|e| is_app(e)))
+        .map(|e| e.id)
 }
 
 // ---------- 波2 输入焦点协议编解码（add-only——见 OP_WM_FOCUS 块注） ----------
@@ -3322,6 +4186,8 @@ pub const WM_EVT_BACK_LEN: usize = 4;
 pub const WM_EVT_TABLE_LEN: usize = 5;
 /// WM_EVT_BACK_ACK 帧长（`[kind]`——1B 回程帧）。
 pub const WM_BACK_ACK_LEN: usize = 1;
+/// [`WM_EVT_BACK_HANDLED`] 帧长（1B 无域）。
+pub const WM_BACK_HANDLED_LEN: usize = 1;
 
 /// 编码 WM_SUBSCRIBE 请求（无域）。buf 不足 = 调用方错 assert。
 pub fn encode_wm_subscribe_req(out: &mut [u8]) -> usize {
@@ -3393,8 +4259,23 @@ pub fn parse_wm_back_ack(buf: &[u8]) -> Option<()> {
     Some(())
 }
 
+/// 编码 WM_EVT_BACK_HANDLED 回程帧（1B 无域）：应用在应用内消费了这一次返回键。
+pub fn encode_wm_back_handled(out: &mut [u8]) -> usize {
+    assert!(out.len() >= WM_BACK_HANDLED_LEN, "guiproto: wm back handled buf 不足");
+    out[0] = WM_EVT_BACK_HANDLED;
+    WM_BACK_HANDLED_LEN
+}
+
+/// 解析 WM_EVT_BACK_HANDLED 回程帧：恰 1B + kind。
+pub fn parse_wm_back_handled(buf: &[u8]) -> Option<()> {
+    if buf.len() != WM_BACK_HANDLED_LEN || buf[0] != WM_EVT_BACK_HANDLED {
+        return None;
+    }
+    Some(())
+}
+
 /// 事件通道帧统一判别（消费侧单入口——属主端收 BACK/TABLE、wmd 端收
-/// BACK_ACK 共用；错帧型 None 交调用方策略）。
+/// BACK_ACK、BACK_HANDLED 共用；错帧型 None 交调用方策略）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WmEvt {
     /// 返回键投递（携带目标窗 id）。
@@ -3403,16 +4284,217 @@ pub enum WmEvt {
     Table(u32),
     /// 返回应答（1B 无域）。
     BackAck,
+    /// 返回键已被应用在应用内消费（1B 无域）。
+    BackHandled,
+    /// 窗可见性变更通知（携带目标窗 id 与可见位——`WM_VIS_SHOW`/`WM_VIS_HIDE`）。
+    Vis(u16, u8),
+    /// 状态栏轻点回顶通知（携带目标窗 id）。
+    ScrollTop(u16),
+    /// 界面样式变更通知（携带新样式）。
+    Style(WmStyle),
 }
 
-/// 解析事件通道帧 → [`WmEvt`]（帧型互斥判别面——三个单帧解析器的收口）。
+/// 解析事件通道帧 → [`WmEvt`]（帧型互斥判别面——各单帧解析器的收口）。
 pub fn parse_wm_evt(buf: &[u8]) -> Option<WmEvt> {
     match buf.first() {
         Some(&WM_EVT_BACK) => parse_wm_evt_back(buf).map(WmEvt::Back),
         Some(&WM_EVT_TABLE) => parse_wm_evt_table(buf).map(WmEvt::Table),
         Some(&WM_EVT_BACK_ACK) => parse_wm_back_ack(buf).map(|_| WmEvt::BackAck),
+        Some(&WM_EVT_VIS) => parse_wm_evt_vis(buf).map(|(w, v)| WmEvt::Vis(w, v)),
+        Some(&WM_EVT_SCROLL_TOP) => parse_wm_evt_scroll_top(buf).map(WmEvt::ScrollTop),
+        Some(&WM_EVT_STYLE) => parse_wm_evt_style(buf).map(WmEvt::Style),
+        Some(&WM_EVT_BACK_HANDLED) => parse_wm_back_handled(buf).map(|_| WmEvt::BackHandled),
         _ => None,
     }
+}
+
+/// WM_EVT_SCROLL_TOP 帧长（`[kind][wid u16 LE][r]`）。
+pub const WM_EVT_SCROLL_TOP_LEN: usize = 4;
+
+/// 编码 WM_EVT_SCROLL_TOP（恰 4B）。buf 不足 = 调用方错，assert。
+pub fn encode_wm_evt_scroll_top(out: &mut [u8], wid: u16) -> usize {
+    assert!(out.len() >= WM_EVT_SCROLL_TOP_LEN, "guiproto: wm evt scroll_top buf short");
+    out[0] = WM_EVT_SCROLL_TOP;
+    out[1..3].copy_from_slice(&wid.to_le_bytes());
+    out[3] = 0;
+    WM_EVT_SCROLL_TOP_LEN
+}
+
+/// 解析 WM_EVT_SCROLL_TOP：恰 4B + kind → wid（保留位不校验）。
+pub fn parse_wm_evt_scroll_top(buf: &[u8]) -> Option<u16> {
+    if buf.len() != WM_EVT_SCROLL_TOP_LEN || buf[0] != WM_EVT_SCROLL_TOP {
+        return None;
+    }
+    le16(buf, 1)
+}
+
+// ---------- 界面样式契约（2026-12-04 显示适配与设计令牌底座第 4 步——add-only） ----------
+
+/// 界面样式（[`OP_WM_STYLE`] 的载荷、[`WM_EVT_STYLE`] 的帧体）：主题档、显示密度（已含用户的显示
+/// 比例）、全局字号比例与主题圆角系数。wmd 持有唯一一份，启动器、显示服务与应用都从它取。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmStyle {
+    /// 暗色主题。
+    pub dark: bool,
+    /// 显示密度的分子与分母（每 vp 的像素数；都不为 0）。
+    pub density_num: u16,
+    pub density_den: u16,
+    /// 全局字号比例（千分比，[`WM_STYLE_FONT_PERMILLE_MIN`]..=[`WM_STYLE_FONT_PERMILLE_MAX`]）。
+    pub font_permille: u16,
+    /// 全局圆角系数（千分比，0..=[`WM_STYLE_RADIUS_PERMILLE_MAX`]）。
+    pub radius_permille: u16,
+}
+
+impl WmStyle {
+    /// 给定显示密度下的缺省样式：亮色、两个比例都是 1000。
+    pub const fn at_density(density: Density) -> WmStyle {
+        WmStyle {
+            dark: false,
+            density_num: density.num,
+            density_den: density.den,
+            font_permille: 1000,
+            radius_permille: 1000,
+        }
+    }
+
+    /// 取值合法：密度的分子分母都不为 0、两个比例在范围内。
+    pub const fn valid(&self) -> bool {
+        self.density_num != 0
+            && self.density_den != 0
+            && self.font_permille >= WM_STYLE_FONT_PERMILLE_MIN
+            && self.font_permille <= WM_STYLE_FONT_PERMILLE_MAX
+            && self.radius_permille <= WM_STYLE_RADIUS_PERMILLE_MAX
+    }
+
+    /// 显示密度（恒约分）。
+    pub const fn density(&self) -> Density {
+        Density::new(self.density_num, self.density_den)
+    }
+}
+
+/// 编码样式体（恰 [`WM_STYLE_BODY_LEN`]；取值不合法或 out 不足 → None）。
+pub fn encode_wm_style_body(out: &mut [u8], style: &WmStyle) -> Option<usize> {
+    if !style.valid() {
+        return None;
+    }
+    let m = out.get_mut(..WM_STYLE_BODY_LEN)?;
+    m[0] = if style.dark { WM_STYLE_F_DARK } else { 0 };
+    m[1..3].copy_from_slice(&style.density_num.to_le_bytes());
+    m[3..5].copy_from_slice(&style.density_den.to_le_bytes());
+    m[5..7].copy_from_slice(&style.font_permille.to_le_bytes());
+    m[7..9].copy_from_slice(&style.radius_permille.to_le_bytes());
+    Some(WM_STYLE_BODY_LEN)
+}
+
+/// 解析样式体（恰 [`WM_STYLE_BODY_LEN`]；旗标未知位、密度为 0、比例越界 → None）。
+pub fn parse_wm_style_body(buf: &[u8]) -> Option<WmStyle> {
+    if buf.len() != WM_STYLE_BODY_LEN || buf[0] & !WM_STYLE_F_DARK != 0 {
+        return None;
+    }
+    let style = WmStyle {
+        dark: buf[0] & WM_STYLE_F_DARK != 0,
+        density_num: le16(buf, 1)?,
+        density_den: le16(buf, 3)?,
+        font_permille: le16(buf, 5)?,
+        radius_permille: le16(buf, 7)?,
+    };
+    style.valid().then_some(style)
+}
+
+/// 编码 [`OP_WM_STYLE`] 请求：`set` 为 `None` 是查询（恰 4B `[op][GET][r16]`），`Some` 是设置
+/// （恰 [`WM_STYLE_SET_REQ_LEN`] `[op][SET][r16][样式体]`）；样式不合法或 buf 不足 → None。
+pub fn encode_wm_style_req(out: &mut [u8], set: Option<&WmStyle>) -> Option<usize> {
+    match set {
+        None => {
+            let m = out.get_mut(..4)?;
+            m.fill(0);
+            m[0] = OP_WM_STYLE;
+            m[1] = WM_STYLE_GET;
+            Some(4)
+        }
+        Some(style) => {
+            let m = out.get_mut(..WM_STYLE_SET_REQ_LEN)?;
+            m.fill(0);
+            m[0] = OP_WM_STYLE;
+            m[1] = WM_STYLE_SET;
+            encode_wm_style_body(&mut m[4..], style)?;
+            Some(WM_STYLE_SET_REQ_LEN)
+        }
+    }
+}
+
+/// 解析 [`OP_WM_STYLE`] 请求：`None` = 畸形（op、动作字节、长度不对或样式不合法）；
+/// `Some(None)` = 查询；`Some(Some(style))` = 设置。
+pub fn parse_wm_style_req(buf: &[u8]) -> Option<Option<WmStyle>> {
+    if buf.first() != Some(&OP_WM_STYLE) {
+        return None;
+    }
+    match *buf.get(1)? {
+        WM_STYLE_GET if buf.len() == 4 => Some(None),
+        WM_STYLE_SET if buf.len() == WM_STYLE_SET_REQ_LEN => parse_wm_style_body(&buf[4..]).map(Some),
+        _ => None,
+    }
+}
+
+/// 编码 [`OP_WM_STYLE`] 查询成功应答（恰 [`WM_STYLE_REP_LEN`] `[st=0][样式体]`；样式不合法 → None）。
+pub fn encode_wm_style_rep(out: &mut [u8], style: &WmStyle) -> Option<usize> {
+    let m = out.get_mut(..WM_STYLE_REP_LEN)?;
+    m[0] = ST_OK;
+    encode_wm_style_body(&mut m[1..], style)?;
+    Some(WM_STYLE_REP_LEN)
+}
+
+/// 解析 [`OP_WM_STYLE`] 应答——三态分离：`None` = 畸形（短成功形、样式不合法、状态码野值）；
+/// `Some(Err(st))` = 1B 错误应答；`Some(Ok(style))` = 成功。
+pub fn parse_wm_style_rep(buf: &[u8]) -> Option<Result<WmStyle, u8>> {
+    let st = *buf.first()?;
+    if !st_known(st) {
+        return None;
+    }
+    if st != ST_OK {
+        return if buf.len() == 1 { Some(Err(st)) } else { None };
+    }
+    if buf.len() != WM_STYLE_REP_LEN {
+        return None;
+    }
+    parse_wm_style_body(&buf[1..]).map(Ok)
+}
+
+/// 编码 [`WM_EVT_STYLE`]（恰 [`WM_EVT_STYLE_LEN`]；样式不合法 → None；buf 不足 = 调用方错，assert）。
+pub fn encode_wm_evt_style(out: &mut [u8], style: &WmStyle) -> Option<usize> {
+    assert!(out.len() >= WM_EVT_STYLE_LEN, "guiproto: wm evt style buf short");
+    out[0] = WM_EVT_STYLE;
+    encode_wm_style_body(&mut out[1..WM_EVT_STYLE_LEN], style)?;
+    Some(WM_EVT_STYLE_LEN)
+}
+
+/// 解析 [`WM_EVT_STYLE`]（恰 [`WM_EVT_STYLE_LEN`]）。
+pub fn parse_wm_evt_style(buf: &[u8]) -> Option<WmStyle> {
+    if buf.len() != WM_EVT_STYLE_LEN || buf[0] != WM_EVT_STYLE {
+        return None;
+    }
+    parse_wm_style_body(&buf[1..])
+}
+
+/// WM_EVT_VIS 帧长（`[kind][wid u16 LE][vis u8]`）。
+pub const WM_EVT_VIS_LEN: usize = 4;
+
+/// 编码 WM_EVT_VIS（恰 4B；`vis` 原样编入——值域由发送侧保证为
+/// [`WM_VIS_HIDE`]/[`WM_VIS_SHOW`]）。buf 不足 = 调用方错，assert。
+pub fn encode_wm_evt_vis(out: &mut [u8], wid: u16, vis: u8) -> usize {
+    assert!(out.len() >= WM_EVT_VIS_LEN, "guiproto: wm evt vis buf 不足");
+    out[0] = WM_EVT_VIS;
+    out[1..3].copy_from_slice(&wid.to_le_bytes());
+    out[3] = vis;
+    WM_EVT_VIS_LEN
+}
+
+/// 解析 WM_EVT_VIS：恰 4B + op + vis 值域 → `(wid, vis)`。
+pub fn parse_wm_evt_vis(buf: &[u8]) -> Option<(u16, u8)> {
+    if buf.len() != WM_EVT_VIS_LEN || buf[0] != WM_EVT_VIS || !wm_vis_known(buf[3]) {
+        return None;
+    }
+    Some((le16(buf, 1)?, buf[3]))
 }
 
 // ---------- per-app wm 通道编解码（K1——add-only，见 OP_WM_ATTACH 块注） ----------
@@ -3453,6 +4535,380 @@ pub fn parse_wm_detach_req(buf: &[u8]) -> Option<u32> {
         return None;
     }
     Some(u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]))
+}
+
+// ---------- 带角色挂接 + 会话寻址（GUI 根修 svc 车道——add-only） ----------
+
+/// WM_ATTACH_ROLE 请求帧长（恰 `[op][role u8]`——随行恰 1 handle 的执法在
+/// wmd on_wm 分发层，同 0x69）。
+pub const WM_ATTACH_ROLE_REQ_LEN: usize = 2;
+/// WM_ATTACH_ROLE 应答帧长（`[st=0][session u16 LE][r]`——随行恰 1 handle）。
+pub const WM_ATTACH_ROLE_REP_LEN: usize = 4;
+/// OP_WM_SESSION 请求帧长（`[op][r][session u16 LE][act u8][r16]`）。
+pub const WM_SESSION_REQ_LEN: usize = 8;
+/// OP_WM_SESSION 应答帧长（`[st=0][n_wins u8][n_vis u8][r]`——非 OK 恒 1B）。
+pub const WM_SESSION_REP_LEN: usize = 4;
+/// OP_WM_SNAPSHOT 请求帧长（`[op][sid u16 LE][0]`）。
+pub const WM_SNAP_REQ_LEN: usize = 4;
+/// OP_WM_SNAPSHOT 应答帧长（`[st=0][wid][x][y][w][h][disp_w][disp_h][flags][0]`）。
+pub const WM_SNAP_REP_LEN: usize = 18;
+/// [`WmSnapRep`] 旗标：应答随行一枚可读帧缓冲 VMO 句柄。
+pub const WM_SNAP_F_FRAME: u8 = 1 << 0;
+/// [`WmSnapRep`] 旗标：该应用窗此刻可见。
+pub const WM_SNAP_F_VISIBLE: u8 = 1 << 1;
+
+/// 挂接角色值域：[`WM_ROLE_APP`]/[`WM_ROLE_SHELL`]。
+const fn wm_role_known(r: u8) -> bool {
+    r == WM_ROLE_APP || r == WM_ROLE_SHELL
+}
+
+/// 会话动作值域：[`WM_SESSION_QUERY`]/[`WM_SESSION_SHOW`]。
+const fn wm_session_act_known(a: u8) -> bool {
+    a == WM_SESSION_QUERY || a == WM_SESSION_SHOW
+}
+
+/// 编码 WM_ATTACH_ROLE 请求（恰 2B）；角色野值 / buf 不足 → None。
+pub fn encode_wm_attach_role_req(out: &mut [u8], role: u8) -> Option<usize> {
+    if !wm_role_known(role) {
+        return None;
+    }
+    let m = out.get_mut(..WM_ATTACH_ROLE_REQ_LEN)?;
+    m[0] = OP_WM_ATTACH_ROLE;
+    m[1] = role;
+    Some(WM_ATTACH_ROLE_REQ_LEN)
+}
+
+/// 解析 WM_ATTACH_ROLE 请求：恰 2B + op + 角色值域对称拒 → role。
+pub fn parse_wm_attach_role_req(buf: &[u8]) -> Option<u8> {
+    if buf.len() != WM_ATTACH_ROLE_REQ_LEN || buf[0] != OP_WM_ATTACH_ROLE || !wm_role_known(buf[1]) {
+        return None;
+    }
+    Some(buf[1])
+}
+
+/// 编码 WM_ATTACH_ROLE 应答（恰 4B，成功形）；buf 不足 = 调用方错，assert。
+pub fn encode_wm_attach_role_rep(out: &mut [u8], session: u16) -> usize {
+    assert!(out.len() >= WM_ATTACH_ROLE_REP_LEN, "guiproto: wm attach role rep buf 不足");
+    out[0] = ST_OK;
+    out[1..3].copy_from_slice(&session.to_le_bytes());
+    out[3] = 0;
+    WM_ATTACH_ROLE_REP_LEN
+}
+
+/// 解析 WM_ATTACH_ROLE 应答——三态分离（`parse_wm_snapshot_rep` 同形）：
+/// `None` = 畸形；`Some(Err(st))` = 1B 错误应答（ST_FULL 等）；`Some(Ok(session))`
+/// = 成功（session ≠ 0 由 wmd 签发策略保证）。
+pub fn parse_wm_attach_role_rep(buf: &[u8]) -> Option<Result<u16, u8>> {
+    let st = *buf.first()?;
+    if !st_known(st) {
+        return None;
+    }
+    if st != ST_OK {
+        return if buf.len() == 1 { Some(Err(st)) } else { None };
+    }
+    if buf.len() != WM_ATTACH_ROLE_REP_LEN {
+        return None;
+    }
+    Some(Ok(le16(buf, 1)?))
+}
+
+/// 编码 OP_WM_SESSION 请求（恰 8B）；动作野值 / buf 不足 → None。`session`
+/// 任意 u16 合法（0 恒不认识——wmd 签发跳 0）。
+pub fn encode_wm_session_req(out: &mut [u8], session: u16, act: u8) -> Option<usize> {
+    if !wm_session_act_known(act) {
+        return None;
+    }
+    let m = out.get_mut(..WM_SESSION_REQ_LEN)?;
+    m[0] = OP_WM_SESSION;
+    m[1] = 0;
+    m[2..4].copy_from_slice(&session.to_le_bytes());
+    m[4] = act;
+    m[5..8].fill(0);
+    Some(WM_SESSION_REQ_LEN)
+}
+
+/// 解析 OP_WM_SESSION 请求：恰 8B + op + 动作值域对称拒 → `(session, act)`
+/// （保留位 off 1 与 5..8 恒不校验——「编什么收什么」）。
+pub fn parse_wm_session_req(buf: &[u8]) -> Option<(u16, u8)> {
+    if buf.len() != WM_SESSION_REQ_LEN || buf[0] != OP_WM_SESSION || !wm_session_act_known(buf[4]) {
+        return None;
+    }
+    Some((le16(buf, 2)?, buf[4]))
+}
+
+/// 编码 OP_WM_SESSION 成功应答（恰 4B）；buf 不足 = 调用方错，assert。
+pub fn encode_wm_session_rep(out: &mut [u8], n_wins: u8, n_vis: u8) -> usize {
+    assert!(out.len() >= WM_SESSION_REP_LEN, "guiproto: wm session rep buf 不足");
+    out[0] = ST_OK;
+    out[1] = n_wins;
+    out[2] = n_vis;
+    out[3] = 0;
+    WM_SESSION_REP_LEN
+}
+
+/// 解析 OP_WM_SESSION 应答——三态分离：`None` = 畸形；`Some(Err(st))` = 1B
+/// 错误应答（会话号不认识 = ST_NOENT）；`Some(Ok((n_wins, n_vis)))` = 成功。
+pub fn parse_wm_session_rep(buf: &[u8]) -> Option<Result<(u8, u8), u8>> {
+    let st = *buf.first()?;
+    if !st_known(st) {
+        return None;
+    }
+    if st != ST_OK {
+        return if buf.len() == 1 { Some(Err(st)) } else { None };
+    }
+    if buf.len() != WM_SESSION_REP_LEN || buf[3] != 0 {
+        return None;
+    }
+    Some(Ok((buf[1], buf[2])))
+}
+
+/// [`OP_WM_SNAPSHOT`] 应答载荷：该会话最上一枚应用窗的 id、有效矩形、显示尺寸与状态旗标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmSnapRep {
+    pub wid: u16,
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    pub disp_w: u16,
+    pub disp_h: u16,
+    pub has_frame: bool,
+    pub visible: bool,
+}
+
+/// 编码 OP_WM_SNAPSHOT 请求（恰 4B）；sid=0 或 buf 不足返 None。
+pub fn encode_wm_snap_req(out: &mut [u8], sid: u16) -> Option<usize> {
+    if sid == 0 {
+        return None;
+    }
+    let m = out.get_mut(..WM_SNAP_REQ_LEN)?;
+    m[0] = OP_WM_SNAPSHOT;
+    m[1..3].copy_from_slice(&sid.to_le_bytes());
+    m[3] = 0;
+    Some(WM_SNAP_REQ_LEN)
+}
+
+/// 解析 OP_WM_SNAPSHOT 请求：恰 4B、保留位为 0、sid != 0 → sid。
+pub fn parse_wm_snap_req(buf: &[u8]) -> Option<u16> {
+    if buf.len() != WM_SNAP_REQ_LEN || buf[0] != OP_WM_SNAPSHOT || buf[3] != 0 {
+        return None;
+    }
+    let sid = u16::from_le_bytes([buf[1], buf[2]]);
+    (sid != 0).then_some(sid)
+}
+
+/// 编码 OP_WM_SNAPSHOT 成功应答（恰 18B）。
+pub fn encode_wm_snap_rep(out: &mut [u8], r: &WmSnapRep) -> usize {
+    assert!(out.len() >= WM_SNAP_REP_LEN, "guiproto: wm snap rep buf too short");
+    out[0] = ST_OK;
+    out[1..3].copy_from_slice(&r.wid.to_le_bytes());
+    out[3..5].copy_from_slice(&r.x.to_le_bytes());
+    out[5..7].copy_from_slice(&r.y.to_le_bytes());
+    out[7..9].copy_from_slice(&r.w.to_le_bytes());
+    out[9..11].copy_from_slice(&r.h.to_le_bytes());
+    out[11..13].copy_from_slice(&r.disp_w.to_le_bytes());
+    out[13..15].copy_from_slice(&r.disp_h.to_le_bytes());
+    let mut flags = 0u8;
+    if r.has_frame {
+        flags |= WM_SNAP_F_FRAME;
+    }
+    if r.visible {
+        flags |= WM_SNAP_F_VISIBLE;
+    }
+    out[15] = flags;
+    out[16] = 0;
+    out[17] = 0;
+    WM_SNAP_REP_LEN
+}
+
+/// 解析 OP_WM_SNAPSHOT 应答：1B 非 OK 状态 → `Some(Err(st))`；18B 成功 → `Some(Ok(WmSnapRep))`；
+/// 畸形/保留位非零/未知旗标 → `None`。
+pub fn parse_wm_snap_rep(buf: &[u8]) -> Option<Result<WmSnapRep, u8>> {
+    let st = *buf.first()?;
+    if st != ST_OK {
+        return (buf.len() == 1).then_some(Err(st));
+    }
+    if buf.len() != WM_SNAP_REP_LEN || buf[16] != 0 || buf[17] != 0 {
+        return None;
+    }
+    let flags = buf[15];
+    if flags & !(WM_SNAP_F_FRAME | WM_SNAP_F_VISIBLE) != 0 {
+        return None;
+    }
+    Some(Ok(WmSnapRep {
+        wid: u16::from_le_bytes([buf[1], buf[2]]),
+        x: u16::from_le_bytes([buf[3], buf[4]]),
+        y: u16::from_le_bytes([buf[5], buf[6]]),
+        w: u16::from_le_bytes([buf[7], buf[8]]),
+        h: u16::from_le_bytes([buf[9], buf[10]]),
+        disp_w: u16::from_le_bytes([buf[11], buf[12]]),
+        disp_h: u16::from_le_bytes([buf[13], buf[14]]),
+        has_frame: flags & WM_SNAP_F_FRAME != 0,
+        visible: flags & WM_SNAP_F_VISIBLE != 0,
+    }))
+}
+
+// ---------- 系统栏与安全区契约（2026-12-03——add-only，见 OP_WM_INSETS 块注） ----------
+
+/// 动态安全区（像素；[`OP_WM_INSETS`] 应答的解析产物）。四边 = 被系统界面盖住、
+/// 应用内容不该落进的量——由 wmd 按在场可见的 SYSTEM 窗实时推导（状态栏窗
+/// 推 `status_top`、导航带窗推 `nav_bottom`；挖孔与输入法无生产者恒 0）。
+/// `src` = 来源位域（[`INSETS_SRC_*`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmInsets {
+    pub status_top: u16,
+    pub nav_bottom: u16,
+    pub cutout_left: u16,
+    pub cutout_right: u16,
+    pub ime_bottom: u16,
+    pub src: u8,
+}
+
+/// 全零安全区（无系统栏在场）。
+pub const WM_INSETS_ZERO: WmInsets = WmInsets {
+    status_top: 0,
+    nav_bottom: 0,
+    cutout_left: 0,
+    cutout_right: 0,
+    ime_bottom: 0,
+    src: 0,
+};
+
+/// OP_WM_INSETS 成功应答恰长 13B（非 OK 恒 1B）。
+pub const WM_INSETS_REP_LEN: usize = 13;
+
+/// 编码 OP_WM_INSETS 请求（恰 4B `[op][r][r16]`，无参非阻塞；buf 不足 =
+/// 调用方错，assert）。
+pub fn encode_wm_insets_req(out: &mut [u8]) -> usize {
+    assert!(out.len() >= 4, "guiproto: wm insets req buf short");
+    out[0] = OP_WM_INSETS;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0;
+    4
+}
+
+/// 解析 OP_WM_INSETS 请求：恰 4B + op 位（保留域恒不校验）。
+pub fn parse_wm_insets_req(buf: &[u8]) -> Option<()> {
+    if buf.len() != 4 || buf[0] != OP_WM_INSETS {
+        return None;
+    }
+    Some(())
+}
+
+/// 编码 OP_WM_INSETS 成功应答（恰 13B `[st=0][status_top u16][nav_bottom u16]
+/// [cutout_left u16][cutout_right u16][ime_bottom u16][src][r]`；`src` 未知位 /
+/// out 不足 → None）。
+pub fn encode_wm_insets_rep(out: &mut [u8], ins: &WmInsets) -> Option<usize> {
+    if !wm_insets_src_known(ins.src) {
+        return None;
+    }
+    let m = out.get_mut(..WM_INSETS_REP_LEN)?;
+    m[0] = ST_OK;
+    m[1..3].copy_from_slice(&ins.status_top.to_le_bytes());
+    m[3..5].copy_from_slice(&ins.nav_bottom.to_le_bytes());
+    m[5..7].copy_from_slice(&ins.cutout_left.to_le_bytes());
+    m[7..9].copy_from_slice(&ins.cutout_right.to_le_bytes());
+    m[9..11].copy_from_slice(&ins.ime_bottom.to_le_bytes());
+    m[11] = ins.src;
+    m[12] = 0;
+    Some(WM_INSETS_REP_LEN)
+}
+
+/// 解析 OP_WM_INSETS 应答——三态分离：`None` = 畸形（短成功形、`src` 未知位、
+/// 状态码野值）；`Some(Err(st))` = 1B 错误应答；`Some(Ok(insets))` = 成功。
+/// 保留位（off 12）恒不校验。
+pub fn parse_wm_insets_rep(buf: &[u8]) -> Option<Result<WmInsets, u8>> {
+    let st = *buf.first()?;
+    if !st_known(st) {
+        return None;
+    }
+    if st != ST_OK {
+        return if buf.len() == 1 { Some(Err(st)) } else { None };
+    }
+    if buf.len() != WM_INSETS_REP_LEN || !wm_insets_src_known(buf[11]) {
+        return None;
+    }
+    Some(Ok(WmInsets {
+        status_top: le16(buf, 1)?,
+        nav_bottom: le16(buf, 3)?,
+        cutout_left: le16(buf, 5)?,
+        cutout_right: le16(buf, 7)?,
+        ime_bottom: le16(buf, 9)?,
+        src: buf[11],
+    }))
+}
+
+/// OP_WM_BAR_STYLE 请求恰长 8B。
+pub const WM_BAR_STYLE_REQ_LEN: usize = 8;
+
+/// 编码 OP_WM_BAR_STYLE 请求（恰 8B `[op][r][r16][window_id u16][bar_flags][r]`；
+/// `bar_flags` 未知位 / buf 不足 → None）。
+pub fn encode_wm_bar_style_req(out: &mut [u8], window_id: u16, bar_flags: u8) -> Option<usize> {
+    if !wm_bar_flags_known(bar_flags) {
+        return None;
+    }
+    let m = out.get_mut(..WM_BAR_STYLE_REQ_LEN)?;
+    m[0] = OP_WM_BAR_STYLE;
+    m[1] = 0;
+    m[2..4].copy_from_slice(&window_id.to_le_bytes());
+    m[4] = bar_flags;
+    m[5..8].fill(0);
+    Some(WM_BAR_STYLE_REQ_LEN)
+}
+
+/// 解析 OP_WM_BAR_STYLE 请求：恰 8B + op + `bar_flags` 值域 → `(window_id,
+/// bar_flags)`（保留位恒不校验）。
+pub fn parse_wm_bar_style_req(buf: &[u8]) -> Option<(u16, u8)> {
+    if buf.len() != WM_BAR_STYLE_REQ_LEN || buf[0] != OP_WM_BAR_STYLE || !wm_bar_flags_known(buf[4]) {
+        return None;
+    }
+    Some((le16(buf, 2)?, buf[4]))
+}
+
+/// 编码 OP_WM_SCROLL_TOP 请求（恰 4B `[op][r][r16]`；buf 不足 = 调用方错，assert）。
+pub fn encode_wm_scroll_top_req(out: &mut [u8]) -> usize {
+    assert!(out.len() >= 4, "guiproto: wm scroll_top req buf short");
+    out[0] = OP_WM_SCROLL_TOP;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0;
+    4
+}
+
+/// 解析 OP_WM_SCROLL_TOP 请求：恰 4B + op 位（保留域恒不校验）。
+pub fn parse_wm_scroll_top_req(buf: &[u8]) -> Option<()> {
+    if buf.len() != 4 || buf[0] != OP_WM_SCROLL_TOP {
+        return None;
+    }
+    Some(())
+}
+
+/// 快照表项的铺到边能力位（[`WM_WIN_F_EDGE_TO_EDGE`]）。
+pub fn wm_win_edge_to_edge(e: &WmEntry) -> bool {
+    e.flags & WM_WIN_F_EDGE_TO_EDGE != 0
+}
+
+/// 快照表项的系统窗角色（承载在 `group`；非 SYSTEM 层恒 [`WM_SYS_ROLE_NONE`]）。
+pub fn wm_win_sys_role(e: &WmEntry) -> u8 {
+    if e.layer == WM_LAYER_SYSTEM {
+        e.group & 0x03
+    } else {
+        WM_SYS_ROLE_NONE
+    }
+}
+
+/// 快照表项的系统栏墨色位域（与 [`WM_BAR_F_STATUS_DARK_INK`]/
+/// [`WM_BAR_F_NAV_DARK_INK`] 同位序）。
+pub fn wm_win_ink(e: &WmEntry) -> u8 {
+    let mut f = 0u8;
+    if e.flags & WM_WIN_F_STATUS_DARK_INK != 0 {
+        f |= WM_BAR_F_STATUS_DARK_INK;
+    }
+    if e.flags & WM_WIN_F_NAV_DARK_INK != 0 {
+        f |= WM_BAR_F_NAV_DARK_INK;
+    }
+    f
 }
 
 /// 编码 INPUT_INJECT 请求：`dev_kind` ∈ {DEV_POINTER, DEV_KEYBOARD,
@@ -4285,6 +5741,94 @@ mod tests {
         assert_eq!(parse_input_poll_req(&[OP_INPUT_SUBSCRIBE, 1, 0, 0]), None);
     }
 
+    /// 应用通知请求（设置应用报时区 / 卡片排布）：往返带小端序、时区值域两端与 i16 两端；
+    /// 长度（短一字节、多一字节）、op、键（0 与 4 未分配）三面拒；与 INPUT_POLL 请求互不串门。
+    #[test]
+    fn host_notify_req_domain() {
+        let mut buf = [0u8; 8];
+        for v in [-720i16, -45, 0, 1, 480, 840, i16::MIN, i16::MAX] {
+            let n = encode_host_notify_req(&mut buf, HOST_NOTIFY_TZ, v);
+            assert_eq!(n, 4);
+            assert_eq!(buf[0], OP_HOST_NOTIFY);
+            assert_eq!(buf[1], HOST_NOTIFY_TZ);
+            // 小端：低字节在前（480 = 0x01E0）。
+            if v == 480 {
+                assert_eq!(&buf[2..4], &[0xE0, 0x01]);
+            }
+            assert_eq!(parse_host_notify_req(&buf[..n]), Some((HOST_NOTIFY_TZ, v)));
+            assert_eq!(parse_host_notify(&buf[..n]), Some(HostNotify::Tz(v)));
+        }
+        let n = encode_host_notify_req(&mut buf, HOST_NOTIFY_TZ, 480);
+        assert_eq!(parse_host_notify_req(&buf[..n - 1]), None, "one byte short");
+        assert_eq!(parse_host_notify_req(&buf[..n + 1]), None, "one byte long");
+        assert_eq!(parse_host_notify(&buf[..n - 1]), None, "one byte short");
+        assert_eq!(parse_host_notify(&buf[..n + 1]), None, "one byte long");
+        assert_eq!(
+            parse_host_notify_req(&[OP_INPUT_POLL, HOST_NOTIFY_TZ, 0xE0, 0x01]),
+            None,
+            "wrong op"
+        );
+        assert_eq!(parse_host_notify_req(&[OP_HOST_NOTIFY, 0, 0, 0]), None, "key 0 unassigned");
+        assert_eq!(parse_host_notify_req(&[OP_HOST_NOTIFY, 3, 0, 0]), None, "tz-only parser takes key 1 only");
+        assert_eq!(parse_host_notify(&[OP_HOST_NOTIFY, 0, 0, 0]), None, "key 0 unassigned");
+        assert_eq!(parse_host_notify(&[OP_HOST_NOTIFY, 4, 0, 0]), None, "key 4 unassigned");
+        assert_eq!(parse_host_notify(&[OP_HOST_NOTIFY, HOST_NOTIFY_RECENTS, 0, 1]), None, "reserved byte");
+        // The 4-byte encoder takes both 4-byte keys (device catch: the first build still asserted key 1 only
+        // and the settings app aborted on its first recents report).
+        let mut r4 = [0u8; 4];
+        assert_eq!(encode_host_notify_req(&mut r4, HOST_NOTIFY_RECENTS, 1), 4);
+        assert_eq!(parse_host_notify(&r4), Some(HostNotify::Recents(1)));
+        // The tz-only parser does not take the locale key (its frame is longer).
+        let locale = HostLocaleNotify { hour: 1, lang: HOST_LANG_EN, region: *b"US", zone: 3 };
+        let m = encode_host_locale_notify_req(&mut buf, &locale);
+        assert_eq!(parse_host_notify_req(&buf[..m]), None, "tz parser rejects the locale key");
+        assert_eq!(parse_host_notify(&[OP_HOST_NOTIFY, HOST_NOTIFY_RECENTS, 0, 0]), Some(HostNotify::Recents(0)));
+        assert_eq!(parse_host_notify(&[OP_HOST_NOTIFY, HOST_NOTIFY_RECENTS, 1, 0]), Some(HostNotify::Recents(1)));
+        assert_eq!(parse_host_notify(&[OP_HOST_NOTIFY, HOST_NOTIFY_RECENTS, 2, 0]), None);
+        // 同一条通道上的两种请求互不串门。
+        assert!(parse_input_poll_req(&buf[..n]).is_none());
+        let m2 = encode_input_poll_req(&mut buf, 3);
+        assert!(parse_host_notify(&buf[..m2]).is_none());
+    }
+
+    /// 语言与地区通知（键 2）：往返；帧长恰 8 字节；保留字节、时间制、语言、地区代码四面拒；
+    /// `zone` 原样带回（255 与各序号都合法）；op 不对与 INPUT_POLL 请求互不串门。
+    #[test]
+    fn host_locale_notify_roundtrip_and_domain() {
+        let mut buf = [0u8; 8];
+        let v = HostLocaleNotify { hour: 2, lang: HOST_LANG_ZH_HANS, region: *b"CN", zone: HOST_ZONE_DEFAULT };
+        let n = encode_host_locale_notify_req(&mut buf, &v);
+        assert_eq!(n, HOST_LOCALE_NOTIFY_LEN);
+        assert_eq!(buf, [OP_HOST_NOTIFY, HOST_NOTIFY_LOCALE, 2, HOST_LANG_ZH_HANS, b'C', b'N', HOST_ZONE_DEFAULT, 0]);
+        assert_eq!(parse_host_locale_notify_req(&buf[..n]), Some(v));
+        assert_eq!(parse_host_notify(&buf[..n]), Some(HostNotify::Locale(v)));
+        for zone in [0u8, 1, 29, 254, HOST_ZONE_DEFAULT] {
+            let v = HostLocaleNotify { hour: 0, lang: HOST_LANG_EN, region: *b"US", zone };
+            let n = encode_host_locale_notify_req(&mut buf, &v);
+            assert_eq!(parse_host_locale_notify_req(&buf[..n]), Some(v), "zone {zone}");
+        }
+        for hour in 0u8..=2 {
+            let v = HostLocaleNotify { hour, lang: HOST_LANG_EN, region: *b"DE", zone: HOST_ZONE_DEFAULT };
+            let n = encode_host_locale_notify_req(&mut buf, &v);
+            assert_eq!(parse_host_locale_notify_req(&buf[..n]), Some(v), "hour {hour}");
+        }
+        assert_eq!(parse_host_locale_notify_req(&buf[..n - 1]), None, "one byte short");
+        let mut long = [0u8; HOST_LOCALE_NOTIFY_LEN + 1];
+        long[..n].copy_from_slice(&buf[..n]);
+        assert_eq!(parse_host_locale_notify_req(&long), None, "one byte long");
+        for (i, bad) in [(2usize, 3u8), (3, 2), (4, b'c'), (5, b'1'), (7, 1)] {
+            let mut w = buf;
+            w[i] = bad;
+            assert_eq!(parse_host_locale_notify_req(&w), None, "byte {i} = {bad}");
+            assert_eq!(parse_host_notify(&w), None, "byte {i} = {bad}");
+        }
+        let mut w = buf;
+        w[0] = OP_INPUT_POLL;
+        assert_eq!(parse_host_locale_notify_req(&w), None, "wrong op");
+        let m = encode_input_poll_req(&mut w, 3);
+        assert_eq!(parse_host_locale_notify_req(&w[..m]), None, "input poll is not a notify");
+    }
+
     #[test]
     fn input_events_rep_roundtrip_and_accessor() {
         // 混合采样数三事件批（0/1/3 历史）往返 + 逐项访问器。
@@ -4813,6 +6357,232 @@ mod tests {
     }
 
     #[test]
+    fn softpanel_switch_inflight_slower_cancelled() {
+        // 面板现行 120、降到 60 的切档在途、再请求 120：请求与面板现行周期相同，
+        // 是「撤回在途的降档」——放行。撤回之后没有在途，也就没有生效拍：此后的拍点
+        // 一个不丢（切档丢帧窗不重开）、last_ack 仍是空、DET 的钟不重锚。此前它落到
+        // 同档检查上被拒，仲裁核与面板失步一秒半（脉冲落在降档在途窗里）。FREE 与 DET
+        // 都走，切档丢帧旋钮开着：撤回若重开两拍窗，空提交那一拍起会丢两拍。
+        for det in [false, true] {
+            let c = softpanel::PanelCfg {
+                mode: if det { softpanel::MODE_DETERMINISTIC } else { softpanel::MODE_FREE },
+                sw_drop: 2,
+                ..softpanel::PanelCfg::DEFAULT
+            };
+            let mut p = softpanel::SoftPanel::new(c, 120);
+            assert_eq!(p.request_refresh(60), Some(()), "在途降档 120→60");
+            assert_eq!(p.request_refresh(120), Some(()), "撤回在途的降档：与现行周期相同也放行");
+            assert_eq!(p.last_ack(), None, "撤回没有生效拍");
+            let t0 = p.on_point(10_000_000_000).unwrap();
+            let t1 = p.on_point(10_008_333_333).unwrap();
+            let t2 = p.on_point(10_016_666_666).unwrap();
+            let t3 = p.on_point(10_025_000_000).unwrap();
+            assert_eq!(
+                (t0.refresh_ns, t1.refresh_ns, t2.refresh_ns, t3.refresh_ns, p.hz(), p.period_ns()),
+                (8_333_333, 8_333_333, 8_333_333, 8_333_333, 120, 8_333_333),
+                "撤回之后档没动，拍点都在"
+            );
+            assert_eq!(p.last_ack(), None, "撤回之后没有空提交");
+            for (a, b) in [(t0, t1), (t1, t2), (t2, t3)] {
+                // DET 的虚拟钟每拍走一个周期（8_333_333）；FREE 腿的标称点是手填的，末一段差
+                // 一纳秒。两腿的拍距都落在这两个值之间。
+                assert!((8_333_333..=8_333_334).contains(&(b.ts_ns - a.ts_ns)), "ts 链不断：{} 到 {}", a.ts_ns, b.ts_ns);
+            }
+        }
+        // 自由量程、从逐帧形态的拍点入口 `on_scan` 进（`per_frame` 位软面板只上报不分支，
+        // FREE 态下 `on_scan` 与 `on_point` 同尾——这一腿是入口与量程两面的冒烟，不是逐帧
+        // 形态本身；逐帧形态的实抓在 k6-p6f 那一靴）：同一件事再走一遍。
+        let c = softpanel::PanelCfg { model: RATE_MODEL_FREERANGE, ..softpanel::PanelCfg::DEFAULT };
+        let mut p = softpanel::SoftPanel::new(c, 120);
+        assert_eq!(p.request_refresh(60), Some(()), "逐帧：在途降档 120→60");
+        assert_eq!(p.request_refresh(120), Some(()), "逐帧：撤回在途的降档");
+        assert_eq!(p.pending_hz(), None, "撤回之后没有在途");
+        let t0 = p.on_scan(10_000_000_000).unwrap();
+        let t1 = p.on_scan(11_000_000_000).unwrap();
+        let t2 = p.on_scan(12_000_000_000).unwrap();
+        assert_eq!(
+            (t0.refresh_ns, t1.refresh_ns, t2.refresh_ns, p.hz(), p.last_ack()),
+            (8_333_333, 8_333_333, 8_333_333, 120, None),
+            "逐帧：撤回之后档没动，没有生效拍"
+        );
+        let mut p = softpanel::SoftPanel::new(softpanel::PanelCfg::DEFAULT, 120);
+        p.request_refresh(60);
+        p.request_refresh(120);
+        // 撤回之后没有在途：同档请求照旧拒；更慢的降档当即受理，不必等窗走完。
+        assert_eq!(p.request_refresh(120), None, "没有在途可撤时同档照旧拒");
+        assert_eq!(p.request_refresh(60), Some(()), "撤回之后降档当即受理");
+        assert_eq!(p.request_refresh(30), None, "更慢打断不了在途的 60");
+        assert_eq!(p.request_refresh(60), None, "同速在途重复仍拒");
+        p.on_point(10_000_000_000).unwrap();
+        let t = p.on_point(10_008_333_333).unwrap();
+        assert_eq!((t.refresh_ns, p.hz()), (16_666_667, 60), "降档照常两拍生效");
+    }
+
+    #[test]
+    fn softpanel_switch_inflight_faster_cancelled() {
+        // 反过来的一形：面板现行 60、升到 120 的切档在途、再请求 60。请求与面板现行周期
+        // 相同就是撤回在途的升档——放行，面板停在 60。此前它按「在途更快」被拒，等在途
+        // 的升档落地，面板是 120、调用方记的是 60。FREE 与 DET 都走。
+        let p60 = softpanel::period_of(60);
+        for det in [false, true] {
+            let c = softpanel::PanelCfg {
+                mode: if det { softpanel::MODE_DETERMINISTIC } else { softpanel::MODE_FREE },
+                ..softpanel::PanelCfg::DEFAULT
+            };
+            let mut p = softpanel::SoftPanel::new(c, 60);
+            assert_eq!(p.request_refresh(120), Some(()), "在途升档 60→120");
+            p.on_point(10_000_000_000).unwrap();
+            assert_eq!(p.request_refresh(60), Some(()), "撤回在途的升档：与现行周期相同也放行");
+            let t1 = p.on_point(10_000_000_000 + p60).unwrap();
+            let t2 = p.on_point(10_000_000_000 + 2 * p60).unwrap();
+            let t3 = p.on_point(10_000_000_000 + 3 * p60).unwrap();
+            assert_eq!(
+                (t1.refresh_ns, t2.refresh_ns, t3.refresh_ns, p.hz()),
+                (p60 as u32, p60 as u32, p60 as u32, 60),
+                "撤回之后档没动"
+            );
+            assert_eq!(p.last_ack(), None, "撤回没有生效拍");
+            assert_eq!(p.request_refresh(120), Some(()), "撤回之后升档当即受理");
+            p.on_point(10_000_000_000 + 4 * p60).unwrap();
+            let t5 = p.on_point(10_000_000_000 + 5 * p60).unwrap();
+            assert_eq!((t5.refresh_ns, p.hz()), (8_333_333, 120), "升档照常两拍生效");
+        }
+    }
+
+    /// 照 guifbd `arb_exec` 的执行序走第三形：降档在途时又提交了一个更慢的降档，请求
+    /// 被拒。被拒之后裁决档要对到面板的去向（在途的那一档），不是它的现行档——对到
+    /// 现行档的话，在途落地之后裁决与面板就对不上，这期间的输入脉冲是空操作，要等下一次
+    /// 裁决才对得上。FREE 与 DET 两种面板形态都走。
+    #[test]
+    fn arb_exec_seq_rejected_while_inflight_resyncs_to_inflight() {
+        fn exec(a: &mut Arbiter, p: &mut softpanel::SoftPanel, d: Decision) {
+            if let Decision::Switch { hz, .. } = d {
+                if p.request_refresh(hz).is_none() {
+                    a.on_switch_rejected(p.pending_hz().unwrap_or(p.hz()));
+                }
+            }
+        }
+        for det in [false, true] {
+            let c = if det {
+                softpanel::PanelCfg { mode: softpanel::MODE_DETERMINISTIC, ..softpanel::PanelCfg::DEFAULT }
+            } else {
+                softpanel::PanelCfg::DEFAULT
+            };
+            let mut a = Arbiter::new(&c, 120);
+            let mut p = softpanel::SoftPanel::new(c, 120);
+            // Interactive 票：降到 60。先落降档驻留的锚，一秒后提交，在途。
+            a.on_vote(0, false, bal(Intent::Interactive as u8, 0, 0, 60));
+            let d = a.on_time(1_000_000_000, false);
+            assert_eq!(d, Decision::Switch { hz: 60, src: Src::Dwell });
+            exec(&mut a, &mut p, d);
+            assert_eq!((a.hz(), p.hz(), p.pending_hz()), (60, 120, Some(60)), "降档提交：在途 60");
+            // 两拍之内换了 Maintenance 票：目标 30，驻留满后提交，比在途的 60 更慢——被拒。
+            // 逐帧形态两拍的在途窗约两秒，一秒的驻留满得了；周期形态拍点八到十七毫秒一拍，
+            // 这一形到不了，所以这里不推拍点。
+            a.on_vote(1_000_000_001, false, bal(Intent::Maintenance as u8, 0, 0, 0));
+            let d = a.on_time(2_000_000_001, false);
+            assert_eq!(d, Decision::Switch { hz: 30, src: Src::Dwell });
+            exec(&mut a, &mut p, d);
+            assert_eq!((a.hz(), p.hz(), p.pending_hz()), (60, 120, Some(60)), "被拒：裁决档对到在途的 60，不是现行的 120");
+            // 在途落地：两者都在 60（对到现行档的话这里裁决 120、面板 60）。
+            p.on_point(10_000_000_000).unwrap();
+            let tick = p.on_point(10_016_666_667).unwrap();
+            assert_eq!((tick.refresh_ns, p.hz(), a.hz()), (16_666_667, 60, 60), "在途落地之后对得上");
+            // 落地之后来了输入脉冲：照常起臂（裁决是 120 的话它是空操作）。
+            let d = a.on_input_pulse(2_000_000_002, false);
+            assert_eq!(d, Decision::Switch { hz: 120, src: Src::Boost });
+            exec(&mut a, &mut p, d);
+            assert_eq!((a.hz(), p.hz(), p.pending_hz()), (120, 60, Some(120)), "升档提交：在途 120");
+            p.on_point(10_033_333_334).unwrap();
+            let tick = p.on_point(10_041_666_667).unwrap();
+            assert_eq!((tick.refresh_ns, p.hz(), a.hz()), (8_333_333, 120, 120), "两拍后两者都在 120");
+        }
+    }
+
+    /// 照 guifbd `arb_exec` 的执行序（Switch → `request_refresh`，被拒就把裁决档对到
+    /// 面板的去向）走一遍：降档提交在途时来了一个输入脉冲。升档请求必须受理，
+    /// 裁决档与面板生效档才对得上。FREE 与 DET 两种面板形态都走。
+    #[test]
+    fn arb_exec_seq_pulse_during_dwell_inflight_stays_in_sync() {
+        fn exec(a: &mut Arbiter, p: &mut softpanel::SoftPanel, d: Decision) {
+            if let Decision::Switch { hz, .. } = d {
+                if p.request_refresh(hz).is_none() {
+                    a.on_switch_rejected(p.pending_hz().unwrap_or(p.hz()));
+                }
+            }
+        }
+        fn cfg(det: bool) -> softpanel::PanelCfg {
+            if det {
+                softpanel::PanelCfg { mode: softpanel::MODE_DETERMINISTIC, ..softpanel::PanelCfg::DEFAULT }
+            } else {
+                softpanel::PanelCfg::DEFAULT
+            }
+        }
+        for det in [false, true] {
+            let c = cfg(det);
+            let mut a = Arbiter::new(&c, 60);
+            let mut p = softpanel::SoftPanel::new(c, 60);
+            let mut t = 10_000_000_000u64;
+            let d = a.on_input_pulse(t, false);
+            exec(&mut a, &mut p, d);
+            assert_eq!((a.hz(), p.hz()), (120, 60), "升档提交：裁决 120、生效要等两拍");
+            p.on_point(t).unwrap();
+            t += 16_666_667;
+            let tick = p.on_point(t).unwrap();
+            assert_eq!((tick.refresh_ns, p.hz(), a.hz()), (8_333_333, 120, 120), "第 2 拍生效");
+            // 加速窗到期（500ms）加降档驻留（1s）：降档提交，在途。窗到期后的第一次醒
+            // 只落降档驻留的锚，一秒后再醒才提交。
+            t += 2_000_000_000;
+            let d = a.on_time(t, false);
+            assert_eq!(d, Decision::Stay, "窗到期后的第一次醒只落锚");
+            t += 1_000_000_000;
+            let d = a.on_time(t, false);
+            exec(&mut a, &mut p, d);
+            assert_eq!((a.hz(), p.hz()), (60, 120), "降档提交：裁决 60、生效还是 120");
+            // 就在这两拍之内来了一个输入脉冲。
+            let d = a.on_input_pulse(t + 1, false);
+            exec(&mut a, &mut p, d);
+            assert_eq!(a.hz(), 120, "升档请求受理，裁决档没被写回");
+            p.on_point(t).unwrap();
+            t += 16_666_667;
+            let tick = p.on_point(t).unwrap();
+            assert_eq!((tick.refresh_ns, p.hz(), a.hz()), (8_333_333, 120, 120), "两拍后两者都在 120");
+            // 没有新脉冲时的降档照旧：窗走完、落锚、一秒后提交，两拍后生效。
+            t += 2_000_000_000;
+            let d = a.on_time(t, false);
+            assert_eq!(d, Decision::Stay, "只落锚");
+            t += 1_000_000_000;
+            let d = a.on_time(t, false);
+            exec(&mut a, &mut p, d);
+            assert_eq!((a.hz(), p.hz()), (60, 120), "降档提交");
+            p.on_point(t).unwrap();
+            t += 16_666_667;
+            let tick = p.on_point(t).unwrap();
+            assert_eq!((tick.refresh_ns, p.hz(), a.hz()), (16_666_667, 60, 60));
+        }
+    }
+
+    /// 探针那一颗牙的根据：一次受理的切档，第 2 个拍点的应答里 refresh 就是新周期
+    ///（第 1 个拍点还是旧钟）。FREE 与 DET 都走；gfxdemo 的 arb1 段第二个等拍的应答
+    /// 读的就是这个周期（上界是一个请求往返，见那段注释）。
+    #[test]
+    fn softpanel_second_tick_reports_new_refresh() {
+        for det in [false, true] {
+            let c = if det {
+                softpanel::PanelCfg { mode: softpanel::MODE_DETERMINISTIC, ..softpanel::PanelCfg::DEFAULT }
+            } else {
+                softpanel::PanelCfg::DEFAULT
+            };
+            let mut p = softpanel::SoftPanel::new(c, 60);
+            assert_eq!(p.request_refresh(120), Some(()));
+            let t1 = p.on_point(10_000_000_000).unwrap();
+            assert_eq!((t1.refresh_ns, p.hz()), (16_666_667, 60), "第 1 拍报旧周期");
+            let t2 = p.on_point(10_016_666_667).unwrap();
+            assert_eq!((t2.refresh_ns, p.hz()), (8_333_333, 120), "第 2 拍报新周期");
+        }
+    }
+
+    #[test]
     fn softpanel_fault_knobs() {
         // drop=1000‰ → 全丢（seq 仍消耗——面板拍点在、事件不投递）。
         let cfg = softpanel::PanelCfg { drop_permille: 1000, ..softpanel::PanelCfg::DEFAULT };
@@ -5255,11 +7025,11 @@ mod tests {
         let _ = encode_wm_create_req(&mut f, &good_create).unwrap();
         f[1] = 3;
         assert_eq!(parse_wm_create_req(&f), None);
-        let bad_flags = WmCreateReq { flags: WM_CREATE_F_AVOID_SYS | 0x02, ..good_create };
+        let bad_flags = WmCreateReq { flags: WM_CREATE_F_AVOID_SYS | 0x10, ..good_create };
         assert_eq!(encode_wm_create_req(&mut buf, &bad_flags), None);
         let mut f = [0u8; WM_CREATE_REQ_LEN];
         let _ = encode_wm_create_req(&mut f, &good_create).unwrap();
-        f[2] = 0x02;
+        f[2] = 0x10;
         assert_eq!(parse_wm_create_req(&f), None);
         // SET：mask=0 / mask 未知位 0x08 / vis 野值 2（vis 无条件执法——
         // masked-out 也拒，Q18）。
@@ -5290,16 +7060,18 @@ mod tests {
             None
         );
         assert_eq!(encode_wm_set_req(&mut buf, &WmSetReq { vis: 2, ..good }), None);
-        // 快照表项：layer 野值 3（波3 收宽同 CREATE）/ flags 未知位 0x04（off 头+15）。
+        // 快照表项：layer 野值 3（波3 收宽同 CREATE）/ flags 未知位 0x40（off 头+15；
+        // 0x08..0x20 自系统栏契约起是 EDGE_TO_EDGE/STATUS_DARK_INK/NAV_DARK_INK——
+        // 未知位样本顺移到 bit 6，「未知位双侧拒」断言本身不变）。
         let n = encode_wm_snapshot_rep(&mut buf, &wm_snap_sample(1)).unwrap();
         let mut f = buf;
         f[WM_SNAP_HEAD + 13] = 3;
         assert_eq!(parse_wm_snapshot_rep(&f[..n]), None);
         let mut f = buf;
-        f[WM_SNAP_HEAD + 15] = 0x04;
+        f[WM_SNAP_HEAD + 15] = 0x40;
         assert_eq!(parse_wm_snapshot_rep(&f[..n]), None);
         let mut bad_snap = wm_snap_sample(1);
-        bad_snap.entries[0].flags = WM_WIN_F_FOCUSED | 0x04;
+        bad_snap.entries[0].flags = WM_WIN_F_FOCUSED | 0x40;
         assert_eq!(encode_wm_snapshot_rep(&mut buf, &bad_snap), None);
         bad_snap.entries[0].layer = 3;
         assert_eq!(encode_wm_snapshot_rep(&mut buf, &bad_snap), None);
@@ -5593,6 +7365,15 @@ mod tests {
         let tie_b = WmEntry { id: 5, ..low };
         let tie_a_table = [WmEntry { id: 4, ..low }, tie_b];
         assert_eq!(wm_hit_test(&tie_a_table, 400, 300), Some(4)); // 平局表序靠前
+        // 组③b（GUI 根修第二轮）：layer/z 双平局时持焦者优先——同层同 z 两枚
+        // 窗叠放，点击归聚焦的那枚（与显示面叠序对齐）；焦点不越级：低 z 的
+        // 持焦窗仍输给高 z 的非持焦窗。
+        let foc = WmEntry { id: 5, flags: WM_WIN_F_VISIBLE | WM_WIN_F_FOCUSED, ..low };
+        let unf = WmEntry { id: 4, ..low };
+        assert_eq!(wm_hit_test(&[unf, foc], 400, 300), Some(5), "后见的持焦窗压过先见的同层同 z 窗");
+        assert_eq!(wm_hit_test(&[foc, unf], 400, 300), Some(5));
+        let foc_low = WmEntry { flags: WM_WIN_F_VISIBLE | WM_WIN_F_FOCUSED, ..low };
+        assert_eq!(wm_hit_test(&[foc_low, high], 400, 300), Some(2), "z 高者仍在上");
         // 组④避让带：系统状态栏占 y∈[0,30)，app 有效几何自 y=30 起（避让
         // 已重推导进表项）——带内命中系统窗；系统窗缺席则带内无命中（app
         // 有效矩形不覆盖 = 击穿出表）。
@@ -6142,6 +7923,113 @@ mod tests {
         assert_eq!(s.on_input_pulse(T, false), Decision::Switch { hz: 120, src: Src::Boost });
     }
 
+    /// A6 可观测窗不变量：脉冲之后、[`A6_OBSERVE_NS`] 之前，不管时钟醒与拍点
+    /// 怎么排，仲裁器都不离开加速档、不出切换；窗沿一过才是设计内的回降。
+    /// 时钟醒的时刻表取三样：一毫秒一步走满、只醒四次的稀疏表、线性同余生成的
+    /// 两百个伪随机时刻；仲裁核的配置取两种：缺省的与 DET 的（DET 只多开测试档
+    /// 准入，裁决计时与缺省相同——这一腿是冗余的保险）。探针在这个窗里读到别的
+    /// 档，因此只能是仲裁没起作用（[`a6_read_class`] 判 `Miss`）。
+    #[test]
+    fn arb_a6_observe_window_invariant() {
+        assert_eq!(A6_OBSERVE_NS, T_TOUCH_BOOST_NS + T_DOWN_DWELL_NS);
+        assert_eq!(A6_OBSERVE_NS, 1_500_000_000);
+        let dense: Vec<u64> = (1..1_500).map(|i| i * 1_000_000).collect();
+        let sparse: Vec<u64> = vec![499_000_000, 501_000_000, 1_400_000_000, 1_499_999_999];
+        let mut lcg: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut scattered: Vec<u64> = Vec::new();
+        for _ in 0..200 {
+            lcg = lcg.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            scattered.push(lcg % A6_OBSERVE_NS);
+        }
+        scattered.sort_unstable();
+        let tables: [(&str, Vec<u64>); 3] = [("密", dense), ("少", sparse), ("散", scattered)];
+        // 仲裁核的两种配置都走一遍：缺省的与 DET 的。
+        let cfgs: [(&str, fn(u16) -> Arbiter); 2] = [("缺省", ar_boot), ("DET", ar_det)];
+        for (cfg, mk) in cfgs {
+            for (name, times) in &tables {
+                let mut a = mk(60);
+                assert_eq!(a.on_input_pulse(0, false), Decision::Switch { hz: 120, src: Src::Boost }, "{cfg}：起臂即升");
+                for &t in times {
+                    assert_eq!(a.on_time(t, false), Decision::Stay, "{cfg}/{name}表：窗内 {t}ns 的时钟醒不该切换");
+                    assert_eq!(a.on_tick(t, false), Decision::Stay, "{cfg}/{name}表：窗内 {t}ns 的拍点不该切换");
+                    assert_eq!(a.hz(), 120, "{cfg}/{name}表：窗内 {t}ns 该还在 120");
+                }
+                // 窗沿上那一次醒可切可不切（看降档驻留的锚落在哪）；最迟到窗沿加
+                // 一个降档驻留必切回 60——这是设计内的回降。
+                let at_edge = a.on_time(A6_OBSERVE_NS, false);
+                let after = if matches!(at_edge, Decision::Switch { .. }) {
+                    at_edge
+                } else {
+                    assert_eq!(at_edge, Decision::Stay);
+                    a.on_time(A6_OBSERVE_NS + T_DOWN_DWELL_NS, false)
+                };
+                assert_eq!(after, Decision::Switch { hz: 60, src: Src::Dwell }, "{cfg}/{name}表：窗后该回降");
+                assert_eq!(a.hz(), 60);
+            }
+            // 界是紧的：一毫秒一步的表在窗沿前一刻仍是 120，窗沿上那一次醒就切回。
+            let mut a = mk(60);
+            a.on_input_pulse(0, false);
+            for i in 1..1_500 {
+                a.on_time(i * 1_000_000, false);
+                a.on_tick(i * 1_000_000, false);
+            }
+            assert_eq!(a.hz(), 120, "{cfg}：窗沿前一刻仍在 120");
+            assert_eq!(a.on_time(A6_OBSERVE_NS, false), Decision::Switch { hz: 60, src: Src::Dwell }, "{cfg}：窗沿上切回");
+        }
+    }
+
+    /// A6 探针读数的判法：读到期望档一律算读到；读到别的档时，两个时长
+    /// （上一个脉冲到这一个脉冲、这一个脉冲到读回）都不足 [`A6_OBSERVE_NS`]
+    /// 才算没加速，否则算读晚了；界本身算读晚了。
+    #[test]
+    fn arb_a6_read_class_boundaries() {
+        let w = A6_OBSERVE_NS;
+        assert_eq!(a6_read_class(0, 0, 120, 120), A6Read::Boost);
+        assert_eq!(a6_read_class(w, w, 120, 120), A6Read::Boost, "读晚了但读到也算读到");
+        assert_eq!(a6_read_class(u64::MAX, u64::MAX, 120, 120), A6Read::Boost);
+        assert_eq!(a6_read_class(0, 0, 60, 120), A6Read::Miss);
+        assert_eq!(a6_read_class(w - 1, w - 1, 60, 120), A6Read::Miss, "两个时长都在窗内是没加速");
+        assert_eq!(a6_read_class(0, w - 1, 30, 120), A6Read::Miss);
+        assert_eq!(a6_read_class(w, 0, 60, 120), A6Read::Late, "两次起臂之间隔了一个窗：不作数");
+        assert_eq!(a6_read_class(0, w, 60, 120), A6Read::Late, "读回离这一次起臂满了一个窗：不作数");
+        assert_eq!(a6_read_class(w - 1, w, 60, 120), A6Read::Late);
+        assert_eq!(a6_read_class(w, w - 1, 60, 120), A6Read::Late);
+        assert_eq!(a6_read_class(u64::MAX, 0, 30, 120), A6Read::Late);
+        assert_eq!(a6_read_class(0, u64::MAX, 30, 120), A6Read::Late);
+        // 期望档随面板给（FreeRange 直取 90 那一类）：判法不钉 120。
+        assert_eq!(a6_read_class(0, 0, 90, 90), A6Read::Boost);
+        assert_eq!(a6_read_class(0, 0, 120, 90), A6Read::Miss);
+    }
+
+    /// 窗内补脉冲是空操作，窗从它重新起算：脉冲之后、窗沿之前每隔 50 毫秒取一个
+    /// 时刻再发一次脉冲，裁决都是 Stay、面板仍在加速档；这一次脉冲之后满一个窗
+    /// 之前不回降（此前落下的降档驻留的锚被它清掉），窗沿上才切回。仲裁核的两种
+    /// 配置（缺省与 DET）都走。探针「两个拍点 → 补一个脉冲 → 读回」的读回那一跳，
+    /// 靠这一条由补脉冲重开的窗护着。
+    #[test]
+    fn arb_a6_rearm_within_observe_window() {
+        let cfgs: [(&str, fn(u16) -> Arbiter); 2] = [("缺省", ar_boot), ("DET", ar_det)];
+        for (cfg, mk) in cfgs {
+            let mut r = T_TOUCH_BOOST_NS;
+            while r < A6_OBSERVE_NS {
+                let mut a = mk(60);
+                assert_eq!(a.on_input_pulse(0, false), Decision::Switch { hz: 120, src: Src::Boost });
+                assert_eq!(a.on_time(r - 1, false), Decision::Stay);
+                assert_eq!(a.hz(), 120);
+                assert_eq!(a.on_input_pulse(r, false), Decision::Stay, "{cfg}：{r}ns 再起臂是空操作");
+                assert_eq!(a.hz(), 120);
+                assert_eq!(a.on_time(r + T_TOUCH_BOOST_NS, false), Decision::Stay, "{cfg}：{r}ns 之后加速窗到期只是落锚");
+                assert_eq!(a.on_time(r + A6_OBSERVE_NS - 1, false), Decision::Stay, "{cfg}：{r}ns 之后窗沿前一刻不降");
+                assert_eq!(
+                    a.on_time(r + A6_OBSERVE_NS, false),
+                    Decision::Switch { hz: 60, src: Src::Dwell },
+                    "{cfg}：{r}ns 之后窗沿上切回"
+                );
+                r += 50_000_000;
+            }
+        }
+    }
+
     #[test]
     fn arb_a10_hint_dense_upshift() {
         // 正面①「不迟一帧」：Interactive pref=120 票 + 当前 60（票落账零拍
@@ -6347,7 +8235,7 @@ mod tests {
             }
             if let Decision::Switch { hz, .. } = arb.on_tick(now, false) {
                 if panel.request_refresh(hz).is_none() {
-                    arb.on_switch_rejected(panel.hz());
+                    arb.on_switch_rejected(panel.pending_hz().unwrap_or(panel.hz()));
                 } else {
                     switches += 1;
                 }
@@ -6511,5 +8399,659 @@ mod tests {
         assert_eq!(g.hz(), 70);
         assert_eq!(g.on_content_cadence(0), Decision::Stay, "内容 0 复位不迁移");
         assert_eq!(g.lfc_k(), 0);
+    }
+
+    // —— B2 显示电源四态仲裁（POWER_OFF / POWER_AOD / POWER_DIM / POWER_NORMAL） ——
+
+    #[test]
+    fn arb_power_off_forces_stop_and_rejects_wakeups() {
+        let mut a = ar_vrr(PANEL_VRR_CAPABLE, RATE_MODEL_TIERED, 60);
+        assert_eq!(a.power_mode(), POWER_NORMAL);
+        // 活跃态 + 触摸加速 + 交互票 → 切 POWER_OFF 立即强制停帧并清 boost/醒点。
+        a.on_vote(0, false, bal(Intent::Interactive as u8, 0, 0, 120));
+        assert_eq!(a.on_input_pulse(T, false), Decision::Switch { hz: 120, src: Src::Boost });
+        assert!(a.boost_active(2 * T));
+        assert_eq!(a.on_power_mode(2 * T, false, POWER_OFF), Decision::StopFrame);
+        assert!(a.stopped());
+        assert_eq!(a.power_mode(), POWER_OFF);
+        assert!(!a.boost_active(2 * T));
+        assert_eq!(a.next_wake(2 * T), None);
+        // 幂等再发 POWER_OFF：保持 Stay。
+        assert_eq!(a.on_power_mode(3 * T, false, POWER_OFF), Decision::Stay);
+        // 熄屏期间拒绝一切唤醒：on_activity（后台重绘/damage）、on_input_pulse、
+        // 高刷投票、密集预告、拍点、时钟与 LFC 均保持停帧。
+        assert_eq!(a.on_activity(4 * T), Decision::Stay);
+        assert_eq!(a.on_input_pulse(5 * T, false), Decision::Stay);
+        assert_eq!(a.on_vote(6 * T, false, bal(Intent::LatencyCritical as u8, 0, 0, 240)), Decision::Stay);
+        assert_eq!(a.on_present_hint(7 * T, false, true), Decision::Stay);
+        assert_eq!(a.on_tick(8 * T, false), Decision::Stay);
+        assert_eq!(a.on_time(9 * T, false), Decision::Stay);
+        assert_eq!(a.on_content_cadence(24), Decision::Stay);
+        assert!(a.stopped());
+        assert_eq!(a.hz(), 120);
+        assert!(!a.boost_active(5 * T));
+        assert_eq!(a.next_wake(9 * T), None);
+    }
+
+    #[test]
+    fn arb_power_aod_locks_lowest_tier_and_ignores_touch() {
+        // Tiered 与 FreeRange 面板进入 POWER_AOD 均冻结到最低档 1Hz，且不因触摸/高刷票升档。
+        for (model, label) in [(RATE_MODEL_TIERED, "Tiered"), (RATE_MODEL_FREERANGE, "FreeRange")] {
+            let cfg = softpanel::PanelCfg { model, vrr: PANEL_VRR_CAPABLE, ..softpanel::PanelCfg::DEFAULT };
+            let mut a = Arbiter::new(&cfg, 60);
+            let mut panel = softpanel::SoftPanel::new(cfg, 60);
+            a.on_vote(0, false, bal(Intent::Interactive as u8, 0, 0, 120));
+            assert_eq!(a.on_input_pulse(T, false), Decision::Switch { hz: 120, src: Src::Boost });
+            assert_eq!(
+                a.on_power_mode(2 * T, false, POWER_AOD),
+                Decision::Switch { hz: 1, src: Src::Platform },
+                "{label}: POWER_AOD 应立即锁最低档 1Hz"
+            );
+            assert_eq!(a.power_mode(), POWER_AOD);
+            assert_eq!(a.hz(), 1);
+            assert!(!a.stopped());
+            assert_eq!(panel.request_refresh(1), Some(()), "{label}: softpanel 受理 1Hz AOD 档");
+            // 触摸脉冲、高刷票、预告、连续拍点、LFC 均不得抬高刷新率。
+            assert_eq!(a.on_input_pulse(3 * T, false), Decision::Stay);
+            assert!(!a.boost_active(3 * T));
+            assert_eq!(a.on_vote(4 * T, false, bal(Intent::LatencyCritical as u8, 60, 480, 480)), Decision::Stay);
+            assert_eq!(a.on_present_hint(5 * T, false, true), Decision::Stay);
+            assert_eq!(a.on_tick(6 * T, false), Decision::Stay);
+            assert_eq!(a.on_tick(7 * T, false), Decision::Stay);
+            assert_eq!(a.on_content_cadence(24), Decision::Stay);
+            assert_eq!(a.hz(), 1, "{label}: AOD 期间恒锁 1Hz");
+        }
+    }
+
+    #[test]
+    fn arb_power_off_to_normal_recovery() {
+        // 场景①：活跃态 POWER_OFF → 拒后台唤醒 → 切回 POWER_NORMAL 立即 Resume 并恢复常规仲裁。
+        let mut a = ar_boot(60);
+        assert_eq!(a.on_power_mode(T, false, POWER_OFF), Decision::StopFrame);
+        assert_eq!(a.on_activity(2 * T), Decision::Stay);
+        assert!(a.stopped());
+        assert_eq!(a.on_power_mode(3 * T, false, POWER_NORMAL), Decision::Resume);
+        assert!(!a.stopped());
+        assert_eq!(a.power_mode(), POWER_NORMAL);
+        assert_eq!(a.on_input_pulse(4 * T, false), Decision::Switch { hz: 120, src: Src::Boost });
+        assert_eq!(a.hz(), 120);
+
+        // 场景②：静默态 POWER_OFF → POWER_NORMAL(quiet=true) 仍遵循 A7 静默停帧，但此后 on_activity 恢复生效。
+        let mut q = ar_boot(60);
+        assert_eq!(q.on_power_mode(T, true, POWER_OFF), Decision::StopFrame);
+        assert_eq!(q.on_activity(2 * T), Decision::Stay, "OFF 下拒 on_activity");
+        assert_eq!(q.on_power_mode(3 * T, true, POWER_NORMAL), Decision::Stay);
+        assert!(q.stopped());
+        assert_eq!(q.on_activity(4 * T), Decision::Resume, "离开 OFF 后 on_activity 恢复破停");
+        assert!(!q.stopped());
+
+        // 场景③：POWER_OFF → POWER_AOD 直接切至 1Hz，再切 POWER_NORMAL 恢复正常升档。
+        let mut b = ar_boot(60);
+        assert_eq!(b.on_power_mode(T, true, POWER_OFF), Decision::StopFrame);
+        assert_eq!(b.on_power_mode(2 * T, true, POWER_AOD), Decision::Switch { hz: 1, src: Src::Platform });
+        assert!(!b.stopped());
+        assert_eq!(b.hz(), 1);
+        assert_eq!(b.on_power_mode(3 * T, false, POWER_NORMAL), Decision::Stay);
+        assert_eq!(b.on_tick(4 * T, false), Decision::Stay);
+        assert_eq!(b.on_tick(5 * T, false), Decision::Switch { hz: 60, src: Src::Platform });
+    }
+
+    #[test]
+    fn arb_power_dim_regression_preserved() {
+        // 既有 POWER_DIM 语义零变更回归：偏好降一档、不强制停帧、不锁 1Hz、触摸与活动照常有效。
+        let mut a = ar_boot(30);
+        a.on_vote(0, false, bal(Intent::Interactive as u8, 0, 0, 120));
+        assert_eq!(a.on_power_mode(T, false, POWER_DIM), Decision::Stay);
+        assert_eq!(a.power_mode(), POWER_DIM);
+        assert!(!a.stopped());
+        assert_eq!(a.on_tick(2 * T, false), Decision::Stay);
+        assert_eq!(a.on_tick(3 * T, false), Decision::Switch { hz: 60, src: Src::Dim });
+        // DIM 下触摸 boost 与 NORMAL 撤销降档均保持原样。
+        assert_eq!(a.on_input_pulse(4 * T, false), Decision::Switch { hz: 120, src: Src::Boost });
+        assert_eq!(a.on_power_mode(5 * T, false, POWER_NORMAL), Decision::Stay);
+        assert_eq!(a.power_mode(), POWER_NORMAL);
+        assert_eq!(a.on_time(5 * T + T_TOUCH_BOOST_NS + T_DOWN_DWELL_NS, false), Decision::Stay);
+        assert_eq!(a.hz(), 120);
+    }
+
+    // —— GUI 根修 svc 车道：带角色挂接 / 会话寻址 / 桌面旗标 / 前台真值 / 可见性事件 ——
+
+    #[test]
+    fn attach_role_and_session_codecs_roundtrip() {
+        let mut f = [0u8; 8];
+        let n = encode_wm_attach_role_req(&mut f, WM_ROLE_SHELL).unwrap();
+        assert_eq!(n, WM_ATTACH_ROLE_REQ_LEN);
+        assert_eq!(parse_wm_attach_role_req(&f[..n]), Some(WM_ROLE_SHELL));
+        assert_eq!(parse_wm_attach_req(&f[..n]), None, "旧 1B 解析不认新帧");
+        assert!(encode_wm_attach_role_req(&mut f, 2).is_none(), "角色野值编码拒");
+        let mut bad = f;
+        bad[1] = 9;
+        assert_eq!(parse_wm_attach_role_req(&bad[..n]), None, "角色野值解析拒");
+        assert_eq!(parse_wm_attach_role_req(&f[..1]), None, "长度不符拒");
+        let mut r = [0u8; 8];
+        let rn = encode_wm_attach_role_rep(&mut r, 0x1234);
+        assert_eq!(rn, WM_ATTACH_ROLE_REP_LEN);
+        assert_eq!(parse_wm_attach_role_rep(&r[..rn]), Some(Ok(0x1234)));
+        assert_eq!(parse_wm_attach_role_rep(&[ST_FULL]), Some(Err(ST_FULL)), "帽满 1B 错误形");
+        assert_eq!(parse_wm_attach_role_rep(&[ST_OK]), None, "1B OK 形非规范");
+        assert_eq!(parse_wm_attach_role_rep(&r[..rn - 1]), None, "截断拒");
+
+        let sn = encode_wm_session_req(&mut f, 7, WM_SESSION_SHOW).unwrap();
+        assert_eq!(sn, WM_SESSION_REQ_LEN);
+        assert_eq!(parse_wm_session_req(&f[..sn]), Some((7, WM_SESSION_SHOW)));
+        assert!(encode_wm_session_req(&mut f, 7, 5).is_none(), "动作野值编码拒");
+        let qn = encode_wm_session_req(&mut f, 0, WM_SESSION_QUERY).unwrap();
+        assert_eq!(parse_wm_session_req(&f[..qn]), Some((0, WM_SESSION_QUERY)), "保留位不校验域之外照收");
+        let sn2 = encode_wm_session_rep(&mut r, 3, 1);
+        assert_eq!(sn2, WM_SESSION_REP_LEN);
+        assert_eq!(parse_wm_session_rep(&r[..sn2]), Some(Ok((3, 1))));
+        assert_eq!(parse_wm_session_rep(&[ST_NOENT]), Some(Err(ST_NOENT)), "会话不认识 1B NOENT");
+        assert_eq!(parse_wm_session_rep(&[ST_OK, 1, 0]), None, "短 OK 形拒");
+    }
+
+    #[test]
+    fn desktop_flag_in_snapshot_known_and_others_rejected() {
+        let base = WmEntry { id: 1, parent: 0, group: 0, x: 0, y: 0, w: 8, h: 8, layer: WM_LAYER_APP, z: 0, flags: 0 };
+        let mut snap = WmSnapshot { version: 1, disp_w: 800, disp_h: 600, entries: [base; WM_WINDOWS_MAX], count: 1 };
+        snap.entries[0].flags = WM_WIN_F_VISIBLE | WM_WIN_F_DESKTOP;
+        let mut out = [0u8; WM_REP_MAX];
+        let n = encode_wm_snapshot_rep(&mut out, &snap).unwrap();
+        match parse_wm_snapshot_rep(&out[..n]) {
+            Some(Ok(s)) => assert_eq!(s.entries[0].flags, WM_WIN_F_VISIBLE | WM_WIN_F_DESKTOP, "桌面旗标过 wire"),
+            other => panic!("带桌面旗标的快照应可解: {:?}", other.map(|r| r.err())),
+        }
+        snap.entries[0].flags = WM_WIN_F_VISIBLE | (1 << 6);
+        assert!(encode_wm_snapshot_rep(&mut out, &snap).is_none(), "bit 6 unknown: encode reject");
+        let mut raw = [0u8; WM_SNAP_HEAD + WM_ENTRY_LEN];
+        raw[0] = ST_OK;
+        raw[1] = 1;
+        raw[WM_SNAP_HEAD + 15] = WM_WIN_F_VISIBLE | (1 << 6);
+        assert_eq!(parse_wm_snapshot_rep(&raw), None, "bit 6 unknown: parse reject");
+    }
+
+    #[test]
+    fn foreground_app_truth_table() {
+        let mk = |id: u16, layer: u8, flags: u8| WmEntry { id, parent: 0, group: 0, x: 0, y: 0, w: 8, h: 8, layer, z: 0, flags };
+        let desk = mk(1, WM_LAYER_APP, WM_WIN_F_VISIBLE | WM_WIN_F_DESKTOP | WM_WIN_F_FOCUSED);
+        let bar = mk(2, WM_LAYER_SYSTEM, WM_WIN_F_VISIBLE | WM_WIN_F_DESKTOP);
+        let app_a = mk(3, WM_LAYER_APP, WM_WIN_F_VISIBLE);
+        let app_b = mk(4, WM_LAYER_APP, WM_WIN_F_VISIBLE | WM_WIN_F_FOCUSED);
+        assert_eq!(wm_foreground_app(&[]), None, "空表 = 桌面态");
+        assert_eq!(wm_foreground_app(&[desk, bar]), None, "只有桌面壳窗 = 桌面态（哪怕它持焦）");
+        assert_eq!(wm_foreground_app(&[desk, bar, app_b, app_a]), Some(4), "持焦的应用窗优先");
+        assert_eq!(wm_foreground_app(&[desk, bar, app_a]), Some(3), "无持焦取表序首枚应用窗");
+        let hidden = mk(5, WM_LAYER_APP, 0);
+        assert_eq!(wm_foreground_app(&[desk, hidden]), None, "应用窗全隐藏 = 桌面态");
+        assert_eq!(wm_foreground_app(&[desk, hidden, app_a]), Some(3), "隐藏窗不参选");
+        // SV-7：有效几何非空——零面积的可见应用窗（被系统窗全覆盖）屏上没有像
+        // 素，不算前台；与显示服务 fg_app_count 同口径。只查 w、h 之一为零即排除。
+        let zero_foc = WmEntry { w: 0, ..mk(6, WM_LAYER_APP, WM_WIN_F_VISIBLE | WM_WIN_F_FOCUSED) };
+        let zero_h = WmEntry { h: 0, ..mk(7, WM_LAYER_APP, WM_WIN_F_VISIBLE) };
+        assert_eq!(wm_foreground_app(&[desk, bar, zero_foc]), None, "零面积应用窗持焦也不算前台");
+        assert_eq!(wm_foreground_app(&[desk, bar, zero_foc, zero_h]), None, "零面积两形都不算");
+        assert_eq!(wm_foreground_app(&[desk, bar, zero_foc, app_a]), Some(3), "零面积窗不参选，取有面积的那枚");
+    }
+
+    /// 只许控制通道受理的 wm 域 op 恰两枚（第二轮契约审查）：带角色挂接与
+    /// 会话寻址；其余 wm 域 op（含旧 0x69 挂接、0x6A 摘挂）与未定形码都不是。
+    #[test]
+    fn wm_op_control_only_truth_table() {
+        assert!(wm_op_control_only(OP_WM_ATTACH_ROLE));
+        assert!(wm_op_control_only(OP_WM_SESSION));
+        for op in [
+            OP_WM_GETINFO,
+            OP_WM_CREATE,
+            OP_WM_DESTROY,
+            OP_WM_SET,
+            OP_WM_TABLE_GET,
+            OP_WM_TABLE_WAIT,
+            OP_WM_FOCUS,
+            OP_WM_BACK,
+            OP_WM_SUBSCRIBE,
+            OP_WM_ATTACH,
+            OP_WM_DETACH,
+            OP_WM_SNAPSHOT,
+            OP_WM_INSETS,
+            OP_WM_BAR_STYLE,
+            OP_WM_SCROLL_TOP,
+            OP_WM_STYLE,
+            0x72,
+            0x00,
+            0xFF,
+        ] {
+            assert!(!wm_op_control_only(op), "op {op:#x} 不该是控制面专属");
+        }
+    }
+
+    #[test]
+    fn evt_vis_roundtrip_and_dispatch() {
+        let mut f = [0u8; 8];
+        let n = encode_wm_evt_vis(&mut f, 0x42, WM_VIS_SHOW);
+        assert_eq!(n, WM_EVT_VIS_LEN);
+        assert_eq!(parse_wm_evt(&f[..n]), Some(WmEvt::Vis(0x42, WM_VIS_SHOW)));
+        assert_eq!(parse_wm_evt_vis(&f[..n]), Some((0x42, WM_VIS_SHOW)));
+        f[3] = 2;
+        assert_eq!(parse_wm_evt_vis(&f[..n]), None, "vis 野值拒");
+        assert_eq!(parse_wm_evt_vis(&f[..n - 1]), None, "截断拒");
+        // 新帧型不与既有三帧型互认（带外 0x90..=0x9F 内互斥）。
+        assert_eq!(parse_wm_evt_back(&f[..n]), None);
+        assert_eq!(parse_wm_evt_vis(&[WM_EVT_BACK, 0, 0, 1]), None);
+    }
+
+    #[test]
+    fn wm_edge_to_edge_and_ink_flags_roundtrip() {
+        let mut buf = [0u8; WM_REP_MAX];
+        let creq = WmCreateReq {
+            layer: WM_LAYER_APP,
+            flags: WM_CREATE_F_EDGE_TO_EDGE | WM_CREATE_F_STATUS_DARK_INK | WM_CREATE_F_NAV_DARK_INK,
+            parent: 0,
+            group: 0,
+            x: 0,
+            y: 0,
+            w: 1080,
+            h: 1920,
+        };
+        let n = encode_wm_create_req(&mut buf, &creq).expect("e2e create encode");
+        assert_eq!(parse_wm_create_req(&buf[..n]), Some(creq));
+        let sys_req = WmCreateReq {
+            layer: WM_LAYER_SYSTEM,
+            flags: 0,
+            parent: 0,
+            group: WM_SYS_ROLE_STATUS,
+            x: 0,
+            y: 0,
+            w: 1080,
+            h: 117,
+        };
+        let sn = encode_wm_create_req(&mut buf, &sys_req).expect("sys role create encode");
+        assert_eq!(parse_wm_create_req(&buf[..sn]), Some(sys_req));
+
+        let base = WmEntry {
+            id: 7,
+            parent: 0,
+            group: 0,
+            x: 0,
+            y: 0,
+            w: 1080,
+            h: 1920,
+            layer: WM_LAYER_APP,
+            z: 0,
+            flags: WM_WIN_F_VISIBLE
+                | WM_WIN_F_FOCUSED
+                | WM_WIN_F_EDGE_TO_EDGE
+                | WM_WIN_F_STATUS_DARK_INK
+                | WM_WIN_F_NAV_DARK_INK,
+        };
+        assert!(wm_win_edge_to_edge(&base));
+        assert_eq!(wm_win_ink(&base), WM_BAR_F_STATUS_DARK_INK | WM_BAR_F_NAV_DARK_INK);
+        assert_eq!(wm_win_sys_role(&base), WM_SYS_ROLE_NONE);
+        let sys_ent = WmEntry { layer: WM_LAYER_SYSTEM, group: WM_SYS_ROLE_NAV, flags: WM_WIN_F_VISIBLE | WM_WIN_F_DESKTOP, ..base };
+        assert!(!wm_win_edge_to_edge(&sys_ent));
+        assert_eq!(wm_win_sys_role(&sys_ent), WM_SYS_ROLE_NAV);
+        let mut snap = WmSnapshot { version: 3, disp_w: 1080, disp_h: 1920, entries: [base; WM_WINDOWS_MAX], count: 2 };
+        snap.entries[1] = sys_ent;
+        let kn = encode_wm_snapshot_rep(&mut buf, &snap).expect("e2e snap encode");
+        let got = parse_wm_snapshot_rep(&buf[..kn]).unwrap().unwrap();
+        assert_eq!(got.entries[0], base);
+        assert_eq!(got.entries[1], sys_ent);
+    }
+
+    #[test]
+    fn wm_insets_codec_roundtrip_and_rejects() {
+        let mut req = [0u8; 8];
+        let n = encode_wm_insets_req(&mut req);
+        assert_eq!(n, 4);
+        assert_eq!(req[0], OP_WM_INSETS);
+        assert_eq!(parse_wm_insets_req(&req[..n]), Some(()));
+        assert_eq!(parse_wm_insets_req(&req[..3]), None, "short insets req reject");
+        assert_eq!(parse_wm_insets_req(&[OP_WM_INSETS, 0, 0, 0, 0]), None, "long insets req reject");
+        assert_eq!(parse_wm_insets_req(&[OP_WM_TABLE_GET, 0, 0, 0]), None, "wrong op reject");
+        assert_eq!(parse_wm_evt(&req[..n]), None, "op outside evt band");
+
+        let ins = WmInsets {
+            status_top: 117,
+            nav_bottom: 135,
+            cutout_left: 0,
+            cutout_right: 0,
+            ime_bottom: 0,
+            src: INSETS_SRC_STATUS | INSETS_SRC_NAV,
+        };
+        let mut rep = [0u8; 16];
+        let rn = encode_wm_insets_rep(&mut rep, &ins).expect("insets rep encode");
+        assert_eq!(rn, WM_INSETS_REP_LEN);
+        assert_eq!(parse_wm_insets_rep(&rep[..rn]), Some(Ok(ins)));
+        // Reserved byte at offset 12 is ignored on decode.
+        rep[12] = 0xAA;
+        assert_eq!(parse_wm_insets_rep(&rep[..rn]), Some(Ok(ins)));
+        // Zero insets round-trip.
+        let zn = encode_wm_insets_rep(&mut rep, &WM_INSETS_ZERO).unwrap();
+        assert_eq!(parse_wm_insets_rep(&rep[..zn]), Some(Ok(WM_INSETS_ZERO)));
+        // Error 1B status rep.
+        assert_eq!(parse_wm_insets_rep(&[ST_BAD]), Some(Err(ST_BAD)));
+        assert_eq!(parse_wm_insets_rep(&[ST_BAD, 0]), None, "2B error reject");
+        assert_eq!(parse_wm_insets_rep(&[ST_OK, 0, 0]), None, "short OK reject");
+        assert_eq!(parse_wm_insets_rep(&[0xFF]), None, "unknown status reject");
+        // Unknown src bit rejected symmetrically.
+        let bad = WmInsets { src: 0x10, ..ins };
+        assert_eq!(encode_wm_insets_rep(&mut rep, &bad), None);
+        let _ = encode_wm_insets_rep(&mut rep, &ins).unwrap();
+        rep[11] = 0x10;
+        assert_eq!(parse_wm_insets_rep(&rep[..WM_INSETS_REP_LEN]), None);
+    }
+
+    #[test]
+    fn wm_bar_style_codec_roundtrip_and_rejects() {
+        let mut buf = [0u8; 16];
+        for flags in [0u8, WM_BAR_F_STATUS_DARK_INK, WM_BAR_F_NAV_DARK_INK, WM_BAR_F_STATUS_DARK_INK | WM_BAR_F_NAV_DARK_INK] {
+            let n = encode_wm_bar_style_req(&mut buf, 0x1234, flags).expect("bar style encode");
+            assert_eq!(n, WM_BAR_STYLE_REQ_LEN);
+            assert_eq!(parse_wm_bar_style_req(&buf[..n]), Some((0x1234, flags)));
+        }
+        assert_eq!(encode_wm_bar_style_req(&mut buf, 1, 0x04), None, "unknown bar bit encode reject");
+        let n = encode_wm_bar_style_req(&mut buf, 1, 0).unwrap();
+        buf[4] = 0x04;
+        assert_eq!(parse_wm_bar_style_req(&buf[..n]), None, "unknown bar bit parse reject");
+        buf[4] = 0;
+        assert_eq!(parse_wm_bar_style_req(&buf[..n - 1]), None, "short bar style reject");
+        assert_eq!(parse_wm_bar_style_req(&[OP_WM_INSETS, 0, 1, 0, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn wm_style_codec_roundtrip_and_rejects() {
+        let mut req = [0u8; 16];
+        let n = encode_wm_style_req(&mut req, None).unwrap();
+        assert_eq!((n, &req[..2]), (4, &[OP_WM_STYLE, WM_STYLE_GET][..]));
+        assert_eq!(parse_wm_style_req(&req[..n]), Some(None));
+        assert_eq!(parse_wm_style_req(&req[..3]), None);
+        assert_eq!(parse_wm_style_req(&req[..13]), None, "a query is exactly 4 bytes");
+        let style = WmStyle { dark: true, density_num: 18, density_den: 5, font_permille: 1300, radius_permille: 0 };
+        let n = encode_wm_style_req(&mut req, Some(&style)).unwrap();
+        assert_eq!(n, WM_STYLE_SET_REQ_LEN);
+        assert_eq!(&req[..2], &[OP_WM_STYLE, WM_STYLE_SET][..]);
+        assert_eq!(parse_wm_style_req(&req[..n]), Some(Some(style)));
+        assert_eq!(parse_wm_style_req(&req[..n - 1]), None, "a set is exactly 13 bytes");
+        // Rejects: unknown action, unknown flag bit, zero density, a scale out of range.
+        let mut bad = req;
+        bad[1] = 2;
+        assert_eq!(parse_wm_style_req(&bad[..n]), None, "unknown action");
+        bad = req;
+        bad[4] = 0x02;
+        assert_eq!(parse_wm_style_req(&bad[..n]), None, "unknown flag bit");
+        for what in [
+            WmStyle { density_num: 0, ..style },
+            WmStyle { density_den: 0, ..style },
+            WmStyle { font_permille: WM_STYLE_FONT_PERMILLE_MIN - 1, ..style },
+            WmStyle { font_permille: WM_STYLE_FONT_PERMILLE_MAX + 1, ..style },
+            WmStyle { radius_permille: WM_STYLE_RADIUS_PERMILLE_MAX + 1, ..style },
+        ] {
+            assert!(!what.valid());
+            assert_eq!(encode_wm_style_req(&mut [0u8; 16], Some(&what)), None);
+            assert_eq!(encode_wm_evt_style(&mut [0u8; 16], &what), None);
+        }
+        for edge in [
+            WmStyle { font_permille: WM_STYLE_FONT_PERMILLE_MIN, radius_permille: 0, ..style },
+            WmStyle { dark: false, font_permille: WM_STYLE_FONT_PERMILLE_MAX, radius_permille: WM_STYLE_RADIUS_PERMILLE_MAX, ..style },
+        ] {
+            assert!(edge.valid());
+        }
+        // Reply: three states.
+        let mut rep = [0u8; 16];
+        let n = encode_wm_style_rep(&mut rep, &style).unwrap();
+        assert_eq!(n, WM_STYLE_REP_LEN);
+        assert_eq!(parse_wm_style_rep(&rep[..n]), Some(Ok(style)));
+        assert_eq!(parse_wm_style_rep(&rep[..n - 1]), None, "a short success form is malformed");
+        assert_eq!(parse_wm_style_rep(&[ST_BAD]), Some(Err(ST_BAD)));
+        assert_eq!(parse_wm_style_rep(&[ST_BAD, 0]), None);
+        // Event: roundtrip, discriminated by the unified parser, disjoint from the other kinds.
+        let mut ev = [0u8; 16];
+        let en = encode_wm_evt_style(&mut ev, &style).unwrap();
+        assert_eq!(en, WM_EVT_STYLE_LEN);
+        assert_eq!(parse_wm_evt(&ev[..en]), Some(WmEvt::Style(style)));
+        assert_eq!(parse_wm_evt_style(&ev[..en]), Some(style));
+        assert_eq!(parse_wm_evt_style(&ev[..en - 1]), None);
+        assert_eq!(parse_wm_evt_table(&ev[..en]), None, "disjoint from table evt");
+        assert_eq!(parse_wm_evt_scroll_top(&ev[..en]), None, "disjoint from scroll_top evt");
+        // Defaults at a density; the style carries the effective density.
+        let d = WmStyle::at_density(Density::THREE);
+        assert_eq!((d.dark, d.density(), d.font_permille, d.radius_permille), (false, Density::THREE, 1000, 1000));
+        assert_eq!(style.density(), Density::new(18, 5));
+    }
+
+    #[test]
+    fn display_spec_at_takes_the_style_density() {
+        let s = display_spec_at(1080, 1920, Density::new(18, 5));
+        assert_eq!((s.w, s.h, s.density, s.landscape, s.phone), (1080, 1920, Density::new(18, 5), false, true));
+        assert_eq!((s.status_h(), s.nav_h()), (140, 162), "39vp and 45vp at density 18/5");
+        assert_eq!(display_spec_at(1080, 1920, display_spec(1080, 1920).density), display_spec(1080, 1920));
+        assert_eq!(display_spec_at(800, 600, Density::new(6, 2)).density, Density::THREE, "normalized like Density::new");
+        assert_eq!(display_spec_at(1920, 1080, Density::THREE), display_spec(1920, 1080));
+    }
+
+    /// 返回键「已在应用内消费」的回程帧：与应答帧互不相认，经统一判别面各归各的。
+    #[test]
+    fn wm_back_handled_frame_is_disjoint_from_the_ack() {
+        let mut f = [0u8; 4];
+        let n = encode_wm_back_handled(&mut f);
+        assert_eq!(n, WM_BACK_HANDLED_LEN);
+        assert_eq!(parse_wm_back_handled(&f[..n]), Some(()));
+        assert_eq!(parse_wm_evt(&f[..n]), Some(WmEvt::BackHandled));
+        let mut a = [0u8; 4];
+        let m = encode_wm_back_ack(&mut a);
+        assert_eq!(parse_wm_evt(&a[..m]), Some(WmEvt::BackAck));
+        // 两帧互不相认；多一个字节、错一个号码都不是它。
+        assert_eq!(parse_wm_back_handled(&a[..m]), None);
+        assert_eq!(parse_wm_back_ack(&f[..n]), None);
+        assert_eq!(parse_wm_back_handled(&f[..n + 1]), None);
+        assert_eq!(parse_wm_back_handled(&[WM_EVT_BACK_ACK, 0]), None);
+        assert_ne!(WM_EVT_BACK_HANDLED, WM_EVT_STYLE);
+    }
+
+    #[test]
+    fn wm_scroll_top_and_evt_roundtrip_and_rejects() {
+        let mut req = [0u8; 8];
+        let n = encode_wm_scroll_top_req(&mut req);
+        assert_eq!(n, 4);
+        assert_eq!(parse_wm_scroll_top_req(&req[..n]), Some(()));
+        assert_eq!(parse_wm_scroll_top_req(&req[..3]), None);
+        assert_eq!(parse_wm_scroll_top_req(&[OP_WM_BACK, 0, 0, 0]), None);
+
+        let mut ev = [0u8; 8];
+        let en = encode_wm_evt_scroll_top(&mut ev, 0x0055);
+        assert_eq!(en, WM_EVT_SCROLL_TOP_LEN);
+        assert_eq!(parse_wm_evt(&ev[..en]), Some(WmEvt::ScrollTop(0x0055)));
+        assert_eq!(parse_wm_evt_scroll_top(&ev[..en]), Some(0x0055));
+        assert_eq!(parse_wm_evt_scroll_top(&ev[..en - 1]), None);
+        assert_eq!(parse_wm_evt_back(&ev[..en]), None, "disjoint from back evt");
+        assert_eq!(parse_wm_evt_vis(&ev[..en]), None, "disjoint from vis evt");
+    }
+}
+
+#[cfg(test)]
+mod tier_tests {
+    use super::*;
+
+    /// 竖屏与翻转成横屏的 1080P 是同一块三倍密度面板：都是真机档；横屏系统栏换成横屏的几何。
+    #[test]
+    fn phone_portrait_and_landscape_share_density() {
+        let p = display_spec(1080, 1920);
+        let q = display_spec(1088, 1920);
+        assert!((p.phone, p.landscape, p.density) == (true, false, Density::THREE), "OH phone portrait");
+        assert!((q.phone, q.landscape, q.density) == (true, false, Density::THREE), "云桌面 1088 宽");
+        assert_eq!((p.status_h(), p.nav_h(), p.nav_key_px(), p.nav_gap_px()), (39 * 3, 45 * 3, 96, 176));
+        let l = display_spec(1920, 1080);
+        assert!((l.phone, l.landscape, l.density) == (true, true, Density::THREE), "flipped to 16:9 landscape it is still phone class");
+        assert_eq!((l.status_h(), l.nav_h(), l.nav_key_px(), l.nav_gap_px()), (24 * 3, 40 * 3, 96, 176));
+        assert_eq!(l.nav_key_px() * 3 + l.nav_gap_px() * 2, p.nav_key_px() * 3 + p.nav_gap_px() * 2, "the three-key bar is as wide in both orientations");
+        // 1440P scales to exact 4x density automatically.
+        let hi = display_spec(1440, 2560);
+        assert_eq!((hi.phone, hi.landscape, hi.density), (true, false, Density::FOUR));
+        assert_eq!((hi.dp_w(), hi.dp_h()), (360, 640));
+        assert_eq!((hi.status_h(), hi.nav_h(), hi.nav_key_px()), (39 * 4, 45 * 4, 32 * 4));
+    }
+
+    #[test]
+    fn rational_density_arithmetic_and_buckets() {
+        assert_eq!(Density::new(6, 2), Density::THREE);
+        assert_eq!(Density::new(0, 3), Density::ONE);
+        assert_eq!(Density::new(3, 0), Density::ONE);
+        assert_eq!(Density::new(1, 4), Density::MIN);
+        assert_eq!(Density::new(20, 1), Density::MAX);
+        // Short-side mapping: 600 -> 5/3, 720 -> 2, 1080/1088 -> 3, 1440 -> 4.
+        assert_eq!(Density::from_short_side(360), Density::ONE);
+        assert_eq!(Density::from_short_side(540), Density::THREE_HALVES);
+        assert_eq!(Density::from_short_side(600), Density::FIVE_THIRDS);
+        assert_eq!(Density::from_short_side(720), Density::TWO);
+        assert_eq!(Density::from_short_side(1080), Density::THREE);
+        assert_eq!(Density::from_short_side(1088), Density::THREE);
+        assert_eq!(Density::from_short_side(1440), Density::FOUR);
+        // DPI buckets (1/8 quantization).
+        assert_eq!(Density::from_dpi(160), Density::ONE);
+        assert_eq!(Density::from_dpi(240), Density::THREE_HALVES);
+        assert_eq!(Density::from_dpi(320), Density::TWO);
+        assert_eq!(Density::from_dpi(420), Density::new(21, 8));
+        assert_eq!(Density::from_dpi(480), Density::THREE);
+        assert_eq!(Density::from_dpi(640), Density::FOUR);
+        // vp / vp_i32 / px_to_dp.
+        assert_eq!(Density::FIVE_THIRDS.vp(24), 40);
+        assert_eq!(Density::FIVE_THIRDS.vp(40), 67);
+        assert_eq!(Density::FIVE_THIRDS.vp_i32(-24), -40);
+        assert_eq!(Density::FIVE_THIRDS.px_to_dp(800), 480);
+        assert_eq!(Density::FIVE_THIRDS.px_to_dp(600), 360);
+        assert_eq!(Density::THREE.vp(u32::MAX), u32::MAX);
+        // Fractional vp and the 3x-pixel base: same rounding as vp, exact at 3/1.
+        for d in [Density::ONE, Density::FIVE_THIRDS, Density::TWO, Density::THREE, Density::FOUR] {
+            for v in [0u32, 1, 5, 14, 39, 117, 168, 1000] {
+                assert_eq!(d.vp_ratio(v, 1), d.vp(v), "{d}: vp_ratio(v, 1) is vp(v)");
+            }
+        }
+        assert_eq!(Density::THREE.vp_ratio(1, 2), 2);
+        assert_eq!(Density::ONE.vp_ratio(1, 2), 1);
+        assert_eq!(Density::ONE.vp_ratio(1, 4), 0);
+        assert_eq!(Density::FIVE_THIRDS.vp_ratio(0, 0), 0);
+        assert_eq!(Density::THREE.px3(34), 34);
+        assert_eq!(Density::THREE.px3(42), 42);
+        assert_eq!(Density::ONE.px3(34), 11);
+        assert_eq!(Density::ONE.px3(42), 14);
+        assert_eq!(Density::TWO.px3(34), 23);
+        assert_eq!(Density::FIVE_THIRDS.px3(34), 19);
+        assert_eq!(Density::FIVE_THIRDS.px3(42), 23);
+        assert_eq!(Density::FOUR.px3(34), 45);
+        assert_eq!(Density::THREE.px3(u32::MAX), u32::MAX);
+        // User display scale permille.
+        assert_eq!(Density::THREE.scale_permille(1000), Density::THREE);
+        assert_eq!(Density::THREE.scale_permille(1200), Density::new(18, 5));
+        assert_eq!(Density::THREE.scale_permille(800), Density::new(12, 5));
+        // A styled density over the panel's base density: the user's display scale, both ways.
+        for base in [Density::ONE, Density::FIVE_THIRDS, Density::TWO, Density::THREE, Density::FOUR] {
+            assert_eq!(base.ratio_over(base), Density::ONE, "{base}: no display scale is exactly 1x");
+            assert_eq!(base.permille_over(base), 1000);
+            for permille in [800u32, 850, 950, 1000, 1050, 1200, 1400] {
+                let styled = base.scale_permille(permille);
+                assert_eq!(styled.permille_over(base), permille, "{base} at {permille}: the scale reads back");
+                let ratio = styled.ratio_over(base);
+                assert_eq!(u32::from(ratio.num) * 1000, permille * u32::from(ratio.den), "{base} at {permille}: the ratio is the scale");
+            }
+        }
+        assert_eq!(Density::THREE.scale_permille(1400).ratio_over(Density::THREE), Density::new(7, 5));
+        // A hand-made zero density on either side is not a division by zero: a zero base counts as 1x.
+        let zero = Density { num: 0, den: 0 };
+        assert_eq!(Density::THREE.ratio_over(zero), Density::THREE);
+        assert_eq!(Density::THREE.permille_over(zero), 3000);
+        assert_eq!(zero.permille_over(zero), 1000);
+        assert_eq!(zero.ratio_over(Density::THREE), Density::ONE, "a zero numerator falls back like Density::new");
+        // Ordering.
+        assert!(Density::ONE < Density::THREE_HALVES);
+        assert!(Density::THREE_HALVES < Density::FIVE_THIRDS);
+        assert!(Density::FIVE_THIRDS < Density::TWO);
+        assert!(Density::TWO < Density::THREE);
+        // Unified display_spec_for gives 800x600 a real 480x360dp rational spec.
+        let s = display_spec_for(800, 600, None, 1000);
+        assert_eq!((s.density, s.dp_w(), s.dp_h(), s.landscape, s.phone), (Density::FIVE_THIRDS, 480, 360, true, true));
+        assert_eq!((s.status_h(), s.nav_h(), s.nav_key_px()), (40, 67, 53));
+    }
+
+    /// 调试档已取消：800×600 与 1280×800、720×1280 一样走统一有理数密度公式。
+    #[test]
+    fn small_and_tablet_displays_use_unified_rational_model() {
+        let s = display_spec(800, 600);
+        assert!(s.phone && s.landscape);
+        assert_eq!(s.density, Density::FIVE_THIRDS);
+        assert_eq!((s.dp_w(), s.dp_h()), (480, 360));
+        assert_eq!((s.status_h(), s.nav_h(), s.nav_key_px(), s.nav_gap_px()), (40, 67, 53, 98));
+        assert!(!big_tier(800, 600), "5/3 density stays below 2x big_tier threshold");
+
+        let tab = display_spec(1280, 800);
+        assert!(tab.phone && tab.landscape);
+        assert_eq!(tab.density, Density::new(9, 4));
+        assert_eq!((tab.status_h(), tab.nav_h(), tab.nav_key_px()), (54, 90, 72));
+        assert!(big_tier(1280, 800));
+
+        let hd = display_spec(720, 1280);
+        assert!(hd.phone && !hd.landscape);
+        assert_eq!(hd.density, Density::TWO);
+        assert_eq!((hd.status_h(), hd.nav_h(), hd.nav_key_px()), (78, 90, 64));
+        assert!(big_tier(720, 1280));
+    }
+
+    /// 尺寸类按逻辑宽高判：手机竖屏「宽紧凑、高中等」，翻转成横屏「宽中等、高紧凑」；800×600（480×360dp）「紧凑、紧凑」。
+    #[test]
+    fn size_classes_follow_the_logical_size() {
+        assert_eq!((display_spec(1080, 1920).width_class(), display_spec(1080, 1920).height_class()), (SizeClass::Compact, SizeClass::Medium));
+        assert_eq!((display_spec(1920, 1080).width_class(), display_spec(1920, 1080).height_class()), (SizeClass::Medium, SizeClass::Compact));
+        assert_eq!((display_spec(800, 600).width_class(), display_spec(800, 600).height_class()), (SizeClass::Compact, SizeClass::Compact));
+        assert_eq!(size_class_for_dp(599), SizeClass::Compact);
+        assert_eq!(size_class_for_dp(600), SizeClass::Medium);
+        assert_eq!(size_class_for_dp(839), SizeClass::Medium);
+        assert_eq!(size_class_for_dp(840), SizeClass::Expanded);
+        assert_eq!((display_spec(1080, 1920).dp_w(), display_spec(1080, 1920).dp_h()), (360, 640));
+        assert_eq!((display_spec(1920, 1080).dp_w(), display_spec(1920, 1080).dp_h()), (640, 360));
+    }
+
+    /// 旧名字 `big_tier` 与四个取数函数都从同一份规格出。
+    #[test]
+    fn named_functions_agree_with_the_spec() {
+        for (w, h) in [(1080u32, 1920u32), (1920, 1080), (800, 600), (1280, 720), (1440, 2560)] {
+            let d = display_spec(w, h);
+            assert_eq!(big_tier(w, h), d.density >= Density::TWO);
+            assert_eq!(density(w, h), d.density);
+            assert_eq!(status_bar_h(w, h), d.status_h());
+            assert_eq!(nav_bar_h(w, h), d.nav_h());
+        }
+        assert!(big_tier(1088, 1668), "a portrait app viewport (the content band) is >= 2x too");
+    }
+
+    #[test]
+    fn wm_snap_roundtrip_and_rejects() {
+        use super::*;
+        let mut req = [0u8; WM_SNAP_REQ_LEN];
+        assert_eq!(encode_wm_snap_req(&mut req, 0), None);
+        assert_eq!(encode_wm_snap_req(&mut req, 42), Some(WM_SNAP_REQ_LEN));
+        assert_eq!(parse_wm_snap_req(&req), Some(42));
+        req[3] = 1;
+        assert_eq!(parse_wm_snap_req(&req), None);
+        assert_eq!(parse_wm_snap_req(&req[..3]), None);
+        let sample = WmSnapRep {
+            wid: 7, x: 0, y: 117, w: 1080, h: 1668, disp_w: 1080, disp_h: 1920,
+            has_frame: true, visible: false,
+        };
+        let mut rep = [0u8; WM_SNAP_REP_LEN];
+        assert_eq!(encode_wm_snap_rep(&mut rep, &sample), WM_SNAP_REP_LEN);
+        assert_eq!(parse_wm_snap_rep(&rep), Some(Ok(sample)));
+        assert_eq!(parse_wm_snap_rep(&[ST_NOENT]), Some(Err(ST_NOENT)));
+        rep[15] = 0x80;
+        assert_eq!(parse_wm_snap_rep(&rep), None);
+        rep[15] = 0;
+        rep[17] = 1;
+        assert_eq!(parse_wm_snap_rep(&rep), None);
+        assert_eq!(parse_wm_snap_rep(&rep[..17]), None);
+        // parse_submit_surface_id matches encode_present_req.
+        let mut sbuf = [0u8; 64];
+        let sreq = PresentReq::Submit {
+            surface_id: 9, buffer_id: 1, flags: 0, rate_hint: 60,
+            target_present_ns: 0, rects: [Rect { x: 0, y: 0, w: 1, h: 1 }; DAMAGE_MAX], rect_count: 1,
+        };
+        let sn = encode_present_req(&mut sbuf, &sreq).unwrap();
+        assert_eq!(parse_submit_surface_id(&sbuf[..sn]), Some(9));
+        assert_eq!(parse_submit_surface_id(&sbuf[..8]), None);
     }
 }

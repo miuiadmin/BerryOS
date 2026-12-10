@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M6.29 9.34 A6.3 6.3 0 0 1 17.71 9.34" fill="none" stroke="#000000" stroke-width="2"/>
+  <path d="M20.61 7.99 L19.53 13.23 L14.81 10.69 Z" fill="#000000"/>
+  <path d="M17.71 14.66 A6.3 6.3 0 0 1 6.29 14.66" fill="none" stroke="#000000" stroke-width="2"/>
+  <path d="M3.39 16.01 L4.47 10.77 L9.19 13.31 Z" fill="#000000"/>
+  <!-- 翻转：上下两段圆弧各带箭头（180° 旋转对称），线宽 2 -->
+</svg>

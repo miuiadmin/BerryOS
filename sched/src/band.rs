@@ -14,20 +14,22 @@
 //! M4 并线（R4 语义审计链 1 补刀）：执法经 `class.rs::FairBand` 四 API
 //! 包装进热路径——带参数（quantum/latency_target）**懒武装**（首消费时
 //! configure，见 `FairBand::arm`）；显式 configure（启动配置/ktest 手驱）
-//! 优先，已武装槽不覆写。生产消费点 = `FairBand::tick`（consume→
+//! 优先，已武装槽不覆写。生产消费点 = `FairBand::tick`（consume_in_period→
 //! throttle_all）+ `sched::tick` 入口扫 `class::band_period_sweep`
 //! （period_check→unthrottle_all——带全限流时的翻期兜底）。
 //!
 //! **SMP 安全账面**（v1.3 §5 预研建议③ / `调度器SMP部署设计-v1.0.md` §3
 //! 「SMP band 计账」）：热路径两热字——consumed/deadline——自 S6-k 单核
-//! 形态升**全局原子账**（[`CONSUMED`]/[`DEADLINES`] 两 `[AtomicU64]` 数组
-//! ，BANDS 槽内同名字段退化为 [`state`] 快照镜像）：消费 [`consume`]
-//! fetch_add（Relaxed——纯计数不通信），首越线判定用返回值（单赢家——
-//! 多核同挤也恰一次 true）；翻期 [`period_check`] deadline CAS 防双翻（
-//! 只有翻中旧值的核兑现清账）。单核 fetch_add/CAS 首试即成 = 行为逐位
-//! 零变化；BANDS 冷配置（quota/period/throttled 镜像）仍 `static mut`
-//! 屏蔽窗纪律（表已入册 `tools/writable_globals.txt`，同款例外先例 =
-//! policy.rs 三件套①：SHD_WHERE 原子化不拆 SNAPS 的 static mut 面）。
+//! 形态升**全局原子账**（[`BAND_ACCOUNTS`] 内每带 64B 合置票锁 +
+//! consumed/deadline/throttled，单源 `berry_bandface::BandAccount`）：
+//! 消费 [`consume`] 与翻期 [`period_check`] 在同一把公平票锁内成对原子
+//! ——翻期先清账、清限流，最后 Release 发布新 deadline；读者见新期
+//! deadline 必见清零后的账。Wave 2AS 根修旧「deadline CAS 赢家后再清账」
+//! 的窗里他核 fetch_add 被清零吞掉的真实多核丢账竞态。单核锁首试即成
+//! = 行为逐位零变化；BANDS 冷配置（quota/period/throttled 镜像）仍
+//! `static mut` 屏蔽窗纪律（表已入册 `tools/writable_globals.txt`，
+//! 同款例外先例 = policy.rs 三件套①：SHD_WHERE 原子化不拆 SNAPS 的
+//! static mut 面）。
 //!
 //! **与 S5-c 逐任务预算分立**：deadline 任务（`prio_effective ≥
 //! PRIO_DEADLINE`）被 RT/deadline 屏蔽不变量豁免（§10）——本模块环扫均
@@ -35,13 +37,13 @@
 //! 置 / `lazy_unthrottle_deadlines` 清），带级执法永不触碰。fair 任务的
 //! THROTTLE 位同理只归本模块（双位分立纪律的位内版本：一消费者一位）。
 //!
-//! W3-Q19：预算数学判定律（首越线单赢家/翻期追赶环/CAS 防双翻入环门/
+//! W3-Q19：预算数学判定律（首越线单赢家/下一期界/CAS 防双翻入环门/
 //! 配置三态/带成员豁免判）单源已迁 `berry-bandface`（host 可测钉板）；
 //! 本模块保留 BANDS static mut 槽镜像 + CONSUMED/DEADLINES 原子账 +
 //! throttle/unthrottle 环扫裸并发机械，判定面消费 bandface 纯函数
 //! （零第二实现——`berry-emface` 同款纪律）。
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::runqueue::Runqueue;
 use crate::task::{Task, HELD_THROTTLE};
@@ -50,36 +52,32 @@ use crate::task::{Task, HELD_THROTTLE};
 // kernel/ktest 既有消费面零改动）----
 
 pub use berry_bandface::{
-    armed, band_member, configure_slot, consumed_crossed, deadline_next, period_due, slot_ok,
-    BandBudget, BAND_SLOTS,
+    armed, band_member, band_util_q12, configure_slot, consumed_crossed, deadline_next, period_due,
+    slot_ok, BandAccount, BandBudget, BAND_SLOTS,
 };
 
 /// band 静态表（8 槽）——冷配置 + 观测镜像。G0 单核静态例外——与
 /// `class.rs::LAST_VCT` / `policy.rs::SNAPS` 同款纪律：`static mut` 写面只
 /// 经 `&raw mut` 取裸指针（不立引用），全部调用点在 IRQ 屏蔽/调度窗内
 /// （tick / pick_next 语境）单核顺序访问；表已入册
-/// `tools/writable_globals.txt`（scheduler 组）。热路径两热字
-/// consumed/deadline 已升全局原子账（[`CONSUMED`]/[`DEADLINES`]）——槽内
-/// 同名字段只是 [`configure`] 写入的初始镜像，[`state`] 合并点以原子账
-/// 为准覆盖读；槽内仍具语义的字段 = quota/period（冷配置，configure 启动
-/// 面单点写）+ throttled（观测镜像位，首越线赢家置 / 翻期赢家清——两写
-/// 点均在屏蔽窗契约内，SMP-01 起 [`lazy_enforce`] 的读者同窗契约；升
-/// AtomicBool 的议题随 lazy 面落地再议（现役读写面全屏蔽窗串行）。
+/// `tools/writable_globals.txt`（scheduler 组）。热路径三热字
+/// consumed/deadline/throttled 均已升全局原子账（[`CONSUMED`]/
+/// [`DEADLINES`]/[`THROTTLED`]）——槽内同名字段只是 [`configure`] 写入的
+/// 初始镜像，[`state`] 合并点以原子账为准覆盖读；槽内仍具语义的字段仅剩
+/// quota/period（冷配置，configure 启动面单点写）。
 static mut BANDS: [BandBudget; BAND_SLOTS] = [const { BandBudget::OFF }; BAND_SLOTS];
 
-/// band 全局原子账·consumed（SMP §3「SMP band 计账」/ v1.3 §5 预研建议③
-/// ）：跨核一份原子计数——消费点 fetch_add 累计（Relaxed——纯计数不
-/// 通信），首越线判定用返回值（单赢家：`prev < quota ≤ prev+cycles` 的
-/// 那次 fetch_add 全局恰一次）。翻期清账 = [`period_check`] CAS 赢家单点
-/// store(0)。真账在本数组；[`BandBudget::consumed`] 只是快照镜像。
-static CONSUMED: [AtomicU64; BAND_SLOTS] = [const { AtomicU64::new(0) }; BAND_SLOTS];
-
-/// band 全局原子账·deadline（同上刀）：事件驱动翻期的 CAS 面——只有把
-/// deadline 从旧值翻到新值的核才兑现清账（防双翻）。真账在本数组；
-/// [`BandBudget::deadline`] 只是快照镜像。非 `static mut`——原子内部可
-/// 变性免入 `tools/writable_globals.txt`（同 policy.rs `ACTIVE`/`HAZARD`
-/// 先例）。
-static DEADLINES: [AtomicU64; BAND_SLOTS] = [const { AtomicU64::new(0) }; BAND_SLOTS];
+/// Lock Model #62 Wave 2AS：每带独占 64B 缓存行的热账槽（票锁 +
+/// `consumed`/`deadline`/`throttled` 合置，单源 `berry_bandface::BandAccount`）。
+/// 1. 消除原三张紧凑全局数组在 8 带间的跨带伪共享（更新 INTERACTIVE 不再失效 UTILITY/BACKGROUND）；
+/// 2. 将 `consume`/`period_check`/`state` 的 3 次独立缓存行访存合并为 1 次单行命中；
+/// 3. **Wave 2AS 根修**：消费与翻期同锁成对原子——旧「deadline CAS 赢家
+///    后再清账」的窗里，他核 `consume` 的 fetch_add 会落在旧账上随后被
+///    清零吞掉（新周期第一笔消费丢失）。票锁临界窗只有几条访存指令；
+///    调用点沿用既有 IRQ 屏蔽/调度窗纪律（consume/period_check/configure
+///    全在 tick/pick/启动窗内——同-core IRQ 重入面闭合）。
+static BAND_ACCOUNTS: [BandAccount; BAND_SLOTS] =
+    [const { BandAccount::new() }; BAND_SLOTS];
 
 /// 武装槽计数（SMP-01 lazy 执法扫描门）：configure 维护的武装槽数——
 /// 零武装（unit 单带负载的常态）时 [`crate::class`] 的 pick 扫描对每节点
@@ -87,6 +85,15 @@ static DEADLINES: [AtomicU64; BAND_SLOTS] = [const { AtomicU64::new(0) }; BAND_S
 /// [`DEADLINES`] 纪律（A12——免入册 writable_globals）；写点唯一 =
 /// [`configure`]（boot/ktest 单写者窗）。
 static ARMED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// CP-14 admission band 项（Q12 定点——1.0 = 4096）：全武装带
+/// `Σ quota×4096/period`（向下取整、饱和累加）。镜像一致性依据：
+/// quota/period 唯一写点 = [`configure`]（冷配置面，重配即整表重算），
+/// 读者 Acquire 载入必见与 BANDS 冷配置同批的值。与
+/// `DL_TOTAL_UTIL_Q12`（syscall.rs）**分账不分源**——deadline admission
+/// 判面在 syscall 入口把两账相加后比 `DL_UTIL_MAX_Q12`（0.95 = 3891）。
+static BAND_TOTAL_UTIL_Q12: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
 /// 取带槽裸指针（band 越界 → None）。界门单源 `berry_bandface::slot_ok`。
 ///
@@ -134,8 +141,7 @@ pub fn configure(band: u8, quota: u64, period: u64, now: u64) -> bool {
             BandBudget::OFF
         }
     }
-    CONSUMED[i].store(0, Ordering::Relaxed);
-    DEADLINES[i].store(deadline, Ordering::Relaxed);
+    BAND_ACCOUNTS[i].configure(deadline);
     // SMP-01：武装槽计数随配重算（单写者窗内整表重数——configure 是唯一
     // 冷配置写点，幂等重数无需增量记账）。
     // SAFETY: 只读走查；屏蔽窗内无并发写（slot 契约）。edition 2024 下
@@ -148,6 +154,12 @@ pub fn configure(band: u8, quota: u64, period: u64, now: u64) -> bool {
         }
     }
     ARMED.store(n, Ordering::Relaxed);
+    // CP-14 admission band 项同批重算：Σ quota×4096/period（饱和累加——
+    // 超额带（>100%）保真 > 4096，判面只会更紧不回绕）。
+    let total = table.iter().fold(0u64, |acc, s| {
+        acc.saturating_add(band_util_q12(s))
+    });
+    BAND_TOTAL_UTIL_Q12.store(total, Ordering::Release);
     matches!(out, berry_bandface::ConfigOut::Armed { .. })
 }
 
@@ -155,6 +167,13 @@ pub fn configure(band: u8, quota: u64, period: u64, now: u64) -> bool {
 /// Relaxed 纯统计门，同 [`DEADLINES`] 口径）。
 pub fn any_armed() -> bool {
     ARMED.load(Ordering::Relaxed) != 0
+}
+
+/// CP-14 admission band 项读出口（Q12 定点——1.0 = 4096；未武装恒 0）。
+/// 与 `DL_TOTAL_UTIL_Q12` 相加后与 `DL_UTIL_MAX_Q12`（3891 = 0.95）比较
+/// ——band 预算显式计入 deadline admission 头寸（M5 补写件）。
+pub fn total_util_q12() -> u64 {
+    BAND_TOTAL_UTIL_Q12.load(Ordering::Acquire)
 }
 
 /// 该带包络是否在执法（quota/period 均正且带在表内）。判据单源
@@ -195,17 +214,20 @@ pub fn quota_cycles_of(band: u8) -> Option<u64> {
 }
 
 /// 槽快照拷出（ktest / telemetry 观测面；越界 → None）。**真账合并读**：
-/// consumed/deadline 取自全局原子账（槽内同名字段已退化为镜像）。读序 = deadline Acquire 先行、consumed Relaxed 后随——与 [`period_check`] 翻
-/// 期「清账先行 + deadline CAS(Release)」配对：见新期 deadline 必见新账
-/// （SMP §3）。
+/// consumed/deadline/throttled 取自 [`BAND_ACCOUNTS`]（`BandAccount::
+/// snapshot`——不取锁，Acquire deadline 先行、Relaxed consumed 后随）；
+/// 槽内同名字段已退化为镜像。见新期 deadline 必见清零后的账（翻期
+/// 发布序）。
 pub fn state(band: u8) -> Option<BandBudget> {
     let s = slot(band)?;
     let i = band as usize;
-    // SAFETY: 只读拷贝（quota/period/throttled 镜像）；屏蔽窗内无并发写
-    // （slot 契约）。
+    // SAFETY: 只读冷配置拷贝（quota/period 仅 configure 写）；动态热字
+    // consumed/deadline/throttled 由下方全局原子账覆盖。
     let mut snap = unsafe { *s };
-    snap.deadline = DEADLINES[i].load(Ordering::Acquire);
-    snap.consumed = CONSUMED[i].load(Ordering::Relaxed);
+    let (consumed, deadline, throttled) = BAND_ACCOUNTS[i].snapshot();
+    snap.deadline = deadline;
+    snap.consumed = consumed;
+    snap.throttled = throttled;
     Some(snap)
 }
 
@@ -214,13 +236,16 @@ pub fn state(band: u8) -> Option<BandBudget> {
 /// 越线（调用方随后 [`throttle_all`]——记账与环执法分两步，热路径可合并）。
 /// 包络关 / 带越界 → false 不记账。
 ///
-/// SMP 安全（SMP §3 / v1.3 §5 预研建议③）：全局原子账 [`CONSUMED`]
-/// fetch_add（Relaxed——纯计数不通信，同 HDR 桶计数口径）累计；首越线
-/// 判定用返回值——`prev < quota ≤ prev + cycles` 的那次 fetch_add 全局恰
-/// 一次（**单赢家**：多核同挤越线也只有一个 true，无环扫无标志位竞争）
-/// 。判定律单源 `berry_bandface::consumed_crossed`。u64 环绕（旧
-/// saturating 语义的极端差）= 单期累计 2^64 CNTVCT 周期（@1GHz ≈ 584
-/// 年）——不可达，不设防。
+/// SMP 安全（SMP §3 / v1.3 §5 预研建议③ + Wave 2AS）：[`BAND_ACCOUNTS`]
+/// 票锁内 fetch_add + 首越线判定 + throttled 置位**成对原子**——与
+/// [`period_check`] 的清账/翻期互斥，根治旧「CAS 后清账」窗里他核消费
+/// 被吞的多核丢账竞态。首越线单赢家律不变（锁内 prev/now 判定全局恰
+/// 一次 true）。u64 环绕 = 单期累计 2^64 CNTVCT 周期（@1GHz ≈ 584 年）
+/// ——不可达，不设防。
+///
+/// **裸记账**（无 `now`、不剪辑）：ktest 手驱与不带期内律的调用面用。
+/// 生产热路径（`FairBand::tick` / 切出结算）2026-12-10 起走
+/// [`consume_in_period`]——期界判断与记账同一次临界区。
 pub fn consume(band: u8, cycles: u64) -> bool {
     let Some(s) = slot(band) else { return false };
     // SAFETY: quota/period 冷配置只读（configure 启动面写，slot 契约）。
@@ -228,34 +253,59 @@ pub fn consume(band: u8, cycles: u64) -> bool {
     if quota == 0 || period == 0 {
         return false;
     }
-    let prev = CONSUMED[band as usize].fetch_add(cycles, Ordering::Relaxed);
-    let crossed = consumed_crossed(band, unsafe { &*s }, cycles, prev);
-    // 不可达 None：上面已界检 + 包络门（consumed_crossed 同判重入防御）。
-    let crossed = crossed.unwrap_or(false);
+    let crossed = BAND_ACCOUNTS[band as usize].consume(quota, cycles);
     if crossed {
-        // SAFETY: throttled = 观测镜像位，首越线赢家单点置位（period_check
-        // 翻期赢家单点清——两写点均在屏蔽窗契约内，slot 契约同上）。
-        unsafe { (*s).throttled = true }
+        // Wave 2DF（CP-14 超支可观测首刀）：首越线入账（每期至多一次；
+        // 翻期清零后下期再越线再计——`band_overruns` 读出口 / `SCHED`
+        // 行 `ovr=` 消费面）。
+        crate::stats::note_band_overrun(band);
+    }
+    crossed
+}
+
+/// 带 CBS 期内律的微记账（2026-12-10）：`delta` 里**落在本期之内**的那一段
+/// 记到 `band` 本期账——**期界判断与记账在同一次票锁临界区内完成**
+/// （`BandAccount::consume_in_period`：锁内读 deadline → 剪辑到
+/// `now − (deadline − period)` → 同一把锁内 fetch_add）。返回 true = 本期
+/// 预算**首**越线（调用方随后 [`throttle_all`]）。包络关 / 带越界 → false
+/// 不记账。
+///
+/// 原形是 `FairBand::consume` 的锁外两步——[`state`] 读快照 → 剪辑 →
+/// [`consume`] 锁内记账。对核的 [`period_check`] 插在剪辑与记账之间时，
+/// 按旧期界剪出来的量落进**刚清零的新期账**：quota < period 的带（效用带
+/// 20ms/50ms、后台带 40ms/250ms）新期一开就误限流，白等到下一次翻期。
+/// 本入口下剪辑所依的期界与落账的期恒为同一期——翻期在前则按新期起点
+/// 重算（旧期那一段不记），记账在前则随后的翻期清账。无交错时的数与
+/// 原形逐位相同（`berry-bandface` host 对拍）。
+pub fn consume_in_period(band: u8, delta: u64, now: u64) -> bool {
+    let Some(s) = slot(band) else { return false };
+    // SAFETY: quota/period 冷配置只读（configure 启动面写，slot 契约）。
+    let (quota, period) = unsafe { ((*s).quota, (*s).period) };
+    if quota == 0 || period == 0 {
+        return false;
+    }
+    let crossed = BAND_ACCOUNTS[band as usize].consume_in_period(quota, period, delta, now);
+    if crossed {
+        // 同 [`consume`]：首越线入账（每期至多一次）。
+        crate::stats::note_band_overrun(band);
     }
     crossed
 }
 
 /// 事件驱动周期翻转：`now ≥ deadline` 即翻期（tick / pick_next 顺带调——
 /// 零额外定时器，同 S5-c lazy unthrottle 的消费点形态）。翻期 = 清账 +
-/// 清限流标记 + 重臂 deadline（+= period；长眠一次跨多期时饱和步进追赶）。
+/// 清限流标记 + 重臂 deadline（固定步数跳到下一期界，保留原预算期相位）。
 ///
 /// 返回 true = 已翻期（调用方随后 [`unthrottle_all`]）。包络关 / 未到期 /
 /// 带越界 → false。
 ///
-/// SMP 防双翻（SMP §3 / v1.3 §5 预研建议③）：翻期 = [`DEADLINES`]
-/// deadline CAS **单点**——只有把 deadline 从旧值 `cur` 翻到新值 `next`
-/// 的那个核才兑现翻期（多核同到期也恰一个 true；输家 CAS 失败重读，
-/// 多半已见他核翻过的未来期 → false）。追赶环与入环门单源
-/// `berry_bandface::deadline_next`/`period_due`。清账（consumed 归零 +
-/// throttled 镜像清）先行、CAS(Release) 发布——Acquire 侧（翻期判定点 /
-/// [`state`] 快照）见新期 deadline 必见新账。清账-翻序间他核 fetch_add
-/// 的落账归属 = 翻期边界的固有竞态（与消费-翻期同窗，上界每核一份
-/// delta——超卖窗断言归 BAND-S 相，本刀不执法）。
+/// SMP 防双翻（SMP §3 / v1.3 §5 预研建议③ + Wave 2AS）：翻期在
+/// [`BAND_ACCOUNTS`] 票锁内**清账 → 清限流 → Release 发布新 deadline**
+/// 成对原子——与 [`consume`] 互斥，后进者取锁后重读 deadline 见未来期
+/// 即 false。下一期界单源 `berry_bandface::deadline_next`。读者（[
+/// `state`] / [`nearest_throttle_wake`]）Acquire 见新期 deadline 必见
+/// 清零后的账。旧「deadline CAS 赢家后再清账」形态在 CAS 与清账间给
+/// 他核 fetch_add 留窗——新周期第一笔消费被清零吞掉；票锁闭合该窗。
 pub fn period_check(band: u8, now: u64) -> bool {
     let Some(s) = slot(band) else { return false };
     let i = band as usize;
@@ -264,29 +314,7 @@ pub fn period_check(band: u8, now: u64) -> bool {
     if quota == 0 || period == 0 {
         return false;
     }
-    // 翻期判定点 Acquire：与翻期 CAS(Release) 配对（SMP §3）。
-    let mut cur = DEADLINES[i].load(Ordering::Acquire);
-    loop {
-        if !period_due(band, unsafe { &*s }, cur, now).unwrap_or(false) {
-            return false; // 未到期（含他核刚翻过的未来期）；不可达 None 同上
-        }
-        // 追赶环：饱和步进（deadline 钉 u64::MAX 即出——防死循环）。
-        let next = deadline_next(cur, period, now);
-        // 翻期赢家义务先行（清账 + 清限流镜像）——下述 CAS(Release) 发布。
-        // 输家同走这段无碍：CAS 失败即真赢家存在且同在清账（同窗幂等归零
-        // ，账面终态一致）。
-        CONSUMED[i].store(0, Ordering::Relaxed);
-        // SAFETY: throttled 观测镜像位，翻期赢家清（首越线赢家置——两写
-        // 点均在屏蔽窗契约内，slot 契约同上）。
-        unsafe { (*s).throttled = false }
-        // CAS 防双翻：只有把 deadline 从 cur 翻到 next 的核才算赢家。
-        // 成功 Release = 发布先行清账；失败 Acquire = 他核已翻——同步纳入
-        // 其发布序，重读再判。
-        match DEADLINES[i].compare_exchange(cur, next, Ordering::Release, Ordering::Acquire) {
-            Ok(_) => return true,
-            Err(actual) => cur = actual,
-        }
-    }
+    BAND_ACCOUNTS[i].period_check(period, now)
 }
 
 /// 最近限流带截止（SMP-01 F5 强制让点的醒源面，2026-11-16）：`armed` 且
@@ -300,28 +328,54 @@ pub fn period_check(band: u8, now: u64) -> bool {
 /// 变「永久饿死」：sweep 永不再运行、限流永不翻期、无人再醒。非限流武装
 /// 槽不参与（无解限义务——零多余醒源）。
 ///
-/// 读序：`throttled` 镜像（static mut 屏蔽窗契约——调用点皆 IRQ 屏蔽/park
-/// 环，同 [`lazy_enforce`] 读者）先行、[`DEADLINES`] Acquire 后随——与
-/// [`period_check`] 翻期「清镜像先行 + CAS(Release) 发布」配对：镜像真 ⇒
-/// 读到的 deadline 必为置位同窗或之后的值（旧期值已被翻期 CAS 赢家发布为
-/// 新期，Acquire 侧不见旧账）。防御面：镜像真而账 0（configure 半途态——
-/// 实际同批落账不可达）跳过，方向安全。
+/// 读序：`throttled` 镜像（`BandAccount::throttled`——Acquire，零锁）
+/// 先行、`BandAccount::deadline`（Acquire）后随——与 [`period_check`]
+/// 翻期「清镜像 + Release 发布新 deadline」配对：镜像真 ⇒ 读到的
+/// deadline 必为置位同窗或之后的值。防御面：镜像真而账 0（configure
+/// 半途态——实际同批落账不可达）跳过，方向安全。
 pub fn nearest_throttle_wake() -> Option<u64> {
     let mut best: Option<u64> = None;
     for b in 0u8..(BAND_SLOTS as u8) {
         let Some(s) = slot(b) else { continue };
-        // SAFETY: 只读快照拷贝；调用侧 IRQ 屏蔽窗内（slot 契约）。
-        let snap = unsafe { *s };
-        if !armed(&snap) || !snap.throttled {
+        // SAFETY: 只读冷配置（quota/period 仅 configure 写）；throttled 走
+        let acc = &BAND_ACCOUNTS[b as usize];
+        if !unsafe { armed(&*s) } || !acc.throttled() {
             continue;
         }
-        let d = DEADLINES[b as usize].load(Ordering::Acquire);
+        let d = acc.deadline();
         if d == 0 {
             continue;
         }
         best = Some(best.map_or(d, |x: u64| x.min(d)));
     }
     best
+}
+
+/// 为停泊核本环上仍带 `HELD_THROTTLE` 的未冻结 fair 成员算最近醒源（2026-12-09
+/// smp-sched 道巡检：闭合 `pick_next_filtered`/`forced_yield` 与
+/// `nearest_deadline_park` 之间对核翻期的丢唤醒窗）。
+///
+/// 读序严格为 **`deadline`（Acquire）先行、`throttled`（Acquire）后随**——与
+/// `BandAccount::period_check`「先清 `throttled = false`、最后 Release 发布新
+/// `deadline`」配对：
+/// - 见到新期 `deadline` 且未在新期再次越线时，`throttled` 必读到 `false` → 返回
+///   `Some(now)`（成员身上的 `HELD_THROTTLE` 已成陈旧残留，停泊核须立即醒来经
+///   `lazy_enforce` 清位回场，绝不 `mask()` 深睡）；
+/// - 仍限流中（`throttled == true`）且 `deadline != 0` → 返回 `Some(deadline)`；
+/// - 带未武装或越界 → 返回 `None`（不武装，防未武装槽 `lazy_enforce` 零动作活锁）。
+pub(crate) fn band_wake_for_residual(band: u8, now: u64) -> Option<u64> {
+    if !band_on(band) {
+        return None;
+    }
+    let acc = &BAND_ACCOUNTS[band as usize];
+    let d = acc.deadline();
+    if !acc.throttled() {
+        Some(now)
+    } else if d != 0 {
+        Some(d)
+    } else {
+        None
+    }
 }
 
 /// 带级限流：扫环上带成员（intent_effective == band 的 fair 任务）置
@@ -339,6 +393,12 @@ pub fn nearest_throttle_wake() -> Option<u64> {
 /// 本函数自身不取锁（ktest 本地环免锁直调不变）。
 pub fn throttle_all(band: u8, rq: &Runqueue) -> usize {
     if !band_on(band) {
+        return 0;
+    }
+    // 只在当期限流中才执法：consume 放票锁到本核取 RQ 锁之间的窗里，他核可能已经
+    // 翻期清旗，迟到的首越线通知不得把新期的成员限流掉（紧随其后的 low_weight
+    // VD 重臂同在此门之后）。
+    if !BAND_ACCOUNTS[band as usize].throttled() {
         return 0;
     }
     let mut count = 0;
@@ -432,10 +492,9 @@ pub fn lazy_enforce(t: *mut Task) {
         if !task_member(t, b) {
             return; // deadline 豁免（判定单源 band_member——RT 屏蔽不变量）
         }
-        // throttled 镜像：首越线赢家置 / 翻期清（两写点均屏蔽窗内——本读
-        // 同窗无竞态；volatile 防 LTO 把静态读提升出调用序）。
-        let throttled = core::ptr::read_volatile(core::ptr::addr_of!((*s).throttled));
-        if throttled {
+        // S32：BandAccount::throttled（Acquire，零锁）——与 consume(Release)/
+        // period_check(Release) 配对，彻底消除跨核非原子 bool 读数据竞争 UB。
+        if BAND_ACCOUNTS[b as usize].throttled() {
             (*t).held_locks |= HELD_THROTTLE; // 幂等置位（跨核补执法）
         } else {
             (*t).held_locks &= !HELD_THROTTLE; // 幂等清位（翻期残留愈合）

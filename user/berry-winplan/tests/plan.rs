@@ -273,3 +273,29 @@ fn pure_bss_gap_between_file_segments_covered_by_zero() {
     assert_eq!(out[1].kind, WinKind::Zero);
     assert_tiling(&out[..nw], 0x1000, 3 * PAGE);
 }
+
+/// 输出契约是「页对齐窗基、页倍数窗幅」：映像幅两端未页对齐时须在资格层拒（None →
+/// eager 兜底），不许产出不合约的零窗。`data_off` 的对齐门 (b) 已有，这里补 base/len。
+#[test]
+fn unaligned_image_base_or_len_reject() {
+    // 段 [0x2000, 0x3000) filesz=1 页；映像幅 [0x1000, 0x4000) 是合法基准。
+    let h = head_of(&[(0, 0x2000, PAGE, PAGE)], 0x2000);
+    let mut out = [zero_win(); WIN_MAX];
+    let nw = plan_wins(&h, 0x1000, 3 * PAGE, 0x10000, u64::MAX, &mut out).unwrap();
+    assert_tiling(&out[..nw], 0x1000, 3 * PAGE);
+    // base 低 1 字节（顶不变）：首 gap 零窗会从非页对齐处起。
+    assert!(
+        plan_wins(&h, 0x1000 + 1, 3 * PAGE - 1, 0x10000, u64::MAX, &mut out).is_none(),
+        "base 未页对齐须拒"
+    );
+    // len 多 1 字节：末零窗会带非页倍数的窗幅。
+    assert!(
+        plan_wins(&h, 0x1000, 3 * PAGE + 1, 0x10000, u64::MAX, &mut out).is_none(),
+        "len 非页倍数须拒"
+    );
+    // 没有首尾零窗的映像（幅恰等于段页域）在未对齐的 base 上同样拒——不留「碰巧不
+    // 产零窗就放过」的口子。
+    let tight = head_of(&[(0, 0x2000, 2 * PAGE, 2 * PAGE)], 0x2000);
+    assert!(plan_wins(&tight, 0x2000, 2 * PAGE, 0x10000, u64::MAX, &mut out).is_some());
+    assert!(plan_wins(&tight, 0x2001, 2 * PAGE - 1, 0x10000, u64::MAX, &mut out).is_none());
+}

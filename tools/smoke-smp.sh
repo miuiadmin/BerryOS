@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# BerryOS S-2b 副核参与冒烟——八相（`docs/SMP-S2实施设计草案-v1.0.md` §5.1 起，相
-# 3-8 = S-3b/S-4/S-5b/S-5c 逐相增扩；smoke-x86 同款独立形态——不并入主 smoke、
-# 不进 CI：主 smoke 八跑是单核回归基线，零扰动）。相 1 = 裸相（32 标记 +
+# BerryOS S-2b 副核参与冒烟——十二相（`docs/SMP-S2实施设计草案-v1.0.md` §5.1 起，
+# 相 3-8 = S-3b/S-4/S-5b/S-5c 逐相增扩，相 9-10 = 九刀遗漏审计清偿增扩，相 11 =
+# 回收排水刀的副核回收让点与跨核入槽取证，相 12 = 多核延杀的对核消费链取证；
+# smoke-x86 同款独立形态——不并入主
+# smoke、不进 CI：主 smoke 九跑是单核回归基线，零扰动）。
+# 相 1 = 裸相（32 标记 +
 # SMP 握手）；相 2 = rootfs 生态相（56 标记——markers.sh 单源动态计数，历史注释值曾 51/54 随刀漂移 + 对拍 client 对 + PAR 副核参
 # 与活证）——rootfs 全链在 `-smp 2` 下绿 = E0「内核串行/用户并行」语义
-# 等价的端到端证据；相 3-8 = 专项门（LB/ASIDR/TLBS/ALLOC/HT/PP——各独立
-# boot，断言面见各相段注释与 `docs/规则/07-测试与冒烟.md`）。
+# 等价的端到端证据；相 3-12 = 专项门（LB/ASIDR/TLBS/ALLOC/HT/PP/TLDUEL/
+# PTCHURN/REAPSMP/TERM——各独立 boot，断言面见各相段注释与
+# `docs/规则/07-测试与冒烟.md`）。
 #
 # **-smp 只进本线**：全仓带 `-smp 2` 的 QEMU 入口 = 本线（justfile run-smp /
 # smoke-smp 本脚本）+ S-5d soak-smp 长跑单口（tools/soak-smp.sh，30min 级
@@ -38,6 +42,19 @@
 #   5. G-ver-2（版本管理标准 §3/§6）相 1 裸相 banner 门（审计洞③补面：
 #      本线原无 banner 断言）：形态正则 + ident 非 nogit 拒——smoke.sh
 #      主路同正则同形逐字复制。
+#   6. 相 11 专属（回收排水刀）：`REAPSMP gate on` 自证行在席 + `REAPSMP ok`
+#      恰一次 + 其 `park=` 值恰为 0（观察窗内副核 park 计数零增量——回收
+#      让点后带着环上 Ready 任务的副核回环顶重查，不落 park）+ `xlen=` 值
+#      不小于 8（这一批落进副核槽的枚数下界：家核为副核的条目落进了副核
+#      槽）+ `xkick=` 值不小于 16（压队窗内进踢的支的次数——按目的核的
+#      发送计数；目标核、SGI 号与栅不在判据内，踢的必要性也没有判据）；
+#      `REAPSMP FAIL` / `KERNEL PANIC` 一出即红。
+#   7. 相 12 专属（多核延杀刀）：`TERM gate on` 自证行在席 + `TERM ok` 恰一次
+#      + 其 `k=` 值恰为 6（内核任务自标六形全过——系统调用返回边界两种到达态、
+#      阻塞入口两种锁类、tick、自退链消费）+ `d1=`、`d2=`、`d3=`、`d4=` 值都不小于 1
+#      （忙舰队、冻结舰队、整进程退出与让出舰队四支舰队的对核线程确实走了延杀消费）+ `k1=` 值不小于 1（发往
+#      对核的延杀踢——按目的核的发送计数；到达没有判据）；另五个计数只作
+#      证据；`TERM FAIL` / `KERNEL PANIC` 一出即红。
 #
 # 时限：双核 MTTCG 吞吐 ≈ 单核 0.61x（S-0 B 相）——一切帽 ×2 起步铁律
 # （boot 120→240s / 金丝雀 180→400s / rootfs 420→840s）。**R3 首跑定标
@@ -51,6 +68,7 @@
 # 原地覆写兄弟线正挂载的活盘）；echod 起前 lsof 四端口让场检查
 # （18080-18083——pgrep-only 场地等待盖不到「echod 已起 QEMU 未起」窗）。
 set -u
+export LC_ALL=C # 语区钉（2026-12-05，markers.sh 自检机查）：BSD grep/tr 在 UTF-8 语区遇串口非法字节会漏判标记或截断摘录——按字节判。
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 cd "$SCRIPT_DIR/.."
@@ -75,10 +93,17 @@ DEADLINE_ASIDR=240     # 秒：相 4 `ASIDR ok` 行轮询帽（DEADLINE_LB 同�
 DEADLINE_TLBS=240      # 秒：相 5 `TLBS ok` 行轮询帽（帽序②同前；guest 侧
                        # 分层：warm 栅障 8s + canary 收割 8s 双帽（TCG 半速
                        # ≈ 16s 墙钟 ×2）+ spawn/风暴余量——两帽之和远小于本帽）
-DEADLINE_STORM=240     # 秒：相 6 `ALLOC ok` / 相 7 `HT ok` / 相 8 `PP ok`
-                       # 行轮询帽（S-5b/c，帽序②同前；guest 侧 budget 8s×2
-                       # TCG + spawn 余量——64 轮 × 5 人 churn / 320 轮
-                       # ping-pong 对打均在 8s budget 内对账）
+DEADLINE_STORM=240     # 秒：相 6 `ALLOC ok` / 相 7 `HT ok` / 相 8 `PP ok` /
+                       # 相 9 `TLDUEL ok` / 相 10 `PTCHURN ok` / 相 11 `REAPSMP ok`
+                       # 行轮询帽
+                       #（S-5b/c 与清偿两相及回收排水刀一相，帽序②同前；guest 侧
+                       # budget 8s×2 TCG + spawn 余量——64 轮 × 5 人 churn / 320 轮
+                       # ping-pong 对打均在 8s budget 内对账；相 9 对飞臂
+                       # 秒级、相 10 页表帧 churn 同帽沿用；相 11 的帽自 QEMU 起后
+                       # 起算、含开机，探针窗两幕各秒级）
+DEADLINE_TERM=360      # 秒：相 12 `TERM ok` 行轮询帽（自 QEMU 起后起算、含开机：
+                       # 探针先等开机验收链走完至多 20 秒，六形各等一格，三支舰队带铺开
+                       # 各铺开一秒——TCG 半速下留足）
 LB_TICK_TH=24          # 相 3 c1 下限（F-A5 定标 run10：4 线程 K=2 全改道 rq1
                        # 形态实测 c1=77 ≈ 每 16s 边 ~40 tick 量级;24 ≈ 1/3——
                        # 区分「副核得货死（c1=0）」与「活」,余量防轮转波动）
@@ -93,7 +118,7 @@ command -v "$QEMU" >/dev/null 2>&1 || { echo "smoke-smp: FAIL: 找不到 $QEMU" 
 [ -f "$KERNEL" ] || { echo "smoke-smp: FAIL: 内核未构建（先 just build）：$KERNEL" >&2; exit 1; }
 
 # QEMU 严格串行（多会话共享本机）：起跑前等字段空（占位 → 15s 重试，至多
-# 5 轮后 loud 退——不抢跑、不 pkill 别人的 run）。两相 QEMU 起前各查一次。
+# 5 轮后 loud 退——不抢跑、不 pkill 别人的 run）。十二相 QEMU 起前各查一次。
 # 匹配面 = 本仓 QEMU 签名（同 bench.py QEMU_GUARD_PATTERN，2026-11-04 收窄：
 # aarch64 恒 -machine virt / x86·EFI 恒 -kernel；宿主 Android/AVD 模拟器两签名
 # 皆无，不误伤——裸 qemu-system 会把用户模拟器在场误判成字段被占）。
@@ -111,9 +136,18 @@ LOG=$(mktemp "${TMPDIR:-/tmp}/berryos-smoke-smp.XXXXXX")
 # per-boot 串口轮转（smoke.sh 同款刀法，f4 复验 minor C 移植）：每 QEMU
 # boot 一份日志，$LOG 恒指当前 boot。此前八相顺序截断同文件——后相抹前相
 # 现场（SMOKE_KEEP_LOG 也只余末相）；本刀起各相 launch 前 rotate_log 换档，
-# SMOKE_KEEP_LOG=1 时八 boot 各留档、失败全尸逐相保全。
+# SMOKE_KEEP_LOG=1 时十二 boot 各留档、失败全尸逐相保全。
 LOGS=("$LOG")
+# 见行即红四助手（退出回收队列溢出行、svcmgr 自验臂失败行、按需调页自供族降级行、
+# 内核断言停机行）单源 = tools/markers.sh 的 reclaim_overflow_check、feeddead_fail_check、
+# dpg_degrade_check 与 kernel_panic_check（smoke.sh、
+# smoke-image.sh 同一助手；相名实参报错点名）。按需调页那一族在裸相与专项相里也跑，
+# 只有这里与 poll_markers 核得到它的降级行（2026-12-01：裸相里它静默失败了很久）。
+
 rotate_log() {
+  reclaim_overflow_check "上一相" # 换档前核上一相的日志（裸门控相不经 poll_markers，只在这里被核到）
+  kernel_panic_check "上一相"
+  dpg_degrade_check "上一相"
   LOG=$(mktemp "${TMPDIR:-/tmp}/berryos-smoke-smp.XXXXXX")
   LOGS+=("$LOG")
 }
@@ -173,6 +207,23 @@ fail() {
   exit 1
 }
 
+# ai_probe 探针刀（2026-12-04）：开机演示绑定策略表的窗口内，表若被别的写者（berry-power
+# 的提交）顶过，内核只观测不断——probe 与演示各打一行 `policy table replaced during the
+# bind window`，收官标记写 `clamp=skipped(table replaced)`。修前这种情形是整机 panic
+# （kernel_panic_check 抓）；修后靴照走、夹取执法那一验被跳过——自检形里它必须一次都
+# 不发生，发生了就红，不许静默少测。带 rootfs 的各相收尾调（berry-power 在 rootfs 里才起）。
+ai_takeover_check() {
+  local label="$1" log="${2:-$LOG}" failfn="${3:-fail}" got
+  got=$(LC_ALL=C grep -acF 'policy table replaced during the bind window' "$log" 2>/dev/null)
+  [ "$?" -le 1 ] || got=""
+  case "$got" in
+    ''|*[!0-9]*) "$failfn" "策略表顶替观测行无从判起（${label}——串口日志缺席或读失败：${log:-未传}）"; return 1 ;;
+  esac
+  [ "$got" -eq 0 ] && return 0
+  "$failfn" "开机演示的窗口内策略表被别的写者顶过（${label}，观测行 ${got} 行）——夹取执法那一验被跳过；查 berry-power 的提交时刻与宿主载荷：$(LC_ALL=C grep -a -F 'policy table replaced during the bind window' "$log" | LC_ALL=C tr -d '\000' | head -2 | tr '\n' ' ')"
+  return 1
+}
+
 # 标记断言：DEMO ok / TAB ok 特判（smoke.sh 同款——AIDEMO ok 子串混叠 P5
 # 实抓；TAGTAB ok 前邻 G 排除 C-4 实抓，真标记前驱可为任意大写矩阵字母
 # 故只排 G）；其余裸 grep -qF。
@@ -221,6 +272,12 @@ poll_markers() {
       || fail "QEMU 提前退出（${label}）；日志尾部：$(tail -5 "$LOG" | tr '\n' ' ')"
     grep -q "SMP: FAIL" "$LOG" && fail "SMP 握手自报 FAIL（${label}）：$(grep 'SMP: FAIL' "$LOG" | tail -1)"
     grep -q "SMP: skip" "$LOG" && fail "SMP 被跳过（${label}——错机型/错旗？）：$(grep 'SMP: skip' "$LOG" | tail -1)"
+    # svcmgr 自验臂的响亮失败行见行即红（tools/markers.sh 的 feeddead_fail_check
+    # ——成功行与失败行互斥，只等成功行要等满标记帽）；退出回收队列溢出行同。
+    feeddead_fail_check "$label"
+    reclaim_overflow_check "$label"
+    kernel_panic_check "$label"
+    dpg_degrade_check "$label"
     missing=""
     if [ "$with_smp" = "1" ]; then
       grep -qF "SMP ok ncores=2" "$LOG" || missing="SMP ok ncores=2"
@@ -248,6 +305,8 @@ canary_check() {
     fi
     [ "${n:-0}" -ge 3 ] && break
     kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在金丝雀阶段退出（${label}）"
+    kernel_panic_check "${label} 金丝雀环"   # 环内快败：致命行落地即红，不等 3 条或帽
+    dpg_degrade_check "${label} 金丝雀环"
     [ $(( $(date +%s) - tc )) -gt "$dl" ] \
       && fail "$label 金丝雀 ${dl}s 内不足 3 条（现有 ${n:-0}）"
     sleep 2
@@ -348,7 +407,7 @@ poll_markers "$DEADLINE_BOOT" "裸相" 1 "${MARKERS[@]}"
 # 同形逐字复制（审计洞③：SMP 线裸相原无 banner 门）：首匹配行须为
 # `BerryOS boot <semver> (<ident>[ rustc<ver> dbg|rel])`。上方 poll_markers
 # 的 MARKERS[0] "BerryOS boot" 子串断言原样保留——本行只加形态边不松子串
-# 边；置轮询到齐后 = banner 行必已在席，断言零竞态。挂相 1 一处即足：八
+# 边；置轮询到齐后 = banner 行必已在席，断言零竞态。挂相 1 一处即足：十二
 # 相同一 $KERNEL 同一 banner，逐相重断言零增量鉴别力。
 grep -m1 'BerryOS boot' "$LOG" | grep -Eq "$BANNER_FORM_RE" \
   || fail "boot banner 形态缺：首匹配行应为 'BerryOS boot <semver> (<ident>[ rustc<ver> dbg|rel])'（版本管理标准 §3 G-ver-2；形态边单源 markers.sh BANNER_FORM_RE）；实得：$(grep -m1 'BerryOS boot' "$LOG" || echo '（日志无 BerryOS boot 行）')"
@@ -366,12 +425,14 @@ echo "smoke-smp: 相 1 SMP 握手 + boot 标记 ${#MARKERS[@]}/${#MARKERS[@]} �
 canary_check "相 1" "$DEADLINE_CANARY"
 
 # S-3c c-2c KL 争用观测（非门禁）：每相末条金丝雀 kl=（C20 收缩前后对照基线）。
-# 门控相（4-8）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
+# 门控相（4-12）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
 # 倍数时打行——门控压测相本核槽切换 <10000 无行可取（S-5f 相 8 留档串口
 # 全程 0 行 canary 实证系旧 100 档期证据）；观测面非门禁，缺 ≠ 断链。
 kl_last=$(grep -o ' kl=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
 echo "smoke-smp: 相 1 KL 争用观测（非门禁）：kl=${kl_last:-缺(本核槽<10000)}"
 
+kernel_panic_check "相 1 guest panic"
+dpg_degrade_check "相 1 guest panic"
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
 QEMU_PID=""
@@ -431,7 +492,9 @@ QEMU_PID=$!
 
 # with_smp=1：SMP ok 首现与标记同轮询——握手静默缺失（无 FAIL 行）时快败，
 # 不让「单核照跑生态链」的 run 烧满 840s 才被 smp_assertions 抓到。
-poll_markers "$DEADLINE_ROOTFS" "rootfs 相" 1 "${ROOTFS_MARKERS[@]}"
+# 自验臂成功行（ARM_MARKERS）并入同一轮询：只判失败行时，自验臂整条被
+# 跳过（夹具缺席早返、调用点被删）冒烟照绿。
+poll_markers "$DEADLINE_ROOTFS" "rootfs 相" 1 "${ROOTFS_MARKERS[@]}" "${ARM_MARKERS[@]}"
 ROOTFS_WALL=$(( $(date +%s) - t_rootfs0 ))
 
 smp_assertions "相 2"
@@ -459,6 +522,8 @@ skt_client_wait "rootfs 相"
 tc=$(date +%s)
 while ! grep -qE 'PAR (ok|absent)' "$LOG"; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 PAR 轮询阶段退出"
+  kernel_panic_check "PAR 环"   # 环内快败：致命行落地即红，不等 PAR 行或帽
+  dpg_degrade_check "PAR 环"
   [ $(( $(date +%s) - tc )) -gt "$DEADLINE_PAR" ] \
     && fail "PAR 行 ${DEADLINE_PAR}s 未出（探针 240s 预算应已落窗——查 boot 期 PAR gate on 是否在席）"
   sleep 2
@@ -475,12 +540,15 @@ fi
 canary_check "相 2" "$DEADLINE_CANARY"
 
 # S-3c c-2c KL 争用观测（非门禁）：每相末条金丝雀 kl=（C20 收缩前后对照基线）。
-# 门控相（4-8）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
+# 门控相（4-12）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
 # 倍数时打行——门控压测相本核槽切换 <10000 无行可取（S-5f 相 8 留档串口
 # 全程 0 行 canary 实证系旧 100 档期证据）；观测面非门禁，缺 ≠ 断链。
 kl_last=$(grep -o ' kl=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
 echo "smoke-smp: 相 2 KL 争用观测（非门禁）：kl=${kl_last:-缺(本核槽<10000)}"
 
+kernel_panic_check "相 2 guest panic"
+dpg_degrade_check "相 2 guest panic"
+ai_takeover_check "相 2"
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
 QEMU_PID=""
@@ -512,15 +580,20 @@ QEMU_PID=$!
 tc=$(date +%s)
 while ! grep -q 'LB ok c0=' "$LOG"; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 LB 轮询阶段退出"
+  kernel_panic_check "LB 阶段 guest panic（断言炸——读 panic 自报名行）"
+  dpg_degrade_check "LB 阶段 guest panic（断言炸——读 panic 自报名行）"
   [ $(( $(date +%s) - tc )) -gt "$DEADLINE_LB" ] \
     && fail "LB ok ${DEADLINE_LB}s 未出（查 boot 期 LB gate on 是否在席——absent 即一票 FAIL，F-A4）"
   sleep 2
 done
+kernel_panic_check "LB 相 guest panic"
+dpg_degrade_check "LB 相 guest panic"
 LB_WALL=$(( $(date +%s) - t_lb0 ))
 
 # F-A5 数值复验（run10 定谳形态）：宿主 grep -E 提 c0/c1/st1/n——**c0==0 且
 # c1 ≥ TH 且 n==4**（裁决二「断言与路由形态解耦」：K=2 深度路由按各环实深
-# 改道,bare boot rq0 常驻字母噪声 → 4 计算线程全落空队 rq1,c0 结构性 0——
+# 改道,bare boot rq0 常驻字母噪声 → 4 计算线程全落空队 rq1,c0 常态 0（K=2
+# 读两环长度,不是构造:两环倒挂时会红,雷册 §A177）——
 # 升硬门（路由形态漂移金丝雀,零漂声称执法化）;c1 ≥ TH 才证副核得货（直路/
 # 偷取同格）,n=4 单独放行 = 零成本假绿;st1 依裁决二维持诊断位不进门禁。
 # LB 行格式三面钉同值）。
@@ -537,12 +610,14 @@ lb_n=$(echo "$lb_line" | grep -o 'n=[0-9]*' | cut -d= -f2)
   || fail "LB n=${lb_n:-缺} ≠ 4（收割计数漂移——LB_CHILD_N 三面钉同值）"
 
 # S-3c c-2c KL 争用观测（非门禁）：每相末条金丝雀 kl=（C20 收缩前后对照基线）。
-# 门控相（4-8）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
+# 门控相（4-12）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
 # 倍数时打行——门控压测相本核槽切换 <10000 无行可取（S-5f 相 8 留档串口
 # 全程 0 行 canary 实证系旧 100 档期证据）；观测面非门禁，缺 ≠ 断链。
 kl_last=$(grep -o ' kl=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
 echo "smoke-smp: 相 3 KL 争用观测（非门禁）：kl=${kl_last:-缺(本核槽<10000)}"
 
+kernel_panic_check "相 3 guest panic"
+dpg_degrade_check "相 3 guest panic"
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
 QEMU_PID=""
@@ -569,10 +644,14 @@ QEMU_PID=$!
 tc=$(date +%s)
 while ! grep -q 'ASIDR ok n=' "$LOG"; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 ASIDR 轮询阶段退出"
+  kernel_panic_check "ASIDR 阶段 guest panic（断言炸——读 panic 自报名行）"
+  dpg_degrade_check "ASIDR 阶段 guest panic（断言炸——读 panic 自报名行）"
   [ $(( $(date +%s) - tc )) -gt "$DEADLINE_ASIDR" ] \
     && fail "ASIDR ok ${DEADLINE_ASIDR}s 未出（查 boot 期 ASIDR gate on 是否在席——absent 即门未过,guest 断言炸则有 panic 行）"
   sleep 2
 done
+kernel_panic_check "ASIDR 相 guest panic"
+dpg_degrade_check "ASIDR 相 guest panic"
 grep -q 'ASIDR gate on' "$LOG" \
   || fail "ASIDR gate on 自证行缺失（门未过——查 fw_cfg 注入与 smp_active 面）"
 asidr_line=$(grep 'ASIDR ok n=' "$LOG" | tail -1)
@@ -582,12 +661,14 @@ asidr_n=$(echo "$asidr_line" | grep -o 'n=[0-9]*' | cut -d= -f2)
   || fail "ASIDR n=${asidr_n:-缺} < 1（全核回执零前进——回卷 quiesce 回执链断：查 SGI #2 面/对飞记录）"
 
 # S-3c c-2c KL 争用观测（非门禁）：每相末条金丝雀 kl=（C20 收缩前后对照基线）。
-# 门控相（4-8）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
+# 门控相（4-12）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
 # 倍数时打行——门控压测相本核槽切换 <10000 无行可取（S-5f 相 8 留档串口
 # 全程 0 行 canary 实证系旧 100 档期证据）；观测面非门禁，缺 ≠ 断链。
 kl_last=$(grep -o ' kl=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
 echo "smoke-smp: 相 4 KL 争用观测（非门禁）：kl=${kl_last:-缺(本核槽<10000)}"
 
+kernel_panic_check "相 4 guest panic"
+dpg_degrade_check "相 4 guest panic"
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
 QEMU_PID=""
@@ -595,8 +676,8 @@ QEMU_PID=""
 # ============ 相 5：TLB shootdown canary 压测（S-4 4-4；gated bare 第五 boot） ============
 # fw_cfg `opt/berry/tlbs` 门控（lb/asidroll 同款机制）：boot 期双门过 →
 # spawn task_tlbs——canary 五步 × 双轮（SMP-S4 草案 §2 4-4 冻结规格
-# 「decommit 与 Drop 双构造」）：每轮①预热（root 家核 + 4 写者
-# spread→CPU1 warm str 旧 VA 驻留 TLB + probe fault 汇报）②warm 栅障
+# 「decommit 与 Drop 双构造」）：每轮①预热（root 家核 + 4 写者钉到对核
+# warm str 旧 VA 驻留 TLB + probe fault 汇报）②warm 栅障
 # （Δprobe == 5 + 跨核断言）③unmap page0 + 还帧（PT 锁 + 本核 aside1 +
 # SGI #2 广播——SVC dispatch 尾等回执,svc 返回即全核失效毕；round A =
 # vmo_decommit（VMO 活）/ round B = handle_close→Drop（与生产 teardown
@@ -620,10 +701,14 @@ QEMU_PID=$!
 tc=$(date +%s)
 while ! grep -q 'TLBS ok n=' "$LOG"; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 TLBS 轮询阶段退出"
+  kernel_panic_check "TLBS 阶段 guest panic（断言炸——读 panic 自报名行）"
+  dpg_degrade_check "TLBS 阶段 guest panic（断言炸——读 panic 自报名行）"
   [ $(( $(date +%s) - tc )) -gt "$DEADLINE_TLBS" ] \
     && fail "TLBS ok ${DEADLINE_TLBS}s 未出（查 boot 期 TLBS gate on 是否在席——absent 即门未过,guest 断言炸则有 panic 行）"
   sleep 2
 done
+kernel_panic_check "TLBS 相 guest panic"
+dpg_degrade_check "TLBS 相 guest panic"
 grep -q 'TLBS gate on' "$LOG" \
   || fail "TLBS gate on 自证行缺失（门未过——查 fw_cfg 注入与 smp_active 面）"
 tlbs_line=$(grep 'TLBS ok n=' "$LOG" | tail -1)
@@ -633,12 +718,14 @@ tlbs_n=$(echo "$tlbs_line" | grep -o 'n=[0-9]*' | cut -d= -f2)
   || fail "TLBS n=${tlbs_n:-缺} != 10（双轮 canary 命中不齐 = 有写入成功 = stale 残留 = shootdown 断链：查 SGI #2 广播/收端 vmalle1/unmap/decommit/Drop 路径——变异标定记录见判例）"
 
 # S-3c c-2c KL 争用观测（非门禁）：每相末条金丝雀 kl=（C20 收缩前后对照基线）。
-# 门控相（4-8）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
+# 门控相（4-12）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
 # 倍数时打行——门控压测相本核槽切换 <10000 无行可取（S-5f 相 8 留档串口
 # 全程 0 行 canary 实证系旧 100 档期证据）；观测面非门禁，缺 ≠ 断链。
 kl_last=$(grep -o ' kl=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
 echo "smoke-smp: 相 5 KL 争用观测（非门禁）：kl=${kl_last:-缺(本核槽<10000)}"
 
+kernel_panic_check "相 5 guest panic"
+dpg_degrade_check "相 5 guest panic"
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
 QEMU_PID=""
@@ -667,10 +754,14 @@ QEMU_PID=$!
 tc=$(date +%s)   # F-A7 帽序②同款：锚点在 QEMU 起后起算
 while ! grep -q 'ALLOC ok n=' "$LOG"; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 ALLOC 轮询阶段退出"
+  kernel_panic_check "ALLOC 阶段 guest panic（断言炸——读 panic 自报名行）"
+  dpg_degrade_check "ALLOC 阶段 guest panic（断言炸——读 panic 自报名行）"
   [ $(( $(date +%s) - tc )) -gt "$DEADLINE_STORM" ] \
     && fail "ALLOC ok ${DEADLINE_STORM}s 未出（查 ALLOC gate on 是否在席——absent 即门未过；水位恒等/双核 sw 断言炸则有 panic 行）"
   sleep 2
 done
+kernel_panic_check "ALLOC 相 guest panic"
+dpg_degrade_check "ALLOC 相 guest panic"
 grep -q 'ALLOC gate on' "$LOG" \
   || fail "ALLOC gate on 自证行缺失（门未过——查 fw_cfg 注入与 smp_active 面）"
 alloc_line=$(grep 'ALLOC ok n=' "$LOG" | tail -1)
@@ -680,12 +771,14 @@ alloc_n=$(echo "$alloc_line" | grep -o 'n=[0-9]*' | cut -d= -f2)
   || fail "ALLOC n=${alloc_n:-缺} != 320（churn 轮数不齐 = err 早断或超时——guest assert 行带 errs/dones/水位三元定位）"
 
 # S-3c c-2c KL 争用观测（非门禁）：每相末条金丝雀 kl=（C20 收缩前后对照基线）。
-# 门控相（4-8）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
+# 门控相（4-12）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
 # 倍数时打行——门控压测相本核槽切换 <10000 无行可取（S-5f 相 8 留档串口
 # 全程 0 行 canary 实证系旧 100 档期证据）；观测面非门禁，缺 ≠ 断链。
 kl_last=$(grep -o ' kl=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
 echo "smoke-smp: 相 6 KL 争用观测（非门禁）：kl=${kl_last:-缺(本核槽<10000)}"
 
+kernel_panic_check "相 6 guest panic"
+dpg_degrade_check "相 6 guest panic"
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
 QEMU_PID=""
@@ -709,10 +802,14 @@ QEMU_PID=$!
 tc=$(date +%s)
 while ! grep -q 'HT ok n=' "$LOG"; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 HT 轮询阶段退出"
+  kernel_panic_check "HT 阶段 guest panic（断言炸——读 panic 自报名行）"
+  dpg_degrade_check "HT 阶段 guest panic（断言炸——读 panic 自报名行）"
   [ $(( $(date +%s) - tc )) -gt "$DEADLINE_STORM" ] \
     && fail "HT ok ${DEADLINE_STORM}s 未出（查 HT gate on 是否在席；风暴前后走查炸则有 panic 行——残留态/UAF 面）"
   sleep 2
 done
+kernel_panic_check "HT 相 guest panic"
+dpg_degrade_check "HT 相 guest panic"
 grep -q 'HT gate on' "$LOG" \
   || fail "HT gate on 自证行缺失（门未过——查 fw_cfg 注入与 smp_active 面）"
 ht_line=$(grep 'HT ok n=' "$LOG" | tail -1)
@@ -722,19 +819,21 @@ ht_n=$(echo "$ht_line" | grep -o 'n=[0-9]*' | cut -d= -f2)
   || fail "HT n=${ht_n:-缺} != 320（风暴轮数不齐——guest assert 行带 errs/dones 定位）"
 
 # S-3c c-2c KL 争用观测（非门禁）：每相末条金丝雀 kl=（C20 收缩前后对照基线）。
-# 门控相（4-8）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
+# 门控相（4-12）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
 # 倍数时打行——门控压测相本核槽切换 <10000 无行可取（S-5f 相 8 留档串口
 # 全程 0 行 canary 实证系旧 100 档期证据）；观测面非门禁，缺 ≠ 断链。
 kl_last=$(grep -o ' kl=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
 echo "smoke-smp: 相 7 KL 争用观测（非门禁）：kl=${kl_last:-缺(本核槽<10000)}"
 
+kernel_panic_check "相 7 guest panic"
+dpg_degrade_check "相 7 guest panic"
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
 QEMU_PID=""
 
 # ============ 相 8：PP ping-pong 压测（S-5c；gated bare 第八 boot） ============
 # fw_cfg `opt/berry/pp` 门控（相 6/7 同款）：spawn task_pp——单进程双线程
-# 对打（root A 家核 + B 写者 spread→CPU1，模板 __user_pp arg 分流）。A 建
+# 对打（root A 家核 + B 写者钉到对核〔舰队放置目标〕，模板 __user_pp arg 分流）。A 建
 # channel 两端点、端点 1 经 data 窗口中继 B 窗，N=320 轮严格交替
 # send/recv——双向序号逐轮验（零丢失/零乱序/零重复对账）。无 go-flag/
 # 二次放行：断言面 = 窗口槽值（master 持 data VMO handle——drain 洗不掉）
@@ -751,10 +850,14 @@ QEMU_PID=$!
 tc=$(date +%s)
 while ! grep -q 'PP ok a=' "$LOG"; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 PP 轮询阶段退出"
+  kernel_panic_check "PP 阶段 guest panic（断言炸——读 panic 自报名行）"
+  dpg_degrade_check "PP 阶段 guest panic（断言炸——读 panic 自报名行）"
   [ $(( $(date +%s) - tc )) -gt "$DEADLINE_STORM" ] \
     && fail "PP ok ${DEADLINE_STORM}s 未出（查 PP gate on 是否在席；序号对账炸则有 errs 早断/panic 行）"
   sleep 2
 done
+kernel_panic_check "PP 相 guest panic"
+dpg_degrade_check "PP 相 guest panic"
 grep -q 'PP gate on' "$LOG" \
   || fail "PP gate on 自证行缺失（门未过——查 fw_cfg 注入与 smp_active 面）"
 pp_line=$(grep 'PP ok a=' "$LOG" | tail -1)
@@ -765,14 +868,319 @@ pp_b=$(echo "$pp_line" | grep -o 'b=[0-9]*' | cut -d= -f2)
   || fail "PP a=${pp_a:-缺} b=${pp_b:-缺} != 320/320（对打轮数不齐——guest assert 行带 errs/单面缺轮定位）"
 
 # S-3c c-2c KL 争用观测（非门禁）：每相末条金丝雀 kl=（C20 收缩前后对照基线）。
-# 门控相（4-8）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
+# 门控相（4-12）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
 # 倍数时打行——门控压测相本核槽切换 <10000 无行可取（S-5f 相 8 留档串口
 # 全程 0 行 canary 实证系旧 100 档期证据）；观测面非门禁，缺 ≠ 断链。
 kl_last=$(grep -o ' kl=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
 echo "smoke-smp: 相 8 KL 争用观测（非门禁）：kl=${kl_last:-缺(本核槽<10000)}"
 
+kernel_panic_check "相 8 guest panic"
+dpg_degrade_check "相 8 guest panic"
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
 QEMU_PID=""
 
-echo "smoke-smp: PASS（八相：相 1/2 boot 执法面 = SMP ok ncores=2 各恰一次 + SGI ok 各恰一次（S-3a IPI 收讫链）+ SGI2 ok 各恰一次（S-4 TLB shootdown 回执链）+ banner 形态 + ident 非 nogit（G-ver-2 §3/§6，相 1——smoke.sh 同正则）+ 裸相 ${#MARKERS[@]} + rootfs 相 ${#ROOTFS_MARKERS[@]} 标记 + PAR d1 活证 + 金丝雀严格递增；相 3 专项门 = LB c0=0/c1≥${LB_TICK_TH}/n=4 三硬门（S-3b 副核得货活证）；相 4 专项门 = ASIDR gate on + n≥1（S-4 4-3 回卷 quiesce 回执链）；相 5 专项门 = TLBS gate on + n=10（S-4 4-4 canary 压测双轮 decommit/Drop——stale TLB 被 SGI #2 广播打掉的十命中活证）；相 6 专项门 = ALLOC gate on + n=320（S-5b 双核 EL0 分配器 churn——水位恒等 + 双核 sw 参与证）；相 7 专项门 = HT gate on + n=320（S-5b 双核 handle 表风暴——静默点双走查 Ok(0)）；相 8 专项门 = PP gate on + a=320/b=320（S-5c 双核 channel ping-pong——单进程双线程对打 + 序号零丢失对账）——恰一次/金丝雀执法不跨相 3-8 boot）"
+# ============ 相 9：TLDUEL 对飞自解确定性验证（九刀遗漏审计清偿 F0-3 观测面；gated bare 第九 boot） ============
+# fw_cfg `opt/berry/tlbduel` 门控（前相同款机制）：spawn task_tlduel——root
+# 家核关中断后经一次性令牌 + SGI 戳请副核入场。副核半边不是任务而是
+# secondary_main park 环顶的臂体：调度器结构性不让内核任务上副核（放置路由
+# 对内核任务恒 CPU0 + 副核出选只收 pinned 用户任务 + 偷取过滤 ttbr0!=0），
+# EL0 写者又调不到 broadcast/sched_exit_check。两核各按序：关中断就位
+#（READY 互见）→ broadcast（WAIT 互见）→ sched_exit_check 进等待环（入环
+# 会合放行）。此刻两核都在关中断下等对方回执、互收不到 SGI #2——没有 F0-3
+# 自解即双双停在 wait_pending 的 4 亿圈探针上 panic（回执等待楔死）；有则
+# 各自就地自解放行。本臂不改页表（只借广播机制构造对飞）。
+# 断言面 = gate 自证行 + ok 行恰一次 + self 之和 ≥1 且 duel 之和 ≥1（判下限
+# 不判等值——计数按核不按任务；入环会合在位时实测应恒为 self=1,1 duel=1,1，
+# tx=2 acks=1,1）+ 零「回执等待楔死」+ 零 panic。变异标定（一次性验收步，
+# 不入常驻）：注掉 tlbshoot.rs wait_pending 的 REQ_PENDING 自解分支重跑，
+# 本相应红在楔死 panic——证明本相真踩在对飞面上而不是被 IRQ 收端路代收。
+
+field_wait
+rotate_log   # F-A12 同款：相 9 换档
+echo "smoke-smp: QEMU 启动（-smp 2，相 9 TLDUEL 对飞相：fw_cfg tlbduel gate + bare）"
+"$QEMU" -machine virt -cpu cortex-a72 -m 128M -nographic -smp 2 -kernel "$KERNEL" \
+  -fw_cfg name=opt/berry/tlbduel,string=1 \
+  < /dev/null > "$LOG" 2>&1 &
+QEMU_PID=$!
+
+tc=$(date +%s)
+while ! grep -q 'TLDUEL ok self=' "$LOG"; do
+  kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 TLDUEL 轮询阶段退出"
+  # 对飞楔死是关中断自旋——QEMU 不退出、ok 行不出；panic 行一出即红，不烧帽。
+  kernel_panic_check "TLDUEL 阶段 guest panic（对飞楔死/握手超时——读 panic 自报名行）"
+  dpg_degrade_check "TLDUEL 阶段 guest panic（对飞楔死/握手超时——读 panic 自报名行）"
+  [ $(( $(date +%s) - tc )) -gt "$DEADLINE_STORM" ] \
+    && fail "TLDUEL ok ${DEADLINE_STORM}s 未出（查 TLDUEL gate on 是否在席；对飞臂断言炸则有 panic 行）"
+  sleep 2
+done
+grep -q 'TLDUEL gate on' "$LOG" \
+  || fail "TLDUEL gate on 自证行缺失（门未过——查 fw_cfg 注入与 smp_active 面）"
+n=$(grep -c 'TLDUEL ok self=' "$LOG" || true)
+[ "$n" -eq 1 ] || fail "TLDUEL ok 非恰一次（n=${n}）——root 重复打标或臂体重入"
+tlduel_line=$(grep 'TLDUEL ok self=' "$LOG" | tail -1)
+echo "smoke-smp: ${tlduel_line}"
+# self=a,b / duel=c,d → 各取两数之和。先验四个数元：字段畸形若落进算术
+# 展开，bash 算术错会绕过 fail() 直接静默退脚本（无全尸无尾注）。
+tlduel_self=$(echo "$tlduel_line" | grep -o 'self=[0-9]*,[0-9]*' | cut -d= -f2)
+tlduel_duel=$(echo "$tlduel_line" | grep -o 'duel=[0-9]*,[0-9]*' | cut -d= -f2)
+for v in "${tlduel_self%,*}" "${tlduel_self#*,}" "${tlduel_duel%,*}" "${tlduel_duel#*,}"; do
+  case "$v" in
+    ''|*[!0-9]*) fail "TLDUEL ok 行 self/duel 字段畸形（self=${tlduel_self:-缺} duel=${tlduel_duel:-缺}）：${tlduel_line}" ;;
+  esac
+done
+tlduel_self_sum=$(( ${tlduel_self%,*} + ${tlduel_self#*,} ))
+tlduel_duel_sum=$(( ${tlduel_duel%,*} + ${tlduel_duel#*,} ))
+[ "$tlduel_self_sum" -ge 1 ] \
+  || fail "TLDUEL self 之和 ${tlduel_self_sum} < 1（对飞已放行但自解分支零计数——计数点被旁路）：${tlduel_line}"
+[ "$tlduel_duel_sum" -ge 1 ] \
+  || fail "TLDUEL duel 之和 ${tlduel_duel_sum} < 1（两核未同时在等待环内自解——握手序或会合闩破损）：${tlduel_line}"
+grep -q '回执等待楔死' "$LOG" \
+  && fail "TLDUEL 相出现回执等待楔死（F0-3 自解未生效——两核关中断互等未放行）：$(grep '回执等待楔死' "$LOG" | tail -1)"
+kernel_panic_check "TLDUEL 相 guest panic"
+dpg_degrade_check "TLDUEL 相 guest panic"
+reclaim_overflow_check "TLDUEL 相"
+
+# S-3c c-2c KL 争用观测（非门禁）：每相末条金丝雀 kl=（C20 收缩前后对照基线）。
+# 门控相（4-12）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
+# 倍数时打行——门控压测相本核槽切换 <10000 无行可取（S-5f 相 8 留档串口
+# 全程 0 行 canary 实证系旧 100 档期证据）；观测面非门禁，缺 ≠ 断链。
+kl_last=$(grep -o ' kl=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
+echo "smoke-smp: 相 9 KL 争用观测（非门禁）：kl=${kl_last:-缺(本核槽<10000)}"
+
+kill "$QEMU_PID" 2>/dev/null
+wait "$QEMU_PID" 2>/dev/null
+QEMU_PID=""
+
+# ============ 相 10：PTCHURN 页表帧 churn（九刀遗漏审计清偿；gated bare 第十 boot） ============
+# fw_cfg `opt/berry/ptchurn` 门控（前相同款机制）：boot 期打 `PTCHURN gate on`
+# 后调 kernel/src/ktest.rs `ptchurn_smp_arm`（臂体与产物行归 ktest 侧——本
+# 脚本只消费行格式：成功行 `PTCHURN ok … leak=<带符号十进制数>`，失败行
+# `PTCHURN FAIL …`）。断言面 = gate 自证行 + ok 行恰一次 + leak 在 ±
+# PTCHURN_LEAK_BAND 带内 + 零 `PTCHURN FAIL` + 零 panic。带内判不判等值：
+# 相 10 的裸靴带完整演示面，常驻面在终账窗内有单向净增减（ktest.rs
+# PTCHURN 头注「帧断言的静默窗前提」）；带值单源在 ktest 侧
+# （`PTCHURN_LEAK_BAND`），本段常量与之对读。
+# 行格式契约：ok 行须含 ` leak=<带符号十进制数>` 字段——ktest 侧实现与本段
+# 对读；字段改名或缺席时本相红在「leak 字段畸形」，不是 guest 缺陷。
+
+field_wait
+rotate_log   # F-A12 同款：相 10 换档
+echo "smoke-smp: QEMU 启动（-smp 2，相 10 PTCHURN 相：fw_cfg ptchurn gate + bare）"
+"$QEMU" -machine virt -cpu cortex-a72 -m 128M -nographic -smp 2 -kernel "$KERNEL" \
+  -fw_cfg name=opt/berry/ptchurn,string=1 \
+  < /dev/null > "$LOG" 2>&1 &
+QEMU_PID=$!
+
+tc=$(date +%s)
+while ! grep -q 'PTCHURN ok' "$LOG"; do
+  kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 PTCHURN 轮询阶段退出"
+  kernel_panic_check "PTCHURN 阶段 guest panic（臂断言炸——读 panic 自报名行）"
+  dpg_degrade_check "PTCHURN 阶段 guest panic（臂断言炸——读 panic 自报名行）"
+  grep -q 'PTCHURN FAIL' "$LOG" \
+    && fail "PTCHURN 臂自报 FAIL：$(grep 'PTCHURN FAIL' "$LOG" | tail -1)"
+  [ $(( $(date +%s) - tc )) -gt "$DEADLINE_STORM" ] \
+    && fail "PTCHURN ok ${DEADLINE_STORM}s 未出（查 PTCHURN gate on 是否在席；臂断言炸则有 panic 或 PTCHURN FAIL 行）"
+  sleep 2
+done
+grep -q 'PTCHURN gate on' "$LOG" \
+  || fail "PTCHURN gate on 自证行缺失（门未过——查 fw_cfg 注入与 smp_active 面）"
+n=$(grep -c 'PTCHURN ok' "$LOG" || true)
+[ "$n" -eq 1 ] || fail "PTCHURN ok 非恰一次（n=${n}）——臂重复打标或重入"
+ptchurn_line=$(grep 'PTCHURN ok' "$LOG" | tail -1)
+echo "smoke-smp: ${ptchurn_line}"
+ptchurn_leak=$(echo "$ptchurn_line" | tr ' \t\r' '\n\n\n' | grep -x 'leak=-\{0,1\}[0-9]\{1,\}' | head -1 | cut -d= -f2)
+# 终账帧差带宽（帧）：与 kernel/src/ktest.rs `PTCHURN_LEAK_BAND` 同值。
+PTCHURN_LEAK_BAND=5
+# 字段先验形再进算术（相 9 TLDUEL 段同款防线）：畸形值若直接进 `[ … -gt … ]`，
+# 报错分支的退出码是 2，会被当成「未越带」——带判落到 PASS（fail-open）。
+case "$ptchurn_leak" in
+  [0-9]*|-*) ;;
+  *)
+    fail "PTCHURN ok 行缺 leak= 字段（leak=${ptchurn_leak:-缺}）——对照 ktest 侧行格式：${ptchurn_line}" ;;
+esac
+case "${ptchurn_leak#-}" in
+  ''|*[!0-9]*)
+    fail "PTCHURN ok 行 leak= 字段畸形（leak=${ptchurn_leak}）——对照 ktest 侧行格式：${ptchurn_line}" ;;
+esac
+if [ "${#ptchurn_leak}" -gt 10 ] || [ "${ptchurn_leak#-}" -gt "$PTCHURN_LEAK_BAND" ]; then
+  fail "PTCHURN leak=${ptchurn_leak} 越过 ±${PTCHURN_LEAK_BAND} 带（页表帧 churn 终账有帧未还或多还）——对照 ktest 侧行格式与带值：${ptchurn_line}"
+fi
+grep -q 'PTCHURN FAIL' "$LOG" \
+  && fail "PTCHURN 臂自报 FAIL：$(grep 'PTCHURN FAIL' "$LOG" | tail -1)"
+kernel_panic_check "PTCHURN 相 guest panic"
+dpg_degrade_check "PTCHURN 相 guest panic"
+reclaim_overflow_check "PTCHURN 相"
+
+# S-3c c-2c KL 争用观测（非门禁）：每相末条金丝雀 kl=（C20 收缩前后对照基线）。
+# 门控相（4-12）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
+# 倍数时打行——门控压测相本核槽切换 <10000 无行可取（S-5f 相 8 留档串口
+# 全程 0 行 canary 实证系旧 100 档期证据）；观测面非门禁，缺 ≠ 断链。
+kl_last=$(grep -o ' kl=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
+echo "smoke-smp: 相 10 KL 争用观测（非门禁）：kl=${kl_last:-缺(本核槽<10000)}"
+
+kill "$QEMU_PID" 2>/dev/null
+wait "$QEMU_PID" 2>/dev/null
+QEMU_PID=""
+
+# ============ 相 11：副核回收让点与跨核入槽相（回收排水刀；gated bare 第十一 boot） ============
+# fw_cfg `opt/berry/reapsmp` 门控（相 6 到 10 同款机制）：boot 期武装 reapsmp 探针，两幕——
+# 第一幕：副核挂一枚不阻塞的忙任务并在其上压队触发回收让点；第二幕：驱动任务在
+# CPU0 上把一批家核为副核的占位任务压进 REAPQ。打 `REAPSMP gate on` 自证行，收尾
+# 打判决行 `REAPSMP ok park=<差值> iters=<圈数> xlen=<落槽数> xkick=<踢数> xus=<微秒> xsgi=<到达数>`
+# 或 `REAPSMP FAIL …`。断言面 = gate 自证行 + ok 行恰一次 + park=0（观察窗内副核
+# park 计数零增量：回收让点后带着环上 Ready 任务的副核回环顶重查，不落 park 睡到
+# 下一次中断）+ xlen 不小于 8（这一批落进副核槽的枚数下界——槽长度增量加副核累计
+# 排水增量，与副核何时排水无关；家核为副核的条目落进了副核槽）+ xkick 不小于 16
+# （压队窗内进踢的支的次数——按目的核的发送计数；目标核、SGI 号与栅不在判据内）；
+# ok 行本身还要求两秒帽内副核把压队后留在槽里的条目排完——没排到打的是 FAIL xdrain；
+# `xsgi=` 是压队之后 SGI 到达数的证据面，不作判据；踢的必要性没有判据（要静场靴）；
+# FAIL 行与 KERNEL PANIC 一出即红，不等帽。
+# 探针让路：驱动任务进第二幕之前先等开机验收链走完（`INTENT_CHAIN_DONE`）——第二幕的
+# 沉降与排水轮询要在 CPU0 上空转，不压还没走完的链；第一幕的轮询是阻塞睡，副核的忙任务
+# 只压副核。
+
+field_wait
+rotate_log   # F-A12 同款：相 11 换档
+echo "smoke-smp: QEMU 启动（-smp 2，相 11 副核回收让点与跨核入槽相：fw_cfg reapsmp gate + bare）"
+"$QEMU" -machine virt -cpu cortex-a72 -m 128M -nographic -smp 2 -kernel "$KERNEL" \
+  -fw_cfg name=opt/berry/reapsmp,string=1 \
+  < /dev/null > "$LOG" 2>&1 &
+QEMU_PID=$!
+
+tc=$(date +%s)   # F-A7 帽序②同款：锚点在 QEMU 起后起算
+while ! grep -qE "REAPSMP (ok|FAIL)" "$LOG"; do
+  kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 REAPSMP 轮询阶段退出"
+  # 副核握手反向快败（poll_markers 同款两行）：本相的被测面全在副核，握手自报
+  # FAIL 或被跳过时不等帽——门控行与判决行结构性不会来。
+  grep -q "SMP: FAIL" "$LOG" && fail "SMP 握手自报 FAIL（相 11）：$(grep 'SMP: FAIL' "$LOG" | tail -1)"
+  grep -q "SMP: skip" "$LOG" && fail "SMP 被跳过（相 11——错机型/错旗？）：$(grep 'SMP: skip' "$LOG" | tail -1)"
+  kernel_panic_check "REAPSMP 轮询阶段 guest panic"
+  dpg_degrade_check "REAPSMP 轮询阶段 guest panic"
+  [ $(( $(date +%s) - tc )) -gt "$DEADLINE_STORM" ] \
+    && fail "REAPSMP 判决行 ${DEADLINE_STORM}s 未出（查 boot 期 REAPSMP gate on 是否在席；探针断言炸则有 panic 行）"
+  sleep 2
+done
+grep -q 'REAPSMP gate on' "$LOG" \
+  || fail "REAPSMP gate on 自证行缺失（门未过——查 fw_cfg 注入与 smp_active 面）"
+grep -aqF 'REAPSMP FAIL' "$LOG" \
+  && fail "相 11 探针判不过：$(grep -a 'REAPSMP FAIL' "$LOG" | tail -1)——park 行 = 副核回收让点后落 park、环上 Ready 任务睡到下一次中断；xlen 行 = 条目没按家核入槽（own 大 = 整批留在本核槽）；xkick 行 = 跨核压队没进踢的支；xdrain 行 = 家核没排到这批条目"
+reapsmp_n=$(grep -acF 'REAPSMP ok' "$LOG" || true)
+[ "$reapsmp_n" -eq 1 ] \
+  || fail "REAPSMP ok 非恰一次（n=${reapsmp_n}）——探针重复 spawn 或判决段重入"
+reapsmp_line=$(grep -a 'REAPSMP ok' "$LOG" | tail -1)
+echo "smoke-smp: ${reapsmp_line}"
+# 字段先验形再进算术（相 10 PTCHURN 段同款防线）：畸形值若直接进 `[ … -eq … ]`，
+# 报错分支的退出码是 2，会被当成「值合格」——判据落到 PASS（fail-open）。
+reapsmp_field() { echo "$reapsmp_line" | tr ' \t\r' '\n\n\n' | grep -x "$1=-\{0,1\}[0-9]\{1,\}" | head -1 | cut -d= -f2; }
+for fld in park iters xlen xkick xus xsgi; do
+  case "$(reapsmp_field "$fld")" in
+    ''|*[!0-9]*) fail "REAPSMP ok 行缺 ${fld}= 字段或字段畸形（判决行与断言面漂移）：${reapsmp_line}" ;;
+  esac
+done
+reapsmp_park=$(reapsmp_field park)
+[ "$reapsmp_park" -eq 0 ] \
+  || fail "REAPSMP park=${reapsmp_park} != 0（观察窗内副核 park 计数有增量——回收让点后副核落 park，环上 Ready 任务睡到下一次投向副核的中断；查 park 环对回收让点的承接）"
+reapsmp_xlen=$(reapsmp_field xlen)
+[ "$reapsmp_xlen" -ge 8 ] \
+  || fail "REAPSMP xlen=${reapsmp_xlen} 不足 8（这一批落进副核槽的枚数下界不到一批的大半——条目没按家核落进副核槽）"
+reapsmp_xkick=$(reapsmp_field xkick)
+[ "$reapsmp_xkick" -ge 16 ] \
+  || fail "REAPSMP xkick=${reapsmp_xkick} 不足 16（压队窗内进踢的支的次数不到一批——跨核压队没发随行的踢，深 park 的家核不会被叫醒排水；目标核没有判据）"
+kernel_panic_check "REAPSMP 相 guest panic"
+dpg_degrade_check "REAPSMP 相 guest panic"
+reclaim_overflow_check "REAPSMP 相"
+
+# S-3c c-2c KL 争用观测（非门禁）：每相末条金丝雀 kl=（C20 收缩前后对照基线）。
+kl_last=$(grep -o ' kl=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
+echo "smoke-smp: 相 11 KL 争用观测（非门禁）：kl=${kl_last:-缺(本核槽<10000)}"
+
+kill "$QEMU_PID" 2>/dev/null
+wait "$QEMU_PID" 2>/dev/null
+QEMU_PID=""
+
+# ============ 相 12：多核延杀相（延杀刀；gated bare 第十二 boot） ============
+# fw_cfg `opt/berry/term` 门控（相 11 同款机制）：驱动任务在 CPU0 上依次走——内核任务自标
+# 六形（系统调用返回边界两种到达态、阻塞入口两种锁类、tick、自退链消费——三个消费点
+# 各一枚确定性样本）、对核收割（带冻结位的占位盒挂副核环、打标、发踢，副核闲窗收走）、
+# 忙舰队群杀加 terminating 门、冻结舰队群杀、整进程退出（`process_exit` 把自己的码传给
+# 延杀的兄弟）、让出舰队群杀（自旋后 `thread_yield` 的写者被标之后让出即离核，须被收割
+# 而不是以 Running 留环卡死）。打 `TERM gate on` 自证行，收尾打判决行
+# `TERM ok k=6 d1=<n> d2=<n> d3=<n> d4=<n> svc=<n> tick=<n> blk=<n> h0=<n> h1=<n> k1=<n> st=<n> k3dt=<n> yp=<n> pts=<六字母>`
+# 或 `TERM FAIL <形> <细节>`。断言面 = gate 自证行 + ok 行恰一次（ok 行本身要求六形
+# 全过、对核收割到且排掉、四支舰队都等到 TERMINATED、退出码为首因码、全局待办数
+# 回零，且 terminate 一返就查得到退出码——返回面同步）+ `k=` 恰为 6 + `d1=` 到 `d4=`
+# 都不小于 1（四支舰队的对核线程确实走了延杀消费）+ `k1=` 不小于 1（发往对核的那一发踢）；`svc=` `tick=` `blk=` `h0=` `h1=`
+# 只作证据（哪条消费点接过活）；FAIL 行与 KERNEL PANIC 一出即
+# 红，不等帽。
+# 探针让路：驱动任务先等开机验收链走完（`INTENT_CHAIN_DONE`——同相 11）；它的等待
+# 与两支舰队的铺开是阻塞睡或用户态忙转，压不到还没走完的链。
+# 本相日志里另有一行 `TERM: killed '<名>'`——开机链自己的 process_terminate 观测行
+# （既有），前缀与判决行不同（判决行是 `TERM ok` / `TERM FAIL`），不在判据里。
+
+field_wait
+rotate_log   # F-A12 同款：相 12 换档
+echo "smoke-smp: QEMU 启动（-smp 2，相 12 多核延杀相：fw_cfg term gate + bare）"
+"$QEMU" -machine virt -cpu cortex-a72 -m 128M -nographic -smp 2 -kernel "$KERNEL" \
+  -fw_cfg name=opt/berry/term,string=1 \
+  < /dev/null > "$LOG" 2>&1 &
+QEMU_PID=$!
+
+tc=$(date +%s)   # F-A7 帽序②同款：锚点在 QEMU 起后起算
+while ! grep -qE "TERM (ok|FAIL)" "$LOG"; do
+  kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 在 TERM 轮询阶段退出"
+  # 副核握手反向快败（poll_markers 同款两行）：本相的被测面全在副核，握手自报
+  # FAIL 或被跳过时不等帽——门控行与判决行结构性不会来。
+  grep -q "SMP: FAIL" "$LOG" && fail "SMP 握手自报 FAIL（相 12）：$(grep 'SMP: FAIL' "$LOG" | tail -1)"
+  grep -q "SMP: skip" "$LOG" && fail "SMP 被跳过（相 12——错机型/错旗？）：$(grep 'SMP: skip' "$LOG" | tail -1)"
+  kernel_panic_check "TERM 轮询阶段 guest panic"
+  dpg_degrade_check "TERM 轮询阶段 guest panic"
+  [ $(( $(date +%s) - tc )) -gt "$DEADLINE_TERM" ] \
+    && fail "TERM 判决行 ${DEADLINE_TERM}s 未出（查 boot 期 TERM gate on 是否在席；探针断言炸则有 panic 行）"
+  sleep 2
+done
+grep -q 'TERM gate on' "$LOG" \
+  || fail "TERM gate on 自证行缺失（门未过——查 fw_cfg 注入与 smp_active 面）"
+grep -aqF 'TERM FAIL' "$LOG" \
+  && fail "相 12 探针判不过：$(grep -a 'TERM FAIL' "$LOG" | tail -1)——形名指哪一段：K1/K1b/K2a/K2b/K3/K5 = 内核任务自标的六形之一没开火；K4 = 副核闲窗没收走带标者或没排掉；S1 = 忙舰队群杀（对核线程没被标或没被消费、terminating 门、退出码）；S2 = 冻结舰队群杀；S3 = 整进程退出（对核写者没被标或没被消费、退出码不是 77）；S4 = 让出舰队群杀（正在跑的带标写者让出之后卡死——让出臂没让它回 Ready）；post = 收尾时偷取无归属窗槽没清；pre = 开跑前已有在册待办"
+term_n=$(grep -acF 'TERM ok' "$LOG" || true)
+[ "$term_n" -eq 1 ] \
+  || fail "TERM ok 非恰一次（n=${term_n}）——探针重复 spawn 或判决段重入"
+term_line=$(grep -a 'TERM ok' "$LOG" | tail -1)
+echo "smoke-smp: ${term_line}"
+# 字段先验形再进算术（相 11 同款防线）：畸形值若直接进 `[ … -eq … ]`，报错分支的
+# 退出码是 2，会被当成「值合格」——判据落到 PASS（fail-open）。
+term_field() { echo "$term_line" | tr ' \t\r' '\n\n\n' | grep -x "$1=-\{0,1\}[0-9]\{1,\}" | head -1 | cut -d= -f2; }
+for fld in k d1 d2 d3 d4 svc tick blk h0 h1 k1 st; do
+  case "$(term_field "$fld")" in
+    ''|*[!0-9]*) fail "TERM ok 行缺 ${fld}= 字段或字段畸形（判决行与断言面漂移）：${term_line}" ;;
+  esac
+done
+term_k=$(term_field k)
+[ "$term_k" -eq 6 ] \
+  || fail "TERM k=${term_k} != 6（内核任务自标六形没有全过——探针在不过的形上已打过 FAIL 行，这一条兜判决行自相矛盾）"
+term_d1=$(term_field d1)
+term_d2=$(term_field d2)
+term_d3=$(term_field d3)
+term_d4=$(term_field d4)
+[ "$term_d1" -ge 1 ] && [ "$term_d2" -ge 1 ] && [ "$term_d3" -ge 1 ] && [ "$term_d4" -ge 1 ] \
+  || fail "TERM d1=${term_d1} d2=${term_d2} d3=${term_d3} d4=${term_d4}（须都不小于 1——四支舰队的对核线程各自至少一枚走了延杀消费；为 0 = 对核环上没被标记或没被消费）"
+term_k1=$(term_field k1)
+[ "$term_k1" -ge 1 ] \
+  || fail "TERM k1=${term_k1}（发往对核的延杀踢数为 0——标记之后没叫醒对核，深 park 的对核不会来收割）"
+kernel_panic_check "TERM 相 guest panic"
+dpg_degrade_check "TERM 相 guest panic"
+reclaim_overflow_check "TERM 相"
+
+# S-3c c-2c KL 争用观测（非门禁）：每相末条金丝雀 kl=（C20 收缩前后对照基线）。
+# 门控相（4-12）常缺 = 设计内：canary 行按金丝雀时间节流 CANARY_PERIOD=15s vct 打印（探针族退役刀 2026-11-19 起换计数节流——与切换率解耦，慢机必在）
+# 倍数时打行——门控压测相本核槽切换 <10000 无行可取（S-5f 相 8 留档串口
+# 全程 0 行 canary 实证系旧 100 档期证据）；观测面非门禁，缺 ≠ 断链。
+kl_last=$(grep -o ' kl=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
+echo "smoke-smp: 相 12 KL 争用观测（非门禁）：kl=${kl_last:-缺(本核槽<10000)}"
+
+kill "$QEMU_PID" 2>/dev/null
+wait "$QEMU_PID" 2>/dev/null
+QEMU_PID=""
+
+echo "smoke-smp: PASS（十二相：相 1/2 boot 执法面 = SMP ok ncores=2 各恰一次 + SGI ok 各恰一次（S-3a IPI 收讫链）+ SGI2 ok 各恰一次（S-4 TLB shootdown 回执链）+ banner 形态 + ident 非 nogit（G-ver-2 §3/§6，相 1——smoke.sh 同正则）+ 裸相 ${#MARKERS[@]} + rootfs 相 ${#ROOTFS_MARKERS[@]} 标记 + PAR d1 活证 + 金丝雀严格递增；相 3 专项门 = LB c0=0/c1≥${LB_TICK_TH}/n=4 三硬门（S-3b 副核得货活证）；相 4 专项门 = ASIDR gate on + n≥1（S-4 4-3 回卷 quiesce 回执链）；相 5 专项门 = TLBS gate on + n=10（S-4 4-4 canary 压测双轮 decommit/Drop——stale TLB 被 SGI #2 广播打掉的十命中活证）；相 6 专项门 = ALLOC gate on + n=320（S-5b 双核 EL0 分配器 churn——水位恒等 + 双核 sw 参与证）；相 7 专项门 = HT gate on + n=320（S-5b 双核 handle 表风暴——静默点双走查 Ok(0)）；相 8 专项门 = PP gate on + a=320/b=320（S-5c 双核 channel ping-pong——单进程双线程对打 + 序号零丢失对账）；相 9 专项门 = TLDUEL gate on + ok 恰一次 + self 和≥1/duel 和≥1 + 零回执等待楔死（F0-3 对飞自解确定性验证——双核关中断互等 + 计数器观测）；相 10 专项门 = PTCHURN gate on + ok 恰一次 + leak 在 ±${PTCHURN_LEAK_BAND} 帧带内 + 零 PTCHURN FAIL（页表帧 churn SMP 面）；相 11 专项门 = REAPSMP gate on + ok 恰一次 + park=0/xlen≥8/xkick≥16（回收排水刀的副核回收让点与杀链条目按家核入槽）；相 12 专项门 = TERM gate on + ok 恰一次 + k=6/d1≥1/d2≥1/d3≥1/d4≥1/k1≥1（多核延杀：对核环上被标记的线程在它自己的核上死掉）——恰一次/金丝雀执法不跨相 3-12 boot）"

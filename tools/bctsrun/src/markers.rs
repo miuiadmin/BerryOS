@@ -188,14 +188,14 @@ pub fn result_text(r: &ResultInput) -> String {
     if r.image.is_some() {
         v.push("image_boot          = PASS（EFI 镜像流 boot 相到齐 + banner/ident 门过）".into());
     } else {
-        v.push("smoke               = PASS（八跑全相，退出码 0）".into());
+        v.push("smoke               = PASS（九跑全相，退出码 0）".into());
     }
     v.push(format!("verdict             = {}", verdict_line(r.rc.verdict, r.image.is_some())));
     v.push(format!("markers             = {}/{} 过；missing = {}", r.rc.pass_n, r.rc.face_n, missing_disp(&r.rc.missing)));
     if r.image.is_some() {
         v.push("serial_logs         = logs/boot-01.log（镜像腿单 boot）".into());
     } else {
-        v.push(format!("serial_logs         = logs/boot-01.log … boot-{:02}.log（共 {} 份，八跑轮转）", r.n_logs, r.n_logs));
+        v.push(format!("serial_logs         = logs/boot-01.log … boot-{:02}.log（共 {} 份，九跑轮转）", r.n_logs, r.n_logs));
     }
     let mut s = v.join("\n");
     s.push('\n');
@@ -394,7 +394,7 @@ mod tests {
             kernel: Some(("/k/kernel.elf", "abc123")),
             gate_summary: "abi-check: PASS",
             rc: &r,
-            n_logs: 8,
+            n_logs: 9,
         });
         let lines: Vec<&str> = t.lines().collect();
         assert!(t.ends_with('\n'));
@@ -404,10 +404,10 @@ mod tests {
         assert_eq!(lines[3], "kernel_image        = /k/kernel.elf");
         assert_eq!(lines[4], "kernel_sha256       = sha256:abc123（v0 镜像 = QEMU -kernel ELF 直载形态；组装镜像 hash 随 V13 宿主迁入）");
         assert_eq!(lines[5], "host_gates          = abi-check: PASS");
-        assert_eq!(lines[6], "smoke               = PASS（八跑全相，退出码 0）");
+        assert_eq!(lines[6], "smoke               = PASS（九跑全相，退出码 0）");
         assert_eq!(lines[7], "verdict             = PASS（判定式 = 观测标记 ⊇ 清单全集，一条不少；多打不算 fail）");
         assert_eq!(lines[8], "markers             = 91/91 过；missing = （无）");
-        assert_eq!(lines[9], "serial_logs         = logs/boot-01.log … boot-08.log（共 8 份，八跑轮转）");
+        assert_eq!(lines[9], "serial_logs         = logs/boot-01.log … boot-09.log（共 9 份，九跑轮转）");
         assert_eq!(lines.len(), 10);
     }
 
@@ -469,7 +469,7 @@ mod tests {
         // printf '%02d'：≥100 自然十进制（bash 同形）。
         let r = rc(1, 1, "");
         let t = result_text(&ResultInput { mode: "live", frozen: None, meta: None, image: None, kernel: Some(("k", "s")), gate_summary: "", rc: &r, n_logs: 123 });
-        assert!(t.contains("boot-123.log（共 123 份，八跑轮转）"));
+        assert!(t.contains("boot-123.log（共 123 份，九跑轮转）"));
         let t2 = result_text(&ResultInput { mode: "live", frozen: None, meta: None, image: None, kernel: Some(("k", "s")), gate_summary: "", rc: &r, n_logs: 7 });
         assert!(t2.contains("boot-07.log（共 7 份"));
     }

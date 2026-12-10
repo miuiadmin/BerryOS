@@ -21,6 +21,22 @@ pub const ASID_SHIFT: u32 = 48;
 /// `TCR_EL1.AS`（bit 36）：置 `1` 启用 16 位硬件 ASID（须 `ID_AA64MMFR0_EL1.ASIDBits == 2`）。
 pub const TCR_AS_BIT: u64 = 1u64 << 36;
 
+/// `CONTEXTIDR_EL1.PROCID` 在 ARMv8.0 上的位宽（`[23:0]`；高位 RES0——软件写进去、
+/// 硬件不保证读回）。HAL 把当前 ASID 镜像在这个寄存器里当软件读点。
+pub const CONTEXTIDR_PROCID_MASK: u64 = 0x00FF_FFFF;
+
+/// ASID 写进 `CONTEXTIDR_EL1` 的编码：号直接落 `PROCID` 的低 16 位。24 位的 `PROCID`
+/// 容得下整个 16 位号。早先的 `asid << 13` 只对 8 位号成立——16 位号不小于 2048 时
+/// 高 5 位落进 RES0 域，读回成了 `asid mod 2048`（号 2048 读成 0、2049 读成 1）。
+pub const fn contextidr_encode(asid: u16) -> u64 {
+    asid as u64
+}
+
+/// [`contextidr_encode`] 的逆：只取 `PROCID` 里放号的那 16 位。
+pub const fn contextidr_decode(cid: u64) -> u16 {
+    (cid & 0xFFFF) as u16
+}
+
 /// 16 位 ASID 位图字数（`1024 * 64 = 65536` 位 = 8KiB）。
 pub const BITMAP_WORDS_16: usize = 1024;
 
@@ -135,9 +151,13 @@ impl AsidState {
             return None;
         }
         let last_w = if end_w < words { end_w } else { words - 1 };
+        let has_pins = !pinned_on_cpus.is_empty();
         let mut w = start_w;
         while w <= last_w {
-            let mut occ = self.bitmap[w] | Self::pin_mask_for_word(w, pinned_on_cpus);
+            let mut occ = self.bitmap[w];
+            if has_pins {
+                occ |= Self::pin_mask_for_word(w, pinned_on_cpus);
+            }
             if w == start_w {
                 let low_bits = (start_id as usize) & 63;
                 if low_bits > 0 {
@@ -170,6 +190,10 @@ impl AsidState {
     /// - 若全范围 `[1..=max_asid]` 均在用或被钉死，返回 `None`（绝不重复发放活跃号）。
     pub fn alloc(&mut self, pinned_on_cpus: &[u16]) -> Option<(u16, bool)> {
         let max = self.max_asid();
+        // Wave 2J：满表 O(1) 早退，避免全量扫描 1024 个 u64 字（8 KiB）。
+        if self.active >= max as usize {
+            return None;
+        }
         if let Some(id) = self.find_free_in(self.cursor, max, pinned_on_cpus) {
             let w = (id as usize) >> 6;
             let b = (id as usize) & 63;

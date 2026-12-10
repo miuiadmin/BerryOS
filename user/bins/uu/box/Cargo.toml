@@ -1,0 +1,75 @@
+[package]
+name = "uubox"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# uubox —— uutils coreutils 多入口盒（2026-12-03；BusyBox 式）：一份 ELF 顶 23 个
+# GNU coreutils 命令。此前家族 workspace 是 23 个薄 harness 成员各链一份 ELF
+# （合计 25.6 MiB——每个都把 uucore/clap/fluent/ICU 重链一遍）；合盒后共享一份
+# 依赖机器码。rootfs 里 `bin/uubox` 是真 ELF，`bin/ls`、`bin/cp`……是 23 条
+# POSIX 符号链接条目（tools/rootfs-manifest.toml 的 [symlinks] 表）；壳按链接名
+# 拉起、argv[0] 就是链接的末段，本件按它选入口。
+#
+# 上游逐字不动（=0.12.0 锁步，MIT）：入口分派只是把原各 harness 的
+# 「uumain 直传 i32」收进一个 match——`#[uucore::main]` proc 宏已把一切 uumain
+# 统一改写成 `-> i32` 退出码。「人无我有/人有我强」：GNU 兼容 CLI 面买现成的。
+#
+# 行为注记随原成员 crate 迁入（诚实边界，逐条仍然成立）：
+# - cp：内容拷贝全真（read/write 循环）；「保留属性」半真——权限位保留走
+#   fchmodat/fchmod（ENOSYS 桩，上游 .ok() 吞）、属主走 geteuid 桩（恒 root 0）。
+#   `cp -p` 的完整保留面 v1 不保证。
+# - mv：rename = berry-libc fs.rs C-2a 组合真实现（copy+unlink 兑现 POSIX 面）
+#   ——uu_mv 的 EXDEV copy 回退判据天然不触发。非原子（v1 单会话串行 RPC）；
+#   超服务端单文件帽（FILE_SIZE_MAX 16KiB）的大文件 mv 诚实失败。
+# - touch：建/开（O_CREAT 真面）+ 设时（utimensat/futimens = no-op 成功桩——
+#   v1 FS 无时间戳面，stat mtime 恒卷定值）。
+# - echo：bsh 的 echo 内建优先（裸名不派发到 PATH），GNU 语义面经 `run echo` 取。
+# - df：消费 berry-libc statfs 真值桩（OP_STATFS RPC）+ /etc/mtab（fsmgr 启动
+#   预建）；u4/df 自验见 bsh。本件在 uumain 前手动 `setup_localization("df")`
+#   （原 df harness 头注：直调 uumain 绕过 `#[uucore::main]` 里的初始化，表头
+#   经 translate! 输出、未初始化会原样返回消息 ID）。
+# - du：零新 libc 面（stat/opendir/readdir 既有面全兜）。
+# - date：ICU4X 面重；locale 符号经 berry-libc nl_langinfo/setlocale 桩应答
+#   （C locale）；clock_getres 谎报 1ns 成功、clock_settime EPERM。
+# - tail：epoll/eventfd/inotify 七枚 ENOSYS（-f 尾随链 v1 无实现）；env：
+#   sigprocmask 空掩码手写桩 + sigrtmin/max 定值（34/64）。
+# - grep/find/which 三件上游缺位（onig C 正则库互斥/无发布线），自写语义子集在
+#   user/bins/{grep,find,which}（不在本 workspace）。
+#
+# 家族 workspace（非 user/ 成员——nearest-workspace 根在此，hexyl 自绝同效）：
+# 依赖树同源、单 Cargo.lock 锁死整族解析；构建走 justfile build-user 的家族块
+# （musl target + berry-ld + CARGO_TARGET_DIR=bins/uu/cargo-target）。
+
+[dependencies]
+uubox-dispatch = { path = "../dispatch" }
+rustix.workspace = true
+uucore = "=0.12.0"
+uu_cat = "=0.12.0"
+uu_cp = "=0.12.0"
+uu_cut = "=0.12.0"
+uu_date = "=0.12.0"
+uu_df = "=0.12.0"
+uu_du = "=0.12.0"
+uu_echo = "=0.12.0"
+uu_env = "=0.12.0"
+uu_false = "=0.12.0"
+uu_head = "=0.12.0"
+uu_ls = "=0.12.0"
+uu_mkdir = "=0.12.0"
+uu_mv = "=0.12.0"
+uu_pwd = "=0.12.0"
+uu_rm = "=0.12.0"
+uu_rmdir = "=0.12.0"
+uu_sort = "=0.12.0"
+uu_tail = "=0.12.0"
+uu_touch = "=0.12.0"
+uu_tr = "=0.12.0"
+uu_true = "=0.12.0"
+uu_uniq = "=0.12.0"
+uu_wc = "=0.12.0"
+
+# berry-libc 按目标门控（devmgr/gui-wmd/guifbd 先例）：musl 侧才链 crt0，
+# 宿主侧可直接跑 `cargo test --target <host>` 钉住分派表与参数解析逻辑。
+[target.'cfg(target_os = "linux")'.dependencies]
+berry-libc = { path = "../../../berry-libc" }

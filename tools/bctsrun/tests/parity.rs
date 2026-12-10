@@ -12,6 +12,7 @@
 //!
 //! Python 缺席/版本面炸 = skip（berryassemble parity 同款守卫）。
 
+mod common;
 use bctsrun::{check_t1, parse_frozen_toml};
 use std::path::PathBuf;
 use std::process::Command;
@@ -79,8 +80,9 @@ fn t1_reject_corpus_parity() {
         eprintln!("skip: python3 absent");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("bctsrun-parity-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // 原子占位（common::claim_dir）——旧 `<pid>` 固定名 + create_dir_all 形：单测内仅一次
+    // 分配无同 tick 面，但同 pid 跨次运行残件不隔离（撞名即复用他次现场）。
+    let dir = common::claim_dir("parity");
 
     // 单点变异语料：((变异子, 名字))
     const GOOD: &str = "schema = 1\nsuite = \"bcts\"\nplatform_revision = 3\nfrozen_at = \"51932bff775c5da0534a41dae50c5ace7b8e945d\"\nabi_snapshot = \"tools/abi.toml\"\nabi_snapshot_hash = \"sha256:d47c0177b1f4667b68780c2b462f7066fa3f5a0c157da436be358c409246b5c8\"\ntier1_floor = 1\n[[marker]]\nid = \"bare-01\"\nexpect = \"X ok\"\nphase = \"bare\"\ntier = 1\nsource = \"tools/markers.sh@5f4a00f0ae8c\"\n[[host_gate]]\nid = \"abi-check\"\ncmd = \"just abi-check\"\ntier = 1\n";
@@ -160,8 +162,9 @@ fn t1_toml_syntax_parity() {
         eprintln!("skip: python3 absent");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("bctsrun-syntax-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // 原子占位（common::claim_dir）——旧 `<pid>` 固定名 + create_dir_all 形：单测内仅一次
+    // 分配无同 tick 面，但同 pid 跨次运行残件不隔离（撞名即复用他次现场）。
+    let dir = common::claim_dir("syntax");
     // (标签, TOML 文本, py 拒面关键词)——py 面文案 = tomllib 侧；rust 面文案不同源，
     // 只对拍「双侧都拒 + 退 2」与分支语义（BerryOS 拒面文案同源纪律只覆盖 schema
     // 域文案，TOML 语法域文案各自实现）。
@@ -246,8 +249,9 @@ fn t2_reject_corpus_parity() {
         eprintln!("skip: python3 absent");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("bctsrun-t2parity-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // 原子占位（common::claim_dir）——旧 `<pid>` 固定名 + create_dir_all 形：单测内仅一次
+    // 分配无同 tick 面，但同 pid 跨次运行残件不隔离（撞名即复用他次现场）。
+    let dir = common::claim_dir("t2parity");
     let good = t2_good();
     // (标签, 变换, 期待拒面关键词)——变换 = (旧串, 新串) 单点替换
     let mutants: Vec<(&str, &str, &str, &str)> = vec![
@@ -313,8 +317,9 @@ fn t2_toml_syntax_parity() {
         eprintln!("skip: python3 absent");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("bctsrun-t2syntax-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // 原子占位（common::claim_dir）——旧 `<pid>` 固定名 + create_dir_all 形：单测内仅一次
+    // 分配无同 tick 面，但同 pid 跨次运行残件不隔离（撞名即复用他次现场）。
+    let dir = common::claim_dir("t2syntax");
     // 语法域拒（文案不同源——分支标识对齐：双侧同拒 + 退 2）。
     let cases: Vec<(&str, &str)> = vec![
         ("dot-section", "[contract.extra]\nx = 1\n"),
@@ -374,8 +379,9 @@ fn reconcile_frozen_corpus_parity() {
         return;
     }
     let home = repo_root().join("tools/bcts/frozen");
-    let dir = std::env::temp_dir().join(format!("bctsrun-recparity-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // 原子占位（common::claim_dir）——旧 `<pid>` 固定名 + create_dir_all 形：单测内仅一次
+    // 分配无同 tick 面，但同 pid 跨次运行残件不隔离（撞名即复用他次现场）。
+    let dir = common::claim_dir("recparity");
     let mut n = 0;
     for i in 0..=1 {
         let frozen = home.join(format!("bcts-t2@{i}.toml"));
@@ -401,7 +407,9 @@ fn reconcile_mutant_parity() {
         eprintln!("skip: python3 absent");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("bctsrun-recmut-{}", std::process::id()));
+    // 原子占位（common::claim_dir）——旧 `<pid>` 固定名 + create_dir_all 形：单测内仅一次
+    // 分配无同 tick 面，但同 pid 跨次运行残件不隔离（撞名即复用他次现场）。
+    let dir = common::claim_dir("recmut");
     std::fs::create_dir_all(dir.join("src")).unwrap();
     let repo = dir.to_str().unwrap().to_string();
     // 协议 crate 源基座（op 常量表真形）
@@ -468,7 +476,9 @@ fn reconcile_scanner_edge_parity() {
         eprintln!("skip: python3 absent");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("bctsrun-recedge-{}", std::process::id()));
+    // 原子占位（common::claim_dir）——旧 `<pid>` 固定名 + create_dir_all 形：单测内仅一次
+    // 分配无同 tick 面，但同 pid 跨次运行残件不隔离（撞名即复用他次现场）。
+    let dir = common::claim_dir("recedge");
     std::fs::create_dir_all(dir.join("src")).unwrap();
     let repo = dir.to_str().unwrap().to_string();
     // 正则边界族：无词界 xpub 前缀/紧凑形/跨行空白/回溯失败形（0x1G·尾缺分号·

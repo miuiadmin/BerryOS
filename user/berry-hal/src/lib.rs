@@ -73,6 +73,21 @@ pub trait Clock {
     fn spin_us(&self, us: u64);
 }
 
+/// 电源域与频率档位（OPP）控制契约——供骁龙 GCC/RPMh 与屏幕/GPU 轨隔离使用。
+pub trait PowerDomain {
+    fn domain_id(&self) -> u32;
+    fn is_enabled(&self) -> bool;
+    fn set_enabled(&mut self, on: bool) -> Result<(), HalError>;
+    fn set_opp_khz(&mut self, khz: u32) -> Result<u32, HalError>;
+    fn current_opp_khz(&self) -> u32;
+}
+
+/// 温控传感器只读遥测契约——向 `berry-thermal` 屏蔽 SoC TSENS MMIO 细节。
+pub trait ThermalSensor {
+    fn zone_id(&self) -> u32;
+    fn read_millicelsius(&self) -> Result<i32, HalError>;
+}
+
 /// HAL 统一错误面（值不炸——失败走错误值，不 panic）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HalError {
@@ -84,6 +99,86 @@ pub enum HalError {
     Oom,
     /// 参数非法（null 窗/零长分配/越界偏移）。
     Invalid,
+    /// 电源域切换或 OPP 锁频失败。
+    DomainFault,
+    /// 温控传感器未就绪或离线。
+    SensorUnavailable,
+}
+
+/// 可宿主测试的模拟电源域参考实现（钳制 `[min_khz, max_khz]`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MockPowerDomain {
+    domain_id: u32,
+    enabled: bool,
+    min_khz: u32,
+    max_khz: u32,
+    opp_khz: u32,
+}
+
+impl MockPowerDomain {
+    pub const fn new(domain_id: u32, min_khz: u32, max_khz: u32) -> Self {
+        Self {
+            domain_id,
+            enabled: false,
+            min_khz,
+            max_khz,
+            opp_khz: min_khz,
+        }
+    }
+}
+
+impl PowerDomain for MockPowerDomain {
+    fn domain_id(&self) -> u32 {
+        self.domain_id
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn set_enabled(&mut self, on: bool) -> Result<(), HalError> {
+        if self.min_khz > self.max_khz {
+            return Err(HalError::DomainFault);
+        }
+        self.enabled = on;
+        Ok(())
+    }
+
+    fn set_opp_khz(&mut self, khz: u32) -> Result<u32, HalError> {
+        if !self.enabled || khz == 0 {
+            return Err(HalError::DomainFault);
+        }
+        let clamped = khz.clamp(self.min_khz, self.max_khz);
+        self.opp_khz = clamped;
+        Ok(clamped)
+    }
+
+    fn current_opp_khz(&self) -> u32 {
+        self.opp_khz
+    }
+}
+
+/// 可宿主测试的模拟温控传感器实现。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MockThermalSensor {
+    zone_id: u32,
+    temp_mc: Option<i32>,
+}
+
+impl MockThermalSensor {
+    pub const fn new(zone_id: u32, temp_mc: Option<i32>) -> Self {
+        Self { zone_id, temp_mc }
+    }
+}
+
+impl ThermalSensor for MockThermalSensor {
+    fn zone_id(&self) -> u32 {
+        self.zone_id
+    }
+
+    fn read_millicelsius(&self) -> Result<i32, HalError> {
+        self.temp_mc.ok_or(HalError::SensorUnavailable)
+    }
 }
 
 /// 虚拟时钟参考实现——`AtomicU64` 计数器直推（host 测试与无真机时钟面的
@@ -184,11 +279,18 @@ impl BumpDmaAlloc {
         if cap == 0 {
             return Err(HalError::Invalid);
         }
-        // 零初始化：DMA 缓冲首读前本就该由驱动显式填装（零值面可预测）。
         // 物理长 = cap + 63：垫片预算——基址垫片最多 63 字节，恰被吸收，
-        // 故单笔 cap 字节必成（配额只计交付字节，见类型文档）。
+        // 故单笔 cap 字节必成（配额只计交付字节，见类型文档）。旧形是裸加：cap 贴
+        // usize 顶时 debug panic、release 回卷成小池。天价 cap 走错误值。
+        let pool_len = cap.checked_add(DMA_ALIGN - 1).ok_or(HalError::Invalid)?;
+        // 可失败预留：拿不到的 cap 报 Oom，不让 `vec!` 的分配失败直接 abort 进程
+        // （「值不炸」在池的构造面同样成立；P0 巡检 URG-20261207-083605-21c1a9）。
+        let mut pool = Vec::new();
+        pool.try_reserve_exact(pool_len).map_err(|_| HalError::Oom)?;
+        pool.resize(pool_len, 0);
+        // 零初始化：DMA 缓冲首读前本就该由驱动显式填装（零值面可预测）。
         Ok(Self {
-            pool: alloc::vec![0u8; cap + DMA_ALIGN - 1],
+            pool,
             cap,
             next: 0,
             charged: 0,
@@ -407,6 +509,22 @@ mod tests {
     }
 
     #[test]
+    fn new_rejects_cap_that_overflows_or_cannot_back_the_pool() {
+        // cap + 63 回卷的域：Invalid（旧形 debug panic、release 回卷成小池）。
+        assert_eq!(BumpDmaAlloc::new(usize::MAX).err(), Some(HalError::Invalid));
+        assert_eq!(BumpDmaAlloc::new(usize::MAX - 32).err(), Some(HalError::Invalid));
+        // 算术上放得下、地址空间里拿不到：Oom 错误值（旧形 `vec!` 分配失败 abort 进程）。
+        assert_eq!(BumpDmaAlloc::new(usize::MAX - DMA_ALIGN).err(), Some(HalError::Oom));
+        // 界内照收，池长 = cap + 63、全零。
+        let mut d = BumpDmaAlloc::new(1).unwrap();
+        assert_eq!((d.capacity(), d.used(), d.pool_used()), (1, 0, 0));
+        let p = d.alloc_coherent(1).unwrap();
+        assert_eq!(p as usize % DMA_ALIGN, 0);
+        assert_eq!(d.used(), 1);
+        assert_eq!(BumpDmaAlloc::new(0).err(), Some(HalError::Invalid));
+    }
+
+    #[test]
     fn pool_tail_untouched_and_prior_blocks_stable() {
         // 不越界：垫片区与游标之后的池尾保持零；已分配块内容不被后续分配
         // 改写（指针稳定 + 不重叠）。
@@ -453,5 +571,37 @@ mod tests {
             let off = *p as usize - base;
             assert!(off + s <= d.pool.len());
         }
+    }
+
+    #[test]
+    fn power_domain_and_thermal_sensor_contracts() {
+        let mut dom = MockPowerDomain::new(3, 300_000, 1_843_200);
+        assert_eq!(dom.domain_id(), 3);
+        assert!(!dom.is_enabled());
+        assert_eq!(dom.set_opp_khz(600_000), Err(HalError::DomainFault));
+        assert_eq!(dom.set_enabled(true), Ok(()));
+        assert_eq!(dom.set_opp_khz(9_999_999), Ok(1_843_200));
+        assert_eq!(dom.current_opp_khz(), 1_843_200);
+
+        let ok_ts = MockThermalSensor::new(1, Some(42_500));
+        assert_eq!((ok_ts.zone_id(), ok_ts.read_millicelsius()), (1, Ok(42_500)));
+        let dead_ts = MockThermalSensor::new(2, None);
+        assert_eq!(dead_ts.read_millicelsius(), Err(HalError::SensorUnavailable));
+    }
+
+    /// 对拍存活分诊补钉：最小频率恰等最大频率（只有一档的域）是合法域——上下界都含等号，
+    /// 只有倒置才拒；钳制到唯一那一档。期望值手算。
+    #[test]
+    fn power_domain_with_a_single_opp_is_valid() {
+        let mut dom = MockPowerDomain::new(4, 400_000, 400_000);
+        assert_eq!(dom.set_enabled(true), Ok(()));
+        assert_eq!(dom.set_opp_khz(9_999_999), Ok(400_000), "钳到唯一那一档（上界含等号）");
+        assert_eq!(dom.set_opp_khz(1), Ok(400_000), "钳到唯一那一档（下界含等号）");
+        assert_eq!(dom.current_opp_khz(), 400_000);
+        assert_eq!(
+            MockPowerDomain::new(4, 400_001, 400_000).set_enabled(true),
+            Err(HalError::DomainFault),
+            "倒置才拒"
+        );
     }
 }

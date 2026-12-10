@@ -617,7 +617,8 @@ pub struct AttestReply<'a> {
 
 /// 编码 KEY_ATTEST 请求：`[op][keyblob 三件套][clen][challenge]`。
 /// **字段位定长上限**：challenge 空 / 超 [`CHALLENGE_MAX`] 拒（非法定义
-/// 在协议层，不是调用方约定）；blob 面 [`put_blob`] 同执法。
+/// 在协议层，不是调用方约定）；blob 面 [`put_blob`] 同执法。**返回 None 时
+/// `out` 一字不动**：整帧放得下才动笔（同 [`put_auth_list`] 的「不落半帧」）。
 pub fn encode_attest_request(
     out: &mut [u8],
     blob_ver: u16,
@@ -627,9 +628,13 @@ pub fn encode_attest_request(
     if challenge.is_empty() || challenge.len() > CHALLENGE_MAX {
         return None;
     }
-    let n = put_blob(out.get_mut(1..)?, blob_ver, blob, KEYBLOB_MAX)?;
-    let total = 1 + n + 1 + challenge.len();
-    let m = out.get_mut(..total)?;
+    // 先量后写：整帧放得下才动笔——blob 写进去之后才发现 challenge 放不下，
+    // 缓冲里就留着半帧（返回 None 时 `out` 一字不动，同 put_auth_list）。
+    // 容量只在这一处判；blob 的值域仍由 put_blob 判（它拒的时候一字不写）。
+    let total = 1 + 3 + blob.len() + 1 + challenge.len();
+    out.get(..total)?;
+    let n = put_blob(&mut out[1..], blob_ver, blob, KEYBLOB_MAX)?;
+    let m = &mut out[..total];
     m[0] = OP_KEY_ATTEST;
     m[1 + n] = challenge.len() as u8;
     m[2 + n..].copy_from_slice(challenge);

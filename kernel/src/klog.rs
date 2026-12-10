@@ -27,8 +27,8 @@ pub const KLOG_LINE_MAX: usize = 192;
 pub enum Level {
     Info,
     Warn,
-    /// v1 预留（过滤面 v2 起消费；首个 Error 消费点落地前豁免 dead_code）。
-    #[allow(dead_code)]
+    /// 错误级；消费点在 `kernel/src/dpg.rs`（pager 看门狗到时的错误行，
+    /// K9）；级别过滤面仍留 v2。
     Error,
 }
 
@@ -49,14 +49,25 @@ struct LineBuf {
     len: usize,
 }
 
+/// 沿 UTF-8 字符边界向下对齐截断长度（Wave 2I 修复：杜绝 >192B 中文日志被腰斩出非法 UTF-8 字节）。
+#[inline]
+fn floor_utf8_boundary(bytes: &[u8], mut n: usize) -> usize {
+    if n >= bytes.len() {
+        return bytes.len();
+    }
+    while n > 0 && (bytes[n] & 0xC0) == 0x80 {
+        n -= 1;
+    }
+    n
+}
+
 impl Write for LineBuf {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         let room = KLOG_LINE_MAX - self.len;
         if s.len() > room {
-            // 截断：装得下的部分照收，Err 上浮让调用方停笔（ writeln! 对
-            // 返回值只透传，emit 尾部统一补换行）。
-            let n = room.min(s.len());
-            self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+            let bytes = s.as_bytes();
+            let n = floor_utf8_boundary(bytes, room);
+            self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
             self.len += n;
             return Err(core::fmt::Error);
         }
@@ -72,15 +83,20 @@ impl Write for LineBuf {
 pub fn emit(level: Level, args: core::fmt::Arguments) {
     let ns = berry_hal_aarch64::timer::ticks_to_ns(berry_hal_aarch64::timer::cntvct());
     let mut w = LineBuf { buf: [0; KLOG_LINE_MAX], len: 0 };
-    // 溢出面（>192B）只丢尾——头部前缀与已拼段保留，尾换行统一补。
+    // 溢出面（>192B）按 UTF-8 字符边界安全截断，尾换行统一补。
     let _ = writeln!(w, "[{}][{}] {}", ns, level.tag(), args);
     if w.len == 0 || w.buf[w.len - 1] != b'\n' {
         if w.len < KLOG_LINE_MAX {
             w.buf[w.len] = b'\n';
             w.len += 1;
         } else {
-            // 帽满无余地：末字节让位换行（消息丢 1 字节保行完整性）。
-            w.buf[KLOG_LINE_MAX - 1] = b'\n';
+            // 帽满无余地：退回完整 UTF-8 字符边界后再置换行，避免截断多字节字符尾巴。
+            let mut end = KLOG_LINE_MAX - 1;
+            while end > 0 && (w.buf[end] & 0xC0) == 0x80 {
+                end -= 1;
+            }
+            w.buf[end] = b'\n';
+            w.len = end + 1;
         }
     }
     let line = &w.buf[..w.len];

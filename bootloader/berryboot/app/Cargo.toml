@@ -22,3 +22,15 @@ berry-loader = { path = "../../../user/berry-loader" }
 berry-crypto = { path = "../../../user/berry-crypto" }
 # G0 刀 1：A/B 槽位仲裁纯面（跨界共享）。
 berry-slot = { path = "../slot" }
+# 开机双模式（契约 ev/CONTRACT.md §2 到 §4、§8）：
+# - fw_cfg 目录行走/ramfb 域门的判定律单源（W3-Q86）——本 crate 的
+#   `fwcfg_mmio.rs` 只是 MMIO 物理臂；
+# - 版式单源与增量绘制器（第 0 帧：`Layout::for_screen` + `Renderer::initialize`），
+#   字模经它引 berry-splashlogo；
+# - virtio split-ring 布局/寄存器偏移与 virtio-gpu 命令编码（EBS 后复起扫描
+#   输出，`scanout.rs`）——线上格式零复制。
+# 四件都是零外部依赖的纯 crate（no_std，host 可测），跨界 path 先例同 berry-loader。
+berry-fwcfgface = { path = "../../../fwcfgface" }
+berry-bootprogress = { path = "../../../user/berry-bootprogress" }
+berry-virtio = { path = "../../../drivers/berry-virtio" }
+berry-gpuproto = { path = "../../../user/berry-gpuproto" }

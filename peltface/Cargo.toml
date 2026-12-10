@@ -1,0 +1,18 @@
+[package]
+name = "berry-peltface"
+edition.workspace = true
+version.workspace = true
+license = "Apache-2.0"
+
+[lib]
+name = "berry_peltface"
+path = "src/lib.rs"
+
+# 无外部依赖：每任务不变利用率（需求）跟踪与适配判定纯函数面（host 单测走
+# `cfg(test)` 链 std，形态抄 berry-balface / berry-reapface）。异构核放置、
+# misfit 判定与唤醒选核的消费面接线时以本 crate 为唯一事实源。
+
+[dev-dependencies]
+# 仅测试用：与每核 EWMA（berry-emface）的常数互钉——拍频、平滑系数、过载
+# 阈值编译期断言相等，放得下判据与过载判据穷举互为取反。库本身零依赖。
+berry-emface = { path = "../emface" }

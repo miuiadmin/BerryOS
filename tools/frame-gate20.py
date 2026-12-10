@@ -42,7 +42,9 @@ gui8 GUI8_QEMU_TRACE 同款五枚输入 trace + 失败明细记 tally h。
 拓扑（零 ambient TCP 端口——与 run-rootfs 长链 18080-18083 无冲突）
 ------------------------------------------------------------------
 AAVMF + 私烤镜像（**不覆写 out/berryos.img**——桌面会话基盘在用；
-mkimage 烤到 out/berryos-gate20.img，缺/陈则重烤）+ usb-storage +
+mkimage 烤到 out/berryos-gate20.img，缺席或账本不背书则重烤——账本对
+现场四件、镜像内容对账本两面，mtime 不参与；账本走私有名
+berryos-gate20.manifest.txt，不写 out/manifest.txt）+ usb-storage +
 **mkfat 数据盘（交互相三件套之一，缺盘 = launcher 冻结相 [wm] 前缀
 截断——无 input 面，点击结构性死**，svcmgr launcher 装配 R1 判别器
 v2：BLK_OK≠0 才给 [wm,fs,app,input] 满配；盘上写 LAYOUT.JSN 钉死
@@ -76,6 +78,12 @@ pages 逐轮表 + rounds 2-20 均值斜率与极值（期望 ≤8 页/轮；修�
     python3 tools/frame-gate20.py --keep          # 保留 run 目录
     python3 tools/frame-gate20.py --accel tcg     # 强制 TCG
     python3 tools/frame-gate20.py --force-image   # 强制重烤镜像
+    python3 tools/frame-gate20.py --selftest      # 门禁自检（零 QEMU；挂 just test-host）
+
+几何镜像律（2026-11-25 自检随刀钉板）：紧凑档常量逐项镜像 desktop.rs
+grid_h 公式（status 44 + grid_top 8 + DOT_ROW_H 16 + TABS_H_COMPACT 48 +
+NAV_KEY_PX 44 + 底垫 8）与 berry-ui layout.rs Grid place 律；改真源常量
+须同步本件——selftest 以 800×600 手算值钉板，漂移即红。
 
 macOS 纪律（gui8 同款）：serial 落文件、QMP 只用 unix socket、每 boot
 fresh blank vars.fd、QMP quit + SIGTERM 双路收尾、只杀自己钉的 QEMU PID。
@@ -83,6 +91,7 @@ fresh blank vars.fd、QMP quit + SIGTERM 双路收尾、只杀自己钉的 QEMU 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -97,6 +106,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+
+def write_vars_store(path) -> None:
+    """每靴一份的固件变量存储：零状态加一条 Timeout = 0 的种子（tools/mkvars.py）。"""
+    subprocess.run([sys.executable, str(ROOT / "tools/mkvars.py"), str(path)], check=True)
+
+
 # —— 镜像烘焙面（justfile image 目标镜像，输出路径私有化）——
 MKIMAGE = (
     ROOT
@@ -106,14 +121,21 @@ BOOT_EFI = ROOT / "bootloader/berryboot/out/BERRYBOOT.EFI"
 BOOT_HELLO = ROOT / "bootloader/berryboot/hello.txt"
 ROOTFS = ROOT / "rootfs.cpio"
 DEFAULT_IMAGE = ROOT / "out/berryos-gate20.img"
+# 本件烤盘的账本走私有名：mkimage 缺省把账本写成输出同目录的 manifest.txt——
+# 那是 out/berryos.img（just image）的新鲜度账本（tools/image-fresh.sh 读它），
+# 本件烤的是自己的 berryos-gate20.img，写它即把别人的账本换成自己这份的。
+OWN_MANIFEST_NAME = "berryos-gate20.manifest.txt"
 DEFAULT_CODE = "/opt/homebrew/share/qemu/edk2-aarch64-code.fd"
 
-# —— boot 锚（gui8 基础 5 + 门键自证）——
+# —— boot 锚（桌面就绪 + 门键自证）——
+# 桌面就绪锚 = LAUNCH ok + launcher: route on + launcher: table subscribed（自检形与
+# 生产形都打）。原「gui8 基础 5」里的 APP ok n= / app APPDEMO gui deferred /
+# PAGE ok n= 是自检走查与启动器翻页自测的标记，带 noktest 键时（--extra-keys）
+# 结构性缺席，自 2026-11-30 开机双模式起不再当就绪锚。
 MARK_ROOTFS = "ROOTFS ok src=handoff"
-MARK_APP_N = "APP ok n="
 MARK_LAUNCH = "LAUNCH ok"
-MARK_PAGE = "PAGE ok n="
-MARK_DEFERRED = "app APPDEMO gui deferred"
+MARK_ROUTE = "launcher: route on"
+MARK_TABLE = "launcher: table subscribed"
 MARK_SOAK_GATE = "SOAK gate on"
 MARK_INPUT_ARMED = "launcher: input poll armed"
 
@@ -188,13 +210,19 @@ RE_FB_GEOM = re.compile(r"FB ok (\d+)x(\d+)")
 STATUS_H = 44
 DOT_H = 16
 GRID_TOP = 8
-BOTTOM_PAD = 52
 GRID_COLS = 4
 GRID_ROWS = 5
 GRID_GAP = 12
 NAV_KEY_PX = 44
 NAV_GAP = 76
 NAV_BAR_W = NAV_KEY_PX * 3 + NAV_GAP * 2
+# 紧凑档 grid 底部扣减（desktop.rs 紧凑档 grid_h 公式逐项镜像：
+# vp_h − (status_h + grid_top + DOT_ROW_H + TABS_H_COMPACT + NAV_KEY_PX + 8)）。
+# 首版（2026-11-23 入册）取 52 = 8 底垫 + 导航条 44，漏刀 D（2026-11-16
+# #356）随刀的 BottomTabs 条 48 → grid_h 多算 48px、ch 虚增 10px，行中心
+# 逐行偏 +5/+15/+25/+35/+45px——末行落进 BottomTabs 条（系统页误点面）。
+TABS_H_COMPACT = 48  # desktop.rs 紧凑档 BottomTabs 条高（pattern.rs BOTTOMTABS_H）
+BOTTOM_PAD = 8 + NAV_KEY_PX + TABS_H_COMPACT  # = 100
 
 # —— 判读阈（设计实证节；修前对照 ~469 页/轮）——
 SLOPE_EXPECT_MAX = 8      # 残余表树帧 4-8 页/轮
@@ -215,7 +243,12 @@ def cell0_center(w: int, h: int) -> tuple[int, int]:
 
 
 def cell_center(w: int, h: int, row: int, col: int) -> tuple[int, int]:
-    """紧凑档网格 (row, col) 格中心（desktop.rs default_layout 几何镜像）。"""
+    """紧凑档网格 (row, col) 格中心（desktop.rs 紧凑档几何 + berry-ui
+    layout.rs Grid place 律镜像）：track_w = (w − gap·(cols−1)) / cols；
+    track_h = (grid_h − gap·(rows_needed−1)) / rows_needed；cell_x =
+    (i%cols)·(track_w+gap)、cell_y = (i/cols)·(track_h+gap)。rows_needed =
+    子实占行数——desktop.rs plan 槽表 20 格 PLACEHOLDER 填满（「slot 填满
+    不变量」），故恒 = GRID_ROWS。"""
     grid_h = max(0, h - (STATUS_H + GRID_TOP + DOT_H + BOTTOM_PAD))
     cw = max(1, (w - (GRID_COLS - 1) * GRID_GAP) // GRID_COLS)
     ch = max(1, (grid_h - (GRID_ROWS - 1) * GRID_GAP) // GRID_ROWS)
@@ -227,6 +260,33 @@ def cell_center(w: int, h: int, row: int, col: int) -> tuple[int, int]:
 def back_center(w: int, h: int) -> tuple[int, int]:
     x0 = (w - NAV_BAR_W) // 2
     return x0 + NAV_KEY_PX // 2, h - 8 - NAV_KEY_PX // 2
+
+
+def _judge(rounds: list[dict], rounds_requested: int, nomem_total: int):
+    """判读纯函数（run_gate 判读段单源抽出；selftest 与主口共用）。
+
+    入参 rounds = 逐轮记录（status OK 轮携带 d_free/d_alloc）。
+    → (verdict, crit, slope, dmax, dmin)。
+    free 口径：修后期望每轮 -4..-8（表树帧残余；0 = 净失严格归零更优）；
+    崩向阈值 = 单轮失 >32（修前对照 ~-469/轮）。
+    """
+    ok_rounds = [r for r in rounds if r.get("status") == "OK"]
+    series = [r["d_free"] for r in ok_rounds if "d_free" in r]
+    steady = series[1:]  # rounds 2..N（round1 含首拉足迹，剔除）
+    if steady:
+        slope = sum(steady) / len(steady)
+        dmax, dmin = max(steady), min(steady)
+    else:
+        slope = dmax = dmin = None
+    passed = len(ok_rounds)
+    crit = {
+        "rounds_all": passed == rounds_requested,
+        "nomem_zero": nomem_total == 0,
+        "slope_ok": slope is not None and -SLOPE_EXPECT_MAX <= slope <= 0.0,
+        "round_delta_ok": dmin is not None and dmin >= -ROUND_DELTA_MAX,
+    }
+    verdict = "PASS" if all(crit.values()) else "FAIL"
+    return verdict, crit, slope, dmax, dmin
 
 
 class GateError(Exception):
@@ -395,23 +455,35 @@ def kernel_path() -> Path:
     return ROOT / out.stdout.strip()
 
 
+def _ledger_faces():
+    """模块面加载 tools/gate20-run.py，取镜像背书判定的单源（`ledger_backs`
+    与 `_image_inputs`：账本逐条目对现场四件、镜像内四件的实际字节对账本，
+    两面全过才背书）。读盘对账在它那一处（tools/imgledger.py），本件不另写。"""
+    spec = importlib.util.spec_from_file_location(
+        "gate20_run_mod", ROOT / "tools" / "gate20-run.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def ensure_image(force: bool) -> Path:
-    """私烤镜像：缺/陈（内核|rootfs|BERRYBOOT 任一新于镜像）则重烤。"""
+    """私烤镜像：镜像缺席、账本缺席或账本不为它背书（账本对现场四件、镜像
+    内容对账本，两面任一不符）即重烤，烤后同一判定再核一遍。mtime 不参与
+    ——保留时间戳的换回（cp -p、克隆还原）下 mtime 新不代表内容新。"""
     image = DEFAULT_IMAGE
     kern = kernel_path()
-    for p in (kern, ROOTFS, BOOT_EFI, MKIMAGE):
+    for p in (kern, ROOTFS, BOOT_EFI, BOOT_HELLO, MKIMAGE):
         if not p.exists():
             raise GateError(f"烘焙缺件：{p}")
-    stale = (
-        force
-        or not image.exists()
-        or image.stat().st_mtime < kern.stat().st_mtime
-        or image.stat().st_mtime < ROOTFS.stat().st_mtime
-        or image.stat().st_mtime < BOOT_EFI.stat().st_mtime
-    )
-    if not stale:
-        log(f"镜像新鲜：{image}（kernel={time.ctime(kern.stat().st_mtime)}）")
+    ledger = image.parent / OWN_MANIFEST_NAME
+    faces = _ledger_faces()
+    inputs = faces._image_inputs(kern)
+    why, info = ("强制重烤", None) if force else faces.ledger_backs(image, ledger, inputs)
+    if info is not None:
+        log(f"镜像新鲜：{image}（账本 {ledger.name} 对现场四件一致，镜像内容对账通过）")
         return image
+    log(f"镜像不可复用（{why}）——重烤")
     image.parent.mkdir(parents=True, exist_ok=True)
     tmp = image.with_suffix(".img.tmp")
     cmd = [
@@ -421,13 +493,18 @@ def ensure_image(force: bool) -> Path:
         "--kernel", str(kern),
         "--initrd", str(ROOTFS),
         "--size-mib", "96",
+        "--manifest-name", OWN_MANIFEST_NAME,
     ]
     log(f"重烤镜像：{shlex.join(cmd)}")
     r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
     if r.returncode != 0:
         raise GateError(f"mkimage 失败：{r.stdout}\n{r.stderr}")
     os.replace(tmp, image)
-    log(f"镜像已烤：{image}（{image.stat().st_size // (1 << 20)}MiB）")
+    why, info = faces.ledger_backs(image, ledger, inputs)
+    if info is None:
+        raise GateError(f"烤后镜像对账不过：{why}")
+    log(f"镜像已烤：{image}（{image.stat().st_size // (1 << 20)}MiB；账本 {ledger.name} "
+        "四件对拍通过，镜像内容对账通过）")
     return image
 
 
@@ -528,7 +605,7 @@ def start_qemu(args, run_dir: Path, image: Path, disk: Path, suffix: str):
         f.truncate(256 << 20)
     cmd = qemu_argv(args, image, disk, ram_path, vars_path, sock_path, log_path)
     cmd_path.write_text(shlex.join(cmd) + "\n", encoding="utf-8")
-    vars_path.write_bytes(b"\xff" * (64 << 20))
+    write_vars_store(vars_path)
     if sock_path.exists():
         sock_path.unlink()
     fh = qemu_log.open("wb")
@@ -618,9 +695,8 @@ def run_gate(args) -> int:
             )
         logw.wait_until(
             proc,
-            lambda t: MARK_LAUNCH in t and MARK_PAGE in t
-            and MARK_APP_N in t and MARK_DEFERRED in t,
-            "基础 5（APP ok n=/LAUNCH/PAGE/deferred）",
+            lambda t: MARK_LAUNCH in t and MARK_ROUTE in t and MARK_TABLE in t,
+            "桌面就绪（LAUNCH ok/route on/table subscribed）",
             args.boot_timeout,
             "boot",
         )
@@ -765,28 +841,16 @@ def run_gate(args) -> int:
 
         # ---- 判读 ----
         logw.poll()
-        ok_rounds = [r for r in result["rounds"] if r.get("status") == "OK"]
         nomem_total = logw.count(MARK_NOMEM)
         qemu_alive = proc.poll() is None
+        verdict, crit, slope, dmax, dmin = _judge(
+            result["rounds"], args.rounds, nomem_total
+        )
+        ok_rounds = [r for r in result["rounds"] if r.get("status") == "OK"]
+        passed = len(ok_rounds)
         series = [r["d_free"] for r in ok_rounds if "d_free" in r]
         series_alloc = [r["d_alloc"] for r in ok_rounds if "d_alloc" in r]
         steady = series[1:]  # rounds 2..N（round1 含首拉足迹，剔除）
-        if steady:
-            slope = sum(steady) / len(steady)
-            dmax, dmin = max(steady), min(steady)
-        else:
-            slope = dmax = dmin = None
-
-        passed = len(ok_rounds)
-        crit = {
-            "rounds_all": passed == args.rounds,
-            "nomem_zero": nomem_total == 0,
-            # free 口径：修后期望每轮 -4..-8（表树帧残余；0 = 净失严格归零
-            # 更优）；崩向阈值 = 单轮失 >32（修前对照 ~-469/轮）。
-            "slope_ok": slope is not None and -SLOPE_EXPECT_MAX <= slope <= 0.0,
-            "round_delta_ok": dmin is not None and dmin >= -ROUND_DELTA_MAX,
-        }
-        verdict = "PASS" if all(crit.values()) else "FAIL"
 
         summary = {
             "verdict": verdict,
@@ -842,11 +906,236 @@ def run_gate(args) -> int:
             shutil.rmtree(run_dir, ignore_errors=True)
 
 
+def _selftest() -> int:
+    """门禁自检（零 QEMU / 零烤盘 / 零真树读——全合成夹具）。
+
+    腿面：几何镜像钉板（800×600 手算五行中心 + 刀 D 修前形对照：旧
+    BOTTOM_PAD=52 下末行中心落进 BottomTabs 条）+ back 键 + 判读四键边界
+    （斜率恰界 ±/单轮峰值恰界/nomem/rounds）+ open_ram 两候选自证（合成
+    RAM 镜）+ qemu_argv 门键合法/拒面 + exit-code 契约。
+    """
+    import struct
+    import tempfile
+
+    fails = 0
+
+    def check(name: str, cond: bool, detail: str = "") -> None:
+        nonlocal fails
+        if cond:
+            print(f"  ok   {name}")
+        else:
+            fails += 1
+            print(f"  FAIL {name}  {detail}")
+
+    # ---- 几何：真源公式手算（desktop.rs 紧凑档 grid_h / layout.rs Grid）----
+    W, H = 800, 600
+    # grid_h = 600 − (44 + 8 + 16 + 48 + 44 + 8) = 432；ch = (432 − 48)/5 = 76
+    check("几何 BOTTOM_PAD = 底垫8 + 导航44 + BottomTabs48", BOTTOM_PAD == 100,
+          f"BOTTOM_PAD={BOTTOM_PAD}")
+    check("几何 TABS_H_COMPACT 钉 desktop.rs :98", TABS_H_COMPACT == 48)
+    gh = H - (STATUS_H + GRID_TOP + DOT_H + BOTTOM_PAD)
+    check("几何 grid_h 800×600 = 432", gh == 432, f"grid_h={gh}")
+    ch = (gh - (GRID_ROWS - 1) * GRID_GAP) // GRID_ROWS
+    check("几何 track_h 800×600 = 76", ch == 76, f"track_h={ch}")
+    cw = (W - (GRID_COLS - 1) * GRID_GAP) // GRID_COLS
+    check("几何 track_w 800×600 = 191", cw == 191, f"track_w={cw}")
+    # 行中心 y = 44 + 8 + r·(76+12) + 38
+    expect_y = [STATUS_H + GRID_TOP + r * (ch + GRID_GAP) + ch // 2
+                for r in range(GRID_ROWS)]
+    check("几何 五行中心 y 手算 = [90,178,266,354,442]",
+          expect_y == [90, 178, 266, 354, 442], str(expect_y))
+    got_y = [cell_center(W, H, r, 0)[1] for r in range(GRID_ROWS)]
+    check("几何 cell_center 五行 y 与手算恒等", got_y == expect_y,
+          f"{got_y} vs {expect_y}")
+    # 末行格底 = 44+8+4·88+76 = 480 ≤ 600−100 = 500（BottomTabs 顶）——
+    # 刀 D 修前形（BOTTOM_PAD=52）末行中心 487 > 480 落进底条：钉「修后
+    # 不落底条」律，防回退。
+    grid_bottom = STATUS_H + GRID_TOP + GRID_ROWS * ch + (GRID_ROWS - 1) * GRID_GAP
+    check("几何 网格底 480 不越 BottomTabs 顶 500", grid_bottom == 480
+          and grid_bottom <= H - BOTTOM_PAD, f"grid_bottom={grid_bottom}")
+    # 列中心 x = c·(191+12) + 95
+    got_x = [cell_center(W, H, 0, c)[0] for c in range(GRID_COLS)]
+    check("几何 四列中心 x = [95,298,501,704]", got_x == [95, 298, 501, 704],
+          str(got_x))
+    check("几何 cell0_center = (95, 90)", cell0_center(W, H) == (95, 90),
+          str(cell0_center(W, H)))
+    # 修前形对照（旧 BOTTOM_PAD=52）：末行中心 487 > 真源末行格底 480——
+    # 证明旧值确实把点击落到格外（本腿钉「旧形是错的」非钉旧值本身）。
+    old_gh = H - (STATUS_H + GRID_TOP + DOT_H + 52)
+    old_ch = (old_gh - (GRID_ROWS - 1) * GRID_GAP) // GRID_ROWS
+    old_y4 = STATUS_H + GRID_TOP + 4 * (old_ch + GRID_GAP) + old_ch // 2
+    check("几何 旧形(52) 末行中心 487 越真源格底 480 = 旧值确错",
+          old_y4 == 487 and old_y4 > grid_bottom, f"old_y4={old_y4}")
+    # back 键：x0 = (800−284)//2 = 258 → 280；y = 600−8−22 = 570
+    check("back 键中心 (280, 570)", back_center(W, H) == (280, 570),
+          str(back_center(W, H)))
+    check("back 键 x 居中律", back_center(W, H)[0] == (W - NAV_BAR_W) // 2 + NAV_KEY_PX // 2)
+
+    # ---- 判读 _judge 四键边界 ----
+    def mk(n_ok: int, d_free: list[int] | None = None):
+        rs = []
+        for i in range(1, n_ok + 1):
+            r = {"round": i, "status": "OK"}
+            if d_free is not None and i <= len(d_free):
+                r["d_free"] = d_free[i - 1]
+            rs.append(r)
+        return rs
+
+    v, c, s, mx, mn = _judge(mk(20, [0] + [-6] * 19), 20, 0)
+    check("判读 20/20 · 斜率 −6 · nomem0 → PASS 全键 True",
+          v == "PASS" and all(c.values()) and s == -6.0, f"{v} {c} {s}")
+    v, c, s, mx, mn = _judge(mk(20, [0] + [-8] * 19), 20, 0)
+    check("判读 斜率恰界 −8 放行", c["slope_ok"] and v == "PASS", f"{c}")
+    v, c, s, mx, mn = _judge(mk(20, [0] + [-9] * 19), 20, 0)
+    check("判读 斜率 −9 咬（slope_ok False 其余 True）",
+          not c["slope_ok"] and c["rounds_all"] and c["nomem_zero"]
+          and c["round_delta_ok"] and v == "FAIL", f"{c}")
+    v, c, s, mx, mn = _judge(mk(20, [0] + [-32] * 19), 20, 0)
+    check("判读 单轮 −32 恰放（round_delta_ok True；斜率面另判）",
+          c["round_delta_ok"], f"{c}")
+    v, c, s, mx, mn = _judge(mk(20, [0] + [-32] * 19), 20, 0)
+    check("判读 单轮全 −32 斜率 −32 → slope_ok False（双门分工）",
+          not c["slope_ok"] and c["round_delta_ok"], f"{c}")
+    v, c, s, mx, mn = _judge(mk(20, [0] + [-33] + [-1] * 18), 20, 0)
+    check("判读 单轮 −33 咬（round_delta_ok False）", not c["round_delta_ok"], f"{c}")
+    v, c, s, mx, mn = _judge(mk(20, [0] + [-6] * 19), 20, 1)
+    check("判读 nomem 1 → nomem_zero False → FAIL", not c["nomem_zero"] and v == "FAIL")
+    rs = mk(19, [0] + [-6] * 18)
+    v, c, s, mx, mn = _judge(rs, 20, 0)
+    check("判读 19/20 → rounds_all False", not c["rounds_all"] and v == "FAIL")
+    v, c, s, mx, mn = _judge(mk(20, [0] + [6] * 19), 20, 0)
+    check("判读 斜率 +6（净增）咬（slope_ok False）", not c["slope_ok"], f"{c}")
+    v, c, s, mx, mn = _judge(mk(20, [0] + [1] * 19), 20, 0)
+    check("判读 斜率恰 +1 咬（净增零容忍——下界恰 0）", not c["slope_ok"], f"{c}")
+    v, c, s, mx, mn = _judge(mk(20, [0] + [0] * 19), 20, 0)
+    check("判读 斜率恰 0 放行（净失归零更优）", c["slope_ok"] and v == "PASS")
+    # round1 剔除律：round1 −469（首拉足迹）不影响斜率
+    v, c, s, mx, mn = _judge(mk(20, [-469] + [-6] * 19), 20, 0)
+    check("判读 round1 首拉足迹 −469 剔除不入斜率", s == -6.0 and c["slope_ok"]
+          and c["round_delta_ok"], f"slope={s}")
+    v, c, s, mx, mn = _judge(mk(1, [0]), 20, 0)
+    check("判读 仅 1 轮 → steady 空 → slope None 双门 False", s is None
+          and not c["slope_ok"] and not c["round_delta_ok"], f"{s}")
+    # FAIL-it 轮不进 OK 账
+    rs = mk(3, [0, -6, -6]) + [{"round": 4, "status": "FAIL-it"}]
+    v, c, s, mx, mn = _judge(rs, 3, 0)
+    check("判读 FAIL-it 轮不进 OK 账（3/3 请求 → rounds_all True）",
+          c["rounds_all"] and s == -6.0, f"{c}")
+    # 极值
+    v, c, s, mx, mn = _judge(mk(5, [0, -2, -8, -4, -6]), 5, 0)
+    check("判读 极值 dmax=−2 dmin=−8 斜率 −5",
+          mx == -2 and mn == -8 and s == -5.0, f"{mx} {mn} {s}")
+
+    # ---- open_ram 两候选自证（合成 RAM 镜）----
+    with tempfile.TemporaryDirectory() as td:
+        ram = Path(td) / "ram.bin"
+        SIZE = COUNTER_BASE_HINT + 0x100
+        for payload, tag in ((0, "niche@0"), (8, "tagged@8")):
+            buf = bytearray(SIZE)
+            base = COUNTER_BASE_HINT + payload
+            struct.pack_into("<Q", buf, base + OFF_NUM_PAGES, 65536)
+            struct.pack_into("<Q", buf, base + OFF_ALLOCATED, 111)
+            struct.pack_into("<Q", buf, base + OFF_RESERVED, 222)
+            struct.pack_into("<Q", buf, base + OFF_FR_NPAGES, 333)
+            ram.write_bytes(bytes(buf))
+            f, offs = open_ram(ram)
+            check(f"open_ram {tag} 自证命中 num_pages=65536",
+                  offs["num_pages"] == base + OFF_NUM_PAGES)
+            check(f"open_ram {tag} read_counter 四键",
+                  read_counter(f, offs, "num_pages") == 65536
+                  and read_counter(f, offs, "allocated") == 111
+                  and read_counter(f, offs, "reserved") == 222
+                  and read_counter(f, offs, "fr_npages") == 333)
+            f.close()
+        # 量级带边界：60000 命中 / 59999 拒 / 65537 拒 → GateError
+        for np_, ok in ((60000, True), (59999, False), (65537, False)):
+            buf = bytearray(SIZE)
+            struct.pack_into("<Q", buf, COUNTER_BASE_HINT + OFF_NUM_PAGES, np_)
+            ram.write_bytes(bytes(buf))
+            try:
+                f, offs = open_ram(ram)
+                f.close()
+                hit = True
+            except GateError:
+                hit = False
+            check(f"open_ram num_pages={np_} {'命中' if ok else '拒 → GateError'}",
+                  hit == ok)
+        # 候选 0 失配时候选 8 兜底（真机 Option 带 tag 形）
+        buf = bytearray(SIZE)
+        struct.pack_into("<Q", buf, COUNTER_BASE_HINT + OFF_NUM_PAGES, 0)
+        struct.pack_into("<Q", buf, COUNTER_BASE_HINT + 8 + OFF_NUM_PAGES, 65000)
+        ram.write_bytes(bytes(buf))
+        f, offs = open_ram(ram)
+        check("open_ram 候选0 失配 → 候选8 兜底",
+              offs["num_pages"] == COUNTER_BASE_HINT + 8 + OFF_NUM_PAGES)
+        f.close()
+
+    # ---- qemu_argv 门键面（args 合成；不启动 QEMU）----
+    class _A:
+        qemu = "qemu-system-aarch64"
+        accel = "tcg"
+        code = "/nonexistent/code.fd"
+        extra_keys = ""
+    base_argv = qemu_argv(_A, Path("/i.img"), Path("/d.img"), Path("/r.bin"),
+                          Path("/v.fd"), Path("/q.sock"), Path("/s.log"))
+    GATE_KEY_PREFIX = ("name=opt/berry/noktest", "name=opt/berry/soak",
+                       "name=opt/berry/demo-face")
+
+    def gate_keys(argv: list[str]) -> list[str]:
+        # 只取门键三族；display 键（opt/berry/display 800x600@60）是拓扑
+        # 固定项恒在，不属 --extra-keys 面。
+        return [a for a in argv if a.startswith(GATE_KEY_PREFIX)]
+
+    check("qemu_argv 裸形零门键（display 键恒在、noktest/soak/demo-face 缺）",
+          gate_keys(base_argv) == []
+          and "name=opt/berry/display,string=800x600@60" in base_argv)
+    _A.extra_keys = "noktest,soak,demo-face"
+    full_argv = qemu_argv(_A, Path("/i.img"), Path("/d.img"), Path("/r.bin"),
+                          Path("/v.fd"), Path("/q.sock"), Path("/s.log"))
+    check("qemu_argv 三门键按序注入",
+          gate_keys(full_argv) == [
+              "name=opt/berry/noktest,string=1",
+              "name=opt/berry/soak,string=1",
+              "name=opt/berry/demo-face,string=off"], str(gate_keys(full_argv)))
+    _A.extra_keys = "bogus"
+    try:
+        qemu_argv(_A, Path("/i.img"), Path("/d.img"), Path("/r.bin"),
+                  Path("/v.fd"), Path("/q.sock"), Path("/s.log"))
+        rejected = "none"
+    except GateError:
+        rejected = "gate"
+    except Exception as e:  # noqa: BLE001 — 钉拒面类型契约
+        rejected = f"other:{type(e).__name__}"
+    check("qemu_argv 未知门键 → GateError（非裸异常/非静默）", rejected == "gate",
+          rejected)
+    _A.extra_keys = ""
+    empty_argv = qemu_argv(_A, Path("/i.img"), Path("/d.img"), Path("/r.bin"),
+                           Path("/v.fd"), Path("/q.sock"), Path("/s.log"))
+    check("qemu_argv extra_keys 空串 = 裸形（与缺省恒等）", empty_argv == base_argv)
+    _A.accel = "hvf"
+    hvf_argv = qemu_argv(_A, Path("/i.img"), Path("/d.img"), Path("/r.bin"),
+                         Path("/v.fd"), Path("/q.sock"), Path("/s.log"))
+    check("qemu_argv accel=hvf → -accel hvf -cpu host（无 cortex-a72）",
+          "-accel" in hvf_argv and "hvf" in hvf_argv and "host" in hvf_argv
+          and "cortex-a72" not in hvf_argv)
+    _A.accel = "tcg"
+    check("qemu_argv 内存后端 share=on + 256M（水位仪载体）",
+          any(a.startswith("memory-backend-file,id=mem,size=256M") and a.endswith("share=on")
+              for a in base_argv))
+    check("qemu_argv QMP unix sock 零 TCP（macOS 纪律）",
+          any(a.startswith("unix:") and "server=on,wait=off" in a for a in base_argv))
+
+    print(f"frame-gate20 selftest: {'PASS' if fails == 0 else 'FAIL'} ({fails} 红)")
+    return 0 if fails == 0 else 1
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description="内核帧归还刀 20 轮连点门（soak pages 口径）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    ap.add_argument("--selftest", action="store_true",
+                    help="门禁自检（零 QEMU 合成夹具；挂 just test-host）")
     ap.add_argument("--rounds", type=int, default=20, help="轮数（默认 20）")
     ap.add_argument("--qemu", default=os.environ.get("QEMU", "qemu-system-aarch64"))
     ap.add_argument("--code", default=os.environ.get("AAVMF_CODE", DEFAULT_CODE))
@@ -868,6 +1157,9 @@ def main(argv=None) -> int:
     ap.add_argument("--keep", action="store_true", help="保留 run 目录")
     ap.add_argument("--work-dir", help="指定 run 目录（默认 mktemp）")
     args = ap.parse_args(argv)
+
+    if args.selftest:
+        return _selftest()
 
     if not Path(args.code).exists():
         print(f"frame-gate20: FAIL: AAVMF CODE 固件缺席：{args.code}", file=sys.stderr)

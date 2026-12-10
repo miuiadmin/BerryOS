@@ -29,11 +29,13 @@ pub struct VirtioMmio {
 }
 
 impl VirtioMmio {
-    /// 授窗：`base` 为窗基址、`len` 为窗长（字节）。null 或零长窗 =
-    /// [`HalError::Invalid`]（真机语义 = 未授 VMO/破窗——真机上越界访问
-    /// 会 D-abort，本层在授窗时就拒，读写期界检兜底）。
+    /// 授窗：`base` 为窗基址、`len` 为窗长（字节）。null、零长窗或**基址未 4 对齐**
+    /// = [`HalError::Invalid`]（真机语义 = 未授 VMO/破窗——真机上越界访问会 D-abort，
+    /// 本层在授窗时就拒，读写期界检兜底）。基址对齐是 `read_volatile::<u32>` 的安全
+    /// 前提（未对齐读 = UB）：界检只保偏移对齐，基址这一半在构造期钉住——安全接口
+    /// 不得把 UB 前提留给调用方（P0 巡检 URG-20261207-083605-21c1a9）。
     pub fn new(base: *mut u8, len: usize) -> Result<Self, HalError> {
-        if base.is_null() || len == 0 {
+        if base.is_null() || len == 0 || base as usize % core::mem::align_of::<u32>() != 0 {
             return Err(HalError::Invalid);
         }
         Ok(Self { base, len })

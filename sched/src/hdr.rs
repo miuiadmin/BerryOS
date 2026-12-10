@@ -15,34 +15,103 @@
 
 use berry_hal_aarch64 as hal;
 
-// per-CPU 实例（静态预储 .bss ≈ 2 × 7232B；boot 后永不增长）。
-static PER_CPU_HDR: [berry_hdrface::CpuHdr; berry_hdrface::HDR_NR_CPU] =
-    [berry_hdrface::CpuHdr::new(), berry_hdrface::CpuHdr::new()];
+/// 64B 缓存行对齐的每核直方图槽包装，消除多核并发记录时的跨核伪共享。
+#[repr(C, align(64))]
+struct AlignedCpuHdr(berry_hdrface::CpuHdr);
+
+impl AlignedCpuHdr {
+    const fn new() -> Self {
+        Self(berry_hdrface::CpuHdr::new())
+    }
+}
+
+// 编译期钉板：`CpuHdr` 与 `AlignedCpuHdr` 均须 64B 对齐且尺寸为 64B 整数倍，杜绝跨核伪共享。
+const _: () = assert!(core::mem::align_of::<berry_hdrface::CpuHdr>() == 64);
+const _: () = assert!(core::mem::align_of::<AlignedCpuHdr>() == 64);
+const _: () = assert!(core::mem::size_of::<AlignedCpuHdr>() % 64 == 0);
+
+/// 生产级每核 ns 延迟直方图核数上限（支持 2..16 核，Wave 2AT 起槽宽 = 8；与 `policy::HAZARD_CPUS` 同口径）。
+pub const HDR_CPUS: usize = 16;
+
+// per-CPU 实例（静态预储，长度保持 HDR_NR_CPU 以维持 `cpu_hdr(HDR_NR_CPU).is_none()` 既有 ktest 契约；Wave 2CC 起全域槽宽升 32）。
+static PER_CPU_HDR: [AlignedCpuHdr; berry_hdrface::HDR_NR_CPU] =
+    [const { AlignedCpuHdr::new() }; berry_hdrface::HDR_NR_CPU];
+
+// 生产级每核 ns 延迟直方图（纯原子、零 `static mut`、64B 缓存行对齐；与 CNTVCT 周期口径的
+// `PER_CPU_HDR` 物理隔离，避免纳秒样本污染 `BENCHRWAKE` / `HDRWAKE` 周期统计）。
+static PROD_NS_HDR: [AlignedCpuHdr; HDR_CPUS] = [const { AlignedCpuHdr::new() }; HDR_CPUS];
 
 /// 热路径写：记一笔**本核**切换延迟（`cpu_id` 内读 + 拓扑槽外防御收敛
 /// 尾槽——telemetry `ring_write` 同款；boot 期 mp 不明窗安全）。
 pub fn record_switch_lat(v: u64) {
     let cpu = hal::smp::cpu_id().min(berry_hdrface::HDR_NR_CPU - 1);
-    PER_CPU_HDR[cpu].switch_lat.record(v);
+    PER_CPU_HDR[cpu].0.switch_lat.record(v);
 }
 
 /// 热路径写：记一笔**本核**唤醒延迟。
 pub fn record_wake_lat(v: u64) {
     let cpu = hal::smp::cpu_id().min(berry_hdrface::HDR_NR_CPU - 1);
-    PER_CPU_HDR[cpu].wake_lat.record(v);
+    PER_CPU_HDR[cpu].0.wake_lat.record(v);
+}
+
+/// 生产热路径写：记一笔 `cpu` 核的切换延迟（纳秒口径）。
+/// 越界核号（`cpu >= HDR_CPUS`）静默返回、零 panic；纯原子、零分配、零 `static mut`。
+pub fn record_switch_lat_ns(cpu: usize, ns: u64) {
+    if cpu < HDR_CPUS {
+        PROD_NS_HDR[cpu].0.switch_lat.record(ns);
+    }
+}
+
+/// 生产热路径写：记一笔 `cpu` 核的唤醒延迟（纳秒口径）。
+/// 越界核号（`cpu >= HDR_CPUS`）静默返回、零 panic；纯原子、零分配、零 `static mut`。
+pub fn record_wake_lat_ns(cpu: usize, ns: u64) {
+    if cpu < HDR_CPUS {
+        PROD_NS_HDR[cpu].0.wake_lat.record(ns);
+    }
+}
+
+/// 读 `cpu` 核生产唤醒延迟直方图已记录样本数（越界返回 0，零 panic）。
+pub fn wake_hdr_samples(cpu: usize) -> u64 {
+    if cpu < HDR_CPUS {
+        PROD_NS_HDR[cpu].0.wake_lat.total()
+    } else {
+        0
+    }
+}
+
+/// 读 `cpu` 核生产切换延迟直方图已记录样本数（越界返回 0，零 panic）。
+pub fn switch_hdr_samples(cpu: usize) -> u64 {
+    if cpu < HDR_CPUS {
+        PROD_NS_HDR[cpu].0.switch_lat.total()
+    } else {
+        0
+    }
+}
+
+/// 取 `cpu` 槽生产 ns 直方图只读引用（越界 None）。
+pub fn prod_cpu_hdr(cpu: usize) -> Option<&'static berry_hdrface::CpuHdr> {
+    PROD_NS_HDR.get(cpu).map(|slot| &slot.0)
+}
+
+/// 清 `cpu` 槽生产 ns 直方图双路（单写者测试清场用；越界静默忽略）。
+pub fn prod_cpu_reset(cpu: usize) {
+    if let Some(slot) = PROD_NS_HDR.get(cpu) {
+        slot.0.switch_lat.reset();
+        slot.0.wake_lat.reset();
+    }
 }
 
 /// 取 `cpu` 槽只读引用（越界 None）——读面/测试面直索引用；生产热路径
 /// 写走 [`record_switch_lat`]/[`record_wake_lat`]（写方限本核纪律）。
 pub fn cpu_hdr(cpu: usize) -> Option<&'static berry_hdrface::CpuHdr> {
-    PER_CPU_HDR.get(cpu)
+    PER_CPU_HDR.get(cpu).map(|slot| &slot.0)
 }
 
 /// 清 `cpu` 槽双路（ktest 清场；单写者语境——`Hdr::reset` 同政策）。
 pub fn cpu_reset(cpu: usize) {
     if let Some(c) = PER_CPU_HDR.get(cpu) {
-        c.switch_lat.reset();
-        c.wake_lat.reset();
+        c.0.switch_lat.reset();
+        c.0.wake_lat.reset();
     }
 }
 
@@ -50,9 +119,9 @@ pub fn cpu_reset(cpu: usize) {
 // 数学已在 berry_hdrface::Hdr::merged_*_of 单源钉板；此处只做槽收集）----
 
 fn pick_all(k: LatKind) -> [&'static berry_hdrface::Hdr; berry_hdrface::HDR_NR_CPU] {
-    let mut out = [&PER_CPU_HDR[0].switch_lat; berry_hdrface::HDR_NR_CPU];
+    let mut out = [&PER_CPU_HDR[0].0.switch_lat; berry_hdrface::HDR_NR_CPU];
     for (i, c) in PER_CPU_HDR.iter().enumerate() {
-        out[i] = c.pick(k);
+        out[i] = c.0.pick(k);
     }
     out
 }

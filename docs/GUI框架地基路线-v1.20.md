@@ -1,8 +1,12 @@
 # GUI 框架地基路线
 
-> 版本：**1.20**｜2026-11-12
+> 【历史归档·2026-12-09 十维整顿标记】GUI 地基阶段执行序历史文档；现行全栈架构与实施路线以 [跨形态GUI与窗口输入基座标准](跨形态GUI与窗口输入基座标准-v1.0.md) 与 [能力分级与弹性伸缩架构规范](能力分级与弹性伸缩架构规范-v1.0.md) 为准。
+
+> 版本：**1.22**｜2026-12-03
 >
 > 定位：GUI 线**执行序的现行权威**。本路线不取代 [GUI里程碑规划-2026-10-v1.0.md](GUI里程碑规划-2026-10-v1.0.md) 的目标形态、协议语义与长期架构裁决；它约束其后的实施顺序——先把 UI 地基夯实，再继续堆应用界面。任何 GUI 应用、UI SDK、桌面壳或视觉改动与本路线冲突时，先改本路线或停止该改动。
+>
+> **2026-12-03 执行基线归一（owner 批准）**：主树现役出货编译面为产品线（`berry-launcher`、`berry-appwin`、`berry-appshell`、`berry-ui` 编译面、`berry-gfx`、`gui-wmd`、`guifbd`、`berry-guiproto`），上文所列 F/P/R/C/L 地基线的若干文件停留在盘上未编态（事实盘点见[系统栏契约与界面骨架调研](../.agents/research/2026-12-03-系统栏契约与界面骨架调研.md)）。自即日起，日常 GUI 与 SDK 建设以现役产品线为唯一执行基线，按 §2.1 五阶段推进系统栏、安全区与原生组件包；不编译孤儿模块按 §2.2 处置表收口。
 
 ## §0 裁决与问题
 
@@ -148,6 +152,27 @@ BUI 不进入 F4/F5 出口门：组件与 UI 系统验收 app 先使用 Rust typ
 
 本路线的 **P0** 只指 GUI 线在 F5 与 F6 之间的 Surface Mode 插入门，不改变 `路线图-v1.0.md`、调点调度或 Berry 设备壳中同名 P0 阶段号。
 
+## §2.1 产品线界面 SDK 五阶段（2026-12-03 起现行执行序）
+
+契约权威见[系统栏与安全区规范](系统栏与安全区规范-v1.0.md)，分步详情见[实施计划](../.agents/plans/2026-12-03-系统栏契约与界面骨架实施计划.md)：
+
+| 阶段 | 交付 | 出口门 |
+|---|---|---|
+| **阶段一：立规矩** | 路线与规则 17 归一、系统栏与安全区规范 v1.0、状态栏高度单源（39vp = 117px）、决策笔记 | 文档四门（`check-docs --strict`、`stamp-gate`、`docs_guard`、`facts --check-snapshot`）全绿 |
+| **阶段二：系统契约与铺到边** | `berry-guiproto` 铺到边旗/角色/墨色/`OP_WM_INSETS`、`gui-wmd` 安全区推导、`berry-gfx` 带透明度目标面、`guifbd` 带区两层合成（4 MiB 堆内、抽样先于叠墨）、启动器墨面与安全矩形输入路由、`berry-appwin` 铺到边接口、`berry-ui` `Insets` + `set_hit_transparent` + `scaffold` v2；设置与信息先行真屏闭环 | 每层宿主单测全绿；真屏设置顶栏铺至顶沿且时钟反色、信息底栏铺至底沿且时钟翻分钟零残影；未迁六应用与 `BANDC ok`/`BANDR ok n=` 零回退 |
+| **阶段三：原生组件包与全迁移** | `berry-ui` 参数化组件包（顶栏、全宽与悬浮双形态底栏、表单/浮层件）、控件规格与 `sdk_api.toml` 改指现役编译面、`NavHost` 接返回、主题贯通、`berry-appwin` 应用环收样板、余六应用迁移、`mkapp --new` GUI 模板与 `gui_guard`/`gui-prod-smoke` 物理边断言 | 模板应用与八应用全过新门；应用侧 `AVOID_SYS` 路径撤除 |
+| **阶段四：滚动手感与回顶** | 引擎内置滚动控制器（拖拽/惯性/橡皮筋/回弹）、顶栏随滚动（钉住/展开/收起/背景渐显）、下拉刷新与点状态栏回顶（`OP_WM_SCROLL_TOP` / `WM_EVT_SCROLL_TOP`）、组件画廊金样补全 | 滚动物理宿主测试、画廊金样零漂、真屏回顶与下拉刷新走查 |
+| **阶段五：小白条与手势导航** | 导航带窗三键与小白条双形态、启动器纯状态面系统手势仲裁、设置页导航方式切换、沉浸全屏临时隐藏系统栏 | 手势状态机宿主测试；上机切双形态前台应用原地重排不退出 |
+
+## §2.2 地基线未编译孤儿模块处置表
+
+| 盘上路径 | 处置 | 说明 |
+|---|---|---|
+| `user/berry-guiproto/src/insets.rs`、`authority.rs` | 接线参考 | 复用七类 inset 词表、`effective_padding` 代数与 `AVOID_SYS`/`EDGE_TO_EDGE` 互斥策略 |
+| `user/berry-ui/src/pull_refresh.rs`、`nav_stack.rs` | 评审取用 | 阶段三、四评审后迁入现役组件层 |
+| `user/berry-ui/src/{widgets,sdk,navigation,gesture,sem,diagnostic,text_area,text_input,text_wrap,utf8}.rs` | 退役候选 | 阶段三 `berry-ui` 参数化组件包落地并更新 `sdk_api.toml` 后集中退役 |
+| `user/berry-guiproto/src/{surface,ltpo}.rs`、`user/bins/gui-wmd/src/guest.rs` | 保留存档 | 留作未来独立合成器与多形态 Surface Mode 参考，不混入现役编译面 |
+
 ## §3 App 层边界
 
 F6 之后，新的普通 BerryUI app 合法形态只有：
@@ -220,7 +245,7 @@ frame 必须对应真实 SUBMIT
 ## §5 预算与演化纪律
 
 - 昂贵字表、图标解码与大尺寸图像缓存只能有一份系统供给，不允许每个 app 静态复制。
-- v1 `vmar_map` 只有 UserRw 映射；在只读映射能力落地前，系统字形 VMO 必须按 app 私有拷贝，防跨 app 写穿。后续若引入只读映射或字体服务，先更新本节与能力模型文档。
+- 系统字形 VMO 全系统一份，拉起方按**只读映射**（`vmar_map` 的 `READ` 档，2026-11-29 起）映进每个图形进程，物理页一份；跨 app 写穿由内核挡（叶只读、`vmar_protect` 只降不升），不再按 app 私有拷贝。口径见[能力模型设计](能力模型设计-v1.0.md)的 rights 矩阵。
 - UI SDK 组件必须可裁剪，LTO 后未用组件不得显著膨胀每个 `.bap`。
 - 每个里程碑输出 rootfs 总量、单卷尺寸/帽和五个 Native Shell `.bap` 尺寸；容量口径遵循 A1 两帽模型（单卷 ≤32MiB、多卷总量 ≤128MiB）。超帽即停，不允许降低壁纸或图标质量换空间。
 - 动画、模糊、复杂阴影、自定义绘制效果在 F4 组件集与 F5 验收 app 稳定前排刀；不得用 app 私有像素代码提前实现。

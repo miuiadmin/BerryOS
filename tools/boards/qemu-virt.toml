@@ -1,0 +1,124 @@
+# tools/boards/qemu-virt.toml —— QEMU ARM64 Virt 参考仿真板级描述符
+#
+# 契约来源：
+#   - .agents/plans/bsp/design.md §2（schema = 1，未知键硬拒）
+#   - docs/BSP与板级平台契约标准-v1.0.md（模拟板仅是一块普通板，绝非 ARM64 缺省板）
+#   - docs/能力分级与弹性伸缩架构规范-v1.0.md §8.1（[hardware_caps] 对接 berry-tierface）
+#
+# 说明：
+#   - 本板表用于四元组 berry-assemble（Core × SoC × Board × Product）静态装配与校验；
+#   - 运行时真实物理内存段、/cpus 拓扑、外设在席状态与显示能力一律以引导交接的
+#     EFI MemoryMap / 运行时 DTB VMO 实测为准，静态声明永不替代运行时探测；
+#   - 支持「同板换产品」双对照回归（无头服务器拓扑下无显示与输入设备，运行时自动收敛
+#     为 has_display = false / G0_NONE / S0_HEADLESS）。
+
+schema = 1
+
+[board]
+id = "qemu-virt"
+name = "QEMU ARM64 Virt Reference Board"
+board_rev = "virt-9.x"
+arch = "aarch64"
+soc = "qemu-virt-soc"
+entry_el = "el2"
+smmu_enforced = false
+smmu_disclosure = "ADR-82-D7: default QEMU virt runs without smmuv3; enable -machine virt,iommu=smmuv3 for isolation leg"
+tier = "sim"
+support_level = "L2_SIM_BOOTED"
+platform_level_req = ">=1, <2"
+
+[soc]
+family = "qemu-virt"
+gic_version = "v2-or-v3"
+psci_conduit = "hvc"
+dma_coherent = true
+cache_line_bytes = 64
+timer_freq_fallback_hz = 0
+
+[boot_protocol]
+kind = "uefi-berryboot"
+fallback_kind = "qemu-direct"
+entry_abi = "berry-handoff-v4"
+dtb_source = "handoff"
+acpi_allowed = false
+image_format = "raw-gpt-ab"
+
+[boot_protocol.early_console]
+kind = "pl011"
+base_source = "handoff-or-dt"
+fallback_base = 0x0900_0000
+baud = 115200
+irq_intid = 33
+
+[dram_policy]
+mode = "dynamic-memmap"
+min_ram_mib = 128
+max_window_mib = 1024
+ramoops_mode = "handoff-or-ram-top-16k"
+reserved_source = "efi-memmap-and-fdt"
+no_map_strict = true
+
+[hardware_caps]
+# 对接 berry-tierface::HardwareCaps 六维能力分级静态基线；
+# 运行时以 DTB / EFI 内存图与实际挂载外设探测为准并仅向下保守收敛。
+# 诚实定级：ramfb 与 virtio-gpu 2D 仅搬运像素，光栅 100% 落在 CPU，必须标注为 G1_SW_RASTER。
+# shell_kind 由装配的 product.toml 在运行时提供；板级保持形态正交填 "none"。
+nr_cpus = 4
+max_cpu_capacity = 1024
+is_symmetric_domains = true
+gpu_kind = "G1_SW_RASTER"
+power_kind = "P0_MAINS_SERVER"
+has_display = true
+shell_kind = "none"
+ram_mib = 512
+primary_width_vp = 360
+battery_energy_mwh = 0
+panel_max_hz = 60
+panel_free_range = false
+
+[[peripherals]]
+id = "console-uart0"
+class = "serial"
+bus = "mmio"
+match = ["dt:arm,pl011"]
+required = true
+absent_policy = "fail-not-ready"
+
+[[peripherals]]
+id = "virtio-mmio-bus"
+class = "bus"
+bus = "mmio"
+match = ["dt:virtio,mmio"]
+required = false
+absent_policy = "disable-feature"
+
+[[peripherals]]
+id = "power-key-pl061"
+class = "gpio-keys"
+bus = "mmio"
+match = ["dt:arm,pl061"]
+required = false
+absent_policy = "disable-feature"
+
+[[firmware_refs]]
+# UEFI BerryBoot 仿真链使用宿主 QEMU 随附的 EDK2 AAVMF 只读固件；
+# qemu-direct (-kernel) 快路不依赖此件，实际交付前在 release.lock.toml 中锁定实测摘要与字节数。
+subsystem = "uefi-pflash"
+name = "qemu-edk2-aarch64-code"
+role = "boot-firmware"
+version = "host-qemu-edk2"
+path = "fw/qemu/edk2-aarch64-code.fd"
+license = "BSD-2-Clause-Patent"
+origin = "upstream-edk2-via-host-qemu"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+size = 0
+usage = "qemu-virt-uefi-berryboot-pflash"
+redistributable = true
+required = false
+
+[recovery]
+method = "qemu-reset"
+stock_backup_partitions = []
+restore_runbook = "docs/测试策略-v1.0.md"
+serial_access = "stdio-pl011"
+brick_risk = "none"

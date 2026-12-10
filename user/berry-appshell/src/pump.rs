@@ -5,7 +5,8 @@
 //! 帧循环体（launcher frameloop.rs 原序承袭）：
 //!
 //! ```text
-//! present GETINFO 断言 → 跨代清账（RELEASE_WAIT）→ 帧缓冲 VMO 三连
+//! present GETINFO 断言 → 跨代清账（RELEASE_WAIT，ST_BUSY 步进重试）→ 帧
+//! 缓冲 VMO 三连
 //! （create/commit/map）→ glyph scratch 堆置 → set_vsync + wake 起振
 //! → loop {
 //!   hooks.on_head（时钟续摆/armed 复位等应用特化）
@@ -19,11 +20,12 @@
 //!     高像素域 30Hz 落画节流拍整拍不进 render_frame，见渲染段注）
 //!   → [drew] 光栅进帧 VMO → SUBMIT（FULL xor K；fresh READ dup 别名
 //!     ——send 即 take）→ FRAME_CALLBACK（断 PRESENTED）→
-//!     note_presented（credits 真值重同步）→ RELEASE（归还别名即关）
+//!     note_presented（credits 真值重同步）→ RELEASE（归还别名即关；
+//!     ST_BUSY 步进重试——FRAME_TIMING/VOTE 同）
 //!     → hooks.on_presented（首帧标记位——LAUNCH ok 类面归应用）
 //!   → vote（票面变化才发）
 //!   → hooks.on_frame（自测状态机/click-ready 谓词等）
-//!   → wait_many [wm READABLE (+input READABLE)] + deadline =
+//!   → wait_many [wm READABLE (+input READABLE) (+cfg.evt READABLE)] + deadline =
 //!     min(next_wakeup, now+IDLE 帽, hooks.extra_deadline；B2 节流拍
 //!     直接钉开窗沿——见等待段注）
 //! }
@@ -72,22 +74,68 @@ use berry_ui::damage::DamageSet;
 use berry_ui::desc::MsgBuf;
 #[cfg(not(test))]
 use berry_ui::frame::VoteBallot;
-#[cfg(not(test))]
 use berry_ui::frame::SOFT_RENDER_HEAVY_PX;
-#[cfg(not(test))]
 use berry_ui::swipe::SNAP_PAINT_MIN_NS;
 #[cfg(not(test))]
 use berry_ui::hit::PtrEvent;
 use berry_ui::UiMain;
+use berry_ui::TextScratch;
 
 #[cfg(not(test))]
 use crate::host::diag;
 #[cfg(not(test))]
-use crate::rpc::{close_h, enc_req, expect_ok, fail, now, rpc};
+use crate::rpc::{close_h, enc_req, fail, now, rpc};
 
 /// 帧缓冲映射 VA（gfxdemo 同位：mmap VA 窗 [0x5000_0000,0x6000_0000) 内
 /// 固定位 +16MiB——与假想 first-fit 分配零交叠的防御位；页对齐）。
+///
+/// 用户态固定映射位占用表（[0x5000_0000, 0x6000_0000) 内每 16MiB 一格，新加固定位先对表再全仓搜）：
+/// - `+0`    （0x5000_0000）：libc mmap first-fit 底段
+/// - `+16MiB`（0x5100_0000）：应用帧缓冲 [`FRAME_VA`]
+/// - `+32MiB`（0x5200_0000）：启动器壁纸缓存（`berry-launcher/src/wallcache.rs` `WALLCACHE_VA`）
+/// - `+48MiB`（0x5300_0000）：空（旧字库位，留作间隔）
+/// - `+64MiB`（0x5400_0000）：系统字库与符号包（`svcmgr/src/fontgift.rs` `FONT_VA`）
+/// - `+80MiB`（0x5500_0000）：启动器多任务虚化底图（`berry-launcher/src/wallcache.rs` `BLURCACHE_VA`）
+/// - `+96MiB`（0x5600_0000）：界面 SDK 透明系统墨面帧缓冲（[`INK_FRAME_VA`]）
+/// - `+112MiB`（0x5700_0000）：启动器多任务卡片缩略图池（`berry-launcher/src/wallcache.rs` `THUMBCACHE_VA`）
 pub const FRAME_VA: usize = 0x5100_0000;
+
+/// 透明系统墨面帧缓冲映射 VA（mmap VA 窗 [0x5000_0000,0x6000_0000) 内的固定
+/// 位 +96MiB——首次提交墨面时按需建 VMO，桌面态与无铺到边应用的靴零分配）。
+///
+/// 用户态固定位单源对照表见 [`FRAME_VA`]（0x50–0x57 全列）。
+/// 2026-12-03 实抓：首版把墨面放在 0x5200_0000，与壁纸缓存同位，铺到边应用一开
+/// 启动器 `ink vmar map` 失败即 `fail` 退出（监督重启后桌面在、应用窗留在表里）。
+pub const INK_FRAME_VA: usize = 0x5600_0000;
+
+/// 透明系统墨面的 SUBMIT `surface_id`（与 `guifbd::INK_SURFACE_ID` 同值互钉）。
+pub const INK_SURFACE_ID: u32 = 0xFFFE;
+
+/// 本帧 SUBMIT 的 `surface_id` 选路（纯函数）：`is_ink` 为真走 [`INK_SURFACE_ID`]，
+/// 否则沿用 `default_id`。
+pub const fn submit_surface_id(default_id: u32, is_ink: bool) -> u32 {
+    if is_ink { INK_SURFACE_ID } else { default_id }
+}
+
+/// 高像素软渲染域的 30Hz 落画节流判据（纯函数）：透明系统墨面（`ink_surface == true`）不节流
+/// ——墨面只画状态栏与导航带三小块，且启动器 `flush_band` 每拍会排空累积 damage；若在开应用
+/// 放大动画结束 33ms 内进前台被本拍跳过，下一拍 `flush_band` 会把首张全带墨面 damage 排空吃掉，
+/// 令右侧状态图标与导航键整帧缺席。
+pub const fn should_pace_beat(
+    input_beat: bool,
+    ink_surface: bool,
+    anim_active: bool,
+    last_draw_ns: u64,
+    t_now: u64,
+    px: u64,
+) -> bool {
+    !input_beat
+        && !ink_surface
+        && !anim_active
+        && last_draw_ns != 0
+        && t_now.saturating_sub(last_draw_ns) < SNAP_PAINT_MIN_NS
+        && px > SOFT_RENDER_HEAVY_PX
+}
 
 /// IDLE 稳态等待帽（Idle 相撤定时器 → 10s 周期兜底醒，醒后跳过帧零提交
 /// 再睡——非燃 CPU 阻塞形的定长节拍）。
@@ -114,16 +162,23 @@ pub const INPUT_REARM_BACKOFF_STEPS_NS: [u64; 3] =
 /// 恒探——永不放弃（瞬时抖动 1s 即愈）也永不自旋（60s 一发零 RPC）。
 pub const INPUT_REARM_BACKOFF_CAP_NS: u64 = 60 * 1_000_000_000;
 
-/// SUBMIT/FRAME_CALLBACK 1B ST_BUSY 拒答重试总帽（present 单飞仲裁面）：
-/// wmd presarb（gui-wmd 侧 ArbGate::Busy 分支——注释宣称「客户端 pump 侧
-/// 步进重试」即本面）对他客户端事务在途的 SUBMIT/RELEASE 快答 ST_BUSY
-///（属主租约 PRESENT_LEASE_NS=5s 内让位）；帽取 8s > 租约——到帽前属主
-/// 事务必已收口或被租约抢占，本端重试必过。到帽才 fail（真死链面——
-/// guifbd/wmd 双停摆形态）。
+/// SUBMIT/FRAME_CALLBACK 1B ST_BUSY 拒答重试总帽（present 单飞仲裁面）：wmd presarb
+///（gui-wmd 侧 ArbGate::Busy 分支）对他客户端事务在途的 SUBMIT 快答 ST_BUSY。帽取 8s >
+/// 属主租约 PRESENT_LEASE_NS=5s——租约只管属主中途沉默的形；属主连续提交时每个事务都刷新
+/// 租约，本端可以让位到帽（GUI 根修 D03 实抓：相机 10fps 在前，启动器连续 80 次快答）。到帽
+/// 的处置按 op 分：SUBMIT 到帽 = 丢本帧不 fail（帧尚未入途，快答未转发、随行别名已关收，
+/// guifbd 侧零残留）；FRAME_CALLBACK/RELEASE/FRAME_TIMING/VOTE 到帽 = fail（帧已在途或链路
+/// 真断，交给宿主收口）。
 pub const PRESENT_BUSY_RETRY_CAP_NS: u64 = 8 * 1_000_000_000;
 
 /// ST_BUSY 步进重试步进（100ms——步进睡让出 CPU，醒即重验）。
 pub const PRESENT_BUSY_RETRY_STEP_NS: u64 = 100 * 1_000_000;
+
+/// ST_BUSY 步进抖动上限：每步在步进之上叠加 [0, 本值) 的伪随机抖动。固定 100ms 步进与取景器
+/// 类应用的 100ms 帧周期同频——让位方每次醒来重试都落在属主事务收口前后的同一点上，可以无限
+/// 期踩不进属主两次事务之间的空隙（GUI 根修 D03 实抓的锁相形）；抖动让重试相位每步随机走动，
+/// 锁相在统计上不再成立。
+pub const PRESENT_BUSY_RETRY_JITTER_NS: u64 = 32 * 1_000_000;
 
 /// glyph scratch 容量（堆置；~30 短 label 富余——paint 对超容 run 截断
 /// 尾字形，视觉面非正确性面）。
@@ -158,6 +213,73 @@ pub fn damage_is_full(dmg: &DamageSet) -> bool {
     dmg.full || dmg.count == 0
 }
 
+/// ST_BUSY 步进重试的分类（纯函数，host 测试面——[`busy_step`] 与
+/// [`rpc_present_stable`] 的判定单源）：`cap_dl` = 调用点局部帽位，0 = 首次
+/// 起算（就地写回 `now + PRESENT_BUSY_RETRY_CAP_NS`）。首次 BUSY 打一行诊断
+/// 后睡一步；帽内睡一步（值 = 睡到的时刻）；帽到点 = CapReached（处置由调用
+/// 点定：SUBMIT 丢帧，其余 fail）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BusyStep {
+    FirstLog,
+    Sleep(u64),
+    CapReached,
+}
+
+/// ST_BUSY 步进重试判定（纯函数，host 测试面；见 [`BusyStep`]）。`jitter_ns` = 本步抖动
+///（[`busy_jitter_ns`] 的产物，越界夹到上限内）。
+pub fn busy_step_plan(cap_dl: &mut u64, now_ns: u64, jitter_ns: u64) -> BusyStep {
+    if *cap_dl == 0 {
+        *cap_dl = now_ns + PRESENT_BUSY_RETRY_CAP_NS;
+        return BusyStep::FirstLog;
+    }
+    if now_ns >= *cap_dl {
+        return BusyStep::CapReached;
+    }
+    BusyStep::Sleep(now_ns + PRESENT_BUSY_RETRY_STEP_NS + jitter_ns.min(PRESENT_BUSY_RETRY_JITTER_NS - 1))
+}
+
+/// 步进抖动（纯函数，host 测试面）：以调用点的单调钟读数做整数散列，取 [0,
+/// [`PRESENT_BUSY_RETRY_JITTER_NS`]）。钟的低位随 RPC 往返抖动，足够当种子。
+pub fn busy_jitter_ns(seed: u64) -> u64 {
+    (seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33) % PRESENT_BUSY_RETRY_JITTER_NS
+}
+
+/// SUBMIT 撞忙的诊断行帽（首忙行 `submit busy（present 单飞让位重试）` 与丢帧行 `submit busy: frame
+/// dropped` 共用一顶；每进程合计至多打这么多行，之后静默）。
+pub const SUBMIT_BUSY_LOG_MAX: u32 = 12;
+
+/// SUBMIT 撞 ST_BUSY 之后怎么办（纯判定，host 测试面）：[`BusyVerdict::Retry`] = 睡一步重试；
+/// [`BusyVerdict::Drop`] = 丢这一帧（见 [`busy_verdict`]）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BusyVerdict {
+    Retry,
+    Drop,
+}
+
+/// 可让位帧（前台态带内帧）撞忙后、丢帧前至少重试的次数：连续出帧的应用（相机 10 fps）帧间有约 93
+/// 毫秒空隙，一步带抖动的重试（100 到 132 毫秒）落不进去就再试两步——首次撞忙即丢时每秒一帧的时钟
+/// 带会每拍都落在同一个相位上，相机前台四分钟时钟不走字（f6-cam5-1 实抓）。最坏 3 步约 0.4 秒。
+pub const PRESENT_BUSY_DROP_AFTER_TRIES: u32 = 3;
+
+/// SUBMIT 撞忙的裁决：重试帽到点一律丢帧（帽 8 秒内他客户端事务在途、本端始终抢不到——连续出帧的
+/// 应用在前台时的实测形；原先这里 `fail` 即 park，启动器进程活着却永不再响应输入）；宿主声明这一帧
+/// 可让位时（前台态的带内帧——呼吸灯与时钟，丢了只是晚一拍）首次撞忙即丢，不进重试环，回环顶
+/// 才能继续收发输入。丢帧无半在途：ST_BUSY 是快答，随行别名已被对端关收，本帧没进呈现链。丢帧
+/// 之后睡一步（步进加抖动）再醒：立刻 wake 回环顶会立刻重画再撞——无退避的紧环。
+/// `tries` = 本帧已经撞忙的次数（首次为 0）。
+pub fn busy_verdict(plan: BusyStep, drop_on_busy: bool, tries: u32) -> BusyVerdict {
+    match plan {
+        BusyStep::CapReached => BusyVerdict::Drop,
+        BusyStep::FirstLog | BusyStep::Sleep(_) => {
+            if drop_on_busy && tries >= PRESENT_BUSY_DROP_AFTER_TRIES {
+                BusyVerdict::Drop
+            } else {
+                BusyVerdict::Retry
+            }
+        }
+    }
+}
+
 /// 稳态等待帽推算（纯函数，host 测试面）：min(引擎 next_wakeup, IDLE
 /// 帽, 应用额外帽（armed 窗类）)——三者取最早，None 让位。
 pub fn wait_deadline(next_wakeup: Option<u64>, t_now: u64, extra: Option<u64>) -> u64 {
@@ -179,6 +301,37 @@ pub fn input_rearm_backoff_ns(consecutive_fails: u64) -> u64 {
         .get(idx)
         .copied()
         .unwrap_or(INPUT_REARM_BACKOFF_CAP_NS)
+}
+
+/// 稳态等待集里宿主额外唤醒句柄的帽（[`HostHooks::extra_wake_handles`] 的写窗）。
+/// 现役唯一的使用者是启动器：每个活应用的输入通道占一格（表帽
+/// `berry-launcher` 的 `FEEDERS_MAX`，那边有编译期断言钉住不大于本帽）——
+/// 2026-12-04 随活应用名额四提到六。
+pub const EXTRA_WAKE_MAX: usize = 6;
+
+/// 一帧 inputd 应答事件的去向（纯函数 [`input_dispatch`] 的结论）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputAction {
+    /// 指针帧进引擎（`push_pointer`）。
+    Push,
+    /// 指针帧被宿主收下，不进引擎。
+    HostPointer,
+    /// 键盘帧交 `on_key`。
+    OnKey,
+    /// 键盘帧被宿主收下，不交 `on_key`。
+    HostKey,
+}
+
+/// inputd 应答事件的去向判定（纯函数，host 测试面）：键盘帧（`device_id == DEV_KEYBOARD`）
+/// 与指针帧各有「进引擎 / 交 on_key」的缺省去向，宿主截流钩子返回 true 才改道给宿主。
+/// 两个钩子都取默认值时结论恒为 Push / OnKey——与加钩子之前逐字节一致。
+pub fn input_dispatch(is_key: bool, host_takes: bool) -> InputAction {
+    match (is_key, host_takes) {
+        (false, false) => InputAction::Push,
+        (false, true) => InputAction::HostPointer,
+        (true, false) => InputAction::OnKey,
+        (true, true) => InputAction::HostKey,
+    }
 }
 
 /// 应用特化回调面（帧循环骨架的消费侧注入点——launcher 形态：
@@ -226,10 +379,54 @@ pub trait HostHooks {
     /// 覆写收键。
     fn on_key(&mut self, _ui: &mut UiMain, _code: u8, _ts_ns: u64) {}
 
+    /// 指针帧进引擎之前的宿主截流（GUI 根修简报 S5：启动器代答路由——前台是应用时内容带的
+    /// 指针帧投给应用的输入通道，不进启动器自己的引擎）：返回 true = 宿主收下了这一帧，泵
+    /// 不 `push_pointer`；false = 照旧进引擎。帧是 inputd 应答里的原帧（屏幕坐标）。默认 false。
+    fn on_pointer_frame(&mut self, _ev: &gp::PointerEvent) -> bool {
+        false
+    }
+
+    /// 键盘帧的宿主截流（同上：前台是应用时键帧原样投给应用，不进启动器的 `on_key`）：
+    /// 返回 true = 宿主收下，泵不调 [`Self::on_key`]；false = 照旧。默认 false。
+    fn on_key_frame(&mut self, _ev: &gp::PointerEvent) -> bool {
+        false
+    }
+
+    /// 宿主的额外唤醒句柄（并进稳态等待集：任一 READABLE 即醒，泵不读它们——消费归
+    /// `on_head`；启动器的各应用输入通道端：应用一发 INPUT_POLL 就醒，不等空闲帽）。写进
+    /// `out`，返回写了几个（≤ [`EXTRA_WAKE_MAX`]）。默认 0 个。
+    fn extra_wake_handles(&mut self, _out: &mut [Handle; EXTRA_WAKE_MAX]) -> usize {
+        0
+    }
+
     /// 渲染让位（GUI lane 债修 2026-11-20：launcher 侧 render_hold 实现的
     /// trait 声明——默认 false（非 launcher 实现者零改），launcher spawn
     /// 守卫窗内 true 避让 guifbd present 域单飞窗）。
     fn render_hold(&mut self) -> bool {
+        false
+    }
+
+    /// 这一帧撞上 present 让位（SUBMIT 得 ST_BUSY）要不要直接丢掉而不重试：true = 丢帧（前台态下
+    /// 启动器只画带内帧——呼吸灯与时钟——丢了只是晚一拍，换来回环顶继续收发输入）；false = 步进
+    /// 重试到帽（缺省；整帧不能丢）。默认 false。
+    fn drop_frame_on_busy(&mut self) -> bool {
+        false
+    }
+
+    /// 矢量文字的字形存储区：字形蒙版跨帧留在这里，帧循环每帧递同一块、不清它。默认
+    /// 空片——没有存储区的宿主，文字走整段并图（暂存区是 `berry-ui::vector::scratch`）。
+    fn text_arena(&mut self) -> &'static mut [u8] {
+        &mut []
+    }
+
+    /// 文字引擎在位却退回点阵的段数变了（`fallbacks` 是进程开工以来的累计值）。默认
+    /// 不出声。
+    fn on_text_fallback(&mut self, _ui: &UiMain, _fallbacks: u64) {}
+
+    /// 本帧是否作为透明系统墨面（[`INK_SURFACE_ID`]）提交：true 时泵使用按需建立的
+    /// 独立 alpha 目标面、先透明清屏脏区再光栅回放，并以 [`INK_SURFACE_ID`] 提交；
+    /// false 沿用既有不透明帧缓冲与 `cfg.surface_id`。默认 false。
+    fn ink_surface(&mut self) -> bool {
         false
     }
 }
@@ -247,6 +444,8 @@ pub struct PumpCfg {
     pub surface_id: u32,
     /// 整帧清屏底色（FULL 帧先铺底再回放 DisplayList）。
     pub clear_bg: (u8, u8, u8),
+    /// 额外唤醒通道客户端端（0 = 无）：只进稳态等待集（READABLE 即醒），帧循环不读它——消费归 `on_head`（launcher 的 wmd 表变更订阅端：WM_EVT_TABLE 尽力而达，醒了就查一次表）。
+    pub evt: Handle,
 }
 
 /// 帧循环入口（永不返回）。启动半程 = present GETINFO 能力断言 + 跨代
@@ -308,7 +507,17 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
     //    （TERMINATED 永不落，重启帽已耗）。boot 与重启两路都经本清账
     //    （wmd 启动序② relay::boot_release_all 同款）。
     let m = enc_req(gp::encode_present_req(&mut req, &gp::PresentReq::ReleaseWait));
-    let (n, nh) = rpc(cfg.hw, &req[..m], &[], &mut rep, &mut rhs);
+    // **ST_BUSY 步进重试**（2026-11-27 根修第一轮，四应用三雷修复同形）：
+    // 他客户端事务在途时 wmd presarb 对 RELEASE 快答 ST_BUSY——单趟即 fail
+    // 会把本端 park 成活死（启动器起机期 gfxdemo 帧事务在途、应用拉起时
+    // 与本端事务撞车两形）。
+    let (n, nh) = rpc_present_stable(
+        cfg.hw,
+        &req[..m],
+        &mut rep,
+        &mut rhs,
+        "boot release busy（present 单飞让位重试）",
+    );
     if gp::parse_release_rep(&rep[..n]).is_none() {
         fail(&format!("boot release bad st={}", rep[0]));
     }
@@ -348,11 +557,23 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
     // SAFETY: [FRAME_VA, FRAME_VA+len) 刚由 vmar_map 落位且整段已 commit
     //（gfxdemo 同形）；run 永不返回——fb 终身持有。
     let fb: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, len) };
+    // 透明墨面缓冲：按需首建（桌面态与只跑旧窗的靴零开销）；与 fb 同尺寸同行距，
+    // alpha 目标面由 `TextureDesc::new_alpha` 启用。
+    let mut ink_slot: Option<(Handle, &'static mut [u8], TextureDesc)> = None;
 
     // —— glyph scratch 堆置（DisplayList 'a 钉调用方 scratch + 'static
     //    图集/像素面——paint.rs 头注契约；堆置免栈穿）。
     let scratch: &'static mut [GlyphPos] =
         alloc::boxed::Box::leak(vec![GlyphPos { ch: 0, x: 0, y: 0 }; SCRATCH_GLYPHS].into_boxed_slice());
+    // —— 矢量文字的字形存储区与落笔清单：字形蒙版跨帧留在存储区里（宿主给的那一块
+    // 静态区），文字再多也不退点阵。宿主没给存储区时退回整段并图的作画暂存区；
+    // 文字引擎没装时是空片，文字走点阵。
+    let mut text_bytes: &'static mut [u8] = hooks.text_arena();
+    if text_bytes.is_empty() {
+        text_bytes = berry_ui::vector::scratch(ui);
+    }
+    let text_records: &'static mut [berry_gfx::cmd::MaskRef] = berry_ui::vector::records();
+    let mut text_fb = 0u64; // 已经报给宿主的「退回点阵」累计数
 
     // —— vsync 起振（Idle→Run + 条件 FULL——首帧整帧 damage）。周期/相位
     //    已由上方 PANEL_CAPS 下发注入（on_panel_caps 默认实现）；旧服务端
@@ -364,6 +585,7 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
     let mut last_vote: Option<VoteBallot> = None; // 票面变化才发
     let mut presented: u64 = 0; // FRAME_CALLBACK 过链计数（应用基线）
     let mut buf_id: u32 = 1; // SUBMIT buffer 代际（RELEASE echo 非断言面）
+    let mut busy_log_n: u32 = 0; // SUBMIT 撞忙（首忙 + 丢帧）的诊断行计数（帽 SUBMIT_BUSY_LOG_MAX）
     // 段④形态：真实输入（inputd INPUT_POLL 阻塞批拉；hi==0 = 静默）。
     let mut hi = cfg.hi;
     let mut input_pending = false;
@@ -483,10 +705,22 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                                 //    出向分注）：device_id = 键盘 = 键事件
                                 //    （x = 翻译后字节），交 hooks.on_key 跳过
                                 //    指针路径（否则读成 (x=keycode, y=0)
-                                //    幻影按下）。
-                                if ev.device_id == gp::DEV_KEYBOARD {
-                                    hooks.on_key(ui, ev.x as u8, ev.timestamp_ns);
-                                    continue;
+                                //    幻影按下）。宿主截流钩子（启动器代答
+                                //    路由，简报 S5）先问：true = 这一帧归宿主，
+                                //    不进引擎也不过 on_key；缺省钩子恒 false。
+                                let is_key = ev.device_id == gp::DEV_KEYBOARD;
+                                let host_takes = if is_key {
+                                    hooks.on_key_frame(&ev)
+                                } else {
+                                    hooks.on_pointer_frame(&ev)
+                                };
+                                match input_dispatch(is_key, host_takes) {
+                                    InputAction::HostKey | InputAction::HostPointer => continue,
+                                    InputAction::OnKey => {
+                                        hooks.on_key(ui, ev.x as u8, ev.timestamp_ns);
+                                        continue;
+                                    }
+                                    InputAction::Push => {}
                                 }
                                 let pe = PtrEvent::from_wire(
                                     ev.phase,
@@ -633,35 +867,103 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
         //    present 中继占空比同步减半以上。低像素域恒 false——行为
         //    逐字节现状。skipped(0)：节流拍零提交零 target 消费，expected
         //    域无读者（构造器单源语义见 frame.rs）。
-        let pace_beat = !input_beat
-            && !ui.anim_active()
-            && last_draw_ns != 0
-            && t_now.saturating_sub(last_draw_ns) < SNAP_PAINT_MIN_NS
-            && {
-                let (vw, vh) = ui.viewport();
-                vw as u64 * vh as u64 > SOFT_RENDER_HEAVY_PX
-            };
+        let is_ink = hooks.ink_surface();
+        let (vw, vh) = ui.viewport();
+        let pace_beat = should_pace_beat(
+            input_beat,
+            is_ink,
+            ui.anim_active(),
+            last_draw_ns,
+            t_now,
+            vw as u64 * vh as u64,
+        );
         let out = if pace_beat {
             berry_ui::frame::FrameOutcome::skipped(0)
         } else {
-            ui.render_frame(t_now, scratch, &mut enc)
+            ui.render_text_frame(
+                t_now,
+                scratch,
+                TextScratch { bytes: text_bytes, glyphs: text_records },
+                &mut enc,
+            )
         };
+        // 文字引擎在位却退回点阵的段数变了就报给宿主（现役恒为零）。
+        if ui.text_tally().fallbacks != text_fb {
+            text_fb = ui.text_tally().fallbacks;
+            hooks.on_text_fallback(ui, text_fb);
+        }
         if out.drew {
             last_draw_ns = t_now;
             let dmg = out.damage;
             // K>0 xor FULL 立法兜底：count==0 非空集视同整帧。
             let full = damage_is_full(&dmg);
-            let pass = if full {
-                PassDescriptor::clear(cfg.clear_bg.0, cfg.clear_bg.1, cfg.clear_bg.2)
-            } else {
-                // 增量帧：Load+Store + K 矩形并集包络（写侧约束——soft
-                // 光栅只在 dirty 域动笔，域外像素保持上帧）。
-                PassDescriptor::new(LoadOp::Load, StoreOp::Store, Some(damage_envelope(&dmg)))
-            };
             let dl = enc.finish();
-            if let Err(e) = Queue::new().submit(&dl, fb, &desc, &pass) {
-                fail(&format!("raster submit {e:?}"));
-            }
+            let submit_vmo = if is_ink {
+                let (ivmo, ifb, idesc) = match ink_slot.as_mut() {
+                    Some(slot) => slot,
+                    None => {
+                        let mut iv: Handle = 0;
+                        if berry_vmo_create(len as u64, 0, &mut iv) != 0 || iv == 0 {
+                            fail("ink vmo create");
+                        }
+                        if berry_vmo_commit(iv, 0, len as u64) != 0 {
+                            fail("ink vmo commit");
+                        }
+                        let mut iva = INK_FRAME_VA;
+                        if berry_vmar_map(cfg.vmar, 0, iv, 0, &mut iva, len, RIGHT_READ | RIGHT_WRITE) != 0
+                            || iva != INK_FRAME_VA
+                        {
+                            fail("ink vmar map");
+                        }
+                        let idesc = match TextureDesc::new_alpha(w, h, stride, TextureFormat::Rgbx) {
+                            Ok(d) => d,
+                            Err(e) => fail(&format!("ink texture desc {e:?}")),
+                        };
+                        // SAFETY: [INK_FRAME_VA, INK_FRAME_VA+len) 刚由 vmar_map 落位且已 commit；
+                        // run 永不返回，该切片终身只归本循环持有。
+                        let ifb: &'static mut [u8] =
+                            unsafe { core::slice::from_raw_parts_mut(iva as *mut u8, len) };
+                        ink_slot.insert((iv, ifb, idesc))
+                    }
+                };
+                // 墨面每帧先把本次脏区清成全零透明（旧字形覆盖率不残留），再回放。
+                // 增量帧按各个 damage 矩形逐片清，避免顶带+底带同拍时把中间 1668 行也清一遍。
+                if full {
+                    if let Err(e) = Queue::new().submit_clear_transparent(&dl, ifb, idesc, None) {
+                        fail(&format!("ink raster submit {e:?}"));
+                    }
+                } else {
+                    let mut q = Queue::new();
+                    for r in &dmg.rects[..dmg.count as usize] {
+                        let gr = GfxRect::new(
+                            i32::try_from(r.x).unwrap_or(0),
+                            i32::try_from(r.y).unwrap_or(0),
+                            i32::try_from(r.w).unwrap_or(0),
+                            i32::try_from(r.h).unwrap_or(0),
+                        );
+                        if let Err(e) = q.clear_transparent(ifb, idesc, Some(gr)) {
+                            fail(&format!("ink clear {e:?}"));
+                        }
+                    }
+                    let pass = PassDescriptor::new(LoadOp::Load, StoreOp::Store, Some(damage_envelope(&dmg)));
+                    if let Err(e) = q.submit(&dl, ifb, idesc, &pass) {
+                        fail(&format!("ink raster submit {e:?}"));
+                    }
+                }
+                *ivmo
+            } else {
+                let pass = if full {
+                    PassDescriptor::clear(cfg.clear_bg.0, cfg.clear_bg.1, cfg.clear_bg.2)
+                } else {
+                    // 增量帧：Load+Store + K 矩形并集包络（写侧约束——soft
+                    // 光栅只在 dirty 域动笔，域外像素保持上帧）。
+                    PassDescriptor::new(LoadOp::Load, StoreOp::Store, Some(damage_envelope(&dmg)))
+                };
+                if let Err(e) = Queue::new().submit(&dl, fb, &desc, &pass) {
+                    fail(&format!("raster submit {e:?}"));
+                }
+                vmo
+            };
 
             // SUBMIT：fresh READ dup 别名随行（send 即 take——原 vmo 留表；
             // TRANSFER 保位——随行预检执法，dup 只紧不松须显式保位）。
@@ -680,7 +982,7 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
             };
             let sreq = gp::PresentReq::Submit {
                 buffer_id: buf_id,
-                surface_id: cfg.surface_id,
+                surface_id: submit_surface_id(cfg.surface_id, is_ink),
                 flags,
                 rate_hint: out.rate_hint_hz,
                 target_present_ns: out.expected_present_ns,
@@ -688,10 +990,16 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                 rect_count: k,
             };
             let m = enc_req(gp::encode_present_req(&mut req, &sreq));
+            // SUBMIT 撞忙的裁决见 [`busy_verdict`]：丢帧 = 不进呈现链、空集 wake 置 FULL 让
+            // 下一拍重画（前台态由 flush_band 收成带内帧）；帽到点不再 `fail`（park = 进程活着
+            // 却永不再响应输入——连续出帧的应用在前台时实测 8 秒内始终抢不到仲裁）。
             let mut busy_dl = 0u64;
+            let drop_on_busy = hooks.drop_frame_on_busy();
+            let mut busy_tries: u32 = 0;
+            let mut dropped = false;
             let token = loop {
                 let mut alias: Handle = 0;
-                if berry_handle_duplicate(vmo, RIGHT_READ | RIGHT_TRANSFER, &mut alias) != 0
+                if berry_handle_duplicate(submit_vmo, RIGHT_READ | RIGHT_TRANSFER, &mut alias) != 0
                     || alias == 0
                 {
                     fail("dup alias");
@@ -701,11 +1009,50 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                     break t;
                 }
                 if n == 1 && rep[0] == gp::ST_BUSY {
-                    busy_step("submit busy（present 单飞让位重试）", &mut busy_dl);
+                    let t = now();
+                    let plan = busy_step_plan(&mut busy_dl, t, busy_jitter_ns(t));
+                    match busy_verdict(plan, drop_on_busy, busy_tries) {
+                        BusyVerdict::Drop => {
+                            dropped = true;
+                            break 0;
+                        }
+                        BusyVerdict::Retry => {
+                            busy_tries += 1;
+                            if let BusyStep::FirstLog = plan {
+                                if busy_log_n < SUBMIT_BUSY_LOG_MAX {
+                                    busy_log_n += 1;
+                                    diag("submit busy（present 单飞让位重试）");
+                                }
+                            }
+                            // 睡到 plan 给的时刻（步进 + 抖动）。
+                            let until = match plan {
+                                BusyStep::Sleep(u) => u,
+                                _ => t + PRESENT_BUSY_RETRY_STEP_NS,
+                            };
+                            if berry_thread_sleep(until) != 0 {
+                                fail("busy retry sleep");
+                            }
+                        }
+                    }
                     continue;
                 }
                 fail(&format!("submit ack bad st={}", rep[0]));
             };
+            'chain: {
+            if dropped {
+                if busy_log_n < SUBMIT_BUSY_LOG_MAX {
+                    busy_log_n += 1;
+                    diag("submit busy: frame dropped");
+                }
+                // 丢帧后睡一步（步进 + 抖动）再醒：前台态带内帧 1 Hz 一帧，撞忙即丢若立刻 wake
+                // 回环顶会立刻重画再撞——每秒几百次 RPC 加几百行诊断的紧环；睡一步让让位也有节拍。
+                let t = now();
+                if berry_thread_sleep(t + PRESENT_BUSY_RETRY_STEP_NS + busy_jitter_ns(t)) != 0 {
+                    fail("busy retry sleep");
+                }
+                ui.wake(now());
+                break 'chain;
+            }
             ui.note_submitted();
 
             // FRAME_CALLBACK：blit-at-SUBMIT 形下帧已呈现（token 校验即
@@ -742,7 +1089,16 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                 &mut req,
                 &gp::PresentReq::FrameTiming { frame_token: token },
             ));
-            let (n, _) = rpc(cfg.hw, &req[..m], &[], &mut rep, &mut rhs);
+            // ST_BUSY 步进重试：presarb 不闸本 op，但中继收发帽到点的快答
+            // 与 stale 清场封锁对一切 present op 一律 ST_BUSY（瞬态）——单趟
+            // 即 fail 会把泵 park 成活死。查询幂等，重发安全。
+            let (n, _) = rpc_present_stable(
+                cfg.hw,
+                &req[..m],
+                &mut rep,
+                &mut rhs,
+                "frame timing busy（present 单飞让位重试）",
+            );
             let rec = match gp::parse_frame_timing_rep(&rep[..n]) {
                 Some(r) => r,
                 None => fail(&format!("frame timing bad st={}", rep[0])),
@@ -761,7 +1117,17 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
             // 孤儿别名（boot 清账同刀兜底）；count≥1 时随行 handle 全量
             // close 归还。
             let m = enc_req(gp::encode_present_req(&mut req, &gp::PresentReq::ReleaseWait));
-            let (n, nh) = rpc(cfg.hw, &req[..m], &[], &mut rep, &mut rhs);
+            // **ST_BUSY 步进重试**（2026-11-27 根修第一轮）：稳态 RELEASE 是
+            // 事务收口 op，受 presarb 闸——应用首帧 SUBMIT 事务在途时本端的
+            // RELEASE 拿 BUSY 快答；单趟即 park = 三雷笔记并线补记的「泵的
+            // 稳态 RELEASE 拿到 BUSY 即 park」隐患。零随行，重发安全。
+            let (n, nh) = rpc_present_stable(
+                cfg.hw,
+                &req[..m],
+                &mut rep,
+                &mut rhs,
+                "release busy（present 单飞让位重试）",
+            );
             let rel = match gp::parse_release_rep(&rep[..n]) {
                 Some(r) => r,
                 None => fail(&format!("release rep bad st={}", rep[0])),
@@ -787,6 +1153,7 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                 buf_id = 1;
             }
             hooks.on_presented(ui, presented);
+            }
         }
 
         // —— vote（S2 食谱：票面变化才发——省流；幂等面在服务端）。
@@ -800,7 +1167,19 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                 preferred_hz: ballot.preferred_hz,
             };
             let m = enc_req(gp::encode_present_req(&mut req, &vreq));
-            expect_ok(cfg.hw, &req[..m], &[], &mut rep, &mut rhs, "vote");
+            // ST_BUSY 步进重试（幂等票面，重发安全；口径同 FRAME_TIMING）。
+            let (n, _) = rpc_present_stable(
+                cfg.hw,
+                &req[..m],
+                &mut rep,
+                &mut rhs,
+                "vote busy（present 单飞让位重试）",
+            );
+            match gp::parse_status_rep(&rep[..n]) {
+                Some(gp::ST_OK) => {}
+                Some(st) => fail(&format!("vote st={st}")),
+                None => fail(&format!("vote rep bad len={n}")),
+            }
             last_vote = Some(ballot);
         }
 
@@ -828,12 +1207,25 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
         // 过时 wait 立即 TIMEDOUT 醒，下一拍重探收口（无自旋：重探后
         // pending 真 = 等 hi READABLE，假 = 新退避点在未来）。
         let deadline = if input_down { deadline.min(input_rearm_at) } else { deadline };
-        let mut hs = [cfg.hw, 0 as Handle];
-        let ss = [SIGNAL_READABLE, SIGNAL_READABLE];
+        // 等待集：wm READABLE + 在途输入 READABLE + 额外唤醒通道（表变更订阅端）
+        // + 宿主的额外唤醒句柄（启动器各应用输入通道端——有 poll 到达即醒）。
+        let mut hs = [0 as Handle; 3 + EXTRA_WAKE_MAX];
+        hs[0] = cfg.hw;
+        let ss = [SIGNAL_READABLE; 3 + EXTRA_WAKE_MAX];
         let mut n = 1usize;
         if hi != 0 && input_pending {
-            hs[1] = hi;
-            n = 2;
+            hs[n] = hi;
+            n += 1;
+        }
+        if cfg.evt != 0 {
+            hs[n] = cfg.evt; // 额外唤醒通道（launcher 表变更订阅端）——醒后归 on_head 消费
+            n += 1;
+        }
+        let mut extra = [0 as Handle; EXTRA_WAKE_MAX];
+        let k = hooks.extra_wake_handles(&mut extra).min(EXTRA_WAKE_MAX);
+        for h in extra[..k].iter().filter(|h| **h != 0) {
+            hs[n] = *h;
+            n += 1;
         }
         let mut idx = 0usize;
         let mut obs = 0u64;
@@ -851,15 +1243,39 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
 /// 随行已关收，重发即安全（SUBMIT 面重发前须 fresh dup 别名）。
 #[cfg(not(test))]
 fn busy_step(what: &str, cap_dl: &mut u64) {
-    if *cap_dl == 0 {
-        *cap_dl = now() + PRESENT_BUSY_RETRY_CAP_NS;
-        diag(what);
+    let t = now();
+    match busy_step_plan(cap_dl, t, busy_jitter_ns(t)) {
+        BusyStep::FirstLog => diag(what),
+        BusyStep::CapReached => fail(&format!("{what}: 帽到点")),
+        BusyStep::Sleep(until) => {
+            if berry_thread_sleep(until) != 0 {
+                fail("busy retry sleep");
+            }
+        }
     }
-    if now() >= *cap_dl {
-        fail(&format!("{}: 帽到点", what));
-    }
-    if berry_thread_sleep(now() + PRESENT_BUSY_RETRY_STEP_NS) != 0 {
-        fail("busy retry sleep");
+}
+
+/// present 域零随行单趟 RPC 的 ST_BUSY 步进重试环（RELEASE_WAIT /
+/// FRAME_TIMING / VOTE 面；SUBMIT 面随行 fresh dup 别名、FRAME_CALLBACK 面
+/// 须按 token 重发，各自内联同形不共用本环）：应答恰 1B ST_BUSY →
+/// [`busy_step`] 后原样重发（零随行，重发即安全；快答未转发无副作用），
+/// 其余应答即返 `(应答长, 随行 handle 数)`，由调用面解析。帽与步进见
+/// [`PRESENT_BUSY_RETRY_CAP_NS`] / [`PRESENT_BUSY_RETRY_STEP_NS`]。
+#[cfg(not(test))]
+fn rpc_present_stable(
+    hw: Handle,
+    req: &[u8],
+    rep: &mut [u8; 256],
+    rhs: &mut [Handle; 8],
+    what: &str,
+) -> (usize, usize) {
+    let mut cap_dl = 0u64;
+    loop {
+        let (n, nh) = rpc(hw, req, &[], rep, rhs);
+        if !(n == 1 && rep[0] == gp::ST_BUSY) {
+            return (n, nh);
+        }
+        busy_step(what, &mut cap_dl);
     }
 }
 
@@ -971,6 +1387,54 @@ mod tests {
         assert_eq!(PRESENT_BUSY_RETRY_CAP_NS, 8 * 1_000_000_000);
         assert!(PRESENT_BUSY_RETRY_CAP_NS > PRESENT_LEASE_NS);
         assert_eq!(PRESENT_BUSY_RETRY_STEP_NS, 100 * 1_000_000);
+        assert_eq!(PRESENT_BUSY_RETRY_JITTER_NS, 32 * 1_000_000);
+        assert!(PRESENT_BUSY_RETRY_JITTER_NS < PRESENT_BUSY_RETRY_STEP_NS);
+    }
+
+    /// ST_BUSY 步进重试判定真值表（RELEASE_WAIT/RELEASE/FRAME_TIMING/VOTE
+    /// 单趟点与 SUBMIT 内联环的判定单源）：首次 BUSY 起算帽位并要求打一行
+    /// 诊断；帽内每步睡 100ms；帽到点（含恰在帽上）= fail 面；帽位一经起算
+    /// 不再改写（第二次 BUSY 不重置帽——否则持续 BUSY 永不到帽）。
+    #[test]
+    fn busy_step_plan_truth_table() {
+        const T: u64 = 5_000_000_000;
+        let mut cap = 0u64;
+        // 首次：起算帽位 = now + 帽，打诊断行（抖动不进首支）。
+        assert_eq!(busy_step_plan(&mut cap, T, 7_000_000), BusyStep::FirstLog);
+        assert_eq!(cap, T + PRESENT_BUSY_RETRY_CAP_NS);
+        // 帽内：睡一步（值 = now + 步进 + 抖动），帽位不动。
+        assert_eq!(busy_step_plan(&mut cap, T + 200_000_000, 0), BusyStep::Sleep(T + 200_000_000 + PRESENT_BUSY_RETRY_STEP_NS));
+        assert_eq!(
+            busy_step_plan(&mut cap, T + 200_000_000, 5_000_000),
+            BusyStep::Sleep(T + 200_000_000 + PRESENT_BUSY_RETRY_STEP_NS + 5_000_000)
+        );
+        // 抖动夹到上限内（越界值不放大步进）。
+        assert_eq!(
+            busy_step_plan(&mut cap, T + 200_000_000, PRESENT_BUSY_RETRY_JITTER_NS + 123),
+            BusyStep::Sleep(T + 200_000_000 + PRESENT_BUSY_RETRY_STEP_NS + PRESENT_BUSY_RETRY_JITTER_NS - 1)
+        );
+        assert_eq!(cap, T + PRESENT_BUSY_RETRY_CAP_NS);
+        // 持续 BUSY 不重置帽：帽前最后一拍仍是睡。
+        let cap_at = cap;
+        assert_eq!(busy_step_plan(&mut cap, cap_at - 1, 0), BusyStep::Sleep(cap_at - 1 + PRESENT_BUSY_RETRY_STEP_NS));
+        // 帽到点（恰在帽上与帽后）= fail 面。
+        assert_eq!(busy_step_plan(&mut cap, cap_at, 0), BusyStep::CapReached);
+        assert_eq!(busy_step_plan(&mut cap, cap_at + 1, 0), BusyStep::CapReached);
+        // 帽内步数下界：帽 8s、步进加抖动至多 132ms，到帽前至少 60 步。
+        assert!(PRESENT_BUSY_RETRY_CAP_NS / (PRESENT_BUSY_RETRY_STEP_NS + PRESENT_BUSY_RETRY_JITTER_NS) >= 60);
+    }
+
+    /// 步进抖动：恒在 [0, 上限) 内；不同种子散得开（锁相破除面——固定步进与 100ms 帧周期同频时
+    /// 重试相位不动，抖动让相位每步走动）。
+    #[test]
+    fn busy_jitter_spreads_within_bound() {
+        let mut distinct = alloc::collections::BTreeSet::new();
+        for k in 0..64u64 {
+            let j = busy_jitter_ns(5_000_000_000 + k * 1_003_733);
+            assert!(j < PRESENT_BUSY_RETRY_JITTER_NS);
+            distinct.insert(j / 1_000_000);
+        }
+        assert!(distinct.len() >= 16, "64 个种子只散出 {} 个毫秒档", distinct.len());
     }
 
     /// 退避真值表（P3 韧性）：1s/4s/16s 步进，越表封顶 60s 循环——瞬时
@@ -1007,5 +1471,114 @@ mod tests {
         let past = INPUT_REARM_BACKOFF_STEPS_NS.len() as u64 + 1;
         assert_eq!(input_rearm_backoff_ns(past), INPUT_REARM_BACKOFF_CAP_NS);
         assert_eq!(input_rearm_backoff_ns(0), INPUT_REARM_BACKOFF_STEPS_NS[0]);
+    }
+
+    /// 事件去向判定真值表：宿主截流钩子取默认值（false）时指针帧进引擎、键盘帧交 on_key——
+    /// 与加钩子之前逐字节一致；宿主截流为 true 时改道给宿主；指针帧与键盘帧互不串道。
+    #[test]
+    fn input_dispatch_defaults_match_pre_hook_behavior() {
+        assert_eq!(input_dispatch(false, false), InputAction::Push);
+        assert_eq!(input_dispatch(true, false), InputAction::OnKey);
+        assert_eq!(input_dispatch(false, true), InputAction::HostPointer);
+        assert_eq!(input_dispatch(true, true), InputAction::HostKey);
+        // 四格互异：没有一格结论落在另一格上。
+        let all = [
+            input_dispatch(false, false),
+            input_dispatch(true, false),
+            input_dispatch(false, true),
+            input_dispatch(true, true),
+        ];
+        for i in 0..all.len() {
+            for j in i + 1..all.len() {
+                assert_ne!(all[i], all[j]);
+            }
+        }
+    }
+
+    /// SUBMIT 撞忙裁决真值表：帽到点一律丢帧（宿主不声明也让不掉重试——原先这里是 fail）；
+    /// 帽内：宿主声明可让位即丢、否则重试；首忙与步进两拍同判。
+    #[test]
+    fn busy_verdict_truth_table() {
+        assert_eq!(busy_verdict(BusyStep::CapReached, false, 0), BusyVerdict::Drop);
+        assert_eq!(busy_verdict(BusyStep::CapReached, true, 0), BusyVerdict::Drop);
+        assert_eq!(busy_verdict(BusyStep::FirstLog, false, 0), BusyVerdict::Retry);
+        assert_eq!(busy_verdict(BusyStep::Sleep(7), false, 99), BusyVerdict::Retry);
+        // 可让位帧：撞忙不足 PRESENT_BUSY_DROP_AFTER_TRIES 次仍重试（每步带抖动，拆锁相），够了才丢。
+        assert_eq!(busy_verdict(BusyStep::FirstLog, true, 0), BusyVerdict::Retry);
+        assert_eq!(busy_verdict(BusyStep::Sleep(7), true, PRESENT_BUSY_DROP_AFTER_TRIES - 1), BusyVerdict::Retry);
+        assert_eq!(busy_verdict(BusyStep::Sleep(7), true, PRESENT_BUSY_DROP_AFTER_TRIES), BusyVerdict::Drop);
+        assert_eq!(PRESENT_BUSY_DROP_AFTER_TRIES, 3);
+    }
+
+    /// 截流钩子与额外唤醒钩子的默认实现是空操作：截流恒 false、额外句柄 0 个且不写窗——
+    /// 全部取默认实现的宿主，输入去向与等待集与加钩子之前相同（应用不走任何新路径）。
+    #[test]
+    fn default_input_hooks_are_no_ops() {
+        struct DefaultHost;
+        impl HostHooks for DefaultHost {
+            fn on_head(&mut self, _ui: &mut UiMain, _t_now: u64) {}
+            fn on_msgs(&mut self, _ui: &mut UiMain, _msgs: &MsgBuf, _t_now: u64) {}
+            fn on_tick(&mut self, _ui: &mut UiMain, _t_now: u64) {}
+            fn on_presented(&mut self, _ui: &mut UiMain, _presented: u64) {}
+            fn on_frame(&mut self, _ui: &mut UiMain, _presented: u64, _t_now: u64) {}
+            fn extra_deadline(&mut self) -> Option<u64> {
+                None
+            }
+        }
+        let mut h = DefaultHost;
+        let ev = gp::PointerEvent {
+            phase: gp::PHASE_DOWN,
+            device_id: gp::DEV_POINTER,
+            buttons: 0,
+            flags: 0,
+            pointer_id: 0,
+            timestamp_ns: 0,
+            x: 10,
+            y: 20,
+            pressure: 0,
+            contact_major: 0,
+            contact_minor: 0,
+            history: [gp::Sample { timestamp_ns: 0, x: 0, y: 0 }; gp::INPUT_SAMPLES_MAX - 1],
+            history_len: 0,
+        };
+        assert!(!h.on_pointer_frame(&ev));
+        assert!(!h.on_key_frame(&ev));
+        assert!(!h.drop_frame_on_busy(), "缺省不丢帧：步进重试到帽的旧口径");
+        assert!(!h.ink_surface(), "default hook submits opaque surface");
+        assert_eq!(submit_surface_id(0xFFFF, false), 0xFFFF);
+        assert_eq!(submit_surface_id(0xFFFF, true), INK_SURFACE_ID);
+        assert_eq!(INK_SURFACE_ID, 0xFFFE);
+        // 30Hz pace beat skips opaque heavy frames inside the 33ms window, never SysInk band frames.
+        let px_1080 = 1920u64 * 1080;
+        let last = 1_000_000_000u64;
+        assert!(should_pace_beat(false, false, false, last, last + 5_000_000, px_1080));
+        assert!(!should_pace_beat(false, true, false, last, last + 5_000_000, px_1080));
+        assert!(!should_pace_beat(true, false, false, last, last + 5_000_000, px_1080));
+        assert!(!should_pace_beat(false, false, true, last, last + 5_000_000, px_1080));
+        assert!(!should_pace_beat(false, false, false, last, last + SNAP_PAINT_MIN_NS, px_1080));
+        assert!(!should_pace_beat(false, false, false, last, last + 5_000_000, 800 * 600));
+        // 用户态固定位互不重叠（mmap VA 窗 [0x5000_0000,0x6000_0000) 内每 16MiB 一格——
+        // 撞位的实抓见 INK_FRAME_VA 文档）：帧缓冲 +16MiB、壁纸缓存 +32MiB、字库 +64MiB、墨面 +96MiB。
+        assert_eq!(INK_FRAME_VA, 0x5600_0000);
+        assert_eq!(FRAME_VA, 0x5100_0000);
+        assert_ne!(INK_FRAME_VA, FRAME_VA);
+        assert_ne!(INK_FRAME_VA, 0x5200_0000, "ink VA must not overlap launcher wallcache");
+        assert_ne!(INK_FRAME_VA, 0x5300_0000);
+        assert_ne!(INK_FRAME_VA, 0x5400_0000, "ink VA must not overlap the system font gift");
+        assert_ne!(INK_FRAME_VA, 0x5500_0000, "ink VA must not overlap launcher blur cache");
+        assert_ne!(INK_FRAME_VA, 0x5700_0000, "ink VA must not overlap launcher thumb cache");
+        assert!(INK_FRAME_VA % 0x0100_0000 == 0 && INK_FRAME_VA < 0x6000_0000);
+        let mut out = [7 as Handle; EXTRA_WAKE_MAX];
+        assert_eq!(h.extra_wake_handles(&mut out), 0);
+        assert_eq!(out, [7 as Handle; EXTRA_WAKE_MAX], "默认实现不写窗");
+        // 缺省钩子下的去向：指针 Push、键盘 OnKey。
+        assert_eq!(input_dispatch(ev.device_id == gp::DEV_KEYBOARD, h.on_pointer_frame(&ev)), InputAction::Push);
+        let mut key = ev;
+        key.device_id = gp::DEV_KEYBOARD;
+        assert_eq!(input_dispatch(key.device_id == gp::DEV_KEYBOARD, h.on_key_frame(&key)), InputAction::OnKey);
+        // 等待集容量：固定三项 + 额外帽 ≤ 内核 wait_many 的 16 项上限。
+        assert!(3 + EXTRA_WAKE_MAX <= 16);
+        // 写窗与活应用名额同值（启动器 feeder 表帽 6）——写窗小于名额时多出的应用进不了并等集。
+        assert_eq!(EXTRA_WAKE_MAX, 6);
     }
 }

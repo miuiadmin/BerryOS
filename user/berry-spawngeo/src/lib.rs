@@ -95,3 +95,89 @@ pub struct SpawnGeoOk {
     /// 栈带末端 = base + len + 保护页 + 栈幅（调用方栈映射上界）。
     pub stack_end: u64,
 }
+
+/// 先触页的页几何（GUI 根修第二轮，自 berry-exec `prefault_pages` 外迁的
+/// 纯面）：对 `[addr, addr+len)` 跨的**每一页**——首字节所在页到末字节所在
+/// 页——按地址升序各调一次 `touch(page_addr)`。按窗的实际地址范围逐页走，
+/// 不从缓冲起点切块：不对齐的 4096 字节窗跨两页，两页都要触（内核
+/// `copy_to_user` 以 `access_ok` 逐页走查、缺叶即拒且不替用户态缺页；只触
+/// 首字节所在页时第二页仍缺叶，第一次被内核写仍 -EFAULT）。`len == 0` 或
+/// `addr+len` 进位 = 不触任何页（空窗/野值无缺页面）。
+pub fn prefault_each_page(addr: usize, len: usize, mut touch: impl FnMut(usize)) {
+    let ps = PAGE_SIZE as usize;
+    if len == 0 {
+        return;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return;
+    };
+    let Some(ceil) = end.checked_add(ps - 1) else {
+        return;
+    };
+    // 末字节所在页的下一页起点（左闭右开）；end 恰页对齐时不再多算一页。
+    let last_end = ceil & !(ps - 1);
+    let mut pa = addr & !(ps - 1);
+    while pa < last_end {
+        touch(pa);
+        pa += ps;
+    }
+}
+
+/// 只读形的单页先触：挥发读一次页首字节（不改内存）。给**交给内核去读**
+/// 的源页用——读一次即走缺页供给，源页只需有可读叶（.rodata 页写不得）。
+pub fn read_touch(pa: usize) {
+    // SAFETY: pa 由 prefault_each_page 按调用方缓冲的地址范围算出（窗内某页的
+    // 页首）；挥发读不改内存。
+    unsafe {
+        core::ptr::read_volatile(pa as *const u8);
+    }
+}
+
+/// 只读形的先触页：对 `[addr, addr+len)` 跨的每一页 [`read_touch`] 一次（页
+/// 几何同 [`prefault_each_page`]）。内核 `copy_from_user` 同样以 `access_ok`
+/// 走查、缺叶即拒；空窗/野值不触任何页。
+pub fn prefault_read_each_page(addr: usize, len: usize) {
+    prefault_each_page(addr, len, read_touch);
+}
+
+/// 交给内核去读的源缓冲集（berry-exec `SpawnSpec` 的源字段镜像——berry-exec
+/// 解包 SpawnSpec 后装成本结构交 [`prefault_sources`]）：内核从这些缓冲
+/// `copy_from_user` 之前逐页先触。
+#[derive(Debug, Clone, Copy)]
+pub struct SpawnSources<'a> {
+    /// argv0（cpio 名）。
+    pub name: &'a [u8],
+    /// argv[1..] 各参。
+    pub args: &'a [&'a [u8]],
+    /// 导出环境变量各串（KEY=VALUE）。
+    pub env: &'a [&'a [u8]],
+    /// stdin 喂料（feeder 模型；None = 无）。
+    pub stdin_feed: Option<&'a [u8]>,
+}
+
+/// 源缓冲集的先触页枚举：按 name → args[0..] → env[0..] → stdin_feed 的序，
+/// 对每一片跨的每一页调一次 `touch(page_addr)`；返回触过的页数（空片零页）。
+/// 页几何单源 [`prefault_each_page`]；`touch` 由调用方给（berry-exec 传挥发
+/// 读形的页闭包，host 测试传记录闭包）。
+pub fn prefault_sources(src: &SpawnSources<'_>, mut touch: impl FnMut(usize)) -> usize {
+    fn one(b: &[u8], touch: &mut dyn FnMut(usize)) -> usize {
+        let mut n = 0usize;
+        prefault_each_page(b.as_ptr() as usize, b.len(), |pa| {
+            touch(pa);
+            n += 1;
+        });
+        n
+    }
+    let t: &mut dyn FnMut(usize) = &mut touch;
+    let mut n = one(src.name, t);
+    for a in src.args {
+        n += one(a, t);
+    }
+    for e in src.env {
+        n += one(e, t);
+    }
+    if let Some(f) = src.stdin_feed {
+        n += one(f, t);
+    }
+    n
+}

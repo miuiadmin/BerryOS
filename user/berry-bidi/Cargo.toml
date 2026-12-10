@@ -1,0 +1,15 @@
+[package]
+name = "berry-bidi"
+version.workspace = true
+edition = "2021"
+# i18n-a11y §二 条款 2 双向算法核首刀（.agents/plans/i18n-a11y/design.md）：Unicode 双向算法
+# （UAX #9）的段落级纯函数实现——显式嵌入与方向控制、奇偶运行级、弱类型与中性类型解析、
+# 同级连续段的视觉重排；附 logical 模块（逻辑边到物理左右的解析与水平镜像）。家族形态照
+# berry-aiproto：`cfg_attr(not(test), no_std)`，零 unsafe、零依赖、零 IO、零分配——字符属性
+# 经 `PropSource` 闭包注入（数据面另见 berry-ucd），结果写进调用方递来的数组。验收 = 官方
+# BidiTest.txt 与 BidiCharacterTest.txt 全过（tests/conformance.rs，从入库原包里读）。
+# host 测试经 justfile test-host 显式行跑。
+description = "BerryOS Unicode bidirectional algorithm (UAX #9): pure no_std paragraph-level implementation with logical-direction helpers"
+license = "Apache-2.0"
+
+[dependencies]

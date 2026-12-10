@@ -10,9 +10,10 @@ path = "src/main.rs"
 
 [dependencies]
 berry-hal-aarch64 = { path = "../arch/aarch64" }
-# boot splash verbose 形字形单源（user/berry-fbcon：no_std 纯函数 crate——
-# 8×16 自绘点阵，guifbd 同源共享；跨工作区 path 依赖 = 仓内先例）。
-berry-fbcon = { path = "../user/berry-fbcon" }
+# 开机双模式（2026-11-30）：ktest 形内核自画的版式与绘制器单源（user/berry-bootprogress：
+# no_std 纯函数 crate，全 GPR 指令、零堆——装载器第 0 帧与 guifbd 开机面同一份代码；
+# 跨工作区 path 依赖 = 仓内先例。verbose 形字形的 berry-fbcon 依赖随镜像路径退役）。
+berry-bootprogress = { path = "../user/berry-bootprogress" }
 # W3-Q106：vDSO 数据页布局与换算单源（user/berry-vdsoface——先例同
 # berry-fbcon 跨工作区 path；消费 = 本 crate vdso.rs 建页 + berry-sys
 # fast path 同源镜像）。
@@ -107,6 +108,11 @@ berry-dmface = { path = "../dmface" }
 # 本 crate telemetry.rs 原子表/回调物理臂留壳。
 
 berry-billface = { path = "../billface" }
+
+# W3-Q141：回收排水面判定律单源（host 钉板——HT_DRAINQ 分块 LIFO 条数律/
+# 容量律/溢出同步回退 + loud 防风暴）；本 crate process.rs
+# defer_ht_drain/ht_drain_flush 机械壳消费即唯一事实源。
+berry-reapface = { path = "../reapface" }
 
 [features]
 # G3-3 lockdep：`cargo build --features lockdep` 出检测镜像（smoke-lockdep 面

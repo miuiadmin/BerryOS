@@ -1,0 +1,224 @@
+1BerryOS boot 0.2.0 (v0.2.0-2730-gacb9d6dcc-dirty rustc1.97.0 dbg)
+KVA ok
+RTC ok epoch=1795954737
+PSCI susp=0 (EFI handoff)
+HANDOFF ok ver=3
+DISP defer 1088x1920@60
+MMAP ok segs=37 pages=25443
+ramfb: select=37 size=28
+DISP ok 1088x1920@60
+FB ok 1088x1920 fmt=1 stride=4352 fb=0000000040800000
+ROOTFS ok src=handoff bytes=48513024 vols=1
+DEMO gate off
+[band] it_driver intent=2 q_ns=10000000 w=256..1024
+[band] it_mid intent=4 q_ns=40000000 w=1..64
+[band] it_sinkA intent=3 q_ns=20000000 w=64..512
+[band] it_sinkB intent=3 q_ns=20000000 w=64..512
+[band] it_slow intent=4 q_ns=40000000 w=1..64
+ROOTFS vmo=0000000000010002
+VIRTIO vmo=0000000000010004
+FB vmo=0x10005 pages=2040
+SMP: skip (EFI handoff boot)
+F FAST ok
+  rt_ticks=51 ref_cyc=2125 hits=128 miss=136 direct=128 ckpt=1426
+TAGTAB ok
+DPG ok
+DPG dm=1
+eco: berry-power up
+eco: berry-thermal up
+eco: VER ok v0.2.0-2730-gacb9d6dcc-dirty lvl 1
+SCHED picks i:UNSPEC=271 LATCRIT=0 INTERACTIVE=0 UTILITY=0 BACKGROUND=0 MAINT=0
+Tintent: hop cap (recv)
+tele: sw total=288 span=64 y=0 p=18 e=4 b=42
+tele: wake total=136 span=64 sig=60 tmo=4
+tele: billing cross=0 freeze=0/busy=0/thaw=0
+tele: intent_tally u0=264 u2=3/3 u3=1 u4=1 borrowed=3 infl=5 hop_cap=1 bud_cap=0
+  policy: reject w=+200 -> clamp +64 (envelope +-64)
+vnet: net absent — deviceless serve (ST_NODEV)
+FBW ok w=1088 h=1920 cells=136x120
+K BLOCK ok
+intent: hop budget cap (send)
+intent: chain budget cap (recv)
+J AIDEMO ok: rt1=131 rt2=116 min1=103 min2=87 clamp=64
+vblk: 分区表解析 bad MBR signature (0x55AA) at LBA0（按整盘服务）
+VBLK ok cap=2048 slot=31
+FB ok vgpu slot=28 pmode=1280x800
+FBSERVE ok
+gui-wmd: up
+gui-inputd: up slot=30 q=64x8B cal=x[0,32767) y[0,32767) kb=slot 29
+WMSUB ok
+guifbd: tbl v=a1000001 n=0 fg=0 desk=0 sb=0 bands=[3F:0,1785+1088+135 ]
+gui-inputd: wm 快照 v=2701131777 窗=0 域=1088x1920
+gui-wmd: win + id=1 layer=0 1088x1920+0+0
+guifbd: tbl v=a1000002 n=1 fg=? desk=0 sb=0 bands=[3F:0,1785+1088+135 ]
+guifbd: tbl e id=1 L=0 f=11 z=0 xywh=0,0+1088+1920
+guifbd: tbl v=a1000003 n=1 fg=? desk=0 sb=0 bands=[3F:0,1785+1088+135 ]
+guifbd: tbl e id=1 L=0 f=11 z=0 xywh=0,0+1088+1920
+WM ok
+berry-power: skeleton dry-run applied=4 rejected=0 acks=4 util=43@k cap=400000kHz@src1 chg=2400mA(r2;compat 50pct@4800000uah) freq req=41992khz eff=41992khz
+berry-power: policy4 place=2 freq=41992khz(pm) wd=-16 epp=eff key=18446743525175884800 st=0 bd=0 gn=1 auth=65540
+VGPU2 reap ns=26500 k=2
+VGPU2 rect k=2 env=1088x825+0+960 r=429‰
+guifbd: F sid=0 cls=AppCompat full=0 k=2 r0=0,960+1088+480 own=0 occ=0 o0=0,0+0+0 nt=2 ft0=0,960+1088+480 px=897600 rp=0 vg=2 smp=7/7 bp=0
+GFXF ok n=7
+gfx: caps model=0 n=9 cur=60
+gfx: vb3 seq=2 ts=6009292459 refresh=16666667
+PANELARB sw hz=120 src=boost
+gfx: arb1 hz=120
+I PI ok
+I INTENT ok
+PANELARB sw hz=30 src=dwell
+gfx: arb2 hz=30
+PANELARB stop
+PANELARB resume
+PANELARB sw hz=120 src=vote
+gfx: arb3 hz=120
+PANELARB sw hz=30 src=dwell
+PANELARB sw hz=120 src=vote
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+gfx: k4a hz=120
+SCHED picks i:UNSPEC=2380 LATCRIT=0 INTERACTIVE=2 UTILITY=3 BACKGROUND=2 MAINT=0 | band2 picks=2 rt=0cy band3 picks=3 rt=0cy band4 picks=2 rt=0cy
+PANELARB sw hz=60 src=dwell
+gfx: k4t p99=0ns miss=0 n=100
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+PANELARB lfc k=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+gfx: k4s n=17 bad=0
+SCHED picks i:UNSPEC=5515 LATCRIT=0 INTERACTIVE=2 UTILITY=3 BACKGROUND=2 MAINT=0 | band2 picks=2 rt=0cy band3 picks=3 rt=0cy band4 picks=2 rt=0cy
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+guifbd: p2 squash token=22
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+SCHED picks i:UNSPEC=6529 LATCRIT=0 INTERACTIVE=2 UTILITY=3 BACKGROUND=2 MAINT=0 | band2 picks=2 rt=0cy band3 picks=3 rt=0cy band4 picks=2 rt=0cy
+gui-inputd: wm WAIT 安静段（15s 无应答）——重发一次探测（桌面静止时属常态）
+guifbd: F sid=ffffffff cls=InternalRefresh full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,0+1088+1920 px=2088960 rp=0 vg=1 smp=7/7 bp=0
+P5C ok latch=22600061000
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+gfx: k6p n=4
+PANELARB sw hz=240 src=vote
+gfx: k6h hz=240 p99=0ns miss=0
+PANELARB sw hz=480 src=vote
+gfx: k6h hz=480 p99=0ns miss=5
+guifbd: F sid=ffffffff cls=InternalRefresh full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,0+1088+1920 px=2088960 rp=0 vg=1 smp=7/7 bp=0
+PANELARB stop
+PANELARB resume
+guifbd: F sid=0 cls=AppCompat full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,117+1088+1668 px=1814784 rp=0 vg=1 smp=7/7 bp=0
+GFX ok
+gui-wmd: win - id=1
+guifbd: tbl v=a1000004 n=0 fg=0 desk=0 sb=0 bands=[3F:0,1785+1088+135 ]
+BLKD ok n=512
+CBOX ok n=0
+LAUNCH v=1 wmax=15 1088x1920 input=65545
+gui-wmd: win + id=2 layer=1 1088x117+0+0
+gui-wmd: win + id=3 layer=0 1088x1803+0+117
+guifbd: tbl v=a1000005 n=1 fg=0 desk=0 sb=2 bands=[0W:0,0+1088+117 3F:0,1785+1088+135 ]
+guifbd: tbl e id=2 L=1 f=111 z=0 xywh=0,0+1088+117
+gui-wmd: win + id=4 layer=1 1088x135+0+1785
+guifbd: tbl v=a1000006 n=2 fg=0 desk=3 sb=2 bands=[0W:0,0+1088+117 3F:0,1785+1088+135 ]
+guifbd: tbl e id=2 L=1 f=101 z=0 xywh=0,0+1088+117
+guifbd: tbl e id=3 L=0 f=111 z=0 xywh=0,117+1088+1803
+guifbd: tbl v=a1000007 n=3 fg=0 desk=3 sb=2 bands=[0W:0,0+1088+117 1W:0,1785+1088+135 ]
+guifbd: tbl e id=2 L=1 f=101 z=0 xywh=0,0+1088+117
+guifbd: tbl e id=3 L=0 f=101 z=0 xywh=0,117+1088+1668
+guifbd: tbl e id=4 L=1 f=111 z=0 xywh=0,1785+1088+135
+guifbd: tbl v=a1000008 n=3 fg=0 desk=3 sb=2 bands=[0W:0,0+1088+117 1W:0,1785+1088+135 ]
+guifbd: tbl e id=2 L=1 f=101 z=0 xywh=0,0+1088+117
+guifbd: tbl e id=3 L=0 f=111 z=0 xywh=0,117+1088+1668
+guifbd: tbl e id=4 L=1 f=101 z=0 xywh=0,1785+1088+135
+FILE ok
+STD ok: sum=5050 heap_use=17 argc=1 in=64
+STD err ok
+EXIT ok
+U1 ok
+devmgr: 4 devices: [slot 28] gpu → guifbd ✓, [slot 29] input → gui-inputd ✓, [slot 30] input → gui-inputd ✓, [slot 31] blk → vblk ✓
+ECO ok
+
+X6 pg=165 sw=101
+rootfs hello
+HEXYL ok
+
+X6 pg=165 sw=101
+┌────────┬─────────────────────────┬─────────────────────────┬────────┬────────┐
+│00000000│ 00 01 02 03 04 05 06 07 ┊ 08 09 0a 0b 0c 0d 0e 0f │⋄•••••••┊•__•__••│
+│00000010│ 10 11 12 13 14 15 16 17 ┊ 18 19 1a 1b 1c 1d 1e 1f │••••••••┊••••••••│
+│00000020│ 20 21 22 23 24 25 26 27 ┊ 28 29 2a 2b 2c 2d 2e 2f │ !"#$%&'┊()*+,-./│
+│00000030│ 30 31 32 33 34 35 36 37 ┊ 38 39 3a 3b 3c 3d 3e 3f │01234567┊89:;<=>?│
+│00000040│ 40 41 42 43 44 45 46 47 ┊ 48 49 4a 4b 4c 4d 4e 4f │@ABCDEFG┊HIJKLMNO│
+│00000050│ 50 51 52 53 54 55 56 57 ┊ 58 59 5a 5b 5c 5d 5e 5f │PQRSTUVW┊XYZ[\]^_│
+│00000060│ 60 61 62 63 64 65 66 67 ┊ 68 69 6a 6b 6c 6d 6e 6f │`abcdefg┊hijklmno│
+│00000070│ 70 71 72 73 74 75 76 77 ┊ 78 79 7a 7b 7c 7d 7e 7f │pqrstuvw┊xyz{|}~•│
+│00000080│ 80 81 82 83 84 85 86 87 ┊ 88 89 8a 8b 8c 8d 8e 8f │××××××××┊××××××××│
+│00000090│ 90 91 92 93 94 95 96 97 ┊ 98 99 9a 9b 9c 9d 9e 9f │××××××××┊××××××××│
+│000000a0│ a0 a1 a2 a3 a4 a5 a6 a7 ┊ a8 a9 aa ab ac ad ae af │××××××××┊××××××××│
+│000000b0│ b0 b1 b2 b3 b4 b5 b6 b7 ┊ b8 b9 ba bb bc bd be bf │××××××××┊××××××××│
+│000000c0│ c0 c1 c2 c3 c4 c5 c6 c7 ┊ c8 c9 ca cb cc cd ce cf │××××××××┊××××××××│
+│000000d0│ d0 d1 d2 d3 d4 d5 d6 d7 ┊ d8 d9 da db dc dd de df │××××××××┊××××××××│
+│000000e0│ e0 e1 e2 e3 e4 e5 e6 e7 ┊ e8 e9 ea eb ec ed ee ef │××××××××┊××××××××│
+│000000f0│ f0 f1 f2 f3 f4 f5 f6 f7 ┊ f8 f9 fa fb fc fd fe ff │××××××××┊××××××××│
+└────────┴─────────────────────────┴─────────────────────────┴────────┴────────┘
+VIRTIO ok did=2 ven=0x554d4551 slot=31
+app APPDEMO gui deferred
+eco: app APPQUIET it 04
+app BROWSER gui deferred
+app CAMERA gui deferred
+app CONTACTS gui deferred
+app FILES gui deferred
+app MMS gui deferred
+app PHOTOS gui deferred
+app SETTINGS gui deferred
+app TERMINAL gui deferred
+APP ok n=10
+APPUI ok n=9
+SCHED picks i:UNSPEC=11606 LATCRIT=0 INTERACTIVE=2 UTILITY=3 BACKGROUND=3 MAINT=0 | band2 picks=2 rt=0cy band3 picks=3 rt=0cy band4 picks=3 rt=0cy
+SCHED picks i:UNSPEC=11638 LATCRIT=0 INTERACTIVE=2 UTILITY=3 BACKGROUND=3 MAINT=0 | band2 picks=2 rt=0cy band3 picks=3 rt=0cy band4 picks=3 rt=0cy
+app apptomb up c=0
+FROZEN ok n=1
+WAKE ok n=1
+apptomb beat c=1
+apptomb saved
+apptomb restored n=0
+apptomb beat c=3
+TOMB ok n=1
+
+X6 pg=218 sw=156
+BSH ok
+eco: dns rpc
+eco: tcps reply
+PIPE ok n=6419
+bsh: fs selftest: rw64 not found
+eco: ps roster
+SCHED picks i:UNSPEC=12250 LATCRIT=0 INTERACTIVE=2 UTILITY=3 BACKGROUND=3 MAINT=0 | band2 picks=2 rt=0cy band3 picks=3 rt=0cy band4 picks=3 rt=0cy
+BC ok
+THR ok
+FRZ ok n=2
+DPGP ok
+DPGS ok n=4
+DPGN ok n=4
+eco: pressure p1
+launcher: vector font ok bytes=1609220
+launcher: clock 12:19 utc (realtime)
+launcher: route on
+launcher: table subscribed
+PANEL ok hz=480 ns=2083333
+launcher: input poll armed h=65545
+BANDC ok
+BANDR ok n=1088
+guifbd: F sid=ffff cls=SysFace full=1 k=1 r0=0,0+1088+1920 own=0 occ=0 o0=0,0+0+0 nt=1 ft0=0,0+1088+1920 px=2088960 rp=0 vg=1 smp=7/7 bp=0
+PANELARB stop
+launcher: telem f=1 w=2 i=1 d=1 s=0 j=1
+LAUNCH ok

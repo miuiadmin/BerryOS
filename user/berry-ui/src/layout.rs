@@ -17,8 +17,9 @@
 //!   为 §6 冻结面（树走查自根，空闲槽不在链上天然跳过——签名保留）。
 
 use crate::damage::{i64_to_i32_sat, u32_to_i32_sat, u64_to_u32_sat, DamageSet, RectI};
-use crate::desc::{Orientation, Props, ViewKind};
+use crate::desc::{NodeId, Orientation, Props, ViewKind};
 use crate::metrics::{IconSource, TextMetrics};
+use crate::symbols::SymbolPack;
 use crate::Node;
 
 /// 布局产出统计（§6 冻结字段）：`measured` = 重测内在尺寸的节点数
@@ -65,6 +66,17 @@ pub(crate) fn dmg_clip_add(damage: &mut DamageSet, r: &RectI, vp: &RectI) {
     }
 }
 
+/// 根的内容落位（2026-12-03 系统栏与安全区契约）：根的子默认落在安全区之内——原点挪到
+/// `(left, top)`、可用域减去四边；`bleed` 里的子拿到整幅（栏的背景要铺到物理边的那一类）。
+/// 四边全零且 `bleed` 为空时与旧摆位逐值相同。
+pub(crate) struct RootGuide<'a> {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub bleed: &'a [NodeId],
+}
+
 /// 布局主入口（§6 冻结签名 + GUI-6 扩展三参）：脏子树重排、新界进
 /// damage。
 ///
@@ -73,7 +85,10 @@ pub(crate) fn dmg_clip_add(damage: &mut DamageSet, r: &RectI, vp: &RectI) {
 /// 侧先行入账）。`tm`/`icons` = D28 供给（Text 臂经 `tm.measure` 走缝
 /// ——Monospace 逐位复刻现状；icons 段C Image/Icon 叶 dims 消费，本段
 /// 占位）；`cs` = D9 约束档，v1 只接 Viewport（其余三档 debug_assert
-/// loud 后按 Viewport 处理——案 1 v2 接实现）。
+/// loud 后按 Viewport 处理——案 1 v2 接实现）；`density` = 组件密度
+/// （[`crate::Ui::set_density`]——组件 kind 的固定几何与标签字号档乘它；
+/// 1 = 老行为逐值零漂移）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn relayout(
     nodes: &mut [Option<Node>],
     vp_w: u32,
@@ -82,7 +97,12 @@ pub(crate) fn relayout(
     freed: &[u32],
     tm: &dyn TextMetrics,
     icons: &dyn IconSource,
+    symbols: Option<SymbolPack<'static>>,
     cs: Constraints,
+    density: crate::Density,
+    font_scale: u16,
+    flex: &[(NodeId, u32)],
+    guide: &RootGuide,
 ) -> LayoutStat {
     let _ = freed;
     if !matches!(cs, Constraints::Viewport) {
@@ -115,7 +135,7 @@ pub(crate) fn relayout(
         changed: [false; CAP],
         measured: 0,
     };
-    measure(nodes, root, vp_w, vp_h, tm, icons, &mut mctx, oversize, 0);
+    measure(nodes, root, vp_w, vp_h, tm, icons, symbols, &mut mctx, oversize, 0, density, font_scale, flex);
     if oversize {
         // 病态巨 arena：位图覆盖不住的槽全部按「已重测」保守处理
         for b in mctx.recomputed.iter_mut() {
@@ -142,12 +162,17 @@ pub(crate) fn relayout(
         u32_to_i32_sat(vp_w),
         u32_to_i32_sat(vp_h),
         false,
+        FlexAxis::None,
         &mctx.recomputed,
         &old_abs,
         &vp_rect,
         damage,
         &mut placed,
         0,
+        density,
+        font_scale,
+        flex,
+        guide,
     );
     LayoutStat { measured: mctx.measured, placed }
 }
@@ -163,6 +188,7 @@ struct MeasCtx {
 /// 后序测量：节点重测 iff（layout_dirty ∨ 任一子受影响 ∨ oversize）。
 /// 返回「本子树受影响」——祖先聚合链据此重测。layout_dirty 在重测时
 /// 清位（消费语义——下次 relayout 不再重复计入）。
+#[allow(clippy::too_many_arguments)]
 fn measure(
     nodes: &mut [Option<Node>],
     slot: u32,
@@ -170,9 +196,13 @@ fn measure(
     vp_h: u32,
     tm: &dyn TextMetrics,
     icons: &dyn IconSource,
+    symbols: Option<SymbolPack<'static>>,
     mctx: &mut MeasCtx,
     oversize: bool,
     hops: u32,
+    density: crate::Density,
+    font_scale: u16,
+    flex: &[(NodeId, u32)],
 ) -> bool {
     if hops as usize > nodes.len() {
         return false; // 父/子链环防御
@@ -190,14 +220,15 @@ fn measure(
         guard += 1;
         let Some(c) = nodes.get(cur as usize).and_then(|o| o.as_ref()) else { break };
         let next = c.next_sib;
-        child_affected |= measure(nodes, cur, vp_w, vp_h, tm, icons, mctx, oversize, hops + 1);
+        child_affected |=
+            measure(nodes, cur, vp_w, vp_h, tm, icons, symbols, mctx, oversize, hops + 1, density, font_scale, flex);
         cur = next;
     }
     let dirty = nodes[idx].as_ref().map(|n| n.layout_dirty).unwrap_or(false);
     if !dirty && !child_affected && !oversize {
         return false; // 全缓存命中
     }
-    let (w, h) = intrinsic(nodes, idx, vp_w, vp_h, tm, icons);
+    let (w, h) = intrinsic(nodes, idx, vp_w, vp_h, tm, icons, symbols, density, font_scale, flex);
     let n = nodes[idx].as_mut().unwrap();
     let changed = n.meas_w != w || n.meas_h != h;
     n.meas_w = w;
@@ -227,6 +258,12 @@ fn measure(
 /// `len × cell_w` 现状，换件面 = GUI-2 增件⑧）；Image/Icon 叶经
 /// `icons.dims`（§4.3）。Col/Row/Grid 的 w/h Some 折入内在（§4.1 定尺寸
 /// 覆盖一切——父游标推进/聚合/Start·Center 自身_extent 单源用 meas）。
+///
+/// `density` = 组件密度（[`crate::Ui::set_density`]）：组件 kind 的 v1 几何常量
+/// 都是密度 1 的像素，这里经 [`crate::vp`] 乘上去；标签宽按
+/// `label_tier(density)` 量（点阵供件下 = 字节数 × `label_font(density).cell_w()`，
+/// 与 paint 落笔同源）。Text/Rect/容器 props 的 w/h/字号是应用给的，不乘。
+#[allow(clippy::too_many_arguments)]
 fn intrinsic(
     nodes: &[Option<Node>],
     idx: usize,
@@ -234,7 +271,43 @@ fn intrinsic(
     vp_h: u32,
     tm: &dyn TextMetrics,
     icons: &dyn IconSource,
+    symbols: Option<SymbolPack<'static>>,
+    density: crate::Density,
+    font_scale: u16,
+    flex: &[(NodeId, u32)],
 ) -> (u32, u32) {
+    use crate::vp;
+    let tier = crate::label_tier(density);
+    // 组件标签的有效字号与行框（默认比例下就是改前的 em 与行框取值）。
+    let label_em = crate::label_text_em(density, font_scale);
+    let label_w = |bytes: &[u8]| -> u32 {
+        if label_em.em > 0 {
+            tm.measure_px(bytes, label_em.em).0
+        } else {
+            tm.measure(bytes, tier).0
+        }
+    };
+    let label_h = |bytes: &[u8]| -> u32 {
+        if font_scale == crate::tokens::FONT_SCALE_DEFAULT {
+            if label_em.em > 0 {
+                tm.measure_px(bytes, label_em.em).1
+            } else {
+                tm.measure(bytes, tier).1
+            }
+        } else {
+            // 比例不是 1000：行框由供件按有效字号定——引擎在位取字格高乘比例，点阵兜底取最近档的字格高。
+            tm.measure_em(bytes, label_em).1
+        }
+    };
+    // 容器随字号长：默认比例下就是设计高（逐值同改前，不受取整影响）；比例变大后随字号的
+    // 内容更高时取内容高，文字不溢出（组件包 `shell::fit_h` 同律）。
+    let fit_h = |base: u32, content: u32| -> u32 {
+        if font_scale == crate::tokens::FONT_SCALE_DEFAULT {
+            base
+        } else {
+            base.max(content)
+        }
+    };
     let n = match nodes[idx].as_ref() {
         Some(n) => n,
         None => return (0, 0),
@@ -243,24 +316,38 @@ fn intrinsic(
         Props::Root => (vp_w, vp_h),
         Props::Rect(p) => (p.w.unwrap_or(0), p.h.unwrap_or(0)),
         Props::Text(p) => {
-            tm.measure(p.text.as_bytes(), crate::desc::scale_to_u8(p.style.scale))
+            let bytes = p.text.as_bytes();
+            if p.style.px_size == 0 {
+                if font_scale == crate::tokens::FONT_SCALE_DEFAULT {
+                    // 默认比例的四档文字：旧路径（逐像素零漂移）。
+                    tm.measure(bytes, crate::desc::scale_to_u8(p.style.scale))
+                } else {
+                    // 四档文字在用户比例下：em、字格高、基线同乘比例，行框不会在比例一变时跳。
+                    let em = crate::metrics::TextEm::tier(p.style.scale, font_scale);
+                    tm.measure_em(bytes, em)
+                }
+            } else {
+                // 连续像素字号：em 乘比例，行框按 em 推。
+                let em = crate::text_px_scaled(p.style.scale, p.style.px_size, font_scale);
+                tm.measure_px(bytes, em)
+            }
         }
         Props::Col(p) => {
-            let (w, mut h, k) = child_agg(nodes, n.first_child, true);
+            let (w, mut h, k) = child_agg(nodes, n.first_child, true, flex);
             h = h.saturating_add(p.gap as u64 * k.saturating_sub(1).max(0) as u64);
             let w = p.w.map(|v| v as u64).unwrap_or(w);
             let h = p.h.map(|v| v as u64).unwrap_or(h);
             (u64_to_u32_sat(w), u64_to_u32_sat(h))
         }
         Props::Row(p) => {
-            let (mut w, h, k) = child_agg(nodes, n.first_child, false);
+            let (mut w, h, k) = child_agg(nodes, n.first_child, false, flex);
             w = w.saturating_add(p.gap as u64 * k.saturating_sub(1).max(0) as u64);
             let w = p.w.map(|v| v as u64).unwrap_or(w);
             let h = p.h.map(|v| v as u64).unwrap_or(h);
             (u64_to_u32_sat(w), u64_to_u32_sat(h))
         }
         Props::Pad(p) => {
-            let (mut w, mut h, _) = child_agg(nodes, n.first_child, true);
+            let (mut w, mut h, _) = child_agg(nodes, n.first_child, true, &[]);
             let both = 2u64.saturating_mul(p.all as u64);
             w = w.saturating_add(both);
             h = h.saturating_add(both);
@@ -312,23 +399,26 @@ fn intrinsic(
             let h = p.h.map(|v| v as u64).unwrap_or(h);
             (u64_to_u32_sat(w), u64_to_u32_sat(h))
         }
-        Props::Image(p) => icon_dims(icons, p.res, p.w, p.h),
-        Props::Icon(p) => icon_dims(icons, p.id, p.w, p.h),
+        Props::Image(p) => icon_dims(icons, symbols, p.res, p.w, p.h, false),
+        Props::Icon(p) => icon_dims(icons, symbols, p.id, p.w, p.h, true),
         // 组件七件的 Phase 2 首批（Button/Toggle/Slider/Progress——本刀）：
         // 内在型叶（Text 同列），固定值起步（几何常量单源 crate::——
         // lib.rs「组件四件 v1 几何常量」块）。Button 宽 = 标签字节长 ×
         // 8（S8x16 档 cell_w——与 paint 渲染推进同值）+ 32 水平留白、下
         // 限 64、恒高 48（触摸最小可点区）；Toggle 52×32 标准开关；
-        // Slider 200×44 最小可拖区；Progress 200×8 线性进度条。
+        // Slider 200×44 最小可拖区；Progress 200×8 线性进度条。以上都是
+        // 密度 1 的像素——这里乘 `density`。
         Props::Button(p) => {
-            let w = (p.label.len as u64 * crate::BUTTON_CHAR_W as u64)
-                .saturating_add(crate::BUTTON_PAD_X as u64)
-                .max(crate::BUTTON_MIN_W as u64);
-            (u64_to_u32_sat(w), crate::BUTTON_H)
+            // 标签宽由度量供件量（点阵供件下 = 字节数 × 8，与 v1 逐值恒等；
+            // 矢量文字引擎下 = 真实排面宽——与 paint 落笔同源）；档位随密度。
+            let w = u64::from(label_w(p.label.as_bytes()))
+                .saturating_add(vp(crate::BUTTON_PAD_X, density) as u64)
+                .max(vp(crate::BUTTON_MIN_W, density) as u64);
+            (u64_to_u32_sat(w), vp(crate::BUTTON_H, density))
         }
-        Props::Toggle(_) => (crate::TOGGLE_W, crate::TOGGLE_H),
-        Props::Slider(_) => (crate::SLIDER_W, crate::SLIDER_H),
-        Props::Progress(_) => (crate::PROGRESS_W, crate::PROGRESS_H),
+        Props::Toggle(_) => (vp(crate::TOGGLE_W, density), vp(crate::TOGGLE_H, density)),
+        Props::Slider(_) => (vp(crate::SLIDER_W, density), vp(crate::SLIDER_H, density)),
+        Props::Progress(_) => (vp(crate::PROGRESS_W, density), vp(crate::PROGRESS_H, density)),
         // 波2 批 A（Tabs/Sbar/Badge/Scroll/List）：Tabs 内在 = 页签条高
         // 48 + 子聚合 max（子 = 内容区面板）；Sbar/Badge = 固定内在叶
         //（Badge count=0 且无圆点 = 隐藏 → 0×0 空绘）；Scroll/List =
@@ -337,22 +427,23 @@ fn intrinsic(
         //（place 面 z 叠放——Stack 同形；Σ 是批 A 半成品错源，多面板
         // 各异高时会虚高内容区）。
         Props::Tabs(_) => {
-            let (cw, _, _) = child_agg(nodes, n.first_child, true); // 宽取子 max
-            let (_, ch, _) = child_agg(nodes, n.first_child, false); // 高取子 max（z 叠放）
+            let (cw, _, _) = child_agg(nodes, n.first_child, true, &[]); // 宽取子 max
+            let (_, ch, _) = child_agg(nodes, n.first_child, false, &[]); // 高取子 max（z 叠放）
             (
-                u64_to_u32_sat(cw.max(crate::TABS_MIN_W as u64)),
-                u64_to_u32_sat(ch.saturating_add(crate::TABS_BAR_H as u64)),
+                u64_to_u32_sat(cw.max(vp(crate::TABS_MIN_W, density) as u64)),
+                u64_to_u32_sat(ch.saturating_add(vp(crate::TABS_BAR_H as u32, density) as u64)),
             )
         }
         Props::Sbar(p) => match p.orientation {
             // 第三批定稿：内在随走向互转（竖 4×200 / 横 200×4——批 A 的
             // 横定臂是半成品遗留，paint 两态渲染已在位）。
-            Orientation::Vertical => (crate::SBAR_THICK, crate::SBAR_LONG),
-            Orientation::Horizontal => (crate::SBAR_LONG, crate::SBAR_THICK),
+            Orientation::Vertical => (vp(crate::SBAR_THICK, density), vp(crate::SBAR_LONG, density)),
+            Orientation::Horizontal => (vp(crate::SBAR_LONG, density), vp(crate::SBAR_THICK, density)),
         },
         Props::Badge(p) => {
+            let dot = vp(crate::BADGE_DOT_D, density);
             if p.show_dot {
-                (crate::BADGE_DOT_D, crate::BADGE_DOT_D)
+                (dot, dot)
             } else if p.count == 0 {
                 (0, 0) // count=0 隐藏（desc.rs 语义）
             } else {
@@ -360,35 +451,37 @@ fn intrinsic(
                 //（1/2/3 位——>99 封顶显 99+ 是 paint 侧文案，位档此处
                 // 单源定宽；批 A 的固宽 32 是半成品遗留）。
                 let chars: u64 = if p.count > 99 { 3 } else if p.count >= 10 { 2 } else { 1 };
+                // 数字等宽（点阵恒 8；矢量字体下数字也是表宽），量一个 0 乘位数
+                //（档位随密度——密度 3 即 S24x48 的 24）。
                 (
                     u64_to_u32_sat(
-                        (chars * crate::BUTTON_CHAR_W as u64)
-                            .saturating_add(crate::BADGE_PAD_X as u64),
+                        (chars * u64::from(label_w(b"0")))
+                            .saturating_add(vp(crate::BADGE_PAD_X, density) as u64),
                     ),
-                    crate::BADGE_DOT_D,
+                    fit_h(dot, label_h(b"0")),
                 )
             }
         }
-        Props::Select(_) => (crate::SELECT_W, crate::BUTTON_H),
+        Props::Select(_) => (vp(crate::SELECT_W, density), vp(crate::BUTTON_H, density)),
         // 波2 批 D：Input 200×48 单行框；Edit 200×96 三行档；Canvas
         // 200×200 占位面（自绘协议挂后续刀——内在先定框）。
-        Props::Input(_) => (crate::INPUT_W, crate::INPUT_H),
-        Props::Edit(_) => (crate::EDIT_W, crate::EDIT_H),
-        Props::Canvas(_) => (crate::CANVAS_D, crate::CANVAS_D),
+        Props::Input(_) => (vp(crate::INPUT_W, density), vp(crate::INPUT_H, density)),
+        Props::Edit(_) => (vp(crate::EDIT_W, density), vp(crate::EDIT_H, density)),
+        Props::Canvas(_) => (vp(crate::CANVAS_D, density), vp(crate::CANVAS_D, density)),
         // 波2 批 E：DatePick/TimePick 固定内在（日期 96×48 / 时间 64×48
         // ——数字定宽显示）；Refresh/SwipeItem = 容器（内在随子聚合）。
         Props::Refresh(_) => {
-            let (cw, ch, _) = child_agg(nodes, n.first_child, true);
+            let (cw, ch, _) = child_agg(nodes, n.first_child, true, &[]);
             (u64_to_u32_sat(cw), u64_to_u32_sat(ch))
         }
-        Props::DatePick(_) => (96, 48),
-        Props::TimePick(_) => (64, 48),
+        Props::DatePick(_) => (vp(96, density), vp(48, density)),
+        Props::TimePick(_) => (vp(64, density), vp(48, density)),
         Props::Scroll(p) => {
-            let (cw, _, _) = child_agg(nodes, n.first_child, true);
+            let (cw, _, _) = child_agg(nodes, n.first_child, true, &[]);
             (u64_to_u32_sat(cw), p.content_height)
         }
         Props::List(p) => {
-            let (cw, _, _) = child_agg(nodes, n.first_child, true);
+            let (cw, _, _) = child_agg(nodes, n.first_child, true, &[]);
             let h = (p.item_count as u64).saturating_mul(p.item_height as u64);
             (u64_to_u32_sat(cw), u64_to_u32_sat(h))
         }
@@ -397,18 +490,19 @@ fn intrinsic(
         // lib.rs「组件七件 v1 几何常量」块）。Check/Radio 24×24 标准
         // 可点方框/圆、Step 120×36 三段（左减号+值+右加号）、Seg =
         // 段数×80 宽 36 高（u64 累计防段数×段宽溢出）。
-        Props::Check(_) => (crate::CHECK_W, crate::CHECK_H),
-        Props::Radio(_) => (crate::RADIO_W, crate::RADIO_H),
-        Props::Step(_) => (crate::STEP_W, crate::STEP_H),
+        Props::Check(_) => (vp(crate::CHECK_W, density), vp(crate::CHECK_H, density)),
+        Props::Radio(_) => (vp(crate::RADIO_W, density), vp(crate::RADIO_H, density)),
+        Props::Step(_) => (vp(crate::STEP_W, density), vp(crate::STEP_H, density)),
         Props::Seg(p) => {
-            let w = p.segment_count as u64 * crate::SEG_SEG_W as u64;
-            (u64_to_u32_sat(w), crate::SEG_H)
+            let w = p.segment_count as u64 * vp(crate::SEG_SEG_W, density) as u64;
+            (u64_to_u32_sat(w), vp(crate::SEG_H, density))
         }
         // 组件七件第二批之布局三件（Stack/Spacer/Divider——本刀）：
         // Stack = 子聚合 **max×max**（z 序叠层——与 Col/Row 的 Σ 聚合
         // 不同源：子全幅叠放时容器内在取最大子尺寸）；Spacer = 0×0 最
-        // 小占位（flex 权重分配挂后续布局刀——final_size 吃满 avail 已
-        // 合义）；Divider = 宽 0 高 thickness（宽随父——final_size 臂）。
+        // 小占位（内在不计弹性——余量分配在 place_children 的
+        // [`FlexSplit`]）；Divider = 宽 0 高 thickness（宽随父——final_size 臂）；
+        // 厚度随密度（inset 是应用给的像素，不乘）。
         Props::Stack(_) => {
             let (mut w, mut h) = (0u32, 0u32);
             let mut cur = n.first_child;
@@ -427,44 +521,48 @@ fn intrinsic(
             (w, h)
         }
         Props::Spacer(_) => (0, 0),
-        Props::Divider(p) => (0, p.thickness),
+        Props::Divider(p) => (0, vp(p.thickness, density)),
         // 组件第三批七件（Badge/Sbar 已上批 A 块定稿；余五件——本刀）：
         // Tip = 内在型叶（文本同列——len×8 宽 ×16 高，S8x16 与
         // BUTTON_CHAR_W 单源）；Collapse = 容器（header 32 恒基 +
         // expanded 时加子 Σ 高——收起折叠，宽恒子 max）；Chip = 内在型
         // 叶（标签×8 + 16 留白 ×32 高）；Fab = 内在型叶（空标签 =
         // 56 圆形，扩展 = 56 + 8 间隙 + 标签×8）；Card = 容器（子聚合
-        // max×max——Stack 同形，final 随父填充走 `_` 摆位）。
-        Props::Tip(p) => (
-            u64_to_u32_sat(p.text.len as u64 * crate::BUTTON_CHAR_W as u64),
-            crate::TIP_H,
-        ),
+        // max×max——Stack 同形，final 随父填充走 `_` 摆位）。固定值都
+        // 是密度 1 的像素——乘 `density`，标签按 `tier` 量。
+        // 提示条的设计高恰是一行标签字（上下零留白）；字号变大时高取行框高。
+        Props::Tip(p) => (label_w(p.text.as_bytes()), fit_h(vp(crate::TIP_H, density), label_h(p.text.as_bytes()))),
         Props::Collapse(p) => {
-            let (w, ch, _) = child_agg(nodes, n.first_child, true);
+            let (w, ch, _) = child_agg(nodes, n.first_child, true, &[]);
             let ch = if p.expanded { ch } else { 0 };
             (
                 u64_to_u32_sat(w),
-                u64_to_u32_sat(ch.saturating_add(crate::COLLAPSE_HEADER_H as u64)),
+                u64_to_u32_sat(ch.saturating_add(vp(crate::COLLAPSE_HEADER_H, density) as u64)),
             )
         }
+        // 标签片的设计高 32vp = 一行标签字 16vp + 上下各 8vp；字号变大时高取行框高加同一段留白。
         Props::Chip(p) => (
             u64_to_u32_sat(
-                (p.label.len as u64 * crate::BUTTON_CHAR_W as u64)
-                    .saturating_add(crate::CHIP_PAD_X as u64),
+                u64::from(label_w(p.label.as_bytes()))
+                    .saturating_add(vp(crate::CHIP_PAD_X, density) as u64),
             ),
-            crate::CHIP_H,
+            fit_h(
+                vp(crate::CHIP_H, density),
+                label_h(p.label.as_bytes()).saturating_add(vp(crate::CHIP_PAD_X, density)),
+            ),
         ),
         Props::Fab(p) => {
+            let d = vp(crate::FAB_D, density);
             if p.extended_label.is_empty() {
-                (crate::FAB_D, crate::FAB_D)
+                (d, d)
             } else {
                 (
                     u64_to_u32_sat(
-                        (crate::FAB_D as u64)
-                            .saturating_add(crate::FAB_LABEL_GAP as u64)
-                            .saturating_add(p.extended_label.len as u64 * crate::BUTTON_CHAR_W as u64),
+                        (d as u64)
+                            .saturating_add(vp(crate::FAB_LABEL_GAP, density) as u64)
+                            .saturating_add(u64::from(label_w(p.extended_label.as_bytes()))),
                     ),
-                    crate::FAB_D,
+                    d,
                 )
             }
         }
@@ -489,12 +587,12 @@ fn intrinsic(
         // 批 F（末刀三件）：Gauge = 表盘方格 64×64（值条 + 值文本两带）；
         // Qr = module_count×4 点阵方阵（u64 累计防大版本溢出——21 模块
         // = 84×84、177 模块 = 708×708）；DragReorder = 手柄列 24×36。
-        Props::Gauge(_) => (crate::GAUGE_D, crate::GAUGE_D),
+        Props::Gauge(_) => (vp(crate::GAUGE_D, density), vp(crate::GAUGE_D, density)),
         Props::Qr(p) => {
-            let s = (p.module_count as u64).saturating_mul(crate::QR_MODULE_PX as u64);
+            let s = (p.module_count as u64).saturating_mul(vp(crate::QR_MODULE_PX, density) as u64);
             (u64_to_u32_sat(s), u64_to_u32_sat(s))
         }
-        Props::DragReorder(_) => (crate::DRAG_W, crate::DRAG_H),
+        Props::DragReorder(_) => (vp(crate::DRAG_W, density), vp(crate::DRAG_H, density)),
         // P1 尾（占位保持——末件）：SwipeItem 内在应为行高，挂后续布
         // 局刀，本层 0×0 占位（批 E 视觉已接线；随父填充由 final_size
         // 占位臂合义）。
@@ -503,26 +601,39 @@ fn intrinsic(
 }
 
 /// Image/Icon 叶内在尺寸（§4.3）：w/h Some 定值；None → `dims(id)` 内在；
-/// 未注册 → (0,0)。loud 分档（§11-14 两面兼顾）：默认空供件（guest/
-/// host 未注册面——`is_empty`）静默 (0,0) 空绘不炸；真供件缺注册 =
-/// debug_assert loud（注册 bug 不容静默吞）。
+/// 未注册 → (0,0)。供件没登记这个号、系统符号包里有（只给图标节点），
+/// 内在尺寸取包里给它出的最大一档。loud 分档（§11-14 两面兼顾）：默认空
+/// 供件（guest/host 未注册面——`is_empty`）静默 (0,0) 空绘不炸；真供件
+/// 缺注册 = debug_assert loud（注册 bug 不容静默吞）。
 fn icon_dims(
     icons: &dyn IconSource,
+    symbols: Option<SymbolPack<'static>>,
     id: u16,
     w: Option<u32>,
     h: Option<u32>,
+    is_icon: bool,
 ) -> (u32, u32) {
-    let d = icons.dims(id);
+    let d = icons
+        .dims(id)
+        .or_else(|| if is_icon { symbols.and_then(|s| s.intrinsic(id)) } else { None });
     if d.is_none() && !icons.is_empty() {
-        debug_assert!(false, "IconSource 真供件缺注册 id={id}（dims None——注册 bug）");
+        debug_assert!(false, "IconSource 真供件缺注册 id={id}（供件的 dims 与系统符号包里都没有）");
     }
     let (dw, dh) = d.unwrap_or((0, 0));
     (w.unwrap_or(dw), h.unwrap_or(dh))
 }
 
 /// 子聚合：`vertical` 真 = Col/Pad 视角（w 取 max、h 取 Σ）；假 = Row
-/// 视角（w 取 Σ、h 取 max）。返回 (w, h, 子数)——u64 累计。
-fn child_agg(nodes: &[Option<Node>], first: u32, vertical: bool) -> (u64, u64, u64) {
+/// 视角（w 取 Σ、h 取 max）。返回 (w, h, 子数)——u64 累计。弹性子
+/// （[`flex_weight`] > 0——Spacer 自带或侧表登记）只跳过**主轴**内在累加
+/// （其主轴随余量涨，祖先主轴内在不随它涨——[`FlexSplit`] 头注），
+/// 十字轴仍计入 max，免得仅含弹性子或弹性子更高的自动尺寸容器塌成 0。
+fn child_agg(
+    nodes: &[Option<Node>],
+    first: u32,
+    vertical: bool,
+    flex: &[(NodeId, u32)],
+) -> (u64, u64, u64) {
     let mut w: u64 = 0;
     let mut h: u64 = 0;
     let mut k: u64 = 0;
@@ -535,11 +646,16 @@ fn child_agg(nodes: &[Option<Node>], first: u32, vertical: bool) -> (u64, u64, u
             break;
         }
         let next = c.next_sib;
+        let is_flex = flex_weight(c, cur, flex) > 0;
         if vertical {
             w = w.max(c.meas_w as u64);
-            h = h.saturating_add(c.meas_h as u64);
+            if !is_flex {
+                h = h.saturating_add(c.meas_h as u64);
+            }
         } else {
-            w = w.saturating_add(c.meas_w as u64);
+            if !is_flex {
+                w = w.saturating_add(c.meas_w as u64);
+            }
             h = h.max(c.meas_h as u64);
         }
         k += 1;
@@ -586,33 +702,175 @@ fn snapshot(
 
 // ---------- 摆放（前序） ----------
 
+// ---------- 主轴弹性分配（Spacer kind 的 flex 权重） ----------
+
+/// 子的弹性权重：Spacer kind 的 `flex`，或**运行期弹性侧表**里登记
+/// 在该节点名下的权重（[`crate::Ui::set_flex`]——任意 kind 都可弹性，
+/// 骨架的内容区靠它吃余量；侧表按完整 `NodeId` 含代数比对，悬空句柄
+/// 不中复用槽）。两处皆无 = 0。
+fn flex_weight(c: &Node, slot: u32, flex: &[(NodeId, u32)]) -> u32 {
+    if !flex.is_empty() {
+        let id = NodeId(((c.gen as u32) << 16) | slot);
+        for &(n, f) in flex {
+            if n == id {
+                return f;
+            }
+        }
+    }
+    match &c.props {
+        Props::Spacer(p) => p.flex,
+        _ => 0,
+    }
+}
+
+/// 子链上有没有弹性子（[`flex_weight`] > 0）。
+fn has_flex_child(nodes: &[Option<Node>], first: u32, flex: &[(NodeId, u32)]) -> bool {
+    let mut cur = first;
+    let mut guard = 0usize;
+    while cur != u32::MAX && guard <= nodes.len() {
+        guard += 1;
+        let Some(c) = nodes.get(cur as usize).and_then(|o| o.as_ref()) else { break };
+        if !c.alive {
+            break;
+        }
+        if flex_weight(c, cur, flex) > 0 {
+            return true;
+        }
+        cur = c.next_sib;
+    }
+    false
+}
+
+/// Row/Col 主轴的弹性分配器。
+///
+/// 规则：非弹性子的主轴内在与 gap 先占；余量（容器主轴尺寸 − 已占）为正时按
+/// flex 权重分给弹性子——累计取整，第 i 个弹性子拿「⌊余量 × 累计权重 ÷ 总
+/// 权重⌋ 之差」，各弹性子之和恰等于余量；余量不为正时弹性子主轴为 0。容器
+/// 自己的主轴尺寸不定（`w`/`h` 为 None）而链上有弹性子时，[`final_size`] 让
+/// 它吃满分配域——余量由此产生。内在尺寸（[`child_agg`]）的**主轴**不计弹性子：弹性
+/// 只在主轴尺寸确定的容器里展开，祖先的主轴内在不随它涨；十字轴照常计入（自动高的
+/// 行里全是弹性列时，行高取最高的列——否则行高塌成 0、子按居中摆到负坐标）。
+struct FlexSplit {
+    /// 分得到的余量（像素；不为正 = 没得分的）。
+    free: i64,
+    /// 弹性权重合计（0 = 链上没有弹性子）。
+    total: u64,
+    /// 已走过的弹性权重（按子序累计）。
+    seen: u64,
+    /// 上一个弹性子拿到的累计份额。
+    last: i64,
+    vertical: bool,
+}
+
+impl FlexSplit {
+    /// 量一遍子链，算余量。`main` = 容器主轴终值，`gap` = 子间距。
+    fn start(
+        nodes: &[Option<Node>],
+        first: u32,
+        main: i64,
+        gap: i64,
+        vertical: bool,
+        flex: &[(NodeId, u32)],
+    ) -> FlexSplit {
+        let (mut used, mut total, mut k) = (0i64, 0u64, 0i64);
+        let mut cur = first;
+        let mut guard = 0usize;
+        while cur != u32::MAX && guard <= nodes.len() {
+            guard += 1;
+            let Some(c) = nodes.get(cur as usize).and_then(|o| o.as_ref()) else { break };
+            if !c.alive {
+                break;
+            }
+            match flex_weight(c, cur, flex) {
+                0 => used += if vertical { c.meas_h as i64 } else { c.meas_w as i64 },
+                f => total += f as u64,
+            }
+            k += 1;
+            cur = c.next_sib;
+        }
+        let free = if total == 0 {
+            0
+        } else {
+            (main - used - gap.saturating_mul((k - 1).max(0))).max(0)
+        };
+        FlexSplit { free, total, seen: 0, last: 0, vertical }
+    }
+
+    /// 子的主轴请求：弹性子 = 这一段余量，其余 = 内在（None 折 0）。须按子序
+    /// 逐个调用（累计量在调用间推进）。
+    fn main_of(&mut self, c: &Node, slot: u32, flex: &[(NodeId, u32)]) -> i32 {
+        let f = flex_weight(c, slot, flex);
+        if f == 0 || self.total == 0 {
+            return u32_to_i32_sat(if self.vertical { c.meas_h } else { c.meas_w });
+        }
+        self.seen += f as u64;
+        let share = ((self.free as i128) * (self.seen as i128) / (self.total as i128)) as i64;
+        let got = share - self.last;
+        self.last = share;
+        i64_to_i32_sat(got)
+    }
+}
+
+/// 父容器给当前弹性子分配余量的主轴（`None` = 不是 Row/Col 的弹性子）。
+/// 带运行期弹性权重的节点沿它吃满父分给的主轴份额，另一轴保持自身内在尺寸——
+/// 容器（Grid）与内在型叶（`Input`/`Edit`/`Slider`/文字……）同律
+/// （[`crate::Ui::set_flex`]「任意 kind 都可弹性」；`shell::search_bar` 的输入框靠它铺满栏宽）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlexAxis {
+    None,
+    Horizontal,
+    Vertical,
+}
+
 /// 节点终值尺寸（给定容器分配 avail）：十字轴随父、主轴内在——
 /// Rect None 随父、Text 内在、Col/Row 主轴内在十字轴吃满、Pad/Root
 /// 整体吃满分配。段C（§4.1/§4.3）：Col/Row/Grid 的 HAS_SIZE 定尺寸
 /// 优先于 avail（定尺寸覆盖一切）；Grid = 随父型子（Col 同形——十字
-/// 吃 avail、纵轴内在）；Image/Icon = 内在型叶恒内在（Some 定值 /
-/// None = dims 折入 meas），**不吃 avail**（§4.1 豁免行——十字轴拉
-/// 伸只及随父型子）。
-fn final_size(n: &Node, avail_w: i32, avail_h: i32) -> (i32, i32) {
+/// 吃 avail、纵轴内在；带弹性权重时纵向吃满所分份额）；Image/Icon =
+/// 内在型叶恒内在（Some 定值 / None = dims 折入 meas），**不吃 avail**
+/// （§4.1 豁免行——十字轴拉伸只及随父型子；图与图标的尺寸来自位图，
+/// 不参与弹性）。其余内在型叶（文字、输入框、组件）带弹性权重时沿
+/// `flex_axis` 吃满所分主轴份额。`flex_main` = 子链上有弹性子：
+/// Row/Col 的主轴尺寸不定时吃满分配域（[`FlexSplit`] 头注），定尺寸
+/// 照旧优先。`fill_main` = 本节点自己带运行期弹性权重：尺寸不定时
+/// 同样吃满分配域。
+fn final_size(
+    n: &Node,
+    avail_w: i32,
+    avail_h: i32,
+    flex_main: bool,
+    fill_main: bool,
+    flex_axis: FlexAxis,
+) -> (i32, i32) {
+    let leaf = |mw: u32, mh: u32| -> (i32, i32) {
+        match flex_axis {
+            FlexAxis::Horizontal => (avail_w, u32_to_i32_sat(mh)),
+            FlexAxis::Vertical => (u32_to_i32_sat(mw), avail_h),
+            FlexAxis::None => (u32_to_i32_sat(mw), u32_to_i32_sat(mh)),
+        }
+    };
     match &n.props {
         Props::Root => (avail_w, avail_h),
         Props::Rect(p) => (
             p.w.map(u32_to_i32_sat).unwrap_or(avail_w),
             p.h.map(u32_to_i32_sat).unwrap_or(avail_h),
         ),
-        Props::Text(_) => (u32_to_i32_sat(n.meas_w), u32_to_i32_sat(n.meas_h)),
+        Props::Text(_) => leaf(n.meas_w, n.meas_h),
         Props::Col(p) => (
             p.w.map(u32_to_i32_sat).unwrap_or(avail_w),
-            p.h.map(u32_to_i32_sat).unwrap_or(u32_to_i32_sat(n.meas_h)),
+            p.h.map(u32_to_i32_sat)
+                .unwrap_or(if flex_main || fill_main { avail_h } else { u32_to_i32_sat(n.meas_h) }),
         ),
         Props::Row(p) => (
-            p.w.map(u32_to_i32_sat).unwrap_or(u32_to_i32_sat(n.meas_w)),
+            p.w.map(u32_to_i32_sat)
+                .unwrap_or(if flex_main || fill_main { avail_w } else { u32_to_i32_sat(n.meas_w) }),
             p.h.map(u32_to_i32_sat).unwrap_or(avail_h),
         ),
         Props::Pad(_) => (avail_w, avail_h),
         Props::Grid(p) => (
             p.w.map(u32_to_i32_sat).unwrap_or(avail_w),
-            p.h.map(u32_to_i32_sat).unwrap_or(u32_to_i32_sat(n.meas_h)),
+            p.h.map(u32_to_i32_sat)
+                .unwrap_or(if flex_axis == FlexAxis::Vertical { avail_h } else { u32_to_i32_sat(n.meas_h) }),
         ),
         Props::Image(p) => (
             p.w.map(u32_to_i32_sat).unwrap_or(u32_to_i32_sat(n.meas_w)),
@@ -622,10 +880,9 @@ fn final_size(n: &Node, avail_w: i32, avail_h: i32) -> (i32, i32) {
             p.w.map(u32_to_i32_sat).unwrap_or(u32_to_i32_sat(n.meas_w)),
             p.h.map(u32_to_i32_sat).unwrap_or(u32_to_i32_sat(n.meas_h)),
         ),
-        // 组件件（Phase 2 两批）：交互八件 = 内在型叶（Text 同列——恒
-        // 内在 meas_w/h，**不吃 avail**，§4.1 豁免行同律；十字轴拉伸只
-        // 及随父型子）。内在值单源 = intrinsic 各臂（固定几何起步）；
-        // 定尺寸面（SIZE 块）§8.2 表未扩，组件拒块——无双源。
+        // 组件件（Phase 2 两批）：交互八件 = 内在型叶（Text 同列——默认恒
+        // 内在 meas_w/h，**不吃十字轴 avail**，§4.1 豁免行同律；显式设
+        // `set_flex` 时沿父容器主轴吃满所分余量）。内在值单源 = intrinsic 各臂。
         Props::Button(_)
         | Props::Toggle(_)
         | Props::Slider(_)
@@ -633,17 +890,13 @@ fn final_size(n: &Node, avail_w: i32, avail_h: i32) -> (i32, i32) {
         | Props::Check(_)
         | Props::Radio(_)
         | Props::Step(_)
-        | Props::Seg(_) => (
-            u32_to_i32_sat(n.meas_w),
-            u32_to_i32_sat(n.meas_h),
-        ),
+        | Props::Seg(_) => leaf(n.meas_w, n.meas_h),
         // Divider = 横线半随父型：高恒内在（thickness），宽吃 avail
         //（随父——Col/Row/Stack 里随容器宽拉通，intrinsic 宽 0 不占聚
         // 合）。
         Props::Divider(_) => (avail_w, u32_to_i32_sat(n.meas_h)),
-        // 波2 批 A：Tabs/Sbar/Badge = 内在型叶（Text 同列——恒内在，
-        // 不吃 avail）；Scroll/List = 容器随父填充（内在已上表）。SIZE
-        // 块同拒。
+        // 波2 批 A：Tabs/Sbar/Badge = 内在型叶（Text 同列——默认恒内在，
+        // 设 `set_flex` 时沿父容器主轴吃满所分余量）；Scroll/List = 容器随父填充。
         Props::Tabs(_)
         | Props::Sbar(_)
         | Props::Badge(_)
@@ -657,13 +910,13 @@ fn final_size(n: &Node, avail_w: i32, avail_h: i32) -> (i32, i32) {
         | Props::Edit(_)
         | Props::Canvas(_)
         | Props::DatePick(_)
-        | Props::TimePick(_) => (u32_to_i32_sat(n.meas_w), u32_to_i32_sat(n.meas_h)),
+        | Props::TimePick(_) => leaf(n.meas_w, n.meas_h),
         // Collapse = 纵向容器（Col 同形）：十字轴吃 avail、主轴内在
         //（收起折叠至 header 高——expanded 几何位单源 intrinsic）。
         Props::Collapse(_) => (avail_w, u32_to_i32_sat(n.meas_h)),
         // 组件件占位余员（占位同前）：随父填充；Stack 的全幅叠放子分
         // 配由 `_` 臂天然合义（z 序叠层 = Root 型全幅）；Spacer 吃满
-        // avail（flex 权重分配挂后续布局刀）。SIZE 块同拒。
+        // avail（Row/Col 里 = 分到的弹性余量；Stack 里 = 整幅）。SIZE 块同拒。
         Props::Scroll(_)
         | Props::List(_)
         | Props::Stack(_)
@@ -680,10 +933,10 @@ fn final_size(n: &Node, avail_w: i32, avail_h: i32) -> (i32, i32) {
         //（§8.2 表未随本批扩——无双源）。
         | Props::Card(_) => (avail_w, avail_h),
         // 批 F（末刀）：Gauge/Qr/DragReorder 迁内在型叶（Text 同列——
-        // 恒内在不吃 avail；内在单源 = intrinsic 各臂，SIZE 块同拒）。
+        // 默认恒内在，设 `set_flex` 时沿父容器主轴吃满所分余量）。
         Props::Gauge(_)
         | Props::Qr(_)
-        | Props::DragReorder(_) => (u32_to_i32_sat(n.meas_w), u32_to_i32_sat(n.meas_h)),
+        | Props::DragReorder(_) => leaf(n.meas_w, n.meas_h),
     }
 }
 
@@ -698,12 +951,17 @@ fn place(
     avail_w: i32,
     avail_h: i32,
     force: bool,
+    flex_axis: FlexAxis,
     recomputed: &[bool; CAP],
     old_abs: &[Option<RectI>; CAP],
     vp: &RectI,
     damage: &mut DamageSet,
     placed: &mut u32,
     hops: u32,
+    density: crate::Density,
+    font_scale: u16,
+    flex: &[(NodeId, u32)],
+    guide: &RootGuide,
 ) {
     if hops as usize > nodes.len() {
         return; // 环防御
@@ -720,7 +978,7 @@ fn place(
         let Some(n0) = nodes.get(idx).and_then(|o| o.as_ref()) else { return };
         let ncx = cx + n0.x as i64 + n0.ox as i64;
         let ncy = cy + n0.y as i64 + n0.oy as i64;
-        place_children(nodes, slot, ncx, ncy, false, recomputed, old_abs, vp, damage, placed, hops);
+        place_children(nodes, slot, ncx, ncy, false, recomputed, old_abs, vp, damage, placed, hops, density, font_scale, flex, guide);
         return;
     }
     *placed += 1;
@@ -728,8 +986,11 @@ fn place(
     if let Some(ob) = old_abs.get(idx).copied().flatten() {
         dmg_clip_add(damage, &ob, vp);
     }
-    // 新几何
-    let (w, h) = final_size(nodes[idx].as_ref().unwrap(), avail_w, avail_h);
+    // 新几何（`fill_main` = 本节点自己带运行期弹性权重——父分给的主轴
+    // 是余量而非它的内在，尺寸不定时吃满）
+    let flex_main = has_flex_child(nodes, n.first_child, flex);
+    let fill_main = flex_weight(n, slot, flex) > 0;
+    let (w, h) = final_size(nodes[idx].as_ref().unwrap(), avail_w, avail_h, flex_main, fill_main, flex_axis);
     let n = nodes[idx].as_mut().unwrap();
     let geom_changed = n.x != rel_x || n.y != rel_y || n.w != w || n.h != h;
     n.x = rel_x;
@@ -742,12 +1003,14 @@ fn place(
     let nb = RectI::new(i64_to_i32_sat(ncx), i64_to_i32_sat(ncy), w, h);
     dmg_clip_add(damage, &nb, vp);
     // 子分配语境变 = 本节点几何变 ∨ 本节点重测（gap/all 等分配面属性）
-    place_children(nodes, slot, ncx, ncy, geom_changed || rec, recomputed, old_abs, vp, damage, placed, hops);
+    place_children(nodes, slot, ncx, ncy, geom_changed || rec, recomputed, old_abs, vp, damage, placed, hops, density, font_scale, flex, guide);
 }
 
 /// 子分配（kind 分派）：Root/Pad 内缩整给、Col/Row 游标累进 + §4.1 十
 /// 字档、Grid §4.2 等分轨格位、叶子无子。`ncx/ncy` = 本节点视觉链累计
-/// 原点（子的 cx/cy）。
+/// 原点（子的 cx/cy）。`density` = 组件密度——Tabs 页签条高与 Collapse
+/// header 高随它（intrinsic 同源），其余容器的分配面是应用给的像素。
+/// `flex` = 运行期弹性侧表（Col/Row 臂的 [`FlexSplit`] 消费）。
 #[allow(clippy::too_many_arguments)]
 fn place_children(
     nodes: &mut [Option<Node>],
@@ -761,6 +1024,10 @@ fn place_children(
     damage: &mut DamageSet,
     placed: &mut u32,
     hops: u32,
+    density: crate::Density,
+    font_scale: u16,
+    flex: &[(NodeId, u32)],
+    guide: &RootGuide,
 ) {
     let Some(n) = nodes.get(slot as usize).and_then(|o| o.as_ref()) else { return };
     let (w, h, kind, first, props) = (n.w, n.h, n.kind, n.first_child, n.props);
@@ -768,6 +1035,35 @@ fn place_children(
         || first == u32::MAX
     {
         return; // 叶子无子（Image/Icon 入列——D24）/ 空容器
+    }
+    if kind == ViewKind::Root {
+        // 根的子默认落在安全区之内（2026-12-03 系统栏与安全区契约）：原点挪到
+        // (left, top)、可用域减去四边；登记了「铺到边」的子拿整幅。安全区全零时
+        // 与原先的 (0, 0, w, h) 逐值相同。
+        let mut cur = first;
+        let mut guard = 0usize;
+        while cur != u32::MAX && guard <= nodes.len() {
+            guard += 1;
+            let Some(c) = nodes.get(cur as usize).and_then(|o| o.as_ref()) else { break };
+            let next = c.next_sib;
+            let id = NodeId(((c.gen as u32) << 16) | cur);
+            let (ox, oy, aw, ah) = if guide.bleed.contains(&id) {
+                (0, 0, w, h)
+            } else {
+                (
+                    i64_to_i32_sat(guide.left as i64),
+                    i64_to_i32_sat(guide.top as i64),
+                    i64_to_i32_sat((w as i64 - guide.left as i64 - guide.right as i64).max(0)),
+                    i64_to_i32_sat((h as i64 - guide.top as i64 - guide.bottom as i64).max(0)),
+                )
+            };
+            place(
+                nodes, cur, ncx, ncy, ox, oy, aw, ah, force_kids, FlexAxis::None, recomputed, old_abs, vp, damage,
+                placed, hops + 1, density, font_scale, flex, guide,
+            );
+            cur = next;
+        }
+        return;
     }
     match &props {
         Props::Pad(p) => {
@@ -782,7 +1078,7 @@ fn place_children(
                 let next = c.next_sib;
                 place(
                     nodes, cur, ncx, ncy, inset, inset, i64_to_i32_sat(cw), i64_to_i32_sat(ch),
-                    force_kids, recomputed, old_abs, vp, damage, placed, hops + 1,
+                    force_kids, FlexAxis::None, recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
                 );
                 cur = next;
             }
@@ -790,13 +1086,16 @@ fn place_children(
         Props::Col(p) => {
             let gap = p.gap as i64;
             let mut cursor: i64 = 0;
+            let mut flex_split = FlexSplit::start(nodes, first, h as i64, gap, true, flex);
             let mut cur = first;
             let mut guard = 0usize;
             while cur != u32::MAX && guard <= nodes.len() {
                 guard += 1;
                 let Some(c) = nodes.get(cur as usize).and_then(|o| o.as_ref()) else { break };
                 let next = c.next_sib;
-                let ch_h = u32_to_i32_sat(c.meas_h); // 主轴请求 = 子内在（None 折 0）
+                let fa = if flex_weight(c, cur, flex) > 0 { FlexAxis::Vertical } else { FlexAxis::None };
+                // 主轴请求 = 子内在（None 折 0）；弹性子（Spacer flex 或侧表）= 分到的余量
+                let ch_h = flex_split.main_of(c, cur, flex);
                 // §4.1 十字档：Stretch = 现状拉满（零漂）；Start/Center =
                 // 子内在宽为 avail（随父型子消费——内在型叶 Text/Image/
                 // Icon 豁免不吃 avail），Center 摆位 (可用-内在)/2（可负
@@ -810,8 +1109,8 @@ fn place_children(
                     }
                 };
                 place(
-                    nodes, cur, ncx, ncy, x_off, i64_to_i32_sat(cursor), aw, ch_h, force_kids,
-                    recomputed, old_abs, vp, damage, placed, hops + 1,
+                    nodes, cur, ncx, ncy, x_off, i64_to_i32_sat(cursor), aw, ch_h, force_kids, fa,
+                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
                 );
                 cursor += ch_h as i64 + gap;
                 cur = next;
@@ -820,13 +1119,16 @@ fn place_children(
         Props::Row(p) => {
             let gap = p.gap as i64;
             let mut cursor: i64 = 0;
+            let mut flex_split = FlexSplit::start(nodes, first, w as i64, gap, false, flex);
             let mut cur = first;
             let mut guard = 0usize;
             while cur != u32::MAX && guard <= nodes.len() {
                 guard += 1;
                 let Some(c) = nodes.get(cur as usize).and_then(|o| o.as_ref()) else { break };
                 let next = c.next_sib;
-                let cw = u32_to_i32_sat(c.meas_w);
+                let fa = if flex_weight(c, cur, flex) > 0 { FlexAxis::Horizontal } else { FlexAxis::None };
+                // 主轴请求 = 子内在（None 折 0）；弹性子（Spacer flex 或侧表）= 分到的余量
+                let cw = flex_split.main_of(c, cur, flex);
                 // §4.1 十字档镜像（Row 十字 = 纵轴）：Start/Center 以子内
                 // 在高为 avail、Center 纵向居中
                 let m_h = u32_to_i32_sat(c.meas_h);
@@ -838,8 +1140,8 @@ fn place_children(
                     }
                 };
                 place(
-                    nodes, cur, ncx, ncy, i64_to_i32_sat(cursor), y_off, cw, ah, force_kids,
-                    recomputed, old_abs, vp, damage, placed, hops + 1,
+                    nodes, cur, ncx, ncy, i64_to_i32_sat(cursor), y_off, cw, ah, force_kids, fa,
+                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
                 );
                 cursor += cw as i64 + gap;
                 cur = next;
@@ -901,8 +1203,8 @@ fn place_children(
                     nodes, cur, ncx, ncy,
                     i64_to_i32_sat(cell_x + dx),
                     i64_to_i32_sat(cell_y + dy),
-                    aw, ah, force_kids,
-                    recomputed, old_abs, vp, damage, placed, hops + 1,
+                    aw, ah, force_kids, FlexAxis::None,
+                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
                 );
                 i += 1;
                 cur = next;
@@ -914,10 +1216,11 @@ fn place_children(
         // 子（Text/组件叶）保内在尺寸钉 (0,0)、随父型子（Rect w/h
         // None/Spacer）吃满——**下划线臂对叠层天然合义**（本刀确认）。
         Props::Tabs(_) => {
-            // 波2 批 A：Tabs = 页签条（顶 48）+ 内容区（余高全幅给子
+            // 波2 批 A：Tabs = 页签条（顶 48×密度）+ 内容区（余高全幅给子
             // ——Root 型全幅叠放的纵向偏移版；多面板 z 叠放，active 面
-            // 由 app 摆子序控制（后插者盖上））。
-            let content_h = i64_to_i32_sat((h as i64 - crate::TABS_BAR_H as i64).max(0));
+            // 由 app 摆子序控制（后插者盖上））。条高与 intrinsic 同源。
+            let bar_h = u32_to_i32_sat(crate::vp(crate::TABS_BAR_H as u32, density));
+            let content_h = i64_to_i32_sat((h as i64 - bar_h as i64).max(0));
             let mut cur = first;
             let mut guard = 0usize;
             while cur != u32::MAX && guard <= nodes.len() {
@@ -925,8 +1228,8 @@ fn place_children(
                 let Some(c) = nodes.get(cur as usize).and_then(|o| o.as_ref()) else { break };
                 let next = c.next_sib;
                 place(
-                    nodes, cur, ncx, ncy, 0, crate::TABS_BAR_H, w, content_h, force_kids,
-                    recomputed, old_abs, vp, damage, placed, hops + 1,
+                    nodes, cur, ncx, ncy, 0, bar_h, w, content_h, force_kids, FlexAxis::None,
+                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
                 );
                 cur = next;
             }
@@ -944,8 +1247,8 @@ fn place_children(
                 let Some(c) = nodes.get(cur as usize).and_then(|o| o.as_ref()) else { break };
                 let next = c.next_sib;
                 place(
-                    nodes, cur, ncx, ncy, 0, i64_to_i32_sat(-off), w, h, force_kids,
-                    recomputed, old_abs, vp, damage, placed, hops + 1,
+                    nodes, cur, ncx, ncy, 0, i64_to_i32_sat(-off), w, h, force_kids, FlexAxis::None,
+                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
                 );
                 cur = next;
             }
@@ -958,7 +1261,7 @@ fn place_children(
             if !p.expanded {
                 return;
             }
-            let mut cursor: i64 = u32_to_i32_sat(crate::COLLAPSE_HEADER_H) as i64;
+            let mut cursor: i64 = u32_to_i32_sat(crate::vp(crate::COLLAPSE_HEADER_H, density)) as i64;
             let mut cur = first;
             let mut guard = 0usize;
             while cur != u32::MAX && guard <= nodes.len() {
@@ -967,8 +1270,8 @@ fn place_children(
                 let next = c.next_sib;
                 let ch_h = u32_to_i32_sat(c.meas_h);
                 place(
-                    nodes, cur, ncx, ncy, 0, i64_to_i32_sat(cursor), w, ch_h, force_kids,
-                    recomputed, old_abs, vp, damage, placed, hops + 1,
+                    nodes, cur, ncx, ncy, 0, i64_to_i32_sat(cursor), w, ch_h, force_kids, FlexAxis::None,
+                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
                 );
                 cursor += ch_h as i64;
                 cur = next;
@@ -988,8 +1291,8 @@ fn place_children(
                 let next = c.next_sib;
                 place(
                     nodes, cur, ncx, ncy, 0, i64_to_i32_sat(i.saturating_mul(ih)), w,
-                    i64_to_i32_sat(ih), force_kids,
-                    recomputed, old_abs, vp, damage, placed, hops + 1,
+                    i64_to_i32_sat(ih), force_kids, FlexAxis::None,
+                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
                 );
                 i += 1;
                 cur = next;
@@ -1003,8 +1306,8 @@ fn place_children(
                 let Some(c) = nodes.get(cur as usize).and_then(|o| o.as_ref()) else { break };
                 let next = c.next_sib;
                 place(
-                    nodes, cur, ncx, ncy, 0, 0, w, h, force_kids, recomputed, old_abs, vp, damage,
-                    placed, hops + 1,
+                    nodes, cur, ncx, ncy, 0, 0, w, h, force_kids, FlexAxis::None, recomputed, old_abs, vp, damage,
+                    placed, hops + 1, density, font_scale, flex, guide,
                 );
                 cur = next;
             }

@@ -301,6 +301,32 @@ fn rectset_subtract_strips_grid() {
     rs.subtract(RectI::new(0, 0, 10, 10));
     assert!(rs.is_empty());
     assert_eq!(rs.area(), 0);
+
+    // 首片拆成四片时不得覆盖尚未读取的第二片。用逐像素覆盖和总面积同时查漏记、双计。
+    let near = RectI::new(0, 0, 10, 10);
+    let far = RectI::new(12, 2, 4, 5);
+    let hole = RectI::new(3, 3, 4, 4);
+    assert!(rs.add(near));
+    assert!(rs.add(far));
+    rs.subtract(hole);
+    // 旧实现双计底带，恰好把 y=10..13 未覆盖的部分也判成了遮挡。
+    assert!(!rs.is_covered(&RectI::new(0, 7, 10, 6)));
+    assert_eq!((rs.len(), rs.area()), (5, 104));
+    for y in 0..10 {
+        for x in 0..16 {
+            let expected = (near.contains(x, y) && !hole.contains(x, y)) || far.contains(x, y);
+            assert_eq!(rs.is_covered(&RectI::new(x, y, 1, 1)), expected, "({x}, {y})");
+        }
+    }
+
+    // 满帽截断仍只能少记覆盖，不得把洞或外部像素当成遮挡。
+    let mut capped: RectSet<3> = RectSet::new();
+    assert!(capped.add(near));
+    assert!(capped.add(far));
+    capped.subtract(hole);
+    assert_eq!((capped.len(), capped.area()), (3, 72));
+    assert!(!capped.is_covered(&hole));
+    assert!(!capped.is_covered(&far));
 }
 
 #[test]

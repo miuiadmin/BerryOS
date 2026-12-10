@@ -66,16 +66,16 @@ impl GovernancePolicy {
     pub fn allow_notification(&self, app_id: u32, priority: NotificationPriority) -> bool {
         match self.mode {
             FocusMode::Personal => !self.dnd_active || priority == NotificationPriority::Critical,
-            FocusMode::Work => {
-                self.allowed_apps[..self.allowed_count].contains(&app_id)
-                    || priority == NotificationPriority::Critical
-            }
+            FocusMode::Work => self.listed(app_id) || priority == NotificationPriority::Critical,
             FocusMode::Sleep => priority == NotificationPriority::Critical,
-            FocusMode::Drive => {
-                self.allowed_apps[..self.allowed_count].contains(&app_id)
-                    && priority != NotificationPriority::Low
-            }
+            FocusMode::Drive => self.listed(app_id) && priority != NotificationPriority::Low,
         }
+    }
+
+    /// 应用在不在当前模式的白名单里。`allowed_count` 是公开字段，带野值时按容量
+    /// 钳住——通知判定不因一个坏计数切片越界 panic。
+    fn listed(&self, app_id: u32) -> bool {
+        self.allowed_apps[..self.allowed_count.min(self.allowed_apps.len())].contains(&app_id)
     }
 
     /// 桌面页面索引联动——各模式对应不同桌面页。
@@ -134,5 +134,81 @@ mod tests {
         assert!(!g.allow_notification(300, NotificationPriority::Low)); // 低优先级导航仍拒
         assert!(!g.allow_notification(999, NotificationPriority::Normal));
         assert_eq!(g.desktop_page(), 3);
+    }
+
+    /// 四种模式 × 四种优先级 × 白名单内外，全矩阵钉现状（各模式进得去、桌面页、
+    /// 白名单条数与 DND 位一并核）。驾驶模式只放白名单应用且拒低优先级——非白名单
+    /// 应用的紧急通知在驾驶模式也不通，与工作/睡眠的「紧急恒通」不同：这里钉的是
+    /// 现状，要不要给驾驶模式加紧急例外归产品策略。
+    #[test]
+    fn notification_matrix_all_modes_priorities_and_lists() {
+        let priorities = [
+            NotificationPriority::Critical,
+            NotificationPriority::High,
+            NotificationPriority::Normal,
+            NotificationPriority::Low,
+        ];
+        let mut g = GovernancePolicy::personal();
+        // (模式, 该模式白名单里的一个应用, 桌面页, 白名单条数, DND)
+        let modes = [
+            (FocusMode::Personal, 0u32, 0u8, 0usize, false),
+            (FocusMode::Work, 100, 1, 3, false),
+            (FocusMode::Sleep, 200, 2, 1, true),
+            (FocusMode::Drive, 300, 3, 2, false),
+        ];
+        for (mode, listed_app, page, list_len, dnd) in modes {
+            g.enter(mode);
+            assert_eq!(g.mode, mode);
+            assert_eq!(g.desktop_page(), page);
+            assert_eq!(g.allowed_count, list_len);
+            assert_eq!(g.dnd_active, dnd);
+            for &p in &priorities {
+                let in_list = match mode {
+                    FocusMode::Personal => true,
+                    FocusMode::Work => true,
+                    FocusMode::Sleep => p == NotificationPriority::Critical,
+                    FocusMode::Drive => p != NotificationPriority::Low,
+                };
+                let outside = match mode {
+                    FocusMode::Personal => true,
+                    FocusMode::Work | FocusMode::Sleep => p == NotificationPriority::Critical,
+                    FocusMode::Drive => false,
+                };
+                assert_eq!(g.allow_notification(listed_app, p), in_list, "{mode:?} 白名单内 {p:?}");
+                assert_eq!(g.allow_notification(999, p), outside, "{mode:?} 白名单外 {p:?}");
+            }
+        }
+        // 个人域开了勿扰：只放紧急。
+        g.enter(FocusMode::Personal);
+        g.dnd_active = true;
+        assert!(g.allow_notification(999, NotificationPriority::Critical));
+        for p in &priorities[1..] {
+            assert!(!g.allow_notification(999, *p), "个人域开了免打扰 {p:?}");
+        }
+        // 任意模式间可切。
+        for from in modes {
+            for to in modes {
+                let mut g = GovernancePolicy::personal();
+                g.enter(from.0);
+                assert!(GovernancePolicy::can_transition(to.0));
+                g.enter(to.0);
+                assert_eq!(g.mode, to.0);
+            }
+        }
+    }
+
+    /// `allowed_count` 是公开字段：带野值时通知判定不 panic（按容量钳住）。
+    #[test]
+    fn corrupt_allowed_count_does_not_panic() {
+        let mut g = GovernancePolicy::personal();
+        g.enter(FocusMode::Work);
+        g.allowed_count = 100;
+        assert!(g.allow_notification(100, NotificationPriority::Normal));
+        assert!(!g.allow_notification(999, NotificationPriority::Normal));
+        g.allowed_count = usize::MAX;
+        assert!(g.allow_notification(100, NotificationPriority::Normal));
+        g.enter(FocusMode::Drive);
+        assert!(g.allow_notification(301, NotificationPriority::High));
+        assert!(!g.allow_notification(301, NotificationPriority::Low));
     }
 }

@@ -3,16 +3,19 @@
 //!
 //! vnet/vblk 同链（musl target + berry-libc shim；MMIO 窗口经
 //! `SpawnSpec::mmio_vmo` 映到 [`VIRTIO_MMIO_VA`]，berry-exec 单源）。扫 32
-//! 槽按设备类（did=18）**分类认领**：指针类（config EV_BITS(EV_ABS) 位图
-//! ABS_X+ABS_Y 双位在场——virtio-tablet）恰一台 + 键盘类（绝对轴缺席
-//! ——virtio-keyboard）至多一台 → modern v2 协商（仅
-//! VERSION_1——virtio-input 设备特性位为零，规范 §5.8.3）→ config ABS_INFO
-//! 读 X/Y 校准域（**以设备自述为准**，勿硬编 32767——§4.2）→ eventq(q0)
+//! 槽按设备类（did=18）**逐槽分类**（ADR #111——`n_tablet == 1` 硬门禁已解除）：
+//! config `EV_BITS` 位图里 `ABS_X`+`ABS_Y` 在场 = 平板、`REL_X`+`REL_Y` 在场
+//! = 相对鼠标、都不在 = 键盘；`gui_inputd::plan_inputs` 定认领计划（指针源
+//! 取首台平板，没有平板取首台相对鼠标；键盘至多一台）→ modern v2 协商（仅
+//! VERSION_1——virtio-input 设备特性位为零，规范 §5.8.3）→ 平板读 config
+//! ABS_INFO 定 X/Y 校准域（**以设备自述为准**，勿硬编 32767——§4.2；相对
+//! 鼠标走像素坐标泵，不读 ABS_INFO）→ eventq(q0)
 //! always-posted 预投 64×8B 读缓冲（QEMU 逐描述符一事件——`get_input_event`
 //! 恰 8B）→ DRIVER_OK → serve() 经 berry-guiproto input 域分发
-//! （INPUT_SUBSCRIBE / INPUT_POLL 严格串行 RPC）。
+//! （INPUT_SUBSCRIBE / INPUT_POLL 严格串行 RPC）。没有指针设备时键盘独走
+//! （指针泵空转、只收割键盘）。
 //!
-//! **缺席/拒绝 = 优雅退出**（§5.2-5——与 vnet 的 trap 面分工：设备缺席/
+//! **缺席/拒绝 = 优雅退出**（§5.2-5——与 vnet 的 trap 面分工：设备全缺席/
 //! 传输层拒绝/校准域缺席 → 一行诊断 + park 不 trap；真链断（syscall 面/
 //! 设备完成项契约面）→ trap 只死自己）。**真机接线 = 段②**（rootfs 产链/
 //! mkcpio/spawn 装配不在本刀）。
@@ -58,14 +61,18 @@ mod guest {
     use berry_guiproto as gp;
     use berry_libc::io::{gift2_h, wm_push_h};
     use berry_sys::{
-        berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close,
+        berry_boot_event, berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close,
         berry_object_wait_many, berry_object_wait_one, berry_thread_sleep, berry_vmo_commit,
-        berry_vmo_create, berry_vmo_get_phys, berry_vmo_read, berry_vmo_write, Handle,
-        BERRY_ERR_AGAIN, BERRY_ERR_BUSY, CLOCK_MONOTONIC, SIGNAL_READABLE, SIGNAL_WRITABLE,
+        berry_vmo_create, berry_vmo_get_phys, berry_vmo_read, berry_vmo_write, classify_send,
+        Handle, BERRY_ERR_AGAIN, CLOCK_MONOTONIC, SIGNAL_READABLE, SIGNAL_WRITABLE, SendOutcome,
     };
     use berry_virtio as vio;
+    // 开机双模式（契约 §6.1 第 23 行）：就绪点投 `SYS_INPUTD`——阶段号取 berry-telface
+    // 的号镜像（内核车道 `berry_boot_event` 文档所指，与 berry-bootprogress::stage 同值互钉）。
+    use berry_telface::STAGE_SYS_INPUTD;
     use gui_inputd::{
-        key_frame, raw_from_wire, AbsCal, KeyPump, PointerPump, PumpConfig, PumpEvent, ScreenGeom,
+        classify_input_device, key_frame, plan_inputs, raw_from_wire, AbsCal, InputDevClass, InputPlan,
+        KeyPump, PointerPump, PumpConfig, PumpEvent, ScreenGeom,
     };
 
     // 链接种子（vprobe/vnet 同款）：无引用则 berry-libc 的 crt0 不进链接。
@@ -120,6 +127,8 @@ mod guest {
     /// （迟到上界 90+10k s，「send EBUSY 计」行在卷即自愈形）——巡检
     /// 哨按缺席 ≥2× 周期（≥120s）立案，勿以 ~90s 假阳性。
     const TALLY_PERIOD_NS: u64 = 60_000_000_000;
+    /// 键队列丢新即时行的帽（累计数进 tally kd=，即时行只为当场可见）。
+    const KEY_DROP_LOG_MAX: u32 = 8;
     /// GUI-5：wmd 推送快照超龄帽（Q11-②——age 超此值视同缺席，旁注降级
     /// 记账不命中；③降级态每帽值一跳重发 WAIT(0) 重探测）。
     const SNAPSHOT_STALE_CAP_NS: u64 = 10_000_000_000;
@@ -171,7 +180,8 @@ mod guest {
 
     /// 已认领设备的寄存器基 ×2（trap 整洁面用——单线程进程、认领后恒定；
     /// null = 该槽未认领：find 面自陷时设备尚未到手，无队列可撤。槽 0 =
-    /// tablet、槽 1 = 键盘——键盘缺席/降级时保持 null）。
+    /// 指针源〔平板 / 相对鼠标——没有指针设备时恒 null〕、槽 1 = 键盘——
+    /// 键盘缺席/降级时保持 null）。
     static mut CLAIMED_REGS: [*mut u32; 2] = [core::ptr::null_mut(); 2];
 
     /// DMA 面（vnet Dma 同款纯 VMO 机制——从不进任何地址空间）。
@@ -186,9 +196,9 @@ mod guest {
         posted: u16,
     }
 
-    /// 键盘第二实例面（分类认领的键盘类槽；`None` = 缺席/降级——serve/
-    /// serve_poll 两处第二台 harvest 都门控在这个 Option 上）。
-    struct KbDev {
+    /// 已认领设备的 DMA 面 + 寄存器基（指针源与键盘同形——serve/serve_poll 的
+    /// harvest 经它；`None` = 该类设备缺席/降级，对应 harvest 整段门控）。
+    struct Dev {
         d: Dma,
         regs: *mut u32,
     }
@@ -213,58 +223,77 @@ mod guest {
     }
 
     pub(super) fn run() {
-        let (slot, kslot) = match find_input_devices() {
-            Some(s) => s,
+        let plan = match find_input_devices() {
+            Some(p) => p,
             None => berry_libc::park(), // 诊断行已在 find 内打——优雅退出
         };
-        let regs = mmio(slot);
-        // SAFETY: 单线程进程；认领后恒定（trap() 的整洁面读它）。
-        unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(CLAIMED_REGS[0]), regs) };
-        if !negotiate(regs) {
-            println!("gui-inputd: 协商拒绝（无 VERSION_1/复位超时）；park");
-            berry_libc::park();
-        }
-        let (ax, ay) = match (
-            read_absinfo(regs, vio::input::ABS_X),
-            read_absinfo(regs, vio::input::ABS_Y),
-        ) {
-            (Some(a), Some(b)) => (a, b),
-            _ => {
-                println!("gui-inputd: ABS_INFO 缺席（归一化域不可得）；park");
-                berry_libc::park()
+        // —— 指针源（ADR #111：平板优先，其次相对鼠标；没有指针设备 = 键盘独走）。
+        // 平板：协商 → ABS_INFO 校准域（以设备自述为准）→ 绝对泵。相对鼠标：协商
+        // → 相对泵（像素坐标 = 夹在屏内的累积位移，不读 ABS_INFO）。两形共用
+        // eventq 建制（setup_dma / setup_queue / post_events / DRIVER_OK + kick）。
+        // 键盘独走：指针泵空转（永不出事件）、CLAIMED_REGS[0] 保持 null——下面的
+        // 指针段整段跳过。指针源的协商序与 ADR #111 之前逐字相同（CLAIMED →
+        // 复位/协商 → ABS_INFO → 建队 → DRIVER_OK），生产拓扑行为零漂移。
+        let geom = ScreenGeom { w: SCREEN_W, h: SCREEN_H };
+        let mut pointer: Option<Dev> = None;
+        let mut cal: Option<(vio::input::InputAbsInfo, vio::input::InputAbsInfo)> = None;
+        // 缺省泵 = 相对泵：相对鼠标与键盘独走两形都用它（键盘独走时永不被喂）。
+        let mut pump = PointerPump::new_relative(geom, gp::DELIVERY_BATCHED);
+        if let Some((slot, kind)) = plan.pointer {
+            let regs = mmio(slot);
+            // SAFETY: 单线程进程；认领后恒定（trap() 的整洁面读它）。
+            unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(CLAIMED_REGS[0]), regs) };
+            if !negotiate(regs) {
+                println!("gui-inputd: 协商拒绝（无 VERSION_1/复位超时）；park");
+                berry_libc::park();
             }
-        };
-        if ax.max <= ax.min || ay.max <= ay.min {
-            // 设备自述域退化：泵构造 assert 会 panic——缺席面提前优雅退出
-            println!("gui-inputd: ABS 域退化 x=[{},{}] y=[{},{}]；park", ax.min, ax.max, ay.min, ay.max);
-            berry_libc::park();
+            if kind == InputDevClass::Tablet {
+                let (ax, ay) = match (
+                    read_absinfo(regs, vio::input::ABS_X),
+                    read_absinfo(regs, vio::input::ABS_Y),
+                ) {
+                    (Some(a), Some(b)) => (a, b),
+                    _ => {
+                        println!("gui-inputd: ABS_INFO 缺席（归一化域不可得）；park");
+                        berry_libc::park()
+                    }
+                };
+                if ax.max <= ax.min || ay.max <= ay.min {
+                    // 设备自述域退化：泵构造 assert 会 panic——缺席面提前优雅退出
+                    println!("gui-inputd: ABS 域退化 x=[{},{}] y=[{},{}]；park", ax.min, ax.max, ay.min, ay.max);
+                    berry_libc::park();
+                }
+                pump = PointerPump::new(PumpConfig {
+                    geom,
+                    cal: AbsCal { min_x: ax.min, max_x: ax.max, min_y: ay.min, max_y: ay.max },
+                    delivery: gp::DELIVERY_BATCHED,
+                });
+                cal = Some((ax, ay));
+            }
+            let mut d = setup_dma();
+            // eventq = q0（规范 §5.8.6；statusq q1 v1 不建）。DRIVER_OK 前先挂
+            // 缓冲——设备从此有缓冲可写。
+            setup_queue(regs, 0, d.ring_pa, &d.lay);
+            post_events(&mut d);
+            wr(
+                regs,
+                vio::mmio::STATUS,
+                vio::ST_ACKNOWLEDGE | vio::ST_DRIVER | vio::ST_FEATURES_OK | vio::ST_DRIVER_OK,
+            );
+            // 初始填充后的 kick（规范整洁面；dmb 先行——整页写在门铃前排序）。
+            // SAFETY: 纯屏障指令，无内存操作数。
+            unsafe { core::arch::asm!("dmb ish") };
+            wr(regs, vio::mmio::Q_NOTIFY, 0);
+            pointer = Some(Dev { d, regs });
         }
-        let mut pump = PointerPump::new(PumpConfig {
-            geom: ScreenGeom { w: SCREEN_W, h: SCREEN_H },
-            cal: AbsCal { min_x: ax.min, max_x: ax.max, min_y: ay.min, max_y: ay.max },
-            delivery: gp::DELIVERY_BATCHED,
-        });
-        let mut d = setup_dma();
-        // eventq = q0（规范 §5.8.6；statusq q1 v1 不建）。DRIVER_OK 前先挂
-        // 缓冲——设备从此有缓冲可写。
-        setup_queue(regs, 0, d.ring_pa, &d.lay);
-        post_events(&mut d);
-        wr(
-            regs,
-            vio::mmio::STATUS,
-            vio::ST_ACKNOWLEDGE | vio::ST_DRIVER | vio::ST_FEATURES_OK | vio::ST_DRIVER_OK,
-        );
-        // 初始填充后的 kick（规范整洁面；dmb 先行——整页写在门铃前排序）。
-        // SAFETY: 纯屏障指令，无内存操作数。
-        unsafe { core::arch::asm!("dmb ish") };
-        wr(regs, vio::mmio::Q_NOTIFY, 0);
-        // 键盘第二实例（分类认领的键盘类槽）：全序与 tablet 同形（二次
+        let kslot = plan.keyboard;
+        // 键盘第二实例（认领计划里的键盘槽）：全序与指针源同形（二次
         // negotiate / 独立 8KiB VMO 的 setup_dma / setup_queue / post_events
         // / DRIVER_OK + kick）。**协商拒绝 = 降级无键盘面**（诊断行 + kb
         // 维持 None），不 park 整个输入服务——键盘是辅助设备，指针链不
         // 受牵连；CLAIMED_REGS[1] 只在 DRIVER_OK 写入前登基（此后设备才
         // 拥有环——trap 整洁面从这一刻起须能撤它）。
-        let mut kb: Option<KbDev> = None;
+        let mut kb: Option<Dev> = None;
         if let Some(ks) = kslot {
             let regs2 = mmio(ks);
             if negotiate(regs2) {
@@ -281,40 +310,64 @@ mod guest {
                 // SAFETY: 纯屏障指令，无内存操作数。
                 unsafe { core::arch::asm!("dmb ish") };
                 wr(regs2, vio::mmio::Q_NOTIFY, 0);
-                kb = Some(KbDev { d: d2, regs: regs2 });
+                kb = Some(Dev { d: d2, regs: regs2 });
             } else {
                 println!("gui-inputd: 键盘槽 {} 协商拒绝——降级无键盘面", ks);
             }
         }
-        // up 行保留「gui-inputd: up」字样（tools/smoke.sh fail 文案引用）；
-        // 行尾扩注键盘认领态（两台设备分类认领的对外自述）。
-        if let Some(ks) = kslot.filter(|_| kb.is_some()) {
-            println!(
-                "gui-inputd: up slot={} q={}x{}B cal=x[{},{}) y[{},{}) kb=slot {}",
-                slot, QSIZE, EVT_BUF_SZ, ax.min, ax.max, ay.min, ay.max, ks
+        // up 行保留「gui-inputd: up」字样（tools/smoke.sh fail 文案引用）；行尾
+        // 按拓扑扩注指针源（平板带校准域——ADR #111 之前的逐字原形 / 相对鼠标
+        // rel / 无指针 none）与键盘认领态。
+        let kb_ok = kslot.filter(|_| kb.is_some());
+        if let (Some((ax, ay)), Some((slot, InputDevClass::Tablet))) = (cal, plan.pointer) {
+            up_line(
+                format_args!(
+                    "gui-inputd: up slot={} q={}x{}B cal=x[{},{}] y[{},{}]",
+                    slot,
+                    QSIZE,
+                    EVT_BUF_SZ,
+                    ax.min,
+                    ax.max,
+                    ay.min,
+                    ay.max
+                ),
+                kb_ok,
             );
+        } else if let Some((slot, _)) = plan.pointer {
+            up_line(format_args!("gui-inputd: up slot={} q={}x{}B rel", slot, QSIZE, EVT_BUF_SZ), kb_ok);
         } else {
-            println!(
-                "gui-inputd: up slot={} q={}x{}B cal=x[{},{}) y[{},{}) kb=none",
-                slot, QSIZE, EVT_BUF_SZ, ax.min, ax.max, ay.min, ay.max
-            );
+            up_line(format_args!("gui-inputd: up slot=none"), kb_ok);
         }
+        // 开机事件环（契约 §6.1 第 23 行「SYS_INPUTD | gui-inputd | 就绪」）：与
+        // `gui-inputd: up` 同一时刻投一条——本进程由 svcmgr 经 SpawnSpec.boot_role
+        // 授予角色；返回非零一律忽略（无角色 -EACCES / 老内核无 0x43 号），零新增串口行。
+        let _ = berry_boot_event(0, STAGE_SYS_INPUTD, 0);
         let mut kpump = KeyPump::new();
-        serve(&mut d, regs, kb.as_mut(), &mut pump, &mut kpump);
+        serve(pointer.as_mut(), kb.as_mut(), &mut pump, &mut kpump);
     }
 
-    /// 扫 32 槽按设备类**分类认领**（vnet find_device 对称面；did=18 按类
-    /// 分流——net/block 槽合法同席不算）。分类探测 = config EV_BITS(EV_ABS)
-    /// 位图查 ABS_X+ABS_Y 双位（`has_abs_xy`）：在场 = 指针类（tablet），
-    /// 缺席 = 键盘类（keyboard——QEMU virtio-keyboard 无绝对轴）。执法面：
-    /// 指针类**恰 1**（0/多 = 优雅退出，诊断行原句）、键盘类**至多 1**
-    /// （多出打诊断行忽略不 park）。版本检查对每个被认领槽各自执行。
-    /// **None = 优雅退出**（设备缺席/多设备歧义/legacy 传输层——诊断行 +
-    /// park，§5.2-5）；坏 magic = 窗口破坏（系统级）→ trap loud（vnet
-    /// 同口径）。返回 `(tablet_slot, Option<kb_slot>)`。
-    fn find_input_devices() -> Option<(usize, Option<usize>)> {
+    /// up 行（对外自述）：`head` 是已格式化的行头，行尾补键盘认领态。
+    fn up_line(head: core::fmt::Arguments, kb: Option<usize>) {
+        match kb {
+            Some(ks) => println!("{head} kb=slot {ks}"),
+            None => println!("{head} kb=none"),
+        }
+    }
+
+    /// 扫 32 槽按设备类**逐槽分类、定认领计划**（vnet find_device 对称面；did=18
+    /// 按类分流——net/block 槽合法同席不算）。分类探测 = config `EV_BITS` 位图
+    /// （`has_abs_xy` / `has_rel_xy`）：绝对轴在场 = 平板、相对轴在场 = 相对鼠标、
+    /// 都不在 = 键盘（`classify_input_device` 单源）；认领计划归 `plan_inputs`
+    /// （指针源取首台平板，没有平板取首台相对鼠标；键盘至多 1）。
+    ///
+    /// 执法面（ADR #111：`n_tablet == 1` 硬门禁已解除）：**三类全缺席才优雅
+    /// 退出**；legacy 槽（非 modern v2）剔出认领——诊断行，不连坐其它设备；
+    /// 计划没选上的同类槽不认领（诊断行——设备留在那里，不复位、不建队）。
+    /// **None = 优雅退出**（诊断行 + park，§5.2-5）；坏 magic = 窗口破坏（系统
+    /// 级）→ trap loud（vnet 同口径）。
+    fn find_input_devices() -> Option<InputPlan> {
         // SAFETY: 窗口经 spawn 映射（Device-nGnRnE）；逐字 volatile；只读
-        // ID 头（写面在协商序内；分类探测的 config 写在 claims 决出后）。
+        // ID 头（写面在协商序内；分类探测的 config 写在 did=18 命中的槽上）。
         let base = VIRTIO_MMIO_VA as *const u32;
         let mut hits = [0usize; VIRTIO_MMIO_SLOTS];
         let mut n = 0usize;
@@ -330,53 +383,54 @@ mod guest {
                 n += 1;
             }
         }
-        // 逐槽分类：指针类计位（须恰 1）、键盘类取首台（多余忽略打诊断）。
-        let mut n_tablet = 0usize;
-        let mut tablet = 0usize;
-        let mut kb: Option<usize> = None;
+        // 逐槽分类 + 版本检查：legacy 槽不进认领计划（哪一类坏了只少那一类——
+        // 旧「键盘是增强面，legacy 降级不连坐指针」的口径推广到三类）。
+        let mut devs = [(0usize, InputDevClass::Keyboard); VIRTIO_MMIO_SLOTS];
+        let mut m = 0usize;
         for i in 0..n {
             let slot = hits[i];
-            if has_abs_xy(mmio(slot)) {
-                n_tablet += 1;
-                tablet = slot;
-            } else if kb.is_none() {
-                kb = Some(slot);
-            } else {
-                println!("gui-inputd: slot {} 键盘类多出（至多 1）——忽略", slot);
-            }
-        }
-        if n_tablet != 1 {
-            println!("gui-inputd: input slots = {}（须恰 1）；park", n_tablet);
-            return None;
-        }
-        // 版本检查（modern v2）对每个被认领槽各自执行（tablet + kb）。
-        if !check_modern(tablet) {
-            return None;
-        }
-        if let Some(ks) = kb {
-            // 键盘是增强面（协商拒绝同口径）：legacy 键盘槽降级忽略，不连坐
-            // tablet 指针服务。
-            let regs = mmio(ks);
+            let regs = mmio(slot);
+            let class = classify_input_device(has_abs_xy(regs), has_rel_xy(regs));
             let ver = unsafe { core::ptr::read_volatile(regs.add(vio::mmio::VERSION / 4)) };
             if ver != vio::mmio::VERSION_MODERN {
-                println!("gui-inputd: 键盘槽 {} ver={}（legacy 不支）——降级无键盘面", ks, ver);
-                kb = None;
+                println!("gui-inputd: slot {} {} ver={}（legacy 不支）——不认领", slot, class_word(class), ver);
+                continue;
+            }
+            devs[m] = (slot, class);
+            m += 1;
+        }
+        let plan = plan_inputs(devs[..m].iter().copied());
+        for &(slot, class) in &devs[..m] {
+            let claimed = match class {
+                InputDevClass::Tablet => plan.pointer == Some((slot, InputDevClass::Tablet)),
+                InputDevClass::Mouse => plan.pointer == Some((slot, InputDevClass::Mouse)),
+                InputDevClass::Keyboard => plan.keyboard == Some(slot),
+            };
+            if !claimed {
+                println!(
+                    "gui-inputd: slot {} {}不认领（指针源 slot {}、键盘 slot {}已定）",
+                    slot,
+                    class_word(class),
+                    plan.pointer.map_or(-1isize, |(s, _)| s as isize),
+                    plan.keyboard.map_or(-1isize, |s| s as isize)
+                );
             }
         }
-        Some((tablet, kb))
-    }
-
-    /// 版本检查（单槽）：legacy 传输层 = 优雅退出（诊断行 + false）。
-    fn check_modern(slot: usize) -> bool {
-        let regs = mmio(slot);
-        let ver = unsafe { core::ptr::read_volatile(regs.add(vio::mmio::VERSION / 4)) };
-        if ver != vio::mmio::VERSION_MODERN {
-            println!("gui-inputd: slot {} ver={}（legacy 不支）；park", slot, ver);
-            return false;
+        if !plan.accepts() {
+            println!("gui-inputd: input slots = {}（无指针无键盘）；park", n);
+            return None;
         }
-        true
+        Some(plan)
     }
 
+    /// 诊断行里的类名（带空格尾——拼进句子里）。
+    fn class_word(class: InputDevClass) -> &'static str {
+        match class {
+            InputDevClass::Tablet => "平板类",
+            InputDevClass::Mouse => "相对鼠标类",
+            InputDevClass::Keyboard => "键盘类",
+        }
+    }
     /// 占用槽的寄存器基（u32 字指针——偏移一律 `/4` 进字单位）。
     fn mmio(slot: usize) -> *mut u32 {
         (VIRTIO_MMIO_VA + (slot * VIRTIO_MMIO_STRIDE) as u64) as *mut u32
@@ -509,15 +563,16 @@ mod guest {
         vio::input::parse_input_absinfo(&buf)
     }
 
-    /// 分类探测（认领门多设备分类）：config EV_BITS(EV_ABS) 位图里
-    /// ABS_X+ABS_Y 双位在场 = 指针类（tablet）；缺席 = 键盘类（QEMU
-    /// virtio-keyboard 无绝对轴，size=0 即双位缺席）。位判走
-    /// `bitmap_test` 单源（LSB-first，越图幅恒 false——「键盘类」与「位图
-    /// 短」同判，分类面天然免疫 size 野值）；size 越出 union 128B 窗 =
-    /// 设备面野值，钳到窗幅（窗口外字节不读）。
-    fn has_abs_xy(regs: *mut u32) -> bool {
+    /// 分类探测（认领门逐槽分类）：config `EV_BITS(ev_type)` 位图里 `a`+`b` 双位
+    /// 都在场。平板判据 = `EV_ABS` 的 `ABS_X`+`ABS_Y`（virtio-tablet）；相对鼠标
+    /// 判据 = `EV_REL` 的 `REL_X`+`REL_Y`（virtio-mouse——平板的 `EV_REL` 位图
+    /// 里只有滚轮位，不会被误判）；两个判据都不中 = 键盘（QEMU virtio-keyboard
+    /// 两类轴位图 size 都是 0）。位判走 `bitmap_test` 单源（LSB-first，越图幅恒
+    /// false——「缺席」与「位图短」同判，分类面天然免疫 size 野值）；size 越出
+    /// union 128B 窗 = 设备面野值，钳到窗幅（窗口外字节不读）。
+    fn has_bits(regs: *mut u32, ev_type: u16, a: u16, b: u16) -> bool {
         cfg_wr8(regs, vio::mmio::CONFIG, vio::input::INPUT_CFG_SEL_EV_BITS);
-        cfg_wr8(regs, vio::mmio::CONFIG + 1, vio::input::EV_ABS as u8);
+        cfg_wr8(regs, vio::mmio::CONFIG + 1, ev_type as u8);
         let size = cfg_rd8(regs, vio::mmio::CONFIG + 2) as usize;
         if size == 0 {
             return false;
@@ -527,10 +582,18 @@ mod guest {
         for i in 0..n {
             bm[i] = cfg_rd8(regs, vio::mmio::CONFIG + 8 + i);
         }
-        vio::input::bitmap_test(&bm[..n], vio::input::ABS_X)
-            && vio::input::bitmap_test(&bm[..n], vio::input::ABS_Y)
+        vio::input::bitmap_test(&bm[..n], a) && vio::input::bitmap_test(&bm[..n], b)
     }
 
+    /// 平板判据：`EV_ABS` 位图里 `ABS_X`+`ABS_Y` 双位在场。
+    fn has_abs_xy(regs: *mut u32) -> bool {
+        has_bits(regs, vio::input::EV_ABS, vio::input::ABS_X, vio::input::ABS_Y)
+    }
+
+    /// 相对鼠标判据：`EV_REL` 位图里 `REL_X`+`REL_Y` 双位在场。
+    fn has_rel_xy(regs: *mut u32) -> bool {
+        has_bits(regs, vio::input::EV_REL, gui_inputd::REL_X, gui_inputd::REL_Y)
+    }
     /// DMA VMO + 几何（vnet setup_dma 同款）：页 0 ring PA / 页 1 缓冲带 PA。
     fn setup_dma() -> Dma {
         let lay = match vio::RingLayout::new(QSIZE as usize) {
@@ -615,7 +678,8 @@ mod guest {
         }
         for i in 0..QSIZE as usize {
             if vio::publish(ring, &d.lay, i as u16).is_none() {
-                trap(); // 布局几何恒在页内；防御面
+                println!("gui-inputd: publish q0 head {} 失败（qsize=0 或环页越界）", i);
+                trap(); // 布局几何恒在页内，防御面
             }
         }
         if berry_vmo_write(d.vmo, ring.as_ptr(), RING_PAGE, 4096) != 0 {
@@ -708,19 +772,24 @@ mod guest {
 
     /// 应答发送（受激面——服务端永不主动 send）：EBUSY → wait WRITABLE
     /// 10s 重臂重发（阻塞形态，自旋形态的公平分槽面——G-eco-b 铁律）；
-    /// 其它错 = 链断 loud。观测面：EBUSY 重试计数——首轮与每次翻倍各打
-    /// 一行（c=1/2/4/8…幂次节流防刷屏），累计入 [`SEND_EBUSY`]（控制流
-    /// 零改动——纯旁路）。
+    /// 对端 DEAD 丢掉这条应答即返（订阅者先死不杀服务，分类单源
+    /// `classify_send`）；其它错 = 链断 loud。观测面：EBUSY 重试计数——首轮
+    /// 与每次翻倍各打一行（c=1/2/4/8…幂次节流防刷屏），累计入 [`SEND_EBUSY`]
+    /// （控制流零改动——纯旁路）。
     fn send_rep(h: Handle, rep: &[u8]) {
         let mut c = 0u64; // 本轮 EBUSY 计（幂次节流打印的判据）
         loop {
             let s = berry_channel_send(h, rep.as_ptr(), rep.len(), core::ptr::null(), 0);
-            if s == 0 {
-                return;
-            }
-            if s != BERRY_ERR_BUSY {
-                println!("gui-inputd: send 失败 {}", s);
-                trap();
+            match classify_send(s) {
+                SendOutcome::Queued => return,
+                // 对端 DEAD：订阅者已走，事件应答无处可投——丢弃即返，不
+                // 打印不自陷（自陷 = 输入服务被单个死订阅者杀死）。
+                SendOutcome::PeerGone => return,
+                SendOutcome::Fatal(_) => {
+                    println!("gui-inputd: send 失败 {}", s);
+                    trap();
+                }
+                SendOutcome::Busy => {}
             }
             c += 1;
             // SAFETY: 单线程进程独占（WM_CACHE 同款面；serve tally 读点同
@@ -1025,13 +1094,15 @@ mod guest {
             if c.forced_sent {
                 return; // 本悬挂段已强制过——单发帽，不对死通道连发
             }
-            // 在途悬挂（>15s 无应答）：强制清位重发一次 WAIT(0)——修
-            // 「wmd 死于 WAIT 在途 ⇒ 门永闭 ⇒ 重探测零发」。重臂侧配
-            // 对截断见 `wm_on_reply`（同版本不重臂——回声环防线）。
+            // 在途 WAIT 超 15s 无应答（安静段——桌面静止时 wmd 不回 WAIT 是
+            // 设计内常态，每靴固定出现两次左右）：强制清位重发一次 WAIT(0)——
+            // 修「wmd 死于 WAIT 在途 ⇒ 门永闭 ⇒ 重探测零发」。重臂侧配对截断
+            // 见 `wm_on_reply`（同版本不重臂——回声环防线）。行文用安静段口气
+            // （GUI 根修第二轮 V-5：旧文案「在途悬挂」读起来像卡死）。
             c.forced_sent = true;
             c.outstanding = false;
             println!(
-                "gui-inputd: wm WAIT 在途悬挂（{}s）——强制清位重发探测",
+                "gui-inputd: wm WAIT 安静段（{}s 无应答）——重发一次探测（桌面静止时属常态）",
                 t.saturating_sub(c.wait_ns) / 1_000_000_000
             );
             c.probe_ns = t;
@@ -1059,8 +1130,10 @@ mod guest {
     /// 不改 wire）。**步进睡改形 R2 阻断①门控**：`push != 0` 时步进睡改
     /// wait_many([push]) 可读并等（快照应答到达即醒——收割/消费恒在 serve
     /// 回环顶，本处只借它做步进钟不双消费；deadline = min(步进, 轮询死线)
-    /// 防睡过 30s 帽）；`push == 0`（rootfs 相 wmd 未起）时 thread_sleep
-    /// 现形逐字节保留——wait_many 空转 = 活锁自旋。
+    /// 防睡过 30s 帽）；**push 已可读（应答在队未被消费）时等待立即返回，
+    /// 须改睡一步**（GUI 根修第二轮 V-4——否则整段 POLL 空转）；`push == 0`
+    /// （rootfs 相 wmd 未起）时 thread_sleep 现形逐字节保留——wait_many 空转
+    /// = 活锁自旋。
     ///
     /// 键出向混排：KeyPump drain 出的字节逐个经 `key_frame` 构键帧（帧形
     /// 单源在 lib——device_id=DEV_KEYBOARD、x=字节），与指针事件**同批**进
@@ -1068,9 +1141,8 @@ mod guest {
     /// 留队下轮）；指针事件先填位、键帧补余位。键帧不做 wm_annotate
     /// （窗位注记对键无意义——键无坐标手势面）。
     fn serve_poll(
-        d: &mut Dma,
-        regs: *mut u32,
-        kb: &mut Option<&mut KbDev>,
+        pointer: &mut Option<&mut Dev>,
+        kb: &mut Option<&mut Dev>,
         pump: &mut PointerPump,
         kpump: &mut KeyPump,
         h: Handle,
@@ -1081,7 +1153,10 @@ mod guest {
         let deadline = now() + POLL_BLOCK_CAP_NS;
         let mut evs = [ZERO_PE; gp::INPUT_EVENTS_MAX];
         loop {
-            harvest(d, regs, pump);
+            // 指针源缺席（键盘独走）时整段跳过——泵不被喂，drain 恒空。
+            if let Some(p) = pointer.as_deref_mut() {
+                harvest(&mut p.d, p.regs, pump);
+            }
             if let Some(k) = kb.as_deref_mut() {
                 harvest(&mut k.d, k.regs, kpump);
             }
@@ -1123,7 +1198,7 @@ mod guest {
                 let sigs = [SIGNAL_READABLE];
                 let mut idx = usize::MAX;
                 let mut obs = 0u64;
-                let _ = berry_object_wait_many(
+                let s = berry_object_wait_many(
                     items.as_ptr(),
                     sigs.as_ptr(),
                     1,
@@ -1131,6 +1206,16 @@ mod guest {
                     &mut idx,
                     &mut obs,
                 );
+                if s == 0 {
+                    // push 可读 = wmd 的快照应答在队（本处只借它做步进钟、不消费——
+                    // 消费归 serve 回环顶路②）。应答不被消费就整段 POLL 恒可读，
+                    // 等待每拍立即返回、收割循环空转到 30s 帽——空闲桌面每分钟约
+                    // 半分钟烧满一个核（GUI 根修第二轮 V-4 实测）。可读时改睡一步，
+                    // 应答留给回环顶。
+                    if berry_thread_sleep(now() + POLL_STEP_NS) != 0 {
+                        trap();
+                    }
+                }
             } else if berry_thread_sleep(t + POLL_STEP_NS) != 0 {
                 trap();
             }
@@ -1149,9 +1234,8 @@ mod guest {
     /// 回环顶重查 used 环后重臂续等；v1 设备无可等待内核对象，「设备项
     /// 条件化入列」由 tick 兜底执行）。
     fn serve(
-        d: &mut Dma,
-        regs: *mut u32,
-        kb: Option<&mut KbDev>,
+        pointer: Option<&mut Dev>,
+        kb: Option<&mut Dev>,
         pump: &mut PointerPump,
         kpump: &mut KeyPump,
     ) -> ! {
@@ -1177,8 +1261,10 @@ mod guest {
         // push 路收口同口径（快照应答零随行 + 富余）
         let mut phs = [0 as Handle; 4];
         let mut sub_delivery: Option<u8> = None;
-        // serve 内 kb 以 `&mut Option<&mut KbDev>` 持有（serve_poll 每次取
-        // 重借用，回环顶的收割面共用同一门控）。
+        // serve 内 pointer / kb 以 `&mut Option<&mut Dev>` 持有（serve_poll 每次取
+        // 重借用，回环顶的收割面共用同一门控；pointer 为 None = 没有指针设备，
+        // 键盘独走）。
+        let mut pointer = pointer;
         let mut kb = kb;
         // 观测面 tally 计数（纯旁路零控制流改动）：harvest_total = 收割喂
         // 泵累计——两台泵各自的自由运行 u16 `harvested` 游标按回环顶快照
@@ -1194,18 +1280,36 @@ mod guest {
         let mut polls_served: u64 = 0;
         let mut tally_n: u64 = 0;
         let mut last_tally_ns = now();
-        let mut h_pt_prev = d.harvested;
+        let mut h_pt_prev = pointer.as_ref().map_or(0, |p| p.d.harvested);
         let mut h_kb_prev = kb.as_ref().map_or(0, |k| k.d.harvested);
+        // 键队列丢新的即时代码面（帽 KEY_DROP_LOG_MAX 行；累计数另进每拍 tally 的 kd=）：
+        // 丢键要在生产串口上当场看得见，不等 60 秒一拍。
+        let mut kb_drop_prev = kpump.dropped_bytes();
+        let mut kb_drop_lines = 0u32;
         loop {
-            harvest(d, regs, pump); // 空闲期收割（tick 心跳的消费点）
+            // 空闲期收割（tick 心跳消费点）；指针源缺席时跳过。
+            if let Some(p) = pointer.as_deref_mut() {
+                harvest(&mut p.d, p.regs, pump);
+            }
             if let Some(k) = kb.as_deref_mut() {
                 // 第二台收割喂 KeyPump（键盘 eventq——同 tick 心跳消费点）
                 harvest(&mut k.d, k.regs, kpump);
             }
+            let kb_drop_now = kpump.dropped_bytes();
+            if kb_drop_now > kb_drop_prev {
+                let n = kb_drop_now - kb_drop_prev;
+                kb_drop_prev = kb_drop_now;
+                kb_drop_lines += 1;
+                if kb_drop_lines <= KEY_DROP_LOG_MAX {
+                    println!("gui-inputd: key queue full, newest dropped x{n}");
+                }
+            }
             // 观测面对账（上一拍以来两泵游标推进——含 serve_poll 内收割）。
-            harvest_total =
-                harvest_total.wrapping_add(d.harvested.wrapping_sub(h_pt_prev) as u64);
-            h_pt_prev = d.harvested;
+            if let Some(p) = pointer.as_ref() {
+                harvest_total =
+                    harvest_total.wrapping_add(p.d.harvested.wrapping_sub(h_pt_prev) as u64);
+                h_pt_prev = p.d.harvested;
+            }
             if let Some(k) = kb.as_ref() {
                 harvest_total =
                     harvest_total.wrapping_add(k.d.harvested.wrapping_sub(h_kb_prev) as u64);
@@ -1221,8 +1325,9 @@ mod guest {
                 // 对称；单侧 volatile 无意义，对抗审查 P3 裁定）。
                 let ebusy = unsafe { *core::ptr::addr_of!(SEND_EBUSY) };
                 println!(
-                    "gui-inputd: tally h={} p={} e={} q={}/{}",
-                    harvest_total, polls_served, ebusy, pump.pending(), kpump.pending()
+                    "gui-inputd: tally h={} p={} e={} q={}/{} kd={}",
+                    harvest_total, polls_served, ebusy, pump.pending(), kpump.pending(),
+                    kpump.dropped_bytes()
                 );
                 if tally_n % 10 == 0 {
                     // 每 10 拍附 wm 面一行（降级/在途/强发三布尔的 0/1 串）。
@@ -1273,7 +1378,7 @@ mod guest {
                     },
                     gp::OP_INPUT_POLL => match gp::parse_input_poll_req(&msg[..nb]) {
                         Some(max) => {
-                            serve_poll(d, regs, &mut kb, pump, kpump, h, push, max, &mut rep);
+                            serve_poll(&mut pointer, &mut kb, pump, kpump, h, push, max, &mut rep);
                             // 观测面：serve_poll 完成计数（含 ST_EAGAIN 帽
                             // 到点形——完成即计，与应答内容无关）。
                             polls_served += 1;

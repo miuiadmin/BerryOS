@@ -43,10 +43,16 @@
 # （与 soak/smoke/soak-smp 四方零交集）。长跑后台须显式 timeout
 # ≥7200000ms（30min 默认帽连坐杀先例）。SOAKG3_KEEP_LOG=1 成功亦留档。
 set -u
+export LC_ALL=C # 语区钉（2026-12-05，markers.sh 自检机查）：BSD grep/tr 在 UTF-8 语区遇串口非法字节会漏判标记或截断摘录——按字节判。
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 cd "$SCRIPT_DIR/.."
 source "$SCRIPT_DIR/paths.sh"
+# 致命行零次（反向标记）助手单源 tools/markers.sh 的 kernel_panic_check：boot
+# 覆盖、心跳轮询与时延结算环里见致命行即红（soak-smp.sh 同款）——本件带
+# soakload 舰队 master，它的采纳数断言 panic 时对核续跑、标记与心跳照常到齐，
+# 只数标记的门要等满帽才红。source 只落定义，无副作用。
+source "$SCRIPT_DIR/markers.sh"
 
 # ---------- --selftest（零 QEMU；前置拒面钉板——端口/盘面/对端之前） ----------
 # sync-public 同款合成腿风格：脚本副本 + paths.sh 入 sandbox（ROOT 恒沙箱——
@@ -59,6 +65,7 @@ if [ "${1:-}" = "--selftest" ]; then
   mkdir -p "${SELF}/root/tools"
   cp "${BASH_SOURCE[0]}" "${SELF}/root/tools/soak-g3.sh"
   cp "$SCRIPT_DIR/paths.sh" "${SELF}/root/tools/paths.sh"
+  cp "$SCRIPT_DIR/markers.sh" "${SELF}/root/tools/markers.sh"
   S="${SELF}/root/tools/soak-g3.sh"
 
   legs=0; fails=0
@@ -347,12 +354,23 @@ SKT_LOG=$(mktemp "${TMPDIR:-/tmp}/berryos-sktclient.XXXXXX")
   exec python3 tools/evsclient.py 18083 SKT ) > "$SKT_LOG" 2>&1 &
 SKT_PID=$!
 
+# —— fw_cfg 多卷发现环（smoke.sh 同款：rootfs0..9 连续前缀拼接，缺席回落旧名单
+# 单卷；soak.sh、soak-smp.sh 同改——A1-3b 多卷产链之后旧名单的单卷 rootfs.cpio
+# 超过单卷帽，装载返空、内核打 `ROOTFS vmo=none`，生态标记永远到不了）。
+FWCFG=""
+vi=0
+while [ -f "rootfs$vi.cpio" ]; do
+  FWCFG="$FWCFG -fw_cfg name=opt/berry/rootfs$vi,file=rootfs$vi.cpio"
+  vi=$((vi+1))
+done
+[ -n "$FWCFG" ] || FWCFG="-fw_cfg name=opt/berry/rootfs,file=rootfs.cpio"
+
 # —— QEMU（soak-smp 全量形态 + 三门控键：soak 心跳 + soakload 满载舰队
 # + lat 常驻再触发〔C 形——BENCHLAT 恰 拍数+1 周期行执法，§4 基线已
 # 升格；旧「一次性采样」注已正（f4 F9）〕；stdin /dev/null）——
 echo "soak-g3: QEMU 启动（-smp 2 + lockdep feature 镜像 + soak/soakload/lat 三门控；$MINUTES 拍；首拍帽 ${FIRST_BEAT_CAP}s / 单拍帽 ${PER_BEAT_CAP}s / park 帽 +${PARK_CAP} / 总帽 ${TOTAL_CAP}s$( [ "$CALIBRATE" -eq 1 ] && echo '；CALIBRATE 模式——lat 帽只观测不执法' ))"
 "$QEMU" -machine virt -cpu cortex-a72 -m 128M -nographic -smp 2 -kernel "$KERNEL" \
-  -fw_cfg name=opt/berry/rootfs,file=rootfs.cpio \
+  $FWCFG \
   -fw_cfg name=opt/berry/soak,string=1 \
   -fw_cfg name=opt/berry/soakload,string=1 \
   -fw_cfg name=opt/berry/lat,string=1 \
@@ -372,6 +390,7 @@ t0=$(date +%s)
 COVER=("SMP ok ncores=2" "SOAK gate on" "LAT trig armed" "SOAKLOAD fleet on n=3" "LOCKDEP selftest ok" "LATSGI gate on" "ECO ok" "VIRTIO ok" "SKT ok n=" "FAT ok n=" "NET ok ping=" "DNS ok addr=" "TCP ok echo=" "TCPS ok echo=" "EVS ok n=2")
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null || fail "QEMU 提前退出（boot 期崩溃？）"
+  kernel_panic_check "soak-g3 boot" "$LOG"
   missing=""
   for m in "${COVER[@]}"; do
     command grep -aqF "$m" "$LOG" || missing="${missing:+$missing }$m"
@@ -432,6 +451,7 @@ LAT_OBS="(lat 面待终验)"
 while :; do
   kill -0 "$QEMU_PID" 2>/dev/null \
     || fail "QEMU 中途退出（崩溃/panic？——心跳表与日志尾部见上）"
+  kernel_panic_check "soak-g3" "$LOG"
   KILL_NOW=$(command grep -ac 'G1.5: kill user task' "$LOG" 2>/dev/null || true)
   KILL_NOW=${KILL_NOW:-0}
   [ "$KILL_NOW" -gt "$KILL_BASE" ] \
@@ -486,6 +506,7 @@ while :; do
   LAT_OK_SGI=$(command grep -ac 'LATSGI ok n=32' "$LOG" 2>/dev/null || true); LAT_OK_SGI=${LAT_OK_SGI:-0}
   [ "$LAT_OK_IPC" -ge $(( N_FINAL + 1 )) ] && [ "$LAT_OK_SGI" -ge $(( N_FINAL + 1 )) ] && break
   kill -0 "$QEMU_PID" 2>/dev/null || fail "lat 结算期 QEMU 退出（周期内崩溃/panic？——心跳表与日志尾部见上）"
+  kernel_panic_check "soak-g3 lat" "$LOG"
   [ $(( $(date +%s) - ts )) -gt 45 ] \
     && fail "lat 面：末拍周期行 45s 未落齐（LATIPC ${LAT_OK_IPC}/LATSGI ${LAT_OK_SGI} ≠ $(( N_FINAL + 1 ))——触发断链/周期挂死）"
   sleep 2

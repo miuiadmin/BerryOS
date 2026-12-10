@@ -1,0 +1,23 @@
+[package]
+name = "berry-unwind"
+version.workspace = true
+edition = "2021"
+# devtools §二.1 首刀（.agents/plans/devtools/design.md 契约二.1「废除帧
+# 指针盲猜，原生解析 .eh_frame」）：零分配紧凑栈展开纯核——.eh_frame_hdr
+# 头与二分索引表、.eh_frame 的 CIE/FDE 记录与常用 DW_CFA_ 指令子集的
+# DWARF CFI 状态机，由给定 PC 与寄存器快照推出返回地址链（含叶子函数）。
+# 零 unsafe 零依赖零分配零 IO：内存与寄存器访问经 Context trait 借入，
+# cfg_attr(not(test), no_std)；域外输入 loud 拒不 panic。消费面（崩溃信号
+# 处理、cbox 内核采样、性能剖析中断上下文）接线归内核面，后续刀。host
+# 测试经 justfile test-host 显式行跑。
+description = "BerryOS zero-alloc DWARF CFI stack unwinder core: .eh_frame_hdr binary search + .eh_frame CIE/FDE state machine (devtools contract 2.1)"
+license = "Apache-2.0"
+
+[dependencies]
+
+# 宿主自检面（devtools §二.1 第二条）：自检用例写在示例文件里，开 test 才随
+# `cargo test -p berry-unwind` 一起跑。`std` 宿主件——none 目标上不编（构建入口
+# 不点名本 crate 的示例）。
+[[example]]
+name = "unwind-check"
+test = true

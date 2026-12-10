@@ -28,8 +28,11 @@ desktop miss                     → 焦点保持不变
 点击当前焦点窗                   → no-op，不 bump，不打标记
 ```
 
-桌面 miss 不清焦：v1 桌面由 launcher 以 surface_id=0 呈现，不是 WM 窗口；
+桌面 miss 不清焦：立稿时 v1 桌面由 launcher 以 surface_id=0 呈现，不是 WM 窗口；
 造 window=0 焦点会形成第二语义。点击桌面后键盘仍路由到原焦点窗。
+现状注（2026-11-28）：2026-11-27 起桌面在窗表里是带桌面旗标的 APP 层窗、launcher
+以 0xFFFF 系统面提交，见[窗表笔记](../.agents/notes/implemented/2026-11-27-窗表成为前台真值的唯一权威.md)；
+命中桌面窗不接焦的裁决不变，wmd 的返回键桌面态守卫也以它为准。
 
 ## §2 快照与输入锁
 

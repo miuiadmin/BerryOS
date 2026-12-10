@@ -1,3 +1,11 @@
+// 未编译存档件（历史基线参考；Wave 10 显式归档登记）
+// 孤儿文件（不参与编译）——保留供历史参考，待归档
+// 地基线（BerryUI TriPlatformControls 那一条）的件：lib.rs 没有它的 `mod` 声明，全仓
+// 没有引用，也没有 `#[path]` 把它挂进任何目标（2026-12-08 核过）。11-16 到 11-19 跨根
+// 合龙把文件并了进来，模块表取的是产品线的（pattern / components / shell）。12-03
+// 「参数化组件包 shell」笔记对 widgets.rs 的裁决是不接进编译面；其余同族的件要不要
+// 接回归 owner。勿当现役代码引用或审计。
+
 //! LongPress 纯手势 helper。
 //!
 //! Msg wire 没有时间戳；与 SwipePager 吸附相同，长按起拍锚定在 Press 后
@@ -6,7 +14,9 @@
 
 use crate::desc::{Msg, NodeId};
 
-pub const LONG_PRESS_NS: u64 = 500_000_000;
+/// 长按阈：取引擎 referee 的单源 `hit::LONG_PRESS_NS`——本 helper 与
+/// `Msg::LongPress` 是同一手势、同一阈值。
+pub use crate::hit::LONG_PRESS_NS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LongPressOutcome {

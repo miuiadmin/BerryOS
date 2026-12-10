@@ -182,10 +182,12 @@ mod contract_pins {
         assert!(berry_power::CAP_SRC_THERMAL < CAP_SOURCES as u8);
         assert!(berry_power::CHG_SLOT_JEITA < CHG_SLOTS as u8);
         // util per-CPU 面（UtilTrack，berry-power util 模块 re-export 自
-        // berry-emface 单源）与 EM 双核域同宽——util 消费位与 EM 选核的
-        // CPU 编号轴一致。
-        assert_eq!(berry_power::util::UTIL_NR_CPU, 2);
-        assert_eq!(QEMU_VIRT_DUAL.cpu_mask.count_ones() as usize, berry_power::util::UTIL_NR_CPU);
+        // berry-emface 单源）与 EM 的 CPU 编号轴一致：Wave 2BF 起全域
+        // 槽宽升 16（同 Topo::capacity / PER_CPU_RQ / balface::PERCPU_SLOTS
+        // 定长口径）；现役 QEMU 双核域 mask 仍为 2 核（槽宽 ≥ 域宽，直索引
+        // 零漂移）。钉板 8→16 = 本枝 2BF 升槽同步收口（滞后钉板补齐）。
+        assert_eq!(berry_power::util::UTIL_NR_CPU, 32);
+        assert_eq!(QEMU_VIRT_DUAL.cpu_mask.count_ones() as usize, 2);
     }
 
     /// 桥 1 拒面与取整：pct 0 → ZeroPct、101 → PctOutOfRange、fmax 0 →

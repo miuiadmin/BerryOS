@@ -18,6 +18,7 @@
 
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use crate::smp::MAX_CPUS_V2;
 use crate::{halt, uart_put_hex64, uart_puts};
 
 // W3-Q37：异常分类面纯函数单源 berry-trapface（host 钉板）——re-export
@@ -76,13 +77,15 @@ const fn canary_slot() -> CanarySlot {
 /// per-核槽数（S-4 4-4 canary 两用：slot 0 = canary 写点 / slot 1 = probe 汇报点）。
 pub const CANARY_SLOTS_PER_CPU: usize = 2;
 
-/// 核数面（QEMU virt `-smp 2` 主验面钉 2；扩核时随 smp.rs 面同步）。
-pub const CANARY_CPUS: usize = 2;
+/// 核数面（Wave 2BK 起全域 16 槽——`crate::smp::MAX_CPUS_V2` 单源；扩核时
+/// 随 smp.rs 面同步）。
+pub const CANARY_CPUS: usize = MAX_CPUS_V2;
 
 /// per-核 canary 槽表：`[cpu][slot]`。Acquire/Release 跨核观测（arm 核存 /
-/// 故障核消费 / 驱动核读 hits）。
+/// 故障核消费 / 驱动核读 hits）。Wave 2BK 起全域 16 核——`canary_consume` 在
+/// CPU2..15 上不再越界（未武装槽 far 恒 0，扫描零命中零行为漂移）。
 static CANARY_SLOTS: [[CanarySlot; CANARY_SLOTS_PER_CPU]; CANARY_CPUS] =
-    [[canary_slot(), canary_slot()], [canary_slot(), canary_slot()]];
+    [const { [canary_slot(), canary_slot()] }; CANARY_CPUS];
 
 /// 武装 `cpu` 核的 `slot` 槽（远程 arm——发起核写、故障核读，4-4② 往返探针面）。
 pub fn canary_arm(cpu: usize, slot: usize, far: usize) {
@@ -377,8 +380,9 @@ pub extern "C" fn exception_sync(tf: &mut TrapFrame) {
             // ——demand 是架构路径，ktest 期望槽是测试机制；两 FAR 域不交）。
             // 探针命中 → 槽内已走 pager 协议（阻塞/供给/唤醒），eret 重试
             // 本指令；未命中 → 原路径逐位不变。esr 同传——探针自滤 fsc
-            //（只认翻译缺页）。注：same-EL 异常**不**自动置 PSTATE.I——
-            // 屏蔽/KL 窗由探针实现方自管（三镜 P1-1/P2-2①）。
+            //（只认翻译缺页）。注：屏蔽/KL 窗由探针实现方自管，且出口须
+            // 交还入口屏蔽态——下方 `load_frame` 写 ELR/SPSR 到 `eret` 之间
+            // 不许开中断（`DemandFaultProbe` 契约；三镜 P1-1/P2-2①）。
             // SAFETY: 同步异常上下文；槽 boot 屏蔽窗注册。
             if unsafe { crate::demand_fault_probe(tf.esr as usize, tf.far as usize) } {
                 return;
@@ -394,6 +398,12 @@ pub extern "C" fn exception_sync(tf: &mut TrapFrame) {
             // S-4 4-4：canary per-核槽（静默恢复 + 计数；未武装面恒不命中）。
             if canary_consume(tf.far as usize) {
                 tf.elr = tf.elr.wrapping_add(4);
+                return;
+            }
+            // Wave 0 W0-8a：`extable` 容错 `uaccess` 恢复——命中受控 usercopy 指令 PC
+            // 时将 ELR 重定向至 fixup 落点，由上层返回 -EFAULT，避免 EL1 停机。
+            if let Some(fixup) = crate::uaccess::extable_lookup(tf.elr) {
+                tf.elr = fixup;
                 return;
             }
             // cbox 黑匣子镜像（halt 前——刀1 双钩之一；恢复路径已全数早退）。
@@ -449,8 +459,8 @@ pub extern "C" fn exception_sync_el0(tf: &mut TrapFrame) {
             // current-EL 臂分流——arm 侧武装 EL0 请求槽 + 唤 EL0 pager 键，
             // 内核 dpg_pager 对不劫 EL0 请求）。canary 之后、杀链 svc_enter
             // 之前——快路径零锁；未注册/未命中/非翻译缺页（esr 自滤 fsc）
-            // 恒 false = 原杀链不变量保持。EL0 异常 taken-to-higher-EL
-            // 自动屏蔽 PSTATE.I；SMP KL 窗由探针实现方自管（P2-2①）。
+            // 恒 false = 原杀链不变量保持。EL0 异常入 EL1 时硬件置
+            // DAIF 全屏蔽（与 EL1 臂同律）；SMP KL 窗由探针实现方自管，出口交还入口屏蔽态（P2-2①）。
             // G4-4 X-2：EL0 I-abort（0x20）同臂并入（§5-⑦ 留面的 exec 代码
             // 页用例——dpgp I 腿受验）：IFSC 与 DFSC 同 fsc 编码（翻译缺页
             // 0b00101 同值），I-abort FAR = 取指 VA 有效可查；探针内滤
@@ -501,6 +511,11 @@ pub extern "C" fn exception_sync_el0(tf: &mut TrapFrame) {
             }
             crate::kern_lock::svc_enter();
             dump_el0(tf, ec);
+            // EL0 故障站点取证仪表槽：内核侧打 TTBR0/ASID 与 PC/FAR 的页表走查（槽未装零行为面）。
+            if let Some(f) = unsafe { crate::fault_site_probe() } {
+                // SAFETY: 槽由内核 boot 时注册；同步异常上下文（PSTATE.I=1）。
+                unsafe { f(tf.elr as usize, tf.far as usize, tf.esr as usize) };
+            }
             uart_puts(b"  -> user fault (G1.5: kill current task)\n");
             // svcmgr 崩 B 取证仪表（crash 侦查建议）：D-abort 且 FAR==
             // [`SELFTRAP_FAR`] = userland `trap()` 自陷块特征——蹦床把真
@@ -540,7 +555,19 @@ fn dump_hdr(tf: &TrapFrame, ec: u32, hdr: &[u8]) {
     // 包裹（两语境 IRQ 均屏蔽：current-EL 异常入口 PSTATE.I=1；dump_el0 在
     // svc_enter KERN 窗内——KERN→PRINT 单向嵌套合法）。fatal 路 halt 于其
     // 后（停机面锁 bypass 无碍）；BRK recover 路本对放锁后续行。
-    crate::kern_lock::print_lock();
+    //
+    // 取锁先看本核是不是在禁切窗里（2026-12-08 smp-sched 道巡检；同下方未知
+    // IRQ 诊断臂的 m1 门）：任务态 with_print_lock = preempt 包络，count>0 =
+    // 出异常的这段上下文可能正持着 PRINT_LOCK，再取就是自己等自己——原先
+    // 在这里空转到看门狗复位，一条现场都打不出来（持锁打印时出的 EL1
+    // 异常、落在打印窗里的 BRK 都是这个死形）。窗内裸打，行间可能与对核的
+    // 输出交错：现场比整齐要紧。窗外照旧成对取放。槽 None（TPIDR 未立）=
+    // boot 早期，按不在窗内走原路。
+    let in_preempt_window = crate::smp::preempt_count_slot()
+        .map_or(false, |c| c.load(core::sync::atomic::Ordering::Relaxed) > 0);
+    if !in_preempt_window {
+        crate::kern_lock::print_lock();
+    }
     uart_puts(b"\n");
     uart_puts(hdr);
     uart_puts(b"\n");
@@ -558,7 +585,9 @@ fn dump_hdr(tf: &TrapFrame, ec: u32, hdr: &[u8]) {
     for (i, r) in tf.regs.iter().enumerate() {
         put_reg(i, *r);
     }
-    crate::kern_lock::print_unlock();
+    if !in_preempt_window {
+        crate::kern_lock::print_unlock();
+    }
 }
 
 /// 不应触发的向量（asm 调）。读 ESR/ELR 打印后 halt。

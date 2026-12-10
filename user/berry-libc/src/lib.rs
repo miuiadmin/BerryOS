@@ -123,6 +123,10 @@ pub const ERANGE: c_int = 34;
 pub const ENAMETOOLONG: c_int = 36;
 pub const ENOSYS: c_int = 38;
 pub const ENOTEMPTY: c_int = 39;
+/// 写文件时的续写撞车（fs 协议 ST_CONFLICT——闲置落盘刀，2026-12-01）：本进程停下来的
+/// 那次写已被服务端替它落过盘，之后别的写者又重写了同一个文件。取「过期的文件句柄」
+/// 这一档（musl aarch64 / asm-generic 同值 116）：手里攥着的这份文件状态已经过期。
+pub const ESTALE: c_int = 116;
 /// T-1：futex 面超时档（std futex_wait_timeout 的 -1+errno 路径）。
 pub const ETIMEDOUT: c_int = 110;
 /// musl：ENOTSUP == EOPNOTSUPP == 95（xattr 族桩档位——uucore

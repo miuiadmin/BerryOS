@@ -365,18 +365,40 @@ pub extern "C" fn dladdr(_addr: *const c_void, _info: *mut c_void) -> c_int {
     0
 }
 
-/// 弱面真实现（附录 A：弱缺省 0 合法，但真随机更好——HashMap 播种可用）。
+/// 密码学级随机源（Wave 0 W0-8c）：优先调用内核 ChaCha20 CSPRNG (`0x89 cprng_draw`)，
+/// 仅在旧内核返回 `-ENOTSUP` 时兼容降级至时钟播种回退路径。
 #[no_mangle]
 pub extern "C" fn getrandom(buf: *mut c_void, len: size_t, _flags: c_uint) -> isize {
     if len == 0 {
         return 0;
     }
+    if buf.is_null() {
+        return -14; // -EFAULT
+    }
+    let mut off = 0usize;
+    let base = buf as *mut u8;
+    let mut use_fallback = false;
+    while off < len {
+        let chunk = core::cmp::min(4096, len - off);
+        // SAFETY: 调用方保证 `[buf, buf + len)` 可写。
+        let st = unsafe { berry_sys::berry_cprng_draw(base.add(off), chunk) };
+        if st == 0 {
+            off += chunk;
+        } else if st == berry_sys::BERRY_ERR_NOT_SUPPORTED && off == 0 {
+            use_fallback = true;
+            break;
+        } else {
+            return if off > 0 { off as isize } else { st as isize };
+        }
+    }
+    if !use_fallback {
+        return len as isize;
+    }
     unsafe {
         let mut now: berry_sys::Time = 0;
         let _ = berry_clock_read(CLOCK_MONOTONIC, &mut now);
-        // 时钟 + 自身地址扰动播种的 xorshift64*
         let mut x = now ^ (buf as u64).rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
-        let bytes = core::slice::from_raw_parts_mut(buf as *mut u8, len);
+        let bytes = core::slice::from_raw_parts_mut(base, len);
         let mut i = 0;
         while i < len {
             x ^= x >> 12;

@@ -40,6 +40,7 @@ pub struct ShotArgs {
     pub timeout: Duration,
     pub keep: bool,
     pub display_mode: Option<String>,
+    pub boot_mode: Option<String>,
     pub json: bool,
 }
 
@@ -57,6 +58,7 @@ pub struct HostArgs {
     pub accel: String,
     pub memory: Option<u32>,
     pub display_mode: Option<String>,
+    pub boot_mode: Option<String>,
     pub keep: bool,
     pub restart_on_crash: bool,
     pub vnc_spec: Option<String>,
@@ -72,6 +74,7 @@ pub struct DeviceStartArgs {
     pub accel: String,
     pub memory: Option<u32>,
     pub display_mode: Option<String>,
+    pub boot_mode: Option<String>,
     pub keep: bool,
     pub foreground: bool,
     pub restart_on_crash: bool,
@@ -93,6 +96,7 @@ pub struct ShellArgs {
     pub timeout: Duration,
     pub keep: bool,
     pub display_mode: Option<String>,
+    pub boot_mode: Option<String>,
     pub json: bool,
     pub vnc_spec: Option<String>,
     pub vnc_ws: Option<String>,
@@ -232,6 +236,7 @@ pub fn shot(args: ShotArgs) -> Result<()> {
                    "data_disk": qemu::data_disk_plan(&profile.id).map(|p| p.display().to_string())})
         );
     }
+    let boot_mode = args.boot_mode.clone();
     let mut child = qemu::spawn_image(
         &qemu,
         &image,
@@ -246,6 +251,7 @@ pub fn shot(args: ShotArgs) -> Result<()> {
         memory,
         true,
         mode.as_deref(),
+        boot_mode.as_deref(),
         profile.id,
         None,
         None,
@@ -502,6 +508,7 @@ pub fn host(args: HostArgs) -> Result<()> {
         &args.accel,
         args.memory,
         args.display_mode,
+        args.boot_mode,
         args.keep,
         "host",
         vnc,
@@ -901,6 +908,7 @@ pub fn device_start(args: DeviceStartArgs) -> Result<()> {
             accel: args.accel,
             memory: args.memory,
             display_mode: args.display_mode,
+            boot_mode: args.boot_mode,
             keep: args.keep,
             restart_on_crash: args.restart_on_crash,
             vnc_spec: args.vnc_spec,
@@ -942,6 +950,9 @@ fn device_start_run(args: DeviceStartArgs) -> Result<(PathBuf, u32)> {
     }
     if let Some(mode) = &args.display_mode {
         cmd.arg("--display-mode").arg(mode);
+    }
+    if let Some(mode) = &args.boot_mode {
+        cmd.arg("--boot-mode").arg(mode);
     }
     if args.keep {
         cmd.arg("--keep");
@@ -1014,6 +1025,9 @@ fn restart_with(run: &Path, profile: &profile::Profile, display_mode: Option<Str
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_else(|| json!({}));
+    // Boot mode lives in meta.json for the same reason as image and memory:
+    // the restarted device must come up in the mode it was started with.
+    let boot_mode = meta.get("boot_mode").and_then(|v| v.as_str()).map(str::to_string);
     let image = meta
         .get("image")
         .and_then(|v| v.as_str())
@@ -1076,6 +1090,7 @@ fn restart_with(run: &Path, profile: &profile::Profile, display_mode: Option<Str
             accel: "tcg".to_string(),
             memory,
             display_mode: display_mode.clone(),
+            boot_mode: boot_mode.clone(),
             keep,
             foreground: false,
             restart_on_crash: false,
@@ -1294,6 +1309,515 @@ pub fn stats(run: Option<&str>, json: bool) -> Result<()> {
         println!("{}", json!({"v":1,"t":"stats","run":run,"stats":v}));
     } else {
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+    }
+    Ok(())
+}
+
+pub const INSPECT_SCHEMA_V1: &str = "berry.inspect.v1";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectProfile {
+    pub id: Option<String>,
+    pub form: Option<String>,
+    pub accel: Option<String>,
+    pub memory_mib: Option<u64>,
+    pub label: Option<String>,
+    pub boot_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectDisplay {
+    pub mode: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub panel_width: Option<u32>,
+    pub panel_height: Option<u32>,
+    pub refresh_hz: Option<u32>,
+    pub scale: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectReadyMarkers {
+    pub boot: bool,
+    pub ready: bool,
+    pub wm: bool,
+    pub ui: bool,
+    pub a11y: bool,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectWakeupSummary {
+    pub total_events: usize,
+    pub matched_events: usize,
+    pub returned_events: usize,
+    pub steady_wakeups: u64,
+    pub window_events: usize,
+    pub input_events: usize,
+    pub ready_events: usize,
+    pub by_type: std::collections::BTreeMap<String, usize>,
+    pub wakeup_sources: std::collections::BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectReport {
+    pub schema: &'static str,
+    pub run_id: String,
+    pub profile: InspectProfile,
+    pub display: InspectDisplay,
+    pub alive: bool,
+    pub ready_markers: InspectReadyMarkers,
+    pub recent_events: Vec<serde_json::Value>,
+    pub wakeup_summary: InspectWakeupSummary,
+    pub serial_tail: Vec<String>,
+}
+
+impl InspectReport {
+    pub fn to_json(&self) -> serde_json::Value {
+        json!({
+            "schema": self.schema,
+            "run_id": self.run_id,
+            "profile": {
+                "id": self.profile.id,
+                "form": self.profile.form,
+                "accel": self.profile.accel,
+                "memory_mib": self.profile.memory_mib,
+                "label": self.profile.label,
+                "boot_mode": self.profile.boot_mode,
+            },
+            "display": {
+                "mode": self.display.mode,
+                "width": self.display.width,
+                "height": self.display.height,
+                "panel_width": self.display.panel_width,
+                "panel_height": self.display.panel_height,
+                "refresh_hz": self.display.refresh_hz,
+                "scale": self.display.scale,
+            },
+            "alive": self.alive,
+            "ready_markers": {
+                "boot": self.ready_markers.boot,
+                "ready": self.ready_markers.ready,
+                "wm": self.ready_markers.wm,
+                "ui": self.ready_markers.ui,
+                "a11y": self.ready_markers.a11y,
+                "lines": self.ready_markers.lines,
+            },
+            "recent_events": self.recent_events,
+            "wakeup_summary": {
+                "total_events": self.wakeup_summary.total_events,
+                "matched_events": self.wakeup_summary.matched_events,
+                "returned_events": self.wakeup_summary.returned_events,
+                "steady_wakeups": self.wakeup_summary.steady_wakeups,
+                "window_events": self.wakeup_summary.window_events,
+                "input_events": self.wakeup_summary.input_events,
+                "ready_events": self.wakeup_summary.ready_events,
+                "by_type": self.wakeup_summary.by_type,
+                "wakeup_sources": self.wakeup_summary.wakeup_sources,
+            },
+            "serial_tail": self.serial_tail,
+        })
+    }
+
+    pub fn format_human(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let pid = self.profile.id.as_deref().unwrap_or("-");
+        let form = self.profile.form.as_deref().unwrap_or("-");
+        let accel = self.profile.accel.as_deref().unwrap_or("-");
+        let mem = self
+            .profile
+            .memory_mib
+            .map(|m| format!("{m}MiB"))
+            .unwrap_or_else(|| "-".to_string());
+        let _ = writeln!(out, "run: {} (alive={})", self.run_id, self.alive);
+        let _ = writeln!(
+            out,
+            "profile: {pid} form={form} accel={accel} memory={mem}"
+        );
+        let geom = match (self.display.width, self.display.height) {
+            (Some(w), Some(h)) => format!("{w}x{h}"),
+            _ => "-".to_string(),
+        };
+        let hz = self
+            .display
+            .refresh_hz
+            .map(|r| format!("@{r}Hz"))
+            .unwrap_or_default();
+        let scale = self
+            .display
+            .scale
+            .map(|s| format!("{s}"))
+            .unwrap_or_else(|| "-".to_string());
+        let mode = self.display.mode.as_deref().unwrap_or("-");
+        let _ = writeln!(out, "display: {geom}{hz} scale={scale} mode={mode}");
+        let _ = writeln!(
+            out,
+            "ready: boot={} ready={} wm={} ui={} a11y={} (markers={})",
+            self.ready_markers.boot,
+            self.ready_markers.ready,
+            self.ready_markers.wm,
+            self.ready_markers.ui,
+            self.ready_markers.a11y,
+            self.ready_markers.lines.len()
+        );
+        let _ = writeln!(
+            out,
+            "wakeups: steady={} events={}/{} (window={} input={} ready={})",
+            self.wakeup_summary.steady_wakeups,
+            self.wakeup_summary.matched_events,
+            self.wakeup_summary.total_events,
+            self.wakeup_summary.window_events,
+            self.wakeup_summary.input_events,
+            self.wakeup_summary.ready_events
+        );
+        if !self.recent_events.is_empty() {
+            let _ = writeln!(out, "recent_events ({}):", self.recent_events.len());
+            for ev in &self.recent_events {
+                let _ = writeln!(out, "  {ev}");
+            }
+        }
+        if !self.serial_tail.is_empty() {
+            let _ = writeln!(out, "serial_tail ({}):", self.serial_tail.len());
+            for line in &self.serial_tail {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        out
+    }
+}
+
+fn infer_form_from_profile(id: &str) -> Option<String> {
+    match id {
+        "phone" | "phone16" | "phone20" => Some("phone".to_string()),
+        "tablet" => Some("tablet".to_string()),
+        "desktop" => Some("desktop".to_string()),
+        "watch" => Some("watch".to_string()),
+        "server-headless" => Some("server-headless".to_string()),
+        "default" => Some("default".to_string()),
+        _ => None,
+    }
+}
+
+fn has_marker_token(line: &str, token: &str) -> bool {
+    let prefix = format!("{token}_");
+    line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == token || tok.starts_with(&prefix))
+}
+
+fn parse_display_info(meta: &serde_json::Value, profile_id: Option<&str>) -> InspectDisplay {
+    let disp = meta.get("display");
+    let mode = meta
+        .get("display_mode")
+        .and_then(|v| v.as_str())
+        .or_else(|| disp.and_then(|d| d.get("mode")).and_then(|v| v.as_str()))
+        .map(str::to_string);
+
+    let mode_geom = mode
+        .as_deref()
+        .and_then(|m| berry_dmface::parse_display_mode(m.as_bytes()));
+    let mode_hz = mode.as_deref().and_then(|m| {
+        m.split_once('@')
+            .and_then(|(_, r)| r.trim().parse::<u32>().ok())
+    });
+
+    let prof = profile_id.and_then(|id| profile::get(id).ok());
+
+    let width = disp
+        .and_then(|d| d.get("width").or_else(|| d.get("render_w")))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32)
+        .or_else(|| mode_geom.map(|(w, _)| w))
+        .or_else(|| prof.map(|p| p.render_w));
+    let height = disp
+        .and_then(|d| d.get("height").or_else(|| d.get("render_h")))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32)
+        .or_else(|| mode_geom.map(|(_, h)| h))
+        .or_else(|| prof.map(|p| p.render_h));
+
+    let panel_width = disp
+        .and_then(|d| d.get("panel_width").or_else(|| d.get("panel_w")))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32)
+        .or_else(|| prof.map(|p| p.panel_w))
+        .or(width);
+    let panel_height = disp
+        .and_then(|d| d.get("panel_height").or_else(|| d.get("panel_h")))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32)
+        .or_else(|| prof.map(|p| p.panel_h))
+        .or(height);
+
+    let refresh_hz = disp
+        .and_then(|d| d.get("refresh_hz").or_else(|| d.get("refresh")))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32)
+        .or(mode_hz)
+        .or_else(|| prof.map(|p| p.refresh));
+
+    let scale = meta
+        .get("scale")
+        .and_then(|v| v.as_f64())
+        .or_else(|| disp.and_then(|d| d.get("scale")).and_then(|v| v.as_f64()))
+        .or_else(|| match (panel_width, width) {
+            (Some(pw), Some(w)) if w > 0 => Some((pw as f64 / w as f64 * 100.0).round() / 100.0),
+            _ => None,
+        });
+
+    InspectDisplay {
+        mode,
+        width,
+        height,
+        panel_width,
+        panel_height,
+        refresh_hz,
+        scale,
+    }
+}
+
+pub fn build_inspect_report(
+    run_dir: &Path,
+    tail: usize,
+    filter: Option<&str>,
+) -> Result<InspectReport> {
+    if !run_dir.is_dir() {
+        return Err(BerryError::env(format!(
+            "session run directory not found: {}",
+            run_dir.display()
+        )));
+    }
+    let meta_path = run_dir.join("meta.json");
+    if !meta_path.is_file() {
+        return Err(BerryError::env(format!(
+            "session metadata missing: {}",
+            meta_path.display()
+        )));
+    }
+    let meta_bytes = std::fs::read(&meta_path)?;
+    let meta: serde_json::Value = serde_json::from_slice(&meta_bytes)?;
+
+    let run_id = run_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| run_dir.display().to_string());
+
+    let profile_id = meta
+        .get("profile")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let form = meta
+        .get("form")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| profile_id.as_deref().and_then(infer_form_from_profile));
+    let accel = meta
+        .get("accel")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let memory_mib = meta
+        .get("memory_mib")
+        .or_else(|| meta.get("memory"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            profile_id
+                .as_deref()
+                .and_then(|id| profile::get(id).ok().map(|p| p.memory_mib as u64))
+        });
+    let label = meta
+        .get("label")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let boot_mode = meta
+        .get("boot_mode")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let display = parse_display_info(&meta, profile_id.as_deref());
+
+    let saved_state = run_dir::read_state(run_dir);
+    let qemu_pid = meta.get("qemu_pid").and_then(|v| v.as_u64()).unwrap_or(0);
+    let berry_pid = meta.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+    let alive = berry_pid_alive(qemu_pid)
+        || (berry_pid_alive(berry_pid)
+            && !matches!(
+                saved_state.as_deref(),
+                Some("stopped" | "failed" | "crashed")
+            ));
+
+    let events_text = std::fs::read_to_string(run_dir.join("events.jsonl")).unwrap_or_default();
+    let mut total_events = 0usize;
+    let mut steady_wakeups = 0u64;
+    let mut window_events = 0usize;
+    let mut input_events = 0usize;
+    let mut ready_events = 0usize;
+    let mut by_type = std::collections::BTreeMap::new();
+    let mut wakeup_sources = std::collections::BTreeMap::new();
+    let mut matched = Vec::new();
+
+    for raw_line in events_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        total_events += 1;
+        let parsed: serde_json::Value =
+            serde_json::from_str(line).unwrap_or_else(|_| json!({"raw": line}));
+
+        let ev_type = parsed
+            .get("t")
+            .or_else(|| parsed.get("type"))
+            .or_else(|| parsed.get("kind"))
+            .or_else(|| parsed.get("event"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("raw");
+        *by_type.entry(ev_type.to_string()).or_insert(0) += 1;
+
+        let action = parsed
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let t_lc = ev_type.to_ascii_lowercase();
+        let a_lc = action.to_ascii_lowercase();
+
+        if t_lc.contains("window")
+            || t_lc == "wm"
+            || t_lc.starts_with("wm.")
+            || t_lc.contains("surface")
+            || a_lc.contains("window")
+        {
+            window_events += 1;
+        }
+        if t_lc.contains("input")
+            || matches!(t_lc.as_str(), "key" | "tap" | "swipe" | "text")
+            || t_lc.starts_with("input.")
+            || a_lc.contains("input")
+        {
+            input_events += 1;
+        }
+        if t_lc.contains("ready") || t_lc.contains("boot") || a_lc.contains("ready") {
+            ready_events += 1;
+        }
+
+        let explicit_wakeups = parsed
+            .get("steady_wakeups")
+            .or_else(|| parsed.get("wakeups"))
+            .or_else(|| parsed.get("wakeup_count"))
+            .and_then(|v| v.as_u64());
+        let is_wake_event = t_lc.contains("wakeup") || t_lc.contains("wake");
+        let wake_delta = match explicit_wakeups {
+            Some(n) => n,
+            None if is_wake_event => parsed.get("count").and_then(|v| v.as_u64()).unwrap_or(1),
+            None => 0,
+        };
+        if wake_delta > 0 {
+            steady_wakeups += wake_delta;
+            let src = parsed
+                .get("source")
+                .or_else(|| parsed.get("reason"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            *wakeup_sources.entry(src.to_string()).or_insert(0) += wake_delta;
+        }
+
+        if filter.is_none_or(|f| f.is_empty() || line.contains(f)) {
+            matched.push(parsed);
+        }
+    }
+
+    let matched_events = matched.len();
+    let ev_start = matched.len().saturating_sub(tail);
+    let recent_events: Vec<serde_json::Value> = matched.into_iter().skip(ev_start).collect();
+    let returned_events = recent_events.len();
+
+    let serial_text = std::fs::read_to_string(run_dir.join("serial.log")).unwrap_or_default();
+    let mut ready_markers = InspectReadyMarkers {
+        boot: false,
+        ready: false,
+        wm: false,
+        ui: false,
+        a11y: false,
+        lines: Vec::new(),
+    };
+    let all_serial_lines: Vec<String> = serial_text.lines().map(str::to_string).collect();
+    for line in &all_serial_lines {
+        let is_boot = line.contains("[boot]")
+            || line.contains("BerryOS boot")
+            || line.contains("BERRYBOOT ok")
+            || line.contains("BSH ok");
+        let is_ready = line.contains("[ready]")
+            || line.contains("READY_DIAG")
+            || line.contains("READY ok");
+        let is_wm = has_marker_token(line, "WM") || line.contains("[WM]");
+        let is_ui =
+            has_marker_token(line, "UI") || line.contains("[UI]") || line.contains("APPUI ok");
+        let is_a11y = has_marker_token(line, "A11Y") || line.contains("[A11Y]");
+
+        if is_boot {
+            ready_markers.boot = true;
+        }
+        if is_ready {
+            ready_markers.ready = true;
+        }
+        if is_wm {
+            ready_markers.wm = true;
+        }
+        if is_ui {
+            ready_markers.ui = true;
+        }
+        if is_a11y {
+            ready_markers.a11y = true;
+        }
+        if is_boot || is_ready || is_wm || is_ui || is_a11y {
+            ready_markers.lines.push(line.clone());
+        }
+    }
+    let serial_start = all_serial_lines.len().saturating_sub(tail);
+    let serial_tail = all_serial_lines.into_iter().skip(serial_start).collect();
+
+    Ok(InspectReport {
+        schema: INSPECT_SCHEMA_V1,
+        run_id,
+        profile: InspectProfile {
+            id: profile_id,
+            form,
+            accel,
+            memory_mib,
+            label,
+            boot_mode,
+        },
+        display,
+        alive,
+        ready_markers,
+        recent_events,
+        wakeup_summary: InspectWakeupSummary {
+            total_events,
+            matched_events,
+            returned_events,
+            steady_wakeups,
+            window_events,
+            input_events,
+            ready_events,
+            by_type,
+            wakeup_sources,
+        },
+        serial_tail,
+    })
+}
+
+pub fn inspect(
+    run: Option<&str>,
+    tail: usize,
+    filter: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let run_dir = find_run(run)?;
+    let report = build_inspect_report(&run_dir, tail, filter)?;
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.format_human());
     }
     Ok(())
 }
@@ -3445,5 +3969,179 @@ mod run_locate_tests {
         let _l = UnixListener::bind(tmp.join("vnc.sock")).unwrap();
         assert!(vnc_reachable(&tmp), "listen 中的 sock 探活命中");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod inspect_tests {
+    use super::*;
+
+    fn temp_session(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!(
+            "berry-inspect-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn build_inspect_report_parses_meta_events_markers_and_json_fields() {
+        let dir = temp_session("full");
+        std::fs::write(
+            dir.join("meta.json"),
+            serde_json::to_vec_pretty(&json!({
+                "v": 1,
+                "label": "host",
+                "pid": std::process::id(),
+                "profile": "phone",
+                "form": "phone",
+                "accel": "hvf",
+                "memory_mib": 256,
+                "display_mode": "480x1000@60",
+                "scale": 2.25,
+                "boot_mode": "verbose"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("state.json"), r#"{"v":1,"state":"running"}"#).unwrap();
+
+        let mut ev = std::fs::File::create(dir.join("events.jsonl")).unwrap();
+        writeln!(ev, r#"{{"v":1,"t":"ready.boot","source":"svcmgr"}}"#).unwrap();
+        writeln!(ev, r#"{{"v":1,"t":"window.open","window":"launcher"}}"#).unwrap();
+        writeln!(ev, r#"{{"v":1,"t":"input.tap","x":120,"y":340}}"#).unwrap();
+        writeln!(ev, r#"{{"v":1,"t":"wakeup","kind":"steady","source":"timer","count":3}}"#).unwrap();
+        writeln!(ev, r#"{{"v":1,"t":"window.focus","window":"settings"}}"#).unwrap();
+        drop(ev);
+
+        std::fs::write(
+            dir.join("serial.log"),
+            "[boot] kernel ok\n[ready] shell\nWM ok\nAPPUI ok n=9\n[A11Y] tree mounted\ngui-wmd: up\nline-6\nline-7\n",
+        )
+        .unwrap();
+
+        let report = build_inspect_report(&dir, 50, None).unwrap();
+        let j = report.to_json();
+
+        assert_eq!(j["schema"], "berry.inspect.v1");
+        assert_eq!(
+            j["run_id"].as_str().unwrap(),
+            dir.file_name().unwrap().to_str().unwrap()
+        );
+        assert_eq!(j["profile"]["id"], "phone");
+        assert_eq!(j["profile"]["form"], "phone");
+        assert_eq!(j["profile"]["accel"], "hvf");
+        assert_eq!(j["profile"]["memory_mib"], 256);
+        assert_eq!(j["display"]["mode"], "480x1000@60");
+        assert_eq!(j["display"]["width"], 480);
+        assert_eq!(j["display"]["height"], 1000);
+        assert_eq!(j["display"]["refresh_hz"], 60);
+        assert_eq!(j["display"]["scale"], 2.25);
+        assert_eq!(j["alive"], true);
+
+        assert_eq!(j["ready_markers"]["boot"], true);
+        assert_eq!(j["ready_markers"]["ready"], true);
+        assert_eq!(j["ready_markers"]["wm"], true);
+        assert_eq!(j["ready_markers"]["ui"], true);
+        assert_eq!(j["ready_markers"]["a11y"], true);
+        let marker_lines = j["ready_markers"]["lines"].as_array().unwrap();
+        assert_eq!(marker_lines.len(), 5, "gui-wmd: up must not match WM");
+
+        assert_eq!(j["recent_events"].as_array().unwrap().len(), 5);
+        assert_eq!(j["wakeup_summary"]["total_events"], 5);
+        assert_eq!(j["wakeup_summary"]["matched_events"], 5);
+        assert_eq!(j["wakeup_summary"]["returned_events"], 5);
+        assert_eq!(j["wakeup_summary"]["steady_wakeups"], 3);
+        assert_eq!(j["wakeup_summary"]["window_events"], 2);
+        assert_eq!(j["wakeup_summary"]["input_events"], 1);
+        assert_eq!(j["wakeup_summary"]["ready_events"], 1);
+        assert_eq!(j["wakeup_summary"]["wakeup_sources"]["timer"], 3);
+        assert_eq!(j["serial_tail"].as_array().unwrap().len(), 8);
+
+        let human = report.format_human();
+        assert!(human.contains("profile: phone form=phone accel=hvf memory=256MiB"));
+        assert!(human.contains("wakeups: steady=3"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_inspect_report_filters_events_and_truncates_tail() {
+        let dir = temp_session("filter-tail");
+        std::fs::write(
+            dir.join("meta.json"),
+            r#"{"v":1,"profile":"desktop","pid":0}"#,
+        )
+        .unwrap();
+
+        let mut ev = std::fs::File::create(dir.join("events.jsonl")).unwrap();
+        for i in 1..=6 {
+            writeln!(ev, r#"{{"v":1,"t":"window.open","seq":{i}}}"#).unwrap();
+            writeln!(ev, r#"{{"v":1,"t":"input.key","seq":{i}}}"#).unwrap();
+        }
+        drop(ev);
+
+        let mut serial = String::new();
+        for i in 1..=10 {
+            serial.push_str(&format!("serial-line-{i}\n"));
+        }
+        serial.push_str("[boot] early\n");
+        for i in 11..=15 {
+            serial.push_str(&format!("serial-line-{i}\n"));
+        }
+        std::fs::write(dir.join("serial.log"), serial).unwrap();
+
+        let report = build_inspect_report(&dir, 3, Some("window")).unwrap();
+        let j = report.to_json();
+
+        assert_eq!(j["alive"], false);
+        assert_eq!(j["profile"]["form"], "desktop");
+        assert_eq!(j["display"]["width"], 1080);
+        assert_eq!(j["display"]["height"], 1920);
+        assert_eq!(j["display"]["scale"], 1.0);
+        assert_eq!(j["wakeup_summary"]["total_events"], 12);
+        assert_eq!(j["wakeup_summary"]["matched_events"], 6);
+        assert_eq!(j["wakeup_summary"]["returned_events"], 3);
+
+        let recent = j["recent_events"].as_array().unwrap();
+        assert_eq!(recent.len(), 3);
+        assert_eq!(recent[0]["seq"], 4);
+        assert_eq!(recent[1]["seq"], 5);
+        assert_eq!(recent[2]["seq"], 6);
+
+        // Ready markers still detected even though [boot] scrolled out of tail=3.
+        assert_eq!(j["ready_markers"]["boot"], true);
+        let tail_lines: Vec<&str> = j["serial_tail"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(tail_lines, vec!["serial-line-13", "serial-line-14", "serial-line-15"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_inspect_report_missing_session_errors() {
+        let missing = std::env::temp_dir().join(format!(
+            "berry-inspect-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&missing);
+        let err = build_inspect_report(&missing, 50, None).unwrap_err();
+        assert_eq!(err.code, 3);
+        assert!(err.message.contains("not found"));
+
+        // Existing dir without meta.json also rejected as missing session metadata.
+        let empty = temp_session("no-meta");
+        let err = build_inspect_report(&empty, 50, None).unwrap_err();
+        assert_eq!(err.code, 3);
+        assert!(err.message.contains("metadata missing"));
+        let _ = std::fs::remove_dir_all(&empty);
     }
 }

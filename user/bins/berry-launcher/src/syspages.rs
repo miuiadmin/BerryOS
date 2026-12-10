@@ -87,7 +87,7 @@ fn text_spec(text: &[u8], fg: Color, scale: FontSize) -> Result<ViewSpec, UiErro
         kind: ViewKind::Text,
         key: 0,
         props: Props::Text(TextProps {
-            style: TextStyle { fg, bg: None, scale },
+            style: TextStyle { fg, bg: None, scale, px_size: 0 },
             text: TextBuf::new(text)?,
         }),
     })
@@ -99,7 +99,7 @@ fn chip_spec(text: &[u8], fg: Color, bg: Color, scale: FontSize) -> Result<ViewS
         kind: ViewKind::Text,
         key: 0,
         props: Props::Text(TextProps {
-            style: TextStyle { fg, bg: Some(bg), scale },
+            style: TextStyle { fg, bg: Some(bg), scale, px_size: 0 },
             text: TextBuf::new(text)?,
         }),
     })
@@ -354,16 +354,16 @@ fn word_face(ui: &mut UiMain, node: NodeId, word: &[u8], selected: bool, small: 
     let text = match TextBuf::new(word) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("launcher: filter face text err={e:?}");
+            elog!("launcher: filter face text err={e:?}");
             return;
         }
     };
     let props = Props::Text(TextProps {
-        style: TextStyle { fg, bg: Some(bg), scale: small },
+        style: TextStyle { fg, bg: Some(bg), scale: small, px_size: 0 },
         text,
     });
     if let Err(e) = ui.set_props(node, props) {
-        eprintln!("launcher: filter face err={e:?}");
+        elog!("launcher: filter face err={e:?}");
     }
 }
 
@@ -603,6 +603,23 @@ pub fn enforce_theme_pair(ui: &mut UiMain, page: &SettingsPage, dark: bool) {
     let _ = ui.set_props(page.theme_dark, mk(dark, EV_THEME_DARK));
 }
 
+/// 设置页四枚控件按真值镜像重装（前台态丢弃组件事件后调用）：引擎的按压反应已经把控件 props 翻了，而镜像与盘上的文件没变——这里把 Boot 开关、主题二选一、动画段、音量条写回镜像值，离前台整帧重画时控件与真值一致。
+pub fn restore_from_mirror(ui: &mut UiMain, page: &SettingsPage, boot: BootMode, s: &Settings) {
+    let _ = ui.set_props(
+        page.boot_toggle,
+        Props::Toggle(ToggleProps { checked: boot == BootMode::Verbose, on_change: EV_BOOT }),
+    );
+    enforce_theme_pair(ui, page, s.dark);
+    let _ = ui.set_props(
+        page.anim_seg,
+        Props::Seg(SegProps { segment_count: 2, active: if s.anim { 1 } else { 0 }, on_change: EV_ANIM }),
+    );
+    let _ = ui.set_props(
+        page.vol_slider,
+        Props::Slider(SliderProps { value: s.volume.min(1000), min: 0, max: 1000, on_change: EV_VOL }),
+    );
+}
+
 /// Slider 纯点击步进（+100 permille wrap——Drag 路引擎已接，本面补
 /// 无拖动点击；frameloop Msg::Click 消费）。返回新值。
 pub fn step_slider(ui: &mut UiMain, page: &SettingsPage, cur: u32) -> u32 {
@@ -716,7 +733,7 @@ pub fn build_tab_bar(
                 ViewSpec {
                     kind: ViewKind::Icon,
                     key: 0,
-                    props: Props::Icon(IconProps { id: ids[i], fg: FG, w: Some(24), h: Some(24) }),
+                    props: Props::Icon(IconProps { id: ids[i], fg: FG, w: Some(icons::TAB_ICON_SMALL_PX), h: Some(icons::TAB_ICON_SMALL_PX) }),
                 },
             )?;
             let lc = if i as u8 == selected { BRAND } else { GRAY };
@@ -761,5 +778,16 @@ mod tests {
         assert_eq!(FILTER_WORDS.len(), 4);
         assert_eq!(FILTER_WORDS[0], b"ALL");
         assert!(filter_matches(9, b'?')); // 域外 = ALL
+    }
+
+    /// 页签条三位请求的两个尺寸（24vp×3 与紧凑档 24）都有符号蒙版——建树换了页签
+    /// 图标尺寸要同步生成器。
+    #[test]
+    fn tab_icons_request_sizes_with_symbol_masks() {
+        for id in [icons::NAV_HOME, icons::NAV_RECENTS, icons::NAV_ROTATE] {
+            for px in [24 * pattern::DENSITY, 24] {
+                assert!(icons::symbol_mask(id, px, px).is_some(), "{id} 没有 {px}×{px} 的蒙版");
+            }
+        }
     }
 }

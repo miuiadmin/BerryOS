@@ -20,6 +20,11 @@
 //!    u32 纳秒、缺省 0 = 无松弛（现役零漂移）→ sched 全局
 //!    `set_timer_slack_ns`（`block_current` 入队点 LATE-only 消费——
 //!    intent >= UTILITY 档顺延、交互档恒等；判定律单源 slackface）。
+//!    CLI/GUI 分离（2026-12-03）词表 v1 扩第四键 `gui`：裸 true/false 布尔，
+//!    缺省（件缺/键缺）= 现行为零漂移；`false` → [`GUI_OFF`] → spawn env
+//!    bit 2 `USER_ENV_GUI_OFF` → svcmgr 不拉 GUI 服务（帧缓存在席也不拉）。
+//!    与开机模式 `headless` 分工：那是显示面画不画（guifbd 认交接帧
+//!    `boot_face`），本键是 GUI 服务拉不拉。
 //!
 //! **消费契约 v1**：文件缺席（含空 params 不投放的工具侧合同）= 正常
 //! 缺省态**零输出**（与 §1.6-补投放面「缺省零扰动」配套——件缺打诊断
@@ -32,7 +37,7 @@
 //! 内核跑 v2 镜像的向前兼容面——工具侧未知键硬拒是产线执法，两侧
 //! 宽严分工非漂移）。
 //!
-//! eco 打点：`bootparams slice_hz=N slice=CYC intent=WORD timer_slack=NS`
+//! eco 打点：`bootparams slice_hz=N slice=CYC intent=WORD timer_slack=NS gui=on|off`
 //! （QEMU 可观测——只打在位键；slice = 单源算式 [`berry_hal_aarch64::timer::
 //! slice_cycles_for_hz`] 的换算直证；timer_slack = 纳秒原值）。诊断行
 //! `bootparams: <cause>`（首错一条，ASCII）。ktest 纯函数面 =
@@ -52,6 +57,24 @@ use berry_hal_aarch64 as hal;
 // NAME_MAX/SLICE_HZ_*/parse_u32/trim/EntryGeometry）单源在 bpface，未消
 // 费不 re-export（私有 mod 的 pub use 无消费 = unused 警告）。
 pub use berry_bpface::{find_in as find, parse, ByteSource, FILE_MAX, INTENT_WORDS, NAME, Outcome};
+
+/// 第四键 `gui = false` 的生效面（CLI/GUI 分离）：内核不直接拉 GUI——只把「关」
+/// 经 spawn x1 env 旗标位（[`crate::USER_ENV_GUI_OFF`]）递给 svcmgr，由 svcmgr
+/// 在 guifbd / gui-inputd 两臂执法（其余 GUI 臂依赖前者，自然不拉）。原子位
+/// 存放：写点 = [`apply_and_report`]（rootfs 装载段），读点 = main.rs
+/// `svcmgr_env` 装配（svcmgr spawn 之前）——单写多读、boot 单线程，无并发面。
+static GUI_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// 本靴 `gui = false` 是否在位（`svcmgr_env` 装配消费；缺省 false = 现行为）。
+pub fn gui_off() -> bool {
+    GUI_OFF.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// 写入面（[`apply_and_report`] 消费；ktest 往返钉板直调——须先存后还原，
+/// ktest 跑在真实配置之后，抹掉就是吞掉产品的 `gui = false`）。
+pub fn set_gui_off(v: bool) {
+    GUI_OFF.store(v, core::sync::atomic::Ordering::Release);
+}
 
 /// rootfs 源视图（main.rs `RootfsBuf` 三形态归一：借片/堆整档字节直读，
 /// fw_cfg 多卷拼装件按**逻辑长**（非页对齐容量）走 VMO 只读 read）。
@@ -106,7 +129,8 @@ pub fn scan(src: &Src<'_>) -> Option<Outcome> {
 /// 注入点时序：`timer::set_slice_hz` 须在 `timer::init`（main.rs :737）前
 /// ——SLICE 换算基准即改；`sched::set_intent_default` 须在首个 spawn
 /// （:789 起）前——新任务装配即带；`set_timer_slack_ns` 只须在首个
-/// `block_current` 前。三处本函数调用点均满足。
+/// `block_current` 前。三处本函数调用点均满足。第四键 `gui` 只落
+/// [`GUI_OFF`] 原子位——消费点（main.rs `svcmgr_env` 装配）远晚于此。
 pub fn apply_and_report(o: &Outcome) {
     if let Some(hz) = o.slice_hz {
         // SAFETY: boot 单线程、timer::init 之前（唯一调用点）。
@@ -120,8 +144,18 @@ pub fn apply_and_report(o: &Outcome) {
     if let Some(ns) = o.timer_slack {
         berry_sched::set_timer_slack_ns(ns as u64);
     }
-    // 全段弃（schema 拒面：三键皆空）只打诊断行——eco 行只在有在位键时打。
-    if o.slice_hz.is_some() || o.intent.is_some() || o.timer_slack.is_some() {
+    // CLI/GUI 分离：gui → GUI_OFF（true/缺席同义 = 位清 = 现行为零漂移）。
+    if let Some(on) = o.gui {
+        set_gui_off(!on);
+    }
+    // CP-19 管家核（Wave 2CW）：reserved_cpu → sched 全局（消费点 =
+    // sched::init / topo_smp_online 的 Topo.reserved_mask 填充——
+    // LB/偷取/放置绕行）。
+    if let Some(cpu) = o.reserved_cpu {
+        berry_sched::set_reserved_cpu(cpu);
+    }
+    // 全段弃（schema 拒面：四键皆空）只打诊断行——eco 行只在有在位键时打。
+    if o.slice_hz.is_some() || o.intent.is_some() || o.timer_slack.is_some() || o.gui.is_some() || o.reserved_cpu.is_some() {
         hal::uart_puts(b"bootparams");
         if let Some(hz) = o.slice_hz {
             hal::uart_puts(b" slice_hz=");
@@ -144,6 +178,14 @@ pub fn apply_and_report(o: &Outcome) {
             //——eco 不做第二换算面）。
             hal::uart_puts(b" timer_slack=");
             hal::uart_put_dec(ns as u64);
+        }
+        if let Some(on) = o.gui {
+            hal::uart_puts(b" gui=");
+            hal::uart_puts(if on { b"on" } else { b"off" });
+        }
+        if let Some(cpu) = o.reserved_cpu {
+            hal::uart_puts(b" reserved_cpu=");
+            hal::uart_put_dec(cpu as u64);
         }
         hal::uart_puts(b"\n");
     }

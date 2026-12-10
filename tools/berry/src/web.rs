@@ -48,6 +48,10 @@
 //! control endpoint (reboot/off via the run's control plane), gated by
 //! the run's VNC password whenever one exists so the LAN surface never
 //! widens the run's posture.
+//!
+//! The deck's nav-key buttons read `GET /api/navgeom` (read-only): the
+//! guest's nav-bar key centres from its serial log, so the buttons never
+//! aim at a hardcoded bar layout.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -929,6 +933,9 @@ fn respond_request<S: Read + Write>(
     raw: &[u8],
     ctx: &ServeCtx,
 ) -> std::io::Result<()> {
+    if sanitize_path(target).as_deref() == Some("api/navgeom") {
+        return api_navgeom(stream, method, ctx);
+    }
     if sanitize_path(target).as_deref() == Some("api/power") {
         return api_power(stream, method, raw, "", ctx);
     }
@@ -1033,6 +1040,113 @@ fn api_power<S: Read + Write>(
         Ok(v) => write_json(stream, 200, &json!({"ok": true, "result": v})),
         Err(e) => write_json(stream, 502, &json!({"ok": false, "error": e.to_string()})),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only API (deck nav keys): GET /api/navgeom
+// ---------------------------------------------------------------------------
+
+/// The guest's nav-bar key centres in guest pixels, as its launcher reported
+/// them on the serial log (`launcher: navgeom w=.. h=.. back=x,y home=x,y
+/// recents=x,y`).
+pub(crate) struct NavGeom {
+    pub w: u32,
+    pub h: u32,
+    pub back: (i32, i32),
+    pub home: (i32, i32),
+    pub recents: (i32, i32),
+}
+
+/// Handle `GET /api/navgeom`: answer the key centres from the newest
+/// `navgeom` line of the run's serial log. The deck's nav buttons tap through
+/// synthesized pointer events, so they must aim where the guest really keeps
+/// its keys; a hardcoded table goes stale the moment the bar changes
+/// (the bar went from five keys to three on 2026-11-16 and the hardcoded
+/// table was never moved). Read-only and nothing secret: no credential
+/// and no host-header gate (the page works from an mDNS hostname too). A
+/// guest that never printed the line answers 404 and the page falls back to
+/// its own per-orientation table.
+fn api_navgeom<S: Read + Write>(stream: &mut S, method: &str, ctx: &ServeCtx) -> std::io::Result<()> {
+    use serde_json::json;
+    if method != "GET" {
+        return write_json(stream, 405, &json!({"ok": false, "error": "method not allowed"}));
+    }
+    let Some(ctl) = ctx.ctl.as_ref() else {
+        return write_json(stream, 404, &json!({"ok": false, "error": "not found"}));
+    };
+    let text = std::fs::read(ctl.run.join("serial.log")).ok();
+    match text.as_deref().and_then(parse_navgeom) {
+        Some(g) => write_json(
+            stream,
+            200,
+            &json!({
+                "ok": true,
+                "w": g.w,
+                "h": g.h,
+                "back": [g.back.0, g.back.1],
+                "home": [g.home.0, g.home.1],
+                "recents": [g.recents.0, g.recents.1],
+            }),
+        ),
+        None => write_json(stream, 404, &json!({"ok": false, "error": "nav geometry not reported"})),
+    }
+}
+
+/// Parse the LAST complete `launcher: navgeom …` line of a serial log. The
+/// line is plain ASCII key=value tokens (the kernel's letter stream may sit
+/// in front of it on the same physical line); any missing, malformed,
+/// negative, or out-of-display coordinate rejects that occurrence and keeps
+/// scanning backwards for an earlier complete line. An older image that prints
+/// a five-key line (`rotate=`/`power=` extra tokens) still parses: unknown
+/// keys are ignored.
+pub(crate) fn parse_navgeom(text: &[u8]) -> Option<NavGeom> {
+    const MARK: &[u8] = b"launcher: navgeom ";
+    let mut end = text.len();
+    while let Some(pos) = rfind_sub(&text[..end], MARK) {
+        let line = &text[pos + MARK.len()..];
+        let line = match line.iter().position(|&b| b == b'\n' || b == b'\r') {
+            Some(e) => &line[..e],
+            None => line,
+        };
+        if let Some(g) = parse_navgeom_line(line) {
+            return Some(g);
+        }
+        end = pos;
+    }
+    None
+}
+
+fn parse_navgeom_line(line: &[u8]) -> Option<NavGeom> {
+    let line = std::str::from_utf8(line).ok()?;
+    let num = |key: &str| -> Option<i64> {
+        line.split(' ')
+            .find_map(|tok| tok.strip_prefix(key).and_then(|v| v.parse::<i64>().ok()))
+    };
+    let (w, h) = (num("w=")?, num("h=")?);
+    if w <= 0 || h <= 0 || w > i64::from(i32::MAX) || h > i64::from(i32::MAX) {
+        return None;
+    }
+    let pair = |key: &str| -> Option<(i32, i32)> {
+        let v = line
+            .split(' ')
+            .find_map(|tok| tok.strip_prefix(key).map(|v| v.split(',').map(|n| n.parse::<i64>().ok()).collect::<Vec<_>>()))?;
+        match v.as_slice() {
+            [Some(a), Some(b)] if *a >= 0 && *b >= 0 && *a < w && *b < h => Some((*a as i32, *b as i32)),
+            _ => None,
+        }
+    };
+    let (back, home, recents) = (pair("back=")?, pair("home=")?, pair("recents=")?);
+    Some(NavGeom { w: w as u32, h: h as u32, back, home, recents })
+}
+
+/// Last occurrence of `needle` in `hay` (byte slices have no `rfind` for a
+/// subslice; the serial log is a few hundred KB at most, and the wanted line
+/// sits near its end).
+fn rfind_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    (0..=hay.len() - needle.len()).rev().find(|&i| &hay[i..i + needle.len()] == needle)
 }
 
 /// First value of a (case-insensitively named) header from the raw head
@@ -2123,6 +2237,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// Deck nav-key geometry: parses the newest `launcher: navgeom` line of the
+    /// run's serial log, ignores older lines and unknown keys, rejects malformed
+    /// or negative values.
+    #[test]
+    fn navgeom_parses_last_line_and_rejects_bad_ones() {
+        // 串口原件的三行：五键时代的旧行（带 rotate）、中间一行别的诊断、三键时代的行；字母流
+        // 可能粘在行首。
+        let log: Vec<u8> = [
+            &b"BerryOS boot 1\n"[..],
+            b"AAAAlauncher: navgeom w=1088 h=1920 back=128,1825 home=544,1825 recents=336,1825 rotate=752,1825\n",
+            b"launcher: home hide n=1\n",
+            b"launcher: navgeom w=1088 h=1920 back=272,1878 home=544,1878 recents=816,1878\n",
+            b"BBBlauncher: telem f=3\n",
+        ]
+        .concat();
+        let g = parse_navgeom(&log).expect("parses");
+        assert_eq!((g.w, g.h), (1088, 1920));
+        assert_eq!(g.back, (272, 1878));
+        assert_eq!(g.home, (544, 1878));
+        assert_eq!(g.recents, (816, 1878));
+        // Truncated at EOF without a newline still parses, and trailing end sentinel tolerates glued letters.
+        assert_eq!(parse_navgeom(b"launcher: navgeom w=1920 h=1088 back=688,1020 home=960,1020 recents=1232,1020 endAAA").unwrap().recents, (1232, 1020));
+        // Partial / corrupted tail line falls back to the earlier complete line.
+        let with_partial: Vec<u8> = [
+            &b"launcher: navgeom w=1088 h=1920 back=272,1852 home=544,1852 recents=816,1852 end\n"[..],
+            b"launcher: navgeom w=1088 h=1920 back=272,1852",
+        ]
+        .concat();
+        assert_eq!(parse_navgeom(&with_partial).unwrap().back, (272, 1852));
+        // Missing a key, negative, overflow/out-of-bounds, non-numeric, or zero-sized: rejected.
+        assert!(parse_navgeom(b"launcher: navgeom w=1088 h=1920 back=272,1878 home=544,1878\n").is_none());
+        assert!(parse_navgeom(b"launcher: navgeom w=1088 h=1920 back=-1,1878 home=544,1878 recents=816,1878\n").is_none());
+        assert!(parse_navgeom(b"launcher: navgeom w=1088 h=1920 back=2147483648,1878 home=544,1878 recents=816,1878\n").is_none());
+        assert!(parse_navgeom(b"launcher: navgeom w=1088 h=1920 back=1088,1878 home=544,1878 recents=816,1878\n").is_none());
+        assert!(parse_navgeom(b"launcher: navgeom w=1088 h=1920 back=272,1920 home=544,1878 recents=816,1878\n").is_none());
+        assert!(parse_navgeom(b"launcher: navgeom w=1088 h=1920 back=272,x home=544,1878 recents=816,1878\n").is_none());
+        assert!(parse_navgeom(b"launcher: navgeom w=0 h=1920 back=272,1878 home=544,1878 recents=816,1878\n").is_none());
+        assert!(parse_navgeom(b"no such line\n").is_none());
+    }
+
+    /// `GET /api/navgeom` over a live listener: 200 with the launcher's line
+    /// (also from an mDNS-shaped Host — read-only, no rebind gate), 404 before
+    /// the guest reported, 405 on POST, 404 with no control API at all.
+    #[test]
+    fn api_navgeom_round_trip() {
+        let tmp = std::env::temp_dir().join(format!("berry-web-navgeom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let ctl = Arc::new(CtlApi { run: tmp.clone(), pass: Some("s3cret".to_string()) });
+        let ctx = Arc::new(ServeCtx { root: tmp.clone(), lan: None, ctl: Some(ctl) });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || serve_listener(listener, 4, None, ctx));
+        let get = |method: &str, host: &str| -> String {
+            use std::io::Read;
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(format!("{method} /api/navgeom HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes()).unwrap();
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            buf
+        };
+        assert!(get("GET", "127.0.0.1").starts_with("HTTP/1.1 404"));
+        assert!(get("POST", "127.0.0.1").starts_with("HTTP/1.1 405"));
+        std::fs::write(tmp.join("serial.log"), b"boot\nlauncher: navgeom w=1088 h=1920 back=272,1878 home=544,1878 recents=816,1878\n").unwrap();
+        let r = get("GET", "MIUIMacBook-Pro.local:6081");
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(r.contains("\"recents\":[816,1878]"), "{r}");
+        assert!(r.contains("\"ok\":true"), "{r}");
+        // Without a control API (static-only serve) the endpoint does not exist.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener.local_addr().unwrap().port();
+        let ctx = Arc::new(serve_ctx(&tmp));
+        std::thread::spawn(move || serve_listener(listener, 4, None, ctx));
+        let mut s = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(b"GET /api/navgeom HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let mut buf = String::new();
+        let _ = std::io::Read::read_to_string(&mut s, &mut buf);
+        assert!(buf.starts_with("HTTP/1.1 404"), "{buf}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// Live request round-trip against an ephemeral server thread, over a
     /// synthetic dual-tree root (U43): own assets at the root, the
     /// vendored page under novnc/ — including the escape-hatch pin.
@@ -2228,11 +2425,19 @@ mod tests {
         });
 
         // A probe request: connect, send one GET, read the head back.
+        // The write may hit EPIPE: the server's 503 arm writes its line,
+        // flushes and `continue`s (dropping the stream → RST) right after
+        // accepting an over-limit client, so the request bytes can race
+        // that close under load. A refused write = this probe saw nothing;
+        // it returns an empty string and the bounded polling loop retries
+        // (same shape as the ws.rs serve_admission probe). Never `unwrap`.
         let probe = |path: &str| -> String {
             use std::io::Read;
             let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            if write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").is_err() {
+                return String::new();
+            }
             let mut buf = String::new();
             let _ = s.read_to_string(&mut buf);
             buf
@@ -2263,9 +2468,11 @@ mod tests {
                 admitted = true;
                 break;
             }
-            // Still full only transiently: retry.
+            // Still full only transiently: retry. An empty probe result is a
+            // refused write (EPIPE race above) — equally a retry, not a
+            // protocol violation.
             assert!(
-                r.starts_with("HTTP/1.1 503") || r.starts_with("HTTP/1.1 200"),
+                r.starts_with("HTTP/1.1 503") || r.starts_with("HTTP/1.1 200") || r.is_empty(),
                 "unexpected response: {r:?}"
             );
             std::thread::sleep(Duration::from_millis(20));

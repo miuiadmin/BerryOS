@@ -39,3 +39,4 @@ berry-cbox = { path = "../../berry-cbox" }
 # cbox 刀 2：CBOX.LOG 整文件读-改-写的 RPC 面（显式 h 的 get_chunk/
 # put_chunk/commit——battery/死亡面两落账窗；berry-libc 同源消费）。
 berry-fsclient = { path = "../../berry-fsclient" }
+berry-fsproto = { path = "../../berry-fsproto" }

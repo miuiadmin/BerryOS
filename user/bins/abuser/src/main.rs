@@ -14,8 +14,10 @@
 #![no_main]
 
 use berry_sys::{
-    berry_channel_send, berry_clock_read, berry_handle_close, berry_object_wait_one, Handle,
-    BERRY_ERR_BAD_HANDLE, BERRY_ERR_BUSY, BERRY_ERR_TIMEDOUT, SIGNAL_WRITABLE,
+    berry_channel_send, berry_clock_read, berry_handle_close, berry_handle_duplicate,
+    berry_object_wait_one, berry_process_pledge, berry_vmar_protect, Handle,
+    BERRY_ERR_ACCESS_DENIED, BERRY_ERR_BAD_HANDLE, BERRY_ERR_BUSY, BERRY_ERR_TIMEDOUT,
+    PLEDGE_SVC_TRAMPOLINE, RIGHT_READ, SIGNAL_WRITABLE,
 };
 
 /// 节流阈值（原模板 `movz x9,#0x30,lsl16`，同量级）。
@@ -30,6 +32,25 @@ const WAIT_CAP_NS: u64 = 10_000_000_000;
 #[link_section = ".text.entry"]
 #[no_mangle]
 pub extern "C" fn _start(console: Handle) -> ! {
+    // 十维整顿方向 9 启动时内核态防旁路活体门控：
+    // 1) 假句柄不可复制（无未授权句柄伪造）；
+    // 2) 假 Process 句柄调 0x44 process_pledge 必返 -EBADF；
+    // 3) 假 VMAR 句柄调 vmar_protect 必返 -EBADF；
+    // 4) 无 Process 对象的扁平测试任务传 h=0 调 0x44 必返 -EACCES（不崩溃、不越权）。
+    let mut dup_out: Handle = 0;
+    if berry_handle_duplicate(GARBAGE, RIGHT_READ, &mut dup_out) != BERRY_ERR_BAD_HANDLE {
+        trap();
+    }
+    if berry_process_pledge(GARBAGE, PLEDGE_SVC_TRAMPOLINE, 0x1000, 0x1008) != BERRY_ERR_BAD_HANDLE {
+        trap();
+    }
+    if berry_vmar_protect(GARBAGE, RIGHT_READ, 0x1000, 4096) != BERRY_ERR_BAD_HANDLE {
+        trap();
+    }
+    if berry_process_pledge(0, PLEDGE_SVC_TRAMPOLINE, 0x1000, 0x1008) != BERRY_ERR_ACCESS_DENIED {
+        trap();
+    }
+
     let mut now: u64 = 0;
     let mut observed: u64 = 0;
     loop {

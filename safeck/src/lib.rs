@@ -50,6 +50,21 @@ pub const SCHED_ATTR_MAX: usize = 256;
 /// 内核已知的 flags 位全集（低 8 位——bit0 weight … bit7 budget；高位未
 /// 在本 ABI 版本定义，置位 → EINVAL 而非 ENOTSUP：调用方可通过清零修复）。
 pub const SA_F_KNOWN: u16 = 0x00FF;
+/// S5 admission 全局利用率上限（Q12 定点：1.0 − 0.05 reserve = 0.95 → 3891）。
+pub const DL_UTIL_MAX_Q12: u64 = 3891;
+
+/// 计算单个 deadline 预算的 Q12 利用率（1.0 = 4096；`period_ns == 0` 返回 0）。
+pub const fn dl_util_q12(budget_ns: u64, period_ns: u64) -> u64 {
+    if period_ns == 0 {
+        return 0;
+    }
+    let q = (budget_ns as u128 * 4096) / (period_ns as u128);
+    if q > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        q as u64
+    }
+}
 
 /// SA_FLAG_* 位名对齐 re-export（单源在 berry-polface——词汇表一处冻结，
 /// 消费侧 `berry_safeck::SA_F_WEIGHT` 与 `berry_polface::SA_FLAG_WEIGHT`
@@ -170,10 +185,10 @@ pub fn sa_check(buf: &[u8], cur_u: u64) -> Result<(SchedAttr, usize), SaError> {
         }
         // S5 admission：Σ(C_i/T_i) + 新申请 ≤ 1 − reserve（5% 固定——
         // 计划 §6.3 EDF 可行性）。超载 → EBUSY（诚实拒——不静默丢帧）。
-        let new_u = a.budget_ns as u128 * 4096 / a.period_ns as u128; // Q12 定点
+        let new_u = dl_util_q12(a.budget_ns, a.period_ns) as u128; // Q12 定点
         let cur_u = cur_u as u128;
         // 1.0 − 0.05 = 0.95 → Q12 = 3891
-        if cur_u + new_u > 3891 {
+        if cur_u + new_u > DL_UTIL_MAX_Q12 as u128 {
             return Err(SaError::Busy);
         }
         // 计数在 sys_sched_setattr 成功尾累加（此处仅校验——防错误路径泄漏）。
@@ -184,6 +199,16 @@ pub fn sa_check(buf: &[u8], cur_u: u64) -> Result<(SchedAttr, usize), SaError> {
         }
     }
     Ok((a, size))
+}
+
+/// S23 自更新免假 EBUSY 版：校验前先饱和扣除目标线程自身既有账本 `old_u`，
+/// 避免已占高利用率的 deadline 线程在原地更新属性时把自己重复计入总额。
+pub fn sa_check_with_credit(
+    buf: &[u8],
+    cur_u: u64,
+    old_u: u64,
+) -> Result<(SchedAttr, usize), SaError> {
+    sa_check(buf, cur_u.saturating_sub(old_u))
 }
 
 // ---------------------------------------------------------------------------
@@ -483,6 +508,30 @@ mod tests {
                    100, 100);
         assert_eq!(sa_check(&b, 0), Err(SaError::Busy),
             "new_u=4096 > 3891 单任务全幅须 EBUSY");
+    }
+
+    /// V10-d（S23）：自更新免假 EBUSY 与 `dl_util_q12` 单源对拍。
+    #[test]
+    fn v10d_self_update_credit() {
+        assert_eq!(DL_UTIL_MAX_Q12, 3891);
+        assert_eq!(dl_util_q12(0, 0), 0);
+        assert_eq!(dl_util_q12(3000, 4096), 3000);
+        // 线程自身已占 3000/4096，原地更新仍申请 3000/4096：不扣旧账会假 EBUSY，
+        // 扣回 old_u=3000 后净总额 = 3000 ≤ 3891 须过。
+        let b = mk(1, SA_F_POLICY | SA_F_BUDGET, 0, 3, 0, 0, 0, 0, 0, 3000, 4096);
+        assert_eq!(sa_check(&b, 3000), Err(SaError::Busy));
+        assert!(sa_check_with_credit(&b, 3000, 3000).is_ok(),
+            "S23：自更新扣回 old_u 后须过");
+        // 他任务占 891 + 本线程旧占 2000 = cur 2891；本线程扩到 3000 → 891+3000=3891 恰过，
+        // 扩到 3001 → 891+3001=3892 恰拒。
+        assert!(sa_check_with_credit(&b, 2891, 2000).is_ok(),
+            "S23：扣旧后 Σ=3891 恰帽须过");
+        let b_over = mk(1, SA_F_POLICY | SA_F_BUDGET, 0, 3, 0, 0, 0, 0, 0, 3001, 4096);
+        assert_eq!(sa_check_with_credit(&b_over, 2891, 2000), Err(SaError::Busy),
+            "S23：扣旧后 Σ=3892 超帽须 EBUSY");
+        // old_u > cur_u 饱和归零不下溢。
+        assert!(sa_check_with_credit(&b, 100, 5000).is_ok(),
+            "S23：old_u>cur_u 饱和归零须安全通过");
     }
 
     // ---- V11：DEADLINE 门（依赖 BUDGET + deadline 域）----

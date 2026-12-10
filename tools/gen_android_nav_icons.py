@@ -188,6 +188,10 @@ def generate() -> None:
     ]
     source = f'''//! Shared navigation glyphs rasterized from AOSP SystemUI source assets.
 //!
+//! 本文件是 `tools/gen_android_nav_icons.py` 的字节精确产物（`--selftest` 重产对拍
+//! 靶件）——只经生成器改，手改会让重产对拍翻红。`lib.rs` 已声明 `mod navigation;`
+//! （2026-12-09 `1969258ba` 收口），是 berry-ui 的编译面。
+//!
 //! Source: Android Open Source Project, tag `android-15.0.0_r1`:
 //! `packages/SystemUI/res/drawable/ic_sysbar_{{back,home,recent}}.xml`.
 //! The original VectorDrawable path geometry is copied and rasterized by
@@ -448,7 +452,7 @@ def selftest() -> int:
                     OUT = old_out
                 if rebuilt != source_path.read_bytes():
                     fails.append("PIL 对拍: 重产 source != tracked（像素或版式漂移）")
-            pil_note = "PIL 重产 587159B 逐字节恒等"
+            pil_note = f"重产 {len(rebuilt)}B 逐字节恒等"
         except Exception as exc:  # pragma: no cover
             fails.append(f"PIL 对拍: 异常 {exc}")
 

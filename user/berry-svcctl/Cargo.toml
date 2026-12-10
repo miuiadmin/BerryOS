@@ -1,0 +1,6 @@
+[package]
+name = "berry-svcctl"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+description = "BerryOS pluggable desktop-env, svcctl hot-swap wire protocol, ProductReadyState, and BUI hot-reload sandbox gate"

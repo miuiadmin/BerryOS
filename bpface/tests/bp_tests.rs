@@ -4,7 +4,8 @@
 //! kernel 侧原实现（抽离即唯一事实源，本测试钉「抽离未漂移」）。
 
 use berry_bpface::{
-    find_in, hex8, intent_code, parse, parse_u32, trim, ByteSource, INTENT_WORDS, NAME, NAME_MAX,
+    entry_geometry, find_in, hex8, intent_code, parse, parse_bool, parse_u32, trim, ByteSource,
+    EntryGeometry, Outcome, HDR, INTENT_WORDS, NAME, NAME_MAX,
 };
 use berry_intface::{
     INTENT_BACKGROUND, INTENT_INTERACTIVE, INTENT_LATENCY_CRITICAL, INTENT_MAINTENANCE,
@@ -180,6 +181,37 @@ fn parse_timer_slack_domain() {
         assert_eq!(o.timer_slack, None, "slack {} 拒", bad);
         assert!(o.diag.is_some(), "slack {} loud", bad);
     }
+}
+
+#[test]
+fn parse_gui_bool_key() {
+    // 裸 true/false 过；缺席 None（与 true 同义——现行为零漂移）。
+    for (txt, want) in [("false", Some(false)), ("true", Some(true))] {
+        let c = format!("schema = 1\ngui = {}\n", txt);
+        let o = parse(c.as_bytes());
+        assert_eq!(o.gui, want, "gui {} 过", txt);
+        assert!(o.diag.is_none());
+    }
+    assert_eq!(parse(b"schema = 1\n").gui, None, "缺席 = None");
+    // 带引号/简写/大小写变体/空值一律拒（TOML 布尔字面量只此两形）+「gui」
+    // 诊断；不连坐其余键。
+    for bad in ["\"false\"", "0", "1", "off", "on", "False", "TRUE", ""] {
+        let c = format!("schema = 1\ntimer_slack = 50000000\ngui = {}\n", bad);
+        let o = parse(c.as_bytes());
+        assert_eq!(o.gui, None, "gui {} 拒", bad);
+        assert_eq!(o.diag, Some("gui"), "gui {} loud", bad);
+        assert_eq!(o.timer_slack, Some(50_000_000), "gui 坏值不连坐");
+    }
+    // 四键全谱 + 重复键后者胜。
+    let all = parse(
+        b"schema = 1\ngui = false\nsched_slice_hz = 64\nintent_default = \"utility\"\ntimer_slack = 50000000\n",
+    );
+    assert_eq!(all.gui, Some(false));
+    assert_eq!(all.slice_hz, Some(64));
+    assert_eq!(all.intent, Some(INTENT_UTILITY));
+    assert_eq!(all.timer_slack, Some(50_000_000));
+    assert!(all.diag.is_none());
+    assert_eq!(parse(b"schema = 1\ngui = false\ngui = true\n").gui, Some(true), "重复键后者胜");
 }
 
 #[test]
@@ -427,4 +459,462 @@ fn geometry_double_pad_law() {
 /// 便于 `&Vec<u8>` 直接传参——kernel `Src::Bytes` 同构）。
 fn b<'a>(v: &'a Vec<u8>) -> &'a [u8] {
     v.as_slice()
+}
+
+// ---- P0 巡检（URG-20261207-040514）：不可信输入的对抗边界 ----
+//
+// 三族补钉：① `entry_geometry` 直表（此前只经 find_in 间接覆盖；`pos + HDR`
+// 与 `name_off + namesize` 两处裸加的回卷点未钉——旧形 debug 面 panic）；
+// ② `ByteSource::read_at` 恰界与「失败不写」；③ find_in / parse 的敌意形
+// （数据区走私头 / 逐长度截断 / 首头逐位逐值突变 / 256 字节值全域 / 行帽与
+// 行长帽恰界）。期望值全部手算（不从被测物反推）。
+
+/// 任意 namesize 的合成条目（名区内容原样给、不足处零垫——敌意名形用）。
+fn raw_entry(namesize: usize, name_bytes: &[u8], data: &[u8], out: &mut Vec<u8>) {
+    assert!(name_bytes.len() <= namesize && 110 + namesize <= 4096);
+    let mut e = Vec::new();
+    e.extend_from_slice(b"070701");
+    let mut f = [0u8; 8];
+    for v in [1usize, 0o100755, 0, 0, 1, 0, data.len(), 0, 0, 0, 0, namesize, 0] {
+        hex8_mut(v, &mut f);
+        e.extend_from_slice(&f);
+    }
+    e.extend_from_slice(name_bytes);
+    while e.len() % 4096 != 0 {
+        e.push(0);
+    }
+    e.extend_from_slice(data);
+    while e.len() % 4096 != 0 {
+        e.push(0);
+    }
+    out.extend_from_slice(&e);
+}
+
+/// 说谎源（`total` 与 `read_at` 不一致——`ByteSource` 实现方违约形）。
+/// mode 0 = read 恒败；1 = 恒给零；2 = 处处「合法头 + 空名」（无限归档幻觉）。
+struct LyingSrc {
+    total: usize,
+    mode: u8,
+}
+
+impl ByteSource for LyingSrc {
+    fn total(&self) -> usize {
+        self.total
+    }
+    fn read_at(&self, _off: usize, out: &mut [u8]) -> bool {
+        if self.mode == 0 {
+            return false;
+        }
+        out.fill(0);
+        if self.mode == 2 && out.len() >= HDR {
+            out[..6].copy_from_slice(b"070701");
+            out[94..102].copy_from_slice(b"00000001"); // namesize = 1
+        }
+        true
+    }
+}
+
+/// 确定性字节汤（LCG 高位；非周期、非全零）。
+fn soup(len: usize) -> Vec<u8> {
+    let mut s = 0x2545_F491_4F6C_DD1Du64;
+    (0..len)
+        .map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as u8
+        })
+        .collect()
+}
+
+#[test]
+fn geometry_table_exact_boundaries_and_wrap_points() {
+    assert_eq!(HDR, 110);
+    let g = |name_off, data_off, data_end, next| Some(EntryGeometry { name_off, data_off, data_end, next });
+    // 最小条目（namesize=1 仅 NUL、filesize=0）：头 + 名共一页，next = 4096。
+    assert_eq!(entry_geometry(0, 0, 1), g(110, 4096, 4096, 4096));
+    // 名恰填满首页（110 + 3986 = 4096）不多占页；多 1 字节 → 数据区推到 8192。
+    assert_eq!(entry_geometry(0, 0, 3986), g(110, 4096, 4096, 4096));
+    assert_eq!(entry_geometry(0, 0, 3987), g(110, 8192, 8192, 8192));
+    // 数据恰整页（4096）尾垫不多占页；4097 → next 推到 12288。
+    assert_eq!(entry_geometry(0, 1, 1), g(110, 4096, 4097, 8192));
+    assert_eq!(entry_geometry(0, 4096, 1), g(110, 4096, 8192, 8192));
+    assert_eq!(entry_geometry(0, 4097, 1), g(110, 4096, 8193, 12288));
+    // 非对齐 pos：几何对任意 pos 成立（pos=100 → 名 @210；数据仍页对齐）。
+    assert_eq!(entry_geometry(100, 5, 1), g(210, 4096, 4101, 8192));
+    // 回卷点①：pos + HDR。pos = u64::MAX - 109 恰不溢出（名 @u64::MAX）但
+    // 名长 ≥ 0 都垫不动；pos 再大 → None。旧形此处 debug panic / release
+    // 回卷出 name_off = 109 的「合法」几何。
+    assert_eq!(entry_geometry(u64::MAX - 109, 0, 0), None);
+    assert_eq!(entry_geometry(u64::MAX - 109, 0, 1), None);
+    assert_eq!(entry_geometry(u64::MAX - 108, 0, 1), None);
+    assert_eq!(entry_geometry(u64::MAX, u64::MAX, u64::MAX), None);
+    // 回卷点②：name_off + namesize + 4095。namesize = u64::MAX - 110 - 4095
+    // 恰使三者之和 = u64::MAX（数据区 @0xFFFF…F000）；再 +1 → None。
+    let ns = u64::MAX - 110 - 4095;
+    assert_eq!(entry_geometry(0, 0, ns), g(110, 0xFFFF_FFFF_FFFF_F000, 0xFFFF_FFFF_FFFF_F000, 0xFFFF_FFFF_FFFF_F000));
+    assert_eq!(entry_geometry(0, 0, ns + 1), None);
+    // 回卷点③：data_off + filesize 与尾垫。filesize = u64::MAX - 8191 使
+    // data_end = u64::MAX - 4095、尾垫恰吃满到 0xFFFF…F000；再 +1 字节 → None。
+    assert_eq!(entry_geometry(0, u64::MAX - 8191, 1), g(110, 4096, u64::MAX - 4095, 0xFFFF_FFFF_FFFF_F000));
+    assert_eq!(entry_geometry(0, u64::MAX - 8190, 1), None);
+    assert_eq!(entry_geometry(0, u64::MAX, 1), None);
+}
+
+#[test]
+fn byte_source_read_at_boundaries() {
+    let src = [10u8, 20, 30, 40];
+    assert_eq!(src.total(), 4);
+    let mut out = [0xFFu8; 4];
+    // 恰界：末窗 [2,4) 读全（下标 2、3）。
+    assert!(src.read_at(2, &mut out[..2]));
+    assert_eq!(&out[..2], &[30, 40]);
+    assert!(src.read_at(3, &mut [0u8; 1]));
+    assert!(src.read_at(0, &mut [0u8; 4]));
+    // 空读恒真（off 可 = len）。
+    assert!(src.read_at(0, &mut []));
+    assert!(src.read_at(4, &mut []));
+    // 差 1 越界：off = len 带非空 out / off = len+1 / out 比 src 长 / 窗跨尾。
+    let mut probe = [0xFFu8; 1];
+    assert!(!src.read_at(4, &mut probe));
+    assert_eq!(probe, [0xFF], "失败不写 out（调用方按未找到降级，不得见半写）");
+    assert!(!src.read_at(5, &mut probe));
+    assert!(!src.read_at(5, &mut []));
+    assert!(!src.read_at(0, &mut [0u8; 5]));
+    assert!(!src.read_at(3, &mut [0u8; 2]));
+    // 回卷点：off = usize::MAX 系（`len - off` 不得下溢、`off + n` 不得回卷）。
+    for off in [usize::MAX - 1, usize::MAX] {
+        assert!(!src.read_at(off, &mut probe), "off={:#x}", off);
+        assert!(!src.read_at(off, &mut []), "off={:#x}", off);
+        assert_eq!(probe, [0xFF]);
+    }
+    // 空源：空读真、其余假。
+    let empty: [u8; 0] = [];
+    assert!(empty.read_at(0, &mut []));
+    assert!(!empty.read_at(0, &mut [0u8; 1]));
+    assert!(!empty.read_at(1, &mut []));
+}
+
+#[test]
+fn find_rejects_smuggled_header_inside_data_region() {
+    // 数据区里藏一份完整合法条目（头 + 目标名 + 垫 + 数据）：走查按外层
+    // filesize 整段跳过——数据区里的「头」不是条目。
+    let payload = b"schema = 1\nsched_slice_hz = 9999\n";
+    let mut inner = Vec::new();
+    entry(NAME, payload, 9, &mut inner);
+    assert_eq!(inner.len(), 8192);
+    let mut arc = Vec::new();
+    entry(b"bin/aa", &inner, 1, &mut arc);
+    entry(b"TRAILER!!!", b"", 2, &mut arc);
+    assert_eq!(arc.len(), 16384);
+    assert!(find_in(b(&arc), NAME).is_none(), "数据区内走私头不认");
+    // 对照：外层条目名换成目标 → 命中，返回的是外层几何（数据长 = 内层整长）。
+    let mut outer = Vec::new();
+    entry(NAME, &inner, 1, &mut outer);
+    assert_eq!(find_in(b(&outer), NAME), Some((4096, 8192)));
+}
+
+#[test]
+fn find_trailer_terminates_and_lookalike_names_dont() {
+    // 目标在 TRAILER 之后 → 不可达（自终止先于名比对）。
+    let mut after = Vec::new();
+    entry(b"TRAILER!!!", b"", 1, &mut after);
+    entry(NAME, PARAMS_TXT, 2, &mut after);
+    assert!(find_in(b(&after), NAME).is_none(), "TRAILER 后的目标不可达");
+    // 形似名（多一字符）不是 TRAILER：走查继续，后续目标可达。
+    let mut look = Vec::new();
+    entry(b"TRAILER!!!!", b"", 1, &mut look);
+    entry(NAME, PARAMS_TXT, 2, &mut look);
+    assert_eq!(find_in(b(&look), NAME), Some((8192, PARAMS_TXT.len())));
+}
+
+#[test]
+fn find_name_length_is_part_of_the_compare() {
+    // namesize 多计（名后多一个 NUL）：nm = "etc/boot-params.toml\0" ≠ 目标。
+    let mut padded = Vec::new();
+    raw_entry(22, b"etc/boot-params.toml\0", b"d", &mut padded);
+    assert!(find_in(b(&padded), NAME).is_none(), "名比对含长度——多一个 NUL 即不中");
+    // 标准形（namesize=21、名后 NUL 由零垫提供）→ 命中。
+    let mut std = Vec::new();
+    raw_entry(21, b"etc/boot-params.toml", b"d", &mut std);
+    assert_eq!(find_in(b(&std), NAME), Some((4096, 1)));
+    // 空名条目（namesize=1，仅 NUL）：合法、跳过。
+    let mut emp = Vec::new();
+    raw_entry(1, b"", b"", &mut emp);
+    entry(NAME, PARAMS_TXT, 2, &mut emp);
+    assert_eq!(find_in(b(&emp), NAME), Some((8192, PARAMS_TXT.len())));
+    // namesize 恰 = NAME_MAX（300）：299 字节名 + NUL 合法可命中。
+    let long = vec![b'x'; NAME_MAX - 1];
+    let mut big = Vec::new();
+    entry(&long, b"d", 1, &mut big);
+    assert_eq!(find_in(b(&big), &long), Some((4096, 1)));
+    // 目标是空文件（filesize=0）：命中 (4096, 0)——长度判定归 kernel scan。
+    let mut zero = Vec::new();
+    entry(NAME, b"", 1, &mut zero);
+    assert_eq!(find_in(b(&zero), NAME), Some((4096, 0)));
+}
+
+#[test]
+fn find_truncation_sweep_every_length() {
+    // 四条目档（8192 + 8192 + 4096 + 4096）：逐长度截断 0..=24576。目标条目
+    // 占 [8192,16384)——头 + 名一页、数据一页 @12288。命中当且仅当长度 ≥
+    // 16384（目标条目的 next——尾垫截一字节即按未找到降级）。
+    let arc = archive();
+    assert_eq!(arc.len(), 24576);
+    let want_hit = Some((12288, PARAMS_TXT.len()));
+    for end in 0..=arc.len() {
+        let want = if end >= 16384 { want_hit } else { None };
+        assert_eq!(find_in(&arc[..end], NAME), want, "end={}", end);
+    }
+}
+
+#[test]
+fn find_first_header_mutation_sweep_never_panics_and_never_relocates() {
+    // 敌意激励：对非目标首条目的头 110 字节逐位逐值突变（110 × 256）。
+    // 不变量：零 panic；命中必在原位（数据页 @12288、长 = 目标件长）且数据
+    // 逐字节对账——非目标条目的头怎么改都不得把命中挪到别处。
+    let mut m = archive();
+    let orig = m.clone();
+    let (mut hits, mut miss) = (0usize, 0usize);
+    for i in 0..HDR {
+        for v in 0..=255u8 {
+            m[i] = v;
+            match find_in(m.as_slice(), NAME) {
+                Some((off, len)) => {
+                    hits += 1;
+                    assert_eq!((off, len), (12288, PARAMS_TXT.len()), "头字节 {} = {:#x}", i, v);
+                    assert_eq!(&m[off..off + len], PARAMS_TXT, "头字节 {} = {:#x}", i, v);
+                }
+                None => miss += 1,
+            }
+        }
+        m[i] = orig[i];
+    }
+    // 两类都在场——防「恒 None」与「恒命中」两种走私。
+    assert!(hits > 0 && miss > 0, "hits={} miss={}", hits, miss);
+    // 未检字段（ino）改值不影响命中；魔数与 namesize/filesize 字段改坏即拒。
+    let mut ino = archive();
+    ino[6] = b'F';
+    assert_eq!(find_in(b(&ino), NAME), Some((12288, PARAMS_TXT.len())));
+    let mut nm = archive();
+    nm[94] = b'2'; // namesize "00000007" → "20000007"（> NAME_MAX）→ 拒
+    assert!(find_in(b(&nm), NAME).is_none());
+}
+
+#[test]
+fn find_hostile_prefixes_and_soup_never_panic() {
+    // 「只有魔数」的前缀 × 零 / 全 1 / 字节汤：各长度下 None、不 panic。
+    for fill in 0..3u8 {
+        for len in [6usize, 109, 110, 111, 4096, 8192, 16384] {
+            let mut c = Vec::new();
+            if len >= 6 {
+                c.extend_from_slice(b"070701");
+            }
+            match fill {
+                0 => c.resize(len, 0),
+                1 => c.resize(len, 0xFF),
+                _ => {
+                    let s = soup(len);
+                    c.extend_from_slice(&s[6..]);
+                }
+            }
+            assert_eq!(c.len(), len);
+            assert!(find_in(c.as_slice(), NAME).is_none(), "fill={} len={}", fill, len);
+        }
+    }
+    // 字节汤直喂（含头长两侧与页界）：命中必页对齐且落档内。
+    for len in [0usize, 1, 109, 110, 111, 4095, 4096, 4097, 8191, 8192, 9000, 12288] {
+        let c = soup(len);
+        if let Some((off, n)) = find_in(c.as_slice(), NAME) {
+            assert_eq!(off % 4096, 0, "len={}", len);
+            assert!(off + n <= len, "len={}", len);
+        }
+    }
+    // 说谎源（total 与 read 不一致）：None、不 panic。
+    assert!(find_in(&LyingSrc { total: usize::MAX, mode: 0 }, NAME).is_none(), "read 恒败");
+    assert!(find_in(&LyingSrc { total: usize::MAX, mode: 1 }, NAME).is_none(), "零字节流魔数不中");
+    // 有界 total 的无限归档幻觉（处处合法头 + 空名）：按几何推进到尾 → None
+    // （步数 = total / 4096 有界）。total 无界的同形不测——那是实现方违约
+    // （kernel `Src::Vmo` 的逻辑长是内核自算），走查本身没有步数帽。
+    assert!(find_in(&LyingSrc { total: 65536, mode: 2 }, NAME).is_none());
+}
+
+#[test]
+fn parse_adversarial_shapes_fail_closed() {
+    // 空件 / 纯换行 / 纯注释 / 纯空白 / 纯 CR / 裸等号：schema 缺 → 全段弃。
+    let bare: &[&[u8]] = &[&b""[..], b"\n", b"# only a comment\n", b"   \n\t\n", b"\r\n\r\n", b"="];
+    for c in bare {
+        assert_eq!(parse(c), Outcome::DISCARD_SCHEMA, "{:?}", c);
+    }
+    // 键大小写敏感：`Schema` 是未知键 → schema 缺 → 全段弃。
+    assert_eq!(parse(b"Schema = 1\nsched_slice_hz = 250\n"), Outcome::DISCARD_SCHEMA);
+    assert_eq!(parse(b"schema = 1\nSched_Slice_Hz = 250\n").slice_hz, None);
+    // UTF-8 BOM 前缀：首行键变 "\xEF\xBB\xBFschema" → 未知键 → 全段弃。
+    assert_eq!(parse(b"\xEF\xBB\xBFschema = 1\nsched_slice_hz = 250\n"), Outcome::DISCARD_SCHEMA);
+    // 无尾换行的末行照解析（split 末元素）。
+    let no_nl = parse(b"schema = 1\nsched_slice_hz = 250");
+    assert_eq!((no_nl.slice_hz, no_nl.diag), (Some(250), None));
+    // 等号形：行首等号 / 键内空格 / 多等号 → 无 panic；坏键回缺省、好键不连坐。
+    let multi = parse(b"schema = 1\nsched_slice_hz = 64 = 1\na b = 1\n= 5\ntimer_slack = 7\n");
+    assert_eq!((multi.slice_hz, multi.timer_slack), (None, Some(7)));
+    assert_eq!(multi.diag, Some("range"));
+    // 首错诊断律：两处坏键 → 诊断 = 先出现者的码。
+    assert_eq!(parse(b"schema = 1\nnope = 1\ngui = maybe\n").diag, Some("key"));
+    assert_eq!(parse(b"schema = 1\ngui = maybe\nnope = 1\n").diag, Some("gui"));
+    // 重复 schema 键后者胜：终值 1 → 收；终值 2 → 弃。
+    let flip = parse(b"schema = 2\nschema = 1\nsched_slice_hz = 250\n");
+    assert_eq!((flip.slice_hz, flip.diag), (Some(250), None));
+    assert_eq!(parse(b"schema = 1\nschema = 2\nsched_slice_hz = 250\n"), Outcome::DISCARD_SCHEMA);
+    // schema 行排在坏键之后也照收（schema 终判在循环后）。
+    let late = parse(b"gui = maybe\nschema = 1\ntimer_slack = 9\n");
+    assert_eq!((late.timer_slack, late.diag), (Some(9), Some("gui")));
+    // 非 ASCII 数字（全角 / 上标 / 阿拉伯-印度）与二进制垃圾：纯数字执法拒。
+    for bad in ["２５０", "²⁵⁰", "٢٥٠", "250\x00", "\x00", "\u{FF}"] {
+        let c = format!("schema = 1\nsched_slice_hz = {}\n", bad);
+        let o = parse(c.as_bytes());
+        assert_eq!((o.slice_hz, o.diag), (None, Some("range")), "{:?}", bad);
+    }
+}
+
+#[test]
+fn parse_every_byte_value_in_value_position_is_total() {
+    // 256 个字节值逐个当四键的「值」：零 panic，且产物恒在值域内。
+    for v in 0..=255u8 {
+        let mut c = b"schema = 1\nsched_slice_hz = ".to_vec();
+        c.push(v);
+        c.extend_from_slice(b"\nintent_default = \"");
+        c.push(v);
+        c.extend_from_slice(b"\"\ngui = ");
+        c.push(v);
+        c.extend_from_slice(b"\ntimer_slack = ");
+        c.push(v);
+        c.push(b'\n');
+        let o = parse(&c);
+        assert!(o.slice_hz.map_or(true, |x| (16..=1024).contains(&x)), "v={:#x}", v);
+        assert!(o.intent.map_or(true, |x| INTENT_WORDS.iter().any(|&(_, w)| w == x)), "v={:#x}", v);
+        assert!(o.timer_slack.map_or(true, |x| x <= 999_999_999), "v={:#x}", v);
+        assert!(
+            matches!(o.diag, None | Some("key" | "range" | "intent" | "gui" | "syntax" | "lines" | "schema")),
+            "v={:#x} diag={:?}",
+            v,
+            o.diag
+        );
+    }
+    // 定点对照（手算）：ASCII '1'..'9' 是合法十进制——落 timer_slack；'0' 同；
+    // 个位数不落 slice 域 [16,1024]。
+    let nine = parse(b"schema = 1\nsched_slice_hz = 9\ntimer_slack = 9\n");
+    assert_eq!((nine.slice_hz, nine.timer_slack, nine.diag), (None, Some(9), Some("range")));
+    let digit = parse(b"schema = 1\ngui = 1\n");
+    assert_eq!((digit.gui, digit.diag), (None, Some("gui")));
+}
+
+#[test]
+fn parse_line_and_length_caps_exact_edges() {
+    // 单行帽恰界：`sched_slice_hz = 250` 20 字节 + 108 空格 = 128 收（尾空白
+    // trim 掉）；129 → syntax loud、该行不连坐。
+    let mk = |pad: usize| -> Vec<u8> {
+        let mut c = b"schema = 1\nsched_slice_hz = 250".to_vec();
+        c.extend(std::iter::repeat(b' ').take(pad));
+        c.push(b'\n');
+        c
+    };
+    assert_eq!(mk(108).len(), 140); // "schema = 1\n" 11 + 行 128 + 换行 1
+    let ok = parse(&mk(108));
+    assert_eq!((ok.slice_hz, ok.diag), (Some(250), None));
+    let bad = parse(&mk(109));
+    assert_eq!((bad.slice_hz, bad.diag), (None, Some("syntax")));
+    // 行帽 DoS：空白行灌到帽外 → 帽后的键不解析（break）、loud「lines」；
+    // 帽内键照收。
+    let mut pad = b"schema = 1\nsched_slice_hz = 250\n".to_vec();
+    pad.extend(vec![b'\n'; 70]);
+    pad.extend_from_slice(b"timer_slack = 5\n");
+    let o = parse(&pad);
+    assert_eq!((o.slice_hz, o.timer_slack, o.diag), (Some(250), None, Some("lines")));
+    // schema 排在帽后 → 没读到 → 全段弃（fail-closed）。
+    let mut late = vec![b'\n'; 70];
+    late.extend_from_slice(b"schema = 1\nsched_slice_hz = 250\n");
+    assert_eq!(parse(&late), Outcome::DISCARD_SCHEMA);
+    // FILE_MAX（4096）整页件：帽内合法键 + 短注释行铺满 → 干净收（长度帽
+    // 归 kernel scan；行数 43 + 尾空元素 = 44 < 64）。
+    let mut full = b"schema = 1\nsched_slice_hz = 250\n".to_vec();
+    let long_line = { let mut l = vec![b'#']; l.extend(vec![b'x'; 98]); l.push(b'\n'); l };
+    assert_eq!(long_line.len(), 100);
+    for _ in 0..40 {
+        full.extend_from_slice(&long_line);
+    }
+    let mut last = vec![b'#'];
+    last.extend(vec![b'x'; 62]);
+    last.push(b'\n');
+    assert_eq!(last.len(), 64);
+    full.extend_from_slice(&last);
+    assert_eq!(full.len(), 32 + 40 * 100 + 64);
+    assert_eq!(full.len(), 4096);
+    let o = parse(&full);
+    assert_eq!((o.slice_hz, o.diag), (Some(250), None));
+}
+
+#[test]
+fn intent_and_bool_adversarial_literals() {
+    // 引号词：大小写 / 内外空白 / 内嵌引号 / 三引号 / 同形西里尔字母 → 全拒。
+    for bad in [
+        "\"Interactive\"",
+        "\"INTERACTIVE\"",
+        "\"interactive \"",
+        "\" interactive\"",
+        "\"in\\\"teractive\"",
+        "\"utility\"\"",
+        "\"\\\"utility\"",
+        "\"interactiv\u{435}\"",
+        "\"\"\"",
+    ] {
+        assert_eq!(intent_code(bad.as_bytes()), None, "{:?}", bad);
+    }
+    // 词表首尾两档对照（手算码值 = berry-intface 冻结值）。
+    assert_eq!(intent_code(b"\"maintenance\""), Some(INTENT_MAINTENANCE));
+    assert_eq!(intent_code(b"\"latency_critical\""), Some(INTENT_LATENCY_CRITICAL));
+    // 布尔：值内空白 / 大小写 / 截断 / 全角 / NUL → None（parse 不剥值内形）。
+    for bad in [" true", "true ", "True", "FALSE", "tru", "falsee", "\u{FF54}rue", "true\x00", "\x00"] {
+        assert_eq!(parse_bool(bad.as_bytes()), None, "{:?}", bad);
+    }
+    assert_eq!(parse_bool(b"true"), Some(true));
+    assert_eq!(parse_bool(b"false"), Some(false));
+}
+
+#[test]
+fn intent_code_degenerate_lengths_are_total() {
+    // 突变对拍实抓（2026-12-09）：值长 0 / 1 的形此前没钉——守卫三个子式的短路序一乱就越界。
+    assert_eq!(intent_code(b""), None);
+    assert_eq!(intent_code(b"\""), None);
+    assert_eq!(intent_code(b"x"), None);
+    assert_eq!(intent_code(b"\t"), None);
+    // 单边缺引号、里头恰是合法词：只查一边或把 || 写成 && 时会剥掉外侧野字节误收成合法码。
+    assert_eq!(intent_code(b"xutility\""), None);
+    assert_eq!(intent_code(b"\"utilityx"), None);
+    // 经 parse 的同形（值位置只有一个引号）：坏键回缺省 + 「intent」诊断，不 panic。
+    let o = parse(b"schema = 1\nintent_default = \"\n");
+    assert_eq!((o.intent, o.diag), (None, Some("intent")));
+}
+
+#[test]
+fn parse_line_cap_exact_edges() {
+    // 突变对拍实抓（2026-12-09）：行帽按 split 元素数计——N 行各带尾换行的件拆出 N + 1 个
+    // 元素（末元素是空串）。前 64 个元素照走；第 65 个元素一到就停、记「lines」。
+    // 63 行：64 个元素，全走，无诊断。
+    let mut c = b"schema = 1\n".to_vec();
+    c.extend(std::iter::repeat(b"#\n".as_slice()).take(62).flatten());
+    assert_eq!(c.split(|&b| b == b'\n').count(), 64);
+    let o = parse(&c);
+    assert_eq!((o.slice_hz, o.diag), (None, None));
+    // 键在第 64 行（第 64 个元素）：照收；随后的尾空元素是第 65 个 → 停、记「lines」。
+    let mut c = b"schema = 1\n".to_vec();
+    c.extend(std::iter::repeat(b"#\n".as_slice()).take(62).flatten());
+    c.extend_from_slice(b"timer_slack = 5\n");
+    assert_eq!(c.split(|&b| b == b'\n').count(), 65);
+    let o = parse(&c);
+    assert_eq!((o.timer_slack, o.diag), (Some(5), Some("lines")));
+    // 键在第 65 行（第 65 个元素）：帽外，不解析。
+    let mut c = b"schema = 1\n".to_vec();
+    c.extend(std::iter::repeat(b"#\n".as_slice()).take(63).flatten());
+    c.extend_from_slice(b"timer_slack = 5\n");
+    assert_eq!(c.split(|&b| b == b'\n').count(), 66);
+    let o = parse(&c);
+    assert_eq!((o.timer_slack, o.diag), (None, Some("lines")));
 }

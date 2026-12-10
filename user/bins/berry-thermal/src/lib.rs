@@ -207,7 +207,8 @@ pub struct Verdict {
 /// 拒面枚举（拒 = 整拍拒收、引擎状态零动、消费侧走 [`hold_outputs`] 保持）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadInput {
-    /// 传感数超 [`ENGINE_SENSORS_MAX`]。
+    /// 传感数超 [`ENGINE_SENSORS_MAX`]——含「在册数 + 本拍新报者数」越帽
+    /// （在册只增不减，第 9 个新 sensor_id 的拍整拍拒收）。
     TooManySensors,
     /// 同拍重复 sensor_id（档位归属歧义）。
     DuplicateSensorId,
@@ -345,6 +346,12 @@ impl Engine {
     /// 三类输出 + JEITA 组装。
     pub fn evaluate(&mut self, tick: &Tick) -> Result<Verdict, BadInput> {
         validate(tick)?;
+        // 在册数只增不减（停报者不退场）：「在册 + 本拍新报者」越过 ENGINE_SENSORS_MAX
+        // 时整拍拒收——否则入册写 self.sensors[count] 越界 panic。拒在动状态之前。
+        let fresh = tick.sensors.iter().filter(|s| self.find_slot(s.sensor_id).is_none()).count();
+        if self.count + fresh > ENGINE_SENSORS_MAX {
+            return Err(BadInput::TooManySensors);
+        }
         // 传感面步进：在报者迟滞更新/新报者入册；停报者**不触不动**（锁存档
         // 保持——传感面失败安全：帽不因传感缺席自动解除）。
         for inp in tick.sensors {
@@ -497,6 +504,272 @@ impl OutputLatch {
     /// 语义别名，锚 [`hold_outputs`]——帽保持不自动解除）。
     pub fn hold_on_failure(&self) -> Option<Verdict> {
         self.last
+    }
+}
+
+// ---- Wave 3+4：6 级双环（壳温 Skin + 结温 Tj）热控与每簇频率帽 ----
+
+/// 6 级热治理档位（Wave 3+4 扩展，保留上方 4 级 v1 接口 100% 兼容）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum ThermalLevelV2 {
+    Nominal = 0,
+    Light = 1,
+    Moderate = 2,
+    Severe = 3,
+    Critical = 4,
+    Emergency = 5,
+}
+
+/// 分簇热频帽与系统降载策略（Prime 优先限频，保全 Little 能效核与交互响应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterCapsPct {
+    pub prime_pct: u8,
+    pub big_pct: u8,
+    pub mid_pct: u8,
+    pub little_pct: u8,
+    pub refresh_cap_hz: u16,
+    pub pause_bg_sync: bool,
+    pub freeze_bg_apps: bool,
+    pub emergency_shutdown: bool,
+}
+
+impl ThermalLevelV2 {
+    /// 档位整数编码（0..=5）。
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// 整数转 6 级档位（越界饱和至 `Emergency` 保守侧）。
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => ThermalLevelV2::Nominal,
+            1 => ThermalLevelV2::Light,
+            2 => ThermalLevelV2::Moderate,
+            3 => ThermalLevelV2::Severe,
+            4 => ThermalLevelV2::Critical,
+            _ => ThermalLevelV2::Emergency,
+        }
+    }
+
+    /// 档位对应的分簇频率帽、刷新率帽与后台降载动作。
+    pub const fn caps(self) -> ClusterCapsPct {
+        match self {
+            ThermalLevelV2::Nominal => ClusterCapsPct {
+                prime_pct: 100,
+                big_pct: 100,
+                mid_pct: 100,
+                little_pct: 100,
+                refresh_cap_hz: 120,
+                pause_bg_sync: false,
+                freeze_bg_apps: false,
+                emergency_shutdown: false,
+            },
+            ThermalLevelV2::Light => ClusterCapsPct {
+                prime_pct: 100,
+                big_pct: 100,
+                mid_pct: 100,
+                little_pct: 100,
+                refresh_cap_hz: 120,
+                pause_bg_sync: true,
+                freeze_bg_apps: false,
+                emergency_shutdown: false,
+            },
+            ThermalLevelV2::Moderate => ClusterCapsPct {
+                prime_pct: 85,
+                big_pct: 95,
+                mid_pct: 100,
+                little_pct: 100,
+                refresh_cap_hz: 120,
+                pause_bg_sync: true,
+                freeze_bg_apps: false,
+                emergency_shutdown: false,
+            },
+            ThermalLevelV2::Severe => ClusterCapsPct {
+                prime_pct: 65,
+                big_pct: 80,
+                mid_pct: 95,
+                little_pct: 100,
+                refresh_cap_hz: 60,
+                pause_bg_sync: true,
+                freeze_bg_apps: false,
+                emergency_shutdown: false,
+            },
+            ThermalLevelV2::Critical => ClusterCapsPct {
+                prime_pct: 40,
+                big_pct: 60,
+                mid_pct: 80,
+                little_pct: 100,
+                refresh_cap_hz: 60,
+                pause_bg_sync: true,
+                freeze_bg_apps: true,
+                emergency_shutdown: false,
+            },
+            ThermalLevelV2::Emergency => ClusterCapsPct {
+                prime_pct: 25,
+                big_pct: 40,
+                mid_pct: 60,
+                little_pct: 80,
+                refresh_cap_hz: 60,
+                pause_bg_sync: true,
+                freeze_bg_apps: true,
+                emergency_shutdown: true,
+            },
+        }
+    }
+
+    /// 档位对应的充电功率保留比例（%）：Level 0=100%，Level 1=-25%（75%），
+    /// 随热档单调递减至 Emergency 停充（0%）。
+    pub const fn charge_scale_pct(self) -> u8 {
+        match self {
+            ThermalLevelV2::Nominal => 100,
+            ThermalLevelV2::Light => 75,
+            ThermalLevelV2::Moderate => 60,
+            ThermalLevelV2::Severe => 40,
+            ThermalLevelV2::Critical => 20,
+            ThermalLevelV2::Emergency => 0,
+        }
+    }
+}
+
+/// 壳温 PID 目标温度（38°C = 38_000 mC）。
+pub const DUAL_ZONE_SKIN_TARGET_MC: i32 = 38_000;
+/// 双环迟滞宽度（2°C = 2_000 mC，消除边界乒乓震荡）。
+pub const DUAL_ZONE_HYSTERESIS_MC: i32 = 2_000;
+/// 壳温 1..=4 档升档阈值（mC：38 / 40 / 42 / 44 °C）。
+pub const SKIN_TRIPS_V2_MC: [i32; 4] = [38_000, 40_000, 42_000, 44_000];
+/// 结温 Tj 1..=5 档升档阈值（mC：80 / 85 / 92 / 98 / 108 °C）。
+pub const TJ_TRIPS_V2_MC: [i32; 5] = [80_000, 85_000, 92_000, 98_000, 108_000];
+
+/// 将簇频率帽百分比 `cap_pct`（0..=100）直接换算为内核 `THERMAL_PRESSURE` 单位：
+/// `cap_orig * (100 - cap_pct) / 100`。
+///
+/// - `cap_pct >= 100`（无热限频）→ 压力 `0`；
+/// - `cap_pct == 0`（全额压帽）→ 压力 `cap_orig`；
+/// - u64 中间积避免大 `cap_orig` 溢出。
+pub const fn cap_pct_to_thermal_pressure(cap_orig: u32, cap_pct: u8) -> u32 {
+    if cap_pct >= 100 {
+        return 0;
+    }
+    let loss_pct = (100 - cap_pct) as u64;
+    ((cap_orig as u64) * loss_pct / 100) as u32
+}
+
+/// 单温区带迟滞的档位步进：升档 `temp >= trip[cur]`，降档须 `temp <= trip[cur-1] - hyst`。
+fn step_zone_level(mut cur: u8, temp_mc: i32, trips_mc: &[i32], hyst_mc: i32) -> u8 {
+    let max_lv = trips_mc.len() as u8;
+    while cur < max_lv && temp_mc >= trips_mc[cur as usize] {
+        cur += 1;
+    }
+    while cur > 0 && temp_mc <= trips_mc[(cur - 1) as usize].saturating_sub(hyst_mc) {
+        cur -= 1;
+    }
+    cur
+}
+
+/// 6 级双环热控器（壳温 Skin Temp mC + 硅片结温 Tj mC，每环独立 2°C 迟滞 +
+/// 壳温纯整数 PID 功率预算估算；零浮点、零分配、`#![no_std]`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DualZoneThermalCtrl {
+    skin_level: u8,
+    tj_level: u8,
+    prev_skin_err_mc: i32,
+    skin_err_integral: i64,
+    skin_err_deriv: i64,
+    has_sample: bool,
+}
+
+impl DualZoneThermalCtrl {
+    pub const fn new() -> Self {
+        Self {
+            skin_level: 0,
+            tj_level: 0,
+            prev_skin_err_mc: 0,
+            skin_err_integral: 0,
+            skin_err_deriv: 0,
+            has_sample: false,
+        }
+    }
+
+    /// 以一拍 `(skin_mc, tj_mc)` 毫摄氏度采样推进双环状态机与壳温整数 PID，
+    /// 返回合成后的 6 级热档（取两环较严者）。
+    pub fn update(&mut self, skin_mc: i32, tj_mc: i32) -> ThermalLevelV2 {
+        self.skin_level =
+            step_zone_level(self.skin_level, skin_mc, &SKIN_TRIPS_V2_MC, DUAL_ZONE_HYSTERESIS_MC);
+        self.tj_level =
+            step_zone_level(self.tj_level, tj_mc, &TJ_TRIPS_V2_MC, DUAL_ZONE_HYSTERESIS_MC);
+
+        // 壳温整数 PID 误差：目标 38°C - 实测壳温（正值=有热裕度，负值=超温削减预算）。
+        let err_mc = DUAL_ZONE_SKIN_TARGET_MC
+            .saturating_sub(skin_mc)
+            .clamp(-100_000, 100_000);
+        self.skin_err_integral =
+            self.skin_err_integral.saturating_add(err_mc as i64).clamp(-60_000, 60_000);
+        self.skin_err_deriv = if self.has_sample {
+            (err_mc - self.prev_skin_err_mc) as i64
+        } else {
+            0
+        };
+        self.prev_skin_err_mc = err_mc;
+        self.has_sample = true;
+
+        self.level()
+    }
+
+    /// 当前合成 6 级热档（`max(skin_level, tj_level)`）。
+    pub const fn level(&self) -> ThermalLevelV2 {
+        let lv = if self.skin_level >= self.tj_level {
+            self.skin_level
+        } else {
+            self.tj_level
+        };
+        ThermalLevelV2::from_u8(lv)
+    }
+
+    /// 壳温环独立档位。
+    pub const fn skin_level(&self) -> ThermalLevelV2 {
+        ThermalLevelV2::from_u8(self.skin_level)
+    }
+
+    /// 结温环独立档位。
+    pub const fn junction_level(&self) -> ThermalLevelV2 {
+        ThermalLevelV2::from_u8(self.tj_level)
+    }
+
+    /// 当前档位对应的分簇频率帽与系统降载动作。
+    pub const fn caps(&self) -> ClusterCapsPct {
+        self.level().caps()
+    }
+
+    /// 当前档位对应的充电功率保留比例（%）。
+    pub const fn charge_scale_pct(&self) -> u8 {
+        self.level().charge_scale_pct()
+    }
+
+    /// 基于壳温纯整数 PID 估算动态热功率预算（mW，供 IPA/EM 协同消费）。
+    ///
+    /// - `Emergency` 档直接返回 `0`（紧急停机）；
+    /// - 其余档位在 `[sustainable_mw / 4, sustainable_mw * 2]` 内按 P/I/D 平滑调节。
+    pub fn pid_budget_mw(&self, sustainable_mw: u32) -> u32 {
+        if self.level() == ThermalLevelV2::Emergency || sustainable_mw == 0 {
+            return 0;
+        }
+        let p = self.prev_skin_err_mc as i64;
+        let i = self.skin_err_integral / 8;
+        let d = self.skin_err_deriv / 2;
+        let ctrl_mc = (p + i + d).clamp(-100_000, 100_000);
+        // 每 1°C（1000 mC）误差调整 10% sustainable_mw（整数定标 / 10_000）。
+        let base = sustainable_mw as i64;
+        let delta = base * ctrl_mc / 10_000;
+        let lo = (sustainable_mw / 4) as i64;
+        let hi = sustainable_mw.saturating_mul(2) as i64;
+        base.saturating_add(delta).clamp(lo, hi) as u32
+    }
+}
+
+impl Default for DualZoneThermalCtrl {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -840,5 +1113,346 @@ mod tests {
             // nominal 性能档（哨兵）下票 = 纯 JEITA 管——mA 面直出无换算。
             assert_eq!(jeita_ma.min(CHARGE_NO_CAP_MA), ticket_ma);
         }
+    }
+
+    // ⑭ Wave 3+4：6 级双环热控 0→5→0 全程平滑升降档与每档策略表钉板。
+    #[test]
+    fn dual_zone_smooth_escalation_0_to_5_to_0() {
+        let mut ctrl = DualZoneThermalCtrl::new();
+        assert_eq!(ctrl.level(), ThermalLevelV2::Nominal);
+
+        // 0: T_skin < 38°C, T_j < 80°C → 100/100/100/100%, 120Hz
+        assert_eq!(ctrl.update(35_000, 60_000), ThermalLevelV2::Nominal);
+        assert_eq!(
+            ctrl.caps(),
+            ClusterCapsPct {
+                prime_pct: 100,
+                big_pct: 100,
+                mid_pct: 100,
+                little_pct: 100,
+                refresh_cap_hz: 120,
+                pause_bg_sync: false,
+                freeze_bg_apps: false,
+                emergency_shutdown: false,
+            }
+        );
+        assert_eq!(ctrl.charge_scale_pct(), 100);
+
+        // 1: T_skin = 38°C → Light（pause_bg_sync=true, charge -25% → 75%, 100/100/100/100%, 120Hz）
+        assert_eq!(ctrl.update(38_000, 72_000), ThermalLevelV2::Light);
+        assert!(ctrl.caps().pause_bg_sync);
+        assert!(!ctrl.caps().freeze_bg_apps);
+        assert_eq!(ctrl.caps().prime_pct, 100);
+        assert_eq!(ctrl.caps().refresh_cap_hz, 120);
+        assert_eq!(ctrl.charge_scale_pct(), 75);
+
+        // 2: T_skin = 40°C / T_j = 85°C → Moderate（Prime 85%, Big 95%, Mid/Little 100%, 120Hz）
+        assert_eq!(ctrl.update(40_000, 85_000), ThermalLevelV2::Moderate);
+        assert_eq!(
+            (ctrl.caps().prime_pct, ctrl.caps().big_pct, ctrl.caps().mid_pct, ctrl.caps().little_pct),
+            (85, 95, 100, 100)
+        );
+        assert_eq!(ctrl.caps().refresh_cap_hz, 120);
+
+        // 3: T_skin = 42°C / T_j = 92°C → Severe（Prime 65%, Big 80%, Mid 95%, Little 100%, 60Hz）
+        assert_eq!(ctrl.update(42_000, 92_000), ThermalLevelV2::Severe);
+        assert_eq!(
+            (ctrl.caps().prime_pct, ctrl.caps().big_pct, ctrl.caps().mid_pct, ctrl.caps().little_pct),
+            (65, 80, 95, 100)
+        );
+        assert_eq!(ctrl.caps().refresh_cap_hz, 60);
+        assert!(!ctrl.caps().freeze_bg_apps);
+
+        // 4: T_skin = 44°C / T_j = 98°C → Critical（Prime 40%, Big 60%, Mid 80%, Little 100%, freeze bg, 60Hz）
+        assert_eq!(ctrl.update(44_000, 98_000), ThermalLevelV2::Critical);
+        assert_eq!(
+            (ctrl.caps().prime_pct, ctrl.caps().big_pct, ctrl.caps().mid_pct, ctrl.caps().little_pct),
+            (40, 60, 80, 100)
+        );
+        assert!(ctrl.caps().freeze_bg_apps);
+        assert!(!ctrl.caps().emergency_shutdown);
+        assert_eq!(ctrl.caps().refresh_cap_hz, 60);
+
+        // 5: T_j = 108°C → Emergency（emergency_shutdown = true）
+        assert_eq!(ctrl.update(45_000, 108_000), ThermalLevelV2::Emergency);
+        assert!(ctrl.caps().emergency_shutdown);
+
+        // 逐级回落 5→4→3→2→1→0（须跨过每档 -2°C 迟滞门）
+        assert_eq!(ctrl.update(44_000, 106_000), ThermalLevelV2::Critical);
+        assert!(!ctrl.caps().emergency_shutdown);
+        assert_eq!(ctrl.update(42_000, 96_000), ThermalLevelV2::Severe);
+        assert_eq!(ctrl.update(40_000, 90_000), ThermalLevelV2::Moderate);
+        assert_eq!(ctrl.update(38_000, 83_000), ThermalLevelV2::Light);
+        assert_eq!(ctrl.update(36_000, 78_000), ThermalLevelV2::Nominal);
+        assert!(!ctrl.caps().pause_bg_sync);
+    }
+
+    // ⑮ Wave 3+4：2°C 迟滞零乒乓震荡（Skin 环与 Tj 环边界往返不抖动）。
+    #[test]
+    fn dual_zone_hysteresis_2c_zero_ping_pong() {
+        let mut ctrl = DualZoneThermalCtrl::new();
+        // Skin 穿过 40°C 进入 Moderate（2 档），clr = 38°C。
+        assert_eq!(ctrl.update(40_000, 60_000), ThermalLevelV2::Moderate);
+        // 在 (38°C, 40°C) 迟滞带内剧烈往返 10 次：零乒乓，稳定保持 Moderate！
+        for &skin in &[39_900, 38_100, 39_500, 38_001, 39_999, 38_500, 39_000, 38_001] {
+            assert_eq!(
+                ctrl.update(skin, 60_000),
+                ThermalLevelV2::Moderate,
+                "skin={skin} 落在 2°C 迟滞窗内不可抖动"
+            );
+        }
+        // 恰落至 38_000 mC（40°C - 2°C）→ 降为 Light（1 档）；再回 39_500 仍保持 Light。
+        assert_eq!(ctrl.update(38_000, 60_000), ThermalLevelV2::Light);
+        assert_eq!(ctrl.update(39_500, 60_000), ThermalLevelV2::Light);
+
+        // Tj 穿过 92°C 进入 Severe（3 档），clr = 90°C。
+        let mut ctrl2 = DualZoneThermalCtrl::new();
+        assert_eq!(ctrl2.update(30_000, 92_000), ThermalLevelV2::Severe);
+        for &tj in &[91_900, 90_100, 91_500, 90_001, 91_800] {
+            assert_eq!(
+                ctrl2.update(30_000, tj),
+                ThermalLevelV2::Severe,
+                "tj={tj} 落在 2°C 迟滞窗内不可抖动"
+            );
+        }
+        assert_eq!(ctrl2.update(30_000, 90_000), ThermalLevelV2::Moderate);
+    }
+
+    // ⑯ Wave 3+4：Prime 优先非对称限频 + cap_pct_to_thermal_pressure 精确换算。
+    #[test]
+    fn dual_zone_prime_first_throttling_and_thermal_pressure() {
+        for raw in 0..=5u8 {
+            let lv = ThermalLevelV2::from_u8(raw);
+            let c = lv.caps();
+            assert!(
+                c.prime_pct <= c.big_pct
+                    && c.big_pct <= c.mid_pct
+                    && c.mid_pct <= c.little_pct,
+                "level={lv:?} 须满足 Prime 优先限频不变量：{c:?}"
+            );
+        }
+        // Moderate：Prime 已限 85%、Big 95%，Mid/Little 仍 100%。
+        let m = ThermalLevelV2::Moderate.caps();
+        assert!(m.prime_pct < m.big_pct && m.big_pct < m.mid_pct && m.mid_pct == 100);
+
+        // const fn 编译期 + 运行期精确换算 THERMAL_PRESSURE：cap_orig * (100 - cap_pct) / 100。
+        const P_NONE: u32 = cap_pct_to_thermal_pressure(1024, 100);
+        const P_MOD_PRIME: u32 = cap_pct_to_thermal_pressure(1024, 85);
+        const P_CRIT_PRIME: u32 = cap_pct_to_thermal_pressure(1024, 40);
+        const P_FULL: u32 = cap_pct_to_thermal_pressure(1024, 0);
+        assert_eq!(P_NONE, 0);
+        assert_eq!(P_MOD_PRIME, 1024 * 15 / 100); // 153
+        assert_eq!(P_CRIT_PRIME, 1024 * 60 / 100); // 614
+        assert_eq!(P_FULL, 1024);
+        // 越界 cap_pct > 100 安全钳为 0 压力；极大 cap_orig 无溢出。
+        assert_eq!(cap_pct_to_thermal_pressure(1024, 150), 0);
+        assert_eq!(cap_pct_to_thermal_pressure(u32::MAX, 50), ((u32::MAX as u64) * 50 / 100) as u32);
+    }
+
+    // ⑰ Wave 3+4：108°C 结温紧急触发 + 双环解耦仲裁 + 整数 PID 功率预算单调响应。
+    #[test]
+    fn dual_zone_108c_emergency_and_pid_budget() {
+        let mut ctrl = DualZoneThermalCtrl::new();
+        // 壳温凉爽（32°C），但芯片结温飙升至 107_999 mC → Critical（不误触发紧急关机）。
+        assert_eq!(ctrl.update(32_000, 107_999), ThermalLevelV2::Critical);
+        assert!(!ctrl.caps().emergency_shutdown);
+        assert_eq!(ctrl.skin_level(), ThermalLevelV2::Nominal);
+        assert_eq!(ctrl.junction_level(), ThermalLevelV2::Critical);
+
+        // 达到 108_000 mC（108°C）→ 立即触发 Emergency 紧急停机，PID 预算清零。
+        assert_eq!(ctrl.update(32_000, 108_000), ThermalLevelV2::Emergency);
+        assert!(ctrl.caps().emergency_shutdown);
+        assert_eq!(ctrl.pid_budget_mw(4_000), 0);
+
+        // 107°C 仍在 2°C 迟滞带内 → 维持 Emergency；降至 106°C 退出 Emergency。
+        assert_eq!(ctrl.update(32_000, 107_000), ThermalLevelV2::Emergency);
+        assert_eq!(ctrl.update(32_000, 106_000), ThermalLevelV2::Critical);
+        assert!(!ctrl.caps().emergency_shutdown);
+
+        // PID 功率预算：低温（34°C）裕度高于高温（43°C）。
+        let mut cool = DualZoneThermalCtrl::new();
+        cool.update(34_000, 50_000);
+        let mut hot = DualZoneThermalCtrl::new();
+        hot.update(43_000, 50_000);
+        assert!(cool.pid_budget_mw(4_000) > hot.pid_budget_mw(4_000));
+    }
+
+    // ---- 在册越帽、JEITA 半开边界、查表饱和、双环等号、压力换算、PID 极值 ----
+
+    fn tick_of<'a>(sensors: &'a [SensorInput<'a>]) -> Tick<'a> {
+        Tick { sensors, battery_temp_mc: 25_000 }
+    }
+
+    fn one(id: u8, temp_mc: i32, trips: &[ThermalTrip]) -> SensorInput<'_> {
+        SensorInput { sensor_id: id, kind: THERMAL_KIND_REAL, temp_mc, trips }
+    }
+
+    /// 回归：在册数只增不减，第 9 个新 sensor_id 的拍曾在入册时越界 panic（校验只数本拍
+    /// 的传感数，没数「在册 + 新报者」）。越帽的拍须整拍拒收、引擎状态零动；已在册的
+    /// 8 个照常评估。
+    #[test]
+    fn registry_overflow_is_rejected_not_a_panic() {
+        let trips = ladder3();
+        let mut e = Engine::new();
+        // 逐拍登记 8 个不同的 id——帽内合法。
+        for id in 0..ENGINE_SENSORS_MAX as u8 {
+            let sensors = [one(id, 25_000, &trips)];
+            let v = e.evaluate(&tick_of(&sensors)).expect("帽内的新报者须入册");
+            assert_eq!(v.per_sensor_n, id as u8 + 1);
+        }
+        let idle = tick_of(&[]);
+        let before = e.evaluate(&idle).unwrap();
+        assert_eq!((before.per_sensor_n, before.thermal_level), (ENGINE_SENSORS_MAX as u8, 0));
+        // 在册已满：带新 id 的拍整拍拒收（Err，不是 panic），引擎状态零动。
+        let sensors = [one(ENGINE_SENSORS_MAX as u8, 90_000, &trips)];
+        assert_eq!(e.evaluate(&tick_of(&sensors)), Err(BadInput::TooManySensors));
+        assert_eq!(e.evaluate(&idle).unwrap(), before);
+        // 新报者夹在在册者中间也一样：拒。
+        let sensors = [one(200, 90_000, &trips), one(0, 25_000, &trips), one(201, 90_000, &trips)];
+        assert_eq!(e.evaluate(&tick_of(&sensors)), Err(BadInput::TooManySensors));
+        assert_eq!(e.evaluate(&idle).unwrap(), before);
+        // 已在册的 8 个照常评估（新报者数为 0，不越帽）。
+        let mut all: Vec<SensorInput> = (0..ENGINE_SENSORS_MAX as u8).map(|id| one(id, 90_000, &trips)).collect();
+        let v = e.evaluate(&tick_of(&all)).expect("全在册的一拍须过");
+        assert_eq!((v.thermal_level, v.per_sensor_n), (3, ENGINE_SENSORS_MAX as u8));
+        // 在册 7 个时，一拍里带 2 个新报者（本拍共 8 个，未越单拍帽）同样越帽：拒，
+        // 第 7 号不单独入册。
+        let mut e7 = Engine::new();
+        for id in 0..7u8 {
+            let s = [one(id, 25_000, &trips)];
+            e7.evaluate(&tick_of(&s)).unwrap();
+        }
+        all.truncate(6); // ids 0..=5，都在册
+        all.push(one(7, 25_000, &trips));
+        all.push(one(8, 25_000, &trips));
+        assert_eq!(e7.evaluate(&tick_of(&all)), Err(BadInput::TooManySensors));
+        assert_eq!(e7.evaluate(&tick_of(&[])).unwrap().per_sensor_n, 7);
+    }
+
+    /// JEITA 温区的半开边界逐点钉值 + 边界两侧密扫：档随温度不减，四条边界
+    /// （0 / 10 / 45 / 60 °C）上「恰等于」归高一档。
+    #[test]
+    fn jeita_zone_half_open_boundaries_and_monotone_sweep() {
+        let points = [
+            (i32::MIN, JEITA_COLD, 0),
+            (-1, JEITA_COLD, 0),
+            (0, JEITA_COOL, 500),
+            (9_999, JEITA_COOL, 500),
+            (10_000, JEITA_NORMAL, 1500),
+            (44_999, JEITA_NORMAL, 1500),
+            (45_000, JEITA_WARM, 750),
+            (59_999, JEITA_WARM, 750),
+            (60_000, JEITA_HOT, 0),
+            (200_000, JEITA_HOT, 0),
+            (i32::MAX, JEITA_HOT, 0),
+        ];
+        for (t, zone, ma) in points {
+            assert_eq!((jeita_zone(t), jeita_limit_ma(jeita_zone(t))), (zone, ma), "temp={t}");
+        }
+        let mut sweep: Vec<i32> = [-100_000i32, -1, 0, 9_999, 10_000, 44_999, 45_000, 59_999, 60_000]
+            .iter()
+            .flat_map(|t| (t - 3..=t + 3).collect::<Vec<i32>>())
+            .collect();
+        sweep.sort_unstable();
+        sweep.dedup();
+        let mut last = jeita_zone(i32::MIN);
+        for t in sweep {
+            let z = jeita_zone(t);
+            assert!(z >= last, "档随温度不减：t={t}");
+            last = z;
+        }
+        assert_eq!(last, JEITA_HOT);
+    }
+
+    /// 查表辅助的越界饱和：档/区号 4..=255 一律取最严档（HOT 停充 0、critical 帽 25%、
+    /// 停充 0）；0 档是无帽与「无热侧约束」哨兵。
+    #[test]
+    fn lookup_helpers_saturate_to_the_strictest() {
+        assert_eq!(
+            (jeita_limit_ma(0), level_freq_cap_pct(0), level_charge_limit_ma(0)),
+            (0, FREQ_CAP_NONE_PCT, CHARGE_NO_CAP_MA)
+        );
+        for v in 4..=255u8 {
+            assert_eq!(jeita_limit_ma(v), 0, "区号 {v}");
+            assert_eq!(level_freq_cap_pct(v), 25, "档 {v}");
+            assert_eq!(level_charge_limit_ma(v), 0, "档 {v}");
+        }
+        assert_eq!((level_freq_cap_pct(1), level_freq_cap_pct(2), level_freq_cap_pct(3)), (70, 45, 25));
+        assert_eq!((level_charge_limit_ma(1), level_charge_limit_ma(2), level_charge_limit_ma(3)), (1200, 1000, 0));
+    }
+
+    /// 双环的等号边界与迟滞：升档恰在阈值上（>=），降档恰在「该档阈值 − 2°C」上（<=）——
+    /// L 档的保持带是 (trips[L-1] − 2_000, trips[L])，差 1 就不升不降。
+    #[test]
+    fn dual_zone_equal_thresholds_and_hysteresis_edges() {
+        // 壳温环升温：阈值的等号升档，差 1 不升。
+        let mut c = DualZoneThermalCtrl::new();
+        for (lv, t) in SKIN_TRIPS_V2_MC.into_iter().enumerate() {
+            assert_eq!(c.update(t - 1, 0).as_u8(), lv as u8, "壳温 {} 差 1 不升", t - 1);
+            assert_eq!(c.update(t, 0).as_u8(), lv as u8 + 1, "壳温 {t} 恰升");
+        }
+        assert_eq!(c.update(44_001, 0), ThermalLevelV2::Critical);
+        assert_eq!(c.skin_level(), ThermalLevelV2::Critical);
+        // 壳温环逐档降：Critical 42_001 保持 / 42_000 降，Severe 40_001 / 40_000，
+        // Moderate 38_001 / 38_000，Light 36_001 / 36_000。
+        for lv in (1..=4).rev() {
+            let t = SKIN_TRIPS_V2_MC[lv - 1] - DUAL_ZONE_HYSTERESIS_MC;
+            assert_eq!(c.update(t + 1, 0).as_u8(), lv as u8, "壳温 {} 保持 {lv}", t + 1);
+            assert_eq!(c.update(t, 0).as_u8(), lv as u8 - 1, "壳温 {t} 降档");
+        }
+
+        // 结温环：阈值间距都大于迟滞宽度，逐档升降。
+        let mut c = DualZoneThermalCtrl::new();
+        for (lv, t) in TJ_TRIPS_V2_MC.into_iter().enumerate() {
+            assert_eq!(c.update(0, t - 1).as_u8(), lv as u8, "结温 {} 差 1 不升", t - 1);
+            assert_eq!(c.update(0, t).as_u8(), lv as u8 + 1, "结温 {t} 恰升");
+        }
+        assert_eq!(c.update(0, i32::MAX), ThermalLevelV2::Emergency);
+        for lv in (1..=5).rev() {
+            let t = TJ_TRIPS_V2_MC[lv - 1] - DUAL_ZONE_HYSTERESIS_MC;
+            assert_eq!(c.update(0, t + 1).as_u8(), lv as u8, "结温 {} 保持 {lv}", t + 1);
+            assert_eq!(c.update(0, t).as_u8(), lv as u8 - 1, "结温 {t} 降档");
+        }
+        // 合成档取两环较严者。
+        assert_eq!(c.update(45_000, 0), ThermalLevelV2::Critical);
+        assert_eq!(c.update(30_000, 110_000), ThermalLevelV2::Emergency);
+    }
+
+    /// 簇频率帽 → 热压力换算的边界：满帽与越界帽压力 0、零帽全压、u32 顶值不溢出。
+    #[test]
+    fn thermal_pressure_boundaries() {
+        assert_eq!(cap_pct_to_thermal_pressure(1234, 100), 0);
+        assert_eq!(cap_pct_to_thermal_pressure(1234, 255), 0);
+        assert_eq!(cap_pct_to_thermal_pressure(1234, 0), 1234);
+        assert_eq!(cap_pct_to_thermal_pressure(1000, 99), 10);
+        assert_eq!(cap_pct_to_thermal_pressure(1000, 33), 670);
+        assert_eq!(cap_pct_to_thermal_pressure(1000, 1), 990);
+        assert_eq!(cap_pct_to_thermal_pressure(u32::MAX, 50), 2_147_483_647);
+        assert_eq!(cap_pct_to_thermal_pressure(u32::MAX, 99), 42_949_672); // 顶值的 1%
+    }
+
+    /// PID 功率预算在极值输入下不溢出、夹在 [sustainable/4, sustainable×2]（Emergency 档 0）。
+    #[test]
+    fn pid_budget_survives_extreme_inputs_and_saturates() {
+        // 从未采样：预算 = sustainable；0 可持续功率 → 0。
+        let mut c = DualZoneThermalCtrl::new();
+        assert_eq!(c.pid_budget_mw(4_000), 4_000);
+        assert_eq!(c.pid_budget_mw(0), 0);
+        // 极端壳温（i32 边值）与结温连打：不 panic，非零预算不低于下界。
+        for skin in [i32::MIN, -100_000, 38_000, 100_000, i32::MAX, i32::MIN] {
+            for tj in [i32::MIN, 0, 108_000, i32::MAX] {
+                let _ = c.update(skin, tj);
+                let budget = c.pid_budget_mw(u32::MAX);
+                assert!(budget == 0 || budget >= u32::MAX / 4, "壳温 {skin} 结温 {tj}：{budget}");
+            }
+        }
+        // 冷到极点钳在上界 ×2，热到极点钳在下界 /4。
+        let mut cold = DualZoneThermalCtrl::new();
+        cold.update(i32::MIN, 0);
+        assert_eq!(cold.pid_budget_mw(1_000), 2_000);
+        let mut hot = DualZoneThermalCtrl::new();
+        hot.update(i32::MAX, 0);
+        assert_eq!(hot.pid_budget_mw(1_000), 250);
+        assert_eq!(hot.pid_budget_mw(0), 0);
     }
 }

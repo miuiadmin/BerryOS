@@ -16,7 +16,7 @@
 # bash tools/fwcfg-check.sh）。
 
 version = 1
-updated = "2026-11-18"
+updated = "2026-12-04"
 namespace = "opt/berry/"
 
 # —— rootfs 递送族（file / cpio 字节流；两键并在 rootfs0 优先）——
@@ -38,6 +38,7 @@ kind = "file"
 injectors = [
   "justfile run-rootfs（mkcpio --split 32 多卷，连续前缀发现）",
   "tools/smoke.sh / smoke-smp.sh / smoke-lockdep.sh / smoke-dpgsoak.sh / bench.py",
+  "tools/soak.sh / soak-smp.sh / soak-g3.sh",
 ]
 consumer = "kernel fwcfg rootfs_volume（拼装 fwcfg_rootfs_multivol；总帽 128MiB）"
 polarity = "rootfs0 在席走多卷名；缺席回落单卷旧名"
@@ -61,9 +62,9 @@ polarity = "在位=读 hvf/kvm/whpx 跳对应断言；缺席（TCG）=断言全�
 [[keys]]
 name = "noktest"
 kind = "string"
-injectors = ["tools/berry/src/qemu.rs spawn_image（恒注 string=1；spawn_kernel 不注）"]
-consumer = "kernel/src/main.rs（常量 NOKTEST_PROBE_NAME）"
-polarity = "极性反转：在位=跳过 ktest+bench；缺席=全跑（smoke 断言面）"
+injectors = ["tools/berry/src/qemu.rs spawn_image（恒注 string=1；spawn_kernel 不注）", "tools/smoke.sh reaplb 取证相（单核单核靴与 reaplb 键同注 string=1——只验探针，开机自检链整段不跑）"]
+consumer = "kernel/src/main.rs（常量 NOKTEST_PROBE_NAME；在位即生产形——开机双模式契约 §9）"
+polarity = "极性反转：在位=跳过 ktest+bench、不拉起 4-0 的 sleeper/waker 验收对；缺席=全跑（smoke 断言面）"
 
 [[keys]]
 name = "rtc"
@@ -149,6 +150,20 @@ injectors = ["tools/smoke-smp.sh"]
 consumer = "kernel/src/main.rs"
 
 [[keys]]
+name = "tlbduel"
+kind = "string"
+injectors = ["tools/smoke-smp.sh（相 9 段，string=1）"]
+consumer = "kernel/src/main.rs（TLDUEL_PROBE_NAME；相 9 门控 spawn task_tlduel 并打 `TLDUEL gate on`）"
+polarity = "smp_active 且在位=开；缺席或单核 boot=不 spawn（run/smoke 零扰动，EFI 天然缺席）"
+
+[[keys]]
+name = "ptchurn"
+kind = "string"
+injectors = ["tools/smoke-smp.sh（相 10 段，string=1）"]
+consumer = "kernel/src/main.rs（PTCHURN_PROBE_NAME；相 10 门控打 `PTCHURN gate on` 后调 kernel/src/ktest.rs 的 ptchurn_smp_arm）"
+polarity = "smp_active 且在位=开；缺席或单核 boot=不跑臂（run/smoke 零扰动，EFI 天然缺席）"
+
+[[keys]]
 name = "trace"
 kind = "string"
 injectors = ["tools/bench.py（--trace-dual off 臂，string=0）"]
@@ -186,9 +201,9 @@ polarity = "在位才 spawn；缺席 = run/smoke 零扰动（EFI 路天然缺席
 [[keys]]
 name = "s5cprobe"
 kind = "string"
-injectors = ["（无仓内注入方——手拼 -fw_cfg 专递，pilat 同款；判读法单源 = kernel/src/main.rs 探针体段头注）"]
-consumer = "kernel/src/main.rs S5-c deadline 解冻端到端复活链探针门 S5C_PROBE_NAME（04 号审计附记一；在位才 spawn task_s5c_dl/task_s5c_fair 两任务组；值面不解析；判读 = S5C-DLP ok/FAIL 行手 grep）"
-polarity = "在位才 spawn；缺席 = run/smoke 零扰动（EFI 路天然缺席）"
+injectors = ["（无仓内注入方——手拼 -fw_cfg 专递，pilat 同款；判读法单源 = kernel/src/main.rs 探针体段头注；验证模式手递 string=g1 或 string=g2）"]
+consumer = "kernel/src/main.rs S5-c deadline 解冻端到端复活链探针门 S5C_PROBE_NAME（04 号审计附记一；值面三值，解析 = s5c_probe_mode：1 及其余非 g1/g2 值 = 现行两任务组 task_s5c_dl/task_s5c_fair，g1 = 另加三注入者 task_s5c_i0/i1/i2，g2 = 换 task_s5c_g2f/g2g/g2s 三任务组；键在即武装、值只选模式，fail-open；判读 = S5C-DLP ok/FAIL 行手 grep，g1 另出 S5C-G1/S5C-G1S 行、g2 出 S5C-G2 行）"
+polarity = "在位才 spawn；缺席 = run/smoke 零扰动（EFI 路天然缺席）；在位且值非 g1/g2 = 现行行为"
 
 [[keys]]
 name = "panel-model"
@@ -214,6 +229,107 @@ polarity = "零域 = 缺省态；非法 loud 回退缺省 + PANEL fault fail 诊
 [[keys]]
 name = "bootmode"
 kind = "string"
-injectors = ["（无仓内注入方——手拼 -fw_cfg 专递 string=verbose，rwake 同款；注入方待补：波1 钦定 berry CLI --boot-mode 未落地，挂账波1 合并刀 B（acad332ba 弃置半成品）；ux 刀 1/splash 半随净增量重放入链，漏登记由 #400 复活的 fwcfg-check 抓获补记）"]
-consumer = "kernel/src/main.rs boot splash 模式门 + kernel/src/splash.rs（双模式渲染）"
-polarity = "值 verbose=Linux 式滚日志（uart 镜像上屏）；缺席/他值=iOS 式开机动画（缺省臂）"
+injectors = ["tools/berry/src/qemu.rs spawn_image（fwcfg_plan_with_boot_mode：--boot-mode 或环境变量 BERRY_BOOTMODE 给了才注，取值 splash 或 verbose；不给不注）", "tools/gui-prod-smoke.py（--boot-mode，同样给了才注）"]
+consumer = "bootloader/berryboot/app/src/lib.rs boot_cfg_read（fw_cfg MMIO 只读口：定第 0 帧画不画徽标、写交接帧 boot_face）+ kernel/src/main.rs boot splash 模式门（交接帧缺席时的回退读者）"
+polarity = "值 verbose=Linux 式滚日志（显示服务的文字面）；值 splash 与缺席=iOS 式开机画面（徽标加进度条，缺省臂）"
+
+[[keys]]
+name = "entrychk"
+kind = "string"
+injectors = ["tools/boot-probes.sh entrychk（just probe-entrychk——审计刀 K1/K2/K5 验收；与 demo-face=off 同靴）"]
+consumer = "kernel/src/main.rs entrychk 门 ENTRYCHK_PROBE_NAME（在位才 spawn task_entrychk：经真 svc 链起两个 EL0 进程共三个样本〔样本二、三同进程〕，断言崩溃退出码 = FAULT_EXIT_CODE、入口寄存器 x6..x18 与 x30 清零且 x2..x5 = TLS 四元组、以 vDSO 数据页为源缓冲的 vmo_write 放行〔K5〕；自证行 entrychk gate on、标记行 ENTRYCHK ok n=3；模板 = kernel/src/user.rs __user_regchk）"
+polarity = "在位才 spawn；缺席 = run/smoke 零输出零扰动（EFI 路天然缺席）；探针多杀一个 EL0 任务——必须与 demo-face=off 同靴，否则 G1.5 watchdog 杀数断言 panic"
+
+[[keys]]
+name = "wdprobe"
+kind = "string"
+injectors = ["tools/boot-probes.sh wdprobe（just probe-wdprobe——审计刀 K9 验收）"]
+consumer = "kernel/src/dpg.rs 看门狗探针门（main.rs 于 dpg::init 前 arm_wdprobe 并打 wdprobe gate on：dpg_press 改跑两样本——样本 1 pager 供给不唤送到时醒重验页在〔自愈 Warn 行 + 自证行 WDPG s1 ok〕；样本 2 扣住 pager 到时仍缺页〔错误行 dpg probe: pager watchdog 后 trap.rs fatal, halt = 预期终点〕；常量 WDPG_PROBE_NAME）"
+polarity = "在位才改道；缺席 = run/smoke 零扰动；探针靴 AM-2b 双臂不跑、约两个看门狗时限后整靴停机——只供人工门控靴取证，不进 smoke；不得与 noktest 同靴：dpg_press 是探针宿主、noktest 门下不出场，同靴时内核打错误行 wdprobe: 与 noktest 同靴 指路而探针不跑"
+
+[[keys]]
+name = "zerofreq"
+kind = "string"
+injectors = ["tools/boot-probes.sh zerofreq 与 dtbfreq（审计小刀第二批——CNTFRQ 零值守卫与设备树补值的验收；手跑，入口 just probe-zerofreq 与 just probe-dtbfreq；只注在跑架的起靴点）"]
+consumer = "kernel/src/main.rs 取频 boot 块（在位即调 arch/aarch64/src/timer.rs inject_zero_freq 并打 zerofreq gate on；此后唯一读点 timer.rs read_cntfrq 的寄存器读数按 0，取频 resolve_freq 走设备树补值，没有补值走零频致命臂）"
+polarity = "在位即注入零频：注入先于 ktest、与 noktest 无关；没有设备树补值时打一行 TIMER: CNTFRQ=0 dtb=none ctl=11 -> fatal, halt 后整靴停机（不进调度、不拉起副核），有补值时整靴照常走完；缺席 = run/smoke 零输出零扰动（EFI 路天然缺席）；与别的键无冲突"
+
+[[keys]]
+name = "aitk"
+kind = "string"
+injectors = ["tools/boot-probes.sh aitk（just probe-aitk——ai_probe 探针刀验收；与 demo-face=off、noktest 同靴）"]
+consumer = "kernel/src/main.rs（常量 AITK_PROBE_NAME）早读置 AITK_ON → task_ai_demo 在④绑定策略表之后立刻以别的写者的身份 policy::bind_gen 再换一次表，探针放行之前再顶一次（造出「窗口内表被顶」的确定形）；演示收官之前自检打 AITK ok"
+polarity = "在位 = 演示窗口内必被别的写者顶一次表（探针与演示各打一行 policy table replaced 的观测行，AITK ok）；缺席 = run/smoke 零输出零扰动（EFI 路天然缺席）"
+
+[[keys]]
+name = "dtb"
+kind = "file"
+injectors = ["tools/boot-probes.sh dtbfreq（审计小刀第二批——频率契约的设备树补值一路验收；QEMU virt 的设备树原文经 tools/dtb_set_prop.py 给 /timer 补 clock-frequency；手跑，入口 just probe-dtbfreq；只注在跑架的起靴点）"]
+consumer = "kernel/src/dtb.rs fwcfg_slice（取频 boot 块的设备树字节源：root_child_prop 读 /timer 的 clock-frequency 作寄存器读零时的补值）"
+polarity = "在位即作为取频补值的设备树字节（在席优先于入口 x0——QEMU -kernel ELF 路的 x0 恒 0）；空件、超过 64KiB 帽或读失败按缺席；initrd 探测不读本键；缺席 = run/smoke 零输出零扰动（EFI 路天然缺席）"
+
+[[keys]]
+name = "ram-mib"
+kind = "string"
+injectors = ["（无仓内常驻注入方——QEMU -kernel 直靴配非 128MiB 内存时手拼或脚本专递，如 `-m 64M -fw_cfg name=opt/berry/ram-mib,string=64`）"]
+consumer = "kernel/src/mm.rs fwcfg_ram_top（常量 RAM_MIB_PROBE_NAME，经 berry_mm::ramtop::parse_ram_mib 折算物理帧窗顶，仅无交接结构路消费）"
+polarity = "载荷至多 16 字节（含补白或结尾 NUL）；十进制 MiB 值至少为 16、允许前导零，换算不得溢出，结果夹到 HAL 的 1 GiB 上限。-kernel 路优先取设备树 /memory，其次取此键，两者均不可用时退 128 MiB；EFI 路忽略此键，按 UEFI 内存图定。"
+
+# —— 内核取证开关族（无仓内注入方——手拼 -fw_cfg 专递；只给「同一份二进制、只去掉修复」的
+#    突变体对照与人工门控取证用，不进 smoke；每个开关在席都打一行门控自证）——
+
+[[keys]]
+name = "noicsync"
+kind = "string"
+injectors = ["（无仓内注入方——手拼 -fw_cfg 专递；取指一致性刀的突变体对照用，见 .agents/notes/implemented/2026-11-27-用户页写入后的指令缓存维护.md）"]
+consumer = "kernel/src/main.rs（常量 NOICSYNC_GATE_NAME）boot 时置位 → kernel/src/vmar.rs icache_sync_page：关掉用户页的 PoU 指令缓存同步"
+polarity = "在席即关同步——只在 ktest 靴认，生产靴（noktest 在席）带了键打一行「gate ignored」并照常同步；缺席 = 同步恒在（缺省臂）"
+
+[[keys]]
+name = "noprefault"
+kind = "string"
+injectors = ["（无仓内注入方——手拼 -fw_cfg 专递；预缺页刀的突变体对照用，见 .agents/notes/implemented/2026-11-28-内核拷贝在系统调用入口替调用方预缺页.md）"]
+consumer = "kernel/src/main.rs（常量 PREFAULT_GATE_NAME）→ prefault::set_gate → kernel/src/prefault.rs：关掉或收窄系统调用入口的预缺页"
+polarity = "在席即关或收窄，值的长短选形（2 字节只供读方向、3 字节只供写方向、其余全关）——只在 ktest 靴认，生产靴带了键打一行「gate ignored」并照常预缺页；缺席 = 预缺页恒在"
+
+[[keys]]
+name = "nostuck"
+kind = "string"
+injectors = ["（无仓内注入方——手拼 -fw_cfg 专递；stuck 面的对照靴用，见 .agents/notes/implemented/2026-11-27-卡住看得见tick轮询的stuck面.md）"]
+consumer = "kernel/src/main.rs（常量 NOSTUCK_GATE_NAME）→ berry_sched::stuck_set_enabled(false) → sched/src/stuck.rs：关掉 stuck 面的轮询"
+polarity = "在席即关（不看 noktest，关早于首个 tick）；缺席 = 开（面本身只在有高龄等待者或全系统静默时出行）"
+
+[[keys]]
+name = "exnsite"
+kind = "string"
+injectors = ["（无仓内注入方——手拼 -fw_cfg 专递；EL0 故障站点取证件，见 .agents/notes/implemented/2026-11-27-卡住看得见tick轮询的stuck面.md）"]
+consumer = "kernel/src/main.rs（常量 EXNSITE_PROBE_NAME）在位才注册 set_fault_site_probe(user::fault_site) → kernel/src/user.rs：EL0 致命故障的杀链多打 TTBR0/ASID 对照与 PC/FAR 页表走查"
+polarity = "在位才注册（杀链多几行输出）；缺席 = 杀链零扰动"
+
+[[keys]]
+name = "itwait"
+kind = "string"
+injectors = ["tools/smoke.sh rootfs 相（恒注 string=1——回读等待门的取证随这一靴；SMOKE_PHASES=itwait 止于本相）"]
+consumer = "kernel/src/main.rs IT_WAIT_PROBE_NAME（经 spawn_user_env 的 x1 env 旗标 bit3 递 svcmgr USER_ENV_IT_WAIT：开机批形 app_launch 的 intent 回读之前先等子线程 TERMINATED，帽 60 秒——调度域遗漏审计 S27 消费者侧守卫；SPAWN RPC 形不吃门）"
+polarity = "在位=内核打 ITW gate on、开机批回读前等待，boot 批尾打 ITW ok n=<it -- 条数>（没等到样本或对不上打 ITW miss w= d= to=）；缺席=零行零等待。生产形（noktest 在位）不跑开机批，键在彼路无观察对象"
+
+[[keys]]
+name = "reaplb"
+kind = "string"
+injectors = ["tools/smoke.sh（reaplb 取证相——全相收尾的第九跑，SMOKE_PHASES=reaplb 时改在裸相与金丝雀之后单跑；同靴恒注 noktest，string=1）"]
+consumer = "kernel/src/main.rs（REAPLB_PROBE_NAME；门控打 `REAPLB gate on` 后 spawn 驱动任务 task_reaplb——常驻忙任务占核的形态下成批派生一上来就退的任务，两幕各采样本核 REAPQ 槽长度；收尾打 `REAPLB ok bursts=10 max=<n> max2=<n>` 或 `REAPLB FAIL`）"
+polarity = "在位=探针跑（取证相专用：忙任务与驱动任务优先级 9、10 压住全体不高于 8 的任务，不与别的相同靴）；缺席=零行零 spawn（run/smoke 其余各相零扰动，EFI 天然缺席）。值面不解析"
+
+[[keys]]
+name = "reapsmp"
+kind = "string"
+injectors = ["tools/smoke-smp.sh（相 11 段，string=1）"]
+consumer = "kernel/src/main.rs（REAPSMP_PROBE_NAME；相 11 门控打 `REAPSMP gate on` 后武装副核挂环点与驱动任务 task_reapsmp_driver——两幕：副核忙任务上压队触发回收让点、CPU0 把一批家核为副核的占位任务压进 REAPQ；收尾打 `REAPSMP ok park= iters= xlen= xkick= xus= xsgi=` 或 `REAPSMP FAIL`）"
+polarity = "smp_active 且在位=开；缺席或单核 boot=不跑臂（run/smoke 零扰动，EFI 天然缺席）。值面不解析"
+
+[[keys]]
+name = "term"
+kind = "string"
+injectors = ["tools/smoke-smp.sh（相 12 段，string=1）"]
+consumer = "kernel/src/main.rs（TERM_PROBE_NAME；相 12 门控打 `TERM gate on` 后起驱动任务 task_term_probe——多核延杀刀的对核消费链：内核任务自标五形（系统调用返回边界、阻塞入口两种锁类、片燃尽拍、自退链消费）、对核冻结盒的跨核收割与踢、忙舰队群杀、冻结舰队群杀、整进程退出（process_exit 把自己的码传给延杀的兄弟）；收尾打 `TERM ok k=5 d1=<n> d2=<n> d3=<n> svc=<n> tick=<n> blk=<n> h0=<n> h1=<n> k1=<n>` 或 `TERM FAIL <形> <细节>`）"
+polarity = "smp_active 且在位=开；缺席或单核 boot=不跑（run/smoke 零扰动，EFI 天然缺席）。值面不解析"

@@ -159,8 +159,14 @@ impl Hdr {
         // 防御收敛：映射域已证 idx ≤ 895 < HDR_OVERFLOW（ktest HDR-B
         // 全域钉板执法）；真越界落溢出桶不越数组（热路径零 panic 面）。
         self.buckets[idx.min(HDR_OVERFLOW)].fetch_add(1, Ordering::Relaxed);
-        self.min.fetch_min(value, Ordering::Relaxed);
-        self.max.fetch_max(value, Ordering::Relaxed);
+        // Lock Model #62 Wave 2I：先读后写预判（99.99% 样本落在 [min, max] 内），
+        // 避免每次上下文切换与每次唤醒对 min/max 发射 2 次无谓的原子写意图 RMW。
+        if value < self.min.load(Ordering::Relaxed) {
+            self.min.fetch_min(value, Ordering::Relaxed);
+        }
+        if value > self.max.load(Ordering::Relaxed) {
+            self.max.fetch_max(value, Ordering::Relaxed);
+        }
         // 末位 Release（读者先 Acquire 读 N——Σ桶 ≥ N 恒立，模块头纪律）。
         self.count.fetch_add(1, Ordering::Release);
     }
@@ -223,16 +229,16 @@ impl Hdr {
         self.buckets[idx].load(Ordering::Relaxed) as u64
     }
 
-    /// 清零回出生态（ktest 清场 / 基准多轮跑专用——**单写者语境调用**；
-    /// `util_reset` 同款政策：生产路径无重置消费面。count 末位 Release
-    /// ——清场后读者不见「Σ桶 < N」窗）。
+    /// 清零回出生态（Wave 2I 修复：先 Release 归零 `count` 再清桶与极值，杜绝并发读者
+    /// 见到 `count > 0` 而桶已被清零从而在 `percentile_rank` 误返 `u64::MAX` 哨兵）。
     pub fn reset(&self) {
+        self.count.store(0, Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
         for b in &self.buckets {
             b.store(0, Ordering::Relaxed);
         }
         self.min.store(u64::MAX, Ordering::Relaxed);
         self.max.store(0, Ordering::Relaxed);
-        self.count.store(0, Ordering::Release);
     }
 
     /// 桶位直和合并分位（§9 核心问题「p99 跨核怎么并」的最小答案——
@@ -288,9 +294,9 @@ impl Hdr {
 // per-CPU 双路形状（存储/槽化机械留 sched）
 // ---------------------------------------------------------------------------
 
-/// per-CPU 槽数（v1 = 2 核——`util.rs::UTIL_NR_CPU` / `Topo::capacity`
-/// 定长数组口径同源；拓扑真化后扩）。
-pub const HDR_NR_CPU: usize = 2;
+/// per-CPU 槽数（Wave 2BF 起升 16——现役双核直索引零漂移；与
+/// `Topo::capacity` 定长数组口径同源，拓扑真化后随 PERCPU_SLOTS 泛化）。
+pub const HDR_NR_CPU: usize = 32;
 
 /// 双路选择子（合并读面入参）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -532,7 +538,7 @@ mod tests {
         assert_eq!(core::mem::align_of::<Hdr>(), 8);
         assert_eq!(core::mem::size_of::<CpuHdr>(), 7232);
         assert_eq!(core::mem::align_of::<CpuHdr>(), 64);
-        assert_eq!(HDR_NR_CPU, 2, "v1 双核槽");
+        assert_eq!(HDR_NR_CPU, 32, "Wave 2CC 起全域槽宽升 32");
 
         let c = CpuHdr::new();
         c.switch_lat.record(10);

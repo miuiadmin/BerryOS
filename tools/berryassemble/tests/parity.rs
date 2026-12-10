@@ -517,6 +517,106 @@ fn parity_load_lite_product() {
     }
 }
 
+#[test]
+fn parity_v4_dual_axis() {
+    // v4 设备分级 P0 刀1：form/profile 双轴（正例提取 + 拒面文案双侧逐字对拍）。
+    // 语料基于 good_platform_min() 全件（缺省兼容面由既有腿覆盖——本腿专测双轴）。
+    let base = good_platform_min();
+
+    // 正例：form=pc + profile=t3 → 双侧过且字段提取
+    let good = base.replace("board = \"qemu-virt\"",
+        "board = \"qemu-virt\"\nform = \"pc\"")
+        .replace("[platform]\n", "[platform]\nprofile = \"t3\"\n");
+    let p = lite::load_lite_product(&good).unwrap();
+    assert_eq!(p.form, "pc");
+    assert_eq!(p.profile, "t3");
+    let (py_out, ok) = py_load_lite(&good);
+    assert!(ok, "双轴正例: python 未过：{py_out}");
+
+    // 缺省兼容：基线语料（无 form/profile）照过——add-only 扩键不破旧面
+    let p0 = lite::load_lite_product(&base).unwrap();
+    assert_eq!(p0.form, "");
+    assert_eq!(p0.profile, "");
+
+    // 拒面：枚举外/类型错（双侧文案全等）
+    for (name, text) in [
+        ("form 枚举外", base.replace("board = \"qemu-virt\"",
+            "board = \"qemu-virt\"\nform = \"phablet\"")),
+        ("form 非串", base.replace("board = \"qemu-virt\"",
+            "board = \"qemu-virt\"\nform = 3")),
+        ("profile 枚举外", base.replace("[platform]\n",
+            "[platform]\nprofile = \"t9\"\n")),
+        ("profile 非串", base.replace("[platform]\n",
+            "[platform]\nprofile = 3\n")),
+    ] {
+        assert_reject_both(name, &text);
+    }
+}
+
+/// 十维整顿 Wave 26：五规范形态 + `tier_mode` 六维分级 + 可插拔桌面开关 + 新板表
+/// （正例字段提取 + 缺省兼容 + 拒面文案双侧逐字对拍；语料基于 good_platform_min()）。
+#[test]
+fn parity_ten_pillar_form_tier_desktop_axes() {
+    let base = good_platform_min();
+
+    // 正例：server-headless + berry-tierface + desktop_env=false → 双侧过且字段提取
+    let headless = base
+        .replace(
+            "board = \"qemu-virt\"",
+            "board = \"qemu-virt\"\nform = \"server-headless\"\ndesktop_env = false",
+        )
+        .replace("[platform]\n", "[platform]\ntier_mode = \"berry-tierface\"\n");
+    let p = lite::load_lite_product(&headless).unwrap();
+    assert_eq!(p.form, "server-headless");
+    assert_eq!(p.desktop_env, Some(false));
+    assert_eq!(p.tier_mode, "berry-tierface");
+    let (py_out, ok) = py_load_lite(&headless);
+    assert!(ok, "无头正例: python 未过：{py_out}");
+
+    // 正例：历史别名 pc + 桌面开启 + 新板 qcom-sdm660-r11s 入表
+    let desk = base.replace(
+        "board = \"qemu-virt\"",
+        "board = \"qcom-sdm660-r11s\"\nform = \"pc\"\ndesktop_env = true",
+    );
+    let p = lite::load_lite_product(&desk).unwrap();
+    assert_eq!(
+        (p.board.as_str(), p.form.as_str(), p.desktop_env),
+        ("qcom-sdm660-r11s", "pc", Some(true))
+    );
+    assert_eq!(lite::normalize_form(&p.form), "desktop");
+    let (py_out, ok) = py_load_lite(&desk);
+    assert!(ok, "桌面别名正例: python 未过：{py_out}");
+
+    // 缺省兼容：三键全缺照过（add-only——旧 product.toml 零改动过门）
+    let p0 = lite::load_lite_product(&base).unwrap();
+    assert_eq!((p0.desktop_env, p0.tier_mode.as_str()), (None, ""));
+
+    // 拒面（双侧文案全等）
+    for (name, text) in [
+        ("tier_mode 枚举外", base.replace("[platform]\n", "[platform]\ntier_mode = \"t9\"\n")),
+        ("tier_mode 非串", base.replace("[platform]\n", "[platform]\ntier_mode = 3\n")),
+        ("desktop_env 非 bool", base.replace(
+            "board = \"qemu-virt\"",
+            "board = \"qemu-virt\"\nform = \"phone\"\ndesktop_env = 1",
+        )),
+        ("server-headless 禁桌面", base.replace(
+            "board = \"qemu-virt\"",
+            "board = \"qemu-virt\"\nform = \"server-headless\"\ndesktop_env = true",
+        )),
+        ("server 别名禁桌面", base.replace(
+            "board = \"qemu-virt\"",
+            "board = \"qemu-virt\"\nform = \"server\"\ndesktop_env = true",
+        )),
+        // 检查序钉板：board 与 desktop_env 同时坏 → 首拒必须是 desktop_env（Python 序）
+        ("首拒序 desktop_env 先于 board", base.replace(
+            "board = \"qemu-virt\"",
+            "board = \"rpi4\"\nform = \"server\"\ndesktop_env = true",
+        )),
+    ] {
+        assert_reject_both(name, &text);
+    }
+}
+
 /// 第二片起的最小过面 platform 节（六键齐备 + 最小 boot/storage）。
 fn good_platform_min() -> String {
     [

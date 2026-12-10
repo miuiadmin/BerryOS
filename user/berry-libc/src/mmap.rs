@@ -9,7 +9,7 @@
 //! → `berry_vmo_create(取整长)` + `berry_vmo_commit` 整段（内核逐页出页
 //! 清零——「逐页 commit」C-2c 纪律的单 syscall 表达，pthread.rs 栈同款；
 //! 物理不连续无碍）→ `berry_vmar_map(self_vmar_h(), …)`（rights 恰
-//! READ|WRITE，v1 唯一档）→ 入 region 表 → 返 VA。`munmap` → **先
+//! READ|WRITE，可写档——匿名段要可写）→ 入 region 表 → 返 VA。`munmap` → **先
 //! `berry_vmar_unmap` 再 close vmo**（映射中 VMO 的销毁性 close 拒
 //! -EBUSY——3-2 Gotcha）+ 出表。
 //!
@@ -368,7 +368,7 @@ pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int 
                 if is_none {
                     Ok(()) // 幂等 no-op（与 active+RW 对称裁量）
                 } else if is_rw {
-                    // 复活：RW 复映（v1 唯一档）；失败 ENOMEM 维持
+                    // 复活：RW 复映（可写档）；失败 ENOMEM 维持
                     // dormant 零泄漏——VMO 仍滞表，munmap 可收口。
                     let mut va = r.base;
                     if berry_vmar_map(

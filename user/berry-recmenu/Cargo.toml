@@ -1,0 +1,18 @@
+[package]
+name = "berry-recmenu"
+version.workspace = true
+edition = "2021"
+rust-version = "1.93"   # MSRV = musl 1.2.5 口径基线（Rust 2025-12 起 musl 目标；SDK-02 拍板①）
+# recovery §一 条款 1 首刀（.agents/plans/recovery/design.md 建造清单第 1 条）：
+# 多语言图形救援菜单的纯函数导航核——三项菜单照 recovery §一 流程图、文案表按
+# 语言键取串、音量键上下移动、电源键确认、恢复出厂须再过一次独立确认；不出图、
+# 不碰 GUI 视觉面、不读钟（按键时序参数由调用方给）。`cfg_attr(not(test), no_std)`：
+# 用户态 workspace 成员在 aarch64-unknown-none 下构建，test 构建放开 std 仅为默认
+# 测试挂具。零依赖、零分配、零 unsafe。
+description = "BerryOS recovery menu navigation core: multilingual text table + volume/power key state machine (pure no_std)"
+license = "Apache-2.0"
+repository = "https://github.com/miuiadmin/BerryOS"
+keywords = ["berryos", "recovery", "menu", "no-std"]
+categories = ["no-std", "embedded"]
+
+[dependencies]

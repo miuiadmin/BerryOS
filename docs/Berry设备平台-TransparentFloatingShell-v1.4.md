@@ -1,10 +1,10 @@
-Type: standard
-Version: 1.4.0
-Status: superseded
-Superseded-by: [iOS视觉与流体交互复刻标准-v1.0.md](iOS视觉与流体交互复刻标准-v1.0.md)
-Updated: 2026-11-18
-
 # Berry设备平台-TransparentFloatingShell-v1.4：透明悬浮系统栏与安全区
+
+Type: standard
+Status: superseded
+Updated: 2026-12-09
+Version: 1.4.0
+Superseded-by: iOS与鸿蒙融合液态玻璃及光场交互标准-v2.0.md
 
 ## 1. 范围
 

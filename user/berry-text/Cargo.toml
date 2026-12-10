@@ -1,0 +1,15 @@
+[package]
+name = "berry-text"
+version.workspace = true
+edition = "2021"
+# 文字引擎（plans/2026-11-18-GUI与SDK及模拟器彻底重构计划.md 第二波 G1-3、G1-4；
+# .agents/plans/gfx/design.md 契约四）：轮廓光栅（8 位面积覆盖率抗锯齿）、字形
+# 缓存、整形与排面的纯库。no_std + alloc，零系统调用、零 IO——字库字节与
+# 时钟都由调用方递进来；消费 = berry-ui 的文字面（落笔经 berry-gfx 的
+# FillMask）。库本体 no_std，test 构建放开 std：cfg_attr(not(test), no_std) +
+# 显式 --target <host> 测试（berry-gfx 同款——根 config 锁
+# aarch64-unknown-none 跨 workspace 边界命中）。
+description = "BerryOS text engine: outline rasterization, glyph cache, shaping and layout (no_std + alloc, host-tested)"
+license = "Apache-2.0"
+
+[dependencies]

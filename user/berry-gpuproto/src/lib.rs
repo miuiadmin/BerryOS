@@ -1750,5 +1750,44 @@ mod tests {
             ),
             Some(RESP_EDID_SZ)
         );
+        // 2026-12-09 突变对拍实抓：上面五个之外，还有七个编码器的容量门没被恰界钉过。
+        // 线尺寸取 sizes_pinned 的字面值；门误写成 ≤ 时恰界的 out 被拒。
+        let mut b24 = [0u8; 24];
+        assert_eq!(encode_hdr(&mut b24, &CtrlHdr::new(0)), Some(24));
+        assert_eq!(encode_resp_nodata(&mut b24, &CtrlHdr::new(RESP_OK_NODATA)), Some(24));
+        assert_eq!(encode_resp_err(&mut b24, &CtrlHdr::new(RESP_ERR_UNSPEC)), Some(24));
+        let mut b32 = [0u8; 32];
+        assert_eq!(encode_resource_unref(&mut b32, &CtrlHdr::new(CMD_RESOURCE_UNREF), 1), Some(32));
+        assert_eq!(
+            encode_resource_detach_backing(&mut b32, &CtrlHdr::new(CMD_RESOURCE_DETACH_BACKING), 1),
+            Some(32)
+        );
+        assert_eq!(encode_get_edid(&mut b32, &CtrlHdr::new(CMD_GET_EDID), 0), Some(32));
+        let mut b40 = [0u8; 40];
+        assert_eq!(
+            encode_resource_create_2d(
+                &mut b40,
+                &CtrlHdr::new(CMD_RESOURCE_CREATE_2D),
+                &Create2d { resource_id: 1, format: 2, width: 16, height: 16 }
+            ),
+            Some(40)
+        );
+        let mut b48 = [0u8; 48];
+        assert_eq!(
+            encode_resource_flush(
+                &mut b48,
+                &CtrlHdr::new(CMD_RESOURCE_FLUSH),
+                &ResourceFlush { r: Rect::new(0, 0, 16, 16), resource_id: 1 }
+            ),
+            Some(48)
+        );
+        let mut info = DisplayInfo {
+            pmodes: [Pmode { r: Rect::new(0, 0, 0, 0), enabled: 0, flags: 0 }; MAX_SCANOUTS],
+        };
+        info.pmodes[0] = Pmode { r: Rect::new(0, 0, 1280, 800), enabled: 1, flags: 0 };
+        let h = CtrlHdr::new(RESP_OK_DISPLAY_INFO);
+        let mut b408 = [0u8; 408];
+        assert_eq!(encode_resp_display_info(&mut b408, &h, &info), Some(408));
+        assert_eq!(parse_resp(&b408), Some(Resp::OkDisplayInfo(h, info)));
     }
 }

@@ -269,7 +269,8 @@ pub fn laws_hold(reqs: &[TimerReq], out: &Coalesced) -> bool {
         }
         let first = reqs[b.members[0]];
         // L3 防饥饿:桶跨度 ≤ 开桶者 slack。
-        if b.fire_ns - first.deadline_ns > first.slack_ns {
+        // 饱和减：开桶者被提前唤醒（L1 已破）时这里下溢——校验器要报违律，不是 panic。
+        if b.fire_ns.saturating_sub(first.deadline_ns) > first.slack_ns {
             return false;
         }
         for &i in &b.members {
@@ -588,6 +589,158 @@ mod tests {
         assert_eq!(empty.buckets.len(), 0);
         assert_eq!(empty.wakeups_saved_pct, 0);
         assert_eq!(empty.wakeups_before, 0);
+    }
+
+    // ---- 三律自检的违律回报、随机输入对拍、网格与顶值边界 ----
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// 三律自检是校验器：喂给它违律的产出必须回报 false。此前它先算「醒点 − 开桶者
+    /// deadline」再查 L1——开桶者被提前唤醒时减法下溢，调试构建直接 panic：校验器在
+    /// 自己该报的那条律上炸掉。
+    #[test]
+    fn laws_hold_reports_violations_instead_of_panicking() {
+        // 下标 0 是 exact（slack 0），下标 1 可顺延 50；两根同 deadline。
+        let reqs = [TimerReq { deadline_ns: 100, slack_ns: 0 }, TimerReq { deadline_ns: 100, slack_ns: 50 }];
+        let out = |fire_ns: u64, members: &[usize], timers_in: usize| Coalesced {
+            buckets: vec![Bucket { fire_ns, window_ns: 0, span_ns: 0, members: members.to_vec() }],
+            timers_in,
+            wakeups_before: timers_in,
+            wakeups_after: 1,
+            wakeups_saved_pct: 0,
+        };
+        // 合法产出：醒点 100，两根都在自己的预算内。
+        assert!(laws_hold(&reqs, &out(100, &[1, 0], 2)));
+        // L1：开桶者被提前唤醒（醒点 90 < deadline 100）——须报违律，不是 panic。
+        assert!(!laws_hold(&reqs, &out(90, &[0, 1], 2)), "开桶者（下标 0）被提前唤醒");
+        assert!(!laws_hold(&reqs, &out(90, &[1, 0], 2)), "开桶者（下标 1）被提前唤醒");
+        // L2：exact 的下标 0 被推后 1；下标 1 被推后 51（越过 slack 50）。
+        assert!(!laws_hold(&reqs, &out(101, &[1, 0], 2)), "exact 成员被推后");
+        assert!(!laws_hold(&reqs, &out(151, &[1, 0], 2)), "越过下标 1 的 slack");
+        // 空桶；成员数与 timers_in 对不上。
+        assert!(!laws_hold(&reqs, &out(100, &[], 2)));
+        assert!(!laws_hold(&reqs, &out(100, &[0], 2)), "少了一根成员");
+        assert!(!laws_hold(&reqs, &out(100, &[1, 0], 3)), "timers_in 多报一根");
+
+        // 两根都可顺延 50：推后恰 50 不算违，51 违（L2 与 L3 的跨度同时破）。
+        let wide = [TimerReq { deadline_ns: 100, slack_ns: 50 }, TimerReq { deadline_ns: 100, slack_ns: 50 }];
+        assert!(laws_hold(&wide, &out(150, &[1, 0], 2)), "恰在预算上");
+        assert!(!laws_hold(&wide, &out(151, &[1, 0], 2)), "越过开桶者的 slack（跨度 51）");
+    }
+
+    /// 网格与顶值的边界：exact 定时器不被网格推迟；向下对齐取整；网格粗于许可窗时律
+    /// 赢于对齐（醒点回落到开桶者的 deadline）；顶值处两根同 deadline 的定时器合桶，
+    /// 醒点被 exact 成员钳回、跨度与窗宽都是 0，不减法溢出。
+    #[test]
+    fn grid_and_top_value_boundaries() {
+        let one = |deadline_ns: u64, slack_ns: u64, grid_ns: u64| {
+            coalesce(&[TimerReq { deadline_ns, slack_ns }], 0, grid_ns).unwrap().buckets.remove(0)
+        };
+        let ex = one(1_000_500, 0, 1_000_000);
+        assert_eq!((ex.fire_ns, ex.window_ns, ex.span_ns), (1_000_500, 0, 0), "exact：网格不推迟醒点");
+        // 许可窗 [999_000, 1_000_999]：醒点向下对齐到 1_000_000（最迟许可点落在下一个
+        // 1ms 格里，取它的地板）。
+        let al = one(999_000, 1_999, 1_000_000);
+        assert_eq!((al.fire_ns, al.window_ns, al.span_ns), (1_000_000, 1_999, 1_000));
+        // 网格 10_000 粗于许可窗 500：对齐结果 0 低于地板，醒点 = deadline。
+        let coarse = one(1_000, 500, 10_000);
+        assert_eq!((coarse.fire_ns, coarse.window_ns, coarse.span_ns), (1_000, 500, 0));
+        // 网格 1：对齐到自身，等价于不对齐。
+        let unit = one(1_000, 500, 1);
+        assert_eq!((unit.fire_ns, unit.window_ns, unit.span_ns), (1_500, 500, 500));
+        let no_grid = one(1_000, 500, 0);
+        assert_eq!((no_grid.fire_ns, no_grid.window_ns, no_grid.span_ns), (1_500, 500, 500));
+
+        // 顶值：可顺延的那根先开桶，exact 成员把醒点钳回 MAX−5。
+        let top = coalesce(
+            &[
+                TimerReq { deadline_ns: u64::MAX - 5, slack_ns: 5 },
+                TimerReq { deadline_ns: u64::MAX - 5, slack_ns: 0 },
+            ],
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(top.buckets.len(), 1);
+        let b = &top.buckets[0];
+        assert_eq!((b.fire_ns, b.window_ns, b.span_ns), (u64::MAX - 5, 0, 0));
+        assert_eq!(b.members, vec![0, 1]);
+        assert!(laws_hold(
+            &[
+                TimerReq { deadline_ns: u64::MAX - 5, slack_ns: 5 },
+                TimerReq { deadline_ns: u64::MAX - 5, slack_ns: 0 },
+            ],
+            &top
+        ));
+    }
+
+    /// 随机输入对拍（种子写死）：聚合产出自过三律；每个定时器恰在一个桶里；桶按醒点
+    /// 严格递增；成员按 deadline 升序；exact 成员醒点就是 deadline；对齐过的醒点是网格
+    /// 的整数倍；收益账与桶数对得上。slack 里掺「预算恰为 u64::MAX」的顶值成员。
+    #[test]
+    fn coalesce_random_inputs_obey_the_three_laws() {
+        let mut state = 0x2026_1208_5AC0_0001u64;
+        let now = 1_000u64;
+        let grids = [0u64, 1, 7, 1_000_000, 1_000_000_000];
+        let mut timers = 0u64;
+        for round in 0..4000 {
+            let n = (splitmix64(&mut state) % 24) as usize;
+            let grid = grids[(splitmix64(&mut state) % grids.len() as u64) as usize];
+            let reqs: Vec<TimerReq> = (0..n)
+                .map(|_| {
+                    let deadline_ns = now + splitmix64(&mut state) % 5_000_000;
+                    let r = splitmix64(&mut state) % 6;
+                    let slack_ns = match r {
+                        0 => 0,
+                        1 => u64::MAX - deadline_ns, // 预算恰为顶值
+                        _ => [1u64, 10_000, 10_000_000, 50_000_000][((r - 2) % 4) as usize],
+                    };
+                    TimerReq { deadline_ns, slack_ns }
+                })
+                .collect();
+            let out = coalesce(&reqs, now, grid).unwrap();
+            assert!(laws_hold(&reqs, &out), "round {round}");
+            assert_eq!((out.timers_in, out.wakeups_before, out.wakeups_after), (n, n, out.buckets.len()));
+            let expect_pct = if n == 0 { 0 } else { ((n - out.buckets.len()) * 100 / n) as u32 };
+            assert_eq!(out.wakeups_saved_pct, expect_pct, "round {round}");
+            let mut seen = vec![false; n];
+            let mut last_fire = 0u64;
+            for (k, b) in out.buckets.iter().enumerate() {
+                assert!(!b.members.is_empty(), "round {round} 桶 {k} 空");
+                assert!(b.fire_ns >= last_fire, "round {round} 桶 {k} 醒点回退");
+                last_fire = b.fire_ns;
+                let opener = reqs[b.members[0]].deadline_ns;
+                assert_eq!(b.span_ns, b.fire_ns - opener, "round {round} 桶 {k} 跨度");
+                // 醒点只有两种来处：桶内最晚的 deadline（律赢于对齐）或网格的整数倍。
+                if grid > 0 {
+                    let latest = reqs[b.members[b.members.len() - 1]].deadline_ns;
+                    assert!(
+                        b.fire_ns % grid == 0 || b.fire_ns == latest,
+                        "round {round} 桶 {k}：醒点 {} 既不是网格 {grid} 的倍数也不是最晚 deadline {latest}",
+                        b.fire_ns
+                    );
+                }
+                for (j, &i) in b.members.iter().enumerate() {
+                    assert!(!seen[i], "round {round}：下标 {i} 出现在两个桶里");
+                    seen[i] = true;
+                    if j > 0 {
+                        assert!(reqs[b.members[j - 1]].deadline_ns <= reqs[i].deadline_ns, "成员须按 deadline 升序");
+                    }
+                    if reqs[i].slack_ns == 0 {
+                        assert_eq!(b.fire_ns, reqs[i].deadline_ns, "round {round}：exact 成员醒点 = deadline");
+                    }
+                }
+            }
+            assert!(seen.iter().all(|&s| s), "round {round}：有定时器没进桶");
+            timers += n as u64;
+        }
+        assert!(timers > 40_000, "随机流规模：{timers}");
     }
 
     // ---- ④ policy 三元组 ----

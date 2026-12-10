@@ -5,7 +5,7 @@
 //! - 容量上限（Ui&lt;N&gt; 满场 NodeFull；释放后槽可复用但代数不同）。
 //! - 父子链形状：add/remove 后前序遍历序（first_child/next_sib 链）经
 //!   encode_desc 字节流钉板（对照 DescBuilder 同树字节——值级对拍）。
-//! - root() 幂等 / remove(root) 清场 / BadParent 三面。
+//! - root() 幂等 / remove(root) 拒根（树分毫不动）/ BadParent 三面。
 //!
 //! 确定性：无随机无时钟；全部值级断言（矩形逐字节、错误变体全字段）。
 
@@ -36,6 +36,7 @@ fn text_spec(bytes: &[u8]) -> ViewSpec {
                 fg: bg(9, 9, 9),
                 bg: None,
                 scale: berry_gfx::font::FontSize::S8x16,
+                px_size: 0,
             },
             text: berry_ui::TextBuf::new(bytes).unwrap(),
         }),
@@ -199,22 +200,36 @@ fn sibling_chain_shape_via_preorder_bytes() {
 }
 
 #[test]
-fn remove_root_clears_scene_then_rebuild() {
+fn remove_root_is_refused_and_tree_stays_whole() {
+    // 根守卫：根不可移除——回 BadParent、树分毫不动。拿 root() 当占位 NodeId
+    // 放进数组再逐个 remove 的形，没有守卫时第一下就把树连根拆掉、第二下起
+    // 全是 NodeBad——根不在可移除之列。
     let mut ui = Ui::<8>::new(100, 100);
     let root = ui.root();
-    let _a = ui.add(root, rect_spec(Some(10), Some(10))).unwrap();
+    let a = ui.add(root, rect_spec(Some(10), Some(10))).unwrap();
+    let mut before = [0u8; 64];
+    let n_before = ui.encode_desc(&mut before).unwrap();
 
-    ui.remove(root).unwrap();
-    assert_eq!(ui.kind_of(root), Err(UiError::NodeBad), "root id 同样走代数悬空");
-    let mut buf = [0u8; 64];
-    assert_eq!(ui.encode_desc(&mut buf), Ok(0), "无根树 → 空流");
-    assert_eq!(ui.node_at(5, 5), None, "无根树无命中");
+    assert_eq!(ui.remove(root), Err(UiError::BadParent), "根不可移除");
+    assert_eq!(ui.kind_of(root), Ok(ViewKind::Root), "根仍在");
+    assert_eq!(ui.kind_of(a), Ok(ViewKind::Rect), "子节点仍在");
+    let mut after = [0u8; 64];
+    assert_eq!(ui.encode_desc(&mut after), Ok(n_before), "树形状不变");
+    assert_eq!(&after[..n_before], &before[..n_before]);
+    assert_eq!(ui.root(), root, "root() 幂等，仍是同一个根");
+    assert!(ui.add(root, rect_spec(Some(5), Some(5))).is_ok(), "树照常可建");
 
-    // 重新立根可继续用（root() 幂等性在清场后重启）
-    let root2 = ui.root();
-    assert_ne!(root, root2);
-    assert_eq!(ui.kind_of(root2), Ok(ViewKind::Root));
-    assert!(ui.add(root2, rect_spec(Some(10), Some(10))).is_ok());
+    // MMS 初建同形：占位数组全是 root，逐个 remove——每一把都拒，没有 NodeBad 连锁。
+    let placeholders = [root; 4];
+    for card in placeholders {
+        assert_eq!(ui.remove(card), Err(UiError::BadParent));
+    }
+    assert_eq!(ui.kind_of(a), Ok(ViewKind::Rect));
+
+    // 清场的正路：逐个移除根的子节点，根留着。
+    ui.remove(a).unwrap();
+    assert_eq!(ui.kind_of(a), Err(UiError::NodeBad), "子节点移除后旧 id 悬空");
+    assert_eq!(ui.kind_of(root), Ok(ViewKind::Root));
 }
 
 #[test]

@@ -1,0 +1,29 @@
+[package]
+name = "berry-sdk"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "BerryOS API Level 1 application SDK: zero-unsafe entry, WindowMetrics, fsclient Storage, and BerryUI integration"
+readme = "README.md"
+repository = "https://github.com/miuiadmin/BerryOS"
+
+# 独立小工作区（与 berry-appwin / musl 应用同构）。
+[workspace]
+
+[features]
+default = ["ui"]
+ui = ["dep:berry-appwin", "dep:berry-gfx", "dep:berry-guiproto", "dep:berry-ui"]
+# 堆分档透传（十维 S2）：重消费面（启动期一次性堆置 > 1MiB，如 photos 的样张像素板）
+# 开 `heap-4m` = berry-libc 的 4MiB 静态堆；默认档 1MiB 不动（无头小件 .bss 不涨）。
+heap-4m = ["berry-libc/heap-4m"]
+
+[dependencies]
+berry-appwin = { path = "../berry-appwin", optional = true }
+berry-fsclient = { path = "../berry-fsclient" }
+berry-gfx = { path = "../berry-gfx", optional = true }
+berry-guiproto = { path = "../berry-guiproto", optional = true }
+berry-sys = { path = "../berry-sys" }
+berry-ui = { path = "../berry-ui", features = ["vector"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+berry-libc = { path = "../berry-libc" }

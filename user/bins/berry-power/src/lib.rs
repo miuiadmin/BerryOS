@@ -40,6 +40,7 @@
 pub mod cap;
 pub mod charge;
 pub mod hint;
+pub mod plan;
 pub mod session;
 pub mod util;
 
@@ -52,7 +53,16 @@ pub use charge::{
     CHG_REASON_USER, CHG_SLOT_JEITA, CHG_SLOT_LOWBATT, CHG_SLOT_USER, CHG_SLOTS,
 };
 pub use session::{SessEvent, PwSession};
-pub use util::{schedutil_freq_khz, UtilTrack};
+pub use util::{
+    dsu_target_freq_khz, jank_boost_uclamp, schedutil_freq_khz, schedutil_freq_khz_headroom,
+    UtilTrack, DSU_MEM_STALL_THRESH_Q10,
+};
+// 4 簇频点计划面（常驻事件循环任务 1）：per-CPU util → 簇目标频 + Uncore
+// DSU + Jank 闭环同拍产出（纯函数，`plan` 模块注）。
+pub use plan::{
+    plan_freqs, single_domain_topology, ClusterSpec, DsuParams, FreqPlan, CLUSTERS,
+    CLUSTER_FMIN_KHZ,
+};
 // v3 四动作 hint 产面（本刀）：①placement/②frequency/③weight/④EPP 一次
 // 读全——①③④经 policy_bind 表条目字段注入、②PM 域自家裁决（`hint`
 // 模块注定谳）。
@@ -60,6 +70,103 @@ pub use hint::{
     action_hints, epp_flags, weight_delta, ActionHints, THERMAL_EFF_LEVEL, UTIL_HI, UTIL_LO,
     WEIGHT_STEP,
 };
+
+/// 亮屏活跃态基准轮询间隔（50 ms）。
+pub const POLL_ACTIVE_NS: u64 = 50_000_000;
+/// 静置一级退避轮询间隔（200 ms）。
+pub const POLL_BACKOFF_L1_NS: u64 = 200_000_000;
+/// 静置二级退避轮询间隔（1000 ms）。
+pub const POLL_BACKOFF_L2_NS: u64 = 1_000_000_000;
+
+/// 供电与产品形态档（对齐《手表低功耗与多形态电源管理规范》§4.1 `PowerTier` P0–P3）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerFormTier {
+    /// P0 市电持续供电（无头服务器/市电台式机，无电池）。
+    MainsServer,
+    /// P1 微型电池（智能手表/穿戴，退避最快，熄屏零周期唤醒）。
+    MicroWatch,
+    /// P2 移动电池（智能手机，亮屏逐级退避，熄屏零周期唤醒）。
+    MobilePhone,
+    /// P3 大容量电池（平板/笔记本，亮屏温和退避，电池熄屏零周期唤醒）。
+    LargeBattery,
+}
+
+/// 低功耗阻断 B1 自适应轮询策略纯状态机：决定下一次 util 采样周期（ns），
+/// `None` 表示撤除定时轮询、进入纯事件驱动无限阻塞（对应 `wait_many(u64::MAX)`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptivePollPolicy {
+    pub tier: PowerFormTier,
+}
+
+impl AdaptivePollPolicy {
+    /// 构造指定形态档的自适应轮询策略。
+    pub const fn new(tier: PowerFormTier) -> Self {
+        AdaptivePollPolicy { tier }
+    }
+
+    /// 计算下一次轮询间隔（ns）；`None` = 事件驱动零周期唤醒（`wait_many(u64::MAX)`）。
+    ///
+    /// - 电池设备（`MicroWatch` / `MobilePhone` / `LargeBattery`）在 `screen_off == true` 时恒返 `None`；
+    /// - `MainsServer` 无屏态仍按负载驱动（活跃 50 ms，静置逐级退避至 `None`）；
+    /// - 亮屏活跃态 50 ms（`MicroWatch` 低电时收紧至 200 ms），静置按 `idle_ticks` 逐级退避
+    ///   `200 ms → 1000 ms → None`，`MicroWatch` 退避最快，电池设备低电时进一步加速退避。
+    pub const fn next_poll_interval_ns(
+        &self,
+        screen_off: bool,
+        active_load: bool,
+        low_batt: bool,
+        idle_ticks: u32,
+    ) -> Option<u64> {
+        if screen_off {
+            match self.tier {
+                PowerFormTier::MicroWatch
+                | PowerFormTier::MobilePhone
+                | PowerFormTier::LargeBattery => return None,
+                PowerFormTier::MainsServer => {}
+            }
+        }
+
+        if active_load {
+            return match (self.tier, low_batt) {
+                (PowerFormTier::MicroWatch, true) => Some(POLL_BACKOFF_L1_NS),
+                _ => Some(POLL_ACTIVE_NS),
+            };
+        }
+
+        // 静置逐级退避门槛：(进入 1000ms 的 tick 门槛, 进入 None 无限阻塞的 tick 门槛)。
+        let (l2_ticks, park_ticks) = match (self.tier, low_batt) {
+            (PowerFormTier::MicroWatch, true) => (1, 2),
+            (PowerFormTier::MicroWatch, false) => (2, 4),
+            (PowerFormTier::MobilePhone, true) => (2, 4),
+            (PowerFormTier::MobilePhone, false) => (4, 8),
+            (PowerFormTier::LargeBattery, true) => (4, 8),
+            (PowerFormTier::LargeBattery, false) => (8, 16),
+            (PowerFormTier::MainsServer, _) => (10, 30),
+        };
+
+        if idle_ticks < l2_ticks {
+            Some(POLL_BACKOFF_L1_NS)
+        } else if idle_ticks < park_ticks {
+            Some(POLL_BACKOFF_L2_NS)
+        } else {
+            None
+        }
+    }
+
+    /// 转为 `wait_many` 相对等待时长：`None` 映射 `u64::MAX`（零周期唤醒）。
+    pub const fn wait_timeout_ns(
+        &self,
+        screen_off: bool,
+        active_load: bool,
+        low_batt: bool,
+        idle_ticks: u32,
+    ) -> u64 {
+        match self.next_poll_interval_ns(screen_off, active_load, low_batt, idle_ticks) {
+            Some(ns) => ns,
+            None => u64::MAX,
+        }
+    }
+}
 
 /// 策略参数（**全部推断标注**——初值 + 真机/KC 循环定标窗，ADR #68 ⑥
 /// 「初值+策略表项可调+遥测导出」口径）。
@@ -149,6 +256,14 @@ pub struct PowerCore {
     pub thermal_level: Option<u8>,
     /// 最近 modem 尾能窗（遥测 only——PM-05 尾能面，消费随维护窗刀）。
     pub modem_tail_ms: Option<u32>,
+    /// 连续掉帧数（Jank 闭环输入——帧统计遥测面未接前恒 0，见 [`plan`]
+    /// 模块留窗注）。
+    pub jank_misses: u32,
+    /// 访存停顿率（Q10 定点——PMU/LLC 遥测未接前恒 0 = 计算受限口径，
+    /// 同上留窗注）。
+    pub mem_stall_q10: u32,
+    /// Jank 基线 uclamp 下限（无掉帧时的落点；0 = 无提频）。
+    pub jank_base_uclamp: u32,
 }
 
 impl PowerCore {
@@ -163,6 +278,9 @@ impl PowerCore {
             last_batt: None,
             thermal_level: None,
             modem_tail_ms: None,
+            jank_misses: 0,
+            mem_stall_q10: 0,
+            jank_base_uclamp: 0,
         }
     }
 
@@ -210,6 +328,44 @@ impl PowerCore {
     /// [`UtilTrack::ingest_snapshot`]）。
     pub fn ingest_util_snapshot(&mut self, util: &[u32]) -> Option<()> {
         self.util.ingest_snapshot(util)
+    }
+
+    /// 全核 util 直通快照输入口（修复 G-06 二次 EWMA 滞后——直接摄入内核
+    /// 已平滑的 per-CPU EWMA，不再二次折叠；同
+    /// [`UtilTrack::ingest_snapshot_direct`]）。
+    pub fn ingest_util_snapshot_direct(&mut self, snap: &[u32]) {
+        self.util.ingest_snapshot_direct(snap);
+    }
+
+    /// per-CPU util 现态快照（`UTIL_NR_CPU` 定长——频点计划输入口；
+    /// 读面宽容越界核 0，见 [`UtilTrack::est`]）。
+    pub fn util_snapshot(&self) -> [u32; util::UTIL_NR_CPU] {
+        let mut s = [0u32; util::UTIL_NR_CPU];
+        for (cpu, slot) in s.iter_mut().enumerate() {
+            *slot = self.util.est(cpu);
+        }
+        s
+    }
+
+    /// 一拍 4 簇频点计划（常驻主循环消费面）：util 现态按运行期拓扑
+    /// （v1 = 单频域，[`plan::single_domain_topology`]）分簇 → headroom
+    /// 目标频 → 帽聚合点取 min → Uncore DSU 跟随最大簇 → Jank 闭环
+    /// uclamp。纯读、零副作用（同 [`Self::decide`] 纪律）。
+    ///
+    /// 簇拓扑真机化（EM 注册面供 1+3+4/四簇表）留 CP-09/CP-19 接线窗；
+    /// 本口已按 4 簇通用表形——换拓扑 = 换 `topo` 参数，零改算式。
+    pub fn freq_plan(&self) -> plan::FreqPlan {
+        let topo = plan::single_domain_topology(self.policy.capacity, self.policy.fmax_khz);
+        let cap_khz = self.caps.aggregate().map(|c| c.cap_khz);
+        plan::plan_freqs(
+            &self.util_snapshot(),
+            &topo,
+            cap_khz,
+            plan::DsuParams::QEMU_VIRT,
+            self.mem_stall_q10,
+            self.jank_misses,
+            self.jank_base_uclamp,
+        )
     }
 
     /// 统一裁决读出（帽/票/频率——纯读、零副作用、幂等）。
@@ -510,5 +666,186 @@ mod tests {
         assert_eq!(core.ingest_util_window(0, 1, 0), None);
         assert_eq!(core.ingest_util_sample(0, 1025), None);
         assert_eq!(core.decide().freq.req_khz, 0);
+    }
+
+    /// 组装层 Wave 3+4 联动：直通快照消除二阶滞后、1.25x 裕度、DSU 策略与 Jank 提频导出可用。
+    #[test]
+    fn core_direct_snapshot_and_v2_policy_exports() {
+        let mut core = PowerCore::new(PolicyParams::default_sim());
+        // 内核已平滑好的 50% 负载快照 → 一拍直接落 500MHz（不再滞后在 62.5MHz）。
+        core.ingest_util_snapshot_direct(&[512, 128]);
+        assert_eq!(core.decide().freq.req_khz, 500_000);
+        assert_eq!(core.util.placement_hint(), 2);
+
+        // 1.25x headroom 与 DSU/Jank 导出面在根 crate 可直接消费。
+        let f_hr = schedutil_freq_khz_headroom(
+            core.util.max_est(),
+            core.policy.capacity,
+            core.policy.fmax_khz,
+            200_000,
+        );
+        assert_eq!(f_hr, 625_000);
+        assert_eq!(dsu_target_freq_khz(2_000_000, 100, 400_000, 1_800_000), 1_000_000);
+        assert_eq!(dsu_target_freq_khz(2_000_000, 1024, 400_000, 1_800_000), 1_800_000);
+        assert_eq!(jank_boost_uclamp(1, 256), 384);
+        assert_eq!(jank_boost_uclamp(0, 256), 256);
+    }
+
+    /// 组装层频点计划（常驻主循环的同一口）：直通快照 → 单频域簇频 +
+    /// 帽 min + DSU 跟随；低电帽压顶时 DSU 同落。
+    #[test]
+    fn core_freq_plan_single_domain() {
+        let mut core = PowerCore::new(PolicyParams::default_sim());
+        // 直通快照 [512, 128]：簇 0 max = 512 → 625kHz（1.25x headroom）。
+        core.ingest_util_snapshot_direct(&[512, 128]);
+        let p = core.freq_plan();
+        assert_eq!(p.clusters_khz, [625_000, 0, 0, 0], "单频域：仅簇 0，余缺席");
+        assert_eq!(p.dsu_khz, 312_500, "DSU 半频跟随（625000/2）");
+        assert_eq!(p.jank_uclamp, 0, "无掉帧无提频");
+        // 低电帽 500kHz 压顶（fmax 1GHz 请求 625k → 500k）；DSU 跟随钳后。
+        core.caps.set(CAP_SRC_LOWBATT, Some(500_000)).unwrap();
+        let p = core.freq_plan();
+        assert_eq!(p.clusters_khz[0], 500_000);
+        assert_eq!(p.dsu_khz, 250_000, "500k/2=250k = dsu_min");
+        // Jank 输入口：连续 2 掉帧 + 基线 200 → 456（与 util 面同律）。
+        core.jank_misses = 2;
+        core.jank_base_uclamp = 200;
+        assert_eq!(core.freq_plan().jank_uclamp, 456);
+    }
+
+    // ---- B1 自适应轮询策略纯状态机单测 ----
+
+    /// 电池设备（MicroWatch / MobilePhone / LargeBattery）熄屏恒返 None（零周期唤醒）。
+    #[test]
+    fn adaptive_poll_screen_off_zero_wake_on_battery() {
+        for tier in [
+            PowerFormTier::MicroWatch,
+            PowerFormTier::MobilePhone,
+            PowerFormTier::LargeBattery,
+        ] {
+            let p = AdaptivePollPolicy::new(tier);
+            for active in [false, true] {
+                for low_batt in [false, true] {
+                    for ticks in [0u32, 1, 5, 100, u32::MAX] {
+                        assert_eq!(
+                            p.next_poll_interval_ns(true, active, low_batt, ticks),
+                            None,
+                            "{tier:?} screen_off 必须零周期唤醒"
+                        );
+                        assert_eq!(p.wait_timeout_ns(true, active, low_batt, ticks), u64::MAX);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 亮屏活跃态（非低电）全形态档均为 50 ms。
+    #[test]
+    fn adaptive_poll_active_load_is_50ms() {
+        for tier in [
+            PowerFormTier::MainsServer,
+            PowerFormTier::MicroWatch,
+            PowerFormTier::MobilePhone,
+            PowerFormTier::LargeBattery,
+        ] {
+            let p = AdaptivePollPolicy::new(tier);
+            for ticks in [0u32, 3, 20] {
+                assert_eq!(
+                    p.next_poll_interval_ns(false, true, false, ticks),
+                    Some(POLL_ACTIVE_NS),
+                    "{tier:?} 亮屏活跃应为 50ms"
+                );
+            }
+        }
+    }
+
+    /// 亮屏静置逐级退避 200 ms → 1000 ms → None，且 MicroWatch 退避最快。
+    #[test]
+    fn adaptive_poll_idle_backoff_ladder_and_watch_fastest() {
+        let watch = AdaptivePollPolicy::new(PowerFormTier::MicroWatch);
+        let phone = AdaptivePollPolicy::new(PowerFormTier::MobilePhone);
+        let large = AdaptivePollPolicy::new(PowerFormTier::LargeBattery);
+
+        // MicroWatch：0..2 → 200ms，2..4 → 1000ms，4+ → None。
+        assert_eq!(watch.next_poll_interval_ns(false, false, false, 0), Some(POLL_BACKOFF_L1_NS));
+        assert_eq!(watch.next_poll_interval_ns(false, false, false, 1), Some(POLL_BACKOFF_L1_NS));
+        assert_eq!(watch.next_poll_interval_ns(false, false, false, 2), Some(POLL_BACKOFF_L2_NS));
+        assert_eq!(watch.next_poll_interval_ns(false, false, false, 3), Some(POLL_BACKOFF_L2_NS));
+        assert_eq!(watch.next_poll_interval_ns(false, false, false, 4), None);
+
+        // MobilePhone：0..4 → 200ms，4..8 → 1000ms，8+ → None。
+        assert_eq!(phone.next_poll_interval_ns(false, false, false, 3), Some(POLL_BACKOFF_L1_NS));
+        assert_eq!(phone.next_poll_interval_ns(false, false, false, 4), Some(POLL_BACKOFF_L2_NS));
+        assert_eq!(phone.next_poll_interval_ns(false, false, false, 7), Some(POLL_BACKOFF_L2_NS));
+        assert_eq!(phone.next_poll_interval_ns(false, false, false, 8), None);
+
+        // LargeBattery：0..8 → 200ms，8..16 → 1000ms，16+ → None。
+        assert_eq!(large.next_poll_interval_ns(false, false, false, 7), Some(POLL_BACKOFF_L1_NS));
+        assert_eq!(large.next_poll_interval_ns(false, false, false, 8), Some(POLL_BACKOFF_L2_NS));
+        assert_eq!(large.next_poll_interval_ns(false, false, false, 15), Some(POLL_BACKOFF_L2_NS));
+        assert_eq!(large.next_poll_interval_ns(false, false, false, 16), None);
+
+        // 同 tick 下 MicroWatch 率先进入 1000ms 与 None。
+        assert_eq!(watch.next_poll_interval_ns(false, false, false, 2), Some(POLL_BACKOFF_L2_NS));
+        assert_eq!(phone.next_poll_interval_ns(false, false, false, 2), Some(POLL_BACKOFF_L1_NS));
+        assert_eq!(watch.next_poll_interval_ns(false, false, false, 4), None);
+        assert!(phone.next_poll_interval_ns(false, false, false, 4).is_some());
+    }
+
+    /// 低电态加速电池设备退避（MicroWatch 活跃态同步收紧至 200 ms），MainsServer 不受低电标志影响。
+    #[test]
+    fn adaptive_poll_low_batt_accelerates_battery_backoff() {
+        let watch = AdaptivePollPolicy::new(PowerFormTier::MicroWatch);
+        assert_eq!(watch.next_poll_interval_ns(false, true, true, 0), Some(POLL_BACKOFF_L1_NS));
+        assert_eq!(watch.next_poll_interval_ns(false, false, true, 0), Some(POLL_BACKOFF_L1_NS));
+        assert_eq!(watch.next_poll_interval_ns(false, false, true, 1), Some(POLL_BACKOFF_L2_NS));
+        assert_eq!(watch.next_poll_interval_ns(false, false, true, 2), None);
+
+        let phone = AdaptivePollPolicy::new(PowerFormTier::MobilePhone);
+        assert_eq!(phone.next_poll_interval_ns(false, false, true, 2), Some(POLL_BACKOFF_L2_NS));
+        assert_eq!(phone.next_poll_interval_ns(false, false, true, 4), None);
+
+        let large = AdaptivePollPolicy::new(PowerFormTier::LargeBattery);
+        assert_eq!(large.next_poll_interval_ns(false, false, true, 4), Some(POLL_BACKOFF_L2_NS));
+        assert_eq!(large.next_poll_interval_ns(false, false, true, 8), None);
+
+        let srv = AdaptivePollPolicy::new(PowerFormTier::MainsServer);
+        assert_eq!(srv.next_poll_interval_ns(false, true, true, 0), Some(POLL_ACTIVE_NS));
+        assert_eq!(
+            srv.next_poll_interval_ns(false, false, true, 5),
+            srv.next_poll_interval_ns(false, false, false, 5)
+        );
+    }
+
+    /// MainsServer 无头服务器形态：screen_off == true 下有负载仍维持 50 ms，空载逐级退避至 None。
+    #[test]
+    fn adaptive_poll_mains_server_screen_off_stays_responsive() {
+        let srv = AdaptivePollPolicy::new(PowerFormTier::MainsServer);
+        assert_eq!(srv.next_poll_interval_ns(true, true, false, 0), Some(POLL_ACTIVE_NS));
+        assert_eq!(srv.next_poll_interval_ns(true, false, false, 0), Some(POLL_BACKOFF_L1_NS));
+        assert_eq!(srv.next_poll_interval_ns(true, false, false, 10), Some(POLL_BACKOFF_L2_NS));
+        assert_eq!(srv.next_poll_interval_ns(true, false, false, 30), None);
+    }
+
+    /// 单调性钉板：全形态 × 低电两态下，随 idle_ticks 增长轮询间隔单调不降（None 视为 u64::MAX）。
+    #[test]
+    fn adaptive_poll_monotonic_over_idle_ticks() {
+        for tier in [
+            PowerFormTier::MainsServer,
+            PowerFormTier::MicroWatch,
+            PowerFormTier::MobilePhone,
+            PowerFormTier::LargeBattery,
+        ] {
+            let p = AdaptivePollPolicy::new(tier);
+            for low_batt in [false, true] {
+                let mut prev = p.wait_timeout_ns(false, true, low_batt, 0);
+                for ticks in 0..=40u32 {
+                    let cur = p.wait_timeout_ns(false, false, low_batt, ticks);
+                    assert!(cur >= prev, "{tier:?} low_batt={low_batt} ticks={ticks}: {cur} < {prev}");
+                    prev = cur;
+                }
+                assert_eq!(prev, u64::MAX, "{tier:?} 长时间静置终态必落事件驱动无限阻塞");
+            }
+        }
     }
 }

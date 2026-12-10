@@ -225,27 +225,32 @@ impl Fe {
         r
     }
 
+    /// p-2 = 2^255-21 的大端字节串——[`Fe::invert`] 的指数。钉在 impl 上而
+    /// 不是函数体内：测试要拿它逐字节对照 python 生成值
+    /// （`tests::exponent_constant_pins`），函数体内的常量测试够不着。
+    const P_MINUS_2_BE: [u8; 32] = [
+        0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xeb,
+    ];
+
     /// 求逆：x^(p-2)（RFC 8032 §5.1.1 推荐；0 的逆 = 0——调用方须已排除
     /// 0 输入或容忍 0）。
     pub fn invert(&self) -> Fe {
-        // p-2 = 2^255 - 21 大端（测试钉板对照 python 生成值）。
-        const P_MINUS_2_BE: [u8; 32] = [
-            0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0xeb,
-        ];
-        self.pow(&P_MINUS_2_BE)
+        self.pow(&Self::P_MINUS_2_BE)
     }
+
+    /// (p-5)/8 = (2^255-24)/8 = 2^252-3 的大端字节串——[`Fe::pow_p58`] 的
+    /// 指数（钉板面同上）。
+    const P58_BE: [u8; 32] = [
+        0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xfd,
+    ];
 
     /// 幂 (p-5)/8（点解压缩候选平方根指数，RFC 8032 §5.1.3 步 2）。
     pub fn pow_p58(&self) -> Fe {
-        // (p-5)/8 = (2^255-24)/8 = 2^252 - 3 大端（测试钉板同上）。
-        const P58_BE: [u8; 32] = [
-            0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0xfd,
-        ];
-        self.pow(&P58_BE)
+        self.pow(&Self::P58_BE)
     }
 
     /// 常时按位选择：bit=1 选 a，bit=0 选 b（掩码实现——秘密位不分支）。
@@ -296,14 +301,6 @@ mod tests {
         b.iter().map(|x| format!("{:02x}", x)).collect()
     }
 
-    fn from_hex_le(s: &str) -> Fe {
-        let mut b = [0u8; 32];
-        for i in 0..32 {
-            b[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
-        }
-        Fe::from_bytes(&b)
-    }
-
     // 环公理扫频（xorshift 伪随机 64 样本）：往返/加减互逆/分配律/平方/
     // 逆自证/费马小指纹——全部经 ct_eq 无分支比较。
     #[test]
@@ -315,14 +312,14 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
+        // p-1 = 2^255-20 的大端字节串：7f、ff×30、ec
+        // （python: (2**255-20).to_bytes(32, 'big').hex() 末两位是 ec）。
         let p_minus_1_be: [u8; 32] = {
             let mut e = [0xffu8; 32];
             e[0] = 0x7f;
-            e[31] = 0xec; // p-1 = 2^255-20：末字节 0xff-20 = 0xeb? 见下方
+            e[31] = 0xec;
             e
         };
-        // 勘误注：p = 2^255-19 → p 末字节 0xed；p-1 → 0xec；p-2 → 0xeb。
-        // python: (2**255-20).to_bytes(32,'big').hex() 末两位 'ec'。
         for _ in 0..64 {
             let mut bytes = [0u8; 32];
             for b in bytes.iter_mut() {
@@ -406,22 +403,48 @@ mod tests {
         assert_eq!(a.ct_neg_if(0).ct_eq(&a), 1);
     }
 
-    // 指数常量钉板（python 两源核生成值，2026-11 本轮实跑）：
-    //   (2**255-21).to_bytes(32,'big').hex()      = 7f..eb（invert 用）
-    //   ((2**255-5)//8).to_bytes(32,'big').hex()  = 0f..fd（pow_p58 用）
-    //   (2**255-20).to_bytes(32,'big').hex()      = 7f..ec（测试用 p-1）
+    // 指数常量钉板（python 独立生成值，逐字节对照产品里的两枚常量）：
+    //   (2**255-21).to_bytes(32, 'big').hex() = 7f、ff×30、eb（invert 的 p-2）
+    //   (2**252-3).to_bytes(32, 'big').hex()   = 0f、ff×30、fd（pow_p58 的
+    //   (p-5)/8；即 (2**255-24)//8）
+    // 2026-12-09 改：此前这条测试拿测试里现拼的两个数组去对照格式串，
+    // 没碰产品常量——产品里的指数改成什么它都绿。
     #[test]
     fn exponent_constant_pins() {
-        let mut p2 = [0xffu8; 32];
-        p2[0] = 0x7f;
-        p2[31] = 0xeb;
-        let mut p58 = [0xffu8; 32];
-        p58[0] = 0x0f;
-        p58[31] = 0xfd;
-        assert_eq!(hex(&p2), format!("7f{}eb", "ff".repeat(30)));
-        assert_eq!(hex(&p58), format!("0f{}fd", "ff".repeat(30)));
-        // 指数语义端证：2 的 (p-5)/8 幂平方 = 2^((p-5)/4)，配合费马链由
-        // 解压缩/全向量门终证（此处只钉字节）。
+        assert_eq!(
+            hex(&Fe::P_MINUS_2_BE),
+            "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeb"
+        );
+        assert_eq!(
+            hex(&Fe::P58_BE),
+            "0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd"
+        );
+    }
+
+    // (p-5)/8 的语义端证——点解压缩（RFC 8032 §5.1.3 步 2）靠的那条域层
+    // 事实：x ≠ 0 时 r = x^((p-5)/8) 满足 (r²·x)² = x^((p-1)/2)，右边是
+    // 欧拉判别式：x 是平方剩余得 1，否则得 p-1。
+    // 期望按欧拉判别用 python 独立算（pow(x, (2**255-20)//2, 2**255-19)）：
+    // 2、6、7、8 是非剩余（p ≡ 5 mod 8，所以 2 是非剩余），3、4、5、9 是剩余。
+    #[test]
+    fn pow_p58_matches_euler_criterion() {
+        let one = Fe::ONE;
+        let minus_one = Fe::ZERO.sub(&Fe::ONE);
+        for (v, residue) in [
+            (2u64, false),
+            (3, true),
+            (4, true),
+            (5, true),
+            (6, false),
+            (7, false),
+            (8, false),
+            (9, true),
+        ] {
+            let x = Fe([v, 0, 0, 0, 0]);
+            let chi = x.pow_p58().sq().mul(&x).sq();
+            let want = if residue { &one } else { &minus_one };
+            assert_eq!(chi.ct_eq(want), 1, "x={x:?} residue={residue}");
+        }
     }
 }
 

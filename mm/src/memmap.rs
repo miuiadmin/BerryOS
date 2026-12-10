@@ -83,7 +83,7 @@ pub fn desc_range(d: &EfiMemdesc, ram_base: u64, ram_top: u64) -> DescDecision {
 /// 执法点：版本必须 = 1（协议不认识不猜）；`desc_size >= 40`（镜像头必完整，
 /// spec 允许更大步长——尾部附加字段内核不读）；`size` 非零且整除步长（缓冲只
 /// 含描述符）；`pa` 8 对齐 + 整图落 RAM 窗（checked 防回卷）——窗外图不可
-/// 高半直读。
+/// 高半直读。首地址对齐不要求扩展步长对齐；读取端按值消费已定义字段。
 pub fn map_ok(
     pa: u64,
     size: u32,
@@ -111,15 +111,34 @@ pub fn map_ok(
     Some((size / desc_size) as usize)
 }
 
-/// 走图取第 `i` 个描述符（步长 = `desc_size`，只读头 40B 镜像）。
+/// 走图取第 `i` 个描述符的值，只读已定义字段，不借用对齐未知的固件内存。
 ///
 /// # Safety
-/// 调用方须已让 `pa/size/desc_size` 过 [`map_ok`]（窗内 → 高半直映全覆盖），
-/// 且 `i < size / desc_size`；boot 单线程只读窗口。
-pub unsafe fn desc_at(pa: u64, desc_size: u32, i: usize) -> &'static EfiMemdesc {
-    let p = pa as usize + i * desc_size as usize;
-    // SAFETY: 契约由调用方保证（见上）。
-    unsafe { &*(crate::va::phys_to_virt(p) as *const EfiMemdesc) }
+/// 调用方须让 `pa/size/desc_size` 过 [`map_ok`] 且 `i < size / desc_size`；
+/// 整图须在内核直映窗内，已定义字段已初始化，读期间固件不再写入。
+#[inline]
+pub unsafe fn desc_at(pa: u64, desc_size: u32, i: usize) -> EfiMemdesc {
+    let base = crate::va::phys_to_virt(pa as usize) as *const u8;
+    // SAFETY: 调用契约保证第 i 条的所有字段可读，步长可不按 8 字节对齐。
+    unsafe { desc_from_map(base, desc_size as usize, i) }
+}
+
+/// `base`、步长和下标须保证第 `i` 条的协议字段都在同一可读缓冲内并已初始化。
+#[inline]
+unsafe fn desc_from_map(base: *const u8, stride: usize, i: usize) -> EfiMemdesc {
+    // SAFETY: 在已验证的描述符内取各字段的裸地址；不构造固件内存引用，
+    // 不读协议未定义的对齐填充或尾随扩展。
+    unsafe {
+        let p = base.add(i * stride).cast::<EfiMemdesc>();
+        EfiMemdesc {
+            kind: (&raw const (*p).kind).read_unaligned(),
+            _pad: 0,
+            physical_start: (&raw const (*p).physical_start).read_unaligned(),
+            virtual_start: (&raw const (*p).virtual_start).read_unaligned(),
+            number_of_pages: (&raw const (*p).number_of_pages).read_unaligned(),
+            attribute: (&raw const (*p).attribute).read_unaligned(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -355,6 +374,53 @@ mod tests {
     }
 
     #[test]
+    fn reads_extended_stride_without_reading_padding() {
+        use core::mem::MaybeUninit;
+
+        #[repr(align(8))]
+        struct Map([MaybeUninit<u8>; 2 * 48]);
+        for stride in [40, 41, 48] {
+            let mut map = Map([MaybeUninit::uninit(); 2 * 48]);
+            assert_eq!(
+                map_ok(
+                    RAM_BASE,
+                    (2 * stride) as u32,
+                    stride as u32,
+                    EFI_DESC_VERSION,
+                    RAM_BASE,
+                    RAM_TOP,
+                ),
+                Some(2)
+            );
+            // 只初始化第二条的已定义字段。stride=41 时第二条未对齐；
+            // 填充和扩展尾留给固件，不属于可读字段。
+            let start = RAM_BASE + 0x5000;
+            let mut put = |off: usize, bytes: &[u8]| {
+                for (dst, src) in map.0[stride + off..][..bytes.len()].iter_mut().zip(bytes) {
+                    dst.write(*src);
+                }
+            };
+            put(0, &4u32.to_ne_bytes());
+            put(8, &start.to_ne_bytes());
+            put(16, &0x1234u64.to_ne_bytes());
+            put(24, &2u64.to_ne_bytes());
+            put(32, &8u64.to_ne_bytes());
+
+            // SAFETY: 第 1 号描述符在缓冲内，以上已初始化全部协议字段。
+            let got = unsafe { desc_from_map(map.0.as_ptr().cast(), stride, 1) };
+            assert_eq!((got.kind, got._pad, got.physical_start), (4, 0, start));
+            assert_eq!(
+                (got.virtual_start, got.number_of_pages, got.attribute),
+                (0x1234, 2, 8)
+            );
+            assert_eq!(
+                desc_range(&got, RAM_BASE, RAM_TOP),
+                DescDecision::Reserve(start, start + 2 * PAGE_U64)
+            );
+        }
+    }
+
+    #[test]
     fn map_ok_window_edges() {
         let sz = 80u32; // 两描述符
         // pa 恰窗基（ram_base 自身 4K 对齐 → 8 对齐过）：图贴 RAM 底合法。
@@ -380,5 +446,102 @@ mod tests {
             let want = if v == EFI_DESC_VERSION { Some(1) } else { None };
             assert_eq!(map_ok(pa, 40, 40, v, RAM_BASE, RAM_TOP), want, "version={v}");
         }
+    }
+
+    // ---- 2026-12-08 Wave 3 巡检补钉板（EFI 图与 RAM 顶折叠 36 个突变体里 4 个存活的两个薄面）----
+
+    // 描述符步长的下限：小于镜像 40 字节一律拒图。放过去的话，走图时每条都要读满 40 字节，
+    // 会把缓冲之外的字节当成描述符（越界读固件内存）——「步长下限放松到 8」这个突变体
+    // 此前没有用例咬。
+    #[test]
+    fn map_ok_rejects_every_desc_size_below_the_mirror() {
+        for desc_size in 1u32..40 {
+            for n in [1u32, 2, 7] {
+                assert_eq!(
+                    map_ok(0x1000, desc_size * n, desc_size, EFI_DESC_VERSION, 0, 1 << 30),
+                    None,
+                    "desc_size={desc_size} n={n}"
+                );
+            }
+        }
+        assert_eq!(map_ok(0x1000, 40, 40, EFI_DESC_VERSION, 0, 1 << 30), Some(1), "恰 40 是下限");
+    }
+
+    // 扩展步长（spec 允许更大的描述符——尾部附加字段内核不读）：条数按实际步长算，
+    // 不按镜像 40 字节算；差一字节、多一字节都不是整条。
+    #[test]
+    fn map_ok_counts_by_the_actual_stride() {
+        for stride in [40u32, 48, 56, 64, 96, 128, 4096] {
+            for n in 1..9u32 {
+                assert_eq!(
+                    map_ok(0x1000, stride * n, stride, EFI_DESC_VERSION, 0, 1 << 30),
+                    Some(n as usize),
+                    "stride={stride} n={n}"
+                );
+            }
+            let three = stride * 3;
+            assert_eq!(map_ok(0x1000, three - 1, stride, EFI_DESC_VERSION, 0, 1 << 30), None);
+            assert_eq!(map_ok(0x1000, three + 1, stride, EFI_DESC_VERSION, 0, 1 << 30), None);
+        }
+    }
+
+    // 敌意描述符零 panic：kind / start / npages 取极值与随机值，单条决策只有三种形，
+    // Reserve 的区间恒夹在 RAM 窗内且非空。
+    #[test]
+    fn hostile_descriptors_never_panic_and_stay_in_window() {
+        let (win_base, win_top) = (0x4000_0000u64, 0x4000_0000 + (512u64 << 20));
+        let mut rng = 0x5EED_0001u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let values = [
+            0u64, 1, 4095, 4096, 0x4000_0000, 0x4000_1000, u64::MAX, u64::MAX - 4095, 1 << 52, (1 << 52) + 4096,
+        ];
+        let mut kinds = (0u32..=16).collect::<Vec<_>>();
+        kinds.extend([u32::MAX, 0x8000_0000, 1000]);
+        let mut decisions = [0usize; 3];
+        for &kind in &kinds {
+            for &start in &values {
+                for &pages in &values {
+                    let d = EfiMemdesc {
+                        kind,
+                        _pad: 0,
+                        physical_start: start,
+                        virtual_start: next(),
+                        number_of_pages: pages,
+                        attribute: next(),
+                    };
+                    match desc_range(&d, win_base, win_top) {
+                        DescDecision::Skip => decisions[0] += 1,
+                        DescDecision::Reserve(lo, hi) => {
+                            decisions[1] += 1;
+                            assert!(
+                                win_base <= lo && lo < hi && hi <= win_top,
+                                "kind={kind} start={start:#x} pages={pages:#x} → Reserve({lo:#x}, {hi:#x})"
+                            );
+                        }
+                        DescDecision::Bad => decisions[2] += 1,
+                    }
+                }
+            }
+        }
+        for _ in 0..20_000 {
+            let d = EfiMemdesc {
+                kind: (next() >> 32) as u32,
+                _pad: 0,
+                physical_start: next(),
+                virtual_start: next(),
+                number_of_pages: next(),
+                attribute: next(),
+            };
+            if let DescDecision::Reserve(lo, hi) = desc_range(&d, win_base, win_top) {
+                assert!(win_base <= lo && lo < hi && hi <= win_top);
+            }
+        }
+        // 三种形都走到了
+        assert!(decisions.iter().all(|&n| n > 0), "{decisions:?}");
     }
 }

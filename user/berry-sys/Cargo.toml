@@ -26,4 +26,7 @@ berry-vdsoface = { path = "../berry-vdsoface", version = "0.2.0" }
 # 0x84 telemetry_open op 域单源（遥测 v3 首件 memstat）：MemstatRec 形状
 # 与 op 常量——内核派发（syscall.rs）同引此 crate，消内核/用户双写；
 # 跨 workspace path 依赖先例 = berry-power→emface。
-berry-telface = { path = "../../telface" }
+# version 段双写（2026-11-25）：发布族十一 manifest 里 path-only 依赖线零容忍
+# （ci.yml sdk-publish-guard 硬门 2b）；telface 住在根 workspace，不套 dw() 的
+# `../<名>` 形，只补 version 与 user workspace 单源值一致。
+berry-telface = { path = "../../telface", version = "0.2.0" }

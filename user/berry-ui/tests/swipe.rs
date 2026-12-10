@@ -1,6 +1,7 @@
 //! GUI-6 D16 SwipePager 钉板（§11 项 15）：attach 建树（页行/圆点行/
 //! 页宽=viewport）+ 翻页三判据（速度 ≥500px/s / 位移 >40% 页宽 / 回弹）
 //! + 橡皮筋 ×0.5 + QuadOut 240ms 吸附（tick 补面）+ 圆点高亮直摆 +
+//! 圆点形状钉（抗锯齿圆：命令形 + 光栅像素面积）+
 //! page_count 域 1..=8 loud + 未 attach no-op + 与宿主树近帽（节点数
 //! 精确账 + MAX_NODES 余量）。
 //!
@@ -55,17 +56,38 @@ fn page0_x(ui: &Ui<64>, pager: &SwipePager) -> i32 {
     ui.bounds(pager.page_node(0).unwrap()).unwrap().x
 }
 
-/// 收集 display list 中 8×8 @ y=0 的圆点填色（(x, color) 序）。
-fn dot_colors(dl: &berry_gfx::cmd::DisplayList) -> Vec<(i32, Color)> {
+/// 收集 display list 里 16×16 @ y=0 的圆点填充：(x, color, radius) 序。
+/// 圆点是抗锯齿圆，发的是圆角填充命令；硬边的矩形填充也收（半径记 0
+/// ——形状钉 [`dots_are_antialiased_circles`] 见到即红）。
+fn dots(dl: &berry_gfx::cmd::DisplayList) -> Vec<(i32, Color, u32)> {
     let mut out = Vec::new();
     for c in dl.iter() {
-        if let Cmd::FillRect { rect, paint } = c {
-            if rect.w == 16 && rect.h == 16 && rect.y == 0 {
-                out.push((rect.x, paint.color));
+        let is_dot = |rect: &berry_gfx::cmd::Rect| rect.w == 16 && rect.h == 16 && rect.y == 0;
+        match c {
+            Cmd::FillRectRounded { rect, radius, paint } if is_dot(rect) => {
+                out.push((rect.x, paint.color, *radius));
             }
+            Cmd::FillRect { rect, paint } if is_dot(rect) => {
+                out.push((rect.x, paint.color, 0));
+            }
+            _ => {}
         }
     }
     out
+}
+
+fn dot_colors(dl: &berry_gfx::cmd::DisplayList) -> Vec<(i32, Color)> {
+    dots(dl).into_iter().map(|(x, color, _)| (x, color)).collect()
+}
+
+/// 一帧整树里发射的圆点（wake FULL → 全树发射；显示列表钉在调用方的
+/// 暂存区上，所以当场折成值返回）。
+fn full_frame_dots(ui: &mut Ui<64>) -> Vec<(i32, Color, u32)> {
+    let mut enc = CommandEncoder::new();
+    let mut scratch = [GlyphPos { ch: 0, x: 0, y: 0 }; 64];
+    ui.wake(0);
+    ui.paint(&mut scratch, &mut enc);
+    dots(&enc.finish())
 }
 
 #[test]
@@ -258,6 +280,74 @@ fn dot_highlight_follows_page_immediately() {
         seen.contains(&(0, DOT_OFF)) && seen.contains(&(32, DOT_ON)),
         "页 0 点转暗 + 页 1 点转亮：{seen:?}"
     );
+}
+
+/// 形状钉：圆点是抗锯齿圆——每个圆点恰是一条圆角填充命令，半径 = 边长的
+/// 一半（16 → 8），没有硬边的矩形填充。建树那一帧与翻页换色那一帧都钉：
+/// 两处各写各的半径，只改一处的话换色那一次会把点摆回方的。
+#[test]
+fn dots_are_antialiased_circles() {
+    let (mut ui, mut pager, track) = pager3();
+    let all_round = |d: &[(i32, Color, u32)]| {
+        assert_eq!(d.len(), 3, "three dots");
+        for (x, _, radius) in d {
+            assert_eq!(*radius, 8, "dot at x={x}: radius must be half of the 16px edge");
+        }
+    };
+    all_round(&full_frame_dots(&mut ui));
+    assert!(drag_start(&mut pager, &mut ui, track, 50));
+    assert!(drag_end(&mut pager, &mut ui, track, -600));
+    let mut enc = CommandEncoder::new();
+    let mut scratch = [GlyphPos { ch: 0, x: 0, y: 0 }; 64];
+    let out = ui.render_frame(1_000, &mut scratch, &mut enc);
+    assert!(out.drew, "recolor after the page decision is paint-only damage");
+    all_round(&dots(&enc.finish()));
+}
+
+/// 像素钉：圆点光栅出来是圆。四个角是底色、圆心与对角内侧是点色；一枚
+/// 16×16 的点里点色占的面积落在半径 8 的圆面积上下（π·8² ≈ 201，方点
+/// 是 256）——面积这条不依赖弧上像素的取整约定。
+#[test]
+fn dots_rasterize_as_circles() {
+    use berry_gfx::color::{TextureDesc, TextureFormat};
+    use berry_gfx::pass::PassDescriptor;
+    use berry_gfx::queue::Queue;
+    const BG: Color = Color { r: 0x10, g: 0x20, b: 0x30 };
+    let word = |c: Color| TextureFormat::Rgbx.pack(c.r, c.g, c.b);
+    let (mut ui, _pager, _track) = pager3();
+    let mut enc = CommandEncoder::new();
+    let mut scratch = [GlyphPos { ch: 0, x: 0, y: 0 }; 64];
+    ui.wake(0);
+    ui.paint(&mut scratch, &mut enc);
+    let dl = enc.finish();
+    let (w, h, stride) = (100usize, 100usize, 400usize);
+    let desc = TextureDesc::new(w, h, stride, TextureFormat::Rgbx).unwrap();
+    let mut fb = vec![0u8; stride * h];
+    Queue::new().submit(&dl, &mut fb, &desc, &PassDescriptor::clear(BG.r, BG.g, BG.b)).unwrap();
+    let px = |x: usize, y: usize| -> u32 {
+        let i = y * stride + x * 4;
+        u32::from_le_bytes(fb[i..i + 4].try_into().unwrap())
+    };
+    // 点 0 在 (0,0)、点 1 在 (32,0)：四角是底色，圆心是各自的点色。
+    for (x0, dot) in [(0usize, DOT_ON), (32, DOT_OFF)] {
+        for (cx, cy) in [(0, 0), (15, 0), (0, 15), (15, 15)] {
+            assert_eq!(px(x0 + cx, cy), word(BG), "corner ({cx},{cy}) of the dot at x={x0} is background");
+        }
+        assert_eq!(px(x0 + 8, 8), word(dot), "center of the dot at x={x0}");
+        assert_eq!(px(x0 + 8, 3), word(dot), "inside the arc, near the top edge");
+        // 面积：按绿通道把每个像素折成点色的覆盖率再求和。
+        let full = dot.g as i32 - BG.g as i32;
+        let mut area = 0f32;
+        for y in 0..16 {
+            for x in 0..16 {
+                let g = (px(x0 + x, y) >> 8) & 0xFF;
+                area += (g as i32 - BG.g as i32) as f32 / full as f32;
+            }
+        }
+        assert!((190.0..=212.0).contains(&area), "dot at x={x0} covers a disc of radius 8 (201), got {area}");
+    }
+    // 点与点之间（x=16..32）什么都没画。
+    assert_eq!(px(24, 8), word(BG), "gap between dots is background");
 }
 
 #[test]
@@ -462,4 +552,96 @@ fn snap_paint_no_throttle_light_viewport() {
     let x0 = page0_x(&ui, &pager);
     assert!(pager.tick(&mut ui, t0 + 16_000_000), "窗内拍（轻域不节流）");
     assert!(page0_x(&ui, &pager) < x0, "轻域窗内拍照常落画");
+}
+
+// —— 重新挂接（vp_w 字段注：视窗变更后需重 attach）的三面 ——
+
+/// 重新挂接把 pager 当新建的处理：页回 0、吸附与拖拽状态清空。attach 建的圆点亮的是
+/// 第 0 个、ox 也归 0，`page()` 必须与屏上一致——此前页号留在旧值：屏上是第 0 页、
+/// `page()` 报旧页，下一次翻页会从第 0 页一步跳到「旧页 + 1」。
+#[test]
+fn reattach_resets_to_a_fresh_pager() {
+    let (mut ui, mut pager, track) = pager3();
+    // 翻到第 2 页并走完吸附：新一组之外，第 0 页的容器在 x = -2×页宽。
+    release_to_page1(&mut pager, &mut ui, track, -600);
+    settle(&mut pager, &mut ui, 1_000);
+    assert!(drag_start(&mut pager, &mut ui, track, 50));
+    assert!(drag_move(&mut pager, &mut ui, track, 20));
+    assert!(drag_end(&mut pager, &mut ui, track, -600));
+    assert_eq!(pager.page(), 2);
+    settle(&mut pager, &mut ui, 2_000);
+    assert_eq!(page0_x(&ui, &pager), -200, "第 2 页在位");
+
+    // 重新挂接：再建一组节点（旧组仍在——由 app 自管），页回 0。
+    let root = ui.root();
+    let track2 = pager.attach(&mut ui, root).unwrap();
+    assert_ne!(track2, track, "再建一组");
+    assert_eq!(pager.page(), 0, "重新挂接后 page() 与屏上一致：第 0 页");
+    assert!(!pager.tick(&mut ui, 3_000), "没有在飞的吸附");
+    ui.layout();
+    assert_eq!(page0_x(&ui, &pager), 0, "新一组的第 0 页在 x = 0");
+
+    // 随后一次翻页只翻一页。
+    release_to_page1(&mut pager, &mut ui, track2, -600);
+    assert_eq!(pager.page(), 1, "从第 0 页翻到第 1 页，不是旧页 + 1");
+    settle(&mut pager, &mut ui, 4_000);
+    assert_eq!(page0_x(&ui, &pager), -100, "第 1 页在位");
+}
+
+/// 吸附在飞时重新挂接：在飞的吸附随之作废，不会再往新一组上落一笔旧轨迹。
+#[test]
+fn reattach_mid_snap_clears_the_flight() {
+    let (mut ui, mut pager, track) = pager3();
+    // 松手：页 1 已裁定、吸附在飞（ox = -30 → -100）。
+    release_to_page1(&mut pager, &mut ui, track, -600);
+    let root = ui.root();
+    let _track2 = pager.attach(&mut ui, root).unwrap();
+    assert_eq!(pager.page(), 0, "重新挂接后页回 0");
+    assert!(!pager.tick(&mut ui, 1_000), "旧吸附不往新一组上落画");
+    ui.layout();
+    assert_eq!(page0_x(&ui, &pager), 0);
+}
+
+/// 重新挂接建树中途满了（NodeFull）：pager 原样不动——仍指着旧的一组，页号与偏移镜像
+/// 不破，在旧组上照常翻页。此前失败的那次已经把页行、页容器换成新一组的半成品，之后
+/// 的翻页判定全按半成品算。
+#[test]
+fn reattach_that_fails_midway_leaves_the_pager_on_the_old_group() {
+    // 这条用 Ui<13>：上面的夹具函数写死了 Ui<64>，Msg 与 tick 在这里直接写。
+    // 根 1 + 首组 8（页行 1 + 页 3 + 圆点行 1 + 圆点 3）= 9 个节点；第二组建到第 5 个
+    // （圆点行）时满。
+    let mut ui = Ui::<13>::new(100, 100);
+    let root = ui.root();
+    let page0_x13 = |ui: &Ui<13>, pager: &SwipePager| ui.bounds(pager.page_node(0).unwrap()).unwrap().x;
+    let mut pager = SwipePager::new(3);
+    let track = pager.attach(&mut ui, root).unwrap();
+    ui.layout();
+    ui.drain_damage();
+    // 速度向翻到第 1 页，走完吸附。
+    assert!(pager.on_msg(&mut ui, &Msg::DragStart { node: track, axis: Axis::X, x: 50, y: 50 }));
+    assert!(pager.on_msg(&mut ui, &Msg::DragMove { node: track, x: 20, y: 50, resampled: false }));
+    assert!(pager.on_msg(&mut ui, &Msg::DragEnd { node: track, vx: -600, vy: 0 }));
+    assert_eq!(pager.page(), 1);
+    assert!(pager.tick(&mut ui, 1_000));
+    assert!(pager.tick(&mut ui, 1_000 + SNAP_DUR_NS));
+    assert!(!pager.tick(&mut ui, 1_000 + SNAP_DUR_NS + 1));
+    assert_eq!(page0_x13(&ui, &pager), -100, "第 1 页在位");
+    let page0_node = pager.page_node(0).unwrap();
+
+    assert_eq!(pager.attach(&mut ui, root), Err(UiError::NodeFull), "第二组建树中途满");
+    assert_eq!(pager.page(), 1, "页号不动");
+    assert_eq!(pager.page_node(0), Some(page0_node), "页容器仍是旧组的那一个");
+
+    // 旧组上照常翻回第 0 页：跟手从旧偏移起算，吸附终点是第 0 页的 x = 0。
+    assert!(
+        pager.on_msg(&mut ui, &Msg::DragStart { node: track, axis: Axis::X, x: 50, y: 50 }),
+        "页域判定仍按旧页行算"
+    );
+    assert!(pager.on_msg(&mut ui, &Msg::DragMove { node: track, x: 80, y: 50, resampled: false }));
+    assert_eq!(page0_x13(&ui, &pager), -70, "跟手：-100 + 30");
+    assert!(pager.on_msg(&mut ui, &Msg::DragEnd { node: track, vx: 600, vy: 0 }));
+    assert_eq!(pager.page(), 0);
+    assert!(pager.tick(&mut ui, 2_000));
+    assert!(pager.tick(&mut ui, 2_000 + SNAP_DUR_NS));
+    assert_eq!(page0_x13(&ui, &pager), 0, "回第 0 页");
 }

@@ -12,18 +12,22 @@
 //! ## 量化律
 //!
 //! - scale = max|v| / 127（全 vec 单 scale——对称域 [-s, s]，i8 覆盖满
-//!   域）；全零 vec scale 取 0（量化全零，距离退化 0，无除零）。
-//! - 量化：q = round(v / scale) 钳 [-127, 127]（round-half-away-from-zero
-//!   手写——core 无 f32::round，`v + 0.5` floor 式对正数、对称处理负数）。
-//! - 距离（非对称）：内积 = scale × Σ(q_i × x_i)（i32 整数内积——128 维
-//!   i8×f32 上界 128×127×3.4e38 溢出？f32 先乘每项再累加保守——改为
-//!   逐项 f32 累积保确定性顺序，与 berry-tensor dot_f32 同纪律）；
-//!   L2² = Σ(x_i − scale·q_i)²（重建域距离——量化误差直入距离）。
+//!   域）。scale 为 0 当且仅当量化全零：全零 vec，或最大分量小到 scale
+//!   下溢成 0（约 8.9e-44 以下）的 vec，都当零向量。
+//! - 量化：q = round(v / max|v| × 127) 钳 [-127, 127]——先除后乘，比值落在
+//!   [-1, 1]；不取倒数（最大分量小于约 3.7e-37 时倒数溢出成无穷）。
+//!   round-half-away-from-zero 手写（core 无 f32::round）。
+//! - 距离（非对称）：内积 = Σ x_i × (scale·q_i)，L2² = Σ(x_i − scale·q_i)²
+//!   （重建域距离——量化误差直入距离）。逐项 f32 顺序累积，与 berry-tensor
+//!   `dot_f32` 同纪律。
 //!
 //! ## 契约纪律
 //!
-//! - 长度失配/越域 = 程序员错误面，`assert!` 即时响（家族分层同
-//!  berry-tensor：输入是已验证的合法索引数据）。
+//! - [`quantize_i8`]（存入侧）是程序员错误面：长度失配、含 NaN 或无穷的
+//!   分量都 `assert!` 即时响——量化域只有实数。
+//! - [`dot_asym`]、[`l2sq_asym`]（查询侧，热路径）返回 [`Result`]：长度
+//!   失配、scale 为负或非有限都拒。查询向量 `x` 的分量不查——查一遍是
+//!   O(n)，热路径付不起；含 NaN 或无穷时结果不保证，由调用方保证有限。
 //! - 确定性：量化与距离全顺序累积，同输入恒同输出——HNSW 建图的可
 //!   复现前提（检索排序 tie-break 的稳定底座）。
 
@@ -49,14 +53,17 @@ impl fmt::Display for VqError {
     }
 }
 
-/// round-half-away-from-zero（core 无 f32::round；|x| 对称处理）。
+/// round-half-away-from-zero（core 无 f32::round；|x| 对称处理）。NaN 原样返回：
+/// `NaN >= 0.0` 与 `NaN < 0.0` 都是假，落进哪个臂里自己调自己都会爆栈。
 fn round_afz(x: f32) -> f32 {
     if x >= 0.0 {
         // 正数：+0.5 截断（[0, 2^23) 精确域——量化幅度域远小，安全）。
         let t = x + 0.5;
         if t >= 8388608.0 { x } else { trunc_bits(t) }
-    } else {
+    } else if x < 0.0 {
         -round_afz(-x)
+    } else {
+        x
     }
 }
 
@@ -77,9 +84,15 @@ fn trunc_bits(x: f32) -> f32 {
 }
 
 /// 库向量 i8 量化（每 vec 单 scale）：`v`/`q` 等长，返回 scale =
-/// max|v| / 127（全零 vec 返 0.0——调用方距离面退化处理，禁负 scale）。
+/// max|v| / 127。scale 为 0 时量化全零（全零向量，或小到 scale 下溢的向量）
+/// ——调用方距离面退化处理，禁负 scale。
+///
+/// # Panics
+///
+/// 长度失配，或 `v` 含 NaN、无穷的分量（量化域只有实数）。
 pub fn quantize_i8(v: &[f32], q: &mut [i8]) -> f32 {
     assert_eq!(v.len(), q.len(), "quantize 长度失配：{} vs {}", v.len(), q.len());
+    assert!(v.iter().all(|x| x.is_finite()), "quantize 含非有限分量（NaN 或无穷）——量化域只有实数");
     let mut amax = 0f32;
     for x in v {
         let a = if *x < 0.0 { -*x } else { *x };
@@ -87,14 +100,16 @@ pub fn quantize_i8(v: &[f32], q: &mut [i8]) -> f32 {
             amax = a;
         }
     }
-    if amax == 0.0 {
+    // 全零向量，或最大分量小到 scale 下溢成 0（约 8.9e-44 以下）：当零向量——scale 为 0 时量化必全零。
+    if amax == 0.0 || amax / 127.0 == 0.0 {
         q.fill(0);
         return 0.0;
     }
     let scale = amax / 127.0;
-    let inv = 127.0 / amax;
     for i in 0..v.len() {
-        let t = round_afz(v[i] * inv);
+        // 先除后乘：比值落在 [-1, 1] 再乘 127。不取倒数——最大分量小于约 3.7e-37 时倒数溢出成无穷，
+        // 每个非零分量都会被钳成 ±127。
+        let t = round_afz(v[i] / amax * 127.0);
         // 钳 [-127, 127]（round 边界幅 127.0 内，钳为确定性保险）。
         let t = if t > 127.0 { 127.0 } else if t < -127.0 { -127.0 } else { t };
         q[i] = t as i8;
@@ -146,6 +161,14 @@ mod tests {
         assert_eq!(round_afz(-1.5), -2.0);
         assert_eq!(round_afz(2.4), 2.0);
         assert_eq!(round_afz(0.0), 0.0);
+    }
+
+    #[test]
+    fn round_afz_passes_non_finite_values_through_without_recursing() {
+        // NaN 的两个比较都是假：落进负臂自己调自己就是爆栈。这里要的是原样返回。
+        assert!(round_afz(f32::NAN).is_nan());
+        assert_eq!(round_afz(f32::INFINITY), f32::INFINITY);
+        assert_eq!(round_afz(f32::NEG_INFINITY), f32::NEG_INFINITY);
     }
 
     #[test]

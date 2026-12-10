@@ -39,74 +39,130 @@ use crate::band::BAND_SLOTS;
 use crate::class::TaskClass;
 use crate::task::Task;
 
-/// per-band pick 计数（索引 = band id = intent 档编码；`class_of_task` 的
-/// Band 臂才有账——unit 任务不入带账，intent 全档账在 [`INTENT_PICKS`]）。
-static BAND_PICKS: [AtomicU64; BAND_SLOTS] = [const { AtomicU64::new(0) }; BAND_SLOTS];
-
-/// per-band 累积运行周期数（CNTVCT cycles——`FairBand::tick` 的 delta 累加；
-/// 换算时长 = rt / `cntfrq()`）。
-static BAND_RUNTIME: [AtomicU64; BAND_SLOTS] = [const { AtomicU64::new(0) }; BAND_SLOTS];
-
-/// per-intent pick 计数槽位数（编码域 0x00..=0x05 + 越域防御余量；键 =
-/// `intent_effective`——§11「intent 即带键」，含 unit 档 0x00 的全体出选）。
+/// per-intent pick 计数槽位数（编码域 0x00..=0x05 + 越域防御余量）。
 const INTENT_SLOTS: usize = 8;
 
-/// per-intent pick 计数（吞吐面：INTERACTIVE vs UTILITY 的出选占比可直接
-/// 读出——06 号「per-intent 吞吐计数」最小兑现）。
-static INTENT_PICKS: [AtomicU64; INTENT_SLOTS] = [const { AtomicU64::new(0) }; INTENT_SLOTS];
+/// **Wave 2DF（CP-14 超支可观测首刀）**：per-band 预算**首越线**计数
+///（`band::consume` 返回 true 的次数——每期至多一次，翻期清零后下期
+/// 再越线再计）。全局单账（非 per-CPU 分片）：越线是**带级事件**而非
+/// 出选/计时热路径，跨核同窗 fetch_add 竞争可忽略（`band.rs::CONSUMED`
+/// 同裁决——系统级观测信号，非 per-CPU 决策输入）。
+static BAND_OVERRUNS: [AtomicU64; BAND_SLOTS] =
+    [const { AtomicU64::new(0) }; BAND_SLOTS];
+
+/// Lock Model #62 Wave 2G：16 核 64B 缓存行隔离的每核调度统计分片。
+/// 每次出选（`note_pick`）与每拍计时（`note_runtime`）只写本核私有缓存行，
+/// 彻底消除多核同选 `UNSPEC`/`INTERACTIVE` 任务时的全局计数器跨核缓存行乒乓。
+const STATS_CPUS: usize = 16;
+
+#[repr(C, align(64))]
+struct CpuSchedStats {
+    band_picks: [AtomicU64; BAND_SLOTS],
+    band_runtime: [AtomicU64; BAND_SLOTS],
+    intent_picks: [AtomicU64; INTENT_SLOTS],
+}
+
+impl CpuSchedStats {
+    const fn new() -> Self {
+        Self {
+            band_picks: [const { AtomicU64::new(0) }; BAND_SLOTS],
+            band_runtime: [const { AtomicU64::new(0) }; BAND_SLOTS],
+            intent_picks: [const { AtomicU64::new(0) }; INTENT_SLOTS],
+        }
+    }
+}
+
+const _: () = assert!(core::mem::align_of::<CpuSchedStats>() == 64);
+
+static CPU_STATS: [CpuSchedStats; STATS_CPUS] = [const { CpuSchedStats::new() }; STATS_CPUS];
+
+#[inline]
+fn stats_cpu() -> usize {
+    hal::smp::cpu_id().min(STATS_CPUS - 1)
+}
 
 /// intent 档名（串口行用；索引 = 档编码——与 `berry_intface` 编码冻结同序）。
 const INTENT_NAMES: [&[u8]; 6] = [
     b"UNSPEC", b"LATCRIT", b"INTERACTIVE", b"UTILITY", b"BACKGROUND", b"MAINT",
 ];
 
-/// pick 记账（`Fair::pick_next_filtered` 出选后调）：intent 全档 +1；
-/// 带任务（`class_of_task` Band 臂）另入 per-band 账。屏蔽窗内调用
-/// （pick 语境）——Relaxed 纯计数。
+/// pick 记账（`Fair::pick_next_filtered` 出选后调）：只写本核私有分片，零跨核乒乓。
 pub(crate) fn note_pick(t: &Task) {
+    let s = &CPU_STATS[stats_cpu()];
     let intent = t.intent_effective as usize;
     if intent < INTENT_SLOTS {
-        INTENT_PICKS[intent].fetch_add(1, Ordering::Relaxed);
+        s.intent_picks[intent].fetch_add(1, Ordering::Relaxed);
     }
     if let TaskClass::Band(fb) = crate::class::class_of_task(t) {
-        // band_id 域 = intent 现役集（< INTENT_SLOTS < BAND_SLOTS），界检防御。
         let b = fb.band_id as usize;
         if b < BAND_SLOTS {
-            BAND_PICKS[b].fetch_add(1, Ordering::Relaxed);
+            s.band_picks[b].fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-/// runtime 记账（`FairBand::tick` 调；`cycles` = 本拍 delta 周期数）。
+/// runtime 记账（`FairBand::tick` 调）：只写本核私有分片，零跨核乒乓。
 pub(crate) fn note_runtime(band: u8, cycles: u64) {
     let b = band as usize;
     if b < BAND_SLOTS {
-        BAND_RUNTIME[b].fetch_add(cycles, Ordering::Relaxed);
+        CPU_STATS[stats_cpu()].band_runtime[b].fetch_add(cycles, Ordering::Relaxed);
     }
 }
 
-/// per-band pick 计数读出口（telemetry/DUMP 消费面预留）。
+/// **Wave 2DF（CP-14 超支可观测首刀）**：per-band 预算**首越线**记账
+/// （`band::consume` 返回 true 时调——每期至多一次；翻期清零后下期
+/// 再越线再计）。带级事件非热路径，全局单账（非 per-CPU 分片）。
+pub(crate) fn note_band_overrun(band: u8) {
+    let b = band as usize;
+    if b < BAND_SLOTS {
+        BAND_OVERRUNS[b].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// per-band 预算首越线累计读出口（`SCHED` 行 `ovr=` 消费面）。
+pub fn band_overruns(band: u8) -> u64 {
+    let b = band as usize;
+    if b < BAND_SLOTS {
+        BAND_OVERRUNS[b].load(Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
+/// per-band pick 计数读出口（聚合 16 核分片）。
 pub fn band_picks(band: u8) -> u64 {
-    if (band as usize) < BAND_SLOTS {
-        BAND_PICKS[band as usize].load(Ordering::Relaxed)
+    let b = band as usize;
+    if b < BAND_SLOTS {
+        CPU_STATS
+            .iter()
+            .map(|s| s.band_picks[b].load(Ordering::Relaxed))
+            .sum()
     } else {
         0
     }
 }
 
-/// per-band 累积 runtime 读出口（CNTVCT 周期数）。
+/// per-band 累积 runtime 读出口（聚合 16 核分片，CNTVCT 周期数）。
 pub fn band_runtime(band: u8) -> u64 {
-    if (band as usize) < BAND_SLOTS {
-        BAND_RUNTIME[band as usize].load(Ordering::Relaxed)
+    let b = band as usize;
+    if b < BAND_SLOTS {
+        CPU_STATS
+            .iter()
+            .map(|s| s.band_runtime[b].load(Ordering::Relaxed))
+            .sum()
     } else {
         0
     }
 }
 
-/// per-intent pick 计数读出口。
+/// per-intent pick 计数读出口（聚合 16 核分片）。
 pub fn intent_picks(intent: u8) -> u64 {
-    if (intent as usize) < INTENT_SLOTS {
-        INTENT_PICKS[intent as usize].load(Ordering::Relaxed)
+    let i = intent as usize;
+    if i < INTENT_SLOTS {
+        CPU_STATS
+            .iter()
+            .map(|s| s.intent_picks[i].load(Ordering::Relaxed))
+            .sum()
     } else {
         0
     }
@@ -173,6 +229,13 @@ pub(crate) fn sched_line_poll() {
             hal::uart_puts(b" rt=");
             hal::uart_put_dec(band_runtime(b));
             hal::uart_puts(b"cy");
+            // Wave 2DF（CP-14 超支可观测首刀）：非零越线账随行
+            //（零值省略——现役常态不带预算，行宽不膨胀）。
+            let o = band_overruns(b);
+            if o > 0 {
+                hal::uart_puts(b" ovr=");
+                hal::uart_put_dec(o);
+            }
         }
         hal::uart_puts(b"\n");
     });

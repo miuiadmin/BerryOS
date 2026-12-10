@@ -37,7 +37,7 @@
 //! console/RX 钉 CPU0（SPI_ROUTES target=0x01）、副核稳态零 UART 写。
 
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::{uart_put_dec, uart_put_hex64, uart_puts};
 
@@ -96,19 +96,22 @@ const _: () = assert!(core::mem::offset_of!(SmpReport, tpidr) == 120);
 pub static mut SMP_SEC_REPORT: SmpReport = zero_report();
 
 /// 心跳 1：副核十项初始化全走完、入 park 前（主核见此才解除静默开始打印）。
+/// Wave 2BE 起按核分槽——多核 bring-up 各自心跳，互不覆写。
 #[no_mangle]
-pub static SMP_HB1: AtomicU64 = AtomicU64::new(0);
+pub static SMP_HB1: [AtomicU64; MAX_CPUS_V2] = [const { AtomicU64::new(0) }; MAX_CPUS_V2];
 /// 心跳 2：副核收到 release、离开 wfe 邮箱后（握手闭环）。
+/// Wave 2BE 起按核分槽——多核 bring-up 各自闭环，互不覆写。
 #[no_mangle]
-pub static SMP_HB2: AtomicU64 = AtomicU64::new(0);
+pub static SMP_HB2: [AtomicU64; MAX_CPUS_V2] = [const { AtomicU64::new(0) }; MAX_CPUS_V2];
 /// release 邮箱（主核 store→dsb sy→sev 门铃序；副核查条件→wfe→醒来重查
 /// 与之配套才构成丢唤醒免疫——store 全局可见性先于事件投递由 DSB 保证，
-/// 见 `smp_bringup` release 段注）。
+/// 见 `smp_bringup` release 段注）。Wave 2BE 起按核分槽。
 #[no_mangle]
-pub static SMP_RELEASE: AtomicU64 = AtomicU64::new(0);
+pub static SMP_RELEASE: [AtomicU64; MAX_CPUS_V2] = [const { AtomicU64::new(0) }; MAX_CPUS_V2];
 /// wfe 返回计数（诊断面：TCG wfe=hint 立返 → 此值高；真机应为小值）。
+/// Wave 2BE 起按核分槽。
 #[no_mangle]
-pub static SMP_SEC_SPINS: AtomicU64 = AtomicU64::new(0);
+pub static SMP_SEC_SPINS: [AtomicU64; MAX_CPUS_V2] = [const { AtomicU64::new(0) }; MAX_CPUS_V2];
 
 /// per-CPU 块（副核 §3.2 ⑩ / 主核 S-2 前置件 2）：TPIDR_EL1 钉本核块地址
 /// ——S-3 起扩为真 per-CPU 区（runqueue/current 指针等）。64 对齐（cache 行
@@ -227,24 +230,20 @@ const _: () = assert!(core::mem::offset_of!(SmpCpu, lockdep_floor) == 125);
 // ≤ 128 帽（align 64），size 断言不变、asm 只钉 0/8/16 不受影响。
 const _: () = assert!(core::mem::offset_of!(SmpCpu, exit_latch) == 126);
 
-/// 副核 per-CPU 块（TPIDR_EL1 由 secondary_entry asm ⑩ 自钉）。
+/// per-CPU 块全域槽（Wave 2AZ 起升 16——`MAX_CPUS_V2` 单源；TPIDR_EL1 由
+/// `cpu0_init` / `secondary_entry` asm ⑩ 自钉到本核槽）。
 #[no_mangle]
-pub static mut SMP_CPU1: SmpCpu = zero_cpu();
-
-/// 主核 per-CPU 块（前置件 2，S-2）：TPIDR_EL1 由 [`cpu0_init`] 自钉——
-/// 单核机型同走（LAST_VCT per-CPU 化不分核数）。
-#[no_mangle]
-pub static mut SMP_CPU0: SmpCpu = zero_cpu();
+pub static mut SMP_CPUS: [SmpCpu; MAX_CPUS_V2] = [const { zero_cpu() }; MAX_CPUS_V2];
 
 /// 主核自钉 per-CPU 块：boot DAIF 屏蔽尾窗、`arm_slice`/`enable_irq` 前调用
-///（首 tick 前必达）。副核同款动作在 secondary_entry asm ⑩——两核各自
-/// TPIDR_EL1 钉各自块。
+///（首 tick 前必达）。副核同款动作在 secondary_entry asm ⑩——各核各自
+/// TPIDR_EL1 钉各自槽（Wave 2AZ/2CC 起全域 32 槽）。
 pub fn cpu0_init() {
     let mpidr: u64;
     // SAFETY: 只读系统寄存器；boot 单线程窗。
     unsafe {
         asm!("mrs {}, mpidr_el1", out(reg) mpidr);
-        let p: *mut SmpCpu = &raw mut SMP_CPU0;
+        let p: *mut SmpCpu = &raw mut SMP_CPUS[0];
         (*p).cpu = 0;
         (*p).mpidr = mpidr;
         (*p).present = 1; // 主核恒在场（无 bring-up 握手）
@@ -331,14 +330,17 @@ pub(crate) fn lockdep_slot() -> Option<(*mut u8, *mut u8, *mut u8)> {
     if base == 0 {
         return None;
     }
-    // SAFETY: 非零即本核钉入的 SmpCpu 地址（boot 期钉、此后不变）；三字段
-    // 本核独占（IRQ 屏蔽窗内单写者）。
-    let c = unsafe { &mut *(base as *mut SmpCpu) };
-    Some((
-        c.lockdep_chain.as_mut_ptr(),
-        &mut c.lockdep_depth,
-        &mut c.lockdep_floor,
-    ))
+    // SAFETY: 非零即本核钉入的 SmpCpu 地址（boot 期钉、此后不变）；使用
+    // `addr_of_mut!` 逐字段投影，绝不物化整块 `&mut SmpCpu`（避免令并存的
+    // `&'static AtomicU8`/`AtomicU32` 借用失效的 Rust 别名 UB）。
+    let base_ptr = base as *mut SmpCpu;
+    unsafe {
+        Some((
+            core::ptr::addr_of_mut!((*base_ptr).lockdep_chain) as *mut u8,
+            core::ptr::addr_of_mut!((*base_ptr).lockdep_depth),
+            core::ptr::addr_of_mut!((*base_ptr).lockdep_floor),
+        ))
+    }
 }
 
 /// 本核逻辑核号（S-2b）：TPIDR_EL1 未装（ktest/boot 早期窗）→ 0（CPU0）。
@@ -367,9 +369,12 @@ pub fn cpu_id() -> usize {
 /// 旧形态结构性不达本块，wedge 比静默跨核腐坏更安全）。分诊按 cpu_id 后
 /// CPU0 槽防御性在位（现调用面 block/exit 两 park 切点均 `cpu_id != 0` 臂
 /// 独占；S-3c 拆锁若开 CPU0 park 面即天然就位，不再改本块）。
+///
+/// Wave 2AY/2CC 起槽宽 = [`MAX_CPUS_V2`]（32）——per-CPU park 帧不再被双核钉死；
+/// 现役 bring-up 只有 CPU1，行为零漂移。
 #[no_mangle]
-pub static mut SMP_SEC_PARK_CTX: [crate::task::TaskContext; 2] =
-    [crate::task::TaskContext::ZERO, crate::task::TaskContext::ZERO];
+pub static mut SMP_SEC_PARK_CTX: [crate::task::TaskContext; MAX_CPUS_V2] =
+    [const { crate::task::TaskContext::ZERO }; MAX_CPUS_V2];
 
 /// 本核 park ctx 槽指针（切换原语消费；block/exit 两 park 切点调用零改）。
 pub fn sec_park_ctx() -> *mut crate::task::TaskContext {
@@ -386,13 +391,23 @@ pub fn sec_park_ctx() -> *mut crate::task::TaskContext {
 /// 低半栈 → 读 IRQ 栈帧 fault → 向量风暴死循环（SP 每轮 `-0x120` 下坠，
 /// tick 永不进——`pre1==t1` 同冻即此死状指纹）。16KiB 同早期栈量级；换栈
 /// 点在 `-> !` 入口（永不 ret），旧低半帧弃置无害。
+///
+/// Wave 2AY/2CC 起按 [`MAX_CPUS_V2`]（32）分槽——每核一枚独立 16KiB 高半栈，
+/// `sec_stack_top()` 按本核 `cpu_id()` 取顶；现役 bring-up 只有 CPU1，行为
+/// 零漂移。
 #[repr(C, align(16))]
 struct SecStackBuf([u8; 16384]);
-static SMP_SEC_STACK: SecStackBuf = SecStackBuf([0; 16384]);
+/// Wave 0 W0-6a 实抓根修：此前声明为不可变 `static` 被编译器放进 `.rodata`，
+/// 启用 EL1 W^X（`.rodata` 只读禁执行）后副核首压栈即触发硬件权限异常。
+/// 改为 `static mut` 使其正确落入可写禁执行的 `.bss` 段。
+static mut SMP_SEC_STACK: [SecStackBuf; MAX_CPUS_V2] =
+    [const { SecStackBuf([0; 16384]) }; MAX_CPUS_V2];
 
-/// 副核高半栈顶（满减栈 = 数组尾）。
+/// 本核高半栈顶（满减栈 = 数组尾）。
 pub fn sec_stack_top() -> usize {
-    (&raw const SMP_SEC_STACK).addr() + 16384
+    // SAFETY: static mut 槽位寻址（本核槽本核独占——secondary_main 入口
+    // 单线程换栈窗，此后本核栈自用；跨核槽只经各自 secondary_main 独占）。
+    unsafe { (&raw const SMP_SEC_STACK[cpu_id()]).addr() + 16384 }
 }
 
 /// 副核参与门（gate，S-2a/S-2b 拆步天然缝）：置位前副核 secondary_main
@@ -411,18 +426,125 @@ pub fn par_enabled() -> bool {
     SMP_PAR.load(core::sync::atomic::Ordering::Acquire) >= 1
 }
 
-/// 每核算力（0..=1023 同构尺度，Linux `scale_capacity` 口径）——S-3b
-/// `Topo::capacity` 填表源（sched::init 调）。QEMU virt 双核同构：恒 1024
-/// 占位；真差异容量（大小核）= EAS 面 v2+（届时按 DTT/ACPI 定形，不在此
-/// 硬编码拓扑）。`cpu` 越界核号返 0（保守——拓扑表外核无算力）。
-pub fn cpu_capacity(_cpu: u32) -> u32 {
-    1024
+/// Scheduler v2.0 最大支持逻辑核数（Per-CPU 动态算力 / 热压力 / 频率缩放表维度）。
+pub const MAX_CPUS_V2: usize = 32;
+
+/// 双缓存行（128B）对齐的 32 核 `AtomicU32` 表（`32 × 4B = 128B`）：
+/// 将只读为主的静态容量、慢速热控压力与高频 AMU/DVFS 频率缩放隔离到各自独立
+/// 缓存行对，消除跨核伪共享。
+#[repr(C, align(64))]
+struct AlignedCpuU32Table([AtomicU32; MAX_CPUS_V2]);
+
+const _: () = assert!(core::mem::size_of::<AlignedCpuU32Table>() == MAX_CPUS_V2 * 4);
+const _: () = assert!(core::mem::align_of::<AlignedCpuU32Table>() == 64);
+
+/// 每核原始架构算力（0..=1024，Q10 尺度；默认全 1024，QEMU 同构双核行为 100% 不变）。
+static CPU_CAP_ORIG: AlignedCpuU32Table =
+    AlignedCpuU32Table([const { AtomicU32::new(1024) }; MAX_CPUS_V2]);
+
+/// 每核热降频压力（0..=1024，Q10 尺度；默认全 0 = 无热降频）。
+static CPU_THERMAL_PRESSURE: AlignedCpuU32Table =
+    AlignedCpuU32Table([const { AtomicU32::new(0) }; MAX_CPUS_V2]);
+
+/// 每核实时频率不变性缩放因子（1..=1024，Q10 尺度；默认全 1024 = 满频）。
+static CPU_FREQ_SCALE: AlignedCpuU32Table =
+    AlignedCpuU32Table([const { AtomicU32::new(1024) }; MAX_CPUS_V2]);
+
+/// 每核原始算力（0..=1024，Linux `scale_capacity` Q10 口径）——S-3b
+/// `Topo::capacity` 填表源与 Scheduler v2.0 EAS 异构算力源。
+/// 默认全核 `1024`（QEMU virt 同构双核零漂移）；`cpu >= MAX_CPUS_V2` 返 `0`
+/// （保守——拓扑表外核无算力）。
+pub fn cpu_capacity(cpu: u32) -> u32 {
+    let idx = cpu as usize;
+    if idx < MAX_CPUS_V2 {
+        CPU_CAP_ORIG.0[idx].load(Ordering::Relaxed)
+    } else {
+        0
+    }
 }
 
-/// SMP 活性（hb2 心跳闭环 = bring-up 成功）：PAR 金丝雀 spawn 门 =
-/// 单核相零漂移自动成立（ncores==2 才 spawn）。
+/// 设置指定核的原始架构算力（钳位至 `0..=1024`；越界核号静默忽略）。
+pub fn set_cpu_capacity(cpu: u32, cap: u32) {
+    let idx = cpu as usize;
+    if idx < MAX_CPUS_V2 {
+        CPU_CAP_ORIG.0[idx].store(cap.min(1024), Ordering::Relaxed);
+    }
+}
+
+/// 设置指定核的当前热降频压力（钳位至 `0..=1024`；越界核号静默忽略）。
+pub fn set_thermal_pressure(cpu: u32, pressure: u32) {
+    let idx = cpu as usize;
+    if idx < MAX_CPUS_V2 {
+        CPU_THERMAL_PRESSURE.0[idx].store(pressure.min(1024), Ordering::Relaxed);
+    }
+}
+
+/// 读取指定核的当前热降频压力（`0..=1024`；越界核号返 `0`）。
+pub fn cpu_thermal_pressure(cpu: u32) -> u32 {
+    let idx = cpu as usize;
+    if idx < MAX_CPUS_V2 {
+        CPU_THERMAL_PRESSURE.0[idx].load(Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
+/// 读取指定核扣除热降频压力后的有效算力：
+/// 域内返回 `cap_orig.saturating_sub(pressure).max(64)`（保底 64 防核完全饿死），
+/// 越界核号返 `0`。
+pub fn cpu_effective_capacity(cpu: u32) -> u32 {
+    let idx = cpu as usize;
+    if idx < MAX_CPUS_V2 {
+        let cap_orig = CPU_CAP_ORIG.0[idx].load(Ordering::Relaxed);
+        if cap_orig == 0 {
+            return 0;
+        }
+        let pressure = CPU_THERMAL_PRESSURE.0[idx].load(Ordering::Relaxed);
+        let floor = if cap_orig < 64 { cap_orig } else { 64 };
+        cap_orig.saturating_sub(pressure).max(floor)
+    } else {
+        0
+    }
+}
+
+/// 设置指定核的实时频率不变性缩放因子（钳位至 `1..=1024`；越界核号静默忽略）。
+pub fn set_freq_scale(cpu: u32, scale: u32) {
+    let idx = cpu as usize;
+    if idx < MAX_CPUS_V2 {
+        CPU_FREQ_SCALE.0[idx].store(scale.clamp(1, 1024), Ordering::Relaxed);
+    }
+}
+
+/// 读取指定核的实时频率不变性缩放因子（`1..=1024`；越界核号返中性标称值 `1024`）。
+pub fn cpu_freq_scale(cpu: u32) -> u32 {
+    let idx = cpu as usize;
+    if idx < MAX_CPUS_V2 {
+        CPU_FREQ_SCALE.0[idx].load(Ordering::Relaxed)
+    } else {
+        1024
+    }
+}
+
+/// SMP 活性（bring-up 闭环 = 至少一枚副核已上线）：PAR 金丝雀 spawn 门 =
+/// 单核相零漂移自动成立（ncores >= 2 才 spawn）。Wave 2BE 起直接读 HAL
+/// 在线核数单源——多核 bring-up 后 `nr_cpus() > 1` 即活性成立。
 pub fn smp_active() -> bool {
-    SMP_HB2.load(core::sync::atomic::Ordering::Acquire) >= 1
+    nr_cpus() > 1
+}
+
+/// Wave 2BB：HAL 在线核数单源（初始 1 = 只有主核；bring-up 成功后由
+/// [`smp_bringup`] 按实际拉起数更新）。调度侧 `Topo::nr_cpus` 从此读 HAL，
+/// 不再自带 `2` 字面量——4/6/8/16/32 核 bring-up 只需改本计数，调度面零改动。
+static SMP_NCPUS: AtomicUsize = AtomicUsize::new(1);
+
+/// 设置在线核数（钳位至 `1..=MAX_CPUS_V2`；调用面 = bring-up 成功路径）。
+pub fn set_nr_cpus(n: usize) {
+    SMP_NCPUS.store(n.clamp(1, MAX_CPUS_V2), Ordering::Release);
+}
+
+/// 读在线核数（`Acquire`——与 bring-up 的 `Release` 写序配套）。
+pub fn nr_cpus() -> usize {
+    SMP_NCPUS.load(Ordering::Acquire)
 }
 
 /// PAR 金丝雀采样（S-2b §5.2 D1——on_irq_tick 锁窗内每 tick 一次；
@@ -439,14 +561,14 @@ pub fn par_sample(cur: usize, is_el0: bool) {
         return; // ktest/早期防御窗：无本核块（PAR 面不可达）
     }
     // SAFETY: 本核块；el0_ticks/last_task/par_witness 本核独占写（tick
-    // 锁窗内），SMP_CPU1.last_task 跨核 volatile 读（对齐 u64 原子无撕裂）。
+    // 锁窗内），SMP_CPUS[1].last_task 跨核 volatile 读（对齐 u64 原子无撕裂）。
     unsafe {
         let my = base as *mut SmpCpu;
         if is_el0 {
             (*my).el0_ticks = (*my).el0_ticks.wrapping_add(1);
             (*my).last_task = cur as u64;
             if (*my).cpu == 0 {
-                let c1_last = (&raw const SMP_CPU1.last_task).read_volatile();
+                let c1_last = (&raw const SMP_CPUS[1].last_task).read_volatile();
                 if c1_last != 0 && c1_last != cur as u64 {
                     (*my).par_witness = 1;
                 }
@@ -464,11 +586,11 @@ pub fn par_sample(cur: usize, is_el0: bool) {
 pub fn par_readout() -> (u64, u64, u64, u64, u64) {
     // SAFETY: 跨核 volatile 读（对齐 u64 原子无撕裂；谓词为下界断言）。
     unsafe {
-        let c0 = (&raw const SMP_CPU0.el0_ticks).read_volatile();
-        let c1 = (&raw const SMP_CPU1.el0_ticks).read_volatile();
-        let w = (&raw const SMP_CPU0.par_witness).read_volatile();
-        let t0 = (&raw const SMP_CPU0.ticks).read_volatile();
-        let t1 = (&raw const SMP_CPU1.ticks).read_volatile();
+        let c0 = (&raw const SMP_CPUS[0].el0_ticks).read_volatile();
+        let c1 = (&raw const SMP_CPUS[1].el0_ticks).read_volatile();
+        let w = (&raw const SMP_CPUS[0].par_witness).read_volatile();
+        let t0 = (&raw const SMP_CPUS[0].ticks).read_volatile();
+        let t1 = (&raw const SMP_CPUS[1].ticks).read_volatile();
         (c0, c1, w, t0, t1)
     }
 }
@@ -479,9 +601,9 @@ pub fn par_readout() -> (u64, u64, u64, u64, u64) {
 pub fn diag_readout() -> (u64, u64, u64) {
     // SAFETY: 跨核 volatile 读（诊断谓词，无需一致快照）。
     unsafe {
-        let p0 = (&raw const SMP_CPU0.ticks_pre).read_volatile();
-        let p1 = (&raw const SMP_CPU1.ticks_pre).read_volatile();
-        let d1 = (&raw const SMP_CPU1.disp_cnt).read_volatile();
+        let p0 = (&raw const SMP_CPUS[0].ticks_pre).read_volatile();
+        let p1 = (&raw const SMP_CPUS[1].ticks_pre).read_volatile();
+        let d1 = (&raw const SMP_CPUS[1].disp_cnt).read_volatile();
         (p0, p1, d1)
     }
 }
@@ -500,7 +622,7 @@ pub fn diag_readout() -> (u64, u64, u64) {
 #[allow(dead_code)]
 pub fn park_due() -> bool {
     // SAFETY: 本核块（调用点在 CPU1 tick 锁窗内）；对齐 u64 volatile 无撕裂。
-    unsafe { ((&raw const SMP_CPU1.ticks).read_volatile() & 3) == 0 }
+    unsafe { ((&raw const SMP_CPUS[1].ticks).read_volatile() & 3) == 0 }
 }
 
 /// 本核 on_irq_tick 计数（on_irq_tick gate 检查后调用——两核都计，per-CPU
@@ -574,10 +696,10 @@ pub fn note_park_cpu() {
 pub fn sw_park_readout() -> (u64, u64, u64, u64) {
     // SAFETY: 跨核 volatile 读（诊断谓词）。
     unsafe {
-        let s0 = (&raw const SMP_CPU0.sw_cnt).read_volatile();
-        let s1 = (&raw const SMP_CPU1.sw_cnt).read_volatile();
-        let p0 = (&raw const SMP_CPU0.park_cnt).read_volatile();
-        let p1 = (&raw const SMP_CPU1.park_cnt).read_volatile();
+        let s0 = (&raw const SMP_CPUS[0].sw_cnt).read_volatile();
+        let s1 = (&raw const SMP_CPUS[1].sw_cnt).read_volatile();
+        let p0 = (&raw const SMP_CPUS[0].park_cnt).read_volatile();
+        let p1 = (&raw const SMP_CPUS[1].park_cnt).read_volatile();
         (s0, s1, p0, p1)
     }
 }
@@ -622,6 +744,7 @@ global_asm!(
     ".type secondary_entry,%function",
     "secondary_entry:",
     "    ldr x27, =0xFFFFFF8000000000",      // x27 = KERNEL_VA_BASE（全程钉住）
+    "    mov x25, x0",                       // x25 = context_id（低 8 位 = 逻辑核号；callee-saved 过 enable_mmu）
     "    ldr x26, =SMP_SEC_REPORT",
     "    sub x26, x26, x27",                 // x26 = 报告区 PA（MMU 前经 PA 写）
     "    stp x0, x1, [x26, #16]",            // 第一时间保存入口 x0..x3
@@ -695,7 +818,12 @@ global_asm!(
     "    str x0, [x26, #72]",
     "    mrs x0, cntfrq_el0",
     "    str x0, [x26, #80]",
-    // ---- ⑥GIC per-CPU：只动本核 GICC（banked），绝不碰 GICD ----
+    // ---- ⑥GIC per-CPU：GICv2 走 banked GICC；GICv3 走系统寄存器（secondary_main）----
+    "    ldr x1, =0x08000004",               // GICD_TYPER
+    "    ldr w0, [x1]",
+    "    ubfx x1, x0, #24, #2",              // bits[25:24]（GICv3 QEMU 恒 0b11）
+    "    cmp x1, #3",
+    "    b.eq .Lsmp_gicv3",
     "    ldr x1, =0x08010000",               // GICC PA
     "    ldr w0, [x1]",                      // CTLR 复位读（期望 0）
     "    str x0, [x26, #88]",
@@ -710,13 +838,22 @@ global_asm!(
     "    ldr x1, =0x08000000",               // GICD PA（只读面）
     "    ldrb w0, [x1, #0x821]",             // ITARGETSR[33]（0x800+33）
     "    str x0, [x26, #112]",
+    "    b .Lsmp_gic_done",
+    ".Lsmp_gicv3:",
+    "    mov x0, #0",                         // v3：GICC 面缺席，报告槽清零
+    "    str x0, [x26, #88]",
+    "    str x0, [x26, #96]",
+    "    str x0, [x26, #104]",
+    "    str x0, [x26, #112]",
+    ".Lsmp_gic_done:",
     // ---- ③开 MMU（表 = 主核 boot 所建、只读消费；寄存器全 per-CPU）----
     "    bl enable_mmu",
     // ---- 高半续行：⑩TPIDR_EL1 = per-CPU 块 ----
     "    ldr x26, =SMP_SEC_REPORT",          // 换 VMA（TTBR1 生效）
-    "    ldr x24, =SMP_CPU1",
-    "    mov x0, #1",
-    "    str x0, [x24]",                     // cpu = 1
+    "    and x23, x25, #0xff",               // x23 = 逻辑核号（context_id 低 8 位）
+    "    ldr x24, =SMP_CPUS",                // per-CPU 块基址（128B/槽）
+    "    add x24, x24, x23, lsl #7",         // x24 = 本核 per-CPU 块地址
+    "    str x23, [x24]",                    // cpu = 逻辑核号
     "    mrs x1, mpidr_el1",
     "    str x1, [x24, #8]",                 // mpidr
     "    msr tpidr_el1, x24",                // TPIDR_EL1 ← per-CPU 块地址
@@ -725,15 +862,18 @@ global_asm!(
     // ---- 心跳 1 → wfe 邮箱 park（先置后查再 wfe：丢失唤醒免疫序）----
     "    dmb ish",
     "    ldr x9, =SMP_HB1",
+    "    add x9, x9, x23, lsl #3",           // 本核心跳 1 槽
     "    mov x0, #1",
     "    str x0, [x9]",
     "    dmb ish",
     ".Lsmp_park:",
     "    ldr x9, =SMP_RELEASE",
+    "    add x9, x9, x23, lsl #3",           // 本核 release 邮箱槽
     "    ldr x0, [x9]",
     "    cbnz x0, .Lsmp_released",
     "    wfe",
     "    ldr x9, =SMP_SEC_SPINS",
+    "    add x9, x9, x23, lsl #3",           // 本核自旋计数槽
     "    ldr x0, [x9]",
     "    add x0, x0, #1",
     "    str x0, [x9]",
@@ -741,6 +881,7 @@ global_asm!(
     ".Lsmp_released:",
     "    dmb ish",
     "    ldr x9, =SMP_HB2",
+    "    add x9, x9, x23, lsl #3",           // 本核心跳 2 槽
     "    mov x0, #1",
     "    str x0, [x9]",
     "    str x0, [x24, #16]",                // per-CPU 块 present=1
@@ -774,16 +915,10 @@ fn cntvct() -> u64 {
     v
 }
 
-fn cntfrq() -> u64 {
-    let v: u64;
-    // SAFETY: 只读系统寄存器。
-    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) v) };
-    v
-}
-
 /// 状态谓词轮询（CNTVCT 截止帽；非竞速——谓词满足即真，到点再验一次即假）。
 fn wait_secs(secs: u64, mut pred: impl FnMut() -> bool) -> bool {
-    let freq = cntfrq();
+    // 取频走 timer::cntfrq（全系统唯一的取频口：寄存器读零的机型上是设备树补值）。
+    let freq = crate::timer::cntfrq();
     let deadline = cntvct().saturating_add(secs.saturating_mul(freq));
     loop {
         if pred() {
@@ -798,44 +933,26 @@ fn wait_secs(secs: u64, mut pred: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// 主核侧 bring-up：CPU_ON → 心跳 → dump → release → hb2 → `SMP ok ncores=2`。
-///
-/// 调用窗口契约：boot DAIF 屏蔽尾窗（全 spawn/回调注册后、`arm_slice`/
-/// `enable_irq` 前）——主核轮询期间静默、无中断、无调度，与副核窗口
-/// 结构性无重叠。
-///
-/// 门（S-1 盒子）：`efi_boot`（EFI/handoff 路的 PSCI conduit 归固件管，
-/// 未实测——跳过）+ 入口 EL==1（默认机型；EL2 机型 HVC 挂死风险见
-/// [`BOOT_EL`] 注）。单核（无 -smp）时 CPU_ON 返回 -2 → 一行降级，boot 继续。
-pub fn smp_bringup(efi_boot: bool) {
-    if efi_boot {
-        uart_puts(b"SMP: skip (EFI handoff boot)\n");
-        return;
-    }
-    let el = boot_el();
-    if el != 1 {
-        uart_puts(b"SMP: skip (boot el=");
-        uart_put_dec(el);
-        uart_puts(b"; HVC conduit = default machine only, S-1 box)\n");
-        return;
-    }
-    // SAFETY: 读链接期定值指针字（高半 .rodata，无副作用）。
-    let entry_pa = unsafe { (&raw const __smp_sec_entry).read_volatile() } as usize;
-    let ctx_id: u64 = 0x5EC0_DEAD_BEEF_0001; // S-0 钉板口径（x0 回显实测面）
+/// 单枚副核 bring-up：CPU_ON → 心跳 1 → dump → release → 心跳 2。
+/// Wave 2BE 起按核分槽——多核 bring-up 逐核调用，报告区复用（hb2 后冻结）。
+/// Wave 2CE 起 target MPIDR 走「16 核/簇」全编码（QEMU virt GICv3 同律：
+/// Aff0 = cpu % 16、Aff1 = cpu / 16——CPU16..31 落第二簇，不再被 Aff0 截断）。
+fn bring_up_one(cpu: usize, entry_pa: usize) -> bool {
+    let ctx_id: u64 = 0x5EC0_DEAD_BEEF_0000 | cpu as u64; // 低 8 位 = 逻辑核号
+    let target_mpidr: u64 = ((cpu / 16) as u64) << 8 | ((cpu % 16) as u64);
     let ret: u64;
-    // CPU_ON 前打点（挂死可定位）；调用后静默直到心跳（UART 单写者纪律）。
-    uart_puts(b"\nSMP: cpu_on entry=");
+    uart_puts(b"\nSMP: cpu_on cpu=");
+    uart_put_dec(cpu as u64);
+    uart_puts(b" entry=");
     uart_put_hex64(entry_pa as u64);
     uart_puts(b"\n");
     unsafe {
         asm!(
             "hvc #0",
             inout("x0") 0xC400_0003u64 => ret,   // PSCI CPU_ON（S-0 钉板 fnid）
-            inout("x1") 0x1u64 => _,             // target MPIDR Aff0=1（S-0 钉板）
-            inout("x2") entry_pa as u64 => _,    // entry PA（.text.boot VMA==PA）
-            inout("x3") ctx_id => _,             // context_id
-            // SMCCC：x4-x17 调用者保存 + x18 平台寄存器（规范允许固件
-            // 不保留——真机 ATF 可改写；不赌实现保留，寄存器套路纪律）
+            inout("x1") target_mpidr => _,         // target MPIDR（Aff1:Aff0 = 16 核/簇）
+            inout("x2") entry_pa as u64 => _,     // entry PA（.text.boot VMA==PA）
+            inout("x3") ctx_id => _,              // context_id（低 8 位 = 逻辑核号）
             out("x4") _, out("x5") _, out("x6") _, out("x7") _,
             out("x8") _, out("x9") _, out("x10") _, out("x11") _,
             out("x12") _, out("x13") _, out("x14") _, out("x15") _,
@@ -843,13 +960,20 @@ pub fn smp_bringup(efi_boot: bool) {
         );
     }
     if ret != 0 {
-        // 单核（默认 -smp 1）常态：PSCI 返回 -2（INVALID_PARAMS——目标核不在）。
-        uart_puts(b"SMP: cpu_on ret=");
-        uart_put_hex64(ret);
-        uart_puts(b" -> single-core, skip\n");
-        return;
+        if cpu == 1 {
+            // 单核（默认 -smp 1）常态：PSCI 返回 -2（目标核不在）。
+            uart_puts(b"SMP: cpu_on ret=");
+            uart_put_hex64(ret);
+            uart_puts(b" -> single-core, skip\n");
+        } else {
+            // 已有副核在跑：后续核缺席即停，不再刷 15 行失败。
+            uart_puts(b"SMP: cpu_on stop at cpu=");
+            uart_put_dec(cpu as u64);
+            uart_puts(b"\n");
+        }
+        return false;
     }
-    if !wait_secs(5, || SMP_HB1.load(Ordering::Acquire) >= 1) {
+    if !wait_secs(5, || SMP_HB1[cpu].load(Ordering::Acquire) >= 1) {
         // 超时也 dump：入口块（entry_el/mpidr/x0..x3）在 EL 分流前已写入——
         // 副核死在半路也能收尸定位死点。
         // SAFETY: 只读副核报告区（副核可能仍在写——值仅作诊断）。
@@ -861,14 +985,16 @@ pub fn smp_bringup(efi_boot: bool) {
         uart_puts(b" x0=");
         uart_put_hex64(r.x0);
         uart_puts(b" spins=");
-        uart_put_hex64(SMP_SEC_SPINS.load(Ordering::Relaxed));
+        uart_put_hex64(SMP_SEC_SPINS[cpu].load(Ordering::Relaxed));
         uart_puts(b"\n");
-        return;
+        return false;
     }
     // 副核已入 wfe park（静默）——dump 报告 + 主控打印窗口。
-    // SAFETY: 副核此后只写 SMP_RELEASE 观察位与 spins 计数，报告区冻结。
+    // SAFETY: 副核此后只写本核 RELEASE 观察位与 spins 计数，报告区冻结。
     let r = unsafe { (&raw const SMP_SEC_REPORT).read_volatile() };
-    uart_puts(b"SMP: sec up el=");
+    uart_puts(b"SMP: sec up cpu=");
+    uart_put_dec(cpu as u64);
+    uart_puts(b" el=");
     uart_put_hex64(r.entry_el);
     uart_puts(b" mpidr=");
     uart_put_hex64(r.mpidr);
@@ -887,110 +1013,189 @@ pub fn smp_bringup(efi_boot: bool) {
     uart_puts(b" tpidr=");
     uart_put_hex64(r.tpidr);
     uart_puts(b"\n");
-    // release：置邮箱 → dsb sy → sev（Arm ARM 门铃序——store 的全局可见性
+    // release：置本核邮箱 → dsb sy → sev（Arm ARM 门铃序——store 的全局可见性
     // 先于事件投递由 DSB 保证；副核侧查条件→wfe→醒来重查，与之配套才构成
     // 丢唤醒免疫）。缺 DSB 时真机存在按次随机的丢唤醒窗口：副核被 SEV 兑换
     // 的一次重查若仍读 0，回 wfe 后事件寄存器已清、全系统再无唤醒源 → 永久
     // 睡死（5s 帽收口 `SMP: FAIL hb2 timeout`）。TCG 的 wfe=hint 立返
     // （副核实际忙轮询 RELEASE）结构性掩蔽此窗——恰因此真机序必须在代码里
     // 修掉，不能靠 CI。
-    SMP_RELEASE.store(1, Ordering::Release);
+    SMP_RELEASE[cpu].store(1, Ordering::Release);
     // SAFETY: 特权指令；EL1。无 nomem/pure 选项 = 有内存副作用，编译器
     // 不将其与上方 store 重排；dsb sy 保证 store 先于 sev 对全系统可见。
     unsafe { asm!("dsb sy", "sev") };
-    if !wait_secs(5, || SMP_HB2.load(Ordering::Acquire) >= 1) {
+    if !wait_secs(5, || SMP_HB2[cpu].load(Ordering::Acquire) >= 1) {
         uart_puts(b"SMP: FAIL hb2 timeout\n");
+        return false;
+    }
+    true
+}
+
+/// 主核侧 bring-up：逐核 CPU_ON → 心跳 → dump → release → hb2 →
+/// `SMP ok ncores=<实际在线核数>`。
+///
+/// 调用窗口契约：boot DAIF 屏蔽尾窗（全 spawn/回调注册后、`arm_slice`/
+/// `enable_irq` 前）——主核轮询期间静默、无中断、无调度，与副核窗口
+/// 结构性无重叠。
+///
+/// 门（S-1 盒子）：`efi_boot`（EFI/handoff 路的 PSCI conduit 归固件管，
+/// 未实测——跳过）+ 入口 EL==1（默认机型；EL2 机型 HVC 挂死风险见
+/// [`BOOT_EL`] 注）。单核（无 -smp）时 CPU_ON 返回 -2 → 一行降级，boot 继续。
+///
+/// `observe`：拉起成功后跑不跑 probe ③ 观察轮（三条 `SGI3 …` 观察行；其中
+/// 「同源双发合并」那一观察，合并时等满两秒才落笔、逐发时计数到 4 即返）。
+/// 调用方传「非生产形」——自检形照旧观察，生产形不为它停两秒。两条功能性探针
+/// （`SGI ok n=`、`SGI2 ok n=`）不受这个开关影响。
+pub fn smp_bringup(efi_boot: bool, observe: bool) {
+    if efi_boot {
+        uart_puts(b"SMP: skip (EFI handoff boot)\n");
         return;
     }
+    let el = boot_el();
+    if el != 1 {
+        uart_puts(b"SMP: skip (boot el=");
+        uart_put_dec(el);
+        uart_puts(b"; HVC conduit = default machine only, S-1 box)\n");
+        return;
+    }
+    // SAFETY: 读链接期定值指针字（高半 .rodata，无副作用）。
+    let entry_pa = unsafe { (&raw const __smp_sec_entry).read_volatile() } as usize;
+    // Wave 2BE/2CE：多核 bring-up 逐核拉起——1..MAX_CPUS_V2（32）逐个 CPU_ON，
+    // 缺席即停；成功数进 HAL 在线核数单源，`SMP ok ncores=` 打实际值。
+    let mut brought_up: usize = 0;
+    for cpu in 1..MAX_CPUS_V2 {
+        if !bring_up_one(cpu, entry_pa) {
+            break;
+        }
+        // 2026-12-09 smp-sched 道巡检： bring-up 成功的副核当即登记进 TLB shootdown
+        // 的目标位图。`tlbshoot::ONLINE_MASK` 缺省只有 `0b11`，此外只在一枚核**自己
+        // 收到过** SGI #2 时才补登自己——没人替 CPU2..15 登记，开机后头一次
+        // `broadcast()` 就只发给 CPU1、等到它的回执就返回去释放页帧，CPU2..15 的
+        // TLB 从没被要求失效。`send_others()` 那一发的回执会替它们补登，但那要等
+        // 某条路径碰巧裸发；掩码广播（生产 `broadcast()`）不经过 `Others`。
+        // 现役双核上 CPU1 恒在缺省掩码里，此行零漂移。
+        crate::tlbshoot::register_cpu_online(cpu);
+        brought_up += 1;
+    }
+    if brought_up == 0 {
+        return;
+    }
+    // Wave 2BB：bring-up 成功 → HAL 在线核数单源真化（1 + 实际拉起数）。
+    set_nr_cpus(1 + brought_up);
     // 状态谓词全过才打标记（4-5a 纪律）：非竞速——两心跳都是内存状态断言。
-    uart_puts(b"SMP ok ncores=2\n");
-    // S-3a probe ①（已实测入册 2026-11-01——母案执行结果区 S-3a 段）：CPU0 →
-    // CPU1 单发 SGI_RESCHEDULE(1)，filter=0b00 List=0b10（bit1=CPU1）。probe ①
-    // 时收端未接分流臂 → 未知源面 loud `irq? id=1` 零代码观测；probe ② 起
-    // trap.rs SGI 消费臂接管（收讫计数，`irq?` 通道退役还给真未知源）。本点
-    // 早于副核 enable_sgi_this_core 也不丢：pending 在 CPU1 bank 锁存、使能即
-    // 投递（实测兑现）。
+    uart_puts(b"SMP ok ncores=");
+    uart_put_dec(nr_cpus() as u64);
+    uart_puts(b"\n");
+    // S-3a probe ①（已实测入册 2026-11-01——母案执行结果区 S-3a 段；Wave 2BH
+    // 起全域化）：CPU0 → 全部在线副核单发 SGI_RESCHEDULE(1)，
+    // filter=0b00 List=bits[1..nr_cpus-1]。probe ① 时收端未接分流臂 →
+    // 未知源面 loud `irq? id=1` 零代码观测；probe ② 起 trap.rs SGI 消费臂
+    // 接管（收讫计数，`irq?` 通道退役还给真未知源）。本点早于副核
+    // enable_sgi_this_core 也不丢：pending 在各副核 bank 锁存、使能即投递
+    // （实测兑现）。
+    let nr_secondaries = (nr_cpus() - 1) as u32;
+    let sgi_before = crate::trap::SGI_SEEN.load(Ordering::Acquire);
+    // bits[1..nr_cpus-1]（GICv2 低 8 位结构性够用；GICv3 另刀走全 16 位）。
+    let sgi_mask: u32 = (((1u32 << nr_secondaries) - 1) << 1) as u32;
     // SAFETY: MMIO 写；boot DAIF 屏蔽窗内（发不等收）。
     unsafe {
-        crate::gic::send_sgi(crate::gic::SGI_RESCHEDULE, crate::gic::SgiTarget::List(0b10))
+        crate::gic::send_sgi(crate::gic::SGI_RESCHEDULE, crate::gic::SgiTarget::List(sgi_mask))
     };
     // S-3a probe ②：收讫状态谓词等待（HB2 同款 wait_secs——非竞速，命中才打
     // 标记；smoke-smp 按相断言 `SGI ok` 恰一次）。超时 = 链断 loud（`SMP: FAIL`
     // 前缀进 smoke 反向快败）；计数装载 Acquire 与 HB2 同款。
-    if wait_secs(3, || crate::trap::SGI_SEEN.load(Ordering::Acquire) >= 1) {
+    if wait_secs(3, || crate::trap::SGI_SEEN.load(Ordering::Acquire) - sgi_before >= nr_secondaries) {
+        let n = crate::trap::SGI_SEEN.load(Ordering::Acquire) - sgi_before;
         uart_puts(b"SGI ok n=");
-        uart_put_dec(crate::trap::SGI_SEEN.load(Ordering::Acquire) as u64);
+        uart_put_dec(n as u64);
         uart_puts(b"\n");
     } else {
         uart_puts(b"SMP: FAIL sgi timeout\n");
     }
-    // S-3a probe ③：形态 + pending 合并语义观测（观察轮——实测入母案后 SGI
-    // 观测面收官；`SGI3` 前缀与 `SGI ok`/`SMP: FAIL` 断言面零碰撞，观察行
-    // 不进 smoke 断言）。bringup 全程 boot DAIF 屏蔽（main.rs 装载序：全
-    // spawn/回调注册后、arm_slice/enable_irq 前）。
-    //
-    // 观测 1——Others(0b01)：除己外全体 = CPU1（双核上应与 List(0b10)
-    // 同效）。SAFETY: MMIO 写；DAIF 屏蔽窗内（发不等收）。
-    unsafe {
-        crate::gic::send_sgi(crate::gic::SGI_RESCHEDULE, crate::gic::SgiTarget::Others)
-    };
-    if wait_secs(3, || crate::trap::SGI_SEEN.load(Ordering::Acquire) >= 2) {
-        uart_puts(b"SGI3 others ok n=");
-        uart_put_dec(crate::trap::SGI_SEEN.load(Ordering::Acquire) as u64);
-        uart_puts(b"\n");
-    } else {
-        uart_puts(b"SGI3 others timeout\n");
-    }
-    // 观测 2——同源双发合并：背靠背两发不等首投递。GICv2 同源 SGI 共享一个
-    // pending 位 → 次发合并（计数 +1）；实测可能 n=3（合并）/n=4（逐发竞速
-    // 胜出）——观察不定论，实测入册（S-0 纪律）。相邻 MMIO 写间隔远小于
-    // CPU1 唤醒+ack 延迟 → 合并应结构性成立；2s 稳定窗兜底区分合并/逐发。
-    // SAFETY: MMIO 写 ×2；DAIF 屏蔽窗内。
-    unsafe {
-        crate::gic::send_sgi(crate::gic::SGI_RESCHEDULE, crate::gic::SgiTarget::List(0b10));
-        crate::gic::send_sgi(crate::gic::SGI_RESCHEDULE, crate::gic::SgiTarget::List(0b10));
-    }
-    if wait_secs(3, || crate::trap::SGI_SEEN.load(Ordering::Acquire) >= 3) {
-        let merged = !wait_secs(2, || crate::trap::SGI_SEEN.load(Ordering::Acquire) >= 4);
-        uart_puts(b"SGI3 merge ok n=");
-        uart_put_dec(crate::trap::SGI_SEEN.load(Ordering::Acquire) as u64);
-        if merged {
-            uart_puts(b" merged");
+    // 观察轮开关（2026-12-01 第四轮）：下面三条 `SGI3 …` 观察行里，「同源双发合并」那一观察
+    // 为区分合并与逐发，合并时等满两秒才落笔（逐发时计数到 4 即返）——落在合并那一支的双核
+    // 靴因此在拉起这一步慢两秒。观察行不进任何冒烟断言（smoke-smp 只认 `SMP ok ncores=2`、
+    // `SGI ok n=`、`SGI2 ok n=`），生产形（`noktest` 在席，由调用方传 observe=false）不做；
+    // 自检形照旧全量观察。两条功能性探针（收讫、TLB 射击回执）留在开关之外：链断时仍是
+    // 三秒帽的响亮失败。
+    if observe {
+        // S-3a probe ③：形态 + pending 合并语义观测（观察轮——实测入母案后 SGI
+        // 观测面收官；`SGI3` 前缀与 `SGI ok`/`SMP: FAIL` 断言面零碰撞，观察行
+        // 不进 smoke 断言）。bringup 全程 boot DAIF 屏蔽（main.rs 装载序：全
+        // spawn/回调注册后、arm_slice/enable_irq 前）。
+        //
+        // 观测 1——Others(0b01)：除己外全体 = 全部在线副核。SAFETY: MMIO 写；
+        // DAIF 屏蔽窗内（发不等收）。
+        let before_others = crate::trap::SGI_SEEN.load(Ordering::Acquire);
+        unsafe {
+            crate::gic::send_sgi(crate::gic::SGI_RESCHEDULE, crate::gic::SgiTarget::Others)
+        };
+        if wait_secs(3, || crate::trap::SGI_SEEN.load(Ordering::Acquire) - before_others >= nr_secondaries) {
+            let n = crate::trap::SGI_SEEN.load(Ordering::Acquire) - before_others;
+            uart_puts(b"SGI3 others ok n=");
+            uart_put_dec(n as u64);
+            uart_puts(b"\n");
+        } else {
+            uart_puts(b"SGI3 others timeout\n");
         }
+        // 观测 2——同源双发合并：背靠背两发不等首投递。GICv2 同源 SGI 共享一个
+        // pending 位 → 次发合并（计数 +1）；实测可能 delta=n（合并）/delta=2n
+        // （逐发竞速胜出）——观察不定论，实测入册（S-0 纪律）。相邻 MMIO 写
+        // 间隔远小于副核唤醒+ack 延迟 → 合并应结构性成立；2s 稳定窗兜底区分
+        // 合并/逐发。SAFETY: MMIO 写 ×2；DAIF 屏蔽窗内。
+        let before_merge = crate::trap::SGI_SEEN.load(Ordering::Acquire);
+        unsafe {
+            crate::gic::send_sgi(crate::gic::SGI_RESCHEDULE, crate::gic::SgiTarget::List(sgi_mask));
+            crate::gic::send_sgi(crate::gic::SGI_RESCHEDULE, crate::gic::SgiTarget::List(sgi_mask));
+        }
+        if wait_secs(3, || crate::trap::SGI_SEEN.load(Ordering::Acquire) - before_merge >= nr_secondaries) {
+            let delta = crate::trap::SGI_SEEN.load(Ordering::Acquire) - before_merge;
+            let merged = delta < 2 * nr_secondaries;
+            uart_puts(b"SGI3 merge ok n=");
+            uart_put_dec(delta as u64);
+            if merged {
+                uart_puts(b" merged");
+            }
+            uart_puts(b"\n");
+        } else {
+            uart_puts(b"SGI3 merge timeout\n");
+        }
+        // 观测 3——Self(0b10)：仅发送核自身。CPU0 屏蔽窗内发送 → 不投递、
+        // pending 锁存本核 bank（ISPENDR0 直读自证）；boot 尾 enable_irq 后才
+        // 投递。「先发后解蔽不丢」发端版，与 probe ① 收端版互补。首跑实测
+        // pending=0（≠预期 1）——补 seen/daif_i 观测位定谳：seen=4 → 未投递
+        // 且未锁存（Self filter 路径疑点）；seen=5/daif_i=1 → 窗内被解蔽、
+        // 即发即消费。
+        // SAFETY: MMIO 写；DAIF 屏蔽窗内。
+        unsafe {
+            crate::gic::send_sgi(crate::gic::SGI_RESCHEDULE, crate::gic::SgiTarget::Self_)
+        };
+        uart_puts(b"SGI3 self ok pending=");
+        uart_put_dec(
+            crate::gic::sgi_pending_this_core(crate::gic::SGI_RESCHEDULE as usize) as u64,
+        );
+        uart_puts(b" seen=");
+        uart_put_dec(crate::trap::SGI_SEEN.load(Ordering::Acquire) as u64);
+        uart_puts(b" daif_i=");
+        uart_put_dec(crate::kern_lock::irq_enabled() as u64);
         uart_puts(b"\n");
-    } else {
-        uart_puts(b"SGI3 merge timeout\n");
     }
-    // 观测 3——Self(0b10)：仅发送核自身。CPU0 屏蔽窗内发送 → 不投递、
-    // pending 锁存本核 bank（ISPENDR0 直读自证）；boot 尾 enable_irq 后才
-    // 投递。「先发后解蔽不丢」发端版，与 probe ① 收端版互补。首跑实测
-    // pending=0（≠预期 1）——补 seen/daif_i 观测位定谳：seen=4 → 未投递
-    // 且未锁存（Self filter 路径疑点）；seen=5/daif_i=1 → 窗内被解蔽、
-    // 即发即消费。
-    // SAFETY: MMIO 写；DAIF 屏蔽窗内。
-    unsafe {
-        crate::gic::send_sgi(crate::gic::SGI_RESCHEDULE, crate::gic::SgiTarget::Self_)
-    };
-    uart_puts(b"SGI3 self ok pending=");
-    uart_put_dec(
-        crate::gic::sgi_pending_this_core(crate::gic::SGI_RESCHEDULE as usize) as u64,
-    );
-    uart_puts(b" seen=");
-    uart_put_dec(crate::trap::SGI_SEEN.load(Ordering::Acquire) as u64);
-    uart_puts(b" daif_i=");
-    uart_put_dec(crate::kern_lock::irq_enabled() as u64);
-    uart_puts(b"\n");
-    // S-4 4-1 probe ④：TLB shootdown 回执链——裸发 SGI #2 Others（probe 专用
-    // 无闩形态；生产面 = broadcast() 闩 + dispatch 尾等待，4-2 接线）→ CPU1
-    // handler 全量本地失效 + 回执计数。等待 = wait_secs 内存状态谓词（4-5a
-    // 非竞速纪律）——boot DAIF 屏蔽窗内不依赖本核 IRQ 开，CPU1 handler 侧
-    // 置位。`SGI2 ok n=` 恰一次 = smoke-smp 裸相断言源（S-4 §2 4-1 验收）。
+    // S-4 4-1 probe ④：TLB shootdown 回执链——给在线副核置起请求后裸发 SGI #2 Others
+    // （probe 专用无闩形态；生产面 = broadcast() 闩 + dispatch 尾等待，4-2 接线）→ 全部
+    // 在线副核 handler 全量本地失效 + 回执计数。等待 = wait_secs 内存状态谓词（4-5a
+    // 非竞速纪律）——boot DAIF 屏蔽窗内不依赖本核 IRQ 开，副核 handler 侧置位。
+    // `SGI2 ok n=` 恰一次 = smoke-smp 裸相断言源（S-4 §2 4-1 验收；Wave 2BH 起全域化——
+    // 副核面从 CPU1 单核扩为 1..nr_cpus-1；2026-12-08 起收端只认在席请求，须先置再发）。
     {
-        let base = crate::tlbshoot::ack_count(1);
-        crate::tlbshoot::send_others();
-        if wait_secs(3, || crate::tlbshoot::ack_count(1) > base) {
+        let acks_of_online = |n: usize| -> u32 {
+            (1..n).fold(0u32, |acc, c| acc.wrapping_add(crate::tlbshoot::ack_count(c)))
+        };
+        let base = acks_of_online(nr_cpus());
+        crate::tlbshoot::probe_shoot_others();
+        if wait_secs(3, || acks_of_online(nr_cpus()) >= base + nr_secondaries) {
+            let n = acks_of_online(nr_cpus()) - base;
             uart_puts(b"SGI2 ok n=");
-            uart_put_dec((crate::tlbshoot::ack_count(1) - base) as u64);
+            uart_put_dec(n as u64);
             uart_puts(b"\n");
         } else {
             uart_puts(b"SMP: FAIL sgi2 timeout\n");

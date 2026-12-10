@@ -14,6 +14,8 @@
 #     本表文件序仅为对读 justfile 旧块的 diff 友好，无语义。
 #   - `--split 32`（A1-3b 在册单卷帽）与出档路径 rootfs.cpio 留在配方
 #     ——本表只管条目映射（任务书最小侵入面）。
+#   - 符号链接行（可选 `[symlinks]` 节，uubox 多入口刀）：`"归档内名" = "目标路径"`——
+#     目标是归档内路径，相对路径相对链接所在目录、绝对路径从归档根起；名在两表间唯一。
 #   - schema：version = 1（u32，add-only——V12 schema=1 同先例）；未知
 #     顶层键/坏条目名/坏路径 mkcpio --manifest 一律 loud 拒（berry-manifest
 #     未知键硬拒同纪律）。
@@ -60,22 +62,13 @@ version = 1
 "bin/berry-verify" = "cargo-target/aarch64-unknown-none/release/berry-verify"
 "bin/berryctl" = "cargo-target/aarch64-unknown-linux-musl/release/berryctl"
 "bin/bsh" = "cargo-target/aarch64-unknown-linux-musl/release/bsh"
-"bin/cat" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/cat"
-"bin/cp" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/cp"
-"bin/cut" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/cut"
-"bin/date" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/date"
 # devmgr v1（驱动子系统研究报告 §4.2 交付 1.1 最小先行版）：MMIO 槽枚举
 # + 驱动匹配 + 服务状态报告。svcmgr 拉起链零触碰（cpio_find 点名制不识
 # 即零扰动——v1 由授窗拉起者/后续接线刀消费）；bsh 手跑无 MMIO 窗不适用
 # （窗契约 = vprobe 同款 SpawnSpec::mmio_vmo 授能）。
 "bin/devmgr" = "cargo-target/aarch64-unknown-linux-musl/release/devmgr"
-"bin/df" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/df"
-"bin/du" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/du"
 "bin/dpgx" = "cargo-target/aarch64-unknown-linux-musl/release/dpgx"
-"bin/echo" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/echo"
-"bin/env" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/env"
 "bin/fail" = "cargo-target/aarch64-unknown-linux-musl/release/fail"
-"bin/false" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/false"
 "bin/find" = "cargo-target/aarch64-unknown-linux-musl/release/find"
 "bin/fsmgr" = "cargo-target/aarch64-unknown-linux-musl/release/fsmgr"
 "bin/gfxdemo" = "cargo-target/aarch64-unknown-linux-musl/release/gfxdemo"
@@ -84,29 +77,59 @@ version = 1
 "bin/gui-wmd" = "cargo-target/aarch64-unknown-linux-musl/release/gui-wmd"
 "bin/guifbd" = "cargo-target/aarch64-unknown-linux-musl/release/guifbd"
 "bin/hello" = "cargo-target/aarch64-unknown-none/release/hello"
-"bin/head" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/head"
 "bin/hexyl" = "cargo-target/aarch64-unknown-linux-musl/release/hexyl"
-"bin/ls" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/ls"
-"bin/mkdir" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/mkdir"
-"bin/mv" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/mv"
 "bin/netprobe" = "cargo-target/aarch64-unknown-linux-musl/release/netprobe"
 "bin/policydemo" = "cargo-target/aarch64-unknown-none/release/policydemo"
 "bin/ps" = "cargo-target/aarch64-unknown-linux-musl/release/ps"
-"bin/pwd" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/pwd"
-"bin/rm" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/rm"
-"bin/rmdir" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/rmdir"
 "bin/sigchild" = "cargo-target/aarch64-unknown-linux-musl/release/sigchild"
 "bin/simbattery" = "cargo-target/aarch64-unknown-linux-musl/release/simbattery"
-"bin/sort" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/sort"
 "bin/stdhello" = "cargo-target/aarch64-unknown-linux-musl/release/stdhello"
-"bin/tail" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/tail"
-"bin/touch" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/touch"
-"bin/tr" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/tr"
-"bin/true" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/true"
-"bin/uniq" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/uniq"
+"bin/uubox" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/uubox"
 "bin/vblk" = "../drivers/cargo-target/aarch64-unknown-linux-musl/release/vblk"
 "bin/vnet" = "../drivers/cargo-target/aarch64-unknown-linux-musl/release/vnet"
 "bin/vprobe" = "../drivers/cargo-target/aarch64-unknown-linux-musl/release/vprobe"
-"bin/wc" = "bins/uu/cargo-target/aarch64-unknown-linux-musl/release/wc"
 "bin/which" = "cargo-target/aarch64-unknown-linux-musl/release/which"
 "selftest/APPTOMB.bap" = "userbins/app/APPTOMB.bap"
+
+# 系统字库（规则 17 的「系统字体单源」：应用不得自带字体表）：主字库加三份回落字库，共四份
+# （gfx 总体设计第四节第 4 条）。现在只有主字库进图形进程——svcmgr 第一次拉起图形进程时把它
+# 拷进一枚常驻的 VMO，之后每次拉起按只读档映射进子进程，物理页全系统一份
+# （user/bins/svcmgr/src/fontgift.rs）；三份回落字库在系统盘里，等字体回落链接线。
+# 生成：tools/genvectorfont.py（主字库）、tools/genfontfallback.py（回落字库）。
+"font/BerrySansSC-Regular.otf" = "berry-gfx/fonts/BerrySansSC-Regular.otf"
+"font/NotoSans-Fallback-Regular.ttf" = "berry-gfx/fonts/NotoSans-Fallback-Regular.ttf"
+"font/NotoSansArabic-Regular.ttf" = "berry-gfx/fonts/NotoSansArabic-Regular.ttf"
+"font/NotoSansHebrew-Regular.ttf" = "berry-gfx/fonts/NotoSansHebrew-Regular.ttf"
+# 系统符号包（全系统一份的界面符号）：接在字库后面装进同一枚只读 VMO，界面库按图标号与请求尺寸
+# 取蒙版（user/berry-ui/src/symbols.rs）。生成：tools/gensymbols.py，矢量源 user/berry-ui/symbols/svg/。
+"symbols/BerrySymbols-Regular.bin" = "berry-ui/symbols/BerrySymbols-Regular.bin"
+
+# 多入口盒的命令名（uubox 多入口刀，2026-12-03）：`bin/ls`、`bin/cp`……是指向 `bin/uubox` 的
+# POSIX 符号链接条目——归档里每条只占一页、数据 = 目标路径。berry-exec `cpio_find` 跟随链接
+# 回终点 ELF，argv[0] 仍是链接名（uubox 按 argv[0] 末段选入口）。mkcpio 构建期校验：目标
+# 词法合法、≤ 8 跳落到 [entries] 的真条目（悬空/成环 loud 拒）；tlsscan 再验一遍终点是 ELF。
+# 加命令 = box/Cargo.toml 加依赖 + box/src/main.rs 的 applets! 表加一行 + 本表加一条链接。
+[symlinks]
+"bin/cat" = "uubox"
+"bin/cp" = "uubox"
+"bin/cut" = "uubox"
+"bin/date" = "uubox"
+"bin/df" = "uubox"
+"bin/du" = "uubox"
+"bin/echo" = "uubox"
+"bin/env" = "uubox"
+"bin/false" = "uubox"
+"bin/head" = "uubox"
+"bin/ls" = "uubox"
+"bin/mkdir" = "uubox"
+"bin/mv" = "uubox"
+"bin/pwd" = "uubox"
+"bin/rm" = "uubox"
+"bin/rmdir" = "uubox"
+"bin/sort" = "uubox"
+"bin/tail" = "uubox"
+"bin/touch" = "uubox"
+"bin/tr" = "uubox"
+"bin/true" = "uubox"
+"bin/uniq" = "uubox"
+"bin/wc" = "uubox"

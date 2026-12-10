@@ -7,6 +7,10 @@ name = "berry-argv"
 version = "0.2.0"
 
 [[package]]
+name = "berry-dtbface"
+version = "0.2.0"
+
+[[package]]
 name = "berry-exec"
 version = "0.2.0"
 dependencies = [
@@ -96,6 +100,10 @@ name = "berry-telface"
 version = "0.2.0"
 
 [[package]]
+name = "berry-tierface"
+version = "0.2.0"
+
+[[package]]
 name = "berry-tls"
 version = "0.2.0"
 
@@ -108,6 +116,7 @@ name = "berry-virtio"
 version = "0.2.0"
 dependencies = [
  "berry-gpuproto",
+ "berry-tierface",
 ]
 
 [[package]]
@@ -121,6 +130,7 @@ dependencies = [
 name = "devmgr"
 version = "0.2.0"
 dependencies = [
+ "berry-dtbface",
  "berry-exec",
  "berry-libc",
  "berry-psproto",

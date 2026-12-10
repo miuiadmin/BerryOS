@@ -23,6 +23,13 @@ name = "berry-billface"
 version = "0.2.0"
 
 [[package]]
+name = "berry-bootprogress"
+version = "0.1.0"
+dependencies = [
+ "berry-splashlogo",
+]
+
+[[package]]
 name = "berry-bpface"
 version = "0.2.0"
 dependencies = [
@@ -32,6 +39,16 @@ dependencies = [
 [[package]]
 name = "berry-chanface"
 version = "0.2.0"
+dependencies = [
+ "berry-evface",
+]
+
+[[package]]
+name = "berry-clfface"
+version = "0.2.0"
+dependencies = [
+ "berry-intface",
+]
 
 [[package]]
 name = "berry-dmface"
@@ -64,10 +81,6 @@ name = "berry-evface"
 version = "0.2.0"
 
 [[package]]
-name = "berry-fbcon"
-version = "0.2.0"
-
-[[package]]
 name = "berry-frzface"
 version = "0.2.0"
 dependencies = [
@@ -83,12 +96,14 @@ name = "berry-hal-aarch64"
 version = "0.2.0"
 dependencies = [
  "berry-asidface",
+ "berry-dtbface",
  "berry-fwcfgface",
  "berry-lkface",
  "berry-memface",
  "berry-numface",
  "berry-psface",
  "berry-svcface",
+ "berry-telface",
  "berry-tickface",
  "berry-trapface",
  "berry-wakeface",
@@ -131,13 +146,13 @@ version = "0.2.0"
 dependencies = [
  "berry-aokface",
  "berry-billface",
+ "berry-bootprogress",
  "berry-bpface",
  "berry-chanface",
  "berry-dmface",
  "berry-dpgface",
  "berry-dtbface",
  "berry-evface",
- "berry-fbcon",
  "berry-hal-aarch64",
  "berry-hdlface",
  "berry-heapface",
@@ -148,6 +163,7 @@ dependencies = [
  "berry-mm",
  "berry-piface",
  "berry-polface",
+ "berry-reapface",
  "berry-rootface",
  "berry-safeck",
  "berry-sched",
@@ -173,11 +189,19 @@ name = "berry-mm"
 version = "0.2.0"
 dependencies = [
  "berry-asidface",
+ "berry-tierface",
 ]
 
 [[package]]
 name = "berry-numface"
 version = "0.2.0"
+
+[[package]]
+name = "berry-peltface"
+version = "0.2.0"
+dependencies = [
+ "berry-emface",
+]
 
 [[package]]
 name = "berry-piface"
@@ -194,11 +218,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "berry-progface"
+version = "0.2.0"
+
+[[package]]
 name = "berry-psface"
 version = "0.2.0"
 dependencies = [
  "berry-psface",
 ]
+
+[[package]]
+name = "berry-reapface"
+version = "0.2.0"
 
 [[package]]
 name = "berry-ringface"
@@ -221,6 +253,7 @@ version = "0.2.0"
 dependencies = [
  "berry-balface",
  "berry-bandface",
+ "berry-clfface",
  "berry-em",
  "berry-emface",
  "berry-frzface",
@@ -228,16 +261,30 @@ dependencies = [
  "berry-hdrface",
  "berry-intface",
  "berry-iprofile",
+ "berry-peltface",
  "berry-polface",
+ "berry-reapface",
  "berry-ringface",
  "berry-sliceface",
  "berry-tickface",
+ "berry-tierface",
  "berry-wqmatch",
 ]
 
 [[package]]
 name = "berry-sliceface"
 version = "0.2.0"
+
+[[package]]
+name = "berry-soc-qcom-sdm660"
+version = "0.2.0"
+dependencies = [
+ "berry-dtbface",
+]
+
+[[package]]
+name = "berry-splashlogo"
+version = "0.1.0"
 
 [[package]]
 name = "berry-susface"
@@ -253,6 +300,10 @@ version = "0.2.0"
 
 [[package]]
 name = "berry-tickface"
+version = "0.2.0"
+
+[[package]]
+name = "berry-tierface"
 version = "0.2.0"
 
 [[package]]

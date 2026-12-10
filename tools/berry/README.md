@@ -25,7 +25,7 @@ just berry doctor         # QEMU / 固件 / 镜像 / accel / fw_cfg 键注入报
 just berry home           # 打印 run 目录/数据盘/vars 持久位根（BERRY_HOME 覆写与 Windows 分支单源在此，justfile 消费）
 ```
 
-fw_cfg 具名键（`opt/berry/*`）的单源键表在 `tools/fwcfg-keys.toml`（28 键：形态/注入方/消费方/极性），改键先改表再动代码，`bash tools/fwcfg-check.sh` 对拍两侧零漂移。`berry run/shot/device start --json` 的输出含 `data_disk` 字段（null=无盘，与 doctor 的 data_disk 块同源 `qemu.rs data_disk_plan`）。
+fw_cfg 具名键（`opt/berry/*`）的单源键表在 `tools/fwcfg-keys.toml`（形态/注入方/消费方/极性；个数以 `bash tools/fwcfg-check.sh` 的输出为准），改键先改表再动代码，`bash tools/fwcfg-check.sh` 对拍两侧零漂移。`berry run/shot/device start --json` 的输出含 `data_disk` 字段（null=无盘，与 doctor 的 data_disk 块同源 `qemu.rs data_disk_plan`）。
 
 `tools/berry` 是独立 workspace；根 `.cargo/config.toml` 把 `build.target` 锁成
 `aarch64-unknown-none`，所以必须走 `just berry-build`（或显式 `--target`）。宿主依赖
@@ -122,6 +122,8 @@ VNC 第十波·LAN 远程桌面（2026-11-15 落）：`vnc web --lan` 把网页�
 GUI 家族 noktest 注入（2026-11-15 落，六波 owner 裁决提前实现）：`berry shell`/`device start`/`host` 的 QEMU 参数默认注入 `opt/berry/noktest=1`——GUI 启动形态按生产 boot 走（内核跳过 ktest/bench 开发自测，省分钟级开机）；`berry run`/`berry shot` 冒烟路径**不注**（ktest 逐行输出仍是冒烟断言面，语义零漂移）。诊断要真跑内核自测时用 `berry run` 或 `BERRY_QEMU` 直跑。
 
 VNC 第十一波·解冻收尾 + TLS×LAN（2026-11-15 落）：两件。①TLS run 的 `--lan` 形态兑现（wave10 重启条件销账）——页面维持明文 http 0.0.0.0 单口（URL/QR/文本输出与明文 `--lan` 逐字节同构，手机侧零新墙），只有 `/ws` 代理的**上游腿**以严格校验的 rustls 客户端连 QEMU 环回 wss（安全语义与 `vnc check` 一致：证书目录 `--ca <dir>` 显式 > run meta `vnc_tls` 自动推 > rc=2 带 `vnc certs` hint；`--insecure` 逃生门跳过校验并打一次性警告，与 `--ca` 互斥 rc=2；坏 CA 时服务正常起、上游握手失败 stderr 有声、页面转错误态）；JSON `lan` 对象增 `upstream: ws|wss` 单键。LAN 腿暴露面与明文 `--lan` 同构——明文 http 页 + VNC DES 端到端，TLS 只加在 berry→QEMU 环回腿，不宣称「LAN 加密」。②内部机制退役：wave1 冻结期的 LAUNCH/LAUNCH_STICKY 进程级覆盖删除，`--vnc` 五旗标改 `Device::start` 直参（shell→`window::run`→`Device::start`，RES 菜单/ROTATE 同进程重启显式重传）——CLI 用户面零变化（旗标/env/输出全照旧）。附窗口工具栏新增第六键 WEB：点击后台起 `berry vnc web --open` 并自动开浏览器（明文 run 环回 URL、TLS run 自动落 https 双口环回形态；再点幂等拒，换分辨率/旋转后需重点、退出窗口即收）；check-appdir.sh 的 TPN 检查补钉 `qrcodegen 1.8` 行。
+
+网页控制条的导航键按钮改按客机自报的键位点（2026-12-04 落）：`berry.js` 的返回、多任务、主页三键原按一张写死的五键导航条坐标表在画布上合成点击——屏上导航条 2026-11-16 改成三键后表没有跟着挪，返回点到键左边的墙上、多任务点进返回键的命中区。现在启动器首帧呈现后在串口打一行 `launcher: navgeom w= h= back=x,y home=x,y recents=x,y`，网页服务加只读的 `GET /api/navgeom`（取本次运行串口日志里的最后一行；不要口令、不查 Host——只读、无密），页面连上即取、按键时没取到再取，拿不到退按朝向的兜底表；屏上没有旋转键，那个按钮撤掉。
 
 真实客户端矩阵（QEMU 11.0.3 + macOS 实测）：
 
@@ -264,3 +266,20 @@ just berry-smoke          # 仓库根；需要 out/berryos.img
 just berry-vnc-smoke      # 明文 VNC 面 CLI 冒烟
 just berry-vnc-tls-smoke  # TLS/VeNCrypt 面 CLI 冒烟（certs→TLS run→status→check 四路+互斥）
 ```
+
+## 云桌面常驻服务
+
+`tools/berry/cloud-desktop.sh` 把「一台设备加一个 LAN 单口网页桌面」做成常驻服务：进程挂在 launchd 下（登录即起、崩了重拉、不随哪个终端或哪个 agent 会话退出），端口、口令、数据盘、变量盘都固定，存下来的链接一直能用。
+
+```bash
+tools/berry/cloud-desktop.sh install --repo <仓根> [--image <镜像>]   # 装进 ~/.berry-cloud 并起；先在仓里 just berry-build 与 just image
+tools/berry/cloud-desktop.sh status                                   # 设备、页面服务、launchd 件
+tools/berry/cloud-desktop.sh url                                      # 固定链接
+tools/berry/cloud-desktop.sh stop | start | restart                   # start 幂等；改了配置或换了镜像后 restart
+tools/berry/cloud-desktop.sh uninstall                                # 收服务、卸 launchd 件（home 不删）
+```
+
+- 配置在 `~/.berry-cloud/cloud-desktop.conf`（`CLOUD_PORT_WEB`、`CLOUD_PORT_VNC`、`CLOUD_PORT_WS`、`CLOUD_PROFILE`、`CLOUD_MEMORY_MIB`、`CLOUD_DISPLAY`、`CLOUD_ACCEL`，全可缺省；文件头注列了缺省值）。
+- 地址固定靠三件：端口写死；页面服务绑 `0.0.0.0`；页面在没有 `path=` 与 `host=` 参数、又不是从回环地址打开时按同源的 `/ws` 连并自动连接——用哪个地址打开就连回哪个地址，链接里不再钉死机器的地址。机器的局域网地址仍由路由器分配，要一个不变的数字地址得在路由器里给这台机器做 DHCP 保留；`url` 给出的主机名形（`<LocalHostName>.local`）在 Apple 设备上不受地址变化影响，Android 与桌面版 Chrome 对 `.local` 的支持不可靠。
+- 与冒烟的关系：它的 QEMU 是改名件（`~/.berry-cloud/bin/bq-cloud`，防别处按名击杀），`smoke-smp` 与 `smoke-lockdep` 的「本仓签名」场地检查不命中它；桌面空闲时它占一个核的十分之一上下。时序敏感的冒烟要与它错开时先 `stop`。
+- `CLOUD_ACCEL` 缺省 `hvf`（`tcg` 下老镜像曾在应用入册后停摆）；2026-11-27 记的「生产启动路径下应用窗口不出」已于后续 GUI 根修（四十级起）根治，现役生产镜像可正常开应用与多任务。

@@ -35,6 +35,9 @@ pub struct Device {
     accel: qemu::Accel,
     memory_mib: u32,
     mode: Option<String>,
+    /// 开机模式（splash 或 verbose；None = 固件缺省）。留在 Device 上，
+    /// `restart_in_place` 重生 QEMU 时带同一份。
+    boot_mode: Option<String>,
     /// 缺省数据盘解析键（data_disk_plan 按 profile 命名盘挂
     /// home()/data/<id>.img）：restart_in_place 重生 QEMU 时须用同一
     /// profile 的盘。
@@ -61,6 +64,7 @@ impl Device {
         accel: &str,
         memory: Option<u32>,
         display_mode: Option<String>,
+        boot_mode: Option<String>,
         keep: bool,
         label: &str,
         vnc: vnc_cfg::Launch,
@@ -121,6 +125,7 @@ impl Device {
             "image":image.display().to_string(),
             "memory_mib":mem,
             "display_mode":mode,
+            "boot_mode":boot_mode.as_ref(),
             "keep":keep,
             "vnc_spec":resolved_vnc.spec_str,
             "vnc_ws":resolved_vnc.ws_str,
@@ -151,6 +156,7 @@ impl Device {
             mem,
             true,
             mode.as_deref(),
+            boot_mode.as_deref(),
             profile.id,
             Some(&ram_path),
             &mut run,
@@ -172,6 +178,7 @@ impl Device {
             accel,
             memory_mib: mem,
             mode,
+            boot_mode,
             profile_id: profile.id.to_string(),
             restart_on_crash: false,
             child,
@@ -246,6 +253,7 @@ impl Device {
             self.memory_mib,
             true,
             self.mode.as_deref(),
+            self.boot_mode.as_deref(),
             &self.profile_id,
             Some(&self.ram_path),
             &mut self.run,
@@ -377,6 +385,7 @@ fn boot_runtime(
     mem: u32,
     tablet: bool,
     mode: Option<&str>,
+    boot_mode: Option<&str>,
     profile_id: &str,
     ram_path: Option<&std::path::Path>,
     run: &mut RunDir,
@@ -395,7 +404,7 @@ fn boot_runtime(
     let tls_creds = ext.and_then(|e| e.tls_dir.as_deref());
     let mut child = qemu::spawn_image(
         qemu, image, firmware, vars, serial, serial_sock, log, vnc, qmp_ep, accel, mem, tablet,
-        mode, profile_id, ram_path, ext_arg.as_deref(), tls_creds,
+        mode, boot_mode.as_deref(), profile_id, ram_path, ext_arg.as_deref(), tls_creds,
     )?;
     let meta_path = run.file("meta.json");
     let mut meta: serde_json::Value = std::fs::read(&meta_path)
@@ -523,6 +532,7 @@ fn boot_with_retry(
     mem: u32,
     tablet: bool,
     mode: Option<&str>,
+    boot_mode: Option<&str>,
     profile_id: &str,
     ram_path: Option<&std::path::Path>,
     run: &mut RunDir,
@@ -536,7 +546,7 @@ fn boot_with_retry(
 )> {
     let first = boot_runtime(
         qemu, image, firmware, vars, serial, serial_sock, log, vnc, qmp_ep, accel, mem, tablet,
-        mode, profile_id, ram_path, run, stop_flag.clone(), ext.as_ref(),
+        mode, boot_mode, profile_id, ram_path, run, stop_flag.clone(), ext.as_ref(),
     );
     if first.is_ok() {
         return first;
@@ -579,7 +589,7 @@ fn boot_with_retry(
     let _ = std::fs::File::create(log);
     let second = boot_runtime(
         qemu, image, firmware, vars, serial, serial_sock, log, vnc, qmp_ep, accel, mem, tablet,
-        mode, profile_id, ram_path, run, stop_flag, ext.as_ref(),
+        mode, boot_mode, profile_id, ram_path, run, stop_flag, ext.as_ref(),
     );
     if second.is_err() {
         run.keep_fail();

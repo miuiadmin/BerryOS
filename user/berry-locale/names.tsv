@@ -1,0 +1,252 @@
+# names.tsv -- region names, preferred hour cycle and the pinyin of the zh-Hans name, per ISO 3166-1 alpha-2 code
+# source: this macOS's own locale data (Apple's copy of CLDR) and its text transforms, via Foundation
+# macOS 27.2.1; columns: code, zh-Hans name, en name, hour cycle of und_<code>, pinyin of the zh-Hans name
+AD	安道尔	Andorra	h23	an dao er
+AE	阿拉伯联合酋长国	United Arab Emirates	h12	a la bo lian he qiu zhang guo
+AF	阿富汗	Afghanistan	h23	a fu han
+AG	安提瓜和巴布达	Antigua & Barbuda	h12	an ti gua he ba bu da
+AI	安圭拉	Anguilla	h23	an gui la
+AL	阿尔巴尼亚	Albania	h12	a er ba ni ya
+AM	亚美尼亚	Armenia	h23	ya mei ni ya
+AO	安哥拉	Angola	h23	an ge la
+AQ	南极洲	Antarctica	h23	nan ji zhou
+AR	阿根廷	Argentina	h12	a gen ting
+AS	美属萨摩亚	American Samoa	h12	mei shu sa mo ya
+AT	奥地利	Austria	h23	ao de li
+AU	澳大利亚	Australia	h12	ao da li ya
+AW	阿鲁巴	Aruba	h23	a lu ba
+AX	奥兰群岛	Åland Islands	h23	ao lan qun dao
+AZ	阿塞拜疆	Azerbaijan	h23	a sai bai jiang
+BA	波斯尼亚和黑塞哥维那	Bosnia & Herzegovina	h23	bo si ni ya he hei sai ge wei na
+BB	巴巴多斯	Barbados	h12	ba ba duo si
+BD	孟加拉国	Bangladesh	h12	meng jia la guo
+BE	比利时	Belgium	h23	bi li shi
+BF	布基纳法索	Burkina Faso	h23	bu ji na fa suo
+BG	保加利亚	Bulgaria	h23	bao jia li ya
+BH	巴林	Bahrain	h12	ba lin
+BI	布隆迪	Burundi	h23	bu long di
+BJ	贝宁	Benin	h23	bei ning
+BL	圣巴泰勒米	St. Barthélemy	h23	sheng ba tai lei mi
+BM	百慕大	Bermuda	h12	bai mu da
+BN	文莱	Brunei	h12	wen lai
+BO	玻利维亚	Bolivia	h12	bo li wei ya
+BQ	荷属加勒比区	Caribbean Netherlands	h23	he shu jia lei bi qu
+BR	巴西	Brazil	h23	ba xi
+BS	巴哈马	Bahamas	h12	ba ha ma
+BT	不丹	Bhutan	h12	bu dan
+BV	布韦岛	Bouvet Island	h23	bu wei dao
+BW	博茨瓦纳	Botswana	h23	bo ci wa na
+BY	白俄罗斯	Belarus	h23	bai e luo si
+BZ	伯利兹	Belize	h23	bo li zi
+CA	加拿大	Canada	h12	jia na da
+CC	科科斯（基林）群岛	Cocos (Keeling) Islands	h23	ke ke si ji lin qun dao
+CD	刚果（金）	Congo - Kinshasa	h23	gang guo jin
+CF	中非共和国	Central African Republic	h23	zhong fei gong he guo
+CG	刚果（布）	Congo - Brazzaville	h23	gang guo bu
+CH	瑞士	Switzerland	h23	rui shi
+CI	科特迪瓦	Côte d’Ivoire	h23	ke te di wa
+CK	库克群岛	Cook Islands	h23	ku ke qun dao
+CL	智利	Chile	h12	zhi li
+CM	喀麦隆	Cameroon	h23	ka mai long
+CN	中国大陆	China mainland	h23	zhong guo da lu
+CO	哥伦比亚	Colombia	h12	ge lun bi ya
+CR	哥斯达黎加	Costa Rica	h12	ge si da li jia
+CU	古巴	Cuba	h12	gu ba
+CV	佛得角	Cape Verde	h23	fu de jiao
+CW	库拉索	Curaçao	h23	ku la suo
+CX	圣诞岛	Christmas Island	h23	sheng dan dao
+CY	塞浦路斯	Cyprus	h12	sai pu lu si
+CZ	捷克	Czechia	h23	jie ke
+DE	德国	Germany	h23	de guo
+DJ	吉布提	Djibouti	h12	ji bu ti
+DK	丹麦	Denmark	h23	dan mai
+DM	多米尼克	Dominica	h12	duo mi ni ke
+DO	多米尼加共和国	Dominican Republic	h12	duo mi ni jia gong he guo
+DZ	阿尔及利亚	Algeria	h12	a er ji li ya
+EC	厄瓜多尔	Ecuador	h12	e gua duo er
+EE	爱沙尼亚	Estonia	h23	ai sha ni ya
+EG	埃及	Egypt	h12	ai ji
+EH	西撒哈拉	Western Sahara	h12	xi sa ha la
+ER	厄立特里亚	Eritrea	h12	e li te li ya
+ES	西班牙	Spain	h23	xi ban ya
+ET	埃塞俄比亚	Ethiopia	h12	ai sai e bi ya
+FI	芬兰	Finland	h23	fen lan
+FJ	斐济	Fiji	h12	fei ji
+FK	福克兰群岛	Falkland Islands	h23	fu ke lan qun dao
+FM	密克罗尼西亚	Micronesia	h12	mi ke luo ni xi ya
+FO	法罗群岛	Faroe Islands	h23	fa luo qun dao
+FR	法国	France	h23	fa guo
+GA	加蓬	Gabon	h23	jia peng
+GB	英国	United Kingdom	h23	ying guo
+GD	格林纳达	Grenada	h12	ge lin na da
+GE	格鲁吉亚	Georgia	h23	ge lu ji ya
+GF	法属圭亚那	French Guiana	h23	fa shu gui ya na
+GG	根西岛	Guernsey	h23	gen xi dao
+GH	加纳	Ghana	h12	jia na
+GI	直布罗陀	Gibraltar	h23	zhi bu luo tuo
+GL	格陵兰	Greenland	h23	ge ling lan
+GM	冈比亚	Gambia	h12	gang bi ya
+GN	几内亚	Guinea	h23	ji nei ya
+GP	瓜德罗普	Guadeloupe	h23	gua de luo pu
+GQ	赤道几内亚	Equatorial Guinea	h23	chi dao ji nei ya
+GR	希腊	Greece	h12	xi la
+GS	南乔治亚和南桑威奇群岛	So. Georgia & So. Sandwich Isl.	h23	nan qiao zhi ya he nan sang wei qi qun dao
+GT	危地马拉	Guatemala	h12	wei de ma la
+GU	关岛	Guam	h12	guan dao
+GW	几内亚比绍	Guinea-Bissau	h23	ji nei ya bi shao
+GY	圭亚那	Guyana	h12	gui ya na
+HK	香港	Hong Kong	h12	xiang gang
+HM	赫德岛和麦克唐纳群岛	Heard & McDonald Islands	h23	he de dao he mai ke tang na qun dao
+HN	洪都拉斯	Honduras	h12	hong dou la si
+HR	克罗地亚	Croatia	h23	ke luo de ya
+HT	海地	Haiti	h23	hai de
+HU	匈牙利	Hungary	h23	xiong ya li
+ID	印度尼西亚	Indonesia	h23	yin du ni xi ya
+IE	爱尔兰	Ireland	h23	ai er lan
+IL	以色列	Israel	h23	yi se lie
+IM	马恩岛	Isle of Man	h23	ma en dao
+IN	印度	India	h12	yin du
+IO	查戈斯群岛	Chagos Archipelago	h23	cha ge si qun dao
+IQ	伊拉克	Iraq	h12	yi la ke
+IR	伊朗	Iran	h23	yi lang
+IS	冰岛	Iceland	h23	bing dao
+IT	意大利	Italy	h23	yi da li
+JE	泽西岛	Jersey	h23	ze xi dao
+JM	牙买加	Jamaica	h12	ya mai jia
+JO	约旦	Jordan	h12	yue dan
+JP	日本	Japan	h23	ri ben
+KE	肯尼亚	Kenya	h23	ken ni ya
+KG	吉尔吉斯斯坦	Kyrgyzstan	h23	ji er ji si si tan
+KH	柬埔寨	Cambodia	h12	jian bu zhai
+KI	基里巴斯	Kiribati	h12	ji li ba si
+KM	科摩罗	Comoros	h23	ke mo luo
+KN	圣基茨和尼维斯	St. Kitts & Nevis	h12	sheng ji ci he ni wei si
+KP	朝鲜	North Korea	h12	chao xian
+KR	韩国	South Korea	h12	han guo
+KW	科威特	Kuwait	h12	ke wei te
+KY	开曼群岛	Cayman Islands	h12	kai man qun dao
+KZ	哈萨克斯坦	Kazakhstan	h23	ha sa ke si tan
+LA	老挝	Laos	h23	lao wo
+LB	黎巴嫩	Lebanon	h12	li ba nen
+LC	圣卢西亚	St. Lucia	h12	sheng lu xi ya
+LI	列支敦士登	Liechtenstein	h23	lie zhi dun shi deng
+LK	斯里兰卡	Sri Lanka	h23	si li lan ka
+LR	利比里亚	Liberia	h12	li bi li ya
+LS	莱索托	Lesotho	h12	lai suo tuo
+LT	立陶宛	Lithuania	h23	li tao wan
+LU	卢森堡	Luxembourg	h23	lu sen bao
+LV	拉脱维亚	Latvia	h23	la tuo wei ya
+LY	利比亚	Libya	h12	li bi ya
+MA	摩洛哥	Morocco	h23	mo luo ge
+MC	摩纳哥	Monaco	h23	mo na ge
+MD	摩尔多瓦	Moldova	h23	mo er duo wa
+ME	黑山	Montenegro	h23	hei shan
+MF	法属圣马丁	St. Martin	h23	fa shu sheng ma ding
+MG	马达加斯加	Madagascar	h23	ma da jia si jia
+MH	马绍尔群岛	Marshall Islands	h12	ma shao er qun dao
+MK	北马其顿	North Macedonia	h23	bei ma qi dun
+ML	马里	Mali	h23	ma li
+MM	缅甸	Myanmar (Burma)	h23	mian dian
+MN	蒙古	Mongolia	h23	meng gu
+MO	澳门	Macao	h12	ao men
+MP	北马里亚纳群岛	Northern Mariana Islands	h12	bei ma li ya na qun dao
+MQ	马提尼克	Martinique	h23	ma ti ni ke
+MR	毛里塔尼亚	Mauritania	h12	mao li ta ni ya
+MS	蒙特塞拉特	Montserrat	h23	meng te sai la te
+MT	马耳他	Malta	h23	ma er ta
+MU	毛里求斯	Mauritius	h23	mao li qiu si
+MV	马尔代夫	Maldives	h23	ma er dai fu
+MW	马拉维	Malawi	h12	ma la wei
+MX	墨西哥	Mexico	h12	mo xi ge
+MY	马来西亚	Malaysia	h12	ma lai xi ya
+MZ	莫桑比克	Mozambique	h23	mo sang bi ke
+NA	纳米比亚	Namibia	h12	na mi bi ya
+NC	新喀里多尼亚	New Caledonia	h23	xin ka li duo ni ya
+NE	尼日尔	Niger	h23	ni ri er
+NF	诺福克岛	Norfolk Island	h23	nuo fu ke dao
+NG	尼日利亚	Nigeria	h23	ni ri li ya
+NI	尼加拉瓜	Nicaragua	h12	ni jia la gua
+NL	荷兰	Netherlands	h23	he lan
+NO	挪威	Norway	h23	nuo wei
+NP	尼泊尔	Nepal	h23	ni po er
+NR	瑙鲁	Nauru	h23	nao lu
+NU	纽埃	Niue	h23	niu ai
+NZ	新西兰	New Zealand	h12	xin xi lan
+OM	阿曼	Oman	h12	a man
+PA	巴拿马	Panama	h12	ba na ma
+PE	秘鲁	Peru	h12	bi lu
+PF	法属波利尼西亚	French Polynesia	h23	fa shu bo li ni xi ya
+PG	巴布亚新几内亚	Papua New Guinea	h12	ba bu ya xin ji nei ya
+PH	菲律宾	Philippines	h12	fei lu bin
+PK	巴基斯坦	Pakistan	h12	ba ji si tan
+PL	波兰	Poland	h23	bo lan
+PM	圣皮埃尔和密克隆群岛	St. Pierre & Miquelon	h23	sheng pi ai er he mi ke long qun dao
+PN	皮特凯恩群岛	Pitcairn Islands	h23	pi te kai en qun dao
+PR	波多黎各	Puerto Rico	h12	bo duo li ge
+PS	巴勒斯坦领土	Palestinian Territories	h12	ba lei si tan ling tu
+PT	葡萄牙	Portugal	h23	pu tao ya
+PW	帕劳	Palau	h12	pa lao
+PY	巴拉圭	Paraguay	h12	ba la gui
+QA	卡塔尔	Qatar	h12	ka ta er
+RE	留尼汪	Réunion	h23	liu ni wang
+RO	罗马尼亚	Romania	h23	luo ma ni ya
+RS	塞尔维亚	Serbia	h23	sai er wei ya
+RU	俄罗斯	Russia	h23	e luo si
+RW	卢旺达	Rwanda	h23	lu wang da
+SA	沙特阿拉伯	Saudi Arabia	h12	sha te a la bo
+SB	所罗门群岛	Solomon Islands	h12	suo luo men qun dao
+SC	塞舌尔	Seychelles	h23	sai she er
+SD	苏丹	Sudan	h12	su dan
+SE	瑞典	Sweden	h23	rui dian
+SG	新加坡	Singapore	h12	xin jia po
+SH	圣赫勒拿	St. Helena	h23	sheng he lei na
+SI	斯洛文尼亚	Slovenia	h23	si luo wen ni ya
+SJ	斯瓦尔巴和扬马延	Svalbard & Jan Mayen	h23	si wa er ba he yang ma yan
+SK	斯洛伐克	Slovakia	h23	si luo fa ke
+SL	塞拉利昂	Sierra Leone	h12	sai la li ang
+SM	圣马力诺	San Marino	h23	sheng ma li nuo
+SN	塞内加尔	Senegal	h23	sai nei jia er
+SO	索马里	Somalia	h12	suo ma li
+SR	苏里南	Suriname	h23	su li nan
+SS	南苏丹	South Sudan	h12	nan su dan
+ST	圣多美和普林西比	São Tomé & Príncipe	h23	sheng duo mei he pu lin xi bi
+SV	萨尔瓦多	El Salvador	h12	sa er wa duo
+SX	荷属圣马丁	Sint Maarten	h23	he shu sheng ma ding
+SY	叙利亚	Syria	h12	xu li ya
+SZ	斯威士兰	Eswatini	h12	si wei shi lan
+TC	特克斯和凯科斯群岛	Turks & Caicos Islands	h12	te ke si he kai ke si qun dao
+TD	乍得	Chad	h12	zha de
+TF	法属南部领地	French Southern Territories	h23	fa shu nan bu ling de
+TG	多哥	Togo	h23	duo ge
+TH	泰国	Thailand	h23	tai guo
+TJ	塔吉克斯坦	Tajikistan	h23	ta ji ke si tan
+TK	托克劳	Tokelau	h23	tuo ke lao
+TL	东帝汶	Timor-Leste	h23	dong di wen
+TM	土库曼斯坦	Turkmenistan	h23	tu ku man si tan
+TN	突尼斯	Tunisia	h12	tu ni si
+TO	汤加	Tonga	h12	tang jia
+TR	土耳其	Türkiye	h23	tu er qi
+TT	特立尼达和多巴哥	Trinidad & Tobago	h12	te li ni da he duo ba ge
+TV	图瓦卢	Tuvalu	h23	tu wa lu
+TW	台湾	Taiwan	h12	tai wan
+TZ	坦桑尼亚	Tanzania	h23	tan sang ni ya
+UA	乌克兰	Ukraine	h23	wu ke lan
+UG	乌干达	Uganda	h23	wu gan da
+UM	美国本土外小岛屿	U.S. Outlying Islands	h12	mei guo ben tu wai xiao dao yu
+US	美国	United States	h12	mei guo
+UY	乌拉圭	Uruguay	h12	wu la gui
+UZ	乌兹别克斯坦	Uzbekistan	h23	wu zi bie ke si tan
+VA	梵蒂冈	Vatican City	h23	fan di gang
+VC	圣文森特和格林纳丁斯	St. Vincent & Grenadines	h12	sheng wen sen te he ge lin na ding si
+VE	委内瑞拉	Venezuela	h12	wei nei rui la
+VG	英属维尔京群岛	British Virgin Islands	h12	ying shu wei er jing qun dao
+VI	美属维尔京群岛	U.S. Virgin Islands	h12	mei shu wei er jing qun dao
+VN	越南	Vietnam	h23	yue nan
+VU	瓦努阿图	Vanuatu	h12	wa nu a tu
+WF	瓦利斯和富图纳	Wallis & Futuna	h23	wa li si he fu tu na
+WS	萨摩亚	Samoa	h12	sa mo ya
+YE	也门	Yemen	h12	ye men
+YT	马约特	Mayotte	h23	ma yue te
+ZA	南非	South Africa	h23	nan fei
+ZM	赞比亚	Zambia	h12	zan bi ya
+ZW	津巴布韦	Zimbabwe	h23	jin ba bu wei

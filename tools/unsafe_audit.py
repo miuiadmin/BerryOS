@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """unsafe 台账审计（SEC-01 §4.5 件 22 / SEC-8 §5.1-1——「全 Rust 安全叙事」第一张可出示数据）。
 
-扫描 kernel/ mm/ sched/ ipc/ arch/ 的 unsafe 面，产 file:line 逐条登记表 +
+扫描 kernel/ mm/ sched/ ipc/ arch/ 的 unsafe 面，产去行号漂移的逐条登记表 +
 密度总览，写入 docs/unsafe台账.md 的生成块（HTML 注释 marker 对包整表——
 gen_abi.py 同纪律：marker 夹表体会塌 GFM 表渲染）。
+
+去行号爆炸（2026-12-06 并行合入优化）：登记表第 2 列使用「锚序（#1/#2…）」
+取代物理行号——增删安全代码零登记表 diff，单点增删 unsafe 仅动 1 行，避免
+并行分支因数百行行号整体平移撞出假冲突。实时物理行号由 `--locate` / `--json`
+提供（不落盘进冲突面）。
 
 用法:
   python3 tools/unsafe_audit.py            # 扫描 + 重产台账（分类/说明按内容锚从旧表继承）
   python3 tools/unsafe_audit.py --check    # 守卫模式（mkfat --check-fixture 同型）：内存重产
                                           # 与在册台账对拍，漂移 exit 1 + 重产提示
-  python3 tools/unsafe_audit.py --json     # 机器可读全量清单（AI 测试友好化）
+  python3 tools/unsafe_audit.py --json     # 机器可读全量清单（含实时物理行号）
+  python3 tools/unsafe_audit.py --locate [前缀]  # 输出实时 file:line 定位表（可按路径前缀过滤）
 
 对拍语义（双向）:
-  - 源码有出现点而表缺登记  = FAIL（行漂移/新增 unsafe 未入册）
+  - 源码有出现点而表缺登记  = FAIL（新增 unsafe 未入册）
   - 表有登记而源码无出现点  = FAIL（手改表/删代码未重产）
   密度/分类计数随登记表重算，漂移同 FAIL——密度趋势线 = 本文档的 git 史。
 
@@ -20,7 +26,7 @@ gen_abi.py 同纪律：marker 夹表体会塌 GFM 表渲染）。
   - 「分类」「说明」两列可手改；重产按内容锚（路径+类型+说明列 ※ 前片段）继承
     旧判读——行漂移/注释改动不丢人工分类。
   - 说明列人工备注加在自动片段之后、以「※」分隔（锚只认 ※ 前部分）。
-  - 行号/增删行勿手改——那是 --check 的执法面。
+  - 锚序/增删行勿手改——那是 --check 的执法面。
 
 口径（详见 docs/unsafe台账.md §一）:
   - 出现点四类分开计：block / fn（含 unsafe extern "C" fn 定义）/ impl /
@@ -424,16 +430,24 @@ def parse_ledger(text: str) -> dict[tuple[str, int, str], dict]:
     if not m:
         return {}
     rows = {}
+    order = 0
     for line in m.group(1).split("\n"):
         parts = split_row(line)
         if parts is None or parts[0] == "文件" or set(line) <= {"|", "-", " ", ":"}:
             continue
-        try:
-            ln = int(parts[1])
-        except ValueError:
-            continue
-        rows[(parts[0], ln, parts[2])] = {
-            "path": parts[0], "line": ln, "kind": parts[2],
+        col2 = parts[1].strip()
+        if col2.startswith("#") and col2[1:].isdigit():
+            # 新格式锚序（#1/#2…）：用表内出现序保序，兼容多条同文件同类型同锚点
+            order += 1
+            key_ord = order
+        else:
+            try:
+                key_ord = int(col2)
+            except ValueError:
+                continue
+            order += 1
+        rows[(parts[0], key_ord, parts[2])] = {
+            "path": parts[0], "line": key_ord, "order": order, "kind": parts[2],
             "cat": parts[3].replace("\\|", "|"),
             "note": parts[4].replace("\\|", "|"),
         }
@@ -450,7 +464,7 @@ def build_rows(occ: list[dict], old_rows: dict) -> list[dict]:
     截 48 字符）+ 同锚出现序号。行漂移/注释改动不丢人工分类。"""
     old_by_anchor: dict[str, dict] = {}
     seen: dict[str, int] = {}
-    for r in sorted(old_rows.values(), key=lambda r: r["line"]):
+    for r in sorted(old_rows.values(), key=lambda r: (r["path"], r.get("order", r["line"]))):
         base = anchor_base(r["path"], r["kind"], r["note"].split(HAND_SEP)[0])
         seen[base] = seen.get(base, 0) + 1
         old_by_anchor[f"{base}#{seen[base]}"] = r
@@ -460,9 +474,11 @@ def build_rows(occ: list[dict], old_rows: dict) -> list[dict]:
         snippet = o["head"][:64].strip()  # 截断不得停在空白上——否则写/读往返不稳
         base = anchor_base(o["path"], o["kind"], snippet)
         seen2[base] = seen2.get(base, 0) + 1
-        prev = old_by_anchor.get(f"{base}#{seen2[base]}")
+        occ_idx = seen2[base]
+        prev = old_by_anchor.get(f"{base}#{occ_idx}")
         out.append({
             **o,
+            "anchor_idx": occ_idx,
             "cat": prev["cat"] if prev else classify(o["path"], o["head"]),
             # note 内部形态恒为未转义原文（parse 侧已还原）；转义只在 render 出笔
             "note": prev["note"] if prev else snippet,
@@ -502,10 +518,10 @@ def render(files_lines: dict[str, int], rows: list[dict], sig_total: int,
                      "本表为跨度非空行口径（偏高估），见 §一")
     summary = "\n".join(sum_lines)
 
-    reg_lines = ["| 文件 | 行 | 类型 | 分类 | 说明 |",
-                 "|------|----|------|------|------|"]
+    reg_lines = ["| 文件 | 锚序 | 类型 | 分类 | 说明 |",
+                 "|------|------|------|------|------|"]
     for r in rows:
-        reg_lines.append(f'| {r["path"]} | {r["line"]} | {r["kind"]} | '
+        reg_lines.append(f'| {r["path"]} | #{r["anchor_idx"]} | {r["kind"]} | '
                          f'{r["cat"]} | {esc(r["note"])} |')  # 出笔才转义管道
     return summary, "\n".join(reg_lines)
 
@@ -711,6 +727,28 @@ def selftest() -> int:
           rows2[0]["cat"] == "MMIO", f'{rows2[0]["cat"]}')
     check("anchor: 人工备注整条继承",
           rows2[0]["note"].endswith("※ 人工备注"), repr(rows2[0]["note"]))
+    old_text_newfmt = (MARK_REG[0] + "\n| 文件 | 锚序 | 类型 | 分类 | 说明 |\n"
+                       "|------|------|------|------|------|\n"
+                       "| kernel/src/_probe.rs | #1 | block | MMIO |"
+                       " unsafe { let p = &raw const X; } ※ 人工备注 |\n"
+                       + MARK_REG[1])
+    old_rows_newfmt = parse_ledger(old_text_newfmt)
+    rows2_new = build_rows(occ2, old_rows_newfmt)
+    check("anchor: 新格式 #1 锚序解析与人工备注继承",
+          rows2_new[0]["cat"] == "MMIO"
+          and rows2_new[0]["note"].endswith("※ 人工备注")
+          and rows2_new[0]["anchor_idx"] == 1)
+    # 关键不变量：安全代码行号平移（line 3→99）时登记表渲染输出逐字节不变（零假冲突）
+    occ_a = [{"path": "kernel/src/_probe.rs", "line": 3, "kind": "block",
+              "head": "unsafe { let p = &raw const X; }"}]
+    occ_b_shift = [{"path": "kernel/src/_probe.rs", "line": 99, "kind": "block",
+                    "head": "unsafe { let p = &raw const X; }"}]
+    _, reg_a = render({"kernel/src/_probe.rs": 20}, build_rows(occ_a, {}), 0,
+                      {"kernel": (1, 20, {("kernel/src/_probe.rs", 3)})}, 1)
+    _, reg_b = render({"kernel/src/_probe.rs": 120}, build_rows(occ_b_shift, {}), 0,
+                      {"kernel": (1, 120, {("kernel/src/_probe.rs", 99)})}, 1)
+    check("no-line-drift: 安全代码行号平移登记表零 diff", reg_a == reg_b)
+
     occ3 = [{"path": "kernel/src/_probe.rs", "line": 9, "kind": "block",
              "head": "unsafe { totally different }"}]
     rows3 = build_rows(occ3, old_rows)
@@ -774,6 +812,16 @@ def main() -> int:
         os.environ["UNSAFE_AUDIT_SELFTEST"] = "1"
         return selftest()
     check, as_json = "--check" in args, "--json" in args
+    if "--locate" in args:
+        idx = args.index("--locate")
+        prefix = args[idx + 1] if idx + 1 < len(args) and not args[idx + 1].startswith("-") else ""
+        doc_text = LEDGER.read_text() if LEDGER.exists() else None
+        _parts, info = regenerate(doc_text)
+        for o in info["rows"]:
+            if prefix and not o["path"].startswith(prefix):
+                continue
+            print(f'{o["path"]}:{o["line"]}\t#{o["anchor_idx"]}\t{o["kind"]}\t{o["cat"]}\t{o["note"]}')
+        return 0
     doc_text = LEDGER.read_text() if LEDGER.exists() else None
     parts, info = regenerate(doc_text)
     if as_json:

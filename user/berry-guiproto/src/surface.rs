@@ -1,3 +1,4 @@
+// 未编译存档件（历史基线参考；Wave 10 显式归档登记）
 //! Berry Session Surface Mode 协议（GUI P0 / ADR #67：Surface 协商 +
 //! IME composition + a11y semantic sidecar）。
 //!

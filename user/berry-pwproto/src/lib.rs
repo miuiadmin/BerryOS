@@ -23,7 +23,8 @@
 //! - 头 `[magic u32 LE = "PWSM"][dev u8][ver u8][seq u16 LE]`；dev ∈
 //!   {1 电池 / 2 热 / 3 modem}（[`DEV_BATTERY`] 族常量），ver = [`VER`]
 //!   （学 OH HDI IDL 版本目录）；seq = 递增序号（原子快照的防重放/防
-//!   陈旧锚——消费侧自持 last_seq，回退 → [`ST_STALE`]）。
+//!   陈旧锚——消费侧自持 last_seq，回退 → [`ST_STALE`]；判新用序列号算术
+//!   [`seq_is_newer`]，u16 回卷不误判成回退）。
 //! - 电池载荷 38B（goldfish 寄存器集 ∪ Fuchsia BatteryInfo 15 字段 ∪
 //!   P8 measured/modeled 位，PM-16 §4.1 表）：present/ac_online/status
 //!   (4 态)/health (8 态)/capacity_pct (≤100)/voltage_mV u16/temp_mC
@@ -326,6 +327,18 @@ pub fn decode_ack(buf: &[u8]) -> Option<(u8, u16, u8)> {
     Some((buf[4], rd_u16(&buf[6..]), st))
 }
 
+// ---- 消费侧 seq 新旧判定 ----
+
+/// 消费侧 seq 新旧判定（序列号算术，RFC 1982 同构）：`seq` 每帧递增，u16 在 65536 帧
+/// 后回卷——按「前向距离 < 半域」判新，回卷后的 0 也算新帧；同号（重放）与前向
+/// 距离 ≥ 半域（回退/旧帧；领先半域与落后半域不可分，取旧）判旧。消费侧自持
+/// `last_seq`，判旧 → [`ST_STALE`]。按数值硬比 `seq > last` 会在回卷后把每一帧都
+/// 判成回退，通道永久卡死。
+pub const fn seq_is_newer(seq: u16, last: u16) -> bool {
+    let forward = seq.wrapping_sub(last);
+    forward != 0 && forward < 0x8000
+}
+
 // ---- 值域执法（编码/解析两侧对称）----
 
 fn bool_ok(v: u8) -> bool {
@@ -575,6 +588,23 @@ mod tests {
         ModemSnapshot { rrc_state: 5, tail_ms: 8_000, signal_tier: 2, in_maint_window: 0 }
     }
 
+    /// seq 新旧判定的全距离扫描：对每个 last，前向 1..=32767 算新、32768..=65535 算旧、
+    /// 同号恒旧；回卷点（0xFFFF → 0）与半域边界（32767 | 32768）逐一钉值。
+    #[test]
+    fn seq_is_newer_serial_arithmetic_boundaries() {
+        for last in [0u16, 1, 1000, 0x7FFF, 0x8000, 33767, 0xFFFE, 0xFFFF] {
+            assert!(!seq_is_newer(last, last), "同号重放恒旧：last={last}");
+            for d in 1..=u16::MAX {
+                let seq = last.wrapping_add(d);
+                assert_eq!(seq_is_newer(seq, last), d < 0x8000, "last={last} 前向 {d}");
+            }
+        }
+        assert!(seq_is_newer(0, 0xFFFF), "回卷：0xFFFF → 0 是新帧");
+        assert!(!seq_is_newer(0xFFFE, 0xFFFF));
+        assert!(seq_is_newer(0x8000 - 1, 0));
+        assert!(!seq_is_newer(0x8000, 0));
+    }
+
     #[test]
     fn battery_roundtrip() {
         let mut buf = [0u8; 64];
@@ -788,5 +818,295 @@ mod tests {
         assert_eq!(n, 50);
         assert_eq!(&buf[..8], &[0x50, 0x57, 0x53, 0x4D, 0x01, 0x01, 0x01, 0x00]);
         assert!(buf[8..n].iter().all(|&b| b == 0));
+    }
+
+    // ---- 单字节突变全扫、背靠背帧、载荷嵌魔数、截断帧 ----
+
+    /// 把一段字节流逐字节喂进新解码器，收集终止产出（Frame / Bad）。
+    fn feed(stream: &[u8]) -> Vec<Step> {
+        let mut d = StreamDecoder::new();
+        let mut out = Vec::new();
+        for &b in stream {
+            if let step @ (Step::Frame(_) | Step::Bad { .. }) = d.push(b) {
+                out.push(step);
+            }
+        }
+        out
+    }
+
+    fn battery_frame() -> Vec<u8> {
+        let mut buf = [0u8; FRAME_MAX];
+        let n = encode_battery(&mut buf, 7, &battery_sample(), 0x5).unwrap();
+        buf[..n].to_vec()
+    }
+
+    fn thermal_frame() -> Vec<u8> {
+        let mut buf = [0u8; FRAME_MAX];
+        let n = encode_thermal(&mut buf, 8, &thermal_sample(), 0).unwrap();
+        buf[..n].to_vec()
+    }
+
+    fn modem_frame() -> Vec<u8> {
+        let mut buf = [0u8; FRAME_MAX];
+        let n = encode_modem(&mut buf, 9, &modem_sample(), 0).unwrap();
+        buf[..n].to_vec()
+    }
+
+    /// 值域谓词——测试里独立重述，不调被测的 `*_ok`。
+    fn snap_ok(s: &Snapshot) -> bool {
+        match s {
+            Snapshot::Battery(b) => {
+                b.present <= 1
+                    && b.ac_online <= 1
+                    && b.status <= 3
+                    && b.health <= 7
+                    && b.capacity_pct <= 100
+                    && b.measured <= 1
+            }
+            Snapshot::Thermal(t) => {
+                t.sensor_count <= 2
+                    && t.level_hint <= 3
+                    && t.sensors[..t.sensor_count as usize].iter().all(|sen| {
+                        sen.kind <= 1
+                            && sen.trip_count <= 4
+                            && sen.trips[..sen.trip_count as usize]
+                                .iter()
+                                .all(|tr| tr.level <= 3 && tr.clr_mc <= tr.threshold_mc)
+                    })
+            }
+            Snapshot::Modem(m) => m.in_maint_window <= 1,
+        }
+    }
+
+    /// 单字节突变全扫（三种帧 × 每个字节位置 × 其余 255 个值）。流式解析器只许产出
+    /// 「至多一个终止产出」；吐出的 Frame 必过值域——改坏任何一个被校验的字段都不许
+    /// 以 Frame 的形态漏出去。魔数字节改坏一律静默；ver 改坏恰出一次 Bad；被校验的
+    /// 单字节字段改成越界值恰出一次 Bad、改成合法值恰出一帧。产出的归属跟线上的头走：
+    /// dev 字节被改掉时按改后的设备与帧长解（改后的 Frame/Bad 都带改后的 dev）。
+    #[test]
+    fn stream_single_byte_mutation_sweep_never_yields_out_of_range() {
+        let frames = [
+            (DEV_BATTERY, battery_frame()),
+            (DEV_THERMAL, thermal_frame()),
+            (DEV_MODEM, modem_frame()),
+        ];
+        // (线偏移, 合法上界)：电池 present/ac_online/status/health/capacity/measured；
+        // 热 sensor_count/kind/trip_count/trip0.level/level_hint；modem in_maint_window。
+        let checked: [&[(usize, u8)]; 3] = [
+            &[(8, 1), (9, 1), (10, 3), (11, 7), (12, 100), (45, 1)],
+            &[(8, 2), (9, 1), (14, 4), (15, 3), (93, 3)],
+            &[(14, 1)],
+        ];
+        let mut mutants = 0usize;
+        for i in 0..frames.len() {
+            let (dev, frame) = (frames[i].0, frames[i].1.as_slice());
+            let seq = rd_u16(&frame[6..]);
+            assert!(matches!(feed(frame).as_slice(), [Step::Frame(_)]), "原帧须恰出一帧");
+            for pos in 0..frame.len() {
+                for val in 0..=255u8 {
+                    if val == frame[pos] {
+                        continue;
+                    }
+                    mutants += 1;
+                    let mut m = frame.to_vec();
+                    m[pos] = val;
+                    let steps = feed(&m);
+                    assert!(steps.len() <= 1, "dev={dev} pos={pos} val={val}：至多一个终止产出");
+                    if let [step] = steps.as_slice() {
+                        match step {
+                            Step::Frame(f) => {
+                                // Frame 的归属跟线上的头走（dev 字节被改过就按改后的设备解）。
+                                assert_eq!(f.dev, m[4], "dev={dev} pos={pos} val={val}");
+                                assert!(
+                                    snap_ok(&f.snap),
+                                    "越界值以 Frame 漏出：dev={dev} pos={pos} val={val} {f:?}"
+                                );
+                            }
+                            Step::Bad { dev: d, seq: s } => {
+                                // Bad 带的是线上的头：dev 字节被改过就是改后的那个。
+                                assert_eq!((*d, *s), (m[4], seq), "Bad 须带头的 dev/seq：pos={pos} val={val}");
+                            }
+                            Step::NeedMore => unreachable!("NeedMore 不是终止产出"),
+                        }
+                    }
+                    if pos < 4 {
+                        assert!(steps.is_empty(), "魔数字节改坏须静默：dev={dev} pos={pos} val={val}");
+                    } else if pos == 5 {
+                        assert_eq!(steps, vec![Step::Bad { dev, seq }], "ver 改坏恰出一次 Bad：val={val}");
+                    } else if let Some(&(_, max)) = checked[i].iter().find(|&&(at, _)| at == pos) {
+                        if val <= max {
+                            assert!(matches!(steps.as_slice(), [Step::Frame(_)]), "合法值 {val} @ {pos} 须出一帧");
+                        } else {
+                            assert_eq!(steps, vec![Step::Bad { dev, seq }], "越界值 {val} @ {pos} 须恰出一次 Bad");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(mutants, (50 + 98 + 19) * 255);
+    }
+
+    /// 背靠背三帧无间隙：恰出三帧、次序与 dev/seq 逐一对应、不出 Bad；载荷里的魔数字节
+    /// （时间戳与电荷字段写成 "PWSM"）不是再同步点。
+    #[test]
+    fn stream_back_to_back_frames_and_magic_inside_payload() {
+        let mut s = battery_sample();
+        s.timestamp_ns = u64::from_le_bytes(*b"PWSMPWSM");
+        s.charge_full_uah = MAGIC;
+        s.charge_counter_uah = MAGIC;
+        let mut buf = [0u8; FRAME_MAX];
+        let mut stream = Vec::new();
+        let nb = encode_battery(&mut buf, 1, &s, 0).unwrap();
+        stream.extend_from_slice(&buf[..nb]);
+        let nt = encode_thermal(&mut buf, 2, &thermal_sample(), 0).unwrap();
+        stream.extend_from_slice(&buf[..nt]);
+        let nm = encode_modem(&mut buf, 3, &modem_sample(), 0).unwrap();
+        stream.extend_from_slice(&buf[..nm]);
+        assert_eq!(stream.len(), nb + nt + nm);
+        let steps = feed(&stream);
+        assert_eq!(steps.len(), 3, "背靠背三帧须恰出三帧");
+        for (step, (want_dev, want_seq)) in steps.iter().zip([(DEV_BATTERY, 1u16), (DEV_THERMAL, 2), (DEV_MODEM, 3)]) {
+            match step {
+                Step::Frame(f) => assert_eq!((f.dev, f.seq), (want_dev, want_seq)),
+                other => panic!("背靠背帧中间不许出 {other:?}"),
+            }
+        }
+        let Step::Frame(first) = &steps[0] else { unreachable!() };
+        assert_eq!(first.snap, Snapshot::Battery(s), "载荷里的魔数不是再同步点");
+    }
+
+    /// 已知局限（钉现状，不是想要的行为）：帧发到一半断掉、宿主接着发新帧时，解码器
+    /// 仍在等旧头的帧长，新帧整帧被当成旧帧的载荷吞掉——既不出 Frame 也不出 Bad。
+    /// 协议没有长度字段与校验和，流式层分不清「截断」与「载荷」。
+    #[test]
+    fn stream_truncated_frame_swallows_the_next_one_known_limitation() {
+        let old = battery_frame(); // 电池帧 50B
+        let new = modem_frame(); // modem 帧 19B
+        // 旧帧发到第 20 字节断掉（头 8B + 载荷 12B），紧接一帧完整的 modem 帧。
+        let mut stream = old[..20].to_vec();
+        stream.extend_from_slice(&new);
+        assert_eq!(feed(&stream).len(), 0, "modem 帧被吞：无 Frame 也无 Bad");
+        // 旧帧补齐到帧长后照常按旧头解码（这里校验位落在 modem 载荷上，越界 → Bad）。
+        let mut longer = old[..20].to_vec();
+        longer.extend_from_slice(&new);
+        longer.extend_from_slice(&thermal_frame());
+        let steps = feed(&longer);
+        assert_eq!(steps.len(), 1, "其后 98B 的热帧仍被当作载荷吃掉，只在旧头帧长处收尾一次");
+    }
+
+    /// 编码器 None 时不落一个字节（「编不出就拒绝、不截断」的另一半）：缓冲预填 0xAA，
+    /// 缓冲过短或值域非法都返回 None 且缓冲原样。
+    #[test]
+    fn encoder_none_leaves_out_untouched() {
+        let mut out = [0xAAu8; FRAME_MAX];
+        let short_b = HEADER_LEN + BATTERY_PAYLOAD_LEN + 3;
+        assert_eq!(encode_battery(&mut out[..short_b], 0, &battery_sample(), 0), None);
+        let mut bad_b = battery_sample();
+        bad_b.capacity_pct = 101;
+        assert_eq!(encode_battery(&mut out, 0, &bad_b, 0), None);
+        let short_t = HEADER_LEN + THERMAL_PAYLOAD_LEN + 3;
+        assert_eq!(encode_thermal(&mut out[..short_t], 0, &thermal_sample(), 0), None);
+        let mut bad_t = thermal_sample();
+        bad_t.level_hint = 4;
+        assert_eq!(encode_thermal(&mut out, 0, &bad_t, 0), None);
+        let short_m = HEADER_LEN + MODEM_PAYLOAD_LEN + 3;
+        assert_eq!(encode_modem(&mut out[..short_m], 0, &modem_sample(), 0), None);
+        let mut bad_m = modem_sample();
+        bad_m.in_maint_window = 2;
+        assert_eq!(encode_modem(&mut out, 0, &bad_m, 0), None);
+        assert_eq!(encode_ack(&mut out[..ACK_LEN - 1], DEV_BATTERY, 0, ST_OK), None);
+        assert_eq!(encode_ack(&mut out, DEV_BATTERY, 0, ST_STALE + 1), None);
+        assert_eq!(encode_ack(&mut out, 0, 0, ST_OK), None);
+        assert!(out.iter().all(|&b| b == 0xAA), "None 路径不许落任何字节");
+    }
+
+    /// trip 迟滞窗的等号与负温：clr_mc == threshold_mc 合法（零迟滞），clr_mc ==
+    /// threshold_mc + 1 拒——编码器与流式解析器对称；负的 threshold/clr 按 i32 比大小。
+    #[test]
+    fn trip_hysteresis_equality_and_negative_boundaries() {
+        let mut buf = [0u8; FRAME_MAX];
+        let mut t = thermal_sample();
+        t.sensors[0].trips[0].clr_mc = t.sensors[0].trips[0].threshold_mc;
+        let n = encode_thermal(&mut buf, 1, &t, 0).expect("clr == threshold 须可编");
+        assert!(matches!(
+            feed(&buf[..n]).as_slice(),
+            [Step::Frame(f)] if matches!(
+                f.snap,
+                Snapshot::Thermal(x) if x.sensors[0].trips[0].clr_mc == 45_000
+            )
+        ));
+        t.sensors[0].trips[0].clr_mc += 1;
+        assert_eq!(encode_thermal(&mut buf, 1, &t, 0), None);
+
+        // 手写线绕过编码器：收齐的帧解析侧同拒 → 恰出一次 Bad。
+        let mut wire = thermal_frame();
+        wr_i32(&mut wire[20..], 45_001); // sensor0.trip0.clr_mc 的线偏移 = 8 + 1 + 6 + 5
+        assert_eq!(feed(&wire), vec![Step::Bad { dev: DEV_THERMAL, seq: 8 }]);
+
+        let mut neg = thermal_sample();
+        neg.sensors[0].trips[0] = ThermalTrip { level: 3, threshold_mc: -40_000, clr_mc: -45_000 };
+        let len = encode_thermal(&mut buf, 2, &neg, 0).unwrap();
+        assert!(matches!(
+            feed(&buf[..len]).as_slice(),
+            [Step::Frame(f)] if matches!(
+                f.snap,
+                Snapshot::Thermal(x) if x.sensors[0].trips[0] == neg.sensors[0].trips[0]
+            )
+        ));
+        neg.sensors[0].trips[0] = ThermalTrip { level: 0, threshold_mc: -50_000, clr_mc: -45_000 };
+        assert_eq!(encode_thermal(&mut buf, 2, &neg, 0), None, "负温上 clr > threshold 同拒");
+    }
+
+    /// 杂音静默（钉死「魔数命中但 dev 未知 → 不 yield Bad」）：宿主靠「有无 ACK」区分
+    /// 「没收到」与「收到但拒」，杂音若吐 Bad 会换来一张假的 ST_BAD 回执。
+    #[test]
+    fn stream_noise_and_unknown_dev_headers_stay_silent() {
+        // 魔数命中 + 未知 dev 的伪头，后接真帧：恰一帧、零 Bad。
+        for dev in [0u8, 4, 9, 0xFF] {
+            let mut stream = MAGIC.to_le_bytes().to_vec();
+            stream.extend_from_slice(&[dev, VER, 0x11, 0x22]);
+            stream.extend_from_slice(&modem_frame());
+            assert_eq!(
+                feed(&stream),
+                vec![Step::Frame(DecodedFrame {
+                    dev: DEV_MODEM,
+                    seq: 9,
+                    changed: 0,
+                    snap: Snapshot::Modem(modem_sample()),
+                })],
+                "未知 dev {dev} 的伪头须静默再同步"
+            );
+        }
+        // 魔数残缺 / 假魔数的杂音前缀：同样恰一帧、零 Bad，且不丢真帧的字节。
+        let noises: [Vec<u8>; 3] = [vec![0x00], vec![0x50, 0x57, 0x53], vec![0x50, 0x57, 0x53, 0x4D, 0x57, 0x53, 0x4D]];
+        for noise in noises {
+            let mut stream = noise.clone();
+            stream.extend_from_slice(&battery_frame());
+            let steps = feed(&stream);
+            if let [Step::Frame(f)] = steps.as_slice() {
+                assert_eq!((f.seq, f.snap), (7, Snapshot::Battery(battery_sample())), "杂音 {noise:02x?} 后的真帧须原样");
+            } else {
+                panic!("杂音 {noise:02x?} 须静默：{steps:?}");
+            }
+        }
+    }
+
+    /// ACK 解析恰长：短一个字节拒、尾随一个字节也拒；st 上界 ST_STALE 收、再大一拒。
+    #[test]
+    fn decode_ack_is_exact_length_with_st_boundaries() {
+        let mut buf = [0u8; ACK_LEN + 2];
+        assert_eq!(encode_ack(&mut buf, DEV_THERMAL, 0xFFFF, ST_STALE), Some(ACK_LEN));
+        assert_eq!(decode_ack(&buf[..ACK_LEN]), Some((DEV_THERMAL, 0xFFFF, ST_STALE)));
+        assert_eq!(decode_ack(&buf[..ACK_LEN - 1]), None);
+        assert_eq!(decode_ack(&buf[..ACK_LEN + 1]), None, "尾随一个字节须拒");
+        assert_eq!(decode_ack(&buf), None);
+        for st in [ST_OK, ST_BAD, ST_STALE] {
+            buf[HEADER_LEN] = st;
+            assert_eq!(decode_ack(&buf[..ACK_LEN]), Some((DEV_THERMAL, 0xFFFF, st)));
+        }
+        buf[HEADER_LEN] = ST_STALE + 1;
+        assert_eq!(decode_ack(&buf[..ACK_LEN]), None);
+        buf[HEADER_LEN] = 0xFF;
+        assert_eq!(decode_ack(&buf[..ACK_LEN]), None);
     }
 }

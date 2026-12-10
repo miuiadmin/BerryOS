@@ -1,10 +1,10 @@
-Type: standard
-Version: 1.15.0
-Status: superseded
-Superseded-by: [iOS视觉与流体交互复刻标准-v1.0.md](iOS视觉与流体交互复刻标准-v1.0.md)
-Updated: 2026-11-18
-
 # BerryUI 三方共性控件、浮层、P1 基础件与Safe区色延伸
+
+Type: standard
+Status: superseded
+Updated: 2026-12-09
+Version: 1.15.0
+Superseded-by: iOS与鸿蒙融合液态玻璃及光场交互标准-v2.0.md
 
 ## 1. 范围
 

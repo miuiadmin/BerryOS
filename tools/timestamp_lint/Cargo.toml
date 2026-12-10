@@ -1,0 +1,21 @@
+[package]
+name = "berry-timestamp-lint"
+# releng §4.1 首条（.agents/plans/releng/design.md「构建非确定性故障排查」）：时间戳泄漏的静态检测器——对
+# Rust、C 与汇编源和 Cargo.toml 检 __DATE__、__TIME__ 宏与 built 库依赖；注释与字符串字面量里的提及、
+# 前缀相同的更长标识符都不算命中。纯 std、零外部依赖、只读扫描；接进 CI 归本节等 owner 的那一条。
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace]
+
+# 独立小工作区（tools/sbom 同形）：判法在 lib（cargo test 走 lib 与 tests/selftest.rs），遍目录与退出去在 bin。
+[lib]
+name = "berry_timestamp_lint"
+path = "src/lib.rs"
+
+[[bin]]
+name = "timestamp-lint"
+path = "src/main.rs"
+
+[dependencies]

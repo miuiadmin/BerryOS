@@ -231,6 +231,7 @@ pub fn spawn_image(
     memory_mib: u32,
     tablet: bool,
     display_mode: Option<&str>,
+    boot_mode: Option<&str>,
     profile_id: &str,
     ram_path: Option<&Path>,
     ext_vnc: Option<&str>,
@@ -341,7 +342,7 @@ pub fn spawn_image(
     // M2 第 12 步：fw_cfg 具名键注入单源化——键集与条件只在 fwcfg_plan
     // 一处定义，spawn_image（真注入）与 doctor（静态推演）同源消费；全景
     // 登记在 tools/fwcfg-keys.toml（bash tools/fwcfg-check.sh 对拍）。
-    for (name, value, _cond) in fwcfg_plan(display_mode, accel) {
+    for (name, value, _cond) in fwcfg_plan_with_boot_mode(display_mode, accel, boot_mode)? {
         if let Some(v) = value {
             cmd.arg("-fw_cfg").arg(format!("name={name},string={v}"));
         }
@@ -368,6 +369,27 @@ pub fn spawn_image(
 /// - rtc：宿主当下 epoch 秒（波一刀 B 状态栏可信化；UTC 口径，读取失败
 ///   = 不注入，内核面降级 -ENOTSUP 静态占位钟）。
 pub fn fwcfg_plan(
+    display_mode: Option<&str>,
+    accel: Accel,
+) -> Vec<(&'static str, Option<String>, bool)> {
+    fwcfg_plan_with_boot_mode(display_mode, accel, None).expect("开机模式缺省不报错")
+}
+
+/// [`fwcfg_plan`] 加上开机模式键 `opt/berry/bootmode`：给了（显式参数或
+/// `BERRY_BOOTMODE`）才注，没给不注——固件侧缺省即 splash。
+pub fn fwcfg_plan_with_boot_mode(
+    display_mode: Option<&str>,
+    accel: Accel,
+    boot_mode: Option<&str>,
+) -> Result<Vec<(&'static str, Option<String>, bool)>> {
+    let mut plan = fwcfg_plan_core(display_mode, accel);
+    if let Some(v) = boot_mode_plan(boot_mode)? {
+        plan.push(("opt/berry/bootmode", Some(v.to_string()), true));
+    }
+    Ok(plan)
+}
+
+fn fwcfg_plan_core(
     display_mode: Option<&str>,
     accel: Accel,
 ) -> Vec<(&'static str, Option<String>, bool)> {
@@ -476,15 +498,147 @@ pub fn firmware() -> Result<PathBuf> {
     ))
 }
 
-/// Blank 0xFF vars store, one per run: deterministic clean boot state.
+/// 每靴一份的固件变量存储：全 0xFF 的空存储，只在头一页预置一条种子变量
+/// UEFI `Timeout = 0`——启动状态仍然每次干净（不继承上一靴的 BootOrder），
+/// 但固件不再每靴干等 5 秒。`BERRY_VARS_SEED=off` 退回纯空存储。
 pub fn create_vars(path: &Path, mib: u64) -> Result<()> {
     let mut f = File::create(path)?;
-    let chunk = vec![0xffu8; 1 << 20];
-    for _ in 0..mib {
+    let blank = seed_disabled();
+    for i in 0..mib {
+        let mut chunk = vec![0xffu8; 1 << 20];
+        if i == 0 && !blank {
+            let seed = vars_seed_page();
+            chunk[..seed.len()].copy_from_slice(&seed);
+        }
         f.write_all(&chunk)?;
     }
     f.flush()?;
     Ok(())
+}
+
+fn seed_disabled() -> bool {
+    std::env::var("BERRY_VARS_SEED").map(|v| v == "off").unwrap_or(false)
+}
+
+/// 固件变量存储头一页的内容（4096 字节）：卷头、变量存储头、一条 `Timeout = 0`。
+///
+/// 为什么种这条：AAVMF（edk2 的 ArmVirtQemu 平台）的启动管理器在引导第一个启动项
+/// 之前，先等 `PcdPlatformBootTimeOut` 秒看有没有人按热键；这个 PCD 以 UEFI 全局
+/// 变量 `Timeout` 为后端、缺省 5 秒（edk2 `ArmVirtPkg/ArmVirtQemu.dsc` 的
+/// `[PcdsDynamicHii]` 段：`PcdPlatformBootTimeOut|L"Timeout"|gEfiGlobalVariableGuid|0x0|5`）。
+/// 空存储里没有这条变量，于是每靴都等满。实测（2026-11-30，edk2-stable202408 预编译
+/// 固件）：预置 `Timeout = 0` 后 `BdsDxe: starting Boot0002` 从 5.408 秒提前到 0.447 秒。
+///
+/// 布局是 UEFI PI 规范的非易失变量存储（edk2 带认证头的形制；安全启动关着，单调
+/// 计数、时间戳、公钥号三项为零）：
+/// - 0x000 `EFI_FIRMWARE_VOLUME_HEADER`（72 字节：卷长 0xC0000、签名 `_FVH`、头长
+///   0x48、块表 256 块乘 0x40000）；
+/// - 0x048 `VARIABLE_STORE_HEADER`（28 字节：签名 = `gEfiAuthenticatedVariableGuid`、
+///   大小 0x3FFB8、格式 0x5A、状态 0xFE）；
+/// - 0x064 变量记录：60 字节头（起始标记 0x55AA、状态 0x3F、属性 NV|BS|RT）加名字
+///   `L"Timeout"`（UTF-16 带结尾零）加数据（UINT16 的 0）。
+///
+/// 这三段结构头就是固件首靴自己会写下的字节；容错写的工作块头不用种，固件自己初始化
+/// （实测只种这一页即可）。换固件版本若不认这份存储，`BERRY_VARS_SEED=off` 退回空
+/// 存储，只多等 5 秒。`tools/mkvars.py` 给 shell 与 Python 冒烟脚本产同一份存储，
+/// 两边都以 [`vars_seed_golden`] 的字节数对拍。
+pub fn vars_seed_page() -> [u8; 4096] {
+    let mut page = [0xffu8; 4096];
+    // 两段结构头共 0x64 字节：先清零（零向量、保留位、块表终止项都应是零），再填字段。
+    page[..0x64].fill(0);
+    // —— 固件卷头 ——
+    let fv_guid: [u8; 16] = [
+        0x8d, 0x2b, 0xf1, 0xff, 0x96, 0x76, 0x8b, 0x4c, 0xa9, 0x85, 0x27, 0x47, 0x07, 0x5b, 0x4f, 0x50,
+    ];
+    page[0x10..0x20].copy_from_slice(&fv_guid);
+    page[0x20..0x28].copy_from_slice(&0xc_0000u64.to_le_bytes()); // 卷长 768 KiB（变量存储加容错写的工作块与备用块）
+    page[0x28..0x2c].copy_from_slice(b"_FVH");
+    page[0x2c..0x30].copy_from_slice(&0x0000_0e36u32.to_le_bytes()); // 属性
+    page[0x30..0x32].copy_from_slice(&0x48u16.to_le_bytes()); // 头长
+    // 0x34..0x36 扩展头偏移（零）、0x36 保留（零）
+    page[0x37] = 2; // 修订
+    page[0x38..0x3c].copy_from_slice(&0x0100u32.to_le_bytes()); // 块数
+    page[0x3c..0x40].copy_from_slice(&0x4_0000u32.to_le_bytes()); // 块长 256 KiB（擦除块）
+    // 0x40 起 8 字节零 = 块表终止项；校验和 = 使头内 u16 之和为零。
+    let sum: u32 = page[..0x48]
+        .chunks_exact(2)
+        .map(|w| u16::from_le_bytes([w[0], w[1]]) as u32)
+        .sum();
+    let checksum = (!(sum as u16)).wrapping_add(1);
+    page[0x32..0x34].copy_from_slice(&checksum.to_le_bytes());
+    // —— 变量存储头 ——
+    let store_guid: [u8; 16] = [
+        0x78, 0x2c, 0xf3, 0xaa, 0x7b, 0x94, 0x9a, 0x43, 0xa1, 0x80, 0x2e, 0x14, 0x4e, 0xc3, 0x77, 0x92,
+    ];
+    page[0x48..0x58].copy_from_slice(&store_guid);
+    page[0x58..0x5c].copy_from_slice(&0x3_ffb8u32.to_le_bytes()); // 大小（0x40000 − 0x48）
+    page[0x5c] = 0x5a; // 格式
+    page[0x5d] = 0xfe; // 状态：健康
+    // 0x5e..0x64 保留零
+    // —— 变量记录 ——
+    let name: Vec<u8> = "Timeout\0".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let mut rec = Vec::with_capacity(60 + name.len() + 2);
+    rec.extend_from_slice(&0x55aau16.to_le_bytes()); // 起始标记
+    rec.push(0x3f); // 状态：已加入
+    rec.push(0); // 保留
+    rec.extend_from_slice(&0x0000_0007u32.to_le_bytes()); // 属性：NV | BS | RT
+    rec.extend_from_slice(&[0; 8]); // 单调计数
+    rec.extend_from_slice(&[0; 16]); // 时间戳
+    rec.extend_from_slice(&0u32.to_le_bytes()); // 公钥号
+    rec.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    rec.extend_from_slice(&2u32.to_le_bytes()); // 数据长
+    rec.extend_from_slice(&[
+        0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c,
+    ]); // 属主：gEfiGlobalVariableGuid
+    rec.extend_from_slice(&name);
+    rec.extend_from_slice(&0u16.to_le_bytes()); // Timeout = 0
+    page[0x64..0x64 + rec.len()].copy_from_slice(&rec);
+    page
+}
+
+/// 种子页的黄金字节（十六进制）：自举靴实测可用、固件原样认下的那份存储的头 178 字节
+/// （卷头 72、存储头 28、记录 78）。Rust 生成器与 `tools/mkvars.py` 都对它。
+pub const VARS_SEED_GOLDEN_HEX: &str = concat!(
+    "00000000000000000000000000000000",
+    "8d2bf1ff96768b4ca9852747075b4f50",
+    "00000c00000000005f465648360e0000",
+    "4800f8f8000000020001000000000400",
+    "0000000000000000782cf3aa7b949a43",
+    "a1802e144ec37792b8ff03005afe0000",
+    "00000000aa553f000700000000000000",
+    "00000000000000000000000000000000",
+    "00000000000000001000000002000000",
+    "61dfe48bca93d211aa0d00e098032b8c",
+    "540069006d0065006f00750074000000",
+    "0000"
+);
+
+pub fn vars_seed_golden() -> Vec<u8> {
+    (0..VARS_SEED_GOLDEN_HEX.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&VARS_SEED_GOLDEN_HEX[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// 开机模式键 `opt/berry/bootmode`：显式参数优先，其次环境变量 `BERRY_BOOTMODE`；
+/// 两处都没给就不注（固件侧缺省即 splash）。取值只认 `splash` 与 `verbose`。
+/// 读者是 BerryBoot（fw_cfg MMIO）与内核（回退）。
+pub fn boot_mode_plan(explicit: Option<&str>) -> Result<Option<&'static str>> {
+    let raw = match explicit {
+        Some(v) => v.trim().to_ascii_lowercase(),
+        None => match std::env::var("BERRY_BOOTMODE") {
+            Ok(v) => v.trim().to_ascii_lowercase(),
+            Err(_) => return Ok(None),
+        },
+    };
+    match raw.as_str() {
+        "splash" => Ok(Some("splash")),
+        "verbose" => Ok(Some("verbose")),
+        other => Err(BerryError::env(format!(
+            "boot mode must be splash | verbose, got {other:?}"
+        ))
+        .with_hint("--boot-mode splash|verbose, or BERRY_BOOTMODE=splash|verbose")),
+    }
 }
 
 /// M2 第 5 步：vars.fd 可选持久（默认关）。blank 重造是「确定性干净启动」
@@ -660,6 +814,13 @@ mod vars_store_tests {
     use super::*;
     use crate::run_dir::ENV_LOCK;
 
+    /// 带种子的存储：全长 = mib MiB，头 178 字节等于黄金字节，其后全 0xff。
+    fn assert_paged_store(data: &[u8], mib: u64) {
+        assert_eq!(data.len() as u64, mib << 20);
+        assert_eq!(&data[..VARS_SEED_GOLDEN_HEX.len() / 2], &vars_seed_golden()[..]);
+        assert!(data[VARS_SEED_GOLDEN_HEX.len() / 2..].iter().all(|&b| b == 0xff));
+    }
+
     fn tmp_home(tag: &str) -> PathBuf {
         let tmp = std::env::temp_dir().join(format!("berry-vars-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -700,11 +861,11 @@ mod vars_store_tests {
         let run = tmp.join("run");
         std::fs::create_dir_all(&run).unwrap();
         let got = vars_store(&run, 2).unwrap();
-        // 不在则造 blank 到持久位：0xff × mib MiB。
+        // 不在则造到持久位：头一页带种子，其余 0xff。
         assert_eq!(got, persist);
         let data = std::fs::read(&persist).unwrap();
         assert_eq!(data.len(), 2 * 1024 * 1024);
-        assert!(data.iter().all(|&b| b == 0xff));
+        assert_paged_store(&data, 2);
         assert!(!run.join("vars.fd").exists());
         std::env::remove_var("BERRY_VARS_PERSIST");
         let _ = std::fs::remove_dir_all(&tmp);
@@ -718,12 +879,12 @@ mod vars_store_tests {
         let run = tmp.join("run");
         std::fs::create_dir_all(&run).unwrap();
         let got = vars_store(&run, 1).unwrap();
-        // 未设：one-per-run blank（现状零漂移）。
+        // 未设：one-per-run（头一页带种子，其余 0xff）。
         assert_eq!(got, run.join("vars.fd"));
         assert!(got.is_file());
         let data = std::fs::read(&got).unwrap();
         assert_eq!(data.len(), 1 << 20);
-        assert!(data.iter().all(|&b| b == 0xff));
+        assert_paged_store(&data, 1);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
@@ -840,10 +1001,89 @@ mod weak_face_tests {
         let p = tmp.join("vars.fd");
         create_vars(&p, 2).unwrap();
         let data = std::fs::read(&p).unwrap();
-        // blank = 0xff × mib MiB，确定性干净启动的设计前提。
+        // 头一页带 Timeout = 0 的种子，其余 0xff；全长 = mib MiB。
         assert_eq!(data.len(), 2 * 1024 * 1024);
+        assert_eq!(&data[..178], &vars_seed_golden()[..]);
+        assert!(data[178..].iter().all(|&b| b == 0xff));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vars_seed_page_matches_firmware_written_bytes() {
+        let _g = ENV_LOCK.lock().unwrap();
+        // 生成器与黄金字节逐字节相等（黄金取自实靴可用、固件原样认下的那份存储）。
+        let page = vars_seed_page();
+        assert_eq!(&page[..178], &vars_seed_golden()[..]);
+        assert!(page[178..].iter().all(|&b| b == 0xff));
+        // 卷头的 u16 之和为零（固件校验它）。
+        let sum: u32 = page[..0x48]
+            .chunks_exact(2)
+            .map(|w| u16::from_le_bytes([w[0], w[1]]) as u32)
+            .sum();
+        assert_eq!(sum & 0xffff, 0);
+        // 记录自洽：起始标记、状态、属性、名长、数据长、名字、数据。
+        assert_eq!(&page[0x64..0x66], &0x55aau16.to_le_bytes());
+        assert_eq!(page[0x66], 0x3f);
+        assert_eq!(&page[0x68..0x6c], &7u32.to_le_bytes());
+        let nlen = u32::from_le_bytes(page[0x88..0x8c].try_into().unwrap()) as usize;
+        let dlen = u32::from_le_bytes(page[0x8c..0x90].try_into().unwrap()) as usize;
+        assert_eq!((nlen, dlen), (16, 2));
+        // 属主 = gEfiGlobalVariableGuid。
+        assert_eq!(
+            &page[0x90..0xa0],
+            &[0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c]
+        );
+        let name: String = page[0xa0..0xa0 + nlen]
+            .chunks_exact(2)
+            .map(|w| char::from_u32(u16::from_le_bytes([w[0], w[1]]) as u32).unwrap())
+            .collect();
+        assert_eq!(name, "Timeout\0");
+        assert_eq!(&page[0xa0 + nlen..0xa0 + nlen + dlen], &[0, 0]);
+    }
+
+    #[test]
+    fn vars_seed_off_gives_blank_store() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::set_var("BERRY_VARS_SEED", "off");
+        let tmp = tmp_dir("varsoff");
+        let p = tmp.join("vars.fd");
+        create_vars(&p, 1).unwrap();
+        let data = std::fs::read(&p).unwrap();
+        std::env::remove_var("BERRY_VARS_SEED");
+        assert_eq!(data.len(), 1 << 20);
         assert!(data.iter().all(|&b| b == 0xff));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn boot_mode_plan_precedence_and_values() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("BERRY_BOOTMODE");
+        assert_eq!(boot_mode_plan(None).unwrap(), None);
+        assert_eq!(boot_mode_plan(Some("splash")).unwrap(), Some("splash"));
+        assert_eq!(boot_mode_plan(Some("Verbose")).unwrap(), Some("verbose"));
+        std::env::set_var("BERRY_BOOTMODE", "verbose");
+        assert_eq!(boot_mode_plan(None).unwrap(), Some("verbose"));
+        // 显式参数压过环境变量。
+        assert_eq!(boot_mode_plan(Some("splash")).unwrap(), Some("splash"));
+        std::env::set_var("BERRY_BOOTMODE", "loud");
+        let err = boot_mode_plan(None).unwrap_err();
+        assert_eq!(err.code, 3);
+        assert!(err.message.contains("loud"));
+        std::env::remove_var("BERRY_BOOTMODE");
+        assert!(boot_mode_plan(Some("loud")).is_err());
+        // 五键计划不带开机模式键；给了才有，且是第六条。
+        std::env::remove_var("BERRY_BOOTMODE");
+        let five = fwcfg_plan(None, Accel::Tcg);
+        assert!(!five.iter().any(|(n, _, _)| *n == "opt/berry/bootmode"));
+        let six = fwcfg_plan_with_boot_mode(None, Accel::Tcg, Some("verbose")).unwrap();
+        assert_eq!(six.len(), five.len() + 1);
+        assert_eq!(six.last().unwrap().0, "opt/berry/bootmode");
+        assert_eq!(six.last().unwrap().1.as_deref(), Some("verbose"));
+        assert_eq!(
+            fwcfg_plan_with_boot_mode(None, Accel::Tcg, None).unwrap().len(),
+            five.len()
+        );
     }
 
     #[test]
@@ -1020,6 +1260,7 @@ mod spawn_image_argv_tests {
             256,
             false,
             None,
+            None,  // 开机模式：未给
             "testprof",
             None,
             None,
@@ -1102,6 +1343,7 @@ mod spawn_image_argv_tests {
             512,
             false,
             Some("480x1000@60"),
+            None,
             "testprof",
             None,
             None,
@@ -1148,6 +1390,7 @@ mod spawn_image_argv_tests {
             Accel::Tcg,
             128,
             true,
+            None,
             None,
             "testprof",
             Some(&ram),

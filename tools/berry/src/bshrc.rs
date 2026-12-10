@@ -41,9 +41,10 @@ use crate::error::{BerryError, Result};
 use crate::qemu::default_data_disk;
 use crate::run_dir;
 
-// ── 帽常量（W4：写端 fail-closed；读端帽镜像自 bsh rc_load）──────────────
+// ── 帽常量（W4：写端 fail-closed；读端帽镜像自 bsh rc_load 与 rc_line_of）──
 
-/// 键长帽（1..=32B——rc_load `eq==0 || eq>32` skip 镜像）。
+/// 键长帽（1..=32B——bsh `rc_line_of` 的 `eq == 0 || eq > 32` 坏行判镜像；
+/// 读端另过 `is_var_name` 键白名单，写端同则见 `check_caps`）。
 pub const KEY_MAX: usize = 32;
 /// 单行内容帽（key+'='+value 字节；读端 128B 行帽剥 CR 余量）。
 pub const LINE_MAX: usize = 126;
@@ -80,11 +81,13 @@ pub enum Line {
     Entry { key: Vec<u8>, value: Vec<u8> },
 }
 
-/// rc_load 同款解析（宿主镜像）：split '\n' → 尾 '\r' 剥除（在行帽检查后）
-/// → 首 '=' 切键 → 键 1..=32B；空行/首 '#'/行 >128B/无 '=' 行不入键面
-/// （Comment 原样保留）。总量帽模拟：>8192 时读侧停在 ≤8192+256 处
-/// （rc_load 256B 读块同构——见 bsh rc_load 的 read 循环）；尾换行产生的
-/// 幻影空段丢弃（rc_load `is_empty` skip 的结构性对应，真空行保留）。
+/// 读端帽的宿主镜像：行序同 bsh rc_load——split '\n' → 尾 '\r' 剥除（在
+/// 行帽检查后）→ 首 '=' 切键 → 键 1..=32B（bsh `rc_line_of` 的键长判；
+/// 其键白名单不在宿主解析面——`set` 写端在 `check_caps` 拦）；空行/首
+/// '#'/行 >128B/无 '=' 行不入键面（Comment 原样保留）。总量帽模拟：>8192
+/// 时读侧停在 ≤8192+256 处（rc_load 256B 读块同构——见 bsh rc_load 的
+/// read 循环）；尾换行产生的幻影空段丢弃（rc_load `is_empty` skip 的
+/// 结构性对应，真空行保留）。
 pub fn parse_lines(data: &[u8]) -> Vec<Line> {
     let end = if data.len() > RC_READ_CAP {
         (RC_READ_CAP + 256).min(data.len())

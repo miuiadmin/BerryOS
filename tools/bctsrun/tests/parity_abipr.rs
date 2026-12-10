@@ -12,6 +12,7 @@
 //!
 //! Python 缺席 = skip（t1/t2/reconcile parity 同款守卫）。
 
+mod common;
 use bctsrun::{abi_level, img_pr_check};
 use std::path::PathBuf;
 use std::process::Command;
@@ -67,8 +68,9 @@ fn abilvl_real_source_and_mutants_parity() {
         eprintln!("skip: python3 absent");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("bctsrun-abilpar-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // 原子占位（common::claim_dir）——旧 `<pid>` 固定名 + create_dir_all 形：单测内仅一次
+    // 分配无同 tick 面，但同 pid 跨次运行残件不隔离（撞名即复用他次现场）。
+    let dir = common::claim_dir("abilpar");
     // ①真源：双侧 stdout 全等
     let root = repo_root().join("tools/abi.toml");
     let root_str = root.to_str().unwrap();
@@ -140,8 +142,9 @@ fn imgpr_ok_and_rejects_parity() {
         eprintln!("skip: python3 absent");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("bctsrun-imgprpar-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // 原子占位（common::claim_dir）——旧 `<pid>` 固定名 + create_dir_all 形：单测内仅一次
+    // 分配无同 tick 面，但同 pid 跨次运行残件不隔离（撞名即复用他次现场）。
+    let dir = common::claim_dir("imgprpar");
     let ok_manifest = "berryos-manifest v1 format_frozen=2026-11-10 entries=04\n\
         item path=/EFI/BOOT/BOOTAA64.EFI   sha256=8387 platform_revision=0000000001\n\
         item path=/HELLO.TXT               sha256=e585 platform_revision=0000000001\n";
@@ -209,8 +212,9 @@ fn imgpr_regex_edge_parity() {
         eprintln!("skip: python3 absent");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("bctsrun-imgpredge-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // 原子占位（common::claim_dir）——旧 `<pid>` 固定名 + create_dir_all 形：单测内仅一次
+    // 分配无同 tick 面，但同 pid 跨次运行残件不隔离（撞名即复用他次现场）。
+    let dir = common::claim_dir("imgpredge");
     // 正则边界族（每腿 = 独立 manifest 文件，py/rust 同参对拍 stdout+exit+stderr）
     let faces: Vec<(&str, &str, i64)> = vec![
         // 贪心最右位（左位右有余文不可行）

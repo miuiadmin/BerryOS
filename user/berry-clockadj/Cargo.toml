@@ -1,0 +1,18 @@
+[package]
+name = "berry-clockadj"
+version.workspace = true
+edition = "2021"
+# i18n-a11y §一 条款 1 首刀（.agents/plans/i18n-a11y/design.md 契约一
+# 「单调守恒与渐进斜率校准」）：`timed` 校准逻辑的纯函数核——权威时间与
+# 本地壁钟的偏差是该对阶（Step）还是该斜率微调（Slew），以及微调期间按
+# 单调流逝量折算壁钟。两个数值契约（对阶门限与斜率帽）规范没写死，作
+# 调用方参数；时间全由调用方给，不读时钟不碰设备。家族形态照
+# berry-aiproto：零 unsafe、零依赖、零分配、零 IO；
+# `cfg_attr(not(test), no_std)`（库本体 no_std，workspace none-target 全量
+# 构建可编），test 构建放开 std 仅为测试挂具。内核原语 `0x64
+# berry_clock_adjust`、`TimeResourceCap` 与 NTS 归后续刀；host 测试经
+# justfile test-host 显式行跑。
+description = "BerryOS clock calibration core: slew-vs-step decision and exact slew integrator as pure functions (i18n-a11y contract 1.1)"
+license = "Apache-2.0"
+
+[dependencies]

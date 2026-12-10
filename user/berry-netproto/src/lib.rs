@@ -28,7 +28,9 @@
 //!   权威在上游 IP total_len，TCP 头自身无长度字段）
 //! - DNS（A 查询编码 + A 应答解析，RFC 1035 子集——flags 恒 RD、QDCOUNT
 //!   恒 1、应答跳 CNAME 取首个 A；名字支持 0xC0 压缩指针，环防护 =
-//!   指针目标必须严格小于当前位置，见 [`parse_dns_a_reply`]）
+//!   指针目标必须严格小于当前位置，另加展开长与跳转次数两道工作量上限
+//!   ——后向指针 + 前向 label 转回指针位的环只靠前者拦不住，见
+//!   [`parse_dns_a_reply`]）
 //!
 //! 一切多字节字段网络字节序（BE）；TTL=64/ICMP code=0 等 v1 定值由编码
 //! 侧内部写死，参数面只收调用方可变项（地址/操作码/id/seq/payload）。
@@ -701,13 +703,26 @@ pub fn encode_dns_query_a(out: &mut [u8], id: u16, name: &str) -> Option<usize> 
     Some(total)
 }
 
+/// 域名总长上限（RFC 1035 §2.3.4：各 label 的长度前缀与本体加根终结符
+/// 至多 255 字节——本 crate 能编出的名字恰以它为帽）。跳过 name 时按它
+/// 计展开长，只为让跳过在有界步内结束。
+const DNS_NAME_MAX: usize = 255;
+/// 一次 name 跳过的**指针跳转次数上限**（合法压缩链只有几跳）。
+const DNS_PTR_JUMPS_MAX: usize = 32;
+
 /// 跳过应答里的一个 name 字段，返回**下一字段的偏移**。支持 0xC0 压缩
-/// 指针；环防护 = 指针目标必须严格小于当前读位（前向指针一律拒——自指
-/// /互指环与越界同死状）。指针位点的结束偏移 = 指针处 + 2（指针即本
-/// 记录内 name 的终点；终结符属于被指向的 name 主体，不再计入）。
+/// 指针；环防护两道：① 指针目标必须严格小于当前读位（前向指针一律拒——
+/// 自指 / 互指环与越界同死状）；② 展开长与跳转次数各有上限。只有 ① 不
+/// 够：`[label][指针→label]` 这种形（指针后向、label 前向又走回指针位）
+/// 每一跳都满足「目标 < 当前位」，却永远转不出去——2026-12-07 巡检实证，
+/// vnet 的收帧循环会卡死在这样一个应答上。指针位点的结束偏移 = 指针处
+/// + 2（指针即本记录内 name 的终点；终结符属于被指向的 name 主体，不再
+/// 计入）。每轮至少消耗一道上限，循环必止。
 fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
     let mut end: Option<usize> = None;
     let mut jumped = false;
+    let mut work = 0usize;
+    let mut jumps = 0usize;
     while pos < buf.len() {
         let b = buf[pos];
         if b == 0 {
@@ -715,6 +730,10 @@ fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
         }
         if b & 0xC0 == 0xC0 {
             let ptr = (((b & 0x3F) as usize) << 8) | *buf.get(pos + 1)? as usize;
+            jumps += 1;
+            if jumps > DNS_PTR_JUMPS_MAX {
+                return None; // 跳转次数越帽：环或畸形链
+            }
             if !jumped {
                 end = Some(pos + 2); // 只锚首个指针位（指针链终点同此处）
             }
@@ -726,6 +745,10 @@ fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
         } else if b & 0xC0 != 0 {
             return None; // 保留位形（0b01/0b10）非 label 非指针
         } else {
+            work += 1 + b as usize;
+            if work + 1 > DNS_NAME_MAX {
+                return None; // 展开长越帽（+1 = 根终结符）：超长名或 label 转圈
+            }
             pos += 1 + b as usize; // label：长度前缀 + 本体
         }
     }

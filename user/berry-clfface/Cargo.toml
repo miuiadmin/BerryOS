@@ -1,0 +1,23 @@
+[package]
+name = "berry-clfface"
+# CP-13 classifier v3 首刀：intent 分类器纯面（host 可测）。
+# - 只消费第一级特征（wakes / switches——QEMU 可靠纪律）；
+# - 只对 UNSPECIFIED(0x00) 定档；
+# - 判定律单源在此，sched 侧 Fair::tick 消费即唯一事实源。
+# 形态照 user 族独立小工作区例（空 [workspace] escape 根 workspace，
+# 不入 user/Cargo.toml members——CP-13 接线窗零碰）。
+version = "0.2.0"
+edition = "2021"
+description = "BerryOS intent classifier pure face: CP-13 v3 first cut, host-testable, no_std"
+license = "Apache-2.0"
+
+[workspace]
+
+[lib]
+name = "berry_clfface"
+path = "src/lib.rs"
+
+[dependencies]
+# intent 编码冻结常量单源（0x00 UNSPECIFIED / 0x02 INTERACTIVE /
+# 0x03 UTILITY / 0x04 BACKGROUND）——本 crate 不复写。
+berry-intface = { path = "../../intface" }

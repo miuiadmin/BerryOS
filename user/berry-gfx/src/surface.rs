@@ -1,3 +1,9 @@
+// 孤儿文件（不参与编译）——保留供历史参考，待归档
+// 地基线（F3 落地 Berry Design 主题基元）的件——XRGB 直接表面路径：lib.rs 没有
+// `mod surface`，全仓没有引用（tools/gui_guard.py 还留着一条禁用本模块的规则），
+// 文件里的 5 条单测从不执行（2026-12-08 核过）。现役的光栅走 raster.rs（经
+// Queue::submit）。要不要接回编译面归 owner。勿当现役代码引用或审计。
+
 //! BerryGFX XRGB 表面基元（GUI F3）。
 //!
 //! 这里是 soft 直接表面路径的**形状单源**：straight-alpha 混合、3×3

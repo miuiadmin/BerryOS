@@ -20,7 +20,12 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-import tomllib
+try:
+    import tomllib
+except ImportError:
+    print("design ledger: FAIL: 需要 Python ≥3.11（标准库 tomllib）——macOS 自带的 /usr/bin/python3 是 3.9.6，"
+          "用 brew python3 或别的 3.11 以上版本（仓的 Python 地板见 tools/floor-check.sh）", file=sys.stderr)
+    sys.exit(1)
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]

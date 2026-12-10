@@ -40,10 +40,13 @@ default: run
 # echo/talker/thrchild/dpgp 平像进 user/userbins/，pass 2 svcmgr 才 include_bytes!
 # 内嵌（单遍 workspace 无编排保证，鸡生蛋只能拆两刀）。--max 墙：子程序
 # 4096（2 页映射 [0x1000,0x3000) 里首页装镜像、次页是栈——越页即吃栈）；
-# svcmgr 163840 = UserProcess::build 的 D3 帽（A7-4 段② 64→128KiB 同步抬
+# svcmgr 196608 = UserProcess::build 的 D3 帽（A7-4 段② 64→128KiB 同步抬
 # ——libc 信号面并入后平像 69.6KB 超 64KiB 旧帽；CP-08 再抬 128→160KiB——
-# PM 预拉 arm 落段 + pager 钉位 0x1E000→0x28000 同值双改，平像恰满帽零
-# 余量 by design）；T-1 thrchild 16384（4 页墙
+# PM 预拉 arm 落段 + pager 钉位 0x1E000→0x28000 同值双改；2026-11-29 字体
+# 图标线与九刀收口线并入后再抬 160→176KiB、钉位上移到 0x2C000；2026-12-04
+# 活应用名额四提到六把余量用到只剩 336 字节，调度域小刀四把的 svcmgr 面再长
+# 415 字节，再抬 176→192KiB、钉位上移到 0x30000，内核
+# USER_CODE_MAX 同步对齐成 48 页；平像恰满帽零余量 by design）；T-1 thrchild 16384（4 页墙
 # ——t2 栈 2048B 内嵌 .bss 与代码共页，平像恰 1 页；镜像最大 4 页时 svcmgr
 # 映射窗 [0x1000,0x7000) 的主栈区仍余 2 页）；G4-2 dpgp 8192（2 页墙——零
 # 句柄受验子像 1 页）。内核侧产物 kernel/src/userbins/
@@ -120,7 +123,7 @@ build-user:
         ../kernel/src/userbins/abuser.bin --max 4096
     "$ELF2FLAT" \
         cargo-target/aarch64-unknown-none/release/svcmgr \
-        ../kernel/src/userbins/svcmgr.bin --max 163840
+        ../kernel/src/userbins/svcmgr.bin --max 196608
     # G-eco-d：std 面——stdhello（musl target + berry-libc shim + berry-ld
     # 剥 musl crt；-zmax-page-size=4096 压 PT_LOAD 间隙，G-eco-a 同款教训）。
     # d-3c：hexyl（上游 main.rs 逐字 + 生态依赖树全量——D4 路线①最终验证）。
@@ -232,14 +235,12 @@ build-user:
     # berry-libc statfs 真值桩（OP_STATFS RPC）+ /etc/mtab（fsmgr 启动
     # 预建，挂载表回落件）；du 零新 libc 面（stat/opendir/readdir 全
     # C-1 已有）。bsh df_selftest 验收（`DF ok`）。
-    # C-2c 挂账刀：+tail/env/date（=0.12.0 同锁步，uu 家族 23 成员；
-    # 源码档案 docs/挂账-C2c深坑件/uu/ 归位）。补桩面：tail = epoll/
-    # eventfd/inotify 七枚 ENOSYS（-f 尾随链 v1 无实现，运行期不可达）；
-    # env = sigprocmask 手写桩 + sigrtmin/max 定值（34/64）；date =
-    # clock_getres 谎报 1ns 成功（上游 unwrap 档失败即 panic）+
-    # clock_settime EPERM。bsh u4_selftest 验收（`U4 ok`）。
+    # C-2c 挂账刀：+tail/env/date（=0.12.0 同锁步，uu 家族 23 入口；
+    # 2026-12-03 多入口刀：23 个独立 bin 收进单盒 `uubox`——一份 ELF 共享
+    # std/uucore/clap/ICU，rootfs 里由 tools/rootfs-manifest.toml [symlinks]
+    # 铺 23 条 POSIX 符号链接指向 `uubox`，归档与常驻运存同降 ~19 MiB）。
     CARGO_TARGET_DIR=bins/uu/cargo-target RUSTFLAGS="-C linker=$ROOT/tools/berry-ld -C linker-flavor=ld.lld -C link-arg=-zmax-page-size=4096" \
-        cargo build --release --manifest-path bins/uu/Cargo.toml \
+        cargo build --release --manifest-path bins/uu/Cargo.toml -p uubox \
         --target aarch64-unknown-linux-musl
     # C-2c 挂账刀：自写三件 grep/find/which（uu_* 供源硬依赖 onig C 正则
     # 库无 feature 门可关——互斥实证不通，自写语义子集替代；stdhello
@@ -337,8 +338,8 @@ build-user:
     # G4 X-4：dpgx（exec 装载差分子——单 PT_LOAD 特形链接脚本
     # bins/dpgx/link-dpgx.ld：单 LOAD 单 k=−0x200000（X-4e：FILEHDR
     # PHDRS 吃头进段——先前 −0x1ff000 时头在段外，__ehdr_start=0 杀胎）
-    # + tdata pad 页齐 →
-    # filesz 端==fs_top = bss 文件域窗空 → berry-exec congruent 六查全过
+    # + 页齐填充节在 TLS 模板之前（.pagepad）→ bss 全落零域窗 →
+    # berry-exec congruent 门全过
     # = demand 首个真消费者（现役 musl 族分段多 k 全走 eager 兜底，X-4
     # 宿主清点实证）。仅 bench dpgx_foot 配对拉起，rootfs `dpgx.on` 缺席
     # 即整段静默 = smoke 零漂移 by construction。-T 走绝对路径（linker
@@ -456,6 +457,64 @@ build-user:
     # 双份同源义务，见 tools/tlsscan.py 头注。
     python3 ../tools/tlsscan.py --check ../rootfs.cpio
 
+# 命令行专用 rootfs 变体（CLI/GUI 分离；验证 = just smoke-cli）：清单 = 平台
+# 基座表减 GUI 专属条目，由 tools/rootfs_variant.py `cli` 变体**派生**（不写
+# 第二份手写表——基座加 bin 自动跟进；漏标只多带一个死二进制，不缺命令）。
+# 产链 = build-user 的 mkcpio 块同款（先编后用 + CARGO_TARGET_DIR 钉位 +
+# --split 32 + TLS lint），只换清单与出档名：mkcpio 出档名本就是自由参数
+#（分卷 = rootfs-cli0.cpio…；.gitignore `/rootfs*.cpio` 已覆盖）。标准链零动：
+# rootfs*.cpio 与 run-rootfs/smoke 的「rootfs0 在席性」发现序不认 rootfs-cli*
+# （独立词干；mkcpio 的陈卷清理只清自家词干）。拓扑合同：内核 fw_cfg 具名卷
+# 恒为 opt/berry/rootfs[0..9]——卷名在宿主文件名里不体现，run-rootfs-cli /
+# smoke-cli.sh 把本产物挂到同名键。
+build-user-cli: build-user
+    #!/bin/sh
+    set -e
+    ROOT_ABS=$(pwd)
+    HOST_TRIPLE="{{host}}"
+    python3 tools/rootfs_variant.py cli --out out/rootfs-cli-manifest.toml
+    CARGO_TARGET_DIR="$ROOT_ABS/tools/mkcpio/cargo-target" \
+        cargo build --release --manifest-path "$ROOT_ABS/tools/mkcpio/Cargo.toml" \
+        --target "$HOST_TRIPLE"
+    cd user
+    "$ROOT_ABS/tools/mkcpio/cargo-target/$HOST_TRIPLE/release/mkcpio" ../rootfs-cli.cpio \
+        --manifest ../out/rootfs-cli-manifest.toml \
+        --split 32
+    python3 ../tools/tlsscan.py --check ../rootfs-cli.cpio
+
+# 无头服务器专用 rootfs 变体（正选仅含 Shell/管理核心，零 GUI/字库/输入件；
+# 如需桌面环境可按需叠加 DESKTOP_ENV_LAYER 或选 server-with-desktop）。
+build-user-server-headless: build-user
+    #!/bin/sh
+    set -e
+    ROOT_ABS=$(pwd)
+    HOST_TRIPLE="{{host}}"
+    python3 tools/rootfs_variant.py server-headless --out out/rootfs-server-headless-manifest.toml
+    CARGO_TARGET_DIR="$ROOT_ABS/tools/mkcpio/cargo-target" \
+        cargo build --release --manifest-path "$ROOT_ABS/tools/mkcpio/Cargo.toml" \
+        --target "$HOST_TRIPLE"
+    cd user
+    "$ROOT_ABS/tools/mkcpio/cargo-target/$HOST_TRIPLE/release/mkcpio" ../rootfs-server-headless.cpio \
+        --manifest ../out/rootfs-server-headless-manifest.toml \
+        --split 32
+    python3 ../tools/tlsscan.py --check ../rootfs-server-headless.cpio
+
+# 穿戴手表专用 rootfs 变体（显式正选锚点：零 launcher / 手机 app/*.bap / 回落大字库）。
+build-user-watch: build-user
+    #!/bin/sh
+    set -e
+    ROOT_ABS=$(pwd)
+    HOST_TRIPLE="{{host}}"
+    python3 tools/rootfs_variant.py watch --out out/rootfs-watch-manifest.toml
+    CARGO_TARGET_DIR="$ROOT_ABS/tools/mkcpio/cargo-target" \
+        cargo build --release --manifest-path "$ROOT_ABS/tools/mkcpio/Cargo.toml" \
+        --target "$HOST_TRIPLE"
+    cd user
+    "$ROOT_ABS/tools/mkcpio/cargo-target/$HOST_TRIPLE/release/mkcpio" ../rootfs-watch.cpio \
+        --manifest ../out/rootfs-watch-manifest.toml \
+        --split 32
+    python3 ../tools/tlsscan.py --check ../rootfs-watch.cpio
+
 # SDK-2 集成化（P3 前置刀）：现役签名链「在签」——rootfs-manifest 九 app
 # dev 签发一键化。流程 = berry-sign keygen（tools/testkeys/dev 缺则产——
 # dev 密钥纪律 = tools/testkeys/README.md，钥本体不入仓）→ 逐 app 条目
@@ -530,24 +589,23 @@ build-release: docs-guard abi-check build-user
     python3 tools/size.py --assert-flip {{KERNEL_RELEASE}}
 
 # 入口规则门禁（AGENTS 注入预算 + 探针/锚点/迁出目标）——build/check/CI 前置
+# 公开镜像形态：docs-guard 依赖 AGENTS.md（内部档不在镜像）——降级 no-op，
+# 构建/CI 前置门回到 cargo/just 本体（AGENTS 预算门是内部治理，不约束外部贡献者）
 docs-guard:
-    python3 tools/docs_guard.py
+    @echo "public mirror: docs-guard skipped (internal governance doc absent)" 
 
-# 计数事实制品对拍（工程纪律刀阶段 4；规则/16 §3）——数字自证面；
-# 刷新 = facts --update（动计数输入面的同一提交带刷）。
-# 二期 P1 起走信封+回执双包裹（gate-wrap）：跑前跑后键一致才落回执，
-# 判决文件化——启动器退出码与工作判决分家。
-facts:
-    bash tools/gate-wrap.sh facts facts --files tools/facts.py tools/facts.txt -- python3 tools/facts.py
 
-facts-update:
-    python3 tools/facts.py --update
-
-# 可写全局清单门禁（Ginux writable-globals 借法）：新增 static mut 必须入册
+# 可写全局清单门禁（Ginux writable-globals 借法）：新增 static mut 或带 UnsafeCell 的 static 必须入册
 writable-globals:
     python3 tools/writable_globals.py --check
 
-check: docs-guard writable-globals abi-check build-user
+# 帧分配器裸口的文件门（内核小刀第二批；tools/alloc-gate.sh 头注）——`mm::frames()`
+# 不取 ALLOC_LOCK，只许 boot 专用文件（脚本内清单）调用；运行期文件里出现即红。
+# check/CI 前置；自检接线在 test-host。
+alloc-gate:
+    {{BASH}} tools/alloc-gate.sh
+
+check: docs-guard writable-globals abi-check alloc-gate build-user
     cargo check
 
 # 默认机型 virt + -kernel ELF：QEMU 直加载，起始 EL1。期望输出: 1BerryOS boot
@@ -698,6 +756,33 @@ run-rootfs: build
         -fw_cfg name=opt/berry/simdev,string=1 \
         2>&1 | tee "out/logs/run-rootfs-$(date +%s).log"
 
+# 串口交互起命令行专用 rootfs（build-user-cli 产物）。拓扑 = smoke-cli 腿 cli
+# 同款：-kernel + fw_cfg 具名卷（opt/berry/rootfs* ← rootfs-cli*.cpio——卷名
+# 是内核合同、宿主文件名只是载体）+ 生产形键对 noktest + demo-face=off（bsh
+# 跳过启动自验链直进交互循环、内核演示舰队关——与宿主设备壳 berry 的
+# fwcfg_plan 同键对）+ virtio-tablet；无 netdev 无盘无 sim（无盘 = fsmgr 走
+# RAM-only 降级，ls/cat 作用于 RAM 树；要持久盘走 run-rootfs 的 mkfat 盘形）。
+# 不带宿主端口、不拿 smoke 锁。退出 QEMU：Ctrl-A 后 X。
+run-rootfs-cli: build build-user-cli
+    #!/bin/sh
+    set -e
+    set -o pipefail
+    mkdir -p out/logs
+    FWCFG=""
+    i=0
+    while [ -f "rootfs-cli$i.cpio" ]; do
+        FWCFG="$FWCFG -fw_cfg name=opt/berry/rootfs$i,file=rootfs-cli$i.cpio"
+        i=$((i+1))
+    done
+    [ -n "$FWCFG" ] || FWCFG="-fw_cfg name=opt/berry/rootfs,file=rootfs-cli.cpio"
+    {{QEMU}} {{MACH}} -kernel {{KERNEL}} $FWCFG \
+        -fw_cfg name=opt/berry/noktest,string=1 \
+        -fw_cfg name=opt/berry/demo-face,string=off \
+        -global virtio-mmio.force-legacy=false \
+        -device virtio-tablet-device,id=tab0 \
+        -serial mon:stdio \
+        2>&1 | tee "out/logs/run-rootfs-cli-$(date +%s).log"
+
 run-release: docs-guard abi-check build-user
     #!/bin/sh
     set -e
@@ -738,123 +823,223 @@ test-host:
     # 免疫故挂账潜伏。tools/*.sh 77 处已改花括号包裹（字节级同义），
     # 本门禁防回归（smoke 本地复现的宿主断点收口）。
     python3 tools/shvarcheck.py --check
-    cargo test -p berry-mm --target {{host}}
-    cargo test -p berry-asidface --target {{host}}
-    cargo test -p berry-vmarface --target {{host}}
+    # —— e-keepready 腿前移（2026-12-08 三班实抓：直测/高载/全模拟皆绿 31s，
+    #    仅在 700s 长序列后段挂死——位置病，前移避开尾部资源态）——
+    timeout 120 python3 tools/e-keepready.py --selftest || { rc=$?; [ $rc -eq 124 ] && echo "e-keepready 自检 120s 超时（间歇挂死保单：直测四法皆绿 31s——超时即红不吞班）" && exit 1; exit $rc; }
+    # —— nextest 迁移一期（2026-12-08 二轮，当前基线重做）：串行腿按（manifest,标志）保真合并 ——
+    # 根工作区一次调用（49 包）。berry-susface 是 12-08 补的：冻结深度判序面（W3-Q38）的
+    # 25 条测试此前只进 CI 的 Miri 循环、没进 test-host——docs/阶段沿革.md 写的
+    # 「test-host 挂 berry-susface 组」在 justfile 里一直没兑现。
+    # 十维集成（12-09）：berry-fwcfgface/berry-trapface（目录名去 berry- 前缀）与
+    # berry-soc-qcom-sdm660 带 host 测试却未接线（selftest_guard 只盯 Python 件，
+    # Rust 件漏接无门可咬）——按「包名」对账补入；此后新 crate 必须同刀接线。
+    # berry-sched 不接：它依赖裸机 berry-hal-aarch64，宿主机不可编（Darwin 上
+    # Mach-O 段名与 x18 保留寄存器非法），其测试只属目标机 ktest 面。
+    cargo nextest run -p berry-aokface -p berry-asidface -p berry-balface -p berry-bandface -p berry-billface -p berry-bpface -p berry-chanface -p berry-dmface -p berry-dpgface -p berry-dtbface -p berry-emface -p berry-evface -p berry-frzface -p berry-fwcfgface -p berry-hdlface -p berry-hdrface -p berry-heapface -p berry-hofface -p berry-intface -p berry-iprofile -p berry-itally -p berry-lkface -p berry-memface -p berry-mm -p berry-numface -p berry-peltface -p berry-piface -p berry-polface -p berry-progface -p berry-psface -p berry-reapface -p berry-ringface -p berry-safeck -p berry-sliceface -p berry-soc-qcom-sdm660 -p berry-svcface -p berry-susface -p berry-telface -p berry-tickface -p berry-tierface -p berry-trapface -p berry-utrace -p berry-vdsoface -p berry-vmarface -p berry-vmoledger -p berry-vslotface -p berry-wakeface -p berry-wqmatch -p berry-wsrcface --target {{host}}
+    # user 子工作区一次调用（76 包；白名单避开 berry-libc host 编译雷）
+    cargo nextest run --manifest-path user/Cargo.toml -p berry-a11y -p berry-aiproto -p berry-amgrad -p berry-anrwatch -p berry-appproto -p berry-appshell -p berry-argv -p berry-bidi -p berry-blkproto -p berry-bootlog -p berry-bootprogress -p berry-cas -p berry-cbox -p berry-clockadj -p berry-complete -p berry-crdt -p berry-crypto -p berry-delta -p berry-driver -p berry-fatfs -p berry-fbcon -p berry-fsclient -p berry-fsproto -p berry-fstree -p berry-gfx -p berry-gpuproto -p berry-guiproto -p berry-hal -p berry-hnsw -p berry-i18n -p berry-jobs -p berry-keystore -p berry-jsonmask -p berry-kvpool -p berry-layout -p berry-lex -p berry-lifecycle -p berry-loader -p berry-locale -p berry-manifest -p berry-mmap -p berry-netdproto -p berry-netproto -p berry-npuproto -p berry-pack -p berry-partition -p berry-pkgstage -p berry-pkgtx -p berry-poll -p berry-prefs -p berry-psproto -p berry-pwproto -p berry-recmenu -p berry-rspproto -p berry-rtc -p berry-shrink -p berry-signal -p berry-snapcore -p berry-spawngeo -p berry-storeproto -p berry-strmem -p berry-svcctl -p berry-tcp -p berry-tensor -p berry-termio -p berry-text -p berry-tls -p berry-tzdb -p berry-ucd -p berry-ui -p berry-unwind -p berry-verify -p berry-vqvec -p berry-wakeflood -p berry-watchdog -p berry-winplan --target {{host}}
+    # 独立 manifest（按原 -p/--lib/--locked 分组保真）
+    cargo nextest run --manifest-path drivers/Cargo.toml -p berry-virtio -p gui-inputd --target {{host}}
+    cargo nextest run --manifest-path user/bins/devmgr/Cargo.toml --lib --target {{host}}
+    cargo nextest run --manifest-path user/bins/berry-power/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/bins/berry-thermal/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/berry-em/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/berry-slackface/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/pm-integration/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path drivers/Cargo.toml -p vnet --lib --target {{host}}
+    cargo nextest run --manifest-path user/bins/gui-wmd/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/bins/svcmgr/Cargo.toml --lib --target {{host}}
+    # bsh（2026-12-10）：lib 纯面——重定向切分（操作符恰一、目标展开后恰一词、过路径预检）、路径预检
+    # 本身（段帽/总长帽/段数帽）、项组两端空白剥离；三个函数自 main.rs 原文照搬，壳经 bsh:: 取用。
+    # bin 连 berry-libc shim 与客机面，宿主上只建 lib。
+    cargo nextest run --manifest-path user/bins/bsh/Cargo.toml --lib --target {{host}}
+    # berryctl（2026-12-09）：lib 纯面——内核快照的走读与聚合（环快照按段自述的 rec_size 步进、记录比
+    # v1 前缀域窄即拒）、分位、进程账走读、JSON 字串转义，加 caps/forms 的六维分级与五形态输出
+    # （基线 a394f098f 立的，同一个 lib）。bin 连 berry-libc shim、宿主上编不了
+    # （同上面的雷），berry-libc 在 Cargo.toml 里按靶门控，这里只建 lib；lib 经 berry-sys 带进
+    # aarch64 专属 asm!，守卫同下方 berry-sys 线。
+    @if [ "$(echo '{{host}}' | cut -d- -f1)" = aarch64 ]; then cargo nextest run --manifest-path user/bins/berryctl/Cargo.toml --lib --target {{host}}; else echo "skip berryctl host tests: need aarch64 host (host={{host}})"; fi
+    cargo nextest run --manifest-path user/bins/uu/Cargo.toml -p uubox-dispatch --target {{host}}
+    cargo nextest run --manifest-path tools/berry/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/berry-ksproto/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path rootface/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/berry-softime/Cargo.toml --target {{host}}
+    # 2026-12-08：fsmgr 的 FAT 落盘层宿主挂具（独立小工作区 user/bins/fsmgr/host——fsmgr 本体依赖
+    # berry-libc 的 musl 链、宿主上编不了：fat.rs 经 #[path] 原样编入 fat-host，内核出口走假内核
+    # fake-sys〔同步假 vblk〕；oracle 是测试里手写的 FAT 规范读盘器）。读面、建 / 覆写 / 删除 /
+    # 目录面的盘面一致性、撕裂态挂载对账、逐扇区写 / 读失败注入、满盘、会话毒化、根面 LIST 与
+    # 分页；分派层（dispatch.rs）根 overlay 三面同源同序与跨段分页；随机操作序列对模型（建 /
+    # 覆写 / 截短 / 偏移写 / 删 / 建删目录 / 重挂，每步对账读面、按规范走盘、簇不漏不重、
+    # 双 FAT、空闲数；另有一条随机写 / 读故障 × 补欠账 × 重试的对模型浸泡）。2026-12-10 加逐点
+    # 穷举：15 个动盘场景 × 单簇缓存在 / 不在，每一次盘读 / 盘写各坏一次，补欠账途中的每一次
+    # 读 / 写再坏一次（不靠随机、不留没试过的点）。全套约 12 到 20 秒（宿主负载高时更久），
+    # host 69 测。改 fat.rs、dispatch.rs 或 berry-fatfs 的写路径
+    # 必跑；说明见 fat-host/tests/fat_host.rs 头注。
+    cargo nextest run --manifest-path user/bins/fsmgr/host/Cargo.toml --locked --target {{host}}
+    cargo nextest run --manifest-path tools/mkapp/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path tools/gensourceindex/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path tools/berryassemble/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path tools/bctsrun/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path bootloader/berryboot/Cargo.toml -p berry-efi -p berry-slot -p berryboot --target {{host}}
+    cargo nextest run --manifest-path tools/sbom/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path tools/repro_diff/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path tools/timestamp_lint/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path tools/releng_gates/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path tools/releng_attest/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path bootloader/berrydump/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path tools/elf2flat/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path tools/elf2pe/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path tools/mkcpio/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path tools/mkfat/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path tools/mkimage/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/bins/guifbd/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/berry-appwin/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target {{host}}
+    cargo nextest run --manifest-path user/widgets/scene-ir/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/widgets/widgetd/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/widgets/island/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/widgets/intentd/Cargo.toml --target {{host}}
+    # widgets 族余下三件（2026-12-08 补接）：berry-screentime 的源码此前连编译都
+    # 过不了（属性括号写错），没进任何入口所以没人发现；同族四件在上方，这三件
+    # 一直零接线。改它们的判语必跑。
+    cargo nextest run --manifest-path user/widgets/screentime/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/widgets/governanced/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/widgets/workprofile/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/nfc/nci/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/nfc/walletd/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/accessories/stylus/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/accessories/uwb/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/compat/linux_runner/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/compat/vmm/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/compat/wayland-bridge/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/faces/utf8width/Cargo.toml --target {{host}}
+    cargo nextest run --manifest-path user/ptyface/Cargo.toml --target {{host}}
     # W3-Q2：berry-wqmatch（等待队列唤醒匹配纯函数面——b-1 广播不变量/
     # WAIT_ANY 哨兵/fastpath 单等待者资格三律钉板 + 两路语义对齐穷举，
     # host 9 测；谓词单源，sched wake_matching/find_single_waiter 消费）。
-    cargo test -p berry-wqmatch --target {{host}}
     # W3-Q18：berry-dtbface（FDT walker 纯函数面——rd32/cstr_at/prop_u64
     # 界检读 + find_initrd 迭代 walk 状态机：token 推进律//chosen 深度判/
-    # 4 对齐步进/畸形九态全 None 零 panic，host 13 测；单源 crate，
-    # kernel dtb.rs 壳化消费（boot_probe 物理臂留内核侧））。
-    cargo test -p berry-dtbface --target {{host}}
+    # 4 对齐步进/畸形九态全 None 零 panic，单源 crate，
+    # kernel dtb.rs 壳化消费（boot_probe 物理臂留内核侧）；cpus 模块
+    # （多核基建步骤 1 的数据源：子树走查器 walk_tree/parse_cpus/
+    # parse_cpu_map/parse_cpu_topo——核号 0 是启动核、MPIDR 只比亲和域、
+    # cpu-map 坏了只丢簇不丢核表，夹具含 QEMU 八核 /cpus 原字节外部锚）
+    # host 40 测（25 + 15））。
     # W3-Q66：berry-wakeface（唤醒归因链纯函数面——GIC INTID→源映射
     # 板上六活锚/SGI 段正交/SPURIOUS 不进号表/保存值域 = 九源集/槽位
     # 钳位，host 12 测；单源 crate，HAL wake.rs 消费〔src_of 号表锚
     # 参数化注入 + irq_exit 值域执法；wsrcface 姊妹件——号归源/源分类
     # 进环两件合钉刀1 归因链〕）。
-    cargo test -p berry-wakeface --target {{host}}
     # W3-Q106：berry-vdsoface（vDSO 数据页布局与换算纯函数面——布局冻结
     # 钉板/magic+freq 谓词四态/换算式与内核 sys_clock_read 逐位对拍含
-    # 非二次幂频率精确域，host 5 测；单源 crate，kernel/src/vdso.rs 建页
+    # 非二次幂频率精确域，加区间相交判定 range_hits_vdso（审计小刀 K6，
+    # 2026-11-24），host 7 测；单源 crate，kernel/src/vdso.rs 建页
     # + berry-sys fast path 双消费〔03 号审计机会三〕）。
-    cargo test -p berry-vdsoface --target {{host}}
     # W3-Q28：berry-wsrcface（唤醒源分类/白名单/钳位纯函数面——WSRC_F_*
     # 五常量 + M_* 九源冻结值镜像 + class_of/valid/slot_index 三谓词，
     # host 8 测（9 源两列全表/256 值全域扫描/钳位律/POWER_KEY 到达-only
     # 三角/预留段律/位面冻结/到达置位门判序镜像）；单源 crate，kernel
     # telemetry.rs 薄壳 re-export + 五钳位点换单源。
-    cargo test -p berry-wsrcface --target {{host}}
     # W3-Q3：berry-vmoledger（VMO 页面生命周期簿记纯函数面——提交/归还
     # 资格、映射计数悬空 PTE 防线、demand 钉计数、MMIO 窗口恒空不变量，
     # host 13 测；记账状态机单源，kernel/src/vmo.rs 物理臂消费）。
-    cargo test -p berry-vmoledger --target {{host}}
     # W3-Q80：berry-memface（mem* 整数版语义模型——块切分几何/方向
     # 分治/LE 首异定位/广播字 + 三模型对拍（memset/memcpy/memmove/
     # memcmp 块算法 vs 逐字节参考全量一致），host 8 测；kernel mem.rs
     # no_mangle 符号壳消费单源）。
-    cargo test -p berry-memface --target {{host}}
     # W3-Q17：berry-vslotface（Vmar 槽位/区间判定律纯函数面——三查判序
     # 对齐→界→重叠错误码优先级/半开重叠谓词/精确查找 kind 收 Mapped|Demand
     # 与 Mapped-only 分流/探针命中闭开域钉板，host 12 测；check_slot/
     # find_exact/find_mapped/demand_index 单源，kernel vmar.rs 壳化消费）。
-    cargo test -p berry-vslotface --target {{host}}
     # W3-Q1：berry-iprofile（intent 六档 IntentProfile 映射表纯函数面——
     # ADR #42 第一段「查表键先于消费者落地」的宿主可测面：两表整表执法/
     # 档位序单调性/LC 铁律三件/maintenance 门控/回退保守性/夹紧包络/
     # sanitize 保守门，host 14 测；EppHint 单源 crate）。
-    cargo test -p berry-iprofile --target {{host}}
     # W3-Q13：berry-intface（intent 随消息传播机制纯函数面——编码域/
     # snapshot 三态/settle 判序 opt_out→链预算→跳数/每消息重导非单调/
     # 帽拒不动记录三元组/转发链往返与跳数帽终止/伪 acc 链帽独立闸，
     # host 18 测；INTENT_* 常量与 snapshot/settle 判定律单源，sched
     # intent.rs 机械壳 re-export 消费）。
-    cargo test -p berry-intface --target {{host}}
     # W3-Q5：berry-piface（PI 捐赠图纯函数面——donor 五拒/配对律/传播三律
     # 钉板，host 18 测；donor_edge/PI_MAX_HOPS 单源，kernel pi.rs 消费）。
-    cargo test -p berry-piface --target {{host}}
     # W3-Q12：berry-ringface（runqueue 环游标与扫描序不变量纯函数面）
-    cargo test -p berry-ringface --target {{host}}
     # W3-Q10：berry-telface（telemetry 行编码纯函数面——FNV-1a 稳定哈希/
     # log2 桶律/分位秩单源）
-    cargo test -p berry-telface --target {{host}}
     # W3-Q7：berry-evface（Event 信号位空间纯函数面——用户位门/置清位律/
     # wait 命中/唤醒资格钉板，host 14 测；判定律单源，kernel event.rs/
     # syscall.rs 消费；位值冻结面仍在 abi_gen）。
-    cargo test -p berry-evface --target {{host}}
     # W3-Q8：berry-hdlface（handle 槽位编码纯函数面——位域 roundtrip/
     # 预留位别名拒/gen 发行域/表满门值域钉板，host 8 测；encode/decode
     # 单源，kernel handle.rs re-export 消费）。
-    cargo test -p berry-hdlface --target {{host}}
     # W3-Q9：berry-chanface（channel 队列资格判纯函数面——send 参数上限
     # 律/数组内无重复/容量门/READABLE·WRITABLE 派生位键律钉板，host 8 测；
     # 判据单源，kernel syscall.rs/channel.rs 消费。W3-Q49 freeze 模块
     # （mark/clear 资格 + 序守卫）+9。W3-Q95 ring 模块（02 号机会三刀 a
     # 环形机械：不变量/槽映射/Vec 模型对拍〔全序列 + 全相位环绕 + 伪随机
     # 500 步〕/容量门复用律）+6——chanface 23 测。
-    cargo test -p berry-chanface --target {{host}}
     # W3-Q6：berry-itally（intent 档位计数/通胀计数遥测纯函数面——档位
     # 直方六槽/保留域收敛/borrowed==Σ借入不变量/tele: 行格式（纯 ASCII、
     # 非零档省略、u64 极值界）钉板，host 11 测；tally_key/inflate/tally_line
     # 单源，kernel telemetry.rs 计数面 + main.rs tele_dump 行装配消费）。
-    cargo test -p berry-itally --target {{host}}
     # W3-Q76：berry-billface（billing 域账户槽分派 + dpg 压力窗折卷纯函数
     # 面——槽查找/空槽抢占/表满覆写最小账户三态判序/CAS 竞态收敛/θ_p 恰界/
     # 回绕窗/饱和病态/ktest test_billing·overflow 全周期模型对拍钉板，
     # host 16 测；charge_step/domain_total/fold_step/win_len_of 单源，
     # kernel telemetry.rs 原子表物理臂留壳消费）。
-    cargo test -p berry-billface --target {{host}}
-    cargo test -p berry-sliceface --target {{host}}
     # W3-Q31（重放）：berry-tickface（timer 滴答账纯函数面——tick→ns
     # 倒数乘-移对预计算 const fn（QEMU (2048,7) 二进精准/24MHz (2667,6)
     # 半 ulp/异常频率 (0,0) 域卫/<244_171Hz 快路弃）+ 快慢双路资格判与合流
     # + S-6 deadline 单调夹取律（跑步机饿死防御）+ slice 预算再装 + LAST_VCT
     # 回绕窗增量，host 24 测；判定律单源，arch/aarch64 timer.rs 机械壳
     # re-export + sched class.rs tick 记账 delta 消费）。
-    cargo test -p berry-tickface --target {{host}}
     # W3-Q67：berry-svcface（SVC 入口锁类位集与号→锁类注册表纯函数面
     # ——类位集六常量对 sched HELD_* 位值组装律〔host 可测形，与 kernel
     # main 编译期断言双执法〕/42 号注册表全表往返/未注册号 NONE 默认/
     # NONE 实装号归零律/REAPQ 位只在 ALL 档/敌意 0..=255 全域零 panic
     # 钉板；常量单源迁此，HAL kern_lock.rs re-export 消费）。
-    cargo test -p berry-svcface --target {{host}}
     # W3-Q67 执法件：三方对拍（install() 42 行 ↔ svcface REGISTRY ↔ NR
     # 常量域）——reg() 字面量漂移（改 kernel 落类忘同步注册表）文本级
     # 咬合，正负例验证（负例 = 单项类替换即咬出）。
     python3 tools/svc_registry_check.py
+    # W1（2026-11-25）：执法件自身解析器/判序面合成夹具钉板——门禁件零
+    # 自检 = 解析器坏则门禁静默假绿/假红（判例族「有执法无自检」）；9 腿
+    # 零读真 kernel/svcface（四解析函数加合成注入面，缺省行为零改）；11 腿。
+    python3 tools/svc_registry_check.py --selftest
+    # 2026-11-29 并线评审的牙：Vmar 析构函数里跨核广播恰一次、在清账循环之后且在
+    # 死亡门之内的文本钉——单核开机自测里广播短路，行为面对「每个区间一次、树已死
+    # 也照发」的残片是哑的；自检十腿（合成夹具，零读真源）。两道 CI 另各有一步跑
+    # 真源判读（tools/selftest_guard.py 的执行面只跑 --selftest 行）。
+    python3 tools/vmar_drop_pin.py
+    python3 tools/vmar_drop_pin.py --selftest
+    # W1（2026-11-25）：frame-gate20 20 轮连点门 rig 自检——几何镜像钉板
+    # （紧凑档 BOTTOM_PAD 随刀 D 补 BottomTabs 48：旧值 52 致行中心偏
+    # +5..+45px、末行落进底条）+ 判读 _judge 四键恰界 + open_ram 两候选
+    # 自证（合成 RAM 镜）+ qemu_argv 门键面；零 QEMU 零烤盘。
+    python3 tools/frame-gate20.py --selftest
+    python3 tools/wire_ledger.py --check
+    python3 tools/wire_ledger.py --selftest
+    python3 tools/tier-guard.py
+    python3 tools/tier-guard.py --self-test
+    python3 tools/api1_manifest.py --check
+    python3 tools/api1_manifest.py --selftest
+    # 十维 Wave 41：Rust crate 宿主机测试接线门——带 #[test] 的工作区成员必须按
+    # 包名 -p 进本 recipe，或在工具的 EXEMPT 表带理由豁免（selftest_guard 只盯
+    # Python 件；mkbui/keystore/svcctl 漏接线与 fwcfgface/trapface 存量漏接判例族）。
+    python3 tools/testhost_wiring_guard.py --check
+    python3 tools/testhost_wiring_guard.py --selftest
     # W3-Q14：berry-emface（EM 表形状执法 + util EWMA 窗口数学纯函数面
     # ——em_shape_ok 六拒面/em_domain_from 装配不变量/极值首尾投影/
     # window_state 翻窗三态判序/ewma_fold 折叠·收敛·死区·钳位/
-    # overutil_judgment 80% 边界两侧 + EM 缺席保守回退钉板，host 6 测；
+    # overutil_judgment 80% 边界两侧 + EM 缺席保守回退钉板，
+    # 多核基建第一刀：EM_POINTS_MAX 4→16/EM_DOMAINS_MAX 2→4（表放大
+    # 尾槽零填充/恰满·越界样本按常量生成 + const fn from_points 编译期
+    # 装配钉板 + from_points 运行期同判据的三条负腿），host 10 测；
     # 形状与判定律单源，sched em.rs/util.rs 机械壳 re-export 消费）。
-    cargo test -p berry-emface --target {{host}}
     # W3-Q19：berry-bandface（band 预算数学纯函数面——配置三态/首期
     # deadline 饱和加/首越线单赢家律全域抽查/翻期追赶环跨多期一步追/
     # 饱和钉 MAX 防死循环/翻期资格门/带成员 deadline 豁免判钉板，
     # host 6 测；判定律单源，sched band.rs 机械壳 re-export 消费）。
-    cargo test -p berry-bandface --target {{host}}
     # W3-Q23：berry-utrace（util EWMA 窗口机盒纯面——per-CPU 三数组槽
     # 机械的纯结构投影 UtilSlots{ewma,accum,window_start}：首调/回绕开
     # 窗丢弃既往账/NotDue 零动作/Fold swap 语义折叠清账/边界恰到期·未
@@ -863,14 +1048,12 @@ test-host:
     # host 16 测；判序 window_state + 折叠 ewma_fold 单源调 berry-emface
     # （零第二实现），sched util.rs 原子壳保持现状——本件定位 host 钉板
     # + 真账流文档化基准（接线取舍见 PR）。
-    cargo test -p berry-utrace --target {{host}}
     # W3-Q24：berry-dpgface（dpg EL0 槽池认领制纯面——fsc 滤形 DFSC
     # ∈ 4..=7 位域合法集/恰界 3·8 拒 + 空闲槽最低位选择/池满溢出
     # convoy 键路由 + 属主过滤取三态（匹配最低位/错配让位零消费/
     # 全池空）+ 孤儿槽 GC 臂（消费续扫不置 any_armed）+ 溢出有界性
     # N-K 数学钉板，host 20 测；判定律单源，kernel dpg.rs 判定段
     # 消费（原子槽/wake 机械留壳））。
-    cargo test -p berry-dpgface --target {{host}}
     # W3-Q27：berry-frzface（sched 冻结面纯函数钉板——by_pinned 族三谓词
     # sleep_ok/rq_ok〔pi 边全拒 + wait_signals 内核派生位拒〔SLEEPQ 侧〕 +
     # svc_mask/held 结构位只对 RQ 在席拒 + HELD_FROZEN/THROTTLE 剥离〕 +
@@ -879,41 +1062,60 @@ test-host:
     # §A136 环终止先访后判 ring_visit_order 投影〔三元/单元/二元环全访
     # 含尾 + 防呆帽〕+ 区序两族〔pinned 族 SLEEPQ 先/thread 族 RQ 先〕+
     # 幂等置位/清位律，host 12 测；判定律单源，sched.rs 六函数消费）。
-    cargo test -p berry-frzface --target {{host}}
     # W3-Q82：berry-balface（on_irq_tick 内嵌 SMP 门纯函数钉板——定时
     # 拉取近空闲联合门〔mine<=1 ∧ theirs>=mine+2，反复迁移防线〕+ 偷取
     # victim 三值合取〔spread ∧ ttbr0!=0 ∧ eligible〕+ 金丝雀时间节流门
     # 〔canary_due——探针族退役刀 2026-11-19 起，心跳/卡扫族随探针退役、
-    # soak_crossed 由 canary_due 继任〕，host 15 测；判定律单源，sched.rs
-    # 消费）。
-    cargo test -p berry-balface --target {{host}}
+    # soak_crossed 由 canary_due 继任〕+ 跨核资格单源〔cross_cpu_eligible、
+    # 唤醒迁核资格 wake_migrate_eligible、入环位结构断言 ring_insert_ok〕+
+    # 放置判序〔place_path、place_route_other、fleet_target_of〕，host 31 测；
+    # 判定律单源，sched.rs 消费）。
+    # W3-Q141：berry-reapface（回收排水面纯函数钉板——tick 入口第三排水点
+    # CPU0 门〔tick_drain_due const fn〕+ REAPQ 免锁空门/锁窗权威重读双检
+    # 〔reap_gate——门读 0 短路免锁、权威读定真值〕+ HT_DRAINQ 分块 LIFO
+    # 条数律〔chunk_pop——min(len,32)、churn 峰值 33-60 两拍清空〕+ 定长
+    # 队列容量律/溢出裁决 + loud ≤4 防风暴〔REAPQ 泄漏臂 vs HT_DRAINQ 同步
+    # 回退臂两形〕，host 19 测；判定律单源，sched.rs reapq_push/reap_drain/
+    # on_irq_tick 与 kernel process.rs defer_ht_drain/ht_drain_flush 消费）。
+    # berry-peltface（每任务不变利用率（需求）跟踪与适配判定纯函数钉板——
+    # 在跑取运行尺度、不跑取 0 的闭式指数加权〔TaskUtil：事件驱动结算、尾数
+    # 在跑与不跑各记一本、时钟倒退原地不动〕+ 运行尺度两路因子相乘〔run_scale：
+    # 算力 × 算力系数 × 频率尺度〕+ 不变每核占用 + 需求上下限〔clamp_demand〕+
+    # 放得下判据与最小可容容量〔fits_capacity / min_capacity_for——与 emface 的
+    # 过载判据穷举互为取反〕+ 连续不放得下计数〔FitStreak——门槛调用方传〕+
+    # 需求的保持量〔UtilEst——入睡采样、睡眠里不衰减，规则照 Linux 6.12 的
+    # util_est_update：没跑不采、涨平立即跟、死区 10、没闲过与没跑全不采、
+    # 下降四分之一权重〕；
+    # 与每核 EWMA 的常数编译期互钉，核变频不变与频变核不变两条正交腿有牙；
+    # host 23 测；判定律单源，异构核放置与 misfit 的消费面接线后
+    # 以本 crate 为唯一事实源）。
     # W3-Q36：berry-lkface（lockdep 检查面纯函数——rank 七类全序表/
     # check_acquire 三检判序/check_release 两臂/check_irq_exit 配平判，
     # host 13 测；判定律单源，HAL kern_lock.rs lockdep 面消费。
     # 〔探针族退役刀 2026-11-19：kl_diag_gate/KL_SPIN_BARK_MASK 随
     # spin_bark 族退役除册。#305 入库起未接线 test-host（base 预存缺
     # 口），W3-Q103 随刀补线——「有 host 测零自动执法 = 静默腐烂」判例族。〕
-    cargo test -p berry-lkface --target {{host}}
 
     # W3-Q83：berry-numface（UART 整数格式化族纯面钉板——u64 十进制〔无前
     # 导/0 单位/20 位极值〕+ 固定 16 位小写 hex〔trap dump 形〕+ 8 位大写
     # hex〔PSCI 诊断行形〕+ 两位十进制〔寄存器下标〕+ 键值行/寄存器行装配
     # 序 + 敌意短缓冲安全律 + 数字表冻结锚，host 10 测；装配律单源，HAL
     # uart.rs·trap.rs·psci.rs 四消费点壳化）。
-    cargo test -p berry-numface --target {{host}}
     # W3-Q140：berry-bpface（boot-params 纯函数面——cpio newc 定址查找
     # 状态机〔魔数双形/页垫 4096 契约/TRAILER 自终止/checked 防回卷〕+
     # TOML 子集解析〔schema 门/三键值域/未知键宽严分工/行数帽〕host 钉
     # 板 20 测；判定律单源外迁 kernel bootparams.rs，Vmo 物理臂与 eco 注
     # 入留壳）。
-    cargo test -p berry-bpface --target {{host}}
+    # 开机双模式：berry-progface（开机进度整形核心——真值、时间曲线、显示值三件分离的
+    # Q8 整数核心，表驱动、下标即契约 §6.1 词表表序、表长上限 24；事件口 fail-closed、
+    # 失败冻结只被新信息解除、慢段旗整段置位、终态补满窗口封顶 650 ms；host 30 测含
+    # 12 条 Python 轨迹样本逐帧八列钉板与随机事件流 300 组四档性质）。
     # W3-Q20：berry-polface（policy O(1) 快照查表数学 + SchedAttr 位选律
     # 纯函数面——散列锚点指纹/256 键桶覆盖摊平律/饱和窗全占+窗尽缺席/
     # 空槽早退缺席/桶 255 回绕落位/first-wins 不覆写/窗满拒收不入表/
     # build 点夹紧五点/EPP 两位打包往返+域外位/merge 八位全表+FREEZE_READY
     # 特判+flags=0 回默认钉板，host 14 测；常量族与判定律单源，sched
     # policy.rs / kernel process.rs 机械壳 re-export 消费）。
-    cargo test -p berry-polface --target {{host}}
     # W3-Q72：berry-psface（PSCI 版本门/探测路由门/FEATURES 侦察纯面——
     # version 编码域 major/minor 16+16 拆装往返/最小有效值门〔≥1.0 且非
     # 0xFFFFFFFF——SMCCC -1 截断律〕/探测路由三形〔EFI 门→非 EL1 门→EL1
@@ -921,7 +1123,6 @@ test-host:
     # conduit 活证判〔0.2 起强制函数不查 FEATURES〕钉板，host 9 测；
     # 判定律单源，HAL psci.rs probe/能力门 re-export 消费〔HVC asm 臂/
     # 诊断行/原子缓存留壳〕）。
-    cargo test -p berry-psface --target {{host}}
     # W3-Q22：berry-safeck（berry_sched_attr 结构解码+校验纯函数面——
     # size 门/尾零前向兼容律/version 门/reserved0·未知 flags/weight·
     # intent·policy·freeze_clock 域门/policy=3↔BUDGET 联动/RESERVE 与
@@ -929,26 +1130,22 @@ test-host:
     # 依赖 BUDGET/布局偏移回读/判序 ABI 面钉板，host 19 测；sa_check
     # 单源，kernel syscall.rs sa_parse 薄壳消费（copy_from_user 物理臂
     # + admission 原子读留壳））。
-    cargo test -p berry-safeck --target {{host}}
     # W3-Q70：berry-aokface（access_ok 用户缓冲准入判定律纯面——EL0 值域
     # 四门〔len==0 恒过/checked_add 回卷拒/null 页 0x1000 下界/USER_VA_END
     # =2^39 上界〕+ EL1 高半单比较 + 回卷拒〔原判序两路共门保形〕+ 叶 AP
-    # 位域读写拒矩阵〔写需 <0b10、读需 ≠0b11〕+ span_pages 页序单源 +
+    # 位域读写拒矩阵〔读需 AP[1]==1、写另需 AP[2]==0〕+ span_pages 页序单源 +
     # window_should_walk 同页跳过窗律〔SAME_PAGE_NONE 哨兵首块必查/
     # 缓存只记最近页〕钉板，host 17 测；
     # 判定律单源，kernel syscall.rs access_ok/access_ok_window 判定段
     # 换消费〔walk_leaf TTBR0 走查 + PT 锁窗物理臂留壳〕）。
-    cargo test -p berry-aokface --target {{host}}
     # W3-Q16：berry-hdrface（HDR 延迟直方图形状与分位数学纯函数面——
     # 桶映射全域往返/保守上界严格递增/分位秩单式/Hdr 记账·钳位·reset/
     # 合并读面桶位直和钉板，host 7 测；HDR_* 常量与 bucket_of/bucket_upper/
     # rank_of/Hdr/CpuHdr 单源，sched hdr.rs 机械壳 re-export 消费）。
-    cargo test -p berry-hdrface --target {{host}}
     # W3-Q15：berry-hofface（handoff 交接几何纯函数面——probe 对齐/窗界/
     # version 门 + init_segs 同页自相对按 version 分派/段几何回卷拒 +
     # gop 四非零门/fmt≤2 钉板，host 12 测；判定律单源，kernel handoff.rs
     # 判定段换消费，raw 解引用留壳）。
-    cargo test -p berry-hofface --target {{host}}
     # W3-Q89：berry-heapface（slab 堆路由算术纯面 + realloc 原位资格
     # ——内核深度进化审计 01 号机会 4 落地：同 slab class/同 buddy 阶
     # 原指针直返〔Vec push 增长 24B→32B/600B→1024B 同 class 热面省
@@ -956,97 +1153,220 @@ test-host:
     # host 12 测〔8 旧 + 4 新：同 class 原位/pages 阶窗/防御与 align/
     # 全域一致性对拍〕；realloc_inplace 单源，kernel heap.rs realloc
     # 覆写消费〔Q39 遗留 test-host 接线随刀补〕）。
-    cargo test -p berry-heapface --target {{host}}
     # W3-Q84：berry-dmface（fw_cfg display 模式请求解析纯面——五门判定
     # 链：size 域 (0,32]/UTF-8/trim NUL+ASCII 空白/@ 后缀截断/WxH u32
     # 十进制域，host 6 测；parse_display_mode 单源，kernel main.rs
     # display_mode_req 薄壳消费——fw_cfg find_file/read_to 物理臂留壳）。
-    cargo test -p berry-dmface --target {{host}}
-    cargo test --manifest-path user/Cargo.toml -p berry-loader --target {{host}}
     # X-5 補：berry-winplan（demand 装载窗规划纯函数面——自 berry-exec 外迁
     # 的 plan_wins/cap 参数化；三色窗完备铺满 + congruent 门 (a')-(e') 各
     # 拒面 + musl 族多 k 布局过门 + 合成 ELF 全链，host 16 测）。
-    cargo test --manifest-path user/Cargo.toml -p berry-winplan --target {{host}}
     # argv blob 组装律纯面（自 berry-exec env 块组装段外迁，winplan 同款
     # 纪律）：argv0 截 191 律 + 整参或零参单调截断 + 恰满边界 + wire
     # 钉板，host 11 测（argv 5 + env 六族——export 面刀扩）。
-    cargo test --manifest-path user/Cargo.toml -p berry-argv --target {{host}}
     # spawn 几何前置门纯面（自 berry-exec process_create 前置段外迁，winplan
     # 同款纪律）：映幅帽 ELF_MAP_MAX 恰帽边界 + 栈顶 USER_TOP 恰顶/+1 页 +
     # checked 链两溢 + MMIO 三带重叠/相邻/端点进位 + 现役 std/平像/bsh 三
     # 形态，host 10 测。
-    cargo test --manifest-path user/Cargo.toml -p berry-spawngeo --target {{host}}
     # mem/str 族字节序语义纯面（自 berry-libc strmem.rs 外迁——本 crate
     # 结构性不可 host test〔crt0 global_asm〕，该面此前零测试；先例族第
     # 7 例）：volatile 拷/填对齐双形态 + memmove 重叠三态 + memcmp 无符
     # 号差 + strncpy pad-to-n + atoi 双饱和（顺修无符号面 debug 回绕炸）
     # + strchr/strrchr c=0 NUL 位共识，host 15 测。
-    cargo test --manifest-path user/Cargo.toml -p berry-strmem --target {{host}}
-    cargo test --manifest-path user/Cargo.toml -p berry-fsproto --target {{host}}
     # C-0 刀 2：berry-fstree（RAM overlay 目录树纯函数面——v1 单段语义
-    # 零漂移 + v2 五 op 面，host 17 测）。
-    cargo test --manifest-path user/Cargo.toml -p berry-fstree --target {{host}}
+    # 零漂移 + v2 五 op 面，host 18 测）。
     # C-1 刀 1：berry-fsclient（fs 会话机自 bsh 迁居 cfg(not(test)) +
-    # 纯函数面——fd 表状态机/cwd 拼接/seek 游标数学/stat 整形/dirent
-    # 解码/ST→FsErr 映射，host 19 测）。
-    cargo test --manifest-path user/Cargo.toml -p berry-fsclient --target {{host}}
+    # 纯函数面——fd 表状态机/别名表/cwd 拼接与点段归一/seek 游标数学/stat
+    # 整形/dirent 解码/ST→FsErr 映射/socket 表/poll/DNS 名预检与帽序/epoll
+    # 表，host 58 测）。
     # T-1 §1：berry-tls host 测（TLS 拷贝式纯函数面——tls_place 放置算术/
     # 拒绝面 + find_ptls 合成 mini-ehdr 补读 p_align@0x30 + 模板四全局；
     # 与 tools/tlsscan.py python 镜像同向量共识钉板。独立纯 crate 形态
     # （§6 回退）：berry-libc 的 libc 同名符号在 host 测试二进制里对
     # libSystem write 符号插入劫自旋，纯面外迁后 host 测试零 libc 面）。
-    cargo test --manifest-path user/Cargo.toml -p berry-tls --target {{host}}
-    cargo test --manifest-path user/Cargo.toml -p berry-mmap --target {{host}}
     # A7-4 §3.2：berry-signal host 测（POSIX 信号面纯函数底座——sigaction
     # 表/掩码状态机 + held 集/musl 128B sigset 位图层/投递分诊 classify，
     # host 24 测）。berry-tls/mmap 同款独立纯 crate 形态：
     # berry-libc 的 libc 同名符号在 host 测试二进制里符号插入，纯面外迁
     # 后 host 测试零 libc 面。
-    cargo test --manifest-path user/Cargo.toml -p berry-signal --target {{host}}
     # app-2 刀1：berry-lifecycle host 测（生命周期三口纯函数底座——32B
     # 容器头 v1 编解码 roundtrip/hlen 分派（v0 12B 兼容 + 坏档四型
     # BadFmt）/CRC32（png.rs 镜像·"123456789"→0xCBF43926 + 金件 blob
     # 逐字节快照 + counter 翻转域外钉板）/前缀 12B 布局同位两条/读侧
     # buf 两臂/8B 帧 roundtrip/counter 代持全序，host 17 测）。
-    cargo test --manifest-path user/Cargo.toml -p berry-lifecycle --target {{host}}
-    cargo test --manifest-path drivers/Cargo.toml -p berry-virtio --target {{host}}
-    cargo test --manifest-path user/Cargo.toml -p berry-blkproto --target {{host}}
     # 存储栈 P0-2 刀 1：berry-partition（GPT/MBR 分区表解析纯函数面——
     # MBR 4 槽/0xEE 保护条转 GPT/GPT 头与条目区解码/坏签名与病态域 loud
     # 拒 + display() 分区列表单行格式化〔教学可见性，vblk 手拼形状收口〕，
     # host 18 测；消费 = vblk 多分区暴露（下一刀接线））。
-    cargo test --manifest-path user/Cargo.toml -p berry-partition --target {{host}}
+    # devtools §一：berry-rspproto（GDB 远程串行协议的编解码纯核——帧层是
+    # `$body#cs` 帧与两位十六进制校验和、`}` 转义、`+`/`-` 应答、粘包切分与
+    # 半包续读的零分配收包状态机；包体是 `?`、`g`、`G`、`m`、`M`、`c`、`s`、
+    # `D`、`qSupported`、`Z`/`z` 的解析与拒包应答、停止应答（`T` 包）的编解码
+    # 与 AArch64 号位；畸形与截断输入零 panic 且 loud 拒；客机 debugserver 与
+    # 内核 kgdb-stub 共用这一份协议单源；no_std 零堆分配，零 unsafe 零依赖，
+    # host 24 测〔帧 12 + 包体 10 + 号位 2〕）。
     # ai-runtime §一.1 首刀：berry-aiproto（.bmod 页对齐模型容器格式
     # 纯函数面——BMOD v1 头/Ed25519 签名域/有界 TLV 超参数表/页对齐
-    # 张量段表结构执法，零拷贝零分配，截尾与畸形输入零 panic，host 19
-    # 测；消费 = airtd 模型池 VMO 映射〔契约一.2，后续刀〕）。
-    cargo test --manifest-path user/Cargo.toml -p berry-aiproto --target {{host}}
+    # 张量段表结构执法，零拷贝零分配，截尾与畸形输入零 panic，host 31 测〔含
+    # 2026-12-08 对抗巡检 9 测：段表条目里没定义的六个字节一律验零、写面只写只签文件
+    # 那一段、空张量段不成件、闭合律不回绕、段界与 TLV 边角、16384 字节的件逐字节
+    # 改三个值与逐长度截断零 panic、越界段号 panic 两条〕；消费 = airtd 模型池
+    # VMO 映射〔契约一.2，后续刀〕）。
+    # pkgmgr §一：berry-cas（流式 Merkle 验签与引用登记簿纯核——按块号序喂入，每块当场判
+    # 已接受、坏块、重复、越界或跳号；只留 O(log n) 个节点哈希不留块体；坏块重拉可续喂，
+    # 块齐后折叠出根比对；树形 v1 照 RFC 6962 的树哈希定义、叶不加前缀；叶哈希取
+    # berry-crypto 的 digest256；引用登记簿按块哈希记引用、归零列可回收、负计数拒，块池、
+    # 版本视图与安装位三条路径单源拼装；零 unsafe 零 IO 零堆分配，host 16 测〔Merkle 7 +
+    # 登记簿 9〕）。
+    # pkgmgr §二 条款 2 首刀：berry-pkgstage（预装切代状态机纯核——新版本整备并预热完成即
+    # PendingSwitch；旧版本仍在前台期间不发任何切代或杀退动作，退后台静默或下次拉起才发
+    # 原子切换与旧版本孤儿块回收；新版本连续两次启动在 3 秒内崩溃即降级回旧版本、单次
+    # 存活满 3 秒清零连败；旧版本保留窗 24 小时窗满才可回收，降级目标已被回收 loud 报错；
+    # 时间与事件全由调用方给，只出动作意图；零 unsafe 零依赖零 IO 零堆分配，host 8 测）。
+    # pkgmgr §二 条款 1 首刀：berry-delta（块级差量计划纯核——本地旧版与远端新版两份块
+    # 哈希清单产出取块计划：同哈希复用、带本地基线的补丁合成、其余整块取回；合成核以注入
+    # 闭包施加不透明补丁字节，再用 berry-crypto 的 digest256 复核目标块哈希、不符即拒；
+    # 异钥无轮换链拒与防降级水位胶接 verify_signed 与 check_ver 单源、不另立判定；零
+    # unsafe 零 IO 零堆分配，host 7 测）。
+    # verif §三 条款 2 首刀：berry-shrink（确定性缩减的纯函数核——对日程条目类型泛型，拿一份
+    # 日程与调用方注入的复现判定，交出仍触发的最小子日程：按窗口整段试删、宽度逐轮减半、单条宽度
+    # 上跑到一整轮零删除即一阶最小；判定调用次数有帽，到帽带着仍触发的日程停、如实报没缩完；
+    # no_std 放开 alloc，零 unsafe 零依赖，host 11 测〔库 9 + 对拍模型 2；三个 result 行〕）。
+    # devtools §二.1 首刀：berry-unwind（零分配紧凑栈展开纯核——.eh_frame_hdr
+    # 头与二分索引表/.eh_frame 的 CIE 与 FDE 记录/常用 DW_CFA 指令子集的
+    # DWARF CFI 状态机，栈顶按 pc、其余按 pc-1 查行，叶子函数的返回地址取
+    # 寄存器，域外输入 loud 拒不 panic，零 unsafe 零依赖，host 43 测〔库 1 +
+    # 示例 unwind-check 自检 11 + cfi 11 / parse 12 / walk 8〕；消费 =
+    # 崩溃信号处理/cbox 采样/性能剖析上下文〔契约二，内核面后续刀〕）。
+    # backup-sync §四：berry-crdt（无冲突复制数据类型纯函数 crate——
+    # LWW-Element-Set 与 OR-Set 两型的增删查与合并，文本序列 TextSeq〔RGA〕的
+    # 插入、墓碑删除与合并，外加 Lamport 逻辑时钟；合并满足交换律、结合律与
+    # 幂等律，同一批操作以任意次序到达后各副本状态逐字相等；操作带调用方给
+    # 的时间戳与副本号，库不读时钟；LWW 平局取副本号序、同戳删胜，OR-Set 加胜
+    # 且删后再加不丢元素，文本并发插入同位置时副本号大者在前；no_std 放开
+    # alloc，零 unsafe 零依赖；Op-Log 把三型的操作记成日志、按对端水位出差量
+    # 〔布局草案 v1〕；挂起的操作落成、或已不必做（并发的另一枚删先落成）都出
+    # 挂起表，挂起表是有序集合——同一批操作带重复、换次序送到，各副本的状态
+    # 逐字相等（2026-12-08 对抗巡检 4 测）；host 49 测〔库 41 + 集合收敛 3 +
+    # Op-Log 收敛 2 + 文本收敛
+    # 3〕；消费 = backupd 多端同步引擎〔后续刀〕）。
+    # backup-sync §一 条款 1 + 条款 2 首刀：berry-snapcore（备份快照协调纯核——
+    # 静默握手状态机：后台已冻结应用保持静止为前置事实，有唯一前台应用时下发
+    # 检查点通知并限时 50ms 等刷空确认〔恰 50ms 在限内〕，确认到达或到时之后才
+    # 发 CREATE_RO_SNAPSHOT 意图并转后台遍历，无前台跳过通知直接打点，多前台
+    # 拒，到时未确认只暴露超时、不替调用方定取舍；升级锚点保留策略核：跨主版本
+    # OTA 前必钉本地快照锚点〔按旧、新主号判〕，72 小时窗内恒保留并作回指目标，
+    # 满窗列后台释放候选，释放只及不再引用的差量块，时钟回拨保守多留；时间与
+    # 事件由调用方给，库不读钟；零 unsafe 零依赖零分配；host 20 测〔握手 10 +
+    # 锚点 10〕；消费 = backupd〔后续刀〕）。
+    # backup-sync §二：berry-pack（内容定义分块去重加密纯核——分块级的内容定义
+    # 分块器：Gear 滚动哈希〔64 位移位加法，只看最近 64 字节〕加归一化切点
+    # 〔16KiB 起找、72KiB / 128KiB 两道段界换掩码、256KiB 强制切；三张掩码 16 /
+    # 15 / 10 位、逐级嵌套、只取哈希高 32 位〕，均值 64KiB 为契约钉值，推送式
+    # 状态机按片交回、分块器自己不存数据，抗插入移位；代数差量剪枝核：抽象树
+    # 自水位下钻，子树最大代数不大于水位的整枝剪掉、只收改动叶子，以访问节点
+    # 计数钉板，模型不自洽 loud 拒；零知识信封布局与文件名长度填充〔草案 v1、
+    # 非冻结面：ID 32 + nonce 24 + 密文 + 标签 16，头 56 字节作附加认证数据；
+    # 认证加密经注入的 Aead trait，填充用 0x80 标记、桶 16 起翻倍到 1024〕；
+    # 沙箱排除与重封装分诊核：/app/cache/<id> 与硬件绑定私钥排除，带策略密钥
+    # 只产重封装迁出请求，其余纳入；零 unsafe 零依赖零分配，不含密码原语；
+    # host 41 测〔分块器 12 + 差量剪枝 11 + 信封 10 + 分诊 8〕；消费 = backupd
+    # 备份流〔后续刀〕）。
+    # i18n-a11y §二 条款 2 首刀（架构决策 #108）：berry-bidi（Unicode 双向算法
+    # UAX #9 的段落级纯函数核——显式嵌入、覆盖与隔离，奇偶运行级，弱类型与中性
+    # 类型解析〔含括号对 N0〕，视觉重排与排字用的视觉运行，逻辑方向镜像；字符
+    # 属性经 PropSource 闭包注入，零 unsafe 零依赖零分配；验收 = 官方
+    # BidiTest.txt〔490,846 数据行、770,241 例〕与 BidiCharacterTest.txt
+    # 〔91,707 行〕全过——类别与括号表由测试自己从原包解析、不经生成物；原包在
+    # user/berry-ucd/UCD-18.0.0.zip，成员经 python3 的 zipfile 取〔python3 是
+    # 地板件，取不到就红不跳过〕；host 41 测〔库 26 + 一致性 2 + 场景 12 +
+    # 文档例 1〕；消费 = 文字排面〔后续刀〕）。
+    # i18n-a11y §二 条款 1 首刀：berry-i18n（页对齐多语言包 .blp 的读面——按系统语言取语言页、
+    # 缺页与缺消息回落默认语言页；按键二分取模板；套参按占位符名对上，先量后写、缓冲不够一字不动，
+    # 类型不符、缺参、缺键都是错误码；解析期验完整包：头部、三张表、每页目录与每条模板记录，
+    # 截断与改字节零 panic）加占位符一致性检查核（参照语言对其余语言：缺消息、占位符名集合不一致、
+    # 同名异型；单语言恒过）。读面自己不带构建器：样板包手搭，字节即布局。零 unsafe 零依赖
+    # 零分配零 IO，host 12 测〔库〕；另 cargo check --target aarch64-unknown-none 钉它编得过。
+    # 同一个 crate 开 build 再跑一遍：构建器（各语言的消息表 → .blp，读写单源——它的输出与手搭的
+    # 样板包逐字节相同；构建后解析逐字段回读相等；一条消息超过一页的语言跨页），加上面那 12 测。
+    # 客机那一侧不开 build。
+    # 库的 12 测在上方 user 子工作区那一行里（nextest）；开 build 的这一腿旗不同，单列。
+    cargo nextest run --manifest-path user/Cargo.toml -p berry-i18n --features build --target {{host}}
+    # i18n-a11y §三 条款 1 首刀：berry-a11y（读屏的纯函数核——语义树按文档序深度优先排出阅读序，
+    # 单指前后滑移移动焦点、到头不绕回，双击触发焦点节点的动作，播报给出角色、标签与状态，
+    # 无标签的图片改报给图标语义补全；整张表验过才读：链接越界、一个节点被指两次、成环、
+    # 有节点从根走不到、标签过帽都报错不 panic）加盲操启闭手势核（两枚音量键同时按住满 3 秒
+    # 触发一次切换，差 1 纳秒不成，任一先松不成，单键不成，按住期间不重复触发；事件与时间
+    # 全由调用方给）。零 unsafe 零依赖零分配零 IO，host 24 测〔库 23 + 文档例 1：四个节点的全部
+    # 1562500 种链接排法逐一对递归参照、一秒格上的 2401 种按键时间表〕；
+    # 另 cargo check --target aarch64-unknown-none 钉它编得过。
+    # 库的 23 测在上方 user 子工作区那一行里；文档例 nextest 不跑，这里单开一行。
+    cargo test --manifest-path user/Cargo.toml -p berry-a11y --doc --target {{host}}
+    # i18n-a11y §二 条款 3 首刀（架构决策 #108）：berry-ucd（Unicode 字符数据库
+    # 18.0.0 的属性表、查表接口与建在表上的派生算法——规范化 NFC 与 NFD、字素簇
+    # 边界、词边界；二十二张表由 tools/genucd.py 从入库原包烘出、随源入册，表头
+    # 与长度编译期校验；验收 = 逐码点对原包文本的对拍〔每个码点每张表都查到，
+    # 基准由测试自己解析原包〕加原包 sha256 与逐表指纹，加官方
+    # GraphemeBreakTest.txt〔853 行〕、WordBreakTest.txt〔1,944 行〕与
+    # NormalizationTest.txt〔20,171 行每行十项，加头注第 2 条前半的全部已分配
+    # 码点〕全过；host 47 测〔库 32 + 一致性 4 + 对拍 11〕；消费 = 文字栈各面
+    # 〔后续刀〕）。
+    # i18n-a11y §一 条款 2 共享时区表（2026-12-03 随桌面三件落地，建造清单三条一并落）：
+    # berry-tzdb 读面——按 UTC 时刻在烘好的跳变表上二分出偏移与是否夏令时，末次跳变
+    # 之后按 POSIX 规则串推；零 unsafe 零依赖零分配零 IO，解析期做完一切界检、之后
+    # 的查询不再失败；验收 = 入库表上的边界时刻与 2038 年之后的规则推算、二分比较
+    # 次数不超过 log2(n)+1、头部逐字节与六千次改字节零 panic（tests/read_face.rs）。
+    # 同一个 crate 开 bake 再跑一遍：构建器（入库快照 tzdata-2026f.tar 的 TZif → 读面布局，
+    # 读写单源逐字段相等；截断、坏魔数、只有 32 位块的 v1 形拒）、漂移守卫（重烘等于入库的
+    # tables/tzdb.bin）、IANA 向量门（tests/fixtures/vectors.txt 恰 500 组，逐组对拍 Python
+    # 标准库 zoneinfo 读同一份快照的读数——tests/bake.rs 与 gen_vectors.py）。客机那一侧
+    # 不开 bake；另 cargo check --target aarch64-unknown-none 钉它编得过。
+    # 带 bake 的这一腿旗不同，单列（nextest 迁移时从配方里掉了，本枝并基时照留）。
+    cargo nextest run --manifest-path user/Cargo.toml -p berry-tzdb --features bake --target {{host}}
+    # i18n-a11y §一 条款 1 首刀：berry-clockadj（timed 校准逻辑的纯函数核——启动后
+    # 第一次校准恒为对阶；之后偏差绝对值小于对阶门限走微调、不小于（含恰等于）走对阶；
+    # 斜率满帽、号随偏差、夹进帽内，出参是 Q16 定点的 slew_ppm_q16；积分核按单调流逝量
+    # 折算已追赶量、剩余偏差与壁钟读数，只取决于流逝总量，追平即归零斜率；壁钟恒正不倒退，
+    # 负偏差同样。对阶门限与斜率帽作调用方参数，时间全由调用方给。零 unsafe 零依赖零分配
+    # 零 IO；host 测〔库 + 文档例〕；另 cargo check --target aarch64-unknown-none 钉它编得过。
+    # 库测试在上方 user 子工作区那一行里；文档例 nextest 不跑，这里单开一行。
+    cargo test --manifest-path user/Cargo.toml -p berry-clockadj --doc --target {{host}}
+    # 桌面三件（2026-12-03）：berry-locale（语言与地区的纯数据面——地区目录：ISO 3166-1 两字
+    # 代码、简体中文与英文下的名称、名下的时区、默认时区、首选小时制；界面文案；时刻写法与时间制
+    # 的定夺；零 unsafe 零依赖零分配。表由 tools/genlocale.py 从入库的数据源烘出。验收 = 目录
+    # 全量自洽（升序、默认时区在自己的时区里、每个时区在 berry-tzdb 里查得到）、几个样板的读数、
+    # 文案两种语言各一条、时刻文案、时间制定夺的真值表——tests/locale.rs 与头注的文档例）。
+    # 地区表生成器的自检与漂移守卫（genucd 同款纪律）：自检查数据源与烘出的一致性（代码升序、
+    # 多时区国家写了默认时区、默认时区在自己的时区里、每个时区在快照里有 TZif、文案键升序、
+    # 文字装得进界面库的内联文本）；漂移守卫在内存里重烘，与在册的 user/berry-locale/src/
+    # tables.rs 逐字节比，绝不写盘。
+    python3 tools/genlocale.py --selftest
+    python3 tools/genlocale.py --check
+    # 桌面三件（2026-12-03）：berry-prefs（设置文件 SETTINGS.CFG 的纯数据面——十键状态、canonical
+    # 字节、fail-closed 解析；语言与地区四键的值域由 berry-locale 执法〔地区代码必须在目录里、时区
+    # 覆盖必须是该地区名下的规范名〕；旧的五键与六键两形读得出就不算腐败、旧分钟偏移另行带回；
+    # 给旧偏移找地区的优先序。2026-12-08 对抗巡检补三处：落盘夹亮度（写得出
+    # 的就读得回）、时区偏移换算走 64 位（域外偏移不溢出）、显示比例先夹再窄化
+    # （3 测）。验收 = 新旧各形的往返与拒面、偏移到地区的映射——src 内测试）。
     # 驱动子系统研究报告 P1 框架件 + 波 2.2 先行刀：berry-driver（统一
     # Driver trait 生命周期框架——probe/start/stop 三口可循环 + registry
     # 全槽探测失败不炸，借 Linux probe 生命周期形状；virtio_example 钉
     # berry-virtio 包装法〔鉴定值单源引常量 + MMIO 读写经 berry-hal
     # VirtioMmio，vprobe 同款接线〕，消费面 vblk/vnet 接线后续刀，
     # host 7 测）。
-    cargo test --manifest-path user/Cargo.toml -p berry-driver --target {{host}}
     # 波 2 架构件：berry-hal（统一硬件抽象层——Mmio/IrqCtl/DmaAlloc/Clock
     # 四窄 trait + HalError 统一错误面；virtio_impl = berry-virtio 偏移单源
     # 的 Mmio 实现（volatile 包装为安全接口 + 窗界检值不炸）；BumpDmaAlloc/
-    # VirtualClock 参考实现消费 alloc 面，真消费面 vblk/vnet 接线后续刀，
-    # host 8 测）。
-    cargo test --manifest-path user/Cargo.toml -p berry-hal --target {{host}}
-    cargo test --manifest-path user/Cargo.toml -p berry-rtc --target {{host}}
-    cargo test --manifest-path user/Cargo.toml -p berry-watchdog --target {{host}}
+    # VirtualClock 参考实现消费 alloc 面，真消费面 vprobe 与 vblk 已接，vnet
+    # 归后续刀；host 21 测 = lib 8 + tests/traits.rs 13）。
     # devmgr v1 lib（驱动子系统研究报告 §4.2 交付 1.1 观察半边——MMIO 槽
     # 枚举/驱动匹配表/ps 账本状态报告纯面，host `cargo test --lib` 11 测；
     # bin 面 volatile 读 + psproto RPC 全在 cfg(target_os="linux") 依赖下，
     # host 整测必 E0433——故 --lib 只建 lib（Cargo.toml 自述契约；gui-wmd/
     # guifbd 是 main.rs 全文 cfg 门控才免 --lib，devmgr 不为此改源）。独立
     # 小工作区 --manifest-path 直指 crate（berry-power/ksproto 先例形态）。
-    cargo test --lib --manifest-path user/bins/devmgr/Cargo.toml --target {{host}}
     # 刀 3 B1-a：berry-gpuproto（virtio-gpu 2D 协议纯函数面——九命令/头/
     # 响应/event/config 编解码 + uapi 常量两源钉板，02 号 §3.1/§3.2；
     # 传输接线归 B1-c）。
-    cargo test --manifest-path user/Cargo.toml -p berry-gpuproto --target {{host}}
     # mkfat 换轨二刀：fixture 守卫切 Rust 件（先编后用——cargo-target 钉位
     # 纪律同 elf2flat/mkcpio；oracle 对拍腿在 tools/mkfat cargo test 行内，
     # Python 侧漂移同被咬）。守卫语义钉板：改 mkfat 忘重产 fixture 即红。
@@ -1055,15 +1375,19 @@ test-host:
     # V-2：FAT16 双宽基准同位守卫（--check-fixture16——一卷一宽双 fixture，
     # 漂移即 FAIL 带 --fixture16 重产提示）。
     "$PWD/tools/mkfat/cargo-target/{{host}}/release/mkfat" --check-fixture16 user/berry-fatfs/tests/volume_fixture_fat16.bin
-    cargo test --manifest-path user/Cargo.toml -p berry-fatfs --target {{host}}
-    cargo test --manifest-path user/Cargo.toml -p berry-netproto --target {{host}}
-    cargo test --manifest-path user/Cargo.toml -p berry-netdproto --target {{host}}
+    # recv_n 批收槽刀（2026-11-24）：berry-sys 的 channel_recv_n 槽布局镜像钉
+    # （3 测——槽距 304 与对齐、头解码与越界拒、句柄值小端）。该 crate 含
+    # aarch64 专属 asm!（其 Cargo.toml 注：x86_64 host 结构性编不过）——非
+    # aarch64 host 跳过本腿，不挡后续腿。
+    @if [ "$(echo '{{host}}' | cut -d- -f1)" = aarch64 ]; then cargo test --manifest-path user/Cargo.toml -p berry-sys --target {{host}}; else echo "skip berry-sys host tests: need aarch64 host (host={{host}})"; fi
     # sim-S1：berry-pwproto（sim 三设备快照协议纯函数面——帧头/定长快照/
     # ACK/流式再同步解码 + 值域双向执法 + 黄金字节钉板，host 9 测；
     # PM-16 §4.1 契约冻结）。
-    cargo test --manifest-path user/Cargo.toml -p berry-pwproto --target {{host}}
+    # recovery §一 条款 1 首刀：berry-recmenu（多语言图形救援菜单的纯函数导航核——
+    # 三项菜单回卷移动/电源键直达/恢复出厂独立确认与上闩/长按连发/确认页超时/
+    # 文案表 + 伪随机事件流对拍，host 8 测；不出图、不读钟；已并入上方 user 子工作区 nextest 批量）。
     # CP-08 接线刀（04 号复核 F3/§6-13 收口）：PM 四 crate host 测试行——
-    # berry-power(32)/berry-thermal(13)/berry-em(8)/berry-slackface(12)
+    # berry-power(32)/berry-thermal(13)/berry-em(10)/berry-slackface(12)
     # 全是独立小工作区（空 [workspace] escape 根/父 workspace，不入
     # user/Cargo.toml members），--manifest-path 直指 crate（berry-ksproto
     # 先例形态）。berry-power/berry-thermal bin 挂 wired required-features
@@ -1073,159 +1397,172 @@ test-host:
     # EAS-PA 刀 placement hint 产面律 1 测（低核偏好/平局/通道同律）+
     # POLICY4 刀（v3 四动作激活）hint 产面 3 测（weight 三带+包络自律/
     # EPP 热档联动+位自律/四动作联合一致+EM 缺席零污染）。
-    cargo test --manifest-path user/bins/berry-power/Cargo.toml --target {{host}}
-    cargo test --manifest-path user/bins/berry-thermal/Cargo.toml --target {{host}}
-    cargo test --manifest-path user/berry-em/Cargo.toml --target {{host}}
-    cargo test --manifest-path user/berry-slackface/Cargo.toml --target {{host}}
     # pm-integration（CP-08 联合场景 harness，host 14 测）：PM 四 crate 按
     # ADR #66/#68 数据流接成三个端到端场景（热降频全链/slack+EM 联合/
     # 充电票+关机边界）——只读 path 依赖零改被测件，验证「上游出→下游
     # 收」跨 crate 正确性；host 验证面 harness 非产线服务，不进 rootfs。
-    cargo test --manifest-path user/pm-integration/Cargo.toml --target {{host}}
-    cargo test --manifest-path user/Cargo.toml -p berry-tcp --target {{host}}
     # C-3：berry-psproto（ps 查询 RPC 协议纯函数面——表/ver/mem 三 op
     # 编解码 + 严格解析全拒面 + 黄金字节钉板，host 15 测）。
-    cargo test --manifest-path user/Cargo.toml -p berry-psproto --target {{host}}
     # C-4：berry-complete（bsh Tab 补全纯函数面——token 切分四形/前缀
-    # 匹配唯一·多候选·零命中/排序去重/列示字节，host 10 测）。
-    cargo test --manifest-path user/Cargo.toml -p berry-complete --target {{host}}
+    # 匹配唯一·多候选·零命中/排序去重/列示字节，host 22 测＝补全面 +
+    # UTF-8 边界面）。
     # T7（终端刀 2026-11-17）：berry-termio（berry-term 哑终端显示核纯面
-    # ——行环/尾段/回显字节解释器/软换行/视图计算，host 19 测＝lib 17 +
-    # pipe_selftest 流仿真 2）。
-    cargo test --manifest-path user/Cargo.toml -p berry-termio --target {{host}}
+    # ——行环/尾段/回显字节解释器/软换行/视图计算，host 28 测＝lib 24
+    # 〔显示核 17 + triage 分诊纯面 7〕+ pipe_sim 流仿真 2 + triage_sim
+    # 事件流仿真 2）。
     # A2-1：berry-poll（多路等待聚合器纯函数面——wait_many n≤16 翻越：
     # 批切分 + poll-first 收割到干 + 分段阻塞轮转 + LT/非阻塞/唤醒三免费
     # 语义，host 13 测）。
-    cargo test --manifest-path user/Cargo.toml -p berry-poll --target {{host}}
     # 作业控制 v2 刀：berry-jobs 纯面（alloc_id/parse_job_ref/渲染行——
-    # host 14 测；strip_bg 自 v2.5 引号刀起 Superseded 保留导出——消费面
-    # 已整迁 berry-lex、边缘测随面同留；2026-11-19 愈合复通——活线合并曾
-    # 丢此线，随 free 刀同批复接）。
-    cargo test --manifest-path user/Cargo.toml -p berry-jobs --target {{host}}
+    # host 8 测；行尾 `&` 剥离律单源在 berry-lex，本 crate 不含词法面；
+    # 2026-11-19 愈合复通——活线合并曾丢此线，随 free 刀同批复接）。
     # bsh v2.5 引号与统一分词器刀：berry-lex 词法单源（单遍 Item 流/三视图
-    # render·fields·word_texts/strip_bg 引号感知版——host 72 测：引号三件
-    # 全分支＋render 对拍 expand 恒等律＋恒等金样族；bsh 解析层词边界/操作符
-    # 识别全经此单源，berry-jobs strip_bg 语料整迁退役——Superseded 保留
-    # 导出，berry-jobs 活跃面归纯作业数据面）。
-    cargo test --manifest-path user/Cargo.toml -p berry-lex --target {{host}}
+    # render·fields·word_texts/strip_bg 引号与注释感知版/简单命令头助手
+    # ——host 106 测：三态机全边缘＋render 对拍 expand 恒等律＋fields 三律
+    # ＋恒等金样族；bsh 解析层词边界/操作符识别全经此单源）。
     # GUI-1：berry-fbcon（自绘 8×16 字形 + 蜂格渲染核纯函数面——V-6 刀 2
     # 前置段产物，GUI-1 迁正 user/ members 随挂 host 测试：字形锚点/蜂格
     # 渲染/滚动/格式打包，host 28 测）。
-    cargo test --manifest-path user/Cargo.toml -p berry-fbcon --target {{host}}
+    # 开机双模式：berry-bootprogress（阶段词表与真值、按形态分桶的剖面、版式单源、
+    # 增量绘制器纯函数面——词表 21 格号序与表序、三张剖面权重和 1000、truth 的拒收与
+    # 终态规则、三档几何版式数、脏区上界与脏区外逐像素不变、圆头镜像、满格与 0%）。
+    # 开机双模式：berry-bootlog（滚日志文字面的纯函数面——跟随解析与半行续拼、UTF-8 与宽字
+    # 占格、五级级别表、行环、版式、心跳文本；开机窗 224 行串口日志回放的分级底数由独立
+    # Python 参考先算再钉；CJK 16×16 字形子集的生成器漂移守卫在下方 --check 一行）。
     # GUI-2 段①：berry-gfx（pass 形态 API + soft 光栅核纯函数面——六件套
     # day-one：pass 边界/Caps/无运行时编译/display list/transient/文字三段；
     # glyph 快速路径与 fbcon 蜂格渲染逐字节像素共识 + golden 回归）。
-    cargo test --manifest-path user/Cargo.toml -p berry-gfx --target {{host}}
+    # 文字引擎（重构计划第二波 G1-3、G1-4）：berry-text（轮廓平坦化与逐像素
+    # 精确面积的覆盖率光栅——小数偏移、三角形与圆面积对解析值、镜像、
+    # 暴力采样对拍）。2026-12-08 对抗巡检（字库文件是外部数据）：CFF 的 seac
+    # 组成部分不得再带 seac（自引用即栈溢出）、复合字形的动词总量设帽、cmap
+    # 格式 12 的加法改 checked、CFF 操作数设幅值帽并以编译期断言钉住换成像素的
+    # 那次乘法（走 i128）、排面的行内累计与基线改饱和算术——9 测。
     # GUI-3：berry-ui（保留树视图 crate——arena 代数 NodeId 防悬空 +
     # damage Σ×1.25 退化 + 遮挡剔除 paint + hit topmost + 手势
     # referee + 三态停帧 FramePhase + 重采样常量 guiproto 单源；
     # 验收三件 = damage/frame/offscreen）。
-    cargo test --manifest-path user/Cargo.toml -p berry-ui --target {{host}}
+    # 同一个 crate 开 `vector` 再跑一遍：矢量文字的端到端（tests/vector_text.rs、
+    # tests/text_store.rs、tests/gallery_text.rs——文件头 `#![cfg(feature = "vector")]`，不开特性时是空的
+    # 测试程序，一行也不跑）。字形存储那一路与整段并图的逐字节等价、画廊文字面的金样在这里钉着。
     # 波3-件⑦：berry-appshell（应用壳 crate——launcher 五模块纯抽取的
     # host 纯函数面：rpc 重试分类/conf 读写谓词/scene 档位-scrim-组宽/
     # icons 导航几何-pump damage 包络-等待帽；syscall 半程 cfg(not(test))
     # 门（berry-fsclient 先例）——首消费者 berry-launcher musl 链由
     # build-user 段覆盖）。
-    cargo test --manifest-path user/Cargo.toml -p berry-appshell --target {{host}}
     # GUI-4 段②：guiproto 协议面 + gui-inputd 泵/服务单测入 host 台账。
-    cargo test --manifest-path user/Cargo.toml -p berry-guiproto --target {{host}}
-    cargo test --manifest-path drivers/Cargo.toml -p gui-inputd --target {{host}}
+    # netd 私有应答通道 1a：vnet lib 面（端点表/等待集/属主判定/收循环核——
+    # 剧本 mock 钉死 L 等于 0 时与基线 serve() 逐调用相同的 syscall 账；只
+    # 建 lib 目标，bin 的 guest 面不在 host 编译面，musl 链走 build-user）。
     # 波3（六波方案步骤 4）：gui-wmd 策略核（lib 双面 crate——窗口表/
     # 焦点维护/OP_WM_BACK 500ms 兜底/事件通道广播状态机，MockPort mock
     # 客户端喂真 wire 帧；gui-inputd 同法 host 台账，musl 面走 build-user）。
-    cargo test --manifest-path user/bins/gui-wmd/Cargo.toml --target {{host}}
+    # GUI 根修补刀轮（svc 复核 P2）：svcmgr lib 面（apptail——应用输出尾部的
+    # 环形缓冲与帧化、失败转储的预算发送：诊断帧先试发、忙才等、整次转储共用
+    # 一个到期时刻、一帧丢了就停，host 14 测；dpgyield——按需调页自供族单窗
+    # 阻塞收货的「内核让位就小睡重收」环，桩注入收货、钟与睡，host 8 测）。bin 的
+    # guest 面不在 host 编译面（vnet 同形），所以只建 lib；回归保护此前只在车道私脚本里跑。
+
+    # 通道 DEAD 错误面清偿（2026-11-24）：berry-exec feeder 决策核（FeedIo/
+    # feed_step/feed_all 纯面，脚本化 mock 断言四态决策序；syscall 面本体
+    # cfg(not(test)) 门控——berry-appshell/gui-wmd 先例，manifest-path 直指
+    # crate）。该 crate 经依赖链带 berry-sys（含 aarch64 专属 asm!，x86_64
+    # host 结构性编不过）——非 aarch64 host 跳过本腿，不挡后续腿（recv_n 刀
+    # berry-sys 线同款守卫）。
+    @if [ "$(echo '{{host}}' | cut -d- -f1)" = aarch64 ]; then cargo test --manifest-path user/berry-exec/Cargo.toml --target {{host}}; else echo "skip berry-exec host tests: need aarch64 host (host={{host}})"; fi
+    # uubox 多入口刀（2026-12-03）：23 入口名表字典序/去重 + 符号链接/子命令/元选项分派 + JSON 清单钉板（纯核零外部依赖）。
     # app-0：berry-manifest（.bap manifest v0 纯函数解析——「解析器即产品」
     # 第 8 例，host 44 测：完整钉板/缺省合并/坏输入族 + 恰满边界正例/真
     # manifest fixture 共识/intent 判别值钉板 + ID_MAX 绝对钉（berry-layout
     # 跨面镜像对偶侧）+ ADR #82 V1 AppType 词表 {app,driver} 钉板）。
-    cargo test --manifest-path user/Cargo.toml -p berry-manifest --target {{host}}
     # GUI-8：berry-layout（桌面布局 JSON v1 纯函数解析/发射——「解析器即
     # 产品」第 9 例，host 61 测：schema/canonical 钉板 + 帽双侧执法 +
     # 负例全家桶（parse 侧 39 逐条独立 + emit 侧收口 5，at 位点逐条钉死））。
-    cargo test --manifest-path user/Cargo.toml -p berry-layout --target {{host}}
     # GUI-8 段①：berry-appproto（app 域 RPC 协议纯函数面——APP_LIST
     # 分片流/APP_SPAWN 编解码 + idx 单调 +1（乱序/重放/跳帧拒，0c 钉
     # v1 冻结）/blob 收支/END 对账三执法 + 帧帽 256 编译期断言 + 黄金
     # 字节钉板 + recv 复用缓冲脏尾回归钉，host 22 测）。
-    cargo test --manifest-path user/Cargo.toml -p berry-appproto --target {{host}}
     # cbox 刀 2：berry-cbox（黑匣子账本纯函数面——排液快照解码/行编解码
     # 冻结字段序/合并轮转 + boot_pick 续号；黄金行钉板 + 负例全家桶 +
     # 轮转年龄序钉死，.agents/plans/cbox/design.md）。
-    cargo test --manifest-path user/Cargo.toml -p berry-cbox --target {{host}}
     # cbox 刀 3：berry CLI 工具面（symbolize ELF64 零依赖解析 + crash-log
     # FAT12 直读/指纹聚合——对真 mkfat --put 造盘对拍 + 撕链负例；userbins
     # 现实全 strip，双空如实报错指路不静默）。
-    cargo test --manifest-path tools/berry/Cargo.toml --target {{host}}
     # SEC-02 刀 A2：berry-ksproto（keystored 密钥服务 RPC 协议纯函数面——
     # KeyMint 借号段 tag 编号表 add-only 冻结钉板 + AuthorizationList 软硬
     # 双域/SecurityLevel 三档 wire + KEY_GENERATE/KEY_ATTEST/COUNTER 三 op
     # 编解码黄金字节 + 严格串行会话机，host 20 测；独立小工作区绕开
     # user/Cargo.toml——manifest-path 直指 crate，同 stdhello/bsh 先例）。
-    cargo test --manifest-path user/berry-ksproto/Cargo.toml --target {{host}}
-    cargo test --manifest-path rootface/Cargo.toml --target {{host}}
     # W1 接线（D-审计 §4 同款零接线面）：berry-softime（波3 件 C 软键盘
     # 引擎 v1——QWERTY-lite ASCII 键位模型 + OP_INPUT_INJECT 载荷编码 +
     # 显隐状态机，host 5 测落地时未接线 test-host；SERVICE 底窗本体随波 3
     # 分支并主接线，此 crate 零改动吸收——接线不依赖底窗面；berry-appshell
     # 接线去重——#356 已带 workspace 形 -p berry-appshell 行（上方波3-件⑦
     # 段），manifest-path 重复行移除（appshell 33 测曾双跑，实测去重）。
-    cargo test --manifest-path user/berry-softime/Cargo.toml --target {{host}}
     # ai-runtime §二 Tier 0 首刀：berry-tensor（量化算子核纯函数面——
     # Q4_0/Q8_0 块布局单源〔llama.cpp 兼容字节形〕+ f16 位级解码含次
     # 正规/去量化/量化×量化整数内积点积〔块内 i32、scale 后乘、f32 顺
     # 序累积——Tier 0 确定性基线，SIMD/卸载后端对拍锚〕+ 第二片
     # matvec_q4_q8〔GEMV 行基元〕/rmsnorm〔inv_sqrt 位黑客种子 + 3 轮牛
-    # 顿纯 core〕+ 第三片 fp16/bf16 点积〔bf16=f32 高 16 位位域还原〕，
-    # host 19 测；
+    # 顿纯 core〕+ 第三片 fp16/bf16 点积〔bf16=f32 高 16 位位域还原〕+
+    # R24 对称 dot_q8_q8〔纯 Q8 模型路径〕，host 20 测；
     # 消费 = airtd/berry-aiproto 张量段〔后续刀〕）。
-    cargo test --manifest-path user/Cargo.toml -p berry-tensor --target {{host}}
     # ai-runtime §三.1 首刀：berry-kvpool（块级分页 KV-Cache 池语义——
     # 16-Token KvBlock 定容池 + 前缀 Copy-on-Write 共享〔引用计数 +1 物
     # 理恒一份〕+ 共享尾块禁原地写执法〔满尾滚新块不属 COW 面——fork
     # 续写主路径〕+ 显式回收口，host 9 测；真消费
     # = airtd Paged KV-Cache 运行时〔后续刀〕）。
-    cargo test --manifest-path user/Cargo.toml -p berry-kvpool --target {{host}}
     # ai-runtime §四.1 首刀：berry-vqvec（vault 定点量化向量基元——每
     # vec 单 scale 的 i8 标量量化〔round-half-away 手写〕+ 非对称整数
     # 域距离〔内积/L2²〕，全零 vec 退化无除零，host 8 测；HNSW 图与
     # FBE/VaultQueryCap 门控归 berry-vault 服务刀〔后续〕）。
-    cargo test --manifest-path user/Cargo.toml -p berry-vqvec --target {{host}}
     # ai-runtime §四.1 第二片：berry-hnsw（HNSW 图骨架——splitmix 确定性
     # 分层指派〔位级 log16〕+ 贪心下降 + 有界 best-first 束搜〔R15
     # 升格：终止律剪枝 + ef 帽 + ef-construction 建图〕，距离闭包注入
     # 与量化距离解耦，tie-break 节点号升序确定性检索 + 多样性启发式建图
     # 〔diverse_filter 独立纯函数 + insert_heuristic 双闭包通道〕，
     # host 9 测）。
-    cargo test --manifest-path user/Cargo.toml -p berry-hnsw --target {{host}}
     # ai-runtime §三.2 首刀：berry-jsonmask（JSON 字节级约束解码掩蔽器
     # ——单源转移函数 step + 256 字节探测派生 mask〔合法集永不双写〕+
     # 拒绝不改态〔100% 合法输出机制〕+ can_finish 流式终判〔裸数字态〕，
     # R12 深度 N〔显式容器栈 ≤16 层越帽拒〕，host 10 测；Schema 编译随后续刀）。
-    cargo test --manifest-path user/Cargo.toml -p berry-jsonmask --target {{host}}
     # am §一首刀：berry-amgrad（终态五级弹性处置梯度决策核——五级表
     # 单源 choose〔RAM 谱系 L0<L2<L1<L3 升格 + L4 磁盘正交〕、租约豁
     # 免压制冰封与深化、防抖窗双钉值 3s/0s，无触发即 None 禁默认动作，
     # host 8 测；执行机构归内核机制与 appd 接线刀）。
-    cargo test --manifest-path user/Cargo.toml -p berry-amgrad --target {{host}}
+    # pkgmgr §三 条款 1 首刀：berry-storeproto（商店协议 wire——AssetPack 请求族编解码：
+    # 请求带包标识与版本；pkgmgr 回五态状态流〔排队、下载进度、验签中、就绪并带只读子目录
+    # 句柄与子路径、失败带理由〕；op 值表单源〔请求 0x10、状态流连号 0x20..=0x24〕；子路径
+    # 与包标识按字符集执法、路径穿越在解码口关上；核心包 < 20MiB 帽判定；长度必须恰合，
+    # 未登记 op 与截断输入拒；零 unsafe 零依赖零 IO 零堆分配，host 6 测）。
+    # pkgmgr §四 首刀：berry-pkgtx（卸载意图日志 v1 编解码与五方顺序状态机纯核——意图
+    # 日志 74 字节定长〔magic、标识长、标识、步进游标、五方确认位、CRC-32〕，校验和复用
+    # berry-lifecycle 的 crc32 防半写；派发严格按条款 1 到 5 的顺序，前一步未确认不发下一
+    # 步、越序确认拒；掉电重放从首个未确认步续跑、已确认步不重发；五方全确认才允许擦除
+    # 日志；日志损坏拒。audit 模块 = 五方清单表〔表序即派发序〕与水位对账核〔逐字相等、
+    # 日志未擦除时恒拒〕。草案 v1 非冻结面；零 unsafe 零 IO 零堆分配，host 9 测）。
     # am §二.2 首刀：berry-wakeflood（唤醒风暴熔断核——每客户端分钟
     # 桶计数〔环形零分配〕+ 12 次/分钟钉值熔断 + 冷却窗释放与再熔断
     # 环〔释放纯时间驱动〕，host 7 测；计时器/退避投递/耗电台账归
     # appd 与 power-thermal 接线刀）。
-    cargo test --manifest-path user/Cargo.toml -p berry-wakeflood --target {{host}}
     # ai-runtime §二 Tier 1 客机侧首刀：berry-npuproto（virtio-compute
     # wire 编解码——config/命令描述符〔virtio-gpu 控制头同形〕/blob 页
     # 帧表〔off 4096 对齐执法〕/完成环三态〔OK/Unsupported 降级依据/
     # Watchdog 看门狗〕，畸形即 None 不截断，op 值镜像 berry-tensor；
     # R23 环面扩展（virtio 标准三表：描述符 16B/avail 头+槽环回/used
-    # 条目），host 10 测；宿主 Metal 桥归 tools/berry 边界面）。
-    cargo test --manifest-path user/Cargo.toml -p berry-npuproto --target {{host}}
+    # 条目），host 29 测〔wire 17 + 看门狗 12；含 2026-12-08 对抗巡检 7 测：环容量是 0
+    # 或不是 2 的幂回 None 不 panic、环大小越位回 None、命令头的 ring 字节非零拒、
+    # encode_config 拒读面读不回的 queue_pow2、最小容量的环回、字段取极值的往返与
+    # 逐前缀拒、七种记录逐字节改三个值零 panic〕；宿主 Metal 桥归 tools/berry 边界面）。
     # am §二.3 首刀：berry-anrwatch（ANR 判定核——指令类分阈〔前台
     # Launch/Resume 5s、PauseSave 2s 契约钉值〕+ 两段语义〔超时发取证→
     # 宽限尽或证据在手即终止〕，host 5 测；cbox 抓栈与终止执行归服务刀）。
-    cargo test --manifest-path user/Cargo.toml -p berry-anrwatch --target {{host}}
     # mkapp 门禁自检（a-3 U4：mkfat --check-fixture 同位前置——打包器门禁
     # 面此前只在 build-user 产物链上被动覆盖，门禁自身坏 = 产物链静默劣化）。
     python3 tools/mkapp.py --selftest
+    # 十维 Wave 20：mkbui（BUI1 TLV 热重载编译器）门禁自检——TLV 编解码、热重载
+    # 门控（build_type != user 且 debuggable）与坏输入拒面；与 mkapp 同族打包工具。
+    python3 tools/mkbui.py --selftest
     # W1（彻底 Rust 化轨道 b 层 #4 刀序第四位首刀）：mkapp Rust 件 lib 纯面
     # 测试（canonical 规范形重发射——Python 现役件 M.canonical() 13 形黄金
     # 向量字节级对拍：v0 旧形/词表/可选节组合/尾增节全谱/kitchen sink +
@@ -1233,7 +1570,6 @@ test-host:
     # 须显式 --target {{host}}。产链现役件仍 Python mkapp.py（下方
     # --selftest 行同挂），后续刀（check_manifest_text 门禁/BYI1/信封/
     # 签名）依彻底Rust化计划 §4 刀序推进后再换轨。
-    cargo test --manifest-path tools/mkapp/Cargo.toml --target {{host}}
     # W1（同上五刀·产链换轨后置注）：mkapp cargo test 现含 build 编排面
     # 镜像测试 + tests/build_parity.rs oracle 对拍（三组真实 staging
     # Rust↔Python 产物 sha256 恒等 + 摘要行全等 + --check 交叉复验 +
@@ -1276,7 +1612,6 @@ test-host:
     # 拒面/用法错族 exit 码与 stderr 全等）。sign-user 产链位已切本
     # bin（先编后用 + cargo-target 钉位）；Python 件不退役——CLI 对拍
     # oracle + berry_assemble import 面单源（--preset 让位）。
-    cargo test --manifest-path tools/gensourceindex/Cargo.toml --target {{host}}
     # W1（彻底 Rust 化轨道 b 层 #6 刀序第六位首刀）：berryassemble Rust 件
     # lib 纯面测试——boot-params 词表执法+序列化（三键 v1/u32 恰界/intent
     # 六档/越帽 32/schema=1 头+字典序键值行黄金形）/ kernel 锚形（name@
@@ -1351,7 +1686,6 @@ test-host:
     # --selftest/--sample）。独立小工作区，须显式 --target {{host}}。
     # Python 件不退役——CLI 对拍 oracle + gensourceindex --preset
     # import 面单源。
-    cargo test --manifest-path tools/berryassemble/Cargo.toml --target {{host}}
     # W1（彻底 Rust 化轨道 b 层 #7 刀序末档首刀）：bctsrun Rust 件——Tier 1
     # 冻结件 schema 校验器镜像（现役单源 = tools/bcts/t1_check.py〔bcts-run.sh
     # PYEOF①段机械抽出——heredoc→模块零行为变更〕）。lib：冻结件 TOML 子集
@@ -1436,9 +1770,202 @@ test-host:
     # + banner 门矩阵 ×8 判定·文案逐字 + 形态正则边界语料 13 行〕+ 突变红
     # x3〔hex 放宽 2 红/missing 恒前导空格 5 红/nogit 门删除 7 红〕。净增
     # +20 = lib 13 + parity 7。
+    # 十一刀：src/smokeload.rs（步④标准流装载段纯函数面 = bcts-run.sh :747-753
+    # ——sed -n 's/^smoke: 串口日志保留：//p' 前缀剥离〔行首锚，行内其余原样〕
+    # + grep -c . 非空计数〔空路径行不数，grep 退 1 由 || true 收编〕+ while
+    # IFS= read -r cat >> corpus 拼接〔零分隔符——上件末行无换行下件首行
+    # 粘连；尾行无换行路径 read 静默丢——计数含它 corpus 缺它，钉序分歧
+    # 面如实镜像〕）+ tests/parity_smokeload.rs oracle 对拍 +1 组〔bash 真跑
+    # 段体逐字提取〔SERIAL_LIST 赋值行起至 while-read 单行循环止，contains
+    # 锚〕：标准三件全等/零保留行守卫 exit 1 文案/交错 + 空路径行〔cat ""
+    # ENOENT 真源行为钉板〕/尾行无换行计数含 corpus 缺/中件无换行粘连〕
+    # + 突变红 x3〔sed 前缀去行首锚 1 红/grep -c . 数含空行 2 红/corpus 加
+    # 分隔符 1 红〕。净增 +13 = lib 8 + parity 5。
+    # 十二刀：src/copypack.rs（步⑤结果包 copy 段纯函数面 = bcts-run.sh :779-791
+    # ——标准流 while IFS= read -r 逐行 i 先自增再 cp〔1 起序〕+ printf '%02d'
+    # 最小宽度 2〔≥10 自然十进制不截断〕；read 语义：末段恒弃〔尾换形 split
+    # 空尾段 = EOF 占位 / 末行无换行 read 退非零循环体不执行——十一刀 corpus
+    # 拼接同款分歧面〕+ 空行照编号〔read 退 0 → i 照增、cp "" ENOENT 后循环
+    # 继续——与 grep -c . 只数非空行结构性不同源，「共 $i 份」用的是本计数〕
+    # + \r 原样进源路径〔read -r 只剥尾 \n〕；镜像腿 i=1 单笔 boot-01.log；
+    # 附带 cleanup_paths 步⑤尾段 rm 循环同 read 语义面）+ tests/
+    # parity_copypack.rs oracle 对拍 +1 组〔bash 真跑 copy 段逐字提取〔mkdir
+    # 锚起至标准流 done 行止 + fi 补闭合；合成 src 实体化 + SERIAL_LIST 路径
+    # 重写〕：产物名序 ls + i 终值 + cp ENOENT stderr 三面对拍——三件标准/
+    # 空行占号产物缺/幽灵源缺号/尾行丢弃 i 只数到前/11 件两位自然/镜像腿
+    # 单 boot/cleanup 同律〕+ 突变红 x3〔零垫去除 5 测红/末段保留 5 测红/
+    # 空行跳过 1 测红〕。净增 +15 = lib 8 + parity 7。
+    # 十三刀：src/t2echo.rs（T2 分流回显面 = bcts-run.sh :294-318 t2_load/
+    # t2_dry/t2_run——t2_load 组合面〔t2_check TSV 以 Vec 承载〕+
+    # t2_dry_echo 回显逐行〔META/CONTRACT/OP/CASE/SEM——AWK printf
+    # %-4s·%-12s·%-24s·%-3s·%-7s·%-18s 对齐律：左对齐定宽·短补空格·
+    # 超宽原样不截断·宽度按字节计〔onetrue awk 20200816 实测钉板——
+    # 多字节每字符 >1 字节；现役宽度域全 ASCII 语义等价，CJK 面由
+    # parity 合成语料钉〕；opn 边界 n<16 十进制 / ≥16 0x%02x；SEM
+    # clause+空格拼串后定宽 + cases 空串 →（空）三目〕+ t2_run_head
+    # 头两行〔META 行尾段多 abi_snapshot 两域〕+ t2_pass_line verdict
+    # 行；reconcile 子进程面归 CLI 收官刀〕+ tests/parity_t2echo.rs
+    # oracle 对拍 +1 组〔bash 真跑 t2_dry/t2_run 段逐字提取——两 awk
+    # 块 + echo 行定位锚：真件全量 dry 回显逐行全等 + run 头两行与
+    # PASS 行全等 + 合成语料〔op 号 15/16/170 边界·超宽 name/id·空
+    # cases 三目·多字节 clause 字节宽 13 空格补齐〕+ t2_load = t2_check
+    # 同 TSV〕+ 突变红 x3〔opn 阈值 16→10 共 5 红/字节宽→字符宽 1 红/
+    # （空）三目删除 2 红〕。净增 +15 = lib 10 + parity 5。
     # 独立小工作区，须显式 --target {{host}}。
     # Python 件不退役——CLI 对拍 oracle。
-    cargo test --manifest-path tools/bctsrun/Cargo.toml --target {{host}}
+    # W1（b 层 #7 刀序末档十六刀）：--selftest 计分面镜像（现役单源 =
+    # tools/bcts-run.sh :365-380 变异器 + :386-396 leg() 计分器 + :406/:466
+    # META 期望串 + :428-453 两态清单对拍腿 + :547-553 收口）——src/
+    # selftest.rs（format_tail2 tail -2|tr 字节保形〔末行无换形不补〕 +
+    # leg 绿红行/LegBook 双计数器 + t2_mut_drop_case awk hold 状态机逐字
+    # 镜像〔[[ 行先冲刷再判起 hold，END 冲刷，hold 含 drop_id 丢〕 +
+    # t2_mut_rename_op sed 行锚替换 + t1/t2_meta_expect printf 形 +
+    # live_count_leg 四门计数/snapshot_cmp_leg cmp -s 同判 + format_diff_
+    # head 首 4 行换行转空格 + final_lines 收口）+ tests/parity_selftest.rs
+    # oracle 对拍 +1 组〔bash 真跑段体逐字提取：leg 五形绿红行/计数律 +
+    # 变异器真件×合成语料 ≥20 面 + META printf 形 + 活树/快照腿绿红形 +
+    # diff head 文本律 + 收口两态〕。腿族执行面（parse_frozen 子进程 +
+    # eval "$3" 真跑）归 CLI 收官刀。
+    # W1（b 层 #7 刀序末档十八刀）：--selftest 38 腿序现场编排面镜像（现役
+    # 单源 = tools/bcts-run.sh :380-554 `if [ "$SELFTEST" = 1 ]` 段全体）——
+    # src/runner.rs（inventory 清点〔ls 词面序 + pr 数值序取尾 @10>@9〕+
+    # fn_body 真源函数体按 header 缩进提取〔顶层零缩进 `}` 闭合——首版只认
+    # 两缩进闭合吞到语法错，parity 咬出〕+ Prelude 前置注入〔八函数体 +
+    # SCRIPT_DIR/REPO/WORK/FROZEN_HOME/TIER1_FLOOR_LIVE 壳变量 env 注入〕+
+    # plan 腿序拼装〔T1 schema 逐件 META 期望串 + 拒面五腿 sed/awk 变异器
+    # Rust 文本镜像 + T2 schema/拒面/对账/咬合/dry 回显 + IMGBAD 六目录族
+    # img_manifest printf 形〔sha256 列字面 0 零填 64——首版误喂 pr，parity
+    # 咬出〕+ 16 image/manifest-name CLI 子进程腿〕+ run_selftest 全程〔两态
+    # 对拍两腿插真源位序 + LegBook 计分 + 收口〕）+ tests/parity_runner.rs
+    # oracle 对拍 +1 组〔bash 真跑 bcts-run.sh --selftest 全程：stdout 39 行
+    # 逐字全等 + stderr 空 + 退码 + 清点律 + sed/awk 产物字节对拍 + printf
+    # 形 + 红腿传播收口 FAIL 退 1〕+ 突变红 x3。bin --selftest 让位臂不随
+    # 本刀切换（换轨归十九刀）。净增 +6 = parity_runner 6。
+    # W1（b 层 #7 刀序末档十九刀）：bin `--selftest` 让位臂换轨——main.rs
+    # 调十八刀 `runner::run_selftest` 真跑（不再让位 bash）。壳变量现场镜像：
+    # WORK = `mktemp_work`（真源 :225 mktemp -d 命名律 berryos-bcts-work-
+    # <pid>-<nanos>）/ tmp 基 = std::env::temp_dir（真源 ${TMPDIR:-/tmp}）/
+    # REPO = 仓根（真源 :93 cd SCRIPT_DIR/.. 后 $(pwd)——与调用方 cwd 无关）
+    # / FROZEN_HOME = <repo>/tools/bcts/frozen / TIER1_FLOOR_LIVE = 91。收口
+    # 清理 = trap 镜像：WORK + 本进程 pid 名下合成现场族（`is_scene_dir_of`
+    # 只认本进程件——不触碰 tmp 基目录他进程件）。tests/parity_cli.rs 对拍
+    # +1 测〔bin 真跑 vs bash 真源全程：stdout 39 行逐字 + stderr 空（让位行
+    # 消失钉板）+ 退码 + 专用 TMPDIR 残留分类（本镜像命名律零残留；真源嵌套
+    # --image|grep -q 腿 SIGPIPE-trap 泄漏形 berryos-bcts-work.XXXXXX 双侧同形
+    # base 债不计）〕+ runner.rs lib 测 +3〔命名律/他 pid·点形·畸形拒/mktemp_work
+    # pid 归属〕+ 突变红 x5〔清理全禁 1 红/floor 91→90 stdout 咬/回退让位 stderr
+    # 咬/pid 段不比对 lib 咬/nanos 空校验删 lib 咬〕。随刀 base 债清偿：
+    # parity_legexec norm_lineno 只认中文「行」标记——owner Mac 中文系统语言
+    # 下单跑恒绿、LC_ALL=C/英文 locale（CI runner 面）下归一失效裸行号 1 vs 14
+    # 必红（全链并发跑实咬）——改双语标记两形 + 钉板测 +1 + 突变红 x1（回退
+    # 只认中文 3 红）。净增 +5 = parity_cli 1 + lib 3 + parity_legexec 1（组数
+    # 不变——三件均既有 result 行）。
+    # W1（b 层 #7 刀序末档二十刀）：parity_legexec norm_lineno 三形归一——
+    # 十九刀只归一行号（line N/行 N → #），漏了「line 段整体缺席」形：bash 3.2
+    # （macOS 系统 bash）`bash -c cmd` 报 `bash: cmd: command not found`，bash
+    # ≥4 同命令带 `bash: line 1: cmd:`——镜像侧（Rust `bash -c`）与 oracle 侧
+    # （bash -c 跑脚本、$0=bash）在 owner Mac 都是 3.2 无 line 段形，但钉板
+    # 期望/CI runner 面（5.1）是带 line 段形，裸比对必红。改：前缀词（bash /
+    # $0 路径——双侧必然不同）同归一为 `bash`、line 段可缺席、只对 bash 本体
+    # 报错文案有限集归一（防误吞）；行内任意位命中（format_tail2 拼接形）。
+    # 零新测（钉板测内加断言 +3 形），净增 0，口径不变。突变红 x1（形③分支
+    # 禁用——3 红）。
+    # W1（b 层 #7 刀序末档二十一刀）：步④标准流进程面镜像（src/smokeexec.rs
+    # ——bcts-run.sh :736-744：kernel_path = cargo metadata 管道取 target_directory
+    # 拼 aarch64-unknown-none/debug/berry-kernel〔paths.sh 同源〕；launch_smoke = 双流
+    # 合并落盘 smoke.out + SMOKE_KEEP_LOG=1/SMOKE_PHASES=all env 覆写 + rc 原样）+
+    # tests/parity_smokeexec.rs 新测试二进制 6 测（oracle 段体逐字 + stub smoke.sh 零
+    # QEMU 对拍：stdout/stderr/rc/smoke.out 四面全等 + kernel 路径与 paths.sh 逐字相等；
+    # 现场 claim_dir 原子占位）+ 突变红 x3（删 env 注入 lib 红 / tail N+1 parity 红 /
+    # kernel 拼接漂移 4 红）。bin 未接线（非 dry 仍让位）。净增 +10 = lib 4 + parity 6。
+    # 补刀 +1：oracle_body_matches_true_source——oracle 段体 const 化逐行对真源
+    # :736-744 钉板（首版手抄成裸 $KERNEL 触 bash 3.2 吞名面：PATH 首位 /bin/bash
+    # 时三条 parity 腿假红；钉板让转录漂移在源级红，不靶宿主 bash 版本）。
+    # W1（b 层 #7 刀序末档二十二刀）：CLI 收官·标准流非 dry 臂粘合面（src/
+    # pipeline.rs——步③ gates → 步④ smokeexec/smkload → reconcile → 步⑤
+    # orchestr 串成全链，真源 :631-853 镜像；sed 末行换行律 + read 尾行丢 +
+    # cat ENOENT 继续三进程侧面；main.rs 标准流非 dry 换轨 run_standard，
+    # 让位臂收窄为镜像腿 --image；orchestr PackOutcome +stderr 缓冲 cp 失败行
+    # 供聚合；结果目录路径改 bash 词面拼接——TMPDIR 尾斜杠双斜杠形与 mktemp
+    # 同源，去 trim + Path::join 两层善意修正〔test-host 全链首跑咬出〕）+
+    # tests/parity_pipeline.rs 新测试二进制 10 测（oracle 三段体
+    # 逐字提取真跑 + stub smoke.sh 零 QEMU：live/frozen 全过/门禁拒/smoke 非
+    # 零尾 40/零保留/缺标记 FAIL/尾行丢/cat ENOENT/keep_log 豁免/同文件
+    # sha 对拍）+ lib +4（pipeline 3 + orchestr 尾斜杠钉板 1）+ 突变红 x3（sed 末行律 /
+    # cp_errs 聚合 / 门禁拒短路）。
+    # parity_cli 让位臂测删（非 dry 真跑 = 真 smoke 八跑 QEMU 超帽，注记归
+    # parity_pipeline）。bin 标准流非 dry 全镜像毕；余让位 = 镜像腿。
+    # W1（b 层 #7 刀序末档二十三刀）：镜像腿启动面纯词面镜像（src/
+    # imglaunch.rs——真源 :669-672 环境探测两守卫文案 / :691-697 QEMU argv
+    # 五段十参展开序 / holder 寿命 ×3 / 启动回显行 / img_fail 三段 tail -40；
+    # QEMU 发射·mkfifo·vars.fd·轮询时钟进程面不在本刀）+
+    # tests/parity_imglaunch.rs 新测试二进制 5 测（oracle = 真源段体文件锚
+    # 提取 bash 真跑：环境探测 PATH 控三态 / 启动块 `"$QEMU_BIN"` 与 `sleep`
+    # 以 shell 函数替身接管零外部进程〔argv 落盘 + sleep 落 $1 + 回显行〕/
+    # img_fail 三态日志 / 四文案三常量对真源原文钉板）+ lib +6 + 突变红 x3
+    # （-cpu 值 / holder ×3→×2 / FW 尾注字）。
+    # W1 R48 修复（2026-11-25）：parity_imglaunch 启动块 oracle 补真源 :674-676
+    # mktemp→rm -f→mkfifo 三行预建——原漏预建致 holder `>` 与 QEMU `<` 两后台
+    # 子进程争建 fifo 路径、读端先到 ENOENT 间歇红（全链 40 跑 17 红，任何
+    # PR 的 just test-host 可被咬）；TMPDIR 注入现场零 /tmp 残留；压测 100
+    # 跑 0 红；零新测口径不动。
+    # W1（b 层 #7 刀序末档二十四刀）：镜像腿进程面镜像（src/imgexec.rs——
+    # 真源 :669-733 环境探测→vars.fd 64MiB 0xFF→mkfifo〔`extern "C"` 直调零
+    # crate〕→holder〔后台线程阻塞 open 写端 + sleep〕→QEMU 发射〔stdin =
+    # fifo 读端 O_NONBLOCK 先占位再清阻塞位——两端确定性会合〕→轮询时钟
+    # 〔Clock trait 解耦：系统时钟 2s / parity 确定性零间隔〕→banner 门〔十刀
+    # efiboot 复用〕→img_stop〔QEMU kill+wait 收尸 / fifo 显式清〕；`command
+    # -v` 镜像 = PATH 各目录查可执行位不执行）+ tests/parity_imgexec.rs 新
+    # 测试二进制 6 测（oracle = 真源段体 `QEMU_BIN=` 行起至到齐 echo 行
+    # **之后首个 `img_stop` 行**止文件锚提取 bash 真跑〔#778 复审回修：旧形
+    # 止于到齐行漏 :729 收尾——oracle 到齐路径从不收 QEMU，stub `exec sleep
+    # 30` 每跑泄 1 条 30s 孤儿；终点改含 img_stop + 钉板测锁段体末两行 =
+    # 真源 :728-729〕〔img_stop/assert_marker 函数体逐字注入 + 合成
+    # entries.tsv〕；零真 QEMU：stub 脚本写合成串口日志后 exec sleep 驻留
+    # 或 exit 7；对拍五件 = stdout 两行逐字 / img_fail 三段 stderr / 退码 /
+    # img-serial.log 字节 / vars.fd 64MiB 字节 + fifo 形状断言）+ lib +1。
+    # W1（b 层 #7 刀序末档二十五刀）：CLI 收官·镜像腿非 dry 臂粘合（src/
+    # pipeline.rs `run_image`：步③ host_gates → 二十四刀 `run_image_exec`
+    # 〔img_fail 退 1，步④续/⑤不跑〕→ `reconcile(image=true)` → `run_pack
+    # (image=Some)`——真源 :631-647 / :661-729 / :757-853 镜像；main.rs
+    # `--image` 臂换轨 `image_arm`〔QEMU/AAVMF_CODE/BCTS_IMG_DEADLINE 三 env
+    # 缺省取 imglaunch 常量、fifo 基 temp_dir、出口前清 WORK〕，删
+    # `defer_to_bash`——bcts-run.sh 五步全谱 CLI 镜像**零让位臂**收官）+
+    # tests/parity_imgcli.rs 新测试二进制 7 测（oracle = 三段体逐字提取拼装
+    # bash 真跑〔步③ + 镜像腿到齐行后首个 img_stop 止 + 步⑤〕：live 全过 /
+    # frozen 四键〔artifact 两侧同指缺席件〕/ 门禁拒止于步③ / QEMU 提前退出
+    # img_fail 四面对拍〔退码·stdout·stderr·结果包字节·logs 产物·fifo 形状〕
+    # + 镜像侧单面：超时 img_fail 文案三段形〔真源超时须真等 deadline 且
+    # missing 快照取于触发轮之首——并行负载下快照陈旧面漂，时钟面不对拍，
+    # 二十四刀同口径〕+ oracle 三段体形状钉板 + run_image 产物形状；零真
+    # QEMU stub 同二十四刀，exit 态日志须不全防到齐竞态）。lib 零新测。
+    # W1（b 层 #7 刀序末档十四刀）：bctsrun CLI 决策面 bin（src/main.rs——
+    # 参数→T2 分流→T1 装载/守卫→dry 回显全链镜像；非 dry 编排面〔步③④⑤
+    # 门禁发射/smoke·QEMU 复跑/结果包落盘〕与 --selftest 让位 bash 同参
+    # 重跑退码透传）+ tests/parity_cli.rs bin 真跑对拍（CARGO_BIN_EXE_
+    # bctsrun：T1 dry 两态 / T2 dry+run 含 reconcile 真跑 / 拒面族 6 形
+    # stdout·stderr·退码三面全等 / T2 缺省工件自动识别 / 让位臂退码透传）
+    # + 突变红 x3（T2 分流删除 4 红 / 拒面退码吞码红 / 让位吞码 1 红）。
+    # W1（b 层 #7 刀序末档十五刀）：步⑤结果包编排面（src/orchestr.rs——
+    # bcts-run.sh :779-853 镜像：mktemp 结果目录 + logs/ 拷贝执行〔十二刀
+    # 计划面消费〕+ KERNEL/ART/镜像 sha256 摘要〔shasum|cut → mkapp cpio
+    # sha256_hex path 依赖单解释器，读失败空串同形〕+ VERDICT 判定 +
+    # bcts-result.txt 落盘 + 串口原件清理〔BCTS_KEEP_LOG 豁免/镜像腿不
+    # 清〕+ 尾段两行 + 出口码）+ tests/parity_orchestr.rs oracle 对拍 +1 组
+    # （bash 真跑段体逐字提取：live/frozen × 标准/镜像四态 + missing 判
+    # FAIL 退 1 + 空行占号 cp ENOENT 继续 + keep_log 豁免 + 缺席内核 sha
+    # 空串形——stdout 尾段/退码/结果包字节/logs 产物/清理位五面全等）。
+    # 独立小工作区，须显式 --target {{host}}。
+    # W1（b 层 #7 刀序末档十七刀）：--selftest 腿族执行面（src/legexec.rs
+    # ——:386-396 执行核：eval "$3" 真跑 + st.out/st.err 双流旁件重定向 +
+    # rc=$? 原样取值；旁件写读回路 = 腿文案 stderr 尾段读旁件终态〔tail
+    # -2〕——eval 重定向先截断语义，命令串不得自带重定向〕+ LegBook 计分
+    # 簿〔legs/fail_legs 双计数器 + 行缓冲 + 收口组合〕+ tests/
+    # parity_legexec.rs oracle 对拍（真源 leg() 函数体逐字提取 WORK 注入
+    # 驱动：rc/stdout/stderr 三面 + 127 缺席命令形 + 红绿腿行文 + 计分簿
+    # 两态收口退码；bash 报错行号双侧归一——oracle 前置函数体致行号必然
+    # 不同，非对拍面）。
+    # 独立小工作区，须显式 --target {{host}}。
     # W1 接线（SEC-02 A2 同款纪律）：berry_assemble 门禁自检——V13 组装器
     # （ADR #82「组装不 fork」product.toml 校验/dry-run 计划/装配反回滚门）
     # 落地时自称 51 腿绿但从未接线 test-host：有 selftest 零自动执法 =
@@ -1449,20 +1976,44 @@ test-host:
     # host 钉板）+ elf2pe 自检（合成 ELF 全链转换钉板 + 未知重定位型负样本）
     # + mkfat --selftest（--put 引导盘构造面：链回读/嵌套目录/负样本——此前
     # 只手跑，门禁化同 a-3 U4 纪律）。
-    cargo test --manifest-path bootloader/berryboot/Cargo.toml -p berry-efi --target {{host}}
     # V-0a 刀 3：berryboot app 单源共识——内嵌 HELLO.TXT 基准 ↔ 仓库 fixture
     # hello.txt 逐字节对拍（mkfat fixture 共识基准同族，改一侧忘同步即炸）。
-    cargo test --manifest-path bootloader/berryboot/Cargo.toml -p berryboot --target {{host}}
     # G0 刀 1：berry-slot（A/B 槽位仲裁纯面——CRC 向量/双副本/仲裁三律/
     # 三靴崩溃走查 host 钉板）。
-    cargo test --manifest-path bootloader/berryboot/Cargo.toml -p berry-slot --target {{host}}
     # G1 刀 5：berry-sbom 协议白名单执法接线（zero dependency=PASS 面）。
+    # W1（2026-11-25）：lib/bin 拆 + 21 测——scan_tomls 冲刷修（旧形离开
+    # [package] 节不冲刷，仓内 222 份带 license 件仅 2 件交出 license，SBOM
+    # licenses 键 3/94 → 117/117）+ lock 解析/package_license 判序/执法
+    # 三类/normalize OR 首项/CycloneDX 形状；突变 6 处全红。独立小工作区，
+    # E lane releng §5.2 第二条（2026-11-27）：加 measure 两把量尺（覆盖率、GPL/AGPL
+    # 污染的分子分母），库单测 37 到 42。
+    # 须显式 --target {{host}}。
     cargo run --manifest-path tools/sbom/Cargo.toml --target {{host}} -- --check
+    # E lane releng §2.1：repro_diff（确定性可复现构建的位对位比对核与 CLI——
+    # compare_bytes 逐字节比对出报告〔两侧字节数、差异字节总数、首差偏移、相邻
+    # 差异并段的区间表并封顶条数〕，compare_manifests 按路径配对对拍两份 mkimage
+    # 的 manifest.txt v1〔报哈希不等与单侧缺席，头尾行整行比、次序也比〕；bin
+    # repro-diff <a> <b> [--manifests] [--json] 全等退 0 印 PASS、不等退 1 印
+    # 报告、用法错或读不了文件退 2；纯 std 零外部依赖，输出确定、不设放行阈值、
+    # 不另算哈希）。独立小工作区，须显式 --target {{host}}，host 27 测〔lib 22 +
+    # selftest 5；四个 result 行〕）。
+    # E lane releng §4.1 首条：timestamp_lint（时间戳泄漏的静态检测器——对 Rust、C、汇编
+    # 源与 Cargo.toml 的活代码检 __DATE__、__TIME__ 与 built 依赖；注释与字符串里的提及、
+    # 前缀相同的更长标识符不算；只读扫描，纯 std 零外部依赖；bin timestamp-lint <目录>…，
+    # 零命中退 0、有命中退 1、用法错或读不了退 2；接进 CI 归等 owner 的那一条）。独立小
+    # 工作区，须显式 --target {{host}}，host 13 测〔lib 10 + selftest 3；四个 result 行〕）。
+    # E lane releng §5.2 首条：releng_gates（商业化验收门禁的判定核——四组已测得的分子
+    # 分母按契约阈值判：前三项分子须等于分母、第四项分子须为零，只用整数比较；分母为零、
+    # 分子大于分母当场拒，不静默判过；报告文本确定；实测与放行接线归等 owner 的那一条）。
+    # 独立小工作区，只有 lib，须显式 --target {{host}}，host 9 测。
+    # E lane releng §4.2 来源证明发射核：releng_attest（in-toto Statement v0.1 形来源证明的
+    # 纯函数核——制品 sha256 与仓 commit 强绑定，predicate 走 SLSA Provenance v1；键序固定、
+    # 不读时钟不读随机源，不跑 git 不签名；签名信封与发布接线归本节等 owner 的那一条）。
+    # 独立小工作区，只有 lib，须显式 --target {{host}}，host 16 测。
     # V-5a-0：berrydump（Fusion/AAVMF 设备面事实 dump 纯取证工具——解析
     # 纯函数面 host 钉板：RSDP/XSDT/MADT/SPCR/DBG2/FDT 六表面合成向量 +
-    # 表名注册，host 8 测；独立 workspace 与 berryboot 主引导链解耦，
+    # 表名注册 + 截断与条目边界，host 15 测；独立 workspace 与 berryboot 主引导链解耦，
     # 唯一依赖 berry-efi 纯数据 crate）。
-    cargo test --manifest-path bootloader/berrydump/Cargo.toml --target {{host}}
     # Q1（a-3 U4 纪律收口，elf2flat 换轨二刀后双形态）：elf2flat 门禁——
     # 产链现役件 = Rust（下行 cargo test，tools/elf2flat）；Python 版已降格
     # elf2flat_oracle.py（对拍取证专用，§5 第 1/5 步——转换核逐字保留，
@@ -1478,13 +2029,11 @@ test-host:
     # sha256 6/6 恒等 + stdout 全等）。
     # 独立小工作区（tools/berry 同款形态），根 .cargo/config.toml 锁
     # build.target=aarch64-unknown-none 故必须显式 --target {{host}}。
-    cargo test --manifest-path tools/elf2flat/Cargo.toml --target {{host}}
     # W1 三刀（彻底 Rust 化轨道 b 层 #8）：elf2pe Rust 件 lib 纯面测试
     # （合成 ELF 全链钉板 + §A90 r_offset 槽位律回归 + 拒面 + 真实
     # berryboot.elf 对 oracle 字节级对拍〔在位时〕——elf2flat 同位纪律；
     # 产链已换轨（elf2flat 二刀同款）：build-boot 走 Rust bin，Python 版
     # 降格 elf2pe_oracle.py 对拍取证专用）。
-    cargo test --manifest-path tools/elf2pe/Cargo.toml --target {{host}}
     # Q1 续挖（a-3 U4 纪律同款）：pwrcls 门禁自检——smoke B4 掉电相三 boot
     # 的采样断言（A/B 档分类 + Boot C 后必 clean）与毒环注入都吃本件，此前
     # 只在 smoke 产物链上被动覆盖，门禁自身坏 = 掉电相静默劣化。
@@ -1497,9 +2046,9 @@ test-host:
     # 线契约钉板（per-dev 冻结帧长 {1:50,2:98,3:19} 与 berry-pwproto 同源）
     # + 双 profile 向量审计（帧↔ACK 恒等 + a8 恰一 NO_ACK + 拒帧零腐蚀账面）。
     python3 tools/siminj.py --selftest
-    # Q1c 续挖（a-3 U4 纪律同款）：genohicons 门禁自检——7 桌面图标此前零
-    # 守卫：stdlib PNG 解码钉**像素级**黄金哈希 ×7（编码器字节随 PIL 版本
-    # 漂移属合法通道，实测 11.3/12.3 像素等而字节 7/7 不等）+ 消费契约
+    # Q1c 续挖（a-3 U4 纪律同款）：genohicons 门禁自检——8 桌面图标此前零
+    # 守卫：stdlib PNG 解码钉**像素级**黄金哈希 ×8（编码器字节随 PIL 版本
+    # 漂移属合法通道，实测 11.3 与 12.3 像素等而字节不等）+ 消费契约
     # （alpha 二值 BYI1 前置 + EXACT 族 6-bit 量化网格 + 不透明账面）+
     # 锚点 ×3 + 8 拒面；PIL 在位时加做 gradient/量化向量 + 重产像素对拍。
     python3 tools/genohicons.py --selftest
@@ -1512,7 +2061,7 @@ test-host:
     # dock 四段内建面（status_icons.rs，launcher 视觉面）此前 import 即
     # 执行、零守卫：7 组 W/H 结构钉板 + PX 黄金哈希 ×3 + alpha 二值域 +
     # BYI wire 走查 ×4（magic/ver/尺寸/Σcount/帧尾——对读 berry-gfx decode
-    # 契约）+ 黄金 sha256 ×4 + 五输入源溯源对账 + 8 拒面；PIL 在位时另做
+    # 契约）+ 黄金 sha256 ×4 + 六输入源溯源对账 + 8 拒面；PIL 在位时另做
     # 重产逐字节对拍（缺席打 skip，黄金哈希兜底）。
     python3 tools/genohstatus.py --selftest
     # Q1b（a-3 U4 纪律同款）：genhdfont 门禁自检——HD 32×48 档点阵此前零
@@ -1520,6 +2069,38 @@ test-host:
     # 黄金哈希 + 基线/下行部几何锚 + 8 拒面；PIL 在位时另做重产逐字节对拍
     # （缺席打 skip，黄金哈希兜底——host 门禁不硬依赖 PIL）。
     python3 tools/genhdfont.py --selftest
+    # 桌面矢量字库的生成器自检（2026-11-29 文字引擎刀）：在册产物
+    # BerrySansSC-Regular.otf 的钉板——字节数、sha256、签名、表目录、族名已
+    # 改成 Berry Sans SC、版权与保留字体名的声明留着；零依赖。字源的钉子写在
+    # 生成器里，--check <字源> 拿字源重烘才逐字节比；字源不入库，所以不挂在这里。
+    # 文件的指纹、覆盖面与解析由 berry-text 的守卫测试 font_asset 盯。
+    python3 tools/genvectorfont.py --selftest
+    # 三份回落字库的生成器自检（2026-11-29 四份字库入库刀）：在册产物
+    # NotoSans-Fallback-Regular.ttf、NotoSansArabic-Regular.ttf 与
+    # NotoSansHebrew-Regular.ttf 的钉板——字节数、sha256、表目录（该有的表在、
+    # 可变轴表与提示表不在）、字重、族名与内名；零依赖。字源的钉子与 --check
+    # 同上。文件的指纹、覆盖面与解析由 berry-text 的守卫测试 font_fallback 盯。
+    python3 tools/genfontfallback.py --selftest
+    # i18n-a11y §二 条款 3 首刀（2026-11-29 文字栈数据面刀）：genucd 门禁自检
+    # ——Unicode 字符数据库属性表的生成器（user/berry-ucd/tables/*.bin 与
+    # src/tables.rs，源是入库原包 UCD-18.0.0.zip）此前零守卫：不读原包，
+    # 四种表各自的编码器对解码器（两级表四种块长各自往返、自动选最小的；
+    # 区间集；记录数组与码点池）、该拒的都拒（越界、截尾、坏魔数、坏版本、
+    # 乱序重复键）、守卫比对的红分支、取值名与次序；改表布局、换 Unicode
+    # 版本、动生成器逻辑后必跑。它只守编解码这一层——解析原包那一段
+    # （读哪一列、合成对的规则）改坏了它是绿的，咬得住的是下一行的漂移
+    # 守卫与 berry-ucd 逐码点对拍的原包文本。
+    python3 tools/genucd.py --selftest
+    # 漂移守卫（gencjkfont、genfbfont 的 --check 同款纪律）：在内存里从入库
+    # 原包重烘全部生成物，与在册的逐字节比，绝不写盘——原包、生成器、在册
+    # 生成物三者有一件动了而其余没跟上即红。
+    python3 tools/genucd.py --check
+    # 控件符号蒙版的生成器自检（2026-11-29 控件外形刀）：在册产物
+    # user/berry-ui/src/widget_masks.rs 三枚 24×24 蒙版——结构钉板、语义钉
+    # （满墨、过渡像素、四角透明、环芯、勾位）、黄金哈希、重产对拍与拒面；
+    # 零依赖（纯几何超采样）。
+    python3 tools/genwidgetmasks.py --selftest
+    python3 tools/gensymbols.py --selftest
     # Q1c 三续（a-3 U4 纪律同款）：starvation_check 门禁自检——饥饿界证书
     # （X-6 bench 对比轮消费面）此前零守卫：fair 等权/一般权界手算向量 +
     # 权比不变性与 slice 线性 + unbounded 双通道（上层饱和/EDF 不可行）+
@@ -1547,13 +2128,23 @@ test-host:
     # ——selftest 照跑守语义钉板，Rust 件有疑时拿本件复算对拍，不降豁免
     # 表（selftest_guard 零豁免契约不动）。
     python3 tools/mkcpio.py --selftest-split
+    # CLI/GUI 分离：rootfs 变体派生器自检（子集不变量/剔除零残留/锚点在席/
+    # 变体表保质期哨兵/回读经单一加载器/确定性/拒面）——改 rootfs_variant.py
+    # 或基座表的 GUI 条目名必跑；selftest_guard 零豁免契约（带 --selftest 的
+    # 工具必须在 justfile 有接线行）。
+    python3 tools/rootfs_variant.py --selftest
+    python3 tools/board_check.py --selftest && python3 tools/board_check.py --all
+    python3 tools/release_lock.py --selftest
+    # 宿主门 hostgate（2026-12-05；仓里 tools/hostgate*.py 是源，常驻件部署在
+    # 仓外、各会话的重活入口都指着它）：纯逻辑面全平台跑，实机腿（起停、守一步、
+    # 处置演练、传令兵、部署）只在 darwin 上跑——CI 的 linux 上自动跳过。
+    python3 tools/hostgate.py --selftest
     # W1（彻底 Rust 化轨道 b 层 #8 刀序首位）：mkcpio Rust 件 lib 纯面
     # 测试（垫页几何走查/重装恒等/卷命名/陈卷清理/manifest 拒面/伴生
     # .sig 收编）+ CLI 与 Python 现役件字节级对拍（合成条目集 → 双方
     # 归档 sha256 恒等，Python 在席时执行；缺席打 skip 纯面钉板兜底）——
     # 换轨二刀后本行 = 产链现役件门禁（build-user 走本 bin）。独立小工作
     # 区，须显式 --target {{host}}。
-    cargo test --manifest-path tools/mkcpio/Cargo.toml --target {{host}}
     # W1（彻底 Rust 化轨道 b 层 #8 刀序第二位）：mkfat Rust 件 lib 纯面
     # 测试（FAT12/16 编码往返/默认盘烘焙簇锚/--put 嵌套目录链回读/SPC
     # 自适应/total 域/拒面全谱）+ CLI 与 Python 件字节级对拍（合成 puts
@@ -1564,7 +2155,6 @@ test-host:
     # 显式 --target {{host}}。换轨二刀后本行 = 产链现役件门禁（run-rootfs/
     # test-host 守卫/desktop 走本 bin）；下方 mkfat.py --selftest = Python
     # oracle 语义钉板（模块面现役：mkimage/pwrcls import）。
-    cargo test --manifest-path tools/mkfat/Cargo.toml --target {{host}}
     # W1（彻底 Rust 化轨道 b 层 #8 刀序第三位首刀）：mkimage Rust 件 lib 纯面
     # 测试（CHS 向量/MBR 双表项黄金字节含 0xDA 预留槽/manifest v1 黄金字节
     # +PR 单源 abi.toml 绊线+key_hash/name 拒面/整盘装配确定性+FAT 段与
@@ -1576,7 +2166,6 @@ test-host:
     # --target {{host}}。换轨二刀后本行 = 产链现役件门禁（image 配方
     # 走本 bin）；下方 mkimage.py --selftest = Python oracle 语义钉板
     # （模块面现役：gensourceindex import build_image——单编码器纪律）。
-    cargo test --manifest-path tools/mkimage/Cargo.toml --target {{host}}
     # V-3：mkimage MBR 薄面自检（CHS 向量 + 表项钉板——卷编码面归
     # mkfat --selftest，单编码器纪律不在此长第二套）。换轨二刀后双形态
     # （elf2flat/mkcpio 同位纪律）：产链现役件 = Rust（上行 cargo test
@@ -1608,6 +2197,12 @@ test-host:
     # 守卫同位（genfbfont --check 同族）。
     python3 tools/gen_splash_logo.py --selftest
     python3 tools/gen_splash_pct.py --selftest
+    # 开机双模式（2026-11-30）：mkvars——每靴一份的固件变量存储生成器（预置 UEFI
+    # Timeout = 0，固件不再每靴干等 5 秒；结构律对黄金字节、落盘、突变体三面）；
+    # gen-bootlog-cjk——滚日志文字面的 CJK 16×16 字形子集生成器（--selftest = 漂移
+    # 守卫与负样本）。两件都是「有自检必接线」纪律下的同批接线。
+    python3 tools/mkvars.py --selftest
+    python3 tools/gen-bootlog-cjk.py --selftest
     # W1 接线（tools 弱面清偿·PIL 渲染生成器族二件）：gencjkfont 门禁
     # 自检——CJK 3500 字 A2 分页字库（berry-gfx 运行期消费面）此前只有
     # --check 漂移守卫零结构执法：常量互锁（.rs ↔ 本件 ↔ 数学关系）+
@@ -1649,6 +2244,7 @@ test-host:
     python3 tools/genfbfont.py --selftest
     # 漂移守卫（遗漏审计 A3 判例——与 gen_abi --check 同款纪律，此前零接线）：
     python3 tools/genfbfont.py --check
+    python3 tools/gen-bootlog-cjk.py --check
     # W1-Q4（a-3 U4 纪律同款）：policy_ab_eval 门禁自检——S6 策略服务 A/B
     # 升级判定器（PROMOTE/DEMOTE/HOLD）此前只在升级工作流里被一次性消费：
     # judge 三区间手算 + 阈值严格边界（恰等 = HOLD）+ packed u64 位布局 +
@@ -1734,11 +2330,9 @@ test-host:
     # serve_bind/_accept_loop 复用同一段，被测 = 产线本体非影子副本）。
     python3 tools/echod.py --selftest
     python3 tools/evsclient.py --selftest
-    python3 tools/svg2icons.py --selftest
     # SDK-2 P0-1：berry-crypto（.sig 信封 v1 TLV + 信任账本 TOML + 水位比较器
     # + RFC 8032 向量门空转框架——对选型零敏感件先行，26 号 §3-2；原语本体 =
     # P0-2 另刀，向量门不过不合入；P0 合入 = 闸 B，24 号 §4.2 终核三条）。
-    cargo test --manifest-path user/Cargo.toml -p berry-crypto --target {{host}}
     # P3-0 收官（DoD-10 裁定执行·33 号）：berry-sign selftest 复跑 + p3sim
     # --selftest 接线——两件此前零 CI/测试挂载（selftest 是 CLI 子命令非
     # #[test]，cargo test 对 main.rs 0 测实证不覆盖 bin 编排面 keygen 0600
@@ -1749,7 +2343,6 @@ test-host:
     # 永不真签。
     cargo run --manifest-path user/Cargo.toml -p berry-crypto --bin berry-sign --target {{host}} -- selftest
     python3 tools/p3sim.py --selftest
-    cargo test --manifest-path user/Cargo.toml -p berry-verify --target {{host}}
     # W1 接线（echod/evsclient 未接线判例同族）：genwycheproof 门禁自检——
     # Wycheproof 向量表生成器（fixture JSON → wycheproof_vectors.rs）随
     # SDK-2 P0-2 落地，selftest 37 面自称绿但从未接线 test-host：有
@@ -1785,8 +2378,26 @@ test-host:
     # 有 self-test 零自动执法 = 07.md 已列 plumbing 命令但断言逻辑
     # 改坏无机器咬合（Boot A/B 精确计数负样本错序/重复/缺失均应
     # FAIL——selftest 直接覆盖负样本）。零 QEMU 秒级。改
-    # gui8-smoke.py 断言/哨兵/几何/QMP 面必跑。
-    python3 tools/gui8-smoke.py --self-test
+    # gui8-smoke.py 断言/哨兵/几何/QMP/看屏幕纯函数面与看屏幕主流程的假靴腿必跑（CI 对 gui8 只跑这一条）。
+    # gui8-smoke 自检已编入 test-host 的公开自检组。
+    # GUI 根修第二轮（2026-11-27）：gui-prod-smoke 门禁自检——生产启动形 GUI 回归门
+    # 的纯函数面（截屏变化占比对逐像素直算对拍、阈值判语正负样本、串口判语六种
+    # 致命行与五种 eco 坏行各一条被拒、it 恰 2、坐标表与内容带、启动键与 QEMU 命令形、
+    # 数据盘印章与哨兵拒、镜像新鲜度两条目、QMP mock 三批单击与批间隔、汇总文案、
+    # run 目录复用、判据常量登记表、CLI 拒面；敲字 32 批 down/up 成对）加一条流程腿
+    # （真 run_one_boot、run_input_boot 与 run_gate 对假靴：绿流程过，红样本各红在该红的
+    # 断言号，条数见自检的 ok() 文案——输入不归应用与输入归应用两种镜像各一组、启动链
+    # 楔死签名、启动器重启帽用尽签名、整档跳过的 WARN、残帧、静置档、红靴证据、输入档含
+    # 键盘档的真密度样本），零 QEMU 十来秒。
+    # 改 gui-prod-smoke.py 的判语、坐标表、QEMU 命令形必跑。
+    # gui-prod-smoke 自检已编入 selftest-group 组行（编组二期）。
+
+    # 九刀收口刀接线：gate20 连点门仪器自检——20 轮回收门的判据纯函数面
+    # （总量预算分解、三条恒等式、终态对账、UNDECIDABLE 分流）加夹具矩阵
+    # 与红突变腿，flag 拼写是 --self-test（连字符）。判据改坏 = 20 轮门
+    # 假绿或假红无人咬合（旧 slope_ok 硬界即实例）。零 QEMU 秒级。改
+    # gate20-run.py 的 decompose/judge 判据面必跑。
+    python3 tools/gate20-run.py --self-test
     # W1 接线（*.sh 件清尾·ADR #84 立法门）：bcts-run 门禁自检——BCTS v0
     # runner 的工件 schema/拒面/两态清单对拍 8 腿（零 QEMU）。此前两轮
     # 扫描只扫 *.py，bcts-run.sh --selftest 自称 8/8 绿但从未接线：
@@ -1808,11 +2419,16 @@ test-host:
     # 面）；垫料解析/重复 remove/追加冲突 loud 拒面。改 cpio_filter.py 或
     # 镜像 marker 分叉面必跑。
     python3 tools/cpio_filter.py --selftest
-    # W1 接线（同批实捕）：gui_guard 门禁自检——F9 普通 app 边界静态守卫
-    # （wm=true 必依赖 berry-room/berry-ui、fs RPC 走 fsclient、源码禁
-    # syscall 面/WM RPC 解码/像素基元、nshfont 不得在场）；正样本 + 22 类
-    # 负样本 fail closed。改 gui_guard.py 或普通 app 授权面必跑。
+    # W1/Wave 10 接线：gui_guard 门禁自检 + 真树扫查——拦截退役 berry-room /
+    # wm=true / guest-font-vmo / 像素基元，并对 berry-sdk 应用强制零 unsafe /
+    # 零裸 syscall。改 gui_guard.py 或 GUI app 授权面必跑。
     python3 tools/gui_guard.py --self-test
+    python3 tools/gui_guard.py
+    # 界面 SDK 阶段三（2026-12-03）：系统栏与安全区契约的应用侧条款在真树上过一遍
+    # ——现役八个图形应用一律铺到边建窗、把安全区交给界面库、运行期重读、经单源报
+    # 系统栏墨色（上面那道自检只核守卫自己，不扫真树）。改这八个应用的建窗文件或
+    # berry-appwin 必跑。
+    python3 tools/gui_guard.py --edge
     # W1 接线（#257 后继件；base 重写剥落重放）：bcts-parkprobe 门禁自检
     # ——berryos-smoke.* 串口日志 park 签名分类器（dns_park/churn_starve/
     # net_live/clean_boot 四分支钉板 + unreadable 负样本）；bcts 失败路径
@@ -1861,18 +2477,22 @@ test-host:
     # 段作用域防串号/零 tag 豁免/非 git 豁免）。发版门形态改坏可被咬合。
     {{BASH}} tools/ver-check.sh --selftest
     # W1 接线（同族·G1 刀 4 密封构建包装器）：reproducible_build.sh——
-    # SOURCE_DATE_EPOCH/路径 remap/离线/umask/TZ/LC_ALL 六密封面 + git
-    # 缺席回退 epoch 0 + just 目标透传，此前零自检（密封面改坏 = 产物
-    # 不可复现静默漂移，无机器咬合）。selftest 5 腿（合成 git+just 垫片
-    # 沙箱：exec 落地视图逐项对账/非 git 回退/多目标透传/RUSTFLAGS 叠加
-    # 保留/just 缺席 loud 拒）。改密封面必跑。
+    # SOURCE_DATE_EPOCH/路径 remap（RUSTFLAGS 与 CFLAGS 两组）/离线/umask/
+    # TZ/LC_ALL + git 缺席回退 epoch 0 + just 目标透传，此前零自检（密封面
+    # 改坏 = 产物不可复现静默漂移，无机器咬合）。selftest 8 腿（合成
+    # git+just 垫片沙箱：exec 落地视图逐项对账/非 git 回退/多目标透传/
+    # RUSTFLAGS 叠加保留/just 缺席 loud 拒/CFLAGS 两旗在席/CFLAGS 叠加保留/
+    # 非契约 TZ、LC_ALL、umask 被契约值顶掉）。改密封面必跑。
     {{BASH}} tools/reproducible_build.sh --selftest
-    # W1 接线（D-审计 §4.3「从未跑过」面）：guifbd lib 单测 23 测
+    # W1 接线（D-审计 §4.3「从未跑过」面）：guifbd lib 宿主测试（2026-11-30 起含 bootface 与 bootlog 的纯面）
     # （B1-b/c vgpu 后端纯面——后端分派/INDIRECT 链/ATTACH 段/提交序）入
     # host 台账。独立小工作区（空 [workspace] escape），berry-libc
     # 按 target_os=linux 门控故 host 编译零 libc shim 连接；此前仅
     # B1-b 落地时手动跑过，无 just/CI 接线 = 改坏无机器咬合。
-    cargo test --manifest-path user/bins/guifbd/Cargo.toml --target {{host}}
+    # GUI 根修第二轮（2026-11-27）：berry-appwin（应用侧「窗即应用」义务面的共享件——
+    # 建窗、查活、销窗三件归此，八个带界面应用共用）的 lib 单测 15 测入 host 台账。
+    # 独立小工作区（空 [workspace] 逃出 user 根工作区，不入 members），facts.py 数了
+    # 它的 #[test] 而标准入口此前一个都不跑 = 改坏无机器咬合。改 berry-appwin 的判语必跑。
     # W1 接线（D-审计 §4.2 尾「无 just/CI 接线」面）：tools/berry 设备壳
     # host 单测（VNC/VeNCrypt/DES/QR/网页壳状态机等纯面——README §测试
     # 原只记手动咒语）入 host 台账。独立小工作区，host 纯面零交叉编译；
@@ -1891,10 +2511,6 @@ test-host:
     # 先例形）此前零 just/CI 接线 = 语义面改坏无机器咬合。W2 布局树
     # 移交注所点名（接线归 owner/G3 线——W1 代接线，先例 = lkface
     # R136 建议件/guifbd D-审计接线）。
-    cargo test --manifest-path user/widgets/scene-ir/Cargo.toml --target {{host}}
-    cargo test --manifest-path user/widgets/widgetd/Cargo.toml --target {{host}}
-    cargo test --manifest-path user/widgets/island/Cargo.toml --target {{host}}
-    cargo test --manifest-path user/widgets/intentd/Cargo.toml --target {{host}}
     # W1 接线（R136 判例族同款）：user/nfc/ + user/accessories/ 四独立
     # 小工作区（G4 刀 15-18 落地，18 host 测）——berry-nci（NCI 协议栈
     # 纯面：MT/GID/OID 帧 + ISO 7816 APDU + SW1/SW2 + eSE 状态机）、
@@ -1903,10 +2519,6 @@ test-host:
     # 240Hz 预测 ≤4ms）、berry-uwb（ToF 测距 + PDoA 方位角 + 三边定位
     # Cramer 2×2 含 λ 修正）。同 widgets 形零接线 = 同款静默腐烂面；
     # W2 布局树移交注点名件（dc4fb5601）。
-    cargo test --manifest-path user/nfc/nci/Cargo.toml --target {{host}}
-    cargo test --manifest-path user/nfc/walletd/Cargo.toml --target {{host}}
-    cargo test --manifest-path user/accessories/stylus/Cargo.toml --target {{host}}
-    cargo test --manifest-path user/accessories/uwb/Cargo.toml --target {{host}}
     # W1 接线（R136 判例族同款·G2 刀 8-10 兼容子系统三件）：user/compat/
     # 三独立小工作区（15 host 测）——linux-runner（syscall 翻译守护：
     # ELF64 头解析/优先级扫参序/未知 syscall loud 拒）、berry-vmm
@@ -1914,26 +2526,11 @@ test-host:
     # 裁决）、compat-wayland-bridge（wl_surface/wl_shm → BerryOS
     # SurfaceId/VMO 桥接：surface 映射能力面）。空 [workspace] escape
     # 同 widgets/nfc 形，此前零 just/CI 接线 = 语义面改坏无机器咬合。
-    cargo test --manifest-path user/compat/linux_runner/Cargo.toml --target {{host}}
-    cargo test --manifest-path user/compat/vmm/Cargo.toml --target {{host}}
-    cargo test --manifest-path user/compat/wayland-bridge/Cargo.toml --target {{host}}
     # W1 接线（R136 判例族同款·终端刀 5 纯核两件，base 9cfb160ca 直推
     # 零接线）：user/faces/utf8width（UTF-8 显示宽度：East Asian Wide/
     # 全角锚/组合符零宽）+ user/ptyface（伪终端面：线路规程状态机/
     # termios 域）。15 host 测，空 [workspace] escape 同 widgets/nfc/
     # compat 形——零 just/CI 接线 = 语义面改坏无机器咬合。
-    cargo test --manifest-path user/faces/utf8width/Cargo.toml --target {{host}}
-    cargo test --manifest-path user/ptyface/Cargo.toml --target {{host}}
-    # W1 接线（base 重写剥落重放，#304 面）：sync-public members 对账门——
-    # 白名单 ⊇ workspace members 机器执法（#153/#171/#227 三连 REJECT
-    # 判例族根因：新增顶层 crate 忘补白名单 = 公开仓 build 必炸）。本刀
-    # 实捕 fwcfgface/susface 两漏（#299/#307 合入后白名单笔未随刀）。
-    # 新增顶层 crate 或改 WHITELIST 必跑。
-    {{BASH}} tools/sync-public.sh --check-members
-    # W1 接线（#290 后继件，base 重写剥落重放）：sync-public 门禁自检——
-    # 出口形态钉板 21 腿（端到端同步/安检拦泄漏/members 红分支/独立入口；
-    # 零网络零真实镜像仓）。改 sync-public.sh 出口安检或形态适配面必跑。
-    {{BASH}} tools/sync-public.sh --selftest
     # W1 接线（#214 面，base 重写剥落重放）：selftest_guard——tools 自检
     # 接线门禁本体。「有 selftest 零自动执法」判例族 7 连发根治：tools/
     # 下声明 --selftest 而 justfile 无接线行即红。本刀元自证——恢复时
@@ -1942,49 +2539,47 @@ test-host:
     python3 tools/selftest_guard.py --selftest
     python3 tools/selftest_guard.py
     # 工程纪律刀阶段 2 接线：判据单源与新鲜度三门自检——markers（canon
-    # 互非子串 + 哨兵↔消费者 1:1 映射）、image-fresh（manifest 对拍夹具
-    # 四腿）、floor-check（版本地板三腿）。改 markers.sh 标记/banner 面、
+    # 互非子串 + 哨兵↔消费者 1:1 映射）、image-fresh（manifest 对拍、镜像内容
+    # 对账与生产盘形坏样本、经 run_check 两条入口的接线腿）、floor-check
+    # （版本地板：低版 / 达标 / Python 边界两侧 / 畸形））。改 markers.sh 标记/banner 面、
     # image-fresh.sh、floor-check.sh 必跑（selftest_guard 扫描自动执法）。
     {{BASH}} tools/markers.sh --selftest
     {{BASH}} tools/image-fresh.sh --selftest
     {{BASH}} tools/floor-check.sh --selftest
-    # 工程纪律刀阶段 3 接线：门禁链负例自检（合成 git 沙箱六腿——坏拒/
-    # 好过+印记耗/no-verify 拦/merge 免检/索引留毒拒/未跟踪不误伤）。
-    # 改 .githooks/* 或 check-docs 检查面必跑。
-    {{BASH}} tools/gate-selftest.sh
-    # 自动化开发二期 P0 接线：E lane 六件自检——e-guard（punch oracle/
-    # FROZEN 自指/stop-hook 环境腿/四门拒写）、e-doctor（缺件红/全配过）、
-    # e-supervisor（机制分判/revert 通道/repair 判据）、pack-work（开工包
-    # 切分）、push-green（supersession/取消弱证据）、e-receipts（内容寻址）。
-    # 改 tools/e-*.py、run-e.sh、pack-work/push-green 必跑。
-    python3 tools/e-guard.py --selftest
-    python3 tools/e-doctor.py --selftest
-    python3 tools/e-supervisor.py --selftest
-    python3 tools/pack-work.py --selftest
-    python3 tools/push-green.py --selftest
-    python3 tools/e-receipts.py --selftest
-    # 自动化开发二期 P1/P2 接线：评审凭据三件（pin 校验/协议行回执验收/
-    # 欠账记账）+ 证物链两件（信封/包裹器）+ 治理四件（控制面门/两张债网/
-    # 决策读回/配置面审计）。改对应工具必跑。
-    python3 tools/review-pin-check.py --selftest
-    python3 tools/review-recv.py --selftest
-    python3 tools/review-debt.py --selftest
+    # Python 地板自证（2026-11-30）：仓里的 Python 在 floor-check 声明的地板上语法过、f-string
+    # 不越界、tools/ 逐件导得入（PATH 上有 python3.<地板> 时再用它把三层整个验一遍，没有就
+    # 明示只验到哪一层）。改 tools/floor-check.sh 的 FLOOR_PY、tools/pyfloor.py 必跑；
+    # tools/ 增删脚本由它自己扫，不用逐件接线。
+    # pyfloor 自检已编入下方公开自检组。
+    # 内核小刀第二批接线：帧分配器裸口的文件门自检（合成沙箱 11 腿——全名
+    # 调用/导入后裸调/函数值/注释/新增文件/清单死项各红，锁版与近名不误伤）。
+    # 改 tools/alloc-gate.sh 的判据、清单或扫描面必跑；执法面在 just check 与 CI。
+    {{BASH}} tools/alloc-gate.sh --selftest
+    # 内核小刀第二批接线：设备树补属性件的自检（纯标准库 FDT 件 6 面——加属性/
+    # 在席改写/带属性节点前置/六条拒绝面/深层同名不认/字符串去重）。消费方只有
+    # tools/boot-probes.sh dtbfreq；改 tools/dtb_set_prop.py 必跑。
+    python3 tools/dtb_set_prop.py --selftest
+    # run-artifact 证物信封自检（通用工程工具，可公开——故不入下方纪律剥除块；
+    # 同步脚本的 MUST_NOT 断言会拒绝任何把它圈进块里的改动）。改 run-artifact.sh 必跑。
     bash tools/run-artifact.sh --selftest
-    bash tools/gate-wrap.sh --selftest
-    bash tools/control-plane-gate.sh --selftest
-    bash tools/run-e.sh --selftest
-    python3 tools/punch_slice.py --selftest
-    python3 -I tools/task-graph.py --selftest
-    python3 tools/task-oracle.py --selftest
-    python3 -I tools/stale-parks.py --selftest
-    python3 -I tools/stranded-deferrals.py --selftest
-    python3 -I tools/answers-readback.py --selftest
-    python3 -I tools/claude-audit.py --selftest
-    # 工程纪律刀阶段 4 接线：数字自证面——facts 对拍自检（合成仓 11 键/
-    # 篡改红/幂等）+ check-docs 检测器自检（四组坏样例必触发——「a detector
-    # that goes quiet is an ERROR」）。改 facts.py、check-docs 检查面必跑。
-    python3 tools/facts.py --selftest
-    node .agents/tools/check-docs.mjs --selftest
+    # E lane 2026-11-24 接线；2026-12-01 自下方纪律剥除块挪出——这三件是公开工具，文件留在公开镜像里
+    # （同码自一致门有公开配方 just stability 在调；造毒卷件被公开的 tools/smoke-initfail.sh 调着；
+    # 场情哨兵是只读报告件）。接线行放在剥除块里，镜像就成了「文件在、接线没了」，镜像的 just test-host
+    # 在 selftest_guard 那一步必红；同步脚本现在会在镜像里跑接线门，不再放这种镜像出去。
+    # 同码自一致门的纯逻辑自检（合成日志与合成仓，零 QEMU）。改 tools/smoke-stability.py 必跑。
+    python3 tools/smoke-stability.py --selftest
+    # init 注入相的造毒卷件（mkcpio 分卷里原位清 ELF 魔数，合成归档夹具，零 QEMU）。改 tools/cpio_poison.py 必跑。
+    python3 tools/cpio_poison.py --selftest
+    # QEMU 场情哨兵（pid/父链/sock 归属对账，只读）。改 tools/qemu-field-sentry.py 必跑。
+    python3 tools/qemu-field-sentry.py --selftest
+    # 公开自检独立编组：镜像剥除内部纪律块后，仍运行全部通用腿。
+    python3 tools/selftest-group.py -j 3 -- "python3 tools/gui-prod-smoke.py --self-test" "python3 tools/gui8-smoke.py --self-test" "python3 tools/pyfloor.py --selftest"
+    python3 tools/selftest-group.py --selftest
+    # smp-sched 道 2026-12-08 接线：调度器 v2.0 仿真台的镜像钉板自检——三面镜像（EAS 选核 /
+    # 乘客效应拆分 / 定时器松弛对齐）重放 194 条带真码答案的钉板向量（纯 Python、定序，
+    # 零 QEMU 零 cargo）。改 tools/sched_v2_sim.py 的镜像或钉板、改 user/berry-em 与 tickface
+    # 里被镜像的三个函数必跑。门禁本体的六道门不在这条线上（默认跑法的退出码随门槛走）。
+    python3 tools/sched_v2_sim.py --selftest
     # W1 接线（tools 弱面扫描件）：sdk/design 两本 ledger 门禁自检——
     # CI smoke 消费位（ci.yml sdk/design ledger 步）此前零自检：门禁
     # 自身坏 = 静默劣化（a-3 U4 纪律同款）。sdk_ledger 6 腿（facade
@@ -1996,12 +2591,27 @@ test-host:
     # sdk_api 词表必跑。
     python3 tools/sdk_ledger.py --selftest
     python3 tools/design_ledger.py --selftest
+    # 显示适配与设计令牌底座第三步接线：设计令牌对拍门自检——tools/design_tokens.toml
+    # 与生成件 user/berry-ui/src/tokens.rs 的对拍（--check 挂 CI 重道账本步）此前零
+    # 自检。四腿（解析出件与确定性渲染 / 四类 schema 拒：别名、行高、层级单调、
+    # 字体族与动效次序 / shell.rs 裸字面量门正负腿 / 落盘往返）。改 tools/gen_tokens.py
+    # 或令牌文件必跑。
+    python3 tools/gen_tokens.py --selftest
+
+# 吞吐一期·影子 nextest（2026-12-07，工具 0.9.140）：与 test-host 的根 workspace 44 腿同集对拍——
+# nextest Summary 输出 build vs run 精确秒数，是 802s 里唯一缺的关键切分（二期门禁换轨的裁决数据）。
+# 不进门禁：发布门仍走 test-host 全量。对拍口径：与火车同 CARGO_TARGET_DIR 同树跑，先冷后热各一趟。
+# 覆盖面：根 workspace 44 腿；特态腿（tzdb-bake/ui-vector/--lib/aarch64 守卫）与 user 面 66 腿不在影子内。
+test-host-nextest-root:
+    cargo nextest run -p berry-mm -p berry-asidface -p berry-vmarface -p berry-wqmatch -p berry-dtbface -p berry-wakeface -p berry-vdsoface -p berry-wsrcface -p berry-vmoledger -p berry-memface -p berry-vslotface -p berry-iprofile -p berry-intface -p berry-piface -p berry-ringface -p berry-telface -p berry-evface -p berry-hdlface -p berry-chanface -p berry-itally -p berry-billface -p berry-sliceface -p berry-tickface -p berry-svcface -p berry-emface -p berry-bandface -p berry-utrace -p berry-dpgface -p berry-frzface -p berry-balface -p berry-reapface -p berry-peltface -p berry-lkface -p berry-numface -p berry-bpface -p berry-progface -p berry-polface -p berry-psface -p berry-safeck -p berry-aokface -p berry-hdrface -p berry-hofface -p berry-heapface -p berry-dmface -p berry-tierface --target {{host}}
 
 # 忙核 arm-to-nearest-deadline（oneshot 收紧律）host 钉板：律单源
 # sched/src/oneshot.rs（sched crate 本体 no_std + HAL 依赖不编 host），
 # 面板 sched/host/oneshot_law_test.rs 经 #[path] mod 同源编译——
 # cargo test -p berry-sched 走不通（lib 先于 tests 编译即败于 HAL），
-# 故 rustc --test 直跑单文件。改收紧律 / sched.rs 两消费臂必跑。
+# 故 rustc --test 直跑单文件。改收紧律 / sched.rs 的收紧调用面
+# （入口件一、各授片臂之后的 retighten_wake_src、arm_after_grant_rt）
+# 必跑；面板另钉授片后条件复收紧的序列律（夹取律经 #[path] 并入）。
 test-oneshot:
     # 刀 A 顺手修：rustc -o 落 target-cargo/ 但目录未必在（首跑即败
     # "couldn't create a temp dir"）——mkdir 前置（mkfat --check-fixture
@@ -2116,14 +2726,43 @@ ver-check:
 smoke: build
     {{BASH}} tools/smoke.sh
 
+# 同码自一致门：同一份源码跑两遍 boot 相 smoke（SMOKE_MEM 128M 与 256M 各一遍），
+# 标记集合双向差必须为零、源树指纹两跑不变。只跑 boot 相（轻面）；两遍串行，
+# 宿主 smoke 锁被别的 smoke 持有时会等（smoke.sh 自带 40 分钟帽）。
+stability: build
+    python3 tools/smoke-stability.py --run
+
 # ---------- ADR #84 已立法：BCTS v0 回放（冻结标记集清单对账）----------
 # 宿主钉死现役配方树（#82 附录二 Q4 裁定）：复用 build + smoke.sh 全相，
 # 零未开工件依赖；berry-assemble（V13）成型后迁组装门禁。
 # 缺省 = 活树自检态（清单取 markers.sh 单源）；BCTS_FROZEN=<bcts@*.toml>
 # 进回放态（冻结件对账）。清单条目数 < tier1_floor = 空集守卫 loud 拒。
 # 独立关卡不并入主 smoke（规则/07 独立关卡纪律同族）。
+# W1 产链换轨（彻底 Rust 化轨道 b 层 #7 刀序末档收口，2026-11-25）：配方
+# 体 bcts-run.sh → tools/bctsrun（Rust 独立小工作区，首刀 #660 起二十六刀
+# 五步全谱 CLI 镜像零让位臂）——elf2flat/mkcpio/mkimage 换轨同款纪律：先编
+# 后用 + CARGO_TARGET_DIR 显式钉 tools/bctsrun/cargo-target（防全局
+# target-dir 覆盖漂移）+ 显式 --target host（独立小工作区，根 config 锁
+# build.target=aarch64-unknown-none）。对拍背书（换轨前实跑）：--dry 两态
+# / --tier 2 dry+run / --image --dry 四面 stdout·stderr·退码与真源逐字全等；
+# --selftest 39 行逐字 + 退 0；非 dry 标准流 PATH 无 just 门禁拒面逐字同形
+# + TMPDIR 零残留。bcts-run.sh 不退役：降格为 oracle 真源（parity 族对拍
+# 锚）+ 自检面（下方 --selftest 接线行保留 = selftest_guard S4 契约）。
+# 换轨收益：PATH 鲁棒性——真源 PATH 空/缺 mktemp 时在 mktemp/cat 处崩出
+# bash 行号形 rc=2，bin 同面干净走到步③门禁拒 rc=1（镜像零外部命令依赖）。
 bcts: build
-    {{BASH}} tools/bcts-run.sh
+    #!/bin/sh
+    # 多行同 shell（just 缺省每行独立 shell——首跑实咬 `HOST_TRIPLE: unbound
+    # variable`，elf2flat 先例亦走 shebang recipe）；set -e：bctsrun 编译失败
+    # 即中止，不得拿陈旧 bin 走产链（build-user 同款 D6 纪律）。cwd = 仓根
+    # （本配方无 cd），ROOT_ABS 取 $(pwd) 即仓根。
+    set -e
+    ROOT_ABS=$(pwd)
+    HOST_TRIPLE="{{host}}"
+    CARGO_TARGET_DIR="$ROOT_ABS/tools/bctsrun/cargo-target" \
+        cargo build --release --manifest-path tools/bctsrun/Cargo.toml \
+        --target "$HOST_TRIPLE"
+    "$ROOT_ABS/tools/bctsrun/cargo-target/$HOST_TRIPLE/release/bctsrun"
 
 # ---------- P7 x86_64 最小集（ADR #41：范围盒子 = 串口/定时器/异常向量/
 # 上下文切换/SVC 入口；SMP/APIC/ACPI/PCIe 不在盒内）----------
@@ -2166,10 +2805,17 @@ run-x86: build-x86
 smoke-x86: build-x86
     {{BASH}} tools/smoke-x86.sh "{{X86_KERNEL}}"
 
-# S-2b 副核参与冒烟——八相（`docs/SMP-S2实施设计草案-v1.0.md` §5.1 起源双相，现
-# 八相——计数陈账 sim-S3 顺手矫正）：相 1 裸相（32 标记 + SMP 握手）+
+# S-2b 副核参与冒烟——十一相（`docs/SMP-S2实施设计草案-v1.0.md` §5.1 起源双相，
+# 相 3-8 = S-3b/S-4/S-5b/S-5c 逐相增扩，相 9-10 = 九刀遗漏审计清偿增扩，相 11 =
+# 回收排水刀增扩）：
+# 相 1 裸相（32 标记 + SMP 握手）+
 # 相 2 rootfs 生态相（标记数随 markers.sh 单源，现 56 + EVS/SKT 对拍
 # client + PAR absent d1 副核参与活证——真并行 witness 归 S-3）。
+# 相 3-11 = 专项门，各独立 boot：相 9 = TLDUEL 对飞自解确定性验证（F0-3
+# 观测面——双核关中断互等，零回执等待楔死）；相 10 = PTCHURN 页表帧
+# churn（页表帧终账帧差在 ±5 帧带内 + 零 PTCHURN FAIL）；相 11 = REAPSMP
+# 副核回收让点与跨核入槽（`park=0` + `xlen` 不小于 8 + `xkick` 不小于 16 +
+# 零 REAPSMP FAIL）。
 # 断言面：`SMP ok ncores=2` 按相各恰一次 + 标记与 smoke.sh 计数对拍机器
 # 守卫 + 金丝雀按相严格递增；时限 = 单核 ×2（双核 MTTCG 0.61x 吞吐），
 # 脚本尾打 R3 定标三数（首跑定标义务）。内核路径经 KERNEL 传参（单一
@@ -2179,6 +2825,32 @@ smoke-x86: build-x86
 smoke-smp: build build-user
     {{BASH}} tools/smoke-smp.sh "{{KERNEL}}"
 
+# boot 门控探针（tools/boot-probes.sh 头注；五枚都不进主 smoke
+# 的相构成——entrychk 与 aitk 另在 ci.yml 的 smoke 作业末尾各作独立一靴，其余三枚只手跑取证）：
+# entrychk = 第一批 K1/K2/K5 的 EL0 真路径三样本（demo-face=off
+# + noktest 同靴，断言 ENTRYCHK ok n=3 且零致命行）；wdprobe = 第一批 K9 的 EL1
+# 探针到时臂两样本（整靴以 fatal, halt 收场——探针出口保持入口屏蔽态〔K10〕，
+# halt 循环真停；约 70 秒）；zerofreq = 第二批的 CNTFRQ 零值守卫（boot 一开头 TIMER 错误行加 halt
+# ——不进调度）；dtbfreq = 第二批频率契约的设备树补值一路（寄存器读零、补值在席
+# ——整靴走完，boot 自测行的 ref_cyc 按补值对拍）；aitk = ai_probe 探针刀的「窗口内
+# 表被顶」确定形（2026-12-04：演示绑定策略表之后立刻以别的写者身份再换一次表，断言
+# 探针只观测不断、演示不替别人清表、AITK ok）。内核路径由 build 依赖的
+# {{KERNEL}} 显式传入——跑架不取缺省路径，起靴前对拍 ELF 构建标识与当前树。
+probe-entrychk: build
+    {{BASH}} tools/boot-probes.sh entrychk "{{KERNEL}}"
+
+probe-wdprobe: build
+    {{BASH}} tools/boot-probes.sh wdprobe "{{KERNEL}}"
+
+probe-zerofreq: build
+    {{BASH}} tools/boot-probes.sh zerofreq "{{KERNEL}}"
+
+probe-dtbfreq: build
+    {{BASH}} tools/boot-probes.sh dtbfreq "{{KERNEL}}"
+
+probe-aitk: build
+    {{BASH}} tools/boot-probes.sh aitk "{{KERNEL}}"
+
 # V-4 img-boot 独立冒烟（M-G1 关卡；smoke-x86 同款形态——不并入主 smoke，
 # ARM64 五跑零扰动，M-G1 收官时另裁升第六跑）。零 -kernel / 零 fw_cfg：AAVMF
 # 挂 berryos.img 自举全链——EFI 十段恰一次 + 接续 src=handoff + 裸相 32 +
@@ -2187,6 +2859,19 @@ smoke-smp: build build-user
 #（ci.yml 步：Ubuntu 侧经 AAVMF_CODE/AAVMF_VARS 环境变量覆盖 brew 默认路径）。
 smoke-image: image
     {{BASH}} tools/smoke-image.sh "{{IMAGE}}" "{{AAVMF_CODE}}" "{{AAVMF_VARS}}"
+
+# CLI/GUI 分离独立冒烟（不并入主 smoke——smoke-initfail/smoke-x86 同款独立关卡
+# 先例；自带断言，不动 markers.sh），三腿：cli = -kernel + 命令行专用 rootfs
+# （build-user-cli）+ 生产形键对（noktest + demo-face=off），串口断言 GUI 件不在
+# 卷里（bsh `type` 探测）、rootfs 拉起链通（run echo）、free 出内存读数；
+# guioff = AAVMF + ramfb + 临时镜像（完整 rootfs 注入 `gui = false`），断言
+# `bootparams gui=off` → `eco: gui off` 全链与 GUI 生态标记全缺席；cli-efi =
+# AAVMF + ramfb + out/berryos-cli.img，命令行镜像自举到 bsh。TCG 基线；帽只兜
+# 结构性挂死。形参经 just 注入（单一事实源——smoke-x86 先例）。退出：0 全腿
+# 到齐 / 1 红（红必留串口日志）；SMOKE_KEEP_LOG=1 绿也留档；SMOKE_CLI_SKIP_EFI=1
+# 只跑 cli 腿（SMOKE_CLI_LEGS=cli,guioff,cli-efi 选腿）。
+smoke-cli: build build-user-cli image-cli
+    {{BASH}} tools/smoke-cli.sh "{{KERNEL}}" "{{BOOT_EFI}}" "{{BOOT_DIR}}/hello.txt" "{{AAVMF_CODE}}" "{{IMAGE_CLI}}"
 
 # GUI-8 段④ EFI GUI 交互相双 boot 冒烟（独立关卡；**不并入 smoke-image**，
 # 冻结十段/生态（随 smoke-image.sh ECO 单源，现 52）断言面零改动）。拓扑 = AAVMF + out/berryos.img + 独立
@@ -2198,14 +2883,19 @@ smoke-image: image
 #           强制在席（缺席 FAIL，不 sleep 回退）→ QMP 单击 APPDEMO 格 →
 #           精确 CLICK ok n=1×1 / LAYOUTW ok×1 / LAYOUT ok×0；新增
 #           `app APPDEMO up`×1、APPQUIET×0；宿主 LAYOUT.JSN 恰 109 canonical
-#           bytes + APPDEMO(0,0,0)/APPQUIET(page=3,row=0,col=1)。
+#           bytes + APPDEMO(0,0,0)/APPQUIET(page=3,row=0,col=1)；看屏幕（GUI 根修
+#           第二轮）：点开前拍基线，`appdemo: first frame` 后内容带对基线变化 ≥ 0.3
+#           才算出窗、再等 10 秒仍 ≥ 0.3 才算留屏；返回键后等 `appdemo: back, closing`
+#           （裁决 S1：应用自关），`appdemo: window wid=` 与 `back, closing` 各至少 1 行；
+#           留屏之后量画廊首屏的文字与符号样张（字体图标线）：探针行
+#           `appdemo: text probe …` 的读数不缺字、不空白，真屏上样张处有墨、有过渡色。
 #   Boot B：同一数据盘（不重造）→ 精确 LAYOUT ok n=2×1 / LAYOUTW×0 /
 #           CLICK×0，且数据盘 sha256 前后一致（读路径零重写）。
 # click ready / CLICK / LAYOUTW / LAYOUT 四门在哨兵支路才打印；缺失/重复/
 # 错序均显式 FAIL（不静默跳过）。plumbing 先跑
 # `python3 tools/gui8-smoke.py --self-test` / `--dry-run`。
-# GUI8_REBUILD=1 强制重建镜像；GUI8_KEEP=1 保留日志/数据盘。
-# gui8-smoke：双 boot 交互相验收（精确哨兵 + 精确计数 + canonical 109B）。
+# GUI8_REBUILD=1 强制重建镜像；GUI8_KEEP=1 保留日志/数据盘/截屏 PNG。
+# gui8-smoke：双 boot 交互相验收（精确哨兵 + 精确计数 + canonical 109B + 看屏幕 + 返回键自关）。
 gui8-smoke:
     #!/bin/sh
     set -eu
@@ -2243,24 +2933,57 @@ gui8-smoke-normal:
     fi
     exec python3 tools/gui8-smoke.py "$@"
 
-# GUI-8 活体 app 回收时延回归门（2026-11-21 冻结案测试面补缺）：gui8
-# 全臂 APPDEMO 载荷 console=true（out_s==0 结构性跳过 collect_eof）=
-# 回收烧帽类缺陷 CI 恒盲。本门单 boot（无 GUI8.SMK）：BROWSER（活体
-# console=false 泵 app）图标首击 spawn → 多任务键二击同 id 回收；断言
-# eco 行序 it → recycle → killed → it、零 no EOF/exit code、二击时延 ≤
-# 首击 + 40s（EOF 烧帽回归 +60s 必爆帽；主修回退 = killed 行缺席 FAIL）。
-# gui8-recycle-gate：活体 console=false app 同 id 回收时延门。
-gui8-recycle-gate:
+# GUI 生产启动形回归门（GUI 根修第二轮，2026-11-27）：gui8-smoke 是冒烟启动形（tcg、
+# ktest 在、舰队在、哨兵盘），在 CLICK ok n=1 就收靴、从不看屏幕；用户点的桌面是生产
+# 形（noktest=1、demo-face=off、hvf、virtio-gpu、真实桌面）。本门按 berry device start
+# 的设备集与键起机（数据盘每靴新造空白 FAT12 盘、不带哨兵），连靴 N 轮（缺省 3）× 点的
+# 应用（缺省浏览器；--app all 把坐标表里有入口的八个应用逐个各靴一次），每靴：帽内到
+# LAUNCH ok（hvf 120s / tcg 300s）→ 全靴 KERNEL PANIC / === EXCEPTION / G1.5: kill /
+# launcher died / guifbd: sample mismatch / launcher: … 帽到点（启动器任何一行到了帽：旧启动器
+# 让位重试到帽后 park、新启动器帧回调等到帽后非零退出）零行；合并树新增的常态行（submit busy: frame dropped、
+# feeders full, oldest evicted、gui-wmd: 让位放行/让位弃置、eco: launcher restart）不当致命行
+# （每张截屏前与长等待的每一拍都看串口，致命行
+# 落地即红）→ 点应用 10s 内内容带对基线变化 ≥ 0.3 → 再等 65s（跨分钟沿）窗还在（对桌面
+# ≥ 0.3；浏览器另加画面不变 ≤ 0.02）→ 再点图标与内容带中央连点两下：串口有
+# `launcher: route on`（启动器把输入投给前台应用）时所有应用判窗还在，没有时浏览器对
+# 上一张 ≤ 0.02、其余窗还在 → 返回键 3s 内对基线变化 ≤ 0.02 → 再点 10s 内变化 ≥ 0.3 →
+# 串口 eco 坏行（recycle/evict/killed/no EOF/exit code）零、app <ID>: no win 10s 零、
+# eco: app <ID> it 恰 2。全部靴都过才 PASS，任一靴红即 FAIL 并列出第几靴哪个应用哪一条。
+# 红靴不论带不带 GUI_PROD_KEEP 都留定名截屏 PNG，并另存到镜像旁的 gui-prod-smoke-red/
+# <时间戳>/。--input 加输入档（BROWSER 与 SETTINGS 内容带点一下判窗还在——只验窗不丢；
+# TERMINAL 敲三段——echo hi 缺省节奏、长串缺省节奏定期望、同串最快节奏——每段判提示行起正好
+# 三行、输出行非报错行，缺省长串段输出行墨迹宽 ≥ 前缀 `bsh> echo ` 的 2.7 倍、最快节奏段命令行与
+# 缺省段等宽且输出行墨迹宽 ≥ 期望减 2.5 格，参考帧先等稳；镜像没有 route on 就整档跳过、打 WARN、
+# 跳过的靴不算过）；启动链楔死签名（LAUNCH ok 前 STUCK-W user_* 或 wm 安静段
+# ≥ 60s）与启动器重启帽用尽（eco: launcher restart cap exhausted——桌面停在最后一帧）只记不断；
+# --aged-minutes N 到桌面后静置 N
+# 分钟再点第一个应用。镜像不在、或比工作树里的内核 ELF 与 rootfs.cpio 旧就拒跑（规则/16
+# §2）。坐标随 --display 查表（1080x1920@60 缺省；800x600@60 横屏两行网格），查不到拒跑。
+# QEMU 可执行件用环境变量 QEMU 覆盖（缺省 qemu-system-aarch64）。只有 QMP unix sock：
+# 不占 /tmp/berryos-smoke.lock、不用 18080 到 18083。plumbing 先跑
+# `python3 tools/gui-prod-smoke.py --self-test` / `--dry-run`。GUI_PROD_REBUILD=1 强制重建
+# 镜像；GUI_PROD_KEEP=1 保留每靴的全部截屏与轮询帧。
+# 透传参数写在 -- 之后或不写 --：`just gui-prod-smoke -- --display 800x600@60 --boots 1`、
+# `just gui-prod-smoke --app all`——just 1.57 的 shebang 配方不把 *ARGS 交给 $@，只能经
+# {{ARGS}} 按空白分词接进来，所以参数里不能带空白；前导的 -- 剥掉。
+# gui-prod-smoke：生产启动形下靴必须到桌面、点应用必须出窗、留得住、返回键回得了桌面。
+gui-prod-smoke *ARGS:
     #!/bin/sh
     set -eu
-    if [ ! -f "{{IMAGE}}" ] || [ "${GUI8_REBUILD:-0}" = 1 ]; then
+    # 镜像新鲜度门（同 gui8-smoke）：manifest 对拍陈旧即重建；门内 python 件再拒一次。
+    if [ "${GUI_PROD_REBUILD:-0}" = 1 ]; then
         just image
+    else
+        bash tools/image-fresh.sh --ensure
     fi
-    set -- --image "{{IMAGE}}" --code "{{AAVMF_CODE}}" --vars "{{AAVMF_VARS}}" --recycle-gate
-    if [ "${GUI8_KEEP:-0}" = 1 ]; then
-        set -- "$@" --keep
+    set -- --image "{{IMAGE}}" --code "{{AAVMF_CODE}}"
+    for a in {{ARGS}}; do
+        [ "$a" = -- ] || set -- "$@" "$a"
+    done
+    if [ "${GUI_PROD_KEEP:-0}" = 1 ]; then
+        set -- "$@" --keep-log
     fi
-    exec python3 tools/gui8-smoke.py "$@"
+    exec python3 tools/gui-prod-smoke.py "$@"
 
 # ---------- V-0a BerryBoot（EFI 骨架；VM 草案 §V-0，AAVMF 引导链）----------
 # 独立小工作区（同 x86_64 模式——根 workspace 不含本目录；构建必须显式
@@ -2282,6 +3005,8 @@ BOOT_TARGET := "aarch64-unknown-none"
 BOOT_OUT := BOOT_DIR / "out"
 BOOT_EFI := BOOT_OUT / "BERRYBOOT.EFI"
 IMAGE := "out/berryos.img"
+# 命令行版整盘镜像出档名（image-cli 配方——同形制换 initrd，见该配方注）。
+IMAGE_CLI := "out/berryos-cli.img"
 # AAVMF 固件对本机默认 brew 路径；CI（Ubuntu qemu-efi-aarch64 包）在
 # /usr/share/AAVMF/AAVMF_{CODE,VARS}.fd——经环境变量覆盖，勿写第二份硬编码
 #（Debian 系无 /usr/share/qemu/edk2-*.fd 布局，对抗审查 F1 实证）。
@@ -2356,6 +3081,100 @@ image: build build-boot
         --initrd rootfs.cpio \
         --size-mib 96
 
+# 命令行版整盘镜像（CLI/GUI 分离）：同 image 配方换 initrd（rootfs-cli.cpio ←
+# build-user-cli）与出档名；盘容取小档 FAT16 64MiB + 尾部 16MiB 0xDA 预留槽
+# = 80MiB 整盘（命令行版 INITRD 约 13MiB + debug 内核约 12MiB，余量约
+# 38MiB；--size-mib 本就是参数，24→48→96 沿革见 tools/mkimage.py 头注）。四件
+# 套/MBR/manifest 形制与 berryos.img 同构（mkimage 单编码器）。有屏机器上本
+# 镜像不起 GUI（GUI 件不在卷里），屏面停在 BerryBoot 开机进度帧，命令行在
+# 串口。清单侧产物走 --manifest-name 另起名（mkimage 的侧产物缺省名是同目录
+# manifest.txt——不另起名会把 berryos.img 的清单盖掉，而那份清单是 image-fresh.sh
+# / gate20 镜像溯源门的依据）。镜像新鲜度门只对 out/berryos.img 负责——本镜像
+# 的验证入口 = just smoke-cli。
+image-cli: build build-boot build-user-cli
+    #!/bin/sh
+    set -e
+    test -f {{KERNEL}} || { echo "kernel ELF 缺失（{{KERNEL}}）——先 just build"; exit 1; }
+    test -f rootfs-cli.cpio || { echo "rootfs-cli.cpio 缺失——先 just build-user-cli"; exit 1; }
+    mkdir -p out
+    HOST=$(rustc -vV | sed -n 's/^host: //p')
+    CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
+        cargo build --release --manifest-path tools/mkimage/Cargo.toml \
+        --target "$HOST"
+    "$PWD/tools/mkimage/cargo-target/$HOST/release/mkimage" {{IMAGE_CLI}} \
+        --efi {{BOOT_EFI}} \
+        --hello {{BOOT_DIR}}/hello.txt \
+        --kernel {{KERNEL}} \
+        --initrd rootfs-cli.cpio \
+        --size-mib 64 \
+        --manifest-name berryos-cli.manifest.txt
+
+# v4 设备分级 P0-2：产品配方单口（三层解析 → resolved-plan.json）。
+# products/<id>/product.toml × profiles/t<N>.toml × boards/<板>/board.toml
+# 一次拼装，产物落 out/products/<id>/resolved-plan.json（独立产物目录防
+# 混装；确定性序列化——同输入同字节，账本可对账）。当前实现 =
+# tools/berry_assemble.py（Python 先行——--dry-run 五刀换轨先例同构；
+# Rust --product 镜像归 v4 刀2b 后继切片）。装配实产（mkcpio/mkimage
+# 消费 plan）归刀3 headless 闭包刀一起接线。
+image-product product:
+    #!/bin/sh
+    set -e
+    # 刀2 半：plan（三层解析 + 真锚现算）
+    python3 tools/berry_assemble.py --product {{product}}
+    # 刀3 收官半：form → 变体实产链（resolved-plan 是合同，本段是消费）
+    #   server（无头）→ server-headless 变体 rootfs + mkimage → 每产品独立产物目录
+    #   pc（rich 基线）→ 现役 just image 链（同产物面）
+    FORM=$(python3 -c "import json;print(json.load(open('out/products/{{product}}/resolved-plan.json'))['product']['form'])")
+    SIZE=$(python3 -c "import json;print(json.load(open('out/products/{{product}}/resolved-plan.json'))['storage']['image_size_mib'])")
+    echo "image-product: form=$FORM size=${SIZE}MiB"
+    case "$FORM" in
+      server)
+        just build build-boot
+        just build-user-server-headless
+        test -f {{KERNEL}} || { echo "kernel ELF 缺失（{{KERNEL}}）——先 just build"; exit 1; }
+        test -f rootfs-server-headless.cpio || { echo "rootfs-server-headless.cpio 缺失——先 just build-user-server-headless"; exit 1; }
+        HOST=$(rustc -vV | sed -n 's/^host: //p')
+        CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
+            cargo build --release --manifest-path tools/mkimage/Cargo.toml \
+            --target "$HOST"
+        mkdir -p out/products/{{product}}
+        "$PWD/tools/mkimage/cargo-target/$HOST/release/mkimage" \
+            "out/products/{{product}}/berryos-{{product}}.img" \
+            --efi {{BOOT_EFI}} \
+            --hello {{BOOT_DIR}}/hello.txt \
+            --kernel {{KERNEL}} \
+            --initrd rootfs-server-headless.cpio \
+            --size-mib "$SIZE" \
+            --manifest-name {{product}}.manifest.txt
+        echo "image-product: out/products/{{product}}/berryos-{{product}}.img（$(du -h out/products/{{product}}/berryos-{{product}}.img | cut -f1)）"
+        ;;
+      pc)
+        just image
+        ;;
+      *)
+        echo "image-product: form=$FORM 实产链未接线（现役 server|pc——v4 刀3 后继扩 tablet/watch）"
+        exit 1
+        ;;
+    esac
+
+# v4 刀3 终验口：无头产品镜像的常驻冒烟（image-product 实产 → headless
+# 产品形态真无头靴——闭包/零分配/压力版本活三面验收）。镜像 = 独立产物
+# 目录（out/products/qemu-virt-headless/——防混装），腿定义在
+# tools/smoke-cli.sh（LEGS=headless-product——opt-in 腿不进缺省集，
+# 本口自带）。
+smoke-headless-product:
+    #!/bin/sh
+    set -e
+    just image-product qemu-virt-headless
+    SMOKE_CLI_LEGS=headless-product {{BASH}} tools/smoke-cli.sh "{{KERNEL}}" "{{BOOT_EFI}}" "{{BOOT_DIR}}/hello.txt" "{{AAVMF_CODE}}" "out/berryos-cli.img"
+
+# 镜像溯源对账单口（零 QEMU）：账本对现场引导链四件 + 镜像内容对账本，背书退出
+# 0、不背书退出 3（tools/gate20-run.py --verify-image）——「这份镜像能不能靴」的
+# 手验入口；gui8 三条配方与 berry-* 冒烟走 image-fresh.sh 的同一判定，现场内核的
+# 解析与本仓 `image` 配方同源（tools/paths.sh kernel，调用者环境）。
+verify-image image="out/berryos.img":
+    python3 tools/gate20-run.py --verify-image "{{image}}"
+
 # 宿主设备壳（ADR #62）：tools/berry = host-only 独立 workspace。根 .cargo/config.toml
 # 把 build.target 锁成 aarch64-unknown-none，故必须显式 --target <host>；裸 cargo build
 # 会编到内核 target。Cargo.lock 随仓锁定 host 依赖（winit/softbuffer/clap/serde_json）。
@@ -2383,6 +3202,8 @@ shell: berry-build
     if [ -f out/berryos-portrait.img ] || [ -f out/berryos-hd.img ] || [ -f out/berryos.img ] || [ -f out/berryos-visual.img ] || [ -f out/berryos-desktop.img ]; then
         exec just desktop
     fi
+    # 镜像新鲜度门经上面的 `exec just desktop` 生效（gui8 配方带 --ensure 门）；走到
+    # 这里时五个镜像全缺席，下一行即退——控制台窗口路径没有门可设。
     test -f out/berryos.img || { echo "缺 out/berryos.img——先 just image"; exit 1; }
     HOST=$(rustc -vV | sed -n 's/^host: //p')
     exec tools/berry/cargo-target/$HOST/release/berry shell --image out/berryos.img
@@ -2399,6 +3220,10 @@ desktop: berry-build
     [ -f "$IMG" ] || IMG=out/berryos.img
     [ -f "$IMG" ] || IMG=out/berryos-desktop.img
     test -f "$IMG" || { echo "缺 out/berryos.img（先 just image）或 out/berryos-desktop.img"; exit 1; }
+    # 镜像新鲜度门（规则/16 §2，check 模式——开发入口不自动重建，陈旧即 exit 1）：
+    # 只对 just image 的产物 out/berryos.img 生效；别的镜像名树内无产出配方也
+    # 无账本，门无从对拍。
+    if [ "$IMG" = out/berryos.img ]; then bash tools/image-fresh.sh; fi
     # M2 第 4 步：数据盘复用制——设备壳 profile 路径的持久盘一次造、跨
     # 启动复用（berry 挂载侧本就非 snapshot 只挂不造；此前每次 mkfat 重造
     # 是持久性被吃掉的唯一根因）。BERRY_ROOT 走 `berry home` 子命令单源
@@ -2425,7 +3250,9 @@ desktop: berry-build
 berry-smoke: berry-build
     #!/bin/sh
     set -e
-    test -f out/berryos.img || { echo "缺 out/berryos.img——先 just image"; exit 1; }
+    # 镜像新鲜度门（规则/16 §2）：账本对现场引导链四件 + 镜像内容对账本，陈旧或
+    # 缺件即 just image 重建——在场判断放行的是旧盘。
+    bash tools/image-fresh.sh --ensure
     HOST=$(rustc -vV | sed -n 's/^host: //p')
     BIN=tools/berry/cargo-target/$HOST/release/berry
     "$BIN" doctor --json
@@ -2441,7 +3268,9 @@ berry-smoke: berry-build
 berry-vnc-smoke: berry-build
     #!/bin/sh
     set -e
-    test -f out/berryos.img || { echo "缺 out/berryos.img——先 just image"; exit 1; }
+    # 镜像新鲜度门（规则/16 §2）：账本对现场引导链四件 + 镜像内容对账本，陈旧或
+    # 缺件即 just image 重建——在场判断放行的是旧盘。
+    bash tools/image-fresh.sh --ensure
     HOST=$(rustc -vV | sed -n 's/^host: //p')
     BIN=tools/berry/cargo-target/$HOST/release/berry
     PW=vncsmoke-right
@@ -2479,7 +3308,9 @@ berry-vnc-smoke: berry-build
 berry-vnc-tls-smoke: berry-build
     #!/bin/sh
     set -e
-    test -f out/berryos.img || { echo "缺 out/berryos.img——先 just image"; exit 1; }
+    # 镜像新鲜度门（规则/16 §2）：账本对现场引导链四件 + 镜像内容对账本，陈旧或
+    # 缺件即 just image 重建——在场判断放行的是旧盘。
+    bash tools/image-fresh.sh --ensure
     HOST=$(rustc -vV | sed -n 's/^host: //p')
     BIN=tools/berry/cargo-target/$HOST/release/berry
     PW=vnctlsmoke-right
@@ -2555,7 +3386,9 @@ berry-vnc-tls-smoke: berry-build
 berry-vnc-lan-smoke: berry-build
     #!/bin/sh
     set -e
-    test -f out/berryos.img || { echo "缺 out/berryos.img——先 just image"; exit 1; }
+    # 镜像新鲜度门（规则/16 §2）：账本对现场引导链四件 + 镜像内容对账本，陈旧或
+    # 缺件即 just image 重建——在场判断放行的是旧盘。
+    bash tools/image-fresh.sh --ensure
     HOST=$(rustc -vV | sed -n 's/^host: //p')
     BIN=tools/berry/cargo-target/$HOST/release/berry
     PW=vnclansmoke-right
@@ -2697,7 +3530,7 @@ run-efi: image
     #!/bin/sh
     set -e
     set -o pipefail
-    python3 -c "import sys; sys.stdout.buffer.write(b'\xff'*(64<<20))" > {{BOOT_OUT}}/vars.fd
+    python3 tools/mkvars.py {{BOOT_OUT}}/vars.fd
     mkdir -p out/logs
     {{QEMU}} -machine virt -cpu cortex-a72 -m 128M -nographic \
         -pflash "{{AAVMF_CODE}}" -pflash {{BOOT_OUT}}/vars.fd \

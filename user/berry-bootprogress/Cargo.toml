@@ -1,0 +1,16 @@
+[package]
+name = "berry-bootprogress"
+version = "0.1.0"
+edition = "2021"
+# 开机进度三件事的单源（契约 §6.1 词表、§7 剖面、§8 版式与增量绘制）：
+# BootStage 词表与真值纯函数、Layout::for_screen 版式、Renderer 增量绘制器。
+# 库本体 no_std、零分配、零全局状态、零 unsafe——BerryBoot（无分配器的 EFI
+# 应用）、内核 ktest 形自画、guifbd 过渡宿主三处同吃；test 构建放开 std，
+# 显式 `--target <host>` 测试（根 config 锁 aarch64-unknown-none 跨 workspace
+# 边界命中——berry-fbcon 同款 gotcha）。
+description = "BerryOS boot progress single source: BootStage vocabulary + truth, Layout, incremental splash Renderer (no_std, host-tested)"
+license = "Apache-2.0"
+
+[dependencies]
+# 字模单源（wordmark 与百分比 HD 字模，物理文件在 kernel/src）——只引不改。
+berry-splashlogo = { path = "../berry-splashlogo" }

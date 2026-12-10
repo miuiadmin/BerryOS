@@ -192,7 +192,9 @@ impl BootControl {
         if self.slots[chosen].tries_remaining == 0 {
             let mut wb = *self;
             wb.slots[chosen].priority = 0;
-            wb.boot_count = self.boot_count.wrapping_add(1);
+            // 这里不前进 boot_count：本靴只写一次控制块，计数在递归当选的那一支
+            // 前进 1（design §2.1「每次控制块写入 +1」）。旧形在此先 +1、递归后再
+            // +1——触发规则②的那一靴一写 +2（P0 巡检 URG-20261207-083605-21c1a9）。
             return wb.arbitrate();
         }
         let mut wb = *self;
@@ -208,12 +210,18 @@ impl BootControl {
 
     /// 规则②的用户态半边（pkgmgr/am 60s 健康后调用）：successful 置 1、
     /// tries 重置 3、boot_count 前进。
-    pub fn mark_success(&self, slot: usize) -> BootControl {
+    /// `slot` 只有 0 / 1 合法：越界（调用方把槽号当自由整数传进来）拒 `None`，
+    /// 不产出写回态——旧形直接下标数组，越界即 panic（P0 巡检
+    /// URG-20261207-083605-21c1a9）。
+    pub fn mark_success(&self, slot: usize) -> Option<BootControl> {
+        if slot >= self.slots.len() {
+            return None;
+        }
         let mut wb = *self;
         wb.slots[slot].successful = 1;
         wb.slots[slot].tries_remaining = 3;
         wb.boot_count = self.boot_count.wrapping_add(1);
-        wb
+        Some(wb)
     }
 }
 
@@ -308,6 +316,30 @@ mod tests {
         assert_eq!(BootControl::pick_copy(&o, &o), Some(older));
     }
 
+    /// 双有效且 boot_count 相等：取实参里的头一份，与内容无关——两份内容不同才分辨得出。
+    #[test]
+    fn pick_copy_equal_boot_count_takes_the_first_argument() {
+        let c1 = BootControl::factory();
+        let mut c2 = BootControl::factory();
+        c2.slots[0].priority = 7; // 内容有别于 c1
+        let (b1, b2) = (c1.to_bytes(), c2.to_bytes());
+        assert_eq!(BootControl::pick_copy(&b1, &b2), Some(c1));
+        assert_eq!(BootControl::pick_copy(&b2, &b1), Some(c2));
+        // 同 count 5 的两份同理（不是只对 0 成立）。
+        let (mut d1, mut d2) = (c1, c2);
+        d1.boot_count = 5;
+        d2.boot_count = 5;
+        let (e1, e2) = (d1.to_bytes(), d2.to_bytes());
+        assert_eq!(BootControl::pick_copy(&e1, &e2), Some(d1));
+        assert_eq!(BootControl::pick_copy(&e2, &e1), Some(d2));
+        // count 差 1 就认大的那份（不是「相等才看次序」被写反成「不等看次序」）。
+        let mut m = d2;
+        m.boot_count = 6;
+        let f = m.to_bytes();
+        assert_eq!(BootControl::pick_copy(&e1, &f), Some(m));
+        assert_eq!(BootControl::pick_copy(&f, &e1), Some(m));
+    }
+
     #[test]
     fn rule1_factory_picks_a_and_decrements() {
         let arb = BootControl::factory().arbitrate().expect("factory 可引导");
@@ -363,10 +395,101 @@ mod tests {
     fn mark_success_resets_and_advances() {
         let c = BootControl::factory();
         let booted = c.arbitrate().unwrap().writeback; // tries 3→2
-        let confirmed = booted.mark_success(0);
+        let confirmed = booted.mark_success(0).unwrap();
         assert_eq!(confirmed.slots[0].successful, 1);
         assert_eq!(confirmed.slots[0].tries_remaining, 3, "确认后重置");
         assert_eq!(confirmed.boot_count, booted.boot_count + 1);
+    }
+
+    // ---- P0 巡检（URG-20261207-083605-21c1a9）：控制块读回与仲裁面的对抗边界 ----
+    //
+    // 期望值手算。
+
+    #[test]
+    fn rule2_boot_advances_boot_count_by_exactly_one() {
+        // 规则②触发的那一靴只写一次控制块——boot_count 按 design §2.1「每次写入 +1」
+        // 只前进 1（旧形清 priority 时 +1、递归当选后再 +1 = 一靴 +2）。
+        let mut c = BootControl::factory();
+        c.slots[0].tries_remaining = 0;
+        c.boot_count = 10;
+        let arb = c.arbitrate().unwrap();
+        assert_eq!((arb.chosen, arb.writeback.boot_count), (1, 11));
+        assert_eq!(arb.writeback.slots[0].priority, 0);
+        // 双槽皆耗尽：两次清 priority 后无可引导槽 → None，不产出写回态。
+        let mut both = BootControl::factory();
+        both.slots[0].tries_remaining = 0;
+        both.slots[1].tries_remaining = 0;
+        assert!(both.arbitrate().is_none());
+        // 四靴走查的计数：1、2、3、4（第四靴切 B 也只 +1）。
+        let mut c = BootControl::factory();
+        let mut counts = [0u32; 4];
+        for slot in counts.iter_mut() {
+            let arb = c.arbitrate().unwrap();
+            *slot = arb.writeback.boot_count;
+            c = arb.writeback;
+        }
+        assert_eq!(counts, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn mark_success_rejects_out_of_range_slot() {
+        let c = BootControl::factory();
+        assert!(c.mark_success(2).is_none());
+        assert!(c.mark_success(usize::MAX).is_none());
+        let wb = c.mark_success(1).unwrap();
+        assert_eq!((wb.slots[1].successful, wb.slots[1].tries_remaining, wb.boot_count), (1, 3, 1));
+        assert_eq!(c.slots[1].successful, 0, "纯函数：原态不动");
+    }
+
+    #[test]
+    fn decode_adversarial_shapes() {
+        // 长度面：51 字节拒；52 恰收；尾随字节不读（只看前 52）。
+        let good = BootControl::factory().to_bytes();
+        assert!(BootControl::from_bytes(&good[..51]).is_none());
+        assert!(BootControl::from_bytes(&good).is_some());
+        let mut long = good.to_vec();
+        long.extend_from_slice(&[0xFF; 9]);
+        assert_eq!(BootControl::from_bytes(&long), Some(BootControl::factory()));
+        assert!(BootControl::from_bytes(&[]).is_none());
+        // 逐位翻转全域（52 × 8）：魔数 / 版本 / CRC / 槽号在 CRC 之下——任何单比特翻转必拒。
+        for i in 0..CONTROL_LEN {
+            for bit in 0..8 {
+                let mut t = good;
+                t[i] ^= 1 << bit;
+                assert!(BootControl::from_bytes(&t).is_none(), "byte {i} bit {bit}");
+            }
+        }
+        // CRC 自洽的敌意块：重算 CRC 让校验过门，再看结构门。
+        let reseal = |b: &mut [u8; CONTROL_LEN]| {
+            let c = crc32(&b[..48]);
+            b[48..52].copy_from_slice(&c.to_le_bytes());
+        };
+        let mut v = good;
+        v[4..8].copy_from_slice(&4u32.to_le_bytes()); // 未来版本
+        reseal(&mut v);
+        assert!(BootControl::from_bytes(&v).is_none(), "版本门独立于 CRC");
+        let mut v = good;
+        v[8] = 1; // 槽号错位
+        reseal(&mut v);
+        assert!(BootControl::from_bytes(&v).is_none());
+        let mut v = good;
+        v[9] = 0; // A 优先级清零（合法态：规则②残留）
+        reseal(&mut v);
+        let ctl = BootControl::from_bytes(&v).unwrap();
+        assert_eq!(ctl.arbitrate().unwrap().chosen, 1);
+        // 保留字节非零：在 CRC 之下、解码不解释——照收（add-only 纪律，不是损坏）。
+        let mut v = good;
+        v[20] = 0xA5;
+        reseal(&mut v);
+        assert_eq!(BootControl::from_bytes(&v).map(|c| c.slots), Some(BootControl::factory().slots));
+        // 双副本择权威对「双 CRC 自洽但内容不同」：取 boot_count 高者，序无关。
+        let mut newer = good;
+        newer[44..48].copy_from_slice(&5u32.to_le_bytes());
+        reseal(&mut newer);
+        assert_eq!(BootControl::pick_copy(&good, &newer).unwrap().boot_count, 5);
+        assert_eq!(BootControl::pick_copy(&newer, &good).unwrap().boot_count, 5);
+        assert_eq!(BootControl::pick_copy(&good, &[]).unwrap().boot_count, 0);
+        assert_eq!(BootControl::pick_copy(&[], &[]), None);
     }
 
     #[test]
@@ -383,6 +506,26 @@ mod tests {
         assert_eq!(picked.boot_count, 10);
         let arb = picked.arbitrate().unwrap();
         assert_eq!(arb.chosen, 0, "撕裂后仍引导 A");
+    }
+
+    #[test]
+    fn arbitrate_tie_break_on_equal_priority_and_successful() {
+        // 突变对拍实抓（2026-12-09）：平 priority 时 successful 高者胜、再平取 A、高 priority 必压倒 successful。
+        let mk = |pa, sa, pb, sb| BootControl {
+            slots: [
+                SlotInfo { slot_id: 0, priority: pa, tries_remaining: 2, successful: sa, rollback_version: 0 },
+                SlotInfo { slot_id: 1, priority: pb, tries_remaining: 2, successful: sb, rollback_version: 0 },
+            ],
+            recovery_trigger: 0,
+            boot_count: 1,
+        };
+        // 平优先级：B 已成功、A 未成功 → 选 B。
+        assert_eq!(mk(10, 0, 10, 1).arbitrate().unwrap().chosen, 1);
+        // 高优先级压倒已成功：A 优先级高（即使未成功）→ 选 A。
+        assert_eq!(mk(10, 0, 5, 1).arbitrate().unwrap().chosen, 0);
+        // 平优先级且平成功位：确定性取 A。
+        assert_eq!(mk(10, 1, 10, 1).arbitrate().unwrap().chosen, 0);
+        assert_eq!(mk(10, 0, 10, 0).arbitrate().unwrap().chosen, 0);
     }
 }
 

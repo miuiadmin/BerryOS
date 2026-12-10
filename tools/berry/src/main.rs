@@ -62,6 +62,8 @@ enum Cmd {
     Events(EventsCmd),
     /// Show session state/profile/memory/QEMU pid.
     Stats(StatsCmd),
+    /// Inspect session metadata, ready markers, events, wakeups, and serial tail.
+    Inspect(InspectCmd),
     /// Capture a PNG sequence or APNG from a running device.
     Record(RecordCmd),
     /// Run a JSON action script against a running device.
@@ -89,6 +91,8 @@ enum Cmd {
     CrashLog(CrashLogCmd),
     /// BSHRC.CFG host writer family: set/get/list/rm (export knife #3).
     Bshrc(BshrcCmd),
+    /// BerryOS .bap 应用生命周期工具（new / check / pack，内置 ELF64 安全与规范门禁）。
+    App(AppCmd),
     /// Print version.
     Version,
     /// 打印 home() 根路径（recipe/脚本消费——justfile 侧消除 home() 逻辑复制）。
@@ -153,6 +157,31 @@ struct BshrcKeyCmd {
 }
 
 #[derive(Parser, Debug)]
+struct AppCmd {
+    #[command(subcommand)]
+    action: AppAction,
+}
+
+#[derive(Subcommand, Debug)]
+enum AppAction {
+    /// 生成合规 BerryOS 应用工程脚手架。
+    New {
+        dir: PathBuf,
+        #[arg(long)]
+        id: String,
+    },
+    /// 复验既有 .bap 包（manifest 规范形 + SHA256SUMS + ELF64 安全扫描）。
+    Check {
+        bap: PathBuf,
+    },
+    /// 从 staging 目录打包为 .bap 并过全量安全门禁。
+    Pack {
+        out: PathBuf,
+        stage_dir: PathBuf,
+    },
+}
+
+#[derive(Parser, Debug)]
 struct RunCmd {
     #[arg(long)]
     kernel: Option<PathBuf>,
@@ -192,6 +221,9 @@ struct ShotCmd {
     keep: bool,
     #[arg(long)]
     display_mode: Option<String>,
+    /// Boot mode: splash (logo plus progress bar) or verbose (scrolling log); env BERRY_BOOTMODE works too.
+    #[arg(long, value_parser = ["splash", "verbose"])]
+    boot_mode: Option<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -266,6 +298,17 @@ struct RecordCmd {
 struct StatsCmd {
     #[arg(long)]
     run: Option<String>,
+}
+
+#[derive(Parser, Debug)]
+struct InspectCmd {
+    #[arg(long)]
+    run: Option<String>,
+    #[arg(long, default_value_t = 50)]
+    tail: usize,
+    /// Only include events containing this substring (empty = no filter).
+    #[arg(long)]
+    filter: Option<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -363,6 +406,9 @@ struct StartCmd {
     memory: Option<u32>,
     #[arg(long)]
     display_mode: Option<String>,
+    /// Boot mode: splash (logo plus progress bar) or verbose (scrolling log); env BERRY_BOOTMODE works too.
+    #[arg(long, value_parser = ["splash", "verbose"])]
+    boot_mode: Option<String>,
     #[arg(long)]
     keep: bool,
     #[arg(long)]
@@ -403,6 +449,9 @@ struct HostCmd {
     memory: Option<u32>,
     #[arg(long)]
     display_mode: Option<String>,
+    /// Boot mode: splash (logo plus progress bar) or verbose (scrolling log); env BERRY_BOOTMODE works too.
+    #[arg(long, value_parser = ["splash", "verbose"])]
+    boot_mode: Option<String>,
     #[arg(long)]
     keep: bool,
     /// Restart QEMU in the same run after an unexpected exit.
@@ -447,6 +496,9 @@ struct ShellCmd {
     keep: bool,
     #[arg(long)]
     display_mode: Option<String>,
+    /// Boot mode: splash (logo plus progress bar) or verbose (scrolling log); env BERRY_BOOTMODE works too.
+    #[arg(long, value_parser = ["splash", "verbose"])]
+    boot_mode: Option<String>,
     /// Expose an external VNC endpoint: off | on | <port> | <host>:<port>.
     #[arg(long)]
     vnc: Option<String>,
@@ -708,6 +760,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             timeout: Duration::from_secs(c.timeout),
             keep: c.keep,
             display_mode: c.display_mode,
+            boot_mode: c.boot_mode,
             json: cli.json,
         }),
         Some(Cmd::Display(c)) => match c.action {
@@ -723,6 +776,9 @@ fn dispatch(cli: Cli) -> Result<()> {
             commands::events(c.run.as_deref(), c.tail, c.follow, c.filter.as_deref(), cli.json)
         }
         Some(Cmd::Stats(c)) => commands::stats(c.run.as_deref(), cli.json),
+        Some(Cmd::Inspect(c)) => {
+            commands::inspect(c.run.as_deref(), c.tail, c.filter.as_deref(), cli.json)
+        }
         Some(Cmd::Record(c)) => {
             commands::record(
                 c.run.as_deref(),
@@ -740,6 +796,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             accel: c.accel,
             memory: c.memory,
             display_mode: c.display_mode,
+            boot_mode: c.boot_mode,
             keep: c.keep,
             restart_on_crash: c.restart_on_crash,
             vnc_spec: c.vnc,
@@ -755,6 +812,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 accel: s.accel,
                 memory: s.memory,
                 display_mode: s.display_mode,
+                boot_mode: s.boot_mode,
                 keep: s.keep,
                 foreground: s.foreground,
                 restart_on_crash: s.restart_on_crash,
@@ -797,6 +855,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             timeout: Duration::from_secs(c.timeout),
             keep: c.keep,
             display_mode: c.display_mode,
+            boot_mode: c.boot_mode,
             json: cli.json,
             vnc_spec: c.vnc,
             vnc_ws: c.vnc_ws,
@@ -1140,6 +1199,59 @@ fn dispatch(cli: Cli) -> Result<()> {
             commands::version(cli.json);
             Ok(())
         }
+        Some(Cmd::App(a)) => {
+            let argv: Vec<String> = match a.action {
+                AppAction::New { dir, id } => vec![
+                    "--new".to_string(),
+                    dir.to_string_lossy().into_owned(),
+                    "--id".to_string(),
+                    id,
+                ],
+                AppAction::Check { bap } => vec![
+                    "--check".to_string(),
+                    bap.to_string_lossy().into_owned(),
+                ],
+                AppAction::Pack { out, stage_dir } => vec![
+                    out.to_string_lossy().into_owned(),
+                    stage_dir.to_string_lossy().into_owned(),
+                ],
+            };
+            if cli.json {
+                match mkapp::json::json_main_dispatch(&argv) {
+                    Some((text, 0)) => {
+                        println!("{text}");
+                        Ok(())
+                    }
+                    Some((text, code)) => {
+                        println!("{text}");
+                        Err(BerryError::new(code as i32, "mkapp rejected"))
+                    }
+                    None => Err(BerryError::new(2, "invalid berry app arguments")),
+                }
+            } else {
+                match argv.as_slice() {
+                    [flag, dir, id_flag, id] if flag == "--new" && id_flag == "--id" => {
+                        let summary = mkapp::new::do_new(dir, id)
+                            .map_err(|e| BerryError::new(1, e.message))?;
+                        println!("{}", summary.line());
+                        Ok(())
+                    }
+                    [flag, bap] if flag == "--check" => {
+                        let summary = mkapp::check::check_bap(bap)
+                            .map_err(|e| BerryError::new(1, e.message))?;
+                        println!("{}", summary.line(bap));
+                        Ok(())
+                    }
+                    [out, stage] => {
+                        let summary = mkapp::build::build(out, stage)
+                            .map_err(|e| BerryError::new(1, e.message))?;
+                        println!("{}", summary.line());
+                        Ok(())
+                    }
+                    _ => Err(BerryError::new(2, "invalid berry app arguments")),
+                }
+            }
+        }
         Some(Cmd::Home) => {
             // 单源出口：run 目录/数据盘/vars 持久位的根（BERRY_HOME 覆写
             // 与 Windows LOCALAPPDATA 分支只活在这里——justfile 勿再复制）。
@@ -1171,6 +1283,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 timeout: Duration::from_secs(timeout),
                 keep: std::env::var_os("BERRY_SHELL_KEEP").is_some(),
                 display_mode: None,
+                boot_mode: None,
                 json: false,
                 vnc_spec: None,
                 vnc_ws: None,
@@ -1210,6 +1323,46 @@ mod tests {
             let e = parse_scale(bad).unwrap_err();
             assert_eq!(e.code, 2, "bad={bad:?}");
             assert!(e.hint.unwrap_or_default().contains("fit | 1 | 2"), "bad={bad:?}");
+        }
+    }
+
+    #[test]
+    fn cli_parses_berry_app_subcommands() {
+        let cli = Cli::try_parse_from(["berry", "--json", "app", "new", "/tmp/demo", "--id", "DEMO"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(cli.cmd, Some(Cmd::App(AppCmd { action: AppAction::New { .. } }))));
+
+        let cli2 = Cli::try_parse_from(["berry", "app", "check", "/tmp/DEMO.bap"]).unwrap();
+        assert!(matches!(cli2.cmd, Some(Cmd::App(AppCmd { action: AppAction::Check { .. } }))));
+
+        let cli3 = Cli::try_parse_from(["berry", "app", "pack", "/tmp/DEMO.bap", "/tmp/stage"]).unwrap();
+        assert!(matches!(cli3.cmd, Some(Cmd::App(AppCmd { action: AppAction::Pack { .. } }))));
+    }
+
+    #[test]
+    fn cli_parses_inspect_subcommand() {
+        let cli = Cli::try_parse_from([
+            "berry", "--json", "inspect", "--run", "demo-run", "--tail", "20", "--filter", "window",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        match cli.cmd {
+            Some(Cmd::Inspect(c)) => {
+                assert_eq!(c.run.as_deref(), Some("demo-run"));
+                assert_eq!(c.tail, 20);
+                assert_eq!(c.filter.as_deref(), Some("window"));
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        let def = Cli::try_parse_from(["berry", "inspect"]).unwrap();
+        match def.cmd {
+            Some(Cmd::Inspect(c)) => {
+                assert!(c.run.is_none());
+                assert_eq!(c.tail, 50);
+                assert!(c.filter.is_none());
+            }
+            other => panic!("unexpected cmd: {other:?}"),
         }
     }
 }

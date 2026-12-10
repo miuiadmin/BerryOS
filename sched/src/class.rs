@@ -2,8 +2,85 @@
 
 use crate::runqueue::{Runqueue, Topo};
 use crate::task::{Task, TaskState};
+use berry_clfface as clf;
 use berry_hal_aarch64 as hal;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// **PM 全局 UClamp 下限**（Wave 2CZ，CP-10 剩余件：uclamp 内核写通道）。
+///
+/// 语义：
+/// - 0 = 无全局提频（现行为零漂移）；
+/// - 1..=1024 = 全局 UClamp 下限——所有任务的
+///   [`Task::effective_uclamp_min`] 都与它取 `max`，再受各自
+///   `uclamp_max` 钳位；
+/// - 写点 = `power_uclamp_commit`（0x66，PM 服务自持 Process
+///   `RIGHT_MANAGE`）；读点 = 任务出选/需求计算热路径。
+///
+/// **不覆盖 per-task `uclamp_max`**——后台 / 维护档的上限钳位不被全局
+/// 提频破坏（提频只可能更省电时省电，爆发时爆发——**不能**把后台任务
+/// 推到非背景频段）。
+static UCLAMP_FLOOR: AtomicU32 = AtomicU32::new(0);
+
+/// 写入全局 UClamp 下限（内核侧唯一写点；`v > 1024` 钳到 1024）。
+#[inline]
+pub fn set_uclamp_floor(v: u32) {
+    UCLAMP_FLOOR.store(v.min(1024), Ordering::Release);
+}
+
+/// 读取全局 UClamp 下限（0 = 无提频）。
+#[inline]
+pub fn uclamp_floor() -> u32 {
+    UCLAMP_FLOOR.load(Ordering::Acquire).min(1024)
+}
+
+/// **CP-13 v3 首刀：UNSPECIFIED intent 运行期定档**（`Fair::tick` 消费点）。
+///
+/// 语义：
+/// - 只在 `intent_declared == INTENT_UNSPECIFIED` 时出手（显式声明/消息
+///   借入已定档者不碰——错只错一档的保守入口）；
+/// - 样本不足（wakes/switches < 8）零动作；
+/// - 定档后 `intent_declared` 与 `intent_effective` 同步刷新
+///   （`effective` 取「分类结果 / 现值」的较小档——现值已是更低档
+///   〔更高优先级〕时不覆写），并立即重导 UClamp 区间；
+/// - **在环改档须重登密度账本**（`Runqueue::density_reclass`——
+///   link/unlink 的入/出账按档位消歧，改档不重登 = 账本下溢回绕；
+///   off-ring 样本零重登——ktest LOADGEN 的空环打底 tick 先例）。
+#[inline]
+fn classify_unspecified_tick(t: &mut Task, rq: &mut Runqueue) {
+    if t.intent_declared != crate::intent::INTENT_UNSPECIFIED {
+        return;
+    }
+    let wakes = t.wakes.load(Ordering::Relaxed);
+    let switches = t.switches.load(Ordering::Relaxed);
+    let intent = clf::classify(wakes, switches);
+    if intent == crate::intent::INTENT_UNSPECIFIED {
+        return;
+    }
+    let in_ring = t.rq_prev.get().is_some();
+    let before = band_of(t);
+    t.intent_declared = intent;
+    t.intent_effective = if t.intent_effective == crate::intent::INTENT_UNSPECIFIED {
+        intent
+    } else {
+        intent.min(t.intent_effective)
+    };
+    let after = band_of(t);
+    if in_ring && before != after {
+        rq.density_reclass(before, after);
+    }
+    crate::intent::apply_uclamp(t, t.intent_effective);
+}
+
+/// 任务的现役带 id（`class_of_task` 单源派生；unit = 0）——
+/// `classify_unspecified_tick` 的密度重登前后读带臂。
+#[inline]
+fn band_of(t: &Task) -> u8 {
+    match class_of_task(t) {
+        TaskClass::Band(fb) => fb.band_id,
+        TaskClass::Unit => 0,
+    }
+}
 
 /// 调度策略接口（**冻结**——签名一字不改，见 `调度器设计.md` §3.2 / plan）。
 ///
@@ -30,6 +107,21 @@ pub trait SchedClass {
 /// S-2 前置件 2（A11）起这是**回落位**：本核 SmpCpu.last_vct（TPIDR_EL1
 /// 寻址）才是主位——`cpu0_init` 前防御窗（RR.tick 实际不可达）走本 static。
 static mut LAST_VCT: u64 = 0;
+
+/// 把 tick 记账基准（[`LAST_VCT`] 或本核 `SmpCpu.last_vct` 槽）写成本刻读数——只写
+/// 基准、不记账、不碰任务。给手驱样本打底：样本入环之后、第一拍之前调用一次，首拍的
+/// delta 就从样本自己的读数起算；不打底时首拍的 delta 从更早的样本或别的测试留下的
+/// 读数起算，样本量出的「本拍墙钟」窗口盖不住那一段。调用语境 = 屏蔽窗内的单线程
+/// 手驱（ktest）；运行期的基准只由 `TaskClass::tick` 写。
+pub fn prime_tick_base(now: u64) {
+    // SAFETY: 与 `TaskClass::tick` 同一写面（本核独占写）；调用方在屏蔽窗内、驱动样本之前。
+    unsafe {
+        match hal::smp::last_vct_slot() {
+            Some(p) => p.write_volatile(now),
+            None => (&raw mut LAST_VCT).write_volatile(now),
+        }
+    };
+}
 
 /// 简单轮转调度类（G0/G1 默认）。侵入式环形 FIFO 游标 + 固定时间片。
 ///
@@ -76,8 +168,8 @@ pub type RoundRobin = Fair;
 // ——本 crate 只 aarch64 可编，预算语义回归面此前 host 不可达）；此处
 // 消费即唯一事实源（wqmatch/iprofile 同款纪律）。
 use berry_sliceface::{
-    fair_rearm_vd, period_due, replenish as replenish_budget, slice_virtual as slice_virtual_of,
-    tick_account, throttle_admissible, DeadlineState, SCALE,
+    fair_rearm_vd, period_due, replenish as replenish_budget, replenish_cbs,
+    slice_virtual as slice_virtual_of, tick_account, throttle_admissible, DeadlineState, SCALE,
 };
 // W3-Q11：deadline 带优先级常量单源 berry-sliceface——本模块 re-export
 // （lib.rs `pub use class::PRIO_DEADLINE` 消费链不变，band.rs 同）。
@@ -101,25 +193,31 @@ fn slice_virtual(t: &Task) -> u64 {
     slice_virtual_of(hal::timer::slice_cycles(), t.prio_effective)
 }
 
-/// ns → CNTVCT 周期数（M4 并线：带参数 ns → 账面周期数的唯一换算点
-/// ——`hal::timer::ticks_to_ns` 的逆式，u128 中间积防溢；freq==0 → 0
-/// 防御面 = 配额/期长 0 = 不武装，方向安全）。
+/// ns → CNTVCT 周期数（Wave 2M：u128 饱和钳位至 `u64::MAX`，杜绝极大 `ns` 截断回绕）。
 fn ns_to_cycles(ns: u64) -> u64 {
     let f = hal::timer::cntfrq() as u128;
     if f == 0 {
         return 0;
     }
-    ((ns as u128) * f / 1_000_000_000) as u64
+    (((ns as u128) * f) / 1_000_000_000).min(u64::MAX as u128) as u64
 }
 
-/// 带权重直入的虚拟片（`slice_virtual` 的 raw-weight 形——M4 并线）：
-/// `weight_of_prio` 域 [SCALE, CAP]（基线 1024 起）表达不了带包络中
-/// <1024 的下档权重（utility 64..512 / interactive 低界 256），故按
-/// **同一数学**（`grant × SCALE / weight`、整除取整抬 1、u128 中间积）
-/// 直算。律漂移由 ktest `BANDM4` M4G 数值断言（`vd−vr == grant×SCALE/w`
-/// 在 w 整除 SCALE 时整数精确）钉住。
+/// 带权重直入的虚拟片（Wave 2M：2 的幂权重走位移快路径，省去 128 位软除法 `__udivti3`）。
 fn slice_virtual_weight(grant: u64, weight: u32) -> u64 {
-    let s = grant as u128 * SCALE as u128 / (weight.max(1) as u128);
+    let w = weight.max(1);
+    if w == SCALE as u32 {
+        return grant.max(1);
+    }
+    if w.is_power_of_two() {
+        let shift = w.trailing_zeros();
+        let res = if shift <= 10 {
+            grant.saturating_mul(1u64 << (10 - shift))
+        } else {
+            grant >> (shift - 10)
+        };
+        return res.max(1);
+    }
+    let s = grant as u128 * SCALE as u128 / (w as u128);
     (s as u64).max(1)
 }
 
@@ -146,19 +244,299 @@ fn peek_tick_delta_at(now: u64) -> u64 {
     }
 }
 
-/// 环上平均虚拟时间（EEVDF 的 V 的工程近似；**O(1)**——S2b+ 从全环扫描改
-/// `Runqueue` 增量账本直除：`sum_vruntime / len`，pick_next 热路径少一圈
-/// O(n)。账点 = link_back/unlink（结构原语层，steal 直调 unlink 也入账）+
-/// 本类 `tick` 随 vdelta 入账（在环门控）；一致性执法 = `ring_check` 走查
-/// 对账。空环 None 语义与旧扫描 `head()?` 同义（len==0 ⟺ head==None）；
-/// 商与旧 u128 累加路径逐位一致（账本不溢出前提——界析见
-/// `Runqueue::sum_vruntime` 字段注）。
+/// 环上活跃公平任务的平均虚拟时间（NEW-P0-2，Scheduler v2.0 Wave 0）：
+/// 排除冻结（[`crate::task::HELD_FROZEN`]）与 deadline（[`is_deadline`]）任务，
+/// 防止冻结任务的滞后 `vruntime` 或高权 deadline 任务的低速 `vruntime` 拉低
+/// 公平基准、破坏活跃公平任务的 EEVDF eligibility 及新入环/解冻 lag=0 屏障。
+///
+/// `Runqueue::sum_vruntime` 增量账本原样保持不变，确保 `ring_check` 全环对账
+/// 不变式零扰动；当环上无活跃公平任务（全冻结或全 deadline）时回落
+/// `rq.vruntime_sum() / n`（空环仍返 `None`）。
 fn avg_vruntime(rq: &Runqueue) -> Option<u64> {
     let n = rq.len();
     if n == 0 {
         return None;
     }
-    Some(rq.vruntime_sum() / n as u64)
+    let Some(h) = rq.head() else {
+        return None;
+    };
+    // SAFETY: 环上任务均调度器拥有且在环；调用侧在 RQ 锁窗或屏蔽窗内
+    // （enqueue / scan_with_eff / thaw），走查期间无并发出/入环。
+    let (sum, cnt) = unsafe {
+        let mut s: u128 = 0;
+        let mut c: u64 = 0;
+        let mut cur = h;
+        loop {
+            let p = cur.as_ptr();
+            if (*p).held_locks & crate::task::HELD_FROZEN == 0 && !is_deadline(&*p) {
+                s += (*p).vruntime as u128;
+                c += 1;
+            }
+            cur = (*p).rq_next.get().expect("avg_vruntime: 环上节点必有 next");
+            if cur == h {
+                break;
+            }
+        }
+        (s, c)
+    };
+    if cnt > 0 {
+        Some((sum / cnt as u128) as u64)
+    } else {
+        Some(rq.vruntime_sum() / n as u64)
+    }
+}
+
+/// 供 `sched.rs`（如单核 `idle_loop` 的 `has_eligible_on_rq`）在出选前
+/// 触发同源 deadline 解限扫描。
+///
+/// # Safety
+/// 同 [`lazy_unthrottle_deadlines`]：rq 环节点有效、调用侧屏蔽窗内。
+pub(crate) unsafe fn lazy_unthrottle_deadlines_of(rq: &Runqueue) {
+    lazy_unthrottle_deadlines(rq)
+}
+
+/// Scheduler v2.0 运行态异构/微架构信号更新（零分配、纯整数、IRQ 热路径安全）：
+///
+/// 1. AMUv1 免陷入微架构采样（QEMU A72 AMU=0 恒返 `None`，零陷入）；
+/// 2. 结合 `cpu_capacity` / `cpu_effective_capacity`（热降频扣除）与 `cpu_freq_scale`
+///    计算运行尺度 `scale = berry_peltface::run_scale_thermal_once(cap_orig, freq_scale)`
+///    ——热压力由频率帽派生，同一份降频只折一次；
+/// 3. 推进任务三路融合需求 `t.util.on_running(now_ns, scale)`；
+/// 4. 判定算力适配与连续失配防抖，触发/清除 `t.misfit_up`。
+///
+/// 返回 `scale`（`0..=1024`，QEMU 对称满频缺省恒为 `1024`），供调用方按容量/频率缩放
+/// 记账周期增量。
+#[inline]
+fn update_v2_signals(t: &mut Task, cpu: usize, _delta_vct: u64, now_vct: u64) -> u32 {
+    if let Some(sample) = hal::amu::read_sample() {
+        if t.amu_last.core_cycles != 0 {
+            let d_core = sample.core_cycles.wrapping_sub(t.amu_last.core_cycles);
+            let d_inst = sample.inst_retired.wrapping_sub(t.amu_last.inst_retired);
+            let d_stall = sample
+                .mem_stall_cycles
+                .wrapping_sub(t.amu_last.mem_stall_cycles);
+            t.microarch.update(d_core, d_inst, d_stall);
+        }
+        t.amu_last = sample;
+    }
+
+    let cap_orig = hal::smp::cpu_capacity(cpu as u32);
+    let cap_eff = hal::smp::cpu_effective_capacity(cpu as u32);
+    let freq_scale = hal::smp::cpu_freq_scale(cpu as u32);
+    // Wave 2AF：热压力由 DVFS 热频率帽派生，同一份降频已体现在
+    // freq_scale；运行记账只折一次（cap_eff 仍用于下面的适配判定）。
+    let scale = berry_peltface::run_scale_thermal_once(cap_orig, freq_scale);
+
+    let now_ns = hal::timer::ticks_to_ns(now_vct);
+    t.util.on_running(now_ns, scale);
+
+    // 账本只数在环的带标记任务。翻标记时任务可能已经离环——`block_current` 先摘环、
+    // 后结算：离环之后置起的标记，等下次入环由 `link_back` 入账；离环之后清掉的标记，
+    // 摘环那一刻已经出过账。两种情形这里都不再动账本，否则差一，integrity_check 随后 panic。
+    let on_ring = t.rq_prev.get().is_some();
+    let fits = berry_peltface::fits_capacity(t.effective_demand(), cap_eff);
+    if !fits && cap_eff < 1024 {
+        if t.fit_streak.observe(false)
+            && !t.misfit_up.swap(true, Ordering::Release)
+            && on_ring
+        {
+            crate::sched::misfit_count_add(cpu, 1);
+        }
+    } else {
+        t.fit_streak.observe(true);
+        if t.misfit_up.swap(false, Ordering::Relaxed) && on_ring {
+            crate::sched::misfit_count_add(cpu, -1);
+        }
+    }
+
+    scale
+}
+
+/// Scheduler v2.1 运行态热路径记账（`Fair::tick` 与 `account_switch_out` 共用单源）：
+/// 1. 物理 CPU 能耗归因（μJ）累加至全局/层级账本与 `Task::energy_uj`；
+/// 2. 快路径 Schedutil + OSPM 2026 Uncore DSU 调频评估（QEMU 对称无帽缺省零漂移）；
+/// 3. 活跃 `FrameToken` 跨代句柄预算扣减与越期/耗尽/失配自动剥离（归回 `FRAME_TOKEN_NONE`）。
+#[inline]
+fn account_v21_running(t: &mut Task, cpu: usize, delta: u64, now: u64) {
+    let demand = t.effective_demand();
+    let uclamp_min = t.effective_uclamp_min();
+    let uj = crate::dvfs::account_energy_uj(cpu, delta, hal::timer::cntfrq(), demand);
+    if uj > 0 {
+        t.energy_uj.fetch_add(uj, Ordering::Relaxed);
+    }
+    crate::dvfs::dvfs_evaluate_cpu(
+        cpu,
+        demand,
+        uclamp_min,
+        t.uclamp_max,
+        t.microarch.mem_stall_q10(),
+    );
+    let handle = t.frame_token_handle.load(Ordering::Relaxed);
+    if handle != crate::frame_token::FRAME_TOKEN_NONE {
+        let delta_ns = hal::timer::ticks_to_ns(delta);
+        let now_ns = hal::timer::ticks_to_ns(now);
+        match crate::frame_token::account_handle(handle, delta_ns, now_ns) {
+            crate::frame_token::AccountResult::Active => {}
+            crate::frame_token::AccountResult::Revoked
+            | crate::frame_token::AccountResult::Stale => {
+                let _ = t.frame_token_handle.compare_exchange(
+                    handle,
+                    crate::frame_token::FRAME_TOKEN_NONE,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            }
+        }
+    }
+}
+
+/// 切换离核 v2 钩点：停止 `prev` 的 PELT/WALT 运行计账并清空 AMU 基准快照，
+/// 防止就绪排队时长被误计为 CPU 占用或跨任务/跨核污染 AMUv1 差值。
+#[inline]
+pub(crate) fn note_switch_out_v2(prev: &mut Task, cpu: usize, now_vct: u64) {
+    if crate::sched::is_idle(prev) {
+        return;
+    }
+    if let Some(sample) = hal::amu::read_sample() {
+        if prev.amu_last.core_cycles != 0 {
+            let d_core = sample.core_cycles.wrapping_sub(prev.amu_last.core_cycles);
+            let d_inst = sample.inst_retired.wrapping_sub(prev.amu_last.inst_retired);
+            let d_stall = sample
+                .mem_stall_cycles
+                .wrapping_sub(prev.amu_last.mem_stall_cycles);
+            prev.microarch.update(d_core, d_inst, d_stall);
+        }
+    }
+    prev.amu_last = hal::amu::AmuSample::default();
+    let cap_orig = hal::smp::cpu_capacity(cpu as u32);
+    // Wave 2AF：热限频只折一次——频率尺度已含降频量。
+    let scale = berry_peltface::run_scale_thermal_once(
+        cap_orig,
+        hal::smp::cpu_freq_scale(cpu as u32),
+    );
+    prev.util.on_preempt(hal::timer::ticks_to_ns(now_vct), scale);
+}
+
+/// 切换上核 v2 钩点：重新快照当前核 AMUv1 计数器、启动 `next` 的 PELT/WALT 运行段，
+/// 并立即把本任务的夹紧后需求发布给快路径 DVFS——不等下一次 tick/切出。
+#[inline]
+pub(crate) fn note_switch_in_v2(next: &mut Task, cpu: usize, now_vct: u64) {
+    if crate::sched::is_idle(next) {
+        return;
+    }
+    next.amu_last = hal::amu::read_sample().unwrap_or_default();
+    let cap_orig = hal::smp::cpu_capacity(cpu as u32);
+    // Wave 2AF：热限频只折一次——频率尺度已含降频量。
+    let scale = berry_peltface::run_scale_thermal_once(
+        cap_orig,
+        hal::smp::cpu_freq_scale(cpu as u32),
+    );
+    next.util.on_running(hal::timer::ticks_to_ns(now_vct), scale);
+
+    // Wave 2AQ：短突发不等 tick——切换上核即刻刷新本域频率/热压/DSU。
+    // `effective_demand()` 与 `account_v21_running` 同源，保证 tick/switch-out
+    // 与 switch-in 三点读数一致。
+    let demand = next.effective_demand();
+    let uclamp_min = next.effective_uclamp_min();
+    crate::dvfs::dvfs_evaluate_cpu(
+        cpu,
+        demand,
+        uclamp_min,
+        next.uclamp_max,
+        next.microarch.mem_stall_q10(),
+    );
+}
+
+/// 按运行尺度 `scale` 缩放记账周期增量：`scale == 1024`（QEMU 对称缺省）或 `delta == 0`
+/// 原样返回 `delta`（零漂移）；异构小核或 DVFS/热降频核（`scale < 1024`）按
+/// `(delta * scale / 1024).max(1)` 折算不变算力消耗。
+#[inline]
+fn scale_delta_for_tick(delta: u64, scale: u32) -> u64 {
+    if delta == 0 || scale >= 1024 {
+        delta
+    } else {
+        ((delta as u128 * scale as u128) / 1024).max(1) as u64
+    }
+}
+
+/// deadline 预算片的扣减口径：`dl_grant` 命中（带预算 deadline）时用原始
+/// CNTVCT 周期——预算是墙钟契约，不随核容量/频率缩水；其余任务沿用
+/// [`scale_delta_for_tick`] 的不变算力缩放口径（fair 片长/vruntime 同源）。
+#[inline]
+fn slice_delta_for_task(t: &Task, delta: u64, scale: u32) -> u64 {
+    if dl_grant(t.prio_effective, t.preempt_threshold).is_some() {
+        delta
+    } else {
+        scale_delta_for_tick(delta, scale)
+    }
+}
+
+/// S18 切出记账结算（Scheduler v2.0 Wave 0）：协作让出（`yield_now`）与阻塞
+/// 切走（`block_current`）时把自上次 `last_vct` 以来消耗的周期结算到切出任务
+/// `t` 身上并推进本核 `last_vct = now`，避免协作短跑者逃账或把自身已跑周期
+/// 错算给下一任务。
+///
+/// 仅更新 `last_vct`、`slice_left`、`vruntime`（在环时同步 `rq.vruntime_add`
+/// 维持 `ring_check` 精确守恒）、`util_accumulate` 与 `util_tick_window`；
+/// 不触发 tick-only 副作用（不重臂 VD、不置 `HELD_THROTTLE`、不扫带限流）。
+/// `IDLE_TASK` 仅推进 `last_vct` 并翻窗，不累计运行时间与 `vruntime`。
+pub(crate) fn account_switch_out(t: &mut Task, rq: &mut Runqueue) {
+    let now = hal::timer::cntvct();
+    // SAFETY: 调用侧在 IRQ 屏蔽窗内（yield_now / block_current 包络）；
+    // per-CPU last_vct 槽与 Fair::tick 同写面（本核独占写）。
+    let delta = unsafe {
+        match hal::smp::last_vct_slot() {
+            Some(p) => {
+                let last = p.read_volatile();
+                p.write_volatile(now);
+                hal::timer::vct_delta(now, last)
+            }
+            None => {
+                let last = (&raw const LAST_VCT).read_volatile();
+                (&raw mut LAST_VCT).write_volatile(now);
+                hal::timer::vct_delta(now, last)
+            }
+        }
+    };
+    let cpu = hal::smp::cpu_id();
+    if !crate::sched::is_idle(t) {
+        let scale = update_v2_signals(t, cpu, delta, now);
+        account_v21_running(t, cpu, delta, now);
+        let acct_delta = scale_delta_for_tick(delta, scale);
+        let slice_delta = slice_delta_for_task(t, delta, scale);
+        let (slice, vrt, _vdelta) = tick_account(
+            t.slice_left,
+            t.vruntime,
+            slice_delta,
+            acct_delta,
+            t.prio_effective,
+        );
+        let vdelta_applied = vrt.saturating_sub(t.vruntime);
+        t.slice_left = slice;
+        t.vruntime = vrt;
+        // Σvruntime 账本同步：仅在环任务入账，保持 ring_check 精确守恒。
+        if t.rq_prev.get().is_some() && vdelta_applied != 0 {
+            rq.vruntime_add(vdelta_applied);
+        }
+        crate::util::util_accumulate(cpu, delta);
+        // S18 闭环：切出结算同时计入带预算/带运行时长与 deadline 预算限流，
+        // 防止通过片内高频 yield/block 绕过 FairBand 配额或 CBS 预算执法。
+        if let TaskClass::Band(fb) = class_of_task(t) {
+            crate::stats::note_runtime(fb.band_id, delta);
+            if fb.consume(delta, now) {
+                fb.throttle_all(rq);
+            }
+        }
+        if throttle_admissible(
+            t.prio_effective,
+            t.preempt_threshold,
+            t.slice_left,
+            t.held_locks & crate::task::HELD_THROTTLE != 0,
+        ) {
+            t.held_locks |= crate::task::HELD_THROTTLE;
+        }
+    }
+    crate::util::util_tick_window(cpu, now);
 }
 
 /// S5-c lazy unthrottle：扫环上被冻结的 deadline 任务——`cntvct() ≥ vdeadline`
@@ -218,8 +596,10 @@ fn dl_refill(t: &mut Task, now: u64) {
     if !period_due(now, &st) {
         return;
     }
-    let (vd, sl) = replenish_budget(now, &st);
-    t.vdeadline = vd;
+    let (_vd, sl) = replenish_budget(now, &st);
+    // CBS postponement（Scheduler v2.0 Wave 0）：逾期 ≥1 整期时重锚为
+    // now + period，防止长睡/冻结后的 deadline 任务连续突发多期。
+    t.vdeadline = replenish_cbs(now, st.vdeadline, st.period);
     t.slice_left = sl;
 }
 
@@ -244,6 +624,15 @@ impl SchedClass for Fair {
     fn dequeue(&self, t: &mut Task, rq: &mut Runqueue) {
         // SAFETY: t 在本 runqueue 上（或已 Exited——unlink 幂等）。
         unsafe { rq.unlink(NonNull::from(&mut *t)) };
+        let handle = t
+            .frame_token_handle
+            .swap(crate::frame_token::FRAME_TOKEN_NONE, Ordering::AcqRel);
+        if handle != crate::frame_token::FRAME_TOKEN_NONE {
+            let _ = crate::frame_token::revoke_handle(
+                handle,
+                hal::timer::ticks_to_ns(hal::timer::cntvct()),
+            );
+        }
         t.state = TaskState::Exited;
     }
 
@@ -261,7 +650,7 @@ impl SchedClass for Fair {
         // AI 策略注入留桩（3-4c）：出选后查表——未绑/空表零写入，与接口
         // 缺席逐位等价；4-3a 起注入的权重真消费（写 prio_effective，带内
         // EEVDF 的 weight_of 下一轮读它）。
-        crate::policy::apply(t);
+        crate::policy::apply(t, Some(rq));
         Some(t)
     }
 
@@ -286,12 +675,36 @@ impl SchedClass for Fair {
                 }
             }
         };
+        let cpu = hal::smp::cpu_id();
+        let is_idle = crate::sched::is_idle(t);
+        let scale = if !is_idle {
+            let s = update_v2_signals(t, cpu, delta, now);
+            account_v21_running(t, cpu, delta, now);
+            // CP-13 v3 首刀：UNSPECIFIED intent 运行期定档（wakes/switches
+            // 密度比——QEMU 可靠的第一级特征；显式定档者零动作）。
+            classify_unspecified_tick(t, rq);
+            if is_deadline(t) {
+                let now_ns = hal::timer::ticks_to_ns(now);
+                let _ = rq.dl_server_tick(rq.has_fair_waiting(), 0, now_ns);
+            } else if rq.dl_server_active() {
+                let delta_ns = hal::timer::ticks_to_ns(delta);
+                let now_ns = hal::timer::ticks_to_ns(now);
+                let _ = rq.dl_server_tick(true, delta_ns, now_ns);
+            }
+            s
+        } else {
+            crate::dvfs::dvfs_cpu_idle(cpu);
+            1024
+        };
+        let acct_delta = scale_delta_for_tick(delta, scale);
+        let slice_delta = slice_delta_for_task(t, delta, scale);
         // W3-Q11：tick 记账一步单源 berry-sliceface（饱和递减 + vdelta
         // 缩权累加，host 钉板 tick_account_law）。
         let (slice, vrt, vdelta) = tick_account(
             t.slice_left,
             t.vruntime,
-            delta,
+            slice_delta,
+            acct_delta,
             t.prio_effective,
         );
         t.slice_left = slice;
@@ -311,8 +724,7 @@ impl SchedClass for Fair {
         // 时间）；窗口翻转两态都查（idle tick 翻窗 → 空窗折叠低 util，
         // EWMA 随空闲衰减）。Relaxed 原子零锁——统计信号无序角色，IRQ 热
         // 路径零额外屏障。
-        let cpu = hal::smp::cpu_id();
-        if !crate::sched::is_idle(t) {
+        if !is_idle {
             crate::util::util_accumulate(cpu, delta);
         }
         crate::util::util_tick_window(cpu, now);
@@ -344,16 +756,21 @@ impl SchedClass for Fair {
 // ---- pick 出选排除参数（S-2b 起源；S-3b 步 b-1 退役改形）----
 //
 // 原双臂过滤器（user_only + my_cur）的 user_only 臂由**放置路由纯度替代**
-// （子案 §9.6/F8）：per-CPU 队列 + `place()` ①使内核任务结构性只入 CPU0 队
-// ——CPU1 队列恒无内核任务，副核无需按 pinned 过滤。保留的排除语义 =
+// （子案 §9.6/F8）：per-CPU 队列 + `place()` ①③使无表内核任务与不可铺核的
+// 任务只入 CPU0 队（入环位 `enqueue_with_kick` 的结构断言守这两类）——CPU1
+// 队列恒无无表内核任务；带表的内核任务可铺核，上得了 CPU1，与用户任务同列
+// （`pinned == 0` 只在放置时回 CPU0，可铺核的带表任务照样会被偷到 CPU1）。
+// 副核无需按 pinned 过滤。保留的排除语义 =
 // Running-elsewhere 臂：pick 选中后任务仍留环（FIFO 环只推进游标，直到
 // block/exit 才离环），环上恰有「正在跑」的本核 cur——扫描须跳过（my_cur
 // 自豁免指针；park 派发态传 null：park 上下文非调度语义 Task，park 态环上
 // 无 Running 残留，null = 全跳 Running 行为等价）。
 
-/// 出选资格（S-3b 单臂形 + 1.1/S3 冻结位）：非 Running（或 Running 但正是
-/// `my_cur`），且未被冻结。冻结任务留在环上但永不出选——thaw 后恢复。
-/// W3-Q12 起判定律单源 `berry_ringface::eligible`（host 钉板——逐位/双臂
+/// 出选资格（S-3b 单臂形 + 1.1/S3 冻结位 + 延杀位）：非 Running（或 Running
+/// 但正是 `my_cur`），未被冻结/限流，且不带延杀待办。冻结任务留在环上但
+/// 永不出选——thaw 后恢复；带延杀标记的任务同样不出选——归属核的闲窗收割
+/// （多核延杀刀：带标者上核只会白跑一个片，N 枚就是 N 个片）。
+/// W3-Q12 起判定律单源 `berry_ringface::eligible`（host 钉板——逐位/三臂
 /// 独立 AND/自豁免面全测）；此处纯投影 + 转发，零第二实现。
 #[inline]
 pub(crate) fn eligible(my_cur: *mut Task, t: *const Task) -> bool {
@@ -371,10 +788,23 @@ fn ring_desc(t: &Task) -> berry_ringface::TaskDesc {
         prio_effective: t.prio_effective,
         vruntime: t.vruntime,
         vdeadline: t.vdeadline,
+        kill_pending: t.kill.is_pending(),
     }
 }
 
 impl Fair {
+    /// 环上活跃公平任务的平均虚拟时间（供 `sched.rs` 解冻 lag=0 屏障消费）。
+    #[inline]
+    pub(crate) fn avg_vruntime_of(rq: &Runqueue) -> Option<u64> {
+        avg_vruntime(rq)
+    }
+
+    /// 任务虚拟片长（供 `sched.rs` 解冻后重算 `vdeadline` 消费，与 `Fair::enqueue` 同源）。
+    #[inline]
+    pub(crate) fn slice_virtual_of_task(t: &Task) -> u64 {
+        slice_virtual(t)
+    }
+
     /// yield 片归还（moss `yield_slice` 语义的 BerryOS 形态）——让出者不得带
     /// 未耗虚拟优势回场，提案 2026-11-08，SMP 前单核窗内安全；双任务真让出
     /// 补刀（同日）：从「抬到 avg」强化为「抬到**环上 vruntime max**」。
@@ -444,7 +874,7 @@ impl Fair {
         // SAFETY: scan_filtered 契约（KERN_LOCK 窗内、节点在环）。
         unsafe { rq.advance_past(chosen) };
         let t = unsafe { &mut *chosen.as_ptr() };
-        crate::policy::apply(t);
+        crate::policy::apply(t, Some(rq));
         // OBS-01（06 号 §5 观测维补面）：出选记账——intent 全档 + 带任务
         // per-band（生产出选两口 = 本函数 + `pick_next_if_above`，两口均
         // note_pick；`SchedClass::pick_next` 是 ktest 直调面不经此）。
@@ -500,7 +930,7 @@ impl Fair {
         // 节点在环）。
         unsafe { rq.advance_past(chosen) };
         let t = unsafe { &mut *chosen.as_ptr() };
-        crate::policy::apply(t);
+        crate::policy::apply(t, Some(rq));
         crate::stats::note_pick(t);
         Some(t)
     }
@@ -700,19 +1130,23 @@ impl FairBand {
     /// 被误越线（ktest M4G 实测抓到——6 次假越线）；有本律则该类带任何
     /// 记账粒度下恒不越线。返 true = 本期**首**越线（调用方随后
     /// [`Self::throttle_all`]——记账与环执法分两步，同 `band::consume`
-    /// 契约）。判定律/原子账单源 `band::consume`（此处只携参 + 剪辑）。
+    /// 契约）。
+    ///
+    /// **期界判断与记账在同一次票锁临界区内**（2026-12-10）：整段委托
+    /// [`crate::band::consume_in_period`]。原形是锁外两步——
+    /// `band::state()` 读快照 → 剪辑 → `band::consume()` 锁内记账；对核
+    /// 翻期（`sched::tick` 的 `band_period_sweep` / 他核的
+    /// [`Self::period_check`]）插在剪辑与记账之间时，按旧期界剪出来的量
+    /// 落进刚清零的新期账——quota < period 的带（效用 20ms/50ms、后台
+    /// 40ms/250ms）新期一开就误限流，白等到下一次翻期。现形下翻期在前则
+    /// 剪辑按新期起点重算（旧期那一段不记——终态同「记账在前、翻期随后
+    /// 清账」），记账在前则随后的翻期清账：任意次序下新期账只含新期周期。
+    /// 无交错时的数与原形逐位相同（`berry-bandface` host 对拍）。
     pub fn consume(&self, delta: u64, now: u64) -> bool {
         if !self.arm(now) {
             return false;
         }
-        let credited = match crate::band::state(self.band_id) {
-            Some(s) if s.period > 0 => {
-                let in_period = now.saturating_sub(s.deadline.saturating_sub(s.period));
-                delta.min(in_period)
-            }
-            _ => delta,
-        };
-        crate::band::consume(self.band_id, credited)
+        crate::band::consume_in_period(self.band_id, delta, now)
     }
 
     /// 带翻期判（四 API·period_check）：到期判 = **本带
@@ -812,8 +1246,10 @@ impl FairBand {
 /// （`enqueue_with_kick`〔spawn+唤醒〕/偷取重入环/tick/dequeue×2/yield）；
 /// intent 双落点 = `sched.rs::spawn_intent`（内核 spawn 面）与 EL0 attr 面
 /// （`apply_sched_attr_to_task`——spawn 后落 intent，动态派生下一次原语
-/// 调用即改带）。策略覆盖通道 = `policy::band_of`（band 选择位，v3
-/// `policy_bind` 写路）仍归 v3——本工厂只认 intent 档。
+/// 调用即改带）。**CP-13 v3（Wave 2DC）策略覆盖通道已开**：
+/// `policy::apply` 把活跃快照 `Slot.band` 落进 `Task.band_hint`，
+/// `class_of_task` 优先消费本位（策略面意见高于 intent 派生；
+/// `band_hint == 0` 时回落 intent 档——现行为零漂移）。
 pub fn class_fair_intent(intent: u8) -> Option<FairBand> {
     berry_iprofile::band_of_intent(intent).map(|band| FairBand::new(intent, band))
 }
@@ -1039,7 +1475,11 @@ impl TaskClass {
 /// 是队列级扫描（混合带同环出选），不经 per-task 分派。
 #[inline]
 pub fn class_of_task(t: &Task) -> TaskClass {
-    match class_fair_intent(t.intent_effective) {
+    // CP-13 v3（Wave 2DC）：策略面 band 覆盖位优先于 intent 派生——
+    // `band_hint != 0`（policy::apply 从活跃快照 `Slot.band` 落位）时
+    // 直接按覆盖带派发；`== 0` 时走 `intent_effective`（现行为零漂移）。
+    let intent = if t.band_hint != 0 { t.band_hint } else { t.intent_effective };
+    match class_fair_intent(intent) {
         Some(band) => TaskClass::Band(band),
         None => TaskClass::Unit,
     }

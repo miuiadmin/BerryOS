@@ -5,8 +5,9 @@
 //! 重面——berry-ld 纯 Rust 链结构性阻断（2026-10-25 probe 实证）。
 //!
 //! fs 面 = berry-libc opendir/readdir/stat 直调（bsh ls 同一台机器——
-//! std read_dir 的尾检 errno 语义不契约，见 bsh 头注）；d_type 恒
-//! DT_UNKNOWN，判型走 STAT（st_mode S_IFMT 掩码）。
+//! std read_dir 的尾检 errno 语义不契约，见 bsh 头注）；判型走 STAT
+//! （st_mode S_IFMT 掩码）——不依赖 d_type（libc 自 2026-11-29 分页刀起
+//! 给 DT_DIR/DT_REG，本工具不用它）。
 //! exit：走查错打 stderr 后继续、终态 1（GNU 同形——三镜审查修正：
 //! 原退 0 且头注误标「GNU 同形」）；用法错 1；正常 0。
 

@@ -18,8 +18,10 @@ mod abi_gen;
 mod aspace;
 mod bench; // B-0：内核微基准 + churn 泄漏金丝雀（docs/基准与压力测试设计-v1.0.md）
 mod bootparams; // G5 内核半：etc/boot-params.toml 消费端（§1.6-补）
+mod bootface; // 开机双模式：开机事件环（256 条 BootRec）——内核里程碑与用户态投递的真值源
 mod channel;
-mod cbox; // 黑匣子崩溃记录表（plans/cbox/design.md——异常 fatal 路 RAM 镜像 + 排液）
+mod cbox;
+mod cprng; // Wave 0 W0-8c：内核 ChaCha20 CSPRNG（0x89 cprng_draw） // 黑匣子崩溃记录表（plans/cbox/design.md——异常 fatal 路 RAM 镜像 + 排液）
 mod dtb;
 mod dpg; // G4-1：demand paging 内核机制自喂闭环（docs/G4按需调页实施设计草案-v1.0.md）
 mod event;
@@ -27,15 +29,18 @@ mod handle;
 mod handoff; // V-0b 刀 3：BerryBoot 交接协议双镜像（const assert 执法，消费随刀 4 起）
 mod heap;
 mod klog; // 阶段五第 14 步：klog! 宏（[ns][I|W|E] 整行单 PRINT_LOCK 窗发射）
+mod kstack; // Wave 0 W0-8b：带 4KiB 硬件未映射守卫页的高半内核栈分配器（TTBR1 L1[2]）
 mod ktest;
 mod mem; // GUI-0：本仓 mem* 整数版覆写（内核 SIMD-free 合同 builtins 半边）
 mod mm;
 mod pi;
+mod prefault; // 系统调用入口的用户缓冲预缺页（按需装载进程的缓冲先供页再进处理函数）
 mod process;
 mod rtc; // 波一刀 B：壁钟注入面（fw_cfg opt/berry/rtc → CLOCK_REALTIME）
 mod splash; // boot splash：FB ok → 桌面首帧的进度可视（黑屏止血）
-mod splash_pct; // splash 百分比 HD 字模（自动生成勿手编——tools/gen_splash_pct.py）
-mod splash_logo; // splash BERRYOS 大字 logo HD 字模（tools/gen_splash_logo.py）
+// splash_pct.rs 与 splash_logo.rs 是生成件（tools/gen_splash_pct.py、gen_splash_logo.py），
+// 自 2026-11-30 起不再由内核直接编入：字模单源是 user/berry-splashlogo（按路径引入这两个
+// 文件），内核经 berry-bootprogress 的绘制器用字模，装载器与 guifbd 同吃一份。
 mod suspend; // 1.1/S3-a：冻结令牌对象（process_suspend handler 配对）
 mod syscall;
 mod sysver; // VER：版本身份 VMO（运行时查询面——boot 编译期成像 + 第 9 插只读交付）
@@ -137,7 +142,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let _ = writeln!(UartWriter, "  {}", info.message());
     // 语义声明〔f4 F9〕：SMP 下 halt 只停当核——fail-loud 是消息级非系统
     // 级，他核续跑直至外部收杀（G3-4b 首跑双 panic ~60s 间隔实录）；系统
-    // 级停机不归本 handler（后续 kill criteria 面）。
+    // 级停机不归本 handler（后续 kill criteria 面）。续跑只对不再取锁的
+    // 路径成立：panic 时本核若持着 `ALLOC_LOCK`（重入检查命中的形），对核
+    // 下一次取它即关中断自旋。
     berry_hal_aarch64::halt();
 }
 
@@ -385,6 +392,61 @@ fn panel_cfg_req() -> (u64, u64) {
     (d7, d8)
 }
 
+/// Wave 2BZ：bootparams `sched_slice_hz` 缺席时的**平台分级缺省**——
+/// DTB `/cpus` 早读（`parse_cpus`——不依赖 boot_mpidr，可在 `cpu0_init`
+/// 之前跑）→ 合成 `HardwareCaps`（CPU 面三轴：在线核数 + 最快核归一化
+/// 1024 + 性能域对称位〔容量全等或缺席 = true〕）→ `sched_policy_from_caps`
+/// → `SchedPolicy.slice_hz`。
+///
+/// 纪律：
+/// - **显式覆盖优先**：bootparams `sched_slice_hz` 在位时本函数不被调用
+///   （调用点先查 `Outcome.slice_hz`）；
+/// - **零行零扰动**：缺省注入静默（eco 行只在 bootparams 在位键时打——
+///   本函数不加新行，保 smoke 逐行零漂移）；
+/// - **保守回落**：EFI 路无 DTB / DTB 缺 `/cpus` / 零使能核 / 解析失败
+///   → `None`（调用方不注入，回编译期缺省 `SLICE_HZ`）；
+/// - **容量语义**：`max_cpu_capacity` 恒 1024（最快核归一化——
+///   `classify_cpu` 的 C3 门槛 `cap >= 900` 只在 8+ 核对称高主频档命中；
+///   C1/C2 的 `slice_hz` 缺省同为 10Hz，容量轴不改变本键缺省值）；
+///   `is_symmetric_domains` = 使能核容量全等（或全缺席）。
+fn tierface_early_slice_hz(boot_x0: usize, efi_boot: bool) -> Option<u16> {
+    if efi_boot {
+        return None;
+    }
+    let owned = dtb::fwcfg_slice();
+    let bytes: &[u8] = match &owned {
+        Some(v) => v.as_slice(),
+        None => dtb::boot_slice(boot_x0)?,
+    };
+    let list = berry_dtbface::cpus::parse_cpus(bytes)?;
+    let mut nr: usize = 0;
+    let mut first_cap: Option<u32> = None;
+    let mut symmetric = true;
+    for node in list.cpus.iter().take(list.n) {
+        if !node.enabled {
+            continue;
+        }
+        nr += 1;
+        let cap = node.capacity_dmips_mhz;
+        if cap == 0 {
+            continue; // 缺席 = 未知，不参与对称判定（Linux 绑定：给就得全给）
+        }
+        match first_cap {
+            None => first_cap = Some(cap),
+            Some(f) if f != cap => symmetric = false,
+            _ => {}
+        }
+    }
+    if nr == 0 {
+        return None;
+    }
+    let mut caps = berry_sched::HardwareCaps::zeroed();
+    caps.nr_cpus = nr as u16;
+    caps.max_cpu_capacity = 1024;
+    caps.is_symmetric_domains = symmetric;
+    Some(berry_sched::sched_policy_from_caps(&caps).slice_hz)
+}
+
 /// 内核 Rust 入口（由 HAL boot asm 的 `br rust_main` 调用——2b-1 起高半入口）。
 /// C-ABI 约定（ADR #18），符号名与 asm 精确匹配；首参 = 入口 x0（boot asm 的
 /// x19 抢救）——**双语义**（V-1a 分流）：EFI 路 = BerryHandoff PA（BerryBoot
@@ -395,13 +457,19 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // 2b-1：注入 direct map 基址——必须先于任何 phys_to_virt 消费者（mm/heap）。
     berry_mm::va::set_kernel_va_base(berry_hal_aarch64::KERNEL_VA_BASE);
     berry_hal_aarch64::init();
+    // 开机事件环首条 KERNEL_ENTRY（契约 §6.1）：入口即打——装载器五条按本条的
+    // 时戳锚式回推转录（probe 之后、handoff 被 move 走之前）。零频探针靴时戳
+    // 按 0（bootface::now_ns 的除零防护）。
+    let entry_t_ns = bootface::now_ns();
+    bootface::post_at(berry_telface::STAGE_KERNEL_ENTRY, 0, entry_t_ns);
     // VER-01 第一档：构建标识——版本（Cargo workspace version）+ git 短哈希
     // + dirty 位（build.rs 注入）。marker "BerryOS boot" 子串保持冻结（追加
-    // 后缀不前置——smoke -qF 零漂移）。
+    // 后缀不前置——smoke -qF 零漂移）。标识字节取 sysver::git_ident()（定宽存放，
+    // 不再是这里的变长字面量——内核 ELF 排布不随标识长度动；打出的字节同前）。
     berry_hal_aarch64::uart_puts(b"BerryOS boot ");
     berry_hal_aarch64::uart_puts(env!("CARGO_PKG_VERSION").as_bytes());
     berry_hal_aarch64::uart_puts(b" (");
-    berry_hal_aarch64::uart_puts(env!("BERRY_GIT_IDENT").as_bytes());
+    berry_hal_aarch64::uart_puts(sysver::git_ident().as_bytes());
     // 构建元数据（VER §1）：工具链 + profile——行为异常时排除工具链变量。
     berry_hal_aarch64::uart_puts(b" rustc");
     berry_hal_aarch64::uart_puts(option_env!("BERRY_RUSTC_VER").unwrap_or("?").as_bytes());
@@ -437,6 +505,18 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // S-1：EFI 路标记（handoff 后续被 rootfs 装载消费 move 走，先钉存）——
     // smp_bringup 的 conduit 门之一（EFI 路 PSCI 归固件管，S-1 盒子跳过）。
     let efi_boot = handoff.is_some();
+    // 开机双模式 v4 携面快照（契约 §4）：handoff 稍后被 rootfs 装载 move 进
+    // mm::init，先钉存（`efi_boot`/`gop_saved` 同款先例）。version < 4 的老
+    // 交接帧与 -kernel 路整面缺席（`V4Info::ABSENT`：splash、旗全清、hz 0）。
+    let v4 = handoff.map(handoff::v4_info).unwrap_or(handoff::V4Info::ABSENT);
+    // 装载器五条转录（契约 §6.1）：KERNEL_ENTRY 已打，按锚式回推；loader_ms
+    // 全零（老交接帧、读不到频率）五条与入口同刻。位次在 KERNEL_ENTRY 之后。
+    bootface::transcribe_loader(&v4.loader_ms, entry_t_ns);
+    // 内核是否写过交接来的帧缓冲（ktest 形自画或第 0 帧不在位的整屏清黑）——
+    // 交付 fb VMO 前对缓冲段做一次 dcache clean 的门（真机缓存属性过渡钩手）。
+    let mut fb_kernel_written = false;
+    // 其中「画过条区」（只有 ktest 形自画会置——fbinfo 第 11 域 bit 24；整屏清黑不算）。
+    let mut fb_kernel_selfdraw = false;
     // sim-S3（PM-16 §4.4 步3）：PSCI 深睡能力探测——EFI/EL2/TCG/KVM 四路
     // 同点打 `PSCI susp=`（EL1 路前置 `PSCI version 0x…` conduit 活证行）。
     // **必须在 ktest::run 之前**：PWRDEG 断言读缓存；probe 只读 boot EL 静态
@@ -448,7 +528,9 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     let mut gop_saved: Option<(u64, u32, u32, u32, u32)> = None;
     // fbinfo 第 6 域编码（刀 6 双模式）：0 = 非 GUI；1 = GUI+splash；
     // 2 = GUI+verbose（guifbd 据此决定自检后清屏与否）。
-    let mut gui_mode_val: u64 = 0;
+    // 初值免写：下方 boot splash 块无条件重赋（非 GUI/GUI+splash/GUI+verbose
+    // 三态），fbinfo 第 6 域读点在重赋之后——`0` 初值从不被读。
+    let gui_mode_val: u64;
     // GUI P2：ramfb 手机档成功时置 1——随 fbinfo 第 6 域交 guifbd，
     // GUI 模式 console 只走串口/记账，不上屏盖桌面。
     let mut gui_mode = false;
@@ -471,6 +553,9 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         berry_hal_aarch64::uart_puts(b" fb=");
         berry_hal_aarch64::uart_put_hex64(g.0);
         berry_hal_aarch64::uart_puts(b"\n");
+        // 开机事件环里程碑 KERNEL_FB：显示几何定局（契约 §6.1——每个 `FB ok`
+        // 打点处即定局；三处 print_fb 调用点共用本闭包，零串口行新增）。
+        bootface::post(berry_telface::STAGE_KERNEL_FB, 0);
     };
     if let Some(h) = handoff {
         berry_hal_aarch64::uart_puts(b"HANDOFF ok ver=");
@@ -520,7 +605,19 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
             // 的 RAM 镜（宿主共享 RAM 面）。缺席 = 原 800×600 零扰动。
             let (mut gw, mut gh, mut gs) = (g.width, g.height, g.stride);
             let mut need_alloc = false;
-            if let Some((w0, h, hz)) = display_mode_req() {
+            if v4.fb_owned {
+                // 开机双模式（契约 §2/§4，`fb_flags.bit1`）：缓冲由 BerryBoot
+                // AllocatePages 分配、几何即目标几何、ramfb 已编程到它——内核
+                // **不另取块、不重编程**，跳过下面的 DISP 分支逐字节（新
+                // BerryBoot 下 `DISP defer`/`ramfb: select=` 两行不再出现，都不是
+                // 标记）。率：有 display 键仍以键为准，否则交接帧 fb_hz，否则 60。
+                gui_mode = true;
+                gui_hz = match display_mode_req() {
+                    Some((_, _, hz)) => hz,
+                    None if v4.fb_hz != 0 => (v4.fb_hz & 0xFFFF) as u16,
+                    None => 60,
+                };
+            } else if let Some((w0, h, hz)) = display_mode_req() {
                 // ramfb 宽度 32 对齐（2026-11-15 会审定谳）：非对齐宽（如
                 // 1080）传 QEMU 后 surface 按对齐几何（1088）建、扫出断裂
                 // ——客机画面完整进 ramfb 而 VNC/screendump 恒黑帧；对齐后
@@ -578,7 +675,12 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // SAFETY: 启动单线程、`rust_main` 入口仅调用一次。V-1b 起 handoff 透传：
     // EFI 路按 memmap reserve（打 MMAP ok 标记），QEMU 路/坏图降级仅保
     // [RAM_BASE, kernel_end)——两侧同为合法 buddy 序（守恒面见 buddy 测试）。
-    unsafe { mm::init(handoff) };
+    unsafe { mm::init(handoff, boot_x0) };
+    // Wave 0 W0-8b/W0-8c：启用带 4KiB 硬件守卫页的内核栈分配器与 ChaCha20 CSPRNG。
+    kstack::init();
+    cprng::init(boot_x0 as u64);
+    // 开机事件环里程碑 KERNEL_MM（契约 §6.1：mm::init 后）。
+    bootface::post(berry_telface::STAGE_KERNEL_MM, 0);
 
     // GUI P2：超出 GOP 缓冲的模式（如 540×1200）在 buddy 就绪后取连续块，
     // 重编程 ramfb；失败回退固件几何并补 FB ok（host 只等这一行）。
@@ -617,53 +719,56 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     }
 
     // boot splash（黑屏止血）：FB ok 后立即持有绘制面——ktest/bench/服务
-    // 启动全程进度可视。模式 = fw_cfg `opt/berry/bootmode`（splash 缺省 /
-    // verbose = Linux 式滚日志——uart 镜像上屏）。仅 fmt=1（XRGB8888）。
+    // 启动全程进度可视。仅 fmt=1（XRGB8888）。开机双模式（契约 §2/§3）：
+    // - 模式真值 = 交接帧 `boot_face`（v4）；老交接帧/-kernel 路回退读 fw_cfg
+    //   `opt/berry/bootmode`（QEMU 专用兼容）。verbose 形内核**不进任何绘制**
+    //   （不清屏、不画条、不镜像串口字节上屏——滚日志面归用户态 guifbd 跟读
+    //   klog 环；2026-11-30 止血：原镜像钩子注册块整段退役，钩子的函数指针
+    //   类型错就是 verbose 形 FB ok 后停死的根因）。
+    // - 生产形（`noktest` 在席）内核对显示面**零像素**（甲4、甲5 由结构保证）；
+    //   ktest 形（`noktest` 缺席）且 splash 模式保留今天的 `splash::init` 加
+    //   ktest.rs 八处 `step` 自画，画在交接来的那块缓冲上。
+    // - 任何形态第 0 帧不在位（`fb_flags.logo_drawn == 0`：老 BerryBoot、写帧
+    //   失败回退、写帧失败回退到 DISP 路的新 buddy 块）整屏清黑一次——固件
+    //   文字残影或 buddy 残值不得经 guifbd 首帧 TRANSFER 推上屏（§4.4）。
     {
-        let verbose = berry_hal_aarch64::fwcfg::find_file("opt/berry/bootmode")
-            .map(|e| {
-                let mut buf = [0u8; 16];
-                let n = e.size as usize;
-                if n <= buf.len() && berry_hal_aarch64::fwcfg::read_to(&e, &mut buf[..n]) {
-                    &buf[..n] == b"verbose"
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
+        let verbose = if handoff.is_some_and(|h| h.version >= 4) {
+            v4.boot_face == berry_hofface::BOOT_FACE_VERBOSE
+        } else {
+            berry_hal_aarch64::fwcfg::find_file("opt/berry/bootmode")
+                .map(|e| {
+                    let mut buf = [0u8; 16];
+                    let n = e.size as usize;
+                    if n <= buf.len() && berry_hal_aarch64::fwcfg::read_to(&e, &mut buf[..n]) {
+                        &buf[..n] == b"verbose"
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false)
+        };
+        let prod_form_here = berry_hal_aarch64::fwcfg::find_file(NOKTEST_PROBE_NAME).is_some();
+        // 非 splash 模式（verbose / headless）内核一律不画；splash 模式只有
+        // ktest 形自画。
+        let kernel_selfdraw = !prod_form_here && !verbose && v4.boot_face == berry_hofface::BOOT_FACE_SPLASH;
         if gui_mode {
             if let Some((fb_pa, w, h, stride, fmt)) = gop_saved {
                 if fmt == 1 {
-                    splash::init(phys_to_virt(fb_pa as usize), w, h, stride, verbose);
-                    // 刀 A：noktest 生产形态游标分母（ktest 8 格 + bench 1 格
-                    // 缺席 → 15 格制；offset 2 = 早期 KVA/MMU/FB 预备格视觉
-                    // 补偿——这些格在 splash::init 前已发生，起画即 2/15）。
-                    if berry_hal_aarch64::fwcfg::find_file(NOKTEST_PROBE_NAME).is_some() {
-                        splash::set_total(splash::TOTAL_NOKTEST, 2);
-                    }
-                    // 刀 A：splash 平滑推进泵注册（uart 每字符一泵——服务起立
-                    // 期串口输出频繁 = 天然节拍器；smooth_tick 自带 8ms 节流）。
-                    // 泵延后武装（判例：noktest 形态 boot 早期 ROOTFS 段
-                    // 每字符泵 → 死锁——二分定谳泵是死点）。timer::init 后
-                    // 才注册：时钟已可信，且 ktest 全量形态本不需要泵
-                    //（ktest 自打格），泵只服务服务起立期。2026-11-15
-                    // 四要素版维持仅 verbose 注册（splash 形不挂字符泵——
-                    // 判例的死点 = 每字符全屏重画；splash 平滑改里程碑内
-                    // 多步 chase，见 splash.rs step）。
-                    if verbose {
-                        // 镜像钩子注册：uart 字节流 → splash verbose 滚屏。
-                        static MIRROR: fn(u8) = splash::mirror;
-                        berry_hal_aarch64::uart::FB_MIRROR.store(
-                            MIRROR as *mut fn(u8),
-                            core::sync::atomic::Ordering::Relaxed,
-                        );
-                        // 首行锚：内核接管显示（EFI 残屏之上）。
-                        berry_hal_aarch64::uart_puts(b"\n[berry] kernel console\n");
+                    let fb_va = phys_to_virt(fb_pa as usize);
+                    if kernel_selfdraw {
+                        splash::init(fb_va, w, h, stride);
+                        fb_kernel_written = true;
+                        fb_kernel_selfdraw = true;
+                    } else if !v4.logo_drawn {
+                        // 第 0 帧不在位：一个 memset，不画 logo 不画条。
+                        splash::clear(fb_va, w, h, stride);
+                        fb_kernel_written = true;
                     }
                 }
             }
         }
-        // fbinfo 第 6 域编码：0 = 非 GUI；1 = GUI+splash；2 = GUI+verbose。
+        // fbinfo 第 6 域编码：0 = 非 GUI；1 = GUI+splash；2 = GUI+verbose
+        // （headless 归 GUI 加 splash——内核零像素由第 10 域原值交 guifbd）。
         gui_mode_val = if gui_mode {
             if verbose {
                 splash::FBINFO_GUI_VERBOSE
@@ -881,6 +986,8 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
             // SAFETY: boot 单线程写入后只读（与 ROOTFS 槽同窗口）。
             berry_hal_aarch64::uart_put_dec(unsafe { *(&raw const ROOTFS_VOLS_LOADED) } as u64);
             berry_hal_aarch64::uart_puts(b"\n");
+            // 开机事件环里程碑 KERNEL_ROOTFS（契约 §6.1：`ROOTFS ok`；arg = 装配字节）。
+            bootface::post(berry_telface::STAGE_KERNEL_ROOTFS, bytes as u32);
             // G5：应用 + eco 行紧随 ROOTFS ok 行（注入点时序约束见
             // bootparams::apply_and_report 头注——timer::init :737 与首
             // spawn :789 均在本点之后，成立）。
@@ -890,6 +997,50 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         }
         None => berry_hal_aarch64::uart_puts(b"ROOTFS absent\n"),
     }
+
+    // Wave 2BZ：bootparams `sched_slice_hz` 缺席 → tierface 平台分级缺省
+    //（DTB `/cpus` 早读 → `SchedPolicy.slice_hz`）。**显式覆盖优先**：
+    // `Outcome.slice_hz` 在位时跳过本臂。注入点在 `timer::init` 之前
+    //（`set_slice_hz` 契约：boot 单线程、init 前写）；零行零扰动。
+    if boot_params.as_ref().map_or(true, |o| o.slice_hz.is_none()) {
+        if let Some(hz) = tierface_early_slice_hz(boot_x0, efi_boot) {
+            if hz > 0 {
+                // SAFETY: boot 单线程、timer::init 之前（set_slice_hz 契约）。
+                unsafe { berry_hal_aarch64::timer::set_slice_hz(hz as u64) };
+            }
+        }
+    }
+
+    // hal 频率契约：取频只有一个出口（`timer::cntfrq`）。boot 一开头就解析并缓存——vDSO
+    // 频率快照、ktest 的时间类样本与 bench 都在 `timer::init` 之前取频；零频或合理域之外
+    // 的频率在这里就报错停机，不返回。DTB `/timer` 的 `clock-frequency` 是寄存器读零时的
+    // 补值；设备树两条递送通道——fw_cfg 具名文件（QEMU 路，`-kernel` ELF 的 x0 恒 0）在席
+    // 优先，否则入口 x0。EFI 路的 x0 是交接帧而非 DTB、也没有 fw_cfg 具名文件，按节点
+    // 缺席（`None`）。
+    let dtb_freq = if efi_boot {
+        None
+    } else {
+        match dtb::fwcfg_slice() {
+            Some(d) => dtb::root_child_prop(&d, b"timer", b"clock-frequency"),
+            None => dtb::boot_slice(boot_x0)
+                .and_then(|d| dtb::root_child_prop(d, b"timer", b"clock-frequency")),
+        }
+    };
+    // 探针靴（fw_cfg 键 `opt/berry/zerofreq` 在席）：模拟固件没写 CNTFRQ_EL0 的机型。
+    // 没有补值时先把定时器置成「已使能、未屏蔽」的远截止臂——停机行里的 `ctl=11`
+    // 于是只可能来自取频致命臂自己的 `mask()`；有补值时是整靴照常走的补值靴，不预置。
+    if berry_hal_aarch64::fwcfg::find_file("opt/berry/zerofreq").is_some() {
+        if dtb_freq.is_none() {
+            // SAFETY: 写 CNTV 系统寄存器；EL1、boot 单线程 DAIF 屏蔽窗（arm_at 契约）。
+            // 远截止：当拍不到期，只定型控制位。
+            unsafe { berry_hal_aarch64::timer::arm_at(u64::MAX) };
+        }
+        // SAFETY: boot 单线程 DAIF 屏蔽窗、resolve_freq 之前（inject_zero_freq 契约）。
+        unsafe { berry_hal_aarch64::timer::inject_zero_freq() };
+        berry_hal_aarch64::uart_puts(b"zerofreq gate on\n");
+    }
+    // SAFETY: 写模块静态（致命臂另写 CNTV_CTL 并停机）；EL1、boot 单线程。
+    unsafe { berry_hal_aarch64::timer::resolve_freq(dtb_freq) };
 
     // 3-1：注册真 syscall 语义 handler（handle 三操作 + clock_read）进 HAL 表。
     // 必须先于 ktest::run（SYSCALL 用例）与一切用户进程。
@@ -904,10 +1055,10 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
 
     // W3-Q106：vDSO 数据页成像——必须先于 ktest::run（SYSCALL 用例直调
     // NR_PROCESS_CREATE → sys_process_create 装配 AS）与一切用户 AS 装配；
-    // CNTFRQ 快照是纯 MRS 读（timer.rs cntfrq），无 timer::init 依赖，故
-    // 可与 syscall::install 同窗（原置 timer::init 后 = boot 序破约，
-    // smoke 实跑 PANIC 定谳）。
-    vdso::init(mm::frames());
+    // 频率快照取自 `timer::cntfrq`（全系统唯一的取频口，上方 boot 块已解析），
+    // 无 timer::init 依赖，故可与 syscall::install 同窗（原置 timer::init 后 =
+    // boot 序破约，smoke 实跑 PANIC 定谳）。
+    vdso::init();
 
     //（S-2a E0 历史注：sched 舞蹈锁原语槽 set_klock_ops 在下方 park 块前
     // 安装；同批的「①位 置/清器 KLOCK_FLAG 槽」已随 S-4 判例 klock_enter
@@ -997,20 +1148,62 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         pressure_partial_cross,
     );
 
+    // 取指一致性取证开关：fw_cfg 具名键 `opt/berry/noicsync` 在席即关掉用户页的 PoU 指令缓存同步（vmar.rs `icache_sync_page` 头注）——只给「同一份二进制、只去掉修复」的突变体对照用；关早于 ktest 与首个用户页装入，门控自证行。只在 ktest 靴（`opt/berry/noktest` 缺席）认这个键：它关掉的是正确性修复，生产靴带了键也照常同步并打一行指路。
+    let noktest_present = berry_hal_aarch64::fwcfg::find_file(NOKTEST_PROBE_NAME).is_some();
+    PROD_FORM.store(noktest_present, core::sync::atomic::Ordering::Relaxed);
+    if berry_hal_aarch64::fwcfg::find_file(NOICSYNC_GATE_NAME).is_some() {
+        if noktest_present {
+            berry_hal_aarch64::uart_puts(b"noicsync gate ignored: production form keeps icache sync\n");
+        } else {
+            vmar::set_icache_sync_off(true);
+            berry_hal_aarch64::uart_puts(b"noicsync gate on\n");
+        }
+    }
+    // 用户缓冲预缺页取证开关：fw_cfg 具名键 `opt/berry/noprefault`（prefault.rs 头注）——只给「同一份
+    // 二进制、只去掉修复」的突变体对照用；值的长短选形（1 字节全关、2 字节只供读方向、3 字节只供写方向）。
+    // 只在 ktest 靴认：生产靴带了键打一行指路并照常预缺页。门控自证行。
+    if let Some(e) = berry_hal_aarch64::fwcfg::find_file(PREFAULT_GATE_NAME) {
+        if noktest_present {
+            berry_hal_aarch64::uart_puts(b"noprefault gate ignored: production form keeps prefault\n");
+        } else {
+            let (g, mode) = match e.size {
+                2 => (2u8, b"ro only\n"),
+                3 => (3u8, b"wo only\n"),
+                _ => (1u8, b"all off\n"),
+            };
+            prefault::set_gate(g);
+            berry_hal_aarch64::uart_puts(b"noprefault gate on: ");
+            berry_hal_aarch64::uart_puts(mode);
+        }
+    }
+
     // P0-4（路线图-v1.1）：生产模式跳过开发工具 ktest/bench——fw_cfg 具名键
     // `opt/berry/noktest` 在位才跳过（rt/rwake 门控同款「机制不是自律」，
     // 极性反转：缺席 = 默认全跑，smoke/boot 相逐行零漂移；EFI 路无 fw_cfg
     // 具名文件 = 天然缺席）。ktest/bench 相互独立（bench 只借此处「timer/
     // sched init 前干净窗」的时序位置，无数据依赖；AM-2b 接线在本块之前
     // 不受影响）→ 合并一门跳过，生产 boot 减秒级。
-    if berry_hal_aarch64::fwcfg::find_file(NOKTEST_PROBE_NAME).is_none() {
-        ktest::run();
+    // 卡住看得见（stuck 面，2026-11-27）：fw_cfg 具名键 `opt/berry/nostuck` 在席
+    // 即关（zerofreq/pilat 同款「具名键在位才动」口径；缺席 = 开，默认靴零
+    // 扰动——面本身只在有高龄等待者或全系统静默时出行）。关早于首个 tick。
+    if berry_hal_aarch64::fwcfg::find_file(NOSTUCK_GATE_NAME).is_some() {
+        berry_sched::stuck_set_enabled(false);
+        // 门控自证行（noicsync gate on 同款）：行在即键生效——靴自己能分辨键生效还是被忽略。
+        berry_hal_aarch64::uart_puts(b"nostuck gate on\n");
+    }
+    if !noktest_present {
+        ktest::run(efi_boot);
 
         // B-0（基准与压力测试设计 §4）：内核微基准 + churn 泄漏金丝雀——ktest 后、
         // timer/sched init 前的干净窗口（单线程 IRQ 屏蔽零调度噪声）。门内每次
         // boot 都跑：金丝雀属「主干永远绿」红线，BENCH 行供 smoke/bench.py 收割。
         bench::run();
     }
+    // TLBS 模板立即数钉每靴必过（此前只在带 `opt/berry/tlbs` 键的双核靴里走到——那条路
+    // 不进任何 CI lane）：取出模板即对拍模板里写死 VA 的四个字与按 `TLBS_DATA_VA` 现算
+    // 的编码，模板与常量单改一侧，任何靴（含 noktest 靴）在单线程屏蔽窗里当场 panic。
+    // 与 `task_tlbs` 处是同一个无副作用的取模板口。
+    assert!(!crate::user::user_tlbc_code().is_empty());
 
     // 06 号修窗件 1（idle 满核主根因闭合）：演示面 fw_cfg 门——`opt/berry/
     // demo-face` absent/"on" = 演示面在（现状零漂移；EFI 无键路径天然缺席 =
@@ -1024,6 +1217,17 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         // storm 门族惯例（LATSGI gate on 同款）：行在 ⟺ 门态可 grep 判别；
         // on/缺席侧零行 = boot 相逐行零漂移。
         berry_hal_aarch64::uart_puts(b"DEMO gate off\n");
+    }
+
+    // 调度域遗漏审计 S27 的消费者侧守卫门——fw_cfg 具名键 `opt/berry/itwait`
+    // 在位 = svcmgr 在开机批的 intent 回读之前先等子线程 TERMINATED（门值经
+    // x1 env 旗标 bit3 递 svcmgr，见下方 `spawn_user_env` 的实参；SPAWN RPC 形
+    // 不吃门）。缺席 = 现状零漂移。行名取 `ITW`，与 svcmgr 批尾的 `ITW ok n=`
+    // 同头；带 `WAIT ok` 字样的名字撞 tools/markers.sh 的 canon 互非子串门槛。
+    let it_wait = berry_hal_aarch64::fwcfg::find_file(IT_WAIT_PROBE_NAME).is_some();
+    if it_wait {
+        // storm 门族惯例：行在 ⟺ 门态可 grep 判别；缺席侧零行。
+        berry_hal_aarch64::uart_puts(b"ITW gate on\n");
     }
 
     // CP-06（docs/调度彻底计划-v1.2.md §4.1·首份 A/B 数据面）：loadgen 配置
@@ -1075,16 +1279,39 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
 
     // 04 号审计附记一（2026-11-17）：S5-c deadline 解冻端到端复活链探针——
     // 配置早读。fw_cfg 具名键 `opt/berry/s5cprobe` 在位才武装（pilat 同款
-    // 「机制不是自律」；值面不解析——探针无配置轴，键在即全配置）。早读
-    // 只置 S5C_ARMED；不动 set_slice_hz（缺省 10Hz tick 足够：period ≥ 4
-    // tick 量化可容——预算面真口径见探针体 S5C_BUDGET_MS 注「授片覆盖」段）。
+    // 「机制不是自律」；值面三值 g1/g2/其余，解析归 s5c_probe_mode——键在即
+    // 武装不变，值只选验证模式〔arm_slice 收紧刀补审 2026-11-24〕）。早读
+    // 两件事：S5C_ARMED 置位 + S5C_MODE 落模式（spawn 块与 dl 任务体消费）；
+    // 不动 set_slice_hz（缺省 10Hz tick 足够：period ≥ 4 tick 量化可容——
+    // 预算面真口径见探针体 S5C_BUDGET_MS 注「授片覆盖」段）。键缺席路径
+    // 不进本块——指令流不变。
     if berry_hal_aarch64::fwcfg::find_file(S5C_PROBE_NAME).is_some() {
         S5C_ARMED.store(true, core::sync::atomic::Ordering::Relaxed);
+        S5C_MODE.store(s5c_probe_mode(), core::sync::atomic::Ordering::Relaxed);
+    }
+
+    // ai_probe 探针刀（2026-12-04）：fw_cfg 具名键 `opt/berry/aitk` 在位 = 探针靴
+    // （tools/boot-probes.sh aitk）——演示 ④ 绑表之后立刻以「别的写者」的身份再换
+    // 一次表。早读只置位，动作在演示任务体里（见 [`AITK_ON`] 头注）。键缺席路径
+    // 不进本块——指令流不变。
+    if berry_hal_aarch64::fwcfg::find_file(AITK_PROBE_NAME).is_some() {
+        AITK_ON.store(true, core::sync::atomic::Ordering::Relaxed);
     }
 
     // Phase 2a Step 5：IRQ 派发钩子 + timer 管线（规律 tick，**不从 IRQ 调 switch**）。
-    // SAFETY: EL1、启动单线程、仅一次：缓存 CNTFRQ/算 SLICE（不武装）。
-    unsafe { berry_hal_aarch64::timer::init() };
+    // SAFETY: EL1、启动单线程、仅一次：取频（上方 boot 块已解析，此处幂等）并算
+    // SLICE（不武装）。
+    unsafe { berry_hal_aarch64::timer::init(dtb_freq) };
+
+    // 调度域遗漏审计 S34 钉板（2026-11-24 立、2026-12-04 随 H2 并线落地）：深 park 后
+    // 保 cur 支解屏蔽（ktest `timer_mask_keepcur_late`，标记 TMRMASK-K ok）。挂在此处
+    // 的两个理由：保 cur 支要片长 SLICE > 0——ktest 相先于 timer::init，样本在那边无
+    // 牙；就地补调 init 会让其后的 bench 测量窗走到 tick→ns 快路（icount L2 逐值门
+    // 必漂）。此处仍在 cpu0_init/sched::init 之前——单线程 boot DAIF 屏蔽窗、无
+    // CURRENT 面。noktest 同门：生产 boot 零行零漂移。
+    if berry_hal_aarch64::fwcfg::find_file(NOKTEST_PROBE_NAME).is_none() {
+        ktest::timer_mask_keepcur_late();
+    }
 
     // 2b-2：两忙循环任务各挂一个私有地址空间——timer 抢占切任务 = 切 TTBR0/ASID
     // （switch 路径真 churn），任务体每次打印节流点自证私有页内容（隔离金丝雀）。
@@ -1093,10 +1320,10 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // ASID；sched::init 后 alloc_asid/frames = dpg::init 同款先例）。
 
     // S-2 前置件 2（S-2b 前移至 sched::init 前）：主核自钉 per-CPU 块
-    //（TPIDR_EL1 ← SMP_CPU0）——LAST_VCT per-CPU 记账（A11）+ CURRENT per-CPU
-    // 主位（S-2b）的本核基座。**必须在 sched::init 之前**：init 的
-    // set_current(IDLE_TASK) 经 current_slot() 落 SmpCpu0.current 主位——
-    // TPIDR 后装则先写的 static 回落位被零初始化主位覆盖（current_task()
+    //（TPIDR_EL1 ← SMP_CPUS[0]）——LAST_VCT per-CPU 记账（A11）+ CURRENT
+    // per-CPU 主位（S-2b）的本核基座。**必须在 sched::init 之前**：init 的
+    // set_current(IDLE_TASK) 经 current_slot() 落 SmpCpus[0].current 主位
+    //——TPIDR 后装则先写的 static 回落位被零初始化主位覆盖（current_task()
     // 读主位恒 null）。ktest/bench 期（slot 未装）回落 static null = 现状
     // 语义逐位对齐；arm_slice/enable_irq（首 tick）前、单核机型同走（per-CPU
     // 化不分核数）。副核同款在 secondary_entry asm ⑩。
@@ -1110,6 +1337,50 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         0,
         "G3-1a：主位 Some 臂读通（cpu0_init 后恒 0——无人开窗）"
     );
+
+    // Scheduler v2.0 Wave 3+4：ARMv8.4-AMUv1 免陷入探测（ID_AA64PFR0_EL1[47:44]）。
+    // QEMU virt Cortex-A72（AMU=0）安全返 false 零陷入；ARMv8.4+ 真机自动激活。
+    let amu_ok = berry_hal_aarch64::amu::probe_and_init();
+    let _ = amu_ok;
+
+    // Scheduler v2.0 Wave 3+4：DTB CPU 拓扑算力注入（须早于 sched::init /
+    // topo_smp_online 读表）。若 DTB 在席且存在非零 `capacity-dmips-mhz`，按
+    // Q10 尺度（最大核归一至 1024）写入 `hal::smp::set_cpu_capacity`；QEMU virt
+    // 缺省无 DTB 或无 `capacity-dmips-mhz` 属性时保留默认全核 1024 不动。
+    if !efi_boot {
+        // SAFETY: boot 单线程 DAIF 屏蔽窗，`cpu0_init` 刚写入本核 MPIDR_EL1。
+        let boot_mpidr =
+            unsafe { (&raw const berry_hal_aarch64::smp::SMP_CPUS[0].mpidr).read_volatile() };
+        let apply_cpu_topo = |dtb_bytes: &[u8]| {
+            if let Some(topo) = berry_dtbface::cpus::parse_cpu_topo(dtb_bytes, boot_mpidr) {
+                let mut max_cap: u32 = 0;
+                for cpu in 0..topo.nr {
+                    let c = topo.capacity_dmips_mhz[cpu];
+                    if c > max_cap {
+                        max_cap = c;
+                    }
+                }
+                if max_cap > 0 {
+                    for cpu in 0..topo.nr {
+                        let raw = topo.capacity_dmips_mhz[cpu];
+                        if raw > 0 {
+                            let cap = (((raw as u64) * 1024) / (max_cap as u64)).clamp(1, 1024)
+                                as u32;
+                            berry_hal_aarch64::smp::set_cpu_capacity(cpu as u32, cap);
+                        }
+                    }
+                }
+            }
+        };
+        match dtb::fwcfg_slice() {
+            Some(d) => apply_cpu_topo(&d),
+            None => {
+                if let Some(d) = dtb::boot_slice(boot_x0) {
+                    apply_cpu_topo(d);
+                }
+            }
+        }
+    }
 
     // G3-3 lockdep 阳性自证（g3-3b）：TPIDR 已钉、链净态；活性（真链全序
     // 八连推弹走本体）+ 合成违约阳性对照（证明「零 VIOLATION」≠「检测器
@@ -1126,6 +1397,8 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
 
     // IRQ 此刻仍屏蔽（boot DAIF）；spawn 要求屏蔽态（alloc/enqueue 不可打断）。
     berry_sched::init();
+    // 开机事件环里程碑 KERNEL_SCHED（契约 §6.1：sched::init 后）。
+    bootface::post(berry_telface::STAGE_KERNEL_SCHED, 0);
     // 04 号审计基线缺口（2026-11-17）：switch_pair 调度器纪元基准窗——
     // berry_sched::init 与 telemetry::init 之间的唯一槽位（调度器已在 +
     // 遥测钩子未注册 = TRACE_CAP 0.0 结构性零面 + boot DAIF 屏蔽窗）。
@@ -1148,10 +1421,10 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // masked-wfi），vCPU 真睡。缺席 = 现状零漂移（smoke/boot 相逐行不动）。
     if demo_face {
         let as_a: &'static aspace::MiniAspace = alloc::boxed::Box::leak(alloc::boxed::Box::new(
-            aspace::MiniAspace::new(mm::frames(), aspace::alloc_asid(), TASK_A_MAGIC),
+            aspace::MiniAspace::new(aspace::alloc_asid(), TASK_A_MAGIC),
         ));
         let as_b: &'static aspace::MiniAspace = alloc::boxed::Box::leak(alloc::boxed::Box::new(
-            aspace::MiniAspace::new(mm::frames(), aspace::alloc_asid(), TASK_B_MAGIC),
+            aspace::MiniAspace::new(aspace::alloc_asid(), TASK_B_MAGIC),
         ));
         berry_sched::spawn_as_spread(
             task_a,
@@ -1171,7 +1444,24 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
 
     // G4-1：demand paging 内核机制自喂闭环（内核任务 faulter/pager 对——无
     // EL0 pager、无 0x21；marker `DPG ok` = smoke 裸相第 28 标记）。
+    // K9 看门狗自证探针门（WDPG_PROBE_NAME 头注）：在位才置位——须早于
+    // dpg::init（其内 spawn dpg_press）；缺席 = 零扰动。
+    if berry_hal_aarch64::fwcfg::find_file(WDPG_PROBE_NAME).is_some() {
+        dpg::arm_wdprobe();
+        // 门控自证行（SOAK gate on 同款）：行在 ⟺ 探针已武装——探针自己的
+        // 首行输出要等样本 1 睡满一个看门狗时限。
+        berry_hal_aarch64::uart_puts(b"wdprobe gate on\n");
+    }
     dpg::init();
+    // 卡住看得见（stuck 面）物理臂钉板：ktest 靴（noktest 键缺席）才 spawn 这个 boot 后
+    // 任务——手搭睡眠者走查一遍并断言（零输出行、收尾复位轮询记账）；缺席 = 生产靴零
+    // 扰动。直接走查函数、不经轮询门，与面的开关无关。
+    if berry_hal_aarch64::fwcfg::find_file(NOKTEST_PROBE_NAME).is_none() {
+        berry_sched::spawn(ktest::task_stuck_kt, 0, b"kt_stuck");
+        // 入口预缺页钉板（`prefault` 模块）：同一门——ktest 靴才 spawn；按需装载的 EL0 子进程
+        // 在从没碰过的页上调每个带用户缓冲的系统调用，缓冲供不上即 panic。缺席 = 生产靴零扰动。
+        berry_sched::spawn(ktest::task_prefault_kt, 0, b"kt_prefault");
+    }
 
     // ---- 方案 B（调点调度-v1.3 §9 留刀 / 调度器设计-v1.2 §测量基础设施）：
     // rwake 真 sleep/wake 唤醒基准——HDR 第二个真实消费者（首个 = ktest
@@ -1191,6 +1481,69 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         // 来就把 AIDEMO rt2 顶到 rt1×4 撞容差判例）。
         berry_sched::spawn_with(task_bench_rwake, 0, b"rwake", 8);
     }
+
+    // 回收排水刀（2026-11-24 立、2026-12-04 随 H2 并线落地）：REAPQ churn 探针——常驻忙任务下退出回收是否还推进的整链采样（常量 REAPLB_PROBE_NAME；任务体见 rwake 段后；两幕：单忙任务占核、双忙任务靠片燃尽 tick 轮转）。
+    // 门控同 rwake 形：fw_cfg 具名键 `opt/berry/reaplb` 在位才 spawn，缺席 = 其余各相逐行零扰动（EFI 路天然缺席）。
+    // 注入口 = tools/smoke.sh 的 reaplb 取证相（单核、noktest 加 reaplb 两键；断言 `REAPLB ok bursts=10` 恰一次且零 `REAPLB FAIL`）——探针窗内（两幕各约 3.7 秒）忙任务以高于常驻任务的优先级压住全体 prio ≤ 8 的任务（见 REAPLB_PRIO_HOG 注），所以必须自成一次靴。
+    // 位置约束同全体先例：sched::init 后 + boot DAIF 屏蔽窗内（enable_irq 前）。
+    if berry_hal_aarch64::fwcfg::find_file(REAPLB_PROBE_NAME).is_some() {
+        // storm 门族惯例（ITW gate on 同款）：行在 ⟺ 门态可 grep 判别；缺席侧零行。
+        berry_hal_aarch64::uart_puts(b"REAPLB gate on\n");
+        berry_sched::spawn_with(task_reaplb, 0, b"reaplb", REAPLB_PRIO_DRIVER);
+    }
+
+    // REAPSMP 探针（回收排水刀评审 S-1、S-2：副核回收让点与杀链条目跨核入槽的 -smp 2 门控探针；常量 REAPSMP_PROBE_NAME，任务体见 REAPLB 探针段后）：fw_cfg 具名键 `opt/berry/reapsmp` 在位才武装，缺席 = 各相逐行零扰动。须配 `-smp 2`——单核靴没有副核，忙任务永远不上核，驱动任务等满 8 秒打 `REAPSMP FAIL timeout`。
+    // 位置约束：须早于 smp_bringup——副核进 park 环之前要读到已就位的忙任务盒；同全体 spawn 先例 sched::init 后 + boot DAIF 屏蔽窗内。
+    // 忙任务不走 spawn：内核任务经 place() 恒落 CPU0 的环，要由副核自己挂环（见 secondary_main）；这里只造盒（忙任务一枚、第一幕的占位盒一枚、第二幕的占位盒一批）、存槽，并在 CPU0 起驱动任务（两幕的判决行由它打——UART 单写者，副核不打印）。
+    if berry_hal_aarch64::fwcfg::find_file(REAPSMP_PROBE_NAME).is_some() {
+        // storm 门族惯例：行在 ⟺ 门态可 grep 判别；缺席侧零行。
+        berry_hal_aarch64::uart_puts(b"REAPSMP gate on\n");
+        // 忙任务盒：家核写 1——判完长睡后，超时唤醒按家核回 CPU1 的环。
+        let busy: &'static mut berry_sched::Task =
+            alloc::boxed::Box::leak(berry_sched::Task::new_kernel_with_as(
+                task_reapsmp_busy,
+                0,
+                b"reapsmp_busy",
+                0,
+                0,
+            ));
+        busy.prio_base = REAPSMP_PRIO_BUSY;
+        busy.prio_effective = REAPSMP_PRIO_BUSY;
+        busy.home_cpu = 1;
+        // 占位盒：家核同写 1——它由 CPU1 压队，归属与压队核一致。
+        let dummy: &'static mut berry_sched::Task =
+            alloc::boxed::Box::leak(berry_sched::Task::new_kernel_with_as(
+                task_reapsmp_dummy,
+                0,
+                b"reapsmp_dummy",
+                0,
+                0,
+            ));
+        dummy.home_cpu = 1;
+        REAPSMP_BUSY.store(busy as *mut berry_sched::Task, core::sync::atomic::Ordering::Relaxed);
+        REAPSMP_DUMMY.store(dummy as *mut berry_sched::Task, core::sync::atomic::Ordering::Relaxed);
+        // 第二幕的占位盒（一批）：家核写 1、由 CPU0 上的驱动任务成批压队——条目按家核落 CPU1 的槽，每枚随行一发发往 CPU1 的踢（深 park 的 CPU1 由它叫醒排水；踢的发送数是判据，必要性不是）。
+        let mut xdummies: alloc::vec::Vec<*mut berry_sched::Task> = alloc::vec::Vec::new();
+        for _ in 0..REAPSMP_X_BURST {
+            let xdummy: &'static mut berry_sched::Task =
+                alloc::boxed::Box::leak(berry_sched::Task::new_kernel_with_as(
+                    task_reapsmp_dummy,
+                    0,
+                    b"reapsmp_xdummy",
+                    0,
+                    0,
+                ));
+            xdummy.home_cpu = 1;
+            xdummies.push(xdummy as *mut berry_sched::Task);
+        }
+        let xdummies: &'static mut [*mut berry_sched::Task] =
+            alloc::boxed::Box::leak(xdummies.into_boxed_slice());
+        REAPSMP_XDUMMIES.store(xdummies.as_mut_ptr(), core::sync::atomic::Ordering::Relaxed);
+        // 指针都先落、门后开：副核 Acquire 读到门真即可取到指针。
+        REAPSMP_ON.store(true, core::sync::atomic::Ordering::Release);
+        berry_sched::spawn_with(task_reapsmp_driver, 0, b"reapsmp", REAPLB_PRIO_DRIVER);
+    }
+
 
     // 舰队/服务段通道与表原语统一引入（原舰队段内三处就地 use 收编提前——
     // 06 号修窗件 1 起 demo-face 门把舰队段整段让位，console/pi/intent/fa/
@@ -1355,14 +1708,14 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // 舰队缺席则 2000 轮忙等后 panic，结构性依赖舰队故随舰同门）。
     // waiter 'W'/pinger 'P'/ponger 'p' 见下方各自门内块。
     if demo_face {
-        let mut up_good =
-            user::UserProcess::build(mm::frames(), user::user_good_code(), user::USER_MAGIC);
+        let up_good =
+            user::UserProcess::build(user::user_good_code(), user::USER_MAGIC);
         let up_rogue_ptr =
-            user::UserProcess::build(mm::frames(), user::user_rogue_ptr_code(), user::USER_MAGIC);
+            user::UserProcess::build(user::user_rogue_ptr_code(), user::USER_MAGIC);
         let up_abuser =
-            user::UserProcess::build(mm::frames(), user::user_abuser_code(), user::USER_MAGIC);
+            user::UserProcess::build(user::user_abuser_code(), user::USER_MAGIC);
         let up_spawner =
-            user::UserProcess::build(mm::frames(), user::user_spawner_code(), user::USER_MAGIC);
+            user::UserProcess::build(user::user_spawner_code(), user::USER_MAGIC);
 
         // 3-4a：per-process 表拆分——每个 boot 手搭用户进程一张 leak 常驻表
         //（任务 tag 指向它，EL0 syscall 派发到自己的表；v1 无进程退出，表同寿）。
@@ -1418,8 +1771,15 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // 4-0 验收（`IPC设计.md` Phase 4 拆步表）：sleeper/waker 对打——超时自醒
     // （'T'）+ 条件唤醒（'K'）双路径全绿打 `BLOCK ok`（smoke 第 14 标记）。
     // ktest 在 sched::init 前跑不能睡，睡眠面只能走 boot spawn 活证。
-    berry_sched::spawn(task_sleeper, 0, b"sleeper");
-    berry_sched::spawn(task_waker, 0, b"waker");
+    // 开机双模式 §9：生产形不起这一对。waker 等 sleeper 走完两条路径的方式是在
+    // 最高优先级上忙转，别的任务只能等它的时间片到期——2026-11-30 在内核里加了
+    // 诊断行的自检形一靴实测，它忙转了三段共 340 毫秒（191、148、1.4）。生产形
+    // 没有 `BLOCK ok` 标记；watchdog（挂在演示面门内）的唤醒环断言以
+    // BLOCK_BOOT_DONE 为门槛，不起这一对就恒不验（两条路径的覆盖留在自检形）。
+    if !prod_form() {
+        berry_sched::spawn(task_sleeper, 0, b"sleeper");
+        berry_sched::spawn(task_waker, 0, b"waker");
+    }
 
     // 4-1 验收（`IPC设计.md` Phase 4 拆步表 4-1）：阻塞 object_wait_one——
     // waiter（EL0）三路（超时 -ETIMEDOUT / poll 命中回写全满足集 / 真睡被
@@ -1431,7 +1791,7 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // 无对端即验收失去意义），与其 Event 同门让位。
     if demo_face {
         let up_waiter =
-            user::UserProcess::build(mm::frames(), user::user_waiter_code(), user::USER_MAGIC);
+            user::UserProcess::build(user::user_waiter_code(), user::USER_MAGIC);
         let ht_waiter: &'static mut HandleTable =
             alloc::boxed::Box::leak(alloc::boxed::Box::new(HandleTable::new()));
         let h_ev_kernel = syscall::bootstrap_table()
@@ -1463,9 +1823,9 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // ——EL0 演示舰成员，挂 demo-face 门（表/通道对/哑 Event 同让）。
     if demo_face {
         let up_pinger =
-            user::UserProcess::build(mm::frames(), user::user_pinger_code(), user::USER_MAGIC);
+            user::UserProcess::build(user::user_pinger_code(), user::USER_MAGIC);
         let up_ponger =
-            user::UserProcess::build(mm::frames(), user::user_ponger_code(), user::USER_MAGIC);
+            user::UserProcess::build(user::user_ponger_code(), user::USER_MAGIC);
         let ht_pinger: &'static mut HandleTable =
             alloc::boxed::Box::leak(alloc::boxed::Box::new(HandleTable::new()));
         let ht_ponger: &'static mut HandleTable =
@@ -1552,6 +1912,57 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         ((h_ev_pi as usize) << 32) | h_end_s as usize, b"pi_server");
     berry_sched::spawn(task_pi_probe, h_ev_pi as usize, b"pi_probe");
     berry_sched::spawn_with(task_pi_client, h_end_c as usize, b"pi_client", 32);
+
+    // 4-3b 钩子发射口径验收（零命中唤醒不发睡眠队列钩子）：司机 piwh 加两个
+    // 帮手（哨兵帮手由司机在第 ③ 步前派生）。通道对只给捐赠者帮手睡——永不
+    // 置位，收尾由司机定向唤醒放行。撞桶唤醒键 K2 在此按 `wait_bucket` 搜出。
+    let h_piwh_c = syscall::bootstrap_table()
+        .insert(KernelObj::Channel(ChannelEnd::try_unpaired(false).expect("main: 建 piwh 端 C")),
+                RIGHT_SEND | RIGHT_RECV)
+        .expect("main: piwh 端 C 进内核侧表");
+    let h_piwh_s = syscall::bootstrap_table()
+        .insert(KernelObj::Channel(ChannelEnd::try_unpaired(false).expect("main: 建 piwh 端 S")),
+                RIGHT_SEND | RIGHT_RECV | crate::handle::RIGHT_TRANSFER)
+        .expect("main: piwh 端 S 进内核侧表");
+    let (pc2, ps2) = (
+        syscall::bootstrap_table().get_raw(h_piwh_c, ObjType::Channel, 0)
+            .expect("main: 取 piwh 端 C ObjRef").0,
+        syscall::bootstrap_table().get_raw(h_piwh_s, ObjType::Channel, 0)
+            .expect("main: 取 piwh 端 S ObjRef").0,
+    );
+    // SAFETY: 两端刚 insert + get_raw 过（在表、类型 Channel）——pair 完成互钉。
+    unsafe { ChannelEnd::pair(pc2, ps2) };
+    let piwh_k1 = core::ptr::addr_of!(PIWH_KEY) as usize;
+    let piwh_gap = (1..=4096usize)
+        .find(|g| berry_wqmatch::keyroute::wait_bucket(piwh_k1 + 8 * g) == berry_wqmatch::keyroute::wait_bucket(piwh_k1))
+        .expect("main: piwh 撞桶键（4096 步内必有同桶者）");
+    PIWH_GAP.store(piwh_gap, core::sync::atomic::Ordering::Relaxed);
+    let piwh_ec = pc2.as_ptr() as usize;
+    // 司机第 ④ 步转移随行句柄用的通道对（两端都在内核侧表；没人等它——收发
+    // 的唤醒恒零命中，重推计数的增量只能来自转移两步的显式重推）。随行的是
+    // 捐赠者通道对端 S 的句柄（带转移权）。
+    let h_piwh_m0 = syscall::bootstrap_table()
+        .insert(KernelObj::Channel(ChannelEnd::try_unpaired(false).expect("main: 建 piwh 转移端 0")),
+                RIGHT_SEND | RIGHT_RECV)
+        .expect("main: piwh 转移端 0 进内核侧表");
+    let h_piwh_m1 = syscall::bootstrap_table()
+        .insert(KernelObj::Channel(ChannelEnd::try_unpaired(false).expect("main: 建 piwh 转移端 1")),
+                RIGHT_SEND | RIGHT_RECV)
+        .expect("main: piwh 转移端 1 进内核侧表");
+    let (pm0, pm1) = (
+        syscall::bootstrap_table().get_raw(h_piwh_m0, ObjType::Channel, 0)
+            .expect("main: 取 piwh 转移端 0 ObjRef").0,
+        syscall::bootstrap_table().get_raw(h_piwh_m1, ObjType::Channel, 0)
+            .expect("main: 取 piwh 转移端 1 ObjRef").0,
+    );
+    // SAFETY: 两端刚 insert + get_raw 过（在表、类型 Channel）——pair 完成互钉。
+    unsafe { ChannelEnd::pair(pm0, pm1) };
+    PIWH_CHAN.store(h_piwh_m0 as u64 | (h_piwh_m1 as u64) << 32, core::sync::atomic::Ordering::Relaxed);
+    PIWH_CARRY.store(h_piwh_s, core::sync::atomic::Ordering::Relaxed);
+    PIWH_RECV_OBJ.store(pm1.as_ptr() as usize, core::sync::atomic::Ordering::Relaxed);
+    berry_sched::spawn_with(task_piwh_w, piwh_k1, b"piwh_w", 5);
+    berry_sched::spawn_with(task_piwh_d, piwh_ec, b"piwh_d", 5);
+    berry_sched::spawn_with(task_piwh, piwh_ec, b"piwh", 4);
 
     // 4-3c 验收（`IPC设计.md` Phase 4 拆步表 4-3 后半，intent 五件套落地）：
     // 六内核任务全真 SVC——driver(0x02) 三发 → mid(0x04) recv 借入 0x02 / 借入
@@ -1713,7 +2124,7 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // 侧标记缺失/watchdog 错杀断言兜底）。PI：两 EL0 各持私有表、全 prio 0
     // ——互为 donor/受捐的捐赠额恒 0，无级联面。----
     let up_svcmgr =
-        user::UserProcess::build(mm::frames(), user::user_svcmgr_code(), user::USER_MAGIC);
+        user::UserProcess::build(user::user_svcmgr_code(), user::USER_MAGIC);
     let ht_svcmgr: &'static mut HandleTable =
         alloc::boxed::Box::leak(alloc::boxed::Box::new(HandleTable::new()));
     // console 发端 = svcmgr 表**首插**（0x0001_0001）——入口 x0 传入（模板
@@ -1855,11 +2266,21 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // fb 段 buddy 双写风险不在此打点自证（handoff 已 move）：RamfbDxe fb
     // 是 AllocatePages 产物（非 Conventional，V-1b pass2 已 reserve），
     // 兜底证据 = guifbd 像素读回差分断言（`FBW ok` 缺失即 loud）。----
+    // fbinfo 页句柄（第 6 插 0x0001_0006）——svcmgr 起立后刷第 11 域用（见 spawn 后）。
+    let mut h_fbinfo: Option<u32> = None;
     if rootfs_present {
         if let Some((fb_pa, w, h, stride, fmt)) = gop_saved {
             // 幅 = ceil_page(stride×h)（实测 800×600×4 = 1,920,000B → 469 页）。
             let fb_bytes = (stride as u64) * (h as u64);
             let fb_len = ((fb_bytes + 0xFFF) / 0x1000) * 0x1000;
+            // 开机双模式（契约 §2/设计 §1.4）：内核写过了这块缓冲（ktest 形自画或
+            // 第 0 帧不在位的整屏清黑）——交付 fb VMO 前对缓冲段做一次 dcache
+            // clean。内核经 phys_to_virt 以 Normal WB 写，guifbd 经 create_mmio 以
+            // Device-nGnRnE 写同一物理页；QEMU 不建模缓存无感，真机是陈旧数据面
+            //（缓存属性过渡钩手——映射属性单一化归 S7 真机面）。
+            if fb_kernel_written {
+                berry_hal_aarch64::cache_poc_clean(phys_to_virt(fb_pa as usize), fb_bytes as usize);
+            }
             match vmo::Vmo::create_mmio(fb_pa as usize, fb_len as usize) {
                 Ok(vmo) => {
                     let h_fb = ht_svcmgr
@@ -1872,26 +2293,65 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
                         h_fb, 0x0001_0005,
                         "main: svcmgr 表 fb VMO 须第 5 插 0x0001_0005（编译侧硬编码）"
                     );
-                    // 几何 info VMO：72B = fb_pa/w/h/stride/fmt/gui/refresh_hz
-                    // + 软面板 cfg 两域 = 九域 u64 LE（一页 VMO，create+
-                    // commit+write 三连——rootfs VMO 同款；第 7 域 = 刀1
-                    // 率通路尾插、第 8/9 域 = 刀2 软面板 cfg（model/mode/
-                    // seed + 故障旋钮，位布局 = guiproto
-                    // `softpanel::PanelCfg::pack_domains` 手镜像），add-only
-                    // 不重排——旧 guifbd 只读前 56B 无扰动，新 guifbd 读
-                    // 旧内核零页 = 0 → 缺省态）。
+                    // 几何 info VMO：一页 4096B（契约 §5，单源 berry_hofface::bootinfo）。
+                    // 第 1 到 9 域现役（fb_pa/w/h/stride/fmt/gui 三态/hz/软面板两域，
+                    // 72B——旧读者读前 72B 无扰动）；第 10 到 14 域本刀尾插（add-only
+                    // 不重排）：10 = boot_face 原值 + 生产形旗/logo_drawn/fb_is_blt_only；
+                    // 11 = 内核纪元末真值千分率 + 当前阶段号 + 内核画过条区；
+                    // 12 = loader_log_len；13 = logo_rect 压四个 u16；14 = 保留零；
+                    // 页内 512 起装载器日志（帽 2048，LF 行尾，有效长度见第 12 域）。
+                    // svcmgr 的 GUIFBD_FBINFO_SNAP 与 guifbd 的读长须改成 4096。
                     let (panel_d7, panel_d8) = panel_cfg_req();
-                    let mut info = [0u8; 72];
-                    info[0..8].copy_from_slice(&fb_pa.to_le_bytes());
-                    info[8..16].copy_from_slice(&(w as u64).to_le_bytes());
-                    info[16..24].copy_from_slice(&(h as u64).to_le_bytes());
-                    info[24..32].copy_from_slice(&(stride as u64).to_le_bytes());
-                    info[32..40].copy_from_slice(&(fmt as u64).to_le_bytes());
-                    info[40..48].copy_from_slice(&(gui_mode_val as u64).to_le_bytes());
-                    info[40..48].copy_from_slice(&(gui_mode as u64).to_le_bytes());
-                    info[48..56].copy_from_slice(&(gui_hz as u64).to_le_bytes());
-                    info[56..64].copy_from_slice(&panel_d7.to_le_bytes());
-                    info[64..72].copy_from_slice(&panel_d8.to_le_bytes());
+                    let mut info = [0u8; berry_hofface::bootinfo::PAGE];
+                    use berry_hofface::bootinfo as bi;
+                    bi::wr64(&mut info, bi::OFF_FB_PA, fb_pa);
+                    bi::wr64(&mut info, bi::OFF_W, w as u64);
+                    bi::wr64(&mut info, bi::OFF_H, h as u64);
+                    bi::wr64(&mut info, bi::OFF_STRIDE, stride as u64);
+                    bi::wr64(&mut info, bi::OFF_FMT, fmt as u64);
+                    // 第 6 域三态（0 非 GUI / 1 GUI+splash / 2 GUI+verbose）——
+                    // 2026-11-30 止血：此前紧跟的一行把它覆写成布尔，
+                    // verbose 态到不了 guifbd（契约 §5）。
+                    bi::wr64(&mut info, bi::OFF_GUI_MODE, gui_mode_val);
+                    bi::wr64(&mut info, bi::OFF_HZ, gui_hz as u64);
+                    bi::wr64(&mut info, bi::OFF_PANEL_D7, panel_d7);
+                    bi::wr64(&mut info, bi::OFF_PANEL_D8, panel_d8);
+                    // 第 10 域：boot_face 原值 + 生产形旗（`noktest` 在席，PROD_FORM
+                    // 已在本点之前置位）+ logo_drawn + fb_is_blt_only。
+                    let flags = bi::flags_pack(v4.boot_face, prod_form(), v4.logo_drawn, v4.fb_is_blt_only)
+                        | if berry_hal_aarch64::fwcfg::find_file("opt/berry/accel").is_some() {
+                            bi::FLAG_ACCEL_HW
+                        } else {
+                            0
+                        };
+                    bi::wr64(&mut info, bi::OFF_FLAGS, flags);
+                    // 第 11 域：内核纪元末真值（按缺省表取最近一条内核侧阶段的段末
+                    // 千分率——此刻是 KERNEL_SCHED 432‰；svcmgr 起立后本域再刷一次
+                    // 到 KERNEL_SVCMGR 440‰）+ 当前阶段号 + 内核画过条区（只有 ktest
+                    // 形自画会置）。
+                    let (permille, stage) = bootface::kernel_truth();
+                    bi::wr64(
+                        &mut info,
+                        bi::OFF_KERNEL_TRUTH,
+                        bi::truth_pack(permille as u32, stage as u32, fb_kernel_selfdraw),
+                    );
+                    // 第 12 域：装载器日志有效长度（门不过即 0）；日志本体拷进页内 +512。
+                    let log_len = match v4.loader_log {
+                        Some((pa, len)) => {
+                            let src = phys_to_virt(pa as usize) as *const u8;
+                            let n = (len as usize).min(bi::LOADER_LOG_CAP);
+                            // SAFETY: loader_log_gate 已验 pa 页对齐、[pa, pa+len) 落
+                            // [RAM_BASE, RAM_TOP)——高半直映 L2 全覆盖；boot 单线程、
+                            // BerryBoot 写完才 br entry。整页读不越页（len ≤ 2048 ≤ 页）。
+                            info[bi::OFF_LOADER_LOG..bi::OFF_LOADER_LOG + n]
+                                .copy_from_slice(unsafe { core::slice::from_raw_parts(src, n) });
+                            n as u64
+                        }
+                        None => 0,
+                    };
+                    bi::wr64(&mut info, bi::OFF_LOADER_LOG_LEN, log_len);
+                    // 第 13 域：logo_rect 压四个 u16；第 14 域零（页已零初始化）。
+                    bi::wr64(&mut info, bi::OFF_LOGO_RECT, bi::logo_rect_pack(v4.logo_rect));
                     let mut ivmo =
                         vmo::Vmo::create(4096).expect("main: fbinfo Vmo create");
                     ivmo.commit(mm::frames(), 0, 4096)
@@ -1904,6 +2364,7 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
                         h_info, 0x0001_0006,
                         "main: svcmgr 表 fbinfo VMO 须第 6 插 0x0001_0006（编译侧硬编码）"
                     );
+                    h_fbinfo = Some(h_info);
                     berry_hal_aarch64::uart_puts(b"FB vmo=0x10005 pages=");
                     berry_hal_aarch64::uart_put_dec(fb_len / 0x1000);
                     berry_hal_aarch64::uart_puts(b"\n");
@@ -1962,43 +2423,6 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
                     unsafe {
                         *core::ptr::addr_of_mut!(FB_PIPE_H) = h_end_kfb;
                     }
-                    // AM-2b 裁决①：压力 Event dup 进 svcmgr 表**第 8 插定值
-                    // 0x0001_0008**（console 1/rootfs 2/endB2 3/virtio 4/
-                    // fb VMO 5/fbinfo 6/endB_fb 7 之后——GOP 相位内表序确定，
-                    // boot assert 拦漂移；裸相/rootfs-无-fb 相缺席 = svcmgr
-                    // 查表 -EBADF，同 fb/virtio 惯例——am 未成形，env 块
-                    // extras 迁交随消费链段）。授 SIGNAL|DUPLICATE
-                    //（`event_create` 出生授同口径，abi.toml 0x54 note——
-                    // am 持 SIGNAL 右 `object_signal` 自清位 + svcmgr 需
-                    // DUPLICATE 再迁）。令牌 = boot 接线段第二枚 retain
-                    //（insert_ref 接管既有令牌、不 +1——handle.rs 契约）。
-                    let h_am2b_svc = ht_svcmgr
-                        .insert_ref(p_am2b, handle::RIGHT_SIGNAL | handle::RIGHT_DUPLICATE | handle::RIGHT_TRANSFER)
-                        .expect("main: AM-2b 压力 Event dup 进 svcmgr 表");
-                    assert_eq!(
-                        h_am2b_svc, 0x0001_0008,
-                        "main: svcmgr 表 AM-2b 压力 Event 须第 8 插 0x0001_0008（编译侧硬编码）"
-                    );
-                    // VER 运行时查询面：boot 建只读 version VMO——1 页版本身份
-                    // 结构体（sysver 模块编译期 env! 成像，零运行时取数；fbinfo
-                    // VMO 同款 create+commit+write 三连）插 svcmgr 表**第 9 插
-                    // 定值 0x0001_0009**（与第 8 插同 fb GOP 相位同分支，表序
-                    // 确定——boot assert 拦漂移；裸相/rootfs-无-fb 相缺席 =
-                    // svcmgr 查表 -EBADF，同 fb/virtio 惯例）。rights 仅
-                    // READ——版本面禁写（vmo_write 放宽面拒；权限在 handle
-                    // 不在对象），内核侧不留柄（boot 即写即交，无 dup 消费面）。
-                    let h_sysver = ht_svcmgr
-                        .insert(
-                            handle::KernelObj::Vmo(
-                                sysver::build_vmo().expect("main: version Vmo 装配（create/commit/write）"),
-                            ),
-                            handle::RIGHT_READ,
-                        )
-                        .expect("main: version VMO 进 svcmgr 表");
-                    assert_eq!(
-                        h_sysver, 0x0001_0009,
-                        "main: svcmgr 表 version VMO 须第 9 插 0x0001_0009（编译侧硬编码）"
-                    );
                 }
                 Err(_) => {
                     // 界检已过仍拒 = fb_pa 非页对齐（RamfbDxe AllocatePages
@@ -2012,33 +2436,96 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         }
     }
 
+    // ---- v4 刀3（boot gifts 解耦 GOP）：压力 Event + 版本 VMO 迁出 fb 相。
+    // rootfs 相无条件在表（无头 CLI 相的压力感知与版本校验不再随 fb 生死）。
+    // 槽位相感知：h_fbinfo 在席（fb 槽 5-7 已落表）→ 8/9（原值零漂移）；
+    // 否则紧随 mmio 第 4 插 = 5/6（svcmgr 侧 H_FB 探针同拍判相——槽 5 的
+    // 类型即真值：fb VMO vs 压力 Event）。裸相（无 rootfs）仍缺席 =
+    // -EBADF 降级（原惯例保真）。rights 与 retain 语义原样（0x54 note）。
+    if rootfs_present {
+        let (e_am2b, e_sysver) = if h_fbinfo.is_some() {
+            (0x0001_0008, 0x0001_0009)
+        } else {
+            (0x0001_0005, 0x0001_0006)
+        };
+        let h_am2b_svc = ht_svcmgr
+            .insert_ref(
+                p_am2b,
+                handle::RIGHT_SIGNAL | handle::RIGHT_DUPLICATE | handle::RIGHT_TRANSFER,
+            )
+            .expect("main: AM-2b 压力 Event dup 进 svcmgr 表");
+        assert_eq!(
+            h_am2b_svc, e_am2b,
+            "main: svcmgr 表 AM-2b 压力 Event 相感知插位（fb 相 0x0001_0008 / 无 fb 相 0x0001_0005——v4 刀3 boot gifts 解耦）"
+        );
+        let h_sysver = ht_svcmgr
+            .insert(
+                handle::KernelObj::Vmo(
+                    sysver::build_vmo().expect("main: version Vmo 装配（create/commit/write）"),
+                ),
+                handle::RIGHT_READ,
+            )
+            .expect("main: version VMO 进 svcmgr 表");
+        assert_eq!(
+            h_sysver, e_sysver,
+            "main: svcmgr 表 version VMO 相感知插位（fb 相 0x0001_0009 / 无 fb 相 0x0001_0006——v4 刀3 boot gifts 解耦）"
+        );
+    }
+
     // D3（G-eco-b）：svcmgr 是首个多页镜像（编译产物内嵌 echo/talker 平像），
     // data/stack 上移——sp 从 `stack_top` 取，不读单页常量。svcmgr 双崩刀
-    // 件 1 起几何：栈 4 页 [0x2b000,0x2f000) + 保护页 [0x2a000,0x2b000)
-    // （sp0=0x2f000 动态字段自动同步——user.rs `USER_STACK_PAGES` 注；下行
+    // 件 1 起几何（2026-12-04 帽 176→192KiB 后的现值）：栈 4 页 [0x33000,0x37000) + 保护页 [0x32000,0x33000)
+    // （sp0=0x37000 动态字段自动同步——user.rs `USER_STACK_PAGES` 注；下行
     // 溢出踩保护页 = 干净 D-abort 被杀，不再静默扎进 data 页腐化控制流）。
     // 06 号修窗件 1 后半：demo-face 门值经 x1 env 旗标随 spawn 递 svcmgr
     //（[`USER_ENV_DEMO_OFF`]——门关时 svcmgr 侧 talker/echo/echo2 演示链
     // 与 'v' 稳态环让位，06 号 §4-1 idle→~0% 的 svcmgr 半边闭合；ON 态
-    // env=0 逐字零漂移）。
+    // env=0 逐字零漂移）。开机双模式 §9：bit 1 = USER_ENV_PROD_FORM（`noktest`
+    // 在席——生产形；svcmgr 侧同值镜像门控 gfxdemo/走查/app 批）。CLI/GUI 分离：
+    // bit 2 = USER_ENV_GUI_OFF（rootfs 内 `etc/boot-params.toml` 第四键
+    // `gui = false`——帧缓存在席也不拉 GUI 服务；键缺席位不置 = 逐字零漂移）。
+    // 调度域遗漏审计 S27：bit 3 = USER_ENV_IT_WAIT（`opt/berry/itwait` 在位）。
+    let svcmgr_env = (if demo_face { 0 } else { USER_ENV_DEMO_OFF })
+        | (if prod_form() { USER_ENV_PROD_FORM } else { 0 })
+        | (if bootparams::gui_off() { USER_ENV_GUI_OFF } else { 0 })
+        | (if it_wait { USER_ENV_IT_WAIT } else { 0 });
     berry_sched::spawn_user_env(
         user::USER_CODE_VA,
         h_cu_svcmgr as usize,
-        if demo_face { 0 } else { USER_ENV_DEMO_OFF },
+        svcmgr_env,
         up_svcmgr.stack_top,
         b"user_svcmgr",
         up_svcmgr.ttbr0_pa,
         up_svcmgr.asid,
         ht_svcmgr as *mut HandleTable as usize,
     );
+    // 开机事件环里程碑 KERNEL_SVCMGR（契约 §6.1：svcmgr 起立后——spawn 即
+    // 起立，IRQ 仍屏蔽、svcmgr 尚未跑）；fbinfo 页第 11 域同时刷到本阶段
+    // 的段末千分率（页已建好插在第 6 插，guifbd 要到 svcmgr 起来后才读得到）。
+    bootface::post(berry_telface::STAGE_KERNEL_SVCMGR, 0);
+    if let Some(h_info) = h_fbinfo {
+        use berry_hofface::bootinfo as bi;
+        let (permille, stage) = bootface::kernel_truth();
+        let mut cell = [0u8; 8];
+        bi::wr64(&mut cell, 0, bi::truth_pack(permille as u32, stage as u32, fb_kernel_selfdraw));
+        // SAFETY: h_info 是本函数插进 svcmgr 表的第 6 插（定值断言已过），类型 Vmo
+        //（get_raw 三门控复核）；boot 单线程窗、svcmgr 尚未运行——无并发写者。句柄
+        // 只带 READ|TRANSFER（用户面只读），内核自身经 as_vmo_mut 刷新是内核内操作。
+        if let Ok((o, _)) = ht_svcmgr.get_raw(h_info, ObjType::Vmo, handle::RIGHT_READ) {
+            if let Some(v) = unsafe { &mut *o.as_ptr() }.obj.as_vmo_mut() {
+                let _ = v.write(bi::OFF_KERNEL_TRUTH, &cell);
+            }
+        }
+    }
     // X-3c-1：svcmgr pager 任务（exec demand 装载收货面）——共享同
     // ttbr0/asid/句柄表：寄存表即 svcmgr .bss 静态（PAGER_REQS），零 IPC。
-    // 入口/栈顶 = svcmgr link-user.ld 钉位（.pager_entry@0x28000 /
-    // .pager_stack 顶 0x29000——**同值双改**；CP-08 扩容自 0x1E000/
-    // 0x20000 上移，D3 帽 160KiB = user.rs `USER_CODE_MAX` 同步）；
+    // 入口/栈顶 = svcmgr link-user.ld 钉位（.pager_entry@0x30000 /
+    // .pager_stack 顶 0x31000——**同值双改**；CP-08 扩容自 0x1E000/
+    // 0x20000 上移，2026-11-29 再上移 16KiB，2026-12-04 三度上移 16KiB，D3 帽
+    // 192KiB = user.rs `USER_CODE_MAX` 同步）；
     // x0=0（pager 无 console 面，入口不读参数）。boot 即在（svcmgr
     // _start 装钩子前空转小睡，无害）。
-    berry_sched::spawn_user(0x28_000, 0, 0x29_000, b"user_svcmgr_pager",
+    berry_sched::spawn_user(0x30_000, 0, 0x31_000, b"user_svcmgr_pager",
                           up_svcmgr.ttbr0_pa, up_svcmgr.asid,
                           ht_svcmgr as *mut HandleTable as usize);
 
@@ -2111,10 +2598,17 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
             tag_p: ht_ab as *mut HandleTable as usize,
             tag_d: ht_ai as *mut HandleTable as usize,
         }));
-    berry_sched::spawn_with_tag(task_ai_demo, ai_ctx as *const AiDemoCtx as usize,
-                                b"ai_demo", 0, ht_ai as *mut HandleTable as usize);
-    berry_sched::spawn_with_tag(task_ai_probe, h_rel_p as usize, b"ai_probe", 0,
-                                ht_pr as *mut HandleTable as usize);
+    // S5C 探针的 g1/g2 验证模式（arm_slice 收紧刀补审 2026-11-24）下不启动
+    // 这一对：本探针测调度时序收益，对负载敏感（上方 rwake 段注的 rt2 容差
+    // 判例同源）。g1/g2 是手动定标模式不进 smoke，缺省模式照常启动。
+    //（ai_probe 的在队 eff 断言不再依赖时序——见 [`task_ai_probe`] 的自刷段。）
+    if S5C_MODE.load(core::sync::atomic::Ordering::Relaxed) == S5C_MODE_DEF {
+        AI_DEMO_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+        berry_sched::spawn_with_tag(task_ai_demo, ai_ctx as *const AiDemoCtx as usize,
+                                    b"ai_demo", 0, ht_ai as *mut HandleTable as usize);
+        berry_sched::spawn_with_tag(task_ai_probe, h_rel_p as usize, b"ai_probe", 0,
+                                    ht_pr as *mut HandleTable as usize);
+    }
 
     // ---- R-1（docs/基准与压力测试设计-v1.0.md §10）：rt_probe 门控 spawn ----
     // 设计只写了「不进 smoke」（公约 7：~34s 采样循环 vs boot 开销 >5s /
@@ -2304,6 +2798,20 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // 零 deadline 任务（user/ 与 kernel/bins/ 无 SA_FLAG_POLICY 消费者）——
     // 端到端证据只此一具。门控同 pilat 形：fw_cfg `opt/berry/s5cprobe` 在位
     // 才 spawn，缺席 = run/smoke 零扰动，EFI 路天然缺席。
+    // g2 验证模式（arm_slice 收紧刀补审 2026-11-24）：不 spawn s5c_dl/s5c_fair，
+    // 改 spawn 两自旋者（prio 0——保证核不停泊、环上恒有不等于 cur 的可选
+    // 者）与被量睡眠者（prio 8，被量对象）；三任务都先宽限睡。
+    if S5C_ARMED.load(core::sync::atomic::Ordering::Relaxed)
+        && S5C_MODE.load(core::sync::atomic::Ordering::Relaxed) == S5C_MODE_G2
+    {
+        berry_sched::spawn_with(task_s5c_g2_spin, 0, b"s5c_g2f", 0);
+        berry_sched::spawn_with(task_s5c_g2_spin, 1, b"s5c_g2g", 0);
+        berry_sched::spawn_with(task_s5c_g2s, 0, b"s5c_g2s", 8);
+        // 门控自证行（PILAT gate on 同款）：行在 ⟺ 三任务已 spawn。
+        berry_hal_aarch64::uart_puts(b"S5C gate on mode=g2\n");
+    }
+    // g1 验证模式在同一门内加注三个注入者（见下方 spawn 与 task_s5c_inj
+    // 注）；缺省形态与 g1 都走本块的 dl/fair spawn。
     if S5C_ARMED.load(core::sync::atomic::Ordering::Relaxed) {
         // s5c_dl 先 spawn（prio = PRIO_DEADLINE——**必须入环前就是 deadline**：
         // DL_ON_RING 账本在 link_back 时刻按 is_deadline 计数（runqueue.rs
@@ -2319,12 +2827,31 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         // 自报 FAIL）。
         berry_sched::spawn_with(task_s5c_dl, 0, b"s5c_dl", berry_sched::PRIO_DEADLINE);
         berry_sched::spawn_with(task_s5c_fair, 0, b"s5c_fair", 0);
+        // g1 验证模式的三个注入者（arm_slice 收紧刀补审 2026-11-24）：i0
+        // prio 0（不高于任何 cur，到期不进 try_preempt 的切换支）、i1/i2
+        // prio 8（低于 dl 的 1000、高于陪跑 0——到期不把 dl 抢下）；arg =
+        // 注入者序号；dl 先于它们入环（注入者读的是环上 s5c_dl 的 vdeadline）。
+        if S5C_MODE.load(core::sync::atomic::Ordering::Relaxed) == S5C_MODE_G1 {
+            berry_sched::spawn_with(task_s5c_inj, 0, b"s5c_i0", 0);
+            berry_sched::spawn_with(task_s5c_inj, 1, b"s5c_i1", 8);
+            berry_sched::spawn_with(task_s5c_inj, 2, b"s5c_i2", 8);
+        }
         // 门控自证行（PILAT gate on 同款）：行在 ⟺ 两任务已 spawn + 档已生效。
         berry_hal_aarch64::uart_puts(b"S5C gate on period_ms=");
         berry_hal_aarch64::uart_put_dec(S5C_PERIOD_MS);
         berry_hal_aarch64::uart_puts(b" budget_ms=");
         berry_hal_aarch64::uart_put_dec(S5C_BUDGET_MS);
         berry_hal_aarch64::uart_puts(b"\n");
+        if S5C_MODE.load(core::sync::atomic::Ordering::Relaxed) == S5C_MODE_G1 {
+            // g1 自证行：行在 ⟺ 三注入者已 spawn；off = budget 的一半（周期）。
+            berry_hal_aarch64::uart_puts(b"S5C g1 on guard=");
+            berry_hal_aarch64::uart_put_dec(S5C_G1_GUARD);
+            berry_hal_aarch64::uart_puts(b" guard0=");
+            berry_hal_aarch64::uart_put_dec(S5C_G1_GUARD0);
+            berry_hal_aarch64::uart_puts(b" off=");
+            berry_hal_aarch64::uart_put_dec(S5C_BUDGET_MS * berry_hal_aarch64::timer::cntfrq() / 1000 / 2);
+            berry_hal_aarch64::uart_puts(b"\n");
+        }
     }
 
     // ---- G3-4（docs/G3全抢占实施设计草案-v1.0.md §4）：bench-lat IPC 路门控 spawn ----
@@ -2438,10 +2965,48 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // svcmgr 崩 B 取证仪表槽（自陷点名：EL0 杀链 FAR==0x4000_0000 时读用户
     // 栈 [SP] 打 `selftrap retsite=...`——见 user.rs `selftrap_retsite` 头注）。
     berry_hal_aarch64::set_selftrap_probe(user::selftrap_retsite);
+    // EL0 故障站点取证仪表槽（fw_cfg 具名键 `opt/berry/exnsite` 在位才注册——缺席 =
+    // 杀链零扰动）：EL0 致命故障的寄存器全集之后打 TTBR0/ASID 对照与 PC/FAR 的页表
+    // 走查（见 user.rs `fault_site` 头注）。门控自证行（wdprobe gate on 同款）。
+    if berry_hal_aarch64::fwcfg::find_file(EXNSITE_PROBE_NAME).is_some() {
+        berry_hal_aarch64::set_fault_site_probe(user::fault_site);
+        berry_hal_aarch64::uart_puts(b"exnsite gate on\n");
+    }
     // G3-1b 落点①接线：syscall 返回边界检查点（SVC 派发尾空探；sched 侧
     // 自带 irqsave 包络）。零行为变更步——注册与否不改变现役行为（探峰恒空），
     // g3-1c 域解蔽后承重。
     berry_hal_aarch64::set_svc_exit_checkpoint(berry_sched::preempt_checkpoint);
+    // 忙核回收驱动点（2026-11-24）：SVC 派发尾回收钩子——退出回收的两条
+    // 延迟队列（REAPQ、HT_DRAINQ）原先只在 idle 环与 yield 切回点驱动，常驻
+    // 忙核上两处都到不了；通道端点 DEAD 面随 HT_DRAINQ 的滞留一并失守
+    //（满队对端的喂入器无帽 BUSY 环卡死 svcmgr 的 boot 链，2026-11-24
+    // 实测）。零积压时每次系统调用返回只付 REAPQ_LEN 的一次原子读加
+    // HT_DRAINQ_LEN 的一次单字读（`process.rs` `exit_reclaim_svc_tail`
+    // 头注）。同上须在 enable_irq 前。
+    berry_hal_aarch64::set_svc_tail_reap(crate::process::exit_reclaim_svc_tail);
+    // 注册自证：槽里须恰是上面这件。ktest 的直调段在本行之前跑、看不到注册行
+    //（任务语境段如 ai_demo 的 bench 在本行之后才被调度、看得到）；喂料自验臂
+    // 又是慢红（要等标记超时）——注册行被删或改指时在这里 boot 期 panic，比两处都早。
+    // SAFETY: boot 单线程窗（IRQ 未开）；槽由上一行写入。
+    assert!(
+        unsafe { berry_hal_aarch64::svc_tail_reap_slot() }
+            .is_some_and(|f| core::ptr::fn_addr_eq(f, crate::process::exit_reclaim_svc_tail as fn())),
+        "SVC 派发尾回收驱动点注册不符"
+    );
+    // 新任务首切钩子（arch 两个首切蹦床起步第一件事，`FIRST_RUN_HOOK` 槽）：
+    // 把本核离场槽里已离场的任务压进 REAPQ——新任务首切不经过任何切换返回点，
+    // 没有这一处，本核上一枚离场任务要滞留到下一次恢复点（`sched::departed_flush`
+    // 头注）。同上须在 enable_irq 与副核拉起之前。
+    // SAFETY: boot 单线程窗（IRQ 未开、副核未起）。
+    unsafe { berry_hal_aarch64::set_first_run_hook(berry_sched::departed_flush_hook) };
+    // 注册自证：槽里须恰是上面这件（同上）。
+    // SAFETY: boot 单线程窗（IRQ 未开）；槽由上一行写入。
+    assert!(
+        unsafe { berry_hal_aarch64::first_run_hook_slot() }.is_some_and(|f| {
+            core::ptr::fn_addr_eq(f, berry_sched::departed_flush_hook as unsafe extern "C" fn())
+        }),
+        "新任务首切钩子注册不符"
+    );
     // G3-1c-1 接线（console 写域解蔽）：with_print_lock 窗包络从 irqsave 换
     // preempt 计数对——enter/+1，exit = 配平 + 按 DAIF 分诊检查点（解蔽窗
     // 出口探峰兑现被双门挡下的切换诉求；屏蔽窗出口跳检查点，零行为差）。
@@ -2608,7 +3173,11 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // 纪律）。单核（默认 -smp 1）CPU_ON 返回 -2 → 一行降级，boot 继续；
     // EL2 机型 / EFI 路按 conduit 门跳过（见 smp.rs 注）。`SMP ok ncores=2`
     // 仅 -smp 2 双核心跳闭环后打（状态谓词，smoke-smp 专用标记）。
-    berry_hal_aarch64::smp::smp_bringup(efi_boot);
+    // 观察轮开关：生产形（`noktest` 在席）不为观察行停那两秒；自检形照旧观察。
+    // Wave 0 W0-8a：ktest 完成后在进入多核与 EL0 运行态前启用硬件 PAN（ARMv8.1+
+    // 生效，清除 SCTLR.SPAN 并置 PSTATE.PAN=1；ARMv8.0 TCG 自动降级为 no-op）。
+    berry_hal_aarch64::uaccess::enable_pan();
+    berry_hal_aarch64::smp::smp_bringup(efi_boot, !prod_form());
     // S-2b PAR 金丝雀门（`docs/SMP-S2实施设计草案-v1.0.md` §5.3）：副核 bring-up
     // 成功（hb2 心跳闭环 → smp_active）才 spawn task_par_probe + 置参与 gate
     //（soak 块同款形态：私有表 + 哑 Event + prio 8 + 有意泄漏）。序硬约束：
@@ -2636,6 +3205,18 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         // S-3b（子案 §9.6 填充点）：bring-up 成功真化拓扑（nr_cpus=2 +
         // capacity[1]）——par_enable 前（gate Release 序先于副核任何读）。
         berry_sched::topo_smp_online();
+        // 平台分级随拓扑真化重算（2026-12-10）：`tier::init()` 全仓原本只在 `sched::init()`
+        // 调一次——那在 bring-up 之前，`nr_cpus()` 恒 1，分级恒落单核档；上面的
+        // `topo_smp_online()` 只刷 `TOPO`、不重算 tier。于是 EAS 放置门、`0x83 policy_bind`
+        // 的 AI advisor 写面、utility / background 两档 timer slack 在所有多核机型上读到的
+        // 都是单核档（实靴 -smp 2：util_ns=10000000 / bg_ns=20000000 / eas=0 / ai=0；2 核
+        // 对称按 `tierface` 分级表应是 `C2MobileHetero`）。这里紧贴拓扑真化再调一次：
+        // 重记硬件快照、按现读的压力重出策略（同靴读数 util_ns=15000000 / bg_ns=
+        // 200000000 / eas=1 / ai=1）。只有多核开机走到这一行——单核机型停在 `sched::init()`
+        // 算的 `C0LowSingle`，逐位不变；ktest 跑在 bring-up 之前、自己调
+        // `topo_smp_online()` 也不经过这里，零 ktest 改动。启动参数三键（slice /
+        // intent_default / timer_slack）各走各的全局，不经本面。
+        berry_sched::tier::init();
         berry_hal_aarch64::smp::par_enable();
         berry_hal_aarch64::uart_puts(b"PAR gate on\n");
     }
@@ -2661,6 +3242,28 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         berry_sched::spawn_with_tag(task_lb_master, ht_lb as *mut HandleTable as usize,
                                     b"lb_master", 8, ht_lb as *mut HandleTable as usize);
         berry_hal_aarch64::uart_puts(b"LB gate on\n");
+    }
+
+    // 多核延杀门控探针（延杀刀，2026-12-05；常量 TERM_PROBE_NAME，任务体见 REAPSMP 探针段后）：
+    // fw_cfg 具名键 `opt/berry/term` 在位才起驱动任务，缺席 = 各相逐行零扰动。配 `-smp 2` 走
+    // 全段（注入口 = tools/smoke-smp.sh 的相 12）；配 `-smp 1` 只走内核任务自标六形就打判决行
+    // 退出——单核靴里 K3 的消费点是定的，突变台拿它钉 tick 里当前带标者的自死（驱动头注）。
+    // 驱动任务带探针私有表（舰队 handle 与自标形子任务的对象都落在这张表里）。位置：LB 门
+    // 之后（同款单门；smp 形的舰队铺核要等副核握手，而探针起跑先等开机验收链走完，所以这里
+    // 不再看 smp_active）；sched::init 后 + boot DAIF 屏蔽窗内。
+    if berry_hal_aarch64::fwcfg::find_file(TERM_PROBE_NAME).is_some() {
+        // 表随探针常驻（lb 门同款 Box::leak）。
+        let ht_term: &'static mut crate::handle::HandleTable =
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(crate::handle::HandleTable::new()));
+        berry_sched::spawn_with_tag(
+            task_term_probe,
+            ht_term as *mut crate::handle::HandleTable as usize,
+            b"termprobe",
+            TERM_PRIO_DRIVER,
+            ht_term as *mut crate::handle::HandleTable as usize,
+        );
+        // storm 门族惯例：行在 ⟺ 门态可 grep 判别；缺席侧零行。
+        berry_hal_aarch64::uart_puts(b"TERM gate on\n");
     }
     // ---- S-4 4-3：ASID 回卷 quiesce 门控 spawn（fw_cfg `opt/berry/asidroll`；
     // smoke-smp 相 4 专递——lb 同款双门）----
@@ -2763,10 +3366,39 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
                                     ht_pp as *mut HandleTable as usize);
         berry_hal_aarch64::uart_puts(b"PP gate on\n");
     }
+    // ---- 相 9：TLDUEL 对飞自解确定性验证门控 spawn（fw_cfg
+    // `opt/berry/tlbduel`；smoke-smp 相 9 专递——pp 同款双门）----
+    // 双门同前例：smp_active（单核 boot 无对核、无对飞可言）+ fw_cfg 具名项
+    //（缺席 = run/smoke 零扰动 + EFI 天然缺席）。只 spawn root 半边（prio 8
+    // 前例同档；私有表纯为 spawn_with_tag 合同——本任务零 handle 操作）；
+    // 副核半边无任务可 spawn（调度器结构性不让内核任务上副核——见
+    // `tlduel_sec_half` 注），由 root 经一次性令牌请副核 park 环入场。
+    // `TLDUEL gate on` 自证行（前例同款：行在 ⟺ 任务已 spawn——相 9 排障
+    // 首查行）。
+    if berry_hal_aarch64::smp::smp_active()
+        && berry_hal_aarch64::fwcfg::find_file(TLDUEL_PROBE_NAME).is_some()
+    {
+        let ht_tlduel: &'static mut HandleTable =
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(HandleTable::new()));
+        berry_sched::spawn_with_tag(task_tlduel, 0, b"tlduel", 8,
+                                    ht_tlduel as *mut HandleTable as usize);
+        berry_hal_aarch64::uart_puts(b"TLDUEL gate on\n");
+    }
+    // ---- 相 10：PTCHURN 门控（fw_cfg `opt/berry/ptchurn`；smoke-smp 相 10
+    // 专递——前例同款双门）----
+    // 臂体归 `ktest::ptchurn_smp_arm`（页表帧 churn 的 SMP 面，产物行
+    // `PTCHURN ok … leak=0` 由其打印）。自证行打在臂函数之前（行在 ⟺ 门
+    // 已过且 smp_active——臂内断言炸时排障以 panic 行为准）。
+    if berry_hal_aarch64::smp::smp_active()
+        && berry_hal_aarch64::fwcfg::find_file(PTCHURN_PROBE_NAME).is_some()
+    {
+        berry_hal_aarch64::uart_puts(b"PTCHURN gate on\n");
+        crate::ktest::ptchurn_smp_arm();
+    }
     // ---- S-5d：soakload 满载载荷门控 spawn（fw_cfg `opt/berry/soakload`；
     // tools/soak-smp.sh 专递——alloc/ht/pp 同款双门）----
     // D2 裁决（SMP-S5 草案 §2）：双核 soak 满载载荷 = 内核门控 EL0 fleet
-    //（root 家核 churn + 写者 spread→CPU1 互抢轮转）。master prio 0（全体
+    //（root 家核 churn + 写者钉到对核互抢轮转）。master prio 0（全体
     // 常驻同档——boot 期一次性 spawn 链后即永睡，不与 soakmon prio-8 心跳
     // 争档）；自证行 `SOAKLOAD fleet on n=` 由 master 在舰队真 spawn 后打
     //（with_print_lock，enable_irq 后语境）——行在 ⟺ 载荷已在打，比 gate
@@ -2816,6 +3448,33 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         berry_sched::spawn_with_tag(task_latsgi_wak, p_latsgi_ev.as_ptr() as usize,
                                     b"latsgi", 0, ht_latsgi as *mut HandleTable as usize);
         berry_hal_aarch64::uart_puts(b"LATSGI gate on\n");
+    }
+    // ---- 审计刀 K1/K2：entrychk 门控 spawn（fw_cfg `opt/berry/entrychk`；
+    // 单核机型即可，不依赖 smp_active）----
+    // 键在位才 spawn task_entrychk（K1 崩溃退出码 / K2 入口寄存器的 EL0 真路径
+    // 验收——ktest 在 sched::init 前跑，两面都盖不到）；缺席 = run/smoke 零
+    // 输出零扰动，EFI 路天然缺席。同窗约束同全体先例：sched::init 后 +
+    // enable_irq 前（boot DAIF 屏蔽窗 spawn）。任务 prio 8（lb_master 同档）；
+    // 表 = 私有表（svc 链 handle 落脚点——caller_table 经 current_tag 取，
+    // lb_master 同合同）。**须与 demo-face=off 同靴**（样本一多杀一个 EL0
+    // 任务，demo-face 在时 G1.5 watchdog 杀数断言必 panic——详
+    // ENTRYCHK_PROBE_NAME 头注）。`entrychk gate on` 自证行（PAR/LB 先例：
+    // 行在 ⟺ 任务已 spawn）；判读再加任务自打的 `ENTRYCHK ok n=3`。
+    if berry_hal_aarch64::fwcfg::find_file(ENTRYCHK_PROBE_NAME).is_some() {
+        if demo_face_on() {
+            // 约束执法（ENTRYCHK_PROBE_NAME 头注）：探针多杀一个 EL0 任务，
+            // 演示舰队在时 G1.5 watchdog 的杀数断言必停机——不起探针，打
+            // 诊断行（`ENTRYCHK ok` 缺席 = 跑架红）。
+            berry_hal_aarch64::uart_puts(
+                b"entrychk gate: needs opt/berry/demo-face=off -- probe not started\n",
+            );
+        } else {
+            let ht_ec: &'static mut HandleTable =
+                alloc::boxed::Box::leak(alloc::boxed::Box::new(HandleTable::new()));
+            berry_sched::spawn_with_tag(task_entrychk, 0, b"entrychk", 8,
+                                        ht_ec as *mut HandleTable as usize);
+            berry_hal_aarch64::uart_puts(b"entrychk gate on\n");
+        }
     }
     // 武装首个时间片 + 解蔽 IRQ：之后 timer 每 slice（10Hz）落 exception_irq → on_irq_tick。
     // SAFETY: 写 CNTV_CTL/CVAL（绝对截止）；EL1。arm_slice 设 ENABLE+不屏蔽（0b01）。
@@ -2930,9 +3589,12 @@ extern "C" fn task_sleeper(_arg: usize) -> ! {
     BLOCK_BOOT_DONE.store(true, core::sync::atomic::Ordering::Relaxed);
     // S-4 4-2：双核窗标记行 PRINT_LOCK 收编（bringup 后裸打与副核调度打印
     // 并发即字节撕行 = smoke 假阴性 240s 超时——实测本行与 sS2b steal 撞拍）。
-    berry_hal_aarch64::kern_lock::with_print_lock(|| {
-        berry_hal_aarch64::uart_puts(b"K BLOCK ok\n");
-    });
+    // 这一行只在自检形有意义：开机双模式 §9，生产形连这一对任务都不起（见 spawn 处）。
+    if !prod_form() {
+        berry_hal_aarch64::kern_lock::with_print_lock(|| {
+            berry_hal_aarch64::uart_puts(b"K BLOCK ok\n");
+        });
+    }
     berry_sched::exit_current()
 }
 
@@ -2947,7 +3609,9 @@ extern "C" fn task_sleeper(_arg: usize) -> ! {
 /// 非零位」都命中——ponger 稳态全程挂哨兵，本循环的定向轮询会误摘它一票，
 /// 返回计数混入哨兵误醒（可能 1 也可能 ≥2），不再可信。改看 sleeper 置的
 /// 完成标志：定向唤醒语义不变（SLEEP_OBJ+1<<33 的精确匹配只可能来自本循
-/// 环）；被误醒的哨兵者由其重验循环自行回睡（4-2b 设计内行为，无害）。
+/// 环；被误醒的哨兵者由其重验循环自行回睡（4-2b 设计内行为，无害）。
+///
+/// 只在自检形被拉起：忙转占在最高优先级上，生产形不起这一对（spawn 处注）。
 extern "C" fn task_waker(_arg: usize) -> ! {
     while !BLOCK_BOOT_DONE.load(core::sync::atomic::Ordering::Relaxed) {
         berry_hal_aarch64::kern_lock::klock_enter();
@@ -3135,9 +3799,12 @@ extern "C" fn task_pi_probe(arg: usize) -> ! {
         "pi_probe: signal E 放行"
     );
     // S-4 4-2：双核窗标记行 PRINT_LOCK 收编（同 K BLOCK——裸打撕行面）。
-    berry_hal_aarch64::kern_lock::with_print_lock(|| {
-        berry_hal_aarch64::uart_puts(b"I PI ok\n");
-    });
+    // 开机双模式 §9：按 PROD_FORM 门控到 ktest 形（生产形零新增串口行）。
+    if !prod_form() {
+        berry_hal_aarch64::kern_lock::with_print_lock(|| {
+            berry_hal_aarch64::uart_puts(b"I PI ok\n");
+        });
+    }
     berry_sched::exit_current()
 }
 
@@ -3184,6 +3851,311 @@ extern "C" fn task_pi_client(arg: usize) -> ! {
         0,
         "pi_client: 腾位后补发"
     );
+    berry_sched::exit_current()
+}
+
+// ---- 4-3b 钩子发射口径验收（零命中唤醒不发睡眠队列钩子，2026-11-28）----
+//
+// 唤醒匹配扫过睡眠队列却没摘到人时，睡眠者集合没动、捐赠图没变——钩子不
+// 发（与门清空即返同口径）。此前无条件发射：唤醒键所在的等待桶被别的等
+// 待者占住（散列撞桶）或哨兵在队时，门放行的无等待者唤醒每次白付一遍 PI
+// 全图重推（ai_demo 的 pong 每次往返有两次结构性零命中唤醒，撞桶的靴里
+// 重推从每往返 3 趟涨到 5 趟；task_waker 的轮询环同理成风暴）。本臂把口径
+// 钉成机器断言。
+
+/// piwh 的不透明键 K1（W 帮手睡它）。撞桶唤醒键 K2 = K1 + 8 × [`PIWH_GAP`]
+/// ——与 K1 同一个等待桶、键值不同。
+static PIWH_KEY: u8 = 0;
+/// K2 相对 K1 的字节偏移（boot 期按 `wait_bucket` 搜出后存入）。
+static PIWH_GAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// 第 ④ 步转移随行句柄用的通道对：低 32 位发送端句柄、高 32 位接收端句柄。
+static PIWH_CHAN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// 第 ④ 步随消息转移的句柄（捐赠者通道对端 S——带转移权）。
+static PIWH_CARRY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// 转移通道接收端的 ObjRef 地址（慢路径两步里两个接收帮手睡它）。
+static PIWH_RECV_OBJ: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// 哨兵帮手的收工旗（司机置位后摘它——没旗它醒来只能回睡）。
+static PIWH_RELEASED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// W 帮手睡 K1 所等的用户位（登记见 [`USER_SIGNAL_BITS`]）。
+const PIWH_BIT: u64 = 1 << 54;
+/// 哨兵帮手在 WAIT_ANY 上所等的用户位（登记见 [`USER_SIGNAL_BITS`]）。
+const PIWH_S_BIT: u64 = 1 << 55;
+
+/// 帮手睡前后的 klock 包络（内核任务 block_current 须 IRQ 屏蔽——task_sleeper
+/// 同款）；100 秒帽兜底，超时即断言自报名。
+fn piwh_sleep(obj: usize, signals: u64) -> berry_sched::WakeReason {
+    let deadline = berry_hal_aarch64::timer::cntvct() + 100 * berry_hal_aarch64::timer::cntfrq();
+    berry_hal_aarch64::kern_lock::klock_enter();
+    let r = berry_sched::block_current(obj, signals, deadline);
+    berry_hal_aarch64::kern_lock::klock_exit();
+    r
+}
+
+/// piwh 帮手 W：睡不透明键 K1 等用户位，被司机定向唤醒后即退。
+extern "C" fn task_piwh_w(arg: usize) -> ! {
+    let r = piwh_sleep(arg, PIWH_BIT);
+    assert!(r == berry_sched::WakeReason::Signaled, "piwh_w: 醒因非 Signaled（司机未在帽内唤醒）");
+    berry_sched::exit_current()
+}
+
+/// piwh 帮手 D（捐赠者）：睡通道端的 READABLE——重推门因此常开；被司机收尾
+/// 唤醒后即退。基础优先级须大于零（优先级为零的睡眠者不算捐赠者）。
+extern "C" fn task_piwh_d(arg: usize) -> ! {
+    let r = piwh_sleep(arg, crate::handle::SIGNAL_READABLE);
+    assert!(r == berry_sched::WakeReason::Signaled, "piwh_d: 醒因非 Signaled（司机未在帽内唤醒）");
+    berry_sched::exit_current()
+}
+
+/// piwh 帮手 S（哨兵）：循环睡 WAIT_ANY 等用户位——醒来见收工旗才退。
+extern "C" fn task_piwh_s(_arg: usize) -> ! {
+    loop {
+        let r = piwh_sleep(berry_sched::WAIT_ANY, PIWH_S_BIT);
+        assert!(r == berry_sched::WakeReason::Signaled, "piwh_s: 醒因非 Signaled（司机未在帽内唤醒）");
+        if PIWH_RELEASED.load(core::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+    }
+    berry_sched::exit_current()
+}
+
+/// piwh 帮手 R（两个同名实例）：睡转移通道接收端的 READABLE，被带件唤醒后
+/// 即退。
+extern "C" fn task_piwh_r(arg: usize) -> ! {
+    let r = piwh_sleep(arg, crate::handle::SIGNAL_READABLE);
+    assert!(r == berry_sched::WakeReason::Signaled, "piwh_r: 醒因非 Signaled（司机未在帽内唤醒）");
+    berry_sched::exit_current()
+}
+
+/// piwh 司机。帮手的优先级（5）都压过司机（4）：严格优先下让出只让得动
+/// 同级与更高级，帮手不压过司机就永远轮不上入睡。①②③ 每步在一个 IRQ 屏蔽
+/// 窗内「读本核重推计数 → 唤醒 → 再读」，别处的睡眠队列变动插不进来，计数
+/// 比对是精确等值（计数按核分计——对核的重推不混进来）：
+/// ① `wake_matching(K2)`：与 K1 同桶、无匹配者——门因同桶等待者不清、扫描零
+///    命中，重推计数不得变；
+/// ② `wake_matching(K1)`：真摘到 W——计数加一；
+/// ③ 哨兵在队：掩码为零的唤醒零命中——计数不变；带哨兵位的唤醒摘到哨兵——
+///    计数加一。
+/// ④ 句柄随消息转出发送者表、收进接收者表之后各重推一次（转移用的通道
+///    没人等，两步里的唤醒恒零命中）；接收端上睡两个等待者时发送走慢路径
+///    ——唤醒命中，重推只由唤醒链发一次，其后的接收零命中、补一次。④ 是
+///    系统调用：体内为拷用户内存会短暂解蔽、尾部检查点可切任务，本核每拍的
+///    超时扫描也会重推，所以 ④ 判「显式重推点恰发一次（命中臂恰零次）」加
+///    「本核重推不少于一次」，不判全局精确值。
+/// 前提逐条断言（两键同桶、帮手确实在队且等待字段如约、重推门开着、门对
+/// 唤醒键不清），免得空过。全过打 `PIWH ok`。
+extern "C" fn task_piwh(arg: usize) -> ! {
+    use core::sync::atomic::Ordering::Relaxed;
+    use crate::handle::SIGNAL_READABLE;
+    let ec = arg;
+    let k1 = core::ptr::addr_of!(PIWH_KEY) as usize;
+    let k2 = k1 + 8 * PIWH_GAP.load(Relaxed);
+    assert_eq!(
+        berry_wqmatch::keyroute::wait_bucket(k1),
+        berry_wqmatch::keyroute::wait_bucket(k2),
+        "piwh: 两个键须落在同一个等待桶"
+    );
+    let slice = berry_hal_aarch64::timer::slice_cycles();
+
+    /// SLEEPQ 上名为 `name`、等待字段恰为 (`obj`, `sig`) 的睡眠者个数。
+    /// 调用契约同 [`berry_sched::for_each_sleeper`]（IRQ 屏蔽窗或锁窗内）。
+    fn asleep(name: &'static [u8], obj: usize, sig: u64) -> usize {
+        let mut hit = 0;
+        berry_sched::for_each_sleeper(|t| {
+            if t.name == name && t.wait_obj == obj && t.wait_signals == sig {
+                hit += 1;
+            }
+        });
+        hit
+    }
+
+    /// 等到 `pred` 成立：每轮在 klock 窗内读，读不中让出一拍；至多 4 个时间片。
+    fn settle(slice: u64, mut pred: impl FnMut() -> bool) -> bool {
+        let t0 = berry_hal_aarch64::timer::cntvct();
+        loop {
+            berry_hal_aarch64::kern_lock::klock_enter();
+            let ok = pred();
+            berry_hal_aarch64::kern_lock::klock_exit();
+            if ok {
+                return true;
+            }
+            if berry_hal_aarch64::timer::cntvct() - t0 > 4 * slice {
+                return false;
+            }
+            berry_sched::yield_now();
+        }
+    }
+
+    assert!(
+        settle(slice, || {
+            asleep(b"piwh_w", k1, PIWH_BIT) >= 1 && asleep(b"piwh_d", ec, SIGNAL_READABLE) >= 1
+        }),
+        "piwh: 两个帮手未在期限内入睡（时序未达）"
+    );
+    // ① 撞桶的零命中唤醒。
+    berry_hal_aarch64::disable_irq();
+    assert!(berry_sched::pi_recompute_needed(), "piwh: 重推门须开（捐赠者在队）");
+    assert!(
+        !berry_sched::wake_gate_clear(k2),
+        "piwh: 同桶等待者在队，门对撞桶唤醒键须不清"
+    );
+    let c0 = crate::pi::recompute_count();
+    let n = berry_sched::wake_matching(k2, PIWH_BIT);
+    let c1 = crate::pi::recompute_count();
+    berry_hal_aarch64::enable_irq();
+    assert_eq!(n, 0, "piwh ①: 撞桶唤醒须零命中（W 等的是另一个键）");
+    assert_eq!(c1, c0, "piwh ①: 零命中唤醒不得重推（睡眠者集合未动）");
+    // ② 真摘到人。
+    berry_hal_aarch64::disable_irq();
+    let c0 = crate::pi::recompute_count();
+    let n = berry_sched::wake_matching(k1, PIWH_BIT);
+    let c1 = crate::pi::recompute_count();
+    berry_hal_aarch64::enable_irq();
+    assert_eq!(n, 1, "piwh ②: 定向唤醒须摘到 W");
+    assert_eq!(c1, c0 + 1, "piwh ②: 真摘到人须重推一次");
+    // ③ 哨兵在队的两形。哨兵只被带它所等的位的唤醒摘走，那个位全库只有本臂用
+    // ——睡定之后到屏蔽窗之间没有别的写者，窗首复核即充分。
+    berry_hal_aarch64::kern_lock::klock_enter();
+    berry_sched::spawn_with(task_piwh_s, 0, b"piwh_s", 5);
+    berry_hal_aarch64::kern_lock::klock_exit();
+    assert!(
+        settle(slice, || asleep(b"piwh_s", berry_sched::WAIT_ANY, PIWH_S_BIT) >= 1),
+        "piwh: 哨兵帮手未在期限内入睡（时序未达）"
+    );
+    // 这一窗要读睡眠队列——须持 SQ：klock 包络（settle 与 ai_probe 同款）。
+    berry_hal_aarch64::kern_lock::klock_enter();
+    assert!(
+        asleep(b"piwh_s", berry_sched::WAIT_ANY, PIWH_S_BIT) >= 1,
+        "piwh: 哨兵帮手不在队（被别处摘走）"
+    );
+    assert!(!berry_sched::wake_gate_clear(k1), "piwh: 哨兵在队，门须不清");
+    let c0 = crate::pi::recompute_count();
+    let n = berry_sched::wake_matching(k1, 0);
+    let c1 = crate::pi::recompute_count();
+    assert_eq!(n, 0, "piwh ③: 掩码为零的唤醒须零命中");
+    assert_eq!(c1, c0, "piwh ③: 零命中唤醒不得重推（哨兵在队同口径）");
+    PIWH_RELEASED.store(true, Relaxed);
+    let c2 = crate::pi::recompute_count();
+    let n = berry_sched::wake_matching(k1, PIWH_S_BIT);
+    let c3 = crate::pi::recompute_count();
+    assert_eq!(n, 1, "piwh ③: 带哨兵位的唤醒须摘到哨兵");
+    assert_eq!(c3, c2 + 1, "piwh ③: 摘到哨兵须重推一次");
+    berry_hal_aarch64::kern_lock::klock_exit();
+    // ④ 句柄随消息转移后的重推：转出与收进两步自己发（零命中唤醒不再顺带
+    // 重推）。转移用的通道对没人等，两步里的唤醒恒零命中——显式重推点各恰发一次。
+    let (hm0, hm1) = {
+        let packed = PIWH_CHAN.load(Relaxed);
+        (packed as u32, (packed >> 32) as u32)
+    };
+    let carry = PIWH_CARRY.load(Relaxed);
+    let mut byte = *b"PIWH";
+    let (mut n, mut nh): (u64, u64) = (4, 1);
+    let mut got = [0u32; 1];
+    berry_hal_aarch64::disable_irq();
+    let t0 = crate::pi::transfer_recompute_count();
+    let c0 = crate::pi::recompute_count();
+    let r = svc6(
+        crate::syscall::NR_CHANNEL_SEND as u64,
+        hm0 as u64,
+        byte.as_ptr() as u64,
+        4,
+        core::ptr::addr_of!(carry) as u64,
+        1,
+        0,
+    );
+    let t1 = crate::pi::transfer_recompute_count();
+    let c1 = crate::pi::recompute_count();
+    berry_hal_aarch64::enable_irq();
+    assert_eq!(r, 0, "piwh ④: 带随行句柄的发送须成功");
+    assert_eq!(t1, t0 + 1, "piwh ④: 句柄转出、唤醒零命中——显式重推点须恰发一次");
+    assert!(c1 >= c0 + 1, "piwh ④: 句柄转出发送者表后本核须重推");
+    berry_hal_aarch64::disable_irq();
+    let t0 = crate::pi::transfer_recompute_count();
+    let c0 = crate::pi::recompute_count();
+    let r = svc6(
+        crate::syscall::NR_CHANNEL_RECV as u64,
+        hm1 as u64,
+        byte.as_mut_ptr() as u64,
+        core::ptr::addr_of_mut!(n) as u64,
+        got.as_mut_ptr() as u64,
+        core::ptr::addr_of_mut!(nh) as u64,
+        0,
+    );
+    let t1 = crate::pi::transfer_recompute_count();
+    let c1 = crate::pi::recompute_count();
+    berry_hal_aarch64::enable_irq();
+    assert_eq!(r, 0, "piwh ④: 接收须成功");
+    assert_eq!((n, nh), (4, 1), "piwh ④: 载荷与随行句柄数须原样到达");
+    assert_ne!(got[0], 0, "piwh ④: 随行句柄须以新值落进接收者表");
+    assert_eq!(t1, t0 + 1, "piwh ④: 句柄收进、唤醒零命中——显式重推点须恰发一次");
+    assert!(c1 >= c0 + 1, "piwh ④: 句柄收进接收者表后本核须重推");
+    // ④ 的续：慢路径。接收端上先睡两个等 READABLE 的帮手——匹配者不止一
+    // 个，发送走不了定点唤醒的快路径。带随行句柄发送时唤醒命中，重推只由
+    // 唤醒链发一次（句柄已交出，那一趟看到的已是交出后的表）；随后的接收
+    // 把句柄收回表，收尾唤醒零命中，补一次。
+    let recv_obj = PIWH_RECV_OBJ.load(Relaxed);
+    berry_hal_aarch64::kern_lock::klock_enter();
+    berry_sched::spawn_with(task_piwh_r, recv_obj, b"piwh_r", 5);
+    berry_sched::spawn_with(task_piwh_r, recv_obj, b"piwh_r", 5);
+    berry_hal_aarch64::kern_lock::klock_exit();
+    assert!(
+        settle(slice, || asleep(b"piwh_r", recv_obj, SIGNAL_READABLE) == 2),
+        "piwh: 两个接收帮手未在期限内入睡（时序未达）"
+    );
+    let carry = got[0];
+    berry_hal_aarch64::disable_irq();
+    let t0 = crate::pi::transfer_recompute_count();
+    let c0 = crate::pi::recompute_count();
+    let r = svc6(
+        crate::syscall::NR_CHANNEL_SEND as u64,
+        hm0 as u64,
+        byte.as_ptr() as u64,
+        4,
+        core::ptr::addr_of!(carry) as u64,
+        1,
+        0,
+    );
+    let t1 = crate::pi::transfer_recompute_count();
+    let c1 = crate::pi::recompute_count();
+    berry_hal_aarch64::enable_irq();
+    assert_eq!(r, 0, "piwh ④: 慢路径带随行句柄的发送须成功");
+    assert_eq!(t1, t0, "piwh ④: 唤醒命中的带件发送——显式重推点不得再发");
+    assert!(c1 >= c0 + 1, "piwh ④: 唤醒命中的带件发送须由唤醒链重推");
+    // 这一步走批量接收（一次一条）：批量路径的「随行句柄入表后收尾零命中补
+    // 重推」摊到批尾一次，同样只许一趟。槽距 304 字节 = 头 16 字节（载荷长度
+    // 与随行句柄数两个出参）+ 载荷 256 字节 + 句柄值 32 字节。
+    let mut slot = [0u64; 38];
+    let mut n2: u64 = 0;
+    berry_hal_aarch64::disable_irq();
+    let t0 = crate::pi::transfer_recompute_count();
+    let c0 = crate::pi::recompute_count();
+    let r = svc6(
+        crate::syscall::NR_CHANNEL_RECV_N as u64,
+        hm1 as u64,
+        slot.as_mut_ptr() as u64,
+        1,
+        core::ptr::addr_of_mut!(n2) as u64,
+        0,
+        0,
+    );
+    let t1 = crate::pi::transfer_recompute_count();
+    let c1 = crate::pi::recompute_count();
+    berry_hal_aarch64::enable_irq();
+    assert_eq!(r, 0, "piwh ④: 慢路径之后的批量接收须成功");
+    assert_eq!(n2, 1, "piwh ④: 批量接收须实收一条");
+    assert_eq!((slot[0], slot[1]), (4, 1), "piwh ④: 批量接收须原样到达");
+    let got2 = (slot[34] & 0xFFFF_FFFF) as u32;
+    assert_ne!(got2, 0, "piwh ④: 批量收回的随行句柄须以新值落表");
+    assert_eq!(t1, t0 + 1, "piwh ④: 批量收进、唤醒零命中——显式重推点须恰发一次");
+    assert!(c1 >= c0 + 1, "piwh ④: 慢路径之后的批量接收本核须重推");
+    // 收尾：放行捐赠者帮手。
+    berry_hal_aarch64::disable_irq();
+    let n = berry_sched::wake_matching(ec, SIGNAL_READABLE);
+    berry_hal_aarch64::enable_irq();
+    assert_eq!(n, 1, "piwh: 收尾须摘到捐赠者帮手");
+    // S-4 4-2：双核窗标记行 PRINT_LOCK 收编（同 K BLOCK——裸打撕行面）。
+    berry_hal_aarch64::kern_lock::with_print_lock(|| {
+        berry_hal_aarch64::uart_puts(b"PIWH ok\n");
+    });
     berry_sched::exit_current()
 }
 
@@ -3272,8 +4244,8 @@ fn fb_pipe_h() -> u32 {
 /// = UART1 设备在席的拓扑真值）。值本身不消费（在席即门开）。
 const SIM_DEV_KEY: &str = "opt/berry/simdev";
 
-/// UART1 RX Event 的用户位（RX_EV_BIT=1<<39 顺延 1<<40；高半用户位纪律同
-/// `USER_SIGNAL_BITS`）。
+/// UART1 RX Event 的用户位：与 `RT_EV_BIT`、`AM2B_PARTIAL_BIT` 同为 `1 << 40`
+///（位空间按对象隔离——另一 Event 对象），登记见 `USER_SIGNAL_BITS` 的 1 << 40 行。
 const UART1_EV_BIT: u64 = 1 << 40;
 
 /// UART1 RX Event handle 静态槽（task_simcon 读；写点 = boot sim 接线段，
@@ -3480,10 +4452,11 @@ unsafe fn rx_ev_clear() {
 // 登记面 = tools/abi.toml [[signal]] 注记区）。----
 
 /// 压力 Event 的 partial 跨阈位（1<<40，裁决③；complete 预留 1<<41 不落
-/// 常量——本刀只登记不置位）。内核占用用户位登记面 = abi.toml [[signal]]
-/// 注记区（防撞单源）。位空间按对象隔离：与 UART1_EV_BIT（1<<40·另一
-/// Event 对象）/ `USER_SIGNAL_BITS` 在册哑位（1<<40 起各自对象）无清位/
-/// 唤醒纠缠——登记语义 = 内核写者在席公示，非全局排他。
+/// 常量——本刀只登记不置位）。内核占用用户位的位值登记面 = `USER_SIGNAL_BITS`
+/// 表（防撞单源）；abi.toml 的 AM-2b 注记块只述语义与消费协议。位空间按
+/// 对象隔离：与 UART1_EV_BIT（1<<40·另一 Event 对象）同位互不清位，
+/// wait_one 互不唤醒；wait_many 哨兵等待者按请求位并集命中任意对象的同位
+/// 置位，醒后重验归调用方——登记语义 = 内核写者在席公示，非全局排他。
 const AM2B_PARTIAL_BIT: u64 = 1 << 40;
 
 /// partial 窗口长初值 70ms（裁决②【推，实测定标】——boot 期按 CNTFRQ
@@ -3548,7 +4521,7 @@ pub(crate) fn am2b_partial_bit() -> u64 {
 
 // ---- P5 v0.5：console mini-readline（历史环 + 召回 + Ctrl-U）——**C-4 已
 // 退役**：行编辑归属下沉 bsh（Tab 补全需 rootfs/fs 知识——用户态；P5 留档
-// 的「编辑会话归属」裁定兑现，shell设计 §2.4）。内核删历史环/ESC 状态机/
+// 的「编辑会话归属」裁定兑现，`docs/shell设计-v1.3.md` §2.4）。内核删历史环/ESC 状态机/
 // 退格/Ctrl-U/echo 全套约 150 行，console 退化 = 逐字节透传 bsh + 原始行
 // 观察 + 本端 drain——见 [`task_console`]。编辑器等价实现（std 版 + Tab
 // 补全）在 user/bins/bsh/src/editor.rs，语义逐字对齐本版（历史环 8 条
@@ -3595,14 +4568,15 @@ pub(crate) fn am2b_partial_bit() -> u64 {
 /// 哨兵 + 私有表——PI 双保险纪律不因 C-4 破；恒满足项条件化纪律同前——环
 /// 空时 endK2-WRITABLE 不入列防 drain 相位钉死）。
 extern "C" fn task_console(arg: usize) -> ! {
-    use crate::handle::{ERR_AGAIN, ERR_BUSY, ERR_TIMEDOUT, SIGNAL_READABLE, SIGNAL_WRITABLE};
+    use crate::handle::{ERR_AGAIN, ERR_BAD_STATE, ERR_BUSY, ERR_TIMEDOUT, SIGNAL_READABLE, SIGNAL_WRITABLE};
     use crate::syscall::{NR_CHANNEL_RECV, NR_CHANNEL_SEND, NR_CLOCK_READ, NR_OBJECT_WAIT_MANY};
     let h_end_k = arg as u32;
     let h_dummy = (arg >> 32) as u32;
     let h_rx = rx_ev_h();
-    let h_bsh = bsh_in_h();
-    // GUI-1 段②：fb 上屏端（0 = 非 EFI-GOP 路，fan-out 全跳过）。
-    let h_fb = fb_pipe_h();
+    let mut h_bsh = bsh_in_h(); // 对端终局后置 0（见下方排水处）
+    // GUI-1 段②：fb 上屏端（0 = 非 EFI-GOP 路，fan-out 全跳过；对端终局后置 0，
+    // 见下方 send 处）。
+    let mut h_fb = fb_pipe_h();
     // wait_many 四数组（栈上、EL1 内核高半——copy_from_user 的 EL1 分支收）。
     let hs = [h_end_k, h_dummy, h_rx, h_bsh];
     let sigs = [SIGNAL_READABLE, 1u64 << 32, RX_EV_BIT, SIGNAL_WRITABLE];
@@ -3716,7 +4690,7 @@ extern "C" fn task_console(arg: usize) -> ! {
             }
             // C-4 逐字节透传（无条件——含断行/控制字节：行编辑/echo 归 bsh）
             // = 进转发吸收环；环满丢新计数（顺序保持：老字节先走）。
-            if flen == fring.len() {
+            if h_bsh == 0 || flen == fring.len() {
                 fwd_drop += 1;
             } else {
                 fring[ftail] = b;
@@ -3727,8 +4701,11 @@ extern "C" fn task_console(arg: usize) -> ! {
 
         // C-4r：吸收环排水（bsh stdin）——非空即逐字节试发；满 -EBUSY 停排
         // （余量留环，等 idx==3 WRITABLE / 心跳唤醒续排；bsh 缺席/死 = 环满
-        // 后丢新，见 fwd_drop）。其它错码 = 接线错乱（boot 定值 + SEND right
-        // 在手），panic 兜底。
+        // 后丢新，见 fwd_drop）。-EBADSTATE = 对端终局：bsh 退出或崩溃后它的
+        // stdin 端随进程销毁——此后键盘输入丢弃并计数、环内残留一并丢，串口输出
+        // 照走（与上面 fb 转发同一处置：用户态进程一死不该整机陪葬——此前 bsh
+        // 一退，用户再敲任何一个键内核就 panic）。其余错码 = 接线错乱（boot
+        // 定值 + SEND right 在手），panic 兜底。
         while flen > 0 {
             let rs = svc6(
                 NR_CHANNEL_SEND as u64,
@@ -3739,6 +4716,13 @@ extern "C" fn task_console(arg: usize) -> ! {
                 0,
                 0,
             );
+            if rs == ERR_BAD_STATE as i64 {
+                h_bsh = 0;
+                fhead = 0;
+                ftail = 0;
+                flen = 0;
+                break;
+            }
             assert!(
                 rs == 0 || rs == ERR_BUSY as i64,
                 "console: bsh-stdin send ret={}",
@@ -3771,8 +4755,15 @@ extern "C" fn task_console(arg: usize) -> ! {
             // = channel 内联额度内；满 -EBUSY/-EAGAIN → 丢弃 + fb_drop 计数
             // 不重试不阻塞，保串口主路——guifbd 未起（boot 早期）/慢的输出
             // 丢 = 既定语义）。零长 EOF 消息不转发（guifbd 无收口语义，省
-            // 队列槽）。非满错码 = 接线错乱（boot 定值 + SEND right 在手），
-            // panic 兜底。
+            // 队列槽）。
+            // -EBADSTATE = 对端终局：收端对象已随持有它的进程销毁（guifbd 退出、
+            // 崩溃或被监督重启——旧端随旧进程作废）。这不是接线错乱，是用户态
+            // 显示服务的生命周期面：处置 = 显示转发从此关掉（h_fb 置 0，此后零
+            // 发送）、这一条计入 fb_drop，串口主路照走。首版在这里 panic 兜底，
+            // 等于用户态显示服务一死整机陪葬，连带把它自己的遗言（此刻还在
+            // console 队列里的 panic 行）一起吞掉（2026-11-30 开机双模式整合靴
+            // 实抓：guifbd 首启即死，串口上只看得到下游 gui-wmd 的自陷）。其余
+            // 非满错码 = 接线错乱（boot 定值 + SEND right 在手），panic 兜底。
             if h_fb != 0 && n > 0 {
                 let rf = svc6(
                     NR_CHANNEL_SEND as u64,
@@ -3783,8 +4774,11 @@ extern "C" fn task_console(arg: usize) -> ! {
                     0,
                     0,
                 );
+                if rf == ERR_BAD_STATE as i64 {
+                    h_fb = 0;
+                }
                 assert!(
-                    rf == 0 || rf == ERR_BUSY as i64 || rf == ERR_AGAIN as i64,
+                    rf == 0 || rf == ERR_BUSY as i64 || rf == ERR_AGAIN as i64 || rf == ERR_BAD_STATE as i64,
                     "console: fb send ret={}",
                     rf
                 );
@@ -3959,6 +4953,16 @@ extern "C" fn task_simcon(_arg: usize) -> ! {
 /// boot 在 spawn 前写入、先于一切任务读（单核 IRQ 屏蔽窗 = 无竞态）；槽位
 /// 表见 main 的 4-3c 段注释。
 static mut INTENT_H: [u32; 12] = [0; 12];
+
+/// INTENT 开机验收链收尾旗标（回收排水刀）：[`task_intent_probe`] 走完断言、放行
+/// E_rel 之后置真，此后只读。用途 = 门控探针让路——REAPLB 与 REAPSMP 的驱动任务
+/// 在起忙任务（或进要在 CPU0 上空转的那一幕）之前等它（[`wait_intent_chain`]）：
+/// 两枚探针的忙任务与驱动任务优先级 9、10，会把全体优先级不高于 8 的任务压住，开机
+/// 即起就压住这条验收链本身——链要等探针窗（约 7.4 秒）过了才续跑，it_probe 等满
+/// 8 片或 400 毫秒时 sinkB 还没走到入睡（实测四靴一靴：`E INTENT probe saw
+/// mid/a/b/slow=1/1/0/1`）。等旗标是状态判据，不是赌时长。原子 static（非
+/// static mut），不入册 writable_globals。
+static INTENT_CHAIN_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// 读 4-3c 传递槽（任务侧）。
 fn it_h(i: usize) -> u32 {
@@ -4217,9 +5221,12 @@ extern "C" fn task_intent_probe(_arg: usize) -> ! {
     assert!(crate::telemetry::intent_budget_capped_total() >= 2,
            "it_probe: 时间帽计数须 ≥2（slow send 降级 + CH4b 结算封顶）");
     // S-4 4-2：双核窗标记行 PRINT_LOCK 收编（同 K BLOCK——裸打撕行面）。
-    berry_hal_aarch64::kern_lock::with_print_lock(|| {
-        berry_hal_aarch64::uart_puts(b"I INTENT ok\n");
-    });
+    // 开机双模式 §9：按 PROD_FORM 门控到 ktest 形（生产形零新增串口行）。
+    if !prod_form() {
+        berry_hal_aarch64::kern_lock::with_print_lock(|| {
+            berry_hal_aarch64::uart_puts(b"I INTENT ok\n");
+        });
+    }
     berry_sched::exit_current()
 }
 
@@ -4335,6 +5342,9 @@ extern "C" fn task_fast_pinger(arg: usize) -> ! {
     let avg_ticks = rt_ticks / FAST_ROUNDS;
     let ref_cyc = avg_ticks * 1_000_000_000 / freq; // 1GHz 参考 cycle（数值 = ns）
     // S-4 4-2：双核窗标记行 PRINT_LOCK 收编（多段拼行整段入锁——RX ok 同款）。
+    // 开机双模式 §9：按 PROD_FORM 门控到 ktest 形（生产形零新增串口行；bench
+    // 轮照跑、断言照旧）。
+    if !prod_form() {
     berry_hal_aarch64::kern_lock::with_print_lock(|| {
         berry_hal_aarch64::uart_puts(b"F FAST ok\n  rt_ticks=");
         berry_hal_aarch64::uart_put_dec(avg_ticks);
@@ -4350,6 +5360,7 @@ extern "C" fn task_fast_pinger(arg: usize) -> ! {
         berry_hal_aarch64::uart_put_dec(ckpt);
         berry_hal_aarch64::uart_puts(b"\n");
     });
+    }
     berry_sched::exit_current()
 }
 
@@ -4377,9 +5388,12 @@ extern "C" fn task_svc_tag(arg: usize) -> ! {
         "svc_tag: 共享表 handle 须 -EBADF（tag 路由活证）"
     );
     // S-4 4-2：双核窗标记行 PRINT_LOCK 收编（同 K BLOCK——裸打撕行面）。
-    berry_hal_aarch64::kern_lock::with_print_lock(|| {
-        berry_hal_aarch64::uart_puts(b"TAGTAB ok\n");
-    });
+    // 开机双模式 §9：按 PROD_FORM 门控到 ktest 形（生产形零新增串口行）。
+    if !prod_form() {
+        berry_hal_aarch64::kern_lock::with_print_lock(|| {
+            berry_hal_aarch64::uart_puts(b"TAGTAB ok\n");
+        });
+    }
     berry_sched::exit_current()
 }
 
@@ -4391,8 +5405,9 @@ extern "C" fn task_svc_tag(arg: usize) -> ! {
 // 的散文注释（含「1<<36 全库未用」这类只反映写注释当天的口头声明），多会话
 // 并行下已发生真实冲突——a27eb9c 为 waiter 修复新占 1<<38 时 HEAD 无从得知。
 // asm 模板魔数无法引用本表，表的价值 = 人查的集中清单 + 编译期去重断言；
-// 同位双用途 = 互相清位/误唤醒（waiter 雷的同型成因），显形即 missed wakeup
-// 级排障成本。ktest 瞬态位（sched::init 前跑、运行期不在场）不登记。
+// 同一对象上的同位双用途 = 互相清位/误唤醒（waiter 雷的同型成因），显形即 missed
+// wakeup 级排障成本；跨对象同位按对象隔离，口径见下方 `1 << 40` 行。ktest 瞬态位
+//（sched::init 前跑、运行期不在场）不登记。
 const USER_SIGNAL_BITS: &[(u64, &str)] = &[
     (1 << 32, "哑 Event 对照项（console/ponger wait_many，永不 signal）"),
     (1 << 33, "SLEEP_OBJ（4-0 sleeper 条件唤醒）"),
@@ -4402,8 +5417,8 @@ const USER_SIGNAL_BITS: &[(u64, &str)] = &[
     (1 << 37, "waiter U2（4-1 路② poll 命中）"),
     (1 << 38, "waiter U4（a27eb9c 握手位拆分——合入即生效）"),
     (1 << 39, "RX Event（P5 A-1 console 输入——内核 RX 中断到数据置位）"),
-    (1 << 40, "rt_probe 哑 Event（R-1 cyclictest oversleep——永不置位，仅超时醒）"),
-    (1 << 41, "soakmon 哑 Event（S-1 soak 心跳——永不置位，仅超时醒）"),
+    (1 << 40, "三对象同位，按对象隔离（唤醒谓词键门 = 对象指针相等：同位异对象互不清位，wait_one 互不唤醒；wait_many 哨兵等待者按请求位并集命中任意对象的同位置位，醒后重验归调用方）：① rt_probe 哑 Event（R-1 cyclictest oversleep——永不置位，仅超时醒；RT_EV_BIT）② UART1 RX Event（sim-S1；UART1_EV_BIT——uart1_notify 置位、uart1_ev_clear 清位、task_simcon 等待）③ AM-2b 压力 Event partial 跨阈位（AM2B_PARTIAL_BIT——pressure_partial_cross 置位，裁决③；语义注记另见 tools/abi.toml [[signal]] 注记区，位值登记以本表为准）"),
+    (1 << 41, "两占用者同位，按对象隔离（口径同 1 << 40 行）：① soakmon 哑 Event（S-1 soak 心跳——永不置位，仅超时醒；SOAK_EV_BIT）② AM-2b 压力 Event complete 跨阈位（预留，登记不置位——不落常量、无置位点，裁决②；语义注记另见 tools/abi.toml [[signal]] 注记区，位值登记以本表为准）"),
     (1 << 42, "par_probe 哑 Event（S-2b 副核参与金丝雀——永不置位，仅超时醒）"),
     (1 << 43, "tlbs 哑 Event（S-4 4-4 canary 压测 master——永不置位，仅超时醒）"),
     (1 << 44, "alloc 哑 Event（S-5b 相 6 churn 压测 master——永不置位，仅超时醒）"),
@@ -4416,6 +5431,9 @@ const USER_SIGNAL_BITS: &[(u64, &str)] = &[
     (1 << 51, "dpg 握手位（G4-1 demand 闭环——裸键族共用一位：内核 fault/pager/done 三键 + EL0 键化族 EFAULT×32〔X-5 扩池 8→32〕/EOVERFLOW/EPAGER〔G4-2 起、B-1 池化〕共 37 键；不经 Event 对象，登记 = 防撞/去重面）"),
     (1 << 52, "loadgen 哑 Event（CP-06 A/B 负载生成器——master/sleeper 轮询块与周期睡，永不置位，仅超时醒）"),
     (1 << 53, "sbench 裸键族（04 号审计基线缺口 switch_pair——调度器纪元 A/B 门控 block/wake 往返对叫醒位；不经 Event 对象，登记 = 防撞/去重面）"),
+    (1 << 54, "piwh 裸键（4-3b 零命中唤醒验收——W 帮手睡不透明键 K1 所等的位；司机定向唤醒）"),
+    (1 << 55, "piwh 哨兵位（同上——WAIT_ANY 哨兵帮手所等的位；司机带此位唤醒把它摘走）"),
+    (1 << 56, "ptchurn 哑 Event（多核相 10 页表翻搅压测 master——永不置位，仅超时醒；常量 `PTCHURN_EV_BIT` 在 ktest.rs）"),
 ];
 // 编译期执法：登记表不得重复位（挑位前查表 + 本断言 = 双保险）。
 const _: () = {
@@ -4428,6 +5446,23 @@ const _: () = {
             j += 1;
         }
         i += 1;
+    }
+};
+// 编译期钉：表外的同值常量须在表里各有归属——`1 << 40` 行的三个占用者常量（UART1_EV_BIT、
+// RT_EV_BIT、AM2B_PARTIAL_BIT）与 `1 << 41` 行的 SOAK_EV_BIT，各自须等于表里某一行的位值
+//（任一常量挪位即编译红，提示同步改表行说明；去重断言只比表内行，盖不到表外的常量）。
+// 位值仍只在表里写一遍。`1 << 41` 的 complete 预留位不落常量，无钉可加。
+const _: () = {
+    let bits = USER_SIGNAL_BITS;
+    let named = [UART1_EV_BIT, RT_EV_BIT, AM2B_PARTIAL_BIT, SOAK_EV_BIT];
+    let mut k = 0;
+    while k < named.len() {
+        let mut i = 0;
+        while i < bits.len() && bits[i].0 != named[k] {
+            i += 1;
+        }
+        assert!(i < bits.len(), "user signal bit constant missing from USER_SIGNAL_BITS");
+        k += 1;
     }
 };
 
@@ -4456,6 +5491,35 @@ const TLBS_EV_BIT: u64 = 1 << 43;
 /// 内核任务全钉 CPU0，读写同核串行保持）。
 static AI_BOUND: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// ai_demo 在 ④ `policy::bind` 之后、同一条锁窗里读下的活跃表世代数（0 = 还没绑到）。
+/// probe 据此判「窗口内的活跃表还是不是演示那一代」，演示 ⑦ 据此只解自己的表——
+/// 见 [`task_ai_probe`] 与 [`task_ai_demo`] 的头注（2026-12-04 ai_probe 探针刀）。
+static AI_DEMO_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// 探针靴 `opt/berry/aitk`（[`AITK_PROBE_NAME`]；tools/boot-probes.sh aitk）在位：演示
+/// ④ 绑表之后立刻以「别的写者」的身份再换一次表，造出「窗口内表被顶」的确定条件——
+/// berry-power 一类的 COMMIT 平时只在开机期一慢时才撞进这个窗口（2026-12-03 宿主饿住
+/// 虚机、2026-12-04 横屏壁纸烘焙两次实证），探针靴把它变成每一靴必撞。缺席零扰动。
+static AITK_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// 探针靴里顶上来的「别人的表」：一条谁也对不上的条目（键取任务标签域里不会有的值，
+/// 权重 0——只占位，不改任何任务的有效优先级）。
+static AITK_TBL: [berry_sched::policy::Entry; 1] = [berry_sched::policy::Entry {
+    task_key: 0xA17E_5EED_0000_0001,
+    directive: berry_sched::policy::Directive { placement: 0, weight: 0, epp: None },
+}];
+/// 探针靴的门控键名（tools/fwcfg-keys.toml 在册；注入方 tools/boot-probes.sh aitk）。
+const AITK_PROBE_NAME: &str = "opt/berry/aitk";
+
+/// 本靴是不是探针靴（见 [`AITK_ON`]）。
+fn aitk_on() -> bool {
+    AITK_ON.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// probe 在窗口内看到了表被顶、走了观测支（探针靴自检据此判，不靠推断）。probe 钉 CPU0、
+/// 先写它再放行 E_rel，演示醒来读得到。
+static AI_PROBE_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// 最近一轮 bench 的均轮 RT（CNTVCT ticks）：pinger 收尾写、demo 醒来读——
 /// 单核串行天然有序（先写后 signal、醒来必读到本轮值；S-2 起同核钉 CPU0
 /// 口径保持）。
@@ -4468,6 +5532,21 @@ static AI_RT_LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 /// 轮取 min = 宿主尖峰只污少数轮，min 几乎必然落在无争用轮 = 真开销估计。
 /// 断言面迁 min（真回归 = 全轮一致变慢必抬 min，判别力不降）。
 static AI_RT_MIN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// 生产形标记（fw_cfg `opt/berry/noktest` 在席 = true，boot 早期读键置位）：开机路径里的时序自检在生产形只观测不断言——宿主一争用，客机钟（= 墙钟）量出来的 RT 噪声底就被抬高，断言会把启动整靴打死；ktest 形照旧断言（冒烟判据不放宽）。
+static PROD_FORM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// 本靴是不是生产形（见 [`PROD_FORM`]）。
+fn prod_form() -> bool {
+    PROD_FORM.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// boot 演示面 ai_demo 已收尾（[`task_ai_demo`] 打 `AIDEMO ok` 之前置位）；门控
+/// 压测 master 起舰队前等它——见 [`wait_ai_demo_done`]。
+static AI_DEMO_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// ai_demo 这一对确实被 spawn 了（s5c 探针 g1/g2 验证模式下不启动）——没启动的靴
+/// [`wait_ai_demo_done`] 直接放行，不空等帽。
+static AI_DEMO_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// bench 轮数（fa 128 的一半：两轮 + 探针窗都压在秒级虚拟时间内）。
 const AI_ROUNDS: u64 = 64;
@@ -4609,11 +5688,30 @@ fn ai_bench_round(ctx: &AiDemoCtx) {
 /// 2 slice（boot 期任务先跑、遥测积累）→ ②tele dump → ③bench 轮 1（无表
 /// 基线 rt1）→ ④bind 注入表（合法 +8 / 越界 +200 探针；IRQ 屏蔽窗写点）→
 /// ⑤睡 E_rel（bind 后睡入 SLEEPQ，PI 尾趟 refresh_effective 经 weight_of 同
-/// clamp 把本任务 eff 刷到 0+64——probe 的断言窗口，醒来由 probe signal 放行）
+/// clamp 把本任务 eff 刷到 0+64——probe 的断言窗口，醒来由 probe signal 放行；
+/// 尾趟受 PI 重推门控、门闭时这一步不发生，由 probe 在断言前自刷——见
+/// [`task_ai_probe`]）
 /// → ⑥bench 轮 2（表在：16+8/32+8=24/40 同层相对序保持；demo 照睡不抢 CPU）
 /// → ⑦unbind → ⑧开销断言（F9① 最小兑现：rt2_min ≤ 2×rt1_min——min =
 /// 噪声底统计量，均值被宿主争用挤穿先例见 AI_RT_MIN 注释）→
 /// ⑨打 `AIDEMO ok`（smoke 第 22 标记）→ exit。
+///
+/// **表只解自己的**（2026-12-04 ai_probe 探针刀）：④ 绑表之后在同一条锁窗里记下
+/// 世代数（[`AI_DEMO_GEN`]）。开机期一慢，④ 到 probe 扫到之间的窗口会与别的写者
+/// 撞上——berry-power 的 `policy_bind` 换上它自己的表。撞上了的话：probe 只观测
+/// 不断（见 [`task_ai_probe`]）；本任务 ⑦ 走
+/// [`berry_sched::policy::restore_stash_if_gen`]，活跃的还是 ④ 那一代才动，不是
+/// 就不替别人清表、打一行观测；⑧ 的开销断言以「注入表在场」为前提，表不是自己的
+/// 就没有对象，只观测。
+///
+/// **被自己顶掉的表要还回去**（2026-12-06 berry-power 策略表刀）：④ 走
+/// [`berry_sched::policy::bind_stashed`]——绑自己的表之前把在位的表整份留底（同一
+/// 条写者锁窗，原子）；⑦ 在位的还是自己那一代时把留底以新世代发布回去（④ 之前
+/// 未绑就解回未绑）。此前 ④ 顶掉在位的别人的表、⑦ 只解不还原：生产形里 berry-power
+/// 的单发提交先于 ④ 到（它的诊断行在演示的 `policy: reject` 行之前），它的表每一靴
+/// 都被顶掉再解掉、之后不回来（它提交一次就 park、不重发）。现在 ⑦ 还原后打一行
+/// `policy: stash restored`。确定形的复现与验收走 `opt/berry/aitk` 探针靴
+/// （tools/boot-probes.sh aitk），⑨ 之前自检打 `AITK ok`。
 extern "C" fn task_ai_demo(arg: usize) -> ! {
     use crate::syscall::{NR_CLOCK_READ, NR_THREAD_SLEEP};
     // SAFETY: ctx 由 boot Box::leak 常驻（活过本任务全程）。
@@ -4630,8 +5728,11 @@ extern "C" fn task_ai_demo(arg: usize) -> ! {
         0,
         "ai_demo: thread_sleep 2 slice"
     );
-    // ② 遥测 dump（advisor 输入面）。
-    tele_dump();
+    // ② 遥测 dump（advisor 输入面）。开机双模式 §9：`tele:` 族按 PROD_FORM
+    // 门控到 ktest 形（生产形零新增串口行；demo 后续 bench/probe 照跑）。
+    if !prod_form() {
+        tele_dump();
+    }
     // ③ bench 轮 1（无表基线）。
     ai_bench_round(ctx);
     ai_wait_ev(ctx.h_done, AI_EV_DONE_BIT, 100 * 1_000_000_000);
@@ -4658,12 +5759,44 @@ extern "C" fn task_ai_demo(arg: usize) -> ! {
         ]));
     // 写点 IRQ 屏蔽（policy 契约：bind/unbind 仅屏蔽窗——决策路径只读）。
     // S-2 E0 起包络升级 klock_enter/klock_exit（F41，草案 §2.3）。
+    // ④-a 留底在位的表再绑自己的（2026-12-06）：生产形里 berry-power 的单发提交先于这一步
+    // 到，此前它的表被这一步顶掉、再被 ⑦ 解掉就不回来；留底与绑表同一把写者锁窗，别核
+    // 写者插不进「抄」与「绑」之间。⑦ 把留底还回去（见那里的注）。
     berry_hal_aarch64::kern_lock::klock_enter();
-    berry_sched::policy::bind(tbl);
+    berry_sched::policy::bind_stashed(tbl);
+    // ④-b 记下这一代的世代数（锁窗内读——就是刚发布的那一代）：probe 据此判
+    // 窗口内的活跃表还是不是自己的，⑦ 据此只解自己的表（2026-12-04）。
+    let my_gen = berry_sched::policy::gen();
+    AI_DEMO_GEN.store(my_gen, core::sync::atomic::Ordering::Relaxed);
+    // 探针靴（tools/boot-probes.sh aitk）：同一条锁窗里紧接着以「别的写者」的身份换
+    // 一次表——berry-power 一类 COMMIT 顶在窗口内的确定形（见 [`AITK_ON`] 头注）。
+    // 放在窗内：`klock_exit` 之后中断已开，本任务在那里可以被切走，别的写者就挤得进
+    // 「绑表」与「顶替」之间（评审清偿，2026-12-04）。世代数取「此刻的加一」而不是
+    // 演示那一代的加一：两次取 POLICY_LOCK 之间多核上另核仍可能提交过，钉死会被判
+    // 陈旧；被拒就按新读数再试（单核首试必成）。
+    let aitk = aitk_on();
+    let mut aitk_gen = 0u64;
+    if aitk {
+        let mut tries = 0u32;
+        while !berry_sched::policy::bind_gen(&AITK_TBL, berry_sched::policy::gen() + 1) {
+            tries += 1;
+            assert!(tries < 4, "aitk: takeover bind kept being refused (demo gen={})", my_gen);
+        }
+        aitk_gen = berry_sched::policy::gen();
+    }
     berry_hal_aarch64::kern_lock::klock_exit();
     // 拒收 trace（demo 侧打——apply 是 IRQ 热路径不得加打印，F9①；机器断言
     // 交 probe 读字段）。
     berry_hal_aarch64::uart_puts(b"  policy: reject w=+200 -> clamp +64 (envelope +-64)\n");
+    if aitk {
+        berry_hal_aarch64::kern_lock::with_print_lock(|| {
+            berry_hal_aarch64::uart_puts(b"aitk gate on: policy table replaced right after the demo bind (demo gen=");
+            berry_hal_aarch64::uart_put_dec(my_gen);
+            berry_hal_aarch64::uart_puts(b" takeover gen=");
+            berry_hal_aarch64::uart_put_dec(aitk_gen);
+            berry_hal_aarch64::uart_puts(b")\n");
+        });
+    }
     // ⑤ 睡 E_rel：probe 断言窗口（醒来由 probe signal 放行）。
     AI_BOUND.store(true, core::sync::atomic::Ordering::Relaxed);
     ai_wait_ev(ctx.h_rel, AI_EV_REL_BIT, 100 * 1_000_000_000);
@@ -4672,10 +5805,35 @@ extern "C" fn task_ai_demo(arg: usize) -> ! {
     ai_wait_ev(ctx.h_done, AI_EV_DONE_BIT, 100 * 1_000_000_000);
     let rt2 = AI_RT_LAST.load(core::sync::atomic::Ordering::Relaxed);
     let rt2_min = AI_RT_MIN.load(core::sync::atomic::Ordering::Relaxed);
-    // ⑦ unbind（恢复接口缺席态；klock 包络同 ④，F41）。
+    // ⑦ 还原留底（klock 包络同 ④，F41）。在位的还是 ④ 那一代才动：把 ④ 之前在位的
+    // 表以新世代发布回去（④ 之前未绑就解回未绑，同旧的「解自己的表」）。窗口内被别的
+    // 写者（berry-power 的 policy_bind）换过表的话，现在在位的是别人的表——不动它、
+    // 留底作废（2026-12-04 只解自己的；2026-12-06 由「只解不还原」改成「还原留底」）。
     berry_hal_aarch64::kern_lock::klock_enter();
-    berry_sched::policy::unbind();
+    let restored = berry_sched::policy::restore_stash_if_gen(my_gen);
+    let unbound = restored.is_some();
+    let now_gen = berry_sched::policy::gen();
+    let now_bound = berry_sched::policy::bound();
     berry_hal_aarch64::kern_lock::klock_exit();
+    if !unbound {
+        berry_hal_aarch64::kern_lock::with_print_lock(|| {
+            berry_hal_aarch64::uart_puts(b"ai_demo obs: policy table replaced during the bind window (demo gen=");
+            berry_hal_aarch64::uart_put_dec(my_gen);
+            berry_hal_aarch64::uart_puts(b" now gen=");
+            berry_hal_aarch64::uart_put_dec(now_gen);
+            berry_hal_aarch64::uart_puts(b"); leaving it bound, overhead assert skipped\n");
+        });
+    } else if restored == Some(true) {
+        // 还原了一张表：活证行（生产形里 berry-power 的表回来说明本刀生效；ASCII——
+        // 开机日志字形门只管汉字）。
+        berry_hal_aarch64::kern_lock::with_print_lock(|| {
+            berry_hal_aarch64::uart_puts(b"  policy: stash restored (a table was bound before the demo bind; now gen=");
+            berry_hal_aarch64::uart_put_dec(now_gen);
+            berry_hal_aarch64::uart_puts(b" bound=");
+            berry_hal_aarch64::uart_put_dec(now_bound as u64);
+            berry_hal_aarch64::uart_puts(b")\n");
+        });
+    }
     // ⑧ 开销断言（F9① 最小兑现：注入表在场时 bench RT 须同量级——热路径增
     // 量 = 2 条目线性查表 + 权重算术，真开销远低于容差）。**断言面 = min
     // （噪声底统计量）**：均值 rt/rt2 被 2026-11-04 慢夜宿主争用挤穿 2x
@@ -4684,13 +5842,71 @@ extern "C" fn task_ai_demo(arg: usize) -> ! {
     // = 全轮一致变慢必抬 min，判别力不降。均值仍打印留观测（连续性）；
     // -icount 精确版/真机 p99 随 FAST 线留 G 卡复测。
     assert!(rt1_min > 0, "ai_demo: rt1_min 须非零");
-    assert!(
-        rt2_min <= rt1_min * 2,
-        "ai_demo: 注入后 bench RT 噪声底须同量级（min1={} min2={}，rt1={} rt2={} 观测）",
-        rt1_min, rt2_min, rt1, rt2
-    );
+    if !unbound {
+        // 表不是自己的：「注入表在场时 bench RT 须同量级」没有对象（第二轮 bench 跑在
+        // 别人的表下）——只观测（上面已打行），不断言。
+    } else if rt2_min > rt1_min * 2 && prod_form() {
+        // 生产形只观测：宿主争用把第二轮的噪声底抬高是环境读数，不是内核回归；行照打、标 obs，启动照常走完。
+        berry_hal_aarch64::kern_lock::with_print_lock(|| {
+            berry_hal_aarch64::uart_puts(b"ai_demo obs: post-bind bench RT noise floor not same order (min1=");
+            berry_hal_aarch64::uart_put_dec(rt1_min);
+            berry_hal_aarch64::uart_puts(b" min2=");
+            berry_hal_aarch64::uart_put_dec(rt2_min);
+            berry_hal_aarch64::uart_puts(b" rt1=");
+            berry_hal_aarch64::uart_put_dec(rt1);
+            berry_hal_aarch64::uart_puts(b" rt2=");
+            berry_hal_aarch64::uart_put_dec(rt2);
+            berry_hal_aarch64::uart_puts(b"); production form observes only, no assert\n");
+        });
+    } else {
+        assert!(
+            rt2_min <= rt1_min * 2,
+            "ai_demo: 注入后 bench RT 噪声底须同量级（min1={} min2={}，rt1={} rt2={} 观测）",
+            rt1_min, rt2_min, rt1, rt2
+        );
+    }
+    // 探针靴自检（tools/boot-probes.sh aitk 的断言面）——判的是修法本身要保证的三件事，
+    // 不钉死「此刻等于顶替的那一代」：⑦ 没有解（`unbind_if_gen` 回 false）；probe 在窗口内
+    // 看到了表被顶、走的是观测支（它置的标志位）；此刻在位的不是演示那一代、且仍有表在
+    // 位。世代数只要求「不是演示的」：顶替之后还有别的写者换过表的话，在位的同样不是演示
+    // 的那一代——probe 靴里是 probe 自己放行前的第二次顶替（官方跑架的探针靴不带 rootfs，
+    // berry-power 不出场；带 rootfs 起探针靴时 berry-power 的单发提交落在顶替之后同理）。
+    // 那都是别人的表，留着就对。
+    if aitk {
+        berry_hal_aarch64::kern_lock::klock_enter();
+        let now_gen = berry_sched::policy::gen();
+        let still_bound = berry_sched::policy::bound();
+        berry_hal_aarch64::kern_lock::klock_exit();
+        let probe_saw = AI_PROBE_TAKEN.load(core::sync::atomic::Ordering::Relaxed);
+        assert!(
+            !unbound && probe_saw && still_bound && now_gen != my_gen,
+            "aitk: takeover must be observed (not asserted through) and the foreign table must stay (demo gen={} takeover gen={} now gen={} bound={} probe_saw={} demo_unbound={})",
+            my_gen,
+            aitk_gen,
+            now_gen,
+            still_bound as u8,
+            probe_saw as u8,
+            unbound as u8
+        );
+        berry_hal_aarch64::kern_lock::with_print_lock(|| {
+            berry_hal_aarch64::uart_puts(b"AITK ok demo_gen=");
+            berry_hal_aarch64::uart_put_dec(my_gen);
+            berry_hal_aarch64::uart_puts(b" takeover_gen=");
+            berry_hal_aarch64::uart_put_dec(aitk_gen);
+            berry_hal_aarch64::uart_puts(b" now_gen=");
+            berry_hal_aarch64::uart_put_dec(now_gen);
+            berry_hal_aarch64::uart_puts(b" probe_observed=1 unbind_skipped=1\n");
+        });
+        // 探针臂自己的收尾：把在位的表解掉，靴子回到未绑态（与常态一致）。这是探针靴
+        // 的清场，不是演示的 ⑦——⑦ 该不该解，上面已经判过了。
+        berry_hal_aarch64::kern_lock::klock_enter();
+        berry_sched::policy::unbind();
+        berry_hal_aarch64::kern_lock::klock_exit();
+    }
     // ⑨ 收官标记（smoke 第 22）。G43 拼行（S-2b 副核参与前多核撕行防线）：
-    // 整条消息 PRINT_LOCK 内一次拼完。
+    // 整条消息 PRINT_LOCK 内一次拼完。收尾位先于标记置位——门控压测 master
+    // 以它为起舰队的序（[`wait_ai_demo_done`]）。
+    AI_DEMO_DONE.store(true, core::sync::atomic::Ordering::Release);
     berry_hal_aarch64::kern_lock::with_print_lock(|| {
         berry_hal_aarch64::uart_puts(b"J AIDEMO ok: rt1=");
         berry_hal_aarch64::uart_put_dec(rt1);
@@ -4700,7 +5916,13 @@ extern "C" fn task_ai_demo(arg: usize) -> ! {
         berry_hal_aarch64::uart_put_dec(rt1_min);
         berry_hal_aarch64::uart_puts(b" min2=");
         berry_hal_aarch64::uart_put_dec(rt2_min);
-        berry_hal_aarch64::uart_puts(b" clamp=64\n");
+        // `clamp=64` 的意思是「夹取执法验过了」；窗口内表被顶时夹取这一验没有对象，
+        // 标记如实写——冒烟工具据观测行对账（tools/smoke.sh 断观测行零次）。
+        if unbound {
+            berry_hal_aarch64::uart_puts(b" clamp=64\n");
+        } else {
+            berry_hal_aarch64::uart_puts(b" clamp=skipped(table replaced)\n");
+        }
     });
     berry_sched::exit_current()
 }
@@ -4719,6 +5941,28 @@ extern "C" fn task_ai_demo(arg: usize) -> ! {
 /// for_each_sleeper 契约须 IRQ 屏蔽窗内调用（tick 超时摘队会动睡眠链接，
 /// 遍历中接线即扬队）——probe 任务体经 SVC eret 后 IRQ 已解蔽，扫描窗手动
 /// 包络（it_probe 未包络属侥幸窗口小；本 probe 扫描最多 64 次不赌）。
+///
+/// **在队 eff 还是 bind 前的值时由 probe 自刷**：在队者的 eff 睡眠期冻结——
+/// pick 侧 `policy::apply` 写不到它，内核侧只有 PI 尾趟 `refresh_effective`
+/// （经 `weight_of` 同一处夹取）刷；尾趟受 `pi_recompute_needed` 双零门控，
+/// demo 睡下那一刻门闭（开机流量过后即是）就不刷，静场里可以一直不刷。所以
+/// 扫到在队 eff 等于 bind 前的值（`max(prio_base, pi_inherited)`）时，probe
+/// 在同一锁窗内调一遍同一个写者 `refresh_effective`，再断言 64——断言不
+/// 建立在「尾趟恰好先到」上。值既不是 64 也不是 bind 前值、或自刷后仍不是
+/// 64，都是夹取失效，当场断。自刷发生过时打一行（常态零行）。
+///
+/// **窗口内的表不是演示那一代时只观测不断**（2026-12-04 ai_probe 探针刀）：开机期
+/// 一慢（虚机被宿主饿住、壁纸烘焙几百毫秒），演示 ④ 绑表之后到 probe 扫到之前的
+/// 那一小段窗口就与别的写者撞上——berry-power 的 `policy_bind`（0x83 COMMIT）换上
+/// 自己的表，`weight_of` 查不到 ai_demo 的键，自刷只能得 0。这不是夹取失效，是这
+/// 张表里没有它。所以扫到在队 eff 不是 64 时先比世代数（演示 ④ 之后记在
+/// [`AI_DEMO_GEN`]，与此刻的 `policy::gen()`）：不是同一代就打一行带读数的观测行
+/// （演示那一代、此刻那一代、看到的 eff），照常放行 E_rel，不断言；同一靴里演示
+/// ⑦ 也只解自己的表（[`task_ai_demo`]）。两种形都只观测——这是「断言的对象已经
+/// 不在」，不是时序读数。确定形的复现与验收走 `opt/berry/aitk` 探针靴
+/// （tools/boot-probes.sh aitk）：修前的树在那一靴炸在下面第三条断言上；探针靴里本
+/// 任务放行之前还会以别的写者的身份再顶一次表（模拟 berry-power 的单发提交落在窗口
+/// 后段），演示收尾前的自检据此不钉死世代数。
 extern "C" fn task_ai_probe(arg: usize) -> ! {
     use crate::syscall::{NR_CLOCK_READ, NR_OBJECT_SIGNAL, NR_THREAD_SLEEP};
     let h_rel = arg as u32;
@@ -4728,6 +5972,10 @@ extern "C" fn task_ai_probe(arg: usize) -> ! {
     // SAFETY: 本任务内核栈局部变量，活过调用。
     let pnow = core::ptr::addr_of_mut!(now) as u64;
     let mut saw = false;
+    let mut self_refreshed = false;
+    // 窗口内表被别的写者顶过（读数进观测行；见函数头注末段）。
+    let (mut taken, mut taken_demo_gen, mut taken_now_gen, mut taken_eff) =
+        (false, 0u64, 0u64, 0i32);
     for _ in 0..64u64 {
         if AI_BOUND.load(core::sync::atomic::Ordering::Relaxed) {
             // S-2 E0 起扫描包络升级 klock_enter/klock_exit（F40，草案 §2.3
@@ -4739,8 +5987,33 @@ extern "C" fn task_ai_probe(arg: usize) -> ! {
                         saw = true;
                         assert_eq!(t.wait_signals, AI_EV_REL_BIT,
                                    "ai_probe: demo 须睡 E_rel 位（AI_BOUND 窗口）");
-                        assert_eq!(t.prio_effective, 64,
-                                   "ai_probe: demo eff 须为 clamp 后的 64（+200 越界探针）");
+                        if t.prio_effective == 64 {
+                            return;
+                        }
+                        // 先核表还是不是演示 ④ 那一代：被别的写者换过就只记读数、不断言。
+                        let demo_gen = AI_DEMO_GEN.load(core::sync::atomic::Ordering::Relaxed);
+                        let now_gen = berry_sched::policy::gen();
+                        if now_gen != demo_gen {
+                            taken = true;
+                            AI_PROBE_TAKEN.store(true, core::sync::atomic::Ordering::Relaxed);
+                            taken_demo_gen = demo_gen;
+                            taken_now_gen = now_gen;
+                            taken_eff = t.prio_effective;
+                            return;
+                        }
+                        let before_bind = t.prio_base.max(t.pi_inherited);
+                        assert_eq!(
+                            t.prio_effective, before_bind,
+                            "ai_probe: demo 在队 eff 须为夹取后的 64（+200 越界探针）或 bind 前的 {}，实得 {}（demo gen={} now gen={}）",
+                            before_bind, t.prio_effective, demo_gen, now_gen
+                        );
+                        self_refreshed = true;
+                        berry_sched::refresh_effective(t);
+                        assert_eq!(
+                            t.prio_effective, 64,
+                            "ai_probe: demo 在队 eff 经 refresh_effective 刷后须为夹取后的 64（+200 越界探针），实得 {}（demo gen={} now gen={}）",
+                            t.prio_effective, demo_gen, now_gen
+                        );
                     }
                     _ => {}
                 }
@@ -4757,13 +6030,50 @@ extern "C" fn task_ai_probe(arg: usize) -> ! {
             "ai_probe: thread_sleep 1 slice（步进重试）"
         );
     }
-    assert!(saw, "ai_probe: 64 次重试未见 bind 窗口内的 ai_demo 在队（时序未达）");
+    if taken {
+        // 观测行（两种形都打）：断言的对象——演示自己那张表——已经不在了。
+        berry_hal_aarch64::kern_lock::with_print_lock(|| {
+            berry_hal_aarch64::uart_puts(b"ai_probe obs: policy table replaced during the bind window (demo gen=");
+            berry_hal_aarch64::uart_put_dec(taken_demo_gen);
+            berry_hal_aarch64::uart_puts(b" now gen=");
+            berry_hal_aarch64::uart_put_dec(taken_now_gen);
+            berry_hal_aarch64::uart_puts(b" eff=");
+            berry_hal_aarch64::uart_put_dec(taken_eff as u64);
+            berry_hal_aarch64::uart_puts(b"); clamp assert skipped, releasing E_rel\n");
+        });
+    }
+    if saw || !prod_form() {
+        assert!(saw, "ai_probe: 64 次重试未见 bind 窗口内的 ai_demo 在队（时序未达）");
+    } else {
+        // 生产形只观测：重试预算是 64 个切片的墙钟时间，宿主争用下 demo 走到 bind 点可以晚于预算；照常放行 E_rel，启动不断。
+        berry_hal_aarch64::kern_lock::with_print_lock(|| {
+            berry_hal_aarch64::uart_puts(b"ai_probe obs: ai_demo not seen in sleepq within 64 retries; production form observes only, releasing E_rel anyway\n");
+        });
+    }
+    if self_refreshed {
+        berry_hal_aarch64::kern_lock::with_print_lock(|| {
+            berry_hal_aarch64::uart_puts(
+                b"ai_probe: in-queue eff was pre-bind; probe ran refresh_effective (PI tail pass had not run)\n");
+        });
+    }
+    // 探针靴的第二次顶替（评审清偿，2026-12-04）：放行之前再以「别的写者」的身份换一次表
+    // ——模拟 berry-power 的单发提交落在窗口后段（带 rootfs 的靴里它的 STATUS 读到顶替
+    // 之后的那一代，提交再加一，照常被受理）。自检若钉死「此刻等于顶替的那一代」，在
+    // 那一靴必炸。
+    if aitk_on() {
+        berry_hal_aarch64::kern_lock::klock_enter();
+        let ok = berry_sched::policy::bind_gen(&AITK_TBL, berry_sched::policy::gen() + 1);
+        berry_hal_aarch64::kern_lock::klock_exit();
+        assert!(ok, "aitk: second takeover bind refused (gen now={})", berry_sched::policy::gen());
+    }
     // 放行：signal E_rel（probe 私有表 handle——与 demo 表同一 ObjRef，跨表互通）。
     assert_eq!(
         svc4(NR_OBJECT_SIGNAL as u64, h_rel as u64, 0, AI_EV_REL_BIT),
         0,
         "ai_probe: signal E_rel 放行"
     );
+    // 开机验收链收尾（见 [`INTENT_CHAIN_DONE`]）：四个睡眠者都已定格、E_rel 已放行。
+    INTENT_CHAIN_DONE.store(true, core::sync::atomic::Ordering::Release);
     berry_sched::exit_current()
 }
 
@@ -5367,32 +6677,93 @@ extern "C" fn task_pilat_hi(arg: usize) -> ! {
 // 看门狗代报）；`S5C-DLP FAIL cap iters=M` = 帽到而链未证的中间态（fail
 // loud）。探针写在修复未合入的树上也能编译，跑出 FAIL dl-frozen 正是探针
 // 的意义。探针是手动验证仪器非 smoke 门：FAIL 不 panic，判读靠人 grep 行。
+// ok 行另带时间归一读数（run/seg1/segmax/stN/vdN，CNTVCT 周期口径）——
+// 只在 `-icount shift=1,sleep=off` 下有定量意义（同树两跑逐位同）；未开
+// -icount 时 iters 随宿主速度变，不作时长依据。字段释义与定标读数见
+// S5C_BUDGET_MS 注。
 // 判读注意两条（审查轮补）：① FAIL dl-frozen 在 TCG 下有假报面——guest
 // 钟=墙钟（TCG 载荷 deadline 竞速判例），宿主停顿/重度争用 ≥3×period 时
 // iters 静态可超限，修复生效的树也会打该行：复跑分辨，勿单跑定谳；② 勿
 // 与 pilat/LOADGEN 同 boot 共开——s5c_dl 顶带（PRIO_DEADLINE）垄断同窗
 // 会污染彼探针测量（本探针独立 boot 跑）。
+// 验证模式两档（arm_slice 收紧刀补审 2026-11-24；值面三值，早读处解析）：
+// 键缺席或值非 g1/g2（含手递 `string=1`）= 缺省形态——键缺席指令流逐位
+// 不变；键在时只多一次早读值读（timer::init 前），测量环与读数不变；
+// `g1` = 续跑补臂与出选自选中补臂的端到端读数（保留 dl/fair，另 spawn
+// 三个注入者 s5c_i0/i1/i2——见 task_s5c_inj 注与 S5C-G1、S5C-G1S 行）；
+// `g2` = 授片后复收紧的端到端读数（不 spawn dl/fair，改 spawn 两自旋者与
+// 被量睡眠者——见 task_s5c_g2s 注与 S5C-G2 行）。两档读数只在 `-icount
+// shift=1,sleep=off`、不带 rootfs、不与 pilat/loadgen/sbench 同 boot 下有
+// 定量意义；判读走两树对拍（现行树对「现行树 + 839c40be 的 sched.rs」）。
+// 两档下开机日志不出现 `AIDEMO ok`——AI 演示对在这两档不启动（原因见其
+// spawn 块注），属预期，不是缺标记。
 
 /// 探针的 fw_cfg 具名项名（PILAT_PROBE_NAME 同款「两侧对读维护」纪律；
-/// 手跑专递 `-fw_cfg name=opt/berry/s5cprobe,string=1`）。
+/// 手跑专递 `-fw_cfg name=opt/berry/s5cprobe,string=1`，验证模式把值换成
+/// `g1` 或 `g2`）。
 const S5C_PROBE_NAME: &str = "opt/berry/s5cprobe";
+
+/// 探针模式取值（S5C_MODE；arm_slice 收紧刀补审 2026-11-24）：缺省形态、
+/// g1 验证模式、g2 验证模式。
+const S5C_MODE_DEF: u8 = 0;
+const S5C_MODE_G1: u8 = 1;
+const S5C_MODE_G2: u8 = 2;
+
+/// 探针值面解析（arm_slice 收紧刀补审 2026-11-24）：键缺席或读失败 → 缺省
+/// 形态；值 `g1`/`g2` → 对应模式；其余（含手递 `1`、空值、超长）→ 缺省
+/// 形态——键在即武装不变，值面只选模式（demo_face_on 同款 fail-open）。
+fn s5c_probe_mode() -> u8 {
+    use berry_hal_aarch64::fwcfg;
+    let e = match fwcfg::find_file(S5C_PROBE_NAME) {
+        Some(e) => e,
+        None => return S5C_MODE_DEF,
+    };
+    if e.size == 0 || e.size > 8 {
+        return S5C_MODE_DEF;
+    }
+    let mut buf = [0u8; 8];
+    if !fwcfg::read_to(&e, &mut buf[..e.size as usize]) {
+        return S5C_MODE_DEF;
+    }
+    let s = core::str::from_utf8(&buf[..e.size as usize]).unwrap_or("");
+    let s = s.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    match s {
+        "g1" => S5C_MODE_G1,
+        "g2" => S5C_MODE_G2,
+        _ => S5C_MODE_DEF,
+    }
+}
 
 /// deadline 周期（≥ 4 tick @ 缺省 10Hz——period ≥ 4 tick 量化可容，故本
 /// 探针不动 set_slice_hz）。
 const S5C_PERIOD_MS: u64 = 400;
 /// 每期预算（CBS 形：budget ≪ period）。口径注记（预算授片分派刀
-/// 2026-11-19 + arm_slice 收紧刀 2026-11-22·深度优化）：解冻后的再分派走
-/// sched.rs 授片习语（`slice_left = grant_cycles_of()`）——带预算 deadline
-/// 的每次重授帽已从全局 slice（100ms @ 10Hz）缩到本值（2ms）；执法检测
-/// 延迟已随收紧刀闭合（授片臂单源 sched.rs arm_after_grant：dl_grant 命中
-/// 且 budget<SLICE 时 CVAL 臂到 now+budget 片终点精确起爆——原「arm_slice
-/// 臂全局片不读 slice_left、budget 在派发后首个 tick 被 delta 一次烧穿、
-/// 每期实跑=派发点至下 tick 的间隙（相位依赖 0..100ms）」形态退役）。
-/// 残留仅一条：抢占窗再授片宽恕仍在——期内被抢占后再派发获整额 budget
-/// 重授、被抢前已耗部分无人记账（帽已缩，闭合需 switch-out 记账，另一
-/// 刀）。占空比硬数值（「每期≤budget」「0.5%」级）仍禁写——需实机
-/// S5C-DLP 复跑实测背书（TCG 假报面：复跑分辨，勿单跑定谳）。stall 判读
-/// （隙 > period/2）不受影响。
+/// 2026-11-19 + arm_slice 收紧刀 2026-11-22·深度优化；补审 2026-11-23 与
+/// 2026-11-24 两轮勘正——原「检测延迟已闭合、形态退役、残留仅一条」陈述
+/// 过强）：解冻后的再分派走 sched.rs 授片习语（`slice_left =
+/// grant_cycles_of()`），授片臂 `arm_after_grant` 在带预算 deadline 且
+/// budget<SLICE 时把 CVAL 臂到片终点；授片臂写过 CVAL 才复收紧醒源
+/// （`arm_after_grant_rt`）；预算窗内插入别的 tick 时由续跑补臂
+/// `arm_budget_reslice` 按剩余预算重臂。
+/// 定标读数（`-icount shift=1,sleep=off`，同树两跑逐位同；period=400ms、
+/// budget=2ms）：缺省形态再派发段每期实跑 124933 周期，与预算 125000 相差
+/// 0.05%（收紧前同探针 2612804——到下个 tick 的间隔，随系统醒源节律变，
+/// 该倍数不外推；探针增补验证模式前后两次读数相差 7 周期）。首段不受
+/// 收紧作用（本任务以无预算形态派发、派发后才自设预算——首段长度即到
+/// 第一个 tick 的间隔，两树同为约 85 万周期）。
+/// ok 行各字段：iters=圈数（非 -icount 下随宿主速度变，不作时长依据）、
+/// run=累计运行、seg1=首段、segmax=再派发段最大值、stN/vdN=第 N 个
+/// stall 拍的时刻与当时本任务 vdeadline（相对首拍）。
+/// 读数覆盖面：缺省形态仅本探针形态（单 deadline 任务、无抢占、两次 stall
+/// 即收）。两处补臂的端到端读数由验证模式 g1 取（见上方「验证模式两档」
+/// 与 task_s5c_inj 注），同树两跑逐位同——再派发段长 84950 对无修复树
+/// 6312222，出选自选中段长 125140 到 125377 对 6249867 到 6250103；授片后
+/// 复收紧由 g2 取，带内最大唤醒延迟 1138 对无修复树 6250381（逐项数字
+/// 与样本量说明见 tools/bench_baseline_icount.notes.md）。
+/// 以下不在读数内——①期内被抢占后再派发获整额 budget 重授、被抢前已耗
+/// 部分无人记账（switch-out 记账刀）；②预算耗点之前让出时预算终点的臂
+/// 被后继任务保留，多一记 tick、后继片长最多延长 budget（另刀）。
+/// stall 判读（隙 > period/2）不受影响。
 const S5C_BUDGET_MS: u64 = 2;
 /// 开跑宽限（PILAT_GRACE_MS 同因：boot 验收对收尾——dl 改档与看门狗
 /// 起检都在宽限后）。
@@ -5406,6 +6777,42 @@ const S5C_STALLS_NEEDED: u64 = 2;
 
 /// 探针武装位（早读置位 / spawn 块消费）。
 static S5C_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// 探针模式（arm_slice 收紧刀补审 2026-11-24；早读写、spawn 块与 dl 任务体
+/// 读；取值 S5C_MODE_DEF/G1/G2）。
+static S5C_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// g1 确认 stall 门槛：三个被注入的再派发段收齐（缺省形态仍用
+/// S5C_STALLS_NEEDED）。
+const S5C_G1_STALLS_NEEDED: u64 = 4;
+/// g1 注入者截止相对 s5c_dl vdeadline 的偏移（CNTVCT 周期）：i1 取
+/// GUARD，i0 取 GUARD − GUARD0，i2 取 GUARD + budget/2。约束 GUARD0 +
+/// GUARD + budget/2 = 103500 小于 budget 125000，余量 21500 远大于拍内
+/// 处理体时差——D2 拍记账后仍带剩余预算。
+const S5C_G1_GUARD: u64 = 1000;
+const S5C_G1_GUARD0: u64 = 40_000;
+/// g1 尾段收尾帽：vdeadline 变化次数到帽即收（无修复树四次变化约四个
+/// 满片，另受时间帽 6 × SLICE 约束）。
+const S5C_G1S_CHANGES: u64 = 4;
+/// g1 注入者 i1/i2 发布的截止（dl 确认 stall 时读 i1 的 D1；CNTVCT 周期）。
+static S5C_G1_D1: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static S5C_G1_D2: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// g1 注入者 i1/i2 的最大唤醒迟延（醒时刻 − 自己的截止；CNTVCT 周期）。
+static S5C_G1_THR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static S5C_G1_LAG2: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// g1 尾段旗（dl 改写自身 vdeadline 后 Release 置位 / 注入者 Acquire 读——
+/// 见旗即睡死不再注入）。
+static S5C_G1_TAIL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// g1 共同宽限醒点（CNTVCT 周期；dl 起跑时发布 / 三注入者宽限睡消费——
+/// 四任务同拍醒）。
+static S5C_G1_GRACE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// g2 每点截止偏移步长与自旋者心跳判窗（CNTVCT 周期）。
+const S5C_G2_D_STEP: u64 = 8;
+const S5C_G2_HB_PRE: u64 = 1024;
+const S5C_G2_HB_POST: u64 = 64;
+/// g2 两自旋者的心跳（各自最近一次确知在跑的 CNTVCT；下标 = 任务 arg）。
+static S5C_G2_HB: [core::sync::atomic::AtomicU64; 2] = [
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+];
 /// dl 任务迭代计数（dl 写 / fair 看门狗读——活性信号；Relaxed 纯计数，
 /// stats.rs 纪律）。
 static S5C_DL_ITERS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -5427,13 +6834,30 @@ static S5C_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool
 /// period/2 判一次确认 stall（band 1000 之下无更高者、IRQ 窗短，长隙唯一
 /// 来源 = 预算限流）；stall 后循环仍在续跑 = 复活。≥2 次确认 stall 再跑
 /// 一段验计数续涨 → 打 ok 行 → 置 DONE → 睡死自净（勿 exit——v1 任务不
-/// 退出，task_a/b 注）。
+/// 退出，task_a/b 注）。g1 验证模式（arm_slice 收紧刀补审 2026-11-24）同体
+/// 异环：改档窗与宽限同上，测量环换成带 slice_left 采样、注入者对齐读数
+/// 与尾段自选中读数的测量环（函数内模式分派；ok 行照打，另出 S5C-G1 与
+/// S5C-G1S 两行）。
 extern "C" fn task_s5c_dl(_arg: usize) -> ! {
     use crate::syscall::{NR_CLOCK_READ, NR_THREAD_SLEEP};
     let mut now: u64 = 0;
     // SAFETY: svc 同步异常；now 为本任务私有栈变量（内核高半，copy_out 直拷）。
     let pnow = core::ptr::addr_of_mut!(now) as u64;
     assert_eq!(svc4(NR_CLOCK_READ as u64, 0, pnow, 0), 0, "s5c_dl: clock_read");
+    // g1（arm_slice 收紧刀补审 2026-11-24）：把宽限醒点换算成 CNTVCT 周期
+    // 发布给三注入者——它们睡到同一点，四任务同拍醒。注入者若各按起跑时刻
+    // 睡，band 0 的 i0 起跑比本任务晚出数个满片，首轮 D0 会落在过去。换算
+    // 与 sys_thread_sleep 的 ns_to_vct 同式（先商后余）。缺省形态不进本支。
+    if S5C_MODE.load(core::sync::atomic::Ordering::Relaxed) == S5C_MODE_G1 {
+        let dl_ns = now + S5C_GRACE_MS * 1_000_000;
+        let f = berry_hal_aarch64::timer::cntfrq();
+        if f != 0 {
+            S5C_G1_GRACE.store(
+                (dl_ns / 1_000_000_000) * f + ((dl_ns % 1_000_000_000) * f) / 1_000_000_000,
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
     // 宽限睡（绝对锚——pl_low 同法；SVC 语境天然屏蔽窗，睡/续行自动配对）。
     assert_eq!(
         svc4(NR_THREAD_SLEEP as u64, now + S5C_GRACE_MS * 1_000_000, 0, 0),
@@ -5471,7 +6895,199 @@ extern "C" fn task_s5c_dl(_arg: usize) -> ! {
     let mut last = t0;
     let mut stalls: u64 = 0;
     let mut iters: u64 = 0;
-    let ok = loop {
+    // 时间归一读数（arm_slice 收紧刀补审 2026-11-23）：iters 是圈数，每圈
+    // 墙钟成本随宿主负载变（同结构树读数可跨数倍），不作时长依据——另计
+    // CNTVCT 口径的运行时长。run = 非 stall 拍的隙之和（累计运行）；
+    // cur_seg = 当前运行段累计；seg1 = 首运行段（以无预算形态派发、派发后
+    // 才自设预算——结构性不受授片臂收紧作用）；segmax = 其后运行段的最大
+    // 值（再派发段——每期实跑时长的直接读数）。stall 拍的隙含被冻时间，
+    // 不计入。定标跑法 = `-icount shift=1,sleep=off`（虚拟时钟按指令数
+    // 推进，同树两跑逐位同）。
+    let mut run: u64 = 0;
+    let mut cur_seg: u64 = 0;
+    let mut seg1: u64 = 0;
+    let mut segmax: u64 = 0;
+    // 时间线读数（定标对拍用）：两个 stall 拍相对 t0 的时刻，与那一刻本
+    // 任务的 vdeadline 相对 t0 的位置——供 host 侧重建「运行—冻结—复活」
+    // 的时序，不靠 iters 反推。
+    let mut st_at: [u64; 2] = [0; 2];
+    let mut vd_at: [u64; 2] = [0; 2];
+    // 模式分派（arm_slice 收紧刀补审 2026-11-24）：缺省形态走原测量环——环体
+    // 各行逐字保留（缩进不重排，git diff 可直接核缺省环零改动），指令流与
+    // 读数不变；g1 走带采样与注入者对齐读数的测量环（隙判、段账、时间线
+    // 采样与缺省环同形，另加 slice_left 采样与 S5C-G1/S5C-G1S 两行）。
+    let s5c_mode = S5C_MODE.load(core::sync::atomic::Ordering::Relaxed);
+    let ok = match s5c_mode {
+        S5C_MODE_G1 => {
+            // off = budget/2：i2 截止的偏移，也是「复活拍即 i1 截止拍」的
+            // 对齐判窗。rounds = 已收账的再派发段数；al = 其中对齐的段数；
+            // segmax2 = 对齐段的段长最大值；slw = 各段 slice_left 最小正值的
+            // 最小值；tkmin/tkmax = 各段 slice_left 下降次数的最小/最大值。
+            let off_vct = budget_vct / 2;
+            let mut g1_rounds: u64 = 0;
+            let mut g1_al: u64 = 0;
+            let mut segmax2: u64 = 0;
+            let mut slw: u64 = budget_vct;
+            let mut tkmin: u64 = 0;
+            let mut tkmax: u64 = 0;
+            // 段内 slice_left 采样累加器（每 16 圈 klock 窗内读自己一次）。
+            let mut seg_slw: u64 = u64::MAX;
+            let mut seg_prev: u64 = 0;
+            let mut seg_tk: u64 = 0;
+            let g1_ok = loop {
+                for _ in 0..64 {
+                    core::hint::spin_loop();
+                }
+                iters += 1;
+                S5C_DL_ITERS.store(iters, core::sync::atomic::Ordering::Relaxed);
+                let now2 = berry_hal_aarch64::timer::cntvct();
+                let gap = now2.saturating_sub(last);
+                if gap > half {
+                    stalls += 1;
+                    if stalls == 1 {
+                        seg1 = cur_seg;
+                    } else {
+                        if cur_seg > segmax {
+                            segmax = cur_seg;
+                        }
+                        // 再派发段收账：d1 = 本拍时刻 − i1 发布的 D1，落在
+                        // [0, off) 即复活拍就是 i1 的截止拍。
+                        g1_rounds += 1;
+                        if now2.saturating_sub(S5C_G1_D1.load(core::sync::atomic::Ordering::Relaxed))
+                            < off_vct
+                        {
+                            g1_al += 1;
+                            if cur_seg > segmax2 {
+                                segmax2 = cur_seg;
+                            }
+                        }
+                        let sl_seg = if seg_slw == u64::MAX { budget_vct } else { seg_slw };
+                        if sl_seg < slw {
+                            slw = sl_seg;
+                        }
+                        if g1_rounds == 1 || seg_tk < tkmin {
+                            tkmin = seg_tk;
+                        }
+                        if seg_tk > tkmax {
+                            tkmax = seg_tk;
+                        }
+                    }
+                    cur_seg = 0;
+                    seg_slw = u64::MAX;
+                    seg_prev = 0;
+                    seg_tk = 0;
+                    if stalls <= 2 {
+                        st_at[(stalls - 1) as usize] = now2.saturating_sub(t0);
+                        vd_at[(stalls - 1) as usize] =
+                            s5c_self_read(|t| t.vdeadline).saturating_sub(t0);
+                    }
+                    if stalls >= S5C_G1_STALLS_NEEDED {
+                        break true;
+                    }
+                } else {
+                    run += gap;
+                    cur_seg += gap;
+                }
+                last = now2;
+                if iters % 16 == 0 {
+                    let sl = s5c_self_read(|t| t.slice_left);
+                    if sl > 0 && sl < seg_slw {
+                        seg_slw = sl;
+                    }
+                    if seg_prev != 0 && sl < seg_prev {
+                        seg_tk += 1;
+                    }
+                    seg_prev = sl;
+                }
+                if now2.saturating_sub(t0) > cap_vct {
+                    break false;
+                }
+            };
+            if g1_ok {
+                berry_hal_aarch64::kern_lock::with_print_lock(|| {
+                    berry_hal_aarch64::uart_puts(b"S5C-G1 rounds=");
+                    berry_hal_aarch64::uart_put_dec(g1_rounds);
+                    berry_hal_aarch64::uart_puts(b" al=");
+                    berry_hal_aarch64::uart_put_dec(g1_al);
+                    berry_hal_aarch64::uart_puts(b" segmax2=");
+                    berry_hal_aarch64::uart_put_dec(segmax2);
+                    berry_hal_aarch64::uart_puts(b" slw=");
+                    berry_hal_aarch64::uart_put_dec(slw);
+                    berry_hal_aarch64::uart_puts(b" tkmin=");
+                    berry_hal_aarch64::uart_put_dec(tkmin);
+                    berry_hal_aarch64::uart_puts(b" tkmax=");
+                    berry_hal_aarch64::uart_put_dec(tkmax);
+                    berry_hal_aarch64::uart_puts(b" thr=");
+                    berry_hal_aarch64::uart_put_dec(S5C_G1_THR.load(core::sync::atomic::Ordering::Relaxed));
+                    berry_hal_aarch64::uart_puts(b" lag2=");
+                    berry_hal_aarch64::uart_put_dec(S5C_G1_LAG2.load(core::sync::atomic::Ordering::Relaxed));
+                    berry_hal_aarch64::uart_puts(b"\n");
+                });
+                // 尾段（出选自选中补臂的读数）：klock 窗内把自己的 vdeadline
+                // 改写为 now − 3 个周期（3 × period——replenish 每次 pick 只
+                // 推进一个周期，落后三个周期才有连续数轮自选中）并置旗，注入
+                // 者醒来见旗即睡死。此后片燃尽拍的 pick 头 lazy_unthrottle 见
+                // 周期已到 → 清限流位 → vdeadline += period → 重授预算，出选
+                // 仍是自己，走 self_repicked 补臂；每 16 圈读一次自己的
+                // vdeadline，相邻两次变化的时刻之差即一轮自选中段长（现行树
+                // CVAL = now + budget，约 budget；无修复树停在入口满片，约
+                // SLICE）。收尾时机先定：变化次数到帽或距改写超过 6 × SLICE
+                // 即收——不依赖 stall 判定（尾段末任务可能停在限流态，无修复
+                // 树的追赶段之后空档小于 period/2，stall 检测本就测不出）。
+                let now0 = berry_hal_aarch64::timer::cntvct();
+                let vd0 = now0.saturating_sub(3 * period_vct);
+                assert!(
+                    s5c_self_set_vdeadline(vd0),
+                    "s5c_dl: 尾段改写窗未在本核环上找到自己"
+                );
+                S5C_G1_TAIL.store(true, core::sync::atomic::Ordering::Release);
+                let mut vd_prev = vd0;
+                let mut t_prev = now0;
+                let mut n_chg: u64 = 0;
+                let mut segmin_s: u64 = 0;
+                let mut segmax_s: u64 = 0;
+                let tail_cap = 6 * berry_hal_aarch64::timer::slice_cycles();
+                loop {
+                    for _ in 0..64 {
+                        core::hint::spin_loop();
+                    }
+                    iters += 1;
+                    S5C_DL_ITERS.store(iters, core::sync::atomic::Ordering::Relaxed);
+                    let now2 = berry_hal_aarch64::timer::cntvct();
+                    if iters % 16 == 0 {
+                        let vd = s5c_self_read(|t| t.vdeadline);
+                        if vd != vd_prev {
+                            n_chg += 1;
+                            if n_chg >= 2 {
+                                let seg = now2.saturating_sub(t_prev);
+                                if n_chg == 2 || seg < segmin_s {
+                                    segmin_s = seg;
+                                }
+                                if seg > segmax_s {
+                                    segmax_s = seg;
+                                }
+                            }
+                            vd_prev = vd;
+                            t_prev = now2;
+                        }
+                    }
+                    if n_chg >= S5C_G1S_CHANGES || now2.saturating_sub(now0) > tail_cap {
+                        break;
+                    }
+                }
+                berry_hal_aarch64::kern_lock::with_print_lock(|| {
+                    berry_hal_aarch64::uart_puts(b"S5C-G1S n=");
+                    berry_hal_aarch64::uart_put_dec(n_chg);
+                    berry_hal_aarch64::uart_puts(b" segmin=");
+                    berry_hal_aarch64::uart_put_dec(segmin_s);
+                    berry_hal_aarch64::uart_puts(b" segmax=");
+                    berry_hal_aarch64::uart_put_dec(segmax_s);
+                    berry_hal_aarch64::uart_puts(b"\n");
+                });
+            }
+            g1_ok
+        }
+        _ => loop {
         // 烧固定小功 + 计数（Relaxed 纯计数——看门狗只看涨不看点位）。
         for _ in 0..64 {
             core::hint::spin_loop();
@@ -5479,9 +7095,31 @@ extern "C" fn task_s5c_dl(_arg: usize) -> ! {
         iters += 1;
         S5C_DL_ITERS.store(iters, core::sync::atomic::Ordering::Relaxed);
         let now2 = berry_hal_aarch64::timer::cntvct();
-        if now2.saturating_sub(last) > half {
+        let gap = now2.saturating_sub(last);
+        if gap > half {
             // 确认 stall：本拍读数只能落在复活后——循环续跑即复活实证。
             stalls += 1;
+            // 上一运行段收尾（首段单列，其后各段取最大）。
+            if stalls == 1 {
+                seg1 = cur_seg;
+            } else if cur_seg > segmax {
+                segmax = cur_seg;
+            }
+            cur_seg = 0;
+            // 时间线采样（仅前两个 stall 拍）：时刻 + 自读 vdeadline
+            //（klock 窗内环走查找自己——与上方改档窗同形，只读）。
+            if stalls <= 2 {
+                st_at[(stalls - 1) as usize] = now2.saturating_sub(t0);
+                let mut vd: u64 = 0;
+                berry_hal_aarch64::kern_lock::klock_enter();
+                berry_sched::for_each_runnable(|t| {
+                    if t.name == b"s5c_dl".as_slice() {
+                        vd = t.vdeadline;
+                    }
+                });
+                berry_hal_aarch64::kern_lock::klock_exit();
+                vd_at[(stalls - 1) as usize] = vd.saturating_sub(t0);
+            }
             if stalls >= S5C_STALLS_NEEDED {
                 // 末次 stall 后计数续涨确认（此刻正在跑——再烧一段即证）。
                 for _ in 0..1000 {
@@ -5491,11 +7129,15 @@ extern "C" fn task_s5c_dl(_arg: usize) -> ! {
                 }
                 break true;
             }
+        } else {
+            run += gap;
+            cur_seg += gap;
         }
         last = now2;
         if now2.saturating_sub(t0) > cap_vct {
             break false;
         }
+        },
     };
     if ok {
         berry_hal_aarch64::kern_lock::with_print_lock(|| {
@@ -5503,6 +7145,28 @@ extern "C" fn task_s5c_dl(_arg: usize) -> ! {
             berry_hal_aarch64::uart_put_dec(stalls);
             berry_hal_aarch64::uart_puts(b" iters=");
             berry_hal_aarch64::uart_put_dec(iters);
+            // 时间归一读数（单位 CNTVCT 周期）：budget = 每期预算换算值，
+            // 供 host 侧直接对拍 segmax。
+            berry_hal_aarch64::uart_puts(b" run=");
+            berry_hal_aarch64::uart_put_dec(run);
+            berry_hal_aarch64::uart_puts(b" seg1=");
+            berry_hal_aarch64::uart_put_dec(seg1);
+            berry_hal_aarch64::uart_puts(b" segmax=");
+            berry_hal_aarch64::uart_put_dec(segmax);
+            berry_hal_aarch64::uart_puts(b" budget=");
+            berry_hal_aarch64::uart_put_dec(budget_vct);
+            // 时间线（相对 t0）：stN = 第 N 个 stall 拍时刻，vdN = 该拍本任务
+            // vdeadline 位置（含饱和减——vdeadline 早于 t0 记 0）。
+            for i in 0..2 {
+                berry_hal_aarch64::uart_puts(b" st");
+                berry_hal_aarch64::uart_put_dec(i as u64 + 1);
+                berry_hal_aarch64::uart_puts(b"=");
+                berry_hal_aarch64::uart_put_dec(st_at[i]);
+                berry_hal_aarch64::uart_puts(b" vd");
+                berry_hal_aarch64::uart_put_dec(i as u64 + 1);
+                berry_hal_aarch64::uart_puts(b"=");
+                berry_hal_aarch64::uart_put_dec(vd_at[i]);
+            }
             berry_hal_aarch64::uart_puts(b"\n");
         });
         S5C_DONE.store(true, core::sync::atomic::Ordering::Release);
@@ -5589,6 +7253,353 @@ extern "C" fn task_s5c_fair(_arg: usize) -> ! {
     }
 }
 
+/// klock 窗内只读 s5c_dl 自身的一个字段（arm_slice 收紧刀补审 2026-11-24；
+/// 调用方 = s5c_dl 任务体，自己恒在本核环上；回调只读）。
+fn s5c_self_read(f: fn(&berry_sched::Task) -> u64) -> u64 {
+    let mut v: u64 = 0;
+    berry_hal_aarch64::kern_lock::klock_enter();
+    berry_sched::for_each_runnable(|t| {
+        if t.name == b"s5c_dl".as_slice() {
+            v = f(t);
+        }
+    });
+    berry_hal_aarch64::kern_lock::klock_exit();
+    v
+}
+
+/// klock 窗内改写 s5c_dl 自身的 vdeadline（仅 g1 尾段用——改档窗同形的非
+/// 链接字段写）；返回是否在本核环上找到自己。
+fn s5c_self_set_vdeadline(vd: u64) -> bool {
+    let mut hit = false;
+    berry_hal_aarch64::kern_lock::klock_enter();
+    berry_sched::for_each_runnable(|t| {
+        if !hit && t.name == b"s5c_dl".as_slice() {
+            t.vdeadline = vd;
+            hit = true;
+        }
+    });
+    berry_hal_aarch64::kern_lock::klock_exit();
+    hit
+}
+
+/// g1 注入者 s5c_i0/s5c_i1/s5c_i2（arm_slice 收紧刀补审 2026-11-24；arg =
+/// 序号 0/1/2；prio 0/8/8）。每轮：klock 窗内经 for_each_runnable 只读
+/// s5c_dl 的 vdeadline（记 vd），取各自截止——i0：vd + GUARD − GUARD0、i1：
+/// vd + GUARD、i2：vd + GUARD + budget/2；i1/i2 把截止写进各自的 AtomicU64
+/// 发布（dl 确认 stall 时读 i1 的 D1）；同窗内直调 block_current(0, 0, D)
+/// 纯超时睡（task_sleeper/rwake 同款包络：klock_enter → block → 锁窗内先
+/// 读钟 → klock_exit）；醒后记 lat = 醒时刻 − D 的最大值（i1 → S5C_G1_
+/// THR、i2 → S5C_G1_LAG2），进下一轮。dl 置 S5C_G1_TAIL 旗后醒来即睡死，
+/// 不再注入。宽限睡到 dl 发布的共同醒点 S5C_G1_GRACE（四任务同拍醒）；
+/// 醒后见 dl 尚未改档（duration_hint_ns 为 0）则让一个满片再看，见 dl 已
+/// 离环则退场。
+/// i0 的作用（核实员修正）：deadline 任务经 tick 内直切臂复活，那一拍没有
+/// Fair::tick，记账基准停在上一个片尾 tick；预算窗内首拍距那次记账约一个
+/// 满片时 delta 远大于预算、当拍限流，两棵树读数相同。i0 的截止比复活拍早
+/// GUARD0，到期时它优先级为 0、不高于任何 cur，try_preempt 带门为假不
+/// 切，只让本拍的 Fair::tick 照跑一次，把记账基准刷新到 D0 拍。
+extern "C" fn task_s5c_inj(arg: usize) -> ! {
+    use crate::syscall::{NR_CLOCK_READ, NR_THREAD_SLEEP};
+    use berry_sched::WakeReason;
+    let mut now: u64 = 0;
+    // SAFETY: svc 同步异常；now 为本任务私有栈变量（内核高半，copy_out 直拷）。
+    let pnow = core::ptr::addr_of_mut!(now) as u64;
+    assert_eq!(svc4(NR_CLOCK_READ as u64, 0, pnow, 0), 0, "s5c_inj: clock_read");
+    // 宽限睡：睡到 s5c_dl 发布的共同宽限醒点（同拍醒，首轮即对齐——见
+    // task_s5c_dl 起跑处的 g1 分支）；发布缺位（不应发生）回落各自起跑
+    // 时刻 + 宽限的 SVC 睡。
+    let grace = S5C_G1_GRACE.load(core::sync::atomic::Ordering::Relaxed);
+    if grace != 0 {
+        berry_hal_aarch64::kern_lock::klock_enter();
+        let _ = berry_sched::block_current(0, 0, grace);
+        berry_hal_aarch64::kern_lock::klock_exit();
+    } else {
+        assert_eq!(
+            svc4(NR_THREAD_SLEEP as u64, now + S5C_GRACE_MS * 1_000_000, 0, 0),
+            0,
+            "s5c_inj: 宽限睡眠"
+        );
+    }
+    let freq = berry_hal_aarch64::timer::cntfrq();
+    assert!(freq != 0, "s5c_inj: CNTFRQ 异常");
+    let off_vct = S5C_BUDGET_MS * freq / 1000 / 2;
+    // (截止相对 vd 的偏移, 发布槽, 最大迟延槽)。
+    let (lead, pub_d, max_lat): (
+        i64,
+        Option<&core::sync::atomic::AtomicU64>,
+        Option<&core::sync::atomic::AtomicU64>,
+    ) = match arg {
+        0 => (S5C_G1_GUARD as i64 - S5C_G1_GUARD0 as i64, None, None),
+        1 => (S5C_G1_GUARD as i64, Some(&S5C_G1_D1), Some(&S5C_G1_THR)),
+        _ => (
+            S5C_G1_GUARD as i64 + off_vct as i64,
+            Some(&S5C_G1_D2),
+            Some(&S5C_G1_LAG2),
+        ),
+    };
+    while !S5C_G1_TAIL.load(core::sync::atomic::Ordering::Acquire) {
+        let mut vd: u64 = 0;
+        let mut on_ring = false;
+        let mut dl_armed = false;
+        berry_hal_aarch64::kern_lock::klock_enter();
+        berry_sched::for_each_runnable(|t| {
+            if t.name == b"s5c_dl".as_slice() {
+                on_ring = true;
+                vd = t.vdeadline;
+                dl_armed = t.duration_hint_ns != 0;
+            }
+        });
+        if !on_ring {
+            // 本核环上没有 s5c_dl（它已收工睡死离环）——不注入，退场睡死。
+            berry_hal_aarch64::kern_lock::klock_exit();
+            break;
+        }
+        if !dl_armed {
+            // s5c_dl 尚未改档（宽限未满）——让一个满片再看。
+            let next = berry_hal_aarch64::timer::cntvct() + berry_hal_aarch64::timer::slice_cycles();
+            let _ = berry_sched::block_current(0, 0, next);
+            berry_hal_aarch64::kern_lock::klock_exit();
+            continue;
+        }
+        let d = if lead >= 0 {
+            vd + lead as u64
+        } else {
+            vd.saturating_sub(lead.unsigned_abs())
+        };
+        if let Some(p) = pub_d {
+            p.store(d, core::sync::atomic::Ordering::Relaxed);
+        }
+        let r = berry_sched::block_current(0, 0, d);
+        // 顺序例外（rwake 同款）：醒后锁窗内先读钟、后 klock_exit。
+        let wake_vct = berry_hal_aarch64::timer::cntvct();
+        berry_hal_aarch64::kern_lock::klock_exit();
+        if r != WakeReason::Timeout {
+            // obj=0 纯睡只能超时自醒——其余醒因 = 睡眠面破损，退场。
+            break;
+        }
+        if let Some(m) = max_lat {
+            m.fetch_max(wake_vct.saturating_sub(d), core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    // 自净：睡死（勿 exit——v1 任务不退出）；每小时重锚续睡。
+    loop {
+        assert_eq!(svc4(NR_CLOCK_READ as u64, 0, pnow, 0), 0, "s5c_inj: clock_read 自净");
+        assert_eq!(
+            svc4(NR_THREAD_SLEEP as u64, now + 3_600_000_000_000, 0, 0),
+            0,
+            "s5c_inj: 睡死自净"
+        );
+    }
+}
+
+/// g2 自旋者 s5c_g2f/s5c_g2g（arm_slice 收紧刀补审 2026-11-24；prio 0；arg =
+/// 心跳槽下标 0/1）：宽限睡后纯自旋——保证核不停泊、环上恒有不等于 cur 的
+/// 可选者。每圈把 CNTVCT 写进自己的心跳槽 S5C_G2_HB。心跳 = 该自旋者最近
+/// 一次确知在跑的时刻：被 tick 切走后心跳停在切走前一圈（只有 IRQ 能切走
+/// 正在跑的自旋者，心跳与切走时刻相差不超过一圈），s5c_g2s 醒来据此判
+/// 「T 拍确有自旋者被切」——go 臂的直接证据（hit 字段，见 task_s5c_g2s 注）。
+extern "C" fn task_s5c_g2_spin(arg: usize) -> ! {
+    use crate::syscall::{NR_CLOCK_READ, NR_THREAD_SLEEP};
+    let mut now: u64 = 0;
+    // SAFETY: svc 同步异常；now 为本任务私有栈变量（内核高半，copy_out 直拷）。
+    let pnow = core::ptr::addr_of_mut!(now) as u64;
+    assert_eq!(svc4(NR_CLOCK_READ as u64, 0, pnow, 0), 0, "s5c_g2: clock_read");
+    assert_eq!(
+        svc4(NR_THREAD_SLEEP as u64, now + S5C_GRACE_MS * 1_000_000, 0, 0),
+        0,
+        "s5c_g2: 宽限睡眠"
+    );
+    let hb = &S5C_G2_HB[arg & 1];
+    loop {
+        let v = berry_hal_aarch64::timer::cntvct();
+        hb.store(v, core::sync::atomic::Ordering::Relaxed);
+        core::hint::spin_loop();
+    }
+}
+
+/// 读本核记账基准（Fair::tick 的 last_vct 槽；arm_slice 收紧刀补审
+/// 2026-11-24）：只在 klock 窗内调（IRQ 屏蔽——tick 不入，读值稳定）。
+fn s5c_last_vct() -> u64 {
+    match berry_hal_aarch64::smp::last_vct_slot() {
+        // SAFETY: 槽非空即本核 SmpCpu.last_vct 地址（cpu0_init 后恒装）；
+        // 只读 volatile，调用点 IRQ 屏蔽。
+        Some(p) => unsafe { p.read_volatile() },
+        None => 0,
+    }
+}
+
+/// g2 单点读数（64 点记在栈上，循环后一次打出——见 task_s5c_g2s 注）。
+#[derive(Clone, Copy)]
+struct S5cG2Pt {
+    d: u32,
+    lead: u32,
+    sw: u32,
+    lat: u32,
+    hit: u8,
+}
+
+/// u64 读数截到 u32（g2 各读数都远小于 u32::MAX，饱和只作防御）。
+fn s5c_u32(v: u64) -> u32 {
+    v.min(u32::MAX as u64) as u32
+}
+
+/// g2 被量者 s5c_g2s（prio 8；arm_slice 收紧刀补审 2026-11-24）：宽限后先
+/// 等两自旋者起转（心跳非零），再循环 k = 0..64，每点——
+/// a. 读 cval() 记 T，lead = T − cntvct()（干净片尾接近 SLICE；明显偏小 =
+///   有背景睡眠者抢在前，该点作废）。
+/// b. δ = 8k，截止 D = T + δ。
+/// c. klock 窗内读 switches() 记 s0，直调 block_current(0, 0, D) 纯超时睡
+///   （task_sleeper 包络）。
+/// d. 醒后锁窗内读 now_w = cntvct()、s1 = switches()、本核记账基准
+///   last_vct、两自旋者心跳，再 klock_exit；lat = now_w − D，sw = s1 − s0。
+/// 时序（两树同）：醒拍 expire 摘出 g2s、try_preempt 直切授片，夹取保住入口
+/// rearm，g2s 在跑时 CVAL 即下一片尾 T；block 后自旋者 X 在跑、CVAL 仍是 T。
+/// T 拍：入口满片 rearm、expire 不摘（δ 大于入口迟延）、入口收紧把 CVAL 压
+/// 到 D、Fair::tick(X) 片燃尽走 go 臂切到 Y——授片臂见现臂 D 不晚于 now，
+/// 夹取保 cur 支不命中，CVAL 被写成 now + SLICE（缺口二）；现行树随后复
+/// 收紧把 CVAL 写回已过期的 D，eret 后立即重入 tick 摘出 g2s。
+/// hit（核实员修正，必须有）：sw = 3 不能单独当「确实走到片燃尽臂」的证据
+/// ——角落：block 出选恰好选中醒拍刚被直切切走的任务 C，C 续行时延后的
+/// Fair::tick 刷新记账基准，T 拍片不燃尽、不走 go 臂，sw 同为 3 而两树 lat
+/// 都小。故 hit 取两项合取：① 本核记账基准不早于 T——T 拍的 Fair::tick 确
+/// 在 go 臂判定之前跑过（直切臂先切走的拍里它被延后、基准仍停在 T 之前，
+/// 据此排除 tick 内 try_preempt 路径；上界不设——入口到 Fair::tick 读钟
+/// 若晚于 D，缺口照样成立）；② 有自旋者心跳落在 [T − S5C_G2_HB_PRE, T +
+/// S5C_G2_HB_POST]——该自旋者一直跑到 T 拍才被切走，即被 go 臂切走的 X。
+/// 自旋者在被切走后要等下一次派发才续行，切入只能在续行时检测，故这里
+/// 读的是心跳而非续行时回填的切入时刻。
+/// 行：每点一行 `S5C-G2 k= d= lead= sw= lat= hit=`，64 点循环结束后一次
+/// 打出（测量环内不持 PRINT_LOCK——打印窗的 preempt 计数会让落在窗内的
+/// tick 跳过 try_preempt 与 go 臂）；收尾一行 `S5C-G2 n= go= band= nbig=
+/// latmax=`。带内 = hit 为 1 且 sw 为 3 的点：go = 带内点数，band = 带内 δ
+/// 的最小值-最大值（空带打 0-0），nbig = 带内 lat 大于 SLICE/2 的点数，
+/// latmax = 带内最大 lat。
+extern "C" fn task_s5c_g2s(_arg: usize) -> ! {
+    use crate::syscall::{NR_CLOCK_READ, NR_THREAD_SLEEP};
+    use berry_sched::WakeReason;
+    let mut now: u64 = 0;
+    // SAFETY: svc 同步异常；now 为本任务私有栈变量（内核高半，copy_out 直拷）。
+    let pnow = core::ptr::addr_of_mut!(now) as u64;
+    assert_eq!(svc4(NR_CLOCK_READ as u64, 0, pnow, 0), 0, "s5c_g2s: clock_read");
+    assert_eq!(
+        svc4(NR_THREAD_SLEEP as u64, now + S5C_GRACE_MS * 1_000_000, 0, 0),
+        0,
+        "s5c_g2s: 宽限睡眠"
+    );
+    // 等两自旋者起转（它们各按起跑时刻睡宽限，band 0 的起跑晚于本任务；
+    // 心跳非零即已在跑）：未起转时让一个满片再看——否则本任务睡下时环上
+    // 若无可选者，核停泊，醒来走停泊派发而非直切臂。最多让 64 个满片。
+    let mut waits: u32 = 0;
+    while (S5C_G2_HB[0].load(core::sync::atomic::Ordering::Relaxed) == 0
+        || S5C_G2_HB[1].load(core::sync::atomic::Ordering::Relaxed) == 0)
+        && waits < 64
+    {
+        berry_hal_aarch64::kern_lock::klock_enter();
+        let next = berry_hal_aarch64::timer::cntvct() + berry_hal_aarch64::timer::slice_cycles();
+        let _ = berry_sched::block_current(0, 0, next);
+        berry_hal_aarch64::kern_lock::klock_exit();
+        waits += 1;
+    }
+    let half = berry_hal_aarch64::timer::slice_cycles() / 2;
+    let mut pts = [S5cG2Pt { d: 0, lead: 0, sw: 0, lat: 0, hit: 0 }; 64];
+    let mut n: usize = 0;
+    while n < pts.len() {
+        let t = berry_hal_aarch64::timer::cval();
+        let lead = t.saturating_sub(berry_hal_aarch64::timer::cntvct());
+        let dlt = S5C_G2_D_STEP * n as u64;
+        let d = t + dlt;
+        berry_hal_aarch64::kern_lock::klock_enter();
+        let s0 = berry_sched::switches();
+        let r = berry_sched::block_current(0, 0, d);
+        // 顺序例外（rwake 同款）：醒后锁窗内先读钟与各读数、后 klock_exit。
+        let now_w = berry_hal_aarch64::timer::cntvct();
+        let s1 = berry_sched::switches();
+        let base = s5c_last_vct();
+        let hb0 = S5C_G2_HB[0].load(core::sync::atomic::Ordering::Relaxed);
+        let hb1 = S5C_G2_HB[1].load(core::sync::atomic::Ordering::Relaxed);
+        berry_hal_aarch64::kern_lock::klock_exit();
+        if r != WakeReason::Timeout {
+            // obj=0 纯睡只能超时自醒——其余醒因 = 睡眠面破损，带已收点收场。
+            break;
+        }
+        let in_t = |hb: u64| {
+            hb >= t.saturating_sub(S5C_G2_HB_PRE) && hb <= t + S5C_G2_HB_POST
+        };
+        let hit = base >= t && (in_t(hb0) || in_t(hb1));
+        pts[n] = S5cG2Pt {
+            d: s5c_u32(dlt),
+            lead: s5c_u32(lead),
+            sw: s5c_u32(s1.saturating_sub(s0)),
+            lat: s5c_u32(now_w.saturating_sub(d)),
+            hit: if hit { 1 } else { 0 },
+        };
+        n += 1;
+    }
+    // 收尾统计（带内 = hit 为 1 且 sw 为 3）。
+    let mut go: u64 = 0;
+    let mut nbig: u64 = 0;
+    let mut bmin: u64 = 0;
+    let mut bmax: u64 = 0;
+    let mut latmax: u64 = 0;
+    for p in &pts[..n] {
+        if p.hit == 1 && p.sw == 3 {
+            go += 1;
+            let (d, lat) = (p.d as u64, p.lat as u64);
+            if go == 1 || d < bmin {
+                bmin = d;
+            }
+            if d > bmax {
+                bmax = d;
+            }
+            if lat > half {
+                nbig += 1;
+            }
+            if lat > latmax {
+                latmax = lat;
+            }
+        }
+    }
+    berry_hal_aarch64::kern_lock::with_print_lock(|| {
+        for (k, p) in pts[..n].iter().enumerate() {
+            berry_hal_aarch64::uart_puts(b"S5C-G2 k=");
+            berry_hal_aarch64::uart_put_dec(k as u64);
+            berry_hal_aarch64::uart_puts(b" d=");
+            berry_hal_aarch64::uart_put_dec(p.d as u64);
+            berry_hal_aarch64::uart_puts(b" lead=");
+            berry_hal_aarch64::uart_put_dec(p.lead as u64);
+            berry_hal_aarch64::uart_puts(b" sw=");
+            berry_hal_aarch64::uart_put_dec(p.sw as u64);
+            berry_hal_aarch64::uart_puts(b" lat=");
+            berry_hal_aarch64::uart_put_dec(p.lat as u64);
+            berry_hal_aarch64::uart_puts(b" hit=");
+            berry_hal_aarch64::uart_put_dec(p.hit as u64);
+            berry_hal_aarch64::uart_puts(b"\n");
+        }
+        berry_hal_aarch64::uart_puts(b"S5C-G2 n=");
+        berry_hal_aarch64::uart_put_dec(n as u64);
+        berry_hal_aarch64::uart_puts(b" go=");
+        berry_hal_aarch64::uart_put_dec(go);
+        berry_hal_aarch64::uart_puts(b" band=");
+        berry_hal_aarch64::uart_put_dec(bmin);
+        berry_hal_aarch64::uart_puts(b"-");
+        berry_hal_aarch64::uart_put_dec(bmax);
+        berry_hal_aarch64::uart_puts(b" nbig=");
+        berry_hal_aarch64::uart_put_dec(nbig);
+        berry_hal_aarch64::uart_puts(b" latmax=");
+        berry_hal_aarch64::uart_put_dec(latmax);
+        berry_hal_aarch64::uart_puts(b"\n");
+    });
+    // 自净：睡死（勿 exit——v1 任务不退出）；每小时重锚续睡。
+    loop {
+        assert_eq!(svc4(NR_CLOCK_READ as u64, 0, pnow, 0), 0, "s5c_g2s: clock_read 自净");
+        assert_eq!(
+            svc4(NR_THREAD_SLEEP as u64, now + 3_600_000_000_000, 0, 0),
+            0,
+            "s5c_g2s: 睡死自净"
+        );
+    }
+}
+
 // ---- 方案 B：rwake 真 sleep/wake 唤醒基准（HDR 第二个真实消费者；boot 门控
 // spawn 块见上方 dpg::init 后；设计 = docs/调点调度-v1.3.md §9 留刀 +
 // docs/调度器设计-v1.2.md §测量基础设施「boot 序列真 sleep/wake」（:403 留刀行））----
@@ -5599,11 +7610,29 @@ extern "C" fn task_s5c_fair(_arg: usize) -> ! {
 /// 加噪（bench 单通道纪律——bench.py --rt 通道拒绝混跑同因）。
 const RWAKE_PROBE_NAME: &str = "opt/berry/rwake";
 
-/// P0-4 生产模式开关的 fw_cfg 具名项名（在位 = 跳过 ktest/bench——手跑/生产
-/// 专递 `-fw_cfg name=opt/berry/noktest,string=1`；RT/SOAK_PROBE_NAME 同款
-/// 「两侧对读维护」纪律，极性反转：缺席 = 默认全跑 = smoke 零漂移）。
+/// P0-4 生产模式开关的 fw_cfg 具名项名（在位 = 跳过 ktest/bench——手跑/生产专递 `-fw_cfg name=opt/berry/noktest,string=1`；RT/SOAK_PROBE_NAME 同款「两侧对读维护」纪律，极性反转：缺席 = 默认全跑 = smoke 零漂移）。
 const NOKTEST_PROBE_NAME: &str = "opt/berry/noktest";
 pub(crate) const DPG_NOKTEST_PROBE_NAME: &str = NOKTEST_PROBE_NAME;
+
+/// 取指一致性取证开关的 fw_cfg 具名项名（在位 = 关掉用户页的 PoU 指令缓存同步，见 `vmar::icache_sync_page` 与 ktest `test_icache_page`；缺席 = 同步恒在；只在 ktest 靴认——生产靴带了键也照常同步）。
+const NOICSYNC_GATE_NAME: &str = "opt/berry/noicsync";
+
+/// 用户缓冲预缺页取证开关的 fw_cfg 具名项名（在位 = ktest 靴里关掉或收窄系统调用入口的预缺页，见 `prefault.rs` 头注；缺席 = 恒在）。
+const PREFAULT_GATE_NAME: &str = "opt/berry/noprefault";
+
+/// 卡住看得见面开关的 fw_cfg 具名项名（在位 = 关掉 stuck 面的轮询，`sched::stuck`）。
+const NOSTUCK_GATE_NAME: &str = "opt/berry/nostuck";
+
+/// EL0 故障站点取证仪表的 fw_cfg 具名项名（在位 = EL0 致命故障的杀链多打站点行：
+/// TTBR0/ASID 对照与 PC/FAR 页表走查，见 `user::fault_site`；缺席 = 杀链零扰动）。
+const EXNSITE_PROBE_NAME: &str = "opt/berry/exnsite";
+
+/// K9 看门狗自证探针的 fw_cfg 具名项名（在位 = dpg_press 改跑两样本后停机
+/// ——手拼 `-fw_cfg name=opt/berry/wdprobe,string=on`，约两个看门狗时限后整靴
+/// fatal, halt 为预期终点；NOKTEST_PROBE_NAME 同款「两侧对读维护」纪律）。不得
+/// 与 noktest 同靴：dpg_press 在 noktest 门下不出场，同靴时 dpg::init 打错误行
+/// 指路、探针不跑。
+const WDPG_PROBE_NAME: &str = "opt/berry/wdprobe";
 
 /// 演示面门的 fw_cfg 具名项名（06 号修窗件 1——idle 满核主根因闭合：
 /// task_a/task_b 忙环 + boot EL0 演示舰队〔good/rogue/abuser/spawner/
@@ -5623,6 +7652,31 @@ const DEMO_FACE_PROBE_NAME: &str = "opt/berry/demo-face";
 /// 全相位恒在）——采 d。**两侧对读维护**：svcmgr 侧 USER_ENV_DEMO_OFF
 /// 同值镜像（RT_PROBE_NAME 同款纪律）。
 const USER_ENV_DEMO_OFF: usize = 1 << 0;
+/// 生产形旗（开机双模式契约 §9，2026-11-30）：bit 1 = `noktest` 在席——svcmgr
+/// 据此不拉 gfxdemo、走查与 app 批生产形跳过或异步分片（设计 arch-v2 §5.4）。
+/// **两侧对读维护**：svcmgr 侧同值镜像（USER_ENV_DEMO_OFF 同纪律）。内核侧
+/// 真值源 = [`PROD_FORM`]（同一把 `opt/berry/noktest` 键）。
+const USER_ENV_PROD_FORM: usize = 1 << 1;
+/// GUI 服务关旗（CLI/GUI 分离，2026-12-03）：bit 2 = rootfs 内
+/// `etc/boot-params.toml` 第四键 `gui = false` 在位（[`bootparams::gui_off`]）
+/// ——帧缓存在席也不拉 GUI 服务。与前两位的真值源不同：不读 fw_cfg（那是
+/// QEMU 专属设备，真机没有），读 rootfs 内启动参数——有屏真机「只要命令行」
+/// 的通道。**两侧对读维护**：svcmgr 侧同值镜像（USER_ENV_DEMO_OFF 同纪律）。
+const USER_ENV_GUI_OFF: usize = 1 << 2;
+/// 回读等待门的 fw_cfg 具名项名（调度域遗漏审计 S27 的消费者侧守卫）。在位
+/// = svcmgr 在开机批形 `app_launch` 的 intent 回读之前先等子线程 TERMINATED
+///（帽在 svcmgr `IT_WAIT_CAP_NS`；SPAWN RPC 形不吃门），「子在读回之前已
+/// 退」的时序不再靠宿主停顿撞出来——`sched_getattr` 对已退目标返
+/// -EBADSTATE 时 svcmgr 放行（`it --` 观测行）这一支由此有可重复的靴证。
+/// 值面不解析——键在即开（sbench 同款）。注入口 = tools/smoke.sh 的 itwait
+/// 取证相（`SMOKE_PHASES=itwait` 可单跑，不占端口族）；键表
+/// tools/fwcfg-keys.toml 在册。门值经 x1 env 旗标 bit 3 递 svcmgr
+///（[`USER_ENV_IT_WAIT`]，两侧对读维护；0/1/2 已分别被 DEMO_OFF / PROD_FORM /
+/// GUI_OFF 占用）。缺席 = 现状零漂移（EFI 路无 fw_cfg 具名文件，天然缺席）。
+const IT_WAIT_PROBE_NAME: &str = "opt/berry/itwait";
+/// svcmgr 入口 env 旗标 bit3 = 回读等待门开（[`IT_WAIT_PROBE_NAME`] 在位；
+/// svcmgr 侧 USER_ENV_IT_WAIT 同值镜像）。
+const USER_ENV_IT_WAIT: usize = 1 << 3;
 
 /// 读演示面门（[`display_mode_req`] 同款读法：find_file → read_to → trim）。
 /// fail-open：缺席/空/超长/读失败/非 "off"|"clean" 值一律 true（现状零漂移
@@ -5731,6 +7785,696 @@ extern "C" fn task_bench_rwake(_arg: usize) -> ! {
     //（其后是死码，Plan B v0.5 gotcha 同族）。
     berry_sched::exit_current()
 }
+
+// ---- 回收排水刀（2026-11-24 立、2026-12-04 随 H2 并线落地）：REAPQ churn 探针（boot 门控 spawn
+// 块见上方 dpg::init 后 rwake 门旁）----
+
+/// reaplb 的 fw_cfg 具名项名（门控键——注入口 = tools/smoke.sh 的 reaplb 取证相，手跑同传
+/// `-fw_cfg name=opt/berry/reaplb,string=1`；RWAKE_PROBE_NAME 同款「两侧
+/// 对读维护」纪律，键表 tools/fwcfg-keys.toml 在册）。值面不解析——键在即
+/// 全配置。
+const REAPLB_PROBE_NAME: &str = "opt/berry/reaplb";
+
+/// 批数（每幕）：每批起一批一上来就退的任务，批间阻塞一个间隔后采样。
+const REAPLB_BURSTS: usize = 10;
+/// 每批退出任务数（第一幕）。
+const REAPLB_PER_BURST: usize = 20;
+/// 第二幕每批退出任务数：第一幕的两倍。取 40 与判据 `REAPLB_LEN_LIMIT`（64）有依存，不要调回与第一幕同数的 20。
+/// 回收让点若只接在出选 None 臂上，两个忙任务轮转时让点只在偶然出选为 None 的拍才触发、队列按批累积：每批 40 个时两批没排掉（80）就越过判据，这一变异靴三跑都红（a2 读到 80）；每批 20 个时同样两批只有 40、仍在判据之内，同一变异靴曾判过（a2 读到 40；另一跑读到 80 才红——判不判得过看运气），探针对它没有确定的牙。
+/// 修后树上采样时刻至多一批在队里，恒在判据之内。
+const REAPLB_PER_BURST_ACT2: usize = 40;
+/// 批间隔（毫秒；按 CNTFRQ 现算，不走 ns 换算——rwake 同纪律）；收尾段的
+/// 空转量同取此值。
+const REAPLB_GAP_MS: u64 = 300;
+/// 收尾段里等忙任务退出的阻塞步长（毫秒，至多 `REAPLB_EXIT_TRIES` 步）；
+/// 随后驱动任务空转占核（见 `task_reaplb` 收尾注）。
+const REAPLB_EXIT_MS: u64 = 100;
+/// 收尾段等忙任务退出的阻塞步数上限（超限 = 忙任务没退，本幕判不过）。
+const REAPLB_EXIT_TRIES: usize = 20;
+/// 起忙任务之前等开机验收链收尾的步长与步数上限（50 毫秒 × 400 = 20 秒；链正常
+/// 时一两秒内走完，帽只兜链没走完的形——见 [`INTENT_CHAIN_DONE`]）。
+const REAPLB_WAIT_MS: u64 = 50;
+const REAPLB_WAIT_STEPS: usize = 400;
+/// 断言门：采样到的最大队列长度须严格小于此值（取进程帽 64 同数——已退
+/// 任务的盒与栈滞留到这个量级时，已退进程的钉住引用同样滞留，spawn 就要
+/// 撞帽）。
+const REAPLB_LEN_LIMIT: usize = 64;
+/// 优先级地堡：忙任务与退出任务 9、驱动任务 10。探针要的形是「常驻忙任务
+/// 占核」——三者抬到全体常驻任务（0）与门控探针（8）之上，窗内片的归属
+/// 只在忙任务、退出任务与驱动任务之间轮转，不被别的任务插队搅乱；第二幕
+/// 的两个等优先级忙任务因此大多数拍的出选拿得到另一个忙任务。高于 9 的
+/// 只有瞬态
+/// boot bench 对（fa/ai 16/32）。代价 = 窗内（两幕各约 3.7 秒）prio ≤ 8
+/// 的任务被压住——所以探针必须自成一次靴（tools/smoke.sh 的 reaplb 取证相）。
+const REAPLB_PRIO_HOG: i32 = 9;
+const REAPLB_PRIO_DRIVER: i32 = 10;
+
+/// 结束旗标：忙任务看到真才 `exit_current`（每幕起忙任务前清假，收尾时
+/// 落真）。原子 static，不入册 writable_globals。
+static REAPLB_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// 在席忙任务数：驱动任务每起一枚加一，忙任务退前减一——收尾段据此等到
+/// 本幕忙任务全退。原子 static，不入册 writable_globals。
+static REAPLB_HOGS_ALIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// 一幕的读数（判据见 `task_reaplb`）。
+struct ReaplbAct {
+    /// 批间采样到的最大队列长度。
+    max_len: usize,
+    /// 收尾后的队列长度（终值）。
+    len_end: usize,
+    /// 本幕内 REAPQ 溢出计数的增量。
+    of_delta: usize,
+    /// 本幕内的帧水位峰值。
+    pages_peak: usize,
+    /// 收尾时本幕忙任务是否全部退出。
+    hogs_gone: bool,
+}
+
+/// 探针用纯睡：`obj=0/signals=0` 只能超时自醒（rwake 同形），醒因须
+/// Timeout——否则是 wake 面破损，L0 断言。
+fn reaplb_sleep(gap: u64) {
+    use berry_sched::WakeReason;
+    berry_hal_aarch64::kern_lock::klock_enter();
+    let deadline = berry_hal_aarch64::timer::cntvct() + gap;
+    let r = berry_sched::block_current(0, 0, deadline);
+    berry_hal_aarch64::kern_lock::klock_exit();
+    assert!(
+        r == WakeReason::Timeout,
+        "reaplb: 纯睡醒因非 Timeout（obj=0 无 signal 面——wake 面破损）"
+    );
+}
+
+/// 探针用空转占核：开中断忙等满给定时长（CNTVCT 周期域），不取锁不让
+/// 出——tick 照常打断，片燃尽照常出选。
+fn reaplb_spin_for(dur: u64) {
+    let deadline = berry_hal_aarch64::timer::cntvct() + dur;
+    while berry_hal_aarch64::timer::cntvct() < deadline {
+        core::hint::spin_loop();
+    }
+}
+
+/// 探针用排水：零锁任务语境直调 `reap_drain`（内核任务直调 yield 的尾同
+/// 形）——只须 IRQ 屏蔽，REAPQ 锁与 KL 由 reap_drain 与尾钩子自取自放。
+/// `irq_save` 在本 HAL 只读不禁，屏蔽要显式 `disable_irq`；DAIF 存回，
+/// 不假设入口解蔽态。
+fn reaplb_drain_here() {
+    let daif = berry_hal_aarch64::irq_save();
+    berry_hal_aarch64::disable_irq();
+    berry_sched::reap_drain();
+    berry_hal_aarch64::irq_restore(daif);
+}
+
+/// 等开机验收链收尾（见 [`INTENT_CHAIN_DONE`]）：每步阻塞纯睡 `step` 周期，至多
+/// `cap_steps` 步；返真 = 旗标已置。旗标到帽也没置时照常返回——它只用来让路，不当
+/// 门：验收链自己断了会有它的停机行，由冒烟的停机行助手抓，探针照跑照出判决行。
+/// 调用方是驱动任务（优先级 10），纯睡期间不占核。
+fn wait_intent_chain(step: u64, cap_steps: usize) -> bool {
+    let mut n = 0usize;
+    while !INTENT_CHAIN_DONE.load(core::sync::atomic::Ordering::Acquire) {
+        if n >= cap_steps {
+            return false;
+        }
+        reaplb_sleep(step);
+        n += 1;
+    }
+    true
+}
+
+/// 忙任务：开中断空转（任务入口已解蔽——tick 照常打进本核），不 yield、
+/// 不 block、不取锁——核上恒有可运行任务，idle 环顶与 yield 尾两个排水点
+/// 都到不了；看到结束旗标才退（退前给在席计数减一）。未修树上它独占的
+/// 每一片都不排水，REAPQ 按批累积；修后树上片燃尽即被回收让点逼去 idle
+/// 转一圈，排水在 idle 环顶做。
+extern "C" fn task_reaplb_hog(_arg: usize) -> ! {
+    while !REAPLB_STOP.load(core::sync::atomic::Ordering::Relaxed) {
+        core::hint::spin_loop();
+    }
+    REAPLB_HOGS_ALIVE.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    berry_sched::exit_current()
+}
+
+/// 退出任务：一上来就退（自退出链——每枚给 REAPQ 压一条；内核任务
+/// `pinned=0`，退出钩子直通，不碰 HT_DRAINQ）。
+extern "C" fn task_reaplb_exit(_arg: usize) -> ! {
+    berry_sched::exit_current()
+}
+
+/// 跑一幕（两幕同形，只差忙任务数与每批退出任务数）：①起 `hogs` 个忙
+/// 任务；②做 10 批派生——每批起 `per_burst` 个一上来就 `exit_current` 的
+/// 内核任务，阻塞 300 毫秒，醒后
+/// 采一次 `reapq_len(0)` 与帧水位（采样点落在批间阻塞醒来之后）；③落结束
+/// 旗标，按 `REAPLB_EXIT_MS` 一步阻塞等忙任务全退（至多
+/// `REAPLB_EXIT_TRIES` 步），再空转占核满一个间隔；④读终值 `reapq_len(0)`
+/// 与本幕溢出增量。`gap`/`exit_gap` 是 CNTVCT 周期域的两个时长，`of_base`
+/// 是本幕开跑前的溢出计数。
+fn reaplb_act(
+    hogs: usize,
+    per_burst: usize,
+    gap: u64,
+    exit_gap: u64,
+    of_base: usize,
+) -> ReaplbAct {
+    use core::sync::atomic::Ordering::Relaxed;
+    REAPLB_STOP.store(false, Relaxed);
+    // 起忙任务（运行期 spawn 须 IRQ 屏蔽——ai_bench_round 同款 klock 包络）；
+    // 在席计数先加后起（驱动任务优先级最高，忙任务在它阻塞前跑不到）。
+    berry_hal_aarch64::kern_lock::klock_enter();
+    for _ in 0..hogs {
+        REAPLB_HOGS_ALIVE.fetch_add(1, Relaxed);
+        berry_sched::spawn_with(task_reaplb_hog, 0, b"reaplb_hog", REAPLB_PRIO_HOG);
+    }
+    berry_hal_aarch64::kern_lock::klock_exit();
+
+    let mut max_len = 0usize;
+    let mut pages_peak = crate::mm::allocated_pages();
+    for _ in 0..REAPLB_BURSTS {
+        berry_hal_aarch64::kern_lock::klock_enter();
+        for _ in 0..per_burst {
+            berry_sched::spawn_with(task_reaplb_exit, 0, b"reaplb_exit", REAPLB_PRIO_HOG);
+        }
+        berry_hal_aarch64::kern_lock::klock_exit();
+        reaplb_sleep(gap);
+        let len = berry_sched::reapq_len();
+        if len > max_len {
+            max_len = len;
+        }
+        let pages = crate::mm::allocated_pages();
+        if pages > pages_peak {
+            pages_peak = pages;
+        }
+    }
+
+    // 收尾：落旗标；阻塞等忙任务退出（它们优先级低于驱动任务，驱动不让出
+    // 就跑不到；看到旗标即退、退前减在席计数），再空转占核满一个间隔——
+    // 此刻驱动任务是最高优先级的独占者，片燃尽拍必落在本段（空转量从醒后
+    // 起算整一个间隔：片燃尽拍最迟在授片后一个片长，宿主停顿把醒推晚也
+    // 不至于让它落到采样之后），忙任务自退时给自己压的那几条必须在这一段
+    // 被排掉。
+    REAPLB_STOP.store(true, Relaxed);
+    let mut tries = 0usize;
+    while REAPLB_HOGS_ALIVE.load(Relaxed) != 0 && tries < REAPLB_EXIT_TRIES {
+        reaplb_sleep(exit_gap);
+        tries += 1;
+    }
+    let hogs_gone = REAPLB_HOGS_ALIVE.load(Relaxed) == 0;
+    reaplb_spin_for(gap);
+    ReaplbAct {
+        max_len,
+        len_end: berry_sched::reapq_len(),
+        of_delta: berry_sched::reapq_overflow_total().saturating_sub(of_base),
+        pages_peak,
+        hogs_gone,
+    }
+}
+
+/// 驱动任务（一次性探针，两幕）：开跑前排空存量（boot 相已退任务若还压在
+/// REAPQ 里，max 就不只量本探针的增量）。
+/// - **第一幕**：一个忙任务占核（不 yield 不 block），驱动任务成批派生一
+///   上来就退的内核任务——常驻忙任务下 idle 环顶与 yield 尾都到不了，未修
+///   树上 REAPQ 按批累积到 200。
+/// - **第二幕**（设计修正的验证）：两个等优先级忙任务靠片燃尽 tick 轮转
+///   ——大多数拍的出选拿得到另一个忙任务，驱动任务照第一幕
+///   的做法派生（每批 40 个，见 `REAPLB_PER_BURST_ACT2`）与采样。回收让
+///   点若只接在「出选 None」臂上，这一幕里让点只在偶然出选为 None 的拍才
+///   触发，REAPQ 按批累积、偶尔才排空一次；修正后的判据在出选之前算、
+///   不问出选，这一幕的采样时刻至多一批在队里，恒在判据之内（实测读到
+///   0）。幕间再排一次存量，让第二幕的读数是它自己的增量。
+/// - **判据（每幕各自成立）**：采样到的最大队列长度小于 64、收尾后终值
+///   为 0、溢出计数本幕内不涨（串口没有新的 `reapq overflow` 行——告警
+///   次数无读口，计数才是判据；该行在 ktest 纪元与运行期各打前四次溢出，之后以
+///   计数为准）、
+///   忙任务全部退出。两幕都过打
+///   `REAPLB ok bursts=10 max=<第一幕最大> max2=<第二幕最大>`；否则打
+///   `REAPLB FAIL act=<1 或 2> max=<n> of=<n> len=<n>`（先不过的那一幕的
+///   读数，两幕照常跑完）。另有两行非门禁的观察行：水位
+///   `REAPLB pages base=<n> peak=<n> final=<n>`（只出数不设门——常驻面的
+///   帧噪声在这里没有干净窗，ALLOC 同款取舍）与两幕原始读数
+///   `REAPLB acts a1=<max>/<len>/<of> a2=<max>/<len>/<of> hogs=<n>`（先不过
+///   的那一幕之外另一幕的读数只在这里——变异靴判读用）。打完即退。
+///
+/// **并线后的判据面（2026-12-04，随 H2 并进主线）**：主线的 CPU0 另有 tick
+/// 入口排水（W3-KL4-b，每拍一排，按锁序前提让位）。单核上本探针钉的是
+/// 「常驻忙任务占核时退出回收仍推进」这条性质——tick 入口排水、idle 环顶
+/// 排水与片燃尽拍的回收让点三处的合取，不是回收让点一支的独有牙：把回收
+/// 让点整支撤掉，单核上 tick 入口排水照常每拍清空队列，本探针照绿（批间隔
+/// 远长于一拍，采样恒读到 0）。回收让点自己的牙在副核——副核没有 tick 入口
+/// 排水，`REAPSMP` 第一幕的 `park=0`（tools/smoke-smp.sh 相 11）。上面两幕
+/// 的「未修树上按批累积」是 2026-11-25 分支上的读数（彼时没有 tick 入口
+/// 排水），留作设计依据。
+extern "C" fn task_reaplb(_arg: usize) -> ! {
+    use core::sync::atomic::Ordering::Relaxed;
+    let cntfrq = berry_hal_aarch64::timer::cntfrq();
+    let gap = cntfrq * REAPLB_GAP_MS / 1000;
+    let exit_gap = cntfrq * REAPLB_EXIT_MS / 1000;
+
+    // 先让开机验收链走完（见 [`INTENT_CHAIN_DONE`]）：忙任务一起来就把它压住，
+    // it_probe 的在线断言会在探针窗之后撞上还没走完的链。
+    wait_intent_chain(cntfrq * REAPLB_WAIT_MS / 1000, REAPLB_WAIT_STEPS);
+
+    reaplb_drain_here();
+    let pages_base = crate::mm::allocated_pages();
+    let of_base = berry_sched::reapq_overflow_total();
+
+    // 第一幕：单忙任务。
+    let a1 = reaplb_act(1, REAPLB_PER_BURST, gap, exit_gap, of_base);
+
+    // 幕间：排空存量、取第二幕的溢出基线。
+    reaplb_drain_here();
+    let of_mid = berry_sched::reapq_overflow_total();
+
+    // 第二幕：两个等优先级忙任务靠片燃尽 tick 轮转。
+    let a2 = reaplb_act(2, REAPLB_PER_BURST_ACT2, gap, exit_gap, of_mid);
+    let pages_end = crate::mm::allocated_pages();
+    let pages_peak = if a2.pages_peak > a1.pages_peak {
+        a2.pages_peak
+    } else {
+        a1.pages_peak
+    };
+    let hogs_alive = REAPLB_HOGS_ALIVE.load(Relaxed);
+
+    let pass1 = a1.max_len < REAPLB_LEN_LIMIT
+        && a1.len_end == 0
+        && a1.of_delta == 0
+        && a1.hogs_gone;
+    let pass2 = a2.max_len < REAPLB_LEN_LIMIT
+        && a2.len_end == 0
+        && a2.of_delta == 0
+        && a2.hogs_gone;
+    berry_hal_aarch64::kern_lock::with_print_lock(|| {
+        berry_hal_aarch64::uart_puts(b"REAPLB pages base=");
+        berry_hal_aarch64::uart_put_dec(pages_base as u64);
+        berry_hal_aarch64::uart_puts(b" peak=");
+        berry_hal_aarch64::uart_put_dec(pages_peak as u64);
+        berry_hal_aarch64::uart_puts(b" final=");
+        berry_hal_aarch64::uart_put_dec(pages_end as u64);
+        berry_hal_aarch64::uart_puts(b"\n");
+    });
+    // 两幕原始读数（非门禁）：判决行只带先不过的那一幕，另一幕在这里。
+    berry_hal_aarch64::kern_lock::with_print_lock(|| {
+        berry_hal_aarch64::uart_puts(b"REAPLB acts a1=");
+        berry_hal_aarch64::uart_put_dec(a1.max_len as u64);
+        berry_hal_aarch64::uart_puts(b"/");
+        berry_hal_aarch64::uart_put_dec(a1.len_end as u64);
+        berry_hal_aarch64::uart_puts(b"/");
+        berry_hal_aarch64::uart_put_dec(a1.of_delta as u64);
+        berry_hal_aarch64::uart_puts(b" a2=");
+        berry_hal_aarch64::uart_put_dec(a2.max_len as u64);
+        berry_hal_aarch64::uart_puts(b"/");
+        berry_hal_aarch64::uart_put_dec(a2.len_end as u64);
+        berry_hal_aarch64::uart_puts(b"/");
+        berry_hal_aarch64::uart_put_dec(a2.of_delta as u64);
+        berry_hal_aarch64::uart_puts(b" hogs=");
+        berry_hal_aarch64::uart_put_dec(hogs_alive as u64);
+        berry_hal_aarch64::uart_puts(b"\n");
+    });
+    // 判决行（BENCHRWAKE 族形：with_print_lock 整行拼完——G43）。
+    berry_hal_aarch64::kern_lock::with_print_lock(|| {
+        if pass1 && pass2 {
+            berry_hal_aarch64::uart_puts(b"REAPLB ok bursts=");
+            berry_hal_aarch64::uart_put_dec(REAPLB_BURSTS as u64);
+            berry_hal_aarch64::uart_puts(b" max=");
+            berry_hal_aarch64::uart_put_dec(a1.max_len as u64);
+            berry_hal_aarch64::uart_puts(b" max2=");
+            berry_hal_aarch64::uart_put_dec(a2.max_len as u64);
+        } else {
+            let f = if pass1 { &a2 } else { &a1 };
+            let act = if pass1 { 2 } else { 1 };
+            berry_hal_aarch64::uart_puts(b"REAPLB FAIL act=");
+            berry_hal_aarch64::uart_put_dec(act as u64);
+            berry_hal_aarch64::uart_puts(b" max=");
+            berry_hal_aarch64::uart_put_dec(f.max_len as u64);
+            berry_hal_aarch64::uart_puts(b" of=");
+            berry_hal_aarch64::uart_put_dec(f.of_delta as u64);
+            berry_hal_aarch64::uart_puts(b" len=");
+            berry_hal_aarch64::uart_put_dec(f.len_end as u64);
+        }
+        berry_hal_aarch64::uart_puts(b"\n");
+    });
+    berry_sched::exit_current()
+}
+
+// ---- 回收排水刀评审 S-1：副核回收让点与回环重查的 -smp 2 门控探针 reapsmp（boot 门控武装
+// 块见上方 dpg::init 后 REAPLB 门旁；副核挂环点见 secondary_main）----
+//
+// 被钉的缺陷形：副核上的任务离核之后 park_recheck 直接返回，secondary_main 的 park 环随即无条件武装 wfi——环上刚置 Ready 的让点者，或者本核槽里刚入的条目，随核睡到下一次投向副核的中断（SLEEPQ 最近截止或 SGI）。合格的形态是 park_recheck 回环重查：tick 的回收让点经回环重查位回到环顶重跑排水与出选；任务自己经 block/exit/yield 离核时，派发返回处见本核仍有回收待办（槽非空或句柄排水待办）也回环顶。
+// 足迹里只有 park 入口计数能稳定区分「回环重查」与「直接去武装」：CPU1 的 park_cnt 只在 secondary_main 的 park 尾（note_park_cpu）递增；停顿时长则取决于 SLEEPQ 最近截止。
+// 探针两幕，判决行由 CPU0 上的驱动任务一次打出。
+// 第一幕（回收让点）：忙任务在 CPU1 上把占位盒压进本核槽，下一个片燃尽拍逼出回收让点；判据 = 让点前后 CPU1 park 入口计数之差为 0。
+// 第二幕（跨核入槽与跨核踢，评审 S-2；判据形见第二轮评审 S-1、T-1、G-1、G-5）：驱动任务把一批家核为 1 的占位盒从 CPU0 压进 REAPQ。三条判据都与「压队时副核在跑任务还是深 park」无关——条目落进 CPU1 的槽数（槽长度增量加 CPU1 累计排水增量，压队窗内副核排过水也读不小）不少于 8；发往 CPU1 的踢数不少于批数（按目的核的发送计数，只钉发送支）；压队之后两秒帽内 CPU1 把压队后留在槽里的条目排掉（累计排水增量盖过压队后读数）。踢的必要性没有判据：这一靴里副核在跑活性舰队的任务，排水多经片燃尽拍的回收让点完成（量级约一个片长），去踢的变异靴在排水判据上不红——钉它要一枚副核深 park、无别的醒源的静场靴，另记欠账。到达数是全核口径且 GIC 会合并同号 SGI，只打进 ok 行当证据。
+
+/// reapsmp 的 fw_cfg 具名项名（门控键；REAPLB_PROBE_NAME 同款「两侧对读维护」纪律，键表 tools/fwcfg-keys.toml 在册）。值面不解析——键在即全配置。须配 `-smp 2`：单核靴没有副核，忙任务永远不上核，驱动任务等满 8 秒打 `REAPSMP FAIL timeout`。机器断言归 tools/smoke-smp.sh 的副核回收让点相。
+const REAPSMP_PROBE_NAME: &str = "opt/berry/reapsmp";
+
+/// 忙任务优先级：高于全体常驻任务与用户进程（0）——CPU1 的环上没有能抢占它或与它争出选的任务；低于门控探针族（8）与 REAPLB 的忙任务和驱动任务（9、10），沿用同一优先级地堡的序。
+const REAPSMP_PRIO_BUSY: i32 = 5;
+/// 压队前的热身片数（片长取 `slice_cycles`——授片与片记账用的同一单位）：忙任务先在 CPU1 上跑满这么多片，授片、片记账与片燃尽自选中这条 tick 链路走通之后，压队后的下一个片燃尽拍才是被判的那一拍。
+const REAPSMP_WARM_SLICES: u64 = 3;
+/// 驱动任务的轮询步长（毫秒；按 CNTFRQ 现算，不走 ns 换算——reaplb 同纪律）。
+const REAPSMP_POLL_MS: u64 = 100;
+/// 驱动任务的轮询步数上限（100 毫秒 × 80 步 = 8 秒）。合格的树上忙任务压队后的下一个片燃尽拍就让点并恢复（名义 100 毫秒，TCG 下约 200 毫秒），热身加让点远在 8 秒之内；带缺陷的树上让点者落回 park 环睡到下一次投向副核的中断——CPU0 起了任务之后是 SLEEPQ 最近截止（驱动任务自己每 100 毫秒的纯睡截止就是最近的那一个）或 SGI，开机窗里 SLEEPQ 尚空时是深 park。恢复不了的等满 8 秒判 FAIL。
+const REAPSMP_POLLS: usize = 80;
+/// 第二幕之前等开机验收链收尾的步长与步数上限（50 毫秒 × 400 = 20 秒；见
+/// [`INTENT_CHAIN_DONE`]）——第二幕的压队窗要在 CPU0 上空转，不压还没走完的链。
+const REAPSMP_WAIT_MS: u64 = 50;
+const REAPSMP_WAIT_STEPS: usize = 400;
+/// 忙任务判完后的长睡时长（秒）：循环睡，不再占 CPU1。
+const REAPSMP_SLEEP_S: u64 = 3600;
+/// 圈数发布的粒度（圈号低这么多位全零才写原子）。
+const REAPSMP_ITER_PUBLISH_SHIFT: u32 = 12;
+
+/// 第二幕一批压入的占位盒数：成批压入让判据对并发噪声不敏感——落槽数与踢数两条读数都是「不少于批数」的下界判据，别处写入只会让它们更大。
+const REAPSMP_X_BURST: usize = 16;
+/// 第二幕判「条目落进了家核槽」的下限：副核槽占用数增量加 CPU1 累计排水增量不少于它（两段同在一次原子读里，见 `reapsmp_push_batch`）。
+const REAPSMP_X_MIN: usize = 8;
+/// 第二幕压队前的沉降时长（毫秒）：驱动任务在某一次轮询醒来时见到第一幕判过，此时忙任务已判完入睡（状态 2 落下后几条指令内 Blocked，3600 秒后才醒，见 `task_reapsmp_busy` 尾），先空转这一段再压队。压队窗内副核跑的是舰队的任务还是已 park 由当靴负载定，本靴读数多半是跑任务（排水等它的片燃尽拍），深 park 时靠随行的踢当场醒——两种状态都不影响判据（见 `reapsmp_cross_leg` 头注）。
+const REAPSMP_X_SETTLE_MS: u64 = 50;
+/// 第二幕等 CPU1 排空的帽（毫秒）：合格的树上副核在跑任务时排空等它的片燃尽拍，量级约一个片长（名义 100 毫秒），深 park 时靠随行的踢当场醒；两秒帽只兜宿主重载下的 TCG 慢。
+const REAPSMP_X_DRAIN_MS: u64 = 2000;
+/// 门已武装：CPU0 造好盒并落槽之后置真（Release）；副核进 park 环之前 Acquire 读它，真则取指针。原子 static，不入册 writable_globals。
+static REAPSMP_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// 忙任务盒指针（`Box::leak` 所出，地址稳定）：副核取走并挂进本核环后本槽清空，所有权归调度器。原子 static，不入册 writable_globals。
+static REAPSMP_BUSY: core::sync::atomic::AtomicPtr<berry_sched::Task> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// 第一幕的占位盒指针：忙任务把它压进 REAPQ[1] 的同一步取走（所有权移交回收队列），此后本槽恒空；占位盒由排水释放，入口永不执行。原子 static，不入册 writable_globals。
+static REAPSMP_DUMMY: core::sync::atomic::AtomicPtr<berry_sched::Task> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// 第二幕那批占位盒的指针数组（`REAPSMP_X_BURST` 项，各项是家核为 1 的任务盒；数组本体 leaked、地址稳定）：驱动任务压队的同一步取走数组指针（此后本槽恒空），逐项压队后盒的所有权移交回收队列；盒由 CPU1 的排水释放，入口永不执行。原子 static，不入册 writable_globals。
+static REAPSMP_XDUMMIES: core::sync::atomic::AtomicPtr<*mut berry_sched::Task> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// 探针状态：0 未开始、1 已压队（等回收让点）、2 已判过、3 超时或前提破。忙任务写 1 与 2（自证失败写 3），驱动任务超时时写 3；写侧 Release、读侧 Acquire——先于状态落下的读数随状态一并可见。
+static REAPSMP_STATE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// 忙任务的空转圈数（末次发布值；0 = 从未上核）。
+static REAPSMP_ITERS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// 第一幕的判据读数：压队前后 CPU1 park 入口计数之差。0 = 让点后没经过 park 武装、直接被重查出选派发；非 0 = 落回 secondary_main 武装了 wfi。
+static REAPSMP_PARK_DELTA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// REAPQ[1] 长度的末次读数：忙任务轮询到变化时写，驱动任务超时时写它当场的读数；判过时恒 0。
+static REAPSMP_LEN1: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// 探针用纯睡：`obj=0/signals=0` 只能超时自醒（reaplb_sleep 同形），醒因交调用方裁。klock 包络给出 `block_current` 要求的屏蔽窗；切走与切回由舞蹈按任务的持锁位放锁、重取，续行时仍在屏蔽窗内，出口解蔽。
+fn reapsmp_sleep(gap: u64) -> berry_sched::WakeReason {
+    let deadline = berry_hal_aarch64::timer::cntvct().wrapping_add(gap);
+    berry_hal_aarch64::kern_lock::klock_enter();
+    let r = berry_sched::block_current(0, 0, deadline);
+    berry_hal_aarch64::kern_lock::klock_exit();
+    r
+}
+
+/// 圈数发布：空转主循环每圈调一次，圈号低 `REAPSMP_ITER_PUBLISH_SHIFT` 位全零才写原子。
+#[inline]
+fn reapsmp_publish_iters(iters: u64) {
+    if iters & ((1u64 << REAPSMP_ITER_PUBLISH_SHIFT) - 1) == 0 {
+        REAPSMP_ITERS.store(iters, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 占位盒入口：按构造永不执行——盒只经 REAPQ[1] 走一遭、由排水释放；万一被派发即自退。
+extern "C" fn task_reapsmp_dummy(_arg: usize) -> ! {
+    berry_sched::exit_current()
+}
+
+/// 忙任务（只在 CPU1 上跑：由 `secondary_main` 挂进本核环，park 环顶第一次 `park_recheck` 派发）。开头自证核号为 1，不是即前提破——状态置 3、自退。此后：
+/// - 热身：开中断空转满 `REAPSMP_WARM_SLICES` 个片长（CNTVCT 差值），不 yield、不 block、不取锁——核上恒有可运行任务，本核槽只能靠回收让点逼去 park 环顶排水。
+/// - 第一幕：屏蔽窗内取 CPU1 park 入口计数为基线，把占位盒经 `reapq_push_kt` 压进本核 REAPQ[1]（它不是 current、从不在任何栈上运行，排水同步释放），状态置 1，解蔽。下一个片燃尽拍判据 `reap_yield_due_now` 为真，回收让点把本任务置 Ready 并切回 park 环。解蔽后继续空转，每圈读 `reapq_len(1)`：本任务在核上跑的时候本核没有任何排水点在跑，读到 0 即本任务已被切离过核。再取一次 park 计数，差值写 `REAPSMP_PARK_DELTA`。
+/// 判据只看 park 计数差、不看时长：带缺陷的停顿长度取决于 SLEEPQ 最近截止，有短睡者时被压得很短，时长判不出来；park 入口计数是该缺陷的直接足迹（CPU1 的 park_cnt 只在 secondary_main 的 park 尾递增）。
+/// 驱动任务超时（状态 3）时不再等。判完或放弃后循环长睡，不再占 CPU1。全程不打印（UART 单写者）、不断言——判决行由 CPU0 一侧的 `task_reapsmp_driver` 打。
+extern "C" fn task_reapsmp_busy(_arg: usize) -> ! {
+    use berry_hal_aarch64::smp::sw_park_readout;
+    use core::sync::atomic::Ordering::{Acquire, AcqRel, Relaxed, Release};
+    if berry_hal_aarch64::smp::cpu_id() != 1 {
+        REAPSMP_STATE.store(3, Release);
+        berry_sched::exit_current();
+    }
+    // 热身：跑满若干片长，让 tick 链路先走通。
+    let warm_end = berry_hal_aarch64::timer::cntvct()
+        .wrapping_add(berry_hal_aarch64::timer::slice_cycles().saturating_mul(REAPSMP_WARM_SLICES));
+    let mut iters: u64 = 0;
+    while berry_hal_aarch64::timer::cntvct() < warm_end {
+        iters = iters.wrapping_add(1);
+        reapsmp_publish_iters(iters);
+        core::hint::spin_loop();
+    }
+    // 第一幕——压队：屏蔽窗内取基线、压占位盒、落状态——解蔽后的下一个片燃尽拍即被判的那一拍。
+    berry_hal_aarch64::disable_irq();
+    let park_before = sw_park_readout().3;
+    let dummy = REAPSMP_DUMMY.swap(core::ptr::null_mut(), AcqRel);
+    let mut pushed = !dummy.is_null();
+    if pushed {
+        // SAFETY: 本核 IRQ 屏蔽窗内；占位盒是 CPU0 以 Box::leak 所出的任务盒，地址稳定、不在任何环或队列上、从不在栈上运行，唯一别名刚被 swap 取走——压队后不再触它。
+        let out = unsafe { berry_sched::reapq_push_kt(dummy) };
+        // 回执须为入队（本核槽此刻恒空）；溢出即前提破——按没压上处置，状态落 3 交驱动任务判超时。
+        pushed = matches!(out, berry_sched::ReapPut::Push { .. });
+    }
+    REAPSMP_STATE.store(if pushed { 1 } else { 3 }, Release);
+    berry_hal_aarch64::enable_irq();
+    // 判：等本核槽排空（读到 0 时本任务已经让点过并恢复运行）；驱动任务叫停即放弃。
+    let mut last_len = usize::MAX;
+    let mut resumed = false;
+    if pushed {
+        loop {
+            iters = iters.wrapping_add(1);
+            reapsmp_publish_iters(iters);
+            let len = berry_sched::reapq_len_cpu(1);
+            if len != last_len {
+                REAPSMP_LEN1.store(len, Relaxed);
+                last_len = len;
+            }
+            if len == 0 {
+                // 驱动任务已判超时则不改判（状态 3 留给它的判决行）。
+                resumed = REAPSMP_STATE.load(Acquire) != 3;
+                break;
+            }
+            if REAPSMP_STATE.load(Acquire) == 3 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    if resumed {
+        // 屏蔽窗包住读数与状态：二者之间不夹进让点。
+        berry_hal_aarch64::disable_irq();
+        let park_delta = sw_park_readout().3.wrapping_sub(park_before);
+        REAPSMP_PARK_DELTA.store(park_delta, Relaxed);
+        REAPSMP_LEN1.store(0, Relaxed);
+        REAPSMP_STATE.store(2, Release);
+        berry_hal_aarch64::enable_irq();
+    }
+    // 长睡：醒一次睡一次，醒因不验（纯睡面无 signal 对象）。
+    let gap = berry_hal_aarch64::timer::cntfrq().saturating_mul(REAPSMP_SLEEP_S);
+    loop {
+        reapsmp_sleep(gap);
+    }
+}
+
+/// 第二幕（跨核入槽与跨核踢）的读数。
+struct ReapsmpCross {
+    /// 这一批落进副核槽的枚数下界：副核槽占用数增量加副核累计排水增量（两个读数各出自一次原子读，见 `reapsmp_push_batch`）。合格 = 至少 `REAPSMP_X_MIN`。
+    landed: usize,
+    /// 压队窗内发往 CPU1 的踢数（按目的核的发送计数前后之差）。合格 = 至少 `REAPSMP_X_BURST`。
+    kicks: usize,
+    /// 压队之后（同一屏蔽窗内）CPU0 槽的长度：只作证据（条目没按家核入槽时整批留在本核槽，这个数才大），不是判据。
+    own: usize,
+    /// 从压队到副核把压队后留在槽里的条目排完的微秒数（没排完 = 到帽时的读数）。
+    us: u64,
+    /// 压队后留在副核槽里的条目是否在帽内排完。
+    drained: bool,
+    /// 压队之后这一窗内 SGI_RESCHEDULE 的到达数（全核到达口径）：只作证据，不作判据——GIC 合并同号 SGI，窗内别处入队的 SGI 也计入。
+    sgi: u32,
+}
+
+/// 空转满 `ms` 毫秒（CNTVCT 差值；`freq` 是 CNTFRQ）。
+fn reapsmp_spin_ms(freq: u64, ms: u64) {
+    let end = berry_hal_aarch64::timer::cntvct().wrapping_add(freq / 1000 * ms);
+    while berry_hal_aarch64::timer::cntvct() < end {
+        core::hint::spin_loop();
+    }
+}
+
+/// 第二幕一批压队的读数（全部在本核屏蔽窗内读得）。
+struct ReapsmpBatch {
+    /// 落进副核槽的枚数下界。
+    landed: usize,
+    /// 发往 CPU1 的踢数。
+    kicks: usize,
+    /// 压队之后副核槽的长度。
+    after: usize,
+    /// 压队之后副核的累计排水数（排水判据的基数）。
+    reaped: usize,
+    /// 压队之后本核槽的长度（证据面）。
+    own: usize,
+    /// 计时起点（解蔽之前取；排水耗时从压队完成起算）。
+    t0: u64,
+}
+
+/// 第二幕的一批压队（屏蔽窗内）——两个读数各自是一次原子读。副核槽的占用数只增于压队、只减于副核自己的排水，副核的排水在同一次读改写里给累计排水加上它排掉的枚数，所以「占用数 + 累计排水」只增于落槽；占用数与累计排水同在一个原子字里（`reapq_len_reaped`），压队前后两个读数的两段增量之和就是这一批落进副核槽的枚数，副核在压队窗内排过水也读不小，不依赖两读之间的次序。踢数是本核对同一原子变量的先后两读，读数精确。计时起点取在解蔽之前。
+fn reapsmp_push_batch(xs: &[*mut berry_sched::Task]) -> ReapsmpBatch {
+    berry_hal_aarch64::disable_irq();
+    let (before, reaped0) = berry_sched::reapq_len_reaped_cpu(1);
+    let kicks0 = berry_sched::reapq_kicks(1);
+    for &x in xs {
+        // SAFETY: 本核 IRQ 屏蔽窗内；`x` 是 boot 屏蔽窗里以 Box::leak 所出的任务盒，地址稳定、不在任何环或队列上、从不在栈上运行，别无别名——压队后不再触它。条目的家核是 1：它落 CPU1 的槽、由 CPU1 的排水释放。回执不在这里判——溢出会让落槽数读小，判决行的 xlen 一支兜住。
+        let _ = unsafe { berry_sched::reapq_push_kt(x) };
+    }
+    let (after, reaped1) = berry_sched::reapq_len_reaped_cpu(1);
+    let kicks1 = berry_sched::reapq_kicks(1);
+    let own = berry_sched::reapq_len();
+    let t0 = berry_hal_aarch64::timer::cntvct();
+    berry_hal_aarch64::enable_irq();
+    ReapsmpBatch {
+        landed: after.saturating_sub(before) + reaped1.saturating_sub(reaped0),
+        kicks: kicks1.saturating_sub(kicks0),
+        after,
+        reaped: reaped1,
+        own,
+        t0,
+    }
+}
+
+/// 第二幕（驱动任务在 CPU0 上跑）：先空转 `REAPSMP_X_SETTLE_MS` 沉降，再压一批并读落槽数与踢数；之后空转轮询副核槽的读数，直到压队后留在槽里的条目排完（累计排水自压队后读数起的不小于压队后读数的占用数——占用数与累计排水数出自同一次原子读，其后完成的排水都排过这批条目）或到 `REAPSMP_X_DRAIN_MS` 帽。全程不睡、不持锁（压队口自取 REAPQ 锁）、不打印。
+/// 压队时副核在跑任务还是深 park 都不影响判据：在跑任务时随行的踢被服务掉但对副核零调度效果，排水等它的片燃尽拍（现行靴形，量级约一个片长）；深 park 时第一发踢就叫醒它排水，可能排在本批压完之前——落槽数把排水增量算进去，读数不因此变小。
+fn reapsmp_cross_leg() -> ReapsmpCross {
+    use core::sync::atomic::Ordering::AcqRel;
+    let freq = berry_hal_aarch64::timer::cntfrq();
+    reapsmp_spin_ms(freq, REAPSMP_X_SETTLE_MS);
+    let sgi0 = berry_hal_aarch64::wake::sgi_resched_arrivals();
+    let xs = REAPSMP_XDUMMIES.swap(core::ptr::null_mut(), AcqRel);
+    let batch = if !xs.is_null() {
+        // SAFETY: 数组本体是 boot 屏蔽窗里 Box::leak 所出、长度恰为 REAPSMP_X_BURST（同批写入，此后只读），地址稳定；本核 IRQ 屏蔽窗外只读切片。
+        let xs = unsafe { core::slice::from_raw_parts(xs, REAPSMP_X_BURST) };
+        Some(reapsmp_push_batch(xs))
+    } else {
+        None
+    };
+    let mut drained = false;
+    let mut t_end = berry_hal_aarch64::timer::cntvct();
+    if let Some(b) = &batch {
+        let cap = freq / 1000 * REAPSMP_X_DRAIN_MS;
+        while berry_hal_aarch64::timer::cntvct().wrapping_sub(b.t0) < cap {
+            t_end = berry_hal_aarch64::timer::cntvct();
+            if berry_sched::reapq_len_reaped_cpu(1).1.saturating_sub(b.reaped) >= b.after {
+                drained = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    let us = batch.as_ref().map_or(0, |b| t_end.wrapping_sub(b.t0) / (freq / 1_000_000).max(1));
+    // 排空之后再等一小段才读到达计数：收端中断里的加法可能晚于排水对本核可见。
+    reapsmp_spin_ms(freq, 10);
+    match batch {
+        Some(b) => ReapsmpCross { landed: b.landed, kicks: b.kicks, own: b.own, us, drained, sgi: berry_hal_aarch64::wake::sgi_resched_arrivals().wrapping_sub(sgi0) },
+        None => ReapsmpCross { landed: 0, kicks: 0, own: 0, us: 0, drained: false, sgi: 0 },
+    }
+}
+
+/// 驱动任务（CPU0）：每 `REAPSMP_POLL_MS` 纯睡一步看 `REAPSMP_STATE`，等到 2 或 3，或等满 `REAPSMP_POLLS` 步；第一幕判过（状态 2 且 park 计数差为 0）才走第二幕 `reapsmp_cross_leg`；然后打判决行（纯 ASCII，with_print_lock 整行拼完），打完即退。
+/// - 全过：`REAPSMP ok park=<差值> iters=<圈数> xlen=<落槽数> xkick=<踢数> xus=<微秒> xsgi=<到达数>`——`park` 是忙任务记下的 CPU1 park 入口计数差（合格为 0），`xlen` 是这一批落进 CPU1 槽的枚数下界（至少 8），`xkick` 是压队窗内发往 CPU1 的踢数（至少 16），`xus` 是压队到副核排完压队后留在槽里的条目的微秒数，`xsgi` 只作证据。
+/// - 第一幕：状态 2 而差值非 0 打 `REAPSMP FAIL park=<差值> iters=<圈数> (park armed after yield)`——让点经过了 park 武装。等满或状态 3 时把状态置 3（叫停忙任务）并打 `REAPSMP FAIL timeout iters=<圈数> len1=<reapq_len(1)> (no reap yield or no resume)`——回收让点没发生或没恢复；`iters=0` 是忙任务从未上核（单核靴，或副核没读到门），`len1` 非 0 是压队后本核槽没人排，`len1` 为 0 而状态没到 2 是排水已做、忙任务没恢复运行。
+/// - 第二幕：落进 CPU1 槽的枚数下界不到 8 打 `REAPSMP FAIL xlen=<落槽数> own=<CPU0 槽长> xkick=<踢数> (cross-core entries not in home slot after push)`——条目没按家核入槽（`own` 大即整批留在本核槽，踢数也随之是 0）；落槽数够而压队窗内发往 CPU1 的踢数不到批数打 `REAPSMP FAIL xkick=<踢数> xlen=<落槽数> (cross-core push did not kick the home core)`——跨核压队没踢家核；帽内副核没把压队后留在槽里的条目排完打 `REAPSMP FAIL xdrain len1=<当场值> xus=<微秒> xkick=<踢数> xsgi=<到达数> (home core did not drain the cross-core entries)`——家核没排到这批条目。
+/// 第一幕的判据见 `task_reapsmp_busy`（只看 park 计数差，不看时长）。
+extern "C" fn task_reapsmp_driver(_arg: usize) -> ! {
+    use berry_sched::WakeReason;
+    use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let freq = berry_hal_aarch64::timer::cntfrq();
+    let period = freq * REAPSMP_POLL_MS / 1000;
+    let mut state = REAPSMP_STATE.load(Acquire);
+    let mut polls = 0usize;
+    while state < 2 && polls < REAPSMP_POLLS {
+        polls += 1;
+        let r = reapsmp_sleep(period);
+        assert!(
+            r == WakeReason::Timeout,
+            "reapsmp: 驱动任务纯睡醒因非 Timeout（obj=0 无 signal 面——wake 面破损）"
+        );
+        state = REAPSMP_STATE.load(Acquire);
+    }
+    let iters = REAPSMP_ITERS.load(Relaxed);
+    let park_delta = REAPSMP_PARK_DELTA.load(Relaxed);
+    let len1 = if state == 2 {
+        REAPSMP_LEN1.load(Relaxed)
+    } else {
+        // 叫停忙任务；超时读数取当场值。
+        REAPSMP_STATE.store(3, Release);
+        let now = berry_sched::reapq_len_cpu(1);
+        REAPSMP_LEN1.store(now, Relaxed);
+        now
+    };
+    // 第二幕只在第一幕判过后走（第一幕不过时判决行只报第一幕）。
+    let legs_ok = state == 2 && park_delta == 0;
+    if legs_ok {
+        // 先让开机验收链走完（见 [`INTENT_CHAIN_DONE`]）：第二幕的沉降与排水轮询
+        // 要在 CPU0 上空转；第一幕的轮询是阻塞睡，不压它。
+        wait_intent_chain(freq * REAPSMP_WAIT_MS / 1000, REAPSMP_WAIT_STEPS);
+    }
+    let cross = if legs_ok {
+        reapsmp_cross_leg()
+    } else {
+        ReapsmpCross { landed: 0, kicks: 0, own: 0, us: 0, drained: false, sgi: 0 }
+    };
+    // 判决行（BENCHRWAKE 族形：with_print_lock 整行拼完——G43）。
+    berry_hal_aarch64::kern_lock::with_print_lock(|| {
+        use berry_hal_aarch64::{uart_put_dec, uart_puts};
+        if state != 2 {
+            uart_puts(b"REAPSMP FAIL timeout iters=");
+            uart_put_dec(iters);
+            uart_puts(b" len1=");
+            uart_put_dec(len1 as u64);
+            uart_puts(b" (no reap yield or no resume)\n");
+            return;
+        }
+        if park_delta != 0 {
+            uart_puts(b"REAPSMP FAIL park=");
+            uart_put_dec(park_delta);
+            uart_puts(b" iters=");
+            uart_put_dec(iters);
+            uart_puts(b" (park armed after yield)\n");
+            return;
+        }
+        if cross.landed < REAPSMP_X_MIN {
+            uart_puts(b"REAPSMP FAIL xlen=");
+            uart_put_dec(cross.landed as u64);
+            uart_puts(b" own=");
+            uart_put_dec(cross.own as u64);
+            uart_puts(b" xkick=");
+            uart_put_dec(cross.kicks as u64);
+            uart_puts(b" (cross-core entries not in home slot after push)\n");
+            return;
+        }
+        if cross.kicks < REAPSMP_X_BURST {
+            uart_puts(b"REAPSMP FAIL xkick=");
+            uart_put_dec(cross.kicks as u64);
+            uart_puts(b" xlen=");
+            uart_put_dec(cross.landed as u64);
+            uart_puts(b" (cross-core push did not kick the home core)\n");
+            return;
+        }
+        if !cross.drained {
+            uart_puts(b"REAPSMP FAIL xdrain len1=");
+            uart_put_dec(berry_sched::reapq_len_cpu(1) as u64);
+            uart_puts(b" xus=");
+            uart_put_dec(cross.us);
+            uart_puts(b" xkick=");
+            uart_put_dec(cross.kicks as u64);
+            uart_puts(b" xsgi=");
+            uart_put_dec(cross.sgi as u64);
+            uart_puts(b" (home core did not drain the cross-core entries)\n");
+            return;
+        }
+        uart_puts(b"REAPSMP ok park=");
+        uart_put_dec(park_delta);
+        uart_puts(b" iters=");
+        uart_put_dec(iters);
+        uart_puts(b" xlen=");
+        uart_put_dec(cross.landed as u64);
+        uart_puts(b" xkick=");
+        uart_put_dec(cross.kicks as u64);
+        uart_puts(b" xus=");
+        uart_put_dec(cross.us);
+        uart_puts(b" xsgi=");
+        uart_put_dec(cross.sgi as u64);
+        uart_puts(b"\n");
+    });
+    berry_sched::exit_current()
+}
+
 
 // ---- G3-4：bench-lat IPC 路（草案 §4 wake→run 段补盲；boot 门控 spawn 块
 // 见 main 尾段；设计 = docs/G3全抢占实施设计草案-v1.0.md §4 + 基准与压力测试
@@ -6281,7 +9025,7 @@ extern "C" fn task_soakmon(arg: usize) -> ! {
         let sw = berry_sched::switches();
         // S-5d 心跳 v2（D4）：per-CPU sw/park 四数入行；S-5e M1 v2.1 追加 churn。
         let (sw0, sw1, park0, park1) = berry_hal_aarch64::smp::sw_park_readout();
-        let pages = mm::frames().allocated_pages() as u64;
+        let pages = mm::allocated_pages() as u64;
         let lost = berry_hal_aarch64::uart::rx_lost() as u64;
         // S-5e M1（心跳 v2.1）：载荷业务进度第 9 字段——调度/内存面照绿而
         // churn 冻结 = svc 恒败/gen 顶格/写者被杀，端到端假绿在此开口。
@@ -6329,6 +9073,840 @@ extern "C" fn task_soakmon(arg: usize) -> ! {
         }
         berry_hal_aarch64::kern_lock::klock_exit();
     }
+}
+
+
+// ---- 多核延杀门控探针（延杀刀，2026-12-05；fw_cfg `opt/berry/term`，须 `-smp 2`）----
+//
+// 钉的是「对核环上被标记的线程在它自己的核上死掉」的整条链。ktest 的三枚
+// （TERMM/TERMH/TERMG）钉不依赖时序的机制面；这里补跨核与真钩子两样 ktest
+// 造不出来的东西，并给三个消费点各一枚确定性样本。驱动任务 task_term_probe
+// 在 CPU0 上跑（优先级 10），依次走：
+// - 内核任务自标六形（K1、K1b、K2a、K2b、K3、K5）：子任务在自己的栈上给自己打
+//   延杀标记（`kill_flag_self_kt`——造出「在 EL0 被对核标上」的同一状态），然后
+//   各做一件事。K1 先打一个字符再一次不阻塞的系统调用（打印窗出口那个零锁
+//   检查点——中断开着到达的形）；K1b 直接一次不阻塞的系统调用（系统调用派发
+//   尾那个检查点——中断屏蔽态到达，真实用户线程被标之后最常走的形）；K2a
+//   `thread_sleep`（0x37 类，SQ+双 RQ 在身、无 KL——须死在阻塞入口）；K2b
+//   `object_wait_one`（0x2E 类，KL 在身——阻塞入口补包络的那一步）；K3 纯
+//   忙转（只有 tick 够得着；它压过驱动的优先级，驱动轮询抢不走它的核）；K5
+//   自己 `thread_exit`（自退链消费竞速标记）。
+//   每形钉：子任务没从那次调用里返回、全局待办数回零、恰消费一次（K5 的标记由自退链
+//   消费、四个计数不动），且不是那个子任务自己走不到的消费点（`pts=` 记各形实际走的
+//   点：s 系统调用返回边界、t tick、b 阻塞入口、h 闲者收割、x 自退链；只作证据
+//   ——各形钉的是「没从那次调用里返回、待办回零」，自标与下一步之间若恰被 tick
+//   或更高优先级截走，走的是别的点也算死对）。K2b 另钉睡眠钉代放：它死在阻塞入口
+//   时带着一枚在册的睡眠钉，死透之后事件对象只剩表槽那一枚引用。
+// - K4：对核收割。CPU0 把一枚带冻结位（出选过滤——永不出选）的占位盒挂上
+//   副核环、打标、发踢；副核须在闲窗把它收走——盒的入口没上过核、副核的
+//   收割计数加一、副核槽的累计排水数上涨、踢的发送数加一。
+// - S1：忙舰队群杀（真进程、真钩子）。root 加四个铺核忙线程，一秒后
+//   `process_terminate(90)`：须返 0（对核线程不得假收口）；一返就查得到退出
+//   码 90（返回面同步——对核线程在内核里等到死才返）；等到 TERMINATED、
+//   全局待办数回零。另钉「带标者不出选」（出选律的延杀位）：窗内经 tick 死
+//   的至多一枚——标记那一刻恰在副核上跑的那一个（延杀踢的直切只作用在 CPU0，
+//   副核上正在跑的带标者等得到下一拍；留环的那三枚不出选，走收割）；带标者照
+//   常出选时是「一人一片」，四枚写者就是四记，群杀方在内核里的同步等待被拖
+//   成与带标人数成正比。terminating 门的钉板在 ktest TERMG（同步返回面下本
+//   探针到不了那个窗）。
+// - S2：冻结舰队群杀（terminate 被监督链用来杀冻结进程）。先 suspend 再
+//   terminate(92)：冻结的 Ready 线程出选过滤得到，只有闲窗收割够得着。
+// - S3：整进程退出（`process_exit`）。root 忙转约两秒后自己调 `process_exit(77)`：
+//   对核上还在转的写者靠延杀，进程退出码须仍是 77（码随标记传给末线程的钩子）；
+//   「带标者不出选」同 S1 钉一遍。
+// - S4：让出舰队群杀。写者自旋约 300 微秒后 `thread_yield`、循环。量两件：被标的写者
+//   照常死光（terminate 返 0、退出码 93、待办回零——让出这条路上没有卡死），以及忙核上
+//   的每拍收割。让出臂本身（出选落空、让出者回 Ready——以 Running 留环既不出选也不被
+//   收割、永远卡死，冷读第二轮抓的）在这一形里到不了：正在跑的写者被标之后先在下一拍
+//   的检查点里死，副核上另有常驻的可出选者、出选不落空，`yp=` 实测恒 0，只作证据；
+//   它的牙在 ktest TERMY 与 TERMH 形一（两层互为兜底）。收尾查两核的偷取无归属窗槽
+//   都空（窗关必清）。
+// 判决行 `TERM ok k=6 d1=<n> d2=<n> d3=<n> d4=<n> svc=<n> tick=<n> blk=<n> h0=<n> h1=<n> k1=<n> st=<n> k3dt=<n> yp=<n> pts=<六字母>`
+// （`d1=` 到 `d4=` 是四支舰队窗内的延杀消费数，其余计数是全程增量，只作证据）；
+// 任一判据不过打 `TERM FAIL <形> <细节>` 后退出，不 panic。tools/smoke-smp.sh
+// 相 12 断言 `TERM gate on` 在席、`TERM ok` 恰一次、零 `TERM FAIL`、`k=` 恰 6、
+// `d1=` 到 `d4=` 与 `k1=` 都不小于 1。
+// 单核靴（同传门控键、配 `-smp 1`）只走内核任务自标六形：下面的 K4 与四支舰队
+// 量的是对核环上的标记与收割，没有副核无从量。打
+// `TERM ok k=6 1cpu svc=<n> tick=<n> blk=<n> h0=<n> pts=<六字母>` 后退出；多了一
+// 条硬判据——K3 须在 tick 的检查点里自己走（见驱动循环尾注）。
+
+/// `opt/berry/term` 的 fw_cfg 具名项名（门控键——注入口 = tools/smoke-smp.sh
+/// 的相 12，手跑同传 `-fw_cfg name=opt/berry/term,string=1`，配 `-smp 2` 走全段；
+/// 配 `-smp 1` 只走六形）。
+const TERM_PROBE_NAME: &str = "opt/berry/term";
+
+/// 驱动任务优先级（REAPLB 驱动同档）。
+const TERM_PRIO_DRIVER: i32 = 10;
+/// 自标形的子任务优先级（低于驱动：驱动一醒就抢回核）。
+const TERM_PRIO_CHILD: i32 = 5;
+/// K3 的优先级（压过全系统：内核任务最高 32）：这一形量的是「当前带标者至多再
+/// 跑到下一拍」。低于谁就会被谁抢走核——带标者不出选，被抢走核的 K3 只会被
+/// 闲窗收割（实抓：压过驱动、压不过开机演示的 16 与 32 时，量出来的就不是下一
+/// 拍）。压过一切，自标之后没有任何检查点能换下它，只有下一拍够得着。
+const TERM_PRIO_K3: i32 = 40;
+/// 轮询步长（毫秒）与步数帽（120 步 = 6 秒）。
+const TERM_POLL_MS: u64 = 50;
+const TERM_POLL_STEPS: usize = 120;
+/// 舰队起后让它铺开的时长（毫秒）。
+const TERM_SETTLE_MS: u64 = 1000;
+/// 等 TERMINATED 的帽（纳秒；TCG 半速下留足）。
+const TERM_WAIT_NS: u64 = 20_000_000_000;
+/// 自标形的码（按执行次序：K1 61、K1b 67、K2a 62、K2b 63、K3 64、K5 65；K4 的 66
+/// 夹在中间不碍事）与 K4 的码——只作首因码往返，别处不消费。
+const TERM_K_CODES: [i32; 6] = [61, 67, 62, 63, 64, 65];
+const TERM_K4_CODE: i32 = 66;
+/// 自标形的下标（子任务入口与驱动共用的名字；次序同 `TERM_K_CODES`）。
+const TERM_IDX_K1: usize = 0;
+const TERM_IDX_K1B: usize = 1;
+const TERM_IDX_K2A: usize = 2;
+const TERM_IDX_K2B: usize = 3;
+const TERM_IDX_K3: usize = 4;
+const TERM_IDX_K5: usize = 5;
+
+/// 自标形的两个旗标（下标 = 形）：子任务已给自己打上标记；子任务从它不该
+/// 返回的那一次调用里返回来了。
+static TERM_K_FLAGGED: [core::sync::atomic::AtomicBool; 6] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; 6];
+static TERM_K_RETURNED: [core::sync::atomic::AtomicBool; 6] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; 6];
+/// K3 的空转圈数（tick 之后须停——证据面）。
+static TERM_K3_SPINS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// K3 自标那一刻的计数器读数：驱动拿它量「自标到死」用了多久（判决行 `k3dt=`，
+/// 只作证据——时长分不出「tick 的检查点里自己走」与「片燃尽让点、再被收割」，
+/// 这一形钉的是消费点）。
+static TERM_K3_FLAG_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// K4 的占位盒入口是否上过核（必须恒假）。
+static TERM_K4_RAN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// K2b 子任务建的事件句柄（落在探针私有表里；驱动收场时查它的引用计数）。
+static TERM_K2B_H: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// 阻塞纯睡 `ms` 毫秒（驱动任务用；醒因须为 Timeout）。
+fn term_sleep_ms(ms: u64) {
+    use berry_sched::WakeReason;
+    let freq = berry_hal_aarch64::timer::cntfrq();
+    let deadline = berry_hal_aarch64::timer::cntvct().wrapping_add(freq / 1000 * ms);
+    berry_hal_aarch64::kern_lock::klock_enter();
+    let r = berry_sched::block_current(0, 0, deadline);
+    berry_hal_aarch64::kern_lock::klock_exit();
+    assert!(
+        r == WakeReason::Timeout,
+        "term: 驱动任务纯睡醒因非 Timeout（obj=0 无 signal 面——wake 面破损）"
+    );
+}
+
+/// 判不过，带一个数（系统调用返回码一类）：先打一行 `TERM rc <形> <数>` 再走
+/// [`term_fail`]——FAIL 行的细节是静态串，返回码这种一次一个值的诊断另起一行。
+fn term_fail_rc(form: &[u8], detail: &[u8], rc: i64) -> ! {
+    berry_hal_aarch64::kern_lock::with_print_lock(|| {
+        berry_hal_aarch64::uart_puts(b"\nTERM rc ");
+        berry_hal_aarch64::uart_puts(form);
+        // 有符号打：负返回码带负号与绝对值（`uart_put_dec` 只认无符号）。
+        let sign: &[u8] = if rc < 0 { b"-" } else { b"" };
+        berry_hal_aarch64::uart_puts(sign);
+        berry_hal_aarch64::uart_put_dec(rc.unsigned_abs());
+        berry_hal_aarch64::uart_puts(b"\n");
+    });
+    term_fail(form, detail)
+}
+
+/// 判不过：整行拼完 `TERM FAIL <形> <细节>` 后退出（不 panic——探针的 FAIL
+/// 行就是冒烟的判据，停机行留给真正的内核断言）。
+fn term_fail(form: &[u8], detail: &[u8]) -> ! {
+    berry_hal_aarch64::kern_lock::with_print_lock(|| {
+        berry_hal_aarch64::uart_puts(b"\nTERM FAIL ");
+        berry_hal_aarch64::uart_puts(form);
+        berry_hal_aarch64::uart_puts(b" ");
+        berry_hal_aarch64::uart_puts(detail);
+        berry_hal_aarch64::uart_puts(b"\n");
+    });
+    berry_sched::exit_current()
+}
+
+/// 自标形子任务的通用头：立旗、打标记。返真 = 首标成功。
+///
+/// 先立旗后打标：tick 恰落在打标之后、立旗之前时子任务当场死透、旗没
+/// 立——驱动会把它误判成「子任务没给自己打标」而空等满帽。旗标立在前头，
+/// 标没打成子任务还活着，下一条断言当场停机，不会带着假旗死掉。
+fn term_self_flag(i: usize) -> bool {
+    // SAFETY: 任务语境；本函数自取本核 RQ 锁窗；自标之后本任务不再依赖继续
+    // 运行（三个消费点之一马上收它）。
+    TERM_K_FLAGGED[i].store(true, core::sync::atomic::Ordering::Release);
+    unsafe { berry_sched::kill_flag_self_kt(TERM_K_CODES[i]) }
+}
+
+/// K1：自标之后先打一个字符、再做一次不阻塞的系统调用——须死在系统调用返回
+/// 边界（实际落在打印窗出口那个零锁检查点上：中断开着到达）。
+extern "C" fn task_term_k1(_arg: usize) -> ! {
+    use crate::abi_gen::NR_CLOCK_READ;
+    let mut now: u64 = 0;
+    assert!(term_self_flag(TERM_IDX_K1), "term K1: 自标须首标成功");
+    // 先打一个字符再进系统调用：打印窗出口的检查点在**解蔽态**到达（任务态打印
+    // 不动中断屏蔽）——带标者在系统调用返回边界死这一条，这里量的是中断开着的那
+    // 个形；补包络之前先钉中断屏蔽那一手由此有牙（不钉，`kern_acquire` 的「解蔽
+    // 态取锁」调试断言当场停机）。打印锁在检查点之前已经放掉。
+    berry_hal_aarch64::kern_lock::with_print_lock(|| {
+        berry_hal_aarch64::uart_puts(b".");
+    });
+    let _r = svc4(NR_CLOCK_READ as u64, 0, core::ptr::addr_of_mut!(now) as u64, 0);
+    TERM_K_RETURNED[TERM_IDX_K1].store(true, core::sync::atomic::Ordering::Relaxed);
+    berry_sched::exit_current()
+}
+
+/// K1b：自标之后直接一次不阻塞的系统调用，之前什么都不做——须死在系统调用派发尾
+/// 那个零锁检查点上（中断屏蔽态到达）。真实用户线程被标之后最常走的就是这个形；
+/// K1 量的是打印窗出口那个解蔽态的形，两个到达态各一枚样本。
+extern "C" fn task_term_k1b(_arg: usize) -> ! {
+    use crate::abi_gen::NR_CLOCK_READ;
+    let mut now: u64 = 0;
+    assert!(term_self_flag(TERM_IDX_K1B), "term K1b: 自标须首标成功");
+    let _r = svc4(NR_CLOCK_READ as u64, 0, core::ptr::addr_of_mut!(now) as u64, 0);
+    TERM_K_RETURNED[TERM_IDX_K1B].store(true, core::sync::atomic::Ordering::Relaxed);
+    berry_sched::exit_current()
+}
+
+/// K2a：自标之后 `thread_sleep`（0x37 类：SQ+双 RQ 在身、无 KL）——须死在
+/// 阻塞入口（包络补 REAPQ 再取 KL）。
+extern "C" fn task_term_k2a(_arg: usize) -> ! {
+    use crate::abi_gen::{NR_CLOCK_READ, NR_THREAD_SLEEP};
+    let mut now: u64 = 0;
+    assert_eq!(
+        svc4(NR_CLOCK_READ as u64, 0, core::ptr::addr_of_mut!(now) as u64, 0),
+        0,
+        "term K2a: clock_read"
+    );
+    assert!(term_self_flag(TERM_IDX_K2A), "term K2a: 自标须首标成功");
+    let _r = svc4(
+        NR_THREAD_SLEEP as u64,
+        now.wrapping_add(TERM_WAIT_NS),
+        0,
+        0,
+    );
+    TERM_K_RETURNED[TERM_IDX_K2A].store(true, core::sync::atomic::Ordering::Relaxed);
+    berry_sched::exit_current()
+}
+
+/// K2b：自标之后 `object_wait_one` 一个没置位的事件（0x2E 类：SQ+双 RQ、KL
+/// 在身）——须死在阻塞入口（KL 先放、补 REAPQ、KL 再取；登记在册的睡眠钉
+/// 由自退链代放）。
+extern "C" fn task_term_k2b(_arg: usize) -> ! {
+    use crate::abi_gen::{NR_CLOCK_READ, NR_EVENT_CREATE, NR_OBJECT_WAIT_ONE};
+    let mut now: u64 = 0;
+    let mut h: u32 = 0;
+    let mut obs: u64 = 0;
+    assert_eq!(
+        svc4(NR_EVENT_CREATE as u64, 0, core::ptr::addr_of_mut!(h) as u64, 0),
+        0,
+        "term K2b: event_create"
+    );
+    TERM_K2B_H.store(h, core::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        svc4(NR_CLOCK_READ as u64, 0, core::ptr::addr_of_mut!(now) as u64, 0),
+        0,
+        "term K2b: clock_read"
+    );
+    assert!(term_self_flag(TERM_IDX_K2B), "term K2b: 自标须首标成功");
+    let _r = svc6(
+        NR_OBJECT_WAIT_ONE as u64,
+        h as u64,
+        1 << 35,
+        now.wrapping_add(TERM_WAIT_NS),
+        core::ptr::addr_of_mut!(obs) as u64,
+        0,
+        0,
+    );
+    TERM_K_RETURNED[TERM_IDX_K2B].store(true, core::sync::atomic::Ordering::Relaxed);
+    berry_sched::exit_current()
+}
+
+/// K3：自标之后纯忙转（不进系统调用）——够得着它的调度点只有 tick：tick 里的检查点，
+/// 或者片燃尽后的强制让点（被换下核，再被收割）。两条路都落在下一拍，分它们靠消费
+/// 点，不靠时长。
+extern "C" fn task_term_k3(_arg: usize) -> ! {
+    // 先把自己的时间片续成四倍（白盒：经 ktest 口读回当前任务再写它的片），再自标。
+    // tick 每拍至多扣掉「上一拍到这一拍」的时长，四倍的片保证 K3 死的那一拍照样剩着片
+    // ——「自死不等片燃尽」于是有了定判据：它的死若记在「片恰好燃尽」那枚计数上，就是
+    // 自死被挪进了片燃尽支（单核靴里驱动按这个判）。屏蔽窗内读回并原样放回，窗内禁切换。
+    let daif = berry_hal_aarch64::irq_save();
+    berry_hal_aarch64::disable_irq();
+    let me = berry_sched::current_set_kt(core::ptr::null_mut());
+    berry_sched::current_set_kt(me);
+    assert!(!me.is_null(), "term K3: 读不到当前任务");
+    // SAFETY: `me` 是此刻在本核上跑的当前任务（上面刚从 CURRENT 读回并原样放回，上面已断
+    // 非空）；屏蔽窗内单写者。
+    unsafe {
+        (*me).slice_left = 4 * berry_hal_aarch64::timer::slice_cycles();
+    }
+    berry_hal_aarch64::irq_restore(daif);
+    assert!(term_self_flag(TERM_IDX_K3), "term K3: 自标须首标成功");
+    TERM_K3_FLAG_AT.store(
+        berry_hal_aarch64::timer::cntvct(),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    loop {
+        TERM_K3_SPINS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        core::hint::spin_loop();
+    }
+}
+
+/// K5：自标之后自己 `thread_exit`——自退链消费竞速标记（全局待办数须回零）。
+extern "C" fn task_term_k5(_arg: usize) -> ! {
+    use crate::abi_gen::NR_THREAD_EXIT;
+    assert!(term_self_flag(TERM_IDX_K5), "term K5: 自标须首标成功");
+    let _r = svc4(NR_THREAD_EXIT as u64, 0, 0, 0);
+    TERM_K_RETURNED[TERM_IDX_K5].store(true, core::sync::atomic::Ordering::Relaxed);
+    berry_sched::exit_current()
+}
+
+/// K4 的占位盒入口：上核即记旗标（判据是恒假），然后空转兜底。
+extern "C" fn task_term_k4_dummy(_arg: usize) -> ! {
+    TERM_K4_RAN.store(true, core::sync::atomic::Ordering::Relaxed);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// 驱动任务（CPU0，优先级 10）：先等开机验收链走完，再依次走内核任务自标
+/// 六形、K4 对核收割、S1 忙舰队群杀、S2 冻结舰队群杀、S3 整进程退出、S4 让出舰队
+/// 群杀，打判决行后退出。
+/// 判据不过即打 `TERM FAIL <形> <细节>` 退出（见各段注）。`arg` = 探针私有
+/// 句柄表的地址（驱动与自标形子任务共用；舰队三 handle 也落在这张表里，
+/// 随表常驻——lb_master 同合同）。
+extern "C" fn task_term_probe(arg: usize) -> ! {
+    use crate::abi_gen::{
+        NR_CLOCK_READ,
+        NR_HANDLE_CLOSE,
+        NR_OBJECT_WAIT_ONE,
+        NR_PROCESS_GET_EXIT_CODE,
+        NR_PROCESS_SUSPEND,
+        NR_PROCESS_TERMINATE,
+        SIGNAL_TERMINATED,
+    };
+    use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+
+    /// 起一枚自标形子任务（运行期 spawn 须 IRQ 屏蔽——ai_bench_round 同款
+    /// klock 包络）；它与驱动共用探针私有表。
+    fn spawn_child(entry: extern "C" fn(usize) -> !, tag: usize, prio: i32) {
+        berry_hal_aarch64::kern_lock::klock_enter();
+        berry_sched::spawn_with_tag(entry, 0, b"term_k", prio, tag);
+        berry_hal_aarch64::kern_lock::klock_exit();
+    }
+
+    /// 等全局延杀待办数回零，至多 `TERM_POLL_STEPS` 步；返真 = 等到了。
+    fn wait_pending_zero() -> bool {
+        for _ in 0..TERM_POLL_STEPS {
+            if berry_sched::kill_pending_total() == 0 {
+                return true;
+            }
+            term_sleep_ms(TERM_POLL_MS);
+        }
+        berry_sched::kill_pending_total() == 0
+    }
+
+    /// 等子任务给自己打上标记（旗标是粘的：它上标之后马上死透也看得到）。
+    fn wait_flagged(i: usize) -> bool {
+        for _ in 0..TERM_POLL_STEPS {
+            if TERM_K_FLAGGED[i].load(Acquire) {
+                return true;
+            }
+            term_sleep_ms(TERM_POLL_MS);
+        }
+        TERM_K_FLAGGED[i].load(Acquire)
+    }
+
+    /// 当前单调时钟（纳秒）。
+    fn now_ns() -> u64 {
+        let mut now: u64 = 0;
+        assert_eq!(
+            svc4(NR_CLOCK_READ as u64, 0, core::ptr::addr_of_mut!(now) as u64, 0),
+            0,
+            "term: clock_read"
+        );
+        now
+    }
+
+    /// 等进程 `hp` 的 TERMINATED（帽 `TERM_WAIT_NS`），返系统调用返回码。
+    fn wait_terminated(hp: u32) -> i64 {
+        let mut obs: u64 = 0;
+        svc6(
+            NR_OBJECT_WAIT_ONE as u64,
+            hp as u64,
+            SIGNAL_TERMINATED,
+            now_ns().wrapping_add(TERM_WAIT_NS),
+            core::ptr::addr_of_mut!(obs) as u64,
+            0,
+            0,
+        )
+    }
+
+    /// 读进程 `hp` 的退出码（返 `(返回码, 码)`）。
+    fn exit_code_of(hp: u32) -> (i64, i32) {
+        let mut code: i32 = 0;
+        let rc = svc4(
+            NR_PROCESS_GET_EXIT_CODE as u64,
+            hp as u64,
+            core::ptr::addr_of_mut!(code) as u64,
+            0,
+        );
+        (rc, code)
+    }
+
+    let tag = arg;
+    let freq = berry_hal_aarch64::timer::cntfrq();
+    // 让路：等开机验收链走完（REAPLB/REAPSMP 同款）——自标形的轮询与 K3 的忙
+    // 转不压还没走完的链。
+    let _ = wait_intent_chain(freq * REAPLB_WAIT_MS / 1000, REAPLB_WAIT_STEPS);
+
+    let (svc0, tick0, blk0) = berry_sched::kill_ckpt_counts();
+    let h0_base = berry_sched::kill_harvests(0);
+    let h1_base = berry_sched::kill_harvests(1);
+    let k1_base = berry_sched::kill_kicks(1);
+    let st_base = berry_sched::lb_stats().2;
+    if berry_sched::kill_pending_total() != 0 {
+        term_fail(b"pre", b"pending-not-zero-at-start");
+    }
+
+    // ── 内核任务自标六形：K1、K1b 系统调用返回边界（两种到达态）、K2a/K2b 阻塞入口
+    //    （两种锁类）、K3 tick、K5 自退链消费。────────────────────────────────────
+    const ENTRIES: [extern "C" fn(usize) -> !; 6] = [
+        task_term_k1,
+        task_term_k1b,
+        task_term_k2a,
+        task_term_k2b,
+        task_term_k3,
+        task_term_k5,
+    ];
+    const NAMES: [&[u8]; 6] = [b"K1", b"K1b", b"K2a", b"K2b", b"K3", b"K5"];
+    // 自标之后没有不阻塞的系统调用——不得经系统调用返回边界死。K3 除外：它不进系统
+    // 调用，但串口接收一类的中断出口也走同一个检查点，窗里来一发就经它死——那一枚
+    // 算死对了地方；K3 钉的是单核靴里不得经收割、不得等到片燃尽（见循环尾）。
+    const NO_SVC: [bool; 6] = [false, false, true, true, false, true];
+    // 自标之后没有阻塞调用——不得经阻塞入口死。
+    const NO_BLOCK: [bool; 6] = [true, true, false, false, true, true];
+    // 标记由自退链消费，四个计数都不动。
+    const SELF_EXIT: [bool; 6] = [false, false, false, false, false, true];
+    let mut kpass = 0usize;
+    // 六形各是从哪一个消费点走的（`s` 系统调用返回边界、`t` tick、`b` 阻塞入口、
+    // `h` 闲者收割）——只作证据。自标与下一步之间只隔几条指令，tick 恰落在那里、
+    // 或被更高优先级的任务抢去核（带标者不出选，它不会再上核）再被闲窗收割，都算
+    // 死对了地方，不算红。各形真正钉的是下面三条硬判据：没从那次调用里返回、
+    // 待办回零、恰消费一次。
+    let mut points = [b'-'; 6];
+    // K3 自标到死的毫秒数（判决行 `k3dt=`，只作证据）。
+    let mut k3dt_ms: u64 = 0;
+    for i in 0..6 {
+        TERM_K_FLAGGED[i].store(false, Release);
+        TERM_K_RETURNED[i].store(false, Release);
+        let (s0, t0, b0) = berry_sched::kill_ckpt_counts();
+        let hv0 = berry_sched::kill_harvests(0) + berry_sched::kill_harvests(1);
+        let se0 = berry_sched::kill_tick_at_expiry();
+        spawn_child(
+            ENTRIES[i],
+            tag,
+            if i == TERM_IDX_K3 { TERM_PRIO_K3 } else { TERM_PRIO_CHILD },
+        );
+        let flagged = wait_flagged(i);
+        // K3 压过驱动：自标之后驱动一直被压着，直到它死透才续行到这一行——这里读
+        // 的时刻就是它死的时刻（上下只差退出链的尾巴）。
+        let t_dead = berry_hal_aarch64::timer::cntvct();
+        let zero = wait_pending_zero();
+        // 再让一步：万一它还活着，这一步里它有机会从那次调用里返回。
+        term_sleep_ms(TERM_POLL_MS);
+        let returned = TERM_K_RETURNED[i].load(Acquire);
+        let (s1, t1, b1) = berry_sched::kill_ckpt_counts();
+        let got = (
+            s1 - s0,
+            t1 - t0,
+            b1 - b0,
+            (berry_sched::kill_harvests(0) + berry_sched::kill_harvests(1)) - hv0,
+        );
+        if !flagged {
+            term_fail(NAMES[i], b"child-not-flagged");
+        }
+        if returned {
+            term_fail(NAMES[i], b"child-returned-from-call");
+        }
+        if !zero {
+            term_fail(NAMES[i], b"pending-not-zero");
+        }
+        // 恰消费一次，且不可能是这个子任务自己走不到的哪个消费点（上面三张表）。
+        // K5 例外：它的标记由自退链消费，四个计数都不动——tick 恰好落在自标与那条
+        // 系统调用之间时才经检查点，至多一次。
+        let total = got.0 + got.1 + got.2 + got.3;
+        if (!SELF_EXIT[i] && total != 1) || (SELF_EXIT[i] && total > 1) {
+            term_fail(NAMES[i], b"consume-count");
+        }
+        if (NO_SVC[i] && got.0 != 0) || (NO_BLOCK[i] && got.2 != 0) {
+            term_fail(NAMES[i], b"consume-point");
+        }
+        if i == TERM_IDX_K3 {
+            let freq = berry_hal_aarch64::timer::cntfrq();
+            let dt = t_dead.wrapping_sub(TERM_K3_FLAG_AT.load(Relaxed));
+            k3dt_ms = dt / (freq / 1000);
+            // 「自死不等片燃尽」（单核靴里是硬判据）：K3 的片续成了四倍，它死的那一拍若
+            // 记在「片恰好燃尽」上，就是自死被挪进了片燃尽支——那一形下带标的当前者要
+            // 白跑到片尽，群杀方在内核里的等待跟着拖长。
+            if !berry_hal_aarch64::smp::par_enabled()
+                && berry_sched::kill_tick_at_expiry() != se0
+            {
+                term_fail(b"K3", b"died-at-slice-expiry");
+            }
+        }
+        if i == TERM_IDX_K2B {
+            // 睡眠钉代放的钉板：K2b 死在阻塞入口时带着一枚在册的睡眠钉（等
+            // 事件那一枚跨睡眠引用），自退链须代放。放掉了 = 事件对象只剩表槽
+            // 那一枚引用；漏放 = 多一枚永不归还的引用（对象永活）。
+            // SAFETY: `tag` 是启动期 `Box::leak` 常驻表的地址（驱动任务的实参，
+            // 见 `task_term_probe` 头注）；此刻没有别的执行流在用这张表。
+            let table = unsafe { &*(tag as *const crate::handle::HandleTable) };
+            let Ok((obj, _)) = table.get_raw(
+                TERM_K2B_H.load(Acquire),
+                crate::handle::ObjType::Event,
+                0,
+            ) else {
+                term_fail(b"K2b", b"event-handle-lookup");
+            };
+            if unsafe { (*obj.as_ptr()).refcount() } != 1 {
+                term_fail(b"K2b", b"sleep-pin-not-released");
+            }
+        }
+        points[i] = match (SELF_EXIT[i], got.0, got.1, got.2, got.3) {
+            (true, 0, 0, 0, 0) => b'x',
+            (_, 1, 0, 0, 0) => b's',
+            (_, 0, 1, 0, 0) => b't',
+            (_, 0, 0, 1, 0) => b'b',
+            (_, 0, 0, 0, 1) => b'h',
+            _ => b'?',
+        };
+        // K3 的消费点（单核靴里是硬判据）：带标的当前者须在 tick 的检查点里自己走。这里
+        // 只判 `h`（经收割）；其余字母上面的硬判据已经拦住（恰消费一次、不得经阻塞入口）。
+        // 撤掉 tick 里的这一处，它只剩片燃尽让点一条路——被换下核、再被收割（`h`）。两条
+        // 路都落在下一拍，时长分不出，消费点分得出。单核靴里没有跨核重调度的直切、也没有
+        // 严格更高者，带标的当前者离开核的路只剩 tick，这一判据因此是定的。双核靴里重
+        // 调度中断可以正当地先把带标的当前者换下核（出选排除它，换上的任务接着跑，它随
+        // 后被收割）——那一靴的消费点不定，只留证据。
+        if i == TERM_IDX_K3 && !berry_hal_aarch64::smp::par_enabled() && points[i] == b'h' {
+            term_fail(b"K3", b"harvested-not-checkpoint");
+        }
+        kpass += 1;
+    }
+
+    // 单核靴到这里为止（头注）：打自己的判决行退出。
+    if !berry_hal_aarch64::smp::par_enabled() {
+        let (svc1, tick1, blk1) = berry_sched::kill_ckpt_counts();
+        let h01 = berry_sched::kill_harvests(0) - h0_base;
+        berry_hal_aarch64::kern_lock::with_print_lock(|| {
+            berry_hal_aarch64::uart_puts(b"\nTERM ok k=");
+            berry_hal_aarch64::uart_put_dec(kpass as u64);
+            berry_hal_aarch64::uart_puts(b" 1cpu svc=");
+            berry_hal_aarch64::uart_put_dec((svc1 - svc0) as u64);
+            berry_hal_aarch64::uart_puts(b" tick=");
+            berry_hal_aarch64::uart_put_dec((tick1 - tick0) as u64);
+            berry_hal_aarch64::uart_puts(b" blk=");
+            berry_hal_aarch64::uart_put_dec((blk1 - blk0) as u64);
+            berry_hal_aarch64::uart_puts(b" h0=");
+            berry_hal_aarch64::uart_put_dec(h01 as u64);
+            berry_hal_aarch64::uart_puts(b" pts=");
+            berry_hal_aarch64::uart_puts(&points);
+            berry_hal_aarch64::uart_puts(b"\n");
+        });
+        berry_sched::exit_current()
+    }
+
+    // ── K4：对核收割。占位盒带冻结位（出选过滤——永不出选、偷取过滤也不取
+    //    无地址空间的盒），挂副核环、打标、发踢；副核须在闲窗把它收走。──────
+    TERM_K4_RAN.store(false, Release);
+    let k4: &mut berry_sched::Task = alloc::boxed::Box::leak(berry_sched::Task::new_kernel_with_as(
+        task_term_k4_dummy,
+        0,
+        b"termk4",
+        0,
+        0,
+    ));
+    k4.held_locks |= berry_sched::HELD_FROZEN;
+    let h1_before = berry_sched::kill_harvests(1);
+    let k1_before = berry_sched::kill_kicks(1);
+    let reaped1_before = berry_sched::reapq_len_reaped_cpu(1).1;
+    berry_hal_aarch64::kern_lock::klock_enter();
+    // SAFETY: boot 之后的运行期屏蔽窗；`k4` 是上一行 `Box::leak` 所出的独占盒
+    // （不在任何环或队列上）。挂副核环是测试在受控地破例（无表内核任务不跨核
+    // 运行是放置律④）：盒带冻结位永不出选，只等收割；标记与踢走生产同一函数。
+    unsafe {
+        berry_sched::rq_link_kt(1, k4 as *mut berry_sched::Task);
+        assert!(
+            berry_sched::kill_mark_kt(k4 as *mut berry_sched::Task, TERM_K4_CODE),
+            "term K4: 打标须首标成功"
+        );
+        berry_sched::kill_kick_kt(1);
+    }
+    berry_hal_aarch64::kern_lock::klock_exit();
+    let zero = wait_pending_zero();
+    // 再让一步才读收割计数：收割是先消费标记（全局待办数在这里回零）、后走收口、
+    // 最后才给收割计数加一——待办数刚回零就读，读到的是还没加的旧值（lockdep 内核
+    // 上收口慢，窗口大，12-05 实抓一次假红）。
+    term_sleep_ms(TERM_POLL_MS);
+    if TERM_K4_RAN.load(Acquire) {
+        term_fail(b"K4", b"box-ran");
+    }
+    if !zero {
+        term_fail(b"K4", b"not-harvested-by-cpu1");
+    }
+    if berry_sched::kill_harvests(1) != h1_before + 1 {
+        term_fail(b"K4", b"harvest-count");
+    }
+    if berry_sched::kill_kicks(1) != k1_before + 1 {
+        term_fail(b"K4", b"kick-count");
+    }
+    let mut drained = false;
+    for _ in 0..TERM_POLL_STEPS {
+        if berry_sched::reapq_len_reaped_cpu(1).1 >= reaped1_before + 1 {
+            drained = true;
+            break;
+        }
+        term_sleep_ms(TERM_POLL_MS);
+    }
+    if !drained {
+        term_fail(b"K4", b"not-drained-by-cpu1");
+    }
+
+    // ── S1：忙舰队群杀。root 加四个铺核忙线程，一秒后 terminate(90)。──────
+    let (hp, _hv, _hd) = fleet_spawn("T", 4, || {
+        storm_spawn_fleet("T", crate::user::user_lb_code(), 4, 0)
+    });
+    term_sleep_ms(TERM_SETTLE_MS);
+    let (s0, t0, b0) = berry_sched::kill_ckpt_counts();
+    let hv0 = berry_sched::kill_harvests(0) + berry_sched::kill_harvests(1);
+    let rc = svc4(NR_PROCESS_TERMINATE as u64, hp as u64, 90, 0);
+    if rc != 0 {
+        term_fail(
+            b"S1",
+            b"terminate-rc-not-zero",
+        );
+    }
+    // 返回面同步（延杀刀的合同）：terminate 一返进程就退了——立刻查得到首因码
+    // （预缺页自测第 38 行靠的就是这一条：对核线程在内核里等到死才返）。
+    let (rc, code) = exit_code_of(hp);
+    if rc != 0 || code != 90 {
+        term_fail(b"S1", b"exit-code-not-visible-on-return");
+    }
+    let rc = wait_terminated(hp);
+    if rc != 0 {
+        term_fail(
+            b"S1",
+            b"no-terminated",
+        );
+    }
+    let (rc, code) = exit_code_of(hp);
+    if rc != 0 || code != 90 {
+        term_fail(b"S1", b"exit-code");
+    }
+    if !wait_pending_zero() {
+        term_fail(b"S1", b"pending-not-zero");
+    }
+    term_sleep_ms(TERM_POLL_MS);
+    let (s1, t1, b1) = berry_sched::kill_ckpt_counts();
+    // 带标者不出选（出选律的延杀位）：窗内经 tick 死的至多一枚——标记那一刻
+    // 恰在副核上跑的那一个（发起群杀的驱动在 CPU0 上，CPU0 环上的写者都是
+    // Ready，本核臂当场摘杀，不走延杀；延杀踢的直切只作用在 CPU0，副核上那一
+    // 枚多数在下一拍自己死；偶有一窗零记 tick、多一枚收割——tick 里超时唤醒出口
+    // 的直切检查点排在自死之前，醒来的睡者若严格更高，会把不出选的当前者先换下
+    // 核，它随后走收割。留环的带标者不上核，只走收割；
+    // 带标者照常出选时是「一人一片」，留环几枚就是几记。
+    if t1 - t0 > 1 {
+        term_fail(b"S1", b"tick-deaths-unbounded");
+    }
+    let deferred = (s1 - s0) + (t1 - t0) + (b1 - b0)
+        + (berry_sched::kill_harvests(0) + berry_sched::kill_harvests(1) - hv0);
+    if deferred == 0 {
+        term_fail(
+            b"S1",
+            b"no-deferred-death",
+        );
+    }
+
+    // ── S2：冻结舰队群杀。先 suspend（全部线程置冻结位、留环），让带冻结位
+    //    的 Running 者烧完片、副核落 park，再 terminate(92)。冻结的 Ready 线程
+    //    出选过滤得到，只有闲窗收割够得着。──────────────────────────────────
+    let (hp2, _hv2, _hd2) = fleet_spawn("F", 4, || {
+        storm_spawn_fleet("F", crate::user::user_lb_code(), 4, 0)
+    });
+    term_sleep_ms(TERM_SETTLE_MS);
+    let mut tok: u32 = 0;
+    let rc = svc6(
+        NR_PROCESS_SUSPEND as u64,
+        hp2 as u64,
+        0,
+        core::ptr::addr_of_mut!(tok) as u64,
+        0,
+        0,
+        0,
+    );
+    if rc != 0 {
+        // 12-06 一趟 lockdep 探针靴红在这里（约四十分之一的靴）；返回码当时没留——
+        // 现在另起一行打出来，下次红就知道是忙、坏状态还是没数到。
+        term_fail_rc(b"S2", b"suspend-rc-not-zero", rc);
+    }
+    term_sleep_ms(TERM_SETTLE_MS);
+    let (s0, t0, b0) = berry_sched::kill_ckpt_counts();
+    let hv0 = berry_sched::kill_harvests(0) + berry_sched::kill_harvests(1);
+    let rc = svc4(NR_PROCESS_TERMINATE as u64, hp2 as u64, 92, 0);
+    if rc != 0 {
+        term_fail(b"S2", b"terminate-rc-not-zero");
+    }
+    let (rc, code) = exit_code_of(hp2);
+    if rc != 0 || code != 92 {
+        term_fail(b"S2", b"exit-code-not-visible-on-return");
+    }
+    let rc = wait_terminated(hp2);
+    if rc != 0 {
+        term_fail(
+            b"S2",
+            b"no-terminated",
+        );
+    }
+    let (rc, code) = exit_code_of(hp2);
+    if rc != 0 || code != 92 {
+        term_fail(b"S2", b"exit-code");
+    }
+    if !wait_pending_zero() {
+        term_fail(b"S2", b"pending-not-zero");
+    }
+    term_sleep_ms(TERM_POLL_MS);
+    let (s2, t2, b2) = berry_sched::kill_ckpt_counts();
+    let deferred2 = (s2 - s0) + (t2 - t0) + (b2 - b0)
+        + (berry_sched::kill_harvests(0) + berry_sched::kill_harvests(1) - hv0);
+    if deferred2 == 0 {
+        term_fail(b"S2", b"no-deferred-death");
+    }
+    // 令牌收掉：目标已退之后的 thaw 面不崩（ thaw 扫不到任务、对象仍被令牌钉着）。
+    let rc = svc4(NR_HANDLE_CLOSE as u64, tok as u64, 0, 0);
+    if rc != 0 {
+        term_fail(b"S2", b"close-token-rc-not-zero");
+    }
+
+    // ── S3：整进程退出（`process_exit`）。root 忙转约两秒后自己调
+    //    `process_exit(77)`——它当场走，对核上还在转的四个写者靠延杀；末线程必是
+    //    写者之一，进程退出码须仍是 77（process_exit 把自己的码传给延杀的兄弟——
+    //    旧口径给兄弟传 0，末线程落在对核时进程码就成了 0）。──────────────────
+    let (hp3, _hv3, _hd3) = fleet_spawn("X", 4, || {
+        storm_spawn_fleet("X", crate::user::user_termx_code(), 4, 1)
+    });
+    let (s0, t0, b0) = berry_sched::kill_ckpt_counts();
+    let hv0 = berry_sched::kill_harvests(0) + berry_sched::kill_harvests(1);
+    let rc = wait_terminated(hp3);
+    if rc != 0 {
+        term_fail(b"S3", b"no-terminated");
+    }
+    let (rc, code) = exit_code_of(hp3);
+    if rc != 0 || code != 77 {
+        term_fail(b"S3", b"exit-code");
+    }
+    if !wait_pending_zero() {
+        term_fail(b"S3", b"pending-not-zero");
+    }
+    term_sleep_ms(TERM_POLL_MS);
+    let (s3, t3, b3) = berry_sched::kill_ckpt_counts();
+    // 「带标者不出选」同 S1：发 process_exit 的 root 在自己的核上，对核上至多
+    // 一枚写者正在跑。
+    if t3 - t0 > 1 {
+        term_fail(b"S3", b"tick-deaths-unbounded");
+    }
+    let deferred3 = (s3 - s0) + (t3 - t0) + (b3 - b0)
+        + (berry_sched::kill_harvests(0) + berry_sched::kill_harvests(1) - hv0);
+    if deferred3 == 0 {
+        term_fail(b"S3", b"no-deferred-death");
+    }
+
+    // ── S4：让出舰队群杀。写者自旋约 300 微秒后 `thread_yield`、循环。这一形量两件：
+    //    ① 被标的让出者照样死光、进程正常退；② 忙核上的每拍收割——副核上另有同优先级
+    //    的常驻任务时，写者一让出就轮不到自己，标记那一刻它们全是 Ready、当前者不是
+    //    舰队的人（四趟实测走证 `yp=` 都是 0），四枚都由 tick 的每拍小批收走。让出臂
+    //    本身（正在跑的带标写者出选落空）在这一形里量不到，牙在 ktest TERMY（收尾）
+    //    与 TERMH 形一（兜底层）——那两处单核手搭，不靠时序。──────────────────────
+    let yp0 = berry_sched::yield_park_arms();
+    let (hp4, _hv4, _hd4) = fleet_spawn("Y", 4, || {
+        storm_spawn_fleet("Y", crate::user::user_termy_code(), 4, 1)
+    });
+    term_sleep_ms(TERM_SETTLE_MS);
+    let (s0, t0, b0) = berry_sched::kill_ckpt_counts();
+    let hv0 = berry_sched::kill_harvests(0) + berry_sched::kill_harvests(1);
+    let rc = svc4(NR_PROCESS_TERMINATE as u64, hp4 as u64, 93, 0);
+    if rc != 0 {
+        term_fail(b"S4", b"terminate-rc-not-zero");
+    }
+    let (rc, code) = exit_code_of(hp4);
+    if rc != 0 || code != 93 {
+        term_fail(b"S4", b"exit-code-not-visible-on-return");
+    }
+    let rc = wait_terminated(hp4);
+    if rc != 0 {
+        term_fail(b"S4", b"no-terminated");
+    }
+    if !wait_pending_zero() {
+        term_fail(b"S4", b"pending-not-zero");
+    }
+    term_sleep_ms(TERM_POLL_MS);
+    let (s4, t4, b4) = berry_sched::kill_ckpt_counts();
+    let deferred4 = (s4 - s0) + (t4 - t0) + (b4 - b0)
+        + (berry_sched::kill_harvests(0) + berry_sched::kill_harvests(1) - hv0);
+    if deferred4 == 0 {
+        term_fail(b"S4", b"no-deferred-death");
+    }
+    // 让出臂的走证（判决行 `yp=`，只作证据）：窗内让出落空而回 park 的次数。实测恒 0——
+    // 正在跑的写者被标之后先在下一拍的检查点里死，出选不落空（副核上另有常驻的可出选
+    // 者）。这一臂的牙在 ktest TERMY。
+    let yp = berry_sched::yield_park_arms().wrapping_sub(yp0);
+
+    // 无归属窗槽：两核都须空——窗关必清（`try_steal_one` 的清点在放本核锁之前）。
+    // 槽里留一枚陈旧指针，下一次群杀就会去标一块已经回收的盒。
+    if !berry_sched::steal_transit_empty_kt() {
+        term_fail(b"post", b"steal-transit-slot-not-empty");
+    }
+
+    // ── 判决行：四个计数是全程增量，只作证据（哪条消费点接过活）。──────────
+    let (svc, tick, blk) = berry_sched::kill_ckpt_counts();
+    let h0 = berry_sched::kill_harvests(0) - h0_base;
+    let h1 = berry_sched::kill_harvests(1) - h1_base;
+    let k1 = berry_sched::kill_kicks(1) - k1_base;
+    // 偷取事件的全程增量：只作证据（槽的清点只在本靴发生过偷取时才被走到）。
+    let st = berry_sched::lb_stats().2.wrapping_sub(st_base);
+    let d1 = deferred;
+    let d2 = deferred2;
+    let _ = TERM_K3_SPINS.load(Relaxed);
+    berry_hal_aarch64::kern_lock::with_print_lock(|| {
+        berry_hal_aarch64::uart_puts(b"\nTERM ok k=");
+        berry_hal_aarch64::uart_put_dec(kpass as u64);
+        berry_hal_aarch64::uart_puts(b" d1=");
+        berry_hal_aarch64::uart_put_dec(d1 as u64);
+        berry_hal_aarch64::uart_puts(b" d2=");
+        berry_hal_aarch64::uart_put_dec(d2 as u64);
+        berry_hal_aarch64::uart_puts(b" d3=");
+        berry_hal_aarch64::uart_put_dec(deferred3 as u64);
+        berry_hal_aarch64::uart_puts(b" d4=");
+        berry_hal_aarch64::uart_put_dec(deferred4 as u64);
+        berry_hal_aarch64::uart_puts(b" svc=");
+        berry_hal_aarch64::uart_put_dec((svc - svc0) as u64);
+        berry_hal_aarch64::uart_puts(b" tick=");
+        berry_hal_aarch64::uart_put_dec((tick - tick0) as u64);
+        berry_hal_aarch64::uart_puts(b" blk=");
+        berry_hal_aarch64::uart_put_dec((blk - blk0) as u64);
+        berry_hal_aarch64::uart_puts(b" h0=");
+        berry_hal_aarch64::uart_put_dec(h0 as u64);
+        berry_hal_aarch64::uart_puts(b" h1=");
+        berry_hal_aarch64::uart_put_dec(h1 as u64);
+        berry_hal_aarch64::uart_puts(b" k1=");
+        berry_hal_aarch64::uart_put_dec(k1 as u64);
+        berry_hal_aarch64::uart_puts(b" st=");
+        berry_hal_aarch64::uart_put_dec(st);
+        berry_hal_aarch64::uart_puts(b" k3dt=");
+        berry_hal_aarch64::uart_put_dec(k3dt_ms);
+        berry_hal_aarch64::uart_puts(b" yp=");
+        berry_hal_aarch64::uart_put_dec(yp);
+        berry_hal_aarch64::uart_puts(b" pts=");
+        berry_hal_aarch64::uart_puts(&points);
+        berry_hal_aarch64::uart_puts(b"\n");
+    });
+    berry_sched::exit_current()
 }
 
 /// 副核高半入口（S-2b，`docs/SMP-S2实施设计草案-v1.0.md` §2.3）：secondary_entry
@@ -6380,6 +9958,7 @@ pub unsafe extern "C" fn secondary_main() -> ! {
     unsafe {
         core::arch::asm!("msr daifset, #0xf", options(nostack, preserves_flags));
         berry_hal_aarch64::trap::init();
+        berry_hal_aarch64::uaccess::enable_pan();
         berry_hal_aarch64::gic::enable_cntv_this_core();
         // S-3a：本核 SGI_RESCHEDULE(1) banked 补使能——CPU0 init 的
         // `ICENABLER0=!0` 只禁了 CPU0 bank，但副核 bank 复位态不可假设，
@@ -6393,7 +9972,31 @@ pub unsafe extern "C" fn secondary_main() -> ! {
             berry_hal_aarch64::gic::SGI_TLB_SHOOTDOWN,
         );
     }
+    // REAPSMP 探针挂环（键开时）：把 CPU0 在 boot 屏蔽窗里造好的忙任务挂进本核环，park 环顶第一次 park_recheck 即把它派发到 CPU1 上。
+    // rq_insert_kt 的头注写的是 ktest 单核窗——此处的语境逐条满足它的契约。IRQ 屏蔽：上方 daifset #0xf 的窗未开，本核 tick 打不进来。地址稳定且不在任何环上：盒由 CPU0 以 Box::leak 所出，链接字段出生为 None，从未入队。同核串行：环结构只经 RQ1 锁窗改写，本窗持锁即与一切入队者（CPU0 经 place() 改道入本环、唤醒入环）串行；CURRENT 为空，持锁位记账空转，走物理取放。此刻 CPU0 仍在 boot 屏蔽窗里不调度（enable_irq 在 rust_main 尾），bring-up 之前的 spawn 经 place() 全落 CPU0 的环（参与门关着时 place() 恒返 0）。
+    // 入环不走 class 的 enqueue：vruntime 与 vdeadline 保持出生值 0——出选先比带（忙任务优先级 5 高于用户任务），这两个带内排序键不决定它的出选；四件账本由 link_back 照常入账。
+    // RQ1 锁取 try 形、循环到得手：对核只在 place() 改道入本环时短暂持它，得手即入环。
+    if REAPSMP_ON.load(core::sync::atomic::Ordering::Acquire) {
+        let busy = REAPSMP_BUSY.swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel);
+        if !busy.is_null() {
+            loop {
+                if let Some(phys) = berry_sched::try_rq_lock() {
+                    // SAFETY: busy 是 CPU0 以 Box::leak 所出的常驻任务盒——地址稳定、独占持有（唯一别名刚被 swap 取走）、不在任何环上；本核 IRQ 屏蔽窗内持 RQ1 锁。
+                    unsafe { berry_sched::rq_insert_kt(&mut *busy) };
+                    berry_sched::try_rq_unlock(phys);
+                    break;
+                }
+            }
+        }
+    }
     loop {
+        // 相 9 TLDUEL：对飞验证臂的副核入场点（park 环每 pass 固定位——此刻
+        // PSTATE.I=1、零锁持有：park_recheck 结构窗已闭或尚未开）。令牌消费
+        // 即清，防每 pass 重入；门未开时恒 false，生产面只多一次 Acquire 读。
+        if TLDUEL_REQ.load(core::sync::atomic::Ordering::Acquire) {
+            TLDUEL_REQ.store(false, core::sync::atomic::Ordering::Relaxed);
+            tlduel_sec_half();
+        }
         // S-3a tickless park 环（子案 §9.5 步 A）：派发收敛到 park_recheck
         //（CNTV 醒 eret 后到这——截止驱动醒口径）；武装策略按 gate 两态。
         // SAFETY: PSTATE.I=1（起手 DAIF 窗 / 上轮 disable_irq）；klock 自管。
@@ -6408,7 +10011,7 @@ pub unsafe extern "C" fn secondary_main() -> ! {
                 // SAFETY: 本核 CVAL 编程到 SLEEPQ 最近 deadline（绝对截止，
                 // 过期即醒由回环 expire 承接）；屏蔽窗内。
                 Some(d) => unsafe { berry_hal_aarch64::timer::arm_at(d) },
-                // SAFETY: CNTV IMASK=1（深 park——SLEEPQ 尽空无醒源，倒计仍
+                // SAFETY: 写 CNTV 系统寄存器（CVAL=u64::MAX + CTL 置 IMASK=1）——深 park，SLEEPQ 尽空无醒源，倒计仍
                 // 跑；后续就绪的钉本核任务暂由 S-3b 路由化前的边界注收口，
                 // 详函数头自续性实证段）。
                 None => unsafe { berry_hal_aarch64::timer::mask() },
@@ -6483,6 +10086,8 @@ extern "C" fn task_par_probe(arg: usize) -> ! {
                 berry_hal_aarch64::uart_put_dec(c0);
                 berry_hal_aarch64::uart_puts(b" c1=");
                 berry_hal_aarch64::uart_put_dec(c1);
+                // F0-3 观测字段（诊断尾，格式冻结面之后追加——不进 harness 消费）。
+                tlbshoot_obs_fields();
                 berry_hal_aarch64::uart_puts(b"\n");
             });
             berry_hal_aarch64::kern_lock::klock_exit();
@@ -6511,6 +10116,11 @@ extern "C" fn task_par_probe(arg: usize) -> ! {
                 berry_hal_aarch64::uart_put_dec(pre1);
                 berry_hal_aarch64::uart_puts(b" d1=");
                 berry_hal_aarch64::uart_put_dec(d1);
+                // F0-3 观测字段（诊断尾，同上——` d1=` 解析面之后追加）。
+                // 判读：相 2 上 `self=` 两数之和 ≥1 = 自解在自然负载下触发过；
+                // `duel=` 两数之和 ≥1 = 真对飞（双等）；两和皆 0 ≠ 接线坏，
+                // 只证明该 boot 没遇到对飞。
+                tlbshoot_obs_fields();
                 berry_hal_aarch64::uart_puts(b"\n");
             });
             berry_hal_aarch64::kern_lock::klock_exit();
@@ -6562,8 +10172,9 @@ const ALLOC_PROBE_NAME: &str = "opt/berry/alloc";
 const HT_PROBE_NAME: &str = "opt/berry/ht";
 
 /// storm fleet 写者线程数（S-5b 相 6/7 同构：root 家核 + N 写者
-/// spread=true → K=2 路由 CPU1——lb 4-burst/tlbs 同构）。
-const STORM_WRITER_N: usize = 4;
+/// spread=true，落核交给放置启发式——lb 4-burst 同构；PP 与 soakload 的调用在
+/// 舰队放置目标窗口内，写者恒落对核）。
+pub(crate) const STORM_WRITER_N: usize = 4;
 
 /// storm 每轮参与者总数 = root + `STORM_WRITER_N`（水位/终账分母）。
 const STORM_PARTICIPANTS: usize = 1 + STORM_WRITER_N;
@@ -6586,6 +10197,16 @@ const STORM_WIN_READY: usize = 0x98; // 相 7 二次放行形：就绪位（0x90
 /// 纪律——tools/smoke-smp.sh 相 8 段与本常量对读）。
 const PP_PROBE_NAME: &str = "opt/berry/pp";
 
+/// 相 9 TLDUEL 对飞自解确定性验证门控名（smoke-smp 相 9 专递：
+/// `-fw_cfg name=opt/berry/tlbduel,string=1`；ALLOC/HT/PP 同款「两侧对读
+/// 维护」纪律——tools/smoke-smp.sh 相 9 段与本常量对读）。
+const TLDUEL_PROBE_NAME: &str = "opt/berry/tlbduel";
+
+/// 相 10 PTCHURN 门控名（smoke-smp 相 10 专递：
+/// `-fw_cfg name=opt/berry/ptchurn,string=1`；同款「两侧对读维护」纪律——
+/// tools/smoke-smp.sh 相 10 段与本常量对读）。
+const PTCHURN_PROBE_NAME: &str = "opt/berry/ptchurn";
+
 /// PP 交替轮数（单进程双线程各计 N）。`PP ok a= b=` 行 = 各自 N=320，
 /// 与模板 asm movz #0x140（user.rs `__user_pp`）、smoke 相 8 a==b==320
 /// 断言三面钉同值——改此须三处同步。
@@ -6596,7 +10217,7 @@ const PP_ROUNDS: usize = 320;
 /// 对读维护」纪律——tools/soak-smp.sh 门控段与本常量对读）。
 const SOAKLOAD_PROBE_NAME: &str = "opt/berry/soakload";
 
-/// soakload 写者数（spread→CPU1 互抢轮转——宿主 sw1 严格递除断言的物理
+/// soakload 写者数（钉到对核互抢轮转——宿主 sw1 严格递除断言的物理
 /// 来源：单写者恒 Running 无抢占对象 → sw1 冻结；两写者 tick 轮转 ≈10Hz）。
 /// root（家核）另计 = 舰队共 1+N。满载谓词：写者恒 Runnable → CPU1 不
 /// idle → park1 停增；任一写者死 → CPU1 idle park 环 ≈10Hz 刷穿宿主帽。
@@ -6636,12 +10257,15 @@ fn lb_match(key: usize) -> bool {
 ///
 /// - **spread 混形 = 对齐已修订蓝图**（裁决二 + F-A1 修订 + place 终裁）：
 ///   「4 子结构性全落 rq0、偷取是唯一路径」旧叙事已被 F-A1 修订明文废除
-///   （K=2 算术与「全落 rq0」互斥），断言与路由形态**解耦**——直接路由与
+///   （两环等长起算时 K=2 算术与「全落 rq0」互斥；两环倒挂时另说，见下），
+///   断言与路由形态**解耦**——直接路由与
 ///   偷取**同格合格**。首版实现误钉 process_start（spread=false），run7
 ///   （rootfs 形态）/run8（bare 验收形态）双实证：单发 FIFO 头偷取在常驻
 ///   矩阵噪声下**结构性到不了子**（st1=1 偷走最老常驻者后迁移粘性占用
 ///   CPU1，rq1 永不清空、探测停摆——c1=0 恒红，非竞速）。改 thread_start
-///   后 4-burst K=2 算术保底第 3 线程直路 rq1 + SGI 醒 park_recheck 派发
+///   后两环常态（本核更长）下 4-burst 的第 3 个线程经 K=2 判据直路 rq1 +
+///   SGI 醒 park_recheck 派发（K=2 读两环长度，不是保底——两环倒挂时整批
+///   留本核，雷册 §A177）
 ///   ——c1 见证「子任务在副核跑」的 G2 均衡性质本身；偷取（F-E2 过滤
 ///   `ttbr0!=0` 含线程）仍是第二路径，st1 留诊断（裁决二降格）。
 /// - **计算线程 = spread 正典类**（place 终裁：thread_start 同进程计算
@@ -6756,8 +10380,9 @@ extern "C" fn task_lb_master(arg: usize) -> ! {
         "lb: process_start[root]"
     );
     // 4 计算线程：0x34 thread_create + 0x35 thread_start(th, entry, sp,
-    // arg=0——svc6 显式清尾参)。thread_start → spread=true → place K=2
-    // 深度失衡路由（4-burst 算术保底第 3 线程直路 rq1 + SGI 醒 park 环）。
+    // arg=0——svc6 显式清尾参)。thread_start → spread=true → place 的 K=2
+    // 深度失衡路由（两环常态下第 3 个线程直路 rq1 + SGI 醒 park 环；K=2 读两环
+    // 长度，不是保底——见 `task_lb_master` 头注）。
     // 栈带自页顶向下 256B/线程（自旋不压栈——纯隔离垫；sp 16 对齐）。
     for i in 0..LB_CHILD_N {
         assert_eq!(
@@ -6842,6 +10467,256 @@ extern "C" fn task_lb_master(arg: usize) -> ! {
     berry_sched::exit_current()
 }
 
+// ---- 审计刀 K1/K2：entrychk 门控探针（boot 门控块见 main 尾段）----
+
+/// entrychk gate 的 fw_cfg 具名项名（K1 崩溃退出码 / K2 入口寄存器的 EL0
+/// 真路径验收门；LB_PROBE_NAME 同款「两侧对读维护」纪律——tools/fwcfg-keys.toml
+/// 在册）。在位才 spawn [`task_entrychk`]，缺席 = run/smoke 零输出零扰动，
+/// EFI 路天然缺席。**必须与 `opt/berry/demo-face=off` 同靴**：样本一会多杀
+/// 一个 EL0 任务（计入 user_kills），demo-face 在时 G1.5 watchdog 的杀数
+/// 断言（kills > 1 即 panic）必停机。
+const ENTRYCHK_PROBE_NAME: &str = "opt/berry/entrychk";
+
+/// K1 样本入口 VA：未映射（process_create 出生的地址空间只有 vDSO 一页），
+/// 首条取指即 I-abort(lower) → `user_fault_exit`。
+const ENTRYCHK_FAULT_ENTRY: u64 = 0x4000_0000;
+
+/// K2 样本几何（与 user.rs `__user_regchk` 模板三面钉）：两页 VMO 映到
+/// [0x1000, 0x3000)（页 0 代码、页 1 栈兼暂存），sp0 = 映射顶；暂存区
+/// [`ENTRYCHK_REG_SAVED_LEN`] 字节 = 20 个寄存器原值（下标 = 寄存器号，x30
+/// 记 19）落在栈顶之下 ↔ VMO 偏移 [`ENTRYCHK_REG_SAVED_OFF`]。
+const ENTRYCHK_REG_ENTRY: u64 = 0x1000;
+const ENTRYCHK_REG_SP: u64 = 0x3000;
+const ENTRYCHK_REG_SAVED_OFF: usize = 0x1F60;
+const ENTRYCHK_REG_SAVED_LEN: usize = 0xA0;
+
+/// K5 读样本的回传位（与模板第二笔三面钉）：vDSO 页头（magic 与 CNTFRQ
+/// 共 16 字节）经 vmo_write 写进 VMO 页 0 代码之后的空白段。
+const ENTRYCHK_VDSO_OFF: usize = 0x100;
+const ENTRYCHK_VDSO_LEN: usize = 16;
+
+/// 等子进程 TERMINATED 的帽（guest 侧 ns）：两样本各一次——TCG 半速 +
+/// 常驻 prio 0 轮转余量；超帽即断言 panic（fail loud）。
+const ENTRYCHK_WAIT_NS: u64 = 60 * 1_000_000_000;
+
+/// entrychk 私助：等进程 TERMINATED 并读回退出码（u32 原值，调用方按 i32
+/// 解释）。wait 不需权利位；帽 = now + [`ENTRYCHK_WAIT_NS`]，超帽/错路即
+/// 断言 panic。
+fn entrychk_reap(hp: u32, tag: &str) -> u32 {
+    use crate::abi_gen::{NR_CLOCK_READ, NR_OBJECT_WAIT_ONE, NR_PROCESS_GET_EXIT_CODE,
+                         SIGNAL_TERMINATED};
+    let (mut now, mut obs, mut code) = (0u64, 0u64, 0u32);
+    assert_eq!(
+        svc4(NR_CLOCK_READ as u64, 0, core::ptr::addr_of_mut!(now) as u64, 0),
+        0,
+        "entrychk: {tag} clock_read"
+    );
+    assert_eq!(
+        svc6(
+            NR_OBJECT_WAIT_ONE as u64, hp as u64, SIGNAL_TERMINATED,
+            now + ENTRYCHK_WAIT_NS, core::ptr::addr_of_mut!(obs) as u64, 0, 0,
+        ),
+        0,
+        "entrychk: {tag} wait TERMINATED（60s 帽内未退出——样本未被调度或杀链/退出链断）"
+    );
+    assert!(
+        obs & SIGNAL_TERMINATED != 0,
+        "entrychk: {tag} wait 醒因须含 TERMINATED（obs={:#x}）",
+        obs
+    );
+    assert_eq!(
+        svc4(NR_PROCESS_GET_EXIT_CODE as u64, hp as u64, core::ptr::addr_of_mut!(code) as u64, 0),
+        0,
+        "entrychk: {tag} process_get_exit_code"
+    );
+    code
+}
+
+/// entrychk 探针（prio 8，私有表 A45）：ktest 盖不到的三把刀的 EL0 真路径
+/// 断言——ktest 在 `berry_sched::init` 之前跑（`process_start` 成功路径会
+/// spawn），入口寄存器也只有在 EL0 入口才观测得到。svc 链全真（非直调
+/// handler——[`svc4`]/[`svc6`] 封装，lb_master 同款），断言失败即 panic
+/// （`KERNEL PANIC` 带 `at kernel/src/main.rs:<行>`）：
+///
+/// - **样本一（K1 崩溃退出码）**：process_create + thread_create +
+///   process_start(entry = 未映射 VA, bootstrap=0) → 首条取指 I-abort →
+///   `user_fault_exit` → wait TERMINATED → `process_get_exit_code` 须等于
+///   [`berry_sched::FAULT_EXIT_CODE`]。
+/// - **样本二（K2 入口寄存器）**：[`user::user_regchk_code`] 灌两页 VMO、
+///   `vmar_map` 到 [0x1000, 0x3000)，VMO 句柄的 TRANSFER 别名作 bootstrap、
+///   带 TLS 四元组 process_start → wait TERMINATED → 退出码 0 + `vmo_read`
+///   读回暂存区：x6..x18 与 x30 全零、x2..x5 == TLS 四元组、x0 非 0（模板
+///   以 x0 句柄写成一次 vmo_write，写成功本身即证 x0 原样）。
+/// - **样本三（K5 读准入，样本二同进程内）**：模板第二笔以 vDSO 数据页
+///   （EL0 只读页，`AP = 11`）为源缓冲再调一次 `vmo_write`——旧读律下
+///   内核代 EL0 读该页被拒，新读律放行；`vmo_read` 读回须等于 vDSO 页头。
+///
+/// 三样本毕打 `ENTRYCHK ok n=3` 后 [`berry_sched::exit_current`]。句柄有意
+/// 不关（lb_master 同款：pinned==0 退出直通不 drain 私有表；映射中 VMO 的
+/// 销毁性 close 本就 -EBUSY）。arg 无用——本任务不直取表，句柄全经 svc
+/// 链落表（caller_table 经 current_tag 解析）。
+extern "C" fn task_entrychk(_arg: usize) -> ! {
+    use crate::abi_gen::{
+        NR_HANDLE_DUPLICATE, NR_PROCESS_CREATE, NR_PROCESS_START, NR_THREAD_CREATE, NR_VMAR_MAP,
+        NR_VMO_COMMIT, NR_VMO_CREATE, NR_VMO_READ, NR_VMO_WRITE, RIGHT_READ, RIGHT_WRITE,
+        RIGHTS_SAME,
+    };
+    // 出参槽（本任务内核栈——svc el1 分支直拷，lb_master 同款）。
+    let (mut hp, mut hv, mut hth) = (0u32, 0u32, 0u32);
+    // ---- 样本一（K1 崩溃退出码）：首条取指即死的进程，退出码须为负故障码 ----
+    assert_eq!(
+        svc6(
+            NR_PROCESS_CREATE as u64, 0, 0,
+            core::ptr::addr_of_mut!(hp) as u64, core::ptr::addr_of_mut!(hv) as u64, 0, 0,
+        ),
+        0,
+        "entrychk: K1 process_create"
+    );
+    assert_eq!(
+        svc4(NR_THREAD_CREATE as u64, hp as u64, 0, core::ptr::addr_of_mut!(hth) as u64),
+        0,
+        "entrychk: K1 thread_create"
+    );
+    // sp 仅过非 0/16 对齐门（首条取指即死，栈永不触及）。
+    assert_eq!(
+        svc6(NR_PROCESS_START as u64, hp as u64, hth as u64, ENTRYCHK_FAULT_ENTRY, 0x4000, 0, 0),
+        0,
+        "entrychk: K1 process_start（entry = 未映射 VA，bootstrap = 0）"
+    );
+    let exit1 = entrychk_reap(hp, "K1");
+    assert_eq!(
+        exit1 as i32,
+        berry_sched::FAULT_EXIT_CODE,
+        "entrychk: K1 崩溃退出码须为 FAULT_EXIT_CODE，实得 {}",
+        exit1 as i32
+    );
+    // ---- 样本二（K2 入口寄存器）：入口原值经 VMO 回传，内核读回断言 ----
+    let (mut hp2, mut hv2, mut hth2, mut hvmo, mut hboot) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    let tmpl = crate::user::user_regchk_code();
+    assert!(
+        tmpl.len() <= ENTRYCHK_VDSO_OFF,
+        "entrychk: K5 模板长度 {} 越过回传位 {:#x}",
+        tmpl.len(),
+        ENTRYCHK_VDSO_OFF
+    );
+    assert_eq!(
+        svc6(
+            NR_PROCESS_CREATE as u64, 0, 0,
+            core::ptr::addr_of_mut!(hp2) as u64, core::ptr::addr_of_mut!(hv2) as u64, 0, 0,
+        ),
+        0,
+        "entrychk: K2 process_create"
+    );
+    assert_eq!(
+        svc4(NR_VMO_CREATE as u64, 0x2000, 0, core::ptr::addr_of_mut!(hvmo) as u64),
+        0,
+        "entrychk: K2 vmo_create（2 页：页 0 代码、页 1 栈兼暂存）"
+    );
+    assert_eq!(svc4(NR_VMO_COMMIT as u64, hvmo as u64, 0, 0x2000), 0, "entrychk: K2 vmo_commit");
+    assert_eq!(
+        svc6(
+            NR_VMO_WRITE as u64, hvmo as u64, tmpl.as_ptr() as u64, 0,
+            tmpl.len() as u64, 0, 0,
+        ),
+        0,
+        "entrychk: K2 vmo_write（灌模板）"
+    );
+    let mut vaddr: u64 = ENTRYCHK_REG_ENTRY;
+    assert_eq!(
+        svc6(
+            NR_VMAR_MAP as u64, hv2 as u64, hvmo as u64, 0,
+            core::ptr::addr_of_mut!(vaddr) as u64, 0x2000,
+            (RIGHT_READ | RIGHT_WRITE) as u64,
+        ),
+        0,
+        "entrychk: K2 vmar_map"
+    );
+    assert_eq!(vaddr, ENTRYCHK_REG_ENTRY, "entrychk: K2 vmar_map 实际 VA 偏离请求（{:#x}）", vaddr);
+    assert_eq!(
+        svc4(NR_THREAD_CREATE as u64, hp2 as u64, 0, core::ptr::addr_of_mut!(hth2) as u64),
+        0,
+        "entrychk: K2 thread_create"
+    );
+    // bootstrap = VMO 句柄的 TRANSFER 别名（K4 门正例：迁移前验 RIGHT_TRANSFER；
+    // 原件自留——bootstrap 迁走后读回暂存区靠它）。
+    assert_eq!(
+        svc4(NR_HANDLE_DUPLICATE as u64, hvmo as u64, RIGHTS_SAME, core::ptr::addr_of_mut!(hboot) as u64),
+        0,
+        "entrychk: K2 handle_duplicate（bootstrap 别名）"
+    );
+    assert_ne!(hboot, 0, "entrychk: K2 bootstrap 别名须回填");
+    // TLS 四元组：四值互异且非零（x2..x5 互换/漏传即假绿不得过）。
+    let tls: [u64; 4] = [0x2000, 0x18, 0x20, 0x8];
+    assert_eq!(
+        svc6(
+            NR_PROCESS_START as u64, hp2 as u64, hth2 as u64, ENTRYCHK_REG_ENTRY, ENTRYCHK_REG_SP,
+            hboot as u64, tls.as_ptr() as u64,
+        ),
+        0,
+        "entrychk: K2 process_start（bootstrap = VMO 别名，tls_desc 在位）"
+    );
+    let exit2 = entrychk_reap(hp2, "K2");
+    assert_eq!(
+        exit2,
+        0,
+        "entrychk: K2 退出码须 0（非 0 = 模板内 vmo_write 失败，值为负 errno），实得 {}",
+        exit2 as i32
+    );
+    let mut regs = [0u64; ENTRYCHK_REG_SAVED_LEN / 8];
+    assert_eq!(
+        svc6(
+            NR_VMO_READ as u64, hvmo as u64, regs.as_mut_ptr() as u64,
+            ENTRYCHK_REG_SAVED_OFF as u64, ENTRYCHK_REG_SAVED_LEN as u64, 0, 0,
+        ),
+        0,
+        "entrychk: K2 vmo_read（暂存区）"
+    );
+    assert_ne!(regs[0], 0, "entrychk: K2 入口 x0（bootstrap 句柄）须非 0");
+    for i in 6..19 {
+        assert!(
+            regs[i] == 0,
+            "entrychk: K2 入口 x{i} 须 0（trampoline eret 前清零），实得 {:#x}",
+            regs[i]
+        );
+    }
+    assert!(regs[19] == 0, "entrychk: K2 入口 x30 须 0，实得 {:#x}", regs[19]);
+    assert!(
+        regs[2..6] == tls,
+        "entrychk: K2 入口 x2..x5 须等于 TLS 四元组 {:x?}，实得 {:x?}",
+        tls,
+        &regs[2..6]
+    );
+    // ---- 样本三（K5 读准入，样本二同进程内）：模板第二笔以 vDSO 数据页
+    //（EL0 只读页，AP=11）为源缓冲经 vmo_write 回传页头——旧读律下内核代
+    // EL0 读该页被拒（退出码即 -14），新读律放行。读回须等于 vDSO 页头。----
+    let mut head = [0u64; ENTRYCHK_VDSO_LEN / 8];
+    assert_eq!(
+        svc6(
+            NR_VMO_READ as u64, hvmo as u64, head.as_mut_ptr() as u64,
+            ENTRYCHK_VDSO_OFF as u64, ENTRYCHK_VDSO_LEN as u64, 0, 0,
+        ),
+        0,
+        "entrychk: K5 vmo_read（vDSO 页头回传）"
+    );
+    assert_eq!(
+        head[0],
+        berry_vdsoface::VDSO_MAGIC,
+        "entrychk: K5 回传首字须为 vDSO magic，实得 {:#x}",
+        head[0]
+    );
+    assert_eq!(
+        head[1],
+        berry_hal_aarch64::timer::cntfrq(),
+        "entrychk: K5 回传次字须为 CNTFRQ，实得 {}",
+        head[1]
+    );
+    // 三样本全过：标记行（n = 样本数，与自证行 `entrychk gate on` 对读）。
+    berry_hal_aarch64::kern_lock::with_print_lock(|| {
+        berry_hal_aarch64::uart_puts(b"ENTRYCHK ok n=3\n");
+    });
+    berry_sched::exit_current()
+}
+
 /// S-4 4-3 相 4（smoke-smp `asidroll` 门）：ASID 回卷 quiesce 验收。
 /// 四步：①[`aspace::asid_force_near_roll`] 快进；②[`aspace::alloc_asid`]
 /// 真回卷（锁内代数 bump + 锁外武装——本核全量失效 + 广播置闩，不等待）；
@@ -6867,6 +10742,9 @@ extern "C" fn task_asid_roll(_arg: usize) -> ! {
     berry_hal_aarch64::kern_lock::with_print_lock(|| {
         berry_hal_aarch64::uart_puts(b"ASIDR ok n=");
         berry_hal_aarch64::uart_put_dec(n as u64);
+        // F0-3 观测字段（阴性对照：本相单任务在 CPU0 循环广播、CPU1 走 IRQ
+        // 收端路——`self=` 应为 0,0；非零即有预期外的对飞源混入）。
+        tlbshoot_obs_fields();
         berry_hal_aarch64::uart_puts(b"\n");
     });
     berry_sched::exit_current()
@@ -6912,7 +10790,7 @@ fn tlbs_spawn_fleet(tag: &str) -> (u32, u32, u32) {
         NR_PROCESS_CREATE, NR_PROCESS_START, NR_THREAD_CREATE, NR_THREAD_START,
         NR_VMAR_MAP, NR_VMO_COMMIT, NR_VMO_CREATE, NR_VMO_WRITE, RIGHT_READ, RIGHT_WRITE,
     };
-    use crate::user::{user_tlbc_code, TLBS_DATA_VA, USER_CODE_VA};
+    use crate::user::{user_tlbc_code, TLBS_DATA_VA, TLBS_PAGE1_OFF, USER_CODE_VA};
     let code = user_tlbc_code();
     let (mut hp, mut hv, mut hc) = (0u32, 0u32, 0u32);
     let (mut hd0, mut hd1, mut hth_root) = (0u32, 0u32, 0u32);
@@ -6998,7 +10876,7 @@ fn tlbs_spawn_fleet(tag: &str) -> (u32, u32, u32) {
     );
     assert_eq!(svc4(NR_VMO_COMMIT as u64, hd1 as u64, 0, 0x1000), 0,
                "tlbs{}: vmo_commit[page1]", tag);
-    vaddr = (TLBS_DATA_VA + 0x1000) as u64;
+    vaddr = (TLBS_DATA_VA + TLBS_PAGE1_OFF) as u64;
     assert_eq!(
         svc6(
             NR_VMAR_MAP as u64, hv as u64, hd1 as u64, 0,
@@ -7009,11 +10887,13 @@ fn tlbs_spawn_fleet(tag: &str) -> (u32, u32, u32) {
         "tlbs{}: vmar_map[page1]",
         tag
     );
-    assert_eq!(vaddr as usize, TLBS_DATA_VA + 0x1000,
+    assert_eq!(vaddr as usize, TLBS_DATA_VA + TLBS_PAGE1_OFF,
                "tlbs{}: page1 VA 偏离请求", tag);
-    // root（spread=false 恒家核）+ 写者（thread_start spread=true → K=2
-    // 路由 CPU1——lb 4-burst 同构）。sp = page1 顶内错落（asm 不压栈——
-    // 纯合法垫；page1 恒映射，永不随 page0 unmap 撤）。
+    // root（spread=false 恒家核）+ 写者（thread_start spread=true）。写者的
+    // 目标核由调用方置位的舰队放置目标钉在对核（`fleet_spawn`）——canary 量的
+    // 是跨核失效，写者落在对核是前置条件；放置启发式读两环长度，留下的任务堆
+    // 到对核、本核环又短的时候整批写者会全落本核（雷册 §A177）。sp = page1 顶
+    // 内错落（asm 不压栈——纯合法垫；page1 恒映射，永不随 page0 unmap 撤）。
     assert_eq!(
         svc4(
             NR_THREAD_CREATE as u64, hp as u64, 0,
@@ -7070,8 +10950,8 @@ enum TlbsFree {
 }
 
 /// tlbs 单轮 canary 五步（增量口径——槽 hits 跨轮累计不打清零，断言全用
-/// Δ）：①舰队 spawn；②warm 栅障（Δslot1 == P + Δwarm[1]≥1 跨核路由
-/// 结构断言）；③unmap page0（整方法 PT 锁 + 本核 tlbi_aside1(进程 ASID)
+/// Δ）：①舰队 spawn；②warm 栅障（Δslot1 == P + Δwarm[1]≥1——写者落对核由
+/// 舰队放置目标构造，这条断言量的是采纳后的结果）；③unmap page0（整方法 PT 锁 + 本核 tlbi_aside1(进程 ASID)
 /// + SGI #2 广播即发，SVC dispatch 尾零锁等回执——svc 返回即全核失效毕）
 /// + 还帧（按 `how`）+ 复用（新 vmo_create+commit 吸收还帧，**不回 map
 /// 同 VA**——回 map 则 canary 写命中新映射不 fault）；④放行 flag（page1
@@ -7098,7 +10978,9 @@ fn tlbs_round(arg: usize, tag: &str, how: TlbsFree, budget: u64) {
     // 命中先于 thread_exit）、槽跨轮常驻累计，Δ 口径不变。
     let w_base = hits(1);
     let w1_base = berry_hal_aarch64::trap::canary_hits(1, 1);
-    let (hv, hd0, hd1) = tlbs_spawn_fleet(tag);
+    // 舰队起法的断言标签沿用本相的 `tlbs{tag}` 前缀。
+    let fleet_tag = if tag == "A" { "tlbsA" } else { "tlbsB" };
+    let (hv, hd0, hd1) = fleet_spawn(fleet_tag, TLBS_WRITER_N, || tlbs_spawn_fleet(tag));
     // ② warm 栅障：Δslot1 == P（每参与者必经 warm str×4 → probe fault 才
     // 入风暴环，Δ到位 ⟺ 本轮 P 份旧映射 TLB 驻留毕）。
     tlbs_poll(arg, w_base + TLBS_PARTICIPANTS, 1, budget);
@@ -7112,7 +10994,7 @@ fn tlbs_round(arg: usize, tag: &str, how: TlbsFree, budget: u64) {
     );
     assert!(
         berry_hal_aarch64::trap::canary_hits(1, 1) > w1_base,
-        "tlbs{}: 本轮写者全落 CPU0（Δwarm[1]=0）——K=2 路由结构性意外，查 place/park 面",
+        "tlbs{}: 本轮写者全落 CPU0（Δwarm[1]=0）——舰队放置目标是对核，查放置目标与偷回面",
         tag
     );
     {
@@ -7238,7 +11120,7 @@ fn tlbs_round(arg: usize, tag: &str, how: TlbsFree, budget: u64) {
 /// canary 五步 × 双轮（SMP-S4 草案 §2 4-4 冻结规格「decommit 与 Drop 双
 /// 构造」；§5.1 变异标定兼任答案）：round A 还帧 = vmo_decommit / round B
 /// 还帧 = handle_close→Drop（与生产 teardown 同机制）。每轮 5 参与者
-/// （root spread=false 家核 + 4 写者 spread=true → K=2 路由 CPU1），warm
+/// （root spread=false 家核 + 4 写者，舰队放置目标钉到对核），warm
 /// str 旧 VA 驻留 TLB → probe fault 汇报（slot1）→ SVC 风暴轮询（每迭代
 /// 一次 clock_read = 对核满载荷 SVC 中发 shootdown——P0 死锁环钉进可断言
 /// 面）→ unmap+广播+还帧+复用（不回 map 同 VA）→ 放行 flag → 写旧 VA
@@ -7249,11 +11131,13 @@ fn tlbs_round(arg: usize, tag: &str, how: TlbsFree, budget: u64) {
 /// 后 exit_current。
 extern "C" fn task_tlbs(arg: usize) -> ! {
     use crate::user::TLBS_DATA_VA;
+    // 先等 boot 演示面的 ai_demo 收尾再起舰队（时敏断言不得与满载荷舰队同场）。
+    wait_ai_demo_done(arg, TLBS_EV_BIT, b"tlbs");
     // canary 槽双核双槽武装（幂等——双轮同 VA；远程 arm：master CPU0 写、
-    // 故障核消费。probe = base+0x2_0000，与模板 movz 单源）。
+    // 故障核消费。probe = base + `TLBS_PROBE_OFF`，与模板 movz 单源）。
     for cpu in 0..berry_hal_aarch64::trap::CANARY_CPUS {
         berry_hal_aarch64::trap::canary_arm(cpu, 0, TLBS_DATA_VA); // slot0：写点
-        berry_hal_aarch64::trap::canary_arm(cpu, 1, TLBS_DATA_VA + 0x2_0000); // slot1：probe
+        berry_hal_aarch64::trap::canary_arm(cpu, 1, TLBS_DATA_VA + crate::user::TLBS_PROBE_OFF); // slot1：probe
     }
     let budget = 8 * berry_hal_aarch64::timer::cntfrq();
     tlbs_round(arg, "A", TlbsFree::Decommit, budget);
@@ -7266,9 +11150,47 @@ extern "C" fn task_tlbs(arg: usize) -> ! {
     berry_hal_aarch64::kern_lock::with_print_lock(|| {
         berry_hal_aarch64::uart_puts(b"TLBS ok n=");
         berry_hal_aarch64::uart_put_dec(n as u64);
+        // F0-3 观测字段（阴性对照：本相单发送者——master 独占 unmap，写者在
+        // CPU1 只做 clock_read 与 canary、不广播——`self=` 应为 0,0）。
+        tlbshoot_obs_fields();
         berry_hal_aarch64::uart_puts(b"\n");
     });
     berry_sched::exit_current()
+}
+
+/// 门控压测 master 起舰队前先等 boot 演示面的 ai_demo 收尾。ai_demo 的两条断言
+///（注入后 bench RT 噪声底、注入探针的 clamp 观测）是时敏断言；舰队写者 prio 0
+/// 满载荷自旋，与它同场即把它们搅红——TLBS 数据页迁址后相 5 首次可达时实抓
+///（门控双核靴十三靴五次）。等法 = 哑 Event 超时节拍轮询（`ev_bit` 是该 master
+/// 的哑用户位，永不置位，唯一醒因 Timeout）；帽 60 秒（与 ALLOC 沉降帽同量级——TCG 下
+/// 客机钟就是墙钟，慢宿主上 ai_demo 收尾本身就要几十秒），到帽打一行再照常起舰队
+///（`tag` 是 master 名——随后的时敏断言若红，先看有没有这一行）；ai_demo 没被 spawn
+/// 的靴（s5c 探针 g1/g2 验证模式）直接放行。
+fn wait_ai_demo_done(arg: usize, ev_bit: u64, tag: &[u8]) {
+    use berry_sched::WakeReason;
+    if !AI_DEMO_ON.load(core::sync::atomic::Ordering::Acquire)
+        || AI_DEMO_DONE.load(core::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    let step = berry_hal_aarch64::timer::cntfrq() / 20;
+    let cap = 60 * berry_hal_aarch64::timer::cntfrq();
+    let t0 = berry_hal_aarch64::timer::cntvct();
+    while !AI_DEMO_DONE.load(core::sync::atomic::Ordering::Acquire) {
+        if berry_hal_aarch64::timer::cntvct().wrapping_sub(t0) > cap {
+            berry_hal_aarch64::kern_lock::with_print_lock(|| {
+                berry_hal_aarch64::uart_puts(b"storm: ai_demo not done within 60s, fleet=");
+                berry_hal_aarch64::uart_puts(tag);
+                berry_hal_aarch64::uart_puts(b" starts anyway\n");
+            });
+            return;
+        }
+        berry_hal_aarch64::kern_lock::klock_enter();
+        let deadline = berry_hal_aarch64::timer::cntvct() + step;
+        let r = berry_sched::block_current(arg, ev_bit, deadline);
+        berry_hal_aarch64::kern_lock::klock_exit();
+        assert!(r == WakeReason::Timeout, "storm: 等 ai_demo 收尾的醒因非 Timeout");
+    }
 }
 
 // ---- S-5b 相 6/7：storm fleet（ALLOC churn / HT 风暴双核 EL0 压测）----
@@ -7301,15 +11223,64 @@ const LAT_EV_BIT: u64 = 1 << 48;
 /// clear 消费（§A61 清位纪律）——下轮 wait 前 Event 态恒零，恒真睡不 poll。
 pub(crate) const LAT_SGI_BIT: u64 = 1 << 49;
 
+/// 置位期间起舰队并数两头的采纳数：返回（`spawn` 的结果，目标核上的采纳数，master 所在核上的
+/// 采纳数）。目标 = master 的对核（master 是无表内核任务，恒 CPU0）。读数在置位前、判读在清除后，
+/// 两头都读，只数从 master 所在核发起的放置——对核上的采纳不少于该落对核的任务数（place() 读到了
+/// 目标），本核上的采纳为零（目标没写成自己所在核；只读目标核一头时这一差错会跟着错过去）。`spawn` 里起
+/// root 与写者：root 不可铺核，在
+/// place() 的早退里回家核，不计采纳。判读与失败出口归调用方：main.rs 的 master 走 [`fleet_spawn`]，
+/// ktest.rs 的臂（PTCHURN）走它自己的响亮失败行。`spawn` 里 panic 时目标留在置位——那一靴本来就红，
+/// 各门控相各是独立的一靴。
+pub(crate) fn fleet_spawn_counted<R>(spawn: impl FnOnce() -> R) -> (R, usize, usize) {
+    // 目标 = master 的对核（master 是无表内核任务，恒 CPU0）。
+    let master_cpu = berry_hal_aarch64::smp::cpu_id();
+    let fleet_cpu = 1 - master_cpu;
+    let fleet_hits0 = berry_sched::fleet_hits(master_cpu, fleet_cpu);
+    let master_hits0 = berry_sched::fleet_hits(master_cpu, master_cpu);
+    berry_sched::set_fleet_cpu(Some(fleet_cpu));
+    let r = spawn();
+    berry_sched::set_fleet_cpu(None);
+    (
+        r,
+        berry_sched::fleet_hits(master_cpu, fleet_cpu) - fleet_hits0,
+        berry_sched::fleet_hits(master_cpu, master_cpu) - master_hits0,
+    )
+}
+
+/// 门控舰队的起法（配 [`storm_spawn_fleet`] 与 [`tlbs_spawn_fleet`]）：置位期间
+/// 起舰队，写者恒落 master 的对核；以采纳数自证，不过即 panic（两头读的规矩见
+/// [`fleet_spawn_counted`]）。调用方 = 以「写者落在对核」为前置条件的门控 master
+/// （TLB canary、PP、soakload），同一靴至多一个（放置目标是全局单槽）。
+fn fleet_spawn<R>(tag: &str, writer_n: usize, spawn: impl FnOnce() -> R) -> R {
+    let (r, fleet_adopted, master_adopted) = fleet_spawn_counted(spawn);
+    assert!(
+        fleet_adopted >= writer_n,
+        "{}: 舰队放置目标被对核采纳 {} 次，少于写者数 {}——写者没过 place() 的前四条律、place() 没读到目标，或窗口被清掉",
+        tag,
+        fleet_adopted,
+        writer_n
+    );
+    assert!(
+        master_adopted == 0,
+        "{}: 舰队放置目标被本核采纳 {} 次——目标写成了自己所在核",
+        tag,
+        master_adopted
+    );
+    r
+}
+
 /// storm 舰队装配（S-5b 相 6/7 + S-5c 相 8 共用；svc 落脚 = 本任务私有表，
 /// caller_table 经 current_tag 取）：进程 + 代码页 + 单 data VMO
 /// （(2+`writer_n`) 页 = flag 页@0 + root 窗口页@1 + 写者窗口页@2..——与
 /// tlbs 分体双 VMO 不同形：flag 与窗口同 VMO 且全程恒映射，churn 对象
 /// （VMO/Event）每轮独立 create/close 对消）+ root（process_start
 /// spread=false 恒家核，x0=bootstrap=0）+ `writer_n` 写者（thread_start
-/// spread=true → K=2 路由 CPU1，x0=`writer_arg`——相 8 PP 双角色模板 arg
-/// 分流用）。sp = 各自窗口页顶内错落（模板 SP 自推导窗口基——错落纯防
-/// 未来模板压栈，同页同基）。返回 (process, Vmar, data VMO)——两 handle 随
+/// spread=true，x0=`writer_arg`——相 8 PP 双角色模板 arg 分流用）。写者的
+/// 落核：PP 与 soakload 的 master 经 `fleet_spawn` 调用，置位期间写者恒落
+/// 对核；ALLOC/HT 与 latsgi 的调用交给放置启发式（K=2 读两环长度，常态是
+/// 对核）——ALLOC/HT 的断言是两核的合计，latsgi 的睡眠者自己逐轮断言落核。
+/// sp = 各自窗口页顶内错落（模板 SP 自推导窗口基——错落纯防未来模板压栈，
+/// 同页同基）。返回 (process, Vmar, data VMO)——两 handle 随
 /// master 表常驻（reuse 句柄泄漏持有，lb_master 同合同）。tag 仅入
 /// assert 标签。
 fn storm_spawn_fleet(tag: &str, code: &'static [u8], writer_n: usize, writer_arg: u64)
@@ -7396,8 +11367,10 @@ fn storm_spawn_fleet(tag: &str, code: &'static [u8], writer_n: usize, writer_arg
         tag
     );
     assert_eq!(vaddr as usize, STORM_DATA_VA, "storm{}: data VA 偏离请求", tag);
-    // root（spread=false 恒家核）+ 写者（thread_start spread=true → K=2
-    // 路由 CPU1——lb/tlbs 同构）。sp = 各自窗口页顶内错落（页 1..=P，
+    // root（spread=false 恒家核）+ 写者（thread_start spread=true；落核见
+    // 头注）。ALLOC/HT/latsgi 的调用不钉舰队放置目标——ALLOC/HT 的断言是
+    // 合计式，不要求写者在对核；latsgi 的睡眠者逐轮断言自己在 CPU1。
+    // sp = 各自窗口页顶内错落（页 1..=P，
     // 0xFF0 顶/写者逐个 -0x40——16 对齐门 + 页内不越界）。
     assert_eq!(
         svc4(
@@ -7520,23 +11493,31 @@ fn storm_poll(arg: usize, ev_bit: u64, hd: u32, budget_vct: u64, done_off: usize
 extern "C" fn task_alloc(arg: usize) -> ! {
     use crate::abi_gen::NR_VMO_WRITE;
     use crate::user::user_allocst_code;
+    // 先等 boot 演示面的 ai_demo 收尾，再做 boot 沉降（两道序：时敏断言不同场，
+    // 噪声帧不进对账窗）。
+    wait_ai_demo_done(arg, ALLOC_EV_BIT, b"alloc");
     // boot 沉降：gate spawn 于 boot 尾窗（sched::init 后、enable_irq 前），
     // 但 F/rt/S2b 演示与常驻面（echod/svcmgr/par_probe）在 gate on 后仍在
-    // 初始化分配——基线快照前须等系统态沉降（水位连续两读相等；60s 帽
-    // TCG 覆盖演示面完跑）。S-5b 二跑实证跳过此步则 boot 噪声帧混入对账窗。
+    // 初始化分配——基线快照前须等系统态沉降（水位连续 `SETTLE_STABLE` 读相等；
+    // 60s 帽 TCG 覆盖演示面完跑）。S-5b 二跑实证跳过此步则 boot 噪声帧混入对账窗。
+    // 稳定判据 2026-11-25 收紧：旧判据「连续两读相等」（100 毫秒）在 boot 期两波
+    // 帧分配之间的空当里就满足——仪表实测 gate on 后约 160 到 330 毫秒处水位有
+    // 150 毫秒不动，随后 boot 舰队各带约 63 帧进来，风暴窗撞上一波即越 64 带
+    //（Δ66 与 Δ126 的来源）；连读一秒之后窗内噪声回到几帧量级。
+    const SETTLE_STABLE: usize = 20;
     {
         use berry_sched::WakeReason;
         let step = berry_hal_aarch64::timer::cntfrq() / 20;
         let t0 = berry_hal_aarch64::timer::cntvct();
         let cap = 60 * berry_hal_aarch64::timer::cntfrq();
         let (mut last, mut stable) = (usize::MAX, 0);
-        while stable < 2 {
+        while stable < SETTLE_STABLE {
             berry_hal_aarch64::kern_lock::klock_enter();
             let deadline = berry_hal_aarch64::timer::cntvct() + step;
             let r = berry_sched::block_current(arg, ALLOC_EV_BIT, deadline);
             berry_hal_aarch64::kern_lock::klock_exit();
             assert!(r == WakeReason::Timeout, "alloc: 沉降等待醒因非 Timeout");
-            let p = mm::frames().allocated_pages();
+            let p = mm::allocated_pages();
             if p == last {
                 stable += 1;
             } else {
@@ -7544,6 +11525,12 @@ extern "C" fn task_alloc(arg: usize) -> ! {
                 last = p;
             }
             if berry_hal_aarch64::timer::cntvct().wrapping_sub(t0) > cap {
+                // 没沉降临起舰队：留一行在案——随后的越带断言若红，先看有没有这一行。
+                berry_hal_aarch64::kern_lock::with_print_lock(|| {
+                    berry_hal_aarch64::uart_puts(b"alloc: settle cap hit (60s), pages=");
+                    berry_hal_aarch64::uart_put_dec(last as u64);
+                    berry_hal_aarch64::uart_puts(b"\n");
+                });
                 break;
             }
         }
@@ -7552,7 +11539,8 @@ extern "C" fn task_alloc(arg: usize) -> ! {
     let (_hp, _hv, hd) = storm_spawn_fleet("A", user_allocst_code(), STORM_WRITER_N, 0);
     // ② 基线：水位（fleet 帧已在——flag 门保证）+ per-CPU sw（写者已
     // thread_start，park 自旋不占内核态面）。
-    let pages_base = mm::frames().allocated_pages();
+    let pages_base = mm::allocated_pages();
+    let contended_base = mm::alloc_contended();
     let (sw0_b, sw1_b, _, _) = berry_hal_aarch64::smp::sw_park_readout();
     // ③ 放行。
     let one: u8 = 1;
@@ -7577,7 +11565,7 @@ extern "C" fn task_alloc(arg: usize) -> ! {
     // 水位断言 = **带宽口径**：SMP EL0 形态全局水位无干净窗（常驻面 ±几帧
     // 波动 = 噪声底；S-5b 三跑实证），对账主信号 = churn 帧全泄（320 轮
     // × 1 帧 = ±320 量级）——带宽 64 = 常驻波动余量，主信号裕度 5×。
-    let pages_end = mm::frames().allocated_pages() as i64;
+    let pages_end = mm::allocated_pages() as i64;
     let delta = pages_end - pages_base as i64;
     assert!(
         delta.abs() <= 64,
@@ -7588,9 +11576,10 @@ extern "C" fn task_alloc(arg: usize) -> ! {
     // 双核参与证 = 合计式：per-CPU sw 零前进在「满载荷独占核」是物理
     // 正常态（root 纯 EL0 churn——svc 进出不计任务切换、rq 空无抢占对象；
     // S-5b 全相跑实证：沉降帽跑满后 CPU0 只剩 root 自旋 → sw0 恒平）。
-    // 双核各自跑载荷的结构证 = spread 路由（root 家核 + 写者 K=2→CPU1，
-    // lb/tlbs 同构）+ dones 全满；sw 合计涨 = 窗内调度器双核活（master 的
-    // block/醒节拍必涨其所在核）。
+    // 写者落核交给放置启发式（K=2 读两环长度，本相不钉舰队放置目标）：
+    // 双核各跑载荷是常态，不是结构证——两环倒挂时整批写者会落本核，本相的
+    // 断言是合计式，照样成立。dones 全满 + sw 合计涨 = 窗内调度器活着
+    //（master 的 block/醒节拍必涨其所在核）。
     assert!(sw0_e + sw1_e > sw0_b + sw1_b,
             "alloc: sw 合计零前进（b {}+{} e {}+{}——调度器停摆面）",
             sw0_b, sw1_b, sw0_e, sw1_e);
@@ -7614,6 +11603,10 @@ extern "C" fn task_alloc(arg: usize) -> ! {
     berry_hal_aarch64::kern_lock::with_print_lock(|| {
         berry_hal_aarch64::uart_puts(b"ALLOC ok n=");
         berry_hal_aarch64::uart_put_dec(dones);
+        // alloc_c = 风暴窗内 ALLOC_LOCK 外层 CAS 失败次数（基线快照之后的增量——双核
+        // 争用的观测面；单核恒 0）。行尾追加——smoke-smp 相 6 的判定取 n= 子串，不看行尾。
+        berry_hal_aarch64::uart_puts(b" alloc_c=");
+        berry_hal_aarch64::uart_put_dec(mm::alloc_contended() - contended_base);
         berry_hal_aarch64::uart_puts(b"\n");
     });
     berry_sched::exit_current()
@@ -7637,6 +11630,8 @@ extern "C" fn task_ht(arg: usize) -> ! {
     use crate::abi_gen::NR_VMO_WRITE;
     use crate::handle::ObjType;
     use crate::user::user_htst_code;
+    // 先等 boot 演示面的 ai_demo 收尾再起舰队（时敏断言不得与满载荷舰队同场）。
+    wait_ai_demo_done(arg, HT_EV_BIT, b"ht");
     let budget = 8 * berry_hal_aarch64::timer::cntfrq();
     let (hp, _hv, hd) = storm_spawn_fleet("H", user_htst_code(), STORM_WRITER_N, 0);
     // 子表可达面：master 表的 process handle → KernelObj::Process → .ht。
@@ -7717,8 +11712,8 @@ extern "C" fn task_ht(arg: usize) -> ! {
 }
 
 /// S-5c 相 8（smoke-smp `pp` 门）：双核 channel ping-pong 压测验收。
-/// 载荷 = 单进程双线程（root A 家核 + B 写者 spread=true→CPU1——
-/// `__user_pp` arg 分流单模板，fleet writer_n=1 形）：A channel_create 两
+/// 载荷 = 单进程双线程（root A 家核 + B 写者钉到对核〔舰队放置目标，
+/// `fleet_spawn`〕——`__user_pp` arg 分流单模板，fleet writer_n=1 形）：A channel_create 两
 /// 端点、端点 1 经 data 窗口中继 B 窗 0xA0（跨核 handle 传递桥——v1 无
 /// IPC-for-handles），N=320 轮严格交替 send/recv——**双向序号逐轮验**
 /// （零丢失/零乱序/零重复对账）。与相 6/7 的关键形态差：**无 go-flag/
@@ -7729,8 +11724,13 @@ extern "C" fn task_ht(arg: usize) -> ! {
 /// 后 exit_current。
 extern "C" fn task_pp(arg: usize) -> ! {
     use crate::user::user_pp_code;
+    // 先等 boot 演示面的 ai_demo 收尾再起舰队（时敏断言不得与满载荷舰队同场）。
+    wait_ai_demo_done(arg, PP_EV_BIT, b"pp");
     let budget = 8 * berry_hal_aarch64::timer::cntfrq();
-    let (_hp, _hv, hd) = storm_spawn_fleet("P", user_pp_code(), 1, 1);
+    // 写者钉到对核：两边等对端都是 recv 就地自旋，同核时一轮要两个片（每片
+    // 100ms），对核又偷不走它时 8 秒预算跑不完 320 轮——B 在对核是这一相预算的
+    // 前提，不是被测的性质（雷册 §A177）。
+    let (_hp, _hv, hd) = fleet_spawn("pp", 1, || storm_spawn_fleet("P", user_pp_code(), 1, 1));
     let (sw0_b, sw1_b, _, _) = berry_hal_aarch64::smp::sw_park_readout();
     // DONE 面直收（a+b 满值 2N；err>0 早断——任一侧早退则对侧卡 EAGAIN
     // 自旋，errs 非零即红不挂死——超时兜底 = assert fail-loud）。
@@ -7745,8 +11745,8 @@ extern "C" fn task_pp(arg: usize) -> ! {
     assert_eq!(b, PP_ROUNDS as u64, "pp: B 面 {b} != {}（B 侧缺轮——丢消息面）",
                PP_ROUNDS);
     let (sw0_e, sw1_e, _, _) = berry_hal_aarch64::smp::sw_park_readout();
-    // 合计式同相 6/7（per-CPU 满载荷独占核零前进是物理正常态；双核结构证
-    // = root A 家核 + B spread K=2→CPU1 + a/b 双满）。
+    // 合计式同相 6/7（per-CPU 满载荷独占核零前进是物理正常态；B 落对核由
+    // 舰队放置目标构造，a/b 双满在 8 秒预算内是它的结果）。
     assert!(sw0_e + sw1_e > sw0_b + sw1_b,
             "pp: sw 合计零前进（b {}+{} e {}+{}——调度器停摆面）",
             sw0_b, sw1_b, sw0_e, sw1_e);
@@ -7760,8 +11760,277 @@ extern "C" fn task_pp(arg: usize) -> ! {
     berry_sched::exit_current()
 }
 
+// ---- 相 9：TLDUEL——F0-3 对飞自解确定性验证（smoke-smp `tlbduel` 门）----
+
+/// TLDUEL 握手面（一次 boot 只跑一轮，初值全假）。`TLDUEL_REQ` = root 请
+/// 副核 park 环入场的一次性令牌（root 置位、副核消费即清——park 环每 pass
+/// 都查，不清即每 pass 重入）。`TLDUEL_READY` = 本核已关中断就位：两核互见
+/// 之后才广播——任一核的 SGI #2 到达时对核必已关中断、只能 pending，对飞
+/// 形态由此确定（先广播后握手的写法下，先发者的 SGI 会被尚未关中断的对核
+/// 走 IRQ 路即收，自解归零，结果随两核时序漂移）。`TLDUEL_WAIT` = 本核已
+/// 广播：两核互见之后才进等待点——任一核入等待环时对核的 `REQ_PENDING` 必
+/// 已落下。`TLDUEL_GO` = root 已取 tx/acks 基线：基线取在两核都已关中断
+/// 之后（互见 READY 之后），副核见到它才广播——两次广播必然都落在基线
+/// 之后、都入窗（基线取在就位之前，副核关中断前的 shootdown 会记进窗内
+/// 增量；取在就位之后而副核不等它，副核的广播可能抢在基线之前）。
+/// `TLDUEL_SEC_DONE` = 副核臂体的等待环走毕；`TLDUEL_RELEASE` =
+/// root 取数已毕、副核可解蔽返回——副核在这两面之间继续关中断原地等（不
+/// 自行回 park 环）：取数窗由此**结构性**封闭在「两核都关中断」内，窗内回执
+/// 只可能来自自解一路；若让副核走毕即解蔽，它下一圈 park 环就投递 pending
+/// 的 SGI #2，宿主争用下这次 IRQ 路回执可能抢在 root 读数之前落——等值
+/// 断言就成了竞速标记。
+static TLDUEL_REQ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static TLDUEL_READY: [core::sync::atomic::AtomicBool; 2] = [
+    core::sync::atomic::AtomicBool::new(false),
+    core::sync::atomic::AtomicBool::new(false),
+];
+static TLDUEL_WAIT: [core::sync::atomic::AtomicBool; 2] = [
+    core::sync::atomic::AtomicBool::new(false),
+    core::sync::atomic::AtomicBool::new(false),
+];
+static TLDUEL_GO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static TLDUEL_SEC_DONE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static TLDUEL_RELEASE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// TLDUEL 握手自旋上限（圈数——量 guest 自身推进而非墙钟：宿主争用下墙钟
+/// 帽会被动翻车，圈数帽只在本核真转满才到；与 tlbshoot 回执探针同量级，
+/// TCG 下秒级，远超 park 环一次醒的 µs-ms 级）。
+const TLDUEL_SPIN_CAP: u32 = 400_000_000;
+
+/// TLDUEL 有界自旋等待（两核臂体共用）：条件转满 `TLDUEL_SPIN_CAP` 圈仍不
+/// 成立即 panic 自报核号与所等项——臂内一切等待由此有界，楔死不静默。
+fn tlduel_spin_until(what: &str, ok: impl Fn() -> bool) {
+    let cap = TLDUEL_SPIN_CAP;
+    let mut spins: u32 = 0;
+    while !ok() {
+        spins = spins.wrapping_add(1);
+        assert!(
+            spins < cap,
+            "tlduel: 核{} 等对核 {what} 超时（{cap} 圈）——对核未按序入场或已停摆",
+            berry_hal_aarch64::smp::cpu_id()
+        );
+        core::hint::spin_loop();
+    }
+}
+
+/// TLDUEL 副核半边（[`secondary_main`] park 环顶消费到 `TLDUEL_REQ` 后调用；
+/// park 上下文直跑——非调度语义 Task）。调用语境合同：PSTATE.I=1（park 环
+/// 屏蔽窗）+ 零锁持有（上一 pass 的结构窗已闭）——与
+/// `tlbshoot::sched_exit_check`「等待点必须零锁」相容。
+///
+/// 为什么不是「spread 到 CPU1 的写者任务」：调度器不让无表内核任务上
+/// 副核——放置路由对它恒 CPU0、唤醒迁核与跨核偷取都要求有地址空间、入环位
+/// 有结构断言（sched.rs `place`/`eas_wake_pick`/`try_steal_one`/
+/// `enqueue_with_kick`）；而 EL0
+/// 写者调不到 `broadcast`/`sched_exit_check`（无对应 syscall；SVC 派发尾的
+/// 等待点前也插不进关中断握手）。park 环是副核唯一零锁、关中断、可由主核
+/// 编程进入的内核态入口。
+///
+/// 序（两核同序，root 半边见 [`task_tlduel`]）：置 READY → 等对核 READY →
+/// 等 root `GO`（它已取基线）→ `dsb ish` + `broadcast` → 置 WAIT → 等对核 WAIT → 入会合语境 +
+/// `sched_exit_check` + 出语境 → 复位 WAIT → 置 `SEC_DONE` → 等 root
+/// `RELEASE`（封取数窗，见握手面注）→ 返回 park 环（pending 的 SGI #2 此后
+/// 才在下一圈解蔽窗投递）。会合语境只包住本臂自己的等待环（关中断窗内置位
+/// 与清零——见 `tlbshoot` 模块 `DUEL_CTX` 头注）。
+/// `sched_exit_check` 之后两核都在关中断下等对方回执：没有 F0-3 自解即双双
+/// 停在 `wait_pending` 的 4 亿圈探针上 panic（回执等待楔死），有则各自就地
+/// 自解放行。**本臂不改页表**——只借广播机制构造对飞；`dsb ish` 纯为保
+/// `broadcast` 调用合同（「页表改毕 + dsb ish 已做」）之形。
+fn tlduel_sec_half() {
+    use core::sync::atomic::Ordering;
+    let [ready0, ready1] = &TLDUEL_READY;
+    let [wait0, wait1] = &TLDUEL_WAIT;
+    ready1.store(true, Ordering::Release);
+    tlduel_spin_until("READY", || ready0.load(Ordering::Acquire));
+    // root 取完基线才广播——两次广播都落在基线之后（握手面 `TLDUEL_GO` 注）。
+    tlduel_spin_until("GO", || TLDUEL_GO.load(Ordering::Acquire));
+    // SAFETY: 屏障指令（dsb ish）——不访存不触外设；EL1。无页表改动，仅保
+    // broadcast 调用合同之形（见函数注）。
+    unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+    berry_hal_aarch64::tlbshoot::broadcast();
+    wait1.store(true, Ordering::Release);
+    tlduel_spin_until("WAIT", || wait0.load(Ordering::Acquire));
+    berry_hal_aarch64::tlbshoot::duel_ctx_enter();
+    berry_hal_aarch64::tlbshoot::sched_exit_check();
+    berry_hal_aarch64::tlbshoot::duel_ctx_exit();
+    wait1.store(false, Ordering::Release);
+    TLDUEL_SEC_DONE.store(true, Ordering::Release);
+    // 关中断原地等 root 取数毕——在它放行前解蔽即把 IRQ 路回执漏进读数窗。
+    tlduel_spin_until("RELEASE", || TLDUEL_RELEASE.load(Ordering::Acquire));
+}
+
+/// tlbshoot 观测字段拼行（G43 整行单 PRINT_LOCK 窗内的尾段——调用方已在
+/// `with_print_lock` 闭包内）：行尾追加 ` self=a,b duel=c,d tx=n acks=x,y`
+///（a/b = 两核自解次数，c/d = 两核对飞自解次数，tx = SGI #2 实发送总数，
+/// x/y = 两核回执计数——后两者是单次 boot 内单调的绝对值）。字段全部追加
+/// 在既有格式面之后：smoke-smp 只从 PAR 行取 ` d1=`、从 ok 行按前缀与 `n=`
+/// 取数，尾段不进任何现有解析。零自解 ≠ 接线坏，只证明该 boot 没遇到对飞。
+fn tlbshoot_obs_fields() {
+    use berry_hal_aarch64::tlbshoot;
+    let [(s0, d0), (s1, d1)] = tlbshoot::self_resolve_counts();
+    let (a0, a1) = (tlbshoot::ack_count(0), tlbshoot::ack_count(1));
+    berry_hal_aarch64::uart_puts(b" self=");
+    berry_hal_aarch64::uart_put_dec(s0 as u64);
+    berry_hal_aarch64::uart_puts(b",");
+    berry_hal_aarch64::uart_put_dec(s1 as u64);
+    berry_hal_aarch64::uart_puts(b" duel=");
+    berry_hal_aarch64::uart_put_dec(d0 as u64);
+    berry_hal_aarch64::uart_puts(b",");
+    berry_hal_aarch64::uart_put_dec(d1 as u64);
+    berry_hal_aarch64::uart_puts(b" tx=");
+    berry_hal_aarch64::uart_put_dec(tlbshoot::tx_count() as u64);
+    berry_hal_aarch64::uart_puts(b" acks=");
+    berry_hal_aarch64::uart_put_dec(a0 as u64);
+    berry_hal_aarch64::uart_puts(b",");
+    berry_hal_aarch64::uart_put_dec(a1 as u64);
+}
+
+/// 相 9（smoke-smp `tlbduel` 门）：F0-3 对飞自解确定性验证——root 半边
+///（prio 8，私有表，one-shot）。
+///
+/// 序：①关中断（`irq_save` 快照待恢复）+ 置入场令牌 + SGI 戳醒副核 park
+/// 环（深 park 的副核只认中断醒；令牌先于 SGI 置位，故副核醒后必至少再过
+/// 一圈 park 环顶、必见令牌）；②置 READY、等副核 READY、取 tx/acks 基线、置 `GO`（两核都已关中断之后才取基线，副核见到 `GO` 才广播）；③`dsb ish` +
+/// `broadcast`、置 WAIT、等副核 WAIT；④入会合语境 + `sched_exit_check` 进
+/// 等待环（会合放行后两核各自就地自解）+ 出语境；⑤取数 → 置 `RELEASE` →
+/// 等副核 `SEC_DONE` → `irq_restore`（此前 pending 的 SGI #2 此刻才投递，
+/// 走 IRQ 收端路，不入自解计数）。为什么先关中断再广播：等待闩是
+/// per-CPU 面，同核他任务的派发尾会代收——关中断后本核再无任务切换，闩的
+/// 消费者只能是本臂。会合语境闩只在④的关中断窗内置位（per-CPU——见
+/// `tlbshoot` 模块 `DUEL_CTX` 头注），对核的生产等待者不入会合。取数窗
+/// 结构性封闭：本核关中断直到 `irq_restore`，副核关中断直到见到
+/// `RELEASE`——窗内回执只可能经自解一路推进，tx/acks 的等值断言不是竞速
+/// 标记。
+///
+/// 断言（各条守住的性质见行注）；全过打 `TLDUEL ok self=a,b duel=c,d tx=n
+/// acks=x,y` 恰一次后 `exit_current`。tx 与 acks 是窗内增量，self/duel 是
+/// 累计值（本臂是该 boot 内唯一的确定性对飞源；窗前相 1/2 的自然对飞计入
+/// 累计值，故累计值判下限、窗内增量判等值）。
+extern "C" fn task_tlduel(_arg: usize) -> ! {
+    use berry_hal_aarch64::tlbshoot;
+    use core::sync::atomic::Ordering;
+    let [ready0, ready1] = &TLDUEL_READY;
+    let [wait0, wait1] = &TLDUEL_WAIT;
+    let daif = berry_hal_aarch64::irq_save();
+    berry_hal_aarch64::disable_irq();
+    TLDUEL_REQ.store(true, Ordering::Release);
+    // SAFETY: MMIO 写 GICD_SGIR（SGI 生成寄存器，整字写钉板）——发送不等收、
+    // 无锁零分配；目标 = 副核位图（bit1 = CPU1，smp.rs bringup probe 同款）。
+    // 副核侧该 SGI 只计数不派发（on_sgi_resched 对副核早退），醒即回 park
+    // 环顶。
+    unsafe {
+        berry_hal_aarch64::gic::send_sgi(
+            berry_hal_aarch64::gic::SGI_RESCHEDULE,
+            berry_hal_aarch64::gic::SgiTarget::List(0b10),
+        )
+    };
+    // ② 就位 + 等副核关中断就位。
+    ready0.store(true, Ordering::Release);
+    tlduel_spin_until("READY", || ready1.load(Ordering::Acquire));
+    // tx/acks 取数基线：取在两核都已关中断之后、两次广播之前——基线到取数
+    // 之间副核不可能再发第三个广播或走 IRQ 收端路。基线若取在就位之前，
+    // 副核关中断前的任何一次 shootdown 都会记进窗内增量（相 9 现行 boot
+    // 副核只在 park 环、到不了这一步——这里是把前提做成结构而非依赖时序）。
+    let (tx0, ack0_base, ack1_base) =
+        (tlbshoot::tx_count(), tlbshoot::ack_count(0), tlbshoot::ack_count(1));
+    TLDUEL_GO.store(true, Ordering::Release);
+    // SAFETY: 屏障指令（dsb ish）——不访存不触外设；EL1。无页表改动，仅保
+    // broadcast 调用合同之形（见函数注）。
+    unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+    tlbshoot::broadcast();
+    // ③ 已广播 + 等副核已广播 → 进等待点。
+    wait0.store(true, Ordering::Release);
+    tlduel_spin_until("WAIT", || wait1.load(Ordering::Acquire));
+    // 取数基线：此刻两核都已关中断、都已广播——到 `RELEASE` 为止两核上再无
+    // 他任务，自解/对飞计数的窗内增量只可能来自下面两次等待环。
+    let [(s0b, d0b), (s1b, d1b)] = tlbshoot::self_resolve_counts();
+    tlbshoot::duel_ctx_enter();
+    tlbshoot::sched_exit_check();
+    tlbshoot::duel_ctx_exit();
+    wait0.store(false, Ordering::Release);
+    // 取数窗：本核等待谓词已成立 = 对核自解已毕，对核计数是终值。
+    let [(s0, d0), (s1, d1)] = tlbshoot::self_resolve_counts();
+    let timeouts = tlbshoot::duel_sync_timeouts();
+    let tx = tlbshoot::tx_count().wrapping_sub(tx0);
+    let (ack0, ack1) = (
+        tlbshoot::ack_count(0).wrapping_sub(ack0_base),
+        tlbshoot::ack_count(1).wrapping_sub(ack1_base),
+    );
+    // ⑤ 放行副核（先于等它——副核在 RELEASE 上等，反序即互等）→ 等它臂体
+    // 走毕 → 解除会合 → 恢复 IRQ。
+    TLDUEL_RELEASE.store(true, Ordering::Release);
+    tlduel_spin_until("DONE", || TLDUEL_SEC_DONE.load(Ordering::Acquire));
+    berry_hal_aarch64::irq_restore(daif);
+
+    let self_sum = s0 as u64 + s1 as u64;
+    let duel_sum = d0 as u64 + d1 as u64;
+    // 会合零超时：守住「两核确在互见后才自解」——对飞计数可信的前提。破坏
+    // 形态 = 对核在会合上限内没入环（入场令牌没被消费、握手断链、或窗内
+    // 混入第三个等待者把会合配错对）：本条红，self/duel 读数不再可信。
+    assert!(timeouts == 0,
+            "tlduel: 会合超时 {timeouts} 次（对核未入等待环——self/duel 读数不可信；\
+             self={s0},{s1} duel={d0},{d1}）");
+    // 自解之和 ≥ 1：守住「F0-3 自解分支真被走到」。破坏形态 = 自解改成绕开
+    // 该分支的旁路（计数点落空）——此处红；若自解整个缺失，两核楔死，
+    // 走不到本断言，红在 4 亿圈回执探针的 panic（变异标定：注掉 wait_pending
+    // 的 REQ_PENDING 自解分支即此形态）。判下限不判等值。
+    assert!(self_sum >= 1,
+            "tlduel: 自解之和 {self_sum} < 1（self={s0},{s1} duel={d0},{d1} tx={tx}）\
+             ——对飞已放行但自解分支零计数：计数点被旁路");
+    // 对飞自解之和 ≥ 1：守住「真对飞（双等）被观测到」。破坏形态 = 握手序
+    // 回退成先广播后关中断（对核走 IRQ 路即收，自解归零）或会合失效——本条
+    // 红。累计值判下限（窗前相 1/2 的自然对飞计入累计值，不保证为 0）；窗内
+    // 增量另判等值（见回执断言之后的一条）。
+    assert!(duel_sum >= 1,
+            "tlduel: 对飞自解之和 {duel_sum} < 1（self={s0},{s1} duel={d0},{d1} tx={tx}）\
+             ——两核未同时在等待环内自解：握手序或会合闩破损");
+    // 窗内 SGI #2 恰两发：守住「两核各广播恰一次、窗内无第三个广播源」。
+    // 破坏形态 = broadcast 被 par_enabled 短路（实发 0）或窗内混入他人广播
+    //（关中断失效 / 副核不在 park 态）。
+    assert!(tx == 2,
+            "tlduel: 窗内 SGI #2 实发 {tx} != 2（self={s0},{s1} duel={d0},{d1}）\
+             ——广播被短路或窗内混入第三源");
+    // 窗内两核回执各恰一次：守住「回执只经自解一路推进——IRQ 收端路被关
+    // 中断挡在窗外」。破坏形态 = 任一核在窗内解蔽（对核臂体提前返回、或
+    // irq_restore 早于取数）——该核回执多一次，本条红。
+    assert!(ack0 == 1 && ack1 == 1,
+            "tlduel: 窗内回执增量 acks={ack0},{ack1} != 1,1（self={s0},{s1} \
+             duel={d0},{d1} tx={tx}）——IRQ 收端路混入读数窗");
+    // 窗内自解与对飞自解增量两核各恰一次：守住「会合把入环做成栅障 + 入环
+    // 前先取本核待办」——两核各自就地自解恰一次，且各自自解时对核都在等待
+    // 环内。破坏形态 = 后入环者因回执已到而整环跳过（不自解不回执）：先入
+    // 环者等不到回执，红在 4 亿圈回执探针的 panic，走不到本断言；本断言守
+    // 的是「都放行了但某一核多解、或少记一次对飞」的计数面。判等值不判
+    // 下限——两核关中断，窗内没有第三个等待者，下限判据会放过「自解之和
+    // 恰 1」这种读数。
+    let (ds0, ds1, dd0, dd1) = (s0 - s0b, s1 - s1b, d0 - d0b, d1 - d1b);
+    assert!(ds0 == 1 && ds1 == 1 && dd0 == 1 && dd1 == 1,
+            "tlduel: 窗内自解增量 self=+{ds0},+{ds1} duel=+{dd0},+{dd1} != 各 +1\
+             （tx={tx} acks={ack0},{ack1}）——会合或待办预取失效");
+    berry_hal_aarch64::kern_lock::with_print_lock(|| {
+        berry_hal_aarch64::uart_puts(b"TLDUEL ok self=");
+        berry_hal_aarch64::uart_put_dec(s0 as u64);
+        berry_hal_aarch64::uart_puts(b",");
+        berry_hal_aarch64::uart_put_dec(s1 as u64);
+        berry_hal_aarch64::uart_puts(b" duel=");
+        berry_hal_aarch64::uart_put_dec(d0 as u64);
+        berry_hal_aarch64::uart_puts(b",");
+        berry_hal_aarch64::uart_put_dec(d1 as u64);
+        berry_hal_aarch64::uart_puts(b" tx=");
+        berry_hal_aarch64::uart_put_dec(tx as u64);
+        berry_hal_aarch64::uart_puts(b" acks=");
+        berry_hal_aarch64::uart_put_dec(ack0 as u64);
+        berry_hal_aarch64::uart_puts(b",");
+        berry_hal_aarch64::uart_put_dec(ack1 as u64);
+        berry_hal_aarch64::uart_puts(b"\n");
+    });
+    berry_sched::exit_current()
+}
+
 /// S-5d soakload master（fw_cfg `opt/berry/soakload` 门控）：spawn 永续
-/// churn 舰队（root 家核 + `SOAKLOAD_WRITER_N` 写者 spread→CPU1——
+/// churn 舰队（root 家核 + `SOAKLOAD_WRITER_N` 写者钉到对核——
 /// storm_spawn_fleet 复用；data VMO 仅作窗口/sp 布局，无 go-flag/DONE 面）
 /// 后**常驻不退**——master 表持有舰队三 handle（进程/Vmar/data VMO）=
 /// 载荷进程生命周期锚（master 退 = 表 drain 关进程 handle = 舰队连坐死，
@@ -7773,7 +12042,15 @@ extern "C" fn task_pp(arg: usize) -> ! {
 extern "C" fn task_soakload(arg: usize) -> ! {
     use berry_sched::WakeReason;
     use crate::user::user_soakload_code;
-    let (_hp, _hv, _hd) = storm_spawn_fleet("L", user_soakload_code(), SOAKLOAD_WRITER_N, 1);
+    // 舰队是 prio 0 常驻载荷（同上四个 master），起舰队前同样先等 ai_demo 收尾。
+    wait_ai_demo_done(arg, SOAKLOAD_EV_BIT, b"soakload");
+    // 写者钉到对核：soak 的主判是每拍对核切换数的下限，量的是对核在满载——
+    // 写者落在对核是前置条件，不是被测的性质（雷册 §A177）。
+    let (_hp, _hv, _hd) = fleet_spawn(
+        "soakload",
+        SOAKLOAD_WRITER_N,
+        || storm_spawn_fleet("L", user_soakload_code(), SOAKLOAD_WRITER_N, 1),
+    );
     crate::syscall::soakload_churn_arm();
     berry_hal_aarch64::kern_lock::with_print_lock(|| {
         berry_hal_aarch64::uart_puts(b"SOAKLOAD fleet on n=");

@@ -33,7 +33,7 @@ ART = ROOT / "kernel" / "src" / "splash_logo.rs"
 FONT = "/System/Library/Fonts/Helvetica.ttc"
 
 # 黄金哈希（2026-11-22 首钉，本机 PIL 12.3 重产逐字节恒等双源）。
-GOLDEN_SHA256 = "858f9ceba39fcddaa00af638fa47526dbaee0ca19ac592703689d8d2ad5f66e6"
+GOLDEN_SHA256 = "8244b70fd3e0879b71025ad498371711afef2163cee29ced4dc6c740197dd38d"
 
 try:
     from PIL import Image, ImageDraw, ImageFont  # type: ignore

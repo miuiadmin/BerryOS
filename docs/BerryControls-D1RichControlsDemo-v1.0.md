@@ -1,9 +1,13 @@
 # BerryControls D1 Rich Controls Demo
 
+Type: standard
+Status: historical
+Updated: 2026-12-09
+Version: 1.0.0
+
 > 版本：**1.0**｜2026-11-12
 >
-> 状态：**superseded**（2026-11-12 用户追裁改名并扩展范围）。
-> Superseded-by: [BerryDemo-D1-v1.0.md](BerryDemo-D1-v1.0.md)。
+> 历史档案（2026-11-12 用户追裁改名并扩展范围，现行版见 [BerryDemo-D1-v1.0.md](BerryDemo-D1-v1.0.md)；因目标文档暂为无类型头块自由文档，本稿按 Curia 规范置为 `historical`）。
 >
 > 定位：BerryUI 真实产品面 demo 规格。执行序权威 = [GUI框架地基路线-v1.20.md](GUI框架地基路线-v1.20.md)；前置 = [BerryUI-LAYOUTL6aFlexSpecAlgebra-v1.0.md](BerryUI-LAYOUTL6aFlexSpecAlgebra-v1.0.md)。本刀响应产品方向修正：暂停继续向下扩协议，先把一个视觉丰富、可运行、可点击的 demo 放到 BerryOS 桌面上。
 >

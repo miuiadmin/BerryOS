@@ -13,7 +13,8 @@
 //!   （bsh 手跑档）亦可调）；失败 stderr 一行 + exit 1（无 PSCI 机器
 //!   诚实降级——宿主工具栏 OFF 仍是唯一关机路）。
 //! - `trace`（环读口刀）：**非 RPC 面**早分支（power 先例位）——内核
-//!   0x84 op=2 双族环快照直调（berry_sys 薄包装）：默认人读两行
+//!   0x84 op=7 双族环快照 V2 直调（16 核全域；`--v1` 钉旧 2 环 ABI
+//!   冻结面，内核不识 op=7 时自动回退 V1）：默认人读两行
 //!   （switches/wakes——total/drop/per-cpu/kind/reason/src/延迟三分位）
 //!   ＋`--json`（纯净 stdout 单对象、诊断 stderr——shell设计 §3 铁律
 //!   首件）；降级段行内 degraded 标记（TCG 降级频度观测仪器——
@@ -27,6 +28,10 @@
 //!   自身 sleep 超时醒＝TIMER +1 如实注记）；`--json`（day-one 第二件：
 //!   mode 条件域两层、raw 单调计数＋因子出口、率/排名/合成指数归人读
 //!   形——shell设计 §3 铁律）。不进 smoke boot 序列（零标记面）。
+//! - `stats`（CP-14 消费面首件）：**非 RPC 面**早分支（trace 先例位）——
+//!   内核 0x64 `process_stats` 直调（self_proc_h 自描述对——本进程
+//!   MANAGE 出生权）。默认人读单行；`--json` 纯净 stdout 单对象
+//!   （schema add-only）。不进 smoke boot 序列（零标记面）。
 //!
 //! 失败面（无 gift / RPC 帽尽 / 畸形应答 / 未知子命令）stderr 一行诊断
 //! + exit 1——标记缺失 = smoke FAIL 兜底（链断 loud）。v0 边界：bsh
@@ -35,15 +40,16 @@
 
 use std::process::exit;
 
-use berry_libc::io::gift2_h;
+use berry_libc::io::{gift2_h, self_proc_h};
 use berry_psproto::{
     encode_request_op, parse_mem_reply, parse_reply, parse_ver_reply, OP_MEM, OP_PS_LIST, OP_VER,
     STATE_ALIVE, STATE_EXITED,
 };
 use berry_sys::{
     berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close,
-    berry_object_wait_one, Handle, BERRY_ERR_AGAIN, BERRY_ERR_BUSY, CLOCK_MONOTONIC,
-    SIGNAL_READABLE, SIGNAL_WRITABLE,
+    berry_object_wait_one, berry_process_stats, berry_telemetry_rings_snapshot_v2, Handle,
+    ProcessStatsV1, BERRY_ERR_AGAIN, BERRY_ERR_BUSY, CLOCK_MONOTONIC, SIGNAL_READABLE,
+    SIGNAL_WRITABLE, TELEMETRY_RINGS_V2_MAX,
 };
 
 // 链接种子（stdhello 同款）：无引用则 berry-libc crt0（含 `_start`）不进
@@ -66,116 +72,55 @@ fn now() -> u64 {
 
 // ---- `trace` 子命令（环读口刀雏形——U1-U3）----
 //
-// 快照布局（内核 0x84 op=2 契约；头/段解析经 berry-sys re-export 的
-// telface 编解码纯函数单源）：32B 头 + 每环 24B 段描述符 + 变长载荷
-//（CPU 序段序 switch c0→c1→wake c0→c1、段内旧→新）。条目按 telface
-// host 钉板偏移 LE 手解（SwitchRec 24B：vct@0/prev@8/next@12/kind@16/
-// idle_next@17；WakeRec 32B：vct@0/since_vct@8/wait_obj@16/task_id@24/
-// reason@28/source@29）。
+// 快照布局（内核 0x84 op=7 V2 契约；V1 回退走 op=2——头/段解析经
+// berry-sys re-export 的 telface 编解码纯函数单源）：32B 头 + 每环 24B
+// 段描述符 + 变长载荷（V2 CPU 序段序 switch c0→c15→wake c0→c15、
+// 段内旧→新；V1 只导 c0/c1）。条目按 telface host 钉板偏移 LE 手解
+//（SwitchRec 24B：vct@0/prev@8/next@12/kind@16/idle_next@17；
+// WakeRec 32B：vct@0/since_vct@8/wait_obj@16/task_id@24/reason@28/
+// source@29）。
 //
 // 观测职能（本刀最大风险「TCG 高切换流下降级频度」的实跑仪器）：
 // 降级段（total>0 ∧ count==0）行内 degraded 标记；丢包 = 每环
 // total − min(total, ring_len)（轮转淘汰派生，零热路径成本）。
 
-/// 条目解码小件：LE 定宽读（钉板偏移手解——telface host 测试即单源）。
-fn le_u32(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-}
-fn le_u64(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
-}
+// 条目解码小件、单段聚合（SegAgg）与分位（percentile_ns）在 lib（src/lib.rs——宿主单测腿）。
 
-/// 单段聚合（族内条目扫描一遍——人读形与 --json 同一具）。
-struct SegAgg {
-    seg: berry_sys::RingSegV1,
-    /// switch 族：kind 四计数（Y/P/E/B——kind 域 0..=3）。
-    kinds: [u64; 4],
-    /// wake 族：reason 两计数（S/T）。
-    reasons: [u64; 2],
-    /// wake 族：延迟（vct−since_vct，cycles）全样本（分位用）。
-    lat: Vec<u64>,
-    /// wake 族：source 计数（值直，≤ count 项）。
-    srcs: Vec<(u8, u64)>,
-}
+fn trace_cmd(json: bool, force_v1: bool) {
+    use berry_sys::RING_FAMILY_SWITCH;
+    use berryctl::{percentile_ns, SegAgg};
 
-/// 分位（最近秩 ceil(p·m/100)，样本升序）——样本级精确秩（环内是明细
-/// 条目非直方图；BENCHWAKE 桶上界形的样本版）。
-fn percentile_ns(sorted: &[u64], p_num: u64, p_den: u64, cntfrq: u64) -> Option<u64> {
-    if sorted.is_empty() || cntfrq == 0 {
-        return None;
-    }
-    let m = sorted.len() as u64;
-    let rank = (m * p_num + p_den - 1) / p_den; // ceil——≥1
-    let idx = (rank - 1).min(m - 1) as usize;
-    let ns = (sorted[idx] as u128) * 1_000_000_000u128 / cntfrq as u128;
-    Some(ns.min(u64::MAX as u128) as u64)
-}
-
-fn trace_cmd(json: bool) {
-    use berry_sys::{ring_seg_read, rings_hdr_read, RingSegV1, RING_FAMILY_SWITCH};
-
-    // 满载 7296B（内核 RING_SNAP_STAGE 同容量；变长填充下实写由返回值
-    // 自证——truncate 到 n 后按段自描述走读）。
-    let mut buf = vec![0u8; berry_sys::TELEMETRY_RINGS_MAX]; // 跨刀 review：字面 7296 改单源（消双写链断节）
-    let st = berry_sys::berry_telemetry_rings_snapshot(buf.as_mut_ptr(), buf.len());
+    // 满载 58144B（V2 全域 16 核）；V1 回退路径只写实数，truncate 后按段
+    // 自描述走读——同一解析具零分叉。
+    let mut buf = vec![0u8; TELEMETRY_RINGS_V2_MAX];
+    // 默认走 V2（op=7——16 核全域）；内核不识（-ENOTSUP）则回退 V1
+    //（op=2——2 环 ABI 冻结面）。`--v1` 显式钉旧面（对照/旧内核靴）。
+    let st = if force_v1 {
+        berry_sys::berry_telemetry_rings_snapshot(buf.as_mut_ptr(), buf.len())
+    } else {
+        let s = berry_telemetry_rings_snapshot_v2(buf.as_mut_ptr(), buf.len());
+        if s == -95 {
+            berry_sys::berry_telemetry_rings_snapshot(buf.as_mut_ptr(), buf.len())
+        } else {
+            s
+        }
+    };
     if st < 0 {
         eprintln!("berryctl: trace err {}", st);
         exit(1);
     }
-    let n = st as usize;
-    if n < 32 {
-        eprintln!("berryctl: trace short snap n={n}");
-        exit(1);
-    }
-    buf.truncate(n);
-    let mut hb = [0u8; 32];
-    hb.copy_from_slice(&buf[..32]);
-    let hdr = rings_hdr_read(&hb);
-
-    // 段自描述走读（消费方视角解包律——与内核 ktest 对拍臂同一序）。
-    let mut aggs: Vec<SegAgg> = Vec::new();
-    let mut cur = hdr.hdr_bytes as usize; // 跨刀 review：按头自述锚走读（powertop 同形）
-        if cur < 32 { eprintln!("berryctl: trace hdr_bytes {} < 32", cur); std::process::exit(1); }
-    while cur + 24 <= n {
-        let mut d = [0u8; 24];
-        d.copy_from_slice(&buf[cur..cur + 24]);
-        let seg: RingSegV1 = ring_seg_read(&d);
-        let bytes = seg.count as usize * seg.rec_size as usize;
-        if cur + 24 + bytes > n {
-            break; // 防御：帧尾不完整段弃（内核不会产——截尾在整条边界）
+    // 走读在 lib（rings_parse）：头放不下、或某族的记录比 v1 前缀域还窄 = 一行诊断退 1。
+    // 此前条目按写死的 24B/32B 步进、不看段自述的 rec_size——记录窄了越界 panic，记录宽了
+    // 读错字段；powertop 与 ps --json 早有几何门，这里补齐。
+    let snap = match berryctl::rings_parse(&buf[..st as usize]) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("berryctl: {}", e.line());
+            exit(1);
         }
-        let mut a = SegAgg { seg, kinds: [0; 4], reasons: [0; 2], lat: Vec::new(), srcs: Vec::new() };
-        let body = &buf[cur + 24..cur + 24 + bytes];
-        if seg.family == RING_FAMILY_SWITCH {
-            for i in 0..seg.count as usize {
-                let o = i * 24;
-                let kind = body[o + 16] as usize;
-                if kind < 4 {
-                    a.kinds[kind] += 1;
-                }
-            }
-        } else {
-            for i in 0..seg.count as usize {
-                let o = i * 32;
-                let reason = body[o + 28];
-                let source = body[o + 29];
-                if reason == 1 {
-                    a.reasons[0] += 1;
-                } else if reason == 2 {
-                    a.reasons[1] += 1;
-                }
-                let lat = le_u64(body, o).saturating_sub(le_u64(body, o + 8));
-                a.lat.push(lat);
-                match a.srcs.iter_mut().find(|(s, _)| *s == source) {
-                    Some((_, c)) => *c += 1,
-                    None => a.srcs.push((source, 1)),
-                }
-            }
-            a.lat.sort_unstable();
-        }
-        aggs.push(a);
-        cur += 24 + bytes;
-    }
+    };
+    let hdr = snap.hdr;
+    let aggs = snap.aggs;
 
     if json {
         // --json（shell设计 §3 铁律首件）：纯净 stdout 单对象；字段保守
@@ -733,53 +678,25 @@ fn powertop_cmd(args: &[String]) {
 // 计数出口（cpu_ticks 周期原值——ns/CPU% 换算归消费方〔公约 5；cntfrq
 // 因子已带头〕）；不排序不聚合（快照序=SLEEPQ→RQ0→RQ1 头自述确定性）。
 
-/// state 序数 → 字符串（0=Ready/1=Running/2=Blocked/3=Exited〔结构性
-/// 不出现〕——域外诚实标 Unknown 不 panic）。
-fn procstat_state_name(s: u8) -> &'static str {
-    match s {
-        0 => "Ready",
-        1 => "Running",
-        2 => "Blocked",
-        3 => "Exited",
-        _ => "Unknown",
-    }
-}
-
-/// comm 零垫裁尾（[u8;8] → 尾零剥除的字符串；非 UTF-8 字节 lossy——任务
-/// 名是 ASCII，防御面）。
-fn procstat_comm_str(comm: &[u8; 8]) -> std::borrow::Cow<'_, str> {
-    let end = comm.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-    String::from_utf8_lossy(&comm[..end])
-}
+// state 序数→字符串、comm 裁尾、JSON 字串转义与快照走读（procstat_parse）在 lib。
 
 /// `ps --json` 取数与渲染（trace 先例同形：st<0〔含旧内核 -ENOSYS 诚实
 /// 降级〕/n<40 → stderr 一行 + exit 1；纯净 stdout 单对象——shell设计
 /// §3 铁律）。
 fn procstat_json_cmd() {
-    use berry_sys::{procstat_hdr_read, procstat_row_read};
-
     let mut buf = vec![0u8; berry_sys::TELEMETRY_PROCSTAT_MAX];
     let st = berry_sys::berry_telemetry_procstat_snapshot(buf.as_mut_ptr(), buf.len());
     if st < 0 {
         eprintln!("berryctl: ps err {}", st);
         exit(1);
     }
-    let n = st as usize;
-    if n < 40 {
-        eprintln!("berryctl: ps short snap n={n}");
-        exit(1);
-    }
-    let mut hb = [0u8; 40];
-    hb.copy_from_slice(&buf[..40]);
-    let hdr = procstat_hdr_read(&hb);
-    let start = hdr.hdr_bytes as usize;
-    let stride = hdr.rec_size as usize;
-    if start < 40 || stride < 40 || start > n {
-        eprintln!("berryctl: ps bad geom hb={} rs={}", hdr.hdr_bytes, hdr.rec_size);
-        exit(1);
-    }
-    // 行数 = 头 rows 与实写余量整行的 min（返回值/头双自证）。
-    let rows_n = (hdr.rows as usize).min((n - start) / stride);
+    let (hdr, rows) = match berryctl::procstat_parse(&buf[..st as usize]) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("berryctl: {}", e.line());
+            exit(1);
+        }
+    };
     let mut out = String::with_capacity(1024);
     out.push_str("{\"version\":");
     out.push_str(&hdr.version.to_string());
@@ -793,21 +710,19 @@ fn procstat_json_cmd() {
     out.push_str(&hdr.seen.to_string());
     out.push_str(",\"tasks\":[");
     let mut first = true;
-    for i in 0..rows_n {
-        let off = start + i * stride;
-        let mut rb = [0u8; 40];
-        rb.copy_from_slice(&buf[off..off + 40]);
-        let r = procstat_row_read(&rb);
+    for r in &rows {
         if !first {
             out.push(',');
         }
         first = false;
-        out.push_str("{\"comm\":\"");
-        out.push_str(&procstat_comm_str(&r.comm));
-        out.push_str("\",\"name_id\":");
+        // 任务名经 JSON 转义（引号、反斜杠、控制字节）——原先原样拼进对象，名字里带一个引号
+        // 整份 JSON 就读不回来。
+        out.push_str("{\"comm\":");
+        out.push_str(&berryctl::json_string(&berryctl::procstat_comm_str(&r.comm)));
+        out.push_str(",\"name_id\":");
         out.push_str(&r.name_id.to_string());
         out.push_str(",\"state\":\"");
-        out.push_str(procstat_state_name(r.state));
+        out.push_str(berryctl::procstat_state_name(r.state));
         out.push_str("\",\"kern\":");
         out.push_str(if r.kern != 0 { "true" } else { "false" });
         out.push_str(",\"home_cpu\":");
@@ -824,6 +739,66 @@ fn procstat_json_cmd() {
     }
     out.push_str("]}");
     println!("{}", out);
+}
+
+/// `stats [--json]`（CP-14 消费面）：直调内核 0x64 `process_stats`——
+/// **本进程**的运行账单记录（self_proc_h 自描述对，MANAGE 出生权）。
+/// 默认人读单行；`--json` 纯净 stdout 单对象（shell设计 §3 铁律；
+/// schema add-only——首件即锚）。
+fn stats_cmd(json: bool) {
+    let h = self_proc_h();
+    if h == 0 {
+        eprintln!("berryctl: no self proc handle");
+        exit(1);
+    }
+    let mut st = ProcessStatsV1 {
+        version: 0,
+        live_threads: 0,
+        cpu_ticks: 0,
+        switches: 0,
+        wakes: 0,
+        energy_uj: 0,
+        mem_bytes: 0,
+        rsv: 0,
+    };
+    let rc = berry_process_stats(h, &mut st);
+    if rc != 0 {
+        eprintln!("berryctl: stats err {}", rc);
+        exit(1);
+    }
+    if json {
+        let mut out = String::with_capacity(192);
+        out.push_str("{\"version\":");
+        out.push_str(&st.version.to_string());
+        out.push_str(",\"live_threads\":");
+        out.push_str(&st.live_threads.to_string());
+        out.push_str(",\"cpu_ticks\":");
+        out.push_str(&st.cpu_ticks.to_string());
+        out.push_str(",\"switches\":");
+        out.push_str(&st.switches.to_string());
+        out.push_str(",\"wakes\":");
+        out.push_str(&st.wakes.to_string());
+        out.push_str(",\"energy_uj\":");
+        out.push_str(&st.energy_uj.to_string());
+        out.push_str(",\"mem_bytes\":");
+        out.push_str(&st.mem_bytes.to_string());
+        out.push_str(",\"rsv\":");
+        out.push_str(&st.rsv.to_string());
+        out.push('}');
+        println!("{}", out);
+    } else {
+        println!(
+            "stats ver={} live_threads={} cpu_ticks={} switches={} wakes={} energy_uj={} mem_bytes={} rsv={}",
+            st.version,
+            st.live_threads,
+            st.cpu_ticks,
+            st.switches,
+            st.wakes,
+            st.energy_uj,
+            st.mem_bytes,
+            st.rsv
+        );
+    }
 }
 
 fn main() {
@@ -844,7 +819,9 @@ fn main() {
     // `--json` 首件（shell设计 §3 铁律：纯净 stdout 单对象、诊断走
     // stderr、schema add-only）。不进 smoke boot 序列（零标记面）。
     if sub == "trace" {
-        trace_cmd(args.get(2).map(String::as_str) == Some("--json"));
+        let json = args[2..].iter().any(|a| a == "--json");
+        let force_v1 = args[2..].iter().any(|a| a == "--v1");
+        trace_cmd(json, force_v1);
         exit(0);
     }
     // `powertop` 早分支（槽表读口刀雏形——「谁在挡住深睡」观测面）：直调
@@ -864,12 +841,44 @@ fn main() {
         procstat_json_cmd();
         exit(0);
     }
+    // `stats [--json]` 早分支（CP-14 消费面首件）：直调内核 0x64
+    // `process_stats`（trace/powertop/ps --json 先例位——非 psproto RPC、
+    // 无 gift 依赖，self_proc_h 自描述对即可）。默认人读单行；`--json`
+    // 纯净 stdout 单对象（shell设计 §3 铁律；schema add-only）。
+    if sub == "stats" {
+        let json = args[2..].iter().any(|a| a == "--json");
+        stats_cmd(json);
+        exit(0);
+    }
+    if sub == "caps" {
+        let json = args[2..].iter().any(|a| a == "--json");
+        let form = args[2..]
+            .windows(2)
+            .find(|w| w[0] == "--form")
+            .map(|w| w[1].as_str())
+            .unwrap_or("phone");
+        match berryctl::render_caps(form, json) {
+            Some(line) => {
+                println!("{line}");
+                exit(0);
+            }
+            None => {
+                eprintln!("berryctl: unknown form `{form}`");
+                exit(2);
+            }
+        }
+    }
+    if sub == "forms" {
+        let json = args[2..].iter().any(|a| a == "--json");
+        println!("{}", berryctl::render_all_forms(json));
+        exit(0);
+    }
     let op: u8 = match sub {
         "ver" => OP_VER,
         "ps" => OP_PS_LIST,
         "mem" => OP_MEM,
         _ => {
-            eprintln!("usage: berryctl ver|ps|mem|power|trace|powertop");
+            eprintln!("usage: berryctl ver|ps|mem|power|trace[--json|--v1]|powertop|stats[--json]");
             exit(1);
         }
     };

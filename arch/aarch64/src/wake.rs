@@ -37,17 +37,36 @@ use crate::wake_gen::{
 // wakeface 镜像测试红双执法。原子 cell/到达计数物理臂留壳。
 use berry_wakeface::{restore_valid as wf_restore_valid, slot_index as wf_slot_index, IrqMap};
 
-/// per-CPU cell 数（QEMU virt `-smp 2` 钉 2——canary 表同口径）。
-const CPUS: usize = 2;
+/// Lock Model #62 Wave 2F 修复：原 `[AtomicU8; 2]` 在 >=4 核 SMP 上 CPU 1..15 共享 `CELL[1]`
+/// 造成 IRQ 唤醒源跨核互相覆写，且 CPU0/CPU1 同处一条 64B 缓存行在每次中断与切换时产生伪共享；
+/// 扩至 16 核 × 64B 缓存行对齐独立单元（CPU0=KERNEL_BOOT，CPU1..15=NONE）。
+const CPUS: usize = 16;
 
-/// per-CPU 唤醒归因语境 cell。初值见模块头；拓扑槽外读收敛尾槽（防御，
-/// boot 期 mp 不明窗——`ring_write` 同惯例）。
-static CELL: [AtomicU8; CPUS] =
-    [AtomicU8::new(WAKE_SRC_KERNEL_BOOT), AtomicU8::new(WAKE_SRC_NONE)];
+#[repr(align(64))]
+struct AlignedWakeCell(AtomicU8);
+
+static CELL: [AlignedWakeCell; CPUS] = [
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_KERNEL_BOOT)),
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_NONE)),
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_NONE)),
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_NONE)),
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_NONE)),
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_NONE)),
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_NONE)),
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_NONE)),
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_NONE)),
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_NONE)),
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_NONE)),
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_NONE)),
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_NONE)),
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_NONE)),
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_NONE)),
+    AlignedWakeCell(AtomicU8::new(WAKE_SRC_NONE)),
+];
 
 #[inline]
 fn cell() -> &'static AtomicU8 {
-    &CELL[crate::smp::cpu_id().min(CPUS - 1)]
+    &CELL[crate::smp::cpu_id().min(CPUS - 1)].0
 }
 
 /// 读当前核的唤醒归因语境（内核 `on_wake` per-source 记账读点）。

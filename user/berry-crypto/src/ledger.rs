@@ -238,7 +238,9 @@ impl TrustLedger {
         self.apps().iter().find(|r| r.id() == id)
     }
 
-    /// 单一解释解析（永不 panic、零分配、输入只借用）。
+    /// 单一解释解析（永不 panic、零分配、输入只借用）。条目与记录内的键各至多
+    /// 一次——重复即 [`LedgerErr::DupKey`]（2026-12-07 前标量键是「后者胜」，
+    /// 同一份账本在别的解析器手里是另一种读法）。
     pub fn parse(src: &[u8]) -> Result<Self, LedgerErr> {
         if src.len() > LEDGER_SRC_MAX {
             return Err(LedgerErr::TooLarge);
@@ -326,6 +328,9 @@ impl TrustLedger {
                 continue;
             }
             if section == Section::App {
+                if have_app.seen(key) {
+                    return Err(LedgerErr::DupKey); // 记录内重复键：不取「后者胜」
+                }
                 let slot = &mut ledger.apps[ledger.apps_len - 1];
                 match key {
                     b"id" => {
@@ -357,12 +362,17 @@ impl TrustLedger {
                 lines.advance(le);
                 continue;
             }
+            if have.seen(key) {
+                return Err(LedgerErr::DupKey); // 条目内重复键：不取「后者胜」
+            }
             match key {
                 b"anchors" => {
                     // 多行内联表数组：值窗 = 源字节连续窗（零分配）。首行
                     // 值区 = '=' 后首非空格起、剥注释后行尾止；括号深度未
-                    // 闭合则逐物理行延伸（注释行按剥后空行跳过——括号计数
-                    // 不见 '#'，串外 '#' 语法上只可能是注释）。
+                    // 闭合则逐物理行延伸。值窗跨行后中间行的行尾注释原文
+                    // 留在窗内——收口判据 [`bracket_depth`] 自己跳注释
+                    // （串外 '#' 至行尾不计括号；早先只对末行剥注释，
+                    // 中间行注释里的一个孤立括号就会把窗一路延到文尽）。
                     let stripped = strip_comment(raw);
                     let eq = stripped.iter().position(|&b| b == b'=').ok_or(LedgerErr::BadLine)?;
                     let mut vstart = ls + eq + 1;
@@ -547,6 +557,21 @@ struct EntryFields {
 }
 
 impl EntryFields {
+    /// 该键是否已在本条目出现过（重复键拒——单一解释，TOML 同表重复键非法）。
+    fn seen(&self, key: &[u8]) -> bool {
+        match key {
+            b"id" => self.id,
+            b"anchors" => self.anchors,
+            b"gen_max" => self.gen_max,
+            b"ver_max" => self.ver_max,
+            b"kind" => self.kind,
+            b"issued_by" => self.issued_by,
+            b"cert_status" => self.cert_status,
+            b"last_revision" => self.last_revision,
+            _ => false,
+        }
+    }
+
     fn mark(&mut self, key: &[u8]) {
         match key {
             b"id" => self.id = true,
@@ -584,6 +609,18 @@ struct AppFields {
 }
 
 impl AppFields {
+    /// 该键是否已在本记录出现过（重复键拒——同 [`EntryFields::seen`]）。
+    fn seen(&self, key: &[u8]) -> bool {
+        match key {
+            b"id" => self.id,
+            b"pk" => self.pk,
+            b"source" => self.source,
+            b"boots" => self.boots,
+            b"ver_max" => self.ver_max,
+            _ => false,
+        }
+    }
+
     fn mark(&mut self, key: &[u8]) {
         match key {
             b"id" => self.id = true,
@@ -758,17 +795,26 @@ fn valid_lineage_id(s: &[u8]) -> bool {
     s.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// 括号深度（字符串外计 `[`/`]`/`{`/`}`——多行 anchors 收口判据）。
+/// 括号深度（字符串外计 `[`/`]`/`{`/`}`——多行 anchors 收口判据）。串外
+/// `#` 至行尾是注释、不计（值窗里中间行的注释原文在窗内）。
 fn bracket_depth(s: &[u8]) -> i32 {
     let mut d = 0i32;
     let mut in_str = false;
-    for &b in s {
-        match b {
+    let mut i = 0;
+    while i < s.len() {
+        match s[i] {
             b'"' => in_str = !in_str,
+            b'#' if !in_str => {
+                while i < s.len() && s[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
             b'[' | b'{' if !in_str => d += 1,
             b']' | b'}' if !in_str => d -= 1,
             _ => {}
         }
+        i += 1;
     }
     d
 }
@@ -1434,5 +1480,166 @@ last_revision = 0
         assert_eq!(LedgerErr::GenRollback.word(), "gen-rollback");
         assert_eq!(LedgerErr::VerRollback.word(), "ver-rollback");
         assert_eq!(LedgerErr::UnknownSource.word(), "unknown-source");
+    }
+
+    // 10. 齐备性按节收口：九键/五键缺任一 = MissingKey（中间键也拒，不只末键；
+    //     缺 id 报的是 MissingKey 不是 BadLineage）；节头换节即收口——缺键 /
+    //     撞 id 出现在非末节也拒。
+    #[test]
+    fn required_keys_close_per_section() {
+        // 条目九键逐个去行（anchors 连值窗三行一起去）。
+        const BLOCK: &str = "anchors = [\n  { pk = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\", type = \"system\" },\n]\n";
+        for key in ["id", "anchors", "gen_max", "ver_max", "kind", "issued_by", "cert_status", "last_revision"] {
+            let cut = if key == "anchors" {
+                CANONICAL.replace(BLOCK, "")
+            } else {
+                CANONICAL.lines().filter(|l| !l.starts_with(&format!("{key} = "))).collect::<Vec<_>>().join("\n")
+            };
+            assert_eq!(bad(&cut), LedgerErr::MissingKey, "entry without {key}");
+        }
+        let app = |id: &str| {
+            format!(
+                "\n[[app]]\nid = \"{id}\"\npk = \"0101010101010101010101010101010101010101010101010101010101010101\"\nsource = \"builtin\"\nboots = 1\nver_max = 0\n"
+            )
+        };
+        // 记录五键逐个去行。
+        for key in ["id", "pk", "source", "boots", "ver_max"] {
+            let cut: String =
+                app("A1").lines().filter(|l| !l.starts_with(&format!("{key} = "))).collect::<Vec<_>>().join("\n");
+            assert_eq!(bad(&format!("{EXEMPLAR}{cut}\n")), LedgerErr::MissingKey, "app without {key}");
+        }
+        let entry = |id: &str| {
+            format!(
+                "\n[[lineage]]\nid = \"{id}\"\nanchors = [\n  {{ pk = \"0202020202020202020202020202020202020202020202020202020202020202\", type = \"tofu\" }},\n]\ngen_max = 0\nver_max = 0\nkind = \"\"\nissued_by = \"\"\ncert_status = \"\"\nlast_revision = 0\n"
+            )
+        };
+        // 中间条目缺 kind / 撞 id（其后都还有一条完整条目）。
+        let mid = entry("second").replace("kind = \"\"\n", "");
+        assert_eq!(bad(&format!("{CANONICAL}{mid}{}", entry("third"))), LedgerErr::MissingKey);
+        assert_eq!(bad(&format!("{CANONICAL}{}{}", entry("upstream"), entry("third"))), LedgerErr::DupLineage);
+        // 条目缺键后换 [[app]] 节 / 记录缺键后接下一记录 / 中间记录撞 id。
+        let no_kind = CANONICAL.replace("kind = \"\"\n", "");
+        assert_eq!(bad(&format!("{no_kind}{}", app("A1"))), LedgerErr::MissingKey);
+        let no_boots = app("A1").replace("boots = 1\n", "");
+        assert_eq!(bad(&format!("{EXEMPLAR}{no_boots}{}", app("A2"))), LedgerErr::MissingKey);
+        assert_eq!(bad(&format!("{EXEMPLAR}{}{}{}", app("A1"), app("A1"), app("A2"))), LedgerErr::DupApp);
+    }
+
+    // 11. 行形拒面补钉：tab（全文级——数据行与注释行都拒）、节头行尾垃圾、
+    //     键形三面（键含空格 / 空值 / 空键）、引号串内嵌 " \ #、数字乘法溢出、
+    //     表内引号串带 #、串内 # 不是注释。
+    #[test]
+    fn line_shape_faces() {
+        assert_eq!(bad(&CANONICAL.replace("schema = 1\n", "schema = 1\t\n")), LedgerErr::BadLine);
+        assert_eq!(bad(&format!("# lead\tcomment\n{CANONICAL}")), LedgerErr::BadLine);
+        assert_eq!(bad(&CANONICAL.replace("[[lineage]]\n", "[[lineage]] x\n")), LedgerErr::BadLine);
+        let app = "\n[[app]]\nid = \"A1\"\npk = \"0101010101010101010101010101010101010101010101010101010101010101\"\nsource = \"builtin\"\nboots = 1\nver_max = 0\n";
+        assert_eq!(bad(&format!("{EXEMPLAR}{}", app.replace("[[app]]\n", "[[app]] x\n"))), LedgerErr::BadLine);
+        assert_eq!(bad(&CANONICAL.replace("gen_max = 3", "gen max = 3")), LedgerErr::BadLine);
+        assert_eq!(bad(&CANONICAL.replace("gen_max = 3", "gen_max =")), LedgerErr::BadLine);
+        assert_eq!(bad(&CANONICAL.replace("gen_max = 3", " = 3")), LedgerErr::BadLine);
+        assert_eq!(bad(&CANONICAL.replace("id = \"upstream\"", "id = \"a\"b\"")), LedgerErr::BadLine);
+        assert_eq!(bad(&CANONICAL.replace("id = \"upstream\"", "id = \"a\\b\"")), LedgerErr::BadLine);
+        assert_eq!(bad(&CANONICAL.replace("id = \"upstream\"", "id = \"a#b\"")), LedgerErr::BadLine);
+        // 乘法溢出（10 位、乘 10 就溢）；加法溢出面在 tests/ledger_adversarial.rs。
+        assert_eq!(bad(&CANONICAL.replace("gen_max = 3", "gen_max = 9999999999")), LedgerErr::BadNum);
+        assert_eq!(bad(&CANONICAL.replace("type = \"system\"", "type = \"to#fu\"")), LedgerErr::BadLine);
+        // 串内 # 不是注释（剥离只在字符串外截）。值窗是源字节的连续切片：续行被截短
+        // 后一延伸就整段回来，所以这一面只在「截短即终局」处看得见——带 # 的那一行
+        // 是值窗末行又是文末最后一行：原码的窗已闭合，进表解析报 BadLine；剥离若把
+        // 串内 # 当注释，窗在 # 处被截、括号没闭合、再要一行而文已尽——BadAnchors。
+        let mut last = CANONICAL[..CANONICAL.find("anchors = [").unwrap()].to_string();
+        last.push_str("anchors = [{ type = \"to#fu\", pk = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" }]");
+        assert_eq!(bad(&last), LedgerErr::BadLine);
+    }
+
+    // 12. id 帽两面：lineage id 16B 收 / 17B 拒，app id 24B 收 / 25B 拒——帽前检
+    //     掉了是定长槽切片越界 panic，不是拒。
+    #[test]
+    fn id_caps_boundary() {
+        let (sixteen, seventeen) = ("a".repeat(16), "a".repeat(17));
+        let at_cap = CANONICAL.replace("id = \"upstream\"", &format!("id = \"{sixteen}\""));
+        assert_eq!(ok(&at_cap).lineages()[0].id(), sixteen.as_bytes());
+        assert_eq!(bad(&CANONICAL.replace("id = \"upstream\"", &format!("id = \"{seventeen}\""))), LedgerErr::BadLineage);
+        let id24 = "P3offic.devside_9a-b.xyz";
+        assert_eq!(id24.len(), APP_ID_MAX);
+        let app = |id: &str| {
+            format!(
+                "\n[[app]]\nid = \"{id}\"\npk = \"0101010101010101010101010101010101010101010101010101010101010101\"\nsource = \"builtin\"\nboots = 1\nver_max = 0\n"
+            )
+        };
+        assert_eq!(ok(&format!("{EXEMPLAR}{}", app(id24))).apps()[0].id(), id24.as_bytes());
+        assert_eq!(bad(&format!("{EXEMPLAR}{}", app(&format!("{id24}z")))), LedgerErr::BadLineage);
+    }
+
+    // 13. anchors 内联表：缺 pk = MissingKey（不取全零钥）；表内尾逗号 =
+    //     BadAnchors（严格形），数组级尾逗号容忍——canonical 形本就带。
+    #[test]
+    fn anchors_table_faces() {
+        const PK2: &str = "0202020202020202020202020202020202020202020202020202020202020202";
+        let with = |anchors: &str| {
+            CANONICAL.replace(
+                "anchors = [\n  { pk = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\", type = \"system\" },\n]\n",
+                &format!("anchors = {anchors}\n"),
+            )
+        };
+        assert_eq!(bad(&with(&format!("[ {{ type = \"tofu\" }} ]"))), LedgerErr::MissingKey);
+        assert_eq!(bad(&with(&format!("[ {{ pk = \"{PK2}\", type = \"tofu\", }} ]"))), LedgerErr::BadAnchors);
+        let one = ok(&with(&format!("[ {{ pk = \"{PK2}\", type = \"tofu\" }}, ]")));
+        assert_eq!(one.lineages()[0].anchors()[0].ty, AnchorType::Tofu);
+        assert_eq!(one.lineages()[0].anchors()[0].pk, [0x02; PK_LEN]);
+    }
+
+    // 14. 条目 ver 水位：v1 恒 0 占位，但照解析、照发射——既有用例的条目
+    //     ver_max 全是 0，解析与发射两头掉了都看不见；顺带钉多位数的发射形。
+    #[test]
+    fn lineage_ver_max_roundtrip() {
+        let src = CANONICAL
+            .replace("gen_max = 3", "gen_max = 4294967295")
+            .replace("ver_max = 0", "ver_max = 1234567890");
+        let l = ok(&src);
+        assert_eq!(l.lineages()[0].ver_max, 1234567890);
+        let mut out = [0u8; LEDGER_SRC_MAX];
+        let n = l.emit(&mut out).expect("emit ok");
+        let text = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(text.contains("\ngen_max = 4294967295\nver_max = 1234567890\nkind = \"\"\n"), "{text}");
+        assert_eq!(ok(text), l);
+        assert_eq!(bad(&CANONICAL.replace("ver_max = 0", "ver_max = 01")), LedgerErr::BadNum);
+    }
+
+    // 15. 拒因词表 23 个词全钉（eco 行 / CLI 决策行消费面——add-only 与枚举
+    //     同步；tests/ledger_adversarial.rs 的 WORDS 只查「词在闭集里」，
+    //     不查映射）。
+    #[test]
+    fn ledger_err_words_pin() {
+        let words = [
+            (LedgerErr::TooLarge, "too-large"),
+            (LedgerErr::BadLine, "bad-line"),
+            (LedgerErr::UnknownSection, "unknown-section"),
+            (LedgerErr::UnknownKey, "unknown-key"),
+            (LedgerErr::DupKey, "dup-key"),
+            (LedgerErr::MissingKey, "missing-key"),
+            (LedgerErr::BadSchema, "bad-schema"),
+            (LedgerErr::BadLineage, "bad-lineage"),
+            (LedgerErr::BadNum, "bad-num"),
+            (LedgerErr::BadAnchors, "bad-anchors"),
+            (LedgerErr::BadPk, "bad-pk"),
+            (LedgerErr::UnknownAnchorType, "unknown-anchor-type"),
+            (LedgerErr::V4NonEmpty, "v4-non-empty"),
+            (LedgerErr::DupLineage, "dup-lineage"),
+            (LedgerErr::DupAnchor, "dup-anchor"),
+            (LedgerErr::TooManyLineages, "too-many-lineages"),
+            (LedgerErr::NoLineage, "no-lineage"),
+            (LedgerErr::BadOutLen, "bad-out-len"),
+            (LedgerErr::GenRollback, "gen-rollback"),
+            (LedgerErr::VerRollback, "ver-rollback"),
+            (LedgerErr::UnknownSource, "unknown-source"),
+            (LedgerErr::DupApp, "dup-app"),
+            (LedgerErr::TooManyApps, "too-many-apps"),
+        ];
+        assert_eq!(words.len(), 23);
+        for (e, w) in words {
+            assert_eq!(e.word(), w);
+        }
     }
 }

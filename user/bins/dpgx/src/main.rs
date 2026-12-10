@@ -10,6 +10,10 @@
 //!
 //! 双生配对：同一 bin 文件两次拉起，demand 胎（svcmgr 钩子在位）vs
 //! eager 胎（berry-exec `EagerGuard` 摘钩）——唯一变量 = 装载分支。
+//!
+//! TLS：本程序没有带初值的线程局部量，要保持没有——链接脚本把页齐填充放在
+//! TLS 模板之前，模板长固定；非空的 `.tdata` 会撞 tools/tlsscan.py 的 F1
+//! （见 link-dpgx.ld）。
 
 use std::io::Read;
 

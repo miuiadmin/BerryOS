@@ -7,16 +7,19 @@
 //!   走，§3.7 分型的消费面）；v1 无 clip 视图（挂账——子命中不受父界
 //!   裁剪，保守正确）。
 //! - 手势 referee（每 pointer_id 独立状态 {down_node, down_xy,
-//!   dragging}）：DOWN→hit→`Press`；MOVE 距按下点 > [`crate::DRAG_SLOP_PX`]
-//!   → `DragStart` 此后 `DragMove`；UP→在拖 `DragEnd` / 不在
-//!   `Release`+`Click`；CANCEL 终止手势**不补 UP**（对齐条 14）——拖中
-//!   `DragEnd`+`Cancel` 双发、非拖仅 `Cancel`。
+//!   dragging}）：DOWN→hit→`Press`；MOVE 距按下点 > 闲散（`dispatch` 的
+//!   `drag_slop_px` 入参——`Ui` 的档：紧凑 [`crate::DRAG_SLOP_PX`]、大档
+//!   [`crate::DRAG_SLOP_BIG_PX`]）→ `DragStart` 此后 `DragMove`；UP→在拖
+//!   `DragEnd` / 不在 `Release`+`Click`；CANCEL 终止手势**不补 UP**（对齐
+//!   条 14）——拖中 `DragEnd`+`Cancel` 双发、非拖仅 `Cancel`。
 //! - 双击/长按语义（总攻批 2，P2 缺陷 4/5）：双击 = 双击窗
 //!   （[`DOUBLE_TAP_WINDOW_NS`]）内同节点二次 Click 的 UP 追加
 //!   `DoubleClick`——Click 不抑制（add-only，快速连点零损失）；长按 =
 //!   DOWN 后 slop 内静止超 [`LONG_PRESS_NS`] 产 `LongPress`（事件时戳
 //!   驱动：静止期有事件流随流早发、零流由 UP 兜底），长按已消费的 UP
-//!   只产 `Release` 不再产 `Click`。
+//!   只产 `Release` 不再产 `Click`。**事件序不变量**：同一手势的
+//!   `LongPress` 恒先于 `Release`（早出面与 UP 兜底面同序）——消费端据
+//!   「Release 之前见过同节点 LongPress」即可分辨「长按过的抬起」。
 //! - GUI-6 D15 referee v2：每指针位 8 样本速度环（96ms 窗首末差分 →
 //!   DragEnd.vx/vy，px/s 钳 ±32768）+ 锁轴（slop **保持欧氏判定**零漂；
 //!   触发时位移主轴 `|dx|>=|dy|`→X（tie 取 X），DragMove 只透传锁定轴
@@ -55,12 +58,13 @@ const VEL_CLAMP: i32 = 32_768;
 /// 失；Android ViewConfiguration DOUBLE_TAP_TIMEOUT=300ms 同值）。
 const DOUBLE_TAP_WINDOW_NS: u64 = 300_000_000;
 
-/// 长按阈（总攻批 2，P2 缺陷 5）：DOWN 后 slop 内静止（未出手势）超此
-/// 值 → [`Msg::LongPress`]（Android ViewConfiguration 域 400-500ms 取
-/// 中）。时序判据纯事件时戳驱动（referee 无定时面）：静止期有事件流
-/// （微抖 MOVE——未出手势即仍在按下点语义域）随流早发；零流场景由 UP
-/// 收尾兜底。长按消费后的 UP 只产 Release 不再产 Click。
-const LONG_PRESS_NS: u64 = 450_000_000;
+/// 长按阈（总攻批 2，P2 缺陷 5）：DOWN 后 slop 内静止（未出手势）超此值
+/// → [`Msg::LongPress`]（Android ViewConfiguration 域 400-500ms 取中）。
+/// 树内单源——`gesture.rs` 的 `LongPressGesture` 缺省经 `pub use` 取本值。
+/// 时序判据纯事件时戳驱动（referee 无定时面）：静止期有事件流（微抖
+/// MOVE——未出手势即仍在按下点语义域）随流早发；零流场景由 UP 收尾兜底。
+/// 长按消费后的 UP 产 LongPress+Release、不再产 Click。
+pub const LONG_PRESS_NS: u64 = 450_000_000;
 
 /// 速度环样本（原始指针位——resample 替换**前**的 (ts,x,y)；16B/条）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,9 +278,18 @@ pub(crate) fn u32_to_i32_sat(v: u32) -> i32 {
     }
 }
 
-/// 树命中检测（topmost 优先）：`root` 为根槽（NONE/死槽 → None）。
+/// 树命中检测（topmost 优先）：`root` 为根槽（NONE/死槽 → None）；
+/// `transparent` 为命中透明侧表（[`crate::Ui::set_hit_transparent`] 登记——
+/// 表内节点自己不参与命中、子树照常下钻，按完整 `NodeId` 含代数比对，
+/// 悬空句柄不会误中复用槽）。
 /// pub(crate) 供 lib.rs `Ui::node_at` 委托与 dispatch 共用单源。
-pub(crate) fn node_at(nodes: &[Option<Node>], root: u32, x: i32, y: i32) -> Option<NodeId> {
+pub(crate) fn node_at(
+    nodes: &[Option<Node>],
+    root: u32,
+    transparent: &[NodeId],
+    x: i32,
+    y: i32,
+) -> Option<NodeId> {
     if root == NONE {
         return None;
     }
@@ -284,16 +297,18 @@ pub(crate) fn node_at(nodes: &[Option<Node>], root: u32, x: i32, y: i32) -> Opti
         Some(Some(n)) if n.alive => {}
         _ => return None,
     }
-    hit_walk(nodes, root, 0, 0, x as i64, y as i64, 0)
+    hit_walk(nodes, root, transparent, 0, 0, x as i64, y as i64, 0)
 }
 
 /// 自 `slot` 子树的深度优先命中（兄弟逆序 = 后画者优先 = topmost）。
 /// `ex/ey` = 祖先链累计原点（含各节点 x/y 与 ox/oy paint 偏移）；
 /// i64 累计防 i32 祖先链加法溢出。环/死槽防御：步数以 nodes.len() 为
 /// 帽，异常树放弃命中返 None（零 panic）。
+#[allow(clippy::too_many_arguments)]
 fn hit_walk(
     nodes: &[Option<Node>],
     slot: u32,
+    transparent: &[NodeId],
     ex: i64,
     ey: i64,
     x: i64,
@@ -321,7 +336,9 @@ fn hit_walk(
     // 收起态 Collapse：子不参与命中（第三批三面同守卫——layout 不摆
     // 位 + paint 不发射 + hit 不命中；不可见即不可命中，陈旧 bounds
     // 不拦截收起后兄弟上移占据区）。
-    let kids_live = !matches!(&n.props, crate::desc::Props::Collapse(cp) if !cp.expanded);
+    // Scroll/List 视口：paint 把溢出子裁到容器界（paint「③ clip 面」），命中同律——按下点不在视口里就不进子树；否则滚出视口的内容在屏幕上与别的节点重叠、z 序又更高，按下被看不见的内容抢走。
+    let viewport_clip = matches!(n.kind, crate::desc::ViewKind::Scroll | crate::desc::ViewKind::List) && !inside;
+    let kids_live = !viewport_clip && !matches!(&n.props, crate::desc::Props::Collapse(cp) if !cp.expanded);
     let mut tail = if kids_live { n.first_child } else { NONE };
     let mut guard = 0usize;
     while tail != NONE {
@@ -346,7 +363,7 @@ fn hit_walk(
         if back > nodes.len() {
             return None; // prev_sib 环防御
         }
-        if let Some(id) = hit_walk(nodes, sib, bx, by, x, y, depth + 1) {
+        if let Some(id) = hit_walk(nodes, sib, transparent, bx, by, x, y, depth + 1) {
             return Some(id);
         }
         match nodes.get(sib as usize) {
@@ -356,10 +373,18 @@ fn hit_walk(
     }
 
     // Root = viewport 持有者**不参与命中**（背景按压 = 无命中——与
-    // lib.rs `Ui::node_at` 同语义：公共查询与 pump 消费两入口单一结论）
-    if inside && n.kind != crate::desc::ViewKind::Root {
+    // lib.rs `Ui::node_at` 同语义：公共查询与 pump 消费两入口单一结论）。
+    // Spacer 同律不参与：弹性占位只推位、无视觉无交互，点在它的余量上
+    // 穿到它底下的节点（前一个兄弟或祖先），与没有这个占位时一致。
+    // 命中透明侧表登记节点同律不参与自身命中（子树已于上文照常下钻）。
+    let id = NodeId(((n.gen as u32) << 16) | slot);
+    if inside
+        && n.kind != crate::desc::ViewKind::Root
+        && n.kind != crate::desc::ViewKind::Spacer
+        && !transparent.contains(&id)
+    {
         // gen<<16 | idx 打包（§3.1——代数防 use-after-free 误用）
-        return Some(NodeId(((n.gen as u32) << 16) | slot));
+        return Some(id);
     }
     None
 }
@@ -372,16 +397,27 @@ fn push_msg(gesture: &mut Gesture, out: &mut MsgBuf, m: Msg) {
     }
 }
 
-/// 手势 referee 主入口（§6 冻结签名）：单事件进 → Msg 出。
-/// phase 未知值（含 hover 5–7 留位）静默忽略——v1 无 hover 面。
-pub(crate) fn dispatch(gesture: &mut Gesture, nodes: &[Option<Node>], root: u32, ev: PtrEvent, out: &mut MsgBuf) {
+/// 手势 referee 主入口（§6 冻结签名）：单事件进 → Msg 出。`drag_slop_px`
+/// = 闲散（px，`Ui::drag_slop_px`）；`transparent` = 命中透明侧表切片
+/// （与 `Ui::node_at` 共用单源）；phase 未知值（含 hover 5–7 留位）静默
+/// 忽略——v1 无 hover 面。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch(
+    gesture: &mut Gesture,
+    drag_slop_px: i64,
+    nodes: &[Option<Node>],
+    root: u32,
+    transparent: &[NodeId],
+    ev: PtrEvent,
+    out: &mut MsgBuf,
+) {
     // wire u32 → 内部 i32（slop 几何用）；Msg 载荷仍携 wire u32 原值
     let x = u32_to_i32_sat(ev.x);
     let y = u32_to_i32_sat(ev.y);
 
     match ev.phase {
         berry_guiproto::PHASE_DOWN => {
-            let hit = node_at(nodes, root, x, y);
+            let hit = node_at(nodes, root, transparent, x, y);
             let i = match gesture.acquire(ev.pointer_id) {
                 Some(i) => i,
                 None => {
@@ -426,13 +462,13 @@ pub(crate) fn dispatch(gesture: &mut Gesture, nodes: &[Option<Node>], root: u32,
                 };
                 push_msg(gesture, out, Msg::DragMove { node, x: mx, y: my, resampled: false });
             } else {
-                // slop 判定：按下点欧氏距离平方 > 8²（i64 平方比较无
+                // slop 判定：按下点欧氏距离平方 > slop²（i64 平方比较无
                 // 开方无溢出；严格 > ——恰在 slop 圈上不算拖）。D15：判定
                 // **保持欧氏**零漂（input 既有钉板不动）；触发时锁轴 =
                 // 位移主轴（|dx|>=|dy| → X，tie 取 X——对角对称例无 Y 偏置）。
                 let dx = x as i64 - g.down_x as i64;
                 let dy = y as i64 - g.down_y as i64;
-                let slop = crate::DRAG_SLOP_PX as i64;
+                let slop = drag_slop_px;
                 if dx * dx + dy * dy > slop * slop {
                     g.dragging = true;
                     g.axis = if dx.abs() >= dy.abs() { Axis::X } else { Axis::Y };
@@ -471,30 +507,32 @@ pub(crate) fn dispatch(gesture: &mut Gesture, nodes: &[Option<Node>], root: u32,
             let node = NodeId(node);
             if dragging {
                 push_msg(gesture, out, Msg::DragEnd { node, vx, vy });
+            } else if lp || ev.ts_ns.saturating_sub(down_ts) > LONG_PRESS_NS {
+                // 长按面（总攻批 2）：早出面已发（lp）或本 UP 兜底首发
+                // （静止零事件流——held 超阈即证）——长按已消费，不再产
+                // Click。兜底首发时 LongPress **先于** Release 发（事件序
+                // 不变量：同一手势 LongPress 恒先于 Release——消费端据
+                // 「Release 之前见过同节点 LongPress」分辨长按过的抬起）；
+                // Release 照产（按压视觉还原链不断）。
+                if !lp {
+                    push_msg(gesture, out, Msg::LongPress { node });
+                }
+                push_msg(gesture, out, Msg::Release { node, x: ev.x, y: ev.y });
             } else {
                 push_msg(gesture, out, Msg::Release { node, x: ev.x, y: ev.y });
-                if lp || ev.ts_ns.saturating_sub(down_ts) > LONG_PRESS_NS {
-                    // 长按面（总攻批 2）：早出面已发（lp）或本 UP 兜底首发
-                    // （静止零事件流——held 超阈即证）——长按已消费，不再
-                    // 产 Click；Release 照产（按压视觉还原链不断）。
-                    if !lp {
-                        push_msg(gesture, out, Msg::LongPress { node });
-                    }
+                push_msg(gesture, out, Msg::Click { node });
+                // 双击窗（总攻批 2）：同节点两次 Click 的 UP 间隔 ≤ 窗
+                // 值 → Click 后追加 DoubleClick（Click 不抑制——add-
+                // only）；成对清锚，三连击 = 新窗首击。
+                let dbl = gesture.last_click_node == node.0
+                    && ev.ts_ns >= gesture.last_click_ts
+                    && ev.ts_ns - gesture.last_click_ts <= DOUBLE_TAP_WINDOW_NS;
+                if dbl {
+                    push_msg(gesture, out, Msg::DoubleClick { node });
+                    gesture.last_click_node = NONE;
                 } else {
-                    push_msg(gesture, out, Msg::Click { node });
-                    // 双击窗（总攻批 2）：同节点两次 Click 的 UP 间隔 ≤ 窗
-                    // 值 → Click 后追加 DoubleClick（Click 不抑制——add-
-                    // only）；成对清锚，三连击 = 新窗首击。
-                    let dbl = gesture.last_click_node == node.0
-                        && ev.ts_ns >= gesture.last_click_ts
-                        && ev.ts_ns - gesture.last_click_ts <= DOUBLE_TAP_WINDOW_NS;
-                    if dbl {
-                        push_msg(gesture, out, Msg::DoubleClick { node });
-                        gesture.last_click_node = NONE;
-                    } else {
-                        gesture.last_click_node = node.0;
-                        gesture.last_click_ts = ev.ts_ns;
-                    }
+                    gesture.last_click_node = node.0;
+                    gesture.last_click_ts = ev.ts_ns;
                 }
             }
         }

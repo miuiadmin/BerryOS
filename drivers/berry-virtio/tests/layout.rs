@@ -90,6 +90,31 @@ fn publish_truncated() {
 }
 
 #[test]
+fn live_handoff_seed_continues_the_device_cursor() {
+    let lay = RingLayout::new(16).unwrap();
+    let mut ring = [0u8; 4096];
+    seed_live(&mut ring, &lay, LIVE_CTRL_PUBLISHED).unwrap();
+    assert_eq!(get_u16(&ring, lay.avail_off + 2).unwrap(), LIVE_CTRL_PUBLISHED);
+    assert_eq!(used_idx(&ring, &lay).unwrap(), LIVE_CTRL_PUBLISHED);
+    // 其余字节不动，首条命令落槽 5 % 16、序号 6——设备侧游标停在 5，恰好衔接。
+    publish(&mut ring, &lay, 0).unwrap();
+    assert_eq!(get_u16(&ring, lay.avail_off + 4 + 2 * 5).unwrap(), 0);
+    assert_eq!(get_u16(&ring, lay.avail_off + 2).unwrap(), LIVE_CTRL_PUBLISHED + 1);
+    // 环绕：65535 续一条回到 0。
+    let mut ring = [0xEEu8; 4096];
+    seed_live(&mut ring, &lay, 0xFFFF).unwrap();
+    publish(&mut ring, &lay, 1).unwrap();
+    assert_eq!(get_u16(&ring, lay.avail_off + 2).unwrap(), 0);
+    assert_eq!(get_u16(&ring, lay.avail_off + 4 + 2 * 15).unwrap(), 1);
+    // used.idx 落不进页的截断缓冲必拒（avail 先写成、used 后拒——调用方看返回值）。
+    let mut short = [0u8; 514];
+    assert!(seed_live(&mut short, &lay, 3).is_none());
+    // 契约钉板：装载器收尾序五条、活设备四位置满。
+    assert_eq!(LIVE_CTRL_PUBLISHED, 5);
+    assert_eq!(ST_LIVE, 0xF);
+}
+
+#[test]
 fn used_face() {
     let lay = RingLayout::new(16).unwrap();
     let mut ring = [0u8; 4096];
@@ -100,6 +125,31 @@ fn used_face() {
     assert_eq!(used_idx(&ring, &lay).unwrap(), 1);
     assert_eq!(used_ent(&ring, &lay, 0).unwrap(), (3, 513));
     assert!(used_ent(&ring, &lay, 16).is_none()); // i == qsize
+}
+
+#[test]
+fn wait_step_spins_then_sleeps_then_gives_up() {
+    const CAP: u64 = 10_000_000_000;
+    for spin in [0u64, 1, 500_000, 3_000_000] {
+        // 自旋窗内不睡（窗为零时没有这一段）；自旋窗起一步一睡；到帽放弃（恰在帽上也算到）。
+        if spin > 0 {
+            assert_eq!(wait_step(0, CAP, spin), WaitStep::Poll);
+            assert_eq!(wait_step(spin - 1, CAP, spin), WaitStep::Poll);
+        }
+        assert_eq!(wait_step(spin, CAP, spin), WaitStep::Sleep);
+        assert_eq!(wait_step(CAP - 1, CAP, spin), WaitStep::Sleep);
+        assert_eq!(wait_step(CAP, CAP, spin), WaitStep::GiveUp);
+        assert_eq!(wait_step(CAP + 1, CAP, spin), WaitStep::GiveUp);
+        // 帽比自旋窗短：短帽再短也不许越过帽，帽没到之前照旧轮询。
+        assert_eq!(wait_step(spin, spin, spin), WaitStep::GiveUp);
+        assert_eq!(wait_step(0, 0, spin), WaitStep::GiveUp);
+        assert_eq!(wait_step(1, 0, spin), WaitStep::GiveUp);
+        if spin > 0 {
+            assert_eq!(wait_step(spin - 1, spin, spin), WaitStep::Poll);
+        }
+    }
+    // 窗为零 = 不自旋，首查不中就睡。
+    assert_eq!(wait_step(0, CAP, 0), WaitStep::Sleep);
 }
 
 #[test]
@@ -201,4 +251,142 @@ fn b1c_indirect_feature_pins() {
     assert_eq!(FEAT_INDIRECT_DESC, 0x1000_0000);
     // 与页 1 VERSION_1 分页互不污染（DRV_FEAT_SEL 0/1 两写面的取值域）。
     assert_eq!(FEAT_INDIRECT_DESC & berry_virtio::FEAT_VERSION_1, 0);
+}
+
+/// 寄存器偏移逐项对规范（两源钉板）。上面的 `mmio_table_invariants` 只查结构不变量
+/// （4 对齐、互异、落在 [0, 0x100)、三对 LOW/HIGH 恒差 4）：`Q_READY` 写成 legacy 的
+/// `QueuePFN` 0x40、`Q_NUM_MAX` 与 `Q_NUM` 对调、`STATUS` 挪到 0x74，它都放行——
+/// 消费方（vblk/vnet/vgpud/gui-inputd/vprobe/berryboot）全按常量名引，只有线那头的
+/// 设备认数字。右列 = 规范 §4.2.2「MMIO Device Register Layout」的偏移（与 uapi
+/// `virtio_mmio.h` 的 `VIRTIO_MMIO_*` 逐项同值）；左 = crate 常量。新增寄存器常量时
+/// 在这张表里加一行。
+#[test]
+fn mmio_offsets_match_the_virtio_mmio_spec() {
+    use berry_virtio::mmio::*;
+    let table: [(&str, usize, usize); 24] = [
+        ("MagicValue", MAGIC, 0x000),
+        ("Version", VERSION, 0x004),
+        ("DeviceID", DEVICE_ID, 0x008),
+        ("VendorID", VENDOR_ID, 0x00c),
+        ("DeviceFeatures", DEV_FEAT, 0x010),
+        ("DeviceFeaturesSel", DEV_FEAT_SEL, 0x014),
+        ("DriverFeatures", DRV_FEAT, 0x020),
+        ("DriverFeaturesSel", DRV_FEAT_SEL, 0x024),
+        ("QueueSel", Q_SEL, 0x030),
+        ("QueueNumMax", Q_NUM_MAX, 0x034),
+        ("QueueNum", Q_NUM, 0x038),
+        ("QueueReady", Q_READY, 0x044),
+        ("QueueNotify", Q_NOTIFY, 0x050),
+        ("InterruptStatus", INT_STATUS, 0x060),
+        ("InterruptACK", INT_ACK, 0x064),
+        ("Status", STATUS, 0x070),
+        ("QueueDescLow", Q_DESC_LOW, 0x080),
+        ("QueueDescHigh", Q_DESC_HIGH, 0x084),
+        ("QueueAvailLow", Q_AVAIL_LOW, 0x090),
+        ("QueueAvailHigh", Q_AVAIL_HIGH, 0x094),
+        ("QueueUsedLow", Q_USED_LOW, 0x0a0),
+        ("QueueUsedHigh", Q_USED_HIGH, 0x0a4),
+        ("ConfigGeneration", CONFIG_GEN, 0x0fc),
+        ("Config", CONFIG, 0x100),
+    ];
+    for (name, got, want) in table {
+        assert_eq!(got, want, "mmio::{name}");
+    }
+}
+
+/// 状态字/特性位/blk 请求类型与扇区粒度/net 头长的两源钉板（左 = crate 常量，右 =
+/// 规范字面值）。消费方全按名引，测试里的假设备也读写同一份常量——`ST_DRIVER_OK` 与
+/// `ST_FEATURES_OK` 对调后 `ST_LIVE` 仍是 0xF，`ST_LIVE == 0xF` 那条钉板看不出来。
+/// 设备 ID 族不在这里：四员在上面的 `mmio_table_invariants`，INPUT 在 `input.rs`，
+/// NETWORK 在 devmgr `driver_table_bindings`（查表键取规范字面值的跨 crate 等值）。
+#[test]
+fn spec_frozen_bits_match_the_virtio_spec() {
+    // 设备状态字（规范 §3.1；uapi virtio_config.h 的 VIRTIO_CONFIG_S_ACKNOWLEDGE /
+    // _DRIVER / _DRIVER_OK / _FEATURES_OK）。
+    assert_eq!(ST_ACKNOWLEDGE, 1);
+    assert_eq!(ST_DRIVER, 2);
+    assert_eq!(ST_DRIVER_OK, 4);
+    assert_eq!(ST_FEATURES_OK, 8);
+    // 特性位（uapi virtio_config.h VIRTIO_F_VERSION_1 = 32；virtio_net.h
+    // VIRTIO_NET_F_MAC = 5、VIRTIO_NET_F_MRG_RXBUF = 15）。寄存器按 32 位一页分写
+    // （*_FEAT_SEL 选页），crate 存的是所在页里的位：VERSION_1 落页 1 的
+    // 32 − 32 = 0 位，两个 net 位落页 0。
+    assert_eq!(FEAT_VERSION_1, 1);
+    assert_eq!(NET_F_MAC, 1 << 5);
+    assert_eq!(NET_F_MRG_RXBUF, 1 << 15);
+    // virtio-blk 请求类型（规范 §5.2.6；uapi virtio_blk.h 的 VIRTIO_BLK_T_IN /
+    // VIRTIO_BLK_T_OUT）。对调 = 读请求变写请求。扇区粒度 512 字节：容量与请求里的
+    // sector 都按它计（Linux virtio_blk.c 把 capacity 原样交给
+    // set_capacity_and_notify，logical_block_size = SECTOR_SIZE）。
+    assert_eq!(BLK_T_IN, 0);
+    assert_eq!(BLK_T_OUT, 1);
+    assert_eq!(BLK_SECTOR_SZ, 512);
+    // virtio-net 请求头 = virtio_net_hdr_mrg_rxbuf：10B 的 virtio_net_hdr 之后跟
+    // u16 num_buffers（规范 §5.1.6；uapi virtio_net.h）。按 10B 组包 = 帧被斩头 2B、
+    // SLIRP 静默丢弃（A-7 实证，见 NET_HDR_SZ 的文档注释）。
+    assert_eq!(NET_HDR_SZ, 12);
+}
+
+/// virtio-gpu 2D 控制面的两源钉板（左 = crate 常量，右 = uapi
+/// `include/uapi/linux/virtio_gpu.h` 的字面值）。`gpu.rs` 自带的测试把字段位移与
+/// padding 钉在字面偏移上，但命令号、应答号、像素格式和请求侧的幅一律按常量名引
+/// （`&buf[0..4] == CMD_*.to_le_bytes()`、`hdr.typ == RESP_*`）——号或幅写错时
+/// 两头同错、全绿；线那头的设备只认数字。新增 GPU 线上常量时在这张表里加一行。
+/// 表里只收别处钉不住的值：控制头、display-info 总幅、mem entry 三项幅有
+/// `gpu.rs` 底部的编译期断言，config 幅已被现有测试按 20 字节字面长度钉住。
+#[test]
+fn gpu_ctrl_types_and_sizes_match_the_uapi_header() {
+    use berry_virtio::gpu::*;
+    // 2D 命令号：enum virtio_gpu_ctrl_type 自 VIRTIO_GPU_CMD_GET_DISPLAY_INFO = 0x0100
+    // 起连号，到 VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING = 0x0107。
+    let cmds: [(&str, u32, u32); 8] = [
+        ("GET_DISPLAY_INFO", CMD_GET_DISPLAY_INFO, 0x0100),
+        ("RESOURCE_CREATE_2D", CMD_RESOURCE_CREATE_2D, 0x0101),
+        ("RESOURCE_UNREF", CMD_RESOURCE_UNREF, 0x0102),
+        ("SET_SCANOUT", CMD_SET_SCANOUT, 0x0103),
+        ("RESOURCE_FLUSH", CMD_RESOURCE_FLUSH, 0x0104),
+        ("TRANSFER_TO_HOST_2D", CMD_TRANSFER_TO_HOST_2D, 0x0105),
+        ("RESOURCE_ATTACH_BACKING", CMD_RESOURCE_ATTACH_BACKING, 0x0106),
+        ("RESOURCE_DETACH_BACKING", CMD_RESOURCE_DETACH_BACKING, 0x0107),
+    ];
+    for (name, got, want) in cmds {
+        assert_eq!(got, want, "CMD_{name}");
+    }
+    // 应答号：VIRTIO_GPU_RESP_OK_NODATA = 0x1100、RESP_OK_DISPLAY_INFO = 0x1101；错误
+    // 族自 VIRTIO_GPU_RESP_ERR_UNSPEC = 0x1200 起连号（OUT_OF_MEMORY /
+    // INVALID_SCANOUT_ID / INVALID_RESOURCE_ID）。
+    let resps: [(&str, u32, u32); 6] = [
+        ("RESP_OK_NODATA", RESP_OK_NODATA, 0x1100),
+        ("RESP_OK_DISPLAY_INFO", RESP_OK_DISPLAY_INFO, 0x1101),
+        ("RESP_ERR_UNSPEC", RESP_ERR_UNSPEC, 0x1200),
+        ("RESP_ERR_OUT_OF_MEMORY", RESP_ERR_OUT_OF_MEMORY, 0x1201),
+        ("RESP_ERR_INVALID_SCANOUT_ID", RESP_ERR_INVALID_SCANOUT_ID, 0x1202),
+        ("RESP_ERR_INVALID_RESOURCE_ID", RESP_ERR_INVALID_RESOURCE_ID, 0x1203),
+    ];
+    for (name, got, want) in resps {
+        assert_eq!(got, want, "{name}");
+    }
+    // 像素格式（enum virtio_gpu_formats）：B8G8R8A8_UNORM = 1、B8G8R8X8_UNORM = 2。
+    assert_eq!(FORMAT_B8G8R8X8_UNORM, 2);
+    // 幅：按头文件结构体逐字段相加（全 LE，成员间无填充）。括号里是结构体名。
+    let sizes: [(&str, usize, usize); 6] = [
+        // struct virtio_gpu_rect：x/y/width/height 四 u32。
+        ("GPU_RECT_SZ", GPU_RECT_SZ, 16),
+        // struct virtio_gpu_resource_create_2d：hdr 24 + resource_id + format +
+        // width + height 四 u32。
+        ("GPU_RESOURCE_CREATE_2D_SZ", GPU_RESOURCE_CREATE_2D_SZ, 40),
+        // struct virtio_gpu_set_scanout：hdr + rect 16 + scanout_id + resource_id。
+        ("GPU_SET_SCANOUT_SZ", GPU_SET_SCANOUT_SZ, 48),
+        // struct virtio_gpu_resource_flush：hdr + rect + resource_id + padding。
+        ("GPU_RESOURCE_FLUSH_SZ", GPU_RESOURCE_FLUSH_SZ, 48),
+        // struct virtio_gpu_transfer_to_host_2d：hdr + rect + offset u64 +
+        // resource_id + padding。
+        ("GPU_TRANSFER_2D_SZ", GPU_TRANSFER_2D_SZ, 56),
+        // struct virtio_gpu_resource_attach_backing：hdr + resource_id +
+        // nr_entries；_detach_backing 同幅（hdr + resource_id + padding）。
+        ("GPU_BACKING_CMD_SZ", GPU_BACKING_CMD_SZ, 32),
+    ];
+    for (name, got, want) in sizes {
+        assert_eq!(got, want, "{name}");
+    }
 }

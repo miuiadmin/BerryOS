@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # BCTS v0 runner——兼容性测试套件回放器（BCTS 兼容性测试套件设计-v1.1 §4.2
 # 五步算法；预 ADR #84）。宿主钉死现役配方树（#82 附录二 Q4 裁定）：复跑
-# 全相走 tools/smoke.sh 同入口（八跑），零未开工件依赖；berry-assemble（V13）
+# 全相走 tools/smoke.sh 同入口（九跑），零未开工件依赖；berry-assemble（V13）
 # 成型后迁组装门禁。
 #
 # 两态（freeze/thaw 双轨，设计稿 §2.3）：
@@ -50,7 +50,7 @@
 #   ③ host 门禁前置同跑——Tier 1：abi-check（清单 [[host_gate]] 数据驱动；
 #      前置 = 先于 QEMU 回放，便宜且早响——smoke.sh 自身 QEMU 前也跑
 #      gen_abi --check，同款分层）；
-#   ④ 复跑全相——SMOKE_KEEP_LOG=1 调 tools/smoke.sh（八跑全相；构建依赖
+#   ④ 复跑全相——SMOKE_KEEP_LOG=1 调 tools/smoke.sh（九跑全相；构建依赖
 #      同源 just build——本脚本由 `just bcts` 以 build 前置挂接，裸跑时
 #      smoke.sh 自行 loud「内核未构建」）；回放后对账（③④同刀）；
 #   ⑤ 产结果包——结果 + per-boot 串口日志（SMOKE_KEEP_LOG 轮转产物）+
@@ -88,6 +88,7 @@
 # 依赖：Python ≥3.11（stdlib tomllib——gen_abi/berry_assemble 同先例），零
 # 三方依赖；QEMU 仅复跑态需要（经 smoke.sh）。
 set -u
+export LC_ALL=C # 语区钉（2026-12-05，markers.sh 自检机查）：BSD grep/tr 在 UTF-8 语区遇串口非法字节会漏判标记或截断摘录——按字节判。
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 cd "$SCRIPT_DIR/.." || { echo "bcts: FAIL: 进不了仓库根" >&2; exit 1; }
@@ -523,11 +524,11 @@ if [ "$SELFTEST" = 1 ]; then
   leg "--image × --selftest 互斥拒" 2 "\"$SCRIPT_DIR/bcts-run.sh\" --image '$IMGBAD/ok-live/std.img' --selftest"
   leg "--image 同目录 manifest 缺席拒（非 mkimage 产链镜像）" 1 "\"$SCRIPT_DIR/bcts-run.sh\" --image '$IMGBAD/nomanifest/std.img' --dry"
   leg "--image --dry 回显（live 态：EFI 镜像流行 + 对账锚行）" 0 \
-    "\"$SCRIPT_DIR/bcts-run.sh\" --image '$IMGBAD/ok-live/std.img' --dry | grep -q '镜像腿 = EFI 镜像流'"
+    "\"$SCRIPT_DIR/bcts-run.sh\" --image '$IMGBAD/ok-live/std.img' --dry; grep -q '镜像腿 = EFI 镜像流' \"$WORK/st.out\""
   leg "版本声称位对账拒面（manifest PR=9 ≠ live 锚 loud 拒）" 1 \
     "\"$SCRIPT_DIR/bcts-run.sh\" --image '$IMGBAD/miss-live/std.img' --dry"
   leg "版本声称位对账 frozen 态过面（最新 T1 件 bcts@${art_pr}.toml：manifest PR=${art_pr} == 冻结件 pr）" 0 \
-    "BCTS_FROZEN='$IMGBAD/bcts@${art_pr}.toml' \"$SCRIPT_DIR/bcts-run.sh\" --image '$IMGBAD/ok-frozen/std.img' --dry | grep -q '版本声称位对账 ok'"
+    "BCTS_FROZEN='$IMGBAD/bcts@${art_pr}.toml' \"$SCRIPT_DIR/bcts-run.sh\" --image '$IMGBAD/ok-frozen/std.img' --dry; grep -q '版本声称位对账 ok' \"$WORK/st.out\""
   leg "版本声称位对账 frozen 态拒面（manifest PR=$((art_pr + 1)) ≠ 冻结件 pr=${art_pr}）" 1 \
     "BCTS_FROZEN='$IMGBAD/bcts@${art_pr}.toml' \"$SCRIPT_DIR/bcts-run.sh\" --image '$IMGBAD/miss-frozen/std.img' --dry"
   # ---------- --manifest-name 腿（G8×G3 联动，44 号 §4-4 清偿；零 QEMU——dry） ----------
@@ -538,7 +539,7 @@ if [ "$SELFTEST" = 1 ]; then
   leg "--manifest-name 跨目录名拒（mkimage G8 同款纯文件名守卫）" 2 \
     "\"$SCRIPT_DIR/bcts-run.sh\" --image '$IMGBAD/ok-alt/std.img' --manifest-name a/b.txt --dry"
   leg "--manifest-name 名对上过（G8 联动：同目录无缺省 manifest.txt 不误拒）" 0 \
-    "\"$SCRIPT_DIR/bcts-run.sh\" --image '$IMGBAD/ok-alt/std.img' --manifest-name acme-rich.manifest.txt --dry | grep -q '版本声称位对账 ok'"
+    "\"$SCRIPT_DIR/bcts-run.sh\" --image '$IMGBAD/ok-alt/std.img' --manifest-name acme-rich.manifest.txt --dry; grep -q '版本声称位对账 ok' \"$WORK/st.out\""
   leg "--manifest-name 名不对拒（无静默回落缺省名）" 1 \
     "\"$SCRIPT_DIR/bcts-run.sh\" --image '$IMGBAD/ok-alt/std.img' --manifest-name other.manifest.txt --dry"
   leg "--image 缺省名缺席拒（向后兼容钉板：无 --manifest-name 仍取 manifest.txt）" 1 \
@@ -649,7 +650,7 @@ done < "$WORK/entries.tsv"
 # ---------- 步④：复跑全相 ----------
 # 标记对拍 = smoke.sh assert_marker 同款语义镜像（DEMO/TAB 前邻特判防子串
 # 假阳性——smoke.sh assert_marker 注；元素不含引号/右括号约束下 grep -qF
-# 安全内插）。观测语料 = ${CORPUS}：标准流 = 八跑串口日志并集（标记在任一
+# 安全内插）。观测语料 = ${CORPUS}：标准流 = 九跑串口日志并集（标记在任一
 # boot 出现即计入）；镜像腿 = EFI 单 boot 串口日志（步④镜像支设）。
 assert_marker() {
   case "$1" in
@@ -666,11 +667,18 @@ if [ -n "$IMAGE_FILE" ]; then
   # ——BootOrder 陈旧项陷阱同防）。固件位 = AAVMF_CODE 环境变量，缺省
   # brew 路径（justfile smoke-image 同源词表——CI 经环境变量注入，勿写
   # 第二份硬编码）。
+  # 见行即红助手单源（tools/markers.sh——source 只定义标记数组与四个助手，
+  # 自检块不跑）：轮询环内与到齐出环后各调一次 kernel_panic_check，判读串
+  # 只此一份（硬拷贝即 markers.sh 自检红）。只在本臂 source——标准流把全相
+  # 复跑整体交给 smoke.sh（它自己 source），冻结回放/dry/selftest 三态用不到。
+  source "$SCRIPT_DIR/markers.sh"
   QEMU_BIN=${QEMU:-qemu-system-aarch64}
   command -v "$QEMU_BIN" >/dev/null 2>&1 || { echo "bcts: FAIL: 找不到 $QEMU_BIN" >&2; exit 1; }
   FW_CODE=${AAVMF_CODE:-/opt/homebrew/share/qemu/edk2-aarch64-code.fd}
   [ -f "$FW_CODE" ] || { echo "bcts: FAIL: AAVMF CODE 固件不存在：${FW_CODE}（brew 缺省位；CI 经 AAVMF_CODE 环境变量注入——justfile smoke-image 同源）" >&2; exit 1; }
   IMG_DEADLINE=${BCTS_IMG_DEADLINE:-360}
+  # 空白存储（不带 Timeout 种子）：本腿在 tools/bctsrun 有 Rust 镜像与逐字节对拍测试，
+  # 两侧按「64MiB 全 0xFF」钉着；带种子要两侧同改，另起一刀。
   python3 -c "import sys; sys.stdout.buffer.write(b'\xff'*(64<<20))" > "$WORK/img-vars.fd" \
     || { echo "bcts: FAIL: vars.fd 生成失败" >&2; exit 1; }
   IMG_FIFO=$(mktemp "${TMPDIR:-/tmp}/berryos-bcts-img-fifo.XXXXXX")
@@ -680,6 +688,10 @@ if [ -n "$IMAGE_FILE" ]; then
   ( sleep $((IMG_DEADLINE * 3)) ) > "$IMG_FIFO" &
   IMG_HOLDER=$!
   IMG_LOG="$WORK/img-serial.log"
+  # 日志先建后发：轮询环第一圈的停机行助手数不出日志就判「无从判起」（日志缺席
+  # 不得当零次）——日志若只靠 QEMU 后台子壳的重定向去建，重定向晚于第一圈就是
+  # 假红。镜像在发射前同步建文件，两侧同归。
+  : > "$IMG_LOG"
   img_fail() {
     img_stop
     echo "bcts: FAIL: $1" >&2
@@ -702,6 +714,10 @@ if [ -n "$IMAGE_FILE" ]; then
   while :; do
     kill -0 "$IMG_QEMU" 2>/dev/null \
       || img_fail "QEMU 提前退出（固件/引导崩溃？）；日志尾部：$(tail -5 "$IMG_LOG" | tr '\n' ' ')"
+    # 内核停机行即时哨（smoke-image.sh 主靴同款见行即红）：停机只停当核，panic
+    # 后标记多半到不齐——不查要等满 IMG_DEADLINE 才红，报的还是「未到齐」。多核
+    # 上他核续跑时标记照常到齐——出环后 banner 门前再查一次。
+    kernel_panic_check "镜像腿轮询环" "$IMG_LOG" img_fail
     missing=""
     for m in "${IMG_EFI_FIXED[@]}" "${IMG_CONT_MARKERS[@]}"; do
       grep -qF -- "$m" "$IMG_LOG" || missing="${missing:+$missing }$m"
@@ -718,6 +734,8 @@ if [ -n "$IMAGE_FILE" ]; then
       && img_fail "镜像腿标记 ${IMG_DEADLINE}s 未到齐，缺：$missing"
     sleep 2
   done
+  # 出环后再查一次（标记到齐与停机行落盘在同一秒的形，环里那一眼可能没看见）。
+  kernel_panic_check "镜像腿到齐后" "$IMG_LOG" img_fail
   # boot banner 形态 + ident 非 nogit（版本管理标准 §3 G-ver-2/§6——镜像腿
   # = 认证面，发布链门前移；正则与 smoke-image.sh 逐字同款）。置到齐后 =
   # banner 行必已在席，断言零竞态。
@@ -729,19 +747,19 @@ if [ -n "$IMAGE_FILE" ]; then
   img_stop
   SERIAL_LIST=""
 else
-  # —— 标准流（缺省，零扰动）：八跑全相（SMOKE_KEEP_LOG=1 留 per-boot 串口日志）——
-  # SMOKE_PHASES 显式 all：防外层环境带 boot 分层截断回放面（八跑全相 = 冻结
+  # —— 标准流（缺省，零扰动）：九跑全相（SMOKE_KEEP_LOG=1 留 per-boot 串口日志）——
+  # SMOKE_PHASES 显式 all：防外层环境带 boot 分层截断回放面（九跑全相 = 冻结
   # 件的执行单元——设计稿 §3.2 宽口径）。端口锁/清理 trap/echod 对拍由
   # smoke.sh 自理（与 just smoke 完全同入口）。
   KERNEL=$(berryos_kernel debug) || { echo "bcts: FAIL: 内核路径解析失败（paths.sh）" >&2; exit 1; }
-  echo "bcts: 复跑全相（SMOKE_KEEP_LOG=1 tools/smoke.sh，八跑——回放对象 ${KERNEL}）"
+  echo "bcts: 复跑全相（SMOKE_KEEP_LOG=1 tools/smoke.sh，九跑——回放对象 ${KERNEL}）"
   SMOKE_OUT="$WORK/smoke.out"
   if ! SMOKE_KEEP_LOG=1 SMOKE_PHASES=all bash "$SCRIPT_DIR/smoke.sh" > "$SMOKE_OUT" 2>&1; then
     echo "bcts: FAIL: smoke 全相复跑非零退（smoke.out 尾 40 行：）" >&2
     tail -40 "$SMOKE_OUT" >&2
     exit 1
   fi
-  echo "bcts: smoke 八跑全相绿（回放日志采集中）"
+  echo "bcts: smoke 九跑全相绿（回放日志采集中）"
   # 保留串口日志行形如「smoke: 串口日志保留：<path>」（per-boot 轮转产物）。
   # 串口日志路径单经列表文件流转（macOS /bin/bash=3.2 无 mapfile——不依赖）。
   SERIAL_LIST="$WORK/serial-logs.txt"
@@ -830,14 +848,14 @@ fi
   if [ -n "$IMAGE_FILE" ]; then
     echo "image_boot          = PASS（EFI 镜像流 boot 相到齐 + banner/ident 门过）"
   else
-    echo "smoke               = PASS（八跑全相，退出码 0）"
+    echo "smoke               = PASS（九跑全相，退出码 0）"
   fi
   echo "verdict             = ${VERDICT_LINE}"
   echo "markers             = ${PASS_N}/${FACE_N} 过；missing = ${MISSING:-（无）}"
   if [ -n "$IMAGE_FILE" ]; then
     echo "serial_logs         = logs/boot-01.log（镜像腿单 boot）"
   else
-    echo "serial_logs         = logs/boot-01.log … boot-$(printf '%02d' "$i").log（共 $i 份，八跑轮转）"
+    echo "serial_logs         = logs/boot-01.log … boot-$(printf '%02d' "$i").log（共 $i 份，九跑轮转）"
   fi
 } > "$RESULT_DIR/bcts-result.txt"
 

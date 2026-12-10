@@ -38,6 +38,7 @@
 //! 自检：起机一拍 nominal 契约自证（引擎活面）——失败 = 单行诊断 + park
 //! （拒绝起，安全侧 loud；标记纪律：无 smoke 契约不打标记）。
 
+use berry_sys::{berry_clock_read, berry_thread_sleep, berry_thread_yield, CLOCK_MONOTONIC};
 use berry_thermal::{
     Engine, OutputLatch, Tick, SensorInput, LEVEL_NOMINAL,
 };
@@ -46,25 +47,59 @@ use berry_thermal::{
 const SELF_TEMP_MC: i32 = 25_000;
 /// 无 trip 传感面（自检用：nominal 必达）。
 const SELF_NO_TRIPS: [berry_thermal::ThermalTrip; 0] = [];
+/// 稳态低唤醒监督节拍（1 s = 1_000_000_000 ns）。
+const POLL_INTERVAL_NS: u64 = 1_000_000_000;
 
 fn main() {
     let mut engine = Engine::new();
     let mut latch = OutputLatch::new();
     boot_selfcheck(&mut engine, &mut latch);
+    let mut last_level = latch.current().map(|v| v.thermal_level);
+
     loop {
-        // 【留窗 2·输入面】订阅驱动自报 trips → 组装 Tick（全量快照、tick
-        // 原子性由调方保证；中断优先+轮询兜底）。骨架相无输入源。
-        // let tick: Tick = ...;
-        // 【留窗·仲裁】latch.commit(engine.evaluate(&tick))——Err（坏输入
-        // 拒面）= 前值保持不松帽（lib 失败安全位）。
-        // let verdict = latch.commit(engine.evaluate(&tick));
-        // 【留窗 3·输出①】verdict.freq_cap_pct → berry-power 聚合点写请求。
-        // 【留窗 4·输出②】verdict.charge_limit_ma → chargerd P11 出票。
-        // 【留窗 5·输出③】verdict.thermal_level → 只读+订阅发布位。
-        // 【留窗 7·遥测】档位迁移/帽变化 → THERM 臂。
-        // 骨架相：无输入源 = 永静默等待（接线刀把 park 换通道 wait——
-        // simbattery recv_blocking 形先例）。
-        berry_libc::park();
+        // 1 s 稳态低唤醒监督节拍：读单调钟并按绝对 deadline 睡眠。
+        // 读钟或睡眠出现瞬态错误时绝不 panic 亦不忙等，保持上一拍安全裁决。
+        let mut now: u64 = 0;
+        if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 {
+            let _ = latch.hold_on_failure();
+            berry_thread_yield();
+            continue;
+        }
+        if berry_thread_sleep(now.saturating_add(POLL_INTERVAL_NS)) != 0 {
+            let _ = latch.hold_on_failure();
+            berry_thread_yield();
+            continue;
+        }
+
+        // 【留窗 2·输入面】DEV_THERMAL 通道接线前以基线传感面组装 Tick；
+        // 后续接线只需替换为真实通道快照并保留同套 evaluate + commit 路径。
+        // 【留窗 3/4/5·输出面】verdict.freq_cap_pct / charge_limit_ma / thermal_level。
+        let sensors = [SensorInput {
+            sensor_id: 0,
+            kind: berry_thermal::THERMAL_KIND_REAL,
+            temp_mc: SELF_TEMP_MC,
+            trips: &SELF_NO_TRIPS,
+        }];
+        let tick = Tick {
+            sensors: &sensors,
+            battery_temp_mc: SELF_TEMP_MC,
+        };
+        let eval = engine.evaluate(&tick);
+        let verdict = latch.commit(eval);
+        if eval.is_err() {
+            // 坏输入/瞬态错：OutputLatch::commit(Err) 已保持上一拍安全裁决（不松帽）。
+            let _ = latch.hold_on_failure();
+            continue;
+        }
+        if let Some(v) = verdict {
+            if last_level != Some(v.thermal_level) {
+                last_level = Some(v.thermal_level);
+                eprintln!(
+                    "berry-thermal: level={} cap={}pct chg={}ma",
+                    v.thermal_level, v.freq_cap_pct, v.charge_limit_ma
+                );
+            }
+        }
     }
 }
 

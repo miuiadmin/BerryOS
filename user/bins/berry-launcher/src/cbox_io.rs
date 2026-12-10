@@ -38,17 +38,17 @@ pub fn init_flush() {
     let mut n = 0u32;
     // 出参指针按 ABI 0x42 契约使用（drain 缓冲 844B 定长在册）。
     if berry_sys::berry_cbox_drain(drain.as_mut_ptr(), cbox::DRAIN_MAX as u32, &mut n) != 0 {
-        eprintln!("launcher: cbox drain errno");
+        elog!("launcher: cbox drain errno");
         return;
     }
     let Some(snap) = cbox::drain_decode(&drain[..n as usize]) else {
-        eprintln!("launcher: cbox snapshot corrupt");
+        elog!("launcher: cbox snapshot corrupt");
         return;
     };
     let old = match read_file() {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("launcher: cbox read errno={e}");
+            elog!("launcher: cbox read errno={e}");
             return; // 瞬态错误中止——重写 = 毁旧账，宁可不落
         }
     };
@@ -70,17 +70,17 @@ pub fn init_flush() {
         // 同 (boot, seq) 补落（boot 维度假分裂与 boot_pick 挂账同族，零数据
         // 丢失）。回写失败 = 尽力面，残留语义回「同名全量重写自愈」挂账原位。
         if put_file(&old).is_err() {
-            eprintln!("launcher: cbox restore errno={e}");
+            elog!("launcher: cbox restore errno={e}");
         }
-        eprintln!("launcher: cbox write errno={e}");
+        elog!("launcher: cbox write errno={e}");
         return;
     }
     // 读回对拍（close=TRUNC 已 commit——失配 = loud 诊断，账本以盘上
     // 真值为准）。
     match read_file() {
         Ok(back) if back == out[..st.len] => {}
-        Ok(_) => eprintln!("launcher: cbox readback differs"),
-        Err(e) => eprintln!("launcher: cbox readback errno={e}"),
+        Ok(_) => elog!("launcher: cbox readback differs"),
+        Err(e) => elog!("launcher: cbox readback errno={e}"),
     }
 }
 

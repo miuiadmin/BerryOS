@@ -19,6 +19,12 @@
 //! 交付：boot fb GOP 相位插 svcmgr 表**第 9 插 0x0001_0009**（与第 8 插
 //! H_PRESSURE 同分支；rights READ——版本面禁写，权限在 handle 不在对象）。
 //! svcmgr 对拍（fb 相）读前 128B 经 [`parse`] 同源口径解三元组。
+//!
+//! 标识定宽（2026-12-01）：git 标识在本模块以定宽数组 [`GIT_IDENT_BYTES`] 存放，
+//! 运行期一律经 [`git_ident`] 取（横幅 main.rs 与 ktest 自检同源）。不许把
+//! `env!("BERRY_GIT_IDENT")` 或原串当运行期 `&str` 用——变长字面量一落
+//! `.rodata`，标识长度（脏树 `-dirty`、提交位数）就挪动整节排布，脏树镜像与
+//! 干净镜像没法比字节（来路与数字见 [`GIT_IDENT_CAP`] 文档）。
 
 use berry_mm::va::PAGE_SIZE;
 use crate::abi_gen::BERRY_PLATFORM_LEVEL;
@@ -35,9 +41,64 @@ pub const SYSVER_MAGIC: u32 = 0x4256_4552;
 /// 版本身份结构体版本（结构布局变更才 +1——加字段须向后兼容）。
 pub const SYSVER_HDR_VER: u16 = 1;
 
-/// git 构建标识（`git describe --tags --long` [+ "-dirty"]，build.rs 注入；
-/// 无 git 降级 "nogit"）。
-pub const GIT_IDENT: &str = env!("BERRY_GIT_IDENT");
+/// git 构建标识的定宽容量（字节）。来路：`build.rs` 注入形态
+/// `v0.2.0-<提交位数>-g<缩写哈希>[-dirty]`——今天净树 22 字节、脏树 28 字节
+/// （多 `-dirty` 六字符），无 git 降级 `nogit` 5 字节；容量取 64、有效长最多
+/// 63（见下方编译期断言），余量给 tag 版本号进位、提交位数增长、哈希缩写位数
+/// 变化与后缀变长。
+///
+/// 为什么定宽：`&str` 字面量在 `.rodata` 里对齐 1、无 NUL，长度一跨 8 字节界，
+/// 紧跟的胖指针与其后整节 `.rodata` 级联后移，`.text` 里上万条 `adrp/add` 的
+/// 引用立即数原地改——脏树镜像与干净镜像就没了法比字节（2026-12-01 开机双模式
+/// 第四轮实验：22→28 字节让约 860 KB `.rodata` 整体后移 16 字节、11749 条指令字
+/// 变；把标识强制成干净值的脏树构建则与干净构建逐字节相同）。标识是内核里
+/// 唯一随「脏」变的构建输入，定宽后排布不再随它动：装载的节里只剩标识字节与
+/// 几枚长度立即数按定义变；不装载的符号表与名字表因 `.llvm.<哈希>` 后缀的位数
+/// 变而整体后移，所以整文件的哈希仍然不同，比字节要比到节上。
+pub const GIT_IDENT_CAP: usize = 64;
+
+/// git 构建标识原串（`git describe --tags --long` [+ "-dirty"]，build.rs 注入；
+/// 无 git 降级 "nogit"）。**私有、只许编译期求值**（本模块三处：有效长、定宽
+/// 数组、页像 `build_image`）——它一当运行期 `&str` 用就以变长字面量落回
+/// `.rodata`，正是定宽要消掉的东西。运行期取用走 [`git_ident`]。
+const GIT_IDENT_RAW: &str = env!("BERRY_GIT_IDENT");
+
+/// 标识有效长（字节；[`GIT_IDENT_BYTES`] 的前缀长，随标识内容变）。
+pub const GIT_IDENT_LEN: usize = GIT_IDENT_RAW.len();
+
+// 编译期执法：原串留得下——有效长须小于容量，超了编译就红（不许静默截断）。
+const _: () = assert!(GIT_IDENT_LEN < GIT_IDENT_CAP);
+
+/// 原串逐字节放进定宽数组：前 [`GIT_IDENT_LEN`] 格是原串，余下补 0。
+const fn pack_ident() -> [u8; GIT_IDENT_CAP] {
+    let src = GIT_IDENT_RAW.as_bytes();
+    let mut out = [0u8; GIT_IDENT_CAP];
+    let mut i = 0;
+    while i < GIT_IDENT_LEN {
+        out[i] = src[i];
+        i += 1;
+    }
+    out
+}
+
+/// 标识定宽存放（横幅与 ktest 自检的唯一运行期数据源；长度不随标识变）。用
+/// `static` 不用 `const`：地址被取、整幅对象在镜像里，取用点各自不再物化副本。
+/// 光有定宽还不够——配合 [`git_ident`] 里的 `black_box` 才挡得住编译器把这块
+/// 存储的有效前缀折叠成一枚变长字符串字面量（2026-12-01 实测：`const` 形态下
+/// 标识 28 字节时数组原样在，63 字节时 LLVM 把它换成了一枚 63 字节的字面量，
+/// 其后排布又动了 64 字节）。
+pub static GIT_IDENT_BYTES: [u8; GIT_IDENT_CAP] = pack_ident();
+
+/// 运行期取标识串：定宽数组前 [`GIT_IDENT_LEN`] 字节转 `&'static str`
+/// （UTF-8 失败回空串——build.rs 注入的是纯 ASCII git 描述，失败只会是工具链面
+/// 异常，回空串让对拍面照常响而不 panic；不 unwrap、不 unsafe）。**有意不是
+/// const fn**：标识不许再经编译期求值变出一份变长 `&str` 常量。
+pub fn git_ident() -> &'static str {
+    // `black_box`（语义上是恒等，不 unsafe）让这块存储的地址对优化器不透明：
+    // 下面的前缀切片只能从定宽数组里真读，不会被换算成一枚随标识变长的字面量。
+    let bytes: &[u8] = core::hint::black_box(&GIT_IDENT_BYTES[..]);
+    core::str::from_utf8(&bytes[..GIT_IDENT_LEN]).unwrap_or("")
+}
 
 /// rustc 短版（`rustc --version` 版本号段，build.rs 剥前后缀注入；缺席 "?"）。
 pub const RUSTC_VER: &str = match option_env!("BERRY_RUSTC_VER") {
@@ -73,7 +134,7 @@ const fn parse_semver(v: &str) -> (u16, u16, u16) {
 pub const SEMVER: (u16, u16, u16) = parse_semver(env!("CARGO_PKG_VERSION"));
 
 /// 字符串段实长（ident + NUL + rustc + NUL）。
-const STRS_LEN: usize = GIT_IDENT.len() + 1 + RUSTC_VER.len() + 1;
+const STRS_LEN: usize = GIT_IDENT_RAW.len() + 1 + RUSTC_VER.len() + 1;
 // 双路合同执法：字符串段超帽 = 编译失败（超长 ident 提前炸，不进运行时）。
 const _: () = assert!(STRS_LEN <= STRS_CAP);
 const _: () = assert!(HDR_LEN + STRS_LEN <= PAGE_SIZE);
@@ -112,8 +173,8 @@ const fn build_image() -> [u8; PAGE_SIZE] {
     put_u16(&mut img, 14, SEMVER.1);
     put_u16(&mut img, 16, SEMVER.2);
     put_u16(&mut img, 18, FLAGS);
-    put_str(&mut img, HDR_LEN, GIT_IDENT);
-    put_str(&mut img, HDR_LEN + GIT_IDENT.len() + 1, RUSTC_VER);
+    put_str(&mut img, HDR_LEN, GIT_IDENT_RAW);
+    put_str(&mut img, HDR_LEN + GIT_IDENT_RAW.len() + 1, RUSTC_VER);
     img
 }
 

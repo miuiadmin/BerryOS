@@ -54,3 +54,10 @@ berry-svcface = { path = "../../svcface" }
 berry-memface = { path = "../../memface" }
 # F0-2：TCR_EL1.AS 动态位宽与 ASID_SHIFT=48 架构常量纯面单源。
 berry-asidface = { path = "../../asidface" }
+# 开机双模式（2026-11-30）：0x84 op=5 klog 跟随读的区间判定纯算法单源
+# （telface::klog_follow——首读对齐环尾/落后超环长置 gap/容量截尾，host 钉板）；
+# 本 crate klog_ring::read_since 只留 Acquire 读 pos + 静态环切片机械壳。
+# 无依赖传染（telface 零依赖、no_std）。
+berry-telface = { path = "../../telface" }
+# Wave 13：四层板级抽象（BoardDesc / EarlyConsole / MmioBus / 多段 DRAM 与 no-map 单源）。
+berry-dtbface = { path = "../../dtbface" }

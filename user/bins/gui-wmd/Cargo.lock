@@ -87,4 +87,5 @@ dependencies = [
  "berry-guiproto",
  "berry-libc",
  "berry-sys",
+ "berry-telface",
 ]

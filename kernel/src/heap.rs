@@ -8,19 +8,22 @@
 //!
 //! dealloc 据 `Layout` 重算同样判定（对称），无需元数据旁路。
 //!
-//! 后备帧来自内核全局 [`crate::mm::frames`]（buddy）。**G0 简化**：slab 页即使全槽空闲
-//! 也不归还 buddy（内核堆小、128MiB RAM 充裕）；大对象页如实归还。
+//! 后备帧来自内核全局帧分配器（buddy）的锁内取口（[`crate::mm::with_frames`] 与
+//! [`crate::mm::frames_locked`]）。**G0 简化**：slab 页即使全槽空闲也不归还
+//! buddy（内核堆小、128MiB RAM 充裕）；大对象页如实归还。
 //!
-//! **G0 单核**：freelist/帧源用 `UnsafeCell` + `unsafe impl Sync`；无真并发，SMP(G2)
-//! 后需加锁或改每核 slab。
+//! **同步**：`freelists` 与底层帧分配器统一受第 5 层分配器锁（`crate::mm::alloc_lock`，
+//! irqsave 自旋锁）互斥保护——本核任意语境的 Box/Vec 操作、对核的并发分配与回收
+//! 排水的析构都经它串行。
 //!
-//! **分配上下文纪律**：IRQ 热路径零分配（timer/GIC 异常路径不碰堆）；SVC
-//! **同步异常上下文允许**分配（syscall handler：入口硬件置 DAIF、单核、
-//! 不解蔽——无重入/并发窗口；分配失败的 no-panic 纪律见 3b3 审查 H2 try 化）。
+//! **分配上下文纪律**：IRQ 热路径零分配零释放（timer/GIC 异常路径不碰堆）；SVC
+//! 同步异常上下文与内核任务语境允许分配与释放。分配器锁非重入：锁窗内
+//! （`with_frames` 闭包内）触发堆分配或帧操作即同核重入，由 `alloc_lock` 入口的
+//! 重入检查拦下（panic 而非挂死）；分配失败的 no-panic 纪律见 3b3 审查 H2 try 化。
 //!
 //! **单源纪律（W3-Q39）**：size-class 取整/align 修正/切页几何/整页 ceil 除与
 //! buddy 阶算术唯一事实源在 [`berry_heapface`]（host 钉板 8 测）；本模块
-//! 留物理臂——侵入式 freelist `push`/`pop`、`frames()` 帧源、`phys_to_virt`
+//! 留物理臂——侵入式 freelist `push`/`pop`、帧源的锁内取口、`phys_to_virt`
 //! 映射与 loud 报错。alloc/dealloc 路由对称律由 `route`/`dealloc_route`
 //! 同一函数结构性保证。
 
@@ -28,44 +31,124 @@ use alloc::alloc::{GlobalAlloc, Layout};
 use alloc::boxed::Box;
 use berry_hal_aarch64::{uart_put_dec, uart_put_hex64, uart_puts};
 use berry_heapface::{
-    class_index, dealloc_route, realloc_inplace, route, Route, PAGE_SIZE, SLAB_CLASSES,
+    class_index, dealloc_route, mag_cap, mag_drain_batch, mag_refill_batch, needs_drain,
+    realloc_inplace, route, Route, MAG_CPUS_MAX, PAGE_SIZE, SLAB_CLASSES,
 };
 use berry_mm::va::{phys_to_virt, virt_to_phys, PAGE_SHIFT};
 use core::cell::UnsafeCell;
 use core::ptr;
 
-// 单源对拍：heapface 与 berry-mm 的页几何常量必须同值（两 crate 无编译期
-// 联动，const assert 钉漂移——`route` 的整页算术按 heapface 侧页尺寸走）。
+// 单源对拍：heapface 与 berry-mm 的页几何常量必须同值。
 const _: () = assert!(PAGE_SIZE == berry_mm::va::PAGE_SIZE as usize);
 
+/// Lock Model #62 Wave 2C：64B 缓存行对齐的每核本地 Slab 弹匣（9 档各一条本地侵入式单链表 + 计数）。
+///
+/// 同步不变量：
+/// - `per_cpu[cpu]` 仅在 `berry_hal_aarch64::smp::smp_active() == true`、本核 `cpu_id() == cpu`
+///   且 `DAIF.I` 屏蔽态（`irq_save() + disable_irq()`）下独占访问，绝不跨核共享、绝不抢全局
+///   `ALLOC_LOCK`；
+/// - `ktest` 单核阶段 `smp_active() == false`，全部走既有全局 `ALLOC_LOCK` 路径，完全保持
+///   `knives::heap_alloc_lock` 的 `alloc_acquires() >= n0 + 8` 契约零回归。
+#[repr(align(64))]
+struct CpuMag {
+    heads: [*mut u8; SLAB_CLASSES.len()],
+    counts: [u16; SLAB_CLASSES.len()],
+}
+
+impl CpuMag {
+    const fn new() -> Self {
+        Self {
+            heads: [ptr::null_mut(); SLAB_CLASSES.len()],
+            counts: [0u16; SLAB_CLASSES.len()],
+        }
+    }
+}
+
 pub struct SlabHeap {
-    /// 每类一条侵入式 freelist 头（`*mut u8`，槽首存 next 指针）。
+    /// 全局中央后备 freelist（每类一条侵入式单链表，由 `ALLOC_LOCK` 保护）。
     freelists: UnsafeCell<[*mut u8; SLAB_CLASSES.len()]>,
+    /// 每核 64B 缓存行隔离本地 Slab 弹匣（SMP 激活后零锁快路径，单核最坏滞留 14 KiB）。
+    per_cpu: [UnsafeCell<CpuMag>; MAG_CPUS_MAX],
 }
 
 impl SlabHeap {
     pub const fn new() -> Self {
         SlabHeap {
             freelists: UnsafeCell::new([ptr::null_mut(); SLAB_CLASSES.len()]),
+            per_cpu: [const { UnsafeCell::new(CpuMag::new()) }; MAG_CPUS_MAX],
         }
     }
 }
 
-// SAFETY: G0 单核、无抢占、无并发访问。SMP(G2) 后重构（加锁 / 每核 slab）。
+// SAFETY:
+// 1. `freelists` 的一切读写均在 `crate::mm::alloc_lock` 互斥锁窗内；
+// 2. `per_cpu[cpu]` 仅由 CPU `cpu` 在 `irq_save + disable_irq` 关中断窗内独占访问（IRQ 路径零堆分配）。
 unsafe impl Sync for SlabHeap {}
 
 unsafe impl GlobalAlloc for SlabHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         match route(layout.size(), layout.align()) {
-            // slab 路径
             Some(Route::Slab { class, slots }) => {
                 let ci = class_index(class).expect("Slab 路由 class 必在表内");
+                // SMP 激活后优先走零锁每核本地弹匣快路径（~10 cycles，免夺全局 ALLOC_LOCK）。
+                if berry_hal_aarch64::smp::smp_active() {
+                    let cpu = berry_hal_aarch64::smp::cpu_id();
+                    if cpu < MAG_CPUS_MAX {
+                        let daif = berry_hal_aarch64::irq_save();
+                        berry_hal_aarch64::disable_irq();
+                        let mag = &mut *self.per_cpu[cpu].get();
+                        if let Some(slot) = pop_list(&mut mag.heads[ci]) {
+                            mag.counts[ci] -= 1;
+                            berry_hal_aarch64::irq_restore(daif);
+                            return slot;
+                        }
+                        // 本地弹匣空：一次 `ALLOC_LOCK` 批量进货 `mag_refill_batch(ci)` 枚。
+                        let batch_n = mag_refill_batch(ci);
+                        let mut stash_head: *mut u8 = ptr::null_mut();
+                        let mut stash_cnt: u16 = 0;
+                        let mut ret: *mut u8 = ptr::null_mut();
+                        {
+                            let mut g = crate::mm::alloc_lock();
+                            let fl = &mut *self.freelists.get();
+                            for k in 0..batch_n {
+                                let p = match pop(fl, ci) {
+                                    Some(s) => s,
+                                    None => {
+                                        let frame = match crate::mm::frames_locked(&mut g).alloc() {
+                                            Ok(pfn) => pfn,
+                                            Err(_) => break,
+                                        };
+                                        let base = phys_to_virt(frame << PAGE_SHIFT) as *mut u8;
+                                        for i in 1..slots {
+                                            push(fl, ci, base.add(i * class));
+                                        }
+                                        base
+                                    }
+                                };
+                                if k == 0 {
+                                    ret = p;
+                                } else {
+                                    push_list(&mut stash_head, p);
+                                    stash_cnt += 1;
+                                }
+                            }
+                        }
+                        if stash_cnt > 0 {
+                            // 挂入当前空本地弹匣（关中断期间本核独占）。
+                            mag.heads[ci] = stash_head;
+                            mag.counts[ci] = stash_cnt;
+                        }
+                        berry_hal_aarch64::irq_restore(daif);
+                        return ret;
+                    }
+                }
+                // 单核 boot / ktest 路径：直走全局 `ALLOC_LOCK`（保 `heap_alloc_lock` 断言）。
+                let mut g = crate::mm::alloc_lock();
                 let fl = &mut *self.freelists.get();
                 if let Some(slot) = pop(fl, ci) {
                     return slot;
                 }
-                // freelist 空：取一页，切成 class 槽，槽 1.. 推入 freelist，返回槽 0。
-                let frame = match crate::mm::frames().alloc() {
+                let frame = match crate::mm::frames_locked(&mut g).alloc() {
                     Ok(pfn) => pfn,
                     Err(_) => return ptr::null_mut(),
                 };
@@ -76,10 +159,12 @@ unsafe impl GlobalAlloc for SlabHeap {
                 base
             }
             // 整页路径
-            Some(Route::Pages { order, .. }) => match crate::mm::frames().alloc_order(order) {
-                Ok(pfn) => phys_to_virt(pfn << PAGE_SHIFT) as *mut u8,
-                Err(_) => ptr::null_mut(),
-            },
+            Some(Route::Pages { order, .. }) => {
+                match crate::mm::with_frames(|fa| fa.alloc_order(order)) {
+                    Ok(pfn) => phys_to_virt(pfn << PAGE_SHIFT) as *mut u8,
+                    Err(_) => ptr::null_mut(),
+                }
+            }
             // 零大小（Layout 非零不变量外的防御面）：拒分配，不 panic。
             None => ptr::null_mut(),
         }
@@ -89,6 +174,45 @@ unsafe impl GlobalAlloc for SlabHeap {
         match dealloc_route(layout.size(), layout.align()) {
             Some(Route::Slab { class, .. }) => {
                 let ci = class_index(class).expect("Slab 路由 class 必在表内");
+                if berry_hal_aarch64::smp::smp_active() {
+                    let cpu = berry_hal_aarch64::smp::cpu_id();
+                    if cpu < MAG_CPUS_MAX {
+                        let daif = berry_hal_aarch64::irq_save();
+                        berry_hal_aarch64::disable_irq();
+                        let mag = &mut *self.per_cpu[cpu].get();
+                        if !needs_drain(mag.counts[ci] as usize, ci) {
+                            push_list(&mut mag.heads[ci], ptr);
+                            mag.counts[ci] += 1;
+                            berry_hal_aarch64::irq_restore(daif);
+                            return;
+                        }
+                        // 本地弹匣满：先在无锁态拆出 `mag_drain_batch(ci)` 枚半满批量，再一次 `ALLOC_LOCK` 归还。
+                        let drain_n = mag_drain_batch(ci).min(mag_cap(ci));
+                        let mut batch_head: *mut u8 = ptr;
+                        (ptr as *mut *mut u8).write(ptr::null_mut());
+                        for _ in 1..drain_n {
+                            if let Some(s) = pop_list(&mut mag.heads[ci]) {
+                                mag.counts[ci] -= 1;
+                                push_list(&mut batch_head, s);
+                            } else {
+                                break;
+                            }
+                        }
+                        {
+                            let _g = crate::mm::alloc_lock();
+                            let fl = &mut *self.freelists.get();
+                            let mut cur = batch_head;
+                            while !cur.is_null() {
+                                let next = *(cur as *const *mut u8);
+                                push(fl, ci, cur);
+                                cur = next;
+                            }
+                        }
+                        berry_hal_aarch64::irq_restore(daif);
+                        return;
+                    }
+                }
+                let _g = crate::mm::alloc_lock();
                 push(&mut *self.freelists.get(), ci, ptr)
             }
             Some(Route::Pages { order, .. }) => {
@@ -96,8 +220,10 @@ unsafe impl GlobalAlloc for SlabHeap {
                 // 还帧前必须折回 PA——旧「VA==PA」是 2b-1 之前的过时前提，照抄会把
                 // 高半 VA 当 PFN 还帧必 Err，被吞错后每块静默漏帧（S-2 vmo_cap 踩亮）。
                 let pfn = virt_to_phys(ptr as usize) >> PAGE_SHIFT;
-                if let Err(_) = crate::mm::frames().free(pfn, order) {
+                let free_res = crate::mm::with_frames(|fa| fa.free(pfn, order));
+                if free_res.is_err() {
                     // loud-not-silent：坏块不静默吞（吞错正是上雷存活至今的原因）。
+                    // 锁外告警打印（ALLOC 在 PRINT 之外——锁序正序）。
                     uart_puts(b"heap: large dealloc free failed pfn=0x");
                     uart_put_hex64(pfn as u64);
                     uart_puts(b" order=");
@@ -170,6 +296,22 @@ pub fn try_box<T>(val: T) -> Option<Box<T>> {
 }
 
 // ---- freelist（侵入式：槽首存 next 指针）----
+
+#[inline]
+unsafe fn pop_list(head: &mut *mut u8) -> Option<*mut u8> {
+    let slot = *head;
+    if slot.is_null() {
+        return None;
+    }
+    *head = *(slot as *const *mut u8);
+    Some(slot)
+}
+
+#[inline]
+unsafe fn push_list(head: &mut *mut u8, slot: *mut u8) {
+    *(slot as *mut *mut u8) = *head;
+    *head = slot;
+}
 
 unsafe fn pop(fl: &mut [*mut u8; SLAB_CLASSES.len()], ci: usize) -> Option<*mut u8> {
     let slot = fl[ci];

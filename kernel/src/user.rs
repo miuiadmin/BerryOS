@@ -40,8 +40,7 @@
 use crate::aspace::alloc_asid;
 use crate::vmar::{Perm, Vmar};
 use crate::vmo::Vmo;
-use berry_mm::frame::FrameAllocator;
-use berry_mm::va::PAGE_SIZE;
+use berry_mm::va::{phys_to_virt, PAGE_SIZE};
 
 /// 用户 VA 布局：**D3（G-eco-b）起按镜像长度动态**——code @0x1000 占
 /// `ceil(len/页)*页`，data/stack 顺次上移，sp 见 `UserProcess::stack_top`。
@@ -63,28 +62,59 @@ pub const USER_STACK_TOP: usize = 0x8000;
 /// 自建子进程的 [0x1000,0x3000) 几何独立于 build，不受影响）。
 pub const USER_STACK_PAGES: usize = 4;
 
-/// TLB shootdown canary 双页 data VA（S-4 4-4）：page0 = 0x4800_0000 canary
-/// 写点（warm + unmap 后写回期望 fault）/ page1 = +0x1000（VMO off 0x1000:
-/// +0x0 clock 出参 / +0x10 flag）/ probe = +0x2_0000（永不映射——slot1 汇报
-/// 点；64K 粒度单 movz 产物）。三面钉同值：`__user_tlbc` 模板 movz/movk
-/// 立即数 + main.rs task_tlbs arm/unmap 实参——改值须两处同步（asm 侧注释
-/// 已回指本行）。**选址纪律（§A119，两轮撞车沉淀）**：canary 槽 arm 后整个
-/// boot 期全局常驻、纯数值 FAR 匹配无进程校验——同 boot 并发载荷的任意同
-/// VA fault 都被静默吞 +1 且该杀不杀。选址须过全仓**双面净区扫描**：①内
-/// 核侧——ktest 自杀 VA 族钉死 0x4000_0000（本文件 :14/:245/:478/:600/:759/
-/// :897/:1076，首轮撞车 11≠10 实锤）；②user/ 侧常驻 VA 段表——mmap 窗
-/// [0x5000_0000,0x6000_0000)（berry-mmap）/ **pthread 栈段 [0x6000_0000,
-/// 0x7000_0000)**（berry-libc STACK_VA_BASE 段基 = 首栈保护页恰在段基——
-/// 二轮撞车，审查实抓）/ virtio MMIO 0x7000_0000 + FB 0x7100_0000（berry-
-/// exec）/ 用户 ELF 链接基 0x1000 低端。**0x4800_0000 = DRAM 物理窗外
-/// （[0x4000_0000,0x4800_0000) 128M，物理不可达故语义无主）+ mmap 窗前
-/// 0x800_0000 远**——双面净。
-pub const TLBS_DATA_VA: usize = 0x4800_0000;
+/// TLB shootdown canary 双页 data VA（S-4 4-4）：page0 = `TLBS_DATA_VA` canary
+/// 写点（warm + unmap 后写回期望 fault）/ page1 = +`TLBS_PAGE1_OFF`（VMO off
+/// 0x1000：+0x0 clock 出参 / +0x10 flag）/ probe = +`TLBS_PROBE_OFF`（永不
+/// 映射——slot1 汇报点；64K 粒度单 movz 产物）。立即数钉同值两面机器执法：
+/// ①编译期——常量旁 `const` 断言以 `berry_vdsoface::range_hits_vdso` 钉 TLBS
+/// 三页不触及 vDSO 数据页，并以 `STORM_DATA_VA` 钉与 STORM 风暴窗互不相交；
+/// ②运行期——`user_tlbc_code` 取出 `__user_tlbc` 后解码第 0/5/7/8 字，对拍
+/// 按 `TLBS_DATA_VA` 现算的 movz/movk 编码（`TLBC_WORDS_EXPECT`）。`main.rs`
+/// 的 `task_tlbs` arm/unmap 实参用符号（probe 偏移取 `TLBS_PROBE_OFF`
+/// 字面量）。
+/// **选址纪律（§A119，两轮撞车沉淀）**：canary 槽 arm 后整个 boot 期全局
+/// 常驻、纯数值 FAR 匹配无进程校验——同 boot 并发载荷的任意同 VA fault 都
+/// 被静默吞 +1 且该杀不杀。选址须过全仓**双面净区扫描**：①内核侧——ktest
+/// 自杀 VA 族钉死 0x4000_0000（`user_rogue_ptr_code` 等自陷模板，首轮撞车
+/// 11≠10 实锤）；②user/ 侧常驻 VA 段表——vDSO 数据页 0x4800_0000
+/// （`berry_vdsoface::VDSO_VA`，映入每个进程的根 Vmar）/ STORM 风暴窗
+/// 0x4900_0000 起（`STORM_DATA_VA`）/ mmap 窗 [0x5000_0000,0x6000_0000)
+/// （berry-mmap）/ **pthread 栈段 [0x6000_0000,0x7000_0000)**（berry-libc
+/// STACK_VA_BASE 段基 = 首栈保护页恰在段基——二轮撞车，审查实抓）/ virtio
+/// MMIO 0x7000_0000 + FB 0x7100_0000（berry-exec）/ 用户 ELF 链接基 0x1000
+/// 低端。**0x4A00_0000 = DRAM 物理窗外（[0x4000_0000,0x4800_0000) 128M）+
+/// mmap 窗前 0x600_0000 远，与 vDSO 页、STORM 窗成 16MiB 槽位序列**——双面净。
+pub const TLBS_DATA_VA: usize = 0x4A00_0000;
+
+/// TLBS page1 相对 page0 的偏移（VMO off 同值；模板 `movk x21, #0x1000`
+/// 补 page1 基址的低 16 位）。
+pub(crate) const TLBS_PAGE1_OFF: usize = 0x1000;
+
+/// TLBS probe 页相对 page0 的偏移（永不映射；`main.rs` `task_tlbs` 的
+/// `canary_arm` slot1 实参、page1 映射与回写断言都用本符号——三面同源）。
+pub(crate) const TLBS_PROBE_OFF: usize = 0x2_0000;
+
+// 编译期钉（选址纪律的机器面——挪址撞进下列任一段即编译红）。
+// ① TLBS 三页（page0+page1 连续两页、probe 页）不触及 vDSO 数据页：该页映
+// 入每个进程的根 Vmar，`Vmar::map` 撞上即 `VmarError::Overlap` 折成 -EINVAL。
+const _: () = assert!(
+    !berry_vdsoface::range_hits_vdso(TLBS_DATA_VA as u64, 2 * PAGE_SIZE as u64)
+        && !berry_vdsoface::range_hits_vdso((TLBS_DATA_VA + TLBS_PROBE_OFF) as u64, PAGE_SIZE as u64),
+    "TLBS 窗（page0+page1 与 probe 页）不得触及 vDSO 页"
+);
+// ② 模板单 movz（lsl #16）合成域：基址与 probe 页 64K 对齐、同在 4GiB 内，
+//    page1 低 16 位恰为页内偏移（越出即模板写不出常量所指的 VA）。
+const _: () = assert!(
+    TLBS_DATA_VA & 0xFFFF == 0
+        && (TLBS_DATA_VA + TLBS_PROBE_OFF) & 0xFFFF == 0
+        && TLBS_DATA_VA + TLBS_PROBE_OFF + PAGE_SIZE <= 1 << 32,
+    "TLBS 基址与 probe 页须 64K 对齐且在 4GiB 内（模板 movz lsl #16 合成域）"
+);
 
 /// S-5b 相 6/7 storm fleet 共用数据 VMO 窗 VA（ALLOC churn / HT 风暴）。
-/// 选址纪律同上（§A119 双面净区扫描）：0x4900_0000 与 0x4800 同段
-/// （DRAM 物理窗外 + mmap 窗 0x700_0000 远），全仓双面零命中实证
-/// （2026-11-03，含 user/ 常驻 VA 段表）。布局：page0 = go-flag 页
+/// 选址纪律同上（§A119 双面净区扫描）：0x4900_0000 与 TLBS 数据页
+/// （`TLBS_DATA_VA`）同段（DRAM 物理窗外 + mmap 窗 0x700_0000 远），全仓
+/// 双面零命中实证（2026-11-03，含 user/ 常驻 VA 段表）。布局：page0 = go-flag 页
 /// （master vmo_write 放行位——基线语义完美化：fleet 帧先立 → 快照 →
 /// 放行 → 只对账瞬态 churn）；page1..(1+N) = per-worker 窗口页
 /// （模板 SP 自推导：sp & ~0xFFF = 自身窗口基——解 out-param 并发踩踏，
@@ -92,12 +122,30 @@ pub const TLBS_DATA_VA: usize = 0x4800_0000;
 /// 常量三面钉同值）。
 pub const STORM_DATA_VA: usize = 0x4900_0000;
 
+/// STORM 风暴窗页数上界（`main.rs` `storm_spawn_fleet` 的 data VMO = 2 +
+/// `STORM_WRITER_N` 页：go-flag 页 + root 窗口 + 写者窗口）——由写者数算出，不手抄；
+/// 只供下方编译期钉判不相交。
+const STORM_PAGES_MAX: usize = 2 + crate::STORM_WRITER_N;
+
+// ③ TLBS 三页与 STORM 风暴窗互不相交（两窗同为 boot 期常驻载荷，谁挪进谁
+//    即红）。
+const _: () = assert!(
+    TLBS_DATA_VA + TLBS_PROBE_OFF + PAGE_SIZE <= STORM_DATA_VA
+        || STORM_DATA_VA + STORM_PAGES_MAX * PAGE_SIZE <= TLBS_DATA_VA,
+    "TLBS 窗（page0+page1 与 probe 页）不得与 STORM 风暴窗相交"
+);
+
 /// 代码镜像帽（D3；A7-4 段② 64→128KiB——svcmgr 平像贴墙后 SDK-1b 型
 /// doc 漂移越页，C-2c 容量同步先例抬墙；CP-08 再抬 128→160KiB——svcmgr
 /// PM 预拉 arm 落段 + pager 钉位 0x1E000→0x28000 同值双改，几何证据 =
-/// 调度彻底计划 10 号 §2.5）：flat binary 约定输入的体积上限
-/// ——防调用方手滑把整段 ELF 塞进来（elf2flat.py `--max 163840` 同值执法）。
-pub const USER_CODE_MAX: usize = 160 * PAGE_SIZE;
+/// 调度彻底计划 10 号 §2.5；2026-11-29 再抬 160→176KiB——字体图标线与
+/// 九刀收口线并到一起，svcmgr 平像超旧钉 551 字节，钉位 0x28000→0x2C000
+/// 同值双改；2026-12-04 再抬 176→192KiB——活应用名额四提到六之后余量只剩
+/// 336 字节，调度域小刀四把的 svcmgr 面再长 415 字节，钉位 0x2C000→0x30000
+/// 同值双改）：flat binary 约定输入的体积上限——防调用方手滑把整段 ELF
+/// 塞进来（elf2flat.py `--max 196608` 同值执法；48 页 = 192KiB——此前写作
+/// `160 * PAGE_SIZE` 是 160 页，比产链墙宽了四倍）。
+pub const USER_CODE_MAX: usize = 48 * PAGE_SIZE;
 
 /// 数据页 canary（非零——good 的「页内容正确」自检依据）。
 pub const USER_MAGIC: u64 = 0x00C0_FFEe_E000_0E10;
@@ -1148,8 +1196,67 @@ core::arch::global_asm!(
     ".globl __user_lb_end",
     "__user_lb_end:",
 
+    // ---- 多核延杀相第三形子模板（main.rs task_term_probe 经 svc 链造 5 份：root 家核 +
+    // 4 写者 spread→CPU1；x0 区分角色——root 的 bootstrap=0，写者的 x0=writer_arg 非零）----
+    //
+    // 写者：LB 模板同款纯忙转（500M 周期 ≈ 8s 名义）后 svc 0x36 仅退自身。
+    // root：忙转 125M 周期（≈ 2s 名义）后 svc 0x33 `process_exit(77)`——**整个进程**
+    // 退出：root 自己当场走，对核上还在转的四个写者靠延杀；末线程必是写者之一，进程
+    // 退出码须仍是 77（process_exit 把自己的码传给延杀的兄弟）。不打印、不压栈。
+    ".globl __user_termx",
+    "__user_termx:",
+    "    cmp  x0, #0",
+    "    b.eq 2f",
+    "    mrs  x9, CNTVCT_EL0",
+    "    movz x10, #0x6500",
+    "    movk x10, #0x1DCD, lsl #16",  // D = 500M 周期 ≈ 8s @62.5MHz
+    "    add  x10, x9, x10",
+    "1:  mrs  x9, CNTVCT_EL0",
+    "    cmp  x9, x10",
+    "    b.le 1b",
+    "    movz x0, #0x36",              // thread_exit（仅退自身）
+    "    svc  #0",
+    "    b    .",
+    "2:  mrs  x9, CNTVCT_EL0",
+    "    movz x10, #0x5940",
+    "    movk x10, #0x773, lsl #16",   // 125M 周期 ≈ 2s @62.5MHz
+    "    add  x10, x9, x10",
+    "3:  mrs  x9, CNTVCT_EL0",
+    "    cmp  x9, x10",
+    "    b.le 3b",
+    "    movz x0, #0x33",              // process_exit(77)——整进程退出
+    "    movz x1, #77",
+    "    svc  #0",
+    "    b    .",
+    ".globl __user_termx_end",
+    "__user_termx_end:",
+
+    // ---- 多核延杀相第四形子模板（让出舰队；main.rs task_term_probe 经 svc 链造 5 份：
+    // root 家核 + 4 写者 spread→CPU1；x0 区分角色——root 的 bootstrap=0，写者的 x0 非零）----
+    //
+    // 写者：自旋约 300 微秒、svc 0x3F thread_yield、再自旋——被标记的那一刻正在核上跑
+    // 的那一枚（十之八九在自旋，不在让出调用里）下一次让出就离开核（让出臂把它置
+    // Ready、回 park），由闲窗收割；自旋段远短于片长，等不到下一拍。root：纯忙转，
+    // 等驱动从外面 terminate（这一形只看写者的让出）。不打印、不压栈。
+    ".globl __user_termy",
+    "__user_termy:",
+    "    cmp  x0, #0",
+    "    b.eq 2f",
+    "1:  mrs  x9, CNTVCT_EL0",
+    "    movz x10, #0x4932",           // 18750 周期 ≈ 300 微秒 @62.5MHz
+    "    add  x10, x9, x10",
+    "4:  mrs  x9, CNTVCT_EL0",
+    "    cmp  x9, x10",
+    "    b.lt 4b",                    // 先自旋一段再让出
+    "    movz x0, #0x3F",              // thread_yield（让出舰队：写者自旋后让出）
+    "    svc  #0",
+    "    b    1b",
+    "2:  b    2b",                     // root 纯忙转，等驱动 terminate
+    ".globl __user_termy_end",
+    "__user_termy_end:",
+
     // ---- S-4 4-4 TLB shootdown canary 子模板（main.rs task_tlbs 经 svc 链
-    // 造 5 份：root 家核 + 4 写者 spread→CPU1）----
+    // 造 5 份：root 家核 + 4 写者，舰队放置目标钉到对核）----
     //
     // 五步 canary 的用户侧半场：①warm str×4（page0 旧映射驻留本核 TLB）→
     // ②probe ldr（base+0x2_0000 永不映射 → 必 fault → trap.rs CANARY_SLOTS
@@ -1162,19 +1269,20 @@ core::arch::global_asm!(
     // 寄存器合同：x20 = page0 基址（canary 写点）/ x21 = page1 基址（= base
     // +0x1000，VMO off 0x1000；+0x0 clock 出参 / +0x10 flag）/ x1 = probe VA
     // / x0 = NR→ret（svc dispatch 只回写 x0——x1-x30 跨 svc 稳定，svc4 头注
-    // 同契约）。VA 三面钉同值：本模板 movz/movk 立即数 = main.rs TLBS_DATA_VA
-    // （pub const 单源，0x4800_0000）+ task_tlbs arm/unmap 实参。
+    // 同契约）。立即数钉同值：本模板 movz/movk 立即数 = user.rs `TLBS_DATA_VA`
+    // （pub const 单源，0x4A00_0000）——`user_tlbc_code` 运行期解码第 0/5/7/8
+    // 字对拍按常量现算的编码；task_tlbs arm/unmap 实参同用符号。
     ".globl __user_tlbc",
     "__user_tlbc:",
-    "    movz x20, #0x4800, lsl #16",  // x20 = 0x4800_0000（page0：canary 写点）
+    "    movz x20, #0x4A00, lsl #16",  // x20 = 0x4A00_0000（page0：canary 写点）
     "    str  x20, [x20]",             // warm ×4（旧映射驻留本核 TLB）
     "    str  x20, [x20]",
     "    str  x20, [x20]",
     "    str  x20, [x20]",
-    "    movz x1, #0x4802, lsl #16",   // probe VA = 0x4802_0000（base+0x2_0000，
+    "    movz x1, #0x4A02, lsl #16",   // probe VA = 0x4A02_0000（base+0x2_0000，
     "                                   //  永不映射——64K 粒度单 movz 即得）",
     "    ldr  x2, [x1]",               // 必 fault → slot1 静默恢复（warm 汇报）
-    "    movz x21, #0x4800, lsl #16",  // x21 = 0x4800_1000（page1 = VMO off
+    "    movz x21, #0x4A00, lsl #16",  // x21 = 0x4A00_1000（page1 = VMO off
     "    movk x21, #0x1000",           //  0x1000——imm12 加不了 0x1000，movk 合成）
     "    //                                  +0x0 clock 出参 / +0x10 flag",
     "1:  movz x0, #0x61",              // NR_CLOCK_READ（SVC 风暴——满载荷面）
@@ -1317,7 +1425,7 @@ core::arch::global_asm!(
     "__user_htst_end:",
 
     // ---- S-5c 相 8：PP ping-pong 双角色模板（main.rs task_pp 经真 svc 链
-    // 造 2 份：root A 家核 CPU0 + 写者 B thread_start spread→CPU1）----
+    // 造 2 份：root A 家核 CPU0 + 写者 B，舰队放置目标钉到对核）----
     //
     // 单页单码 **arg 分流**（root x0=bootstrap=0 → A；thread_start arg=1 →
     // B）：双核 channel 对打面。A 先 channel_create 出两端点（outs 落自窗
@@ -1393,7 +1501,7 @@ core::arch::global_asm!(
     "    movz x0, #0x36",             // thread_exit（仅退自身——B 不受牵连）
     "    svc  #0",
     "    b    .",
-    // ---- B（写者，spread→CPU1）----
+    // ---- B（写者，thread_start，舰队放置目标钉到对核）----
     "4:  mov  x21, sp",
     "    lsr  x21, x21, #12",
     "    lsl  x20, x21, #12",         // x20 = B 窗口页基
@@ -1518,7 +1626,8 @@ core::arch::global_asm!(
     "__user_soakload_end:",
 
     // G3-4b bench-lat SGI 路 sleeper 子模板（arg 分流：root x0=0 = fleet 占位
-    // 即刻退；写者 x0=1 = sleeper，thread_start spread→CPU1）。G3-5 候选①
+    // 即刻退；写者 x0=1 = sleeper，thread_start spread——醒来侧逐轮断言在
+    // CPU1，落核交给放置启发式）。G3-5 候选①
     // C 形常驻化（2026-11-05）：永续「clock_read(0x61) 锚 → wait_one(0x04,
     // Event, 1<<49, now+480s ns) 阻塞跨核睡 → 被 CPU0 内核 waker（Event::
     // signal 置位 + wake_matching 跨核唤醒——sys_object_signal 尾同链）→
@@ -1586,6 +1695,61 @@ core::arch::global_asm!(
     ".globl __user_latslp_end",
     "__user_latslp_end:",
 
+    // ---- 审计刀 K2 入口寄存器样本（main.rs task_entrychk 经 svc 链造 1 份；
+    // fw_cfg opt/berry/entrychk 门控，缺席零扰动）----
+    //
+    // 入口第一时间把 20 个寄存器的**原值**压栈：x0..x5、x6..x18、x30（10 对
+    // stp——先存后用，压完才动通用寄存器；全程只以 sp 做基址、无绝对地址），
+    // 再把这段栈内容经 vmo_write 写进 x0（bootstrap 迁入的 VMO 句柄）所指的
+    // VMO——写成功本身即证 x0 原样（错值 = -EBADF）。末了 process_exit：写
+    // 成功退出码 0；失败以负 errno 退出（内核侧断言退出码 0 即红并带值）。
+    // 第二笔（K5 读样本，同进程内）：以 vDSO 数据页（EL0 只读页，AP=11）为
+    // 源缓冲再写一次——vmo_write(h, buf=VDSO_VA, off=0x100, len=16)；旧读律下
+    // 内核代 EL0 读该页被拒（-14），新读律放行。两笔都成才以 0 退出，任一
+    // 失败以该笔的负 errno 退出；内核侧读回 VMO 偏移 0x100 比对 vDSO 页头。
+    // 寄存器合同：svc 只回写 x0，x1..x30 跨 svc 稳定；x1 自 [sp] 重载入口 x0。
+    // 几何三面钉（本模板 ↔ main.rs task_entrychk 实参）：两页 VMO 映到
+    // [0x1000, 0x3000)（页 0 代码、页 1 栈兼暂存），sp0 = 0x3000；暂存区
+    // 0xA0 字节 = [0x2F60, 0x3000) ↔ VMO 偏移 0x1F60；槽序 = x0..x18 顺次、
+    // x30 居末（下标 = 寄存器号，x30 记 19）。内核侧 vmo_read 读回断言：
+    // x6..x18 与 x30 全零（trampoline eret 前清零）、x2..x5 = TLS 四元组。
+    ".balign 16",
+    ".globl __user_regchk",
+    "__user_regchk:",
+    "    stp  x18, x30, [sp, #-16]!",  // 入口原值先存后用（10 对，全以 sp 为基址）。
+    "    stp  x16, x17, [sp, #-16]!",  // 栈向下长，故从高号往低号压：压完后暂存区
+    "    stp  x14, x15, [sp, #-16]!",  // [sp, sp+0xA0) 的第 i 个字恰为入口 x_i
+    "    stp  x12, x13, [sp, #-16]!",  //（x30 记第 19 字）——与内核侧读回下标一致。
+    "    stp  x10, x11, [sp, #-16]!",
+    "    stp  x8,  x9,  [sp, #-16]!",
+    "    stp  x6,  x7,  [sp, #-16]!",  // x6..x18 与 x30 = 被测的清零面
+    "    stp  x4,  x5,  [sp, #-16]!",
+    "    stp  x2,  x3,  [sp, #-16]!",
+    "    stp  x0,  x1,  [sp, #-16]!",
+    "    ldr  x1, [sp]",              // x1 = 入口 x0 原值 = bootstrap VMO 句柄
+    "    mov  x2, sp",                // vmo_write(h, buf=暂存区, off=0x1F60, len=0xA0)
+    "    movz x3, #0x1F60",
+    "    movz x4, #0xA0",
+    "    movz x0, #0x15",
+    "    svc  #0",                    // 第一笔：暂存区回传
+    "    mov  x5, x0",                // x5 = 第一笔结果（0 或负 errno）
+    "    ldr  x1, [sp]",              // 第二笔：x1 = 句柄
+    "    movz x2, #0",                // x2 = VDSO_VA = 0x4800_0000（EL0 只读页）
+    "    movk x2, #0x4800, lsl #16",
+    "    movz x3, #0x100",            // vmo_write(h, buf=VDSO_VA, off=0x100, len=16)
+    "    movz x4, #0x10",
+    "    movz x0, #0x15",
+    "    svc  #0",
+    "    cbnz x0, 1f",                // 第二笔失败：以它的负 errno 退出
+    "    mov  x1, x5",                // 两笔都成：以第一笔结果退出（成功 = 0）
+    "    b    2f",
+    "1:  mov  x1, x0",                // 失败：以负 errno 退出（内核侧即红带值）
+    "2:  movz x0, #0x33",             // process_exit(code)
+    "    svc  #0",
+    "    b    .",                     // 不返；防御兜底
+    ".globl __user_regchk_end",
+    "__user_regchk_end:",
+
     // 4-5b/4-6 svcmgr 模板已随 G-eco-b 退役换编译产物（user/bins/svcmgr，
     // include_bytes! 内嵌 echo/talker 平像——原模板内嵌的 echo 段（268B）与
     // talker 段（936B）随之换轨 user/bins/{echo,talker}）。契约逐字保留
@@ -1607,6 +1771,10 @@ extern "C" {
     static __user_ponger_end: u8;
     static __user_lb: u8;
     static __user_lb_end: u8;
+    static __user_termx: u8;
+    static __user_termx_end: u8;
+    static __user_termy: u8;
+    static __user_termy_end: u8;
     static __user_tlbc: u8;
     static __user_tlbc_end: u8;
     static __user_allocst: u8;
@@ -1619,6 +1787,97 @@ extern "C" {
     static __user_soakload_end: u8;
     static __user_latslp: u8;
     static __user_latslp_end: u8;
+    static __user_regchk: u8;
+    static __user_regchk_end: u8;
+}
+
+// 入口预缺页钉板的两段 EL0 机器码（ktest `task_prefault_kt` 装进子进程）。
+//
+// `__user_pf_run`：描述符驱动的系统调用执行器——描述符数组在子进程数据页 0x2000 起、条数在 0x2FF0，每条 64 字节：x1 到 x6 六个字（按位掩码取立即数或从该地址取字）、一个字（低 6 位 = 立即数掩码，位 i 置 = x(i+1) 取立即数、清 = 从 x(i+1) 所指地址取字；位 16 到 31 = 系统调用号）、一个返回值槽。逐条执行、把 x0 写回返回值槽；跑完以 0 退出进程。缓冲地址都落在子进程的按需供给区间里——页面从没被用户态碰过，内核读不读得到全看入口预缺页。
+//
+// `__user_pf_idle`：孙进程的空转体——读钟、睡十秒、循环；不用栈，只写自己代码页里的一个槽。
+core::arch::global_asm!(
+    ".globl __user_pf_run",
+    "__user_pf_run:",
+    "    movz x9, #0x2000",             // 描述符数组基址
+    "    ldr  x10, [x9, #0xFF0]",       // 条数
+    "2:  cbz  x10, 3f",
+    "    ldp  x11, x12, [x9, #0]",
+    "    ldp  x13, x14, [x9, #16]",
+    "    ldp  x15, x16, [x9, #32]",
+    "    ldr  x17, [x9, #48]",          // 低 6 位 = 立即数掩码；位 16 到 31 = 系统调用号
+    "    tbz  x17, #0, 40f",
+    "    b    41f",
+    "40: ldr  x11, [x11]",
+    "41: tbz  x17, #1, 42f",
+    "    b    43f",
+    "42: ldr  x12, [x12]",
+    "43: tbz  x17, #2, 44f",
+    "    b    45f",
+    "44: ldr  x13, [x13]",
+    "45: tbz  x17, #3, 46f",
+    "    b    47f",
+    "46: ldr  x14, [x14]",
+    "47: tbz  x17, #4, 48f",
+    "    b    49f",
+    "48: ldr  x15, [x15]",
+    "49: tbz  x17, #5, 50f",
+    "    b    51f",
+    "50: ldr  x16, [x16]",
+    "51: mov  x1, x11",
+    "    mov  x2, x12",
+    "    mov  x3, x13",
+    "    mov  x4, x14",
+    "    mov  x5, x15",
+    "    mov  x6, x16",
+    "    lsr  x0, x17, #16",
+    "    ubfx x0, x0, #0, #16",
+    "    svc  #0",
+    "    str  x0, [x9, #56]",           // 返回值写回描述符
+    "    add  x9, x9, #64",
+    "    sub  x10, x10, #1",
+    "    b    2b",
+    "3:  movz x0, #0x33",               // process_exit(0)
+    "    mov  x1, xzr",
+    "    svc  #0",
+    "    b    .",
+    ".globl __user_pf_run_end",
+    "__user_pf_run_end:",
+    ".globl __user_pf_idle",
+    "__user_pf_idle:",
+    "    movz x0, #0x61",               // clock_read(0, 0x1800)
+    "    mov  x1, xzr",
+    "    movz x2, #0x1800",
+    "    svc  #0",
+    "    ldr  x1, [x2]",
+    "    movz x3, #0xE400",             // 十秒 = 0x2_540B_E400 纳秒
+    "    movk x3, #0x540B, lsl #16",
+    "    movk x3, #0x2, lsl #32",
+    "    add  x1, x1, x3",
+    "    movz x0, #0x37",               // thread_sleep(deadline)
+    "    svc  #0",
+    "    b    __user_pf_idle",
+    ".globl __user_pf_idle_end",
+    "__user_pf_idle_end:",
+);
+
+extern "C" {
+    static __user_pf_run: u8;
+    static __user_pf_run_end: u8;
+    static __user_pf_idle: u8;
+    static __user_pf_idle_end: u8;
+}
+
+/// 入口预缺页钉板的子进程执行器模板（`ktest::task_prefault_kt`）。
+pub fn user_pf_run_code() -> &'static [u8] {
+    // SAFETY: 同一 global_asm 块内连续。
+    unsafe { blob(&__user_pf_run, &__user_pf_run_end) }
+}
+
+/// 入口预缺页钉板的孙进程空转体模板（`ktest::task_prefault_kt`）。
+pub fn user_pf_idle_code() -> &'static [u8] {
+    // SAFETY: 同上。
+    unsafe { blob(&__user_pf_idle, &__user_pf_idle_end) }
 }
 
 /// 取 `[start,end)` 机器码模板。
@@ -1690,17 +1949,81 @@ pub fn user_lb_code() -> &'static [u8] {
     unsafe { blob(&__user_lb, &__user_lb_end) }
 }
 
+/// 多核延杀相第三形子模板：root 忙转约 2s 后 `process_exit(77)`、写者 LB 同款忙转
+/// ——整进程退出时对核上的写者靠延杀，进程退出码须是 77（见模板内注释）。
+pub fn user_termx_code() -> &'static [u8] {
+    // SAFETY: 同上。
+    unsafe { blob(&__user_termx, &__user_termx_end) }
+}
+
+/// 多核延杀相第四形子模板：写者自旋约 300 微秒后 `thread_yield`、循环，root 纯忙转——群杀之后
+/// 正在跑的带标写者下一次让出就离开核，须被收割而不是以 Running 留环卡死
+///（让出臂定形；见模板内注释）。
+pub fn user_termy_code() -> &'static [u8] {
+    // SAFETY: 同上。
+    unsafe { blob(&__user_termy, &__user_termy_end) }
+}
+
+/// `movz xd, #imm16, lsl #16`（64 位、hw=01）的指令编码——`__user_tlbc` 以它
+/// 合成 page0 基址与 probe 页（高 16 位）。
+const fn enc_movz_lsl16(rd: u32, imm16: u32) -> u32 {
+    0xD2A0_0000 | (imm16 << 5) | rd
+}
+
+/// `movk xd, #imm16`（64 位、hw=00）的指令编码——`__user_tlbc` 以它补 page1
+/// 基址的低 16 位。
+const fn enc_movk(rd: u32, imm16: u32) -> u32 {
+    0xF280_0000 | (imm16 << 5) | rd
+}
+
+/// 立即数钉取到模板第几字为止（含）：末位是第 8 字 `movk x21`（字序从 0
+/// 数），即前 9 字；模板短于 4 × 本值即无从判起。
+const TLBC_PIN_WORDS: usize = 9;
+
+/// `__user_tlbc` 里写死 VA 的四个字按 `TLBS_DATA_VA` 现算的期望编码，序 =
+/// 模板字序 0、5、7、8：`movz x20`（page0 基址）/ `movz x1`（probe 页）/
+/// `movz x21` + `movk x21`（page1 基址的高、低 16 位）。
+const TLBC_WORDS_EXPECT: [u32; 4] = [
+    enc_movz_lsl16(20, (TLBS_DATA_VA >> 16) as u32),
+    enc_movz_lsl16(1, ((TLBS_DATA_VA + TLBS_PROBE_OFF) >> 16) as u32),
+    enc_movz_lsl16(21, (TLBS_DATA_VA >> 16) as u32),
+    enc_movk(21, ((TLBS_DATA_VA + TLBS_PAGE1_OFF) & 0xFFFF) as u32),
+];
+
+/// 取机器码模板第 `i` 个 32 位字（小端——模板按字节拷进 VMO 后原样执行）。
+fn word_at(code: &[u8], i: usize) -> u32 {
+    let b = &code[4 * i..4 * i + 4];
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
 /// TLB shootdown canary 子模板（S-4 4-4：warm → probe 汇报 → SVC 风暴
 /// 轮询 → canary 写点 → thread_exit——见模板内注释）。task_tlbs 经真 svc
-/// 链单进程造 5 份镜像（root 家核 + 4 写者 spread→CPU1）。
+/// 链单进程造 5 份镜像（root 家核 + 4 写者钉到对核〔舰队放置目标〕）。取出即过运行期
+/// 立即数钉：模板里写死 VA 的四个字须等于按 `TLBS_DATA_VA` 现算的编码
+/// （模板与常量任一侧单独改址即 panic，早于任何舰队装配）。
 pub fn user_tlbc_code() -> &'static [u8] {
     // SAFETY: 同上。
-    unsafe { blob(&__user_tlbc, &__user_tlbc_end) }
+    let code = unsafe { blob(&__user_tlbc, &__user_tlbc_end) };
+    assert!(
+        code.len() >= 4 * TLBC_PIN_WORDS,
+        "TLBS 模板长度 {} 字节不足 {}——立即数钉取不到第 8 字",
+        code.len(),
+        4 * TLBC_PIN_WORDS
+    );
+    let got = [word_at(code, 0), word_at(code, 5), word_at(code, 7), word_at(code, 8)];
+    let [e0, e5, e7, e8] = TLBC_WORDS_EXPECT;
+    assert!(
+        got == TLBC_WORDS_EXPECT,
+        "TLBS 模板立即数与 TLBS_DATA_VA={:#x} 不同值（立即数钉同值——模板 movz/movk 与常量须同步改）：第 0/5/7/8 字读到 {:#010x}/{:#010x}/{:#010x}/{:#010x}，按常量现算应为 {:#010x}/{:#010x}/{:#010x}/{:#010x}（0x4A00_0000 迁址推算值 d2a94014/d2a94041/d2a94015/f2820015）",
+        TLBS_DATA_VA, got[0], got[1], got[2], got[3], e0, e5, e7, e8
+    );
+    code
 }
 
 /// ALLOC churn storm 子模板（S-5b 相 6：SP 自推导窗口 → go-flag → 64 轮
 /// vmo create/commit/write/close → 0x36 退出——见模板内注释）。task_alloc
-/// 经真 svc 链单进程造 5 份镜像（root 家核 + 4 写者 spread→CPU1）。
+/// 经真 svc 链单进程造 5 份镜像（root 家核 + 4 写者 spread，落核交给放置
+/// 启发式，常态是对核）。
 pub fn user_allocst_code() -> &'static [u8] {
     // SAFETY: 同上。
     unsafe { blob(&__user_allocst, &__user_allocst_end) }
@@ -1715,8 +2038,8 @@ pub fn user_htst_code() -> &'static [u8] {
 
 /// PP ping-pong 双角色子模板（S-5c 相 8：arg 分流 A/B——A channel_create
 /// 中继端点 + N 轮 send/recv 逐轮验序，B recv 验序 + echo send——见模板
-/// 内注释）。task_pp 经真 svc 链单进程造 2 份镜像（root A 家核 + B 写者
-/// spread→CPU1——storm_spawn_fleet writer_n=1 形）。
+/// 内注释）。task_pp 经真 svc 链单进程造 2 份镜像（root A 家核 + B 写者钉到
+/// 对核〔舰队放置目标〕——storm_spawn_fleet writer_n=1 形）。
 pub fn user_pp_code() -> &'static [u8] {
     // SAFETY: 同上。
     unsafe { blob(&__user_pp, &__user_pp_end) }
@@ -1725,19 +2048,29 @@ pub fn user_pp_code() -> &'static [u8] {
 /// soakload 永续载荷子模板（S-5d：每环 = vmo churn + clock_read×64 内核
 /// 面风暴 + 1s CNTVCT 自旋摊频〔gen 预算纪律〕，返回值全忽略、无退出
 /// 路径——见模板内注释）。task_soakload 经真 svc 链单进程造
-/// `1+SOAKLOAD_WRITER_N` 份镜像（root 家核 + 写者 spread→CPU1）。
+/// `1+SOAKLOAD_WRITER_N` 份镜像（root 家核 + 写者钉到对核〔舰队放置目标〕）。
 pub fn user_soakload_code() -> &'static [u8] {
     // SAFETY: 同上。
     unsafe { blob(&__user_soakload, &__user_soakload_end) }
 }
 
 /// bench-lat SGI 路 sleeper 子模板（G3-4b：root x0=0 占位即刻退 + 写者
-/// x0=1 sleeper spread→CPU1——`wait_one(1<<49)` 跨核阻塞对，waker = 内核
+/// x0=1 sleeper spread（落核交给放置启发式，醒来侧逐轮断言 CPU1）——
+/// `wait_one(1<<49)` 跨核阻塞对，waker = 内核
 /// 任务 `task_latsgi_wak`（Event 置位 + wake_matching 跨核唤醒 + 醒来侧
 /// 内核钩子取戳采样）。arg 分流/window 槽/N=32 三面钉见模板头注。
 pub fn user_latslp_code() -> &'static [u8] {
     // SAFETY: 同上。
     unsafe { blob(&__user_latslp, &__user_latslp_end) }
+}
+
+/// K2 入口寄存器样本模板（审计刀 K2 验收：入口原值压栈 → vmo_write 回传
+/// → process_exit——见模板内注释）。task_entrychk 经真 svc 链造 1 份：两页
+/// VMO 映到 [0x1000, 0x3000)，sp0 = 0x3000，VMO 句柄的 TRANSFER 别名作
+/// bootstrap 迁入（子 x0）。
+pub fn user_regchk_code() -> &'static [u8] {
+    // SAFETY: 同上。
+    unsafe { blob(&__user_regchk, &__user_regchk_end) }
 }
 
 /// svcmgr 用户程序模板（4-5b 验收：服务管理器拉起 echo 服务——真 syscall
@@ -1755,11 +2088,15 @@ pub fn user_svcmgr_code() -> &'static [u8] {
 
 /// 一个用户进程的装配结果：表根 + ASID（交给 `spawn_user`）+ 地址空间根。
 ///
-/// v1 对象常驻不回收（页表帧/栈帧均不退）；**拥有关系的 Vmo 以结构体泄漏持有**
+/// v1 对象常驻不回收（栈帧随任务不退）；**拥有关系的 Vmo 以结构体泄漏持有**
 /// （3-2：Vmar Region 存 Vmo 对象指针——unmap 回调映射计数要求对象存活；
 /// 本结构 v1 永不销毁，指针恒有效——`build` 返回**泄漏形** `&'static mut`，
-/// 2026-11-22 起为真保证而非注释契约）。good 的 root Vmar 由 boot `take()`
-/// 出去进引导表（首能力）；其余的留结构体内泄漏。
+/// 2026-11-22 起为真保证而非注释契约）。页表帧回收刀只作用于会 Drop 的
+/// Vmar：本结构体内的 Vmar 永不 Drop，其表树帧同寿不还；good 的 root Vmar
+/// 由 boot `take()` 出去进引导表（首能力），此后寿命系于该表槽——任务仍在
+/// 其树上运行时关掉它即自杀形（Drop 的本核脱离换走 TTBR0 并撤销该任务的
+/// 地址空间快照、帧归还；任务下一次进 EL0 即翻译故障被杀——期间被切走再
+/// 切回也只激活空表，不会拿已归还的帧当页表）。其余的留结构体内泄漏。
 pub struct UserProcess {
     pub ttbr0_pa: usize,
     pub asid: u16,
@@ -1798,15 +2135,17 @@ impl UserProcess {
     /// （`0x1000 + code_len` / data 一页 / 再上一页保护页不映 / 栈区 4 页）
     /// ——单页程序：data@0x2000、保护页@[0x3000,0x4000)、栈@[0x4000,0x8000)
     /// （asm 模板硬编槽位全在 data 页，零扰动；`USER_STACK_TOP` 同值双改）；
-    /// 多页（svcmgr 编译镜像，内嵌双子程序平像）：映像 [0x1000,0x29000)、
-    /// data [0x29000,0x2a000)、保护页 [0x2a000,0x2b000)、栈 [0x2b000,
-    /// 0x2f000)、sp0=0x2f000——pager 钉位（入口 0x28000/栈顶 0x29000）在
+    /// 多页（svcmgr 编译镜像，内嵌双子程序平像）：映像 [0x1000,0x31000)、
+    /// data [0x31000,0x32000)、保护页 [0x32000,0x33000)、栈 [0x33000,
+    /// 0x37000)、sp0=0x37000——pager 钉位（入口 0x30000/栈顶 0x31000）在
     /// 映像内不受影响；`stack_top` 交给调用方。
-    /// 帽 160KiB（`USER_CODE_MAX`，A7-4 段② 64→128KiB 同步抬；CP-08
-    /// 128→160KiB——PM 预拉 arm 扩容）：防调用方手滑传整段 ELF——flat
-    /// 才是约定输入（elf2flat.py `--max` 同值执法）。
-    pub fn build(fa: &mut FrameAllocator, code: &[u8], data_magic: u64) -> &'static mut Self {
-        assert!(code.len() <= USER_CODE_MAX, "用户代码镜像超 160KiB 帽（flat 才是约定输入）");
+    /// 帽 192KiB（`USER_CODE_MAX`，A7-4 段② 64→128KiB 同步抬；CP-08
+    /// 128→160KiB——PM 预拉 arm 扩容；2026-11-29 160→176KiB——字体图标线与
+    /// 九刀收口线并入后平像超旧钉；2026-12-04 176→192KiB——活应用名额四提
+    /// 到六后调度域小刀四把的 svcmgr 面超旧钉）：防调用方手滑传整段 ELF——
+    /// flat 才是约定输入（elf2flat.py `--max` 同值执法）。
+    pub fn build(code: &[u8], data_magic: u64) -> &'static mut Self {
+        assert!(code.len() <= USER_CODE_MAX, "用户代码镜像超 192KiB 帽（flat 才是约定输入）");
         assert!(code.len() % 4 == 0, "用户代码模板须 4 字节对齐长度");
         let code_pages = (code.len() + PAGE_SIZE - 1) / PAGE_SIZE;
         let code_len = code_pages * PAGE_SIZE;
@@ -1816,42 +2155,42 @@ impl UserProcess {
         let stack_base = data_va + 2 * PAGE_SIZE;
         let stack_len = USER_STACK_PAGES * PAGE_SIZE;
         let asid = alloc_asid();
-        let mut vmar = Vmar::new_root(fa, asid).expect("user: 建 root Vmar（boot 可信语境）");
+        let mut vmar = Vmar::new_root_global(asid).expect("user: 建 root Vmar（boot 可信语境）");
 
         // **先入堆再映射**（Region.vmo 地址恒定契约——栈局部映射后随下方
         // `Self` 构造/返回移动即悬空；Box 形见 `_vmos` 字段注。dpg.rs init
         // 「先泄漏后映射」同款正序，Box 形 = 保留 Drop 还帧面）。
         let mut code_vmo = alloc::boxed::Box::new({
             let mut v = Vmo::create(code_len).expect("user: 装 code VMO（boot 可信语境）");
-            v.commit(fa, 0, code_len).expect("user: commit code");
+            v.commit_global(0, code_len).expect("user: commit code");
             v.write(0, code).expect("user: 拷代码");
             v
         });
 
         let mut data_vmo = alloc::boxed::Box::new({
             let mut v = Vmo::create(PAGE_SIZE).expect("user: 装 data VMO（boot 可信语境）");
-            v.commit(fa, 0, PAGE_SIZE).expect("user: commit data");
+            v.commit_global(0, PAGE_SIZE).expect("user: commit data");
             v.write(0, &data_magic.to_le_bytes()).expect("user: 数据页魔数");
             v
         });
 
         let mut stack_vmo = alloc::boxed::Box::new({
             let mut v = Vmo::create(stack_len).expect("user: 装 stack VMO（boot 可信语境）");
-            v.commit(fa, 0, stack_len).expect("user: commit stack");
+            v.commit_global(0, stack_len).expect("user: commit stack");
             v
         });
 
-        vmar.map(fa, &mut code_vmo, USER_CODE_VA, 0, code_len, Perm::UserRw)
+        vmar.map_global(&mut code_vmo, USER_CODE_VA, 0, code_len, Perm::UserRw)
             .expect("user: map code");
-        vmar.map(fa, &mut data_vmo, data_va, 0, PAGE_SIZE, Perm::UserRw)
+        vmar.map_global(&mut data_vmo, data_va, 0, PAGE_SIZE, Perm::UserRw)
             .expect("user: map data");
         // [data_va+PAGE_SIZE, stack_base) 一页刻意不映 = 栈保护页（下行栈
         // 溢出踩它 = 干净 D-abort 被杀，不再静默扎进 data 页腐化控制流）。
-        vmar.map(fa, &mut stack_vmo, stack_base, 0, stack_len, Perm::UserRw)
+        vmar.map_global(&mut stack_vmo, stack_base, 0, stack_len, Perm::UserRw)
             .expect("user: map stack");
         // W3-Q106：vDSO 数据页（clock_read MONOTONIC 零 syscall 化——固定
         // VA 只读映射；全局单页 VMO 共享，见 vdso.rs 权衡裁决）。
-        crate::vdso::map_into(fa, &mut vmar).expect("user: map vdso");
+        crate::vdso::map_into_global(&mut vmar).expect("user: map vdso");
 
         // 表树对页表走查可见（map 内 dsb ish）；三 Vmo 进结构体（见结构体注释）
         // 。**泄漏形返回**（方法注：v1 永不销毁契约的真保证——块尾 Drop 的
@@ -1895,11 +2234,17 @@ pub(crate) unsafe extern "C" fn selftrap_retsite(sp: usize, x30: usize) {
                     )
                 });
             if page_ok {
-                // SAFETY: [va,va+8) 覆盖页均已走查过叶 AP（含 AP=11 EL0 专属
-                // 页拒）且在 PT 锁窗内；本任务表在 TTBR0 上，直接读安全。
-                vals[i] = unsafe { core::ptr::read_volatile(va as *const u64) };
+                // SAFETY: 经 PAN + extable 容错读用户回溯槽。
+                let mut raw = [0u8; 8];
+                if unsafe { berry_hal_aarch64::uaccess::copy_from_user(&mut raw, va as usize) } {
+                    vals[i] = u64::from_le_bytes(raw);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
-            page_ok
         });
         ok
     };
@@ -1920,6 +2265,134 @@ pub(crate) unsafe extern "C" fn selftrap_retsite(sp: usize, x30: usize) {
     berry_hal_aarch64::uart_put_hex64(x30 as u64);
     berry_hal_aarch64::uart_puts(b"\n");
     berry_hal_aarch64::kern_lock::print_unlock();
+}
+
+/// EL0 故障站点取证仪表（`set_fault_site_probe` 注册；trap.rs 杀链在寄存器全集之后调，
+/// fw_cfg 具名键 `opt/berry/exnsite` 在位的靴才有）。打三段：① 当前 TTBR0_EL1 与
+/// CONTEXTIDR_EL1 的硬件读值，对照任务账上的页表基址与 ASID（不等 = 在跑的表不是
+/// 任务账上的表）；② 按当前 TTBR0 走查 PC（D-abort 另查 FAR）的 L1/L2 描述符与 L3
+/// 叶，给出叶的物理页；③ PC 处四个指令字，经虚址读一遍（异常入口不换表，EL1 读
+/// EL0 可读页走的是同一份翻译——影子 TLB 里若串着别人的页，这里读到的是别人页上的
+/// 字节）、经物理直映再读一遍（内存真相）——两遍不同 = TLB 串了翻译；两遍相同而
+/// 字节不是本程序文件里的 = 页表指错了页。走查每级先验 RAM 范围再读；叶不许可读、
+/// 跨页、物理页越界即跳过对应读数。仪表自身唯一会再造异常的情形是「EL1 读虚址撞上
+/// 坏 TLB 项」——那正是本件要抓的形，halt 块里带全寄存器。
+///
+/// # Safety
+/// 同步异常上下文（PSTATE.I=1、svc_enter KERN 窗内）；C-ABI fn 指针槽。
+pub(crate) unsafe extern "C" fn fault_site(pc: usize, far: usize, esr: usize) {
+    use berry_hal_aarch64 as hal;
+    let (tt_task, asid_task, name) = berry_sched::current_aspace();
+    hal::kern_lock::print_lock();
+    hal::uart_puts(b"  [exn site '");
+    hal::uart_puts(name);
+    hal::uart_puts(b"' tt=0x");
+    hal::uart_put_hex64(hal::current_ttbr0_pa() as u64);
+    hal::uart_puts(b" asid=0x");
+    hal::uart_put_hex64(hal::current_asid() as u64);
+    hal::uart_puts(b" task_tt=0x");
+    hal::uart_put_hex64(tt_task as u64);
+    hal::uart_puts(b" task_asid=0x");
+    hal::uart_put_hex64(asid_task as u64);
+    hal::uart_puts(b"]\n");
+    put_fault_walk(b"pc", pc);
+    if esr >> 26 == 0x24 {
+        put_fault_walk(b"far", far);
+    }
+    hal::kern_lock::print_unlock();
+}
+
+/// 故障站点走查行（[`fault_site`] 的②③段）：`  [walk <tag> va=0x… e1=0x… e2=0x…
+/// leaf=0x… pa=0x… mem=<四字> va=<四字>]`。`e1`/`e2` = L1/L2 表描述符，`leaf` =
+/// L3 页描述符，`pa` = PC/FAR 的物理地址；`mem` = 经物理直映读的四个指令字，
+/// `va` = 经虚址读的四个指令字（叶不许可读或四字跨页即 `skipped`）。中间级越出
+/// RAM、不是表描述符，或叶无效，行在相应处收尾。
+fn put_fault_walk(tag: &[u8], va: usize) {
+    use berry_hal_aarch64 as hal;
+    const RAM_LO: usize = 0x4000_0000;
+    const RAM_HI: usize = 0x8000_0000;
+    const ADDR: u64 = 0x0000_FFFF_FFFF_F000;
+    // RAM 范围内的描述符槽只读（越界返 None——坏表指针不再造异常）。
+    let rd = |pa: usize, idx: usize| -> Option<u64> {
+        let a = pa + idx * 8;
+        if !(RAM_LO..RAM_HI).contains(&a) {
+            return None;
+        }
+        // SAFETY: a 落在 RAM（上面范围门）；只读。
+        Some(unsafe { core::ptr::read_volatile(phys_to_virt(a) as *const u64) })
+    };
+    hal::uart_puts(b"  [walk ");
+    hal::uart_puts(tag);
+    hal::uart_puts(b" va=0x");
+    hal::uart_put_hex64(va as u64);
+    let e1 = rd(hal::current_ttbr0_pa() & ADDR as usize, (va >> 30) & 0x1ff);
+    let Some(e1) = e1 else {
+        hal::uart_puts(b" e1=oob]\n");
+        return;
+    };
+    hal::uart_puts(b" e1=0x");
+    hal::uart_put_hex64(e1);
+    if e1 & 3 != 3 {
+        hal::uart_puts(b" no-table]\n");
+        return;
+    }
+    let Some(e2) = rd((e1 & ADDR) as usize, (va >> 21) & 0x1ff) else {
+        hal::uart_puts(b" e2=oob]\n");
+        return;
+    };
+    hal::uart_puts(b" e2=0x");
+    hal::uart_put_hex64(e2);
+    if e2 & 3 != 3 {
+        hal::uart_puts(b" no-table]\n");
+        return;
+    }
+    let Some(leaf) = rd((e2 & ADDR) as usize, (va >> 12) & 0x1ff) else {
+        hal::uart_puts(b" leaf=oob]\n");
+        return;
+    };
+    hal::uart_puts(b" leaf=0x");
+    hal::uart_put_hex64(leaf);
+    if leaf & 1 == 0 {
+        hal::uart_puts(b" invalid]\n");
+        return;
+    }
+    let page = (leaf & ADDR) as usize;
+    let pa = page | (va & 0xfff);
+    hal::uart_puts(b" pa=0x");
+    hal::uart_put_hex64(pa as u64);
+    if !(RAM_LO..RAM_HI).contains(&page) {
+        hal::uart_puts(b" pa-oob]\n");
+        return;
+    }
+    hal::uart_puts(b" mem=");
+    for i in 0..4usize {
+        // SAFETY: 物理页在 RAM 内（上面范围门）；只读。
+        let w = unsafe { core::ptr::read_volatile((phys_to_virt(pa) + i * 4) as *const u32) };
+        hal::uart_put_hex64(w as u64);
+        hal::uart_puts(b",");
+    }
+    if berry_aokface::leaf_admits(leaf, false) && va & 0xfff <= 0xff0 {
+        hal::uart_puts(b" va=");
+        let mut raw = [0u8; 16];
+        // SAFETY: 经 PAN + extable 容错读故障现场 16 字节。
+        if unsafe { hal::uaccess::copy_from_user(&mut raw, va) } {
+            for i in 0..4usize {
+                let w = u32::from_le_bytes([
+                    raw[i * 4],
+                    raw[i * 4 + 1],
+                    raw[i * 4 + 2],
+                    raw[i * 4 + 3],
+                ]);
+                hal::uart_put_hex64(w as u64);
+                hal::uart_puts(b",");
+            }
+        } else {
+            hal::uart_puts(b"fault");
+        }
+    } else {
+        hal::uart_puts(b" va=skipped");
+    }
+    hal::uart_puts(b"]\n");
 }
 
 /// R-0 私助：分位**桶界保守上界**——**单源 = berry-telface::
@@ -2003,8 +2476,12 @@ pub extern "C" fn watchdog(_arg: usize) -> ! {
                 // 双计数器——环只记任务↔任务，分母同口径；SWITCHES 自 A12/S-6
                 // 起 11 位全计含 park 语境，不可再作分母），且环内 vct 从旧到新
                 // 单调（乱序 = 写路径并发/覆盖 bug）。
-                let tel = crate::telemetry::total();
+                // 分子先行律（2026-12-06）：先读分母（Acquire），后读环计数——凡已计入分母的
+                // 切换，它的环写已可见，total >= switches_tt 恒成立。原先先读环、后读分母：对核
+                // 切换的两步写夹在两次读之间，就见 total=332 < switches_tt=333（多核第三趟实抓；
+                // 本窗的 KL 只挡得住本核，挡不住对核的 note_switch）。写点同律：先写环、后计分母。
                 let switches_tt = berry_sched::switches_tt();
+                let tel = crate::telemetry::total();
                 assert!(tel >= switches_tt, "G1.5 FAIL: 遥测环未跟上（total={} < switches_tt={}）", tel, switches_tt);
                 assert!(crate::telemetry::check(), "G1.5 FAIL: 遥测环 vct 非单调");
                 // 4-0 配套唤醒环断言：sleeper 双路径全过（BLOCK_BOOT_DONE 置位

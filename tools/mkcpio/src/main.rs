@@ -59,6 +59,7 @@ fn main() -> ExitCode {
         return usage_fail("--manifest 路径仍需 <out.cpio> 位置参数");
     };
     let mut items = pos[1..].to_vec();
+    let mut symlinks: Vec<(String, String)> = Vec::new();
     if let Some(mp) = &manifest_path {
         let text = match std::fs::read_to_string(mp) {
             Ok(t) => t,
@@ -67,20 +68,21 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let manifest = match mkcpio::load_manifest(&text) {
+        let manifest = match mkcpio::load_manifest_full(&text) {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("{e}");
                 return ExitCode::FAILURE;
             }
         };
-        items = match mkcpio::merge_items(&items, &manifest) {
+        items = match mkcpio::merge_items(&items, &manifest.entries) {
             Ok(it) => it,
             Err(e) => {
                 eprintln!("{e}");
                 return ExitCode::FAILURE;
             }
         };
+        symlinks = manifest.symlinks;
     }
     items.extend(mkcpio::sig_companions(&items, |p| std::path::Path::new(p).exists()));
     // .berryver 生成式烙印名保留——外部注入同名 loud 拒（二刀换轨时本面
@@ -98,35 +100,82 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // 排序语义单点：整条 `name=path` 字符串排序（Python main() 同款——
-    // 烙印裸名 `.berryver` 同列同一次排序（'.' 排前）；伴生 .sig 条目因
-    // `.sig=` 的 `.`(0x2E) < `=`(0x3D) 排在宿主 .bap 条目前——字节级
-    // 对拍钉板）。
-    let mut sorted_items = items.clone();
-    sorted_items.push(".berryver".to_string());
-    sorted_items.sort();
-    let mut parsed: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(sorted_items.len());
-    for item in &sorted_items {
-        match item.split_once('=') {
-            // 生成式烙印条目：无本地 path，内容上方进程内已取数。
-            None if item == ".berryver" => parsed.push((b".berryver".to_vec(), berryver.clone())),
-            Some((name, path)) => {
-                if name.is_empty() || name.starts_with('/') {
-                    return usage_fail(&format!("坏条目 {item:?}"));
-                }
-                let data = match std::fs::read(path) {
+    // 条目分拣：常规 `name=path` 与位置参数形符号链接 `name=->target`
+    // （berry-assemble 的产件行形——链接经 CLI 位置参数递送）。
+    enum PlanItem {
+        Berryver,
+        Regular { name: String, path: String },
+        Symlink { name: String, target: String },
+    }
+    let mut plan: Vec<(String, PlanItem)> = Vec::with_capacity(items.len() + symlinks.len() + 1);
+    plan.push((".berryver".to_string(), PlanItem::Berryver));
+    for item in &items {
+        let Some((name, path)) = item.split_once('=') else {
+            return usage_fail(&format!("坏条目 {item:?}"));
+        };
+        if name.is_empty() || name.starts_with('/') {
+            return usage_fail(&format!("坏条目 {item:?}"));
+        }
+        if let Some(target) = path.strip_prefix(mkcpio::LINK_PREFIX) {
+            if target.is_empty() || target.len() > mkcpio::SYMLINK_MAX || target.contains('\0') {
+                eprintln!(
+                    "mkcpio: FAIL: 符号链接 '{name}' -> '{target}' 坏目标（须 1..={} 字节无 NUL 字符串）",
+                    mkcpio::SYMLINK_MAX
+                );
+                return ExitCode::FAILURE;
+            }
+            symlinks.push((name.to_string(), target.to_string()));
+        } else {
+            plan.push((
+                item.clone(),
+                PlanItem::Regular { name: name.to_string(), path: path.to_string() },
+            ));
+        }
+    }
+    // 符号链接表（manifest [symlinks] ∪ 位置参数）：悬空/成环/撞名在合并后的全表上 loud 拒。
+    if !symlinks.is_empty() {
+        let reg_names: Vec<String> = plan
+            .iter()
+            .filter_map(|(_, p)| match p {
+                PlanItem::Regular { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        if let Err(e) = mkcpio::validate_symlinks(&reg_names, &symlinks) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+        for (name, target) in &symlinks {
+            plan.push((
+                format!("{name}={target}"),
+                PlanItem::Symlink { name: name.clone(), target: target.clone() },
+            ));
+        }
+    }
+    // 排序语义单点：常规条目按 `name=path`、烙印按 `.berryver`、符号链接按
+    // `name=target` 同列排序（无符号链接时与既有整条字符串排序逐字节恒等；
+    // 与 Python main() 同序，字节级对拍钉板）。
+    plan.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut parsed: Vec<(Vec<u8>, Vec<u8>, usize)> = Vec::with_capacity(plan.len());
+    for (_, entry_plan) in plan {
+        match entry_plan {
+            PlanItem::Berryver => parsed.push((b".berryver".to_vec(), berryver.clone(), mkcpio::MODE_REG)),
+            PlanItem::Regular { name, path } => {
+                let data = match std::fs::read(&path) {
                     Ok(d) => d,
                     Err(e) => {
                         eprintln!("mkcpio: FAIL: 读 {path}：{e}");
                         return ExitCode::FAILURE;
                     }
                 };
-                parsed.push((name.as_bytes().to_vec(), data));
+                parsed.push((name.into_bytes(), data, mkcpio::MODE_REG));
             }
-            None => return usage_fail(&format!("坏条目 {item:?}")),
+            PlanItem::Symlink { name, target } => {
+                parsed.push((name.into_bytes(), target.into_bytes(), mkcpio::MODE_SYMLINK));
+            }
         }
     }
-    let blob = mkcpio::build_archive(&parsed);
+    let blob = mkcpio::build_archive_with_modes(&parsed);
     // 陈卷清理先于写卷（--split 缺席 = 单档产链，编号卷全清）。
     let n_vols = split_mib.map(|m| mkcpio::split_volumes(&blob, m * 1024 * 1024).map(|v| v.len()).unwrap_or(0)).unwrap_or(0);
     let stale = mkcpio::clean_stale_volumes(&out_path, n_vols);

@@ -35,9 +35,10 @@ use berry_virtio::input::VirtioInputEvent;
 
 use berry_guiproto::{
     encode_pointer_event, PointerEvent, BUTTON_L, BUTTON_M, BUTTON_R, DEV_KEYBOARD,
-    INPUT_SAMPLES_MAX, PE_FL_SYNTHESIZED, PHASE_CANCEL, PHASE_DOWN, PHASE_MOVE, PHASE_UP,
-    PRESSURE_UNAVAILABLE,
+    INPUT_SAMPLES_MAX, PE_FL_SYNTHESIZED, PHASE_CANCEL, PHASE_DOWN, PHASE_HOVER_MOVE, PHASE_MOVE,
+    PHASE_UP, PRESSURE_UNAVAILABLE,
 };
+pub use berry_virtio::input::{EV_REL, REL_WHEEL};
 use berry_virtio::input::{
     ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_TOUCH, EV_ABS, EV_KEY, EV_SYN,
     SYN_DROPPED, SYN_REPORT, KEY_0, KEY_1, KEY_9, KEY_A, KEY_APOSTROPHE, KEY_BACKSLASH,
@@ -46,6 +47,13 @@ use berry_virtio::input::{
     KEY_P, KEY_Q, KEY_RIGHTBRACE, KEY_RIGHTCTRL, KEY_RIGHTSHIFT, KEY_SEMICOLON, KEY_SLASH,
     KEY_SPACE, KEY_TAB, KEY_UP, KEY_Z, KEY_M,
 };
+
+/// EV_REL code：相对 X 位移（linux/input-event-codes.h 冻结值 0x00）。
+pub const REL_X: u16 = 0x00;
+/// EV_REL code：相对 Y 位移（linux/input-event-codes.h 冻结值 0x01）。
+pub const REL_Y: u16 = 0x01;
+/// EV_REL code：水平滚轮（linux/input-event-codes.h 冻结值 0x06）。
+pub const REL_HWHEEL: u16 = 0x06;
 
 /// 批累积帽（采样数）：常态批 ≤ 数采样；32/批 = 事件风暴面——诚实截断
 /// （丢最旧保新 + 计数），与「溢出分批」互补（分批兜 ≤ 帽的常态）。
@@ -190,6 +198,11 @@ pub fn resample_to_vsync(samples: &[Sample], vsync_ns: u64) -> Option<Sample> {
     let first = &samples[0];
     let last = &samples[n - 1];
     let span = last.timestamp_ns.checked_sub(first.timestamp_ns)?;
+    // 时间戳非单调整段拒（头注的判据）：只靠首尾跨度只能拒掉「尾早于首」，中段倒序的
+    // 输入在括点插值里仍会命中前两点、拿乱序的两点插出一个位置——拒绝不猜测。
+    if samples.windows(2).any(|w| w[0].timestamp_ns > w[1].timestamp_ns) {
+        return None;
+    }
     if span == 0
         || span < berry_guiproto::RESAMPLE_MIN_DELTA_MS * MS
         || span > berry_guiproto::RESAMPLE_MAX_DELTA_MS * MS
@@ -218,9 +231,14 @@ pub fn resample_to_vsync(samples: &[Sample], vsync_ns: u64) -> Option<Sample> {
         }
         return None; // 括点未命中 = 时间戳非单调（防御，拒绝不猜测）
     }
-    // 前向外推：视界帽 min(Δ/2, MAX_PREDICTION)，按尾两采样斜率
+    // 前向外推：视界帽 min(Δ/2, MAX_PREDICTION)，按尾两采样斜率。
+    // 帽沿用饱和加：尾采样贴着 u64 顶端时「尾 + 帽」越过 u64::MAX——旧形的裸加
+    // 在那里回卷成小值，target 落到尾采样之前（debug 下 target - last 下溢
+    // panic，release 下 dt 回卷成巨数、坐标成垃圾）。能越顶说明尾采样离钟顶
+    // 不足一个帽，而 vsync 又在尾之后：vsync 本身就在帽沿之内，取它即对
+    // （P0 巡检 URG-20261207-083605-21c1a9）。
     let cap = core::cmp::min(span / 2, berry_guiproto::RESAMPLE_MAX_PREDICTION_MS * MS);
-    let target = core::cmp::min(vsync_ns, last.timestamp_ns + cap);
+    let target = core::cmp::min(vsync_ns, last.timestamp_ns.saturating_add(cap));
     let prev = &samples[n - 2];
     let den = last.timestamp_ns.checked_sub(prev.timestamp_ns)?;
     if den == 0 {
@@ -290,17 +308,322 @@ const ZERO_EVENT: PumpEvent = PumpEvent {
     history: [ZERO_SAMPLE; INPUT_SAMPLES_MAX - 1],
 };
 
-/// 批内原始采样（raw 坐标 + ts；归一化在事件构装时一次完成）。
+/// 相对指针与滚轮状态机（PC `virtio-mouse` / USB HID 相对鼠标支持）：
+/// 将 `EV_REL` (`REL_X`/`REL_Y`) 位移夹取在 `[0, geom.w - 1] × [0, geom.h - 1]`，
+/// 饱和累积 `REL_WHEEL` / `REL_HWHEEL` 滚轮增量，并追踪鼠标按键位；零分配、零 unsafe。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelativePointerState {
+    geom: ScreenGeom,
+    x: u32,
+    y: u32,
+    wheel_y: i32,
+    wheel_x: i32,
+    buttons: u8,
+    moved: bool,
+    ignored: u64,
+}
+
+impl RelativePointerState {
+    /// 以屏幕中心为初始光标位置构造相对指针状态机（零几何 panic 执法同 `PointerPump`）。
+    pub fn new(geom: ScreenGeom) -> Self {
+        assert!(geom.w > 0 && geom.h > 0, "gui-inputd: 屏幕几何为零");
+        Self {
+            geom,
+            x: geom.w / 2,
+            y: geom.h / 2,
+            wheel_y: 0,
+            wheel_x: 0,
+            buttons: 0,
+            moved: false,
+            ignored: 0,
+        }
+    }
+
+    /// 以指定像素原点构造（越界自动夹取至 `[0, w-1] × [0, h-1]`）。
+    pub fn with_origin(geom: ScreenGeom, x: u32, y: u32) -> Self {
+        assert!(geom.w > 0 && geom.h > 0, "gui-inputd: 屏幕几何为零");
+        Self {
+            geom,
+            x: x.min(geom.w - 1),
+            y: y.min(geom.h - 1),
+            wheel_y: 0,
+            wheel_x: 0,
+            buttons: 0,
+            moved: false,
+            ignored: 0,
+        }
+    }
+
+    /// 更新屏幕几何并即时将当前光标夹取到新界内。
+    pub fn set_geom(&mut self, geom: ScreenGeom) {
+        assert!(geom.w > 0 && geom.h > 0, "gui-inputd: 屏幕几何为零");
+        self.geom = geom;
+        self.x = self.x.min(geom.w - 1);
+        self.y = self.y.min(geom.h - 1);
+    }
+
+    /// 当前夹取后的光标像素坐标 `(x, y)`。
+    pub fn pos(&self) -> (u32, u32) {
+        (self.x, self.y)
+    }
+
+    /// 当前按键位域（`BUTTON_L | BUTTON_R | BUTTON_M`）。
+    pub fn buttons(&self) -> u8 {
+        self.buttons
+    }
+
+    /// 当前累积的垂直滚轮增量（`REL_WHEEL`，正值向上/负值向下）。
+    pub fn wheel_delta(&self) -> i32 {
+        self.wheel_y
+    }
+
+    /// 当前累积的水平滚轮增量（`REL_HWHEEL`）。
+    pub fn hwheel_delta(&self) -> i32 {
+        self.wheel_x
+    }
+
+    /// 读取并清零累积的垂直滚轮增量。
+    pub fn take_wheel(&mut self) -> i32 {
+        let d = self.wheel_y;
+        self.wheel_y = 0;
+        d
+    }
+
+    /// 读取并清零累积的水平滚轮增量。
+    pub fn take_hwheel(&mut self) -> i32 {
+        let d = self.wheel_x;
+        self.wheel_x = 0;
+        d
+    }
+
+    /// 未识别或野值事件计数。
+    pub fn ignored(&self) -> u64 {
+        self.ignored
+    }
+
+    /// 应用单条 `EV_REL` 轴增量；识别 `REL_X`/`REL_Y`/`REL_WHEEL`/`REL_HWHEEL` 返回 `true`，
+    /// 其余未知相对轴计入 `ignored` 并返回 `false`。
+    pub fn apply_rel(&mut self, code: u16, value: i32) -> bool {
+        match code {
+            REL_X => {
+                let max_x = (self.geom.w - 1) as i64;
+                let nx = (self.x as i64 + value as i64).clamp(0, max_x);
+                self.x = nx as u32;
+                self.moved = true;
+                true
+            }
+            REL_Y => {
+                let max_y = (self.geom.h - 1) as i64;
+                let ny = (self.y as i64 + value as i64).clamp(0, max_y);
+                self.y = ny as u32;
+                self.moved = true;
+                true
+            }
+            REL_WHEEL => {
+                self.wheel_y = self.wheel_y.saturating_add(value);
+                true
+            }
+            REL_HWHEEL => {
+                self.wheel_x = self.wheel_x.saturating_add(value);
+                true
+            }
+            _ => {
+                self.ignored += 1;
+                false
+            }
+        }
+    }
+
+    /// 喂入一条 `RawInputEvent`（支持 `EV_REL`、鼠标三键 `EV_KEY` 与 `EV_SYN(SYN_REPORT)`）。
+    pub fn feed(&mut self, ev: RawInputEvent) {
+        match (ev.ev_type, ev.code) {
+            (EV_REL, code) => {
+                let _ = self.apply_rel(code, ev.value);
+            }
+            (EV_KEY, BTN_LEFT) => match ev.value {
+                1 => self.buttons |= BUTTON_L,
+                0 => self.buttons &= !BUTTON_L,
+                _ => self.ignored += 1,
+            },
+            (EV_KEY, BTN_RIGHT) => match ev.value {
+                1 => self.buttons |= BUTTON_R,
+                0 => self.buttons &= !BUTTON_R,
+                _ => self.ignored += 1,
+            },
+            (EV_KEY, BTN_MIDDLE) => match ev.value {
+                1 => self.buttons |= BUTTON_M,
+                0 => self.buttons &= !BUTTON_M,
+                _ => self.ignored += 1,
+            },
+            (EV_SYN, SYN_REPORT) => {}
+            _ => self.ignored += 1,
+        }
+    }
+
+    /// 若自上次取出以来发生过位移，产出一条 wire 兼容的 `PumpEvent`（左键按下时为
+    /// `PHASE_MOVE`，否则为 `PHASE_HOVER_MOVE`）。
+    pub fn to_hover_event(&mut self, ts_ns: u64, pointer_id: u16) -> Option<PumpEvent> {
+        if !self.moved {
+            return None;
+        }
+        self.moved = false;
+        let phase = if self.buttons & BUTTON_L != 0 { PHASE_MOVE } else { PHASE_HOVER_MOVE };
+        Some(PumpEvent {
+            phase,
+            device_id: 0,
+            buttons: self.buttons,
+            flags: 0,
+            pointer_id,
+            timestamp_ns: ts_ns,
+            x: self.x,
+            y: self.y,
+            pressure: PRESSURE_UNAVAILABLE,
+            history_len: 0,
+            history: [ZERO_SAMPLE; INPUT_SAMPLES_MAX - 1],
+        })
+    }
+}
+
+/// 合法输入设备拓扑形态分类（供 `gui-inputd` 解绑 `n_tablet == 1` 硬门禁使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputTopologyKind {
+    /// 无头无输入（三类设备全缺席，优雅 park）。
+    Headless,
+    /// 纯键盘形态（无指针设备，仍合法上线）。
+    KeyboardOnly,
+    /// 触控/平板形态（绝对指针，可选配键盘）。
+    Tablet,
+    /// 纯键鼠/相对鼠标 PC 形态（相对鼠标，无绝对平板，可选配键盘）。
+    DesktopMouse,
+    /// 混合形态（同时存在绝对触控与相对鼠标，可选配键盘）。
+    Hybrid,
+}
+
+/// 多模态输入拓扑接纳策略（ADR #111：解绑 `virtio-tablet` 单设备硬门禁）：
+/// 只要至少存在一台合法输入设备（触控/平板、相对鼠标、或键盘，任意组合）即合法接通，
+/// 不再因缺少 `virtio-tablet` 而 park；仅三类均缺席（无头无输入）时返回 `false`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputTopologyPolicy;
+
+impl InputTopologyPolicy {
+    /// 判断探测到的 `(n_tablet, n_mouse, n_kbd)` 拓扑是否合法可接通。
+    pub const fn accepts(n_tablet: usize, n_mouse: usize, n_kbd: usize) -> bool {
+        n_tablet > 0 || n_mouse > 0 || n_kbd > 0
+    }
+
+    /// 将探测到的设备计数归类为多模态拓扑形态。
+    pub const fn classify(n_tablet: usize, n_mouse: usize, n_kbd: usize) -> InputTopologyKind {
+        match (n_tablet > 0, n_mouse > 0, n_kbd > 0) {
+            (false, false, false) => InputTopologyKind::Headless,
+            (false, false, true) => InputTopologyKind::KeyboardOnly,
+            (true, false, _) => InputTopologyKind::Tablet,
+            (false, true, _) => InputTopologyKind::DesktopMouse,
+            (true, true, _) => InputTopologyKind::Hybrid,
+        }
+    }
+}
+
+/// 一台 virtio-input 设备（did 同为 18）按 config 能力位图分到的类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputDevClass {
+    /// 绝对指针：`EV_BITS(EV_ABS)` 位图里 `ABS_X`+`ABS_Y` 双位在场（virtio-tablet）。
+    Tablet,
+    /// 相对指针：`EV_BITS(EV_REL)` 位图里 `REL_X`+`REL_Y` 双位在场、没有绝对轴
+    /// （virtio-mouse）。
+    Mouse,
+    /// 键盘：两类指针轴都不在（virtio-keyboard）。
+    Keyboard,
+}
+
+/// 按 config 位图分类一台设备。绝对轴优先：virtio-tablet 的 `EV_REL` 位图里也带滚轮位，
+/// 相对判据只认 `REL_X`+`REL_Y`，平板不会被分到鼠标。
+pub const fn classify_input_device(has_abs_xy: bool, has_rel_xy: bool) -> InputDevClass {
+    if has_abs_xy {
+        InputDevClass::Tablet
+    } else if has_rel_xy {
+        InputDevClass::Mouse
+    } else {
+        InputDevClass::Keyboard
+    }
+}
+
+/// 一轮拓扑认领的计划：哪一槽当指针源、哪一槽当键盘。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputPlan {
+    /// 指针槽与它的类（平板优先，其次相对鼠标）；`None` = 没有指针设备，键盘独走。
+    pub pointer: Option<(usize, InputDevClass)>,
+    /// 键盘槽（至多认领一台）；`None` = 无键盘。
+    pub keyboard: Option<usize>,
+    /// 拓扑形态。
+    pub kind: InputTopologyKind,
+}
+
+impl InputPlan {
+    /// 该拓扑是否接通（至少一类设备在席）；否则调用方优雅 park。
+    pub const fn accepts(&self) -> bool {
+        self.pointer.is_some() || self.keyboard.is_some()
+    }
+}
+
+/// 把逐槽分类结果定成认领计划。
+///
+/// v1 服务是「一个指针泵 + 一个键盘泵」：指针源取首台平板，没有平板取首台相对鼠标；
+/// 键盘取首台。同类多出的槽不认领（调用方打诊断行——设备留在那里，不复位、不建队）。
+pub fn plan_inputs(devs: impl IntoIterator<Item = (usize, InputDevClass)>) -> InputPlan {
+    let mut tablet: Option<usize> = None;
+    let mut mouse: Option<usize> = None;
+    let mut keyboard: Option<usize> = None;
+    let (mut n_tablet, mut n_mouse, mut n_kbd) = (0usize, 0usize, 0usize);
+    for (slot, class) in devs {
+        match class {
+            InputDevClass::Tablet => {
+                n_tablet += 1;
+                if tablet.is_none() {
+                    tablet = Some(slot);
+                }
+            }
+            InputDevClass::Mouse => {
+                n_mouse += 1;
+                if mouse.is_none() {
+                    mouse = Some(slot);
+                }
+            }
+            InputDevClass::Keyboard => {
+                n_kbd += 1;
+                if keyboard.is_none() {
+                    keyboard = Some(slot);
+                }
+            }
+        }
+    }
+    let pointer = tablet
+        .map(|s| (s, InputDevClass::Tablet))
+        .or_else(|| mouse.map(|s| (s, InputDevClass::Mouse)));
+    InputPlan {
+        pointer,
+        keyboard,
+        kind: InputTopologyPolicy::classify(n_tablet, n_mouse, n_kbd),
+    }
+}
+
+/// 批内原始采样（raw 坐标或已夹取的相对鼠标像素坐标 + ts）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RawSample {
     ts_ns: u64,
     x: i32,
     y: i32,
+    pixel: bool,
 }
 
 /// 指针泵：RawInputEvent 流 → PumpEvent 流（§5.1 状态机）。
 pub struct PointerPump {
     cfg: PumpConfig,
+    /// 是否显式开启相对鼠标/滚轮（`EV_REL`）消费——默认 `false` 保持既有
+    /// `EV_ABS` 合同与 `EV_REL -> ignored` 诊断测试 100% 零变更。
+    rel_enabled: bool,
+    rel: RelativePointerState,
+    rel_dirty: bool,
+    last_is_pixel: bool,
     // 批累积面（feed → SYN_REPORT 关批）
     samples: [RawSample; BATCH_CAP],
     n_samples: usize,
@@ -345,7 +668,11 @@ impl PointerPump {
         assert!(cfg.geom.w > 0 && cfg.geom.h > 0, "gui-inputd: 屏幕几何为零");
         PointerPump {
             cfg,
-            samples: [RawSample { ts_ns: 0, x: 0, y: 0 }; BATCH_CAP],
+            rel_enabled: false,
+            rel: RelativePointerState::new(cfg.geom),
+            rel_dirty: false,
+            last_is_pixel: false,
+            samples: [RawSample { ts_ns: 0, x: 0, y: 0, pixel: false }; BATCH_CAP],
             n_samples: 0,
             pend_x: None,
             last_x: cfg.cal.min_x,
@@ -369,12 +696,63 @@ impl PointerPump {
         }
     }
 
+    /// 构造纯相对指针（PC `virtio-mouse`）模式的指针泵：无需 `AbsCal`，
+    /// 自动开启 `EV_REL` (`REL_X`/`REL_Y`/`REL_WHEEL`/`REL_HWHEEL`) 与无按下态 `PHASE_HOVER_MOVE`。
+    pub fn new_relative(geom: ScreenGeom, delivery: u8) -> Self {
+        assert!(geom.w > 0 && geom.h > 0, "gui-inputd: 屏幕几何为零");
+        let cfg = PumpConfig {
+            geom,
+            cal: AbsCal {
+                min_x: 0,
+                max_x: (geom.w.saturating_sub(1)).max(1) as i32,
+                min_y: 0,
+                max_y: (geom.h.saturating_sub(1)).max(1) as i32,
+            },
+            delivery,
+        };
+        let mut p = Self::new(cfg);
+        p.rel_enabled = true;
+        p.last_is_pixel = true;
+        p
+    }
+
+    /// 显式开启/关闭 `EV_REL` 相对指针与滚轮消费（默认关闭以保持既有 `EV_ABS` 合同）。
+    pub fn set_relative_enabled(&mut self, enabled: bool) {
+        self.rel_enabled = enabled;
+    }
+
+    /// 当前相对指针像素坐标 `(x, y)`。
+    pub fn relative_pos(&self) -> (u32, u32) {
+        self.rel.pos()
+    }
+
+    /// 当前累积的垂直滚轮增量（`REL_WHEEL`）。
+    pub fn wheel_delta(&self) -> i32 {
+        self.rel.wheel_delta()
+    }
+
+    /// 当前累积的水平滚轮增量（`REL_HWHEEL`）。
+    pub fn hwheel_delta(&self) -> i32 {
+        self.rel.hwheel_delta()
+    }
+
+    /// 读取并清零累积的垂直滚轮增量。
+    pub fn take_wheel(&mut self) -> i32 {
+        self.rel.take_wheel()
+    }
+
+    /// 读取并清零累积的水平滚轮增量。
+    pub fn take_hwheel(&mut self) -> i32 {
+        self.rel.take_hwheel()
+    }
+
     /// 更新屏幕几何（wmd 快照域真值；分辨率热切/首拍均走这里）。
     /// 零几何 = 配置错误，构造同口径 loud；接触中更新按新域归一后续事件，
     /// 历史 raw 采样保持旧域（v1 分辨率热切非同帧精确面，wmd 版本已换）。
     pub fn set_geom(&mut self, geom: ScreenGeom) {
         assert!(geom.w > 0 && geom.h > 0, "gui-inputd: 屏幕几何为零");
         self.cfg.geom = geom;
+        self.rel.set_geom(geom);
     }
 
     /// 喂原始事件（一个 wire 事件一次调用）。
@@ -396,6 +774,12 @@ impl PointerPump {
                 if let Some(px) = self.pend_x.take() {
                     let ts = if self.batch_any { self.batch_ts } else { ev.ts_ns };
                     self.push_sample(ts, px, self.last_y);
+                }
+                if self.rel_dirty {
+                    self.rel_dirty = false;
+                    let (rx, ry) = self.rel.pos();
+                    let ts = if self.batch_any { self.batch_ts } else { ev.ts_ns };
+                    self.push_pixel_sample(ts, rx, ry);
                 }
                 self.close_batch(ev.ts_ns);
             }
@@ -443,15 +827,28 @@ impl PointerPump {
             (EV_ABS, ABS_X) => {
                 self.last_x = ev.value;
                 self.pend_x = Some(ev.value);
+                self.last_is_pixel = false;
                 self.note_ts(ev.ts_ns);
             }
             (EV_ABS, ABS_Y) => {
                 self.last_y = ev.value;
                 let x = self.pend_x.take().unwrap_or(self.last_x);
+                self.last_is_pixel = false;
                 self.push_sample(ev.ts_ns, x, ev.value);
                 self.note_ts(ev.ts_ns);
             }
-            // EV_REL / EV_MSC / ABS_MT_* / 未知 code：v1 忽略计数（§5.1）
+            (EV_REL, code) if self.rel_enabled => {
+                if self.rel.apply_rel(code, ev.value) {
+                    if code == REL_X || code == REL_Y {
+                        self.rel_dirty = true;
+                        self.last_is_pixel = true;
+                    }
+                    self.note_ts(ev.ts_ns);
+                } else {
+                    self.ignored += 1;
+                }
+            }
+            // 未开启 rel_enabled 时的 EV_REL / EV_MSC / ABS_MT_* / 未知 code：忽略计数（§5.1）
             _ => self.ignored += 1,
         }
     }
@@ -480,6 +877,14 @@ impl PointerPump {
     }
 
     fn push_sample(&mut self, ts_ns: u64, x: i32, y: i32) {
+        self.push_raw_sample(RawSample { ts_ns, x, y, pixel: false });
+    }
+
+    fn push_pixel_sample(&mut self, ts_ns: u64, x: u32, y: u32) {
+        self.push_raw_sample(RawSample { ts_ns, x: x as i32, y: y as i32, pixel: true });
+    }
+
+    fn push_raw_sample(&mut self, sample: RawSample) {
         if self.n_samples == BATCH_CAP {
             // 事件风暴面：丢最旧保新（诚实截断 + 计数——常态溢出走
             // 「分批」不进这里）
@@ -487,7 +892,7 @@ impl PointerPump {
             self.n_samples = BATCH_CAP - 1;
             self.truncated_samples += 1;
         }
-        self.samples[self.n_samples] = RawSample { ts_ns, x, y };
+        self.samples[self.n_samples] = sample;
         self.n_samples += 1;
     }
 
@@ -513,6 +918,7 @@ impl PointerPump {
         self.first_edge_press = false;
         self.n_samples = 0;
         self.pend_x = None;
+        self.rel_dirty = false;
         self.batch_any = false;
 
         if dropped {
@@ -555,6 +961,8 @@ impl PointerPump {
         self.contact = in_contact;
         if edges == 0 && self.contact && k > 0 {
             self.emit_phase(PHASE_MOVE, k, synth_ts);
+        } else if edges == 0 && !self.contact && k > 0 && self.rel_enabled && self.last_is_pixel {
+            self.emit_phase(PHASE_HOVER_MOVE, k, synth_ts);
         }
         // 其余形态（悬停批 / 无相变批 / 离席后杂散 release / 空批）：无
         // 事件，采样弃置——位置追踪（last_x/last_y）已在 feed 维持
@@ -591,7 +999,7 @@ impl PointerPump {
             } else if phase == PHASE_UP || phase == PHASE_CANCEL {
                 if is_last { phase } else { PHASE_MOVE }
             } else {
-                PHASE_MOVE
+                phase
             };
             let ev = self.chunk_event(ph, &self.samples[off..off + m]);
             self.enqueue(ev);
@@ -628,6 +1036,11 @@ impl PointerPump {
     /// 无采样批的合成事件（位置 = last known——button-only 批/CANCEL）。
     fn synth_event(&self, phase: u8, ts_ns: u64) -> PumpEvent {
         let flags = if phase == PHASE_CANCEL { PE_FL_SYNTHESIZED } else { 0 };
+        let (x, y) = if self.last_is_pixel {
+            self.rel.pos()
+        } else {
+            (self.norm_x(self.last_x), self.norm_y(self.last_y))
+        };
         PumpEvent {
             phase,
             device_id: 0,
@@ -635,8 +1048,8 @@ impl PointerPump {
             flags,
             pointer_id: self.cur_id,
             timestamp_ns: ts_ns,
-            x: self.norm_x(self.last_x),
-            y: self.norm_y(self.last_y),
+            x,
+            y,
             pressure: PRESSURE_UNAVAILABLE,
             history_len: 0,
             history: [ZERO_SAMPLE; INPUT_SAMPLES_MAX - 1],
@@ -653,7 +1066,15 @@ impl PointerPump {
     }
 
     fn norm_sample(&self, rs: &RawSample) -> Sample {
-        Sample { timestamp_ns: rs.ts_ns, x: self.norm_x(rs.x), y: self.norm_y(rs.y) }
+        if rs.pixel {
+            Sample {
+                timestamp_ns: rs.ts_ns,
+                x: (rs.x.max(0) as u32).min(self.cfg.geom.w - 1),
+                y: (rs.y.max(0) as u32).min(self.cfg.geom.h - 1),
+            }
+        } else {
+            Sample { timestamp_ns: rs.ts_ns, x: self.norm_x(rs.x), y: self.norm_y(rs.y) }
+        }
     }
 
     fn enqueue(&mut self, ev: PumpEvent) {
@@ -669,8 +1090,17 @@ impl PointerPump {
 // ---- 键盘泵（与 PointerPump 平行不混道）----
 
 /// 键出向队列帽（`QUEUE_CAP` 同纪律：drain 消费节奏下的弹性容量；满则
-/// 丢新 + 计数——常驻输入源恒有消费方，帽只是防御面）。
-const KEY_QUEUE_CAP: usize = 32;
+/// 丢新 + 计数——常驻输入源恒有消费方，帽只是防御面）。2026-11-29 从 32 抬到
+/// 1024：消费方是启动器的 INPUT_POLL（每答至多 3 键），宿主最快节奏实测约
+/// 1333 键/秒（720 键 0.54 秒），32 字节只合 24 毫秒的余量——启动器出一帧
+/// （约 16 毫秒）加一次慢拍就满，丢新且这一面原先零日志。1024 字节合约 768
+/// 毫秒，与启动器侧 256 深的键队列同量级；满仍丢新 + 计数，累计进每拍 tally
+/// 行（`kd=`）、丢新当场打一行（main.rs）。本队列是**收割之后**的一段：键先由
+/// serve 环从 virtio 事件队列收割进来（没在途 poll 时每 SVC_TICK_NS 一拍），
+/// 宿主事件队列 64 深无流控、客机没及时还缓冲时在收割之前就丢了——集成镜像上
+/// `echo s72cho s73`（丢 `\n` 与 `e`）那一例丢在那一段，不是这里；这里加深
+/// 是加固与让丢弃可见，不覆盖那一段。
+const KEY_QUEUE_CAP: usize = 1024;
 
 /// 修正键位拼装：bit0=shift、bit1=ctrl、bit2=alt（字段整体读写；alt 位
 /// v1 维护不消费——为 Alt 组合词汇预留）；bit3=CapsLock **锁存档位**（与
@@ -688,8 +1118,9 @@ const MOD_CAPS: u8 = 1 << 3;
 // 冻结值，host 测试对拍钉死；berry-virtio 后续收编时以此为准）。
 /// CapsLock（泵内锁存档位——见 [`MOD_CAPS`]）。
 const KEY_CAPSLOCK: u16 = 58;
-/// 上翻页（出向 ESC 序列 `5~`）。
-const KEY_PAGEUP: u16 = 75;
+/// 上翻页（出向 ESC 序列 `5~`；104 = 头文件 `KEY_PAGEUP`——扩表时曾误写 75，
+/// 那是 `KEY_KP4`，见 `keypump_pageup_pagedown_wire_codes`）。
+const KEY_PAGEUP: u16 = 104;
 /// Home（出向 ESC 序列 `H`）。
 const KEY_HOME: u16 = 102;
 /// 左箭头（出向 ESC 序列 `D`）。
@@ -698,8 +1129,9 @@ const KEY_LEFT: u16 = 105;
 const KEY_RIGHT: u16 = 106;
 /// End（出向 ESC 序列 `F`）。
 const KEY_END: u16 = 107;
-/// 下翻页（出向 ESC 序列 `6~`）。
-const KEY_PAGEDOWN: u16 = 78;
+/// 下翻页（出向 ESC 序列 `6~`；109 = 头文件 `KEY_PAGEDOWN`——扩表时曾误写 78，
+/// 那是 `KEY_KPPLUS`）。
+const KEY_PAGEDOWN: u16 = 109;
 /// Delete（出向 ESC 序列 `3~`）。
 const KEY_DELETE: u16 = 111;
 
@@ -799,6 +1231,12 @@ impl KeyPump {
     /// 待取字节数。
     pub fn pending(&self) -> usize {
         self.q_len
+    }
+
+    /// 累计丢新字节数（键队列满时丢的字节——进每拍 tally 行 `kd=`，丢键在
+    /// 生产串口上看得见）。
+    pub fn dropped_bytes(&self) -> u64 {
+        self.dropped_bytes
     }
 
     /// 取走 pending 出向字节：至多填满 `out`，返回写入数（剩余留队——
@@ -1374,6 +1812,129 @@ mod tests {
         let s1 = Sample { timestamp_ns: 8 * MS, x: 100, y: 100 };
         let r = resample_to_vsync(&[s0, s1], 0).unwrap();
         assert_eq!((r.timestamp_ns, r.x, r.y), (0, 0, 0));
+    }
+
+    // ---- P0 巡检（URG-20261207-083605-21c1a9）：钟顶平移不变与键码全域 ----
+    //
+    // 期望值手算。
+
+    #[test]
+    fn resample_is_translation_invariant_near_the_clock_top() {
+        // 只有相对时间有意义：整段手势连同 vsync 平移到 u64 顶端，结果的位置须与
+        // 平移前相同。取平移量让尾采样离钟顶 2ms——「尾 + 帽（4ms）」越过 u64::MAX。
+        let shift = u64::MAX - 10 * MS;
+        let base = [
+            Sample { timestamp_ns: 0, x: 0, y: 0 },
+            Sample { timestamp_ns: 8 * MS, x: 800, y: 1600 },
+        ];
+        let top = [
+            Sample { timestamp_ns: shift, x: 0, y: 0 },
+            Sample { timestamp_ns: shift + 8 * MS, x: 800, y: 1600 },
+        ];
+        assert_eq!(top[1].timestamp_ns, u64::MAX - 2 * MS);
+        // 插值段中点：半程 (400, 800)。
+        let a = resample_to_vsync(&base, 4 * MS).unwrap();
+        let b = resample_to_vsync(&top, shift + 4 * MS).unwrap();
+        assert_eq!((a.x, a.y), (400, 800));
+        assert_eq!((b.x, b.y, b.timestamp_ns), (400, 800, shift + 4 * MS));
+        // 尾后 2ms：帽内全额外推，斜率 100/ms、200/ms → (1000, 2000)；ts 报 vsync。
+        let a = resample_to_vsync(&base, 10 * MS).unwrap();
+        let b = resample_to_vsync(&top, u64::MAX).unwrap();
+        assert_eq!((a.x, a.y), (1000, 2000));
+        assert_eq!((b.x, b.y, b.timestamp_ns), (1000, 2000, u64::MAX));
+        // 平移后 span 与判据不变：尾早于首、跨度不足仍拒。
+        let swapped = [top[1], top[0]];
+        assert!(resample_to_vsync(&swapped, u64::MAX).is_none());
+        let close = [top[0], Sample { timestamp_ns: shift + MS, x: 9, y: 9 }];
+        assert!(resample_to_vsync(&close, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn resample_soup_near_clock_top_is_total() {
+        // 字节汤专打钟顶：时间戳与 vsync 一半取在 u64 顶端 50ms 之内——只许返回
+        // Option，收下的 ts 恒报 vsync。
+        struct Soup(u64);
+        impl Soup {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                self.0 >> 33
+            }
+        }
+        let mut soup = Soup(0x2026_1208_be55_a011);
+        let (mut some, mut none) = (0usize, 0usize);
+        for _ in 0..40_000 {
+            let n = (soup.next() % 5) as usize;
+            let high = soup.next() & 1 == 0;
+            let mut s = [ZERO_SAMPLE; 4];
+            for slot in s[..n].iter_mut() {
+                let ts = if high { u64::MAX - soup.next() % (50 * MS) } else { soup.next() % (100 * MS) };
+                let x = (soup.next() >> 32) as u32;
+                let y = (soup.next() >> 32) as u32;
+                *slot = Sample { timestamp_ns: ts, x, y };
+            }
+            let vsync = if high { u64::MAX - soup.next() % (50 * MS) } else { soup.next() % (100 * MS) };
+            match resample_to_vsync(&s[..n], vsync) {
+                Some(r) => {
+                    some += 1;
+                    assert_eq!(r.timestamp_ns, vsync);
+                }
+                None => none += 1,
+            }
+        }
+        assert!(some >= 100 && none >= 1000, "两支都得走到：收 {some}、拒 {none}");
+        // 尾两采样次序颠倒（首尾跨度仍合规）：外推没有斜率可言——拒，不拿回卷的
+        // 负跨度去算。
+        let wonky = [
+            Sample { timestamp_ns: 0, x: 0, y: 0 },
+            Sample { timestamp_ns: 8 * MS, x: 800, y: 800 },
+            Sample { timestamp_ns: 5 * MS, x: 500, y: 500 },
+        ];
+        assert!(resample_to_vsync(&wonky, 10 * MS).is_none());
+        assert!(resample_to_vsync(&wonky, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn translate_key_is_total_and_vocabulary_is_53_keys() {
+        // 全码域 × 全修正位：不炸。词汇面手数——字母 26（Q..P 10、A..L 9、Z..M 7）、
+        // 数字 10、控制键 5（ESC / BACKSPACE / TAB / ENTER / KPENTER）、空格 1、
+        // 符号键 11 = 53；修正位只选档不改词汇面。
+        for mods in 0u8..16 {
+            let known: Vec<u16> = (0..=u16::MAX).filter(|c| translate_key(*c, mods).is_some()).collect();
+            assert_eq!(known.len(), 53, "mods={mods}");
+            assert_eq!(translate_key(u16::MAX, mods), None);
+            assert_eq!(translate_key(0, mods), None);
+            // 导航键与 CapsLock 不在单字节表（前者走序列表，后者是档位）。
+            assert_eq!(translate_key(KEY_UP, mods), None);
+            assert_eq!(translate_key(KEY_CAPSLOCK, mods), None);
+        }
+        // 字母档：小写基；shift 或 caps 恰一在席选大写、双在席回小写；alt 不参与。
+        assert_eq!(translate_key(KEY_A, 0), Some(b'a'));
+        assert_eq!(translate_key(KEY_A, MOD_SHIFT), Some(b'A'));
+        assert_eq!(translate_key(KEY_A, MOD_CAPS), Some(b'A'));
+        assert_eq!(translate_key(KEY_A, MOD_SHIFT | MOD_CAPS), Some(b'a'));
+        assert_eq!(translate_key(KEY_A, MOD_ALT), Some(b'a'));
+        // Ctrl 只作用于字母：小写基取低 5 位，shift / caps 不改果。
+        assert_eq!(translate_key(KEY_A, MOD_CTRL), Some(0x01));
+        assert_eq!(translate_key(KEY_A, MOD_CTRL | MOD_SHIFT), Some(0x01));
+        assert_eq!(translate_key(KEY_A, MOD_CTRL | MOD_CAPS | MOD_ALT), Some(0x01));
+        assert_eq!(translate_key(KEY_P, MOD_CTRL), Some(0x10));
+        assert_eq!(translate_key(KEY_M, MOD_CTRL), Some(0x0d));
+        // Ctrl 不作用于数字、控制键与符号：原字节。
+        assert_eq!(translate_key(KEY_1, MOD_CTRL), Some(b'1'));
+        assert_eq!(translate_key(KEY_ESC, MOD_CTRL | MOD_SHIFT), Some(0x1b));
+        assert_eq!(translate_key(KEY_SLASH, MOD_CTRL), Some(b'/'));
+        // 三排首尾与数字行、空格。
+        assert_eq!(translate_key(KEY_Q, 0), Some(b'q'));
+        assert_eq!(translate_key(KEY_P, 0), Some(b'p'));
+        assert_eq!(translate_key(KEY_Z, MOD_SHIFT), Some(b'Z'));
+        assert_eq!(translate_key(KEY_M, MOD_CAPS), Some(b'M'));
+        assert_eq!(translate_key(KEY_1, 0), Some(b'1'));
+        assert_eq!(translate_key(KEY_9, 0), Some(b'9'));
+        assert_eq!(translate_key(KEY_0, MOD_CAPS), Some(b'0'));
+        assert_eq!(translate_key(KEY_1, MOD_SHIFT), Some(b'!'));
+        assert_eq!(translate_key(KEY_9, MOD_SHIFT), Some(b'('));
+        assert_eq!(translate_key(KEY_0, MOD_SHIFT), Some(b')'));
+        assert_eq!(translate_key(KEY_SPACE, MOD_SHIFT), Some(b' '));
     }
 
     // ---- PointerPump ----
@@ -2040,25 +2601,48 @@ mod tests {
 
     #[test]
     fn keypump_queue_cap_and_drain_fifo() {
-        // 队帽 32：溢出丢新 + 计数；drain 帽在 out.len()、剩余留队
+        // 队帽 KEY_QUEUE_CAP：溢出丢新 + 计数；drain 帽在 out.len()、剩余留队
         //（serve_poll 批帽共享的留队语义）；FIFO 序 + 环回。
         let mut p = KeyPump::new();
-        for i in 0u8..40 {
-            p.post_char(i);
+        let total = KEY_QUEUE_CAP + 8;
+        for i in 0..total {
+            p.post_char((i % 256) as u8);
         }
-        assert_eq!(p.pending(), 32);
+        assert_eq!(p.pending(), KEY_QUEUE_CAP);
         assert_eq!(p.dropped_bytes, 8);
         let mut out = [0u8; 8];
         assert_eq!(p.drain(&mut out), 8);
-        assert_eq!(out, [0u8, 1, 2, 3, 4, 5, 6, 7]); // 丢新：0..31 在队
-        let mut big = [0u8; 64];
-        assert_eq!(p.drain(&mut big), 24);
-        assert_eq!(big[23], 31);
-        assert_eq!(p.drain(&mut big), 0);
-        assert_eq!(p.pending(), 0);
+        assert_eq!(out, [0u8, 1, 2, 3, 4, 5, 6, 7]); // 丢新：0..KEY_QUEUE_CAP-1 在队
+        let mut big = [0u8; 1024];
+        let mut got = 8usize;
+        while p.pending() > 0 {
+            let k = p.drain(&mut big);
+            assert!(k > 0);
+            got += k;
+        }
+        assert_eq!(got, KEY_QUEUE_CAP);
         p.post_char(0xaa); // 环回：排空后再灌再排
         p.post_char(0xbb);
         take_k(&mut p, &[0xaa, 0xbb]);
+    }
+
+    /// 最快节奏的整段连发必须整个落进键队列、一字节不丢：宿主最快节奏实测约
+    /// 1333 键/秒，集成镜像长会话的滚屏段是 80 条 `echo sNN⏎` 加一条尾命令共
+    /// 730 键在 0.54 秒内到齐；消费方（启动器 INPUT_POLL）每答只取 3 键，出帧
+    /// 期间整段不来取——旧帽 32 在这一段丢 698 字节且零日志。队帽 1024 下整段落队，
+    /// drain 出的序列与灌入的逐字节相同。
+    #[test]
+    fn keypump_fastest_burst_of_730_keys_fits_without_drain() {
+        let mut p = KeyPump::new();
+        let burst: Vec<u8> = (0..730u32).flat_map(|i| format!("echo s{:02}\n", i % 80).into_bytes()).take(730).collect();
+        for &b in &burst {
+            p.post_char(b);
+        }
+        assert_eq!(p.dropped_bytes, 0, "730 键的连发不许在键队列丢新");
+        assert_eq!(p.pending(), burst.len());
+        let mut out = vec![0u8; burst.len() + 1];
+        assert_eq!(p.drain(&mut out), burst.len());
+        assert_eq!(&out[..burst.len()], burst.as_slice());
     }
 
     #[test]
@@ -2157,10 +2741,13 @@ mod tests {
         // 新增）：RIGHT `C` / LEFT `D` / HOME `H` / END `F` / DELETE `3~` /
         // PGUP `5~` / PGDN `6~`；4B 序列（DELETE/翻页）逐帧连发。冻结值
         // 对拍 linux/input-event-codes.h（常量镜像钉板在 lib 本侧——
-        // berry-virtio 按需再冻未收，见 KEY_HOME 注）。
+        // berry-virtio 按需再冻未收，见 KEY_HOME 注）。右列逐键抄自头文件
+        // （HOME 102 / PAGEUP 104 / PAGEDOWN 109 / CAPSLOCK 58 / LEFT 105 /
+        // RIGHT 106 / END 107 / DELETE 111）——不抄常量：PAGEUP/PAGEDOWN 曾
+        // 连期望值一起错成 75/78，这条钉板当时是绿的。
         assert_eq!(
             (KEY_HOME, KEY_PAGEUP, KEY_PAGEDOWN, KEY_CAPSLOCK),
-            (102, 75, 78, 58)
+            (102, 104, 109, 58)
         );
         assert_eq!((KEY_LEFT, KEY_RIGHT, KEY_END, KEY_DELETE), (105, 106, 107, 111));
         let mut p = KeyPump::new();
@@ -2208,6 +2795,32 @@ mod tests {
     }
 
     #[test]
+    fn keypump_pageup_pagedown_wire_codes() {
+        // 线上键码字面值钉板——从泵的入口按设备真发的码喂，不引常量：设备发
+        // 的是 Linux evdev 码（QEMU ui/input.c 把键值先转 Linux 码、
+        // hw/input/virtio-input-hid.c 原样上环）。PageUp = KEY_PAGEUP 104、
+        // PageDown = KEY_PAGEDOWN 109（linux/input-event-codes.h）。
+        let mut p = KeyPump::new();
+        p.feed(kev(104, 1));
+        p.feed(kev(109, 1));
+        p.feed(syn(2));
+        take_k(&mut p, &[0x1b, b'[', b'5', b'~', 0x1b, b'[', b'6', b'~']);
+        p.feed(kev(104, 0));
+        p.feed(kev(109, 0));
+        assert_eq!(p.pending(), 0); // 释放零帧
+        assert_eq!(p.ignored, 0);
+        // 旧错值 75 / 78 是 Linux 的 KEY_KP4 / KEY_KPPLUS（小键盘 4 与加号）
+        // ——不在翻译表：不出向、计 ignored，不再冒充翻页键。表扩到小键盘时
+        // 换负测位（同 `keypump_f1_still_ignored` 的约定）。
+        let mut p = KeyPump::new();
+        p.feed(kev(75, 1));
+        p.feed(kev(78, 1));
+        p.feed(syn(2));
+        assert_eq!(p.pending(), 0);
+        assert_eq!(p.ignored, 2);
+    }
+
+    #[test]
     fn keypump_f1_still_ignored() {
         // F1=59 表外负测保持：不出向（F1-F12 维持不冻——无消费面再冻，
         // 总攻同裁决）。旧负测 KEY_LEFT=105 已随七键扩表反转（见
@@ -2241,5 +2854,581 @@ mod tests {
             assert_eq!(pe.pressure, PRESSURE_UNAVAILABLE);
             assert_eq!(pe.history_len, 0);
         }
+    }
+
+    // ---- 相对鼠标/滚轮与多模态拓扑策略（ADR #111：解绑 virtio-tablet）----
+
+    #[test]
+    fn rel_pointer_clamps_to_screen_bounds() {
+        let mut rel = RelativePointerState::new(ScreenGeom { w: 800, h: 600 });
+        assert_eq!(rel.pos(), (400, 300), "默认原点在屏幕中心");
+        // 正向与负向常规位移。
+        assert!(rel.apply_rel(REL_X, 50));
+        assert!(rel.apply_rel(REL_Y, -40));
+        assert_eq!(rel.pos(), (450, 260));
+        // 上下边界夹取（含极端 i32::MAX / i32::MIN 不溢出）。
+        assert!(rel.apply_rel(REL_X, 10_000));
+        assert!(rel.apply_rel(REL_Y, i32::MAX));
+        assert_eq!(rel.pos(), (799, 599));
+        assert!(rel.apply_rel(REL_X, -20_000));
+        assert!(rel.apply_rel(REL_Y, i32::MIN));
+        assert_eq!(rel.pos(), (0, 0));
+        // set_geom 缩窗后即时重夹取。
+        let mut r2 = RelativePointerState::with_origin(ScreenGeom { w: 1920, h: 1080 }, 1500, 900);
+        r2.set_geom(ScreenGeom { w: 800, h: 600 });
+        assert_eq!(r2.pos(), (799, 599));
+        assert_eq!(rel.ignored(), 0);
+    }
+
+    #[test]
+    fn rel_pointer_wheel_accumulation_and_take() {
+        let mut rel = RelativePointerState::new(ScreenGeom { w: 800, h: 600 });
+        rel.feed(ev(1, EV_REL, REL_WHEEL, 1));
+        rel.feed(ev(2, EV_REL, REL_WHEEL, 2));
+        rel.feed(ev(3, EV_REL, REL_WHEEL, -1));
+        rel.feed(ev(4, EV_REL, REL_HWHEEL, -3));
+        rel.feed(ev(5, EV_REL, REL_HWHEEL, 1));
+        rel.feed(syn(6));
+        assert_eq!(rel.wheel_delta(), 2);
+        assert_eq!(rel.hwheel_delta(), -2);
+        assert_eq!(rel.take_wheel(), 2);
+        assert_eq!(rel.wheel_delta(), 0, "take_wheel 消费即清零");
+        assert_eq!(rel.take_hwheel(), -2);
+        assert_eq!(rel.hwheel_delta(), 0);
+        // 极端值饱和不回绕。
+        rel.apply_rel(REL_WHEEL, i32::MAX);
+        rel.apply_rel(REL_WHEEL, 10);
+        assert_eq!(rel.take_wheel(), i32::MAX);
+        rel.apply_rel(REL_WHEEL, i32::MIN);
+        rel.apply_rel(REL_WHEEL, -10);
+        assert_eq!(rel.take_wheel(), i32::MIN);
+        // 未知相对轴计入 ignored。
+        assert!(!rel.apply_rel(0x09, 1));
+        assert_eq!(rel.ignored(), 1);
+    }
+
+    #[test]
+    fn rel_pointer_buttons_and_hover_event_wire_roundtrip() {
+        let mut rel = RelativePointerState::with_origin(ScreenGeom { w: 800, h: 600 }, 100, 100);
+        assert!(rel.to_hover_event(10 * MS, 0).is_none(), "未位移不产事件");
+        rel.feed(ev(1, EV_REL, REL_X, 25));
+        rel.feed(ev(2, EV_REL, REL_Y, -15));
+        rel.feed(ev(3, EV_KEY, BTN_RIGHT, 1));
+        rel.feed(ev(4, EV_KEY, BTN_MIDDLE, 1));
+        rel.feed(syn(5));
+        let hover = rel.to_hover_event(5 * MS, 7).expect("位移后产出 HOVER_MOVE");
+        assert_eq!(hover.phase, PHASE_HOVER_MOVE);
+        assert_eq!((hover.x, hover.y), (125, 85));
+        assert_eq!(hover.buttons, BUTTON_R | BUTTON_M);
+        // wire 编码/解析往返合法。
+        let mut buf = [0u8; 80];
+        let n = encode_pump_event(&mut buf, &hover).unwrap();
+        let pe = parse_pointer_event(&buf[..n]).unwrap();
+        assert_eq!(pe.phase, PHASE_HOVER_MOVE);
+        assert_eq!((pe.x, pe.y, pe.buttons), (125, 85, BUTTON_R | BUTTON_M));
+        // 消费后未再移动则 None；左键按下后移动转 PHASE_MOVE。
+        assert!(rel.to_hover_event(6 * MS, 7).is_none());
+        rel.feed(ev(7, EV_KEY, BTN_LEFT, 1));
+        rel.feed(ev(8, EV_REL, REL_X, 5));
+        let drag = rel.to_hover_event(8 * MS, 7).unwrap();
+        assert_eq!(drag.phase, PHASE_MOVE);
+        assert_eq!(drag.x, 130);
+    }
+
+    #[test]
+    fn pump_relative_mode_emits_hover_drag_and_wheel_while_abs_default_unchanged() {
+        // 相对鼠标模式（PC virtio-mouse）：无按键位移产 PHASE_HOVER_MOVE，左键拖拽产 DOWN/MOVE/UP，
+        // 滚轮累积可取且不计入 ignored。
+        let mut p = PointerPump::new_relative(ScreenGeom { w: 800, h: 600 }, DELIVERY_BATCHED);
+        assert_eq!(p.relative_pos(), (400, 300));
+        p.feed(ev(1, EV_REL, REL_X, 40));
+        p.feed(ev(2, EV_REL, REL_Y, -20));
+        p.feed(ev(3, EV_REL, REL_WHEEL, 3));
+        p.feed(syn(4));
+        let evs = take(&mut p, 1);
+        assert_eq!(evs[0].phase, PHASE_HOVER_MOVE);
+        assert_eq!((evs[0].x, evs[0].y), (440, 280));
+        assert_eq!(p.take_wheel(), 3);
+        assert_eq!(p.ignored, 0);
+
+        // 左键点击（button-only 批落当前相对像素坐标）→ 拖动 → 释放。
+        p.feed(ev(10, EV_KEY, BTN_LEFT, 1));
+        p.feed(syn(11));
+        p.feed(ev(12, EV_REL, REL_X, 500)); // 440+500 → 夹取 799
+        p.feed(ev(13, EV_REL, REL_Y, -400)); // 280-400 → 夹取 0
+        p.feed(syn(14));
+        p.feed(ev(15, EV_KEY, BTN_LEFT, 0));
+        p.feed(syn(16));
+        let evs = take(&mut p, 3);
+        assert_eq!((evs[0].phase, evs[1].phase, evs[2].phase), (PHASE_DOWN, PHASE_MOVE, PHASE_UP));
+        assert_eq!((evs[0].x, evs[0].y), (440, 280));
+        assert_eq!((evs[1].x, evs[1].y), (799, 0));
+        assert_eq!((evs[2].x, evs[2].y), (799, 0));
+        assert_eq!(p.ignored, 0);
+
+        // 默认 EV_ABS 泵仍按既有合同忽略 EV_REL（确保不破坏旧测试合同）。
+        let mut abs_p = pump();
+        abs_p.feed(ev(1, EV_REL, REL_X, 10));
+        abs_p.feed(ev(2, EV_REL, REL_WHEEL, 1));
+        abs_p.feed(syn(3));
+        assert_eq!(abs_p.pending(), 0);
+        assert_eq!(abs_p.ignored, 2);
+    }
+
+    #[test]
+    fn input_topology_policy_accepts_multimodal_and_rejects_headless() {
+        // 纯键鼠 PC（无 virtio-tablet）合法接通。
+        assert!(InputTopologyPolicy::accepts(0, 1, 1));
+        assert_eq!(InputTopologyPolicy::classify(0, 1, 1), InputTopologyKind::DesktopMouse);
+        // 纯鼠标 PC 合法接通。
+        assert!(InputTopologyPolicy::accepts(0, 1, 0));
+        assert_eq!(InputTopologyPolicy::classify(0, 1, 0), InputTopologyKind::DesktopMouse);
+        // 纯键盘形态合法接通。
+        assert!(InputTopologyPolicy::accepts(0, 0, 1));
+        assert_eq!(InputTopologyPolicy::classify(0, 0, 1), InputTopologyKind::KeyboardOnly);
+        // 触控平板与平板+键盘合法接通。
+        assert!(InputTopologyPolicy::accepts(1, 0, 0));
+        assert_eq!(InputTopologyPolicy::classify(1, 0, 0), InputTopologyKind::Tablet);
+        assert!(InputTopologyPolicy::accepts(1, 0, 1));
+        assert_eq!(InputTopologyPolicy::classify(1, 0, 1), InputTopologyKind::Tablet);
+        // 混合（触控+鼠标+键盘）合法接通。
+        assert!(InputTopologyPolicy::accepts(1, 1, 1));
+        assert_eq!(InputTopologyPolicy::classify(1, 1, 1), InputTopologyKind::Hybrid);
+        // 无头无输入（0, 0, 0）拒绝接通（优雅 park）。
+        assert!(!InputTopologyPolicy::accepts(0, 0, 0));
+        assert_eq!(InputTopologyPolicy::classify(0, 0, 0), InputTopologyKind::Headless);
+    }
+
+    #[test]
+    fn hybrid_hover_batch_over_samples_max_preserves_hover_phase() {
+        // 混合悬停批样本数超过 INPUT_SAMPLES_MAX（8）分成两块时，每块都必须保持
+        // PHASE_HOVER_MOVE（无按键接触不得伪造 PHASE_MOVE 拖拽）。
+        let mut p = pump();
+        p.set_relative_enabled(true);
+        for i in 0..INPUT_SAMPLES_MAX {
+            let t = (i as u64 + 1) * 1_000_000;
+            p.feed(ev(t, EV_ABS, ABS_X, 1000 + i as i32 * 100));
+            p.feed(ev(t, EV_ABS, ABS_Y, 2000 + i as i32 * 100));
+        }
+        p.feed(ev(9_000_000, EV_REL, REL_X, 5));
+        p.feed(syn(10_000_000));
+        assert_eq!(p.pending(), 2);
+        let evs = take(&mut p, 2);
+        assert_eq!(evs[0].phase, PHASE_HOVER_MOVE);
+        assert_eq!(evs[1].phase, PHASE_HOVER_MOVE);
+        assert_eq!((evs[0].buttons, evs[1].buttons), (0, 0));
+        assert_eq!(evs[0].history_len, INPUT_SAMPLES_MAX - 1);
+        assert_eq!(evs[1].history_len, 0);
+
+        // 对照：左键按下（接触态）同形 9 采样分块仍出 PHASE_MOVE。
+        p.feed(ev(20_000_000, EV_KEY, BTN_LEFT, 1));
+        p.feed(syn(21_000_000));
+        let _ = take(&mut p, 1); // DOWN
+        for i in 0..INPUT_SAMPLES_MAX {
+            let t = (30 + i as u64) * 1_000_000;
+            p.feed(ev(t, EV_ABS, ABS_X, 3000 + i as i32 * 100));
+            p.feed(ev(t, EV_ABS, ABS_Y, 4000 + i as i32 * 100));
+        }
+        p.feed(ev(39_000_000, EV_REL, REL_X, 5));
+        p.feed(syn(40_000_000));
+        let evs = take(&mut p, 2);
+        assert_eq!((evs[0].phase, evs[1].phase), (PHASE_MOVE, PHASE_MOVE));
+        assert_eq!((evs[0].buttons, evs[1].buttons), (BUTTON_L, BUTTON_L));
+    }
+
+    // ---- 拓扑认领计划（ADR #111 落到服务入口：逐槽分类 → 指针源/键盘槽）----
+
+    #[test]
+    fn input_device_class_comes_from_capability_bitmaps() {
+        use InputDevClass::{Keyboard, Mouse, Tablet};
+        // 平板的 EV_REL 位图里也带滚轮位——绝对轴优先。
+        assert_eq!(classify_input_device(true, true), Tablet);
+        assert_eq!(classify_input_device(true, false), Tablet);
+        assert_eq!(classify_input_device(false, true), Mouse);
+        assert_eq!(classify_input_device(false, false), Keyboard);
+    }
+
+    #[test]
+    fn input_plan_prefers_tablet_then_mouse_and_first_keyboard() {
+        use InputDevClass::{Keyboard, Mouse, Tablet};
+        // 生产拓扑：平板 + 键盘。
+        let p = plan_inputs([(2, Tablet), (5, Keyboard)]);
+        assert_eq!(
+            p,
+            InputPlan { pointer: Some((2, Tablet)), keyboard: Some(5), kind: InputTopologyKind::Tablet }
+        );
+        assert!(p.accepts());
+        // 纯键鼠：相对鼠标 + 键盘；鼠标槽号排在键盘之后也照分类认领。
+        let p = plan_inputs([(7, Mouse), (9, Keyboard)]);
+        assert_eq!(
+            p,
+            InputPlan { pointer: Some((7, Mouse)), keyboard: Some(9), kind: InputTopologyKind::DesktopMouse }
+        );
+        assert_eq!(
+            plan_inputs([(3, Keyboard), (8, Mouse)]),
+            InputPlan { pointer: Some((8, Mouse)), keyboard: Some(3), kind: InputTopologyKind::DesktopMouse }
+        );
+        // 单类在席：纯鼠标、纯平板、纯键盘（无指针设备，键盘独走）。
+        assert_eq!(plan_inputs([(4, Mouse)]).kind, InputTopologyKind::DesktopMouse);
+        assert_eq!(plan_inputs([(4, Tablet)]).kind, InputTopologyKind::Tablet);
+        let p = plan_inputs([(4, Keyboard)]);
+        assert_eq!(
+            p,
+            InputPlan { pointer: None, keyboard: Some(4), kind: InputTopologyKind::KeyboardOnly }
+        );
+        assert!(p.accepts());
+        // 混合：平板在席时指针源是平板（鼠标槽号更小也不抢），形态仍是 Hybrid。
+        let p = plan_inputs([(1, Mouse), (2, Keyboard), (6, Tablet)]);
+        assert_eq!(
+            p,
+            InputPlan { pointer: Some((6, Tablet)), keyboard: Some(2), kind: InputTopologyKind::Hybrid }
+        );
+        // 同类多出：各取先出现的那台（调用方按槽号升序给），形态不变。
+        let p = plan_inputs([(1, Tablet), (2, Tablet), (3, Keyboard), (4, Keyboard), (5, Mouse)]);
+        assert_eq!((p.pointer, p.keyboard, p.kind), (Some((1, Tablet)), Some(3), InputTopologyKind::Hybrid));
+        let p = plan_inputs([(1, Mouse), (2, Mouse), (3, Keyboard)]);
+        assert_eq!((p.pointer, p.keyboard, p.kind), (Some((1, Mouse)), Some(3), InputTopologyKind::DesktopMouse));
+        // 「先出现」按给入次序，不按槽号大小。
+        let p = plan_inputs([(9, Keyboard), (1, Keyboard)]);
+        assert_eq!((p.pointer, p.keyboard, p.kind), (None, Some(9), InputTopologyKind::KeyboardOnly));
+        // 没有设备：无头，不接通。
+        let p = plan_inputs([]);
+        assert_eq!(p, InputPlan { pointer: None, keyboard: None, kind: InputTopologyKind::Headless });
+        assert!(!p.accepts());
+    }
+
+    // ---- 对拍分诊补钉（2026-12-09）：构造期执法、相变批的分块、作废窗口、外推斜率 ----
+    //
+    // 期望值全部手算（泵测几何：域 {0,1000} → 屏 {800,600}，v × 799 ÷ 1000 / v × 599 ÷ 1000）。
+
+    fn pump_cfg(geom: ScreenGeom, cal: AbsCal) -> PumpConfig {
+        PumpConfig { geom, cal, delivery: DELIVERY_BATCHED }
+    }
+
+    fn good_cal() -> AbsCal {
+        AbsCal { min_x: 0, max_x: 1000, min_y: 0, max_y: 1000 }
+    }
+
+    /// 跑一次 `f`，回传 panic 的消息（没 panic 回 `None`）。
+    fn panic_msg(f: impl FnOnce()) -> Option<String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).err().map(|p| {
+            if let Some(s) = p.downcast_ref::<&'static str>() {
+                (*s).to_string()
+            } else if let Some(s) = p.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                String::from("（非字符串 panic）")
+            }
+        })
+    }
+
+    #[test]
+    fn zero_geometry_and_degenerate_calibration_are_rejected_loudly() {
+        const ZERO: &str = "gui-inputd: 屏幕几何为零";
+        // 只宽为零、只高为零各拒一次：判据的两侧与「且」都得在。泵的三个几何入口
+        // （构造、纯相对构造、热切）与相对指针的三个入口同口径。
+        for g in [ScreenGeom { w: 0, h: 600 }, ScreenGeom { w: 800, h: 0 }] {
+            assert_eq!(panic_msg(|| drop(PointerPump::new(pump_cfg(g, good_cal())))).as_deref(), Some(ZERO));
+            assert_eq!(panic_msg(|| drop(PointerPump::new_relative(g, DELIVERY_BATCHED))).as_deref(), Some(ZERO));
+            assert_eq!(panic_msg(|| { let mut p = pump(); p.set_geom(g); }).as_deref(), Some(ZERO));
+            assert_eq!(panic_msg(|| drop(RelativePointerState::new(g))).as_deref(), Some(ZERO));
+            assert_eq!(panic_msg(|| drop(RelativePointerState::with_origin(g, 1, 1))).as_deref(), Some(ZERO));
+            assert_eq!(
+                panic_msg(|| { let mut r = RelativePointerState::new(ScreenGeom { w: 800, h: 600 }); r.set_geom(g); }).as_deref(),
+                Some(ZERO)
+            );
+        }
+        // 校准域退化含等号（max == min 就是退化），两轴各判。
+        for (cal, msg) in [
+            (AbsCal { min_x: 500, max_x: 500, min_y: 0, max_y: 1000 }, "gui-inputd: X 校准域退化（max ≤ min）"),
+            (AbsCal { min_x: 600, max_x: 500, min_y: 0, max_y: 1000 }, "gui-inputd: X 校准域退化（max ≤ min）"),
+            (AbsCal { min_x: 0, max_x: 1000, min_y: 500, max_y: 500 }, "gui-inputd: Y 校准域退化（max ≤ min）"),
+        ] {
+            assert_eq!(
+                panic_msg(|| drop(PointerPump::new(pump_cfg(ScreenGeom { w: 800, h: 600 }, cal)))).as_deref(),
+                Some(msg)
+            );
+        }
+        // 对照：一像素屏、校准域只差一格都是合法配置，不 panic。
+        let tiny = PointerPump::new_relative(ScreenGeom { w: 1, h: 1 }, DELIVERY_BATCHED);
+        assert_eq!(tiny.relative_pos(), (0, 0));
+        let mut one = PointerPump::new(pump_cfg(ScreenGeom { w: 1, h: 1 }, AbsCal { min_x: 0, max_x: 1, min_y: 0, max_y: 1 }));
+        one.feed(ev(1, EV_KEY, BTN_TOUCH, 1));
+        one.feed(syn(2));
+        let evs = take(&mut one, 1);
+        assert_eq!((evs[0].phase, evs[0].x, evs[0].y), (PHASE_DOWN, 0, 0));
+    }
+
+    #[test]
+    fn with_origin_clamps_an_out_of_range_origin_to_the_last_pixel() {
+        // 夹取界是 [0, w−1] × [0, h−1]：越界原点落在末像素，界内原样。
+        let g = ScreenGeom { w: 800, h: 600 };
+        assert_eq!(RelativePointerState::with_origin(g, 799, 599).pos(), (799, 599));
+        assert_eq!(RelativePointerState::with_origin(g, 800, 600).pos(), (799, 599));
+        assert_eq!(RelativePointerState::with_origin(g, 1000, 5).pos(), (799, 5));
+        assert_eq!(RelativePointerState::with_origin(g, 5, u32::MAX).pos(), (5, 599));
+        // 一像素屏：原点只能是 (0, 0)。
+        assert_eq!(RelativePointerState::with_origin(ScreenGeom { w: 1, h: 1 }, 9, 9).pos(), (0, 0));
+    }
+
+    #[test]
+    fn hwheel_accumulation_saturates_at_both_ends() {
+        let mut rel = RelativePointerState::new(ScreenGeom { w: 800, h: 600 });
+        assert!(rel.apply_rel(REL_HWHEEL, i32::MAX));
+        assert!(rel.apply_rel(REL_HWHEEL, 1));
+        assert_eq!(rel.take_hwheel(), i32::MAX);
+        assert!(rel.apply_rel(REL_HWHEEL, i32::MIN));
+        assert!(rel.apply_rel(REL_HWHEEL, -1));
+        assert_eq!(rel.take_hwheel(), i32::MIN);
+        assert_eq!(rel.wheel_delta(), 0, "水平滚轮不动垂直累计");
+    }
+
+    #[test]
+    fn relative_pump_treats_absolute_samples_as_pixels_for_a_button_only_press() {
+        // 纯相对泵的兜底校准域是 [0, w−1] × [0, h−1]：混进来的绝对轴值按「原始值即像素」
+        // 归一——绝对批之后的纯按键按下落在 (400, 300)，不是按平板域缩放的结果。
+        let mut p = PointerPump::new_relative(ScreenGeom { w: 800, h: 600 }, DELIVERY_BATCHED);
+        for e in xy(1, 400, 300) {
+            p.feed(e);
+        }
+        p.feed(syn(3));
+        assert_eq!(p.pending(), 0, "无接触的绝对批不出事件");
+        p.feed(ev(4, EV_KEY, BTN_TOUCH, 1));
+        p.feed(syn(5));
+        let evs = take(&mut p, 1);
+        assert_eq!((evs[0].phase, evs[0].x, evs[0].y), (PHASE_DOWN, 400, 300));
+        // 越过屏域的原始值夹到末像素。
+        for e in xy(6, 5000, 5000) {
+            p.feed(e);
+        }
+        p.feed(syn(8));
+        let evs = take(&mut p, 1);
+        assert_eq!((evs[0].phase, evs[0].x, evs[0].y), (PHASE_MOVE, 799, 599));
+    }
+
+    #[test]
+    fn overflow_split_keeps_the_phase_on_the_first_down_chunk_and_the_last_up_chunk() {
+        // 相变批的采样越过 INPUT_SAMPLES_MAX（4）：DOWN 首批承相、后续 MOVE；UP 末批承相、
+        // 先前 MOVE。6 采样 → 4 + 2；X 取 100..=600（→ 79、159、239、319、399、479）。
+        let mut p = pump();
+        p.feed(ev(1, EV_KEY, BTN_TOUCH, 1));
+        for i in 0..6 {
+            let x = 100 * (i as i32 + 1);
+            for e in xy(10 + i as u64 * 2, x, 500) {
+                p.feed(e);
+            }
+        }
+        p.feed(syn(30));
+        let evs = take(&mut p, 2);
+        assert_eq!((evs[0].phase, evs[1].phase), (PHASE_DOWN, PHASE_MOVE));
+        assert_eq!((evs[0].history_len, evs[1].history_len), (3, 1));
+        assert_eq!((evs[0].pointer_id, evs[1].pointer_id), (0, 0), "同一手势");
+        assert_eq!((evs[0].buttons, evs[1].buttons), (BUTTON_L, BUTTON_L), "批终态 = 在席");
+        assert_eq!((evs[0].x, evs[0].y), (319, 299));
+        assert_eq!(evs[0].history.map(|s| s.x), [79, 159, 239]);
+        assert_eq!((evs[1].x, evs[1].history[0].x), (479, 399));
+        // 每块 header 的 ts = 块内最新采样（第 i 对的 Y 在 10 + 2i + 1 ms）。
+        assert_eq!((evs[0].timestamp_ns, evs[1].timestamp_ns), (17 * MS, 21 * MS));
+
+        // 释放与 6 个采样同批：先 MOVE(4) 再 UP(2)，UP 承最新采样的位置。
+        for i in 0..6 {
+            let x = 100 * (i as i32 + 1);
+            for e in xy(40 + i as u64 * 2, x, 500) {
+                p.feed(e);
+            }
+        }
+        p.feed(ev(60, EV_KEY, BTN_TOUCH, 0));
+        p.feed(syn(61));
+        let evs = take(&mut p, 2);
+        assert_eq!((evs[0].phase, evs[1].phase), (PHASE_MOVE, PHASE_UP));
+        assert_eq!((evs[0].history_len, evs[1].history_len), (3, 1));
+        assert_eq!((evs[0].x, evs[1].x), (319, 479));
+        assert_eq!((evs[0].buttons, evs[1].buttons), (0, 0), "批终态 = 离席");
+        assert_eq!((evs[0].pointer_id, evs[1].pointer_id), (0, 0));
+        assert_eq!((evs[0].timestamp_ns, evs[1].timestamp_ns), (47 * MS, 51 * MS));
+        assert_eq!(p.pending(), 0);
+    }
+
+    #[test]
+    fn same_batch_up_after_a_sample_carries_the_sample_tail_timestamp() {
+        // 批内零采样合成的后续边，ts 取批内最新采样（不是按钮事件、也不是关批 SYN）：
+        // 采样的 Y 在 12ms、释放在 13ms、SYN 在 14ms → UP 的 ts = 12ms。
+        let mut p = pump();
+        p.feed(ev(10, EV_KEY, BTN_TOUCH, 1));
+        for e in xy(11, 100, 200) {
+            p.feed(e);
+        }
+        p.feed(ev(13, EV_KEY, BTN_TOUCH, 0));
+        p.feed(syn(14));
+        let evs = take(&mut p, 2);
+        assert_eq!((evs[0].phase, evs[1].phase), (PHASE_DOWN, PHASE_UP));
+        assert_eq!((evs[0].timestamp_ns, evs[1].timestamp_ns), (12 * MS, 12 * MS));
+        // 三条边同批（按 → 放 → 再按）：后两条边都是零采样合成，ts 同取采样尾；
+        // 再按开新手势（pointer_id 2），位置 = last known。
+        p.feed(ev(20, EV_KEY, BTN_TOUCH, 1));
+        for e in xy(21, 300, 400) {
+            p.feed(e);
+        }
+        p.feed(ev(23, EV_KEY, BTN_TOUCH, 0));
+        p.feed(ev(24, EV_KEY, BTN_TOUCH, 1));
+        p.feed(syn(25));
+        let evs = take(&mut p, 3);
+        assert_eq!((evs[0].phase, evs[1].phase, evs[2].phase), (PHASE_DOWN, PHASE_UP, PHASE_DOWN));
+        assert_eq!((evs[0].pointer_id, evs[1].pointer_id, evs[2].pointer_id), (1, 1, 2));
+        assert_eq!((evs[1].timestamp_ns, evs[2].timestamp_ns), (22 * MS, 22 * MS));
+        assert_eq!((evs[2].x, evs[2].y), (239, 239));
+    }
+
+    #[test]
+    fn batch_without_samples_or_edges_emits_nothing() {
+        // 接触中只来右键（无相变、无采样）：无事件；随后带采样的批照常 MOVE。
+        let mut p = pump();
+        p.feed(ev(1, EV_KEY, BTN_TOUCH, 1));
+        for e in xy(2, 100, 200) {
+            p.feed(e);
+        }
+        p.feed(syn(4));
+        take(&mut p, 1);
+        p.feed(ev(5, EV_KEY, BTN_RIGHT, 1));
+        p.feed(syn(6));
+        assert_eq!(p.pending(), 0, "接触中的无采样无相变批不出事件");
+        p.feed(ev(7, EV_KEY, BTN_RIGHT, 0));
+        p.feed(syn(8));
+        assert_eq!(p.pending(), 0);
+        for e in xy(10, 300, 400) {
+            p.feed(e);
+        }
+        p.feed(syn(12));
+        let evs = take(&mut p, 1);
+        assert_eq!((evs[0].phase, evs[0].buttons), (PHASE_MOVE, BUTTON_L));
+        assert_eq!((evs[0].x, evs[0].y), (239, 239));
+
+        // 纯相对泵只来滚轮（无位移）：不出悬停位移事件，滚轮增量照收。
+        let mut p = PointerPump::new_relative(ScreenGeom { w: 800, h: 600 }, DELIVERY_BATCHED);
+        p.feed(ev(1, EV_REL, REL_WHEEL, 3));
+        p.feed(ev(2, EV_REL, REL_HWHEEL, -1));
+        p.feed(syn(3));
+        assert_eq!(p.pending(), 0, "滚轮批不是位移");
+        assert_eq!((p.take_wheel(), p.take_hwheel()), (3, -1));
+        assert_eq!((p.ignored, p.void_events), (0, 0));
+    }
+
+    #[test]
+    fn dropped_window_counts_every_event_as_void_except_the_closing_report() {
+        // 作废窗口内：重复的 SYN_DROPPED 不计（它只是再次宣告丢帧）；别的 SYN 码
+        // （SYN_CONFIG = 1）与一切设备事件逐条计 void；关批的 SYN_REPORT 不计。
+        let mut p = pump();
+        p.feed(ev(1, EV_KEY, BTN_TOUCH, 1));
+        p.feed(syn(2));
+        take(&mut p, 1);
+        p.feed(ev(5, EV_SYN, SYN_DROPPED, 0));
+        p.feed(ev(6, EV_SYN, SYN_DROPPED, 0));
+        assert_eq!(p.void_events, 0);
+        p.feed(ev(7, EV_SYN, 1, 0));
+        p.feed(ev(8, EV_KEY, BTN_TOUCH, 0));
+        p.feed(syn(9));
+        assert_eq!((p.void_events, p.ignored), (2, 0));
+        assert_eq!(take(&mut p, 1)[0].phase, PHASE_CANCEL);
+    }
+
+    #[test]
+    fn sample_storm_drops_the_oldest_sample_and_counts_it() {
+        // 一批 33 个采样（帽 32）：进第 33 个时丢最旧保新、诚实计数；这一批照常分
+        // 8 块 MOVE（每块 4 采样），最旧那个采样（X = 100）不在任何块里。
+        let mut p = pump();
+        p.feed(ev(1, EV_KEY, BTN_TOUCH, 1));
+        p.feed(syn(2));
+        take(&mut p, 1);
+        for i in 0..33 {
+            let x = 100 * (i as i32 + 1);
+            for e in xy(10 + i as u64 * 2, x, 500) {
+                p.feed(e);
+            }
+        }
+        p.feed(syn(200));
+        assert_eq!(p.truncated_samples, 1);
+        let evs = take(&mut p, 8);
+        for e in &evs {
+            assert_eq!((e.phase, e.history_len), (PHASE_MOVE, 3));
+        }
+        // 块 0 的 history 首项是第 2 个采样（X = 200 → 159）；末块 header 是第 33 个
+        //（X = 3300，夹到域上界 1000 → 799）。
+        assert_eq!(evs[0].history[0].x, 159);
+        assert_eq!((evs[7].x, evs[7].timestamp_ns), (799, 75 * MS));
+    }
+
+    #[test]
+    fn encode_accepts_a_full_history_and_rejects_one_more() {
+        // history 幅恰为 INPUT_SAMPLES_MAX − 1 = 3：合法，wire 往返无损；再多数拒。
+        let s = [
+            Sample { timestamp_ns: 1, x: 10, y: 20 },
+            Sample { timestamp_ns: 2, x: 30, y: 40 },
+            Sample { timestamp_ns: 3, x: 50, y: 60 },
+        ];
+        let mut e = ZERO_EVENT;
+        e.phase = PHASE_MOVE;
+        e.x = 70;
+        e.y = 80;
+        e.history = s;
+        e.history_len = s.len();
+        let mut buf = [0u8; 96];
+        let n = encode_pump_event(&mut buf, &e).unwrap();
+        assert_eq!(n, 32 + 3 * 16);
+        let pe = parse_pointer_event(&buf[..n]).unwrap();
+        assert_eq!((pe.history_len, pe.x, pe.y), (3, 70, 80));
+        assert_eq!(pe.history, s);
+        e.history_len = INPUT_SAMPLES_MAX;
+        assert!(encode_pump_event(&mut buf, &e).is_none());
+    }
+
+    #[test]
+    fn resample_extrapolation_uses_the_signed_slope_of_the_last_two_samples() {
+        // 尾两采样 (300,400)@4ms → (500,600)@8ms：斜率 50/ms。帽 = min(8ms/2, 8ms) = 4ms。
+        let ss = [
+            Sample { timestamp_ns: 0, x: 100, y: 200 },
+            Sample { timestamp_ns: 4 * MS, x: 300, y: 400 },
+            Sample { timestamp_ns: 8 * MS, x: 500, y: 600 },
+        ];
+        // 尾后 2ms：500 + 50 × 2 = 600、600 + 50 × 2 = 700。
+        let r = resample_to_vsync(&ss, 10 * MS).unwrap();
+        assert_eq!((r.x, r.y, r.timestamp_ns), (600, 700, 10 * MS));
+        // 超帽（尾后 10ms）：停在帽沿 4ms → 700、800。
+        let r = resample_to_vsync(&ss, 18 * MS).unwrap();
+        assert_eq!((r.x, r.y), (700, 800));
+        // 回退方向（尾两采样 900 → 500、再 500 → 300）：斜率 −50/ms → 300 − 100 = 200。
+        let back = [
+            Sample { timestamp_ns: 0, x: 900, y: 900 },
+            Sample { timestamp_ns: 4 * MS, x: 500, y: 500 },
+            Sample { timestamp_ns: 8 * MS, x: 300, y: 300 },
+        ];
+        let r = resample_to_vsync(&back, 10 * MS).unwrap();
+        assert_eq!((r.x, r.y), (200, 200));
+        // 跨度恰在陈旧界 20ms 上照收（「>」才拒）：10ms 处是 (2000, 2000) 的半程。
+        let wide = [Sample { timestamp_ns: 0, x: 0, y: 0 }, Sample { timestamp_ns: 20 * MS, x: 2000, y: 2000 }];
+        let r = resample_to_vsync(&wide, 10 * MS).unwrap();
+        assert_eq!((r.x, r.y), (1000, 1000));
+        let stale = [wide[0], Sample { timestamp_ns: 20 * MS + 1, x: 2000, y: 2000 }];
+        assert!(resample_to_vsync(&stale, 10 * MS).is_none());
+    }
+
+    #[test]
+    fn resample_rejects_out_of_order_timestamps_anywhere_in_the_history() {
+        // 中段时间戳倒序（0 → 8ms → 5ms）：整段拒，不拿乱序的两点做括点插值——
+        // vsync 落在前两点之间时此前仍插值得出一个位置。
+        let wonky = [
+            Sample { timestamp_ns: 0, x: 0, y: 0 },
+            Sample { timestamp_ns: 8 * MS, x: 800, y: 800 },
+            Sample { timestamp_ns: 5 * MS, x: 500, y: 500 },
+        ];
+        for v in [0, 4 * MS, 5 * MS, 8 * MS, 10 * MS] {
+            assert!(resample_to_vsync(&wonky, v).is_none(), "vsync={v}");
+        }
+        // 相等的时间戳不算倒序：尾两采样撞 ts，外推没有斜率可言，取尾采样。
+        let twin = [
+            Sample { timestamp_ns: 0, x: 0, y: 0 },
+            Sample { timestamp_ns: 8 * MS, x: 800, y: 800 },
+            Sample { timestamp_ns: 8 * MS, x: 900, y: 900 },
+        ];
+        assert_eq!(resample_to_vsync(&twin, 9 * MS).map(|r| (r.x, r.y)), Some((900, 900)));
     }
 }

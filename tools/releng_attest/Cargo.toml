@@ -1,0 +1,18 @@
+[package]
+name = "berry-releng-attest"
+# releng §4.2 来源证明发射核（.agents/plans/releng/design.md「供应链与分发安全防御」第一条）：
+# 把制品 sha256 与仓 commit 强绑定的 in-toto Statement v0.1 形 JSON——纯函数，键序固定，
+# 不读时钟不读随机源；格式依据逐条记在 crate 头注。签名信封与发布接线归本节等 owner 的
+# 那一条。纯 std、零外部依赖。
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace]
+
+# 独立小工作区（tools/releng_gates 同形）：只有 lib，cargo test 走 lib。
+[lib]
+name = "berry_releng_attest"
+path = "src/lib.rs"
+
+[dependencies]

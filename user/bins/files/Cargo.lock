@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "berry-appwin"
+version = "0.1.0"
+dependencies = [
+ "berry-guiproto",
+ "berry-sys",
+]
+
+[[package]]
 name = "berry-fbcon"
 version = "0.2.0"
 
@@ -24,6 +32,7 @@ name = "berry-gfx"
 version = "0.2.0"
 dependencies = [
  "berry-fbcon",
+ "berry-tierface",
 ]
 
 [[package]]
@@ -84,6 +93,14 @@ name = "berry-telface"
 version = "0.2.0"
 
 [[package]]
+name = "berry-text"
+version = "0.2.0"
+
+[[package]]
+name = "berry-tierface"
+version = "0.2.0"
+
+[[package]]
 name = "berry-tls"
 version = "0.2.0"
 
@@ -93,6 +110,7 @@ version = "0.2.0"
 dependencies = [
  "berry-gfx",
  "berry-guiproto",
+ "berry-text",
 ]
 
 [[package]]
@@ -103,6 +121,7 @@ version = "0.2.0"
 name = "files"
 version = "0.2.0"
 dependencies = [
+ "berry-appwin",
  "berry-fsclient",
  "berry-gfx",
  "berry-guiproto",

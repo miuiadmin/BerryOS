@@ -29,6 +29,7 @@
 
 extern crate alloc;
 
+pub mod hal_cap;
 pub mod registry;
 pub mod virtio_example;
 

@@ -226,4 +226,25 @@ fn parity_resolve_reject_legs() {
     assert!(r.starts_with("ITEMS:6|3"), "腿⑥ 应过：{r}");
     assert_eq!(r, p, "腿⑥ 双侧不同构：{r} vs {p}");
     let _ = std::fs::remove_dir_all(&tmp);
+
+    // 腿⑦：基座带 [symlinks]（uubox 多入口刀）——正例含链接进终表且双方同构；
+    // 悬空链接（指向被 preset 筛掉的 app/B.bap）双方同拒。
+    let (tmp, pkg) = setup("leg7", &[]);
+    std::fs::write(
+        tmp.join("base.toml"),
+        format!("{BASE_TOML}\n[symlinks]\n\"bin/sh\" = \"bsh\"\n"),
+    )
+    .unwrap();
+    let (r, p) = both(&tmp, &pkg);
+    assert_eq!(r, p, "腿⑦ 链接正例双侧不同构：{r} vs {p}");
+    assert!(r.starts_with("ITEMS:6|4"), "腿⑦ 含 1 链接应得 ITEMS:6|4：{r}");
+    std::fs::write(
+        tmp.join("base.toml"),
+        format!("{BASE_TOML}\n[symlinks]\n\"bin/bad\" = \"../app/B.bap\"\n"),
+    )
+    .unwrap();
+    let (r, p) = both(&tmp, &pkg);
+    assert!(p.starts_with("REJ:rootfs 符号链接校验失败"), "腿⑦ 悬空链接 python 应拒：{p}");
+    assert_eq!(r, p, "腿⑦ 悬空链接文案双侧不同构\n rust: {r}\n  py: {p}");
+    let _ = std::fs::remove_dir_all(&tmp);
 }
