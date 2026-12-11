@@ -34,7 +34,9 @@ rustup target add aarch64-unknown-none aarch64-unknown-linux-musl
 just run
 ```
 
-`just run` 启动莓核，进入 QEMU 串口控制台。想进一步体验来宾命令行和系统服务，运行 `just run-rootfs`。
+`just run` 启动莓核，进入 QEMU 串口控制台。Apple Silicon 上默认走 Hypervisor.framework 硬件虚拟化（接近原生速度）；
+`ACCEL=tcg just run` 用纯模拟，`ACCEL=hvf|kvm|tcg` 可在所有交互式 `run` 配方上强制指定。
+想进一步体验来宾命令行和系统服务，运行 `just run-rootfs`。
 
 | 想做什么 | 入口 |
 | --- | --- |

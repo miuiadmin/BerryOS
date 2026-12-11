@@ -20,8 +20,19 @@ KERNEL_RELEASE := `bash tools/paths.sh kernel-release`
 # `Could not find ROM image 'none'`。virt + -kernel ELF 直加载即可。
 # 不带 `-smp`（QEMU 默认 1 核）是 v1 有意定值：免锁根基 = 单核串行
 # （SMP设计草案 §1.1）；S-1 起双核只进 smoke-smp 线（`-smp 2`）。
-MACH   := "-machine virt -cpu cortex-a72 -m 128M -nographic"
 QEMU   := "qemu-system-aarch64"
+# 交互配方的加速器（2026-12-11）：与 tools/berry CLI 的 auto_accel 同一裁决——macOS arm64
+# 宿主取 Hypervisor.framework（近原生），Linux aarch64 宿主有 /dev/kvm 取 kvm，其余回落
+# TCG；环境变量 ACCEL=hvf|kvm|tcg 可强制。硬件虚拟化下 -cpu 取 host（TCG 才钉 cortex-a72，
+# 基线数值要可复现）。冒烟与对拍不走这里——tools/smoke*.sh 自己钉 TCG：确定性归确定性，
+# 交互归交互。run-el2 也不用（virtualization=on 只有 TCG 支持）。
+# hvf 下另恒注 noktest（与 berry CLI 的产品启动形同键）：开机 ktest 的 FPSIMD
+# 跨任务对拍在 HVF 上必 panic——kernel/src/ktest.rs:4311「FP：MAIN 的 FPSR 未恢复」
+# （2026-12-11 Apple Silicon 实抓；TCG 同内核全绿）。开机 ktest 要看就 ACCEL=tcg。
+ACCEL := `a="${ACCEL:-}"; if [ -n "$a" ]; then echo "$a"; elif [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then echo hvf; elif [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ] && [ -e /dev/kvm ]; then echo kvm; else echo tcg; fi`
+HVFN   := if ACCEL == "hvf" { "-fw_cfg name=opt/berry/noktest,string=1" } else { "" }
+MACH   := "-machine virt -cpu " + (if ACCEL == "tcg" { "cortex-a72" } else { "host" }) + " -m 128M -nographic -accel " + ACCEL + (if HVFN == "" { "" } else { " " + HVFN })
+HVFNOTE := if ACCEL == "hvf" { "echo 'just: hvf 下跳过开机 ktest（FPSIMD 对拍在 HVF 上必 panic）——要看 ktest 用 ACCEL=tcg' >&2; " } else { "" }
 
 # 演示面门透传（06 号修窗件 1）：`just DEMO=off run` = 注入 fw_cfg
 # `opt/berry/demo-face,string=off`——task_a/task_b 忙环 + boot EL0 演示舰队
@@ -619,7 +630,7 @@ run: build
     set -e
     set -o pipefail
     mkdir -p out/logs
-    {{QEMU}} {{MACH}} {{ if DEMO == "" { "" } else { "-fw_cfg name=opt/berry/demo-face,string=" + DEMO } }} -kernel {{KERNEL}} 2>&1 | tee "out/logs/run-$(date +%s).log"
+    {{HVFNOTE}}{{QEMU}} {{MACH}} {{ if DEMO == "" { "" } else { "-fw_cfg name=opt/berry/demo-face,string=" + DEMO } }} -kernel {{KERNEL}} 2>&1 | tee "out/logs/run-$(date +%s).log"
 
 # virtualization=on：强制起始 EL2，测 boot.asm 的 EL2→EL1 eret 降级。期望输出: 21BerryOS boot
 run-el2: build
@@ -639,7 +650,7 @@ run-smp: build
     set -e
     set -o pipefail
     mkdir -p out/logs
-    {{QEMU}} {{MACH}} -smp 2 -kernel {{KERNEL}} 2>&1 | tee "out/logs/run-smp-$(date +%s).log"
+    {{HVFNOTE}}{{QEMU}} {{MACH}} -smp 2 -kernel {{KERNEL}} 2>&1 | tee "out/logs/run-smp-$(date +%s).log"
 
 # G-eco 入机侧开发：带 rootfs 启动——fw_cfg 具名文件递送（QEMU 非 Linux ELF
 # 直加载不走 Linux boot 协议：x0=0/RAM 无 DTB/-initrd 整体不加载，2026-10 实证；
@@ -778,7 +789,7 @@ run-rootfs-cli: build build-user-cli
     done
     [ -n "$FWCFG" ] || FWCFG="-fw_cfg name=opt/berry/rootfs,file=rootfs-cli.cpio"
     {{QEMU}} {{MACH}} -kernel {{KERNEL}} $FWCFG \
-        -fw_cfg name=opt/berry/noktest,string=1 \
+        {{ if ACCEL == "hvf" { "" } else { "-fw_cfg name=opt/berry/noktest,string=1" } }} \
         -fw_cfg name=opt/berry/demo-face,string=off \
         -global virtio-mmio.force-legacy=false \
         -device virtio-tablet-device,id=tab0 \
@@ -791,7 +802,7 @@ run-release: docs-guard abi-check build-user
     set -o pipefail
     cargo build --release
     mkdir -p out/logs
-    {{QEMU}} {{MACH}} -kernel {{KERNEL_RELEASE}} 2>&1 | tee "out/logs/run-release-$(date +%s).log"
+    {{HVFNOTE}}{{QEMU}} {{MACH}} -kernel {{KERNEL_RELEASE}} 2>&1 | tee "out/logs/run-release-$(date +%s).log"
 
 clean:
     cargo clean
@@ -3534,7 +3545,7 @@ run-efi: image
     set -o pipefail
     python3 tools/mkvars.py {{BOOT_OUT}}/vars.fd
     mkdir -p out/logs
-    {{QEMU}} -machine virt -cpu cortex-a72 -m 128M -nographic \
+    {{QEMU}} {{MACH}} \
         -pflash "{{AAVMF_CODE}}" -pflash {{BOOT_OUT}}/vars.fd \
         -drive if=none,file={{IMAGE}},format=raw,id=bb \
         -device qemu-xhci -device usb-storage,drive=bb \

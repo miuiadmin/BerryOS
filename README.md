@@ -34,7 +34,9 @@ rustup target add aarch64-unknown-none aarch64-unknown-linux-musl
 just run
 ```
 
-`just run` boots Meihe to the QEMU serial console. To explore the guest shell and system services, run `just run-rootfs`.
+`just run` boots Meihe to the QEMU serial console. On an Apple Silicon Mac it runs under Hypervisor.framework (near-native);
+`ACCEL=tcg just run` selects plain emulation, and `ACCEL=hvf|kvm|tcg` overrides the choice on every interactive `run` recipe.
+To explore the guest shell and system services, run `just run-rootfs`.
 
 | Goal | Entry point |
 | --- | --- |
