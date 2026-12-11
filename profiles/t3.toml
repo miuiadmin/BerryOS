@@ -1,0 +1,31 @@
+# profiles/t3.toml —— 六级设备档 T3（中端手机级（骁龙 660 类））
+# v4 设备分级蓝图 P0 刀1。语义与占位纪律同 t1 头注——键位冻结、阈值实测定标归首机。
+
+schema = 1
+tier = "t3"
+
+[cpu]
+sched_mode = "balanced"   # ultra_saver|balanced|performance|gaming
+uclamp_min = 0               # 0..=1024
+uclamp_max = 1024             # 0..=1024
+
+[memory]
+reserve_mib = 48             # 占位
+cache_app_mib = 48            # 占位
+cache_glyph_mib = 16           # 占位（t6 无 GUI 面归零）
+
+[compute]
+render_backend = "soft"      # soft|hw-gpu
+
+[power]
+battery = "large"          # none|small|large
+
+[display]
+refresh_hz_cap = 60          # 占位
+render_scale = "1.0"
+
+[effects]
+animator_scale_pm = 500        # 0..=1000 千分比
+window_scale_pm = 500
+activity_scale_pm = 500
+snapshot_max_bytes = 0       # 过渡快照预算（占位——F6 起放开归实测定标）

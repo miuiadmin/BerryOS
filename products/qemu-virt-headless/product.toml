@@ -1,0 +1,40 @@
+# products/qemu-virt-headless/product.toml —— 产品配方：QEMU virt 真无头（服务器形态）
+# v4 蓝图 P0 刀1 声明件（P0 刀3 的组装消费面）。定位：无头 = 一等产品形态
+# （form=server，与档位正交——L6+无头合法）；本刀只立配方与 schema 门，
+# 正向闭包剔除（无 berry-ui/gui-wmd/guifbd/gui-inputd/字库/符号 + 具名
+# boot gifts 解耦 GOP）归刀3 实装。十维整顿 Wave 8：按《多形态产品与
+# 板级组合规范》§4 清零 preset GUI 应用与 berry-launcher 默认壳。
+# kernel 锚 = 占位形（同 rich 产品头注）。
+
+schema = 1
+
+[product]
+name = "berryos-qemu-headless"
+vendor = "berryos"
+board = "qemu-virt"
+form = "server"             # 无头形态（display 闭包剔除的配方轴）
+
+[platform]
+arch = "aarch64"
+feature_level = "rich"
+build_type = "userdebug"
+sideload = false
+profile = "t6"              # 服务器档（占位——t6 头注：无头正交档）
+
+[platform.boot]
+kernel = "KERNEL.ELF@sha256:0000000000000000000000000000000000000000000000000000000000000000"  # 占位锚（刀2 接真值）
+
+[platform.boot.params]
+sched_slice_hz = 64
+intent_default = "background"  # 无头批处理倾向（ADR #58 六档词表在册值）
+
+[platform.storage]
+image_size_mib = 96
+rootfs_split_mib = 32
+min_power_atomicity = "p0"
+
+[product.apps]
+preset = []
+
+[product.defaults]
+launcher = "bin/bsh"

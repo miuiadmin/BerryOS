@@ -1,0 +1,36 @@
+# profiles/t1.toml —— 六级设备档 T1（手表级：极小内存/小电池/零特效/低刷）
+# v4 设备分级蓝图 P0 刀1（plans/2026-12-09-设备分级与机型移植v4蓝图.md §3）。
+# 语义：档位 = 六维预算默认向量（数据不是代码）；阈值全部「占位」——
+# 实测定标归骁龙首机（蓝图 §6 P1-5），键位先冻结（add-only）。
+# 词表依据：sched_mode 对齐现役四档（sched/em.rs 场景模式）；uclamp
+# 0..=1024 对齐 Linux uclamp 量纲；render_scale 三档对齐 Game Mode
+# downscale 谱系；*_pm = 千分比（避免语面引入 float——toml_doc 钉界）。
+
+schema = 1
+tier = "t1"
+
+[cpu]
+sched_mode = "ultra_saver"   # ultra_saver|balanced|performance|gaming
+uclamp_min = 0               # 0..=1024（任务 QoS 钳制下限）
+uclamp_max = 512             # 0..=1024（系统省电总帽入口——钳 max 不钳 placement）
+
+[memory]
+reserve_mib = 16             # 内核+关键服务保留（占位）
+cache_app_mib = 8            # 可丢弃应用缓存帽（占位）
+cache_glyph_mib = 4          # 字形缓存帽（占位）
+
+[compute]
+render_backend = "soft"      # soft|hw-gpu（真 GPU 档归 P2 首机）
+
+[power]
+battery = "small"            # none|small|large（能力声明——none=外接/无电池降级）
+
+[display]
+refresh_hz_cap = 30          # 1..=240（占位）
+render_scale = "0.67"        # "1.0"|"0.83"|"0.67"（内部分辨率降档——保逻辑 DPI）
+
+[effects]
+animator_scale_pm = 0        # 0..=1000 千分比（0=动画直提交、完成回调照发）
+window_scale_pm = 0
+activity_scale_pm = 0
+snapshot_max_bytes = 0       # 过渡快照预算（0=禁——低档不分配快照）

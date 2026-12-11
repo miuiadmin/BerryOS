@@ -1,0 +1,51 @@
+# products/qemu-virt-rich/product.toml —— 产品配方：QEMU virt 富基线（有屏全功能）
+# v4 蓝图 P0 刀1（plans/2026-12-09-设备分级与机型移植v4蓝图.md §1/§2）。
+# 定位：现役 `just image` 默认产物的配方化对照品——形态 form=pc（开发/演示富
+# 基线）、档位 profile=t4（占位——现役无档消费，键位先冻结）。预设 app 集 =
+# tools/rootfs-manifest.toml 现役 10 件（APP_SLOTS 帽内）。
+# kernel 锚 = 占位形（64hex 全零）——真锚对账归 P0 刀2（resolved-plan/装配
+# 链消费）；本刀只过 schema 门。
+
+schema = 1
+
+[product]
+name = "berryos-qemu-rich"  # 镜像命名基
+vendor = "berryos"          # 平台仓本家
+board = "qemu-virt"         # tools/boards/qemu-virt.toml 同名
+form = "pc"                 # phone|tablet|pc|watch|server（形态轴——与档位正交）
+
+[platform]
+arch = "aarch64"
+feature_level = "rich"
+build_type = "userdebug"
+sideload = false
+profile = "t4"              # t1..t6（档位轴——profiles/t4.toml 引用）
+
+[platform.boot]
+kernel = "KERNEL.ELF@sha256:0000000000000000000000000000000000000000000000000000000000000000"  # 占位锚（刀2 接真值）
+
+[platform.boot.params]
+sched_slice_hz = 64         # 词表 v1 最小集
+intent_default = "interactive"
+
+[platform.storage]
+image_size_mib = 96
+rootfs_split_mib = 32
+min_power_atomicity = "p0"
+
+[product.apps]
+preset = [
+  "app/APPDEMO.bap",
+  "app/APPQUIET.bap",
+  "app/BROWSER.bap",
+  "app/CAMERA.bap",
+  "app/CONTACTS.bap",
+  "app/MMS.bap",
+  "app/FILES.bap",
+  "app/PHOTOS.bap",
+  "app/SETTINGS.bap",
+  "app/TERMINAL.bap",
+]
+
+[product.defaults]
+launcher = "bin/berry-launcher"
