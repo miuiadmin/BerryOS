@@ -82,7 +82,10 @@ mod sys {
     /// `struct sigaction`——按平台钉布局（macOS `cc offsetof` 实测
     /// 2026-11-25：handler@0 / mask@8〔`sigset_t` = u32×1〕/ flags@12，
     /// sizeof 16；Linux x86_64：handler / mask〔u64×16〕/ flags / restorer）。
-    #[cfg_attr(target_os = "macos", repr(C))]
+    /// `repr(C)` 对所有宿主生效：此前只挂在 macOS 上，Linux 走 Rust 缺省布局，
+    /// 字段次序由编译器定——`sigaction` 装进去的是错位的 handler/flags，信号照
+    /// 缺省处置终止、现场残留（2026-12-11 Linux 宿主首跑实抓，8/8 必现）。
+    #[repr(C)]
     pub struct SigAction {
         pub sa_handler: usize,
         #[cfg(target_os = "macos")]
