@@ -1,0 +1,127 @@
+name: Release
+
+# 发版链：整盘镜像 → EFI 引导冒烟 → 产物留档；推送 v* tag 时，把通过冒烟的产物
+# 挂到对应的 GitHub Release。
+#
+#   image   main 每次推送都跑：just image（BerryBoot EFI + 内核 + rootfs）→
+#           just smoke-image（AAVMF 挂盘自举，boot 相）→ SHA256SUMS + 串口日志
+#           → workflow artifact（手动触发也拿得到一份经冒烟的镜像）
+#   attach  只在 tag 上跑：把 image 的产物挂到同名 Release。Release 不存在时等
+#           它出现（最多 10 分钟），仍没有就只提示——不替人建 Release、不改说明。
+#
+# 路径与 public-ci.yml 同源：同一个 setup 件、同一批 just 配方。
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  SMOKE_DEADLINE_BOOT: '900'
+
+jobs:
+  image:
+    name: Bootable image (just image + EFI boot smoke)
+    # 仓库条件：本文件按公开形态撰写、随白名单镜像进公开仓；在别的仓库
+    # （含开发主仓）上整作业跳过。
+    if: github.repository == 'miuiadmin/BerryOS'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # 内核构建标识取 git describe（tag 形 vN.N.N-N-g<hash>），全史才准。
+          fetch-depth: 0
+
+      - name: 安装 QEMU >= 10 与 just
+        run: bash tools/hosted-ci-setup.sh
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.97.0
+          targets: aarch64-unknown-none,aarch64-unknown-linux-musl,x86_64-unknown-none
+
+      - name: 工具链地板（与本地同一脚本）
+        run: bash tools/floor-check.sh
+
+      - name: 构建整盘镜像（BerryBoot EFI + 内核 + rootfs）
+        run: just image
+
+      - name: EFI 引导冒烟（AAVMF 挂盘自举，boot 相）
+        env:
+          SMOKE_PHASES: boot
+          SMOKE_KEEP_LOG: '1'
+          # runner 预装 Homebrew 的 qemu 带 edk2 固件；justfile 的缺省路径是
+          # macOS 前缀，这里按环境变量覆盖（smoke-image 经参注入）。
+          AAVMF_CODE: /home/linuxbrew/.linuxbrew/share/qemu/edk2-aarch64-code.fd
+          AAVMF_VARS: /home/linuxbrew/.linuxbrew/share/qemu/edk2-arm-vars.fd
+        run: just smoke-image
+
+      - name: 整理产物（SHA256SUMS + 串口日志）
+        run: |
+          set -eu
+          (cd out && sha256sum berryos.img manifest.txt > SHA256SUMS.txt)
+          # 串口日志是 /tmp/berryos-smoke-image.XXXXXX 那个文件（同名模板还有一个目录，不要）。
+          log=""
+          for f in /tmp/berryos-smoke-image.??????; do
+            [ -f "$f" ] && log="$f"
+          done
+          [ -n "$log" ] || { echo "::error::没找到 EFI 冒烟留下的串口日志"; exit 1; }
+          cp "$log" out/boot-serial.log
+          ls -l out/berryos.img out/manifest.txt out/SHA256SUMS.txt out/boot-serial.log
+          cat out/SHA256SUMS.txt
+
+      - name: 留档（workflow artifact）
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: berryos-image
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            out/berryos.img
+            out/manifest.txt
+            out/SHA256SUMS.txt
+            out/boot-serial.log
+
+  attach:
+    name: Attach verified image to the Release
+    needs: image
+    if: github.repository == 'miuiadmin/BerryOS' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: 取回镜像产物
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --name berryos-image --dir .
+
+      - name: 挂到 Release（不替人建 Release）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          i=0
+          until gh release view "${TAG}" --json tagName >/dev/null 2>&1; do
+            i=$((i + 1))
+            if [ "${i}" -gt 20 ]; then
+              echo "::warning::Release ${TAG} 在 10 分钟内没有出现——产物留在本 run 的 artifact（berryos-image）；建好 Release 后重跑本作业即挂。"
+              exit 0
+            fi
+            sleep 30
+          done
+          sha256sum --check --strict SHA256SUMS.txt
+          gh release upload "${TAG}" berryos.img manifest.txt SHA256SUMS.txt boot-serial.log --clobber
+          echo "已挂到 Release ${TAG}"
