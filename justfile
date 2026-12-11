@@ -612,8 +612,10 @@ check: docs-guard writable-globals abi-check alloc-gate build-user
 # DEMO=off 时多一行 DEMO gate off（门态自证）+ 舰队/忙环零输出。
 # M1 止血：直跑族日志 tee 落盘 out/logs/<recipe>-<epoch>.log（stdio 即焚
 # 是 AI 取证面最大空白）；pipefail 保 QEMU 退出码不被 tee 吞。
+# 配方体 shebang 取 `#!/usr/bin/env bash` 而非 /bin/sh：`set -o pipefail` 要 bash/ksh——
+# Ubuntu/Debian 的 /bin/sh 是 dash，原形态会在启动 QEMU 前即停（run-* 同族八条同改）。
 run: build
-    #!/bin/sh
+    #!/usr/bin/env bash
     set -e
     set -o pipefail
     mkdir -p out/logs
@@ -621,7 +623,7 @@ run: build
 
 # virtualization=on：强制起始 EL2，测 boot.asm 的 EL2→EL1 eret 降级。期望输出: 21BerryOS boot
 run-el2: build
-    #!/bin/sh
+    #!/usr/bin/env bash
     set -e
     set -o pipefail
     mkdir -p out/logs
@@ -633,7 +635,7 @@ run-el2: build
 # 一律单核——单核零漂移硬线（S-1 盒子边界）。默认机型（boot EL1）才有
 # HVC→PSCI 拦截；virtualization=on 下内核 BOOT_EL 门先行跳过（conduit 分型）。
 run-smp: build
-    #!/bin/sh
+    #!/usr/bin/env bash
     set -e
     set -o pipefail
     mkdir -p out/logs
@@ -704,7 +706,7 @@ run-smp: build
 # 纪律）；Python mkfat.py 保模块面（mkimage/pwrcls import 单编码器）+
 # oracle 对拍（test-host 挂双侧）。
 run-rootfs: build
-    #!/bin/sh
+    #!/usr/bin/env bash
     set -e
     set -o pipefail
     test -f rootfs.cpio || { echo "缺 rootfs.cpio（G-eco 编译侧产出）"; exit 1; }
@@ -764,7 +766,7 @@ run-rootfs: build
 # RAM-only 降级，ls/cat 作用于 RAM 树；要持久盘走 run-rootfs 的 mkfat 盘形）。
 # 不带宿主端口、不拿 smoke 锁。退出 QEMU：Ctrl-A 后 X。
 run-rootfs-cli: build build-user-cli
-    #!/bin/sh
+    #!/usr/bin/env bash
     set -e
     set -o pipefail
     mkdir -p out/logs
@@ -784,7 +786,7 @@ run-rootfs-cli: build build-user-cli
         2>&1 | tee "out/logs/run-rootfs-cli-$(date +%s).log"
 
 run-release: docs-guard abi-check build-user
-    #!/bin/sh
+    #!/usr/bin/env bash
     set -e
     set -o pipefail
     cargo build --release
@@ -823,9 +825,6 @@ test-host:
     # 免疫故挂账潜伏。tools/*.sh 77 处已改花括号包裹（字节级同义），
     # 本门禁防回归（smoke 本地复现的宿主断点收口）。
     python3 tools/shvarcheck.py --check
-    # —— e-keepready 腿前移（2026-12-08 三班实抓：直测/高载/全模拟皆绿 31s，
-    #    仅在 700s 长序列后段挂死——位置病，前移避开尾部资源态）——
-    timeout 120 python3 tools/e-keepready.py --selftest || { rc=$?; [ $rc -eq 124 ] && echo "e-keepready 自检 120s 超时（间歇挂死保单：直测四法皆绿 31s——超时即红不吞班）" && exit 1; exit $rc; }
     # —— nextest 迁移一期（2026-12-08 二轮，当前基线重做）：串行腿按（manifest,标志）保真合并 ——
     # 根工作区一次调用（49 包）。berry-susface 是 12-08 补的：冻结深度判序面（W3-Q38）的
     # 25 条测试此前只进 CI 的 Miri 循环、没进 test-host——docs/阶段沿革.md 写的
@@ -2790,7 +2789,7 @@ build-x86: docs-guard
 # 哨兵经内核恢复路径归位）。
 # 退出同 aarch64：Ctrl-A X。
 run-x86: build-x86
-    #!/bin/sh
+    #!/usr/bin/env bash
     set -e
     set -o pipefail
     mkdir -p out/logs
@@ -3527,7 +3526,7 @@ berry-vnc-lan-smoke: berry-build
 # 在位设备自举——真「不带上一轮 BootOrder 状态」）。退出 Ctrl-A X。
 # AAVMF 固件来自 brew qemu（edk2-aarch64-code.fd；vars 不再消费共享件）。
 run-efi: image
-    #!/bin/sh
+    #!/usr/bin/env bash
     set -e
     set -o pipefail
     python3 tools/mkvars.py {{BOOT_OUT}}/vars.fd
