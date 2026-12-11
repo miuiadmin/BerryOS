@@ -879,7 +879,10 @@ test-host:
     cargo nextest run --manifest-path tools/gensourceindex/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/berryassemble/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/bctsrun/Cargo.toml --target {{host}}
-    cargo nextest run --manifest-path bootloader/berryboot/Cargo.toml -p berry-efi -p berry-slot -p berryboot --target {{host}}
+    cargo nextest run --manifest-path bootloader/berryboot/Cargo.toml -p berry-efi -p berry-slot --target {{host}}
+    # berryboot 的 lib 里有 18 处 aarch64 专用 asm（tlbi / dsb / isb / dc / mrs 计数器）——
+    # 非 aarch64 宿主上 lib test 编不过（berryctl 同律，见下）：只在 aarch64 宿主上跑。
+    @if [ "$(echo '{{host}}' | cut -d- -f1)" = aarch64 ]; then cargo nextest run --manifest-path bootloader/berryboot/Cargo.toml -p berryboot --target {{host}}; else echo "skip berryboot host tests: lib 里 18 处 aarch64 专用 asm，非 aarch64 宿主编不了"; fi
     cargo nextest run --manifest-path tools/sbom/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/repro_diff/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/timestamp_lint/Cargo.toml --target {{host}}
