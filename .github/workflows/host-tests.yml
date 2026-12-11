@@ -1,0 +1,69 @@
+name: Host tests
+
+# 宿主单元测试：just build → just test-host（宿主单元测试与工具自检）。
+#
+# 单独一件 workflow，不并进 public-ci.yml：它跑在 macOS（Apple Silicon）托管
+# runner 上——`just test-host` 的宿主面就是开发机的三元组（aarch64-apple-darwin），
+# 来宾侧 crate 用 cfg(target_os = "linux") 把 berry-libc 与 MMIO 面关在宿主测试
+# 之外，这道门只在 macOS 宿主上成立（Linux 宿主上那批 crate 的宿主构建还不在
+# 支持面内）。macOS runner 的排队与容量波动不该拖住「能构建、能启动」那枚徽标，
+# 所以各走各的历史。
+#
+# 路径与 public-ci.yml 同源：同一个 setup 件、同一批 just 配方。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-host:
+    name: just test-host (macOS arm64)
+    # 仓库条件：本文件按公开形态撰写、随白名单镜像进公开仓；在别的仓库
+    # （含开发主仓）上整作业跳过。
+    if: github.repository == 'miuiadmin/BerryOS'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 安装 QEMU、just、bash 与 cargo-nextest
+        run: bash tools/hosted-ci-setup.sh --nextest
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.97.0
+          targets: aarch64-unknown-none,aarch64-unknown-linux-musl,x86_64-unknown-none
+
+      - name: 工具链地板（与本地同一脚本）
+        run: bash tools/floor-check.sh
+
+      # test-host 里有读构建树的对拍（berryassemble 的 full parity 读 user/userbins/app
+      # 的 .bap）——开发机上产物常在，干净克隆里要先构建。与 README 的顺序一致。
+      - name: 构建（test-host 的前置）
+        env:
+          # 全部 workspace 共用一个 target 目录（开发机经全局 ~/.cargo/config.toml
+          # 也是共享目录）——依赖只编一遍，也省 runner 的盘。test-host 步同一目录：
+          # 里面的真锚对账按 CARGO_TARGET_DIR 找仓内建好的内核。
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        run: just build
+
+      - name: just test-host
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+          # 3 vCPU 的 runner 上，8 线程交叉双锁一类的压力测偶发被调度饿死
+          # （30s 看门狗，彩排实抓一次）。失败测重试一次；重试才过的会标成 flaky，
+          # 不吞——日志里看得见。
+          NEXTEST_RETRIES: '1'
+        run: just test-host
