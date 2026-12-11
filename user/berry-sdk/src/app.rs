@@ -1,13 +1,13 @@
 //! 应用入口与上下文（消除 `CRT0_SEED` 样板、统一 `argv0` 校验与退出语义）。
 
 /// 触发 `berry-libc` 的 `crt0` 锚点符号链接（由 `app_entry!` 宏自动引用，应用零手写）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 pub const CRT0_ANCHOR: unsafe extern "C" fn() = berry_libc::berry_crt0_anchor;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(target_env = "musl"))]
 pub unsafe extern "C" fn host_crt0_stub() {}
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(target_env = "musl"))]
 pub const CRT0_ANCHOR: unsafe extern "C" fn() = host_crt0_stub;
 
 /// 运行期应用上下文。
@@ -43,11 +43,11 @@ pub fn verify_argv0_against(arg0: Option<&str>, expected_entry: &str) -> bool {
 
 /// 锁定 EL0 `svc #0` 合法入口至 `berry-sys` 单源跳板（仅目标 Linux/musl 态生效）。
 pub fn lock_svc_trampoline() -> i32 {
-    #[cfg(target_os = "linux")]
+    #[cfg(target_env = "musl")]
     {
         berry_sys::berry_lock_svc_trampoline()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(target_env = "musl"))]
     {
         0
     }

@@ -48,11 +48,11 @@
 //! [`bootface`]（splash 形开机面：fbinfo 页解析、词表折表、事件映射、节流、
 //! 揭幕状态机、α 混合像素式；musl 侧胶水 `Splash`）与 [`bootlog`]（verbose
 //! 形文字面：停绘条件、心跳、像素画家、整幅滚动、脏区、自证行前缀；musl
-//! 侧胶水 `BootLog`）。两模块的纯面 host 可测，胶水 `cfg(target_os = "linux")`
+//! 侧胶水 `BootLog`）。两模块的纯面 host 可测，胶水 `cfg(target_env = "musl")`
 //! 门控（alloc 只在 musl 侧引入）。
 
 #![cfg_attr(not(test), no_std)]
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 extern crate alloc;
 
 use berry_fbcon::render::PixelFormat;

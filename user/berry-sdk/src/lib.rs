@@ -18,7 +18,7 @@ pub mod storage;
 pub mod window;
 
 /// 应用生命周期与状态保存门面（`lifecycle_poll` / `state_restore` / `state_save`）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 pub mod lifecycle {
     pub use berry_libc::lifecycle::*;
 }
@@ -32,7 +32,7 @@ pub mod ui {
 pub use app::{AppContext, CRT0_ANCHOR};
 #[cfg(feature = "ui")]
 pub use gui::{classify_event, clip_area, Area, FrameView, InputItem, Phase, PhaseError, PresentSeq, SharedPixels};
-#[cfg(all(feature = "ui", target_os = "linux"))]
+#[cfg(all(feature = "ui", target_env = "musl"))]
 pub use gui::session::{Gui, GuiError, VoteHint};
 #[cfg(feature = "ui")]
 pub use metrics::{SafeInsets, ShellKind, SizeClass, WindowMetrics};

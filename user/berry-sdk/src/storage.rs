@@ -106,7 +106,7 @@ impl FsTransport for LiveFs {
         off: u32,
         buf: &mut [u8; berry_fsclient::RPC_BUF],
     ) -> Result<(usize, bool), FsErr> {
-        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        #[cfg(all(not(test), target_env = "musl", target_arch = "aarch64"))]
         {
             let h = berry_libc::io::fs_h();
             if h == 0 {
@@ -114,7 +114,7 @@ impl FsTransport for LiveFs {
             }
             berry_fsclient::get_chunk(h, path, off, buf)
         }
-        #[cfg(not(all(not(test), target_os = "linux", target_arch = "aarch64")))]
+        #[cfg(not(all(not(test), target_env = "musl", target_arch = "aarch64")))]
         {
             let _ = (path, off, buf);
             Err(FsErr::NoFs)
@@ -122,7 +122,7 @@ impl FsTransport for LiveFs {
     }
 
     fn write_all_chunks(&self, path: &[u8], data: &[u8]) -> Result<(), FsErr> {
-        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        #[cfg(all(not(test), target_env = "musl", target_arch = "aarch64"))]
         {
             let h = berry_libc::io::fs_h();
             if h == 0 {
@@ -131,7 +131,7 @@ impl FsTransport for LiveFs {
             berry_fsclient::put_chunk(h, path, 0, data)?;
             berry_fsclient::commit(h, path, data.len() as u32)
         }
-        #[cfg(not(all(not(test), target_os = "linux", target_arch = "aarch64")))]
+        #[cfg(not(all(not(test), target_env = "musl", target_arch = "aarch64")))]
         {
             let _ = (path, data);
             Err(FsErr::NoFs)
@@ -139,7 +139,7 @@ impl FsTransport for LiveFs {
     }
 
     fn exists(&self, path: &[u8]) -> Result<bool, FsErr> {
-        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        #[cfg(all(not(test), target_env = "musl", target_arch = "aarch64"))]
         {
             let h = berry_libc::io::fs_h();
             if h == 0 {
@@ -151,7 +151,7 @@ impl FsTransport for LiveFs {
                 Err(e) => Err(e),
             }
         }
-        #[cfg(not(all(not(test), target_os = "linux", target_arch = "aarch64")))]
+        #[cfg(not(all(not(test), target_env = "musl", target_arch = "aarch64")))]
         {
             let _ = path;
             Err(FsErr::NoFs)
@@ -164,11 +164,11 @@ pub struct Storage;
 
 impl Storage {
     pub fn available() -> bool {
-        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        #[cfg(all(not(test), target_env = "musl", target_arch = "aarch64"))]
         {
             berry_libc::io::fs_h() != 0
         }
-        #[cfg(not(all(not(test), target_os = "linux", target_arch = "aarch64")))]
+        #[cfg(not(all(not(test), target_env = "musl", target_arch = "aarch64")))]
         {
             false
         }

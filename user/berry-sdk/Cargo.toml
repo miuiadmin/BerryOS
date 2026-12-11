@@ -25,5 +25,5 @@ berry-guiproto = { path = "../berry-guiproto", optional = true }
 berry-sys = { path = "../berry-sys" }
 berry-ui = { path = "../berry-ui", features = ["vector"], optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(target_env = "musl")'.dependencies]
 berry-libc = { path = "../berry-libc" }

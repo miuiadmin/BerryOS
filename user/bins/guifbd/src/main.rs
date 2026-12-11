@@ -11,13 +11,13 @@
 //! host 兜底 main：host `cargo test --lib` 只建 lib 纯面（bin 不连
 //! berry-libc——Cargo.toml 按目标门控），空壳防符号插入劫（T-1 实录）。
 
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 mod guest;
 
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 fn main() {
     guest::main();
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(target_env = "musl"))]
 fn main() {}

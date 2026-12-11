@@ -15,7 +15,7 @@ edition = "2021"
 # host 单测全盖）；bin = guest 入口（真 virtio-net 源 + berry-netdproto
 # 分派，musl target + berry-libc shim）。
 #
-# **berry-libc 按目标门控**（`cfg(target_os = "linux")`——musl 侧才在场，
+# **berry-libc 按目标门控**（`cfg(target_env = "musl")`——musl 侧才在场，
 # gui-inputd 同款同因）：berry-libc 的 libc 同名 no_mangle 符号在 host 测试
 # 二进制里对 libSystem 的 write 符号插入劫自旋（T-1 实录，user/Cargo.toml
 # 同因注释）；host `cargo test` 连带构建 bin target，若链接 berry-libc 则
@@ -42,5 +42,5 @@ berry-netdproto = { path = "../../../user/berry-netdproto" }
 berry-tcp = { path = "../../../user/berry-tcp" }
 
 # guest 面依赖（musl/linux 侧）：gift2_h/park/crt0 锚（gui-inputd 同款）。
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(target_env = "musl")'.dependencies]
 berry-libc = { path = "../../../user/berry-libc" }

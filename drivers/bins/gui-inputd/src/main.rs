@@ -47,15 +47,15 @@
 // host 兜底 main：host `cargo test` 连带构建 bin target 时 guest 面整体
 // 缺席（berry-libc 按目标门控——见 Cargo.toml 注），空壳防符号插入劫
 // （T-1 实录：berry-libc 的 libc 同名符号劫 libSystem write 自旋）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 fn main() {
     guest::run();
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(target_env = "musl"))]
 fn main() {}
 
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 mod guest {
     use berry_exec::{VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_STRIDE, VIRTIO_MMIO_VA};
     use berry_guiproto as gp;

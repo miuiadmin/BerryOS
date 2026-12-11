@@ -10,7 +10,7 @@
 //!   的窄/宽位图、宽字占两格；字与格元按屏放大，倍数见 [`pick_scale`]）、
 //!   整幅滚动 [`scroll_up`]（屏满后每轮至多一次）、
 //!   脏区推导 [`dirty_rect`]（滚动了整幅、否则只画新增行带）、自证行前缀常量。
-//! - **guest 胶水**（`cfg(target_os = "linux")`）：[`BootLog`]——`Face`
+//! - **guest 胶水**（`cfg(target_env = "musl")`）：[`BootLog`]——`Face`
 //!   （`Box::leak`，分配次序在 band_cache 之后）、op=8 跟随读缓冲（堆上）、
 //!   跟随节流、心跳、停绘记账与 `max_ms` 量具。读不到、认不出、做不了的输入
 //!   一律降级（不喂、不画、照旧跟随），不 panic。
@@ -304,7 +304,7 @@ pub fn dirty_rect(delta: &Delta, lay: &Layout, extra: Option<u16>, scale: usize)
 // guest 胶水（musl 侧）：verbose 文字面
 // ================================================================================================
 
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 mod glue {
     use super::*;
     use alloc::boxed::Box;
@@ -608,7 +608,7 @@ mod glue {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 pub use glue::{BootLog, KLOG_BUF_LEN, KLOG_DATA_MAX, KLOG_FIRST_CURSOR};
 
 #[cfg(test)]

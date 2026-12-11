@@ -71,5 +71,5 @@ uu_wc = "=0.12.0"
 
 # berry-libc 按目标门控（devmgr/gui-wmd/guifbd 先例）：musl 侧才链 crt0，
 # 宿主侧可直接跑 `cargo test --target <host>` 钉住分派表与参数解析逻辑。
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(target_env = "musl")'.dependencies]
 berry-libc = { path = "../../../berry-libc" }

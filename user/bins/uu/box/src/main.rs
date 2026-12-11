@@ -14,7 +14,7 @@ use uubox_dispatch::{format_list_json, resolve_action, Action, APPLETS, SELF_NAM
 
 /// crt0 锚（hexyl 先例）：berry_crt0_anchor 进根集合，crt0 路径不被
 /// 链接器扫掉；`#[used]` 防死码消除。仅 BerryOS 目标（musl）链接。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 #[used]
 static CRT0_SEED: unsafe extern "C" fn() = berry_libc::berry_crt0_anchor;
 

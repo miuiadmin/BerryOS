@@ -17,7 +17,7 @@
 //!
 //! [ui-sdk 设计]: ../../../.agents/plans/ui-sdk/design.md
 
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 pub mod session;
 
 /// 共享像素源：图标源在 `&self` 下读、帧与帧之间独占写——取景器、相机 HUD 这类

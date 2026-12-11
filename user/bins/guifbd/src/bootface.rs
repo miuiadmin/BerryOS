@@ -10,7 +10,7 @@
 //!   递增，而 KTEST_SELFTEST 在生产形权重为零）、事件记录到「表下标 + 类别」的
 //!   映射 [`table_event`]、节流判定 [`due`]、揭幕状态机 [`Reveal`] 的步进与
 //!   tcg 硬切判定、α 混合像素式 [`blend_px`]。
-//! - **guest 胶水**（`cfg(target_os = "linux")`，只在本服务 musl 侧编）：
+//! - **guest 胶水**（`cfg(target_env = "musl")`，只在本服务 musl 侧编）：
 //!   [`Splash`]——整形者（`Shaper`，表 `Box::leak` 常驻）、增量绘制器
 //!   （`Renderer`，接管 BerryBoot 第 0 帧或自合成）、事件环读口（op=6）游标与
 //!   节流、每拍 tick 出脏矩形。读不到、认不出、做不了的输入一律降级：不起面、
@@ -575,7 +575,7 @@ impl Reveal {
 // guest 胶水（musl 侧）：splash 开机面
 // ================================================================================================
 
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 mod glue {
     use super::*;
     use alloc::boxed::Box;
@@ -919,11 +919,11 @@ mod glue {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 pub use glue::{boot_over, post_sys_guifbd, DirtyRects, Splash, STAGE_SYS_GUIFBD};
 
 /// `berry_bootprogress::Rect`（usize 域）→ wire `gp::Rect`（u32 域；越 u32 夹零）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 pub(crate) fn gp_rect_of(r: berry_bootprogress::Rect) -> berry_guiproto::Rect {
     let f = |v: usize| u32::try_from(v).unwrap_or(0);
     berry_guiproto::Rect { x: f(r.x), y: f(r.y), w: f(r.w), h: f(r.h) }

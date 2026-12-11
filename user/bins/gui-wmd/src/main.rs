@@ -64,9 +64,9 @@
 //! host 单测 mock 客户端全盖）；本文件 = guest 入口 I/O 壳（ChanPort 接
 //! berry_sys）。berry-libc 按目标门控（host 测试构建空壳 main）。
 
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 use berry_guiproto as gp;
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 use berry_sys::{
     berry_boot_event, berry_channel_create, berry_channel_recv, berry_channel_send, berry_clock_read,
     berry_handle_close, berry_handle_duplicate, berry_object_wait_many,
@@ -76,27 +76,27 @@ use berry_sys::{
 };
 // 开机双模式（契约 §6.1 第 22 行）：就绪点投 `SYS_WMD`——阶段号取 berry-telface
 // 的号镜像（内核车道 `berry_boot_event` 文档所指，与 berry-bootprogress::stage 同值互钉）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 use berry_telface::STAGE_SYS_WMD;
 
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 use gui_wmd::{AppRecv, Port, SendEvtStatus};
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 use gui_wmd::presarb::{self, ArbGate, PresentArb, PresentOp, WaitQueue};
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 use gui_wmd::relay::{self, Domain, RelayIo, RelayState};
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 use gui_wmd::table::{WmTable, WM_APPS_MAX};
 
 // 链接种子（guifbd 同款）：rlib/LTO 按需保留——无引用则 berry-libc 的 crt0
 // （含 `_start`）不进链接；`#[used]` 防死码消除。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 #[used]
 static CRT0_SEED: unsafe extern "C" fn() = berry_libc::berry_crt0_anchor;
 
 /// serve 空闲并等帽：wait_many deadline 外层上界（合法空闲非死线——到点
 /// 重臂续等；guifbd `IDLE_CAP_NS` 同款）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 const WMD_IDLE_CAP_NS: u64 = 10 * 1_000_000_000;
 
 /// wait 集越窗短帽：**需求总数**（2 底 + 属主 evt + subs + apps）越
@@ -105,16 +105,16 @@ const WMD_IDLE_CAP_NS: u64 = 10 * 1_000_000_000;
 /// 恒 ≤16，`n > WAIT_SET_MAX` 分支不可达 = 本帽死码（S1 实抓）；
 /// `wait_set_needed` 需求总数外溢判定落成后本帽**首次真实武装**（apps
 /// 8 路入集后越窗从边缘态变常态——2+15+4+8=29 > 16）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 const WMD_EVT_OVERFLOW_POLL_NS: u64 = 100 * 1_000_000;
 
 /// wait_many 并等帽（kernel `WAIT_MANY_MAX` 单源镜像——sys_object_wait_many
 /// n ∈ [1,16] 越界 -EINVAL）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 const WAIT_SET_MAX: usize = 16;
 
 /// 单调钟现值（失败 = clock 面断链，loud）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 pub(crate) fn now_ns() -> u64 {
     let mut t = 0u64;
     if berry_clock_read(CLOCK_MONOTONIC, &mut t) != 0 {
@@ -128,7 +128,7 @@ pub(crate) fn now_ns() -> u64 {
 /// 治刀 §1.6——旧 trap 面 = 「单个慢客户端不排空拖死全服务」的第二自
 /// 杀面；快照真值恒经 TABLE_GET 可迟一拍重取，客户端自有 RPC 帽兜底）。
 /// 芯在 [`relay::send_capped`]（host 单测 §4 d 直盖）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 pub(crate) fn send_rep(h: Handle, rep: &[u8]) {
     let mut p = ChanPort;
     if let relay::SendCap::Dropped = relay::send_capped(&mut p, h, rep, &[], relay::REPLY_SEND_CAP_NS) {
@@ -139,7 +139,7 @@ pub(crate) fn send_rep(h: Handle, rep: &[u8]) {
 /// 应答 send（随行 handle 面——快照/present 域中继应答/gift ack：handle
 /// 随应答迁回客户端表；帽语义同 [`send_rep`]——到点丢帧 + **随行关收**
 /// + 继续）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 pub(crate) fn send_rep_handles(h: Handle, rep: &[u8], hs: &[Handle]) {
     let mut p = ChanPort;
     if let relay::SendCap::Dropped = relay::send_capped(&mut p, h, rep, hs, relay::REPLY_SEND_CAP_NS) {
@@ -149,7 +149,7 @@ pub(crate) fn send_rep_handles(h: Handle, rep: &[u8], hs: &[Handle]) {
 
 /// 1B 状态应答（非 OK 烘焙线 + DESTROY/SET 成功形——策略核 Port 面与
 /// [`relay`] 拒线共用）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 pub(crate) fn st_rep(h: Handle, st: u8) {
     let mut out = [0u8; 1];
     let n = gp::encode_status_rep(&mut out, st);
@@ -158,7 +158,7 @@ pub(crate) fn st_rep(h: Handle, st: u8) {
 
 /// close 请求随行迁入的全部 handle（拒收公共出口——坏客户端不得杀服务，
 /// close 失败忽略）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 pub(crate) fn close_all(hs: &[Handle]) {
     for &h in hs {
         let _ = berry_handle_close(h);
@@ -167,7 +167,7 @@ pub(crate) fn close_all(hs: &[Handle]) {
 
 /// 自陷：读未映射地址 → D-abort(lower) → `user_fault_exit` 只死自己
 /// （guifbd 同款——链断 loud，标记缺失 = smoke FAIL 兜底）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 #[cold]
 pub(crate) fn trap() -> ! {
     // SAFETY: 故意触发的未映射读（0x4000_0000 与用户布局无交集——家族惯例值）。
@@ -180,12 +180,12 @@ pub(crate) fn trap() -> ! {
 /// Port 真实现（guest I/O 壳）：阻塞应答 = send 族（帽到点丢帧继续
 /// ——§1.6）；事件面 = 恒非阻塞（满即丢/病态关闭归策略核裁量）；建联 =
 /// channel_create options=0（intent 结算默认开——GUI 服务不 opt-out）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 struct ChanPort;
 
 /// RelayIo 真实现（present/hdi 通道面——relay 芯的 guest 缝：非阻塞
 /// 单发/收帧 + 分相等待 + 诊断行直打串口）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 impl RelayIo for ChanPort {
     fn now_ns(&mut self) -> u64 {
         now_ns()
@@ -234,7 +234,7 @@ impl RelayIo for ChanPort {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 impl Port for ChanPort {
     fn now_ns(&mut self) -> u64 {
         now_ns()
@@ -353,7 +353,7 @@ impl Port for ChanPort {
 /// 它，多客户端隔离的结构基础；present 属主身份也以此为本）。中继臂过
 /// [`RelayState`]（毒化账跨轮驻留——serve 循环持单例）+ [`PresentArb`]
 /// （单飞属主账）+ [`WaitQueue`]（Busy 的 SUBMIT 让位队列）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 fn on_wm(table: &mut WmTable, rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueue,
          present_cli: Handle, hdi_cli: Handle, ch: Handle, msg: &[u8], hs: &[Handle]) {
     match msg.first() {
@@ -432,7 +432,7 @@ fn on_wm(table: &mut WmTable, rstate: &mut RelayState, arb: &mut PresentArb, wq:
 /// [`presarb::busy_action`] 入让位队列不快答（队满、同通道重复入队失败 → 退回快答
 /// ST_BUSY）；非属主 RELEASE 的 Busy（boot 跨代清账）与域毒化在席仍快答；
 /// DrainForward/Forward 同原面。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 fn present_gate(rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueue,
                 present_cli: Handle, ch: Handle, msg: &[u8], hs: &[Handle], pop: PresentOp) {
     match arb.gate(now_ns(), ch, pop) {
@@ -473,7 +473,7 @@ fn present_gate(rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueu
 /// 弃置已摘表的通道、闸口放行即出队转发、其余留队），本函数只做 I/O——弃置
 /// 时随行 alias 关收，放行时打一行非标记证据（等待时长 = 入队到转发）再走
 /// [`present_gate`]（DrainForward 在那里清场抢占），Hold 即收。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 fn serve_waiters(table: &WmTable, rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueue,
                  present_cli: Handle, wm_srv: Handle) {
     loop {
@@ -498,7 +498,7 @@ fn serve_waiters(table: &WmTable, rstate: &mut RelayState, arb: &mut PresentArb,
 /// ReplyDropped）on_sent（Submit 占主 / Release 清主 / Other 刷活跃）；
 /// 未到达三态（BadAttach/SendBusy/PoisonedBusy）不动 owner——guifbd 侧
 /// 事务状态与请求同步为零迁移。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 fn relay_dispatch(rstate: &mut RelayState, arb: &mut PresentArb, dom: Domain, ch: Handle,
                   pop: PresentOp, cli: Handle, msg: &[u8], hs: &[Handle]) {
     use gui_wmd::relay::RelayOutcome::*;
@@ -531,7 +531,7 @@ fn relay_dispatch(rstate: &mut RelayState, arb: &mut PresentArb, dom: Domain, ch
 /// push_srv 帧分发：**只收 TABLE_WAIT**（inputd 单客户端串行 WAIT 面——
 /// 波3 冻结：唯一合法驻留者）；其余帧（含其它 wm op 错投）1B ST_BAD +
 /// close 随行。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 fn on_push(table: &mut WmTable, ch: Handle, msg: &[u8], hs: &[Handle]) {
     if !hs.is_empty() {
         close_all(hs);
@@ -550,7 +550,7 @@ fn on_push(table: &mut WmTable, ch: Handle, msg: &[u8], hs: &[Handle]) {
 /// 单路轮询（一路至多一条：请求面客户端严格串行 RPC）。**每轮 poll 前
 /// 重置 nb/nh 容量**（recv 出参 in-out，漏重置 = 容量 0 恒 -EINVAL 死
 /// 循环）；出参 8 槽（wm 域零随行——非空即拒面 close；中继域随行透传）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 fn poll(ch: Handle) -> Option<(([u8; 256], usize), ([Handle; 8], usize))> {
     let mut msg = [0u8; 256];
     let mut hout = [0u32; 8];
@@ -570,14 +570,14 @@ fn poll(ch: Handle) -> Option<(([u8; 256], usize), ([Handle; 8], usize))> {
 /// 后 false → main 代发 drain_orphans 清场。8a0065f10 原实现为 table.rs
 /// 的 `app_alive` 属地表——本刀纪律不动 table.rs，改走 `apps_handles`
 /// 现有面（O(N) 定容扫描，N≤8 每轮顶零成本）。
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 fn app_alive(table: &WmTable, h: Handle) -> bool {
     let mut hs = [0 as Handle; WM_APPS_MAX];
     let n = table.apps_handles(&mut hs);
     hs[..n].contains(&h)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_env = "musl")]
 fn main() {
     // —— 启动序①：收割四端（extras 4 枚恰 8/8——Q12 冻结面）。0 值 =
     // 协议破缺（EFI 链 svcmgr arm Ok 恒随行）：eprintln + park 兜底。
@@ -757,5 +757,5 @@ fn main() {
 }
 
 /// host 测试构建空壳（berry-libc 门控对偶——gui-inputd 同法）。
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(target_env = "musl"))]
 fn main() {}

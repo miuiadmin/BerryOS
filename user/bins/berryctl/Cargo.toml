@@ -33,7 +33,7 @@ berry-sys = { path = "../../berry-sys" }
 # 的单测构建里编不过，不门控的话整包连 lib 的宿主单测都建不起来。宿主上
 # `cargo nextest run --lib` 只建 lib 纯面（内核快照的走读与聚合、分位、JSON 转义，加 caps 与
 # forms 的六维分级与五形态输出——见 src/lib.rs）。
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(target_env = "musl")'.dependencies]
 berry-libc = { path = "../../berry-libc" }
 berry-psproto = { path = "../../berry-psproto" }
 
