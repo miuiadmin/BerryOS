@@ -1,16 +1,19 @@
 name: CI
 
-# 公开面 CI：GitHub 托管 runner 上从零装工具链，走与本地相同的 just 入口——
-# 外部克隆照本文件逐步复跑，即得同一结论。
+# 公开面 CI：GitHub 托管 runner 上从零装工具链（tools/hosted-ci-setup.sh），走与
+# 本地相同的 just 入口——外部克隆照本文件逐步复跑，即得同一结论。
 #
-#   arm64   just build → QEMU virt boot 冒烟（SMOKE_PHASES=boot，32 标记）
-#           → just build-release（release 链接守卫）
-#   x86_64  just build-x86 → QEMU 冒烟（7 标记）
+#   arm64          just build → QEMU virt boot 冒烟（SMOKE_PHASES=boot，32 标记）
+#                  → just run 启动探针 → just build-release（release 链接守卫）
+#   x86_64         just build-x86 → QEMU 冒烟（7 标记）
+#   supply-chain   cargo-deny：全部 workspace 的 licenses + advisories
+#
+# 宿主单元测试（just test-host）在 host-tests.yml：它要 macOS 宿主，各走各的历史。
 #
 # 宿主依赖与 README「Quick start」同一张表：QEMU >= 10、just、Python >= 3.11、
-# Node >= 18、Rust 钉版（rust-toolchain.toml）。QEMU 与 just 取 runner 预装
-# Homebrew 的 bottle；托管 runner 无 KVM，两路冒烟都跑 TCG——boot 帽
-# （SMOKE_DEADLINE_BOOT）只兜结构性挂死，不赌快。
+# Node >= 18、Rust 钉版（rust-toolchain.toml）。托管 runner 无 KVM，冒烟都跑
+# TCG——boot 帽（SMOKE_DEADLINE_BOOT）只兜结构性挂死，不赌快。
+# 第三方 action 一律钉提交号，行尾注释记对应的版本标签。
 
 on:
   push:
@@ -38,28 +41,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: 安装 QEMU >= 10 与 just（runner 预装 Homebrew 的 bottle）
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_INSTALL_CLEANUP: '1'
-          HOMEBREW_NO_ENV_HINTS: '1'
-        run: |
-          set -eu
-          BREW_BIN=/home/linuxbrew/.linuxbrew/bin
-          [ -x "$BREW_BIN/brew" ] || { echo "::error::Homebrew 不在 $BREW_BIN（runner 镜像变了？）"; exit 1; }
-          eval "$("$BREW_BIN/brew" shellenv)"
-          brew install qemu just
-          # 只把按名调用的三个二进制接进 PATH；brew 前缀整体不进 PATH
-          # （python3 / bash / cc 仍取系统件）。
-          for b in qemu-system-aarch64 qemu-system-x86_64 just; do
-            sudo ln -sfn "$(command -v "$b")" "/usr/local/bin/$b"
-          done
-          qemu-system-aarch64 --version | head -1
-          just --version
+      - name: 安装 QEMU >= 10 与 just
+        run: bash tools/hosted-ci-setup.sh
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           # 与仓根 rust-toolchain.toml 钉版同值；抬级时两处同步。
           toolchain: 1.97.0
@@ -80,12 +67,32 @@ jobs:
           SMOKE_KEEP_LOG: '1'
         run: just smoke
 
+      - name: just run 启动探针（README 首条命令）
+        # `just run` 是交互配方：串口出 boot 标记即算过。配方体用 bash 而非
+        # /bin/sh——Ubuntu 的 /bin/sh 是 dash，不认 set -o pipefail；这一步就是
+        # 那条路的回归面。
+        run: |
+          set -eu
+          just run < /dev/null > /tmp/run-probe.log 2>&1 &
+          for _ in $(seq 1 150); do
+            grep -qs 'BerryOS boot' out/logs/run-*.log 2>/dev/null && break
+            sleep 1
+          done
+          if ! grep -qs 'BerryOS boot' out/logs/run-*.log 2>/dev/null; then
+            echo "::error::just run 在 150s 内没有出 boot 标记"
+            cat /tmp/run-probe.log
+            exit 1
+          fi
+          pkill -TERM -f 'qemu-system-aarch64 -machine virt' 2>/dev/null || true
+          sleep 1
+          grep -h -m1 'BerryOS boot' out/logs/run-*.log
+
       - name: 构建 release（链接守卫）
         run: just build-release
 
       - name: 收串口日志
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: serial-logs-arm64
           retention-days: 14
@@ -100,26 +107,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: 安装 QEMU >= 10 与 just（runner 预装 Homebrew 的 bottle）
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_INSTALL_CLEANUP: '1'
-          HOMEBREW_NO_ENV_HINTS: '1'
-        run: |
-          set -eu
-          BREW_BIN=/home/linuxbrew/.linuxbrew/bin
-          [ -x "$BREW_BIN/brew" ] || { echo "::error::Homebrew 不在 $BREW_BIN（runner 镜像变了？）"; exit 1; }
-          eval "$("$BREW_BIN/brew" shellenv)"
-          brew install qemu just
-          for b in qemu-system-aarch64 qemu-system-x86_64 just; do
-            sudo ln -sfn "$(command -v "$b")" "/usr/local/bin/$b"
-          done
-          qemu-system-x86_64 --version | head -1
-          just --version
+      - name: 安装 QEMU >= 10 与 just
+        run: bash tools/hosted-ci-setup.sh
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.97.0
           targets: x86_64-unknown-none
@@ -137,10 +130,42 @@ jobs:
 
       - name: 收串口日志
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: serial-logs-x86_64
           retention-days: 14
           if-no-files-found: ignore
           path: |
             /tmp/berryos-*
+
+  supply-chain:
+    name: Dependency policy
+    if: github.repository == 'miuiadmin/BerryOS'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 安装 cargo-deny
+        run: bash tools/hosted-ci-setup.sh --cargo-deny
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.97.0
+          targets: aarch64-unknown-none,aarch64-unknown-linux-musl,x86_64-unknown-none
+
+      - name: cargo-deny（全部 workspace：licenses + advisories）
+        # 许可证白名单与公告策略单源 = 仓根 deny.toml。逐个 [workspace] 清单
+        # 检查（本仓是多 workspace），首红即计数，末尾汇总判红。
+        run: |
+          set -eu
+          fails=0
+          while IFS= read -r mf; do
+            echo "::group::cargo-deny ${mf}"
+            if ! cargo deny --config deny.toml --manifest-path "$mf" check licenses advisories; then
+              echo "::error file=${mf}::cargo-deny licenses/advisories FAILED（GPL 误入或 RustSec 命中——见 deny.toml）"
+              fails=$((fails + 1))
+            fi
+            echo "::endgroup::"
+          done < <(find . -name Cargo.toml -not -path './.git/*' -not -path '*/target/*' -not -path '*/cargo-target/*' -not -path './.target/*' | sort | while IFS= read -r f; do grep -q '\[workspace\]' "$f" && echo "$f"; done)
+          test "$fails" -eq 0
