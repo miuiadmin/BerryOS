@@ -102,14 +102,17 @@ jobs:
       contents: write
       actions: read
     steps:
+      # 本作业不 checkout：gh 从 GH_REPO 认仓，不从 git 目录猜（没猜到即红）。
       - name: 取回镜像产物
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: gh run download "$GITHUB_RUN_ID" --name berryos-image --dir .
 
       - name: 挂到 Release（不替人建 Release）
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           set -eu
