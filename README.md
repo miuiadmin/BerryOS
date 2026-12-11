@@ -25,7 +25,7 @@ At its core is **Meihe (莓核)**. Scheduling, memory, IPC, and capability enfor
 
 ## Quick start
 
-For the ARM64 QEMU path, install Git, `just`, `qemu-system-aarch64`, Python 3.11 or newer, and Rust through `rustup`. On macOS with Homebrew, `brew install qemu just python` supplies QEMU, `just`, and Python. The Rust version is pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
+For the ARM64 QEMU path, install Git, `just`, `qemu-system-aarch64`, Python 3.11 or newer, and Rust through `rustup`. On macOS with Homebrew, `brew install qemu just python bash` supplies QEMU, `just`, and Python; the recipes prefer Homebrew's bash 5 over the stock bash 3.2. The Rust version is pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
 
 ```sh
 git clone https://github.com/miuiadmin/BerryOS.git
@@ -36,14 +36,13 @@ just run
 
 `just run` boots Meihe to the QEMU serial console. To explore the guest shell and system services, run `just run-rootfs`.
 
-> Linux compatibility: both recipes currently require `/bin/sh` to support `set -o pipefail`. If `/bin/sh` points to `dash`, the recipes stop before launching QEMU.
-
 | Goal | Entry point |
 | --- | --- |
 | Check the local device tooling | `just berry doctor` — host diagnostics, not a boot test. |
 | Try the graphical desktop | [Berry CLI and device guide](tools/berry/README.md) — image, launcher, and desktop instructions. |
 | Check generated syscall ABI files | `just abi-check`. |
 | Write a `.bap` application | [Application development guide](docs/应用开发指南.md) and [Rust SDK source](user/berry-sdk/). |
+| Run the test suites | `just smoke` (QEMU boot assertions) and `just test-host` (host unit tests; needs `cargo-nextest`) — the same recipes CI runs. |
 
 ## Design and source
 
@@ -52,6 +51,10 @@ Most design documents are in Chinese. Start with the [syscall ABI](docs/系统�
 - `kernel/`, `mm/`, `sched/`, and `arch/`: kernel, memory management, scheduling, and architecture support.
 - `bootloader/`, `drivers/`, and `user/`: BerryBoot, user-space drivers, services, apps, and SDK crates.
 - `tools/`: build, test, packaging, and device tools.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the build, test, and pull-request workflow. To report a security issue, see [SECURITY.md](SECURITY.md).
 
 ## License
 

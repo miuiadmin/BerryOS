@@ -25,7 +25,7 @@ BerryOS 想回答一个问题：从腕上设备到桌面电脑，能否用同一
 
 ## 快速上手
 
-ARM64 / QEMU 路径需要 Git、`just`、`qemu-system-aarch64`、Python 3.11 或更新版本，以及通过 `rustup` 管理的 Rust。macOS 使用 Homebrew 时，可以用 `brew install qemu just python` 安装 QEMU、`just` 和 Python。Rust 版本由 [`rust-toolchain.toml`](rust-toolchain.toml) 固定。
+ARM64 / QEMU 路径需要 Git、`just`、`qemu-system-aarch64`、Python 3.11 或更新版本，以及通过 `rustup` 管理的 Rust。macOS 使用 Homebrew 时，可以用 `brew install qemu just python bash` 安装 QEMU、`just` 和 Python；配方优先使用 Homebrew 的 bash 5，而不是系统自带的 bash 3.2。Rust 版本由 [`rust-toolchain.toml`](rust-toolchain.toml) 固定。
 
 ```sh
 git clone https://github.com/miuiadmin/BerryOS.git
@@ -36,14 +36,13 @@ just run
 
 `just run` 启动莓核，进入 QEMU 串口控制台。想进一步体验来宾命令行和系统服务，运行 `just run-rootfs`。
 
-> Linux 兼容性：这两条配方目前要求 `/bin/sh` 支持 `set -o pipefail`。如果 `/bin/sh` 指向 `dash`，配方会在启动 QEMU 前停止。
-
 | 想做什么 | 入口 |
 | --- | --- |
 | 检查本机设备工具 | `just berry doctor`，用于宿主环境诊断，不是启动测试。 |
 | 体验图形桌面 | [Berry CLI 与设备指南](tools/berry/README.md)，包含镜像、启动器和桌面说明。 |
 | 检查系统调用 ABI 生成件 | `just abi-check`。 |
 | 开发 `.bap` 应用 | [应用开发指南](docs/应用开发指南.md)和 [Rust SDK 源码](user/berry-sdk/)。 |
+| 跑测试 | `just smoke`（QEMU 启动断言）与 `just test-host`（宿主单元测试，需要 `cargo-nextest`），与 CI 是同一批配方。 |
 
 ## 设计与源码
 
@@ -52,6 +51,10 @@ just run
 - `kernel/`、`mm/`、`sched/`、`arch/`：内核、内存管理、调度和架构支持。
 - `bootloader/`、`drivers/`、`user/`：BerryBoot、用户态驱动、系统服务、应用和 SDK。
 - `tools/`：构建、测试、打包和设备工具。
+
+## 参与贡献
+
+构建、测试与提交流程见[贡献指南](CONTRIBUTING.md)（英文）。报告安全问题请看 [SECURITY.md](SECURITY.md)。
 
 ## 许可证
 
