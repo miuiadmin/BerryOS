@@ -1384,19 +1384,29 @@ pub extern "C" fn berry_clock_read(clock_id: u32, out: *mut Time) -> Status {
 /// 页无效（旧页/未就绪）→ `None`（调用方回落 syscall）。
 #[inline]
 fn vdso_monotonic_ns() -> Option<Time> {
-    // SAFETY: 页由内核 boot 期映射（一体构建契约，见 berry_clock_read 注），
-    // 只读 16B 头 + 非对齐宽容（volatile 防 LLVM 假定重读合并）。
-    let head: [u8; 16] = unsafe { core::ptr::read_volatile(berry_vdsoface::VDSO_VA as *const [u8; 16]) };
-    if !berry_vdsoface::page_ready(head) {
+    // 非 aarch64（x86_64 host 测试面）：没有 CNTVCT_EL0 可读、页也不在——快路径
+    // 整体不在，走「页未就绪」同一出口回落 syscall。`mrs` 不按架构裁掉的话，
+    // host 测试面在 x86_64 宿主上编译即红（invalid instruction mnemonic）。
+    #[cfg(not(target_arch = "aarch64"))]
+    {
         return None;
     }
-    let freq = u64::from_le_bytes([
-        head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
-    ]);
-    let ticks: u64;
-    // SAFETY: 只读计数器（EL0VCTEN 门自 kernel timer::init 已开）。
-    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nostack, preserves_flags)) };
-    berry_vdsoface::ticks_to_ns(ticks, freq)
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: 页由内核 boot 期映射（一体构建契约，见 berry_clock_read 注），
+        // 只读 16B 头 + 非对齐宽容（volatile 防 LLVM 假定重读合并）。
+        let head: [u8; 16] = unsafe { core::ptr::read_volatile(berry_vdsoface::VDSO_VA as *const [u8; 16]) };
+        if !berry_vdsoface::page_ready(head) {
+            return None;
+        }
+        let freq = u64::from_le_bytes([
+            head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
+        ]);
+        let ticks: u64;
+        // SAFETY: 只读计数器（EL0VCTEN 门自 kernel timer::init 已开）。
+        unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nostack, preserves_flags)) };
+        berry_vdsoface::ticks_to_ns(ticks, freq)
+    }
 }
 
 // —— 信号（A7-4 段②，协同式用户态投递——libc `signal.rs` 消费）——

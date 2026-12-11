@@ -1227,6 +1227,7 @@ fn final_boot(
     }
     // 跳：x0 = handoff PA、x1..x3 = 0（对齐 QEMU `-kernel` 入场寄存器
     // 形态）；entry 永不返回（内核自设 SP——boot asm 链接栈）。
+    #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!(
             "br {target}",
@@ -1237,6 +1238,11 @@ fn final_boot(
             target = in(reg) bo.entry,
         );
     }
+    // 非 aarch64（host 测试面）：没有可跳的内核入口——这一跳在测试构建里裁掉，
+    // 落到下面的不归循环（本函数在 host 测试里不可达，要的只是编译面能过；
+    // x0..x3 寄存器名在别的架构上是 unknown register）。
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (hpa, bo.entry);
     // br 不归；防御兜底（不可达）——EBS 后无路可退，挂死优于错跑。
     loop {}
 }
