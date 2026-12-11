@@ -1,11 +1,14 @@
 name: sdk-publish
 
-# SDK crate 发布链（SDK-02 拍板①，2026-11-01）。
+# SDK crate 发布链（SDK-02 拍板①，2026-11-01）。发布面 = 九个入口 crate 在仓内的路径
+# 依赖闭包（2026-12-11 实跑补齐：手写清单九件缺了 berry-telface，而它牵着内核面的一串——
+# 现按 cargo metadata 现算，清单不再手抄）。
+
 #
 # 两种跑法（workflow_dispatch 的 dry_run 输入）：
 #   - dry_run=true（默认）：cargo publish --dry-run 全链（打包 + verification
-#     build，停在 upload）——发布性守卫，随时可跑。fsclient/libc 两依赖件的
-#     dry-run 需叶子先上册（registry 解析），上册前这两步降级为 warning。
+#     build，停在 upload）——发布性守卫，随时可跑。依赖件的 dry-run 需它的路径
+#     依赖先上册（registry 解析），上册前降级为 warning。
 #   - dry_run=false：**真发布**。令牌经 crates.io Trusted Publishing（RFC 3691）
 #     取：官方 action rust-lang/crates-io-auth-action 用本作业的 OIDC ID token
 #     换一枚临时令牌，作业结束时自动吊销——仓里不放长期令牌。启用前置两件：
@@ -55,32 +58,84 @@ jobs:
         if: ${{ github.event.inputs.dry_run != 'true' }}
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
-      # 发布序 = 依赖序（叶子在前）。dry-run：七叶子严格（真守卫）；两依赖件
-      # 上册前降级 warning（结构性不可验，真发布序内自验）。部分成功重跑语义
-      # （already exists 跳过 / index 传播等 30–60s 重试）见指南 §9.1。
-      - name: 发布链（依赖序九连）
+      # 发布面 = 九个入口 crate 在仓内的路径依赖闭包，按 cargo metadata 现算、拓扑序
+      # （叶子在前）——清单不再手抄：2026-12-11 实跑发现手写清单缺了 berry-telface（而
+      # 它自己又牵着内核面的一串 crate）。顺序错了打包期就 "no matching package"。
+      # dry-run：无路径依赖的叶子严格（真守卫）；依赖件在它的路径依赖上册前报
+      # no matching package 属预期，降级 warning。真发布：每发一件，等 sparse index
+      # 收录本版本再发下一件（秒级到分钟级，上限 5 分钟）。
+      - name: 发布面（路径依赖闭包，拓扑序）
+        id: closure
+        run: |
+          set -eu
+          python3 - <<'PYC' > "$RUNNER_TEMP/publish-order.txt"
+          import json, subprocess
+          roots = ["berry-vdsoface", "berry-sys", "berry-tls", "berry-netdproto", "berry-fsproto",
+                   "berry-mmap", "berry-signal", "berry-lifecycle", "berry-strmem", "berry-fsclient", "berry-libc"]
+          pk = {}
+          for ws in ("Cargo.toml", "user/Cargo.toml"):
+              out = subprocess.run(["cargo", "metadata", "--format-version", "1", "--no-deps", "--manifest-path", ws],
+                                   capture_output=True, text=True, check=True).stdout
+              for p in json.loads(out)["packages"]:
+                  pk[p["name"]] = p
+          order, seen, stack = [], set(), set()
+          def visit(n):
+              if n in seen:
+                  return
+              if n in stack:
+                  raise SystemExit("依赖成环：" + n)
+              if n not in pk:
+                  raise SystemExit("两个工作区里都找不到清单：" + n)
+              stack.add(n)
+              for d in sorted(pk[n]["dependencies"], key=lambda d: d["name"]):
+                  if d.get("path"):
+                      visit(d["name"])
+              stack.discard(n)
+              seen.add(n)
+              order.append(n)
+          for r in roots:
+              visit(r)
+          for n in order:
+              p = pk[n]
+              leaf = "leaf" if not any(d.get("path") for d in p["dependencies"]) else "dep"
+              print(n, p["manifest_path"].rsplit("/", 1)[0], leaf)
+          PYC
+          echo "发布面共 $(wc -l < "$RUNNER_TEMP/publish-order.txt" | tr -d ' ') 件："
+          awk '{printf "  %s%s\n", $1, ($3 == "leaf" ? "" : "  (依赖件)")}' "$RUNNER_TEMP/publish-order.txt"
+
+      - name: 发布链（依赖序）
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
-          set -e
-          cd user
-          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
-            for c in berry-vdsoface berry-sys berry-tls berry-netdproto berry-fsproto berry-mmap berry-signal; do
-              echo "::group::cargo publish --dry-run -p $c"
-              cargo publish --dry-run -p "$c"
-              echo "::endgroup::"
-            done
-            for c in berry-fsclient berry-libc; do
-              echo "::group::cargo publish --dry-run -p $c"
-              if ! cargo publish --dry-run -p "$c"; then
-                echo "::warning::$c dry-run 未过——若报 no matching package named berry-* 属预期（叶子未上册，registry 不可解析）；真发布序内自验。"
+          set -eu
+          dry="${{ github.event.inputs.dry_run }}"
+          while read -r c dir kind; do
+            echo "::group::cargo publish -p $c (dry_run=$dry, $kind)"
+            if [ "$dry" = "true" ]; then
+              if out=$(cargo publish --dry-run --manifest-path "$dir/Cargo.toml" -p "$c" 2>&1); then
+                printf '%s\n' "$out" | grep -v -E '^\s*$' | tail -4
+              elif [ "$kind" = dep ] && grep -q 'no matching package named `berry-' <<< "$out"; then
+                echo "::warning::$c dry-run 未过——它依赖的 berry-* 尚未在册（registry 不可解析），属预期；真发布序内自验。"
+              else
+                printf '%s\n' "$out"
+                echo "::error::$c dry-run 未过（打包或 verification build 失败）"
+                exit 1
               fi
-              echo "::endgroup::"
-            done
-          else
-            for c in berry-vdsoface berry-sys berry-tls berry-netdproto berry-fsproto berry-mmap berry-signal berry-fsclient berry-libc; do
-              echo "::group::cargo publish -p $c"
-              cargo publish -p "$c"
-              echo "::endgroup::"
-            done
-          fi
+            else
+              cargo publish --manifest-path "$dir/Cargo.toml" -p "$c"
+              ver=$(cargo metadata --format-version 1 --no-deps --manifest-path "$dir/Cargo.toml" \
+                | python3 -c 'import json,sys; print([p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]==sys.argv[1]][0])' "$c")
+              idx="https://index.crates.io/${c:0:2}/${c:2:2}/${c}"
+              i=0
+              until grep -q "\"vers\":\"$ver\"" < <(curl -fsSL "$idx"); do
+                i=$((i + 1))
+                if [ "$i" -gt 20 ]; then
+                  echo "::error::$c v$ver 在 5 分钟内没有进 sparse index——后面的件解析不到它，停在这里。"
+                  exit 1
+                fi
+                sleep 15
+              done
+              echo "$c v$ver 已进 sparse index"
+            fi
+            echo "::endgroup::"
+          done < "$RUNNER_TEMP/publish-order.txt"
