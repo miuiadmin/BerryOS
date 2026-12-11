@@ -65,6 +65,34 @@ fn run_rust(args: &[&str], frozen_env: Option<&str>) -> (i32, String, String) {
     )
 }
 
+/// 把输出里的绝对路径词元统一成 canonicalize 之后的写法。被测 bin 与 bash oracle
+/// 各按自己的办法找仓根——克隆落在符号链接路径下（macOS 的 /tmp 即是）时一个吐
+/// 别名、一个吐真实路径，词面上就「不等」。两边都先归一，再剥仓根段。
+fn canon_paths(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' {
+            let mut j = i + 1;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b"._/@+~-".contains(&b[j])) {
+                j += 1;
+            }
+            let tok = &s[i..j];
+            match std::fs::canonicalize(tok) {
+                Ok(c) => out.push_str(&c.to_string_lossy()),
+                Err(_) => out.push_str(tok),
+            }
+            i = j;
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// 剥仓根段（canonicalize 前缀浮动——对拍只比词面尾部）。
 fn strip_repo(s: &str, repo: &str) -> String {
     s.replace(&format!("{repo}/"), "")
@@ -80,17 +108,17 @@ fn assert_parity(label: &str, args: &[&str], frozen_env: Option<&str>) {
     let (rrc, rout, rerr) = run_rust(args, frozen_env);
     assert_eq!(brc, rrc, "{label}：退码不等\nbash={brc} rust={rrc}");
     assert_eq!(
-        strip_repo(&bout, &repo),
-        strip_repo(&rout, &repo),
+        strip_repo(&canon_paths(&bout), &repo),
+        strip_repo(&canon_paths(&rout), &repo),
         "{label}：stdout 不等\nbash 专属段：{:?}\nrust 专属段：{:?}",
-        strip_repo(&bout, &repo),
-        strip_repo(&rout, &repo)
+        strip_repo(&canon_paths(&bout), &repo),
+        strip_repo(&canon_paths(&rout), &repo)
     );
     // 二十二刀起 dry/T2/selftest 臂均零让位——stderr 直接全等（让位行
     // 若再现即红：二十五刀起 `--image` 非 dry 臂亦已换轨，三让位臂清零）。
     assert_eq!(
-        strip_repo(&berr, &repo),
-        strip_repo(&rerr, &repo),
+        strip_repo(&canon_paths(&berr), &repo),
+        strip_repo(&canon_paths(&rerr), &repo),
         "{label}：stderr 不等"
     );
 }
