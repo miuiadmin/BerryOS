@@ -97,7 +97,11 @@ fn read_touch_does_not_write_readonly_page() {
     const PROT_READ: c_int = 1;
     const PROT_WRITE: c_int = 2;
     const MAP_PRIVATE: c_int = 0x02;
+    // MAP_ANON 按宿主取值：macOS 是 0x1000，Linux 是 0x20（MAP_ANONYMOUS）。
+    #[cfg(target_os = "macos")]
     const MAP_ANON: c_int = 0x1000;
+    #[cfg(not(target_os = "macos"))]
+    const MAP_ANON: c_int = 0x20;
     // SAFETY: 纯 libc 调用，实参即常量与下面自映的两页。
     unsafe {
         let base = mmap(std::ptr::null_mut(), 2 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -147,7 +151,11 @@ fn prefault_read_reaches_second_page_child() {
     const PROT_READ: c_int = 1;
     const PROT_WRITE: c_int = 2;
     const MAP_PRIVATE: c_int = 0x02;
+    // MAP_ANON 按宿主取值：macOS 是 0x1000，Linux 是 0x20（MAP_ANONYMOUS）。
+    #[cfg(target_os = "macos")]
     const MAP_ANON: c_int = 0x1000;
+    #[cfg(not(target_os = "macos"))]
+    const MAP_ANON: c_int = 0x20;
     extern "C" {
         fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
         fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
@@ -155,7 +163,12 @@ fn prefault_read_reaches_second_page_child() {
     }
     // SAFETY: 纯 libc 调用，实参即常量与本进程自映的三页。
     unsafe {
-        let ps = sysconf(29) as usize; // _SC_PAGESIZE
+        // _SC_PAGESIZE 的编号按宿主取值：macOS 是 29，Linux 是 30（29 在 glibc 上是
+        // _SC_VERSION，读回来是 200809）。
+        #[cfg(target_os = "macos")]
+        let ps = sysconf(29) as usize;
+        #[cfg(not(target_os = "macos"))]
+        let ps = sysconf(30) as usize;
         assert!(ps >= 4096 && ps.is_power_of_two(), "宿主页大小 {ps}");
         let base = mmap(std::ptr::null_mut(), 3 * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         assert!(!base.is_null(), "mmap 失败");

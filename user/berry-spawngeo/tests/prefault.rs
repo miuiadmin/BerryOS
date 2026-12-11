@@ -121,8 +121,17 @@ fn prefault_touch_reaches_second_page_child() {
     const PROT_READ: c_int = 1;
     const PROT_WRITE: c_int = 2;
     const MAP_PRIVATE: c_int = 0x02;
+    // 这两个常量按宿主取值：macOS 的 MAP_ANON 是 0x1000、_SC_PAGESIZE 编号 29；
+    // Linux 两样都不同（MAP_ANONYMOUS = 0x20、_SC_PAGESIZE = 30——29 在 glibc 上是
+    // _SC_VERSION，读回来是 200809，页大小断言当场红）。
+    #[cfg(target_os = "macos")]
     const MAP_ANON: c_int = 0x1000;
+    #[cfg(not(target_os = "macos"))]
+    const MAP_ANON: c_int = 0x20;
+    #[cfg(target_os = "macos")]
     const _SC_PAGESIZE: c_int = 29;
+    #[cfg(not(target_os = "macos"))]
+    const _SC_PAGESIZE: c_int = 30;
     extern "C" {
         fn mmap(
             addr: *mut c_void,
