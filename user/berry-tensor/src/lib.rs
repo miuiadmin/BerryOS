@@ -200,7 +200,10 @@ pub fn matvec_q4_q8(
 /// `x > 0` 由调用域保证）。
 fn inv_sqrt(x: f32) -> f32 {
     let half = 0.5 * x;
-    let mut y = f32::from_bits(0x5f37_59df - (x.to_bits() >> 1));
+    // 魔数减法用 wrapping：x > 0 时永不回绕，结果逐位不变。空行经均值得到的是
+    // NaN——x86 宿主的默认 NaN 带符号位（0xFFC00000 >> 1 大于魔数），普通减法
+    // 在 debug 构建里直接 panic（2026-12-11 Linux 宿主首跑实抓）。
+    let mut y = f32::from_bits(0x5f37_59dfu32.wrapping_sub(x.to_bits() >> 1));
     y *= 1.5 - half * y * y;
     y *= 1.5 - half * y * y;
     y *= 1.5 - half * y * y;
@@ -213,6 +216,10 @@ fn inv_sqrt(x: f32) -> f32 {
 pub fn rmsnorm(x: &[f32], w: &[f32], out: &mut [f32], eps: f32) {
     assert_eq!(x.len(), w.len(), "rmsnorm x/w 长度失配：{} vs {}", x.len(), w.len());
     assert_eq!(x.len(), out.len(), "rmsnorm x/out 长度失配：{} vs {}", x.len(), out.len());
+    // 空向量：均值无定义（0/0 = NaN），不写。
+    if x.is_empty() {
+        return;
+    }
     let mut ss = 0f32;
     for v in x {
         ss += v * v;
