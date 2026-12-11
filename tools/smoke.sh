@@ -530,10 +530,14 @@ assert_marker() {
   fi
 }
 
-# 内存可调（同码自一致门的 128M/256M 两腿走这里）：SMOKE_MEM 未设即 128M，
-# 行为不变。只开 boot 相这一处——后续各相的内存随相定，不归本旋钮。
+# 内存、CPU 型与核数可调：SMOKE_MEM 未设即 128M（同码自一致门的 128M/256M 两腿
+# 走这里），SMOKE_CPU 未设即 cortex-a72，SMOKE_SMP 未设即单核——三者都不设时
+# 行为不变。只开 boot 相这一处——后续各相的内存与拓扑随相定，不归这几个旋钮。
+SMP_ARGS=""
+[ -n "${SMOKE_SMP:-}" ] && SMP_ARGS="-smp ${SMOKE_SMP}"
 echo "smoke: QEMU 启动（${KERNEL}）"
-"$QEMU" -machine virt -cpu cortex-a72 -m "${SMOKE_MEM:-128M}" -nographic -kernel "$KERNEL" \
+# shellcheck disable=SC2086
+"$QEMU" -machine virt -cpu "${SMOKE_CPU:-cortex-a72}" ${SMP_ARGS} -m "${SMOKE_MEM:-128M}" -nographic -kernel "$KERNEL" \
   < /dev/null > "$LOG" 2>&1 &
 QEMU_PID=$!
 
