@@ -2,6 +2,9 @@
 
 **简体中文** | [English](README.md)
 
+[![CI](https://github.com/miuiadmin/BerryOS/actions/workflows/public-ci.yml/badge.svg)](https://github.com/miuiadmin/BerryOS/actions/workflows/public-ci.yml)
+[![Release](https://img.shields.io/github/v/tag/miuiadmin/BerryOS?label=release&sort=semver)](https://github.com/miuiadmin/BerryOS/releases)
+
 **为下一代个人计算打造的 Rust 微内核操作系统。**
 
 BerryOS 想回答一个问题：从腕上设备到桌面电脑，能否用同一套系统架构，把能效、安全隔离和智能调度从一开始就做进去？项目从资源约束更严苛的 ARM64 设备形态起步，以可穿戴、移动设备和桌面为长期方向。

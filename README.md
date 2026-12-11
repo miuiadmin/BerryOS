@@ -2,6 +2,9 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
+[![CI](https://github.com/miuiadmin/BerryOS/actions/workflows/public-ci.yml/badge.svg)](https://github.com/miuiadmin/BerryOS/actions/workflows/public-ci.yml)
+[![Release](https://img.shields.io/github/v/tag/miuiadmin/BerryOS?label=release&sort=semver)](https://github.com/miuiadmin/BerryOS/releases)
+
 **A Rust microkernel OS for the next generation of personal computing.**
 
 BerryOS asks whether one system architecture can make energy efficiency, isolation, and intelligent scheduling work together, from the wrist to the desktop. It starts with resource-constrained ARM64 systems, with wearables, mobile devices, and desktops as long-term directions.
