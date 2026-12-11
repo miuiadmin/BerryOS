@@ -122,12 +122,49 @@ fn norm_lineno(s: &str) -> String {
         "is a directory",
     ];
 
+    /// ④ 任意单 token 前缀词形（`environment: line 4: cmd: command not found`——Linux
+    /// bash 5.2 在 `-c` 脚本的函数体内 eval 缺席命令时的报错前缀，2026-12-11 Linux
+    /// 宿主首跑实抓）。前缀词本就非对拍面：凡 `<token>: line N: ` / `<token>: 行 N: `
+    /// 且后面是 bash 本体报错文案有限集之一的，一并归一。token 不含空白。
+    fn find_word_src(l: &str) -> Option<(usize, usize)> {
+        for key in [": line ", ": 行 "] {
+            let mut from = 0;
+            while let Some(i) = l[from..].find(key).map(|i| i + from) {
+                let after = &l[i + key.len()..];
+                let d = after.chars().take_while(|c| c.is_ascii_digit()).count();
+                if d == 0 || !after[d..].starts_with(": ") {
+                    from = i + key.len();
+                    continue;
+                }
+                // 回溯到 token 词首：非空白、非冒号的连续串。
+                let bytes = l.as_bytes();
+                let mut st = i;
+                while st > 0 {
+                    let c = bytes[st - 1];
+                    // 空白、冒号与任何非 ASCII 字节（中文文案）都算词界——shell 名与路径是 ASCII。
+                    if c == b' ' || c == b'\t' || c == b':' || !c.is_ascii() {
+                        break;
+                    }
+                    st -= 1;
+                }
+                if st < i && l[st..i].chars().count() <= 64 {
+                    let rest = &after[d + 2..]; // 跳过行号与其后的 `: `
+                    if BASH_ERR.iter().any(|e| rest.contains(e)) {
+                        return Some((st, i - st));
+                    }
+                }
+                from = i + key.len();
+            }
+        }
+        None
+    }
+
     // 保留尾随换行（`lines()` 剥之——非 bash 行须恒等透传，parity 钉板带 `\n`）。
     let trailing_nl = if s.ends_with('\n') { "\n" } else { "" };
     let body = s
         .lines()
         .map(|l| {
-            let src = find_script_src(l).or_else(|| find_src(l));
+            let src = find_script_src(l).or_else(|| find_src(l)).or_else(|| find_word_src(l));
             let Some((st, wl)) = src else { return l.to_string() };
             let after = &l[st + wl + 2..]; // 跳过 `<src>: `
             let head = &l[..st];
@@ -174,6 +211,13 @@ fn norm_lineno_both_locales() {
     assert_eq!(norm_lineno("plain"), "plain");
     // 前缀非 bash 源（含空格的自由文案）不归一。
     assert_eq!(norm_lineno("some note: command not found in docs"), "some note: command not found in docs");
+    // 形④：Linux bash 5.2 函数体内 eval 缺席命令的前缀词形；前有腿名文案也命中。
+    assert_eq!(
+        norm_lineno("bcts: selftest 腿红：缺席命令腿（期望 rc=0 实得 rc=127）：environment: line 4: x: command not found \n"),
+        "bcts: selftest 腿红：缺席命令腿（期望 rc=0 实得 rc=127）：bash: line #: x: command not found \n"
+    );
+    // token 后面不是 bash 本体文案的不归一。
+    assert_eq!(norm_lineno("qemu: line 3: started"), "qemu: line 3: started");
 }
 
 /// oracle 真跑：真源 leg() 体 + 单腿——(rc, stdout, stderr)。

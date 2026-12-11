@@ -94,10 +94,14 @@ fn run_oracle(mode: &str, tsv: &str) -> (String, String) {
     let tmp = common::claim_dir("t2echo");
     std::fs::write(tmp.join("entries-t2.tsv"), tsv).unwrap();
     let list_path = tmp.join("entries-t2.tsv").to_string_lossy().to_string();
+    // 真源自带 `export LC_ALL=C`（bcts-run.sh:91 语区钉）；提取出来的 awk 段要在同一枚
+    // 钉下跑：gawk/mawk 在 UTF-8 语区按字符补 `%-18s`，而镜像与 macOS onetrue awk 一样
+    // 按字节补——2026-12-11 Linux 宿主首跑实抓（cjk_pad 腿）。
     let out = Command::new("bash")
         .arg("-c")
         .arg(oracle_script(tmp.to_str().unwrap(), mode))
         .current_dir(&tmp)
+        .env("LC_ALL", "C")
         .output()
         .expect("bash 启动失败");
     let _ = std::fs::remove_dir_all(&tmp);

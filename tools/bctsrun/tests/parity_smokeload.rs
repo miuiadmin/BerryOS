@@ -248,8 +248,10 @@ fn parity_smokeload_interleaved_and_empty_path_line() {
     // 空路径行 → `cat ""` 真源行为：stderr 报 ENOENT 但**继续**（while 循环
     // 体尾命令非 set -e 面，循环照走）。断言该 stderr 形态而非空——真源
     // 行为如实镜像，镜像侧 count/corpus 面不受 stderr 影响。
+    // cat 的 ENOENT 文案按宿主：macOS 是「cat: : No such file or directory」，GNU coreutils
+    // 是「cat: '': No such file or directory」——断 cat 报 ENOENT，不断引号写法。
     assert!(
-        stderr.contains("cat: : No such file or directory"),
+        stderr.contains("cat:") && stderr.contains("No such file or directory"),
         "空路径行 cat ENOENT 形未现：{stderr}"
     );
     let (n, corpus) = mirror(&_rw, &_real, &logs);

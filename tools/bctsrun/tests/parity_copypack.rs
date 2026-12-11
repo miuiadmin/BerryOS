@@ -230,7 +230,12 @@ fn parity_copypack_empty_line_numbered_but_cp_fails() {
     let list = "/w/s1.log\n\n/w/s3.log\n";
     let (names, stderr, i_val) = run_oracle(list, &srcs);
     assert_eq!(names, vec!["boot-01.log", "boot-03.log"], "空行笔 cp 失败不落产物");
-    assert!(stderr.contains("cp: : No such file or directory"), "cp ENOENT 未现：{stderr}");
+    // cp 的 ENOENT 文案按宿主：macOS 是「cp: : No such file or directory」，GNU coreutils
+    // 是「cp: cannot stat '': No such file or directory」。断的是 cp 对空源报 ENOENT 这件事。
+    assert!(
+        stderr.contains("cp: : No such file or directory") || stderr.contains("cp: cannot stat ''"),
+        "cp ENOENT 未现：{stderr}"
+    );
     assert_eq!(i_val, 3, "i 照增（空行占编号）");
     assert_eq!(mirror_names(list, &srcs), names);
     // cleanup 面：空行照列（rm -f "" 静默）。
