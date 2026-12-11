@@ -131,6 +131,29 @@ pub fn io_strerror(e: &std::io::Error) -> String {
     }
 }
 
+/// cp 失败行按宿主取形。macOS（BSD cp）是 `cp: <src>: <strerror>`；GNU coreutils
+/// 按 errno 分形——ENOENT `cannot stat '<src>'`、EACCES `cannot open '<src>'`、
+/// EISDIR `-r not specified; omitting directory '<src>'`，源名带单引号。对拍面是
+/// stderr 逐行全等，写死 BSD 形在 Linux 宿主上必红（2026-12-11 Linux 宿主首跑
+/// 实抓，parity_pipeline 的 cat ENOENT 继续腿）。
+fn cp_err_line(src: &str, e: &std::io::Error) -> String {
+    let why = io_strerror(e);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = e.raw_os_error();
+        format!("cp: {src}: {why}")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        match e.raw_os_error() {
+            Some(2) => format!("cp: cannot stat '{src}': {why}"),
+            Some(13) => format!("cp: cannot open '{src}': {why}"),
+            Some(21) => format!("cp: -r not specified; omitting directory '{src}'"),
+            _ => format!("cp: '{src}': {why}"),
+        }
+    }
+}
+
 /// 结果目录路径词面拼接（bash `"${TMPDIR:-/tmp}/berryos-bcts-result.X"`）：
 /// 字符串拼接而非 `Path::join`——join 吃 base 尾斜杠，TMPDIR 带尾 `/`
 /// （macOS just/cargo 环境 `…/T/`）时与 bash 双斜杠形不同源（结果包内
@@ -157,7 +180,7 @@ pub fn run_pack(inp: &PackInput) -> PackOutcome {
     let mut cp_errs: Vec<String> = Vec::new();
     for p in &plans {
         if let Err(e) = std::fs::copy(&p.src, logs_dir.join(&p.dest)) {
-            cp_errs.push(format!("cp: {}: {}", p.src, io_strerror(&e)));
+            cp_errs.push(cp_err_line(&p.src, &e));
         }
     }
 
