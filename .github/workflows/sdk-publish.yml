@@ -1,23 +1,22 @@
 name: sdk-publish
 
-# SDK 八 crate 发布链（SDK-02 拍板①，2026-11-01）。
+# SDK crate 发布链（SDK-02 拍板①，2026-11-01）。
 #
-# 现状 = **休眠骨架**：
-#   - dry_run=true（默认）：六叶子 cargo publish --dry-run 全链（打包 +
-#     verification build，停在 upload）——今天起即可用，作发布性守卫。
-#     fsclient/libc 两依赖件的 dry-run 需叶子先上册（registry 解析），上册
-#     前该两步降级为 warning；八件全上册后全绿。
-#   - dry_run=false：**真发布**——被「OIDC 交换」占位步锁死（exit 1），防
-#     误触发。启用前置三件：
-#     ① 八 crate 首版已按 docs/应用开发指南.md §9.1 手动 publish（Trusted
+# 两种跑法（workflow_dispatch 的 dry_run 输入）：
+#   - dry_run=true（默认）：cargo publish --dry-run 全链（打包 + verification
+#     build，停在 upload）——发布性守卫，随时可跑。fsclient/libc 两依赖件的
+#     dry-run 需叶子先上册（registry 解析），上册前这两步降级为 warning。
+#   - dry_run=false：**真发布**。令牌经 crates.io Trusted Publishing（RFC 3691）
+#     取：官方 action rust-lang/crates-io-auth-action 用本作业的 OIDC ID token
+#     换一枚临时令牌，作业结束时自动吊销——仓里不放长期令牌。启用前置两件：
+#     ① 各 crate 首版已按 docs/应用开发指南.md §9.1 手动 publish（Trusted
 #       Publisher 只能在 crate 在册后于 crates.io UI 配置）；
 #     ② crates.io 每个 crate → Settings → Trusted Publishing 配
 #       owner=miuiadmin repo=BerryOS workflow=sdk-publish.yml
 #       environment=publish（environment 名与本文件 job 的 environment 字段
-#       必须一致——缺 environment 字段的绑定对不上带 environment 的 job）；
-#     ③ 按 crates.io 当时文档把「OIDC 交换」步替换为官方交换方式（RFC 3691
-#       示例 action rust-lang/crates-io-auth-action 官方标注「当前不存在」，
-#       故本步为文档化占位而非可用实现）。
+#       必须一致——缺 environment 字段的绑定对不上带 environment 的 job）。
+#     没配好时真发布会红在令牌交换或 upload（loud），不会半推半就。
+# 第三方 action 钉提交号，行尾注释记对应的版本标签。
 
 on:
   workflow_dispatch:
@@ -41,9 +40,9 @@ jobs:
     timeout-minutes: 30
     environment: publish
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           # 与仓根 rust-toolchain.toml 钉版同值；verification build 对
           # aarch64-unknown-none（根 .cargo/config.toml 锁 build.target 跨
@@ -51,17 +50,17 @@ jobs:
           toolchain: 1.97.0
           targets: aarch64-unknown-none
 
-      - name: OIDC 交换（占位——首版手动发布 + crates.io UI 绑定后替换本步）
+      - name: OIDC 交换（crates.io Trusted Publishing——临时令牌，作业结束自动吊销）
+        id: auth
         if: ${{ github.event.inputs.dry_run != 'true' }}
-        run: |
-          echo "::error::Trusted Publishing 交换步为文档化占位（RFC 3691 示例 action 未发布）。"
-          echo "::error::首版按 docs/应用开发指南.md §9.1 手动发布；UI 绑定后按 crates.io 当时文档替换本步。"
-          exit 1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
-      # 发布序 = 依赖序（叶子在前）。dry-run：六叶子严格（真守卫）；两依赖件
+      # 发布序 = 依赖序（叶子在前）。dry-run：七叶子严格（真守卫）；两依赖件
       # 上册前降级 warning（结构性不可验，真发布序内自验）。部分成功重跑语义
       # （already exists 跳过 / index 传播等 30–60s 重试）见指南 §9.1。
       - name: 发布链（依赖序九连）
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           set -e
           cd user
