@@ -4,11 +4,13 @@ name: CI
 # 本地相同的 just 入口——外部克隆照本文件逐步复跑，即得同一结论。
 #
 #   arm64          just build → QEMU virt boot 冒烟（SMOKE_PHASES=boot，32 标记）
-#                  → just run 启动探针 → just build-release（release 链接守卫）
+#                  → just run 启动探针 → 启动矩阵（256M / cortex-a53 / 双核各启一次）
+#                  → just build-release（release 链接守卫）
 #   x86_64         just build-x86 → QEMU 冒烟（7 标记）
 #   supply-chain   cargo-deny：全部 workspace 的 licenses + advisories
 #
-# 宿主单元测试（just test-host）在 host-tests.yml：它要 macOS 宿主，各走各的历史。
+# 宿主单元测试（just test-host）在 host-tests.yml：比「能构建、能启动」慢得多，
+# 各走各的历史。
 #
 # 宿主依赖与 README「Quick start」同一张表：QEMU >= 10、just、Python >= 3.11、
 # Node >= 18、Rust 钉版（rust-toolchain.toml）。托管 runner 无 KVM，冒烟都跑
@@ -58,6 +60,27 @@ jobs:
       - name: 磁盘余量
         run: df -h / | tail -1
 
+      # cargo 产物缓存（外部依赖部分）：rust-cache 会剔掉工作区自身 crate 的产物——本仓
+      # 几乎全是路径依赖，所以省下的只是外部依赖那一截（彩排读数约 1 分钟）。不把本仓
+      # 产物也原样存：checkout 给所有源码换新 mtime，cargo 会把它们全判陈旧、照样重编，
+      # 白付一次还原。键随各工作区 Cargo.lock、工具链与目标三元组走；与 Release 的镜像
+      # 作业共用一份（shared-key），谁后完成谁存。
+      - name: 缓存 cargo 产物
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-build
+          workspaces: |
+            . -> target
+            user -> user/cargo-target
+            drivers -> drivers/cargo-target
+            user/bins/uu -> user/bins/uu/cargo-target
+            tools/elf2flat -> tools/elf2flat/cargo-target
+            bootloader/berryboot -> bootloader/berryboot/cargo-target
+            tools/elf2pe -> tools/elf2pe/cargo-target
+            tools/mkimage -> tools/mkimage/cargo-target
+            tools/mkfat -> tools/mkfat/cargo-target
+            tools/mkcpio -> tools/mkcpio/cargo-target
+
       - name: 构建（内核 + 用户态产物链）
         run: just build
 
@@ -86,6 +109,20 @@ jobs:
           pkill -TERM -f 'qemu-system-aarch64 -machine virt' 2>/dev/null || true
           sleep 1
           grep -h -m1 'BerryOS boot' out/logs/run-*.log
+
+      - name: 启动矩阵（boot 相）：256M 内存 / cortex-a53 / 双核
+        # 同一份内核换三种 QEMU 形态各启一次，32 个 boot 标记到齐即算过。旋钮在
+        # tools/smoke.sh（SMOKE_MEM / SMOKE_CPU / SMOKE_SMP），不设即缺省形态。
+        env:
+          SMOKE_PHASES: boot
+          SMOKE_KEEP_LOG: '1'
+        run: |
+          set -eu
+          for shape in "SMOKE_MEM=256M" "SMOKE_CPU=cortex-a53" "SMOKE_SMP=2"; do
+            echo "::group::smoke ${shape}"
+            env "${shape}" just smoke
+            echo "::endgroup::"
+          done
 
       - name: 构建 release（链接守卫）
         run: just build-release

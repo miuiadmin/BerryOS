@@ -2,12 +2,14 @@ name: Host tests
 
 # 宿主单元测试：just build → just test-host（宿主单元测试与工具自检）。
 #
-# 单独一件 workflow，不并进 public-ci.yml：它跑在 macOS（Apple Silicon）托管
-# runner 上——`just test-host` 的宿主面就是开发机的三元组（aarch64-apple-darwin），
-# 来宾侧 crate 用 cfg(target_os = "linux") 把 berry-libc 与 MMIO 面关在宿主测试
-# 之外，这道门只在 macOS 宿主上成立（Linux 宿主上那批 crate 的宿主构建还不在
-# 支持面内）。macOS runner 的排队与容量波动不该拖住「能构建、能启动」那枚徽标，
-# 所以各走各的历史。
+# 跑在 ubuntu-24.04 上。来宾侧 crate 的「来宾面」门是 cfg(target_env = "musl")
+# ——BerryOS 用户态只以 aarch64-unknown-linux-musl 构建；macOS 与 Linux 的 gnu
+# 宿主（host 测试面）都走空壳 main 与纯面模块，所以同一套 just test-host 在
+# 两类宿主上同形（2026-12-11 之前那道门写的是 cfg(target_os = "linux")，
+# Linux 宿主上会把来宾胶水编进 host 测试、当场红）。
+#
+# 单独一件 workflow，不并进 public-ci.yml：它比「能构建、能启动」慢得多，各走
+# 各的历史。cargo 产物走 rust-cache（同锁文件复用，冷编译只付一次）。
 #
 # 路径与 public-ci.yml 同源：同一个 setup 件、同一批 just 配方。
 
@@ -29,16 +31,16 @@ env:
 
 jobs:
   test-host:
-    name: just test-host (macOS arm64)
+    name: just test-host (ubuntu-24.04)
     # 仓库条件：本文件按公开形态撰写、随白名单镜像进公开仓；在别的仓库
     # （含开发主仓）上整作业跳过。
     if: github.repository == 'miuiadmin/BerryOS'
-    runs-on: macos-15
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: 安装 QEMU、just、bash 与 cargo-nextest
+      - name: 安装 QEMU、just 与 cargo-nextest
         run: bash tools/hosted-ci-setup.sh --nextest
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -51,19 +53,32 @@ jobs:
 
       # test-host 里有读构建树的对拍（berryassemble 的 full parity 读 user/userbins/app
       # 的 .bap）——开发机上产物常在，干净克隆里要先构建。与 README 的顺序一致。
+      # cargo 产物缓存：键随根工作区 Cargo.lock、工具链与目标三元组走；缓存命中时冷编译
+      # 只付一次。构建之前就位——下一步的 just build 直接吃它。
+      - name: 缓存 cargo 产物
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # 目标目录须相对工作区根（rust-cache 把绝对路径拼到仓根后面——首跑缓存里只有
+          # 1081 字节）。它剔掉根工作区成员的产物，留下外部依赖——省的是那一截。
+          workspaces: . -> target/host-tests
+          prefix-key: host-tests
+          # 红的 run 也存：修一步、再跑一步时不重付冷编译。
+          cache-on-failure: true
+
       - name: 构建（test-host 的前置）
         env:
           # 全部 workspace 共用一个 target 目录（开发机经全局 ~/.cargo/config.toml
-          # 也是共享目录）——依赖只编一遍，也省 runner 的盘。test-host 步同一目录：
-          # 里面的真锚对账按 CARGO_TARGET_DIR 找仓内建好的内核。
-          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+          # 也是共享目录）——依赖只编一遍，缓存也只需管一处。test-host 步同一目录：
+          # 里面的真锚对账按 CARGO_TARGET_DIR 找仓内建好的内核。路径取仓内相对：
+          # 配方都从仓根起跑，rust-cache 也只认相对目标目录。
+          CARGO_TARGET_DIR: target/host-tests
         run: just build
 
       - name: just test-host
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
-          # 3 vCPU 的 runner 上，8 线程交叉双锁一类的压力测偶发被调度饿死
-          # （30s 看门狗，彩排实抓一次）。失败测重试一次；重试才过的会标成 flaky，
+          CARGO_TARGET_DIR: target/host-tests
+          # 4 vCPU 的 runner 上，8 线程交叉双锁一类的压力测偶发被调度饿死
+          # （30s 看门狗，彩排实抓过）。失败测重试一次；重试才过的会标成 flaky，
           # 不吞——日志里看得见。
           NEXTEST_RETRIES: '1'
         run: just test-host
