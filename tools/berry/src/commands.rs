@@ -1753,9 +1753,31 @@ pub fn build_inspect_report(
             || line.contains("BerryOS boot")
             || line.contains("BERRYBOOT ok")
             || line.contains("BSH ok");
-        let is_ready = line.contains("[ready]")
-            || line.contains("READY_DIAG")
-            || line.contains("READY ok");
+        let mut tokens = line.split_ascii_whitespace();
+        let is_ready_diag = tokens.any(|token| token == "READY_DIAG");
+        let is_ready = if is_ready_diag {
+            // `ready` records observed positive evidence, not the latest run state.
+            let required = ["state", "product", "board", "reason", "target", "cap", "policy", "detail"];
+            let mut seen = [false; 8];
+            let mut ready = false;
+            for (key, value) in tokens.filter_map(|token| token.split_once('=')) {
+                if let Some(index) = required.iter().position(|&field| field == key) {
+                    if seen[index] || value.is_empty() {
+                        ready = false;
+                        break;
+                    }
+                    seen[index] = true;
+                    if key == "state" {
+                        ready = value == "READY";
+                    }
+                }
+            }
+            ready && seen.into_iter().all(|present| present)
+        } else {
+            let words = line.split_ascii_whitespace();
+            line.contains("[ready]")
+                || words.clone().zip(words.skip(1)).any(|pair| pair == ("READY", "ok"))
+        };
         let is_wm = has_marker_token(line, "WM") || line.contains("[WM]");
         let is_ui =
             has_marker_token(line, "UI") || line.contains("[UI]") || line.contains("APPUI ok");
@@ -1776,7 +1798,7 @@ pub fn build_inspect_report(
         if is_a11y {
             ready_markers.a11y = true;
         }
-        if is_boot || is_ready || is_wm || is_ui || is_a11y {
+        if is_boot || is_ready || is_ready_diag || is_wm || is_ui || is_a11y {
             ready_markers.lines.push(line.clone());
         }
     }
@@ -4074,6 +4096,29 @@ mod inspect_tests {
         assert!(human.contains("wakeups: steady=3"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_preserves_diagnostics_without_treating_failures_as_ready() {
+        let dir = temp_session("ready-diag");
+        std::fs::write(dir.join("meta.json"), r#"{"v":1,"profile":"desktop","pid":0}"#).unwrap();
+        let fields = "product=demo board=qemu-virt reason=OK target=storage cap=storage:fs policy=required detail=state=READY";
+        let failures = format!(
+            "READY_DIAG state=BOOTING {fields}\nREADY_DIAG state=DEGRADED {fields}\n\
+             READY_DIAG state=UNREADY {fields}\nREADY_DIAG {fields}\nREADY_DIAG state=READY\n\
+             READY_DIAG state=READY state=UNREADY {fields}\nUNREADY ok\n"
+        );
+        std::fs::write(dir.join("serial.log"), &failures).unwrap();
+        let markers = build_inspect_report(&dir, 50, None).unwrap().ready_markers;
+        assert!(!markers.ready);
+        assert_eq!(markers.lines.len(), 6);
+
+        let serial = format!("svcmgr: READY_DIAG state=READY {fields}\n{failures}");
+        std::fs::write(dir.join("serial.log"), serial).unwrap();
+        let markers = build_inspect_report(&dir, 50, None).unwrap().ready_markers;
+        assert!(markers.ready, "a historical READY remains observed");
+        assert_eq!(markers.lines.len(), 7);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
