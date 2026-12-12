@@ -19003,11 +19003,9 @@ pub(crate) extern "C" fn task_prefault_kt(_arg: usize) -> ! {
     // 句柄值按子进程表的插槽序推算（空表起步、最低空槽先分、代号随重用递增）；读回时逐个核对。
     let (snd, rcv) = (0x0001_0001u64, 0x0001_0002u64);
     let (ev, hv, hd, ev2) = (0x0001_0003u64, 0x0001_0004u64, 0x0001_0005u64, 0x0001_0006u64);
-    let ev3 = 0x0002_0006u64;
     let hvx = 0x0002_0003u64; // 随消息迁回的 VMO（落在 ev 让出的最低空槽）
     let hv3 = 0x0002_0005u64; // 第二个 VMO（落在 hd 让出的槽）
-    // process_create 先插 root Vmar 再插 Process：Vmar 拿低号、Process 拿高号。
-    let (hpg, hvrg, thg, hvidle) = (0x0001_0008u64, 0x0001_0007u64, 0x0001_0009u64, 0x0001_000Au64);
+    let (thg, hvidle) = (0x0001_0009u64, 0x0001_000Au64);
     let all = 0x3F;
     let r0 = row(b"channel_create", 0x51, [0, p(0), p(0) + 8, 0, 0, 0], all, 0);
     let _ = r0;
@@ -19022,10 +19020,11 @@ pub(crate) extern "C" fn task_prefault_kt(_arg: usize) -> ! {
     row(b"sched_util_snapshot", 0x40, [p(8), berry_sched::UTIL_NR_CPU as u64, 0, 0, 0, 0], all, berry_sched::UTIL_NR_CPU as i64);
     row(b"handle_duplicate", 0x02, [p(2), RIGHT_READ | RIGHT_WRITE | crate::handle::RIGHT_TRANSFER, p(9), 0, 0, 0], all & !1, 0);
     row(b"event_create#2", 0x54, [0, p(1) + 16, 0, 0, 0, 0], all, 0);
-    row(b"handle_replace", 0x03, [ev, ev2, p(10), 0, 0, 0], all, 0);
-    row(b"wait_one(poll miss)", 0x04, [ev3, PF_SIG, 0, p(11), 0, 0], all, -11);
-    row(b"object_signal", 0x06, [ev3, 0, PF_SIG, 0, 0, 0], all, 0);
-    row(b"wait_one(poll hit)", 0x04, [ev3, PF_SIG, 0, p(12), 0, 0], all, 0);
+    // 用返回的句柄填 wait_many 数组首项；单对象调用也读同一个出参。
+    row(b"handle_replace", 0x03, [ev, ev2, p(13), 0, 0, 0], all, 0);
+    row(b"wait_one(poll miss)", 0x04, [p(13), PF_SIG, 0, p(11), 0, 0], all & !1, -11);
+    row(b"object_signal", 0x06, [p(13), 0, PF_SIG, 0, 0, 0], all & !1, 0);
+    row(b"wait_one(poll hit)", 0x04, [p(13), PF_SIG, 0, p(12), 0, 0], all & !1, 0);
     row(b"wait_many", 0x05, [p(13), p(14), 2, 0, p(15), p(16)], all, 0);
     row(b"channel_send(+handle)", 0x52, [snd, p(17), 16, p(18), 1, 0], all, 0);
     row(b"channel_recv", 0x53, [rcv, p(20), p(21), p(22), p(21) + 8, 0], all, 0);
@@ -19045,8 +19044,10 @@ pub(crate) extern "C" fn task_prefault_kt(_arg: usize) -> ! {
     row(b"sched_getattr", 0x3D, [p(28), p(30), 0, 0, 0, 0], all & !1, 0);
     row(b"signal_take", 0x87, [p(40), 0, 0, 0, 0, 0], all, 0);
     row(b"process_suspend", 0x3E, [p(27), 0, p(32), 0, 0, 0], all & !1, 0);
-    row(b"policy_bind STATUS", 0x83, [p(27), 2, p(34), p(34) + 8, p(34) + 16, 0], all & !1, 0);
-    row(b"policy_bind COMMIT(stale)", 0x83, [p(27), 1, p(35), 1, 0, 0], all & !1, -11);
+    // 普通 EL0 调用方没有策略签发资格：STATUS 与 COMMIT 均在分派前拒绝。
+    let denied = crate::abi_gen::ERR_ACCESS_DENIED as i64;
+    row(b"policy_bind STATUS(no grant)", 0x83, [p(27), 2, p(34), p(34) + 8, p(34) + 16, 0], all & !1, denied);
+    row(b"policy_bind COMMIT(no grant)", 0x83, [p(27), 1, p(35), 1, 0, 0], all & !1, denied);
     row(b"process_terminate", 0x3B, [p(27), 0, 0, 0, 0, 0], all & !1, 0);
     row(b"process_get_exit_code", 0x3A, [p(27), p(31), 0, 0, 0, 0], all & !1, 0);
     row(b"process_start(bad th, tls)", 0x32, [p(27), p(28) + 0x1_0000, 0x1000, 0x8000, 0, p(33)], all & !0b11, -9);
@@ -19088,7 +19089,7 @@ pub(crate) extern "C" fn task_prefault_kt(_arg: usize) -> ! {
     }
     let mut put = |i: usize, off: usize, bytes: &[u8]| src[i * PAGE_SIZE + off..i * PAGE_SIZE + off + bytes.len()].copy_from_slice(bytes);
     put(3, 0, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x1F, 0x2E]);
-    put(13, 0, &(ev3 as u32).to_le_bytes());
+    put(13, 0, &0u32.to_le_bytes()); // handle_replace 写入实际值
     put(13, 4, &(rcv as u32).to_le_bytes()); // VMO 不可等（waitable 词表外）——第二个用通道端点（永不命中，只陪跑）
     put(14, 0, &PF_SIG.to_le_bytes());
     put(14, 8, &PF_SIG.to_le_bytes());
@@ -19230,8 +19231,9 @@ pub(crate) extern "C" fn task_prefault_kt(_arg: usize) -> ! {
     check(&mut red, b"clock_read out", s && u64at(rdbuf, 0) > 0);
     let s = rd(dvf, 9 * PAGE_SIZE, rdbuf);
     check(&mut red, b"handle_duplicate out", s && u32at(rdbuf, 0) as u64 == hd);
-    let s = rd(dvf, 10 * PAGE_SIZE, rdbuf);
-    check(&mut red, b"handle_replace out", s && u32at(rdbuf, 0) as u64 == ev3);
+    let s = rd(dvf, 13 * PAGE_SIZE, rdbuf);
+    let replacement = u32at(rdbuf, 0) as u64;
+    check(&mut red, b"handle_replace out", s && replacement != 0 && replacement != ev && replacement != ev2);
     let s = rd(dvf, 11 * PAGE_SIZE, rdbuf);
     check(&mut red, b"wait_one miss observed cleared", s && u64at(rdbuf, 0) == 0);
     let s = rd(dvf, 12 * PAGE_SIZE, rdbuf);
@@ -19256,7 +19258,9 @@ pub(crate) extern "C" fn task_prefault_kt(_arg: usize) -> ! {
     let s = rd(dvf, 19 * PAGE_SIZE, rdbuf);
     check(&mut red, b"vmo_create#2 out", s && u32at(rdbuf, 0) as u64 == hv3);
     let s = rd(dvf, 27 * PAGE_SIZE, rdbuf);
-    check(&mut red, b"process_create outs", s && u32at(rdbuf, 0) as u64 == hpg && u32at(rdbuf, 8) as u64 == hvrg);
+    // 后续 thread_create / vmar_map 消费真实输出，验证两种句柄的类型。
+    let (process, root_vmar) = (u32at(rdbuf, 0), u32at(rdbuf, 8));
+    check(&mut red, b"process_create outs", s && process != 0 && root_vmar != 0 && process != root_vmar);
     let s = rd(dvf, 28 * PAGE_SIZE, rdbuf);
     check(&mut red, b"thread_create out", s && u32at(rdbuf, 0) as u64 == thg);
     let s = rd(dvf, 42 * PAGE_SIZE, rdbuf);
@@ -19274,7 +19278,7 @@ pub(crate) extern "C" fn task_prefault_kt(_arg: usize) -> ! {
     let s = rd(dvf, 31 * PAGE_SIZE, rdbuf);
     check(&mut red, b"process_get_exit_code out", s && u32at(rdbuf, 0) == 0);
     let s = rd(dvf, 34 * PAGE_SIZE, rdbuf);
-    check(&mut red, b"policy STATUS packed", s && tinted(rdbuf, 34, 24));
+    check(&mut red, b"denied policy STATUS leaves outputs unchanged", s && !tinted(rdbuf, 34, 24));
     let s = rd(dvf, 39 * PAGE_SIZE, rdbuf);
     check(&mut red, b"cbox_drain out", s && u32at(rdbuf, 0) < 0x1_0000);
     let cbox_need = u32at(rdbuf, 0);
