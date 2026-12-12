@@ -2606,6 +2606,7 @@ test-host: check-contributor-links
     # matrix/validate 全链拒面 9 变异含 rogue widgets.rs 硬编码色与
     # cfg(test) 豁免/doc 往返）。改两件门禁逻辑或 design_tokens/
     # sdk_api 词表必跑。
+    python3 tools/sdk_ledger.py --check
     python3 tools/sdk_ledger.py --selftest
     python3 tools/design_ledger.py --selftest
     # 显示适配与设计令牌底座第三步接线：设计令牌对拍门自检——tools/design_tokens.toml
