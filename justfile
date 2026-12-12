@@ -759,7 +759,7 @@ run-rootfs: build
     done
     [ -n "$FWCFG" ] || FWCFG="-fw_cfg name=opt/berry/rootfs,file=rootfs.cpio"
     mkdir -p out/logs
-    {{QEMU}} {{MACH}} -kernel {{KERNEL}} $FWCFG \
+    {{ACCELNOTE}}{{QEMU}} {{MACH}} -kernel {{KERNEL}} $FWCFG \
         -global virtio-mmio.force-legacy=false \
         -drive if=none,id=drv0,format=raw,file=disk.img,cache.writeback=off \
         -device virtio-blk-device,drive=drv0 \
@@ -3546,7 +3546,7 @@ run-efi: image
     set -o pipefail
     python3 tools/mkvars.py {{BOOT_OUT}}/vars.fd
     mkdir -p out/logs
-    {{QEMU}} {{MACH}} \
+    {{ACCELNOTE}}{{QEMU}} {{MACH}} \
         -pflash "{{AAVMF_CODE}}" -pflash {{BOOT_OUT}}/vars.fd \
         -drive if=none,file={{IMAGE}},format=raw,id=bb \
         -device qemu-xhci -device usb-storage,drive=bb \
