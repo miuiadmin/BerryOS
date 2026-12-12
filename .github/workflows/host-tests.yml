@@ -48,7 +48,9 @@ jobs:
           targets: aarch64-unknown-none,aarch64-unknown-linux-musl,x86_64-unknown-none
 
       - name: 镜像来源记录回归测试
-        run: python3 tools/test-image-build-record.py
+        run: |
+          python3 tools/test-image-build-record.py
+          python3 tools/test-verify-image-bundle.py
 
       - name: 工具链地板（与本地同一脚本）
         run: bash tools/floor-check.sh
