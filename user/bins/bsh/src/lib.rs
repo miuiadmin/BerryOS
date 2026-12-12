@@ -14,6 +14,7 @@ use berry_lex::{Item, Op};
 /// 不持句柄，候选源经 [`editor::TabSource`] 注入。原是壳的私有模块，第六刀
 /// 整模块原文照搬归 lib，宿主上立测试。
 pub mod editor;
+pub mod version;
 
 /// Item 组两端空白段剥离（`part.trim()` 的 Item 等价——Sep 集同冻结
 /// `char::is_whitespace`，零漂；引号内空白是 Word 字面非 Sep 不受动）。
