@@ -1,6 +1,7 @@
 [package]
 name = "berry-exec"
 version.workspace = true
+workspace = ".."
 edition = "2021"
 
 # A-2：rootfs 程序拉起链（spawn_rootfs_elf + cpio_find）——svcmgr/bsh 共享

@@ -24,8 +24,14 @@ def build_record(env):
     if not isinstance(version, str) or not version:
         raise ValueError("workspace version must be a nonempty string")
     ref = env["GITHUB_REF"]
-    if ref.startswith("refs/tags/") and ref != f"refs/tags/v{version}":
-        raise ValueError(f"tag {ref} does not match workspace version {version}")
+    if ref.startswith("refs/tags/"):
+        if ref != f"refs/tags/v{version}":
+            raise ValueError(f"tag {ref} does not match workspace version {version}")
+        main = git("rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+        result = subprocess.run(["git", "merge-base", "--is-ancestor", commit, main], check=False)
+        if result.returncode == 1:
+            raise ValueError("tagged commit is not reachable from origin/main")
+        result.check_returncode()
     return {
         "schema": 1,
         "commit": commit,

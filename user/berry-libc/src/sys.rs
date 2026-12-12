@@ -283,9 +283,11 @@ pub extern "C" fn gethostname(name: *mut c_char, len: size_t) -> c_int {
 }
 
 /// musl struct utsname = 6 × 65B 字段。
+const UTS_FIELD_CAP: usize = 65;
+
 #[repr(C)]
 pub struct Utsname {
-    fields: [[c_char; 65]; 6],
+    fields: [[c_char; UTS_FIELD_CAP]; 6],
 }
 
 static UNAME_SYSNAME: [c_char; 8] = *b"BerryOS\0";
@@ -293,25 +295,9 @@ static UNAME_NODENAME: [c_char; 6] = *b"berry\0";
 static UNAME_VERSION: [c_char; 18] = *b"berry-libc-shim-1\0";
 static UNAME_MACHINE: [c_char; 8] = *b"aarch64\0";
 
-// 26 号 §1-3 uname 旧债修复（ADR #83 v1.1 §查询面，2026-11-11）：release
-// 原硬编码 "0.1"（值源漂移一个版本——根 workspace 已 v0.2.0，22 号 A2
-// 现行犯）。修法 = 构建期烙印（cargo env → const，静态值零运行时面）：
-// 值源同 rootfs `.berryver` 烙印 semver 段——单源 = 根 Cargo.toml
-// `[workspace.package].version`（tools/mkcpio.py `_berryver_sources` :326
-// 同文件现取）。本 crate 住 user/ 独立 workspace，无根版本常量可继承
-// （自身 CARGO_PKG_VERSION = crate 版本——user workspace 继承，现
-// 0.2.0，与根版本两源、非系统版本不可用；版本治理步骤 1 起两 workspace
-// 同值仍属巧合对齐非单源），经 BERRY_UNAME_RELEASE 烙印注入；未注入时
-// 回退根 workspace 现值。**手工
-// 镜像义务**：根 workspace 升版时回退值随 .berryver 同笔更新（VER 哨兵
-// 三元组 = VMO × .berryver，不含 uname 面，无机器执法——缺口登记
-// ADR #83 v1.1 §6.3）。
-const UNAME_RELEASE_STR: &str = match option_env!("BERRY_UNAME_RELEASE") {
-    Some(v) => v,
-    // = 根 Cargo.toml [workspace.package].version 现值（2026-11-11 两源
-    // 核：文件 :7 + git tag v0.2.0）。
-    None => "0.2.0",
-};
+// 系统版本由 crate 随包快照提供，不读取消费方的 SDK 版本或任意环境覆盖。
+const UNAME_RELEASE_STR: &str = env!("BERRY_UNAME_RELEASE_SNAPSHOT");
+const _: () = assert!(UNAME_RELEASE_STR.len() < UTS_FIELD_CAP, "uname release must fit utsname including NUL");
 static UNAME_RELEASE: [c_char; UNAME_RELEASE_STR.len() + 1] = cstr_nul(UNAME_RELEASE_STR);
 
 /// &str → 带 NUL 终止的定长 c 数组（余位补 0；N 短于内容时编译期索引
@@ -340,7 +326,7 @@ pub extern "C" fn uname(u: *mut Utsname) -> c_int {
         ];
         for (i, s) in srcs.iter().enumerate() {
             let f = (*u).fields[i].as_mut_ptr();
-            crate::strmem::memset_volatile(f, 0, 65);
+            crate::strmem::memset_volatile(f, 0, UTS_FIELD_CAP);
             crate::strmem::memcpy_volatile(f, s.as_ptr(), s.len());
         }
     }

@@ -375,7 +375,7 @@ version = "0.2.0"
 
 [[package]]
 name = "berry-telface"
-version = "0.2.0"
+version = "0.2.1-beta.1"
 
 [[package]]
 name = "berry-tensor"
@@ -391,7 +391,7 @@ version = "0.2.0"
 
 [[package]]
 name = "berry-tierface"
-version = "0.2.0"
+version = "0.2.1-beta.1"
 
 [[package]]
 name = "berry-tls"
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "berry-virtio"
-version = "0.2.0"
+version = "0.2.1-beta.1"
 dependencies = [
  "berry-gpuproto",
  "berry-tierface",

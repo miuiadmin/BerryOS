@@ -1,6 +1,7 @@
 [package]
 name = "berry-sys"
 version.workspace = true
+workspace = ".."
 edition = "2021"
 rust-version = "1.93"   # MSRV = musl 1.2.5 口径基线（Rust 2025-12 起 musl 目标；SDK-02 拍板①）
 # ABI 合约源：docs/系统调用ABI设计-v1.0.md §8.3（原型）+ §8.4（Rust FFI 镜像）。
@@ -29,4 +30,4 @@ berry-vdsoface = { path = "../berry-vdsoface", version = "0.2.0" }
 # version 段双写（2026-11-25）：发布族十一 manifest 里 path-only 依赖线零容忍
 # （ci.yml sdk-publish-guard 硬门 2b）；telface 住在根 workspace，不套 dw() 的
 # `../<名>` 形，只补 version 与 user workspace 单源值一致。
-berry-telface = { path = "../../telface", version = "0.2.0" }
+berry-telface = { path = "../../telface", version = "=0.2.1-beta.1" }
