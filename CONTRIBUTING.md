@@ -30,7 +30,7 @@ The [CI](.github/workflows/public-ci.yml) and [host-test](.github/workflows/host
 
 ## Getting the image for a merged change
 
-Open the [image workflow](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml) and select the successful **push to `main`** run for the actual merged commit, not the PR head. Download `berryos-image`; it contains `berryos.img`, `manifest.txt`, `SHA256SUMS.txt`, and `boot-serial.log`. The image job builds the disk and boots it through EFI. After extracting the zip, run `sha256sum -c SHA256SUMS.txt` (or `shasum -a 256 -c SHA256SUMS.txt` on macOS).
+Open the [image workflow](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml) and select the successful **push to `main`** run for the actual merged commit, not the PR head. Download `berryos-image`; it contains `berryos.img`, `manifest.txt`, `build-record.json`, `SHA256SUMS.txt`, and `boot-serial.log`. The image job builds the disk and boots it through EFI. After extracting the zip, run `sha256sum -c SHA256SUMS.txt` (or `shasum -a 256 -c SHA256SUMS.txt` on macOS). Compare the `commit` and `run_id` in `build-record.json` with the selected run. The record also gives the workspace `version`, source repository, event, and ref; a tagged build must match `v` plus the workspace version.
 
 A successful image build does not create a tag or a GitHub Release. Attaching an image to an existing tagged release and [publishing the SDK](.github/workflows/sdk-publish.yml) are separate operations, not PR checks.
 

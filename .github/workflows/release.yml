@@ -77,24 +77,31 @@ jobs:
         env:
           SMOKE_PHASES: boot
           SMOKE_KEEP_LOG: '1'
+          TMPDIR: ${{ runner.temp }}/berryos-release-smoke
           # runner 预装 Homebrew 的 qemu 带 edk2 固件；justfile 的缺省路径是
           # macOS 前缀，这里按环境变量覆盖（smoke-image 经参注入）。
           AAVMF_CODE: /home/linuxbrew/.linuxbrew/share/qemu/edk2-aarch64-code.fd
           AAVMF_VARS: /home/linuxbrew/.linuxbrew/share/qemu/edk2-arm-vars.fd
-        run: just smoke-image
+        run: |
+          mkdir "$TMPDIR"
+          just smoke-image
 
-      - name: 整理产物（SHA256SUMS + 串口日志）
+      - name: 整理产物（来源记录、SHA256SUMS 与串口日志）
+        env:
+          SMOKE_LOG_DIR: ${{ runner.temp }}/berryos-release-smoke
         run: |
           set -eu
-          (cd out && sha256sum berryos.img manifest.txt > SHA256SUMS.txt)
-          # 串口日志是 /tmp/berryos-smoke-image.XXXXXX 那个文件（同名模板还有一个目录，不要）。
+          set -- "$SMOKE_LOG_DIR"/berryos-smoke-image.??????
           log=""
-          for f in /tmp/berryos-smoke-image.??????; do
-            [ -f "$f" ] && log="$f"
+          for f do
+            [ -f "$f" ] || continue
+            [ -z "$log" ] || { echo "::error::找到多个 EFI 冒烟串口日志"; exit 1; }
+            log="$f"
           done
-          [ -n "$log" ] || { echo "::error::没找到 EFI 冒烟留下的串口日志"; exit 1; }
+          [ -s "$log" ] || { echo "::error::没找到非空 EFI 冒烟串口日志"; exit 1; }
           cp "$log" out/boot-serial.log
-          ls -l out/berryos.img out/manifest.txt out/SHA256SUMS.txt out/boot-serial.log
+          python3 tools/image-build-record.py > out/build-record.json
+          (cd out && sha256sum berryos.img manifest.txt boot-serial.log build-record.json > SHA256SUMS.txt)
           cat out/SHA256SUMS.txt
 
       - name: 留档（workflow artifact）
@@ -108,6 +115,7 @@ jobs:
             out/manifest.txt
             out/SHA256SUMS.txt
             out/boot-serial.log
+            out/build-record.json
 
   attach:
     name: Attach verified image to the Release
@@ -143,5 +151,5 @@ jobs:
             sleep 30
           done
           sha256sum --check --strict SHA256SUMS.txt
-          gh release upload "${TAG}" berryos.img manifest.txt SHA256SUMS.txt boot-serial.log --clobber
+          gh release upload "${TAG}" berryos.img manifest.txt SHA256SUMS.txt boot-serial.log build-record.json --clobber
           echo "已挂到 Release ${TAG}"
