@@ -38,13 +38,15 @@ For a machine check, use the full commit and run ID from GitHub Actions, not val
 python3 tools/verify-image-bundle.py ./extracted-image --commit "$MERGED_COMMIT" --run-id "$RUN_ID"
 ```
 
-This checks all four checksummed files and the recorded source run. Checksums and the build record are not a signature; download the archive from the selected GitHub run.
+This checks all four checksummed files and the recorded source run. For release acceptance, add `--require-boot-version` to also require the first kernel boot banner to report the version in the build record. It does not verify the full rootfs boot. Checksums and the build record are not a signature; download the archive from the selected GitHub run.
 
 A successful image build does not create a tag or a GitHub Release. Attaching an image to an existing tagged release and [publishing the SDK](.github/workflows/sdk-publish.yml) are separate operations, not PR checks.
 
 ## Inspecting versions before a release
 
-Run `python3 tools/ver_inventory.py --revision <commit>` to list committed system, platform API, Cargo package, and app manifest versions. This lists source declarations, not the packages actually included in an image. For a planned beta, pass `--expect-beta-tag <v0.x.y-beta.N>` to check the name against the committed system version. Neither operation creates tags or releases.
+Run `python3 tools/ver_inventory.py --revision <commit>` to list committed system, platform API, Cargo package, and app manifest versions. This lists source declarations, not the packages actually included in an image. For a planned beta, pass `--expect-beta-tag <v0.x.y-beta.N>` to check the name against the committed system version. Neither operation creates tags or releases. A tagged image build checks the tag version and requires its commit to be reachable from the public `main` fetched for that run. Branch images remain available for validation before merging.
+
+After changing the system workspace version, update the packaged `uname` snapshot with `python3 tools/sync-uname-version.py --write`. Without `--write` the command only checks for drift. The snapshot lets `berry-libc` build outside this repository without reading the consuming workspace's version.
 
 ## Security
 

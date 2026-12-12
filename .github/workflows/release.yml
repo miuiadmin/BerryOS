@@ -42,6 +42,9 @@ jobs:
           # 内核构建标识取 git describe（tag 形 vN.N.N-N-g<hash>），全史才准。
           fetch-depth: 0
 
+      - name: 校验版本与构建来源
+        run: python3 tools/image-build-record.py > /dev/null
+
       - name: 安装 QEMU >= 10 与 just
         run: bash tools/hosted-ci-setup.sh
 

@@ -6393,7 +6393,7 @@ fn pwd_is(want: &str) -> bool {
 /// 二十六步全过才打；败 eprintln + park（标记缺失 → smoke FAIL 兜底）：
 /// ⓪ clear——`\x1b[2J\x1b[H` 7B 逐字节精确对拍 + 带参拒 usage 2；dmesg
 ///    裸形码 0 + 带参拒；
-/// ① uname——`BerryOS aarch64 ` 前缀 + 非空版本单行（libc `.berryver` 单源）+ 带参拒；
+/// ① uname——实际 libc 输出的完整版本须等于启动归档 `.berryver`；带参拒；
 /// ② uptime——`up <N>s` 数值域（数字段非空）+ 带参拒；
 /// ③ sleep——`sleep 1` 前后 CLOCK_MONOTONIC 差分 ∈ [1s,30s]（TCG 宽带，
 ///    clk ③ 同口径）+ 拒面四连（缺失/非数字/负数/超 60s 帽）+ `sleep 0`
@@ -6526,12 +6526,17 @@ fn cli_selftest() {
         fails.push("⓪ dmesg 带参未拒（码 != 2 或仍有数据面）");
     }
 
-    // ① uname：前缀 + 非空版本单行；带参拒。
+    // ① uname：与实际启动归档的 .berryver 精确对拍；带参拒。
     let (d, c) = render("uname", &mut out);
-    let pre = b"BerryOS aarch64 ";
-    let ok = c == 0 && d.starts_with(pre) && d.ends_with(b"\n") && d.len() > pre.len() + 1;
-    if !ok {
-        fails.push("① uname 形态破缺（前缀/单行）");
+    let rootfs = rootfs_h();
+    let mut stamp = [0u8; 160];
+    let matches = c == 0 && cpio_find(rootfs, b".berryver").is_some_and(|(off, len)| {
+        len > 0 && len <= stamp.len() as u64
+            && berry_sys::berry_vmo_read(rootfs, stamp.as_mut_ptr(), off, len as usize) == 0
+            && bsh::version::uname_matches_archive(&d, &stamp[..len as usize])
+    });
+    if !matches {
+        fails.push("① uname 与启动归档 .berryver 不一致");
     }
     if render("uname x", &mut out).1 != 2 {
         fails.push("① uname 带参未拒");
