@@ -35,8 +35,11 @@ just run
 ```
 
 `just run` boots Meihe to the QEMU serial console. On an Apple Silicon Mac it runs under Hypervisor.framework (near-native);
-`ACCEL=tcg just run` selects plain emulation, and `ACCEL=hvf|kvm|tcg` overrides the choice on every interactive `run` recipe.
-To explore the guest shell and system services, run `just run-rootfs`.
+on a Linux aarch64 host with `/dev/kvm` it runs under KVM; anywhere else plain TCG. `ACCEL=auto|hvf|kvm|tcg` overrides the
+choice on the six `run*` recipes that share one machine line (`run`, `run-smp`, `run-rootfs`, `run-rootfs-cli`, `run-release`,
+`run-efi`); `run-el2` and `run-x86` keep their own shapes. Non-TCG backends tell the guest via a firmware key, and `hvf` also
+skips the boot-time self-test — `ACCEL=tcg just run` shows the full TCG baseline. To explore the guest shell and system
+services, run `just run-rootfs`.
 
 | Goal | Entry point |
 | --- | --- |

@@ -920,7 +920,9 @@ def fw_cfg_keys(display: str, accel: str, rtc: int, boot_mode: str | None = None
 
 
 def choose_accel(pref: str) -> tuple[str, str]:
-    """auto 的裁决（tools/berry/src/qemu.rs auto_accel 同款）：macOS arm64 用 hvf，其余 tcg。"""
+    """auto 的裁决（有意与 tools/berry/src/qemu.rs auto_accel 不完全同款）：macOS arm64 用
+    hvf，其余一律 tcg——生产门不收 kvm（--accel 词表只有 auto/hvf/tcg；Linux aarch64
+    KVM 宿主在本脚本走 TCG，要覆盖 kvm 形得扩词表并另排验收）。"""
     if pref != "auto":
         if pref not in ("hvf", "tcg"):
             raise SmokeError(f"--accel 只能是 auto、hvf 或 tcg：{pref!r}")

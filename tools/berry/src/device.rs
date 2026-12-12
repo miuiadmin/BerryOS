@@ -123,6 +123,7 @@ impl Device {
                 .as_millis() as u64,
             "profile":profile.id,
             "image":image.display().to_string(),
+            "accel":accel.as_arg(),
             "memory_mib":mem,
             "display_mode":mode,
             "boot_mode":boot_mode.as_ref(),

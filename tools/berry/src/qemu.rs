@@ -37,21 +37,23 @@ impl Accel {
 }
 
 pub fn choose_accel(pref: &str, deterministic: bool) -> Result<Accel> {
-    if deterministic {
-        return Ok(Accel::Tcg);
-    }
-    let accel = match pref {
-        "tcg" => Accel::Tcg,
-        "hvf" => Accel::Hvf,
-        "kvm" => Accel::Kvm,
-        "whpx" => Accel::Whpx,
-        "auto" => auto_accel(),
+    let requested = match pref {
+        "tcg" => Some(Accel::Tcg),
+        "hvf" => Some(Accel::Hvf),
+        "kvm" => Some(Accel::Kvm),
+        "whpx" => Some(Accel::Whpx),
+        "auto" => None,
         other => {
             return Err(BerryError::env(format!("unknown accel '{other}'"))
                 .with_hint("auto | tcg | hvf | kvm | whpx"))
         }
     };
-    Ok(accel)
+    // deterministic 仍强制 TCG，但先验证用户输入；shot 不能把拼错的后端
+    // 静默吞成 TCG，否则工件里看不出用户实际请求了什么。
+    if deterministic {
+        return Ok(Accel::Tcg);
+    }
+    Ok(requested.unwrap_or_else(auto_accel))
 }
 
 fn auto_accel() -> Accel {
@@ -209,6 +211,12 @@ pub fn spawn_kernel(
 ) -> Result<Child> {
     let mut cmd = qemu.command();
     machine_args(&mut cmd, accel, memory_mib, serial, serial_sock, None);
+    // 与 spawn_image 的 fwcfg_plan 同源：硬件加速后端要告诉来宾，内核才会
+    // 只豁免不可靠的 FPSR 对拍，仍保留其余 ktest；TCG 不注该键。
+    if accel != Accel::Tcg {
+        cmd.arg("-fw_cfg")
+            .arg(format!("name=opt/berry/accel,string={}", accel.as_arg()));
+    }
     cmd.arg("-kernel").arg(kernel);
     log_stdio(&mut cmd, log)?;
     cmd.spawn().map_err(|e| {
@@ -963,8 +971,12 @@ mod weak_face_tests {
 
     #[test]
     fn choose_accel_matrix() {
-        // deterministic 恒 Tcg（冒烟确定性档——pref 不再被消费）。
-        assert_eq!(choose_accel("whatever", true).unwrap(), Accel::Tcg);
+        // deterministic 仍强制 TCG，但非法 pref 不能被静默吞掉。
+        assert_eq!(choose_accel("tcg", true).unwrap(), Accel::Tcg);
+        assert_eq!(choose_accel("hvf", true).unwrap(), Accel::Tcg);
+        let deterministic_err = choose_accel("whatever", true).unwrap_err();
+        assert_eq!(deterministic_err.code, 3);
+        assert_eq!(deterministic_err.hint.as_deref(), Some("auto | tcg | hvf | kvm | whpx"));
         for (pref, want) in [
             ("tcg", Accel::Tcg),
             ("hvf", Accel::Hvf),

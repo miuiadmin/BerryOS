@@ -23,16 +23,17 @@ KERNEL_RELEASE := `bash tools/paths.sh kernel-release`
 QEMU   := "qemu-system-aarch64"
 # 交互配方的加速器（2026-12-11）：与 tools/berry CLI 的 auto_accel 同一裁决——macOS arm64
 # 宿主取 Hypervisor.framework（近原生），Linux aarch64 宿主有 /dev/kvm 取 kvm，其余回落
-# TCG；环境变量 ACCEL=hvf|kvm|tcg 可强制。硬件虚拟化下 -cpu 取 host（TCG 才钉 cortex-a72，
-# 基线数值要可复现）。冒烟与对拍不走这里——tools/smoke*.sh 自己钉 TCG：确定性归确定性，
-# 交互归交互。run-el2 也不用（virtualization=on 只有 TCG 支持）。
-# hvf 下另恒注 noktest（与 berry CLI 的产品启动形同键）：开机 ktest 的 FPSIMD
-# 跨任务对拍在 HVF 上必 panic——kernel/src/ktest.rs:4311「FP：MAIN 的 FPSR 未恢复」
-# （2026-12-11 Apple Silicon 实抓；TCG 同内核全绿）。开机 ktest 要看就 ACCEL=tcg。
-ACCEL := `a="${ACCEL:-}"; if [ -n "$a" ]; then echo "$a"; elif [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then echo hvf; elif [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ] && [ -e /dev/kvm ]; then echo kvm; else echo tcg; fi`
+# TCG；环境变量 ACCEL=auto|hvf|kvm|tcg 可强制。显式 auto 先按宿主裁决，未知值在 QEMU
+# 启动前 loud 退出。硬件虚拟化下 -cpu 取 host（TCG 才钉 cortex-a72，基线数值要可复现）。
+# 冒烟与对拍不走这里——tools/smoke*.sh 自己钉 TCG：确定性归确定性，交互归交互。
+# run-el2 也不用（virtualization=on 只有 TCG 支持）。
+# 非 TCG 档把实际后端注入 opt/berry/accel，供内核的 FPSR 可靠性门与启动剖面使用；
+# HVF 另注 noktest（生产交互形），KVM 保留其余 ktest，只豁免不可靠的 FPSR 对拍。
+ACCEL := `a="${ACCEL:-auto}"; case "$a" in ""|auto) if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then echo hvf; elif [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ] && [ -e /dev/kvm ]; then echo kvm; else echo tcg; fi ;; hvf|kvm|tcg) echo "$a" ;; *) printf 'just: ACCEL must be auto|hvf|kvm|tcg (got %s)\n' "$a" >&2; exit 2 ;; esac`
+ACCELFW := if ACCEL == "tcg" { "" } else { "-fw_cfg name=opt/berry/accel,string=" + ACCEL }
 HVFN   := if ACCEL == "hvf" { "-fw_cfg name=opt/berry/noktest,string=1" } else { "" }
-MACH   := "-machine virt -cpu " + (if ACCEL == "tcg" { "cortex-a72" } else { "host" }) + " -m 128M -nographic -accel " + ACCEL + (if HVFN == "" { "" } else { " " + HVFN })
-HVFNOTE := if ACCEL == "hvf" { "echo 'just: hvf 下跳过开机 ktest（FPSIMD 对拍在 HVF 上必 panic）——要看 ktest 用 ACCEL=tcg' >&2; " } else { "" }
+MACH   := "-machine virt -cpu " + (if ACCEL == "tcg" { "cortex-a72" } else { "host" }) + " -m 128M -nographic -accel " + ACCEL + (if ACCELFW == "" { "" } else { " " + ACCELFW }) + (if HVFN == "" { "" } else { " " + HVFN })
+ACCELNOTE := if ACCEL == "hvf" { "echo 'just: hvf 下跳过开机 ktest（FPSIMD 对拍门控）——要看完整 TCG ktest 用 ACCEL=tcg' >&2; " } else if ACCEL == "kvm" { "echo 'just: kvm 下注入 guest accel 键（仅 FPSR 对拍门控）——要看完整 TCG ktest 用 ACCEL=tcg' >&2; " } else { "" }
 
 # 演示面门透传（06 号修窗件 1）：`just DEMO=off run` = 注入 fw_cfg
 # `opt/berry/demo-face,string=off`——task_a/task_b 忙环 + boot EL0 演示舰队
@@ -600,11 +601,18 @@ build-release: docs-guard abi-check build-user
     python3 tools/size.py --assert-flip {{KERNEL_RELEASE}}
 
 # 入口规则门禁（AGENTS 注入预算 + 探针/锚点/迁出目标）——build/check/CI 前置
-# 公开镜像形态：docs-guard 依赖 AGENTS.md（内部档不在镜像）——降级 no-op，
-# 构建/CI 前置门回到 cargo/just 本体（AGENTS 预算门是内部治理，不约束外部贡献者）
 docs-guard:
-    @echo "public mirror: docs-guard skipped (internal governance doc absent)" 
+    python3 tools/docs_guard.py
 
+# 计数事实制品对拍（工程纪律刀阶段 4；规则/16 §3）——数字自证面；
+# 刷新 = facts --update（动计数输入面的同一提交带刷）。
+# 二期 P1 起走信封+回执双包裹（gate-wrap）：跑前跑后键一致才落回执，
+# 判决文件化——启动器退出码与工作判决分家。
+facts:
+    bash tools/gate-wrap.sh facts facts --files tools/facts.py tools/facts.txt -- python3 tools/facts.py
+
+facts-update:
+    python3 tools/facts.py --update
 
 # 可写全局清单门禁（Ginux writable-globals 借法）：新增 static mut 或带 UnsafeCell 的 static 必须入册
 writable-globals:
@@ -630,7 +638,7 @@ run: build
     set -e
     set -o pipefail
     mkdir -p out/logs
-    {{HVFNOTE}}{{QEMU}} {{MACH}} {{ if DEMO == "" { "" } else { "-fw_cfg name=opt/berry/demo-face,string=" + DEMO } }} -kernel {{KERNEL}} 2>&1 | tee "out/logs/run-$(date +%s).log"
+    {{ACCELNOTE}}{{QEMU}} {{MACH}} {{ if DEMO == "" { "" } else { "-fw_cfg name=opt/berry/demo-face,string=" + DEMO } }} -kernel {{KERNEL}} 2>&1 | tee "out/logs/run-$(date +%s).log"
 
 # virtualization=on：强制起始 EL2，测 boot.asm 的 EL2→EL1 eret 降级。期望输出: 21BerryOS boot
 run-el2: build
@@ -650,7 +658,7 @@ run-smp: build
     set -e
     set -o pipefail
     mkdir -p out/logs
-    {{HVFNOTE}}{{QEMU}} {{MACH}} -smp 2 -kernel {{KERNEL}} 2>&1 | tee "out/logs/run-smp-$(date +%s).log"
+    {{ACCELNOTE}}{{QEMU}} {{MACH}} -smp 2 -kernel {{KERNEL}} 2>&1 | tee "out/logs/run-smp-$(date +%s).log"
 
 # G-eco 入机侧开发：带 rootfs 启动——fw_cfg 具名文件递送（QEMU 非 Linux ELF
 # 直加载不走 Linux boot 协议：x0=0/RAM 无 DTB/-initrd 整体不加载，2026-10 实证；
@@ -802,7 +810,7 @@ run-release: docs-guard abi-check build-user
     set -o pipefail
     cargo build --release
     mkdir -p out/logs
-    {{HVFNOTE}}{{QEMU}} {{MACH}} -kernel {{KERNEL_RELEASE}} 2>&1 | tee "out/logs/run-release-$(date +%s).log"
+    {{ACCELNOTE}}{{QEMU}} {{MACH}} -kernel {{KERNEL_RELEASE}} 2>&1 | tee "out/logs/run-release-$(date +%s).log"
 
 clean:
     cargo clean
@@ -836,6 +844,12 @@ test-host:
     # 免疫故挂账潜伏。tools/*.sh 77 处已改花括号包裹（字节级同义），
     # 本门禁防回归（smoke 本地复现的宿主断点收口）。
     python3 tools/shvarcheck.py --check
+    # ---- internal-keepready-selftests:BEGIN（公开镜像剥除块——tools/sync-public.sh 认标记；
+    #      e-keepready.py 是内部件不入镜像，镜像的 just test-host 不跑这一腿）----
+    # —— e-keepready 腿前移（2026-12-08 三班实抓：直测/高载/全模拟皆绿 31s，
+    #    仅在 700s 长序列后段挂死——位置病，前移避开尾部资源态）——
+    timeout 120 python3 tools/e-keepready.py --selftest || { rc=$?; [ $rc -eq 124 ] && echo "e-keepready 自检 120s 超时（间歇挂死保单：直测四法皆绿 31s——超时即红不吞班）" && exit 1; exit $rc; }
+    # ---- internal-keepready-selftests:END ----
     # —— nextest 迁移一期（2026-12-08 二轮，当前基线重做）：串行腿按（manifest,标志）保真合并 ——
     # 根工作区一次调用（49 包）。berry-susface 是 12-08 补的：冻结深度判序面（W3-Q38）的
     # 25 条测试此前只进 CI 的 Miri 循环、没进 test-host——docs/阶段沿革.md 写的
@@ -2303,7 +2317,7 @@ test-host:
     # W1-Q4 七续（a-3 U4 纪律同款）：sched_ci 门禁自检——调度 CI 编排面
     # （build→boot→dashboard 判定串联的全流程判官）此前零守卫：build_env
     # 三律（~/.cargo/bin 前置判定/CARGO_TARGET_DIR 恒钉/不变异）+ boot_cmd
-    # 钉板（MACH 同款无 -smp）+ ktest_seen 子串口径 + analyze 四态
+    # 钉板（sched_ci 自钉 TCG 形、无 -smp；非 justfile MACH 的加速器面）+ ktest_seen 子串口径 + analyze 四态
     # （mode/gate_label/argv 一一对应）+ **挪位陷阱全链实证**（同路径
     # --save+--baseline 自比恒稳 rc=0 静默漏放 vs 挪位对拍真回归被咬，
     # 子进程真跑 dashboard）+ exit-code 契约——24 面。
@@ -2544,6 +2558,18 @@ test-host:
     # 全角锚/组合符零宽）+ user/ptyface（伪终端面：线路规程状态机/
     # termios 域）。15 host 测，空 [workspace] escape 同 widgets/nfc/
     # compat 形——零 just/CI 接线 = 语义面改坏无机器咬合。
+    # ---- internal-sync-public-selftests:BEGIN（公开镜像剥除块——脚本自身不入镜像）----
+    # W1 接线（base 重写剥落重放，#304 面）：sync-public members 对账门——
+    # 白名单 ⊇ workspace members 机器执法（#153/#171/#227 三连 REJECT
+    # 判例族根因：新增顶层 crate 忘补白名单 = 公开仓 build 必炸）。本刀
+    # 实捕 fwcfgface/susface 两漏（#299/#307 合入后白名单笔未随刀）。
+    # 新增顶层 crate 或改 WHITELIST 必跑。
+    {{BASH}} tools/sync-public.sh --check-members
+    # W1 接线（#290 后继件，base 重写剥落重放）：sync-public 门禁自检——
+    # 出口形态钉板 21 腿（端到端同步/安检拦泄漏/members 红分支/独立入口；
+    # 零网络零真实镜像仓）。改 sync-public.sh 出口安检或形态适配面必跑。
+    {{BASH}} tools/sync-public.sh --selftest
+    # ---- internal-sync-public-selftests:END ----
     # W1 接线（#214 面，base 重写剥落重放）：selftest_guard——tools 自检
     # 接线门禁本体。「有 selftest 零自动执法」判例族 7 连发根治：tools/
     # 下声明 --selftest 而 justfile 无接线行即红。本刀元自证——恢复时
@@ -2593,6 +2619,98 @@ test-host:
     # 零 QEMU 零 cargo）。改 tools/sched_v2_sim.py 的镜像或钉板、改 user/berry-em 与 tickface
     # 里被镜像的三个函数必跑。门禁本体的六道门不在这条线上（默认跑法的退出码随门槛走）。
     python3 tools/sched_v2_sim.py --selftest
+    # ---- internal-discipline-selftests:BEGIN（公开镜像剥除块——tools/sync-public.sh 认标记）----
+    # 工程纪律刀阶段 3 接线：门禁链负例自检（合成 git 沙箱——坏拒/
+    # 好过+印记耗/no-verify 拦/merge 免检/索引留毒拒/未跟踪不误伤/facts 漂移拒/
+    # 双戳门经提交门执法）。改 .githooks/*、check-docs 检查面、tools/stamp-gate.mjs、
+    # tools/facts.py 快照面（--check-snapshot）必跑。
+    # 吞吐二期（2026-12-10，行时戳归因见 .agents/research/2026-12-10-testhost墙钟按行归因.md）：
+    # 四条彼此独立、各建各临时夹具的重腿（gate-selftest 71s / review-dispatch 104s /
+    # merge-train 37s / lane 14s）编成一组经 tools/selftest-group.py 有界并行（j=3）——
+    # 墙钟从 226s 压到约最慢一腿；组行文本逐字含各件 `tools/<名> --self*`（selftest_guard
+    # 接线判据不变），CI-light --run 面跑的就是这条线（同样提速）；红腿输出殿后保
+    # 二分回放红签名尾窗。下三处原接线行的位置各留指针注释。
+    python3 tools/selftest-group.py -j 4 -- "{{BASH}} tools/gate-selftest.sh --selftest" "python3 tools/review-dispatch.py --selftest" "python3 tools/merge-train.py --selftest" "python3 tools/lane.py --selftest" "python3 tools/e-guard.py --selftest" "python3 tools/stamp-expect.py --selftest" "python3 tools/review-act.py --selftest" "python3 tools/mutbench.py"
+    # 自动化开发二期 P0 接线：E lane 六件自检——e-guard（punch oracle/
+    # FROZEN 自指/stop-hook 环境腿/四门拒写）、e-doctor（缺件红/全配过）、
+    # e-supervisor（机制分判/revert 通道/repair 判据）、pack-work（开工包
+    # 切分）、push-green（supersession/取消弱证据）、e-receipts（内容寻址）。
+    # 改 tools/e-*.py、run-e.sh、pack-work/push-green 必跑。
+    # e-guard 自检已编入 selftest-group 组行（编组二期）。
+    python3 tools/e-doctor.py --selftest
+    python3 tools/e-supervisor.py --selftest
+    python3 tools/pack-work.py --selftest
+    python3 tools/push-green.py --selftest
+    # E lane 2026-11-24 接线：三张名单双向覆盖报告（advisory）。改
+    # tools/coverage-map.py、控制面清单或本块接线必跑。
+    python3 tools/coverage-map.py --selftest
+    python3 tools/e-receipts.py --selftest
+    # E lane 2026-11-28 接线：凭据的家（假 HOME 十六腿，零联网——探测腿只起本地
+    # 回环服务）。改 tools/e-env-home.py 必跑。
+    python3 tools/e-env-home.py --selftest
+    # 评审员 2026-11-28 接线：调度器、写出口、守卫三件（合成仓夹具，零联网；假 gh 与假 claude）。
+    # 改对应工具必跑。调度器自检已编入上方 selftest-group 组行（吞吐二期）。
+    # review-act 自检已编入 selftest-group 组行（编组二期）。
+    python3 tools/review-guard.py --selftest
+    # E lane 2026-11-24 接线：提交后定向验证（变更集 → 定向套件，flock +
+    # killpg；钩子形接线归 owner）。改 tools/postcommit-verify.py 必跑。
+    python3 tools/postcommit-verify.py --selftest
+    # 自动化开发二期 P1/P2 接线：评审凭据三件（pin 校验/协议行回执验收/
+    # 欠账记账）+ 证物链两件（信封/包裹器）+ 治理四件（控制面门/两张债网/
+    # 决策读回/配置面审计）。改对应工具必跑。
+    python3 tools/review-pin-check.py --selftest
+    python3 tools/review-recv.py --selftest
+    python3 tools/review-debt.py --selftest
+    bash tools/gate-wrap.sh --selftest
+    bash tools/control-plane-gate.sh --selftest
+    bash tools/run-e.sh --selftest
+    python3 tools/punch_slice.py --selftest
+    python3 -I tools/task-graph.py --selftest
+    python3 tools/task-oracle.py --selftest
+    python3 -I tools/stale-parks.py --selftest
+    python3 -I tools/stranded-deferrals.py --selftest
+    python3 -I tools/answers-readback.py --selftest
+    python3 -I tools/claude-audit.py --selftest
+    # E lane 2026-11-24 接线：修复回路记忆面红账本（同指纹二判红回滚）。改对应工具必跑。
+    python3 tools/failure-ledger.py --selftest
+    # 工程纪律刀阶段 4 接线：数字自证面——facts 对拍自检（合成仓 11 键/
+    # 篡改红/幂等 + 快照面四腿）+ 双戳门 stamp-gate 自检（Curia 2.7.0 换轨
+    # 2026-11-29：原 check-docs 组 1 双戳校验外迁为项目自有件，腿名沿用——
+    # 「a detector that goes quiet is an ERROR」；上游检查器保持原版，其回归
+    # 自检在 Curia 母仓、本仓不内嵌）。改 facts.py、tools/stamp-gate.mjs 必跑。
+    python3 tools/facts.py --selftest
+    node tools/stamp-gate.mjs --selftest
+    # 双戳门的外部期望表（2026-12-01）：门说了什么不算数，表说了才算。语料的判决由换轨前的检查器
+    # 冻结，另带收录面与诚实条款的形态、对门的突变台（非等变全咬住、等变全存活）。改
+    # tools/stamp-gate.mjs、tools/stamp-expect.py、tools/stamp-expect/ 必跑。
+    # stamp-expect 自检已编入 selftest-group 组行（编组二期）。
+    # CI 两道触发面的对称机检（2026-11-30）：重道 ci.yml 的忽略面必须等于轻道 ci-light.yml 的
+    # 触发面（push 与 PR 各比一次）。此前「对称」只活在注释里，轻道加了 .githooks/** 重道没跟。
+    # 改任一 workflow、改 tools/ci-paths-check.py 必跑（控制面清单把 .github/workflows/ 挂在它上）。
+    python3 tools/ci-paths-check.py --selftest
+    # E lane 2026-11-24 接线：并行会话纪律（AGENTS.md 本地追加节）机器执法的 git 动词闸扫描器（钩子形，
+    # --selftest 28 案夹具）。改 tools/git-verb-guard.py 必跑。
+    python3 tools/git-verb-guard.py --selftest
+    # E lane 2026-11-27 接线：规则 07 host 头条的实测求和与并基冲突解法（合成
+    # 日志与合成仓夹具，零联网）。改 tools/testhost_headline.py 必跑。
+    python3 tools/testhost_headline.py --selftest
+    # 外部突变台（2026-12-01）：纪律工具的自检住在工具自己的文件里——同一层自指。把工具复制进临时树：给被检对象
+    # 下毒（金丝雀）自检必须红；按台（tools/mutbench/<台名>.json）逐处改工具的副本、跑副本的自检必须红在点名的
+    # 那条腿上；把入口改成恒退 0 的活性突变必须被看见。改 tools/mutbench.py、tools/mutbench/、被问的三件必跑。
+    # 下一行是台子自己的自检（接线门收的就是它）；三个台在活树上的真跑已编入上方
+    # selftest-group 组行（编组三刀——实测台子在 mutbench 内部已并行，墙钟 ≈ 最慢台，
+    # 入组零临界路径代价、省 ~50s 串行；CI 轻道另有独立一步）。
+    python3 tools/mutbench.py --selftest
+    # 并行合龙：沿革碎片门、派生物驱动、就绪票队列、批合火车与 worktree 脚手架。
+    python3 tools/changelog-assemble.py --selftest
+    python3 tools/changelog-assemble.py --check
+    python3 tools/git-merge-derived.py --selftest
+    python3 tools/train_queue.py --selftest
+    # merge-train / lane 两件自检已编入上方 selftest-group 组行（吞吐二期）。
+    # 并发 E-lane 工厂编排件（作用域生成/校验、P0 急单 flock 队列、覆写护栏）——
+    # selftest_guard 零豁免契约：带 --selftest 的工具必须在 test-host 有接线行。
+    python3 tools/e-fleet.py --selftest
+    # ---- internal-discipline-selftests:END ----
     # W1 接线（tools 弱面扫描件）：sdk/design 两本 ledger 门禁自检——
     # CI smoke 消费位（ci.yml sdk/design ledger 步）此前零自检：门禁
     # 自身坏 = 静默劣化（a-3 U4 纪律同款）。sdk_ledger 6 腿（facade
@@ -3269,7 +3387,7 @@ berry-smoke: berry-build
     HOST=$(rustc -vV | sed -n 's/^host: //p')
     BIN=tools/berry/cargo-target/$HOST/release/berry
     "$BIN" doctor --json
-    "$BIN" run --marker "BerryOS boot" --timeout 30
+    "$BIN" run --accel tcg --marker "BerryOS boot" --timeout 30
     "$BIN" shot --image out/berryos.img --out out/berry-shot.png --timeout 120
 
 # P0 VNC 面冒烟（2026-11-13 VNC 三波沉淀）：对外端点 + ws 面起档，vnc status

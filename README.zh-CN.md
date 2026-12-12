@@ -35,7 +35,9 @@ just run
 ```
 
 `just run` 启动莓核，进入 QEMU 串口控制台。Apple Silicon 上默认走 Hypervisor.framework 硬件虚拟化（接近原生速度）；
-`ACCEL=tcg just run` 用纯模拟，`ACCEL=hvf|kvm|tcg` 可在所有交互式 `run` 配方上强制指定。
+Linux aarch64 宿主且有 `/dev/kvm` 时走 KVM；其余平台纯模拟（TCG）。`ACCEL=auto|hvf|kvm|tcg` 可在共用同一条机器行的
+六个 `run*` 配方（`run`、`run-smp`、`run-rootfs`、`run-rootfs-cli`、`run-release`、`run-efi`）上强制指定；`run-el2` 与
+`run-x86` 保持各自形态。非 TCG 后端会经固件键告知来宾，`hvf` 另跳过开机自检——要看完整 TCG 基线用 `ACCEL=tcg just run`。
 想进一步体验来宾命令行和系统服务，运行 `just run-rootfs`。
 
 | 想做什么 | 入口 |

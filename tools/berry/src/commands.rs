@@ -1033,6 +1033,13 @@ fn restart_with(run: &Path, profile: &profile::Profile, display_mode: Option<Str
         .and_then(|v| v.as_str())
         .map(PathBuf::from)
         .ok_or_else(|| BerryError::env("session has no image metadata; start with --image"))?;
+    // 旧 run 的 meta.json 没有 accel 字段时按历史行为回落 TCG；新 run
+    // 由 device.rs 写入实际 resolved backend，重启不得静默改后端。
+    let accel = meta
+        .get("accel")
+        .and_then(|v| v.as_str())
+        .unwrap_or("tcg")
+        .to_string();
     let memory = meta.get("memory_mib").and_then(|v| v.as_u64()).map(|v| v as u32);
     let keep = meta.get("keep").and_then(|v| v.as_bool()).unwrap_or(false);
     // Inherit the VNC exposure across the restart: same spec, same password
@@ -1087,7 +1094,7 @@ fn restart_with(run: &Path, profile: &profile::Profile, display_mode: Option<Str
         device_start_run(DeviceStartArgs {
             image: Some(image.clone()),
             profile: profile.id.to_string(),
-            accel: "tcg".to_string(),
+            accel: accel.clone(),
             memory,
             display_mode: display_mode.clone(),
             boot_mode: boot_mode.clone(),

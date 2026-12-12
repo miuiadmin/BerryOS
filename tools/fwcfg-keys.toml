@@ -55,7 +55,9 @@ polarity = "在位=profile 几何；缺席=固件 GOP 800×600 零漂移"
 [[keys]]
 name = "accel"
 kind = "string"
-injectors = ["tools/berry/src/qemu.rs spawn_image（仅 accel≠TCG 时）"]
+injectors = ["tools/berry/src/qemu.rs spawn_image（仅 accel≠TCG 时）",
+           "tools/berry/src/qemu.rs spawn_kernel（仅 accel≠TCG 时）",
+           "justfile MACH/ACCELFW（仅 ACCEL≠tcg 时）"]
 consumer = "kernel/src/ktest.rs（FPSR 断言跳过 + CNTVCT 判例）"
 polarity = "在位=读 hvf/kvm/whpx 跳对应断言；缺席（TCG）=断言全量"
 

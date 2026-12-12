@@ -53,6 +53,13 @@ DISPLAY=1080x1920@60
 ACCEL=hvf
 # shellcheck disable=SC1091
 [ -f "$HOME_DIR/cloud-desktop.conf" ] && . "$HOME_DIR/cloud-desktop.conf"
+# 配置文件里写的是 CLOUD_ACCEL（文档键名）；conf 里的赋值会同时覆盖两个
+# 名字，source 后取 CLOUD_ACCEL 为准——没写就保留脚本缺省 hvf。两名字一致
+# 时行为与旧版相同。
+if [ -n "${CLOUD_ACCEL:-}" ]; then ACCEL="$CLOUD_ACCEL"; fi
+case "$ACCEL" in hvf|tcg|kvm|whpx) ;; *)
+  die "CLOUD_ACCEL 必须是 hvf|tcg|kvm|whpx（当前：$ACCEL）" ;;
+esac
 export BERRY_CLOUD_HOME="$HOME_DIR" CLOUD_PORT_WEB="$WEB_PORT" CLOUD_PORT_VNC="$VNC_PORT" CLOUD_PORT_WS="$WS_PORT"
 export CLOUD_PROFILE="$PROFILE" CLOUD_MEMORY_MIB="$MEM" CLOUD_DISPLAY="$DISPLAY" CLOUD_ACCEL="$ACCEL"
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"

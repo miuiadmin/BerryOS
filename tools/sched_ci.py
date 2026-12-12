@@ -49,7 +49,7 @@ SERIAL_LOG = "/tmp/sched_ci_serial.log"
 KERNEL = os.path.join(REPO, "target", "aarch64-unknown-none",
                       "debug", "berry-kernel")   # CARGO_TARGET_DIR 钉 $PWD/target 后确定位
 QEMU = os.environ.get("QEMU", "qemu-system-aarch64")
-# justfile MACH 同款（run 配方单一事实源；不带 -smp = v1 单核定值）
+# 调度 CI 自钉 TCG 形（与 justfile 交互 MACH 无关——ACCEL 旋钮不进调度基线；不带 -smp = v1 单核定值）
 QEMU_ARGS = ["-machine", "virt", "-cpu", "cortex-a72", "-m", "128M", "-nographic"]
 KTEST_DONE = "ktest done"
 DEFAULT_TIMEOUT = 45     # 秒；TCG 慢机 ktest done 可能 >45s，--timeout 上调
@@ -87,7 +87,7 @@ def build_env(environ) -> dict:
 
 
 def boot_cmd(qemu: str, kernel: str) -> list:
-    """QEMU 启动命令组装（纯）——justfile MACH 同款（run 配方单一事实源；
+    """QEMU 启动命令组装（纯）——调度 CI 自钉 TCG 形（ACCEL 旋钮不进调度基线；
     不带 -smp = v1 单核定值）。"""
     return [qemu] + QEMU_ARGS + ["-kernel", kernel]
 
@@ -331,7 +331,7 @@ def selftest() -> int:
 
     # --- 2. boot_cmd 钉板 ---
     cmd = boot_cmd("qemu-system-aarch64", "/k/berry-kernel")
-    check("boot_cmd: argv 逐项（MACH 同款 + -kernel 尾置）",
+    check("boot_cmd: argv 逐项（sched_ci 自钉 TCG 形 + -kernel 尾置）",
           cmd == ["qemu-system-aarch64", "-machine", "virt", "-cpu",
                   "cortex-a72", "-m", "128M", "-nographic",
                   "-kernel", "/k/berry-kernel"], f"{cmd}")
