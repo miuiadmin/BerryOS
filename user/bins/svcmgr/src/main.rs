@@ -3213,14 +3213,10 @@ fn cpio_catalog_scan(
 // H_VER，fb GOP 相）× mkcpio .berryver 烙印（rootfs 生成式条目），三元组
 // （ident/level/semver）双源对拍 → `eco: VER ok/mix` 观测行（非标记族）----
 
-/// VER 探针窗长（= sysver.rs 字符串段帽 STRS_CAP=128：头 20B + 字符串段
-/// 合同全覆盖；读 128B 是对拍面惯读宽度）。
-const VER_WIN_LEN: usize = 128;
-/// VER 探针窗（H_VER 前 128B——单页栈纪律：窗口走 static，STEP_WIN 同款）。
+/// 读同一页的 v1 前缀与完整版本扩展；静态窗不占单页栈。
+const VER_WIN_LEN: usize = svcmgr::version::VMO_READ_LEN;
 static mut VER_WIN: [u8; VER_WIN_LEN] = [0; VER_WIN_LEN];
-/// .berryver 内容窗（"<ident>|level <N>|v<semver>"——ident 帽同 VMO 面
-/// 字符串段 + 尾两段约 35B 绰余；盖不住 = 解析拒〔诚实拒，cpio 步进窗
-/// 同口径〕）。
+/// .berryver：63B ident + level 段 + 64B 版本，留出结尾余量。
 const VER_BVER_LEN: usize = 160;
 static mut VER_BVER_WIN: [u8; VER_BVER_LEN] = [0; VER_BVER_LEN];
 /// VER eco 行窗（mix 形最坏 = 双 ident + 双 lvl/semver 片段；256B 内现实
@@ -3269,52 +3265,6 @@ fn ver_parse_vmo(buf: &[u8]) -> Option<(&[u8], u32, (u16, u16, u16))> {
     Some((ident.as_bytes(), level, semver))
 }
 
-/// 无符号十进制（u32 帽；空串/非数字/溢出 = None——.berryver 段面严格
-/// 口径）。
-fn ver_dec_u32(s: &[u8]) -> Option<u32> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut v: u32 = 0;
-    for &b in s {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        v = v.checked_mul(10)?.checked_add((b - b'0') as u32)?;
-    }
-    Some(v)
-}
-
-/// .berryver 内容解析："<git-describe>|level <N>|v<maj>.<min>.<patch>"
-/// 单行（mkcpio 烙印合同无尾随换行；尾随 \n 容忍 = 防御面，对冻结产链
-/// 零观感差）→ (ident, level, semver)。ident 空串/段缺席/数字溢出/
-/// semver 分量超 u16 = None。
-fn ver_parse_berryver(buf: &[u8]) -> Option<(&[u8], u32, (u16, u16, u16))> {
-    let mut s = buf;
-    while s.last() == Some(&b'\n') {
-        s = &s[..s.len() - 1];
-    }
-    let p1 = s.iter().position(|&b| b == b'|')?;
-    let ident = &s[..p1];
-    if ident.is_empty() {
-        return None;
-    }
-    let s = s[p1 + 1..].strip_prefix(b"level ")?;
-    let p2 = s.iter().position(|&b| b == b'|')?;
-    let level = ver_dec_u32(&s[..p2])?;
-    let s = s[p2 + 1..].strip_prefix(b"v")?;
-    let d1 = s.iter().position(|&b| b == b'.')?;
-    let maj = ver_dec_u32(&s[..d1])?;
-    let s = &s[d1 + 1..];
-    let d2 = s.iter().position(|&b| b == b'.')?;
-    let min = ver_dec_u32(&s[..d2])?;
-    let pat = ver_dec_u32(&s[d2 + 1..])?;
-    if maj > u16::MAX as u32 || min > u16::MAX as u32 || pat > u16::MAX as u32 {
-        return None;
-    }
-    Some((ident, level, (maj as u16, min as u16, pat as u16)))
-}
-
 /// 行内追加片段（容量执法：窗恒留 1B \n 槽，超宽截断——「宁截断不炸
 /// 机」eco_note 同款）。§A145：cursor 派生长度、字面经 `b"…"` 整体入参
 /// ——零手数定长界。
@@ -3359,7 +3309,7 @@ fn ver_check(console: Handle, h_ver: Handle) {
     if berry_vmo_read(h_ver, vwin.as_mut_ptr(), 0, VER_WIN_LEN) != 0 {
         trap();
     }
-    let Some((vident, vlevel, vsem)) = ver_parse_vmo(vwin) else {
+    let Some((vident, vlevel, vsem)) = ver_parse_vmo(&vwin[..svcmgr::version::VMO_PREFIX_LEN]) else {
         trap();
     };
     let Some((off, len)) = cpio_find(H_ROOTFS, b".berryver") else {
@@ -3371,11 +3321,11 @@ fn ver_check(console: Handle, h_ver: Handle) {
             VER_BVER_LEN,
         )
     };
-    let want = (len as usize).min(VER_BVER_LEN);
-    if want == 0 || berry_vmo_read(H_ROOTFS, bwin.as_mut_ptr(), off, want) != 0 {
+    let want = len as usize;
+    if want == 0 || want > VER_BVER_LEN || berry_vmo_read(H_ROOTFS, bwin.as_mut_ptr(), off, want) != 0 {
         trap();
     }
-    let Some((bident, blevel, bsem)) = ver_parse_berryver(&bwin[..want]) else {
+    let Some((bident, blevel, bsem, bversion)) = svcmgr::version::parse_berryver(&bwin[..want]) else {
         trap();
     };
     let line: &mut [u8] = unsafe {
@@ -3385,7 +3335,8 @@ fn ver_check(console: Handle, h_ver: Handle) {
         )
     };
     let mut i = 0usize;
-    if vident == bident && vlevel == blevel && vsem == bsem {
+    let full_match = svcmgr::version::full_version_matches(vwin, bversion);
+    if vident == bident && vlevel == blevel && vsem == bsem && full_match {
         // 全等：`eco: VER ok <ident> lvl <N>`（手排行——数字节末段）。
         ver_push(line, &mut i, b"eco: VER ok ");
         ver_push(line, &mut i, vident);

@@ -7498,7 +7498,8 @@ fn test_sysver() {
         "SYSVER：level 须 == abi_gen BERRY_PLATFORM_LEVEL"
     );
     // semver 独立对账：运行期 split + parse（非 const parse_semver 路径）。
-    let mut it = env!("CARGO_PKG_VERSION").split('.');
+    let core = env!("CARGO_PKG_VERSION").split(['-', '+']).next().unwrap_or("");
+    let mut it = core.split('.');
     let want = (
         it.next().and_then(|s| s.parse::<u16>().ok()),
         it.next().and_then(|s| s.parse::<u16>().ok()),
@@ -7514,6 +7515,11 @@ fn test_sysver() {
         cfg!(debug_assertions),
         "SYSVER：flags bit0 须 = debug_assertions"
     );
+    // 独立读回冻结前缀后的扩展，确保生产路径没有只写 v1 前缀。
+    assert_eq!(&buf[160..166], b"BVRX\x01\x00", "SYSVER：完整版本扩展头");
+    let full_version = env!("CARGO_PKG_VERSION").as_bytes();
+    assert_eq!(u16::from_le_bytes([buf[166], buf[167]]) as usize, full_version.len());
+    assert_eq!(&buf[168..168 + full_version.len()], full_version);
     berry_hal_aarch64::uart_puts(b"SYSVER ok\n");
 }
 
