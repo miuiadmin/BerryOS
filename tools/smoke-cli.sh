@@ -479,6 +479,11 @@ leg_headless_product() {
   exec 3> "$FIFO"
   ask 'type bsh' "${NL}bsh is /bin/bsh${NL}" 'shell 本体在卷（type bsh——闭包锚点）'
   ask 'run echo headless-ok' "${NL}headless-ok${NL}" 'rootfs 拉起链（run echo headless-ok）'
+  ask 'boot-events' 'boot-events.v1 count=' '无头开机事件遥测（boot-events）'
+  seg "$ASK_HIT" | grep -aqE 'boot-events\.v1 count=[1-9][0-9]* cursor=[0-9]+' \
+    || fail 'boot-events 未返回非空开机事件快照'
+  seg "$ASK_HIT" | grep -aqE 'id=[0-9]+ arg=[0-9]+ t_ns=[0-9]+' \
+    || fail 'boot-events 缺少解码后的事件记录'
   ask_free
   final_checks
 
