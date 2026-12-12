@@ -1,6 +1,7 @@
 [package]
 name = "berry-libc"
 version.workspace = true
+workspace = ".."
 edition = "2021"
 rust-version = "1.93"   # MSRV = musl 1.2.5 口径基线（Rust 2025-12 起 musl 目标；SDK-02 拍板①）
 

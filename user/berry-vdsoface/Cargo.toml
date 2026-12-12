@@ -1,6 +1,7 @@
 [package]
 name = "berry-vdsoface"
 version.workspace = true
+workspace = ".."
 edition = "2021"
 # W3-Q106（03 号审计机会三）：vDSO 数据页布局与换算纯函数 crate——
 # clock_read MONOTONIC vDSO 化的单源面。页布局常量 + magic/version 域 +
