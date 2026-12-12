@@ -59,7 +59,7 @@ Most design documents are in Chinese. Start with the [syscall ABI](docs/系统�
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the build, test, and pull-request workflow. To report a security issue, see [SECURITY.md](SECURITY.md).
+BerryOS is developed here. [Open an issue](https://github.com/miuiadmin/BerryOS/issues) to discuss a change, or [open a pull request](https://github.com/miuiadmin/BerryOS/compare) against `main`. The [contribution guide](CONTRIBUTING.md) explains the required checks and where to find a verified boot image. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 

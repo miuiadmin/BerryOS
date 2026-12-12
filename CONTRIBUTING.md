@@ -1,43 +1,39 @@
 # Contributing to BerryOS
 
-This repository is a whitelisted mirror of the main development repository (see [docs/MIRROR.md](docs/MIRROR.md)). Changes land upstream first and are exported here; pull requests opened here are reviewed and carried upstream by the maintainers.
+BerryOS is developed in this repository. Start a branch from `main` (or use a fork), then [open a pull request](https://github.com/miuiadmin/BerryOS/compare) targeting `miuiadmin/BerryOS:main`. Code, tests, and product documentation are reviewed and merged here. No access to another repository is needed.
 
-## Before you start
+## Build and test locally
 
-- Rust, with the version pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
-- `just`, `qemu-system-aarch64` (QEMU 10 or newer), and Python 3.11 or newer.
-- On macOS, Homebrew's `bash` as well: the recipes and test scripts prefer bash 5 over the stock bash 3.2.
-- `cargo-nextest`, for `just test-host`: `brew install cargo-nextest` or `cargo install cargo-nextest --locked`.
+Install Git, `just`, QEMU 10 or newer (`qemu-system-aarch64`), Python 3.11 or newer, and Rust at the version in [`rust-toolchain.toml`](rust-toolchain.toml). `just test-host` also needs `cargo-nextest`. On macOS the recipes prefer Homebrew's Bash 5 over the stock Bash 3.2. The [README](README.md) has the quick start.
 
 ```sh
 rustup target add aarch64-unknown-none aarch64-unknown-linux-musl x86_64-unknown-none
-just build                      # kernel + user-space image chain
-SMOKE_PHASES=boot just smoke    # unattended boot smoke: serial-console assertions on QEMU virt
-just test-host                  # host-side unit tests, no QEMU boot
+just build                       # produces the inputs used by the host tests
+SMOKE_PHASES=boot just smoke     # ARM64 boot and serial-console assertions
+just test-host                   # host unit tests and repository checks
 ```
-
-## What CI runs
-
-Every push to `main` and every pull request runs [`.github/workflows/public-ci.yml`](.github/workflows/public-ci.yml) on GitHub-hosted runners, using the same `just` recipes as a local checkout:
-
-| Job | What it proves |
-| --- | --- |
-| `ARM64 · build + boot smoke` | `just build`; the 32-marker boot smoke on QEMU `virt`, repeated with 256 MiB of RAM, with `-cpu cortex-a53`, and with two cores; `just run` reaching its boot banner; and `just build-release` (link guard) |
-| `x86_64 · build + boot smoke` | the minimal x86_64 port builds and boots |
-| `Dependency policy` | `cargo-deny`: licenses and advisories, for every workspace |
-
-Two more workflows run on the same pushes. [`host-tests.yml`](.github/workflows/host-tests.yml) runs `just build` and then `just test-host` on ubuntu-24.04. Guest-side crates keep their `berry-libc` and MMIO code behind `cfg(target_env = "musl")` — the user-space target is `aarch64-unknown-linux-musl` — so the same host test suite builds on macOS and on Linux. `Release` builds the bootable disk image (`just image`), EFI-boot-smokes it, and attaches the verified image to the GitHub Release when a `v*` tag is pushed.
-
-Serial-console logs are attached to every run, green or red.
 
 ## Pull requests
 
-- Keep a pull request focused on one change.
-- CI must be green.
-- Follow `rustfmt`. New `unsafe` needs a comment stating the invariant it upholds.
-- For a behaviour change, add or extend a test or a smoke assertion where practical.
-- Contributions are licensed under [Apache-2.0](LICENSE).
+Keep a PR focused. Say what changes for a user, and include the command and result that verify it. Add a regression test for behaviour changes where practical. Follow `rustfmt`, explain the invariant for new `unsafe`, and include only material you have the right to publish. Contributions are licensed under [Apache-2.0](LICENSE).
+
+`main` is protected. Update your branch with the current `main`, resolve review discussions, and wait for these four required GitHub Actions checks:
+
+| Required check | What it runs |
+| --- | --- |
+| `ARM64 · build + boot smoke` | ARM64 build, QEMU boot assertions and launch variants, and a release-mode link check |
+| `x86_64 · build + boot smoke` | Build and boot of the minimal x86_64 port |
+| `Dependency policy` | Workspace dependency license and advisory checks |
+| `just test-host (ubuntu-24.04)` | A clean build followed by the host-side tests |
+
+The [CI](.github/workflows/public-ci.yml) and [host-test](.github/workflows/host-tests.yml) workflows run on GitHub-hosted Ubuntu for pull requests and pushes to `main`. The boot jobs upload the serial logs they collect; look under the run's **Artifacts** when diagnosing a boot failure.
+
+## Getting the image for a merged change
+
+Open the [image workflow](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml) and select the successful **push to `main`** run for the actual merged commit, not the PR head. Download `berryos-image`; it contains `berryos.img`, `manifest.txt`, `SHA256SUMS.txt`, and `boot-serial.log`. The image job builds the disk and boots it through EFI. After extracting the zip, run `sha256sum -c SHA256SUMS.txt` (or `shasum -a 256 -c SHA256SUMS.txt` on macOS).
+
+A successful image build does not create a tag or a GitHub Release. Attaching an image to an existing tagged release and [publishing the SDK](.github/workflows/sdk-publish.yml) are separate operations, not PR checks.
 
 ## Security
 
-Do not open public issues for security problems; see [SECURITY.md](SECURITY.md).
+For vulnerabilities, use the private reporting channel in [SECURITY.md](SECURITY.md), not a public issue or PR.

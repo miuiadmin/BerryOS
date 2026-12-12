@@ -600,11 +600,10 @@ build-release: docs-guard abi-check build-user
     cargo build --release
     python3 tools/size.py --assert-flip {{KERNEL_RELEASE}}
 
-# 入口规则门禁（AGENTS 注入预算 + 探针/锚点/迁出目标）——build/check/CI 前置
-# 公开镜像形态：docs-guard 依赖 AGENTS.md（内部档不在镜像）——降级 no-op，
-# 构建/CI 前置门回到 cargo/just 本体（AGENTS 预算门是内部治理，不约束外部贡献者）
+# Compatibility prerequisite: kernel builds do not require contributor documents.
+# The contributor entry pages are checked by `just test-host` instead.
 docs-guard:
-    @echo "public mirror: docs-guard skipped (internal governance doc absent)" 
+    @:
 
 
 # 可写全局清单门禁（Ginux writable-globals 借法）：新增 static mut 或带 UnsafeCell 的 static 必须入册
@@ -831,7 +830,11 @@ host := `{ command -v "${HOME}/.cargo/bin/rustc" >/dev/null 2>&1 && "${HOME}/.ca
 #   ——握手/序号推进/RTO/TIME_WAIT 状态转移，IO 驱动在 vnet tcp.rs）。
 # fixture 守卫在 berry-fatfs 测试前置：mkfat --check-fixture 重产比对——
 # 改 mkfat 忘重产 --fixture 时共识测试对陈旧基准假绿（A-5 对抗审查实抓）。
-test-host:
+# Contributor documentation belongs to the host checks, not to the kernel build.
+check-contributor-links:
+    python3 tools/check-contributor-links.py
+
+test-host: check-contributor-links
     # W1-Q6 前置：bash 3.2 吞名守卫——`$NAME` 后紧邻多字节字符在 macOS
     # 系统 bash 3.2 下吞进变量名（set -u 直炸/否则静默吃值），CI bash 5
     # 免疫故挂账潜伏。tools/*.sh 77 处已改花括号包裹（字节级同义），

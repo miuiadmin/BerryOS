@@ -58,7 +58,7 @@ Linux aarch64 宿主且有 `/dev/kvm` 时走 KVM；其余平台纯模拟（TCG�
 
 ## 参与贡献
 
-构建、测试与提交流程见[贡献指南](CONTRIBUTING.md)（英文）。报告安全问题请看 [SECURITY.md](SECURITY.md)。
+BerryOS 产品就在本仓开发。可以[开 issue](https://github.com/miuiadmin/BerryOS/issues) 讨论需求，也可以直接向 `main` [提交 PR](https://github.com/miuiadmin/BerryOS/compare)。[贡献指南](CONTRIBUTING.md)说明合并前必须通过哪些检查，以及到哪里获取已验证启动的镜像。漏洞请按 [SECURITY.md](SECURITY.md) 私下报告。
 
 ## 许可证
 

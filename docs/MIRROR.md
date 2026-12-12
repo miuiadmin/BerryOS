@@ -1,10 +1,9 @@
-# 公开镜像说明
+# 仓库入口 / Repository status
 
-本仓库是 BerryOS 开发主仓的白名单镜像（单向导出，fresh 历史）。
-部分中文设计文档（阶段沿革 / 复盘 / 审查报告 / 战略裁决 / 收官盘点 /
-规则 / 架构决策 ADR 全文 / 雷册判例库）属于内部过程记录，仅存于开发
-主仓，不在此镜像中——`docs/索引.md` 中对应行的链接在本镜像内不可达。
-核心设计文档全部在册。
-CI 形态差异：内部 CI 双道（ci.yml/ci-light.yml）依赖内部 runner 设施，不入
-本镜像；公开面保留 sdk-publish.yml（crates.io 发布链）。构建入口 `just build`
-/ `just smoke` 与上游同源（需 QEMU 与 Rust 工具链，见 README）。
+**[miuiadmin/BerryOS](https://github.com/miuiadmin/BerryOS) 是 BerryOS 的产品开发主仓。** 本页保留原文件名，方便使用旧镜像链接的读者找到现行入口。新改动直接向这里的 `main` 提交 PR，不必先在别处合入再同步。
+
+- [参与贡献](../CONTRIBUTING.md)：从公开 `main` 开分支，提交改动和测试；在同一个 PR 评审、检查和合并。
+- [下载启动镜像](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml)：选择目标 `main` 提交对应的成功运行，下载 `berryos-image`。它是该次构建的制品，不代表发布了新版本。
+- [私下报告漏洞](../SECURITY.md)：不要把未披露的漏洞细节贴在公开 issue 里。
+
+This repository is the canonical development repository, not a read-only mirror. [Open a pull request here](https://github.com/miuiadmin/BerryOS/compare) against `main`.
