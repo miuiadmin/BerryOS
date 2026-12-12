@@ -51,6 +51,7 @@ jobs:
         run: |
           python3 tools/test-image-build-record.py
           python3 tools/test-verify-image-bundle.py
+          python3 tools/test-ver-inventory.py
 
       - name: 工具链地板（与本地同一脚本）
         run: bash tools/floor-check.sh

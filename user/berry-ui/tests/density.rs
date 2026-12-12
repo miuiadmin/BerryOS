@@ -135,11 +135,12 @@ fn container_scene(d: u32) -> (UiMain, Vec<NodeId>) {
     ids.push(collapse);
     let refresh = ui.add(c, vspec(ViewKind::Refresh, Props::Refresh(RefreshProps { refreshing: false, offset: 500, on_refresh: 23 }))).unwrap();
     ids.push(ui.add(refresh, vspec(ViewKind::Rect, rect(BG_PAGE, vp(60, dens)))).unwrap());
-    // SwipeItem 不收子（add 面叶拒）：套一层定高的 Col 给它可用高（它随父填充、内在 0×0）。
+    // SwipeItem 是零内在高的叶节点；权重使它分到定高 Col 的主轴空间。
     let swipe_row = ui
         .add(c, vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: Some(vp(60, dens)), cross: CrossAlign::Stretch })))
         .unwrap();
     let swipe = ui.add(swipe_row, vspec(ViewKind::SwipeItem, Props::SwipeItem(SwipeItemProps { action_count: 1, reveal_start: 500, reveal_end: 0, on_action: 24 }))).unwrap();
+    ui.set_flex(swipe, 1).unwrap();
     ids.push(swipe);
     let card = ui.add(c, vspec(ViewKind::Card, Props::Card(CardProps { elevation: 2, corner_radius: 0 }))).unwrap();
     ids.push(ui.add(card, vspec(ViewKind::Rect, rect(BG_PAGE, vp(60, dens)))).unwrap());
@@ -257,6 +258,7 @@ fn container_constants_scale_by_density() {
     assert_eq!(one[1], (0, 2, 96, 88), "tabs @1×");
     assert_eq!(one[2], (0, 90, 900, 62), "collapse @1×");
     assert_eq!(one[3], (0, 152, 900, 60), "refresh @1×");
+    assert_eq!(one[4], (0, 212, 900, 60), "swipe @1× uses the full row height");
     assert_eq!(one[6], (0, 2 + 48, 96, 40), "tabs 子 @1×");
     assert_eq!(one[7], (0, 90 + 32, 900, 30), "collapse 子 @1×");
     for d in [2u32, 3] {
