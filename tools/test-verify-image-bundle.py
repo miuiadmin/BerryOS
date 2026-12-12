@@ -25,6 +25,9 @@ class BundleTest(unittest.TestCase):
         self.names = ("berryos.img", "manifest.txt", "boot-serial.log", "build-record.json")
         for name in self.names[:-1]:
             (self.root / name).write_bytes(b"fixture")
+        (self.root / "boot-serial.log").write_bytes(
+            b"EFI fixture\r\n1BerryOS boot 0.2.1-beta.1 (abc123 rustc1.97.0 dbg)\r\n"
+        )
         self.write_record()
 
     def write_record(self):
@@ -39,8 +42,8 @@ class BundleTest(unittest.TestCase):
         return subprocess.run([sys.executable, SCRIPT, self.root, "--commit", SHA,
                                "--run-id", "123", *args], capture_output=True, text=True)
 
-    def assert_rejected(self, diagnostic):
-        result = self.run_verify()
+    def assert_rejected(self, diagnostic, *args):
+        result = self.run_verify(*args)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(diagnostic, result.stderr)
 
@@ -82,6 +85,23 @@ class BundleTest(unittest.TestCase):
         (self.root / "boot-serial.log").write_bytes(b"")
         self.write_record()
         self.assert_rejected("boot serial log is empty")
+
+    def test_boot_version_matches_with_serial_prefix(self):
+        result = self.run_verify("--require-boot-version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_first_banner_version_mismatch_with_valid_checksums(self):
+        path = self.root / "boot-serial.log"
+        correct = path.read_bytes()
+        path.write_bytes(b"1BerryOS boot 0.2.1-beta.2 (abc123)\n" + correct)
+        self.write_record()
+        self.assert_rejected("first boot banner version does not match build record", "--require-boot-version")
+
+    def test_nonempty_log_without_banner_with_valid_checksums(self):
+        (self.root / "boot-serial.log").write_bytes(b"EFI started, no kernel banner\n")
+        self.write_record()
+        self.assertEqual(self.run_verify().returncode, 0)
+        self.assert_rejected("boot serial log has no BerryOS boot banner", "--require-boot-version")
 
     def test_tag_mismatch_with_valid_checksums(self):
         self.record["ref"] = "refs/tags/v0.2.1-beta.2"
