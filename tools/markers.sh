@@ -96,7 +96,8 @@ ECO_MARKERS=("rootfs hello" "ECO ok" "STD ok" "STD err ok" "FILE ok" "HEXYL ok" 
 # ——再复制正则字面量即红）；子串断言（MARKERS[0] "BerryOS boot"）归各
 # 消费脚本原样保留，本变量只管形态边。nogit 拒收与 ident 源
 # （kernel/build.rs git_ident()）不在此面。
-BANNER_FORM_RE='BerryOS boot [0-9]+\.[0-9]+\.[0-9]+ \([A-Za-z0-9.-]+( rustc[A-Za-z0-9.?]+ (dbg|rel))?\)'
+# 只扩大系统版本的形态；标签一致性与真实发版仍由版本门负责。
+BANNER_FORM_RE='BerryOS boot [0-9]+\.[0-9]+\.[0-9]+(-beta\.[1-9][0-9]*)? \([A-Za-z0-9.-]+( rustc[A-Za-z0-9.?]+ (dbg|rel))?\)'
 
 # 防假绿兜底：单源被误清空 = 轮询零等待恒过——非空断言 loud 拒（P6 A-5
 # 「基准重产义务要有机器守卫」族精神沿袭）。
@@ -218,6 +219,15 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         *"$va"*) canon_allowed "$va" "$vb" || fail_self "canon 子串叠：'$va' ⊂ '$vb'——互非子串是入表门槛，确需叠对先补白名单并写理由" ;;
       esac
     done
+  done
+  printf '%s\n' 'BerryOS boot 0.2.0 (abc123)' | LC_ALL=C grep -Eq "$BANNER_FORM_RE" \
+    || fail_self '稳定版 banner 未通过'
+  printf '%s\n' 'BerryOS boot 0.2.1-beta.2 (v0.2.1-beta.2-3-gabc123 rustc1.97.0 dbg)' \
+    | LC_ALL=C grep -Eq "$BANNER_FORM_RE" || fail_self 'Beta banner 未通过'
+  for version in 0.2.1-beta. 0.2.1-beta.0 0.2.1-beta.01 0.2.1-beta.2.extra; do
+    if printf 'BerryOS boot %s (abc123)\n' "$version" | LC_ALL=C grep -Eq "$BANNER_FORM_RE"; then
+      fail_self "非法 Beta banner 通过：$version"
+    fi
   done
   for f in smoke.sh smoke-smp.sh smoke-image.sh; do
     p="$SELF_DIR/$f"
