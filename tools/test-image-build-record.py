@@ -23,6 +23,7 @@ class BuildRecordTest(unittest.TestCase):
         self.git("add", "Cargo.toml")
         self.commit()
         self.sha = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", self.sha)
         self.env = {
             **os.environ,
             "GITHUB_SHA": self.sha,
@@ -66,6 +67,27 @@ class BuildRecordTest(unittest.TestCase):
         result = self.run_record(GITHUB_REF=f"refs/tags/{tag}", GITHUB_SHA=self.git("rev-parse", tag))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["commit"], self.sha)
+
+    def test_tag_on_older_main_commit_is_allowed(self):
+        self.commit("--allow-empty")
+        self.git("update-ref", "refs/remotes/origin/main", self.git("rev-parse", "HEAD"))
+        self.git("checkout", "--detach", self.sha)
+        result = self.run_record(GITHUB_REF="refs/tags/v0.2.1-beta.1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["commit"], self.sha)
+
+    def test_matching_tag_outside_main_is_rejected(self):
+        self.commit("--allow-empty")
+        result = self.run_record(GITHUB_REF="refs/tags/v0.2.1-beta.1", GITHUB_SHA=self.git("rev-parse", "HEAD"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("not reachable from origin/main", result.stderr)
+
+    def test_tag_without_main_ref_is_rejected(self):
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        result = self.run_record(GITHUB_REF="refs/tags/v0.2.1-beta.1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
 
     def test_checkout_mismatch(self):
         self.commit("--allow-empty")
