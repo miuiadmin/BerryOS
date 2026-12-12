@@ -13,4 +13,5 @@
 pub mod apptail;
 pub mod dpgyield;
 pub mod fontgift;
+pub mod version;
 pub mod wakehints;

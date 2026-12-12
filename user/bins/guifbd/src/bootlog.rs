@@ -131,11 +131,15 @@ pub fn paint_row(
     cols: usize,
     scale: usize,
 ) {
-    let cw = GLYPH_W * scale;
-    let width = cols * cw;
-    fill_rect_px(fb, stride_px, w_px, h_px, x0, y0, width, GLYPH_H * scale, bg);
+    if scale == 0 {
+        return;
+    }
+    let cw = GLYPH_W.saturating_mul(scale);
+    let width = cols.saturating_mul(cw);
+    let height = GLYPH_H.saturating_mul(scale);
+    fill_rect_px(fb, stride_px, w_px, h_px, x0, y0, width, height, bg);
     for (col, g, _cells) in row.glyphs() {
-        let x = x0 + col * cw;
+        let x = x0.saturating_add(col.saturating_mul(cw));
         if x >= w_px || y0 >= h_px {
             continue;
         }
@@ -163,9 +167,17 @@ pub fn paint_ascii(
     fg: u32,
     scale: usize,
 ) {
+    if scale == 0 {
+        return;
+    }
+    let step = GLYPH_W.saturating_mul(scale);
     for (i, &ch) in bytes.iter().enumerate() {
+        let x = x0.saturating_add(i.saturating_mul(step));
+        if x >= w_px {
+            break;
+        }
         if let Some(bits) = font::glyph(ch) {
-            paint_bits(fb, stride_px, w_px, h_px, x0 + i * GLYPH_W * scale, y0, bits, 1, fg, scale);
+            paint_bits(fb, stride_px, w_px, h_px, x, y0, bits, 1, fg, scale);
         }
     }
 }
@@ -185,9 +197,12 @@ fn paint_bits(
     fg: u32,
     scale: usize,
 ) {
-    if scale <= 1 {
+    if scale == 0 || w_px > stride_px {
+        return;
+    }
+    if scale == 1 {
         for (gy, rowbits) in bits.chunks_exact(bytes_per_row).enumerate() {
-            let y = y0 + gy;
+            let y = y0.saturating_add(gy);
             if y >= h_px {
                 break;
             }
@@ -196,9 +211,10 @@ fn paint_bits(
                     if b & (0x80 >> bit) == 0 {
                         continue;
                     }
-                    let x = x0 + bx * 8 + bit;
+                    let x = x0.saturating_add(bx.saturating_mul(8).saturating_add(bit));
                     if x < w_px {
-                        if let Some(slot) = fb.get_mut(y * stride_px + x) {
+                        let idx = y.checked_mul(stride_px).and_then(|base| base.checked_add(x));
+                        if let Some(slot) = idx.and_then(|idx| fb.get_mut(idx)) {
                             *slot = fg;
                         }
                     }
@@ -213,7 +229,9 @@ fn paint_bits(
                 if b & (0x80 >> bit) == 0 {
                     continue;
                 }
-                fill_rect_px(fb, stride_px, w_px, h_px, x0 + (bx * 8 + bit) * scale, y0 + gy * scale, scale, scale, fg);
+                let x = x0.saturating_add(bx.saturating_mul(8).saturating_add(bit).saturating_mul(scale));
+                let y = y0.saturating_add(gy.saturating_mul(scale));
+                fill_rect_px(fb, stride_px, w_px, h_px, x, y, scale, scale, fg);
             }
         }
     }
@@ -224,15 +242,16 @@ fn paint_bits(
 pub fn fill_rect_px(fb: &mut [u32], stride_px: usize, w_px: usize, h_px: usize, x0: usize, y0: usize, rw: usize, rh: usize, color: u32) {
     let y1 = y0.saturating_add(rh).min(h_px);
     let x1 = x0.saturating_add(rw).min(w_px);
-    if x0 >= x1 || y0 >= y1 {
+    if w_px > stride_px || x0 >= x1 || y0 >= y1 {
         return;
     }
     for y in y0..y1 {
-        let base = y * stride_px;
-        if base + x1 > fb.len() {
+        let Some(base) = y.checked_mul(stride_px) else { return };
+        let Some(end) = base.checked_add(x1) else { return };
+        if end > fb.len() {
             return;
         }
-        fb[base + x0..base + x1].fill(color);
+        fb[base + x0..end].fill(color);
     }
 }
 
@@ -256,7 +275,7 @@ pub fn scroll_up_from(
     if dy == 0 {
         return;
     }
-    let total = stride_px * h_px;
+    let Some(total) = stride_px.checked_mul(h_px) else { return };
     if fb.len() < total {
         return;
     }
@@ -273,18 +292,21 @@ pub fn scroll_up(fb: &mut [u32], stride_px: usize, h_px: usize, lines: usize, bg
 }
 
 /// 版式矩形落到屏上：`lay` 是按「屏 ÷ 放大倍数」算的格子版式，四个量各乘回放大倍数。
-fn scaled_rect(x: u16, y: u16, w: u16, h: u16, scale: usize) -> gp::Rect {
-    let s = |v: u16| v as usize * scale;
+fn scaled_rect(x: u16, y: u16, w: u16, h: u32, scale: usize) -> gp::Rect {
+    let s = |v: u32| (v as usize).saturating_mul(scale);
     let f = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
-    gp::Rect { x: f(s(x)), y: f(s(y)), w: f(s(w)), h: f(s(h)) }
+    gp::Rect { x: f(s(x.into())), y: f(s(y.into())), w: f(s(w.into())), h: f(s(h)) }
 }
 
 /// 脏区：滚动了 → 整幅（屏矩形）；否则脏行带（含两端）与 `extra`（擦旧心跳
 /// 的那一行）取并集；都没有 → `None`。行带矩形按文字区给（x0 起、宽
 /// cols×8，各乘放大倍数）——右边距与底边永远黑，不必重传。
 pub fn dirty_rect(delta: &Delta, lay: &Layout, extra: Option<u16>, scale: usize) -> Option<(gp::Rect, u16, u16)> {
+    if scale == 0 || lay.rows == 0 {
+        return None;
+    }
     if delta.scrolled > 0 {
-        return Some((scaled_rect(0, 0, lay.w, lay.h, scale), 0, lay.rows.saturating_sub(1)));
+        return Some((scaled_rect(0, 0, lay.w, lay.h.into(), scale), 0, lay.rows - 1));
     }
     let (y0, y1) = match (delta.dirty(), extra) {
         (Some((a, b)), Some(e)) => (a.min(e), b.max(e)),
@@ -296,7 +318,7 @@ pub fn dirty_rect(delta: &Delta, lay: &Layout, extra: Option<u16>, scale: usize)
         return None;
     }
     let (rx, ry, rw, rh) = lay.row_rect(y0);
-    let h = (y1 - y0 + 1) as u16 * rh;
+    let h = (u32::from(y1) - u32::from(y0) + 1) * u32::from(rh);
     Some((scaled_rect(rx, ry, rw, h, scale), y0, y1))
 }
 
@@ -563,7 +585,8 @@ mod glue {
             self.hb_secs = secs;
             self.hb_row = last;
             let (rx, ry0, rw, rh) = lay.row_rect(a);
-            Some(scaled_rect(rx, ry0, rw, (last - a + 1) as u16 * rh, scale))
+            let height = (u32::from(last) - u32::from(a) + 1) * u32::from(rh);
+            Some(scaled_rect(rx, ry0, rw, height, scale))
         }
 
         /// 停绘（`LAUNCH ok` 行或第一张整幅 present，先到者）。
@@ -927,6 +950,27 @@ mod tests {
         paint_ascii(&mut short, 64, 64, 16, 0, 0, b"AB", 0xFFFF_FFFF, 1);
         assert_eq!(short.len(), 10, "short slice untouched in length");
         assert!(short.iter().any(|&p| p == 0x7777_7777), "short slice still addressable");
+    }
+
+    #[test]
+    fn zero_scale_never_draws_or_reports_damage() {
+        let mut face = Face::new(4, 1, 4).unwrap();
+        let delta = face.feed(b"A\n");
+        let mut fb = [3; 16 * 16];
+        paint_ascii(&mut fb, 16, 16, 16, 0, 0, b"A", 7, 0);
+        paint_row(&mut fb, 16, 16, 16, 0, 0, &face.row(0), 7, 0, 2, 0);
+        assert_eq!(fb, [3; 16 * 16]);
+        assert!(dirty_rect(&delta, &Layout::for_screen(128, 96), Some(0), 0).is_none());
+    }
+
+    #[test]
+    fn rectangle_fill_preserves_padding_and_rejects_invalid_stride() {
+        let mut fb = [3; 12];
+        fill_rect_px(&mut fb, 4, 3, 3, 1, 0, 2, 2, 7);
+        assert_eq!(fb, [3, 7, 7, 3, 3, 7, 7, 3, 3, 3, 3, 3]);
+        let before = fb;
+        fill_rect_px(&mut fb, 4, 5, 3, 0, 0, 5, 2, 9);
+        assert_eq!(fb, before);
     }
 
     /// 文本区上滚保留顶边距：第 0 行起在 y0=MARGIN_Y*scale，上滚时不能把旧第 0 行下半截
