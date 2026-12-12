@@ -73,6 +73,20 @@ def verify(directory, repository, commit, run_id, ref, event):
     return record
 
 
+def verify_boot_version(directory, version):
+    with file_at(directory, "boot-serial.log").open("rb") as stream:
+        for line in stream:
+            _, marker, tail = line.partition(b"BerryOS boot ")
+            if not marker:
+                continue
+            banner = re.match(rb"([A-Za-z0-9.+-]+) \(", tail)
+            if not banner or banner[1].decode("ascii") != version:
+                raise ValueError("first boot banner version does not match build record")
+            break
+        else:
+            raise ValueError("boot serial log has no BerryOS boot banner")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -81,9 +95,13 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--ref", default="refs/heads/main")
     parser.add_argument("--event", choices=("push", "workflow_dispatch"), default="push")
+    parser.add_argument("--require-boot-version", action="store_true",
+                        help="require the first serial boot banner to report the recorded version")
     args = parser.parse_args()
     try:
         record = verify(args.directory, args.repository, args.commit, args.run_id, args.ref, args.event)
+        if args.require_boot_version:
+            verify_boot_version(args.directory, record["version"])
     except (OSError, ValueError) as exc:
         parser.exit(1, f"image bundle verification failed: {exc}\n")
     print(json.dumps(record, sort_keys=True))
