@@ -3213,14 +3213,10 @@ fn cpio_catalog_scan(
 // H_VER，fb GOP 相）× mkcpio .berryver 烙印（rootfs 生成式条目），三元组
 // （ident/level/semver）双源对拍 → `eco: VER ok/mix` 观测行（非标记族）----
 
-/// VER 探针窗长（= sysver.rs 字符串段帽 STRS_CAP=128：头 20B + 字符串段
-/// 合同全覆盖；读 128B 是对拍面惯读宽度）。
-const VER_WIN_LEN: usize = 128;
-/// VER 探针窗（H_VER 前 128B——单页栈纪律：窗口走 static，STEP_WIN 同款）。
+/// 读同一页的 v1 前缀与完整版本扩展；静态窗不占单页栈。
+const VER_WIN_LEN: usize = svcmgr::version::VMO_READ_LEN;
 static mut VER_WIN: [u8; VER_WIN_LEN] = [0; VER_WIN_LEN];
-/// .berryver 内容窗（"<ident>|level <N>|v<semver>"——ident 帽同 VMO 面
-/// 字符串段 + 尾两段约 35B 绰余；盖不住 = 解析拒〔诚实拒，cpio 步进窗
-/// 同口径〕）。
+/// .berryver：63B ident + level 段 + 64B 版本，留出结尾余量。
 const VER_BVER_LEN: usize = 160;
 static mut VER_BVER_WIN: [u8; VER_BVER_LEN] = [0; VER_BVER_LEN];
 /// VER eco 行窗（mix 形最坏 = 双 ident + 双 lvl/semver 片段；256B 内现实
@@ -3313,7 +3309,7 @@ fn ver_check(console: Handle, h_ver: Handle) {
     if berry_vmo_read(h_ver, vwin.as_mut_ptr(), 0, VER_WIN_LEN) != 0 {
         trap();
     }
-    let Some((vident, vlevel, vsem)) = ver_parse_vmo(vwin) else {
+    let Some((vident, vlevel, vsem)) = ver_parse_vmo(&vwin[..svcmgr::version::VMO_PREFIX_LEN]) else {
         trap();
     };
     let Some((off, len)) = cpio_find(H_ROOTFS, b".berryver") else {
@@ -3325,11 +3321,11 @@ fn ver_check(console: Handle, h_ver: Handle) {
             VER_BVER_LEN,
         )
     };
-    let want = (len as usize).min(VER_BVER_LEN);
-    if want == 0 || berry_vmo_read(H_ROOTFS, bwin.as_mut_ptr(), off, want) != 0 {
+    let want = len as usize;
+    if want == 0 || want > VER_BVER_LEN || berry_vmo_read(H_ROOTFS, bwin.as_mut_ptr(), off, want) != 0 {
         trap();
     }
-    let Some((bident, blevel, bsem)) = svcmgr::version::parse_berryver(&bwin[..want]) else {
+    let Some((bident, blevel, bsem, bversion)) = svcmgr::version::parse_berryver(&bwin[..want]) else {
         trap();
     };
     let line: &mut [u8] = unsafe {
@@ -3339,7 +3335,8 @@ fn ver_check(console: Handle, h_ver: Handle) {
         )
     };
     let mut i = 0usize;
-    if vident == bident && vlevel == blevel && vsem == bsem {
+    let full_match = svcmgr::version::full_version_matches(vwin, bversion);
+    if vident == bident && vlevel == blevel && vsem == bsem && full_match {
         // 全等：`eco: VER ok <ident> lvl <N>`（手排行——数字节末段）。
         ver_push(line, &mut i, b"eco: VER ok ");
         ver_push(line, &mut i, vident);

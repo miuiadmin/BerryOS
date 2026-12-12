@@ -174,6 +174,15 @@ const fn put_str(img: &mut [u8; PAGE_SIZE], off: usize, s: &str) {
     img[off + b.len()] = 0; // NUL 结尾
 }
 
+/// v1 前缀最大 148B；页内独立扩展留出对齐间隔，不复用 v1 保留位。
+const VERSION_EXT_OFF: usize = 160;
+const VERSION_EXT_CAP: usize = 64;
+const VERSION_EXT_END: usize = VERSION_EXT_OFF + 8 + VERSION_EXT_CAP;
+const FULL_VERSION: &str = env!("CARGO_PKG_VERSION");
+const _: () = assert!(HDR_LEN + STRS_CAP <= VERSION_EXT_OFF);
+const _: () = assert!(FULL_VERSION.len() <= VERSION_EXT_CAP);
+const _: () = assert!(VERSION_EXT_END <= PAGE_SIZE);
+
 /// 版本身份页像（编译期整页成像；boot/ktest 共用唯一数据源）。
 const fn build_image() -> [u8; PAGE_SIZE] {
     let mut img = [0u8; PAGE_SIZE]; // rsv（offset 6）与页尾随零随零初始化
@@ -186,14 +195,23 @@ const fn build_image() -> [u8; PAGE_SIZE] {
     put_u16(&mut img, 18, FLAGS);
     put_str(&mut img, HDR_LEN, GIT_IDENT_RAW);
     put_str(&mut img, HDR_LEN + GIT_IDENT_RAW.len() + 1, RUSTC_VER);
+    put_u32(&mut img, VERSION_EXT_OFF, u32::from_le_bytes(*b"BVRX"));
+    put_u16(&mut img, VERSION_EXT_OFF + 4, 1);
+    put_u16(&mut img, VERSION_EXT_OFF + 6, FULL_VERSION.len() as u16);
+    let version = FULL_VERSION.as_bytes();
+    let mut i = 0;
+    while i < version.len() {
+        img[VERSION_EXT_OFF + 8 + i] = version[i];
+        i += 1;
+    }
     img
 }
 
 /// 版本身份页像（.rodata 常量——boot 建 VMO 只写 [`SYSVER_LEN`] 有效前缀）。
 pub const SYSVER_IMAGE: [u8; PAGE_SIZE] = build_image();
 
-/// 有效长（头 20B + 字符串段；对拍面读 VMO 前 128B 即全覆盖）。
-pub const SYSVER_LEN: usize = HDR_LEN + STRS_LEN;
+/// 有效长包括 v1 前缀和固定偏移的完整版本记录；旧读端仍只取 v1。
+pub const SYSVER_LEN: usize = VERSION_EXT_END;
 
 /// boot 建 version VMO：1 页 `create + commit + write` 三连（fbinfo VMO
 /// 同款页模型零新变体）+ 写入编译期页像。调用方持 VMO 以 READ-only rights
@@ -205,13 +223,9 @@ pub fn build_vmo() -> Option<Vmo> {
     Some(vmo)
 }
 
-/// 解析面：前缀缓冲（≥ [`SYSVER_LEN`] 有效长即够，对拍面惯读 128B）→
-/// (git ident, rustc 短版, level, semver)。magic/hdr_ver/rsv/字符串段
-/// 任一不符 → None（svcmgr 对拍与 ktest 同源口径——本函数单源）。
+/// 在 v1 前缀解析 (git ident, rustc 短版, level, semver)；不读取页尾扩展。
 pub fn parse(buf: &[u8]) -> Option<(&str, &str, u32, (u16, u16, u16))> {
-    if buf.len() < SYSVER_LEN {
-        return None;
-    }
+    let buf = buf.get(..(HDR_LEN + STRS_LEN))?;
     if u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) != SYSVER_MAGIC {
         return None;
     }
