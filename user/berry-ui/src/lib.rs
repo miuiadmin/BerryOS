@@ -2481,8 +2481,18 @@ impl<const N: usize> Ui<N> {
         diagnostic::hit_test(&self.nodes, self.root_slot, points, out)
     }
 
-    /// 按需导出 52B `A11yRegion` 语义树快照（零稳态额外堆分配；标签超过 32B 时按 UTF-8 字符边界截断）。
-    pub fn dump_a11y_regions(&self, out: &mut [sem::A11yRegion]) -> usize {
+    /// 按需导出调用方缓冲装得下的 52B P0 记录，不额外分配。
+    /// 所选标签超出 P0 上限或不是 UTF-8 时拒绝，保持 `out` 原值。
+    pub fn dump_a11y_regions(&self, out: &mut [sem::A11yRegion]) -> Result<usize, UiError> {
+        for entry in self.a11y_iter().take(out.len()) {
+            let label = entry.label.as_bytes();
+            if label.len() > sem::A11Y_LABEL_MAX {
+                return Err(UiError::TextTooLong { len: label.len() });
+            }
+            if core::str::from_utf8(label).is_err() {
+                return Err(UiError::NodeBad);
+            }
+        }
         let mut written = 0usize;
         for entry in self.a11y_iter() {
             if written >= out.len() {
@@ -2519,11 +2529,8 @@ impl<const N: usize> Ui<N> {
             let h = node.h.clamp(1, u16::MAX as i32) as u16;
             let mut label = [0u8; sem::A11Y_LABEL_MAX];
             let src = entry.label.as_bytes();
-            let mut copy_len = src.len().min(sem::A11Y_LABEL_MAX);
-            while copy_len > 0 && core::str::from_utf8(&src[..copy_len]).is_err() {
-                copy_len -= 1;
-            }
-            label[..copy_len].copy_from_slice(&src[..copy_len]);
+            let copy_len = src.len();
+            label[..copy_len].copy_from_slice(src);
             let role = entry.role.min(sem::A11Y_ROLE_GAME_REGION);
             out[written] = sem::A11yRegion {
                 node_id: entry.node.0.max(1),
@@ -2540,7 +2547,7 @@ impl<const N: usize> Ui<N> {
             };
             written += 1;
         }
-        written
+        Ok(written)
     }
 
     // —— press_map 声明式 pressed 短路径（GUI-6 D18——§7.1） ——
@@ -4677,8 +4684,9 @@ mod opacity_tests {
                 },
             )
             .unwrap();
-        ui.set_a11y(btn, 1, b"RunActionBtn_1234567890_1234567890_EXTRA")
-            .unwrap();
+        ui.set_a11y(root, 0, b"Root").unwrap();
+        let too_long = "界界界界界界界界界界界";
+        ui.set_a11y(btn, 1, too_long.as_bytes()).unwrap();
         ui.layout();
 
         let mut layout_out = [diagnostic::LayoutDumpEntry {
@@ -4727,10 +4735,16 @@ mod opacity_tests {
             label_len: 0,
             label: [0; sem::A11Y_LABEL_MAX],
         }; 4];
-        let n_regs = ui.dump_a11y_regions(&mut regs);
-        assert_eq!(n_regs, 1);
+        let untouched = regs;
+        assert_eq!(ui.dump_a11y_regions(&mut regs), Err(crate::UiError::TextTooLong { len: 33 }));
+        assert_eq!(regs, untouched, "a rejected snapshot must not contain a partial prefix");
+        assert!(ui.take_a11y(root));
+        let exact_label = [b'R'; sem::A11Y_LABEL_MAX];
+        ui.set_a11y(btn, 1, &exact_label).unwrap();
+        assert_eq!(ui.dump_a11y_regions(&mut regs), Ok(1));
         assert!(regs[0].w > 0 && regs[0].h > 0);
         assert_eq!(regs[0].label_len as usize, sem::A11Y_LABEL_MAX);
+        assert_eq!(regs[0].label, exact_label);
         assert!(sem::a11y_region_roundtrip(&regs[0]));
     }
 }
