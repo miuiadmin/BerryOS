@@ -89,6 +89,7 @@ VARIANTS: dict[str, Variant] = {
     ),
     "server-with-desktop": Variant(
         exact=(), prefix=(), anchors_only=True,
+        allow_gui=True,  # 只纳入下方锚点声明的叠加组件。
         anchors=SERVER_HEADLESS_ANCHORS + DESKTOP_ENV_LAYER,
     ),
     "watch": Variant(
@@ -384,9 +385,8 @@ def _selftest() -> int:
         and not any(k.startswith("app/") and k.endswith(".bap") for k in watch_all))
     n_base = len(base_entries) + len(base_links)
     for name, var in VARIANTS.items():
-        check_table(base_entries, base_links, name, var)
-        out_entries, out_links = derive(base_entries, base_links, var)
-        check_derived(out_entries, out_links)
+        out_entries, out_links, planned_base = plan(name, DEFAULT_BASE)
+        leg(f"{name}：计划基座计数正确", planned_base == n_base)
         n_out = len(out_entries) + len(out_links)
         leg(f"{name}：非空且真减了东西", 0 < n_out < n_base)
         leg(f"{name}：子集不变量（名与路径/目标逐字同基座）",
@@ -409,8 +409,9 @@ def _selftest() -> int:
               f"{len(out_links)}）")
 
     # ③b v4 刀3：GUI 家族负依赖门四腿。
-    leg("家族门：真实 cli 派生零家族命中",  # plan() 已含门——跑过即证
-        True)
+    cli_entries, _, _ = plan("cli", DEFAULT_BASE)
+    leg("家族门：真实 cli 派生零家族命中",
+        not any(n in GUI_FAMILY_EXACT or n.startswith(GUI_FAMILY_PREFIX) for n in cli_entries))
     leaky = {**synth_entries, "bin/gui-leaky": "u/leaky"}
     leaky_entries, _ = derive(leaky, synth_links, v)
     try:
