@@ -109,7 +109,8 @@ pub const RUSTC_VER: &str = match option_env!("BERRY_RUSTC_VER") {
 /// flags 位（bit0 = debug_assertions；cfg! 编译期定值）。
 const FLAGS: u16 = 0 | (cfg!(debug_assertions) as u16);
 
-/// CARGO_PKG_VERSION（"maj.min.patch"）编译期解析为 u16 三元组。
+/// 将 Cargo 校验过的 SemVer 投影为冻结 VMO 的数字三元组。
+/// 预发布与构建元数据仍由完整版本串和构建标识承载。
 const fn parse_semver(v: &str) -> (u16, u16, u16) {
     let b = v.as_bytes();
     let mut out = [0u16; 3];
@@ -117,6 +118,9 @@ const fn parse_semver(v: &str) -> (u16, u16, u16) {
     let mut cur: u32 = 0;
     let mut i = 0;
     while i < b.len() {
+        if b[i] == b'-' || b[i] == b'+' {
+            break;
+        }
         if b[i] == b'.' {
             out[idx] = cur as u16;
             idx += 1;
@@ -132,6 +136,13 @@ const fn parse_semver(v: &str) -> (u16, u16, u16) {
 
 /// semver 三元组（= CARGO_PKG_VERSION；banner 同源常量）。
 pub const SEMVER: (u16, u16, u16) = parse_semver(env!("CARGO_PKG_VERSION"));
+
+const _: () = {
+    let stable = parse_semver("0.2.1");
+    let beta = parse_semver("0.2.1-beta.2+ci.3");
+    assert!(stable.0 == 0 && stable.1 == 2 && stable.2 == 1);
+    assert!(beta.0 == stable.0 && beta.1 == stable.1 && beta.2 == stable.2);
+};
 
 /// 字符串段实长（ident + NUL + rustc + NUL）。
 const STRS_LEN: usize = GIT_IDENT_RAW.len() + 1 + RUSTC_VER.len() + 1;
