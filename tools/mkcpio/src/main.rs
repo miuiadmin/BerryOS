@@ -230,13 +230,11 @@ fn berryver_bytes() -> Result<Vec<u8>, String> {
     let ident = git_ident(&root);
     let level = abi_level(&root)?;
     let semver = workspace_semver(&root)?;
-    // P2-5 四面同值：uname 面（user/berry-libc/src/sys.rs UNAME_RELEASE_STR
-    // 回退值）≠ semver 单源即 FAIL——Python _uname_release_face 同款。
-    let uname = uname_release_face(&root)?;
-    if uname != semver {
-        return Err(format!(
-            ".berryver uname 面漂移：sys.rs 回退 {uname:?} ≠ 根 Cargo.toml {semver:?}（规则 14 四面同值——升版须同笔更新 user/berry-libc/src/sys.rs 回退值）"
-        ));
+    let snapshot = root.join("user/berry-libc/uname-release.txt");
+    let uname = std::fs::read(&snapshot)
+        .map_err(|e| format!(".berryver uname 快照读 {}: {e}", snapshot.display()))?;
+    if uname != format!("{semver}\n").as_bytes() {
+        return Err(".berryver uname 快照与根 Cargo.toml 不一致；运行 python3 tools/sync-uname-version.py --write".into());
     }
     Ok(format!("{ident}|level {level}|v{semver}").into_bytes())
 }
@@ -329,29 +327,4 @@ fn workspace_semver(root: &std::path::Path) -> Result<String, String> {
         }
     }
     Err("根 Cargo.toml [workspace.package].version 非字符串/缺席（.berryver semver 单源）".to_string())
-}
-
-fn uname_release_face(root: &std::path::Path) -> Result<String, String> {
-    let path = root.join("user").join("berry-libc").join("src").join("sys.rs");
-    let src = std::fs::read_to_string(&path)
-        .map_err(|e| format!(".berryver uname 面读 {}: {e}", path.display()))?;
-    // 与 Python 正则 `const UNAME_RELEASE_STR … None => "<semver>"` 同锚。
-    let key = "const UNAME_RELEASE_STR";
-    let anchor = src.find(key).ok_or_else(|| {
-        format!(
-            ".berryver uname 面锚点失配：{} 无 UNAME_RELEASE_STR 回退臂（sys.rs 改形——本守卫须随迁）",
-            path.display()
-        )
-    })?;
-    let tail = &src[anchor..];
-    let arm = tail.find("None =>").ok_or_else(|| {
-        format!(
-            ".berryver uname 面锚点失配：{} 无 None => 回退臂（sys.rs 改形——本守卫须随迁）",
-            path.display()
-        )
-    })?;
-    let after = tail[arm + "None =>".len()..].trim_start();
-    let q = after.find('"').ok_or("uname 面回退臂无字符串字面量")?;
-    let end = after[q + 1..].find('"').ok_or("uname 面回退臂字符串未闭合")?;
-    Ok(after[q + 1..q + 1 + end].to_string())
 }
