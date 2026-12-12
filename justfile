@@ -1989,6 +1989,7 @@ test-host: check-contributor-links
     # 门禁自身坏静默劣化（ksproto 未接线判例同族）。改 berry_assemble.py /
     # rootfs-manifest.toml / abi.toml 平台 level 联动面必跑。
     python3 tools/berry_assemble.py --selftest
+    python3 tools/test-product-image-dispatch.py
     # V-0a 刀 1：berry-efi（EFI 结构最小面——偏移/尺寸/签名/UTF-16 编码
     # host 钉板）+ elf2pe 自检（合成 ELF 全链转换钉板 + 未知重定位型负样本）
     # + mkfat --selftest（--put 引导盘构造面：链回读/嵌套目录/负样本——此前
@@ -3143,9 +3144,10 @@ image-product product:
     #   pc（rich 基线）→ 现役 just image 链（同产物面）
     FORM=$(python3 -c "import json;print(json.load(open('out/products/{{product}}/resolved-plan.json'))['product']['form'])")
     SIZE=$(python3 -c "import json;print(json.load(open('out/products/{{product}}/resolved-plan.json'))['storage']['image_size_mib'])")
+    ROUTE=$(PYTHONPATH=tools python3 -c 'import sys; from berry_assemble import normalize_form; print(normalize_form(sys.argv[1]))' "$FORM")
     echo "image-product: form=$FORM size=${SIZE}MiB"
-    case "$FORM" in
-      server)
+    case "$ROUTE" in
+      server-headless)
         just build build-boot
         just build-user-server-headless
         test -f {{KERNEL}} || { echo "kernel ELF 缺失（{{KERNEL}}）——先 just build"; exit 1; }
@@ -3165,11 +3167,11 @@ image-product product:
             --manifest-name {{product}}.manifest.txt
         echo "image-product: out/products/{{product}}/berryos-{{product}}.img（$(du -h out/products/{{product}}/berryos-{{product}}.img | cut -f1)）"
         ;;
-      pc)
+      desktop)
         just image
         ;;
       *)
-        echo "image-product: form=$FORM 实产链未接线（现役 server|pc——v4 刀3 后继扩 tablet/watch）"
+        echo "image-product: form=$FORM 实产链未接线（现役 server-headless / desktop）"
         exit 1
         ;;
     esac
