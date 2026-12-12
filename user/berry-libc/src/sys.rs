@@ -283,9 +283,11 @@ pub extern "C" fn gethostname(name: *mut c_char, len: size_t) -> c_int {
 }
 
 /// musl struct utsname = 6 × 65B 字段。
+const UTS_FIELD_CAP: usize = 65;
+
 #[repr(C)]
 pub struct Utsname {
-    fields: [[c_char; 65]; 6],
+    fields: [[c_char; UTS_FIELD_CAP]; 6],
 }
 
 static UNAME_SYSNAME: [c_char; 8] = *b"BerryOS\0";
@@ -312,6 +314,7 @@ const UNAME_RELEASE_STR: &str = match option_env!("BERRY_UNAME_RELEASE") {
     // 核：文件 :7 + git tag v0.2.0）。
     None => "0.2.0",
 };
+const _: () = assert!(UNAME_RELEASE_STR.len() < UTS_FIELD_CAP, "uname release must fit utsname including NUL");
 static UNAME_RELEASE: [c_char; UNAME_RELEASE_STR.len() + 1] = cstr_nul(UNAME_RELEASE_STR);
 
 /// &str → 带 NUL 终止的定长 c 数组（余位补 0；N 短于内容时编译期索引
@@ -340,7 +343,7 @@ pub extern "C" fn uname(u: *mut Utsname) -> c_int {
         ];
         for (i, s) in srcs.iter().enumerate() {
             let f = (*u).fields[i].as_mut_ptr();
-            crate::strmem::memset_volatile(f, 0, 65);
+            crate::strmem::memset_volatile(f, 0, UTS_FIELD_CAP);
             crate::strmem::memcpy_volatile(f, s.as_ptr(), s.len());
         }
     }
