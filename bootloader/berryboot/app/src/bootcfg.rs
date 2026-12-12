@@ -69,7 +69,7 @@ pub const MS_LOAD: usize = 4;
 /// `(w0 + 31) & !31` 同源；非对齐宽传 QEMU 后 surface 按对齐几何建、扫出断裂）。
 #[inline]
 pub const fn align_width(w0: u32) -> u32 {
-    (w0 + 31) & !31
+    w0.saturating_add(31) & !31
 }
 
 /// 几何上限：版式单源 `Layout::for_screen` 拒绝超过 `1 << 15` 的边；缓冲字节
@@ -300,13 +300,12 @@ pub fn elf_note_u32(elf: &[u8], name: &[u8], note_type: u32) -> Option<u32> {
         if rd_u32(p)? != PT_NOTE {
             continue;
         }
-        let off = rd_u64(p + 8)? as usize;
-        let filesz = rd_u64(p + 32)? as usize;
-        let end = off.checked_add(filesz)?;
-        if end > elf.len() {
-            continue; // 段越出整档：跳过这条（别的段仍可能带注）
-        }
-        if let Some(v) = notes_find(&elf[off..end], name, note_type) {
+        let off = rd_u64(p + 8)?;
+        let size = rd_u64(p + 32)?;
+        let Some(notes) = note_payload(elf, off, size) else {
+            continue; // 单个无效段不遮蔽后续可读注记。
+        };
+        if let Some(v) = notes_find(notes, name, note_type) {
             return Some(v);
         }
     }
@@ -326,17 +325,23 @@ pub fn elf_note_u32(elf: &[u8], name: &[u8], note_type: u32) -> Option<u32> {
         if rd_u32(s + 4)? != SHT_NOTE {
             continue;
         }
-        let off = rd_u64(s + 24)? as usize;
-        let size = rd_u64(s + 32)? as usize;
-        let end = off.checked_add(size)?;
-        if end > elf.len() {
+        let off = rd_u64(s + 24)?;
+        let size = rd_u64(s + 32)?;
+        let Some(notes) = note_payload(elf, off, size) else {
             continue;
-        }
-        if let Some(v) = notes_find(&elf[off..end], name, note_type) {
+        };
+        if let Some(v) = notes_find(notes, name, note_type) {
             return Some(v);
         }
     }
     None
+}
+
+/// 无效的单条文件区间不影响同表的其他条目。
+fn note_payload(elf: &[u8], offset: u64, size: u64) -> Option<&[u8]> {
+    let start = usize::try_from(offset).ok()?;
+    let len = usize::try_from(size).ok()?;
+    elf.get(start..start.checked_add(len)?)
 }
 
 /// 在一段 note 字节流里按名与类型找描述首 u32。
@@ -490,7 +495,7 @@ impl<'a> LoaderLog<'a> {
     /// 剩余可写字节数。
     #[inline]
     pub fn room(&self) -> usize {
-        LOADER_LOG_CAP.saturating_sub(self.len)
+        self.buf.len().min(LOADER_LOG_CAP).saturating_sub(self.len)
     }
 
     /// 追加一行（`line` 不带行尾；写入时补 LF）。超出帽即整行丢弃并计一行，
@@ -550,7 +555,29 @@ mod tests {
     }
 
     #[test]
+    fn caller_capacity_limits_loader_log() {
+        let mut empty = LoaderLog::new(&mut []);
+        assert!(!empty.append_line(b""));
+        assert_eq!(empty.dropped, 1);
+
+        let mut bytes = [0; 4];
+        let mut log = LoaderLog::new(&mut bytes);
+        assert!(log.append_line(b"abc"));
+        assert_eq!(log.room(), 0);
+        assert!(!log.append_line(b"x"));
+        assert_eq!(log.content(), b"abc\n");
+        assert_eq!(log.dropped, 1);
+    }
+
+    #[test]
+    fn note_payload_checks_file_bounds() {
+        assert_eq!(note_payload(b"abcd", 2, 2), Some(&b"cd"[..]));
+        assert_eq!(note_payload(b"abcd", 2, 3), None);
+    }
+
+    #[test]
     fn align_width_matches_kernel_rule() {
+        assert_eq!(align_width(u32::MAX), u32::MAX & !31);
         assert_eq!(align_width(1080), 1088);
         assert_eq!(align_width(1088), 1088);
         assert_eq!(align_width(480), 480);
