@@ -7515,6 +7515,11 @@ fn test_sysver() {
         cfg!(debug_assertions),
         "SYSVER：flags bit0 须 = debug_assertions"
     );
+    // 独立读回冻结前缀后的扩展，确保生产路径没有只写 v1 前缀。
+    assert_eq!(&buf[160..166], b"BVRX\x01\x00", "SYSVER：完整版本扩展头");
+    let full_version = env!("CARGO_PKG_VERSION").as_bytes();
+    assert_eq!(u16::from_le_bytes([buf[166], buf[167]]) as usize, full_version.len());
+    assert_eq!(&buf[168..168 + full_version.len()], full_version);
     berry_hal_aarch64::uart_puts(b"SYSVER ok\n");
 }
 
