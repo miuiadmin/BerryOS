@@ -12,6 +12,43 @@ use common::Rng;
 const REPLICAS: usize = 5;
 const SEEDS: u64 = 24;
 
+#[test]
+fn local_text_edits_match_a_vector_after_every_step() {
+    // 四步覆盖头、中、尾插入，以及头、中、尾删除。枚举短序列，失败可直接重放。
+    const OPS: usize = 6;
+    const ALPHABET: [char; 4] = ['a', '莓', '🫐', '\u{0301}'];
+    for trace in 0..OPS.pow(ALPHABET.len() as u32) {
+        let mut seq = TextSeq::new();
+        let mut model = Vec::new();
+        let mut script = trace;
+        for (step, ch) in ALPHABET.into_iter().enumerate() {
+            let op = script % OPS;
+            script /= OPS;
+            let stamp = Stamp::new(ReplicaId(1), step as u64);
+            let len = model.len();
+            if op < 3 {
+                let pos = [0, len / 2, len][op];
+                assert!(seq.insert(pos, ch, stamp), "trace {trace}, step {step}");
+                model.insert(pos, (stamp, ch));
+                assert!(!seq.insert(pos, ch, stamp), "duplicate stamp was accepted");
+            } else {
+                let pos = [0, len / 2, len.saturating_sub(1)][op - 3];
+                let expected = (pos < len).then(|| model.remove(pos).0);
+                assert_eq!(seq.remove(pos), expected, "trace {trace}, step {step}");
+                if let Some(removed) = expected {
+                    assert!(seq.has_atom(removed), "removed atom must leave a tombstone");
+                }
+            }
+            assert!(!seq.insert(model.len() + 1, ch, stamp));
+            assert_eq!(seq.remove(model.len()), None);
+            assert_eq!(seq.len(), model.len(), "trace {trace}, step {step}");
+            assert_eq!(seq.is_empty(), model.is_empty(), "trace {trace}, step {step}");
+            let expected: String = model.iter().map(|&(_, ch)| ch).collect();
+            assert_eq!(seq.text(), expected, "trace {trace}, step {step}");
+        }
+    }
+}
+
 /// 一份千行文本：每行 70 个字符（4 位行号、空格、64 个字母、换行）。
 fn thousand_lines() -> String {
     (0..1000).map(|i| format!("{i:04} {}\n", "abcdefghij".repeat(4))).collect()
