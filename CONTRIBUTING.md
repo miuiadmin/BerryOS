@@ -42,6 +42,10 @@ This checks all four checksummed files and the recorded source run. Checksums an
 
 A successful image build does not create a tag or a GitHub Release. Attaching an image to an existing tagged release and [publishing the SDK](.github/workflows/sdk-publish.yml) are separate operations, not PR checks.
 
+## Inspecting versions before a release
+
+Run `python3 tools/ver_inventory.py --revision <commit>` to list committed system, platform API, Cargo package, and app manifest versions. This lists source declarations, not the packages actually included in an image. For a planned beta, pass `--expect-beta-tag <v0.x.y-beta.N>` to check the name against the committed system version. Neither operation creates tags or releases.
+
 ## Security
 
 For vulnerabilities, use the private reporting channel in [SECURITY.md](SECURITY.md), not a public issue or PR.
