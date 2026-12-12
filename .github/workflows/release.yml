@@ -31,8 +31,8 @@ env:
 jobs:
   image:
     name: Bootable image (just image + EFI boot smoke)
-    # 仓库条件：本文件按公开形态撰写、随白名单镜像进公开仓；在别的仓库
-    # （含开发主仓）上整作业跳过。
+    # 仓库条件：作业只在 miuiadmin/BerryOS 上执行；fork 或其它仓库上跳过
+    # （镜像构建与 EFI 冒烟绑定本仓）。
     if: github.repository == 'miuiadmin/BerryOS'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
