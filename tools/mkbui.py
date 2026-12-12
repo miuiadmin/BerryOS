@@ -155,6 +155,22 @@ def _selftest() -> int:
     except BuiError:
         pass
 
+    # 与 berry-svcctl 的 BUI1 单测共享合同：条数必须相等，0 留作保留标签。
+    one = encode_bui([(1, b"")])
+    two = encode_bui([(1, b""), (2, b"")])
+    assert len(verify_bui(one)) == 1 and len(verify_bui(two)) == 2
+    for bad, expected in (
+        (one[:8] + b"\x00" + one[9:], "forbidden tag"),
+        (two[:6] + b"\x01" + two[7:], "node count mismatch"),
+        (two[:len(one)], "node count mismatch"),
+    ):
+        try:
+            verify_bui(bad)
+        except BuiError as exc:
+            assert expected in str(exc), str(exc)
+        else:
+            raise AssertionError(f"expected {expected}")
+
     with tempfile.TemporaryDirectory() as td:
         p_in = Path(td) / "main.bui.toml"
         p_out = Path(td) / "main.bui"
@@ -162,7 +178,7 @@ def _selftest() -> int:
         p_out.write_bytes(compile_bui_toml(p_in.read_text(encoding="utf-8")))
         assert verify_bui(p_out.read_bytes()) == parsed
 
-    print("mkbui: selftest ok (5/5)")
+    print("mkbui: selftest ok")
     return 0
 
 
