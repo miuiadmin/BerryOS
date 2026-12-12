@@ -37,8 +37,8 @@ env:
 jobs:
   arm64:
     name: ARM64 · build + boot smoke
-    # 仓库条件：本文件按公开形态撰写、随白名单镜像进公开仓；在别的仓库
-    # （含开发主仓）上整作业跳过——那边的 CI 是另一套。
+    # 仓库条件：作业只在 miuiadmin/BerryOS 上执行；fork 或其它仓库上跳过
+    # ——各自的 CI 是另一套，本套检查与镜像产物绑定本仓。
     if: github.repository == 'miuiadmin/BerryOS'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
