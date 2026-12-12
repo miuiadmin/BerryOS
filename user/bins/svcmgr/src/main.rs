@@ -3269,52 +3269,6 @@ fn ver_parse_vmo(buf: &[u8]) -> Option<(&[u8], u32, (u16, u16, u16))> {
     Some((ident.as_bytes(), level, semver))
 }
 
-/// 无符号十进制（u32 帽；空串/非数字/溢出 = None——.berryver 段面严格
-/// 口径）。
-fn ver_dec_u32(s: &[u8]) -> Option<u32> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut v: u32 = 0;
-    for &b in s {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        v = v.checked_mul(10)?.checked_add((b - b'0') as u32)?;
-    }
-    Some(v)
-}
-
-/// .berryver 内容解析："<git-describe>|level <N>|v<maj>.<min>.<patch>"
-/// 单行（mkcpio 烙印合同无尾随换行；尾随 \n 容忍 = 防御面，对冻结产链
-/// 零观感差）→ (ident, level, semver)。ident 空串/段缺席/数字溢出/
-/// semver 分量超 u16 = None。
-fn ver_parse_berryver(buf: &[u8]) -> Option<(&[u8], u32, (u16, u16, u16))> {
-    let mut s = buf;
-    while s.last() == Some(&b'\n') {
-        s = &s[..s.len() - 1];
-    }
-    let p1 = s.iter().position(|&b| b == b'|')?;
-    let ident = &s[..p1];
-    if ident.is_empty() {
-        return None;
-    }
-    let s = s[p1 + 1..].strip_prefix(b"level ")?;
-    let p2 = s.iter().position(|&b| b == b'|')?;
-    let level = ver_dec_u32(&s[..p2])?;
-    let s = s[p2 + 1..].strip_prefix(b"v")?;
-    let d1 = s.iter().position(|&b| b == b'.')?;
-    let maj = ver_dec_u32(&s[..d1])?;
-    let s = &s[d1 + 1..];
-    let d2 = s.iter().position(|&b| b == b'.')?;
-    let min = ver_dec_u32(&s[..d2])?;
-    let pat = ver_dec_u32(&s[d2 + 1..])?;
-    if maj > u16::MAX as u32 || min > u16::MAX as u32 || pat > u16::MAX as u32 {
-        return None;
-    }
-    Some((ident, level, (maj as u16, min as u16, pat as u16)))
-}
-
 /// 行内追加片段（容量执法：窗恒留 1B \n 槽，超宽截断——「宁截断不炸
 /// 机」eco_note 同款）。§A145：cursor 派生长度、字面经 `b"…"` 整体入参
 /// ——零手数定长界。
@@ -3375,7 +3329,7 @@ fn ver_check(console: Handle, h_ver: Handle) {
     if want == 0 || berry_vmo_read(H_ROOTFS, bwin.as_mut_ptr(), off, want) != 0 {
         trap();
     }
-    let Some((bident, blevel, bsem)) = ver_parse_berryver(&bwin[..want]) else {
+    let Some((bident, blevel, bsem)) = svcmgr::version::parse_berryver(&bwin[..want]) else {
         trap();
     };
     let line: &mut [u8] = unsafe {

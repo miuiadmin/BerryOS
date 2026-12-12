@@ -7498,7 +7498,8 @@ fn test_sysver() {
         "SYSVER：level 须 == abi_gen BERRY_PLATFORM_LEVEL"
     );
     // semver 独立对账：运行期 split + parse（非 const parse_semver 路径）。
-    let mut it = env!("CARGO_PKG_VERSION").split('.');
+    let core = env!("CARGO_PKG_VERSION").split(['-', '+']).next().unwrap_or("");
+    let mut it = core.split('.');
     let want = (
         it.next().and_then(|s| s.parse::<u16>().ok()),
         it.next().and_then(|s| s.parse::<u16>().ok()),
