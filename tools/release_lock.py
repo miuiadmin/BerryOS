@@ -51,6 +51,7 @@ CLAIM_LEVELS: tuple[str, ...] = (
     "L4_SUPPORTED",
 )
 CLAIM_LEVEL_SET: frozenset[str] = frozenset(CLAIM_LEVELS)
+FORM_FACTOR_VALUES = ("server-headless", "watch", "phone", "tablet", "desktop")
 BCTS_RESULT_VALUES: frozenset[str] = frozenset({"pass", "fail", "not-run"})
 
 INPUT_SECTIONS: tuple[str, ...] = ("core", "soc", "board", "product")
@@ -578,6 +579,10 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
             st = ver["bringup_stage"]
             if not _is_int(st) or not (0 <= st <= 5):
                 errors.append("[verification].bringup_stage 须为 0..5 整数")
+        if "form_factor" in ver:
+            form = ver["form_factor"]
+            if not isinstance(form, str) or form not in FORM_FACTOR_VALUES:
+                errors.append(f"[verification].form_factor 须属于 {list(FORM_FACTOR_VALUES)}")
         if "bcts_result" in ver and ver["bcts_result"] not in BCTS_RESULT_VALUES:
             errors.append(f"[verification].bcts_result 须属于 {sorted(BCTS_RESULT_VALUES)}")
         if "recovery_drill_verified" in ver and not isinstance(ver["recovery_drill_verified"], bool):
@@ -819,6 +824,30 @@ def _selftest() -> int:
             base_doc["supply_chain"]["canonical_sha256"] = compute_canonical_sha256(base_doc)
         errs = verify_lock(base_doc)
         leg(name, any(expect_substr in e for e in errs), "; ".join(errs))
+
+    for form in FORM_FACTOR_VALUES:
+        spec = _sample_spec("L4_SUPPORTED")
+        spec["verification"]["form_factor"] = form
+        if form == "watch":
+            spec["verification"]["power_budget_report_sha256"] = "4" * 64
+        _, text = generate_lock(spec)
+        errors = verify_lock(tomllib.loads(text))
+        leg(f"形态正例：{form} 回读", not errors, "; ".join(errors))
+
+    for bad_form in ("Watch", "wacth", "server", 123, ["watch"], {"name": "watch"}):
+        expect_invalid(
+            f"形态拒面：{bad_form!r}",
+            lambda d: d["verification"].__setitem__("form_factor", bad_form),
+            "[verification].form_factor",
+        )
+        spec = _sample_spec("L1_ASSEMBLABLE")
+        spec["verification"]["form_factor"] = bad_form
+        try:
+            generate_lock(spec)
+        except ValueError as exc:
+            leg(f"生成拒面：{bad_form!r}", "[verification].form_factor" in str(exc), str(exc))
+        else:
+            leg(f"生成拒面：{bad_form!r}", False)
 
     expect_invalid(
         "拒面：L4_SUPPORTED 缺实机恢复记录",
