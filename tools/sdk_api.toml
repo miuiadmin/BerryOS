@@ -303,7 +303,7 @@ channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
@@ -423,7 +423,7 @@ channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
@@ -435,7 +435,7 @@ channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
@@ -447,7 +447,7 @@ channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
@@ -495,7 +495,7 @@ channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
@@ -891,7 +891,7 @@ channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
@@ -963,7 +963,7 @@ channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
@@ -975,7 +975,7 @@ channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
@@ -987,7 +987,7 @@ channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
@@ -1625,7 +1625,7 @@ channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
@@ -1637,7 +1637,7 @@ channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
@@ -1841,7 +1841,7 @@ channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = ".agents/plans/2026-11-29-桌面文字与图标渲染体系改造计划.md"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
@@ -1889,7 +1889,7 @@ channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = ".agents/plans/2026-11-29-桌面文字与图标渲染体系改造计划.md"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
@@ -1913,7 +1913,7 @@ channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
 stability = "stable"
-spec = ".agents/plans/2026-11-29-桌面文字与图标渲染体系改造计划.md"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]

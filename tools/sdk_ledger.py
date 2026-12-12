@@ -64,9 +64,9 @@ SPEC_BY_MODULE = {
     "theme": "docs/BerryUI-TriPlatformControls-v1.15.md",
     "step": "docs/GUI-6实施设计草案-v1.0.md",
     "text_edit": "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md",
-    "vector": ".agents/plans/2026-11-29-桌面文字与图标渲染体系改造计划.md",
-    "tokens": ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md",
-    "flow": ".agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md",
+    "vector": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md",
+    "tokens": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md",
+    "flow": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md",
 }
 DEFAULT_SPEC = "docs/BerryUI-F2核心盘点-v1.0.md"
 # 组件包还是实验档；其余名字应用已经在用，按稳定档入账。

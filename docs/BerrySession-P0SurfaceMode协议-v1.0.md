@@ -1,8 +1,10 @@
 # BerrySession P0 Surface Mode 协议
 
-> 版本：**1.0**｜2026-11-08
+> 版本：**1.0.1**｜2026-12-13（1.0：2026-11-08）
 >
-> 定位：GUI P0 的 UI 形态与 Surface Mode 协议规格。执行序权威 = [GUI框架地基路线-v1.20.md](GUI框架地基路线-v1.20.md)；多形态裁决 = ADR #67 与 [GUI-12-复杂应用与游戏UI形态深研-2026-11.md](../research/GUI-12-复杂应用与游戏UI形态深研-2026-11.md)。本文冻结 `berry-guiproto::surface` 的词表、wire 布局、不变量与 host 测试；P1 已按本协议完成 escape 授权与生产接线，见 [BerrySession-P1SurfaceMode生产接线-v1.0.md](BerrySession-P1SurfaceMode生产接线-v1.0.md)。
+> 定位：GUI P0 的 UI 形态与 Surface Mode 协议规格。执行序权威 = [GUI框架地基路线-v1.20.md](GUI框架地基路线-v1.20.md)；多形态裁决 = ADR #67 与 [GUI-12-复杂应用与游戏UI形态深研-2026-11.md](../research/GUI-12-复杂应用与游戏UI形态深研-2026-11.md)。本文记录 `berry-guiproto::surface` 的词表、wire 布局、不变量与历史 host 测试；历史 P1 接线见 [BerrySession-P1SurfaceMode生产接线-v1.0.md](BerrySession-P1SurfaceMode生产接线-v1.0.md)。
+>
+> 实况说明：公仓的 `user/berry-guiproto/src/surface.rs` 是未编译的留档实现。现役 `berry_ui::sem` 的扁平记录与读屏模型的共同编号由 §7 的宿主测试固定；历史测试不构成 P1 当前在公仓运行的证据。
 
 ## §1 一个契约，三条路径
 
@@ -299,6 +301,7 @@ bit0 Visible
 bit1 Focused
 bit2 Disabled
 bit3 Checked
+bit4 Selected
 ```
 
 不变量：
@@ -323,7 +326,9 @@ parse_a11y_region
 
 ## §7 测试证据
 
-新增：
+现役公仓测试：[`user/berry-ui/tests/a11y_contract.rs`](../user/berry-ui/tests/a11y_contract.rs) 对拍 `berry_ui::sem` 与 `berry-a11y` 的角色和状态编号，并按固定字节核对 52 字节记录的编码与解析。读屏的单动作编号与 64 字节标签是不同的数据契约，不与本文的动作位图或 32 字节线标签对拍。
+
+下列为历史测试记录，所列 `surface_mode.rs` 测试文件不在当前公仓，不计入现役门禁覆盖：
 
 ```text
 user/berry-guiproto/tests/surface_mode.rs
