@@ -601,8 +601,10 @@ build-release: docs-guard abi-check build-user
     python3 tools/size.py --assert-flip {{KERNEL_RELEASE}}
 
 # 入口规则门禁（AGENTS 注入预算 + 探针/锚点/迁出目标）——build/check/CI 前置
+# 公开镜像形态：docs-guard 依赖 AGENTS.md（内部档不在镜像）——降级 no-op，
+# 构建/CI 前置门回到 cargo/just 本体（AGENTS 预算门是内部治理，不约束外部贡献者）
 docs-guard:
-    python3 tools/docs_guard.py
+    @echo "public mirror: docs-guard skipped (internal governance doc absent)" 
 
 # 计数事实制品对拍（工程纪律刀阶段 4；规则/16 §3）——数字自证面；
 # 刷新 = facts --update（动计数输入面的同一提交带刷）。
