@@ -31,7 +31,7 @@ impl From<FsErr> for StorageErr {
     }
 }
 
-/// 抽象块读写传输（宿主单测可注入内存模拟，目标端直连 `berry-fsclient`）。
+/// 抽象块读写传输接收 SDK 原始斜杠分段路径；`LiveFs` 在 RPC 边界转为 wire。
 pub trait FsTransport {
     fn read_chunk(&self, path: &[u8], off: u32, buf: &mut [u8; berry_fsclient::RPC_BUF]) -> Result<(usize, bool), FsErr>;
     fn write_all_chunks(&self, path: &[u8], data: &[u8]) -> Result<(), FsErr>;
@@ -40,6 +40,12 @@ pub trait FsTransport {
 
 /// 校验沙箱相对路径（拒 `..`、`.`、前导 `/`、双斜杠 `//`、内嵌 NUL 与越界 `DATA/` 逃逸）。
 pub fn validate_sandbox_path(path: &[u8]) -> Result<(), StorageErr> {
+    encode_storage_path(path, &mut [0; berry_fsclient::PATH_MAX]).map(|_| ())
+}
+
+fn encode_storage_path<'a>(
+    path: &[u8], out: &'a mut [u8; berry_fsclient::PATH_MAX],
+) -> Result<&'a [u8], StorageErr> {
     let trimmed = path.strip_suffix(&[0]).unwrap_or(path);
     if trimmed.is_empty() || trimmed.contains(&0) || trimmed.starts_with(b"/") {
         return Err(StorageErr::InvalidPath);
@@ -54,7 +60,8 @@ pub fn validate_sandbox_path(path: &[u8]) -> Result<(), StorageErr> {
         }
         first = false;
     }
-    Ok(())
+    let n = berry_fsclient::resolve_path(b"", trimmed, out).ok_or(StorageErr::InvalidPath)?;
+    Ok(&out[..n])
 }
 
 /// 使用抽象传输分片读全文件（带 `max_bytes` 上限）。
@@ -112,6 +119,8 @@ impl FsTransport for LiveFs {
             if h == 0 {
                 return Err(FsErr::NoFs);
             }
+            let mut wire = [0; berry_fsclient::PATH_MAX];
+            let path = encode_storage_path(path, &mut wire).map_err(|_| FsErr::Bad)?;
             berry_fsclient::get_chunk(h, path, off, buf)
         }
         #[cfg(not(all(not(test), target_env = "musl", target_arch = "aarch64")))]
@@ -128,6 +137,8 @@ impl FsTransport for LiveFs {
             if h == 0 {
                 return Err(FsErr::NoFs);
             }
+            let mut wire = [0; berry_fsclient::PATH_MAX];
+            let path = encode_storage_path(path, &mut wire).map_err(|_| FsErr::Bad)?;
             berry_fsclient::put_chunk(h, path, 0, data)?;
             berry_fsclient::commit(h, path, data.len() as u32)
         }
@@ -145,6 +156,8 @@ impl FsTransport for LiveFs {
             if h == 0 {
                 return Err(FsErr::NoFs);
             }
+            let mut wire = [0; berry_fsclient::PATH_MAX];
+            let path = encode_storage_path(path, &mut wire).map_err(|_| FsErr::Bad)?;
             match berry_fsclient::lookup(h, path) {
                 Ok(()) => Ok(true),
                 Err(FsErr::Noent) => Ok(false),
@@ -227,6 +240,21 @@ mod tests {
         fn exists(&self, path: &[u8]) -> Result<bool, FsErr> {
             Ok(self.files.borrow().contains_key(path))
         }
+    }
+
+    #[test]
+    fn storage_paths_are_representable_in_the_fs_protocol() {
+        let mut wire = [0xa5; berry_fsclient::PATH_MAX];
+        for path in [b"profiles/local.cfg".as_slice(), b"profiles/local.cfg\0"] {
+            assert_eq!(validate_sandbox_path(path), Ok(()));
+            assert_eq!(encode_storage_path(path, &mut wire), Ok(b"profiles\0local.cfg".as_slice()));
+        }
+        assert_eq!(encode_storage_path(b"local.cfg\0", &mut wire), Ok(b"local.cfg".as_slice()));
+        assert_eq!(
+            validate_sandbox_path(&[b'a'; berry_fsclient::NAME_MAX + 1]),
+            Err(StorageErr::InvalidPath),
+        );
+        assert_eq!(validate_sandbox_path(b"bad name.cfg"), Err(StorageErr::InvalidPath));
     }
 
     #[test]
