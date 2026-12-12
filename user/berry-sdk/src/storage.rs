@@ -57,7 +57,8 @@ pub fn validate_sandbox_path(path: &[u8]) -> Result<(), StorageErr> {
     Ok(())
 }
 
-/// 使用抽象传输分片读全文件（带 `max_bytes` 上限）。
+/// 使用抽象传输分片读到 `more=false`（带 `max_bytes` 上限）。
+/// 任一片失败均不返回已读前缀；并发更新下不承诺同版本文件快照。
 pub fn read_all_with<T: FsTransport>(
     tr: &T,
     path: &[u8],
@@ -70,16 +71,18 @@ pub fn read_all_with<T: FsTransport>(
     loop {
         match tr.read_chunk(path, off, &mut buf) {
             Ok((n, more)) => {
+                if n > buf.len() || (n == 0 && more) {
+                    return Err(StorageErr::Io(FsErr::Rpc));
+                }
                 if out.len().saturating_add(n) > max_bytes {
                     return Err(StorageErr::TooLarge);
                 }
                 out.extend_from_slice(&buf[..n]);
-                if !more || n == 0 {
+                if !more {
                     break;
                 }
                 off = off.checked_add(n as u32).ok_or(StorageErr::TooLarge)?;
             }
-            Err(FsErr::Noent) if !out.is_empty() => break,
             Err(e) => return Err(StorageErr::from(e)),
         }
     }
@@ -227,6 +230,45 @@ mod tests {
         fn exists(&self, path: &[u8]) -> Result<bool, FsErr> {
             Ok(self.files.borrow().contains_key(path))
         }
+    }
+
+    struct ReadScript<'a> {
+        replies: RefCell<core::slice::Iter<'a, Result<(usize, bool), FsErr>>>,
+    }
+
+    impl FsTransport for ReadScript<'_> {
+        fn read_chunk(
+            &self, _path: &[u8], _off: u32, buf: &mut [u8; berry_fsclient::RPC_BUF],
+        ) -> Result<(usize, bool), FsErr> {
+            buf.fill(b'x');
+            *self.replies.borrow_mut().next().expect("unexpected read")
+        }
+
+        fn write_all_chunks(&self, _path: &[u8], _data: &[u8]) -> Result<(), FsErr> {
+            unreachable!("read fixture")
+        }
+
+        fn exists(&self, _path: &[u8]) -> Result<bool, FsErr> {
+            unreachable!("read fixture")
+        }
+    }
+
+    fn scripted_read(replies: &[Result<(usize, bool), FsErr>]) -> Result<Vec<u8>, StorageErr> {
+        let fs = ReadScript { replies: RefCell::new(replies.iter()) };
+        read_all_with(&fs, b"settings.cfg", 4096)
+    }
+
+    #[test]
+    fn incomplete_read_reports_file_disappearance() {
+        assert_eq!(scripted_read(&[Ok((3, true)), Err(FsErr::Noent)]), Err(StorageErr::NotFound));
+    }
+
+    #[test]
+    fn incomplete_read_rejects_empty_continuations() {
+        assert_eq!(scripted_read(&[Ok((0, false))]), Ok(Vec::new()));
+        assert_eq!(scripted_read(&[Ok((0, true))]), Err(StorageErr::Io(FsErr::Rpc)));
+        assert_eq!(scripted_read(&[Ok((3, true)), Ok((0, false))]), Ok(b"xxx".to_vec()));
+        assert_eq!(scripted_read(&[Ok((berry_fsclient::RPC_BUF + 1, false))]), Err(StorageErr::Io(FsErr::Rpc)));
     }
 
     #[test]
