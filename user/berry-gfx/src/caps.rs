@@ -76,9 +76,8 @@ pub struct Caps {
 }
 
 use berry_tierface::{
-    classify, derive_compute_coupling, derive_policies, BlurMode, ComputeCoupling, EffectsPolicy,
-    GpuTier, HardwareCaps, RuntimePressure, ScreenPolicy, GPU_FALLBACK_DEADLINE_MS,
-    GPU_TDR_TIMEOUT_MS,
+    classify, derive_policies, BlurMode, ComputeCoupling, EffectsPolicy, GpuTier, HardwareCaps,
+    RuntimePressure, ScreenPolicy, GPU_FALLBACK_DEADLINE_MS,
 };
 
 /// 六维分级驱动的渲染策略投影（衔接 `berry-tierface` CPU×GPU / Effects / Screen 域）。
@@ -127,15 +126,14 @@ impl Device {
     ) -> TierRenderPlan {
         let base = classify(hw);
         let pol = derive_policies(base, pressure);
-        let coupling = derive_compute_coupling(pol.profile.cpu, pol.profile.gpu);
         TierRenderPlan {
             caps: self.caps(),
             gpu_tier: pol.profile.gpu,
-            coupling,
+            coupling: pol.compute.coupling,
             effects: pol.effects,
             screen: pol.screen,
-            tdr_timeout_ms: GPU_TDR_TIMEOUT_MS,
-            fallback_deadline_ms: GPU_FALLBACK_DEADLINE_MS,
+            tdr_timeout_ms: pol.compute.gpu_tdr_timeout_ms,
+            fallback_deadline_ms: pol.compute.fallback_deadline_ms,
         }
     }
 
@@ -206,6 +204,7 @@ mod tests {
         let plan_srv = dev.tier_render_plan(&srv, &RuntimePressure::nominal());
         assert!(plan_srv.headless_zero_gpu());
         assert!(!plan_srv.allow_blur());
+        assert_eq!((plan_srv.tdr_timeout_ms, plan_srv.fallback_deadline_ms), (0, 0));
 
         // 2) 手表低配 -> 无实时背景模糊与弹簧物理
         let mut watch = HardwareCaps::zeroed();
@@ -220,6 +219,7 @@ mod tests {
         assert!(!plan_watch.allow_blur());
         assert!(!plan_watch.effects.spring_physics);
         assert!(plan_watch.neon_fallback_budget_ok());
+        assert_eq!((plan_watch.tdr_timeout_ms, plan_watch.fallback_deadline_ms), (0, 60));
 
         // 3) 旗舰设备在正常温控 vs 临界温控下的单调降档
         let mut flag = HardwareCaps::zeroed();
@@ -234,6 +234,12 @@ mod tests {
         flag.shell_kind = berry_tierface::ShellKind::Desktop as u8;
         let p_nom = dev.tier_render_plan(&flag, &RuntimePressure::nominal());
         assert!(p_nom.allow_blur());
+        assert_eq!((p_nom.tdr_timeout_ms, p_nom.fallback_deadline_ms), (50, 60));
+        let mut fault = RuntimePressure::nominal();
+        fault.gpu_fault_fallback = true;
+        let p_fault = dev.tier_render_plan(&flag, &fault);
+        assert_eq!(p_fault.gpu_tier, GpuTier::G1SwRaster);
+        assert_eq!((p_fault.tdr_timeout_ms, p_fault.fallback_deadline_ms), (0, 60));
         let mut crit = RuntimePressure::nominal();
         crit.thermal_level = berry_tierface::THERMAL_CRITICAL;
         let p_crit = dev.tier_render_plan(&flag, &crit);
