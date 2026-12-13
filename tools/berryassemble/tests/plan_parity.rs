@@ -1,8 +1,7 @@
 //! berryassemble 六刀·`--dry-run` 计划面 oracle 对拍：Rust `build_plan`
 //! ↔ Python 现役件 `build_plan`（tools/berry_assemble.py :890）双侧逐行
 //! 全等。语料 = resolve_parity 同款合成现场（合成基座表 + 构建树 stub
-//! ——real fs 面，零构建依赖）；Python 缺席/炸 = skip（full_parity 同款
-//! 守卫）。
+//! ——real fs 面，零构建依赖）；Python oracle 或夹具生成失败直接报错。
 //!
 //! 行面口径：两侧同 `(prod, items, n_base, pr, level, user_disp)` 输入——
 //! Python 侧走 `load_product` + `resolve_entries` + `measure_kernel_anchor`
@@ -37,22 +36,24 @@ const BASE_TOML: &str = "version = 1\n\n[entries]\n\"app/A.bap\" = \"userbins/ap
 const KERNEL_SHA_EMPTY: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-/// gsi 两件套真产（full_parity 先例——`gensourceindex.py --out-dir
-/// --source-pk` 直产；缺席/炸 = None 由调用方转 skip）。
-fn make_source_pair(dir: &Path) -> Option<()> {
+/// 复用 Python 装配器自检的官方源编码夹具，不依赖已构建的应用。
+fn make_source_pair(dir: &Path) {
     let out = Command::new("python3")
-        .arg(repo_root().join("tools/gensourceindex.py"))
-        .arg("--out-dir")
+        .arg("-c")
+        .arg(r#"from pathlib import Path
+import sys
+sys.path.insert(0, 'tools')
+import gensourceindex as gsi
+root = Path(sys.argv[1])
+pk = bytes(range(0xA0, 0xC0))
+entry = gsi.Entry('P2DEMO', (0, 1, 0), 4, bytes(32), 'berryos', None, 1)
+(root / gsi.INDEX_NAME).write_bytes(gsi.build_index([entry], 1, pk))
+(root / gsi.KEYS_NAME).write_bytes(gsi.build_keys_listing('berryos', pk, False))"#)
         .arg(dir)
-        .arg("--source-pk")
         .current_dir(repo_root())
-        .env_remove("CARGO_TARGET_DIR")
         .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(())
+        .expect("spawn source fixture encoder");
+    assert!(out.status.success(), "source fixture encoder: {}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// 布置合成现场（resolve_parity 同款布局）。返回 (tmp, pkg_dir)。
@@ -276,8 +277,8 @@ fn plan_parity_full() {
 }
 
 #[test]
-fn plan_parity_source_and_kernel() {
-    // 腿⑥ source 两件套真产（gsi 不可得 = skip）
+fn plan_parity_source_instance() {
+    // 腿⑥ source 两件套必须产出，再运行两侧计划。
     let product_src = full_product().replacen(
         "[product.defaults]\n",
         "[product.source]\ninstance = \"src\"\n[product.defaults]\n",
@@ -286,10 +287,7 @@ fn plan_parity_source_and_kernel() {
     let (tmp, pkg) = setup("src", &product_src);
     let src_dir = pkg.join("src");
     std::fs::create_dir_all(&src_dir).unwrap();
-    if make_source_pair(&src_dir).is_none() {
-        std::fs::remove_dir_all(&tmp).ok();
-        return; // gsi 缺席 skip
-    }
+    make_source_pair(&src_dir);
     {
         let base = tmp.join("base.toml");
         let user_dir = tmp.join("user").display().to_string();
@@ -301,7 +299,10 @@ fn plan_parity_source_and_kernel() {
         assert!(rust_lines.contains(" --source-instance src"), "mkimage 注入位缺：{rust_lines}");
     }
     std::fs::remove_dir_all(&tmp).ok();
+}
 
+#[test]
+fn plan_parity_measured_kernel() {
     // 腿⑦ kernel_measured=True：包内放真件（空文件 sha = KERNEL_SHA_EMPTY）
     let product_k = full_product().replacen(
         "kernel = \"K.ELF@sha256:",
