@@ -44,6 +44,8 @@ This checks all four checksummed files and the recorded source run. Add `--requi
 
 A successful image build does not create a tag or a GitHub Release. Attaching an image to an existing tagged release and [publishing the SDK](.github/workflows/sdk-publish.yml) are separate operations, not PR checks.
 
+For either current AArch64 product bundle, add `--require-arch aarch64 --require-variant-stamp` (also `--variant shell` for Shell). This reads the selected raw disk, checks the EFI, kernel and executable `bin/bsh` machine headers, then checks the on-disk startup variant and rejects the four desktop programs in Shell. For historical images without a direct-boot stamp, use the architecture check alone. These product checks do not apply to the x86_64 diagnostic disk and do not certify a hypervisor. See the [image and acceptance matrix](docs/虚拟机镜像与验收矩阵.md).
+
 ## Inspecting versions before a release
 
 Run `python3 tools/ver_inventory.py --revision <commit>` to list committed system, platform API, Cargo package, and app manifest versions. This lists source declarations, not the packages actually included in an image. For a planned beta, pass `--expect-beta-tag <v0.x.y-beta.N>` to check the name against the committed system version. Neither operation creates tags or releases. A tagged image build checks the tag version and requires its commit to be reachable from the public `main` fetched for that run. Branch images remain available for validation before merging.
