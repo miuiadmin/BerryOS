@@ -177,6 +177,14 @@ jobs:
             --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
             --log out/logs/berrydump-x86.log
 
+      - name: x86_64 诊断盘冷重建与实靴原盘逐字节对拍
+        run: |
+          set -eu
+          mv out/berrydump-x86_64.img "$RUNNER_TEMP/berrydump-booted.img"
+          mv target-berrydump-x86 "$RUNNER_TEMP/berrydump-booted-target"
+          just image-berrydump-x86
+          cmp "$RUNNER_TEMP/berrydump-booted.img" out/berrydump-x86_64.img
+
       - name: x86_64 OVMF 内核交接（真实 ELF）
         run: |
           rustc --edition 2021 --test arch/x86_64/src/efi_user_stack.rs -o "$RUNNER_TEMP/x86-efi-user-stack-test"

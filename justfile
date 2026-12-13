@@ -2841,9 +2841,10 @@ image-berrydump-x86:
     set -eu
     mkdir -p out
     target="$PWD/target-berrydump-x86"
-    CARGO_TARGET_DIR="$target" cargo build --locked --release \
+    # 仅给最终 EFI bin 传参：COFF 和 CodeView 目录不能携带本次链接的墙钟。
+    CARGO_TARGET_DIR="$target" cargo rustc --locked --release -p berrydump \
         --manifest-path bootloader/berrydump/Cargo.toml --target x86_64-unknown-uefi \
-        --features x86-efi --bin berrydump-x86
+        --features x86-efi --bin berrydump-x86 -- -C link-arg=/timestamp:0
     stage=$(mktemp -d out/.berrydump-x86.XXXXXXXX)
     trap 'rm -rf "$stage"' EXIT
     printf 'BerryOS x86 EFI volume v1\n' > "$stage/VOLPROOF.TXT"
