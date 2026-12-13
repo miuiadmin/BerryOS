@@ -13,7 +13,7 @@
 //! 一次整表提交；②**无 0x83 载体**——动作空间立法原文「频率/热限 hint
 //! （走 PM 服务、不经调度路径——不在表里）」（`sched/src/policy.rs`
 //! 模块注），而本服务就是 PM：频率 hint 落自家频率裁决（`FreqVerdict`
-//! req/eff），内核聚合点写面留窗（main.rs 窗 4）。
+//! req/eff）；常驻写回的是带裕度并受帽限制的 `FreqPlan`（0x65）。
 //!
 //! 词汇与包络单源：EPP 两位打包与权重包络复用 `berry-polface`
 //! （`EPP_HAS`/`WEIGHT_MAX`——kernel `sched/policy.rs` 同源消费，本面零
