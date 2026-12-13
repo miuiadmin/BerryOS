@@ -72,6 +72,9 @@ enum Cmd {
         /// File containing consecutive 52-byte P0 region records.
         #[arg(long)]
         input: PathBuf,
+        /// Compare the complete result to an explicit offline JSON fixture.
+        #[arg(long)]
+        expect: Option<PathBuf>,
     },
     /// Compile explicitly authored JSON into an offline semantic test fixture.
     SemanticFixture {
@@ -796,7 +799,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::Inspect(c)) => {
             commands::inspect(c.run.as_deref(), c.tail, c.filter.as_deref(), cli.json)
         }
-        Some(Cmd::SemanticSnapshot { input }) => semantic_snapshot::run(&input, cli.json),
+        Some(Cmd::SemanticSnapshot { input, expect }) => {
+            semantic_snapshot::run(&input, expect.as_deref(), cli.json)
+        }
         Some(Cmd::SemanticFixture { input, output }) => {
             semantic_fixture::run(&input, &output, cli.json)
         }
