@@ -174,6 +174,53 @@ global_asm!(
     options(att_syntax)
 );
 
+// 独立于 ELF e_entry/Xen note 的诊断入口；不会读取 PVH 指针。
+// 调用方须退出 UEFI Boot Services，并提供 CPL0、长模式及恒等映射的
+// 已装载代码/数据与可写内核栈。此探针暂不重建页表或中断控制器。
+global_asm!(
+    ".section .note.berry.efi64, \"a\", @note",
+    ".balign 4",
+    "    .long 6, 16, 0x45464901", // owner, descriptor size, Berry EFI64
+    "    .asciz \"BERRY\"",
+    "    .balign 4",
+    "    .long 1, 0",            // contract version and reserved word
+    "    .quad berry_x86_efi_entry",
+    ".section .text.boot, \"ax\"",
+    ".code64",
+    ".globl berry_x86_efi_entry",
+    ".type berry_x86_efi_entry, @function",
+    "berry_x86_efi_entry:",
+    "    cli",
+    "    cld",
+    "    lea boot_stack_top(%rip), %rsp",
+    "    and $-16, %rsp",
+    "    call berry_x86_efi_probe",
+    "5:  hlt",
+    "    jmp 5b",
+    ".size berry_x86_efi_entry, . - berry_x86_efi_entry",
+    options(att_syntax)
+);
+
+static mut EFI_PROBE_DATA: u64 = 0x4245_5252_5945_4649;
+static mut EFI_PROBE_BSS: u64 = 0;
+
+#[no_mangle]
+extern "C" fn berry_x86_efi_probe() -> ! {
+    serial_init();
+    // Keep the checks as actual reads of the loader's data and BSS, not
+    // constants substituted by the compiler. The probe is the only reader.
+    let (data, bss) = unsafe {
+        (core::ptr::read_volatile(&raw const EFI_PROBE_DATA),
+         core::ptr::read_volatile(&raw const EFI_PROBE_BSS))
+    };
+    if data == 0x4245_5252_5945_4649 && bss == 0 {
+        serial_puts(b"BERRY x86 EFI kernel ok\n");
+    } else {
+        serial_puts(b"BERRY x86 EFI kernel bad image\n");
+    }
+    park()
+}
+
 // ---------- IRQ0 中断桩（P7-x1）----------
 // 对齐两件事，缺一不可：
 //  1. 被打断上下文的奇偶不可假设（park 循环/未来任意上下文都可能被打断）——
