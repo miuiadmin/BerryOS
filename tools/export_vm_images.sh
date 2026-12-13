@@ -23,12 +23,6 @@
 #       tools/export_vm_images.sh --selftest
 set -euo pipefail
 
-echo "export: script start (bash ${BASH_VERSION})" >&2
-
-# 诊断（临时）：CI 面 0.16 秒静默 rc=1 的定位陷阱——任何命令带 set -e 失败即
-# 先打行号再退出，红点必留下行号证据。
-trap 'echo "export: ERR at line ${LINENO} (rc=${?})" >&2' ERR
-
 SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 
 # qemu-img 统一解析：PATH 优先；缺席时按常见安装前缀回退（GitHub 托管
@@ -53,7 +47,7 @@ check_format() {
   got=$(qemu-img info --output=json "$f" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["format"], d["virtual-size"])') || { echo "export: FAIL——qemu-img info $f 解析失败" >&2; return 1; }
   case "$got" in
     "$want $want_bytes") ;;
-    *) echo "export: FAIL——$f 面为「{got}」，期望「$want {want_bytes}」" >&2; return 1 ;;
+    *) echo "export: FAIL——$f 面为「${got}」，期望「$want ${want_bytes}」" >&2; return 1 ;;
   esac
   qemu-img check -q "$f" || { echo "export: FAIL——qemu-img check $f 未过" >&2; return 1; }
   case "$want" in
@@ -61,7 +55,7 @@ check_format() {
     vdi)  head -c4 "$f" | grep -q '<<< ' || { echo "export: FAIL——$f 缺 VDI 魔数" >&2; return 1; } ;;
     qcow2) head -c4 "$f" | grep -q 'QFI' || { echo "export: FAIL——$f 缺 qcow2 魔数" >&2; return 1; } ;;
   esac
-  echo "export: {f}（{want}，$want_bytes 字节虚拟容量）PASS"
+  echo "export: $${f}（${want}，$want_bytes 字节虚拟容量）PASS"
 }
 
 # ---------- VM 模板 ----------
@@ -164,10 +158,10 @@ do_export() {
   [ -f "$src" ] || { echo "export: FAIL——源镜像不存在：${src}" >&2; return 1; }
   mkdir -p "$out"
   local bytes vmdk vdi qcow2 vmx ovf mf
-  bytes=$(stat -f %z "$src" 2>/dev/null || stat -c %s "$src")
+  bytes=$(wc -c < "$src" | tr -d '[:space:]')
   vmdk="$out/$name.vmdk"; vdi="$out/$name.vdi"; qcow2="$out/$name.qcow2"
   vmx="$out/$name.vmx"; ovf="$out/$name.ovf"
-  echo "==== 多平台镜像导出（{src}，$bytes 字节 → {out}）===="
+  echo "==== 多平台镜像导出（${src}，$bytes 字节 → ${out}）===="
   # VMDK：monolithicSparse（单文件、Fusion/Workstation 直接挂）。
   qemu-img convert -f raw -O vmdk -o subformat=monolithicSparse "$src" "$vmdk"
   check_format "$vmdk" vmdk "$bytes"
@@ -179,7 +173,7 @@ do_export() {
   check_format "$qcow2" qcow2 "$bytes"
   # VM 模板（同目录引用）。
   emit_vmx "$vmx" "$name.vmdk" "$name-serial.log" "BerryOS ($name)"
-  emit_ovf "$ovf" "$name" "$vmdk" "$bytes" "$(stat -f %z "$vmdk" 2>/dev/null || stat -c %s "$vmdk")"
+  emit_ovf "$ovf" "$name" "$vmdk" "$bytes" "$(wc -c < "$vmdk" | tr -d '[:space:]')"
   python3 - "$vmx" "$ovf" <<'PYX' || return 1
 import sys, xml.etree.ElementTree as ET
 vmx, ovf = sys.argv[1], sys.argv[2]
