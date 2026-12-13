@@ -60,7 +60,7 @@ PROMPT = b"x86-probe> "
 def console_commands(challenge):
     return ((b"help", b"commands: echo help exit"),
             (b"echo " + challenge, challenge),
-            (b"exitX", b"unknown command"), (b"exit", b"bye"))
+            (b"exitx", b"unknown command"), (b"exit", b"bye"))
 
 
 def handoff_complete(serial, challenge):
@@ -87,24 +87,48 @@ def drive(path):
     return str(path.absolute()).replace(",", ",,")
 
 
-def capture_window(qmp, screenshot, challenge):
+def qmp_session(qmp, operation):
     with socket.socket(socket.AF_UNIX) as conn:
-        conn.settimeout(10)
+        conn.settimeout(4)
         conn.connect(str(qmp))
         with conn.makefile("rwb") as wire:
+            deadline = time.monotonic() + 8
             greeting = json.loads(wire.readline())
             if "QMP" not in greeting:
                 raise ValueError("invalid QMP greeting")
-            for ident, command, args in ((1, "qmp_capabilities", {}),
-                                        (2, "screendump", {"filename": str(screenshot.absolute())})):
+            ident = 0
+
+            def request(command, args):
+                nonlocal ident
+                ident += 1
                 wire.write(json.dumps({"execute": command, "arguments": args, "id": ident}).encode() + b"\n")
                 wire.flush()
-                while True:
+                while time.monotonic() < deadline:
                     reply = json.loads(wire.readline())
                     if reply.get("id") == ident:
                         if "return" not in reply:
                             raise ValueError(f"QMP {command}: {reply}")
-                        break
+                        return
+                raise ValueError(f"QMP {command} deadline expired")
+
+            request("qmp_capabilities", {})
+            operation(request)
+
+
+def send_keyboard(qmp, command):
+    def type_line(request):
+        for byte in command + b"\n":
+            key = {32: "spc", 10: "ret"}.get(byte, chr(byte))
+            request("input-send-event", {"events": [
+                {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": key}}}
+                for down in (True, False)
+            ]})
+            time.sleep(0.025)  # Drain the small i8042 queue between keys.
+    qmp_session(qmp, type_line)
+
+
+def capture_window(qmp, screenshot, challenge):
+    qmp_session(qmp, lambda request: request("screendump", {"filename": str(screenshot.absolute())}))
     verify_window_pixels(screenshot.read_bytes(), challenge)
 
 
@@ -152,7 +176,7 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False, screen
             qmp = Path(scratch) / "qmp.sock"
             if screenshot is not None:
                 cmd += ["-qmp", f"unix:{qmp},server=on,wait=off"]
-            with subprocess.Popen(cmd, stdin=subprocess.PIPE if kernel_handoff else subprocess.DEVNULL,
+            with subprocess.Popen(cmd, stdin=subprocess.PIPE if kernel_handoff and screenshot is None else subprocess.DEVNULL,
                                   stdout=output, stderr=errors) as vm:
                 deadline = time.monotonic() + timeout
                 try:
@@ -160,7 +184,7 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False, screen
                         serial = log.read_bytes()
                         if any(fail in serial for fail in (b"X86 EFI boot probe failed", b"X86 EFI kernel load failed",
                                                            b"X86 EFI handoff failed", b"BERRY x86 EFI kernel bad image",
-                                                           b"X86 EFI CPL3 selftest failed", b"X86 EFI rootfs probe failed", b"EXC panic")):
+                                                           b"X86 EFI CPL3 selftest failed", b"X86 EFI rootfs probe failed", b"X86 EFI keyboard init failed", b"EXC panic")):
                             raise ValueError(f"EFI boot probe failed; see {log}")
                         if kernel_handoff:
                             if serial.endswith(PROMPT) and len(serial) > last_prompt:
@@ -170,12 +194,18 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False, screen
                                 expected = PROMPT + commands[sent - 1][1] + b"\n" + PROMPT if sent else PROMPT
                                 if sent < len(commands) and serial.endswith(expected):
                                     command, _ = commands[sent]
-                                    vm.stdin.write(command + (b"\r\n" if sent == 0 else b"\n"))
-                                    vm.stdin.flush()
+                                    if screenshot is not None:
+                                        if b"X86 EFI input=ps2 ready" not in serial:
+                                            raise ValueError("guest did not select PS/2 input")
+                                        send_keyboard(qmp, command)
+                                    else:
+                                        vm.stdin.write(command + (b"\r\n" if sent == 0 else b"\n"))
+                                        vm.stdin.flush()
                                     sent += 1
                                     last_prompt = len(serial)
                             if challenge is not None and handoff_complete(serial, challenge):
-                                if no_vga and b"X86 EFI GOP window drawn" in serial:
+                                if no_vga and any(marker in serial for marker in
+                                                  (b"X86 EFI GOP window drawn", b"X86 EFI input=ps2 ready")):
                                     raise ValueError("unexpected GOP output without VGA")
                                 if screenshot is not None:
                                     if b"X86 EFI GOP window drawn" not in serial:
@@ -212,6 +242,8 @@ def main():
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.kernel_handoff and not (args.screenshot or args.no_vga):
+        parser.error("handoff mode requires --screenshot (keyboard) or --no-vga (serial)")
     if args.screenshot and (args.no_vga or not args.kernel_handoff or args.screenshot.exists() or args.screenshot.is_symlink()):
         parser.error("--screenshot requires handoff mode and a new output path")
     try:

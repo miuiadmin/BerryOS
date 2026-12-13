@@ -35,6 +35,7 @@
 #![no_std]
 #![no_main]
 
+mod efi_keyboard;
 mod efi_window;
 
 use core::arch::{asm, global_asm};
@@ -244,6 +245,12 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
         if let Some(window) = window {
             window.start();
             serial_puts(b"X86 EFI GOP window drawn\n");
+            if !efi_keyboard::start() {
+                serial_puts(b"X86 EFI keyboard init failed\n");
+                park();
+            }
+            EFI_KEYBOARD_PROBE.store(true, Ordering::Relaxed);
+            serial_puts(b"X86 EFI input=ps2 ready\n");
         }
         if user_base == USER_CODE_VA && user_len == USER_STACK_TOP - USER_CODE_VA
         {
@@ -1306,6 +1313,7 @@ const USER_STACK_TOP: usize = 0x40_0000;
 static SYS_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SYS_USER_OK: AtomicBool = AtomicBool::new(false);
 static EFI_CONSOLE_PROBE: AtomicBool = AtomicBool::new(false);
+static EFI_KEYBOARD_PROBE: AtomicBool = AtomicBool::new(false);
 
 /// x86 验证 ABI：IF=0，位于内核栈；串口仅供固定 EFI 探针，
 /// 不接受用户指针、不阻塞、不执行命令。
@@ -1323,6 +1331,10 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64) -> u64 {
             SYS_RESUME
         }
         SYS_PROBE_CONSOLE_PRESENT if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) => 0,
+        SYS_PROBE_CONSOLE_READ if EFI_CONSOLE_PROBE.load(Ordering::Relaxed)
+            && EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) => {
+                efi_keyboard::poll().map_or(SYS_PROBE_NO_BYTE, u64::from)
+            }
         SYS_PROBE_CONSOLE_READ if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) => unsafe {
             let state = inb(0x3fd);
             if state & 0x1e != 0 { return (-5i64) as u64; }
