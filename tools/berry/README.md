@@ -214,6 +214,21 @@ berry semantic-snapshot --input generated.p0 --expect tools/berry/tests/fixtures
 
 `author.json` 是输入，`golden.json` 是独立验收基准；复跑时不从刚生成的报告自动更新金样。此验收链只证明宿主字节回放，不把记录上的动作位当作在线输入回执。
 
+### 按 P0 节点规划或发送一次点击
+
+仅用于明确选定的测试会话。P0 坐标是 **surface 局部逻辑像素**，须由测试方保证该面与 RFB 屏幕同原点、1:1 且无遮挡。沿用上面的独立金样，先指定已有会话的 ID 或 run 目录：
+
+```sh
+berry semantic-tap --run "$RUN_ID" --input generated.p0 \
+  --expect tools/berry/tests/fixtures/semantic-loop/golden.json --node-id 2 --dry-run --json
+```
+
+- `--run`、`--input`、`--expect`、`--node-id` 两种模式均必填，不自动选会话。复用 `semantic-snapshot` 的大小限制、完整 P0 解码和整份报告比对。所有节点 ID 必须唯一；目标须声明 `Activate`、`Visible` 且未置 `Disabled`，不凭角色或标签推断。
+- `--dry-run` 只读文件，按 run 的 `meta.json`（最多 64 KiB，`display_mode` 优先，否则用 `profile` 渲染尺寸）检查所有区域。矩形须完整落在屏内，溢出、越界或尺寸不明就报错，不缩放、不钳位。取 `x + w/2, y + h/2`（整数除法），示例输出 `status: planned`、`x: 36`、`y: 50`。
+- 确认测试场景匹配后，去掉 `--dry-run` 才连接该 run 的内部 RFB。握手尺寸须与计划一致，在同一连接上复用 `input tap` 的按下、松开序列。校验失败零指针事件；传输中断时已写出的事件无法撤回。`berry.semantic-tap.v1` 的 `status: sent` 仅表示宿主已写出两条事件，`guest_confirmed` 和 `frame_confirmed` 均为 `false`。
+
+`--expect` 固定的是离线内容，不证明文件来自该会话或仍对应当前帧。P0 ID 不保证跨帧稳定；命令不抓帧、不做客机语义派发，也不授予应用任何能力。
+
 ## 环境变量
 
 | 变量 | 作用 |
