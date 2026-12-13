@@ -8,6 +8,11 @@ const OWNER: &[u8] = b"BERRY\0";
 /// Read the unique version-1 EFI entry descriptor. Geometry, ownership and
 /// authenticity are separate checks; a note never authorizes a jump by itself.
 pub fn entry(elf: &[u8]) -> Result<u64, LoadError> {
+    entry_for_version(elf, 1)
+}
+
+/// Require the caller’s exact register handoff contract version.
+pub fn entry_for_version(elf: &[u8], version: u32) -> Result<u64, LoadError> {
     if elf.len() < 64 {
         return Err(LoadError::Truncated);
     }
@@ -57,7 +62,7 @@ pub fn entry(elf: &[u8]) -> Result<u64, LoadError> {
                 if desc_len != 16 || found.is_some() {
                     return Err(LoadError::BadField);
                 }
-                if le32(notes, desc) != 1 || le32(notes, desc + 4) != 0 {
+                if le32(notes, desc) != version || le32(notes, desc + 4) != 0 {
                     return Err(LoadError::NotSupported);
                 }
                 let address = le64(notes, desc + 8);
@@ -109,6 +114,7 @@ mod tests {
         assert_eq!(entry(&fixture(0, 1)), Err(LoadError::BadField));
         assert_eq!(entry(&fixture(2, 1)), Err(LoadError::BadField));
         assert_eq!(entry(&fixture(1, 2)), Err(LoadError::NotSupported));
+        assert_eq!(entry_for_version(&fixture(1, 2), 2), Ok(0x100080));
     }
 
     #[test]

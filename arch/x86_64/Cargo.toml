@@ -17,6 +17,7 @@ license = "Apache-2.0"
 [workspace]
 
 [dependencies]
+berry-loader = { path = "../../user/berry-loader" }
 
 [profile.release]
 opt-level = "z"
