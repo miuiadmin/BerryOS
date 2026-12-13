@@ -191,6 +191,9 @@ jobs:
           "$RUNNER_TEMP/x86-efi-user-stack-test"
           rustc --edition 2021 --test arch/x86_64/src/probe_user.rs -o "$RUNNER_TEMP/x86-efi-sysv-test"
           "$RUNNER_TEMP/x86-efi-sysv-test"
+          rustc --edition 2021 --crate-name berry_loader --crate-type rlib user/berry-loader/src/lib.rs -o "$RUNNER_TEMP/libberry_loader.rlib"
+          rustc --edition 2021 --test arch/x86_64/src/efi_user_tls.rs --extern berry_loader="$RUNNER_TEMP/libberry_loader.rlib" -o "$RUNNER_TEMP/x86-efi-tls-test"
+          "$RUNNER_TEMP/x86-efi-tls-test"
           just image-x86-kernel-probe
           python3 tools/smoke-berrydump-x86.py out/berryos-x86-kernel-probe.img \
             --code /usr/share/OVMF/OVMF_CODE_4M.fd \
