@@ -97,7 +97,8 @@ pub enum ResidueViolation {
     },
 }
 
-/// 校验可插拔桌面环境卸载后是否严格回到无头基线（任一余项超标即报错）。
+/// 桌面卸载后四项资源均不得高于安装前的无头基线。
+/// 缓存可被回收至更低的水位；这不是通用事务 `reconcile` 的逐项等值门。
 pub fn verify_desktop_env_zero_residue(
     baseline: DesktopEnvWatermark,
     after: DesktopEnvWatermark,
@@ -282,6 +283,7 @@ mod tests {
             cache_bytes: 1024,
         };
         assert_eq!(verify_desktop_env_zero_residue(base, base), Ok(()));
+        assert_eq!(verify_desktop_env_zero_residue(base, DesktopEnvWatermark { cache_bytes: 1023, ..base }), Ok(()));
         assert_eq!(
             verify_desktop_env_zero_residue(
                 base,

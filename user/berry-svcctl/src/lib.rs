@@ -313,8 +313,9 @@ impl DesktopEnvOverlay {
         self.running_mask = 0;
     }
 
+    /// 新引用只从运行中的桌面槽取得；停止后旧引用仍须各自释放。
     pub fn acquire_ref(&mut self) -> Result<u16, u8> {
-        if !self.installed {
+        if !self.installed || self.running_mask == 0 {
             return Err(ST_NOENT);
         }
         self.active_refs = self.active_refs.checked_add(1).ok_or(ST_FULL)?;
@@ -491,6 +492,25 @@ mod tests {
         ov.stop_all_slots();
         ov.uninstall().unwrap();
         assert!(ov.is_pure_headless());
+    }
+
+    #[test]
+    fn stopped_desktop_drains_existing_refs_without_admitting_new_ones() {
+        let mut overlay = DesktopEnvOverlay::new_headless();
+        overlay.install().unwrap();
+        assert_eq!(overlay.acquire_ref(), Err(ST_NOENT), "installation is not a running desktop");
+        overlay.start_slot(0).unwrap();
+        assert_eq!(overlay.acquire_ref(), Ok(1));
+        overlay.stop_all_slots();
+        assert_eq!(overlay.acquire_ref(), Err(ST_NOENT), "stopped slots cannot admit new refs");
+        assert_eq!(overlay.uninstall(), Err(ST_IN_USE), "stopping does not erase an existing ref");
+        assert_eq!(overlay.release_ref(), Ok(0));
+        overlay.start_slot(0).unwrap();
+        assert_eq!(overlay.acquire_ref(), Ok(1), "restart reopens admission");
+        overlay.stop_all_slots();
+        assert_eq!(overlay.release_ref(), Ok(0));
+        overlay.uninstall().unwrap();
+        assert!(overlay.is_pure_headless());
     }
 
     #[test]
