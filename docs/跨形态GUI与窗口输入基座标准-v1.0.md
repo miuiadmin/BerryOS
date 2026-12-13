@@ -11,8 +11,8 @@ Version: 1.0.1
 BerryOS 图形栈起步于单手手机竖屏原型，由此在协议、输入、布局与文档四个层面遗留了结构性耦合：
 
 - **硬件猜形态**：现役 `berry-guiproto` 曾以「物理短边不少于 960 像素即 3x 真机手机（`PHONE_MIN_SHORT = 960`）」及「无 DPI 时按短边恒定 360vp 反推密度」估算显示参数，在 1080P 电脑显示器、平板与小屏手表上必然错判。
-- **输入单设备绑定**：现役 `gui-inputd` 探测输入槽位时要求 `n_tablet == 1`（存在且仅存在一台 `virtio-tablet` 绝对坐标设备），否则直接停摆；同时忽略相对位移事件（`EV_REL`），导致纯键鼠电脑无法工作，也迫使非触屏拓扑伪造虚拟触摸板。
-- **断点与规范口径分裂**：四份既有文档并存多套互不统一的尺度假设（现役 `berry-guiproto` 的二档真机/调试分界与三档 `SizeClass`、[应用规范](应用规范-v1.0.md) 中的 `360×640vp` 固定手机基准、[GUI 合成与 SDK 终态标准](GUI合成与SDK终态标准-v2.0.md) 的三档断点、[iOS 与鸿蒙融合液态玻璃及光场交互标准](iOS与鸿蒙融合液态玻璃及光场交互标准-v2.0.md) 的四档 `xs/sm/md/lg` 及 `960pt` 限 4 窗台前调度），且现役 v1 管线标准与 v2.0 终态标准同时宣称「最高现行规范」，造成实现与评审冲突。
+- **输入单设备绑定**：早期 `gui-inputd` 要求 `n_tablet == 1` 且忽略相对位移，迫使非触屏拓扑伪造触摸板；现役启动探测与输入泵见 §4.3。
+- **断点与规范口径分裂**：四份既有文档并存多套互不统一的尺度假设（`berry-guiproto` 的历史真机/调试分界与现役三档 `SizeClass`、[应用规范](应用规范-v1.0.md) 中的 `360×640vp` 固定手机基准、[GUI 合成与 SDK 终态标准](GUI合成与SDK终态标准-v2.0.md) 的三档断点、[iOS 与鸿蒙融合液态玻璃及光场交互标准](iOS与鸿蒙融合液态玻璃及光场交互标准-v2.0.md) 的四档 `xs/sm/md/lg` 及 `960pt` 限 4 窗台前调度），且现役 v1 管线标准与 v2.0 终态标准同时宣称「最高现行规范」，造成实现与评审冲突。
 - **外壳与桌面绑死**：手机状态栏、底部导航带、`55pt` 屏幕圆角遮罩与 `berry-launcher` 桌面网格容易渗透进公共组件与默认镜像，违背 [多形态产品与板级组合规范](多形态产品与板级组合规范-v1.0.md)「手机是首个图形产品，不是通用系统默认依赖」的原则。
 
 本标准作为跨五形态的公共 GUI 与窗口输入基座宪法，统一上述契约并收口演进路线。
@@ -20,7 +20,7 @@ BerryOS 图形栈起步于单手手机竖屏原型，由此在协议、输入、
 ## 适用范围
 
 - **适用对象**：`berry-guiproto`、`guifbd`、`gui-wmd`、`gui-inputd`、`berry-appwin`、`berry-appshell`、`berry-launcher`、`berry-ui`、`berry-gfx`、`berry-text`、`berry-compositor`、`berry-shell`、`berry-sdk`、`imed`，以及所有官方与第三方 `.bap` 应用和产品装配清单。
-- **无头形态与可插拔桌面环境包边界**：GUI 运行时（显示/合成/窗口管理/输入服务与字体符号）+ 形态外壳整体建模为**可插拔、可按需安装在无头 Shell 底盘之上的桌面环境包（Desktop Environment Bundle，`desktop-env`）**。`server-headless` 等无头服务器默认出厂不装任何图形栈、字库、符号包或输入服务，仅保留纯 Shell 基座并按需复用第一层「共享业务与状态层」（终端 / CLI / 串口 / 远程管理通道不属于 GUI）；需要桌面时，按需独立叠加安装对应形态桌面包（如 `desktop-shell` 及配套运行时）即可启用，卸载即无损回退纯 Shell 无头态，无需更换内核或重刷镜像（参见 [多形态产品与板级组合规范](多形态产品与板级组合规范-v1.0.md)）。
+- **无头形态与可插拔桌面环境包边界（目标，现状见第五节）**：GUI 运行时（显示/合成/窗口管理/输入服务与字体符号）+ 形态外壳整体建模为**可插拔、可按需安装在无头 Shell 底盘之上的桌面环境包（Desktop Environment Bundle，`desktop-env`）**。`server-headless` 等无头服务器默认出厂不装任何图形栈、字库、符号包或输入服务，仅保留纯 Shell 基座并按需复用第一层「共享业务与状态层」（终端 / CLI / 串口 / 远程管理通道不属于 GUI）；需要桌面时，按需独立叠加安装对应形态桌面包（如 `desktop-shell` 及配套运行时）即可启用，卸载即无损回退纯 Shell 无头态，无需更换内核或重刷镜像（参见 [多形态产品与板级组合规范](多形态产品与板级组合规范-v1.0.md)）。
 - **跨文档权威层级**：本标准锁定跨五形态的公共架构不变量（三层解耦、窗口坐标系与元数据、四档响应式断点、多模态输入与外壳边界），同时约束现役 v1 线演进与 v2.0 终态线实现。各专项标准仅在其声明的形态或阶段内生效，不得以单一形态特性覆盖本标准的跨形态不变量：
   - 产品装配、板级移植与五形态验收准则以 [多形态产品与板级组合规范](多形态产品与板级组合规范-v1.0.md) 为准；
   - 手机外壳的铺到边安全区、三键与小白条细节以 [系统栏与安全区规范](系统栏与安全区规范-v1.0.md) 为准；
@@ -81,7 +81,9 @@ BerryOS 应用与交互栈严格划分为三层，依赖方向只允许自上而
 
 #### 2.2 运行时 `DisplayMetrics` 与 `WindowMetrics` 下发契约
 
-显示服务与窗口管理器/合成器是显示元数据与窗口几何的唯一权威，必须在建窗、尺寸变化、DPI 或用户显示比例变更、显示旋转、安全区变化及输入设备热插拔时实时下发结构化元数据。客户端只读消费，不得自行覆盖真值。
+下表是**下发契约**，不是 API v1 的 Rust 字段清单。显示服务与窗口管理器/合成器是显示元数据与窗口几何的唯一权威，须在建窗、尺寸、DPI、显示比例、朝向、安全区或输入拓扑变化时下发结构化元数据。客户端只读消费。
+
+**API v1 实现边界**：`berry_sdk::WindowMetrics` 是本地快照，持有 `shell`（手机为 `ShellKind::Mobile`）、`width_px`、`height_px`、`density_q8` 和四边像素 `SafeInsets`；`width_vp()` / `height_vp()` 换算逻辑尺寸。`WmInsets` 转入时下边取 `max(nav_bottom, ime_bottom)`；`from_display*` 对桌面清零四边，无 DPI 时仍经 `display_spec_for` 按短边折算密度。这个过渡实现不等于服务端已下发完整 `DisplayMetrics`，也不是新增跨形态推断的依据。
 
 | 结构体与字段 | 类型语义 | 权威来源 | 跨形态不变量 |
 |---|---|---|---|
@@ -94,6 +96,8 @@ BerryOS 应用与交互栈严格划分为三层，依赖方向只允许自上而
 
 #### 2.3 窗内局部坐标系铁律
 
+**现役适配**：API v1 `Gui::frame_texture()` 按窗口视口给出纹理描述，底层仍是按显示尺寸分配的帧 VMO，映射切片从窗口原点开始。`Gui::submit` 接收屏幕坐标的脏矩形，应用通过 `Gui::to_screen` 转换窗内损伤，不自行推算窗口偏移。这不是每窗独立交换链。
+
 1. **可用窗口矩形即画布**：应用必须严格基于当前 `window_width_vp × window_height_vp`（及对应像素缓冲尺寸）执行布局、绘制与交换链分配，绝不假设自身占据整块物理屏幕。
 2. **窗内局部坐标原点**：应用收到的所有指针与触控事件坐标一律由窗口管理器/合成器完成窗口逆变换后，以**本窗口内容区左上角 `(0, 0)`** 为原点投递。应用不得假设自身窗口原点等于物理屏幕 `(0, 0)`，也不得依赖物理屏幕坐标反算命中。
 3. **铺到边与安全区统一语义**：在 `phone-shell` 或无边框全屏窗口下启用 Edge-to-Edge 铺到边时，窗口内容区延伸至系统栏背后，应用仍按本窗局部坐标排版，并通过 `safe_insets` 将交互内容内缩；当同一应用运行在 `desktop-shell` 的可缩放带装饰窗口中时，`safe_insets` 归零，窗口内边距与布局逻辑零改动即可自然贴合窗口内容区。
@@ -103,6 +107,8 @@ BerryOS 应用与交互栈严格划分为三层，依赖方向只允许自上而
 本节废除历史上四份旧文档各自定义的冲突分档，确立全平台唯一权威的**四档窗口宽度尺寸类**，并配套短高辅助类。除明确标记为 `Watch` 外壳外，断点判定严格依据当前窗口逻辑宽度 `window_width_vp`，与物理屏幕尺寸和设备营销品类无关。
 
 #### 3.1 四档统一宽度断点与短高辅助类
+
+下表是布局规范。**实现差异**：`berry_sdk::WindowMetrics::size_class()` 目前将 `ShellKind::Watch` **或任意宽度小于 320vp 的窗口**归入 `Watch`，其余按 600/840vp 分档；`berry_guiproto::SizeClass` 仍只有 `Compact` / `Medium` / `Expanded`。不要由窄窗分档推断设备就是手表。
 
 | 断点档位 | 判定条件 | 典型运行场景 | 导航与骨架模式 | 禁止行为 |
 |---|---|---|---|---|
@@ -146,13 +152,13 @@ BerryOS 应用与交互栈严格划分为三层，依赖方向只允许自上而
 
 #### 4.3 现役 `gui-inputd` 相对指针、滚轮与多拓扑策略落地进展
 
-- `drivers/bins/gui-inputd` 已落地解除 `n_tablet == 1` 单设备硬绑定，按在席硬件动态枚举输入拓扑（覆盖纯键盘、纯相对鼠标、绝对指针/触控、组合键鼠及零外设待热插拔多拓扑策略），并同步校验拓扑合法性与 `input_caps` 能力上报语义；
-- 已补齐 `EV_REL` 相对指针位移（`REL_X` / `REL_Y`）、纵向与横向滚轮（`REL_WHEEL` / `REL_HWHEEL`）及按键状态机处理路径，消除桌面形态对虚拟 `virtio-tablet` 的前置依赖；
+- `drivers/bins/gui-inputd` 已解除 `n_tablet == 1` 硬门禁。启动扫描后最多认领一个指针源（优先绝对指针，其次相对鼠标）和一台键盘，可仅有键盘或鼠标。没有可用设备时打印诊断并 `park`，尚非 §4.2 要求的热插拔就绪态。
+- 相对指针泵处理 `EV_REL` 位移（`REL_X` / `REL_Y`）、按键并累计 `REL_WHEEL` / `REL_HWHEEL`；这不等于 API v1 `InputItem` 已暴露独立滚轮事件或 `input_caps` 动态通知。
 - `tools/smoke-cli.sh` 已剥离 `virtio-tablet` 硬件挂载，与 `server-headless` 零本地输入设备契约保持一致。
 
 ### 五、五形态外壳与装配对照表
 
-GUI 运行时 + 形态外壳是**可插拔、可按需安装在无头 Shell 底盘之上的桌面环境包（Desktop Environment Bundle）**：无头服务器默认出厂不装任何图形栈，需要本地图形桌面时按需安装对应形态桌面包（如 `desktop-shell` 配套显示/输入运行时与字体符号，对应 `tools/rootfs_variant.py` 的 `server-with-desktop` 叠加变体）即可启用，卸载即回纯 Shell 无头态。五类产品形态在装配期通过产品配置显式选定壳槽与能力集，禁止跨形态隐式继承手机外壳或手机默认约束：
+**目标契约**是将 GUI 运行时与形态外壳组成可插拔桌面环境包，按需叠加或卸载。**当前实现**限于镜像清单派生：`tools/rootfs_variant.py` 的 `server-headless` 不选图形栈，`server-with-desktop` 叠加 `DESKTOP_ENV_LAYER`（仍含 `berry-launcher`）。这不表示已交付独立 `desktop-shell` 或设备端在线装卸。下表是各产品的装配与验收要求：
 
 | 形态（壳槽标识） | GUI 与输入装配 | 窗口管理策略 | 系统栏与安全区 | 默认输入模态 | 视觉与功耗边界 | 明确禁止项 |
 |---|---|---|---|---|---|---|
@@ -179,15 +185,15 @@ GUI 运行时 + 形态外壳是**可插拔、可按需安装在无头 Shell 底�
 | 架构切片 | 现役 v1 过渡线（在役收敛） | v2.0 终态线（目标架构） | 跨代演进边界 |
 |---|---|---|---|
 | **显示与合成服务** | `guifbd` + `gui-wmd`（单平面带区两层合成与窗口表中继） | `berry-compositor`（每客户端独占 `SurfaceSession`、按需交换链、保留式 `SceneNode` 树 + `XComponent`） | 应用层只消费逻辑窗口矩形、局部坐标与 `safe_insets`，底层单平面替换为真合成器对应用业务逻辑零破坏 |
-| **窗口与显示协议** | `berry-guiproto` v1（present / input / hdi / wm 四域，add-only 增补 `shell_kind`、`input_caps`、窗口级 `WindowMetrics`） | `berry-guiproto` v2（`Configure`、`DisplayMetricsChanged`、显式栅栏、多模态输入事件） | v1 过渡期通过 add-only 字段先行兑现跨形态元数据；v2.0 淘汰共享 `WMD_CLI_DUP`、整屏直刷与单平面带缓存 |
-| **输入服务** | `gui-inputd`（解除 `n_tablet == 1` 硬门禁，补齐 `EV_REL` 相对指针/滚轮与独立键盘上线） | 多后端统一输入路由（集成 `imed` 输入法、手势竞技场、穿戴旋钮与无障碍注入） | v1 先行解除 `virtio-tablet` 绑定并交付纯键鼠与热插拔能力；v2.0 扩充精准手势取消与跨窗精准投送 |
+| **窗口与显示协议** | `berry-guiproto` v1（present / input / hdi / wm 四域）；`svcmgr` 经控制端挂接每应用独立 WM 通道，`WmStyle` / `WmInsets` 提供样式与遮挡数据 | `berry-guiproto` v2（`Configure`、`DisplayMetricsChanged`、显式栅栏、多模态输入事件） | §2.2 是目标契约；现有窗口快照不代表 `shell_kind`、`input_caps` 等已由服务实时下发 |
+| **输入服务** | `gui-inputd` 按启动时拓扑选取设备，见 §4.3；应用侧 `InputItem` 区分指针和键盘 | 多后端统一输入路由（集成 `imed` 输入法、手势竞技场、穿戴旋钮与无障碍注入） | 不以单台 `virtio-tablet` 为前提；动态热插拔与完整能力上报另行验收 |
 | **外壳层（Shell Slot）** | `berry-launcher` + `berry-appshell` 收敛为 `phone-shell` 现役实现；装配层按产品解耦无头与桌面/穿戴入口 | `berry-shell` 模块化壳槽体系（`watch-shell` / `phone-shell` / `tablet-shell` / `desktop-shell` 独立装配） | `desktop-shell` 与 `watch-shell` 自立门户，绝不从 `berry-launcher` 派生或在其上打补丁 |
-| **应用框架与 SDK** | `berry-appwin` + `berry-ui` v1（消费 `Ui::set_insets`、有理数 `Density`、统一四档 `SizeClass` 与语义树侧表） | `berry-sdk` + `berry-ui` v2 + `berry-gfx` v2 + `berry-text`（`AppLoop`、声明式组件树、矢量排版、动态 `LayoutPolicy`） | 保持 `vp` 度量、四档断点、语义 Token、状态保持与三态停帧语义跨代一致，避免应用大规模重写 |
+| **应用框架与 SDK** | API v1 `berry-sdk` 默认启用 `ui`：`berry_sdk::ui` 再导出 `berry_ui::sdk`；musl 下 `gui::session::Gui` 封装 `berry-appwin`、输入、帧 VMO 与送帧。应用仍显式轮询、处理安全区并提交帧 | v2.0 目标：异步 `AppLoop`、动态 `LayoutPolicy` 与新合成器交换链 | 已有声明式视图、矢量文字和语义侧表；组件门面不等于整套 v2.0 运行时。无头应用关闭默认特性，不引入图形门面 |
 
 #### 6.3 迁移兼容面清单
 
 - **必须跨代保持的应用可见契约**：`vp` 唯一逻辑单位、窗口局部坐标系、动态 `safe_insets`、四档统一断点与状态保持语义、多模态输入抽象、无障碍语义树模型、三态停帧纪律。
-- **v1 现役线必须优先清理的过渡债**：`gui-inputd` 的 `n_tablet == 1` 停摆逻辑、`EV_REL` 丢弃路径、`berry-guiproto` 中 `PHONE_MIN_SHORT` 猜形态与 `phone: true` 硬编码、以及公共服务对 `berry-launcher` 的隐式启动假设。
+- **v1 过渡项**：补齐输入热插拔和能力上报，迁移 `display_spec_for` 无 DPI 时的短边折算与 `display_spec_at` 的 `phone: true` 兼容值，解除桌面装配对 `berry-launcher` 的依赖。
 - **不承诺跨代保留的底层实现**：单平面带区像素重放、固定调试档像素常量、`WM_CREATE_F_AVOID_SYS` 旧避让裁窗路径、以及 `big_tier` 二值字体档投影，均随 v2.0 合成器与新组件树就位后有序退役。
 
 #### 6.4 动效特效弹性分级与 50 ms GPU TDR 回落契约

@@ -1,12 +1,8 @@
-//! berry-power —— 电源中枢服务纯函数核（调度彻底计划「调度-PM 契约
-//! 空转」接缝的服务侧本体骨架）。
+//! berry-power —— 电源中枢服务纯函数核。
 //!
-//! 语境（docs/调度彻底计划-v1.2.md §3 裁九/§4.1 CP-08/§4.2 CP-10）：
-//! ADR #66/#67/#68 立法三件齐备而 **berry-power 服务本体未建** =
-//! 三大接缝之二「util/placement/EM 有产无消」的最大空转机制
-//! （research/调度彻底计划/01-调度现状全景与在途线收编.md §2.4）。本
-//! crate = 该本体的 lib 纯面 + bin 壳（`src/main.rs` 循环骨架——常驻/
-//! svcmgr 挂接/真实通道全留窗注释，见其头注窗表）。
+//! `svcmgr` 预拉起 `src/main.rs` 常驻循环：拉取调度器 util 快照，计算
+//! [`PowerCore::freq_plan`]，经 [`commit::PowerCommits`] 逐槽提交 PM 帽和
+//! UClamp 下限。设备帧通道尚未接入；起机 loopback 仅在独立探针中运行。
 //!
 //! 四件核心面：
 //!
@@ -39,6 +35,7 @@
 
 pub mod cap;
 pub mod charge;
+pub mod commit;
 pub mod hint;
 pub mod plan;
 pub mod session;
@@ -207,9 +204,8 @@ impl PolicyParams {
     }
 }
 
-/// 频率裁决：schedutil 请求帽前请求后（eff = min(req, 生效帽)；无帽 =
-/// req）。**唯一输出面纪律**：内核聚合点写面只吃 eff（帽不新开通道，
-/// ADR #66 ②——req 是 governor 意图，eff 才是可写频率）。
+/// 会话裁决：帽前请求与帽后频率（eff = min(req, 生效帽)；无帽 = req）。
+/// 常驻循环使用同一聚合帽限制带裕度的 [`PowerCore::freq_plan`]，不直接写 req。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FreqVerdict {
     pub req_khz: u32,
@@ -285,7 +281,7 @@ impl PowerCore {
     }
 
     /// sim 通道字节输入口（面④入口 + 策略应用 + 裁决快照一次走完）。
-    /// 真实通道形态（fd0/gift/wait 长帽重臂）= 窗注释（main.rs 窗 2）。
+    /// 运行期设备帧尚未接入，见 main.rs 窗 1。
     pub fn push_byte(&mut self, b: u8) -> CoreEvent {
         match self.sess.push(b) {
             SessEvent::NeedMore => CoreEvent::Idle,
@@ -297,7 +293,7 @@ impl PowerCore {
         }
     }
 
-    /// util 窗账输入口（面③入口；CP-08 环 ABI 留窗——main.rs 窗 3）。
+    /// util 原始窗账输入口；常驻 0x40 读面走 [`Self::ingest_util_snapshot_direct`]。
     /// 拒面同 [`UtilTrack::ingest_window`]（cpu 越界/elapsed=0 → None）。
     pub fn ingest_util_window(&mut self, cpu: usize, accum: u64, elapsed: u64) -> Option<u32> {
         self.util.ingest_window(cpu, accum, elapsed)
@@ -696,16 +692,16 @@ mod tests {
     #[test]
     fn core_freq_plan_single_domain() {
         let mut core = PowerCore::new(PolicyParams::default_sim());
-        // 直通快照 [512, 128]：簇 0 max = 512 → 625kHz（1.25x headroom）。
+        // 直通快照 [512, 128]：单域 max = 512 → 625 MHz（1.25x headroom）。
         core.ingest_util_snapshot_direct(&[512, 128]);
         let p = core.freq_plan();
-        assert_eq!(p.clusters_khz, [625_000, 0, 0, 0], "单频域：仅簇 0，余缺席");
+        assert_eq!(p.clusters_khz, [0, 0, 0, 625_000], "单频域：仅 Prime，余缺席");
         assert_eq!(p.dsu_khz, 312_500, "DSU 半频跟随（625000/2）");
         assert_eq!(p.jank_uclamp, 0, "无掉帧无提频");
-        // 低电帽 500kHz 压顶（fmax 1GHz 请求 625k → 500k）；DSU 跟随钳后。
+        // 低电帽 500 MHz 压顶，DSU 跟随钳后。
         core.caps.set(CAP_SRC_LOWBATT, Some(500_000)).unwrap();
         let p = core.freq_plan();
-        assert_eq!(p.clusters_khz[0], 500_000);
+        assert_eq!(p.clusters_khz[berry_emface::ClusterTier::Prime as usize], 500_000);
         assert_eq!(p.dsu_khz, 250_000, "500k/2=250k = dsu_min");
         // Jank 输入口：连续 2 掉帧 + 基线 200 → 456（与 util 面同律）。
         core.jank_misses = 2;

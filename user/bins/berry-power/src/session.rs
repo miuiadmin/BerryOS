@@ -24,10 +24,8 @@
 //! 追踪 per-dev 独立（宿主注入端三设备各自单调，互不牵连——pwproto 头注
 //! seq 语义）。
 //!
-//! **窗注释（真实通道）**：QEMU 期真线 = svcmgr 预拉 + fd0 帧通道
-//! （task_simcon 转发 UART1 字节流）+ gift ACK 回程端——形态照
-//! simbattery（recv_blocking 长帽重臂 + send_retry）；本面只持会话状态，
-//! 通道/等待/挂接全留窗（见 main.rs 窗 2）。
+//! **真实通道边界**：`svcmgr` 预拉本服务时只给空 stdin；sim RX 与 ACK
+//! 端点给 `simbattery`。本会话机只维护解码状态，不代表已接入生产帧流。
 
 use berry_pwproto::{
     encode_ack, seq_is_newer, StreamDecoder, Step, Snapshot, DEV_BATTERY, DEV_MODEM, DEV_THERMAL,
@@ -102,7 +100,7 @@ impl PwSession {
     }
 
     /// 事件 → 9B ACK 线帧（回写面的纯函数半边：真实通道的 SEND 端重试
-    /// 形态留窗，见 main.rs 窗 2/窗 4）。`NeedMore` → `None`（无帧无应答）；
+    /// 形态留窗，见 main.rs 窗 1）。`NeedMore` → `None`（无帧无应答）；
     /// 编码失败（缓冲 < 9B，`berry_pwproto::ACK_LEN`）→ `None`（调用面
     /// 自查容量——测试面用恰长缓冲钉板）。
     pub fn ack_of(out: &mut [u8], ev: &SessEvent) -> Option<usize> {

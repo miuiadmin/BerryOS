@@ -1297,15 +1297,18 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-# 构建身份戳（kernel/build.rs git_ident：v<ver>-<n>-g<hash>[-dirty]）与 banner
-# 线形（kernel/src/main.rs：`BerryOS boot <ver> (<ident> rustc<ver> dbg|rel)`）。
-# banner 正则须钉住身份戳后的 ` rustc` 分隔：串口逐段落地，只认到前 N 位
-# hex 就交付会把半截哈希当整枚身份戳（交叉核对假红）。
-# 版本段不钉死（2026-12-01）：此前写的是 v0\.2\.0，tag 一升版 git describe 的形就
-# 变成 v0.3.0-<n>-…，取不到身份戳；tools/boot-probes.sh 的同款正则一直是不钉的。
-RE_KERNEL_IDENT = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-g[0-9a-f]{7,}(?:-dirty)?")
+# 构建身份戳（kernel/build.rs git_ident：HEAD 固定前 12 位 [-dirty]——
+# 2026-12-14 起；历史内核为 describe 形 v<ver>[-beta.N]-<n>-g<hash>[-dirty]，
+# 双形兼容读）与 banner 线形（kernel/src/main.rs：`BerryOS boot <ver>
+# (<ident> rustc<ver> dbg|rel)`）。banner 正则须钉住身份戳后的 ` rustc`
+# 分隔：串口逐段落地，只认到前 N 位 hex 就交付会把半截哈希当整枚身份戳
+# （交叉核对假红）。
+# 旧内核可从全文查找带版本前缀的 describe 串；新短哈希只认结构化字段。
+_LEGACY_IDENT = r"v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[1-9][0-9]*)?-[0-9]+-g[0-9a-f]{7,}"
+_IDENT_CORE = rf"(?:{_LEGACY_IDENT}|[0-9a-f]{{12}})(?:-dirty)?"
+RE_KERNEL_IDENT = re.compile(_IDENT_CORE)
 RE_BANNER_IDENT = re.compile(
-    r"BerryOS boot [0-9.]+ \((v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-g[0-9a-f]{7,}(?:-dirty)?) rustc"
+    rf"BerryOS boot [0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[1-9][0-9]*)? \(({_IDENT_CORE}) rustc"
 )
 # 版本页像（kernel/src/sysver.rs `SYSVER_IMAGE`）的头：魔数 REVB（u32 LE）加头版本 1；
 # 头 20 字节，第 20 字节起是 NUL 结尾的 git 标识。2026-12-01 起标识在内核里定宽
@@ -1316,7 +1319,9 @@ SYSVER_IDENT_OFF = 20
 
 
 def _kernel_git_ident(path: Path) -> str:
-    """内核 ELF 里的构建身份戳（形如 v0.2.0-1854-gc6ecd952-dirty）。
+    """内核 ELF 里的构建身份戳（新形 = HEAD 固定前 12 位 hex，形如
+    7cd366b65983[-dirty]；历史形 = v0.2.0-1854-gc6ecd952[-dirty]，含 beta
+    预发布 describe 形——双形兼容读）。
 
     次序：banner 线形里那枚（2026-12-01 前的内核成串落着它，就是开机要打出来的
     那一枚）→ 版本页像里那枚（魔数加头版本在席、第 20 字节起整枚匹配；开机横幅
@@ -1336,7 +1341,7 @@ def _kernel_git_ident(path: Path) -> str:
         s = s.split(b"\x00", 1)[0].decode("ascii", "replace")
         if RE_KERNEL_IDENT.fullmatch(s):
             return s
-    ms = RE_KERNEL_IDENT.findall(data)
+    ms = re.findall(rf"{_LEGACY_IDENT}(?:-dirty)?", data)
     return ms[-1] if ms else "<not-found>"
 
 
@@ -2943,6 +2948,33 @@ def run_self_test() -> int:
         elf.write_bytes(b"\x7fELF no ident here \xff\xfe")
         _expect(_kernel_git_ident(elf) == "<not-found>",
                 "ELF 身份戳：都没有须记 <not-found>——交叉核对据此响")
+        # 2026-12-14 新形（构建标识只锚 HEAD 固定前 12 位）：banner/页像两路
+        # 都须取到；11 位半截哈希不得交付；beta 预发布 banner 版本段照取
+        # （0.2.1-beta.5 起）；历史 beta describe 形页像兼容读（Beta 5 期
+        # 真盘内核的实形——tag 在席与缺席两盘曾因此互斥，新形消解）。
+        ident12 = "7cd366b65983"
+        elf.write_bytes(b"\x7fELF unrelated 000000000000 hash=" + b"abcdef01" * 5)
+        _expect(_kernel_git_ident(elf) == "<not-found>",
+                "ELF 身份戳：裸十六进制串须有版本页像或 banner 上下文")
+        _expect(banner_ident(f"BerryOS boot 0.2.1-beta.5 ({ident12} rustc1.97.0 dbg)\n") == ident12,
+                "banner 身份戳新形：beta 预发布版本段 + 裸 12 位 hex 须取到")
+        _expect(banner_ident(f"BerryOS boot 0.2.1 ({ident12}-dirty rustc1.97.0 rel)\n") == f"{ident12}-dirty",
+                "banner 身份戳新形：-dirty 尾须整取")
+        _expect(banner_ident(f"BerryOS boot 0.2.1 ({ident12[:-1]} rustc1.97.0 dbg)\n") is None,
+                "banner 身份戳新形：11 位半截哈希不得交付——半截当整枚即交叉核对假红")
+        page12 = b"REVB\x01\x00" + b"\x00" * 14 + ident12.encode() + b"\x00" + b"1.97.0\x00" + b"\x00" * 32
+        elf.write_bytes(b"\x7fELF\x02\x01\x01\x00" + page12 + b"v0.2.0-1700-g5555555\x00")
+        _expect(_kernel_git_ident(elf) == ident12,
+                "ELF 身份戳新形：页像在席须取页像那枚——后置 describe 诱饵不认")
+        elf.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 64
+                        + f"BerryOS boot 0.2.1-beta.5 ({ident12}-dirty rustc1.97.0 dbg)\n".encode())
+        _expect(_kernel_git_ident(elf) == f"{ident12}-dirty",
+                "ELF 身份戳新形：banner 线形成串落 ELF 的形态照取（含 -dirty 整枚）")
+        ident_beta = "v0.2.1-beta.5-0-g7cd366b6"
+        page_beta = b"REVB\x01\x00" + b"\x00" * 14 + ident_beta.encode() + b"\x00" + b"1.97.0\x00" + b"\x00" * 32
+        elf.write_bytes(b"\x7fELF\x02\x01\x01\x00" + page_beta)
+        _expect(_kernel_git_ident(elf) == ident_beta,
+                "ELF 身份戳历史形：beta 预发布 describe 形页像照取——Beta 5 期内核兼容")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     log("self-test: 溯源纯函数 通过（nm 线形正反 / manifest 解析与对拍正反 / banner 身份戳正反 / ELF 字节入口各态）")

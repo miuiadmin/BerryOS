@@ -6,7 +6,7 @@ edition = "2021"
 [workspace]
 
 [dependencies]
-berry-libc = {{ path = "../../berry-libc" }}
+berry-sdk = {{ path = "../../berry-sdk", default-features = false }}
 
 [profile.release]
 opt-level = "z"
