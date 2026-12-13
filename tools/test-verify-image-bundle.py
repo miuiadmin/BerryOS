@@ -103,6 +103,34 @@ class BundleTest(unittest.TestCase):
         self.assertEqual(self.run_verify().returncode, 0)
         self.assert_rejected("boot serial log has no BerryOS boot banner", "--require-boot-version")
 
+    def shell_fixture(self, serial):
+        self.names = ("berryos-shell.img", "berryos-cli.manifest.txt", "cli-boot-serial.log", "build-record.json")
+        for name in self.names[:2]:
+            (self.root / name).write_bytes(b"raw fixture")
+        (self.root / self.names[2]).write_bytes(b"BerryOS boot 0.2.1-beta.1 (fixture)\r\n" + serial)
+        self.write_record()
+
+    def test_shell_artifact_uses_own_files_and_command_evidence(self):
+        self.shell_fixture(b"bsh> type guifbd\n\nguifbd not found\ncli-efi-ok\n")
+        self.assertEqual(self.run_verify("--variant", "shell").returncode, 0)
+        self.assert_rejected("unexpected, invalid, or duplicate checksum entry")
+
+    def test_shell_rejects_transcript_without_same_boot_command_result(self):
+        for tail in (b"bsh> run echo cli-efi-ok\n", b"bsh>\nguifbd not found\nBerryOS boot 0.2.1-beta.1 (next)\ncli-efi-ok\n"):
+            with self.subTest(tail=tail):
+                self.shell_fixture(tail)
+                self.assert_rejected("no complete CLI EFI command evidence", "--variant", "shell")
+
+    def test_flat_release_selects_each_checksum_table(self):
+        self.manifest.rename(self.root / "SHA256SUMS-image.txt")
+        self.shell_fixture(b"bsh>\nguifbd not found\ncli-efi-ok\n")
+        self.manifest.rename(self.root / "SHA256SUMS-shell.txt")
+        for variant in ("full", "shell"):
+            with self.subTest(variant=variant):
+                res = self.run_verify("--variant", variant, "--layout", "release")
+                self.assertEqual(res.returncode, 0, res.stderr)
+        self.assert_rejected("missing or non-regular bundle file: SHA256SUMS.txt", "--variant", "shell")
+
     def test_tag_mismatch_with_valid_checksums(self):
         self.record["ref"] = "refs/tags/v0.2.1-beta.2"
         self.write_record()

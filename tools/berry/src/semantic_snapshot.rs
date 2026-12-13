@@ -7,26 +7,34 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-const MAX_INPUT: usize = 64 * 1024;
+pub(crate) const MAX_INPUT: usize = 64 * 1024;
 
-pub fn run(path: &Path, json_mode: bool) -> Result<()> {
+// Encoded JSON is larger than the wire data; cap it independently before parsing.
+const MAX_EXPECT: usize = 1024 * 1024;
+
+fn read_bounded(path: &Path, bound: usize, kind: &str) -> Result<Vec<u8>> {
     let meta = fs::metadata(path)?;
     if !meta.is_file() {
-        return Err(BerryError::device(
-            "semantic snapshot input must be a regular file",
-        ));
+        return Err(BerryError::device(format!(
+            "{kind} input must be a regular file"
+        )));
     }
-    let too_large = || BerryError::protocol(format!("semantic snapshot exceeds {MAX_INPUT} bytes"));
-    if meta.len() > MAX_INPUT as u64 {
+    let too_large = || BerryError::protocol(format!("{kind} exceeds {bound} bytes"));
+    if meta.len() > bound as u64 {
         return Err(too_large());
     }
     let mut bytes = Vec::new();
     File::open(path)?
-        .take((MAX_INPUT + 1) as u64)
+        .take((bound + 1) as u64)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_INPUT {
+    if bytes.len() > bound {
         return Err(too_large());
     }
+    Ok(bytes)
+}
+
+pub fn run(path: &Path, expect: Option<&Path>, json_mode: bool) -> Result<()> {
+    let bytes = read_bounded(path, MAX_INPUT, "semantic snapshot")?;
     if bytes.len() % A11Y_REGION_LEN != 0 {
         return Err(BerryError::protocol(
             "semantic snapshot has a partial P0 record",
@@ -49,6 +57,16 @@ pub fn run(path: &Path, json_mode: bool) -> Result<()> {
         "v": 1, "t": "semantic_snapshot", "schema": "berry.semantic-snapshot.v1",
         "source": "offline-file", "regions": regions,
     });
+    if let Some(path) = expect {
+        let expected = read_bounded(path, MAX_EXPECT, "semantic expectation")?;
+        let expected: serde_json::Value = serde_json::from_slice(&expected)
+            .map_err(|_| BerryError::protocol("invalid semantic expectation JSON"))?;
+        if expected != report {
+            return Err(BerryError::protocol(
+                "semantic snapshot differs from expectation",
+            ));
+        }
+    }
     println!(
         "{}",
         if json_mode {
