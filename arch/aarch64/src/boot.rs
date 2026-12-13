@@ -12,7 +12,37 @@ global_asm!(
     ".globl _start",
     ".type _start,%function",
     "_start:",
-    "    mov x19, x0",              // 存 QEMU 传入 x0（DTB PA——G-eco 入机侧）：
+    "    mov x19, x0",              // 入口 x0：BRYH 页 / DTB / 0。
+    // 早于任何 MMIO：仅采信 BerryBoot 验证过的 v4 PL011 元组，不用外设试读猜板型。
+    // 页对齐且落在整页对齐的 RAM 窗内，最大读偏移 252；-kernel 的 x0=0 直接跳过。
+    "    mov x21, xzr",             // 板型位（AAPCS callee-saved，跨建表和开 MMU）
+    "    ldr x22, ={virt_uart}",     // 三个 EL 的串口标记共用同一 PA
+    "    ldr x4, ={ram_base}",
+    "    cmp x19, x4",
+    "    b.lo .Lvirt_boot",
+    "    ldr x4, ={ram_top}",
+    "    cmp x19, x4",
+    "    b.hs .Lvirt_boot",
+    "    tst x19, #0xfff",
+    "    b.ne .Lvirt_boot",
+    "    ldr w4, [x19]",
+    "    ldr w5, =0x42525948",      // HANDOFF_MAGIC
+    "    cmp w4, w5",
+    "    b.ne .Lvirt_boot",
+    "    ldr w4, [x19, #4]",
+    "    cmp w4, #4",
+    "    b.ne .Lvirt_boot",
+    "    ldr w4, [x19, #252]",      // early_uart_type = PL011
+    "    cmp w4, #2",
+    "    b.ne .Lvirt_boot",
+    "    ldr x4, [x19, #240]",      // early_uart_paddr
+    "    ldr x5, ={alt_uart}",
+    "    cmp x4, x5",
+    "    b.ne .Lvirt_boot",
+    "    mov x21, #1",
+    "    mov x22, x5",
+    "    b .Lboot_el",              // EFI 单核入口，不按 QEMU 的 MPIDR 假设误入 secondary_entry
+    ".Lvirt_boot:",
     "    mrs x1, mpidr_el1",        // S-1 防御位：_start 只应主核（亲和域
     "    tst x1, #0xffffff",        // Aff0..Aff2 bits[23:0] 全 0——0xffffff 为
     "    b.ne secondary_entry",     // 合法掩码立即数）到达；PSCI 副核入口 =
@@ -20,6 +50,7 @@ global_asm!(
                                     // （spin-table 类入口——含偶数 Aff0/双簇
                                     // Aff1≠0 型拓扑，单测 bit0 防不住）一律
                                     // 按副核路由
+    ".Lboot_el:",
     "    mrs x0, CurrentEL",        // EL 检测要占 x0；x19 为 AAPCS callee-saved，
     "    lsr x0, x0, #2",           // x0 = 异常级别 (1/2/3)
     "    mov x20, x0",              // S-1：钉存**入口** EL 过降级路径（eret 不动
@@ -42,7 +73,7 @@ global_asm!(
     "    msr hcr_el2, x0",
     "    msr sctlr_el1, xzr",          // EL1 MMU 干净状态
     "    isb",
-    "    ldr x1, =0x09000000",         // 串口标记 '2'：走了 EL2 路径
+    "    mov x1, x22",         // 串口标记 '2'：走了 EL2 路径
     "    mov x0, #0x32",
     "    str w0, [x1]",
     "    ldr x0, =.Lat_el1",
@@ -53,14 +84,14 @@ global_asm!(
 
     // ---- EL3（QEMU virt 默认不出现；桩，Phase 1+ 补正确 EL3→EL2→EL1）----
     ".Lfrom_el3:",
-    "    ldr x1, =0x09000000",
+    "    mov x1, x22",
     "    mov x0, #0x33",               // 串口标记 '3'
     "    str w0, [x1]",
     "    b .Lfrom_el2",
 
     // ---- EL1 入口（直达 或 eret 后）----
     ".Lat_el1:",
-    "    ldr x1, =0x09000000",         // 串口标记 '1'：到达 EL1
+    "    mov x1, x22",         // 串口标记 '1'：到达 EL1
     "    mov x0, #0x31",
     "    str w0, [x1]",
     "    msr daifset, #0xf",           // 屏蔽 D/A/I/F：EL1 直入路继承 reset DAIF=0
@@ -92,8 +123,12 @@ global_asm!(
     "    ldr x2, =0xFFFFFF8000000000", // ——须经 PA 写（VMA−基址，与上方清零
     "    sub x1, x1, x2",           // 循环同口径）；必须在 .bss 清零**之后**
     "    str x20, [x1]",            //（先清后存）；x20 = _start 钉存的入口 EL
-    "    bl build_boot_pt",            // 建表（mmu.rs，#[link_section .text.boot]；
-    "    bl enable_mmu",               //  表在 .bss.boot 低半 → 函数内低半寻址即可）
+    "    mov x0, x21",                // build_boot_pt(alt)：低半不取高半静态量
+    "    bl build_boot_pt",
+    "    bl enable_mmu",
+    "    ldr x1, ={board_flag}",       // TTBR1 已开，写高半 AtomicBool 的 0/1
+    "    strb w21, [x1]",
+    "    msr tpidr_el1, xzr",         // cpu0_init 之前，cpu_id() 的空槽为逻辑核 0
     // PAN 判例（HVF/M 系真硬件）：清 PSTATE.PAN 存量——mmu.rs SPAN=1 只防
     // 「异常注入自动置位」增量；boot 时已置的存量仍需清。CPUID 门控
     // （ID_AA64MMFR1.PAN bits[23:20] ≥ 1 才有 pan 寄存器；TCG A72 v8.0 裸
@@ -114,4 +149,9 @@ global_asm!(
     "    wfe",
     "    b .Lhang",
     ".size _start, . - _start",
+    ram_base = const crate::RAM_BASE,
+    ram_top = const crate::RAM_TOP,
+    virt_uart = const crate::UART0_BASE,
+    alt_uart = const crate::ALT_UART0_BASE,
+    board_flag = sym crate::ALT_BOARD,
 );
