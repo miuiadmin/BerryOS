@@ -79,6 +79,9 @@ jobs:
             tools/mkfat -> tools/mkfat/cargo-target
             tools/mkcpio -> tools/mkcpio/cargo-target
 
+      - name: 核验工作区锁（在构建自动更新锁之前）
+        run: python3 tools/check-workspace-locks.py
+
       - name: 构建整盘镜像（BerryBoot EFI + 内核 + rootfs）
         run: just image
 
