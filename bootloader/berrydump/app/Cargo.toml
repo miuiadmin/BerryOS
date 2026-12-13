@@ -12,7 +12,7 @@ license = "Apache-2.0"
 crate-type = ["staticlib", "rlib"]
 
 [features]
-x86-efi = []
+x86-efi = ["dep:berry-loader"]
 
 [[bin]]
 name = "berrydump-x86"
@@ -25,3 +25,4 @@ bench = false
 # 跨 workspace path dep（相对本 crate 目录解析；合法——berry-efi 是纯
 # 数据 crate 无构建副作用）；V-5a 增量面（配置表/PciIo/GUID）与本 app 同刀落。
 berry-efi = { path = "../../berryboot/berry-efi" }
+berry-loader = { path = "../../../user/berry-loader", optional = true }
