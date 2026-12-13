@@ -1,7 +1,5 @@
-//! W1-Q27 八刀：`--new` 应用脚手架面（Python `do_new` mkapp.py :1514 镜像
-//! ——SDK-1a §4.5 四件套）。模板四件 = include_str! 资产（零转录——Python
-//! `SCAFFOLD_*` 同字节源；双侧同步义务：改任一侧模板须同步另一侧并重钉
-//! new_parity 对拍）。
+//! `--new` 应用脚手架（SDK-1a §4.5 四件套）。Rust 编译时嵌入模板，
+//! Python 的 `do_new` 在生成时读取同一组文件。`new_parity` 逐字节核对。
 //!
 //! 门序（Python 逐门同序）：basename(dir) == id.lower() → id `_check_str`
 //! 镜像（length/charset，`key="new.id"`）→ ID_RE 字符集 → slug cargo 包名
@@ -282,11 +280,13 @@ mod new_tests {
 
     #[test]
     fn render_brace_escape_and_placeholders() {
-        // {{ → {、}} → }、占位替换（SCAFFOLD_MAIN 的 fn main() {{ … }} 段）
         let r = render(SCAFFOLD_MAIN, "MYAPP", "myapp");
-        assert!(r.contains("fn main() -> ExitCode {"));
+        assert!(r.contains("fn run(_ctx: &berry_sdk::AppContext) -> ExitCode {"));
         assert!(r.contains("println!(\"app MYAPP up\");"));
-        assert!(r.contains("Some(\"bin/myapp\"),"));
+        assert!(r.contains("berry_sdk::app_entry!(\"bin/myapp\", run);"));
+        for forbidden in ["unsafe", "berry_libc", "berry_sys", "CRT0_SEED"] {
+            assert!(!r.contains(forbidden), "unexpected low-level entry: {forbidden}");
+        }
         assert!(!r.contains("{{"));
         assert!(!r.contains("{app_id}"));
         assert!(!r.contains("{slug}"));
@@ -295,10 +295,12 @@ mod new_tests {
         assert!(m.contains("entry = \"bin/x9_\"\n"));
         let c = render(SCAFFOLD_CARGO, "X9_", "x9_");
         assert!(c.contains("name = \"x9_\"\n"));
+        assert!(c.contains("berry-sdk = { path = \"../../berry-sdk\", default-features = false }"));
+        assert!(!c.contains("berry-libc"));
         let rd = render(SCAFFOLD_README, "X9_", "x9_");
         assert!(rd.contains("# X9_ —— BerryOS 应用"));
         assert!(rd.contains("bins/x9_/Cargo.toml"));
-        assert!(rd.contains("/tmp/X9_.bap"));
+        assert!(rd.contains("$OUT/X9_.bap"));
     }
 
     #[test]
