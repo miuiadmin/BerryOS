@@ -100,7 +100,8 @@ use berry_efi::{
     EFI_FILE_MODE_CREATE, EFI_FILE_MODE_READ, EFI_FILE_MODE_WRITE,
     EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID,
     EFI_LOADED_IMAGE_PROTOCOL_GUID, EFI_LOADER_DATA, EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
-    EFI_SUCCESS, EFI_SYSTEM_TABLE_SIGNATURE,
+    EFI_SUCCESS, EFI_SYSTEM_TABLE_SIGNATURE, EFI_DTB_TABLE_GUID, EfiConfigurationTable,
+    EFI_ACPI20_TABLE_GUID,
 };
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
@@ -784,7 +785,9 @@ fn load_kernel(
                 early_uart_paddr: if f0.fwcfg_present { EARLY_UART_PADDR } else { 0 },
                 early_uart_baud: if f0.fwcfg_present { EARLY_UART_BAUD } else { 0 },
                 early_uart_type: if f0.fwcfg_present { EARLY_UART_TYPE_PL011 } else { 0 },
-                fdt_paddr: 0,
+                // #69：FDT 随 handoff 递内核（@256 规划字段首消费——内核
+                // fw_cfg 门控与 dtb::boot_slice 同源消费）。固件没递 DTB = 0。
+                fdt_paddr: f0.fdt_pa,
                 initrd_meas_root: [0; 32],
                 initrd_sig_off: 0,
                 initrd_sig_len: 0,
@@ -1415,8 +1418,30 @@ pub extern "C" fn efi_main(
     // 记下 `etc/ramfb` 项的键（B10 要用）。bootmode 键缺席时枚举 SFS 卷读
     // 各卷根 `BOOT.JSN`。任何读失败都是 splash。真机无 fw_cfg：探签名读回
     // 不是 "QEMU"（内核 `fwcfg::find_file` 每靴同样读这一段）。
+
+
+    // #69 门控：探签名的 selector 写在无该设备的固件上是 External abort
+    //（Parallels 实抓——0x0902_0008 str_off 直挂）。先问 DTB：根子节点
+    // compatible 含 "qemu,fw-cfg" 才探；DTB 明确无节点 = 恒 false 不碰
+    // MMIO；固件没递 DTB / 头读不出（None）= 沿旧路直探（QEMU 兼容不动）。
+    // 判定律单源 berry-dtbface::has_fw_cfg（内核侧同源消费）。
+    let fdt_pa = efi_fdt_pa(st);
     let mut fwdev = fwcfg_mmio::Mmio::at_default();
-    let fwcfg_present = fwcfg_mmio::present(&mut fwdev);
+    let fwcfg_present = match dtb_declares_fw_cfg(fdt_pa) {
+        Some(false) => {
+            out.log_only(b"fwcfg: dtb has no fw-cfg node (gate)");
+            false
+        }
+        Some(true) => fwcfg_mmio::present(&mut fwdev),
+        None => {
+            if fdt_pa != 0 {
+                out.log_only(b"fwcfg: dtb unreadable (legacy probe)");
+            } else {
+                out.log_only(b"fwcfg: no efi dtb entry (legacy probe)");
+            }
+            fwcfg_mmio::present(&mut fwdev)
+        }
+    };
     let mut display: Option<bootcfg::Geometry> = None;
     let mut face = BOOT_FACE_SPLASH;
     let mut ramfb_select: Option<u16> = None;
@@ -1550,6 +1575,7 @@ pub extern "C" fn efi_main(
     f0.blt_only = survey.visible.is_some();
     f0.visible = survey.visible;
     f0.fwcfg_present = fwcfg_present;
+    f0.fdt_pa = fdt_pa;
     f0.ramfb_select = ramfb_select;
     f0.geom = Frame0::decide_geometry(display, &gop_facts);
     marks.mark(MS_DISPLAY, &clock, cntvct());
@@ -2231,6 +2257,51 @@ pub extern "C" fn efi_main(
 /// UINT16 的 0 就不动；读不到、长度不是 2、或不等于 0，就 SetVariable 成 UINT16
 /// 的 0（属性 NV、BS、RT）。任一失败忽略——下一靴再治，不打诊断行（splash 形
 /// 零新增串口行）。
+/// EFI 配置表扫 [`EFI_DTB_TABLE_GUID`] → FDT Blob 物理地址（0 = 固件没递
+/// DTB——ACPI-only 固件或极简 EFI）。条目帽 64（berrydump CFG_WALK_CAP
+/// 同量级防畸形大数）。EFI 期恒等映射，返回值可直接当指针读。
+fn efi_fdt_pa(st: &EfiSystemTable) -> u64 {
+    let cfg_n = st.number_of_table_entries.min(64);
+    if st.configuration_table.is_null() {
+        return 0;
+    }
+    let ct = st.configuration_table as *const EfiConfigurationTable;
+    for i in 0..cfg_n {
+        // SAFETY：固件递的配置表数组，帽内下标。
+        let ent = unsafe { &*ct.add(i) };
+        if ent.vendor_guid == EFI_DTB_TABLE_GUID {
+            return ent.vendor_table as u64;
+        }
+    }
+    0
+}
+
+/// FDT 是否声明 fw_cfg（issue #69 门控读臂，判定律单源 berry-dtbface）。
+///
+/// `pa` 经 [`efi_fdt_pa`] 得来（固件递的 Blob 物理地址，EFI 期恒等映射）。
+/// 头 8 字节按 volatile 读（大端 from_be）；魔数不对/总长出帽（40..=1MiB）
+/// 返回 `None`（无法判定——消费侧走保守路不碰 MMIO）。读帽取 1MiB（QEMU
+/// virt 的 DTB ≈8KiB；Fusion/Parallels 可能更大——比内核 DTB_FWCFG_MAX
+/// 的 64KiB 取宽）。
+fn dtb_declares_fw_cfg(pa: u64) -> Option<bool> {
+    if pa == 0 {
+        return None;
+    }
+    // SAFETY：固件递的 FDT 头（恒等映射）。
+    let p = pa as *const u8;
+    let magic = u32::from_be(unsafe { core::ptr::read_volatile(p as *const u32) });
+    if magic != 0x0D0D_FEED {
+        return None;
+    }
+    let total = u32::from_be(unsafe { core::ptr::read_volatile(p.add(4) as *const u32) }) as usize;
+    if total < 40 || total > 1024 * 1024 {
+        return None;
+    }
+    // SAFETY：头已验、总长已帽——恒等映射整 Blob 切片。
+    let dtb: &[u8] = unsafe { core::slice::from_raw_parts(p, total) };
+    berry_dtbface::has_fw_cfg(dtb)
+}
+
 fn timeout_zero(rs: &efi_ext::EfiRuntimeServices) {
     // L"Timeout"：UCS-2 + NUL。
     let name: [u16; 8] = [0x54, 0x69, 0x6D, 0x65, 0x6F, 0x75, 0x74, 0x00];
@@ -2357,6 +2428,31 @@ mod tests {
         );
     }
 
+
+    /// #69 门控读臂：配置表扫 DTB GUID——命中取表指针；空表/无命中/零长返 0
+    ///（直测 `efi_fdt_pa`：zeroed SystemTable 只填两字段 + 假条目数组）。
+    #[test]
+    fn fdt_guid_scan_cases() {
+        use super::{efi_fdt_pa, EfiConfigurationTable, EFI_ACPI20_TABLE_GUID, EFI_DTB_TABLE_GUID, EfiSystemTable};
+        let hit = [
+            EfiConfigurationTable { vendor_guid: EFI_ACPI20_TABLE_GUID, vendor_table: 0x1000 as *mut core::ffi::c_void },
+            EfiConfigurationTable { vendor_guid: EFI_DTB_TABLE_GUID, vendor_table: 0x2000 as *mut core::ffi::c_void },
+        ];
+        let miss = [EfiConfigurationTable { vendor_guid: EFI_ACPI20_TABLE_GUID, vendor_table: 0x1000 as *mut core::ffi::c_void }];
+        // SAFETY：测试局部 zeroed——只读两字段，指针全零不触碰。
+        let mut st: EfiSystemTable = unsafe { std::mem::zeroed() };
+        st.configuration_table = std::ptr::null();
+        assert_eq!(efi_fdt_pa(&st), 0, "空配置表指针 = 0");
+        st.configuration_table = hit.as_ptr() as *const core::ffi::c_void;
+        st.number_of_table_entries = 0;
+        assert_eq!(efi_fdt_pa(&st), 0, "零长 = 0");
+        st.number_of_table_entries = hit.len();
+        assert_eq!(efi_fdt_pa(&st), 0x2000, "DTB 条目命中取表指针");
+        st.configuration_table = miss.as_ptr() as *const core::ffi::c_void;
+        st.number_of_table_entries = miss.len();
+        assert_eq!(efi_fdt_pa(&st), 0, "无 DTB 条目 = 0");
+    }
+
     /// 开机双模式：三面常量钉板（与 hofface/src/lib.rs 的字面值逐项相同——
     /// 漂移在宿主测试期炸响）。
     #[test]
@@ -2432,7 +2528,7 @@ mod tests {
     /// 假 `OutputString` 看到的串长：在调用方缓冲的头 96 格里找 NUL，找不到记 `usize::MAX`。
     static SEEN_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 
-    unsafe extern "C" fn fake_output_string(_: *mut Text, s: *const u16) -> berry_efi::EfiStatus {
+    unsafe extern "efiapi" fn fake_output_string(_: *mut Text, s: *const u16) -> berry_efi::EfiStatus {
         // SAFETY: 只读调用方缓冲自己的 96 格，不多读一格。
         let units = unsafe { core::slice::from_raw_parts(s, 96) };
         let seen = units.iter().position(|&u| u == 0).unwrap_or(usize::MAX);

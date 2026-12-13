@@ -506,6 +506,8 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // smp_bringup 的 conduit 门之一（EFI 路 PSCI 归固件管，S-1 盒子跳过）。
     let efi_boot = handoff.is_some();
     // 开机双模式 v4 携面快照（契约 §4）：handoff 稍后被 rootfs 装载 move 进
+    // #69：fdt_paddr 先取走（handoff 下文 move 进 mm::init——同款先例）。
+    let hoff_fdt_pa: u64 = handoff.map(|h| h.fdt_paddr).unwrap_or(0);
     // mm::init，先钉存（`efi_boot`/`gop_saved` 同款先例）。version < 4 的老
     // 交接帧与 -kernel 路整面缺席（`V4Info::ABSENT`：splash、旗全清、hz 0）。
     let v4 = handoff.map(handoff::v4_info).unwrap_or(handoff::V4Info::ABSENT);
@@ -676,6 +678,24 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // EFI 路按 memmap reserve（打 MMAP ok 标记），QEMU 路/坏图降级仅保
     // [RAM_BASE, kernel_end)——两侧同为合法 buddy 序（守恒面见 buddy 测试）。
     unsafe { mm::init(handoff, boot_x0) };
+    // #69 门控写臂：EFI 路递了 DTB（fdt_paddr != 0）且 DTB 明确无
+    // qemu,fw-cfg 节点 → 关门——此后内核侧 fw_cfg 五口零 MMIO 触碰。
+    // fdt_paddr == 0（固件没递 DTB）或 DTB 畸形 = 无法判定，不关门
+    //（沿旧行为，QEMU 兼容）；`-kernel` 路 handoff 缺席同不关。
+    if hoff_fdt_pa != 0 {
+        match dtb::boot_slice(hoff_fdt_pa as usize)
+            .and_then(|dtb| berry_dtbface::has_fw_cfg(dtb))
+        {
+            Some(false) => {
+                berry_hal_aarch64::fwcfg::dtb_deny();
+                berry_hal_aarch64::uart_puts(b"fwcfg: dtb has no fw-cfg node (gate)\n");
+            }
+            Some(true) => {}
+            None => {
+                berry_hal_aarch64::uart_puts(b"fwcfg: dtb unreadable (open)\n");
+            }
+        }
+    }
     // Wave 0 W0-8b/W0-8c：启用带 4KiB 硬件守卫页的内核栈分配器与 ChaCha20 CSPRNG。
     kstack::init();
     cprng::init(boot_x0 as u64);

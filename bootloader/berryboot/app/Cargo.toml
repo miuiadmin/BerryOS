@@ -31,6 +31,8 @@ berry-slot = { path = "../slot" }
 #   输出，`scanout.rs`）——线上格式零复制。
 # 四件都是零外部依赖的纯 crate（no_std，host 可测），跨界 path 先例同 berry-loader。
 berry-fwcfgface = { path = "../../../fwcfgface" }
+# issue #69 门控读臂：DTB 是否声明 fw_cfg（单源 berry-dtbface——内核侧同源）。
+berry-dtbface = { path = "../../../dtbface" }
 berry-bootprogress = { path = "../../../user/berry-bootprogress" }
 berry-virtio = { path = "../../../drivers/berry-virtio" }
 berry-gpuproto = { path = "../../../user/berry-gpuproto" }
