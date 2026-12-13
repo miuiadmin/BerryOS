@@ -1,0 +1,221 @@
+.section .usrprog, "ax"
+.globl user_prog_start
+user_prog_start:
+    # Before the first write/syscall, verify the actual initial register values.
+    testq %rax, %rax
+    jne 2f
+    testq %rbx, %rbx
+    jne 2f
+    testq %rcx, %rcx
+    jne 2f
+    testq %rdx, %rdx
+    jne 2f
+    testq %rdi, %rdi
+    jne 2f
+    testq %rsi, %rsi
+    jne 2f
+    testq %rbp, %rbp
+    jne 2f
+    testq %r8, %r8
+    jne 2f
+    testq %r9, %r9
+    jne 2f
+    testq %r10, %r10
+    jne 2f
+    testq %r11, %r11
+    jne 2f
+    testq %r12, %r12
+    jne 2f
+    testq %r13, %r13
+    jne 2f
+    testq %r14, %r14
+    jne 2f
+    testq %r15, %r15
+    jne 2f
+    xorl %ebx, %ebx
+1:  movq %rbx, %rdi
+    movq $1, %rax
+    syscall
+    leaq 7(%rbx,%rbx,2), %rsi
+    cmpq %rsi, %rax
+    jne 2f
+    incq %rbx
+    cmpq $128, %rbx
+    jb 1b
+    movq $3, %rax                # EFI-only byte console availability
+    syscall
+    testq %rax, %rax
+    jne .Ldone
+    # Verify the kernel-delivered frame in CPL3 before the first stack write.
+    testq $15, %rsp
+    jne 2f
+    cmpq $1, (%rsp)              # argc
+    jne 2f
+    cmpq $0, 16(%rsp)            # argv terminator
+    jne 2f
+    cmpq $0, 32(%rsp)            # envp terminator
+    jne 2f
+    cmpq $6, 40(%rsp)            # AT_PAGESZ
+    jne 2f
+    cmpq $4096, 48(%rsp)
+    jne 2f
+    cmpq $9, 56(%rsp)            # AT_ENTRY
+    jne 2f
+    leaq user_prog_start(%rip), %rsi
+    cmpq %rsi, 64(%rsp)
+    jne 2f
+    cmpq $0, 72(%rsp)            # AT_NULL pair
+    jne 2f
+    cmpq $0, 80(%rsp)
+    jne 2f
+    movq 8(%rsp), %rsi
+    leaq .Larg_expected(%rip), %rdi
+    movl $(.Larg_end-.Larg_expected), %ecx
+    repe cmpsb
+    jne 2f
+    movq 24(%rsp), %rsi
+    leaq .Lenv_expected(%rip), %rdi
+    movl $(.Lenv_end-.Lenv_expected), %ecx
+    repe cmpsb
+    jne 2f
+    subq $48, %rsp               # EFI only: stack within the owned user leaf
+    movq %rsp, %rbp
+    movb $0, 32(%rbp)           # previous delimiter was CR
+    leaq .Lstack_ok(%rip), %r12
+    leaq .Lstack_ok_end(%rip), %r13
+    call .Lprint
+.Lnew_line:
+    leaq .Lprompt(%rip), %r12
+    leaq .Lprompt_end(%rip), %r13
+    call .Lprint
+    xorq %r14, %r14               # length clamped to capacity
+    xorq %r15, %r15               # overflow flag, drain to end of line
+.Lread:
+    pause
+    movq $4, %rax
+    syscall
+    cmpq $256, %rax
+    je .Lread
+    cmpq $255, %rax
+    ja 2f                        # actual syscall/UART failure
+    cmpq $10, %rax
+    je .Llf
+    movb $0, 32(%rbp)
+    cmpq $13, %rax
+    je .Lcr
+    cmpq $32, %rax
+    jb .Loverflow
+    cmpq $126, %rax
+    ja .Loverflow
+    cmpq $32, %r14
+    jae .Loverflow
+    movb %al, (%rbp,%r14)
+    incq %r14
+    jmp .Lread
+.Loverflow:
+    movq $1, %r15
+    jmp .Lread
+.Lcr:
+    movb $1, 32(%rbp)
+    jmp .Ldispatch
+.Llf:
+    cmpb $0, 32(%rbp)
+    movb $0, 32(%rbp)            # MOV preserves comparison flags
+    jne .Lread
+.Ldispatch:
+    testq %r15, %r15
+    jne .Ltoo_long
+    testq %r14, %r14
+    je .Lnew_line
+    cmpq $4, %r14
+    jb .Lunknown
+    cmpl $0x6f686365, (%rbp)      # echo
+    jne .Lcheck_other
+    cmpq $4, %r14
+    je .Lnl
+    cmpb $32, 4(%rbp)
+    jne .Lunknown
+    leaq 5(%rbp), %r12
+    leaq (%rbp,%r14), %r13
+    call .Lprint
+.Lnl:
+    movq $10, %rdi
+    call .Lwrite
+    jmp .Lnew_line
+.Lcheck_other:
+    cmpq $4, %r14
+    jne .Lunknown
+    cmpl $0x706c6568, (%rbp)      # help
+    je .Lhelp_line
+    cmpl $0x74697865, (%rbp)      # exit
+    jne .Lunknown
+    leaq .Lbye(%rip), %r12
+    leaq .Lbye_end(%rip), %r13
+    call .Lprint
+    jmp .Ldone
+.Lhelp_line:
+    leaq .Lhelp(%rip), %r12
+    leaq .Lhelp_end(%rip), %r13
+    call .Lprint
+    jmp .Lnew_line
+.Lunknown:
+    leaq .Lbad(%rip), %r12
+    leaq .Lbad_end(%rip), %r13
+    call .Lprint
+    jmp .Lnew_line
+.Ltoo_long:
+    leaq .Llong(%rip), %r12
+    leaq .Llong_end(%rip), %r13
+    call .Lprint
+    jmp .Lnew_line
+.Lprint:
+    cmpq %r13, %r12
+    jae .Lprinted
+    movzbq (%r12), %rdi
+    call .Lwrite
+    incq %r12
+    jmp .Lprint
+.Lprinted:
+    ret
+.Lwrite:
+    pushq %rdi
+    movq $5, %rax
+    syscall
+    popq %rdi
+    cmpq $256, %rax
+    je .Lwrite
+    testq %rax, %rax
+    jne 2f
+    ret
+.Ldone:
+    movq %rbx, %rdi
+    movq $2, %rax
+    syscall
+2:  ud2
+.Larg_expected:
+    .asciz "berry-x86-probe"
+.Larg_end:
+.Lenv_expected:
+    .asciz "BERRY_CONSOLE=efi"
+.Lenv_end:
+.Lstack_ok:
+    .ascii "x86 entry registers and stack ok\n"
+.Lstack_ok_end:
+.Lprompt:
+    .ascii "x86-probe> "
+.Lprompt_end:
+.Lhelp:
+    .ascii "commands: echo help exit\n"
+.Lhelp_end:
+.Lbad:
+    .ascii "unknown command\n"
+.Lbad_end:
+.Llong:
+    .ascii "invalid or overlong line\n"
+.Llong_end:
+.Lbye:
+    .ascii "bye\n"
+.Lbye_end:
+    .balign 16, 0                # Include deterministic padding in the pinned extent.
+.globl user_prog_end
+user_prog_end:

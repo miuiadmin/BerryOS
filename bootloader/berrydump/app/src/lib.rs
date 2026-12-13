@@ -15,7 +15,7 @@
 //! `just image` 主链；berry-efi 跨 workspace path dep 合法——纯数据 crate
 //! 无构建副作用）。
 
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(any(target_os = "none", target_os = "uefi"), no_std)]
 
 pub mod parse;
 
@@ -30,7 +30,7 @@ use berry_efi::{
 };
 use core::ffi::c_void;
 
-#[cfg(not(test))]
+#[cfg(all(not(test), any(target_os = "none", target_os = "uefi")))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {}
@@ -161,7 +161,7 @@ unsafe fn lhb_count(bs: &EfiBootServices, guid: &EfiGuid) -> Result<usize, EfiSt
 
 // —— 应用入口 ——
 
-#[no_mangle]
+#[cfg_attr(not(target_os = "uefi"), no_mangle)]
 pub extern "C" fn efi_main(
     _image_handle: *mut c_void,
     system_table: *mut EfiSystemTable,

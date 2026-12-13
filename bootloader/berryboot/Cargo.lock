@@ -17,12 +17,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "berry-dtbface"
+version = "0.2.1-beta.5"
+
+[[package]]
 name = "berry-efi"
 version = "0.2.0"
 
 [[package]]
 name = "berry-fwcfgface"
-version = "0.2.1-beta.1"
+version = "0.2.1-beta.5"
 
 [[package]]
 name = "berry-gpuproto"
@@ -46,11 +50,11 @@ version = "0.1.0"
 
 [[package]]
 name = "berry-tierface"
-version = "0.2.1-beta.1"
+version = "0.2.1-beta.5"
 
 [[package]]
 name = "berry-virtio"
-version = "0.2.1-beta.1"
+version = "0.2.1-beta.5"
 dependencies = [
  "berry-gpuproto",
  "berry-tierface",
@@ -62,6 +66,7 @@ version = "0.2.0"
 dependencies = [
  "berry-bootprogress",
  "berry-crypto",
+ "berry-dtbface",
  "berry-efi",
  "berry-fwcfgface",
  "berry-gpuproto",

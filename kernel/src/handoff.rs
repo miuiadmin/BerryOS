@@ -138,7 +138,7 @@ pub struct BerryHandoff {
     pub loader_log_pa: u64,       // @328 装载器日志页 PA（整页、EfiLoaderData）
     pub logo_rect: [u32; 4],      // @336 wordmark 包围盒 x、y、w、h（像素）
     pub loader_ms: [u32; 6],      // @352 五段终点相对 efi_main 入口毫秒数（[5] 保留零）
-    pub _r4: u64,                 // @376 保留零
+    pub _r4: u64,                 // @376 negotiated KBD1 capability; otherwise reserved zero
 }
 
 /// 布局执法表（与 berryboot 侧逐行相同——两侧同表，任一侧漂移编译期炸响）。
@@ -220,6 +220,15 @@ static HANDOFF_NOTE: [u32; 6] = [
     u32::from_le_bytes(*b"BERR"),
     u32::from_le_bytes(*b"Y\0\0\0"),
     HANDOFF_VERSION,
+];
+
+/// v4 opt-in: permit the loader to use the last reserved word only for the
+/// KBD1 layout. Old firmware leaves it zero; no version or segment offset moves.
+#[used]
+#[link_section = ".note.berry.handoff"]
+static KEYBOARD_NOTE: [u32; 6] = [
+    5, 4, u32::from_le_bytes(*b"KBD1"),
+    u32::from_le_bytes(*b"BERR"), u32::from_le_bytes(*b"Y\0\0\0"), 1,
 ];
 
 /// V-1a：入口 x0 分流判别——EFI 路首参 = handoff PA（BerryBoot `br entry`），
