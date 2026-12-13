@@ -96,8 +96,13 @@ def smoke(source, output, no_serial, ring_wrap):
         ctl('capture', '--file', lab / 'before.png')
 
         def type_command(line):
-            for key in line + '\n':
-                ctl('send-key-event', '--scancode', KEYS[key], '--delay', '45')
+            # A fresh prlctl per key can lose events even at the firmware's
+            # pre-EBS ConIn. Submit one batch of the same scan codes per line.
+            # This is a virtual keyboard endpoint, never a serial write.
+            events = [{'scancode': KEYS[key], 'delay': 45} for key in line + '\n']
+            subprocess.run(['prlctl', 'send-key-event', name, '--json'],
+                           input=json.dumps(events), text=True, check=True, timeout=30)
+            time.sleep(0.2)
 
         if ring_wrap:
             # 9 * 25 keystrokes plus releases traverse the 255-TRB input ring
