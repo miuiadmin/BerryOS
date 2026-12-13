@@ -805,7 +805,6 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::SemanticFixture { input, output }) => {
             semantic_fixture::run(&input, &output, cli.json)
         }
-        }
         Some(Cmd::Record(c)) => {
             commands::record(
                 c.run.as_deref(),
