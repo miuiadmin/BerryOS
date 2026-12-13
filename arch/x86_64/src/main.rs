@@ -198,6 +198,23 @@ global_asm!(
     "5:  hlt",
     "    jmp 5b",
     ".size berry_x86_efi_entry, . - berry_x86_efi_entry",
+    ".globl berry_x86_efi_reload_segments",
+    ".type berry_x86_efi_reload_segments, @function",
+    "berry_x86_efi_reload_segments:",
+    "    pushq $0x08",
+    "    lea 6f(%rip), %rax",
+    "    pushq %rax",
+    "    lretq",
+    "6:  mov $0x10, %eax",
+    "    mov %eax, %ss",
+    "    mov %eax, %ds",
+    "    mov %eax, %es",
+    "    xor %eax, %eax",
+    "    mov %eax, %fs",
+    "    mov %eax, %gs",
+    "    ret",
+    ".size berry_x86_efi_reload_segments, . - berry_x86_efi_reload_segments",
+
     options(att_syntax)
 );
 
@@ -213,12 +230,47 @@ extern "C" fn berry_x86_efi_probe() -> ! {
         (core::ptr::read_volatile(&raw const EFI_PROBE_DATA),
          core::ptr::read_volatile(&raw const EFI_PROBE_BSS))
     };
-    if data == 0x4245_5252_5945_4649 && bss == 0 {
+    if data == 0x4245_5252_5945_4649 && bss == 0 && unsafe { efi_own_cpu_tables() } {
+        serial_puts(b"X86 EFI kernel tables ok\n");
         serial_puts(b"BERRY x86 EFI kernel ok\n");
     } else {
         serial_puts(b"BERRY x86 EFI kernel bad image\n");
     }
     park()
+}
+
+/// Take ownership of translation and descriptor tables in the EFI probe only.
+/// The existing early map covers [0, 1 GiB); no allocator or IRQ is enabled.
+unsafe fn efi_own_cpu_tables() -> bool {
+    extern "C" { fn berry_x86_efi_reload_segments(); }
+    let mut cr4: u64;
+    asm!("mov %cr4, {}", out(reg) cr4, options(att_syntax, nostack));
+    if cr4 & (1 << 12) != 0 { return false; } // LA57 requires a different hierarchy.
+    let (l4, l3, l2) = (core::ptr::addr_of!(pml4) as *mut u64,
+        core::ptr::addr_of!(pdpt) as *mut u64, core::ptr::addr_of!(pd) as *mut u64);
+    for table in [l4, l3, l2] {
+        core::ptr::write_bytes(table, 0, 512);
+    }
+    l4.write(l3 as u64 | 3);
+    l3.write(l2 as u64 | 3);
+    for i in 0..512 {
+        l2.add(i).write(((i as u64) << 21) | 0x83);
+    }
+    // Drop PGE so no global firmware translations survive the CR3 change.
+    asm!("mov {}, %cr4", "mov {}, %cr3", in(reg) cr4 & !(1 << 7), in(reg) l4,
+         options(att_syntax, nostack));
+    gdt_tss_init();
+    berry_x86_efi_reload_segments();
+    idt_init();
+
+    let (mut gdtr, mut idtr) = (Idtr { limit: 0, base: 0 }, Idtr { limit: 0, base: 0 });
+    let (cr3, cs, tr): (u64, u16, u16);
+    asm!("mov %cr3, {cr3}", "mov %cs, {cs:x}", "str {tr:x}", "sgdt ({g})", "sidt ({i})",
+        cr3 = out(reg) cr3, cs = out(reg) cs, tr = out(reg) tr,
+        g = in(reg) &mut gdtr, i = in(reg) &mut idtr, options(att_syntax, nostack));
+    cr3 == l4 as u64 && cs == 8 && tr == 0x28
+        && gdtr.base == core::ptr::addr_of!(gdt64) as u64 && gdtr.limit == 55
+        && idtr.base == core::ptr::addr_of!(IDT) as u64 && idtr.limit == 4095
 }
 
 // ---------- IRQ0 中断桩（P7-x1）----------
