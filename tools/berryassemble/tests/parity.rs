@@ -257,25 +257,26 @@ fn parity_toml_doc_flatten() {
 /// Python `load_product(lite=True)` 直驱（语料 hex 传载防引号互扰）：
 /// 返回 (拒面文案 or OK, exit)。写临时文件真跑文件面入口。
 fn py_load_lite(text: &str) -> (String, bool) {
-    #[allow(unused_variables)]
-    let h = text.bytes().map(|b| format!("{b:02x}")).collect::<String>();
-    let code = format!(
-        "import sys, tempfile, os\n\
-         sys.path.insert(0, 'tools')\n\
-         import berry_assemble as b\n\
-         raw = bytes.fromhex('{h}').decode()\n\
-         d = tempfile.mkdtemp()\n\
-         p = os.path.join(d, 'product.toml')\n\
-         open(p, 'w').write(raw)\n\
-         try:\n\
-         \x20   prod = b.load_product(p, lite=True)\n\
-         \x20   print('OK', prod.name, prod.vendor, prod.board, ','.join(prod.preset), prod.launcher)\n\
-         except b.Reject as e:\n\
-         \x20   print('REJ:', e)"
-    );
+    let h = hex(text.as_bytes());
+    let code = format!(r#"import sys, tempfile
+from pathlib import Path
+sys.path.insert(0, 'tools')
+import berry_assemble as b
+with tempfile.TemporaryDirectory() as d:
+    path = Path(d) / 'product.toml'
+    path.write_bytes(bytes.fromhex('{h}'))
+    try:
+        prod = b.load_product(str(path), lite=True)
+        print('OK', prod.name, prod.vendor, prod.board, ','.join(prod.preset), prod.launcher)
+        if prod.capabilities is not None:
+            print('CAPS', ','.join(prod.capabilities['required']) + '|' + ','.join(prod.capabilities['optional']))
+    except b.Reject as e:
+        print('REJ:', e)"#);
     let (out, err, code) = py_run(&code);
-    assert!(err.is_empty(), "python oracle 崩（非拒面）：{err}");
-    (out, code == Some(0))
+    assert_eq!(code, Some(0), "python oracle 崩（非拒面）：{err}");
+    assert!(err.is_empty(), "python oracle stderr：{err}");
+    let accepted = out.starts_with("OK ");
+    (out, accepted)
 }
 
 /// 拒面文案全等对拍（rust 拒 ⇔ python 拒且逐字同文案）。
@@ -299,9 +300,13 @@ fn parity_product_capability_declarations() {
     assert_eq!(parsed.required, ["mgmt:serial", "storage:block"]);
     assert_eq!(parsed.optional, ["mgmt:net"]);
     assert!(lite::load_lite_product(&acme).unwrap().capabilities.is_none());
-    for text in [&valid, &present("")] {
-        assert!(py_load_lite(text).1);
-        assert!(lite::load_lite_product(text).unwrap().capabilities.is_some());
+    for text in [valid, present(""), present("optional = [\"mgmt:serial\", \"mgmt:net\"]"),
+                 present("required = [\"input:keyboard\"]")] {
+        let (py, ok) = py_load_lite(&text);
+        assert!(ok, "Python rejected a valid declaration: {py}");
+        let caps = lite::load_lite_product(&text).unwrap().capabilities.unwrap();
+        let expected = format!("CAPS {}|{}", caps.required.join(","), caps.optional.join(","));
+        assert_eq!(py.lines().last(), Some(expected.as_str()));
     }
     for (name, fields) in [
         ("unknown group", "requires = []"),
