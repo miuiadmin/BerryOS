@@ -4430,7 +4430,7 @@ const _: () = {
 const BUILTINS: &[&str] = &[
     "help", "exit", "env", "export", "echo", "run", "cat", "ls", "mkdir", "rm", "cd", "pwd",
     "inputpoll", "clear", "uname", "uptime", "sleep", "type", "history", "dmesg", "unset", "jobs",
-    "kill", "free", "ps", "source", ".",
+    "kill", "free", "ps", "boot-events", "source", ".",
 ];
 
 /// help 文案六行（A60 的行体帽 191B——行加尾随换行不超过 console_write 的
@@ -4445,7 +4445,7 @@ const BUILTINS: &[&str] = &[
 /// （[`help_segments`]/[`help_seg_head`]/[`HELP_SYNTAX_HEADS`]）。
 const HELP_LINES: [&str; 6] = [
     "bsh 内建：help | echo [-n] <text> | env | export K=V | run <name> [args] | cat <file>（可带前导 /）| ls | ls <dir> | mkdir <dir> | rm <path> | cd <dir>（可用 .. 与 /）| pwd",
-    "…续：| clear | uname | uptime | sleep <s>（0..=60 整秒）| type <name> | history | dmesg | unset <name> | free（RAM 面板）| ps（进程账）",
+    "…续：| clear | uname | uptime | sleep <s>（0..=60 整秒）| type <name> | history | dmesg | boot-events | unset <name> | free（RAM 面板）| ps（进程账）",
     "……续：| 裸名 = bin/<name> 派发 | jobs | kill %n | cmd &（后台）| A | B（rootfs 管道，段可带参，仅外部命令，内建写 run <名>）| 2> &> < 不支持（usage 2）",
     "……续：| A && B | A || B | A ; B（顺序执行）| A > file | A >> file | # 词首注释至行尾 | 'x' 全字面 | \"x\" 保空格 | exit [n]（n = 0..=255）",
     "……续：| . <file>（POSIX dot）| source <file>（当前上下文装载，同 . <file>）| bsh <file>（脚本执行）| A=1（赋值）| A=1 cmd（只进该命令的环境）",
@@ -4752,6 +4752,11 @@ fn render_cmd_items(
         "dmesg" => {
             // 无参命令带参照打拒 usage 2（F214——clear 同款）。
             writeln!(out, "usage: dmesg").unwrap();
+            (Vec::new(), 2)
+        }
+        "boot-events" if !has => boot_events_output(out),
+        "boot-events" => {
+            writeln!(out, "usage: boot-events").unwrap();
             (Vec::new(), 2)
         }
         "free" if !has => free_output(out),
@@ -5460,6 +5465,21 @@ fn dmesg_output(out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
 /// op=1 memstat（berry-sys 结构体出参包装）；失败诊断行码 1（stderr 语义）。
 /// 输出形 `mem: total=<n>K reserved=<n>K alloc=<n>K free=<n>K committed=<n>K`
 /// （pages×4 = KiB；带参拒 usage 2）。
+fn boot_events_output(out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
+    let mut bytes = vec![0; berry_sys::BOOT_EV_CAP];
+    let count = berry_sys::berry_telemetry_bootev_follow(bytes.as_mut_ptr(), bytes.len());
+    let Ok(count) = usize::try_from(count) else {
+        writeln!(out, "boot-events: telemetry error {count}").unwrap();
+        return (Vec::new(), 1);
+    };
+    let mut data = Vec::new();
+    if let Err(err) = bsh::boot_events::write_snapshot(&mut data, &bytes, count) {
+        writeln!(out, "boot-events: {err}").unwrap();
+        return (Vec::new(), 1);
+    }
+    (data, 0)
+}
+
 fn free_output(out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     let mut rec = MemstatRec {
         total_pages: 0,

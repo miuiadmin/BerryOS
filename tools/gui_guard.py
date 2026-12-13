@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """GUI F9 普通 app 边界静态守卫。
 
-F6..F8 后，Settings/Files/Contacts/Browser/Photos/UITEST 全部走
-Berry Room + BerryUI。本工具把路线文档的普通 Retained app 禁令机器化：
+Berry Room 是每应用运行时的概念名，不是应用依赖。此工具检查普通图形应用
+的构建声明与源码约束；它不授予窗口、文件或系统调用权限：
 
-- manifest `type=app` 且 `wm=true` 的普通 GUI app 必须直接依赖
-  `berry-room` 与 `berry-ui(guest-font-vmo)`；
+- 现役路径经 `berry-appwin` 或 `berry-sdk` 使用公开 GUI 门面；
+  已退役的 `capabilities.wm=true`、`berry-room` 与 `guest-font-vmo` 均被检查；
 - 数据 RPC 只能经 `berry-fsclient`，且仅限 manifest 授予 fs 能力的 app；
 - app 源码不得直接调用 channel/vmar/vmo/process/handle 等 syscall 面，
   不得解析/编码 WM RPC，不得持 frame/字体固定映射、stride 或像素基元；

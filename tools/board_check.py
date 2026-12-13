@@ -347,7 +347,35 @@ def validate_board_data(data: dict[str, Any], label: str = "<board>") -> list[st
     return errors
 
 
-def check_file(path: Path) -> list[str]:
+def _check_lock_binding(board: dict[str, Any], lock: dict[str, Any]) -> list[str]:
+    """Compare a validated declaration to a structurally checked release lock."""
+    from release_lock import check_platform_level_req, verify_lock
+
+    errors = verify_lock(lock)
+    if errors:
+        return errors
+    locked = lock["inputs"]["board"]
+    pairs = [
+        (f"inputs.board.{key}", locked[key], board[key])
+        for key in ("id", "board_rev", "entry_el", "smmu_enforced")
+    ]
+    pairs.extend((
+        ("inputs.soc.id", lock["inputs"]["soc"]["id"], board["soc"]),
+        ("target_arch", lock["target_arch"], board["arch"]),
+    ))
+    for field, actual, expected in pairs:
+        if actual != expected:
+            errors.append(f"{field}={actual!r} 与板表声明 {expected!r} 不一致")
+    if not check_platform_level_req(lock["platform_level"], board["platform_level_req"]):
+        errors.append("platform_level 不满足板表 [board].platform_level_req")
+    claim = lock["verification"]["claim_level"]
+    # 已验证的枚举均以 L1…L4 开头；比较等级而非跨等级继承证据。
+    if int(claim[1]) > int(board["support_level"][1]):
+        errors.append(f"verification.claim_level={claim} 超过板表 support_level={board['support_level']}")
+    return errors
+
+
+def check_file(path: Path, lock_file: Path | None = None) -> list[str]:
     try:
         raw = path.read_bytes()
     except OSError as exc:
@@ -363,6 +391,12 @@ def check_file(path: Path) -> list[str]:
             rb = REPO_ROOT / str(rec["restore_runbook"])
             if not rb.is_file():
                 errs.append(f"[recovery].restore_runbook 目标不存在：{rec['restore_runbook']}")
+    if not errs and lock_file is not None:
+        try:
+            lock = tomllib.loads(lock_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+            return [f"{lock_file}: release lock 读取失败：{exc}"]
+        errs.extend(_check_lock_binding(data["board"], lock))
     return errs
 
 
@@ -495,6 +529,52 @@ def _selftest() -> int:
         bad_file.write_text("schema = 1\nunknown_top = 123\n", encoding="utf-8")
         leg("文件面端到端拒未知顶层键与缺节", len(check_file(bad_file)) >= 2)
 
+    # ⑨ 配对模式：用真实板表和合成锁对拍，不把这些夹具当作实机证据。
+    from release_lock import _sample_spec, generate_lock
+
+    with tempfile.TemporaryDirectory() as td:
+        lock_file = Path(td) / "release.lock.toml"
+        for board_id in ("qcom-sdm660-r11s", "qemu-virt"):
+            bp = DEFAULT_BOARDS_DIR / f"{board_id}.toml"
+            board = tomllib.loads(bp.read_text(encoding="utf-8"))["board"]
+            base = _sample_spec("L1_ASSEMBLABLE")
+            for key in ("id", "board_rev", "entry_el", "smmu_enforced", "smmu_disclosure"):
+                base["inputs"]["board"][key] = board[key]
+            base["inputs"]["soc"]["id"] = board["soc"]
+            lock_file.write_text(generate_lock(base)[1], encoding="utf-8")
+            errs = check_file(bp, lock_file)
+            leg(f"{board_id} 合成 L1 锁配对", not errs, str(errs))
+
+        bp = DEFAULT_BOARDS_DIR / "qcom-sdm660-r11s.toml"
+        base = _sample_spec("L1_ASSEMBLABLE")
+        for section, field, value, diagnostic in (
+            ("board", "id", "qemu-virt", "inputs.board.id"),
+            ("board", "board_rev", "other-rev", "inputs.board.board_rev"),
+            ("soc", "id", "other-soc", "inputs.soc.id"),
+            ("board", "entry_el", "el2", "inputs.board.entry_el"),
+            ("board", "smmu_enforced", True, "inputs.board.smmu_enforced"),
+        ):
+            mut = copy.deepcopy(base)
+            mut["inputs"][section][field] = value
+            lock_file.write_text(generate_lock(mut)[1], encoding="utf-8")
+            errs = check_file(bp, lock_file)
+            leg(f"配对拒 {field} 漂移", len(errs) == 1 and diagnostic in errs[0], str(errs))
+        mut = copy.deepcopy(base)
+        mut["target_arch"] = "x86_64"
+        lock_file.write_text(generate_lock(mut)[1], encoding="utf-8")
+        errs = check_file(bp, lock_file)
+        leg("配对拒 arch 漂移", len(errs) == 1 and "target_arch" in errs[0], str(errs))
+        mut = copy.deepcopy(base)
+        mut["platform_level"] = 2
+        for component in ("soc", "board", "product"):
+            mut["inputs"][component]["platform_level_req"] = ">=1, <3"
+        lock_file.write_text(generate_lock(mut)[1], encoding="utf-8")
+        errs = check_file(bp, lock_file)
+        leg("配对拒板表范围外的实际 level", len(errs) == 1 and "[board].platform_level_req" in errs[0], str(errs))
+        lock_file.write_text(generate_lock(_sample_spec("L2_SIM_BOOTED"))[1], encoding="utf-8")
+        errs = check_file(bp, lock_file)
+        leg("板表未升级时拒更高等级", len(errs) == 1 and "verification.claim_level" in errs[0], str(errs))
+
     if fails:
         print(f"board_check: FAIL: selftest {fails}/{legs} 腿红", file=sys.stderr)
         return 1
@@ -507,8 +587,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("files", nargs="*", help="待校验的板级 .toml 路径")
     ap.add_argument("--all", action="store_true", help="校验 tools/boards/*.toml 全部板表")
     ap.add_argument("--selftest", action="store_true", help="运行校验器自检")
+    ap.add_argument("--release-lock", type=Path, help="对指定的一份板表校验发行锁声明")
     args = ap.parse_args(argv)
 
+    if args.release_lock is not None and (args.all or args.selftest or len(args.files) != 1):
+        ap.error("--release-lock 须与恰好一份板表路径同用")
     if args.selftest:
         return _selftest()
 
@@ -526,13 +609,14 @@ def main(argv: list[str] | None = None) -> int:
 
     any_err = False
     for path in targets:
-        errs = check_file(path)
+        errs = check_file(path, args.release_lock)
         if errs:
             any_err = True
             for e in errs:
                 print(f"board_check: FAIL: {path.name}: {e}", file=sys.stderr)
         else:
-            print(f"board_check: ok {path.name}")
+            suffix = "（发行锁与选定板表声明一致）" if args.release_lock is not None else ""
+            print(f"board_check: ok {path.name}{suffix}")
 
     if any_err:
         return 1
