@@ -7,7 +7,8 @@ import unittest
 
 SMOKE = runpy.run_path(str(Path(__file__).with_name("smoke-berrydump-x86.py")))
 CHECK = SMOKE["diagnostic_complete"]
-HANDOFF = SMOKE["handoff_complete"]
+def HANDOFF(data):
+    return SMOKE["handoff_complete"](data, b"test123")
 VOLUME_OK = b"X86 EFI ELF staged and released"
 FACTS = (
     b"BerryDump V-5a device facts (V-5a-0)",
@@ -44,14 +45,16 @@ class ReceiptTest(unittest.TestCase):
                                        b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok")
         userspace = b"X86 EFI CPL3 ok n=128 irq=off"
         rootfs = b"X86 EFI rootfs probe loaded"
-        self.assertTrue(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, userspace)))
+        echo = b"x86-probe> test123"
+        self.assertTrue(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, echo, userspace)))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, b"x86-probe> wrong", userspace)))
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, userspace)))
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel)))
         self.assertFalse(HANDOFF(serial(staged, ebs, kernel)))
         self.assertFalse(HANDOFF(serial(staged, kernel)))
         self.assertFalse(HANDOFF(serial(staged, kernel, ebs)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, b"BdsDxe: starting Boot0002", kernel, userspace)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, userspace)[:-2]))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, b"BdsDxe: starting Boot0002", kernel, rootfs, echo, userspace)))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, echo, userspace)[:-2]))
         self.assertFalse(HANDOFF(serial(VOLUME_OK, *FACTS)))
 
     def test_no_incomplete_or_cross_boot_receipt(self):
