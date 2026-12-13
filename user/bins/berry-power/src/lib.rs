@@ -692,16 +692,16 @@ mod tests {
     #[test]
     fn core_freq_plan_single_domain() {
         let mut core = PowerCore::new(PolicyParams::default_sim());
-        // 直通快照 [512, 128]：簇 0 max = 512 → 625kHz（1.25x headroom）。
+        // 直通快照 [512, 128]：单域 max = 512 → 625 MHz（1.25x headroom）。
         core.ingest_util_snapshot_direct(&[512, 128]);
         let p = core.freq_plan();
-        assert_eq!(p.clusters_khz, [625_000, 0, 0, 0], "单频域：仅簇 0，余缺席");
+        assert_eq!(p.clusters_khz, [0, 0, 0, 625_000], "单频域：仅 Prime，余缺席");
         assert_eq!(p.dsu_khz, 312_500, "DSU 半频跟随（625000/2）");
         assert_eq!(p.jank_uclamp, 0, "无掉帧无提频");
-        // 低电帽 500kHz 压顶（fmax 1GHz 请求 625k → 500k）；DSU 跟随钳后。
+        // 低电帽 500 MHz 压顶，DSU 跟随钳后。
         core.caps.set(CAP_SRC_LOWBATT, Some(500_000)).unwrap();
         let p = core.freq_plan();
-        assert_eq!(p.clusters_khz[0], 500_000);
+        assert_eq!(p.clusters_khz[berry_emface::ClusterTier::Prime as usize], 500_000);
         assert_eq!(p.dsu_khz, 250_000, "500k/2=250k = dsu_min");
         // Jank 输入口：连续 2 掉帧 + 基线 200 → 456（与 util 面同律）。
         core.jank_misses = 2;

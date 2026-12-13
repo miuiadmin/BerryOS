@@ -122,6 +122,17 @@ pub enum ClusterTier {
     Prime = 3,
 }
 
+/// 缺少显式 ClusterPowerExt 时按域最高容量选择 DVFS 槽。
+/// 频域序号不是层级；例如默认单域容量 1024 映射到 Prime。
+pub const fn tier_from_max_cap(capacity: u32) -> ClusterTier {
+    match capacity {
+        0..=400 => ClusterTier::Little,
+        401..=700 => ClusterTier::Mid,
+        701..=920 => ClusterTier::Big,
+        _ => ClusterTier::Prime,
+    }
+}
+
 /// 簇级扩展物理功耗元数据（与 [`EmDomain`] 并行存放，保持 `EmDomain` 布局 100% 兼容）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClusterPowerExt {

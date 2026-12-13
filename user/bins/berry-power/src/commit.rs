@@ -126,14 +126,20 @@ mod tests {
         let mut core = PowerCore::new(PolicyParams::default_sim());
         core.ingest_util_snapshot_direct(&[512, 128]);
         let base = core.freq_plan();
-        assert_eq!(base.clusters_khz, [625_000, 0, 0, 0]);
-        assert_eq!(accept(&mut pm, 7, &base, 0), ALL_OK);
+        let mut written = [u32::MAX; CLUSTERS];
+        let result = pm.submit(7, &base, 0, |_, tier, khz| {
+            written[tier as usize] = khz;
+            0
+        }, |_, _| 0);
+        assert_eq!(result, ALL_OK);
+        assert_eq!(written, [0, 0, 0, 625_000]);
+        assert_eq!(written[berry_emface::ClusterTier::Prime as usize], 625_000);
         core.mem_stall_q10 = 1024;
         assert_ne!(core.freq_plan().dsu_khz, base.dsu_khz);
         assert_eq!(accept(&mut pm, 7, &core.freq_plan(), 1), CommitReport::default());
 
         core.ingest_util_snapshot_direct(&[1024, 0]);
-        let cap_only = CommitReport { caps: [Some(0), None, None, None], floor: None };
+        let cap_only = CommitReport { caps: [None, None, None, Some(0)], floor: None };
         assert_eq!(accept(&mut pm, 7, &core.freq_plan(), 2), cap_only);
         core.jank_misses = 2;
         let floor_only = CommitReport { caps: [None; CLUSTERS], floor: Some(0) };
