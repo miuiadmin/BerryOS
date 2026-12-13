@@ -52,7 +52,8 @@ def diagnostic_complete(serial):
 
 
 def handoff_complete(serial):
-    expected = (b"X86 EFI kernel staged", b"X86 EFI EBS ok", b"BERRY x86 EFI kernel ok")
+    expected = (b"X86 EFI kernel staged", b"X86 EFI EBS ok",
+                b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok")
     step = 0
     for raw in serial.split(b"\n")[:-1]:
         line = TERMINAL_CSI.sub(b"", raw).rstrip(b"\r")
