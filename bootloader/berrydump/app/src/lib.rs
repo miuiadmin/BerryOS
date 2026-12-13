@@ -15,7 +15,7 @@
 //! `just image` 主链；berry-efi 跨 workspace path dep 合法——纯数据 crate
 //! 无构建副作用）。
 
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(any(target_os = "none", target_os = "uefi"), no_std)]
 
 pub mod parse;
 
@@ -30,7 +30,7 @@ use berry_efi::{
 };
 use core::ffi::c_void;
 
-#[cfg(not(test))]
+#[cfg(all(not(test), any(target_os = "none", target_os = "uefi")))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {}
