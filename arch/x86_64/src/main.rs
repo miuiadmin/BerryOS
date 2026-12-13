@@ -183,7 +183,7 @@ global_asm!(
     "    .long 6, 16, 0x45464901", // owner, descriptor size, Berry EFI64
     "    .asciz \"BERRY\"",
     "    .balign 4",
-    "    .long 1, 0",            // contract version and reserved word
+    "    .long 2, 0",            // contract version and reserved word
     "    .quad berry_x86_efi_entry",
     ".section .text.boot, \"ax\"",
     ".code64",
@@ -222,7 +222,7 @@ static mut EFI_PROBE_DATA: u64 = 0x4245_5252_5945_4649;
 static mut EFI_PROBE_BSS: u64 = 0;
 
 #[no_mangle]
-extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize) -> ! {
+extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usize, rootfs_len: usize) -> ! {
     serial_init();
     // Keep the checks as actual reads of the loader's data and BSS, not
     // constants substituted by the compiler. The probe is the only reader.
@@ -234,8 +234,16 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize) -> ! {
         serial_puts(b"X86 EFI kernel tables ok\n");
         serial_puts(b"BERRY x86 EFI kernel ok\n");
         if user_base == USER_CODE_VA && user_len == USER_STACK_TOP - USER_CODE_VA
-            && sys_roundtrip(0x02)
         {
+            let Some(payload) = efi_rootfs_payload(rootfs, rootfs_len) else {
+                serial_puts(b"X86 EFI rootfs probe failed\n");
+                park();
+            };
+            serial_puts(b"X86 EFI rootfs probe loaded\n");
+            if !sys_roundtrip_payload(payload, 0x02) {
+                serial_puts(b"X86 EFI CPL3 selftest failed\n");
+                park();
+            }
             let rflags: u64;
             unsafe { asm!("pushfq", "pop {}", out(reg) rflags, options(att_syntax)); }
             if rflags & (1 << 9) == 0 {
@@ -1062,28 +1070,7 @@ global_asm!(
 // 零栈使用（syscall 入口先存 rsp 再换 sys_kstack、程序无 push/call）——
 // rsp=0x40_0000 是授权叶排他端点（叶外 supervisor 侧），安全系于零栈使用
 // 而非映射合法（见 USER_STACK_TOP 注——对抗审查实抓口径修正）。
-global_asm!(
-    ".section .usrprog, \"ax\"",
-    ".globl user_prog_start",
-    "user_prog_start:",
-    "    xorl %ebx, %ebx",
-    "1:  movq %rbx, %rdi",
-    "    movq $1, %rax",                // nr = SYS_PING
-    "    syscall",
-    "    leaq 7(%rbx,%rbx,2), %rsi",    // 期望回显 = 3i+7
-    "    cmpq %rsi, %rax",
-    "    jne 2f",
-    "    incq %rbx",
-    "    cmpq $128, %rbx",
-    "    jb 1b",
-    "    movq %rbx, %rdi",
-    "    movq $2, %rax",                // nr = SYS_DONE（不返回——哨兵走内核恢复）
-    "    syscall",
-    "2:  ud2",
-    ".globl user_prog_end",
-    "user_prog_end:",
-    options(att_syntax)
-);
+global_asm!(include_str!("user_roundtrip.S"), options(att_syntax));
 
 unsafe extern "C" {
     /// # Safety
@@ -1447,16 +1434,41 @@ pub extern "C" fn x86_main() -> ! {
 }
 
 /// The caller owns the [2 MiB, 4 MiB) diagnostic leaf and has loaded TSS/IDT.
+fn embedded_user_probe() -> &'static [u8] {
+    let start = core::ptr::addr_of!(user_prog_start);
+    let end = core::ptr::addr_of!(user_prog_end);
+    // Both linker symbols delimit the same read-only section.
+    unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
+}
+
+fn efi_rootfs_payload(pa: usize, len: usize) -> Option<&'static [u8]> {
+    extern "C" { static __kernel_end: u8; }
+    if pa & 0xfff != 0 || len == 0 || len > 64 * 1024 { return None; }
+    let end = pa.checked_add(len)?.checked_add(0xfff)? & !0xfff;
+    if pa < 0x100000 || end > 0x10000000 || pa < core::ptr::addr_of!(__kernel_end) as usize
+        || (pa < USER_STACK_TOP && USER_CODE_VA < end) { return None; }
+    // The paired version-2 EFI loader retained the read-only archive pages.
+    let archive = unsafe { core::slice::from_raw_parts(pa as *const u8, len) };
+    let mut payload = None;
+    for item in berry_loader::cpio_walk(archive) {
+        let item = item.ok()?;
+        if item.name != "boot/x86-probe.bin" { continue; }
+        if payload.is_some() || item.mode & berry_loader::CPIO_MODE_TYPE_MASK != berry_loader::CPIO_MODE_REG
+            || item.data != embedded_user_probe() { return None; }
+        payload = Some(item.data);
+    }
+    payload
+}
+
 fn sys_roundtrip(user_rflags: u64) -> bool {
+    sys_roundtrip_payload(embedded_user_probe(), user_rflags)
+}
+
+fn sys_roundtrip_payload(payload: &[u8], user_rflags: u64) -> bool {
     unsafe {
-        let src = core::ptr::addr_of!(user_prog_start);
-        let end = core::ptr::addr_of!(user_prog_end);
-        let dst = USER_CODE_VA as *mut u8;
-        let mut p = src;
         // Copy while the leaf is still supervisor-only (before SMAP matters).
-        while p < end {
-            dst.add(p.offset_from(src) as usize).write_volatile(p.read_volatile());
-            p = p.add(1);
+        for (i, byte) in payload.iter().enumerate() {
+            (USER_CODE_VA as *mut u8).add(i).write_volatile(*byte);
         }
     }
     sysret_init();

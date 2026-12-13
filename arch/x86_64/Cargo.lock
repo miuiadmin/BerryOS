@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "berry-loader"
+version = "0.2.0"
+
+[[package]]
 name = "berry-x86"
 version = "0.2.0"
+dependencies = [
+ "berry-loader",
+]
