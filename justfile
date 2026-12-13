@@ -2835,8 +2835,10 @@ image-berrydump-x86:
         --features x86-efi --bin berrydump-x86
     stage=$(mktemp -d out/.berrydump-x86.XXXXXXXX)
     trap 'rm -rf "$stage"' EXIT
+    printf 'BerryOS x86 EFI volume v1\n' > "$stage/VOLPROOF.TXT"
     python3 tools/mkfat.py "$stage/berrydump-x86_64.img" \
-        --put "$target/x86_64-unknown-uefi/release/berrydump-x86.efi:/EFI/BOOT/BOOTX64.EFI"
+        --put "$target/x86_64-unknown-uefi/release/berrydump-x86.efi:/EFI/BOOT/BOOTX64.EFI" \
+        --put "$stage/VOLPROOF.TXT:/VOLPROOF.TXT"
     mv "$stage/berrydump-x86_64.img" out/berrydump-x86_64.img
 
 # S-2b 副核参与冒烟——十一相（`docs/SMP-S2实施设计草案-v1.0.md` §5.1 起源双相，
