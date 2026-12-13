@@ -14,9 +14,9 @@ use berry::commands::{
     ScreenshotArgs, ShellArgs, ShotArgs,
 };
 use berry::error::{BerryError, Result};
+use berry::{semantic_snapshot, semantic_tap};
 
 mod semantic_fixture;
-mod semantic_snapshot;
 
 #[cfg(all(windows, not(feature = "gui")))]
 mod windows_console;
@@ -75,6 +75,24 @@ enum Cmd {
         /// Compare the complete result to an explicit offline JSON fixture.
         #[arg(long)]
         expect: Option<PathBuf>,
+    },
+    /// Plan or send one RFB tap from a pinned, screen-aligned P0 snapshot.
+    SemanticTap {
+        /// Test session ID or run directory (never selected implicitly).
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        run: String,
+        /// Offline P0 records in 1:1 screen coordinates.
+        #[arg(long)]
+        input: PathBuf,
+        /// Independent, complete berry.semantic-snapshot.v1 JSON expectation.
+        #[arg(long)]
+        expect: PathBuf,
+        /// Unique P0 node with visible, enabled Activate semantics.
+        #[arg(long)]
+        node_id: std::num::NonZeroU32,
+        /// Check against run metadata only; do not connect or send input.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Compile explicitly authored JSON into an offline semantic test fixture.
     SemanticFixture {
@@ -802,6 +820,13 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::SemanticSnapshot { input, expect }) => {
             semantic_snapshot::run(&input, expect.as_deref(), cli.json)
         }
+        Some(Cmd::SemanticTap {
+            run,
+            input,
+            expect,
+            node_id,
+            dry_run,
+        }) => semantic_tap::run(&run, &input, &expect, node_id.get(), dry_run, cli.json),
         Some(Cmd::SemanticFixture { input, output }) => {
             semantic_fixture::run(&input, &output, cli.json)
         }

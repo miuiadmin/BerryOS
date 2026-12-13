@@ -1,46 +1,27 @@
 //! Offline P0 bytes only: this command has no session or device access.
 
-use berry::error::{BerryError, Result};
-use berry_ui::sem::{parse_a11y_region, A11Y_REGION_LEN};
-use serde_json::json;
-use std::fs::{self, File};
-use std::io::Read;
+use crate::bounded_file::read as read_bounded;
+use crate::error::{BerryError, Result};
+use berry_ui::sem::{parse_a11y_region, A11yRegion, A11Y_REGION_LEN};
+use serde_json::{json, Value};
 use std::path::Path;
 
-pub(crate) const MAX_INPUT: usize = 64 * 1024;
+pub const MAX_INPUT: usize = 64 * 1024;
 
 // Encoded JSON is larger than the wire data; cap it independently before parsing.
 const MAX_EXPECT: usize = 1024 * 1024;
 
-fn read_bounded(path: &Path, bound: usize, kind: &str) -> Result<Vec<u8>> {
-    let meta = fs::metadata(path)?;
-    if !meta.is_file() {
-        return Err(BerryError::device(format!(
-            "{kind} input must be a regular file"
-        )));
-    }
-    let too_large = || BerryError::protocol(format!("{kind} exceeds {bound} bytes"));
-    if meta.len() > bound as u64 {
-        return Err(too_large());
-    }
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take((bound + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > bound {
-        return Err(too_large());
-    }
-    Ok(bytes)
-}
-
-pub fn run(path: &Path, expect: Option<&Path>, json_mode: bool) -> Result<()> {
+/// Keep the decoded records that produced the checked report; never reopen the input.
+pub(crate) fn load(path: &Path, expect: Option<&Path>) -> Result<(Vec<A11yRegion>, Value)> {
     let bytes = read_bounded(path, MAX_INPUT, "semantic snapshot")?;
     if bytes.len() % A11Y_REGION_LEN != 0 {
         return Err(BerryError::protocol(
             "semantic snapshot has a partial P0 record",
         ));
     }
-    let mut regions = Vec::with_capacity(bytes.len() / A11Y_REGION_LEN);
+    let count = bytes.len() / A11Y_REGION_LEN;
+    let mut records = Vec::with_capacity(count);
+    let mut regions = Vec::with_capacity(count);
     for (index, chunk) in bytes.chunks_exact(A11Y_REGION_LEN).enumerate() {
         let region = parse_a11y_region(chunk).ok_or_else(|| {
             BerryError::protocol(format!("invalid P0 region at record {}", index + 1))
@@ -52,6 +33,7 @@ pub fn run(path: &Path, expect: Option<&Path>, json_mode: bool) -> Result<()> {
             "x": region.x, "y": region.y, "w": region.w, "h": region.h,
             "role": region.role, "actions": region.actions, "state": region.state, "label": label,
         }));
+        records.push(region);
     }
     let report = json!({
         "v": 1, "t": "semantic_snapshot", "schema": "berry.semantic-snapshot.v1",
@@ -59,7 +41,7 @@ pub fn run(path: &Path, expect: Option<&Path>, json_mode: bool) -> Result<()> {
     });
     if let Some(path) = expect {
         let expected = read_bounded(path, MAX_EXPECT, "semantic expectation")?;
-        let expected: serde_json::Value = serde_json::from_slice(&expected)
+        let expected: Value = serde_json::from_slice(&expected)
             .map_err(|_| BerryError::protocol("invalid semantic expectation JSON"))?;
         if expected != report {
             return Err(BerryError::protocol(
@@ -67,6 +49,11 @@ pub fn run(path: &Path, expect: Option<&Path>, json_mode: bool) -> Result<()> {
             ));
         }
     }
+    Ok((records, report))
+}
+
+pub fn run(path: &Path, expect: Option<&Path>, json_mode: bool) -> Result<()> {
+    let (_, report) = load(path, expect)?;
     println!(
         "{}",
         if json_mode {
