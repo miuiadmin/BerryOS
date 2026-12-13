@@ -38,8 +38,8 @@
 #     无显示无输入设备无 netdev 无盘——串口里的 `eco: fb absent` 是本拓扑常态，
 #     不是被测面。
 #   腿 guioff/cli-efi = smoke-image.sh 同款 AAVMF 引导链（pflash 对 + xhci +
-#     usb-storage + ramfb；vars.fd 每靴现造，不继承陈旧 BootOrder）+ 生产形键对
-#     （fw_cfg 键对在 EFI 路同样生效——gui-prod-smoke.py 生产形门先例）+ 系统盘
+#     usb-storage + ramfb；vars.fd 每靴现造，不继承陈旧 BootOrder）+ 系统盘
+#     （仅 guioff 注入生产形键对；cli-efi / cli-nogfx 只认磁盘自带变体）
 #     只读快照（绝不让冒烟改镜像）+ virtio-mmio.force-legacy=false。腿 guioff 的
 #     临时镜像 = cpio_filter 往 rootfs.cpio 追加 boot-params + mkimage 现产
 #     （镜像与清单侧产物全落临时目录，不碰 out/manifest.txt——那是 berryos.img
@@ -162,7 +162,7 @@ boot_stop() {
   RUN_DIR=""
 }
 
-# boot_efi <内存> <镜像>：AAVMF 引导链 + 生产形键对 + 只读快照系统盘（见头注
+# boot_efi <内存> <镜像>：AAVMF 引导链 + 只读快照系统盘（见头注
 # 拓扑段）。vars.fd 每靴现造进本跑临时目录。
 boot_efi() {
   # v4 刀3b：第三参 nogfx（非空 = 真无图形拓扑：去 ramfb 与 tablet——
@@ -171,29 +171,23 @@ boot_efi() {
   # 临时目录：腿 guioff 已为临时镜像开过则复用，否则新开。
   [ -n "$RUN_DIR" ] || RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/berryos-smoke-cli-run.XXXXXX")
   python3 tools/mkvars.py "$RUN_DIR/vars.fd" || fail "vars.fd 生成失败"
-  if [ -n "$nogfx" ]; then
-    echo "smoke: QEMU 启动（${LEG} 腿：AAVMF + $(basename "$image") · ${mem} · noktest + demo-face=off · 无 ramfb 无 tablet——真无图形）"
-    boot_start "$DEADLINE_EFI" $((DEADLINE_EFI + 900)) \
-      -machine virt -cpu cortex-a72 -m "$mem" -nographic -no-reboot \
-      -pflash "$AAVMF_CODE" -pflash "$RUN_DIR/vars.fd" \
-      -drive if=none,file="$image",format=raw,id=bb,snapshot=on \
-      -device qemu-xhci -device usb-storage,drive=bb \
-      -fw_cfg name=opt/berry/noktest,string=1 \
-      -fw_cfg name=opt/berry/demo-face,string=off \
-      -global virtio-mmio.force-legacy=false
-  else
-    echo "smoke: QEMU 启动（${LEG} 腿：AAVMF + $(basename "$image") · ${mem} · noktest + demo-face=off · ramfb）"
-    boot_start "$DEADLINE_EFI" $((DEADLINE_EFI + 900)) \
-      -machine virt -cpu cortex-a72 -m "$mem" -nographic -no-reboot \
-      -pflash "$AAVMF_CODE" -pflash "$RUN_DIR/vars.fd" \
-      -drive if=none,file="$image",format=raw,id=bb,snapshot=on \
-      -device qemu-xhci -device usb-storage,drive=bb \
-      -device ramfb \
-      -fw_cfg name=opt/berry/noktest,string=1 \
-      -fw_cfg name=opt/berry/demo-face,string=off \
-      -global virtio-mmio.force-legacy=false \
-      -device virtio-tablet-device,id=tab0
+  local profile="on-disk variant"
+  local -a opts=(-global virtio-mmio.force-legacy=false)
+  # Only the full-rootfs gui=off control requires externally selected production mode.
+  if [ "$LEG" = guioff ]; then
+    opts+=(-fw_cfg name=opt/berry/noktest,string=1 -fw_cfg name=opt/berry/demo-face,string=off)
+    profile="external production flags"
   fi
+  if [ -z "$nogfx" ]; then
+    opts+=(-device ramfb -device virtio-tablet-device,id=tab0)
+  fi
+  echo "smoke: QEMU 启动（${LEG} 腿：AAVMF + $(basename "$image") · ${mem} · ${profile}）"
+  boot_start "$DEADLINE_EFI" $((DEADLINE_EFI + 900)) \
+    -machine virt -cpu cortex-a72 -m "$mem" -nographic -no-reboot \
+    -pflash "$AAVMF_CODE" -pflash "$RUN_DIR/vars.fd" \
+    -drive if=none,file="$image",format=raw,id=bb,snapshot=on \
+    -device qemu-xhci -device usb-storage,drive=bb \
+    "${opts[@]}"
 }
 
 # ---------------------------------------------------------------- 断言助手
@@ -290,7 +284,13 @@ final_checks() {
 expect_boot_base() {
   expect_once 'ROOTFS ok' 'rootfs 装载'
   ! grep -aqF 'ROOTFS vmo=none' "$LOG" || fail "ROOTFS vmo=none（rootfs 交付缺席）"
-  expect_once 'DEMO gate off' '生产形键对的一半'
+  expect_once 'DEMO gate off' '关闭演示任务'
+  case "$LEG" in
+    cli-efi|cli-nogfx)
+      expect_once 'boot variant=shell' '磁盘自身选择交互模式'
+      expect_absent 'ktest done' '不依赖宿主 fw_cfg 参数跳过自检'
+      ;;
+  esac
 }
 
 NL=$'\001'
