@@ -17,6 +17,7 @@ PHDRS {
     text   PT_LOAD  FLAGS(5); /* R-X */
     rodata PT_LOAD  FLAGS(4); /* R-- */
     note   PT_NOTE  FLAGS(4); /* R--：PVH Xen note */
+    efi    PT_NOTE  FLAGS(4); /* R--：独立 Berry EFI64 note */
     data   PT_LOAD  FLAGS(6); /* RW- */
 }
 
@@ -37,6 +38,10 @@ SECTIONS {
         *(.rodata .rodata.*)
         *(.srodata .srodata.*)
     } :rodata
+
+    .note.berry.efi64 : ALIGN(4) {
+        KEEP(*(.note.berry.efi64))
+    } :efi
 
     .note : ALIGN(4) {
         *(.note .note.*)

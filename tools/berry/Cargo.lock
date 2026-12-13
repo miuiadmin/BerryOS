@@ -173,8 +173,10 @@ dependencies = [
  "berry-cbox",
  "berry-dmface",
  "berry-fatfs",
+ "berry-ui",
  "bytemuck",
  "clap",
+ "libc",
  "miniz_oxide",
  "mkapp",
  "mkfat",
@@ -182,6 +184,7 @@ dependencies = [
  "qrcodegen",
  "rustls",
  "rustls-pki-types",
+ "serde",
  "serde_json",
  "softbuffer",
  "wgpu",
@@ -194,11 +197,46 @@ version = "0.1.0"
 
 [[package]]
 name = "berry-dmface"
-version = "0.2.1-beta.1"
+version = "0.2.1-beta.5"
 
 [[package]]
 name = "berry-fatfs"
 version = "0.2.0"
+
+[[package]]
+name = "berry-fbcon"
+version = "0.2.0"
+
+[[package]]
+name = "berry-gfx"
+version = "0.2.0"
+dependencies = [
+ "berry-fbcon",
+ "berry-tierface",
+]
+
+[[package]]
+name = "berry-guiproto"
+version = "0.2.0"
+dependencies = [
+ "berry-manifest",
+]
+
+[[package]]
+name = "berry-manifest"
+version = "0.2.0"
+
+[[package]]
+name = "berry-tierface"
+version = "0.2.1-beta.5"
+
+[[package]]
+name = "berry-ui"
+version = "0.2.0"
+dependencies = [
+ "berry-gfx",
+ "berry-guiproto",
+]
 
 [[package]]
 name = "bit-set"

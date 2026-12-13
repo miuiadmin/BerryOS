@@ -11,6 +11,9 @@
 //! manifest v1（格式冻结 2026-11-10）= 同目录侧产物，逐字节规约见
 //! `build_manifest` 注释。确定性：无时刻输入、同输入同字节。
 
+mod gpt;
+pub use gpt::build_gpt_image;
+
 pub const SECTOR: usize = 512;
 /// 分区起始 LBA（1MiB 对齐——现代盘惯例，EDK2/UTM 皆认）。
 pub const PART_LBA: usize = 2048;

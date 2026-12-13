@@ -48,7 +48,7 @@ berry-tzdb = { path = "../../berry-tzdb" }
 # 开机双模式（契约 §6.1/§6.2）：启动器投 LAUNCH_SPAWN/LAUNCH_READY/LAUNCH_ROUTE/DESKTOP
 # 四条的阶段号常量（号镜像零依赖，已经 berry-sys 传递在席；与 berry-bootprogress::stage
 # 同值互钉）。
-berry-telface = { path = "../../../telface", version = "=0.2.1-beta.1" }
+berry-telface = { path = "../../../telface", version = "=0.2.1-beta.5" }
 
 [profile.release]
 opt-level = "z"

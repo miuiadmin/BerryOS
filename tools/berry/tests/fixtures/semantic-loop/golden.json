@@ -1,0 +1,10 @@
+{
+  "schema": "berry.semantic-snapshot.v1",
+  "source": "offline-file",
+  "t": "semantic_snapshot",
+  "v": 1,
+  "regions": [
+    {"node_id": 9, "parent_id": 0, "x": 4, "y": 6, "w": 64, "h": 20, "role": 2, "actions": 0, "state": 1, "label": "表盘"},
+    {"node_id": 2, "parent_id": 9, "x": 12, "y": 40, "w": 48, "h": 20, "role": 1, "actions": 2, "state": 1, "label": "开始"}
+  ]
+}

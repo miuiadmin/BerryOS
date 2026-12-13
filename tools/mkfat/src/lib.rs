@@ -1,4 +1,4 @@
-//! mkfat——确定性 FAT12/FAT16 造盘器 Rust 件（彻底 Rust 化轨道 b 层 #8
+//! mkfat——确定性 FAT12/FAT16/FAT32 造盘器 Rust 件（彻底 Rust 化轨道 b 层 #8
 //! 刀序第二位首刀，钉板五步 2/3/4：独立小工作区 + 字节级对拍 + selftest；
 //! 产链换轨留二刀）。
 //!
@@ -35,6 +35,14 @@ pub const TIME: u16 = 0x0000;
 // FAT16 域值常量（V-2 能力层）：与 berry-fatfs 双端同值钉死（MS FAT spec）。
 pub const FAT16_MIN_CLUSTERS: u32 = 4085;
 pub const FAT16_MAX_CLUSTERS: u32 = 65524;
+/// FAT32 簇数下限（规范定值——与 berry-fatfs `FAT32_MIN_CLUSTERS` 同值钉死）。
+pub const FAT32_MIN_CLUSTERS: u32 = 65525;
+/// FAT32 链尾（写侧恒用值——与 berry-fatfs `FAT32_EOC` 同值钉死，28 位域内）。
+pub const FAT32_EOC: u32 = 0x0FFF_FFFF;
+/// FAT32 保留扇区数（boot@0 + FSINFO@1 + 备份引导扇@6——业界定形 32）。
+pub const FAT32_RESERVED: usize = 32;
+/// FAT32 备份引导扇区号（引导扇的字节级拷贝）。
+pub const FAT32_BK_BOOT: usize = 6;
 pub const FAT16_EOC: u16 = 0xFFFF;
 pub const FAT16_BAD: u16 = 0xFFF7;
 
@@ -92,6 +100,12 @@ pub fn fat16_set(fat: &mut [u8], n: usize, val: u16) {
     fat[off..off + 2].copy_from_slice(&u16b(val));
 }
 
+/// 构造新 FAT32 表（高四位保留，初始为 0）。
+fn fat32_set(fat: &mut [u8], n: usize, val: u32) {
+    assert!(val <= FAT32_EOC);
+    fat[n * 4..n * 4 + 4].copy_from_slice(&val.to_le_bytes());
+}
+
 /// FAT16 表项读取（fat16_set 的逆）。
 pub fn fat16_get(fat: &[u8], n: usize) -> u16 {
     let off = n * 2;
@@ -138,6 +152,49 @@ pub struct Geo {
     pub data_start: usize,
     pub next_clus: u32,
     pub spc: usize,
+}
+
+/// FAT 宽度（写侧统一编码臂——`build_volume_puts` 的三形分派源；与
+/// berry-fatfs `FatBits` 同值域钉死〔12/16/32 三形，判域常量双侧同值〕）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FatKind {
+    Fat12,
+    Fat16,
+    Fat32,
+}
+
+impl FatKind {
+    /// EOC 值（写侧恒用链尾：12 位 0xFFF / 16 位 0xFFFF / 32 位 0x0FFFFFFF
+    /// ——berry-fatfs `fat_eoc` 同值）。
+    pub const fn eoc(self) -> u32 {
+        match self {
+            FatKind::Fat12 => 0xFFF,
+            FatKind::Fat16 => 0xFFFF,
+            FatKind::Fat32 => FAT32_EOC,
+        }
+    }
+    // FAT12/16 兼容已有 oracle 的 0xF0，GPT 的 ESP 使用固定盘 0xF8。
+    const fn media(self) -> u8 {
+        if matches!(self, Self::Fat32) { 0xF8 } else { 0xF0 }
+    }
+
+    /// FAT32 的首簇分两段保存。目录、文件、. 和 .. 必须走同一编码路径。
+    fn entry(self, name: &[u8], attr: u8, cluster: u32, size: u32) -> [u8; 32] {
+        let mut e = dir_entry(name, attr, cluster as u16, size);
+        if self == Self::Fat32 {
+            e[20..22].copy_from_slice(&u16b((cluster >> 16) as u16));
+        }
+        e
+    }
+
+    /// 表项写入（统一臂——宽分派到各叶）。
+    pub fn set(self, fat: &mut [u8], n: usize, v: u32) {
+        match self {
+            FatKind::Fat12 => fat12_set(fat, n, v as u16),
+            FatKind::Fat16 => fat16_set(fat, n, v as u16),
+            FatKind::Fat32 => fat32_set(fat, n, v),
+        }
+    }
 }
 
 /// mkfat 错误面（Python SystemExit/loud FAIL 的 Rust 化）。
@@ -358,33 +415,48 @@ fn max(a: usize, b: usize) -> usize {
     if a > b { a } else { b }
 }
 
-/// FAT 域宽度（build_volume_puts 的按宽分派）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FatWidth {
-    Fat12,
-    Fat16,
+/// 旧类型名仍可用于已有的 12/16 位调用点。
+pub type FatWidth = FatKind;
+
+/// 构建 FAT32 ESP：根在数据区，含 FSInfo 和备份启动记录。
+pub fn build_volume_puts_fat32(
+    puts: &[(Vec<u8>, Vec<u8>)],
+    vol_sectors: usize,
+    hidden: u32,
+) -> Result<(Vec<u8>, Geo), MkfatError> {
+    build_volume_kind(puts, vol_sectors, FatKind::Fat32, hidden)
 }
 
-/// 构建引导卷（--put 面）——Python build_volume_puts 逐字节对齐。
-/// puts = [(fat_path, 内容)]；vol_sectors = 卷扇区数；fat16 = 显式宽旗；
-/// hidden = BPB 卷前隐藏扇区（默认 0；V-3 mkimage MBR 分区盘 = 分区起始）。
-///
-/// 与 build_volume 的差异面：任意层嵌套；子目录产 `.`/`..` 首两项；media
-/// 0xF0；内容即 puts。簇序 = 深度优先：每层先文件（名序）后子目录（名序），
-/// 目录簇先于其子内容簇。单目录单簇。
-#[allow(clippy::too_many_lines)]
+/// 12/16 位造盘（原入口——`fat16` 开关分派；调用面（mkimage/CLI/自检）
+/// 零扰动）。
 pub fn build_volume_puts(
     puts: &[(Vec<u8>, Vec<u8>)],
     vol_sectors: usize,
     fat16: bool,
     hidden: u32,
 ) -> Result<(Vec<u8>, Geo), MkfatError> {
+    build_volume_kind(
+        puts,
+        vol_sectors,
+        if fat16 { FatKind::Fat16 } else { FatKind::Fat12 },
+        hidden,
+    )
+}
+
+/// 文件、目录按层内名称排序，所有簇分配在写表前校验容量。
+#[allow(clippy::too_many_lines)]
+fn build_volume_kind(
+    puts: &[(Vec<u8>, Vec<u8>)],
+    vol_sectors: usize,
+    kind: FatKind,
+    hidden: u32,
+) -> Result<(Vec<u8>, Geo), MkfatError> {
     // puts → 嵌套树（BTreeMap 保序确定性——Python dict 插入序 + sorted 面
     // 由排放期显式排序承担）。
     #[derive(Default)]
-    struct Node {
-        files: BTreeMap<Vec<u8>, Vec<u8>>,
-        dirs: BTreeMap<Vec<u8>, Node>,
+    struct Node<'a> {
+        files: BTreeMap<Vec<u8>, &'a [u8]>,
+        dirs: BTreeMap<Vec<u8>, Node<'a>>,
     }
     let mut root = Node::default();
     for (path, data) in puts {
@@ -407,180 +479,220 @@ pub fn build_volume_puts(
                 String::from_utf8_lossy(path)
             )));
         }
-        node.files.insert(leaf.clone(), data.clone());
+        if data.len() > u32::MAX as usize {
+            return Err(MkfatError::Puts("文件长度超过 FAT 目录项上限".into()));
+        }
+        node.files.insert(leaf.clone(), data);
     }
 
     if vol_sectors == 0 || vol_sectors >= 0x1_0000_0000 {
         return Err(MkfatError::Geometry("total 域外（≥1 扇区、<2^32）".into()));
     }
-    // SPC 自适应 + fat_sz 迭代收敛（Python 同款双循环）。
+    // SPC 自适应 + fat_sz 迭代收敛（Python 同款双循环；Fat32 = 保留区 32
+    // 扇〔boot+FSINFO+备份引导〕、无固定根区、4B/项、簇数入地界〔≥65525〕
+    // 自适应方向 ÷2——12/16 位是簇数出域 ×2，方向相反）。
+    let reserved: usize = if let FatKind::Fat32 = kind { FAT32_RESERVED } else { 1 };
     let mut spc = SPC;
     let (mut fat_sz, mut data_start, mut clusters): (usize, usize, u32);
     loop {
         fat_sz = 2;
         loop {
-            data_start = 1 + NUM_FATS * fat_sz + 1;
-            clusters = ((vol_sectors - data_start) / spc) as u32;
-            let need_sectors = if fat16 {
-                ((clusters as usize + 2) * 2 + SECTOR - 1) / SECTOR
-            } else {
-                ((((clusters as usize + 2) * 3 + 1) / 2) + SECTOR - 1) / SECTOR
+            data_start = reserved + NUM_FATS * fat_sz + if let FatKind::Fat32 = kind { 0 } else { 1 };
+            let data_sectors = vol_sectors.checked_sub(data_start)
+                .ok_or_else(|| MkfatError::Geometry("卷小于 FAT 与保留区".into()))?;
+            clusters = (data_sectors / spc) as u32;
+            let need_sectors = match kind {
+                FatKind::Fat16 => ((clusters as usize + 2) * 2 + SECTOR - 1) / SECTOR,
+                FatKind::Fat12 => ((((clusters as usize + 2) * 3 + 1) / 2) + SECTOR - 1) / SECTOR,
+                FatKind::Fat32 => ((clusters as usize + 2) * 4 + SECTOR - 1) / SECTOR,
             };
             if need_sectors <= fat_sz {
                 break;
             }
             fat_sz = need_sectors;
         }
-        if fat16 {
-            if clusters <= FAT16_MAX_CLUSTERS {
-                break;
+        match kind {
+            FatKind::Fat16 => {
+                if clusters <= FAT16_MAX_CLUSTERS {
+                    break;
+                }
             }
-        } else if clusters < FAT16_MIN_CLUSTERS {
-            break;
+            FatKind::Fat12 => {
+                if clusters < FAT16_MIN_CLUSTERS {
+                    break;
+                }
+            }
+            FatKind::Fat32 => {
+                if clusters > 0x0FFF_FFEE {
+                    return Err(MkfatError::Geometry("簇号进入 FAT32 保留区".into()));
+                }
+                if clusters >= FAT32_MIN_CLUSTERS {
+                    break;
+                }
+                if spc == 1 {
+                    return Err(MkfatError::Geometry(format!(
+                        "{vol_sectors} 扇区入不了 FAT32 簇域（SPC=1 仍 < {FAT32_MIN_CLUSTERS} 簇——加大卷）"
+                    )));
+                }
+                spc /= 2; // 簇数不足 → 簇变小（方向与 12/16 位相反）
+                continue;
+            }
         }
         spc *= 2;
         if spc > 64 {
             return Err(MkfatError::Puts(format!(
                 "{vol_sectors} 扇区超 FAT{} 可表达域（SPC>64）",
-                if fat16 { 16 } else { 12 }
+                match kind {
+                    FatKind::Fat16 => 16,
+                    FatKind::Fat12 => 12,
+                    FatKind::Fat32 => 32,
+                }
             )));
         }
     }
-    if fat16 && clusters < FAT16_MIN_CLUSTERS {
-        return Err(MkfatError::Geometry(
-            "FAT16 声明与簇数域不符（<4085 属 FAT12 域——换 FAT12 或加大卷）".into(),
-        ));
+    if let FatKind::Fat16 = kind {
+        if clusters < FAT16_MIN_CLUSTERS {
+            return Err(MkfatError::Geometry(
+                "FAT16 声明与簇数域不符（<4085 属 FAT12 域——换 FAT12 或加大卷）".into(),
+            ));
+        }
     }
     if clusters < 1 {
         return Err(MkfatError::Puts("卷太小：装不下数据区".into()));
     }
 
     let mut vol = vec![0u8; vol_sectors * SECTOR];
-    // —— boot sector（BPB）——与 build_volume 同形，差异：total=全盘 /
-    // hidden 参数化 / media 0xF0 / drive 0x00 / 卷标 BERRYBOOT。
+    // Fat32 根簇链头（v1 恒 2 = 首个分配簇——根先于文件分配；12/16 位 0）。
+    let root_cluster: u32 = if let FatKind::Fat32 = kind { 2 } else { 0 };
+    // —— boot sector（BPB）——12/16 位形与 build_volume 同形（差异：total=
+    // 全盘 / hidden 参数化 / media 0xF0 / drive 0x00 / 卷标 BERRYBOOT）；
+    // Fat32 形走规范域（根项 0、16 位 FAT 尺寸 0、:36 fat_sz32、:44 根簇链
+    // 头、:48 FSINFO 扇、:50 备份引导扇、EBPB 偏移整体后移到 64 族）。
     let mut b = [0u8; SECTOR];
     b[0..3].copy_from_slice(b"\xEB\x3C\x90");
     b[3..11].copy_from_slice(b"BERRYOS ");
     b[11..13].copy_from_slice(&u16b(SECTOR as u16));
     b[13] = spc as u8;
-    b[14..16].copy_from_slice(&u16b(1));
+    b[14..16].copy_from_slice(&u16b(reserved as u16));
     b[16] = NUM_FATS as u8;
-    b[17..19].copy_from_slice(&u16b(ROOT_ENTRIES as u16));
-    if vol_sectors < 0x10000 {
-        b[19..21].copy_from_slice(&u16b(vol_sectors as u16)); // total16
-    } else {
-        b[19..21].copy_from_slice(&u16b(0)); // total16=0 + total32 合成
+    if let FatKind::Fat32 = kind {
+        b[1] = 0x58; // 跳过 90 字节 FAT32 BPB（12/16 位为 62 字节）
+        b[17..19].copy_from_slice(&u16b(0)); // 根项 0（FAT32 形判据之二）
+        b[19..21].copy_from_slice(&u16b(0)); // total16 恒 0
         b[32..36].copy_from_slice(&u32b(vol_sectors as u32));
+        b[22..24].copy_from_slice(&u16b(0)); // 16 位 FAT 尺寸 0（判据之三）
+        b[36..40].copy_from_slice(&u32b(fat_sz as u32)); // :36 fat_sz32
+        // :40 扩展旗（镜像活跃位 0 = 双 FAT 全活跃）/ :42 版本 0。
+        b[44..48].copy_from_slice(&u32b(root_cluster));
+        b[48..50].copy_from_slice(&u16b(1)); // FSINFO 扇区号
+        b[50..52].copy_from_slice(&u16b(FAT32_BK_BOOT as u16)); // 备份引导扇
+    } else {
+        b[17..19].copy_from_slice(&u16b(ROOT_ENTRIES as u16));
+        if vol_sectors < 0x10000 {
+            b[19..21].copy_from_slice(&u16b(vol_sectors as u16)); // total16
+        } else {
+            b[19..21].copy_from_slice(&u16b(0)); // total16=0 + total32 合成
+            b[32..36].copy_from_slice(&u32b(vol_sectors as u32));
+        }
+        b[22..24].copy_from_slice(&u16b(fat_sz as u16));
     }
-    b[21] = 0xF0; // media：可移介质
-    b[22..24].copy_from_slice(&u16b(fat_sz as u16));
+    b[21] = kind.media();
     b[24..26].copy_from_slice(&u16b(63));
     b[26..28].copy_from_slice(&u16b(255));
     b[28..32].copy_from_slice(&u32b(hidden));
-    b[36] = 0x00; // drive number（可移介质惯例）
-    b[38] = 0x29;
-    b[39..43].copy_from_slice(&u32b(VOLUME_ID));
-    b[43..54].copy_from_slice(b"BERRYBOOT  "); // 卷标（11B）
-    b[54..62].copy_from_slice(if fat16 { b"FAT16   " } else { b"FAT12   " });
+    if let FatKind::Fat32 = kind {
+        // EBPB 整体后移：drive@64、boot sig@66、卷 id@67、卷标@71、fstype@82。
+        b[64] = 0x80;
+        b[66] = 0x29;
+        b[67..71].copy_from_slice(&u32b(VOLUME_ID));
+        b[71..82].copy_from_slice(b"BERRYBOOT  ");
+        b[82..90].copy_from_slice(b"FAT32   ");
+    } else {
+        b[36] = 0x00; // drive number（可移介质惯例）
+        b[38] = 0x29;
+        b[39..43].copy_from_slice(&u32b(VOLUME_ID));
+        b[43..54].copy_from_slice(b"BERRYBOOT  "); // 卷标（11B）
+        b[54..62].copy_from_slice(if let FatKind::Fat16 = kind { b"FAT16   " } else { b"FAT12   " });
+    }
     b[510..512].copy_from_slice(b"\x55\xAA");
     vol[0..SECTOR].copy_from_slice(&b);
+    if let FatKind::Fat32 = kind {
+        // 备份引导扇（@6 字节级拷贝）。
+        vol[FAT32_BK_BOOT * SECTOR..(FAT32_BK_BOOT + 1) * SECTOR].copy_from_slice(&b);
+    }
 
-    let (eoc, fat_set): (u16, fn(&mut [u8], usize, u16)) =
-        if fat16 { (FAT16_EOC, fat16_set) } else { (0xFFF, fat12_set) };
     let mut fat = vec![0u8; fat_sz * SECTOR];
-    fat_set(&mut fat, 0, if fat16 { 0xFF00 } else { 0xF00 } | 0xF0);
-    fat_set(&mut fat, 1, if fat16 { 0xFFFF } else { 0xFFF });
-    let mut next_clus: u32 = 2;
+    kind.set(&mut fat, 0, (kind.eoc() & !0xFF) | u32::from(kind.media()));
+    kind.set(&mut fat, 1, kind.eoc());
     let mut placements: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut root_entries: Vec<[u8; 32]> = Vec::new();
 
-    fn alloc_chain_wide(
-        fat: &mut [u8],
-        next_clus: &mut u32,
-        nbytes: usize,
+    struct Allocator<'a> {
+        fat: &'a mut [u8],
+        next: u32,
+        end: u32,
         spc: usize,
-        fat16: bool,
-        eoc: u16,
-    ) -> u32 {
-        let nclus = max(1, (nbytes + spc * SECTOR - 1) / (spc * SECTOR));
-        let first = *next_clus;
-        for i in 0..nclus {
-            let v = (first + i as u32 + 1) as u16;
-            if fat16 {
-                fat16_set(fat, (first + i as u32) as usize, v);
-            } else {
-                fat12_set(fat, (first + i as u32) as usize, v);
+        kind: FatKind,
+    }
+    impl Allocator<'_> {
+        fn chain(&mut self, bytes: usize) -> Result<u32, MkfatError> {
+            let count = bytes.div_ceil(self.spc * SECTOR).max(1) as u32;
+            let first = self.next;
+            if count > self.end - first {
+                return Err(MkfatError::Puts(format!("卷容量不足：需要 {count} 簇，剩余 {} 簇", self.end - first)));
             }
+            self.next += count;
+            for c in first..self.next {
+                let v = if c + 1 == self.next { self.kind.eoc() } else { c + 1 };
+                self.kind.set(self.fat, c as usize, v);
+            }
+            Ok(first)
         }
-        if fat16 {
-            fat16_set(fat, (first + nclus as u32 - 1) as usize, eoc);
-        } else {
-            fat12_set(fat, (first + nclus as u32 - 1) as usize, eoc);
-        }
-        *next_clus += nclus as u32;
-        first
     }
 
-    // emit_dir：分配目录簇并排放内容（` `.`/`..` 首两项 + 文件名序 + 子目录
-    // 递归名序——BTreeMap 迭代序即名序，Python sorted 等价）。
     fn emit_dir(
-        node: &Node,
+        node: &Node<'_>,
         parent_clus: u32,
-        fat: &mut [u8],
-        next_clus: &mut u32,
+        alloc: &mut Allocator<'_>,
         placements: &mut Vec<(u32, Vec<u8>)>,
-        spc: usize,
-        fat16: bool,
-        eoc: u16,
     ) -> Result<u32, MkfatError> {
-        let first = *next_clus;
-        if fat16 {
-            fat16_set(fat, first as usize, eoc);
-        } else {
-            fat12_set(fat, first as usize, eoc);
+        let kind = alloc.kind;
+        let first = alloc.chain(0)?;
+        if 2 + node.files.len() + node.dirs.len() > alloc.spc * SECTOR / 32 {
+            return Err(MkfatError::Puts("目录内容超单簇".into()));
         }
-        *next_clus += 1;
-        let mut entries: Vec<u8> = Vec::new();
-        entries.extend_from_slice(&dir_entry(b".          ", 0x10, first as u16, 0));
-        entries.extend_from_slice(&dir_entry(b"..         ", 0x10, parent_clus as u16, 0));
+        let mut entries = Vec::new();
+        entries.extend_from_slice(&kind.entry(b".          ", 0x10, first, 0));
+        entries.extend_from_slice(&kind.entry(b"..         ", 0x10, parent_clus, 0));
         for (name, data) in &node.files {
-            let c = alloc_chain_wide(fat, next_clus, data.len(), spc, fat16, eoc);
-            entries.extend_from_slice(&dir_entry(&name_to_11(name), 0x20, c as u16, data.len() as u32));
-            place(placements, c, data, spc);
+            let c = alloc.chain(data.len())?;
+            entries.extend_from_slice(&kind.entry(&name_to_11(name), 0x20, c, data.len() as u32));
+            place(placements, c, data, alloc.spc);
         }
         for (name, sub) in &node.dirs {
-            let sub_first = emit_dir(sub, first, fat, next_clus, placements, spc, fat16, eoc)?;
-            entries.extend_from_slice(&dir_entry(&name_to_11(name), 0x10, sub_first as u16, 0));
+            let c = emit_dir(sub, first, alloc, placements)?;
+            entries.extend_from_slice(&kind.entry(&name_to_11(name), 0x10, c, 0));
         }
-        if entries.len() > spc * SECTOR {
-            return Err(MkfatError::Puts(format!(
-                "目录内容 {}B 超单簇 {}B（v1 单簇目录——多簇目录留后续）",
-                entries.len(),
-                spc * SECTOR
-            )));
-        }
-        place(placements, first, &entries, spc);
+        place(placements, first, &entries, alloc.spc);
         Ok(first)
     }
 
+    let mut alloc = Allocator { fat: &mut fat, next: 2, end: clusters + 2, spc, kind };
+    if kind == FatKind::Fat32 {
+        let first = alloc.chain(SECTOR)?;
+        debug_assert_eq!(first, root_cluster);
+    }
     for (name, data) in &root.files {
-        let c = alloc_chain_wide(&mut fat, &mut next_clus, data.len(), spc, fat16, eoc);
-        root_entries.push(dir_entry(&name_to_11(name), 0x20, c as u16, data.len() as u32));
+        let c = alloc.chain(data.len())?;
+        root_entries.push(kind.entry(&name_to_11(name), 0x20, c, data.len() as u32));
         place(&mut placements, c, data, spc);
     }
     for (name, sub) in &root.dirs {
-        let sub_first = emit_dir(
-            sub,
-            0,
-            &mut fat,
-            &mut next_clus,
-            &mut placements,
-            spc,
-            fat16,
-            eoc,
-        )?;
-        root_entries.push(dir_entry(&name_to_11(name), 0x10, sub_first as u16, 0));
+        // 顶层子目录的 .. 按规范指向 0，即使 FAT32 根在簇 2。
+        let c = emit_dir(sub, 0, &mut alloc, &mut placements)?;
+        root_entries.push(kind.entry(&name_to_11(name), 0x10, c, 0));
     }
+    let next_clus = alloc.next;
     if 1 + root_entries.len() > ROOT_ENTRIES {
         return Err(MkfatError::Puts(format!(
             "根项 {} 超帽 {}",
@@ -588,28 +700,42 @@ pub fn build_volume_puts(
             ROOT_ENTRIES
         )));
     }
-    if next_clus - 2 > clusters {
-        return Err(MkfatError::Puts(format!(
-            "簇 {} 超帽 {}",
-            next_clus - 2,
-            clusters
-        )));
-    }
-
-    for i in 0..NUM_FATS {
-        let s = (1 + i * fat_sz) * SECTOR;
-        vol[s..s + fat_sz * SECTOR].copy_from_slice(&fat);
-    }
+    // FAT32 根链已在所有文件之前分配。
     let mut rootdir = [0u8; SECTOR];
     rootdir[0..32].copy_from_slice(&dir_entry(b"BERRYBOOT  ", 0x08, 0, 0));
     for (i, e) in root_entries.iter().enumerate() {
         rootdir[(i + 1) * 32..(i + 2) * 32].copy_from_slice(e);
     }
-    let rs = (data_start - 1) * SECTOR;
-    vol[rs..rs + SECTOR].copy_from_slice(&rootdir);
+    if kind == FatKind::Fat32 {
+        place(&mut placements, root_cluster, &rootdir, spc);
+    }
+    // —— FAT 落位（份数 ×2；起始 = reserved 扇区——12/16 位 reserved=1、
+    // Fat32 reserved=32）——
+    for i in 0..NUM_FATS {
+        let s = (reserved + i * fat_sz) * SECTOR;
+        vol[s..s + fat_sz * SECTOR].copy_from_slice(&fat);
+    }
+    if kind != FatKind::Fat32 {
+        let rs = (data_start - 1) * SECTOR;
+        vol[rs..rs + SECTOR].copy_from_slice(&rootdir);
+    }
     for (clus, pad) in &placements {
         let off = (data_start + (*clus as usize - 2) * spc) * SECTOR;
         vol[off..off + pad.len()].copy_from_slice(pad);
+    }
+    if let FatKind::Fat32 = kind {
+        // FSINFO（@1）：确定性双签名 + 空闲簇数/下一空簇提示（发射期即知——
+        // 确定性纪律：同输入同字节）。
+        let mut fsi = [0u8; SECTOR];
+        fsi[0..4].copy_from_slice(&0x4161_5252u32.to_le_bytes()); // "RRaA"
+        fsi[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes()); // "rrAa"
+        fsi[488..492].copy_from_slice(&u32b(clusters - (next_clus - 2)));
+        let hint = if next_clus < clusters + 2 { next_clus } else { u32::MAX };
+        fsi[492..496].copy_from_slice(&u32b(hint));
+        fsi[510..512].copy_from_slice(b"\x55\xAA");
+        vol[SECTOR..2 * SECTOR].copy_from_slice(&fsi);
+        let backup = (FAT32_BK_BOOT + 1) * SECTOR;
+        vol[backup..backup + SECTOR].copy_from_slice(&fsi);
     }
 
     Ok((
