@@ -1,0 +1,475 @@
+//! Poll one direct-attached USB boot keyboard on the KBD1 xHCI layout.
+//! One owner (task_console) and a fixed FIFO of interrupt transfers keep the
+//! event-ring consumer bounded. No IRQ, hotplug, hubs, LEDs, autorepeat or persistence.
+//! If anything fails the PL011 input remains live. Never probe unknown boards.
+mod hid;
+use berry_hal_aarch64 as hal;
+use core::sync::atomic::{AtomicBool, Ordering};
+use hal::KERNEL_VA_BASE as VA;
+const BAR: usize = 0x1400f000;
+const OP: usize = 0x80;
+const DB: usize = 0x680;
+const IR: usize = 0x560 + 32;
+const CMD: usize = 4096;
+const ERST: usize = 8192;
+const ER: usize = 12288;
+const INPUT: usize = 16384;
+const OUTPUT: usize = 20480;
+const CTRL: usize = 24576;
+const INTR: usize = 28672;
+const DESC: usize = 32768;
+const REPORT: usize = 36864;
+// Buffer complete press/release pairs even between scheduler wakeups. Every
+// queued transfer owns a different cache line until its completion is consumed.
+const REPORTS: usize = 16;
+const REPORT_STRIDE: usize = 64;
+const _: () = assert!(REPORT + REPORTS * REPORT_STRIDE <= 40960);
+#[repr(C, align(4096))]
+struct Arena([u8; 40960]);
+// Coherent DMA on the admitted virtual controller only. The static arena is
+// part of the kernel image, always resident and never passed to another driver.
+// Aligned volatile accesses and dsb publish complete TRBs before the doorbell.
+static mut DMA: Arena = Arena([0; 40960]);
+static READY: AtomicBool = AtomicBool::new(false);
+pub fn publish(addr: u64) {
+    let hint = (u64::from(u32::from_le_bytes(*b"KBD1")) << 32) | BAR as u64;
+    if addr == hint && hal::alt_board() {
+        READY.store(true, Ordering::Release)
+    }
+}
+fn log(name: &[u8], v: u64) {
+    hal::uart_puts(b"xhci: ");
+    hal::uart_puts(name);
+    hal::uart_puts(b"=");
+    hal::uart_put_hex64(v);
+    hal::uart_puts(b"\n");
+}
+fn ptr(off: usize) -> *mut u8 {
+    assert!(off < 40960);
+    (core::ptr::addr_of_mut!(DMA) as *mut u8).wrapping_add(off)
+}
+fn pa(off: usize) -> u64 {
+    (ptr(off) as usize - VA) as u64
+}
+fn rd(o: usize) -> u32 {
+    assert!(o <= 4092);
+    unsafe { ((VA + BAR + o) as *const u32).read_volatile() }
+}
+fn wr(o: usize, x: u32) {
+    assert!(o <= 4092);
+    unsafe { ((VA + BAR + o) as *mut u32).write_volatile(x) }
+}
+fn w64(o: usize, x: u64) {
+    wr(o, x as u32);
+    wr(o + 4, (x >> 32) as u32)
+}
+fn d32(o: usize) -> u32 {
+    unsafe { ptr(o).cast::<u32>().read_volatile() }
+}
+fn set(o: usize, v: u32) {
+    unsafe { ptr(o).cast::<u32>().write_volatile(v) }
+}
+fn set64(o: usize, v: u64) {
+    set(o, v as u32);
+    set(o + 4, (v >> 32) as u32)
+}
+fn sync() {
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) }
+}
+fn time() -> u64 {
+    let n: u64;
+    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg)n) };
+    n
+}
+fn limit(ms: u64) -> u64 {
+    let f: u64;
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg)f) };
+    time() + f * ms / 1000
+}
+fn wait(o: usize, mask: u32, v: u32) -> Option<()> {
+    let t = limit(300);
+    while rd(o) & mask != v {
+        if time() > t {
+            log(b"timeout reg", o as u64);
+            log(b"value", rd(o) as u64);
+            return None;
+        }
+    }
+    Some(())
+}
+struct Ring {
+    off: usize,
+    index: usize,
+    cycle: u32,
+}
+impl Ring {
+    fn new(off: usize) -> Self {
+        Self {
+            off,
+            index: 0,
+            cycle: 1,
+        }
+    }
+    fn trb(&mut self, p: u64, s: u32, c: u32) -> u64 {
+        let o = self.off + self.index * 16;
+        set64(o, p);
+        set(o + 8, s);
+        sync();
+        set(o + 12, c | self.cycle);
+        self.index += 1;
+        if self.index == 255 {
+            let next = self.off + 255 * 16;
+            set64(next, pa(self.off));
+            set(next + 8, 0);
+            sync();
+            set(next + 12, (6 << 10) | 2 | self.cycle);
+            self.index = 0;
+            self.cycle ^= 1;
+        }
+        sync();
+        pa(o)
+    }
+}
+struct Event {
+    p: u64,
+    s: u32,
+    c: u32,
+}
+impl Event {
+    fn ty(&self) -> u32 {
+        (self.c >> 10) & 63
+    }
+    fn code(&self) -> u32 {
+        self.s >> 24
+    }
+}
+pub struct Keyboard {
+    cmd: Ring,
+    control: Ring,
+    intr: Ring,
+    event: usize,
+    ec: u32,
+    slot: u32,
+    dci: u32,
+    keys: hid::Keys,
+    pending: [u64; REPORTS],
+    oldest: usize,
+    active: bool,
+    saved_command: u16,
+}
+impl Keyboard {
+    fn dequeue(&mut self) -> Option<Event> {
+        let o = ER + self.event * 16;
+        let c = d32(o + 12);
+        if c & 1 != self.ec {
+            return None;
+        }
+        sync();
+        let e = Event {
+            p: u64::from(d32(o)) | (u64::from(d32(o + 4)) << 32),
+            s: d32(o + 8),
+            c,
+        };
+        self.event += 1;
+        if self.event == 256 {
+            self.ec ^= 1;
+            self.event = 0;
+        }
+        w64(IR + 24, pa(ER + self.event * 16) | 8);
+        sync();
+        Some(e)
+    }
+    fn completion(&mut self, ty: u32, trb: u64) -> Option<Event> {
+        let t = limit(350);
+        while time() < t {
+            if let Some(e) = self.dequeue() {
+                if e.ty() == 34 {
+                    continue;
+                }
+                if e.ty() != ty || e.p != trb {
+                    log(b"EV", e.c as u64);
+                    continue;
+                }
+                if !matches!(e.code(), 1 | 13) {
+                    log(b"cc", e.code() as u64);
+                    return None;
+                }
+                return Some(e);
+            }
+        }
+        log(b"event timeout", ty as u64);
+        log(b"status", rd(OP + 4) as u64);
+        None
+    }
+    fn command(&mut self, ty: u32, ctx: u64, slot: u32) -> Option<u32> {
+        let t = self.cmd.trb(ctx, 0, (ty << 10) | (slot << 24));
+        wr(DB, 0);
+        Some(self.completion(33, t)?.c >> 24)
+    }
+    fn setup(&mut self, req: u16, value: u16, index: u16, n: u16) -> Option<()> {
+        let d = req as u64 | ((value as u64) << 16) | ((index as u64) << 32) | ((n as u64) << 48);
+        self.control.trb(
+            d,
+            8,
+            (2 << 10) | (1 << 6) | if n == 0 { 0 } else { 3 << 16 },
+        );
+        if n > 0 {
+            if n > 1024 {
+                return None;
+            }
+            for i in (0..n as usize).step_by(4) {
+                set(DESC + i, 0);
+            }
+            self.control.trb(pa(DESC), n as u32, (3 << 10) | (1 << 16));
+        }
+        let t = self.control.trb(
+            0,
+            0,
+            (4 << 10) | (1 << 5) | if n == 0 { 1 << 16 } else { 0 },
+        );
+        wr(DB + self.slot as usize * 4, 1);
+        self.completion(32, t)?;
+        Some(())
+    }
+    fn enqueue_report(&mut self, index: usize) {
+        self.pending[index] = self.intr.trb(
+            pa(REPORT + index * REPORT_STRIDE),
+            8,
+            (1 << 10) | (1 << 5) | (1 << 2),
+        );
+    }
+    fn port(&mut self, id: u32) -> Option<()> {
+        let po = OP + 0x400 + ((id - 1) as usize) * 16;
+        let st = rd(po);
+        log(b"root port", id as u64);
+        if st & 1 == 0 {
+            return None;
+        }
+        if st & 2 == 0 {
+            wr(po, (st & 0x0e00_0200) | 16);
+            wait(po, 16 | 2, 2)?;
+        }
+        let st = rd(po);
+        let speed = (st >> 10) & 15;
+        log(b"speed", speed as u64);
+        let mps = match speed {
+            1 | 2 => 8,
+            3 => 64,
+            4 | 5 => 512,
+            _ => return None,
+        };
+        wr(po, (st & 0x0e00_0200) | 0x00fe_0000);
+        self.slot = self.command(9, 0, 0)?;
+        log(b"slot", self.slot as u64);
+        if !(1..=32).contains(&self.slot) {
+            return None;
+        }
+        set64(self.slot as usize * 8, pa(OUTPUT));
+        set(INPUT + 4, 3);
+        set(INPUT + 32, (speed << 20) | (1 << 27));
+        set(INPUT + 36, id << 16);
+        set(INPUT + 68, (3 << 1) | (4 << 3) | (mps << 16));
+        set64(INPUT + 72, pa(CTRL) | 1);
+        set(INPUT + 80, 8);
+        self.command(11, pa(INPUT), self.slot)?;
+        self.setup(0x0680, 0x100, 0, 18)?;
+        log(b"device", d32(DESC + 8) as u64);
+        self.setup(0x0680, 0x200, 0, 9)?;
+        let total = (d32(DESC) >> 16) as usize;
+        if !(9..=1024).contains(&total) {
+            return None;
+        }
+        self.setup(0x0680, 0x200, 0, total as u16)?;
+        let mut buf = [0u8; 1024];
+        sync();
+        for (i, b) in buf[..total].iter_mut().enumerate() {
+            *b = unsafe { ptr(DESC + i).read_volatile() };
+        }
+        let Some(endpoint) = hid::endpoint(&buf[..total]) else {
+            // A mouse or camera can enumerate first. Do not leave a slot or
+            // context live while reusing its storage for the next device.
+            self.command(10, 0, self.slot)?;
+            set64(self.slot as usize * 8, 0);
+            self.slot = 0;
+            return None;
+        };
+        self.dci = u32::from(endpoint.number) * 2 + 1;
+        let max = u32::from(endpoint.max_packet);
+        let interval = if speed >= 3 {
+            u32::from(endpoint.interval.min(16) - 1)
+        } else {
+            (endpoint.interval.ilog2() + 3).min(10)
+        };
+        let slot = d32(OUTPUT);
+        set(INPUT + 4, 1 | (1 << self.dci));
+        set(INPUT + 32, (slot & 0x07ff_ffff) | (self.dci << 27));
+        set(INPUT + 36, d32(OUTPUT + 4));
+        set(INPUT + 40, 0);
+        set(INPUT + 44, 0);
+        let c = INPUT + (1 + self.dci as usize) * 32;
+        set(c, interval << 16);
+        set(c + 4, (max << 16) | (7 << 3) | (3 << 1));
+        set64(c + 8, pa(INTR) | 1);
+        set(c + 16, (max << 16) | 8);
+        self.command(12, pa(INPUT), self.slot)?;
+        self.setup(0x0900, u16::from(endpoint.config), 0, 0)?;
+        self.setup(0x0b21, 0, u16::from(endpoint.interface), 0)?;
+        for index in 0..REPORTS {
+            self.enqueue_report(index);
+        }
+        wr(DB + self.slot as usize * 4, self.dci);
+        Some(())
+    }
+
+    pub fn open() -> Option<Self> {
+        if !READY.swap(false, Ordering::AcqRel) || !hal::alt_board() {
+            return None;
+        }
+        // EFI drops PCI memory decoding and bus mastering at ExitBootServices.
+        // Re-check device/class/BAR in the admitted ECAM function before touching
+        // MMIO. Write only PCI_COMMAND, not the adjacent W1C status bits.
+        let pci = (VA + 0x0231_8000) as *mut u32;
+        // SAFETY: the EFI capability admits exactly this mapped ECAM function.
+        let saved_command = unsafe {
+            let id = pci.read_volatile();
+            log(b"pcidev", id as u64);
+            if id != 0x01941033
+                || pci.add(2).read_volatile() >> 8 != 0x0c0330
+                || pci.add(4).read_volatile() != BAR as u32
+            {
+                return None;
+            }
+            let command = pci.add(1).cast::<u16>();
+            let old = command.read_volatile();
+            log(b"cmd", old as u64);
+            command.write_volatile(old | 6);
+            sync();
+            if command.read_volatile() & 6 != 6 {
+                command.write_volatile(old);
+                sync();
+                return None;
+            }
+            old
+        };
+        let mut k = Self {
+            cmd: Ring::new(CMD),
+            control: Ring::new(CTRL),
+            intr: Ring::new(INTR),
+            event: 0,
+            ec: 1,
+            slot: 0,
+            dci: 0,
+            keys: hid::Keys::default(),
+            pending: [0; REPORTS],
+            oldest: 0,
+            active: false,
+            saved_command,
+        };
+        log(b"cap", rd(0) as u64);
+        if rd(0) & 255 != OP as u32
+            || rd(0x14) != DB as u32
+            || rd(0x18) != 0x560
+            || rd(0x10) & 4 != 0
+            || rd(8) >> 21 != 0
+        {
+            return None;
+        }
+        k.active = true;
+        wait(OP + 4, 1 << 11, 0)?;
+        wr(OP, 0);
+        wait(OP + 4, 1, 1)?;
+        wr(OP, 2);
+        wait(OP, 2, 0)?;
+        wait(OP + 4, 1 << 11, 0)?;
+        if rd(OP + 8) & 1 == 0 {
+            return None;
+        }
+        wr(OP + 56, (rd(4) & 255).min(32));
+        w64(OP + 48, pa(0));
+        w64(OP + 24, pa(CMD) | 1);
+        set64(ERST, pa(ER));
+        set(ERST + 8, 256);
+        sync();
+        wr(IR + 8, 1);
+        w64(IR + 24, pa(ER));
+        w64(IR + 16, pa(ERST));
+        wr(OP, 1);
+        wait(OP + 4, 1, 0)?;
+        // Scan at most the first 16 root ports. Stop on a controller error;
+        // skip devices only after their slot was successfully disabled.
+        let n = (rd(4) >> 24).min(16);
+        for id in 1..=n {
+            if rd(OP + 0x400 + (id as usize - 1) * 16) & 1 == 0 {
+                continue;
+            }
+            for off in (INPUT..REPORT + 4096).step_by(4) {
+                set(off, 0);
+            }
+            k.control = Ring::new(CTRL);
+            if k.port(id).is_some() {
+                hal::uart_puts(b"xhci: HID console ready\n");
+                return Some(k);
+            }
+            if k.slot != 0 {
+                break;
+            }
+        }
+        None
+    }
+    // No early-return path may leave our DMA engine running without a consumer.
+    fn quiesce(&mut self) {
+        if self.active {
+            wr(OP, 0);
+            let _ = wait(OP + 4, 1, 1);
+            self.active = false;
+        }
+        // SAFETY: same function, mapped until shutdown. Only restore PCI_COMMAND.
+        unsafe { ((VA + 0x0231_8004) as *mut u16).write_volatile(self.saved_command) };
+        sync();
+    }
+    pub fn poll(&mut self, dst: &mut [u8]) -> usize {
+        if !self.active || dst.is_empty() {
+            return 0;
+        }
+        let mut n = 0;
+        let mut rearmed = false;
+        for _ in 0..REPORTS {
+            if dst.len() - n < 18 {
+                break;
+            }
+            let Some(e) = self.dequeue() else { break };
+            if e.ty() != 32 {
+                continue;
+            }
+            if e.c >> 24 != self.slot
+                || (e.c >> 16) & 31 != self.dci
+                || e.p != self.pending[self.oldest]
+                || e.code() != 1
+                || e.s & 0x00ff_ffff != 0
+            {
+                self.quiesce();
+                log(b"poll status", e.code() as u64);
+                break;
+            }
+            sync();
+            let mut report = [0u8; 8];
+            for (i, b) in report.iter_mut().enumerate() {
+                *b = unsafe { ptr(REPORT + self.oldest * REPORT_STRIDE + i).read_volatile() };
+            }
+            n += self.keys.decode(report, &mut dst[n..]);
+            self.enqueue_report(self.oldest);
+            self.oldest = (self.oldest + 1) % REPORTS;
+            rearmed = true;
+        }
+        if rearmed && self.active {
+            wr(DB + self.slot as usize * 4, self.dci);
+        }
+        n
+    }
+}
+
+impl Drop for Keyboard {
+    fn drop(&mut self) {
+        self.quiesce();
+    }
+}

@@ -37,9 +37,11 @@ Download from [Releases](https://github.com/miuiadmin/BerryOS/releases). For `ma
 
 Run `just image-gpt` to build both ARM64 disks under `out/gpt/`. They share a kernel and BerryBoot, with GPT, a FAT32 EFI system partition and 512-byte logical sectors. The Shell rootfs selects interactive startup with `etc/berry-variant`; no host `noktest` or `demo-face` flags are required. `just smoke-gpt` checks the Shell disk with and without graphics and the full image under AAVMF. Earlier tags keep their original disk layout.
 
-On Parallels Desktop 27 (Apple Silicon, 1 CPU, 1 GiB), a development Shell disk displayed the live `bsh>` console in the VM window and ran commands over a duplex serial connection. Window USB keyboard input and desktop support are not verified.
+On Parallels Desktop 27 (Apple Silicon, 1 CPU, 1 GiB), the published beta.4 Shell disk displayed the live `bsh>` console in the VM window and ran commands over a duplex serial connection. This tag does not include window USB input or desktop support on this layout.
 
 Use the same architecture-specific raw disk as the source for each hypervisor. If a hypervisor requires a different container, convert it locally with `just export-vm-images <image.img>`; conversion neither changes the guest architecture nor proves boot compatibility. VMware and VirtualBox window keyboard acceptance remains unverified: each must boot the same guest build to visible `bsh>` and execute a command using the window keyboard, without serial injection.
+
+**Window keyboard test (source builds after beta.4):** on the supported ARM64 ACPI layout, the Shell uses a direct USB HID boot keyboard and a linear GOP console. With Parallels Desktop 27 on Apple Silicon and its CLI installed, run `python3 tools/smoke-arm64-window.py out/gpt/berryos-shell.img` after `just image-gpt`. The test uses a disposable one-CPU, 1 GiB VM, checks disk identity, types commands via virtual key events, and records output to a file (no serial input). Use `--no-serial` for a manual screenshot-only check. The driver supports a single root-port boot keyboard on the tested PCI controller, not arbitrary USB controllers or hubs. The published beta.4 disk predates this driver.
 
 ## Quick start
 
