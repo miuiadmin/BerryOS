@@ -23,6 +23,8 @@
 #       tools/export_vm_images.sh --selftest
 set -euo pipefail
 
+echo "export: script start (bash ${BASH_VERSION})" >&2
+
 # 诊断（临时）：CI 面 0.16 秒静默 rc=1 的定位陷阱——任何命令带 set -e 失败即
 # 先打行号再退出，红点必留下行号证据。
 trap 'echo "export: ERR at line ${LINENO} (rc=${?})" >&2' ERR

@@ -2614,7 +2614,7 @@ test-host: check-contributor-links
     # 合成小盘端到端导出三格式，转回 raw 与源盘逐字节等（容器无损），
     # vmx 键面与 ovf 结构核验。改 tools/export_vm_images.sh 必跑。
     # 环境面：qemu-img（hosted-ci-setup 的 qemu 配方自带；本地 brew qemu）。
-    bash tools/export_vm_images.sh --selftest
+    bash -x tools/export_vm_images.sh --selftest
     # 显示适配与设计令牌底座第三步接线：设计令牌对拍门自检——tools/design_tokens.toml
     # 与生成件 user/berry-ui/src/tokens.rs 的对拍（--check 挂 CI 重道账本步）此前零
     # 自检。四腿（解析出件与确定性渲染 / 四类 schema 拒：别名、行高、层级单调、
