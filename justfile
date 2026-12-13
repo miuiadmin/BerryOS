@@ -1989,6 +1989,7 @@ test-host: check-contributor-links
     # 门禁自身坏静默劣化（ksproto 未接线判例同族）。改 berry_assemble.py /
     # rootfs-manifest.toml / abi.toml 平台 level 联动面必跑。
     python3 tools/berry_assemble.py --selftest
+    python3 tools/test-product-image-dispatch.py
     # V-0a 刀 1：berry-efi（EFI 结构最小面——偏移/尺寸/签名/UTF-16 编码
     # host 钉板）+ elf2pe 自检（合成 ELF 全链转换钉板 + 未知重定位型负样本）
     # + mkfat --selftest（--put 引导盘构造面：链回读/嵌套目录/负样本——此前
@@ -3147,14 +3148,15 @@ image-product product:
     plan_dir=$(mktemp -d "$product_dir/.plan.XXXXXXXX")
     trap 'rm -rf "$plan_dir"' EXIT
     python3 tools/berry_assemble.py --product "$product" --out-dir "$plan_dir"
-    # 刀3 收官半：form → 变体实产链（resolved-plan 是合同，本段是消费）
-    #   server（无头）→ server-headless 变体 rootfs + mkimage → 每产品独立产物目录
-    #   pc（rich 基线）→ 现役 just image 链（同产物面）
+    # 计划保留形态原值，实产分派使用归一化后的形态。
+    #   server-headless（历史 server）→ 独立的无头 rootfs 与镜像
+    #   desktop（历史 pc）→ 现役 just image 链
     FORM=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["product"]["form"])' "$plan_dir/resolved-plan.json")
     SIZE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["storage"]["image_size_mib"])' "$plan_dir/resolved-plan.json")
+    ROUTE=$(PYTHONPATH=tools python3 -c 'import sys; from berry_assemble import normalize_form; print(normalize_form(sys.argv[1]))' "$FORM")
     echo "image-product: form=$FORM size=${SIZE}MiB"
-    case "$FORM" in
-      server)
+    case "$ROUTE" in
+      server-headless)
         just build build-boot
         just build-user-server-headless
         test -f "{{KERNEL}}" || { echo "kernel ELF 缺失（{{KERNEL}}）——先 just build"; exit 1; }
@@ -3177,12 +3179,12 @@ image-product product:
         mv "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
         echo "image-product: out/products/$product/berryos-$product.img（$(du -h out/products/$product/berryos-$product.img | cut -f1)）"
         ;;
-      pc)
+      desktop)
         mv "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
         just image
         ;;
       *)
-        echo "image-product: form=$FORM 实产链未接线（现役 server|pc——v4 刀3 后继扩 tablet/watch）"
+        echo "image-product: form=$FORM 实产链未接线（现役 server-headless / desktop）"
         exit 1
         ;;
     esac
