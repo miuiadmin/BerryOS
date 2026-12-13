@@ -386,7 +386,11 @@ fn submit_policy4(
         gen_echo,
         auth
     );
-    if !quiet || st != 0 || bd != 0 || echo != 0 {
+    // C0/C1 platforms intentionally expose read-only policy status. In quiet
+    // mode do not interrupt the first prompt for that expected outcome; a
+    // missing capability fails STATUS too, so it still produces a diagnostic.
+    let read_only = st == 0 && echo == 0 && bd == berry_sys::BERRY_ERR_ACCESS_DENIED;
+    if !quiet || (!read_only && (st != 0 || bd != 0 || echo != 0)) {
         line.flush(console);
     }
     gen_echo

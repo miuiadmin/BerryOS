@@ -37,9 +37,11 @@ BerryOS **按来宾架构与系统形态发布通用 raw `.img` 原盘**，不�
 
 在源码树运行 `just image-gpt`，可在 `out/gpt/` 一次生成两张 ARM64 原盘。两者共用内核和 BerryBoot，使用 GPT、FAT32 EFI 系统分区和 512 字节逻辑扇区。Shell 版由根卷中的 `etc/berry-variant` 选择交互模式，无需在宿主设置 `noktest` 或 `demo-face`。`just smoke-gpt` 在 AAVMF 上检查两种 Shell 拓扑和完整版。早期标签仍使用各自原有的盘格式。
 
-Parallels Desktop 27（Apple Silicon，单核、1 GiB）已用开发版 Shell 盘实测：窗口显示真实 `bsh>`，通过双向串口执行命令。窗口 USB 键盘尚未打通。该结果不代表桌面支持，也不代表其他虚拟机已通过验收。
+Parallels Desktop 27（Apple Silicon，单核、1 GiB）已用 beta.4 发布版 Shell 盘实测：窗口显示真实 `bsh>`，通过双向串口执行命令。该标签不含窗口 USB 键盘驱动。该结果不代表桌面支持，也不代表其他虚拟机已通过验收。
 
 不同虚拟机使用同一来宾架构的原盘。若某工具要求另一种容器，可用 `just export-vm-images <image.img>` 在本地转换；转换不改变来宾架构，也不是启动兼容证明。VMware、VirtualBox 要分别从同一来宾构建启动，在窗口直接看到 `bsh>`、用键盘执行命令并见到结果；串口注入不算通过。
+
+**窗口键盘测试（beta.4 之后的源码构建）：** 在已适配的 ARM64 ACPI 硬件布局上，Shell 可通过直连 USB HID 启动键盘和线性 GOP 控制台交互。在 Apple Silicon 安装 Parallels Desktop 27 及其命令行工具后，运行 `just image-gpt`，再执行 `python3 tools/smoke-arm64-window.py out/gpt/berryos-shell.img`。脚本新建单核、1 GiB 的临时虚拟机，核对原盘摘要，经虚拟键盘键入命令，串口只输出到文件。加 `--no-serial` 只抓屏，需人工确认。驱动当前只覆盖实测 PCI 控制器上直连的一个启动键盘，不涵盖任意 USB 控制器或集线器。已发布的 beta.4 原盘早于该驱动。
 
 ## 快速上手
 
