@@ -25,15 +25,16 @@ BerryOS 用同一套微内核面向手表、手机、平板、电脑和无头服
 
 ## 启动镜像
 
-BerryOS **按来宾架构与系统形态发布通用 raw `.img` 原盘**，不按虚拟化软件分别打包。[Release 工作流](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml)在 QEMU／AAVMF EFI 实靴两种 AArch64 镜像，并在 QEMU／OVMF 实靴 x86_64 EFI 诊断盘：
+BerryOS **按来宾架构与系统形态发布通用 raw `.img` 原盘**，不按虚拟化软件分别打包。[Release 工作流](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml)在 QEMU／AAVMF EFI 实靴两种 AArch64 镜像，并在 QEMU／OVMF 实靴 x86_64 EFI 诊断盘与预览盘：
 
 | 来宾架构 | raw 原盘 | 已验启动行为 |
 | --- | --- | --- |
 | AArch64（ARM64） | `berryos.img` — 完整版 | EFI 引导冒烟；镜像含 GUI 组件 |
 | AArch64（ARM64） | `berryos-shell.img` — 纯 Shell | EFI 直接进入串口 `bsh`；CI 执行命令并检查 GUI 组件缺席 |
 | x86_64 | `berryos-x86_64.img` — EFI bring-up 盘 | OVMF 经商品 UEFI 固件自举 `berrydump` 诊断链（串口上报 q35 设备事实）；x86_64 产品 shell 是 x86 EFI 线的在途收敛目标 |
+| x86_64 | `berryos-x86_64-shell-preview.img` — GPT 预览 | QEMU 分别验证无 COM1 的 SATA/GOP/PS2 和无显卡的 USB/串口，进入 `mini>` 并运行两个指定前台程序。不是产品 `bsh`，也不是 beta.5 附件。 |
 
-从 [Release 页](https://github.com/miuiadmin/BerryOS/releases)下载；`main` 的 `berryos-image`、历史产物键 `berryos-shell-vm` 与 `berryos-x86-vm` 也保留原盘和回执。已发布标签附件保留原样。
+从 [Release 页](https://github.com/miuiadmin/BerryOS/releases)下载；`main` 的 `berryos-image`、历史产物键 `berryos-shell-vm` 、`berryos-x86-vm` 与 `berryos-x86-shell-preview` 也保留原盘和回执。已发布标签附件保留原样。
 
 在源码树运行 `just image-gpt`，可在 `out/gpt/` 一次生成两张 ARM64 原盘。两者共用内核和 BerryBoot，使用 GPT、FAT32 EFI 系统分区和 512 字节逻辑扇区。Shell 版由根卷中的 `etc/berry-variant` 选择交互模式，无需在宿主设置 `noktest` 或 `demo-face`。`just smoke-gpt` 在 AAVMF 上检查两种 Shell 拓扑和完整版。早期标签仍使用各自原有的盘格式。
 

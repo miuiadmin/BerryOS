@@ -25,15 +25,16 @@ At its core is **Meihe (莓核)**. Scheduling, memory, IPC, and capability enfor
 
 ## Boot images
 
-BerryOS releases bootable **raw `.img` disks by guest architecture and system variant**, not by hypervisor. The [Release workflow](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml) builds and boots the two AArch64 images in QEMU with AAVMF EFI and the x86_64 EFI disk in QEMU with OVMF:
+BerryOS releases bootable **raw `.img` disks by guest architecture and system variant**, not by hypervisor. The [Release workflow](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml) builds and boots the two AArch64 images in QEMU with AAVMF EFI and the x86_64 EFI diagnostic and preview disks in QEMU with OVMF:
 
 | Guest architecture | Raw image | Verified boot behavior |
 | --- | --- | --- |
 | AArch64 (ARM64) | `berryos.img` — full build | EFI boot smoke; the image includes GUI components |
 | AArch64 (ARM64) | `berryos-shell.img` — Shell only | EFI boots straight to serial `bsh`; CI executes commands and checks that GUI components are absent |
 | x86_64 | `berryos-x86_64.img` — EFI bring-up disk | OVMF boots the `berrydump` diagnostic chain through commodity UEFI firmware (q35 device facts over serial); the product shell on x86_64 is the in-flight convergence target of the x86 EFI line |
+| x86_64 | `berryos-x86_64-shell-preview.img` — GPT preview | `mini>` with two pinned foreground programs, tested in QEMU over SATA/GOP/PS2 without COM1 and USB/serial without VGA. Not the product `bsh` or a beta.5 asset. |
 
-Download from [Releases](https://github.com/miuiadmin/BerryOS/releases). For `main` builds, `berryos-image`, the historical `berryos-shell-vm`, and `berryos-x86-vm` artifact keys contain the raw disks and their receipts. Existing tagged assets stay as published.
+Download from [Releases](https://github.com/miuiadmin/BerryOS/releases). For `main` builds, `berryos-image`, the historical `berryos-shell-vm`, `berryos-x86-vm`, and `berryos-x86-shell-preview` artifact keys contain the raw disks and their receipts. Existing tagged assets stay as published.
 
 Run `just image-gpt` to build both ARM64 disks under `out/gpt/`. They share a kernel and BerryBoot, with GPT, a FAT32 EFI system partition and 512-byte logical sectors. The Shell rootfs selects interactive startup with `etc/berry-variant`; no host `noktest` or `demo-face` flags are required. `just smoke-gpt` checks the Shell disk with and without graphics and the full image under AAVMF. Earlier tags keep their original disk layout.
 
