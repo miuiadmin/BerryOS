@@ -485,12 +485,14 @@ build-user-cli: build-user
     ROOT_ABS=$(pwd)
     HOST_TRIPLE="{{host}}"
     python3 tools/rootfs_variant.py cli --out out/rootfs-cli-manifest.toml
+    # The on-disk variant, not a VM-specific command line, selects interactive startup.
+    printf 'shell\n' > out/rootfs-cli.variant
     CARGO_TARGET_DIR="$ROOT_ABS/tools/mkcpio/cargo-target" \
         cargo build --release --manifest-path "$ROOT_ABS/tools/mkcpio/Cargo.toml" \
         --target "$HOST_TRIPLE"
     cd user
     "$ROOT_ABS/tools/mkcpio/cargo-target/$HOST_TRIPLE/release/mkcpio" ../rootfs-cli.cpio \
-        --manifest ../out/rootfs-cli-manifest.toml \
+        --manifest ../out/rootfs-cli-manifest.toml etc/berry-variant=../out/rootfs-cli.variant \
         --split 32
     python3 ../tools/tlsscan.py --check ../rootfs-cli.cpio
 
