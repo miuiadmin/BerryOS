@@ -2848,6 +2848,22 @@ image-berrydump-x86:
         --put "$stage/STAGE.ELF:/STAGE.ELF"
     mv "$stage/berrydump-x86_64.img" out/berrydump-x86_64.img
 
+# 独立于诊断工具与产品发行的真实 x86 内核交接验证盘。
+image-x86-kernel-probe: build-x86
+    #!/bin/sh
+    set -eu
+    mkdir -p out
+    target="$PWD/target-berryboot-x86-probe"
+    CARGO_TARGET_DIR="$target" cargo build --locked --release \
+        --manifest-path bootloader/berrydump/Cargo.toml --target x86_64-unknown-uefi \
+        --features x86-handoff --bin berrydump-x86
+    stage=$(mktemp -d out/.x86-kernel-probe.XXXXXXXX)
+    trap 'rm -rf "$stage"' EXIT
+    python3 tools/mkfat.py "$stage/berryos-x86-kernel-probe.img" \
+        --put "$target/x86_64-unknown-uefi/release/berrydump-x86.efi:/EFI/BOOT/BOOTX64.EFI" \
+        --put "{{X86_KERNEL}}:/KERNEL.ELF"
+    mv "$stage/berryos-x86-kernel-probe.img" out/berryos-x86-kernel-probe.img
+
 # S-2b 副核参与冒烟——十一相（`docs/SMP-S2实施设计草案-v1.0.md` §5.1 起源双相，
 # 相 3-8 = S-3b/S-4/S-5b/S-5c 逐相增扩，相 9-10 = 九刀遗漏审计清偿增扩，相 11 =
 # 回收排水刀增扩）：
