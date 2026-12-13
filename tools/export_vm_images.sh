@@ -161,7 +161,7 @@ EOF
 # ---------- 主导出流程 ----------
 do_export() {
   local src=$1 out=$2 name=${3:-berryos}
-  [ -f "$src" ] || { echo "export: FAIL——源镜像不存在：$src" >&2; exit 1; }
+  [ -f "$src" ] || { echo "export: FAIL——源镜像不存在：${src}" >&2; return 1; }
   mkdir -p "$out"
   local bytes vmdk vdi qcow2 vmx ovf mf
   bytes=$(stat -f %z "$src" 2>/dev/null || stat -c %s "$src")
@@ -180,7 +180,7 @@ do_export() {
   # VM 模板（同目录引用）。
   emit_vmx "$vmx" "$name.vmdk" "$name-serial.log" "BerryOS ($name)"
   emit_ovf "$ovf" "$name" "$vmdk" "$bytes" "$(stat -f %z "$vmdk" 2>/dev/null || stat -c %s "$vmdk")"
-  python3 - "$vmx" "$ovf" <<'PYX' || exit 1
+  python3 - "$vmx" "$ovf" <<'PYX' || return 1
 import sys, xml.etree.ElementTree as ET
 vmx, ovf = sys.argv[1], sys.argv[2]
 # vmx 键面核验：EFI + 挂盘 + 串口三键必须在席。
@@ -213,7 +213,7 @@ selftest() {
   done
   local SELF_T
   SELF_T=$(mktemp -d "${TMPDIR:-/tmp}/berryos-export-selftest.XXXXXX")
-  trap 'rm -rf "${SELF_T:-}"' EXIT
+  trap 'rc=$?; if [ -n "${SELF_T:-}" ] && [ -f "${SELF_T}/export.log" ] && [ "$rc" -ne 0 ]; then echo "---- export.log（失败现场）----" >&2; cat "${SELF_T}/export.log" >&2; fi; rm -rf "${SELF_T:-}"' EXIT
   # 合成源盘：1MiB，MBR 签名 + 尾部特征字节（转换必须原样带到每种格式）。
   python3 - "$SELF_T/src.img" <<'PYM'
 import sys
