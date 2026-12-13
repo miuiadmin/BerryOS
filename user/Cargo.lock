@@ -412,6 +412,7 @@ dependencies = [
 name = "berry-ui"
 version = "0.2.0"
 dependencies = [
+ "berry-a11y",
  "berry-gfx",
  "berry-guiproto",
  "berry-text",
