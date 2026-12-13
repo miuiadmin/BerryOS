@@ -45,17 +45,19 @@ class ReceiptTest(unittest.TestCase):
                                        b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok")
         userspace = b"X86 EFI CPL3 ok n=128 irq=off"
         rootfs = b"X86 EFI rootfs probe loaded"
+        pages = b"X86 EFI user pages RX+RW-NX ok"
         answers = (b"x86-probe> commands: echo help exit", b"x86-probe> test123",
                    b"x86-probe> unknown command", b"x86-probe> bye")
-        self.assertTrue(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, *answers, userspace)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, answers[0], b"x86-probe> wrong", *answers[2:], userspace)))
+        self.assertTrue(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, pages, *answers, userspace)))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, *answers, userspace)))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, pages, answers[0], b"x86-probe> wrong", *answers[2:], userspace)))
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, userspace)))
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel)))
         self.assertFalse(HANDOFF(serial(staged, ebs, kernel)))
         self.assertFalse(HANDOFF(serial(staged, kernel)))
         self.assertFalse(HANDOFF(serial(staged, kernel, ebs)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, b"BdsDxe: starting Boot0002", kernel, rootfs, *answers, userspace)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, *answers, userspace)[:-2]))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, b"BdsDxe: starting Boot0002", kernel, rootfs, pages, *answers, userspace)))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, pages, *answers, userspace)[:-2]))
         self.assertFalse(HANDOFF(serial(VOLUME_OK, *FACTS)))
 
     def test_window_rejects_sparse_white_pixels(self):
