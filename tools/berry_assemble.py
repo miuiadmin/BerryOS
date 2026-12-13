@@ -2571,6 +2571,47 @@ min_ram_mib = 128
                 "resolve 正例（headless：server/t6/零 GUI preset）")
         except Reject as e:
             leg(False, f"resolve headless 被拒：{e}")
+        # Real R11s registry bytes, with no prebuilt kernel or firmware in the
+        # isolated repo. This covers static planning, not image assembly/boot.
+        r11s = "qcom-sdm660-r11s-phone"
+        recipe = Path("products") / r11s / "product.toml"
+        r11s_repo = Path(td) / "r11s-registry"
+        for source in (recipe, Path("profiles/t3.toml"), Path("tools/boards/qcom-sdm660-r11s.toml")):
+            destination = r11s_repo / source
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(source.read_bytes())
+        try:
+            first = Path(do_product(r11s, str(r11s_repo / "first"), str(r11s_repo))).read_bytes()
+            second = Path(do_product(r11s, str(r11s_repo / "second"), str(r11s_repo))).read_bytes()
+            plan = _json.loads(first)
+            leg(first == second, "R11s 真实三层配方同输入同计划")
+            leg(plan["product"] == {"name": "berryos-r11s-phone", "vendor": "berryos",
+                "board": "qcom-sdm660-r11s", "form": "phone", "profile": "t3"}
+                and plan["platform"] == {"arch": "aarch64", "feature_level": "rich",
+                                         "build_type": "userdebug", "sideload": False},
+                "R11s 手机产品引用与平台声明")
+            leg(plan["board"] == {"id": "qcom-sdm660-r11s", "soc": "qcom-sdm660", "arch": "aarch64",
+                                  "boot": {"format": "android-aboot-img"}, "memory": {"ram_default_mib": 4096}},
+                "R11s 板级 Android 启动声明，不等同真机")
+            leg(plan["tier"] == {"tier": "t3", "cpu": {"sched_mode": "balanced", "uclamp_min": 0, "uclamp_max": 1024},
+                                 "memory": {"reserve_mib": 48, "cache_app_mib": 48, "cache_glyph_mib": 16},
+                                 "compute": {"render_backend": "soft"}, "power": {"battery": "large"},
+                                 "display": {"refresh_hz_cap": 60, "render_scale": "1.0"},
+                                 "effects": {"animator_scale_pm": 500, "window_scale_pm": 500,
+                                             "activity_scale_pm": 500, "snapshot_max_bytes": 0}},
+                "R11s 真实 T3 六轴计划，不使用 GPU 或刷新率运行时推断")
+            leg(plan["kernel"] == {"name": "KERNEL.ELF", "sha": "0" * 64,
+                                   "measured": False, "measured_sha": None}
+                and plan["storage"]["image_size_mib"] == 128,
+                "R11s 只声明原盘计划与占位锚，不伪造度量")
+        except (Reject, OSError, ValueError, KeyError) as exc:
+            leg(False, f"R11s 真实三层配方计划失败：{exc}")
+        selected = r11s_repo / recipe
+        raw = selected.read_bytes()
+        selected.write_bytes(raw.replace(b'arch = "aarch64"', b'arch = "x86_64"', 1))
+        leg_reject("R11s 合法架构值错配", "跨层 arch 不符",
+                   lambda: do_product(r11s, str(r11s_repo / "wrong"), str(r11s_repo)))
+        leg(not (r11s_repo / "wrong/resolved-plan.json").exists(), "R11s 架构错配无计划产出")
         leg_reject("未知产品", "未知产品",
                    lambda: resolve_product("no-such", "."))
         # 夹具仓（tempdir）：注册表严格面 + 引用缺件 + 跨层不符
