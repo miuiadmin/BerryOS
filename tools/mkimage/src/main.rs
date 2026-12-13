@@ -6,7 +6,7 @@
 //! 用法：mkimage <out.img> --efi <EFI> --hello <hello.txt> --kernel <elf>
 //!             --initrd <rootfs.cpio> [--size-mib N] [--key-hash <64hex>]
 //!             [--source-instance <dir>] [--sign-key <sk> --trust-pk <pk>]
-//!             [--manifest-name <name>]
+//!             [--manifest-name <name>] [--gpt]
 //! 自检：mkimage --selftest（走 cargo test，tools/mkimage——纯面全在 lib
 //!       + tests/selftest.rs 挂 test-host，bin 面只做分发）。
 
@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 fn usage_fail(msg: &str) -> ExitCode {
     eprintln!("mkimage: {msg}");
-    eprintln!("用法：mkimage <out.img> --efi <BERRYBOOT.EFI> --hello <hello.txt> --kernel <kernel.elf> --initrd <rootfs.cpio> [--size-mib N] [--key-hash <64hex>] [--source-instance <dir>] [--sign-key <sk> --trust-pk <pk>] [--manifest-name <name>]");
+    eprintln!("用法：mkimage <out.img> --efi <BERRYBOOT.EFI> --hello <hello.txt> --kernel <kernel.elf> --initrd <rootfs.cpio> [--size-mib N] [--key-hash <64hex>] [--source-instance <dir>] [--sign-key <sk> --trust-pk <pk>] [--manifest-name <name>] [--gpt]");
     ExitCode::from(2)
 }
 
@@ -103,6 +103,7 @@ fn main() -> ExitCode {
     let mut kernel: Option<&str> = None;
     let mut initrd: Option<&str> = None;
     let mut size_mib = mkimage::DEFAULT_SIZE_MIB;
+    let mut gpt = false;
     let mut key_hash: Option<String> = None;
     let mut source_instance: Option<&str> = None;
     let mut sign_key: Option<&str> = None;
@@ -124,6 +125,7 @@ fn main() -> ExitCode {
     }
     while i < args.len() {
         match args[i].as_str() {
+            "--gpt" => gpt = true,
             "--efi" => match need("--efi", &args, &mut i) {
                 Ok(v) => efi = Some(v),
                 Err(e) => return usage_fail(&e),
@@ -324,7 +326,12 @@ fn main() -> ExitCode {
         }
     }
 
-    let (img, geo) = match mkimage::build_image(&puts, size_mib) {
+    let (layout, result) = if gpt {
+        ("gpt+fat32+keymeta, +1MiB GPT tail", mkimage::build_gpt_image(&puts, size_mib))
+    } else {
+        ("mbr+fat16+keymeta", mkimage::build_image(&puts, size_mib))
+    };
+    let (img, geo) = match result {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{e}");
@@ -358,7 +365,7 @@ fn main() -> ExitCode {
     let meta_lba = mkimage::PART_LBA + vol_sectors;
     let si_note = source_instance.map(|s| format!(" source_instance={s}")).unwrap_or_default();
     println!(
-        "mkimage: ok {out} {}B (mbr+fat16+keymeta, {size_mib}+16MiB) part=lba{}+{}s \
+        "mkimage: ok {out} {}B ({layout}, {size_mib}+16MiB) part=lba{}+{}s \
          meta=lba{}+{}s clusters={} used={} fat={}x{} spc={} files={} bytes={}{}",
         img.len(),
         mkimage::PART_LBA,
