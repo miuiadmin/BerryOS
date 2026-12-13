@@ -388,6 +388,8 @@ python3 tools/release_lock.py --verify "$LOCK" \
 
 **选定板表的发行声明验收**：用 `python3 tools/board_check.py "$BOARD_TOML" --release-lock "$LOCK"` 联合检查一份板表和一份 schema 1 锁。板号、板修、SoC、架构、入口 EL、SMMU 声明必须一致；实际平台 level 必须落在双方约束内。以选定板表为依据核验时，锁的声明等级不得高于该板表的 `support_level`；允许较低的声明，不继承任何证据。SMMU 披露文本各自执行现有规则，不按字符串等值。
 
+同一命令追加 `--product-manifest "$PRODUCT_TOML"`，核对所选配方的原始 SHA-256、产品名称及厂商，并核对引用板号、架构和构建类型。形态仍由 `product.form` 声明；锁的 `verification.form_factor` 不参与选形。此检查只绑定产品清单与锁的声明，不替代四份输入对账、厂商二进制验证或真机 Bring-up。
+
 该入口只检查声明，不能替代固件或制品字节核对、签名和实机回执。R11s 的现有板表仅声明 L1；联合检查通过不会证明该具体组合已做依赖闭环、冷启动或恢复演练。
 
 ---

@@ -214,6 +214,7 @@ berry semantic-snapshot --input generated.p0 --expect tools/berry/tests/fixtures
 
 `author.json` 是输入，`golden.json` 是独立验收基准；复跑时不从刚生成的报告自动更新金样。此验收链只证明宿主字节回放，不把记录上的动作位当作在线输入回执。
 
+=======
 ## 环境变量
 
 | 变量 | 作用 |
