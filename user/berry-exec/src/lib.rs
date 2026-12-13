@@ -731,6 +731,28 @@ impl SpawnOpts {
     }
 }
 
+/// Install all requested words before mapping the image or moving any gifts.
+/// A partially restricted child must be discarded, never retried without a mask.
+fn restrict_fresh_child(
+    hp: Handle,
+    hv: Handle,
+    mask: Option<[u64; 4]>,
+    mut pledge: impl FnMut(Handle, u32, u64, u64) -> Status,
+    mut close: impl FnMut(Handle) -> Status,
+) -> Result<(), ()> {
+    if let Some(words) = mask {
+        for (op, word) in words.into_iter().enumerate() {
+            if pledge(hp, op as u32, word, 0) != 0 {
+                // At this point only the new VMAR and Process belong to us.
+                let _ = close(hv);
+                let _ = close(hp);
+                return Err(());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 开机角色授予的决策核（开机双模式契约 §6.2；宿主可测——系统调用面由调用方
 /// 经闭包注入，本函数不碰 `svc`）：
 /// - `requested` 为假 → 返 `None`，**不调** `grant`（现行为零漂——零新系统调用）；
@@ -882,6 +904,11 @@ pub fn spawn_rootfs_elf_with(
     if s != 0 || hp == 0 || hv == 0 {
         trap();
     }
+    restrict_fresh_child(
+        hp, hv, opts.syscall_mask,
+        |h, op, word, reserved| berry_sys::berry_process_pledge(h, op, word, reserved),
+        |h| berry_handle_close(h),
+    )?;
     // —— 开机角色授予（开机双模式契约 §6.2；决策核 [`grant_boot_role`]）：
     //    process_create 成功之后、process_start 之前替调用方打一次
     //    `boot_event(hproc, 0, 0)`——仅 [`SpawnSpec::boot_role`] 为真的 spawn
@@ -890,11 +917,6 @@ pub fn spawn_rootfs_elf_with(
     //    已在表、零已建子面对象——后续任何 spawn_nomem_exit/Err 路整面回收，
     //    角色旗随 Process 对象同寿，无独立回滚面。
     let boot_role = grant_boot_role(*boot_role, hp, |h, id, arg| berry_boot_event(h, id, arg));
-    if let Some(mask) = opts.syscall_mask {
-        for (i, &word) in mask.iter().enumerate() {
-            let _ = berry_sys::berry_process_pledge(hp, i as u32, word, 0);
-        }
-    }
     // —— X-5 demand 装载（多窗 congruent 门 + 钩子在位才走；bsh 无钩子恒
     //    eager）：映像幅 [base, base+len) 按 `demand_plan_wins` 分解为升序
     //    三色窗——file 窗 = 本窗恒等映射 demand VMO（0x23 sv=rootfs,
@@ -2012,6 +2034,44 @@ mod tests {
         for st in [-13i32, -38, -22, 7] {
             let r = grant_boot_role(true, 9, |_h, _id, _arg| st);
             assert_eq!(r, Some(st), "码 {st} 须原样透传");
+        }
+    }
+
+    #[test]
+    fn requested_mask_is_all_or_nothing_before_start() {
+        let mask = [1, 2, u64::MAX, 0];
+        for failed in 0..4 {
+            for error in [-13, -38, 1] {
+                let mut calls = 0;
+                let mut closed = [0; 2];
+                let mut count = 0;
+                let result = restrict_fresh_child(11, 22, Some(mask), |h, op, word, reserved| {
+                    assert_eq!((h, op, word, reserved), (11, calls as u32, mask[calls], 0));
+                    calls += 1;
+                    if op == failed { error } else { 0 }
+                }, |h| {
+                    closed[count] = h;
+                    count += 1;
+                    -9 // A close error must not prevent closing the other handle.
+                });
+                assert_eq!(result, Err(()));
+                assert_eq!(calls, failed as usize + 1);
+                assert_eq!(closed, [22, 11]);
+            }
+        }
+    }
+
+    #[test]
+    fn successful_or_unrequested_mask_preserves_both_handles() {
+        for mask in [None, Some(standard_app_syscall_mask())] {
+            let mut calls = 0;
+            let result = restrict_fresh_child(11, 22, mask, |h, op, word, reserved| {
+                assert_eq!((h, op, word, reserved), (11, calls as u32, mask.unwrap()[calls], 0));
+                calls += 1;
+                0
+            }, |_| panic!("unexpected close"));
+            assert_eq!(result, Ok(()));
+            assert_eq!(calls, if mask.is_some() { 4 } else { 0 });
         }
     }
 
