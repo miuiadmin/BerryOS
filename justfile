@@ -2610,6 +2610,11 @@ test-host: check-contributor-links
     python3 tools/sdk_ledger.py --check
     python3 tools/sdk_ledger.py --selftest
     python3 tools/design_ledger.py --selftest
+    # 多平台镜像导出件自检（VMware/VirtualBox/QEMU 磁盘格式 + VM 模板）：
+    # 合成小盘端到端导出三格式，转回 raw 与源盘逐字节等（容器无损），
+    # vmx 键面与 ovf 结构核验。改 tools/export_vm_images.sh 必跑。
+    # 环境面：qemu-img（hosted-ci-setup 的 qemu 配方自带；本地 brew qemu）。
+    bash tools/export_vm_images.sh --selftest
     # 显示适配与设计令牌底座第三步接线：设计令牌对拍门自检——tools/design_tokens.toml
     # 与生成件 user/berry-ui/src/tokens.rs 的对拍（--check 挂 CI 重道账本步）此前零
     # 自检。四腿（解析出件与确定性渲染 / 四类 schema 拒：别名、行高、层级单调、
@@ -2823,6 +2828,21 @@ run-x86: build-x86
 # 「陈旧产物静默上线」同族）。
 smoke-x86: build-x86
     {{BASH}} tools/smoke-x86.sh "{{X86_KERNEL}}"
+
+# x86_64 UEFI 设备诊断盘；不是 BerryOS 内核或产品镜像。
+image-berrydump-x86:
+    #!/bin/sh
+    set -eu
+    mkdir -p out
+    target="$PWD/target-berrydump-x86"
+    CARGO_TARGET_DIR="$target" cargo build --locked --release \
+        --manifest-path bootloader/berrydump/Cargo.toml --target x86_64-unknown-uefi \
+        --features x86-efi --bin berrydump-x86
+    stage=$(mktemp -d out/.berrydump-x86.XXXXXXXX)
+    trap 'rm -rf "$stage"' EXIT
+    python3 tools/mkfat.py "$stage/berrydump-x86_64.img" \
+        --put "$target/x86_64-unknown-uefi/release/berrydump-x86.efi:/EFI/BOOT/BOOTX64.EFI"
+    mv "$stage/berrydump-x86_64.img" out/berrydump-x86_64.img
 
 # S-2b 副核参与冒烟——十一相（`docs/SMP-S2实施设计草案-v1.0.md` §5.1 起源双相，
 # 相 3-8 = S-3b/S-4/S-5b/S-5c 逐相增扩，相 9-10 = 九刀遗漏审计清偿增扩，相 11 =
@@ -3127,6 +3147,14 @@ image-cli: build build-boot build-user-cli
         --initrd rootfs-cli.cpio \
         --size-mib 64 \
         --manifest-name berryos-cli.manifest.txt
+
+# 多平台镜像导出：把整盘镜像（缺省纯 shell 的 berryos-cli.img）转成
+# VMware（vmdk + vmx）/VirtualBox（ovf + vdi 复用 vmdk）/QEMU（qcow2）
+# 三家可直接消费的形态，附 SHA256SUMS。转换零语义漂移（转回 raw 逐字节
+# 等，自检腿已证）；.vmx/.ovf 为引导性模板——VMware/VirtualBox 的设备面
+# 与 QEMU virt 不同，内核设备适配在路线图上（见 README 支持层级表）。
+export-vm-images image="out/berryos-cli.img" name="berryos-shell":
+    {{BASH}} tools/export_vm_images.sh "{{image}}" "out/vm" "{{name}}"
 
 # v4 设备分级 P0-2：产品配方单口（三层解析 → resolved-plan.json）。
 # products/<id>/product.toml × profiles/t<N>.toml × boards/<板>/board.toml

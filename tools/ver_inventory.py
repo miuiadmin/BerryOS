@@ -71,18 +71,39 @@ def inventory(commit):
             "cargo_packages": cargo, "app_manifests": apps}
 
 
+def resolve_revision(revision):
+    return git("rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}").decode().strip()
+
+
+def inventory_delta(before, after):
+    def changed(field):
+        old = {item["path"]: item for item in before[field]}
+        new = {item["path"]: item for item in after[field]}
+        return [{"path": path, "before": old.get(path), "after": new.get(path)}
+                for path in sorted(old.keys() | new.keys()) if old.get(path) != new.get(path)]
+
+    tracks = ("commit", "system_version", "platform_level")
+    return {"schema": 1, "kind": "component-version-delta",
+            "before": {key: before[key] for key in tracks},
+            "after": {key: after[key] for key in tracks},
+            "cargo_packages": changed("cargo_packages"), "app_manifests": changed("app_manifests")}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", default="HEAD", help="Git revision to inventory (default: HEAD)")
     parser.add_argument("--expect-beta-tag", help="require a matching v0.x.y-beta.N name; does not create a tag")
+    parser.add_argument("--compare-from", metavar="REV", help="report only version metadata changes since a Git revision")
     args = parser.parse_args()
     try:
-        commit = git("rev-parse", "--verify", "--end-of-options", f"{args.revision}^{{commit}}").decode().strip()
+        commit = resolve_revision(args.revision)
         report = inventory(commit)
         if args.expect_beta_tag is not None:
             version = report["system_version"]
             if not BETA.fullmatch(version) or args.expect_beta_tag != f"v{version}":
                 raise ValueError(f"expected a v0.x.y-beta.N tag matching committed system version {version}")
+        if args.compare_from is not None:
+            report = inventory_delta(inventory(resolve_revision(args.compare_from)), report)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"version inventory: {exc}\n")
     print(json.dumps(report, indent=2, sort_keys=True))
