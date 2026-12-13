@@ -222,7 +222,7 @@ static mut EFI_PROBE_DATA: u64 = 0x4245_5252_5945_4649;
 static mut EFI_PROBE_BSS: u64 = 0;
 
 #[no_mangle]
-extern "C" fn berry_x86_efi_probe() -> ! {
+extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize) -> ! {
     serial_init();
     // Keep the checks as actual reads of the loader's data and BSS, not
     // constants substituted by the compiler. The probe is the only reader.
@@ -233,6 +233,17 @@ extern "C" fn berry_x86_efi_probe() -> ! {
     if data == 0x4245_5252_5945_4649 && bss == 0 && unsafe { efi_own_cpu_tables() } {
         serial_puts(b"X86 EFI kernel tables ok\n");
         serial_puts(b"BERRY x86 EFI kernel ok\n");
+        if user_base == USER_CODE_VA && user_len == USER_STACK_TOP - USER_CODE_VA
+            && sys_roundtrip(0x02)
+        {
+            let rflags: u64;
+            unsafe { asm!("pushfq", "pop {}", out(reg) rflags, options(att_syntax)); }
+            if rflags & (1 << 9) == 0 {
+                serial_puts(b"X86 EFI CPL3 ok n=128 irq=off\n");
+                park();
+            }
+        }
+        serial_puts(b"X86 EFI CPL3 selftest failed\n");
     } else {
         serial_puts(b"BERRY x86 EFI kernel bad image\n");
     }
@@ -1013,21 +1024,21 @@ global_asm!(
     "    popq %r12",
     "    popq %rbp",
     "    popq %rbx",
-    "    sti",                          // FMASK 清了 IF——不补 sti 则 park 的 hlt 永眠
+    "    popfq",                        // 恢复调用者 IF：PVH 开，EFI 验证盘关
     "    ret",
     ".size syscall_entry, . - syscall_entry",
     options(att_syntax)
 );
 
-// 首跳 CPL3：rdi=用户 rip、rsi=用户 rsp。压 6 个 callee-saved——用户面/桩都
+// 首跳 CPL3：rdi=用户 rip、rsi=用户 rsp、rdx=用户 RFLAGS。压 6 个 callee-saved——用户面/桩都
 // 不保它们，没有这层，用户寄存器状态会砸 x86_main 调用帧（DONE 哨兵的恢复
-// 对称面）。iretq 帧五槽（CPL3 来源 CPU 需 ss/rsp）：rflags=0x202（IF=1 +
-// bit1 恒 1——用户可被 timer 打断，TSS.RSP0 换栈回内核）。
+// 对称面），另保存调用者 RFLAGS。IRET 五槽：PVH 开 IF，EFI 自检保持 IF=0。
 global_asm!(
     ".section .text, \"ax\"",
     ".globl enter_user",
     ".type enter_user, @function",
     "enter_user:",
+    "    pushfq",
     "    pushq %rbx",
     "    pushq %rbp",
     "    pushq %r12",
@@ -1037,7 +1048,7 @@ global_asm!(
     "    movq %rsp, sysret_main_rsp(%rip)",
     "    pushq $0x23",                  // ss 用户数据
     "    pushq %rsi",                   // rsp
-    "    pushq $0x202",                 // rflags：IF=1 + bit1
+    "    pushq %rdx",                   // rflags：调用方选择 IF，仅内核可调用
     "    pushq $0x1B",                  // cs 用户代码 RPL3
     "    pushq %rdi",                   // rip
     "    iretq",
@@ -1092,7 +1103,7 @@ unsafe extern "C" {
     /// 首跳 CPL3（iretq 换特权级）：rip 须指向已拷贝就绪的用户代码、rsp 为
     /// 用户栈顶；返回不走正常路径——用户经 DONE 哨兵 syscall 时从
     /// sys_kern_return 恢复到本函数调用点的下一条指令。
-    fn enter_user(rip: usize, rsp: usize);
+    fn enter_user(rip: usize, rsp: usize, rflags: u64);
 }
 
 /// 任务栈（.bss 静态，16 对齐——ret 仿真 call 入口的 ABI 前提）。16KiB =
@@ -1423,20 +1434,7 @@ pub extern "C" fn x86_main() -> ! {
     // sys_kern_return 恢复到 enter_user 调用点的下一条（此处续行）。
     // 状态谓词非竞速：SYS_COUNT/SYS_USER_OK 只能来自 128 轮真实 syscall 对拍
     // （回显错配 → CPL3 #UD → dump + EXC panic loud；smoke 快败兜底）。
-    sysret_init();
-    unsafe {
-        let src = core::ptr::addr_of!(user_prog_start) as *const u8;
-        let end = core::ptr::addr_of!(user_prog_end) as *const u8;
-        let dst = USER_CODE_VA as *mut u8;
-        let mut p = src;
-        while p < end {
-            dst.add(p.offset_from(src) as usize).write_volatile(p.read_volatile());
-            p = p.add(1);
-        }
-        enter_user(USER_CODE_VA, USER_STACK_TOP);
-    }
-    if SYS_USER_OK.load(Ordering::Relaxed) && SYS_COUNT.load(Ordering::Relaxed) == SYS_CALLS as usize
-    {
+    if sys_roundtrip(0x202) {
         serial_puts(b"SYS ok n=");
         put_dec(SYS_COUNT.load(Ordering::Relaxed) as u32);
         serial_puts(b"\n");
@@ -1446,6 +1444,24 @@ pub extern "C" fn x86_main() -> ! {
     }
     serial_puts(b"X86 ok\n");
     park();
+}
+
+/// The caller owns the [2 MiB, 4 MiB) diagnostic leaf and has loaded TSS/IDT.
+fn sys_roundtrip(user_rflags: u64) -> bool {
+    unsafe {
+        let src = core::ptr::addr_of!(user_prog_start);
+        let end = core::ptr::addr_of!(user_prog_end);
+        let dst = USER_CODE_VA as *mut u8;
+        let mut p = src;
+        // Copy while the leaf is still supervisor-only (before SMAP matters).
+        while p < end {
+            dst.add(p.offset_from(src) as usize).write_volatile(p.read_volatile());
+            p = p.add(1);
+        }
+    }
+    sysret_init();
+    unsafe { enter_user(USER_CODE_VA, USER_STACK_TOP, user_rflags); }
+    SYS_USER_OK.load(Ordering::Relaxed) && SYS_COUNT.load(Ordering::Relaxed) == SYS_CALLS as usize
 }
 
 #[panic_handler]

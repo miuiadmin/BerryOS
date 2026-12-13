@@ -182,6 +182,14 @@ berry semantic-snapshot --input regions.p0 --json
 
 输入是已取得的普通文件，包含连续的 52 字节 P0 区域记录（最多 64 KiB，无文件头）；空文件表示空快照。成功输出单行 `berry.semantic-snapshot.v1` JSON，保留条目原序、编号和 UTF-8 标签，`source` 恒为 `offline-file`。文件错误返回 6；超限、残片或坏记录返回 7，且不输出部分成功结果。这个命令不从设备抓取数据、不查询当前帧，也不执行记录中的动作。
 
+把独立维护的预期 JSON 与 P0 夹具一起提交，CI 可执行：
+
+```sh
+berry semantic-snapshot --input regions.p0 --expect regions.expected.json --json
+```
+
+`--expect` 比较完整 `berry.semantic-snapshot.v1` 对象，忽略 JSON 排版和对象键顺序，保留区域数组顺序及字段值。缺失或非普通夹具文件返回 6；非法 JSON、超过 1 MiB 或报告不一致返回 7。失败只输出错误，不输出部分成功结果。
+
 ## 环境变量
 
 | 变量 | 作用 |
