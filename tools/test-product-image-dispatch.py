@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Run the real image-product routing with a fixture plan and a build sentinel."""
 
+import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -56,6 +58,77 @@ esac
                     run = subprocess.run(["sh", "-c", script], cwd=root, env=env, text=True, capture_output=True)
                     self.assertEqual(run.returncode, 42 if command else 1, run.stdout + run.stderr)
                     self.assertEqual(trace.read_text().strip() if trace.exists() else None, command)
+
+    def test_registered_headless_publishes_packed_kernel_measurement(self):
+        product = "qemu-virt-headless"
+        script = subprocess.run(
+            ["just", "--dry-run", "image-product", product],
+            cwd=ROOT, capture_output=True, text=True, check=True,
+        ).stderr
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("products", "profiles"):
+                (root / name).symlink_to(ROOT / name, target_is_directory=True)
+            tools = root / "tools"
+            tools.mkdir()
+            for name in ("berry_assemble.py", "mkcpio.py", "imgledger.py", "boards"):
+                (tools / name).symlink_to(ROOT / "tools" / name)
+            (tools / "paths.sh").write_text('printf "%s\\n" kernel.elf\n', encoding="ascii")
+            old, new = b"previous kernel", b"new packed kernel"
+            (root / "kernel.elf").write_bytes(old)
+            bindir = root / "bin"
+            bindir.mkdir()
+
+            def executable(path, body):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body, encoding="utf-8")
+                path.chmod(0o700)
+
+            executable(bindir / "just", r'''#!/bin/sh
+set -eu
+case "$*" in
+  'build build-boot')
+    cp out/products/qemu-virt-headless/.plan.*/resolved-plan.json before.json
+    printf 'new packed kernel' > kernel.elf ;;
+  build-user-server-headless) touch rootfs-server-headless.cpio ;;
+  *) exit 42 ;;
+esac
+''')
+            executable(bindir / "rustc", '#!/bin/sh\nprintf "host: fixture-host\\n"\n')
+            executable(bindir / "cargo", '#!/bin/sh\nexit 0\n')
+            executable(tools / "mkimage/cargo-target/fixture-host/release/mkimage", r'''#!/usr/bin/env python3
+import hashlib
+from pathlib import Path
+import sys
+image = Path(sys.argv[1])
+args = dict(zip(sys.argv[2::2], sys.argv[3::2]))
+assert args["--initrd"] == "rootfs-server-headless.cpio"
+Path("packed-size").write_text(args["--size-mib"])
+image.write_bytes(Path(args["--kernel"]).read_bytes())
+sha = hashlib.sha256(image.read_bytes()).hexdigest()
+image.with_name(args["--manifest-name"]).write_text(f"item path=/KERNEL.ELF sha256={sha}\n")
+''')
+            env = os.environ | {"PATH": str(bindir) + os.pathsep + os.environ["PATH"],
+                                "PYTHONDONTWRITEBYTECODE": "1"}
+            run = subprocess.run(["sh", "-c", script], cwd=root, env=env,
+                                 capture_output=True, text=True, timeout=40)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            published = root / "out/products" / product
+            before = json.loads((root / "before.json").read_text())
+            result = json.loads((published / "resolved-plan.json").read_text())
+            self.assertEqual((result["product"]["form"], result["tier"]["tier"], result["board"]["id"]),
+                             ("server", "t6", "qemu-virt"))
+            size = (root / "packed-size").read_text()
+            self.assertEqual(int(size), result["storage"]["image_size_mib"])
+            self.assertEqual(before["kernel"]["measured_sha"], hashlib.sha256(old).hexdigest())
+            self.assertEqual((published / f"berryos-{product}.img").read_bytes(), new)
+            sha = hashlib.sha256(new).hexdigest()
+            self.assertIn(sha, (published / f"{product}.manifest.txt").read_text())
+            self.assertEqual(result["kernel"]["measured_sha"], sha, "stale packed kernel digest")
+            before["kernel"].update(measured=True, measured_sha=sha)
+            self.assertEqual(result, before)
+            self.assertEqual(sorted(p.name for p in published.iterdir()),
+                             [f"berryos-{product}.img", f"{product}.manifest.txt", "resolved-plan.json"])
 
 
 if __name__ == "__main__":
