@@ -4,6 +4,7 @@
 对齐硬裁决 #5（分层热重载与沙箱防旁路兼容）与 user/berry-svcctl::validate_bui_tlv：
   - 魔数: b"BUI1" (4B)
   - 版本: u16 LE = 1
+  - TOML 只接受 node，单节点只接受 kind 与可选 label。
   - 节点数: u16 LE (1..=256)
   - 节点流: 紧凑 [tag u8][len u16 LE][val bytes...]
   - 安全防线:
@@ -88,22 +89,32 @@ def verify_bui(blob: bytes) -> list[tuple[int, bytes]]:
 
 
 def check_hot_reload_gate(build_type: str, debuggable: bool, blob: bytes) -> list[tuple[int, bytes]]:
+    if build_type not in ("user", "userdebug", "eng"):
+        raise BuiError(f"unknown build type {build_type!r}")
     if build_type == "user":
         raise BuiError("build_type=user 严禁热重载推送")
-    if not debuggable:
+    if debuggable is not True:
         raise BuiError("debuggable=false 严禁热重载推送")
     return verify_bui(blob)
 
 
 def compile_bui_toml(text: str) -> bytes:
     doc = tomllib.loads(text)
+    unknown = doc.keys() - {"node"}
+    if unknown:
+        raise BuiError(f"BUI1: unknown top-level field {min(unknown)!r}")
     raw_nodes = doc.get("node")
     if not isinstance(raw_nodes, list) or not raw_nodes:
         raise BuiError("缺少非空 [[node]] 列表")
+    if len(raw_nodes) > BUI_MAX_NODES:
+        raise BuiError(f"node_count {len(raw_nodes)} 超出范围 1..={BUI_MAX_NODES}")
     encoded: list[tuple[int, bytes]] = []
-    for item in raw_nodes:
+    for index, item in enumerate(raw_nodes, 1):
         if not isinstance(item, dict):
-            raise BuiError("[[node]] 项须为表")
+            raise BuiError(f"node[{index}] 须为表")
+        unknown = item.keys() - {"kind", "label"}
+        if unknown:
+            raise BuiError(f"BUI1: node[{index}] unknown field {min(unknown)!r}")
         kind = item.get("kind")
         if not isinstance(kind, str) or kind not in TAG_MAP:
             raise BuiError(f"未知或禁用的纯数据组件 kind={kind!r}")
@@ -122,6 +133,23 @@ def _selftest() -> int:
     )
     blob = compile_bui_toml(sample)
     parsed = verify_bui(blob)
+    assert blob == encode_bui([(1, b"settings"), (4, b"Wi-Fi"), (5, b"Save")])
+    assert compile_bui_toml('[[node]]\nkind="root"') == b"BUI1\x01\x00\x01\x00\x01\x00\x00"
+    for text, key in (("debug=true\n" + sample, "debug"), (sample + 'action="go"', "action"),
+                      (sample + 'semantic_id=1', "semantic_id"), (sample + 'lable="x"', "lable")):
+        try:
+            compile_bui_toml(text)
+        except BuiError as exc:
+            assert key in str(exc)
+        else:
+            raise AssertionError(f"ignored {key}")
+    for build, debug in [("unknown", True), ("eng", "false")]:
+        try:
+            check_hot_reload_gate(build, debug, blob)
+        except BuiError:
+            pass
+        else:
+            raise AssertionError("invalid debug context accepted")
     assert len(parsed) == 3
     assert parsed[0] == (TAG_MAP["root"], b"settings")
     assert len(check_hot_reload_gate("userdebug", True, blob)) == 3
@@ -200,14 +228,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cmd == "pack":
             blob = compile_bui_toml(args.input.read_text(encoding="utf-8"))
-            args.output.write_bytes(blob)
+            if args.input.resolve() == args.output.resolve():
+                raise BuiError("source and output must differ")
+            # Publish only after a complete write and close, on the same filesystem.
+            with tempfile.TemporaryDirectory(dir=args.output.parent, prefix=".berry-bui-") as tmp:
+                staged = Path(tmp) / "payload"
+                staged.write_bytes(blob)
+                staged.replace(args.output)
             print(f"mkbui: ok {args.output} ({len(blob)}B)")
             return 0
         if args.cmd == "verify":
             nodes = check_hot_reload_gate(args.build_type, args.debuggable, args.input.read_bytes())
             print(f"mkbui: ok {args.input} nodes={len(nodes)}")
             return 0
-    except BuiError as e:
+    except (BuiError, tomllib.TOMLDecodeError, UnicodeError, OSError) as e:
         print(f"mkbui: FAIL: {e}", file=sys.stderr)
         return 1
     ap.error("请使用 pack / verify 或 --selftest")

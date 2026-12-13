@@ -205,6 +205,14 @@ jobs:
             --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
             --log out/logs/x86-kernel-headless.log --kernel-handoff --no-vga
 
+      - name: x86_64 mini shell preview (SATA without serial, USB without VGA)
+        run: |
+          just image-x86-shell
+          python3 tools/smoke-x86-mini.py out/berryos-x86_64-shell-preview.img \
+            --code /usr/share/OVMF/OVMF_CODE_4M.fd \
+            --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
+            --output out/logs/x86-mini
+
       - name: 收串口日志
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -221,6 +229,7 @@ jobs:
             out/logs/x86-kernel-window.ppm
             out/logs/x86-kernel-headless.log
             out/logs/x86-kernel-headless.log.qemu
+            out/logs/x86-mini/
 
   supply-chain:
     name: Dependency policy

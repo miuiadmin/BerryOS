@@ -16,6 +16,9 @@ license = "Apache-2.0"
 
 [workspace]
 
+[features]
+mini-shell = []
+
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }
 berry-fbcon = { path = "../../user/berry-fbcon" }
