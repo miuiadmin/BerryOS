@@ -435,6 +435,152 @@ pub fn authorize_reload(
     }
 }
 
+/// 每次替换由可信的消费端从自身构建和当前权限记录重新取得。这里只做
+/// 本地路由，不签发权限，不从 BUI 请求读取策略，也不替代内核或端点检查。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiReloadContext {
+    pub build: BuildType,
+    pub debuggable: bool,
+    pub trusted: bool,
+    pub permission_granted: bool,
+}
+
+/// BUI 会话替换失败原因。失败路径不写入任一缓冲，也不改变当前代数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiReloadError {
+    UntrustedCaller,
+    PermissionDenied,
+    RouteDenied(ReloadDenyReason),
+    StaleGeneration { expected: u64, current: u64 },
+    AppRejected,
+    BufferTooSmall { required: usize, capacity: usize },
+    GenerationExhausted,
+    FallbackForbidden,
+}
+
+/// 一次提交的结果；重复字节在同一期望代数下返回 `changed == false`，不推进代数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiApplyReceipt {
+    pub generation: u64,
+    pub len: usize,
+    pub changed: bool,
+}
+
+/// 当前 BUI 的只读快照。快照借用会话，不持有句柄，也不复制数据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiSnapshot<'a> {
+    pub generation: u64,
+    pub bytes: &'a [u8],
+}
+
+/// 借用两个调用者提供的固定缓冲，执行 BUI1 纯数据快照的有界替换。
+///
+/// 首次装载和后续替换都经过 `apply`。独占可变借用保证切换中没有读取者；
+/// 返回的快照只能活到下次修改前。该类型不执行代码，也不传递或保存授权。
+pub struct BuiReloadSession<'a> {
+    active: &'a mut [u8],
+    staging: &'a mut [u8],
+    active_len: usize,
+    generation: u64,
+}
+
+impl<'a> BuiReloadSession<'a> {
+    /// 建立空会话；第一次提交仍须通过完整 BUI1 与授权门。
+    pub fn new_empty(active: &'a mut [u8], staging: &'a mut [u8]) -> Self {
+        active.fill(0);
+        staging.fill(0);
+        Self {
+            active,
+            staging,
+            active_len: 0,
+            generation: 0,
+        }
+    }
+
+    pub fn snapshot(&self) -> BuiSnapshot<'_> {
+        BuiSnapshot {
+            generation: self.generation,
+            bytes: &self.active[..self.active_len],
+        }
+    }
+
+    /// 先重验本次调用策略和精确代数，再检查预算和应用语义；
+    /// 重复内容不推进代数，但仍执行所有门。策略来源必须独立于请求字节。
+    pub fn apply<F>(
+        &mut self,
+        context: BuiReloadContext,
+        expected_generation: u64,
+        candidate: &[u8],
+        app_validate: F,
+    ) -> Result<BuiApplyReceipt, BuiReloadError>
+    where
+        F: FnOnce(&[u8]) -> bool,
+    {
+        if !context.trusted {
+            return Err(BuiReloadError::UntrustedCaller);
+        }
+        if !context.permission_granted {
+            return Err(BuiReloadError::PermissionDenied);
+        }
+        match authorize_reload(
+            context.build,
+            context.debuggable,
+            ReloadPayloadKind::PureBuiTlv,
+            candidate,
+        ) {
+            ReloadRoute::HotReloadInPlace => {}
+            ReloadRoute::Denied(reason) => return Err(BuiReloadError::RouteDenied(reason)),
+            // PureBuiTlv can never select the restart route; keep this arm explicit so
+            // a future policy extension cannot silently execute a fallback here.
+            ReloadRoute::WarmRestartViaSvcmgr => return Err(BuiReloadError::FallbackForbidden),
+        }
+        if expected_generation != self.generation {
+            return Err(BuiReloadError::StaleGeneration {
+                expected: expected_generation,
+                current: self.generation,
+            });
+        }
+        let capacity = core::cmp::min(self.active.len(), self.staging.len());
+        if candidate.len() > capacity {
+            return Err(BuiReloadError::BufferTooSmall {
+                required: candidate.len(),
+                capacity,
+            });
+        }
+        if !app_validate(candidate) {
+            return Err(BuiReloadError::AppRejected);
+        }
+
+        let current = &self.active[..self.active_len];
+        if candidate == current {
+            return Ok(BuiApplyReceipt {
+                generation: self.generation,
+                len: self.active_len,
+                changed: false,
+            });
+        }
+
+        let next_generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(BuiReloadError::GenerationExhausted)?;
+
+        // staging 从构造起保持全零；写完再换槽，只擦除旧代的有效长度。
+        self.staging[..candidate.len()].copy_from_slice(candidate);
+        core::mem::swap(&mut self.active, &mut self.staging);
+        self.staging[..self.active_len].fill(0);
+        self.active_len = candidate.len();
+        self.generation = next_generation;
+
+        Ok(BuiApplyReceipt {
+            generation: self.generation,
+            len: self.active_len,
+            changed: true,
+        })
+    }
+
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,6 +676,59 @@ mod tests {
         wrong_count[6] = 1;
         assert!(!validate_bui_tlv(&wrong_count), "undeclared records must be rejected");
         assert!(!validate_bui_tlv(&two[..two.len() - 3]), "missing records must be rejected");
+    }
+
+    const DEBUG: BuiReloadContext = BuiReloadContext {
+        build: BuildType::UserDebug, debuggable: true, trusted: true, permission_granted: true,
+    };
+    const LONG: &[u8] = b"BUI1\x01\x00\x01\x00\x04\x03\x00new";
+    const SHORT: &[u8] = b"BUI1\x01\x00\x01\x00\x04\x02\x00ok";
+
+    #[test]
+    fn bounded_bui_session_swaps_once_and_erases_the_old_slot() {
+        let mut active = [0xa5; 32];
+        let mut staging = [0x5a; 16];
+        {
+            let mut session = BuiReloadSession::new_empty(&mut active, &mut staging);
+            session.apply(DEBUG, 0, LONG, |_| true).unwrap();
+            let got = session.apply(DEBUG, 1, SHORT, |_| true).unwrap();
+            assert_eq!(got, BuiApplyReceipt { generation: 2, len: SHORT.len(), changed: true });
+            assert_eq!(session.snapshot().bytes, SHORT);
+            let duplicate = session.apply(DEBUG, 2, SHORT, |_| true).unwrap();
+            assert_eq!(duplicate, BuiApplyReceipt { changed: false, ..got });
+        }
+        assert_eq!(&active[..SHORT.len()], SHORT);
+        assert!(active[SHORT.len()..].iter().all(|&byte| byte == 0));
+        assert_eq!(staging, [0; 16]);
+    }
+
+    #[test]
+    fn bounded_bui_session_revalidates_before_any_application_callback() {
+        let mut active = [0; 32];
+        let mut staging = [0; 13];
+        let mut session = BuiReloadSession::new_empty(&mut active, &mut staging);
+        session.apply(DEBUG, 0, SHORT, |_| true).unwrap();
+        let never = |_: &[u8]| -> bool { panic!("candidate escaped preflight") };
+        let untrusted = BuiReloadContext { trusted: false, ..DEBUG };
+        let locked = BuiReloadContext { debuggable: false, ..DEBUG };
+        assert_eq!(session.apply(untrusted, 1, SHORT, never), Err(BuiReloadError::UntrustedCaller));
+        assert_eq!(session.apply(locked, 1, SHORT, never),
+            Err(BuiReloadError::RouteDenied(ReloadDenyReason::DebuggableRequired)));
+        assert_eq!(session.apply(DEBUG, 1, LONG, never),
+            Err(BuiReloadError::BufferTooSmall { required: LONG.len(), capacity: 13 }));
+        assert_eq!(session.snapshot(), BuiSnapshot { generation: 1, bytes: SHORT });
+    }
+
+    #[test]
+    fn bounded_bui_session_never_wraps_generation() {
+        let mut active = [0; 32];
+        let mut staging = [0; 32];
+        let mut session = BuiReloadSession::new_empty(&mut active, &mut staging);
+        session.apply(DEBUG, 0, LONG, |_| true).unwrap();
+        session.generation = u64::MAX;
+        assert_eq!(session.apply(DEBUG, u64::MAX, SHORT, |_| true),
+            Err(BuiReloadError::GenerationExhausted));
+        assert_eq!(session.snapshot(), BuiSnapshot { generation: u64::MAX, bytes: LONG });
     }
 
     #[test]

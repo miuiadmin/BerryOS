@@ -7,25 +7,17 @@
 //! 全在 lib（host 单测全盖，`cargo test -p berry-power --lib`）；bin 只
 //! 组装主循环形态。
 //!
-//! ## 本刀形态（事件循环，替换旧「自检 + park」骨架）
+//! ## 常驻回路
 //!
-//! 1. 起机一拍引擎自检：合成三设备帧流走会话/策略/ACK 链（loopback
-//!    代源，保留旧 dry-run 诊断面）+ 首次 `0x40` util 快照直通落位 +
-//!    policy4 四动作首提交（授权 = env 块 gift[2] 自描述对，`_start`
-//!    自持解析——见下）。
-//! 2. 常驻循环：每 `PERIOD_NS`（50ms）一拍——
-//!    ① `berry_sched_util_snapshot`（0x40）拉 per-CPU util → 直通
-//!    `ingest_util_snapshot_direct`（不吃二次 EWMA 滞后）；
-//!    ② `PowerCore::freq_plan` 拍出 4 簇目标频 + Uncore DSU + Jank 闭环
-//!    uclamp（纯算在 lib `plan` 面）；
-//!    ②′ `berry_power_cap_commit`（0x65）把 4 簇目标频逐层写进内核
-//!    DVFS 聚合器 `CAP_SRC_PM` 槽（auth=0 老调用面零动作）；
-//!    ②″ `berry_power_uclamp_commit`（0x66）把 Jank 闭环 uclamp 下限
-//!    写进内核调度器（全局 UClamp 下限——不破 per-task `uclamp_max`）。
-//!    ③ 四动作 hint 变化时重提交 policy4（STATUS gen 对账 → COMMIT；
-//!    起机 30s 静默窗内不重提交——避让开机 ai_probe 绑定窗）；
-//!    ④ 每 `HEARTBEAT_EVERY` 拍打一行 `PWRT tick` 心跳（保活证据；
-//!    `PWRT` 前缀与 smoke `PWR cls=` 抽取面互非子串）。
+//! 1. 起机独立探针合成三设备帧，检查会话/策略/ACK；生产核只用真实
+//!    `0x40` 快照，首次有效采样前不提交猜测的频点和 hint。
+//! 2. 按既有 `MainsServer` 策略采样（50/200/1000 ms，缺事件源时最多退避
+//!    至 1 s），直通 `ingest_util_snapshot_direct`，不做二次 EWMA。
+//! 3. `PowerCore::freq_plan` 计算四簇目标频、Uncore DSU 与 Jank 下限；
+//!    `PowerCommits` 逐槽合并 0x65/0x66 写回，失败等下一拍，不增唤醒。
+//! 4. 四动作 hint 变化时重提交 policy4（STATUS gen 对账 → COMMIT；
+//!    起机 30s 静默窗内不重提交——避让开机 ai_probe 绑定窗）。非 quiet
+//!    模式每 `HEARTBEAT_EVERY` 拍打一行 `PWRT tick` 心跳。
 //!
 //! ## 入口形态（no_std：目标机 bin 真编，绝无 std 依赖）
 //!
@@ -41,14 +33,11 @@
 //!
 //! ## 留窗表（如实注，不做假接线）
 //!
-//! - **窗 1（通道 recv 面）**：fd0 sim 帧通道 RECV 端（DEV_MODEM 遥测
-//!   份额，F2 终裁）/gift ACK SEND 端仍未接——本循环不消费 sim 字节流，
-//!   起机后无帧输入（`last_batt` 停在自检合成帧遥测）。分端执法归通道
-//!   拓扑接线刀。
-//! - **窗 2（帽/频写面）**：频率帽写面**已建**（0x65 `power_cap_commit`——
-//!   `CAP_SRC_PM` 槽，本循环每 50ms 逐层提交 4 簇目标频）；uclamp 的内核
-//!   写通道**已建**（0x66 `power_uclamp_commit`——全局 UClamp 下限，本循环
-//!   每 50ms 提交 Jank 闭环值；不破 per-task `uclamp_max` 钳位）。
+//! - **窗 1（设备输入）**：`svcmgr` 只给空 stdin，无设备帧和 ACK 端点。
+//!   sim 电池帧归 `simbattery`；生产核 `last_batt` 保持 `None`。op=8
+//!   整份替换压力，缺少独占全量来源，不用未知值填补温控/内存等字段。
+//! - **窗 2（写回）**：0x65 只写 `CAP_SRC_PM`，与内核压力帽 `CAP_SRC_POWER`
+//!   分席；0x66 写全局 UClamp 下限，不破 per-task `uclamp_max`。
 //! - **窗 3（Jank/停顿输入）**：帧统计与 PMU 停顿率遥测未接——`jank_misses`/
 //!   `mem_stall_q10` 恒 0（输入口已开，见 lib `plan` 留窗注）。
 //! - **窗 4（簇拓扑真机化）**：运行期 v1 单频域（全部在线 CPU 同簇）；
@@ -61,6 +50,7 @@
 
 use core::fmt::Write as _;
 
+use berry_power::commit::PowerCommits;
 use berry_power::util::UTIL_NR_CPU;
 use berry_power::{
     AdaptivePollPolicy, CoreEvent, PolicyParams, PowerCore, PowerFormTier, CAP_SRC_LOWBATT,
@@ -72,12 +62,12 @@ use berry_sys::{
     BERRY_ERR_BUSY, CLOCK_MONOTONIC, POLICY_EPP_HAS, POLICY_EPP_VAL, POLICY_OP_COMMIT,
 };
 
-/// 心跳间隔（拍）——100 拍 = 5s 一行，稳态零噪声上限。
+/// 非 quiet 模式每 100 拍一行，50 ms 活跃采样时约 5 s，静置退避时更长。
 const HEARTBEAT_EVERY: u32 = 100;
 
 /// 起机 policy4 重提交静默窗（30s）：开机 ai_probe 绑定窗内表不容第二
 /// 写者（smoke「policy table replaced during the bind window」判据）；
-/// 首提交在起机即发（旧行为），动态重提交等窗过。
+/// 起机已有真实样本时首提交即发，动态重提交和缺样补交等窗过。
 const BOOT_QUIET_NS: u64 = 30_000_000_000;
 
 /// env 块 handle 容量（前缀紧致布局 [console, stdin, self_proc,
@@ -108,12 +98,8 @@ pub extern "C" fn _start(env: Handle) -> ! {
     }
     let console = hs[0];
     let quiet = blob.get(..nb) == Some(&b"bin/berry-power\0--quiet\0"[..]);
-    // policy_bind 授权面：gift[2] 自描述对（svcmgr 递 stdin 条件装配）。
-    // 旧面经 berry-libc `self_proc_h()` 取；本刀自解 env 块（nh < 3 = 老
-    // 调用面 → auth=0，STATUS/COMMIT 由内核门拒，st/bd 负值如实打印）。
+    // gift[2] = 自身 Process；旧调用面缺席时跳过受权调用。
     let auth: Handle = if nh >= 3 { hs[2] } else { 0 };
-
-    let mut core = PowerCore::new(PolicyParams::default_sim());
     let mut line = Line::new();
 
     // —— 起机自检①：合成三设备帧流走会话/策略/ACK 链（loopback 代源；
@@ -138,17 +124,10 @@ pub extern "C" fn _start(env: Handle) -> ! {
         }
     }
 
-    // —— 起机自检②：首次 util 快照（0x40 pull——CP-08 首环）；失败回落
-    // 合成窗账（旧相内核/通道未通时自检不空转） ——
-    let mut snap = [0u32; UTIL_NR_CPU];
-    let mut util_src = b's';
-    let rc = berry_sched_util_snapshot(snap.as_mut_ptr(), snap.len());
-    if rc > 0 {
-        core.ingest_util_snapshot_direct(&snap);
-        util_src = b'k';
-    } else {
-        core.ingest_util_window(0, 625_000, 625_000);
-    }
+    // 探针结束后才建生产核。首次读取失败不注入合成窗账，也不把缺数当空闲。
+    let mut core = PowerCore::new(PolicyParams::default_sim());
+    let mut have_util = read_util(&mut core);
+    let util_src = if have_util { 'k' } else { '?' };
     line.reset();
     let _ = write!(
         line,
@@ -157,9 +136,9 @@ pub extern "C" fn _start(env: Handle) -> ! {
         rejected,
         acks,
         core.util.max_est(),
-        util_src as char
+        util_src
     );
-    if !quiet || rejected != 0 || applied != 4 || acks != 4 {
+    if !quiet || !have_util || rejected != 0 || applied != 4 || acks != 4 {
         line.flush(console);
     }
 
@@ -167,55 +146,49 @@ pub extern "C" fn _start(env: Handle) -> ! {
     // 0x83 COMMIT 表条目三字段一次整表提交；②频率 = PM 域自家裁决，
     // 无 0x83 载体）。STATUS（op=2）gen 对账 → COMMIT（op=1）→ STATUS
     // 回读 gen echo ——
-    let mut last = core.action_hints();
-    let (mut last_place, mut last_wd, mut last_epp) =
-        (last.placement, last.weight_delta, last.epp_flags);
+    let first = core.action_hints();
+    let mut last_hint = have_util.then_some((first.placement, first.weight_delta, first.epp_flags));
     let mut commit_seq_ok = 0u32;
-    let mut gen_echo = submit_policy4(&mut line, console, auth, &last, quiet);
+    let mut gen_echo = submit_policy4(&mut line, console, auth, have_util.then_some(&first), quiet);
 
     // —— 常驻事件循环 ——
     let mut tick: u32 = 0;
     let quiet_until = now() + BOOT_QUIET_NS;
     let mut next_commit_ok = quiet_until; // 静默窗 + ≥1s 重提交节流
-    let mut cap_commit_ok: u32; // CP-10 写面首刀：本拍受理层数（0..=4）
+    let mut commits = PowerCommits::default();
     let poll_policy = AdaptivePollPolicy::new(PowerFormTier::MainsServer);
     let mut idle_ticks: u32 = 0;
     loop {
-        // ① 0x40 快照 → 直通落位（读失败 = 保持上一拍 EWMA，不空转不脏写）
-        let mut snap = [0u32; UTIL_NR_CPU];
-        if berry_sched_util_snapshot(snap.as_mut_ptr(), snap.len()) > 0 {
-            core.ingest_util_snapshot_direct(&snap);
-        }
-
-        // ② 4 簇目标频 + Uncore DSU + Jank 闭环（纯算——真实写面留窗 2）
+        // ① 暂失读数时保留上一份真实快照；从未成功则保持写面静默。
+        have_util |= read_util(&mut core);
         let plan_now = core.freq_plan();
+        let t = now();
+        // ② 复用既有 STATUS 对自描述句柄的资格检查，不以 AI COMMIT
+        //    结果为门（C0/C1 可读 STATUS、可写 PM）。不会借用别的句柄。
+        let ready = have_util && gen_echo.is_ok();
+        let writes = commits.submit(
+            if ready { auth } else { 0 },
+            &plan_now,
+            t,
+            |h, tier, khz| berry_power_cap_commit(h, tier, khz),
+            |h, floor| berry_power_uclamp_commit(h, floor),
+        );
 
-        // ②′ CP-10 写面首刀：把 4 簇目标频作为最终频率帽写进内核 DVFS
-        //     聚合器 `CAP_SRC_PM` 槽（auth=0 时零动作——老调用面兼容）。
-        cap_commit_ok = commit_power_caps(auth, &plan_now);
-
-        // ②″ CP-10 剩余件（uclamp 内核写通道）：把 Jank 闭环 uclamp
-        //     下限写进内核调度器（全局下限；auth=0 时零动作——老调用面兼容）。
-        let uclamp_commit_ok = if auth != 0 {
-            berry_power_uclamp_commit(auth, plan_now.jank_uclamp)
-        } else {
-            -1
+        // ③ 起机缺样本时的首次补交也遵守静默窗，未到期不靠加快轮询补交。
+        let hints = core.action_hints();
+        let key = (hints.placement, hints.weight_delta, hints.epp_flags);
+        let hint_changed = ready && last_hint.is_some_and(|prev| prev != key);
+        let needs_policy = match gen_echo {
+            Ok(_) => last_hint != Some(key),
+            // 自描述句柄终生不换。明确缺权不再调用，临时故障沿用原节流窗。
+            Err(berry_sys::BERRY_ERR_BAD_HANDLE | berry_sys::BERRY_ERR_ACCESS_DENIED) => false,
+            Err(_) => true,
         };
-
-        // ③ 四动作 hint 变化 → policy4 重提交（静默窗 + 1s 节流内跳过）
-        last = core.action_hints();
-        let hint_changed = (last.placement, last.weight_delta, last.epp_flags)
-            != (last_place, last_wd, last_epp);
-        if hint_changed {
-            let t = now();
-            if t >= next_commit_ok {
-                gen_echo = submit_policy4(&mut line, console, auth, &last, quiet);
-                last_place = last.placement;
-                last_wd = last.weight_delta;
-                last_epp = last.epp_flags;
-                commit_seq_ok = commit_seq_ok.saturating_add(1);
-                next_commit_ok = t + 1_000_000_000;
-            }
+        if have_util && needs_policy && t >= next_commit_ok {
+            gen_echo = submit_policy4(&mut line, console, auth, Some(&hints), quiet);
+            last_hint = Some(key);
+            commit_seq_ok = commit_seq_ok.saturating_add(1);
+            next_commit_ok = t + 1_000_000_000;
         }
 
         // ④ 心跳（首拍即打：起机链路活证；此后每 HEARTBEAT_EVERY 拍）
@@ -233,7 +206,7 @@ pub extern "C" fn _start(env: Handle) -> ! {
             }
             let _ = write!(
                 line,
-                " freq={}/{}/{}/{} dsu={} jank={} p4={} gn={} pcc={} puc={}",
+                " freq={}/{}/{}/{} dsu={} jank={} p4={} gn={} pcc={}/{} puc=",
                 plan_now.clusters_khz[0],
                 plan_now.clusters_khz[1],
                 plan_now.clusters_khz[2],
@@ -241,10 +214,14 @@ pub extern "C" fn _start(env: Handle) -> ! {
                 plan_now.dsu_khz,
                 plan_now.jank_uclamp,
                 commit_seq_ok,
-                gen_echo,
-                cap_commit_ok,
-                uclamp_commit_ok
+                gen_echo.unwrap_or(0),
+                writes.caps.iter().filter(|&&s| s == Some(0)).count(),
+                writes.caps.iter().flatten().count()
             );
+            let _ = match writes.floor {
+                Some(status) => write!(line, "{}", status),
+                None => line.write_str("skip"),
+            };
             let _ = line.write_str("\n");
             line.flush(console);
         }
@@ -347,19 +324,30 @@ fn epp_str(flags: u8) -> &'static str {
     }
 }
 
-/// policy4 提交链（STATUS gen 对账 → COMMIT → STATUS 回读）——返回回读
-/// 活跃 gen（读失败 → 0 哨兵诚实透传）。
+/// STATUS → COMMIT → STATUS。`Err` 保留 STATUS 错码供资格判定与恢复；
+/// COMMIT 受 AI 门限制，失败与否不决定 PM 资格。没有真实样本只验资格。
 fn submit_policy4(
     line: &mut Line,
     console: Handle,
     auth: Handle,
-    hints: &berry_power::ActionHints,
+    hints: Option<&berry_power::ActionHints>,
     quiet: bool,
-) -> u32 {
+) -> Result<u32, berry_sys::Status> {
     let mut packed: u64 = 0;
     let mut key: u64 = 0;
-    let st = berry_policy_status(auth, &mut packed, &mut key);
-    let gen = if st == 0 { (packed & 0xFFFF_FFFF) + 1 } else { 1 };
+    let st = if auth == 0 {
+        berry_sys::BERRY_ERR_BAD_HANDLE
+    } else {
+        berry_policy_status(auth, &mut packed, &mut key)
+    };
+    if st != 0 {
+        line.reset();
+        let _ = writeln!(line, "berry-power: policy4 skipped st={} auth={}", st, auth);
+        line.flush(console);
+        return Err(st);
+    }
+    let Some(hints) = hints else { return Ok(packed as u32) };
+    let gen = (packed & 0xFFFF_FFFF) + 1;
     let entry = PolicyEntry {
         key,
         placement: hints.placement,
@@ -389,30 +377,21 @@ fn submit_policy4(
     // C0/C1 platforms intentionally expose read-only policy status. In quiet
     // mode do not interrupt the first prompt for that expected outcome; a
     // missing capability fails STATUS too, so it still produces a diagnostic.
-    let read_only = st == 0 && echo == 0 && bd == berry_sys::BERRY_ERR_ACCESS_DENIED;
-    if !quiet || (!read_only && (st != 0 || bd != 0 || echo != 0)) {
+    let read_only = echo == 0 && bd == berry_sys::BERRY_ERR_ACCESS_DENIED;
+    if !quiet || (!read_only && (bd != 0 || echo != 0)) {
         line.flush(console);
     }
-    gen_echo
+    if echo == 0 { Ok(gen_echo) } else { Err(echo) }
 }
 
-/// PM governor 写面首刀（CP-10）：把 `FreqPlan` 的 4 簇目标频作为
-/// `CAP_SRC_PM` 槽的最终频率帽逐层提交（0 = 解除本来源限频）。
-///
-/// - `auth == 0`（老调用面无 gift[2] 自描述对）→ 0（不空转不脏写）；
-/// - 逐层 `berry_power_cap_commit`，返回受理层数（0..=4——诊断面用）。
-fn commit_power_caps(auth: Handle, plan: &berry_power::FreqPlan) -> u32 {
-    if auth == 0 {
-        return 0;
+/// 0x40 成功返回实写槽数；不接受半份或失败快照，保留上次真实读数。
+fn read_util(core: &mut PowerCore) -> bool {
+    let mut snap = [0u32; UTIL_NR_CPU];
+    if berry_sched_util_snapshot(snap.as_mut_ptr(), snap.len()) != UTIL_NR_CPU as i32 {
+        return false;
     }
-    let mut ok = 0u32;
-    for tier in 0..4usize {
-        let cap = plan.clusters_khz[tier];
-        if berry_power_cap_commit(auth, tier as u8, cap) == 0 {
-            ok += 1;
-        }
-    }
-    ok
+    core.ingest_util_snapshot_direct(&snap);
+    true
 }
 
 /// 诊断行缓冲（整行一条 channel 消息——console 单写者拼行契约；

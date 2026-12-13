@@ -1,5 +1,8 @@
 //! Compare the offline developer tool with the Rust routing policy, not a live reload.
-use berry_svcctl::{authorize_reload, BuildType, ReloadDenyReason, ReloadPayloadKind, ReloadRoute};
+use berry_svcctl::{
+    authorize_reload, BuildType, BuiReloadContext, BuiReloadError, BuiReloadSession,
+    ReloadDenyReason, ReloadPayloadKind, ReloadRoute,
+};
 use std::{
     fs,
     path::PathBuf,
@@ -91,4 +94,142 @@ fn actual_bui_tool_and_reload_policy_agree() {
             ReloadRoute::Denied(ReloadDenyReason::InvalidBuiTlv),
         );
     }
+}
+
+#[test]
+fn actual_bui_tool_packs_twice_into_one_session_and_rejections_keep_old_snapshot() {
+    let dir = std::env::temp_dir().join(format!("berry-bui-session-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let fixture = Fixture(dir);
+    let source = fixture.0.join("persistent.toml");
+    let payload = fixture.0.join("persistent.bui");
+
+    fs::write(
+        &source,
+        "[[node]]\nkind='root'\nlabel='Settings v1'\n[[node]]\nkind='text'\nlabel='Ready v1'\n",
+    )
+    .unwrap();
+    let source_path = source.to_str().unwrap();
+    let payload_path = payload.to_str().unwrap();
+    const CAPACITY: usize = 256;
+    let mut active = [0u8; CAPACITY];
+    let mut staging = [0u8; CAPACITY];
+    let mut session = BuiReloadSession::new_empty(&mut active, &mut staging);
+    let context = BuiReloadContext { build: BuildType::UserDebug, debuggable: true, trusted: true, permission_granted: true };
+    assert_eq!(session.snapshot().generation, 0);
+
+    let first_pack = call_tool(&["pack", source_path, "-o", payload_path]);
+    assert!(
+        first_pack.status.success(),
+        "first pack failed: {}",
+        String::from_utf8_lossy(&first_pack.stderr)
+    );
+    let first = fs::read(&payload).unwrap();
+    let first_applied = session
+        .apply(context, 0, &first, |_| true)
+        .expect("first packed snapshot should apply");
+    assert_eq!(first_applied.generation, 1);
+    assert!(first_applied.changed);
+    assert_eq!(session.snapshot().bytes, first.as_slice());
+
+    // 同一 source/output 路径的第二次真实 pack，期间 Rust 会话保持存活。
+    fs::write(
+        &source,
+        "[[node]]\nkind='root'\nlabel='Settings v2'\n[[node]]\nkind='text'\nlabel='Updated v2'\n",
+    )
+    .unwrap();
+    let second_pack = call_tool(&["pack", source_path, "-o", payload_path]);
+    assert!(
+        second_pack.status.success(),
+        "second pack failed: {}",
+        String::from_utf8_lossy(&second_pack.stderr)
+    );
+    let second = fs::read(&payload).unwrap();
+    assert_ne!(first, second, "the target text must change between packs");
+    assert!(second.windows(b"Updated v2".len()).any(|w| w == b"Updated v2"));
+
+    let applied = session
+        .apply(context, 1, &second, |_| true)
+        .expect("second packed snapshot should apply");
+    assert_eq!(applied.generation, 2);
+    assert!(applied.changed);
+    assert_eq!(session.snapshot().bytes, second.as_slice());
+
+    let stable_generation = session.snapshot().generation;
+    let stable = session.snapshot().bytes.to_owned();
+    let unchanged = |s: &BuiReloadSession<'_>| {
+        assert_eq!(s.snapshot().generation, stable_generation);
+        assert_eq!(s.snapshot().bytes, stable.as_slice());
+    };
+
+    // 同内容同代数幂等，不产生第三代。
+    let duplicate = session.apply(context, 2, &second, |_| true).unwrap();
+    assert_eq!(duplicate.generation, stable_generation);
+    assert!(!duplicate.changed);
+    unchanged(&session);
+
+    // 损坏负例：严格 BUI1 校验拒绝，旧快照不动。
+    assert_eq!(
+        session.apply(context, 2, &second[..second.len() - 1], |_| true),
+        Err(BuiReloadError::RouteDenied(ReloadDenyReason::InvalidBuiTlv))
+    );
+    unchanged(&session);
+
+    // 应用纯校验闭包拒绝，旧快照不动。
+    assert_eq!(
+        session.apply(context, 2, &second, |_| false),
+        Err(BuiReloadError::AppRejected)
+    );
+    unchanged(&session);
+
+    // 撤权、陈旧代数、发布构建均在同一会话上拒绝。
+    assert_eq!(
+        session.apply(BuiReloadContext { permission_granted: false, ..context }, 2, &second, |_| true),
+        Err(BuiReloadError::PermissionDenied)
+    );
+    unchanged(&session);
+    assert_eq!(
+        session.apply(context, 0, &second, |_| true),
+        Err(BuiReloadError::StaleGeneration { expected: 0, current: 2 })
+    );
+    unchanged(&session);
+    assert_eq!(
+        session.apply(
+            BuiReloadContext { build: BuildType::User, ..context },
+            2,
+            &second,
+            |_| true,
+        ),
+        Err(BuiReloadError::RouteDenied(ReloadDenyReason::UserBuildForbidden))
+    );
+    unchanged(&session);
+
+    // pack 失败不覆盖上一次成功产物；会话仍然观察到旧字节与旧代。
+    fs::write(&source, "[[node]]\nkind='forbidden'\nlabel='bad'\n").unwrap();
+    let failed_pack = call_tool(&["pack", source_path, "-o", payload_path]);
+    assert!(!failed_pack.status.success(), "invalid kind must fail pack");
+    assert_eq!(fs::read(&payload).unwrap(), second);
+    unchanged(&session);
+
+    // 有效但超出两个固定缓冲预算的第三份 pack 也不改会话。
+    fs::write(
+        &source,
+        format!(
+            "[[node]]\nkind='text'\nlabel='{}'\n",
+            "x".repeat(300)
+        ),
+    )
+    .unwrap();
+    let large_pack = call_tool(&["pack", source_path, "-o", payload_path]);
+    assert!(large_pack.status.success());
+    let oversized = fs::read(&payload).unwrap();
+    assert!(oversized.len() > CAPACITY);
+    assert_eq!(
+        session.apply(context, 2, &oversized, |_| true),
+        Err(BuiReloadError::BufferTooSmall {
+            required: oversized.len(),
+            capacity: CAPACITY,
+        })
+    );
+    unchanged(&session);
 }

@@ -2810,7 +2810,8 @@ bcts: build
 # config 发现按 CWD 向上走、跨 workspace 边界照样命中（CLI --target 才能盖）。
 X86_DIR := "arch/x86_64"
 X86_TARGET := "x86_64-unknown-none"
-X86_KERNEL := X86_DIR / "cargo-target" / X86_TARGET / "release" / "berry-x86"
+X86_TARGET_DIR := absolute_path(env_var_or_default("CARGO_TARGET_DIR", X86_DIR / "cargo-target"))
+X86_KERNEL := X86_TARGET_DIR / X86_TARGET / "release" / "berry-x86"
 
 # x86 内核构建（PVH 引导 ELF64；缺 x86_64-unknown-none target 先
 # `rustup target add x86_64-unknown-none`——stable 预编译 core，免 nightly）
@@ -2818,7 +2819,7 @@ build-x86: docs-guard
     #!/bin/sh
     set -e
     cd {{X86_DIR}}
-    CARGO_TARGET_DIR=cargo-target cargo build --release --target {{X86_TARGET}}
+    CARGO_TARGET_DIR="{{X86_TARGET_DIR}}" cargo build --locked --offline --release --target {{X86_TARGET}}
 
 # x86 QEMU 启动（pc 机 + PVH ELF；-no-reboot：早期三重故障直接退出，不刷
 # SeaBIOS 重启循环污染日志）。期望：BerryOS boot (x86_64) → PVH ok →
@@ -2833,7 +2834,7 @@ run-x86: build-x86
     set -e
     set -o pipefail
     mkdir -p out/logs
-    qemu-system-x86_64 -m 128M -nographic -no-reboot -kernel {{X86_KERNEL}} 2>&1 | tee "out/logs/run-x86-$(date +%s).log"
+    qemu-system-x86_64 -m 128M -nographic -no-reboot -kernel "{{X86_KERNEL}}" 2>&1 | tee "out/logs/run-x86-$(date +%s).log"
 
 # x86 独立冒烟（7 标记恰一次；不并入主 smoke——ARM64 四跑零扰动；P7-x4
 # 收官起已挂 CI：ci.yml 两条 x86 步 = cargo 直调构建 + 本脚本）。
@@ -2869,18 +2870,28 @@ image-x86-kernel-probe: build-x86
     #!/bin/sh
     set -eu
     mkdir -p out
-    target="$PWD/target-berryboot-x86-probe"
-    CARGO_TARGET_DIR="$target" cargo build --locked --release \
+    target="${CARGO_TARGET_DIR:-$PWD/target-berryboot-x86-probe}"
+    CARGO_TARGET_DIR="$target" cargo build --locked --offline --release \
         --manifest-path bootloader/berrydump/Cargo.toml --target x86_64-unknown-uefi \
         --features x86-handoff --bin berrydump-x86
     stage=$(mktemp -d out/.x86-kernel-probe.XXXXXXXX)
     trap 'rm -rf "$stage"' EXIT
     host=$(rustc -vV | sed -n 's/^host: //p')
-    lld="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
-    rustc --edition 2021 --target x86_64-unknown-none --crate-type lib --emit obj \
-        arch/x86_64/src/probe_user.rs -o "$stage/user.o"
-    "$lld" -flavor ld -m elf_x86_64 -T arch/x86_64/link-probe-user.ld -z max-page-size=4096 \
-        -o "$stage/user.elf" "$stage/user.o"
+    bin="$(rustc --print sysroot)/lib/rustlib/$host/bin"
+    # 匹配 arch/x86_64/build.rs 的隔离编译，独立链接后对拍整个 RX（含 Rust 函数）。
+    rustc --edition=2021 --target=x86_64-unknown-none --crate-type=lib --emit=obj \
+        -Copt-level=2 -Cpanic=abort arch/x86_64/src/probe_user.rs -o "$stage/user.o"
+    "$bin/rust-lld" -flavor ld -m elf_x86_64 -static --gc-sections --orphan-handling=error \
+        -T arch/x86_64/link-probe-user.ld -z max-page-size=4096 -o "$stage/user.elf" "$stage/user.o"
+    # Linux 的 rust-objcopy 动态依赖同工具链 libLLVM，直接调用不经过 rustup。
+    rustlib="$(rustc --print sysroot)/lib"
+    objcopy() {
+        LD_LIBRARY_PATH="$rustlib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$bin/rust-objcopy" "$@"
+    }
+    objcopy -O binary --only-section=.usrprog "{{X86_KERNEL}}" "$stage/pinned.rx"
+    objcopy -O binary "$stage/user.elf" "$stage/user.rx"
+    test -s "$stage/pinned.rx"
+    cmp "$stage/pinned.rx" "$stage/user.rx"
     python3 tools/mkcpio.py "$stage/ROOTFS.CPI" "boot/x86-probe.elf=$stage/user.elf"
     python3 tools/mkfat.py "$stage/berryos-x86-kernel-probe.img" \
         --put "$target/x86_64-unknown-uefi/release/berrydump-x86.efi:/EFI/BOOT/BOOTX64.EFI" \

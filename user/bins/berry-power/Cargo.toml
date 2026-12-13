@@ -5,23 +5,9 @@ name = "berry-power"
 version = "0.2.0"
 edition = "2021"
 
-# 调度彻底计划裁九落件（docs/调度彻底计划-v1.2.md §3 裁九/§4.1 CP-08/
-# §4.2 CP-10）：berry-power 电源中枢服务本体骨架——「调度-PM 契约空转」
-# 三大接缝之二的服务侧收口（research/调度彻底计划/01-调度现状全景与在途
-# 线收编.md §2.4「berry-power 服务本体未建」；立法三件 ADR #66/#67/#68
-# 已齐而消费侧缺位）。双面 crate（gui-inputd 先例）：lib = 纯函数核
-# （频率帽聚合点/充电限流票仲裁/util EWMA 消费位/pwproto 帧会话机，host
-# 单测全盖）；bin = main 循环骨架（常驻/svcmgr 挂接/真实通道全留窗注释，
-# 见 src/main.rs 头注窗表）。
-#
-# 形态：simbattery/berry-launcher 同形独立小工作区（空 [workspace] escape
-# 根 workspace，不入 user/Cargo.toml members）。CP-08 装配件（04 号复核
-# §6-5）已接线：justfile build-user musl 段（--features wired）+
-# rootfs-manifest 条目 + test-host host 测试行；**svcmgr 预拉 arm 留窗**
-# ——svcmgr 平像满载（.bss 终点 0x1dff0 距内核钉位 .pager_entry@0x1e000
-# 仅 0x10，arm 最小面装不进，链接期 loud 炸响实证；扩容走 kernel 面），
-# rootfs 条目零消费零行为变化；通道面（fd0 sim 分端/内核聚合点写面/
-# chargerd 票 IPC——04 号 §6-1..4 裁决类）同留窗（src/main.rs 窗表）。
+# 调度彻底计划 CP-08/CP-10：独立小工作区。lib 承担纯策略、帧会话与
+# 逐槽写回合并（host 测试）；svcmgr 预拉起 no_std bin，实际使用调度器
+# util 快照和 PM 写口。设备帧及充电票 IPC 尚未接入，见 src/main.rs。
 license = "Apache-2.0"
 
 [workspace]
