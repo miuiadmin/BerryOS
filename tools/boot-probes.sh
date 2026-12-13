@@ -45,10 +45,10 @@
 #
 # 用法：tools/boot-probes.sh entrychk|wdprobe|zerofreq|dtbfreq|aitk|all <内核 ELF>
 # 内核路径必须显式给（不给缺省值——免得对着别的会话编出的内核做验收）；
-# 起靴前对拍被测内核与当前树：ELF 里烙的构建标识（kernel/build.rs git_ident
-# ——`git describe --tags --long` 加 dirty 位）须等于当前树的同款值，不等即拒
-# （判例：13:59 那靴验收的是不含刀包的干净基线内核）；sha256、树标识与
-# CARGO_TARGET_DIR 随「boot-probe: 被测内核」行落进证据。
+# 起靴前对拍被测内核与当前树：ELF 里烙的构建标识（kernel/build.rs
+# git_ident——`git rev-parse HEAD` 固定前 12 位加 dirty 位）须等于当前树的
+# 同款值，不等即拒（判例：13:59 那靴验收的是不含刀包的干净基线内核）；
+# sha256、树标识与 CARGO_TARGET_DIR 随「boot-probe: 被测内核」行落进证据。
 # 四枚键（entrychk、wdprobe、zerofreq、aitk）都是「缺席零扰动」的 fw_cfg 具名键
 #（tools/fwcfg-keys.toml）。断言全用状态谓词（行在或不在），不是竞速；每靴先
 # 断零 KERNEL PANIC 再断各行（免得标记行在席却带着 panic 照过）；预期走完的
@@ -66,26 +66,27 @@ if [ $# -lt 2 ] || [ ! -f "${2}" ]; then
     exit 2
 fi
 KERNEL="${2}"
-GIT_HEAD=$(git rev-parse --short HEAD 2>/dev/null || echo "无-git")
-if ! git diff --quiet 2>/dev/null; then
-    GIT_HEAD="${GIT_HEAD}-dirty"
-fi
-echo "boot-probe: 被测内核 ${KERNEL} sha256=$(shasum -a 256 "${KERNEL}" | cut -c1-16) 树=${GIT_HEAD} CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-<cargo 配置缺省>}"
-
-# 构建标识对拍：与 kernel/build.rs git_ident 同源（describe --tags --long；
-# `git status --porcelain` 非空即 dirty）。
-TREE_ID=$(git describe --tags --long 2>/dev/null || true)
-if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+# 与三个构建生产者同口径。未跟踪文件也计入 dirty。
+TREE_ID=$(git rev-parse --verify HEAD 2>/dev/null | cut -c1-12)
+if [ -n "${TREE_ID}" ] && [ -n "$(git status --porcelain 2>/dev/null)" ]; then
     TREE_ID="${TREE_ID}-dirty"
 fi
-KERNEL_ID=$(LC_ALL=C grep -a -o -E 'v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-g[0-9a-f]+(-dirty)?' "${KERNEL}" \
-    | sort | uniq -c | sort -rn | head -1 | awk '{print $2}')
+echo "boot-probe: 被测内核 ${KERNEL} sha256=$(shasum -a 256 "${KERNEL}" | cut -c1-16) 树=${TREE_ID:-无-git} CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-<cargo 配置缺省>}"
+
+# 与 gate20 共用 banner、版本页像和历史 describe 解析，禁止仅搜索裸短哈希。
+KERNEL_ID=$(python3 -B - "${KERNEL}" <<'PY'
+from pathlib import Path
+import runpy, sys
+read_ident = runpy.run_path('tools/gate20-run.py')['_kernel_git_ident']
+print(read_ident(Path(sys.argv[1])))
+PY
+) || exit 2
 if [ "${CI:-}" = "true" ]; then
     # CI：内核由同一 job 刚从检出树编出，对拍只在本地手跑时有意义（后续步
     # 若在树里留下未跟踪件，dirty 位会与 ELF 不一致而假红）。
     echo "boot-probe: CI 环境，跳过构建标识对拍"
 elif [ -z "${TREE_ID}" ]; then
-    echo "boot-probe: WARN: 当前树取不到构建标识（无 git 或无 tag），跳过对拍"
+    echo "boot-probe: WARN: 当前树取不到构建标识（无 git），跳过对拍"
 elif [ "${TREE_ID}" != "${KERNEL_ID}" ]; then
     echo "boot-probe: FAIL: 被测内核不是当前树编出的——ELF 构建标识 ${KERNEL_ID:-<无>}，当前树 ${TREE_ID}（先 just build，再重跑）" >&2
     exit 2

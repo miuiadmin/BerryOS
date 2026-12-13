@@ -7,4 +7,24 @@ fn main() {
     println!("cargo:rustc-link-arg=-T{dir}/link-x86.ld");
     println!("cargo:rerun-if-changed={dir}/link-x86.ld");
     println!("cargo:rerun-if-changed={dir}/src/main.rs");
+
+    // Build a private copy from source, not from the staged EFI archive. The
+    // checker must not inherit the kernel's LTO/profile or call kernel code.
+    for file in ["probe_user.rs", "probe_abi.S", "user_roundtrip.S"] {
+        println!("cargo:rerun-if-changed={dir}/src/{file}");
+    }
+    let obj = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("probe_user.o");
+    let status = std::process::Command::new(std::env::var_os("RUSTC").unwrap())
+        .args([
+            "--edition=2021",
+            "--target=x86_64-unknown-none",
+            "--crate-type=lib",
+            "--emit=obj",
+        ])
+        .args(["-Copt-level=2", "-Cpanic=abort", "src/probe_user.rs", "-o"])
+        .arg(&obj)
+        .status()
+        .expect("compile x86 user probe");
+    assert!(status.success(), "x86 user probe build failed");
+    println!("cargo:rustc-link-arg={}", obj.display());
 }

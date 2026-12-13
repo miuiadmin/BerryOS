@@ -1,43 +1,25 @@
 # {app_id} —— BerryOS 应用
 
-脚手架由 `mkapp.py --new` 产出（SDK-1a）；契约详见 `docs/应用开发指南.md`。
+`berry app new` 与 `mkapp --new` 默认生成 API v1 的无头应用。`berry_sdk::app_entry!` 提供运行库入口、请求锁定系统调用跳板并校验 `argv[0]` 与 `bin/{slug}` 一致。处理函数返回 `ExitCode::SUCCESS`。默认仅声明 `console`，没有图形、文件和设备授权。
 
-## 构建（咒语参数勿动——justfile build-user 同链）
+## 构建、打包和检查
 
-本工程须位于 `<ROOT>/user/bins/{slug}/`（Cargo.toml 的 berry-libc 相对路径
-按此位置钉死 `../../berry-libc`；脚手架到别处 = 手改该 path）。
+在 `<ROOT>/user/bins/{slug}` 中执行。若将工程移到别处，先调整 `Cargo.toml` 中的 `../../berry-sdk` 路径。第一次构建生成本工程的 `Cargo.lock`，核对并保留该文件；后续构建加 `--locked`。
 
 ```bash
-ROOT=$(cd ../../.. && pwd)   # <ROOT>/user/bins/{slug} → checkout 根
-cd "$ROOT/user"
-CARGO_TARGET_DIR=cargo-target RUSTFLAGS="-C linker=$ROOT/tools/berry-ld -C linker-flavor=ld.lld -C link-arg=-zmax-page-size=4096" \
-    cargo build --release --manifest-path bins/{slug}/Cargo.toml \
+set -eu
+ROOT=$(cd ../../.. && pwd)
+APP="$PWD"
+OUT=$(mktemp -d "${{TMPDIR:-/tmp}}/berry-app.XXXXXXXX")
+CARGO_TARGET_DIR="$OUT/target" RUSTFLAGS="-C linker=$ROOT/tools/berry-ld -C linker-flavor=ld.lld -C link-arg=-zmax-page-size=4096" \
+    cargo build --release --manifest-path "$ROOT/user/bins/{slug}/Cargo.toml" \
     --target aarch64-unknown-linux-musl
+mkdir -p "$OUT/stage/bin"
+cp "$APP/manifest.toml" "$OUT/stage/"
+cp "$OUT/target/aarch64-unknown-linux-musl/release/{slug}" "$OUT/stage/bin/"
+python3 "$ROOT/tools/mkapp.py" "$OUT/{app_id}.bap" "$OUT/stage"
+python3 "$ROOT/tools/mkapp.py" --check "$OUT/{app_id}.bap"
+printf 'package: %s\n' "$OUT/{app_id}.bap"
 ```
 
-参数逐项为什么：见指南 §4（musl target + berry-ld 剥 musl crt + 4K
-max-page）。产物：`user/cargo-target/aarch64-unknown-linux-musl/release/{slug}`。
-
-## 打包四步
-
-1. 组 staging：`mkdir -p /tmp/{slug}-stage/bin`；
-2. 放件：`cp manifest.toml /tmp/{slug}-stage/` 且
-   `cp <产物> /tmp/{slug}-stage/bin/`（bin/ 恰一个文件，名 = entry 去
-   `bin/` 前缀；SHA256SUMS 是 mkapp 自动生成的，**不要手放**）；
-   **GUI-7 可选**：manifest 声明 `[ui]` icon/views 后，staging 放
-   `icons/<名>.png` 源（mkapp 编码为 `icons/<名>.byi` 入包——源不入包）
-   与 `views/<名>` 文件（原样入包）；未声明而放置会被交叉门拒；
-3. 打包：`python3 $ROOT/tools/mkapp.py /tmp/{app_id}.bap /tmp/{slug}-stage`；
-4. 复验：`python3 $ROOT/tools/mkapp.py --check /tmp/{app_id}.bap`。
-
-## 契约三件（速览）
-
-- **argv0**：spawn 名 = manifest `entry`（`bin/{slug}`）——main 里断言钉着；
-- **EOF 先行**：退出走 `ExitCode::from(0)` 真退出（libc exit 族先发零长 EOF）；
-- **退出码**：appd reap 收 0 才计入 `APP ok` 谓词；panic → abort(134) → loud。
-
-## in-tree 接线（进 rootfs）
-
-进 rootfs.cpio 需 justfile build-user 挂账位（SDK-1a §10 O7——脚手架刀不
-接线）：构建产物 + staging 四步后，把 `{app_id}.bap` 以 `app/{app_id}.bap`
-条目加进 build-user 的 mkcpio 调用（appdemo/appquiet 同款两行）。
+打包器生成 `SHA256SUMS`。完整性检查不等于签名准入，也不会自动安装应用。将包作为 `app/{app_id}.bap` 纳入系统构建清单后，才由 `svcmgr` 管理应用。图形应用另需启用 SDK 的 `ui` 特性、声明 `[ui]` 并接入窗口会话。见 `docs/应用开发指南.md`。

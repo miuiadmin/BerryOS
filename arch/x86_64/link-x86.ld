@@ -24,14 +24,21 @@ PHDRS {
 SECTIONS {
     . = 0x100000;
 
-    /* boot32 弹床置首（PVH 32 位入口；顺序非协议要求，集中可读性）。
-     * .usrprog（P7-x4 CPL3 用户自证程序）显式并入——拒绝孤儿段漂移：运行期
-     * 拷到 0x200000 执行，但字节源必须在镜像内且随 PT_LOAD 装载到位。 */
+    /* boot32 弹床置首（PVH 32 位入口；顺序非协议要求，集中可读性）。 */
     .text : {
         KEEP(*(.text.boot))
         *(.text .text.*)
-        *(.usrprog)
     } :text
+
+    /* Keep the entire pinned copy in the existing RX LOAD, in the same order
+     * as link-probe-user.ld, including the Rust callee and any alignment gap. */
+    .usrprog : {
+        KEEP(*(.usrprog))
+        KEEP(*(.usrprog.check))
+        user_prog_end = .;
+    } :text
+    ASSERT(user_prog_start == ADDR(.usrprog) && probe_check >= user_prog_start &&
+           probe_check < user_prog_end, "incomplete pinned x86 user probe")
 
     . = ALIGN(0x1000);
     .rodata : ALIGN(4) {
