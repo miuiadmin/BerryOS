@@ -1,6 +1,37 @@
 .section .usrprog, "ax"
 .globl user_prog_start
 user_prog_start:
+    # Before the first write/syscall, verify the actual initial register values.
+    testq %rax, %rax
+    jne 2f
+    testq %rbx, %rbx
+    jne 2f
+    testq %rcx, %rcx
+    jne 2f
+    testq %rdx, %rdx
+    jne 2f
+    testq %rdi, %rdi
+    jne 2f
+    testq %rsi, %rsi
+    jne 2f
+    testq %rbp, %rbp
+    jne 2f
+    testq %r8, %r8
+    jne 2f
+    testq %r9, %r9
+    jne 2f
+    testq %r10, %r10
+    jne 2f
+    testq %r11, %r11
+    jne 2f
+    testq %r12, %r12
+    jne 2f
+    testq %r13, %r13
+    jne 2f
+    testq %r14, %r14
+    jne 2f
+    testq %r15, %r15
+    jne 2f
     xorl %ebx, %ebx
 1:  movq %rbx, %rdi
     movq $1, %rax
@@ -168,7 +199,7 @@ user_prog_start:
     .asciz "BERRY_CONSOLE=efi"
 .Lenv_end:
 .Lstack_ok:
-    .ascii "x86 startup stack ok\n"
+    .ascii "x86 entry registers and stack ok\n"
 .Lstack_ok_end:
 .Lprompt:
     .ascii "x86-probe> "

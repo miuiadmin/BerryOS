@@ -46,7 +46,7 @@ class ReceiptTest(unittest.TestCase):
         userspace = b"X86 EFI CPL3 ok n=128 irq=off"
         rootfs = b"X86 EFI rootfs user ELF entry=0x200080"
         pages = b"X86 EFI user pages RX+RW-NX ok"
-        stack = b"x86 startup stack ok"
+        stack = b"x86 entry registers and stack ok"
         answers = (b"x86-probe> commands: echo help exit", b"x86-probe> test123",
                    b"x86-probe> unknown command", b"x86-probe> bye")
         self.assertTrue(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, pages, stack, *answers, userspace)))
@@ -78,7 +78,7 @@ class ReceiptTest(unittest.TestCase):
         glyphs = [bytes.fromhex(row.replace("0x", "").replace(",", ""))
                   for row in re.findall(r"/\*[^\n]*?\*/ \[([^\]\n]+)\],", font.read_text())]
         pixels = bytearray(640 * 200 * 3)
-        lines = (b"BerryOS x86 EFI console", b"", b"x86 startup stack ok", b"x86-probe> commands: echo help exit",
+        lines = (b"BerryOS x86 EFI console", b"", b"x86 entry registers and stack ok", b"x86-probe> commands: echo help exit",
                  b"x86-probe> aabb1122", b"x86-probe> unknown command", b"x86-probe> bye")
         for line_number, line in enumerate(lines):
             for column, char in enumerate(line):

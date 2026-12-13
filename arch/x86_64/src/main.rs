@@ -1093,6 +1093,23 @@ global_asm!(
     "    pushq %rdx",                   // rflags：调用方选择 IF，仅内核可调用
     "    pushq $0x1B",                  // cs 用户代码 RPL3
     "    pushq %rdi",                   // rip
+    // The kernel frame retains all needed values. No caller registers,
+    // including the flags argument in RDX, survive first entry to CPL3.
+    "    xor %eax, %eax",
+    "    xor %ebx, %ebx",
+    "    xor %ecx, %ecx",
+    "    xor %edx, %edx",
+    "    xor %edi, %edi",
+    "    xor %esi, %esi",
+    "    xor %ebp, %ebp",
+    "    xor %r8d, %r8d",
+    "    xor %r9d, %r9d",
+    "    xor %r10d, %r10d",
+    "    xor %r11d, %r11d",
+    "    xor %r12d, %r12d",
+    "    xor %r13d, %r13d",
+    "    xor %r14d, %r14d",
+    "    xor %r15d, %r15d",
     "    iretq",
     ".size enter_user, . - enter_user",
     options(att_syntax)
