@@ -21,7 +21,9 @@
 //! - spc 幂二且 ≥ 1、reserved ≥ 1、nfats ≥ 1、根目录 32B 项填整扇区；
 //! - **簇数 = 版本域单一事实源**（BPB :54 fstype 串不读——串是建议性
 //!   提示，判宽只看簇数）：簇数 < 4085 → Fat12、4085..=65524 → Fat16、
-//!   ≥ 65525 → None（FAT32 地界拒——不静默按错宽解）。
+//!   ≥ 65525 → Fat32（V-3 GPT+FAT32 刀：地界解禁——根目录簇链 + 28 位
+//!   表项走查；FAT32 判定 = 簇数 ≥ 65525 ∧ BPB 根目录项数 0 ∧ 16 位
+//!   FAT 尺寸 0（三者同在才按 32 位解，缺一 = 畸形）。
 //!
 //! 8.3 名命名空间：[`name_to_fat11`] 只收 **[A-Z0-9]**（小写/连字符/空格
 //! 全拒）——RAM 层名字（t64.bin、h.hex 等小写）按构造永不落进 FAT 名空间
@@ -51,8 +53,18 @@ pub const FAT12_BAD: u32 = 0xFF7;
 /// 本库写侧恒用的链尾标记（0xFF8..=0xFFF 皆合法 EOC；写读跨实现共识——
 /// mkfat `fat12_set(fat, …, 0xFFF)` 同值钉死）。
 pub const FAT12_EOC: u32 = 0xFFF;
-/// FAT16 簇数上限（≥ 此值为 FAT32 地界 → parse_bpb 拒）。
+/// FAT16 簇数上限（≥ 此值为 FAT32 地界）。
 pub const FAT16_MAX_CLUSTERS: u32 = 65524;
+/// FAT32 簇数下限（规范定值：簇数 ≥ 此值必须按 FAT32 解）。
+pub const FAT32_MIN_CLUSTERS: u32 = 65525;
+/// FAT32 表项低 28 位掩码（高 4 位保留——读侧掩除，写侧保零）。
+pub const FAT32_MASK: u32 = 0x0FFF_FFFF;
+/// FAT32 坏簇标记（低 28 位域内；mkfat 写侧同值钉死）。
+pub const FAT32_BAD: u32 = 0x0FFF_FFF7;
+/// FAT32 链尾下界（≥ 此值 = EOC；0x0FFFFFF8..=0x0FFFFFFF 皆合法）。
+pub const FAT32_EOC_MIN: u32 = 0x0FFF_FFF8;
+/// FAT32 写侧恒用的链尾标记（mkfat `fat32_set` 同值钉死——写读跨实现共识）。
+pub const FAT32_EOC: u32 = 0x0FFF_FFFF;
 /// FAT16 EOC 起始值（0xFFF8..=0xFFFF 皆链尾）。
 pub const FAT16_EOC_MIN: u32 = 0xFFF8;
 /// FAT16 坏簇标记值。
@@ -93,9 +105,13 @@ pub struct Bpb {
     pub data_sector: u32,
     /// 数据区簇数。
     pub cluster_count: u32,
-    /// FAT 位宽（簇数分派：< 4085 = Fat12 / 4085..=65524 = Fat16——版本
-    /// 域单一事实源，BPB :54 fstype 串不读）。
+    /// FAT 位宽（簇数分派：< 4085 = Fat12 / 4085..=65524 = Fat16 /
+    /// ≥ 65525 = Fat32——版本域单一事实源，BPB :54 fstype 串不读）。
     pub fat_bits: FatBits,
+    /// FAT32 根目录簇链头（Fat12/16 恒 0——根目录不在数据区；FAT32 由
+    /// BPB :44 读得，≥ 2）。根目录走查消费方按 fat_bits 分派：Fat12/16
+    /// 扫 root_sector..+root_secs 定长区，Fat32 走 root_cluster 簇链。
+    pub root_cluster: u32,
 }
 
 /// 目录文件项（32B 项的可消费面；名字保持 8.3 原始 11B 形态）。
@@ -133,6 +149,8 @@ pub enum FatBits {
     Fat12,
     /// 16 位定宽表项（FAT16 域）。
     Fat16,
+    /// 32 位定宽表项、低 28 位有效（FAT32 域；V-3 GPT+FAT32 刀）。
+    Fat32,
 }
 
 /// FAT 表项分类（12/16 位同构——Free/Next/Eoc/Bad 四态值域各宽自带）。
@@ -160,8 +178,10 @@ fn is_pow2(v: u32) -> bool {
     v != 0 && v & (v - 1) == 0
 }
 
-/// 解析 boot 扇区 → 卷几何（坏签名 / 非法 BPB / FAT32 地界（簇数 ≥
-/// 65525）→ None；消费方另断言 bps==512——见模块头注）。
+/// 解析 boot 扇区 → 卷几何（坏签名 / 非法 BPB → None；消费方另断言
+/// bps==512——见模块头注）。V-3 GPT+FAT32 刀：簇数 ≥ 65525 ∧ 根目录项数
+/// 0 ∧ 16 位 FAT 尺寸 0 = FAT32 形（根目录簇链头读 BPB :44；数据区紧跟
+/// FAT 无根区）；三条件缺一（如簇数 FAT16 域而根项 0 = 畸形 FAT16）→ None。
 pub fn parse_bpb(boot: &[u8]) -> Option<Bpb> {
     if boot.len() < SECTOR {
         return None;
@@ -185,14 +205,24 @@ pub fn parse_bpb(boot: &[u8]) -> Option<Bpb> {
     if nfats == 0 {
         return None;
     }
-    let root_entries = u16le(boot, 17) as u32;
-    if root_entries == 0 {
-        return None; // 根目录项数 0 是 FAT32 卷的形（FAT12/16 规范不许）——不当成
-    }              // 「没有根目录的空卷」放行（2026-12-07 对抗巡检）
-    let root_bytes = root_entries * 32;
-    if root_bytes % bps as u32 != 0 {
-        return None; // 根目录不填整扇区（规范外；跨扇区遍历会错位）
+    // FAT32 形判定三条件先取（V-3）：根项 0 ∧ 16 位 FAT 尺寸 0 ∧（簇数
+    // 算出后）≥ 65525。根项 0 而 16 位 FAT 尺寸非 0 = 畸形 FAT12/16（规范
+    // 不许零根项）→ None（2026-12-07 对抗巡检判例保留）。
+    let root_entries_raw = u16le(boot, 17) as u32;
+    let fat_sz16 = u16le(boot, 22) as u32;
+    let fat32_form = root_entries_raw == 0 && fat_sz16 == 0;
+    if root_entries_raw == 0 && fat_sz16 != 0 {
+        return None; // 零根项 + 在位的 16 位 FAT 尺寸 = 畸形（非 FAT32 形）
     }
+    let (root_entries, root_bytes): (u32, u32) = if fat32_form {
+        (0, 0) // FAT32 根目录在数据区簇链——BPB 根项域恒 0
+    } else {
+        let root_bytes = root_entries_raw * 32;
+        if root_bytes % bps as u32 != 0 {
+            return None; // 根目录不填整扇区（规范外；跨扇区遍历会错位）
+        }
+        (root_entries_raw, root_bytes)
+    };
     let t16 = u16le(boot, 19) as u32;
     let t32 = u32le(boot, 32);
     let total = match (t16, t32) {
@@ -200,14 +230,42 @@ pub fn parse_bpb(boot: &[u8]) -> Option<Bpb> {
         (0, t) => t,
         (t, _) => t, // 16 位在场优先（32 位为 0 或冗余——规范约定）
     };
-    let fat_sz = u16le(boot, 22) as u32;
-    if fat_sz == 0 {
-        return None; // FAT12/16 无 32 位 FAT 尺寸字段，0 = 畸形
-    }
+    // FAT 尺寸：FAT32 读 32 位域（:36），16 位域恒 0；12/16 位读 16 位域
+    //（非 0 已验）。
+    let fat_sz = if fat32_form {
+        let f32sz = u32le(boot, 36);
+        if f32sz == 0 {
+            return None; // FAT32 形而 32 位 FAT 尺寸 0 = 畸形
+        }
+        f32sz
+    } else {
+        if fat_sz16 == 0 {
+            return None; // 12/16 位无 32 位 FAT 尺寸字段，0 = 畸形（旧判例保留）
+        }
+        fat_sz16
+    };
     let fat_sector = reserved;
-    let root_sector = fat_sector + nfats * fat_sz;
-    let root_secs = root_bytes / bps as u32;
-    let data_sector = root_sector + root_secs;
+    // FAT 份数 × 每 FAT 扇区数：FAT32 的 fat_sz 是 32 位域（fuzz 变异可到
+    // u32 顶）——乘加全走 checked（零 panic；越顶 = 畸形 None）。
+    let Some(fat_span) = nfats.checked_mul(fat_sz) else {
+        return None;
+    };
+    let (root_sector, root_secs, data_sector): (u32, u32, u32) = if fat32_form {
+        // FAT32：数据区紧跟 FAT 份数——根目录不走定长区（root_cluster 链）。
+        let Some(data_sector) = fat_sector.checked_add(fat_span) else {
+            return None;
+        };
+        (0, 0, data_sector)
+    } else {
+        let Some(root_sector) = fat_sector.checked_add(fat_span) else {
+            return None;
+        };
+        let root_secs = root_bytes / bps as u32;
+        let Some(data_sector) = root_sector.checked_add(root_secs) else {
+            return None;
+        };
+        (root_sector, root_secs, data_sector)
+    };
     if total <= data_sector {
         return None; // 无数据区
     }
@@ -215,14 +273,31 @@ pub fn parse_bpb(boot: &[u8]) -> Option<Bpb> {
     if cluster_count == 0 {
         return None; // 数据区不足一簇 = 无数据区（截短/撕裂的总扇区字段的典型产物）
     }
-    // 版本域三分派（V-2）：簇数是 FAT 宽度的单一事实源（fstype 串不读）；
-    // ≥ 65525 = FAT32 地界 → None（不静默按错宽解）。
-    let fat_bits = if cluster_count < FAT12_MAX_CLUSTERS {
+    // 版本域三分派（V-2 单源 + V-3 解禁）：簇数是 FAT 宽度的单一事实源
+    //（fstype 串不读）；FAT32 形但簇数 < 65525 = 自不一致（形与域错位——
+    // 畸形拒），非 FAT32 形而簇数 ≥ 65525 = 12/16 位按 32 位解会错位读，同拒。
+    let fat_bits = if fat32_form {
+        if cluster_count < FAT32_MIN_CLUSTERS {
+            return None; // FAT32 形而簇数在地界下 = 畸形（形域不一致）
+        }
+        FatBits::Fat32
+    } else if cluster_count < FAT12_MAX_CLUSTERS {
         FatBits::Fat12
     } else if cluster_count <= FAT16_MAX_CLUSTERS {
         FatBits::Fat16
     } else {
-        return None; // FAT32 地界
+        return None; // 非 FAT32 形而簇数入地界 = 畸形
+    };
+    // FAT32 根簇链头（:44）：≥ 2 且在数据簇域内（2..2+cluster_count 开区间
+    // 上界——越域链头 = 遍历即越界的畸形）。
+    let root_cluster: u32 = if fat32_form {
+        let rc = u32le(boot, 44);
+        if rc < 2 || rc >= 2 + cluster_count {
+            return None; // 链头越域（含 0/1 保留与数据区外）
+        }
+        rc
+    } else {
+        0
     };
     Some(Bpb {
         bps,
@@ -239,6 +314,7 @@ pub fn parse_bpb(boot: &[u8]) -> Option<Bpb> {
         data_sector,
         cluster_count,
         fat_bits,
+        root_cluster,
     })
 }
 
@@ -324,6 +400,44 @@ pub fn fat16_set(fat: &mut [u8], clus: u32, v: u32) -> Option<()> {
     Some(())
 }
 
+/// 读 FAT32 表项（`fat16_entry` 的宽域对偶——u32le@4n 定宽，低 28 位有效：
+/// 高 4 位保留位读侧掩除不校验〔写侧保零〕）。`clus` ≥ 2；切片不够长 → None。
+/// 值域：0 = Free、0x0FFFFFF7 = Bad、≥ 0x0FFFFFF8 = Eoc、2..=0x0FFFFFF6 =
+/// Next；0/1 出现在文件簇位 = 畸形（None——与 12/16 位同契约）。
+pub fn fat32_entry(fat: &[u8], clus: u32) -> Option<FatEntry> {
+    if clus < 2 {
+        return None; // 0/1 保留项——不是文件簇
+    }
+    let off = clus as usize * 4;
+    if fat.len() < off + 4 {
+        return None;
+    }
+    let v = u32le(fat, off) & FAT32_MASK;
+    match v {
+        0 => Some(FatEntry::Free),
+        FAT32_BAD => Some(FatEntry::Bad),
+        FAT32_EOC_MIN..=FAT32_MASK => Some(FatEntry::Eoc),
+        2..=0x0FFF_FFF6 => Some(FatEntry::Next(v)),
+        _ => None, // 1 出现在文件簇位 = 畸形（保留值非链指针）
+    }
+}
+
+/// 写 FAT32 表项（`fat16_set` 的写侧对偶——u32le 定宽全字节覆盖，高 4 位
+/// 保留位写零〔28 位域外值先拒——`v > FAT32_MASK` = None，读回必在域内〕；
+/// 簇 < 2 / 值 1 或 0x0FFFFFF7 以上域外形态 / 切片不够长 → None，None 拒绝
+/// 契约同款。mkfat `fat32_set` 同式——写读跨实现共识（FAT32_EOC 定值同源）。
+pub fn fat32_set(fat: &mut [u8], clus: u32, v: u32) -> Option<()> {
+    if clus < 2 || v == 1 || v > FAT32_MASK {
+        return None;
+    }
+    let off = clus as usize * 4;
+    if fat.len() < off + 4 {
+        return None;
+    }
+    fat[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    Some(())
+}
+
 /// 从 `from` 起找首个空簇（Free）；`from < 2` 钳到 2（保留项不是分配
 /// 域），扫描界 = `2 + cluster_count`（开区间）。None = 域内无空簇（调用
 /// 方诚实拒—— fsmgr 侧 ST_FULL）。`bits` = 按宽选 entry 解码（V-2——
@@ -344,6 +458,7 @@ pub fn find_free_cluster(
         let free = match bits {
             FatBits::Fat12 => matches!(fat12_entry(fat, c), Some(FatEntry::Free)),
             FatBits::Fat16 => matches!(fat16_entry(fat, c), Some(FatEntry::Free)),
+            FatBits::Fat32 => matches!(fat32_entry(fat, c), Some(FatEntry::Free)),
         };
         if free {
             return Some(c);
@@ -370,6 +485,7 @@ pub fn count_free_clusters(fat: &[u8], cluster_count: u32, bits: FatBits) -> Opt
         let e = match bits {
             FatBits::Fat12 => fat12_entry(fat, c)?,
             FatBits::Fat16 => fat16_entry(fat, c)?,
+            FatBits::Fat32 => fat32_entry(fat, c)?,
         };
         if matches!(e, FatEntry::Free) {
             n += 1;
@@ -489,6 +605,9 @@ pub fn encode_file_entry(
     let clus_max = match bits {
         FatBits::Fat12 => 0xFF6,
         FatBits::Fat16 => 0xFFF6,
+        // FAT32 首簇 64 位双域（:20 高 16 + :26 低 16）——本编码器现只写 :26
+        // 低域，故 Fat32 域暂限 first_clus ≤ 0xFFFF（目录项高域补写随消费刀）。
+        FatBits::Fat32 => 0xFFFF,
     };
     if first_clus == 1 || first_clus > clus_max || (first_clus == 0 && size > 0) {
         return None;
@@ -568,6 +687,7 @@ pub const fn fat_eoc(bits: FatBits) -> u32 {
     match bits {
         FatBits::Fat12 => FAT12_EOC,
         FatBits::Fat16 => FAT16_EOC,
+        FatBits::Fat32 => FAT32_EOC,
     }
 }
 
@@ -577,6 +697,7 @@ pub fn fat_entry(fat: &[u8], clus: u32, bits: FatBits) -> Option<FatEntry> {
     match bits {
         FatBits::Fat12 => fat12_entry(fat, clus),
         FatBits::Fat16 => fat16_entry(fat, clus),
+        FatBits::Fat32 => fat32_entry(fat, clus),
     }
 }
 
@@ -586,6 +707,7 @@ pub fn fat_set(fat: &mut [u8], clus: u32, v: u32, bits: FatBits) -> Option<()> {
     match bits {
         FatBits::Fat12 => fat12_set(fat, clus, v),
         FatBits::Fat16 => fat16_set(fat, clus, v),
+        FatBits::Fat32 => fat32_set(fat, clus, v),
     }
 }
 
@@ -596,6 +718,7 @@ const fn fat_entries(fat: &[u8], bits: FatBits) -> u64 {
     match bits {
         FatBits::Fat16 => fat.len() as u64 / 2,
         FatBits::Fat12 => fat.len() as u64 * 2 / 3,
+        FatBits::Fat32 => fat.len() as u64 / 4,
     }
 }
 
@@ -609,6 +732,7 @@ pub fn fat_table_covers_clusters(bpb: &Bpb) -> bool {
     let Some(need_bytes) = (match bpb.fat_bits {
         FatBits::Fat12 => entries.checked_mul(3).and_then(|v| v.checked_add(1)).map(|v| v / 2),
         FatBits::Fat16 => entries.checked_mul(2),
+        FatBits::Fat32 => entries.checked_mul(4),
     }) else {
         return false;
     };
@@ -764,6 +888,9 @@ pub fn encode_dir_entry(
     let clus_max = match bits {
         FatBits::Fat12 => 0xFF6,
         FatBits::Fat16 => 0xFFF6,
+        // Fat32 首簇双域（:20 高 + :26 低）——本编码器只写 :26 低域，暂限
+        // ≤ 0xFFFF（高域补写随消费刀；encode_file_entry 同约定）。
+        FatBits::Fat32 => 0xFFFF,
     };
     if first_clus < 2 || first_clus > clus_max {
         return None;
@@ -784,6 +911,7 @@ pub fn init_dir_cluster(buf: &mut [u8], self_clus: u32, parent_clus: u32, bits: 
     let clus_max = match bits {
         FatBits::Fat12 => 0xFF6,
         FatBits::Fat16 => 0xFFF6,
+        FatBits::Fat32 => 0xFFFF, // 同 encode_dir_entry：:20 高域随消费刀。
     };
     if buf.len() < 64
         || self_clus < 2
