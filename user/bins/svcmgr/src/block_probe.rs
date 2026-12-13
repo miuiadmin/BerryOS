@@ -18,6 +18,14 @@ pub fn reply_wait(status: Status) -> Result<(), RpcFailure> {
     }
 }
 
+/// Parse only bytes actually received. No handles are accepted by this RPC.
+pub fn decode_reply(bytes: &[u8], count: usize) -> Result<u8, RpcFailure> {
+    bytes
+        .get(..count)
+        .and_then(berry_blkproto::parse_reply)
+        .ok_or(RpcFailure::MalformedReply)
+}
+
 /// A non-OK status alone does not establish that a device is absent.
 pub fn probe_reply(reply: Result<u8, RpcFailure>) -> Result<(), &'static [u8]> {
     match reply {
@@ -43,6 +51,23 @@ mod tests {
             Err(RpcFailure::ReplyTimeout)
         );
         assert_eq!(reply_wait(BERRY_ERR_BAD_HANDLE), Err(RpcFailure::Transport));
+    }
+
+    #[test]
+    fn only_one_recognized_status_byte_is_a_driver_reply() {
+        let buf = [ST_OK, ST_BAD];
+        assert_eq!(probe_reply(decode_reply(&buf, 1)), Ok(()));
+        for count in [0, 2, usize::MAX] {
+            assert_eq!(
+                probe_reply(decode_reply(&buf, count)),
+                Err(b"blkd bad reply".as_slice())
+            );
+        }
+        assert_eq!(decode_reply(&[0xff], 1), Err(RpcFailure::MalformedReply));
+        assert_eq!(
+            probe_reply(decode_reply(&[ST_RANGE], 1)),
+            Err(b"blkd read".as_slice())
+        );
     }
 
     #[test]

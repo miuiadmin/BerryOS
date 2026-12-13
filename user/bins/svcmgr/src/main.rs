@@ -99,7 +99,7 @@ use berry_exec::{
     VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_STRIDE, VIRTIO_MMIO_VA,
 };
 // P6 A-4：vblk 块设备服务消费自验（BLKD ok）的协议面。
-use berry_blkproto::{encode_request, parse_reply, OP_READ, OP_WRITE, SECTOR_SZ, ST_OK};
+use berry_blkproto::{encode_request, OP_READ, OP_WRITE, SECTOR_SZ, ST_OK};
 // P6 A-8c：vnet 网络服务消费自验（DNS ok）的协议面。
 use berry_netdproto as ndp;
 // app-0 a-2：.bap manifest v0 解析面（纯函数 crate，host 23 测同源）。
@@ -6393,7 +6393,7 @@ fn blk_rpc(h: Handle, op: u8, sector: u64, vmo: Handle) -> Result<u8, svcmgr::bl
     if berry_channel_recv(h, rep.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh) != 0 {
         return Err(RpcFailure::Transport);
     }
-    parse_reply(&rep[..nb]).ok_or(RpcFailure::MalformedReply)
+    svcmgr::block_probe::decode_reply(&rep, nb)
 }
 
 /// wm 订阅代发 RPC（wm 订阅私有通道刀——blk_rpc 先例形态）：4B
