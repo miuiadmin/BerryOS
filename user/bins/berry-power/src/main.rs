@@ -107,6 +107,7 @@ pub extern "C" fn _start(env: Handle) -> ! {
         park_forever();
     }
     let console = hs[0];
+    let quiet = blob.get(..nb) == Some(&b"bin/berry-power\0--quiet\0"[..]);
     // policy_bind 授权面：gift[2] 自描述对（svcmgr 递 stdin 条件装配）。
     // 旧面经 berry-libc `self_proc_h()` 取；本刀自解 env 块（nh < 3 = 老
     // 调用面 → auth=0，STATUS/COMMIT 由内核门拒，st/bd 负值如实打印）。
@@ -158,7 +159,9 @@ pub extern "C" fn _start(env: Handle) -> ! {
         core.util.max_est(),
         util_src as char
     );
-    line.flush(console);
+    if !quiet || rejected != 0 || applied != 4 || acks != 4 {
+        line.flush(console);
+    }
 
     // —— 起机自检③：policy4 四动作首提交（①placement/③weight/④EPP 经
     // 0x83 COMMIT 表条目三字段一次整表提交；②频率 = PM 域自家裁决，
@@ -168,7 +171,7 @@ pub extern "C" fn _start(env: Handle) -> ! {
     let (mut last_place, mut last_wd, mut last_epp) =
         (last.placement, last.weight_delta, last.epp_flags);
     let mut commit_seq_ok = 0u32;
-    let mut gen_echo = submit_policy4(&mut line, console, auth, &last);
+    let mut gen_echo = submit_policy4(&mut line, console, auth, &last, quiet);
 
     // —— 常驻事件循环 ——
     let mut tick: u32 = 0;
@@ -206,7 +209,7 @@ pub extern "C" fn _start(env: Handle) -> ! {
         if hint_changed {
             let t = now();
             if t >= next_commit_ok {
-                gen_echo = submit_policy4(&mut line, console, auth, &last);
+                gen_echo = submit_policy4(&mut line, console, auth, &last, quiet);
                 last_place = last.placement;
                 last_wd = last.weight_delta;
                 last_epp = last.epp_flags;
@@ -216,7 +219,7 @@ pub extern "C" fn _start(env: Handle) -> ! {
         }
 
         // ④ 心跳（首拍即打：起机链路活证；此后每 HEARTBEAT_EVERY 拍）
-        if tick % HEARTBEAT_EVERY == 0 {
+        if !quiet && tick % HEARTBEAT_EVERY == 0 {
             line.reset();
             let cap = core.caps.aggregate();
             let _ = write!(line, "PWRT tick n={} util={}", tick, core.util.max_est());
@@ -351,6 +354,7 @@ fn submit_policy4(
     console: Handle,
     auth: Handle,
     hints: &berry_power::ActionHints,
+    quiet: bool,
 ) -> u32 {
     let mut packed: u64 = 0;
     let mut key: u64 = 0;
@@ -382,7 +386,9 @@ fn submit_policy4(
         gen_echo,
         auth
     );
-    line.flush(console);
+    if !quiet || st != 0 || bd != 0 || echo != 0 {
+        line.flush(console);
+    }
     gen_echo
 }
 

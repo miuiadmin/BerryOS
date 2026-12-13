@@ -32,6 +32,7 @@ mod klog; // 阶段五第 14 步：klog! 宏（[ns][I|W|E] 整行单 PRINT_LOCK 
 mod kstack; // Wave 0 W0-8b：带 4KiB 硬件未映射守卫页的高半内核栈分配器（TTBR1 L1[2]）
 mod ktest;
 mod linear_console;
+mod usb_console;
 mod mem; // GUI-0：本仓 mem* 整数版覆写（内核 SIMD-free 合同 builtins 半边）
 mod mm;
 mod pi;
@@ -514,6 +515,7 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     let efi_boot = handoff.is_some();
     // 开机双模式 v4 携面快照（契约 §4）：handoff 稍后被 rootfs 装载 move 进
     // #69：fdt_paddr 先取走（handoff 下文 move 进 mm::init——同款先例）。
+    let keyboard_hint = handoff.filter(|h| h.version == 4).map(|h| h._r4).unwrap_or(0);
     let hoff_fdt_pa: u64 = handoff.filter(|h| h.version >= 4).map(|h| h.fdt_paddr).unwrap_or(0);
     // mm::init，先钉存（`efi_boot`/`gop_saved` 同款先例）。version < 4 的老
     // 交接帧与 -kernel 路整面缺席（`V4Info::ABSENT`：splash、旗全清、hz 0）。
@@ -1010,6 +1012,9 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         src.read_at(off, &mut label) && &label == b"shell\n"
     });
     if shell_image {
+        if serial_board && v4.boot_face != berry_hofface::BOOT_FACE_HEADLESS {
+            usb_console::publish(keyboard_hint);
+        }
         SHELL_IMAGE.store(true, core::sync::atomic::Ordering::Relaxed);
         berry_hal_aarch64::uart_puts(b"boot variant=shell\n");
     }
@@ -4629,6 +4634,7 @@ extern "C" fn task_console(arg: usize) -> ! {
     // 见下方 send 处）。
     let mut h_fb = fb_pipe_h();
     let mut mirror = linear_console::Mirror::take();
+    let mut usb = usb_console::Keyboard::open();
     // wait_many 四数组（栈上、EL1 内核高半——copy_from_user 的 EL1 分支收）。
     let hs = [h_end_k, h_dummy, h_rx, h_bsh];
     let sigs = [SIGNAL_READABLE, 1u64 << 32, RX_EV_BIT, SIGNAL_WRITABLE];
@@ -4702,10 +4708,14 @@ extern "C" fn task_console(arg: usize) -> ! {
         // IRQ 置位间的任意交错（早到/迟到/心跳超时顺带）都收敛到「环搬空 +
         // 位清零」，无丢唤醒窗口。
         berry_hal_aarch64::disable_irq();
-        let nrx = berry_hal_aarch64::uart::rx_pop_all(&mut rxbuf);
+        let mut nrx = berry_hal_aarch64::uart::rx_pop_all(&mut rxbuf);
         // SAFETY: 包络内与 RX IRQ 生产者串行；RX_EV_REF boot 后不变。
         unsafe { rx_ev_clear() };
         berry_hal_aarch64::enable_irq();
+        // USB runs in task context, after the PL011 ring has released its IRQ mask.
+        if let Some(kbd) = &mut usb {
+            nrx += kbd.poll(&mut rxbuf[nrx..]);
+        }
         for i in 0..nrx {
             let b = rxbuf[i];
             rx_total += 1;

@@ -52,6 +52,11 @@ jobs:
           python3 tools/test-workspace-locks.py
           python3 tools/check-workspace-locks.py
 
+      - name: ARM64 console USB HID descriptor and report tests
+        run: |
+          rustc --edition 2021 --test kernel/src/usb_console/hid.rs -o "$RUNNER_TEMP/berry-hid-test"
+          "$RUNNER_TEMP/berry-hid-test"
+
       - name: 镜像来源记录回归测试
         run: |
           python3 tools/test-image-build-record.py
