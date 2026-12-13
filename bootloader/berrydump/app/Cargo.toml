@@ -13,6 +13,7 @@ crate-type = ["staticlib", "rlib"]
 
 [features]
 x86-efi = ["dep:berry-loader"]
+x86-handoff = ["x86-efi"]
 
 [[bin]]
 name = "berrydump-x86"

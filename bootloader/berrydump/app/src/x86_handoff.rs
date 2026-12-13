@@ -1,0 +1,158 @@
+//! One-shot OVMF handoff to the real x86 kernel's diagnostic entry.
+//! Inherited firmware mapping is kept intact: this probe does not reclaim it.
+
+use super::{open_and_read, status, with_root, Result, LOAD_ERROR};
+use berry_efi::{
+    utf16_encode, EfiBootServices, EfiMemoryDescriptor, EfiSimpleTextOutputProtocol, EfiStatus,
+};
+use core::{arch::asm, ffi::c_void, mem::MaybeUninit, ptr, slice};
+
+const PAGE: usize = 4096;
+const SCRATCH_SIZE: usize = 1024 * 1024;
+const PHYS_BASE: u64 = 0x10_0000;
+const PHYS_TOP: u64 = 0x1000_0000; // this product probe uses a 256 MiB QEMU guest
+const INVALID_PARAMETER: EfiStatus = (1 << (usize::BITS - 1)) | 2;
+
+type FreePages = unsafe extern "efiapi" fn(u64, usize) -> EfiStatus;
+struct Image {
+    base: u64,
+    pages: usize,
+    entry: u64,
+}
+
+unsafe fn stage(bs: &EfiBootServices, free: FreePages, elf: &[u8]) -> Result<Image> {
+    let entry = berry_loader::x86_efi_note::entry(elf).map_err(|_| LOAD_ERROR)?;
+    let plan = berry_loader::boot_parse_x86_efi(elf, PHYS_BASE, PHYS_TOP, entry)
+        .map_err(|_| LOAD_ERROR)?;
+    let (first, top) = plan.span().ok_or(LOAD_ERROR)?;
+    let base = first & !(PAGE as u64 - 1);
+    let len = (top - base) as usize;
+    let pages = len / PAGE;
+    let mut address = base;
+    status((bs.allocate_pages)(2, 2, pages, &mut address))?;
+    let loaded = if address != base {
+        false
+    } else {
+        let out = slice::from_raw_parts_mut(base as *mut MaybeUninit<u8>, len);
+        berry_loader::boot_stage_x86_efi(elf, base, out, entry).is_ok()
+            && (0..len).all(|i| {
+                let offset = base + i as u64;
+                let byte = plan
+                    .segments()
+                    .iter()
+                    .find_map(|s| {
+                        let rel = offset.checked_sub(s.paddr)?;
+                        (rel < s.filesz).then(|| elf[(s.file_off + rel) as usize])
+                    })
+                    .unwrap_or(0);
+                ptr::read_volatile((base as *const u8).add(i)) == byte
+            })
+    };
+    if !loaded {
+        let _ = free(address, pages);
+        return Err(LOAD_ERROR);
+    }
+    Ok(Image { base, pages, entry })
+}
+
+unsafe fn load(image: *mut c_void, bs: &EfiBootServices) -> Result<Image> {
+    if bs.free_pages.is_null() {
+        return Err(LOAD_ERROR);
+    }
+    let free: FreePages = core::mem::transmute(bs.free_pages);
+    let mut scratch = 0u64;
+    status((bs.allocate_pages)(0, 2, SCRATCH_SIZE / PAGE, &mut scratch))?;
+    let result = if scratch == 0 {
+        Err(LOAD_ERROR)
+    } else {
+        let raw = scratch as *mut u8;
+        ptr::write_bytes(raw, 0, SCRATCH_SIZE);
+        let buffer = slice::from_raw_parts_mut(raw, SCRATCH_SIZE);
+        with_root(bs, image, |root| {
+            open_and_read(root, "\\KERNEL.ELF", buffer)
+        })
+        .and_then(|n| stage(bs, free, &buffer[..n]))
+    };
+    let cleanup = status(free(scratch, SCRATCH_SIZE / PAGE));
+    result.and_then(|kernel| match cleanup {
+        Ok(()) => Ok(kernel),
+        Err(code) => {
+            let _ = free(kernel.base, kernel.pages);
+            Err(code)
+        }
+    })
+}
+
+#[repr(align(16))]
+struct Map([MaybeUninit<u8>; 32768]);
+
+unsafe fn serial(bytes: &[u8]) {
+    for byte in bytes {
+        for _ in 0..65536 {
+            let lsr: u8;
+            asm!("in al, dx", in("dx") 0x3fdu16, out("al") lsr, options(nomem, nostack));
+            if lsr & 0x20 != 0 {
+                asm!("out dx, al", in("dx") 0x3f8u16, in("al") *byte, options(nomem, nostack));
+                break;
+            }
+        }
+    }
+}
+
+unsafe fn handoff(image: *mut c_void, bs: &EfiBootServices, entry: u64) -> ! {
+    let mut storage = Map([MaybeUninit::uninit(); 32768]);
+    let get_map = bs.get_memory_map;
+    let exit = bs.exit_boot_services;
+    for _ in 0..3 {
+        let mut len = storage.0.len();
+        let (mut key, mut stride, mut version) = (0usize, 0usize, 0u32);
+        let map = get_map(
+            &mut len,
+            storage.0.as_mut_ptr().cast::<EfiMemoryDescriptor>(),
+            &mut key,
+            &mut stride,
+            &mut version,
+        );
+        if map != 0 || len > storage.0.len() || stride == 0 || len < stride {
+            break;
+        }
+        // No firmware service between GetMemoryMap and ExitBootServices.
+        let code = exit(image, key);
+        if code == 0 {
+            asm!("cli", options(nomem, nostack));
+            serial(b"X86 EFI EBS ok\r\n");
+            asm!("jmp {entry}", entry = in(reg) entry, options(noreturn));
+        }
+        if code != INVALID_PARAMETER {
+            break;
+        }
+    }
+    // Firmware may have made a partial transition after an EBS attempt. Only
+    // direct serial and halt, never ConOut or a return through firmware.
+    serial(b"X86 EFI handoff failed\r\n");
+    loop {
+        asm!("cli", "hlt", options(nomem, nostack));
+    }
+}
+
+pub(super) unsafe fn run(
+    image: *mut c_void,
+    console: *mut EfiSimpleTextOutputProtocol,
+    bs: &EfiBootServices,
+) -> EfiStatus {
+    let kernel = load(image, bs);
+    let mut text = [0; 64];
+    utf16_encode(
+        if kernel.is_ok() {
+            "X86 EFI kernel staged\r\n"
+        } else {
+            "X86 EFI kernel load failed\r\n"
+        },
+        &mut text,
+    );
+    let _ = ((*console).output_string)(console, text.as_ptr());
+    match kernel {
+        Ok(k) => handoff(image, bs, k.entry),
+        Err(code) => code,
+    }
+}
