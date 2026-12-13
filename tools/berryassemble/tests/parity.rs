@@ -291,6 +291,32 @@ fn assert_reject_both(name: &str, text: &str) {
 }
 
 #[test]
+fn parity_product_capability_declarations() {
+    let acme = std::fs::read_to_string(repo_root().join("tools/drill/acme/product.toml")).unwrap();
+    let present = |fields: &str| format!("{acme}\n[product.capabilities]\n{fields}\n");
+    let valid = present("required = [\"storage:block\", \"mgmt:serial\"]\noptional = [\"mgmt:net\"]");
+    let parsed = lite::load_lite_product(&valid).unwrap().capabilities.unwrap();
+    assert_eq!(parsed.required, ["mgmt:serial", "storage:block"]);
+    assert_eq!(parsed.optional, ["mgmt:net"]);
+    assert!(lite::load_lite_product(&acme).unwrap().capabilities.is_none());
+    for text in [&valid, &present("")] {
+        assert!(py_load_lite(text).1);
+        assert!(lite::load_lite_product(text).unwrap().capabilities.is_some());
+    }
+    for (name, fields) in [
+        ("unknown group", "requires = []"),
+        ("wrong group type", "required = \"mgmt:serial\""),
+        ("non-string key", "optional = [1]"),
+        ("ambiguous mgmt", "required = [\"mgmt\"]"),
+        ("extra separator", "required = [\"storage:block:other\"]"),
+        ("duplicate key", "required = [\"storage:block\", \"storage:block\"]"),
+        ("overlapping groups", "required = [\"mgmt:serial\"]\noptional = [\"mgmt:serial\"]"),
+    ] {
+        assert_reject_both(name, &present(fields));
+    }
+}
+
+#[test]
 fn parity_load_lite_product() {
     // 语料 1：acme 参照物（现役语面——branding 注释化位不在场）
     let acme = std::fs::read_to_string(repo_root().join("tools/drill/acme/product.toml")).unwrap();

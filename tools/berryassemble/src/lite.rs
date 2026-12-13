@@ -57,8 +57,8 @@ const SIZE_MIB_RANGE: (u32, u32) = (48, 1024);
 const SPLIT_MIB_RANGE: (u32, u32) = (8, 64);
 const BOOT_KEYS: [&str; 2] = ["kernel", "params"];
 const STORAGE_KEYS: [&str; 3] = ["image_size_mib", "min_power_atomicity", "rootfs_split_mib"];
-const PRODUCT_KEYS: [&str; 10] = [
-    "apps", "board", "branding", "defaults", "desktop_env", "form", "name", "source", "trust",
+const PRODUCT_KEYS: [&str; 11] = [
+    "apps", "board", "branding", "capabilities", "defaults", "desktop_env", "form", "name", "source", "trust",
     "vendor",
 ];
 // v4 设备分级 P0 刀1：形态/档位双轴（add-only 扩键——缺省 = 未声明，rich
@@ -828,6 +828,7 @@ pub struct LiteProduct {
     pub profile: String,
     /// 十维 Wave 26：可插拔桌面开关（缺省 None = 未声明；server-headless 形态严禁 true）。
     pub desktop_env: Option<bool>,
+    pub capabilities: Option<ProductCapabilities>,
     /// 十维 Wave 26：六维能力分级模式（缺省空 = 未声明）。
     pub tier_mode: String,
     pub preset: Vec<String>,
@@ -910,6 +911,50 @@ pub fn load_lite_product(text: &str) -> Result<LiteProduct, Reject> {
     check_product_section(&mut p, need_table(&root, "product")?)?;
     check_platform_section(&mut p, need_table(&root, "platform")?)?;
     Ok(p)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProductCapabilities {
+    pub required: Vec<String>,
+    pub optional: Vec<String>,
+}
+
+fn capability_key(s: &str) -> bool {
+    let part = |p: &str| {
+        p.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && p.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    };
+    s.split_once(':').is_some_and(|(left, right)| part(left) && part(right))
+}
+
+fn check_product_capabilities(node: &Node) -> Result<ProductCapabilities, Reject> {
+    let Node::Table(sect) = node else {
+        return Err(Reject("product.capabilities: 应为节（键值表）".into()));
+    };
+    reject_unknown("product.capabilities", sect, &["required", "optional"], &[])?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut group = |key| -> Result<Vec<String>, Reject> {
+        let Some(node) = sect.get(key) else { return Ok(Vec::new()) };
+        let Node::Leaf(Val::Arr(values)) = node else {
+            return Err(Reject(format!("product.capabilities.{key}: 应为能力键数组")));
+        };
+        let mut sorted = Vec::with_capacity(values.len());
+        for item in values {
+            let Val::Str(value) = item else {
+                return Err(Reject(format!("product.capabilities.{key}: 应为 namespace:capability 形式的字符串")));
+            };
+            if !capability_key(value) {
+                return Err(Reject(format!("product.capabilities.{key}: 应为 namespace:capability 形式的字符串")));
+            }
+            if !seen.insert(value) {
+                return Err(Reject(format!("product.capabilities.{key}: 能力键重复或跨组")));
+            }
+            sorted.push(value.clone());
+        }
+        sorted.sort_unstable();
+        Ok(sorted)
+    };
+    Ok(ProductCapabilities { required: group("required")?, optional: group("optional")? })
 }
 
 fn check_product_section(p: &mut LiteProduct, sect: &View) -> Result<(), Reject> {
@@ -1006,6 +1051,10 @@ fn check_product_section(p: &mut LiteProduct, sect: &View) -> Result<(), Reject>
         )));
     }
     p.board = board;
+
+    if let Some(node) = sect.get("capabilities") {
+        p.capabilities = Some(check_product_capabilities(node)?);
+    }
 
     // [product.apps]——preset 必填 + override/priv_grants 可选（节在则执法）
     let apps = match sect.get("apps") {

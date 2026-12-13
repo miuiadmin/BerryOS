@@ -210,7 +210,7 @@ CANONICAL_FORMS = ("server-headless", "watch", "phone", "tablet", "desktop")
 FORMS = CANONICAL_FORMS + ("pc", "server")
 TIER_MODES = ("legacy-profile", "berry-tierface")
 TIER_PROFILES = ("t1", "t2", "t3", "t4", "t5", "t6")
-PRODUCT_KEYS = {"name", "vendor", "board", "form", "desktop_env", "apps", "branding",
+PRODUCT_KEYS = {"name", "vendor", "board", "form", "desktop_env", "apps", "branding", "capabilities",
                 "defaults", "source", "trust"}
 PRODUCT_DEFERRED = {"services"}                          # [product.services.replace]
 APPS_KEYS = {"preset", "priv_grants", "override"}        # G1：override = OEM 三包输入
@@ -294,6 +294,7 @@ class Product:
         self.board = ""
         self.form = ""             # 形态轴（五正交规范形态 + 兼容别名；缺省空=未声明）
         self.desktop_env = None    # 可选 bool：可插拔桌面开关（headless 禁止为 true）
+        self.capabilities = None   # 产品声明，不是应用授权或探测结果
         self.profile = ""          # 旧 1D 档位轴（t1..t6；兼容保留）
         self.tier_mode = ""        # 六维能力分级模式（legacy-profile | berry-tierface）
         self.arch = ""
@@ -602,6 +603,25 @@ def _check_locale_section(prod: Product, sect) -> None:
     prod.locale = loc
 
 
+def _check_product_capabilities(sect):
+    if not isinstance(sect, dict):
+        raise Reject("product.capabilities: 应为节（键值表）")
+    _reject_unknown("product.capabilities", sect, {"required", "optional"}, set())
+    groups, seen = {}, set()
+    for key in ("required", "optional"):
+        values = sect.get(key, [])
+        if not isinstance(values, list):
+            raise Reject(f"product.capabilities.{key}: 应为能力键数组")
+        for value in values:
+            if not isinstance(value, str) or not re.fullmatch(r"[a-z][a-z0-9-]*:[a-z][a-z0-9-]*", value):
+                raise Reject(f"product.capabilities.{key}: 应为 namespace:capability 形式的字符串")
+            if value in seen:
+                raise Reject(f"product.capabilities.{key}: 能力键重复或跨组")
+            seen.add(value)
+        groups[key] = sorted(values)
+    return groups
+
+
 def _check_product_section(prod: Product, sect: dict, src_dir: str,
                            lite: bool = False) -> None:
     """[product] 自由面 v0 子集（预装集/品牌资源路径/默认应用）。lite=True
@@ -640,6 +660,9 @@ def _check_product_section(prod: Product, sect: dict, src_dir: str,
     if prod.board not in BOARDS:
         raise Reject(f"product.board: 不在板表 {list(BOARDS)}（v0 板表单值——"
                      f"板表=平台仓数据文件，P8 前治理见 18 号增补 A；got {prod.board!r}）")
+
+    if "capabilities" in sect:
+        prod.capabilities = _check_product_capabilities(sect["capabilities"])
 
     # [product.apps].preset——预装集（v0 主读面，必填）
     apps = sect.get("apps")
@@ -1132,6 +1155,8 @@ def resolved_plan_json(prod, tier, board) -> str:
                  "override": dict(prod.apps_override)},
         "params": dict(prod.params),
     }
+    if prod.capabilities is not None:
+        doc["product"]["capabilities"] = prod.capabilities
     return _json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
 
 
@@ -2680,6 +2705,16 @@ launcher = "bin/berry-launcher"
                                   (row + " sha256=4", "唯一"), (row.replace("b" * 64, "0" * 64), "无效")):
             manifest.write_text(bad_text, encoding="ascii")
             leg_reject("坏打包清单原样报错、不回退", message, lambda: packed_kernel_sha(manifest))
+
+        declared_path = Path(mini_repo) / "products/x/product.toml"
+        declared_path.write_text(x_prod + '\n[product.capabilities]\n'
+                                 'required = ["storage:block", "mgmt:serial"]\n'
+                                 'optional = ["mgmt:net"]\n', encoding="utf-8")
+        declared = _json.loads(Path(do_product("x", o2, mini_repo)).read_text(encoding="utf-8"))
+        leg("capabilities" not in doc["product"]
+            and declared["product"].pop("capabilities") == {
+                "required": ["mgmt:serial", "storage:block"], "optional": ["mgmt:net"]}
+            and declared == doc, "能力声明只在显式声明时进入布局计划")
 
         # v4 刀2 真锚对账：仓内建内核在席 → plan kernel 段携 measured_sha
         try:
