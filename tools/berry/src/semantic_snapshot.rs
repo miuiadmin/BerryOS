@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-const MAX_INPUT: usize = 64 * 1024;
+pub(crate) const MAX_INPUT: usize = 64 * 1024;
 
 pub fn run(path: &Path, json_mode: bool) -> Result<()> {
     let meta = fs::metadata(path)?;

@@ -182,6 +182,21 @@ berry semantic-snapshot --input regions.p0 --json
 
 输入是已取得的普通文件，包含连续的 52 字节 P0 区域记录（最多 64 KiB，无文件头）；空文件表示空快照。成功输出单行 `berry.semantic-snapshot.v1` JSON，保留条目原序、编号和 UTF-8 标签，`source` 恒为 `offline-file`。文件错误返回 6；超限、残片或坏记录返回 7，且不输出部分成功结果。这个命令不从设备抓取数据、不查询当前帧，也不执行记录中的动作。
 
+### 创作离线语义测试数据
+
+`semantic-fixture` 接受版本化 JSON，写出可被 `semantic-snapshot` 读取的 `.p0`。例如把以下内容保存为 `watch.json`：
+
+```json
+{"schema":"berry.semantic-fixture.v1","regions":[{"node_id":9,"parent_id":0,"x":2,"y":4,"w":16,"h":24,"role":1,"actions":2,"state":1,"label":"开始"}]}
+```
+
+```sh
+berry semantic-fixture --input watch.json --output watch.p0 --json
+berry semantic-snapshot --input watch.p0 --json
+```
+
+数组按给定顺序编码；空数组合法。输入最多 1 MiB，输出最多 1260 条 P0 记录；标签按 UTF-8 字节计长度，不截断。所有字段必填，未知、重复或不符合 P0 的字段返回错误。请在自己的测试目录生成文件：目标必须尚不存在，且文件系统必须支持同目录硬链接，以便只发布完整文件。夹具可以声明动作位，但不会授予能力、查询真实设备或执行输入。
+
 ## 环境变量
 
 | 变量 | 作用 |
