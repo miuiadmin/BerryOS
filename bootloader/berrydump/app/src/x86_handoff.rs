@@ -11,6 +11,8 @@ const PAGE: usize = 4096;
 const SCRATCH_SIZE: usize = 1024 * 1024;
 const PHYS_BASE: u64 = 0x10_0000;
 const PHYS_TOP: u64 = 0x1000_0000; // this product probe uses a 256 MiB QEMU guest
+const USER_BASE: u64 = 0x20_0000;
+const USER_SIZE: usize = 0x20_0000;
 const INVALID_PARAMETER: EfiStatus = (1 << (usize::BITS - 1)) | 2;
 
 type FreePages = unsafe extern "efiapi" fn(u64, usize) -> EfiStatus;
@@ -83,6 +85,25 @@ unsafe fn load(image: *mut c_void, bs: &EfiBootServices) -> Result<Image> {
     })
 }
 
+unsafe fn reserve_user(bs: &EfiBootServices, kernel: Image) -> Result<Image> {
+    // The CPL3 test opens one full 2 MiB leaf. Claim every byte in it
+    // through firmware before touching it or exposing it to user mode.
+    let free: FreePages = core::mem::transmute(bs.free_pages);
+    let mut base = USER_BASE;
+    let result = status((bs.allocate_pages)(2, 2, USER_SIZE / PAGE, &mut base));
+    match result {
+        Ok(()) if base == USER_BASE => {
+            ptr::write_bytes(base as *mut u8, 0, USER_SIZE);
+            Ok(kernel)
+        }
+        outcome => {
+            if outcome.is_ok() { let _ = free(base, USER_SIZE / PAGE); }
+            let _ = free(kernel.base, kernel.pages);
+            Err(outcome.err().unwrap_or(LOAD_ERROR))
+        }
+    }
+}
+
 #[repr(align(16))]
 struct Map([MaybeUninit<u8>; 32768]);
 
@@ -121,7 +142,8 @@ unsafe fn handoff(image: *mut c_void, bs: &EfiBootServices, entry: u64) -> ! {
         if code == 0 {
             asm!("cli", options(nomem, nostack));
             serial(b"X86 EFI EBS ok\r\n");
-            asm!("jmp {entry}", entry = in(reg) entry, options(noreturn));
+            asm!("jmp {entry}", entry = in(reg) entry, in("rdi") USER_BASE,
+                 in("rsi") USER_SIZE, options(noreturn));
         }
         if code != INVALID_PARAMETER {
             break;
@@ -140,7 +162,7 @@ pub(super) unsafe fn run(
     console: *mut EfiSimpleTextOutputProtocol,
     bs: &EfiBootServices,
 ) -> EfiStatus {
-    let kernel = load(image, bs);
+    let kernel = load(image, bs).and_then(|kernel| reserve_user(bs, kernel));
     let mut text = [0; 64];
     utf16_encode(
         if kernel.is_ok() {
