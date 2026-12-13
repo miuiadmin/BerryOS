@@ -7,7 +7,7 @@
 
 **A Rust microkernel OS for the next generation of personal computing.**
 
-BerryOS asks whether one system architecture can make energy efficiency, isolation, and intelligent scheduling work together, from the wrist to the desktop. It starts with resource-constrained ARM64 systems, with wearables, mobile devices, and desktops as long-term directions.
+BerryOS targets watches, phones, tablets, desktops and headless servers with one microkernel. A product selects its shell and services; a phone UI is not a prerequisite. The most complete runnable target today is ARM64 on QEMU.
 
 At its core is **Meihe (莓核)**. Scheduling, memory, IPC, and capability enforcement stay in the kernel; file systems, networking, and drivers run in user space. The kernel stays small while BerryOS builds out its own bootloader, graphical desktop, and application SDK.
 
@@ -41,7 +41,7 @@ On Parallels Desktop 27 (Apple Silicon, 1 CPU, 1 GiB), the published beta.4 Shel
 
 Use the same architecture-specific raw disk as the source for each hypervisor. If a hypervisor requires a different container, convert it locally with `just export-vm-images <image.img>`; conversion neither changes the guest architecture nor proves boot compatibility. VMware and VirtualBox window keyboard acceptance remains unverified: each must boot the same guest build to visible `bsh>` and execute a command using the window keyboard, without serial injection.
 
-**Window keyboard test (source builds after beta.4):** on the supported ARM64 ACPI layout, the Shell uses a direct USB HID boot keyboard and a linear GOP console. With Parallels Desktop 27 on Apple Silicon and its CLI installed, run `python3 tools/smoke-arm64-window.py out/gpt/berryos-shell.img` after `just image-gpt`. The test uses a disposable one-CPU, 1 GiB VM, checks disk identity, types commands via virtual key events, and records output to a file (no serial input). Use `--no-serial` for a manual screenshot-only check. The driver supports a single root-port boot keyboard on the tested PCI controller, not arbitrary USB controllers or hubs. The published beta.4 disk predates this driver.
+**Window keyboard test (ARM64 beta.5 and corresponding source builds):** on the supported ARM64 ACPI layout, the Shell uses a direct USB HID boot keyboard and a linear GOP console. With Parallels Desktop 27 on Apple Silicon and its CLI installed, run `python3 tools/smoke-arm64-window.py out/gpt/berryos-shell.img` after `just image-gpt`. The test uses a disposable one-CPU, 1 GiB VM, checks disk identity, types commands via virtual key events, and records output to a file (no serial input). Use `--no-serial` for a manual screenshot-only check. The driver supports a single root-port boot keyboard on the tested PCI controller, not arbitrary USB controllers or hubs. The published beta.4 disk predates this driver.
 
 ## Quick start
 

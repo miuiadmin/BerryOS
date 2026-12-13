@@ -7,7 +7,7 @@
 
 **为下一代个人计算打造的 Rust 微内核操作系统。**
 
-BerryOS 想回答一个问题：从腕上设备到桌面电脑，能否用同一套系统架构，把能效、安全隔离和智能调度从一开始就做进去？项目从资源约束更严苛的 ARM64 设备形态起步，以可穿戴、移动设备和桌面为长期方向。
+BerryOS 用同一套微内核面向手表、手机、平板、电脑和无头服务器。各产品独立选择外壳和服务，不以手机界面为前提。当前可运行功能最完整的目标是 QEMU 上的 ARM64。
 
 核心是 **Meihe（莓核）**：把调度、内存、进程间通信和能力权限检查留在内核，把文件系统、网络和驱动放到用户态。小内核不等于小系统；BerryOS 正在这套底座上构建自己的引导程序、图形桌面和应用 SDK。
 
@@ -41,7 +41,7 @@ Parallels Desktop 27（Apple Silicon，单核、1 GiB）已用 beta.4 发布版 
 
 不同虚拟机使用同一来宾架构的原盘。若某工具要求另一种容器，可用 `just export-vm-images <image.img>` 在本地转换；转换不改变来宾架构，也不是启动兼容证明。VMware、VirtualBox 要分别从同一来宾构建启动，在窗口直接看到 `bsh>`、用键盘执行命令并见到结果；串口注入不算通过。
 
-**窗口键盘测试（beta.4 之后的源码构建）：** 在已适配的 ARM64 ACPI 硬件布局上，Shell 可通过直连 USB HID 启动键盘和线性 GOP 控制台交互。在 Apple Silicon 安装 Parallels Desktop 27 及其命令行工具后，运行 `just image-gpt`，再执行 `python3 tools/smoke-arm64-window.py out/gpt/berryos-shell.img`。脚本新建单核、1 GiB 的临时虚拟机，核对原盘摘要，经虚拟键盘键入命令，串口只输出到文件。加 `--no-serial` 只抓屏，需人工确认。驱动当前只覆盖实测 PCI 控制器上直连的一个启动键盘，不涵盖任意 USB 控制器或集线器。已发布的 beta.4 原盘早于该驱动。
+**窗口键盘测试（ARM64 beta.5 与对应源码构建）：** 在已适配的 ARM64 ACPI 硬件布局上，Shell 可通过直连 USB HID 启动键盘和线性 GOP 控制台交互。在 Apple Silicon 安装 Parallels Desktop 27 及其命令行工具后，运行 `just image-gpt`，再执行 `python3 tools/smoke-arm64-window.py out/gpt/berryos-shell.img`。脚本新建单核、1 GiB 的临时虚拟机，核对原盘摘要，经虚拟键盘键入命令，串口只输出到文件。加 `--no-serial` 只抓屏，需人工确认。驱动当前只覆盖实测 PCI 控制器上直连的一个启动键盘，不涵盖任意 USB 控制器或集线器。已发布的 beta.4 原盘早于该驱动。
 
 ## 快速上手
 
