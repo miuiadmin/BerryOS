@@ -35,7 +35,7 @@ def run(*argv):
 def verify(log, token):
     trace = log.replace(b'\r', b'')
     if trace.count(b'BerryOS boot ') != 1 or any(marker in trace for marker in (
-            b'=== EXCEPTION', b'VER mix', b'PWRT tick', b'kernel panic')):
+            b'=== EXCEPTION', b'VER mix', b'PWRT tick', b'kernel panic', b'xhci: poll status')):
         raise ValueError('boot count, guest exception, mixed build or noisy console')
     for marker in (b'boot variant=shell', b'xhci: HID console ready', b'eco: VER ok',
                    b'bsh> ', b'\nbsh is /bin/bsh\nbsh> ', b'\nguifbd not found\nbsh> ',
@@ -45,7 +45,7 @@ def verify(log, token):
             raise ValueError(f'missing ordered output: {marker!r}')
 
 
-def smoke(source, output, no_serial):
+def smoke(source, output, no_serial, ring_wrap):
     name = 'berry-kbd-' + secrets.token_hex(8)
     lab = output.resolve() / name
     lab.mkdir(parents=True, mode=0o700)
@@ -94,9 +94,30 @@ def smoke(source, output, no_serial):
                     raise TimeoutError('waiting for the guest prompt')
                 time.sleep(0.2)
         ctl('capture', '--file', lab / 'before.png')
-        for line in ('clear', 'type bsh', 'type guifbd', 'run echo ' + token, 'free'):
+
+        def type_command(line):
             for key in line + '\n':
                 ctl('send-key-event', '--scancode', KEYS[key], '--delay', '45')
+
+        if ring_wrap:
+            # 9 * 25 keystrokes plus releases traverse the 255-TRB input ring
+            # and 256-entry event ring. Require each random result separately.
+            tests = []
+            for i in range(9):
+                value = 'loop-' + str(i) + '-' + secrets.token_hex(4)
+                tests.append(('run echo ' + value, value))
+            tests.append(('run echo tezz\b\bst', 'test'))
+            for cmd, value in tests:
+                start = log.stat().st_size
+                type_command(cmd)
+                end = time.monotonic() + 5
+                while b'\n' + value.encode('ascii') + b'\nbsh> ' not in log.read_bytes()[start:].replace(b'\r', b''):
+                    if time.monotonic() > end:
+                        raise ValueError('missing keyboard loop output: ' + value)
+                    time.sleep(0.1)
+            ctl('capture', '--file', lab / 'wrap.png')
+        for line in ('clear', 'type bsh', 'type guifbd', 'run echo ' + token, 'free'):
+            type_command(line)
         time.sleep(0.5)
         ctl('capture', '--file', lab / 'after.png')
         print('Expected standalone output:', token, 'SHA256:', sha)
@@ -120,5 +141,8 @@ if __name__ == '__main__':
     parser.add_argument('image', type=Path)
     parser.add_argument('--out', type=Path, default=Path('out/keyboard'))
     parser.add_argument('--no-serial', action='store_true', help='manual screenshot-only check')
+    parser.add_argument('--ring-wrap', action='store_true', help='exercise two ring boundaries and backspace')
     args = parser.parse_args()
-    smoke(args.image.resolve(strict=True), args.out, args.no_serial)
+    if args.ring_wrap and args.no_serial:
+        parser.error('--ring-wrap needs the output-only serial witness')
+    smoke(args.image.resolve(strict=True), args.out, args.no_serial, args.ring_wrap)

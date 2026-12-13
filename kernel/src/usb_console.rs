@@ -1,6 +1,6 @@
 //! Poll one direct-attached USB boot keyboard on the KBD1 xHCI layout.
-//! A single owner (task_console) and single outstanding TD keep the event-ring
-//! consumer bounded. No IRQ, hotplug, hubs, LEDs, autorepeat or persistence.
+//! One owner (task_console) and a fixed FIFO of interrupt transfers keep the
+//! event-ring consumer bounded. No IRQ, hotplug, hubs, LEDs, autorepeat or persistence.
 //! If anything fails the PL011 input remains live. Never probe unknown boards.
 mod hid;
 use berry_hal_aarch64 as hal;
@@ -19,6 +19,11 @@ const CTRL: usize = 24576;
 const INTR: usize = 28672;
 const DESC: usize = 32768;
 const REPORT: usize = 36864;
+// Buffer complete press/release pairs even between scheduler wakeups. Every
+// queued transfer owns a different cache line until its completion is consumed.
+const REPORTS: usize = 16;
+const REPORT_STRIDE: usize = 64;
+const _: () = assert!(REPORT + REPORTS * REPORT_STRIDE <= 40960);
 #[repr(C, align(4096))]
 struct Arena([u8; 40960]);
 // Coherent DMA on the admitted virtual controller only. The static arena is
@@ -147,7 +152,8 @@ pub struct Keyboard {
     slot: u32,
     dci: u32,
     keys: hid::Keys,
-    pending: u64,
+    pending: [u64; REPORTS],
+    oldest: usize,
     active: bool,
     saved_command: u16,
 }
@@ -225,11 +231,12 @@ impl Keyboard {
         self.completion(32, t)?;
         Some(())
     }
-    fn submit(&mut self) {
-        self.pending = self
-            .intr
-            .trb(pa(REPORT), 8, (1 << 10) | (1 << 5) | (1 << 2));
-        wr(DB + self.slot as usize * 4, self.dci);
+    fn enqueue_report(&mut self, index: usize) {
+        self.pending[index] = self.intr.trb(
+            pa(REPORT + index * REPORT_STRIDE),
+            8,
+            (1 << 10) | (1 << 5) | (1 << 2),
+        );
     }
     fn port(&mut self, id: u32) -> Option<()> {
         let po = OP + 0x400 + ((id - 1) as usize) * 16;
@@ -307,7 +314,10 @@ impl Keyboard {
         self.command(12, pa(INPUT), self.slot)?;
         self.setup(0x0900, u16::from(endpoint.config), 0, 0)?;
         self.setup(0x0b21, 0, u16::from(endpoint.interface), 0)?;
-        self.submit();
+        for index in 0..REPORTS {
+            self.enqueue_report(index);
+        }
+        wr(DB + self.slot as usize * 4, self.dci);
         Some(())
     }
 
@@ -350,7 +360,8 @@ impl Keyboard {
             slot: 0,
             dci: 0,
             keys: hid::Keys::default(),
-            pending: 0,
+            pending: [0; REPORTS],
+            oldest: 0,
             active: false,
             saved_command,
         };
@@ -421,7 +432,8 @@ impl Keyboard {
             return 0;
         }
         let mut n = 0;
-        for _ in 0..8 {
+        let mut rearmed = false;
+        for _ in 0..REPORTS {
             if dst.len() - n < 18 {
                 break;
             }
@@ -431,7 +443,7 @@ impl Keyboard {
             }
             if e.c >> 24 != self.slot
                 || (e.c >> 16) & 31 != self.dci
-                || e.p != self.pending
+                || e.p != self.pending[self.oldest]
                 || e.code() != 1
                 || e.s & 0x00ff_ffff != 0
             {
@@ -442,10 +454,15 @@ impl Keyboard {
             sync();
             let mut report = [0u8; 8];
             for (i, b) in report.iter_mut().enumerate() {
-                *b = unsafe { ptr(REPORT + i).read_volatile() };
+                *b = unsafe { ptr(REPORT + self.oldest * REPORT_STRIDE + i).read_volatile() };
             }
             n += self.keys.decode(report, &mut dst[n..]);
-            self.submit();
+            self.enqueue_report(self.oldest);
+            self.oldest = (self.oldest + 1) % REPORTS;
+            rearmed = true;
+        }
+        if rearmed && self.active {
+            wr(DB + self.slot as usize * 4, self.dci);
         }
         n
     }
