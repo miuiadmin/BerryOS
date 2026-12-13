@@ -239,6 +239,9 @@ jobs:
           done
           (cd bundle-image && sha256sum --check --strict SHA256SUMS.txt)
           (cd bundle-shell && sha256sum --check --strict SHA256SUMS.txt)
+          # Release 资产按 basename 扁平命名。两束的清单共用一个记录；
+          # 如记录漂移，必须在上传前失败，而非用 --clobber 相互覆盖。
+          cmp bundle-image/build-record.json bundle-shell/build-record.json
           cp bundle-image/SHA256SUMS.txt SHA256SUMS-image.txt
           cp bundle-shell/SHA256SUMS.txt SHA256SUMS-shell.txt
           gh release upload "${TAG}" \
@@ -248,7 +251,7 @@ jobs:
             bundle-shell/berryos-shell.vmdk bundle-shell/berryos-shell.vdi \
             bundle-shell/berryos-shell.qcow2 bundle-shell/berryos-shell.vmx \
             bundle-shell/berryos-shell.ovf bundle-shell/berryos-shell.mf \
-            bundle-shell/cli-boot-serial.log bundle-shell/build-record.json \
+            bundle-shell/cli-boot-serial.log \
             SHA256SUMS-image.txt SHA256SUMS-shell.txt \
             --clobber
           echo "已挂到 Release ${TAG}"
