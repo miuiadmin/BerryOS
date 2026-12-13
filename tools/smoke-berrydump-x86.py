@@ -3,24 +3,44 @@
 
 import argparse
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
 import time
 
 
-MARKERS = (b"BerryDump V-5a device facts", b"fw:", b"cfg:", b"xsdt: n=", b"pci:", b"BerryDump done")
+BANNER = b"BerryDump V-5a device facts (V-5a-0)"
+TERMINAL_CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 def diagnostic_complete(serial):
-    progress = 0
-    for line in serial.splitlines():
-        if line.startswith(MARKERS[0]):
-            progress = 1
-        elif progress and line.startswith(MARKERS[progress]):
-            progress += 1
-            if progress == len(MARKERS):
+    """Require actual q35 facts from one complete diagnostic invocation."""
+    step = 0
+    for raw in serial.split(b"\n")[:-1]:  # A partially written line is not evidence.
+        line = TERMINAL_CSI.sub(b"", raw).rstrip(b"\r")
+        if line.startswith((b"BdsDxe:", b"ResetSystem")):
+            step = 0
+        elif line.startswith(b"BerryDump V-5a"):
+            step = int(line == BANNER)
+        elif step == 1 and re.fullmatch(rb"fw: .+ fw=0x[0-9a-f]+ uefi=0x[0-9a-f]+", line):
+            step = 2
+        elif step == 2 and re.fullmatch(rb"cfg: n=[1-9][0-9]* acpi20=[1-9][0-9]* dtb=0 other=[0-9]+", line):
+            step = 3
+        elif step == 3:
+            tables = re.fullmatch(rb"xsdt: n=[1-9][0-9]* \[([^]]+)\]", line)
+            if tables and {b"APIC", b"MCFG"}.issubset(tables[1].split()):
+                step = 4
+        elif step == 4 and re.fullmatch(rb"pci: n=[1-9][0-9]*", line):
+            step = 5
+        elif step == 5 and re.fullmatch(
+            rb"pci\[[0-9]+\]: loc=[0-9]+/[0-9]+/[0-9]+ ven=[0-9a-f]{4} dev=[0-9a-f]{4} c=0c0330 XHCI", line
+        ):
+            step = 6
+        if line.startswith(b"BerryDump done"):
+            if step == 6 and line == b"BerryDump done":
                 return True
+            step = 0
     return False
 
 
@@ -51,8 +71,7 @@ def smoke(image, firmware, variables, log, timeout):
                         if vm.poll() is not None:
                             raise ValueError(f"QEMU exited {vm.returncode}; see {log}")
                         if time.monotonic() >= deadline:
-                            missing = [marker.decode() for marker in MARKERS if marker not in serial]
-                            raise ValueError(f"EFI diagnostic did not finish: {missing}; see {log}")
+                            raise ValueError(f"No complete ACPI/XHCI diagnostic invocation; see {log}")
                         time.sleep(0.25)
                 finally:
                     if vm.poll() is None:
