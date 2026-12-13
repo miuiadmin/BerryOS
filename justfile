@@ -2864,10 +2864,10 @@ image-x86-kernel-probe: build-x86
     host=$(rustc -vV | sed -n 's/^host: //p')
     lld="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
     rustc --edition 2021 --target x86_64-unknown-none --crate-type lib --emit obj \
-        arch/x86_64/src/probe_flat.rs -o "$stage/user.o"
-    "$lld" -flavor ld -m elf_x86_64 -e user_prog_start --oformat=binary \
-        -o "$stage/user.bin" "$stage/user.o"
-    python3 tools/mkcpio.py "$stage/ROOTFS.CPI" "boot/x86-probe.bin=$stage/user.bin"
+        arch/x86_64/src/probe_user.rs -o "$stage/user.o"
+    "$lld" -flavor ld -m elf_x86_64 -T arch/x86_64/link-probe-user.ld -z max-page-size=4096 \
+        -o "$stage/user.elf" "$stage/user.o"
+    python3 tools/mkcpio.py "$stage/ROOTFS.CPI" "boot/x86-probe.elf=$stage/user.elf"
     python3 tools/mkfat.py "$stage/berryos-x86-kernel-probe.img" \
         --put "$target/x86_64-unknown-uefi/release/berrydump-x86.efi:/EFI/BOOT/BOOTX64.EFI" \
         --put "{{X86_KERNEL}}:/KERNEL.ELF" \
