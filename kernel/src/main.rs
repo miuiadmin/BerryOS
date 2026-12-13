@@ -1000,6 +1000,19 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // G5 内核半（§1.6-补）：boot-params 扫描在 rootfs 入静态槽**之前**
     //（借本地 buf；通道裁决 + 消费契约 = bootparams.rs 头注）。件缺 =
     // None 静默（空 params 不投放的工具侧合同——默认镜像零行）。
+    // Only an explicit Shell rootfs stamp opts into a direct interactive boot.
+    // A damaged full image missing GUI files must not be silently reclassified.
+    let shell_image = rootfs.as_ref().is_some_and(|(_, buf)| {
+        use bootparams::ByteSource;
+        let src = buf.params_src();
+        let Some((off, 6)) = bootparams::find(&src, b"etc/berry-variant") else { return false; };
+        let mut label = [0; 6];
+        src.read_at(off, &mut label) && &label == b"shell\n"
+    });
+    if shell_image {
+        SHELL_IMAGE.store(true, core::sync::atomic::Ordering::Relaxed);
+        berry_hal_aarch64::uart_puts(b"boot variant=shell\n");
+    }
     let boot_params = rootfs
         .as_ref()
         .and_then(|(_, buf)| bootparams::scan(&buf.params_src()));
@@ -1180,7 +1193,8 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     );
 
     // 取指一致性取证开关：fw_cfg 具名键 `opt/berry/noicsync` 在席即关掉用户页的 PoU 指令缓存同步（vmar.rs `icache_sync_page` 头注）——只给「同一份二进制、只去掉修复」的突变体对照用；关早于 ktest 与首个用户页装入，门控自证行。只在 ktest 靴（`opt/berry/noktest` 缺席）认这个键：它关掉的是正确性修复，生产靴带了键也照常同步并打一行指路。
-    let noktest_present = serial_board || berry_hal_aarch64::fwcfg::find_file(NOKTEST_PROBE_NAME).is_some();
+    let noktest_present = serial_board || shell_image
+        || berry_hal_aarch64::fwcfg::find_file(NOKTEST_PROBE_NAME).is_some();
     PROD_FORM.store(noktest_present, core::sync::atomic::Ordering::Relaxed);
     if berry_hal_aarch64::fwcfg::find_file(NOICSYNC_GATE_NAME).is_some() {
         if noktest_present {
@@ -7652,7 +7666,8 @@ const RWAKE_PROBE_NAME: &str = "opt/berry/rwake";
 
 /// P0-4 生产模式开关的 fw_cfg 具名项名（在位 = 跳过 ktest/bench——手跑/生产专递 `-fw_cfg name=opt/berry/noktest,string=1`；RT/SOAK_PROBE_NAME 同款「两侧对读维护」纪律，极性反转：缺席 = 默认全跑 = smoke 零漂移）。
 const NOKTEST_PROBE_NAME: &str = "opt/berry/noktest";
-pub(crate) const DPG_NOKTEST_PROBE_NAME: &str = NOKTEST_PROBE_NAME;
+// Recorded while the rootfs is still a read-only view, before the first task.
+static SHELL_IMAGE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// 取指一致性取证开关的 fw_cfg 具名项名（在位 = 关掉用户页的 PoU 指令缓存同步，见 `vmar::icache_sync_page` 与 ktest `test_icache_page`；缺席 = 同步恒在；只在 ktest 靴认——生产靴带了键也照常同步）。
 const NOICSYNC_GATE_NAME: &str = "opt/berry/noicsync";
@@ -7723,7 +7738,9 @@ const USER_ENV_IT_WAIT: usize = 1 << 3;
 /// ——门键注入错误不静默砍演示面；display 畸形降级 None 同族纪律）。
 fn demo_face_on() -> bool {
     use berry_hal_aarch64::fwcfg;
-    if berry_hal_aarch64::alt_board() { return false; }
+    if berry_hal_aarch64::alt_board() || SHELL_IMAGE.load(core::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     let e = match fwcfg::find_file(DEMO_FACE_PROBE_NAME) {
         Some(e) => e,
         None => return true,
