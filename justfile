@@ -2824,6 +2824,21 @@ run-x86: build-x86
 smoke-x86: build-x86
     {{BASH}} tools/smoke-x86.sh "{{X86_KERNEL}}"
 
+# x86_64 UEFI 设备诊断盘；不是 BerryOS 内核或产品镜像。
+image-berrydump-x86:
+    #!/bin/sh
+    set -eu
+    mkdir -p out
+    target="$PWD/target-berrydump-x86"
+    CARGO_TARGET_DIR="$target" cargo build --locked --release \
+        --manifest-path bootloader/berrydump/Cargo.toml --target x86_64-unknown-uefi \
+        --features x86-efi --bin berrydump-x86
+    stage=$(mktemp -d out/.berrydump-x86.XXXXXXXX)
+    trap 'rm -rf "$stage"' EXIT
+    python3 tools/mkfat.py "$stage/berrydump-x86_64.img" \
+        --put "$target/x86_64-unknown-uefi/release/berrydump-x86.efi:/EFI/BOOT/BOOTX64.EFI"
+    mv "$stage/berrydump-x86_64.img" out/berrydump-x86_64.img
+
 # S-2b 副核参与冒烟——十一相（`docs/SMP-S2实施设计草案-v1.0.md` §5.1 起源双相，
 # 相 3-8 = S-3b/S-4/S-5b/S-5c 逐相增扩，相 9-10 = 九刀遗漏审计清偿增扩，相 11 =
 # 回收排水刀增扩）：
