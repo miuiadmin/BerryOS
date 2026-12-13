@@ -174,7 +174,7 @@ pub fn root_child_prop(dtb: &[u8], node: &[u8], prop: &[u8]) -> Option<u64> {
 /// 逐串精确比对——子串命中不算，`"qemu,fw-cfg-foo"` ≠ `"qemu,fw-cfg"`）。
 ///
 /// 兼判定律单源（issue #69 门控的读臂）：QEMU virt 把 fw_cfg 挂在根下
-/// （`/fw-cfg@9020000`，`compatible = "qemu,fw-cfg"`）；商品固件的 DTB
+/// （`/fw-cfg@9020000`，`compatible = "qemu,fw-cfg-mmio"`）；商品固件的 DTB
 /// 无该节点 = 该机器无 fw_cfg、不得触碰其 MMIO 的判定依据。根节点自身的
 /// `compatible`（深度 1）不计——只认根的直接子节点（设备节点层）。
 /// 畸形 DTB 一律 `None`（与走查器同语义，消费侧按「无法判定」处理）。
@@ -199,11 +199,29 @@ pub fn root_child_has_compatible(dtb: &[u8], want: &[u8]) -> Option<bool> {
 
 /// QEMU virt fw_cfg 节点的 `compatible` 串（`hw/arm/virt.c` 定值——MMIO
 /// 传输形态的声明串）。
-pub const FW_CFG_COMPATIBLE: &[u8] = b"qemu,fw-cfg";
+pub const FW_CFG_COMPATIBLE: &[u8] = b"qemu,fw-cfg-mmio";
 
 /// DTB 是否声明 fw_cfg（根直接子节点 `compatible` 列表含 [`FW_CFG_COMPATIBLE`]）。
 pub fn has_fw_cfg(dtb: &[u8]) -> Option<bool> {
-    root_child_has_compatible(dtb, FW_CFG_COMPATIBLE)
+    // 只接收 QEMU virt 的固定 MMIO 设备元组。reg、status 与 compatible
+    // 必须来自同一子节点；仅在别处搜到一个兼容串不构成寄存器访问许可。
+    let (mut compatible, mut reg, mut enabled) = (None, None, None);
+    walk_root_child(dtb, b"fw-cfg@9020000", |pname, dt, off, len| {
+        let value = dt.get(off..off.checked_add(len)?)?;
+        match pname {
+            b"compatible" if compatible.is_none() => {
+                compatible = Some(value.ends_with(&[0]) && value.split(|&b| b == 0).any(|c| c == FW_CFG_COMPATIBLE));
+            }
+            b"reg" if reg.is_none() => {
+                reg = Some(len == 16 && prop_u64(dt, off, 8)? == 0x0902_0000 && prop_u64(dt, off+8, 8)? == 24);
+            }
+            b"status" if enabled.is_none() => enabled = Some(matches!(value, b"okay\0" | b"ok\0")),
+            b"compatible" | b"reg" | b"status" => return None,
+            _ => {}
+        }
+        Some(())
+    })?;
+    Some(compatible == Some(true) && reg == Some(true) && enabled != Some(false))
 }
 
 /// 在合法 FDT 里找根的直接子节点 `/memory` 或 `/memory@*` 的 `reg` 属性，返回
@@ -777,61 +795,20 @@ mod tests {
 
 
     /// 手搓含 `fw-cfg@9020000` 根子节点的 FDT（issue #69 门控读臂的命中夹具）。
-    /// 结构：/ { chosen{...}; fw-cfg@9020000 { compatible = "qemu,fw-cfg"; }; }。
     fn build_dtb_with_fwcfg(compatible: &[u8]) -> Vec<u8> {
-        let mut strings: Vec<u8> = Vec::new();
-        let mut off = |name: &str, strings: &mut Vec<u8>| -> usize {
-            let at = strings.len();
-            strings.extend_from_slice(name.as_bytes());
-            strings.push(0);
-            at
-        };
-        let off_start = off("linux,initrd-start", &mut strings);
-        let off_end = off("linux,initrd-end", &mut strings);
-        let off_compat = off("compatible", &mut strings);
-        let mut dt = Vec::new();
-        dt.extend_from_slice(&be32(0)); dt.extend_from_slice(&be32(0));
-        let pos_struct = dt.len(); dt.extend_from_slice(&be32(0));
-        let pos_strings = dt.len(); dt.extend_from_slice(&be32(0));
-        dt.extend_from_slice(&be32(0));
-        dt.extend_from_slice(&be32(17)); dt.extend_from_slice(&be32(16));
-        dt.extend_from_slice(&be32(0)); dt.extend_from_slice(&be32(0));
-        dt.extend_from_slice(&be32(0));
-        assert_eq!(dt.len(), FDT_HEADER_LEN);
-        dt.extend_from_slice(&[0u8; RSV_TERM_LEN]);
-        let at_struct = dt.len();
-        dt.extend_from_slice(&be32(FDT_BEGIN_NODE));
-        dt.push(0); dt.extend_from_slice(&[0; 3]);
-        dt.extend_from_slice(&be32(FDT_BEGIN_NODE));
-        dt.extend_from_slice(b"chosen\0"); dt.extend_from_slice(&[0; 1]);
-        dt.extend_from_slice(&be32(FDT_PROP));
-        dt.extend_from_slice(&be32(4)); dt.extend_from_slice(&be32(off_start as u32));
-        dt.extend_from_slice(&be32(0x4200_0000));
-        dt.extend_from_slice(&be32(FDT_PROP));
-        dt.extend_from_slice(&be32(4)); dt.extend_from_slice(&be32(off_end as u32));
-        dt.extend_from_slice(&be32(0x4280_0000));
-        dt.extend_from_slice(&be32(FDT_END_NODE));
-        dt.extend_from_slice(&be32(FDT_BEGIN_NODE));
-        dt.extend_from_slice(b"fw-cfg@9020000\0");
-        while dt.len() & 3 != 0 { dt.push(0); }
-        dt.extend_from_slice(&be32(FDT_PROP));
-        dt.extend_from_slice(&be32(compatible.len() as u32));
-        dt.extend_from_slice(&be32(off_compat as u32));
-        dt.extend_from_slice(compatible);
-        while dt.len() & 3 != 0 { dt.push(0); }
-        dt.extend_from_slice(&be32(FDT_END_NODE));
-        dt.extend_from_slice(&be32(FDT_END_NODE));
-        dt.extend_from_slice(&be32(FDT_END));
-        while dt.len() & 3 != 0 { dt.push(0); }
-        let at_strings = dt.len();
-        dt.extend_from_slice(&strings);
-        dt[0..4].copy_from_slice(&be32(FDT_MAGIC));
-        let total = dt.len() as u32;
-        dt[4..8].copy_from_slice(&be32(total));
-        dt[pos_struct..pos_struct + 4].copy_from_slice(&be32(at_struct as u32));
-        dt[pos_strings..pos_strings + 4].copy_from_slice(&be32(at_strings as u32));
-        dt[OFF_MEM_RSVMAP..OFF_MEM_RSVMAP + 4].copy_from_slice(&be32(FDT_HEADER_LEN as u32));
-        dt
+        let reg = [be64(0x0902_0000).to_vec(), be64(24).to_vec()].concat();
+        build_fdt(&[], &[("fw-cfg@9020000", &[("reg", reg), ("compatible", compatible.to_vec())])])
+    }
+
+    #[test]
+    fn compatible_is_not_sufficient_for_an_mmio_write() {
+        for (base, size, status) in [(0x0902_0000, 24, "disabled"), (0x0903_0000, 24, "okay"), (0x0902_0000, 16, "okay")] {
+            let props = [("reg", [be64(base).to_vec(), be64(size).to_vec()].concat()),
+                         ("compatible", b"qemu,fw-cfg-mmio\0".to_vec()), ("status", [status.as_bytes(), &[0]].concat())];
+            assert_eq!(has_fw_cfg(&build_fdt(&[], &[("fw-cfg@9020000", &props)])), Some(false));
+        }
+        let no_reg = [("compatible", b"qemu,fw-cfg-mmio\0".to_vec())];
+        assert_eq!(has_fw_cfg(&build_fdt(&[], &[("fw-cfg@9020000", &no_reg)])), Some(false));
     }
 
     #[test]
@@ -843,11 +820,11 @@ mod tests {
 
     #[test]
     fn has_fw_cfg_node_present() {
-        // 命中：根子节点 fw-cfg@9020000 带 compatible = "qemu,fw-cfg"。
-        let dtb = build_dtb_with_fwcfg(b"qemu,fw-cfg\0");
+        // 命中：根子节点 fw-cfg@9020000 带 compatible = "qemu,fw-cfg-mmio"。
+        let dtb = build_dtb_with_fwcfg(b"qemu,fw-cfg-mmio\0");
         assert_eq!(has_fw_cfg(&dtb), Some(true));
         // 兼容列表多串（首串不中、次串中）——逐串精确比对。
-        let dtb2 = build_dtb_with_fwcfg(b"vendor,board\0qemu,fw-cfg\0");
+        let dtb2 = build_dtb_with_fwcfg(b"vendor,board\0qemu,fw-cfg-mmio\0");
         assert_eq!(has_fw_cfg(&dtb2), Some(true));
     }
 
@@ -861,7 +838,7 @@ mod tests {
     #[test]
     fn has_fw_cfg_malformed_none() {
         // 畸形（坏魔数）= None——消费侧按「无法判定」走保守路径。
-        let mut dtb = build_dtb_with_fwcfg(b"qemu,fw-cfg\0");
+        let mut dtb = build_dtb_with_fwcfg(b"qemu,fw-cfg-mmio\0");
         dtb[0] = 0x00;
         assert_eq!(has_fw_cfg(&dtb), None);
     }

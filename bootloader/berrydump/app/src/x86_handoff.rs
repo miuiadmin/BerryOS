@@ -86,8 +86,8 @@ unsafe fn load(image: *mut c_void, bs: &EfiBootServices) -> Result<Image> {
 }
 
 unsafe fn reserve_user(bs: &EfiBootServices, kernel: Image) -> Result<Image> {
-    // The CPL3 test opens one full 2 MiB leaf. Claim every byte in it
-    // through firmware before touching it or exposing it to user mode.
+    // Reserve and clear the entire temporary 2 MiB identity leaf. The kernel
+    // replaces it before CPL3, exposing only the code and stack pages.
     let free: FreePages = core::mem::transmute(bs.free_pages);
     let mut base = USER_BASE;
     let result = status((bs.allocate_pages)(2, 2, USER_SIZE / PAGE, &mut base));

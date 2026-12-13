@@ -1584,7 +1584,8 @@ unsafe fn efi_install_user_pages() -> bool {
     let table = core::ptr::addr_of_mut!(efi_user_pt).cast::<u64>();
     let l4 = core::ptr::addr_of_mut!(pml4).cast::<u64>();
     let l3 = core::ptr::addr_of_mut!(pdpt).cast::<u64>();
-    let leaf = core::ptr::addr_of_mut!(pd).cast::<u64>().add(1);
+    let l2 = core::ptr::addr_of_mut!(pd).cast::<u64>();
+    let leaf = l2.add(1);
     core::ptr::write_bytes(table, 0, 512);
     table.write_volatile(ENTRY);
     table.add(511).write_volatile(STACK);
@@ -1598,7 +1599,12 @@ unsafe fn efi_install_user_pages() -> bool {
     let cr3: u64;
     asm!("mov {}, cr3", out(reg) cr3, options(nostack));
     cr3 == l4 as u64 && cr0 & WP != 0 && rdmsr(MSR_EFER) & NXE != 0
-        && l4.read_volatile() & 7 == 7 && l3.read_volatile() & 7 == 7
+        // Follow the exact hierarchy just installed, not merely matching low
+        // permission bits. None of its siblings (including GOP) may grant U/S.
+        && l4.read_volatile() & !AD == (l3 as u64 | 7)
+        && l3.read_volatile() & !AD == (l2 as u64 | 7)
+        && (1..512).all(|i| (l4.add(i).read_volatile() | l3.add(i).read_volatile()) & 4 == 0)
+        && (0..512).all(|i| i == 1 || l2.add(i).read_volatile() & 4 == 0)
         && leaf.read_volatile() & !AD == (table as u64 | 7)
         && table.read_volatile() & !AD == ENTRY && table.add(511).read_volatile() & !AD == STACK
         && (1..511).all(|i| table.add(i).read_volatile() == 0)

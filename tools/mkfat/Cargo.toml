@@ -21,3 +21,8 @@ path = "src/main.rs"
 
 # 独立小工作区标记（tools/mkcpio 同款形态——根 workspace 自动上溯在此截断）
 [workspace]
+
+[dev-dependencies]
+# 双端回环（GPT+FAT32 刀 2）：写侧发射 → berry-fatfs 读回（parse_bpb +
+# fat32_entry + 根链走查）——跨树 path 依赖先例 = tools/berry（同款面）。
+berry-fatfs = { path = "../../user/berry-fatfs" }

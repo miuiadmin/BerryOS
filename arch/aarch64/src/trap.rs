@@ -666,6 +666,11 @@ pub extern "C" fn exception_irq(tf: &mut TrapFrame) {
             // ——读 CNTVCT 现值 + SLICE，见 timer.rs）再 EOIR，否则 EOIR 后电平仍高立即重投。
             crate::timer::handle();
             crate::gic::end(id);
+            // EFI 单核板的 PL011 SPI 未确认。只在有数据时借本次 tick 入环、唤醒，
+            // 随后的正常调度回调处理抢占，不额外发送中断。
+            if crate::alt_board() && crate::uart::rx_has_byte() {
+                let _ = crate::uart::rx_irq();
+            }
             // dispatch 在 EOIR 后（Bug 1）：经函数指针槽通知调度器。
             // SAFETY: IRQ 上下文（PSTATE.I=1）；槽由内核 boot 时注册（enable_irq 前）。
             if let Some(f) = unsafe { crate::irq_dispatch() } {
