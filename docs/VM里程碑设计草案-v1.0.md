@@ -106,6 +106,8 @@
 - `tools/smoke-image.sh`（smoke-x86 同款独立关卡）：AAVMF 固件 + `-drive berryos.img` 启动 → 断言 `BERRYBOOT ok` + 内核全标记 + bsh 提示符 + `RX ok` 注入相；**UTM 手动清单**（同镜像、点验项 = 插盘/开机/到提示符/键盘输入四条）落本文附录。
 - 收官前独立（ARM64 主 smoke 五跑零扰动）；M-G1 收官时评估并入主 smoke 为第六跑。
 
+**x86_64 EFI 内核装载边界**：保留原 PVH `e_entry`，不把它用于 EFI；装载器须从明确的可信入口契约传入独立地址。`berry-loader` 的 `boot_parse_x86_efi` 只为静态、恒等地址映射的 ELF 校验物理窗口、段范围、重叠及文件支撑的可执行入口。固件页认领、复制与零填充、退出启动服务和内核接管要分别取得运行时证据；静态计划检查不算通过这些阶段。
+
 ## 4. A 线第二站（M-G2）：Fusion 窗口
 
 ### V-5a Fusion 设备面实证（investigation-first，S-0/fw_cfg 方法论：先拿事实再写码）
