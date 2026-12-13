@@ -50,6 +50,16 @@ To review which declared versions changed between two commits, run `python3 tool
 
 After changing the system workspace version, update the packaged `uname` snapshot with `python3 tools/sync-uname-version.py --write`. Without `--write` the command only checks for drift. The snapshot lets `berry-libc` build outside this repository without reading the consuming workspace's version.
 
+## Deriving VM disks for platform validation
+
+With `qemu-img` installed, derive a standalone `.vmdk` or `.vdi` from a previously verified raw image:
+
+```sh
+python3 tools/derive-vm-disk.py "$RAW_IMAGE" "$CANDIDATE_DISK" --raw-sha256 "$VERIFIED_SHA256" > vm-disk-receipt.json
+```
+
+Use a new output path on a filesystem that supports hard links. The tool checks format, virtual size and virtual-sector equality before publication and never replaces an existing disk. Keep the receipt with the candidate. The receipt does not establish guest architecture, hypervisor support or bootability; boot and interact with the exact candidate in the target hypervisor before making those claims. This command does not alter the public Beta assets.
+
 ## Security
 
 For vulnerabilities, use the private reporting channel in [SECURITY.md](SECURITY.md), not a public issue or PR.
