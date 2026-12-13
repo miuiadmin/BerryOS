@@ -183,7 +183,8 @@ jobs:
           python3 tools/smoke-berrydump-x86.py out/berryos-x86-kernel-probe.img \
             --code /usr/share/OVMF/OVMF_CODE_4M.fd \
             --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
-            --log out/logs/x86-kernel-handoff.log --kernel-handoff
+            --log out/logs/x86-kernel-handoff.log --kernel-handoff \
+            --screenshot out/logs/x86-kernel-window.ppm
 
       - name: 收串口日志
         if: always()
@@ -198,6 +199,7 @@ jobs:
             out/logs/berrydump-x86.log.qemu
             out/logs/x86-kernel-handoff.log
             out/logs/x86-kernel-handoff.log.qemu
+            out/logs/x86-kernel-window.ppm
 
   supply-chain:
     name: Dependency policy

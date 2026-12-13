@@ -58,6 +58,24 @@ class ReceiptTest(unittest.TestCase):
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, *answers, userspace)[:-2]))
         self.assertFalse(HANDOFF(serial(VOLUME_OK, *FACTS)))
 
+    def test_window_requires_both_text_rows_and_a_blank_gap(self):
+        check = SMOKE["verify_window_pixels"]
+        width, height = 640, 200
+        header = b"P6\n640 200\n255\n"
+        pixels = bytearray(width * height * 3)
+        def ink(row, x):
+            i = 3 * (row * width + x)
+            pixels[i:i + 3] = b"\xff\xff\xff"
+        with self.assertRaises(ValueError):
+            check(header + pixels)
+        for y in (4, 36):
+            for cell in range(6):
+                ink(y, cell * 8)
+        check(header + pixels)
+        ink(20, 0)
+        with self.assertRaises(ValueError):
+            check(header + pixels)
+
     def test_no_incomplete_or_cross_boot_receipt(self):
         self.assertFalse(CHECK(serial(VOLUME_OK, *FACTS)[:-2]))
         self.assertFalse(CHECK(serial(VOLUME_OK, *FACTS[:-1], b"BerryDump done later")))

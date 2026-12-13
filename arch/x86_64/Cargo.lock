@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "berry-fbcon"
+version = "0.2.0"
+
+[[package]]
 name = "berry-loader"
 version = "0.2.0"
 
@@ -10,5 +14,6 @@ version = "0.2.0"
 name = "berry-x86"
 version = "0.2.0"
 dependencies = [
+ "berry-fbcon",
  "berry-loader",
 ]

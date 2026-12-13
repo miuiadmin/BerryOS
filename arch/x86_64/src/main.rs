@@ -35,6 +35,8 @@
 #![no_std]
 #![no_main]
 
+mod efi_window;
+
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -183,7 +185,7 @@ global_asm!(
     "    .long 6, 16, 0x45464901", // owner, descriptor size, Berry EFI64
     "    .asciz \"BERRY\"",
     "    .balign 4",
-    "    .long 2, 0",            // contract version and reserved word
+    "    .long 3, 0",            // contract version and reserved word
     "    .quad berry_x86_efi_entry",
     ".section .text.boot, \"ax\"",
     ".code64",
@@ -214,6 +216,11 @@ global_asm!(
     "    mov %eax, %gs",
     "    ret",
     ".size berry_x86_efi_reload_segments, . - berry_x86_efi_reload_segments",
+    ".section .bss",
+    ".balign 4096",
+    ".globl efi_gop_pd",
+    "efi_gop_pd:",
+    "    .zero 4096",
 
     options(att_syntax)
 );
@@ -222,7 +229,7 @@ static mut EFI_PROBE_DATA: u64 = 0x4245_5252_5945_4649;
 static mut EFI_PROBE_BSS: u64 = 0;
 
 #[no_mangle]
-extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usize, rootfs_len: usize) -> ! {
+extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usize, rootfs_len: usize, fb: u64, geometry: u64) -> ! {
     serial_init();
     // Keep the checks as actual reads of the loader's data and BSS, not
     // constants substituted by the compiler. The probe is the only reader.
@@ -230,9 +237,14 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
         (core::ptr::read_volatile(&raw const EFI_PROBE_DATA),
          core::ptr::read_volatile(&raw const EFI_PROBE_BSS))
     };
-    if data == 0x4245_5252_5945_4649 && bss == 0 && unsafe { efi_own_cpu_tables() } {
+    let window = efi_window::Window::decode(fb, geometry);
+    if data == 0x4245_5252_5945_4649 && bss == 0 && unsafe { efi_own_cpu_tables(window) } {
         serial_puts(b"X86 EFI kernel tables ok\n");
         serial_puts(b"BERRY x86 EFI kernel ok\n");
+        if let Some(window) = window {
+            window.start();
+            serial_puts(b"X86 EFI GOP window drawn\n");
+        }
         if user_base == USER_CODE_VA && user_len == USER_STACK_TOP - USER_CODE_VA
         {
             let Some(payload) = efi_rootfs_payload(rootfs, rootfs_len) else {
@@ -263,8 +275,8 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
 
 /// Take ownership of translation and descriptor tables in the EFI probe only.
 /// The existing early map covers [0, 1 GiB); no allocator or IRQ is enabled.
-unsafe fn efi_own_cpu_tables() -> bool {
-    extern "C" { fn berry_x86_efi_reload_segments(); }
+unsafe fn efi_own_cpu_tables(window: Option<efi_window::Window>) -> bool {
+    extern "C" { fn berry_x86_efi_reload_segments(); static efi_gop_pd: u64; }
     let mut cr4: u64;
     asm!("mov %cr4, {}", out(reg) cr4, options(att_syntax, nostack));
     if cr4 & (1 << 12) != 0 { return false; } // LA57 requires a different hierarchy.
@@ -277,6 +289,9 @@ unsafe fn efi_own_cpu_tables() -> bool {
     l3.write(l2 as u64 | 3);
     for i in 0..512 {
         l2.add(i).write(((i as u64) << 21) | 0x83);
+    }
+    if let Some(window) = window {
+        window.map(l3, core::ptr::addr_of!(efi_gop_pd) as *mut u64, rdmsr(MSR_EFER) & (1 << 11) != 0);
     }
     // Drop PGE so no global firmware translations survive the CR3 change.
     asm!("mov {}, %cr4", "mov {}, %cr3", in(reg) cr4 & !(1 << 7), in(reg) l4,
@@ -1314,6 +1329,7 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64) -> u64 {
             && (arg == 10 || (32..=126).contains(&arg)) => unsafe {
             if inb(0x3fd) & 0x20 == 0 { return SYS_PROBE_NO_BYTE; }
             outb(0x3f8, arg as u8);
+            efi_window::put(arg as u8);
             0
         },
         _ => (-95i64) as u64, // -ENOTSUP：未知号永不杀调用者（ABI §8.0 最小集版）
