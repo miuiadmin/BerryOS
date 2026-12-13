@@ -25,24 +25,17 @@ BerryOS 想回答一个问题：从腕上设备到桌面电脑，能否用同一
 
 ## 启动镜像
 
-每次 `main` 推送都会由 [Release 工作流](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml)构建两种整盘镜像，并在云端真实自举验收（QEMU + AAVMF EFI 固件）：
+BerryOS **按来宾架构与系统形态发布通用 raw `.img` 原盘**，不按虚拟化软件分别打包。[Release 工作流](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml)目前在 QEMU／AAVMF EFI 实靴两种 AArch64 镜像：
 
-| 镜像 | 内容 | 自举验收 | 磁盘格式 |
-| --- | --- | --- | --- |
-| `berryos.img` | 完整版：内核 + rootfs（含 GUI 组件） | EFI 引导冒烟（boot 相） | `.img`（raw） |
-| `berryos-shell.img` | **纯 shell 版**：内核 + CLI rootfs（`bsh`，不含 GUI 组件） | EFI 自举到 `bsh` 交互（`cli-efi` 腿：注入命令并断言回显） | `.img` + `.vmdk` + `.vdi` + `.qcow2` |
+| 来宾架构 | raw 原盘 | 已验启动行为 |
+| --- | --- | --- |
+| AArch64（ARM64） | `berryos.img` — 完整版 | EFI 引导冒烟；镜像含 GUI 组件 |
+| AArch64（ARM64） | `berryos-shell.img` — 纯 Shell | EFI 直接进入串口 `bsh`；CI 执行命令并检查 GUI 组件缺席 |
+| x86_64 | 尚无产品发行盘 | 内核与 EFI 诊断盘不计作产品镜像 |
 
-纯 shell 版就是「服务器模式」的 BerryOS：开机直接进 `bsh` 命令行（串口控制台），卷里没有 GUI 组件（`type guifbd` 报 `not found`）。镜像下载入口：[Release 页](https://github.com/miuiadmin/BerryOS/releases)（打 `v*` 标签后）或每次 `main` 推送的 `berryos-image` / `berryos-shell-vm` workflow 产物。
+从 [Release 页](https://github.com/miuiadmin/BerryOS/releases)下载；`main` 的 `berryos-image` 与历史产物键 `berryos-shell-vm` 也保留原盘和回执。已发布标签附件保留原样。
 
-**平台支持层级（如实声明，未验证的不写「支持」）：**
-
-| 平台 | 状态 |
-| --- | --- |
-| QEMU（AArch64，含 AAVMF EFI） | **已验证**——CI 每次主线推送真实自举两种镜像 |
-| VMware Fusion（Apple Silicon）/ VirtualBox 7+（Apple Silicon） | 磁盘格式与导入模板已备（`.vmdk` + `.vmx` / `.ovf`）；内核对商品虚拟机的设备面（NVMe/USB/E1000 控制器、GIC 差异）适配在路线图上，串口控制台按模板接文件 |
-| VMware / VirtualBox（x86_64 宿主） | 需 x86_64 完整移植（当前 x86_64 为最小内核启动移植）——路线图 |
-
-`tools/export_vm_images.sh` 负责格式导出（转换零语义漂移——转回 raw 与源盘逐字节相等，自检已接入 `just test-host`）。本机导出任意镜像：`just export-vm-images out/berryos-cli.img`。
+不同虚拟机使用同一来宾架构的原盘。若某工具要求另一种容器，可用 `just export-vm-images <image.img>` 在本地转换；转换不改变来宾架构，也不是启动兼容证明。VMware、VirtualBox 要分别从同一来宾构建启动，在窗口直接看到 `bsh>`、用键盘执行命令并见到结果；串口注入不算通过。
 
 ## 快速上手
 

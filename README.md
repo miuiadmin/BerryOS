@@ -25,24 +25,17 @@ At its core is **Meihe (莓核)**. Scheduling, memory, IPC, and capability enfor
 
 ## Boot images
 
-Every push to `main` builds two disk images in the [Release workflow](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml) and boots them for real in CI (QEMU + AAVMF EFI firmware):
+BerryOS releases bootable **raw `.img` disks by guest architecture and system variant**, not by hypervisor. The [Release workflow](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml) currently builds and boots two AArch64 images in QEMU with AAVMF EFI:
 
-| Image | Contents | Boot acceptance | Disk formats |
-| --- | --- | --- | --- |
-| `berryos.img` | Full build: kernel + rootfs (GUI components included) | EFI boot smoke (boot phase) | `.img` (raw) |
-| `berryos-shell.img` | **Shell-only build**: kernel + CLI rootfs (`bsh`, no GUI components) | EFI boot to an interactive `bsh` (the `cli-efi` leg injects commands and asserts output) | `.img` + `.vmdk` + `.vdi` + `.qcow2` |
+| Guest architecture | Raw image | Verified boot behavior |
+| --- | --- | --- |
+| AArch64 (ARM64) | `berryos.img` — full build | EFI boot smoke; the image includes GUI components |
+| AArch64 (ARM64) | `berryos-shell.img` — Shell only | EFI boots straight to serial `bsh`; CI executes commands and checks that GUI components are absent |
+| x86_64 | No product release image yet | Kernel and EFI diagnostics are not product images |
 
-The shell-only image is BerryOS in "server mode": it boots straight into the `bsh` command line on the serial console, and the volume has no GUI components (`type guifbd` reports `not found`). Downloads: the [Releases page](https://github.com/miuiadmin/BerryOS/releases) (after a `v*` tag) or the `berryos-image` / `berryos-shell-vm` workflow artifacts of any `main` push.
+Download from [Releases](https://github.com/miuiadmin/BerryOS/releases). For `main` builds, `berryos-image` and the historical `berryos-shell-vm` artifact key contain the raw disks and their receipts. Existing tagged assets stay as published.
 
-**Platform support tiers (stated honestly — nothing unverified is called "supported"):**
-
-| Platform | Status |
-| --- | --- |
-| QEMU (AArch64, incl. AAVMF EFI) | **Verified** — CI boots both images on every `main` push |
-| VMware Fusion (Apple Silicon) / VirtualBox 7+ (Apple Silicon) | Disk formats and import templates provided (`.vmdk` + `.vmx` / `.ovf`); kernel support for commodity-hypervisor devices (NVMe/USB/E1000 controllers, GIC differences) is on the roadmap; wire the serial console to a file as the templates do |
-| VMware / VirtualBox (x86_64 hosts) | Requires the full x86_64 port (today x86_64 is a minimal kernel boot port) — roadmap |
-
-`tools/export_vm_images.sh` performs the format export (zero semantic drift — converting back to raw is byte-identical; its selftest is wired into `just test-host`). Export any local image with `just export-vm-images out/berryos-cli.img`.
+Use the same architecture-specific raw disk as the source for each hypervisor. If a hypervisor requires a different container, convert it locally with `just export-vm-images <image.img>`; conversion neither changes the guest architecture nor proves boot compatibility. VMware and VirtualBox window keyboard acceptance remains unverified: each must boot the same guest build to visible `bsh>` and execute a command using the window keyboard, without serial injection.
 
 ## Quick start
 
