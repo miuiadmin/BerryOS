@@ -177,6 +177,14 @@ jobs:
             --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
             --log out/logs/berrydump-x86.log
 
+      - name: x86_64 OVMF 内核交接（真实 ELF）
+        run: |
+          just image-x86-kernel-probe
+          python3 tools/smoke-berrydump-x86.py out/berryos-x86-kernel-probe.img \
+            --code /usr/share/OVMF/OVMF_CODE_4M.fd \
+            --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
+            --log out/logs/x86-kernel-handoff.log --kernel-handoff
+
       - name: 收串口日志
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -187,6 +195,7 @@ jobs:
           path: |
             /tmp/berryos-*
             out/logs/berrydump-x86.log
+            out/logs/x86-kernel-handoff.log
 
   supply-chain:
     name: Dependency policy

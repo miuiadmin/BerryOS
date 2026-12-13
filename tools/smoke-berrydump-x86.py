@@ -51,11 +51,28 @@ def diagnostic_complete(serial):
     return False
 
 
+def handoff_complete(serial):
+    expected = (b"X86 EFI kernel staged", b"X86 EFI EBS ok", b"BERRY x86 EFI kernel ok")
+    step = 0
+    for raw in serial.split(b"\n")[:-1]:
+        line = TERMINAL_CSI.sub(b"", raw).rstrip(b"\r")
+        if line.startswith((b"BdsDxe:", b"ResetSystem")):
+            step = 0
+        elif line == expected[0]:
+            step = 1
+        elif step and line == expected[step]:
+            step += 1
+            if step == len(expected):
+                return True
+    return False
+
+
 def drive(path):
     return str(path.absolute()).replace(",", ",,")
 
 
-def smoke(image, firmware, variables, log, timeout):
+def smoke(image, firmware, variables, log, timeout, kernel_handoff=False):
+    verify = handoff_complete if kernel_handoff else diagnostic_complete
     with tempfile.TemporaryDirectory(prefix="berrydump-x86-vars-") as scratch:
         var_copy = Path(scratch) / "vars.fd"
         shutil.copyfile(variables, var_copy)
@@ -73,14 +90,15 @@ def smoke(image, firmware, variables, log, timeout):
                 try:
                     while True:
                         serial = log.read_bytes()
-                        if b"X86 EFI boot probe failed" in serial:
+                        if any(fail in serial for fail in (b"X86 EFI boot probe failed", b"X86 EFI kernel load failed",
+                                                           b"X86 EFI handoff failed", b"BERRY x86 EFI kernel bad image")):
                             raise ValueError(f"EFI boot probe failed; see {log}")
-                        if diagnostic_complete(serial):
+                        if verify(serial):
                             return
                         if vm.poll() is not None:
                             raise ValueError(f"QEMU exited {vm.returncode}; see {log}")
                         if time.monotonic() >= deadline:
-                            raise ValueError(f"No complete ACPI/XHCI diagnostic invocation; see {log}")
+                            raise ValueError(f"No complete EFI receipt; see {log}")
                         time.sleep(0.25)
                 finally:
                     if vm.poll() is None:
@@ -99,14 +117,15 @@ def main():
     parser.add_argument("--vars", type=Path, required=True)
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--kernel-handoff", action="store_true")
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     try:
-        smoke(args.image, args.code, args.vars, args.log, args.timeout)
+        smoke(args.image, args.code, args.vars, args.log, args.timeout, args.kernel_handoff)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"BerryDump x86 EFI: {exc}\n")
-    print(f"BerryDump x86 EFI diagnostic completed; serial: {args.log}")
+    print(f"x86 EFI smoke completed; serial: {args.log}")
 
 
 if __name__ == "__main__":
