@@ -12,7 +12,7 @@ use crate::display::frame::{Caps, Frame, InputEvent, ScreenSource, TransportKind
 use crate::error::{BerryError, Result};
 use crate::net::{Endpoint, Stream};
 
-const MAX_DIM: u32 = 4096;
+pub(crate) const MAX_DIM: u32 = 4096;
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
@@ -210,7 +210,11 @@ fn handshake_auth<S: Read + Write>(
     if n[0] == 0 {
         let mut len = [0u8; 4];
         read_exact(stream, &mut len)?;
-        let mut reason = vec![0u8; u32::from_be_bytes(len) as usize];
+        let size = u32::from_be_bytes(len) as usize;
+        if size > 4096 {
+            return Err(BerryError::protocol("VNC: bad refusal reason length"));
+        }
+        let mut reason = vec![0u8; size];
         read_exact(stream, &mut reason)?;
         return Err(BerryError::protocol(format!(
             "VNC: refused: {}",
@@ -922,7 +926,12 @@ pub(crate) fn connect_retry(endpoint: &Endpoint, timeout: Duration) -> Result<St
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/rfb.rs"]
+mod test_rfb;
+
+#[cfg(test)]
 pub(crate) mod tests {
+    use super::test_rfb::*;
     use super::*;
 
     #[test]
@@ -963,75 +972,16 @@ pub(crate) mod tests {
     // pinned without QEMU. Shared scripting helpers first.
     // ------------------------------------------------------------------
 
-    fn read_n(s: &mut std::net::TcpStream, n: usize) -> Vec<u8> {
-        use std::io::Read;
-        let mut b = vec![0u8; n];
-        s.read_exact(&mut b).unwrap();
-        b
-    }
-
-    pub(crate) fn server_write(s: &mut std::net::TcpStream, b: &[u8]) {
-        use std::io::Write;
-        s.write_all(b).unwrap();
-        s.flush().unwrap();
-    }
-
-    /// Server side of the version exchange (send ServerVersion, read the
-    /// client's 12-byte reply).
-    fn rfb_exchange_version(s: &mut std::net::TcpStream) {
-        server_write(s, b"RFB 003.008\n");
-        let _client_ver = read_n(s, 12);
-        assert_eq!(&_client_ver[..4], b"RFB ", "client must answer with a version");
-    }
-
-    /// Offer security types, return the client's 1-byte choice.
-    fn rfb_offer_types(s: &mut std::net::TcpStream, types: &[u8]) -> Vec<u8> {
-        server_write(s, &[types.len() as u8]);
-        server_write(s, types);
-        read_n(s, 1)
-    }
-
-    /// ClientInit -> ServerInit tail (4x2 BGRX 32bpp truecolor, name "t").
-    fn rfb_server_init(s: &mut std::net::TcpStream) {
-        let _shared = read_n(s, 1); // ClientInit (shared)
-        let mut init = Vec::new();
-        init.extend_from_slice(&4u16.to_be_bytes()); // width
-        init.extend_from_slice(&2u16.to_be_bytes()); // height
-        init.extend_from_slice(&[
-            32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
-        ]); // 32bpp BGRX LE
-        init.extend_from_slice(&1u32.to_be_bytes()); // name length
-        init.push(b't');
-        server_write(s, &init);
-    }
-
     fn connect_to(port: u16) -> Stream {
         let raw = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         Stream::Tcp(raw)
     }
 
-    /// Spawn a scripted RFB peer; returns the port to dial.
-    // Shared with ram.rs's scanout tests (single fake-RFB source).
-    pub(crate) fn spawn_rfb(script: impl FnOnce(std::net::TcpStream) + Send + 'static) -> u16 {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            let (s, _) = l.accept().unwrap();
-            script(s);
-        });
-        port
-    }
-
     #[test]
     fn handshake_none_auth_with_and_without_password() {
         // Type 1 only: open endpoint. Without a password: plain ok.
-        let port = spawn_rfb(|mut s| {
-            rfb_exchange_version(&mut s);
-            assert_eq!(rfb_offer_types(&mut s, &[1]), vec![1]);
-            server_write(&mut s, &[0, 0, 0, 0]); // SecurityResult ok
-            rfb_server_init(&mut s);
-        });
+        let port = spawn_rfb(|mut s| rfb_none(&mut s, 4, 2));
         let mut c = connect_to(port);
         let (w, h, pf, auth) = handshake_auth(&mut c, None).unwrap();
         assert_eq!((w, h), (4, 2));
@@ -1040,12 +990,7 @@ pub(crate) mod tests {
         // A password against an open endpoint does NOT force VNC auth — the
         // handshake continues unauthenticated so the caller can report the
         // actual mode (`auth none` truth).
-        let port = spawn_rfb(|mut s| {
-            rfb_exchange_version(&mut s);
-            assert_eq!(rfb_offer_types(&mut s, &[1]), vec![1]);
-            server_write(&mut s, &[0, 0, 0, 0]);
-            rfb_server_init(&mut s);
-        });
+        let port = spawn_rfb(|mut s| rfb_none(&mut s, 4, 2));
         let mut c = connect_to(port);
         let (_, _, _, auth) = handshake_auth(&mut c, Some("pw")).unwrap();
         assert_eq!(auth, AuthKind::None);
@@ -1069,7 +1014,7 @@ pub(crate) mod tests {
                 "client response must be the DES-ECB challenge answer"
             );
             server_write(&mut s, &[0, 0, 0, 0]); // SecurityResult ok
-            rfb_server_init(&mut s);
+            rfb_server_init(&mut s, 4, 2);
         });
         let mut c = connect_to(port);
         let (w, h, _, auth) = handshake_auth(&mut c, Some("rightpw")).unwrap();

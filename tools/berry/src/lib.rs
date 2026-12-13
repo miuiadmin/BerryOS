@@ -1,3 +1,4 @@
+mod bounded_file;
 pub mod bshrc;
 pub mod commands;
 pub mod control;
@@ -15,6 +16,8 @@ pub mod qemu;
 pub mod qmp;
 pub mod qr;
 pub mod run_dir;
+pub mod semantic_snapshot;
+pub mod semantic_tap;
 pub mod symbolize;
 pub mod tls;
 pub mod vnc_cfg;
