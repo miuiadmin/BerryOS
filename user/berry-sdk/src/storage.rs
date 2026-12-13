@@ -285,6 +285,31 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_read_never_converts_a_late_error_to_eof() {
+        for (reply, expected) in [
+            (Err(FsErr::NoFs), StorageErr::NotGranted),
+            (Err(FsErr::Conflict), StorageErr::Io(FsErr::Conflict)),
+            (Err(FsErr::Rpc), StorageErr::Io(FsErr::Rpc)),
+            (Ok((0, true)), StorageErr::Io(FsErr::Rpc)),
+            (Ok((berry_fsclient::RPC_BUF + 1, true)), StorageErr::Io(FsErr::Rpc)),
+        ] {
+            let replies = [Ok((3, true)), reply];
+            let fs = ReadScript { replies: RefCell::new(replies.iter()) };
+            assert_eq!(read_all_with(&fs, b"settings.cfg", 3), Err(expected));
+        }
+    }
+
+    #[test]
+    fn exact_read_budget_still_requires_a_terminal_reply() {
+        for (last, expected) in [(0, Ok(b"xxx".to_vec())), (1, Err(StorageErr::TooLarge))] {
+            let replies = [Ok((3, true)), Ok((last, false))];
+            let fs = ReadScript { replies: RefCell::new(replies.iter()) };
+            assert_eq!(read_all_with(&fs, b"settings.cfg", 3), expected);
+            assert_eq!(fs.replies.borrow().len(), 0);
+        }
+    }
+
+    #[test]
     fn storage_paths_are_representable_in_the_fs_protocol() {
         let mut wire = [0xa5; berry_fsclient::PATH_MAX];
         for path in [b"profiles/local.cfg".as_slice(), b"profiles/local.cfg\0"] {
