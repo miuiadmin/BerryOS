@@ -413,7 +413,7 @@ leg_cli_efi() {
   ask_free
   final_checks
 
-  PASS_LINES+=("cli-efi 腿到齐（out/berryos-cli.img 自举 · 帧缓存在席而 GUI 件不在卷 · ${FREE_LINE}）")
+  PASS_LINES+=("cli-efi 腿到齐（${IMAGE_CLI} 自举 · 帧缓存在席而 GUI 件不在卷 · ${FREE_LINE}）")
   boot_stop
 }
 
