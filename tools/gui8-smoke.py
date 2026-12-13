@@ -129,6 +129,7 @@ MARK_CLICK_ANY = "CLICK ok n="
 MARK_LAYOUTW = "LAYOUTW ok"
 MARK_LAYOUT = "LAYOUT ok n="
 MARK_CLICK_READY = "launcher: click ready"
+MARK_SEMFRAME = "launcher: SEMFRAME"
 # 矢量文字的两道门（字体图标线）：系统字库装上了——启动器打出这一行；没有文字退回
 # 点阵——图形进程递了字形存储区之后「文字引擎在位却退回点阵」的段数恒为零，一见非零
 # 宿主就打 `<进程>: text bitmap fallback n=…`。
@@ -1165,6 +1166,33 @@ def _require_pos_after(
         )
 
 
+def verify_presented_semantics(text: str) -> list[int]:
+    """Read the P0 page record from each of the four presented-frame receipts."""
+    ready = text.find(MARK_CLICK_READY)
+    if ready < 0:
+        raise SmokeError("semantic frames: missing click-ready boundary")
+    marks = re.findall(r"launcher: SEMFRAME[^\n]*", text[:ready])
+    if len(marks) != 4:
+        raise SmokeError(f"semantic frames: expected four receipts, got {len(marks)}")
+    seqs, ids = [], []
+    for mark, page in zip(marks, (0, 1, 2, 0)):
+        match = re.fullmatch(r"launcher: SEMFRAME ([1-9][0-9]{0,19}) ([0-9a-f]{104})\r?", mark)
+        if not match:
+            raise SmokeError("semantic frames: malformed receipt")
+        sequence = int(match[1])
+        record = bytes.fromhex(match[2])
+        node, parent, _, _, width, height, _, _, _, length, label = struct.unpack("<IIHHHHBBBB32s", record)
+        if node == 0 or node == parent or not width or not height or length != 6 or label != f"page {page}".encode() + bytes(26):
+            raise SmokeError(f"semantic frames: invalid page {page} anchor")
+        seqs.append(sequence)
+        ids.append(node)
+    if seqs[0] != 1 or any(a >= b for a, b in zip(seqs, seqs[1:])):
+        raise SmokeError("semantic frames: frame receipts not increasing from first present")
+    if ids[0] != ids[-1] or len(set(ids[:3])) != 3:
+        raise SmokeError("semantic frames: unexpected reused or unstable page anchor")
+    return seqs
+
+
 def verify_boot_a_click(
     text: str,
     ready_pos: int,
@@ -2043,6 +2071,11 @@ def run_dual_boot(args) -> int:
         # 缺席即 FAIL，不再 sleep-and-click 回退。
         boot_a.wait_markers([MARK_CLICK_READY], args.click_ready_timeout)
         ready_pos = boot_a.log.text.find(MARK_CLICK_READY)
+        if args.semantic_frames:
+            seqs = verify_presented_semantics(boot_a.log.text)
+            log(f"boot A: semantic page anchors 0→1→2→0 verified on frames {seqs}")
+            if MARK_SEMFRAME + " " in boot_a.log.text[ready_pos:]:
+                raise SmokeError("semantic frames: receipt emitted after click ready")
         demo_before = boot_a.log.text.count(MARK_APP_DEMO_UP)
         quiet_before = boot_a.log.text.count(MARK_APP_QUIET_UP)
         # 裁决 B 面（波 4 两处重裁之二）：boot 批 0 拉起——点击前
@@ -2650,6 +2683,23 @@ def self_test(args) -> int:
                 raise SmokeError(f"自检负样本红得不对：{label}——报错里没有 {needle!r}：{e}") from e
             return
         raise SmokeError(f"自检负样本未失败：{label}")
+
+    semantic_lines = [
+        f"launcher: SEMFRAME {seq} " + struct.pack("<IIHHHHBBBB32s", node, 40, 0, 0, 32, 20, 6, 2, 1,
+                                                  6, f"page {page}".encode()).hex()
+        for seq, node, page in ((1, 9, 0), (3, 5, 1), (6, 2, 2), (8, 9, 0))
+    ]
+    def semantic_sample(lines):
+        return "\n".join([*lines, MARK_CLICK_READY, ""])
+    if verify_presented_semantics(semantic_sample(semantic_lines)) != [1, 3, 6, 8]:
+        raise SmokeError("semantic frames: wrong oracle output")
+    for name, lines, reason in (
+        ("missing", semantic_lines[:3], "expected four"),
+        ("truncated", [semantic_lines[0][:-2], *semantic_lines[1:]], "malformed receipt"),
+        ("swapped page", [semantic_lines[0], semantic_lines[2], semantic_lines[1], semantic_lines[3]], "invalid page"),
+        ("duplicate frame", [*semantic_lines[:3], semantic_lines[0]], "not increasing"),
+    ):
+        _red(f"semantic frames {name}", lambda: verify_presented_semantics(semantic_sample(lines)), reason)
 
     try:
         # 1) FAT12 + 印章 + 精确 GUI8.SMK payload
@@ -3889,6 +3939,8 @@ def build_parser() -> argparse.ArgumentParser:
         "规则/16 §2 作废",
     )
     ap.add_argument("--only-a", action="store_true", help="只跑 Boot A（plumbing）")
+    ap.add_argument("--semantic-frames", action="store_true",
+                    help="verify P0 page anchors tied to Boot A presented-frame receipts")
     ap.add_argument("--dry-run", action="store_true", help="只建盘并打印 QEMU 命令")
     ap.add_argument("--self-test", action="store_true", help="无 QEMU 自检")
     ap.add_argument("--require-markers", action="store_true", help="launcher 标记未合并即提前 FAIL")
@@ -3913,6 +3965,8 @@ def main(argv=None) -> int:
             "gui8-smoke: FAIL: --aged-minutes 须为非负有限分钟数",
             file=sys.stderr, flush=True)
         return 2
+    if args.semantic_frames and args.normal_boot:
+        raise SmokeError("--semantic-frames requires Boot A")
     if args.aged_minutes > 0 and args.normal_boot:
         print(
             "gui8-smoke: FAIL: --aged-minutes 暂不支持 --normal-boot 组合"
