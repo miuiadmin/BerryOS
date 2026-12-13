@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 
 
+from image_arch import ARCHITECTURES, verify_image_arch
+
 FILES = frozenset({"berryos.img", "manifest.txt", "boot-serial.log", "build-record.json"})
 SHELL_FILES = frozenset({"berryos-shell.img", "berryos-cli.manifest.txt", "cli-boot-serial.log", "build-record.json"})
 SERIAL_LOG = {"full": "boot-serial.log", "shell": "cli-boot-serial.log"}
@@ -117,12 +119,22 @@ def main():
     parser.add_argument("--layout", choices=("artifact", "release"), default="artifact")
     parser.add_argument("--require-boot-version", action="store_true",
                         help="require the first serial boot banner to report the recorded version")
+    parser.add_argument("--require-arch", choices=tuple(ARCHITECTURES),
+                        help="check machine headers of the on-disk EFI loader, kernel and Shell")
+    parser.add_argument("--require-variant-stamp", action="store_true",
+                        help="with --require-arch, verify the direct-boot release variant in the rootfs")
     args = parser.parse_args()
+    if args.require_variant_stamp and not args.require_arch:
+        parser.error("--require-variant-stamp requires --require-arch")
     try:
         record = verify(args.directory, args.repository, args.commit, args.run_id, args.ref, args.event,
                         args.variant, args.layout)
         if args.require_boot_version or args.variant == "shell":
             verify_boot_version(args.directory, record["version"], args.variant)
+        if args.require_arch:
+            image = "berryos-shell.img" if args.variant == "shell" else "berryos.img"
+            verify_image_arch(file_at(args.directory, image), args.require_arch,
+                              args.variant if args.require_variant_stamp else None)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"image bundle verification failed: {exc}\n")
     print(json.dumps(record, sort_keys=True))
