@@ -54,7 +54,15 @@ def diagnostic_complete(serial):
     return False
 
 
+STACK_OK = b"x86 entry registers and stack ok"
+ABI_OK = b"x86 sysv amd64 call ok"
 PROMPT = b"x86-probe> "
+
+
+def first_prompt_ready(serial):
+    # Never issue a challenge to an old, stack-only image or a partial line.
+    lines = serial.replace(b"\r\n", b"\n").rsplit(b"\n", 3)
+    return lines[-3:] == [STACK_OK, ABI_OK, PROMPT]
 
 
 def console_commands(challenge):
@@ -66,7 +74,8 @@ def console_commands(challenge):
 def handoff_complete(serial, challenge):
     expected = (b"X86 EFI kernel staged", b"X86 EFI EBS ok",
                 b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok",
-                b"X86 EFI rootfs user ELF entry=0x200080", b"X86 EFI user pages RX+RW-NX ok", b"x86 entry registers and stack ok",
+                b"X86 EFI rootfs user ELF entry=0x200080", b"X86 EFI user pages RX+RW-NX ok",
+                STACK_OK, ABI_OK,
                 *(PROMPT + answer for _, answer in console_commands(challenge)),
                 b"X86 EFI CPL3 ok n=128 irq=off")
     step = 0
@@ -80,6 +89,8 @@ def handoff_complete(serial, challenge):
             step += 1
             if step == len(expected):
                 return True
+        elif line in (STACK_OK, ABI_OK):
+            step = 0  # Duplicate or out-of-order user receipt in this boot.
     return False
 
 
@@ -144,7 +155,8 @@ def verify_window_pixels(data, challenge):
               for row in re.findall(r"^    /\*.*?\*/ \[(.*?)\],$", font_source.read_text(), re.M)]
     if len(glyphs) != 95 or any(len(g) != 16 for g in glyphs):
         raise ValueError("unexpected Berry glyph table")
-    lines = (b"BerryOS x86 EFI console", b"", b"x86 entry registers and stack ok", *(PROMPT + answer for _, answer in console_commands(challenge)))
+    lines = (b"BerryOS x86 EFI console", b"", STACK_OK, ABI_OK,
+             *(PROMPT + answer for _, answer in console_commands(challenge)))
     columns = max(map(len, lines))
     for text_row, text in enumerate(lines):
         for glyph_row in range(16):
@@ -188,7 +200,7 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False, screen
                             raise ValueError(f"EFI boot probe failed; see {log}")
                         if kernel_handoff:
                             if serial.endswith(PROMPT) and len(serial) > last_prompt:
-                                if challenge is None and re.search(rb"x86 entry registers and stack ok\r?\nx86-probe> $", serial):
+                                if challenge is None and first_prompt_ready(serial):
                                     challenge = secrets.token_hex(4).encode("ascii")
                                 commands = console_commands(challenge) if challenge is not None else ()
                                 expected = PROMPT + commands[sent - 1][1] + b"\n" + PROMPT if sent else PROMPT
