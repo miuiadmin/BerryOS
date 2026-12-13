@@ -36,6 +36,7 @@
 #![no_main]
 
 mod efi_keyboard;
+mod efi_user_stack;
 mod efi_window;
 
 use core::arch::{asm, global_asm};
@@ -1547,15 +1548,19 @@ fn sys_roundtrip_payload(entry: usize, payload: &[u8], legacy_pvh: bool) -> bool
             (entry as *mut u8).add(i).write_volatile(*byte);
         }
     }
-    if !legacy_pvh {
-        if !unsafe { efi_install_user_pages() } {
-            return false;
-        }
+    let (user_stack, user_rflags) = if legacy_pvh {
+        (USER_STACK_TOP, 0x202)
+    } else {
+        // The firmware reserved this window and the current early mapping is
+        // still supervisor-only. Populate the ABI frame before exposing it.
+        let base = USER_STACK_TOP - 4096;
+        let page = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, 4096) };
+        let Some(sp) = efi_user_stack::build(page, base, entry) else { return false };
+        if !unsafe { efi_install_user_pages() } { return false; }
         serial_puts(b"X86 EFI user pages RX+RW-NX ok\n");
-    }
+        (sp, 0x02)
+    };
     sysret_init(legacy_pvh);
-    let (user_stack, user_rflags) = if legacy_pvh { (USER_STACK_TOP, 0x202) }
-        else { (USER_STACK_TOP - 16, 0x02) };
     unsafe { enter_user(entry, user_stack, user_rflags); }
     SYS_USER_OK.load(Ordering::Relaxed) && SYS_COUNT.load(Ordering::Relaxed) == SYS_CALLS as usize
 }

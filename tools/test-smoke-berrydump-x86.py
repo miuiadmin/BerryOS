@@ -46,18 +46,20 @@ class ReceiptTest(unittest.TestCase):
         userspace = b"X86 EFI CPL3 ok n=128 irq=off"
         rootfs = b"X86 EFI rootfs user ELF entry=0x200080"
         pages = b"X86 EFI user pages RX+RW-NX ok"
+        stack = b"x86 startup stack ok"
         answers = (b"x86-probe> commands: echo help exit", b"x86-probe> test123",
                    b"x86-probe> unknown command", b"x86-probe> bye")
-        self.assertTrue(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, pages, *answers, userspace)))
+        self.assertTrue(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, pages, stack, *answers, userspace)))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, pages, *answers, userspace)))
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, *answers, userspace)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, pages, answers[0], b"x86-probe> wrong", *answers[2:], userspace)))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, pages, stack, answers[0], b"x86-probe> wrong", *answers[2:], userspace)))
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, userspace)))
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel)))
         self.assertFalse(HANDOFF(serial(staged, ebs, kernel)))
         self.assertFalse(HANDOFF(serial(staged, kernel)))
         self.assertFalse(HANDOFF(serial(staged, kernel, ebs)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, b"BdsDxe: starting Boot0002", kernel, rootfs, pages, *answers, userspace)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, pages, *answers, userspace)[:-2]))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, b"BdsDxe: starting Boot0002", kernel, rootfs, pages, stack, *answers, userspace)))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, pages, stack, *answers, userspace)[:-2]))
         self.assertFalse(HANDOFF(serial(VOLUME_OK, *FACTS)))
 
     def test_window_rejects_sparse_white_pixels(self):
@@ -76,7 +78,7 @@ class ReceiptTest(unittest.TestCase):
         glyphs = [bytes.fromhex(row.replace("0x", "").replace(",", ""))
                   for row in re.findall(r"/\*[^\n]*?\*/ \[([^\]\n]+)\],", font.read_text())]
         pixels = bytearray(640 * 200 * 3)
-        lines = (b"BerryOS x86 EFI console", b"", b"x86-probe> commands: echo help exit",
+        lines = (b"BerryOS x86 EFI console", b"", b"x86 startup stack ok", b"x86-probe> commands: echo help exit",
                  b"x86-probe> aabb1122", b"x86-probe> unknown command", b"x86-probe> bye")
         for line_number, line in enumerate(lines):
             for column, char in enumerate(line):
@@ -88,7 +90,7 @@ class ReceiptTest(unittest.TestCase):
         ppm = b"P6\n640 200\n255\n" + pixels
         verify = SMOKE["verify_window_pixels"]
         verify(ppm, b"aabb1122")
-        with self.assertRaisesRegex(ValueError, "text row 3"):
+        with self.assertRaisesRegex(ValueError, "text row 4"):
             verify(ppm, b"ccdd3344")
 
     def test_qmp_keys_have_balanced_press_and_release(self):

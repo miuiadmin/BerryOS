@@ -15,9 +15,44 @@ user_prog_start:
     syscall
     testq %rax, %rax
     jne .Ldone
+    # Verify the kernel-delivered frame in CPL3 before the first stack write.
+    testq $15, %rsp
+    jne 2f
+    cmpq $1, (%rsp)              # argc
+    jne 2f
+    cmpq $0, 16(%rsp)            # argv terminator
+    jne 2f
+    cmpq $0, 32(%rsp)            # envp terminator
+    jne 2f
+    cmpq $6, 40(%rsp)            # AT_PAGESZ
+    jne 2f
+    cmpq $4096, 48(%rsp)
+    jne 2f
+    cmpq $9, 56(%rsp)            # AT_ENTRY
+    jne 2f
+    leaq user_prog_start(%rip), %rsi
+    cmpq %rsi, 64(%rsp)
+    jne 2f
+    cmpq $0, 72(%rsp)            # AT_NULL pair
+    jne 2f
+    cmpq $0, 80(%rsp)
+    jne 2f
+    movq 8(%rsp), %rsi
+    leaq .Larg_expected(%rip), %rdi
+    movl $(.Larg_end-.Larg_expected), %ecx
+    repe cmpsb
+    jne 2f
+    movq 24(%rsp), %rsi
+    leaq .Lenv_expected(%rip), %rdi
+    movl $(.Lenv_end-.Lenv_expected), %ecx
+    repe cmpsb
+    jne 2f
     subq $48, %rsp               # EFI only: stack within the owned user leaf
     movq %rsp, %rbp
     movb $0, 32(%rbp)           # previous delimiter was CR
+    leaq .Lstack_ok(%rip), %r12
+    leaq .Lstack_ok_end(%rip), %r13
+    call .Lprint
 .Lnew_line:
     leaq .Lprompt(%rip), %r12
     leaq .Lprompt_end(%rip), %r13
@@ -126,6 +161,15 @@ user_prog_start:
     movq $2, %rax
     syscall
 2:  ud2
+.Larg_expected:
+    .asciz "berry-x86-probe"
+.Larg_end:
+.Lenv_expected:
+    .asciz "BERRY_CONSOLE=efi"
+.Lenv_end:
+.Lstack_ok:
+    .ascii "x86 startup stack ok\n"
+.Lstack_ok_end:
 .Lprompt:
     .ascii "x86-probe> "
 .Lprompt_end:
@@ -141,5 +185,6 @@ user_prog_start:
 .Lbye:
     .ascii "bye\n"
 .Lbye_end:
+    .balign 16, 0                # Include deterministic padding in the pinned extent.
 .globl user_prog_end
 user_prog_end:
