@@ -10,7 +10,7 @@ import tempfile
 import time
 
 
-VOLUME_OK = b"X86 EFI volume read ok"
+VOLUME_OK = b"X86 EFI ELF staged and released"
 BANNER = b"BerryDump V-5a device facts (V-5a-0)"
 TERMINAL_CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 
@@ -73,8 +73,8 @@ def smoke(image, firmware, variables, log, timeout):
                 try:
                     while True:
                         serial = log.read_bytes()
-                        if b"X86 EFI volume read failed" in serial:
-                            raise ValueError(f"EFI boot volume read failed; see {log}")
+                        if b"X86 EFI boot probe failed" in serial:
+                            raise ValueError(f"EFI boot probe failed; see {log}")
                         if diagnostic_complete(serial):
                             return
                         if vm.poll() is not None:

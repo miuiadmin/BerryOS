@@ -11,7 +11,7 @@ use berry_efi::{
     EFI_LOADED_IMAGE_PROTOCOL_GUID, EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, EFI_SUCCESS,
     EFI_SYSTEM_TABLE_SIGNATURE,
 };
-use core::{ffi::c_void, ptr};
+use core::{ffi::c_void, mem::MaybeUninit, ptr, slice};
 
 const LOAD_ERROR: EfiStatus = (1 << (usize::BITS - 1)) | 1;
 const PROOF: &[u8] = b"BerryOS x86 EFI volume v1\n";
@@ -53,46 +53,95 @@ unsafe fn probe_volume(bs: &EfiBootServices, image: *mut c_void) -> Result<()> {
     let mut root = ptr::null_mut();
     status(open_volume(fs, &mut root))?;
     let root_proto = root.as_ref().ok_or(LOAD_ERROR)?;
-    let (open, close) = (root_proto.open, root_proto.close);
-    let mut path = [0; 16];
-    utf16_encode("\\VOLPROOF.TXT", &mut path);
-    let mut file = ptr::null_mut();
-    let result =
-        status(open(root, &mut file, path.as_ptr(), 1, 0)).and_then(|()| probe_open_file(file));
+    let close = root_proto.close;
+    let result = probe_files(bs, root);
     result.and(status(close(root)))
 }
 
-unsafe fn probe_open_file(file: *mut EfiFileProtocol) -> Result<()> {
-    let proto = file.as_ref().ok_or(LOAD_ERROR)?;
-    let (read, close) = (proto.read, proto.close);
-    let result = read_proof(file, read);
-    result.and(status(close(file)))
+unsafe fn probe_files(bs: &EfiBootServices, root: *mut EfiFileProtocol) -> Result<()> {
+    let mut proof = [0; PROOF.len() + 1];
+    let n = open_and_read(root, "\\VOLPROOF.TXT", &mut proof)?;
+    if &proof[..n] != PROOF {
+        return Err(LOAD_ERROR);
+    }
+    let mut elf = [0; 0x221];
+    let n = open_and_read(root, "\\STAGE.ELF", &mut elf)?;
+    if n != 0x220 {
+        return Err(LOAD_ERROR);
+    }
+    stage_and_release(bs, &elf[..n])
 }
 
-unsafe fn read_proof(
-    file: *mut EfiFileProtocol,
-    read: unsafe extern "efiapi" fn(*mut EfiFileProtocol, *mut usize, *mut c_void) -> EfiStatus,
-) -> Result<()> {
-    // One extra byte distinguishes exact input from a valid prefix. Each
-    // successful non-EOF iteration consumes at least one byte of this buffer.
-    let mut bytes = [0u8; PROOF.len() + 1];
-    let mut used = 0;
-    loop {
-        let remaining = bytes.len() - used;
-        let mut n = remaining;
-        status(read(file, &mut n, bytes[used..].as_mut_ptr().cast()))?;
-        if n == 0 {
-            return if &bytes[..used] == PROOF {
-                Ok(())
-            } else {
-                Err(LOAD_ERROR)
-            };
+unsafe fn open_and_read(
+    root: *mut EfiFileProtocol,
+    name: &str,
+    buffer: &mut [u8],
+) -> Result<usize> {
+    let mut path = [0; 16];
+    utf16_encode(name, &mut path);
+    let mut file = ptr::null_mut();
+    status(((*root).open)(root, &mut file, path.as_ptr(), 1, 0))?;
+    let proto = file.as_ref().ok_or(LOAD_ERROR)?;
+    let (read, close) = (proto.read, proto.close);
+    let result = (|| {
+        let mut used = 0;
+        loop {
+            let remaining = buffer.len() - used;
+            let mut n = remaining;
+            status(read(file, &mut n, buffer[used..].as_mut_ptr().cast()))?;
+            if n == 0 {
+                return Ok(used);
+            }
+            if n >= remaining {
+                return Err(LOAD_ERROR);
+            }
+            used += n;
         }
-        if n >= remaining {
-            return Err(LOAD_ERROR);
-        }
-        used += n;
+    })();
+    let closed = status(close(file));
+    result.and_then(|n| closed.map(|()| n))
+}
+
+unsafe fn stage_and_release(bs: &EfiBootServices, elf: &[u8]) -> Result<()> {
+    // Diagnostic contract, not a platform memory map. Never enter the fixture.
+    const BASE: u64 = 0x0200_0000;
+    const SIZE: usize = 0x2000;
+    const ENTRY: u64 = BASE + 1;
+    const PAGES: usize = SIZE / 4096;
+    let plan = berry_loader::boot_parse_x86_efi(elf, BASE, BASE + SIZE as u64, ENTRY)
+        .map_err(|_| LOAD_ERROR)?;
+    if plan.span() != Some((BASE, BASE + SIZE as u64)) || bs.free_pages.is_null() {
+        return Err(LOAD_ERROR);
     }
+    let free: unsafe extern "efiapi" fn(u64, usize) -> EfiStatus =
+        core::mem::transmute(bs.free_pages);
+    let mut address = BASE;
+    status((bs.allocate_pages)(2, 2, PAGES, &mut address))?; // AllocateAddress, EfiLoaderData
+    let result = if address != BASE {
+        Err(LOAD_ERROR)
+    } else {
+        // SAFETY: successful exact-address allocation exclusively owns these
+        // pages until FreePages. The pages may initially be uninitialized.
+        let output = slice::from_raw_parts_mut(address as *mut MaybeUninit<u8>, SIZE);
+        berry_loader::boot_stage_x86_efi(elf, BASE, output, ENTRY)
+            .map_err(|_| LOAD_ERROR)
+            .and_then(|_| {
+                // The staging API initializes the entire window on success.
+                let bytes = slice::from_raw_parts(address as *const u8, SIZE);
+                if &bytes[..4] == b"TEXT"
+                    && &bytes[0x1000..0x1004] == b"DATA"
+                    && bytes[4..0x1000]
+                        .iter()
+                        .chain(&bytes[0x1004..])
+                        .all(|b| *b == 0)
+                {
+                    Ok(())
+                } else {
+                    Err(LOAD_ERROR)
+                }
+            })
+    };
+    result.and(status(free(address, PAGES)))
 }
 
 #[no_mangle]
@@ -118,12 +167,12 @@ pub extern "efiapi" fn efi_main(
             return LOAD_ERROR;
         };
         let result = probe_volume(bs, image);
-        let mut message = [0; 48];
+        let mut message = [0; 80];
         utf16_encode(
             if result.is_ok() {
-                "X86 EFI volume read ok\r\n"
+                "X86 EFI volume read ok\r\nX86 EFI ELF staged and released\r\n"
             } else {
-                "X86 EFI volume read failed\r\n"
+                "X86 EFI boot probe failed\r\n"
             },
             &mut message,
         );

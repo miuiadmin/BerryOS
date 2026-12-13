@@ -229,9 +229,9 @@ pub struct EfiBootServices {
     pub hdr: EfiTableHeader,                                  // @0
     pub raise_tpl: *mut c_void,                               // @24
     pub restore_tpl: *mut c_void,                             // @32
-    pub allocate_pages: unsafe extern "C" fn(
+    pub allocate_pages: unsafe extern "efiapi" fn(
         allocate_type: u32,
-        memory_type: usize,
+        memory_type: u32,
         pages: usize,
         memory: *mut u64, // EFI_PHYSICAL_ADDRESS*（出参：分配/认领到的基址）
     ) -> EfiStatus,                                           // @40（V-0b 刀 3）

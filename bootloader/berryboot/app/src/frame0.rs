@@ -281,7 +281,7 @@ impl Frame0 {
     pub fn alloc_buffer(bs: &berry_efi::EfiBootServices, geom: &Geometry) -> Option<(u64, usize)> {
         let pages = geom.pages();
         let mut pa: u64 = crate::DRAM_WINDOW_MAX;
-        let r = unsafe { (bs.allocate_pages)(EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, pages, &mut pa) };
+        let r = unsafe { (bs.allocate_pages)(EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA as u32, pages, &mut pa) };
         if r != EFI_SUCCESS || pa == 0 || pa & 0xfff != 0 {
             return None;
         }
@@ -293,7 +293,7 @@ impl Frame0 {
     /// 内核 1GiB 映射窗（fw_cfg DMA 要 PA 已知的普通内存）。
     pub fn alloc_dma(bs: &berry_efi::EfiBootServices) -> Option<u64> {
         let mut pa: u64 = crate::DRAM_WINDOW_MAX;
-        let r = unsafe { (bs.allocate_pages)(EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, DMA_PAGES, &mut pa) };
+        let r = unsafe { (bs.allocate_pages)(EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA as u32, DMA_PAGES, &mut pa) };
         if r != EFI_SUCCESS || pa == 0 || pa & 0xfff != 0 {
             return None;
         }
@@ -305,7 +305,7 @@ impl Frame0 {
     /// 要 `[pa, pa+len)` 在物理内存窗内）。
     pub fn alloc_log_page(bs: &berry_efi::EfiBootServices) -> Option<u64> {
         let mut pa: u64 = crate::DRAM_WINDOW_MAX;
-        let r = unsafe { (bs.allocate_pages)(EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, 1, &mut pa) };
+        let r = unsafe { (bs.allocate_pages)(EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA as u32, 1, &mut pa) };
         if r != EFI_SUCCESS || pa == 0 || pa & 0xfff != 0 {
             return None;
         }
