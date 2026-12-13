@@ -23,6 +23,27 @@ At its core is **Meihe (莓核)**. Scheduling, memory, IPC, and capability enfor
 - **x86_64** has a minimal boot port, with less feature coverage than ARM64.
 - **Physical devices** remain a porting direction. Emulator support does not imply support for a particular watch, phone, or PC.
 
+## Boot images
+
+Every push to `main` builds two disk images in the [Release workflow](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml) and boots them for real in CI (QEMU + AAVMF EFI firmware):
+
+| Image | Contents | Boot acceptance | Disk formats |
+| --- | --- | --- | --- |
+| `berryos.img` | Full build: kernel + rootfs (GUI components included) | EFI boot smoke (boot phase) | `.img` (raw) |
+| `berryos-shell.img` | **Shell-only build**: kernel + CLI rootfs (`bsh`, no GUI components) | EFI boot to an interactive `bsh` (the `cli-efi` leg injects commands and asserts output) | `.img` + `.vmdk` + `.vdi` + `.qcow2` |
+
+The shell-only image is BerryOS in "server mode": it boots straight into the `bsh` command line on the serial console, and the volume has no GUI components (`type guifbd` reports `not found`). Downloads: the [Releases page](https://github.com/miuiadmin/BerryOS/releases) (after a `v*` tag) or the `berryos-image` / `berryos-shell-vm` workflow artifacts of any `main` push.
+
+**Platform support tiers (stated honestly — nothing unverified is called "supported"):**
+
+| Platform | Status |
+| --- | --- |
+| QEMU (AArch64, incl. AAVMF EFI) | **Verified** — CI boots both images on every `main` push |
+| VMware Fusion (Apple Silicon) / VirtualBox 7+ (Apple Silicon) | Disk formats and import templates provided (`.vmdk` + `.vmx` / `.ovf`); kernel support for commodity-hypervisor devices (NVMe/USB/E1000 controllers, GIC differences) is on the roadmap; wire the serial console to a file as the templates do |
+| VMware / VirtualBox (x86_64 hosts) | Requires the full x86_64 port (today x86_64 is a minimal kernel boot port) — roadmap |
+
+`tools/export_vm_images.sh` performs the format export (zero semantic drift — converting back to raw is byte-identical; its selftest is wired into `just test-host`). Export any local image with `just export-vm-images out/berryos-cli.img`.
+
 ## Quick start
 
 For the ARM64 QEMU path, install Git, `just`, `qemu-system-aarch64`, Python 3.11 or newer, and Rust through `rustup`. On macOS with Homebrew, `brew install qemu just python bash` supplies QEMU, `just`, and Python; the recipes prefer Homebrew's bash 5 over the stock bash 3.2. The Rust version is pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
