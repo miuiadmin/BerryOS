@@ -683,6 +683,7 @@ dpg_degrade_check "主靴 guest panic"
 # 网格快（360s 同主相）；per_frame 相 idle 重扫 1Hz——k4t 101 + k4s 18 +
 # k6h 202 park + k6p/k6f ~20 + boot ~115s ≈ 460s worst → 660s（run5 实测
 # 主相 gfxdemo ~165s 佐证 park ≈ 0.3s/拍，重扫形上限再留裕）。
+# 慢速 TCG 宿主可通过 SMOKE_K6_DET_DEADLINE / SMOKE_K6_P6F_DEADLINE 分别指定秒数。
 
 # 主 boot QEMU 收摊（trap cleanup 持续在册——阶段 8 各 boot 复用 QEMU_PID/
 # RX_HOLDER/RX_FIFO 变量位，收摊即换岗）。收摊前核标记到齐之后的尾段（VER
@@ -789,7 +790,7 @@ BOOT7_MARKERS=(
   "gfx: k6l hz="
   "PANELARB lfc k="
 )
-run_boot7 k6-det 360 \
+run_boot7 k6-det "${SMOKE_K6_DET_DEADLINE:-360}" \
   -fw_cfg name=opt/berry/panel-model,string=tiered:vrr \
   -fw_cfg name=opt/berry/panel-mode,string=det
 
@@ -807,7 +808,7 @@ BOOT7_MARKERS=(
   "gfx: k6h hz="
   "gfx: k6f p99="
 )
-run_boot7 k6-p6f 660 \
+run_boot7 k6-p6f "${SMOKE_K6_P6F_DEADLINE:-660}" \
   -fw_cfg name=opt/berry/panel-model,string=freerange:per_frame
 
 echo "smoke-image: PASS（EFI 十段恰一次 + 接续 src=handoff + 裸相 32 + banner 形态 + ident 非 nogit + 生态 52 + 自验臂 FEEDDEAD ok 在场/FAIL 零席 + 退出回收队列溢出行零席 + VER 哨兵 ok 在席/mix 零席 + 字节对拍 + 金丝雀严格递增 + RX 注入后活性复验 + sim 面零计数 + 刀6 双 boot 形态面）"
