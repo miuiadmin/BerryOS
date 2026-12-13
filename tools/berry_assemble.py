@@ -822,6 +822,11 @@ def load_product(path: str, lite: bool = False) -> Product:
         raise Reject(f"读 {path} 失败：{e}")
     except tomllib.TOMLDecodeError as e:
         raise Reject(f"{path}: TOML 解析失败：{e}")
+    return validate_product_document(doc, path, lite)
+
+
+def validate_product_document(doc: dict, path: str, lite: bool = False) -> Product:
+    """Validate a parsed snapshot when callers also need its original byte digest."""
     _reject_unknown("(顶层)", doc, TOP_KEYS, set())
     if "schema" not in doc:
         raise Reject("schema: 必填缺失（清单 schema 版本——§1.2）")
