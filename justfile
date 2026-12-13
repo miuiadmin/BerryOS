@@ -485,12 +485,14 @@ build-user-cli: build-user
     ROOT_ABS=$(pwd)
     HOST_TRIPLE="{{host}}"
     python3 tools/rootfs_variant.py cli --out out/rootfs-cli-manifest.toml
+    # The on-disk variant, not a VM-specific command line, selects interactive startup.
+    printf 'shell\n' > out/rootfs-cli.variant
     CARGO_TARGET_DIR="$ROOT_ABS/tools/mkcpio/cargo-target" \
         cargo build --release --manifest-path "$ROOT_ABS/tools/mkcpio/Cargo.toml" \
         --target "$HOST_TRIPLE"
     cd user
     "$ROOT_ABS/tools/mkcpio/cargo-target/$HOST_TRIPLE/release/mkcpio" ../rootfs-cli.cpio \
-        --manifest ../out/rootfs-cli-manifest.toml \
+        --manifest ../out/rootfs-cli-manifest.toml etc/berry-variant=../out/rootfs-cli.variant \
         --split 32
     python3 ../tools/tlsscan.py --check ../rootfs-cli.cpio
 
@@ -835,6 +837,10 @@ check-contributor-links:
     python3 tools/check-contributor-links.py
 
 test-host: check-contributor-links
+    # Host-only input decoder tests: do not link the bare-metal HAL on the host.
+    mkdir -p target-cargo
+    rustc --edition 2021 --test kernel/host/hid_test.rs -o target-cargo/hid_test
+    target-cargo/hid_test
     # W1-Q6 前置：bash 3.2 吞名守卫——`$NAME` 后紧邻多字节字符在 macOS
     # 系统 bash 3.2 下吞进变量名（set -u 直炸/否则静默吃值），CI bash 5
     # 免疫故挂账潜伏。tools/*.sh 77 处已改花括号包裹（字节级同义），
@@ -1989,6 +1995,7 @@ test-host: check-contributor-links
     # 门禁自身坏静默劣化（ksproto 未接线判例同族）。改 berry_assemble.py /
     # rootfs-manifest.toml / abi.toml 平台 level 联动面必跑。
     python3 tools/berry_assemble.py --selftest
+    python3 tools/test-product-image-dispatch.py
     # V-0a 刀 1：berry-efi（EFI 结构最小面——偏移/尺寸/签名/UTF-16 编码
     # host 钉板）+ elf2pe 自检（合成 ELF 全链转换钉板 + 未知重定位型负样本）
     # + mkfat --selftest（--put 引导盘构造面：链回读/嵌套目录/负样本——此前
@@ -2609,6 +2616,11 @@ test-host: check-contributor-links
     python3 tools/sdk_ledger.py --check
     python3 tools/sdk_ledger.py --selftest
     python3 tools/design_ledger.py --selftest
+    # 多平台镜像导出件自检（VMware/VirtualBox/QEMU 磁盘格式 + VM 模板）：
+    # 合成小盘端到端导出三格式，转回 raw 与源盘逐字节等（容器无损），
+    # vmx 键面与 ovf 结构核验。改 tools/export_vm_images.sh 必跑。
+    # 环境面：qemu-img（hosted-ci-setup 的 qemu 配方自带；本地 brew qemu）。
+    bash tools/export_vm_images.sh --selftest
     # 显示适配与设计令牌底座第三步接线：设计令牌对拍门自检——tools/design_tokens.toml
     # 与生成件 user/berry-ui/src/tokens.rs 的对拍（--check 挂 CI 重道账本步）此前零
     # 自检。四腿（解析出件与确定性渲染 / 四类 schema 拒：别名、行高、层级单调、
@@ -2822,6 +2834,50 @@ run-x86: build-x86
 # 「陈旧产物静默上线」同族）。
 smoke-x86: build-x86
     {{BASH}} tools/smoke-x86.sh "{{X86_KERNEL}}"
+
+# x86_64 UEFI 设备诊断盘；不是 BerryOS 内核或产品镜像。
+image-berrydump-x86:
+    #!/bin/sh
+    set -eu
+    mkdir -p out
+    target="$PWD/target-berrydump-x86"
+    # 仅给最终 EFI bin 传参：COFF 和 CodeView 目录不能携带本次链接的墙钟。
+    CARGO_TARGET_DIR="$target" cargo rustc --locked --release -p berrydump \
+        --manifest-path bootloader/berrydump/Cargo.toml --target x86_64-unknown-uefi \
+        --features x86-efi --bin berrydump-x86 -- -C link-arg=/timestamp:0
+    stage=$(mktemp -d out/.berrydump-x86.XXXXXXXX)
+    trap 'rm -rf "$stage"' EXIT
+    printf 'BerryOS x86 EFI volume v1\n' > "$stage/VOLPROOF.TXT"
+    python3 tools/berrydump-x86-stage-fixture.py "$stage/STAGE.ELF"
+    python3 tools/mkfat.py "$stage/berrydump-x86_64.img" \
+        --put "$target/x86_64-unknown-uefi/release/berrydump-x86.efi:/EFI/BOOT/BOOTX64.EFI" \
+        --put "$stage/VOLPROOF.TXT:/VOLPROOF.TXT" \
+        --put "$stage/STAGE.ELF:/STAGE.ELF"
+    mv "$stage/berrydump-x86_64.img" out/berrydump-x86_64.img
+
+# 独立于诊断工具与产品发行的真实 x86 内核交接验证盘。
+image-x86-kernel-probe: build-x86
+    #!/bin/sh
+    set -eu
+    mkdir -p out
+    target="$PWD/target-berryboot-x86-probe"
+    CARGO_TARGET_DIR="$target" cargo build --locked --release \
+        --manifest-path bootloader/berrydump/Cargo.toml --target x86_64-unknown-uefi \
+        --features x86-handoff --bin berrydump-x86
+    stage=$(mktemp -d out/.x86-kernel-probe.XXXXXXXX)
+    trap 'rm -rf "$stage"' EXIT
+    host=$(rustc -vV | sed -n 's/^host: //p')
+    lld="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
+    rustc --edition 2021 --target x86_64-unknown-none --crate-type lib --emit obj \
+        arch/x86_64/src/probe_user.rs -o "$stage/user.o"
+    "$lld" -flavor ld -m elf_x86_64 -T arch/x86_64/link-probe-user.ld -z max-page-size=4096 \
+        -o "$stage/user.elf" "$stage/user.o"
+    python3 tools/mkcpio.py "$stage/ROOTFS.CPI" "boot/x86-probe.elf=$stage/user.elf"
+    python3 tools/mkfat.py "$stage/berryos-x86-kernel-probe.img" \
+        --put "$target/x86_64-unknown-uefi/release/berrydump-x86.efi:/EFI/BOOT/BOOTX64.EFI" \
+        --put "{{X86_KERNEL}}:/KERNEL.ELF" \
+        --put "$stage/ROOTFS.CPI:/ROOTFS.CPI"
+    mv "$stage/berryos-x86-kernel-probe.img" out/berryos-x86-kernel-probe.img
 
 # S-2b 副核参与冒烟——十一相（`docs/SMP-S2实施设计草案-v1.0.md` §5.1 起源双相，
 # 相 3-8 = S-3b/S-4/S-5b/S-5c 逐相增扩，相 9-10 = 九刀遗漏审计清偿增扩，相 11 =
@@ -3127,6 +3183,35 @@ image-cli: build build-boot build-user-cli
         --size-mib 64 \
         --manifest-name berryos-cli.manifest.txt
 
+# 同一来宾架构的两种系统形态，共用 BerryBoot 和内核。旧盘/账本不覆盖。
+image-gpt: build build-boot build-user-cli
+    #!/bin/sh
+    set -eu
+    mkdir -p out/gpt
+    export CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target"
+    cargo build --locked --release --manifest-path tools/mkimage/Cargo.toml --target {{host}}
+    pack() {
+        "$CARGO_TARGET_DIR/{{host}}/release/mkimage" "out/gpt/$1" --gpt \
+            --efi {{BOOT_EFI}} --hello {{BOOT_DIR}}/hello.txt --kernel "{{KERNEL}}" \
+            --initrd "$2" --size-mib "$3" --manifest-name "$4"
+        python3 tools/imgledger.py verify "out/gpt/$1" "out/gpt/$4"
+    }
+    pack berryos.img rootfs.cpio 96 manifest.txt
+    pack berryos-shell.img rootfs-cli.cpio 64 berryos-shell.manifest.txt
+
+# 全程从 GPT 磁盘启动（无 -kernel）；两种拓扑都实际执行命令。
+smoke-gpt: image-gpt
+    SMOKE_CLI_LEGS=cli-efi,cli-nogfx {{BASH}} tools/smoke-cli.sh "{{KERNEL}}" "{{BOOT_EFI}}" "{{BOOT_DIR}}/hello.txt" "{{AAVMF_CODE}}" out/gpt/berryos-shell.img
+    {{BASH}} tools/smoke-image.sh out/gpt/berryos.img "{{AAVMF_CODE}}" "{{AAVMF_VARS}}"
+
+# 多平台镜像导出：把整盘镜像（缺省纯 shell 的 berryos-cli.img）转成
+# VMware（vmdk + vmx）/VirtualBox（ovf + vdi 复用 vmdk）/QEMU（qcow2）
+# 三家可直接消费的形态，附 SHA256SUMS。转换零语义漂移（转回 raw 逐字节
+# 等，自检腿已证）；.vmx/.ovf 为引导性模板——VMware/VirtualBox 的设备面
+# 与 QEMU virt 不同，内核设备适配在路线图上（见 README 支持层级表）。
+export-vm-images image="out/berryos-cli.img" name="berryos-shell":
+    {{BASH}} tools/export_vm_images.sh "{{image}}" "out/vm" "{{name}}"
+
 # v4 设备分级 P0-2：产品配方单口（三层解析 → resolved-plan.json）。
 # products/<id>/product.toml × profiles/t<N>.toml × boards/<板>/board.toml
 # 一次拼装，产物落 out/products/<id>/resolved-plan.json（独立产物目录防
@@ -3138,39 +3223,52 @@ image-product product:
     #!/bin/sh
     set -e
     # 刀2 半：plan（三层解析 + 真锚现算）
-    python3 tools/berry_assemble.py --product {{product}}
-    # 刀3 收官半：form → 变体实产链（resolved-plan 是合同，本段是消费）
-    #   server（无头）→ server-headless 变体 rootfs + mkimage → 每产品独立产物目录
-    #   pc（rich 基线）→ 现役 just image 链（同产物面）
-    FORM=$(python3 -c "import json;print(json.load(open('out/products/{{product}}/resolved-plan.json'))['product']['form'])")
-    SIZE=$(python3 -c "import json;print(json.load(open('out/products/{{product}}/resolved-plan.json'))['storage']['image_size_mib'])")
+    product={{quote(product)}}
+    case "$product" in
+      ''|*[!A-Za-z0-9_-]*) echo "image-product: 非法产品编号" >&2; exit 2 ;;
+    esac
+    product_dir="out/products/$product"
+    mkdir -p "$product_dir"
+    plan_dir=$(mktemp -d "$product_dir/.plan.XXXXXXXX")
+    trap 'rm -rf "$plan_dir"' EXIT
+    python3 tools/berry_assemble.py --product "$product" --out-dir "$plan_dir"
+    # 计划保留形态原值，实产分派使用归一化后的形态。
+    #   server-headless（历史 server）→ 独立的无头 rootfs 与镜像
+    #   desktop（历史 pc）→ 现役 just image 链
+    FORM=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["product"]["form"])' "$plan_dir/resolved-plan.json")
+    SIZE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["storage"]["image_size_mib"])' "$plan_dir/resolved-plan.json")
+    ROUTE=$(PYTHONPATH=tools python3 -c 'import sys; from berry_assemble import normalize_form; print(normalize_form(sys.argv[1]))' "$FORM")
     echo "image-product: form=$FORM size=${SIZE}MiB"
-    case "$FORM" in
-      server)
+    case "$ROUTE" in
+      server-headless)
         just build build-boot
         just build-user-server-headless
-        test -f {{KERNEL}} || { echo "kernel ELF 缺失（{{KERNEL}}）——先 just build"; exit 1; }
+        test -f "{{KERNEL}}" || { echo "kernel ELF 缺失（{{KERNEL}}）——先 just build"; exit 1; }
         test -f rootfs-server-headless.cpio || { echo "rootfs-server-headless.cpio 缺失——先 just build-user-server-headless"; exit 1; }
         HOST=$(rustc -vV | sed -n 's/^host: //p')
         CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
             cargo build --release --manifest-path tools/mkimage/Cargo.toml \
             --target "$HOST"
-        mkdir -p out/products/{{product}}
         "$PWD/tools/mkimage/cargo-target/$HOST/release/mkimage" \
-            "out/products/{{product}}/berryos-{{product}}.img" \
+            "$plan_dir/berryos-$product.img" \
             --efi {{BOOT_EFI}} \
             --hello {{BOOT_DIR}}/hello.txt \
-            --kernel {{KERNEL}} \
+            --kernel "{{KERNEL}}" \
             --initrd rootfs-server-headless.cpio \
             --size-mib "$SIZE" \
-            --manifest-name {{product}}.manifest.txt
-        echo "image-product: out/products/{{product}}/berryos-{{product}}.img（$(du -h out/products/{{product}}/berryos-{{product}}.img | cut -f1)）"
+            --manifest-name "$product.manifest.txt"
+        python3 tools/berry_assemble.py --finalize-packed-plan "$plan_dir/resolved-plan.json" \
+            "$plan_dir/$product.manifest.txt"
+        mv "$plan_dir/berryos-$product.img" "$plan_dir/$product.manifest.txt" "$product_dir/"
+        mv "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
+        echo "image-product: out/products/$product/berryos-$product.img（$(du -h out/products/$product/berryos-$product.img | cut -f1)）"
         ;;
-      pc)
+      desktop)
+        mv "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
         just image
         ;;
       *)
-        echo "image-product: form=$FORM 实产链未接线（现役 server|pc——v4 刀3 后继扩 tablet/watch）"
+        echo "image-product: form=$FORM 实产链未接线（现役 server-headless / desktop）"
         exit 1
         ;;
     esac

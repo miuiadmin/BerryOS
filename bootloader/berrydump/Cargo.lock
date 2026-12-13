@@ -7,8 +7,13 @@ name = "berry-efi"
 version = "0.2.0"
 
 [[package]]
+name = "berry-loader"
+version = "0.2.0"
+
+[[package]]
 name = "berrydump"
 version = "0.2.0"
 dependencies = [
  "berry-efi",
+ "berry-loader",
 ]

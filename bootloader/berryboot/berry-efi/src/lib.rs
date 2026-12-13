@@ -43,7 +43,7 @@ pub struct EfiTableHeader {
 pub struct EfiSimpleTextOutputProtocol {
     pub reset: unsafe extern "C" fn(this: *mut EfiSimpleTextOutputProtocol,
                                     extended_verification: bool) -> EfiStatus,
-    pub output_string: unsafe extern "C" fn(this: *mut EfiSimpleTextOutputProtocol,
+    pub output_string: unsafe extern "efiapi" fn(this: *mut EfiSimpleTextOutputProtocol,
                                             string: *const u16) -> EfiStatus,
     pub test_string: unsafe extern "C" fn(this: *mut EfiSimpleTextOutputProtocol,
                                           string: *const u16) -> EfiStatus,
@@ -117,13 +117,13 @@ pub const EFI_ACPI20_TABLE_GUID: EfiGuid = EfiGuid {
     data4: [0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81],
 };
 
-/// Device Tree 配置表 GUID（B1B621D2-F19C-E2D8-97D1-71D4B659D1C8）——
+/// Device Tree 配置表 GUID（B1B621D5-F19C-41A5-830B-D9152C69AAE0）——
 /// EFI_DTB_TABLE_GUID（V-5a：固件走 ACPI 还是 DT 的直接证据）。
 pub const EFI_DTB_TABLE_GUID: EfiGuid = EfiGuid {
-    data1: 0xB1B6_21D2,
+    data1: 0xB1B6_21D5,
     data2: 0xF19C,
-    data3: 0xE2D8,
-    data4: [0x97, 0xD1, 0x71, 0xD4, 0xB6, 0x59, 0xD1, 0xC8],
+    data3: 0x41A5,
+    data4: [0x83, 0x0B, 0xD9, 0x15, 0x2C, 0x69, 0xAA, 0xE0],
 };
 
 /// PCI_IO_PROTOCOL GUID（4CF5B200-68B8-4CA5-9EEC-B23E3F50029A）——句柄
@@ -229,9 +229,9 @@ pub struct EfiBootServices {
     pub hdr: EfiTableHeader,                                  // @0
     pub raise_tpl: *mut c_void,                               // @24
     pub restore_tpl: *mut c_void,                             // @32
-    pub allocate_pages: unsafe extern "C" fn(
+    pub allocate_pages: unsafe extern "efiapi" fn(
         allocate_type: u32,
-        memory_type: usize,
+        memory_type: u32,
         pages: usize,
         memory: *mut u64, // EFI_PHYSICAL_ADDRESS*（出参：分配/认领到的基址）
     ) -> EfiStatus,                                           // @40（V-0b 刀 3）
@@ -258,7 +258,7 @@ pub struct EfiBootServices {
     pub install_protocol_interface: *mut c_void,              // @128
     pub reinstall_protocol_interface: *mut c_void,            // @136
     pub uninstall_protocol_interface: *mut c_void,            // @144
-    pub handle_protocol: unsafe extern "C" fn(
+    pub handle_protocol: unsafe extern "efiapi" fn(
         handle: *mut c_void,
         protocol: *mut EfiGuid,
         interface: *mut *mut c_void,
@@ -351,7 +351,7 @@ pub struct EfiGraphicsOutputModeInfo {
 #[repr(C)]
 pub struct EfiSimpleFileSystemProtocol {
     pub revision: u64, // @0
-    pub open_volume: unsafe extern "C" fn(
+    pub open_volume: unsafe extern "efiapi" fn(
         this: *mut EfiSimpleFileSystemProtocol,
         root: *mut *mut EfiFileProtocol,
     ) -> EfiStatus, // @8
@@ -362,16 +362,16 @@ pub struct EfiSimpleFileSystemProtocol {
 #[repr(C)]
 pub struct EfiFileProtocol {
     pub revision: u64, // @0
-    pub open: unsafe extern "C" fn(
+    pub open: unsafe extern "efiapi" fn(
         this: *mut EfiFileProtocol,
         new_handle: *mut *mut EfiFileProtocol,
         filename: *const u16,
         open_mode: u64,
         attributes: u64,
     ) -> EfiStatus, // @8
-    pub close: unsafe extern "C" fn(this: *mut EfiFileProtocol) -> EfiStatus, // @16
+    pub close: unsafe extern "efiapi" fn(this: *mut EfiFileProtocol) -> EfiStatus, // @16
     pub delete: *mut c_void,        // @24
-    pub read: unsafe extern "C" fn(
+    pub read: unsafe extern "efiapi" fn(
         this: *mut EfiFileProtocol,
         buffer_size: *mut usize,
         buffer: *mut c_void,
@@ -681,8 +681,10 @@ mod tests {
         assert_eq!(a.data1.to_le_bytes(), [0x71, 0xE8, 0x68, 0x88]);
         assert_eq!(a.data4, [0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81]);
         let d = EFI_DTB_TABLE_GUID;
-        assert_eq!(d.data1.to_le_bytes(), [0xD2, 0x21, 0xB6, 0xB1]);
-        assert_eq!(d.data4, [0x97, 0xD1, 0x71, 0xD4, 0xB6, 0x59, 0xD1, 0xC8]);
+        assert_eq!(d.data1.to_le_bytes(), [0xD5, 0x21, 0xB6, 0xB1]);
+        assert_eq!(d.data2.to_le_bytes(), [0x9C, 0xF1]);
+        assert_eq!(d.data3.to_le_bytes(), [0xA5, 0x41]);
+        assert_eq!(d.data4, [0x83, 0x0B, 0xD9, 0x15, 0x2C, 0x69, 0xAA, 0xE0]);
         let p = EFI_PCI_IO_PROTOCOL_GUID;
         assert_eq!(p.data1.to_le_bytes(), [0x00, 0xB2, 0xF5, 0x4C]);
         assert_eq!(p.data4, [0x9E, 0xEC, 0xB2, 0x3E, 0x3F, 0x50, 0x02, 0x9A]);

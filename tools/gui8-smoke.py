@@ -28,7 +28,8 @@ FS/U1/U2/U3/B1/U4/TAB/INT/POLL/MMP/CLK/SIG/PS/BC/THR/EXIT 均结构性缺席）�
     快照真值接入 one-shot latch）；门在停机后全量日志上计数，非 boot
     期等待，均零序锚（WMSUB 跨通道无协议序，纯恰一计数）；
   - `launcher: click ready` **强制在席恰一次**（缺席即 FAIL，不 sleep
-    回退——这是注入前的状态谓词门）；
+    回退——这是注入前的状态谓词门）；`--semantic-frames` 在此刻及停机后
+    各验一次：就绪前恰四条 SEMFRAME，就绪后零条（含残片）；
   - 单击注入通路 --input-path：qmp（默认——QMP 三批 abs → btn down →
     btn up）或 vnc（RFB PointerEvent 直通——QEMU 另挂 -vnc 127.0.0.1:0
     自动分配口，内建最小 RFB 客户端带 SetEncodings；gui8 点击历来走
@@ -65,9 +66,9 @@ FS/U1/U2/U3/B1/U4/TAB/INT/POLL/MMP/CLK/SIG/PS/BC/THR/EXIT 均结构性缺席）�
   - 宿主侧 sha256 前后相等 = 数据盘零重写；LAYOUT.JSN 仍为 canonical。
 - `--normal-boot`（常态隔离，可选）：同一镜像/tablet/数据盘拓扑但
   **不造 `GUI8.SMK`**；boot 一次，点击 APPDEMO，断言 spawn 仍发生
-  （新增 `app APPDEMO up` == 1）、而 `CLICK`/`LAYOUTW`/`LAYOUT` 以及
-  `launcher: click ready` 零打印——证明标记只在哨兵支路出现，常态点击
-  行为不变且不新增任何标记。
+  （新增 `app APPDEMO up` == 1）、而 `CLICK`/`LAYOUTW`/`LAYOUT`、
+  `launcher: click ready` 和 `SEMFRAME` 零打印——证明标记只在哨兵支路出现，
+  常态点击行为不变且不新增任何标记。
 
 plumbing 自检（零 QEMU；含错 payload / 无哨兵 / 错 canonical / 重复计数
 / 顺序倒置负样本）：
@@ -129,6 +130,10 @@ MARK_CLICK_ANY = "CLICK ok n="
 MARK_LAYOUTW = "LAYOUTW ok"
 MARK_LAYOUT = "LAYOUT ok n="
 MARK_CLICK_READY = "launcher: click ready"
+SEMFRAME_TOKEN = "SEMFRAME"
+MARK_SEMFRAME = f"launcher: {SEMFRAME_TOKEN}"
+# 串口矩阵可粘在 launcher 前；记录本身须完整，以 LF 或 CRLF 结束。
+RE_SEMFRAME = re.compile(re.escape(MARK_SEMFRAME) + r" ([1-9][0-9]{0,19}) ([0-9a-f]{104})\r?\n")
 # 矢量文字的两道门（字体图标线）：系统字库装上了——启动器打出这一行；没有文字退回
 # 点阵——图形进程递了字形存储区之后「文字引擎在位却退回点阵」的段数恒为零，一见非零
 # 宿主就打 `<进程>: text bitmap fallback n=…`。
@@ -1165,18 +1170,55 @@ def _require_pos_after(
         )
 
 
+def verify_presented_semantics(text: str) -> list[int]:
+    """就绪时和停机后共用：只许 click ready 前有四条完整的 P0 页锚回执。"""
+    ready = text.find(MARK_CLICK_READY)
+    if ready < 0:
+        raise SmokeError("semantic frames: missing click-ready boundary")
+    # 先查裸名再解码，避免正则跳过坏前缀、缺空格或同一行粘连的残片。
+    if text.find(SEMFRAME_TOKEN, ready) >= 0:
+        raise SmokeError("semantic frames: SEMFRAME receipt emitted after click ready")
+    count = text.count(SEMFRAME_TOKEN, 0, ready)
+    if count != 4:
+        raise SmokeError(f"semantic frames: expected four receipts, got {count}")
+    marks = RE_SEMFRAME.findall(text, 0, ready)
+    if len(marks) != count:
+        raise SmokeError("semantic frames: malformed receipt")
+    seqs, ids = [], []
+    for (seq, payload), page in zip(marks, (0, 1, 2, 0)):
+        sequence = int(seq)
+        if sequence >= (1 << 64):
+            raise SmokeError("semantic frames: frame sequence exceeds u64")
+        record = bytes.fromhex(payload)
+        node, parent, _, _, width, height, _, _, _, length, label = struct.unpack("<IIHHHHBBBB32s", record)
+        if node == 0 or node == parent or not width or not height or length != 6 or label != f"page {page}".encode() + bytes(26):
+            raise SmokeError(f"semantic frames: invalid page {page} anchor")
+        seqs.append(sequence)
+        ids.append(node)
+    if seqs[0] != 1 or any(a >= b for a, b in zip(seqs, seqs[1:])):
+        raise SmokeError("semantic frames: frame receipts not increasing from first present")
+    if ids[0] != ids[-1] or len(set(ids[:3])) != 3:
+        raise SmokeError("semantic frames: unexpected reused or unstable page anchor")
+    return seqs
+
+
 def verify_boot_a_click(
     text: str,
     ready_pos: int,
     demo_before: int,
     quiet_before: int,
     log_path: Path | None = None,
+    *,
+    semantic_frames: bool = False,
 ) -> None:
     """Boot A 点击后精确验收：1/1/0 + 新 APPDEMO 恰一 + 零 APPQUIET。
 
     计数与顺序任一不符都 FAIL（重复点击/双 spawn/顺序倒置不得假绿）。
     guifbd 面：三标记（BANDC/BANDR/WMSUB）全日志恰一。
     """
+    if semantic_frames:
+        # 就绪时的快照不含点击、返回和停机期间才到达的串口输出。
+        verify_presented_semantics(text)
     n_click = len(re.findall(RE_CLICK_N1, text))
     if n_click != 1:
         raise SmokeError(
@@ -1485,7 +1527,8 @@ def verify_normal_boot(
     quiet_before: int,
     log_path: Path | None = None,
 ) -> None:
-    """常态隔离验收：spawn 仍发生，但零 CLICK/LAYOUTW/LAYOUT/click ready。"""
+    """常态隔离验收：spawn 仍发生，但零 CLICK/LAYOUTW/LAYOUT/click ready/SEMFRAME。"""
+    _require_exact_count(text, SEMFRAME_TOKEN, 0, "normal boot", log_path)
     _require_exact_count(text, MARK_CLICK_ANY, 0, "normal boot", log_path)
     _require_exact_count(text, MARK_LAYOUTW, 0, "normal boot", log_path)
     _require_exact_count(text, MARK_LAYOUT, 0, "normal boot", log_path)
@@ -2043,6 +2086,9 @@ def run_dual_boot(args) -> int:
         # 缺席即 FAIL，不再 sleep-and-click 回退。
         boot_a.wait_markers([MARK_CLICK_READY], args.click_ready_timeout)
         ready_pos = boot_a.log.text.find(MARK_CLICK_READY)
+        if args.semantic_frames:
+            seqs = verify_presented_semantics(boot_a.log.text)
+            log(f"boot A: semantic page anchors 0→1→2→0 at click ready on frames {seqs}")
         demo_before = boot_a.log.text.count(MARK_APP_DEMO_UP)
         quiet_before = boot_a.log.text.count(MARK_APP_QUIET_UP)
         # 裁决 B 面（波 4 两处重裁之二）：boot 批 0 拉起——点击前
@@ -2116,8 +2162,11 @@ def run_dual_boot(args) -> int:
         boot_a = None
         watcher_a.poll()
         verify_boot_a_click(
-            watcher_a.text, ready_pos, demo_before, quiet_before, log_path_a
+            watcher_a.text, ready_pos, demo_before, quiet_before, log_path_a,
+            semantic_frames=args.semantic_frames,
         )
+        if args.semantic_frames:
+            log(f"boot A: semantic page anchors 0→1→2→0 verified on frames {seqs}")
         verify_vector_text("A", watcher_a.text, log_path_a)
         log(
             "boot A: 精确计数 CLICK×1 LAYOUTW×1 LAYOUT×0；"
@@ -2287,7 +2336,7 @@ def run_normal_boot(args) -> int:
         verify_data_disk(disk, expect_smoke=False)
         log(
             "normal-boot: spawn 仍发生（新增 APPDEMO up×1），"
-            "且 CLICK/LAYOUTW/LAYOUT/click ready 全零"
+            "且 CLICK/LAYOUTW/LAYOUT/click ready/SEMFRAME 全零"
         )
 
         success = True
@@ -2341,7 +2390,7 @@ def dry_run(args) -> int:
                 MARK_PAGE,
                 MARK_APP_DEMO_UP,
                 f"ZERO {MARK_CLICK_ANY} / {MARK_LAYOUTW} / {MARK_LAYOUT} / "
-                f"{MARK_CLICK_READY}",
+                f"{MARK_CLICK_READY} / {SEMFRAME_TOKEN}",
             ]
             cmd = qemu_command(
                 args,
@@ -2353,6 +2402,8 @@ def dry_run(args) -> int:
             log(f"dry-run: boot NORMAL QEMU = {shlex.join(cmd)}")
             log(f"dry-run: boot NORMAL 期望标记 = {markers}")
         else:
+            if args.semantic_frames:
+                log("dry-run: boot A 就绪时与停机后各验 SEMFRAME：click ready 前恰四条、之后零条")
             for suffix, markers, zero in (
                 (
                     "a",
@@ -2651,7 +2702,46 @@ def self_test(args) -> int:
             return
         raise SmokeError(f"自检负样本未失败：{label}")
 
+    def semantic_line(seq: int, node: int, page: int) -> str:
+        record = struct.pack(
+            "<IIHHHHBBBB32s", node, 40, 0, 0, 32, 20, 6, 2, 1, 6, f"page {page}".encode()
+        )
+        return f"launcher: SEMFRAME {seq} {record.hex()}"
+
+    def semantic_sample(lines):
+        return "\n".join([*lines, MARK_CLICK_READY, ""])
+
     try:
+        semantic_lines = [semantic_line(seq, node, page) for seq, node, page in (
+            (1, 9, 0), (3, 5, 1), (6, 2, 2), (8, 9, 0)
+        )]
+        if verify_presented_semantics(semantic_sample(semantic_lines)) != [1, 3, 6, 8]:
+            raise SmokeError("semantic frames: wrong oracle output")
+        u64_max = (1 << 64) - 1
+        noisy = "AAAA" + semantic_sample([*semantic_lines[:3], semantic_line(u64_max, 9, 0)])
+        if verify_presented_semantics(noisy.replace("\n", "\r\n")) != [1, 3, 6, u64_max]:
+            raise SmokeError("semantic frames: noisy serial / CRLF / u64 max")
+        for name, lines, reason in (
+            ("missing", semantic_lines[:3], "expected four"),
+            ("extra", [*semantic_lines, semantic_line(9, 9, 0)], "expected four"),
+            ("stray name", ["SEMFRAME:" + semantic_lines[0], *semantic_lines[1:]], "expected four"),
+            ("truncated", [semantic_lines[0][:-2], *semantic_lines[1:]], "malformed receipt"),
+            ("swapped page", [semantic_lines[0], semantic_lines[2], semantic_lines[1], semantic_lines[3]], "invalid page"),
+            ("duplicate frame", [*semantic_lines[:3], semantic_lines[0]], "not increasing"),
+            ("zero", [semantic_line(0, 9, 0), *semantic_lines[1:]], "malformed receipt"),
+            ("overflow", [*semantic_lines[:3], semantic_line(u64_max + 1, 9, 0)], "exceeds u64"),
+        ):
+            _red(
+                f"semantic frames {name}",
+                lambda lines=lines: verify_presented_semantics(semantic_sample(lines)),
+                reason,
+            )
+        _red(
+            "semantic frames missing line ending",
+            lambda: verify_presented_semantics("\n".join(semantic_lines) + MARK_CLICK_READY),
+            "malformed receipt",
+        )
+
         # 1) FAT12 + 印章 + 精确 GUI8.SMK payload
         disk = tmp / "layout.img"
         create_data_disk(disk)
@@ -2769,6 +2859,28 @@ def self_test(args) -> int:
         )
         pos_a = fake_a.index(MARK_CLICK_READY)
         verify_boot_a_click(fake_a, pos_a, 0, 0)
+        # 同一份已通过就绪检查的回执，追加点击、返回以及只在停机时读到的尾部。
+        semantic_a = fake_a.replace(MARK_CLICK_READY + "\n", semantic_sample(semantic_lines))
+        sem_pos = semantic_a.index(MARK_CLICK_READY)
+        verify_boot_a_click(semantic_a, sem_pos, 0, 0)  # 哨兵有回执，未选语义检查
+        verify_boot_a_click(semantic_a, sem_pos, 0, 0, semantic_frames=True)
+        _red(
+            "Boot A 终态缺回执",
+            lambda: verify_boot_a_click(fake_a, pos_a, 0, 0, semantic_frames=True),
+            "expected four",
+        )
+        for name, late in (
+            ("complete", semantic_line(9, 9, 0) + "\n"),
+            ("malformed", MARK_SEMFRAME + ":bad\n"),
+            ("fragment", MARK_SEMFRAME),
+            ("bare name", "SEMFRAME"),
+        ):
+            _red(
+                f"Boot A late SEMFRAME {name}",
+                lambda text=semantic_a + late: verify_boot_a_click(text, sem_pos, 0, 0, semantic_frames=True),
+                "after click ready",
+            )
+        log("self-test: Boot A SEMFRAME 就绪与终态 ok（多余、残片、序号越界、晚到均 FAIL）")
         expect_error(
             "Boot A 重复 CLICK",
             lambda: verify_boot_a_click(
@@ -2884,6 +2996,7 @@ def self_test(args) -> int:
             f"LAUNCH ok\n{MARK_APP_DEMO_DEFERRED}\nLAYOUT ok n=2\n"
         )
         verify_boot_b(fake_b)
+        verify_boot_b(fake_b + semantic_lines[0] + "\n")  # Boot B 不等 click ready 或四条回执
         expect_error(
             "Boot B 重复 LAYOUT",
             lambda: verify_boot_b(fake_b + "LAYOUT ok n=2\n"),
@@ -2978,6 +3091,17 @@ def self_test(args) -> int:
         snap_n = len(fake_n)
         fake_n += f"{MARK_APP_DEMO_UP}\n"
         verify_normal_boot(fake_n, snap_n, 0, 0)
+        early_leak = semantic_lines[0] + "\n"
+        for sample, pos in (
+            (early_leak + fake_n, len(early_leak) + snap_n),
+            (fake_n + MARK_SEMFRAME, snap_n),
+            (fake_n + "SEMFRAME?", snap_n),
+        ):
+            _red(
+                "常态隔离泄漏 SEMFRAME",
+                lambda sample=sample, pos=pos: verify_normal_boot(sample, pos, 0, 0),
+                "SEMFRAME",
+            )
         for needle, label in (
             (MARK_CLICK_ANY + "1\n", "CLICK"),
             (MARK_LAYOUTW + "\n", "LAYOUTW"),
@@ -2999,7 +3123,7 @@ def self_test(args) -> int:
         )
         log(
             "self-test: 常态隔离断言 ok（新 APPDEMO×1；CLICK/LAYOUTW/"
-            "LAYOUT/click ready/APPQUIET 全零）"
+            "LAYOUT/click ready/SEMFRAME/APPQUIET 全零）"
         )
 
         # 3c) 看屏幕的纯函数：返回键中心（紧凑档 800x600 → (280,570)）、内容带 (0,44,800,512)；
@@ -3889,6 +4013,8 @@ def build_parser() -> argparse.ArgumentParser:
         "规则/16 §2 作废",
     )
     ap.add_argument("--only-a", action="store_true", help="只跑 Boot A（plumbing）")
+    ap.add_argument("--semantic-frames", action="store_true",
+                    help="verify P0 page anchors tied to Boot A presented-frame receipts")
     ap.add_argument("--dry-run", action="store_true", help="只建盘并打印 QEMU 命令")
     ap.add_argument("--self-test", action="store_true", help="无 QEMU 自检")
     ap.add_argument("--require-markers", action="store_true", help="launcher 标记未合并即提前 FAIL")
@@ -3913,6 +4039,8 @@ def main(argv=None) -> int:
             "gui8-smoke: FAIL: --aged-minutes 须为非负有限分钟数",
             file=sys.stderr, flush=True)
         return 2
+    if args.semantic_frames and args.normal_boot:
+        raise SmokeError("--semantic-frames requires Boot A")
     if args.aged_minutes > 0 and args.normal_boot:
         print(
             "gui8-smoke: FAIL: --aged-minutes 暂不支持 --normal-boot 组合"

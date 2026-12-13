@@ -1520,6 +1520,13 @@ fn run_rootfs_child(console: Handle) {
     // （`eco: VER ok` 同族非标记）。cpio 缺席（裸跑档/裁剪镜像）= 静默跳
     // 过零扰动（主走查未知名算术跳过，a-1 先例）。
     if let Some((data_off, data_len)) = cpio_find(H_ROOTFS, b"bin/berry-power") {
+        // A dedicated interactive console is not the PM service log. Request
+        // quiet success output at the producer; failures remain visible.
+        let power_args: &[&[u8]] = if prod_form() && cpio_find(H_ROOTFS, b"etc/berry-variant").is_some() {
+            &[b"--quiet"]
+        } else {
+            &[]
+        };
         match spawn_rootfs_elf(
             H_ROOTFS,
             &SpawnSpec {
@@ -1532,7 +1539,7 @@ fn run_rootfs_child(console: Handle) {
                 // 对装配（policy_bind MANAGE 授权面，上方段注）。
                 stdin_feed: Some(&[]),
                 stdin_handle: None,
-                args: &[],
+                args: power_args,
                 extra_gifts: &[], // 通道端点随分端执法刀（窗 1/2 注）
                 mmio_vmo: None,
                 mmio_va: 0,
