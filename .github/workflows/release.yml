@@ -45,7 +45,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # 内核构建标识取 git describe（tag 形 vN.N.N-N-g<hash>），全史才准。
+          # 构建标识只锚 HEAD 前 12 位（不依赖 tag/全史）；但 tag↔版本对拍
+          # （ver-check / image-build-record）与 Release 附件绑定仍需全史和 tag。
           fetch-depth: 0
 
       - name: 校验版本与构建来源

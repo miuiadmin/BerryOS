@@ -3227,8 +3227,8 @@ static mut VER_WIN: [u8; VER_WIN_LEN] = [0; VER_WIN_LEN];
 const VER_BVER_LEN: usize = 160;
 static mut VER_BVER_WIN: [u8; VER_BVER_LEN] = [0; VER_BVER_LEN];
 /// VER eco 行窗（mix 形最坏 = 双 ident + 双 lvl/semver 片段；256B 内现实
-/// ident（describe ~25B）全宽容纳，理论极长 ident 截断——宁截断不炸机，
-/// eco_note 同款）。
+/// ident（HEAD 固定前 12 位形 ~18B，历史 describe 形 ~25B）全宽容纳，
+/// 理论极长 ident 截断——宁截断不炸机，eco_note 同款）。
 const VER_LINE_LEN: usize = 256;
 static mut VER_LINE_WIN: [u8; VER_LINE_LEN] = [0; VER_LINE_LEN];
 
