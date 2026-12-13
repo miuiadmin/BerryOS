@@ -23,7 +23,7 @@ struct Image {
 }
 
 unsafe fn stage(bs: &EfiBootServices, free: FreePages, elf: &[u8]) -> Result<Image> {
-    let entry = berry_loader::x86_efi_note::entry_for_version(elf, 2).map_err(|_| LOAD_ERROR)?;
+    let entry = berry_loader::x86_efi_note::entry_for_version(elf, 3).map_err(|_| LOAD_ERROR)?;
     let plan = berry_loader::boot_parse_x86_efi(elf, PHYS_BASE, PHYS_TOP, entry)
         .map_err(|_| LOAD_ERROR)?;
     let (first, top) = plan.span().ok_or(LOAD_ERROR)?;
@@ -150,6 +150,48 @@ unsafe fn load_rootfs(
     }
 }
 
+/// Read the current mode before EBS; headless or unsupported layouts leave no window.
+unsafe fn gop(bs: &EfiBootServices) -> (u64, u64) {
+    use berry_efi::{
+        EfiGraphicsOutputModeInfo, EfiGraphicsOutputProtocol, EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID,
+    };
+    let mut raw = ptr::null_mut();
+    let mut guid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
+    if (bs.locate_protocol)(&mut guid, ptr::null_mut(), &mut raw) != 0 {
+        return (0, 0);
+    }
+    let Some(protocol) = raw.cast::<EfiGraphicsOutputProtocol>().as_ref() else {
+        return (0, 0);
+    };
+    let Some(mode) = protocol.mode.as_ref() else {
+        return (0, 0);
+    };
+    if mode.size_of_info < core::mem::size_of::<EfiGraphicsOutputModeInfo>() {
+        return (0, 0);
+    }
+    let Some(info) = mode.info.as_ref() else {
+        return (0, 0);
+    };
+    let (width, height, stride) = (
+        info.horizontal_resolution as u64,
+        info.vertical_resolution as u64,
+        info.pixels_per_scan_line as u64,
+    );
+    if info.pixel_format > 1
+        || !(640..=4096).contains(&width)
+        || !(200..=2160).contains(&height)
+        || stride < width
+        || stride > 4096
+        || stride * height * 4 > mode.frame_buffer_size as u64
+    {
+        return (0, 0);
+    }
+    (
+        mode.frame_buffer_base,
+        (stride << 32) | (height << 16) | width,
+    )
+}
+
 #[repr(align(16))]
 struct Map([MaybeUninit<u8>; 32768]);
 
@@ -172,6 +214,7 @@ unsafe fn handoff(
     entry: u64,
     rootfs: u64,
     rootfs_len: usize,
+    (fb, geometry): (u64, u64),
 ) -> ! {
     let mut storage = Map([MaybeUninit::uninit(); 32768]);
     let get_map = bs.get_memory_map;
@@ -195,7 +238,7 @@ unsafe fn handoff(
             asm!("cli", options(nomem, nostack));
             serial(b"X86 EFI EBS ok\r\n");
             asm!("jmp {entry}", entry = in(reg) entry, in("rdi") USER_BASE,
-                 in("rsi") USER_SIZE, in("rdx") rootfs, in("rcx") rootfs_len, options(noreturn));
+                 in("rsi") USER_SIZE, in("rdx") rootfs, in("rcx") rootfs_len, in("r8") fb, in("r9") geometry, options(noreturn));
         }
         if code != INVALID_PARAMETER {
             break;
@@ -228,7 +271,7 @@ pub(super) unsafe fn run(
     );
     let _ = ((*console).output_string)(console, text.as_ptr());
     match kernel {
-        Ok((k, rootfs, len)) => handoff(image, bs, k.entry, rootfs, len),
+        Ok((k, rootfs, len)) => handoff(image, bs, k.entry, rootfs, len, gop(bs)),
         Err(code) => code,
     }
 }

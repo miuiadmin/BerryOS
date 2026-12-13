@@ -18,6 +18,7 @@ license = "Apache-2.0"
 
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }
+berry-fbcon = { path = "../../user/berry-fbcon" }
 
 [profile.release]
 opt-level = "z"

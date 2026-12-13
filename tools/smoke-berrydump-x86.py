@@ -2,10 +2,12 @@
 """Boot the x86 BerryDump diagnostic disk through OVMF, not PVH."""
 
 import argparse
+import json
 from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -85,11 +87,55 @@ def drive(path):
     return str(path.absolute()).replace(",", ",,")
 
 
-def smoke(image, firmware, variables, log, timeout, kernel_handoff=False):
+def capture_window(qmp, screenshot, challenge):
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(10)
+        conn.connect(str(qmp))
+        with conn.makefile("rwb") as wire:
+            greeting = json.loads(wire.readline())
+            if "QMP" not in greeting:
+                raise ValueError("invalid QMP greeting")
+            for ident, command, args in ((1, "qmp_capabilities", {}),
+                                        (2, "screendump", {"filename": str(screenshot.absolute())})):
+                wire.write(json.dumps({"execute": command, "arguments": args, "id": ident}).encode() + b"\n")
+                wire.flush()
+                while True:
+                    reply = json.loads(wire.readline())
+                    if reply.get("id") == ident:
+                        if "return" not in reply:
+                            raise ValueError(f"QMP {command}: {reply}")
+                        break
+    verify_window_pixels(screenshot.read_bytes(), challenge)
+
+
+def verify_window_pixels(data, challenge):
+    magic, grid, maxval, pixels = data.split(b"\n", 3)
+    width, height = map(int, grid.split())
+    if magic != b"P6" or maxval != b"255" or not (640 <= width <= 4096 and 200 <= height <= 2160):
+        raise ValueError("unexpected window screenshot geometry")
+    if len(pixels) != width * height * 3:
+        raise ValueError("truncated window screenshot")
+    font_source = Path(__file__).resolve().parents[1] / "user/berry-fbcon/src/font_data.rs"
+    glyphs = [bytes(int(v, 16) for v in re.findall(r"0x[0-9a-fA-F]{2}", row))
+              for row in re.findall(r"^    /\*.*?\*/ \[(.*?)\],$", font_source.read_text(), re.M)]
+    if len(glyphs) != 95 or any(len(g) != 16 for g in glyphs):
+        raise ValueError("unexpected Berry glyph table")
+    lines = (b"BerryOS x86 EFI console", b"", *(PROMPT + answer for _, answer in console_commands(challenge)))
+    columns = max(map(len, lines))
+    for text_row, text in enumerate(lines):
+        for glyph_row in range(16):
+            expected = b"".join(b"\xff\xff\xff" if glyphs[ch - 32][glyph_row] & (0x80 >> bit) else b"\0\0\0"
+                                for ch in text.ljust(columns) for bit in range(8))
+            start = (16 * text_row + glyph_row) * width * 3
+            if pixels[start:start + len(expected)] != expected:
+                raise ValueError(f"window glyphs differ at text row {text_row}, pixel row {glyph_row}")
+
+
+def smoke(image, firmware, variables, log, timeout, kernel_handoff=False, screenshot=None, no_vga=False):
     challenge = None
     sent = 0
     last_prompt = 0
-    with tempfile.TemporaryDirectory(prefix="berrydump-x86-vars-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="berry-x86-", dir="/tmp") as scratch:
         var_copy = Path(scratch) / "vars.fd"
         shutil.copyfile(variables, var_copy)
         with log.open("xb") as output, log.with_name(log.name + ".qemu").open("xb") as errors:
@@ -101,6 +147,11 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False):
                 "-drive", f"if=none,id=probe,format=raw,snapshot=on,file={drive(image)}",
                 "-device", "qemu-xhci", "-device", "usb-storage,drive=probe,bootindex=0",
             ]
+            if no_vga:
+                cmd += ["-vga", "none"]
+            qmp = Path(scratch) / "qmp.sock"
+            if screenshot is not None:
+                cmd += ["-qmp", f"unix:{qmp},server=on,wait=off"]
             with subprocess.Popen(cmd, stdin=subprocess.PIPE if kernel_handoff else subprocess.DEVNULL,
                                   stdout=output, stderr=errors) as vm:
                 deadline = time.monotonic() + timeout
@@ -124,6 +175,12 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False):
                                     sent += 1
                                     last_prompt = len(serial)
                             if challenge is not None and handoff_complete(serial, challenge):
+                                if no_vga and b"X86 EFI GOP window drawn" in serial:
+                                    raise ValueError("unexpected GOP output without VGA")
+                                if screenshot is not None:
+                                    if b"X86 EFI GOP window drawn" not in serial:
+                                        raise ValueError("guest did not start GOP window output")
+                                    capture_window(qmp, screenshot, challenge)
                                 return
                         elif diagnostic_complete(serial):
                             return
@@ -150,11 +207,15 @@ def main():
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--kernel-handoff", action="store_true")
+    parser.add_argument("--screenshot", type=Path, help="check an actual QMP window capture (handoff mode)")
+    parser.add_argument("--no-vga", action="store_true", help="omit the emulated VGA device")
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.screenshot and (args.no_vga or not args.kernel_handoff or args.screenshot.exists() or args.screenshot.is_symlink()):
+        parser.error("--screenshot requires handoff mode and a new output path")
     try:
-        smoke(args.image, args.code, args.vars, args.log, args.timeout, args.kernel_handoff)
+        smoke(args.image, args.code, args.vars, args.log, args.timeout, args.kernel_handoff, args.screenshot, args.no_vga)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"BerryDump x86 EFI: {exc}\n")
     print(f"x86 EFI smoke completed; serial: {args.log}")

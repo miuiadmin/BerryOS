@@ -77,7 +77,7 @@
 - 全部状态谓词、零竞速面（4-5a 纪律）；标记带参形态互非子串（DEMO ok ⊂ AIDEMO ok 教训）。
 - **✅ 已落地 2026-10-28**（bsh `m3demo_selftest` 五步 → `M3DEMO ok n=5`，rootfs 相 34→35/三合相 60→61；五相 smoke 全绿 + 金丝雀 30 严格递增 + test-host 363/0 + smoke-image canon 20 零变化）。四项拆解决策留档：① ps 名单步由 `PS ok n=` 承接（C-3 svcmgr ps_selftest 账本面——bsh 无法自造 psproto gift 通道，不重拉）；② 「ls /bin ≥N」落形为 cpio_names ≥38 + 七锚 + `ls /` 断言 HELLO.TXT/PATTERN.BIN（/bin 目录枚举面已有 DIR ok 承接，不重复）；③ 重启读回 = T3.TXT 故意留盘 + 持久化相注入 `cat T3.TXT` 断言 x1y——本相自验覆写幂等、跨 boot 正证仍 = OUT.TXT f42t（弱化面如实记载）；④ **cp 步 collect 帽 30s**（首跑定标实录：uu_cp TCG spawn→exit ≈17s 慢而活、10s 帽误判 eof=false——EOF 实发而帽先弃、reap 30s 帽内干净退 0；修法 = collect 帽参数化三层穿透 `collect_cap`/`run_capture_fs_cap`/`run_capture_gifts_cap`，svcmgr `U1_EOF_CAP` 同口径）。链序排 fat 族后（①ls 依赖挂载卷）→ EFI 路无盘 fat park 挡断、结构性不打。
 
-x86_64 内核 ELF 保留原 `e_entry` 与 Xen/type 18 PVH note；独立 `PT_NOTE` 的 `BERRY\0` / `0x45464901` 描述 EFI64 诊断入口，描述符为小端 `u32 version`、`u32 reserved=0`、`u64 entry`。配对的验证盘使用 v2：`RDI/RSI` 为用户测试窗物理基址与长度，`RDX/RCX` 为只读 rootfs 物理基址与实际字节数；装载器要求精确版本，不用 v1 的未定义寄存器。装载器不得在缺失、重复或不支持版本时回退到 PVH。该地址仍需独立通过装载几何检查。入口要求调用方先退出固件启动服务并提供长模式及有效恒等映射；它切到内核栈，只检查数据与 BSS、写串口并停止，不重建内存映射或启动 Shell。
+x86_64 内核 ELF 保留原 `e_entry` 与 Xen/type 18 PVH note；独立 `PT_NOTE` 的 `BERRY\0` / `0x45464901` 描述 EFI64 诊断入口，描述符为小端 `u32 version`、`u32 reserved=0`、`u64 entry`。配对的验证盘使用 v3：`RDI/RSI` 为用户测试窗物理基址与长度，`RDX/RCX` 为只读 rootfs 物理基址与实际字节数；`R8/R9` 传可选 GOP 帧缓冲物理地址及打包的 stride/height/width。装载器要求精确版本，不读旧版本未定义的寄存器。装载器不得在缺失、重复或不支持版本时回退到 PVH。该地址仍需独立通过装载几何检查。入口要求调用方先退出固件启动服务并提供长模式及有效恒等映射；它切到内核栈，只检查数据与 BSS、写串口并停止，不重建内存映射或启动 Shell。
 
 ## 3. A 线第一站（M-G1）：BerryBoot + 自举镜像
 
@@ -123,6 +123,8 @@ x86_64 内核 ELF 保留原 `e_entry` 与 Xen/type 18 PVH note；独立 `PT_NOTE
 **x86_64 设备诊断盘**：安装 Rust `x86_64-unknown-uefi` 目标后，`just image-berrydump-x86` 生成 `out/berrydump-x86_64.img`，包含原生 `BOOTX64.EFI` 诊断程序、`VOLPROOF.TXT` 和不执行的双段 `STAGE.ELF` 测试件。EFI 应用从自己的 Loaded Image 设备打开同卷，以有界读取核对内容和 EOF，通过 `AllocateAddress` 认领测试页，复用 `berry-loader` 装载并逐字节回读，释放页并关闭根目录后输出 `X86 EFI ELF staged and released`。用 `python3 tools/smoke-berrydump-x86.py out/berrydump-x86_64.img --code "$OVMF_CODE" --vars "$OVMF_VARS" --log "$NEW_LOG"` 在 QEMU q35/OVMF 从 USB FAT 盘自举；工具复制 VARS，原盘以快照方式挂载。验收以固件经 `ConOut` 输出的设备事实和 `BerryDump done` 为准。此盘不含 BerryOS 内核或 Shell，不执行 EFI 到内核的 handoff，不取代原 x86 PVH 测试或 ARM64 发行镜像。
 
 **真实 x86 内核交接验证盘**：`just image-x86-kernel-probe` 另产 `out/berryos-x86-kernel-probe.img`，同卷装入现役 `berry-x86` ELF。给 OVMF 冒烟加 `--kernel-handoff`，要求同一次引导顺序出现 `X86 EFI kernel staged`、`X86 EFI EBS ok`、`X86 EFI kernel tables ok` 和内核自身的 `BERRY x86 EFI kernel ok`。入口先借用固件恒等映射并切到内核栈，再切换并读回内核自己的 CR3、GDT、IDT 和任务寄存器；当前保留固件页，不开启外部中断。内核接管后，从同卷 `ROOTFS.CPI`（Berry newc）独立保留的 supervisor-only 页中取唯一 `boot/x86-probe.bin`，对拍固定探针字节，再复制到固件已认领的 2–4 MiB CPL3 测试窗，输出 `X86 EFI rootfs probe loaded`。固定 CPL3 探针完成 128 次调用后，使用仅在本次探针开放的单字节诊断接口输出 `x86-probe> `，最多读取 32 字节并且只解释 `help`、`echo`、`exit`。冒烟通过独立管道逐轮发送命令，核对帮助、随机 `echo`、未知命令、退出响应以及返回内核后的 IF=0 回执。它不开放通用命令执行、端口权限或用户指针，不是产品 Shell 或窗口控制台。
+
+**窗口输出验收**：验证盘只接受可线性写入的 32 位 GOP 模式。内核在切 CR3 前为 GOP 增加独立的 supervisor-only 映射；用户态仍只能经已有单字节诊断接口输出。`--kernel-handoff --screenshot window.ppm` 要求 QMP 从虚拟显示设备抓到内核标题和 CPL3 文本；`--no-vga` 则测试串口路径。两者均不验证从虚拟机窗口送入的键盘事件，也不涵盖 VMware 或 VirtualBox。
 
 ### V-5b 盘驱动（按事实表选型）
 - NVMe（预测概率大）：admin queue + IO queue + PRP——berry-virtio 同形纯函数 crate（RingLayout/描述符编解码拆 host 测）+ 常驻服务（vblk 纪律全套：静默常驻/超时重臂/服务不死）。
