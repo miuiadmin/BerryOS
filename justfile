@@ -837,6 +837,10 @@ check-contributor-links:
     python3 tools/check-contributor-links.py
 
 test-host: check-contributor-links
+    # Host-only input decoder tests: do not link the bare-metal HAL on the host.
+    mkdir -p target-cargo
+    rustc --edition 2021 --test kernel/host/hid_test.rs -o target-cargo/hid_test
+    target-cargo/hid_test
     # W1-Q6 前置：bash 3.2 吞名守卫——`$NAME` 后紧邻多字节字符在 macOS
     # 系统 bash 3.2 下吞进变量名（set -u 直炸/否则静默吃值），CI bash 5
     # 免疫故挂账潜伏。tools/*.sh 77 处已改花括号包裹（字节级同义），

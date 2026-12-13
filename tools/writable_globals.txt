@@ -80,6 +80,7 @@ kernel/src/syscall.rs::RING_SNAP_STAGE	boot
 kernel/src/syscall.rs::RING_SNAP_STAGE_V2	boot
 kernel/src/syscall.rs::WSRC_SNAP_STAGE	boot
 kernel/src/telemetry.rs::PRESSURE_OUTLET	telemetry
+kernel/src/usb_console.rs::DMA	arch
 kernel/src/vdso.rs::VDSO_VMO	other
 kernel/src/vmar.rs::PT_DEAD_TREES	page-table
 sched/src/band.rs::BANDS	scheduler

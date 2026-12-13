@@ -342,7 +342,7 @@ pub struct BerryHandoffV4 {
     pub loader_log_pa: u64,            // @328 装载器日志页 PA（整页、EfiLoaderData）
     pub logo_rect: [u32; 4],           // @336 wordmark 包围盒 x、y、w、h（像素）
     pub loader_ms: [u32; LOADER_MS_N], // @352 五段终点相对 efi_main 入口毫秒数（[5] 保留零）
-    pub _r4: u64,                      // @376 保留零
+    pub _r4: u64,                      // @376 reserved unless the kernel advertises KBD1
 }
 
 /// 布局执法表（与 kernel/src/handoff.rs、hofface/src/lib.rs 逐行相同——三面同表）。
@@ -798,7 +798,7 @@ fn load_kernel(
                 loader_log_pa: log_pa,
                 logo_rect: if f0.logo_drawn { f0.logo_rect } else { [0; 4] },
                 loader_ms: *ms,
-                _r4: 0,
+                _r4: f0.keyboard,
             });
         } else {
             // v3：与今天逐字节相同（232 B）。
@@ -1426,7 +1426,7 @@ pub extern "C" fn efi_main(
     let mut fwdev = fwcfg_mmio::Mmio::at_default();
     let (uart_pa, fwcfg_present) = match board {
         Some(platform::Board::Virt) if fwcfg_mmio::present(&mut fwdev) => (EARLY_UART_PADDR, true),
-        Some(platform::Board::SerialV3) => {
+        Some(platform::Board::SerialV3 { .. }) => {
             out.line(|l| l.push_str("BerryBoot: ACPI PL011 + GICv3, no fw_cfg"));
             (platform::ALT_UART, false)
         }
@@ -2108,6 +2108,12 @@ pub extern "C" fn efi_main(
                                                     return (1 << (EfiStatus::BITS - 1)) | berry_efi::EFI_UNSUPPORTED;
                                                 }
                                                 f0.v4 = version >= HANDOFF_VERSION;
+                                                f0.keyboard = if f0.v4 && f0.face != BOOT_FACE_HEADLESS
+                                                    && board == Some(platform::Board::SerialV3 { ecam: true })
+                                                    && bootcfg::elf_note_u32(kelf, HANDOFF_NOTE_NAME, platform::KBD_NOTE) == Some(1)
+                                                {
+                                                    platform::keyboard_controller(bs_ref)
+                                                } else { 0 };
                                                 // B5/B6：自取第 0 帧缓冲并画（只在 v4
                                                 // 且几何定得出时；分配失败 → 无第 0 帧，
                                                 // gop_* 照今天的 GOP 事实）；DMA 两页

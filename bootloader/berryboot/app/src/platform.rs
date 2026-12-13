@@ -5,9 +5,10 @@ use berry_efi::{EfiBootServices, EfiConfigurationTable, EfiSystemTable, EFI_ACPI
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Board {
     Virt,
-    SerialV3,
+    SerialV3 { ecam: bool },
 }
 
+pub const KBD_NOTE: u32 = u32::from_le_bytes(*b"KBD1");
 pub const ALT_UART: u64 = 0x0211_0000;
 
 fn word(b: &[u8], i: usize) -> Option<u32> {
@@ -77,12 +78,17 @@ impl Memory<'_> {
             return None;
         }
         let mut facts = Facts::default();
+        let mut mcfg_seen = false;
         for off in (36..x.len()).step_by(8) {
             let pa = addr(x, off)?;
             let Some(sig) = self.bytes(pa, 4) else {
                 continue;
             };
             match sig {
+                b"MCFG" => {
+                    facts.ecam = !mcfg_seen && self.table(pa).is_some_and(matches_ecam);
+                    mcfg_seen = true;
+                }
                 b"APIC" => facts.madt(self.table(pa)?)?,
                 b"SPCR" => {
                     let t = self.table(pa)?;
@@ -121,6 +127,7 @@ fn declares_fw_cfg(dsdt: &[u8]) -> bool {
 
 #[derive(Default)]
 struct Facts {
+    ecam: bool,
     dist: u64,
     version: u8,
     redist: u64,
@@ -141,7 +148,7 @@ impl Facts {
                 Some(Board::Virt)
             }
             (0x0201_0000, 3, 0x0250_0000) if self.debug == ALT_UART && !self.fw_cfg => {
-                Some(Board::SerialV3)
+                Some(Board::SerialV3 { ecam: self.ecam })
             }
             _ => None,
         }
@@ -226,9 +233,99 @@ pub fn acpi(st: &EfiSystemTable, bs: &EfiBootServices) -> Option<Board> {
     Memory { map, stride }.detect(rsdp)
 }
 
+// The first implementation only supports one known coherent PCI topology.
+// Any mismatch preserves the serial console and leaves PCI completely alone.
+fn matches_ecam(m: &[u8]) -> bool {
+    m.len() >= 60
+        && (m.len() - 44) % 16 == 0
+        && addr(m, 44) == Some(0x0230_0000)
+        && m.get(52..55) == Some(&[0, 0, 0])
+}
+fn matches_controller(d: [u32; 6]) -> bool {
+    d[2] >> 8 == 0x0c0330 && d[0] == 0x0194_1033 && d[4] == 0x1400_f000 && d[1] & 6 == 6
+}
+pub fn keyboard_controller(bs: &berry_efi::EfiBootServices) -> u64 {
+    use berry_efi::{
+        EfiPciIoProtocol, EFI_LOCATE_BY_PROTOCOL, EFI_PCI_IO_PROTOCOL_GUID, EFI_PCI_IO_WIDTH_UINT32,
+    };
+    // SAFETY: UEFI owns the handle array until FreePool. Protocol methods
+    // access only the first six PCI configuration words, never a guessed BAR.
+    let (mut count, mut handles) = (0usize, core::ptr::null_mut());
+    let mut guid = EFI_PCI_IO_PROTOCOL_GUID;
+    let rc = unsafe {
+        (bs.locate_handle_buffer)(
+            EFI_LOCATE_BY_PROTOCOL,
+            &mut guid,
+            core::ptr::null_mut(),
+            &mut count,
+            &mut handles,
+        )
+    };
+    if rc != 0 || handles.is_null() {
+        return 0;
+    }
+    let mut found = 0;
+    for i in 0..count.min(96) {
+        let mut raw = core::ptr::null_mut();
+        if unsafe { (bs.handle_protocol)(*handles.add(i), &mut guid, &mut raw) } != 0
+            || raw.is_null()
+        {
+            continue;
+        }
+        let pio = unsafe { &*raw.cast::<EfiPciIoProtocol>() };
+        let mut d = [0u32; 6];
+        if unsafe {
+            (pio.pci_read)(
+                raw.cast(),
+                EFI_PCI_IO_WIDTH_UINT32,
+                0,
+                6,
+                d.as_mut_ptr().cast(),
+            )
+        } != 0
+        {
+            continue;
+        }
+        if matches_controller(d) {
+            let (mut seg, mut bus, mut dev, mut func) = (0, 0, 0, 0);
+            if unsafe { (pio.get_location)(raw.cast(), &mut seg, &mut bus, &mut dev, &mut func) }
+                == 0
+                && (seg, bus, dev, func) == (0, 0, 3, 0)
+            {
+                found = (u64::from(KBD_NOTE) << 32) | u64::from(d[4]);
+                break;
+            }
+        }
+    }
+    unsafe {
+        (bs.free_pool)(handles.cast());
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_needs_matching_ecam_and_controller() {
+        let mut m = [0u8; 60];
+        m[44..52].copy_from_slice(&0x0230_0000u64.to_le_bytes());
+        assert!(matches_ecam(&m));
+        assert!(!matches_ecam(&m[..59]));
+        for i in [44, 48, 52, 54] {
+            m[i] ^= 1;
+            assert!(!matches_ecam(&m));
+            m[i] ^= 1;
+        }
+        let mut d = [0x0194_1033, 6, 0x0c033000, 0, 0x1400_f000, 0];
+        assert!(matches_controller(d));
+        for (i, mask) in [(0, 1), (1, 4), (2, 0x100), (4, 0x1000)] {
+            d[i] ^= mask;
+            assert!(!matches_controller(d));
+            d[i] ^= mask;
+        }
+    }
 
     #[test]
     fn partial_or_mixed_facts_never_select_a_board() {
@@ -252,7 +349,7 @@ mod tests {
         };
         assert_eq!(alt.board(), None);
         alt.redist = 0x0250_0000;
-        assert_eq!(alt.board(), Some(Board::SerialV3));
+        assert_eq!(alt.board(), Some(Board::SerialV3 { ecam: false }));
         alt.fw_cfg = true;
         assert_eq!(alt.board(), None);
     }
@@ -299,7 +396,7 @@ mod tests {
         f.madt(&apic).unwrap();
         assert_eq!(f.board(), None);
         f.debug_port(&dbg).unwrap();
-        assert_eq!(f.board(), Some(Board::SerialV3));
+        assert_eq!(f.board(), Some(Board::SerialV3 { ecam: false }));
         assert!(Facts::default().madt(&apic[..apic.len() - 1]).is_none());
         assert!(Facts::default().debug_port(&dbg[..dbg.len() - 1]).is_none());
     }
