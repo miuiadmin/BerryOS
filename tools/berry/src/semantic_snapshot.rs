@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-const MAX_INPUT: usize = 64 * 1024;
+pub(crate) const MAX_INPUT: usize = 64 * 1024;
 
 // Encoded JSON is larger than the wire data; cap it independently before parsing.
 const MAX_EXPECT: usize = 1024 * 1024;
