@@ -38,7 +38,7 @@ For a machine check, use the full commit and run ID from GitHub Actions, not val
 python3 tools/verify-image-bundle.py ./extracted-image --commit "$MERGED_COMMIT" --run-id "$RUN_ID"
 ```
 
-This checks all four checksummed files and the recorded source run. For release acceptance, add `--require-boot-version` to also require the first kernel boot banner to report the version in the build record. It does not verify the full rootfs boot. Checksums and the build record are not a signature; download the archive from the selected GitHub run.
+This checks all four checksummed files and the recorded source run. Add `--require-boot-version` for the full image to also match the first boot banner. For a new raw-only Shell bundle, pass `--variant shell`; this also requires the matching boot version and same-boot serial command evidence. For flat Release downloads, add `--layout release --ref "refs/tags/$TAG" --event push`; the verifier selects the appropriate checksum table. Historical Shell bundles with additional hypervisor files retain their original checksum layout; check those with their published SHA-256 list. None of these offline checks substitutes for a new boot test or a signature.
 
 A successful image build does not create a tag or a GitHub Release. Attaching an image to an existing tagged release and [publishing the SDK](.github/workflows/sdk-publish.yml) are separate operations, not PR checks.
 
