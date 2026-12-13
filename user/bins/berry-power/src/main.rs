@@ -538,6 +538,13 @@ mod mem_shim {
         dest
     }
 
+    // LLVM lowers slice equality (the optional --quiet argv) to bcmp on musl.
+    // Both contracts use zero for equality. Reuse the volatile implementation.
+    #[no_mangle]
+    pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        memcmp(a, b, n)
+    }
+
     #[no_mangle]
     pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
         let mut i = 0;
