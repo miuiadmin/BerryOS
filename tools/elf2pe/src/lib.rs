@@ -48,7 +48,7 @@ pub const SHF_ALLOC: u64 = 0x2;
 pub const R_AARCH64_ABS64: u32 = 257;
 
 /// 均匀基址平移下不变的类型（PC 相对/页相对/低 12 位）——可忽略。
-pub const R_PCREL_INVARIANT: [u32; 16] = [
+pub const R_PCREL_INVARIANT: [u32; 17] = [
     260, 261, 262, // PREL64/32/16
     274, 275, 276, // ADR_PREL_LO21 / PG_HI21 / PG_HI21_NC
     277, // ADD_ABS_LO12_NC
@@ -56,7 +56,8 @@ pub const R_PCREL_INVARIANT: [u32; 16] = [
     279, 280, // TSTBR14 / CONDBR19
     282, 283, // JUMP26 / CALL26
     284, 285, 286, // LDST16/32/64_ABS_LO12_NC
-    288, // LDST128_ABS_LO12_NC
+    288, // MOVW_PREL_G0_NC
+    299, // LDST128_ABS_LO12_NC (S+A)[11:4], unchanged by 4KiB-aligned rebasing
 ];
 
 /// 拒面错误——每变体对应 Python 版一条 `fail()` 分支（文案面对齐）。

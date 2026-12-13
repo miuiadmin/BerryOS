@@ -152,7 +152,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.97.0
-          targets: x86_64-unknown-none
+          targets: x86_64-unknown-none,x86_64-unknown-uefi
 
       - name: 工具链地板（与本地同一脚本）
         run: bash tools/floor-check.sh
@@ -165,6 +165,17 @@ jobs:
           SMOKE_KEEP_LOG: '1'
         run: just smoke-x86
 
+      - name: x86_64 OVMF 诊断盘冒烟（无 PVH 直载）
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ovmf
+          mkdir -p out/logs
+          just image-berrydump-x86
+          python3 tools/smoke-berrydump-x86.py out/berrydump-x86_64.img \
+            --code /usr/share/OVMF/OVMF_CODE_4M.fd \
+            --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
+            --log out/logs/berrydump-x86.log
+
       - name: 收串口日志
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -174,6 +185,7 @@ jobs:
           if-no-files-found: ignore
           path: |
             /tmp/berryos-*
+            out/logs/berrydump-x86.log
 
   supply-chain:
     name: Dependency policy
