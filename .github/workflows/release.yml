@@ -9,7 +9,7 @@ name: Release
 #           再构建纯 shell 镜像（just smoke-cli 的 cli-efi 腿：AAVMF 自举到 bsh
 #           交互）→ 按来宾架构发行 raw .img；第二个 artifact 保留历史键 berryos-shell-vm。
 #   attach  只在 tag 上跑：把 image 两个作业的产物挂到同名 Release。Release 不
-#           存在时等它出现（最多 10 分钟），仍没有就只提示——不替人建 Release、
+#           存在时等它出现（最多 10 分钟），仍没有就让附件作业失败——不替人建 Release、
 #           不改说明。
 #
 # 路径与 public-ci.yml 同源：同一个 setup 件、同一批 just 配方。
@@ -211,8 +211,8 @@ jobs:
           until gh release view "${TAG}" --json tagName >/dev/null 2>&1; do
             i=$((i + 1))
             if [ "${i}" -gt 20 ]; then
-              echo "::warning::Release ${TAG} 在 10 分钟内没有出现——产物留在本 run 的 artifact（berryos-image / berryos-shell-vm）；建好 Release 后重跑本作业即挂。"
-              exit 0
+              echo "::error::Release ${TAG} 在 10 分钟内没有出现——未挂附件。产物仍留在本 run（berryos-image / berryos-shell-vm）；建好 Release 后重跑附件作业。"
+              exit 1
             fi
             sleep 30
           done
