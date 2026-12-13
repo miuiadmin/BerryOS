@@ -1,7 +1,10 @@
 //! Layout of the fixed x86 EFI probe's initial userspace stack.
 
 const PAGE: usize = 4096;
+#[cfg(not(feature = "mini-shell"))]
 const ARG: &[u8] = b"berry-x86-probe\0";
+#[cfg(feature = "mini-shell")]
+const ARG: &[u8] = b"/bin/mini\0";
 const ENV: &[u8] = b"BERRY_CONSOLE=efi\0";
 
 /// A minimal SysV-shaped entry frame, not a complete Linux/musl auxv.

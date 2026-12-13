@@ -99,7 +99,7 @@ impl ShellKind {
 /// 全平台统一四档宽度断点。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizeClass {
-    /// 穿戴外壳或 `< 320vp`。
+    /// 仅显式穿戴外壳。
     Watch,
     /// `< 600vp`（手机竖屏、分屏窄窗）。
     Compact,
@@ -185,15 +185,13 @@ impl WindowMetrics {
 
     /// 统一四档宽度类判定。
     pub fn size_class(&self) -> SizeClass {
-        let w = self.width_vp();
-        if self.shell == ShellKind::Watch || w < 320 {
-            SizeClass::Watch
-        } else if w < 600 {
-            SizeClass::Compact
-        } else if w < 840 {
-            SizeClass::Medium
-        } else {
-            SizeClass::Expanded
+        if self.shell == ShellKind::Watch {
+            return SizeClass::Watch;
+        }
+        match gp::size_class_for_dp(self.width_vp()) {
+            gp::SizeClass::Compact => SizeClass::Compact,
+            gp::SizeClass::Medium => SizeClass::Medium,
+            gp::SizeClass::Expanded => SizeClass::Expanded,
         }
     }
 
@@ -257,6 +255,32 @@ mod tests {
         );
         assert_eq!(m_expanded.safe_insets, SafeInsets::default());
         assert_eq!(m_expanded.size_class(), SizeClass::Expanded);
+    }
+
+    #[test]
+    fn scaled_width_never_implies_watch() {
+        for shell in [ShellKind::Mobile, ShellKind::Tablet, ShellKind::Desktop, ShellKind::Watch] {
+            for (vp, expected) in [
+                (1, SizeClass::Compact),
+                (319, SizeClass::Compact),
+                (320, SizeClass::Compact),
+                (599, SizeClass::Compact),
+                (600, SizeClass::Medium),
+                (839, SizeClass::Medium),
+                (840, SizeClass::Expanded),
+            ] {
+                let m = WindowMetrics {
+                    shell,
+                    width_px: vp * 2 + 1, // 2x，半个 vp 向下取整
+                    height_px: 900,
+                    density_q8: 512,
+                    safe_insets: SafeInsets::default(),
+                };
+                assert_eq!(m.width_vp(), vp);
+                let want = if shell == ShellKind::Watch { SizeClass::Watch } else { expected };
+                assert_eq!(m.size_class(), want, "{shell:?} {vp}vp");
+            }
+        }
     }
 
     #[test]

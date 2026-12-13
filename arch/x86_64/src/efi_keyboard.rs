@@ -7,6 +7,7 @@ use super::{inb, outb};
 const DATA: u16 = 0x60;
 const STATUS: u16 = 0x64;
 const LIMIT: usize = 32768;
+static MODS: AtomicU8 = AtomicU8::new(0);
 static SKIP: AtomicU8 = AtomicU8::new(0);
 
 unsafe fn write(port: u16, byte: u8) -> bool {
@@ -82,14 +83,46 @@ pub(super) fn poll() -> Option<u8> {
         match code {
             0xe0 => SKIP.store(1, Relaxed),
             0xe1 => SKIP.store(5, Relaxed),
-            0x02..=0x0b => return Some(b"1234567890"[(code - 2) as usize]),
-            0x10..=0x19 => return Some(b"qwertyuiop"[(code - 0x10) as usize]),
-            0x1c => return Some(b'\n'),
-            0x1e..=0x26 => return Some(b"asdfghjkl"[(code - 0x1e) as usize]),
-            0x2c..=0x32 => return Some(b"zxcvbnm"[(code - 0x2c) as usize]),
-            0x39 => return Some(b' '),
-            _ => {}
+            0x2a | 0x36 | 0x1d | 0xaa | 0xb6 | 0x9d => {
+                let mask = match code & 127 {
+                    0x2a => 1,
+                    0x36 => 2,
+                    _ => 4,
+                };
+                if code < 128 {
+                    MODS.fetch_or(mask, Relaxed);
+                } else {
+                    MODS.fetch_and(!mask, Relaxed);
+                }
+            }
+            _ => return decode(code, MODS.load(Relaxed)),
         }
         None
     }
+}
+
+fn decode(code: u8, mods: u8) -> Option<u8> {
+    let shifted = mods & 3 != 0;
+    let (plain, upper) = match code {
+        0x02..=0x0d => (b"1234567890-=".as_slice(), b"!@#$%^&*()_+".as_slice()),
+        0x10..=0x1b => (b"qwertyuiop[]".as_slice(), b"QWERTYUIOP{}".as_slice()),
+        0x1e..=0x29 => (b"asdfghjkl;'`".as_slice(), b"ASDFGHJKL:\"~".as_slice()),
+        0x2b..=0x35 => (b"\\zxcvbnm,./".as_slice(), b"|ZXCVBNM<>?".as_slice()),
+        0x0e => return Some(8),
+        0x1c => return Some(b'\n'),
+        0x39 => return Some(b' '),
+        _ => return None,
+    };
+    let base = match code {
+        2..=13 => 2,
+        16..=27 => 16,
+        30..=41 => 30,
+        _ => 43,
+    };
+    let b = (if shifted { upper } else { plain })[(code - base) as usize];
+    Some(if mods & 4 != 0 && b.is_ascii_alphabetic() {
+        b & 31
+    } else {
+        b
+    })
 }
