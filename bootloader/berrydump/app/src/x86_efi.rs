@@ -11,9 +11,20 @@ use berry_efi::{
     EFI_LOADED_IMAGE_PROTOCOL_GUID, EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, EFI_SUCCESS,
     EFI_SYSTEM_TABLE_SIGNATURE,
 };
-use core::{ffi::c_void, mem::MaybeUninit, ptr, slice};
+use core::{ffi::c_void, ptr};
+#[cfg(not(feature = "x86-handoff"))]
+use core::{mem::MaybeUninit, slice};
+// The feature-specific entry does not call the diagnostic library; still
+// link it to supply the existing no_std panic handler.
+#[cfg(feature = "x86-handoff")]
+extern crate berrydump;
 
 const LOAD_ERROR: EfiStatus = (1 << (usize::BITS - 1)) | 1;
+#[cfg(feature = "x86-handoff")]
+#[path = "x86_handoff.rs"]
+mod handoff;
+
+#[cfg(not(feature = "x86-handoff"))]
 const PROOF: &[u8] = b"BerryOS x86 EFI volume v1\n";
 
 type Result<T> = core::result::Result<T, EfiStatus>;
@@ -28,7 +39,11 @@ fn status(code: EfiStatus) -> Result<()> {
 
 /// The firmware provides the protocol pointers; only the two acquired file
 /// handles need closing. The inspected volume is the image's own DeviceHandle.
-unsafe fn probe_volume(bs: &EfiBootServices, image: *mut c_void) -> Result<()> {
+unsafe fn with_root<T>(
+    bs: &EfiBootServices,
+    image: *mut c_void,
+    run: impl FnOnce(*mut EfiFileProtocol) -> Result<T>,
+) -> Result<T> {
     let mut loaded = ptr::null_mut();
     status((bs.handle_protocol)(
         image,
@@ -54,10 +69,12 @@ unsafe fn probe_volume(bs: &EfiBootServices, image: *mut c_void) -> Result<()> {
     status(open_volume(fs, &mut root))?;
     let root_proto = root.as_ref().ok_or(LOAD_ERROR)?;
     let close = root_proto.close;
-    let result = probe_files(bs, root);
-    result.and(status(close(root)))
+    let result = run(root);
+    let closed = status(close(root));
+    result.and_then(|value| closed.map(|()| value))
 }
 
+#[cfg(not(feature = "x86-handoff"))]
 unsafe fn probe_files(bs: &EfiBootServices, root: *mut EfiFileProtocol) -> Result<()> {
     let mut proof = [0; PROOF.len() + 1];
     let n = open_and_read(root, "\\VOLPROOF.TXT", &mut proof)?;
@@ -102,6 +119,7 @@ unsafe fn open_and_read(
     result.and_then(|n| closed.map(|()| n))
 }
 
+#[cfg(not(feature = "x86-handoff"))]
 unsafe fn stage_and_release(bs: &EfiBootServices, elf: &[u8]) -> Result<()> {
     // Diagnostic contract, not a platform memory map. Never enter the fixture.
     const BASE: u64 = 0x0200_0000;
@@ -163,23 +181,28 @@ pub extern "efiapi" fn efi_main(
         if bs.hdr.signature != EFI_BOOT_SERVICES_SIGNATURE {
             return LOAD_ERROR;
         }
-        let Some(console) = st.con_out.as_ref() else {
+        let Some(_console) = st.con_out.as_ref() else {
             return LOAD_ERROR;
         };
-        let result = probe_volume(bs, image);
-        let mut message = [0; 80];
-        utf16_encode(
-            if result.is_ok() {
-                "X86 EFI volume read ok\r\nX86 EFI ELF staged and released\r\n"
-            } else {
-                "X86 EFI boot probe failed\r\n"
-            },
-            &mut message,
-        );
-        let output = (console.output_string)(st.con_out, message.as_ptr());
-        match result.and(status(output)) {
-            Ok(()) => berrydump::efi_main(image, system_table),
-            Err(code) => code,
+        #[cfg(feature = "x86-handoff")]
+        return handoff::run(image, st.con_out, bs);
+        #[cfg(not(feature = "x86-handoff"))]
+        {
+            let result = with_root(bs, image, |root| probe_files(bs, root));
+            let mut message = [0; 80];
+            utf16_encode(
+                if result.is_ok() {
+                    "X86 EFI volume read ok\r\nX86 EFI ELF staged and released\r\n"
+                } else {
+                    "X86 EFI boot probe failed\r\n"
+                },
+                &mut message,
+            );
+            let output = (_console.output_string)(st.con_out, message.as_ptr());
+            match result.and(status(output)) {
+                Ok(()) => berrydump::efi_main(image, system_table),
+                Err(code) => code,
+            }
         }
     }
 }

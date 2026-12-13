@@ -122,6 +122,8 @@ x86_64 内核 ELF 保留原 `e_entry` 与 Xen/type 18 PVH note；独立 `PT_NOTE
 
 **x86_64 设备诊断盘**：安装 Rust `x86_64-unknown-uefi` 目标后，`just image-berrydump-x86` 生成 `out/berrydump-x86_64.img`，包含原生 `BOOTX64.EFI` 诊断程序、`VOLPROOF.TXT` 和不执行的双段 `STAGE.ELF` 测试件。EFI 应用从自己的 Loaded Image 设备打开同卷，以有界读取核对内容和 EOF，通过 `AllocateAddress` 认领测试页，复用 `berry-loader` 装载并逐字节回读，释放页并关闭根目录后输出 `X86 EFI ELF staged and released`。用 `python3 tools/smoke-berrydump-x86.py out/berrydump-x86_64.img --code "$OVMF_CODE" --vars "$OVMF_VARS" --log "$NEW_LOG"` 在 QEMU q35/OVMF 从 USB FAT 盘自举；工具复制 VARS，原盘以快照方式挂载。验收以固件经 `ConOut` 输出的设备事实和 `BerryDump done` 为准。此盘不含 BerryOS 内核或 Shell，不执行 EFI 到内核的 handoff，不取代原 x86 PVH 测试或 ARM64 发行镜像。
 
+**真实 x86 内核交接验证盘**：`just image-x86-kernel-probe` 另产 `out/berryos-x86-kernel-probe.img`，同卷装入现役 `berry-x86` ELF。给 OVMF 冒烟加 `--kernel-handoff`，要求同一次引导顺序出现 `X86 EFI kernel staged`、`X86 EFI EBS ok` 和内核自身的 `BERRY x86 EFI kernel ok`。该探针继承固件的恒等映射，不回收固件页；内核只切栈、读数据/BSS 哨兵、输出回执并停机。它不是 Shell 产品镜像，未启动用户态、运行期磁盘驱动或窗口控制台。
+
 ### V-5b 盘驱动（按事实表选型）
 - NVMe（预测概率大）：admin queue + IO queue + PRP——berry-virtio 同形纯函数 crate（RingLayout/描述符编解码拆 host 测）+ 常驻服务（vblk 纪律全套：静默常驻/超时重臂/服务不死）。
 - 若 GICv3：内核 HAL GIC 面增量（GICv2 保留、按设备树/事实表分派——HAL 抽象的第一次真分派考验）。

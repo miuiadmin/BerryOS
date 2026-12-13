@@ -5,7 +5,9 @@ import runpy
 import unittest
 
 
-CHECK = runpy.run_path(str(Path(__file__).with_name("smoke-berrydump-x86.py")))["diagnostic_complete"]
+SMOKE = runpy.run_path(str(Path(__file__).with_name("smoke-berrydump-x86.py")))
+CHECK = SMOKE["diagnostic_complete"]
+HANDOFF = SMOKE["handoff_complete"]
 VOLUME_OK = b"X86 EFI ELF staged and released"
 FACTS = (
     b"BerryDump V-5a device facts (V-5a-0)",
@@ -36,6 +38,15 @@ class ReceiptTest(unittest.TestCase):
                             (5, b"pci[2]: loc=0/2/0 ven=1b36 dev=000d c=010601 storage?")]:
             with self.subTest(fake=fake):
                 self.assertFalse(CHECK(serial(VOLUME_OK, *FACTS[:index], fake, *FACTS[index + 1:])))
+
+    def test_real_kernel_handoff_needs_all_three_ordered_lines(self):
+        staged, ebs, kernel = (b"X86 EFI kernel staged", b"X86 EFI EBS ok", b"BERRY x86 EFI kernel ok")
+        self.assertTrue(HANDOFF(serial(staged, ebs, kernel)))
+        self.assertFalse(HANDOFF(serial(staged, kernel)))
+        self.assertFalse(HANDOFF(serial(staged, kernel, ebs)))
+        self.assertFalse(HANDOFF(serial(staged, ebs, b"BdsDxe: starting Boot0002", kernel)))
+        self.assertFalse(HANDOFF(serial(staged, ebs, kernel)[:-2]))
+        self.assertFalse(HANDOFF(serial(VOLUME_OK, *FACTS)))
 
     def test_no_incomplete_or_cross_boot_receipt(self):
         self.assertFalse(CHECK(serial(VOLUME_OK, *FACTS)[:-2]))
