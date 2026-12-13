@@ -375,7 +375,36 @@ def _check_lock_binding(board: dict[str, Any], lock: dict[str, Any]) -> list[str
     return errors
 
 
-def check_file(path: Path, lock_file: Path | None = None) -> list[str]:
+def _check_product_binding(path: Path, board: dict[str, Any], lock: dict[str, Any]) -> list[str]:
+    import hashlib
+    from berry_assemble import Reject, validate_product_document
+
+    try:
+        if path.is_symlink() or not path.is_file():
+            return [f"{path}: 产品清单须为普通文件"]
+        raw = path.read_bytes()
+        product = validate_product_document(tomllib.loads(raw.decode("utf-8")), str(path), lite=True)
+    except (OSError, UnicodeError, ValueError, Reject) as exc:
+        return [f"{path}: 产品清单校验失败：{exc}"]
+    locked = lock["inputs"]["product"]
+    comparisons = (
+        ("product.board", product.board, board["id"]),
+        ("platform.arch", product.arch, lock["target_arch"]),
+        ("platform.build_type", product.build_type, lock["build_type"]),
+        ("inputs.product.id", locked["id"], product.name),
+        ("inputs.product.vendor", locked["vendor"], product.vendor),
+        ("inputs.product.manifest_sha256", locked["manifest_sha256"], hashlib.sha256(raw).hexdigest()),
+    )
+    errors = [f"{field} 与选定产品绑定不一致" for field, left, right in comparisons if left != right]
+    if not product.form:
+        errors.append("product.form: 发行产品清单须声明形态")
+    return errors
+
+
+def check_file(path: Path, lock_file: Path | None = None,
+               product_file: Path | None = None) -> list[str]:
+    if product_file is not None and lock_file is None:
+        return ["产品绑定须提供发行锁"]
     try:
         raw = path.read_bytes()
     except OSError as exc:
@@ -397,6 +426,8 @@ def check_file(path: Path, lock_file: Path | None = None) -> list[str]:
         except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
             return [f"{lock_file}: release lock 读取失败：{exc}"]
         errs.extend(_check_lock_binding(data["board"], lock))
+        if not errs and product_file is not None:
+            errs.extend(_check_product_binding(product_file, data["board"], lock))
     return errs
 
 
@@ -575,6 +606,41 @@ def _selftest() -> int:
         errs = check_file(bp, lock_file)
         leg("板表未升级时拒更高等级", len(errs) == 1 and "verification.claim_level" in errs[0], str(errs))
 
+    # Real registry recipe, synthetic declarations only (no vendor artifacts).
+    with tempfile.TemporaryDirectory() as td:
+        import hashlib
+        bp = DEFAULT_BOARDS_DIR / "qcom-sdm660-r11s.toml"
+        recipe = REPO_ROOT / "products/qcom-sdm660-r11s-phone/product.toml"
+        raw = recipe.read_bytes()
+        lock_file = Path(td) / "release.lock.toml"
+        base = _sample_spec("L1_ASSEMBLABLE")
+        base["build_type"] = "userdebug"
+        base["inputs"]["product"].update(
+            id="berryos-r11s-phone", vendor="berryos", manifest_sha256=hashlib.sha256(raw).hexdigest())
+        lock_file.write_text(generate_lock(base)[1], encoding="utf-8")
+        problems = check_file(bp, lock_file, recipe)
+        leg("R11s 真产品清单与合成 L1 锁配对", not problems, str(problems))
+        edited = Path(td) / "product.toml"
+        edited.write_bytes(raw + b"\n# byte drift\n")
+        problems = check_file(bp, lock_file, edited)
+        leg("产品语义不变时仍拒绝字节漂移",
+            len(problems) == 1 and "manifest_sha256" in problems[0], str(problems))
+        for old, new, field in (
+            (b'board = "qcom-sdm660-r11s"', b'board = "qemu-virt"', "product.board"),
+            (b'arch = "aarch64"', b'arch = "x86_64"', "platform.arch"),
+            (b'build_type = "userdebug"', b'build_type = "user"', "platform.build_type"),
+            (b'name = "berryos-r11s-phone"', b'name = "different-phone"', "inputs.product.id"),
+            (b'vendor = "berryos"', b'vendor = "other-vendor"', "inputs.product.vendor"),
+        ):
+            changed = raw.replace(old, new, 1)
+            edited.write_bytes(changed)
+            spec = copy.deepcopy(base)
+            spec["inputs"]["product"]["manifest_sha256"] = hashlib.sha256(changed).hexdigest()
+            lock_file.write_text(generate_lock(spec)[1], encoding="utf-8")
+            problems = check_file(bp, lock_file, edited)
+            leg(f"产品重新散列后仍拒 {field} 漂移",
+                len(problems) == 1 and field in problems[0], str(problems))
+
     if fails:
         print(f"board_check: FAIL: selftest {fails}/{legs} 腿红", file=sys.stderr)
         return 1
@@ -588,7 +654,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--all", action="store_true", help="校验 tools/boards/*.toml 全部板表")
     ap.add_argument("--selftest", action="store_true", help="运行校验器自检")
     ap.add_argument("--release-lock", type=Path, help="对指定的一份板表校验发行锁声明")
+    ap.add_argument("--product-manifest", type=Path, help="同时核验产品清单的内容和语义绑定")
     args = ap.parse_args(argv)
+    if args.product_manifest is not None and args.release_lock is None:
+        ap.error("--product-manifest 须与 --release-lock 同用")
 
     if args.release_lock is not None and (args.all or args.selftest or len(args.files) != 1):
         ap.error("--release-lock 须与恰好一份板表路径同用")
@@ -609,7 +678,7 @@ def main(argv: list[str] | None = None) -> int:
 
     any_err = False
     for path in targets:
-        errs = check_file(path, args.release_lock)
+        errs = check_file(path, args.release_lock, args.product_manifest)
         if errs:
             any_err = True
             for e in errs:

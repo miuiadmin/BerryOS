@@ -11,10 +11,8 @@
 members = ["berry-virtio", "bins/vprobe", "bins/vblk", "bins/vnet", "bins/gui-inputd"]
 resolver = "2"
 
-# L-SYS 统一（版本治理规则/14 + 步骤 1 先例 = user/Cargo.toml 同款）：
-# 全仓 workspace（根/user/drivers）版本同值——member 一律 version.workspace
-# = true 继承，升版只改本根一处（bootloader/ 两小 workspace 无 [workspace.package]
-# 段，member 走字面版本同值）。
+# 驱动成员从本工作区继承包版本；系统 Beta 不要求独立工作区同号。
+# 跨区 path 依赖由各消费工作区的 Cargo.lock 记录，升版时逐区冻结解析。
 [workspace.package]
 version = "0.2.0"
 

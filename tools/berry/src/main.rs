@@ -15,6 +15,7 @@ use berry::commands::{
 };
 use berry::error::{BerryError, Result};
 
+mod semantic_fixture;
 mod semantic_snapshot;
 
 #[cfg(all(windows, not(feature = "gui")))]
@@ -71,6 +72,17 @@ enum Cmd {
         /// File containing consecutive 52-byte P0 region records.
         #[arg(long)]
         input: PathBuf,
+        /// Compare the complete result to an explicit offline JSON fixture.
+        #[arg(long)]
+        expect: Option<PathBuf>,
+    },
+    /// Compile explicitly authored JSON into an offline semantic test fixture.
+    SemanticFixture {
+        #[arg(long)]
+        input: PathBuf,
+        /// New P0 file; an existing path is never replaced.
+        #[arg(long)]
+        output: PathBuf,
     },
     /// Capture a PNG sequence or APNG from a running device.
     Record(RecordCmd),
@@ -787,7 +799,12 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::Inspect(c)) => {
             commands::inspect(c.run.as_deref(), c.tail, c.filter.as_deref(), cli.json)
         }
-        Some(Cmd::SemanticSnapshot { input }) => semantic_snapshot::run(&input, cli.json),
+        Some(Cmd::SemanticSnapshot { input, expect }) => {
+            semantic_snapshot::run(&input, expect.as_deref(), cli.json)
+        }
+        Some(Cmd::SemanticFixture { input, output }) => {
+            semantic_fixture::run(&input, &output, cli.json)
+        }
         Some(Cmd::Record(c)) => {
             commands::record(
                 c.run.as_deref(),

@@ -31,6 +31,8 @@ mod heap;
 mod klog; // 阶段五第 14 步：klog! 宏（[ns][I|W|E] 整行单 PRINT_LOCK 窗发射）
 mod kstack; // Wave 0 W0-8b：带 4KiB 硬件未映射守卫页的高半内核栈分配器（TTBR1 L1[2]）
 mod ktest;
+mod linear_console;
+mod usb_console;
 mod mem; // GUI-0：本仓 mem* 整数版覆写（内核 SIMD-free 合同 builtins 半边）
 mod mm;
 mod pi;
@@ -497,6 +499,12 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // -kernel 五跑不见此行）；未中 → None，既有 DTB/fw_cfg 路零扰动。
     // 插点在 KVA ok 之后：probe 经高半直映读 handoff 页，别名已自证。
     let handoff = handoff::probe(boot_x0);
+    // Only the virt board carries a fw_cfg device. The serial board was
+    // identified by the HAL before Rust startup, before RTC/display access.
+    let serial_board = berry_hal_aarch64::alt_board();
+    if serial_board {
+        berry_hal_aarch64::uart_puts(b"board: PL011 GICv3 (no fw_cfg or virtio-mmio)\n");
+    }
     // 波一刀 B（状态栏可信化）：宿主壁钟注入消费（fw_cfg `opt/berry/rtc`
     // epoch 秒 → 双 Atomic 锚存 → sys_clock_read(CLOCK_REALTIME)）。
     // EFI/-kernel 两路同点、ktest 之前——ktest 的 clock 负样本（id=2）
@@ -506,6 +514,9 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // smp_bringup 的 conduit 门之一（EFI 路 PSCI 归固件管，S-1 盒子跳过）。
     let efi_boot = handoff.is_some();
     // 开机双模式 v4 携面快照（契约 §4）：handoff 稍后被 rootfs 装载 move 进
+    // #69：fdt_paddr 先取走（handoff 下文 move 进 mm::init——同款先例）。
+    let keyboard_hint = handoff.filter(|h| h.version == 4).map(|h| h._r4).unwrap_or(0);
+    let hoff_fdt_pa: u64 = handoff.filter(|h| h.version >= 4).map(|h| h.fdt_paddr).unwrap_or(0);
     // mm::init，先钉存（`efi_boot`/`gop_saved` 同款先例）。version < 4 的老
     // 交接帧与 -kernel 路整面缺席（`V4Info::ABSENT`：splash、旗全清、hz 0）。
     let v4 = handoff.map(handoff::v4_info).unwrap_or(handoff::V4Info::ABSENT);
@@ -598,7 +609,11 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         // @56..@76；fbcon 数据源先行到内核——打点即「事实到内核」证据，
         // MMIO 窗授能/fbcon 服务随后刀）。零值 = 无此物：QEMU `-kernel`
         // 路与无显示设备 EFI 路恒缺席，零扰动（EFI 路专属行，同 HANDOFF）。
-        if let Some(g) = handoff::gop_info(h) {
+        // A firmware linear framebuffer needs neither ramfb nor the GUI server.
+        if serial_board && v4.boot_face != berry_hofface::BOOT_FACE_HEADLESS {
+            if let Some(gop) = handoff::gop_info(h) { linear_console::configure(gop); }
+        }
+        if let Some(g) = handoff::gop_info(h).filter(|_| !serial_board) {
             // GUI P2：可选启动模式请求（`-fw_cfg name=opt/berry/display,
             // string=480x1000@60`）。一次性把 ramfb scanout 切到手机档；
             // 不每帧 commit——`berry shell` 直接读 memory-backend-file
@@ -676,6 +691,24 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // EFI 路按 memmap reserve（打 MMAP ok 标记），QEMU 路/坏图降级仅保
     // [RAM_BASE, kernel_end)——两侧同为合法 buddy 序（守恒面见 buddy 测试）。
     unsafe { mm::init(handoff, boot_x0) };
+    // #69 门控写臂：EFI 路递了 DTB（fdt_paddr != 0）且 DTB 明确无
+    // qemu,fw-cfg 节点 → 关门——此后内核侧 fw_cfg 五口零 MMIO 触碰。
+    // fdt_paddr == 0（固件没递 DTB）或 DTB 畸形 = 无法判定，不关门
+    //（沿旧行为，QEMU 兼容）；`-kernel` 路 handoff 缺席同不关。
+    if hoff_fdt_pa != 0 {
+        match dtb::boot_slice(hoff_fdt_pa as usize)
+            .and_then(|dtb| berry_dtbface::has_fw_cfg(dtb))
+        {
+            Some(false) => {
+                berry_hal_aarch64::fwcfg::dtb_deny();
+                berry_hal_aarch64::uart_puts(b"fwcfg: dtb has no fw-cfg node (gate)\n");
+            }
+            Some(true) => {}
+            None => {
+                berry_hal_aarch64::uart_puts(b"fwcfg: dtb unreadable (open)\n");
+            }
+        }
+    }
     // Wave 0 W0-8b/W0-8c：启用带 4KiB 硬件守卫页的内核栈分配器与 ChaCha20 CSPRNG。
     kstack::init();
     cprng::init(boot_x0 as u64);
@@ -747,7 +780,7 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
                 })
                 .unwrap_or(false)
         };
-        let prod_form_here = berry_hal_aarch64::fwcfg::find_file(NOKTEST_PROBE_NAME).is_some();
+        let prod_form_here = serial_board || berry_hal_aarch64::fwcfg::find_file(NOKTEST_PROBE_NAME).is_some();
         // 非 splash 模式（verbose / headless）内核一律不画；splash 模式只有
         // ktest 形自画。
         let kernel_selfdraw = !prod_form_here && !verbose && v4.boot_face == berry_hofface::BOOT_FACE_SPLASH;
@@ -969,6 +1002,22 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // G5 内核半（§1.6-补）：boot-params 扫描在 rootfs 入静态槽**之前**
     //（借本地 buf；通道裁决 + 消费契约 = bootparams.rs 头注）。件缺 =
     // None 静默（空 params 不投放的工具侧合同——默认镜像零行）。
+    // Only an explicit Shell rootfs stamp opts into a direct interactive boot.
+    // A damaged full image missing GUI files must not be silently reclassified.
+    let shell_image = rootfs.as_ref().is_some_and(|(_, buf)| {
+        use bootparams::ByteSource;
+        let src = buf.params_src();
+        let Some((off, 6)) = bootparams::find(&src, b"etc/berry-variant") else { return false; };
+        let mut label = [0; 6];
+        src.read_at(off, &mut label) && &label == b"shell\n"
+    });
+    if shell_image {
+        if serial_board && v4.boot_face != berry_hofface::BOOT_FACE_HEADLESS {
+            usb_console::publish(keyboard_hint);
+        }
+        SHELL_IMAGE.store(true, core::sync::atomic::Ordering::Relaxed);
+        berry_hal_aarch64::uart_puts(b"boot variant=shell\n");
+    }
     let boot_params = rootfs
         .as_ref()
         .and_then(|(_, buf)| bootparams::scan(&buf.params_src()));
@@ -1149,7 +1198,8 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     );
 
     // 取指一致性取证开关：fw_cfg 具名键 `opt/berry/noicsync` 在席即关掉用户页的 PoU 指令缓存同步（vmar.rs `icache_sync_page` 头注）——只给「同一份二进制、只去掉修复」的突变体对照用；关早于 ktest 与首个用户页装入，门控自证行。只在 ktest 靴（`opt/berry/noktest` 缺席）认这个键：它关掉的是正确性修复，生产靴带了键也照常同步并打一行指路。
-    let noktest_present = berry_hal_aarch64::fwcfg::find_file(NOKTEST_PROBE_NAME).is_some();
+    let noktest_present = serial_board || shell_image
+        || berry_hal_aarch64::fwcfg::find_file(NOKTEST_PROBE_NAME).is_some();
     PROD_FORM.store(noktest_present, core::sync::atomic::Ordering::Relaxed);
     if berry_hal_aarch64::fwcfg::find_file(NOICSYNC_GATE_NAME).is_some() {
         if noktest_present {
@@ -1309,7 +1359,7 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // 牙；就地补调 init 会让其后的 bench 测量窗走到 tick→ns 快路（icount L2 逐值门
     // 必漂）。此处仍在 cpu0_init/sched::init 之前——单线程 boot DAIF 屏蔽窗、无
     // CURRENT 面。noktest 同门：生产 boot 零行零漂移。
-    if berry_hal_aarch64::fwcfg::find_file(NOKTEST_PROBE_NAME).is_none() {
+    if !noktest_present {
         ktest::timer_mask_keepcur_late();
     }
 
@@ -1456,7 +1506,7 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // 卡住看得见（stuck 面）物理臂钉板：ktest 靴（noktest 键缺席）才 spawn 这个 boot 后
     // 任务——手搭睡眠者走查一遍并断言（零输出行、收尾复位轮询记账）；缺席 = 生产靴零
     // 扰动。直接走查函数、不经轮询门，与面的开关无关。
-    if berry_hal_aarch64::fwcfg::find_file(NOKTEST_PROBE_NAME).is_none() {
+    if !noktest_present {
         berry_sched::spawn(ktest::task_stuck_kt, 0, b"kt_stuck");
         // 入口预缺页钉板（`prefault` 模块）：同一门——ktest 靴才 spawn；按需装载的 EL0 子进程
         // 在从没碰过的页上调每个带用户缓冲的系统调用，缓冲供不上即 panic。缺席 = 生产靴零扰动。
@@ -2231,7 +2281,13 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // `create_mmio` 是 boot-only 构造——物理窗口是 boot 授的能力，无 syscall
     // 面（Zircon `zx_vmo_create_physical` 收紧版）；commit/read/write/decommit
     // 对它一律 -ENOTSUP（设备只能经映射 volatile 访问），map/unmap 照常。----
-    if rootfs_present {
+    if rootfs_present && serial_board {
+        // Slot 4 is ABI, not proof of hardware. A rights-free event preserves
+        // numbering but fails every VMO lookup; never lend an absent MMIO bus.
+        let slot = ht_svcmgr.insert(handle::KernelObj::Event(crate::event::Event::new()), 0)
+            .expect("main: reserve absent bus slot");
+        assert_eq!(slot, 0x0001_0004);
+    } else if rootfs_present {
         let vmo = vmo::Vmo::create_mmio(
             berry_hal_aarch64::VIRTIO_MMIO0_PA,
             berry_hal_aarch64::VIRTIO_MMIO_LEN,
@@ -2487,7 +2543,7 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // 调度域遗漏审计 S27：bit 3 = USER_ENV_IT_WAIT（`opt/berry/itwait` 在位）。
     let svcmgr_env = (if demo_face { 0 } else { USER_ENV_DEMO_OFF })
         | (if prod_form() { USER_ENV_PROD_FORM } else { 0 })
-        | (if bootparams::gui_off() { USER_ENV_GUI_OFF } else { 0 })
+        | (if serial_board || bootparams::gui_off() { USER_ENV_GUI_OFF } else { 0 })
         | (if it_wait { USER_ENV_IT_WAIT } else { 0 });
     berry_sched::spawn_user_env(
         user::USER_CODE_VA,
@@ -4577,6 +4633,8 @@ extern "C" fn task_console(arg: usize) -> ! {
     // GUI-1 段②：fb 上屏端（0 = 非 EFI-GOP 路，fan-out 全跳过；对端终局后置 0，
     // 见下方 send 处）。
     let mut h_fb = fb_pipe_h();
+    let mut mirror = linear_console::Mirror::take();
+    let mut usb = usb_console::Keyboard::open();
     // wait_many 四数组（栈上、EL1 内核高半——copy_from_user 的 EL1 分支收）。
     let hs = [h_end_k, h_dummy, h_rx, h_bsh];
     let sigs = [SIGNAL_READABLE, 1u64 << 32, RX_EV_BIT, SIGNAL_WRITABLE];
@@ -4626,7 +4684,8 @@ extern "C" fn task_console(arg: usize) -> ! {
             hs.as_ptr() as u64,
             sigs.as_ptr() as u64,
             n_items,
-            now + 10 * 1_000_000_000,
+            // On the polling board, keep a wake deadline through tickless idle.
+            now + if berry_hal_aarch64::alt_board() { 20_000_000 } else { 10_000_000_000 },
             pidx,
             pobs,
         );
@@ -4649,10 +4708,14 @@ extern "C" fn task_console(arg: usize) -> ! {
         // IRQ 置位间的任意交错（早到/迟到/心跳超时顺带）都收敛到「环搬空 +
         // 位清零」，无丢唤醒窗口。
         berry_hal_aarch64::disable_irq();
-        let nrx = berry_hal_aarch64::uart::rx_pop_all(&mut rxbuf);
+        let mut nrx = berry_hal_aarch64::uart::rx_pop_all(&mut rxbuf);
         // SAFETY: 包络内与 RX IRQ 生产者串行；RX_EV_REF boot 后不变。
         unsafe { rx_ev_clear() };
         berry_hal_aarch64::enable_irq();
+        // USB runs in task context, after the PL011 ring has released its IRQ mask.
+        if let Some(kbd) = &mut usb {
+            nrx += kbd.poll(&mut rxbuf[nrx..]);
+        }
         for i in 0..nrx {
             let b = rxbuf[i];
             rx_total += 1;
@@ -4751,6 +4814,7 @@ extern "C" fn task_console(arg: usize) -> ! {
                 break; // 排空——回外层阻塞等
             }
             assert_eq!(r2, 0, "console: recv 异常");
+            if let Some(screen) = &mut mirror { screen.write(&buf[..n as usize]); }
             // GUI-1 段②：fb 上屏 fan-out——整段 best-effort 一发（n ≤ 256B
             // = channel 内联额度内；满 -EBUSY/-EAGAIN → 丢弃 + fb_drop 计数
             // 不重试不阻塞，保串口主路——guifbd 未起（boot 早期）/慢的输出
@@ -7612,7 +7676,8 @@ const RWAKE_PROBE_NAME: &str = "opt/berry/rwake";
 
 /// P0-4 生产模式开关的 fw_cfg 具名项名（在位 = 跳过 ktest/bench——手跑/生产专递 `-fw_cfg name=opt/berry/noktest,string=1`；RT/SOAK_PROBE_NAME 同款「两侧对读维护」纪律，极性反转：缺席 = 默认全跑 = smoke 零漂移）。
 const NOKTEST_PROBE_NAME: &str = "opt/berry/noktest";
-pub(crate) const DPG_NOKTEST_PROBE_NAME: &str = NOKTEST_PROBE_NAME;
+// Recorded while the rootfs is still a read-only view, before the first task.
+static SHELL_IMAGE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// 取指一致性取证开关的 fw_cfg 具名项名（在位 = 关掉用户页的 PoU 指令缓存同步，见 `vmar::icache_sync_page` 与 ktest `test_icache_page`；缺席 = 同步恒在；只在 ktest 靴认——生产靴带了键也照常同步）。
 const NOICSYNC_GATE_NAME: &str = "opt/berry/noicsync";
@@ -7683,6 +7748,9 @@ const USER_ENV_IT_WAIT: usize = 1 << 3;
 /// ——门键注入错误不静默砍演示面；display 畸形降级 None 同族纪律）。
 fn demo_face_on() -> bool {
     use berry_hal_aarch64::fwcfg;
+    if berry_hal_aarch64::alt_board() || SHELL_IMAGE.load(core::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     let e = match fwcfg::find_file(DEMO_FACE_PROBE_NAME) {
         Some(e) => e,
         None => return true,

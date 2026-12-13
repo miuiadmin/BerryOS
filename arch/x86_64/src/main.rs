@@ -35,6 +35,10 @@
 #![no_std]
 #![no_main]
 
+mod efi_keyboard;
+mod efi_user_stack;
+mod efi_window;
+
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -173,6 +177,154 @@ global_asm!(
     ".size _start, . - _start",
     options(att_syntax)
 );
+
+// 独立于 ELF e_entry/Xen note 的诊断入口；不会读取 PVH 指针。
+// 调用方须退出 UEFI Boot Services，并提供 CPL0、长模式及恒等映射的
+// 已装载代码/数据与可写内核栈。此探针暂不重建页表或中断控制器。
+global_asm!(
+    ".section .note.berry.efi64, \"a\", @note",
+    ".balign 4",
+    "    .long 6, 16, 0x45464901", // owner, descriptor size, Berry EFI64
+    "    .asciz \"BERRY\"",
+    "    .balign 4",
+    "    .long 3, 0",            // contract version and reserved word
+    "    .quad berry_x86_efi_entry",
+    ".section .text.boot, \"ax\"",
+    ".code64",
+    ".globl berry_x86_efi_entry",
+    ".type berry_x86_efi_entry, @function",
+    "berry_x86_efi_entry:",
+    "    cli",
+    "    cld",
+    "    lea boot_stack_top(%rip), %rsp",
+    "    and $-16, %rsp",
+    "    call berry_x86_efi_probe",
+    "5:  hlt",
+    "    jmp 5b",
+    ".size berry_x86_efi_entry, . - berry_x86_efi_entry",
+    ".globl berry_x86_efi_reload_segments",
+    ".type berry_x86_efi_reload_segments, @function",
+    "berry_x86_efi_reload_segments:",
+    "    pushq $0x08",
+    "    lea 6f(%rip), %rax",
+    "    pushq %rax",
+    "    lretq",
+    "6:  mov $0x10, %eax",
+    "    mov %eax, %ss",
+    "    mov %eax, %ds",
+    "    mov %eax, %es",
+    "    xor %eax, %eax",
+    "    mov %eax, %fs",
+    "    mov %eax, %gs",
+    "    ret",
+    ".size berry_x86_efi_reload_segments, . - berry_x86_efi_reload_segments",
+    ".section .bss",
+    ".balign 4096",
+    ".globl efi_gop_pd",
+    "efi_gop_pd:",
+    "    .zero 4096",
+    ".globl efi_user_pt",
+    "efi_user_pt:",
+    "    .zero 4096",
+
+    options(att_syntax)
+);
+
+static mut EFI_PROBE_DATA: u64 = 0x4245_5252_5945_4649;
+static mut EFI_PROBE_BSS: u64 = 0;
+
+#[no_mangle]
+extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usize, rootfs_len: usize, fb: u64, geometry: u64) -> ! {
+    serial_init();
+    // Keep the checks as actual reads of the loader's data and BSS, not
+    // constants substituted by the compiler. The probe is the only reader.
+    let (data, bss) = unsafe {
+        (core::ptr::read_volatile(&raw const EFI_PROBE_DATA),
+         core::ptr::read_volatile(&raw const EFI_PROBE_BSS))
+    };
+    let window = efi_window::Window::decode(fb, geometry);
+    if data == 0x4245_5252_5945_4649 && bss == 0 && unsafe { efi_own_cpu_tables(window) } {
+        serial_puts(b"X86 EFI kernel tables ok\n");
+        serial_puts(b"BERRY x86 EFI kernel ok\n");
+        if let Some(window) = window {
+            window.start();
+            serial_puts(b"X86 EFI GOP window drawn\n");
+            if !efi_keyboard::start() {
+                serial_puts(b"X86 EFI keyboard init failed\n");
+                park();
+            }
+            EFI_KEYBOARD_PROBE.store(true, Ordering::Relaxed);
+            serial_puts(b"X86 EFI input=ps2 ready\n");
+        }
+        if user_base == USER_CODE_VA && user_len == USER_STACK_TOP - USER_CODE_VA
+        {
+            let Some((entry, payload)) = efi_rootfs_payload(rootfs, rootfs_len) else {
+                serial_puts(b"X86 EFI rootfs probe failed\n");
+                park();
+            };
+            serial_puts(b"X86 EFI rootfs user ELF entry=0x");
+            put_hex32(entry as u32);
+            serial_puts(b"\n");
+            EFI_CONSOLE_PROBE.store(true, Ordering::Relaxed);
+            let roundtrip = sys_roundtrip_payload(entry, payload, false);
+            EFI_CONSOLE_PROBE.store(false, Ordering::Relaxed);
+            if !roundtrip {
+                serial_puts(b"X86 EFI CPL3 selftest failed\n");
+                park();
+            }
+            let rflags: u64;
+            unsafe { asm!("pushfq", "pop {}", out(reg) rflags, options(att_syntax)); }
+            if rflags & (1 << 9) == 0 {
+                serial_puts(b"X86 EFI CPL3 ok n=128 irq=off\n");
+                park();
+            }
+        }
+        serial_puts(b"X86 EFI CPL3 selftest failed\n");
+    } else {
+        serial_puts(b"BERRY x86 EFI kernel bad image\n");
+    }
+    park()
+}
+
+/// Take ownership of translation and descriptor tables in the EFI probe only.
+/// The existing early map covers [0, 1 GiB); no allocator or IRQ is enabled.
+unsafe fn efi_own_cpu_tables(window: Option<efi_window::Window>) -> bool {
+    extern "C" {
+        fn berry_x86_efi_reload_segments();
+        static mut efi_gop_pd: [u64; 512];
+    }
+    let mut cr4: u64;
+    asm!("mov %cr4, {}", out(reg) cr4, options(att_syntax, nostack));
+    if cr4 & (1 << 12) != 0 { return false; } // LA57 requires a different hierarchy.
+    let (l4, l3, l2) = (core::ptr::addr_of_mut!(pml4).cast::<u64>(),
+        core::ptr::addr_of_mut!(pdpt).cast::<u64>(), core::ptr::addr_of_mut!(pd).cast::<u64>());
+    for table in [l4, l3, l2] {
+        core::ptr::write_bytes(table, 0, 512);
+    }
+    l4.write(l3 as u64 | 3);
+    l3.write(l2 as u64 | 3);
+    for i in 0..512 {
+        l2.add(i).write(((i as u64) << 21) | 0x83);
+    }
+    if let Some(window) = window {
+        window.map(l3, core::ptr::addr_of_mut!(efi_gop_pd).cast::<u64>(), rdmsr(MSR_EFER) & (1 << 11) != 0);
+    }
+    // Drop PGE so no global firmware translations survive the CR3 change.
+    asm!("mov {}, %cr4", "mov {}, %cr3", in(reg) cr4 & !(1 << 7), in(reg) l4,
+         options(att_syntax, nostack));
+    gdt_tss_init();
+    berry_x86_efi_reload_segments();
+    idt_init();
+
+    let (mut gdtr, mut idtr) = (Idtr { limit: 0, base: 0 }, Idtr { limit: 0, base: 0 });
+    let (cr3, cs, tr): (u64, u16, u16);
+    asm!("mov %cr3, {cr3}", "mov %cs, {cs:x}", "str {tr:x}", "sgdt ({g})", "sidt ({i})",
+        cr3 = out(reg) cr3, cs = out(reg) cs, tr = out(reg) tr,
+        g = in(reg) &mut gdtr, i = in(reg) &mut idtr, options(att_syntax, nostack));
+    cr3 == l4 as u64 && cs == 8 && tr == 0x28
+        && gdtr.base == core::ptr::addr_of!(gdt64) as u64 && gdtr.limit == 55
+        && idtr.base == core::ptr::addr_of!(IDT) as u64 && idtr.limit == 4095
+}
 
 // ---------- IRQ0 中断桩（P7-x1）----------
 // 对齐两件事，缺一不可：
@@ -346,9 +498,9 @@ global_asm!(
 extern "C" {
     static pvh_start_info: u32;
     static gdt64: u64;   // P7-x4：GDT 基（u64 桩取地址，运行期写 0x28/0x30 描述符）
-    static pml4: u64;    // boot 页表三级（用户页 U/S 授权的 RMW 对象）
-    static pdpt: u64;
-    static pd: u64;
+    static mut pml4: [u64; 512];    // boot 页表三级（用户页 U/S 授权的 RMW 对象）
+    static mut pdpt: [u64; 512];
+    static mut pd: [u64; 512];
     static timer_isr: u8; // global_asm 定义（u8 桩只取地址，永不读值）
     static exc_stub_0: u8;
     static exc_stub_1: u8;
@@ -914,21 +1066,21 @@ global_asm!(
     "    popq %r12",
     "    popq %rbp",
     "    popq %rbx",
-    "    sti",                          // FMASK 清了 IF——不补 sti 则 park 的 hlt 永眠
+    "    popfq",                        // 恢复调用者 IF：PVH 开，EFI 验证盘关
     "    ret",
     ".size syscall_entry, . - syscall_entry",
     options(att_syntax)
 );
 
-// 首跳 CPL3：rdi=用户 rip、rsi=用户 rsp。压 6 个 callee-saved——用户面/桩都
+// 首跳 CPL3：rdi=用户 rip、rsi=用户 rsp、rdx=用户 RFLAGS。压 6 个 callee-saved——用户面/桩都
 // 不保它们，没有这层，用户寄存器状态会砸 x86_main 调用帧（DONE 哨兵的恢复
-// 对称面）。iretq 帧五槽（CPL3 来源 CPU 需 ss/rsp）：rflags=0x202（IF=1 +
-// bit1 恒 1——用户可被 timer 打断，TSS.RSP0 换栈回内核）。
+// 对称面），另保存调用者 RFLAGS。IRET 五槽：PVH 开 IF，EFI 自检保持 IF=0。
 global_asm!(
     ".section .text, \"ax\"",
     ".globl enter_user",
     ".type enter_user, @function",
     "enter_user:",
+    "    pushfq",
     "    pushq %rbx",
     "    pushq %rbp",
     "    pushq %r12",
@@ -938,9 +1090,26 @@ global_asm!(
     "    movq %rsp, sysret_main_rsp(%rip)",
     "    pushq $0x23",                  // ss 用户数据
     "    pushq %rsi",                   // rsp
-    "    pushq $0x202",                 // rflags：IF=1 + bit1
+    "    pushq %rdx",                   // rflags：调用方选择 IF，仅内核可调用
     "    pushq $0x1B",                  // cs 用户代码 RPL3
     "    pushq %rdi",                   // rip
+    // The kernel frame retains all needed values. No caller registers,
+    // including the flags argument in RDX, survive first entry to CPL3.
+    "    xor %eax, %eax",
+    "    xor %ebx, %ebx",
+    "    xor %ecx, %ecx",
+    "    xor %edx, %edx",
+    "    xor %edi, %edi",
+    "    xor %esi, %esi",
+    "    xor %ebp, %ebp",
+    "    xor %r8d, %r8d",
+    "    xor %r9d, %r9d",
+    "    xor %r10d, %r10d",
+    "    xor %r11d, %r11d",
+    "    xor %r12d, %r12d",
+    "    xor %r13d, %r13d",
+    "    xor %r14d, %r14d",
+    "    xor %r15d, %r15d",
     "    iretq",
     ".size enter_user, . - enter_user",
     options(att_syntax)
@@ -952,28 +1121,7 @@ global_asm!(
 // 零栈使用（syscall 入口先存 rsp 再换 sys_kstack、程序无 push/call）——
 // rsp=0x40_0000 是授权叶排他端点（叶外 supervisor 侧），安全系于零栈使用
 // 而非映射合法（见 USER_STACK_TOP 注——对抗审查实抓口径修正）。
-global_asm!(
-    ".section .usrprog, \"ax\"",
-    ".globl user_prog_start",
-    "user_prog_start:",
-    "    xorl %ebx, %ebx",
-    "1:  movq %rbx, %rdi",
-    "    movq $1, %rax",                // nr = SYS_PING
-    "    syscall",
-    "    leaq 7(%rbx,%rbx,2), %rsi",    // 期望回显 = 3i+7
-    "    cmpq %rsi, %rax",
-    "    jne 2f",
-    "    incq %rbx",
-    "    cmpq $128, %rbx",
-    "    jb 1b",
-    "    movq %rbx, %rdi",
-    "    movq $2, %rax",                // nr = SYS_DONE（不返回——哨兵走内核恢复）
-    "    syscall",
-    "2:  ud2",
-    ".globl user_prog_end",
-    "user_prog_end:",
-    options(att_syntax)
-);
+global_asm!(include_str!("user_roundtrip.S"), options(att_syntax));
 
 unsafe extern "C" {
     /// # Safety
@@ -993,7 +1141,7 @@ unsafe extern "C" {
     /// 首跳 CPL3（iretq 换特权级）：rip 须指向已拷贝就绪的用户代码、rsp 为
     /// 用户栈顶；返回不走正常路径——用户经 DONE 哨兵 syscall 时从
     /// sys_kern_return 恢复到本函数调用点的下一条指令。
-    fn enter_user(rip: usize, rsp: usize);
+    fn enter_user(rip: usize, rsp: usize, rflags: u64);
 }
 
 /// 任务栈（.bss 静态，16 对齐——ret 仿真 call 入口的 ABI 前提）。16KiB =
@@ -1169,6 +1317,10 @@ fn gdt_tss_init() {
 // syscall 语义面 consts/statics
 const SYS_PING: u64 = 1;
 const SYS_DONE: u64 = 2;
+const SYS_PROBE_CONSOLE_PRESENT: u64 = 3;
+const SYS_PROBE_CONSOLE_READ: u64 = 4;
+const SYS_PROBE_CONSOLE_WRITE: u64 = 5;
+const SYS_PROBE_NO_BYTE: u64 = 256;
 const SYS_CALLS: u64 = 128;
 /// DONE 返回哨兵 = u64::MAX（syscall_entry 的 cmpq $-1 据此走内核恢复）。
 const SYS_RESUME: u64 = u64::MAX;
@@ -1183,9 +1335,11 @@ const USER_STACK_TOP: usize = 0x40_0000;
 
 static SYS_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SYS_USER_OK: AtomicBool = AtomicBool::new(false);
+static EFI_CONSOLE_PROBE: AtomicBool = AtomicBool::new(false);
+static EFI_KEYBOARD_PROBE: AtomicBool = AtomicBool::new(false);
 
-/// syscall 语义层（IF=0、sys_kstack 上；零打印——主流程恢复后统一落串口，
-/// 与 ARM64 侧「syscall 面不 panic 不打印」同纪律）。
+/// x86 验证 ABI：IF=0，位于内核栈；串口仅供固定 EFI 探针，
+/// 不接受用户指针、不阻塞、不执行命令。
 #[no_mangle]
 extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64) -> u64 {
     match nr {
@@ -1199,12 +1353,29 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64) -> u64 {
             }
             SYS_RESUME
         }
+        SYS_PROBE_CONSOLE_PRESENT if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) => 0,
+        SYS_PROBE_CONSOLE_READ if EFI_CONSOLE_PROBE.load(Ordering::Relaxed)
+            && EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) => {
+                efi_keyboard::poll().map_or(SYS_PROBE_NO_BYTE, u64::from)
+            }
+        SYS_PROBE_CONSOLE_READ if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) => unsafe {
+            let state = inb(0x3fd);
+            if state & 0x1e != 0 { return (-5i64) as u64; }
+            if state & 1 != 0 { inb(0x3f8) as u64 } else { SYS_PROBE_NO_BYTE }
+        },
+        SYS_PROBE_CONSOLE_WRITE if EFI_CONSOLE_PROBE.load(Ordering::Relaxed)
+            && (arg == 10 || (32..=126).contains(&arg)) => unsafe {
+            if inb(0x3fd) & 0x20 == 0 { return SYS_PROBE_NO_BYTE; }
+            outb(0x3f8, arg as u8);
+            efi_window::put(arg as u8);
+            0
+        },
         _ => (-95i64) as u64, // -ENOTSUP：未知号永不杀调用者（ABI §8.0 最小集版）
     }
 }
 
-/// SYSCALL/SYSRET MSR 四件 + 用户页 U/S 授权。
-fn sysret_init() {
+/// 写两条启动路径共用的 SYSCALL/SYSRET MSR。
+fn sysret_init(legacy_pvh: bool) {
     unsafe {
         // EFER：boot 只设过 LME——运行期增量置 SCE，不整写覆写。
         wrmsr(MSR_EFER, rdmsr(MSR_EFER) | 1);
@@ -1212,11 +1383,12 @@ fn sysret_init() {
         wrmsr(MSR_STAR, (0x1Bu64 << 48) | (0x08u64 << 32));
         wrmsr(MSR_LSTAR, core::ptr::addr_of!(syscall_entry) as usize as u64);
         wrmsr(MSR_FMASK, SYSRET_FMASK);
+        if !legacy_pvh { return; }
         // 用户页授权：U/S 位三级全开才可见——PML4[0]/PDPT[0]（中间级）+ PD[1]
         // （[2MiB,4MiB) 2MiB 叶：0x200083 → 0x200087）。RMW + volatile。
-        let pml4_p: *mut u64 = core::ptr::addr_of!(pml4) as *mut u64;
-        let pdpt_p: *mut u64 = core::ptr::addr_of!(pdpt) as *mut u64;
-        let pd_p: *mut u64 = core::ptr::addr_of!(pd) as *mut u64;
+        let pml4_p: *mut u64 = core::ptr::addr_of_mut!(pml4).cast::<u64>();
+        let pdpt_p: *mut u64 = core::ptr::addr_of_mut!(pdpt).cast::<u64>();
+        let pd_p: *mut u64 = core::ptr::addr_of_mut!(pd).cast::<u64>();
         pml4_p.add(0).write_volatile(pml4_p.add(0).read_volatile() | 4);
         pdpt_p.add(0).write_volatile(pdpt_p.add(0).read_volatile() | 4);
         pd_p.add(1).write_volatile(pd_p.add(1).read_volatile() | 4);
@@ -1324,20 +1496,7 @@ pub extern "C" fn x86_main() -> ! {
     // sys_kern_return 恢复到 enter_user 调用点的下一条（此处续行）。
     // 状态谓词非竞速：SYS_COUNT/SYS_USER_OK 只能来自 128 轮真实 syscall 对拍
     // （回显错配 → CPL3 #UD → dump + EXC panic loud；smoke 快败兜底）。
-    sysret_init();
-    unsafe {
-        let src = core::ptr::addr_of!(user_prog_start) as *const u8;
-        let end = core::ptr::addr_of!(user_prog_end) as *const u8;
-        let dst = USER_CODE_VA as *mut u8;
-        let mut p = src;
-        while p < end {
-            dst.add(p.offset_from(src) as usize).write_volatile(p.read_volatile());
-            p = p.add(1);
-        }
-        enter_user(USER_CODE_VA, USER_STACK_TOP);
-    }
-    if SYS_USER_OK.load(Ordering::Relaxed) && SYS_COUNT.load(Ordering::Relaxed) == SYS_CALLS as usize
-    {
+    if sys_roundtrip() {
         serial_puts(b"SYS ok n=");
         put_dec(SYS_COUNT.load(Ordering::Relaxed) as u32);
         serial_puts(b"\n");
@@ -1347,6 +1506,130 @@ pub extern "C" fn x86_main() -> ! {
     }
     serial_puts(b"X86 ok\n");
     park();
+}
+
+/// The caller owns the [2 MiB, 4 MiB) diagnostic leaf and has loaded TSS/IDT.
+fn embedded_user_probe() -> &'static [u8] {
+    let start = core::ptr::addr_of!(user_prog_start);
+    let end = core::ptr::addr_of!(user_prog_end);
+    // Both linker symbols delimit the same read-only section.
+    unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
+}
+
+fn efi_rootfs_payload(pa: usize, len: usize) -> Option<(usize, &'static [u8])> {
+    extern "C" { static __kernel_end: u8; }
+    if pa & 0xfff != 0 || len == 0 || len > 64 * 1024 { return None; }
+    let end = pa.checked_add(len)?.checked_add(0xfff)? & !0xfff;
+    if pa < 0x100000 || end > 0x10000000 || pa < core::ptr::addr_of!(__kernel_end) as usize
+        || (pa < USER_STACK_TOP && USER_CODE_VA < end) { return None; }
+    // The paired version-2 EFI loader retained the read-only archive pages.
+    let archive = unsafe { core::slice::from_raw_parts(pa as *const u8, len) };
+    let mut payload = None;
+    for item in berry_loader::cpio_walk(archive) {
+        let item = item.ok()?;
+        if item.name != "boot/x86-probe.elf" { continue; }
+        if payload.is_some() || item.mode & berry_loader::CPIO_MODE_TYPE_MASK != berry_loader::CPIO_MODE_REG {
+            return None;
+        }
+        let elf = item.data;
+        let plan = berry_loader::elf_head_x86_user_strict(elf, elf.len() as u64).ok()?;
+        let [segment] = plan.segments() else { return None };
+        if plan.tls.is_some() || plan.entry != segment.vaddr || segment.flags != 5
+            || segment.filesz != segment.memsz || segment.filesz == 0 {
+            return None;
+        }
+        let entry = usize::try_from(plan.entry).ok()?;
+        let len = usize::try_from(segment.filesz).ok()?;
+        if entry <= USER_CODE_VA || entry.checked_add(len)? > USER_CODE_VA + 4096 {
+            return None;
+        }
+        let offset = usize::try_from(segment.file_off).ok()?;
+        let bytes = elf.get(offset..offset.checked_add(len)?)?;
+        if bytes != embedded_user_probe() { return None; }
+        payload = Some((entry, bytes));
+    }
+    payload
+}
+
+fn sys_roundtrip() -> bool {
+    sys_roundtrip_payload(USER_CODE_VA, embedded_user_probe(), true)
+}
+
+fn sys_roundtrip_payload(entry: usize, payload: &[u8], legacy_pvh: bool) -> bool {
+    if !legacy_pvh && (payload.is_empty() || payload.len() > 4096) {
+        return false;
+    }
+    unsafe {
+        // Copy while the leaf is still supervisor-only (before SMAP matters).
+        for (i, byte) in payload.iter().enumerate() {
+            (entry as *mut u8).add(i).write_volatile(*byte);
+        }
+    }
+    let (user_stack, user_rflags) = if legacy_pvh {
+        (USER_STACK_TOP, 0x202)
+    } else {
+        // The firmware reserved this window and the current early mapping is
+        // still supervisor-only. Populate the ABI frame before exposing it.
+        let base = USER_STACK_TOP - 4096;
+        let page = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, 4096) };
+        let Some(sp) = efi_user_stack::build(page, base, entry) else { return false };
+        if !unsafe { efi_install_user_pages() } { return false; }
+        serial_puts(b"X86 EFI user pages RX+RW-NX ok\n");
+        (sp, 0x02)
+    };
+    sysret_init(legacy_pvh);
+    unsafe { enter_user(entry, user_stack, user_rflags); }
+    SYS_USER_OK.load(Ordering::Relaxed) && SYS_COUNT.load(Ordering::Relaxed) == SYS_CALLS as usize
+}
+
+/// Replace the previously supervisor-only temporary identity leaf, *after*
+/// copying the vetted flat probe bytes. Only its code page and stack page survive.
+unsafe fn efi_install_user_pages() -> bool {
+    extern "C" {
+        static mut efi_user_pt: [u64; 512];
+    }
+    const NX: u64 = 1 << 63;
+    const NXE: u64 = 1 << 11;
+    const WP: u64 = 1 << 16;
+    const AD: u64 = (1 << 5) | (1 << 6);
+    const ENTRY: u64 = USER_CODE_VA as u64 | 0x05;
+    const STACK: u64 = (USER_STACK_TOP as u64 - 4096) | NX | 0x07;
+    let max = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+    if max < 0x8000_0001 || core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 20) == 0 {
+        return false;
+    }
+    wrmsr(MSR_EFER, rdmsr(MSR_EFER) | NXE);
+    let mut cr0: u64;
+    asm!("mov {}, cr0", out(reg) cr0, options(nostack));
+    asm!("mov cr0, {}", in(reg) cr0 | WP, options(nostack));
+
+    let table = core::ptr::addr_of_mut!(efi_user_pt).cast::<u64>();
+    let l4 = core::ptr::addr_of_mut!(pml4).cast::<u64>();
+    let l3 = core::ptr::addr_of_mut!(pdpt).cast::<u64>();
+    let l2 = core::ptr::addr_of_mut!(pd).cast::<u64>();
+    let leaf = l2.add(1);
+    core::ptr::write_bytes(table, 0, 512);
+    table.write_volatile(ENTRY);
+    table.add(511).write_volatile(STACK);
+    l4.write_volatile(l4.read_volatile() | 4);
+    l3.write_volatile(l3.read_volatile() | 4);
+    leaf.write_volatile(table as u64 | 7);
+    // The old 2 MiB supervisor-only translation and intermediate entries
+    // must not survive replacement. Load the known kernel CR3 with no PCID.
+    asm!("mov cr3, {}", in(reg) l4, options(nostack));
+    asm!("mov {}, cr0", out(reg) cr0, options(nostack));
+    let cr3: u64;
+    asm!("mov {}, cr3", out(reg) cr3, options(nostack));
+    cr3 == l4 as u64 && cr0 & WP != 0 && rdmsr(MSR_EFER) & NXE != 0
+        // Follow the exact hierarchy just installed, not merely matching low
+        // permission bits. None of its siblings (including GOP) may grant U/S.
+        && l4.read_volatile() & !AD == (l3 as u64 | 7)
+        && l3.read_volatile() & !AD == (l2 as u64 | 7)
+        && (1..512).all(|i| (l4.add(i).read_volatile() | l3.add(i).read_volatile()) & 4 == 0)
+        && (0..512).all(|i| i == 1 || l2.add(i).read_volatile() & 4 == 0)
+        && leaf.read_volatile() & !AD == (table as u64 | 7)
+        && table.read_volatile() & !AD == ENTRY && table.add(511).read_volatile() & !AD == STACK
+        && (1..511).all(|i| table.add(i).read_volatile() == 0)
 }
 
 #[panic_handler]
