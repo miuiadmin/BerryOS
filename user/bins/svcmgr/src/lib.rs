@@ -11,6 +11,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod apptail;
+pub mod block_probe;
 pub mod dpgyield;
 pub mod fontgift;
 pub mod version;
