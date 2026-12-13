@@ -46,16 +46,17 @@ fn json_line(out: &Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+struct Cleanup(std::path::PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn offline_snapshot_accepts_complete_records_and_rejects_partial_success() {
     let dir = std::env::temp_dir().join(format!("berry-semantic-snapshot-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let _guard = Cleanup(dir.clone());
     let path = dir.join("regions.p0");
     let missing = snapshot(&path);
@@ -95,4 +96,88 @@ fn offline_snapshot_accepts_complete_records_and_rejects_partial_success() {
         assert_eq!(error["t"], "error");
         assert!(error.get("regions").is_none());
     }
+}
+
+#[test]
+fn bounded_watch_fixture_exports_through_real_ui_and_offline_cli() {
+    use berry_ui::desc::{ButtonProps, ButtonStyle, Props, ViewKind, ViewSpec};
+    use berry_ui::sem::SnapshotError;
+    use berry_ui::{TextBuf, Ui};
+
+    // This is an explicit fixture allowance, not a global cap or measured device budget.
+    const RECORDS: usize = 4;
+    const BYTES: usize = RECORDS * A11Y_REGION_LEN;
+    const _: () = assert!(BYTES + RECORDS * std::mem::size_of::<A11yRegion>() <= 512);
+    let mut ui = Ui::<16>::new(128, 128);
+    let root = ui.root();
+    ui.set_a11y(root, 0, "表盘".as_bytes()).unwrap();
+    let add = |ui: &mut Ui<16>, key, label: &[u8]| {
+        let node = ui
+            .add(
+                root,
+                ViewSpec {
+                    kind: ViewKind::Button,
+                    key,
+                    props: Props::Button(ButtonProps {
+                        label: TextBuf::new(label).unwrap(),
+                        style: ButtonStyle::Filled,
+                        on_tap: 1,
+                    }),
+                },
+            )
+            .unwrap();
+        ui.set_a11y(node, 1, label).unwrap();
+    };
+    for (n, label) in ["计时", "闹钟", "设置"].into_iter().enumerate() {
+        add(&mut ui, n as u64 + 1, label.as_bytes());
+    }
+    ui.layout();
+    let mut scratch = [A11yRegion {
+        node_id: 0,
+        parent_id: 0,
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+        role: 0,
+        actions: 0,
+        state: 0,
+        label_len: 0,
+        label: [0; 32],
+    }; RECORDS];
+    let mut wire = [0xa5; BYTES];
+    assert_eq!(ui.dump_a11y_snapshot(&mut scratch, &mut wire), Ok(BYTES));
+
+    let dir = std::env::temp_dir().join(format!("berry-watch-export-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let _guard = Cleanup(dir.clone());
+    let path = dir.join("watch.p0");
+    fs::write(&path, wire).unwrap();
+    let out = snapshot(&path);
+    assert!(out.status.success());
+    let report = json_line(&out);
+    assert_eq!(report["schema"], "berry.semantic-snapshot.v1");
+    let regions = report["regions"].as_array().unwrap();
+    assert_eq!(regions.len(), RECORDS);
+    for ((region, expected), label) in regions
+        .iter()
+        .zip(&scratch)
+        .zip(["表盘", "计时", "闹钟", "设置"])
+    {
+        assert_eq!(region["node_id"], expected.node_id);
+        assert_eq!(region["parent_id"], expected.parent_id);
+        assert_eq!(region["label"], label);
+    }
+
+    add(&mut ui, 5, b"Extra");
+    ui.layout();
+    let before = wire;
+    assert_eq!(
+        ui.dump_a11y_snapshot(&mut scratch, &mut wire),
+        Err(SnapshotError::Capacity {
+            records: RECORDS + 1,
+            bytes: (RECORDS + 1) * A11Y_REGION_LEN,
+        })
+    );
+    assert_eq!(wire, before, "over-budget export must not write a prefix");
 }
