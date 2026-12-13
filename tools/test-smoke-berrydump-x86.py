@@ -43,13 +43,15 @@ class ReceiptTest(unittest.TestCase):
         staged, ebs, tables, kernel = (b"X86 EFI kernel staged", b"X86 EFI EBS ok",
                                        b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok")
         userspace = b"X86 EFI CPL3 ok n=128 irq=off"
-        self.assertTrue(HANDOFF(serial(staged, ebs, tables, kernel, userspace)))
+        rootfs = b"X86 EFI rootfs probe loaded"
+        self.assertTrue(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, userspace)))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, userspace)))
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel)))
         self.assertFalse(HANDOFF(serial(staged, ebs, kernel)))
         self.assertFalse(HANDOFF(serial(staged, kernel)))
         self.assertFalse(HANDOFF(serial(staged, kernel, ebs)))
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, b"BdsDxe: starting Boot0002", kernel, userspace)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, userspace)[:-2]))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, userspace)[:-2]))
         self.assertFalse(HANDOFF(serial(VOLUME_OK, *FACTS)))
 
     def test_no_incomplete_or_cross_boot_receipt(self):

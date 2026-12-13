@@ -2859,9 +2859,17 @@ image-x86-kernel-probe: build-x86
         --features x86-handoff --bin berrydump-x86
     stage=$(mktemp -d out/.x86-kernel-probe.XXXXXXXX)
     trap 'rm -rf "$stage"' EXIT
+    host=$(rustc -vV | sed -n 's/^host: //p')
+    lld="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
+    rustc --edition 2021 --target x86_64-unknown-none --crate-type lib --emit obj \
+        arch/x86_64/src/probe_flat.rs -o "$stage/user.o"
+    "$lld" -flavor ld -m elf_x86_64 -e user_prog_start --oformat=binary \
+        -o "$stage/user.bin" "$stage/user.o"
+    python3 tools/mkcpio.py "$stage/ROOTFS.CPI" "boot/x86-probe.bin=$stage/user.bin"
     python3 tools/mkfat.py "$stage/berryos-x86-kernel-probe.img" \
         --put "$target/x86_64-unknown-uefi/release/berrydump-x86.efi:/EFI/BOOT/BOOTX64.EFI" \
-        --put "{{X86_KERNEL}}:/KERNEL.ELF"
+        --put "{{X86_KERNEL}}:/KERNEL.ELF" \
+        --put "$stage/ROOTFS.CPI:/ROOTFS.CPI"
     mv "$stage/berryos-x86-kernel-probe.img" out/berryos-x86-kernel-probe.img
 
 # S-2b 副核参与冒烟——十一相（`docs/SMP-S2实施设计草案-v1.0.md` §5.1 起源双相，

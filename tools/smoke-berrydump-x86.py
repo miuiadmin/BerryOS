@@ -54,7 +54,7 @@ def diagnostic_complete(serial):
 def handoff_complete(serial):
     expected = (b"X86 EFI kernel staged", b"X86 EFI EBS ok",
                 b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok",
-                b"X86 EFI CPL3 ok n=128 irq=off")
+                b"X86 EFI rootfs probe loaded", b"X86 EFI CPL3 ok n=128 irq=off")
     step = 0
     for raw in serial.split(b"\n")[:-1]:
         line = TERMINAL_CSI.sub(b"", raw).rstrip(b"\r")
@@ -94,7 +94,7 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False):
                         serial = log.read_bytes()
                         if any(fail in serial for fail in (b"X86 EFI boot probe failed", b"X86 EFI kernel load failed",
                                                            b"X86 EFI handoff failed", b"BERRY x86 EFI kernel bad image",
-                                                           b"X86 EFI CPL3 selftest failed", b"EXC panic")):
+                                                           b"X86 EFI CPL3 selftest failed", b"X86 EFI rootfs probe failed", b"EXC panic")):
                             raise ValueError(f"EFI boot probe failed; see {log}")
                         if verify(serial):
                             return
