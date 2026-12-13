@@ -351,7 +351,7 @@ pub fn u3_hex(d: &[u8]) -> String {
     s
 }
 
-/// 段首名：`.` 内建（段为 `.` 或以 `. ` 起）→ `.`；ASCII 标识符前缀 → 该
+/// 段首名：`.` 内建（段为 `.` 或以 `. ` 起）→ `.`；命令名（允许内部连字符）→ 该
 /// 前缀；其余是语法段，取到首个空格或全角左括号之前。
 pub fn help_seg_head(seg: &str) -> &str {
     let b = seg.as_bytes();
@@ -360,7 +360,7 @@ pub fn help_seg_head(seg: &str) -> &str {
     }
     let mut j = 0usize;
     while j < b.len()
-        && (b[j] == b'_' || b[j].is_ascii_alphanumeric())
+        && (b[j] == b'_' || b[j].is_ascii_alphanumeric() || (j > 0 && b[j] == b'-'))
         && !(j == 0 && b[j].is_ascii_digit())
     {
         j += 1;
@@ -929,6 +929,9 @@ mod tests {
         // ASCII 标识符前缀：下划线、数字、大小写都算；后面直接跟别的字符也是到标识符为止。
         assert_eq!(help_seg_head("cd"), "cd");
         assert_eq!(help_seg_head("cd dir"), "cd");
+        assert_eq!(help_seg_head("boot-events"), "boot-events");
+        assert_eq!(help_seg_head("boot-events [args]"), "boot-events");
+        assert_eq!(help_seg_head("boot-events（telemetry）"), "boot-events");
         assert_eq!(help_seg_head("BG_EOF_MUTE x"), "BG_EOF_MUTE");
         assert_eq!(help_seg_head("a1b_c d"), "a1b_c");
         assert_eq!(help_seg_head("a>b"), "a");
