@@ -50,6 +50,7 @@ arch/x86_64/src/main.rs::efi_user_pt	boot
 arch/x86_64/src/main.rs::pd	boot
 arch/x86_64/src/main.rs::pdpt	boot
 arch/x86_64/src/main.rs::pml4	boot
+arch/x86_64/src/main.rs::sys_user_rsp	arch
 kernel/src/aspace.rs::ASIDS	page-table
 kernel/src/dpg.rs::SUPPLY_BUF	other
 kernel/src/handle.rs::ORPHANS	other

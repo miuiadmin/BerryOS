@@ -3,6 +3,18 @@
 // 注意：这里没有也不该有 -zmax-page-size=4096——那是 aarch64 lld 把
 // PT_LOAD 对齐抬到 64K 的坑；x86-64 lld 默认 max-page-size 就是 4096。
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_MINI_SHELL").is_some() {
+        for key in ["BERRY_X86_ECHO_ELF", "BERRY_X86_UPPER_ELF"] {
+            println!("cargo:rerun-if-env-changed={key}");
+            println!(
+                "cargo:rerun-if-changed={}",
+                std::env::var(key).expect("use just image-x86-shell")
+            );
+        }
+        println!("cargo:rerun-if-env-changed=BERRY_X86_SHELL_ELF");
+        let elf = std::env::var("BERRY_X86_SHELL_ELF").expect("use just image-x86-shell");
+        println!("cargo:rerun-if-changed={elf}");
+    }
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     println!("cargo:rustc-link-arg=-T{dir}/link-x86.ld");
     println!("cargo:rerun-if-changed={dir}/link-x86.ld");
