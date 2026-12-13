@@ -1312,6 +1312,7 @@ def verify_semantic_target(
         )
     return {
         "frame": frame,
+        "record": record,
         "node_id": node,
         "parent_id": parent,
         "x": x,
@@ -1328,7 +1329,7 @@ def verify_semantic_target(
 def _semantic_tap_files(run_dir: Path, target: dict, w: int, h: int, port: int) -> tuple[Path, Path]:
     """临时显式 run 目录四件套（meta.json / vnc.port / 有界 P0 / 完整期望）。
 
-    P0 = 经独立核对后的字段**重新打包**的单条 52B 记录；期望 = 同一批字段
+    P0 = 真实客机回传的一条 52B 记录（不重新编码）；期望 = 经校验的字段
     独立构造的完整 `berry.semantic-snapshot.v1` 对象——两份都由本 rig 写、
     CLI 只读。display_mode 用 fw_cfg 同源串形（`WxH@60`——CLI 侧解析 @ 后缀
     不消费）；vnc.port = QMP query-vnc 查得的本机实口。
@@ -1338,13 +1339,7 @@ def _semantic_tap_files(run_dir: Path, target: dict, w: int, h: int, port: int) 
         json.dumps({"display_mode": f"{w}x{h}@60"}), encoding="utf-8"
     )
     (run_dir / "vnc.port").write_text(str(port), encoding="utf-8")
-    label = target["label"].encode("utf-8")
-    record = struct.pack(
-        P0_FMT,
-        target["node_id"], target["parent_id"], target["x"], target["y"],
-        target["w"], target["h"], target["role"], target["actions"],
-        target["state"], len(label), label + b"\x00" * (32 - len(label)),
-    )
+    record = target["record"]
     if len(record) != 52:
         raise SmokeError(f"semantic tap: P0 记录 {len(record)}B != 52B（有界破缺）")
     p0 = run_dir / "ui.p0"
@@ -3127,6 +3122,7 @@ def self_test(args) -> int:
             target_sample([good_target]), 800, 600, [1, 3, 6, 8]
         )
         if got != {
+            "record": bytes.fromhex(good_target.split()[-1]),
             "frame": 8, "node_id": 7, "parent_id": 40, "x": 49, "y": 80,
             "w": 133, "h": 133, "role": 1, "actions": 2, "state": 1,
             "label": "演示",
@@ -3228,17 +3224,13 @@ def self_test(args) -> int:
             fb.qmp = _TapQmp(5999)  # type: ignore[assignment]
             return fb
 
-        tap_target = {
-            "frame": 8, "node_id": 7, "parent_id": 40, "x": 49, "y": 80,
-            "w": 133, "h": 133, "role": 1, "actions": 2, "state": 1,
-            "label": "演示",
-        }
+        tap_target = verify_semantic_target(target_sample([good_target]), 800, 600, [1, 3, 6, 8])
         stub_good = _tap_stub_cli(tmp, "good")
         fb = _tap_boot("ok")
         with contextlib.redirect_stdout(io.StringIO()):
             _semantic_tap_click(fb, dict(tap_target), 800, 600, str(stub_good))
         # 临时显式四件套 + 真实 subprocess 调用形（CLI 实拍到的 flags）：
-        # display_mode / QMP 查得端口 / 有界 P0 重打包 / 完整期望 / 旗标对上。
+        # display_mode / QMP 查得端口 / 原始 P0 字节 / 完整期望 / 旗标对上。
         tap_dir = fb.run_dir / "sem-tap"
         expect_want = {
             "v": 1, "t": "semantic_snapshot",
