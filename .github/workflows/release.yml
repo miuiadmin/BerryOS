@@ -3,10 +3,10 @@ name: Release
 # 发版链：整盘镜像 → EFI 引导冒烟 → 产物留档；推送 v* tag 时，把通过冒烟的产物
 # 挂到对应的 GitHub Release。
 #
-#   image   main 每次推送都跑：just image（BerryBoot EFI + 内核 + rootfs）→
-#           just smoke-image（AAVMF 挂盘自举，boot 相）→ SHA256SUMS + 串口日志
+#   image   main 每次推送都跑：just image-gpt（BerryBoot EFI + 内核 + 两种 rootfs）→
+#           smoke-image.sh（AAVMF 挂盘自举，boot 相）→ SHA256SUMS + 串口日志
 #           → workflow artifact（手动触发也拿得到一份经冒烟的镜像）；
-#           再构建纯 shell 镜像（just smoke-cli 的 cli-efi 腿：AAVMF 自举到 bsh
+#           再实靴同批纯 shell 镜像（smoke-cli.sh 的 cli-efi 腿：AAVMF 自举到 bsh
 #           交互）→ 按来宾架构发行 raw .img；第二个 artifact 保留历史键 berryos-shell-vm。
 #   x86-image main 每次推送都跑：just image-berrydump-x86（x86_64 EFI 诊断盘）
 #           → OVMF 自举冒烟（q35 + pflash，无 QEMU 专载路径）→ 第三个
@@ -36,7 +36,7 @@ env:
 
 jobs:
   image:
-    name: Bootable image (just image + EFI boot smoke)
+    name: AArch64 full and Shell (GPT + FAT32, EFI boot smoke)
     # 仓库条件：作业只在 miuiadmin/BerryOS 上执行；fork 或其它仓库上跳过
     # （镜像构建与 EFI 冒烟绑定本仓）。
     if: github.repository == 'miuiadmin/BerryOS'
@@ -82,8 +82,12 @@ jobs:
       - name: 核验工作区锁（在构建自动更新锁之前）
         run: python3 tools/check-workspace-locks.py
 
-      - name: 构建整盘镜像（BerryBoot EFI + 内核 + rootfs）
-        run: just image
+      - name: Build both AArch64 GPT disks once and verify their contents
+        run: |
+          set -eu
+          just image-gpt
+          cp out/gpt/berryos.img out/gpt/manifest.txt out/
+          python3 tools/gate20-run.py --verify-image out/berryos.img
 
       - name: EFI 引导冒烟（AAVMF 挂盘自举，boot 相）
         env:
@@ -96,7 +100,8 @@ jobs:
           AAVMF_VARS: /home/linuxbrew/.linuxbrew/share/qemu/edk2-arm-vars.fd
         run: |
           mkdir "$TMPDIR"
-          just smoke-image
+          bash tools/smoke-image.sh out/berryos.img "$AAVMF_CODE" "$AAVMF_VARS"
+          cmp out/gpt/berryos.img out/berryos.img
 
       - name: 整理产物（来源记录、SHA256SUMS 与串口日志）
         env:
@@ -132,7 +137,9 @@ jobs:
           AAVMF_VARS: /home/linuxbrew/.linuxbrew/share/qemu/edk2-arm-vars.fd
         run: |
           mkdir -p "$TMPDIR"
-          just smoke-cli
+          bash tools/smoke-cli.sh "$(just --evaluate KERNEL)" "$(just --evaluate BOOT_EFI)" \
+            bootloader/berryboot/hello.txt "$AAVMF_CODE" out/gpt/berryos-shell.img
+          python3 tools/imgledger.py verify out/gpt/berryos-shell.img out/gpt/berryos-shell.manifest.txt
 
       - name: 整理纯 shell 产物束（版本绑定、摘要与串口日志）
         env:
@@ -149,8 +156,8 @@ jobs:
           [ -s "$log" ] || { echo "::error::没找到非空 CLI 冒烟串口日志"; exit 1; }
           mkdir -p out/shell-aarch64
           cp "$log" out/shell-aarch64/cli-boot-serial.log
-          cp out/berryos-cli.img out/shell-aarch64/berryos-shell.img
-          cp out/berryos-cli.manifest.txt out/shell-aarch64/
+          cp out/gpt/berryos-shell.img out/shell-aarch64/berryos-shell.img
+          cp out/gpt/berryos-shell.manifest.txt out/shell-aarch64/berryos-cli.manifest.txt
           python3 tools/image-build-record.py > out/shell-aarch64/build-record.json
           (cd out/shell-aarch64 && shasum -a 256 \
             berryos-shell.img berryos-cli.manifest.txt \
