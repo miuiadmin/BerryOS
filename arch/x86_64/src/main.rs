@@ -1492,7 +1492,8 @@ fn sys_roundtrip_payload(payload: &[u8], user_rflags: u64) -> bool {
         }
     }
     sysret_init();
-    unsafe { enter_user(USER_CODE_VA, USER_STACK_TOP, user_rflags); }
+    let user_stack = if user_rflags & (1 << 9) == 0 { USER_STACK_TOP - 16 } else { USER_STACK_TOP };
+    unsafe { enter_user(USER_CODE_VA, user_stack, user_rflags); }
     SYS_USER_OK.load(Ordering::Relaxed) && SYS_COUNT.load(Ordering::Relaxed) == SYS_CALLS as usize
 }
 

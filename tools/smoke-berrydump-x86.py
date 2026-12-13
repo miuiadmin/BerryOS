@@ -52,10 +52,20 @@ def diagnostic_complete(serial):
     return False
 
 
+PROMPT = b"x86-probe> "
+
+
+def console_commands(challenge):
+    return ((b"help", b"commands: echo help exit"),
+            (b"echo " + challenge, challenge),
+            (b"exitX", b"unknown command"), (b"exit", b"bye"))
+
+
 def handoff_complete(serial, challenge):
     expected = (b"X86 EFI kernel staged", b"X86 EFI EBS ok",
                 b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok",
-                b"X86 EFI rootfs probe loaded", b"x86-probe> " + challenge,
+                b"X86 EFI rootfs probe loaded",
+                *(PROMPT + answer for _, answer in console_commands(challenge)),
                 b"X86 EFI CPL3 ok n=128 irq=off")
     step = 0
     for raw in serial.split(b"\n")[:-1]:
@@ -77,6 +87,8 @@ def drive(path):
 
 def smoke(image, firmware, variables, log, timeout, kernel_handoff=False):
     challenge = None
+    sent = 0
+    last_prompt = 0
     with tempfile.TemporaryDirectory(prefix="berrydump-x86-vars-") as scratch:
         var_copy = Path(scratch) / "vars.fd"
         shutil.copyfile(variables, var_copy)
@@ -100,12 +112,17 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False):
                                                            b"X86 EFI CPL3 selftest failed", b"X86 EFI rootfs probe failed", b"EXC panic")):
                             raise ValueError(f"EFI boot probe failed; see {log}")
                         if kernel_handoff:
-                            if challenge is None and serial.endswith(b"x86-probe> "):
-                                # PIPE input is not echoed by a terminal; only bytes
-                                # actually sent back on guest UART reach this log.
-                                challenge = secrets.token_hex(6).encode("ascii")
-                                vm.stdin.write(challenge + b"\n")
-                                vm.stdin.flush()
+                            if serial.endswith(PROMPT) and len(serial) > last_prompt:
+                                if challenge is None and re.search(rb"X86 EFI rootfs probe loaded\r?\nx86-probe> $", serial):
+                                    challenge = secrets.token_hex(4).encode("ascii")
+                                commands = console_commands(challenge) if challenge is not None else ()
+                                expected = PROMPT + commands[sent - 1][1] + b"\n" + PROMPT if sent else PROMPT
+                                if sent < len(commands) and serial.endswith(expected):
+                                    command, _ = commands[sent]
+                                    vm.stdin.write(command + (b"\r\n" if sent == 0 else b"\n"))
+                                    vm.stdin.flush()
+                                    sent += 1
+                                    last_prompt = len(serial)
                             if challenge is not None and handoff_complete(serial, challenge):
                                 return
                         elif diagnostic_complete(serial):
