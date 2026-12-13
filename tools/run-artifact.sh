@@ -18,8 +18,8 @@
 # 账本 sink：<根>/artifacts.log，append-only，begin/verdict 各恰一行、不可
 # 屏蔽（无关闭开关；追加失败即 loud 红）——信封文件可被 rotate 走、被重跑
 # 覆写，账本行是最后的事实源。
-# env：ARTIFACTS_DIR 覆写根（默认 <仓>/out/artifacts——out/ 已 gitignore，
-# 信封不污染树净门；自检与上级包裹器用它隔离）。
+# env：BERRY_ARTIFACTS_DIR 覆写根（自检与上级包裹器用它隔离）。按《命名与前缀规范》
+# v1.1「存量零迁移」保留旧名 ARTIFACTS_DIR；非空新名 > 非空旧名 > <仓>/out/artifacts。
 # 用法例（完整一行式见 tools/gate-wrap.sh）：
 #   bash tools/run-artifact.sh begin smoke-bare-1234
 #   bash tools/run-artifact.sh verdict smoke-bare-1234 0 "markers 12/12"
@@ -30,7 +30,7 @@
 set -u
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
-ARTIFACTS_DIR=${ARTIFACTS_DIR:-$ROOT/out/artifacts}
+BERRY_ARTIFACTS_DIR=${BERRY_ARTIFACTS_DIR:-${ARTIFACTS_DIR:-$ROOT/out/artifacts}}
 KEEP=40
 # label 字符集律：首字符字母数字，余下 [A-Za-z0-9._-]——禁斜杠禁空白，防
 # 路径逃逸（label 直接拼进目录路径），也让轮转的 ls 解析可安全分词。
@@ -43,9 +43,9 @@ label_ok() { [[ "$1" =~ $LABEL_RE ]]; }
 
 # log_line <文案>：账本恰一行。不可屏蔽 = 无开关 + 失败 loud 红（return 1）。
 log_line() {
-  mkdir -p "$ARTIFACTS_DIR" || return 1
-  printf '%s %s\n' "$(now_iso)" "$1" >> "$ARTIFACTS_DIR/artifacts.log" || {
-    echo "run-artifact: artifacts.log 追加失败（$ARTIFACTS_DIR/artifacts.log）——账本是最后事实源，不许静默" >&2
+  mkdir -p "$BERRY_ARTIFACTS_DIR" || return 1
+  printf '%s %s\n' "$(now_iso)" "$1" >> "$BERRY_ARTIFACTS_DIR/artifacts.log" || {
+    echo "run-artifact: artifacts.log 追加失败（$BERRY_ARTIFACTS_DIR/artifacts.log）——账本是最后事实源，不许静默" >&2
     return 1
   }
 }
@@ -53,7 +53,7 @@ log_line() {
 cmd_begin() {
   local label=$1 dir
   label_ok "$label" || { echo "run-artifact: 非法 label「${label}」（只许 [A-Za-z0-9][A-Za-z0-9._-]*——防路径逃逸）" >&2; return 2; }
-  dir=$ARTIFACTS_DIR/$label
+  dir=$BERRY_ARTIFACTS_DIR/$label
   mkdir -p "$dir" || { echo "run-artifact: 建信封失败（${dir}）" >&2; return 1; }
   # 重开同一 label = 有意重跑：清 complete/verdict（上一轮的账已在 artifacts.log
   # 永不丢失），running 以新 ts 覆写——check 立即回到「未完成」侧，旧判决不再
@@ -69,7 +69,7 @@ cmd_verdict() {
   shift 2
   label_ok "$label" || { echo "run-artifact: 非法 label「${label}」" >&2; return 2; }
   [[ "$rc" =~ ^-?[0-9]+$ ]] || { echo "run-artifact: verdict 的 rc 须为整数，得「${rc}」" >&2; return 2; }
-  dir=$ARTIFACTS_DIR/$label
+  dir=$BERRY_ARTIFACTS_DIR/$label
   [ -d "$dir" ] || { echo "run-artifact: 无信封 ${label}（先 begin 再 verdict——没有开始的判决是悬空证物）" >&2; return 2; }
   # 顺序立法：① 判决文件先落盘（rc+完成 ts+摘要）→ ② 删 running → ③ 加
   # complete。三步不可换序：①后被杀 → running 仍在 = check 2（未完成，真话）；
@@ -91,7 +91,7 @@ cmd_verdict() {
 cmd_check() {
   local label=$1 dir rc
   label_ok "$label" || { echo "run-artifact: 非法 label「${label}」" >&2; return 2; }
-  dir=$ARTIFACTS_DIR/$label
+  dir=$BERRY_ARTIFACTS_DIR/$label
   if [ ! -d "$dir" ]; then
     echo "run-artifact: check $label 缺件（无信封——未 begin 或已被 rotate）" >&2
     return 3
@@ -121,9 +121,9 @@ cmd_check() {
 }
 
 cmd_rotate() {
-  [ -d "$ARTIFACTS_DIR" ] || { echo "run-artifact: rotate 无事可做（根缺席）"; return 0; }
+  [ -d "$BERRY_ARTIFACTS_DIR" ] || { echo "run-artifact: rotate 无事可做（根缺席）"; return 0; }
   local n=0 e
-  cd "$ARTIFACTS_DIR" || { echo "run-artifact: rotate 进不去 $ARTIFACTS_DIR" >&2; return 1; }
+  cd "$BERRY_ARTIFACTS_DIR" || { echo "run-artifact: rotate 进不去 $BERRY_ARTIFACTS_DIR" >&2; return 1; }
   # ls -1t = mtime 新→旧。while-read 免分词免 glob（外来怪名不炸）；-d 跳过
   # artifacts.log 等文件——账本与任何文件都不在轮转面，只轮转目录。
   # 超出 KEEP 的最旧目录整体删除：证物有保鲜期，无界增长会被真仓 out/ 挤爆
@@ -140,12 +140,12 @@ cmd_rotate() {
 }
 
 selftest() {
-  local T fails=0 r want got n
-  T=$(mktemp -d) || { echo "run-artifact 自检 FAIL: mktemp 失败" >&2; return 1; }
+  local T fails=0 r n
+  T=$(mktemp -d "${TMPDIR:-/tmp}/berryos-run-artifact.XXXXXX") || { echo "run-artifact 自检 FAIL: mktemp 失败" >&2; return 1; }
   trap 'rm -rf "$T"' RETURN INT TERM
-  # 隔离面：ARTIFACTS_DIR 指临时根——零真仓依赖（真 out/artifacts 不碰）。
-  ARTIFACTS_DIR=$T/art
-  export ARTIFACTS_DIR
+  # 主链只传新名，不继承调用方的证物目录。
+  unset ARTIFACTS_DIR
+  export BERRY_ARTIFACTS_DIR="$T/art"
   ME=$SCRIPT_DIR/run-artifact.sh
 
   ck() { # ck <腿名> <期望> <实得>
@@ -159,10 +159,16 @@ selftest() {
   q() { bash "$ME" "$@" >/dev/null 2>&1; }  # 静默跑子命令，只收退出码
 
   # 主链：begin→running→verdict0→complete0→verdict1→complete1（同信封改判）
-  q begin alpha; r=$?; ck "begin 退出 0" 0 "$r"
+  ARTIFACTS_DIR="$T/old" q begin alpha; r=$?; ck "begin 退出 0" 0 "$r"
+  [ -f "$T/art/alpha/running" ] && [ ! -e "$T/old" ]; r=$?
+  ck "双设只写 BERRY_ARTIFACTS_DIR" 0 "$r"
+  [ "$r" -eq 0 ] || return 1  # 根不对就不继续轮转
   q check alpha; r=$?; ck "begin 后 check=running(2)" 2 "$r"
   q verdict alpha 0 "markers 12/12"; r=$?; ck "verdict 0 退出 0" 0 "$r"
   q check alpha; r=$?; ck "verdict 0 后 check=0" 0 "$r"
+  (unset BERRY_ARTIFACTS_DIR; ARTIFACTS_DIR="$T/art" q check alpha); r=$?; ck "仅旧名仍可读" 0 "$r"
+  BERRY_ARTIFACTS_DIR='' ARTIFACTS_DIR="$T/art" q check alpha; r=$?; ck "新名空串回退旧名" 0 "$r"
+  BERRY_ARTIFACTS_DIR="$T/old" ARTIFACTS_DIR="$T/art" q check alpha; r=$?; ck "新根缺件不串读旧根" 3 "$r"
   q verdict alpha 1 "门红"; r=$?; ck "verdict 1 退出 0" 0 "$r"
   q check alpha; r=$?; ck "verdict 1 后 check=1" 1 "$r"
   # 零摘要腿：摘要行可选——不带摘要的 verdict 不许假红（判例：`&&` 作组尾
