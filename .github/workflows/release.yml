@@ -79,6 +79,9 @@ jobs:
             tools/mkfat -> tools/mkfat/cargo-target
             tools/mkcpio -> tools/mkcpio/cargo-target
 
+      - name: 核验工作区锁（在构建自动更新锁之前）
+        run: python3 tools/check-workspace-locks.py
+
       - name: Build both AArch64 GPT disks once and verify their contents
         run: |
           set -eu
