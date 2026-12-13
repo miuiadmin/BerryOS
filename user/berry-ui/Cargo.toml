@@ -45,3 +45,6 @@ s7 = []
 # 覆盖率蒙版与 `FillMask` 落笔（真字体面）。不开时文字引擎缝在而没有
 # 实现，文字走点阵。
 vector = ["dep:berry-text"]
+
+[dev-dependencies]
+berry-a11y = { path = "../berry-a11y" }

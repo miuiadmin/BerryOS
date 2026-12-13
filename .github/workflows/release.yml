@@ -107,6 +107,13 @@ jobs:
           (cd out && sha256sum berryos.img manifest.txt boot-serial.log build-record.json > SHA256SUMS.txt)
           cat out/SHA256SUMS.txt
 
+      - name: 验收镜像束（来源、摘要与启动版本）
+        run: |
+          python3 tools/verify-image-bundle.py out \
+            --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --ref "$GITHUB_REF" --event "$GITHUB_EVENT_NAME" \
+            --require-boot-version
+
       - name: 留档（workflow artifact）
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
