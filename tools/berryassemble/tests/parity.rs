@@ -257,25 +257,26 @@ fn parity_toml_doc_flatten() {
 /// Python `load_product(lite=True)` 直驱（语料 hex 传载防引号互扰）：
 /// 返回 (拒面文案 or OK, exit)。写临时文件真跑文件面入口。
 fn py_load_lite(text: &str) -> (String, bool) {
-    #[allow(unused_variables)]
-    let h = text.bytes().map(|b| format!("{b:02x}")).collect::<String>();
-    let code = format!(
-        "import sys, tempfile, os\n\
-         sys.path.insert(0, 'tools')\n\
-         import berry_assemble as b\n\
-         raw = bytes.fromhex('{h}').decode()\n\
-         d = tempfile.mkdtemp()\n\
-         p = os.path.join(d, 'product.toml')\n\
-         open(p, 'w').write(raw)\n\
-         try:\n\
-         \x20   prod = b.load_product(p, lite=True)\n\
-         \x20   print('OK', prod.name, prod.vendor, prod.board, ','.join(prod.preset), prod.launcher)\n\
-         except b.Reject as e:\n\
-         \x20   print('REJ:', e)"
-    );
+    let h = hex(text.as_bytes());
+    let code = format!(r#"import sys, tempfile
+from pathlib import Path
+sys.path.insert(0, 'tools')
+import berry_assemble as b
+with tempfile.TemporaryDirectory() as d:
+    path = Path(d) / 'product.toml'
+    path.write_bytes(bytes.fromhex('{h}'))
+    try:
+        prod = b.load_product(str(path), lite=True)
+        print('OK', prod.name, prod.vendor, prod.board, ','.join(prod.preset), prod.launcher)
+        if prod.capabilities is not None:
+            print('CAPS', ','.join(prod.capabilities['required']) + '|' + ','.join(prod.capabilities['optional']))
+    except b.Reject as e:
+        print('REJ:', e)"#);
     let (out, err, code) = py_run(&code);
-    assert!(err.is_empty(), "python oracle 崩（非拒面）：{err}");
-    (out, code == Some(0))
+    assert_eq!(code, Some(0), "python oracle 崩（非拒面）：{err}");
+    assert!(err.is_empty(), "python oracle stderr：{err}");
+    let accepted = out.starts_with("OK ");
+    (out, accepted)
 }
 
 /// 拒面文案全等对拍（rust 拒 ⇔ python 拒且逐字同文案）。
@@ -287,6 +288,36 @@ fn assert_reject_both(name: &str, text: &str) {
         (Some(r), Some(p)) => assert_eq!(r, p, "{name}: 拒面文案漂移"),
         (None, None) => panic!("{name}: 双侧都过了（语料应拒）"),
         (r, p) => panic!("{name}: 分支面漂移 rust={r:?} py={p:?}"),
+    }
+}
+
+#[test]
+fn parity_product_capability_declarations() {
+    let acme = std::fs::read_to_string(repo_root().join("tools/drill/acme/product.toml")).unwrap();
+    let present = |fields: &str| format!("{acme}\n[product.capabilities]\n{fields}\n");
+    let valid = present("required = [\"storage:block\", \"mgmt:serial\"]\noptional = [\"mgmt:net\"]");
+    let parsed = lite::load_lite_product(&valid).unwrap().capabilities.unwrap();
+    assert_eq!(parsed.required, ["mgmt:serial", "storage:block"]);
+    assert_eq!(parsed.optional, ["mgmt:net"]);
+    assert!(lite::load_lite_product(&acme).unwrap().capabilities.is_none());
+    for text in [valid, present(""), present("optional = [\"mgmt:serial\", \"mgmt:net\"]"),
+                 present("required = [\"input:keyboard\"]")] {
+        let (py, ok) = py_load_lite(&text);
+        assert!(ok, "Python rejected a valid declaration: {py}");
+        let caps = lite::load_lite_product(&text).unwrap().capabilities.unwrap();
+        let expected = format!("CAPS {}|{}", caps.required.join(","), caps.optional.join(","));
+        assert_eq!(py.lines().last(), Some(expected.as_str()));
+    }
+    for (name, fields) in [
+        ("unknown group", "requires = []"),
+        ("wrong group type", "required = \"mgmt:serial\""),
+        ("non-string key", "optional = [1]"),
+        ("ambiguous mgmt", "required = [\"mgmt\"]"),
+        ("extra separator", "required = [\"storage:block:other\"]"),
+        ("duplicate key", "required = [\"storage:block\", \"storage:block\"]"),
+        ("overlapping groups", "required = [\"mgmt:serial\"]\noptional = [\"mgmt:serial\"]"),
+    ] {
+        assert_reject_both(name, &present(fields));
     }
 }
 
