@@ -2550,6 +2550,28 @@ impl<const N: usize> Ui<N> {
         Ok(written)
     }
 
+    /// 按需编码当前全部活语义条目，返回有效字节数。
+    /// `scratch` 与 `out` 由调用方提供；失败时 `out` 不变。容量不足时不截断。
+    /// 此入口只导出静态快照，不传输数据、不派发输入、也不保证帧已呈现。
+    pub fn dump_a11y_snapshot(
+        &self,
+        scratch: &mut [sem::A11yRegion],
+        out: &mut [u8],
+    ) -> Result<usize, sem::SnapshotError> {
+        let records = self.a11y_iter().count();
+        let bytes = records * sem::A11Y_REGION_LEN;
+        if scratch.len() < records || out.len() < bytes {
+            return Err(sem::SnapshotError::Capacity { records, bytes });
+        }
+        let count = self
+            .dump_a11y_regions(&mut scratch[..records])
+            .map_err(sem::SnapshotError::Projection)?;
+        if count != records {
+            return Err(sem::SnapshotError::InvalidRecord);
+        }
+        sem::encode_snapshot(out, &scratch[..count]).ok_or(sem::SnapshotError::InvalidRecord)
+    }
+
     // —— press_map 声明式 pressed 短路径（GUI-6 D18——§7.1） ——
 
     /// pressed 视觉映射登记（D18）：`entries` = `(trigger, visual)` 对；
@@ -4738,6 +4760,25 @@ mod opacity_tests {
         let untouched = regs;
         assert_eq!(ui.dump_a11y_regions(&mut regs), Err(crate::UiError::TextTooLong { len: 33 }));
         assert_eq!(regs, untouched, "a rejected snapshot must not contain a partial prefix");
+
+        let mut wire = [0xa5; 2 * sem::A11Y_REGION_LEN + 1];
+        assert_eq!(
+            ui.dump_a11y_snapshot(&mut regs, &mut wire),
+            Err(sem::SnapshotError::Projection(crate::UiError::TextTooLong { len: 33 })),
+        );
+        assert_eq!(wire, [0xa5; 2 * sem::A11Y_REGION_LEN + 1]);
+        ui.set_a11y(btn, 1, "开始".as_bytes()).unwrap();
+        let needed = 2 * sem::A11Y_REGION_LEN;
+        let capacity = Err(sem::SnapshotError::Capacity { records: 2, bytes: needed });
+        assert_eq!(ui.dump_a11y_snapshot(&mut regs[..1], &mut wire), capacity);
+        assert_eq!(ui.dump_a11y_snapshot(&mut regs, &mut wire[..needed - 1]), capacity);
+        assert_eq!(wire, [0xa5; 2 * sem::A11Y_REGION_LEN + 1]);
+        assert_eq!(ui.dump_a11y_snapshot(&mut regs, &mut wire), Ok(needed));
+        for (bytes, expected) in wire[..needed].chunks_exact(sem::A11Y_REGION_LEN).zip(&regs[..2]) {
+            assert_eq!(sem::parse_a11y_region(bytes).as_ref(), Some(expected));
+        }
+        assert_eq!(wire[needed], 0xa5);
+
         assert!(ui.take_a11y(root));
         let exact_label = [b'R'; sem::A11Y_LABEL_MAX];
         ui.set_a11y(btn, 1, &exact_label).unwrap();

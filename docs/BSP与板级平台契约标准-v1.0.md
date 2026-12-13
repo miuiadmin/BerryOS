@@ -2,7 +2,7 @@
 Type: standard
 Status: current
 Updated: 2026-12-13
-Version: 1.1.0
+Version: 1.1.1
 
 本标准是 BerryOS 面向真机移植、板级支持包（BSP）、高通骁龙 660 及后续商用手机平台驱动桥接、多仓拓扑治理与整机发布完整性的跨模块契约总纲。本标准承接[多形态产品与板级组合规范](多形态产品与板级组合规范-v1.0.md)、[驱动模型设计](驱动模型设计-v1.0.md)、[产品配置层与槽位合同设计](产品配置层与槽位合同设计-v1.1.md) 与[架构决策](架构决策.md) 并行线 #82 / #83，对所有新增芯片族、板级包、厂商兼容桥与整机交付组合具有强制约束力。
 
@@ -247,11 +247,12 @@ berryos-product-<name>（产品装配仓：product.toml、品牌资产、预装�
 每一次可复现构建、整机测试或对外发布都必须产出唯一的 `release.lock.toml` 作为系统完整性总账：
 
 - **Schema 纪律**：顶层强制携带 `schema = 1`（`u32`，add-only 演进）。解析器实行与 `product.toml` 同构的**未知键硬拒**纪律——未知节、未知键、重复键、缺失必填字段、类型错误或非法摘要格式一律拒绝通过。
-- **核心字段结构示例**：
+- **字段与摘要**：`[[firmware]]`、`[[blobs]]` 的 `size` 和分区的 `size_bytes` 均为非负整数字节数。`[verification].claim_level` 必填。`[supply_chain].canonical_sha256` 是去掉该字段自身、按 `tools/release_lock.py` 规范化后的锁内容摘要，不是 TOML 文件的字节摘要或签名。
+- **可机验的 L1 示例**：以下仓库、提交、制品及其摘要均为假数据，仅 `canonical_sha256` 由本例实际计算。把代码块原样保存为 `release.lock.toml`，运行 `python3 tools/release_lock.py --verify release.lock.toml`；`--selftest` 也直接校验本节原例。示例不随附本地制品，不代表 R11s 或其他真机的验收记录。
 
 ```toml
 schema = 1
-generated_by = "berry-assemble 1.0.0"
+generated_by = "release_lock 1.0.0"
 target_arch = "aarch64"
 platform_level = 1
 build_type = "userdebug"
@@ -297,7 +298,7 @@ path = "fw/qcom/sdm660/adsp.mdt"
 license = "Proprietary-Qualcomm"
 origin = "vendor-rom-v1.0"
 sha256 = "1010101010101010101010101010101010101010101010101010101010101010"
-size = "4194304"
+size = 4194304
 usage = "sdm660-adsp-pil-firmware"
 
 [[blobs]]
@@ -306,7 +307,7 @@ path = "drv/adreno-bridge/libvulkan_adreno.so"
 license = "Proprietary-Qualcomm"
 origin = "vendor-rom-v1.0"
 sha256 = "2020202020202020202020202020202020202020202020202020202020202020"
-size = "8388608"
+size = 8388608
 usage = "adreno-512-vulkan-vendor-hal-bridge"
 
 [supply_chain]
@@ -317,6 +318,7 @@ sbom_covers_non_cargo_blobs = true
 attestation_format = "in-toto-v1"
 attestation_path = "out/berry-phone-rich.intoto.jsonl"
 attestation_sha256 = "4040404040404040404040404040404040404040404040404040404040404040"
+canonical_sha256 = "60d4f8dee4ae67935b774ce11c4b81893e00b9712dfb3ca70b2986da402b3161"
 
 [[artifacts.partitions]]
 name = "boot"
@@ -331,17 +333,15 @@ size_bytes = 67108864
 sha256 = "6060606060606060606060606060606060606060606060606060606060606060"
 
 [verification]
-bringup_stage = 4
-bcts_frozen_version = "bcts@1"
-bcts_result = "pass"
-bcts_report_sha256 = "7070707070707070707070707070707070707070707070707070707070707070"
-device_evidence_sha256 = "8080808080808080808080808080808080808080808080808080808080808080"
-recovery_drill_verified = true
+claim_level = "L1_ASSEMBLABLE"
+form_factor = "phone"
+recovery_drill_verified = false
+bcts_result = "not-run"
 ```
 
 - **SBOM 与供应链证明要求**：
   - **整机 CycloneDX SBOM**：必须覆盖整机全部构成，不仅包含 Rust Cargo 工作区依赖，还必须完整纳入非 Cargo 闭源库、Bionic 垫片、Vendor HAL 桥接件、字库/时区等外部数据资产与全部子系统固件。
-  - **in-toto 证明**：记录四元组输入摘要、组装器版本、构建参数与产出分区镜像摘要的完整因果链，保证任意第三方拿到公开工件与锁清单均可独立复核完整性。
+  - **in-toto 证明**：记录四元组输入摘要、组装器版本、构建参数与产出分区镜像摘要的完整因果链，供第三方复核。schema 1 允许 `attestation_format`、`attestation_path`、`attestation_sha256` 同时缺席；声明时须三项齐全，格式与路径为非空字符串，摘要为非全零的 64 位小写十六进制串。通过结构检查不等于满足交付证明要求。
   - **分区镜像摘要与证据绑定**：输出镜像与所有分区载荷的字节大小与 SHA-256 摘要必须与 `manifest.txt`、BCTS 冻结件回放报告及实机证据记录双向绑定。
 
 **输入制品验收**：审查方选择四份实际输入，分别核对锁中 Core、SoC、Board 的 `artifact_sha256` 和 Product 的 `manifest_sha256`。核对的对象是锁中摘要对应的原始文件字节，不是解包目录、重新导出的 TOML 或网上同版本的任意文件：
@@ -352,7 +352,14 @@ python3 tools/release_lock.py --verify "$LOCK" \
   --input-file "board=$BOARD_ARTIFACT" --input-file "product=$PRODUCT_MANIFEST"
 ```
 
-普通 `--verify` 保留结构与声明检查；启用四输入对账时四项都必须提供，缺件、重复或摘要不一致即失败。`--root` 可同时对账锁中声明的本地制品。两类字节核对都不证明仓库提交来源、签名、装配依赖闭环或实机通过；`canonical_sha256` 只约束规范化锁内容。R11s 还须逐阶提交对应板修和固件的证据，通用 EFI、合成夹具和文件摘要不升级其等级。
+**校验范围**：
+
+- 单独 `--verify` 只检查锁的结构、声明与 `canonical_sha256`，不读取锁中引用的制品。
+- `--verify` 加 `--input-file` 核对上述四份文件，缺项、重复或摘要不一致即失败。可同时指定 `--root`。
+- `--verify "$LOCK" --root "$DIR"` 按路径核对固件、闭源件、SBOM、已声明的 attestation 和带 `path` 的分区镜像。文件缺失、SHA-256 不符或已锁定的字节数不符即失败。未声明 attestation 时不要求本地证明文件。
+- `--emit` 与 `--verify` 使用 `--root` 时，锁内制品路径必须是根下相对路径，不含 `..`，解析符号链接后仍须在根内。请对静态制品目录执行；这不是并发写入隔离。`--emit` 不用现场摘要覆盖已声明的 attestation 摘要。审查方显式指定的四个 `--input-file` 另行核对，不受锁内路径影响。
+
+文件摘要匹配不验证 SBOM 覆盖范围、in-toto 内容或签名，也不证明仓库提交来源、装配依赖闭环或实机通过。R11s 还须逐阶提交对应板修和固件的证据，通用 EFI、合成夹具和文件摘要不升级其等级。
 
 ### 5.3 组合证据失效与不自动继承铁律
 
@@ -385,6 +392,12 @@ python3 tools/release_lock.py --verify "$LOCK" \
 - **Stage 3（无头完整闭环）**：多核上线必须通过 SGI 往返验证后才计入在线核数；持久化存储必须经受真实断电或热重启后的读回对账；若板级面向无头服务器形态交付，本阶段需同步完成[多形态产品与板级组合规范](多形态产品与板级组合规范-v1.0.md) 规定的无头正例与缺管理通道负例验收。
 - **Stage 4（真实输入与渲染边界）**：触控与按键必须走真实设备中断链路，禁止注入模拟指针设备掩盖驱动缺失；熄屏状态必须验证停止无谓帧渲染与高频轮询，手表类设备同步接入整机电池侧能耗实测。
 - **Stage 5（逐项立项、独立降级）**：骁龙 660+ 平台的 Adreno GPU、Camera ISP、Audio、QMI Modem、Sensor Hub 等厂商桥接件不得打包「一揽子通过」，必须按硬件槽位逐项立项验收。每一项都需单独通过正面功能用例、拔除或崩溃时的隔离降级用例、`[blob]` 五字段门禁、SMMU 隔离核查（或 D7 披露）及最终四元组 `release.lock.toml` 冻结，方计入该组合支持矩阵。
+
+**选定板表的发行声明验收**：用 `python3 tools/board_check.py "$BOARD_TOML" --release-lock "$LOCK"` 联合检查一份板表和一份 schema 1 锁。板号、板修、SoC、架构、入口 EL、SMMU 声明必须一致；实际平台 level 必须落在双方约束内。以选定板表为依据核验时，锁的声明等级不得高于该板表的 `support_level`；允许较低的声明，不继承任何证据。SMMU 披露文本各自执行现有规则，不按字符串等值。
+
+同一命令追加 `--product-manifest "$PRODUCT_TOML"`，核对所选配方的原始 SHA-256、产品名称及厂商，并核对引用板号、架构和构建类型。形态仍由 `product.form` 声明；锁的 `verification.form_factor` 不参与选形。此检查只绑定产品清单与锁的声明，不替代四份输入对账、厂商二进制验证或真机 Bring-up。
+
+该入口只检查声明，不能替代固件或制品字节核对、签名和实机回执。R11s 的现有板表仅声明 L1；联合检查通过不会证明该具体组合已做依赖闭环、冷启动或恢复演练。
 
 ---
 

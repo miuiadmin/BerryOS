@@ -68,13 +68,13 @@ class BundleTest(unittest.TestCase):
             data[156:158] = (10).to_bytes(2, "little")
             return bytes(data)
 
-        def pack(loader, kernel, shell, path="/EFI/BOOT/BOOTAA64.EFI"):
-            archive = build_archive([(b"bin/bsh", elf(shell))])
+        def pack(loader, kernel, shell, path="/EFI/BOOT/BOOTAA64.EFI", extra=()):
+            archive = build_archive([(b"bin/bsh", elf(shell)), *extra])
             image, _ = build_image([
                 (path, efi(loader)),
                 ("/KERNEL.ELF", elf(kernel)), ("/INITRD.BIN", archive),
             ], 9)
-            (self.root / "berryos.img").write_bytes(image)
+            (self.root / self.names[0]).write_bytes(image)
             self.write_record()
 
         pack(0xAA64, 183, 183)
@@ -94,6 +94,43 @@ class BundleTest(unittest.TestCase):
         result = self.run_verify("--require-arch", "x86_64")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_rejected("BOOTAA64.EFI", "--require-arch", "aarch64")
+
+        # A flat Release keeps both images beside one another. Never check the
+        # full disk when the Shell checksum table was selected (or vice versa).
+        stamp = (b"etc/berry-variant", b"shell\n")
+        strict = ("--require-arch", "aarch64", "--require-variant-stamp")
+        pack(0xAA64, 183, 183, extra=[stamp])
+        self.assert_rejected("unexpected etc/berry-variant", *strict)
+        pack(0xAA64, 183, 183)
+        self.manifest.rename(self.root / "SHA256SUMS-image.txt")
+        self.shell_fixture(b"bsh> type guifbd\nguifbd not found\ncli-efi-ok\nbsh> ")
+        for extra, reason in [([], "etc/berry-variant"),
+                              ([(stamp[0], b"shell")], "etc/berry-variant"),
+                              ([stamp, (b"bin/gui-wmd", b"unexpected")], "desktop entry")]:
+            pack(0xAA64, 183, 183, extra=extra)
+            self.assert_rejected(reason, "--variant", "shell", *strict)
+        pack(0xAA64, 183, 62, extra=[stamp])
+        self.assert_rejected("/INITRD.BIN:bin/bsh", "--variant", "shell", *strict)
+        pack(0xAA64, 183, 183, extra=[stamp])
+        self.manifest.rename(self.root / "SHA256SUMS-shell.txt")
+        for variant in ("full", "shell"):
+            result = self.run_verify("--layout", "release", "--variant", variant, *strict)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_variant_stamp_is_a_single_regular_file(self):
+        from image_arch import verify_variant
+        regular = (b"etc/berry-variant", 0o100644, b"shell\n")
+        for entries in ([regular, regular], [(regular[0], 0o120777, regular[2])]):
+            with self.assertRaisesRegex(ValueError, "unique regular"):
+                verify_variant(entries, "shell")
+        for executable in (b"berry-launcher", b"guifbd", b"gui-wmd", b"gui-inputd"):
+            with self.assertRaisesRegex(ValueError, "desktop entry"):
+                verify_variant([regular, (b"bin/" + executable, 0o100755, b"")], "shell")
+
+    def test_variant_stamp_requires_arch(self):
+        result = self.run_verify("--require-variant-stamp")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("requires --require-arch", result.stderr)
 
     def test_bundle_matches_run(self):
         result = self.run_verify()
@@ -150,6 +187,34 @@ class BundleTest(unittest.TestCase):
         self.write_record()
         self.assertEqual(self.run_verify().returncode, 0)
         self.assert_rejected("boot serial log has no BerryOS boot banner", "--require-boot-version")
+
+    def shell_fixture(self, serial):
+        self.names = ("berryos-shell.img", "berryos-cli.manifest.txt", "cli-boot-serial.log", "build-record.json")
+        for name in self.names[:2]:
+            (self.root / name).write_bytes(b"raw fixture")
+        (self.root / self.names[2]).write_bytes(b"BerryOS boot 0.2.1-beta.1 (fixture)\r\n" + serial)
+        self.write_record()
+
+    def test_shell_artifact_uses_own_files_and_command_evidence(self):
+        self.shell_fixture(b"bsh> type guifbd\n\nguifbd not found\ncli-efi-ok\n")
+        self.assertEqual(self.run_verify("--variant", "shell").returncode, 0)
+        self.assert_rejected("unexpected, invalid, or duplicate checksum entry")
+
+    def test_shell_rejects_transcript_without_same_boot_command_result(self):
+        for tail in (b"bsh> run echo cli-efi-ok\n", b"bsh>\nguifbd not found\nBerryOS boot 0.2.1-beta.1 (next)\ncli-efi-ok\n"):
+            with self.subTest(tail=tail):
+                self.shell_fixture(tail)
+                self.assert_rejected("no complete CLI EFI command evidence", "--variant", "shell")
+
+    def test_flat_release_selects_each_checksum_table(self):
+        self.manifest.rename(self.root / "SHA256SUMS-image.txt")
+        self.shell_fixture(b"bsh>\nguifbd not found\ncli-efi-ok\n")
+        self.manifest.rename(self.root / "SHA256SUMS-shell.txt")
+        for variant in ("full", "shell"):
+            with self.subTest(variant=variant):
+                res = self.run_verify("--variant", variant, "--layout", "release")
+                self.assertEqual(res.returncode, 0, res.stderr)
+        self.assert_rejected("missing or non-regular bundle file: SHA256SUMS.txt", "--variant", "shell")
 
     def test_tag_mismatch_with_valid_checksums(self):
         self.record["ref"] = "refs/tags/v0.2.1-beta.2"

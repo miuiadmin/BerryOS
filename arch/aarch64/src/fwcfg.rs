@@ -50,8 +50,31 @@ pub fn rootfs_volume(i: usize) -> Option<FileEntry> {
     find_file(s)
 }
 
+/// #69 DTB 门：boot 侧按 handoff 的 `fdt_paddr` 走查 DTB（判定律单源
+/// `berry_dtbface::has_fw_cfg`），明确无 fw_cfg 节点时调用本函数**关门**。
+///
+/// 关门后本模块一切公共入口不再触碰 `0x0902_0000`——无该设备的固件上
+/// selector 写是 External abort（Parallels 实抓）。缺省开门（QEMU `-kernel`
+/// 路 handoff 缺席 / EFI 路固件没递 DTB——`fdt_paddr` 0——都无法判定，
+/// 沿旧行为保 QEMU 兼容）。一次性早置：boot 期一次写、之后只读。
+static DTB_DENIED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// 关门（#69 门控的写臂——内核 boot 侧唯一调用点）。
+pub fn dtb_deny() {
+    DTB_DENIED.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// 门态（true = 允许触碰 fw_cfg MMIO）。
+fn allowed() -> bool {
+    !DTB_DENIED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// fw_cfg 在位校验：SIGNATURE 项 = ASCII "QEMU"（低字节 'Q' = 0x51）。
+/// #69 门关门时恒 false（不碰 MMIO）。
 pub fn present() -> bool {
+    if !allowed() {
+        return false;
+    }
     // SAFETY: selector/data 是对齐 MMIO 口；只读路径无副作用。selector 收
     // BE u16——先 to_be 再整字写（MMIO 总线宽度敏感，不作 u32 拼接）。
     unsafe {
@@ -78,6 +101,9 @@ pub struct FileEntry {
 /// MMIO 物理臂（selector/data 口读流注入）；count 帽/名帽/无 NUL 项跳过
 /// 等判定面与本文件旧内联形逐字同律，语义变更须改 crate 侧单源。
 pub fn find_file(name: &str) -> Option<FileEntry> {
+    if !allowed() {
+        return None; // #69 门：DTB 明确无 fw_cfg——零 MMIO 触碰。
+    }
     // SAFETY: 只读 MMIO 流；目录行走全界检在 berry_fwcfgface::find_file_in
     // （count 上限 1024 项防畸形大数——DIR_MAX_ENTRIES 单源）。
     unsafe {
@@ -103,6 +129,9 @@ impl berry_fwcfgface::WordStream for MmioStream {
 ///
 /// 返回 false = 项不在位/长度不符（零填充不写入）。
 pub fn read_to(entry: &FileEntry, buf: &mut [u8]) -> bool {
+    if !allowed() {
+        return false; // #69 门。
+    }
     if buf.len() != entry.size as usize {
         return false;
     }
@@ -131,6 +160,9 @@ pub struct SeqRead {
 impl SeqRead {
     /// 选定 `entry` 开始顺序读（selector 写一次）。空项（size==0）→ `None`。
     pub fn open(entry: &FileEntry) -> Option<SeqRead> {
+        if !allowed() {
+            return None; // #69 门。
+        }
         // SAFETY: 只写 selector 口（选定后 data 口从项首起流）。
         unsafe { mmio::write_u16(SELECTOR, entry.select.to_be()) };
         Some(SeqRead { st: berry_fwcfgface::SeqState::open(entry.size)? })
@@ -233,6 +265,9 @@ unsafe fn dma_write(select: u16, data_pa: u64, len: u32) -> bool {
 /// 把 GOP 缓冲切成 `width × height`（stride = width×4）并通知 QEMU。
 /// 返回 false = 无 `etc/ramfb` 项/项长非 28/DMA 拒——调用方保持原几何。
 pub fn ramfb_set(fb_pa: u64, width: u32, height: u32, stride: u32) -> bool {
+    if !allowed() {
+        return false; // #69 门（ramfb 走 fw_cfg DMA——同门）。
+    }
     let Some(entry) = find_file("etc/ramfb") else {
         crate::uart_puts(b"ramfb: item absent\n");
         return false;

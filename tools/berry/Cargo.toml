@@ -29,9 +29,11 @@ berry-dmface = { path = "../../dmface" }
 # fsmgr 消费同 crate，「写读两端 FAT 实现对拍」按构造成立；跨 workspace
 # path 依赖先例 = berry-cbox。host 工具面，不进客机/ABI。
 berry-fatfs = { path = "../../user/berry-fatfs" }
+berry-ui = { path = "../../user/berry-ui", default-features = false }
 # 应用打包门禁单源（`berry app new/check/pack` 内嵌直调 `tools/mkapp` 纯 Rust 库）。
 mkapp = { path = "../mkapp" }
 clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 winit = "0.30"
 softbuffer = "0.4"
@@ -69,3 +71,7 @@ codegen-units = 1
 strip = true
 
 [workspace]
+
+[target.'cfg(unix)'.dependencies]
+# O_NONBLOCK when opening fixture sources: a changed pathname cannot block on a FIFO.
+libc = "0.2"

@@ -30,7 +30,9 @@ The [CI](.github/workflows/public-ci.yml) and [host-test](.github/workflows/host
 
 ## Getting the image for a merged change
 
-Open the [image workflow](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml) and select the successful **push to `main`** run for the actual merged commit, not the PR head. Download `berryos-image`; it contains `berryos.img`, `manifest.txt`, `build-record.json`, `SHA256SUMS.txt`, and `boot-serial.log`. The image job builds the disk and boots it through EFI. After extracting the zip, run `sha256sum -c SHA256SUMS.txt` (or `shasum -a 256 -c SHA256SUMS.txt` on macOS). Compare the `commit` and `run_id` in `build-record.json` with the selected run. The record also gives the workspace `version`, source repository, event, and ref; a tagged build must match `v` plus the workspace version.
+Open the [image workflow](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml) and select the successful **push to `main`** run for the actual merged commit, not the PR head. Download `berryos-image`; it contains `berryos.img`, `manifest.txt`, `build-record.json`, `SHA256SUMS.txt`, and `boot-serial.log`. The same run also produces `berryos-shell-vm` (a historical artifact key) with the AArch64 raw `berryos-shell.img`, its manifest, `build-record.json`, `SHA256SUMS.txt`, and `cli-boot-serial.log`, and `berryos-x86-vm` with the x86_64 raw `berryos-x86_64.img` (the `berrydump` EFI bring-up disk, OVMF-booted in the same workflow), its serial log, `build-record.json`, and `SHA256SUMS.txt`. Hypervisor containers are optional local conversions, not release images. The image job builds both disks and boots them through EFI — the shell-only image is booted to an interactive `bsh` before the artifacts are uploaded. After extracting a zip, run `sha256sum -c SHA256SUMS.txt` (or `shasum -a 256 -c SHA256SUMS.txt` on macOS). Compare the `commit` and `run_id` in `build-record.json` with the selected run. The record also gives the workspace `version`, source repository, event, and ref; a tagged build must match `v` plus the workspace version.
+
+The x86_64 CI job boots `just image-berrydump-x86` in OVMF, then rebuilds it with a fresh Cargo target directory and compares the complete raw disks byte for byte. Only the final diagnostic EFI link uses a fixed PE timestamp. This checks repeatability on the pinned runner, not identical output across toolchains. Build records still identify separate runs; the diagnostic disk is not a Shell image.
 
 For a machine check, use the full commit and run ID from GitHub Actions, not values copied from the downloaded bundle:
 
@@ -38,17 +40,23 @@ For a machine check, use the full commit and run ID from GitHub Actions, not val
 python3 tools/verify-image-bundle.py ./extracted-image --commit "$MERGED_COMMIT" --run-id "$RUN_ID"
 ```
 
-This checks all four checksummed files and the recorded source run. For release acceptance, add `--require-boot-version` to also require the first kernel boot banner to report the version in the build record. It does not verify the full rootfs boot. Checksums and the build record are not a signature; download the archive from the selected GitHub run.
+This checks all four checksummed files and the recorded source run. Add `--require-boot-version` for the full image to also match the first boot banner. For a new raw-only Shell bundle, pass `--variant shell`; this also requires the matching boot version and same-boot serial command evidence. For flat Release downloads, add `--layout release --ref "refs/tags/$TAG" --event push`; the verifier selects the appropriate checksum table. Historical Shell bundles with additional hypervisor files retain their original checksum layout; check those with their published SHA-256 list. None of these offline checks substitutes for a new boot test or a signature.
 
 A successful image build does not create a tag or a GitHub Release. Attaching an image to an existing tagged release and [publishing the SDK](.github/workflows/sdk-publish.yml) are separate operations, not PR checks.
 
-For the current ARM64 EFI release, pass `--require-arch aarch64` to verify the machine headers of the loader, kernel and `bin/bsh` in the actual image. This is not proof of VMware or VirtualBox support; see the [virtual-machine image and acceptance matrix](docs/虚拟机镜像与验收矩阵.md).
+For either current AArch64 product bundle, add `--require-arch aarch64 --require-variant-stamp` (also `--variant shell` for Shell). This reads the selected raw disk, checks the EFI, kernel and executable `bin/bsh` machine headers, then checks the on-disk startup variant and rejects the four desktop programs in Shell. For historical images without a direct-boot stamp, use the architecture check alone. These product checks do not apply to the x86_64 diagnostic disk and do not certify a hypervisor. See the [image and acceptance matrix](docs/虚拟机镜像与验收矩阵.md).
 
 ## Inspecting versions before a release
 
 Run `python3 tools/ver_inventory.py --revision <commit>` to list committed system, platform API, Cargo package, and app manifest versions. This lists source declarations, not the packages actually included in an image. For a planned beta, pass `--expect-beta-tag <v0.x.y-beta.N>` to check the name against the committed system version. Neither operation creates tags or releases. A tagged image build checks the tag version and requires its commit to be reachable from the public `main` fetched for that run. Branch images remain available for validation before merging.
 
+To review which declared versions changed between two commits, run `python3 tools/ver_inventory.py --compare-from <base> --revision <target>`. The JSON delta keeps system version and platform level separate from Cargo and app entries. Entries are matched by manifest path: additions or removals have a null `before` or `after`, and a Cargo inheritance-source change is reported even if the effective version stays the same. This does not detect code changes or establish what was shipped in an image.
+
 After changing the system workspace version, update the packaged `uname` snapshot with `python3 tools/sync-uname-version.py --write`. Without `--write` the command only checks for drift. The snapshot lets `berry-libc` build outside this repository without reading the consuming workspace's version.
+
+Before building, run `python3 tools/check-workspace-locks.py` (`--offline` with a warm Cargo cache). Host tests and the image workflow run this check before an unlocked build can silently refresh a stale lock. It checks every tracked manifest declaring `[workspace]`, including standalone tools and applications. Cargo resolves optional dependencies too. A lock beside a member is not a substitute for the workspace lock.
+
+For each stale consumer, run `cargo metadata --offline --all-features --format-version 1 --manifest-path <workspace>/Cargo.toml > /dev/null` with the dependencies cached. Review and commit the affected locks with the version change, then re-run the check. Do not copy the root lock, replace versions by name, or change independently versioned packages just to match the system version.
 
 ## Security
 

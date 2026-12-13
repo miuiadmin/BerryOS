@@ -31,9 +31,13 @@ pub use berry_wakeface::{
 
 /// MMIO 走高半直映别名（2b-2 低半退役：低半身份不再可用）。物理基址常量留在
 /// `lib.rs` 供 boot 建表（表内容须 PA）。
-const GICD: usize = KERNEL_VA_BASE + GICD_BASE;
+#[inline]
+pub(crate) fn dist_base() -> usize {
+    KERNEL_VA_BASE + if crate::alt_board() { crate::ALT_GICD_BASE } else { GICD_BASE }
+}
+
+// GICC MMIO 仅 GICv2（QEMU virt）使用，GICv3 经 ICC_* 系统寄存器。
 const GICC: usize = KERNEL_VA_BASE + GICC_BASE;
-const GICR: usize = KERNEL_VA_BASE + GICR_BASE;
 
 /// IRQ 编号：CNTV 虚拟定时器（PPI 11，GICv2 ID 27）。
 pub const IRQ_CNTV: usize = 27;
@@ -151,7 +155,11 @@ pub fn is_v3() -> bool {
 /// 探测 GIC 版本：读 `GICD_TYPER`，GICv3 QEMU 机型 bits[25:24] 恒置 1
 /// （A3V + No1N），GICv2 该两位恒 0（只有 bits[7:5] 的 CPU 数）。
 unsafe fn detect_version() -> u8 {
-    let typer = mmio::read(GICD + GICD_TYPER);
+    // 非 QEMU 板已由 MADT 确认 v3；其 A3V/No1N 组合不必与 QEMU 相同。
+    if crate::alt_board() {
+        return 3;
+    }
+    let typer = mmio::read(dist_base() + GICD_TYPER);
     if typer & (0b11 << 24) == (0b11 << 24) {
         3
     } else {
@@ -159,9 +167,10 @@ unsafe fn detect_version() -> u8 {
     }
 }
 
-/// 当前核的 GICv3 redistributor 基址（`GICR_BASE + cpu * GICR_STRIDE`）。
+/// 当前核的 GICv3 redistributor 基址；另一板型走 EFI 单核入口。
 fn redist_base(cpu: usize) -> usize {
-    GICR + cpu * GICR_STRIDE
+    let base = if crate::alt_board() { crate::ALT_GICR_BASE } else { GICR_BASE };
+    KERNEL_VA_BASE + base + cpu * GICR_STRIDE
 }
 
 /// 初始化 GIC（GICv2/GICv3 双路）：distributor + CPU interface，启用 IRQ27。
@@ -202,17 +211,17 @@ unsafe fn init_v2() {
     set_config(IRQ_CNTV, 0b01);
 
     // 启用 IRQ27 + 开 distributor。
-    mmio::write(GICD + GICD_ISENABLER0, 1 << IRQ_CNTV);
+    mmio::write(dist_base() + GICD_ISENABLER0, 1 << IRQ_CNTV);
     // SGI_RESCHEDULE(1) 本核（CPU0）banked 使能（S-3a）：上方逐组 `ICENABLER<n>=!0`
     // 把 ID 0..31 全段禁了（含 SGI 0..15），收端必须逐核补——CPU0 此处、
     // 副核 secondary_main 起手（[`enable_sgi_this_core`]，banked 纪律同款）。
     // 单核相零漂移：只使能无发送者，面结构性不触发。
-    mmio::write(GICD + GICD_ISENABLER0, 1 << SGI_RESCHEDULE);
+    mmio::write(dist_base() + GICD_ISENABLER0, 1 << SGI_RESCHEDULE);
     // S-4 4-1：SGI_TLB_SHOOTDOWN(2) 本核（CPU0）banked 使能——收端必须逐核
     // 补（副核 secondary_main 起手同款）；单核相零漂移同上：只使能无发送者，
     // 面结构性不触发（发送计数 tlbshoot::TX 单核恒 0 = 等价镜实证项）。
-    mmio::write(GICD + GICD_ISENABLER0, 1 << SGI_TLB_SHOOTDOWN);
-    mmio::write(GICD + GICD_CTLR, 1);
+    mmio::write(dist_base() + GICD_ISENABLER0, 1 << SGI_TLB_SHOOTDOWN);
+    mmio::write(dist_base() + GICD_CTLR, 1);
 
     // ---- CPU interface：全优先级放行 + 开 ----
     mmio::write(GICC + GICC_PMR, prio_mask() as u32);
@@ -227,6 +236,9 @@ unsafe fn init_v3() {
     //    对它重算位宽仍闭环）。
     let banks = dist_sanitize();
     BANKS.store(banks as u8, Ordering::Relaxed);
+    if crate::alt_board() {
+        icc_sre_enable(); // EFI 不保证 ICC_SRE_EL1.SRE；先于 icc_pri_bits 的首次 ICC 访问。
+    }
     let bits = icc_pri_bits();
     let mask = prio_mask_of(bits);
     PRIO_BITS.store(bits as u8, Ordering::Relaxed);
@@ -235,7 +247,7 @@ unsafe fn init_v3() {
 
     // ② SPI 段全量置 Group 1（非安全）——GICv3 的 IGROUPR 是 32 位一组。
     for n in 0..banks {
-        mmio::write(GICD + GICD_IGROUPR + 4 * n, !0);
+        mmio::write(dist_base() + GICD_IGROUPR + 4 * n, !0);
     }
 
     // ③ CPU0 redistributor + CPU interface 系统寄存器。
@@ -243,7 +255,7 @@ unsafe fn init_v3() {
 
     // ④ 开 distributor：ARE_NS + EnableGrp1A + EnableGrp1（Linux 同款序）。
     mmio::write(
-        GICD + GICD_CTLR,
+        dist_base() + GICD_CTLR,
         GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_G1A | GICD_CTLR_ENABLE_G1,
     );
 
@@ -391,13 +403,13 @@ unsafe fn icc_sgi1r_write(v: u64) {
 /// # Safety
 /// MMIO 写（Device 映射区）；仅 [`init`] 调用——EL1、单核、DAIF 屏蔽窗。
 unsafe fn dist_sanitize() -> usize {
-    mmio::write(GICD + GICD_CTLR, 0);
-    let banks = banks_of(mmio::read(GICD + GICD_TYPER) & 0x1F);
+    mmio::write(dist_base() + GICD_CTLR, 0);
+    let banks = banks_of(mmio::read(dist_base() + GICD_TYPER) & 0x1F);
     for n in 0..banks {
         let off = 4 * n;
-        mmio::write(GICD + GICD_ICENABLER0 + off, !0); // 禁用该组 32 条
-        mmio::write(GICD + GICD_ICPENDR0 + off, !0); // 清 pending
-        mmio::write(GICD + GICD_ICACTIVER0 + off, !0); // 去活
+        mmio::write(dist_base() + GICD_ICENABLER0 + off, !0); // 禁用该组 32 条
+        mmio::write(dist_base() + GICD_ICPENDR0 + off, !0); // 清 pending
+        mmio::write(dist_base() + GICD_ICACTIVER0 + off, !0); // 去活
     }
     banks
 }
@@ -412,7 +424,7 @@ unsafe fn dist_sanitize() -> usize {
 /// MMIO 读写（Device 映射区）；仅 [`init`] 调用——`unused_intid` 须是无设备的
 /// SPI（最高一组的末位）。
 unsafe fn probe_prio_bits(unused_intid: usize) -> u32 {
-    let addr = GICD + GICD_IPRIORITYR + unused_intid;
+    let addr = dist_base() + GICD_IPRIORITYR + unused_intid;
     let saved = mmio::read_u8(addr);
     mmio::write_u8(addr, 0xFF);
     let readback = mmio::read_u8(addr);
@@ -427,7 +439,7 @@ pub fn verify() -> bool {
         // SAFETY: 只读 MMIO/系统寄存器，无副作用。
         unsafe {
             let dist =
-                mmio::read(GICD + GICD_CTLR) & (GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_G1A | GICD_CTLR_ENABLE_G1) != 0;
+                mmio::read(dist_base() + GICD_CTLR) & (GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_G1A | GICD_CTLR_ENABLE_G1) != 0;
             let rbase = redist_base(crate::smp::cpu_id());
             let waker = mmio::read(rbase + GICR_WAKER);
             let redist_ok = waker & GICR_WAKER_PROCESSOR_SLEEP == 0;
@@ -437,11 +449,11 @@ pub fn verify() -> bool {
     } else {
         // SAFETY: 只读 MMIO，无副作用。
         unsafe {
-            let en = mmio::read(GICD + GICD_ISENABLER0) & (1 << IRQ_CNTV) != 0;
-            let dist = mmio::read(GICD + GICD_CTLR) & 1 != 0;
+            let en = mmio::read(dist_base() + GICD_ISENABLER0) & (1 << IRQ_CNTV) != 0;
+            let dist = mmio::read(dist_base() + GICD_CTLR) & 1 != 0;
             let cpuif = mmio::read(GICC + GICC_CTLR) & 1 != 0;
             let pmr = mmio::read(GICC + GICC_PMR);
-            let prio = mmio::read_u8(GICD + GICD_IPRIORITYR + IRQ_CNTV);
+            let prio = mmio::read_u8(dist_base() + GICD_IPRIORITYR + IRQ_CNTV);
             let mask = prio_mask();
             en && dist && cpuif && pmr == mask as u32 && prio == (PRIO_CNTV & mask)
         }
@@ -509,11 +521,11 @@ pub fn end(irq_id: u32) {
 
 /// 写一个中断的优先级字节——与探测掩码 [`prio_mask`] 相与（未实现低位归零）。
 unsafe fn set_priority(irq: usize, prio: u8) {
-    mmio::write_u8(GICD + GICD_IPRIORITYR + irq, prio & prio_mask());
+    mmio::write_u8(dist_base() + GICD_IPRIORITYR + irq, prio & prio_mask());
 }
 
 unsafe fn set_target(irq: usize, target: u8) {
-    mmio::write_u8(GICD + GICD_ITARGETSR + irq, target);
+    mmio::write_u8(dist_base() + GICD_ITARGETSR + irq, target);
 }
 
 /// `cfg`：0b01=level、0b10=edge（见模块注释，定时器/PL011 均电平）。ICFGR 组
@@ -522,7 +534,7 @@ unsafe fn set_target(irq: usize, target: u8) {
 /// 与旧硬编码恒等）。
 unsafe fn set_config(irq: usize, cfg: u32) {
     let shift = 2 * (irq % 16);
-    let off = GICD + GICD_ICFGR + 4 * (irq / 16);
+    let off = dist_base() + GICD_ICFGR + 4 * (irq / 16);
     let mut v = mmio::read(off);
     v &= !(0b11u32 << shift);
     v |= (cfg & 0b11) << shift;
@@ -543,22 +555,22 @@ pub unsafe fn enable_spi(irq: usize, prio: u8, target: u8, cfg: u32) {
     if is_v3() {
         // GICv3：SPI 段路由走 64 位 `GICD_IROUTER`（Aff0 = 逻辑核号）。
         // target 语义沿用 v2 位图（bit0=CPU0），转成首个置位核号。
-        let group_off = GICD + GICD_IGROUPR + 4 * (irq / 32);
+        let group_off = dist_base() + GICD_IGROUPR + 4 * (irq / 32);
         let mut group = mmio::read(group_off);
         group |= 1u32 << (irq % 32);
         mmio::write(group_off, group);
         let target_cpu = target.trailing_zeros() as u64;
-        mmio::write_u64(GICD + GICD_IROUTER + 8 * irq, target_cpu);
-        mmio::write_u8(GICD + GICD_IPRIORITYR + irq, prio & prio_mask());
+        mmio::write_u64(dist_base() + GICD_IROUTER + 8 * irq, target_cpu);
+        mmio::write_u8(dist_base() + GICD_IPRIORITYR + irq, prio & prio_mask());
         set_config(irq, cfg);
-        mmio::write(GICD + GICD_ICPENDR0 + 4 * (irq / 32), 1 << (irq % 32));
-        mmio::write(GICD + GICD_ISENABLER0 + 4 * (irq / 32), 1 << (irq % 32));
+        mmio::write(dist_base() + GICD_ICPENDR0 + 4 * (irq / 32), 1 << (irq % 32));
+        mmio::write(dist_base() + GICD_ISENABLER0 + 4 * (irq / 32), 1 << (irq % 32));
     } else {
         set_priority(irq, prio);
         set_target(irq, target);
         set_config(irq, cfg);
-        mmio::write(GICD + GICD_ICPENDR0 + 4 * (irq / 32), 1 << (irq % 32));
-        mmio::write(GICD + GICD_ISENABLER0 + 4 * (irq / 32), 1 << (irq % 32));
+        mmio::write(dist_base() + GICD_ICPENDR0 + 4 * (irq / 32), 1 << (irq % 32));
+        mmio::write(dist_base() + GICD_ISENABLER0 + 4 * (irq / 32), 1 << (irq % 32));
     }
 }
 
@@ -591,8 +603,8 @@ pub unsafe fn enable_cntv_this_core() {
     } else {
         mmio::write(GICC + GICC_PMR, prio_mask() as u32);
         set_priority(IRQ_CNTV, PRIO_CNTV);
-        mmio::write(GICD + GICD_ICPENDR0, 1 << IRQ_CNTV); // 擦历史 pending
-        mmio::write(GICD + GICD_ISENABLER0, 1 << IRQ_CNTV);
+        mmio::write(dist_base() + GICD_ICPENDR0, 1 << IRQ_CNTV); // 擦历史 pending
+        mmio::write(dist_base() + GICD_ISENABLER0, 1 << IRQ_CNTV);
     }
 }
 
@@ -607,13 +619,13 @@ pub unsafe fn enable_cntv_this_core() {
 /// # Safety
 /// MMIO 写（Device 映射区）；仅 ktest 于 DAIF 屏蔽窗内对未使用的 SPI 调用。
 pub unsafe fn ktest_inject(irq: usize) {
-    KTEST_TARGET_SAVED.store(mmio::read_u8(GICD + GICD_ITARGETSR + irq), Ordering::Relaxed);
+    KTEST_TARGET_SAVED.store(mmio::read_u8(dist_base() + GICD_ITARGETSR + irq), Ordering::Relaxed);
     KTEST_TARGET_VALID.store(true, Ordering::Relaxed);
-    mmio::write_u8(GICD + GICD_ITARGETSR + irq, 0x01);
+    mmio::write_u8(dist_base() + GICD_ITARGETSR + irq, 0x01);
     let bit = 1u32 << (irq % 32);
-    mmio::write(GICD + GICD_ISENABLER0 + 4 * (irq / 32), bit);
-    mmio::write(GICD + GICD_ISPENDR0 + 4 * (irq / 32), bit);
-    mmio::write(GICD + GICD_ISACTIVER0 + 4 * (irq / 32), bit);
+    mmio::write(dist_base() + GICD_ISENABLER0 + 4 * (irq / 32), bit);
+    mmio::write(dist_base() + GICD_ISPENDR0 + 4 * (irq / 32), bit);
+    mmio::write(dist_base() + GICD_ISACTIVER0 + 4 * (irq / 32), bit);
 }
 
 /// ktest 注入复原：把 [`ktest_inject`] 改写的目标字节写回原值。
@@ -622,7 +634,7 @@ pub unsafe fn ktest_inject(irq: usize) {
 /// 同 [`ktest_inject`]。
 pub unsafe fn ktest_uninject(irq: usize) {
     if KTEST_TARGET_VALID.load(Ordering::Relaxed) {
-        mmio::write_u8(GICD + GICD_ITARGETSR + irq, KTEST_TARGET_SAVED.load(Ordering::Relaxed));
+        mmio::write_u8(dist_base() + GICD_ITARGETSR + irq, KTEST_TARGET_SAVED.load(Ordering::Relaxed));
         KTEST_TARGET_VALID.store(false, Ordering::Relaxed);
     }
 }
@@ -634,9 +646,9 @@ pub fn ktest_state(irq: usize) -> u8 {
     unsafe {
         let bit = 1u32 << (irq % 32);
         let off = 4 * (irq / 32);
-        let en = mmio::read(GICD + GICD_ISENABLER0 + off) & bit;
-        let pend = mmio::read(GICD + GICD_ISPENDR0 + off) & bit;
-        let act = mmio::read(GICD + GICD_ISACTIVER0 + off) & bit;
+        let en = mmio::read(dist_base() + GICD_ISENABLER0 + off) & bit;
+        let pend = mmio::read(dist_base() + GICD_ISPENDR0 + off) & bit;
+        let act = mmio::read(dist_base() + GICD_ISACTIVER0 + off) & bit;
         ((en != 0) as u8) | (((pend != 0) as u8) << 1) | (((act != 0) as u8) << 2)
     }
 }
@@ -710,7 +722,7 @@ pub unsafe fn send_sgi(id: u8, target: SgiTarget) {
     // 向 Device-nGnRnE 寄存器 GICD_SGIR 发射核间中断前必须插入 `dsb ishst`，确保此前写入
     // Normal Inner-Shareable 内存的队列/TLB 请求载荷对目标核 SGI 处理函数绝对可见。
     core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
-    mmio::write(GICD + GICD_SGIR, filter | list | (id as u32 & 0xf));
+    mmio::write(dist_base() + GICD_SGIR, filter | list | (id as u32 & 0xf));
 }
 
 /// 本核使能一个 SGI（S-3a）：INTID<32 的 ISENABLER0/IPRIORITYR **per-CPU
@@ -731,8 +743,8 @@ pub unsafe fn enable_sgi_this_core(id: u8) {
         mmio::write(rbase + GICR_ICPENDR0, 1 << (id & 0xf));
         mmio::write(rbase + GICR_ISENABLER0, 1 << (id & 0xf));
     } else {
-        mmio::write(GICD + GICD_ICPENDR0, 1 << (id & 0xf)); // 擦历史 pending
-        mmio::write(GICD + GICD_ISENABLER0, 1 << (id & 0xf));
+        mmio::write(dist_base() + GICD_ICPENDR0, 1 << (id & 0xf)); // 擦历史 pending
+        mmio::write(dist_base() + GICD_ISENABLER0, 1 << (id & 0xf));
     }
 }
 
@@ -749,7 +761,7 @@ pub fn sgi_pending_this_core(id: usize) -> bool {
         }
     } else {
         // SAFETY: 只读 MMIO（GICD ISPENDR0 本核 bank），无写面无副作用。
-        unsafe { mmio::read(GICD + GICD_ISPENDR0) & (1 << (id & 0xf)) != 0 }
+        unsafe { mmio::read(dist_base() + GICD_ISPENDR0) & (1 << (id & 0xf)) != 0 }
     }
 }
 

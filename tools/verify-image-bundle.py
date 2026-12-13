@@ -11,6 +11,9 @@ import re
 from image_arch import ARCHITECTURES, verify_image_arch
 
 FILES = frozenset({"berryos.img", "manifest.txt", "boot-serial.log", "build-record.json"})
+SHELL_FILES = frozenset({"berryos-shell.img", "berryos-cli.manifest.txt", "cli-boot-serial.log", "build-record.json"})
+SERIAL_LOG = {"full": "boot-serial.log", "shell": "cli-boot-serial.log"}
+RELEASE_SUMS = {"full": "SHA256SUMS-image.txt", "shell": "SHA256SUMS-shell.txt"}
 
 
 def file_at(directory, name):
@@ -29,7 +32,9 @@ def unique_fields(pairs):
     return fields
 
 
-def verify(directory, repository, commit, run_id, ref, event):
+def verify(directory, repository, commit, run_id, ref, event, variant="full", layout="artifact"):
+    wanted = SHELL_FILES if variant == "shell" else FILES
+    sums_name = RELEASE_SUMS[variant] if layout == "release" else "SHA256SUMS.txt"
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("expected repository must have the owner/name form")
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -37,12 +42,12 @@ def verify(directory, repository, commit, run_id, ref, event):
     if not re.fullmatch(r"[1-9][0-9]*", run_id):
         raise ValueError("expected run ID must be a positive decimal integer")
     sums = {}
-    for line in file_at(directory, "SHA256SUMS.txt").read_text(encoding="ascii").splitlines():
+    for line in file_at(directory, sums_name).read_text(encoding="ascii").splitlines():
         entry = re.fullmatch(r"([0-9a-f]{64}) [ *]([a-zA-Z0-9._-]+)", line)
-        if not entry or entry[2] not in FILES or entry[2] in sums:
+        if not entry or entry[2] not in wanted or entry[2] in sums:
             raise ValueError("unexpected, invalid, or duplicate checksum entry")
         sums[entry[2]] = entry[1]
-    if sums.keys() != FILES:
+    if sums.keys() != wanted:
         raise ValueError("checksum list does not cover the four expected files")
 
     for name, expected in sums.items():
@@ -70,13 +75,13 @@ def verify(directory, repository, commit, run_id, ref, event):
         raise ValueError("invalid branch ref or tag/version mismatch")
     if recorded_ref != ref or recorded_event != event:
         raise ValueError("build record does not match expected event/ref")
-    if file_at(directory, "boot-serial.log").stat().st_size == 0:
+    if file_at(directory, SERIAL_LOG[variant]).stat().st_size == 0:
         raise ValueError("boot serial log is empty")
     return record
 
 
-def verify_boot_version(directory, version):
-    with file_at(directory, "boot-serial.log").open("rb") as stream:
+def verify_boot_version(directory, version, variant="full"):
+    with file_at(directory, SERIAL_LOG[variant]).open("rb") as stream:
         for line in stream:
             _, marker, tail = line.partition(b"BerryOS boot ")
             if not marker:
@@ -87,6 +92,19 @@ def verify_boot_version(directory, version):
             break
         else:
             raise ValueError("boot serial log has no BerryOS boot banner")
+        if variant == "shell":
+            stage = 0
+            for line in stream:
+                if b"BerryOS boot " in line:
+                    break  # Do not stitch the command result across boots.
+                line = line.rstrip(b"\r\n")
+                if stage == 0 and b"bsh>" in line:
+                    stage = 1
+                elif stage == 1 and line == b"guifbd not found":
+                    stage = 2
+                elif stage == 2 and line == b"cli-efi-ok":
+                    return
+            raise ValueError("Shell log has no complete CLI EFI command evidence")
 
 
 def main():
@@ -97,17 +115,26 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--ref", default="refs/heads/main")
     parser.add_argument("--event", choices=("push", "workflow_dispatch"), default="push")
+    parser.add_argument("--variant", choices=("full", "shell"), default="full")
+    parser.add_argument("--layout", choices=("artifact", "release"), default="artifact")
     parser.add_argument("--require-boot-version", action="store_true",
                         help="require the first serial boot banner to report the recorded version")
     parser.add_argument("--require-arch", choices=tuple(ARCHITECTURES),
                         help="check machine headers of the on-disk EFI loader, kernel and Shell")
+    parser.add_argument("--require-variant-stamp", action="store_true",
+                        help="with --require-arch, verify the direct-boot release variant in the rootfs")
     args = parser.parse_args()
+    if args.require_variant_stamp and not args.require_arch:
+        parser.error("--require-variant-stamp requires --require-arch")
     try:
-        record = verify(args.directory, args.repository, args.commit, args.run_id, args.ref, args.event)
-        if args.require_boot_version:
-            verify_boot_version(args.directory, record["version"])
+        record = verify(args.directory, args.repository, args.commit, args.run_id, args.ref, args.event,
+                        args.variant, args.layout)
+        if args.require_boot_version or args.variant == "shell":
+            verify_boot_version(args.directory, record["version"], args.variant)
         if args.require_arch:
-            verify_image_arch(file_at(args.directory, "berryos.img"), args.require_arch)
+            image = "berryos-shell.img" if args.variant == "shell" else "berryos.img"
+            verify_image_arch(file_at(args.directory, image), args.require_arch,
+                              args.variant if args.require_variant_stamp else None)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"image bundle verification failed: {exc}\n")
     print(json.dumps(record, sort_keys=True))

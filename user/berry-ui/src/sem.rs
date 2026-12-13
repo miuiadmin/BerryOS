@@ -174,6 +174,11 @@ pub fn encode_a11y_region(out: &mut [u8], region: &A11yRegion) -> Option<usize> 
         return None;
     }
     let m = out.get_mut(..A11Y_REGION_LEN)?;
+    write_a11y_region(m, region);
+    Some(A11Y_REGION_LEN)
+}
+
+fn write_a11y_region(m: &mut [u8], region: &A11yRegion) {
     put32(m, 0, region.node_id);
     put32(m, 4, region.parent_id);
     put16(m, 8, region.x);
@@ -187,7 +192,25 @@ pub fn encode_a11y_region(out: &mut [u8], region: &A11yRegion) -> Option<usize> 
     let len = usize::from(region.label_len);
     m[20..20 + len].copy_from_slice(&region.label[..len]);
     m[20 + len..].fill(0);
-    Some(A11Y_REGION_LEN)
+}
+
+/// Error from building a complete, on-demand P0 snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotError {
+    Capacity { records: usize, bytes: usize },
+    Projection(crate::UiError),
+    InvalidRecord,
+}
+
+pub(crate) fn encode_snapshot(out: &mut [u8], records: &[A11yRegion]) -> Option<usize> {
+    let bytes = records.len().checked_mul(A11Y_REGION_LEN)?;
+    if out.len() < bytes || !records.iter().all(a11y_region_valid) {
+        return None;
+    }
+    for (dst, record) in out[..bytes].chunks_exact_mut(A11Y_REGION_LEN).zip(records) {
+        write_a11y_region(dst, record);
+    }
+    Some(bytes)
 }
 
 pub fn parse_a11y_region(buf: &[u8]) -> Option<A11yRegion> {

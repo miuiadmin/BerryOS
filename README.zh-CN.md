@@ -23,6 +23,26 @@ BerryOS 想回答一个问题：从腕上设备到桌面电脑，能否用同一
 - **x86_64** 已有最小启动移植，功能覆盖低于 ARM64。
 - **实体设备**仍是移植方向。模拟器已实现的功能，不等于某款手表、手机或电脑已适配。
 
+## 启动镜像
+
+BerryOS **按来宾架构与系统形态发布通用 raw `.img` 原盘**，不按虚拟化软件分别打包。[Release 工作流](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml)在 QEMU／AAVMF EFI 实靴两种 AArch64 镜像，并在 QEMU／OVMF 实靴 x86_64 EFI 诊断盘：
+
+| 来宾架构 | raw 原盘 | 已验启动行为 |
+| --- | --- | --- |
+| AArch64（ARM64） | `berryos.img` — 完整版 | EFI 引导冒烟；镜像含 GUI 组件 |
+| AArch64（ARM64） | `berryos-shell.img` — 纯 Shell | EFI 直接进入串口 `bsh`；CI 执行命令并检查 GUI 组件缺席 |
+| x86_64 | `berryos-x86_64.img` — EFI bring-up 盘 | OVMF 经商品 UEFI 固件自举 `berrydump` 诊断链（串口上报 q35 设备事实）；x86_64 产品 shell 是 x86 EFI 线的在途收敛目标 |
+
+从 [Release 页](https://github.com/miuiadmin/BerryOS/releases)下载；`main` 的 `berryos-image`、历史产物键 `berryos-shell-vm` 与 `berryos-x86-vm` 也保留原盘和回执。已发布标签附件保留原样。
+
+在源码树运行 `just image-gpt`，可在 `out/gpt/` 一次生成两张 ARM64 原盘。两者共用内核和 BerryBoot，使用 GPT、FAT32 EFI 系统分区和 512 字节逻辑扇区。Shell 版由根卷中的 `etc/berry-variant` 选择交互模式，无需在宿主设置 `noktest` 或 `demo-face`。`just smoke-gpt` 在 AAVMF 上检查两种 Shell 拓扑和完整版。早期标签仍使用各自原有的盘格式。
+
+Parallels Desktop 27（Apple Silicon，单核、1 GiB）已用 beta.4 发布版 Shell 盘实测：窗口显示真实 `bsh>`，通过双向串口执行命令。该标签不含窗口 USB 键盘驱动。该结果不代表桌面支持，也不代表其他虚拟机已通过验收。
+
+不同虚拟机使用同一来宾架构的原盘。若某工具要求另一种容器，可用 `just export-vm-images <image.img>` 在本地转换；转换不改变来宾架构，也不是启动兼容证明。VMware、VirtualBox 要分别从同一来宾构建启动，在窗口直接看到 `bsh>`、用键盘执行命令并见到结果；串口注入不算通过。
+
+**窗口键盘测试（beta.4 之后的源码构建）：** 在已适配的 ARM64 ACPI 硬件布局上，Shell 可通过直连 USB HID 启动键盘和线性 GOP 控制台交互。在 Apple Silicon 安装 Parallels Desktop 27 及其命令行工具后，运行 `just image-gpt`，再执行 `python3 tools/smoke-arm64-window.py out/gpt/berryos-shell.img`。脚本新建单核、1 GiB 的临时虚拟机，核对原盘摘要，经虚拟键盘键入命令，串口只输出到文件。加 `--no-serial` 只抓屏，需人工确认。驱动当前只覆盖实测 PCI 控制器上直连的一个启动键盘，不涵盖任意 USB 控制器或集线器。已发布的 beta.4 原盘早于该驱动。
+
 ## 快速上手
 
 ARM64 / QEMU 路径需要 Git、`just`、`qemu-system-aarch64`、Python 3.11 或更新版本，以及通过 `rustup` 管理的 Rust。macOS 使用 Homebrew 时，可以用 `brew install qemu just python bash` 安装 QEMU、`just` 和 Python；配方优先使用 Homebrew 的 bash 5，而不是系统自带的 bash 3.2。Rust 版本由 [`rust-toolchain.toml`](rust-toolchain.toml) 固定。

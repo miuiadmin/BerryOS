@@ -31,14 +31,34 @@ def efi_machine(data, machine, name):
         raise ValueError(f"{name}: expected a PE32+ EFI application")
 
 
-def verify_image_arch(image, arch):
+def verify_variant(entries, variant):
+    """Check the direct-boot ABI; never infer Shell mode from missing programs."""
+    stamps = [(mode, body) for name, mode, body in entries if name == b"etc/berry-variant"]
+    if variant == "full":
+        if stamps:
+            raise ValueError("full image: unexpected etc/berry-variant")
+    elif variant == "shell":
+        if (len(stamps) != 1 or stamps[0][0] & 0o170000 != 0o100000
+                or stamps[0][1] != b"shell\n"):
+            raise ValueError("Shell image: expected a unique regular etc/berry-variant with shell LF")
+        desktop = {b"bin/berry-launcher", b"bin/guifbd", b"bin/gui-wmd", b"bin/gui-inputd"}
+        for name, _, _ in entries:
+            if name in desktop:
+                raise ValueError(f"Shell image: unexpected desktop entry {name.decode()}")
+    else:
+        raise ValueError(f"unknown image variant: {variant}")
+
+
+def verify_image_arch(image, arch, variant=None):
     efi, coff, elf = ARCHITECTURES[arch]
     try:
         files = fat_files(image, (efi, "/KERNEL.ELF", "/INITRD.BIN"))
         efi_machine(files[efi], coff, efi)
         elf_machine(files["/KERNEL.ELF"], elf, "/KERNEL.ELF")
-        shells = [(mode, body) for name, mode, body in _cpio_entries_typed(files["/INITRD.BIN"])
-                  if name == b"bin/bsh"]
+        entries = _cpio_entries_typed(files["/INITRD.BIN"])
+        if variant is not None:
+            verify_variant(entries, variant)
+        shells = [(mode, body) for name, mode, body in entries if name == b"bin/bsh"]
     except (LedgerError, Reject) as exc:
         raise ValueError(f"{arch} image structure: {exc}") from exc
     if len(shells) != 1 or shells[0][0] & 0o170000 != 0o100000 or not shells[0][0] & 0o111:

@@ -38,11 +38,18 @@ arch/aarch64/src/uart.rs::UART1_NOTIFY	arch
 arch/aarch64/src/uart.rs::UART1_RING	arch
 arch/x86_64/src/main.rs::CTX_A	boot
 arch/x86_64/src/main.rs::CTX_B	boot
+arch/x86_64/src/main.rs::EFI_PROBE_BSS	boot
+arch/x86_64/src/main.rs::EFI_PROBE_DATA	boot
 arch/x86_64/src/main.rs::IDT	boot
 arch/x86_64/src/main.rs::MAIN_CTX	boot
 arch/x86_64/src/main.rs::STACK_A	boot
 arch/x86_64/src/main.rs::STACK_B	boot
 arch/x86_64/src/main.rs::TSS	boot
+arch/x86_64/src/main.rs::efi_gop_pd	boot
+arch/x86_64/src/main.rs::efi_user_pt	boot
+arch/x86_64/src/main.rs::pd	boot
+arch/x86_64/src/main.rs::pdpt	boot
+arch/x86_64/src/main.rs::pml4	boot
 kernel/src/aspace.rs::ASIDS	page-table
 kernel/src/dpg.rs::SUPPLY_BUF	other
 kernel/src/handle.rs::ORPHANS	other
@@ -73,6 +80,7 @@ kernel/src/syscall.rs::RING_SNAP_STAGE	boot
 kernel/src/syscall.rs::RING_SNAP_STAGE_V2	boot
 kernel/src/syscall.rs::WSRC_SNAP_STAGE	boot
 kernel/src/telemetry.rs::PRESSURE_OUTLET	telemetry
+kernel/src/usb_console.rs::DMA	arch
 kernel/src/vdso.rs::VDSO_VMO	other
 kernel/src/vmar.rs::PT_DEAD_TREES	page-table
 sched/src/band.rs::BANDS	scheduler
