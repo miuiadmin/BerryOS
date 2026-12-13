@@ -120,6 +120,14 @@ const TCR_EL1: u64 = (25 << 0) // T0SZ
 /// 真正的 PAN 硬化（EL1 访用户面前 `msr pan` 显式开关）留 v2 安全批。
 const SCTLR_ENABLE: u64 = (1 << 0) | (1 << 2) | (1 << 12) | (1 << 23);
 
+/// 只由低半建表器调用，逐个写入标量描述符，避免引用高半常量池。
+#[inline(always)]
+unsafe fn map_boot_device(l2: *mut L2Table, addr: usize) {
+    let pa = addr & !(TWO_MB - 1);
+    let idx = (pa >> 21) & L2_INDEX_MASK;
+    (&raw mut (*l2).0[idx]).write_volatile(block_descriptor_xn(pa, ATTR_DEVICE, SH_NONE));
+}
+
 /// 建表 + 编程系统寄存器 + 开 MMU。
 ///
 /// 2b-1 起由 boot asm 在开 MMU 前后直接 `bl` 调用（顺序固定：先本函数后
@@ -130,7 +138,7 @@ const SCTLR_ENABLE: u64 = (1 << 0) | (1 << 2) | (1 << 12) | (1 << 23);
 /// 本函数与所调 paging 辅助全部落 `.text.boot` / 表落 `.bss.boot`（低半）。
 #[no_mangle]
 #[link_section = ".text.boot"]
-pub unsafe extern "C" fn build_boot_pt() {
+pub unsafe extern "C" fn build_boot_pt(alt: usize) {
     // `&raw mut`：取静态裸指针，避开 `static_mut_refs` 借用告警（G0 单访问点）。
     let l1 = &raw mut BOOT_L1;
     let l2_low = &raw mut BOOT_L2_LOW;
@@ -140,31 +148,27 @@ pub unsafe extern "C" fn build_boot_pt() {
     (&raw mut (*l1).0[0]).write_volatile(table_descriptor(l2_low as usize));
     (&raw mut (*l1).0[1]).write_volatile(table_descriptor(l2_ram as usize));
 
-    // 低区 L2：映 UART、GIC 所在的 2MiB 块为 Device（identity）。
-    // F0-4 调和刀：VirtIO-MMIO 窗块（0x0A00_0000）同入 Device 直映——
-    // `reset_virtio_mmio_window` 经高半 KERNEL_VA_BASE+pa 直访槽寄存器，
-    // 无此块则 MMIO VMO Drop 即 fatal D-abort（overhaul KERNEL_L2_LOW 同款）。
-    let dev_blocks = [
-        UART0_BASE & !(TWO_MB - 1),
-        GICD_BASE & !(TWO_MB - 1),
-        VIRTIO_MMIO0_PA & !(TWO_MB - 1),
-    ];
-    for pa in dev_blocks {
-        let idx = (pa >> 21) & L2_INDEX_MASK;
-        (&raw mut (*l2_low).0[idx]).write_volatile(block_descriptor_xn(pa, ATTR_DEVICE, SH_NONE));
-    }
-
-    // GICv3 redistributor 整窗（QEMU `virt` `dumpdtb`：0x080A_0000 + 0xF6_0000
-    // = 0x0900_0000）——16 核槽距 0x20000 全落在 [0x0800_0000, 0x0900_0000)
-    // 的 8 个 2MiB Device 块内。首块与 GICD 块重合（同描述符幂等覆写），
-    // 后 7 块是 GICv3 专属新增——GICv2 机型写同值无副作用（该区域本就保留）。
-    let gicr_lo = GICR_BASE & !(TWO_MB - 1);
-    let gicr_hi = (GICR_BASE + GICR_SIZE + TWO_MB - 1) & !(TWO_MB - 1);
-    let mut pa = gicr_lo;
-    while pa < gicr_hi {
-        let idx = (pa >> 21) & L2_INDEX_MASK;
-        (&raw mut (*l2_low).0[idx]).write_volatile(block_descriptor_xn(pa, ATTR_DEVICE, SH_NONE));
-        pa += TWO_MB;
+    // 低区 L2：仅映射本板设备。板型由 x0 传入，低半代码不取高半静态量。
+    if alt != 0 {
+        // PL011 与 GICD 同在 0x0200_0000 块；EFI 单核只需首个 GICR 的 RD 和 SGI 帧。
+        map_boot_device(l2_low, crate::ALT_UART0_BASE);
+        map_boot_device(l2_low, crate::ALT_GICD_BASE);
+        map_boot_device(l2_low, crate::ALT_GICR_BASE);
+        // Device mapping only. The consumer also checks the actual GOP address,
+        // pitch, pixel format and extent supplied by the firmware before writing.
+        map_boot_device(l2_low, crate::ALT_GOP_BASE);
+        map_boot_device(l2_low, crate::ALT_GOP_BASE + TWO_MB);
+    } else {
+        map_boot_device(l2_low, UART0_BASE);
+        map_boot_device(l2_low, GICD_BASE);
+        // VirtIO-MMIO：reset_virtio_mmio_window 在 VMO Drop 时通过高半直映访问。
+        map_boot_device(l2_low, VIRTIO_MMIO0_PA);
+        // QEMU virt：GICR 整窗 [0x080A_0000, 0x0900_0000)，首块与 GICD 重合。
+        let mut pa = GICR_BASE & !(TWO_MB - 1);
+        while pa < GICR_BASE + GICR_SIZE {
+            map_boot_device(l2_low, pa);
+            pa += TWO_MB;
+        }
     }
 
     // RAM L2：[RAM_BASE, RAM_TOP) 逐 2MiB Normal 块（identity）。
@@ -231,13 +235,11 @@ pub(crate) fn kva_alias_probe() -> bool {
     let va = (&raw const PROBE_MAGIC) as usize;
     // SAFETY: 只读自身静态量（Normal 直映），读无副作用。
     let ram_ok = unsafe { (va as *const u64).read_volatile() } == PROBE_MAGIC;
-    // 版本判定走 GICD_TYPER（两版都在 0x004，读安全）：
-    // GICv3 QEMU 机型 bits[25:24] 恒 0b11；GICv2 恒 0。
-    // SAFETY: 只读外设 ID 寄存器（高半 Device 块；翻译坏则异常挂死，即失败信号）。
-    let typer = unsafe { crate::mmio::read(KERNEL_VA_BASE + GICD_BASE + 0x004) };
-    let is_v3 = typer & (0b11 << 24) == (0b11 << 24);
+    // GIC 初始化已按板型确定版本，复用同一判定与基址，不再探测另一块板的地址。
+    let is_v3 = crate::gic::is_v3();
     let pidr2_off = if is_v3 { 0x0FFE8 } else { 0x0FE8 };
-    let pidr2 = unsafe { crate::mmio::read(KERNEL_VA_BASE + GICD_BASE + pidr2_off) };
+    // SAFETY: GICD 在本板的高半 Device 块内，PIDR2 是只读 ID 寄存器。
+    let pidr2 = unsafe { crate::mmio::read(crate::gic::dist_base() + pidr2_off) };
     // PIDR2 bits[7:4] = 架构修订号（GICv2 = 0b0010、GICv3 = 0b0011）。
     let want_rev = if is_v3 { 0b0011 } else { 0b0010 };
     let gic_ok = (pidr2 >> 4) & 0xf == want_rev;
@@ -801,6 +803,9 @@ pub(crate) fn cache_poc_clean_invalidate(kva: usize, len: usize) {
 /// `0x200` 对齐传输槽：若 `MagicValue == 0x74726976`（`"virt"`）、`DeviceID != 0` 且当前 `Status != 0`，
 /// 立即经 `KERNEL_VA_BASE` Device-nGnRnE 高半直映写 `Status = 0` 并 `dsb sy`，切断崩溃驱动遗留的异步 DMA。
 pub(crate) fn reset_virtio_mmio_window(pa_base: usize, size: usize) {
+    if crate::alt_board() {
+        return; // 未映射 QEMU 的 virtio-mmio 窗，禁探槽。
+    }
     const SLOT_STRIDE: usize = 0x200;
     const VIRTIO_MAGIC: u32 = 0x7472_6976;
     const OFF_DEVICE_ID: usize = 0x008;
