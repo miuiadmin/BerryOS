@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "berry-telface"
-version = "0.2.1-beta.5"
+version = "0.2.1-beta.6"
 
 [[package]]
 name = "berry-vdsoface"
