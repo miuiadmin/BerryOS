@@ -8,5 +8,6 @@ BerryOS 官方应用开发套件（L4 门面层）：将 `crt0` 锚点、安全�
 - 双特性形态：默认启用 `ui` 特性（含 `AppWindow`、`WindowMetrics`、`SizeClass` 与 `ui`）；无界面/后台应用可使用 `default-features = false` 零图形开销接入 `app_entry!`、`Storage` 与 `lifecycle`；
 - `WindowMetrics` & `SizeClass`: 按运行时窗口逻辑宽度与五形态（`ServerHeadless` / `Watch` / `Phone` / `Tablet` / `Desktop`）计算响应式断点与预算策略；
 - `Storage`：`read_all` 在字节预算内读到协议终态（`more=false`）。后续分片失败时丢弃已读前缀；即使字节数恰好达到预算，仍须核对终态。并发更新下没有一致性快照保证。`$appdata` 由文件服务按端点绑定到应用私有 RAM 子树，不跨开机持久化；SDK 预检路径不授予访问权；
+  - `Storage::available()` 用于受信应用的 `[rootfs VMO, fs, …]` 交付布局。首槽必须是非空、可读的 VMO，次槽非零。无文件授权的 GUI 即使交付了 WM 占位别名也返回 `false`，有效路径的读写及查询返回 `NotGranted`，不发送文件 RPC。每笔操作重新判别，分片读只判一次。它不认证对端身份、不发授权，也不适用于启动器的专用 `[wm, fs, …]` 布局。
 - `AppWindow`: 托管 `berry-appwin` 建窗、安全区（`safe_insets`）、系统栏墨色与 `UiMain` 接入；
 - `ui`：再导出 `berry_ui::sdk` 冻结公开 API。`tools/mkbui.py` 离线校验 BUI1 视图数据，`berryctl caps/forms` 查询能力与形态。离线校验与调试路由不表示应用已在线重载视图。
