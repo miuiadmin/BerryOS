@@ -11,4 +11,4 @@ dependencies = [
 
 [[package]]
 name = "berry-intface"
-version = "0.2.1-beta.3"
+version = "0.2.1-beta.4"
