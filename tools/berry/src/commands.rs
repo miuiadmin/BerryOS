@@ -403,6 +403,13 @@ pub fn shell(args: ShellArgs) -> Result<()> {
     crate::window::run(args, vnc)
 }
 
+/// Send on the already validated connection. Coordinate policy belongs to the caller.
+pub(crate) fn send_tap(vnc: &mut VncInput, x: u16, y: u16) -> Result<()> {
+    vnc.pointer(x, y, 1)?;
+    std::thread::sleep(Duration::from_millis(40));
+    vnc.pointer(x, y, 0)
+}
+
 pub fn input(args: InputArgs) -> Result<()> {
     let run = find_run(args.run.as_deref())?;
     let endpoint = vnc_endpoint(&run)?;
@@ -428,9 +435,7 @@ pub fn input(args: InputArgs) -> Result<()> {
         }
         InputAction::Tap(x, y) => {
             let (x, y) = clamp(x, y);
-            vnc.pointer(x, y, 1)?;
-            std::thread::sleep(Duration::from_millis(40));
-            vnc.pointer(x, y, 0)?;
+            send_tap(&mut vnc, x, y)?;
         }
         InputAction::Swipe { x1, y1, x2, y2, ms } => {
             let (x1, y1) = clamp(x1, y1);
@@ -3324,20 +3329,18 @@ pub(crate) fn vnc_endpoint(run: &Path) -> Result<Endpoint> {
         if p.exists() {
             return Ok(Endpoint::Unix(p));
         }
-        let port = std::fs::read_to_string(run.join("vnc.port")).ok();
-        if let Some(port) = port {
-            return Ok(Endpoint::Tcp(format!("127.0.0.1:{}", port.trim())));
-        }
     }
-    #[cfg(not(unix))]
-    {
-        let port = std::fs::read_to_string(run.join("vnc.port"))?;
-        return Ok(Endpoint::Tcp(format!("127.0.0.1:{}", port.trim())));
+    let path = run.join("vnc.port");
+    #[cfg(unix)]
+    if !path.exists() {
+        return Err(BerryError::env(format!("no VNC endpoint in {}", run.display())));
     }
-    Err(BerryError::env(format!(
-        "no VNC endpoint in {}",
-        run.display()
-    )))
+    let bytes = crate::bounded_file::read(&path, 64, "VNC port")?;
+    let port = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.trim().parse::<std::num::NonZeroU16>().ok())
+        .ok_or_else(|| BerryError::protocol("invalid VNC port"))?;
+    Ok(Endpoint::Tcp(format!("127.0.0.1:{port}")))
 }
 
 fn endpoints(run: &RunDir) -> (Endpoint, Endpoint) {

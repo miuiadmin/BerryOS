@@ -2500,6 +2500,15 @@ test-host: check-contributor-links
     # 沙箱：G-ver-3 对拍绿/不匹配红点名/无 version 红/git_ident 缺席红/
     # 段作用域防串号/零 tag 豁免/非 git 豁免）。发版门形态改坏可被咬合。
     {{BASH}} tools/ver-check.sh --selftest
+    # W1 接线（同族·构建标识轨 2026-12-14 修订）：build-ident-check 构建标识
+    # 一致性回归——隔离临时 git repo（git init 本地仓零远端、零真仓写、零
+    # 真仓打标）：同提交增删/挪本地临时测试标签三方 ident 不变（describe
+    # 形 tag 可见性撞形——Beta 5 同提交 main/tag 两盘 .berryver 互斥的实弹
+    # 复现）、tracked dirty 区分且退场、kernel/build.rs × tools/mkcpio.py ×
+    # tools/mkcpio（Rust）三方同判定 + py/rs 全串恒等、nogit 降级/拒面。
+    # 三方全跑真实产链代码（build.rs rustc 单独编译真件零内核构建）。
+    # 改任一 git_ident 实现或 mkcpio 烙印面必跑。
+    python3 tools/build-ident-check.py --selftest
     # W1 接线（同族·G1 刀 4 密封构建包装器）：reproducible_build.sh——
     # SOURCE_DATE_EPOCH/路径 remap（RUSTFLAGS 与 CFLAGS 两组）/离线/umask/
     # TZ/LC_ALL + git 缺席回退 epoch 0 + just 目标透传，此前零自检（密封面

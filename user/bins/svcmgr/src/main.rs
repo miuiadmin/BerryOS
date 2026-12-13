@@ -99,7 +99,7 @@ use berry_exec::{
     VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_STRIDE, VIRTIO_MMIO_VA,
 };
 // P6 A-4：vblk 块设备服务消费自验（BLKD ok）的协议面。
-use berry_blkproto::{encode_request, parse_reply, OP_READ, OP_WRITE, SECTOR_SZ, ST_OK};
+use berry_blkproto::{encode_request, OP_READ, OP_WRITE, SECTOR_SZ, ST_OK};
 // P6 A-8c：vnet 网络服务消费自验（DNS ok）的协议面。
 use berry_netdproto as ndp;
 // app-0 a-2：.bap manifest v0 解析面（纯函数 crate，host 23 测同源）。
@@ -3227,8 +3227,8 @@ static mut VER_WIN: [u8; VER_WIN_LEN] = [0; VER_WIN_LEN];
 const VER_BVER_LEN: usize = 160;
 static mut VER_BVER_WIN: [u8; VER_BVER_LEN] = [0; VER_BVER_LEN];
 /// VER eco 行窗（mix 形最坏 = 双 ident + 双 lvl/semver 片段；256B 内现实
-/// ident（describe ~25B）全宽容纳，理论极长 ident 截断——宁截断不炸机，
-/// eco_note 同款）。
+/// ident（HEAD 固定前 12 位形 ~18B，历史 describe 形 ~25B）全宽容纳，
+/// 理论极长 ident 截断——宁截断不炸机，eco_note 同款）。
 const VER_LINE_LEN: usize = 256;
 static mut VER_LINE_WIN: [u8; VER_LINE_LEN] = [0; VER_LINE_LEN];
 
@@ -6341,10 +6341,7 @@ fn blk_probe_stage(blk: Handle, vmo: Handle) -> Result<(), &'static [u8]> {
     if berry_vmo_write(vmo, inv.as_ptr(), 0, SECTOR_SZ) != 0 {
         return Err(b"blkd stage");
     }
-    match blk_rpc(blk, OP_READ, BLKD_PROBE_LBA, vmo) {
-        Ok(ST_OK) => {}
-        _ => return Err(b"blkd read"),
-    }
+    svcmgr::block_probe::probe_reply(blk_rpc(blk, OP_READ, BLKD_PROBE_LBA, vmo))?;
     let mut got = [0xA5u8; SECTOR_SZ];
     if berry_vmo_read(vmo, got.as_mut_ptr(), 0, SECTOR_SZ) != 0 {
         return Err(b"blkd verify");
@@ -6359,15 +6356,16 @@ fn blk_probe_stage(blk: Handle, vmo: Handle) -> Result<(), &'static [u8]> {
 /// send（EBUSY → wait WRITABLE 重试；take 只发生在成功路径——EBUSY 时别名
 /// 未被取走，可原值重发）→ 60s 应答帽 wait READABLE → recv 恰 1B 解析。
 /// 应答帽超时/错码 → Err（请求可能仍在途，**不重发**——重发 = 重复写）。
-fn blk_rpc(h: Handle, op: u8, sector: u64, vmo: Handle) -> Result<u8, ()> {
+fn blk_rpc(h: Handle, op: u8, sector: u64, vmo: Handle) -> Result<u8, svcmgr::block_probe::RpcFailure> {
+    use svcmgr::block_probe::{reply_wait, RpcFailure};
     let mut req = [0u8; 16];
     let n = match encode_request(&mut req, op, sector) {
         Some(n) => n,
-        None => return Err(()),
+        None => return Err(RpcFailure::Transport),
     };
     let mut dup = 0 as Handle;
     if berry_handle_duplicate(vmo, RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER, &mut dup) != 0 {
-        return Err(());
+        return Err(RpcFailure::Transport);
     }
     let hs = [dup];
     let start = now(); // 进环时刻：满队等待的总帽锚点（busy_wait）
@@ -6379,7 +6377,7 @@ fn blk_rpc(h: Handle, op: u8, sector: u64, vmo: Handle) -> Result<u8, ()> {
         if s != BERRY_ERR_BUSY {
             // 非 EBUSY 失败：别名未被 take——显式回收防表槽泄漏。
             let _ = berry_handle_close(dup);
-            return Err(());
+            return Err(RpcFailure::Transport);
         }
         if !busy_wait(h, start) {
             wtdie(h, SIGNAL_WRITABLE, BERRY_ERR_TIMEDOUT);
@@ -6388,16 +6386,14 @@ fn blk_rpc(h: Handle, op: u8, sector: u64, vmo: Handle) -> Result<u8, ()> {
     // 应答帽 60s（vblk 启动自验在服务循环前——boot 在途可达数秒；普通
     // wait 是 10s，这里宽帽）。
     let mut obs = 0u64;
-    if berry_object_wait_one(h, SIGNAL_READABLE, now() + BLKD_REPLY_CAP, &mut obs) != 0 {
-        return Err(());
-    }
+    reply_wait(berry_object_wait_one(h, SIGNAL_READABLE, now() + BLKD_REPLY_CAP, &mut obs))?;
     let mut rep = [0u8; 8];
     let mut nb = rep.len();
     let mut nh = 0usize;
     if berry_channel_recv(h, rep.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh) != 0 {
-        return Err(());
+        return Err(RpcFailure::Transport);
     }
-    parse_reply(&rep[..nb]).ok_or(())
+    svcmgr::block_probe::decode_reply(&rep, nb)
 }
 
 /// wm 订阅代发 RPC（wm 订阅私有通道刀——blk_rpc 先例形态）：4B
