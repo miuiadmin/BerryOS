@@ -2610,6 +2610,11 @@ test-host: check-contributor-links
     python3 tools/sdk_ledger.py --check
     python3 tools/sdk_ledger.py --selftest
     python3 tools/design_ledger.py --selftest
+    # 多平台镜像导出件自检（VMware/VirtualBox/QEMU 磁盘格式 + VM 模板）：
+    # 合成小盘端到端导出三格式，转回 raw 与源盘逐字节等（容器无损），
+    # vmx 键面与 ovf 结构核验。改 tools/export_vm_images.sh 必跑。
+    # 环境面：qemu-img（hosted-ci-setup 的 qemu 配方自带；本地 brew qemu）。
+    bash tools/export_vm_images.sh --selftest
     # 显示适配与设计令牌底座第三步接线：设计令牌对拍门自检——tools/design_tokens.toml
     # 与生成件 user/berry-ui/src/tokens.rs 的对拍（--check 挂 CI 重道账本步）此前零
     # 自检。四腿（解析出件与确定性渲染 / 四类 schema 拒：别名、行高、层级单调、
@@ -3170,6 +3175,14 @@ image-cli: build build-boot build-user-cli
         --initrd rootfs-cli.cpio \
         --size-mib 64 \
         --manifest-name berryos-cli.manifest.txt
+
+# 多平台镜像导出：把整盘镜像（缺省纯 shell 的 berryos-cli.img）转成
+# VMware（vmdk + vmx）/VirtualBox（ovf + vdi 复用 vmdk）/QEMU（qcow2）
+# 三家可直接消费的形态，附 SHA256SUMS。转换零语义漂移（转回 raw 逐字节
+# 等，自检腿已证）；.vmx/.ovf 为引导性模板——VMware/VirtualBox 的设备面
+# 与 QEMU virt 不同，内核设备适配在路线图上（见 README 支持层级表）。
+export-vm-images image="out/berryos-cli.img" name="berryos-shell":
+    {{BASH}} tools/export_vm_images.sh "{{image}}" "out/vm" "{{name}}"
 
 # v4 设备分级 P0-2：产品配方单口（三层解析 → resolved-plan.json）。
 # products/<id>/product.toml × profiles/t<N>.toml × boards/<板>/board.toml

@@ -476,6 +476,38 @@ const TEXT_ARENA_BYTES: usize = 256 * 1024;
 struct TextArena([u8; TEXT_ARENA_BYTES]);
 static mut TEXT_ARENA: TextArena = TextArena([0; TEXT_ARENA_BYTES]);
 
+#[inline(never)]
+fn smoke_semantic_frame(ui: &UiMain, presented: u64) {
+    use berry_ui::sem::{A11yRegion, A11Y_LABEL_MAX, A11Y_REGION_LEN};
+    const EMPTY: A11yRegion = A11yRegion {
+        node_id: 0, parent_id: 0, x: 0, y: 0, w: 0, h: 0, role: 0,
+        actions: 0, state: 0, label_len: 0, label: [0; A11Y_LABEL_MAX],
+    };
+    let mut scratch = [EMPTY; berry_ui::A11Y_MAX];
+    let mut wire = [0; berry_ui::A11Y_MAX * A11Y_REGION_LEN];
+    let Ok(n) = ui.dump_a11y_snapshot(&mut scratch, &mut wire) else { return };
+    let mut anchor = None;
+    for (region, record) in scratch.iter().zip(wire[..n].chunks_exact(A11Y_REGION_LEN)) {
+        let label = &region.label[..usize::from(region.label_len)];
+        if !matches!(label, b"page 0" | b"page 1" | b"page 2" | b"page 3") {
+            continue;
+        }
+        if anchor.replace(record).is_some() {
+            return; // No successful receipt for multiple page anchors.
+        }
+    }
+    let Some(record) = anchor else { return };
+    let alphabet = b"0123456789abcdef";
+    let mut hex = [0; 2 * A11Y_REGION_LEN];
+    for (pair, byte) in hex.chunks_exact_mut(2).zip(record) {
+        pair[0] = alphabet[(byte >> 4) as usize];
+        pair[1] = alphabet[(byte & 15) as usize];
+    }
+    if let Ok(text) = core::str::from_utf8(&hex) {
+        elog!("launcher: SEMFRAME {presented} {text}");
+    }
+}
+
 impl appshell::pump::HostHooks for LoopHost {
     /// 字形存储区：整个启动器只有这一个界面树，帧循环独占这一块。
     fn text_arena(&mut self) -> &'static mut [u8] {
@@ -735,6 +767,21 @@ impl appshell::pump::HostHooks for LoopHost {
     }
 
     fn on_presented(&mut self, ui: &mut UiMain, presented: u64) {
+        // A successful local present callback is the only sampling point.
+        // The test-only report takes no extra wakeups and exports only the page anchor.
+        if self.smoke && self.selftest && self.has_input && !self.fgst.fg {
+            let page = self.desktop.pager.page();
+            let sample = match self.st {
+                Selftest::WaitFirst => presented == 1,
+                Selftest::Settle1 { pc, .. } => presented > pc && page == 1,
+                Selftest::Settle2 { pc, .. } => presented > pc && page == 2,
+                Selftest::Done => !self.click_ready && page == 0
+                    && self.snap_frame.is_some_and(|pc| presented > pc),
+            };
+            if sample {
+                smoke_semantic_frame(ui, presented);
+            }
+        }
         if !self.launched && presented >= 1 {
             // 标记（字节精确）：首帧呈现回执过链恰一次。附带遥测快照行
             //（refresh 刀4 第一个读者到席证）：jank/deadline_miss/
