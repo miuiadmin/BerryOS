@@ -174,6 +174,14 @@ C1g 的 host 自动重启已落：`device start --restart-on-crash`（QEMU 异�
 `berry console` 不走 control.sock——直连 run 的 `serial.sock` 数据面（`screenshot` 的 VNC
 兜底同族：attach 数据端点，不经控制面），同 run 单 console 会话（`console.lock` flock）。
 
+### 离线语义快照
+
+```sh
+berry semantic-snapshot --input regions.p0 --json
+```
+
+输入是已取得的普通文件，包含连续的 52 字节 P0 区域记录（最多 64 KiB，无文件头）；空文件表示空快照。成功输出单行 `berry.semantic-snapshot.v1` JSON，保留条目原序、编号和 UTF-8 标签，`source` 恒为 `offline-file`。文件错误返回 6；超限、残片或坏记录返回 7，且不输出部分成功结果。这个命令不从设备抓取数据、不查询当前帧，也不执行记录中的动作。
+
 ## 环境变量
 
 | 变量 | 作用 |
