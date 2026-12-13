@@ -42,12 +42,14 @@ class ReceiptTest(unittest.TestCase):
     def test_real_kernel_handoff_needs_ordered_table_and_kernel_lines(self):
         staged, ebs, tables, kernel = (b"X86 EFI kernel staged", b"X86 EFI EBS ok",
                                        b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok")
-        self.assertTrue(HANDOFF(serial(staged, ebs, tables, kernel)))
+        userspace = b"X86 EFI CPL3 ok n=128 irq=off"
+        self.assertTrue(HANDOFF(serial(staged, ebs, tables, kernel, userspace)))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel)))
         self.assertFalse(HANDOFF(serial(staged, ebs, kernel)))
         self.assertFalse(HANDOFF(serial(staged, kernel)))
         self.assertFalse(HANDOFF(serial(staged, kernel, ebs)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, b"BdsDxe: starting Boot0002", kernel)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel)[:-2]))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, b"BdsDxe: starting Boot0002", kernel, userspace)))
+        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, userspace)[:-2]))
         self.assertFalse(HANDOFF(serial(VOLUME_OK, *FACTS)))
 
     def test_no_incomplete_or_cross_boot_receipt(self):
