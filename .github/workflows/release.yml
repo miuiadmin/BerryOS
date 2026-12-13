@@ -5,9 +5,12 @@ name: Release
 #
 #   image   main 每次推送都跑：just image（BerryBoot EFI + 内核 + rootfs）→
 #           just smoke-image（AAVMF 挂盘自举，boot 相）→ SHA256SUMS + 串口日志
-#           → workflow artifact（手动触发也拿得到一份经冒烟的镜像）
-#   attach  只在 tag 上跑：把 image 的产物挂到同名 Release。Release 不存在时等
-#           它出现（最多 10 分钟），仍没有就只提示——不替人建 Release、不改说明。
+#           → workflow artifact（手动触发也拿得到一份经冒烟的镜像）；
+#           再构建纯 shell 镜像（just smoke-cli 的 cli-efi 腿：AAVMF 自举到 bsh
+#           交互）→ 按来宾架构发行 raw .img；第二个 artifact 保留历史键 berryos-shell-vm。
+#   attach  只在 tag 上跑：把 image 两个作业的产物挂到同名 Release。Release 不
+#           存在时等它出现（最多 10 分钟），仍没有就让附件作业失败——不替人建 Release、
+#           不改说明。
 #
 # 路径与 public-ci.yml 同源：同一个 setup 件、同一批 just 配方。
 
@@ -114,6 +117,43 @@ jobs:
             --run-id "$GITHUB_RUN_ID" --ref "$GITHUB_REF" --event "$GITHUB_EVENT_NAME" \
             --require-boot-version
 
+      - name: 纯 shell 镜像（CLI 版整盘 + EFI 自举到 bsh 交互）
+        env:
+          SMOKE_CLI_LEGS: cli-efi
+          SMOKE_KEEP_LOG: '1'
+          TMPDIR: ${{ runner.temp }}/berryos-release-smoke
+          AAVMF_CODE: /home/linuxbrew/.linuxbrew/share/qemu/edk2-aarch64-code.fd
+          AAVMF_VARS: /home/linuxbrew/.linuxbrew/share/qemu/edk2-arm-vars.fd
+        run: |
+          mkdir -p "$TMPDIR"
+          just smoke-cli
+
+      - name: 整理纯 shell 产物束（版本绑定、摘要与串口日志）
+        env:
+          SMOKE_LOG_DIR: ${{ runner.temp }}/berryos-release-smoke
+        run: |
+          set -eu
+          set -- "$SMOKE_LOG_DIR"/berryos-smoke-cli-log.??????
+          log=""
+          for f do
+            [ -f "$f" ] || continue
+            [ -z "$log" ] || { echo "::error::找到多个 CLI 冒烟串口日志"; exit 1; }
+            log="$f"
+          done
+          [ -s "$log" ] || { echo "::error::没找到非空 CLI 冒烟串口日志"; exit 1; }
+          mkdir -p out/shell-aarch64
+          cp "$log" out/shell-aarch64/cli-boot-serial.log
+          cp out/berryos-cli.img out/shell-aarch64/berryos-shell.img
+          cp out/berryos-cli.manifest.txt out/shell-aarch64/
+          python3 tools/image-build-record.py > out/shell-aarch64/build-record.json
+          (cd out/shell-aarch64 && shasum -a 256 \
+            berryos-shell.img berryos-cli.manifest.txt \
+            cli-boot-serial.log build-record.json > SHA256SUMS.txt)
+          cat out/shell-aarch64/SHA256SUMS.txt
+          python3 tools/verify-image-bundle.py out/shell-aarch64 --variant shell \
+            --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --ref "$GITHUB_REF" --event "$GITHUB_EVENT_NAME"
+
       - name: 留档（workflow artifact）
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -126,6 +166,19 @@ jobs:
             out/SHA256SUMS.txt
             out/boot-serial.log
             out/build-record.json
+
+      - name: 留档（AArch64 纯 Shell raw 镜像）
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: berryos-shell-vm
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            out/shell-aarch64/berryos-shell.img
+            out/shell-aarch64/berryos-cli.manifest.txt
+            out/shell-aarch64/cli-boot-serial.log
+            out/shell-aarch64/build-record.json
+            out/shell-aarch64/SHA256SUMS.txt
 
   attach:
     name: Attach verified image to the Release
@@ -142,7 +195,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh run download "$GITHUB_RUN_ID" --name berryos-image --dir .
+        run: |
+          set -eu
+          gh run download "$GITHUB_RUN_ID" --name berryos-image --dir bundle-image
+          gh run download "$GITHUB_RUN_ID" --name berryos-shell-vm --dir bundle-shell
 
       - name: 挂到 Release（不替人建 Release）
         env:
@@ -155,11 +211,23 @@ jobs:
           until gh release view "${TAG}" --json tagName >/dev/null 2>&1; do
             i=$((i + 1))
             if [ "${i}" -gt 20 ]; then
-              echo "::warning::Release ${TAG} 在 10 分钟内没有出现——产物留在本 run 的 artifact（berryos-image）；建好 Release 后重跑本作业即挂。"
-              exit 0
+              echo "::error::Release ${TAG} 在 10 分钟内没有出现——未挂附件。产物仍留在本 run（berryos-image / berryos-shell-vm）；建好 Release 后重跑附件作业。"
+              exit 1
             fi
             sleep 30
           done
-          sha256sum --check --strict SHA256SUMS.txt
-          gh release upload "${TAG}" berryos.img manifest.txt SHA256SUMS.txt boot-serial.log build-record.json --clobber
+          (cd bundle-image && sha256sum --check --strict SHA256SUMS.txt)
+          (cd bundle-shell && sha256sum --check --strict SHA256SUMS.txt)
+          # Release 资产按 basename 扁平命名。两束的清单共用一个记录；
+          # 如记录漂移，必须在上传前失败，而非用 --clobber 相互覆盖。
+          cmp bundle-image/build-record.json bundle-shell/build-record.json
+          cp bundle-image/SHA256SUMS.txt SHA256SUMS-image.txt
+          cp bundle-shell/SHA256SUMS.txt SHA256SUMS-shell.txt
+          gh release upload "${TAG}" \
+            bundle-image/berryos.img bundle-image/manifest.txt \
+            bundle-image/boot-serial.log bundle-image/build-record.json \
+            bundle-shell/berryos-shell.img bundle-shell/berryos-cli.manifest.txt \
+            bundle-shell/cli-boot-serial.log \
+            SHA256SUMS-image.txt SHA256SUMS-shell.txt \
+            --clobber
           echo "已挂到 Release ${TAG}"
