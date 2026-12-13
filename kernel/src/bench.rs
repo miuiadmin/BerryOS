@@ -542,7 +542,7 @@ extern "C" fn sb_task_b(_arg: usize) -> ! {
 pub fn run_sched_epoch() {
     // noktest 生产形态整窗跳（P0-4 合并一门同款：ktest/bench 相互独立但
     // 生产 boot 同跳——零 BENCH 行零 trailer，与旧 noktest 形状逐位一致）。
-    if berry_hal_aarch64::fwcfg::find_file(crate::NOKTEST_PROBE_NAME).is_some() {
+    if crate::prod_form() {
         return;
     }
     if berry_hal_aarch64::fwcfg::find_file(SBENCH_PROBE_NAME).is_some() {

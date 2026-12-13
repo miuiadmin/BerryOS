@@ -1974,7 +1974,7 @@ pub fn init() {
     // 同链）。ktest/bench 已进 noktest 门（main.rs 同款键）；本臂同收——
     // 生产 boot 只保生产机制本体（dpg_pager/dpg_faulter），压力校准属
     // 开发自检面。
-    if berry_hal_aarch64::fwcfg::find_file(crate::DPG_NOKTEST_PROBE_NAME).is_none() {
+    if !berry_hal_aarch64::alt_board() && berry_hal_aarch64::fwcfg::find_file(crate::DPG_NOKTEST_PROBE_NAME).is_none() {
         let vmo_p: &'static mut Vmo =
             alloc::boxed::Box::leak(alloc::boxed::Box::new(
                 Vmo::create_demand(PRESS_PAGES * PAGE_SIZE).expect("dpg: 建压力自验 demand VMO"),
