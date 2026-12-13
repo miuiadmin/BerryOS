@@ -189,6 +189,7 @@ berry semantic-snapshot --input regions.p0 --expect regions.expected.json --json
 ```
 
 `--expect` 比较完整 `berry.semantic-snapshot.v1` 对象，忽略 JSON 排版和对象键顺序，保留区域数组顺序及字段值。缺失或非普通夹具文件返回 6；非法 JSON、超过 1 MiB 或报告不一致返回 7。失败只输出错误，不输出部分成功结果。
+
 ### 创作离线语义测试数据
 
 `semantic-fixture` 接受版本化 JSON，写出可被 `semantic-snapshot` 读取的 `.p0`。例如把以下内容保存为 `watch.json`：
@@ -203,6 +204,15 @@ berry semantic-snapshot --input watch.p0 --json
 ```
 
 数组按给定顺序编码；空数组合法。输入最多 1 MiB，输出最多 1260 条 P0 记录；标签按 UTF-8 字节计长度，不截断。所有字段必填，未知、重复或不符合 P0 的字段返回错误。请在自己的测试目录生成文件：目标必须尚不存在，且文件系统必须支持同目录硬链接，以便只发布完整文件。夹具可以声明动作位，但不会授予能力、查询真实设备或执行输入。
+
+仓内示例（在新目录或目标尚不存在时执行）：
+
+```sh
+berry semantic-fixture --input tools/berry/tests/fixtures/semantic-loop/author.json --output generated.p0 --json
+berry semantic-snapshot --input generated.p0 --expect tools/berry/tests/fixtures/semantic-loop/golden.json --json
+```
+
+`author.json` 是输入，`golden.json` 是独立验收基准；复跑时不从刚生成的报告自动更新金样。此验收链只证明宿主字节回放，不把记录上的动作位当作在线输入回执。
 
 ## 环境变量
 
