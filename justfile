@@ -485,12 +485,14 @@ build-user-cli: build-user
     ROOT_ABS=$(pwd)
     HOST_TRIPLE="{{host}}"
     python3 tools/rootfs_variant.py cli --out out/rootfs-cli-manifest.toml
+    # The on-disk variant, not a VM-specific command line, selects interactive startup.
+    printf 'shell\n' > out/rootfs-cli.variant
     CARGO_TARGET_DIR="$ROOT_ABS/tools/mkcpio/cargo-target" \
         cargo build --release --manifest-path "$ROOT_ABS/tools/mkcpio/Cargo.toml" \
         --target "$HOST_TRIPLE"
     cd user
     "$ROOT_ABS/tools/mkcpio/cargo-target/$HOST_TRIPLE/release/mkcpio" ../rootfs-cli.cpio \
-        --manifest ../out/rootfs-cli-manifest.toml \
+        --manifest ../out/rootfs-cli-manifest.toml etc/berry-variant=../out/rootfs-cli.variant \
         --split 32
     python3 ../tools/tlsscan.py --check ../rootfs-cli.cpio
 
@@ -3175,6 +3177,27 @@ image-cli: build build-boot build-user-cli
         --initrd rootfs-cli.cpio \
         --size-mib 64 \
         --manifest-name berryos-cli.manifest.txt
+
+# 同一来宾架构的两种系统形态，共用 BerryBoot 和内核。旧盘/账本不覆盖。
+image-gpt: build build-boot build-user-cli
+    #!/bin/sh
+    set -eu
+    mkdir -p out/gpt
+    export CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target"
+    cargo build --locked --release --manifest-path tools/mkimage/Cargo.toml --target {{host}}
+    pack() {
+        "$CARGO_TARGET_DIR/{{host}}/release/mkimage" "out/gpt/$1" --gpt \
+            --efi {{BOOT_EFI}} --hello {{BOOT_DIR}}/hello.txt --kernel "{{KERNEL}}" \
+            --initrd "$2" --size-mib "$3" --manifest-name "$4"
+        python3 tools/imgledger.py verify "out/gpt/$1" "out/gpt/$4"
+    }
+    pack berryos.img rootfs.cpio 96 manifest.txt
+    pack berryos-shell.img rootfs-cli.cpio 64 berryos-shell.manifest.txt
+
+# 全程从 GPT 磁盘启动（无 -kernel）；两种拓扑都实际执行命令。
+smoke-gpt: image-gpt
+    SMOKE_CLI_LEGS=cli-efi,cli-nogfx {{BASH}} tools/smoke-cli.sh "{{KERNEL}}" "{{BOOT_EFI}}" "{{BOOT_DIR}}/hello.txt" "{{AAVMF_CODE}}" out/gpt/berryos-shell.img
+    {{BASH}} tools/smoke-image.sh out/gpt/berryos.img "{{AAVMF_CODE}}" "{{AAVMF_VARS}}"
 
 # 多平台镜像导出：把整盘镜像（缺省纯 shell 的 berryos-cli.img）转成
 # VMware（vmdk + vmx）/VirtualBox（ovf + vdi 复用 vmdk）/QEMU（qcow2）

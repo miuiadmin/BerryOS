@@ -184,6 +184,8 @@ pub struct Frame0 {
     pub ramfb_select: Option<u16>,
     /// fw_cfg 在位（QEMU 判据——scanout 只在有 fw_cfg 时做，真机零 MMIO 风险）。
     pub fwcfg_present: bool,
+    /// PL011 PA confirmed by firmware, never inferred from an absent fw_cfg.
+    pub uart_pa: u64,
     /// EFI 配置表 FDT Blob PA（0 = 固件没递 DTB；#69 门控与 handoff 递内核）。
     pub fdt_pa: u64,
     /// DMA 两页的 PA（0 = 未分配）。
@@ -211,6 +213,7 @@ impl Frame0 {
             blt_only: false,
             ramfb_select: None,
             fwcfg_present: false,
+            uart_pa: 0,
             fdt_pa: 0,
             dma_pa: 0,
             faces: 0,

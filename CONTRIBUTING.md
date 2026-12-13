@@ -50,6 +50,10 @@ To review which declared versions changed between two commits, run `python3 tool
 
 After changing the system workspace version, update the packaged `uname` snapshot with `python3 tools/sync-uname-version.py --write`. Without `--write` the command only checks for drift. The snapshot lets `berry-libc` build outside this repository without reading the consuming workspace's version.
 
+Before building, run `python3 tools/check-workspace-locks.py` (`--offline` with a warm Cargo cache). Host tests and the image workflow run this check before an unlocked build can silently refresh a stale lock. It checks every tracked manifest declaring `[workspace]`, including standalone tools and applications. Cargo resolves optional dependencies too. A lock beside a member is not a substitute for the workspace lock.
+
+For each stale consumer, run `cargo metadata --offline --all-features --format-version 1 --manifest-path <workspace>/Cargo.toml > /dev/null` with the dependencies cached. Review and commit the affected locks with the version change, then re-run the check. Do not copy the root lock, replace versions by name, or change independently versioned packages just to match the system version.
+
 ## Security
 
 For vulnerabilities, use the private reporting channel in [SECURITY.md](SECURITY.md), not a public issue or PR.

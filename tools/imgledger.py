@@ -15,9 +15,8 @@ mkimage 造盘时在镜像同目录落一份账本（`manifest.txt` 或 `--manif
     烤盘（不带 `--manifest-name` 的 mkimage）重写了账本、或烤制被杀在
     「账本已写、镜像未落」之间，陈旧镜像都会连过前一面。
 
-读盘只读 FAT12/16 卷、只取 8.3 短名路径：卷定位 = MBR 分区表项 0 的起始
-LBA（mkimage 盘形：LBA0 MBR + FAT16 主分区），几何取自卷首 BPB，FAT12/16
-由簇数定。覆盖面 = mkfat 产形（8.3 短名、无 LFN、卷标首项、单簇子目录）。
+读盘只取 8.3 短名路径。旧盘走 MBR 表项 0 + FAT12/16，新盘核对主备 GPT
+及其 CRC 后走 ESP + FAT32，几何取自卷首 BPB，按簇数定宽。覆盖面 = mkfat 产形（8.3 短名、无 LFN、卷标首项、单簇子目录）。
 镜像不是这个形、路径取不到（含非 ASCII 的 --entry）、簇链越界或成环、文件
 短于目录项尺寸、声明的分区或 FAT 卷超出镜像长度（截尾盘）、BPB 卷扇区数
 与分区表项 0 不符——一律判不符（fail closed：读不出内容的镜像不得被当作
@@ -35,6 +34,9 @@ from __future__ import annotations
 
 import hashlib
 import re
+import struct
+import uuid
+import zlib
 import sys
 from pathlib import Path
 
@@ -85,13 +87,53 @@ def _within(image: Path, what: str, end: int, size: int) -> None:
         raise LedgerError(f"{what}超出镜像长度（止于 {end} > {size}）：{image}")
 
 
+def _gpt_esp(data: bytes) -> tuple[int, int]:
+    """Validate the two complete GPTs independently, then return ESP offset and length."""
+    last = len(data) // 512 - 1
+    if (len(data) % 512 or last < 68 or struct.unpack_from("<II", data, 454) != (1, last)
+            or any(data[462:510])):
+        raise LedgerError("GPT 保护 MBR 几何不符")
+
+    def check(lba: int, alternate: int, array: int) -> tuple[bytes, bytes]:
+        h = bytearray(data[lba * 512:(lba + 1) * 512])
+        magic, rev, size, crc, reserved = struct.unpack_from("<8sIIII", h)
+        h[16:20] = bytes(4)
+        if ((magic, rev, size, reserved) != (b"EFI PART", 0x10000, 92, 0)
+                or zlib.crc32(h[:92]) != crc):
+            raise LedgerError(f"GPT 头签名或 CRC 错误：LBA {lba}")
+        if struct.unpack_from("<QQQQ", h, 24) != (lba, alternate, 34, last - 33):
+            raise LedgerError("GPT 互指或可用域错误")
+        pos, n, width, expected = struct.unpack_from("<QIII", h, 72)
+        if (pos, n, width) != (array, 128, 128):
+            raise LedgerError("GPT 条目区几何不符")
+        table = data[pos * 512:pos * 512 + n * width]
+        if zlib.crc32(table) != expected:
+            raise LedgerError(f"GPT 条目 CRC 错误：LBA {pos}")
+        return bytes(h[56:72]), table
+
+    disk, entries = check(1, last, 2)
+    if check(last, 1, last - 32) != (disk, entries):
+        raise LedgerError("GPT 主备表内容不一致")
+    if (entries[:16] != uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b").bytes_le
+            or entries[128:144] != uuid.UUID("5718b5d4-933d-4a09-9442-f27499a2e8ee").bytes_le
+            or any(entries[256:]) or len({bytes(16), disk, entries[16:32], entries[144:160]}) != 4):
+        raise LedgerError("GPT 分区类型或 GUID 不符")
+    start, end = struct.unpack_from("<QQ", entries, 32)
+    meta, stop = struct.unpack_from("<QQ", entries, 160)
+    if (start != 2048 or end < start or meta != end + 1 or meta % 2048
+            or stop + 1 != meta + 32768 or last != stop + 2048):
+        raise LedgerError("ESP / keymeta 范围或盘尾不符")
+    return start * 512, end - start + 1
+
+
 def fat_files(image: Path, want: tuple[str, ...]) -> dict[str, bytes]:
     """只读镜像里的 FAT 卷，取 `want` 各路径的文件字节；读不出抛 LedgerError。"""
     data = image.read_bytes()
     if len(data) < 1024 or data[510:512] != b"\x55\xaa":
         raise LedgerError(f"镜像无 MBR 签章：{image}")
     ptype = data[450]
-    if ptype not in (0x01, 0x04, 0x06, 0x0E):
+    gpt = ptype == 0xEE
+    if not gpt and ptype not in (0x01, 0x04, 0x06, 0x0E):
         raise LedgerError(f"MBR 分区表项 0 类型 0x{ptype:02X} 不是 FAT12/16：{image}")
     # 分区表里声明了的分区（类型非零）都须整段落在文件内，分区表项 0 的扇区数
     # 同时是 FAT 卷的扇区数——镜像在分区数据之后被截短（短写、盘满）时，四件
@@ -104,6 +146,8 @@ def fat_files(image: Path, want: tuple[str, ...]) -> dict[str, bytes]:
                     (first_lba + int.from_bytes(ent[12:16], "little")) * 512, len(data))
     vol = int.from_bytes(data[454:458], "little") * 512
     part_sectors = int.from_bytes(data[458:462], "little")
+    if gpt:
+        vol, part_sectors = _gpt_esp(data)
     if len(data) < vol + 512 or data[vol + 510:vol + 512] != b"\x55\xaa":
         raise LedgerError(f"分区首扇区无 FAT 引导签章：{image}")
 
@@ -114,7 +158,18 @@ def fat_files(image: Path, want: tuple[str, ...]) -> dict[str, bytes]:
     resvd, nfats, rents = u16(14), data[vol + 16], u16(17)
     total = u16(19) or int.from_bytes(data[vol + 32:vol + 36], "little")
     fat_sectors = u16(22)
-    if not (bps == 512 and spc and nfats and rents and total and fat_sectors):
+    if gpt:
+        if (rents or u16(19) or fat_sectors or u16(42) or resvd != 32 or nfats != 2
+                or (u16(48), u16(50)) != (1, 6) or spc & (spc - 1)
+                or int.from_bytes(data[vol + 28:vol + 32], "little") != vol // 512):
+            raise LedgerError("GPT ESP 不是预期的 FAT32 BPB")
+        fat_sectors = int.from_bytes(data[vol + 36:vol + 40], "little")
+        root_cluster = int.from_bytes(data[vol + 44:vol + 48], "little")
+        info = data[vol + 512:vol + 1024]
+        if (info[:4] != b"RRaA" or info[484:488] != b"rrAa" or info[508:] != b"\0\0\x55\xaa"
+                or data[vol:vol + 1024] != data[vol + 3072:vol + 4096]):
+            raise LedgerError("FAT32 启动记录或备份 FSInfo 损坏")
+    if not (bps == 512 and spc and nfats and (gpt or rents) and total and fat_sectors):
         raise LedgerError(f"FAT 卷几何不健全（bps={bps} spc={spc} nfats={nfats} "
                           f"root={rents} total={total} fat={fat_sectors}）：{image}")
     _within(image, "FAT 卷", vol + total * bps, len(data))
@@ -125,11 +180,21 @@ def fat_files(image: Path, want: tuple[str, ...]) -> dict[str, bytes]:
     clusters = (total - data_start) // spc
     if clusters < 1 or resvd * bps + nfats * fat_sectors * bps > len(data) - vol:
         raise LedgerError(f"FAT 卷数据区越界：{image}")
-    fat16 = clusters >= 4085
-    eoc = 0xFFF8 if fat16 else 0xFF8
+    if gpt != (clusters >= 65525) or clusters > 0x0fffffee:
+        raise LedgerError("分区类型与 FAT 簇数量不一致")
+    fat16 = clusters >= 4085 and not gpt
+    eoc = 0x0FFFFFF8 if gpt else (0xFFF8 if fat16 else 0xFF8)
     fat_off = vol + resvd * bps
 
+    if gpt:
+        length = fat_sectors * bps
+        if (length < (clusters + 2) * 4 or not 2 <= root_cluster < clusters + 2
+                or data[fat_off:fat_off + length] != data[fat_off + length:fat_off + 2 * length]):
+            raise LedgerError("FAT32 根簇或双 FAT 不符")
+
     def next_cluster(n: int) -> int:
+        if gpt:
+            return struct.unpack_from("<I", data, fat_off + n * 4)[0] & 0x0FFFFFFF
         if fat16:
             off = fat_off + 2 * n
         else:
@@ -156,6 +221,8 @@ def fat_files(image: Path, want: tuple[str, ...]) -> dict[str, bytes]:
                 raise LedgerError(f"簇数据被截断（簇 {c}）：{image}")
             out += chunk
             c = next_cluster(c)
+        if gpt and (not seen or c < eoc):
+            raise LedgerError("FAT32 簇链未以 EOC 结束")
         return bytes(out)
 
     def lookup(dir_bytes: bytes, name11: bytes) -> bytes | None:
@@ -168,16 +235,19 @@ def fat_files(image: Path, want: tuple[str, ...]) -> dict[str, bytes]:
         return None
 
     root_off = vol + (resvd + nfats * fat_sectors) * bps
+    root = chain(root_cluster) if gpt else data[root_off:vol + data_start * bps]
     out: dict[str, bytes] = {}
     for path in want:
         names = [name83(c) for c in path.strip("/").split("/")]
-        dir_bytes, ent = data[root_off:vol + data_start * bps], None
+        dir_bytes, ent = root, None
         for depth, name11 in enumerate(names):
             ent = lookup(dir_bytes, name11)
             is_dir = depth < len(names) - 1
             if ent is None or bool(ent[11] & 0x10) != is_dir:
                 raise LedgerError(f"镜像内无{'目录' if is_dir else '文件'} {path}：{image}")
             first = int.from_bytes(ent[26:28], "little")
+            if gpt:
+                first |= int.from_bytes(ent[20:22], "little") << 16
             if is_dir:
                 dir_bytes = chain(first)
         assert ent is not None

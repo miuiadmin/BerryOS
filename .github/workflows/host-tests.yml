@@ -47,6 +47,11 @@ jobs:
           toolchain: 1.97.0
           targets: aarch64-unknown-none,aarch64-unknown-linux-musl,x86_64-unknown-none
 
+      - name: 工作区锁一致性（先于任何非冻结构建）
+        run: |
+          python3 tools/test-workspace-locks.py
+          python3 tools/check-workspace-locks.py
+
       - name: 镜像来源记录回归测试
         run: |
           python3 tools/test-image-build-record.py
