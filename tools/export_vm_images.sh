@@ -23,6 +23,10 @@
 #       tools/export_vm_images.sh --selftest
 set -euo pipefail
 
+# 诊断（临时）：CI 面 0.16 秒静默 rc=1 的定位陷阱——任何命令带 set -e 失败即
+# 先打行号再退出，红点必留下行号证据。
+trap 'echo "export: ERR at line ${LINENO} (rc=${?})" >&2' ERR
+
 SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 
 # qemu-img 统一解析：PATH 优先；缺席时按常见安装前缀回退（GitHub 托管
