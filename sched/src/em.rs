@@ -148,15 +148,7 @@ pub fn em_domain_ext(domain: usize) -> Option<ClusterPowerExt> {
 /// `<= 400 -> Little(0)`，`<= 700 -> Mid(1)`，`<= 920 -> Big(2)`，其余 `Prime(3)`。
 #[inline]
 pub const fn tier_from_max_cap(max_cap: u32) -> u32 {
-    if max_cap <= 400 {
-        ClusterTier::Little as u32
-    } else if max_cap <= 700 {
-        ClusterTier::Mid as u32
-    } else if max_cap <= 920 {
-        ClusterTier::Big as u32
-    } else {
-        ClusterTier::Prime as u32
-    }
+    berry_emface::tier_from_max_cap(max_cap) as u32
 }
 
 /// 判断已注册的性能域集合是否对称（Wave 2I 零栈拷贝优化，语义与

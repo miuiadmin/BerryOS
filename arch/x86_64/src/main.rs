@@ -180,7 +180,7 @@ global_asm!(
 
 // 独立于 ELF e_entry/Xen note 的诊断入口；不会读取 PVH 指针。
 // 调用方须退出 UEFI Boot Services，并提供 CPL0、长模式及恒等映射的
-// 已装载代码/数据与可写内核栈。此探针暂不重建页表或中断控制器。
+// 已装载代码/数据与可写内核栈。进入 Rust 后接管页表和描述符表，保持 IF=0。
 global_asm!(
     ".section .note.berry.efi64, \"a\", @note",
     ".balign 4",
@@ -1057,7 +1057,7 @@ global_asm!(
     "    cmpq $-1, %rax",               // u64::MAX = 内核恢复哨兵
     "    je sys_kern_return",
     "    movq sys_user_rsp(%rip), %rsp",
-    "    sysretq",                      // rip←rcx、rflags←r11（掩前值，IF=1）
+    "    sysretq",                      // rip←rcx、rflags←r11（PVH IF=1，EFI IF=0）
     "sys_kern_return:",
     "    movq sysret_main_rsp(%rip), %rsp",
     "    popq %r15",
@@ -1115,13 +1115,10 @@ global_asm!(
     options(att_syntax)
 );
 
-// CPL3 用户自证程序（真指令、位置无关——只用寄存器+立即数+数字局部标号）。
-// 拷到 0x200000 执行：128 轮 syscall(nr=1) 对拍 3i+7（回显错配 → ud2 → CPL3
-// #UD → dump + EXC panic loud）；末轮 syscall(nr=2, arg=128) 走哨兵不返回。
-// 零栈使用（syscall 入口先存 rsp 再换 sys_kstack、程序无 push/call）——
-// rsp=0x40_0000 是授权叶排他端点（叶外 supervisor 侧），安全系于零栈使用
-// 而非映射合法（见 USER_STACK_TOP 注——对抗审查实抓口径修正）。
-global_asm!(include_str!("user_roundtrip.S"), options(att_syntax));
+// build.rs 单独编译 CPL3 探针，链接器用 [user_prog_start, user_prog_end)
+// 钉住完整字节。两路皆在入口检查寄存器、做 128 轮 3i+7 往返并以 DONE
+// 归位；只有 PVH 在 0x200000 执行且全程不用栈。EFI 从 rootfs ELF 入口
+// 执行，先检查首栈，再用该栈调用 Rust 校验函数并进入诊断控制台。
 
 unsafe extern "C" {
     /// # Safety
@@ -1324,13 +1321,10 @@ const SYS_PROBE_NO_BYTE: u64 = 256;
 const SYS_CALLS: u64 = 128;
 /// DONE 返回哨兵 = u64::MAX（syscall_entry 的 cmpq $-1 据此走内核恢复）。
 const SYS_RESUME: u64 = u64::MAX;
-const USER_CODE_VA: usize = 0x20_0000; // [2MiB,4MiB) 2MiB 叶 = 授权用户页
-/// 0x40_0000 = 授权叶 [0x200000,0x400000) 的**排他端点**——本身在叶外
-/// （PD[2] supervisor 侧），**不是合法用户映射**（对抗审查实抓：勿按
-/// 「只需合法映射」口径扩展本程序）。安全仅系于：user_prog 零栈使用（无
-/// push/call/rsp 访问）+ syscall 入口先保存 rsp 再立即换 sys_kstack（不解
-/// 引用用户 rsp）+ 栈访问必向下（即便加 push 也落 [rsp-8] 叶内）。若程序
-/// 将用栈，取值须落入叶内。
+const USER_CODE_VA: usize = 0x20_0000;
+/// 两路测试窗 [2 MiB, 4 MiB) 的排他端点，本身不是用户映射。仅 PVH 沿用
+/// 2 MiB 叶和此初始 RSP：全程不访栈，syscall 桩保存 RSP 后立即换内核栈。
+/// EFI 只开放首尾两个 4 KiB 页，初始 RSP 落在末页内，供首栈、CALL 和控制台用。
 const USER_STACK_TOP: usize = 0x40_0000;
 
 static SYS_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -1508,7 +1502,8 @@ pub extern "C" fn x86_main() -> ! {
     park();
 }
 
-/// The caller owns the [2 MiB, 4 MiB) diagnostic leaf and has loaded TSS/IDT.
+/// PVH executes a copy of these bytes; EFI requires the complete RX payload
+/// from the archive to match them, then copies from the archive itself.
 fn embedded_user_probe() -> &'static [u8] {
     let start = core::ptr::addr_of!(user_prog_start);
     let end = core::ptr::addr_of!(user_prog_end);
@@ -1522,7 +1517,7 @@ fn efi_rootfs_payload(pa: usize, len: usize) -> Option<(usize, &'static [u8])> {
     let end = pa.checked_add(len)?.checked_add(0xfff)? & !0xfff;
     if pa < 0x100000 || end > 0x10000000 || pa < core::ptr::addr_of!(__kernel_end) as usize
         || (pa < USER_STACK_TOP && USER_CODE_VA < end) { return None; }
-    // The paired version-2 EFI loader retained the read-only archive pages.
+    // The paired v3 EFI loader retained the read-only archive pages.
     let archive = unsafe { core::slice::from_raw_parts(pa as *const u8, len) };
     let mut payload = None;
     for item in berry_loader::cpio_walk(archive) {

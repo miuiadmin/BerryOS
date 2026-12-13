@@ -10,7 +10,8 @@
 //!   load_manifest）+ `merge_items`（双源撞名 loud 拒）；
 //! - 伴生面：`sig_companions`（.bap 伴生 .sig 收编三条硬性质）。
 //!
-//! .berryver 烙印面（git ident 降级链 + abi.toml/Cargo.toml 双单源 + uname
+//! .berryver 烙印面（git ident = HEAD 固定前 12 位 [+ -dirty]、无 git
+//! → nogit + abi.toml/Cargo.toml 双单源 + uname
 //! 面对拍）在 Python 件由宿主侧 subprocess/git 完成——Rust 首刀只钉**纯
 //! 编码面**，烙印归 CLI 层（二刀换轨时随产链一并迁）。
 
