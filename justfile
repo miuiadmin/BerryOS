@@ -485,12 +485,14 @@ build-user-cli: build-user
     ROOT_ABS=$(pwd)
     HOST_TRIPLE="{{host}}"
     python3 tools/rootfs_variant.py cli --out out/rootfs-cli-manifest.toml
+    # The on-disk variant, not a VM-specific command line, selects interactive startup.
+    printf 'shell\n' > out/rootfs-cli.variant
     CARGO_TARGET_DIR="$ROOT_ABS/tools/mkcpio/cargo-target" \
         cargo build --release --manifest-path "$ROOT_ABS/tools/mkcpio/Cargo.toml" \
         --target "$HOST_TRIPLE"
     cd user
     "$ROOT_ABS/tools/mkcpio/cargo-target/$HOST_TRIPLE/release/mkcpio" ../rootfs-cli.cpio \
-        --manifest ../out/rootfs-cli-manifest.toml \
+        --manifest ../out/rootfs-cli-manifest.toml etc/berry-variant=../out/rootfs-cli.variant \
         --split 32
     python3 ../tools/tlsscan.py --check ../rootfs-cli.cpio
 
@@ -2862,10 +2864,10 @@ image-x86-kernel-probe: build-x86
     host=$(rustc -vV | sed -n 's/^host: //p')
     lld="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
     rustc --edition 2021 --target x86_64-unknown-none --crate-type lib --emit obj \
-        arch/x86_64/src/probe_flat.rs -o "$stage/user.o"
-    "$lld" -flavor ld -m elf_x86_64 -e user_prog_start --oformat=binary \
-        -o "$stage/user.bin" "$stage/user.o"
-    python3 tools/mkcpio.py "$stage/ROOTFS.CPI" "boot/x86-probe.bin=$stage/user.bin"
+        arch/x86_64/src/probe_user.rs -o "$stage/user.o"
+    "$lld" -flavor ld -m elf_x86_64 -T arch/x86_64/link-probe-user.ld -z max-page-size=4096 \
+        -o "$stage/user.elf" "$stage/user.o"
+    python3 tools/mkcpio.py "$stage/ROOTFS.CPI" "boot/x86-probe.elf=$stage/user.elf"
     python3 tools/mkfat.py "$stage/berryos-x86-kernel-probe.img" \
         --put "$target/x86_64-unknown-uefi/release/berrydump-x86.efi:/EFI/BOOT/BOOTX64.EFI" \
         --put "{{X86_KERNEL}}:/KERNEL.ELF" \

@@ -66,7 +66,7 @@ def console_commands(challenge):
 def handoff_complete(serial, challenge):
     expected = (b"X86 EFI kernel staged", b"X86 EFI EBS ok",
                 b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok",
-                b"X86 EFI rootfs probe loaded",
+                b"X86 EFI rootfs user ELF entry=0x200080", b"X86 EFI user pages RX+RW-NX ok",
                 *(PROMPT + answer for _, answer in console_commands(challenge)),
                 b"X86 EFI CPL3 ok n=128 irq=off")
     step = 0
@@ -188,7 +188,7 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False, screen
                             raise ValueError(f"EFI boot probe failed; see {log}")
                         if kernel_handoff:
                             if serial.endswith(PROMPT) and len(serial) > last_prompt:
-                                if challenge is None and re.search(rb"X86 EFI rootfs probe loaded\r?\nx86-probe> $", serial):
+                                if challenge is None and re.search(rb"X86 EFI user pages RX\+RW-NX ok\r?\nx86-probe> $", serial):
                                     challenge = secrets.token_hex(4).encode("ascii")
                                 commands = console_commands(challenge) if challenge is not None else ()
                                 expected = PROMPT + commands[sent - 1][1] + b"\n" + PROMPT if sent else PROMPT

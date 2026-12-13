@@ -35,6 +35,10 @@ BerryOS releases bootable **raw `.img` disks by guest architecture and system va
 
 Download from [Releases](https://github.com/miuiadmin/BerryOS/releases). For `main` builds, `berryos-image`, the historical `berryos-shell-vm`, and `berryos-x86-vm` artifact keys contain the raw disks and their receipts. Existing tagged assets stay as published.
 
+Run `just image-gpt` to build both ARM64 disks under `out/gpt/`. They share a kernel and BerryBoot, with GPT, a FAT32 EFI system partition and 512-byte logical sectors. The Shell rootfs selects interactive startup with `etc/berry-variant`; no host `noktest` or `demo-face` flags are required. `just smoke-gpt` checks the Shell disk with and without graphics and the full image under AAVMF. Earlier tags keep their original disk layout.
+
+On Parallels Desktop 27 (Apple Silicon, 1 CPU, 1 GiB), a development Shell disk displayed the live `bsh>` console in the VM window and ran commands over a duplex serial connection. Window USB keyboard input and desktop support are not verified.
+
 Use the same architecture-specific raw disk as the source for each hypervisor. If a hypervisor requires a different container, convert it locally with `just export-vm-images <image.img>`; conversion neither changes the guest architecture nor proves boot compatibility. VMware and VirtualBox window keyboard acceptance remains unverified: each must boot the same guest build to visible `bsh>` and execute a command using the window keyboard, without serial injection.
 
 ## Quick start

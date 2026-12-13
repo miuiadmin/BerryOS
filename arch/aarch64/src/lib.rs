@@ -52,6 +52,23 @@ pub const RAM_BASE: usize = 0x4000_0000;
 pub const RAM_TOP: usize = 0x8000_0000;
 /// 无交接结构且无设备树/键可读时的缺省 RAM 顶（128MiB）。
 pub const RAM_TOP_DEFAULT: usize = 0x4800_0000;
+// BerryBoot 在 EFI 期核验过的另一组 ACPI 地址；只把完整板型作为一个整体切换。
+const ALT_UART0_BASE: usize = 0x0211_0000;
+const ALT_GICD_BASE: usize = 0x0201_0000;
+const ALT_GICR_BASE: usize = 0x0250_0000;
+/// EFI linear scanout aperture on the ACPI PL011 + GICv3 board.
+pub const ALT_GOP_BASE: usize = 0x1000_0000;
+pub const ALT_GOP_LEN: usize = 4 * 1024 * 1024;
+
+// boot.rs 清 BSS、开启高半映射后写入 0/1，早于 rust_main；之后只读。
+static ALT_BOARD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// 当前是否为 EFI 交接的非 QEMU PL011 + GICv3 板型（不探测任何外设）。
+#[inline]
+pub fn alt_board() -> bool {
+    ALT_BOARD.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// QEMU `virt` PL011 UART0 基址。
 pub const UART0_BASE: usize = 0x0900_0000;
 /// QEMU `virt` 第二 PL011（UART1）基址（sim-S1：PM-16 §2/§3、`docs/sim设备通道
@@ -104,6 +121,10 @@ pub const KERNEL_VA_BASE: usize = 0xFFFF_FF80_0000_0000;
 ///
 /// 必须在 `rust_main`、单核、EL1、MMU 开时调用一次。
 pub fn init() {
+    // 先于内核 RTC、display 等第一次 fw_cfg 访问，不能等待 mm::init 后再判平台。
+    if alt_board() {
+        crate::fwcfg::dtb_deny();
+    }
     // SAFETY: EL1、MMU 已开（向量表在直映的内核镜像内）；任何 DAIF 解蔽之前。
     unsafe { trap::init() };
     // SAFETY: MMIO（Device 映射区）；EL1、单核、DAIF 仍屏蔽。
