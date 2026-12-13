@@ -618,3 +618,93 @@ fn run_oracle_guard_regen_parity() -> Option<()> {
     let _ = std::fs::remove_dir_all(&td);
     Some(())
 }
+
+/// 写端和读端必须认同簇宽、保留项、目录首簇和链尾；不能只检查连续文件字节。
+#[test]
+fn fat32_dual_end_round_trip() {
+    use berry_fatfs::{fat32_entry, parse_bpb, FatBits, FatEntry};
+    assert_eq!(FAT32_MIN_CLUSTERS, berry_fatfs::FAT32_MIN_CLUSTERS);
+    assert_eq!(FAT32_EOC, berry_fatfs::fat_eoc(FatBits::Fat32));
+    let efi = pattern_bin(4097);
+    let puts = vec![
+        (b"/EFI/BOOT/BOOTAA64.EFI".to_vec(), efi.clone()),
+        (b"/HELLO.TXT".to_vec(), b"hello from fat32\n".to_vec()),
+    ];
+    let make = || build_volume_puts_fat32(&puts, 64 * 2048, 2048).unwrap();
+    let (vol, geo) = make();
+    assert!(vol == make().0, "卷字节漂移");
+    let bpb = parse_bpb(&vol[..SECTOR]).unwrap();
+    assert_eq!(bpb.fat_bits, FatBits::Fat32);
+    assert_eq!((bpb.hidden, bpb.reserved, bpb.root_cluster), (2048, 32, 2));
+    assert_eq!(bpb.cluster_count, geo.clusters);
+    assert_eq!(bpb.data_sector as usize, geo.data_start);
+    assert!(berry_fatfs::fat_table_covers_clusters(&bpb));
+    let start = bpb.fat_sector as usize * SECTOR;
+    let len = bpb.fat_sz as usize * SECTOR;
+    let fat = &vol[start..start + len];
+    assert!(fat == &vol[start + len..start + len * 2]);
+    assert_eq!(&fat[..8], &[0xf8, 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0x0f]);
+    assert_eq!(vol[21], fat[0]);
+    assert_eq!(&vol[..1024], &vol[6 * SECTOR..8 * SECTOR]);
+    let info = &vol[SECTOR..2 * SECTOR];
+    let word = |i| u32::from_le_bytes(info[i..i + 4].try_into().unwrap());
+    assert_eq!(word(0), 0x4161_5252);
+    assert_eq!(word(484), 0x6141_7272);
+    assert_eq!(word(488), berry_fatfs::count_free_clusters(fat, geo.clusters, FatBits::Fat32).unwrap());
+    assert_eq!(word(492), geo.next_clus);
+    assert_eq!(word(508), 0xaa55_0000);
+    let data = |c: u32| {
+        let off = (geo.data_start + (c as usize - 2) * geo.spc) * SECTOR;
+        &vol[off..off + geo.spc * SECTOR]
+    };
+    let mut c = bpb.root_cluster;
+    for name in [b"EFI        ", b"BOOT       ", b"BOOTAA64EFI"] {
+        assert_eq!(fat32_entry(fat, c), Some(FatEntry::Eoc));
+        let e = data(c).chunks_exact(32).find(|e| &e[..11] == name).unwrap();
+        c = read_cluster(e);
+    }
+    for (i, chunk) in efi.chunks(geo.spc * SECTOR).enumerate() {
+        assert_eq!(&data(c)[..chunk.len()], chunk);
+        let link = fat32_entry(fat, c).unwrap();
+        if (i+1) * geo.spc * SECTOR >= efi.len() {
+            assert_eq!(link, FatEntry::Eoc);
+        } else if let FatEntry::Next(n) = link {
+            c = n;
+        } else {
+            panic!("EFI 链过早结束");
+        }
+    }
+}
+
+fn read_cluster(e: &[u8]) -> u32 {
+    u32::from_le_bytes([e[26], e[27], e[20], e[21]])
+}
+
+#[test]
+fn fat32_efi_after_32_mib_uses_both_cluster_words() {
+    let mut puts = vec![
+        (b"/INITRD.BIN".to_vec(), vec![0; 32 * 1024 * 1024]),
+        (b"/EFI/BOOT/BOOTAA64.EFI".to_vec(), b"EFI!".to_vec()),
+    ];
+    let (v, g) = build_volume_puts_fat32(&puts, 40 * 2048, 2048).unwrap();
+    assert_eq!(g.spc, 1);
+    let at = |c: u32| (g.data_start + c as usize - 2) * SECTOR;
+    let mut c = 2;
+    for name in [b"EFI        ", b"BOOT       ", b"BOOTAA64EFI"] {
+        let e = v[at(c)..at(c)+SECTOR].chunks_exact(32).find(|e| &e[..11] == name).unwrap();
+        let child = read_cluster(e);
+        assert!(child > 65535);
+        if e[11] == 0x10 {
+            assert_eq!(read_cluster(&v[at(child)..]), child);
+            assert_eq!(read_cluster(&v[at(child)+32..]), if c == 2 { 0 } else { c });
+        }
+        c = child;
+    }
+    assert_eq!(&v[at(c)..at(c)+4], b"EFI!");
+    drop(v);
+    puts[0].1.resize(41 * 1024 * 1024, 0);
+    assert!(build_volume_puts_fat32(&puts, 40 * 2048, 2048).is_err());
+    for sectors in [0, 1, 32, 64, 65525] {
+        assert!(build_volume_puts_fat32(&[], sectors, 2048).is_err());
+    }
+}
