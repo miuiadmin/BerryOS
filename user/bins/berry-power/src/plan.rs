@@ -133,12 +133,10 @@ pub fn cluster_max_util(utils: &[u32], cpu_mask: u32) -> u32 {
 pub fn single_domain_topology(capacity: u32, fmax_khz: u32) -> [ClusterSpec; CLUSTERS] {
     let n = berry_emface::UTIL_NR_CPU;
     let mask = present_mask(n);
-    [
-        ClusterSpec { cpu_mask: mask, capacity, fmin_khz: CLUSTER_FMIN_KHZ, fmax_khz },
-        ClusterSpec::ABSENT,
-        ClusterSpec::ABSENT,
-        ClusterSpec::ABSENT,
-    ]
+    let mut topo = [ClusterSpec::ABSENT; CLUSTERS];
+    let tier = berry_emface::tier_from_max_cap(capacity) as usize;
+    topo[tier] = ClusterSpec { cpu_mask: mask, capacity, fmin_khz: CLUSTER_FMIN_KHZ, fmax_khz };
+    topo
 }
 
 /// 一拍频点计划（纯函数芯）：per-CPU util + 簇拓扑 + 帽 + DSU 参数 +
@@ -197,23 +195,24 @@ mod tests {
         ClusterSpec { cpu_mask: 0b1100_0000, capacity: UTIL_FULL, fmin_khz: 0, fmax_khz: 1_000_000 },
     ];
 
-    /// 单频域拓扑与策略参数单源：掩码 = 在线核全集（Wave 2BF 起全域
-    /// 16 核——`(1u32 << UTIL_NR_CPU) - 1` = 0xFFFF）、capacity/fmax 直取
-    /// `PolicyParams::default_sim()`，其余三簇缺席。
+    /// 单域按容量选择层级，不按域序号选择；其余三个槽缺席。
     #[test]
     fn single_domain_topology_matches_policy() {
         let p = PolicyParams::default_sim();
-        let topo = single_domain_topology(p.capacity, p.fmax_khz);
-        // 2CC 升宽连坐（宽可 ≥ 32 位宽）：全掩码经 u64 移位后截断——
-        // UTIL_NR_CPU=32 时 (1u64<<32)-1 = 0x1_FFFF_FFFF，as u32 = MAX ✓。
-        assert_eq!(topo[0].cpu_mask,
-                   ((1u64 << berry_emface::UTIL_NR_CPU) - 1) as u32);
+        assert_eq!(p.capacity, 1024);
         assert_eq!(berry_emface::UTIL_NR_CPU, 32);
-        assert_eq!(topo[0].capacity, p.capacity);
-        assert_eq!(topo[0].fmax_khz, p.fmax_khz);
-        assert_eq!(topo[0].fmin_khz, CLUSTER_FMIN_KHZ);
-        for s in &topo[1..] {
-            assert_eq!(*s, ClusterSpec::ABSENT, "非首簇缺席");
+        for (capacity, tier) in [(400, 0), (401, 1), (700, 1), (701, 2), (920, 2), (921, 3), (1024, 3)] {
+            let topo = single_domain_topology(capacity, p.fmax_khz);
+            for (i, s) in topo.iter().enumerate() {
+                if i == tier {
+                    assert_eq!(s.cpu_mask, u32::MAX);
+                    assert_eq!(s.capacity, capacity);
+                    assert_eq!(s.fmax_khz, p.fmax_khz);
+                    assert_eq!(s.fmin_khz, CLUSTER_FMIN_KHZ);
+                } else {
+                    assert_eq!(*s, ClusterSpec::ABSENT);
+                }
+            }
         }
     }
 
