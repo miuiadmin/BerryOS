@@ -25,6 +25,19 @@ set -euo pipefail
 
 SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 
+# qemu-img 统一解析：PATH 优先；缺席时按常见安装前缀回退（GitHub 托管
+# runner 的 brew 前缀 /opt/homebrew / /usr/local 等），命中即修补 PATH——
+# 后续全部调用（convert/info/check）不改写形态。
+if ! command -v qemu-img >/dev/null 2>&1; then
+  for _dir in /home/linuxbrew/.linuxbrew/bin /opt/homebrew/bin /usr/local/bin /usr/bin; do
+    if [ -x "$_dir/qemu-img" ]; then
+      PATH="$_dir:$PATH"; export PATH
+      break
+    fi
+  done
+fi
+unset _dir
+
 # ---------- 磁盘格式核验（三面：qemu-img check + 魔数 + 容量） ----------
 check_format() {
   # $1 文件 $2 期望格式 $3 期望虚拟容量字节
@@ -185,7 +198,12 @@ PYX
 # ---------- 自检（零网络、合成小盘端到端） ----------
 selftest() {
   for bin in qemu-img python3 shasum; do
-    command -v "$bin" >/dev/null 2>&1 || { echo "export selftest: FAIL——环境缺 $bin" >&2; exit 1; }
+    command -v "$bin" >/dev/null 2>&1 || {
+      echo "export selftest: FAIL——环境缺 $bin（诊断：PATH=$PATH）" >&2
+      ls /home/linuxbrew/.linuxbrew/bin 2>/dev/null | grep -c qemu >&2 || true
+      ls /home/linuxbrew/.linuxbrew/Cellar/qemu/*/bin 2>/dev/null | head -8 >&2 || true
+      exit 1
+    }
   done
   local SELF_T
   SELF_T=$(mktemp -d "${TMPDIR:-/tmp}/berryos-export-selftest.XXXXXX")
