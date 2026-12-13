@@ -2874,8 +2874,14 @@ image-x86-kernel-probe: build-x86
         -Copt-level=2 -Cpanic=abort arch/x86_64/src/probe_user.rs -o "$stage/user.o"
     "$bin/rust-lld" -flavor ld -m elf_x86_64 -static --gc-sections --orphan-handling=error \
         -T arch/x86_64/link-probe-user.ld -z max-page-size=4096 -o "$stage/user.elf" "$stage/user.o"
-    "$bin/rust-objcopy" -O binary --only-section=.usrprog "{{X86_KERNEL}}" "$stage/pinned.rx"
-    "$bin/rust-objcopy" -O binary "$stage/user.elf" "$stage/user.rx"
+    # Linux 的 rust-objcopy 动态依赖同工具链 libLLVM，直接调用不经过 rustup。
+    rustlib="$(rustc --print sysroot)/lib"
+    objcopy() {
+        LD_LIBRARY_PATH="$rustlib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$bin/rust-objcopy" "$@"
+    }
+    objcopy -O binary --only-section=.usrprog "{{X86_KERNEL}}" "$stage/pinned.rx"
+    objcopy -O binary "$stage/user.elf" "$stage/user.rx"
+    test -s "$stage/pinned.rx"
     cmp "$stage/pinned.rx" "$stage/user.rx"
     python3 tools/mkcpio.py "$stage/ROOTFS.CPI" "boot/x86-probe.elf=$stage/user.elf"
     python3 tools/mkfat.py "$stage/berryos-x86-kernel-probe.img" \
