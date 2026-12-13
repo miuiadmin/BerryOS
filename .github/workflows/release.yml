@@ -127,7 +127,7 @@ jobs:
           python3 tools/verify-image-bundle.py out \
             --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
             --run-id "$GITHUB_RUN_ID" --ref "$GITHUB_REF" --event "$GITHUB_EVENT_NAME" \
-            --require-boot-version
+            --require-boot-version --require-arch aarch64 --require-variant-stamp
 
       - name: 纯 shell 镜像（CLI 版整盘 + EFI 自举到 bsh 交互）
         env:
@@ -165,6 +165,7 @@ jobs:
             cli-boot-serial.log build-record.json > SHA256SUMS.txt)
           cat out/shell-aarch64/SHA256SUMS.txt
           python3 tools/verify-image-bundle.py out/shell-aarch64 --variant shell \
+            --require-arch aarch64 --require-variant-stamp \
             --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
             --run-id "$GITHUB_RUN_ID" --ref "$GITHUB_REF" --event "$GITHUB_EVENT_NAME"
 

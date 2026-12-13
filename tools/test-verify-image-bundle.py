@@ -47,6 +47,91 @@ class BundleTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(diagnostic, result.stderr)
 
+    def test_disk_architecture_and_mixed_components(self):
+        from mkcpio import build_archive
+        from mkimage import build_image
+
+        def elf(machine):
+            data = bytearray(64)
+            data[:7] = b"\x7fELF\x02\x01\x01"
+            data[18:20] = machine.to_bytes(2, "little")
+            return bytes(data)
+
+        def efi(machine):
+            data = bytearray(158)
+            data[:2] = b"MZ"
+            data[60:64] = (64).to_bytes(4, "little")
+            data[64:68] = b"PE\0\0"
+            data[68:70] = machine.to_bytes(2, "little")
+            data[84:86] = (70).to_bytes(2, "little")
+            data[88:90] = b"\x0b\x02"
+            data[156:158] = (10).to_bytes(2, "little")
+            return bytes(data)
+
+        def pack(loader, kernel, shell, path="/EFI/BOOT/BOOTAA64.EFI", extra=()):
+            archive = build_archive([(b"bin/bsh", elf(shell)), *extra])
+            image, _ = build_image([
+                (path, efi(loader)),
+                ("/KERNEL.ELF", elf(kernel)), ("/INITRD.BIN", archive),
+            ], 9)
+            (self.root / self.names[0]).write_bytes(image)
+            self.write_record()
+
+        pack(0xAA64, 183, 183)
+        result = self.run_verify("--require-arch", "aarch64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_rejected("BOOTX64.EFI", "--require-arch", "x86_64")
+        for loader, kernel, shell, diagnostic in [
+            (0x8664, 183, 183, "expected COFF machine"),
+            (0xAA64, 62, 183, "/KERNEL.ELF: expected"),
+            (0xAA64, 183, 62, "/INITRD.BIN:bin/bsh: expected"),
+        ]:
+            with self.subTest(diagnostic=diagnostic):
+                pack(loader, kernel, shell)
+                self.assert_rejected(diagnostic, "--require-arch", "aarch64")
+
+        pack(0x8664, 62, 62, "/EFI/BOOT/BOOTX64.EFI")
+        result = self.run_verify("--require-arch", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_rejected("BOOTAA64.EFI", "--require-arch", "aarch64")
+
+        # A flat Release keeps both images beside one another. Never check the
+        # full disk when the Shell checksum table was selected (or vice versa).
+        stamp = (b"etc/berry-variant", b"shell\n")
+        strict = ("--require-arch", "aarch64", "--require-variant-stamp")
+        pack(0xAA64, 183, 183, extra=[stamp])
+        self.assert_rejected("unexpected etc/berry-variant", *strict)
+        pack(0xAA64, 183, 183)
+        self.manifest.rename(self.root / "SHA256SUMS-image.txt")
+        self.shell_fixture(b"bsh> type guifbd\nguifbd not found\ncli-efi-ok\nbsh> ")
+        for extra, reason in [([], "etc/berry-variant"),
+                              ([(stamp[0], b"shell")], "etc/berry-variant"),
+                              ([stamp, (b"bin/gui-wmd", b"unexpected")], "desktop entry")]:
+            pack(0xAA64, 183, 183, extra=extra)
+            self.assert_rejected(reason, "--variant", "shell", *strict)
+        pack(0xAA64, 183, 62, extra=[stamp])
+        self.assert_rejected("/INITRD.BIN:bin/bsh", "--variant", "shell", *strict)
+        pack(0xAA64, 183, 183, extra=[stamp])
+        self.manifest.rename(self.root / "SHA256SUMS-shell.txt")
+        for variant in ("full", "shell"):
+            result = self.run_verify("--layout", "release", "--variant", variant, *strict)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_variant_stamp_is_a_single_regular_file(self):
+        from image_arch import verify_variant
+        regular = (b"etc/berry-variant", 0o100644, b"shell\n")
+        for entries in ([regular, regular], [(regular[0], 0o120777, regular[2])]):
+            with self.assertRaisesRegex(ValueError, "unique regular"):
+                verify_variant(entries, "shell")
+        for executable in (b"berry-launcher", b"guifbd", b"gui-wmd", b"gui-inputd"):
+            with self.assertRaisesRegex(ValueError, "desktop entry"):
+                verify_variant([regular, (b"bin/" + executable, 0o100755, b"")], "shell")
+
+    def test_variant_stamp_requires_arch(self):
+        result = self.run_verify("--require-variant-stamp")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("requires --require-arch", result.stderr)
+
     def test_bundle_matches_run(self):
         result = self.run_verify()
         self.assertEqual(result.returncode, 0, result.stderr)
