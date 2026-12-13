@@ -30,6 +30,22 @@ FS/U1/U2/U3/B1/U4/TAB/INT/POLL/MMP/CLK/SIG/PS/BC/THR/EXIT 均结构性缺席）�
   - `launcher: click ready` **强制在席恰一次**（缺席即 FAIL，不 sleep
     回退——这是注入前的状态谓词门）；`--semantic-frames` 在此刻及停机后
     各验一次：就绪前恰四条 SEMFRAME，就绪后零条（含残片）；
+  - 语义点击臂 `--semantic-tap-cli <binary>`（可选，须与 `--only-a
+    --semantic-frames --input-path vnc` 联用，其他组合显式拒绝）：客机在
+    同一哨兵门内、点击前末帧（与第 4 条 SEMFRAME 同拍、同一次 a11y dump）
+    对 APPDEMO 所在 page0 输入格发一条独立命名 `launcher: SEMTARGET <帧号>
+    <104 hex>`。宿主核对恰一条且在 click ready 前（晚到/残片一律 FAIL，
+    终态重验）、帧号 == 末条 SEMFRAME（点击前末帧）、UI cell0 独立几何/
+    角色（P0 中心 == cell0_center、ROLE_BUTTON、Activate+Visible+非禁用、
+    界内、标签 UTF-8）；随后建临时显式 run 目录（meta.json 的
+    display_mode + QMP query-vnc 查得的本机 vnc.port，不猜端口）、有界
+    52B P0 与经独立检查构造的完整期望（berry.semantic-snapshot.v1 全对象
+    ），真实 subprocess 调用 CLI（无 --dry-run = 真连 RFB 真发指针事件）
+    并验证结构化响应；`sent` 只证宿主已写出两条指针事件——**客机执行仍由
+    CLICK/APPDEMO up/出窗/返回键标记面断，不拿发送当执行**。任何失败立即
+    FAIL，**不回退坐标或 QMP 注入**。常态隔离要求全日志零 SEMTARGET；带
+    哨兵但未选语义检查的 Boot A 与 Boot B 不限制回执条数（老
+    --semantic-frames 日志兼容）；
   - 单击注入通路 --input-path：qmp（默认——QMP 三批 abs → btn down →
     btn up）或 vnc（RFB PointerEvent 直通——QEMU 另挂 -vnc 127.0.0.1:0
     自动分配口，内建最小 RFB 客户端带 SetEncodings；gui8 点击历来走
@@ -67,8 +83,8 @@ FS/U1/U2/U3/B1/U4/TAB/INT/POLL/MMP/CLK/SIG/PS/BC/THR/EXIT 均结构性缺席）�
 - `--normal-boot`（常态隔离，可选）：同一镜像/tablet/数据盘拓扑但
   **不造 `GUI8.SMK`**；boot 一次，点击 APPDEMO，断言 spawn 仍发生
   （新增 `app APPDEMO up` == 1）、而 `CLICK`/`LAYOUTW`/`LAYOUT`、
-  `launcher: click ready` 和 `SEMFRAME` 零打印——证明标记只在哨兵支路出现，
-  常态点击行为不变且不新增任何标记。
+  `launcher: click ready`、`SEMFRAME` 和 `SEMTARGET` 零打印——证明标记
+  只在哨兵支路出现，常态点击行为不变且不新增任何标记。
 
 plumbing 自检（零 QEMU；含错 payload / 无哨兵 / 错 canonical / 重复计数
 / 顺序倒置负样本）：
@@ -134,6 +150,25 @@ SEMFRAME_TOKEN = "SEMFRAME"
 MARK_SEMFRAME = f"launcher: {SEMFRAME_TOKEN}"
 # 串口矩阵可粘在 launcher 前；记录本身须完整，以 LF 或 CRLF 结束。
 RE_SEMFRAME = re.compile(re.escape(MARK_SEMFRAME) + r" ([1-9][0-9]{0,19}) ([0-9a-f]{104})\r?\n")
+# —— 语义点击目标（GUI 冒烟 P0 元素 → berry semantic-tap 宿主 CLI）——
+# 客机在哨兵门内、Done 态样本（点击前末帧，与第 4 条 SEMFRAME 同拍同源）对
+# APPDEMO 所在 page0 输入格发的**单条**独立命名回执；宿主解码、独立核对后经
+# 真实 subprocess 调用 CLI 注入。与 SEMFRAME 同形（帧号 + 104 hex = 52B P0）
+# 而名异、互非子串——#98 的四条回执规则不受扰；常态（无哨兵）零打印。
+SEMTARGET_TOKEN = "SEMTARGET"
+MARK_SEMTARGET = f"launcher: {SEMTARGET_TOKEN}"
+RE_SEMTARGET = re.compile(re.escape(MARK_SEMTARGET) + r" ([1-9][0-9]{0,19}) ([0-9a-f]{104})\r?\n")
+# P0 记录 52B 布局（berry-ui sem::A11yRegion：node/parent u32 + x/y/w/h u16 +
+# role/actions/state/label_len u8 + label[32]；RE_SEMFRAME 的验码同式）。
+P0_FMT = "<IIHHHHBBBB32s"
+# berry-ui a11y 角色/动作/状态位（tools/berry 消费面同源值）：目标格须为按钮、
+# 可激活、可见且未禁用（与 CLI plan 门同判据，宿主独立再核一遍）。
+A11Y_ROLE_BUTTON = 1
+A11Y_ACTION_ACTIVATE = 2
+A11Y_STATE_VISIBLE = 1
+A11Y_STATE_DISABLED = 4
+# semantic-tap CLI 子进程帽（秒）：真连 RFB 真发指针事件；超时即 FAIL，不回退。
+SEM_TAP_TIMEOUT_S = 60.0
 # 矢量文字的两道门（字体图标线）：系统字库装上了——启动器打出这一行；没有文字退回
 # 点阵——图形进程递了字形存储区之后「文字引擎在位却退回点阵」的段数恒为零，一见非零
 # 宿主就打 `<进程>: text bitmap fallback n=…`。
@@ -1202,6 +1237,230 @@ def verify_presented_semantics(text: str) -> list[int]:
     return seqs
 
 
+def verify_semantic_target(
+    text: str,
+    w: int,
+    h: int,
+    sem_seqs: list[int],
+    log_path: Path | None = None,
+) -> dict:
+    """语义点击目标（SEMTARGET）验收：与 #98 SEMFRAME 同形的两头门（独立命名
+    独立计数，四条页锚规则不动）——click ready 前恰一条完整回执（目标唯一），
+    就绪后任何 `SEMTARGET`（含残片/坏 hex/无行尾）即 FAIL（最终拒绝晚到数据
+    ）；帧号 == 末条 SEMFRAME（客机同拍同源，即点击前末帧）；解码后独立核对
+    （不拿记录自述当真）：节点非零且不与父重合、52B 形态合法、标签 UTF-8、
+    role == ROLE_BUTTON、含 Activate 且可见未禁用、矩形界内非零、**UI cell0
+    独立几何**——中心 == cell0_center(w, h)。返回构造 CLI 输入所需的字段字典。
+    """
+    ready = text.find(MARK_CLICK_READY)
+    if ready < 0:
+        raise SmokeError("semantic target: missing click-ready boundary", log_path)
+    # 先查裸名再解码，避免正则跳过坏前缀、缺空格或同一行粘连的残片。
+    if text.find(SEMTARGET_TOKEN, ready) >= 0:
+        raise SmokeError("semantic target: SEMTARGET receipt emitted after click ready", log_path)
+    count = text.count(SEMTARGET_TOKEN, 0, ready)
+    if count != 1:
+        raise SmokeError(
+            f"semantic target: expected exactly one receipt, got {count}", log_path
+        )
+    marks = RE_SEMTARGET.findall(text, 0, ready)
+    if len(marks) != 1:
+        raise SmokeError("semantic target: malformed receipt", log_path)
+    frame = int(marks[0][0])
+    if frame >= (1 << 64):
+        raise SmokeError("semantic target: frame sequence exceeds u64", log_path)
+    if not sem_seqs or frame != sem_seqs[-1]:
+        last = sem_seqs[-1] if sem_seqs else None
+        raise SmokeError(
+            f"semantic target: frame {frame} != 点击前末帧（末条 SEMFRAME 的帧号 {last}）",
+            log_path,
+        )
+    record = bytes.fromhex(marks[0][1])
+    node, parent, x, y, rw, rh, role, actions, state, label_len, label32 = struct.unpack(P0_FMT, record)
+    if node == 0 or node == parent:
+        raise SmokeError("semantic target: invalid node anchor", log_path)
+    if label_len > 32 or any(label32[label_len:]):
+        raise SmokeError("semantic target: malformed P0 label", log_path)
+    try:
+        label = label32[:label_len].decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise SmokeError(f"semantic target: P0 label is not UTF-8: {e}", log_path) from e
+    if role != A11Y_ROLE_BUTTON:
+        raise SmokeError(
+            f"semantic target: role {role} != ROLE_BUTTON({A11Y_ROLE_BUTTON})",
+            log_path,
+        )
+    if not actions & A11Y_ACTION_ACTIVATE:
+        raise SmokeError("semantic target: target does not declare Activate", log_path)
+    if not state & A11Y_STATE_VISIBLE:
+        raise SmokeError("semantic target: target is not visible", log_path)
+    if state & A11Y_STATE_DISABLED:
+        raise SmokeError("semantic target: target is disabled", log_path)
+    if not rw or not rh:
+        raise SmokeError("semantic target: zero extents", log_path)
+    if x + rw > w or y + rh > h:
+        raise SmokeError(
+            f"semantic target: rect ({x},{y},{rw}x{rh}) outside screen {w}x{h}",
+            log_path,
+        )
+    cx, cy = cell0_center(w, h)
+    if (x + rw // 2, y + rh // 2) != (cx, cy):
+        raise SmokeError(
+            f"semantic target: cell0 独立几何不符——P0 中心 "
+            f"({x + rw // 2},{y + rh // 2}) != 统一显示模型 cell(0,0) 中心 ({cx},{cy})",
+            log_path,
+        )
+    return {
+        "frame": frame,
+        "node_id": node,
+        "parent_id": parent,
+        "x": x,
+        "y": y,
+        "w": rw,
+        "h": rh,
+        "role": role,
+        "actions": actions,
+        "state": state,
+        "label": label,
+    }
+
+
+def _semantic_tap_files(run_dir: Path, target: dict, w: int, h: int, port: int) -> tuple[Path, Path]:
+    """临时显式 run 目录四件套（meta.json / vnc.port / 有界 P0 / 完整期望）。
+
+    P0 = 经独立核对后的字段**重新打包**的单条 52B 记录；期望 = 同一批字段
+    独立构造的完整 `berry.semantic-snapshot.v1` 对象——两份都由本 rig 写、
+    CLI 只读。display_mode 用 fw_cfg 同源串形（`WxH@60`——CLI 侧解析 @ 后缀
+    不消费）；vnc.port = QMP query-vnc 查得的本机实口。
+    """
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "meta.json").write_text(
+        json.dumps({"display_mode": f"{w}x{h}@60"}), encoding="utf-8"
+    )
+    (run_dir / "vnc.port").write_text(str(port), encoding="utf-8")
+    label = target["label"].encode("utf-8")
+    record = struct.pack(
+        P0_FMT,
+        target["node_id"], target["parent_id"], target["x"], target["y"],
+        target["w"], target["h"], target["role"], target["actions"],
+        target["state"], len(label), label + b"\x00" * (32 - len(label)),
+    )
+    if len(record) != 52:
+        raise SmokeError(f"semantic tap: P0 记录 {len(record)}B != 52B（有界破缺）")
+    p0 = run_dir / "ui.p0"
+    p0.write_bytes(record)
+    expect = {
+        "v": 1, "t": "semantic_snapshot", "schema": "berry.semantic-snapshot.v1",
+        "source": "offline-file",
+        "regions": [{
+            "node_id": target["node_id"], "parent_id": target["parent_id"],
+            "x": target["x"], "y": target["y"], "w": target["w"], "h": target["h"],
+            "role": target["role"], "actions": target["actions"],
+            "state": target["state"], "label": target["label"],
+        }],
+    }
+    expect_path = run_dir / "expect.json"
+    expect_path.write_text(json.dumps(expect), encoding="utf-8")
+    return p0, expect_path
+
+
+def _semantic_tap_click(boot: "Boot", target: dict, w: int, h: int, cli: str) -> None:
+    """语义点击注入（--semantic-tap-cli）：真实 subprocess 调用 berry semantic-tap。
+
+    - 端口发现不走猜：query-vnc 探 QEMU `-vnc 127.0.0.1:0` 自动避让后的本机
+      实口写进临时 run 目录的 vnc.port（须 --input-path vnc 联用的原因——
+      QEMU 得挂着 VNC，CLI 才有 RFB 可连）。
+    - 真实调用（无 --dry-run = 真连 RFB 真发指针事件）：CLI 自带 RFB 握手尺寸
+      门与目标资格门；宿主对**结构化响应**验收（schema/status=sent/x,y ==
+      独立几何中心/screen == 串口几何/node_id/guest_confirmed 与
+      frame_confirmed 恒 false）。`sent` 只证宿主已写出两条指针事件——**客机
+      执行仍由 CLICK/APPDEMO up/出窗/返回键标记面断，不拿发送当执行**。
+    - 任何失败（起不来/非零退出/坏 JSON/响应漂移/超时）立即 FAIL——
+      **不回退坐标或 QMP 注入**。
+    """
+    assert boot.qmp is not None
+    port = vnc_port_from_qmp(boot.qmp)
+    run_dir = boot.run_dir / "sem-tap"
+    p0, expect_path = _semantic_tap_files(run_dir, target, w, h, port)
+    cmd = [
+        cli, "semantic-tap",
+        "--run", str(run_dir),
+        "--input", str(p0),
+        "--expect", str(expect_path),
+        "--node-id", str(target["node_id"]),
+        "--json",
+    ]
+    log(
+        f"boot {boot.phase}: 语义点击注入——真实调用 subprocess：{shlex.join(cmd)}"
+        f"（vnc.port={port}，display_mode={w}x{h}@60）"
+    )
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=SEM_TAP_TIMEOUT_S
+        )
+    except subprocess.TimeoutExpired as e:
+        raise SmokeError(
+            f"boot {boot.phase}: semantic-tap CLI {SEM_TAP_TIMEOUT_S:.0f}s 未归"
+            "（不回退坐标或 QMP 注入）",
+            boot.log_path,
+        ) from e
+    except OSError as e:
+        raise SmokeError(
+            f"boot {boot.phase}: semantic-tap CLI 起不来：{e}", boot.log_path
+        ) from e
+    out = (proc.stdout or "").strip()
+    if proc.returncode != 0:
+        raise SmokeError(
+            f"boot {boot.phase}: semantic-tap CLI 退出码 {proc.returncode}"
+            f"（不回退坐标或 QMP 注入）：{(proc.stderr or out)[:400]}",
+            boot.log_path,
+        )
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    if len(lines) != 1:
+        raise SmokeError(
+            f"boot {boot.phase}: semantic-tap CLI 输出须恰一行 JSON，实得 {len(lines)} 行",
+            boot.log_path,
+        )
+    try:
+        resp = json.loads(lines[0])
+    except json.JSONDecodeError as e:
+        raise SmokeError(
+            f"boot {boot.phase}: semantic-tap CLI 输出非 JSON：{lines[0][:200]}",
+            boot.log_path,
+        ) from e
+    if not isinstance(resp, dict):
+        raise SmokeError(
+            f"boot {boot.phase}: semantic-tap CLI 响应非 JSON 对象：{resp!r}",
+            boot.log_path,
+        )
+    cx, cy = cell0_center(w, h)
+    # 逐域结构化验收（sent 只证宿主写出指针事件；客机确认恒 false——
+    # 发送≠执行，客机执行由标记面断）。
+    want = {
+        "schema": "berry.semantic-tap.v1",
+        "status": "sent",
+        "node_id": target["node_id"],
+        "guest_confirmed": False,
+        "frame_confirmed": False,
+    }
+    problems = [f"{k}={resp.get(k)!r}" for k, v in want.items() if resp.get(k) != v]
+    if (resp.get("x"), resp.get("y")) != (cx, cy):
+        problems.append(f"x,y=({resp.get('x')!r},{resp.get('y')!r}) != ({cx},{cy})")
+    if list(resp.get("screen") or ()) != [w, h]:
+        problems.append(f"screen={resp.get('screen')!r} != [{w},{h}]")
+    if problems:
+        raise SmokeError(
+            f"boot {boot.phase}: semantic-tap CLI 结构化响应不符（不回退坐标或 QMP 注入）："
+            + "；".join(problems),
+            boot.log_path,
+        )
+    log(
+        f"boot {boot.phase}: semantic-tap CLI 响应 ok（status=sent，"
+        f"({cx},{cy})，node={target['node_id']}，screen {w}x{h}；"
+        f"发送≠执行——客机执行由 {MARK_CLICK}/{MARK_APP_DEMO_UP} 标记面断）"
+    )
+
+
 def verify_boot_a_click(
     text: str,
     ready_pos: int,
@@ -1527,8 +1786,9 @@ def verify_normal_boot(
     quiet_before: int,
     log_path: Path | None = None,
 ) -> None:
-    """常态隔离验收：spawn 仍发生，但零 CLICK/LAYOUTW/LAYOUT/click ready/SEMFRAME。"""
+    """常态隔离验收：spawn 仍发生，但零 CLICK/LAYOUTW/LAYOUT/click ready/SEMFRAME/SEMTARGET。"""
     _require_exact_count(text, SEMFRAME_TOKEN, 0, "normal boot", log_path)
+    _require_exact_count(text, SEMTARGET_TOKEN, 0, "normal boot", log_path)
     _require_exact_count(text, MARK_CLICK_ANY, 0, "normal boot", log_path)
     _require_exact_count(text, MARK_LAYOUTW, 0, "normal boot", log_path)
     _require_exact_count(text, MARK_LAYOUT, 0, "normal boot", log_path)
@@ -2043,6 +2303,13 @@ def back_and_shoot(
 def run_dual_boot(args) -> int:
     preflight(args)
     print_marker_status()
+    # 语义点击臂的依赖前置（起 QEMU 前先红）：CLI 得是可执行文件。
+    if args.semantic_tap_cli:
+        cli = Path(args.semantic_tap_cli)
+        if not cli.is_file() or not os.access(cli, os.X_OK):
+            raise SmokeError(
+                f"--semantic-tap-cli 不可执行：{cli}（先构建 berry CLI）"
+            )
     if args.require_markers:
         status = launcher_marker_status()
         missing = [k for k, v in status.items() if v is not True]
@@ -2108,6 +2375,22 @@ def run_dual_boot(args) -> int:
         cx, cy = cell0_center(w, h)
         log(f"boot A: display {w}x{h}（{src}）→ cell(0,0) 中心 ({cx},{cy})")
 
+        # 语义点击臂：点击前末帧的目标记录核对（恰一条、帧号 == 末条
+        # SEMFRAME、UI cell0 独立几何/角色）——失败即红，不回退坐标或 QMP。
+        # （--semantic-tap-cli 须与 --semantic-frames 联用——seqs 已在席。）
+        sem_target: dict | None = None
+        if args.semantic_tap_cli:
+            sem_target = verify_semantic_target(
+                boot_a.log.text, w, h, seqs, boot_a.log_path
+            )
+            log(
+                f"boot A: SEMTARGET 就绪（帧 {sem_target['frame']}（点击前末帧），"
+                f"node {sem_target['node_id']}，格中心 "
+                f"({sem_target['x'] + sem_target['w'] // 2},"
+                f"{sem_target['y'] + sem_target['h'] // 2})，"
+                f"label {sem_target['label']!r}）"
+            )
+
         boot_a.qmp_connect()
         # 点开前的基线帧（看屏幕的参照）；尺寸要对上串口几何，对不上就是截屏面不对，fail closed。
         rect = content_rect(w, h)
@@ -2117,7 +2400,12 @@ def run_dual_boot(args) -> int:
         # 验证面 FAIL 兜住，不静默吞）。qmp 连接在 vnc 形下同样在席
         # （quit 收尾 + query-vnc 端口发现都走它）。
         _aged_wait("boot A", args.aged_minutes)
-        _inject_click(boot_a, cx, cy, w, h)
+        if sem_target is not None:
+            # 真实 subprocess 调 CLI 注入（真连 RFB 真发指针事件）；客机执行
+            # 仍由下面的 CLICK/APPDEMO 等待窗断——不拿发送当执行。
+            _semantic_tap_click(boot_a, sem_target, w, h, args.semantic_tap_cli)
+        else:
+            _inject_click(boot_a, cx, cy, w, h)
 
         # 点击后等待三项同时成立：CLICK 恰一、LAYOUTW、新增 APPDEMO up。
         # （批B BANDR 不入等待集——首触发 = guifbd seed 自验证拍，boot 期
@@ -2167,6 +2455,12 @@ def run_dual_boot(args) -> int:
         )
         if args.semantic_frames:
             log(f"boot A: semantic page anchors 0→1→2→0 verified on frames {seqs}")
+        if args.semantic_tap_cli:
+            # 终态重验（停机后读完全量串口）：恰一条、点击前末帧、晚到零
+            # ——点击/返回/停机期间才到的任何 SEMTARGET 数据一律拒绝。
+            full_seqs = verify_presented_semantics(watcher_a.text)
+            verify_semantic_target(watcher_a.text, w, h, full_seqs, log_path_a)
+            log("boot A: SEMTARGET 终态 ok（恰一条、点击前末帧、晚到零）")
         verify_vector_text("A", watcher_a.text, log_path_a)
         log(
             "boot A: 精确计数 CLICK×1 LAYOUTW×1 LAYOUT×0；"
@@ -2187,6 +2481,11 @@ def run_dual_boot(args) -> int:
             log(
                 "PASS（--only-a）：Boot A 单击 + LAYOUTW + canonical 落盘读回；"
                 "Boot B 未跑"
+                + (
+                    "；语义点击臂：SEMTARGET → berry semantic-tap 真实链路"
+                    if args.semantic_tap_cli
+                    else ""
+                )
             )
             return 0
 
@@ -2336,7 +2635,7 @@ def run_normal_boot(args) -> int:
         verify_data_disk(disk, expect_smoke=False)
         log(
             "normal-boot: spawn 仍发生（新增 APPDEMO up×1），"
-            "且 CLICK/LAYOUTW/LAYOUT/click ready/SEMFRAME 全零"
+            "且 CLICK/LAYOUTW/LAYOUT/click ready/SEMFRAME/SEMTARGET 全零"
         )
 
         success = True
@@ -2390,7 +2689,7 @@ def dry_run(args) -> int:
                 MARK_PAGE,
                 MARK_APP_DEMO_UP,
                 f"ZERO {MARK_CLICK_ANY} / {MARK_LAYOUTW} / {MARK_LAYOUT} / "
-                f"{MARK_CLICK_READY} / {SEMFRAME_TOKEN}",
+                f"{MARK_CLICK_READY} / {SEMFRAME_TOKEN} / {SEMTARGET_TOKEN}",
             ]
             cmd = qemu_command(
                 args,
@@ -2404,6 +2703,13 @@ def dry_run(args) -> int:
         else:
             if args.semantic_frames:
                 log("dry-run: boot A 就绪时与停机后各验 SEMFRAME：click ready 前恰四条、之后零条")
+            if args.semantic_tap_cli:
+                log(
+                    "dry-run: 语义点击臂 = --semantic-tap-cli（点击前末帧的 "
+                    "SEMTARGET 记录 → 独立核对 → 真实 subprocess 调 "
+                    f"{args.semantic_tap_cli} 注入；客机执行由 CLICK/APPDEMO "
+                    "标记面断，失败不回退坐标或 QMP）"
+                )
             for suffix, markers, zero in (
                 (
                     "a",
@@ -2641,6 +2947,60 @@ class MockRfb:
             raise self.error
 
 
+# —— 自检夹具：极小假 berry CLI（--semantic-tap-cli 臂）。真子进程、罐头
+#    响应——不重做 CLI 的 P0 规划/期望比对/RFB 门（那些归 tools/berry 自测
+#    与实靴），只命中 rig 侧验收：调用形（真 flags 落档）、结构化响应验收
+#    与失败不回退。MODE 逐档篡改一域供负样本。——
+_TAP_STUB_SRC = '''#!/usr/bin/env python3
+import json
+import sys
+
+MODE = __MODE__
+argv = sys.argv[1:]
+assert argv and argv[0] == "semantic-tap", argv
+flags = {}
+i = 1
+while i < len(argv):
+    if argv[i] in ("--run", "--input", "--expect", "--node-id"):
+        flags[argv[i]] = argv[i + 1]
+        i += 2
+    else:
+        i += 1
+for k in ("--run", "--input", "--expect", "--node-id"):
+    assert k in flags, k
+with open(flags["--run"] + "/stub.flags.json", "w") as fh:
+    fh.write(json.dumps(flags))
+if MODE == "fail":
+    print(json.dumps({"v": 1, "t": "error", "code": 3, "message": "stub"}))
+    sys.exit(3)
+resp = {
+    "v": 1, "t": "semantic_tap", "schema": "berry.semantic-tap.v1",
+    "source": "offline-file", "run": flags["--run"],
+    "node_id": int(flags["--node-id"]), "x": 115, "y": 146,
+    "screen": [800, 600], "status": "sent",
+    "guest_confirmed": False, "frame_confirmed": False,
+}
+if MODE == "planned":
+    resp["status"] = "planned"
+elif MODE == "x-off":
+    resp["x"] = 116
+elif MODE == "guest-confirmed":
+    resp["guest_confirmed"] = True
+elif MODE == "bad-json":
+    print("{oops")
+    sys.exit(0)
+print(json.dumps(resp))
+'''
+
+
+def _tap_stub_cli(tmp: Path, mode: str) -> Path:
+    """极小假 berry CLI：罐头 sent 响应 + MODE 篡改一档（真子进程入口）。"""
+    path = tmp / f"berry-tap-stub-{mode}.py"
+    path.write_text(_TAP_STUB_SRC.replace("__MODE__", repr(mode)), encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
 class WarnCapture:
     """自检夹具：临时接管模块级 warn（收集告警行），退出时还原。"""
 
@@ -2740,6 +3100,242 @@ def self_test(args) -> int:
             "semantic frames missing line ending",
             lambda: verify_presented_semantics("\n".join(semantic_lines) + MARK_CLICK_READY),
             "malformed receipt",
+        )
+
+        # 0b) 语义点击目标（SEMTARGET）：正例 + 独立核对负样本 + #98 兼容。
+        #     记录取 cell(0,0) 的真实形（800x600 → 格 133x133 @ (49,80)，中心
+        #     (115,146) == cell0_center）；帧号 = 末条 SEMFRAME 的 8（点击前末帧）。
+        def target_line(
+            seq: int, node: int, label: bytes, *, x: int = 49, y: int = 80,
+            w: int = 133, h: int = 133, role: int = 1, actions: int = 2,
+            state: int = 1, parent: int = 40, label_len: int | None = None,
+        ) -> str:
+            n = len(label) if label_len is None else label_len
+            record = struct.pack(
+                P0_FMT, node, parent, x, y, w, h, role, actions, state, n,
+                label + b"\x00" * (32 - len(label)),
+            )
+            return f"launcher: SEMTARGET {seq} {record.hex()}"
+
+        def target_sample(target_lines):
+            # 客机同拍序：四条页锚回执 → 目标记录 → click ready。
+            return "\n".join([*semantic_lines, *target_lines, MARK_CLICK_READY, ""])
+
+        demo_label = "演示".encode()
+        good_target = target_line(8, 7, demo_label)
+        got = verify_semantic_target(
+            target_sample([good_target]), 800, 600, [1, 3, 6, 8]
+        )
+        if got != {
+            "frame": 8, "node_id": 7, "parent_id": 40, "x": 49, "y": 80,
+            "w": 133, "h": 133, "role": 1, "actions": 2, "state": 1,
+            "label": "演示",
+        }:
+            raise SmokeError(f"semantic target: 正例解码异常：{got}")
+        noisy_target = "AAAA" + target_sample([good_target])
+        if verify_semantic_target(
+            noisy_target.replace("\n", "\r\n"), 800, 600, [1, 3, 6, 8]
+        ) != got:
+            raise SmokeError("semantic target: noisy serial / CRLF 解码漂移")
+        for name, lines, reason in (
+            ("缺席", [], "exactly one"),
+            ("重复", [good_target, target_line(9, 7, demo_label)], "exactly one"),
+            ("截断", [good_target[:-2]], "malformed receipt"),
+            ("帧号非末帧", [target_line(7, 7, demo_label)], "点击前末帧"),
+            ("角色漂移", [target_line(8, 7, demo_label, role=2)], "role 2"),
+            ("无 Activate", [target_line(8, 7, demo_label, actions=0)], "Activate"),
+            ("不可见", [target_line(8, 7, demo_label, state=0)], "not visible"),
+            ("禁用", [target_line(8, 7, demo_label, state=5)], "disabled"),
+            ("中心偏移", [target_line(8, 7, demo_label, x=50)], "独立几何"),
+            ("出屏", [target_line(8, 7, demo_label, y=500)], "outside screen"),
+            ("零宽", [target_line(8, 7, demo_label, w=0)], "zero extents"),
+            ("节点为零", [target_line(8, 0, demo_label)], "node"),
+            ("节点=父", [target_line(8, 40, demo_label)], "node"),
+            ("非 UTF-8 标签", [target_line(8, 7, b"\xff\xfe")], "UTF-8"),
+            ("标签尾随非零", [target_line(8, 7, b"AB", label_len=1)], "malformed P0 label"),
+        ):
+            _red(
+                f"semantic target {name}",
+                lambda lines=lines: verify_semantic_target(
+                    target_sample(lines), 800, 600, [1, 3, 6, 8]
+                ),
+                reason,
+            )
+        for name, late, reason in (
+            ("晚到完整", target_line(9, 7, demo_label) + "\n", "after click ready"),
+            ("晚到残片", MARK_SEMTARGET, "after click ready"),
+            ("晚到裸名", "SEMTARGET", "after click ready"),
+        ):
+            _red(
+                f"semantic target {name}",
+                lambda late=late: verify_semantic_target(
+                    target_sample([good_target]) + late, 800, 600, [1, 3, 6, 8]
+                ),
+                reason,
+            )
+        _red(
+            "semantic target 就绪前坏前缀",
+            lambda: verify_semantic_target(
+                target_sample(["SEMTARGET:" + good_target, good_target]),
+                800, 600, [1, 3, 6, 8],
+            ),
+            "exactly one",
+        )
+        _red(
+            "semantic target 缺 click ready 边界",
+            lambda: verify_semantic_target(
+                "\n".join([*semantic_lines, good_target]) + "\n", 800, 600, [1, 3, 6, 8]
+            ),
+            "missing click-ready boundary",
+        )
+        _red(
+            "semantic target 缺 SEMFRAME 末帧",
+            lambda: verify_semantic_target(
+                target_sample([good_target]), 800, 600, []
+            ),
+            "点击前末帧",
+        )
+        log(
+            "self-test: SEMTARGET ok（正例/CRLF；缺席、重复、截断、帧号、角色、"
+            "Activate/可见/禁用、几何、出屏、零宽、节点、UTF-8、标签形态、晚到、"
+            "缺边界各红在点上）"
+        )
+        # 0c) 语义点击注入（--semantic-tap-cli）：极小假 CLI（真子进程、罐头
+        #     响应）+ 假 QMP（query-vnc 端口发现）——调用形、临时四件套、结构
+        #     化响应验收与失败不回退。CLI 自身的 P0 规划/期望比对/RFB 门归
+        #     tools/berry 自测与实靴。
+        def _drop_sock_dir(boot: Boot) -> None:
+            shutil.rmtree(boot.sock_dir, ignore_errors=True)
+
+        class _TapQmp:
+            """query-vnc 桩：只答端口发现；别的命令报错（点击必须走 CLI 的
+            RFB，不走 QMP——失败不回退）。"""
+
+            def __init__(self, port: int):
+                self.port = port
+                self.calls: list[str] = []
+
+            def execute(self, cmd, arguments=None):
+                self.calls.append(cmd)
+                if cmd == "query-vnc":
+                    return {"enabled": True, "service": str(self.port)}
+                raise AssertionError(f"tap 桩外的 QMP 命令：{cmd}")
+
+        def _tap_boot(name: str) -> Boot:
+            d = tmp / f"tap-{name}"
+            d.mkdir()
+            fb = Boot("A", args, d, d / "disk.img", "a")
+            fb.qmp = _TapQmp(5999)  # type: ignore[assignment]
+            return fb
+
+        tap_target = {
+            "frame": 8, "node_id": 7, "parent_id": 40, "x": 49, "y": 80,
+            "w": 133, "h": 133, "role": 1, "actions": 2, "state": 1,
+            "label": "演示",
+        }
+        stub_good = _tap_stub_cli(tmp, "good")
+        fb = _tap_boot("ok")
+        with contextlib.redirect_stdout(io.StringIO()):
+            _semantic_tap_click(fb, dict(tap_target), 800, 600, str(stub_good))
+        # 临时显式四件套 + 真实 subprocess 调用形（CLI 实拍到的 flags）：
+        # display_mode / QMP 查得端口 / 有界 P0 重打包 / 完整期望 / 旗标对上。
+        tap_dir = fb.run_dir / "sem-tap"
+        expect_want = {
+            "v": 1, "t": "semantic_snapshot",
+            "schema": "berry.semantic-snapshot.v1", "source": "offline-file",
+            "regions": [{
+                "node_id": 7, "parent_id": 40, "x": 49, "y": 80, "w": 133,
+                "h": 133, "role": 1, "actions": 2, "state": 1, "label": "演示",
+            }],
+        }
+        for got_f, want_f, what in (
+            (json.loads((tap_dir / "meta.json").read_text(encoding="utf-8")),
+             {"display_mode": "800x600@60"}, "meta.json display_mode"),
+            ((tap_dir / "vnc.port").read_text(encoding="utf-8").strip(),
+             "5999", "vnc.port != query-vnc 查得端口"),
+            ((tap_dir / "ui.p0").read_bytes(),
+             struct.pack(P0_FMT, 7, 40, 49, 80, 133, 133, 1, 2, 1, 6,
+                         demo_label + b"\x00" * (32 - len(demo_label))),
+             "有界 P0 != 重打包 52B 记录"),
+            (json.loads((tap_dir / "expect.json").read_text(encoding="utf-8")),
+             expect_want, "完整期望构造"),
+            (json.loads((tap_dir / "stub.flags.json").read_text(encoding="utf-8")),
+             {"--run": str(tap_dir), "--input": str(tap_dir / "ui.p0"),
+              "--expect": str(tap_dir / "expect.json"), "--node-id": "7"},
+             "CLI 调用形漂移"),
+        ):
+            if got_f != want_f:
+                raise SmokeError(f"语义点击臂 {what}：{got_f!r}")
+        if fb.qmp.calls != ["query-vnc"]:
+            raise SmokeError(
+                f"语义点击臂对 QMP 只该问 query-vnc（端口发现），实得 {fb.qmp.calls}"
+            )
+        _drop_sock_dir(fb)
+        # 负样本：响应逐域漂移/坏 JSON/非零退出各红，且不回退坐标或 QMP。
+        for mode, needle in (
+            ("planned", "status"),
+            ("x-off", "x,y"),
+            ("guest-confirmed", "guest_confirmed"),
+            ("bad-json", "非 JSON"),
+            ("fail", "退出码 3"),
+        ):
+            fb = _tap_boot(f"bad-{mode}")
+            stub = _tap_stub_cli(tmp, mode)
+            _red(
+                f"semantic-tap CLI {mode}",
+                lambda fb=fb, stub=stub: _semantic_tap_click(
+                    fb, dict(tap_target), 800, 600, str(stub)
+                ),
+                needle,
+            )
+            _drop_sock_dir(fb)
+        if SEM_TAP_TIMEOUT_S != 60.0:
+            raise SmokeError(
+                f"SEM_TAP_TIMEOUT_S 现值 {SEM_TAP_TIMEOUT_S!r} ≠ 登记值 60.0："
+                "改值要同步改自检"
+            )
+        # 限定门：--semantic-tap-cli 缺任一联用旗（含 qmp 通路）显式拒（rc=2）。
+        for argv, label in (
+            (["--semantic-tap-cli", "x"], "缺全部联用旗"),
+            (["--semantic-tap-cli", "x", "--only-a"], "缺 --semantic-frames"),
+            (["--semantic-tap-cli", "x", "--only-a", "--semantic-frames"], "缺 --input-path vnc"),
+            (
+                ["--semantic-tap-cli", "x", "--only-a", "--semantic-frames", "--input-path", "qmp"],
+                "qmp 通路",
+            ),
+        ):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = main(argv)
+            if rc != 2:
+                raise SmokeError(f"{label}：--semantic-tap-cli 限定未拒（rc={rc}）")
+        seen_tap: dict = {}
+
+        def _tap_runner(a):
+            seen_tap["cli"] = a.semantic_tap_cli
+            return 0
+
+        saved_runner = MODE_RUNNERS["dual-boot"]
+        MODE_RUNNERS["dual-boot"] = _tap_runner
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = main(
+                    [
+                        "--semantic-tap-cli", str(stub_good),
+                        "--only-a", "--semantic-frames",
+                        "--input-path", "vnc",
+                    ]
+                )
+        finally:
+            MODE_RUNNERS["dual-boot"] = saved_runner
+        if rc != 0 or seen_tap.get("cli") != str(stub_good):
+            raise SmokeError(
+                f"--semantic-tap-cli 正例派发异常：rc={rc} seen={seen_tap}"
+            )
+        log(
+            "self-test: 语义点击注入 ok（真子进程假 CLI：临时 meta.json/"
+            "vnc.port/有界 P0/完整期望四件套与调用形对上、QMP 只答 query-vnc；"
+            "status/坐标/客机确认漂移、坏 JSON、退出码 3 各红且不回退；限定门 "
+            "rc=2、正例派发到位）"
         )
 
         # 1) FAT12 + 印章 + 精确 GUI8.SMK payload
@@ -2880,7 +3476,22 @@ def self_test(args) -> int:
                 lambda text=semantic_a + late: verify_boot_a_click(text, sem_pos, 0, 0, semantic_frames=True),
                 "after click ready",
             )
-        log("self-test: Boot A SEMFRAME 就绪与终态 ok（多余、残片、序号越界、晚到均 FAIL）")
+        # #98 兼容：SEMTARGET 在场（就绪前插入或就绪后晚到）都不扰四条页锚
+        # 回执规则——未选语义点击臂的 --semantic-frames 照旧绿（老日志兼容）；
+        # 晚到的 SEMTARGET 只有语义点击臂自己的终态门会红。
+        sem_and_target = semantic_a.replace(
+            MARK_CLICK_READY + "\n", good_target + "\n" + MARK_CLICK_READY + "\n"
+        )
+        verify_boot_a_click(
+            sem_and_target, sem_and_target.index(MARK_CLICK_READY), 0, 0,
+            semantic_frames=True,
+        )
+        verify_boot_a_click(
+            sem_and_target + target_line(9, 7, demo_label) + "\n",
+            sem_and_target.index(MARK_CLICK_READY), 0, 0,
+            semantic_frames=True,
+        )
+        log("self-test: Boot A SEMFRAME 就绪与终态 ok（多余、残片、序号越界、晚到均 FAIL；SEMTARGET 在场不扰 #98 四条回执规则）")
         expect_error(
             "Boot A 重复 CLICK",
             lambda: verify_boot_a_click(
@@ -2997,6 +3608,8 @@ def self_test(args) -> int:
         )
         verify_boot_b(fake_b)
         verify_boot_b(fake_b + semantic_lines[0] + "\n")  # Boot B 不等 click ready 或四条回执
+        # Boot B 带哨兵也发单条 SEMTARGET——隔离腿不限制回执条数（#98 同政策）。
+        verify_boot_b(fake_b + good_target + "\n")
         expect_error(
             "Boot B 重复 LAYOUT",
             lambda: verify_boot_b(fake_b + "LAYOUT ok n=2\n"),
@@ -3102,6 +3715,16 @@ def self_test(args) -> int:
                 lambda sample=sample, pos=pos: verify_normal_boot(sample, pos, 0, 0),
                 "SEMFRAME",
             )
+        for leak, label in (
+            (good_target, "完整回执"),
+            (MARK_SEMTARGET, "残片"),
+            ("SEMTARGET?", "裸名"),
+        ):
+            _red(
+                f"常态隔离泄漏 SEMTARGET（{label}）",
+                lambda leak=leak: verify_normal_boot(fake_n + leak + "\n", snap_n, 0, 0),
+                "SEMTARGET",
+            )
         for needle, label in (
             (MARK_CLICK_ANY + "1\n", "CLICK"),
             (MARK_LAYOUTW + "\n", "LAYOUTW"),
@@ -3123,7 +3746,7 @@ def self_test(args) -> int:
         )
         log(
             "self-test: 常态隔离断言 ok（新 APPDEMO×1；CLICK/LAYOUTW/"
-            "LAYOUT/click ready/SEMFRAME/APPQUIET 全零）"
+            "LAYOUT/click ready/SEMFRAME/SEMTARGET/APPQUIET 全零）"
         )
 
         # 3c) 看屏幕的纯函数：返回键中心（紧凑档 800x600 → (280,570)）、内容带 (0,44,800,512)；
@@ -3747,7 +4370,10 @@ def self_test(args) -> int:
             help_text = build_parser().format_help()
         except ValueError as e:
             raise SmokeError(f"argparse help 文案格式化失败：{e}") from e
-        for needle in ("--normal-boot", "--self-test", "--skip-freshness-check"):
+        for needle in (
+            "--normal-boot", "--self-test", "--skip-freshness-check",
+            "--semantic-tap-cli", "--semantic-frames",
+        ):
             if needle not in help_text:
                 raise SmokeError(f"help 文案缺 {needle!r}")
         log("self-test: argparse 文案通过（help 可格式化；在册旗标点名在席）")
@@ -3886,7 +4512,8 @@ def self_test(args) -> int:
             "SELFTEST PASS（精确哨兵/canonical 109B/精确计数与顺序/"
             "常态隔离/geometry/看屏幕纯函数/返回键观察步/看屏幕主流程/信号处理器/"
             "Boot 生命周期/起机窗内信号/镜像新鲜度门/argparse 文案/模式派发/"
-            "log/QMP/RFB 直通臂；零 QEMU）"
+            "log/QMP/RFB 直通臂/"
+            "SEMTARGET 独立核对+语义点击臂真子进程假 CLI；零 QEMU）"
         )
         return 0
     finally:
@@ -3945,6 +4572,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  python3 tools/gui8-smoke.py --dry-run --input-path vnc\n"
             "  python3 tools/gui8-smoke.py --image out/berryos.img\n"
             "  python3 tools/gui8-smoke.py --image out/berryos.img --input-path vnc\n"
+            "  python3 tools/gui8-smoke.py --image out/berryos.img --only-a "
+            "--semantic-frames --input-path vnc \\\n"
+            "      --semantic-tap-cli <berry 可执行>\n"
             "  python3 tools/gui8-smoke.py --normal-boot\n"
             "  GUI8_KEEP=1 just gui8-smoke\n"
         ),
@@ -4015,6 +4645,18 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--only-a", action="store_true", help="只跑 Boot A（plumbing）")
     ap.add_argument("--semantic-frames", action="store_true",
                     help="verify P0 page anchors tied to Boot A presented-frame receipts")
+    ap.add_argument(
+        "--semantic-tap-cli",
+        metavar="BINARY",
+        default=None,
+        help="语义点击臂：真实 subprocess 调用 berry semantic-tap（BINARY = "
+        "berry CLI 可执行）注入 Boot A 单击——客机先在点击前末帧对 APPDEMO "
+        "所在 page0 输入格发一条 SEMTARGET P0 记录，宿主独立核对几何/角色后 "
+        "建临时 run 目录（meta.json + QMP 查得的 vnc.port）、有界 P0 与完整期"
+        "望再真调 CLI；status=sent 只证宿主写出指针事件，客机执行仍由 "
+        "CLICK/APPDEMO 标记面断；失败不回退坐标或 QMP 注入。须与 --only-a "
+        "--semantic-frames --input-path vnc 联用，其他组合显式拒绝",
+    )
     ap.add_argument("--dry-run", action="store_true", help="只建盘并打印 QEMU 命令")
     ap.add_argument("--self-test", action="store_true", help="无 QEMU 自检")
     ap.add_argument("--require-markers", action="store_true", help="launcher 标记未合并即提前 FAIL")
@@ -4055,6 +4697,24 @@ def main(argv=None) -> int:
             "（vnc 臂只立 dual boot A 注入面，该腿注入保持 QMP）",
             file=sys.stderr, flush=True)
         return 2
+    # 语义点击臂限定：只立 dual Boot A + SEMFRAME 面 + VNC 直通注入（CLI 连
+    # 的是 QEMU 的 VNC 口——不挂 -vnc 无 RFB 可连）；其他组合显式拒绝，防
+    # 「静默忽略被误读为已走语义点击」。
+    if args.semantic_tap_cli:
+        missing = []
+        if not args.only_a:
+            missing.append("--only-a")
+        if not args.semantic_frames:
+            missing.append("--semantic-frames")
+        if args.input_path != "vnc":
+            missing.append("--input-path vnc")
+        if missing:
+            print(
+                "gui8-smoke: FAIL: --semantic-tap-cli 须与 --only-a "
+                "--semantic-frames --input-path vnc 联用（语义点击臂只立 "
+                "dual Boot A 的 VNC 直通注入面），缺：" + " ".join(missing),
+                file=sys.stderr, flush=True)
+            return 2
     try:
         return MODE_RUNNERS[dispatch_mode(args)](args)
     except SmokeInterrupted as e:

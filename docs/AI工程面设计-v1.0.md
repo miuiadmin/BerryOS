@@ -132,3 +132,13 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 - **常态隔离**：`--normal-boot` 无哨兵，始终要求全日志零 `SEMFRAME`，不与语义开关组合。带哨兵但未选语义检查的 Boot A 以及 Boot B 不限制回执条数。
 
 `python3 tools/gui8-smoke.py --self-test` 离线覆盖晚到、残片、序号越界及常态泄漏等正负样本。回执不替代像素可见性、全树在线 API、语义动作执行或热重载验收。
+
+### GUI 冒烟：语义点击臂（SEMTARGET → `berry semantic-tap`）
+
+`tools/gui8-smoke.py --only-a --semantic-frames --input-path vnc --semantic-tap-cli <berry>`（其他旗标组合显式拒绝）在带 `GUI8.SMK` 哨兵的 Boot A 上把「真实 P0 元素 → `berry semantic-tap` → APPDEMO → 呈现与返回」整条链接通：
+
+- **客机侧（一条回执）**：与上述页锚回执同门同拍——`smoke && selftest && has_input && 非 fg` 的采样点一次 `dump_a11y_snapshot`，Done 态样本（`snap_to(0)` 复位后首帧 = 点击前末帧，与第 4 条 SEMFRAME 同帧）对 **APPDEMO 所在 page0 输入格**发一条独立命名 `launcher: SEMTARGET <帧号> <104 个小写十六进制字符>`。目标经节点关联定位：`slot_is_app` 认格 → 该格 `cell` 节点在 a11y 侧表中的条目序号 → 序号过快照有效条目数守卫、记录标签长度/角色与条目一致——不伪造节点、不定死节点 ID；任一环失配不产记录。与 SEMFRAME 形同而名异（互非子串），#98 四条规则不受扰。常态零采样零打印。
+- **宿主验收（就绪时 + 停机后终态各一次）**：恰一条且在 `click ready` 前，晚到/残片一律失败；帧号 == 末条 SEMFRAME 的帧号（点击前末帧）；解码后独立核对 UI cell0 的几何与角色——P0 中心 == `cell0_center`、ROLE_BUTTON、含 Activate 且可见未禁用、矩形界内、标签为 UTF-8。
+- **注入执行**：宿主建临时显式 run 目录（`meta.json` 的 `display_mode` + QMP `query-vnc` 查得的本机 `vnc.port`，不猜端口）与有界 52B P0、经独立检查构造的完整期望（`berry.semantic-snapshot.v1` 全对象），以真实 subprocess 调用 CLI（无 `--dry-run` = 真连 RFB 真发指针事件），验证结构化响应（`schema`/`status: sent`/坐标/`screen`/`node_id`/`guest_confirmed: false`）。`sent` 只证宿主已写出两条指针事件——**客机执行仍由 CLICK、`app APPDEMO up`、出窗、返回键与超时等原有标记面断，不以发送当执行**；任何失败立即失败，不回退坐标或 QMP 注入。
+- **常态隔离**：`--normal-boot` 仍要求全日志零 `SEMTARGET`；带哨兵但未选语义检查的 Boot A 与 Boot B 不限制回执条数（老 `--semantic-frames` 日志兼容）。
+- CLI 自身的离线规划、期望比对与 RFB 门归 `tools/berry` 自测与实靴；`gui8-smoke --self-test` 只覆盖宿主侧反例（晚到、几何/角色漂移、响应漂移、失败不回退、限定门），零 QEMU。

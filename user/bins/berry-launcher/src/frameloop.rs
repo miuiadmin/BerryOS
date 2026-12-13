@@ -58,6 +58,14 @@
 //!（presented 增长——吸附完成帧已出，命中面回到 page 0 的 app 格）
 //! 才打，且同样仅限 `smoke`；恰一次；`hi==0`（无 input gift）恒不打。
 //!
+//! **语义回执（#98 / #107，同门同拍）**：上面同一采样点（成功呈现回执）
+//! 在冒烟门内另发两类串口记录，均不额外唤醒、不导出任意应用的树——
+//! `launcher: SEMFRAME <帧号> <104 hex>` = 当前页锚（四条规则归 #98，此处
+//! 不动）；`launcher: SEMTARGET <帧号> <104 hex>` = APPDEMO 所在 page0 输入
+//! 格的单条真实 P0 记录（[`smoke_semantic_target`]，仅 Done 态样本 = 点击前
+//! 末帧发一条，供宿主 `berry semantic-tap` 冒烟锚定）。常态（无哨兵）零采样
+//! 零打印。
+//!
 //! 裁决四-c（输入拓扑）：真实输入订阅 = 段④（input extras 冻结相结构
 //! 性缺席）；裁决四-e（归属）：状态栏/壁纸/桌面全在 launcher 进程内。
 //!
@@ -94,6 +102,7 @@ use berry_sys::{
 use berry_telface::{STAGE_DESKTOP, STAGE_LAUNCH_ROUTE};
 use berry_ui::desc::{IconProps, MsgBuf, Props};
 use berry_ui::hit::PtrEvent;
+use berry_ui::sem::{A11yRegion, A11Y_LABEL_MAX, A11Y_REGION_LEN};
 use berry_ui::{Msg, NodeId, UiMain};
 
 use appshell::fg::{
@@ -476,18 +485,54 @@ const TEXT_ARENA_BYTES: usize = 256 * 1024;
 struct TextArena([u8; TEXT_ARENA_BYTES]);
 static mut TEXT_ARENA: TextArena = TextArena([0; TEXT_ARENA_BYTES]);
 
-#[inline(never)]
-fn smoke_semantic_frame(ui: &UiMain, presented: u64) {
-    use berry_ui::sem::{A11yRegion, A11Y_LABEL_MAX, A11Y_REGION_LEN};
+/// 采样点共享的 a11y 快照（#98 SEMFRAME 页锚回执与 SEMTARGET 目标记录**同拍
+/// 同源**）：一次 `dump_a11y_snapshot`、同一份 scratch（P0 记录解码形）与
+/// wire（52B 记录连续流）——两个消费面读的是同一呈现帧的同一份数据。注意
+/// dump 回的是**字节数**（`bytes`，不是条目数）：按条目序号索引前必须先过
+/// `entries()` 界内检查，防越界。
+struct SemSnapshot {
+    scratch: [A11yRegion; berry_ui::A11Y_MAX],
+    wire: [u8; berry_ui::A11Y_MAX * A11Y_REGION_LEN],
+    bytes: usize,
+}
+
+impl SemSnapshot {
     const EMPTY: A11yRegion = A11yRegion {
         node_id: 0, parent_id: 0, x: 0, y: 0, w: 0, h: 0, role: 0,
         actions: 0, state: 0, label_len: 0, label: [0; A11Y_LABEL_MAX],
     };
-    let mut scratch = [EMPTY; berry_ui::A11Y_MAX];
-    let mut wire = [0; berry_ui::A11Y_MAX * A11Y_REGION_LEN];
-    let Ok(n) = ui.dump_a11y_snapshot(&mut scratch, &mut wire) else { return };
+
+    /// 采样点唯一 dump（失败 = None，两份消费面都不发）。
+    #[inline(never)]
+    fn dump(ui: &UiMain) -> Option<Self> {
+        let mut snap = SemSnapshot {
+            scratch: [Self::EMPTY; berry_ui::A11Y_MAX],
+            wire: [0; berry_ui::A11Y_MAX * A11Y_REGION_LEN],
+            bytes: 0,
+        };
+        match ui.dump_a11y_snapshot(&mut snap.scratch, &mut snap.wire) {
+            Ok(bytes) => {
+                snap.bytes = bytes;
+                Some(snap)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// 有效条目数（dump 的字节回值换算——越界守卫用它）。
+    fn entries(&self) -> usize {
+        self.bytes / A11Y_REGION_LEN
+    }
+}
+
+#[inline(never)]
+fn smoke_semantic_frame(snap: &SemSnapshot, presented: u64) {
     let mut anchor = None;
-    for (region, record) in scratch.iter().zip(wire[..n].chunks_exact(A11Y_REGION_LEN)) {
+    for (region, record) in snap
+        .scratch
+        .iter()
+        .zip(snap.wire[..snap.bytes].chunks_exact(A11Y_REGION_LEN))
+    {
         let label = &region.label[..usize::from(region.label_len)];
         if !matches!(label, b"page 0" | b"page 1" | b"page 2" | b"page 3") {
             continue;
@@ -505,6 +550,59 @@ fn smoke_semantic_frame(ui: &UiMain, presented: u64) {
     }
     if let Ok(text) = core::str::from_utf8(&hex) {
         elog!("launcher: SEMFRAME {presented} {text}");
+    }
+}
+
+/// 语义点击冒烟目标（GUI 冒烟 P0 元素 → `berry semantic-tap` 宿主 CLI）：与
+/// [`smoke_semantic_frame`] **同一次 dump、同一份快照**（同一呈现帧同一数据；
+/// 不另开采集面、不新增协议）。目标**仅为 APPDEMO 所在 page0 输入格**：
+/// `slot_is_app` 在 page0 网格 + dock 里认格（与点击命中映射 `click_cell_app_id`
+/// 同源——app id 是语义目标身份，非节点），再从真实 a11y 侧表**按节点关联**到
+/// 该已呈现格：`a11y_iter` 的产出序与快照的 scratch/wire 序逐位对应（同一迭
+/// 代器），以格的 cell 节点定位条目序号，先过 `entries()` 越界守卫，再核记录
+/// 标签长度与侧表条目标签长度、记录角色与条目角色一致——不伪造节点、不定死
+/// 节点 id。任一环失配即静默不产记录（宿主「恰一条」计数兜住缺席）。输出独
+/// 立命名单行：`launcher: SEMTARGET <帧号> <104 个小写十六进制字符>`（与
+/// SEMFRAME 形同而名异，互非子串）。常态（无 GUI8.SMK 哨兵）本函数不可达：
+/// 零采样零打印，普通路径零额外动作——调用点在 `smoke && selftest &&
+/// has_input && !fg` 门内、Done 态样本上。
+#[inline(never)]
+fn smoke_semantic_target(ui: &UiMain, desktop: &Desktop, snap: &SemSnapshot, presented: u64) {
+    // Done 态采样点在 snap_to(0) 复位之后：当前页即 page 0——slots[0]（网格）与
+    // dock 同表（dock 不翻页、恒在桌面态命中面里，与点击路同一张表）。
+    let Some(slot) = desktop.slots[0].iter().chain(desktop.dock.iter())
+        .find(|s| slot_is_app(s, b"APPDEMO"))
+    else { return };
+    let cell = slot.cell;
+    // 节点关联：侧表条目按 cell 节点定位（产出序 = scratch/wire 序），随记标签
+    // 长度与角色，供快照索引后的对应核对。
+    let mut found: Option<(usize, usize, u8)> = None;
+    for (i, e) in ui.a11y_iter().enumerate() {
+        if e.node == cell {
+            found = Some((i, e.label.as_bytes().len(), e.role));
+            break;
+        }
+    }
+    let Some((pos, label_len, role)) = found else { return };
+    // 越界守卫 + 对应长度：条目序号须在同一快照的有效条目数内（dump 回的是
+    // 字节数——经 entries() 换算）；记录的标签长度/角色与侧表条目逐位相等
+    //（序号或长度漂移 = 关联失效，静默放弃——宿主恰一计数兜底）。
+    if pos >= snap.entries() {
+        return;
+    }
+    let region = &snap.scratch[pos];
+    if region.label_len as usize != label_len || region.role != role {
+        return;
+    }
+    let record = &snap.wire[pos * A11Y_REGION_LEN..(pos + 1) * A11Y_REGION_LEN];
+    let alphabet = b"0123456789abcdef";
+    let mut hex = [0; 2 * A11Y_REGION_LEN];
+    for (pair, byte) in hex.chunks_exact_mut(2).zip(record) {
+        pair[0] = alphabet[(byte >> 4) as usize];
+        pair[1] = alphabet[(byte & 15) as usize];
+    }
+    if let Ok(text) = core::str::from_utf8(&hex) {
+        elog!("launcher: SEMTARGET {presented} {text}");
     }
 }
 
@@ -779,7 +877,18 @@ impl appshell::pump::HostHooks for LoopHost {
                     && self.snap_frame.is_some_and(|pc| presented > pc),
             };
             if sample {
-                smoke_semantic_frame(ui, presented);
+                // 一次 dump、两份消费（#98 页锚回执 + Done 态的目标记录）——
+                // 同一呈现帧同一份数据；#98 的四条回执规则原样不动。常态
+                // （无哨兵）上面的门已短路，此处零额外动作。
+                if let Some(snap) = SemSnapshot::dump(ui) {
+                    smoke_semantic_frame(&snap, presented);
+                    // 语义点击目标（#107）：Done 态样本 = 点击前末帧（click
+                    // ready 在同一迭代的 on_frame 才打——本回执之后、注入
+                    // 之前不再有采样）。
+                    if matches!(self.st, Selftest::Done) {
+                        smoke_semantic_target(ui, &self.desktop, &snap, presented);
+                    }
+                }
             }
         }
         if !self.launched && presented >= 1 {
