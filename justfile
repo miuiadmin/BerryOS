@@ -837,6 +837,10 @@ check-contributor-links:
     python3 tools/check-contributor-links.py
 
 test-host: check-contributor-links
+    # Host-only input decoder tests: do not link the bare-metal HAL on the host.
+    mkdir -p target-cargo
+    rustc --edition 2021 --test kernel/host/hid_test.rs -o target-cargo/hid_test
+    target-cargo/hid_test
     # W1-Q6 前置：bash 3.2 吞名守卫——`$NAME` 后紧邻多字节字符在 macOS
     # 系统 bash 3.2 下吞进变量名（set -u 直炸/否则静默吃值），CI bash 5
     # 免疫故挂账潜伏。tools/*.sh 77 处已改花括号包裹（字节级同义），
@@ -2864,10 +2868,10 @@ image-x86-kernel-probe: build-x86
     host=$(rustc -vV | sed -n 's/^host: //p')
     lld="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
     rustc --edition 2021 --target x86_64-unknown-none --crate-type lib --emit obj \
-        arch/x86_64/src/probe_flat.rs -o "$stage/user.o"
-    "$lld" -flavor ld -m elf_x86_64 -e user_prog_start --oformat=binary \
-        -o "$stage/user.bin" "$stage/user.o"
-    python3 tools/mkcpio.py "$stage/ROOTFS.CPI" "boot/x86-probe.bin=$stage/user.bin"
+        arch/x86_64/src/probe_user.rs -o "$stage/user.o"
+    "$lld" -flavor ld -m elf_x86_64 -T arch/x86_64/link-probe-user.ld -z max-page-size=4096 \
+        -o "$stage/user.elf" "$stage/user.o"
+    python3 tools/mkcpio.py "$stage/ROOTFS.CPI" "boot/x86-probe.elf=$stage/user.elf"
     python3 tools/mkfat.py "$stage/berryos-x86-kernel-probe.img" \
         --put "$target/x86_64-unknown-uefi/release/berrydump-x86.efi:/EFI/BOOT/BOOTX64.EFI" \
         --put "{{X86_KERNEL}}:/KERNEL.ELF" \

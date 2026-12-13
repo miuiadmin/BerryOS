@@ -257,13 +257,15 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
         }
         if user_base == USER_CODE_VA && user_len == USER_STACK_TOP - USER_CODE_VA
         {
-            let Some(payload) = efi_rootfs_payload(rootfs, rootfs_len) else {
+            let Some((entry, payload)) = efi_rootfs_payload(rootfs, rootfs_len) else {
                 serial_puts(b"X86 EFI rootfs probe failed\n");
                 park();
             };
-            serial_puts(b"X86 EFI rootfs probe loaded\n");
+            serial_puts(b"X86 EFI rootfs user ELF entry=0x");
+            put_hex32(entry as u32);
+            serial_puts(b"\n");
             EFI_CONSOLE_PROBE.store(true, Ordering::Relaxed);
-            let roundtrip = sys_roundtrip_payload(payload, false);
+            let roundtrip = sys_roundtrip_payload(entry, payload, false);
             EFI_CONSOLE_PROBE.store(false, Ordering::Relaxed);
             if !roundtrip {
                 serial_puts(b"X86 EFI CPL3 selftest failed\n");
@@ -1496,7 +1498,7 @@ fn embedded_user_probe() -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
 }
 
-fn efi_rootfs_payload(pa: usize, len: usize) -> Option<&'static [u8]> {
+fn efi_rootfs_payload(pa: usize, len: usize) -> Option<(usize, &'static [u8])> {
     extern "C" { static __kernel_end: u8; }
     if pa & 0xfff != 0 || len == 0 || len > 64 * 1024 { return None; }
     let end = pa.checked_add(len)?.checked_add(0xfff)? & !0xfff;
@@ -1507,26 +1509,42 @@ fn efi_rootfs_payload(pa: usize, len: usize) -> Option<&'static [u8]> {
     let mut payload = None;
     for item in berry_loader::cpio_walk(archive) {
         let item = item.ok()?;
-        if item.name != "boot/x86-probe.bin" { continue; }
-        if payload.is_some() || item.mode & berry_loader::CPIO_MODE_TYPE_MASK != berry_loader::CPIO_MODE_REG
-            || item.data != embedded_user_probe() { return None; }
-        payload = Some(item.data);
+        if item.name != "boot/x86-probe.elf" { continue; }
+        if payload.is_some() || item.mode & berry_loader::CPIO_MODE_TYPE_MASK != berry_loader::CPIO_MODE_REG {
+            return None;
+        }
+        let elf = item.data;
+        let plan = berry_loader::elf_head_x86_user_strict(elf, elf.len() as u64).ok()?;
+        let [segment] = plan.segments() else { return None };
+        if plan.tls.is_some() || plan.entry != segment.vaddr || segment.flags != 5
+            || segment.filesz != segment.memsz || segment.filesz == 0 {
+            return None;
+        }
+        let entry = usize::try_from(plan.entry).ok()?;
+        let len = usize::try_from(segment.filesz).ok()?;
+        if entry <= USER_CODE_VA || entry.checked_add(len)? > USER_CODE_VA + 4096 {
+            return None;
+        }
+        let offset = usize::try_from(segment.file_off).ok()?;
+        let bytes = elf.get(offset..offset.checked_add(len)?)?;
+        if bytes != embedded_user_probe() { return None; }
+        payload = Some((entry, bytes));
     }
     payload
 }
 
 fn sys_roundtrip() -> bool {
-    sys_roundtrip_payload(embedded_user_probe(), true)
+    sys_roundtrip_payload(USER_CODE_VA, embedded_user_probe(), true)
 }
 
-fn sys_roundtrip_payload(payload: &[u8], legacy_pvh: bool) -> bool {
+fn sys_roundtrip_payload(entry: usize, payload: &[u8], legacy_pvh: bool) -> bool {
     if !legacy_pvh && (payload.is_empty() || payload.len() > 4096) {
         return false;
     }
     unsafe {
         // Copy while the leaf is still supervisor-only (before SMAP matters).
         for (i, byte) in payload.iter().enumerate() {
-            (USER_CODE_VA as *mut u8).add(i).write_volatile(*byte);
+            (entry as *mut u8).add(i).write_volatile(*byte);
         }
     }
     if !legacy_pvh {
@@ -1538,7 +1556,7 @@ fn sys_roundtrip_payload(payload: &[u8], legacy_pvh: bool) -> bool {
     sysret_init(legacy_pvh);
     let (user_stack, user_rflags) = if legacy_pvh { (USER_STACK_TOP, 0x202) }
         else { (USER_STACK_TOP - 16, 0x02) };
-    unsafe { enter_user(USER_CODE_VA, user_stack, user_rflags); }
+    unsafe { enter_user(entry, user_stack, user_rflags); }
     SYS_USER_OK.load(Ordering::Relaxed) && SYS_COUNT.load(Ordering::Relaxed) == SYS_CALLS as usize
 }
 

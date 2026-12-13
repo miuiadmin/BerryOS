@@ -44,7 +44,7 @@ class ReceiptTest(unittest.TestCase):
         staged, ebs, tables, kernel = (b"X86 EFI kernel staged", b"X86 EFI EBS ok",
                                        b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok")
         userspace = b"X86 EFI CPL3 ok n=128 irq=off"
-        rootfs = b"X86 EFI rootfs probe loaded"
+        rootfs = b"X86 EFI rootfs user ELF entry=0x200080"
         pages = b"X86 EFI user pages RX+RW-NX ok"
         answers = (b"x86-probe> commands: echo help exit", b"x86-probe> test123",
                    b"x86-probe> unknown command", b"x86-probe> bye")
