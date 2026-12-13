@@ -30,7 +30,7 @@ The [CI](.github/workflows/public-ci.yml) and [host-test](.github/workflows/host
 
 ## Getting the image for a merged change
 
-Open the [image workflow](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml) and select the successful **push to `main`** run for the actual merged commit, not the PR head. Download `berryos-image`; it contains `berryos.img`, `manifest.txt`, `build-record.json`, `SHA256SUMS.txt`, and `boot-serial.log`. The image job builds the disk and boots it through EFI. After extracting the zip, run `sha256sum -c SHA256SUMS.txt` (or `shasum -a 256 -c SHA256SUMS.txt` on macOS). Compare the `commit` and `run_id` in `build-record.json` with the selected run. The record also gives the workspace `version`, source repository, event, and ref; a tagged build must match `v` plus the workspace version.
+Open the [image workflow](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml) and select the successful **push to `main`** run for the actual merged commit, not the PR head. Download `berryos-image`; it contains `berryos.img`, `manifest.txt`, `build-record.json`, `SHA256SUMS.txt`, and `boot-serial.log`. The same run also produces `berryos-shell-vm` (a historical artifact key) with the AArch64 raw `berryos-shell.img`, its manifest, `build-record.json`, `SHA256SUMS.txt`, and `cli-boot-serial.log`. Hypervisor containers are optional local conversions, not release images. The image job builds both disks and boots them through EFI — the shell-only image is booted to an interactive `bsh` before the artifacts are uploaded. After extracting a zip, run `sha256sum -c SHA256SUMS.txt` (or `shasum -a 256 -c SHA256SUMS.txt` on macOS). Compare the `commit` and `run_id` in `build-record.json` with the selected run. The record also gives the workspace `version`, source repository, event, and ref; a tagged build must match `v` plus the workspace version.
 
 For a machine check, use the full commit and run ID from GitHub Actions, not values copied from the downloaded bundle:
 
@@ -38,7 +38,7 @@ For a machine check, use the full commit and run ID from GitHub Actions, not val
 python3 tools/verify-image-bundle.py ./extracted-image --commit "$MERGED_COMMIT" --run-id "$RUN_ID"
 ```
 
-This checks all four checksummed files and the recorded source run. For release acceptance, add `--require-boot-version` to also require the first kernel boot banner to report the version in the build record. It does not verify the full rootfs boot. Checksums and the build record are not a signature; download the archive from the selected GitHub run.
+This checks all four checksummed files and the recorded source run. Add `--require-boot-version` for the full image to also match the first boot banner. For a new raw-only Shell bundle, pass `--variant shell`; this also requires the matching boot version and same-boot serial command evidence. For flat Release downloads, add `--layout release --ref "refs/tags/$TAG" --event push`; the verifier selects the appropriate checksum table. Historical Shell bundles with additional hypervisor files retain their original checksum layout; check those with their published SHA-256 list. None of these offline checks substitutes for a new boot test or a signature.
 
 A successful image build does not create a tag or a GitHub Release. Attaching an image to an existing tagged release and [publishing the SDK](.github/workflows/sdk-publish.yml) are separate operations, not PR checks.
 

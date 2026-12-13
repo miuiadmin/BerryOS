@@ -23,6 +23,20 @@ At its core is **Meihe (莓核)**. Scheduling, memory, IPC, and capability enfor
 - **x86_64** has a minimal boot port, with less feature coverage than ARM64.
 - **Physical devices** remain a porting direction. Emulator support does not imply support for a particular watch, phone, or PC.
 
+## Boot images
+
+BerryOS releases bootable **raw `.img` disks by guest architecture and system variant**, not by hypervisor. The [Release workflow](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml) currently builds and boots two AArch64 images in QEMU with AAVMF EFI:
+
+| Guest architecture | Raw image | Verified boot behavior |
+| --- | --- | --- |
+| AArch64 (ARM64) | `berryos.img` — full build | EFI boot smoke; the image includes GUI components |
+| AArch64 (ARM64) | `berryos-shell.img` — Shell only | EFI boots straight to serial `bsh`; CI executes commands and checks that GUI components are absent |
+| x86_64 | No product release image yet | Kernel and EFI diagnostics are not product images |
+
+Download from [Releases](https://github.com/miuiadmin/BerryOS/releases). For `main` builds, `berryos-image` and the historical `berryos-shell-vm` artifact key contain the raw disks and their receipts. Existing tagged assets stay as published.
+
+Use the same architecture-specific raw disk as the source for each hypervisor. If a hypervisor requires a different container, convert it locally with `just export-vm-images <image.img>`; conversion neither changes the guest architecture nor proves boot compatibility. VMware and VirtualBox window keyboard acceptance remains unverified: each must boot the same guest build to visible `bsh>` and execute a command using the window keyboard, without serial injection.
+
 ## Quick start
 
 For the ARM64 QEMU path, install Git, `just`, `qemu-system-aarch64`, Python 3.11 or newer, and Rust through `rustup`. On macOS with Homebrew, `brew install qemu just python bash` supplies QEMU, `just`, and Python; the recipes prefer Homebrew's bash 5 over the stock bash 3.2. The Rust version is pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
