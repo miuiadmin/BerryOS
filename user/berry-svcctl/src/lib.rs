@@ -379,7 +379,7 @@ pub const BUI_VERSION: u16 = 1;
 pub const BUI_MAX_NODES: u16 = 256;
 
 /// 严格校验纯数据 `.bui` TLV 负荷：`[BUI1][ver u16][node_count u16]` 后接紧凑 `[tag u8][len u16][val...]`。
-/// 禁止任何越界长度、尾随字节或 `tag >= 0x80`（保留给禁止的原语/代码注射标）。
+/// 必须恰好含 `node_count` 条记录，数据标签限 `0x01..=0x7f`；不允许截断或尾随字节。
 pub fn validate_bui_tlv(blob: &[u8]) -> bool {
     if blob.len() < 8 || blob[0..4] != BUI_MAGIC {
         return false;
@@ -390,26 +390,20 @@ pub fn validate_bui_tlv(blob: &[u8]) -> bool {
         return false;
     }
     let mut off = 8usize;
-    let mut seen = 0u16;
-    while off < blob.len() {
-        let Some(&tag) = blob.get(off) else {
+    for _ in 0..nodes {
+        let Some(header) = blob.get(off..).and_then(|tail| tail.get(..3)) else {
             return false;
         };
-        if tag >= 0x80 {
+        if !(1..=0x7f).contains(&header[0]) {
             return false;
         }
-        let Some(hi) = blob.get(off + 2).copied() else {
-            return false;
-        };
-        let lo = blob[off + 1];
-        let vlen = usize::from(u16::from_le_bytes([lo, hi]));
+        let vlen = usize::from(u16::from_le_bytes([header[1], header[2]]));
         off = match off.checked_add(3).and_then(|x| x.checked_add(vlen)) {
             Some(next) if next <= blob.len() => next,
             _ => return false,
         };
-        seen = seen.saturating_add(1);
     }
-    seen >= nodes && off == blob.len()
+    off == blob.len()
 }
 
 /// 分层热重载路由仲裁（严守 `W^X` 与 `PT_DYNAMIC` 禁令）。
@@ -497,6 +491,25 @@ mod tests {
         ov.stop_all_slots();
         ov.uninstall().unwrap();
         assert!(ov.is_pure_headless());
+    }
+
+    #[test]
+    fn bui_requires_a_nonzero_data_tag() {
+        let one = [b'B', b'U', b'I', b'1', 1, 0, 1, 0, 1, 0, 0];
+        assert!(validate_bui_tlv(&one));
+        let mut zero_tag = one;
+        zero_tag[8] = 0;
+        assert!(!validate_bui_tlv(&zero_tag), "tag zero is reserved");
+    }
+
+    #[test]
+    fn bui_requires_exact_count() {
+        let two = [b'B', b'U', b'I', b'1', 1, 0, 2, 0, 1, 0, 0, 2, 0, 0];
+        assert!(validate_bui_tlv(&two));
+        let mut wrong_count = two;
+        wrong_count[6] = 1;
+        assert!(!validate_bui_tlv(&wrong_count), "undeclared records must be rejected");
+        assert!(!validate_bui_tlv(&two[..two.len() - 3]), "missing records must be rejected");
     }
 
     #[test]
