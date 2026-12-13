@@ -87,7 +87,7 @@ def drive(path):
     return str(path.absolute()).replace(",", ",,")
 
 
-def capture_window(qmp, screenshot):
+def capture_window(qmp, screenshot, challenge):
     with socket.socket(socket.AF_UNIX) as conn:
         conn.settimeout(10)
         conn.connect(str(qmp))
@@ -105,26 +105,30 @@ def capture_window(qmp, screenshot):
                         if "return" not in reply:
                             raise ValueError(f"QMP {command}: {reply}")
                         break
-    verify_window_pixels(screenshot.read_bytes())
+    verify_window_pixels(screenshot.read_bytes(), challenge)
 
 
-def verify_window_pixels(data):
+def verify_window_pixels(data, challenge):
     magic, grid, maxval, pixels = data.split(b"\n", 3)
     width, height = map(int, grid.split())
     if magic != b"P6" or maxval != b"255" or not (640 <= width <= 4096 and 200 <= height <= 2160):
         raise ValueError("unexpected window screenshot geometry")
     if len(pixels) != width * height * 3:
         raise ValueError("truncated window screenshot")
-    def lit(x, y):
-        offset = 3 * (y * width + x)
-        return pixels[offset:offset + 3] == b"\xff\xff\xff"
-    # Text cells of the title and first actual CPL3 output row both light up.
-    for y in (0, 32):
-        if not all(any(lit(x, row) for x in range(cell * 8, cell * 8 + 8)
-                       for row in range(y, y + 16)) for cell in range(6)):
-            raise ValueError("expected title and user text on the window")
-    if any(lit(x, y) for x in range(128) for y in range(16, 32)):
-        raise ValueError("expected blank row between title and user output")
+    font_source = Path(__file__).resolve().parents[1] / "user/berry-fbcon/src/font_data.rs"
+    glyphs = [bytes(int(v, 16) for v in re.findall(r"0x[0-9a-fA-F]{2}", row))
+              for row in re.findall(r"^    /\*.*?\*/ \[(.*?)\],$", font_source.read_text(), re.M)]
+    if len(glyphs) != 95 or any(len(g) != 16 for g in glyphs):
+        raise ValueError("unexpected Berry glyph table")
+    lines = (b"BerryOS x86 EFI console", b"", *(PROMPT + answer for _, answer in console_commands(challenge)))
+    columns = max(map(len, lines))
+    for text_row, text in enumerate(lines):
+        for glyph_row in range(16):
+            expected = b"".join(b"\xff\xff\xff" if glyphs[ch - 32][glyph_row] & (0x80 >> bit) else b"\0\0\0"
+                                for ch in text.ljust(columns) for bit in range(8))
+            start = (16 * text_row + glyph_row) * width * 3
+            if pixels[start:start + len(expected)] != expected:
+                raise ValueError(f"window glyphs differ at text row {text_row}, pixel row {glyph_row}")
 
 
 def smoke(image, firmware, variables, log, timeout, kernel_handoff=False, screenshot=None, no_vga=False):
@@ -171,10 +175,12 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False, screen
                                     sent += 1
                                     last_prompt = len(serial)
                             if challenge is not None and handoff_complete(serial, challenge):
+                                if no_vga and b"X86 EFI GOP window drawn" in serial:
+                                    raise ValueError("unexpected GOP output without VGA")
                                 if screenshot is not None:
                                     if b"X86 EFI GOP window drawn" not in serial:
                                         raise ValueError("guest did not start GOP window output")
-                                    capture_window(qmp, screenshot)
+                                    capture_window(qmp, screenshot, challenge)
                                 return
                         elif diagnostic_complete(serial):
                             return

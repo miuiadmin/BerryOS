@@ -185,6 +185,10 @@ jobs:
             --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
             --log out/logs/x86-kernel-handoff.log --kernel-handoff \
             --screenshot out/logs/x86-kernel-window.ppm
+          python3 tools/smoke-berrydump-x86.py out/berryos-x86-kernel-probe.img \
+            --code /usr/share/OVMF/OVMF_CODE_4M.fd \
+            --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
+            --log out/logs/x86-kernel-headless.log --kernel-handoff --no-vga
 
       - name: 收串口日志
         if: always()
@@ -200,6 +204,8 @@ jobs:
             out/logs/x86-kernel-handoff.log
             out/logs/x86-kernel-handoff.log.qemu
             out/logs/x86-kernel-window.ppm
+            out/logs/x86-kernel-headless.log
+            out/logs/x86-kernel-headless.log.qemu
 
   supply-chain:
     name: Dependency policy

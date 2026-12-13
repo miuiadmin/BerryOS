@@ -58,23 +58,36 @@ class ReceiptTest(unittest.TestCase):
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, *answers, userspace)[:-2]))
         self.assertFalse(HANDOFF(serial(VOLUME_OK, *FACTS)))
 
-    def test_window_requires_both_text_rows_and_a_blank_gap(self):
-        check = SMOKE["verify_window_pixels"]
-        width, height = 640, 200
-        header = b"P6\n640 200\n255\n"
-        pixels = bytearray(width * height * 3)
-        def ink(row, x):
-            i = 3 * (row * width + x)
-            pixels[i:i + 3] = b"\xff\xff\xff"
-        with self.assertRaises(ValueError):
-            check(header + pixels)
-        for y in (4, 36):
+    def test_window_rejects_sparse_white_pixels(self):
+        pixels = bytearray(640 * 200 * 3)
+        for row in (4, 36):
             for cell in range(6):
-                ink(y, cell * 8)
-        check(header + pixels)
-        ink(20, 0)
-        with self.assertRaises(ValueError):
-            check(header + pixels)
+                offset = 3 * (row * 640 + cell * 8)
+                pixels[offset:offset + 3] = b"\xff\xff\xff"
+        with self.assertRaisesRegex(ValueError, "window glyphs differ"):
+            SMOKE["verify_window_pixels"](b"P6\n640 200\n255\n" + pixels, b"test123")
+
+    def test_window_binds_pixels_to_this_challenge(self):
+        import re
+
+        font = Path(__file__).resolve().parents[1] / "user/berry-fbcon/src/font_data.rs"
+        glyphs = [bytes.fromhex(row.replace("0x", "").replace(",", ""))
+                  for row in re.findall(r"/\*[^\n]*?\*/ \[([^\]\n]+)\],", font.read_text())]
+        pixels = bytearray(640 * 200 * 3)
+        lines = (b"BerryOS x86 EFI console", b"", b"x86-probe> commands: echo help exit",
+                 b"x86-probe> aabb1122", b"x86-probe> unknown command", b"x86-probe> bye")
+        for line_number, line in enumerate(lines):
+            for column, char in enumerate(line):
+                for y, mask in enumerate(glyphs[char - 32]):
+                    for x in range(8):
+                        if mask & (128 >> x):
+                            offset = 3 * ((16 * line_number + y) * 640 + 8 * column + x)
+                            pixels[offset:offset + 3] = b"\xff\xff\xff"
+        ppm = b"P6\n640 200\n255\n" + pixels
+        verify = SMOKE["verify_window_pixels"]
+        verify(ppm, b"aabb1122")
+        with self.assertRaisesRegex(ValueError, "text row 3"):
+            verify(ppm, b"ccdd3344")
 
     def test_no_incomplete_or_cross_boot_receipt(self):
         self.assertFalse(CHECK(serial(VOLUME_OK, *FACTS)[:-2]))

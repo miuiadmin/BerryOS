@@ -276,12 +276,15 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
 /// Take ownership of translation and descriptor tables in the EFI probe only.
 /// The existing early map covers [0, 1 GiB); no allocator or IRQ is enabled.
 unsafe fn efi_own_cpu_tables(window: Option<efi_window::Window>) -> bool {
-    extern "C" { fn berry_x86_efi_reload_segments(); static efi_gop_pd: u64; }
+    extern "C" {
+        fn berry_x86_efi_reload_segments();
+        static mut efi_gop_pd: [u64; 512];
+    }
     let mut cr4: u64;
     asm!("mov %cr4, {}", out(reg) cr4, options(att_syntax, nostack));
     if cr4 & (1 << 12) != 0 { return false; } // LA57 requires a different hierarchy.
-    let (l4, l3, l2) = (core::ptr::addr_of!(pml4) as *mut u64,
-        core::ptr::addr_of!(pdpt) as *mut u64, core::ptr::addr_of!(pd) as *mut u64);
+    let (l4, l3, l2) = (core::ptr::addr_of_mut!(pml4).cast::<u64>(),
+        core::ptr::addr_of_mut!(pdpt).cast::<u64>(), core::ptr::addr_of_mut!(pd).cast::<u64>());
     for table in [l4, l3, l2] {
         core::ptr::write_bytes(table, 0, 512);
     }
@@ -291,7 +294,7 @@ unsafe fn efi_own_cpu_tables(window: Option<efi_window::Window>) -> bool {
         l2.add(i).write(((i as u64) << 21) | 0x83);
     }
     if let Some(window) = window {
-        window.map(l3, core::ptr::addr_of!(efi_gop_pd) as *mut u64, rdmsr(MSR_EFER) & (1 << 11) != 0);
+        window.map(l3, core::ptr::addr_of_mut!(efi_gop_pd).cast::<u64>(), rdmsr(MSR_EFER) & (1 << 11) != 0);
     }
     // Drop PGE so no global firmware translations survive the CR3 change.
     asm!("mov {}, %cr4", "mov {}, %cr3", in(reg) cr4 & !(1 << 7), in(reg) l4,
@@ -482,9 +485,9 @@ global_asm!(
 extern "C" {
     static pvh_start_info: u32;
     static gdt64: u64;   // P7-x4：GDT 基（u64 桩取地址，运行期写 0x28/0x30 描述符）
-    static pml4: u64;    // boot 页表三级（用户页 U/S 授权的 RMW 对象）
-    static pdpt: u64;
-    static pd: u64;
+    static mut pml4: [u64; 512];    // boot 页表三级（用户页 U/S 授权的 RMW 对象）
+    static mut pdpt: [u64; 512];
+    static mut pd: [u64; 512];
     static timer_isr: u8; // global_asm 定义（u8 桩只取地址，永不读值）
     static exc_stub_0: u8;
     static exc_stub_1: u8;
@@ -1347,9 +1350,9 @@ fn sysret_init() {
         wrmsr(MSR_FMASK, SYSRET_FMASK);
         // 用户页授权：U/S 位三级全开才可见——PML4[0]/PDPT[0]（中间级）+ PD[1]
         // （[2MiB,4MiB) 2MiB 叶：0x200083 → 0x200087）。RMW + volatile。
-        let pml4_p: *mut u64 = core::ptr::addr_of!(pml4) as *mut u64;
-        let pdpt_p: *mut u64 = core::ptr::addr_of!(pdpt) as *mut u64;
-        let pd_p: *mut u64 = core::ptr::addr_of!(pd) as *mut u64;
+        let pml4_p: *mut u64 = core::ptr::addr_of_mut!(pml4).cast::<u64>();
+        let pdpt_p: *mut u64 = core::ptr::addr_of_mut!(pdpt).cast::<u64>();
+        let pd_p: *mut u64 = core::ptr::addr_of_mut!(pd).cast::<u64>();
         pml4_p.add(0).write_volatile(pml4_p.add(0).read_volatile() | 4);
         pdpt_p.add(0).write_volatile(pdpt_p.add(0).read_volatile() | 4);
         pd_p.add(1).write_volatile(pd_p.add(1).read_volatile() | 4);
