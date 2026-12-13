@@ -195,7 +195,9 @@ jobs:
           path: |
             /tmp/berryos-*
             out/logs/berrydump-x86.log
+            out/logs/berrydump-x86.log.qemu
             out/logs/x86-kernel-handoff.log
+            out/logs/x86-kernel-handoff.log.qemu
 
   supply-chain:
     name: Dependency policy

@@ -4,6 +4,7 @@
 import argparse
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -51,10 +52,11 @@ def diagnostic_complete(serial):
     return False
 
 
-def handoff_complete(serial):
+def handoff_complete(serial, challenge):
     expected = (b"X86 EFI kernel staged", b"X86 EFI EBS ok",
                 b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok",
-                b"X86 EFI rootfs probe loaded", b"X86 EFI CPL3 ok n=128 irq=off")
+                b"X86 EFI rootfs probe loaded", b"x86-probe> " + challenge,
+                b"X86 EFI CPL3 ok n=128 irq=off")
     step = 0
     for raw in serial.split(b"\n")[:-1]:
         line = TERMINAL_CSI.sub(b"", raw).rstrip(b"\r")
@@ -74,11 +76,11 @@ def drive(path):
 
 
 def smoke(image, firmware, variables, log, timeout, kernel_handoff=False):
-    verify = handoff_complete if kernel_handoff else diagnostic_complete
+    challenge = None
     with tempfile.TemporaryDirectory(prefix="berrydump-x86-vars-") as scratch:
         var_copy = Path(scratch) / "vars.fd"
         shutil.copyfile(variables, var_copy)
-        with log.open("xb") as output:
+        with log.open("xb") as output, log.with_name(log.name + ".qemu").open("xb") as errors:
             cmd = [
                 "qemu-system-x86_64", "-machine", "q35", "-accel", "tcg", "-m", "256",
                 "-display", "none", "-monitor", "none", "-serial", "stdio", "-nic", "none",
@@ -87,7 +89,8 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False):
                 "-drive", f"if=none,id=probe,format=raw,snapshot=on,file={drive(image)}",
                 "-device", "qemu-xhci", "-device", "usb-storage,drive=probe,bootindex=0",
             ]
-            with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT) as vm:
+            with subprocess.Popen(cmd, stdin=subprocess.PIPE if kernel_handoff else subprocess.DEVNULL,
+                                  stdout=output, stderr=errors) as vm:
                 deadline = time.monotonic() + timeout
                 try:
                     while True:
@@ -96,7 +99,16 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False):
                                                            b"X86 EFI handoff failed", b"BERRY x86 EFI kernel bad image",
                                                            b"X86 EFI CPL3 selftest failed", b"X86 EFI rootfs probe failed", b"EXC panic")):
                             raise ValueError(f"EFI boot probe failed; see {log}")
-                        if verify(serial):
+                        if kernel_handoff:
+                            if challenge is None and serial.endswith(b"x86-probe> "):
+                                # PIPE input is not echoed by a terminal; only bytes
+                                # actually sent back on guest UART reach this log.
+                                challenge = secrets.token_hex(6).encode("ascii")
+                                vm.stdin.write(challenge + b"\n")
+                                vm.stdin.flush()
+                            if challenge is not None and handoff_complete(serial, challenge):
+                                return
+                        elif diagnostic_complete(serial):
                             return
                         if vm.poll() is not None:
                             raise ValueError(f"QEMU exited {vm.returncode}; see {log}")

@@ -240,7 +240,10 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
                 park();
             };
             serial_puts(b"X86 EFI rootfs probe loaded\n");
-            if !sys_roundtrip_payload(payload, 0x02) {
+            EFI_CONSOLE_PROBE.store(true, Ordering::Relaxed);
+            let roundtrip = sys_roundtrip_payload(payload, 0x02);
+            EFI_CONSOLE_PROBE.store(false, Ordering::Relaxed);
+            if !roundtrip {
                 serial_puts(b"X86 EFI CPL3 selftest failed\n");
                 park();
             }
@@ -1266,6 +1269,10 @@ fn gdt_tss_init() {
 // syscall 语义面 consts/statics
 const SYS_PING: u64 = 1;
 const SYS_DONE: u64 = 2;
+const SYS_PROBE_CONSOLE_PRESENT: u64 = 3;
+const SYS_PROBE_CONSOLE_READ: u64 = 4;
+const SYS_PROBE_CONSOLE_WRITE: u64 = 5;
+const SYS_PROBE_NO_BYTE: u64 = 256;
 const SYS_CALLS: u64 = 128;
 /// DONE 返回哨兵 = u64::MAX（syscall_entry 的 cmpq $-1 据此走内核恢复）。
 const SYS_RESUME: u64 = u64::MAX;
@@ -1280,9 +1287,10 @@ const USER_STACK_TOP: usize = 0x40_0000;
 
 static SYS_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SYS_USER_OK: AtomicBool = AtomicBool::new(false);
+static EFI_CONSOLE_PROBE: AtomicBool = AtomicBool::new(false);
 
-/// syscall 语义层（IF=0、sys_kstack 上；零打印——主流程恢复后统一落串口，
-/// 与 ARM64 侧「syscall 面不 panic 不打印」同纪律）。
+/// x86 验证 ABI：IF=0，位于内核栈；串口仅供固定 EFI 探针，
+/// 不接受用户指针、不阻塞、不执行命令。
 #[no_mangle]
 extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64) -> u64 {
     match nr {
@@ -1296,6 +1304,18 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64) -> u64 {
             }
             SYS_RESUME
         }
+        SYS_PROBE_CONSOLE_PRESENT if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) => 0,
+        SYS_PROBE_CONSOLE_READ if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) => unsafe {
+            let state = inb(0x3fd);
+            if state & 0x1e != 0 { return (-5i64) as u64; }
+            if state & 1 != 0 { inb(0x3f8) as u64 } else { SYS_PROBE_NO_BYTE }
+        },
+        SYS_PROBE_CONSOLE_WRITE if EFI_CONSOLE_PROBE.load(Ordering::Relaxed)
+            && (arg == 10 || (32..=126).contains(&arg)) => unsafe {
+            if inb(0x3fd) & 0x20 == 0 { return SYS_PROBE_NO_BYTE; }
+            outb(0x3f8, arg as u8);
+            0
+        },
         _ => (-95i64) as u64, // -ENOTSUP：未知号永不杀调用者（ABI §8.0 最小集版）
     }
 }
