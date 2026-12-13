@@ -42,4 +42,4 @@ berry-partition = { path = "../../../user/berry-partition" }
 berry-hal = { path = "../../../user/berry-hal" }
 # 开机双模式（契约 §6.1/§6.2）：就绪点投 SYS_VBLK 的阶段号常量（号镜像零依赖，
 # 已在 drivers 锁文件里经 berry-sys 传递在席；与 berry-bootprogress::stage 同值互钉）。
-berry-telface = { path = "../../../telface", version = "=0.2.1-beta.2" }
+berry-telface = { path = "../../../telface", version = "=0.2.1-beta.3" }
