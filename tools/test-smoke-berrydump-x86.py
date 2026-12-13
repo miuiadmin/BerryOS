@@ -89,6 +89,27 @@ class ReceiptTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "text row 3"):
             verify(ppm, b"ccdd3344")
 
+    def test_qmp_keys_have_balanced_press_and_release(self):
+        from unittest.mock import patch
+
+        keys = []
+        send = SMOKE["send_keyboard"]
+
+        def session(_socket, operation):
+            def request(name, arguments):
+                self.assertEqual(name, "input-send-event")
+                press, release = (event["data"] for event in arguments["events"])
+                self.assertIs(press["down"], True)
+                self.assertIs(release["down"], False)
+                self.assertEqual(press["key"], release["key"])
+                self.assertEqual(press["key"]["type"], "qcode")
+                keys.append(press["key"]["data"])
+            operation(request)
+
+        with patch.dict(send.__globals__, qmp_session=session), patch.object(SMOKE["time"], "sleep"):
+            send(None, b"a 9")
+        self.assertEqual(keys, ["a", "spc", "9", "ret"])
+
     def test_no_incomplete_or_cross_boot_receipt(self):
         self.assertFalse(CHECK(serial(VOLUME_OK, *FACTS)[:-2]))
         self.assertFalse(CHECK(serial(VOLUME_OK, *FACTS[:-1], b"BerryDump done later")))
