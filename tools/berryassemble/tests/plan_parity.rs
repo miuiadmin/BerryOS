@@ -112,7 +112,8 @@ fn py_plan(
         .env_remove("CARGO_TARGET_DIR")
         .output()
         .expect("spawn python3");
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    assert!(out.status.success(), "plan oracle failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("plan must be UTF-8")
 }
 
 /// Rust 侧行面：check_full → resolve_entries → measure_kernel_anchor →
@@ -325,6 +326,15 @@ fn plan_parity_measured_kernel() {
             rust_lines.contains("SHA-256 现算对账过"),
             "kernel_measured 行形缺：{rust_lines}"
         );
+
+        // Same path and declaration, one byte added: neither planner may still
+        // report the previously verified kernel or silently use the absent leg.
+        std::fs::write(pkg.join("KERNEL.ELF"), [0x01]).unwrap();
+        let py = py_plan(&pkg, &base, &user_dir, 1, 1, "user");
+        let rust = rust_plan(&pkg, base.to_str().unwrap(), &user_dir, 1, 1, "user")
+            .expect_err("changed kernel must be rejected");
+        assert!(py.starts_with("REJ:"), "Python accepted changed kernel: {py}");
+        assert_eq!(rust.trim(), py.trim());
     }
     std::fs::remove_dir_all(&tmp).ok();
 }
