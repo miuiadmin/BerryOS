@@ -707,11 +707,25 @@ impl ElfHead {
     }
 }
 
+const EM_AARCH64: u16 = 183;
+const EM_X86_64: u16 = 62;
+
 /// 设备侧严格 ELF64 防旁路门控（对账 `tools/mkapp/src/elf.rs`）：
 /// 除 `elf_head` 几何检查外，强制拒收 `PT_DYNAMIC`/`PT_INTERP`、违 `W^X` 段或重叠页权限、
 /// 以及 `e_entry` 落入非可执行段。
 pub fn elf_head_strict(head: &[u8], file_len: u64) -> Result<ElfHead, LoadError> {
-    let h = elf_head(head, file_len)?;
+    elf_head_checked(head, file_len, EM_AARCH64)
+}
+
+/// Strict static x86-64 userspace ELF geometry. This is the virtual-address
+/// view, not the EFI kernel loader: p_paddr and the EFI entry note are ignored.
+/// This validates a plan, not process mappings, TLS setup or application rights.
+pub fn elf_head_x86_user_strict(head: &[u8], file_len: u64) -> Result<ElfHead, LoadError> {
+    elf_head_checked(head, file_len, EM_X86_64)
+}
+
+fn elf_head_checked(head: &[u8], file_len: u64, machine: u16) -> Result<ElfHead, LoadError> {
+    let h = elf_head_for_machine(head, file_len, machine)?;
     let phoff = rd_u64(head, 32) as usize;
     let phnum = rd_u16(head, 56) as usize;
     for i in 0..phnum {
@@ -720,11 +734,24 @@ pub fn elf_head_strict(head: &[u8], file_len: u64) -> Result<ElfHead, LoadError>
         if p_type == PT_DYNAMIC || p_type == PT_INTERP {
             return Err(LoadError::NotSupported);
         }
+        if machine == EM_X86_64 && p_type == 1 {
+            let (offset, vaddr, align) = (rd_u64(p, 8), rd_u64(p, 16), rd_u64(p, 48));
+            if align > 1 && (!align.is_power_of_two() || offset % align != vaddr % align) {
+                return Err(LoadError::BadSegment);
+            }
+        }
     }
     if !h.wx_segments_page_disjoint() {
         return Err(LoadError::BadSegment);
     }
-    if !h.entry_in_exec_segment() {
+    let entry_valid = if machine == EM_X86_64 {
+        h.segments().iter().any(|s| {
+            s.is_exec() && h.entry.checked_sub(s.vaddr).is_some_and(|rel| rel < s.filesz)
+        })
+    } else {
+        h.entry_in_exec_segment()
+    };
+    if !entry_valid {
         return Err(LoadError::BadField);
     }
     Ok(h)
@@ -748,6 +775,10 @@ pub fn page_ceil(v: u64) -> u64 {
 /// [`USER_TOP`] 同源）与入口落在映像跨度内（跳飞 = 子进程自陷死，
 /// 装载端拦下比运行期死诚实）。
 pub fn elf_head(head: &[u8], file_len: u64) -> Result<ElfHead, LoadError> {
+    elf_head_for_machine(head, file_len, EM_AARCH64)
+}
+
+fn elf_head_for_machine(head: &[u8], file_len: u64, machine: u16) -> Result<ElfHead, LoadError> {
     if head.len() < 64 {
         return Err(LoadError::Truncated);
     }
@@ -760,8 +791,13 @@ pub fn elf_head(head: &[u8], file_len: u64) -> Result<ElfHead, LoadError> {
     if rd_u16(head, 16) != 2 {
         return Err(LoadError::NotSupported); // v1 只收 ET_EXEC
     }
-    if rd_u16(head, 18) != 183 {
-        return Err(LoadError::NotSupported); // EM_AARCH64
+    if rd_u16(head, 18) != machine {
+        return Err(LoadError::NotSupported);
+    }
+    if machine == EM_X86_64 && (rd_u32(head, 20) != 1 || rd_u16(head, 52) != 64
+        || rd_u64(head, 32) < 64 || !(1..=64).contains(&rd_u16(head, 56)))
+    {
+        return Err(LoadError::BadField);
     }
     let entry = rd_u64(head, 24);
     let phoff = rd_u64(head, 32) as usize;
@@ -772,7 +808,7 @@ pub fn elf_head(head: &[u8], file_len: u64) -> Result<ElfHead, LoadError> {
     }
     let phend = phoff.checked_add(phnum.checked_mul(56).ok_or(LoadError::NotSupported)?)
         .ok_or(LoadError::NotSupported)?;
-    if phend > head.len() {
+    if phend > head.len() || (machine == EM_X86_64 && phend as u64 > file_len) {
         return Err(LoadError::Truncated); // phdr 越出首窗
     }
     let mut segs = [SegHead { file_off: 0, vaddr: 0, filesz: 0, memsz: 0, flags: 0 }; MAX_SEGMENTS];
@@ -1124,6 +1160,54 @@ mod tests {
         let mut f = ehdr(64, 1, &p, 2, 183);
         f.extend_from_slice(content);
         f
+    }
+
+    fn x86_user_file(phdrs: &[u8]) -> Vec<u8> {
+        let mut f = ehdr(64, (phdrs.len() / 56) as u16, phdrs, 2, EM_X86_64);
+        f[20..24].copy_from_slice(&1u32.to_le_bytes());
+        f[52..54].copy_from_slice(&64u16.to_le_bytes());
+        f
+    }
+
+    #[test]
+    fn x86_user_geometry_is_opt_in_and_uses_vaddr() {
+        let mut p = phdr(1, 0, 0x1000, 120, 8192);
+        p[24..32].copy_from_slice(&0x90000u64.to_le_bytes());
+        let elf = x86_user_file(&p);
+        let plan = elf_head_x86_user_strict(&elf, elf.len() as u64).unwrap();
+        assert_eq!((plan.entry, plan.image_min, plan.image_span), (0x1000, 0x1000, 8192));
+        assert_eq!(elf_head_strict(&elf, elf.len() as u64), Err(LoadError::NotSupported));
+        assert_eq!(elf_head_x86_user_strict(&elf, 119), Err(LoadError::Truncated));
+        let mut arm = elf;
+        arm[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+        assert!(elf_head_strict(&arm, arm.len() as u64).is_ok());
+        assert_eq!(elf_head_x86_user_strict(&arm, arm.len() as u64), Err(LoadError::NotSupported));
+    }
+
+    #[test]
+    fn x86_user_requires_file_backed_entry_and_consistent_alignment() {
+        let mut p = phdr(1, 0, 0x1000, 120, 8192);
+        let mut elf = x86_user_file(&p);
+        elf[24..32].copy_from_slice(&0x1080u64.to_le_bytes());
+        assert_eq!(elf_head_x86_user_strict(&elf, elf.len() as u64), Err(LoadError::BadField));
+        p[48..56].copy_from_slice(&8192u64.to_le_bytes());
+        let elf = x86_user_file(&p);
+        assert_eq!(elf_head_x86_user_strict(&elf, elf.len() as u64), Err(LoadError::BadSegment));
+    }
+
+    #[test]
+    fn x86_user_rejects_wx_shared_pages_and_dynamic_program_headers() {
+        let mut p = phdr(1, 0, 0x1000, 120, 4096);
+        p[4] = 7;
+        let elf = x86_user_file(&p);
+        assert_eq!(elf_head_x86_user_strict(&elf, elf.len() as u64), Err(LoadError::BadSegment));
+        p[4] = 5;
+        let shared = phdr(1, 0, 0x1800, 0, 2);
+        let elf = x86_user_file(&[p.as_slice(), &shared].concat());
+        assert_eq!(elf_head_x86_user_strict(&elf, elf.len() as u64), Err(LoadError::BadSegment));
+        let interp = phdr(PT_INTERP, 0, 0, 0, 0);
+        let elf = x86_user_file(&[p.as_slice(), &interp].concat());
+        assert_eq!(elf_head_x86_user_strict(&elf, elf.len() as u64), Err(LoadError::NotSupported));
     }
 
     // ---- cpio 面 ----
