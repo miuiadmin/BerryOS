@@ -135,6 +135,23 @@ def sha256_file(path: Path) -> tuple[str, int]:
     return h.hexdigest(), size
 
 
+def _asset_path(root: Path, value: str) -> Path:
+    """Resolve a lock-owned path in a static bundle, not a caller-selected --input-file."""
+    if not _is_nonempty_str(value):
+        raise ValueError("制品路径须为非空字符串")
+    relative = Path(value)
+    if relative.anchor or ".." in relative.parts:
+        raise ValueError(f"制品路径须相对于 --root 且不含 '..'：{value!r}")
+    try:
+        base = root.resolve(strict=True)
+        target = (base / relative).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"无法解析 --root 下的制品路径：{value!r}") from exc
+    if not target.is_relative_to(base):
+        raise ValueError(f"制品路径指向 --root 之外：{value!r}")
+    return target
+
+
 def check_platform_level_req(level: int, req: str) -> bool:
     """校验 platform_level 是否满足类似 '>=1, <2' 的兼容区间约束。"""
     clauses = [c.strip() for c in req.split(",") if c.strip()]
@@ -278,24 +295,22 @@ def generate_lock(spec: dict[str, Any], root_dir: Path | None = None) -> tuple[d
     doc.setdefault("generated_by", DEFAULT_GENERATOR)
 
     if root_dir is not None:
-        for fw in doc.get("firmware", []):
-            fp = root_dir / fw["path"]
+        for entry in (*doc.get("firmware", []), *doc.get("blobs", [])):
+            fp = _asset_path(root_dir, entry["path"])
             if fp.is_file():
-                fw["sha256"], fw["size"] = sha256_file(fp)
-        for bl in doc.get("blobs", []):
-            bp = root_dir / bl["path"]
-            if bp.is_file():
-                bl["sha256"], bl["size"] = sha256_file(bp)
+                entry["sha256"], entry["size"] = sha256_file(fp)
         sc = doc.get("supply_chain", {})
         if isinstance(sc, dict) and "sbom_path" in sc:
-            sp = root_dir / sc["sbom_path"]
+            sp = _asset_path(root_dir, sc["sbom_path"])
             if sp.is_file():
                 sc["sbom_sha256"], _ = sha256_file(sp)
+        # A declared attestation is a supplied assertion. Verify its digest below,
+        # never replace a mismatched one with whatever file happens to be present.
         art = doc.get("artifacts", {})
         if isinstance(art, dict):
             for part in art.get("partitions", []):
                 if "path" in part:
-                    pp = root_dir / part["path"]
+                    pp = _asset_path(root_dir, part["path"])
                     if pp.is_file():
                         part["sha256"], part["size_bytes"] = sha256_file(pp)
 
@@ -471,15 +486,26 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
                         errors.append(f"{where}.size 须为非负整数")
                     non_cargo_entries.append((where, bl))
 
+    def measure(path: str, label: str) -> tuple[str, int] | None:
+        assert root_dir is not None
+        try:
+            target = _asset_path(root_dir, path)
+            if not target.is_file():
+                errors.append(f"{label} 文件缺失：{target}")
+                return None
+            return sha256_file(target)
+        except (OSError, ValueError) as exc:
+            errors.append(f"{label} 文件读取失败：{exc}")
+            return None
+
     if root_dir is not None:
         for where, entry in non_cargo_entries:
             if not _is_nonempty_str(entry.get("path")):
                 continue
-            target = root_dir / entry["path"]
-            if not target.is_file():
-                errors.append(f"{where}: 锁定文件缺失：{target}")
+            measured = measure(entry["path"], f"{where}: 锁定")
+            if measured is None:
                 continue
-            actual_sha, actual_size = sha256_file(target)
+            actual_sha, actual_size = measured
             if actual_sha != entry.get("sha256"):
                 errors.append(
                     f"{where}: 文件哈希篡改/不匹配（期望 {entry.get('sha256')}，实测 {actual_sha}）"
@@ -489,13 +515,13 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
                     f"{where}: 文件大小不匹配（期望 {entry.get('size')}，实测 {actual_size}）"
                 )
 
-    # 4. [supply_chain] SBOM 摘要与全账本规范化摘要防篡改校验
+    # 4. [supply_chain] SBOM、可选 attestation 与全账本规范化摘要校验
     sc = doc.get("supply_chain")
     if not isinstance(sc, dict):
         errors.append("缺少必填节 [supply_chain]")
     else:
         _check_exact_keys(sc, "[supply_chain]", SUPPLY_CHAIN_REQUIRED, SUPPLY_CHAIN_ALLOWED, errors)
-        for k in ("sbom_format", "sbom_path"):
+        for k in ("sbom_format", "sbom_path", "attestation_format", "attestation_path"):
             if k in sc and not _is_nonempty_str(sc[k]):
                 errors.append(f"[supply_chain].{k} 须为非空字符串")
         if "sbom_sha256" in sc and not _is_nonzero_hex64(sc["sbom_sha256"]):
@@ -513,15 +539,19 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
         if "attestation_sha256" in sc and not _is_nonzero_hex64(sc["attestation_sha256"]):
             errors.append("[supply_chain].attestation_sha256 须为非全零 64 位小写十六进制串")
 
-        if root_dir is not None and _is_nonempty_str(sc.get("sbom_path")):
-            sp = root_dir / sc["sbom_path"]
-            if not sp.is_file():
-                errors.append(f"[supply_chain]: SBOM 文件缺失：{sp}")
-            else:
-                actual_sbom, _ = sha256_file(sp)
-                if actual_sbom != sc.get("sbom_sha256"):
+        if root_dir is not None:
+            for kind, label in (("sbom", "SBOM"), ("attestation", "attestation")):
+                path = sc.get(f"{kind}_path")
+                if not _is_nonempty_str(path):
+                    continue
+                measured = measure(path, f"[supply_chain]: {label}")
+                if measured is None:
+                    continue
+                actual, _ = measured
+                expected = sc.get(f"{kind}_sha256")
+                if actual != expected:
                     errors.append(
-                        f"[supply_chain]: SBOM 哈希篡改/不匹配（期望 {sc.get('sbom_sha256')}，实测 {actual_sbom}）"
+                        f"[supply_chain]: {label} 哈希篡改/不匹配（期望 {expected}，实测 {actual}）"
                     )
 
         # 全账本规范化摘要校验（捕获 TOML 任意字段或哈希篡改）
@@ -556,13 +586,9 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
                         if "sha256" in part and not _is_hex64(part["sha256"]):
                             errors.append(f"{where}.sha256 须为 64 位小写十六进制串")
                         if root_dir is not None and _is_nonempty_str(part.get("path")):
-                            pp = root_dir / part["path"]
-                            if not pp.is_file():
-                                errors.append(f"{where}: 分区镜像缺失：{pp}")
-                            else:
-                                actual_sha, actual_sz = sha256_file(pp)
-                                if actual_sha != part.get("sha256") or actual_sz != part.get("size_bytes"):
-                                    errors.append(f"{where}: 分区镜像哈希或大小不匹配")
+                            measured = measure(part["path"], f"{where}: 分区镜像")
+                            if measured is not None and measured != (part.get("sha256"), part.get("size_bytes")):
+                                errors.append(f"{where}: 分区镜像哈希或大小不匹配")
 
     # 6. [verification] 与 claim_level 诚实门（L1_ASSEMBLABLE..L4_SUPPORTED，严禁越级虚报）
     ver = doc.get("verification")
@@ -792,6 +818,27 @@ def _sample_spec(claim_level: str = "L4_SUPPORTED") -> dict[str, Any]:
     }
 
 
+def _check_bsp_example() -> list[str]:
+    """直接验证标准原文，禁止通过 generate_lock 补字段或重算后回填摘要。"""
+    standard = Path(__file__).resolve().parents[1] / "docs/BSP与板级平台契约标准-v1.0.md"
+    try:
+        text = standard.read_text(encoding="utf-8")
+        section = text.partition("### 5.2 `release.lock.toml`")[2].partition("\n### ")[0]
+        blocks = re.findall(r"^```toml\n(.*?)^```$", section, re.MULTILINE | re.DOTALL)
+        if len(blocks) != 1:
+            return [f"{standard.name} §5.2 应有一个 TOML 示例，实际 {len(blocks)} 个"]
+        doc = tomllib.loads(blocks[0])
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        return [f"{standard.name} §5.2 示例读取失败：{exc}"]
+    errors = verify_lock(doc)
+    if not errors:
+        ver = doc["verification"]
+        if (ver["claim_level"] != "L1_ASSEMBLABLE" or ver.get("recovery_drill_verified")
+                or ver.get("bcts_result", "not-run") != "not-run"):
+            errors.append("示例须为 L1_ASSEMBLABLE，不得声称已做恢复演练或 BCTS")
+    return errors
+
+
 def _selftest() -> int:
     legs = 0
     fails = 0
@@ -814,9 +861,12 @@ def _selftest() -> int:
         errs = verify_lock(parsed)
         leg(f"正例 {lvl}：回读校验通过", errs == [], "; ".join(errs))
 
+    errors = _check_bsp_example()
+    leg("BSP 标准 §5.2 release.lock.toml 原例", not errors, "; ".join(errors))
+
     # ② 落盘实算哈希 + 磁盘篡改 + TOML 篡改拒面
     with tempfile.TemporaryDirectory() as td:
-        root = Path(td)
+        root = Path(td) / "bundle"
         for rel, content in (
             ("fw/adsp.mdt", b"ADSP-FIRMWARE-V1"),
             ("blobs/libadreno.so", b"ADRENO-BRIDGE-BLOB"),
@@ -834,6 +884,63 @@ def _selftest() -> int:
 
         errs = verify_lock_file(lock_path, root_dir=root)
         leg("落盘正例：--verify 对账实算哈希全过", errs == [], "; ".join(errs))
+
+        # 保持锁文件不变，单独检验可选 attestation 的本地字节，而非锁内规范化摘要。
+        att_path = root / "out/release.intoto.jsonl"
+        att_bytes = b'{"fixture":1}\n'
+        att_path.write_bytes(att_bytes)
+        att_spec = _sample_spec("L1_ASSEMBLABLE")
+        att_spec["supply_chain"].update(
+            attestation_format="in-toto-v1",
+            attestation_path="out/release.intoto.jsonl",
+            attestation_sha256=hashlib.sha256(att_bytes).hexdigest(),
+        )
+        _, att_text = generate_lock(att_spec, root_dir=root)
+        att_lock = root / "attested.lock.toml"
+        att_lock.write_text(att_text, encoding="utf-8")
+        errs = verify_lock_file(att_lock, root_dir=root)
+        leg("--root：attestation 文件摘要匹配", not errs, "; ".join(errs))
+        att_path.write_bytes(b'{"fixture":2}\n')
+        errs = verify_lock_file(att_lock, root_dir=root)
+        leg("--root：attestation 等长单字节篡改",
+            len(errs) == 1 and "attestation 哈希" in errs[0], "; ".join(errs))
+        att_path.unlink()
+        errs = verify_lock_file(att_lock, root_dir=root)
+        leg("--root：attestation 文件缺失",
+            len(errs) == 1 and "attestation 文件缺失" in errs[0], "; ".join(errs))
+        errs = verify_lock_file(att_lock)
+        leg("无 --root：声明 attestation 不读取本地文件", not errs, "; ".join(errs))
+        # 根外的副本与声明逐字节相等。重算规范化摘要，确保只因路径归属失败。
+        outside = Path(td) / "external.jsonl"
+        outside.write_bytes(att_bytes)
+        bad_paths = [str(outside.resolve()), "../external.jsonl"]
+        try:
+            (root / "out/linked.jsonl").symlink_to(outside.resolve())
+        except (OSError, NotImplementedError) as exc:
+            print(f"release_lock: skip symlink fixture: {exc}", file=sys.stderr)
+        else:
+            bad_paths.append("out/linked.jsonl")
+        for path in bad_paths:
+            candidate = tomllib.loads(att_text)
+            candidate["supply_chain"]["attestation_path"] = path
+            candidate["supply_chain"]["canonical_sha256"] = compute_canonical_sha256(candidate)
+            errs = verify_lock(candidate, root_dir=root)
+            leg(f"拒面：根外证明 {path}", len(errs) == 1 and "--root" in errs[0], "; ".join(errs))
+        drift = copy.deepcopy(att_spec)
+        drift["firmware"][0]["path"] = "../external.jsonl"
+        try:
+            generate_lock(drift, root_dir=root)
+        except ValueError as exc:
+            leg("拒面：生成时固件越根", "--root" in str(exc), str(exc))
+        else:
+            leg("拒面：生成时固件越根", False)
+        for field, bad in (("attestation_path", " "), ("attestation_format", 1),
+                           ("attestation_sha256", ZERO_SHA256)):
+            malformed = tomllib.loads(att_text)
+            malformed["supply_chain"][field] = bad
+            malformed["supply_chain"]["canonical_sha256"] = compute_canonical_sha256(malformed)
+            errs = verify_lock(malformed)
+            leg(f"拒面：{field} 无效", any(field in e for e in errs), "; ".join(errs))
 
         # 篡改 TOML 中的核心工件哈希（改 1 个合法 hex 字符，不重算 canonical_sha256）
         tampered_toml = rendered.replace('artifact_sha256 = "' + "1" * 64 + '"', 'artifact_sha256 = "' + "2" * 64 + '"')
@@ -952,6 +1059,11 @@ def _selftest() -> int:
         "sbom_covers_non_cargo_blobs",
     )
     expect_invalid(
+        "拒面：attestation 三字段缺项",
+        lambda d: d["supply_chain"].update(attestation_format="in-toto-v1"),
+        "attestation_format/path/sha256",
+    )
+    expect_invalid(
         "拒面：platform_level 超出 board.platform_level_req",
         lambda d: d.__setitem__("platform_level", 2),
         "platform_level_req",
@@ -1039,8 +1151,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.emit:
         if not args.spec:
             ap.error("--emit 须同时提供 --spec <json>")
-        spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
-        _, rendered = generate_lock(spec, root_dir=root_dir)
+        try:
+            spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+            _, rendered = generate_lock(spec, root_dir=root_dir)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"release_lock: FAIL: {exc}", file=sys.stderr)
+            return 1
         out = Path(args.emit)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(rendered, encoding="utf-8")

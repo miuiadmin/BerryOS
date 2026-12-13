@@ -1,6 +1,37 @@
 .section .usrprog, "ax"
 .globl user_prog_start
 user_prog_start:
+    # Before the first write/syscall, verify the actual initial register values.
+    testq %rax, %rax
+    jne 2f
+    testq %rbx, %rbx
+    jne 2f
+    testq %rcx, %rcx
+    jne 2f
+    testq %rdx, %rdx
+    jne 2f
+    testq %rdi, %rdi
+    jne 2f
+    testq %rsi, %rsi
+    jne 2f
+    testq %rbp, %rbp
+    jne 2f
+    testq %r8, %r8
+    jne 2f
+    testq %r9, %r9
+    jne 2f
+    testq %r10, %r10
+    jne 2f
+    testq %r11, %r11
+    jne 2f
+    testq %r12, %r12
+    jne 2f
+    testq %r13, %r13
+    jne 2f
+    testq %r14, %r14
+    jne 2f
+    testq %r15, %r15
+    jne 2f
     xorl %ebx, %ebx
 1:  movq %rbx, %rdi
     movq $1, %rax
@@ -15,9 +46,44 @@ user_prog_start:
     syscall
     testq %rax, %rax
     jne .Ldone
+    # Verify the kernel-delivered frame in CPL3 before the first stack write.
+    testq $15, %rsp
+    jne 2f
+    cmpq $1, (%rsp)              # argc
+    jne 2f
+    cmpq $0, 16(%rsp)            # argv terminator
+    jne 2f
+    cmpq $0, 32(%rsp)            # envp terminator
+    jne 2f
+    cmpq $6, 40(%rsp)            # AT_PAGESZ
+    jne 2f
+    cmpq $4096, 48(%rsp)
+    jne 2f
+    cmpq $9, 56(%rsp)            # AT_ENTRY
+    jne 2f
+    leaq user_prog_start(%rip), %rsi
+    cmpq %rsi, 64(%rsp)
+    jne 2f
+    cmpq $0, 72(%rsp)            # AT_NULL pair
+    jne 2f
+    cmpq $0, 80(%rsp)
+    jne 2f
+    movq 8(%rsp), %rsi
+    leaq .Larg_expected(%rip), %rdi
+    movl $(.Larg_end-.Larg_expected), %ecx
+    repe cmpsb
+    jne 2f
+    movq 24(%rsp), %rsi
+    leaq .Lenv_expected(%rip), %rdi
+    movl $(.Lenv_end-.Lenv_expected), %ecx
+    repe cmpsb
+    jne 2f
     subq $48, %rsp               # EFI only: stack within the owned user leaf
     movq %rsp, %rbp
     movb $0, 32(%rbp)           # previous delimiter was CR
+    leaq .Lstack_ok(%rip), %r12
+    leaq .Lstack_ok_end(%rip), %r13
+    call .Lprint
 .Lnew_line:
     leaq .Lprompt(%rip), %r12
     leaq .Lprompt_end(%rip), %r13
@@ -126,6 +192,15 @@ user_prog_start:
     movq $2, %rax
     syscall
 2:  ud2
+.Larg_expected:
+    .asciz "berry-x86-probe"
+.Larg_end:
+.Lenv_expected:
+    .asciz "BERRY_CONSOLE=efi"
+.Lenv_end:
+.Lstack_ok:
+    .ascii "x86 entry registers and stack ok\n"
+.Lstack_ok_end:
 .Lprompt:
     .ascii "x86-probe> "
 .Lprompt_end:
@@ -141,5 +216,6 @@ user_prog_start:
 .Lbye:
     .ascii "bye\n"
 .Lbye_end:
+    .balign 16, 0                # Include deterministic padding in the pinned extent.
 .globl user_prog_end
 user_prog_end:

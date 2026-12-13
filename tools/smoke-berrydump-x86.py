@@ -66,7 +66,7 @@ def console_commands(challenge):
 def handoff_complete(serial, challenge):
     expected = (b"X86 EFI kernel staged", b"X86 EFI EBS ok",
                 b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok",
-                b"X86 EFI rootfs probe loaded", b"X86 EFI user pages RX+RW-NX ok",
+                b"X86 EFI rootfs user ELF entry=0x200080", b"X86 EFI user pages RX+RW-NX ok", b"x86 entry registers and stack ok",
                 *(PROMPT + answer for _, answer in console_commands(challenge)),
                 b"X86 EFI CPL3 ok n=128 irq=off")
     step = 0
@@ -144,7 +144,7 @@ def verify_window_pixels(data, challenge):
               for row in re.findall(r"^    /\*.*?\*/ \[(.*?)\],$", font_source.read_text(), re.M)]
     if len(glyphs) != 95 or any(len(g) != 16 for g in glyphs):
         raise ValueError("unexpected Berry glyph table")
-    lines = (b"BerryOS x86 EFI console", b"", *(PROMPT + answer for _, answer in console_commands(challenge)))
+    lines = (b"BerryOS x86 EFI console", b"", b"x86 entry registers and stack ok", *(PROMPT + answer for _, answer in console_commands(challenge)))
     columns = max(map(len, lines))
     for text_row, text in enumerate(lines):
         for glyph_row in range(16):
@@ -188,7 +188,7 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False, screen
                             raise ValueError(f"EFI boot probe failed; see {log}")
                         if kernel_handoff:
                             if serial.endswith(PROMPT) and len(serial) > last_prompt:
-                                if challenge is None and re.search(rb"X86 EFI user pages RX\+RW-NX ok\r?\nx86-probe> $", serial):
+                                if challenge is None and re.search(rb"x86 entry registers and stack ok\r?\nx86-probe> $", serial):
                                     challenge = secrets.token_hex(4).encode("ascii")
                                 commands = console_commands(challenge) if challenge is not None else ()
                                 expected = PROMPT + commands[sent - 1][1] + b"\n" + PROMPT if sent else PROMPT

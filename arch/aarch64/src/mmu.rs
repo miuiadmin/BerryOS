@@ -154,6 +154,9 @@ pub unsafe extern "C" fn build_boot_pt(alt: usize) {
         map_boot_device(l2_low, crate::ALT_UART0_BASE);
         map_boot_device(l2_low, crate::ALT_GICD_BASE);
         map_boot_device(l2_low, crate::ALT_GICR_BASE);
+        // The KBD1 consumer verifies the ACPI/PCI handoff before accessing either block.
+        map_boot_device(l2_low, 0x0231_8000); // segment 0, bus 0, function 03.0
+        map_boot_device(l2_low, 0x1400_F000); // validated xHCI BAR0
         // Device mapping only. The consumer also checks the actual GOP address,
         // pitch, pixel format and extent supplied by the firmware before writing.
         map_boot_device(l2_low, crate::ALT_GOP_BASE);
