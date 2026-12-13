@@ -78,7 +78,8 @@ user_prog_start:
     movl $(.Lenv_end-.Lenv_expected), %ecx
     repe cmpsb
     jne 2f
-    subq $48, %rsp               # EFI only: stack within the owned user leaf
+    probe_sysv_call 2f           # EFI only; first stack write is the CALL
+    subq $48, %rsp               # stack within the owned user leaf
     movq %rsp, %rbp
     movb $0, 32(%rbp)           # previous delimiter was CR
     leaq .Lstack_ok(%rip), %r12
@@ -200,6 +201,7 @@ user_prog_start:
 .Lenv_end:
 .Lstack_ok:
     .ascii "x86 entry registers and stack ok\n"
+    .ascii "x86 sysv amd64 call ok\n"
 .Lstack_ok_end:
 .Lprompt:
     .ascii "x86-probe> "
@@ -216,6 +218,4 @@ user_prog_start:
 .Lbye:
     .ascii "bye\n"
 .Lbye_end:
-    .balign 16, 0                # Include deterministic padding in the pinned extent.
-.globl user_prog_end
-user_prog_end:
+    .balign 16, 0                # Deterministic padding before the Rust checker.

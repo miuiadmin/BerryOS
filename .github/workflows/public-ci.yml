@@ -189,6 +189,8 @@ jobs:
         run: |
           rustc --edition 2021 --test arch/x86_64/src/efi_user_stack.rs -o "$RUNNER_TEMP/x86-efi-user-stack-test"
           "$RUNNER_TEMP/x86-efi-user-stack-test"
+          rustc --edition 2021 --test arch/x86_64/src/probe_user.rs -o "$RUNNER_TEMP/x86-efi-sysv-test"
+          "$RUNNER_TEMP/x86-efi-sysv-test"
           just image-x86-kernel-probe
           python3 tools/smoke-berrydump-x86.py out/berryos-x86-kernel-probe.img \
             --code /usr/share/OVMF/OVMF_CODE_4M.fd \
