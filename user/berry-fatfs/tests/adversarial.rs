@@ -184,7 +184,7 @@ fn fat16_set_full_value_domain_round_trips_and_rejects_reserved_one() {
 #[test]
 fn fat_entry_and_set_on_extreme_cluster_numbers_reject_without_touching_table() {
     for &c in &[0u32, 1, 0xFFFF, 0x1_0000, 0x8000_0000, u32::MAX - 1, u32::MAX] {
-        for bits in [FatBits::Fat12, FatBits::Fat16] {
+        for bits in [FatBits::Fat12, FatBits::Fat16, FatBits::Fat32] {
             let mut fat = [0x5Au8; 64];
             assert_eq!(fat_entry(&fat, c, bits), None, "clus={c}");
             for &v in &[0u32, 1, 2, 0xFFFF] {
@@ -215,7 +215,11 @@ fn fat_entry_and_set_on_extreme_cluster_numbers_reject_without_touching_table() 
 fn fat_table_covers_clusters_is_byte_exact_against_entry_decoding() {
     for cc in 1..=2000u32 {
         let entries = u64::from(cc) + 2;
-        for (bits, need) in [(FatBits::Fat12, (entries * 3 + 1) / 2), (FatBits::Fat16, entries * 2)] {
+        for (bits, need) in [
+            (FatBits::Fat12, (entries * 3 + 1) / 2),
+            (FatBits::Fat16, entries * 2),
+            (FatBits::Fat32, entries * 4),
+        ] {
             let bpb = |fat_sz: u32| Bpb {
                 bps: 1,
                 spc: 1,
@@ -231,6 +235,7 @@ fn fat_table_covers_clusters_is_byte_exact_against_entry_decoding() {
                 data_sector: 3,
                 cluster_count: cc,
                 fat_bits: bits,
+                root_cluster: 0,
             };
             assert!(!fat_table_covers_clusters(&bpb((need - 1) as u32)), "cc={cc} {bits:?} 少一字节须拒");
             assert!(fat_table_covers_clusters(&bpb(need as u32)), "cc={cc} {bits:?} 恰合须收");
@@ -343,9 +348,17 @@ fn bpb_field_mutation_fuzz_accepted_geometry_stays_well_formed() {
         let Some(g) = parse_bpb(&b) else { continue };
         accepted += 1;
         assert!(g.reserved >= 1 && g.nfats >= 1 && g.fat_sz >= 1, "{g:?}");
-        assert!(g.root_entries >= 1 && g.root_secs >= 1, "{g:?}");
+        // 根区非空断言只对 12/16 位（FAT32 根在数据区链——形域断言在下方
+        // match 的 Fat32 臂里）。
+        if !matches!(g.fat_bits, FatBits::Fat32) {
+            assert!(g.root_entries >= 1 && g.root_secs >= 1, "{g:?}");
+        }
         assert_eq!(g.fat_sector, g.reserved as u32);
-        assert!(g.fat_sector < g.root_sector && g.root_sector < g.data_sector, "{g:?}");
+        if matches!(g.fat_bits, FatBits::Fat32) {
+            assert!(g.fat_sector < g.data_sector, "{g:?}"); // 根区不在 FAT 后
+        } else {
+            assert!(g.fat_sector < g.root_sector && g.root_sector < g.data_sector, "{g:?}");
+        }
         assert!(g.data_sector < g.total, "{g:?}");
         assert!(g.cluster_count >= 1, "{g:?}");
         let spc = g.spc as u32;
@@ -354,6 +367,14 @@ fn bpb_field_mutation_fuzz_accepted_geometry_stays_well_formed() {
         match g.fat_bits {
             FatBits::Fat12 => assert!((1..4085).contains(&g.cluster_count), "{g:?}"),
             FatBits::Fat16 => assert!((4085..=65524).contains(&g.cluster_count), "{g:?}"),
+            FatBits::Fat32 => {
+                assert!(g.cluster_count >= 65525, "{g:?}");
+                // FAT32 形：根项 0、根区 0、根簇链头在数据簇域内。
+                assert_eq!(g.root_entries, 0, "{g:?}");
+                assert_eq!(g.root_secs, 0, "{g:?}");
+                assert!(g.root_cluster >= 2 && g.root_cluster < 2 + g.cluster_count, "{g:?}");
+                assert!(g.fat_sector < g.data_sector, "{g:?}");
+            }
         }
     }
     assert!(accepted > 1000, "样本里要有足量合法 BPB，否则上面的断言是空话（{accepted}）");
