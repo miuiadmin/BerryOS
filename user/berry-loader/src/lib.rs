@@ -907,6 +907,36 @@ pub fn boot_parse_x86_efi(
     boot_parse_inner(elf, phys_base, phys_top, Some(efi_entry))
 }
 
+/// Reparse the same ELF source and stage its load window into caller-owned RAM.
+/// `base` must be the page floor of the smallest load address and `output`
+/// must cover exactly the page-rounded span. The caller owns allocation and
+/// must pass memory it can safely write. Errors leave `output` unchanged.
+/// Returns the validated plan; it does not invoke firmware or transfer control.
+pub fn boot_stage_x86_efi(
+    elf: &[u8], base: u64, output: &mut [core::mem::MaybeUninit<u8>], efi_entry: u64,
+) -> Result<BootElf, LoadError> {
+    let top = base.checked_add(output.len() as u64).ok_or(LoadError::BadSegment)?;
+    let plan = boot_parse_x86_efi(elf, base, top, efi_entry)?;
+    let (first, end) = plan.span().ok_or(LoadError::BadSegment)?;
+    if first & !0xfff != base || end != top {
+        return Err(LoadError::BadSegment);
+    }
+
+    // Before the first write: parsing validated all source ranges, all
+    // destination memory ranges, and the absence of overlapping segments.
+    // Therefore the usize conversions fit the lengths of the two slices.
+    output.fill(core::mem::MaybeUninit::new(0));
+    for seg in plan.segments() {
+        let src = seg.file_off as usize;
+        let dst = (seg.paddr - base) as usize;
+        let len = seg.filesz as usize;
+        for (slot, byte) in output[dst..dst + len].iter_mut().zip(&elf[src..src + len]) {
+            slot.write(*byte);
+        }
+    }
+    Ok(plan)
+}
+
 fn boot_parse_inner(
     elf: &[u8], phys_base: u64, phys_top: u64, efi_entry: Option<u64>,
 ) -> Result<BootElf, LoadError> {
@@ -1732,6 +1762,49 @@ mod tests {
         f[68..72].copy_from_slice(&4u32.to_le_bytes());
         assert_eq!(parse(&f, 0x100008), Err(LoadError::BadField));
         assert_eq!(boot_parse(&f, 0x100000, 0x200000), Err(LoadError::NotSupported));
+    }
+
+    #[test]
+    fn x86_efi_stage_copies_file_bytes_and_zeroes_the_whole_owned_window() {
+        let mut elf = x86_efi_fixture();
+        const BASE: u64 = 0x100000;
+        // Non-page-aligned first byte exercises leading padding in addition to
+        // the segment BSS tails, gap and trailing page padding.
+        elf[80..88].copy_from_slice(&(BASE + 0x40).to_le_bytes());
+        elf[88..96].copy_from_slice(&(BASE + 0x40).to_le_bytes());
+        for (i, byte) in elf[0x200..0x220].iter_mut().enumerate() {
+            *byte = i as u8 + 1;
+        }
+        let mut ram = vec![core::mem::MaybeUninit::uninit(); 0x2002];
+        ram[0].write(0xa5);
+        ram[0x2001].write(0xa5);
+        let plan = boot_stage_x86_efi(&elf, BASE, &mut ram[1..0x2001], BASE + 0x48).unwrap();
+        assert_eq!(plan.entry, BASE + 0x48);
+        // SAFETY: staging succeeded and both outside sentinels were initialized.
+        let ram: Vec<u8> = ram.into_iter().map(|slot| unsafe { slot.assume_init() }).collect();
+        assert_eq!(ram[0], 0xa5);
+        assert_eq!(ram[0x2001], 0xa5);
+        assert_eq!(&ram[0x41..0x61], &elf[0x200..0x220]);
+        assert!(ram[1..0x41].iter().chain(&ram[0x61..0x2001]).all(|b| *b == 0));
+    }
+
+    #[test]
+    fn x86_efi_stage_errors_leave_ram_unchanged() {
+        const BASE: u64 = 0x100000;
+        let elf = x86_efi_fixture();
+        let mut ram = vec![core::mem::MaybeUninit::new(0xa5); 0x3000];
+        for (source, base, size, entry) in [
+            (&elf[..], BASE, 0x1000, BASE + 8),
+            (&elf[..], BASE, 0x3000, BASE + 8),
+            (&elf[..], BASE - 0x1000, 0x3000, BASE + 8),
+            (&elf[..elf.len() - 1], BASE, 0x2000, BASE + 8),
+            (&elf[..], BASE, 0x2000, BASE),
+            (&elf[..], u64::MAX - 0xfff, 0x2000, BASE + 8),
+        ] {
+            assert!(boot_stage_x86_efi(source, base, &mut ram[..size], entry).is_err());
+            // SAFETY: all bytes were initialized up front.
+            assert!(ram.iter().all(|b| unsafe { b.assume_init() } == 0xa5));
+        }
     }
 
     #[test]
