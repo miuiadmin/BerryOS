@@ -30,6 +30,8 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(static_mut_refs)]
 
+pub mod x86_efi_note;
+
 /// 页大小（vmar_map 映射基址/长度粒度，与内核 PAGE_SIZE 同值）。
 pub const PAGE_SIZE: u64 = 4096;
 /// 用户地址空间上界（copy_from/to_user 界检 `[0x1000, 2^39)` 同源）。
