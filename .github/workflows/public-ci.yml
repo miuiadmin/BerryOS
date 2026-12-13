@@ -167,6 +167,7 @@ jobs:
 
       - name: x86_64 OVMF 诊断盘冒烟（无 PVH 直载）
         run: |
+          python3 tools/test-smoke-berrydump-x86.py
           sudo apt-get update -qq
           sudo apt-get install -y -qq ovmf
           mkdir -p out/logs

@@ -1,0 +1,44 @@
+"""Verify OVMF serial receipt acceptance without starting QEMU."""
+
+from pathlib import Path
+import runpy
+import unittest
+
+
+CHECK = runpy.run_path(str(Path(__file__).with_name("smoke-berrydump-x86.py")))["diagnostic_complete"]
+FACTS = (
+    b"BerryDump V-5a device facts (V-5a-0)",
+    b"fw: EDK II fw=0x10000 uefi=0x20046",
+    b"cfg: n=10 acpi20=1 dtb=0 other=9",
+    b"xsdt: n=3 [FACP APIC MCFG]",
+    b"pci: n=6",
+    b"pci[2]: loc=0/2/0 ven=1b36 dev=000d c=0c0330 XHCI",
+    b"BerryDump done",
+)
+
+
+def serial(*lines):
+    return b"\r\n".join((*lines, b""))
+
+
+class ReceiptTest(unittest.TestCase):
+    def test_measured_facts(self):
+        self.assertTrue(CHECK(serial(b"\x1b[2JBdsDxe: starting Boot0001", *FACTS)))
+
+    def test_requires_acpi_and_xhci(self):
+        for index, fake in [(1, b"fw:"), (2, b"cfg: n=0 acpi20=0 dtb=0 other=0"),
+                            (3, b"xsdt: n=1 [FACP]"), (4, b"pci: bs absent"),
+                            (5, b"pci[2]: loc=0/2/0 ven=1b36 dev=000d c=010601 storage?")]:
+            with self.subTest(fake=fake):
+                self.assertFalse(CHECK(serial(*FACTS[:index], fake, *FACTS[index + 1:])))
+
+    def test_no_incomplete_or_cross_boot_receipt(self):
+        self.assertFalse(CHECK(serial(*FACTS)[:-2]))
+        self.assertFalse(CHECK(serial(*FACTS[:-1], b"BerryDump done later")))
+        for boundary in [b"\x1b[2JBdsDxe: loading Boot0002", FACTS[0], b"BerryDump V-5a truncated"]:
+            self.assertFalse(CHECK(serial(*FACTS[:4], boundary, *FACTS[4:])))
+        self.assertTrue(CHECK(serial(*FACTS[:4], FACTS[0], *FACTS)))
+
+
+if __name__ == "__main__":
+    unittest.main()
