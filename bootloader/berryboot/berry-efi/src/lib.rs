@@ -43,7 +43,7 @@ pub struct EfiTableHeader {
 pub struct EfiSimpleTextOutputProtocol {
     pub reset: unsafe extern "C" fn(this: *mut EfiSimpleTextOutputProtocol,
                                     extended_verification: bool) -> EfiStatus,
-    pub output_string: unsafe extern "C" fn(this: *mut EfiSimpleTextOutputProtocol,
+    pub output_string: unsafe extern "efiapi" fn(this: *mut EfiSimpleTextOutputProtocol,
                                             string: *const u16) -> EfiStatus,
     pub test_string: unsafe extern "C" fn(this: *mut EfiSimpleTextOutputProtocol,
                                           string: *const u16) -> EfiStatus,
@@ -258,7 +258,7 @@ pub struct EfiBootServices {
     pub install_protocol_interface: *mut c_void,              // @128
     pub reinstall_protocol_interface: *mut c_void,            // @136
     pub uninstall_protocol_interface: *mut c_void,            // @144
-    pub handle_protocol: unsafe extern "C" fn(
+    pub handle_protocol: unsafe extern "efiapi" fn(
         handle: *mut c_void,
         protocol: *mut EfiGuid,
         interface: *mut *mut c_void,
@@ -351,7 +351,7 @@ pub struct EfiGraphicsOutputModeInfo {
 #[repr(C)]
 pub struct EfiSimpleFileSystemProtocol {
     pub revision: u64, // @0
-    pub open_volume: unsafe extern "C" fn(
+    pub open_volume: unsafe extern "efiapi" fn(
         this: *mut EfiSimpleFileSystemProtocol,
         root: *mut *mut EfiFileProtocol,
     ) -> EfiStatus, // @8
@@ -362,16 +362,16 @@ pub struct EfiSimpleFileSystemProtocol {
 #[repr(C)]
 pub struct EfiFileProtocol {
     pub revision: u64, // @0
-    pub open: unsafe extern "C" fn(
+    pub open: unsafe extern "efiapi" fn(
         this: *mut EfiFileProtocol,
         new_handle: *mut *mut EfiFileProtocol,
         filename: *const u16,
         open_mode: u64,
         attributes: u64,
     ) -> EfiStatus, // @8
-    pub close: unsafe extern "C" fn(this: *mut EfiFileProtocol) -> EfiStatus, // @16
+    pub close: unsafe extern "efiapi" fn(this: *mut EfiFileProtocol) -> EfiStatus, // @16
     pub delete: *mut c_void,        // @24
-    pub read: unsafe extern "C" fn(
+    pub read: unsafe extern "efiapi" fn(
         this: *mut EfiFileProtocol,
         buffer_size: *mut usize,
         buffer: *mut c_void,

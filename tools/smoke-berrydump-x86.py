@@ -10,6 +10,7 @@ import tempfile
 import time
 
 
+VOLUME_OK = b"X86 EFI volume read ok"
 BANNER = b"BerryDump V-5a device facts (V-5a-0)"
 TERMINAL_CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 
@@ -17,12 +18,18 @@ TERMINAL_CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 def diagnostic_complete(serial):
     """Require actual q35 facts from one complete diagnostic invocation."""
     step = 0
+    volume_read = False
     for raw in serial.split(b"\n")[:-1]:  # A partially written line is not evidence.
         line = TERMINAL_CSI.sub(b"", raw).rstrip(b"\r")
         if line.startswith((b"BdsDxe:", b"ResetSystem")):
             step = 0
+            volume_read = False
+        elif line == VOLUME_OK:
+            step = 0
+            volume_read = True
         elif line.startswith(b"BerryDump V-5a"):
-            step = int(line == BANNER)
+            step = int(volume_read and line == BANNER)
+            volume_read = False
         elif step == 1 and re.fullmatch(rb"fw: .+ fw=0x[0-9a-f]+ uefi=0x[0-9a-f]+", line):
             step = 2
         elif step == 2 and re.fullmatch(rb"cfg: n=[1-9][0-9]* acpi20=[1-9][0-9]* dtb=0 other=[0-9]+", line):
@@ -66,6 +73,8 @@ def smoke(image, firmware, variables, log, timeout):
                 try:
                     while True:
                         serial = log.read_bytes()
+                        if b"X86 EFI volume read failed" in serial:
+                            raise ValueError(f"EFI boot volume read failed; see {log}")
                         if diagnostic_complete(serial):
                             return
                         if vm.poll() is not None:
