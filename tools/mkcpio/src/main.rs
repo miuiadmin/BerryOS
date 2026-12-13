@@ -92,7 +92,8 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     // .berryver 烙印（名序点开头排前——cpio 惯例；首刀 CLI 面取数与 Python
-    // 同构：git ident 降级链 + abi.toml/Cargo.toml 双单源 + uname 对拍）。
+    // 同构：git ident（HEAD 固定前 12 位）+ abi.toml/Cargo.toml 双单源 +
+    // uname 对拍）。
     let berryver = match berryver_bytes() {
         Ok(b) => b,
         Err(msg) => {
@@ -221,8 +222,9 @@ fn main() -> ExitCode {
 }
 
 /// .berryver 烙印内容：单行 `<ident>|level <N>|v<semver>`（UTF-8 无尾随
-/// 换行）。ident 降级链与 kernel/build.rs git_ident 同构；level 读
-/// tools/abi.toml、semver 读根 Cargo.toml——与 Python berryver_bytes 同款。
+/// 换行）。ident（HEAD 固定前 12 位 [+ -dirty]）与 kernel/build.rs
+/// git_ident 同构；level 读 tools/abi.toml、semver 读根 Cargo.toml——
+/// 与 Python berryver_bytes 同款。
 fn berryver_bytes() -> Result<Vec<u8>, String> {
     // 取数 CWD 钉仓库根（本 bin 在 <root>/tools/mkcpio/ 下——cargo run 时
     // CWD 归调用方，从 exe 路径上溯；产链调用以仓库根为锚，此处双路兜底）。
@@ -262,15 +264,16 @@ fn git_ident(repo: &std::path::Path) -> String {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default()
     };
-    let describe = run(&["describe", "--tags", "--long"]);
-    let base = if describe.is_empty() {
-        run(&["rev-parse", "--short", "HEAD"])
-    } else {
-        describe
-    };
-    if base.is_empty() {
+    // 构建标识（标准 §1）：`git rev-parse HEAD` 完整哈希的固定前 12 位
+    // [+ "-dirty"]；无 git → nogit。与 kernel/build.rs、tools/mkcpio.py
+    // 两路同判定（svcmgr 三元组对拍恒等的前提）。不取 git describe
+    // （tag 可见性不同即撞形）也不取 rev-parse --short（自动缩写随对象
+    // 库大小变）——磁盘内标识只锚 HEAD，tag/branch/run 归外部记录。
+    let head = run(&["rev-parse", "--verify", "HEAD"]);
+    if head.is_empty() {
         return "nogit".to_string();
     }
+    let base: String = head.chars().take(12).collect();
     if run(&["status", "--porcelain"]).is_empty() {
         base
     } else {

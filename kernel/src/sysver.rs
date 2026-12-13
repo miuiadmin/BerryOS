@@ -41,11 +41,13 @@ pub const SYSVER_MAGIC: u32 = 0x4256_4552;
 /// 版本身份结构体版本（结构布局变更才 +1——加字段须向后兼容）。
 pub const SYSVER_HDR_VER: u16 = 1;
 
-/// git 构建标识的定宽容量（字节）。来路：`build.rs` 注入形态
-/// `v0.2.0-<提交位数>-g<缩写哈希>[-dirty]`——今天净树 22 字节、脏树 28 字节
-/// （多 `-dirty` 六字符），无 git 降级 `nogit` 5 字节；容量取 64、有效长最多
-/// 63（见下方编译期断言），余量给 tag 版本号进位、提交位数增长、哈希缩写位数
-/// 变化与后缀变长。
+/// git 构建标识的定宽容量（字节）。来路：`build.rs` 注入形态 = HEAD 哈希
+/// 固定前 12 位 `[-dirty]`（2026-12-14 起，标准 §1——describe 形退役：
+/// tag 可见性不同即撞形）——净树 12 字节、脏树 18 字节（多 `-dirty` 六
+/// 字符），无 git 降级 `nogit` 5 字节；历史 describe 形
+/// `v0.2.0-<提交位数>-g<缩写哈希>[-dirty]` 净树 22/脏树 28 字节（beta 预
+/// 发布 +6）。容量取 64、有效长最多 63（见下方编译期断言），余量给历史
+/// 形回读、tag 版本号进位、哈希缩写位数变化与后缀变长。
 ///
 /// 为什么定宽：`&str` 字面量在 `.rodata` 里对齐 1、无 NUL，长度一跨 8 字节界，
 /// 紧跟的胖指针与其后整节 `.rodata` 级联后移，`.text` 里上万条 `adrp/add` 的
@@ -57,10 +59,10 @@ pub const SYSVER_HDR_VER: u16 = 1;
 /// 变而整体后移，所以整文件的哈希仍然不同，比字节要比到节上。
 pub const GIT_IDENT_CAP: usize = 64;
 
-/// git 构建标识原串（`git describe --tags --long` [+ "-dirty"]，build.rs 注入；
-/// 无 git 降级 "nogit"）。**私有、只许编译期求值**（本模块三处：有效长、定宽
-/// 数组、页像 `build_image`）——它一当运行期 `&str` 用就以变长字面量落回
-/// `.rodata`，正是定宽要消掉的东西。运行期取用走 [`git_ident`]。
+/// git 构建标识原串（`git rev-parse HEAD` 固定前 12 位 [+ "-dirty"]，build.rs
+/// 注入；无 git 降级 "nogit"）。**私有、只许编译期求值**（本模块三处：有效
+/// 长、定宽数组、页像 `build_image`）——它一当运行期 `&str` 用就以变长字面
+/// 量落回 `.rodata`，正是定宽要消掉的东西。运行期取用走 [`git_ident`]。
 const GIT_IDENT_RAW: &str = env!("BERRY_GIT_IDENT");
 
 /// 标识有效长（字节；[`GIT_IDENT_BYTES`] 的前缀长，随标识内容变）。

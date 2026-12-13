@@ -34,9 +34,9 @@ berry_assemble/gensourceindex 的 `load_manifest`，单编码器纪律），
     归档（`<name>.sig` 同名直映；显式条目胜出；缺席零漂移——未签名默认
     构建逐字节同旧链）。
   - `.berryver` 根条目（ver-hard B 路·rootfs 身份烙印）：每次 CLI 归档
-    进程内自取数附加——单行文本 `"<git-describe>|level <N>|v<semver>"`
-    （ident 降级链与 kernel/build.rs `git_ident` 同构：describe --tags
-    --long → rev-parse --short → nogit，porcelain 非空尾追 -dirty；level
+    进程内自取数附加——单行文本 `"<short-hash>|level <N>|v<semver>"`
+    （ident 判定与 kernel/build.rs `git_ident` 同构：rev-parse HEAD 固定
+    前 12 位 → nogit，porcelain 非空尾追 -dirty；level
     读 tools/abi.toml `[platform]`、semver 读根 Cargo.toml
     `[workspace.package]`。随 libc 发布的 uname-release.txt 快照与根版本
     逐字节对拍（含一个 LF）；失配不产镜像。**生成式条目不走 --manifest 表**
@@ -481,9 +481,9 @@ def selftest_manifest() -> int:
 #
 # 双路合同（对拍面 = 内核侧版本身份 VMO，kernel/src/sysver.rs——偏差即
 # bug）：cpio 根条目 .berryver = 单行文本
-#   "<git-describe>|level <N>|v<semver>"
+#   "<short-hash>|level <N>|v<semver>"
 # （无尾随换行——消费端按整段字节解析，尾随 \n 会咬进 semver 段）。三元组
-# 各取单源：ident 段降级链与 kernel/build.rs `git_ident` **同构**（含
+# 各取单源：ident 段判定与 kernel/build.rs `git_ident` **同构**（含
 # porcelain 非空尾追 -dirty、nogit 裸形——两路逐字节同判定，svcmgr fb 相
 # 对拍全等才可达）；level 段读 tools/abi.toml `[platform].level`（版本
 # 管理标准 §1 平台 level 轨）；semver 段读根 Cargo.toml
@@ -500,16 +500,19 @@ BERRYVER_NAME = ".berryver"
 
 
 def _git_ident() -> str:
-    """构建标识（与 kernel/build.rs `git_ident` 同构的降级链，对拍面单源
+    """构建标识（与 kernel/build.rs `git_ident` 同构的判定，对拍面单源
     语义——两路必须同判定）：
 
-      git describe --tags --long →（失败）rev-parse --short HEAD
-      →（再失败）nogit；git status --porcelain 非空（含未跟踪）尾追
-      -dirty（nogit 裸形返回，不带后缀）。
+      git rev-parse HEAD 的固定前 12 位 →（失败）nogit；git status
+      --porcelain 非空（含未跟踪）尾追 -dirty（nogit 裸形返回，不带
+      后缀）。
 
     取数 CWD 钉仓库根（`__file__` 上溯两级——本文件在 <root>/tools/ 下；
     build.rs 经 cargo CWD 落 kernel/ 隐式同锚）。失败判 stdout 空不判码
     （git 失败时 stdout 恒空——build.rs `.unwrap_or_default()` 同口径）。
+    不用 git describe（tag 可见性不同即撞形：同提交 main/tag 两盘 .berryver
+    互斥）也不用 rev-parse --short（自动缩写随对象库大小变）——标准 §1
+    构建标识轨：磁盘内标识只锚 HEAD，tag/branch/run 归外部记录。
     """
     import subprocess
 
@@ -523,10 +526,10 @@ def _git_ident() -> str:
             return ""  # git 本体缺席
         return r.stdout.strip() if r.returncode == 0 else ""
 
-    describe = run("describe", "--tags", "--long")
-    base = describe or run("rev-parse", "--short", "HEAD")
-    if not base:
+    head = run("rev-parse", "--verify", "HEAD")
+    if not head:
         return "nogit"
+    base = head[:12]
     # dirty 判定 = porcelain 输出非空（rc 不判——失败时 stdout 恒空即不
     # dirty，与 build.rs `!o.stdout.is_empty()` 同口径；未跟踪文件计入）。
     return f"{base}-dirty" if run("status", "--porcelain") else base
@@ -600,7 +603,7 @@ def selftest_berryver() -> int:
 
     # 内容面：真实生成器产出 = 单行三段；level/semver 段与双单源文件
     # 现值逐段相等（gen_abi --check 的「产物 == 源」同构对拍）；ident 段
-    # 降级链三形（describe/短哈希/nogit）+ 可选 -dirty 尾都是合法字符集；
+    # 两形（12 位短哈希/nogit）+ 可选 -dirty 尾都是合法字符集；
     # uname 包内快照须与根版本同值。
     s = berryver_bytes().decode()
     assert "\n" not in s, f"烙印须单行无换行：{s!r}"

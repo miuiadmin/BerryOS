@@ -38,33 +38,25 @@ fn main() {
 /// git 状态（每次构建重查成本低、且 dirty 位变化本就该重编 banner——挂
 /// CARGO_MANIFEST_DIR 已覆盖大多数触发，hash 漂移由 clean build 兜底）。
 fn git_ident() -> String {
-    // 构建版本（VER 标准 §1 构建标识轨）：`git describe --tags` 形态
-    // `v0.2.0-5-ga8f22bc` = 版本 tag 后第 N 提交 + 哈希——单调可排序
-    // （N）+ 锚定版本 + 唯一身份，纯 git 派生零中央计数器（多会话共笔
-    // 仓里 build number 数据库必漂——沿革 174/177 撞号实录为证）。
-    let describe = std::process::Command::new("git")
-        .args(["describe", "--tags", "--long"])
+    // Stable across shallow clones, tag creation and Git's variable abbreviation length.
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "HEAD"])
         .output()
+        .ok()
+        .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
+    // 无 git（源码快照）诚实降级 nogit（标准 §1/§6：nogit 产物不得对外发布）。
+    if head.is_empty() {
+        return "nogit".to_string();
+    }
+    // 固定前 12 位：chars 取前缀不 panic（哈希为 ASCII，防御面照写）。
+    let base: String = head.chars().take(12).collect();
     let dirty = std::process::Command::new("git")
         .args(["status", "--porcelain"])
         .output()
         .map(|o| !o.stdout.is_empty())
         .unwrap_or(false);
-    // describe 失败（无 tag 或无 git）回退短哈希；全失败 nogit 诚实降级。
-    let base = if describe.is_empty() {
-        std::process::Command::new("git")
-            .args(["rev-parse", "--short", "HEAD"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
-    } else {
-        describe
-    };
-    if base.is_empty() {
-        return "nogit".to_string();
-    }
     if dirty {
         format!("{}-dirty", base)
     } else {
