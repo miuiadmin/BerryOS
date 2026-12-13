@@ -635,7 +635,38 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
     return errors
 
 
-def verify_lock_file(path: Path, root_dir: Path | None = None) -> list[str]:
+INPUT_FILE_DIGESTS = {
+    "core": "artifact_sha256",
+    "soc": "artifact_sha256",
+    "board": "artifact_sha256",
+    "product": "manifest_sha256",
+}
+
+
+def verify_input_files(doc: dict[str, Any], paths: dict[str, Path]) -> list[str]:
+    """Compare selected files with an already structurally verified lock."""
+    if paths.keys() != INPUT_FILE_DIGESTS.keys():
+        return ["--input-file 须各提供一份 core、soc、board、product 文件"]
+    errors: list[str] = []
+    for component, digest_field in INPUT_FILE_DIGESTS.items():
+        path = paths[component]
+        field = f"[inputs.{component}].{digest_field}"
+        try:
+            if path.is_symlink() or not path.is_file():
+                errors.append(f"{field} 对账输入须为普通文件：{path}")
+                continue
+            actual, _ = sha256_file(path)
+        except OSError as exc:
+            errors.append(f"{field} 读取失败：{exc}")
+            continue
+        if actual != doc["inputs"][component][digest_field]:
+            errors.append(f"{field} 与提供的文件 SHA-256 不符：{path}")
+    return errors
+
+
+def verify_lock_file(
+    path: Path, root_dir: Path | None = None, input_files: dict[str, Path] | None = None,
+) -> list[str]:
     try:
         raw = path.read_bytes()
     except OSError as exc:
@@ -644,7 +675,10 @@ def verify_lock_file(path: Path, root_dir: Path | None = None) -> list[str]:
         doc = tomllib.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         return [f"{path}: TOML 解析失败：{exc}"]
-    return verify_lock(doc, root_dir=root_dir)
+    errors = verify_lock(doc, root_dir=root_dir)
+    if not errors and input_files is not None:
+        errors.extend(verify_input_files(doc, input_files))
+    return errors
 
 
 def _sample_spec(claim_level: str = "L4_SUPPORTED") -> dict[str, Any]:
@@ -928,6 +962,32 @@ def _selftest() -> int:
         "smmu_enforced",
     )
 
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        spec = _sample_spec("L1_ASSEMBLABLE")
+        files = {component: root / component for component in INPUT_FILE_DIGESTS}
+        for component, path in files.items():
+            path.write_bytes(f"fixture:{component}".encode("ascii"))
+            spec["inputs"][component][INPUT_FILE_DIGESTS[component]], _ = sha256_file(path)
+        _, text = generate_lock(spec)
+        lock = root / "release.lock.toml"
+        lock.write_text(text, encoding="utf-8")
+
+        errors = verify_lock_file(lock, input_files=files)
+        leg("四输入文件摘要对拍", errors == [], str(errors))
+        leg("四输入文件不能只验部分", bool(verify_lock_file(lock, input_files={"core": files["core"]})))
+        for component, path in files.items():
+            original = path.read_bytes()
+            path.write_bytes(original + b"!")
+            errors = verify_lock_file(lock, input_files=files)
+            prefix = f"[inputs.{component}].{INPUT_FILE_DIGESTS[component]}"
+            leg(f"{component} 文件独立漂移被发现", len(errors) == 1 and errors[0].startswith(prefix), str(errors))
+            path.write_bytes(original)
+        files["board"].unlink()
+        errors = verify_lock_file(lock, input_files=files)
+        leg("四输入文件缺失被发现", len(errors) == 1 and errors[0].startswith("[inputs.board]"), str(errors))
+        leg("结构校验兼容不提供输入文件", verify_lock_file(lock) == [])
+
     if fails:
         print(f"release_lock: FAIL: selftest {fails}/{legs} 腿红", file=sys.stderr)
         return 1
@@ -941,8 +1001,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--emit", metavar="OUT", help="由 --spec JSON 确定性生成 release.lock.toml")
     ap.add_argument("--spec", metavar="JSON", help="配合 --emit 使用的输入规格 JSON 文件")
     ap.add_argument("--root", metavar="DIR", help="可选：待对账/实算 SHA-256 的工件根目录")
+    ap.add_argument("--input-file", metavar="KIND=FILE", action="append", default=[],
+                    help="--verify 的四输入字节对账：分别指定 core、soc、board、product")
     ap.add_argument("--selftest", action="store_true", help="运行生成器与校验器自检")
     args = ap.parse_args(argv)
+
+    input_files: dict[str, Path] | None = None
+    if args.input_file:
+        if not args.verify or args.emit or args.selftest:
+            ap.error("--input-file 仅可与 --verify 使用")
+        input_files = {}
+        for entry in args.input_file:
+            component, sep, path = entry.partition("=")
+            if not sep or not path or component not in INPUT_FILE_DIGESTS or component in input_files:
+                ap.error(f"--input-file 须指定唯一的 core、soc、board、product=FILE：{entry!r}")
+            input_files[component] = Path(path)
+        if input_files.keys() != INPUT_FILE_DIGESTS.keys():
+            ap.error("--input-file 须各提供一份 core、soc、board、product 文件")
 
     if args.selftest:
         return _selftest()
@@ -950,12 +1025,15 @@ def main(argv: list[str] | None = None) -> int:
     root_dir = Path(args.root) if args.root else None
 
     if args.verify:
-        errs = verify_lock_file(Path(args.verify), root_dir=root_dir)
+        errs = verify_lock_file(Path(args.verify), root_dir=root_dir, input_files=input_files)
         if errs:
             for e in errs:
                 print(f"release_lock: FAIL: {e}", file=sys.stderr)
             return 1
-        print(f"release_lock: PASS ({args.verify})")
+        if input_files is not None:
+            print(f"release_lock: PASS ({args.verify}; 4 input files match SHA-256)")
+        else:
+            print(f"release_lock: PASS ({args.verify})")
         return 0
 
     if args.emit:

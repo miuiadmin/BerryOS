@@ -1,6 +1,6 @@
 # BerryUI SDK-S0 控件规格与 API 治理基线
 
-> 版本：**1.1**｜2026-12-03（1.0：2026-11-11）
+> 版本：**1.2**｜2026-12-13（1.1：2026-12-03；1.0：2026-11-11）
 >
 > 1.1 改了什么：门面 `berry_ui::sdk` 从一份没进编译面的地基线清单改成现役编译面的再导出（`user/berry-ui/src/sdk.rs` 编进 crate），账本随之改指门面；新增 `tools/sdk_ledger.py --sync`。
 >
@@ -19,7 +19,7 @@ SDK-S0 完成条件：
 TextField 首个控件规格落地
 BerryUI SDK facade 100% 入账
 since/channel/capability/owner/stability/breaking 字段冻结
-tools/sdk_ledger.py --check 入 just check
+tools/sdk_ledger.py --check 入 just test-host
 API availability matrix 由机器生成
 ```
 
@@ -35,7 +35,7 @@ tools/sdk_ledger.py
 ```bash
 python3 tools/sdk_ledger.py --sync    # 门面增删名字之后：账本对齐门面
 python3 tools/sdk_ledger.py --write   # 重写本文的可用性矩阵
-python3 tools/sdk_ledger.py --check   # CI / just check
+python3 tools/sdk_ledger.py --check   # CI / just test-host
 ```
 
 ---
@@ -115,6 +115,16 @@ experimental 可以调整，但必须保持规格与账本同批更新
 
 ---
 
+## §3.1 排印、逐行分页与矢量字库
+
+本节收录原由内部实施计划承载的现役门面契约。下列接口的 `stable` 仍指账本中的 `in-tree` 通道；这不把它们升级为独立 crate 发行、冻结的二进制 ABI 或应用能力授权。
+
+- **设计比例和排印**。`DesignScale::new` 通过 `Density` 归一显示密度，并分别约束字体和圆角的千分比缩放：`FONT_SCALE_*` 为默认 1000、最小 800、最大 2000；`RADIUS_SCALE_*` 为默认 1000、最小 0、最大 1500，0 表示直角。间距只随密度，圆角与排印各用自己的比例；三者不可用同一个缩放值替换。`FontFamily` 是 Sans/Serif/Mono 字体槽位，`TypeRole` 是 Display/Title/Headline/Body/Label/Caption 的角色，`TypeToken` 是字号、行高、字重和字体槽位组合，不是实际字体文件标识。令牌值源以 [`design_tokens.toml`](../tools/design_tokens.toml) 和其[生成实现](../user/berry-ui/src/tokens.rs)为准。
+- **逐行装页**。`Pager` 基于实际布局行高装页，不假定固定字号，也不等价于横向 `SwipePager`。页号从零起，行是同容器的直接子节点，按显示顺序传入；可用高度、翻页行高、行间缝均使用像素。`place` 先布局、测量，再保留目标页的行并移除其他页的行；末页之外为翻页行留位，首行即便过高也保留，由页面裁剪。比例变化可能让页号失效，调用方以 `last_page` 重建有效页。见[逐行分页实现](../user/berry-ui/src/flow.rs)。
+- **矢量字库与帧内缓冲**。`install` 将生命周期覆盖 UI 的字库字节安装为文本引擎；解析失败返回 `false`，不装入新引擎。[开发指南](应用开发指南.md)说明如何消费系统提供的只读字库。`records` 提供帧渲染的落笔列表；`scratch` 在文本引擎可用时为并图路径提供暂存区，不在位时返回空片。两者供进程初始化时取得并在帧间复用，不应逐帧申请；使用系统字形存储的路径走既有存储，不新增一套暂存。见[矢量实现](../user/berry-ui/src/vector.rs)。
+
+---
+
 ## §4 生成矩阵
 
 下表由 `tools/sdk_ledger.py --write` 生成，禁止手改：
@@ -147,7 +157,7 @@ experimental 可以调整，但必须保持规格与账本同批更新
 | `berry_ui::sdk::DIALOG_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
 | `berry_ui::sdk::DamageSet` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::Density` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::DesignScale` | type | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
+| `berry_ui::sdk::DesignScale` | type | S3 | in-tree | stable | `docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md` |
 | `berry_ui::sdk::Dialog` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
 | `berry_ui::sdk::DialogSpec` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
 | `berry_ui::sdk::DividerProps` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
@@ -157,13 +167,13 @@ experimental 可以调整，但必须保持规格与账本同批更新
 | `berry_ui::sdk::FLEX_MAP_MAX` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::FLOATING_BAR_MARGIN_BOT_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
 | `berry_ui::sdk::FLOATING_BAR_MARGIN_X_VP` | const | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
-| `berry_ui::sdk::FONT_SCALE_DEFAULT` | const | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
-| `berry_ui::sdk::FONT_SCALE_MAX` | const | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
-| `berry_ui::sdk::FONT_SCALE_MIN` | const | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
+| `berry_ui::sdk::FONT_SCALE_DEFAULT` | const | S3 | in-tree | stable | `docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md` |
+| `berry_ui::sdk::FONT_SCALE_MAX` | const | S3 | in-tree | stable | `docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md` |
+| `berry_ui::sdk::FONT_SCALE_MIN` | const | S3 | in-tree | stable | `docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md` |
 | `berry_ui::sdk::FabSpec` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
 | `berry_ui::sdk::FixedStep` | type | S3 | in-tree | stable | `docs/GUI-6实施设计草案-v1.0.md` |
 | `berry_ui::sdk::FloatingTabBar` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
-| `berry_ui::sdk::FontFamily` | type | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
+| `berry_ui::sdk::FontFamily` | type | S3 | in-tree | stable | `docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md` |
 | `berry_ui::sdk::GridProps` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::HIT_TRANSPARENT_MAX` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::ICON_SZ` | const | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
@@ -196,15 +206,15 @@ experimental 可以调整，但必须保持规格与账本同批更新
 | `berry_ui::sdk::PERMILLE_MAX` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::PRESS_MAP_MAX` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::PadProps` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::Pager` | type | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
+| `berry_ui::sdk::Pager` | type | S3 | in-tree | stable | `docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md` |
 | `berry_ui::sdk::ProgressProps` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::ProgressStyle` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::ProportionalTextMetrics` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::Props` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::PtrEvent` | type | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
-| `berry_ui::sdk::RADIUS_SCALE_DEFAULT` | const | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
-| `berry_ui::sdk::RADIUS_SCALE_MAX` | const | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
-| `berry_ui::sdk::RADIUS_SCALE_MIN` | const | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
+| `berry_ui::sdk::RADIUS_SCALE_DEFAULT` | const | S3 | in-tree | stable | `docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md` |
+| `berry_ui::sdk::RADIUS_SCALE_MAX` | const | S3 | in-tree | stable | `docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md` |
+| `berry_ui::sdk::RADIUS_SCALE_MIN` | const | S3 | in-tree | stable | `docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md` |
 | `berry_ui::sdk::ROLE_BUTTON` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::ROLE_IMAGE` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::ROLE_LIST_ITEM` | const | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
@@ -257,8 +267,8 @@ experimental 可以调整，但必须保持规格与账本同批更新
 | `berry_ui::sdk::TopAppBarSpec` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
 | `berry_ui::sdk::Trailing` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
 | `berry_ui::sdk::Type` | type | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
-| `berry_ui::sdk::TypeRole` | type | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
-| `berry_ui::sdk::TypeToken` | type | S3 | in-tree | stable | `.agents/plans/2026-12-04-显示适配与设计令牌底座实施计划.md` |
+| `berry_ui::sdk::TypeRole` | type | S3 | in-tree | stable | `docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md` |
+| `berry_ui::sdk::TypeToken` | type | S3 | in-tree | stable | `docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md` |
 | `berry_ui::sdk::Ui` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::UiError` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::UiMain` | type | F2 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
@@ -275,13 +285,13 @@ experimental 可以调整，但必须保持规格与账本同批更新
 | `berry_ui::sdk::drag_slop_px_for` | fn | S3 | in-tree | stable | `docs/BerryUI-F2核心盘点-v1.0.md` |
 | `berry_ui::sdk::flex` | fn | S3 | in-tree | stable | `docs/BerryUI-TriPlatformControls-v1.15.md` |
 | `berry_ui::sdk::floating_tab_bar` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
-| `berry_ui::sdk::install` | fn | S3 | in-tree | stable | `.agents/plans/2026-11-29-桌面文字与图标渲染体系改造计划.md` |
+| `berry_ui::sdk::install` | fn | S3 | in-tree | stable | `docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md` |
 | `berry_ui::sdk::list_item` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
 | `berry_ui::sdk::navigation_bar` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
 | `berry_ui::sdk::progress` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
-| `berry_ui::sdk::records` | fn | S3 | in-tree | stable | `.agents/plans/2026-11-29-桌面文字与图标渲染体系改造计划.md` |
+| `berry_ui::sdk::records` | fn | S3 | in-tree | stable | `docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md` |
 | `berry_ui::sdk::scaffold` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
-| `berry_ui::sdk::scratch` | fn | S3 | in-tree | stable | `.agents/plans/2026-11-29-桌面文字与图标渲染体系改造计划.md` |
+| `berry_ui::sdk::scratch` | fn | S3 | in-tree | stable | `docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md` |
 | `berry_ui::sdk::scrim` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
 | `berry_ui::sdk::search_bar` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
 | `berry_ui::sdk::snackbar` | fn | S3 | in-tree | experimental | `docs/BerryUI-Shell组件包-v1.0.md` |
