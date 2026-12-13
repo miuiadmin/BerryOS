@@ -199,7 +199,7 @@ PYX
 selftest() {
   for bin in qemu-img python3 shasum; do
     command -v "$bin" >/dev/null 2>&1 || {
-      echo "export selftest: FAIL——环境缺 $bin（诊断：PATH=$PATH）" >&2
+      echo "export selftest: FAIL——环境缺 ${bin}（诊断：PATH=${PATH}）" >&2
       ls /home/linuxbrew/.linuxbrew/bin 2>/dev/null | grep -c qemu >&2 || true
       ls /home/linuxbrew/.linuxbrew/Cellar/qemu/*/bin 2>/dev/null | head -8 >&2 || true
       exit 1
