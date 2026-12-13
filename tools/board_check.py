@@ -97,6 +97,20 @@ SCREEN_TIER_VALUES: frozenset[str] = frozenset({
     "S4_LARGE_DESKTOP",
 })
 SHELL_KIND_VALUES: frozenset[str] = frozenset({"none", "watch", "phone", "tablet", "desktop"})
+# HardwareCaps (tierface/src/lib.rs) 字段域；板表中的 CPU 核数与 RAM 保持正值约束。
+HARDWARE_CAPS_INT_RANGES = {
+    "nr_cpus": (1, 0xFFFF),
+    "max_cpu_capacity": (0, 1024),
+    "ram_mib": (1, 0xFFFFFFFF),
+    "primary_width_vp": (0, 0xFFFFFFFF),
+    "battery_energy_mwh": (0, 0xFFFFFFFF),
+    "panel_max_hz": (0, 0xFFFF),
+}
+HARDWARE_CAPS_BOOL_FIELDS = ("is_symmetric_domains", "has_display", "panel_free_range")
+HARDWARE_CAPS_KEYS = frozenset({
+    *HARDWARE_CAPS_INT_RANGES, *HARDWARE_CAPS_BOOL_FIELDS,
+    "gpu_kind", "power_kind", "power_tier", "screen_tier", "shell_kind",
+})
 ABSENT_POLICY_VALUES: frozenset[str] = frozenset({"fail-not-ready", "disable-feature"})
 
 BLOB_REQUIRED_FIELDS: tuple[str, ...] = ("license", "origin", "sha256", "size", "usage")
@@ -241,6 +255,8 @@ def validate_board_data(data: dict[str, Any], label: str = "<board>") -> list[st
     # 8. [hardware_caps]
     hc = data.get("hardware_caps")
     if isinstance(hc, dict):
+        for key in sorted(hc.keys() - HARDWARE_CAPS_KEYS):
+            errors.append(f"[hardware_caps].{key} 未知字段")
         _check_enum(hc, "gpu_kind", GPU_KIND_VALUES, "hardware_caps", errors)
         has_power_tier = "power_tier" in hc
         has_power_kind = "power_kind" in hc
@@ -254,12 +270,12 @@ def validate_board_data(data: dict[str, Any], label: str = "<board>") -> list[st
             _check_enum(hc, "screen_tier", SCREEN_TIER_VALUES, "hardware_caps", errors)
         if "shell_kind" in hc:
             _check_enum(hc, "shell_kind", SHELL_KIND_VALUES, "hardware_caps", errors)
-        if "nr_cpus" in hc and (not _is_int(hc["nr_cpus"]) or hc["nr_cpus"] <= 0):
-            errors.append("[hardware_caps].nr_cpus 须为正整数")
-        if "ram_mib" in hc and (not _is_int(hc["ram_mib"]) or hc["ram_mib"] <= 0):
-            errors.append("[hardware_caps].ram_mib 须为正整数")
-        if "has_display" in hc and not isinstance(hc["has_display"], bool):
-            errors.append("[hardware_caps].has_display 须为布尔值")
+        for field, (lower, upper) in HARDWARE_CAPS_INT_RANGES.items():
+            if field in hc and (not _is_int(hc[field]) or not lower <= hc[field] <= upper):
+                errors.append(f"[hardware_caps].{field} 须为 {lower}..={upper} 范围内的整数")
+        for field in HARDWARE_CAPS_BOOL_FIELDS:
+            if field in hc and not isinstance(hc[field], bool):
+                errors.append(f"[hardware_caps].{field} 须为布尔值")
 
     # 9. [recovery]
     rec = data.get("recovery")
@@ -391,6 +407,33 @@ def _selftest() -> int:
     mut = copy.deepcopy(base_data)
     mut["rogue_section"] = {"x": 1}
     leg("未知顶层键拒", any("未知顶层键" in e for e in validate_board_data(mut)))
+
+    caps_vectors = [
+        ("max_cpu_capcity", 1024),
+        ("max_cpu_capacity", 1025),
+        ("max_cpu_capacity", True),
+        ("nr_cpus", 65536),
+        ("ram_mib", 2**32),
+        ("primary_width_vp", "360"),
+        ("is_symmetric_domains", "yes"),
+        ("battery_energy_mwh", -1),
+        ("panel_max_hz", 65536),
+        ("panel_free_range", 1),
+    ]
+    for key, value in caps_vectors:
+        mut = copy.deepcopy(base_data)
+        mut["hardware_caps"][key] = value
+        errs = validate_board_data(mut)
+        leg(f"[hardware_caps].{key}={value!r} 拒", any(
+            f"[hardware_caps].{key} " in e for e in errs
+        ), str(errs))
+
+    mut = copy.deepcopy(base_data)
+    caps = mut["hardware_caps"]
+    del caps["power_kind"]  # 历史 power_tier 仍可单独出现。
+    caps.update(max_cpu_capacity=0, has_display=False, primary_width_vp=0,
+                battery_energy_mwh=0, panel_max_hz=0, panel_free_range=False)
+    leg("合法零值及历史 power_tier 单独使用", validate_board_data(mut) == [])
 
     # ⑤ 枚举白名单拒面（7 枚全部覆盖）
     bad_enums = [
