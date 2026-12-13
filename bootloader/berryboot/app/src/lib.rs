@@ -83,6 +83,7 @@ mod efi_ext;
 mod frame0;
 mod fwcfg_mmio;
 mod memmap_buffer;
+mod platform;
 mod scanout;
 
 use bootcfg::{
@@ -101,7 +102,6 @@ use berry_efi::{
     EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID,
     EFI_LOADED_IMAGE_PROTOCOL_GUID, EFI_LOADER_DATA, EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
     EFI_SUCCESS, EFI_SYSTEM_TABLE_SIGNATURE, EFI_DTB_TABLE_GUID, EfiConfigurationTable,
-    EFI_ACPI20_TABLE_GUID,
 };
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
@@ -782,9 +782,9 @@ fn load_kernel(
                 // 没据可依时不得冒认。早期串口三字段只在 QEMU virt（fw_cfg 在位）上填
                 // PL011 事实，其余平台全零（0 = 无）：那是 QEMU virt 的外设地址。
                 boot_reason: BOOT_REASON_UNKNOWN,
-                early_uart_paddr: if f0.fwcfg_present { EARLY_UART_PADDR } else { 0 },
-                early_uart_baud: if f0.fwcfg_present { EARLY_UART_BAUD } else { 0 },
-                early_uart_type: if f0.fwcfg_present { EARLY_UART_TYPE_PL011 } else { 0 },
+                early_uart_paddr: f0.uart_pa,
+                early_uart_baud: if f0.uart_pa != 0 { EARLY_UART_BAUD } else { 0 },
+                early_uart_type: if f0.uart_pa != 0 { EARLY_UART_TYPE_PL011 } else { 0 },
                 // #69：FDT 随 handoff 递内核（@256 规划字段首消费——内核
                 // fw_cfg 门控与 dtb::boot_slice 同源消费）。固件没递 DTB = 0。
                 fdt_paddr: f0.fdt_pa,
@@ -829,12 +829,19 @@ fn load_kernel(
 /// 实踩，gdbstub 断点取证）；同 内核 arch/aarch64/src/uart.rs 的
 /// UART_FR=0x018）。EBS 过后 ConOut 已死，终标 `BERRYBOOT ok`
 /// 由引导链自持打出。
-fn uart_line(msg: &[u8]) {
-    let uart = 0x0900_0000usize as *mut u8;
+fn uart_line(pa: u64, msg: &[u8]) {
+    if pa == 0 { return; }
+    let uart = pa as *mut u32;
     for &b in msg {
         unsafe {
-            while (uart.add(0x18).read_volatile() & 0x80) == 0 {}
-            uart.write_volatile(b);
+            // Firmware may leave a transmit FIFO enabled. Bound polling so
+            // diagnostics cannot wedge the handoff if the port goes offline.
+            let mut budget = 100_000;
+            while uart.add(0x18 / 4).read_volatile() & 0x20 != 0 {
+                if budget == 0 { return; }
+                budget -= 1;
+            }
+            uart.write_volatile(u32::from(b));
         }
     }
 }
@@ -842,11 +849,11 @@ fn uart_line(msg: &[u8]) {
 /// PL011 直写的行打印（同 print_line 的组装器形态，发射端换直访硬件）。
 /// EBS 尝试环内/后的诊断一律走此面：ConOut 调用既是「动内存图让 map key
 /// 过期」的源，又可能在 EBS 半拆状态下已死——观测面不依赖被测对象。
-fn uart_print(f: impl FnOnce(&mut Line<128>)) {
+fn uart_print(pa: u64, f: impl FnOnce(&mut Line<128>)) {
     let mut l = Line::<128>::new();
     f(&mut l);
     l.push_str("\r\n");
-    uart_line(&l.buf[..l.n]);
+    uart_line(pa, &l.buf[..l.n]);
 }
 
 /// dcache 按地址清刷到 PoC（`dc cvac`，64B 步长 = cortex-a72 cacheline）。
@@ -1012,7 +1019,7 @@ fn final_boot(
             ebs_done = true;
             break;
         }
-        uart_print(|l| {
+        uart_print(out.uart_pa, |l| {
             l.push_str("ebs: r=0x");
             let mut t = [0u8; 16];
             l.push(fmt_u64_hex(r_ebs as u64, &mut t));
@@ -1023,7 +1030,7 @@ fn final_boot(
         map = match mm_buf.read(&mut get_map) {
             Ok(next) => next,
             Err(err) => {
-                uart_print(|l| print_memmap_error(l, "reget ", err));
+                uart_print(out.uart_pa, |l| print_memmap_error(l, "reget ", err));
                 break;
             }
         };
@@ -1031,7 +1038,7 @@ fn final_boot(
     }
     if !ebs_done {
         // 首次 EBS 可能已部分拆除 Boot Services。不能返回让上层 Close 文件/卷。
-        uart_line(b"ebs: retry fail\r\n");
+        uart_line(out.uart_pa, b"ebs: retry fail\r\n");
         unsafe { core::arch::asm!("msr daifset, #0xf") };
         loop {
             unsafe { core::arch::asm!("wfe", options(nomem, nostack)) };
@@ -1285,6 +1292,7 @@ impl<const N: usize> Line<N> {
 /// ConOut 已死，走 [`Out::uart_line`]（PL011 直写）——同样进日志页。
 pub(crate) struct Out<'a> {
     con_out: &'a berry_efi::EfiSimpleTextOutputProtocol,
+    uart_pa: u64,
     log: Option<&'a mut LoaderLog<'static>>,
     /// 日志页 PA（交接帧 `loader_log_pa`；`None` = 没分到页）。
     log_pa: Option<u64>,
@@ -1296,7 +1304,7 @@ impl<'a> Out<'a> {
         log: Option<&'a mut LoaderLog<'static>>,
         log_pa: Option<u64>,
     ) -> Out<'a> {
-        Out { con_out, log, log_pa }
+        Out { con_out, log, log_pa, uart_pa: 0 }
     }
 
     /// 日志有效字节数（交接帧 `loader_log_len`）。
@@ -1333,7 +1341,7 @@ impl<'a> Out<'a> {
         parts(&mut line);
         self.log_only(&line.buf[..line.n]);
         line.push_str("\r\n");
-        uart_line(&line.buf[..line.n]);
+        uart_line(self.uart_pa, &line.buf[..line.n]);
     }
 
     /// EBS 后的自证行（容量 256，不出日志页——它在日志页清刷之后才打）。
@@ -1341,7 +1349,7 @@ impl<'a> Out<'a> {
         let mut line = Line::<256>::new();
         parts(&mut line);
         line.push_str("\r\n");
-        uart_line(&line.buf[..line.n]);
+        uart_line(self.uart_pa, &line.buf[..line.n]);
     }
 }
 
@@ -1407,43 +1415,32 @@ pub extern "C" fn efi_main(
     unsafe { (con_out.output_string)(con_out as *const _ as *mut _, s.as_ptr()) };
     out.log_only(b"BerryBoot EFI skeleton (V-0a)");
 
-    // B1：`Timeout` 归零——固件启动管理器的等待时长是 UEFI 全局变量
-    // （UINT16，缺省 5 秒；契约 §1）。读到不是 0 或读不到就写成 0（NV、BS、
-    // RT）；失败忽略（下一靴再治）。
-    if let Some(rs) = efi_ext::runtime_services(st) {
-        timeout_zero(rs);
-    }
-
-    // B2：启动配置——fw_cfg MMIO 只读口探签名，读 display 与 bootmode 键；顺带
-    // 记下 `etc/ramfb` 项的键（B10 要用）。bootmode 键缺席时枚举 SFS 卷读
-    // 各卷根 `BOOT.JSN`。任何读失败都是 splash。真机无 fw_cfg：探签名读回
-    // 不是 "QEMU"（内核 `fwcfg::find_file` 每靴同样读这一段）。
-
-
-    // #69 门控：探签名的 selector 写在无该设备的固件上是 External abort
-    //（Parallels 实抓——0x0902_0008 str_off 直挂）。先问 DTB：根子节点
-    // compatible 含 "qemu,fw-cfg" 才探；DTB 明确无节点 = 恒 false 不碰
-    // MMIO；固件没递 DTB / 头读不出（None）= 沿旧路直探（QEMU 兼容不动）。
-    // 判定律单源 berry-dtbface::has_fw_cfg（内核侧同源消费）。
     let fdt_pa = efi_fdt_pa(st);
+    // Never use a selector write to discover hardware. Only the virt layout
+    // owns 0x0902_0008. A present but malformed FDT must not fall through.
+    let board = if fdt_pa != 0 {
+        (dtb_declares_fw_cfg(fdt_pa) == Some(true)).then_some(platform::Board::Virt)
+    } else {
+        bs_ref.and_then(|bs| platform::acpi(st, bs))
+    };
     let mut fwdev = fwcfg_mmio::Mmio::at_default();
-    let fwcfg_present = match dtb_declares_fw_cfg(fdt_pa) {
-        Some(false) => {
-            out.log_only(b"fwcfg: dtb has no fw-cfg node (gate)");
-            false
+    let (uart_pa, fwcfg_present) = match board {
+        Some(platform::Board::Virt) if fwcfg_mmio::present(&mut fwdev) => (EARLY_UART_PADDR, true),
+        Some(platform::Board::SerialV3) => {
+            out.line(|l| l.push_str("BerryBoot: ACPI PL011 + GICv3, no fw_cfg"));
+            (platform::ALT_UART, false)
         }
-        Some(true) => fwcfg_mmio::present(&mut fwdev),
-        None => {
-            if fdt_pa != 0 {
-                out.log_only(b"fwcfg: dtb unreadable (legacy probe)");
-            } else {
-                out.log_only(b"fwcfg: no efi dtb entry (legacy probe)");
-            }
-            fwcfg_mmio::present(&mut fwdev)
+        _ => {
+            out.line(|l| l.push_str("BerryBoot: unrecognized board layout; not starting the kernel"));
+            return (1 << (EfiStatus::BITS - 1)) | berry_efi::EFI_UNSUPPORTED;
         }
     };
+    out.uart_pa = uart_pa;
+    if fwcfg_present {
+        if let Some(rs) = efi_ext::runtime_services(st) { timeout_zero(rs); }
+    }
     let mut display: Option<bootcfg::Geometry> = None;
-    let mut face = BOOT_FACE_SPLASH;
+    let face;
     let mut ramfb_select: Option<u16> = None;
     if fwcfg_present {
         let mut dbuf = [0u8; 64];
@@ -1511,7 +1508,9 @@ pub extern "C" fn efi_main(
                     // 收编与否与打印面独立）。
                     if m.frame_buffer_base != 0 {
                         if let Some(stride) =
-                            gop_stride_bytes(i.pixels_per_scan_line, i.pixel_format)
+                            gop_stride_bytes(i.pixels_per_scan_line, i.pixel_format).filter(|&stride| {
+                                u64::from(stride) * u64::from(i.vertical_resolution) <= m.frame_buffer_size as u64
+                            })
                         {
                             gop_facts = GopFacts {
                                 fb_pa: m.frame_buffer_base,
@@ -1575,6 +1574,7 @@ pub extern "C" fn efi_main(
     f0.blt_only = survey.visible.is_some();
     f0.visible = survey.visible;
     f0.fwcfg_present = fwcfg_present;
+    f0.uart_pa = uart_pa;
     f0.fdt_pa = fdt_pa;
     f0.ramfb_select = ramfb_select;
     f0.geom = Frame0::decide_geometry(display, &gop_facts);
@@ -2102,6 +2102,11 @@ pub extern "C" fn efi_main(
                                                 // 逐字节相同。
                                                 let kernel_note = bootcfg::elf_note_u32(kelf, HANDOFF_NOTE_NAME, HANDOFF_NOTE_TYPE);
                                                 let version = handoff_version_for(kernel_note);
+                                                if !fwcfg_present && version < 4 {
+                                                    out.line(|l| l.push_str("BerryBoot: this UART requires handoff v4"));
+                                                    unsafe { (bs_ref.free_pool)(kbuf) };
+                                                    return (1 << (EfiStatus::BITS - 1)) | berry_efi::EFI_UNSUPPORTED;
+                                                }
                                                 f0.v4 = version >= HANDOFF_VERSION;
                                                 // B5/B6：自取第 0 帧缓冲并画（只在 v4
                                                 // 且几何定得出时；分配失败 → 无第 0 帧，
@@ -2113,7 +2118,7 @@ pub extern "C" fn efi_main(
                                                 // 仍分配）。boot_face 随 handoff @312
                                                 // 交内核（消费面 = kernel 侧 fb 相真值，
                                                 // 与本段无耦合）。
-                                                if f0.v4 && f0.face != BOOT_FACE_HEADLESS {
+                                                if f0.v4 && f0.fwcfg_present && f0.face != BOOT_FACE_HEADLESS {
                                                     if let Some(g) = f0.geom {
                                                         if let Some((pa, pages)) = Frame0::alloc_buffer(bs_ref, &g) {
                                                             f0.buf_pa = pa;
@@ -2253,10 +2258,6 @@ pub extern "C" fn efi_main(
     EFI_SUCCESS
 }
 
-/// B1：`Timeout` 归零。GetVariable(L"Timeout", gEfiGlobalVariableGuid)：读到
-/// UINT16 的 0 就不动；读不到、长度不是 2、或不等于 0，就 SetVariable 成 UINT16
-/// 的 0（属性 NV、BS、RT）。任一失败忽略——下一靴再治，不打诊断行（splash 形
-/// 零新增串口行）。
 /// EFI 配置表扫 [`EFI_DTB_TABLE_GUID`] → FDT Blob 物理地址（0 = 固件没递
 /// DTB——ACPI-only 固件或极简 EFI）。条目帽 64（berrydump CFG_WALK_CAP
 /// 同量级防畸形大数）。EFI 期恒等映射，返回值可直接当指针读。
@@ -2284,13 +2285,13 @@ fn efi_fdt_pa(st: &EfiSystemTable) -> u64 {
 /// virt 的 DTB ≈8KiB；Fusion/Parallels 可能更大——比内核 DTB_FWCFG_MAX
 /// 的 64KiB 取宽）。
 fn dtb_declares_fw_cfg(pa: u64) -> Option<bool> {
-    if pa == 0 {
+    if pa == 0 || pa & 7 != 0 {
         return None;
     }
     // SAFETY：固件递的 FDT 头（恒等映射）。
     let p = pa as *const u8;
     let magic = u32::from_be(unsafe { core::ptr::read_volatile(p as *const u32) });
-    if magic != 0x0D0D_FEED {
+    if magic != 0xD00D_FEED {
         return None;
     }
     let total = u32::from_be(unsafe { core::ptr::read_volatile(p.add(4) as *const u32) }) as usize;
@@ -2302,6 +2303,10 @@ fn dtb_declares_fw_cfg(pa: u64) -> Option<bool> {
     berry_dtbface::has_fw_cfg(dtb)
 }
 
+/// B1：`Timeout` 归零。GetVariable(L"Timeout", gEfiGlobalVariableGuid)：读到
+/// UINT16 的 0 就不动；读不到、长度不是 2、或不等于 0，就 SetVariable 成 UINT16
+/// 的 0（属性 NV、BS、RT）。任一失败忽略——下一靴再治，不打诊断行（splash 形
+/// 零新增串口行）。
 fn timeout_zero(rs: &efi_ext::EfiRuntimeServices) {
     // L"Timeout"：UCS-2 + NUL。
     let name: [u16; 8] = [0x54, 0x69, 0x6D, 0x65, 0x6F, 0x75, 0x74, 0x00];
@@ -2433,7 +2438,8 @@ mod tests {
     ///（直测 `efi_fdt_pa`：zeroed SystemTable 只填两字段 + 假条目数组）。
     #[test]
     fn fdt_guid_scan_cases() {
-        use super::{efi_fdt_pa, EfiConfigurationTable, EFI_ACPI20_TABLE_GUID, EFI_DTB_TABLE_GUID, EfiSystemTable};
+        use super::{efi_fdt_pa, EfiConfigurationTable, EFI_DTB_TABLE_GUID, EfiSystemTable};
+        use berry_efi::EFI_ACPI20_TABLE_GUID;
         let hit = [
             EfiConfigurationTable { vendor_guid: EFI_ACPI20_TABLE_GUID, vendor_table: 0x1000 as *mut core::ffi::c_void },
             EfiConfigurationTable { vendor_guid: EFI_DTB_TABLE_GUID, vendor_table: 0x2000 as *mut core::ffi::c_void },

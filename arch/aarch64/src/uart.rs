@@ -32,7 +32,10 @@ use crate::{KERNEL_VA_BASE, UART0_BASE, UART1_BASE};
 
 /// UART0 高半直映基址（2b-2 低半退役：PA 直访必 fault；boot asm 早期打印
 /// 例外——开 MMU 前直写 PA，不走这里）。
-const UART: usize = KERNEL_VA_BASE + UART0_BASE;
+#[inline]
+fn uart_base() -> usize {
+    KERNEL_VA_BASE + if crate::alt_board() { crate::ALT_UART0_BASE } else { UART0_BASE }
+}
 
 // ---- PL011 寄存器偏移（TRMPrimecell UART PL011 §3.2；与 zCore
 // `uart_pl011.rs` 对照一致——寄存器事实性数据，非代码拷贝）----
@@ -80,7 +83,7 @@ const UART_ICR_STICKY: u32 = UART_ICR_ALL & !(UART_IMSC_RXIM); // RXIC 与 RXIM 
 pub fn uart_putc(c: u8) {
     crate::klog_ring::put(c);
     // unsafe 收敛在此：MMIO 写。
-    unsafe { mmio::write(UART, c as u32) }
+    unsafe { mmio::write(uart_base() + UART_DR, c as u32) }
 }
 
 
@@ -129,7 +132,7 @@ pub fn uart_write_txff(s: &[u8]) {
         // preempt 计数包络「入而不切」）——不构成禁活锁面（uart1_tx 同口径）。
         unsafe {
             let mut spin: u32 = 0;
-            while mmio::read(UART + UART_FR) & UART_FR_TXFF != 0 {
+            while mmio::read(uart_base() + UART_FR) & UART_FR_TXFF != 0 {
                 spin += 1;
                 if spin >= 1_000_000 {
                     UART0_TX_LOST
@@ -230,13 +233,13 @@ pub fn set_rx_notify(f: unsafe extern "C" fn() -> bool) {
 /// RX FIFO 是否有数据可读（FR.RXFE=0）——bring-up 探针面（poll 消费/诊断用）。
 pub fn rx_has_byte() -> bool {
     // SAFETY: MMIO 读。
-    unsafe { mmio::read(UART + UART_FR) & UART_FR_RXFE == 0 }
+    unsafe { mmio::read(uart_base() + UART_FR) & UART_FR_RXFE == 0 }
 }
 
 /// 读一字节（调用前须 `rx_has_byte()`——FR 检查后 DR 读，bring-up 探针面）。
 pub fn rx_read_byte() -> u8 {
     // SAFETY: MMIO 读。
-    unsafe { mmio::read(UART + UART_DR) as u8 }
+    unsafe { mmio::read(uart_base() + UART_DR) as u8 }
 }
 
 /// 环满丢字节数（console 标记行打印用；纯原子无锁读）。
@@ -250,11 +253,14 @@ pub fn rx_irq() -> bool {
     // SAFETY: IRQ 上下文单生产者；MMIO 读写 + 共享只读引用写纯原子 SPSC 环。
     unsafe {
         let r = &*core::ptr::addr_of!(RX_RING);
-        while mmio::read(UART + UART_FR) & UART_FR_RXFE == 0 {
-            let c = mmio::read(UART + UART_DR) as u8;
-            r.push(c);
+        // A polled port must never monopolize a timer tick, even with a stuck
+        // RXFE flag. The interrupt-driven port still drains until empty.
+        let limit = if crate::alt_board() { 64 } else { usize::MAX };
+        for _ in 0..limit {
+            if mmio::read(uart_base() + UART_FR) & UART_FR_RXFE != 0 { break; }
+            r.push(mmio::read(uart_base() + UART_DR) as u8);
         }
-        mmio::write(UART + UART_ICR, UART_ICR_STICKY);
+        mmio::write(uart_base() + UART_ICR, UART_ICR_STICKY);
         if let Some(f) = *core::ptr::addr_of!(RX_NOTIFY) {
             return f();
         }
@@ -278,15 +284,20 @@ pub fn rx_pop_all(buf: &mut [u8]) -> usize {
 pub unsafe fn rx_init() {
     // 同掩 RXIC（UART_ICR_STICKY）：boot 期已落 FIFO 的字节锁存保住，IMSC
     // 一开线即高、首中断即排空——ICR_ALL 会把滞留字节锁成永久死信。
-    mmio::write(UART + UART_ICR, UART_ICR_STICKY);
-    let cr = mmio::read(UART + UART_CR);
-    mmio::write(UART + UART_CR, cr | UART_CR_EN);
+    mmio::write(uart_base() + UART_ICR, UART_ICR_STICKY);
+    let cr = mmio::read(uart_base() + UART_CR);
+    mmio::write(uart_base() + UART_CR, cr | UART_CR_EN);
+    if crate::alt_board() {
+        // PL011 基址已确认，SPI 路由未知；RX 靠单核 CNTV tick 轮询。
+        mmio::write(uart_base() + UART_IMSC, 0);
+        return;
+    }
     // S-1（§3.4）：路由经 gic::SPI_ROUTES 常量表（单核钉 CPU0）——表外源
     // 此处 loud（boot 无 panic 纪律；RX 失活另有 smoke RX 相断言兜底）。
     if !gic::enable_spi_routed(gic::IRQ_PL011_RX) {
         crate::uart_puts(b"uart: SPI33 missing from SPI_ROUTES\n");
     }
-    mmio::write(UART + UART_IMSC, UART_IMSC_RXIM);
+    mmio::write(uart_base() + UART_IMSC, UART_IMSC_RXIM);
 }
 
 // ---- UART1 RX 面（sim-S1：第二 PL011，sim 设备注入通道——
