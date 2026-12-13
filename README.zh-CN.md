@@ -23,6 +23,27 @@ BerryOS 想回答一个问题：从腕上设备到桌面电脑，能否用同一
 - **x86_64** 已有最小启动移植，功能覆盖低于 ARM64。
 - **实体设备**仍是移植方向。模拟器已实现的功能，不等于某款手表、手机或电脑已适配。
 
+## 启动镜像
+
+每次 `main` 推送都会由 [Release 工作流](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml)构建两种整盘镜像，并在云端真实自举验收（QEMU + AAVMF EFI 固件）：
+
+| 镜像 | 内容 | 自举验收 | 磁盘格式 |
+| --- | --- | --- | --- |
+| `berryos.img` | 完整版：内核 + rootfs（含 GUI 组件） | EFI 引导冒烟（boot 相） | `.img`（raw） |
+| `berryos-shell.img` | **纯 shell 版**：内核 + CLI rootfs（`bsh`，不含 GUI 组件） | EFI 自举到 `bsh` 交互（`cli-efi` 腿：注入命令并断言回显） | `.img` + `.vmdk` + `.vdi` + `.qcow2` |
+
+纯 shell 版就是「服务器模式」的 BerryOS：开机直接进 `bsh` 命令行（串口控制台），卷里没有 GUI 组件（`type guifbd` 报 `not found`）。镜像下载入口：[Release 页](https://github.com/miuiadmin/BerryOS/releases)（打 `v*` 标签后）或每次 `main` 推送的 `berryos-image` / `berryos-shell-vm` workflow 产物。
+
+**平台支持层级（如实声明，未验证的不写「支持」）：**
+
+| 平台 | 状态 |
+| --- | --- |
+| QEMU（AArch64，含 AAVMF EFI） | **已验证**——CI 每次主线推送真实自举两种镜像 |
+| VMware Fusion（Apple Silicon）/ VirtualBox 7+（Apple Silicon） | 磁盘格式与导入模板已备（`.vmdk` + `.vmx` / `.ovf`）；内核对商品虚拟机的设备面（NVMe/USB/E1000 控制器、GIC 差异）适配在路线图上，串口控制台按模板接文件 |
+| VMware / VirtualBox（x86_64 宿主） | 需 x86_64 完整移植（当前 x86_64 为最小内核启动移植）——路线图 |
+
+`tools/export_vm_images.sh` 负责格式导出（转换零语义漂移——转回 raw 与源盘逐字节相等，自检已接入 `just test-host`）。本机导出任意镜像：`just export-vm-images out/berryos-cli.img`。
+
 ## 快速上手
 
 ARM64 / QEMU 路径需要 Git、`just`、`qemu-system-aarch64`、Python 3.11 或更新版本，以及通过 `rustup` 管理的 Rust。macOS 使用 Homebrew 时，可以用 `brew install qemu just python bash` 安装 QEMU、`just` 和 Python；配方优先使用 Homebrew 的 bash 5，而不是系统自带的 bash 3.2。Rust 版本由 [`rust-toolchain.toml`](rust-toolchain.toml) 固定。
