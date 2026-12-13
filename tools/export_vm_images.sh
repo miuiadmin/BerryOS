@@ -223,7 +223,11 @@ data[510:512] = b'\x55\xaa'
 data[4096:4100] = b'BRYS'
 open(p, 'wb').write(bytes(data))
 PYM
-  do_export "$SELF_T/src.img" "$SELF_T/out" selftest-disk > "$SELF_T/export.log" 2>&1
+  if ! do_export "$SELF_T/src.img" "$SELF_T/out" selftest-disk > "$SELF_T/export.log" 2>&1; then
+    echo "---- export.log（失败现场）----" >&2
+    cat "$SELF_T/export.log" >&2
+    exit 1
+  fi
   # 回读核验：三种格式转回 raw 必须与源盘逐字节一致（容器无损）。
   for fmt in vmdk vdi qcow2; do
     qemu-img convert -O raw "$SELF_T/out/selftest-disk.$fmt" "$SELF_T/back-$fmt.raw"
