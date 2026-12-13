@@ -39,7 +39,7 @@ BerryOS 想回答一个问题：从腕上设备到桌面电脑，能否用同一
 | 平台 | 状态 |
 | --- | --- |
 | QEMU（AArch64，含 AAVMF EFI） | **已验证**——CI 每次主线推送真实自举两种镜像 |
-| VMware Fusion（Apple Silicon）/ VirtualBox 7+（Apple Silicon） | 磁盘格式与导入模板已备（`.vmdk` + `.vmx` / `.ovf`）；内核对商品虚拟机的设备面（NVMe/USB/E1000 控制器、GIC 差异）适配在路线图上，串口控制台按模板接文件 |
+| VMware Fusion（Apple Silicon）/ VirtualBox 7+（Apple Silicon） | 磁盘格式与导入模板已备（`.vmdk` + `.vmx` / `.ovf`）；内核商品虚拟机设备面在路线图上——已实测的首个卡点：引导器的 fw_cfg 探测在无该设备的固件上直接中止（[#69](https://github.com/miuiadmin/BerryOS/issues/69)，经 Parallels ARM64 EFI VM 复现） |
 | VMware / VirtualBox（x86_64 宿主） | 需 x86_64 完整移植（当前 x86_64 为最小内核启动移植）——路线图 |
 
 `tools/export_vm_images.sh` 负责格式导出（转换零语义漂移——转回 raw 与源盘逐字节相等，自检已接入 `just test-host`）。本机导出任意镜像：`just export-vm-images out/berryos-cli.img`。

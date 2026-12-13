@@ -39,7 +39,7 @@ The shell-only image is BerryOS in "server mode": it boots straight into the `bs
 | Platform | Status |
 | --- | --- |
 | QEMU (AArch64, incl. AAVMF EFI) | **Verified** — CI boots both images on every `main` push |
-| VMware Fusion (Apple Silicon) / VirtualBox 7+ (Apple Silicon) | Disk formats and import templates provided (`.vmdk` + `.vmx` / `.ovf`); kernel support for commodity-hypervisor devices (NVMe/USB/E1000 controllers, GIC differences) is on the roadmap; wire the serial console to a file as the templates do |
+| VMware Fusion (Apple Silicon) / VirtualBox 7+ (Apple Silicon) | Disk formats and import templates provided (`.vmdk` + `.vmx` / `.ovf`); kernel support for commodity-hypervisor devices is on the roadmap — first measured blocker: the boot loader's fw_cfg probe aborts on firmware without that device ([#69](https://github.com/miuiadmin/BerryOS/issues/69), reproduced with a Parallels ARM64 EFI VM) |
 | VMware / VirtualBox (x86_64 hosts) | Requires the full x86_64 port (today x86_64 is a minimal kernel boot port) — roadmap |
 
 `tools/export_vm_images.sh` performs the format export (zero semantic drift — converting back to raw is byte-identical; its selftest is wired into `just test-host`). Export any local image with `just export-vm-images out/berryos-cli.img`.
