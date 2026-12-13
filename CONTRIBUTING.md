@@ -42,6 +42,8 @@ This checks all four checksummed files and the recorded source run. For release 
 
 A successful image build does not create a tag or a GitHub Release. Attaching an image to an existing tagged release and [publishing the SDK](.github/workflows/sdk-publish.yml) are separate operations, not PR checks.
 
+For the current ARM64 EFI release, pass `--require-arch aarch64` to verify the machine headers of the loader, kernel and `bin/bsh` in the actual image. This is not proof of VMware or VirtualBox support; see the [virtual-machine image and acceptance matrix](docs/虚拟机镜像与验收矩阵.md).
+
 ## Inspecting versions before a release
 
 Run `python3 tools/ver_inventory.py --revision <commit>` to list committed system, platform API, Cargo package, and app manifest versions. This lists source declarations, not the packages actually included in an image. For a planned beta, pass `--expect-beta-tag <v0.x.y-beta.N>` to check the name against the committed system version. Neither operation creates tags or releases. A tagged image build checks the tag version and requires its commit to be reachable from the public `main` fetched for that run. Branch images remain available for validation before merging.

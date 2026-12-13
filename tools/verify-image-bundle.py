@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 
 
+from image_arch import ARCHITECTURES, verify_image_arch
+
 FILES = frozenset({"berryos.img", "manifest.txt", "boot-serial.log", "build-record.json"})
 
 
@@ -97,11 +99,15 @@ def main():
     parser.add_argument("--event", choices=("push", "workflow_dispatch"), default="push")
     parser.add_argument("--require-boot-version", action="store_true",
                         help="require the first serial boot banner to report the recorded version")
+    parser.add_argument("--require-arch", choices=tuple(ARCHITECTURES),
+                        help="check machine headers of the on-disk EFI loader, kernel and Shell")
     args = parser.parse_args()
     try:
         record = verify(args.directory, args.repository, args.commit, args.run_id, args.ref, args.event)
         if args.require_boot_version:
             verify_boot_version(args.directory, record["version"])
+        if args.require_arch:
+            verify_image_arch(file_at(args.directory, "berryos.img"), args.require_arch)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"image bundle verification failed: {exc}\n")
     print(json.dumps(record, sort_keys=True))

@@ -47,6 +47,54 @@ class BundleTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(diagnostic, result.stderr)
 
+    def test_disk_architecture_and_mixed_components(self):
+        from mkcpio import build_archive
+        from mkimage import build_image
+
+        def elf(machine):
+            data = bytearray(64)
+            data[:7] = b"\x7fELF\x02\x01\x01"
+            data[18:20] = machine.to_bytes(2, "little")
+            return bytes(data)
+
+        def efi(machine):
+            data = bytearray(158)
+            data[:2] = b"MZ"
+            data[60:64] = (64).to_bytes(4, "little")
+            data[64:68] = b"PE\0\0"
+            data[68:70] = machine.to_bytes(2, "little")
+            data[84:86] = (70).to_bytes(2, "little")
+            data[88:90] = b"\x0b\x02"
+            data[156:158] = (10).to_bytes(2, "little")
+            return bytes(data)
+
+        def pack(loader, kernel, shell, path="/EFI/BOOT/BOOTAA64.EFI"):
+            archive = build_archive([(b"bin/bsh", elf(shell))])
+            image, _ = build_image([
+                (path, efi(loader)),
+                ("/KERNEL.ELF", elf(kernel)), ("/INITRD.BIN", archive),
+            ], 9)
+            (self.root / "berryos.img").write_bytes(image)
+            self.write_record()
+
+        pack(0xAA64, 183, 183)
+        result = self.run_verify("--require-arch", "aarch64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_rejected("BOOTX64.EFI", "--require-arch", "x86_64")
+        for loader, kernel, shell, diagnostic in [
+            (0x8664, 183, 183, "expected COFF machine"),
+            (0xAA64, 62, 183, "/KERNEL.ELF: expected"),
+            (0xAA64, 183, 62, "/INITRD.BIN:bin/bsh: expected"),
+        ]:
+            with self.subTest(diagnostic=diagnostic):
+                pack(loader, kernel, shell)
+                self.assert_rejected(diagnostic, "--require-arch", "aarch64")
+
+        pack(0x8664, 62, 62, "/EFI/BOOT/BOOTX64.EFI")
+        result = self.run_verify("--require-arch", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_rejected("BOOTAA64.EFI", "--require-arch", "aarch64")
+
     def test_bundle_matches_run(self):
         result = self.run_verify()
         self.assertEqual(result.returncode, 0, result.stderr)
