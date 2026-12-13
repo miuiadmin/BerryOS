@@ -8,7 +8,7 @@ version = "0.2.0"
 
 [[package]]
 name = "berry-dtbface"
-version = "0.2.1-beta.4"
+version = "0.2.1-beta.5"
 
 [[package]]
 name = "berry-exec"
@@ -97,11 +97,11 @@ dependencies = [
 
 [[package]]
 name = "berry-telface"
-version = "0.2.1-beta.4"
+version = "0.2.1-beta.5"
 
 [[package]]
 name = "berry-tierface"
-version = "0.2.1-beta.4"
+version = "0.2.1-beta.5"
 
 [[package]]
 name = "berry-tls"
@@ -113,7 +113,7 @@ version = "0.2.0"
 
 [[package]]
 name = "berry-virtio"
-version = "0.2.1-beta.4"
+version = "0.2.1-beta.5"
 dependencies = [
  "berry-gpuproto",
  "berry-tierface",
