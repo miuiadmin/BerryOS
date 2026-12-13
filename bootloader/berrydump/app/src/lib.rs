@@ -161,7 +161,7 @@ unsafe fn lhb_count(bs: &EfiBootServices, guid: &EfiGuid) -> Result<usize, EfiSt
 
 // —— 应用入口 ——
 
-#[no_mangle]
+#[cfg_attr(not(target_os = "uefi"), no_mangle)]
 pub extern "C" fn efi_main(
     _image_handle: *mut c_void,
     system_table: *mut EfiSystemTable,
