@@ -173,6 +173,7 @@ dependencies = [
  "berry-cbox",
  "berry-dmface",
  "berry-fatfs",
+ "berry-ui",
  "bytemuck",
  "clap",
  "miniz_oxide",
@@ -199,6 +200,41 @@ version = "0.2.1-beta.1"
 [[package]]
 name = "berry-fatfs"
 version = "0.2.0"
+
+[[package]]
+name = "berry-fbcon"
+version = "0.2.0"
+
+[[package]]
+name = "berry-gfx"
+version = "0.2.0"
+dependencies = [
+ "berry-fbcon",
+ "berry-tierface",
+]
+
+[[package]]
+name = "berry-guiproto"
+version = "0.2.0"
+dependencies = [
+ "berry-manifest",
+]
+
+[[package]]
+name = "berry-manifest"
+version = "0.2.0"
+
+[[package]]
+name = "berry-tierface"
+version = "0.2.1-beta.1"
+
+[[package]]
+name = "berry-ui"
+version = "0.2.0"
+dependencies = [
+ "berry-gfx",
+ "berry-guiproto",
+]
 
 [[package]]
 name = "bit-set"

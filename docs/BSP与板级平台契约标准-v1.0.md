@@ -1,8 +1,8 @@
 # BSP 与板级平台契约标准
 Type: standard
 Status: current
-Updated: 2026-12-09
-Version: 1.0.0
+Updated: 2026-12-13
+Version: 1.1.0
 
 本标准是 BerryOS 面向真机移植、板级支持包（BSP）、高通骁龙 660 及后续商用手机平台驱动桥接、多仓拓扑治理与整机发布完整性的跨模块契约总纲。本标准承接[多形态产品与板级组合规范](多形态产品与板级组合规范-v1.0.md)、[驱动模型设计](驱动模型设计-v1.0.md)、[产品配置层与槽位合同设计](产品配置层与槽位合同设计-v1.1.md) 与[架构决策](架构决策.md) 并行线 #82 / #83，对所有新增芯片族、板级包、厂商兼容桥与整机交付组合具有强制约束力。
 
@@ -343,6 +343,16 @@ recovery_drill_verified = true
   - **整机 CycloneDX SBOM**：必须覆盖整机全部构成，不仅包含 Rust Cargo 工作区依赖，还必须完整纳入非 Cargo 闭源库、Bionic 垫片、Vendor HAL 桥接件、字库/时区等外部数据资产与全部子系统固件。
   - **in-toto 证明**：记录四元组输入摘要、组装器版本、构建参数与产出分区镜像摘要的完整因果链，保证任意第三方拿到公开工件与锁清单均可独立复核完整性。
   - **分区镜像摘要与证据绑定**：输出镜像与所有分区载荷的字节大小与 SHA-256 摘要必须与 `manifest.txt`、BCTS 冻结件回放报告及实机证据记录双向绑定。
+
+**输入制品验收**：审查方选择四份实际输入，分别核对锁中 Core、SoC、Board 的 `artifact_sha256` 和 Product 的 `manifest_sha256`。核对的对象是锁中摘要对应的原始文件字节，不是解包目录、重新导出的 TOML 或网上同版本的任意文件：
+
+```sh
+python3 tools/release_lock.py --verify "$LOCK" \
+  --input-file "core=$CORE_ARTIFACT" --input-file "soc=$SOC_ARTIFACT" \
+  --input-file "board=$BOARD_ARTIFACT" --input-file "product=$PRODUCT_MANIFEST"
+```
+
+普通 `--verify` 保留结构与声明检查；启用四输入对账时四项都必须提供，缺件、重复或摘要不一致即失败。`--root` 可同时对账锁中声明的本地制品。两类字节核对都不证明仓库提交来源、签名、装配依赖闭环或实机通过；`canonical_sha256` 只约束规范化锁内容。R11s 还须逐阶提交对应板修和固件的证据，通用 EFI、合成夹具和文件摘要不升级其等级。
 
 ### 5.3 组合证据失效与不自动继承铁律
 
