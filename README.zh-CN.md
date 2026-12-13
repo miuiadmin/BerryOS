@@ -35,6 +35,10 @@ BerryOS **按来宾架构与系统形态发布通用 raw `.img` 原盘**，不�
 
 从 [Release 页](https://github.com/miuiadmin/BerryOS/releases)下载；`main` 的 `berryos-image`、历史产物键 `berryos-shell-vm` 与 `berryos-x86-vm` 也保留原盘和回执。已发布标签附件保留原样。
 
+在源码树运行 `just image-gpt`，可在 `out/gpt/` 一次生成两张 ARM64 原盘。两者共用内核和 BerryBoot，使用 GPT、FAT32 EFI 系统分区和 512 字节逻辑扇区。Shell 版由根卷中的 `etc/berry-variant` 选择交互模式，无需在宿主设置 `noktest` 或 `demo-face`。`just smoke-gpt` 在 AAVMF 上检查两种 Shell 拓扑和完整版。早期标签仍使用各自原有的盘格式。
+
+Parallels Desktop 27（Apple Silicon，单核、1 GiB）已用开发版 Shell 盘实测：窗口显示真实 `bsh>`，通过双向串口执行命令。窗口 USB 键盘尚未打通。该结果不代表桌面支持，也不代表其他虚拟机已通过验收。
+
 不同虚拟机使用同一来宾架构的原盘。若某工具要求另一种容器，可用 `just export-vm-images <image.img>` 在本地转换；转换不改变来宾架构，也不是启动兼容证明。VMware、VirtualBox 要分别从同一来宾构建启动，在窗口直接看到 `bsh>`、用键盘执行命令并见到结果；串口注入不算通过。
 
 ## 快速上手
