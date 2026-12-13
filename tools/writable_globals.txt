@@ -46,6 +46,7 @@ arch/x86_64/src/main.rs::STACK_A	boot
 arch/x86_64/src/main.rs::STACK_B	boot
 arch/x86_64/src/main.rs::TSS	boot
 arch/x86_64/src/main.rs::efi_gop_pd	boot
+arch/x86_64/src/main.rs::efi_user_pt	boot
 arch/x86_64/src/main.rs::pd	boot
 arch/x86_64/src/main.rs::pdpt	boot
 arch/x86_64/src/main.rs::pml4	boot
