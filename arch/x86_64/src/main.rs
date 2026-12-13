@@ -36,6 +36,10 @@
 #![no_main]
 
 mod efi_keyboard;
+#[cfg(feature = "mini-shell")]
+mod mini_fs;
+#[cfg(feature = "mini-shell")]
+mod mini_exec;
 mod efi_user_stack;
 mod efi_window;
 
@@ -567,8 +571,12 @@ fn serial_init() {
 fn serial_putc(c: u8) {
     unsafe {
         // LSR bit5 = THR 空；QEMU model 下首写即就绪，轮询为真机保真
-        while inb(COM1 + 5) & 0x20 == 0 {}
-        outb(COM1, c);
+        // Optional COM1 must not prevent the local GOP console from starting.
+        for _ in 0..65536 {
+            let status = inb(COM1 + 5);
+            if status == 0xff { return; }
+            if status & 0x20 != 0 { outb(COM1, c); return; }
+        }
     }
 }
 
@@ -1050,7 +1058,17 @@ global_asm!(
     "    cld",
     "    movq %rax, %rdi",              // nr → 首参
     "    movq 8(%rsp), %rsi",           // [rsp]=nr、[rsp+8]=arg → 次参
+    // Only the foreground execution ABI switches between user contexts.
+    "    .if {mini}",
+    "    pushq %rbx", "    pushq %rbp", "    pushq %r12", "    pushq %r13", "    pushq %r14", "    pushq %r15",
+    "    movq %rsp, %rdx",
+    "    .endif",
     "    call x86_syscall_dispatch",
+    "    .if {mini}",
+    "    popq %r15", "    popq %r14", "    popq %r13", "    popq %r12", "    popq %rbp", "    popq %rbx",
+    "    xor %edi, %edi", "    xor %esi, %esi", "    xor %edx, %edx",
+    "    xor %r8d, %r8d", "    xor %r9d, %r9d", "    xor %r10d, %r10d",
+    "    .endif",
     "    addq $16, %rsp",               // 弹 nr/arg
     "    popq %rcx",
     "    popq %r11",
@@ -1069,6 +1087,7 @@ global_asm!(
     "    popfq",                        // 恢复调用者 IF：PVH 开，EFI 验证盘关
     "    ret",
     ".size syscall_entry, . - syscall_entry",
+    mini = const cfg!(feature = "mini-shell") as usize,
     options(att_syntax)
 );
 
@@ -1129,6 +1148,9 @@ unsafe extern "C" {
     /// 永不返回（ud2 → #UD → dump + halt）——ctx_init 伪返回槽的唯一合法落点。
     fn ctx_bad_ret() -> !;
     // P7-x4：u8 桩只取地址
+    static mut efi_user_pt: [u64; 512];
+    #[cfg(feature = "mini-shell")]
+    static mut sys_user_rsp: u64;
     static sys_kstack_top: u8;   // syscall 主体栈顶（RSP0/IST0 共用基）
     static ist_stack_top: u8;    // IST1 专用栈顶（#DF/#SS）
     static syscall_entry: u8;    // LSTAR 目标
@@ -1335,18 +1357,34 @@ static EFI_KEYBOARD_PROBE: AtomicBool = AtomicBool::new(false);
 /// x86 验证 ABI：IF=0，位于内核栈；串口仅供固定 EFI 探针，
 /// 不接受用户指针、不阻塞、不执行命令。
 #[no_mangle]
-extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64) -> u64 {
+extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shell")] frame: *mut u64) -> u64 {
+    #[cfg(feature = "mini-shell")]
+    if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) {
+        match nr {
+            SYS_DONE if mini_exec::child() => return unsafe { mini_exec::finish(arg, frame) },
+            7 => return mini_exec::append(arg),
+            8 => return unsafe { mini_exec::run(arg, frame) },
+            _ => (),
+        }
+    }
     match nr {
         SYS_PING => {
             SYS_COUNT.fetch_add(1, Ordering::Relaxed);
             arg.wrapping_mul(3).wrapping_add(7)
         }
         SYS_DONE => {
+            #[cfg(feature = "mini-shell")]
+            if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) && arg == 0 {
+                serial_puts(b"X86 EFI mini shell exited\n");
+                park();
+            }
             if arg == SYS_CALLS && SYS_COUNT.load(Ordering::Relaxed) == SYS_CALLS as usize {
                 SYS_USER_OK.store(true, Ordering::Relaxed);
             }
             SYS_RESUME
         }
+        #[cfg(feature = "mini-shell")]
+        6 if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) => mini_fs::byte(arg),
         SYS_PROBE_CONSOLE_PRESENT if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) => 0,
         SYS_PROBE_CONSOLE_READ if EFI_CONSOLE_PROBE.load(Ordering::Relaxed)
             && EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) => {
@@ -1358,7 +1396,14 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64) -> u64 {
             if state & 1 != 0 { inb(0x3f8) as u64 } else { SYS_PROBE_NO_BYTE }
         },
         SYS_PROBE_CONSOLE_WRITE if EFI_CONSOLE_PROBE.load(Ordering::Relaxed)
-            && (arg == 10 || (32..=126).contains(&arg)) => unsafe {
+            && (arg == 10 || (32..=126).contains(&arg)
+                || (cfg!(feature = "mini-shell") && matches!(arg, 8 | 12))) => unsafe {
+            #[cfg(feature = "mini-shell")]
+            if EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) {
+                efi_window::put(arg as u8);
+                serial_putc(arg as u8);
+                return 0;
+            }
             if inb(0x3fd) & 0x20 == 0 { return SYS_PROBE_NO_BYTE; }
             outb(0x3f8, arg as u8);
             efi_window::put(arg as u8);
@@ -1522,7 +1567,11 @@ fn efi_rootfs_payload(pa: usize, len: usize) -> Option<(usize, &'static [u8])> {
     let mut payload = None;
     for item in berry_loader::cpio_walk(archive) {
         let item = item.ok()?;
-        if item.name != "boot/x86-probe.elf" { continue; }
+        #[cfg(feature = "mini-shell")]
+        let program = "bin/mini";
+        #[cfg(not(feature = "mini-shell"))]
+        let program = "boot/x86-probe.elf";
+        if item.name != program { continue; }
         if payload.is_some() || item.mode & berry_loader::CPIO_MODE_TYPE_MASK != berry_loader::CPIO_MODE_REG {
             return None;
         }
@@ -1540,9 +1589,14 @@ fn efi_rootfs_payload(pa: usize, len: usize) -> Option<(usize, &'static [u8])> {
         }
         let offset = usize::try_from(segment.file_off).ok()?;
         let bytes = elf.get(offset..offset.checked_add(len)?)?;
+        #[cfg(not(feature = "mini-shell"))]
         if bytes != embedded_user_probe() { return None; }
+        #[cfg(feature = "mini-shell")]
+        if elf != include_bytes!(env!("BERRY_X86_SHELL_ELF")).as_slice() { return None; }
         payload = Some((entry, bytes));
     }
+    #[cfg(feature = "mini-shell")]
+    if payload.is_some() { mini_fs::publish(archive); }
     payload
 }
 
@@ -1580,9 +1634,6 @@ fn sys_roundtrip_payload(entry: usize, payload: &[u8], legacy_pvh: bool) -> bool
 /// Replace the previously supervisor-only temporary identity leaf, *after*
 /// copying the vetted flat probe bytes. Only its code page and stack page survive.
 unsafe fn efi_install_user_pages() -> bool {
-    extern "C" {
-        static mut efi_user_pt: [u64; 512];
-    }
     const NX: u64 = 1 << 63;
     const NXE: u64 = 1 << 11;
     const WP: u64 = 1 << 16;
