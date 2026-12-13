@@ -671,7 +671,7 @@ fn load_kernel(
     let pages = ((span_end - span_base) / 4096) as usize;
     let mut got: u64 = span_base;
     let r_ap =
-        unsafe { (bs.allocate_pages)(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA, pages, &mut got) };
+        unsafe { (bs.allocate_pages)(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA as u32, pages, &mut got) };
     if r_ap != EFI_SUCCESS || got != span_base {
         out.line(|l| {
             l.push_str("load: claim r=0x");
@@ -716,7 +716,7 @@ fn load_kernel(
     // 即使真机插了 4GiB+ 内存也不落窗外；不 FreePages，跳 entry 时 x0 指向它）。
     let mut hpa: u64 = DRAM_WINDOW_MAX;
     let r_h = unsafe {
-        (bs.allocate_pages)(efi_ext::EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, 1, &mut hpa)
+        (bs.allocate_pages)(efi_ext::EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA as u32, 1, &mut hpa)
     };
     if r_h != EFI_SUCCESS || hpa == 0 {
         out.line(|l| {
@@ -973,7 +973,7 @@ fn final_boot(
         (bs.get_memory_map)(&mut raw.size, ptr, &mut raw.key, &mut raw.stride, &mut raw.version)
     };
     let (mm_buf, mut map) = match memmap_buffer::capture(
-        |kind, mem_type, pages, pa| unsafe { (bs.allocate_pages)(kind, mem_type, pages, pa) },
+        |kind, mem_type, pages, pa| unsafe { (bs.allocate_pages)(kind, mem_type as u32, pages, pa) },
         |pa, pages| unsafe { free_pages(pa, pages) },
         &mut get_map,
     ) {
@@ -1950,7 +1950,7 @@ pub extern "C" fn efi_main(
                                                             r_iap = unsafe {
                                                                 (bs_ref.allocate_pages)(
                                                                     efi_ext::EFI_ALLOCATE_MAX_ADDRESS,
-                                                                    EFI_LOADER_DATA,
+                                                                    EFI_LOADER_DATA as u32,
                                                                     pages,
                                                                     &mut ipa,
                                                                 )

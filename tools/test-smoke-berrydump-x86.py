@@ -6,7 +6,7 @@ import unittest
 
 
 CHECK = runpy.run_path(str(Path(__file__).with_name("smoke-berrydump-x86.py")))["diagnostic_complete"]
-VOLUME_OK = b"X86 EFI volume read ok"
+VOLUME_OK = b"X86 EFI ELF staged and released"
 FACTS = (
     b"BerryDump V-5a device facts (V-5a-0)",
     b"fw: EDK II fw=0x10000 uefi=0x20046",
