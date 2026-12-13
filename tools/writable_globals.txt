@@ -38,6 +38,8 @@ arch/aarch64/src/uart.rs::UART1_NOTIFY	arch
 arch/aarch64/src/uart.rs::UART1_RING	arch
 arch/x86_64/src/main.rs::CTX_A	boot
 arch/x86_64/src/main.rs::CTX_B	boot
+arch/x86_64/src/main.rs::EFI_PROBE_BSS	boot
+arch/x86_64/src/main.rs::EFI_PROBE_DATA	boot
 arch/x86_64/src/main.rs::IDT	boot
 arch/x86_64/src/main.rs::MAIN_CTX	boot
 arch/x86_64/src/main.rs::STACK_A	boot
