@@ -892,6 +892,30 @@ impl BootElf {
 /// 文件范围对**缓冲长度**校验（整档已在内存，与 `elf_parse` 同形；区别于
 /// `elf_head` 的「对声称长度校验」流式面）。
 pub fn boot_parse(elf: &[u8], phys_base: u64, phys_top: u64) -> Result<BootElf, LoadError> {
+    boot_parse_inner(elf, phys_base, phys_top, None)
+}
+
+/// Plan a static x86-64 boot image with a separately supplied EFI entry.
+/// The caller must obtain `efi_entry` from the trusted boot contract, never
+/// from the legacy 32-bit PVH entry. This validates geometry, not CPU mode,
+/// firmware memory ownership, code authenticity or readiness to jump.
+/// The physical window has page-aligned ends; round the returned span start
+/// down to a page boundary before attempting a firmware allocation.
+pub fn boot_parse_x86_efi(
+    elf: &[u8], phys_base: u64, phys_top: u64, efi_entry: u64,
+) -> Result<BootElf, LoadError> {
+    boot_parse_inner(elf, phys_base, phys_top, Some(efi_entry))
+}
+
+fn boot_parse_inner(
+    elf: &[u8], phys_base: u64, phys_top: u64, efi_entry: Option<u64>,
+) -> Result<BootElf, LoadError> {
+    let x86_efi = efi_entry.is_some();
+    if x86_efi && (elf.len() > 32 * 1024 * 1024 || phys_base >= phys_top
+        || (phys_base | phys_top) & 0xfff != 0)
+    {
+        return Err(LoadError::BadField);
+    }
     if elf.len() < 64 {
         return Err(LoadError::Truncated);
     }
@@ -904,14 +928,20 @@ pub fn boot_parse(elf: &[u8], phys_base: u64, phys_top: u64) -> Result<BootElf, 
     if rd_u16(elf, 16) != 2 {
         return Err(LoadError::NotSupported); // v1 只收 ET_EXEC
     }
-    if rd_u16(elf, 18) != 183 {
-        return Err(LoadError::NotSupported); // EM_AARCH64
+    if rd_u16(elf, 18) != if x86_efi { 62 } else { 183 } {
+        return Err(LoadError::NotSupported);
     }
-    let entry = rd_u64(elf, 24);
+    let legacy_entry = rd_u64(elf, 24);
+    let entry = efi_entry.unwrap_or(legacy_entry);
+    if x86_efi && entry == legacy_entry {
+        return Err(LoadError::BadField);
+    }
     let phoff = rd_u64(elf, 32) as usize;
     let phentsize = rd_u16(elf, 54) as usize;
     let phnum = rd_u16(elf, 56) as usize;
-    if entry == 0 || phoff == 0 || phentsize != 56 {
+    if entry == 0 || phoff == 0 || phentsize != 56
+        || (x86_efi && (phoff < 64 || phnum > 64 || rd_u32(elf, 20) != 1 || rd_u16(elf, 52) != 64))
+    {
         return Err(LoadError::NotSupported);
     }
     let phend = phoff.checked_add(phnum.checked_mul(56).ok_or(LoadError::NotSupported)?)
@@ -921,15 +951,23 @@ pub fn boot_parse(elf: &[u8], phys_base: u64, phys_top: u64) -> Result<BootElf, 
     }
     let mut segs = [BootSeg { file_off: 0, paddr: 0, filesz: 0, memsz: 0 }; MAX_SEGMENTS];
     let mut count = 0usize;
+    let mut executable_entry = false;
     for i in 0..phnum {
         let p = &elf[phoff + i * 56..phoff + (i + 1) * 56];
-        if rd_u32(p, 0) != 1 {
+        let kind = rd_u32(p, 0);
+        if x86_efi && matches!(kind, 2 | 3) { // PT_DYNAMIC / PT_INTERP
+            return Err(LoadError::NotSupported);
+        }
+        if kind != 1 {
             continue; // 非 PT_LOAD（GNU_STACK/PT_NOTE 等对装载无语义）
         }
         let file_off = rd_u64(p, 8);
         let paddr = rd_u64(p, 24); // p_paddr：引导装载口径（VMA 是链接视图）
         let filesz = rd_u64(p, 32);
         let memsz = rd_u64(p, 40);
+        if x86_efi && filesz > memsz {
+            return Err(LoadError::BadSegment);
+        }
         if memsz == 0 {
             continue; // 空 padding 段容忍
         }
@@ -944,6 +982,16 @@ pub fn boot_parse(elf: &[u8], phys_base: u64, phys_top: u64) -> Result<BootElf, 
         if fend > elf.len() as u64 {
             return Err(LoadError::Truncated); // 段文件字节越出整档
         }
+        if x86_efi {
+            let align = rd_u64(p, 48);
+            if rd_u64(p, 16) != paddr
+                || (align > 1 && (!align.is_power_of_two() || paddr % align != file_off % align))
+                || segs[..count].iter().any(|s| s.paddr < pend && paddr < s.paddr + s.memsz)
+            {
+                return Err(LoadError::BadSegment);
+            }
+            executable_entry |= rd_u32(p, 4) & 1 != 0 && entry >= paddr && entry - paddr < filesz;
+        }
         segs[count] = BootSeg { file_off, paddr, filesz, memsz };
         count += 1;
     }
@@ -951,7 +999,12 @@ pub fn boot_parse(elf: &[u8], phys_base: u64, phys_top: u64) -> Result<BootElf, 
         return Err(LoadError::NotSupported); // 无 PT_LOAD = 无可装载内容
     }
     // 入口须落在某段物理跨度内（各段 pend 已过窗检，加法不溢出）。
-    if !segs[..count].iter().any(|s| entry >= s.paddr && entry < s.paddr + s.memsz) {
+    let entry_covered = if x86_efi {
+        executable_entry
+    } else {
+        segs[..count].iter().any(|s| entry >= s.paddr && entry < s.paddr + s.memsz)
+    };
+    if !entry_covered {
         return Err(LoadError::BadField); // 入口在装载映像外 = 跳飞死
     }
     Ok(BootElf { entry, segs, count })
@@ -1650,6 +1703,57 @@ mod tests {
         let mut p = phdr(1, offset, vaddr, filesz, memsz);
         p[24..32].copy_from_slice(&paddr.to_le_bytes());
         p
+    }
+
+    fn x86_efi_fixture() -> Vec<u8> {
+        let mut text = phdr_boot(0x200, 0x100000, 0x100000, 0x20, 0x80);
+        text[4..8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        text.extend(phdr_boot(0x220, 0x101000, 0x101000, 0, 0x80));
+        let mut f = ehdr(64, 2, &text, 2, 62);
+        f[20..24].copy_from_slice(&1u32.to_le_bytes());
+        f[24..32].copy_from_slice(&0x100000u64.to_le_bytes()); // legacy PVH entry
+        f[52..54].copy_from_slice(&64u16.to_le_bytes());
+        f.resize(0x220, 0);
+        f
+    }
+
+    #[test]
+    fn x86_efi_accepts_only_a_separate_file_backed_executable_entry() {
+        let mut f = x86_efi_fixture();
+        let parse = |f: &[u8], entry| boot_parse_x86_efi(f, 0x100000, 0x200000, entry);
+        let plan = parse(&f, 0x100008).unwrap();
+        assert_eq!(plan.entry, 0x100008);
+        assert_eq!(plan.segments().len(), 2);
+        assert_eq!(plan.span(), Some((0x100000, 0x102000)));
+        assert_eq!(boot_parse_x86_efi(&f, 0x100000, 0x101081, 0x100008), Err(LoadError::BadField));
+        for entry in [0, 0x100000, 0x100020, 0x101000] {
+            assert!(parse(&f, entry).is_err());
+        }
+        f[68..72].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(parse(&f, 0x100008), Err(LoadError::BadField));
+        assert_eq!(boot_parse(&f, 0x100000, 0x200000), Err(LoadError::NotSupported));
+    }
+
+    #[test]
+    fn x86_efi_rejects_bad_load_geometry_and_dynamic_inputs() {
+        let parse = |f: &[u8]| boot_parse_x86_efi(f, 0x100000, 0x200000, 0x100008);
+        let f = x86_efi_fixture();
+        assert_eq!(parse(&f[..f.len()-1]), Err(LoadError::Truncated));
+        for (off, bytes) in [
+            (56, 65u16.to_le_bytes().to_vec()),
+            (120, 3u32.to_le_bytes().to_vec()),
+            (80, 0x200000u64.to_le_bytes().to_vec()),
+            (112, 4096u64.to_le_bytes().to_vec()),
+            (96, 0x100u64.to_le_bytes().to_vec()),
+        ] {
+            let mut bad = f.clone();
+            bad[off..off+bytes.len()].copy_from_slice(&bytes);
+            assert!(parse(&bad).is_err(), "accepted invalid field at {off}");
+        }
+        let mut overlap = f;
+        overlap[136..144].copy_from_slice(&0x100040u64.to_le_bytes());
+        overlap[144..152].copy_from_slice(&0x100040u64.to_le_bytes());
+        assert_eq!(parse(&overlap), Err(LoadError::BadSegment));
     }
 
     #[test]
