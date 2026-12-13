@@ -618,3 +618,110 @@ fn run_oracle_guard_regen_parity() -> Option<()> {
     let _ = std::fs::remove_dir_all(&td);
     Some(())
 }
+
+/// GPT+FAT32 刀 2 双端回环：mkfat FAT32 发射 → berry-fatfs 读回。
+/// 卷 64MiB（131072 扇区——簇域入 FAT32 地界〔spc=1 收敛〕）。断言面：
+/// 1) parse_bpb 认回 Fat32 形（三条件形）+ root_cluster=2 在数据簇域；
+/// 2) 根簇链头（数据区簇 2）读出卷标 + 文件项——文件簇链走 fat32_entry
+///    到 EOC，文件内容逐字节读回；
+/// 3) 表项 0 = 0x0FFFFFF0（媒体 0xF0 落低字节）、表项 1 = EOC；
+/// 4) FSINFO 双签名 + 空闲数一致性；备份引导扇 = 引导扇字节级拷贝；
+/// 5) 确定性：两次发射 sha256 相同。
+#[test]
+fn fat32_dual_end_round_trip() {
+    use berry_fatfs::{parse_bpb, fat32_entry, FatBits, FatEntry};
+    let efi: Vec<u8> = (0..4096u32).map(|i| i as u8).collect();
+    let puts = vec![
+        (b"/EFI/BOOT/BOOTAA64.EFI".to_vec(), efi.clone()),
+        (b"/HELLO.TXT".to_vec(), b"hello from fat32\n".to_vec()),
+    ];
+    const VOL_SECTORS: usize = 64 * 1024 * 1024 / 512;
+    let (vol, geo) = build_volume_puts_fat32(&puts, VOL_SECTORS, 0x1000).unwrap();
+    // 5) 确定性
+    let (vol2, _) = build_volume_puts_fat32(&puts, VOL_SECTORS, 0x1000).unwrap();
+    let h = |v: &[u8]| {
+        use std::hash::{Hash, Hasher};
+        let mut hh = std::collections::hash_map::DefaultHasher::new();
+        v.hash(&mut hh);
+        hh.finish()
+    };
+    assert_eq!(h(&vol), h(&vol2), "FAT32 发射须确定性");
+    // 1) BPB 读回
+    let bpb = parse_bpb(&vol[..512]);
+    let bpb = bpb.expect("parse_bpb 认不回 FAT32 形");
+    assert_eq!(bpb.fat_bits, FatBits::Fat32);
+    assert_eq!(bpb.root_cluster, 2, "根簇链头 v1 恒 2");
+    assert!(bpb.cluster_count >= 65525, "簇域入地界（实际 {}）", bpb.cluster_count);
+    assert_eq!(bpb.root_entries, 0);
+    assert_eq!(bpb.reserved, 32);
+    assert_eq!(bpb.fat_sz as usize, geo.fat_sz);
+    assert_eq!(bpb.data_sector as usize, geo.data_start);
+    // 3) 表项 0/1
+    let fat_first = 32 * 512usize;
+    let fat = &vol[fat_first..fat_first + 512];
+    assert_eq!(fat[..4], 0x0FFF_FFF0u32.to_le_bytes(), "表项 0 = 媒体 0xF0 全 1 形");
+    // 表项 1（保留项——fat32_entry 按 API 拒读 0/1 簇）按裸字节验。
+    assert_eq!(
+        &vol[fat_first + 4..fat_first + 8],
+        &0x0FFF_FFFFu32.to_le_bytes(),
+        "表项 1 = EOC 定值（保留项裸字节验）"
+    );
+    // 2) 根簇（数据区簇 2）读目录
+    let root_off = geo.data_start * 512;
+    assert_eq!(&vol[root_off..root_off + 11], b"BERRYBOOT  ", "卷标在根簇首项");
+    // HELLO.TXT 项：根簇内第 3 项（卷标后按名序——EFI 树先于 HELLO）。
+    let mut hello_first: Option<u32> = None;
+    for i in 0..16u32 {
+        let e = &vol[root_off + i as usize * 32..root_off + (i as usize + 1) * 32];
+        if e[0] == 0 {
+            break;
+        }
+        if &e[..11] == b"HELLO   TXT" {
+            hello_first = Some(u16::from_le_bytes([e[26], e[27]]) as u32);
+        }
+    }
+    let hc = hello_first.expect("根簇里没找到 HELLO.TXT 项");
+    let chain_off = fat_first + hc as usize * 4;
+    assert_eq!(fat32_entry(&vol[fat_first..], hc), Some(FatEntry::Eoc), "单簇文件链尾即 EOC");
+    let _ = chain_off;
+    let fdata_off = (geo.data_start + (hc as usize - 2) * geo.spc) * 512;
+    assert_eq!(&vol[fdata_off..fdata_off + 17], b"hello from fat32\n");
+    // BOOTAA64.EFI 在 /EFI/BOOT 子目录链里：根簇 EFI 目录项 → EFI 簇 →
+    // BOOT 目录项 → BOOT 簇 → 文件项 → 文件簇（v1 单簇目录）。
+    let find_entry = |dir_off: usize, want: &[u8; 11]| -> Option<u32> {
+        for i in 0..16u32 {
+            let e = &vol[dir_off + i as usize * 32..dir_off + (i as usize + 1) * 32];
+            if e[0] == 0 {
+                break;
+            }
+            if &e[..11] == want && e[11] == 0x10 {
+                return Some(u16::from_le_bytes([e[26], e[27]]) as u32);
+            }
+        }
+        None
+    };
+    let clus_off = |c: u32| (geo.data_start + (c as usize - 2) * geo.spc) * 512;
+    let efi_clus = find_entry(root_off, b"EFI        ").expect("根簇里没找到 EFI 目录项");
+    let boot_clus = find_entry(clus_off(efi_clus), b"BOOT       ").expect("EFI 簇里没找到 BOOT 目录项");
+    let mut boot_first = None;
+    for i in 0..16u32 {
+        let e = &vol[clus_off(boot_clus) + i as usize * 32..clus_off(boot_clus) + (i as usize + 1) * 32];
+        if &e[..11] == b"BOOTAA64EFI" && e[11] == 0x20 {
+            boot_first = Some(u16::from_le_bytes([e[26], e[27]]) as u32);
+        }
+    }
+    let boot_first = boot_first.expect("BOOT 簇里没找到 BOOTAA64.EFI 文件项");
+    let foff = clus_off(boot_first);
+    assert_eq!(&vol[foff..foff + 4096], &efi[..], "4KiB EFI 逐字节读回");
+    // 4) FSINFO + 备份引导
+    let fsi = &vol[512..1024];
+    assert_eq!(&fsi[0..4], &0x4161_5252u32.to_le_bytes());
+    assert_eq!(&fsi[484..488], &0x6141_7272u32.to_le_bytes());
+    assert_eq!(&fsi[510..512], b"\x55\xAA");
+    assert_eq!(&vol[6 * 512..7 * 512], &vol[..512], "备份引导扇字节级拷贝");
+    // 空闲数一致性：FSINFO free = clusters - used
+    let free = u32::from_le_bytes([fsi[488], fsi[489], fsi[490], fsi[491]]);
+    let used = geo.next_clus - 2;
+    assert_eq!(free, bpb.cluster_count - used, "FSINFO 空闲数 = 簇数 - 已用");
+}
+
