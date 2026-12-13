@@ -11,6 +11,8 @@ const PAGE: usize = 4096;
 const SCRATCH_SIZE: usize = 1024 * 1024;
 const PHYS_BASE: u64 = 0x10_0000;
 const PHYS_TOP: u64 = 0x1000_0000; // this product probe uses a 256 MiB QEMU guest
+const USER_BASE: u64 = 0x20_0000;
+const USER_SIZE: usize = 0x20_0000;
 const INVALID_PARAMETER: EfiStatus = (1 << (usize::BITS - 1)) | 2;
 
 type FreePages = unsafe extern "efiapi" fn(u64, usize) -> EfiStatus;
@@ -21,7 +23,7 @@ struct Image {
 }
 
 unsafe fn stage(bs: &EfiBootServices, free: FreePages, elf: &[u8]) -> Result<Image> {
-    let entry = berry_loader::x86_efi_note::entry(elf).map_err(|_| LOAD_ERROR)?;
+    let entry = berry_loader::x86_efi_note::entry_for_version(elf, 2).map_err(|_| LOAD_ERROR)?;
     let plan = berry_loader::boot_parse_x86_efi(elf, PHYS_BASE, PHYS_TOP, entry)
         .map_err(|_| LOAD_ERROR)?;
     let (first, top) = plan.span().ok_or(LOAD_ERROR)?;
@@ -83,6 +85,71 @@ unsafe fn load(image: *mut c_void, bs: &EfiBootServices) -> Result<Image> {
     })
 }
 
+unsafe fn reserve_user(bs: &EfiBootServices, kernel: Image) -> Result<Image> {
+    // The CPL3 test opens one full 2 MiB leaf. Claim every byte in it
+    // through firmware before touching it or exposing it to user mode.
+    let free: FreePages = core::mem::transmute(bs.free_pages);
+    let mut base = USER_BASE;
+    let result = status((bs.allocate_pages)(2, 2, USER_SIZE / PAGE, &mut base));
+    match result {
+        Ok(()) if base == USER_BASE => {
+            ptr::write_bytes(base as *mut u8, 0, USER_SIZE);
+            Ok(kernel)
+        }
+        outcome => {
+            if outcome.is_ok() {
+                let _ = free(base, USER_SIZE / PAGE);
+            }
+            let _ = free(kernel.base, kernel.pages);
+            Err(outcome.err().unwrap_or(LOAD_ERROR))
+        }
+    }
+}
+
+unsafe fn load_rootfs(
+    image: *mut c_void,
+    bs: &EfiBootServices,
+    kernel: Image,
+) -> Result<(Image, u64, usize)> {
+    const LIMIT: usize = 64 * 1024;
+    const PAGES: usize = LIMIT / PAGE + 1; // one extra byte for EOF detection
+    let free: FreePages = core::mem::transmute(bs.free_pages);
+    let mut pa = PHYS_TOP - 1;
+    let allocated = status((bs.allocate_pages)(1, 2, PAGES, &mut pa));
+    let archive = allocated.and_then(|()| {
+        let end = pa.checked_add((PAGES * PAGE) as u64).ok_or(LOAD_ERROR)?;
+        if pa < PHYS_BASE
+            || pa & (PAGE as u64 - 1) != 0
+            || end > PHYS_TOP
+            || (pa < USER_BASE + USER_SIZE as u64 && USER_BASE < end)
+            || (pa < kernel.base + (kernel.pages * PAGE) as u64 && kernel.base < end)
+        {
+            return Err(LOAD_ERROR);
+        }
+        let raw = pa as *mut u8;
+        ptr::write_bytes(raw, 0, PAGES * PAGE);
+        let buffer = slice::from_raw_parts_mut(raw, LIMIT + 1);
+        let len = with_root(bs, image, |root| {
+            open_and_read(root, "\\ROOTFS.CPI", buffer)
+        })?;
+        if len == 0 {
+            return Err(LOAD_ERROR);
+        }
+        Ok((pa, len))
+    });
+    match archive {
+        Ok((pa, len)) => Ok((kernel, pa, len)),
+        Err(code) => {
+            if allocated.is_ok() {
+                let _ = free(pa, PAGES);
+            }
+            let _ = free(USER_BASE, USER_SIZE / PAGE);
+            let _ = free(kernel.base, kernel.pages);
+            Err(code)
+        }
+    }
+}
+
 #[repr(align(16))]
 struct Map([MaybeUninit<u8>; 32768]);
 
@@ -99,7 +166,13 @@ unsafe fn serial(bytes: &[u8]) {
     }
 }
 
-unsafe fn handoff(image: *mut c_void, bs: &EfiBootServices, entry: u64) -> ! {
+unsafe fn handoff(
+    image: *mut c_void,
+    bs: &EfiBootServices,
+    entry: u64,
+    rootfs: u64,
+    rootfs_len: usize,
+) -> ! {
     let mut storage = Map([MaybeUninit::uninit(); 32768]);
     let get_map = bs.get_memory_map;
     let exit = bs.exit_boot_services;
@@ -121,7 +194,8 @@ unsafe fn handoff(image: *mut c_void, bs: &EfiBootServices, entry: u64) -> ! {
         if code == 0 {
             asm!("cli", options(nomem, nostack));
             serial(b"X86 EFI EBS ok\r\n");
-            asm!("jmp {entry}", entry = in(reg) entry, options(noreturn));
+            asm!("jmp {entry}", entry = in(reg) entry, in("rdi") USER_BASE,
+                 in("rsi") USER_SIZE, in("rdx") rootfs, in("rcx") rootfs_len, options(noreturn));
         }
         if code != INVALID_PARAMETER {
             break;
@@ -140,7 +214,9 @@ pub(super) unsafe fn run(
     console: *mut EfiSimpleTextOutputProtocol,
     bs: &EfiBootServices,
 ) -> EfiStatus {
-    let kernel = load(image, bs);
+    let kernel = load(image, bs)
+        .and_then(|kernel| reserve_user(bs, kernel))
+        .and_then(|kernel| load_rootfs(image, bs, kernel));
     let mut text = [0; 64];
     utf16_encode(
         if kernel.is_ok() {
@@ -152,7 +228,7 @@ pub(super) unsafe fn run(
     );
     let _ = ((*console).output_string)(console, text.as_ptr());
     match kernel {
-        Ok(k) => handoff(image, bs, k.entry),
+        Ok((k, rootfs, len)) => handoff(image, bs, k.entry, rootfs, len),
         Err(code) => code,
     }
 }
