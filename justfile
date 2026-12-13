@@ -2159,6 +2159,7 @@ test-host: check-contributor-links
     python3 tools/rootfs_variant.py --selftest
     python3 tools/board_check.py --selftest && python3 tools/board_check.py --all
     python3 tools/release_lock.py --selftest
+    python3 tools/board_check.py tools/boards/qcom-sdm660-r11s.toml --product-manifest products/qcom-sdm660-r11s-phone/product.toml --local-inputs products/qcom-sdm660-r11s-phone/local-inputs.toml
     # 宿主门 hostgate（2026-12-05；仓里 tools/hostgate*.py 是源，常驻件部署在
     # 仓外、各会话的重活入口都指着它）：纯逻辑面全平台跑，实机腿（起停、守一步、
     # 处置演练、传令兵、部署）只在 darwin 上跑——CI 的 linux 上自动跳过。

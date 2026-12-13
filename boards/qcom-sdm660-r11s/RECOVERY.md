@@ -1,8 +1,16 @@
 # OPPO R11s (`qcom-sdm660-r11s`) Stage 0–5 救砖回滚与真机 Bring-up 手册
 
-Status: active — 2026-12-09
+Status: active — 2026-12-13
 Board: `qcom-sdm660-r11s` (`tools/boards/qcom-sdm660-r11s.toml`)
 Support Level: `L1_ASSEMBLABLE`（尚未实机刷写，严格禁止跳级宣告）
+
+### 先核对声明，不把可装配当成已启动
+
+```sh
+python3 tools/board_check.py tools/boards/qcom-sdm660-r11s.toml --product-manifest products/qcom-sdm660-r11s-phone/product.toml --local-inputs products/qcom-sdm660-r11s-phone/local-inputs.toml
+```
+
+此检查仅冻结本仓两份文件的 SHA-256 和配对关系。产品内核摘要和可选 ADSP 固件摘要仍是全零占位；没有已验证的四仓发行锁、实际恢复记录或本板启动证据。以下各阶段都是准入条件，不是测试报告。
 
 ## 1. Stage 0：先救砖、后刷机（强制准入门）
 
@@ -35,5 +43,5 @@ Support Level: `L1_ASSEMBLABLE`（尚未实机刷写，严格禁止跳级宣告�
 
 ## 4. Stage 5：Vendor HAL 隔离与固件锁定
 
-- Adreno 512（`qcom,adreno-512`）、Audio、Camera、Modem 与 PIL 固件一律运行在 EL0 Bridge Cage 中，要求 SMMU 隔离或显式 `ADR-82-D7` 披露，并在 `tools/boards/qcom-sdm660-r11s.toml` 与 `release.lock.toml` 中锁死闭源 `[blob]` 五字段（`license` / `origin` / `sha256` / `size` / `usage`）。
+- Adreno 512（`qcom,adreno-512`）、Audio、Camera、Modem 与 PIL 固件接入时必须把厂商桥服务隔离在 EL0 Bridge Cage 中，要求 SMMU 隔离或显式 `ADR-82-D7` 披露，并在 `tools/boards/qcom-sdm660-r11s.toml` 与 `release.lock.toml` 中锁死闭源 `[blob]` 五字段（`license` / `origin` / `sha256` / `size` / `usage`）。
 - 未完成 EL2 控制权移交前，禁止对该板宣称 `T3MicroVm`（由 `berry-keystore::compat::admit_compat_tier` 诚实拒收）。

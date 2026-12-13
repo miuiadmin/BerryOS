@@ -1,0 +1,10 @@
+# Local declaration fingerprints only. Not the four-repository release lock.
+schema = 1
+scope = "local-declarations"
+claim_level = "L1_ASSEMBLABLE"
+board = "qcom-sdm660-r11s"
+product = "berryos-r11s-phone"
+arch = "aarch64"
+form = "phone"
+board_sha256 = "8cbb87319466d7d00ecef6ad6687b8f77b68c8c4d3f799e9145d89f2c58a6524"
+product_sha256 = "d80e0b780bd2c16b8e1c91897baea95136b08ea20e7a52cee16a248922272374"

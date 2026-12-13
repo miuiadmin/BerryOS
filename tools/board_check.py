@@ -431,6 +431,40 @@ def check_file(path: Path, lock_file: Path | None = None,
     return errs
 
 
+def check_local_inputs(board_path: Path, product_path: Path, pins_path: Path) -> list[str]:
+    """Check reviewed L1 declarations only. No remote identity or boot claim."""
+    import hashlib
+    from berry_assemble import Reject, validate_product_document
+
+    try:
+        for path in (board_path, product_path, pins_path):
+            if path.is_symlink() or not path.is_file():
+                return [f"{path}: local input must be a regular file"]
+        board_raw, product_raw = board_path.read_bytes(), product_path.read_bytes()
+        data = tomllib.loads(board_raw.decode())
+        errors = validate_board_data(data, label=str(board_path))
+        if errors:
+            return errors
+        product = validate_product_document(tomllib.loads(product_raw.decode()), str(product_path), lite=True)
+        pins = tomllib.loads(pins_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, Reject) as exc:
+        return [f"local input: {exc}"]
+    board = data["board"]
+    if board["support_level"] != "L1_ASSEMBLABLE":
+        return ["local inputs require L1_ASSEMBLABLE, not a release or device claim"]
+    if product.board != board["id"] or product.arch != board["arch"] or not product.form:
+        return ["product.board / platform.arch / product.form mismatch"]
+    expected = {
+        "schema": 1, "scope": "local-declarations", "claim_level": board["support_level"],
+        "board": board["id"], "product": product.name, "arch": product.arch, "form": product.form,
+        "board_sha256": hashlib.sha256(board_raw).hexdigest(),
+        "product_sha256": hashlib.sha256(product_raw).hexdigest(),
+    }
+    return [f"local input mismatch: {key}" for key in sorted(expected.keys() | pins.keys())
+            if key not in expected or type(pins.get(key)) is not type(expected[key])
+            or pins[key] != expected[key]]
+
+
 def _selftest() -> int:
     legs = 0
     fails = 0
@@ -641,6 +675,21 @@ def _selftest() -> int:
             leg(f"产品重新散列后仍拒 {field} 漂移",
                 len(problems) == 1 and field in problems[0], str(problems))
 
+        pins = recipe.with_name("local-inputs.toml")
+        problems = check_local_inputs(bp, recipe, pins)
+        leg("在仓 L1 声明双摘要", not problems, str(problems))
+        for where in ("board", "product"):
+            changed = Path(td) / "local-edited.toml"
+            changed.write_bytes((bp if where == "board" else recipe).read_bytes() + b"\n# drift\n")
+            pair = (changed, recipe) if where == "board" else (bp, changed)
+            problems = check_local_inputs(*pair, pins)
+            leg(f"本地 {where} 字节漂移", problems == [f"local input mismatch: {where}_sha256"], str(problems))
+        edited.write_bytes(raw.replace(b'board = "qcom-sdm660-r11s"', b'board = "qemu-virt"'))
+        problems = check_local_inputs(bp, edited, pins)
+        leg("本地板产品错配", any("product.board" in problem for problem in problems))
+        changed.write_bytes(pins.read_bytes().replace(b"schema = 1", b"schema = true"))
+        leg("本地 schema 拒布尔值", bool(check_local_inputs(bp, recipe, changed)))
+
     if fails:
         print(f"board_check: FAIL: selftest {fails}/{legs} 腿红", file=sys.stderr)
         return 1
@@ -655,7 +704,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--selftest", action="store_true", help="运行校验器自检")
     ap.add_argument("--release-lock", type=Path, help="对指定的一份板表校验发行锁声明")
     ap.add_argument("--product-manifest", type=Path, help="同时核验产品清单的内容和语义绑定")
+    ap.add_argument("--local-inputs", type=Path, help="只对账 L1 板表及产品声明，不验证四仓或实机")
     args = ap.parse_args(argv)
+    if args.local_inputs is not None:
+        if args.all or args.selftest or args.release_lock or len(args.files) != 1 or not args.product_manifest:
+            ap.error("--local-inputs 须与一份板表和 --product-manifest 同用，不能混用发行锁")
+        errors = check_local_inputs(Path(args.files[0]), args.product_manifest, args.local_inputs)
+        for message in errors:
+            print(f"board_check: FAIL: {message}", file=sys.stderr)
+        if errors:
+            return 1
+        print("board_check: PASS L1 local declarations only; four-repository release and device NOT verified")
+        return 0
     if args.product_manifest is not None and args.release_lock is None:
         ap.error("--product-manifest 须与 --release-lock 同用")
 

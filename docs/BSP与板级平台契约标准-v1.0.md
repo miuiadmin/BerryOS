@@ -248,6 +248,8 @@ berryos-product-<name>（产品装配仓：product.toml、品牌资产、预装�
 
 - **Schema 纪律**：顶层强制携带 `schema = 1`（`u32`，add-only 演进）。解析器实行与 `product.toml` 同构的**未知键硬拒**纪律——未知节、未知键、重复键、缺失必填字段、类型错误或非法摘要格式一律拒绝通过。
 - **字段与摘要**：`[[firmware]]`、`[[blobs]]` 的 `size` 和分区的 `size_bytes` 均为非负整数字节数。`[verification].claim_level` 必填。`[supply_chain].canonical_sha256` 是去掉该字段自身、按 `tools/release_lock.py` 规范化后的锁内容摘要，不是 TOML 文件的字节摘要或签名。
+- **在仓声明与发行输入分开验**：`just test-host` 以 `board_check.py --local-inputs` 对照 R11s 板表和产品配方的原始字节、形态、平台和配对关系。更新这些声明时同时审查 `products/qcom-sdm660-r11s-phone/local-inputs.toml` 中的摘要，禁止在门禁内自动刷新。它只代表本地 L1 声明，不是可启动镜像、四仓锁或恢复记录。
+- **独立来源核对**：有发行锁时，运行 `python3 tools/release_lock.py --verify release.lock.toml --l1-machine-check --input-file core=CORE --input-file soc=SOC --input-file board=BOARD --input-file product=PRODUCT`（大写项替换为实际工件文件；产品为原始清单）。逐份比对锁内摘要；拒绝文件别名、占位来源、全零提交和重复的仓库主机与路径。严格模式只收规范 HTTPS / SSH URL，按主机与不含 `.git` 的仓路径归一比较，不以协议和端口区分仓库。此离线检查不证明远端提交存在、仓库控制权独立或签名有效；板表与发行锁还要独立做 `board_check.py --release-lock` 配对。
 - **可机验的 L1 示例**：以下仓库、提交、制品及其摘要均为假数据，仅 `canonical_sha256` 由本例实际计算。把代码块原样保存为 `release.lock.toml`，运行 `python3 tools/release_lock.py --verify release.lock.toml`；`--selftest` 也直接校验本节原例。示例不随附本地制品，不代表 R11s 或其他真机的验收记录。
 
 ```toml
