@@ -86,7 +86,8 @@ R_PCREL_INVARIANT = {
     284,  # LDST16_ABS_LO12_NC
     285,  # LDST32_ABS_LO12_NC
     286,  # LDST64_ABS_LO12_NC
-    288,  # LDST128_ABS_LO12_NC
+    288,  # MOVW_PREL_G0_NC
+    299,  # LDST128_ABS_LO12_NC; low bits unchanged by a 4KiB-aligned rebase
 }
 
 

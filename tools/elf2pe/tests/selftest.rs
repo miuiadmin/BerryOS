@@ -161,6 +161,18 @@ fn synth_elf_oracle_bytes() {
     assert_eq!(collect_relocs(&parsed).unwrap(), vec![0x1010, 0x1018]);
 }
 
+#[test]
+fn linked_ldst128_low_bits_do_not_create_a_dir64_relocation() {
+    let elf = synth_elf();
+    let parsed = Elf::parse(&elf).unwrap();
+    let rela = parsed.section_by_name(".rela.img").unwrap().offset as usize;
+    let mut changed = elf.clone();
+    // Only change the consumed metadata for the invariant relocation.
+    changed[rela + 32..rela + 40].copy_from_slice(&299u64.to_le_bytes());
+    assert_eq!(collect_relocs(&Elf::parse(&changed).unwrap()).unwrap(), vec![0x1010, 0x1018]);
+    assert_eq!(convert(&changed).unwrap().pe, convert(&elf).unwrap().pe);
+}
+
 /// 拒面全谱——与 Python fail() 分支一一对应。
 #[test]
 fn reject_faces() {
