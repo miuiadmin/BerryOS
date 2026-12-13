@@ -2607,6 +2607,7 @@ test-host: check-contributor-links
     # matrix/validate 全链拒面 9 变异含 rogue widgets.rs 硬编码色与
     # cfg(test) 豁免/doc 往返）。改两件门禁逻辑或 design_tokens/
     # sdk_api 词表必跑。
+    python3 tools/sdk_ledger.py --check
     python3 tools/sdk_ledger.py --selftest
     python3 tools/design_ledger.py --selftest
     # 显示适配与设计令牌底座第三步接线：设计令牌对拍门自检——tools/design_tokens.toml
@@ -3138,36 +3139,48 @@ image-product product:
     #!/bin/sh
     set -e
     # 刀2 半：plan（三层解析 + 真锚现算）
-    python3 tools/berry_assemble.py --product {{product}}
-    # 刀3 收官半：form → 变体实产链（resolved-plan 是合同，本段是消费）
-    #   server（无头）→ server-headless 变体 rootfs + mkimage → 每产品独立产物目录
-    #   pc（rich 基线）→ 现役 just image 链（同产物面）
-    FORM=$(python3 -c "import json;print(json.load(open('out/products/{{product}}/resolved-plan.json'))['product']['form'])")
-    SIZE=$(python3 -c "import json;print(json.load(open('out/products/{{product}}/resolved-plan.json'))['storage']['image_size_mib'])")
+    product={{quote(product)}}
+    case "$product" in
+      ''|*[!A-Za-z0-9_-]*) echo "image-product: 非法产品编号" >&2; exit 2 ;;
+    esac
+    product_dir="out/products/$product"
+    mkdir -p "$product_dir"
+    plan_dir=$(mktemp -d "$product_dir/.plan.XXXXXXXX")
+    trap 'rm -rf "$plan_dir"' EXIT
+    python3 tools/berry_assemble.py --product "$product" --out-dir "$plan_dir"
+    # 计划保留形态原值，实产分派使用归一化后的形态。
+    #   server-headless（历史 server）→ 独立的无头 rootfs 与镜像
+    #   desktop（历史 pc）→ 现役 just image 链
+    FORM=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["product"]["form"])' "$plan_dir/resolved-plan.json")
+    SIZE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["storage"]["image_size_mib"])' "$plan_dir/resolved-plan.json")
     ROUTE=$(PYTHONPATH=tools python3 -c 'import sys; from berry_assemble import normalize_form; print(normalize_form(sys.argv[1]))' "$FORM")
     echo "image-product: form=$FORM size=${SIZE}MiB"
     case "$ROUTE" in
       server-headless)
         just build build-boot
         just build-user-server-headless
-        test -f {{KERNEL}} || { echo "kernel ELF 缺失（{{KERNEL}}）——先 just build"; exit 1; }
+        test -f "{{KERNEL}}" || { echo "kernel ELF 缺失（{{KERNEL}}）——先 just build"; exit 1; }
         test -f rootfs-server-headless.cpio || { echo "rootfs-server-headless.cpio 缺失——先 just build-user-server-headless"; exit 1; }
         HOST=$(rustc -vV | sed -n 's/^host: //p')
         CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
             cargo build --release --manifest-path tools/mkimage/Cargo.toml \
             --target "$HOST"
-        mkdir -p out/products/{{product}}
         "$PWD/tools/mkimage/cargo-target/$HOST/release/mkimage" \
-            "out/products/{{product}}/berryos-{{product}}.img" \
+            "$plan_dir/berryos-$product.img" \
             --efi {{BOOT_EFI}} \
             --hello {{BOOT_DIR}}/hello.txt \
-            --kernel {{KERNEL}} \
+            --kernel "{{KERNEL}}" \
             --initrd rootfs-server-headless.cpio \
             --size-mib "$SIZE" \
-            --manifest-name {{product}}.manifest.txt
-        echo "image-product: out/products/{{product}}/berryos-{{product}}.img（$(du -h out/products/{{product}}/berryos-{{product}}.img | cut -f1)）"
+            --manifest-name "$product.manifest.txt"
+        python3 tools/berry_assemble.py --finalize-packed-plan "$plan_dir/resolved-plan.json" \
+            "$plan_dir/$product.manifest.txt"
+        mv "$plan_dir/berryos-$product.img" "$plan_dir/$product.manifest.txt" "$product_dir/"
+        mv "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
+        echo "image-product: out/products/$product/berryos-$product.img（$(du -h out/products/$product/berryos-$product.img | cut -f1)）"
         ;;
       desktop)
+        mv "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
         just image
         ;;
       *)
