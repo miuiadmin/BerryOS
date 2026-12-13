@@ -53,6 +53,44 @@ class InventoryTest(unittest.TestCase):
         })
         self.assertEqual(data["app_manifests"][0]["version"], "0.1.0")
 
+    def test_delta_keeps_system_app_and_component_versions_separate(self):
+        before = self.git("rev-parse", "HEAD")
+        self.write("Cargo.toml", '[workspace.package]\nversion="0.2.1-beta.2"\n')
+        self.write("user/ui/Cargo.toml", '[package]\nname="ui"\nversion="0.4.0"\n')
+        self.write("user/apps/demo/manifest.toml", '[app]\nid="demo"\nversion="0.2.0"\n')
+        self.write("extra/Cargo.toml", '[package]\nname="extra"\nversion="0.1.0"\n')
+        self.git("rm", "tool/Cargo.toml")
+        self.git("add", ".")
+        self.git("-c", "user.name=Test", "-c", "user.email=fixture@example.invalid", "-c",
+                 "commit.gpgsign=false", "commit", "-qm", "version changes")
+        after = self.git("rev-parse", "HEAD")
+        self.write("Cargo.toml", '[workspace.package]\nversion="9.9.9"\n')
+        out = self.run_inventory("--compare-from", before, "--expect-beta-tag", "v0.2.1-beta.2")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        delta = json.loads(out.stdout)
+        self.assertEqual(delta["kind"], "component-version-delta")
+        self.assertEqual(delta["before"], {"commit": before, "system_version": "0.2.1-beta.1", "platform_level": 2})
+        self.assertEqual(delta["after"], {"commit": after, "system_version": "0.2.1-beta.2", "platform_level": 2})
+        cargo = {row["path"]: row for row in delta["cargo_packages"]}
+        self.assertEqual(list(cargo), sorted(cargo))
+        self.assertIsNone(cargo["extra/Cargo.toml"]["before"])
+        self.assertIsNone(cargo["tool/Cargo.toml"]["after"])
+        self.assertEqual(cargo["kernel/Cargo.toml"]["after"]["version"], "0.2.1-beta.2")
+        self.assertEqual(cargo["user/bridge/Cargo.toml"]["after"]["version_source"], "Cargo.toml")
+        ui = cargo["user/ui/Cargo.toml"]
+        self.assertEqual(ui["before"]["version"], ui["after"]["version"])
+        self.assertNotEqual(ui["before"]["version_source"], ui["after"]["version_source"])
+        self.assertEqual(delta["app_manifests"][0]["after"]["version"], "0.2.0")
+
+    def test_delta_same_revision_and_invalid_base(self):
+        same = self.run_inventory("--compare-from", "HEAD")
+        self.assertEqual(same.returncode, 0, same.stderr)
+        data = json.loads(same.stdout)
+        self.assertEqual((data["cargo_packages"], data["app_manifests"]), ([], []))
+        bad = self.run_inventory("--compare-from", "no-such-ref")
+        self.assertEqual(bad.returncode, 1)
+        self.assertEqual(bad.stdout, "")
+
     def test_beta_match_and_wrong_tag(self):
         for tag, rc in [("v0.2.1-beta.1", 0), ("v0.2.1-beta.2", 1), ("v1.0.0", 1)]:
             with self.subTest(tag=tag):

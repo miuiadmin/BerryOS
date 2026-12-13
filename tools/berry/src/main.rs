@@ -15,6 +15,8 @@ use berry::commands::{
 };
 use berry::error::{BerryError, Result};
 
+mod semantic_snapshot;
+
 #[cfg(all(windows, not(feature = "gui")))]
 mod windows_console;
 
@@ -64,6 +66,12 @@ enum Cmd {
     Stats(StatsCmd),
     /// Inspect session metadata, ready markers, events, wakeups, and serial tail.
     Inspect(InspectCmd),
+    /// Read an offline P0 semantic snapshot file, without contacting a device.
+    SemanticSnapshot {
+        /// File containing consecutive 52-byte P0 region records.
+        #[arg(long)]
+        input: PathBuf,
+    },
     /// Capture a PNG sequence or APNG from a running device.
     Record(RecordCmd),
     /// Run a JSON action script against a running device.
@@ -779,6 +787,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::Inspect(c)) => {
             commands::inspect(c.run.as_deref(), c.tail, c.filter.as_deref(), cli.json)
         }
+        Some(Cmd::SemanticSnapshot { input }) => semantic_snapshot::run(&input, cli.json),
         Some(Cmd::Record(c)) => {
             commands::record(
                 c.run.as_deref(),

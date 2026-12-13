@@ -1156,6 +1156,38 @@ def _repo_kernel_sha(repo_root: str) -> str | None:
     return h.hexdigest()
 
 
+def packed_kernel_sha(manifest: Path) -> str:
+    """Read the single kernel digest emitted by this mkimage invocation."""
+    from imgledger import manifest_sha256
+
+    try:
+        text = manifest.read_text(encoding="ascii")
+    except (OSError, UnicodeError) as exc:
+        raise Reject(f"内核制品 manifest 读取失败：{exc}") from exc
+    rows = [line for line in text.splitlines()
+            if line.split()[:2] == ["item", "path=/KERNEL.ELF"]]
+    if len(rows) != 1 or sum(word.startswith("sha256=") for word in rows[0].split()) != 1:
+        raise Reject("manifest 须有唯一 /KERNEL.ELF 与唯一 SHA-256 字段")
+    digest = manifest_sha256(rows[0], "/KERNEL.ELF")
+    if digest is None or not re.fullmatch(r"[0-9a-f]{64}", digest) or digest == "0" * 64:
+        raise Reject("manifest /KERNEL.ELF SHA-256 无效")
+    return digest
+
+
+def finalize_packed_plan(plan: Path, manifest: Path) -> None:
+    """Finish the same plan that supplied the packer's layout, without re-resolving it."""
+    digest = packed_kernel_sha(manifest)
+    try:
+        data = _json.loads(plan.read_text(encoding="utf-8"))
+        data["kernel"]["measured"] = True
+        data["kernel"]["measured_sha"] = digest
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise Reject(f"出盘计划无法定稿：{exc}") from exc
+    plan.write_text(_json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+                    encoding="utf-8")
+    print(f"resolved-plan: {plan}（packed kernel sha={digest[:12]}）")
+
+
 def do_product(product_id: str, out_dir: str, repo_root: str = ".") -> str:
     """--product 模式：三层解析 → resolved-plan.json 落盘（每产品独立
     产物目录防混装）。kernel 真锚对账：仓内建内核在席 → plan 携现算
@@ -2632,6 +2664,23 @@ launcher = "bin/berry-launcher"
                 "resolved-plan 结构（product/tier/board 三顶层段）")
         except Reject as e:
             leg(False, f"do_product 被拒：{e}")
+        manifest = Path(td) / "packed.manifest.txt"
+        row = f"item path=/KERNEL.ELF sha256={'b' * 64} size=000000123"
+        manifest.write_text(row + "\n", encoding="ascii")
+        plan = Path(o1) / "resolved-plan.json"
+        finalize_packed_plan(plan, manifest)
+        packed = _json.loads(plan.read_text(encoding="utf-8"))
+        leg(packed["kernel"]["measured"] is True
+            and packed["kernel"]["measured_sha"] == "b" * 64
+            and packed["kernel"]["sha"] == doc["kernel"]["sha"]
+            and {k: v for k, v in packed.items() if k != "kernel"}
+            == {k: v for k, v in doc.items() if k != "kernel"},
+            "出盘摘要以打包清单为准、不覆盖声明锚")
+        for bad_text, message in (("", "唯一"), (row + "\n" + row, "唯一"),
+                                  (row + " sha256=4", "唯一"), (row.replace("b" * 64, "0" * 64), "无效")):
+            manifest.write_text(bad_text, encoding="ascii")
+            leg_reject("坏打包清单原样报错、不回退", message, lambda: packed_kernel_sha(manifest))
+
         # v4 刀2 真锚对账：仓内建内核在席 → plan kernel 段携 measured_sha
         try:
             o3 = os.path.join(td, "plan3")
@@ -2657,6 +2706,13 @@ def main() -> int:
     args = sys.argv[1:]
     if args == ["--selftest"]:
         return selftest()
+    if len(args) == 3 and args[0] == "--finalize-packed-plan":
+        try:
+            finalize_packed_plan(Path(args[1]), Path(args[2]))
+        except Reject as exc:
+            sys.stderr.write(f"berry-assemble: {exc}\n")
+            return 1
+        return 0
     if args == ["--sample"]:
         sys.stdout.write(SAMPLE_PRODUCT)
         return 0

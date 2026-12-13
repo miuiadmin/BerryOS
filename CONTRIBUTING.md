@@ -46,6 +46,8 @@ A successful image build does not create a tag or a GitHub Release. Attaching an
 
 Run `python3 tools/ver_inventory.py --revision <commit>` to list committed system, platform API, Cargo package, and app manifest versions. This lists source declarations, not the packages actually included in an image. For a planned beta, pass `--expect-beta-tag <v0.x.y-beta.N>` to check the name against the committed system version. Neither operation creates tags or releases. A tagged image build checks the tag version and requires its commit to be reachable from the public `main` fetched for that run. Branch images remain available for validation before merging.
 
+To review which declared versions changed between two commits, run `python3 tools/ver_inventory.py --compare-from <base> --revision <target>`. The JSON delta keeps system version and platform level separate from Cargo and app entries. Entries are matched by manifest path: additions or removals have a null `before` or `after`, and a Cargo inheritance-source change is reported even if the effective version stays the same. This does not detect code changes or establish what was shipped in an image.
+
 After changing the system workspace version, update the packaged `uname` snapshot with `python3 tools/sync-uname-version.py --write`. Without `--write` the command only checks for drift. The snapshot lets `berry-libc` build outside this repository without reading the consuming workspace's version.
 
 ## Security
