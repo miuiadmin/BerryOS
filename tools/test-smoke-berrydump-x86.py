@@ -47,20 +47,42 @@ class ReceiptTest(unittest.TestCase):
         rootfs = b"X86 EFI rootfs user ELF entry=0x200080"
         pages = b"X86 EFI user pages RX+RW-NX ok"
         stack = b"x86 entry registers and stack ok"
+        abi = b"x86 sysv amd64 call ok"
         answers = (b"x86-probe> commands: echo help exit", b"x86-probe> test123",
                    b"x86-probe> unknown command", b"x86-probe> bye")
-        self.assertTrue(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, pages, stack, *answers, userspace)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, pages, *answers, userspace)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, *answers, userspace)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, pages, stack, answers[0], b"x86-probe> wrong", *answers[2:], userspace)))
+        prefix = (staged, ebs, tables, kernel, rootfs, pages)
+        complete = (*prefix, stack, abi, *answers, userspace)
+        self.assertTrue(HANDOFF(serial(*complete)))
+        for i, line in enumerate(complete):
+            with self.subTest(missing=line):
+                self.assertFalse(HANDOFF(serial(*complete[:i], *complete[i + 1:])))
+        for receipt in [(abi, stack), (stack, abi, abi), (stack, stack, abi),
+                        (stack, abi + b" later"), (stack, b"ResetSystem", abi)]:
+            with self.subTest(receipt=receipt):
+                self.assertFalse(HANDOFF(serial(*prefix, *receipt, *answers, userspace)))
+        self.assertFalse(HANDOFF(serial(*prefix, stack, abi, answers[0], b"x86-probe> wrong", *answers[2:], userspace)))
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, userspace)))
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel)))
         self.assertFalse(HANDOFF(serial(staged, ebs, kernel)))
         self.assertFalse(HANDOFF(serial(staged, kernel)))
         self.assertFalse(HANDOFF(serial(staged, kernel, ebs)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, b"BdsDxe: starting Boot0002", kernel, rootfs, pages, stack, *answers, userspace)))
-        self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, rootfs, pages, stack, *answers, userspace)[:-2]))
+        self.assertFalse(HANDOFF(serial(*prefix[:3], b"BdsDxe: starting Boot0002", *complete[3:])))
+        self.assertFalse(HANDOFF(serial(*complete)[:-2]))
         self.assertFalse(HANDOFF(serial(VOLUME_OK, *FACTS)))
+
+    def test_first_prompt_requires_both_complete_user_receipts(self):
+        ready = SMOKE["first_prompt_ready"]
+        stack = b"x86 entry registers and stack ok"
+        abi = b"x86 sysv amd64 call ok"
+        prompt = b"x86-probe> "
+        valid = serial(b"previous line", stack, abi) + prompt
+        self.assertTrue(ready(valid))
+        self.assertTrue(ready(valid.replace(b"\r\n", b"\n")))
+        self.assertFalse(ready(valid[:-1]))
+        for lines in [(stack,), (abi,), (abi, stack), (stack, abi[:-1]),
+                      (b"prefix " + stack, abi), (stack, b"ResetSystem", abi)]:
+            with self.subTest(lines=lines):
+                self.assertFalse(ready(serial(*lines) + prompt))
 
     def test_window_rejects_sparse_white_pixels(self):
         pixels = bytearray(640 * 200 * 3)
@@ -78,8 +100,9 @@ class ReceiptTest(unittest.TestCase):
         glyphs = [bytes.fromhex(row.replace("0x", "").replace(",", ""))
                   for row in re.findall(r"/\*[^\n]*?\*/ \[([^\]\n]+)\],", font.read_text())]
         pixels = bytearray(640 * 200 * 3)
-        lines = (b"BerryOS x86 EFI console", b"", b"x86 entry registers and stack ok", b"x86-probe> commands: echo help exit",
-                 b"x86-probe> aabb1122", b"x86-probe> unknown command", b"x86-probe> bye")
+        lines = (b"BerryOS x86 EFI console", b"", b"x86 entry registers and stack ok", b"x86 sysv amd64 call ok",
+                 b"x86-probe> commands: echo help exit", b"x86-probe> aabb1122",
+                 b"x86-probe> unknown command", b"x86-probe> bye")
         for line_number, line in enumerate(lines):
             for column, char in enumerate(line):
                 for y, mask in enumerate(glyphs[char - 32]):
@@ -90,8 +113,11 @@ class ReceiptTest(unittest.TestCase):
         ppm = b"P6\n640 200\n255\n" + pixels
         verify = SMOKE["verify_window_pixels"]
         verify(ppm, b"aabb1122")
-        with self.assertRaisesRegex(ValueError, "text row 4"):
+        with self.assertRaisesRegex(ValueError, "text row 5"):
             verify(ppm, b"ccdd3344")
+        pixels[3 * 16 * 640 * 3:4 * 16 * 640 * 3] = bytes(16 * 640 * 3)
+        with self.assertRaisesRegex(ValueError, "text row 3"):
+            verify(b"P6\n640 200\n255\n" + pixels, b"aabb1122")
 
     def test_qmp_keys_have_balanced_press_and_release(self):
         from unittest.mock import patch

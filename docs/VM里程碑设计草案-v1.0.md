@@ -77,7 +77,7 @@
 - 全部状态谓词、零竞速面（4-5a 纪律）；标记带参形态互非子串（DEMO ok ⊂ AIDEMO ok 教训）。
 - **✅ 已落地 2026-10-28**（bsh `m3demo_selftest` 五步 → `M3DEMO ok n=5`，rootfs 相 34→35/三合相 60→61；五相 smoke 全绿 + 金丝雀 30 严格递增 + test-host 363/0 + smoke-image canon 20 零变化）。四项拆解决策留档：① ps 名单步由 `PS ok n=` 承接（C-3 svcmgr ps_selftest 账本面——bsh 无法自造 psproto gift 通道，不重拉）；② 「ls /bin ≥N」落形为 cpio_names ≥38 + 七锚 + `ls /` 断言 HELLO.TXT/PATTERN.BIN（/bin 目录枚举面已有 DIR ok 承接，不重复）；③ 重启读回 = T3.TXT 故意留盘 + 持久化相注入 `cat T3.TXT` 断言 x1y——本相自验覆写幂等、跨 boot 正证仍 = OUT.TXT f42t（弱化面如实记载）；④ **cp 步 collect 帽 30s**（首跑定标实录：uu_cp TCG spawn→exit ≈17s 慢而活、10s 帽误判 eof=false——EOF 实发而帽先弃、reap 30s 帽内干净退 0；修法 = collect 帽参数化三层穿透 `collect_cap`/`run_capture_fs_cap`/`run_capture_gifts_cap`，svcmgr `U1_EOF_CAP` 同口径）。链序排 fat 族后（①ls 依赖挂载卷）→ EFI 路无盘 fat park 挡断、结构性不打。
 
-x86_64 内核 ELF 保留原 `e_entry` 与 Xen/type 18 PVH note；独立 `PT_NOTE` 的 `BERRY\0` / `0x45464901` 描述 EFI64 诊断入口，描述符为小端 `u32 version`、`u32 reserved=0`、`u64 entry`。配对的验证盘使用 v3：`RDI/RSI` 为用户测试窗物理基址与长度，`RDX/RCX` 为只读 rootfs 物理基址与实际字节数；`R8/R9` 传可选 GOP 帧缓冲物理地址及打包的 stride/height/width。装载器要求精确版本，不读旧版本未定义的寄存器。装载器不得在缺失、重复或不支持版本时回退到 PVH。该地址仍需独立通过装载几何检查。入口要求调用方先退出固件启动服务并提供长模式及有效恒等映射；它切到内核栈，只检查数据与 BSS、写串口并停止，不重建内存映射或启动 Shell。
+x86_64 内核 ELF 保留原 `e_entry` 与 Xen/type 18 PVH note；独立 `PT_NOTE` 的 `BERRY\0` / `0x45464901` 描述 EFI64 诊断入口，描述符为小端 `u32 version`、`u32 reserved=0`、`u64 entry`。配对的验证盘使用 v3：`RDI/RSI` 为用户测试窗物理基址与长度，`RDX/RCX` 为只读 rootfs 物理基址与实际字节数；`R8/R9` 传可选 GOP 帧缓冲物理地址及打包的 stride/height/width。装载器要求精确版本，不读旧版本未定义的寄存器。装载器不得在缺失、重复或不支持版本时回退到 PVH。该地址仍需独立通过装载几何检查。入口要求调用方先退出固件启动服务并提供长模式及有效恒等映射；它切到内核栈，检查数据与 BSS 并接管页表和描述符表，随后运行固定的 CPL3 探针，返回内核后停机。该路径不启动产品 Shell。
 
 ## 3. A 线第一站（M-G1）：BerryBoot + 自举镜像
 
@@ -124,7 +124,11 @@ x86_64 内核 ELF 保留原 `e_entry` 与 Xen/type 18 PVH note；独立 `PT_NOTE
 
 **真实 x86 内核交接验证盘**：`just image-x86-kernel-probe` 另产 `out/berryos-x86-kernel-probe.img`，同卷装入现役 `berry-x86` ELF。给 OVMF 冒烟加 `--kernel-handoff`，要求同一次引导顺序出现 `X86 EFI kernel staged`、`X86 EFI EBS ok`、`X86 EFI kernel tables ok` 和内核自身的 `BERRY x86 EFI kernel ok`。入口先借用固件恒等映射并切到内核栈，再切换并读回内核自己的 CR3、GDT、IDT 和任务寄存器；当前保留固件页，不开启外部中断。内核接管后，从同卷 `ROOTFS.CPI`（Berry newc）独立保留的 supervisor-only 页中取唯一普通文件 `boot/x86-probe.elf`，以严格用户 ELF 视图校验单一 RX 段，再对拍固定探针段字节；实际入口来自 `e_entry`，并且必须为该段开头、位于代码页内部而非页底。固件仍以 2–4 MiB 为物理保留窗，但内核只向 CPL3 开放一个 4 KiB 只读可执行代码页和一个 4 KiB 可写不可执行栈页；其间不映射。进 CPL3 前读回生效页表、NXE 和内核写保护。归档仍为 supervisor-only；这不是通用进程地址空间。
 
-进入固定 ELF 时栈顶按 16 字节对齐，提供 `argc`、`argv`、`envp` 和仅含 `AT_PAGESZ`、`AT_ENTRY`、`AT_NULL` 的 auxv。首次进入 CPL3 前清零除 RSP 外的通用寄存器（含静态启动用的 RDX），使内核临时值不成为入口参数。用户探针在第一次系统调用前读寄存器，并检查栈槽与字符串，通过才从 CPL3 输出 `x86 entry registers and stack ok`，随后提供 `x86-probe> `。此局部契约不是通用 CRT、完整 auxv、TLS 或产品 `bsh` 启动 ABI。探针每行最多读取 32 字节，只解释 `help`、`echo`、`exit`。冒烟分别通过虚拟键盘和无 VGA 串口发送命令，核对帮助、随机 `echo`、未知命令、退出响应以及返回内核后的 IF=0 回执。它不开放通用命令执行、端口权限或用户指针，不是产品 Shell 或窗口控制台。
+进入固定 ELF 时 RSP 按 16 字节对齐，首栈提供 `argc`、`argv`、`envp` 和仅含 `AT_PAGESZ`、`AT_ENTRY`、`AT_NULL` 的 auxv。首次进入 CPL3 前清零除 RSP 外的通用寄存器（含静态启动用的 RDX）。探针在第一次系统调用前检查寄存器，再做 128 轮 `SYSCALL/SYSRET` 对拍。PVH 仍全程不用用户栈，直接走 DONE；仅 EFI 继续检查首栈槽、字符串和 auxv。
+
+**EFI 首栈 → SysV AMD64**：`probe_abi.S` 从未移动的 RSP 取 `argc`、`&argv[0]`、`&argv[argc+1]`（即 `envp`），分别放入 RDI、RSI、RDX。调用前 `RSP % 16 == 0`，`call` 压入返回地址后，汇编入口在编译器序言前核实 `RSP % 16 == 8`、原栈位置与 `argv`，保持该调用帧尾跳至 freestanding Rust `extern "C" probe_check`。函数另验 `argc=1`、两向量的位置与空指针结尾、首栈内两字符串地址和含 NUL 的 `berry-x86-probe`、`BERRY_CONSOLE=efi`。`ret` 后核对 RSP、RBX 计数 128 和 RAX 返回值 `0x414249`；任一失败走 `ud2`。验证盘独立静态链接单一 RX 段，无 TLS 或运行时重定位；打包前与内核独立编译的 `.usrprog`（含 Rust 函数）逐字节比较，内核装载时再对拍整个段。
+
+串口与 GOP 窗口都须依次出现 `x86 entry registers and stack ok`、`x86 sysv amd64 call ok`、`x86-probe> `。冒烟在两条完整回执后才发命令，分别通过虚拟键盘和无 VGA 串口核对帮助、随机 `echo`、未知命令、退出响应以及返回内核后的 `X86 EFI CPL3 ok n=128 irq=off`。x86_64 SysV 宿主可用 `rustc --edition 2021 --test arch/x86_64/src/probe_user.rs` 编译同桥切栈测试；宿主测试和静态对拍均不替代验证盘实靴。探针仍限每行 32 字节，仅解释 `help`、`echo`、`exit`，不扩展端口权限或向内核传递用户指针；本次调用不代表通用 CRT、完整 auxv、TLS 或产品 `bsh` 启动 ABI。
 
 **窗口输出验收**：验证盘只接受可线性写入的 32 位 GOP 模式。内核在切 CR3 前为 GOP 增加独立的 supervisor-only 映射；用户态仍只能经已有单字节诊断接口输出。`--kernel-handoff --screenshot window.ppm` 在关闭宿主串口输入后，经 QMP 送键给 q35 的 PS/2 键盘，并对拍虚拟显示设备中对应的探针响应。窗口探针仅接受小写字母、数字、空格和回车，使用轮询，不用 UEFI ConIn；`--kernel-handoff --no-vga` 独立回归无显卡串口路径。两者均不涵盖 VMware 或 VirtualBox 的窗口键盘、完整 `bsh` 或产品镜像验收。
 
