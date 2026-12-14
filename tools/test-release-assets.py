@@ -3,10 +3,17 @@
 import hashlib
 import json
 from pathlib import Path
+import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 
 from release_assets import EDITIONS, RECORD, digest, public_names, resolve, stage
+
+
+VERIFY = Path(__file__).with_name('verify-release-set.py')
+verify = runpy.run_path(str(VERIFY))['verify']
 
 
 class EditionTest(unittest.TestCase):
@@ -18,7 +25,8 @@ class EditionTest(unittest.TestCase):
         self.version = '0.2.1-beta.10'
         self.tag = 'v' + self.version
         record = json.dumps(dict(repository='miuiadmin/BerryOS', version=self.version,
-                                 ref='refs/tags/' + self.tag, event='push')).encode()
+                                 ref='refs/tags/' + self.tag, event='push', schema=1,
+                                 run_id='42', commit='a' * 40)).encode()
         for key, _, _, files in EDITIONS.values():
             directory = self.root / ('bundle-' + key)
             directory.mkdir()
@@ -46,6 +54,55 @@ class EditionTest(unittest.TestCase):
             self.assertEqual(lines, [digest(self.dest / f) + '  ' + f for f in names.values()])
         with self.assertRaises(ValueError):
             stage(self.root, self.dest, self.tag)
+
+    def test_real_consumer_cli(self):
+        stage(self.root, self.dest, self.tag)
+        command = [sys.executable, '-B', VERIFY, self.dest, '--tag', self.tag,
+                   '--commit', 'a' * 40, '--run-id', '42']
+        result = json.loads(subprocess.check_output(command))
+        self.assertEqual(result['images'], {p.name: digest(p) for p in self.dest.glob('*.img')})
+        (self.dest / 'unrelated.vdi').touch()
+        failure = subprocess.run(command, capture_output=True)
+        self.assertEqual((failure.returncode, failure.stdout), (1, b''))
+
+    def test_expected_identity_is_not_self_asserted(self):
+        stage(self.root, self.dest, self.tag)
+        for tag, sha, run in [(self.tag, 'b' * 40, '42'), (self.tag, 'a' * 40, '43'),
+                              ('v1.0.0', 'a' * 40, '42'), ('v0.2.1-beta.9', 'a' * 40, '42')]:
+            with self.subTest(tag=tag, sha=sha, run=run), self.assertRaises(ValueError):
+                verify(self.dest, tag, sha, run)
+
+    def test_edition_members_cannot_be_exchanged_or_omitted(self):
+        stage(self.root, self.dest, self.tag)
+        for variant in EDITIONS:
+            names, sums = public_names(variant, self.version)
+            path = self.dest / sums
+            original = path.read_text()
+            lines = original.splitlines(keepends=True)
+            for bad in (lines[:-1], lines + lines[:1], [lines[0].replace('  ', '  ../')] + lines[1:],
+                        lines[:-1] + [('0' * 64) + '  build-record.json\n']):
+                path.write_text(''.join(bad))
+                with self.assertRaises(ValueError):
+                    verify(self.dest, self.tag, 'a' * 40, '42')
+            path.write_text(original)
+            disk = self.dest / next(n for n in names.values() if n.endswith('.img'))
+            data = disk.read_bytes()
+            disk.write_bytes(b'wrong')
+            with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+                verify(self.dest, self.tag, 'a' * 40, '42')
+            disk.write_bytes(data)
+
+    def test_reject_symlink_even_if_content_matches(self):
+        stage(self.root, self.dest, self.tag)
+        disk = next(self.dest.glob('*.img'))
+        other = self.root / 'copy'
+        disk.rename(other)
+        try:
+            disk.symlink_to(other)
+        except OSError as error:
+            self.skipTest(str(error))
+        with self.assertRaisesRegex(ValueError, 'regular file'):
+            verify(self.dest, self.tag, 'a' * 40, '42')
 
     def test_reject_corrupt_disk(self):
         (self.root / 'bundle-shell/berryos-shell.img').write_bytes(b'changed')
