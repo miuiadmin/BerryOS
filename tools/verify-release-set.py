@@ -9,14 +9,17 @@ import sys
 from release_assets import EDITIONS, RECORD, digest, public_names, regular
 
 
-def verify(directory, tag, commit, run_id):
+def verify(directory, tag, commit, run_id, *, edition=None):
     if not re.fullmatch(r'v0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-beta\.[1-9][0-9]*', tag):
         raise ValueError('expected a v0.x.y-beta.N tag')
     if not re.fullmatch(r'[0-9a-f]{40}', commit) or not re.fullmatch(r'[1-9][0-9]*', run_id):
         raise ValueError('expected a full commit and decimal tag run ID')
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError('expected a release directory')
-    bundles = {v: public_names(v, tag[1:]) for v in EDITIONS}
+    if edition is not None and edition not in EDITIONS:
+        raise ValueError('unknown edition')
+    variants = EDITIONS if edition is None else (edition,)
+    bundles = {v: public_names(v, tag[1:]) for v in variants}
     expected = {name for names, sums in bundles.values() for name in (*names.values(), sums)}
     if {p.name for p in directory.iterdir()} != expected:
         raise ValueError('missing, mixed or unexpected release assets')
@@ -46,7 +49,8 @@ def verify(directory, tag, commit, run_id):
                 raise ValueError(f'checksum mismatch: {name}')
         if remaining:
             raise ValueError(f'incomplete checksum list: {sums}')
-    return {'schema': 'berry.release-set.v1', 'tag': tag, 'commit': commit, 'run_id': run_id,
+    schema = 'berry.release-set.v1' if edition is None else 'berry.release-edition.v1'
+    return {'schema': schema, 'tag': tag, 'commit': commit, 'run_id': run_id,
             'images': {name: h for name, h in hashes.items() if name.endswith('.img')}}
 
 

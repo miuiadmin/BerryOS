@@ -55,6 +55,63 @@ class EditionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             stage(self.root, self.dest, self.tag)
 
+    def test_individual_edition_does_not_downgrade_complete_set(self):
+        stage(self.root, self.dest, self.tag)
+        for key in EDITIONS:
+            names, sums = public_names(key, self.version)
+            folder = self.root / key
+            folder.mkdir()
+            for f in [*names.values(), sums]:
+                (folder / f).write_bytes((self.dest / f).read_bytes())
+            result = verify(folder, self.tag, 'a' * 40, '42', edition=key)
+            self.assertEqual(result['schema'], 'berry.release-edition.v1')
+            self.assertEqual(len(result['images']), 1)
+            with self.assertRaises(ValueError):
+                verify(folder, self.tag, 'a' * 40, '42')
+            with self.assertRaises(ValueError):
+                verify(self.dest, self.tag, 'a' * 40, '42', edition=key)
+
+    def test_download_without_network(self):
+        import io
+        import download_edition as dl
+        from unittest.mock import patch
+        stage(self.root, self.dest, self.tag)
+        files = {p.name: p.read_bytes() for p in self.dest.iterdir()}
+        release = dict(tag_name=self.tag, draft=False, assets=[
+            dict(name=n, size=len(data), digest='sha256:' + hashlib.sha256(data).hexdigest(),
+                 state='uploaded', browser_download_url=dl.DOWNLOAD + self.tag + '/' + n)
+            for n, data in files.items()])
+        run = dict(id=42, repository={'full_name': dl.REPO}, status='completed', conclusion='success',
+                   head_branch=self.tag, head_sha='a' * 40, event='push', path='.github/workflows/release.yml')
+        endpoints = {'/releases/tags/' + self.tag: release, '/commits/' + self.tag: {'sha': 'a' * 40},
+                     '/actions/runs/42': run}
+        out = self.root / 'downloads'
+        def get(url):
+            return io.BytesIO(files[url.rsplit('/', 1)[-1]])
+        with patch.object(dl, 'api', side_effect=endpoints.__getitem__), patch.object(dl, 'get', side_effect=get), \
+                patch.object(dl, 'inspect') as inspect_disk:
+            run['conclusion'] = 'failure'
+            with self.assertRaisesRegex(ValueError, 'workflow'):
+                dl.download('diagnostics', self.tag, out)
+            run['conclusion'] = 'success'
+            names, sums = public_names('diagnostic', self.version)
+            img = next(n for n in names.values() if n.endswith('.img'))
+            original = files[img]
+            for bad in (original[:-1], original + b'!', b'!' * len(original)):
+                files[img] = bad
+                with self.assertRaises(ValueError):
+                    dl.download('diagnostics', self.tag, out)
+                self.assertEqual(list(out.iterdir()), [])
+            files[img] = original
+            path = dl.download('diagnostics', self.tag, out)
+            inspect_disk.assert_called_once()
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual({p.name for p in path.parent.iterdir()}, {*names.values(), sums})
+            with self.assertRaisesRegex(ValueError, 'already exists'):
+                dl.download('diagnostics', self.tag, out)
+            with self.assertRaisesRegex(ValueError, 'tag'):
+                dl.download('diagnostics', '../bad', out)
+
     def test_real_consumer_cli(self):
         stage(self.root, self.dest, self.tag)
         command = [sys.executable, '-B', VERIFY, self.dest, '--tag', self.tag,
