@@ -148,5 +148,42 @@ class EditionTest(unittest.TestCase):
             self.assertFalse(self.dest.exists())
 
 
+class LocalEditionTest(unittest.TestCase):
+    def test_architecture_and_version_are_from_download(self):
+        from imgledger import LedgerError
+        from local_editions import export_identity, image_name
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            for variant, (_, _, arch, _) in EDITIONS.items():
+                path = Path(tmp) / image_name(variant, '0.2.1-beta.10')
+                path.touch()
+                with patch('local_editions.inspect') as check:
+                    self.assertEqual(export_identity(path, '1.2.3'), (path.stem, arch))
+                    check.assert_called_once_with(path, variant, '0.2.1-beta.10')
+                with self.assertRaises((ValueError, LedgerError)):
+                    export_identity(path, '1.2.3')
+
+    def test_unknown_disks_do_not_inherit_arm_templates(self):
+        from local_editions import export_identity
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'custom.img'
+            path.touch()
+            self.assertEqual(export_identity(path, '1.2.3'), ('custom', 'unknown'))
+
+    def test_no_overwrite_or_partial_output(self):
+        from local_editions import stage_local
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / 'images'
+            with self.assertRaises(ValueError):
+                stage_local(root, dest, '1.0.0')
+            self.assertFalse(dest.exists())
+            dest.mkdir()
+            (dest / 'keep.img').write_bytes(b'keep')
+            with self.assertRaisesRegex(ValueError, 'already exists'):
+                stage_local(root, dest, '1.0.0')
+            self.assertEqual((dest / 'keep.img').read_bytes(), b'keep')
+
+
 if __name__ == '__main__':
     unittest.main()

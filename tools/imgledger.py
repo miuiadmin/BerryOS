@@ -148,6 +148,18 @@ def fat_files(image: Path, want: tuple[str, ...]) -> dict[str, bytes]:
     part_sectors = int.from_bytes(data[458:462], "little")
     if gpt:
         vol, part_sectors = _gpt_esp(data)
+    return _volume_files(image, data, want, vol, part_sectors, gpt)
+
+
+def unpartitioned_files(image: Path, want: tuple[str, ...]) -> dict[str, bytes]:
+    """Read the separate EFI diagnostics FAT volume; never fall back on bad GPT."""
+    data = image.read_bytes()
+    if len(data) % 512:
+        raise LedgerError(f"incomplete diagnostic disk: {image}")
+    return _volume_files(image, data, want, 0, len(data) // 512, False)
+
+
+def _volume_files(image, data, want, vol, part_sectors, gpt):
     if len(data) < vol + 512 or data[vol + 510:vol + 512] != b"\x55\xaa":
         raise LedgerError(f"分区首扇区无 FAT 引导签章：{image}")
 

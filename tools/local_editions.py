@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Name local editions using the public contract. No VM-specific guest builds."""
+import argparse
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import tomllib
+
+from image_arch import efi_machine, elf_machine, verify_image_arch
+from imgledger import LedgerError, fat_files, unpartitioned_files
+from mkapp import Reject, _cpio_entries_typed
+from release_assets import EDITIONS, digest, public_names, regular
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCES = {
+    'full': 'gpt/berryos.img', 'shell': 'gpt/berryos-shell.img',
+    'preview': 'berryos-x86_64-shell-preview.img', 'diagnostic': 'berrydump-x86_64.img',
+}
+
+
+def image_name(variant, version):
+    names, _ = public_names(variant, version)
+    return next(f for f in names.values() if f.endswith('.img'))
+
+
+def inspect(path, variant, version):
+    regular(path)
+    if variant in ('full', 'shell'):
+        verify_image_arch(path, 'aarch64', variant)
+        files = fat_files(path, ('/EFI/BOOT/BOOTAA64.EFI', '/KERNEL.ELF', '/INITRD.BIN'))
+        if version and (version.encode() not in files['/KERNEL.ELF'] or
+                        b'|v' + version.encode() + b'\0' not in files['/INITRD.BIN']):
+            raise ValueError(f'{path}: stale kernel or rootfs; rebuild both ARM64 editions')
+        if variant == 'full':
+            entries = {n for n, mode, _ in _cpio_entries_typed(files['/INITRD.BIN']) if mode & 0o111}
+            if not {b'bin/berry-launcher', b'bin/guifbd', b'bin/gui-wmd'} <= entries:
+                raise ValueError(f'{path}: missing desktop programs')
+        return files
+    efi = '/EFI/BOOT/BOOTX64.EFI'
+    if variant == 'diagnostic':
+        files = unpartitioned_files(path, (efi, '/VOLPROOF.TXT'))
+        if files['/VOLPROOF.TXT'] != b'BerryOS x86 EFI volume v1\n':
+            raise ValueError('wrong diagnostic volume')
+    elif variant == 'preview':
+        files = fat_files(path, (efi, '/KERNEL.ELF', '/ROOTFS.CPI'))
+        elf_machine(files['/KERNEL.ELF'], 62, '/KERNEL.ELF')
+        entries = {n: body for n, _, body in _cpio_entries_typed(files['/ROOTFS.CPI'])}
+        elf_machine(entries.get(b'bin/mini', b''), 62, 'bin/mini')
+        if version and entries.get(b'etc/version', b'').strip() != version.encode():
+            raise ValueError('stale Core Preview version')
+    else:
+        raise ValueError('unknown edition')
+    efi_machine(files[efi], 0x8664, efi)
+    return files
+
+
+def stage_local(source, output, version):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if output.exists() or output.is_symlink():
+        raise ValueError(f'{output} already exists; choose a fresh output directory')
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        dest = Path(tmp) / 'images'
+        dest.mkdir()
+        lines = []
+        for variant, rel in SOURCES.items():
+            src = regular(source / rel)
+            dst = dest / image_name(variant, version)
+            shutil.copyfile(src, dst)
+            files = inspect(dst, variant, version)
+            if variant == 'full':
+                full = files
+            if variant == 'shell' and (files['/INITRD.BIN'] == full['/INITRD.BIN'] or any(
+                    files[n] != full[n] for n in ('/EFI/BOOT/BOOTAA64.EFI', '/KERNEL.ELF'))):
+                raise ValueError('Desktop and Core must share EFI and kernel, not the rootfs')
+            sha = digest(dst)
+            if digest(src) != sha:
+                raise ValueError('raw source changed while staging')
+            lines.append(f'{sha}  {dst.name}\n')
+        (dest / 'SHA256SUMS.txt').write_text(''.join(lines), encoding='ascii')
+        dest.rename(output)
+    print('Local builds, not GitHub release assets:', output)
+    print(''.join(lines), end='')
+
+
+def export_identity(path, version):
+    """Keep a downloaded version; never infer its version from our checkout."""
+    regular(path)
+    for variant, (_, edition, arch, _) in EDITIONS.items():
+        match = re.fullmatch(r'berryos-(.+)-' + re.escape(edition + '-' + arch) + r'\.img', path.name)
+        if match:
+            requested = match[1]
+            name = image_name(variant, requested)
+            inspect(path, variant, requested)
+            return name[:-4], arch
+        if path.resolve() == (ROOT / 'out' / SOURCES[variant]).resolve():
+            inspect(path, variant, version)
+            return image_name(variant, version)[:-4], arch
+    # User-supplied names and legacy disks retain their own basename. Do not
+    # guess a guest ISA for VM templates or attach a guessed release number.
+    return path.stem, 'unknown'
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--output', type=Path)
+    mode.add_argument('--identify', type=Path)
+    args = parser.parse_args()
+    version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
+    try:
+        if args.identify:
+            name, arch = export_identity(args.identify, version)
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', name):
+                raise ValueError('invalid image filename')
+            print(name, arch)
+        else:
+            stage_local(ROOT / 'out', args.output, version)
+    except (OSError, ValueError, LedgerError, Reject) as exc:
+        parser.exit(1, f'edition images: {exc}\n')

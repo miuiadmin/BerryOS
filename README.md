@@ -36,6 +36,8 @@ At its core is **Meihe (莓核)**. Scheduling, memory, IPC, and capability enfor
 
 **Verify downloads:** fetch every file sharing your image's stem, including its `.sha256`, plus the common `build-record.json`. In a fresh directory run `shasum -a 256 -c <stem>.sha256` or `sha256sum -c <stem>.sha256` on Linux. Keep each release in a separate directory.
 
+**Build locally:** `just images` builds all four editions into `out/editions/local/`, including `SHA256SUMS.txt`. Use `just images out/editions/second` for a fresh destination. The full matrix needs both guest toolchains. Local builds are not GitHub assets. `just export-vm-images core` (also `desktop`, `core-preview`, `diagnostics`) or `just export-vm-images <disk.img>` creates VDI, VMDK and QCOW2 files in `out/vm/` with the edition name. Existing disks are never replaced. Use `just export-vm-images core '' out/second` for a different directory. Verify conversions with `qemu-img compare`; conversion does not prove boot compatibility.
+
 **Older releases and local builds:** beta.9 and earlier retain their published names. `just image-gpt` still produces `out/gpt/berryos.img` (Desktop) and `out/gpt/berryos-shell.img` (Core). Both share the same EFI loader and kernel. The root filesystem selects startup. Build paths, CI artifact keys and `etc/berry-variant` remain internal interfaces.
 
 ARM64 desktop and console boots were tested on specific VirtualBox 7.2.22 and Parallels Desktop 27 profiles. See the [beta.9 notes](https://github.com/miuiadmin/BerryOS/releases/tag/v0.2.1-beta.9) for VirtualBox USB Tablet support. If required, use `just export-vm-images <disk.img>` to convert to VDI or VMDK locally. Conversion does not change the guest CPU architecture. VMware guest boot has not been verified.

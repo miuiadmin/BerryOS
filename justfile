@@ -3267,13 +3267,13 @@ smoke-gpt: image-gpt
     SMOKE_CLI_LEGS=cli-efi,cli-nogfx {{BASH}} tools/smoke-cli.sh "{{KERNEL}}" "{{BOOT_EFI}}" "{{BOOT_DIR}}/hello.txt" "{{AAVMF_CODE}}" out/gpt/berryos-shell.img
     {{BASH}} tools/smoke-image.sh out/gpt/berryos.img "{{AAVMF_CODE}}" "{{AAVMF_VARS}}"
 
-# 多平台镜像导出：把整盘镜像（缺省纯 shell 的 berryos-cli.img）转成
-# VMware（vmdk + vmx）/VirtualBox（ovf + vdi 复用 vmdk）/QEMU（qcow2）
-# 三家可直接消费的形态，附 SHA256SUMS。转换零语义漂移（转回 raw 逐字节
-# 等，自检腿已证）；.vmx/.ovf 为引导性模板——VMware/VirtualBox 的设备面
-# 与 QEMU virt 不同，内核设备适配在路线图上（见 README 支持层级表）。
-export-vm-images image="out/berryos-cli.img" name="berryos-shell":
-    {{BASH}} tools/export_vm_images.sh "{{image}}" "out/vm" "{{name}}"
+# Build Desktop, Core, Core Preview and Diagnostics under one fresh directory.
+images output="out/editions/local": image-gpt image-x86-shell image-berrydump-x86
+    python3 tools/local_editions.py --output {{quote(output)}}
+
+# Export disk containers under the source edition name. No guest-specific OS builds.
+export-vm-images image="core" name="" output="out/vm":
+    {{BASH}} tools/export_vm_images.sh {{quote(image)}} {{quote(output)}} {{quote(name)}}
 
 # v4 设备分级 P0-2：产品配方单口（三层解析 → resolved-plan.json）。
 # products/<id>/product.toml × profiles/t<N>.toml × boards/<板>/board.toml

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # export_vm_images.sh —— 发布镜像多平台格式导出（raw → vmdk/vdi/qcow2 + VM 模板）
 #
-# 目标：一次构建的整盘镜像（MBR + FAT16 + EFI 四件套）无损转成三类虚拟机磁盘
-# 格式，并附可直接导入的 VM 描述文件：
+# 目标：一次构建的整盘镜像（GPT 或 FAT 卷）无损转成三类虚拟机磁盘
+# 格式。仅已识别的 ARM64 原盘附带历史参考模板，不作为实靴证明：
 #
 #   <name>.vmdk   VMware（Fusion/Workstation）磁盘——monolithicSparse，单文件
 #   <name>.vdi    VirtualBox 磁盘（动态映像）
@@ -43,19 +43,20 @@ check_format() {
   # $1 文件 $2 期望格式 $3 期望虚拟容量字节
   local f=$1 want=$2 want_bytes=$3
   [ -f "$f" ] || { echo "export: FAIL——缺文件 $f" >&2; return 1; }
-  local got
+  local got magic
   got=$(qemu-img info --output=json "$f" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["format"], d["virtual-size"])') || { echo "export: FAIL——qemu-img info $f 解析失败" >&2; return 1; }
   case "$got" in
     "$want $want_bytes") ;;
     *) echo "export: FAIL——$f 面为「${got}」，期望「$want ${want_bytes}」" >&2; return 1 ;;
   esac
   qemu-img check -q "$f" || { echo "export: FAIL——qemu-img check $f 未过" >&2; return 1; }
+  magic=$(head -c4 "$f") || return 1
   case "$want" in
-    vmdk) head -c4 "$f" | grep -q 'KDMV' || { echo "export: FAIL——$f 缺 VMDK 魔数" >&2; return 1; } ;;
-    vdi)  head -c4 "$f" | grep -q '<<< ' || { echo "export: FAIL——$f 缺 VDI 魔数" >&2; return 1; } ;;
-    qcow2) head -c4 "$f" | grep -q 'QFI' || { echo "export: FAIL——$f 缺 qcow2 魔数" >&2; return 1; } ;;
+    vmdk) [[ $magic == KDMV ]] || { echo "export: FAIL——$f 缺 VMDK 魔数" >&2; return 1; } ;;
+    vdi)  [[ $magic == '<<< ' ]] || { echo "export: FAIL——$f 缺 VDI 魔数" >&2; return 1; } ;;
+    qcow2) [[ $magic == QFI* ]] || { echo "export: FAIL——$f 缺 qcow2 魔数" >&2; return 1; } ;;
   esac
-  echo "export: $${f}（${want}，$want_bytes 字节虚拟容量）PASS"
+  echo "export: ${f}（${want}，$want_bytes 字节虚拟容量）PASS"
 }
 
 # ---------- VM 模板 ----------
@@ -154,10 +155,10 @@ EOF
 
 # ---------- 主导出流程 ----------
 do_export() {
-  local src=$1 out=$2 name=${3:-berryos}
+  local src=$1 out=$2 name=$3 arch=$4
   [ -f "$src" ] || { echo "export: FAIL——源镜像不存在：${src}" >&2; return 1; }
   mkdir -p "$out"
-  local bytes vmdk vdi qcow2 vmx ovf mf
+  local bytes vmdk vdi qcow2 vmx ovf fmt
   bytes=$(wc -c < "$src" | tr -d '[:space:]')
   vmdk="$out/$name.vmdk"; vdi="$out/$name.vdi"; qcow2="$out/$name.qcow2"
   vmx="$out/$name.vmx"; ovf="$out/$name.ovf"
@@ -171,9 +172,17 @@ do_export() {
   # QCOW2：QEMU 分发映像（压缩）。
   qemu-img convert -f raw -O qcow2 -c "$src" "$qcow2"
   check_format "$qcow2" qcow2 "$bytes"
-  # VM 模板（同目录引用）。
+  for fmt in vmdk vdi qcow2; do
+    qemu-img compare -q -f raw -F "$fmt" "$src" "$out/$name.$fmt" || return 1
+  done
+  if [ "$arch" != arm64 ]; then
+    (cd "$out" && shasum -a 256 "$name.vmdk" "$name.vdi" "$name.qcow2" > "$name-vm-SHA256SUMS.txt")
+    echo "export: 全部完成——$out/$name.{vmdk,vdi,qcow2} (disk only)"
+    return 0
+  fi
+  # ARM64 reference templates only; do not emit these for x86 or unknown disks.
   emit_vmx "$vmx" "$name.vmdk" "$name-serial.log" "BerryOS ($name)"
-  emit_ovf "$ovf" "$name" "$vmdk" "$bytes" "$(wc -c < "$vmdk" | tr -d '[:space:]')"
+  (cd "$out" && emit_ovf "$name.ovf" "$name" "$name.vmdk" "$bytes" "$(wc -c < "$name.vmdk" | tr -d '[:space:]')")
   python3 - "$vmx" "$ovf" <<'PYX' || return 1
 import sys, xml.etree.ElementTree as ET
 vmx, ovf = sys.argv[1], sys.argv[2]
@@ -192,7 +201,7 @@ print(f'export: VM 模板核验 PASS（vmx 键面 + ovf 结构）')
 PYX
   # 汇总摘要。
   (cd "$out" && shasum -a 256 "$name.vmdk" "$name.vdi" "$name.qcow2" "$name.vmx" "$name.ovf" "$name.mf" > "$name-vm-SHA256SUMS.txt")
-  echo "export: 全部完成——$out/$name-{vmdk,vdi,qcow2,vmx,ovf,mf,vm-SHA256SUMS.txt}"
+  echo "export: 全部完成——$name (ARM64 templates are illustrative only)"
 }
 
 # ---------- 自检（零网络、合成小盘端到端） ----------
@@ -200,14 +209,11 @@ selftest() {
   for bin in qemu-img python3 shasum; do
     command -v "$bin" >/dev/null 2>&1 || {
       echo "export selftest: FAIL——环境缺 ${bin}（诊断：PATH=${PATH}）" >&2
-      ls /home/linuxbrew/.linuxbrew/bin 2>/dev/null | grep -c qemu >&2 || true
-      ls /home/linuxbrew/.linuxbrew/Cellar/qemu/*/bin 2>/dev/null | head -8 >&2 || true
       exit 1
     }
   done
-  local SELF_T
   SELF_T=$(mktemp -d "${TMPDIR:-/tmp}/berryos-export-selftest.XXXXXX")
-  trap 'rc=$?; if [ -n "${SELF_T:-}" ] && [ -f "${SELF_T}/export.log" ] && [ "$rc" -ne 0 ]; then echo "---- export.log（失败现场）----" >&2; cat "${SELF_T}/export.log" >&2; fi; rm -rf "${SELF_T:-}"' EXIT
+  trap 'rm -rf -- "${SELF_T:?}"' EXIT
   # 合成源盘：1MiB，MBR 签名 + 尾部特征字节（转换必须原样带到每种格式）。
   python3 - "$SELF_T/src.img" <<'PYM'
 import sys
@@ -217,7 +223,7 @@ data[510:512] = b'\x55\xaa'
 data[4096:4100] = b'BRYS'
 open(p, 'wb').write(bytes(data))
 PYM
-  if ! do_export "$SELF_T/src.img" "$SELF_T/out" selftest-disk > "$SELF_T/export.log" 2>&1; then
+  if ! do_export "$SELF_T/src.img" "$SELF_T/out" selftest-disk arm64 > "$SELF_T/export.log" 2>&1; then
     echo "---- export.log（失败现场）----" >&2
     cat "$SELF_T/export.log" >&2
     exit 1
@@ -236,6 +242,31 @@ case "${1:-}" in
   --selftest) selftest ;;
   *)
     [ $# -ge 2 ] && [ $# -le 3 ] || { echo "用法: $0 <源镜像> <输出目录> [名称]（或 --selftest）" >&2; exit 2; }
-    do_export "$1" "$2" "${3:-}"
+    case "$1" in
+      desktop) src=out/gpt/berryos.img ;;
+      core) src=out/gpt/berryos-shell.img ;;
+      core-preview) src=out/berryos-x86_64-shell-preview.img ;;
+      diagnostics) src=out/berrydump-x86_64.img ;;
+      *) src=$1 ;;
+    esac
+    case "$src" in -*) src="./$src" ;; esac
+    identity=$(python3 "$(dirname "$SELF")/local_editions.py" --identify "$src")
+    read -r stem arch <<< "$identity"
+    name=${3:-$stem}
+    [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo 'export: invalid output name' >&2; exit 2; }
+    mkdir -p -- "$2"
+    out=$(cd -- "$2" && pwd -P)
+    scratch=$(mktemp -d "$out/.export.XXXXXXXX")
+    trap 'rm -rf -- "$scratch"' EXIT
+    do_export "$src" "$scratch" "$name" "$arch"
+    for f in "$scratch"/*; do
+      target="$out/${f##*/}"
+      if [[ -e $target || -L $target ]]; then
+        echo "export: refusing to replace $target; choose another output directory" >&2
+        exit 1
+      fi
+    done
+    for f in "$scratch"/*; do ln "$f" "$out/${f##*/}"; done
+    echo "export: $out/$name.{vmdk,vdi,qcow2}"
     ;;
 esac
