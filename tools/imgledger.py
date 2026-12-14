@@ -128,7 +128,16 @@ def _gpt_esp(data: bytes) -> tuple[int, int]:
 
 def fat_files(image: Path, want: tuple[str, ...]) -> dict[str, bytes]:
     """只读镜像里的 FAT 卷，取 `want` 各路径的文件字节；读不出抛 LedgerError。"""
-    data = image.read_bytes()
+    # Data-disk witnesses may use a sparse 2 GiB profile. Map only large
+    # regular test images; keep the original snapshot semantics for releases.
+    if image.is_file() and image.stat().st_size > 256 * 1024**2:
+        import mmap
+        with image.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return _disk_files(image, want, data)
+    return _disk_files(image, want, image.read_bytes())
+
+
+def _disk_files(image, want, data):
     if len(data) < 1024 or data[510:512] != b"\x55\xaa":
         raise LedgerError(f"镜像无 MBR 签章：{image}")
     ptype = data[450]

@@ -19,6 +19,9 @@ const desktopArt=`<div class="art"><svg width="192" height="125" viewBox="0 0 19
 const screen='@@SCREEN@@';
 const version=cfg.tag.match(/^v0\.(\d+)\.(\d+)-beta\.(\d+)$/);
 if(version && (+version[1]>2 || (+version[1]===2 && (+version[2]>1 || (+version[2]===1 && +version[3]>=11))))){
+ if(+version[1]>2 || +version[2]>1 || +version[3]>=12){
+  el('sata-info').append(' 数据分区可选 16–2047 MiB，整盘最大 2 GiB。旧版可直接使用或离线复制到新盘。');
+ }
  el('sata-info').hidden=false;el('sata-doc').href=base+'/blob/'+cfg.commit+'/README.zh-CN.md';
 }
 el('release').textContent=cfg.tag+' · 预发行 ↗';el('release').href=base+'/releases/tag/'+cfg.tag;

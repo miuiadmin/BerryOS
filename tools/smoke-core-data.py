@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import select
@@ -12,6 +13,14 @@ import time
 
 from core_data import command, create, firmware, sha, validate
 from imgledger import fat_files, LedgerError
+
+
+def command_echo(raw, cmd):
+    # The kernel can log between two echoed input bytes. Match only the
+    # documented scheduler lines here, never normalize the guest replies.
+    raw = raw.replace(b'\r', b'')
+    clean = re.sub(rb'intent: (?:hop(?: budget)?|chain budget) cap \((?:send|recv)\)\n', b'', raw)
+    return cmd.encode('ascii') in clean.splitlines()
 
 
 def cold_boot(image, data, code, log, tests):
@@ -43,7 +52,7 @@ def cold_boot(image, data, code, log, tests):
                         raise ValueError(f'{log}: no verified block device')
                     if data is None and b'BLKD ok n=512' in lines:
                         raise ValueError(f'{log}: unexpected block device')
-                elif cmd.encode() not in lines:
+                elif not command_echo(bytes(buf), cmd):
                     raise ValueError(f'{log}: command echo mismatch for {cmd}')
                 for item in expected:
                     if item.encode() not in lines:
@@ -66,11 +75,11 @@ def cold_boot(image, data, code, log, tests):
     print('PASS', log.name, flush=True)
 
 
-def smoke(image, code, folder):
+def smoke(image, code, folder, mib=16):
     folder.mkdir(parents=True, exist_ok=False)
     initial = sha(image)
     data = folder / 'core-data.img'
-    create(data)
+    create(data, mib=mib)
     first, second = [secrets.token_hex(8) for _ in range(2)]
     missing = ['bsh: cat: NOTE.TXT: not found']
     cases = [
@@ -113,5 +122,6 @@ if __name__ == '__main__':
     parser.add_argument('image', type=Path)
     parser.add_argument('--code', type=Path)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--size-mib', type=int, default=16)
     args = parser.parse_args()
-    smoke(args.image, firmware(args.code), args.output)
+    smoke(args.image, firmware(args.code), args.output, args.size_mib)

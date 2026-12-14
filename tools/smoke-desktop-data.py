@@ -94,13 +94,13 @@ def boot(image, data, code, folder, change=False):
                 evidence={f.name: sha(f) for f in sorted(folder.iterdir())})
 
 
-def smoke(image, code, folder):
+def smoke(image, code, folder, mib=16):
     folder = folder.resolve()
     folder.mkdir(parents=True, exist_ok=False)
     original = sha(image)
     a, b = folder / 'personal.img', folder / 'clean.img'
-    create(a, desktop=True)
-    create(b, desktop=True)
+    create(a, desktop=True, mib=mib)
+    create(b, desktop=True, mib=mib)
     change = boot(image, a, code, folder / '01-change', True)
     restored = boot(image, a, code, folder / '02-restore')
     prior = sha(a)
@@ -132,5 +132,6 @@ if __name__ == '__main__':
     cli.add_argument('image', type=Path)
     cli.add_argument('--output', required=True, type=Path)
     cli.add_argument('--code', type=Path)
+    cli.add_argument('--size-mib', type=int, default=16)
     args = cli.parse_args()
-    smoke(args.image, firmware(args.code), args.output)
+    smoke(args.image, firmware(args.code), args.output, args.size_mib)

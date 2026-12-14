@@ -105,8 +105,9 @@ def boot(args, image, source, label, commands=(), clicks=()):
     if source:
         run('qemu-img', 'convert', '-f', 'vdi', '-O', 'raw', data, after)
         data.unlink()
-        if source.read_bytes()[:OFFSET+512] != after.read_bytes()[:OFFSET+512]:
-            raise ValueError('MBR, reserved area or BPB changed')
+        with source.open('rb') as old, after.open('rb') as new:
+            if old.read(OFFSET + 512) != new.read(OFFSET + 512):
+                raise ValueError('MBR, reserved area or BPB changed')
     result = dict(machine=ident, runtime=run(args.vbox, '--version'), serial=False,
                   os_sha256=initial, os_equal_after=True, input_data_sha256=before,
                   output_data_sha256=sha(after) if source else None,
@@ -133,8 +134,8 @@ def smoke(args):
     args.output.mkdir(parents=True, mode=0o700)
     root = args.output
     core, desktop = root / 'core.img', root / 'desktop.img'
-    create(core)
-    create(desktop, desktop=True)
+    create(core, mib=args.size_mib)
+    create(desktop, desktop=True, mib=args.size_mib)
     if args.tablet:
         inspect(args.image, 'full', None)
         settings = [('settings', 469, 468)]
@@ -174,7 +175,7 @@ def smoke(args):
         d = one('reopen', c, 'cat NOTE.TXT')
         check_note(d, None)
         bad = root / 'bad.img'
-        shutil.copyfile(core, bad)
+        create(bad, mib=args.size_mib)
         with bad.open('r+b') as stream:
             stream.seek(OFFSET + 512 + 30)
             stream.write(b'\x01')
@@ -194,4 +195,5 @@ if __name__ == '__main__':
     cli.add_argument('--vbox', default='VBoxManage')
     cli.add_argument('--output', type=Path, required=True)
     cli.add_argument('--boot-seconds', type=int, default=12)
+    cli.add_argument('--size-mib', type=int, default=16)
     smoke(cli.parse_args())
