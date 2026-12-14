@@ -2,16 +2,16 @@
 //! firmware calls, or polling of a virtual GPU after ExitBootServices.
 use alloc::{vec, vec::Vec};
 use berry_fbcon::font::{glyph, GLYPH_H, GLYPH_W};
-use berry_hal_aarch64::{ALT_GOP_BASE, ALT_GOP_LEN, KERNEL_VA_BASE};
+use berry_hal_aarch64::{gop_base, ALT_GOP_LEN, KERNEL_VA_BASE};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // Published once before scheduling; only the console task may take the surface.
 static MODE: AtomicU64 = AtomicU64::new(0);
 
-pub fn configure(gop: crate::handoff::GopInfo) {
+pub fn usable(gop: &crate::handoff::GopInfo) -> bool {
     let (w, h, stride) = (gop.width as u64, gop.height as u64, gop.stride as u64);
     if !berry_hal_aarch64::alt_board()
-        || gop.fb_pa != ALT_GOP_BASE as u64
+        || gop.fb_pa != gop_base() as u64
         || gop.format > 1
         || !(320..=4096).contains(&w)
         || !(192..=2160).contains(&h)
@@ -20,8 +20,14 @@ pub fn configure(gop: crate::handoff::GopInfo) {
         || stride > 0xffff
         || stride * h > ALT_GOP_LEN as u64
     {
-        return;
+        return false;
     }
+    true
+}
+
+pub fn configure(gop: crate::handoff::GopInfo) {
+    if !usable(&gop) { return; }
+    let (w, h, stride) = (gop.width as u64, gop.height as u64, gop.stride as u64);
     MODE.store(w | (h << 16) | (stride << 32), Ordering::Release);
 }
 
@@ -60,7 +66,7 @@ impl Mirror {
 
     fn pixel(&self, x: usize, y: usize, color: u32) {
         debug_assert!(x < self.width && y < self.height);
-        let base = (KERNEL_VA_BASE + ALT_GOP_BASE) as *mut u32;
+        let base = (KERNEL_VA_BASE + (gop_base() & 0x3fff_ffff)) as *mut u32;
         // SAFETY: configure checked the handoff extent against the two mapped
         // device blocks. All callers clip to full cells or to the visible rect.
         unsafe { base.add(y * self.pitch + x).write_volatile(color) };

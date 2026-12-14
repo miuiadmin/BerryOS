@@ -6,10 +6,39 @@ mod hid;
 use berry_hal_aarch64 as hal;
 use core::sync::atomic::{AtomicBool, Ordering};
 use hal::KERNEL_VA_BASE as VA;
-const BAR: usize = 0x1400f000;
+fn bar() -> usize {
+    if hal::high_mmio() {
+        0x8a80_0000
+    } else {
+        0x1400_f000
+    }
+}
+fn pci_base() -> usize {
+    if hal::high_mmio() {
+        if hal::no_uart() {
+            0xfee0_e000
+        } else {
+            0xfee0_d000
+        }
+    } else {
+        0x0231_8000
+    }
+}
 const OP: usize = 0x80;
-const DB: usize = 0x680;
-const IR: usize = 0x560 + 32;
+fn db() -> usize {
+    if hal::high_mmio() {
+        0x3000
+    } else {
+        0x680
+    }
+}
+fn ir() -> usize {
+    if hal::high_mmio() {
+        0x2020
+    } else {
+        0x580
+    }
+}
 const CMD: usize = 4096;
 const ERST: usize = 8192;
 const ER: usize = 12288;
@@ -32,7 +61,8 @@ struct Arena([u8; 40960]);
 static mut DMA: Arena = Arena([0; 40960]);
 static READY: AtomicBool = AtomicBool::new(false);
 pub fn publish(addr: u64) {
-    let hint = (u64::from(u32::from_le_bytes(*b"KBD1")) << 32) | BAR as u64;
+    let note = if hal::high_mmio() { *b"HIV3" } else { *b"KBD1" };
+    let hint = (u64::from(u32::from_le_bytes(note)) << 32) | bar() as u64;
     if addr == hint && hal::alt_board() {
         READY.store(true, Ordering::Release)
     }
@@ -52,12 +82,12 @@ fn pa(off: usize) -> u64 {
     (ptr(off) as usize - VA) as u64
 }
 fn rd(o: usize) -> u32 {
-    assert!(o <= 4092);
-    unsafe { ((VA + BAR + o) as *const u32).read_volatile() }
+    assert!(o <= if hal::high_mmio() { 65532 } else { 4092 });
+    unsafe { ((VA + (bar() & 0x3fff_ffff) + o) as *const u32).read_volatile() }
 }
 fn wr(o: usize, x: u32) {
-    assert!(o <= 4092);
-    unsafe { ((VA + BAR + o) as *mut u32).write_volatile(x) }
+    assert!(o <= if hal::high_mmio() { 65532 } else { 4092 });
+    unsafe { ((VA + (bar() & 0x3fff_ffff) + o) as *mut u32).write_volatile(x) }
 }
 fn w64(o: usize, x: u64) {
     wr(o, x as u32);
@@ -175,7 +205,7 @@ impl Keyboard {
             self.ec ^= 1;
             self.event = 0;
         }
-        w64(IR + 24, pa(ER + self.event * 16) | 8);
+        w64(ir() + 24, pa(ER + self.event * 16) | 8);
         sync();
         Some(e)
     }
@@ -203,7 +233,7 @@ impl Keyboard {
     }
     fn command(&mut self, ty: u32, ctx: u64, slot: u32) -> Option<u32> {
         let t = self.cmd.trb(ctx, 0, (ty << 10) | (slot << 24));
-        wr(DB, 0);
+        wr(db(), 0);
         Some(self.completion(33, t)?.c >> 24)
     }
     fn setup(&mut self, req: u16, value: u16, index: u16, n: u16) -> Option<()> {
@@ -227,7 +257,7 @@ impl Keyboard {
             0,
             (4 << 10) | (1 << 5) | if n == 0 { 1 << 16 } else { 0 },
         );
-        wr(DB + self.slot as usize * 4, 1);
+        wr(db() + self.slot as usize * 4, 1);
         self.completion(32, t)?;
         Some(())
     }
@@ -245,9 +275,15 @@ impl Keyboard {
         if st & 1 == 0 {
             return None;
         }
-        if st & 2 == 0 {
+        if st & 2 == 0 || (hal::high_mmio() && (st >> 10) & 15 <= 3) {
             wr(po, (st & 0x0e00_0200) | 16);
             wait(po, 16 | 2, 2)?;
+            if hal::high_mmio() {
+                let end = limit(20);
+                while time() < end {
+                    core::hint::spin_loop();
+                }
+            }
         }
         let st = rd(po);
         let speed = (st >> 10) & 15;
@@ -273,7 +309,8 @@ impl Keyboard {
         set(INPUT + 80, 8);
         self.command(11, pa(INPUT), self.slot)?;
         self.setup(0x0680, 0x100, 0, 18)?;
-        log(b"device", d32(DESC + 8) as u64);
+        let device = d32(DESC + 8);
+        log(b"device", device as u64);
         self.setup(0x0680, 0x200, 0, 9)?;
         let total = (d32(DESC) >> 16) as usize;
         if !(9..=1024).contains(&total) {
@@ -313,11 +350,15 @@ impl Keyboard {
         set(c + 16, (max << 16) | 8);
         self.command(12, pa(INPUT), self.slot)?;
         self.setup(0x0900, u16::from(endpoint.config), 0, 0)?;
-        self.setup(0x0b21, 0, u16::from(endpoint.interface), 0)?;
+        // This emulated boot keyboard stalls SET_PROTOCOL even though its
+        // default reports have the 8-byte boot format. Restrict the quirk.
+        if !(hal::high_mmio() && device == 0x0010_80ee && endpoint.interface == 0 && max == 8) {
+            self.setup(0x0b21, 0, u16::from(endpoint.interface), 0)?;
+        }
         for index in 0..REPORTS {
             self.enqueue_report(index);
         }
-        wr(DB + self.slot as usize * 4, self.dci);
+        wr(db() + self.slot as usize * 4, self.dci);
         Some(())
     }
 
@@ -328,14 +369,19 @@ impl Keyboard {
         // EFI drops PCI memory decoding and bus mastering at ExitBootServices.
         // Re-check device/class/BAR in the admitted ECAM function before touching
         // MMIO. Write only PCI_COMMAND, not the adjacent W1C status bits.
-        let pci = (VA + 0x0231_8000) as *mut u32;
+        let pci = (VA + pci_base()) as *mut u32;
         // SAFETY: the EFI capability admits exactly this mapped ECAM function.
         let saved_command = unsafe {
             let id = pci.read_volatile();
             log(b"pcidev", id as u64);
-            if id != 0x01941033
+            if id
+                != (if hal::high_mmio() {
+                    0x1e31_8086
+                } else {
+                    0x01941033
+                })
                 || pci.add(2).read_volatile() >> 8 != 0x0c0330
-                || pci.add(4).read_volatile() != BAR as u32
+                || pci.add(4).read_volatile() & !15 != bar() as u32
             {
                 return None;
             }
@@ -366,9 +412,10 @@ impl Keyboard {
             saved_command,
         };
         log(b"cap", rd(0) as u64);
+
         if rd(0) & 255 != OP as u32
-            || rd(0x14) != DB as u32
-            || rd(0x18) != 0x560
+            || rd(0x14) != db() as u32
+            || rd(0x18) != (ir() - 32) as u32
             || rd(0x10) & 4 != 0
             || rd(8) >> 21 != 0
         {
@@ -390,11 +437,18 @@ impl Keyboard {
         set64(ERST, pa(ER));
         set(ERST + 8, 256);
         sync();
-        wr(IR + 8, 1);
-        w64(IR + 24, pa(ER));
-        w64(IR + 16, pa(ERST));
+        wr(ir() + 8, 1);
+        w64(ir() + 24, pa(ER));
+        w64(ir() + 16, pa(ERST));
         wr(OP, 1);
         wait(OP + 4, 1, 0)?;
+        // Allow the virtual root hub to finish resetting its USB2 devices.
+        if hal::high_mmio() {
+            let end = limit(100);
+            while time() < end {
+                core::hint::spin_loop();
+            }
+        }
         // Scan at most the first 16 root ports. Stop on a controller error;
         // skip devices only after their slot was successfully disabled.
         let n = (rd(4) >> 24).min(16);
@@ -424,7 +478,7 @@ impl Keyboard {
             self.active = false;
         }
         // SAFETY: same function, mapped until shutdown. Only restore PCI_COMMAND.
-        unsafe { ((VA + 0x0231_8004) as *mut u16).write_volatile(self.saved_command) };
+        unsafe { ((VA + pci_base() + 4) as *mut u16).write_volatile(self.saved_command) };
         sync();
     }
     pub fn poll(&mut self, dst: &mut [u8]) -> usize {
@@ -462,7 +516,7 @@ impl Keyboard {
             rearmed = true;
         }
         if rearmed && self.active {
-            wr(DB + self.slot as usize * 4, self.dci);
+            wr(db() + self.slot as usize * 4, self.dci);
         }
         n
     }

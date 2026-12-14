@@ -340,7 +340,7 @@ pub fn build_apps(
                 props: Props::Pad(PadProps { all: inner }),
             },
         )?;
-        let text = ui.add(padding, text_spec(b"", FG, body)?)?;
+        let text = ui.add(padding, text_spec(b"", PAGE_BG, body)?)?;
         *r = AppRow { card, row, pad: padding, text, app: None };
     }
     let mut page = AppPage { node: page, list, words, rows, rows_n };
@@ -579,8 +579,10 @@ pub fn build_settings(
 
     // —— About 组（静态行——真值消费面挂后续波）——
     group_header(ui, content, b"About", gap, row_gap, small)?;
-    ui.add(content, text_spec(b"BerryOS v0.2.0", GRAY, small)?)?;
-    ui.add(content, text_spec(b"launcher wave3 syspages", GRAY, small)?)?;
+    ui.add(content, text_spec(concat!("BerryOS v", include_str!("../../../berry-libc/uname-release.txt")).trim_end().as_bytes(), GRAY, small)?)?;
+    if std::env::var_os("BERRY_DESKTOP_KEYS").is_some() {
+        ui.add(content, text_spec(b"1 Home   2 Apps   3 Settings", GRAY, small)?)?;
+    }
 
     Ok(SettingsPage {
         node: page,

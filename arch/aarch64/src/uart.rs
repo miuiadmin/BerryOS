@@ -34,7 +34,7 @@ use crate::{KERNEL_VA_BASE, UART0_BASE, UART1_BASE};
 /// 例外——开 MMU 前直写 PA，不走这里）。
 #[inline]
 fn uart_base() -> usize {
-    KERNEL_VA_BASE + if crate::alt_board() { crate::ALT_UART0_BASE } else { UART0_BASE }
+    KERNEL_VA_BASE + if crate::high_mmio() { crate::HIGH_UART } else if crate::alt_board() { crate::ALT_UART0_BASE } else { UART0_BASE }
 }
 
 // ---- PL011 寄存器偏移（TRMPrimecell UART PL011 §3.2；与 zCore
@@ -82,6 +82,7 @@ const UART_ICR_STICKY: u32 = UART_ICR_ALL & !(UART_IMSC_RXIM); // RXIC 与 RXIM 
 #[inline]
 pub fn uart_putc(c: u8) {
     crate::klog_ring::put(c);
+    if crate::no_uart() { return; }
     // unsafe 收敛在此：MMIO 写。
     unsafe { mmio::write(uart_base() + UART_DR, c as u32) }
 }
@@ -127,6 +128,7 @@ pub static UART0_TX_LOST: core::sync::atomic::AtomicU32 =
 /// [`uart_putc`]（发射面单源；`uart_putc`/`uart_puts` 本体不动——boot/
 /// panic/ktest 直写消费者零扰动）。
 pub fn uart_write_txff(s: &[u8]) {
+    if crate::no_uart() { return; }
     for (i, &b) in s.iter().enumerate() {
         // SAFETY: MMIO 读写。自旋窗 IRQ 仍开（任务态调用、调用方 PRINT_LOCK
         // preempt 计数包络「入而不切」）——不构成禁活锁面（uart1_tx 同口径）。
@@ -232,12 +234,14 @@ pub fn set_rx_notify(f: unsafe extern "C" fn() -> bool) {
 
 /// RX FIFO 是否有数据可读（FR.RXFE=0）——bring-up 探针面（poll 消费/诊断用）。
 pub fn rx_has_byte() -> bool {
+    if crate::no_uart() { return false; }
     // SAFETY: MMIO 读。
     unsafe { mmio::read(uart_base() + UART_FR) & UART_FR_RXFE == 0 }
 }
 
 /// 读一字节（调用前须 `rx_has_byte()`——FR 检查后 DR 读，bring-up 探针面）。
 pub fn rx_read_byte() -> u8 {
+    if crate::no_uart() { return 0; }
     // SAFETY: MMIO 读。
     unsafe { mmio::read(uart_base() + UART_DR) as u8 }
 }
@@ -250,6 +254,7 @@ pub fn rx_lost() -> u32 {
 
 /// RX IRQ handler（`exception_irq` 按 INTID=33 分流、**EOIR 之前**调）：无锁 SPSC 入环。
 pub fn rx_irq() -> bool {
+    if crate::no_uart() { return false; }
     // SAFETY: IRQ 上下文单生产者；MMIO 读写 + 共享只读引用写纯原子 SPSC 环。
     unsafe {
         let r = &*core::ptr::addr_of!(RX_RING);
@@ -282,6 +287,7 @@ pub fn rx_pop_all(buf: &mut [u8]) -> usize {
 /// MMIO 读写（Device 映射区）；boot 单线程、DAIF 屏蔽（任何 enable_irq 之前——
 /// 使能后首中断须 handler/通知槽已就绪）。
 pub unsafe fn rx_init() {
+    if crate::no_uart() { return; }
     // 同掩 RXIC（UART_ICR_STICKY）：boot 期已落 FIFO 的字节锁存保住，IMSC
     // 一开线即高、首中断即排空——ICR_ALL 会把滞留字节锁成永久死信。
     mmio::write(uart_base() + UART_ICR, UART_ICR_STICKY);

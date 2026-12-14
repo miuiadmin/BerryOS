@@ -882,7 +882,16 @@ pub fn switch_sys_page(ui: &mut UiMain, d: &mut Desktop, target: u8) -> Result<u
 /// BottomTabs 实例整条重建（换选面——旧实例摘除 + 新实例入宿主顶层 +
 /// a11y 三页位重挂）。
 fn rebuild_tab_bar(ui: &mut UiMain, d: &mut Desktop, selected: u8) -> Result<(), UiError> {
-    ui.remove(d.tabs.bar_inst)?;
+    // On the immersive home page bar_inst is the permanent host sentinel.
+    // Never delete the parent into which the next tab bar will be inserted.
+    if d.tabs.bar_inst != d.tabs.bar_host {
+        ui.remove(d.tabs.bar_inst)?;
+    }
+    if selected == 0 {
+        d.tabs.bar_inst = d.tabs.bar_host;
+        d.tabs.tab_nodes = [d.tabs.bar_host; 3];
+        return Ok(());
+    }
     let (inst, nodes) = syspages::build_tab_bar(ui, d.tabs.bar_host, selected)?;
     let labels: [&[u8]; 3] = [b"home tab", b"apps tab", b"settings tab"];
     for (i, &tn) in nodes.iter().enumerate() {

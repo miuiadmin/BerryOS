@@ -19,6 +19,7 @@ arch/aarch64/src/lib.rs::SVC_EXIT_CHECKPOINT	arch
 arch/aarch64/src/lib.rs::SVC_TAIL_REAP	arch
 arch/aarch64/src/lib.rs::USER_FAULT_EXIT	arch
 arch/aarch64/src/mmu.rs::BOOT_L1	page-table
+arch/aarch64/src/mmu.rs::BOOT_L2_DISPLAY	page-table
 arch/aarch64/src/mmu.rs::BOOT_L2_LOW	page-table
 arch/aarch64/src/mmu.rs::BOOT_L2_RAM	page-table
 arch/aarch64/src/mmu.rs::KERNEL_L1	page-table

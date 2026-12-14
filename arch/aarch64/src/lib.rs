@@ -60,13 +60,31 @@ const ALT_GICR_BASE: usize = 0x0250_0000;
 pub const ALT_GOP_BASE: usize = 0x1000_0000;
 pub const ALT_GOP_LEN: usize = 4 * 1024 * 1024;
 
-// boot.rs 清 BSS、开启高半映射后写入 0/1，早于 rust_main；之后只读。
-static ALT_BOARD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+// boot.rs 清 BSS、开启高半映射后写入板型编号，早于 rust_main；之后只读。
+static ALT_BOARD: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+const HIGH_UART: usize = 0xffdd_f000;
+const HIGH_GICD: usize = 0xfcd3_0000;
+const HIGH_GICR: usize = 0xfcd4_0000;
+pub const HIGH_GOP: usize = 0x8800_0000;
+
+/// HID-capable high device aperture, with (2) or without (3) PL011.
+#[inline]
+pub fn high_mmio() -> bool {
+    ALT_BOARD.load(core::sync::atomic::Ordering::Relaxed) >= 2
+}
+#[inline]
+pub fn no_uart() -> bool {
+    ALT_BOARD.load(core::sync::atomic::Ordering::Relaxed) == 3
+}
+#[inline]
+pub fn gop_base() -> usize {
+    if high_mmio() { HIGH_GOP } else { ALT_GOP_BASE }
+}
 
 /// 当前是否为 EFI 交接的非 QEMU PL011 + GICv3 板型（不探测任何外设）。
 #[inline]
 pub fn alt_board() -> bool {
-    ALT_BOARD.load(core::sync::atomic::Ordering::Relaxed)
+    ALT_BOARD.load(core::sync::atomic::Ordering::Relaxed) != 0
 }
 
 /// QEMU `virt` PL011 UART0 基址。
