@@ -3267,6 +3267,18 @@ smoke-gpt: image-gpt
     SMOKE_CLI_LEGS=cli-efi,cli-nogfx {{BASH}} tools/smoke-cli.sh "{{KERNEL}}" "{{BOOT_EFI}}" "{{BOOT_DIR}}/hello.txt" "{{AAVMF_CODE}}" out/gpt/berryos-shell.img
     {{BASH}} tools/smoke-image.sh out/gpt/berryos.img "{{AAVMF_CODE}}" "{{AAVMF_VARS}}"
 
+# Create a separate ARM64 Core data disk once (exclusive, no overwrite).
+core-data data="out/core-data.img":
+    python3 tools/core_data.py create {{quote(data)}}
+
+# QEMU virt: snapshot-boot Core and persist uppercase 8.3 files on the data disk.
+run-core image="out/gpt/berryos-shell.img" data="out/core-data.img":
+    python3 tools/core_data.py run {{quote(image)}} {{quote(data)}} --code "{{AAVMF_CODE}}"
+
+# Cold-boot persistence test in a new directory, never on a user's data disk.
+smoke-core-data image="out/gpt/berryos-shell.img" output="out/core-data-test":
+    python3 tools/smoke-core-data.py {{quote(image)}} --output {{quote(output)}} --code "{{AAVMF_CODE}}"
+
 # Fetch one verified public edition: desktop, core, core-preview or diagnostics.
 download edition tag="" output="out/downloads":
     python3 tools/download_edition.py {{quote(edition)}} --tag {{quote(tag)}} --output {{quote(output)}}

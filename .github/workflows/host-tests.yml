@@ -59,6 +59,7 @@ jobs:
           python3 -B tools/test-core-window.py
           python3 tools/test-release-assets.py
           python3 tools/test-download-center.py
+          python3 tools/test-core-data.py
           python3 tools/test-ver-inventory.py
 
       - name: 工具链地板（与本地同一脚本）

@@ -55,6 +55,20 @@ Pick one command. It downloads the image and its own verification files into `ou
 
 ARM64 desktop and console boots were tested on specific VirtualBox 7.2.22 and Parallels Desktop 27 profiles. See the [beta.9 notes](https://github.com/miuiadmin/BerryOS/releases/tag/v0.2.1-beta.9) for VirtualBox USB Tablet support. If required, use `just export-vm-images <disk.img>` to convert to VDI or VMDK locally. Conversion does not change the guest CPU architecture. VMware guest boot has not been verified.
 
+### Core · Persistent data disk (ARM64 / QEMU virt)
+
+With Python 3.11+, QEMU and AAVMF installed, run from the checkout:
+
+```sh
+image=$(just download core)    # or set image to an existing ARM64 Core IMG
+just core-data                 # once; never overwrites an existing out/core-data.img
+just run-core "$image"         # reuse this command and disk on subsequent boots
+```
+
+At `bsh>`, use `df` to check `/dev/root` has 16334 KiB, then `run echo hello > NOTE.TXT`. Wait for the prompt, press Ctrl+A then lowercase x, relaunch and `cat NOTE.TXT`. Use uppercase 8.3 names in the root directory; lowercase names may stay in RAM. The separate 17 MiB disk has a 16 MiB FAT16 partition. Back it up while stopped. To keep it outside the build tree, pass the same custom path (e.g. `~/BerryOS/Core/data.img`) to `just core-data` and as the second argument to `just run-core`.
+
+The OS disk uses a temporary snapshot. `just smoke-core-data "$image"` tests six cold boots on a new disposable data disk, not your personal one. This path uses VirtIO-MMIO; no claim for VirtualBox SATA, VMware, Desktop or power loss recovery.
+
 ## Quick start
 
 For the ARM64 QEMU path, install Git, `just`, `qemu-system-aarch64`, Python 3.11 or newer, and Rust through `rustup`. On macOS with Homebrew, `brew install qemu just python bash` supplies QEMU, `just`, and Python; the recipes prefer Homebrew's bash 5 over the stock bash 3.2. The Rust version is pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
