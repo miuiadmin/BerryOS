@@ -131,10 +131,17 @@ def qmp_session(qmp, operation):
             operation(request)
 
 
+def keyboard_line(command):
+    # A unique slash in the response proves that the extended keypad path
+    # was not swallowed. Keep ordinary Return coverage on the other commands.
+    for byte in command:
+        yield {32: "spc", 47: "kp_divide"}.get(byte, chr(byte))
+    yield "kp_enter" if command.startswith(b"echo /") else "ret"
+
+
 def send_keyboard(qmp, command):
     def type_line(request):
-        for byte in command + b"\n":
-            key = {32: "spc", 10: "ret"}.get(byte, chr(byte))
+        for key in keyboard_line(command):
             request("input-send-event", {"events": [
                 {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": key}}}
                 for down in (True, False)
@@ -206,7 +213,8 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False, screen
                         if kernel_handoff:
                             if serial.endswith(PROMPT) and len(serial) > last_prompt:
                                 if challenge is None and first_prompt_ready(serial, screenshot is not None):
-                                    challenge = secrets.token_hex(4).encode("ascii")
+                                    prefix = b"/" if screenshot is not None else b""
+                                    challenge = prefix + secrets.token_hex(4).encode("ascii")
                                 commands = console_commands(challenge) if challenge is not None else ()
                                 expected = PROMPT + commands[sent - 1][1] + b"\n" + PROMPT if sent else PROMPT
                                 if sent < len(commands) and serial.endswith(expected):
