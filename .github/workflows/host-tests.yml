@@ -59,6 +59,10 @@ jobs:
           python3 -B tools/test-core-window.py
           python3 tools/test-release-assets.py
           python3 tools/test-download-center.py
+          # hosted-ci-setup links the system emulators only; use qemu-img from the same bottle.
+          qemu_bin=$(dirname "$(readlink -f "$(command -v qemu-system-aarch64)")")
+          test -x "$qemu_bin/qemu-img"
+          PATH="$PATH:$qemu_bin" python3 tools/test-browser-disk.py
           python3 tools/test-core-data.py
           rustc --edition 2021 --test tools/test-native-profile.rs -o "$RUNNER_TEMP/native-profile-test"
           "$RUNNER_TEMP/native-profile-test"

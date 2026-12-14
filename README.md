@@ -55,6 +55,10 @@ Pick one command. It downloads the image and its own verification files into `ou
 
 ARM64 desktop and console boots were tested on specific VirtualBox 7.2.22 and Parallels Desktop 27 profiles. See the [beta.9 notes](https://github.com/miuiadmin/BerryOS/releases/tag/v0.2.1-beta.9) for VirtualBox USB Tablet support. If required, use `just export-vm-images <disk.img>` to convert to VDI or VMDK locally. Conversion does not change the guest CPU architecture. VMware guest boot has not been verified.
 
+### Convert the verified IMG in your browser
+
+Open the [download center](https://miuiadmin.github.io/BerryOS/), choose the **guest** architecture, download the raw IMG and drop it into the verification box. After SHA-256 matches, save the system as VDI or a single-file VMDK. ARM64 beta.12 also offers a separate **blank** 16–2047 MiB data partition (256 MiB by default). Only create it for a fresh setup. Keep existing writable disks and back them up offline. The page does not upload the selected file. Conversion preserves the guest architecture; it is not VMware certification.
+
 ### ARM64 data capacity and offline migration (beta.12)
 
 `just core-data new.img 256` or `just desktop-data new.img 256` creates a **new** 256 MiB FAT16 partition. Choose any whole number from 16 through 2047 MiB (default 16); the disk adds 1 MiB before the partition, for at most 2 GiB total. Use the matching beta.12 system image. Existing beta.11 profiles still work unchanged. This does not increase the guest single-file or root-directory limits.
