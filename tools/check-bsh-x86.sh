@@ -55,6 +55,11 @@ build_kernel() {
 }
 
 if [[ $# == 4 ]]; then
+    # Tie both invocations to this capture without treating a local hash as a signature.
+    if [[ -e "$4" || -L "$4" ]]; then echo 'LOG_DIR must be new' >&2; exit 2; fi
+    BERRY_BSH_COMMIT=$(git rev-parse HEAD)
+    BERRY_BSH_CAPTURE=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+    export BERRY_BSH_COMMIT BERRY_BSH_CAPTURE
     build_kernel bsh-start exit
     build_kernel bsh-stdio stdio
     build_kernel bsh-output stdio

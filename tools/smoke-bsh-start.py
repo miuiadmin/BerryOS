@@ -1,5 +1,7 @@
 """Boot exit-only bsh + mismatch, or stdio bsh with and without output."""
 import hashlib
+import os
+import stat
 import json
 import re
 import shutil
@@ -28,11 +30,95 @@ def complete(data, expected):
                         for line in lines[:-len(suffix)]))
 
 
+SCHEMA = "berry.bsh-start.v1"
+CASES = {"bsh-no-stdin": SUCCESS, "bsh-mismatch": REJECT,
+         "bsh-stdio-none": SUCCESS, "bsh-stdio-output": OUTPUT}
+CORE = ("_start", "bsh::interactive", "bsh::missing_stdin", "__berry_x86_process_exit")
+CHANNEL = ("berry_libc_boot", "__berry_x86_channel_recv", "__berry_x86_channel_send")
+
+
+def expected_pcs(case, addresses):
+    names = CORE + CHANNEL if case.startswith("bsh-stdio-") else CORE
+    if (not isinstance(addresses, dict) or set(addresses) != set(names)
+            or any(type(i) is not int or not 0x200000 <= i < 0x800000 for i in addresses.values())
+            or len(set(addresses.values())) != len(names)):
+        raise ValueError(f"{case}: invalid symbol set")
+    start, interactive, missing, exit_pc = [addresses[k] for k in CORE]
+    if case == "bsh-mismatch":
+        return []
+    if case == "bsh-no-stdin":
+        return [start, interactive, missing, exit_pc]
+    boot_pc, recv, send = [addresses[k] for k in CHANNEL]
+    if case == "bsh-stdio-none":
+        # stderr tries a null handle; only its rejected send is expected.
+        return [start, interactive, missing, send, exit_pc]
+    return [start, boot_pc, recv, recv, interactive, missing, send, send, exit_pc]
+
+
+def unique(pairs):
+    result = {}
+    for k, v in pairs:
+        if k in result:
+            raise ValueError(f"duplicate JSON key: {k}")
+        result[k] = v
+    return result
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_record(path):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f"not a regular record: {path.name}")
+    with path.open("rb") as source:
+        data = source.read(262145)
+    if len(data) > 262144:
+        raise ValueError(f"oversized record: {path.name}")
+    return data
+
+
+def verify(directory, commit, pin):
+    if (not re.fullmatch(r"[0-9a-f]{40}", commit) or directory.is_symlink()
+            or {p.name for p in directory.iterdir()} != {name + ext for name in CASES for ext in (".log", ".json")}):
+        raise ValueError("bad commit or incomplete four-boot set")
+    hashes, cases = {}, {}
+    for case, expected in CASES.items():
+        log = read_record(directory / (case + ".log"))
+        raw = read_record(directory / (case + ".json"))
+        hashes[case + ".log"], hashes[case + ".json"] = digest(log), digest(raw)
+        r = json.loads(raw, object_pairs_hook=unique)
+        fields = {"schema", "case", "commit", "run", "elf", "kernel", "efi", "disk", "log", "symbols", "executed"}
+        if (not isinstance(r, dict) or set(r) != fields or r["schema"] != SCHEMA
+                or r["case"] != case or r["commit"] != commit or r["log"] != digest(log)
+                or not complete(log, expected)):
+            raise ValueError(f"{case}: incorrect identity or transcript")
+        for key in ("run", "elf", "kernel", "efi", "disk"):
+            if not isinstance(r[key], str) or not re.fullmatch(r"[0-9a-f]{64}", r[key]):
+                raise ValueError(f"{case}: bad {key}")
+        if (r["executed"] != expected_pcs(case, r["symbols"])
+                or any(type(pc) is not int for pc in r["executed"])):
+            raise ValueError(f"{case}: wrong executed path")
+        cases[case] = r
+    plain, bad, none, output = cases.values()
+    for key, count in (("run", 1), ("efi", 1), ("kernel", 3), ("elf", 3), ("disk", 4)):
+        if len({r[key] for r in cases.values()}) != count:
+            raise ValueError(f"unexpected {key} relationship")
+    if (plain["kernel"] != bad["kernel"] or plain["symbols"] != bad["symbols"]
+            or none["elf"] != output["elf"] or none["symbols"] != output["symbols"]):
+        raise ValueError("cross-boot identity mismatch")
+    fingerprint = digest(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode())
+    if pin is not None and fingerprint != pin:
+        raise ValueError("external receipt digest mismatch")
+    return {"schema": SCHEMA, "commit": commit, "sha256": fingerprint,
+            "cases": {name: {"pcs": len(r["executed"]), "elf": r["elf"]} for name, r in cases.items()}}
+
+
 def drive(path):
     return str(path.absolute()).replace(",", ",,")
 
 
-def boot(disk, code, variables, log, expected, addresses):
+def boot(disk, code, variables, log, expected, addresses, record):
     with tempfile.TemporaryDirectory() as tmp:
         var = Path(tmp) / "vars.fd"
         shutil.copyfile(variables, var)
@@ -73,28 +159,19 @@ def boot(disk, code, variables, log, expected, addresses):
                         vm.wait()
 
         events = [int(v, 16) for v in re.findall(rb"\[[^/\n]+/([a-fA-F0-9]+)/", trace.read_bytes())]
-        target = [] if expected == REJECT else list(addresses.values())[:4]
-        if expected == OUTPUT:
-            start, interactive, missing, exit_pc = target
-            recv = addresses["__berry_x86_channel_recv"]
-            send = addresses["__berry_x86_channel_send"]
-            target = [start, addresses["berry_libc_boot"], recv, recv, interactive, missing, send, send, exit_pc]
-        elif expected == SUCCESS and "__berry_x86_channel_send" in addresses:
-            # stderr still calls send(0, ...). The kernel must deny it without
-            # emitting any payload, handing out a gift or accepting EOF.
-            target.insert(-1, addresses["__berry_x86_channel_send"])
+        target = expected_pcs(log.stem, addresses)
         if events != target:
             raise RuntimeError(f"unexpected executed entry PCs: {events}, expected {target}")
-        log.with_suffix(".json").write_text(json.dumps({"symbols": addresses, "executed": events}, indent=2))
+        record.update(symbols=addresses, executed=events, log=digest(read_record(log)))
+        with log.with_suffix(".json").open("x", encoding="utf-8") as out:
+            json.dump(record, out, indent=2)
         print(log.name, expected[-1].decode(), events, flush=True)
 
 
 def main(code, variables, logs, elf, kernel, efi, link_map, output_kernel=None):
     rows = link_map.read_text().splitlines()
     addresses = {}
-    symbols = ["_start", "bsh::interactive", "bsh::missing_stdin", "__berry_x86_process_exit"]
-    if output_kernel is not None:
-        symbols.extend(["berry_libc_boot", "__berry_x86_channel_recv", "__berry_x86_channel_send"])
+    symbols = CORE if output_kernel is None else CORE + CHANNEL
     for symbol in symbols:
         row, = [r for r in rows if r.split() and r.split()[-1] == symbol]
         addresses[symbol] = int(row.split()[0], 16)
@@ -121,8 +198,23 @@ def main(code, variables, logs, elf, kernel, efi, link_map, output_kernel=None):
             subprocess.run([sys.executable, "tools/mkfat.py", disk, "--size-mib", "4",
                             "--put", f"{efi}:/EFI/BOOT/BOOTX64.EFI", "--put", f"{image_kernel}:/KERNEL.ELF",
                             "--put", f"{root}:/ROOTFS.CPI"], check=True)
-            boot(disk, code, variables, logs / (name + ".log"), expected, addresses)
+            record = {"schema": SCHEMA, "case": name, "commit": os.environ["BERRY_BSH_COMMIT"],
+                      "run": os.environ["BERRY_BSH_CAPTURE"], "kernel": digest(image_kernel.read_bytes()),
+                      "efi": digest(efi.read_bytes()), "elf": digest(binary.read_bytes()),
+                      "disk": digest(disk.read_bytes())}
+            boot(disk, code, variables, logs / (name + ".log"), expected, addresses, record)
+    if output_kernel is not None:
+        print(json.dumps(verify(logs, os.environ["BERRY_BSH_COMMIT"], None), sort_keys=True))
 
 
 if __name__ == "__main__":
-    main(*map(Path, sys.argv[1:]))
+    if sys.argv[1:2] == ["--verify"]:
+        try:
+            if len(sys.argv) != 5:
+                raise ValueError("usage: --verify LOG_DIR COMMIT SHA256")
+            print(json.dumps(verify(Path(sys.argv[2]), sys.argv[3], sys.argv[4]), sort_keys=True))
+        except (OSError, ValueError, RecursionError) as exc:
+            print(json.dumps({"schema": SCHEMA, "error": str(exc)}), file=sys.stderr)
+            sys.exit(1)
+    else:
+        main(*map(Path, sys.argv[1:]))
