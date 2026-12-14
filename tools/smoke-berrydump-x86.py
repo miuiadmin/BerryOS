@@ -56,13 +56,35 @@ def diagnostic_complete(serial):
 
 STACK_OK = b"x86 entry registers and stack ok"
 ABI_OK = b"x86 sysv amd64 call ok"
+TLS_OK = b"x86 static TLS ok"
 PROMPT = b"x86-probe> "
 
 
-def first_prompt_ready(serial):
-    # Never issue a challenge to an old, stack-only image or a partial line.
-    lines = serial.replace(b"\r\n", b"\n").rsplit(b"\n", 3)
-    return lines[-3:] == [STACK_OK, ABI_OK, PROMPT]
+def boot_receipt(serial, window, tail):
+    # Firmware may emit terminal controls up to EBS. From EBS onward require
+    # the exact serial transcript, including the selected input path.
+    staged = b"X86 EFI kernel staged"
+    ebs = b"X86 EFI EBS ok"
+    lines = serial.replace(b"\r\n", b"\n").split(b"\n")
+    seen = False
+    for i, raw in enumerate(lines):
+        line = TERMINAL_CSI.sub(b"", raw).rstrip(b"\r")
+        if line.startswith((b"BdsDxe:", b"ResetSystem")):
+            seen = False
+        elif seen and line in (staged, STACK_OK, ABI_OK, TLS_OK):
+            return False
+        elif line == staged:
+            seen = True
+        elif seen and line == ebs:
+            gop = [b"X86 EFI GOP window drawn", b"X86 EFI input=ps2 ready"] if window else []
+            return lines[i + 1:] == [b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok", *gop,
+                                    b"X86 EFI rootfs user ELF entry=0x200080", b"X86 EFI user pages RX+RW-NX ok",
+                                    STACK_OK, ABI_OK, TLS_OK, *tail]
+    return False
+
+
+def first_prompt_ready(serial, window=False):
+    return boot_receipt(serial, window, [PROMPT])
 
 
 def console_commands(challenge):
@@ -71,27 +93,10 @@ def console_commands(challenge):
             (b"exitx", b"unknown command"), (b"exit", b"bye"))
 
 
-def handoff_complete(serial, challenge):
-    expected = (b"X86 EFI kernel staged", b"X86 EFI EBS ok",
-                b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok",
-                b"X86 EFI rootfs user ELF entry=0x200080", b"X86 EFI user pages RX+RW-NX ok",
-                STACK_OK, ABI_OK,
-                *(PROMPT + answer for _, answer in console_commands(challenge)),
-                b"X86 EFI CPL3 ok n=128 irq=off")
-    step = 0
-    for raw in serial.split(b"\n")[:-1]:
-        line = TERMINAL_CSI.sub(b"", raw).rstrip(b"\r")
-        if line.startswith((b"BdsDxe:", b"ResetSystem")):
-            step = 0
-        elif line == expected[0]:
-            step = 1
-        elif step and line == expected[step]:
-            step += 1
-            if step == len(expected):
-                return True
-        elif line in (STACK_OK, ABI_OK):
-            step = 0  # Duplicate or out-of-order user receipt in this boot.
-    return False
+def handoff_complete(serial, challenge, window=False):
+    answers = [PROMPT + answer for _, answer in console_commands(challenge)]
+    return boot_receipt(serial, window, [*answers, b"X86 EFI FS base restored",
+                                        b"X86 EFI CPL3 ok n=128 irq=off", b""])
 
 
 def drive(path):
@@ -155,7 +160,7 @@ def verify_window_pixels(data, challenge):
               for row in re.findall(r"^    /\*.*?\*/ \[(.*?)\],$", font_source.read_text(), re.M)]
     if len(glyphs) != 95 or any(len(g) != 16 for g in glyphs):
         raise ValueError("unexpected Berry glyph table")
-    lines = (b"BerryOS x86 EFI console", b"", STACK_OK, ABI_OK,
+    lines = (b"BerryOS x86 EFI console", b"", STACK_OK, ABI_OK, TLS_OK,
              *(PROMPT + answer for _, answer in console_commands(challenge)))
     columns = max(map(len, lines))
     for text_row, text in enumerate(lines):
@@ -200,7 +205,7 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False, screen
                             raise ValueError(f"EFI boot probe failed; see {log}")
                         if kernel_handoff:
                             if serial.endswith(PROMPT) and len(serial) > last_prompt:
-                                if challenge is None and first_prompt_ready(serial):
+                                if challenge is None and first_prompt_ready(serial, screenshot is not None):
                                     challenge = secrets.token_hex(4).encode("ascii")
                                 commands = console_commands(challenge) if challenge is not None else ()
                                 expected = PROMPT + commands[sent - 1][1] + b"\n" + PROMPT if sent else PROMPT
@@ -215,7 +220,8 @@ def smoke(image, firmware, variables, log, timeout, kernel_handoff=False, screen
                                         vm.stdin.flush()
                                     sent += 1
                                     last_prompt = len(serial)
-                            if challenge is not None and handoff_complete(serial, challenge):
+                            if (challenge is not None and sent == len(console_commands(challenge))
+                                    and handoff_complete(serial, challenge, screenshot is not None)):
                                 if no_vga and any(marker in serial for marker in
                                                   (b"X86 EFI GOP window drawn", b"X86 EFI input=ps2 ready")):
                                     raise ValueError("unexpected GOP output without VGA")

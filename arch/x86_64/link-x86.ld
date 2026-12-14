@@ -32,11 +32,14 @@ SECTIONS {
 
     /* Keep the entire pinned copy in the existing RX LOAD, in the same order
      * as link-probe-user.ld, including the Rust callee and any alignment gap. */
-    .usrprog : {
+    .usrprog : ALIGN(16) {
         KEEP(*(.usrprog))
         KEEP(*(.usrprog.check))
+        . = ALIGN(8);
+        KEEP(*(.usrprog.pin))
         user_prog_end = .;
-    } :text
+    } :text =0
+    /DISCARD/ : { *(.tdata.probe) *(.tbss.probe) }
     ASSERT(user_prog_start == ADDR(.usrprog) && probe_check >= user_prog_start &&
            probe_check < user_prog_end, "incomplete pinned x86 user probe")
 
