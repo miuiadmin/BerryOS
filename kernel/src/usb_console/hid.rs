@@ -127,3 +127,31 @@ impl Keys {
         n
     }
 }
+
+// Absolute tablet: five buttons, vertical and horizontal wheel, reserved,
+// little-endian X and Y (logical maximum 32767). Never treat a relative
+// mouse or a device with a report ID as this layout.
+pub(crate) const TABLET_CONFIG: [u8; 34] = [
+    9, 2, 34, 0, 1, 1, 0, 128, 50, 9, 4, 0, 0, 1, 3, 0, 0, 0, 9, 33, 16, 1, 0, 1, 34, 85, 0, 7, 5,
+    129, 3, 8, 0, 10,
+];
+pub(crate) const TABLET_REPORT: [u8; 85] = [
+    5, 1, 9, 2, 161, 1, 9, 1, 161, 0, 5, 9, 25, 1, 41, 5, 21, 0, 37, 1, 149, 5, 117, 1, 129, 2,
+    149, 1, 117, 3, 129, 3, 5, 1, 9, 56, 21, 129, 37, 127, 117, 8, 149, 1, 129, 6, 5, 12, 10, 56,
+    2, 149, 1, 129, 6, 117, 8, 149, 1, 129, 3, 5, 1, 9, 48, 9, 49, 21, 0, 38, 255, 127, 53, 0, 70,
+    255, 127, 117, 16, 149, 2, 129, 2, 192, 192,
+];
+pub(crate) fn tablet_packet(report: [u8; 8]) -> Option<[u8; 6]> {
+    if report[0] & 0xe0 != 0 || report[5] & 0x80 != 0 || report[7] & 0x80 != 0 {
+        return None;
+    }
+    // 0xff cannot occur in the keyboard's ASCII / ANSI byte stream.
+    Some([
+        0xff,
+        report[0] & 1,
+        report[4],
+        report[5],
+        report[6],
+        report[7],
+    ])
+}

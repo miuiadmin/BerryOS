@@ -8274,7 +8274,9 @@ fn app_launch(
     //    经本函数拉起的 [ui] 应用各得一对专属输入通道（见下方「输入通道对」）。
     let wants_gui = man.ui.is_some();
     let wmd_src = WMD_CLI_DUP.load(Ordering::Relaxed);
-    let inp_src = INPUT_A.load(Ordering::Relaxed);
+    // The native desktop has its own trusted USB event source. Applications
+    // still get only their private endpoint, never the raw HID channel.
+    let has_input = INPUT_A.load(Ordering::Relaxed) != 0 || DESKTOP_KEYS.load(Ordering::Relaxed) != 0;
     // slot 布局（前缀紧致律——berry-exec「零 0 洞」与 libc io.rs GIFT_H
     // 按位落种的对偶）：wants_fs = [rootfs, fs, cli?]（cli 落 [2]——
     // berry-libc wm_present_h）或满配 [rootfs, fs, cli, input]；!wants_fs =
@@ -8347,7 +8349,7 @@ fn app_launch(
         //    **占位 dup 掩码必须保 RIGHT_TRANSFER**（berry-exec env 块 send 预检律）：占位柄随 gifts[1]/[2]
         //    进 channel_send 随行迁移，内核逐柄验 TRANSFER——去位即 -EACCES(-13) 反杀本进程（G1.5 全服务连灭，
         //    2026-11-19 云桌面 CONTACTS 点击实抓：x0=-13/nhandles=8/plen=13）。
-        if !bad && inp_src != 0 {
+        if !bad && has_input {
             let pref_ok = if wants_fs {
                 true
             } else {
@@ -8394,7 +8396,7 @@ fn app_launch(
     //    INPUT_POLL。建不出对就不装输入位、照常拉起（应用是静态页），打一行诊断，不 trap
     //    （内核通道资源枯竭不升格成 init 自陷）。boot 批（[ui] 应用入册不拉起）与无 wm 面
     //    的应用到这里 wm_cli 为 0，不建。
-    if wm_cli != 0 && inp_src != 0 {
+    if wm_cli != 0 && has_input {
         let (s, c) = app_input_pair(console, id);
         in_srv = s;
         in_cli = c;

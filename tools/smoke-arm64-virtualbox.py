@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import subprocess
 import time
 import uuid
@@ -73,6 +74,21 @@ def witness(args):
         vm('startvm', '--type', 'headless')
         time.sleep(args.boot_seconds)
         snap('before')
+        if args.tablet:
+            env['VBOX_APP_HOME'] = str(Path(shutil.which(args.vbox)).resolve().parent)
+            for label, x, y in [('sweep', 400, 300), ('files', 400, 128), ('data', 90, 360),
+                                ('up', 64, 245), ('home', 400, 565)]:
+                action = 'sweep' if label == 'sweep' else 'click'
+                print(run(args.tablet, ident, x, y, action), flush=True)
+                time.sleep(2.5)
+                snap('pointer-' + label)
+            for a, b in [('before', 'pointer-sweep'), ('before', 'pointer-home')]:
+                if digest(root / (a+'.png')) != digest(root / (b+'.png')):
+                    raise ValueError('unexpected desktop change: '+b)
+            if len({digest(root / (name+'.png')) for name in
+                    ['before', 'pointer-files', 'pointer-data']}) != 3:
+                raise ValueError('expected three different windows')
+            print('Inspect Files, data, Up, Home; no keyboard events yet')
         if args.shell:
             for command in ['clear', 'type bsh', 'type guifbd', 'run echo '+token, 'free']:
                 for char in command:
@@ -105,7 +121,7 @@ def witness(args):
         raise ValueError('raw image changed')
     disk.unlink()
     info = dict(virtualbox=version, raw_sha256=sha, serial=False, variant='shell' if args.shell else 'full',
-                token=token if args.shell else None, manual_review_required=True,
+                token=token if args.shell else None, tablet=bool(args.tablet), manual_review_required=True,
                 screenshots={p.name: digest(p) for p in sorted(root.glob('*.png'))})
     (root / 'receipt.json').write_text(json.dumps(info, indent=2)+'\n')
     print('Evidence:', root)
@@ -114,7 +130,9 @@ def witness(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path)
-    parser.add_argument('--shell', action='store_true')
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument('--shell', action='store_true')
+    variants.add_argument('--tablet', type=Path, help='path to compiled tools/vbox-tablet.c; full disk only')
     parser.add_argument('--vbox', default='VBoxManage')
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--boot-seconds', type=int, default=15)

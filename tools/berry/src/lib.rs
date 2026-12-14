@@ -18,6 +18,7 @@ pub mod qr;
 pub mod run_dir;
 pub mod semantic_snapshot;
 pub mod semantic_tap;
+pub mod semantic_tree;
 pub mod symbolize;
 pub mod tls;
 pub mod vnc_cfg;

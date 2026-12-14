@@ -1,4 +1,4 @@
-//! Poll one direct-attached USB boot keyboard on the KBD1 xHCI layout.
+//! Poll a direct USB boot keyboard and optionally one verified absolute tablet.
 //! One owner (task_console) and a fixed FIFO of interrupt transfers keep the
 //! event-ring consumer bounded. No IRQ, hotplug, hubs, LEDs, autorepeat or persistence.
 //! If anything fails the PL011 input remains live. Never probe unknown boards.
@@ -52,13 +52,16 @@ const REPORT: usize = 36864;
 // queued transfer owns a different cache line until its completion is consumed.
 const REPORTS: usize = 16;
 const REPORT_STRIDE: usize = 64;
-const _: () = assert!(REPORT + REPORTS * REPORT_STRIDE <= 40960);
+const _: () = assert!(BANK + REPORT + REPORTS * REPORT_STRIDE <= ARENA_SIZE);
+// Separate input/output contexts, control ring, interrupt ring and buffers.
+const BANK: usize = 6 * 4096;
+const ARENA_SIZE: usize = INPUT + 2 * BANK;
 #[repr(C, align(4096))]
-struct Arena([u8; 40960]);
+struct Arena([u8; ARENA_SIZE]);
 // Coherent DMA on the admitted virtual controller only. The static arena is
 // part of the kernel image, always resident and never passed to another driver.
 // Aligned volatile accesses and dsb publish complete TRBs before the doorbell.
-static mut DMA: Arena = Arena([0; 40960]);
+static mut DMA: Arena = Arena([0; ARENA_SIZE]);
 static READY: AtomicBool = AtomicBool::new(false);
 pub fn publish(addr: u64) {
     let note = if hal::high_mmio() { *b"HIV3" } else { *b"KBD1" };
@@ -75,7 +78,7 @@ fn log(name: &[u8], v: u64) {
     hal::uart_puts(b"\n");
 }
 fn ptr(off: usize) -> *mut u8 {
-    assert!(off < 40960);
+    assert!(off < ARENA_SIZE);
     (core::ptr::addr_of_mut!(DMA) as *mut u8).wrapping_add(off)
 }
 fn pa(off: usize) -> u64 {
@@ -173,7 +176,18 @@ impl Event {
         self.s >> 24
     }
 }
+struct Tablet {
+    slot: u32,
+    dci: u32,
+    intr: Ring,
+    pending: [u64; REPORTS],
+    oldest: usize,
+    // Retain a blocked transition until the desktop channel is writable.
+    retry: Option<[u8; 6]>,
+    down: bool,
+}
 pub struct Keyboard {
+    tablet: Option<Tablet>,
     cmd: Ring,
     control: Ring,
     intr: Ring,
@@ -236,7 +250,7 @@ impl Keyboard {
         wr(db(), 0);
         Some(self.completion(33, t)?.c >> 24)
     }
-    fn setup(&mut self, req: u16, value: u16, index: u16, n: u16) -> Option<()> {
+    fn setup(&mut self, bank: usize, req: u16, value: u16, index: u16, n: u16) -> Option<()> {
         let d = req as u64 | ((value as u64) << 16) | ((index as u64) << 32) | ((n as u64) << 48);
         self.control.trb(
             d,
@@ -248,9 +262,10 @@ impl Keyboard {
                 return None;
             }
             for i in (0..n as usize).step_by(4) {
-                set(DESC + i, 0);
+                set(bank + DESC + i, 0);
             }
-            self.control.trb(pa(DESC), n as u32, (3 << 10) | (1 << 16));
+            self.control
+                .trb(pa(bank + DESC), n as u32, (3 << 10) | (1 << 16));
         }
         let t = self.control.trb(
             0,
@@ -268,7 +283,8 @@ impl Keyboard {
             (1 << 10) | (1 << 5) | (1 << 2),
         );
     }
-    fn port(&mut self, id: u32) -> Option<()> {
+    fn port(&mut self, id: u32, bank: usize) -> Option<()> {
+        let tablet = bank != 0;
         let po = OP + 0x400 + ((id - 1) as usize) * 16;
         let st = rd(po);
         log(b"root port", id as u64);
@@ -297,32 +313,53 @@ impl Keyboard {
         wr(po, (st & 0x0e00_0200) | 0x00fe_0000);
         self.slot = self.command(9, 0, 0)?;
         log(b"slot", self.slot as u64);
-        if !(1..=32).contains(&self.slot) {
+        if !(1..=32).contains(&self.slot) || (tablet && self.slot == 1) {
             return None;
         }
-        set64(self.slot as usize * 8, pa(OUTPUT));
-        set(INPUT + 4, 3);
-        set(INPUT + 32, (speed << 20) | (1 << 27));
-        set(INPUT + 36, id << 16);
-        set(INPUT + 68, (3 << 1) | (4 << 3) | (mps << 16));
-        set64(INPUT + 72, pa(CTRL) | 1);
-        set(INPUT + 80, 8);
-        self.command(11, pa(INPUT), self.slot)?;
-        self.setup(0x0680, 0x100, 0, 18)?;
-        let device = d32(DESC + 8);
+        set64(self.slot as usize * 8, pa(bank + OUTPUT));
+        set(bank + INPUT + 4, 3);
+        set(bank + INPUT + 32, (speed << 20) | (1 << 27));
+        set(bank + INPUT + 36, id << 16);
+        set(bank + INPUT + 68, (3 << 1) | (4 << 3) | (mps << 16));
+        set64(bank + INPUT + 72, pa(bank + CTRL) | 1);
+        set(bank + INPUT + 80, 8);
+        self.command(11, pa(bank + INPUT), self.slot)?;
+        self.setup(bank, 0x0680, 0x100, 0, 18)?;
+        let device = d32(bank + DESC + 8);
         log(b"device", device as u64);
-        self.setup(0x0680, 0x200, 0, 9)?;
-        let total = (d32(DESC) >> 16) as usize;
+        self.setup(bank, 0x0680, 0x200, 0, 9)?;
+        let total = (d32(bank + DESC) >> 16) as usize;
         if !(9..=1024).contains(&total) {
             return None;
         }
-        self.setup(0x0680, 0x200, 0, total as u16)?;
+        self.setup(bank, 0x0680, 0x200, 0, total as u16)?;
         let mut buf = [0u8; 1024];
         sync();
         for (i, b) in buf[..total].iter_mut().enumerate() {
-            *b = unsafe { ptr(DESC + i).read_volatile() };
+            *b = unsafe { ptr(bank + DESC + i).read_volatile() };
         }
-        let Some(endpoint) = hid::endpoint(&buf[..total]) else {
+        let endpoint = if tablet {
+            if device != 0x0021_80ee || speed != 1 || buf[..total] != hid::TABLET_CONFIG {
+                return None;
+            }
+            self.setup(bank, 0x0681, 0x2200, 0, hid::TABLET_REPORT.len() as u16)?;
+            sync();
+            for (i, &expected) in hid::TABLET_REPORT.iter().enumerate() {
+                if unsafe { ptr(bank + DESC + i).read_volatile() } != expected {
+                    return None;
+                }
+            }
+            Some(hid::Endpoint {
+                interface: 0,
+                number: 1,
+                max_packet: 8,
+                interval: 10,
+                config: 1,
+            })
+        } else {
+            hid::endpoint(&buf[..total])
+        };
+        let Some(endpoint) = endpoint else {
             // A mouse or camera can enumerate first. Do not leave a slot or
             // context live while reusing its storage for the next device.
             self.command(10, 0, self.slot)?;
@@ -337,32 +374,31 @@ impl Keyboard {
         } else {
             (endpoint.interval.ilog2() + 3).min(10)
         };
-        let slot = d32(OUTPUT);
-        set(INPUT + 4, 1 | (1 << self.dci));
-        set(INPUT + 32, (slot & 0x07ff_ffff) | (self.dci << 27));
-        set(INPUT + 36, d32(OUTPUT + 4));
-        set(INPUT + 40, 0);
-        set(INPUT + 44, 0);
-        let c = INPUT + (1 + self.dci as usize) * 32;
+        let slot = d32(bank + OUTPUT);
+        set(bank + INPUT + 4, 1 | (1 << self.dci));
+        set(bank + INPUT + 32, (slot & 0x07ff_ffff) | (self.dci << 27));
+        set(bank + INPUT + 36, d32(bank + OUTPUT + 4));
+        set(bank + INPUT + 40, 0);
+        set(bank + INPUT + 44, 0);
+        let c = bank + INPUT + (1 + self.dci as usize) * 32;
         set(c, interval << 16);
         set(c + 4, (max << 16) | (7 << 3) | (3 << 1));
-        set64(c + 8, pa(INTR) | 1);
+        set64(c + 8, pa(bank + INTR) | 1);
         set(c + 16, (max << 16) | 8);
-        self.command(12, pa(INPUT), self.slot)?;
-        self.setup(0x0900, u16::from(endpoint.config), 0, 0)?;
+        self.command(12, pa(bank + INPUT), self.slot)?;
+        self.setup(bank, 0x0900, u16::from(endpoint.config), 0, 0)?;
         // This emulated boot keyboard stalls SET_PROTOCOL even though its
         // default reports have the 8-byte boot format. Restrict the quirk.
-        if !(hal::high_mmio() && device == 0x0010_80ee && endpoint.interface == 0 && max == 8) {
-            self.setup(0x0b21, 0, u16::from(endpoint.interface), 0)?;
+        if !tablet
+            && !(hal::high_mmio() && device == 0x0010_80ee && endpoint.interface == 0 && max == 8)
+        {
+            self.setup(bank, 0x0b21, 0, u16::from(endpoint.interface), 0)?;
         }
-        for index in 0..REPORTS {
-            self.enqueue_report(index);
-        }
-        wr(db() + self.slot as usize * 4, self.dci);
+        // Arm interrupt rings only after all control completions have drained.
         Some(())
     }
 
-    pub fn open() -> Option<Self> {
+    pub fn open(desktop: bool) -> Option<Self> {
         if !READY.swap(false, Ordering::AcqRel) || !hal::alt_board() {
             return None;
         }
@@ -398,6 +434,7 @@ impl Keyboard {
             old
         };
         let mut k = Self {
+            tablet: None,
             cmd: Ring::new(CMD),
             control: Ring::new(CTRL),
             intr: Ring::new(INTR),
@@ -460,7 +497,50 @@ impl Keyboard {
                 set(off, 0);
             }
             k.control = Ring::new(CTRL);
-            if k.port(id).is_some() {
+            if k.port(id, 0).is_some() {
+                // The measured high-MMIO topology has a keyboard on port 1
+                // and an absolute tablet on port 2. No hotplug or hub scans.
+                if desktop
+                    && hal::high_mmio()
+                    && id == 1
+                    && k.slot == 1
+                    && n >= 2
+                    && rd(OP + 0x410) & 1 != 0
+                {
+                    let (slot, dci) = (k.slot, k.dci);
+                    k.slot = 0;
+                    k.control = Ring::new(CTRL + BANK);
+                    if k.port(2, BANK).is_some() {
+                        let mut intr = Ring::new(INTR + BANK);
+                        let mut pending = [0; REPORTS];
+                        for (index, p) in pending.iter_mut().enumerate() {
+                            *p = intr.trb(
+                                pa(BANK + REPORT + index * REPORT_STRIDE),
+                                8,
+                                (1 << 10) | (1 << 5) | (1 << 2),
+                            );
+                        }
+                        k.tablet = Some(Tablet {
+                            slot: k.slot,
+                            dci: k.dci,
+                            intr,
+                            pending,
+                            oldest: 0,
+                            retry: None,
+                            down: false,
+                        });
+                        wr(db() + k.slot as usize * 4, k.dci);
+                        hal::uart_puts(b"xhci: absolute tablet ready\n");
+                    } else if k.slot != 0 && k.slot != slot {
+                        k.command(10, 0, k.slot)?;
+                        set64(k.slot as usize * 8, 0);
+                    }
+                    (k.slot, k.dci) = (slot, dci);
+                }
+                for index in 0..REPORTS {
+                    k.enqueue_report(index);
+                }
+                wr(db() + k.slot as usize * 4, k.dci);
                 hal::uart_puts(b"xhci: HID console ready\n");
                 return Some(k);
             }
@@ -481,11 +561,19 @@ impl Keyboard {
         unsafe { ((VA + pci_base() + 4) as *mut u16).write_volatile(self.saved_command) };
         sync();
     }
-    pub fn poll(&mut self, dst: &mut [u8]) -> usize {
+    pub fn poll(&mut self, dst: &mut [u8], mut send: impl FnMut(&[u8; 6]) -> bool) -> usize {
         if !self.active || dst.is_empty() {
             return 0;
         }
         let mut n = 0;
+        if let Some(t) = &mut self.tablet {
+            if let Some(packet) = t.retry {
+                if !send(&packet) {
+                    return 0;
+                }
+                t.retry = None;
+            }
+        }
         let mut rearmed = false;
         for _ in 0..REPORTS {
             if dst.len() - n < 18 {
@@ -493,6 +581,38 @@ impl Keyboard {
             }
             let Some(e) = self.dequeue() else { break };
             if e.ty() != 32 {
+                continue;
+            }
+            if let Some(t) = self.tablet.as_mut().filter(|t| t.slot == e.c >> 24) {
+                if (e.c >> 16) & 31 != t.dci
+                    || e.p != t.pending[t.oldest]
+                    || e.code() != 1
+                    || e.s & 0x00ff_ffff != 0
+                {
+                    self.quiesce();
+                    log(b"tablet status", e.code() as u64);
+                    break;
+                }
+                sync();
+                let off = BANK + REPORT + t.oldest * REPORT_STRIDE;
+                let report = core::array::from_fn(|i| unsafe { ptr(off + i).read_volatile() });
+                t.pending[t.oldest] = t.intr.trb(pa(off), 8, (1 << 10) | (1 << 5) | (1 << 2));
+                t.oldest = (t.oldest + 1) % REPORTS;
+                wr(db() + t.slot as usize * 4, t.dci);
+                if t.intr.index == REPORTS && t.intr.cycle == 0 {
+                    hal::uart_puts(b"xhci: tablet ring wrapped\n");
+                }
+                if let Some(packet) = hid::tablet_packet(report) {
+                    let pressed = packet[1] != 0;
+                    if pressed || t.down {
+                        if !send(&packet) {
+                            t.retry = Some(packet);
+                            t.down = pressed;
+                            break;
+                        }
+                    }
+                    t.down = pressed;
+                }
                 continue;
             }
             if e.c >> 24 != self.slot
