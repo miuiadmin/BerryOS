@@ -90,13 +90,16 @@ def verify(log, denied):
     require(re.findall(rb'APP ok n=(\d+)\n', log) == ([] if denied else [b'10']), 'batch count')
 
 
-def boot(kernel, rootfs, log, timeout, denied):
+def boot(kernel, rootfs, log, timeout, denied, *, disk=None):
     require(rootfs.stat().st_size <= 32 * 1024**2, 'fixture needs a single fw_cfg volume')
     args = ['qemu-system-aarch64', '-machine', 'virt', '-cpu', 'cortex-a72', '-m', '128M',
             '-accel', 'tcg', '-nographic', '-monitor', 'none', '-serial', 'stdio', '-net', 'none',
             '-kernel', kernel, '-fw_cfg', 'name=opt/berry/rootfs0,file=' + str(rootfs).replace(',', ',,'),
             '-global', 'virtio-mmio.force-legacy=false', '-device', 'virtio-tablet-device,id=tab0',
             '-no-reboot']
+    if disk is not None:
+        args += ['-drive', 'if=none,id=drv0,format=raw,cache.writeback=off,file=' +
+                 str(disk).replace(',', ',,'), '-device', 'virtio-blk-device,drive=drv0']
     deadline = time.monotonic() + timeout
     with log.open('xb') as stream:
         vm = subprocess.Popen(args, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
@@ -104,6 +107,7 @@ def boot(kernel, rootfs, log, timeout, denied):
         try:
             while time.monotonic() < deadline:
                 data = log.read_bytes().replace(b'\r', b'')
+                require(b'KERNEL PANIC' not in data, f'kernel panic: {log}')
                 if re.search(rb'APPUI ok n=\d+\n', data):
                     break
                 require(vm.poll() is None and b'EXC panic' not in data, f'boot failed: {log}')
