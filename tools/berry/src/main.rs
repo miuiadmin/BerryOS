@@ -93,7 +93,13 @@ enum Cmd {
         /// Repeat for 2..32 consecutive frames in capture order: positive LE u64 frame number + P0 records.
         #[arg(long, required = true)]
         frame: Vec<PathBuf>,
-        /// Independent, complete berry.semantic-snapshot.v1 JSON expectation.
+        /// Compare complete semantic trees instead of snapshots.
+        #[arg(long)]
+        tree: bool,
+        /// Require every nonzero parent_id to resolve within its frame.
+        #[arg(long, requires = "tree")]
+        whole_tree: bool,
+        /// Independent, complete berry.semantic-snapshot.v1 or (--tree) berry.semantic-tree.v1 JSON.
         #[arg(long)]
         expect: PathBuf,
     },
@@ -846,8 +852,18 @@ fn dispatch(cli: Cli) -> Result<()> {
             whole_tree,
             expect,
         }) => semantic_tree::run(&input, whole_tree, expect.as_deref(), cli.json),
-        Some(Cmd::SemanticStable { frame, expect }) => {
-            semantic_snapshot::stable(&frame, &expect, cli.json)
+        Some(Cmd::SemanticStable {
+            frame,
+            expect,
+            tree,
+            whole_tree,
+        }) => {
+            let projection = if tree {
+                semantic_snapshot::Projection::Tree { whole_tree }
+            } else {
+                semantic_snapshot::Projection::Snapshot
+            };
+            semantic_snapshot::stable_with_projection(&frame, &expect, projection, cli.json)
         }
         Some(Cmd::SemanticTap {
             run,
