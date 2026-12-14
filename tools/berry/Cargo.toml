@@ -61,6 +61,8 @@ pollster = "1.0.1"
 bytemuck = "1.25.2"
 
 [dev-dependencies]
+berry-gfx = { path = "../../user/berry-gfx" }
+berry-svcctl = { path = "../../user/berry-svcctl" }
 # 仅测试字节恒等对拍消费（BSHRC 刀 T1：berry 写者产物 vs mkfat build_volume
 # 造盘产物整盘逐字节等值＝写方言≡造盘方言同源证）；零外部 crate。
 mkfat = { path = "../../tools/mkfat" }
