@@ -39,6 +39,8 @@ def build(folder, tag, commit, run_id, screenshot=None):
             raise ValueError('screenshot does not match the tested Desktop disk')
         preview = 'data:image/png;base64,' + base64.b64encode(png).decode()
     template = (TOOLS / 'download-center.html').read_text(encoding='utf-8')
+    writer = (TOOLS / 'browser-disk.js').read_text(encoding='utf-8')
+    template = template.replace('@@DISK_WRITER@@', writer)
     config = dict(tag=tag, commit=commit, run=run_id, disks=data)
     return (template.replace('@@CONFIG@@', json.dumps(config, sort_keys=True))
             .replace('@@LOGO@@', base64.b64encode(logo).decode()).replace('@@SCREEN@@', preview))
