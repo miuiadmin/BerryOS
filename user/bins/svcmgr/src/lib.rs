@@ -16,5 +16,6 @@ pub mod block_probe;
 pub mod dpgyield;
 pub mod fontgift;
 pub mod fs_gifts;
+pub mod fs_watch;
 pub mod version;
 pub mod wakehints;

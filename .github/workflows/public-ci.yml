@@ -93,6 +93,9 @@ jobs:
       - name: ARM64 API v1 generated SDK application cold boot
         run: python3 -B tools/smoke-sdk-scaffold.py --output out/logs/sdk-scaffold
 
+      - name: ARM64 fsmgr termination and continued bsh input
+        run: python3 -B tools/smoke-fsmgr-exit.py --output out/logs/fsmgr-exit
+
       - name: ARM64 boot 冒烟（QEMU virt，32 标记）
         env:
           SMOKE_PHASES: boot
