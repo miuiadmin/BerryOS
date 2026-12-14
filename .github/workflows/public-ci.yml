@@ -176,6 +176,7 @@ jobs:
           sudo apt-get install -y -qq ovmf
           rustc --edition 2021 --test arch/x86_64/src/bsh_channel.rs -o "$RUNNER_TEMP/bsh-channel-test"
           "$RUNNER_TEMP/bsh-channel-test"
+          python3 tools/test-bsh-receipts.py
           bash tools/check-bsh-x86.sh --boot /usr/share/OVMF/OVMF_CODE_4M.fd \
             /usr/share/OVMF/OVMF_VARS_4M.fd out/logs/bsh-start
 
