@@ -203,6 +203,8 @@ jobs:
 
       - name: x86_64 OVMF 内核交接（真实 ELF）
         run: |
+          rustc --edition 2021 --test arch/x86_64/src/efi_console.rs -o "$RUNNER_TEMP/x86-efi-console-test"
+          "$RUNNER_TEMP/x86-efi-console-test"
           rustc --edition 2021 --test arch/x86_64/src/efi_set1.rs -o "$RUNNER_TEMP/x86-efi-set1-test"
           "$RUNNER_TEMP/x86-efi-set1-test"
           rustc --edition 2021 --test arch/x86_64/src/efi_user_stack.rs -o "$RUNNER_TEMP/x86-efi-user-stack-test"
