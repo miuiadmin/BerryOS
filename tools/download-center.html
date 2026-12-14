@@ -2,15 +2,30 @@
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'"><title>BerryOS · 下载中心</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f4f6fb;color:#14223b;font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}main,header,footer{width:min(1090px,92%);margin:auto}header,footer,.row,.brand,nav{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}header{padding:22px 0;border-bottom:1px solid #dce2ef}.brand{font-size:23px;letter-spacing:-1px;font-weight:720;gap:9px}.brand img{width:35px;background:#14284a;border-radius:12px}a{color:#2357bb;text-decoration:none}a:hover{text-decoration:underline}button,.cta{font:inherit;font-weight:600;cursor:pointer;border:0;color:inherit;background:none;border-radius:11px;padding:10px 18px}button:hover{background:#e7edff}button:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid #5080ff;outline-offset:3px}.pill,.tag{font-size:12px;font-weight:600;letter-spacing:.4px;color:#295cb4;background:#e5edff;border-radius:9px;padding:5px 10px}.intro{padding:35px 0 23px}h1{font-size:clamp(32px,5vw,52px);line-height:1.2;letter-spacing:-1.6px;margin:0 0 10px}p{margin:7px 0;color:#52637e}nav{background:#e5eaf4;border-radius:13px;gap:2px;padding:4px}nav button{min-width:108px}nav [aria-pressed=true]{background:white;box-shadow:0 1px 5px #0e244619;color:#1648b2}.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.card,.verify,details{background:white;border:1px solid #dce3f0;border-radius:21px;padding:24px;min-width:0}.card{display:flex;flex-direction:column;gap:14px}.art{height:182px;border-radius:14px;background:linear-gradient(125deg,#b8e5ff,#ccd6ff);display:grid;place-items:center;overflow:hidden}.art img{height:164px;border:4px solid #0a172b;border-radius:9px;box-shadow:0 8px 19px #11265345}.term{background:#101d36;color:#f1f6ff;justify-items:start;align-content:center;padding:22px;gap:12px;font:15px/1.45 ui-monospace,monospace}.term span{color:#85ddc7}.term small{color:#aac1e4}.card h2{font-size:29px;line-height:1.2;letter-spacing:-.8px;margin:0}.body{flex:1}.name,code{font:13px/1.55 ui-monospace,monospace;overflow-wrap:anywhere;color:#475a7b}.cta{display:block;text-align:center;background:#2059d4;color:white;padding:13px}.cta:hover{background:#1644a9;text-decoration:none}.links{font-size:13px}.links button{font-size:13px;color:#2357bb;padding:4px 7px}.verify{margin:18px 0;display:grid;grid-template-columns:1fr 1fr;gap:20px;align-items:center}h3{font-size:21px;margin:0}.drop{width:100%;background:#f4f7ff;border:1px dashed #7998d6;color:#214eac;padding:23px}.over{background:#dbe8ff}#result{display:block;overflow-wrap:anywhere;font-size:14px}#result:empty{display:none}.ok{color:#06694b}.error{color:#a52d34}details{padding:16px 24px}summary{cursor:pointer;font-weight:600}footer{padding:22px 0 38px;font-size:13px;color:#516481}#notice{font-size:13px;color:#244fa4}#notice:empty{display:none}[hidden]{display:none!important}@media(max-width:720px){.grid,.verify{grid-template-columns:1fr}.card,.verify{padding:17px}.intro{padding:22px 0 16px}nav{width:100%}nav button{flex:1;min-width:0}.art{height:158px}.art img{height:140px}.card h2{font-size:24px}header{padding:14px 0}.tag{font-size:11px}.links{gap:6px}}
+
+#exporter{padding:22px;border-radius:20px;background:#fff;border:1px solid #dce3f0;margin:0 0 18px}
+#exporter h3{font-size:22px}#exporter .line{display:flex;align-items:center;flex-wrap:wrap;gap:12px;padding:16px 0 0;margin-top:14px;border-top:1px solid #e3e9f3}
+#exporter strong{margin-right:auto}#exporter select,#exporter input{font:inherit;color:inherit;background:#f6f8fc;border:1px solid #a8bbdb;border-radius:9px;padding:7px 10px;max-width:100%}#exporter input{width:95px}
+#exporter button{background:#2059d4;color:white}#exporter button:hover{background:#1548b6}#exporter button:disabled{opacity:.5;cursor:wait}#exporter #forget{color:#264f92;background:#edf3ff}#exporter small{display:block;color:#52637e;margin:6px 0 0}#export-status{display:block;overflow-wrap:anywhere;margin-top:10px}#export-status:empty{display:none}
+@media(max-width:600px){#exporter{padding:16px}#exporter .line button{width:100%}#exporter .line strong{flex-basis:100%}}
 </style></head>
 <body><header><div class="brand"><img src="data:image/svg+xml;base64,@@LOGO@@" alt="">BerryOS</div><a class="tag" id="release" target="_blank" rel="noopener"></a></header>
 <main><noscript>请启用 JavaScript，或访问 <a href="https://github.com/miuiadmin/BerryOS/releases">GitHub Releases</a>。</noscript>
 <section class="intro row"><div><h1>选择你的 BerryOS</h1><p>按虚拟机或设备的 CPU 架构选盘。下载的是可启动硬盘镜像，不是安装 ISO。</p></div><nav aria-label="来宾处理器架构"><button aria-pressed="true" data-cpu="arm64">ARM64</button><button aria-pressed="false" data-cpu="x86_64">x86_64</button></nav></section>
 <section id="cards" class="grid" aria-live="polite"></section><div id="notice" role="status"></div>
-<section class="verify"><div><h3>校验本地镜像</h3><p>选择或拖入原始 .img，按文件内容识别四个版本。文件只在本机读取，不会上传。</p></div><div><button class="drop" id="drop">选择文件或拖到这里</button><input id="file" type="file" accept=".img" hidden><output id="result" aria-live="polite"></output></div></section>
+<section class="verify"><div><h3>校验 IMG，生成虚拟磁盘</h3><p>选择或拖入下载的原始 .img。校验通过后可导出 VDI 或 VMDK，无需安装转换工具。文件留在本机。</p></div><div><button class="drop" id="drop">选择文件或拖到这里</button><input id="file" type="file" accept=".img" hidden><output id="result" aria-live="polite"></output></div></section>
+<section id="exporter" hidden aria-label="本地磁盘导出">
+ <div class="row"><h3 id="disk-title"></h3><button id="forget">移除镜像</button></div>
+ <div class="line"><strong>系统盘 · 由已校验的 IMG 转换</strong><label>格式 <select id="format"><option value="vdi">VDI</option><option value="vmdk">VMDK</option></select></label><button id="system-save">保存系统盘</button></div>
+ <div id="profile-panel" hidden><div class="line"><strong>空白数据盘 · 可选</strong><label>分区 <input id="size" type="number" min="16" max="2047" step="1" value="256" required> MiB</label><button id="profile-save">保存新数据盘</button></div>
+ <small id="capacity"></small><p>VirtualBox：系统盘挂 Intel AHCI 端口 0，数据盘挂端口 1。只在首次使用时创建空盘；已有数据请继续挂原盘，勿用新空盘覆盖。</p></div>
+ <small>容器转换不改变 CPU 架构。VMDK 为单文件格式，请保持下载文件名。生成 VMDK 不代表 VMware 已通过启动测试。</small>
+ <output id="export-status" aria-live="polite"></output>
+</section>
 <details><summary>如何启动和核对来源？</summary><p>ARM64 · Apple Silicon 上实测 VirtualBox 7.2.22：EFI、1 核、2048 MiB、VMSVGA 32 MiB、SATA AHCI 端口 0、USB xHCI 键盘、USB Tablet，关闭网络和串口。Desktop 可点文件图标；Core 开机进入 bsh。</p><p id="sata-info" hidden>ARM64 · 原生数据盘：Intel AHCI 端口 0 挂系统盘，端口 1 挂对应产品的独立数据盘。仅验证上述 VirtualBox 布局。重新启动时复用可写数据盘。<a id="sata-doc">创建与挂载步骤 ↗</a></p><p>x86_64 · 预览版在 QEMU q35、OVMF、256 MiB、SATA、VGA 和 PS/2 下验证。此架构暂无桌面版。Diagnostics 仅用于 EFI 诊断。</p><p>需要 VDI 时使用 <code>qemu-img convert -f raw -O vdi 原盘.img 新磁盘.vdi</code>。请使用新文件名。转换格式不改变处理器架构，也不代表 VMware 已通过启动测试。</p><p>页面内置对应标签的 SHA-256。若页面来源不确定，请去 GitHub 独立对照清单。<a id="record">构建记录</a> · <a id="run">发布作业</a></p><p>提交 <code id="commit"></code></p></details>
 </main><footer><span>BerryOS · 开源操作系统</span><a id="repo" href="https://github.com/miuiadmin/BerryOS" target="_blank" rel="noopener">GitHub ↗</a></footer>
 <script>
+@@DISK_WRITER@@
 const cfg=@@CONFIG@@;
 const base='https://github.com/miuiadmin/BerryOS', url=base+'/releases/download/'+cfg.tag+'/';
 const el=id=>document.getElementById(id), disks=Object.entries(cfg.disks);
@@ -26,9 +41,41 @@ if(version && (+version[1]>2 || (+version[1]===2 && (+version[2]>1 || (+version[
 }
 el('release').textContent=cfg.tag+' · 预发行 ↗';el('release').href=base+'/releases/tag/'+cfg.tag;
 el('record').href=url+'build-record.json';el('run').href=base+'/actions/runs/'+cfg.run;el('commit').textContent=cfg.commit;
-let seq=0;
+let seq=0, verified=null;
+function forgetDisk(){
+ verified=null;el('exporter').hidden=true;el('export-status').textContent='';
+ el('profile-panel').hidden=true;el('format').value='vdi';
+}
+function updateCapacity(){
+ const field=el('size');
+ el('capacity').textContent=field.validity.valid ? `整盘 ${field.valueAsNumber+1} MiB（含 1 MiB 前导区）。稀疏文件初始较小，使用时逐渐增长。` : '分区必须是 16 至 2047 的整数 MiB。';
+ el('profile-save').disabled=!field.validity.valid;
+}
+function ready(key,d,bytes){
+ verified={key,d,bytes};
+ el('disk-title').textContent=`${text[key][0]} · ${d.arch} · 本地导出`;
+ const expandable=!el('sata-info').hidden && (+version[1]>2 || +version[2]>1 || +version[3]>=12);
+ el('profile-panel').hidden=!(expandable && d.arch==='arm64' && ['desktop','core'].includes(key));
+ el('size').value='256';updateCapacity();el('exporter').hidden=false;
+}
+function saveDisk(data){
+ if(!verified || (data && el('profile-panel').hidden))return;
+ const {key,d,bytes}=verified, fmt=el('format').value, status=el('export-status');
+ try{
+  const mib=el('size').valueAsNumber;
+  const name=d.file.slice(0,-4)+(data?`-data-${mib}MiB`:'')+'.'+fmt;
+  const source=data?BerryDisk.profile(key,mib):{bytes,size:d.bytes};
+  const blob=BerryDisk.encode(source,fmt,name);
+  const link=document.createElement('a');link.href=URL.createObjectURL(blob);link.download=name;
+  document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+  status.className='ok';status.textContent='已请求浏览器保存：'+name;
+ }catch(e){status.className='error';status.textContent=e.message;}
+}
+el('system-save').onclick=()=>saveDisk(false);el('profile-save').onclick=()=>saveDisk(true);
+el('size').oninput=updateCapacity;el('format').onchange=()=>{el('export-status').textContent=''};
+el('forget').onclick=()=>{seq++;forgetDisk();el('result').textContent='';el('drop').focus()};
 function select(cpu){
- seq++;el('result').textContent='';
+ seq++;forgetDisk();el('result').textContent='';
  document.querySelectorAll('[data-cpu]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.cpu===cpu)));
  el('cards').replaceChildren();el('notice').textContent='';
  for(const key of (cpu==='arm64'?['desktop','core']:['core-preview','diagnostics'])){
@@ -42,16 +89,19 @@ function select(cpu){
 document.querySelectorAll('[data-cpu]').forEach(b=>b.onclick=()=>select(b.dataset.cpu));select('arm64');
 
 async function check(file){
- const ticket=++seq, result=el('result');result.className='';result.textContent='正在校验…';
+ forgetDisk();const ticket=++seq, result=el('result');result.className='';result.textContent='正在校验…';
  try{
   if(!file||!disks.some(([,d])=>d.bytes===file.size))throw Error('大小与本版四张原盘均不符。请先解压，并选择原始 IMG。');
   if(!globalThis.crypto?.subtle)throw Error('当前环境不支持本地摘要计算，请使用桌面 Chrome 或核对校验清单。');
-  const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer())),b=>b.toString(16).padStart(2,'0')).join('');
+  const bytes=new Uint8Array(await file.arrayBuffer());
+  if(ticket!==seq)return;
+  const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');
   if(ticket!==seq)return;
   const match=disks.find(([,d])=>d.sha===hash&&d.bytes===file.size);
   if(!match)throw Error('SHA-256 不匹配，请核对版本或重新下载。');
   const [key,d]=match;
   if(d.arch!==document.querySelector('[aria-pressed=true]').dataset.cpu){result.className='error';result.textContent=`文件完整，但架构与当前选项不同：${text[key][0]} / ${d.arch}。请确认虚拟机架构。`;return}
+  ready(key,d,bytes);
   result.className='ok';result.textContent=`校验通过 · ${text[key][0]} / ${d.arch} · ${cfg.tag}`+(file.name!==d.file?'。文件名不同，实际内容对应 '+d.file:'');
  }catch(e){if(ticket===seq){result.className='error';result.textContent=e.message}}
 }

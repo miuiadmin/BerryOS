@@ -55,6 +55,10 @@ just download diagnostics   # x86_64 诊断工具
 
 ARM64 在指定配置的 VirtualBox 7.2.22 和 Parallels Desktop 27 上验证了桌面和命令行。VirtualBox 的 USB Tablet 点击路径见 [beta.9 说明](https://github.com/miuiadmin/BerryOS/releases/tag/v0.2.1-beta.9)。需要 VDI 或 VMDK 时用 `just export-vm-images <原盘.img>` 本地转换；转换不改变 CPU 架构。VMware 本体尚未验收。
 
+### 用浏览器生成虚拟磁盘
+
+打开[下载中心](https://miuiadmin.github.io/BerryOS/)，选择**来宾**架构，下载原始 IMG，再拖入校验框。SHA-256 匹配后可另存为 VDI 或单文件 VMDK，无需安装转换工具，文件不会上传。ARM64 beta.12 还可生成独立**空白**数据盘，分区可选 16～2047 MiB，页面默认 256 MiB。仅新建环境需要空盘，已有数据请继续复用原盘并关机备份。格式转换不改变处理器架构，也不代表 VMware 本体验收。
+
 ### ARM64 数据容量与离线迁移（beta.12）
 
 `just core-data new.img 256` 或 `just desktop-data new.img 256` 可**新建** 256 MiB 数据分区。容量可选 16～2047 的整数 MiB，默认 16；另含 1 MiB 前导区，整盘最大 2 GiB。请用对应的 beta.12 系统盘。旧版数据盘仍可直接使用；容量变大不改变单文件和根目录项上限。
