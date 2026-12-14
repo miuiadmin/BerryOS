@@ -120,6 +120,10 @@ rustup component add llvm-tools-preview
 bash tools/check-bsh-x86.sh
 ```
 
+**原 bsh 的 TLS 装载前置验收**：`berry-loader::x86_tls` 复用严格静态 ELF 门。只接受一个非空 `PT_TLS`，虚拟范围须被唯一 `PT_LOAD` 覆盖；非空模板必须与该段的文件支撑范围、首字节偏移一致。纯 BSS 不读文件字节。只支持零首字节偏斜、已按 `max(p_align, 8)` 补齐的块，块与自指针须同在一页。不支持的对齐不做猜测。
+
+调用方负责预留用户页并防止地址重叠。装载器先验页地址和全部边界，再清零、拷贝模板、在 `TP = 页基 + memsz` 写入自指针；失败不修改目标。上述 CI 对交叉链接的原 `bsh` 独立复算程序头、模板及 FS 负偏移。此处只验证宿主内存中的初始化结果，不创建页表、写 FS 寄存器或启动进程。固定 EFI 探针仍使用原 8/16/8 布局及原映射限制。
+
 ## 4. A 线第二站（M-G2）：Fusion 窗口
 
 ### V-5a Fusion 设备面实证（investigation-first，S-0/fw_cfg 方法论：先拿事实再写码）
