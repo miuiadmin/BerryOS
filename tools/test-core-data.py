@@ -37,6 +37,38 @@ class CoreDataTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             core.validate(self.disk)
 
+    def test_desktop_and_core_are_not_interchangeable(self):
+        desktop = self.root / 'desktop.img'
+        core.create(desktop, desktop=True)
+        core.validate(desktop, desktop=True)
+        before = core.sha(desktop)
+        with self.assertRaises(ValueError):
+            core.validate(desktop)
+        with self.assertRaises(ValueError):
+            core.validate(self.disk, desktop=True)
+        with self.assertRaises(FileExistsError):
+            core.create(desktop, desktop=True)
+        self.assertEqual(core.sha(desktop), before)
+
+    def test_desktop_has_private_profile_and_no_monitor_by_default(self):
+        import desktop_data
+        image = self.root / 'Desktop,full.img'
+        profile = self.root / 'data,persistent.img'
+        code = self.root / 'uefi.fd'
+        image.touch()
+        code.touch()
+        core.create(profile, desktop=True)
+        with patch.object(desktop_data, 'inspect') as verify:
+            args = desktop_data.command(image, profile, code, self.root)
+            verify.assert_called_once_with(image, 'full', None)
+        self.assertNotIn('-qmp', args)
+        self.assertNotIn('-display', args)
+        self.assertEqual(args[args.index('-serial') + 1], 'none')
+        self.assertIn('virtio-tablet-device', args)
+        self.assertIn('virtio-keyboard-device', args)
+        self.assertTrue(any('Desktop,,full.img' in a and 'snapshot=on' in a for a in args))
+        self.assertTrue(any('data,,persistent.img' in a and 'cache=directsync' in a for a in args))
+
     def test_no_symlink(self):
         alias = self.root / 'alias.img'
         alias.symlink_to(self.disk)
