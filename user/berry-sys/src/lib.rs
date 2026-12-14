@@ -41,6 +41,7 @@ mod x86_wire;
 mod x86_guest {
     use super::{nr, x86_wire};
     const _: () = assert!(x86_wire::PROCESS_EXIT == x86_wire::TAG | nr::PROCESS_EXIT as u32);
+    const _: () = assert!(x86_wire::HANDLE_CLOSE == x86_wire::TAG | nr::HANDLE_CLOSE as u32);
     core::arch::global_asm!(
         ".pushsection .text.berry_x86_exit,\"ax\",@progbits",
         include_str!("x86_exit.S"),

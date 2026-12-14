@@ -12,6 +12,7 @@ core::arch::global_asm!(
     include_str!("../../../user/berry-sys/src/x86_exit.S"),
     ".balign 16, 0",
     exit_word = const x86_wire::PROCESS_EXIT,
+    close_word = const x86_wire::HANDLE_CLOSE,
     check = sym probe_check,
     options(att_syntax),
 );

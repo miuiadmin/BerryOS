@@ -122,7 +122,11 @@ bash tools/check-bsh-x86.sh
 
 **x86_64 单执行体退出（非发行实验）**：正式逻辑号沿用 `PROCESS_EXIT`（`0x33`），x86 实验传输字为 `0x21520000 | 0x33`。仅精确匹配该字，不能把低位截断后派发到诊断号。`RAX` 传输字，`EDI` 有符号 32 位退出码，调用不返回；默认构建保持零陷入，第二次静态链接显式开启 `berry-sys/x86-guest-exit`，只准一处固定机器码桩。此特性只用于 BerryOS 交叉链接，不能把 musl 目标当作 Linux 可执行文件运行。其他正式调用仍不支持。静态对拍是构建检查，不是内核来源认证。
 
-内核仅在已钉死的 EFI 交接探针执行期受理该入口，PVH 和 mini 保持专用 ABI。内核内部以独立字段表示返回用户或恢复内核，不复用任何返回值哨兵。第 128 次 PING 选取使 `3*x+7` 回绕为 `-1` 的输入，验证该值能返回用户态。EFI 用户态另验证带标记的 `HANDLE_CLOSE`、无标记 `0x33` 和旧 `DONE` 都回 `-95`，再在 `exit` 时通过与交叉链接 `bsh` 同源的桩提交 `-37`；恢复 FS 并核对退出码后才报告成功。当前仅结束单个固定执行体，不是完整 Process 对象、句柄表清偿、信号唤醒或正式 `bsh` 启动。后续先接进程独立句柄表、控制台端与等待，再开放正式用户程序；不借用探针字节口。
+内核仅在已钉死的 EFI 交接探针执行期受理该入口，PVH 和 mini 保持专用 ABI。内核内部以独立字段表示返回用户或恢复内核，不复用任何返回值哨兵。第 128 次 PING 选取使 `3*x+7` 回绕为 `-1` 的输入，验证该值能返回用户态。EFI 用户态另验证未支持的带标记 `HANDLE_DUPLICATE`、无标记 `0x33` 和旧 `DONE` 都回 `-95`，再在 `exit` 时通过与交叉链接 `bsh` 同源的桩提交 `-37`；恢复 FS 并核对退出码后才报告成功。当前仅结束单个固定执行体，不是完整 Process 对象、句柄表清偿、信号唤醒或正式 `bsh` 启动。后续先接进程独立句柄表、控制台端与等待，再开放正式用户程序；不借用探针字节口。
+
+**固定 EFI 验证体控制台授权**：仅在原探针 ELF、首栈、页权限和 FS 安装通过后，内核才建立一次性授权。启动寄存器、`auxv` 与 `BERRY_CONSOLE=efi` 不携带权限。诊断口 3 参数 0 仍只查存在，参数 1 仅可领取一次（低 32 位输出、高 32 位输入，沿用 processargs 的输出在前顺序）。诊断口 4 的唯一参数为输入柄；口 5 的高 32 位须是输出柄，低 32 位仍走原字节值域检查。先查槽和方向，再访问设备；错向回 `-13`，空柄、未知柄、已关柄回 `-9`。仅此上下文接受 `HANDLE_CLOSE` 的精确实验传输字 `0x21520001`，不得截断高位；未领取、重复领取或退出后均无额外授能。已关槽不再分配，退出清空剩余授权。
+
+用户态必须先通过未领、重领、错向、超宽关闭负例，再使用真实句柄交互。退出命令先关输入，验证旧输入失效和重关被拒，凭仍有效的输出发送 `bye`；随后关输出、验证写被拒、拒绝重新领取。内核在退出时确认两槽已关，`X86 EFI console grants closed` 作为必需回执。双槽不分配堆、不加唤醒，不改变 PVH 和 mini。仅验证固定执行体的权限生命周期，不把诊断口作为 SDK 公开接口；通用进程仍须由 bootstrap 通道实际迁入独立句柄表。
 
 **原 bsh 的 TLS 装载前置验收**：`berry-loader::x86_tls` 复用严格静态 ELF 门。只接受一个非空 `PT_TLS`，虚拟范围须被唯一 `PT_LOAD` 覆盖；非空模板必须与该段的文件支撑范围、首字节偏移一致。纯 BSS 不读文件字节。只支持零首字节偏斜、已按 `max(p_align, 8)` 补齐的块，块与自指针须同在一页。不支持的对齐不做猜测。
 
@@ -146,7 +150,7 @@ bash tools/check-bsh-x86.sh
 
 **EFI 主线程静态 TLS（Variant II）**：固定 ELF 只接受 `[PT_LOAD, PT_TLS]`，后者只读，文件偏移和虚拟地址必须同时指向完整钉死的 RX 文件尾 32 字节 `.tdata`；`filesz/memsz/align = 32/80/8`。唯一 LOAD 另含 48 字节零尾，覆盖整个 TLS 虚拟范围。装载器先校验模板与 LOAD 绑定，再清零独立 RW-NX 页并复制模板，在 `0x202050` 写自指针。内核安装、读回 `IA32_FS_BASE`。仅 EFI 在 SysV 调用后由 CPL3 核验 `FS:0`、`FS:-80` 至 `FS:-56` 四个不同初值及 `FS:-48` 至 `FS:-8` 六个零值。逐字写入后经现有控制台查询 syscall 复核完整区间，保持 ping 计数。EFI 退出返回后恢复并读回原 FS 基址。本路径保持 IRQ 关闭，内核与 syscall 处理不依赖 FS；不含动态 TLS、DTV 或线程切换。
 
-串口与 GOP 窗口都须依次出现 `x86 entry registers and stack ok`、`x86 sysv amd64 call ok`、`x86 static TLS ok 32 80 8`、`x86-probe> `。冒烟在三条完整回执后才发命令，分别通过虚拟键盘和无 VGA 串口核对帮助、随机 `echo`、未知命令、退出响应以及返回内核后依次出现的 `X86 EFI FS base restored`、`X86 EFI process exit=-37` 和 `X86 EFI CPL3 ok n=128 irq=off`。x86_64 SysV 宿主可用 `rustc --edition 2021 --test arch/x86_64/src/probe_user.rs` 编译同桥切栈测试；宿主测试和静态对拍均不替代验证盘实靴。探针仍限每行 32 字节，仅解释 `help`、`echo`、`exit`，不扩展端口权限或向内核传递用户指针；本次调用不代表通用 CRT、完整 auxv、通用 TLS 或产品 `bsh` 启动 ABI。
+串口与 GOP 窗口都须依次出现 `x86 entry registers and stack ok`、`x86 sysv amd64 call ok`、`x86 static TLS ok 32 80 8`、`x86-probe> `。冒烟在三条完整回执后才发命令，分别通过虚拟键盘和无 VGA 串口核对帮助、随机 `echo`、未知命令、退出响应以及返回内核后依次出现的 `X86 EFI FS base restored`、`X86 EFI console grants closed`、`X86 EFI process exit=-37` 和 `X86 EFI CPL3 ok n=128 irq=off`。x86_64 SysV 宿主可用 `rustc --edition 2021 --test arch/x86_64/src/probe_user.rs` 编译同桥切栈测试；宿主测试和静态对拍均不替代验证盘实靴。探针仍限每行 32 字节，仅解释 `help`、`echo`、`exit`，不扩展端口权限或向内核传递用户指针；本次调用不代表通用 CRT、完整 auxv、通用 TLS 或产品 `bsh` 启动 ABI。
 
 **窗口输出验收**：验证盘只接受可线性写入的 32 位 GOP 模式。内核在切 CR3 前为 GOP 增加独立的 supervisor-only 映射；用户态仍只能经已有单字节诊断接口输出。`--kernel-handoff --screenshot window.ppm` 在关闭宿主串口输入后，经 QMP 送键给 q35 的 PS/2 键盘，并对拍虚拟显示设备中对应的探针响应。`--kernel-handoff --no-vga` 独立回归无显卡串口路径。两者均不涵盖 VMware 或 VirtualBox 的窗口键盘、完整 `bsh` 或产品镜像验收。
 

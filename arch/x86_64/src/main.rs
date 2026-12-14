@@ -37,6 +37,10 @@
 
 mod efi_keyboard;
 #[cfg(not(feature = "mini-shell"))]
+mod efi_console;
+#[cfg(not(feature = "mini-shell"))]
+static CONSOLE: efi_console::Console = efi_console::Console::new();
+#[cfg(not(feature = "mini-shell"))]
 #[path = "../../../user/berry-sys/src/x86_wire.rs"]
 mod x86_wire;
 #[cfg(feature = "mini-shell")]
@@ -1378,11 +1382,29 @@ static EFI_KEYBOARD_PROBE: AtomicBool = AtomicBool::new(false);
 #[no_mangle]
 extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shell")] frame: *mut u64) -> Dispatch {
     #[cfg(not(feature = "mini-shell"))]
+    let mut arg = arg;
+    #[cfg(not(feature = "mini-shell"))]
     if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) {
         // The fixed EFI image is the sole user context. No address is read,
         // no diagnostic number is obtained by truncating an untrusted word.
         if nr == u64::from(x86_wire::PROCESS_EXIT) {
             return Dispatch::finish(arg as i32 as i64 as u64);
+        }
+        if nr == u64::from(x86_wire::HANDLE_CLOSE) {
+            return Dispatch::reply(CONSOLE.close(arg));
+        }
+        // Validate before either PS/2 or serial input and before any output.
+        match nr {
+            SYS_PROBE_CONSOLE_PRESENT if arg == 1 => return Dispatch::reply(CONSOLE.claim()),
+            SYS_PROBE_CONSOLE_PRESENT if arg != 0 => return Dispatch::reply((-95i64) as u64),
+            SYS_PROBE_CONSOLE_READ => {
+                if let Err(e) = CONSOLE.read(arg) { return Dispatch::reply(e); }
+            }
+            SYS_PROBE_CONSOLE_WRITE => match CONSOLE.write(arg) {
+                Ok(byte) => arg = byte,
+                Err(e) => return Dispatch::reply(e),
+            },
+            _ => (),
         }
         if nr == SYS_DONE {
             return Dispatch::reply((-95i64) as u64);
@@ -1698,11 +1720,13 @@ fn sys_roundtrip_payload(entry: usize, payload: &[u8], boot: UserBoot) -> bool {
                 let saved = rdmsr(FS_BASE);
                 wrmsr(FS_BASE, efi_user_tls::TP as u64);
                 let installed = rdmsr(FS_BASE) == efi_user_tls::TP as u64;
-                let status = if installed { enter_user(entry, sp, 0x02) } else { 0 };
+                let status = if installed && CONSOLE.begin() { enter_user(entry, sp, 0x02) } else { 0 };
+                let closed = CONSOLE.finish();
                 wrmsr(FS_BASE, saved);
-                if rdmsr(FS_BASE) != saved || !installed || status != (-37i64) as u64 { return false; }
+                if rdmsr(FS_BASE) != saved || !installed || !closed || status != (-37i64) as u64 { return false; }
             }
             serial_puts(b"X86 EFI FS base restored\n");
+            serial_puts(b"X86 EFI console grants closed\n");
             serial_puts(b"X86 EFI process exit=-37\n");
             return SYS_COUNT.load(Ordering::Relaxed) == SYS_CALLS as usize;
         }

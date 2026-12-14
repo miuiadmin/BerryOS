@@ -62,16 +62,17 @@ user_prog_start:
     incq %rbx
     cmpq $128, %rbx
     jb 1b
+    xorl %edi, %edi
     movq $3, %rax                # EFI-only byte console availability
     syscall
     testq %rax, %rax
     jne .Ldone
-    # Raw process_exit and tagged handle_close must not alias legacy calls.
+    # Raw process_exit and tagged handle_duplicate must not alias legacy calls.
     movl $0x33, %eax
     syscall
     cmpq $-95, %rax
     jne 2f
-    movl $0x21520001, %eax
+    movl $0x21520002, %eax
     syscall
     cmpq $-95, %rax
     jne 2f
@@ -127,6 +128,7 @@ user_prog_start:
     .irp i,0,1,2,3,4,5,6,7,8,9
         movq $(128+\i), %fs:(-80+8*\i)
     .endr
+    xorl %edi, %edi
     movq $3, %rax                # same non-mutating console query, not a ping
     syscall
     testq %rax, %rax
@@ -140,6 +142,52 @@ user_prog_start:
     subq $48, %rsp               # stack within the owned user leaf
     movq %rsp, %rbp
     movb $0, 32(%rbp)           # previous delimiter was CR
+    # The byte operations must not grant ambient access, even before claim.
+    xorl %edi, %edi
+    movl $4, %eax
+    syscall
+    cmpq $-9, %rax
+    jne 2f
+    movl $65, %edi
+    movl $5, %eax
+    syscall
+    cmpq $-9, %rax
+    jne 2f
+    movl $1, %edi
+    movl $3, %eax
+    syscall
+    testq %rax, %rax
+    jle 2f
+    movq %rax, 40(%rbp)         # stdout low, stdin high; no pointers
+    movl $1, %edi
+    movl $3, %eax
+    syscall
+    cmpq $-13, %rax
+    jne 2f
+    movl 40(%rbp), %edi          # stdout cannot read
+    movl $4, %eax
+    syscall
+    cmpq $-13, %rax
+    jne 2f
+    movl 44(%rbp), %edi          # stdin cannot write
+    shlq $32, %rdi
+    orq $65, %rdi
+    movl $5, %eax
+    syscall
+    cmpq $-13, %rax
+    jne 2f
+    movl 44(%rbp), %edi          # noncanonical wide alias must not close stdin
+    btsq $32, %rdi
+    movl ${close_word}, %eax
+    syscall
+    cmpq $-9, %rax
+    jne 2f
+    movl 40(%rbp), %edi          # even a valid slot cannot alias a wider NR
+    movl ${close_word}, %eax
+    btsq $32, %rax
+    syscall
+    cmpq $-95, %rax
+    jne 2f
     leaq .Lstack_ok(%rip), %r12
     leaq .Lstack_ok_end(%rip), %r13
     call .Lprint
@@ -151,6 +199,7 @@ user_prog_start:
     xorq %r15, %r15               # overflow flag, drain to end of line
 .Lread:
     pause
+    movl 44(%rbp), %edi
     movq $4, %rax
     syscall
     cmpq $256, %rax
@@ -208,9 +257,42 @@ user_prog_start:
     je .Lhelp_line
     cmpl $0x74697865, (%rbp)      # exit
     jne .Lunknown
+    movl 44(%rbp), %edi
+    movl ${close_word}, %eax
+    syscall
+    testq %rax, %rax
+    jne 2f
+    movl 44(%rbp), %edi
+    movl $4, %eax
+    syscall
+    cmpq $-9, %rax
+    jne 2f
+    movl 44(%rbp), %edi
+    movl ${close_word}, %eax
+    syscall
+    cmpq $-9, %rax
+    jne 2f
+    # Only the output slot remains for the final response.
     leaq .Lbye(%rip), %r12
     leaq .Lbye_end(%rip), %r13
     call .Lprint
+    movl 40(%rbp), %edi
+    movl ${close_word}, %eax
+    syscall
+    testq %rax, %rax
+    jne 2f
+    movl 40(%rbp), %edi
+    shlq $32, %rdi
+    orq $65, %rdi
+    movl $5, %eax
+    syscall
+    cmpq $-9, %rax
+    jne 2f
+    movl $1, %edi
+    movl $3, %eax
+    syscall
+    cmpq $-13, %rax
+    jne 2f
     movl $-37, %edi
     call __berry_x86_process_exit
     ud2
@@ -240,6 +322,9 @@ user_prog_start:
     ret
 .Lwrite:
     pushq %rdi
+    movl 40(%rbp), %eax
+    shlq $32, %rax
+    orq %rax, %rdi
     movq $5, %rax
     syscall
     popq %rdi
