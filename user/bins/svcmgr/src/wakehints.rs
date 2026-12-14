@@ -2,9 +2,9 @@
 //! 四提到六随刀的纯函数面，host 单测直盖；系统调用归 `main.rs`）。
 //!
 //! 并等集经内核 `wait_many`，n 的上限是 ABI 常量 [`WAIT_MANY_MAX`] = 16。必等的
-//! 四类：app 服务通道可读、四个被监督服务（launcher/wmd/guifbd/inputd）的退出
+//! 四类：app 服务通道可读、五个被监督服务（launcher/wmd/guifbd/inputd/fsmgr）的退出
 //! 句柄、每个活子的退出句柄、有待发诊断行时的 console 可写——活子六个时至多
-//! `1 + 4 + 6 + 1 = 12` 路。其余名额给「活子输出通道可读」的唤醒提示。
+//! `1 + 5 + 6 + 1 = 13` 路。其余名额给「活子输出通道可读」的唤醒提示。
 //!
 //! 提示只决定有人写时醒得及不及时：每圈监督本来就是对每个活子做机会性非阻塞
 //! drain（`app_supervise`，管堵防线在那里），不在并等集里的通道照样被排干，只是
@@ -27,7 +27,7 @@ use berry_sys::{Handle, SIGNAL_READABLE};
 pub const WAIT_MANY_MAX: usize = 16;
 
 /// 有开着的输出通道排不进并等集时的等待帽。取比常见输出间隔短、又不必太密的
-/// 一档：只在五个以上活应用同时活着且输出通道都开着时才生效。
+/// 一档：只在开着的输出通道多于剩余槽时生效。
 pub const APP_OUT_POLL_NS: u64 = 250_000_000;
 
 /// 给 `open` 里每条开着的输出通道排唤醒提示。
@@ -102,20 +102,27 @@ mod tests {
     }
 
     #[test]
-    fn five_open_channels_never_overflow_once_mandatory_entries_are_twelve_at_most() {
-        // 六个活子时必等至多 12 路（1 + 4 + 6 + 1），预算至少 4；五个活子且全开着
-        // 输出通道时必等至多 11 路，预算至少 5——排得满，不触发轮转与短帽。
-        for live in 0..=5usize {
-            for fixed in 0..=5usize {
+    fn full_load_rotates_three_hints_and_absent_services_cost_no_slots() {
+        for live in 0..=6usize {
+            for fixed in 0..=6usize {
                 for console in 0..=1usize {
                     let mandatory = fixed + live + console;
-                    let budget = WAIT_MANY_MAX.saturating_sub(mandatory);
-                    let open_live = live.min(5);
-                    let open: Vec<Handle> = (0..open_live as u32).map(|i| 100 + i).collect();
-                    let mut c = 0usize;
-                    let (got, of) = run(&open, budget, &mut c);
-                    assert_eq!(got.len(), open_live, "live={live} fixed={fixed} console={console}");
-                    assert!(!of, "五个以内活子的输出通道必排得满：live={live} fixed={fixed} console={console}");
+                    let budget = WAIT_MANY_MAX - mandatory;
+                    assert!(budget >= 3);
+                    let open: Vec<Handle> = (0..live as u32).map(|i| 100 + i).collect();
+                    let mut c = 0;
+                    let (first, overflow) = run(&open, budget, &mut c);
+                    assert_eq!(overflow, live > budget);
+                    assert_eq!(first.len(), live.min(budget));
+                    let (second, _) = run(&open, budget, &mut c);
+                    if mandatory == 13 {
+                        assert_eq!(first, [100, 101, 102]);
+                        assert_eq!(second, [103, 104, 105]);
+                        assert_eq!(c, 0);
+                    }
+                    for h in open {
+                        assert!(first.contains(&h) || second.contains(&h));
+                    }
                 }
             }
         }
