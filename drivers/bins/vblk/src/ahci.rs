@@ -47,6 +47,8 @@ struct Disk {
     vmo: Handle,
     pa: u64,
     live: bool,
+    layout: Option<profile::Layout>,
+    admitted: bool,
 }
 
 impl Disk {
@@ -98,6 +100,8 @@ impl Disk {
             vmo,
             pa,
             live: true,
+            layout: None,
+            admitted: false,
         })
     }
 
@@ -105,8 +109,8 @@ impl Disk {
         // Never truncate a large LBA into the three encoded bytes. Reject
         // unrecognized operations even if a future caller bypasses serve_with.
         match opcode {
-            0x25 if sector < profile::END => (),
-            0x35 if profile::writable(sector) => (),
+            0x25 if self.layout.is_some_and(|g| sector < g.end) => (),
+            0x35 if self.admitted && self.layout.is_some_and(|g| g.writable(sector)) => (),
             0xec | 0xea if sector == 0 => (),
             _ => return false,
         }
@@ -175,15 +179,19 @@ impl Disk {
 
     fn admit(&mut self, desktop: bool) -> bool {
         let mut sector = [0u8; 512];
-        if !self.issue(0xec, 0, &mut sector) || !profile::identify(&sector) {
-            println!("ahci: identify rejected");
+        if !self.issue(0xec, 0, &mut sector) {
             return false;
         }
-        if !self.issue(0x25, 0, &mut sector) || !profile::mbr(&sector, desktop) {
+        let Some(layout) = profile::Layout::identify(&sector) else {
+            println!("ahci: identify rejected");
+            return false;
+        };
+        self.layout = Some(layout);
+        if !self.issue(0x25, 0, &mut sector) || !layout.mbr(&sector, desktop) {
             println!("ahci: profile mismatch");
             return false;
         }
-        if !self.issue(0x25, profile::START, &mut sector) || !profile::bpb(&sector) {
+        if !self.issue(0x25, profile::START, &mut sector) || !layout.bpb(&sector) {
             println!("ahci: BPB rejected");
             return false;
         }
@@ -193,16 +201,17 @@ impl Disk {
             return false;
         }
         let mut other = [0u8; 512];
-        for i in 0..32 {
+        for i in 0..layout.fat {
             if !self.issue(0x25, profile::START + 1 + i, &mut sector)
-                || !self.issue(0x25, profile::START + 33 + i, &mut other)
+                || !self.issue(0x25, profile::START + 1 + layout.fat + i, &mut other)
                 || sector != other
                 || (i == 0 && sector[..4] != [0xf8, 0xff, 0xff, 0xff])
             {
                 return false;
             }
         }
-        self.issue(0x25, profile::START + 65, &mut sector) && &sector[..11] == b"BERRYDATA  "
+        self.issue(0x25, profile::START + 1 + 2 * layout.fat, &mut sector)
+            && &sector[..11] == b"BERRYDATA  "
     }
 }
 
@@ -213,13 +222,17 @@ pub fn start(desktop: bool) -> ! {
     if !disk.admit(desktop) {
         serve_nodev();
     }
-    println!("VBLK ok cap={} ahci port=1", profile::END);
+    let Some(layout) = disk.layout else {
+        serve_nodev()
+    };
+    disk.admitted = true;
+    println!("VBLK ok cap={} ahci port=1", layout.end);
     let _ = berry_boot_event(0, STAGE_SYS_VBLK, 0);
-    serve_with(profile::END, |sector, data, write| {
+    serve_with(layout.end, |sector, data, write| {
         if !write {
             return disk.issue(0x25, sector, data);
         }
-        if !profile::writable(sector) {
+        if !layout.writable(sector) {
             return false;
         }
         let mut verify = [0u8; 512];

@@ -69,6 +69,81 @@ class CoreDataTest(unittest.TestCase):
         self.assertTrue(any('Desktop,,full.img' in a and 'snapshot=on' in a for a in args))
         self.assertTrue(any('data,,persistent.img' in a and 'cache=directsync' in a for a in args))
 
+    def test_legacy_and_all_capacity_boundaries(self):
+        self.assertEqual(core.sha(self.disk), 'b7a6ef6ae44d9f50df642f111715564ea52040e3749d0611e328db92aafff87e')
+        desktop = self.root / 'old.img'
+        core.create(desktop, desktop=True)
+        self.assertEqual(core.sha(desktop), '18dba9f41a5058e1f4f6092d8d8f2976e5d1c30e303717b1b0172e4798ac7541')
+        for mib in range(16, 2048):
+            sectors, spc, fat = core.geometry(mib)
+            self.assertEqual(sectors, 2048 * mib)
+            self.assertIn(spc, (4, 8, 16, 32, 64))
+            self.assertLessEqual(fat, 256)
+        for mib in (0, -1, 15, 2048, 10**15, 16.5, True):
+            with self.assertRaises(ValueError):
+                core.geometry(mib)
+        for mib in (31, 32, 73, 128, 129, 256, 257, 512, 513, 1024, 1025, 2047):
+            path = self.root / 'capacity.img'
+            core.create(path, mib=mib)
+            self.assertEqual(core.validate(path), mib)
+            with path.open('r+b') as f:
+                f.truncate((mib + 2) * 1024**2)
+            with self.assertRaises(ValueError):
+                core.validate(path)
+            path.unlink()
+
+    def test_migrate_multicluster_and_refuse_bad_chain(self):
+        from migrate_profile import migrate
+        from imgledger import fat_files
+        from mkfat import dir_entry
+        payload = bytes(range(256)) * 13
+        with self.disk.open('r+b') as f:
+            for sector in (1, 33):
+                f.seek(core.OFFSET + sector * 512 + 4)
+                f.write(bytes([3, 0, 255, 255]))
+            f.seek(core.OFFSET + 65 * 512 + 32)
+            f.write(dir_entry(b'NOTE    TXT', 32, 2, len(payload)))
+            f.seek(core.OFFSET + 97 * 512)
+            f.write(payload)
+        orig = core.sha(self.disk)
+        out = self.root / 'migrated.img'
+        self.assertEqual(migrate(self.disk, out, desktop=False, mib=257), 1)
+        self.assertEqual(fat_files(out, ('/NOTE.TXT',))['/NOTE.TXT'], payload)
+        self.assertEqual(core.sha(self.disk), orig)
+        with self.assertRaises(FileExistsError):
+            migrate(self.disk, out, desktop=False, mib=32)
+        out.unlink()
+        with self.disk.open('r+b') as f:
+            for sector in (1, 33):
+                f.seek(core.OFFSET + sector * 512 + 4)
+                f.write(bytes([2, 0]))
+        with self.assertRaises(ValueError):
+            migrate(self.disk, out, desktop=False, mib=64)
+        self.assertFalse(out.exists())
+
+    def test_migration_rejects_ambiguous_or_incomplete_entries(self):
+        from migrate_profile import migrate
+        from mkfat import dir_entry
+        note = dir_entry(b'NOTE    TXT', 32, 0, 0)
+        target = self.root / 'new.img'
+        for entries in (note + note, bytes(32) + note, dir_entry(b'FOLDER     ', 16, 2, 0),
+                        dir_entry(b'NOTE    TXT', 32, 0, 1024), dir_entry(b'LONG    TXT', 15, 0, 0)):
+            with self.disk.open('r+b') as f:
+                f.seek(core.OFFSET + 65 * 512 + 32)
+                f.write(entries.ljust(64, bytes(1)))
+            before = core.sha(self.disk)
+            with self.assertRaises(ValueError):
+                migrate(self.disk, target, desktop=False, mib=64)
+            self.assertFalse(target.exists())
+            self.assertEqual(core.sha(self.disk), before)
+
+    def test_prompt_noise_never_fabricates_a_command(self):
+        import runpy
+        echo = runpy.run_path(str(core.HERE / 'smoke-core-data.py'))['command_echo']
+        self.assertTrue(echo(b'cat NOTEintent: hop budget cap (send)\n.TXT\nbsh> ', 'cat NOTE.TXT'))
+        self.assertFalse(echo(b'cat NOTEunrelated\n.TXT\nbsh> ', 'cat NOTE.TXT'))
+        self.assertFalse(echo(b'cat NOTE.XT\n', 'cat NOTE.TXT'))
+
     def test_no_symlink(self):
         alias = self.root / 'alias.img'
         alias.symlink_to(self.disk)

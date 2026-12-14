@@ -3268,8 +3268,8 @@ smoke-gpt: image-gpt
     {{BASH}} tools/smoke-image.sh out/gpt/berryos.img "{{AAVMF_CODE}}" "{{AAVMF_VARS}}"
 
 # Create a new Desktop profile, never overwriting a Core or existing disk.
-desktop-data data="out/desktop-data.img":
-    python3 tools/desktop_data.py create {{quote(data)}}
+desktop-data data="out/desktop-data.img" size="16":
+    python3 tools/desktop_data.py create {{quote(data)}} --size-mib {{quote(size)}}
 
 # Launch the ARM64 GUI using the host QEMU display and a dedicated profile.
 run-desktop image="out/gpt/berryos.img" data="out/desktop-data.img":
@@ -3280,8 +3280,8 @@ smoke-desktop-data image="out/gpt/berryos.img" output="out/desktop-data-test":
     python3 tools/smoke-desktop-data.py {{quote(image)}} --output {{quote(output)}} --code "{{AAVMF_CODE}}"
 
 # Create a separate ARM64 Core data disk once (exclusive, no overwrite).
-core-data data="out/core-data.img":
-    python3 tools/core_data.py create {{quote(data)}}
+core-data data="out/core-data.img" size="16":
+    python3 tools/core_data.py create {{quote(data)}} --size-mib {{quote(size)}}
 
 # QEMU virt: snapshot-boot Core and persist uppercase 8.3 files on the data disk.
 run-core image="out/gpt/berryos-shell.img" data="out/core-data.img":

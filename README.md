@@ -55,6 +55,19 @@ Pick one command. It downloads the image and its own verification files into `ou
 
 ARM64 desktop and console boots were tested on specific VirtualBox 7.2.22 and Parallels Desktop 27 profiles. See the [beta.9 notes](https://github.com/miuiadmin/BerryOS/releases/tag/v0.2.1-beta.9) for VirtualBox USB Tablet support. If required, use `just export-vm-images <disk.img>` to convert to VDI or VMDK locally. Conversion does not change the guest CPU architecture. VMware guest boot has not been verified.
 
+### ARM64 data capacity and offline migration (beta.12)
+
+`just core-data new.img 256` or `just desktop-data new.img 256` creates a **new** 256 MiB FAT16 partition. Choose any whole number from 16 through 2047 MiB (default 16); the disk adds 1 MiB before the partition, for at most 2 GiB total. Use the matching beta.12 system image. Existing beta.11 profiles still work unchanged. This does not increase the guest single-file or root-directory limits.
+
+To copy a beta.11 profile, shut down and back up the **actual writable disk**. For a standalone VDI, export a raw copy using `qemu-img convert -f vdi -O raw data.vdi backup.img` with an unused destination. If already raw, use the offline data IMG as the source. Never use the system IMG. In a checkout of this tag:
+
+```sh
+python3 tools/migrate_profile.py core backup.img larger.img --size-mib 256
+just export-vm-images larger.img larger ./new-volume
+```
+
+Use `desktop` instead of `core` for Desktop. Migration reads only 16 MiB beta.11 profiles and checks the newly copied files before publishing. Only regular uppercase short-name root files are supported. Subdirectories, long names, ambiguous entries and invalid chains stop migration. Use fresh output; never resize in place. Retain the backup until a cold boot with the new data disk on port 1 verifies your files.
+
 ### Native SATA data disk · ARM64 (from v0.2.1-beta.11)
 
 Use the same raw image as QEMU, not a hypervisor-specific OS. Tested layout: VirtualBox 7.2.22 on Apple Silicon, Other_arm64, EFI, one CPU, 2048 MiB, VMSVGA 32 MiB, xHCI USB keyboard and USB Tablet, no NIC or serial, Intel AHCI with two ports. Only the measured high-MMIO PCI layout is supported. With `just`, Python 3.11+ and `qemu-img`, use a **new directory** for the pair:
@@ -68,7 +81,7 @@ mkdir -p "$HOME/BerryOS" && mkdir "$pair" &&
   just export-vm-images "$pair/data.img" data-volume "$pair"
 ```
 
-Attach `system.vdi` to port **0** and `data-volume.vdi` to **1**. This is a one-time conversion. Reuse and back up the writable **VDI** while powered off, not the original empty IMG. Never hot-swap. Core: check `df` shows 16334 KiB and use uppercase root names such as `NOTE.TXT`. Desktop: change language or theme on Settings page 3, return Home, wait and restart. Missing or rejected disks can leave you in RAM-only mode. This is a 16 MiB FAT16 profile, not a writable OS partition, general SATA driver, physical hardware or VMware certification.
+Attach `system.vdi` to port **0** and `data-volume.vdi` to **1**. This is a one-time conversion. Reuse and back up the writable **VDI** while powered off, not the original empty IMG. Never hot-swap. Core: check `df` shows 16334 KiB and use uppercase root names such as `NOTE.TXT`. Desktop: change language or theme on Settings page 3, return Home, wait and restart. Missing or rejected disks can leave you in RAM-only mode. This example uses the default 16 MiB FAT16 profile, not a writable OS partition, general SATA driver, physical hardware or VMware certification.
 
 ### Desktop · Persistent preferences (ARM64 / QEMU virt)
 
@@ -81,7 +94,7 @@ just desktop-data "$profile"   # first time only; never overwrites a disk
 just run-desktop "$image" "$profile"
 ```
 
-Open Settings, page 3. Change the theme or language, return Home, wait for writes to finish and exit QEMU. Run the last command again. Back up the 17 MiB profile while stopped. Core and Desktop disks have separate identities. `just smoke-desktop-data "$image"` uses new test disks and checks the FAT files and visible state through four cold boots (A/A/B/A). This verifies preferences, not arbitrary app data, power-loss recovery or SATA persistence on other hypervisors.
+Open Settings, page 3. Change the theme or language, return Home, wait for writes to finish and exit QEMU. Run the last command again. Back up the profile (17 MiB by default) while stopped. Core and Desktop disks have separate identities. `just smoke-desktop-data "$image"` uses new test disks and checks the FAT files and visible state through four cold boots (A/A/B/A). This verifies preferences, not arbitrary app data, power-loss recovery or SATA persistence on other hypervisors.
 
 ### Core · Persistent data disk (ARM64 / QEMU virt)
 
@@ -93,7 +106,7 @@ just core-data                 # once; never overwrites an existing out/core-dat
 just run-core "$image"         # reuse this command and disk on subsequent boots
 ```
 
-At `bsh>`, use `df` to check `/dev/root` has 16334 KiB, then `run echo hello > NOTE.TXT`. Wait for the prompt, press Ctrl+A then lowercase x, relaunch and `cat NOTE.TXT`. Use uppercase 8.3 names in the root directory; lowercase names may stay in RAM. The separate 17 MiB disk has a 16 MiB FAT16 partition. Back it up while stopped. To keep it outside the build tree, pass the same custom path (e.g. `~/BerryOS/Core/data.img`) to `just core-data` and as the second argument to `just run-core`.
+At `bsh>`, use `df` to check `/dev/root` has 16334 KiB, then `run echo hello > NOTE.TXT`. Wait for the prompt, press Ctrl+A then lowercase x, relaunch and `cat NOTE.TXT`. Use uppercase 8.3 names in the root directory; lowercase names may stay in RAM. By default the separate 17 MiB disk has a 16 MiB FAT16 partition. Back it up while stopped. To keep it outside the build tree, pass the same custom path (e.g. `~/BerryOS/Core/data.img`) to `just core-data` and as the second argument to `just run-core`.
 
 The OS disk uses a temporary snapshot. `just smoke-core-data "$image"` tests six cold boots on a new disposable data disk, not your personal one. This path uses VirtIO-MMIO; no claim for VirtualBox SATA, VMware, Desktop or power loss recovery.
 

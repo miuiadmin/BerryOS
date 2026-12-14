@@ -51,6 +51,8 @@ def main():
     sub = parser.add_subparsers(dest='op', required=True)
     for op in ('create', 'check', 'run'):
         mode = sub.add_parser(op)
+        if op == 'create':
+            mode.add_argument('--size-mib', type=int, default=16)
         if op == 'run':
             mode.add_argument('image', type=Path)
             mode.add_argument('--code', type=Path)
@@ -58,9 +60,9 @@ def main():
     args = parser.parse_args()
     try:
         if args.op == 'create':
-            create(args.data, desktop=True)
-        validate(args.data, desktop=True)
-        print('Desktop profile · 16 MiB FAT16 ·', args.data, flush=True)
+            create(args.data, desktop=True, mib=args.size_mib)
+        size = validate(args.data, desktop=True)
+        print(f'Desktop profile · {size} MiB FAT16 ·', args.data, flush=True)
         if args.op == 'run':
             before = sha(args.image)
             with tempfile.TemporaryDirectory() as tmp:

@@ -55,6 +55,19 @@ just download diagnostics   # x86_64 诊断工具
 
 ARM64 在指定配置的 VirtualBox 7.2.22 和 Parallels Desktop 27 上验证了桌面和命令行。VirtualBox 的 USB Tablet 点击路径见 [beta.9 说明](https://github.com/miuiadmin/BerryOS/releases/tag/v0.2.1-beta.9)。需要 VDI 或 VMDK 时用 `just export-vm-images <原盘.img>` 本地转换；转换不改变 CPU 架构。VMware 本体尚未验收。
 
+### ARM64 数据容量与离线迁移（beta.12）
+
+`just core-data new.img 256` 或 `just desktop-data new.img 256` 可**新建** 256 MiB 数据分区。容量可选 16～2047 的整数 MiB，默认 16；另含 1 MiB 前导区，整盘最大 2 GiB。请用对应的 beta.12 系统盘。旧版数据盘仍可直接使用；容量变大不改变单文件和根目录项上限。
+
+迁移前关机并备份**实际写入的数据盘**。若是独立 VDI，先用 `qemu-img convert -f vdi -O raw data.vdi backup.img` 导出到不存在的新文件。已有原始数据 IMG 则直接使用，勿传入系统盘。在该版本的源码目录执行：
+
+```sh
+python3 tools/migrate_profile.py core backup.img larger.img --size-mib 256
+just export-vm-images larger.img larger ./new-volume
+```
+
+Desktop 把 `core` 换为 `desktop`。工具只读旧版 16 MiB 分区，逐文件核验后才交付新盘。仅支持卷根目录的大写短名普通文件；子目录、长文件名、重复项和异常簇链会停止迁移。不做原地扩容。把新数据盘挂在端口 1，冷启动核实文件后再考虑归档旧备份。
+
 ### 原生 SATA 数据盘 · ARM64（自 v0.2.1-beta.11 起）
 
 使用与 QEMU 相同的 IMG。实测布局：Apple Silicon 上的 VirtualBox 7.2.22，Other_arm64、EFI、1 核、2048 MiB、VMSVGA 32 MiB、USB xHCI 键盘和 USB Tablet，关闭网卡及串口，Intel AHCI 控制器设两个端口。只支持已测的高地址 MMIO 和 PCI 布局。安装 `just`、Python 3.11+ 和 `qemu-img`，在仓库根目录用**新目录**生成磁盘：
@@ -68,7 +81,7 @@ mkdir -p "$HOME/BerryOS" && mkdir "$pair" &&
   just export-vm-images "$pair/data.img" data-volume "$pair"
 ```
 
-端口 **0** 挂 `system.vdi`，端口 **1** 挂 `data-volume.vdi`。转换只做一次，以后复用同一对盘。关机后备份实际写入的 **VDI**，而非最初的空白 IMG。勿热插拔。Core 用 `df` 确认 16334 KiB 后使用根目录大写 8.3 文件名（如 `NOTE.TXT`）；Desktop 可在设置第 3 页改语言或主题，返回主页，等待保存后重启。缺盘或错盘时可能仅使用内存。验证范围是独立 16 MiB FAT16 数据分区，不含系统分区写入、通用 SATA、物理硬件或 VMware。
+端口 **0** 挂 `system.vdi`，端口 **1** 挂 `data-volume.vdi`。转换只做一次，以后复用同一对盘。关机后备份实际写入的 **VDI**，而非最初的空白 IMG。勿热插拔。Core 用 `df` 确认 16334 KiB 后使用根目录大写 8.3 文件名（如 `NOTE.TXT`）；Desktop 可在设置第 3 页改语言或主题，返回主页，等待保存后重启。缺盘或错盘时可能仅使用内存。该示例默认使用独立 16 MiB FAT16 数据分区，不含系统分区写入、通用 SATA、物理硬件或 VMware。
 
 ### Desktop · 保存桌面偏好（ARM64 / QEMU virt）
 
@@ -81,7 +94,7 @@ just desktop-data "$profile"   # 仅首次创建，不覆盖已有盘
 just run-desktop "$image" "$profile"
 ```
 
-在设置第 3 页切换主题或语言，返回主页，等待写入完成并退出 QEMU。重新运行最后一条命令即可复用偏好。关机后备份 17 MiB 的数据盘，勿与 Core 混用。`just smoke-desktop-data "$image"` 在新目录创建两张测试盘，通过四次冷启动（A/A/B/A）核对 FAT 文件和屏幕。验证范围是桌面偏好，不代表所有应用数据、异常断电恢复或其他虚拟机的 SATA 持久化。
+在设置第 3 页切换主题或语言，返回主页，等待写入完成并退出 QEMU。重新运行最后一条命令即可复用偏好。关机后备份数据盘（默认整盘 17 MiB），勿与 Core 混用。`just smoke-desktop-data "$image"` 在新目录创建两张测试盘，通过四次冷启动（A/A/B/A）核对 FAT 文件和屏幕。验证范围是桌面偏好，不代表所有应用数据、异常断电恢复或其他虚拟机的 SATA 持久化。
 
 ### Core · 独立持久化数据盘（ARM64 / QEMU virt）
 
@@ -93,7 +106,7 @@ just core-data                 # 仅首次创建 out/core-data.img，不覆盖�
 just run-core "$image"         # 以后复用此命令和同一张数据盘
 ```
 
-在 `bsh>` 执行 `df`，确认 `/dev/root` 容量为 16334 KiB，再执行 `run echo hello > NOTE.TXT`。等提示符重新出现，按 Ctrl+A，松开后按小写 x 退出。再次启动后用 `cat NOTE.TXT` 读回。使用根目录全大写 8.3 文件名；小写名称可能只保存在 RAM。数据盘共 17 MiB，含 16 MiB FAT16 分区。关机后备份；避免放在会被清理的目录，长期使用可将 `just core-data` 和 `just run-core "$image"` 的最后一个参数分别设为同一外部路径，例如 `~/BerryOS/Core/data.img`。
+在 `bsh>` 执行 `df`，确认 `/dev/root` 容量为 16334 KiB，再执行 `run echo hello > NOTE.TXT`。等提示符重新出现，按 Ctrl+A，松开后按小写 x 退出。再次启动后用 `cat NOTE.TXT` 读回。使用根目录全大写 8.3 文件名；小写名称可能只保存在 RAM。默认数据盘共 17 MiB，含 16 MiB FAT16 分区。关机后备份；避免放在会被清理的目录，长期使用可将 `just core-data` 和 `just run-core "$image"` 的最后一个参数分别设为同一外部路径，例如 `~/BerryOS/Core/data.img`。
 
 系统原盘仅以快照启动。`just smoke-core-data "$image"` 在全新测试目录创建另一张盘并执行六次冷启动，不使用个人数据。这里验证的是 VirtIO-MMIO，不代表 VirtualBox SATA、VMware、Desktop 或异常断电恢复。
 

@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from image_arch import verify_image_arch
-from mkfat import build_volume_puts
+from mkfat import VOLUME_ID, dir_entry
 
 HERE = Path(__file__).resolve().parent
 START = 2048
@@ -26,48 +26,71 @@ def sha(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def empty_volume(*, desktop=False):
-    # Keep the boot disk completely separate. A real MBR also tells vblk not
-    # to perform its legacy write/read self-test in the reserved sectors.
-    vol, geo = build_volume_puts([], SECTORS, fat16=True, hidden=START)
-    root = (1 + 2 * geo['fat_sz']) * 512
-    # Only resize the root of a newly created empty volume; no data to move.
-    if geo['next_clus'] != 2 or geo['fat_sz'] != 32 or geo['spc'] != 4:
-        raise ValueError('unexpected mkfat geometry')
-    struct.pack_into('<H', vol, 17, 512)
-    vol[43:54] = vol[root:root+11] = LABEL
-    vol[21] = 0xf8
-    for sector in (1, 1 + geo['fat_sz']):
-        vol[sector * 512] = 0xf8
-    mbr = bytearray(OFFSET)
-    mbr[:16] = b'BerryOS Desk v1!' if desktop else b'BerryOS Core v1!'
-    mbr[450] = 0x06
-    struct.pack_into('<II', mbr, 454, START, SECTORS)
-    mbr[510:512] = b'\x55\xaa'
-    return mbr + vol
+def geometry(mib):
+    if type(mib) is not int or not 16 <= mib <= 2047:
+        raise ValueError('data partition must be an integer from 16 to 2047 MiB')
+    sectors = mib * 2048
+    spc = 4
+    while sectors > spc * 65536:
+        spc *= 2
+    fat = (sectors + spc * 256 - 1) // (spc * 256)
+    clusters = (sectors - 33 - 2 * fat) // spc
+    if not (4085 <= clusters <= 65524 and clusters + 2 <= fat * 256 and fat <= 256):
+        raise ValueError('inconsistent FAT16 geometry')
+    return sectors, spc, fat
 
 
-def create(path, *, desktop=False):
-    raw = empty_volume(desktop=desktop)
+def header(mib, desktop):
+    sectors, spc, fat = geometry(mib)
+    data = bytearray(OFFSET + 512)
+    data[:16] = b'BerryOS Desk v1!' if desktop else b'BerryOS Core v1!'
+    data[450] = 0x06
+    struct.pack_into('<II', data, 454, START, sectors)
+    data[510:512] = b'\x55\xaa'
+    boot = memoryview(data)[OFFSET:]
+    boot[:11] = b'\xeb\x3c\x90BERRYOS '
+    struct.pack_into('<HBHBHHBHHHII', boot, 11, 512, spc, 1, 2, 512,
+                     sectors if sectors < 65536 else 0, 0xf8, fat, 63, 255, START,
+                     sectors if sectors >= 65536 else 0)
+    boot[38] = 0x29
+    struct.pack_into('<I', boot, 39, VOLUME_ID)
+    boot[43:54] = LABEL
+    boot[54:62] = b'FAT16   '
+    boot[510:] = b'\x55\xaa'
+    return data
+
+
+def create(path, *, desktop=False, mib=16):
+    sectors, _, fat = geometry(mib)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         staged = Path(tmp) / 'new.raw'
         with staged.open('xb') as f:
-            f.write(raw)
+            f.write(header(mib, desktop))
+            for i in (0, 1):
+                f.seek(OFFSET + (1 + i * fat) * 512)
+                f.write(b'\xf8\xff\xff\xff')
+            f.seek(OFFSET + (1 + 2 * fat) * 512)
+            f.write(dir_entry(LABEL, 0x08, 0, 0))
+            f.truncate(OFFSET + sectors * 512)
             f.flush()
             os.fsync(f.fileno())
+        validate(staged, desktop=desktop)
         os.link(staged, path)  # exclusive publication, never replace an existing disk
 
 
 def validate(data, *, desktop=False):
-    if data.is_symlink() or not data.is_file() or data.stat().st_size != SIZE:
-        raise ValueError('expected a dedicated 17 MiB data disk; run create once')
+    if data.is_symlink() or not data.is_file():
+        raise ValueError('expected a dedicated data disk; run create once')
     with data.open('rb') as f:
-        if f.read(OFFSET + 512) != empty_volume(desktop=desktop)[:OFFSET + 512]:
+        mib, remainder = divmod(os.fstat(f.fileno()).st_size - OFFSET, 1024**2)
+        _, _, fat = geometry(mib)
+        if remainder or f.read(OFFSET + 512) != header(mib, desktop):
             raise ValueError('wrong data disk header or partition layout')
-        first, second = f.read(32 * 512), f.read(32 * 512)
+        first, second = f.read(fat * 512), f.read(fat * 512)
         if first != second or first[:4] != b'\xf8\xff\xff\xff' or f.read(11) != LABEL:
             raise ValueError('FAT copies or label disagree; keep the disk for recovery')
+    return mib
 
 
 def firmware(path):
@@ -113,6 +136,8 @@ def main():
     modes = parser.add_subparsers(dest='mode', required=True)
     for mode in ('create', 'check', 'run'):
         sub = modes.add_parser(mode)
+        if mode == 'create':
+            sub.add_argument('--size-mib', type=int, default=16)
         if mode == 'run':
             sub.add_argument('image', type=Path)
             sub.add_argument('--code', type=Path)
@@ -120,9 +145,9 @@ def main():
     args = parser.parse_args()
     try:
         if args.mode == 'create':
-            create(args.data)
-        validate(args.data)
-        print('Core Data · 16 MiB FAT16 ·', args.data, flush=True)
+            create(args.data, mib=args.size_mib)
+        size = validate(args.data)
+        print(f'Core Data · {size} MiB FAT16 ·', args.data, flush=True)
         if args.mode == 'run':
             print('Use uppercase 8.3 names such as NOTE.TXT. Wait for the guest prompt before Ctrl+A then x.', flush=True)
             with tempfile.TemporaryDirectory() as tmp:
