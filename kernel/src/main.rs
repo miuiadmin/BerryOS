@@ -4675,8 +4675,8 @@ extern "C" fn task_console(arg: usize) -> ! {
     // 见下方 send 处）。
     let mut h_fb = fb_pipe_h();
     let mut mirror = linear_console::Mirror::take();
-    let mut usb = usb_console::Keyboard::open();
     let key_tx = DESKTOP_KEY_TX.load(core::sync::atomic::Ordering::Acquire);
+    let mut usb = usb_console::Keyboard::open(key_tx != 0);
     // wait_many 四数组（栈上、EL1 内核高半——copy_from_user 的 EL1 分支收）。
     let hs = [h_end_k, h_dummy, h_rx, h_bsh];
     let sigs = [SIGNAL_READABLE, 1u64 << 32, RX_EV_BIT, SIGNAL_WRITABLE];
@@ -4756,7 +4756,10 @@ extern "C" fn task_console(arg: usize) -> ! {
         berry_hal_aarch64::enable_irq();
         // USB runs in task context, after the PL011 ring has released its IRQ mask.
         if let Some(kbd) = &mut usb {
-            let count = kbd.poll(&mut rxbuf[nrx..]);
+            let count = kbd.poll(&mut rxbuf[nrx..], |packet| {
+                key_tx != 0 && svc6(NR_CHANNEL_SEND as u64, key_tx as u64,
+                    packet.as_ptr() as u64, packet.len() as u64, 0, 0, 0) == 0
+            });
             if key_tx == 0 {
                 nrx += count;
             } else if count != 0 {

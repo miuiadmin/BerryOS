@@ -71,4 +71,27 @@ mod tests {
             let _ = k.decode([0x22, 0, key, 0, 0, 0, 0, 0], &mut out);
         }
     }
+    #[test]
+    fn absolute_reports_keep_press_and_release_separate_from_ascii() {
+        assert_eq!(TABLET_CONFIG[25] as usize, TABLET_REPORT.len());
+        assert_eq!(TABLET_CONFIG[31], 8);
+        assert!(endpoint(&TABLET_CONFIG).is_none());
+        assert_eq!(
+            tablet_packet([1, 0, 0, 0, 0xe1, 0x3f, 0x25, 0x1b]),
+            Some([255, 1, 0xe1, 0x3f, 0x25, 0x1b])
+        );
+        assert_eq!(
+            tablet_packet([0, 0, 0, 0, 0, 0, 255, 127]),
+            Some([255, 0, 0, 0, 255, 127])
+        );
+        assert_eq!(
+            tablet_packet([2, 255, 1, 0, 0, 0, 0, 0]),
+            Some([255, 0, 0, 0, 0, 0])
+        );
+        for (i, mask) in [(0, 32), (5, 128), (7, 128)] {
+            let mut bad = [0; 8];
+            bad[i] = mask;
+            assert!(tablet_packet(bad).is_none());
+        }
+    }
 }
