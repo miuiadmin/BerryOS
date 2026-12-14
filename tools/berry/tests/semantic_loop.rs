@@ -80,3 +80,89 @@ fn author_to_wire_to_independent_assertion() {
         assert!(error.get("regions").is_none());
     }
 }
+
+#[test]
+fn stable_requires_each_numbered_capture_to_match_the_entire_golden() {
+    let root = std::env::temp_dir().join(format!("berry-semantic-stable-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let temp = Temp(root);
+    let root = &temp.0;
+    let inputs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/semantic-loop");
+    let wire = root.join("ui.p0");
+    let built = call(
+        "semantic-fixture",
+        &inputs.join("author.json"),
+        "--output",
+        &wire,
+    );
+    assert!(built.status.success());
+    let bytes = fs::read(wire).unwrap();
+    fs::copy(inputs.join("golden.json"), root.join("gold.json")).unwrap();
+    let frame = |name: &str, id: u64, payload: &[u8]| {
+        fs::write(root.join(name), [&id.to_le_bytes()[..], payload].concat()).unwrap();
+    };
+    let run = |names: &[&str], code| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_berry"));
+        cmd.current_dir(root)
+            .env("BERRY_HOME", root.join("unused"))
+            .args(["semantic-stable", "--json", "--expect", "gold.json"]);
+        for name in names {
+            cmd.args(["--frame", name]);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{cmd:?}: {out:?}");
+        let event = report(&out);
+        if code != 0 {
+            assert_eq!(event["t"], "error");
+            assert_eq!(event["code"], code);
+            assert!(event.get("status").is_none());
+        }
+        event
+    };
+    frame("a", 1, &bytes);
+    frame("b", 2, &bytes);
+    frame("c", 3, &bytes);
+    assert_eq!(
+        run(&["a", "b", "c"], 0),
+        serde_json::json!({
+            "v": 1, "t": "semantic_stable", "schema": "berry.semantic-stable.v1",
+            "source": "offline-file", "status": "stable", "frame_ids": [1,2,3],
+            "frames": 3, "guest_confirmed": false
+        })
+    );
+    run(&["a", "b"], 0);
+    run(&["a", "c"], 7); // matching endpoints with a missing sample are not stable
+    frame("high", u64::MAX - 1, &bytes);
+    frame("last", u64::MAX, &bytes);
+    run(&["high", "last"], 0);
+    run(&["last", "a"], 7);
+    run(&["a"], 7);
+    run(&["missing"; 33], 7); // limit before opening anything
+    run(&["a", "."], 6);
+    run(&["a", "a"], 7);
+    fs::copy(root.join("a"), root.join("copy")).unwrap();
+    run(&["a", "copy"], 7);
+    run(&["b", "a"], 7);
+    run(&["a", "b", "a"], 7);
+    frame("zero", 0, &bytes);
+    run(&["zero", "b"], 7);
+    for payload in [&[][..], &bytes[..51], &bytes[..52], &vec![0; 65537]] {
+        frame("b", 2, payload);
+        run(&["a", "b", "c"], 7);
+    }
+    let mut swapped = bytes.clone();
+    swapped.rotate_left(52);
+    frame("b", 2, &swapped);
+    run(&["a", "b", "c"], 7);
+    for action in [1, 0x80] {
+        // valid drift vs unknown P0 bit on the second node
+        let mut changed = bytes.clone();
+        changed[52 + 17] = action;
+        frame("b", 2, &changed);
+        let error = run(&["a", "b", "c"], 7);
+        assert!(error["message"].as_str().unwrap().starts_with("sample 2:"));
+    }
+    fs::write(root.join("gold.json"), "{}").unwrap();
+    run(&["a", "b"], 7);
+    assert!(!root.join("unused").exists());
+}
