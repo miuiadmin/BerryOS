@@ -375,7 +375,7 @@ version = "0.2.0"
 
 [[package]]
 name = "berry-telface"
-version = "0.2.1-beta.6"
+version = "0.2.1-beta.7"
 
 [[package]]
 name = "berry-tensor"
@@ -391,7 +391,7 @@ version = "0.2.0"
 
 [[package]]
 name = "berry-tierface"
-version = "0.2.1-beta.6"
+version = "0.2.1-beta.7"
 
 [[package]]
 name = "berry-tls"
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "berry-virtio"
-version = "0.2.1-beta.6"
+version = "0.2.1-beta.7"
 dependencies = [
  "berry-gpuproto",
  "berry-tierface",
@@ -501,6 +501,7 @@ dependencies = [
  "berry-appproto",
  "berry-blkproto",
  "berry-cbox",
+ "berry-crypto",
  "berry-exec",
  "berry-fsclient",
  "berry-fsproto",

@@ -76,7 +76,7 @@ pub struct Caps {
 }
 
 use berry_tierface::{
-    classify, derive_policies, BlurMode, ComputeCoupling, EffectsPolicy, GpuTier, HardwareCaps,
+    derive_policies_for_window, BlurMode, ComputeCoupling, EffectsPolicy, GpuTier, HardwareCaps,
     RuntimePressure, ScreenPolicy, GPU_FALLBACK_DEADLINE_MS,
 };
 
@@ -124,8 +124,17 @@ impl Device {
         hw: &HardwareCaps,
         pressure: &RuntimePressure,
     ) -> TierRenderPlan {
-        let base = classify(hw);
-        let pol = derive_policies(base, pressure);
+        self.tier_render_plan_for_window(hw, hw.primary_width_vp, pressure)
+    }
+
+    /// 以当前窗口内容区逻辑宽度选择断点，不改变主显示硬件能力档。
+    pub fn tier_render_plan_for_window(
+        &self,
+        hw: &HardwareCaps,
+        window_width_vp: u32,
+        pressure: &RuntimePressure,
+    ) -> TierRenderPlan {
+        let pol = derive_policies_for_window(hw, window_width_vp, pressure);
         TierRenderPlan {
             caps: self.caps(),
             gpu_tier: pol.profile.gpu,
@@ -165,6 +174,36 @@ impl Default for Device {
 mod tests {
     use super::*;
     use crate::color::TextureFormat;
+
+    #[test]
+    fn render_plan_keeps_shell_and_window_breakpoint() {
+        use berry_tierface::{BreakpointClass, ScreenTier, ShellKind, WindowMode};
+        let dev = Device::new();
+        let mut hw = HardwareCaps::zeroed();
+        hw.has_display = true;
+        hw.gpu_kind = GpuTier::G3MidGpu;
+        hw.primary_width_vp = 319;
+        hw.shell_kind = ShellKind::Desktop as u8;
+        let mut pressure = RuntimePressure::nominal();
+        let desktop = dev.tier_render_plan(&hw, &pressure).screen;
+        assert_eq!(desktop.shell, ShellKind::Desktop);
+        assert_eq!(desktop.window_mode, WindowMode::FreeformMultiWindow);
+        assert_eq!(desktop.breakpoint, BreakpointClass::Compact);
+        assert!(desktop.zero_safe_insets_decorated && desktop.forbid_phone_55pt_mask);
+
+        hw.primary_width_vp = 1024;
+        hw.shell_kind = ShellKind::Tablet as u8;
+        let tablet = dev.tier_render_plan(&hw, &pressure).screen;
+        assert_eq!(tablet.tier, ScreenTier::S3MediumTablet);
+        assert_eq!(tablet.breakpoint, BreakpointClass::Expanded);
+        pressure.power_reserve = true;
+        let split = dev.tier_render_plan_for_window(&hw, 319, &pressure).screen;
+        assert_eq!(split.tier, tablet.tier);
+        assert_eq!(split.breakpoint, BreakpointClass::Compact);
+        assert_eq!(split.window_mode, WindowMode::AdaptiveSplitTablet);
+        assert_eq!(split.max_windows, 1);
+        assert!(split.max_refresh_hz <= 30);
+    }
 
     // —— soft v1 能力定值钉板（防静默漂移：每字段字面断言）——
     #[test]

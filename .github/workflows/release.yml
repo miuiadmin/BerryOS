@@ -282,11 +282,11 @@ jobs:
           cp out/x86-64/build-record.json out/x86-shell/
           python3 tools/smoke-x86-mini.py out/x86-shell/berryos-x86_64-shell-preview.img \
             --code /usr/share/OVMF/OVMF_CODE_4M.fd --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
-            --release-record out/x86-shell/build-record.json --output out/logs/x86-shell
+            --release-record out/x86-shell/build-record.json --output out/logs/x86-shell --storage
           cp out/logs/x86-shell/x86-shell-receipt.json out/x86-shell/
           (cd out/logs/x86-shell && zip -q ../../x86-shell/x86-shell-evidence.zip \
-            boot.ppm shell.ppm scroll.ppm serial.log changed.log window.log)
-          python3 tools/verify-x86-mini.py out/x86-shell --release-record out/x86-shell/build-record.json
+            boot.ppm shell.ppm scroll.ppm data.ppm serial.log changed.log window.log data/*.log data/*.ppm)
+          python3 tools/verify-x86-mini.py out/x86-shell --require-storage --release-record out/x86-shell/build-record.json
           (cd out/x86-shell && sha256sum berryos-x86_64-shell-preview.img \
             x86-shell-receipt.json x86-shell-evidence.zip build-record.json > SHA256SUMS.txt)
 

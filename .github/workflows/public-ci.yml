@@ -217,7 +217,7 @@ jobs:
           python3 tools/smoke-x86-mini.py out/berryos-x86_64-shell-preview.img \
             --code /usr/share/OVMF/OVMF_CODE_4M.fd \
             --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
-            --output out/logs/x86-mini
+            --output out/logs/x86-mini --storage
 
       - name: 收串口日志
         if: always()

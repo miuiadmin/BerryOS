@@ -76,6 +76,15 @@ enum Cmd {
         #[arg(long)]
         expect: Option<PathBuf>,
     },
+    /// Assert that every numbered offline P0 frame matches one full expectation.
+    SemanticStable {
+        /// Repeat for 2..32 consecutive frames in capture order: positive LE u64 frame number + P0 records.
+        #[arg(long, required = true)]
+        frame: Vec<PathBuf>,
+        /// Independent, complete berry.semantic-snapshot.v1 JSON expectation.
+        #[arg(long)]
+        expect: PathBuf,
+    },
     /// Plan or send one RFB tap from a pinned, screen-aligned P0 snapshot.
     SemanticTap {
         /// Test session ID or run directory (never selected implicitly).
@@ -819,6 +828,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         Some(Cmd::SemanticSnapshot { input, expect }) => {
             semantic_snapshot::run(&input, expect.as_deref(), cli.json)
+        }
+        Some(Cmd::SemanticStable { frame, expect }) => {
+            semantic_snapshot::stable(&frame, &expect, cli.json)
         }
         Some(Cmd::SemanticTap {
             run,
