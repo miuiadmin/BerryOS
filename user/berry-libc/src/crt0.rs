@@ -35,7 +35,39 @@
 //! crt0 运行期不再消费——装载侧 `berry-loader::elf_head` 是 PT_TLS 的
 //! 唯一运行期真源。）
 
+#[cfg(target_arch = "aarch64")]
 use core::arch::{asm, global_asm};
+
+// #123 Variant II: kernel places the static image below TP and installs FS.
+// Keep the self pointer separate from the much larger private pthread object.
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub(crate) static BERRY_MAIN_TP: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+// SysV initial stack, not the ARM bootstrap channel. No product gifts yet.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".text",
+    ".globl _start",
+    "_start:",
+    "    test rsp, 15",
+    "    jnz 2f",
+    "    mov rax, fs:[0]",
+    "    test rax, rax",
+    "    jz 2f",
+    "    mov [rip + BERRY_MAIN_TP], rax",
+    "    mov rdi, rsp",
+    "    call berry_init_stdio",
+    "    mov rdi, [rsp]",
+    "    lea rsi, [rsp + 8]",
+    "    mov [rip + BERRY_ARGV], rsi",
+    "    lea rdx, [rsi + rdi*8 + 8]",
+    "    call main",
+    "    mov edi, eax",
+    "    call berry_libc_park_after_main",
+    "2:  ud2",
+);
 
 // T-1 裁决三：TLS 模板四全局 + 纯放置/phdr 走查面（单一事实源 = berry-tls；
 // 再导出给第二层 pthread 经 `berry_libc::crt0::` 消费）。
@@ -57,9 +89,11 @@ pub extern "C" fn berry_crt0_anchor() {}
 /// `memset_volatile` 清零整窗，法证教训一级防御）。16 对齐给 tls_place
 /// 的 base 前置（align ≤ 16 时 data−base 恒 0x10）——`#[repr(align)]`
 /// 只认类型，包一层 newtype（对齐随类型走，零运行期开销）。
+#[cfg(target_arch = "aarch64")]
 #[repr(C, align(16))]
 struct TlsArena([u8; TLS_ARENA_CAP]);
 
+#[cfg(target_arch = "aarch64")]
 static mut TLS_ARENA: TlsArena = TlsArena([0; TLS_ARENA_CAP]);
 
 /// 按装载侧四元组装主线程 TLS（拷贝式，T-1 §1；appspawn TLS 寄存器
@@ -79,6 +113,7 @@ static mut TLS_ARENA: TlsArena = TlsArena([0; TLS_ARENA_CAP]);
 /// `spawn_rootfs_elf` 从 ELF 首 PT_TLS 解析）已在内核侧界检（vaddr 顶界
 /// + filesz ≤ memsz）；本函数在 TLS 就绪前运行，体内不得触碰任何
 /// `#[thread_local]`。
+#[cfg(target_arch = "aarch64")]
 #[no_mangle]
 pub unsafe extern "C" fn berry_tls_setup(vaddr: u64, filesz: u64, memsz: u64, align: u64) {
     unsafe {
@@ -102,6 +137,7 @@ pub unsafe extern "C" fn berry_tls_setup(vaddr: u64, filesz: u64, memsz: u64, al
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 global_asm!(
     ".globl _start",
     "_start:",

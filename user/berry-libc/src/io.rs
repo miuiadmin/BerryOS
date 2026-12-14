@@ -76,6 +76,16 @@ pub(crate) static mut ENV_STR: [u8; 256] = [0; 256];
 pub(crate) static mut ENV_PTR: [*mut c_char; 17] = [ptr::null_mut(); 17];
 pub(crate) static mut ENV_LEN: usize = 0;
 
+// Both CRTs seed the stack bound and FILE pointers before entering std.
+#[cfg_attr(target_arch = "x86_64", no_mangle)]
+unsafe extern "C" fn berry_init_stdio(sp0: usize) {
+    unsafe {
+        STACK_TOP = sp0;
+        stderr = ptr::addr_of_mut!(STDERR_FILE);
+        stdout = ptr::addr_of_mut!(STDOUT_FILE);
+    }
+}
+
 /// crt0 装配口：`_start` 汇编 `ldr x1, [BERRY_ARGV]` 取 argv 数组基址。
 #[no_mangle]
 pub static mut BERRY_ARGV: *const *const c_char = ptr::null();
@@ -111,9 +121,7 @@ pub static mut BERRY_ARGV: *const *const c_char = ptr::null();
 #[no_mangle]
 pub extern "C" fn berry_libc_boot(env: u32, sp0: usize) -> c_int {
     unsafe {
-        STACK_TOP = sp0;
-        stderr = ptr::addr_of_mut!(STDERR_FILE);
-        stdout = ptr::addr_of_mut!(STDOUT_FILE);
+        berry_init_stdio(sp0);
         let mut blob = [0u8; 256];
         let mut nb = blob.len();
         // A-2：容量 2→3；P6 A-1：3→4；T-1：4→6；A2-3：6→7；GUI-4 段②：7→8。
@@ -473,14 +481,11 @@ pub fn state_h() -> u32 {
     unsafe { GIFT_H[1] }
 }
 
-/// env 块 extras[1]（gift[5] 位）的同槽访问器（P6 A-5：fsmgr 的块设备服务端——svcmgr
-/// 预拉 vblk 后把 blk_a 经 fsmgr 的 env 块 extras 次位交付，fsmgr 据此读 FAT
-/// 卷；0 = 未交付 = 无 FAT 层，RAM-only 降级续走）。与 [`fs_h`] 同槽不同
-/// 名：spawn 侧同一 gift 位对两种程序承载不同对象（bsh 拿 fs 端 / fsmgr
-/// 拿 blk 端，每进程 env 块独立无冲突——extras[0] 的 rootfs/gift2 同款惯例）。
+/// fsmgr 仅用：extras = [公共服务端, 私有派生控制端, 可选块服务端]。
+/// 不让可选设备改变控制槽。裸 RAM 形的第三槽为空。
 pub fn blk_h() -> u32 {
-    // SAFETY: 只读；唯一写点在 crt0 `berry_libc_boot`（先于 main）。
-    unsafe { GIFT_H[1] }
+    // SAFETY: crt0 完成初始化后只读。
+    unsafe { GIFT_H[4] }
 }
 
 /// env 块 extras[1]（gift[5] 位）的同槽访问器（GUI-1 段②：guifbd 的

@@ -112,6 +112,18 @@ x86_64 内核 ELF 保留原 `e_entry` 与 Xen/type 18 PVH note；独立 `PT_NOTE
 
 **x86_64 产品用户态前置**：`berry-loader::elf_head_x86_user_strict` 按虚拟地址出静态用户 ELF 的布局，忽略 `p_paddr` 和 EFI 内核入口 note。入口必须落在文件支撑的可执行段；共享页权限冲突、W+X 及动态解释器不进入装载计划。x86 产品 Shell 沿用 `bsh` 与 `berry-lex`，不扩建诊断命令探针为第二个 Shell。几何校验通过后仍需分别实现并验证进程页表、启动栈与 TLS、syscall/能力句柄以及标准输入输出；通过本解析器不表示产品程序已运行。
 
+**x86_64 bsh 静态交叉链接（独立验证，不进发行）**：`cargo check` 原已通过，实际生成机器码才暴露 `berry-libc` 的 ARM 汇编。x86 入口按 SysV 首栈取参，依赖装载方先按 #123 Variant II 安装 FS；`FS:0` 只作主线程自指针，不当作完整 pthread。全量 LTO 在系统调用仍不支持时可裁掉交互循环，故独立门用 ThinLTO 并同时检查 `bsh::interactive`、`bsh::run_line`、`berry_lex::lex` 与提示符。此配置实编 `PT_TLS` 的 filesz/memsz/align 为 **32/80/8**，与验证盘的 8/16/8 不同，须按本 ELF 清零并预留完整负偏移区。现有 `berry-sys` 在 x86 仍回 `BERRY_ERR_NOT_SUPPORTED`，无 bootstrap gifts、控制台能力或子线程 FS 切换；`pthread_create` 对有效输出指针返回 `EAGAIN`。以下命令与 x86 必需 CI 同源，执行真实链接与装载器校验，不运行客机、不替换预览盘：
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+rustup component add llvm-tools-preview
+bash tools/check-bsh-x86.sh
+```
+
+**原 bsh 的 TLS 装载前置验收**：`berry-loader::x86_tls` 复用严格静态 ELF 门。只接受一个非空 `PT_TLS`，虚拟范围须被唯一 `PT_LOAD` 覆盖；非空模板必须与该段的文件支撑范围、首字节偏移一致。纯 BSS 不读文件字节。只支持零首字节偏斜、已按 `max(p_align, 8)` 补齐的块，块与自指针须同在一页。不支持的对齐不做猜测。
+
+调用方负责预留用户页并防止地址重叠。装载器先验页地址和全部边界，再清零、拷贝模板、在 `TP = 页基 + memsz` 写入自指针；失败不修改目标。上述 CI 对交叉链接的原 `bsh` 独立复算程序头、模板及 FS 负偏移。此处只验证宿主内存中的初始化结果，不创建页表、写 FS 寄存器或启动进程。固定 EFI 探针仍使用原 8/16/8 布局及原映射限制。
+
 ## 4. A 线第二站（M-G2）：Fusion 窗口
 
 ### V-5a Fusion 设备面实证（investigation-first，S-0/fw_cfg 方法论：先拿事实再写码）

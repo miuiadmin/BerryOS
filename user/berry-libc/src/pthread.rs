@@ -26,14 +26,21 @@
 //!   零漂移，std Builder::spawn 走 Err 分支。
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+#[cfg(target_arch = "aarch64")]
+use core::sync::atomic::AtomicUsize;
 
+#[cfg(target_arch = "aarch64")]
 use berry_sys::{
-    berry_handle_close, berry_object_wait_one, berry_thread_create, berry_thread_exit,
-    berry_thread_start, berry_vmar_map, berry_vmar_unmap, berry_vmo_commit, berry_vmo_create,
-    Handle, BERRY_ERR_TIMEDOUT, RIGHT_READ, RIGHT_WRITE, SIGNAL_TERMINATED,
+    berry_thread_create, berry_thread_exit, berry_thread_start, berry_vmar_map, berry_vmo_commit,
+    berry_vmo_create, RIGHT_READ, RIGHT_WRITE,
+};
+use berry_sys::{
+    berry_handle_close, berry_object_wait_one, berry_vmar_unmap, Handle, BERRY_ERR_TIMEDOUT,
+    SIGNAL_TERMINATED,
 };
 
+#[cfg(target_arch = "aarch64")]
 use crate::crt0::tls_place;
 use crate::futex::mutex_lock;
 use crate::{c_int, c_void, size_t};
@@ -43,13 +50,17 @@ pub type pthread_t = usize;
 
 const PAGE: usize = 4096;
 /// 默认栈 = 2MiB（std 默认档；attr 可覆盖）。
+#[cfg(target_arch = "aarch64")]
 const DEFAULT_STACK: usize = 2 << 20;
 /// 子线程栈 VA bump 区基（映像 0x1000+ / 主栈 / MMIO 0x7000_0000 /
 /// USER_TOP 1<<39 全不撞）。
+#[cfg(target_arch = "aarch64")]
 const STACK_VA_BASE: usize = 0x6000_0000;
 /// bump 区间 256MiB（无复用：~127 个 2MiB 生命周期；du/sort 3 线程远够）。
+#[cfg(target_arch = "aarch64")]
 const STACK_VA_SPAN: usize = 256 << 20;
 /// 内核 `VMO_MAX_SIZE` 同值（C-2c 起 32MiB）——栈超此 vmo_create 必拒。
+#[cfg(target_arch = "aarch64")]
 const VMO_MAX: usize = 32 << 20;
 const PKEYS: usize = 64;
 
@@ -88,12 +99,14 @@ static mut MAIN_PTHREAD: pthread = pthread {
 };
 
 /// 蹦床参数包（malloc 块；线程入口读后在线程退出前 free）。
+#[cfg(target_arch = "aarch64")]
 struct Parcel {
     start: extern "C" fn(*mut c_void) -> *mut c_void,
     arg: *mut c_void,
     pd: *mut pthread,
 }
 
+#[cfg(target_arch = "aarch64")]
 static STACK_NEXT: AtomicUsize = AtomicUsize::new(STACK_VA_BASE);
 
 // —— key 登记（进程级；futex 锁保分配）——
@@ -149,7 +162,31 @@ pub extern "C" fn pthread_getspecific(key: u32) -> *mut c_void {
     unsafe { (*current_pd()).specific[(key - 1) as usize] as *mut c_void }
 }
 
+// #123 only promises one word at FS:0, not a pthread or an ARM TLS hole.
+#[cfg(target_arch = "x86_64")]
+fn current_pd() -> *mut pthread {
+    let tp: usize;
+    unsafe { asm!("mov {}, fs:[0]", out(reg) tp, options(nostack, readonly, preserves_flags)) };
+    if tp == 0 || tp != crate::crt0::BERRY_MAIN_TP.load(Ordering::Relaxed) {
+        unsafe { asm!("ud2", options(noreturn, nostack)) };
+    }
+    core::ptr::addr_of_mut!(MAIN_PTHREAD)
+}
+
+// No x86 thread launch/FS-switch ABI yet. Never publish a thread handle.
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "C" fn pthread_create(
+    thread: *mut pthread_t,
+    _attr: *const pthread_attr_t,
+    _start: extern "C" fn(*mut c_void) -> *mut c_void,
+    _arg: *mut c_void,
+) -> c_int {
+    if thread.is_null() { crate::EINVAL } else { crate::EAGAIN }
+}
+
 /// 本线程控制块：子线程 = 洞自指针；主线程（arena 洞清零）→ MAIN_PTHREAD。
+#[cfg(target_arch = "aarch64")]
 fn current_pd() -> *mut pthread {
     let tp: usize;
     unsafe { asm!("mrs {}, tpidr_el0", out(reg) tp) };
@@ -164,6 +201,7 @@ fn current_pd() -> *mut pthread {
 
 /// 线程退出前的 key 析构（4 轮——std guard::enable 两轮 DEFER 协议依赖
 /// 多轮；一轮内新注销的值下轮再跑）。
+#[cfg(target_arch = "aarch64")]
 unsafe fn run_dtors(pd: *mut pthread) {
     unsafe {
         for _ in 0..4 {
@@ -256,6 +294,7 @@ pub extern "C" fn pthread_self() -> pthread_t {
     current_pd() as pthread_t
 }
 
+#[cfg(target_arch = "aarch64")]
 #[no_mangle]
 pub extern "C" fn pthread_create(
     thread: *mut pthread_t,
@@ -379,6 +418,7 @@ pub extern "C" fn pthread_create(
 /// 蹦床：新线程入口（x0 = Parcel 指针；sp = 栈顶）。`#[inline(never)]`
 /// 保独立帧。**msr 前零 TLS 访问**（只经裸指针/纯函数——本函数体内不触
 /// 任何 `#[thread_local]`）。
+#[cfg(target_arch = "aarch64")]
 #[inline(never)]
 unsafe extern "C" fn thread_entry(p: *mut Parcel) -> ! {
     unsafe {

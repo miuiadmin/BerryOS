@@ -1,4 +1,5 @@
 //! Test-only application. Never added to the platform catalog or release image.
+mod fork_check;
 use berry_sdk::{AppContext, Storage};
 use berry_sys::{
     berry_handle_duplicate, berry_vmar_map, berry_vmo_get_size, berry_vmo_read, berry_vmo_write,
@@ -42,12 +43,14 @@ fn run(_: &AppContext) -> ExitCode {
     println!("FSGIFT blank=4096 write=denied dup=denied map=denied");
 
     assert!(Storage::available());
-    assert!(!Storage::exists(b"note").unwrap());
+    fork_check::rejected(berry_libc::io::fs_h());
+    println!("FSGIFT private fork denied");
+    assert!(!Storage::exists(b"NOTE.TXT").unwrap());
     let contents = b"private-bytes";
-    Storage::write_all(b"note", contents).unwrap();
-    assert!(Storage::exists(b"note").unwrap());
+    Storage::write_all(b"NOTE.TXT", contents).unwrap();
+    assert!(Storage::exists(b"NOTE.TXT").unwrap());
     assert_eq!(
-        Storage::read_all(b"note", contents.len()).unwrap(),
+        Storage::read_all(b"NOTE.TXT", contents.len()).unwrap(),
         contents
     );
     println!("FSGIFT private storage roundtrip ok");

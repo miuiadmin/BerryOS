@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "berry-dtbface"
-version = "0.2.1-beta.7"
+version = "0.2.1-beta.8"
 
 [[package]]
 name = "berry-efi"
@@ -26,7 +26,7 @@ version = "0.2.0"
 
 [[package]]
 name = "berry-fwcfgface"
-version = "0.2.1-beta.7"
+version = "0.2.1-beta.8"
 
 [[package]]
 name = "berry-gpuproto"
@@ -50,11 +50,11 @@ version = "0.1.0"
 
 [[package]]
 name = "berry-tierface"
-version = "0.2.1-beta.7"
+version = "0.2.1-beta.8"
 
 [[package]]
 name = "berry-virtio"
-version = "0.2.1-beta.7"
+version = "0.2.1-beta.8"
 dependencies = [
  "berry-gpuproto",
  "berry-tierface",

@@ -2,8 +2,8 @@
 //! §6 P6 注记：tmpfs before disk——A-5 起读、A-6 起写）。
 //!
 //! stdhello/bsh 同链（musl target + berry-libc shim）。通道拓扑（svcmgr
-//! P6 段搭）：本服务持 env 块 gift[2]（libc `gift2_h()`——fs 服务端端
-//! fs_b）+ gift[3]（libc `blk_h()`——A-5 起 blk 服务端端 blk_a，vblk 经
+//! P6 段搭）：本服务持 env 块 extras[0]（libc `gift2_h()`——fs 服务端端
+//! fs_b）+ extras[1]（独占控制）+ 可选 extras[2]（libc `blk_h()`——A-5 起 blk 服务端端 blk_a，vblk 经
 //! svcmgr 预拉+自验门后交付）；bsh 持对端 fs_a 的 SEND|RECV dup（gift[3]，
 //! libc `fs_h()`）发请求。协议 = berry-fsproto（PUT/TRUNC/GET/LIST + v2
 //! 五 op LOOKUP/MKDIR/UNLINK/READDIR/STAT + C-2 刀 2 STATFS 卷级几何/空闲
@@ -56,7 +56,7 @@
 mod dispatch;
 mod fat;
 
-use berry_libc::io::{blk_h, gift2_h};
+use berry_libc::io::{blk_h, gift2_h, gift3_h};
 use berry_sys::{
     berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close,
     berry_object_wait_many, berry_object_wait_one, classify_send, Handle, BERRY_ERR_AGAIN,
@@ -132,27 +132,31 @@ fn rewrite_sandbox_path<'a>(
 
 /// 懒建 `/DATA/<APP_ID>` RAM 目录（不触及 FAT，不与用户根路径混用）。
 fn ensure_appdata_dir(tree: &mut Tree, app_id: &[u8]) -> u8 {
-    let st_root = tree.mkdir(b"DATA");
-    if st_root != ST_OK && st_root != ST_EXISTS {
-        return st_root;
+    // At the shared directory limit mkdir can return ST_FULL even for an
+    // existing directory. Reopening an existing identity needs no new slots.
+    fn ensure(tree: &mut Tree, path: &[u8]) -> u8 {
+        match tree.stat(path) {
+            StatRes::Ok(TYPE_DIR, _) => ST_OK,
+            StatRes::Ok(..) => ST_BAD,
+            StatRes::Noent => tree.mkdir(path),
+        }
     }
     let mut p = [0u8; PATH_MAX];
-    let dir_path = match rewrite_sandbox_path(app_id, b"", &mut p) {
-        Some(s) => s,
-        None => return ST_BAD,
+    let Some(dir_path) = rewrite_sandbox_path(app_id, b"", &mut p) else {
+        return ST_BAD;
     };
-    let st_app = tree.mkdir(dir_path);
-    if st_app == ST_OK || st_app == ST_EXISTS {
-        ST_OK
-    } else {
-        st_app
+    let status = ensure(tree, b"DATA");
+    if status != ST_OK {
+        return status;
     }
+    ensure(tree, dir_path)
 }
 
 fn main() {
     let h = gift2_h();
-    if h == 0 {
-        // env 块无 gift[2] = svcmgr 没走 P6 拓扑（旧归档）——服务无端可听，
+    let control = gift3_h();
+    if h == 0 || control == 0 || h == control {
+        // 缺少独立端点 = svcmgr 没走 P6 拓扑（旧归档）——服务无端可听，
         // park 挂起（标记缺失 loud 兜底，不 trap 污染 dump）。
         berry_libc::park();
     }
@@ -192,6 +196,8 @@ fn main() {
     let mut page_ty = [0u8; DIR_PAGE_MAX_CNT];
     let mut sandboxes = [SandboxClient::EMPTY; SANDBOX_MAX];
     let mut sb_len = 0usize;
+    const _: () = assert!(SANDBOX_MAX + 2 <= 16); // kernel WAIT_MANY_MAX
+    let mut control_alive = true;
     loop {
         // 写事务闲置到点就替主人落盘（闲置落盘刀）：每转一圈看一眼——空转醒来、别的
         // 写者的请求到了，都算。槽空时零开销（不读钟）。
@@ -206,7 +212,27 @@ fn main() {
         }
         let mut nb = msg.len();
         let mut nh = hs.len();
-        let s = berry_channel_recv(h, msg.as_mut_ptr(), &mut nb, hs.as_mut_ptr(), &mut nh);
+        // Read control first: a busy public client must not starve app launch.
+        // Only svcmgr has the other end. A closed control channel never makes
+        // the public endpoint an authority and must not spin in wait_many.
+        let mut from_control = false;
+        if control_alive {
+            match berry_channel_recv(control, msg.as_mut_ptr(), &mut nb, hs.as_mut_ptr(), &mut nh) {
+                0 => from_control = true,
+                BERRY_ERR_AGAIN => {}
+                _ => {
+                    control_alive = false;
+                    let _ = berry_handle_close(control);
+                }
+            }
+        }
+        let s = if from_control {
+            0
+        } else {
+            nb = msg.len();
+            nh = hs.len();
+            berry_channel_recv(h, msg.as_mut_ptr(), &mut nb, hs.as_mut_ptr(), &mut nh)
+        };
         if s == BERRY_ERR_AGAIN {
             // 先非阻塞扫一遍已登记的 `$appdata` 沙箱通道
             let mut served_sb = false;
@@ -225,15 +251,15 @@ fn main() {
                     let mut id_copy = [0u8; 24];
                     let id_len = sandboxes[i].id_len;
                     id_copy[..id_len].copy_from_slice(&sandboxes[i].id[..id_len]);
-                    serve_sandbox_msg(
-                        &mut tree,
+                    tree.with_private(|private| serve_sandbox_msg(
+                        private,
                         &id_copy[..id_len],
                         &msg[..sb_nb],
                         &hs[..sb_nh],
                         &mut rep,
                         &mut page_names,
                         &mut page_ty,
-                    );
+                    ));
                     served_sb = true;
                     break;
                 }
@@ -254,22 +280,27 @@ fn main() {
             if let Some(d) = idle_until {
                 deadline = deadline.min(d);
             }
-            if sb_len == 0 {
+            if sb_len == 0 && !control_alive {
                 let mut obs = 0u64;
                 let _ = berry_object_wait_one(h, SIGNAL_READABLE, deadline, &mut obs);
             } else {
-                let mut whs = [0 as Handle; 1 + SANDBOX_MAX];
-                let wsigs = [SIGNAL_READABLE; 1 + SANDBOX_MAX];
+                let mut whs = [0 as Handle; 2 + SANDBOX_MAX];
+                let wsigs = [SIGNAL_READABLE; 2 + SANDBOX_MAX];
                 whs[0] = h;
                 for j in 0..sb_len {
                     whs[1 + j] = sandboxes[j].h;
+                }
+                let mut count = 1 + sb_len;
+                if control_alive {
+                    whs[count] = control;
+                    count += 1;
                 }
                 let mut widx = 0usize;
                 let mut obs = 0u64;
                 let _ = berry_object_wait_many(
                     whs.as_ptr(),
                     wsigs.as_ptr(),
-                    1 + sb_len,
+                    count,
                     deadline,
                     &mut widx,
                     &mut obs,
@@ -284,8 +315,8 @@ fn main() {
         // 请求号——client 收侧按号匹配）；截到 <HDR 取不出 → 0（真请求
         // 永不取 0，错配即弃，client 走诚实超时面）。
         let txid = hdr_txid(&msg[..nb]).unwrap_or(0);
-        // 特权控制请求 OP_FORK_SANDBOX：恰 2 句柄 [rep_h, sb_end]，仅主通道 h 受理。
-        if nb > 0 && msg[0] == berry_fsproto::OP_FORK_SANDBOX {
+        // 特权控制请求 OP_FORK_SANDBOX：恰 2 句柄 [rep_h, sb_end]，仅控制端受理，其余请求在控制端同样拒绝。
+        if from_control {
             if nh != 2 {
                 if nh >= 1 {
                     if let Some(l) = encode_reply_status(&mut rep, txid, ST_BAD) {
@@ -304,7 +335,7 @@ fn main() {
                     if sb_len >= SANDBOX_MAX {
                         ST_FULL
                     } else {
-                        let d_st = ensure_appdata_dir(&mut tree, app_id);
+                        let d_st = tree.with_private(|private| ensure_appdata_dir(private, app_id));
                         if d_st == ST_OK {
                             let mut entry = SandboxClient::EMPTY;
                             entry.h = sb_end;
