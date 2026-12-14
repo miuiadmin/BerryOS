@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 
+from release_assets import resolve
 from image_arch import ARCHITECTURES, verify_image_arch
 
 FILES = frozenset({"berryos.img", "manifest.txt", "boot-serial.log", "build-record.json"})
@@ -34,7 +35,11 @@ def unique_fields(pairs):
 
 def verify(directory, repository, commit, run_id, ref, event, variant="full", layout="artifact"):
     wanted = SHELL_FILES if variant == "shell" else FILES
-    sums_name = RELEASE_SUMS[variant] if layout == "release" else "SHA256SUMS.txt"
+    names = {name: name for name in wanted}
+    sums_name = "SHA256SUMS.txt"
+    if layout == "release":
+        names, sums_name = resolve(directory, variant)
+        wanted = frozenset(names.values())
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("expected repository must have the owner/name form")
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -75,13 +80,13 @@ def verify(directory, repository, commit, run_id, ref, event, variant="full", la
         raise ValueError("invalid branch ref or tag/version mismatch")
     if recorded_ref != ref or recorded_event != event:
         raise ValueError("build record does not match expected event/ref")
-    if file_at(directory, SERIAL_LOG[variant]).stat().st_size == 0:
+    if file_at(directory, names[SERIAL_LOG[variant]]).stat().st_size == 0:
         raise ValueError("boot serial log is empty")
     return record
 
 
-def verify_boot_version(directory, version, variant="full"):
-    with file_at(directory, SERIAL_LOG[variant]).open("rb") as stream:
+def verify_boot_version(directory, version, variant="full", *, log_name=None):
+    with file_at(directory, log_name or SERIAL_LOG[variant]).open("rb") as stream:
         for line in stream:
             _, marker, tail = line.partition(b"BerryOS boot ")
             if not marker:
@@ -129,11 +134,13 @@ def main():
     try:
         record = verify(args.directory, args.repository, args.commit, args.run_id, args.ref, args.event,
                         args.variant, args.layout)
+        names = resolve(args.directory, args.variant)[0] if args.layout == "release" else {}
         if args.require_boot_version or args.variant == "shell":
-            verify_boot_version(args.directory, record["version"], args.variant)
+            verify_boot_version(args.directory, record["version"], args.variant,
+                                log_name=names.get(SERIAL_LOG[args.variant]))
         if args.require_arch:
             image = "berryos-shell.img" if args.variant == "shell" else "berryos.img"
-            verify_image_arch(file_at(args.directory, image), args.require_arch,
+            verify_image_arch(file_at(args.directory, names.get(image, image)), args.require_arch,
                               args.variant if args.require_variant_stamp else None)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"image bundle verification failed: {exc}\n")
