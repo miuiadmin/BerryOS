@@ -112,6 +112,10 @@ x86_64 内核 ELF 保留原 `e_entry` 与 Xen/type 18 PVH note；独立 `PT_NOTE
 
 **x86_64 产品用户态前置**：`berry-loader::elf_head_x86_user_strict` 按虚拟地址出静态用户 ELF 的布局，忽略 `p_paddr` 和 EFI 内核入口 note。入口必须落在文件支撑的可执行段；共享页权限冲突、W+X 及动态解释器不进入装载计划。x86 产品 Shell 沿用 `bsh` 与 `berry-lex`，不扩建诊断命令探针为第二个 Shell。几何校验通过后仍需分别实现并验证进程页表、启动栈与 TLS、syscall/能力句柄以及标准输入输出；通过本解析器不表示产品程序已运行。
 
+**x86_64 静态用户页装载**：`berry_loader::x86_image` 先用严格门校验整个 ELF，再绑定不可变文件与调用方给定的页对齐虚拟窗。只接受 R、RX、RW，拒绝可执行栈；静态 `GNU_RELRO` 必须由唯一 RW 段覆盖，锁定整页为只读，不能把其他可写数据一并冻结。不为段间空洞建立映射。每次只填调用方提供的一个 4 KiB 后备页，先算清源和目标交集，再清零整页、只复制文件支持的字节；未对齐、空洞、窗外等拒绝均保持脏页原样。权限是后续建页表的输入，不是已经生效的硬件保护。
+
+两份实链 `bsh` 的宿主门逐页独立复算段内字节、BSS、首尾填充及页权限，检查 ELF 顶端保护页、32 页栈预算和独立 TLS 的排布；固定 EFI 探针用相同填页路径装入唯一已钉死的 RX 页。现有 2–4 MiB 恒等保留窗容纳不下 `bsh` 的 4 MiB 堆及其他段，必须拒绝，不能截断 BSS 或增开探针页。后续为正式执行体取得独立物理后备和逐页映射后，才进入 `bsh` 首栈、bootstrap 和标准输入输出的实靴验收。
+
 **x86_64 bsh 静态交叉链接（独立验证，不进发行）**：`cargo check` 原已通过，实际生成机器码才暴露 `berry-libc` 的 ARM 汇编。x86 入口按 SysV 首栈取参，依赖装载方先按 #123 Variant II 安装 FS；`FS:0` 只作主线程自指针，不当作完整 pthread。全量 LTO 在系统调用仍不支持时可裁掉交互循环，故独立门用 ThinLTO 并同时检查 `bsh::interactive`、`bsh::run_line`、`berry_lex::lex` 与提示符。此配置实编 `PT_TLS` 的 filesz/memsz/align 为 **32/80/8**，与下述 EFI 验证盘共用 `berry_loader::x86_tls::{plan, init}`。两者的布局相同，模板内容各自取自本 ELF。默认 `berry-sys` 在 x86 仍回 `BERRY_ERR_NOT_SUPPORTED`，无 bootstrap gifts、控制台能力或子线程 FS 切换；`pthread_create` 对有效输出指针返回 `EAGAIN`。以下命令与 x86 必需 CI 同源，执行真实链接与装载器校验，不运行客机、不替换预览盘：
 
 ```sh

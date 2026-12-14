@@ -1646,7 +1646,7 @@ fn efi_rootfs_payload(pa: usize, len: usize) -> Option<(usize, &'static [u8], Us
         #[cfg(not(feature = "mini-shell"))]
         {
             let image = efi_user_tls::parse(item.data, embedded_user_probe())?;
-            payload = Some((image.entry, image.rx, UserBoot::StaticTls(image.tls)));
+            payload = Some((image.entry, item.data, UserBoot::StaticTls(image.tls)));
         }
         #[cfg(feature = "mini-shell")]
         {
@@ -1662,10 +1662,8 @@ fn efi_rootfs_payload(pa: usize, len: usize) -> Option<(usize, &'static [u8], Us
             if entry <= USER_CODE_VA || entry.checked_add(len)? > USER_CODE_VA + 4096 {
                 return None;
             }
-            let offset = usize::try_from(segment.file_off).ok()?;
-            let bytes = elf.get(offset..offset.checked_add(len)?)?;
             if elf != include_bytes!(env!("BERRY_X86_SHELL_ELF")).as_slice() { return None; }
-            payload = Some((entry, bytes, UserBoot::Mini));
+            payload = Some((entry, elf, UserBoot::Mini));
         }
     }
     #[cfg(feature = "mini-shell")]
@@ -1679,19 +1677,24 @@ fn sys_roundtrip() -> bool {
 
 fn sys_roundtrip_payload(entry: usize, payload: &[u8], boot: UserBoot) -> bool {
     let legacy_pvh = matches!(boot, UserBoot::Pvh);
-    if !legacy_pvh && (payload.is_empty() || payload.len() > 4096) {
-        return false;
-    }
-    unsafe {
-        // EFI exposes the entire RX leaf, including the LOAD zero tail and
-        // non-file padding. Never disclose residual firmware bytes to CPL3.
-        if !legacy_pvh {
-            core::ptr::write_bytes(USER_CODE_VA as *mut u8, 0, 4096);
-        }
-        // Copy while the leaf is still supervisor-only (before SMAP matters).
+    if legacy_pvh {
+        // PVH uses the built-in flat probe, not the EFI archive's ELF.
         for (i, byte) in payload.iter().enumerate() {
-            (entry as *mut u8).add(i).write_volatile(*byte);
+            unsafe { (entry as *mut u8).add(i).write_volatile(*byte); }
         }
+    } else {
+        // efi_rootfs_payload already checked the pin and a single RX LOAD.
+        // This narrow physical window is not a general user address space.
+        use berry_loader::x86_image::{Image, Permission};
+        let va = USER_CODE_VA as u64;
+        let Ok(image) = Image::plan(payload, va, va + 4096) else { return false };
+        let Some(code) = image.page(va) else { return false };
+        if image.entry() != entry as u64 || code.permission() != Permission::ReadExecute {
+            return false;
+        }
+        // SAFETY: EFI owns this supervisor-only leaf and the immutable archive
+        // was checked disjoint before parsing. No live user mappings yet.
+        code.fill(unsafe { &mut *(USER_CODE_VA as *mut [u8; 4096]) });
     }
     if !legacy_pvh {
         // The firmware reserved this window; initialize stack and TLS while

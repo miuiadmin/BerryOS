@@ -11,7 +11,6 @@ const ENTRY: usize = 0x200080;
 
 pub struct Image<'a> {
     pub entry: usize,
-    pub rx: &'a [u8],
     pub tls: x86_tls::TlsPlan<'a>,
 }
 
@@ -39,7 +38,7 @@ pub fn parse<'a>(elf: &'a [u8], pinned: &[u8]) -> Option<Image<'a>> {
             filesz: DATA as u64, memsz: BLOCK as u64, align: 8 }) {
         return None;
     }
-    Some(Image { entry, rx, tls: x86_tls::plan(elf).ok()? })
+    Some(Image { entry, tls: x86_tls::plan(elf).ok()? })
 }
 
 pub fn init(page: &mut [u8; x86_tls::PAGE], plan: &x86_tls::TlsPlan<'_>) -> bool {
@@ -74,7 +73,12 @@ mod tests {
         let elf = fixture();
         let image = parse(&elf, PIN).unwrap();
         assert_eq!(image.entry, ENTRY);
-        assert_eq!(image.rx, PIN);
+        let loads = berry_loader::x86_image::Image::plan(&elf, 0x200000, 0x201000).unwrap();
+        let mut code = [0xa5; 4096];
+        loads.page(0x200000).unwrap().fill(&mut code);
+        assert!(code[..128].iter().all(|&v| v == 0));
+        assert_eq!(&code[128..128+PIN.len()], PIN);
+        assert!(code[128+PIN.len()..].iter().all(|&v| v == 0));
         let mut page = [0xa5; 4096];
         assert!(init(&mut page, &image.tls));
         assert_eq!(&page[..32], &PIN[8..]);

@@ -76,13 +76,31 @@ fn main() {
     assert_eq!(phentsize, 56, "phdr stride");
     assert!(phoff + phnum * 56 <= bytes.len(), "phdr window in file");
     let be = |p: &[u8], o: usize| u64::from_le_bytes(p[o..o + 8].try_into().unwrap());
+    // Independently recover expected permissions and bytes from raw phdrs.
+    let mut expected = std::collections::BTreeMap::new();
+    let mut relro = None;
     let mut tls_hdr = None;
     let mut tls_count = 0u32;
     let mut loads = Vec::new();
     for i in 0..phnum {
         let p = &bytes[phoff + i * 56..phoff + (i + 1) * 56];
         match u32::from_le_bytes(p[0..4].try_into().unwrap()) {
-            1 => loads.push((be(p, 8), be(p, 16), be(p, 32), be(p, 40))),
+            1 => {
+                let (off, va, file, mem) = (be(p, 8), be(p, 16), be(p, 32), be(p, 40));
+                loads.push((off, va, file, mem));
+                let flags = u32::from_le_bytes(p[4..8].try_into().unwrap());
+                // Bound work before any per-page iteration, including BSS.
+                assert!(va >= 4096 && va + mem <= TLS_PAGE && mem != 0);
+                for n in (va / 4096)..(va + mem).div_ceil(4096) {
+                    assert!(expected.insert(n * 4096, (off, va, file, flags)).is_none());
+                }
+            }
+            0x6474_e552 => {
+                let va = be(p, 16);
+                assert!(relro
+                    .replace((va / 4096)..(va + be(p, 40)).div_ceil(4096))
+                    .is_none());
+            }
             7 => {
                 tls_count += 1;
                 tls_hdr = Some((be(p, 8), be(p, 16), be(p, 32), be(p, 40), be(p, 48)));
@@ -91,6 +109,60 @@ fn main() {
             _ => {}
         }
     }
+    use berry_loader::x86_image::{Image, Permission};
+    let relro = relro.expect("static bsh must retain RELRO");
+    assert!(
+        Image::plan(&bytes, 0x200000, 0x400000).is_err(),
+        "never fit the probe window"
+    );
+    let base = *expected.first_key_value().unwrap().0;
+    let top = *expected.last_key_value().unwrap().0 + 4096;
+    let stack = top + 4096;
+    assert!(stack + 32 * 4096 <= TLS_PAGE, "stack overlaps TLS");
+    let image = Image::plan(&bytes, base, top).expect("bsh image");
+    assert_eq!(image.entry(), be(&bytes, 24));
+    assert!(!expected.is_empty());
+    let mut counts = [0usize; 3];
+    let mut zeros = 0;
+    let mut leaf = [0u8; 4096];
+    for va in (base..top).step_by(4096) {
+        let Some(&(offset, start, filesz, flags)) = expected.get(&va) else {
+            assert!(image.page(va).is_none(), "hole gained a mapping");
+            continue;
+        };
+        let recipe = image.page(va).expect("missing page");
+        let (perm, index) = match (flags, relro.contains(&(va / 4096))) {
+            (4, false) | (6, true) => (Permission::Read, 0),
+            (5, false) => (Permission::ReadExecute, 1),
+            (6, false) => (Permission::ReadWrite, 2),
+            other => panic!("unexpected page {other:?}"),
+        };
+        assert_eq!(recipe.permission(), perm, "wrong permission at {va:#x}");
+        counts[index] += 1;
+        if va >= start + filesz {
+            zeros += 1;
+        }
+        leaf.fill(0xa5);
+        recipe.fill(&mut leaf);
+        for (i, &actual) in leaf.iter().enumerate() {
+            let address = va + i as u64;
+            let wanted = if (start..start + filesz).contains(&address) {
+                bytes[(offset + address - start) as usize]
+            } else {
+                0
+            };
+            assert_eq!(actual, wanted, "byte at {address:#x}");
+        }
+    }
+    for reserved in [base - 4096, top, stack, stack + 31 * 4096, TLS_PAGE] {
+        assert!(image.page(reserved).is_none());
+    }
+    assert!(counts.iter().all(|n| *n > 0) && zeros > 0);
+    assert_eq!(counts.iter().sum::<usize>(), expected.len());
+    println!(
+        "bsh LOADs={} R/RX/RW={counts:?} pure-zero={zeros} guard={top:#x} stack={stack:#x}",
+        loads.len()
+    );
     assert_eq!(tls_count, 1, "single static TLS module");
     let (p_off, vaddr, filesz, memsz, align) = tls_hdr.expect("PT_TLS");
     assert_eq!((filesz, memsz, align), (32, 80, 8), "bsh TLS shape 32/80/8");
