@@ -1430,7 +1430,7 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shel
             }
         SYS_PROBE_CONSOLE_READ if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) => unsafe {
             let state = inb(0x3fd);
-            if state & 0x1e != 0 { return (-5i64) as u64; }
+            if state & 0x1e != 0 { return Dispatch::reply((-5i64) as u64); }
             if state & 1 != 0 { inb(0x3f8) as u64 } else { SYS_PROBE_NO_BYTE }
         },
         SYS_PROBE_CONSOLE_WRITE if EFI_CONSOLE_PROBE.load(Ordering::Relaxed)
@@ -1440,7 +1440,7 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shel
             if EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) {
                 efi_window::put(arg as u8);
                 serial_putc(arg as u8);
-                return 0;
+                return Dispatch::reply(0);
             }
             if inb(0x3fd) & 0x20 == 0 { return Dispatch::reply(SYS_PROBE_NO_BYTE); }
             outb(0x3f8, arg as u8);
