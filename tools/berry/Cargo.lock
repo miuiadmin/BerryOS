@@ -173,6 +173,8 @@ dependencies = [
  "berry-cbox",
  "berry-dmface",
  "berry-fatfs",
+ "berry-gfx",
+ "berry-svcctl",
  "berry-ui",
  "bytemuck",
  "clap",
@@ -224,6 +226,10 @@ dependencies = [
 
 [[package]]
 name = "berry-manifest"
+version = "0.2.0"
+
+[[package]]
+name = "berry-svcctl"
 version = "0.2.0"
 
 [[package]]

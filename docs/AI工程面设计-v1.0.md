@@ -117,6 +117,8 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 
 机检：`python3 tools/mkbui.py --selftest` 和 `cargo test --locked --offline --target "$(rustc --print host-tuple)" --manifest-path user/berry-svcctl/Cargo.toml --test bui_tool_parity`，覆盖两次编辑、错误不产新件、不覆盖上一代、失权与陈旧代拒绝。
 
+**单文本控件宿主闭环**：在仓库根运行 `cargo test --locked --offline --target "$(rustc --print host-tuple)" --manifest-path tools/berry/Cargo.toml --test bui_semantic_loop`（需 Python 3.11+）。两次编辑同一源码并调用 `mkbui.py pack`；同一双缓冲 `BuiReloadSession` 的应用校验只接受一个 `text`、1–32 字节有效 UTF-8，不截断。提交后从活动快照更新同一 BerryUI 节点，每帧布局、绘制到内存并导出 `dump_a11y_snapshot`，连续两帧交给独立 `berry semantic-stable --json` 进程核对手写金样。验证换文后字形和像素改变、旧金样退出 7、损坏或撤权后代数、内容、像素和语义保持不变。权限上下文是宿主测试输入，帧号是宿主采样序号；不涉及线上授权、输入注入、客机热更或窗口呈现确认，也不验证任意 Unicode 字形覆盖。
+
 ## 7. 与既有文档的挂钩
 
 - `架构决策.md`：#48 本文索引；#38（红线）/ #46（活儿清单数据源）/ #44（manifest）。
