@@ -185,6 +185,8 @@ const USER_ENV_GUI_OFF: usize = 1 << 2;
 /// 有可重复的靴证（调度审计 S27）。门只作用于开机批——SPAWN RPC 形
 ///（launcher 点击拉起常驻 app）的 `app_launch` 不吃门，回执不被等待拖住。
 const USER_ENV_IT_WAIT: usize = 1 << 3;
+// Boot-only native keyboard channel, separate from bsh stdin and inputd.
+static DESKTOP_KEYS: AtomicU32 = AtomicU32::new(0);
 /// 回读等待门等子线程 TERMINATED 的帽（绝对 deadline = now + 本值）：对齐
 /// `APP_EOF_CAP`（60 秒）；帽到或错码照走原回读、不改判，boot 批尾 `ITW` 行
 /// 如实报（`to=` 记帽到或错码的次数）。
@@ -492,6 +494,7 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
     // 置位 = 自检走查整段不跑（见 USER_ENV_PROD_FORM 注与 run_rootfs_child 内各门）。
     PROD_FORM.store(env & USER_ENV_PROD_FORM != 0, core::sync::atomic::Ordering::Relaxed);
     // CLI/GUI 分离：GUI 服务关旗（bit2 = rootfs 内 `gui = false`）——同首段单写。
+    if env & (1 << 4) != 0 { DESKTOP_KEYS.store(0x0001_000a, Ordering::Relaxed); }
     GUI_OFF.store(env & USER_ENV_GUI_OFF != 0, core::sync::atomic::Ordering::Relaxed);
     // 调度审计 S27：回读等待门（bit3 = `opt/berry/itwait`）——只在开机批形生效。
     IT_WAIT_ON.store(env & USER_ENV_IT_WAIT != 0, core::sync::atomic::Ordering::Relaxed);
@@ -2310,7 +2313,10 @@ fn run_rootfs_child(console: Handle) {
         // 直传 = [wm] 截断形（assemble 前缀截断纪律自处）。rootfs 形
         // BLK_OK=1（disk.img 自验过）但 arm 门 WMD_CLI_DUP==0 恒跳过——
         // 判别器不消费零漂。
-        let lg_fs: Handle = if BLK_OK.load(Ordering::Relaxed) != 0 {
+        // A native production desktop may use fsmgr's RAM volume. Do not
+        // claim a block device or change the QEMU test/Shell gift ordering.
+        let lg_fs: Handle = if BLK_OK.load(Ordering::Relaxed) != 0
+            || (prod_form() && DESKTOP_KEYS.load(Ordering::Relaxed) != 0) {
             fs_client
         } else {
             0
@@ -9612,6 +9618,17 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
         None if prod_form() => fontgift::prod_form_lines(),
         None => &[],
     };
+    let source = DESKTOP_KEYS.load(Ordering::Relaxed);
+    let mut keys = 0;
+    if source != 0 && berry_handle_duplicate(source, RIGHT_RECV | RIGHT_TRANSFER, &mut keys) != 0 {
+        keys = 0;
+    }
+    let mut env_lines: [&[u8]; 8] = [&[]; 8];
+    let font_env = if keys != 0 {
+        env_lines[..font_env.len()].copy_from_slice(font_env);
+        env_lines[font_env.len()] = b"BERRY_DESKTOP_KEYS=1";
+        &env_lines[..font_env.len()+1]
+    } else { font_env };
     let spawned = spawn_rootfs_elf_with(
         H_ROOTFS,
         &SpawnSpec {
@@ -9632,8 +9649,8 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
             stack_pages: 96,
             // 占位 dummy（空 feeder 立即 EOF；berry-exec assert：extras 非
             // 空须 stdin 槽在位——fsmgr/vnet 同款）。
-            stdin_feed: Some(&[]),
-            stdin_handle: None,
+            stdin_feed: if keys == 0 { Some(&[]) } else { None },
+            stdin_handle: (keys != 0).then_some(keys),
             args: &[],
             extra_gifts: lgifts,
             mmio_vmo: font.map(|(h, _)| h),
@@ -9653,6 +9670,7 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
         },
         FONT_WINDOW_RO,
     );
+    if spawned.is_err() && keys != 0 { let _ = berry_handle_close(keys); }
     match spawned {
         Ok(child) => {
             ps_reg(b"launcher", psp::STATE_ALIVE, 0); // 常驻入账（帽 18 同刀，见 arm 注）

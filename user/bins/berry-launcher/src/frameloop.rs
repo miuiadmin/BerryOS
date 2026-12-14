@@ -211,6 +211,7 @@ struct PendingSpawn {
 /// launcher 帧循环特化状态（appshell::pump::HostHooks 实现——全部字段
 /// 即抽取前 frameloop::run 的局部态）。
 struct LoopHost {
+    native_keys: Handle,
     /// wm/present 客户端端柄（back 键查表/收窗 RPC 面）。
     hw: Handle,
     /// 桌面静态面句柄。
@@ -387,6 +388,9 @@ pub fn run(
     let rtc_readable = berry_clock_read(CLOCK_REALTIME, &mut rt0) == 0;
     let selftest = selftest_gate(prod_form, smoke, rtc_readable);
     let mut host = LoopHost {
+        native_keys: if std::env::var_os("BERRY_DESKTOP_KEYS").is_some() {
+            berry_libc::io::stdin_h()
+        } else { 0 },
         hw,
         desktop,
         smoke,
@@ -628,6 +632,49 @@ impl appshell::pump::HostHooks for LoopHost {
         //    即查一次表（flush 内 poll_fg）：应用若已建窗，熄灯帧就是带内
         //    帧而不是盖住它的整帧。
         self.flush_pending_spawn(ui, t_now);
+        if self.native_keys != 0 {
+            let mut bytes = [0u8; 256];
+            for _ in 0..8 {
+                let (mut n, mut nh) = (bytes.len(), 0usize);
+                let rc = berry_channel_recv(self.native_keys, bytes.as_mut_ptr(), &mut n,
+                    core::ptr::null_mut(), &mut nh);
+                if rc == BERRY_ERR_AGAIN { break; }
+                if rc != 0 || n == 0 { self.native_keys = 0; break; }
+                for &c in &bytes[..n] {
+                    // Native keyboards have no virtio pointer: make the existing
+                    // three tabs reachable without dispatching blind shell input.
+                    if c == b'0' && self.kseq == keynav::KSEQ_BASE {
+                        self.on_nav_click(ui, self.desktop.nav.home, t_now);
+                    } else if (b'4'..=b'9').contains(&c) && self.kseq == keynav::KSEQ_BASE
+                        && self.switcher.is_none() && self.opening.is_none()
+                        && !self.fgst.fg && !self.covered_by_app() && self.pending_spawn.is_none()
+                    {
+                        let idx = (c - b'4') as usize;
+                        let target = match self.desktop.tabs.cur {
+                            0 => self.desktop.slots.get(self.desktop.pager.page() as usize)
+                                .and_then(|slots| slots.get(idx)).and_then(|slot| slot.app),
+                            1 => self.desktop.sys.apps.as_ref().and_then(|page|
+                                page.rows.get(..page.rows_n)?.get(idx)?.app),
+                            _ => None,
+                        };
+                        if let Some(entry) = target.and_then(|i| icons::registry().get(i)) {
+                            self.queue_spawn(ui, entry.id_bytes(), t_now);
+                        }
+                    } else if (b'1'..=b'3').contains(&c) && self.kseq == keynav::KSEQ_BASE
+                        && self.switcher.is_none() && self.opening.is_none()
+                        && !self.fgst.fg && !self.covered_by_app()
+                    {
+                        // The immersive home page has no distinct tab nodes yet.
+                        if let Err(e) = desktop::switch_sys_page(ui, &mut self.desktop, c - b'1') {
+                            elog!("launcher: keyboard page err={e:?}");
+                        }
+                    } else {
+                        self.on_key(ui, c, t_now);
+                    }
+                }
+                self.wake_unless_fg(ui, t_now);
+            }
+        }
 
         // —— 输入代答（简报 S5）：收各应用到达的 INPUT_POLL（回执刚登记的 feeder 上可能已有排队的
         //    poll）、答到期的驻留 poll、答缓冲里有货的驻留 poll。放在冲刷之后：新登记的 feeder 同拍接上。
@@ -1157,6 +1204,10 @@ impl appshell::pump::HostHooks for LoopHost {
         let n = self.router.wake_handles(&mut hs);
         for (o, h) in out.iter_mut().zip(hs.iter()).take(n) {
             *o = *h;
+        }
+        if self.native_keys != 0 && n < out.len() {
+            out[n] = self.native_keys;
+            return n+1;
         }
         n
     }

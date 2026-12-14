@@ -32,6 +32,25 @@ global_asm!(
     "    ldr w4, [x19, #4]",
     "    cmp w4, #4",
     "    b.ne .Lvirt_boot",
+    "    ldr w4, [x19, #380]",
+    "    ldr w5, ={high_note}",
+    "    cmp w4, w5",
+    "    b.ne .Llegacy_layout",
+    "    ldr w6, [x19, #252]",
+    "    ldr x22, [x19, #240]",
+    "    mov x21, #3",
+    "    cbnz x22, .Lhigh_serial",
+    "    cbnz w6, .Lhang",
+    "    b .Lboot_el",
+    ".Lhigh_serial:",
+    "    cmp w6, #2",
+    "    b.ne .Lhang",
+    "    ldr x5, ={high_uart}",
+    "    cmp x22, x5",
+    "    b.ne .Lhang",
+    "    mov x21, #2",
+    "    b .Lboot_el",
+    ".Llegacy_layout:",
     "    ldr w4, [x19, #252]",      // early_uart_type = PL011
     "    cmp w4, #2",
     "    b.ne .Lvirt_boot",
@@ -75,7 +94,9 @@ global_asm!(
     "    isb",
     "    mov x1, x22",         // 串口标记 '2'：走了 EL2 路径
     "    mov x0, #0x32",
+    "    cbz x1, 7f",
     "    str w0, [x1]",
+    "7:",
     "    ldr x0, =.Lat_el1",
     "    msr elr_el2, x0",
     "    mov x0, #0x3c5",              // EL1h + DAIF 屏蔽
@@ -86,14 +107,18 @@ global_asm!(
     ".Lfrom_el3:",
     "    mov x1, x22",
     "    mov x0, #0x33",               // 串口标记 '3'
+    "    cbz x1, 7f",
     "    str w0, [x1]",
+    "7:",
     "    b .Lfrom_el2",
 
     // ---- EL1 入口（直达 或 eret 后）----
     ".Lat_el1:",
     "    mov x1, x22",         // 串口标记 '1'：到达 EL1
     "    mov x0, #0x31",
+    "    cbz x1, 7f",
     "    str w0, [x1]",
+    "7:",
     "    msr daifset, #0xf",           // 屏蔽 D/A/I/F：EL1 直入路继承 reset DAIF=0
     "    isb",                         // （解蔽）——与 EL2 路 eret SPSR=0x3c5 对齐；
                                      // 「boot DAIF 屏蔽直到 enable_irq」契约双径归
@@ -153,5 +178,7 @@ global_asm!(
     ram_top = const crate::RAM_TOP,
     virt_uart = const crate::UART0_BASE,
     alt_uart = const crate::ALT_UART0_BASE,
+    high_uart = const crate::HIGH_UART,
+    high_note = const u32::from_le_bytes(*b"HIV3"),
     board_flag = sym crate::ALT_BOARD,
 );

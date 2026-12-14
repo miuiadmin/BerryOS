@@ -1426,12 +1426,20 @@ pub extern "C" fn efi_main(
     let mut fwdev = fwcfg_mmio::Mmio::at_default();
     let (uart_pa, fwcfg_present) = match board {
         Some(platform::Board::Virt) if fwcfg_mmio::present(&mut fwdev) => (EARLY_UART_PADDR, true),
+        Some(platform::Board::HighV3 { uart }) => {
+            out.line(|l| l.push_str("BerryBoot: ACPI high-MMIO GICv3"));
+            (if uart { platform::HIGH_UART } else { 0 }, false)
+        }
         Some(platform::Board::SerialV3 { .. }) => {
             out.line(|l| l.push_str("BerryBoot: ACPI PL011 + GICv3, no fw_cfg"));
             (platform::ALT_UART, false)
         }
         _ => {
             out.line(|l| l.push_str("BerryBoot: unrecognized board layout; not starting the kernel"));
+            out.line(|l| { l.push_str("EFI FDT: "); l.push_u64_hex(fdt_pa); });
+            if let Some(bs) = bs_ref {
+                platform::describe(st, bs, &mut out);
+            }
             return (1 << (EfiStatus::BITS - 1)) | berry_efi::EFI_UNSUPPORTED;
         }
     };
@@ -1574,6 +1582,10 @@ pub extern "C" fn efi_main(
     f0.blt_only = survey.visible.is_some();
     f0.visible = survey.visible;
     f0.fwcfg_present = fwcfg_present;
+    if matches!(board, Some(platform::Board::HighV3 { .. })) && gop_facts.fb_pa != 0x8800_0000 {
+        out.line(|l| l.push_str("BerryBoot: high-MMIO layout needs 2 GiB RAM and VMSVGA (32 MiB)"));
+        return (1 << (EfiStatus::BITS - 1)) | berry_efi::EFI_UNSUPPORTED;
+    }
     f0.uart_pa = uart_pa;
     f0.fdt_pa = fdt_pa;
     f0.ramfb_select = ramfb_select;
@@ -2108,11 +2120,19 @@ pub extern "C" fn efi_main(
                                                     return (1 << (EfiStatus::BITS - 1)) | berry_efi::EFI_UNSUPPORTED;
                                                 }
                                                 f0.v4 = version >= HANDOFF_VERSION;
-                                                f0.keyboard = if f0.v4 && f0.face != BOOT_FACE_HEADLESS
+                                                f0.keyboard = if let Some(platform::Board::HighV3 { .. }) = board {
+                                                    if bootcfg::elf_note_u32(kelf, HANDOFF_NOTE_NAME, platform::HIGH_NOTE) != Some(1) {
+                                                        out.line(|l| l.push_str("BerryBoot: kernel lacks high-MMIO support"));
+                                                        unsafe { (bs_ref.free_pool)(kbuf) };
+                                                        return (1 << (EfiStatus::BITS - 1)) | berry_efi::EFI_UNSUPPORTED;
+                                                    }
+                                                    let bar = if f0.face != BOOT_FACE_HEADLESS { platform::keyboard_controller(bs_ref, true) } else { 0 };
+                                                    (u64::from(platform::HIGH_NOTE) << 32) | bar
+                                                } else if f0.v4 && f0.face != BOOT_FACE_HEADLESS
                                                     && board == Some(platform::Board::SerialV3 { ecam: true })
                                                     && bootcfg::elf_note_u32(kelf, HANDOFF_NOTE_NAME, platform::KBD_NOTE) == Some(1)
                                                 {
-                                                    platform::keyboard_controller(bs_ref)
+                                                    platform::keyboard_controller(bs_ref, false)
                                                 } else { 0 };
                                                 // B5/B6：自取第 0 帧缓冲并画（只在 v4
                                                 // 且几何定得出时；分配失败 → 无第 0 帧，
