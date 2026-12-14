@@ -1237,10 +1237,11 @@ struct AppSlot {
     id_len: usize,
     bap_off: u64,
     bap_len: u64,
+    content_ok: bool,
 }
 
 const APP_SLOT_ZERO: AppSlot =
-    AppSlot { id: [0; ID_MAX], id_len: 0, bap_off: 0, bap_len: 0 };
+    AppSlot { id: [0; ID_MAX], id_len: 0, bap_off: 0, bap_len: 0, content_ok: false };
 
 /// app 槽表（APP_SLOTS 帽）：超帽条目 `eco: app too many` 可见降级——
 /// v1 单 boot 批 4 app 绰绰有余，扩容随 appd 正式化（v2）。
@@ -2245,8 +2246,8 @@ fn run_rootfs_child(console: Handle) {
         }
     }
     // —— 开机双模式 §5.3/§9（任务书 V5）：生产形的 `.bap` 入表 + bsh 几何记账——
-    //    纯目录扫描 [`cpio_catalog_scan`]，在 launcher_assemble **之前**同步跑（毫秒
-    //    级）：走查整段不跑后 `APP_SLOTS_TBL`/`APP_ACCOUNT_N` 的落值改由此处承担
+    //    目录扫描 [`cpio_catalog_scan`] 与特权包度量在 launcher_assemble **之前**同步跑一次：
+    //    走查整段不跑后 `APP_SLOTS_TBL`/`APP_ACCOUNT_N` 的落值改由此处承担
     //    （稳态 `app_serve_list` 每次 APP_LIST 自带 bap_scan，不依赖 app 批的 ui
     //    入册——桌面图标数据源只认这两件）。ktest 形照旧由下方走查循环收集。
     //    扫描失败（vmo 读败/cpio 畸形）= eco 行续走：已入表的槽照用、bsh 不拉起，
@@ -2256,6 +2257,7 @@ fn run_rootfs_child(console: Handle) {
             Ok(g) => bsh_geom = g,
             Err(why) => eco_skip(why),
         }
+        measure_boot_apps(&mut apps[..app_n], step);
         // SAFETY: 单线程，扫描毕一次性落值（下方走查毕同值再写一次，无害）。
         unsafe { APP_ACCOUNT_N = app_n; }
     }
@@ -2803,6 +2805,7 @@ fn run_rootfs_child(console: Handle) {
             }
         }
     }
+    if !prod_form() { measure_boot_apps(&mut apps[..app_n], step); }
     // GUI-8 段②：走查记账面持久化——APP_LIST/APP_SPAWN 的数据源计数
     // （apps 槽表本体即 static APP_SLOTS_TBL，恒存活；此处镜像 app_n 供
     // 稳态 serve 分界。SAFETY: 单线程，walk 毕一次性落值）。
@@ -2869,6 +2872,10 @@ fn run_rootfs_child(console: Handle) {
         let mut ui_decl = 0usize;
         let mut ui_ok = 0usize;
         for i in 0..app_n {
+            if !apps[i].content_ok {
+                eco_app(console, &apps[i].id[..apps[i].id_len], b"content denied");
+                continue;
+            }
             // app-1 D1：APPTOMB 改 selftest/ 前缀打包后不入走查收集——
             // 批面零特判（v1.0 白名单 skip 立法已退役）。
             // P3 案 c：装载期验签守卫（调用侧插入——头注/app_launch 注记；
@@ -3139,6 +3146,20 @@ fn run_rootfs_child(console: Handle) {
     // app 批都不跑，尾点没有观测对象；`tools/bench.py` 只在自检形消费本行）。
     if !prod_form() {
         x6_mark(console);
+    }
+}
+
+/// At most one pass over the immutable, read-only boot packages. This is not
+/// a cache for writable volumes. No new resident byte buffers or periodic work.
+#[inline(never)]
+fn measure_boot_apps(apps: &mut [AppSlot], scratch: &mut [u8]) {
+    static PINS: [[u8; 32]; svcmgr::admission::PIN_COUNT] =
+        include!(concat!(env!("OUT_DIR"), "/boot-pins.rs"));
+    for app in apps {
+        app.content_ok = svcmgr::admission::matches_boot_content(
+            &app.id[..app.id_len], app.bap_off, app.bap_len, &PINS, scratch,
+            |at, part| berry_vmo_read(H_ROOTFS, part.as_mut_ptr(), at, part.len()) == 0,
+        );
     }
 }
 
@@ -6605,14 +6626,12 @@ fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<Handle> {
         if s == 0 {
             break;
         }
-        if s != BERRY_ERR_BUSY {
+        // 未发送成功时四柄都还在本表；超时同样退回上层回收已建 VMO。
+        if s != BERRY_ERR_BUSY || !busy_wait(fs_a, start) {
             for h in [rep_a, rep_b, sb_a, sb_b] {
                 let _ = berry_handle_close(h);
             }
             return None;
-        }
-        if !busy_wait(fs_a, start) {
-            wtdie(fs_a, SIGNAL_WRITABLE, BERRY_ERR_TIMEDOUT);
         }
     }
     let mut obs = 0u64;
@@ -7839,7 +7858,7 @@ fn p3_hex8(out: &mut [u8; 8], v: u64) {
 ///   smoke 零新行）；
 /// - 在档 → spawn `bin/berry-verify`（hello 同链 rootfs ELF，验签本体
 ///   独立进程各享 USER_CODE_MAX 128KiB 帽——尺寸墙终裁案 c，34 号
-///   §98-2：**本 crate 不链 berry-crypto**）：数据面 = rootfs VMO READ
+///   §98-2：**签名验证不进监管器；固定包指纹仅用 SHA-256**）：数据面 = rootfs VMO READ
 ///   dup（env gift[4]）+ argv 五 hex8 几何（bap_off/bap_len/sig_off/
 ///   sig_len/pk_off——`etc/trust-pk` 32B raw 锚，测试场景件，正式形 =
 ///   §1.4 bootseed 随策略刀）；阻塞 reap 收真码（0 = 验过 / 1 = 拒 /
@@ -8208,70 +8227,24 @@ fn app_launch(
         out_s = s;
         c
     };
-    // SDK-1a §5.2 步骤 4：fs 四元装配（uu_run/bsh fs_gifts 同款）——manifest
-    // 准入后才交付 rootfs RO dup（env hs[4]→GIFT_H[0]→rootfs_h()）+
-    // fsmgr 私有派生端或主端 dup（env hs[5]→GIFT_H[1]→fs_h()）。半途失败两枚
-    // 都试关（bsh fs_gifts 同款）；失败清理含 console=false 的 out 对（此
-    // 时已分岔——spawn Err 面同款显式关两值）。wants_fs=false 两枚恒 0，
-    // spawn Ok/Err 面的关闭分支不触。RIGHT_DUPLICATE 位（GUI 根修第二轮
-    // V-1）：两柄是应用自己的常驻 dup 源——要再 dup 给孙辈的应用（berry-term
-    // 的 fs_gifts 把两柄 dup 给子 bsh）经内核 sys_handle_duplicate 的 P3-1
-    // 执法（源柄无 DUP 位即 -EACCES）；svcmgr 给 bsh 的同一对柄本就带位。
-    // 放权面：带 fs 词的应用从此可以再 dup 这两柄（句柄配额帽仍在，内核
-    // handle 表 65536 为界）；不带 fs 词的应用不受影响。
-    let wants_fs = grant != FsGrant::Absent;
-    let mut rootfs_dup: Handle = 0;
-    let mut fs_dup: Handle = 0;
-    if wants_fs {
-        if fs_a == 0 {
-            // §1.2 新序下 app 批窗口 fs_a_h 必在席；0 = 老序残路/裸拓扑
-            // 兜底——loud 降级不静默（fsmgr 未预拉的 fs 词授不了能）。
-            eco_app(console, id, b"fs none"); // 7B ≤ 24B
-            if out_s != 0
-                && (berry_handle_close(out_s) != 0 || berry_handle_close(stdout) != 0)
-            {
-                trap();
-            }
-            return (false, uface, None);
-        }
-        if berry_handle_duplicate(H_ROOTFS, RIGHT_READ | RIGHT_TRANSFER | RIGHT_DUPLICATE, &mut rootfs_dup) != 0 {
-            eco_app(console, id, b"fs dup"); // 6B ≤ 24B
-            if out_s != 0
-                && (berry_handle_close(out_s) != 0 || berry_handle_close(stdout) != 0)
-            {
-                trap();
-            }
-            return (false, uface, None);
-        }
-        let failure: Option<&[u8]> = match grant {
-            FsGrant::Sandbox => match fs_fork_sandbox_rpc(fs_a, id) {
-                Some(h) => {
-                    fs_dup = h;
-                    None
-                }
-                None => Some(b"fs sb"),
-            },
-            FsGrant::Main | FsGrant::TerminalMain => {
-                let rc = berry_handle_duplicate(
-                    fs_a,
-                    RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER | RIGHT_DUPLICATE,
-                    &mut fs_dup,
-                );
-                (rc != 0).then_some(&b"fs dup"[..])
-            }
-            FsGrant::Absent => Some(b"fs denied"), // wants_fs 已排除
-        };
-        if let Some(why) = failure {
-            let _ = berry_handle_close(rootfs_dup);
+    // env hs[4..6] → GIFT_H[0..2] = [非空可读 VMO, fs]。下文的 rootfs_dup
+    // 仅主端授权时才引用 rootfs；Sandbox 为独立的只读零页，绝不交付镜像。
+    let files = match svcmgr::fs_gifts::prepare(grant, H_ROOTFS, fs_a, id, fs_fork_sandbox_rpc) {
+        Ok(pair) => pair,
+        Err(why) => {
             eco_app(console, id, why);
-            if out_s != 0
-                && (berry_handle_close(out_s) != 0 || berry_handle_close(stdout) != 0)
-            {
-                trap();
+            if out_s != 0 {
+                let a = berry_handle_close(out_s);
+                let b = berry_handle_close(stdout);
+                if a != 0 || b != 0 {
+                    trap();
+                }
             }
             return (false, uface, None);
         }
-    }
+    };
+    let wants_fs = files.is_some();
+    let [rootfs_dup, fs_dup] = files.unwrap_or([0, 0]);
     // —— GUI 通道授权（波 4 侦察 §二起接线；K1 per-app 通道化换轨）：
     //    [ui] 词在场的 app 建专属 wm 通道——`channel_pair()` 新建对
     //    （srv=本端随行迁给 wmd、cli=交接端给 app）+ attach RPC
@@ -9833,6 +9806,7 @@ fn app_serve_list(console: Handle, svc: Handle) {
     let mut frame = [0u8; appp::FRAME_MAX];
     let mut sent = 0u32;
     for i in 0..account {
+        if !tbl[i].content_ok { continue; }
         let id = &tbl[i].id[..tbl[i].id_len];
         // app-1 D1：APPTOMB 不入走查表（selftest/ 前缀）——列表面零过滤。
         let mut entry_name = [0u8; ENTRY_MAX];
@@ -10025,7 +9999,7 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
     };
     let mut hit: Option<(u64, u64)> = None;
     for i in 0..account {
-        if &tbl[i].id[..tbl[i].id_len] == id {
+        if tbl[i].content_ok && &tbl[i].id[..tbl[i].id_len] == id {
             hit = Some((tbl[i].bap_off, tbl[i].bap_len));
             break;
         }

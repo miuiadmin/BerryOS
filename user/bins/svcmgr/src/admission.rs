@@ -1,13 +1,11 @@
 //! 只用于受信只读启动镜像的 app/*.bap。名字不是内容摘要或签名，
 //! 安装包、可写来源不得复用此过渡许可。
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FsGrant {
-    Absent,
-    Sandbox,
-    Main,
-    TerminalMain,
-}
+#[path = "preloads.rs"]
+mod preloads;
+pub use preloads::FsGrant;
+use preloads::PRELOADS;
+pub const PIN_COUNT: usize = PRELOADS.len();
 
 impl FsGrant {
     /// syscall 位图第 0 字要清除的进程创建、启动和强杀位。
@@ -20,16 +18,44 @@ impl FsGrant {
     }
 }
 
-// justfile build-user 的真实入口；tools/rootfs-manifest.toml 决定入镜像的包。
-const PRELOADS: [(&str, &str, FsGrant); 7] = [
-    ("APPDEMO", "bin/appdemo", FsGrant::Main),
-    ("BROWSER", "bin/browser", FsGrant::Main),
-    ("CAMERA", "bin/camera", FsGrant::Main),
-    ("FILES", "bin/files", FsGrant::Main),
-    ("PHOTOS", "bin/photos", FsGrant::Main),
-    ("SETTINGS", "bin/settings", FsGrant::Main),
-    ("TERMINAL", "bin/berry-term", FsGrant::TerminalMain),
-];
+/// Measure only the fixed privileged identities. The array is built from PRELOADS
+/// at build time and lives in the supervisor image, never beside the candidates.
+/// The caller may retain this verdict only for its immutable boot VMO.
+#[inline(never)]
+pub fn matches_boot_content(
+    id: &[u8],
+    offset: u64,
+    len: u64,
+    pins: &[[u8; 32]; PIN_COUNT],
+    scratch: &mut [u8],
+    mut read: impl FnMut(u64, &mut [u8]) -> bool,
+) -> bool {
+    let Some(index) = PRELOADS
+        .iter()
+        .position(|(name, _, _)| name.as_bytes() == id)
+    else {
+        return true; // Not a privileged identity: boot_fs still rejects a rootfs request.
+    };
+    if len == 0
+        || len > berry_manifest::BAP_MAX as u64
+        || scratch.is_empty()
+        || offset.checked_add(len).is_none()
+    {
+        return false;
+    }
+    let mut hash = berry_crypto::sha256::Sha256::new();
+    let mut done = 0;
+    while done < len {
+        let count = (len - done).min(scratch.len() as u64) as usize;
+        let chunk = &mut scratch[..count];
+        if !read(offset + done, chunk) {
+            return false;
+        }
+        hash.update(chunk);
+        done += count as u64;
+    }
+    hash.finalize() == pins[index]
+}
 
 /// 调用方先核实包名和包内实际入口。None 拒绝整个启动，Absent 允许但不发文件句柄。
 pub fn boot_fs(id: &str, entry: &str, fs: Option<&str>) -> Option<FsGrant> {
@@ -47,6 +73,63 @@ pub fn boot_fs(id: &str, entry: &str, fs: Option<&str>) -> Option<FsGrant> {
 mod tests {
     use super::*;
     use berry_manifest::parse;
+
+    #[test]
+    fn pin_is_for_the_entire_package_and_exact_identity() {
+        let bytes = [0x52; 1025];
+        let mut pins = [[0; 32]; PRELOADS.len()];
+        pins[0] = berry_crypto::sha256::digest(&bytes);
+        let check = |id: &[u8], data: &[u8], fail: Option<u64>| {
+            matches_boot_content(id, 3, data.len() as u64, &pins, &mut [0; 512], |at, dst| {
+                if Some(at) == fail {
+                    return false;
+                }
+                let pos = at as usize - 3;
+                dst.copy_from_slice(&data[pos..pos + dst.len()]);
+                true
+            })
+        };
+        assert!(check(b"APPDEMO", &bytes, None));
+        assert!(!check(b"TERMINAL", &bytes, None));
+        assert!(!check(b"APPDEMO", &bytes[..1024], None));
+        assert!(!check(b"APPDEMO", &bytes, Some(1027)));
+        for at in [0, 511, 512, 1024] {
+            let mut other = bytes;
+            other[at] ^= 1;
+            assert!(!check(b"APPDEMO", &other, None));
+        }
+        for (off, len) in [
+            (0, 0),
+            (u64::MAX, 2),
+            (0, berry_manifest::BAP_MAX as u64 + 1),
+        ] {
+            assert!(!matches_boot_content(
+                b"APPDEMO",
+                off,
+                len,
+                &pins,
+                &mut [0; 1],
+                |_, _| panic!()
+            ));
+        }
+        assert!(!matches_boot_content(
+            b"APPDEMO",
+            0,
+            1,
+            &pins,
+            &mut [],
+            |_, _| panic!()
+        ));
+        assert!(matches_boot_content(
+            b"MMS",
+            0,
+            1,
+            &pins,
+            &mut [],
+            |_, _| panic!()
+        ));
+        assert_eq!(boot_fs("MMS", "bin/messages", Some("rootfs")), None);
+    }
 
     #[test]
     fn real_boot_catalog_matches_grants() {
