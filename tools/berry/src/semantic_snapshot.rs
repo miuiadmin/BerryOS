@@ -76,10 +76,21 @@ fn check(report: &Value, expected: &Value) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub enum Projection {
+    Snapshot,
+    Tree { whole_tree: bool },
+}
+
 /// Host-only capture envelope: positive LE u64 presentation number + raw P0.
 /// The number travels with the data, so renaming or copying a frame cannot
 /// create another sample. This checks ordering, not capture authenticity.
-fn check_frame(path: &Path, previous: u64, expected: &Value) -> Result<u64> {
+fn check_frame(
+    path: &Path,
+    previous: u64,
+    expected: &Value,
+    projection: Projection,
+) -> Result<u64> {
     let bytes = read_bounded(path, 8 + MAX_INPUT, "semantic frame")?;
     let (header, payload) = bytes
         .split_first_chunk::<8>()
@@ -96,12 +107,26 @@ fn check_frame(path: &Path, previous: u64, expected: &Value) -> Result<u64> {
     if payload.is_empty() {
         return Err(BerryError::protocol("empty semantic frame"));
     }
-    let (_, report) = decode(payload)?;
-    check(&report, expected)?;
+    match projection {
+        Projection::Snapshot => check(&decode(payload)?.1, expected)?,
+        Projection::Tree { whole_tree } => {
+            let report = crate::semantic_tree::decode(payload, whole_tree)?;
+            crate::semantic_tree::check(&report, expected)?;
+        }
+    }
     Ok(id)
 }
 
 pub fn stable(frames: &[std::path::PathBuf], expect: &Path, json_mode: bool) -> Result<()> {
+    stable_with_projection(frames, expect, Projection::Snapshot, json_mode)
+}
+
+pub fn stable_with_projection(
+    frames: &[std::path::PathBuf],
+    expect: &Path,
+    projection: Projection,
+    json_mode: bool,
+) -> Result<()> {
     if !(2..=32).contains(&frames.len()) {
         return Err(BerryError::protocol("expected 2 to 32 semantic frames"));
     }
@@ -109,7 +134,7 @@ pub fn stable(frames: &[std::path::PathBuf], expect: &Path, json_mode: bool) -> 
     let mut previous = 0;
     let mut ids = Vec::with_capacity(frames.len());
     for (index, path) in frames.iter().enumerate() {
-        previous = check_frame(path, previous, &expected).map_err(|mut e| {
+        previous = check_frame(path, previous, &expected, projection).map_err(|mut e| {
             e.message = format!("sample {}: {}", index + 1, e.message);
             e
         })?;

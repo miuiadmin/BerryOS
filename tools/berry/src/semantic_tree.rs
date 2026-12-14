@@ -17,17 +17,24 @@ use std::path::Path;
 
 pub fn run(path: &Path, whole_tree: bool, expect: Option<&Path>, json_mode: bool) -> Result<()> {
     let bytes = read_bounded(path, MAX_INPUT, "semantic tree")?;
-    // Same bound, same complete decode, same no-partial-success rule as the snapshot.
-    let records = decode_records(&bytes)?;
-    let report = project(&records, whole_tree)?;
+    let report = decode(&bytes, whole_tree)?;
     if let Some(path) = expect {
-        if report != expectation(path)? {
-            return Err(BerryError::protocol(
-                "semantic tree differs from expectation",
-            ));
-        }
+        check(&report, &expectation(path)?)?;
     }
     print_report(report, json_mode)
+}
+
+pub(crate) fn check(report: &Value, expected: &Value) -> Result<()> {
+    if report != expected {
+        return Err(BerryError::protocol(
+            "semantic tree differs from expectation",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn decode(bytes: &[u8], whole_tree: bool) -> Result<Value> {
+    project(&decode_records(bytes)?, whole_tree)
 }
 
 /// Flat, bounded, iterative projection: no recursion while walking parents,
