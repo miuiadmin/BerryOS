@@ -6605,14 +6605,12 @@ fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<Handle> {
         if s == 0 {
             break;
         }
-        if s != BERRY_ERR_BUSY {
+        // 未发送成功时四柄都还在本表；超时同样退回上层回收已建 VMO。
+        if s != BERRY_ERR_BUSY || !busy_wait(fs_a, start) {
             for h in [rep_a, rep_b, sb_a, sb_b] {
                 let _ = berry_handle_close(h);
             }
             return None;
-        }
-        if !busy_wait(fs_a, start) {
-            wtdie(fs_a, SIGNAL_WRITABLE, BERRY_ERR_TIMEDOUT);
         }
     }
     let mut obs = 0u64;
@@ -8208,70 +8206,24 @@ fn app_launch(
         out_s = s;
         c
     };
-    // SDK-1a §5.2 步骤 4：fs 四元装配（uu_run/bsh fs_gifts 同款）——manifest
-    // 准入后才交付 rootfs RO dup（env hs[4]→GIFT_H[0]→rootfs_h()）+
-    // fsmgr 私有派生端或主端 dup（env hs[5]→GIFT_H[1]→fs_h()）。半途失败两枚
-    // 都试关（bsh fs_gifts 同款）；失败清理含 console=false 的 out 对（此
-    // 时已分岔——spawn Err 面同款显式关两值）。wants_fs=false 两枚恒 0，
-    // spawn Ok/Err 面的关闭分支不触。RIGHT_DUPLICATE 位（GUI 根修第二轮
-    // V-1）：两柄是应用自己的常驻 dup 源——要再 dup 给孙辈的应用（berry-term
-    // 的 fs_gifts 把两柄 dup 给子 bsh）经内核 sys_handle_duplicate 的 P3-1
-    // 执法（源柄无 DUP 位即 -EACCES）；svcmgr 给 bsh 的同一对柄本就带位。
-    // 放权面：带 fs 词的应用从此可以再 dup 这两柄（句柄配额帽仍在，内核
-    // handle 表 65536 为界）；不带 fs 词的应用不受影响。
-    let wants_fs = grant != FsGrant::Absent;
-    let mut rootfs_dup: Handle = 0;
-    let mut fs_dup: Handle = 0;
-    if wants_fs {
-        if fs_a == 0 {
-            // §1.2 新序下 app 批窗口 fs_a_h 必在席；0 = 老序残路/裸拓扑
-            // 兜底——loud 降级不静默（fsmgr 未预拉的 fs 词授不了能）。
-            eco_app(console, id, b"fs none"); // 7B ≤ 24B
-            if out_s != 0
-                && (berry_handle_close(out_s) != 0 || berry_handle_close(stdout) != 0)
-            {
-                trap();
-            }
-            return (false, uface, None);
-        }
-        if berry_handle_duplicate(H_ROOTFS, RIGHT_READ | RIGHT_TRANSFER | RIGHT_DUPLICATE, &mut rootfs_dup) != 0 {
-            eco_app(console, id, b"fs dup"); // 6B ≤ 24B
-            if out_s != 0
-                && (berry_handle_close(out_s) != 0 || berry_handle_close(stdout) != 0)
-            {
-                trap();
-            }
-            return (false, uface, None);
-        }
-        let failure: Option<&[u8]> = match grant {
-            FsGrant::Sandbox => match fs_fork_sandbox_rpc(fs_a, id) {
-                Some(h) => {
-                    fs_dup = h;
-                    None
-                }
-                None => Some(b"fs sb"),
-            },
-            FsGrant::Main | FsGrant::TerminalMain => {
-                let rc = berry_handle_duplicate(
-                    fs_a,
-                    RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER | RIGHT_DUPLICATE,
-                    &mut fs_dup,
-                );
-                (rc != 0).then_some(&b"fs dup"[..])
-            }
-            FsGrant::Absent => Some(b"fs denied"), // wants_fs 已排除
-        };
-        if let Some(why) = failure {
-            let _ = berry_handle_close(rootfs_dup);
+    // env hs[4..6] → GIFT_H[0..2] = [非空可读 VMO, fs]。下文的 rootfs_dup
+    // 仅主端授权时才引用 rootfs；Sandbox 为独立的只读零页，绝不交付镜像。
+    let files = match svcmgr::fs_gifts::prepare(grant, H_ROOTFS, fs_a, id, fs_fork_sandbox_rpc) {
+        Ok(pair) => pair,
+        Err(why) => {
             eco_app(console, id, why);
-            if out_s != 0
-                && (berry_handle_close(out_s) != 0 || berry_handle_close(stdout) != 0)
-            {
-                trap();
+            if out_s != 0 {
+                let a = berry_handle_close(out_s);
+                let b = berry_handle_close(stdout);
+                if a != 0 || b != 0 {
+                    trap();
+                }
             }
             return (false, uface, None);
         }
-    }
+    };
+    let wants_fs = files.is_some();
+    let [rootfs_dup, fs_dup] = files.unwrap_or([0, 0]);
     // —— GUI 通道授权（波 4 侦察 §二起接线；K1 per-app 通道化换轨）：
     //    [ui] 词在场的 app 建专属 wm 通道——`channel_pair()` 新建对
     //    （srv=本端随行迁给 wmd、cli=交接端给 app）+ attach RPC
