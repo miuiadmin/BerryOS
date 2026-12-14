@@ -64,6 +64,8 @@ static mut BOOT_L1: L1Table = L1Table([0; PTES_PER_TABLE]);
 /// L1[0]：低区（设备 MMIO，`[0, 1GiB)`）。
 #[link_section = ".bss.boot"]
 static mut BOOT_L2_LOW: L2Table = L2Table([0; PTES_PER_TABLE]);
+#[link_section = ".bss.boot"]
+static mut BOOT_L2_DISPLAY: L2Table = L2Table([0; PTES_PER_TABLE]);
 /// L1[1]：RAM 区（`[0x4000_0000, 0x8000_0000)`，实际映 `[RAM_BASE, RAM_TOP)`）。
 #[link_section = ".bss.boot"]
 static mut BOOT_L2_RAM: L2Table = L2Table([0; PTES_PER_TABLE]);
@@ -149,7 +151,21 @@ pub unsafe extern "C" fn build_boot_pt(alt: usize) {
     (&raw mut (*l1).0[1]).write_volatile(table_descriptor(l2_ram as usize));
 
     // 低区 L2：仅映射本板设备。板型由 x0 传入，低半代码不取高半静态量。
-    if alt != 0 {
+    if alt >= 2 {
+        // Reuse the otherwise unused low device table for L1[3]. L1[2]
+        // covers the measured display and xHCI above the mapped RAM window.
+        (&raw mut (*l1).0[0]).write_volatile(0);
+        (&raw mut (*l1).0[3]).write_volatile(table_descriptor(l2_low as usize));
+        if alt == 2 { map_boot_device(l2_low, crate::HIGH_UART); }
+        map_boot_device(l2_low, crate::HIGH_GICD);
+        map_boot_device(l2_low, crate::HIGH_GICR);
+        map_boot_device(l2_low, if alt == 2 { 0xfee0_d000 } else { 0xfee0_e000 });
+        let display = &raw mut BOOT_L2_DISPLAY;
+        (&raw mut (*l1).0[2]).write_volatile(table_descriptor(display as usize));
+        map_boot_device(display, crate::HIGH_GOP);
+        map_boot_device(display, crate::HIGH_GOP + TWO_MB);
+        map_boot_device(display, 0x8a80_0000);
+    } else if alt != 0 {
         // PL011 与 GICD 同在 0x0200_0000 块；EFI 单核只需首个 GICR 的 RD 和 SGI 帧。
         map_boot_device(l2_low, crate::ALT_UART0_BASE);
         map_boot_device(l2_low, crate::ALT_GICD_BASE);
@@ -202,6 +218,12 @@ pub unsafe extern "C" fn build_boot_pt(alt: usize) {
     (&raw mut (*k_l1).0[0]).write_volatile(table_descriptor(l2_low as usize));
     (&raw mut (*k_l1).0[1]).write_volatile(table_descriptor(l2_ram as usize));
 
+    if alt >= 2 {
+        // L1[2] is reserved for guarded kernel stacks. Use an explicit low
+        // device alias in TTBR1 only; leave the actual RAM and DMA PA intact.
+        (&raw mut (*k_l1).0[0]).write_volatile(table_descriptor((&raw mut BOOT_L2_DISPLAY) as usize));
+        (&raw mut (*k_l1).0[3]).write_volatile(table_descriptor(l2_low as usize));
+    }
     // 表写入对页表遍历可见。
     dsb_ish();
 }

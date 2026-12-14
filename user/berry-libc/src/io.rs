@@ -76,6 +76,16 @@ pub(crate) static mut ENV_STR: [u8; 256] = [0; 256];
 pub(crate) static mut ENV_PTR: [*mut c_char; 17] = [ptr::null_mut(); 17];
 pub(crate) static mut ENV_LEN: usize = 0;
 
+// Both CRTs seed the stack bound and FILE pointers before entering std.
+#[cfg_attr(target_arch = "x86_64", no_mangle)]
+unsafe extern "C" fn berry_init_stdio(sp0: usize) {
+    unsafe {
+        STACK_TOP = sp0;
+        stderr = ptr::addr_of_mut!(STDERR_FILE);
+        stdout = ptr::addr_of_mut!(STDOUT_FILE);
+    }
+}
+
 /// crt0 装配口：`_start` 汇编 `ldr x1, [BERRY_ARGV]` 取 argv 数组基址。
 #[no_mangle]
 pub static mut BERRY_ARGV: *const *const c_char = ptr::null();
@@ -111,9 +121,7 @@ pub static mut BERRY_ARGV: *const *const c_char = ptr::null();
 #[no_mangle]
 pub extern "C" fn berry_libc_boot(env: u32, sp0: usize) -> c_int {
     unsafe {
-        STACK_TOP = sp0;
-        stderr = ptr::addr_of_mut!(STDERR_FILE);
-        stdout = ptr::addr_of_mut!(STDOUT_FILE);
+        berry_init_stdio(sp0);
         let mut blob = [0u8; 256];
         let mut nb = blob.len();
         // A-2：容量 2→3；P6 A-1：3→4；T-1：4→6；A2-3：6→7；GUI-4 段②：7→8。

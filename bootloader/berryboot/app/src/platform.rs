@@ -5,9 +5,12 @@ use berry_efi::{EfiBootServices, EfiConfigurationTable, EfiSystemTable, EFI_ACPI
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Board {
     Virt,
+    HighV3 { uart: bool },
     SerialV3 { ecam: bool },
 }
 
+pub const HIGH_NOTE: u32 = u32::from_le_bytes(*b"HIV3");
+pub const HIGH_UART: u64 = 0xffdd_f000;
 pub const KBD_NOTE: u32 = u32::from_le_bytes(*b"KBD1");
 pub const ALT_UART: u64 = 0x0211_0000;
 
@@ -63,7 +66,7 @@ impl Memory<'_> {
         let b = self.bytes(pa, n)?;
         valid(b).then_some(b)
     }
-    fn detect(&self, rsdp: u64) -> Option<Board> {
+    fn detect(&self, rsdp: u64) -> Option<Facts> {
         let r = self.bytes(rsdp, 36)?;
         if &r[..8] != b"RSD PTR "
             || r[15] < 2
@@ -86,6 +89,14 @@ impl Memory<'_> {
             };
             match sig {
                 b"MCFG" => {
+                    facts.pci = if mcfg_seen {
+                        0
+                    } else {
+                        self.table(pa)
+                            .filter(|m| m.len() == 60 && m[52..55] == [0, 0, 0])
+                            .and_then(|m| addr(m, 44))
+                            .unwrap_or(0)
+                    };
                     facts.ecam = !mcfg_seen && self.table(pa).is_some_and(matches_ecam);
                     mcfg_seen = true;
                 }
@@ -104,12 +115,14 @@ impl Memory<'_> {
                         .unwrap_or(word(t, 40)? as u64);
                     if let Some(aml) = self.table(p) {
                         facts.fw_cfg = declares_fw_cfg(aml);
+                        facts.pl011 = declares_high_uart(aml);
+                        facts.dsdt = aml.starts_with(b"DSDT");
                     }
                 }
                 _ => {}
             }
         }
-        facts.board()
+        Some(facts)
     }
 }
 
@@ -125,8 +138,21 @@ fn declares_fw_cfg(dsdt: &[u8]) -> bool {
             .is_some_and(|b| b.windows(FWCF.len()).any(|v| v == FWCF))
 }
 
+// Require the static SRL0 device and its own Memory32Fixed resource as a
+// single object. With no UART the same address is occupied by the RTC.
+fn declares_high_uart(dsdt: &[u8]) -> bool {
+    const SRL0:&[u8]=b"\x5b\x82\x3aSRL0\x08_HID\x0dARMH0011\0\x08_UID\0\x08_CRS\x11\x1a\x0a\x17\x86\x09\0\x01\0\xf0\xdd\xff\0\x10\0\0\x89\x06\0\x01\x01\x20\0\0\0\x79\0";
+    dsdt.starts_with(b"DSDT")
+        && dsdt
+            .get(36..)
+            .is_some_and(|b| b.windows(SRL0.len()).any(|w| w == SRL0))
+}
+
 #[derive(Default)]
 struct Facts {
+    pci: u64,
+    pl011: bool,
+    dsdt: bool,
     ecam: bool,
     dist: u64,
     version: u8,
@@ -146,6 +172,26 @@ impl Facts {
             }
             (0x0800_0000, 3, 0x080a_0000) if self.console == 0x0900_0000 && self.fw_cfg => {
                 Some(Board::Virt)
+            }
+            (0xfcd3_0000, 3, 0xfcd4_0000)
+                if self.dsdt
+                    && self.console == 0
+                    && self.debug == 0
+                    && !self.fw_cfg
+                    && self.pci == 0xfedd_d000
+                    && self.pl011 =>
+            {
+                Some(Board::HighV3 { uart: true })
+            }
+            (0xfcd3_0000, 3, 0xfcd4_0000)
+                if self.dsdt
+                    && self.console == 0
+                    && self.debug == 0
+                    && !self.fw_cfg
+                    && self.pci == 0xfedd_e000
+                    && !self.pl011 =>
+            {
+                Some(Board::HighV3 { uart: false })
             }
             (0x0201_0000, 3, 0x0250_0000) if self.debug == ALT_UART && !self.fw_cfg => {
                 Some(Board::SerialV3 { ecam: self.ecam })
@@ -195,6 +241,34 @@ impl Facts {
 }
 
 pub fn acpi(st: &EfiSystemTable, bs: &EfiBootServices) -> Option<Board> {
+    acpi_facts(st, bs)?.board()
+}
+
+// Unknown layouts stay unsupported. Report only addresses from checked ACPI
+// tables, without touching the corresponding devices or following BAR values.
+pub fn describe(st: &EfiSystemTable, bs: &EfiBootServices, out: &mut super::Out<'_>) {
+    let Some(f) = acpi_facts(st, bs) else {
+        out.line(|l| l.push_str("ACPI: no usable checked hardware tables"));
+        return;
+    };
+    for (key, value) in [
+        ("GIC version", u64::from(f.version)),
+        ("GICD", f.dist),
+        ("GICR", f.redist),
+        ("GICC", f.gicc),
+        ("SPCR PL011", f.console),
+        ("DBG2 PL011", f.debug),
+        ("MCFG", f.pci),
+    ] {
+        out.line(|l| {
+            l.push_str(key);
+            l.push_str(": ");
+            l.push_u64_hex(value);
+        });
+    }
+}
+
+fn acpi_facts(st: &EfiSystemTable, bs: &EfiBootServices) -> Option<Facts> {
     if st.configuration_table.is_null() {
         return None;
     }
@@ -244,7 +318,7 @@ fn matches_ecam(m: &[u8]) -> bool {
 fn matches_controller(d: [u32; 6]) -> bool {
     d[2] >> 8 == 0x0c0330 && d[0] == 0x0194_1033 && d[4] == 0x1400_f000 && d[1] & 6 == 6
 }
-pub fn keyboard_controller(bs: &berry_efi::EfiBootServices) -> u64 {
+pub fn keyboard_controller(bs: &berry_efi::EfiBootServices, high: bool) -> u64 {
     use berry_efi::{
         EfiPciIoProtocol, EFI_LOCATE_BY_PROTOCOL, EFI_PCI_IO_PROTOCOL_GUID, EFI_PCI_IO_WIDTH_UINT32,
     };
@@ -286,13 +360,27 @@ pub fn keyboard_controller(bs: &berry_efi::EfiBootServices) -> u64 {
         {
             continue;
         }
-        if matches_controller(d) {
+        let known = if high {
+            d[0] == 0x1e31_8086
+                && d[2] >> 8 == 0x0c0330
+                && d[4] & !15 == 0x8a80_0000
+                && d[4] & 1 == 0
+                && d[5] == 0
+                && d[1] & 6 == 6
+        } else {
+            matches_controller(d)
+        };
+        if known {
             let (mut seg, mut bus, mut dev, mut func) = (0, 0, 0, 0);
             if unsafe { (pio.get_location)(raw.cast(), &mut seg, &mut bus, &mut dev, &mut func) }
                 == 0
-                && (seg, bus, dev, func) == (0, 0, 3, 0)
+                && (seg, bus, dev, func) == (0, 0, if high { 6 } else { 3 }, 0)
             {
-                found = (u64::from(KBD_NOTE) << 32) | u64::from(d[4]);
+                found = if high {
+                    0x8a80_0000
+                } else {
+                    (u64::from(KBD_NOTE) << 32) | u64::from(d[4])
+                };
                 break;
             }
         }
@@ -306,6 +394,30 @@ pub fn keyboard_controller(bs: &berry_efi::EfiBootServices) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_mmio_serial_and_no_serial_cannot_be_mixed() {
+        let mut f = Facts {
+            dist: 0xfcd30000,
+            redist: 0xfcd40000,
+            version: 3,
+            pci: 0xfeddd000,
+            dsdt: true,
+            ..Facts::default()
+        };
+        assert_eq!(f.board(), None);
+        f.pl011 = true;
+        assert_eq!(f.board(), Some(Board::HighV3 { uart: true }));
+        f.pci += 4096;
+        assert_eq!(f.board(), None);
+        f.pl011 = false;
+        assert_eq!(f.board(), Some(Board::HighV3 { uart: false }));
+        f.dsdt = false;
+        assert_eq!(f.board(), None);
+        f.dsdt = true;
+        f.fw_cfg = true;
+        assert_eq!(f.board(), None);
+    }
 
     #[test]
     fn keyboard_needs_matching_ecam_and_controller() {

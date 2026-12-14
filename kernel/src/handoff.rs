@@ -231,6 +231,13 @@ static KEYBOARD_NOTE: [u32; 6] = [
     u32::from_le_bytes(*b"BERR"), u32::from_le_bytes(*b"Y\0\0\0"), 1,
 ];
 
+#[used]
+#[link_section = ".note.berry.handoff"]
+static HIGH_MMIO_NOTE: [u32; 6] = [
+    5, 4, u32::from_le_bytes(*b"HIV3"),
+    u32::from_le_bytes(*b"BERR"), u32::from_le_bytes(*b"Y\0\0\0"), 1,
+];
+
 /// V-1a：入口 x0 分流判别——EFI 路首参 = handoff PA（BerryBoot `br entry`），
 /// QEMU `-kernel` 路首参 = DTB PA/0。界检 [RAM_BASE, RAM_TOP) + 高半直映读
 /// magic/version；未中 → `None`（DTB/fw_cfg 原路零扰动）。DTB 魔数

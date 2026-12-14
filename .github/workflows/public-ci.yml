@@ -158,10 +158,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.97.0
-          targets: x86_64-unknown-none,x86_64-unknown-uefi
+          targets: x86_64-unknown-none,x86_64-unknown-uefi,x86_64-unknown-linux-musl
+          components: llvm-tools-preview
 
       - name: 工具链地板（与本地同一脚本）
         run: bash tools/floor-check.sh
+
+      - name: Link existing bsh for x86_64 and check static ELF (not a boot test)
+        run: bash tools/check-bsh-x86.sh
 
       - name: 构建 x86_64 最小集
         run: just build-x86

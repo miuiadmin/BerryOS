@@ -33,7 +33,7 @@ pub use berry_wakeface::{
 /// `lib.rs` 供 boot 建表（表内容须 PA）。
 #[inline]
 pub(crate) fn dist_base() -> usize {
-    KERNEL_VA_BASE + if crate::alt_board() { crate::ALT_GICD_BASE } else { GICD_BASE }
+    KERNEL_VA_BASE + if crate::high_mmio() {crate::HIGH_GICD} else if crate::alt_board() { crate::ALT_GICD_BASE } else { GICD_BASE }
 }
 
 // GICC MMIO 仅 GICv2（QEMU virt）使用，GICv3 经 ICC_* 系统寄存器。
@@ -169,7 +169,7 @@ unsafe fn detect_version() -> u8 {
 
 /// 当前核的 GICv3 redistributor 基址；另一板型走 EFI 单核入口。
 fn redist_base(cpu: usize) -> usize {
-    let base = if crate::alt_board() { crate::ALT_GICR_BASE } else { GICR_BASE };
+    let base = if crate::high_mmio() {crate::HIGH_GICR} else if crate::alt_board() { crate::ALT_GICR_BASE } else { GICR_BASE };
     KERNEL_VA_BASE + base + cpu * GICR_STRIDE
 }
 
@@ -246,7 +246,7 @@ unsafe fn init_v3() {
     PRIO_READBACK.store(mask, Ordering::Relaxed);
 
     // ② SPI 段全量置 Group 1（非安全）——GICv3 的 IGROUPR 是 32 位一组。
-    for n in 0..banks {
+    for n in 1..banks {
         mmio::write(dist_base() + GICD_IGROUPR + 4 * n, !0);
     }
 
@@ -295,7 +295,8 @@ unsafe fn gicv3_init_this_core() {
 
     // ③ SGI/PPI 全量置 Group 1（非安全）——GICv3 的 IGROUPR0 是 per-CPU 的。
     mmio::write(rbase + GICR_IGROUPR0, !0);
-    mmio::write(rbase + GICR_IGRPMODR0, 0);
+    // Group modifiers belong to the security extensions, absent on the high-MMIO layout.
+    if !crate::high_mmio() { mmio::write(rbase + GICR_IGRPMODR0, 0); }
 
     // ④ CPU interface 系统寄存器：先开 SRE（系统寄存器使能），再配 PMR/BPR/IGRPEN1。
     icc_sre_enable();
@@ -405,7 +406,8 @@ unsafe fn icc_sgi1r_write(v: u64) {
 unsafe fn dist_sanitize() -> usize {
     mmio::write(dist_base() + GICD_CTLR, 0);
     let banks = banks_of(mmio::read(dist_base() + GICD_TYPER) & 0x1F);
-    for n in 0..banks {
+    // On GICv3 the private bank is managed through GICR, not GICD.
+    for n in usize::from(is_v3())..banks {
         let off = 4 * n;
         mmio::write(dist_base() + GICD_ICENABLER0 + off, !0); // 禁用该组 32 条
         mmio::write(dist_base() + GICD_ICPENDR0 + off, !0); // 清 pending

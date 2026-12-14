@@ -541,7 +541,8 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // 2 = GUI+verbose（guifbd 据此决定自检后清屏与否）。
     // 初值免写：下方 boot splash 块无条件重赋（非 GUI/GUI+splash/GUI+verbose
     // 三态），fbinfo 第 6 域读点在重赋之后——`0` 初值从不被读。
-    let gui_mode_val: u64;
+    let mut gui_mode_val: u64;
+    let mut native_gop = None;
     // GUI P2：ramfb 手机档成功时置 1——随 fbinfo 第 6 域交 guifbd，
     // GUI 模式 console 只走串口/记账，不上屏盖桌面。
     let mut gui_mode = false;
@@ -611,7 +612,7 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         // 路与无显示设备 EFI 路恒缺席，零扰动（EFI 路专属行，同 HANDOFF）。
         // A firmware linear framebuffer needs neither ramfb nor the GUI server.
         if serial_board && v4.boot_face != berry_hofface::BOOT_FACE_HEADLESS {
-            if let Some(gop) = handoff::gop_info(h) { linear_console::configure(gop); }
+            native_gop = handoff::gop_info(h);
         }
         if let Some(g) = handoff::gop_info(h).filter(|_| !serial_board) {
             // GUI P2：可选启动模式请求（`-fw_cfg name=opt/berry/display,
@@ -1018,6 +1019,12 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         SHELL_IMAGE.store(true, core::sync::atomic::Ordering::Relaxed);
         berry_hal_aarch64::uart_puts(b"boot variant=shell\n");
     }
+    let desktop_root = serial_board && !shell_image && rootfs.as_ref().is_some_and(|(_, buf)| {
+        let src = buf.params_src();
+        bootparams::find(&src, b"etc/berry-variant").is_none()
+            && [b"bin/guifbd" as &[u8], b"bin/gui-wmd", b"bin/berry-launcher"]
+            .iter().all(|path| bootparams::find(&src, path).is_some())
+    });
     let boot_params = rootfs
         .as_ref()
         .and_then(|(_, buf)| bootparams::scan(&buf.params_src()));
@@ -1045,6 +1052,20 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
             }
         }
         None => berry_hal_aarch64::uart_puts(b"ROOTFS absent\n"),
+    }
+
+    // Select exactly one writer after the rootfs variant and GUI policy are known.
+    // The EFI aperture is a device, not RAM: no fw_cfg, cache clean or splash memset.
+    let mut native_desktop = false;
+    if let Some(g) = native_gop {
+        if desktop_root && !bootparams::gui_off() && linear_console::usable(&g) && g.format == 1 {
+            gop_saved = Some((g.fb_pa, g.width, g.height, g.stride, g.format));
+            gui_mode_val = splash::FBINFO_GUI_SPLASH;
+            native_desktop = true;
+            berry_hal_aarch64::uart_puts(b"desktop: linear GOP\n");
+        } else {
+            linear_console::configure(g);
+        }
     }
 
     // Wave 2BZ：bootparams `sched_slice_hz` 缺席 → tierface 平台分级缺省
@@ -2357,7 +2378,7 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
                     // 12 = loader_log_len；13 = logo_rect 压四个 u16；14 = 保留零；
                     // 页内 512 起装载器日志（帽 2048，LF 行尾，有效长度见第 12 域）。
                     // svcmgr 的 GUIFBD_FBINFO_SNAP 与 guifbd 的读长须改成 4096。
-                    let (panel_d7, panel_d8) = panel_cfg_req();
+                    let (panel_d7, panel_d8) = if serial_board { (0, 0) } else { panel_cfg_req() };
                     let mut info = [0u8; berry_hofface::bootinfo::PAGE];
                     use berry_hofface::bootinfo as bi;
                     bi::wr64(&mut info, bi::OFF_FB_PA, fb_pa);
@@ -2375,7 +2396,7 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
                     // 第 10 域：boot_face 原值 + 生产形旗（`noktest` 在席，PROD_FORM
                     // 已在本点之前置位）+ logo_drawn + fb_is_blt_only。
                     let flags = bi::flags_pack(v4.boot_face, prod_form(), v4.logo_drawn, v4.fb_is_blt_only)
-                        | if berry_hal_aarch64::fwcfg::find_file("opt/berry/accel").is_some() {
+                        | if !serial_board && berry_hal_aarch64::fwcfg::find_file("opt/berry/accel").is_some() {
                             bi::FLAG_ACCEL_HW
                         } else {
                             0
@@ -2528,6 +2549,24 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         );
     }
 
+    // A native desktop must never send keystrokes to an invisible shell. Give
+    // only its launcher an independent receive endpoint; UART remains separate.
+    let desktop_keys = native_desktop && h_fbinfo.is_some() && keyboard_hint as u32 != 0;
+    if desktop_keys {
+        let tx = ct.insert(KernelObj::Channel(crate::channel::ChannelEnd::try_unpaired(true)
+            .expect("desktop key sender")), handle::RIGHT_SEND).expect("desktop key tx");
+        let rx = ht_svcmgr.insert(KernelObj::Channel(crate::channel::ChannelEnd::try_unpaired(true)
+            .expect("desktop key receiver")), handle::RIGHT_RECV | handle::RIGHT_TRANSFER | handle::RIGHT_DUPLICATE)
+            .expect("desktop key rx");
+        assert_eq!(rx, 0x0001_000a);
+        let a = ct.get_raw(tx, handle::ObjType::Channel, 0).unwrap().0;
+        let b = ht_svcmgr.get_raw(rx, handle::ObjType::Channel, 0).unwrap().0;
+        // SAFETY: both freshly inserted channels are live and not yet published.
+        unsafe { crate::channel::ChannelEnd::pair(a, b) };
+        DESKTOP_KEY_TX.store(tx, core::sync::atomic::Ordering::Release);
+        usb_console::publish(keyboard_hint);
+    }
+
     // D3（G-eco-b）：svcmgr 是首个多页镜像（编译产物内嵌 echo/talker 平像），
     // data/stack 上移——sp 从 `stack_top` 取，不读单页常量。svcmgr 双崩刀
     // 件 1 起几何（2026-12-04 帽 176→192KiB 后的现值）：栈 4 页 [0x33000,0x37000) + 保护页 [0x32000,0x33000)
@@ -2541,9 +2580,10 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // bit 2 = USER_ENV_GUI_OFF（rootfs 内 `etc/boot-params.toml` 第四键
     // `gui = false`——帧缓存在席也不拉 GUI 服务；键缺席位不置 = 逐字零漂移）。
     // 调度域遗漏审计 S27：bit 3 = USER_ENV_IT_WAIT（`opt/berry/itwait` 在位）。
-    let svcmgr_env = (if demo_face { 0 } else { USER_ENV_DEMO_OFF })
+    let svcmgr_env = (if desktop_keys { 1 << 4 } else { 0 })
+        | (if demo_face { 0 } else { USER_ENV_DEMO_OFF })
         | (if prod_form() { USER_ENV_PROD_FORM } else { 0 })
-        | (if serial_board || bootparams::gui_off() { USER_ENV_GUI_OFF } else { 0 })
+        | (if (serial_board && !native_desktop) || bootparams::gui_off() { USER_ENV_GUI_OFF } else { 0 })
         | (if it_wait { USER_ENV_IT_WAIT } else { 0 });
     berry_sched::spawn_user_env(
         user::USER_CODE_VA,
@@ -4266,6 +4306,7 @@ fn rx_ev_h() -> u32 {
 /// bsh stdin 发端（endK2）handle 静态槽（console 任务读；spawn arg 已满走
 /// 静态槽——RX_EV_H 同款惯例；写点 = boot 接线段，先于一切任务）。P5 A-2。
 static mut BSH_IN_H: u32 = 0;
+static DESKTOP_KEY_TX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// 读 endK2 handle 静态槽（console 任务侧）。
 fn bsh_in_h() -> u32 {
@@ -4635,6 +4676,7 @@ extern "C" fn task_console(arg: usize) -> ! {
     let mut h_fb = fb_pipe_h();
     let mut mirror = linear_console::Mirror::take();
     let mut usb = usb_console::Keyboard::open();
+    let key_tx = DESKTOP_KEY_TX.load(core::sync::atomic::Ordering::Acquire);
     // wait_many 四数组（栈上、EL1 内核高半——copy_from_user 的 EL1 分支收）。
     let hs = [h_end_k, h_dummy, h_rx, h_bsh];
     let sigs = [SIGNAL_READABLE, 1u64 << 32, RX_EV_BIT, SIGNAL_WRITABLE];
@@ -4714,7 +4756,15 @@ extern "C" fn task_console(arg: usize) -> ! {
         berry_hal_aarch64::enable_irq();
         // USB runs in task context, after the PL011 ring has released its IRQ mask.
         if let Some(kbd) = &mut usb {
-            nrx += kbd.poll(&mut rxbuf[nrx..]);
+            let count = kbd.poll(&mut rxbuf[nrx..]);
+            if key_tx == 0 {
+                nrx += count;
+            } else if count != 0 {
+                // Best effort: a missing/slow launcher is not a reason to send
+                // desktop input to bsh. Keep each HID batch in one message.
+                let _ = svc6(NR_CHANNEL_SEND as u64, key_tx as u64,
+                    rxbuf[nrx..].as_ptr() as u64, count as u64, 0, 0, 0);
+            }
         }
         for i in 0..nrx {
             let b = rxbuf[i];
