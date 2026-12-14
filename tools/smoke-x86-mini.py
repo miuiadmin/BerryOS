@@ -48,7 +48,8 @@ def check_disk(image, record=None):
 
 def pixels(path, lines):
     # Check every pixel of the expected text rows, including inter-glyph spacing.
-    magic, size, limit, data = path.read_bytes().split(b'\n', 3)
+    raw = path if isinstance(path, bytes) else path.read_bytes()
+    magic, size, limit, data = raw.split(b'\n', 3)
     width, height = map(int, size.split())
     if magic != b'P6' or limit != b'255' or len(data) != width * height * 3:
         raise ValueError('bad QMP screenshot')
@@ -70,10 +71,11 @@ def pixels(path, lines):
 def send(sock, text):
     def keys(request):
         for c in text + '\n':
-            name = {' ': 'spc', '\n': 'ret', '/': 'slash', '\b': 'backspace', '-': 'minus'}.get(c, c)
+            name = {' ': 'spc', '\n': 'ret', '/': 'slash', '\b': 'backspace', '-': 'minus', '>': 'dot'}.get(c, c)
+            events = [('shift', True), (name, True), (name, False), ('shift', False)] if c == '>' else [(name, True), (name, False)]
             request('input-send-event', {'events': [
-                {'type': 'key', 'data': {'down': down, 'key': {'type': 'qcode', 'data': name}}}
-                for down in (True, False)]})
+                {'type': 'key', 'data': {'down': down, 'key': {'type': 'qcode', 'data': key}}}
+                for key, down in events]})
             time.sleep(.035)
     qmp(sock, keys)
 
@@ -154,6 +156,13 @@ def boot(args, window, damaged=False, container=None):
                              'mini> echo ' + token, token, 'mini> upper hello-' + token,
                              'HELLO-' + token.upper(), 'mini> status', '0', 'mini> ']
                     wait_for(lambda: screen('shell.ppm', lines), 'keyboard pixel comparison')
+                    if args.storage:
+                        commands = ['storage', 'echo '+token+' > /data/n', 'upper test >> /data/n', 'cat /data/n']
+                        for cmdline in commands:
+                            send(sock, cmdline)
+                        lines = lines[:-1] + ['mini> storage', '/data: RAM only'] + [
+                            'mini> '+c for c in commands[1:]] + [token, 'TEST', 'mini> ']
+                        wait_for(lambda: screen('data.ppm', lines), 'RAM redirect pixel check')
                     # Fill the entire screen with short ls calls, then require
                     # a fresh challenge on the last rows without clearing it.
                     rows = int((args.output / 'shell.ppm').read_bytes().split(b'\n', 2)[1].split()[1]) // 16
@@ -213,6 +222,7 @@ def boot(args, window, damaged=False, container=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path)
+    parser.add_argument('--storage', action='store_true', help='also verify RAM and persistent data, using fresh disks')
     parser.add_argument('--containers', action='store_true', help='also boot temporary VMDK and VDI copies under QEMU')
     for key in ('code', 'vars', 'output'):
         parser.add_argument('--' + key, required=True, type=Path)
@@ -237,7 +247,12 @@ if __name__ == '__main__':
             results.append(boot(args, True, container=kind))
         if hashlib.sha256(args.image.read_bytes()).hexdigest() != digest:
             raise ValueError('disk modified')
-    receipt = {'schema': 1, 'arch': 'x86_64', 'variant': 'mini-shell-preview',
+    storage_token = None
+    if args.storage:
+        from types import SimpleNamespace
+        test = runpy.run_path(str(Path(__file__).with_name('smoke-mini-data.py')))['smoke']
+        storage_token = test(SimpleNamespace(image=args.image, code=args.code, vars=args.vars, output=root / 'data'))
+    receipt = {'schema': 2 if args.storage else 1, 'storage_token': storage_token, 'arch': 'x86_64', 'variant': 'mini-shell-preview',
                'image_sha256': digest, 'build': record, 'qemu_boots': results,
                'evidence': {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
                             for p in sorted(root.rglob('*')) if p.is_file()}}

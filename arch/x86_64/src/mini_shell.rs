@@ -1,4 +1,4 @@
-//! A small, freestanding x86_64 userspace shell. Synchronous foreground utilities, read-only FS.
+//! A small, freestanding x86_64 userspace shell. Synchronous foreground utilities, read-only root and writable /data.
 #![no_std]
 use core::arch::{asm, global_asm};
 
@@ -85,7 +85,43 @@ fn files(path: Option<&[u8]>) {
         println_bytes(b"cat: no such file");
     }
 }
+fn data(op: usize, path: &[u8]) -> usize {
+    call(9, 0);
+    if op < 5 {
+        if !path.starts_with(b"/data/") {
+            return 1;
+        }
+        let Some(name) = path.get(6..) else {
+            return 1;
+        };
+        for &c in name {
+            if call(9, c as usize) != 0 {
+                return 1;
+            }
+        }
+    }
+    let status = call(10, op);
+    if status == 0 && matches!(op, 3 | 5) {
+        for i in 0..448 {
+            let c = call(11, i);
+            if c >= 256 {
+                break;
+            }
+            put(c as u8);
+        }
+    }
+    status
+}
+fn file_status(status: usize) -> usize {
+    if status != 0 {
+        println_bytes(b"data: operation failed");
+    }
+    status
+}
 fn launch(id: usize, arg: &[u8]) -> usize {
+    let mut parts = arg.splitn(2, |&c| c == b'>');
+    let arg = parts.next().unwrap_or_default().trim_ascii_end();
+    let dest = parts.next();
     if call(7, 0) != 0 {
         return 126;
     }
@@ -94,7 +130,20 @@ fn launch(id: usize, arg: &[u8]) -> usize {
             return 126;
         }
     }
+    if let Some(target) = dest {
+        let (op, path) = if let Some(p) = target.strip_prefix(b">") {
+            (2, p)
+        } else {
+            (1, target)
+        };
+        if data(op, path.trim_ascii()) != 0 {
+            return file_status(125);
+        }
+    }
     let status = call(8, id);
+    if status == 125 {
+        return file_status(status);
+    }
     if status == 127 {
         println_bytes(b"program missing or invalid");
     }
@@ -107,7 +156,7 @@ fn execute(line: &[u8], status: &mut usize) -> bool {
     let arg = parts.next().unwrap_or_default().trim_ascii_start();
     match cmd {
         b"" => (),
-        b"help" => println_bytes(b"help  echo  upper  status  uname  pwd  ls  cat  clear  exit"),
+        b"help" => println_bytes(b"help echo upper status uname pwd ls cat rm storage clear exit\necho TEXT > /data/file   upper TEXT >> /data/file"),
         b"echo" | b"/bin/echo" => *status = launch(1, arg),
         b"upper" | b"/bin/upper" => *status = launch(2, arg),
         b"status" => {
@@ -123,7 +172,15 @@ fn execute(line: &[u8], status: &mut usize) -> bool {
         b"uname" => println_bytes(b"BerryOS x86_64"),
         b"pwd" => println_bytes(b"/"),
         b"ls" if matches!(arg, b"" | b"/" | b".") => files(None),
-        b"ls" => println_bytes(b"ls: only the root is available"),
+        b"ls" if matches!(arg, b"/data" | b"/data/") => *status = data(5, b""),
+        b"ls" => println_bytes(b"ls: use / or /data"),
+        b"storage" => println_bytes(match data(6, b"") {
+            0 => b"/data: RAM only",
+            1 => b"/data: persistent",
+            _ => b"/data: I/O error",
+        }),
+        b"rm" => *status = file_status(data(4, arg)),
+        b"cat" if arg.starts_with(b"/data/") => *status = file_status(data(3, arg)),
         b"cat" if arg.is_empty() => println_bytes(b"usage: cat PATH"),
         b"cat" => files(Some(arg)),
         b"clear" => put(12),
@@ -211,4 +268,15 @@ pub unsafe extern "C" fn memset(p: *mut u8, b: i32, n: usize) -> *mut u8 {
         p.add(i).write_volatile(b as u8);
     }
     p
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    for i in 0..n {
+        let d = a.add(i).read_volatile() as i32 - b.add(i).read_volatile() as i32;
+        if d != 0 {
+            return d;
+        }
+    }
+    0
 }
