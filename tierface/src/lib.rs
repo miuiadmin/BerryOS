@@ -1266,13 +1266,41 @@ pub const fn apply_runtime_pressure(
     }
 }
 
-/// 将画像 [`TierProfile`] 与运行期压力 [`RuntimePressure`] 投影为全栈六域具体策略 [`EffectivePolicies`]。
-///
-/// 内部首先调用 [`apply_runtime_pressure`] 保证输出策略始终基于已降档的有效画像
-/// （因 `apply_runtime_pressure` 幂等，无论传入静态基线或已降档画像结果恒一致）。
+/// 按主显示能力分级，按当前窗口内容宽度判定断点；没有窗口度量时传主显示宽度。
+/// 主显示缺失或宽度为零时，窗口度量不能激活图形策略。
+pub const fn derive_policies_for_window(
+    caps: &HardwareCaps,
+    window_width_vp: u32,
+    pressure: &RuntimePressure,
+) -> EffectivePolicies {
+    let profile = classify(caps);
+    let displayed = !matches!(profile.screen, ScreenTier::S0Headless);
+    let shell = if displayed { ShellKind::from_u8(caps.shell_kind) } else { ShellKind::None };
+    let breakpoint = classify_breakpoint(shell, window_width_vp, displayed);
+    project_policies(profile, pressure, shell, breakpoint)
+}
+
+/// 兼容仅持有画像的调用方：外壳和断点均为档位默认值。
+/// 有原始度量的图形调用方应使用 [`derive_policies_for_window`]。
 pub const fn derive_policies(
     profile: TierProfile,
     pressure: &RuntimePressure,
+) -> EffectivePolicies {
+    let (shell, breakpoint) = match profile.screen {
+        ScreenTier::S0Headless => (ShellKind::None, BreakpointClass::Headless),
+        ScreenTier::S1MicroWearable => (ShellKind::Watch, BreakpointClass::Watch),
+        ScreenTier::S2CompactHandheld => (ShellKind::Phone, BreakpointClass::Compact),
+        ScreenTier::S3MediumTablet => (ShellKind::Tablet, BreakpointClass::Medium),
+        ScreenTier::S4LargeDesktop => (ShellKind::Desktop, BreakpointClass::Expanded),
+    };
+    project_policies(profile, pressure, shell, breakpoint)
+}
+
+const fn project_policies(
+    profile: TierProfile,
+    pressure: &RuntimePressure,
+    shell: ShellKind,
+    breakpoint: BreakpointClass,
 ) -> EffectivePolicies {
     let eff = apply_runtime_pressure(profile, pressure);
     let battery_pct = if pressure.battery_pct > 100 { 100 } else { pressure.battery_pct };
@@ -1489,50 +1517,13 @@ pub const fn derive_policies(
     };
 
     // ---- 5. 屏幕与窗口策略 ----
-    // 档位只给出默认壳与断点，TierProfile 不携带原始壳或实时窗口宽度。
-    let (shell, window_mode, breakpoint, max_windows, free_range_vrr, aod_supported) =
-        match eff.screen {
-            ScreenTier::S0Headless => (
-                ShellKind::None,
-                WindowMode::Headless,
-                BreakpointClass::Headless,
-                0,
-                false,
-                false,
-            ),
-            ScreenTier::S1MicroWearable => (
-                ShellKind::Watch,
-                WindowMode::SingleFocusWearable,
-                BreakpointClass::Watch,
-                1,
-                false,
-                true,
-            ),
-            ScreenTier::S2CompactHandheld => (
-                ShellKind::Phone,
-                WindowMode::FullscreenHandheld,
-                BreakpointClass::Compact,
-                1,
-                false,
-                true,
-            ),
-            ScreenTier::S3MediumTablet => (
-                ShellKind::Tablet,
-                WindowMode::AdaptiveSplitTablet,
-                BreakpointClass::Medium,
-                4,
-                true,
-                true,
-            ),
-            ScreenTier::S4LargeDesktop => (
-                ShellKind::Desktop,
-                WindowMode::FreeformMultiWindow,
-                BreakpointClass::Expanded,
-                DESKTOP_WINDOWS_UNLIMITED,
-                true,
-                false,
-            ),
-        };
+    let (window_mode, max_windows, free_range_vrr, aod_supported) = match shell {
+        ShellKind::None => (WindowMode::Headless, 0, false, false),
+        ShellKind::Watch => (WindowMode::SingleFocusWearable, 1, false, true),
+        ShellKind::Phone => (WindowMode::FullscreenHandheld, 1, false, true),
+        ShellKind::Tablet => (WindowMode::AdaptiveSplitTablet, 4, true, true),
+        ShellKind::Desktop => (WindowMode::FreeformMultiWindow, DESKTOP_WINDOWS_UNLIMITED, true, false),
+    };
     let min_refresh_hz = if eff.max_refresh_hz == 0 {
         0
     } else if pressure.power_mode == POWER_MODE_AOD || aod_supported {
@@ -1549,14 +1540,11 @@ pub const fn derive_policies(
         breakpoint,
         max_refresh_hz: eff.max_refresh_hz,
         min_refresh_hz,
-        max_windows: if reserve_display { 1 } else { max_windows },
+        max_windows: if reserve_display { min_u16(1, max_windows) } else { max_windows },
         free_range_vrr,
         aod_supported,
-        forbid_phone_55pt_mask: !matches!(
-            eff.screen,
-            ScreenTier::S2CompactHandheld | ScreenTier::S3MediumTablet
-        ),
-        zero_safe_insets_decorated: matches!(eff.screen, ScreenTier::S4LargeDesktop),
+        forbid_phone_55pt_mask: !matches!(shell, ShellKind::Phone | ShellKind::Tablet),
+        zero_safe_insets_decorated: matches!(shell, ShellKind::Desktop),
         suspend_bg_redraw_on_off: !matches!(eff.screen, ScreenTier::S0Headless),
         _pad: 0,
     };
@@ -2020,6 +2008,43 @@ mod tests {
     }
 
     #[test]
+    fn window_projection_preserves_profile_and_legacy_defaults() {
+        let pressure = RuntimePressure::nominal();
+        for caps in [caps_server_headless(), caps_watch(), caps_sd660_phone(), caps_tablet(), caps_flagship_pc()] {
+            let legacy = derive_policies(classify(&caps), &pressure);
+            assert_eq!(derive_policies_for_window(&caps, caps.primary_width_vp, &pressure), legacy);
+            for width in [0, 1, 319, 320, 599, 600, 839, 840, u32::MAX] {
+                let mut expected = legacy;
+                expected.screen.breakpoint = classify_breakpoint(legacy.screen.shell, width, caps.has_display);
+                assert_eq!(derive_policies_for_window(&caps, width, &pressure), expected);
+            }
+        }
+        let mut desktop = caps_flagship_pc();
+        desktop.primary_width_vp = 319;
+        let legacy = derive_policies(classify(&desktop), &pressure);
+        assert_eq!(legacy.screen.shell, ShellKind::Phone);
+        let narrow = derive_policies_for_window(&desktop, 319, &pressure);
+        assert_eq!(narrow.profile, legacy.profile);
+        assert_eq!(narrow.screen.shell, ShellKind::Desktop);
+        assert_eq!(narrow.screen.max_windows, DESKTOP_WINDOWS_UNLIMITED);
+        assert!(narrow.screen.free_range_vrr && !narrow.screen.aod_supported);
+        desktop.primary_width_vp = 0;
+        let absent = derive_policies_for_window(&desktop, 840, &pressure);
+        assert_eq!(absent, derive_policies(classify(&desktop), &pressure));
+        assert_eq!(absent.screen.shell, ShellKind::None);
+        assert_eq!(absent.screen.max_windows, 0);
+
+        let mut tablet = caps_tablet();
+        tablet.primary_width_vp = 1024;
+        let legacy = derive_policies(classify(&tablet), &pressure);
+        assert_eq!(legacy.screen.breakpoint, BreakpointClass::Medium);
+        let wide = derive_policies_for_window(&tablet, 1024, &pressure);
+        assert_eq!(wide.screen.breakpoint, BreakpointClass::Expanded);
+        assert_eq!(wide.screen.max_windows, 4);
+        assert_eq!(wide.profile, legacy.profile);
+    }
+
+    #[test]
     fn reserve_caps_resources_without_switching_shell() {
         let mut reserve = RuntimePressure::nominal();
         reserve.power_reserve = true;
@@ -2027,8 +2052,12 @@ mod tests {
         narrow.primary_width_vp = 319;
         for caps in [caps_server_headless(), caps_watch(), caps_sd660_phone(), caps_tablet(), caps_flagship_pc(), narrow] {
             let base = classify(&caps);
-            let normal = derive_policies(base, &RuntimePressure::nominal());
-            let pol = derive_policies(base, &reserve);
+            let normal = derive_policies_for_window(&caps, 319, &RuntimePressure::nominal());
+            let pol = derive_policies_for_window(&caps, 319, &reserve);
+            assert_eq!(pol.screen.shell, ShellKind::from_u8(caps.shell_kind));
+            let mut legacy = derive_policies(base, &reserve);
+            legacy.screen = pol.screen;
+            assert_eq!(pol, legacy);
             assert_eq!(pol.profile.screen, base.screen);
             assert_eq!(pol.screen.shell, normal.screen.shell);
             assert_eq!(pol.screen.breakpoint, normal.screen.breakpoint);
