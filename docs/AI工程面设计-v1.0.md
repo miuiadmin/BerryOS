@@ -122,6 +122,8 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 
 **单文本控件宿主闭环**：在仓库根运行 `cargo test --locked --offline --target "$(rustc --print host-tuple)" --manifest-path tools/berry/Cargo.toml --test bui_semantic_loop`（需 Python 3.11+）。两次编辑同一源码并调用 `mkbui.py pack`；同一双缓冲 `BuiReloadSession` 的应用校验只接受一个 `text`、1–32 字节有效 UTF-8，不截断。提交后从活动快照更新同一 BerryUI 节点，每帧布局、绘制到内存并导出 `dump_a11y_snapshot`，连续两帧交给独立 `berry semantic-stable --json` 进程核对手写金样。验证换文后字形和像素改变、旧金样退出 7、损坏或撤权后代数、内容、像素和语义保持不变。权限上下文是宿主测试输入，帧号是宿主采样序号；不涉及线上授权、输入注入、客机热更或窗口呈现确认，也不验证任意 Unicode 字形覆盖。
 
+**双文本控件宿主闭环**：同一测试目标另用 `mkbui.py pack` 连续编译双 `text` 编辑（含分别只改一项）。两项均通过上述标签校验才提交；同一 BerryUI 列容器及两个保留文本节点逐帧布局、绘制，分行核对字形和像素。每次连续采样两帧完整 P0（容器和两个子节点），用 `berry semantic-stable --tree --whole-tree --json` 对拍独立手写整树金样，旧金样退出 7。第二项损坏或撤权时，首项也不得更新；复核代数、活动字节、两行像素与整树。沿用上述宿主边界，不代表客机回执。
+
 ## 7. 与既有文档的挂钩
 
 - `架构决策.md`：#48 本文索引；#38（红线）/ #46（活儿清单数据源）/ #44（manifest）。

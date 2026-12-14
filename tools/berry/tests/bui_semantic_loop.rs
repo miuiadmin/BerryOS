@@ -11,8 +11,9 @@ use berry_svcctl::{
     ReloadDenyReason,
 };
 use berry_ui::{
-    desc::{TextProps, TextStyle},
-    sem::{A11yRegion, A11Y_LABEL_MAX, A11Y_REGION_LEN, A11Y_ROLE_TEXT},
+    desc::{ColProps, TextProps, TextStyle},
+    layout::CrossAlign,
+    sem::{A11yRegion, A11Y_LABEL_MAX, A11Y_REGION_LEN, A11Y_ROLE_DOCUMENT, A11Y_ROLE_TEXT},
     NodeId, Props, TextBuf, Ui, ViewKind, ViewSpec,
 };
 use serde_json::{json, Value};
@@ -40,23 +41,39 @@ fn pack(dir: &Path, source: &str) -> Vec<u8> {
 }
 
 // The session already checks BUI1 framing. Narrow that grammar before commit.
-fn text(blob: &[u8]) -> Option<&str> {
-    let [1, 0, 0x04, lo, hi, bytes @ ..] = blob.get(6..)? else {
+fn labels<const N: usize>(blob: &[u8]) -> Option<[&str; N]> {
+    let [lo, hi, payload @ ..] = blob.get(6..)? else {
         return None;
     };
-    if bytes.len() != usize::from(u16::from_le_bytes([*lo, *hi]))
-        || !(1..=A11Y_LABEL_MAX).contains(&bytes.len())
-    {
+    if usize::from(u16::from_le_bytes([*lo, *hi])) != N {
         return None;
     }
-    TextBuf::new(bytes).ok()?;
-    std::str::from_utf8(bytes).ok()
+    let mut rest = payload;
+    let mut result = [""; N];
+    for label in &mut result {
+        let [0x04, lo, hi, bytes @ ..] = rest else {
+            return None;
+        };
+        let len = usize::from(u16::from_le_bytes([*lo, *hi]));
+        if !(1..=A11Y_LABEL_MAX).contains(&len) {
+            return None;
+        }
+        let (value, tail) = bytes.split_at_checked(len)?;
+        TextBuf::new(value).ok()?;
+        *label = std::str::from_utf8(value).ok()?;
+        rest = tail;
+    }
+    rest.is_empty().then_some(result)
 }
 
-fn update(
+fn text(blob: &[u8]) -> Option<&str> {
+    Some(labels::<1>(blob)?[0])
+}
+
+fn update<const N: usize>(
     session: &mut BuiReloadSession<'_>,
     ui: &mut Ui<4>,
-    node: NodeId,
+    nodes: [NodeId; N],
     generation: u64,
     candidate: &[u8],
     permission_granted: bool,
@@ -68,49 +85,72 @@ fn update(
         trusted: true,
         permission_granted,
     };
-    let receipt = session.apply(context, generation, candidate, |b| text(b).is_some())?;
-    let label = text(session.snapshot().bytes).unwrap().as_bytes();
-    ui.set_text(node, label).unwrap();
-    ui.set_a11y(node, A11Y_ROLE_TEXT, label).unwrap();
+    let receipt = session.apply(context, generation, candidate, |b| labels::<N>(b).is_some())?;
+    for (node, label) in nodes
+        .into_iter()
+        .zip(labels::<N>(session.snapshot().bytes).unwrap())
+    {
+        ui.set_text(node, label.as_bytes()).unwrap();
+        ui.set_a11y(node, A11Y_ROLE_TEXT, label.as_bytes()).unwrap();
+    }
     Ok(receipt)
 }
 
-fn capture(ui: &mut Ui<4>, node: NodeId, expected: &[u8]) -> (Vec<u8>, [u8; A11Y_REGION_LEN]) {
+const ROW_BYTES: usize = 1024 * 16;
+type Sample = (Vec<u8>, Vec<u8>);
+
+fn capture(ui: &mut Ui<4>, rows: &[(NodeId, &[u8])], records: usize) -> Sample {
     ui.layout();
-    ui.invalidate(node).unwrap();
-    let mut glyphs = [GlyphPos { ch: 0, x: 0, y: 0 }; A11Y_LABEL_MAX];
+    for &(node, _) in rows {
+        ui.invalidate(node).unwrap();
+    }
+    let mut glyphs = vec![GlyphPos { ch: 0, x: 0, y: 0 }; A11Y_LABEL_MAX * rows.len()];
     let mut enc = CommandEncoder::new();
     ui.paint(&mut glyphs, &mut enc);
     let list = enc.finish();
-    let mut painted = Vec::new();
+    let mut painted = vec![Vec::new(); rows.len()];
     for cmd in list.iter() {
         if let Cmd::DrawGlyphRun { run } = cmd {
-            painted.extend(run.glyphs.iter().map(|g| g.ch));
+            for g in run.glyphs {
+                let row = g.y as usize / 16;
+                assert_eq!(
+                    (g.x as usize, g.y as usize),
+                    (painted[row].len() * 8, row * 16)
+                );
+                painted[row].push(g.ch);
+            }
         }
     }
-    assert_eq!(painted, expected);
-    let target = TextureDesc::new(256, 16, 1024, TextureFormat::Rgbx).unwrap();
-    let mut pixels = vec![0; 1024 * 16];
+    for (actual, &(_, expected)) in painted.iter().zip(rows) {
+        assert_eq!(actual, expected);
+    }
+    let target = TextureDesc::new(256, 16 * rows.len(), 1024, TextureFormat::Rgbx).unwrap();
+    let mut pixels = vec![0; ROW_BYTES * rows.len()];
     Queue::new()
         .submit(&list, &mut pixels, &target, &PassDescriptor::clear(0, 0, 0))
         .unwrap();
-    assert!(pixels.iter().any(|&b| b != 0));
+    for row in pixels.chunks_exact(ROW_BYTES) {
+        assert!(row.chunks_exact(4).any(|p| p[..3] != [0; 3]));
+    }
     let _ = ui.drain_damage();
 
-    let mut scratch = [A11yRegion {
-        node_id: 0,
-        parent_id: 0,
-        x: 0,
-        y: 0,
-        w: 0,
-        h: 0,
-        role: 0,
-        actions: 0,
-        state: 0,
-        label_len: 0,
-        label: [0; A11Y_LABEL_MAX],
-    }];
-    let mut wire = [0; A11Y_REGION_LEN];
+    let mut scratch = vec![
+        A11yRegion {
+            node_id: 0,
+            parent_id: 0,
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            role: 0,
+            actions: 0,
+            state: 0,
+            label_len: 0,
+            label: [0; A11Y_LABEL_MAX],
+        };
+        records
+    ];
+    let mut wire = vec![0; A11Y_REGION_LEN * records];
     assert_eq!(
         ui.dump_a11y_snapshot(&mut scratch, &mut wire),
         Ok(wire.len())
@@ -118,11 +158,12 @@ fn capture(ui: &mut Ui<4>, node: NodeId, expected: &[u8]) -> (Vec<u8>, [u8; A11Y
     (pixels, wire)
 }
 
-fn stable(dir: &Path, first: u64, gold: &str, code: i32) {
+fn stable(dir: &Path, first: u64, gold: &str, code: i32, flags: &[&str]) {
     let out = Command::new(env!("CARGO_BIN_EXE_berry"))
         .current_dir(dir)
         .env("BERRY_HOME", dir.join("unused"))
         .args(["semantic-stable", "--json", "--expect", gold])
+        .args(flags)
         .arg("--frame")
         .arg(format!("{first}.frame"))
         .arg("--frame")
@@ -149,16 +190,16 @@ fn stable(dir: &Path, first: u64, gold: &str, code: i32) {
     }
 }
 
-fn pair(
-    dir: &Path,
-    ui: &mut Ui<4>,
-    node: NodeId,
-    first: u64,
-    expected: &[u8],
-    gold: &str,
-) -> (Vec<u8>, [u8; A11Y_REGION_LEN]) {
+const WHOLE: &[&str] = &["--tree", "--whole-tree"];
+
+fn pair(dir: &Path, ui: &mut Ui<4>, rows: &[(NodeId, &[u8])], first: u64, gold: &str) -> Sample {
+    let (records, flags) = match rows.len() {
+        1 => (1, &[][..]),
+        2 => (3, WHOLE),
+        _ => unreachable!(),
+    };
     let mut sample = |id: u64| {
-        let frame = capture(ui, node, expected);
+        let frame = capture(ui, rows, records);
         let bytes = [&id.to_le_bytes()[..], &frame.1[..]].concat();
         fs::write(dir.join(format!("{id}.frame")), bytes).unwrap();
         frame
@@ -168,8 +209,30 @@ fn pair(
         a == sample(first + 1),
         "unstable pixels or semantic snapshot"
     );
-    stable(dir, first, gold, 0);
+    stable(dir, first, gold, 0, flags);
     a
+}
+
+fn add_text(ui: &mut Ui<4>, root: NodeId, key: u64) -> NodeId {
+    ui.add(
+        root,
+        ViewSpec {
+            kind: ViewKind::Text,
+            key,
+            props: Props::Text(TextProps {
+                style: TextStyle::new(
+                    Color {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                    },
+                    FontSize::S8x16,
+                ),
+                text: TextBuf::new(b"").unwrap(),
+            }),
+        },
+    )
+    .unwrap()
 }
 
 #[test]
@@ -189,41 +252,22 @@ fn edits_repaint_one_retained_text_node_and_rejections_preserve_it() {
     let mut session = BuiReloadSession::new_empty(&mut active, &mut staging);
     let mut ui = Ui::<4>::new(256, 16);
     let root = ui.root();
-    let node = ui
-        .add(
-            root,
-            ViewSpec {
-                kind: ViewKind::Text,
-                key: 1,
-                props: Props::Text(TextProps {
-                    style: TextStyle::new(
-                        Color {
-                            r: 255,
-                            g: 255,
-                            b: 255,
-                        },
-                        FontSize::S8x16,
-                    ),
-                    text: TextBuf::new(b"").unwrap(),
-                }),
-            },
-        )
-        .unwrap();
+    let node = add_text(&mut ui, root, 1);
 
     let off = pack(dir, "[[node]]\nkind='text'\nlabel='Off'\n");
-    let one = update(&mut session, &mut ui, node, 0, &off, true).unwrap();
+    let one = update(&mut session, &mut ui, [node], 0, &off, true).unwrap();
     assert!(one.changed && one.generation == 1);
     assert_eq!(session.snapshot().bytes, off);
-    let old = pair(dir, &mut ui, node, 1, b"Off", "old.json");
+    let old = pair(dir, &mut ui, &[(node, b"Off")], 1, "old.json");
 
     let on = pack(dir, "[[node]]\nkind='text'\nlabel='On'\n");
-    let two = update(&mut session, &mut ui, node, 1, &on, true).unwrap();
+    let two = update(&mut session, &mut ui, [node], 1, &on, true).unwrap();
     assert!(two.changed && two.generation == 2);
     assert_eq!(session.snapshot().bytes, on);
-    let new = pair(dir, &mut ui, node, 3, b"On", "new.json");
+    let new = pair(dir, &mut ui, &[(node, b"On")], 3, "new.json");
     assert!(old.0 != new.0, "repaint did not change pixels");
     assert_ne!(old.1, new.1);
-    stable(dir, 3, "old.json", 7);
+    stable(dir, 3, "old.json", 7, &[]);
 
     for (first, candidate, granted, error) in [
         (
@@ -235,12 +279,12 @@ fn edits_repaint_one_retained_text_node_and_rejections_preserve_it() {
         (7, off.as_slice(), false, BuiReloadError::PermissionDenied),
     ] {
         assert_eq!(
-            update(&mut session, &mut ui, node, 2, candidate, granted),
+            update(&mut session, &mut ui, [node], 2, candidate, granted),
             Err(error)
         );
         assert_eq!(session.snapshot().generation, 2);
         assert_eq!(session.snapshot().bytes, on);
-        assert!(pair(dir, &mut ui, node, first, b"On", "new.json") == new);
+        assert!(pair(dir, &mut ui, &[(node, b"On")], first, "new.json") == new);
     }
     assert!(!dir.join("unused").exists());
 }
@@ -277,4 +321,116 @@ fn narrow_application_contract_is_checked_before_commit() {
         text(session.snapshot().bytes),
         Some("abcdefghijklmnopqrstuvwxyz中文")
     );
+}
+
+#[test]
+fn two_retained_text_rows_commit_together_and_match_whole_tree() {
+    let root = std::env::temp_dir().join(format!("berry-bui-tree-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let temp = Temp(root);
+    let dir = &temp.0;
+    // Literal expectations, not derived from the source, UI, P0 or CLI output.
+    for (file, top, w1, bottom, w2) in [
+        ("a.json", "Off", 24, "Low", 24),
+        ("b.json", "On", 16, "Low", 24),
+        ("c.json", "On", 16, "High", 32),
+        ("d.json", "Idle", 32, "Mid", 24),
+    ] {
+        let gold = json!({"v":1,"t":"semantic_tree","schema":"berry.semantic-tree.v1",
+        "source":"offline-file","mode":"whole-tree","roots":[1],"missing_parents":[],
+        "nodes":[
+            {"node_id":1,"parent_id":0,"children":[2,3],"x":0,"y":0,"w":256,"h":32,
+             "role":6,"actions":2,"state":1,"label":"Panel"},
+            {"node_id":2,"parent_id":1,"children":[],"x":0,"y":0,"w":w1,"h":16,
+             "role":2,"actions":2,"state":1,"label":top},
+            {"node_id":3,"parent_id":1,"children":[],"x":0,"y":16,"w":w2,"h":16,
+             "role":2,"actions":2,"state":1,"label":bottom}
+        ]});
+        fs::write(dir.join(file), serde_json::to_vec(&gold).unwrap()).unwrap();
+    }
+    let (mut active, mut staging) = ([0; 128], [0; 128]);
+    let mut session = BuiReloadSession::new_empty(&mut active, &mut staging);
+    let mut ui = Ui::<4>::new(256, 32);
+    let root = ui.root();
+    let panel = ui
+        .add(
+            root,
+            ViewSpec {
+                kind: ViewKind::Col,
+                key: 1,
+                props: Props::Col(ColProps {
+                    gap: 0,
+                    w: Some(256),
+                    h: Some(32),
+                    cross: CrossAlign::Start,
+                }),
+            },
+        )
+        .unwrap();
+    ui.set_a11y(panel, A11Y_ROLE_DOCUMENT, b"Panel").unwrap();
+    let nodes = [add_text(&mut ui, panel, 2), add_text(&mut ui, panel, 3)];
+    let compile = |top: &str, bottom: &str| {
+        pack(
+            dir,
+            &format!(
+                "[[node]]\nkind='text'\nlabel='{top}'\n[[node]]\nkind='text'\nlabel='{bottom}'\n"
+            ),
+        )
+    };
+    let mut previous: Option<(Sample, &str)> = None;
+    for (generation, top, bottom, gold, changed) in [
+        (0, "Off", "Low", "a.json", [true, true]),
+        (1, "On", "Low", "b.json", [true, false]),
+        (2, "On", "High", "c.json", [false, true]),
+        (3, "Idle", "Mid", "d.json", [true, true]),
+    ] {
+        let blob = compile(top, bottom);
+        let receipt = update(&mut session, &mut ui, nodes, generation, &blob, true).unwrap();
+        assert!(receipt.changed && receipt.generation == generation + 1);
+        assert_eq!(session.snapshot().bytes, blob);
+        let first = generation * 2 + 1;
+        let rows = [(nodes[0], top.as_bytes()), (nodes[1], bottom.as_bytes())];
+        let current = pair(dir, &mut ui, &rows, first, gold);
+        if let Some((old, stale)) = previous {
+            for (i, dirty) in changed.into_iter().enumerate() {
+                let range = i * ROW_BYTES..(i + 1) * ROW_BYTES;
+                assert_eq!(old.0[range.clone()] != current.0[range], dirty, "row {i}");
+            }
+            assert_ne!(old.1, current.1);
+            stable(dir, first, stale, 7, WHOLE);
+        }
+        previous = Some((current, gold));
+    }
+    let (last, gold) = previous.unwrap();
+    let committed = session.snapshot().bytes.to_vec();
+    let next = compile("Busy", "Max");
+    let mut invalid = next.clone();
+    *invalid.last_mut().unwrap() = 0xff; // intact TLV, invalid second label
+    for (first, candidate, granted, error) in [
+        (
+            9,
+            &next[..next.len() - 1],
+            true,
+            BuiReloadError::RouteDenied(ReloadDenyReason::InvalidBuiTlv),
+        ),
+        (11, invalid.as_slice(), true, BuiReloadError::AppRejected),
+        (13, next.as_slice(), false, BuiReloadError::PermissionDenied),
+    ] {
+        assert_eq!(
+            update(&mut session, &mut ui, nodes, 4, candidate, granted),
+            Err(error)
+        );
+        assert_eq!(session.snapshot().generation, 4);
+        assert_eq!(session.snapshot().bytes, committed);
+        assert!(
+            pair(
+                dir,
+                &mut ui,
+                &[(nodes[0], b"Idle"), (nodes[1], b"Mid")],
+                first,
+                gold
+            ) == last
+        );
+    }
+    assert!(!dir.join("unused").exists());
 }
