@@ -36,6 +36,7 @@
 #![deny(static_mut_refs)]
 
 pub mod x86_efi_note;
+pub mod x86_image;
 pub mod x86_tls;
 
 /// 页大小（vmar_map 映射基址/长度粒度，与内核 PAGE_SIZE 同值）。
