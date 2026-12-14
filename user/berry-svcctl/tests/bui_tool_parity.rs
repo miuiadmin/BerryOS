@@ -204,12 +204,30 @@ fn actual_bui_tool_packs_twice_into_one_session_and_rejections_keep_old_snapshot
     );
     unchanged(&session);
 
-    // pack 失败不覆盖上一次成功产物；会话仍然观察到旧字节与旧代。
-    fs::write(&source, "[[node]]\nkind='forbidden'\nlabel='bad'\n").unwrap();
-    let failed_pack = call_tool(&["pack", source_path, "-o", payload_path]);
-    assert!(!failed_pack.status.success(), "invalid kind must fail pack");
-    assert_eq!(fs::read(&payload).unwrap(), second);
-    unchanged(&session);
+    // Compiler errors are not revisions: neither overwrite the last good file nor
+    // publish a fresh output. Check the real CLI status and diagnostic location.
+    let fresh = fixture.0.join("missing.bui");
+    for (text, reason) in [
+        ("[[node]]\nkind='forbidden'", "kind"),
+        ("action='go'\n[[node]]\nkind='root'", "top-level field 'action'"),
+        ("[[node]]\nkind='root'\n[[node]]\nkind='button'\nsemantic_id='save'", "node[2] unknown field 'semantic_id'"),
+        ("[[node]]\nkind='button'\naction='go'", "node[1] unknown field 'action'"),
+        ("[[node]]\nkind='text'\nlable='typo'", "node[1] unknown field 'lable'"),
+        ("[[node]]\nkind='button'\n[node.event]\nname='go'", "node[1] unknown field 'event'"),
+        ("[[node]]\nkind=", "mkbui: FAIL:"),
+    ] {
+        fs::write(&source, text).unwrap();
+        for dst in [payload_path, fresh.to_str().unwrap()] {
+            let failed = call_tool(&["pack", source_path, "-o", dst]);
+            let err = String::from_utf8_lossy(&failed.stderr);
+            assert_eq!(failed.status.code(), Some(1), "{text}: {err}");
+            assert!(err.contains(reason) && !err.contains("Traceback"), "{err}");
+            assert!(failed.stdout.is_empty());
+            assert!(!fresh.exists());
+            assert_eq!(fs::read(&payload).unwrap(), second);
+            unchanged(&session);
+        }
+    }
 
     // 有效但超出两个固定缓冲预算的第三份 pack 也不改会话。
     fs::write(

@@ -90,15 +90,46 @@ pub(super) fn put(byte: u8) {
         return;
     };
     let columns = (window.width / 8) as usize;
-    let cursor = CURSOR.load(Relaxed);
-    let (x, y) = (cursor % columns, cursor / columns);
-    if y >= (window.height / 16) as usize {
+    let mut cursor = CURSOR.load(Relaxed);
+    if byte == 12 {
+        for y in 0..window.height {
+            for x in 0..window.width {
+                window.pixel(x, y, 0);
+            }
+        }
+        CURSOR.store(0, Relaxed);
         return;
     }
+    if byte == 8 {
+        CURSOR.store(cursor.saturating_sub(1), Relaxed);
+        return;
+    }
+    if byte == b'\n' && cursor < columns * (window.height / 16) as usize {
+        cursor += columns - cursor % columns;
+    }
+    let rows = (window.height / 16) as usize;
+    if cursor >= rows * columns {
+        // Copy top-down by complete aligned pixels. The stride padding belongs
+        // to the firmware and must not be touched or used as console storage.
+        let end = (rows * 16) as u64;
+        for y in 0..end {
+            for x in 0..columns as u64 * 8 {
+                let color = if y + 16 < end {
+                    let src = window.base + ((y + 16) * window.stride + x) * 4;
+                    unsafe { core::ptr::read_volatile(src as *const u32) }
+                } else {
+                    0
+                };
+                window.pixel(x, y, color);
+            }
+        }
+        cursor -= columns;
+    }
+    CURSOR.store(cursor, Relaxed);
     if byte == b'\n' {
-        CURSOR.store((y + 1) * columns, Relaxed);
         return;
     }
+    let (x, y) = (cursor % columns, cursor / columns);
     if let Some(glyph) = berry_fbcon::font::glyph(byte) {
         for (row, bits) in glyph.iter().enumerate() {
             for col in 0..8 {

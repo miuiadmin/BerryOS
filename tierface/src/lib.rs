@@ -170,7 +170,7 @@ pub enum PowerTier {
 pub enum ScreenTier {
     /// 无显示输出（`server-headless`）。
     S0Headless = 0,
-    /// `< 320vp` 或 `shell_kind == Watch`（独立 `watch-shell`）。
+    /// 仅 `shell_kind == Watch`（独立 `watch-shell`）。
     S1MicroWearable = 1,
     /// 非穿戴外壳且 `< 600vp`（手机竖屏 / 折叠外屏 / 窄分屏）。
     S2CompactHandheld = 2,
@@ -294,7 +294,7 @@ pub enum WindowMode {
 pub enum BreakpointClass {
     /// 无显示输出。
     Headless = 0,
-    /// 穿戴外壳或 `< 320vp`。
+    /// 仅显式穿戴外壳。
     Watch = 1,
     /// 非穿戴且 `< 600vp`。
     Compact = 2,
@@ -795,11 +795,6 @@ const fn min_gpu(a: GpuTier, b: GpuTier) -> GpuTier {
 }
 
 #[inline]
-const fn min_screen(a: ScreenTier, b: ScreenTier) -> ScreenTier {
-    if (a as u8) < (b as u8) { a } else { b }
-}
-
-#[inline]
 const fn min_effects(a: EffectsTier, b: EffectsTier) -> EffectsTier {
     if (a as u8) < (b as u8) { a } else { b }
 }
@@ -870,20 +865,15 @@ const fn classify_memory(ram_mib: u32) -> MemoryTier {
 
 #[inline]
 const fn classify_screen(caps: &HardwareCaps) -> ScreenTier {
-    if !caps.has_display || caps.primary_width_vp == 0 {
-        return ScreenTier::S0Headless;
-    }
     let shell = ShellKind::from_u8(caps.shell_kind);
-    if matches!(shell, ShellKind::Watch) || caps.primary_width_vp < 320 {
-        ScreenTier::S1MicroWearable
-    } else if caps.primary_width_vp < 600 {
-        ScreenTier::S2CompactHandheld
-    } else if caps.primary_width_vp < 840 {
-        ScreenTier::S3MediumTablet
-    } else if matches!(shell, ShellKind::Tablet) {
-        ScreenTier::S3MediumTablet
-    } else {
-        ScreenTier::S4LargeDesktop
+    match classify_breakpoint(shell, caps.primary_width_vp, caps.has_display) {
+        BreakpointClass::Headless => ScreenTier::S0Headless,
+        BreakpointClass::Watch => ScreenTier::S1MicroWearable,
+        BreakpointClass::Compact => ScreenTier::S2CompactHandheld,
+        BreakpointClass::Medium => ScreenTier::S3MediumTablet,
+        // 平板宽窗可用 Expanded 布局，硬件画像仍走平板策略。
+        BreakpointClass::Expanded if matches!(shell, ShellKind::Tablet) => ScreenTier::S3MediumTablet,
+        BreakpointClass::Expanded => ScreenTier::S4LargeDesktop,
     }
 }
 
@@ -972,7 +962,7 @@ pub const fn classify_breakpoint(
 ) -> BreakpointClass {
     if !has_display || window_width_vp == 0 {
         BreakpointClass::Headless
-    } else if matches!(shell, ShellKind::Watch) || window_width_vp < 320 {
+    } else if matches!(shell, ShellKind::Watch) {
         BreakpointClass::Watch
     } else if window_width_vp < 600 {
         BreakpointClass::Compact
@@ -1099,13 +1089,8 @@ pub const fn apply_runtime_pressure(
     };
     let memory = min_mem(base.memory, mem_cap);
 
-    // 3. 屏幕档位单调收缩（Power Reserve 压至穿戴极简档，其余保持 <= base.screen）
-    let screen_cap = if in_power_reserve {
-        ScreenTier::S1MicroWearable
-    } else {
-        ScreenTier::S4LargeDesktop
-    };
-    let screen = min_screen(base.screen, screen_cap);
+    // 3. 压力只收紧资源预算，不把非穿戴外壳投影为 Watch。
+    let screen = base.screen;
 
     // 4. GPU 档位单调收缩（无头恒 G0；50ms TDR 回落钳至 <= G1SwRaster）
     let gpu_cap = if matches!(screen, ScreenTier::S0Headless) {
@@ -1295,6 +1280,8 @@ pub const fn derive_policies(
         || matches!(eff.screen, ScreenTier::S1MicroWearable);
     let in_power_reserve =
         pressure.power_reserve || (is_watch && battery_pct <= POWER_RESERVE_PCT_WATCH);
+    // 有屏保底沿用严格预算，但不以此推断外壳。
+    let reserve_display = in_power_reserve && !matches!(eff.screen, ScreenTier::S0Headless);
     let screen_off = pressure.power_mode >= POWER_MODE_OFF;
     let on_battery = !pressure.on_ac_power && !matches!(eff.power, PowerTier::P0MainsServer);
 
@@ -1325,6 +1312,7 @@ pub const fn derive_policies(
             || in_power_reserve,
         aggressive_deep_idle: matches!(eff.cpu, CpuSchedTier::C1EfficiencySmall)
             || is_watch
+            || reserve_display
             || (on_battery && (screen_off || battery_pct <= LOW_BATTERY_PCT_MOBILE)),
         prefer_tail_latency_guard: matches!(eff.cpu, CpuSchedTier::C4ServerManycore),
         _pad: 0,
@@ -1459,7 +1447,7 @@ pub const fn derive_policies(
     };
 
     // ---- 4. 电源与温控策略 ----
-    let skin_temp_limit_mc = if is_watch {
+    let skin_temp_limit_mc = if is_watch || reserve_display {
         WATCH_SKIN_TEMP_LIMIT_MC
     } else {
         GENERAL_SKIN_TEMP_LIMIT_MC
@@ -1501,6 +1489,7 @@ pub const fn derive_policies(
     };
 
     // ---- 5. 屏幕与窗口策略 ----
+    // 档位只给出默认壳与断点，TierProfile 不携带原始壳或实时窗口宽度。
     let (shell, window_mode, breakpoint, max_windows, free_range_vrr, aod_supported) =
         match eff.screen {
             ScreenTier::S0Headless => (
@@ -1560,7 +1549,7 @@ pub const fn derive_policies(
         breakpoint,
         max_refresh_hz: eff.max_refresh_hz,
         min_refresh_hz,
-        max_windows,
+        max_windows: if reserve_display { 1 } else { max_windows },
         free_range_vrr,
         aod_supported,
         forbid_phone_55pt_mask: !matches!(
@@ -2003,26 +1992,59 @@ mod tests {
     #[test]
     fn screen_width_and_breakpoint_boundaries() {
         let mut c = caps_flagship_pc();
-        c.shell_kind = ShellKind::Desktop as u8;
         let cases = [
             (0u32, ScreenTier::S0Headless, BreakpointClass::Headless),
-            (319, ScreenTier::S1MicroWearable, BreakpointClass::Watch),
+            (1, ScreenTier::S2CompactHandheld, BreakpointClass::Compact),
+            (319, ScreenTier::S2CompactHandheld, BreakpointClass::Compact),
             (320, ScreenTier::S2CompactHandheld, BreakpointClass::Compact),
             (599, ScreenTier::S2CompactHandheld, BreakpointClass::Compact),
             (600, ScreenTier::S3MediumTablet, BreakpointClass::Medium),
             (839, ScreenTier::S3MediumTablet, BreakpointClass::Medium),
             (840, ScreenTier::S4LargeDesktop, BreakpointClass::Expanded),
         ];
-        for (w, want_screen, want_bp) in cases {
-            c.primary_width_vp = w;
-            assert_eq!(classify(&c).screen, want_screen, "width={w}");
-            assert_eq!(classify_breakpoint(ShellKind::Desktop, w, true), want_bp, "bp width={w}");
+        for shell in [ShellKind::Phone, ShellKind::Tablet, ShellKind::Desktop, ShellKind::Watch] {
+            c.shell_kind = shell as u8;
+            for (w, tier, bp) in cases {
+                c.primary_width_vp = w;
+                let (want_screen, want_bp) = match (shell, w) {
+                    (ShellKind::Watch, 1..) => (ScreenTier::S1MicroWearable, BreakpointClass::Watch),
+                    (ShellKind::Tablet, 840..) => (ScreenTier::S3MediumTablet, BreakpointClass::Expanded),
+                    _ => (tier, bp),
+                };
+                assert_eq!(classify(&c).screen, want_screen, "{shell:?} {w}vp");
+                assert_eq!(classify_breakpoint(shell, w, true), want_bp, "{shell:?} {w}vp");
+                assert_eq!(classify_breakpoint(shell, w, false), BreakpointClass::Headless);
+                assert_eq!(classify(&HardwareCaps { has_display: false, ..c }).screen, ScreenTier::S0Headless);
+            }
         }
-        // Watch 外壳即使逻辑宽 >= 320vp 仍强制锁定 S1MicroWearable 与 Watch 断点
-        c.shell_kind = ShellKind::Watch as u8;
-        c.primary_width_vp = 400;
-        assert_eq!(classify(&c).screen, ScreenTier::S1MicroWearable);
-        assert_eq!(classify_breakpoint(ShellKind::Watch, 400, true), BreakpointClass::Watch);
+    }
+
+    #[test]
+    fn reserve_caps_resources_without_switching_shell() {
+        let mut reserve = RuntimePressure::nominal();
+        reserve.power_reserve = true;
+        let mut narrow = caps_flagship_pc();
+        narrow.primary_width_vp = 319;
+        for caps in [caps_server_headless(), caps_watch(), caps_sd660_phone(), caps_tablet(), caps_flagship_pc(), narrow] {
+            let base = classify(&caps);
+            let normal = derive_policies(base, &RuntimePressure::nominal());
+            let pol = derive_policies(base, &reserve);
+            assert_eq!(pol.profile.screen, base.screen);
+            assert_eq!(pol.screen.shell, normal.screen.shell);
+            assert_eq!(pol.screen.breakpoint, normal.screen.breakpoint);
+            assert_eq!(pol.screen.window_mode, normal.screen.window_mode);
+            assert_eq!(pol.screen.shell == ShellKind::Watch, caps.shell_kind == ShellKind::Watch as u8);
+            assert_eq!(pol.screen.max_windows, if caps.has_display { 1 } else { 0 });
+            assert_eq!(pol.profile.effects, EffectsTier::E0None);
+            assert!(pol.screen.max_refresh_hz <= 30);
+            assert_eq!(pol.mem.max_cached_apps, 0);
+            assert_eq!(pol.mem.texture_cache_limit_kib, 0);
+            assert!(pol.mem.shell_heap_limit_kib <= WATCH_SHELL_HEAP_LIMIT_KIB);
+            if caps.has_display {
+                assert!(pol.power.skin_temp_limit_mc <= WATCH_SKIN_TEMP_LIMIT_MC);
+                assert!(pol.sched.aggressive_deep_idle);
+            }
+        }
     }
 
     #[test]
