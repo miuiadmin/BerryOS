@@ -190,6 +190,23 @@ berry semantic-snapshot --input regions.p0 --expect regions.expected.json --json
 
 `--expect` 比较完整 `berry.semantic-snapshot.v1` 对象，忽略 JSON 排版和对象键顺序，保留区域数组顺序及字段值。缺失或非普通夹具文件返回 6；非法 JSON、超过 1 MiB 或报告不一致返回 7。失败只输出错误，不输出部分成功结果。
 
+### 离线语义树投影
+
+```sh
+berry semantic-tree --input regions.p0 --json
+berry semantic-tree --input regions.p0 --whole-tree --expect tree.expected.json --json
+```
+
+输入与 `semantic-snapshot` 完全同源：同一个普通文件、同样的连续 52 字节 P0 记录串、同样的 64 KiB 上限与完整解码（残片、坏记录、自父在共享解码层即被拒绝，返回 7；文件错误返回 6）。命令把记录投影为单行 `berry.semantic-tree.v1` JSON（`source` 恒为 `offline-file`），输出为**平铺结构**，不做递归嵌套：
+
+- 每个节点一项，含 `node_id`、`parent_id`、几何（`x`/`y`/`w`/`h`）、`role`、`actions`、`state`、完整 UTF-8 `label` 与 `children`（按输入顺序的子节点 ID 列表）。父子关系即逐节点 `parent_id` + `children`，报告深度恒定。
+- `parent_id: 0` 是根；P0 允许多根，`roots` 按输入顺序列出。P0 的 `parent_id` 是 BerryUI 保留树的父容器 ID，而父容器未必带语义记录，因此现有快照常含**外部父引用**（指向不在本快照内的节点）。默认模式显式保留这些引用、不伪造父节点，并把去重后的父 ID 按首次出现顺序列入 `missing_parents`。
+- `--whole-tree` 断言输入是完整树：任何非零 `parent_id` 解析不到输入内节点即返回 7。多根仍然合法（P0 不要求单根），`mode` 字段记录 `partial` 或 `whole-tree`。
+- 重复节点 ID 与父指针循环在两种模式都返回 7；自父记录在共享 P0 解码层已被拒绝。投影是有界迭代式的：父链检查逐记录只走一遍，不递归、不深嵌套，输入至多 1260 条记录。
+- `--expect` 比较完整 `berry.semantic-tree.v1` 对象，忽略 JSON 排版和对象键顺序，保留数组顺序及字段值。缺失或非普通夹具文件返回 6；非法 JSON、超过 1 MiB 或报告不一致返回 7。失败只输出错误，不输出部分成功结果。
+
+与 `semantic-snapshot`/`semantic-tap` 一样，这个命令离线只读：不接触设备、不唤醒会话、不查询当前帧、不执行记录中的动作，报告也不构成客机回执。
+
 ### 连续语义帧断言
 
 ```sh

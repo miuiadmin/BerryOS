@@ -14,7 +14,7 @@ use berry::commands::{
     ScreenshotArgs, ShellArgs, ShotArgs,
 };
 use berry::error::{BerryError, Result};
-use berry::{semantic_snapshot, semantic_tap};
+use berry::{semantic_snapshot, semantic_tap, semantic_tree};
 
 mod semantic_fixture;
 
@@ -72,6 +72,18 @@ enum Cmd {
         /// File containing consecutive 52-byte P0 region records.
         #[arg(long)]
         input: PathBuf,
+        /// Compare the complete result to an explicit offline JSON fixture.
+        #[arg(long)]
+        expect: Option<PathBuf>,
+    },
+    /// Project offline P0 records into a deterministic semantic forest report.
+    SemanticTree {
+        /// File containing consecutive 52-byte P0 region records.
+        #[arg(long)]
+        input: PathBuf,
+        /// Require every nonzero parent_id to resolve to a node in this input.
+        #[arg(long)]
+        whole_tree: bool,
         /// Compare the complete result to an explicit offline JSON fixture.
         #[arg(long)]
         expect: Option<PathBuf>,
@@ -829,6 +841,11 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::SemanticSnapshot { input, expect }) => {
             semantic_snapshot::run(&input, expect.as_deref(), cli.json)
         }
+        Some(Cmd::SemanticTree {
+            input,
+            whole_tree,
+            expect,
+        }) => semantic_tree::run(&input, whole_tree, expect.as_deref(), cli.json),
         Some(Cmd::SemanticStable { frame, expect }) => {
             semantic_snapshot::stable(&frame, &expect, cli.json)
         }
