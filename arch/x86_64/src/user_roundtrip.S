@@ -45,9 +45,18 @@ user_prog_start:
     jne 2f
     xorl %ebx, %ebx
 1:  movq %rbx, %rdi
+    # On the last ping, 3*x+7 wraps to -1. It is data, not a resume flag.
+    cmpq $127, %rbx
+    jne .Lping
+    movabsq $0xaaaaaaaaaaaaaaa8, %rdi
+.Lping:
     movq $1, %rax
     syscall
     leaq 7(%rbx,%rbx,2), %rsi
+    cmpq $127, %rbx
+    jne .Lcheck_ping
+    movq $-1, %rsi
+.Lcheck_ping:
     cmpq %rsi, %rax
     jne 2f
     incq %rbx
@@ -57,6 +66,19 @@ user_prog_start:
     syscall
     testq %rax, %rax
     jne .Ldone
+    # Raw process_exit and tagged handle_close must not alias legacy calls.
+    movl $0x33, %eax
+    syscall
+    cmpq $-95, %rax
+    jne 2f
+    movl $0x21520001, %eax
+    syscall
+    cmpq $-95, %rax
+    jne 2f
+    movl $2, %eax                # legacy DONE cannot terminate a fixed EFI session
+    syscall
+    cmpq $-95, %rax
+    jne 2f
     # Verify the kernel-delivered frame in CPL3 before the first stack write.
     testq $15, %rsp
     jne 2f
@@ -189,7 +211,9 @@ user_prog_start:
     leaq .Lbye(%rip), %r12
     leaq .Lbye_end(%rip), %r13
     call .Lprint
-    jmp .Ldone
+    movl $-37, %edi
+    call __berry_x86_process_exit
+    ud2
 .Lhelp_line:
     leaq .Lhelp(%rip), %r12
     leaq .Lhelp_end(%rip), %r13

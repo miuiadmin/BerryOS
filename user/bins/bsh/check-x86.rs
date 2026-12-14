@@ -37,9 +37,28 @@ fn main() {
         asm.contains("%fs:0x0") && asm.contains("%fs:-"),
         "expected Variant II TLS"
     );
-    assert!(!asm
-        .split_whitespace()
-        .any(|s| matches!(s, "syscall" | "sysenter")));
+    let guest_exit = match args.next() {
+        None => false,
+        Some(arg) => {
+            assert_eq!(arg, "--guest-exit");
+            assert!(args.next().is_none());
+            true
+        }
+    };
+    if let Some(addr) = check_traps(&asm, &map, guest_exit) {
+        let seg = plan
+            .segments()
+            .iter()
+            .find(|seg| {
+                seg.flags == 5
+                    && seg.vaddr <= addr
+                    && addr + EXIT_STUB.len() as u64 <= seg.vaddr + seg.filesz
+            })
+            .expect("exit outside RX");
+        let off = (seg.file_off + (addr - seg.vaddr)) as usize;
+        check_bytes(&bytes[off..off + EXIT_STUB.len()]);
+        println!("bsh tagged process_exit: sole syscall at {:#x}", addr + 5);
+    }
 
     // Variant II TLS 单页装载（非实靴：宿主内存里的目标页——不装 FS、
     // 不建进程页表、不映射、不启动客机；真实安装 = 装载方后续义务）。
@@ -135,4 +154,98 @@ fn main() {
     );
     println!("bsh static ELF: {tls:?}");
     println!("bsh TLS page: fs_base={fs_base:#x} max_fs_neg=-0x{max_neg:x}");
+}
+
+// Independent artifact expectation: mov $0x21520033,%eax; syscall; ud2.
+const EXIT_STUB: [u8; 9] = [0xb8, 0x33, 0x00, 0x52, 0x21, 0x0f, 0x05, 0x0f, 0x0b];
+
+fn check_bytes(code: &[u8]) {
+    assert_eq!(code, &EXIT_STUB, "unexpected exit instructions");
+}
+
+fn check_traps(asm: &str, map: &str, guest_exit: bool) -> Option<u64> {
+    let entries: Vec<_> = asm
+        .lines()
+        .filter(|line| {
+            line.split_whitespace()
+                .any(|token| matches!(token, "syscall" | "sysenter"))
+        })
+        .collect();
+    assert_eq!(
+        entries.len(),
+        usize::from(guest_exit),
+        "unexpected traps: {entries:?}"
+    );
+    if !guest_exit {
+        return None;
+    }
+    // LLD map retains the symbol address and input section even when stripped.
+    let mut symbols = map
+        .lines()
+        .filter(|l| l.split_whitespace().last() == Some("__berry_x86_process_exit"));
+    let row = symbols.next().expect("missing exit trampoline");
+    assert!(symbols.next().is_none());
+    let addr = u64::from_str_radix(row.split_whitespace().next().unwrap(), 16).unwrap();
+    assert!(
+        map.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next().and_then(|s| u64::from_str_radix(s, 16).ok()) == Some(addr)
+                && fields.nth(1) == Some("9")
+                && line.ends_with(":(.text.berry_x86_exit)")
+        }),
+        "wrong input section or extent"
+    );
+    let ip = u64::from_str_radix(entries[0].split_once(':').unwrap().0.trim(), 16).unwrap();
+    assert_eq!(ip, addr + 5, "trap outside the exit trampoline");
+    // Reject a retained but unreferenced stub. Only accept a direct branch to
+    // the instruction loading the wire word, never one to the syscall itself.
+    let target = format!("0x{addr:x}");
+    assert!(
+        asm.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.any(|v| matches!(v, "callq" | "jmpq" | "call" | "jmp"))
+                && fields.next() == Some(target.as_str())
+        }),
+        "no direct branch to exit stub"
+    );
+    Some(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const MAP: &str =
+        "2000 2000 9 1 sys.o:(.text.berry_x86_exit)\n2000 2000 9 1 __berry_x86_process_exit";
+    const ASM: &str = "1000: e8 fb 0f 00 00 callq 0x2000\n2005: 0f 05 syscall";
+
+    #[test]
+    fn only_opt_in_direct_entry_passes() {
+        assert_eq!(check_traps("", "", false), None);
+        assert_eq!(check_traps(ASM, MAP, true), Some(0x2000));
+        assert!(std::panic::catch_unwind(|| check_traps(ASM, MAP, false)).is_err());
+        for bad in [
+            ASM.replace("0x2000", "0x2005"),
+            ASM.replace("callq", "nop"),
+            ASM.replace("2005:", "2006:"),
+            format!("{ASM}\n2010: 0f 34 sysenter"),
+        ] {
+            assert!(std::panic::catch_unwind(|| check_traps(&bad, MAP, true)).is_err());
+        }
+        for bad in [
+            MAP.replace("9 1 sys", "8 1 sys"),
+            MAP.replace(".text.", ".data."),
+        ] {
+            assert!(std::panic::catch_unwind(|| check_traps(ASM, &bad, true)).is_err());
+        }
+    }
+
+    #[test]
+    fn every_stub_byte_matters() {
+        check_bytes(&EXIT_STUB);
+        for i in 0..EXIT_STUB.len() {
+            let mut bad = EXIT_STUB;
+            bad[i] ^= 1;
+            assert!(std::panic::catch_unwind(|| check_bytes(&bad)).is_err());
+        }
+    }
 }

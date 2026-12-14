@@ -9,7 +9,8 @@
 //! The raw layer never panics and never allocates; higher-level runtime
 //! lives in berry-libc.
 //!
-//! Builds for **aarch64 targets only**; useful only on BerryOS or its
+//! Production bindings are AArch64. The x86-guest-exit experiment is cross-link only;
+//! not a Linux ABI. Useful only on BerryOS or its
 //! QEMU image. Status: experimental (0.1.0) — the API moves with the
 //! kernel ABI. Repo docs are mostly zh-CN.
 //!
@@ -33,6 +34,24 @@
 
 #![no_std]
 #![allow(clippy::missing_safety_doc)] // FFI 边界：指针语义在 ABI 文档成文
+
+#[cfg(all(feature = "x86-guest-exit", target_arch = "x86_64", target_env = "musl"))]
+mod x86_wire;
+#[cfg(all(feature = "x86-guest-exit", target_arch = "x86_64", target_env = "musl"))]
+mod x86_guest {
+    use super::{nr, x86_wire};
+    const _: () = assert!(x86_wire::PROCESS_EXIT == x86_wire::TAG | nr::PROCESS_EXIT as u32);
+    core::arch::global_asm!(
+        ".pushsection .text.berry_x86_exit,\"ax\",@progbits",
+        include_str!("x86_exit.S"),
+        ".popsection",
+        exit_word = const x86_wire::PROCESS_EXIT,
+        options(att_syntax),
+    );
+    extern "C" {
+        pub(super) fn __berry_x86_process_exit(code: i32) -> !;
+    }
+}
 
 // —— 基础类型（§8.4；宽度属 G2 冻结面：handle u32 / rights u64 / status i32 / time u64）——
 
@@ -201,6 +220,10 @@ unsafe fn sys(
     a5: usize,
     a6: usize,
 ) -> Status {
+    #[cfg(all(feature = "x86-guest-exit", target_arch = "x86_64", target_env = "musl"))]
+    if n == nr::PROCESS_EXIT {
+        unsafe { x86_guest::__berry_x86_process_exit(a1 as i32) }
+    }
     #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
     unsafe {
         __berry_svc_trampoline(n, a1, a2, a3, a4, a5, a6)

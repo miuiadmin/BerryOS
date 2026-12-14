@@ -2,9 +2,16 @@
 #![cfg_attr(not(test), no_std)]
 
 #[cfg(not(test))]
+#[path = "../../../user/berry-sys/src/x86_wire.rs"]
+mod x86_wire;
+
+#[cfg(not(test))]
 core::arch::global_asm!(
     include_str!("probe_abi.S"),
     include_str!("user_roundtrip.S"),
+    include_str!("../../../user/berry-sys/src/x86_exit.S"),
+    ".balign 16, 0",
+    exit_word = const x86_wire::PROCESS_EXIT,
     check = sym probe_check,
     options(att_syntax),
 );

@@ -20,6 +20,10 @@ categories = ["api-bindings", "no-std", "os"]
 [package.metadata.docs.rs]
 targets = ["aarch64-unknown-none", "aarch64-unknown-linux-musl"]
 
+[features]
+# Non-shipping cross-link only. No host/default syscall backend.
+x86-guest-exit = []
+
 [dependencies]
 # W3-Q106：vDSO 页布局/换算单源（berry_clock_read MONOTONIC fast path
 # 消费；内核侧 kernel/src/vdso.rs 同源建页——「不长第二套」）。
