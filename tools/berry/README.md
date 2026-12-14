@@ -211,7 +211,11 @@ berry semantic-tree --input regions.p0 --whole-tree --expect tree.expected.json 
 
 ```sh
 berry semantic-stable --frame a.frame --frame b.frame --expect regions.expected.json --json
+berry semantic-stable --tree --frame a.frame --frame b.frame --expect partial.expected.json --json
+berry semantic-stable --tree --whole-tree --frame a.frame --frame b.frame --expect whole.expected.json --json
 ```
+
+默认逐帧比较完整 `berry.semantic-snapshot.v1`。`--tree` 改用上节 `semantic-tree` 的完整 `berry.semantic-tree.v1` 金样（`mode: partial`，显式保留外部父引用）；再加 `--whole-tree` 则要求 `mode: whole-tree`，逐帧拒绝缺父，多根仍合法。`--whole-tree` 必须与 `--tree` 同用。两种树模式都拒绝重复 ID 和父循环，比较包括节点、子列表、根和缺失父列表的顺序。金样独立编写，至多 1 MiB，整批只读一次。三种用法均只读离线文件，不唤醒会话，成功报告仍为 `berry.semantic-stable.v1`。
 
 传入同一次运行的 2–32 个**连续**呈现样本。每个样本为 `struct.pack("<Q", presented_id) + p0_bytes`；帧号从正数开始，P0 载荷非空且至多 64 KiB。所有样本都要与独立金样完整匹配；缺帧、倒序、重复或中途改变均返回 7，文件错误返回 6。成功结果中的 `guest_confirmed: false` 表明这是离线验证，不是客机认证或输入操作。不要用循环计数器代替呈现序号。
 

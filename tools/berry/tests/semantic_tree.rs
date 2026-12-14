@@ -328,6 +328,143 @@ fn expectation_compares_the_complete_tree_report() {
     ));
 }
 
+fn frame(dir: &Path, id: u64, bytes: &[u8]) {
+    fs::write(
+        dir.join(id.to_string()),
+        [&id.to_le_bytes()[..], bytes].concat(),
+    )
+    .unwrap();
+}
+
+fn stable(dir: &Path, flags: &[&str], ids: impl IntoIterator<Item = u64>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_berry"));
+    cmd.current_dir(dir)
+        .env("BERRY_HOME", dir.join("unused"))
+        .args(["semantic-stable", "--json", "--expect", "gold.json"])
+        .args(flags);
+    for id in ids {
+        cmd.arg("--frame").arg(id.to_string());
+    }
+    let out = cmd.output().unwrap();
+    assert!(!dir.join("unused").exists());
+    out
+}
+
+#[test]
+fn stable_tree_checks_every_sample_against_an_independent_forest() {
+    let t = temp("stable");
+    let dir = &t.0;
+    let flags = ["--tree", "--whole-tree"];
+    let records = [
+        region(2, 12, "开始"),
+        region(9, 0, "表盘"),
+        region(12, 0, "副根"),
+    ];
+    let mut gold = json!({
+        "v": 1, "t": "semantic_tree", "schema": "berry.semantic-tree.v1",
+        "source": "offline-file", "mode": "whole-tree",
+        "nodes": [node_json(2, 12, "开始", &[]), node_json(9, 0, "表盘", &[]),
+                  node_json(12, 0, "副根", &[2])],
+        "roots": [9, 12], "missing_parents": [],
+    });
+    let save =
+        |g: &Value| fs::write(dir.join("gold.json"), serde_json::to_vec(g).unwrap()).unwrap();
+    for id in 8..=10 {
+        frame(dir, id, &wire(&records));
+    }
+    fail(&stable(dir, &flags, 8..=10), 6);
+    save(&gold);
+    assert_eq!(
+        ok(&stable(dir, &flags, 8..=10)),
+        json!({
+            "v": 1, "t": "semantic_stable", "schema": "berry.semantic-stable.v1",
+            "source": "offline-file", "status": "stable", "frame_ids": [8,9,10],
+            "frames": 3, "guest_confirmed": false
+        })
+    );
+    assert_eq!(
+        stable(dir, &["--whole-tree"], 8..=10).status.code(),
+        Some(2)
+    );
+    fail(&stable(dir, &[], 8..=10), 7);
+    fail(&stable(dir, &["--tree"], 8..=10), 7); // wrong mode
+    fail(&stable(dir, &flags, [8, 10]), 7);
+    fail(&stable(dir, &flags, [8, 8]), 7);
+    let mut wrong = gold.clone();
+    wrong["nodes"][2]["children"] = json!([]);
+    save(&wrong);
+    fail(&stable(dir, &flags, 8..=10), 7);
+    save(&gold);
+
+    let reject_middle = |bytes: &[u8], reason: &str| {
+        frame(dir, 9, bytes);
+        let error = fail(&stable(dir, &flags, 8..=10), 7);
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("sample 2:") && message.contains(reason),
+            "{message}"
+        );
+        assert!(error.get("status").is_none());
+    };
+    let mut damaged = wire(&records);
+    damaged[A11Y_REGION_LEN + 17] = 0x80;
+    reject_middle(&damaged, "invalid P0 region");
+    reject_middle(&damaged[..damaged.len() - 1], "partial P0");
+    for (replacement, reason) in [
+        (region(12, 2, "副根"), "parent cycle"),
+        (region(9, 0, "副根"), "duplicate P0 node"),
+        (region(12, 77, "副根"), "missing parent 77"),
+        (region(12, 9, "副根"), "differs"),
+        (region(12, 0, "变化"), "differs"),
+    ] {
+        let mut changed = records.clone();
+        changed[2] = replacement;
+        reject_middle(&wire(&changed), reason);
+    }
+    gold["mode"] = "partial".into();
+    gold["nodes"][2]["parent_id"] = 77.into();
+    gold["missing_parents"] = json!([77]);
+    gold["roots"] = json!([9]);
+    save(&gold);
+    let mut partial = records;
+    partial[2].parent_id = 77;
+    for id in 8..=10 {
+        frame(dir, id, &wire(&partial));
+    }
+    ok(&stable(dir, &["--tree"], 8..=10));
+}
+
+#[test]
+fn stable_whole_tree_accepts_32_full_budget_reverse_chains() {
+    let t = temp("stable-budget");
+    let last = MAX_RECORDS as u32;
+    let mut chain = Vec::new();
+    let mut nodes = Vec::new();
+    // Leaf first forces a full parent walk. No CLI output is used as the golden.
+    for id in (1..=last).rev() {
+        chain.push(region(id, id - 1, ""));
+        let child = (id < last).then_some(id + 1);
+        nodes.push(node_json(id, id - 1, "", child.as_slice()));
+    }
+    let gold = json!({
+        "v": 1, "t": "semantic_tree", "schema": "berry.semantic-tree.v1",
+        "source": "offline-file", "mode": "whole-tree", "nodes": nodes,
+        "roots": [1], "missing_parents": [],
+    });
+    fs::write(t.0.join("gold.json"), serde_json::to_vec(&gold).unwrap()).unwrap();
+    let bytes = wire(&chain);
+    for id in 1..=32 {
+        frame(&t.0, id, &bytes);
+    }
+    let flags = ["--tree", "--whole-tree"];
+    assert_eq!(ok(&stable(&t.0, &flags, 1..=32))["frames"], 32);
+    fail(&stable(&t.0, &flags, 1..=33), 7);
+    chain.push(region(last + 1, last, ""));
+    frame(&t.0, 2, &wire(&chain));
+    let error = fail(&stable(&t.0, &flags, 1..=3), 7);
+    assert!(error["message"].as_str().unwrap().contains("exceeds"));
+}
+
 #[test]
 fn file_errors_empty_input_and_neighbor_surfaces_unchanged() {
     let t = temp("edges");
