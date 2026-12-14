@@ -690,8 +690,51 @@ def verify_input_files(doc: dict[str, Any], paths: dict[str, Path]) -> list[str]
     return errors
 
 
+def verify_l1_machine_inputs(doc: dict[str, Any], paths: dict[str, Path]) -> list[str]:
+    """Offline evidence only: match all four bytes and distinct declared origins.
+
+    This does not contact the remotes, authenticate them or certify a device.
+    """
+    from urllib.parse import urlsplit
+
+    errors = verify_input_files(doc, paths)
+    if paths.keys() != INPUT_FILE_DIGESTS.keys():
+        return errors
+    identities = set()
+    origins = set()
+    for kind, path in paths.items():
+        try:
+            st = path.stat()
+        except OSError:
+            continue  # verify_input_files already reported the missing input
+        identity = (st.st_dev, st.st_ino)
+        if identity in identities:
+            errors.append(f"[inputs.{kind}] 不同层引用同一文件")
+        identities.add(identity)
+        section = doc["inputs"][kind]
+        if section[INPUT_FILE_DIGESTS[kind]] == "0" * 64 or section["git_commit"] == "0" * 40:
+            errors.append(f"[inputs.{kind}] 禁止全零摘要或提交")
+        try:
+            url = urlsplit(section["repo"])
+            host = (url.hostname or "").lower().rstrip(".")
+            repo = url.path.rstrip("/").removesuffix(".git").casefold()
+            if (url.scheme not in ("https", "ssh") or not host or host.endswith(".invalid")
+                    or url.query or url.fragment or not repo or url.password is not None
+                    or any(x in ("", ".", "..") for x in repo.split("/")[1:])
+                    or "%" in repo or any(c.isspace() for c in section["repo"])):
+                raise ValueError
+        except ValueError:
+            errors.append(f"[inputs.{kind}].repo 合成占位来源或非规范仓路径")
+            continue
+        if (host, repo) in origins:
+            errors.append(f"[inputs.{kind}].repo 重复来源仓")
+        origins.add((host, repo))
+    return errors
+
+
 def verify_lock_file(
     path: Path, root_dir: Path | None = None, input_files: dict[str, Path] | None = None,
+    *, l1_machine_check: bool = False,
 ) -> list[str]:
     try:
         raw = path.read_bytes()
@@ -703,7 +746,9 @@ def verify_lock_file(
         return [f"{path}: TOML 解析失败：{exc}"]
     errors = verify_lock(doc, root_dir=root_dir)
     if not errors and input_files is not None:
-        errors.extend(verify_input_files(doc, input_files))
+        errors.extend(verify_l1_machine_inputs(doc, input_files) if l1_machine_check else verify_input_files(doc, input_files))
+    elif l1_machine_check and input_files is None:
+        errors.append("L1 机检须同时提供四份 --input-file（core、soc、board、product）")
     return errors
 
 
@@ -1087,6 +1132,28 @@ def _selftest() -> int:
 
         errors = verify_lock_file(lock, input_files=files)
         leg("四输入文件摘要对拍", errors == [], str(errors))
+        strict_errors = verify_lock_file(lock, input_files=files, l1_machine_check=True)
+        leg("L1 机检拒绝合成来源声明", any("合成占位来源" in e for e in strict_errors), str(strict_errors))
+        # Use a local-only URL fixture to exercise the declaration rules, never as a board claim.
+        strict = copy.deepcopy(spec)
+        for kind in INPUT_SECTIONS:
+            strict["inputs"][kind]["repo"] = f"https://git.example.org/berry/{kind}.git"
+        lock.write_text(generate_lock(strict)[1], encoding="utf-8")
+        def strict_check():
+            return verify_lock_file(lock, input_files=files, l1_machine_check=True)
+        leg("四层输入正例", strict_check() == [])
+        leg("缺实物输入", bool(verify_lock_file(lock, l1_machine_check=True)))
+        old = strict["inputs"]["product"].copy()
+        strict["inputs"]["product"]["repo"] = "ssh://git@GIT.example.org/berry/core/"
+        lock.write_text(generate_lock(strict)[1], encoding="utf-8")
+        leg("换协议仍拒同一仓", any("重复来源仓" in e for e in strict_check()))
+        strict["inputs"]["product"] = old.copy()
+        strict["inputs"]["product"]["manifest_sha256"] = strict["inputs"]["board"]["artifact_sha256"]
+        lock.write_text(generate_lock(strict)[1], encoding="utf-8")
+        shared = dict(files, product=files["board"])
+        errors = verify_lock_file(lock, input_files=shared, l1_machine_check=True)
+        leg("同摘要同文件冒充两层", len(errors) == 1 and "同一文件" in errors[0], str(errors))
+        lock.write_text(text, encoding="utf-8")
         leg("四输入文件不能只验部分", bool(verify_lock_file(lock, input_files={"core": files["core"]})))
         for component, path in files.items():
             original = path.read_bytes()
@@ -1115,6 +1182,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root", metavar="DIR", help="可选：待对账/实算 SHA-256 的工件根目录")
     ap.add_argument("--input-file", metavar="KIND=FILE", action="append", default=[],
                     help="--verify 的四输入字节对账：分别指定 core、soc、board、product")
+    ap.add_argument("--l1-machine-check", action="store_true",
+                    help="严格 L1 板级/产品机检：四份真实输入、独立来源仓、非占位摘要")
     ap.add_argument("--selftest", action="store_true", help="运行生成器与校验器自检")
     args = ap.parse_args(argv)
 
@@ -1131,13 +1200,19 @@ def main(argv: list[str] | None = None) -> int:
         if input_files.keys() != INPUT_FILE_DIGESTS.keys():
             ap.error("--input-file 须各提供一份 core、soc、board、product 文件")
 
+    if args.l1_machine_check and (not args.verify or args.emit or args.selftest):
+        ap.error("--l1-machine-check 仅可与 --verify 使用")
+
     if args.selftest:
         return _selftest()
 
     root_dir = Path(args.root) if args.root else None
 
     if args.verify:
-        errs = verify_lock_file(Path(args.verify), root_dir=root_dir, input_files=input_files)
+        errs = verify_lock_file(
+            Path(args.verify), root_dir=root_dir, input_files=input_files,
+            l1_machine_check=args.l1_machine_check,
+        )
         if errs:
             for e in errs:
                 print(f"release_lock: FAIL: {e}", file=sys.stderr)
