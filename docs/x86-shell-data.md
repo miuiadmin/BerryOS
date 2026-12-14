@@ -43,6 +43,17 @@ After the prompt returns, close QEMU, start it again and run `cat /data/note`. T
 
 This is a bounded text store, not FAT or a POSIX filesystem. The supported legacy IDE location, explicit serial, capacity and header select the optional medium. Each slot alternates between two sectors, with generation, length and CRC. A successful write includes flush and readback. A damaged newest copy can fall back to the previous one, including an older version of a deleted file. Deletion is not secure erasure. Both copies invalid or a failed write disable subsequent writes. The format does not support hotplug, hostile disks, encryption, or multiple writers.
 
+## Delayed commit regression
+
+The `save` boot limits writes on the disposable data volume to 1 KiB/s. After a
+possible first burst, the append must still complete, survive flush and readback,
+and be present on the next cold boot. No command is resubmitted after a timeout.
+Only completion after the sector transfer and cache flush gets the extended
+budget (5 billion TSC ticks after entering the wait, checked after the first
+200,000 polls, with an independent 8 million poll ceiling). This is not a
+wall-clock guarantee. Ordinary handshakes, device checks, error bits and
+fail-closed write behavior remain unchanged.
+
 ## Reproduce
 
 ```sh
