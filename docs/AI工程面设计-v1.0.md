@@ -152,7 +152,8 @@ berry semantic-stable --frame first.frame --frame middle.frame --frame last.fram
 ```
 
 - 按采集顺序传入 2–32 个普通文件。每文件为宿主离线封装：8 字节小端正 `u64` 呈现帧号，紧接该帧完整非空 P0（52 字节记录串，载荷至多 64 KiB）。采集端可写入 `struct.pack("<Q", presented_frame_id) + p0_bytes`；帧号来自同一次运行的呈现回执，而非参数序号或重读计数。此封装不改变 P0、`SEMFRAME` 或 `SEMTARGET`。
-- 首帧可为任意正序号，此后逐帧加一。缺帧、同帧重用、别名或拷贝重放、倒序均失败。独立的 `berry.semantic-snapshot.v1` 金样（至多 1 MiB）只读一次。所有帧逐个按 `semantic-snapshot` 解码并对拍完整对象，包括节点顺序、父子关系、几何、动作、状态和标签；中途漂移后恢复也失败。例如翻页 `0 → 1 → 2 → 0`，提交四帧在第二帧失配；只提交首尾两帧也因缺帧失败。
+- 首帧可为任意正序号，此后逐帧加一。缺帧、同帧重用、别名或拷贝重放、倒序均失败。独立金样（至多 1 MiB）只读一次。默认逐帧按 `semantic-snapshot` 解码并对拍完整 `berry.semantic-snapshot.v1` 对象，包括节点顺序、父子关系、几何、动作、状态和标签；中途漂移后恢复也失败。例如翻页 `0 → 1 → 2 → 0`，提交四帧在第二帧失配；只提交首尾两帧也因缺帧失败。
+- `semantic-stable --tree` 逐帧复用离线语义树投影，对拍完整 `berry.semantic-tree.v1` 金样，含 `mode`、有序 `nodes`、`children`、`roots` 和 `missing_parents`。`--tree` 保留外部父（`partial`）；`--tree --whole-tree` 要求每帧所有非零父均可解析（`whole-tree`），多根合法。`--whole-tree` 依赖 `--tree`。两种树模式都拒绝重复 ID、父循环；中间帧损坏或树变化即整批失败，沿用相同帧号、预算及输出约定。
 - `--json` 成功仅一行 `berry.semantic-stable.v1`，含 `status: stable`、`frames`、`frame_ids`、`source: offline-file`、`guest_confirmed: false`。文件错误退出 6，协议或对拍失败退出 7，仅输出错误事件。命令不访问设备、不注入、不等待；只断言本批样本，不认证采集来源、不检测被篡改的帧号或跨调用整批重放，也不证明未采样帧、客机动作执行或像素结果。
 
 ### GUI 冒烟：语义点击臂（SEMTARGET → `berry semantic-tap`）
