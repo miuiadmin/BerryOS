@@ -22,26 +22,10 @@ pub(crate) fn load(path: &Path, expect: Option<&Path>) -> Result<(Vec<A11yRegion
 }
 
 fn decode(bytes: &[u8]) -> Result<(Vec<A11yRegion>, Value)> {
-    if bytes.len() % A11Y_REGION_LEN != 0 {
-        return Err(BerryError::protocol(
-            "semantic snapshot has a partial P0 record",
-        ));
-    }
-    let count = bytes.len() / A11Y_REGION_LEN;
-    let mut records = Vec::with_capacity(count);
-    let mut regions = Vec::with_capacity(count);
-    for (index, chunk) in bytes.chunks_exact(A11Y_REGION_LEN).enumerate() {
-        let region = parse_a11y_region(chunk).ok_or_else(|| {
-            BerryError::protocol(format!("invalid P0 region at record {}", index + 1))
-        })?;
-        let label = std::str::from_utf8(&region.label[..usize::from(region.label_len)])
-            .map_err(|_| BerryError::protocol("invalid P0 label"))?;
-        regions.push(json!({
-            "node_id": region.node_id, "parent_id": region.parent_id,
-            "x": region.x, "y": region.y, "w": region.w, "h": region.h,
-            "role": region.role, "actions": region.actions, "state": region.state, "label": label,
-        }));
-        records.push(region);
+    let records = decode_records(bytes)?;
+    let mut regions = Vec::with_capacity(records.len());
+    for region in &records {
+        regions.push(region_json(region)?);
     }
     let report = json!({
         "v": 1, "t": "semantic_snapshot", "schema": "berry.semantic-snapshot.v1",
@@ -50,7 +34,34 @@ fn decode(bytes: &[u8]) -> Result<(Vec<A11yRegion>, Value)> {
     Ok((records, report))
 }
 
-fn expectation(path: &Path) -> Result<Value> {
+pub(crate) fn decode_records(bytes: &[u8]) -> Result<Vec<A11yRegion>> {
+    if bytes.len() % A11Y_REGION_LEN != 0 {
+        return Err(BerryError::protocol(
+            "semantic snapshot has a partial P0 record",
+        ));
+    }
+    let count = bytes.len() / A11Y_REGION_LEN;
+    let mut records = Vec::with_capacity(count);
+    for (index, chunk) in bytes.chunks_exact(A11Y_REGION_LEN).enumerate() {
+        let region = parse_a11y_region(chunk).ok_or_else(|| {
+            BerryError::protocol(format!("invalid P0 region at record {}", index + 1))
+        })?;
+        records.push(region);
+    }
+    Ok(records)
+}
+
+pub(crate) fn region_json(region: &A11yRegion) -> Result<Value> {
+    let label = std::str::from_utf8(&region.label[..usize::from(region.label_len)])
+        .map_err(|_| BerryError::protocol("invalid P0 label"))?;
+    Ok(json!({
+        "node_id": region.node_id, "parent_id": region.parent_id,
+        "x": region.x, "y": region.y, "w": region.w, "h": region.h,
+        "role": region.role, "actions": region.actions, "state": region.state, "label": label,
+    }))
+}
+
+pub(crate) fn expectation(path: &Path) -> Result<Value> {
     let bytes = read_bounded(path, MAX_EXPECT, "semantic expectation")?;
     serde_json::from_slice(&bytes)
         .map_err(|_| BerryError::protocol("invalid semantic expectation JSON"))
@@ -117,7 +128,7 @@ pub fn run(path: &Path, expect: Option<&Path>, json_mode: bool) -> Result<()> {
     print_report(report, json_mode)
 }
 
-fn print_report(report: Value, json_mode: bool) -> Result<()> {
+pub(crate) fn print_report(report: Value, json_mode: bool) -> Result<()> {
     println!(
         "{}",
         if json_mode {
