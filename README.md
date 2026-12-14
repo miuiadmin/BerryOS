@@ -7,7 +7,7 @@
 
 **A Rust microkernel OS for the next generation of personal computing.**
 
-BerryOS asks whether one system architecture can make energy efficiency, isolation, and intelligent scheduling work together, from the wrist to the desktop. It starts with resource-constrained ARM64 systems, with wearables, mobile devices, and desktops as long-term directions.
+BerryOS targets watches, phones, tablets, desktops and headless servers with one microkernel. A product selects its shell and services; a phone UI is not a prerequisite. The most complete runnable target today is ARM64 on QEMU.
 
 At its core is **Meihe (莓核)**. Scheduling, memory, IPC, and capability enforcement stay in the kernel; file systems, networking, and drivers run in user space. The kernel stays small while BerryOS builds out its own bootloader, graphical desktop, and application SDK.
 
@@ -25,15 +25,16 @@ At its core is **Meihe (莓核)**. Scheduling, memory, IPC, and capability enfor
 
 ## Boot images
 
-BerryOS releases bootable **raw `.img` disks by guest architecture and system variant**, not by hypervisor. The [Release workflow](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml) builds and boots the two AArch64 images in QEMU with AAVMF EFI and the x86_64 EFI disk in QEMU with OVMF:
+BerryOS releases bootable **raw `.img` disks by guest architecture and system variant**, not by hypervisor. The [Release workflow](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml) builds and boots the two AArch64 images in QEMU with AAVMF EFI and the x86_64 EFI diagnostic and preview disks in QEMU with OVMF:
 
 | Guest architecture | Raw image | Verified boot behavior |
 | --- | --- | --- |
 | AArch64 (ARM64) | `berryos.img` — full build | EFI boot smoke; the image includes GUI components |
 | AArch64 (ARM64) | `berryos-shell.img` — Shell only | EFI boots straight to serial `bsh`; CI executes commands and checks that GUI components are absent |
 | x86_64 | `berryos-x86_64.img` — EFI bring-up disk | OVMF boots the `berrydump` diagnostic chain through commodity UEFI firmware (q35 device facts over serial); the product shell on x86_64 is the in-flight convergence target of the x86 EFI line |
+| x86_64 | `berryos-x86_64-shell-preview.img` — GPT preview | `mini>` with two pinned foreground programs, tested in QEMU over SATA/GOP/PS2 without COM1 and USB/serial without VGA. Not the product `bsh` or a beta.5 asset. |
 
-Download from [Releases](https://github.com/miuiadmin/BerryOS/releases). For `main` builds, `berryos-image`, the historical `berryos-shell-vm`, and `berryos-x86-vm` artifact keys contain the raw disks and their receipts. Existing tagged assets stay as published.
+Download from [Releases](https://github.com/miuiadmin/BerryOS/releases). For `main` builds, `berryos-image`, the historical `berryos-shell-vm`, `berryos-x86-vm`, and `berryos-x86-shell-preview` artifact keys contain the raw disks and their receipts. Existing tagged assets stay as published.
 
 Run `just image-gpt` to build both ARM64 disks under `out/gpt/`. They share a kernel and BerryBoot, with GPT, a FAT32 EFI system partition and 512-byte logical sectors. The Shell rootfs selects interactive startup with `etc/berry-variant`; no host `noktest` or `demo-face` flags are required. `just smoke-gpt` checks the Shell disk with and without graphics and the full image under AAVMF. Earlier tags keep their original disk layout.
 
@@ -41,7 +42,7 @@ On Parallels Desktop 27 (Apple Silicon, 1 CPU, 1 GiB), the published beta.4 Shel
 
 Use the same architecture-specific raw disk as the source for each hypervisor. If a hypervisor requires a different container, convert it locally with `just export-vm-images <image.img>`; conversion neither changes the guest architecture nor proves boot compatibility. VMware and VirtualBox window keyboard acceptance remains unverified: each must boot the same guest build to visible `bsh>` and execute a command using the window keyboard, without serial injection.
 
-**Window keyboard test (source builds after beta.4):** on the supported ARM64 ACPI layout, the Shell uses a direct USB HID boot keyboard and a linear GOP console. With Parallels Desktop 27 on Apple Silicon and its CLI installed, run `python3 tools/smoke-arm64-window.py out/gpt/berryos-shell.img` after `just image-gpt`. The test uses a disposable one-CPU, 1 GiB VM, checks disk identity, types commands via virtual key events, and records output to a file (no serial input). Use `--no-serial` for a manual screenshot-only check. The driver supports a single root-port boot keyboard on the tested PCI controller, not arbitrary USB controllers or hubs. The published beta.4 disk predates this driver.
+**Window keyboard test (ARM64 beta.5 and corresponding source builds):** on the supported ARM64 ACPI layout, the Shell uses a direct USB HID boot keyboard and a linear GOP console. With Parallels Desktop 27 on Apple Silicon and its CLI installed, run `python3 tools/smoke-arm64-window.py out/gpt/berryos-shell.img` after `just image-gpt`. The test uses a disposable one-CPU, 1 GiB VM, checks disk identity, types commands via virtual key events, and records output to a file (no serial input). Use `--no-serial` for a manual screenshot-only check. The driver supports a single root-port boot keyboard on the tested PCI controller, not arbitrary USB controllers or hubs. The published beta.4 disk predates this driver.
 
 ## Quick start
 
