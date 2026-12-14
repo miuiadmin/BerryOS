@@ -1,0 +1,8 @@
+{
+  "raw_sha256": "b501da4f83ad013f97f6efd61aab454060fe4cbce6c94453b8eda40a7fff51ea",
+  "screenshots": {
+    "desktop.png": "3454894b19800f7407bb33e41ee2c8ec3bb983e0c6d2b56421bf5f49a08c7f09"
+  },
+  "virtualbox": "7.2.22r175245",
+  "tag": "v0.2.1-beta.10"
+}

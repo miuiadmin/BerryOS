@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Build the public site only from a complete, successful, versioned tag run."""
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+from download_center import build
+from download_edition import REPO, fetch
+from release_assets import EDITIONS, RECORD, public_names
+
+
+def api(endpoint):
+    return json.loads(subprocess.check_output(['gh', 'api', 'repos/' + REPO + endpoint]))
+
+
+def latest(releases):
+    eligible = {}
+    for rel in releases:
+        if rel.get('draft') is not False:
+            continue
+        match = re.fullmatch(r'v0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.([1-9][0-9]*)', rel['tag_name'])
+        if match:
+            number = tuple(map(int, match.groups()))
+            if number >= (2, 1, 10):
+                eligible[number] = rel
+    if not eligible:
+        raise ValueError('no supported public release')
+    return eligible[max(eligible)]
+
+
+def releases():
+    for page in range(1, 101):
+        batch = api(f'/releases?per_page=100&page={page}')
+        yield from batch
+        if len(batch) < 100:
+            return
+    raise ValueError('too many release pages')
+
+
+def verify_run(tag, commit, run_id):
+    if not re.fullmatch('[0-9a-f]{40}', commit) or not re.fullmatch('[1-9][0-9]{0,19}', run_id):
+        raise ValueError('bad release identity')
+    run = api('/actions/runs/' + run_id)
+    expected = dict(id=int(run_id), event='push', path='.github/workflows/release.yml',
+                    head_branch=tag, head_sha=commit, conclusion='success', status='completed')
+    if run['repository']['full_name'] != REPO or any(run.get(k) != v for k, v in expected.items()):
+        raise ValueError('not a successful release workflow for this tag')
+
+
+def render(output):
+    release = latest(releases())
+    tag = release['tag_name']
+    commit = api('/commits/' + tag)['sha']
+    assets = {a['name']: a for a in release['assets']}
+    expected = {name for k in EDITIONS for names, sums in [public_names(k, tag[1:])]
+                for name in (*names.values(), sums)}
+    if len(assets) != len(release['assets']) or assets.keys() != expected:
+        raise ValueError('incomplete or unexpected assets: ' + tag)
+    if output.exists() or output.is_symlink():
+        raise ValueError('use a new site directory')
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        fetch(folder, RECORD, assets[RECORD], tag)
+        record = json.loads((folder / RECORD).read_bytes())
+        run_id = record['run_id']
+        verify_run(tag, commit, run_id)
+        for name in sorted(expected - {RECORD}):
+            fetch(folder, name, assets[name], tag)
+        html = build(folder, tag, commit, run_id)
+    if latest(releases())['tag_name'] != tag or api('/commits/' + tag)['sha'] != commit:
+        raise ValueError('release changed while building the site')
+    # Never upload the source checkout, a raw disk, a workflow log or a secret.
+    output.mkdir(parents=True)
+    (output / 'index.html').write_text(html, encoding='utf-8')
+    (output / 'release.json').write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
+    print(f'Verified {tag} at {commit}, run {run_id}, {len(assets)} assets')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output', type=Path)
+    render(parser.parse_args().output)

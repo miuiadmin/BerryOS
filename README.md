@@ -25,6 +25,8 @@ At its core is **Meihe (莓核)**. Scheduling, memory, IPC, and capability enfor
 
 ## Choose your BerryOS edition
 
+[**Open the download center →**](https://miuiadmin.github.io/BerryOS/) · Select the guest CPU, download an image and verify its SHA-256 in your browser. The image stays on your device.
+
 [Download a release](https://github.com/miuiadmin/BerryOS/releases). Match the **guest CPU architecture** first, then choose an edition. These are bootable raw disks, not installer ISOs. `<version>` is the release tag without its leading `v`.
 
 | Edition | Guest CPU | Download | Startup |

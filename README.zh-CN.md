@@ -25,6 +25,8 @@ BerryOS 用同一套微内核面向手表、手机、平板、电脑和无头服
 
 ## 选择 BerryOS
 
+[**打开下载中心 →**](https://miuiadmin.github.io/BerryOS/) · 选择来宾架构、下载原盘，拖入浏览器即可在本机校验 SHA-256，文件不会上传。
+
 [下载发行镜像](https://github.com/miuiadmin/BerryOS/releases) · 先选虚拟机或设备的 **CPU 架构**，再选使用方式。镜像是可启动的 raw 硬盘，不是安装 ISO。`<版本>` 对应标签去掉开头的 `v`。
 
 | 版本 | 架构 | 下载文件 | 启动后 |
