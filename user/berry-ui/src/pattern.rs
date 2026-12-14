@@ -258,8 +258,7 @@ pub const STEP_LINE_H: u32 = 2 * DENSITY;
 pub const STEP_MAX: usize = 8;
 /// 通用图标方寸 24vp（拟定）。
 pub const ICON_SZ: u32 = 24 * DENSITY;
-/// 页栈过渡时长 300ms（cubicBezier(0.2,0,0.1,1.0) 的现四档最近似——
-/// CubicOut 减速形）。
+/// Legacy upper bound. Actual page timing is capped by the active renderer.
 pub const NAV_ANIM_NS: u64 = 300_000_000;
 /// SwipeItem 展开面宽 96vp（拟定：两 48vp 动作位）。
 pub const SWIPE_REVEAL_W: u32 = 96 * DENSITY;
@@ -808,6 +807,8 @@ struct NavAnim {
     from: i32,
     to: i32,
     start: Option<u64>,
+    duration_ns: u64,
+    first_frame: u64,
     /// 过渡完毕移交 `popped`（宿主 remove）。
     pop_on_done: bool,
 }
@@ -876,7 +877,7 @@ impl NavHost {
         Ok(r)
     }
 
-    /// 入栈（页须已挂在栈容器下）：自右侧滑入（OffsetX 300ms CubicOut）。
+    /// 入栈（页须已挂在栈容器下）：自右侧滑入（OffsetX，按设备预算量化的 CubicOut）。
     /// 满栈（> [`NAV_DEPTH_MAX`]）→ `NodeFull` loud。
     pub fn push<const N: usize>(&mut self, ui: &mut Ui<N>, page: NodeId) -> Result<(), UiError> {
         if self.root.is_none() {
@@ -892,6 +893,8 @@ impl NavHost {
             from: self.vp_w as i32,
             to: 0,
             start: None,
+            duration_ns: 0,
+            first_frame: 0,
             pop_on_done: false,
         });
         self.pages[self.depth] = Some(page);
@@ -916,6 +919,8 @@ impl NavHost {
                 from: 0,
                 to: self.vp_w as i32,
                 start: None,
+                duration_ns: 0,
+                first_frame: 0,
                 pop_on_done: true,
             });
         }
@@ -928,16 +933,30 @@ impl NavHost {
         let start = match a.start {
             Some(t) => t,
             None => {
+                let period = ui.vsync().0;
+                let target = berry_gfx::caps::Device::new()
+                    .page_slide_ns(berry_gfx::tier::EffectsTier::E2SimpleFadeSlide);
+                a.duration_ns = if period > target / 2 {
+                    0
+                } else {
+                    crate::step::quantize_duration_ns(target, period)
+                };
+                a.first_frame = ui.telemetry().frames();
                 a.start = Some(now_ns);
                 now_ns
             }
         };
         let elapsed = now_ns.saturating_sub(start);
-        if elapsed >= NAV_ANIM_NS {
+        // Only count acknowledged samples produced by this transition. A new
+        // push/pop starts a fresh window even if the last two frames were late.
+        let telemetry = ui.telemetry();
+        let overloaded = telemetry.frames().saturating_sub(a.first_frame) >= 2
+            && telemetry.last(2).all(|r| r.presented && r.actual_ns != 0 && r.jank);
+        if elapsed >= a.duration_ns || overloaded {
             self.finish_anim(ui);
             return true;
         }
-        let v = anim::interp(Easing::CubicOut, a.from, a.to, elapsed, NAV_ANIM_NS);
+        let v = anim::interp(Easing::CubicOut, a.from, a.to, elapsed, a.duration_ns);
         let _ = ui.set_offset(a.node, v, 0);
         true
     }
@@ -2987,6 +3006,72 @@ mod tests {
         assert!(nav.tick(&mut ui, NAV_ANIM_NS));
         assert_eq!(nav.take_popped(), Some(p1), "出栈完结移交宿主 remove");
         assert_eq!(nav.take_popped(), None, "移交幂等一次性");
+    }
+
+    #[test]
+    fn nav_quantizes_once_and_cuts_when_no_intermediate_frame_fits() {
+        for period in [0, 16_666_667, 8_333_333, 33_333_333, 80_000_000, 80_000_001, u64::MAX] {
+            let (mut ui, root) = host();
+            ui.set_vsync(period, 0);
+            let mut nav = NavHost::new();
+            let frame = nav.attach(&mut ui, root).unwrap();
+            let page = stack(&mut ui, frame).unwrap();
+            nav.push(&mut ui, page).unwrap();
+            assert!(nav.tick(&mut ui, 0));
+            if period <= 80_000_000 {
+                let duration = crate::step::quantize_duration_ns(160_000_000, period);
+                assert_eq!(nav.anim.as_ref().unwrap().duration_ns, duration);
+                ui.set_vsync(1_000_000_000, 0);
+                assert!(nav.tick(&mut ui, duration / 2));
+                assert!((1..1080).contains(&ui.bounds(page).unwrap().x));
+                assert!(nav.tick(&mut ui, duration));
+            }
+            assert_eq!(ui.bounds(page).unwrap().x, 0);
+            assert!(!nav.tick(&mut ui, 200_000_000));
+            assert!(nav.pop(&mut ui));
+            assert!(nav.tick(&mut ui, 210_000_000));
+            assert_eq!(nav.take_popped(), Some(page));
+            assert_eq!(nav.take_popped(), None);
+        }
+    }
+
+    #[test]
+    fn nav_uses_only_two_current_presented_misses_and_recovers() {
+        use berry_guiproto::{FRAME_DISCARDED, FRAME_PRESENTED};
+        for (status, late) in [(FRAME_PRESENTED, true), (FRAME_PRESENTED, false), (FRAME_DISCARDED, true)] {
+            let (mut ui, root) = host();
+            ui.set_vsync(10_000_000, 0);
+            let mut nav = NavHost::new();
+            let frame = nav.attach(&mut ui, root).unwrap();
+            let page = stack(&mut ui, frame).unwrap();
+            nav.push(&mut ui, page).unwrap();
+            nav.tick(&mut ui, 0);
+            nav.tick(&mut ui, 160_000_000);
+            assert!(nav.pop(&mut ui));
+            assert!(nav.tick(&mut ui, 200_000_000));
+            for i in 0..2 {
+                let now = 200_000_000 + i * 30_000_000;
+                ui.wake(now);
+                let mut enc = berry_gfx::cmd::CommandEncoder::new();
+                let out = ui.render_frame(now, &mut [], &mut enc);
+                ui.note_submitted();
+                let seq = (ui.telemetry().frames() - 1) as u32;
+                let actual = out.expected_present_ns + if late || i == 0 { 6_000_000 } else { 0 };
+                ui.note_presented(seq, actual, if i == 0 { FRAME_PRESENTED } else { status }, 2);
+                assert!(nav.tick(&mut ui, now + 20_000_000));
+                if i == 0 { assert_eq!(nav.take_popped(), None); }
+            }
+            if !late || status != FRAME_PRESENTED {
+                assert_eq!(nav.take_popped(), None);
+                assert!(nav.tick(&mut ui, 360_000_000));
+            }
+            assert_eq!(nav.take_popped(), Some(page));
+            assert_eq!(nav.take_popped(), None);
+            nav.push(&mut ui, page).unwrap();
+            assert!(nav.tick(&mut ui, 400_000_000));
+            assert!(nav.tick(&mut ui, 450_000_000));
+            assert!((1..1080).contains(&ui.bounds(page).unwrap().x));
+        }
     }
 
     #[test]

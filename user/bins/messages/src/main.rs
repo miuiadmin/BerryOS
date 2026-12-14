@@ -494,7 +494,7 @@ struct App {
     /// 系统下发的顶部与底部安全区（px；顶栏向下内缩、底输入区背景向下延伸到物理底沿）。
     inset_top: u32,
     inset_bottom: u32,
-    /// 页栈状态机（NavHost——会话 push/pop 300ms 推拉）。
+    /// 页栈状态机（NavHost——会话 push/pop 按帧预算推拉）。
     nav: NavHost,
     /// NavHost 栈容器。
     nav_root: NodeId,
@@ -1747,7 +1747,7 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, a: &mut App) -> ! {
             };
             ui.note_presented(
                 (ui.telemetry().frames() - 1) as u32,
-                now(),
+                done.presented_ns,
                 done.status,
                 done.credits,
             );

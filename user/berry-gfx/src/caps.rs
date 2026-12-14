@@ -146,6 +146,12 @@ impl Device {
         }
     }
 
+    /// This Device currently submits to the CPU rasterizer, regardless of
+    /// physical GPU presence. Do not infer a hardware tier from the viewport.
+    pub const fn page_slide_ns(&self, ceiling: berry_tierface::EffectsTier) -> u64 {
+        berry_tierface::page_slide_budget_ms(GpuTier::G1SwRaster, ceiling) as u64 * 1_000_000
+    }
+
     /// 能力查询：soft v1 定值快照。
     pub fn caps(&self) -> Caps {
         Caps {
@@ -242,6 +248,7 @@ mod tests {
         srv.gpu_kind = GpuTier::G0None;
         let plan_srv = dev.tier_render_plan(&srv, &RuntimePressure::nominal());
         assert!(plan_srv.headless_zero_gpu());
+        assert_eq!(dev.page_slide_ns(plan_srv.effects.tier), 0);
         assert!(!plan_srv.allow_blur());
         assert_eq!((plan_srv.tdr_timeout_ms, plan_srv.fallback_deadline_ms), (0, 0));
 
@@ -273,6 +280,7 @@ mod tests {
         flag.shell_kind = berry_tierface::ShellKind::Desktop as u8;
         let p_nom = dev.tier_render_plan(&flag, &RuntimePressure::nominal());
         assert!(p_nom.allow_blur());
+        assert_eq!(dev.page_slide_ns(p_nom.effects.tier), 160_000_000);
         assert_eq!((p_nom.tdr_timeout_ms, p_nom.fallback_deadline_ms), (50, 60));
         let mut fault = RuntimePressure::nominal();
         fault.gpu_fault_fallback = true;
@@ -283,5 +291,9 @@ mod tests {
         crit.thermal_level = berry_tierface::THERMAL_CRITICAL;
         let p_crit = dev.tier_render_plan(&flag, &crit);
         assert!(p_crit.effects.tier <= p_nom.effects.tier);
+        assert_eq!(dev.page_slide_ns(p_crit.effects.tier), 0);
+        let mut reduced = RuntimePressure::nominal();
+        reduced.reduce_motion = true;
+        assert_eq!(dev.page_slide_ns(dev.tier_render_plan(&flag, &reduced).effects.tier), 0);
     }
 }
