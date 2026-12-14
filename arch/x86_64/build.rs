@@ -3,6 +3,23 @@
 // 注意：这里没有也不该有 -zmax-page-size=4096——那是 aarch64 lld 把
 // PT_LOAD 对齐抬到 64K 的坑；x86-64 lld 默认 max-page-size 就是 4096。
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_BSH_START").is_some() {
+        assert!(std::env::var_os("CARGO_FEATURE_MINI_SHELL").is_none());
+        for key in ["BERRY_X86_BSH_ELF", "BERRY_X86_BSH_MAP"] {
+            println!("cargo:rerun-if-env-changed={key}");
+            let file = std::env::var(key).expect("use tools/check-bsh-x86.sh --boot");
+            println!("cargo:rerun-if-changed={file}");
+        }
+        let map = std::fs::read_to_string(std::env::var("BERRY_X86_BSH_MAP").unwrap()).unwrap();
+        for (symbol, key) in [("__berry_x86_process_exit", "EXIT"), ("BERRY_MAIN_TP", "TP"),
+                              ("BERRY_ARGV", "ARGV"), ("_start", "ENTRY")] {
+            let mut matches = map.lines().filter(|l| l.split_whitespace().last() == Some(symbol));
+            let value = matches.next().unwrap().split_whitespace().next().unwrap();
+            assert!(matches.next().is_none());
+            let addr = u64::from_str_radix(value, 16).unwrap();
+            println!("cargo:rustc-env=BERRY_BSH_{key}={addr}");
+        }
+    }
     if std::env::var_os("CARGO_FEATURE_MINI_SHELL").is_some() {
         for key in ["BERRY_X86_ECHO_ELF", "BERRY_X86_UPPER_ELF"] {
             println!("cargo:rerun-if-env-changed={key}");

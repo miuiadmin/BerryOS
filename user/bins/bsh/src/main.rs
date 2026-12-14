@@ -345,6 +345,15 @@ fn jobs() -> &'static mut Vec<JobEntry> {
     unsafe { &mut *core::ptr::addr_of_mut!(JOBS) }
 }
 
+#[cold]
+#[inline(never)]
+fn missing_stdin() -> ! {
+    // stderr may be absent as well. Reporting the missing prerequisite
+    // must not panic or change the documented status to SIGABRT (134).
+    let _ = writeln!(std::io::stderr(), "bsh: no stdin; interactive needs a console input channel");
+    std::process::exit(1);
+}
+
 fn main() {
     // —— P5 v0：变量/状态壳（`&&` 自验与交互循环共享——`$?` 跨行语义）。
     let mut vars: Vec<(String, String)> = Vec::new();
@@ -699,8 +708,7 @@ fn interactive(vars: &mut Vec<(String, String)>, status: &mut i32) -> ! {
     // 面」族同码：fs not available / 无控制台输出端）。句柄在位而 EOF
     // （term_selftest 与哑终端 feeder 尽）是合法形——恒驻不退（TERM ok ①）。
     if stdin_h() == 0 {
-        eprintln!("bsh: no stdin; interactive needs a console input channel");
-        std::process::exit(1);
+        missing_stdin();
     }
     // export 面刀 B4：environ → vars 播种（继承链闭环——子 bsh `echo $K`/
     // `env` 可见、which 的 PATH 来源链通）。脚本执行与分号注释刀起抽

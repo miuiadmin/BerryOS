@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Non-shipping artifact gate: do not start a Linux shell or modify either VM image.
 set -euo pipefail
+if [[ $# != 0 && ( $# != 4 || ${1:-} != --boot ) ]]; then
+    echo 'usage: check-bsh-x86.sh [--boot CODE VARS LOG_DIR]' >&2
+    exit 2
+fi
 cd "$(dirname "$0")/.."
 work=$(mktemp -d "${TMPDIR:-/tmp}/berry-bsh-cross.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -34,3 +38,15 @@ mv "$work/bsh.map" "$work/default.map"
 CARGO_PROFILE_RELEASE_LTO=thin cargo build --bin bsh --release --locked --manifest-path user/bins/bsh/Cargo.toml \
     --target "$t" --features berry-sys/x86-guest-exit
 "$work/check-x86" "$CARGO_TARGET_DIR/$t/release/bsh" "$work/bsh.map" "$objdump" --guest-exit
+
+if [[ $# == 4 ]]; then
+    # Use this exact checked ELF, not a second link or another interpreter.
+    export BERRY_X86_BSH_ELF="$CARGO_TARGET_DIR/$t/release/bsh" BERRY_X86_BSH_MAP="$work/bsh.map"
+    unset CARGO_ENCODED_RUSTFLAGS
+    (cd arch/x86_64 && cargo build --locked --offline --release --target x86_64-unknown-none --features bsh-start)
+    cargo build --locked --offline --release --manifest-path bootloader/berrydump/Cargo.toml \
+        --target x86_64-unknown-uefi --features bsh-start --bin berrydump-x86
+    python3 tools/smoke-bsh-start.py "$2" "$3" "$4" "$BERRY_X86_BSH_ELF" \
+        "$CARGO_TARGET_DIR/x86_64-unknown-none/release/berry-x86" \
+        "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/berrydump-x86.efi" "$BERRY_X86_BSH_MAP"
+fi

@@ -170,8 +170,12 @@ jobs:
       - name: 工具链地板（与本地同一脚本）
         run: bash tools/floor-check.sh
 
-      - name: Link existing bsh for x86_64 and check static ELF (not a boot test)
-        run: bash tools/check-bsh-x86.sh
+      - name: Link existing bsh for x86_64 and boot with no stdin in OVMF
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ovmf
+          bash tools/check-bsh-x86.sh --boot /usr/share/OVMF/OVMF_CODE_4M.fd \
+            /usr/share/OVMF/OVMF_VARS_4M.fd out/logs/bsh-start
 
       - name: 构建 x86_64 最小集
         run: just build-x86
@@ -184,8 +188,6 @@ jobs:
       - name: x86_64 OVMF 诊断盘冒烟（无 PVH 直载）
         run: |
           python3 tools/test-smoke-berrydump-x86.py
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ovmf
           mkdir -p out/logs
           just image-berrydump-x86
           python3 tools/smoke-berrydump-x86.py out/berrydump-x86_64.img \
@@ -250,6 +252,7 @@ jobs:
             out/logs/x86-kernel-headless.log
             out/logs/x86-kernel-headless.log.qemu
             out/logs/x86-mini/
+            out/logs/bsh-start/
 
   supply-chain:
     name: Dependency policy

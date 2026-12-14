@@ -114,7 +114,7 @@ x86_64 内核 ELF 保留原 `e_entry` 与 Xen/type 18 PVH note；独立 `PT_NOTE
 
 **x86_64 静态用户页装载**：`berry_loader::x86_image` 先用严格门校验整个 ELF，再绑定不可变文件与调用方给定的页对齐虚拟窗。只接受 R、RX、RW，拒绝可执行栈；静态 `GNU_RELRO` 必须由唯一 RW 段覆盖，锁定整页为只读，不能把其他可写数据一并冻结。不为段间空洞建立映射。每次只填调用方提供的一个 4 KiB 后备页，先算清源和目标交集，再清零整页、只复制文件支持的字节；未对齐、空洞、窗外等拒绝均保持脏页原样。权限是后续建页表的输入，不是已经生效的硬件保护。
 
-两份实链 `bsh` 的宿主门逐页独立复算段内字节、BSS、首尾填充及页权限，检查 ELF 顶端保护页、32 页栈预算和独立 TLS 的排布；固定 EFI 探针用相同填页路径装入唯一已钉死的 RX 页。现有 2–4 MiB 恒等保留窗容纳不下 `bsh` 的 4 MiB 堆及其他段，必须拒绝，不能截断 BSS 或增开探针页。后续为正式执行体取得独立物理后备和逐页映射后，才进入 `bsh` 首栈、bootstrap 和标准输入输出的实靴验收。
+两份实链 `bsh` 的宿主门逐页独立复算段内字节、BSS、首尾填充及页权限，检查 ELF 顶端保护页、32 页栈预算和独立 TLS 的排布；固定 EFI 探针用相同填页路径装入唯一已钉死的 RX 页。现有 2–4 MiB 恒等保留窗容纳不下 `bsh` 的 4 MiB 堆及其他段，必须拒绝，不能截断 BSS 或增开探针页。独立的无输入实靴门使用更大的专属保留窗，不更改原探针和预览盘。
 
 **x86_64 bsh 静态交叉链接（独立验证，不进发行）**：`cargo check` 原已通过，实际生成机器码才暴露 `berry-libc` 的 ARM 汇编。x86 入口按 SysV 首栈取参，依赖装载方先按 #123 Variant II 安装 FS；`FS:0` 只作主线程自指针，不当作完整 pthread。全量 LTO 在系统调用仍不支持时可裁掉交互循环，故独立门用 ThinLTO 并同时检查 `bsh::interactive`、`bsh::run_line`、`berry_lex::lex` 与提示符。此配置实编 `PT_TLS` 的 filesz/memsz/align 为 **32/80/8**，与下述 EFI 验证盘共用 `berry_loader::x86_tls::{plan, init}`。两者的布局相同，模板内容各自取自本 ELF。默认 `berry-sys` 在 x86 仍回 `BERRY_ERR_NOT_SUPPORTED`，无 bootstrap gifts、控制台能力或子线程 FS 切换；`pthread_create` 对有效输出指针返回 `EAGAIN`。以下命令与 x86 必需 CI 同源，执行真实链接与装载器校验，不运行客机、不替换预览盘：
 
@@ -123,6 +123,8 @@ rustup target add x86_64-unknown-linux-musl
 rustup component add llvm-tools-preview
 bash tools/check-bsh-x86.sh
 ```
+
+**原 `bsh` 无输入实靴门（非发行）**：`bash tools/check-bsh-x86.sh --boot CODE.fd VARS.fd LOG_DIR` 将同一份已审计的退出实验 ELF 打进临时 EFI raw 盘。仅配对实验构建使用 `[2,8) MiB` 专属后备，根归档单独保留；内核逐字节核对 `bin/bsh` 与编译时固定副本。只开放 LOAD 页、32 页向下生长的栈和独立静态 TLS，栈下、TLS 两侧留保护页，其余页拒绝。设置 16 字节对齐的 `bsh --no-selftest` 首栈，无环境、无启动句柄。用户入口取 `e_entry`，不是诊断解释器。实验调用域仅允许已核验桩的退出；不授予诊断字节口。正常验收从同一 LLD map 取地址，独立比对 QEMU 执行轨迹 `_start → bsh::interactive → bsh::missing_stdin → __berry_x86_process_exit`。没有 stdin 时尝试输出诊断；即使 stderr 同样缺席也应退出 **1**，不能 panic 退出 134 或空转。核对 CRT 的 argv、TP 写入、FS 恢复和用户映射撤除。另以同一内核配单字节篡改归档，在入用户态前拒绝。该负向启动证明到达无输入分支，不算提示符、交互、虚拟机窗口或产品发行验收。下一步接 bootstrap、控制台和等待，保留无句柄用例。
 
 **x86_64 单执行体退出（非发行实验）**：正式逻辑号沿用 `PROCESS_EXIT`（`0x33`），x86 实验传输字为 `0x21520000 | 0x33`。仅精确匹配该字，不能把低位截断后派发到诊断号。`RAX` 传输字，`EDI` 有符号 32 位退出码，调用不返回；默认构建保持零陷入，第二次静态链接显式开启 `berry-sys/x86-guest-exit`，只准一处固定机器码桩。此特性只用于 BerryOS 交叉链接，不能把 musl 目标当作 Linux 可执行文件运行。其他正式调用仍不支持。静态对拍是构建检查，不是内核来源认证。
 
