@@ -4,15 +4,15 @@ version = 4
 
 [[package]]
 name = "berry-emface"
-version = "0.2.1-beta.7"
+version = "0.2.1-beta.8"
 
 [[package]]
 name = "berry-iprofile"
-version = "0.2.1-beta.7"
+version = "0.2.1-beta.8"
 
 [[package]]
 name = "berry-polface"
-version = "0.2.1-beta.7"
+version = "0.2.1-beta.8"
 dependencies = [
  "berry-iprofile",
 ]
@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "berry-telface"
-version = "0.2.1-beta.7"
+version = "0.2.1-beta.8"
 
 [[package]]
 name = "berry-vdsoface"
