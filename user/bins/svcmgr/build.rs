@@ -8,18 +8,41 @@
 //! <host>`——本包 lib 的单测腿，GUI 根修第二轮后半补刀 SX-3 起）走 clang，
 //! `-T` 与 `-zmax-page-size` 是 lld 专用旗，混入即链接失败（berry-verify
 //! build.rs 同款门控）。
+// The build uses only privileged roles from the shared table.
+#[allow(dead_code)]
+#[path = "src/preloads.rs"]
+mod preloads;
+
+fn pin_boot_apps(dir: &str) {
+    use std::{fs, path::Path};
+    let mut pins = Vec::new();
+    for (id, _, _) in preloads::PRELOADS {
+        let path = Path::new(dir)
+            .join("../../userbins/app")
+            .join(format!("{id}.bap"));
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = fs::read(&path)
+            .unwrap_or_else(|e| panic!("{}: {e}; run just build-user", path.display()));
+        assert!(!bytes.is_empty(), "empty privileged package {id}");
+        pins.push(berry_crypto::sha256::digest(&bytes));
+    }
+    let out = std::env::var_os("OUT_DIR").unwrap();
+    fs::write(Path::new(&out).join("boot-pins.rs"), format!("{pins:?}")).unwrap();
+}
+
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     if std::env::var("TARGET").as_deref() == Ok("aarch64-unknown-none") {
+        pin_boot_apps(&dir);
         println!("cargo:rustc-link-arg=-T{dir}/link-user.ld");
         println!("cargo:rustc-link-arg=-zmax-page-size=4096");
     }
     println!("cargo:rerun-if-changed={dir}/link-user.ld");
     println!("cargo:rerun-if-changed={dir}/src");
     println!("cargo:rerun-if-changed={dir}/Cargo.toml");
-    println!("cargo:rerun-if-changed={dir}/../../../userbins/echo.bin");
-    println!("cargo:rerun-if-changed={dir}/../../../userbins/talker.bin");
-    println!("cargo:rerun-if-changed={dir}/../../../userbins/thrchild.bin");
-    println!("cargo:rerun-if-changed={dir}/../../../userbins/dpgp.bin");
+    println!("cargo:rerun-if-changed={dir}/../../userbins/echo.bin");
+    println!("cargo:rerun-if-changed={dir}/../../userbins/talker.bin");
+    println!("cargo:rerun-if-changed={dir}/../../userbins/thrchild.bin");
+    println!("cargo:rerun-if-changed={dir}/../../userbins/dpgp.bin");
     println!("cargo:rerun-if-changed={dir}/src/hexyl-plain.bin");
 }

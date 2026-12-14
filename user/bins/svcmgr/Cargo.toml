@@ -40,3 +40,9 @@ berry-cbox = { path = "../../berry-cbox" }
 # put_chunk/commit——battery/死亡面两落账窗；berry-libc 同源消费）。
 berry-fsclient = { path = "../../berry-fsclient" }
 berry-fsproto = { path = "../../berry-fsproto" }
+
+# Only the existing streaming SHA-256 primitive is used for fixed boot pins.
+berry-crypto = { path = "../../berry-crypto" }
+
+[build-dependencies]
+berry-crypto = { path = "../../berry-crypto" }
