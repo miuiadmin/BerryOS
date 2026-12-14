@@ -362,18 +362,16 @@ jobs:
           cmp bundle-image/build-record.json bundle-shell/build-record.json
           cmp bundle-image/build-record.json bundle-x86/build-record.json
           cmp bundle-image/build-record.json bundle-x86-shell/build-record.json
-          cp bundle-x86-shell/SHA256SUMS.txt SHA256SUMS-x86-shell.txt
-          cp bundle-image/SHA256SUMS.txt SHA256SUMS-image.txt
-          cp bundle-shell/SHA256SUMS.txt SHA256SUMS-shell.txt
-          cp bundle-x86/SHA256SUMS.txt SHA256SUMS-x86.txt
-          gh release upload "${TAG}" \
-            bundle-image/berryos.img bundle-image/manifest.txt \
-            bundle-image/boot-serial.log bundle-image/build-record.json \
-            bundle-shell/berryos-shell.img bundle-shell/berryos-cli.manifest.txt \
-            bundle-shell/cli-boot-serial.log \
-            bundle-x86/berryos-x86_64.img bundle-x86/berrydump-x86.log \
-            bundle-x86-shell/berryos-x86_64-shell-preview.img bundle-x86-shell/x86-shell-receipt.json \
-            bundle-x86-shell/x86-shell-evidence.zip SHA256SUMS-x86-shell.txt \
-            SHA256SUMS-image.txt SHA256SUMS-shell.txt SHA256SUMS-x86.txt \
-            --clobber
+          # Keep build paths stable. Publish one versioned name per edition.
+          python3 source/tools/release_assets.py . public-assets --tag "$TAG"
+          (cd public-assets && sha256sum --check --strict ./*.sha256)
+          for variant in full shell; do
+            python3 source/tools/verify-image-bundle.py public-assets --layout release \
+              --variant "$variant" --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+              --ref "$GITHUB_REF" --event "$GITHUB_EVENT_NAME" --require-boot-version \
+              --require-arch aarch64 --require-variant-stamp
+          done
+          python3 source/tools/verify-x86-mini.py public-assets --require-storage \
+            --release-record public-assets/build-record.json
+          gh release upload "${TAG}" public-assets/* --clobber
           echo "已挂到 Release ${TAG}"

@@ -109,6 +109,8 @@ if __name__ == '__main__':
     parser.add_argument('--release-record', type=Path)
     args = parser.parse_args()
     root = args.directory
-    verify(root / 'berryos-x86_64-shell-preview.img', root / 'x86-shell-receipt.json',
-           root / 'x86-shell-evidence.zip',
+    from release_assets import resolve
+    names, _ = resolve(root, 'preview')
+    verify(root / names['berryos-x86_64-shell-preview.img'], root / names['x86-shell-receipt.json'],
+           root / names['x86-shell-evidence.zip'],
            json.loads(args.release_record.read_text()) if args.release_record else None, args.require_storage)

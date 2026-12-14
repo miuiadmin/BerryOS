@@ -23,26 +23,22 @@ BerryOS 用同一套微内核面向手表、手机、平板、电脑和无头服
 - **x86_64** 已有最小启动移植，功能覆盖低于 ARM64。
 - **实体设备**仍是移植方向。模拟器已实现的功能，不等于某款手表、手机或电脑已适配。
 
-## 启动镜像
+## 选择 BerryOS
 
-BerryOS **按来宾架构与系统形态发布通用 raw `.img` 原盘**，不按虚拟化软件分别打包。[Release 工作流](https://github.com/miuiadmin/BerryOS/actions/workflows/release.yml)在 QEMU／AAVMF EFI 实靴两种 AArch64 镜像，并在 QEMU／OVMF 实靴 x86_64 EFI 诊断盘与预览盘：
+[下载发行镜像](https://github.com/miuiadmin/BerryOS/releases) · 先选虚拟机或设备的 **CPU 架构**，再选使用方式。镜像是可启动的 raw 硬盘，不是安装 ISO。`<版本>` 对应标签去掉开头的 `v`。
 
-| 来宾架构 | raw 原盘 | 已验启动行为 |
-| --- | --- | --- |
-| AArch64（ARM64） | `berryos.img` — 完整版 | EFI 引导冒烟；镜像含 GUI 组件 |
-| AArch64（ARM64） | `berryos-shell.img` — 纯 Shell | EFI 直接进入串口 `bsh`；CI 执行命令并检查 GUI 组件缺席 |
-| x86_64 | `berryos-x86_64.img` — EFI bring-up 盘 | OVMF 经商品 UEFI 固件自举 `berrydump` 诊断链（串口上报 q35 设备事实）；x86_64 产品 shell 是 x86 EFI 线的在途收敛目标 |
-| x86_64 | `berryos-x86_64-shell-preview.img` — GPT 预览 | QEMU 分别验证无 COM1 的 SATA/GOP/PS2 和无显卡的 USB/串口，进入 `mini>` 并运行两个指定前台程序。不是产品 `bsh`，也不是 beta.5 附件。 |
+| 版本 | 架构 | 下载文件 | 启动后 |
+| --- | --- | --- | --- |
+| **BerryOS Desktop** | ARM64 | `berryos-<版本>-desktop-arm64.img` | 图形桌面，包含启动器、文件和设置 |
+| **BerryOS Core** | ARM64 | `berryos-<版本>-core-arm64.img` | 直接进入 `bsh>`，不含图形服务 |
+| BerryOS Core Preview | x86_64 | `berryos-<版本>-core-preview-x86_64.img` | 实验性 `mini>`，并非完整 `bsh` |
+| BerryOS Diagnostics | x86_64 | `berryos-<版本>-diagnostics-x86_64.img` | 运行 EFI 硬件诊断，不是日常系统 |
 
-从 [Release 页](https://github.com/miuiadmin/BerryOS/releases)下载；`main` 的 `berryos-image`、历史产物键 `berryos-shell-vm` 、`berryos-x86-vm` 与 `berryos-x86-shell-preview` 也保留原盘和回执。已发布标签附件保留原样。
+**校验下载：** 同一版本的镜像、启动日志、清单与 `.sha256` 使用同一文件名前缀。下载该前缀的所有文件和共享的 `build-record.json`，在同一目录运行 `shasum -a 256 -c <前缀>.sha256`。Linux 也可用 `sha256sum -c`。不要混用不同版本的构建记录。
 
-在源码树运行 `just image-gpt`，可在 `out/gpt/` 一次生成两张 ARM64 原盘。两者共用内核和 BerryBoot，使用 GPT、FAT32 EFI 系统分区和 512 字节逻辑扇区。Shell 版由根卷中的 `etc/berry-variant` 选择交互模式，无需在宿主设置 `noktest` 或 `demo-face`。`just smoke-gpt` 在 AAVMF 上检查两种 Shell 拓扑和完整版。早期标签仍使用各自原有的盘格式。
+**旧版与本地构建：** beta.9 及之前的公开附件沿用原名。`just image-gpt` 继续生成 `out/gpt/berryos.img`（Desktop）和 `out/gpt/berryos-shell.img`（Core）。两版共用 EFI 和内核，启动方式由根卷决定。构建路径、CI 产物键和 `etc/berry-variant` 是内部接口，不随公开名称变化。
 
-Parallels Desktop 27（Apple Silicon，单核、1 GiB）已用 beta.4 发布版 Shell 盘实测：窗口显示真实 `bsh>`，通过双向串口执行命令。该标签不含窗口 USB 键盘驱动。该结果不代表桌面支持，也不代表其他虚拟机已通过验收。
-
-不同虚拟机使用同一来宾架构的原盘。若某工具要求另一种容器，可用 `just export-vm-images <image.img>` 在本地转换；转换不改变来宾架构，也不是启动兼容证明。VMware、VirtualBox 要分别从同一来宾构建启动，在窗口直接看到 `bsh>`、用键盘执行命令并见到结果；串口注入不算通过。
-
-**窗口键盘测试（ARM64 beta.5 与对应源码构建）：** 在已适配的 ARM64 ACPI 硬件布局上，Shell 可通过直连 USB HID 启动键盘和线性 GOP 控制台交互。在 Apple Silicon 安装 Parallels Desktop 27 及其命令行工具后，运行 `just image-gpt`，再执行 `python3 tools/smoke-arm64-window.py out/gpt/berryos-shell.img`。脚本新建单核、1 GiB 的临时虚拟机，核对原盘摘要，经虚拟键盘键入命令，串口只输出到文件。加 `--no-serial` 只抓屏，需人工确认。驱动当前只覆盖实测 PCI 控制器上直连的一个启动键盘，不涵盖任意 USB 控制器或集线器。已发布的 beta.4 原盘早于该驱动。
+ARM64 在指定配置的 VirtualBox 7.2.22 和 Parallels Desktop 27 上验证了桌面和命令行。VirtualBox 的 USB Tablet 点击路径见 [beta.9 说明](https://github.com/miuiadmin/BerryOS/releases/tag/v0.2.1-beta.9)。需要 VDI 或 VMDK 时用 `just export-vm-images <原盘.img>` 本地转换；转换不改变 CPU 架构。VMware 本体尚未验收。
 
 ## 快速上手
 
