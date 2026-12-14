@@ -1,6 +1,6 @@
 # products/qemu-virt-headless/product.toml —— 产品配方：QEMU virt 真无头（服务器形态）
 # v4 蓝图 P0 刀1 声明件（P0 刀3 的组装消费面）。定位：无头 = 一等产品形态
-# （form=server，与档位正交——L6+无头合法）；本刀只立配方与 schema 门，
+# （form=server-headless，与档位正交——L6+无头合法）；本刀只立配方与 schema 门，
 # 正向闭包剔除（无 berry-ui/gui-wmd/guifbd/gui-inputd/字库/符号 + 具名
 # boot gifts 解耦 GOP）归刀3 实装。十维整顿 Wave 8：按《多形态产品与
 # 板级组合规范》§4 清零 preset GUI 应用与 berry-launcher 默认壳。
@@ -12,7 +12,8 @@ schema = 1
 name = "berryos-qemu-headless"
 vendor = "berryos"
 board = "qemu-virt"
-form = "server"             # 无头形态（display 闭包剔除的配方轴）
+form = "server-headless"    # 无头形态（display 闭包剔除的配方轴——正式值，
+                             # 历史 server 别名归一；多形态规范 §「产品形态」）
 
 [platform]
 arch = "aarch64"
