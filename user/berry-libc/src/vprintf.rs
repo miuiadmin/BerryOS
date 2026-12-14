@@ -13,6 +13,34 @@ use core::arch::global_asm;
 
 use crate::{c_char, c_int, size_t, FILE};
 
+// SysV AMD64: reverse the integer slots for Grva::take (high to low).
+// 8 mod 16 on entry; each call has a 16-byte aligned stack. FP unsupported.
+#[cfg(target_arch = "x86_64")]
+global_asm!(
+    ".text",
+    ".globl snprintf",
+    "snprintf:",
+    "    push rcx",
+    "    push r8",
+    "    push r9",
+    "    mov rcx, rsp",
+    "    call berry_snprintf_impl",
+    "    add rsp, 24",
+    "    ret",
+    ".globl fprintf",
+    "fprintf:",
+    "    sub rsp, 8",
+    "    push rdx",
+    "    push rcx",
+    "    push r8",
+    "    push r9",
+    "    mov rdx, rsp",
+    "    call berry_fprintf_impl",
+    "    add rsp, 40",
+    "    ret",
+);
+
+#[cfg(target_arch = "aarch64")]
 global_asm!(
     ".globl snprintf",
     "snprintf:",                 // (buf=x0, size=x1, fmt=x2, ... 变参 x3..x7)
@@ -249,7 +277,7 @@ unsafe extern "C" fn berry_snprintf_impl(
             total += 1; // 返回「本应写满」的长度（C 语义）
         }
     };
-    unsafe { vformat(fmt, grva, 5, &mut out) };
+    unsafe { vformat(fmt, grva, if cfg!(target_arch = "x86_64") { 3 } else { 5 }, &mut out) };
     if size > 0 {
         unsafe { *buf.add(total.min(size - 1)) = 0 };
     }
@@ -271,7 +299,7 @@ unsafe extern "C" fn berry_fprintf_impl(f: *mut FILE, fmt: *const c_char, grva: 
         }
     };
     let _ = f; // FILE* 不看：console 是唯一后端（fwrite 同理）
-    unsafe { vformat(fmt, grva, 6, &mut out) };
+    unsafe { vformat(fmt, grva, if cfg!(target_arch = "x86_64") { 4 } else { 6 }, &mut out) };
     match err {
         Some(e) => {
             crate::io::pipe_signal(e);
