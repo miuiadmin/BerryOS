@@ -24,8 +24,21 @@ unsafe fn piix() -> bool {
     ok
 }
 
-unsafe fn wait(drq: bool) -> Option<()> {
-    for _ in 0..200_000 {
+// Write/flush can block on the host backing store well beyond an ordinary
+// PIO handshake. Keep the normal fast path; never replay an issued command.
+// TSC is a tick budget, not a calibrated clock. The independent sample cap
+// also bounds a stalled counter. Errors remain terminal even on a slow disk.
+unsafe fn wait_phase(drq: bool, committing: bool) -> Option<()> {
+    const HANDSHAKE: u32 = 200_000;
+    const COMMIT_LIMIT: u32 = 8_000_000;
+    const TICKS: u64 = 5_000_000_000;
+    let start = if committing {
+        core::arch::x86_64::_rdtsc()
+    } else {
+        0
+    };
+    let limit = if committing { COMMIT_LIMIT } else { HANDSHAKE };
+    for poll in 0..limit {
         let st = inb(STATUS);
         if matches!(st, 0 | 255) {
             return None;
@@ -38,6 +51,12 @@ unsafe fn wait(drq: bool) -> Option<()> {
                 return Some(());
             }
         }
+        if poll >= HANDSHAKE
+            && poll & 63 == 0
+            && core::arch::x86_64::_rdtsc().wrapping_sub(start) >= TICKS
+        {
+            return None;
+        }
         core::hint::spin_loop();
     }
     None
@@ -47,7 +66,7 @@ unsafe fn issue(lba: u8, cmd: u8) -> Option<()> {
     for _ in 0..4 {
         let _ = inb(CONTROL);
     }
-    wait(false)?;
+    wait_phase(false, false)?;
     if inb(BASE + 6) & 0x10 == 0 {
         return None;
     }
@@ -59,7 +78,7 @@ unsafe fn issue(lba: u8, cmd: u8) -> Option<()> {
     for _ in 0..4 {
         let _ = inb(CONTROL);
     }
-    wait(true)
+    wait_phase(true, false)
 }
 unsafe fn input(lba: u8, cmd: u8) -> Option<[u8; 512]> {
     issue(lba, cmd)?;
@@ -69,7 +88,7 @@ unsafe fn input(lba: u8, cmd: u8) -> Option<[u8; 512]> {
         asm!("in ax, dx",in("dx") BASE,out("ax") v, options(nostack));
         chunk.copy_from_slice(&v.to_le_bytes());
     }
-    wait(false)?;
+    wait_phase(false, false)?;
     Some(data)
 }
 
@@ -117,12 +136,12 @@ impl Disk {
                 let v = u16::from_le_bytes([chunk[0], chunk[1]]);
                 asm!("out dx, ax", in("dx") BASE, in("ax") v, options(nostack));
             }
-            wait(false)?;
+            wait_phase(false, true)?;
             outb(STATUS, 0xe7);
             for _ in 0..4 {
                 let _ = inb(CONTROL);
             }
-            wait(false)?;
+            wait_phase(false, true)?;
             (self.read(lba)? == *bytes).then_some(())
         }
     }

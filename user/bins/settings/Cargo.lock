@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "berry-telface"
-version = "0.2.1-beta.7"
+version = "0.2.1-beta.8"
 
 [[package]]
 name = "berry-text"
@@ -124,7 +124,7 @@ version = "0.2.0"
 
 [[package]]
 name = "berry-tierface"
-version = "0.2.1-beta.7"
+version = "0.2.1-beta.8"
 
 [[package]]
 name = "berry-tls"
