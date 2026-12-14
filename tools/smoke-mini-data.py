@@ -19,10 +19,13 @@ def drive(path):
     return str(path.resolve()).replace(',', ',,')
 
 
-def boot(args, disk, label, cases, serial='BERRYDATA1'):
+def boot(args, disk, label, cases, serial='BERRYDATA1', *, slow_write=False):
     with tempfile.TemporaryDirectory() as td:
         variables = Path(td) / 'vars.fd'
         shutil.copyfile(args.vars, variables)
+        # Limit only the throwaway data disk. The first write may burst;
+        # the second forces a delayed completion independent of CPU speed.
+        limit = ',throttling.bps-write=1024' if slow_write else ''
         cmd = ['qemu-system-x86_64', '-machine', 'pc', '-accel', 'tcg', '-m', '256',
                '-display', 'none', '-monitor', 'none', '-nic', 'none', '-no-reboot',
                '-vga', 'none', '-serial', 'stdio',
@@ -30,7 +33,7 @@ def boot(args, disk, label, cases, serial='BERRYDATA1'):
                '-drive', f'if=pflash,format=raw,file={drive(variables)}',
                '-drive', f'if=none,id=os,format=raw,snapshot=on,file={drive(args.image)}',
                '-device', 'ide-hd,bus=ide.0,unit=0,drive=os,bootindex=0',
-               '-drive', f'if=none,id=data,format=raw,file={drive(disk)}',
+               '-drive', f'if=none,id=data,format=raw,file={drive(disk)}{limit}',
                '-device', f'ide-hd,bus=ide.0,unit=1,drive=data,serial={serial}']
         with (args.output / (label+'.log')).open('xb') as log, subprocess.Popen(
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
@@ -140,7 +143,7 @@ def smoke(args):
         boot(args, disk, 'save', [stored, ('echo '+token+' > /data/note',''),
             ('upper test >> /data/note',''), ('cat /data/note',token+'\nTEST\n'),
             ('ls /data','note\n'), ('echo x > /etc/version','data: operation failed\n'),
-            ('echo x > /data/../etc','data: operation failed\n')])
+            ('echo x > /data/../etc','data: operation failed\n')], slow_write=True)
         saved = disk.read_bytes()
         if saved == blank or saved[:512] != blank[:512] or saved[1536:] != blank[1536:]:
             raise ValueError('unexpected changed sectors')
