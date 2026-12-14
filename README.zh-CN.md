@@ -55,6 +55,19 @@ just download diagnostics   # x86_64 诊断工具
 
 ARM64 在指定配置的 VirtualBox 7.2.22 和 Parallels Desktop 27 上验证了桌面和命令行。VirtualBox 的 USB Tablet 点击路径见 [beta.9 说明](https://github.com/miuiadmin/BerryOS/releases/tag/v0.2.1-beta.9)。需要 VDI 或 VMDK 时用 `just export-vm-images <原盘.img>` 本地转换；转换不改变 CPU 架构。VMware 本体尚未验收。
 
+### Desktop · 保存桌面偏好（ARM64 / QEMU virt）
+
+需要带图形前端的 QEMU、AAVMF 和 Python 3.11+。启动原盘使用临时快照，偏好和布局写入构建目录外的独立数据盘：
+
+```sh
+image=$(just download desktop)  # 已有原盘时直接设置 image 为其路径
+profile="$HOME/BerryOS/Desktop/data.img"
+just desktop-data "$profile"   # 仅首次创建，不覆盖已有盘
+just run-desktop "$image" "$profile"
+```
+
+在设置第 3 页切换主题或语言，返回主页，等待写入完成并退出 QEMU。重新运行最后一条命令即可复用偏好。关机后备份 17 MiB 的数据盘，勿与 Core 混用。`just smoke-desktop-data "$image"` 在新目录创建两张测试盘，通过四次冷启动（A/A/B/A）核对 FAT 文件和屏幕。验证范围是桌面偏好，不代表所有应用数据、异常断电恢复或其他虚拟机的 SATA 持久化。
+
 ### Core · 独立持久化数据盘（ARM64 / QEMU virt）
 
 准备好 Python 3.11+、QEMU 和 AAVMF 固件后，在仓库根目录执行：

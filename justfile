@@ -3267,6 +3267,18 @@ smoke-gpt: image-gpt
     SMOKE_CLI_LEGS=cli-efi,cli-nogfx {{BASH}} tools/smoke-cli.sh "{{KERNEL}}" "{{BOOT_EFI}}" "{{BOOT_DIR}}/hello.txt" "{{AAVMF_CODE}}" out/gpt/berryos-shell.img
     {{BASH}} tools/smoke-image.sh out/gpt/berryos.img "{{AAVMF_CODE}}" "{{AAVMF_VARS}}"
 
+# Create a new Desktop profile, never overwriting a Core or existing disk.
+desktop-data data="out/desktop-data.img":
+    python3 tools/desktop_data.py create {{quote(data)}}
+
+# Launch the ARM64 GUI using the host QEMU display and a dedicated profile.
+run-desktop image="out/gpt/berryos.img" data="out/desktop-data.img":
+    python3 tools/desktop_data.py run {{quote(image)}} {{quote(data)}} --code "{{AAVMF_CODE}}"
+
+# Isolated cold boots: change, restore, clean profile, restore again.
+smoke-desktop-data image="out/gpt/berryos.img" output="out/desktop-data-test":
+    python3 tools/smoke-desktop-data.py {{quote(image)}} --output {{quote(output)}} --code "{{AAVMF_CODE}}"
+
 # Create a separate ARM64 Core data disk once (exclusive, no overwrite).
 core-data data="out/core-data.img":
     python3 tools/core_data.py create {{quote(data)}}
