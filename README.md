@@ -55,6 +55,21 @@ Pick one command. It downloads the image and its own verification files into `ou
 
 ARM64 desktop and console boots were tested on specific VirtualBox 7.2.22 and Parallels Desktop 27 profiles. See the [beta.9 notes](https://github.com/miuiadmin/BerryOS/releases/tag/v0.2.1-beta.9) for VirtualBox USB Tablet support. If required, use `just export-vm-images <disk.img>` to convert to VDI or VMDK locally. Conversion does not change the guest CPU architecture. VMware guest boot has not been verified.
 
+### Native SATA data disk · ARM64 (from v0.2.1-beta.11)
+
+Use the same raw image as QEMU, not a hypervisor-specific OS. Tested layout: VirtualBox 7.2.22 on Apple Silicon, Other_arm64, EFI, one CPU, 2048 MiB, VMSVGA 32 MiB, xHCI USB keyboard and USB Tablet, no NIC or serial, Intel AHCI with two ports. Only the measured high-MMIO PCI layout is supported. With `just`, Python 3.11+ and `qemu-img`, use a **new directory** for the pair:
+
+```sh
+image=$(just download core)   # for Desktop use desktop and desktop-data instead
+pair="$HOME/BerryOS/Core-SATA"   # use a different directory for Desktop
+mkdir -p "$HOME/BerryOS" && mkdir "$pair" &&
+  just core-data "$pair/data.img" &&
+  just export-vm-images "$image" system "$pair" &&
+  just export-vm-images "$pair/data.img" data-volume "$pair"
+```
+
+Attach `system.vdi` to port **0** and `data-volume.vdi` to **1**. This is a one-time conversion. Reuse and back up the writable **VDI** while powered off, not the original empty IMG. Never hot-swap. Core: check `df` shows 16334 KiB and use uppercase root names such as `NOTE.TXT`. Desktop: change language or theme on Settings page 3, return Home, wait and restart. Missing or rejected disks can leave you in RAM-only mode. This is a 16 MiB FAT16 profile, not a writable OS partition, general SATA driver, physical hardware or VMware certification.
+
 ### Desktop · Persistent preferences (ARM64 / QEMU virt)
 
 Use QEMU with a graphical display backend, AAVMF and Python 3.11+. The original Desktop image boots with a temporary overlay. Use a separate profile for settings and layout, outside the build tree:

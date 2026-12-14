@@ -33,6 +33,7 @@ mod kstack; // Wave 0 W0-8b：带 4KiB 硬件未映射守卫页的高半内核�
 mod ktest;
 mod linear_console;
 mod usb_console;
+mod native_storage;
 mod mem; // GUI-0：本仓 mem* 整数版覆写（内核 SIMD-free 合同 builtins 半边）
 mod mm;
 mod pi;
@@ -2580,7 +2581,25 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // bit 2 = USER_ENV_GUI_OFF（rootfs 内 `etc/boot-params.toml` 第四键
     // `gui = false`——帧缓存在席也不拉 GUI 服务；键缺席位不置 = 逐字零漂移）。
     // 调度域遗漏审计 S27：bit 3 = USER_ENV_IT_WAIT（`opt/berry/itwait` 在位）。
-    let svcmgr_env = (if desktop_keys { 1 << 4 } else { 0 })
+    // Keep the AHCI capability separate from the absent virtio window. Only
+    // the production data service receives a mapping. x1[63:32] carries its
+    // actual handle, independent of framebuffer and keyboard slot counts.
+    let mut storage = 0usize;
+    if prod_form() && rootfs_present && (shell_image || native_desktop)
+        && berry_hal_aarch64::high_mmio()
+        && keyboard_hint as u32 == 0x8a80_0000
+    {
+        if let Some(base) = native_storage::controller() {
+            if let Ok(device) = vmo::Vmo::create_mmio(base, 4096) {
+                if let Ok(h) = ht_svcmgr.insert(handle::KernelObj::Vmo(device),
+                        handle::RIGHT_READ | handle::RIGHT_WRITE | handle::RIGHT_MAP) {
+                    storage = (h as usize) << 32;
+                    berry_hal_aarch64::uart_puts(b"storage: AHCI port 1 present\n");
+                }
+            }
+        }
+    }
+    let svcmgr_env = storage | (if desktop_keys { 1 << 4 } else { 0 })
         | (if demo_face { 0 } else { USER_ENV_DEMO_OFF })
         | (if prod_form() { USER_ENV_PROD_FORM } else { 0 })
         | (if (serial_board && !native_desktop) || bootparams::gui_off() { USER_ENV_GUI_OFF } else { 0 })
