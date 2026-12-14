@@ -501,6 +501,7 @@ dependencies = [
  "berry-appproto",
  "berry-blkproto",
  "berry-cbox",
+ "berry-crypto",
  "berry-exec",
  "berry-fsclient",
  "berry-fsproto",

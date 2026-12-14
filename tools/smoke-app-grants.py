@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """After just build: exercise svcmgr's filesystem admission on ARM64, not a mock.
 
-Repack the real MMS application with one extra capability request. Boot two
-fresh rootfs archives; never modify the staged application or the boot disk.
+Repack MMS with an extra capability request, then replace a privileged
+executable without changing the ID, entry or manifest. No original is edited.
 """
 import argparse
 import hashlib
@@ -42,40 +42,50 @@ def prepare(tmp):
     mkapp = ROOT / 'tools/mkapp/cargo-target' / host / 'release/mkapp'
     mkcpio = ROOT / 'tools/mkcpio/cargo-target' / host / 'release/mkcpio'
     base = ROOT / 'rootfs.cpio'
-    src = tmp / 'MMS'
-    shutil.copytree(USER / 'userbins/app-stage/MMS', src)
-    manifest = src / 'manifest.toml'
-    text = manifest.read_text(encoding='utf-8')
-    anchor = '[capabilities]\nconsole = false\n'
-    require(text.count(anchor) == 1 and 'fs =' not in text, 'unexpected MMS capabilities')
-    manifest.write_text(text.replace(anchor, anchor + 'fs = ["rootfs"]\n'), encoding='utf-8')
-    candidate = tmp / 'MMS.bap'
-    subprocess.run([mkapp, candidate, src], check=True, cwd=USER)
+    stage = USER / 'userbins/app-stage'
     source = (ROOT / 'tools/rootfs-manifest.toml').read_text(encoding='utf-8')
-    slot = 'userbins/app/MMS.bap'
-    require(source.count(slot) == 1, 'expected exactly one MMS package in platform image')
-    # The generated path is relative to the user directory; no checkout path
-    # or arbitrary environment string is interpolated into the TOML.
-    recipe = tmp / 'manifest.toml'
-    recipe.write_text(source.replace(slot, candidate.relative_to(USER).as_posix()), encoding='utf-8')
-    denied = tmp / 'denied.cpio'
-    subprocess.run([mkcpio, denied, '--manifest', recipe], check=True, cwd=USER)
-    before, after = catalog(base), catalog(denied)
-    changed = {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
-    require(changed == {b'app/MMS.bap'}, f'unexpected rootfs delta: {changed}')
-    return base, denied
+    before = catalog(base)
+    yield base, None
+    for app, reason in [('MMS', b'fs'), ('TERMINAL', b'content')]:
+        src = tmp / app
+        shutil.copytree(stage / app, src)
+        manifest = src / 'manifest.toml'
+        if app == 'MMS':
+            text = manifest.read_text(encoding='utf-8')
+            anchor = '[capabilities]\nconsole = false\n'
+            require(text.count(anchor) == 1 and 'fs =' not in text, 'unexpected MMS capabilities')
+            manifest.write_text(text.replace(anchor, anchor + 'fs = ["rootfs"]\n'), encoding='utf-8')
+        else:
+            # Keep a valid architecture and entry name. mkapp rebuilds the inner
+            # checksums, so a self-consistent but different executable is tested.
+            target = src / 'bin/berry-term'
+            shutil.copyfile(stage / 'MMS/bin/messages', target)
+            require(manifest.read_bytes() == (stage / app / 'manifest.toml').read_bytes(),
+                    'terminal manifest changed')
+        candidate = tmp / f'{app}.bap'
+        subprocess.run([mkapp, candidate, src], check=True, cwd=USER)
+        slot = f'userbins/app/{app}.bap'
+        require(source.count(slot) == 1, f'expected one {slot} in platform image')
+        recipe = tmp / f'{app}.toml'
+        recipe.write_text(source.replace(slot, candidate.relative_to(USER).as_posix()), encoding='utf-8')
+        rejected = tmp / f'{app}.cpio'
+        subprocess.run([mkcpio, rejected, '--manifest', recipe], check=True, cwd=USER)
+        after = catalog(rejected)
+        changed = {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
+        require(changed == {f'app/{app}.bap'.encode()}, f'unexpected rootfs delta: {changed}')
+        yield rejected, (app.encode(), reason)
 
 
 def verify(log, denied):
     require(log.count(b'BerryOS boot ') == 1 and log.count(b'ROOTFS ok src=fwcfg') == 1,
             'missing or repeated direct boot')
     require(b'panic' not in log and b'X86 FAIL' not in log, 'unexpected fault')
-    expect = APPS - {b'MMS'} if denied else APPS
+    expect = APPS - {denied[0]} if denied else APPS
     # Early UART trace characters may precede a line; check full receipt suffixes.
     apps = re.findall(rb'app ([A-Z0-9]+) gui deferred\n', log)
     require(len(apps) == len(expect) and set(apps) == expect, f'wrong deferred set {apps}')
-    refused = re.findall(rb'eco: app ([A-Z0-9]+) fs denied\n', log)
-    require(refused == ([b'MMS'] if denied else []), f'wrong refused set {refused}')
+    refused = re.findall(rb'eco: app ([A-Z0-9]+) (fs|content) denied\n', log)
+    require(refused == ([denied] if denied else []), f'wrong refused set {refused}')
     require(re.findall(rb'APPUI ok n=(\d+)\n', log) == [str(len(expect)).encode()], 'UI count')
     require(re.findall(rb'APP ok n=(\d+)\n', log) == ([] if denied else [b'10']), 'batch count')
 
@@ -109,7 +119,7 @@ def boot(kernel, rootfs, log, timeout, denied):
                     vm.kill()
                     vm.wait()
     verify(log.read_bytes().replace(b'\r', b''), denied)
-    print(f'PASS {log.name}: MMS={"denied" if denied else "deferred"}, '
+    print(f'PASS {log.name}: denied={denied}, '
           f'rootfs SHA256={hashlib.sha256(rootfs.read_bytes()).hexdigest()}')
 
 
@@ -122,9 +132,9 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     # Keep both paths reproducible and avoid changing tracked files or build IDs.
     with tempfile.TemporaryDirectory(prefix='admission-', dir=USER / 'userbins') as tmp:
-        base, denied = prepare(Path(tmp))
-        boot(kernel, base, args.output / 'base.log', args.timeout, False)
-        boot(kernel, denied, args.output / 'denied.log', args.timeout, True)
+        for image, name in zip(prepare(Path(tmp)), ('base', 'denied', 'replaced'), strict=True):
+            rootfs, denied = image
+            boot(kernel, rootfs, args.output / f'{name}.log', args.timeout, denied)
 
 
 if __name__ == '__main__':

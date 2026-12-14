@@ -129,13 +129,6 @@ build-user:
     "$ELF2FLAT" \
         cargo-target/aarch64-unknown-none/release/dpgp \
         userbins/dpgp.bin --max 8192
-    CARGO_TARGET_DIR=cargo-target cargo build --release
-    "$ELF2FLAT" \
-        cargo-target/aarch64-unknown-none/release/abuser \
-        ../kernel/src/userbins/abuser.bin --max 4096
-    "$ELF2FLAT" \
-        cargo-target/aarch64-unknown-none/release/svcmgr \
-        ../kernel/src/userbins/svcmgr.bin --max 196608
     # G-eco-d：std 面——stdhello（musl target + berry-libc shim + berry-ld
     # 剥 musl crt；-zmax-page-size=4096 压 PT_LOAD 间隙，G-eco-a 同款教训）。
     # d-3c：hexyl（上游 main.rs 逐字 + 生态依赖树全量——D4 路线①最终验证）。
@@ -424,6 +417,15 @@ build-user:
         fi
         "$MKAPP" "userbins/app/$id.bap" "userbins/app-stage/$id"
     done
+    # svcmgr 内嵌特权预装包的 SHA-256，故先完成打包，再构建监管器。
+    # 摘要取自本次 mkapp 的输出，不从运行时根卷或包内校验表导入。
+    CARGO_TARGET_DIR=cargo-target cargo build --release
+    "$ELF2FLAT" \
+        cargo-target/aarch64-unknown-none/release/abuser \
+        ../kernel/src/userbins/abuser.bin --max 4096
+    "$ELF2FLAT" \
+        cargo-target/aarch64-unknown-none/release/svcmgr \
+        ../kernel/src/userbins/svcmgr.bin --max 196608
     # G-eco-c/d + app-0：rootfs.cpio（hello + stdhello + hexyl + bsh + fail + bench1 + fsmgr + vprobe + vblk + vnet ELF 本体——装载走
     # svcmgr 流式 cpio/ELF 链，非 include_bytes 内嵌；产物在仓库根 =
     # `run-rootfs` 既有约定；条目按名排序 = 确定性输出。app-0 起加
