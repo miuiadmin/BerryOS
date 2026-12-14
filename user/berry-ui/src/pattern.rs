@@ -825,6 +825,7 @@ pub struct NavHost {
     anim: Option<NavAnim>,
     popped: [Option<NodeId>; NAV_DEPTH_MAX],
     popped_n: usize,
+    ceiling: berry_gfx::tier::EffectsTier,
     vp_w: u32,
 }
 
@@ -837,8 +838,15 @@ impl NavHost {
             anim: None,
             popped: [None; NAV_DEPTH_MAX],
             popped_n: 0,
+            ceiling: berry_gfx::tier::EffectsTier::E2SimpleFadeSlide,
             vp_w: 0,
         }
+    }
+
+    /// Install a projected policy; the current renderer still caps the result.
+    /// Tightening the limit also affects the in-flight slide at its next tick.
+    pub fn set_render_plan(&mut self, plan: &berry_gfx::caps::TierRenderPlan) {
+        self.ceiling = plan.effects.tier;
     }
 
     fn enqueue_popped(&mut self, node: NodeId) {
@@ -930,12 +938,11 @@ impl NavHost {
     /// 过渡推进（帧循环调；无过渡 → false 零开销；起拍 = 首次 tick）。
     pub fn tick<const N: usize>(&mut self, ui: &mut Ui<N>, now_ns: u64) -> bool {
         let Some(a) = &mut self.anim else { return false };
+        let target = berry_gfx::caps::Device::new().page_slide_ns(self.ceiling);
         let start = match a.start {
             Some(t) => t,
             None => {
                 let period = ui.vsync().0;
-                let target = berry_gfx::caps::Device::new()
-                    .page_slide_ns(berry_gfx::tier::EffectsTier::E2SimpleFadeSlide);
                 a.duration_ns = if period > target / 2 {
                     0
                 } else {
@@ -952,7 +959,7 @@ impl NavHost {
         let telemetry = ui.telemetry();
         let overloaded = telemetry.frames().saturating_sub(a.first_frame) >= 2
             && telemetry.last(2).all(|r| r.presented && r.actual_ns != 0 && r.jank);
-        if elapsed >= a.duration_ns || overloaded {
+        if target == 0 || elapsed >= a.duration_ns || overloaded {
             self.finish_anim(ui);
             return true;
         }
@@ -3006,6 +3013,44 @@ mod tests {
         assert!(nav.tick(&mut ui, NAV_ANIM_NS));
         assert_eq!(nav.take_popped(), Some(p1), "出栈完结移交宿主 remove");
         assert_eq!(nav.take_popped(), None, "移交幂等一次性");
+    }
+
+    #[test]
+    fn nav_honors_projected_limits_even_in_flight() {
+        use berry_gfx::tier::{GpuTier, HardwareCaps, RuntimePressure, THERMAL_CRITICAL};
+        let dev = berry_gfx::caps::Device::new();
+        let mut hw = HardwareCaps::zeroed();
+        let normal = RuntimePressure::nominal();
+        let headless = dev.tier_render_plan(&hw, &normal);
+        hw.has_display = true;
+        hw.primary_width_vp = 1080;
+        hw.gpu_kind = GpuTier::G1SwRaster;
+        let healthy = dev.tier_render_plan(&hw, &normal);
+        let mut critical = normal;
+        critical.thermal_level = THERMAL_CRITICAL;
+        let mut reduced = normal;
+        reduced.reduce_motion = true;
+        for cap in [headless, dev.tier_render_plan(&hw, &critical), dev.tier_render_plan(&hw, &reduced)] {
+            let (mut ui, root) = host();
+            let mut nav = NavHost::new();
+            let frame = nav.attach(&mut ui, root).unwrap();
+            let page = stack(&mut ui, frame).unwrap();
+            nav.set_render_plan(&cap);
+            nav.push(&mut ui, page).unwrap();
+            assert!(nav.tick(&mut ui, 0));
+            assert_eq!(ui.bounds(page).unwrap().x, 0);
+            nav.set_render_plan(&healthy);
+            assert!(!nav.tick(&mut ui, 1));
+            assert!(nav.pop(&mut ui));
+            assert!(nav.tick(&mut ui, 2));
+            assert_eq!(nav.take_popped(), None);
+            nav.set_render_plan(&cap);
+            assert!(nav.tick(&mut ui, 3));
+            assert_eq!(nav.take_popped(), Some(page));
+            nav.set_render_plan(&healthy);
+            assert!(!nav.tick(&mut ui, 4));
+            assert_eq!(nav.take_popped(), None);
+        }
     }
 
     #[test]
