@@ -9,9 +9,9 @@ import runpy
 import zipfile
 
 
-def verify(image, receipt, evidence, record=None):
+def verify(image, receipt, evidence, record=None, require_storage=False):
     info = json.loads(receipt.read_text())
-    if info.get('schema') != 1 or info.get('arch') != 'x86_64' or info.get('variant') != 'mini-shell-preview':
+    if info.get('schema') not in (1, 2) or info.get('arch') != 'x86_64' or info.get('variant') != 'mini-shell-preview':
         raise ValueError('not an x86_64 mini-shell receipt')
     if info['image_sha256'] != hashlib.sha256(image.read_bytes()).hexdigest():
         raise ValueError('raw disk digest mismatch')
@@ -34,6 +34,27 @@ def verify(image, receipt, evidence, record=None):
         if b['input'] == 'ps2':
             prefix = '' if b['format'] == 'raw' else b['format'] + '/'
             required.update(prefix + f for f in ('boot.ppm', 'shell.ppm', 'scroll.ppm', 'window.log'))
+    if require_storage and info['schema'] != 2:
+        raise ValueError('storage evidence required')
+    if info['schema'] == 2:
+        token = info['storage_token']
+        if not re.fullmatch('[a-f0-9]{12}', token):
+            raise ValueError('invalid data challenge')
+        required.update(('' if b['format'] == 'raw' else b['format'] + '/') + 'data.ppm'
+                        for b in boots if b['input'] == 'ps2')
+        proof = {
+            'save': [f'echo {token} > /data/note', 'upper test >> /data/note',
+                     f'cat /data/note\n{token}\nTEST', 'ls /data\nnote'],
+            'recover': ['storage\n/data: persistent', f'cat /data/note\n{token}\nTEST',
+                        'upper > /data/note', 'status\n2', f'cat /data/note\n{token}\nTEST'],
+            'fallback': [f'cat /data/note\n{token}', 'rm /data/note'],
+            'removed': ['ls /data', 'cat /data/note\ndata: operation failed'],
+            'both-bad': ['storage\n/data: I/O error', 'echo new > /data/note\ndata: operation failed'],
+            'wrong-serial': ['storage\n/data: RAM only', 'cat /data/note\nhi'],
+            'wrong-header': ['storage\n/data: RAM only', 'cat /data/note\nhi'],
+        }
+        required.update(f'data/{name}.log' for name in proof)
+        required.update(('data/window-write.ppm','data/window-read.ppm'))
     with zipfile.ZipFile(evidence) as z:
         if (len(z.namelist()) != len(required) or set(z.namelist()) != required
                 or set(info['evidence']) != required):
@@ -43,6 +64,23 @@ def verify(image, receipt, evidence, record=None):
                 raise ValueError('oversized evidence item')
             if hashlib.sha256(z.read(item)).hexdigest() != info['evidence'][item.filename]:
                 raise ValueError(f'bad evidence digest: {item.filename}')
+        if info['schema'] == 2:
+            for phase in ('write', 'read'):
+                rows = ['mini> storage', '/data: persistent']
+                if phase == 'write':
+                    rows += ['mini> echo '+token+' > /data/n', 'mini> upper persistent >> /data/n']
+                rows += ['mini> cat /data/n', token, 'PERSISTENT', 'mini> ']
+                if not helpers['pixels'](z.read('data/window-'+phase+'.ppm'), rows):
+                    raise ValueError('persistent window challenge mismatch: '+phase)
+            for case, commands in proof.items():
+                log = z.read(f'data/{case}.log').replace(b'\r', b'')
+                if log.count(b'X86 EFI user pages RX+RW-NX ok\n') != 1:
+                    raise ValueError(f'{case}: wrong boot count')
+                for command in commands:
+                    marker = ('mini> ' + command + '\n').encode('ascii')
+                    _, found, log = log.partition(marker)
+                    if not found or not log.startswith(b'mini> '):
+                        raise ValueError(f'{case}: missing storage receipt {command!r}')
         for name, index in [('serial.log', 1), ('changed.log', 2)]:
             log = z.read(name).replace(b'\r', b'')
             token = tokens[index].encode('ascii')
@@ -67,9 +105,10 @@ def verify(image, receipt, evidence, record=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
+    parser.add_argument('--require-storage', action='store_true')
     parser.add_argument('--release-record', type=Path)
     args = parser.parse_args()
     root = args.directory
     verify(root / 'berryos-x86_64-shell-preview.img', root / 'x86-shell-receipt.json',
            root / 'x86-shell-evidence.zip',
-           json.loads(args.release_record.read_text()) if args.release_record else None)
+           json.loads(args.release_record.read_text()) if args.release_record else None, args.require_storage)

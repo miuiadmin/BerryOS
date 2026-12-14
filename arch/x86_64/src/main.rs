@@ -40,6 +40,10 @@ mod efi_keyboard;
 mod mini_fs;
 #[cfg(feature = "mini-shell")]
 mod mini_exec;
+#[cfg(feature = "mini-shell")]
+mod mini_data;
+#[cfg(feature = "mini-shell")]
+mod mini_disk;
 mod efi_user_stack;
 mod efi_user_tls;
 mod efi_window;
@@ -270,6 +274,8 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
             serial_puts(b"X86 EFI rootfs user ELF entry=0x");
             put_hex32(entry as u32);
             serial_puts(b"\n");
+            #[cfg(feature = "mini-shell")]
+            mini_data::init();
             EFI_CONSOLE_PROBE.store(true, Ordering::Relaxed);
             let roundtrip = sys_roundtrip_payload(entry, rx, boot);
             EFI_CONSOLE_PROBE.store(false, Ordering::Relaxed);
@@ -1362,9 +1368,17 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shel
     #[cfg(feature = "mini-shell")]
     if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) {
         match nr {
-            SYS_DONE if mini_exec::child() => return unsafe { mini_exec::finish(arg, frame) },
+            SYS_DONE if mini_exec::child() => {
+                let status = unsafe { mini_exec::finish(arg, frame) };
+                return mini_data::finish(status);
+            }
+            SYS_PROBE_CONSOLE_WRITE if mini_exec::child() && mini_data::capture(arg) => return 0,
+            9..=11 if !mini_exec::child() => return mini_data::syscall(nr, arg),
             7 => return mini_exec::append(arg),
-            8 => return unsafe { mini_exec::run(arg, frame) },
+            8 if !mini_exec::child() => {
+                let status = unsafe { mini_exec::run(arg, frame) };
+                return if status == 0 { 0 } else { mini_data::finish(status) };
+            }
             _ => (),
         }
     }
