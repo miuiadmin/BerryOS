@@ -74,11 +74,35 @@ pub struct Node {
 #[derive(Debug)]
 pub struct Tree {
     root: Vec<Node>,
+    // No path component selects this root. Both roots share one allocation budget.
+    inactive: Vec<Node>,
+    private: bool,
 }
 
 impl Tree {
     pub fn new() -> Self {
-        Tree { root: Vec::new() }
+        Tree { root: Vec::new(), inactive: Vec::new(), private: false }
+    }
+
+    /// Scope a private endpoint operation to a disjoint namespace. Only the
+    /// dispatcher chooses a namespace, never a path or request field. The closure
+    /// cannot return a borrowed node. Restore even if a host test unwinds.
+    pub fn with_private<R>(&mut self, op: impl FnOnce(&mut Self) -> R) -> R {
+        // A nested private operation must never select the public tree.
+        if self.private {
+            return op(self);
+        }
+        struct Restore<'a>(&'a mut Tree);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                core::mem::swap(&mut self.0.root, &mut self.0.inactive);
+                self.0.private = false;
+            }
+        }
+        core::mem::swap(&mut self.root, &mut self.inactive);
+        self.private = true;
+        let restore = Restore(self);
+        op(restore.0)
     }
 
     /// 分片写（v1 do_put 语义不变量 + 多段路径面）：命中文件写 / 命中目录
@@ -325,12 +349,12 @@ impl Tree {
 
     /// 全局文件节点计数（帽执法面——扫描实现：树 ≤ 24 节点，免维护计数）。
     fn count_files(&self) -> usize {
-        count_kind(&self.root, false)
+        count_kind(&self.root, false) + count_kind(&self.inactive, false)
     }
 
     /// 全局目录节点计数。
     fn count_dirs(&self) -> usize {
-        count_kind(&self.root, true)
+        count_kind(&self.root, true) + count_kind(&self.inactive, true)
     }
 }
 
@@ -450,6 +474,54 @@ mod tests {
             ReadRes::Win(s, m) => (s.to_vec(), m),
             _ => panic!("非 Win：{r:?}"),
         }
+    }
+
+    #[test]
+    fn identical_paths_never_alias_or_leak_names() {
+        let mut t = Tree::new();
+        let path = b"DATA\0APPQUIET\0note";
+        t.with_private(|s| {
+            assert_eq!(s.mkdir(b"DATA"), ST_OK);
+            assert_eq!(s.mkdir(b"DATA\0APPQUIET"), ST_OK);
+            assert_eq!(s.put(path, 0, b"private"), ST_OK);
+        });
+        assert!(matches!(t.read(path, 0), ReadRes::Miss));
+        assert_eq!(t.stat(b"DATA"), StatRes::Noent);
+        assert_eq!(t.list_root(&mut [0; LIST_MAX]), 0);
+        assert_eq!(t.unlink(path), ST_NOENT);
+        assert_eq!(t.mkdir(b"DATA"), ST_OK);
+        assert_eq!(t.mkdir(b"DATA\0APPQUIET"), ST_OK);
+        assert_eq!(t.put(path, 0, b"public"), ST_OK);
+        t.with_private(|s| {
+            assert_eq!(win(s.read(path, 0)).0, b"private");
+            s.with_private(|nested| {
+                assert_eq!(win(nested.read(path, 0)).0, b"private");
+                assert_eq!(nested.mkdir(b"DATA\0OTHER"), ST_OK);
+                assert_eq!(nested.put(b"DATA\0OTHER\0note", 0, b"other"), ST_OK);
+                assert_eq!(win(nested.read(path, 0)).0, b"private");
+            });
+            assert_eq!(s.unlink(path), ST_OK);
+        });
+        assert_eq!(win(t.read(path, 0)).0, b"public");
+    }
+
+    #[test]
+    fn both_namespaces_consume_the_original_limits() {
+        let mut t = Tree::new();
+        for i in 0..FILE_COUNT_MAX {
+            assert_eq!(t.put(&[b'a' + i as u8], 0, b"x"), ST_OK);
+        }
+        t.with_private(|s| {
+            assert_eq!(s.trunc(b"file", 1), ST_FULL);
+            assert_eq!(s.put(b"file", 0, b"x"), ST_FULL);
+            for i in 0..DIR_COUNT_MAX {
+                assert_eq!(s.mkdir(&[b'A' + i as u8]), ST_OK);
+            }
+        });
+        assert_eq!(t.mkdir(b"outside"), ST_FULL);
+        assert_eq!(t.unlink(b"a"), ST_OK);
+        assert_eq!(t.with_private(|s| s.put(b"file", 0, b"x")), ST_OK);
+        assert_eq!(t.put(b"a", 0, b"x"), ST_FULL);
     }
 
     #[test]

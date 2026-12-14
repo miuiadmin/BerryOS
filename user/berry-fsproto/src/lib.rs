@@ -127,7 +127,7 @@ pub const OP_READDIR: u8 = 8;
 pub const OP_STAT: u8 = 9;
 /// STATFS：卷级几何/空闲（df/statfs 面——无路径参，v1 单 FAT 卷、卷级）。
 pub const OP_STATFS: u8 = 10;
-/// FORK_SANDBOX：为 `$appdata` 应用派生隔离至 `/DATA/<APP_ID>/` 的专属 fs 通道（需随行 2 句柄：`[rep_h, sb_end]`）。
+/// FORK_SANDBOX：仅 svcmgr 独占控制端受理，主端和私有文件端均拒绝。为 `$appdata` 应用派生隔离至 `/DATA/<APP_ID>/` 的专属 fs 通道（需随行 2 句柄：`[rep_h, sb_end]`）。
 pub const OP_FORK_SANDBOX: u8 = 11;
 
 /// 应答状态：成功。

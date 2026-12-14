@@ -5,7 +5,7 @@
 //! 小卷（1MiB 冒烟盘）按 BPB 实长只占约 3.5KiB。拒面统一走 diag("geom") RAM-only 降级。
 //!
 //! 拓扑（svcmgr A-5 预拉序）：vblk 由 svcmgr **先于本服务**拉起且自验已过
-//! （BLKD 门），blk 服务端端 blk_a 经本服务的 env 块 gift[3] 交付（libc
+//! （BLKD 门），blk 服务端端 blk_a 经本服务的 env 块 extras[2] 交付（libc
 //! `blk_h()`）——本层是 vblk 的**唯一 client**（blkproto 严格串行 RPC，无
 //! 回复抢答面）。eager init：服务启动即定几何、整读 FAT0 + 根目录；此后数据 GET
 //! 按簇读盘（单簇缓存，顺序读零重复 RPC）。
