@@ -21,6 +21,9 @@ class DispatchTest(unittest.TestCase):
         ).stderr
         self.assertIn("#!/bin/sh", script)
         expected = {
+            # 别名与正式值同行验证：派发路由按归一化形态分派，结果必须一致
+            # （历史 server → server-headless、历史 pc → desktop；仓内注册表
+            # 清单已迁移正式值，别名只可能来自外部注入 plan——兼容面照读）。
             "server": "build build-boot", "server-headless": "build build-boot",
             "pc": "image", "desktop": "image", "phone": None, "tablet": None, "watch": None,
         }
@@ -117,7 +120,7 @@ image.with_name(args["--manifest-name"]).write_text(f"item path=/KERNEL.ELF sha2
             before = json.loads((root / "before.json").read_text())
             result = json.loads((published / "resolved-plan.json").read_text())
             self.assertEqual((result["product"]["form"], result["tier"]["tier"], result["board"]["id"]),
-                             ("server", "t6", "qemu-virt"))
+                             ("server-headless", "t6", "qemu-virt"))
             size = (root / "packed-size").read_text()
             self.assertEqual(int(size), result["storage"]["image_size_mib"])
             self.assertEqual(before["kernel"]["measured_sha"], hashlib.sha256(old).hexdigest())

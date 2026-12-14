@@ -3299,7 +3299,9 @@ image-product product:
     plan_dir=$(mktemp -d "$product_dir/.plan.XXXXXXXX")
     trap 'rm -rf "$plan_dir"' EXIT
     python3 tools/berry_assemble.py --product "$product" --out-dir "$plan_dir"
-    # 计划保留形态原值，实产分派使用归一化后的形态。
+    # 注册表严格面拒历史别名（products/ 内清单均为正式值），plan 携带正式
+    # 形态；实产分派仍按归一化形态路由——防御面：外部注入 plan 携带历史
+    # 别名（server/pc）时照常归一，派发结果与正式值输入一致。
     #   server-headless（历史 server）→ 独立的无头 rootfs 与镜像
     #   desktop（历史 pc）→ 现役 just image 链
     FORM=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["product"]["form"])' "$plan_dir/resolved-plan.json")

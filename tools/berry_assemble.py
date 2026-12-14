@@ -1094,6 +1094,14 @@ def resolve_product(product_id: str, repo_root: str = "."):
         raise Reject(f"products/{product_id}: product.form 必填缺失"
                      f"（注册表严格面——v4 三层产品双轴齐备；schema 层"
                      f"可选仅为旧语面兼容）")
+    if prod.form not in CANONICAL_FORMS:
+        # 多形态规范 §「产品形态」：装配器仍读历史别名 pc/server（外部旧
+        # 清单兼容，载入即归一），但 products/ 注册表 = 新清单面，必须使用
+        # 正式值——别名在此硬拒并给出改写提示（新清单使用正式值）。
+        raise Reject(f"products/{product_id}: product.form = {prod.form!r}"
+                     f" 为历史别名（注册表严格面须正式值——多形态规范"
+                     f"「新清单使用正式值」；别名仅外部旧清单可读并归一），"
+                     f"请改写为 {normalize_form(prod.form)!r}")
     if not prod.profile and prod.tier_mode != "berry-tierface":
         raise Reject(f"products/{product_id}: platform.profile 必填缺失（或配置 tier_mode=berry-tierface）"
                      f"（注册表严格面——v4 三层产品双轴齐备）")
@@ -2422,6 +2430,25 @@ def selftest() -> int:
                    lambda: load_product(write_prod(
                        sh_txt.replace("desktop_env = false", "desktop_env = true"),
                        "sh_bad.toml")))
+        # ---- 历史别名兼容面（多形态规范 §「产品形态」：外部旧清单 pc/server
+        # 仍可读，载入即归一——词表与 desktop_env 无头禁令按归一值判；注册表
+        # 严格面另拒别名，见 v4 刀2 mini 仓腿）----
+        for alias, canonical in (("pc", "desktop"), ("server", "server-headless")):
+            try:
+                pa_ = load_product(write_prod(
+                    fp_txt.replace('form    = "phone"', f'form    = "{alias}"'),
+                    f"alias-{alias}.toml"))
+                leg(pa_.form == alias and normalize_form(pa_.form) == canonical,
+                    f"历史别名 {alias} 通用载入可读（归一 {canonical}——"
+                    f"外部旧清单兼容面）")
+            except Reject as e:
+                leg(False, f"别名 {alias} 正例被拒：{e}")
+        leg_reject("历史别名 server + desktop_env=true（按归一值判禁桌面）",
+                   "server-headless 形态严禁启用 desktop_env",
+                   lambda: load_product(write_prod(
+                       fp_txt.replace('form    = "phone"',
+                                      'form    = "server"\ndesktop_env = true'),
+                       "alias-srv-desk.toml")))
 
         # ---- v4 刀1：档位装载器（夹具正/拒面）----
         good_tier = """schema = 1
@@ -2554,8 +2581,8 @@ min_ram_mib = 128
         except Reject as e:
             leg(False, f"仓内板卡被拒：{e}")
         for pid, want_form, want_profile in (
-                ("qemu-virt-rich", "pc", "t4"),
-                ("qemu-virt-headless", "server", "t6")):
+                ("qemu-virt-rich", "desktop", "t4"),
+                ("qemu-virt-headless", "server-headless", "t6")):
             try:
                 pr_ = load_product(os.path.join("products", pid, "product.toml"))
                 leg(pr_.form == want_form and pr_.profile == want_profile
@@ -2584,16 +2611,18 @@ min_ram_mib = 128
         # ---- v4 刀2：三层解析 + resolved-plan（解析面/注册表面/确定性）----
         try:
             prod, tp, b = resolve_product("qemu-virt-rich", ".")
-            leg(prod.form == "pc" and tp.tier == "t4" and b.id == "qemu-virt"
+            leg(prod.form == "desktop" and tp.tier == "t4" and b.id == "qemu-virt"
                 and b.arch == prod.arch,
-                "resolve 正例（rich：pc/t4/qemu-virt 三层拼装）")
+                "resolve 正例（rich：desktop/t4/qemu-virt 三层拼装——仓内注册表"
+                "已迁移正式值）")
         except Reject as e:
             leg(False, f"resolve rich 被拒：{e}")
         try:
             prod, tp, b = resolve_product("qemu-virt-headless", ".")
-            leg(prod.form == "server" and tp.tier == "t6"
+            leg(prod.form == "server-headless" and tp.tier == "t6"
                 and len(prod.preset) == 0,
-                "resolve 正例（headless：server/t6/零 GUI preset）")
+                "resolve 正例（headless：server-headless/t6/零 GUI preset——"
+                "仓内注册表已迁移正式值）")
         except Reject as e:
             leg(False, f"resolve headless 被拒：{e}")
         # Real R11s registry bytes, with no prebuilt kernel or firmware in the
@@ -2697,6 +2726,14 @@ launcher = "bin/berry-launcher"
             f.write(no_form)
         leg_reject("注册表形态缺", "form 必填缺失",
                    lambda: resolve_product("x", mini_repo))
+        # 注册表严格面：历史别名 pc/server 硬拒（多形态规范「新清单使用正式值」
+        # ——仓内 products/ 已迁移正式值；别名仅外部旧清单可读并归一）
+        for alias in ("pc", "server"):
+            with open(os.path.join(mini_repo, "products", "x", "product.toml"),
+                      "w", encoding="utf-8") as f:
+                f.write(x_prod.replace('form = "phone"', f'form = "{alias}"'))
+            leg_reject(f"注册表形态历史别名 {alias}（须正式值）", "历史别名",
+                       lambda: resolve_product("x", mini_repo))
         # 引用缺件：板卡目录清空
         os.rename(os.path.join(mini_repo, "tools", "boards", "qemu-virt.toml"),
                   os.path.join(mini_repo, "tools", "boards",
