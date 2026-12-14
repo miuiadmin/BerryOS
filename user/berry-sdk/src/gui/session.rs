@@ -151,8 +151,7 @@ impl GuiError {
 /// 受限别名——`fs_h()` / `wm_present_h()` 非 0 只是「假在场」，不可当判据。
 ///
 /// 进程内分辨法：对 `[0]` 试发一次 `WM_GETINFO` 并收一答——应答是合法 GETINFO 它就是 WM
-/// 客户端（不带 fs 词的应用零额外开销，这一发就是真正的首趟请求）；否则（`[0]` 是 rootfs 的
-/// fs 通道或受限占位：发不出、或答非所问）试 `[4]`。返回 `(句柄, GETINFO 应答)`。
+/// 客户端；带 fs 时 `[0]` 是 rootfs VMO，发送失败后试 `[4]`。返回 `(句柄, GETINFO 应答)`。
 fn wm_channel_getinfo(
     req: &mut [u8; 256],
     rep: &mut [u8; 256],
@@ -173,9 +172,7 @@ fn wm_channel_getinfo(
             BERRY_ERR_BUSY => rpc_send_round(h, &req[..m], &[]),
             other => Err(other as u8),
         };
-        // 这条通道发得出去不等于它是 WM 客户端：带 fs 词的应用 `[0]` 是 rootfs 的 fs 通道，
-        // 也会收下这条消息并回一个错误应答——收包错 / 应答不是 GETINFO 一律试下一槽。
-        // svcmgr 交付的礼物都是「有问必答」的服务通道，收半程不会无限等。
+        // 发送成功后仍须校验 GETINFO 应答；收包或解析失败则试下一槽。
         match sent.and_then(|()| rpc_recv_round(h, rep, rhs)) {
             Ok((n, _)) => {
                 if let Some(info) = gp::parse_wm_getinfo_rep(&rep[..n]) {
