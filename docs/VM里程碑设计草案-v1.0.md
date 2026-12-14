@@ -132,6 +132,10 @@ bash tools/check-bsh-x86.sh
 
 用同一份带通道的 ELF 配对两次独立冷启动。无授权时原 stderr 仍尝试一次 send(0)，内核必须拒绝，且无输出；仅授输出时两次接收、诊断与 EOF 两次发送均须命中真实入口，并且必须从原 `bsh` 收到完整缺 stdin 诊断及 EOF，两者都退 1、撤映射并恢复 FS。按同份链接图核验真实启动、交互、错误分支和退出入口。此后再接输入、等待和真正的 `bsh>`，不以诊断输出冒充可交互 Shell。
 
+**x86_64 原 bsh 串口交互门（非发行）**：独立 `bsh-input` 内核及 `berry-libc/x86-guest-input` 用户构建；不修改既有零、单、三桩或四靴证据协议。固定单执行体仅交付 `[stdout/stderr, stdin]`，这是一项仅限此 x86 实验的两柄子集，不伪造通用 processargs 中的进程与 VMAR 自描述柄。输入柄 3 只能接收和等待读就绪，输出柄 2 只能发送。无有效授权、错误方向、栈区越界、出参重叠或容量不足均不得消费设备输入。原 `CHANNEL_RECV` 非阻塞，空读回 `-EAGAIN`；仅实验构建的 libc 使用既有 `OBJECT_WAIT_ONE`（0x04，READABLE、无限等待）阻塞后重收。只在内核等待窗开放设备唤醒，空闲执行 HLT，不靠用户循环、固定睡眠或预置脚本制造输入。退出关闭中断源、清偿能力并回读映射。
+
+`bash tools/check-bsh-x86.sh --interactive CODE.fd VARS.fd LOG_DIR` 使用新目录收录真实输入交互，每次见原 `bsh> ` 后由宿主观察到 `CPL=0`、`HLT=1` 才送下一行；挑战串在提示符出现后生成，两次 echo 都须区分编辑器回显与命令结果，第三个提示后 `exit 7`，验证 EOF、用户映射撤销和退出码。对照 ELF 链接图检查 `interactive`、`run_line`、每条命令前至少一次等待与退出执行路径，禁止触达缺输入分支。独立 CI 日志记录 `berry.bsh-input.v1`；用 `python3 tools/smoke-bsh-input.py --verify LOG_DIR COMMIT SHA256` 离线复验。该门仅为 QEMU/OVMF COM1 的原程序验证，不作为 VMware、VirtualBox 窗口键盘验收或新增分发版别。
+
 **四靴离线断言（`berry.bsh-start.v1`）**：`--boot` 一次执行只用一个新日志目录，四路各产 `.log` 与 `.json`；末尾输出一行 JSON，包含四路结果、执行入口次数、受测版本及整组 SHA-256。重验命令 `python3 tools/smoke-bsh-start.py --verify LOG_DIR COMMIT SHA256`，其中 `COMMIT` 是当次 checkout 的完整提交（PR 通常为合并预演提交），两个值须从独立可信 CI 日志取得，而不是从待测目录自证。只接受八个普通文件，逐一重验精确回执、具名执行序列、同组标识、固件、内核和用户文件的同异关系；缺失、错配、重复键、额外陷入、旧结果重放到另一提交均须非零退出。摘要固定取证文件，不等价于平台签名或前台实机证明。复验无需启动虚拟机或网络。
 
 **x86_64 单执行体退出（非发行实验）**：正式逻辑号沿用 `PROCESS_EXIT`（`0x33`），x86 实验传输字为 `0x21520000 | 0x33`。仅精确匹配该字，不能把低位截断后派发到诊断号。`RAX` 传输字，`EDI` 有符号 32 位退出码，调用不返回；默认构建保持零陷入，第二次静态链接显式开启 `berry-sys/x86-guest-exit`，只准一处固定机器码桩。此特性只用于 BerryOS 交叉链接，不能把 musl 目标当作 Linux 可执行文件运行。其他正式调用仍不支持。静态对拍是构建检查，不是内核来源认证。

@@ -1,4 +1,4 @@
-//! Non-shipping, single-exec EFI gate. No stdin; output requires the separate kernel grant.
+//! Non-shipping, single-exec EFI gate. Input and output require separate kernel grants.
 use super::*;
 use berry_loader::{
     x86_image::{Image, Permission},
@@ -48,10 +48,15 @@ pub(super) fn dispatch(nr: u64, arg: u64, rip: u64) -> Dispatch {
 static CHANNEL: bsh_channel::Session = bsh_channel::Session::new();
 
 #[cfg(feature = "bsh-stdio")]
-fn endpoints() -> Option<[(usize, u32); 2]> {
+fn endpoints() -> Option<[(usize, u32); 2 + cfg!(feature = "bsh-input") as usize]> {
     Some([
         (env!("BERRY_BSH_SEND").parse().ok()?, x86_wire::CHANNEL_SEND),
         (env!("BERRY_BSH_RECV").parse().ok()?, x86_wire::CHANNEL_RECV),
+        #[cfg(feature = "bsh-input")]
+        (
+            env!("BERRY_BSH_WAIT").parse().ok()?,
+            x86_wire::OBJECT_WAIT_ONE,
+        ),
     ])
 }
 
@@ -65,9 +70,18 @@ pub(super) unsafe fn channel(nr: u64, handle: u64, rip: u64, tail: [usize; 4]) -
     if rip != address as u64 + 10 {
         return Some(-13);
     }
+    #[cfg(feature = "bsh-input")]
+    if word == x86_wire::OBJECT_WAIT_ONE {
+        let stack = core::slice::from_raw_parts_mut(STACK as *mut u8, TOP - STACK);
+        return Some(CHANNEL.wait(handle, tail, STACK, stack, bsh_uart::wait));
+    }
     if word == x86_wire::CHANNEL_RECV {
         // The complete stack was zeroed by EFI and checked RW-NX before entry.
         let stack = core::slice::from_raw_parts_mut(STACK as *mut u8, TOP - STACK);
+        #[cfg(feature = "bsh-input")]
+        if handle == 3 {
+            return Some(CHANNEL.input(handle, tail, STACK, stack, bsh_uart::read));
+        }
         return Some(CHANNEL.receive(handle, tail, STACK, stack));
     }
     let status = CHANNEL.send(handle, tail, |ptr, len| {
@@ -242,7 +256,11 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
                 return None;
             }
         }
-        #[cfg(feature = "bsh-output")]
+        #[cfg(feature = "bsh-input")]
+        if !bsh_uart::start() || !CHANNEL.grant_input() {
+            return None;
+        }
+        #[cfg(all(feature = "bsh-output", not(feature = "bsh-input")))]
         if !CHANNEL.grant() {
             return None;
         }
@@ -256,8 +274,14 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
             u64::MAX
         };
         EXIT_RIP.store(0, Ordering::Relaxed);
+        #[cfg(feature = "bsh-input")]
+        let woke_and_masked = bsh_uart::stop();
         #[cfg(feature = "bsh-stdio")]
         if !CHANNEL.finish(cfg!(feature = "bsh-output")) {
+            return None;
+        }
+        #[cfg(feature = "bsh-input")]
+        if !woke_and_masked {
             return None;
         }
         Some(result)
@@ -313,7 +337,7 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
     serial_puts(b"X86 bsh CRT argv + TLS ok, user mappings revoked\nX86 bsh exit=");
     put_dec(result as u32);
     serial_puts(b"\n");
-    (result == 1).then_some(())
+    (result == if cfg!(feature = "bsh-input") { 7 } else { 1 }).then_some(())
 }
 
 pub(super) unsafe fn run(base: usize, pa: usize, len: usize) {
@@ -334,6 +358,9 @@ pub(super) unsafe fn run(base: usize, pa: usize, len: usize) {
     };
     serial_puts(b"X86 bsh ELF pinned\n");
     if execute(file).is_some() {
+        #[cfg(feature = "bsh-input")]
+        serial_puts(b"X86 bsh interactive ok\n");
+        #[cfg(not(feature = "bsh-input"))]
         serial_puts(b"X86 bsh missing stdin ok\n");
     } else {
         serial_puts(b"X86 bsh execution failed\n");

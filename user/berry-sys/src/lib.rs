@@ -60,7 +60,27 @@ mod x86_guest {
         recv_word = const x86_wire::CHANNEL_RECV,
         options(att_syntax),
     );
+    #[cfg(feature = "x86-guest-input")]
+    const _: () = assert!(x86_wire::OBJECT_WAIT_ONE == x86_wire::TAG | nr::OBJECT_WAIT_ONE as u32);
+    #[cfg(feature = "x86-guest-input")]
+    core::arch::global_asm!(
+        ".pushsection .text.berry_x86_wait,\"ax\",@progbits",
+        ".globl __berry_x86_object_wait_one",
+        ".hidden __berry_x86_object_wait_one",
+        ".type __berry_x86_object_wait_one,@function",
+        "__berry_x86_object_wait_one:",
+        "movq %rcx, %r10",
+        "movl ${word}, %eax",
+        "syscall",
+        "ret",
+        ".size __berry_x86_object_wait_one, .-__berry_x86_object_wait_one",
+        ".popsection",
+        word = const x86_wire::OBJECT_WAIT_ONE,
+        options(att_syntax),
+    );
     extern "C" {
+        #[cfg(feature = "x86-guest-input")]
+        pub(super) fn __berry_x86_object_wait_one(h: u32, signals: u64, deadline: u64, observed: *mut u64) -> i32;
         pub(super) fn __berry_x86_process_exit(code: i32) -> !;
         #[cfg(feature = "x86-guest-stdio")]
         pub(super) fn __berry_x86_channel_send(
@@ -291,6 +311,9 @@ pub extern "C" fn berry_object_wait_one(
     deadline: Time,
     observed: *mut u64,
 ) -> Status {
+    #[cfg(all(feature = "x86-guest-input", target_arch = "x86_64", target_env = "musl"))]
+    unsafe { x86_guest::__berry_x86_object_wait_one(h, signals, deadline, observed) }
+    #[cfg(not(all(feature = "x86-guest-input", target_arch = "x86_64", target_env = "musl")))]
     unsafe {
         sys(
             nr::OBJECT_WAIT_ONE,

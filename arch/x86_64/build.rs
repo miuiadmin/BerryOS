@@ -14,7 +14,11 @@ fn main() {
         for (symbol, key) in [("__berry_x86_process_exit", "EXIT"), ("BERRY_MAIN_TP", "TP"),
                               ("BERRY_ARGV", "ARGV"), ("_start", "ENTRY"),
                               ("__berry_x86_channel_send", "SEND"),
-                              ("__berry_x86_channel_recv", "RECV")] {
+                              ("__berry_x86_channel_recv", "RECV"),
+                              ("__berry_x86_object_wait_one", "WAIT")] {
+            if key == "WAIT" && std::env::var_os("CARGO_FEATURE_BSH_INPUT").is_none() {
+                continue;
+            }
             if matches!(key, "SEND" | "RECV") && std::env::var_os("CARGO_FEATURE_BSH_STDIO").is_none() {
                 continue;
             }

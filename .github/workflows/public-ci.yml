@@ -180,6 +180,12 @@ jobs:
           bash tools/check-bsh-x86.sh --boot /usr/share/OVMF/OVMF_CODE_4M.fd \
             /usr/share/OVMF/OVMF_VARS_4M.fd out/logs/bsh-start
 
+      - name: Boot actual bsh and challenge IRQ-backed stdin via COM1
+        run: |
+          python3 tools/test-bsh-input.py
+          bash tools/check-bsh-x86.sh --interactive /usr/share/OVMF/OVMF_CODE_4M.fd \
+            /usr/share/OVMF/OVMF_VARS_4M.fd out/logs/bsh-input
+
       - name: 构建 x86_64 最小集
         run: just build-x86
 
@@ -256,6 +262,7 @@ jobs:
             out/logs/x86-kernel-headless.log.qemu
             out/logs/x86-mini/
             out/logs/bsh-start/
+            out/logs/bsh-input/
 
   supply-chain:
     name: Dependency policy

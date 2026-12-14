@@ -7,3 +7,5 @@ pub const CHANNEL_SEND: u32 = TAG | 0x52;
 pub const CHANNEL_RECV: u32 = TAG | 0x53;
 // The kernel probe exercises close; the exit-only cross-link does not expose it.
 pub const HANDLE_CLOSE: u32 = TAG | 0x01;
+#[allow(dead_code)] // also included in non-interactive profiles
+pub const OBJECT_WAIT_ONE: u32 = TAG | 0x04;

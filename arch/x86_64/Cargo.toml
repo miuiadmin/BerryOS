@@ -21,6 +21,7 @@ mini-shell = []
 bsh-start = []
 bsh-stdio = ["bsh-start"]
 bsh-output = ["bsh-stdio"]
+bsh-input = ["bsh-output"]
 
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }

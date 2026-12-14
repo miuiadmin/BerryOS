@@ -24,6 +24,7 @@ targets = ["aarch64-unknown-none", "aarch64-unknown-linux-musl"]
 # Non-shipping cross-link only. No host/default syscall backend.
 x86-guest-exit = []
 x86-guest-stdio = ["x86-guest-exit"]
+x86-guest-input = ["x86-guest-stdio"]
 
 [dependencies]
 # W3-Q106：vDSO 页布局/换算单源（berry_clock_read MONOTONIC fast path

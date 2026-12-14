@@ -940,6 +940,7 @@ fn read_inner(fd: c_int, buf: *mut c_void, n: size_t) -> ssize_t {
         }
         let mut msg = [0u8; 256];
         let mut nhd = 0usize;
+        #[cfg(not(all(feature = "x86-guest-input", target_arch = "x86_64", target_env = "musl")))]
         let mut deadline = 0u64;
         loop {
             let mut nb = msg.len();
@@ -958,19 +959,34 @@ fn read_inner(fd: c_int, buf: *mut c_void, n: size_t) -> ssize_t {
                 }
                 return c as ssize_t;
             }
-            // 空队：阻塞等 READABLE（10s 帽）。超时 = feeder 断供（协议破缺）
-            // → EOF 化返 0：调用方读短 → 断言炸 → 标记缺失兜底（loud）。
-            if deadline == 0 {
-                let mut now = 0u64;
-                if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 {
-                    crate::set_errno(crate::EINVAL);
+            // Only the x86 input experiment lacks a monotonic clock. Wait
+            // indefinitely for the delivered handle; never guess a slot ID.
+            #[cfg(all(feature = "x86-guest-input", target_arch = "x86_64", target_env = "musl"))]
+            {
+                let mut obs = 0u64;
+                if s != berry_sys::BERRY_ERR_AGAIN
+                    || berry_object_wait_one(h, SIGNAL_READABLE, u64::MAX, &mut obs) != 0
+                    || obs & SIGNAL_READABLE == 0 {
+                    crate::set_errno(crate::EIO);
                     return -1;
                 }
-                deadline = now + 10_000_000_000;
             }
-            let mut obs = 0u64;
-            if berry_object_wait_one(h, SIGNAL_READABLE, deadline, &mut obs) != 0 {
-                return 0;
+            #[cfg(not(all(feature = "x86-guest-input", target_arch = "x86_64", target_env = "musl")))]
+            {
+                // 空队：阻塞等 READABLE（10s 帽）。超时 = feeder 断供（协议破缺）
+                // → EOF 化返 0：调用方读短 → 断言炸 → 标记缺失兜底（loud）。
+                if deadline == 0 {
+                    let mut now = 0u64;
+                    if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 {
+                        crate::set_errno(crate::EINVAL);
+                        return -1;
+                    }
+                    deadline = now + 10_000_000_000;
+                }
+                let mut obs = 0u64;
+                if berry_object_wait_one(h, SIGNAL_READABLE, deadline, &mut obs) != 0 {
+                    return 0;
+                }
             }
         }
     }

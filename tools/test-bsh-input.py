@@ -1,0 +1,134 @@
+"""Offline fixtures for smoke-bsh-input.py; no firmware, QEMU or build needed."""
+import io
+import json
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+SCRIPT = Path(__file__).with_name('smoke-bsh-input.py')
+gate = SimpleNamespace(**runpy.run_path(str(SCRIPT)))
+COMMIT = 'a' * 40
+TOKENS = ['ab123456', '96f0d7ab']
+BOOT = (b'OVMF\r\nX86 EFI kernel staged\nX86 EFI EBS ok\nX86 EFI kernel tables ok\n'
+        b'BERRY x86 EFI kernel ok\nX86 bsh ELF pinned\nX86 bsh pages ready\nbsh> ')
+FIRST = b'echo ab123456\nab123456\nbsh> '
+SECOND = b'echo 96f0d7ab\n96f0d7ab\nbsh> '
+EXIT = (b'exit 7\nX86 bsh output EOF\nX86 bsh CRT argv + TLS ok, user mappings revoked\n'
+        b'X86 bsh exit=7\nX86 bsh interactive ok\n')
+LOG = BOOT + FIRST + SECOND + EXIT
+ENTRY, INTERACTIVE, MISSING, LINE, WAIT, LEAVE = range(0x210000, 0x210060, 16)
+PCS = [ENTRY, INTERACTIVE, WAIT, LINE, WAIT, LINE, WAIT, LINE, LEAVE]
+
+
+class InputTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.logs = self.root / 'logs'
+        self.logs.mkdir()
+        self.symbols = dict(zip(gate.SYMBOLS, [ENTRY, INTERACTIVE, MISSING, LINE, WAIT, LEAVE]))
+        self.raw = self.logs / gate.RECORD
+        self.write()
+
+    def write(self, log=LOG, **changes):
+        record = {key: gate.digest(key.encode()) for key in ('elf', 'kernel', 'disk', 'run', 'efi')}
+        record.update(schema='berry.bsh-input.v1', commit=COMMIT, log=gate.digest(log),
+                      tokens=TOKENS, symbols=self.symbols, executed=PCS)
+        record.update(changes)
+        (self.logs / gate.LOG).write_bytes(log)
+        self.raw.write_text(json.dumps(record))
+
+    def reject(self):
+        # Even with a freshly recomputed inner log hash and no external pin.
+        with self.assertRaises(ValueError):
+            gate.verify(self.logs, COMMIT, None)
+
+    def test_summary_and_pin(self):
+        result = gate.verify(self.logs, COMMIT, None)
+        self.assertEqual((result['pcs'], result['run_line'], result['wait']), (9, 3, 3))
+        cmd = [sys.executable, str(SCRIPT), '--verify', str(self.logs), COMMIT, result['sha256']]
+        self.assertEqual(json.loads(subprocess.check_output(cmd)), result)
+        with self.assertRaises(ValueError):
+            gate.verify(self.logs, 'b' * 40, result['sha256'])
+        self.write(elf='0' * 64)
+        self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 1)
+
+    def test_forged_dialogue(self):
+        for log in (LOG.replace(b'\nab123456\n', b'\n'), LOG.replace(b'echo 96f0d7ab\n', b''),
+                    BOOT + SECOND + FIRST + EXIT, BOOT + FIRST + FIRST + EXIT,
+                    b'bsh> ' + LOG, LOG.replace(b'bsh> exit', b'exit'), LOG + b'panic\n',
+                    LOG.replace(b'exit=7', b'exit=1'), LOG.replace(b'X86 bsh output EOF\n', b''),
+                    LOG.replace(b'user mappings revoked', b'user mappings retained')):
+            with self.subTest(log=log):
+                self.write(log)
+                self.reject()
+        self.write(BOOT + FIRST + FIRST + EXIT, tokens=[TOKENS[0]] * 2)
+        self.reject()
+
+    def test_forged_trace(self):
+        for pcs in (PCS[:2] + [MISSING] + PCS[2:], [pc for pc in PCS if pc != WAIT],
+                    PCS[:3] + PCS[4:], PCS[:4] + PCS[5:], PCS[:-1] + [LINE, LEAVE], [WAIT] + PCS,
+                    PCS[:-1] + [WAIT, LEAVE], PCS + [LEAVE], [float(ENTRY)] + PCS[1:]):
+            with self.subTest(pcs=pcs):
+                self.write(executed=pcs)
+                self.reject()
+        self.write(symbols={**self.symbols, 'bsh::missing_stdin': WAIT})
+        self.reject()
+
+    def test_map(self):
+        path = self.root / 'input.map'
+        rows = ''.join(f' {pc:x} 0 0 0 {name}\n' for name, pc in self.symbols.items())
+        path.write_text(rows)
+        self.assertEqual(gate.load_symbols(path), self.symbols)
+        for bad in (rows + rows, rows.replace('bsh::run_line', 'bsh::run_line_alt')):
+            path.write_text(bad)
+            with self.assertRaises(ValueError):
+                gate.load_symbols(path)
+
+    def test_record_set(self):
+        self.raw.write_text('{"commit":"' + COMMIT + '",' + self.raw.read_text()[1:])
+        self.reject()
+        self.write()
+        (self.logs / 'unexpected').touch()
+        self.reject()
+
+    def test_prompt_gated_pipe(self):
+        # Supply the next response only after the exact command, and check
+        # that randomness is drawn after each prompt, not at startup.
+        read, write = os.pipe()
+        out = io.BytesIO()
+        with os.fdopen(read, 'rb') as stdout, os.fdopen(write, 'wb', buffering=0) as serial:
+            rounds = iter([(b'echo ab123456\n', FIRST), (b'echo 96f0d7ab\n', SECOND), (b'exit 7\n', EXIT)])
+            challenges = iter([(BOOT, TOKENS[0]), (BOOT + FIRST, TOKENS[1])])
+
+            def draw(size):
+                prefix, token = next(challenges)
+                self.assertEqual(size, 4)
+                self.assertEqual(out.getvalue(), prefix)
+                return token
+
+            def send(command):
+                expected, reply = next(rounds)
+                self.assertEqual(command, expected)
+                serial.write(reply)
+
+            vm = SimpleNamespace(stdout=stdout, stdin=SimpleNamespace(write=send, flush=lambda: None),
+                                 poll=lambda: None)
+            serial.write(BOOT)
+            halted = []
+            with patch.object(gate.secrets, 'token_hex', draw), patch.dict(gate.interact.__globals__, require_halt=halted.append):
+                self.assertEqual(gate.interact(vm, out, 'mock-qmp'), TOKENS)
+                self.assertEqual(halted, ['mock-qmp'] * 3)
+            self.assertEqual(out.getvalue(), LOG)
+
+
+if __name__ == '__main__':
+    unittest.main()
