@@ -7,7 +7,7 @@
 //! - 书签页（根，NavHost depth 0）：`pattern::top_bar`(Browser) + 上次
 //!   地址行（BOOKS.JSN 回显）+ 两列书签卡片网格（格 = `pattern::card`
 //!   配方 elevation 1 + 程序化 globe glyph 前导图标 + 站名/地址双行）。
-//! - 页页（push，NavHost 300ms 右滑入）：`pattern::app_bar`(站名,
+//! - 页页（push，NavHost 按帧预算右滑入）：`pattern::app_bar`(站名,
 //!   back=true → pop 回书签) + 尾随刷新 glyph（bar 行补挂——top_bar
 //!   配方无返回位的补偿组合）+ 地址行（Input 值面 = 当前地址，可敲：键盘
 //!   的字落进去，回车或 Go 按钮去这个地址——站点表里有的页就地换页，没有
@@ -540,7 +540,7 @@ struct App {
     vp_w: u32,
     /// 视口高（px）。
     vp_h: u32,
-    /// 页栈状态机（NavHost——页页 push/pop 300ms 推拉；书签页 = depth 0
+    /// 页栈状态机（NavHost——页页 push/pop 按帧预算推拉；书签页 = depth 0
     /// 常驻底页）。
     nav: NavHost,
     /// NavHost 栈容器（页挂载锚）。
@@ -776,7 +776,7 @@ fn go(ui: &mut UiMain, a: &mut App) -> Result<(), UiError> {
 
 /// 建页页 + 入栈（书签卡命中消费点——contacts 详情页同形：Stack[不透明
 /// 页底, 内容 Col] + app_bar(back) + 尾随刷新 glyph + 地址行 + 进度行 +
-/// 页体锚；push 300ms 右滑入）。Err = 容量/文本域违例 → 调用方收口。
+/// 页体锚；push 按帧预算右滑入）。Err = 容量/文本域违例 → 调用方收口。
 fn open_page(ui: &mut UiMain, a: &mut App, site: usize) -> Result<(), UiError> {
     if a.page.is_some() {
         return Ok(()); // 连点门（contacts 同款：在栈/在过渡不开新页）
@@ -1176,7 +1176,7 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, a: &mut App) -> ! {
             // 告诉窗口管理器这一次返回消费了、窗不动；在书签页才整件退出：销自己的窗、以 0 退出。
             //
             // 只问栈，一个调用说完「退得了就退、退不了才退出」：书签页是常驻底页、不入栈（见 `build_all`），
-            // 页页在栈里时栈深是 1；`NavHost::pop` 栈空时返 false。出栈动画（300 毫秒）是逻辑弹栈即时——动画里
+            // 页页在栈里时栈深是 1；`NavHost::pop` 栈空时返 false。出栈动画（按帧预算）是逻辑弹栈即时——动画里
             // 再按一下栈已空，照旧整件退出（连按两下 = 退一级再退出）。别拿「栈深大于 1」当条件：书签页不在
             // 栈里，那样写页页上按返回会直接退出应用。
             Poll::Back => {
@@ -1454,7 +1454,7 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, a: &mut App) -> ! {
             };
             ui.note_presented(
                 (ui.telemetry().frames() - 1) as u32,
-                now(),
+                done.presented_ns,
                 done.status,
                 done.credits,
             );

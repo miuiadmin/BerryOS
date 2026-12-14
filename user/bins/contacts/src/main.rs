@@ -6,7 +6,7 @@
 //! - 列表页：AppBar(title=Contacts) + Seg(All/Starred 收藏过滤) +
 //!   Scroll[List]（`pattern::list_item` 行 = 首字母头像位 + 姓名 + 号码 +
 //!   收藏星标 glyph）；
-//! - 详情页：`NavHost` push/pop（300ms 推拉动画——pattern 页栈状态机，
+//! - 详情页：`NavHost` push/pop（按帧预算推拉动画——pattern 页栈状态机，
 //!   值面页序自管：返回 = app 内 AppBar 返回 glyph 的手势位，无系统
 //!   back 链——3b 依赖，见 W4-IMPL-CONTACTS.md 差异清单）；
 //! - Call → 「Calling <name>...」底部瞬态行（appshell Toast 的 v1 降解：
@@ -237,7 +237,7 @@ struct App {
     big: bool,
     /// 顶栏 + Seg 铬层高（pattern TOPBAR_H + SEG_BAR_H——滚动遮盖边界）。
     chrome_h: u32,
-    /// 页栈状态机（NavHost——详情 push/pop 300ms 推拉）。
+    /// 页栈状态机（NavHost——详情 push/pop 按帧预算推拉）。
     nav: NavHost,
     /// NavHost 栈容器（页挂载锚）。
     nav_root: NodeId,
@@ -1107,7 +1107,7 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, a: &mut App) -> ! {
             };
             ui.note_presented(
                 (ui.telemetry().frames() - 1) as u32,
-                now(),
+                done.presented_ns,
                 done.status,
                 done.credits,
             );

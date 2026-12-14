@@ -887,6 +887,15 @@ const fn gpu_effects_cap(gpu: GpuTier) -> EffectsTier {
     }
 }
 
+/// Budget for the simple horizontal slide (not app open or a spring).
+/// This primitive never requests more than E2 even on a richer renderer.
+pub const fn page_slide_budget_ms(gpu: GpuTier, ceiling: EffectsTier) -> u16 {
+    match min_effects(gpu_effects_cap(gpu), ceiling) {
+        EffectsTier::E0None | EffectsTier::E1InstantCut => 0,
+        _ => 160,
+    }
+}
+
 #[inline]
 const fn screen_effects_cap(screen: ScreenTier) -> EffectsTier {
     match screen {
