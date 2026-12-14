@@ -55,6 +55,20 @@ just download diagnostics   # x86_64 诊断工具
 
 ARM64 在指定配置的 VirtualBox 7.2.22 和 Parallels Desktop 27 上验证了桌面和命令行。VirtualBox 的 USB Tablet 点击路径见 [beta.9 说明](https://github.com/miuiadmin/BerryOS/releases/tag/v0.2.1-beta.9)。需要 VDI 或 VMDK 时用 `just export-vm-images <原盘.img>` 本地转换；转换不改变 CPU 架构。VMware 本体尚未验收。
 
+### Core · 独立持久化数据盘（ARM64 / QEMU virt）
+
+准备好 Python 3.11+、QEMU 和 AAVMF 固件后，在仓库根目录执行：
+
+```sh
+image=$(just download core)     # 已有 Core 原盘时直接设置 image 为其路径
+just core-data                 # 仅首次创建 out/core-data.img，不覆盖已有盘
+just run-core "$image"         # 以后复用此命令和同一张数据盘
+```
+
+在 `bsh>` 执行 `df`，确认 `/dev/root` 容量为 16334 KiB，再执行 `run echo hello > NOTE.TXT`。等提示符重新出现，按 Ctrl+A，松开后按小写 x 退出。再次启动后用 `cat NOTE.TXT` 读回。使用根目录全大写 8.3 文件名；小写名称可能只保存在 RAM。数据盘共 17 MiB，含 16 MiB FAT16 分区。关机后备份；避免放在会被清理的目录，长期使用可将 `just core-data` 和 `just run-core "$image"` 的最后一个参数分别设为同一外部路径，例如 `~/BerryOS/Core/data.img`。
+
+系统原盘仅以快照启动。`just smoke-core-data "$image"` 在全新测试目录创建另一张盘并执行六次冷启动，不使用个人数据。这里验证的是 VirtIO-MMIO，不代表 VirtualBox SATA、VMware、Desktop 或异常断电恢复。
+
 ## 快速上手
 
 ARM64 / QEMU 路径需要 Git、`just`、`qemu-system-aarch64`、Python 3.11 或更新版本，以及通过 `rustup` 管理的 Rust。macOS 使用 Homebrew 时，可以用 `brew install qemu just python bash` 安装 QEMU、`just` 和 Python；配方优先使用 Homebrew 的 bash 5，而不是系统自带的 bash 3.2。Rust 版本由 [`rust-toolchain.toml`](rust-toolchain.toml) 固定。
