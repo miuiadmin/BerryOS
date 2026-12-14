@@ -8,7 +8,7 @@ pub use berry_fsclient::FsErr;
 /// 存储错误（向应用层提供可编程消费的语义枚举）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageErr {
-    /// 未授予 `fs` 能力（`fs_h() == 0`）。
+    /// 未取得符合应用 gifts 契约的 `fs` 端点。
     NotGranted,
     /// 路径不存在。
     NotFound,
@@ -72,6 +72,10 @@ pub fn read_all_with<T: FsTransport>(
     max_bytes: usize,
 ) -> Result<Vec<u8>, StorageErr> {
     validate_sandbox_path(path)?;
+    read_chunks(tr, path, max_bytes)
+}
+
+fn read_chunks<T: FsTransport>(tr: &T, path: &[u8], max_bytes: usize) -> Result<Vec<u8>, StorageErr> {
     let mut out = Vec::new();
     let mut buf = [0u8; berry_fsclient::RPC_BUF];
     let mut off = 0u32;
@@ -106,71 +110,95 @@ pub fn write_all_with<T: FsTransport>(
     tr.write_all_chunks(path, data).map_err(StorageErr::from)
 }
 
-/// 运行时默认 fsclient 传输（直连 `berry_libc::io::fs_h()`）。
+#[cfg(not(test))]
+mod runtime {
+    pub use berry_fsclient::{commit, get_chunk, lookup, put_chunk};
+
+    #[cfg(all(target_env = "musl", target_arch = "aarch64"))]
+    pub fn gifts() -> (u32, u32) {
+        (berry_libc::io::rootfs_h(), berry_libc::io::fs_h())
+    }
+
+    #[cfg(not(all(target_env = "musl", target_arch = "aarch64")))]
+    pub fn gifts() -> (u32, u32) {
+        (0, 0)
+    }
+
+    pub fn vmo_size(h: u32) -> Option<u64> {
+        let mut size = 0;
+        (berry_sys::berry_vmo_get_size(h, &mut size) == 0).then_some(size)
+    }
+
+    pub fn readable(h: u32) -> bool {
+        // get_size 仅验类型；sys_vmo_read 即使长度为零也检查 RIGHT_READ。
+        berry_sys::berry_vmo_read(h, &mut 0u8, 0, 0) == 0
+    }
+}
+
+/// 保留无状态传输入口；直接调用也必须先判别槽位。
 pub struct LiveFs;
 
 impl FsTransport for LiveFs {
+    fn read_chunk(
+        &self, path: &[u8], off: u32, buf: &mut [u8; berry_fsclient::RPC_BUF],
+    ) -> Result<(usize, bool), FsErr> {
+        CheckedFs::probe()?.read_chunk(path, off, buf)
+    }
+
+    fn write_all_chunks(&self, path: &[u8], data: &[u8]) -> Result<(), FsErr> {
+        CheckedFs::probe()?.write_all_chunks(path, data)
+    }
+
+    fn exists(&self, path: &[u8]) -> Result<bool, FsErr> {
+        CheckedFs::probe()?.exists(path)
+    }
+}
+
+/// 只在一笔操作内复用。受信应用 gifts 为 [rootfs VMO, fs, …]；无 fs GUI
+/// 和 APPTOMB 的首槽是通道，次槽即便非零也不是 fs。此判别只防误发，
+/// 不认证 VMO 内容或对端身份，也不授予能力。
+struct CheckedFs(u32);
+
+impl CheckedFs {
+    fn probe() -> Result<Self, FsErr> {
+        let (rootfs, fs) = runtime::gifts();
+        if rootfs == 0
+            || fs == 0
+            || runtime::vmo_size(rootfs).unwrap_or(0) == 0
+            || !runtime::readable(rootfs)
+        {
+            return Err(FsErr::NoFs);
+        }
+        Ok(Self(fs))
+    }
+}
+
+impl FsTransport for CheckedFs {
     fn read_chunk(
         &self,
         path: &[u8],
         off: u32,
         buf: &mut [u8; berry_fsclient::RPC_BUF],
     ) -> Result<(usize, bool), FsErr> {
-        #[cfg(all(not(test), target_env = "musl", target_arch = "aarch64"))]
-        {
-            let h = berry_libc::io::fs_h();
-            if h == 0 {
-                return Err(FsErr::NoFs);
-            }
-            let mut wire = [0; berry_fsclient::PATH_MAX];
-            let path = encode_storage_path(path, &mut wire).map_err(|_| FsErr::Bad)?;
-            berry_fsclient::get_chunk(h, path, off, buf)
-        }
-        #[cfg(not(all(not(test), target_env = "musl", target_arch = "aarch64")))]
-        {
-            let _ = (path, off, buf);
-            Err(FsErr::NoFs)
-        }
+        let mut wire = [0; berry_fsclient::PATH_MAX];
+        let path = encode_storage_path(path, &mut wire).map_err(|_| FsErr::Bad)?;
+        runtime::get_chunk(self.0, path, off, buf)
     }
 
     fn write_all_chunks(&self, path: &[u8], data: &[u8]) -> Result<(), FsErr> {
-        #[cfg(all(not(test), target_env = "musl", target_arch = "aarch64"))]
-        {
-            let h = berry_libc::io::fs_h();
-            if h == 0 {
-                return Err(FsErr::NoFs);
-            }
-            let mut wire = [0; berry_fsclient::PATH_MAX];
-            let path = encode_storage_path(path, &mut wire).map_err(|_| FsErr::Bad)?;
-            berry_fsclient::put_chunk(h, path, 0, data)?;
-            berry_fsclient::commit(h, path, data.len() as u32)
-        }
-        #[cfg(not(all(not(test), target_env = "musl", target_arch = "aarch64")))]
-        {
-            let _ = (path, data);
-            Err(FsErr::NoFs)
-        }
+        let mut wire = [0; berry_fsclient::PATH_MAX];
+        let path = encode_storage_path(path, &mut wire).map_err(|_| FsErr::Bad)?;
+        runtime::put_chunk(self.0, path, 0, data)?;
+        runtime::commit(self.0, path, data.len() as u32)
     }
 
     fn exists(&self, path: &[u8]) -> Result<bool, FsErr> {
-        #[cfg(all(not(test), target_env = "musl", target_arch = "aarch64"))]
-        {
-            let h = berry_libc::io::fs_h();
-            if h == 0 {
-                return Err(FsErr::NoFs);
-            }
-            let mut wire = [0; berry_fsclient::PATH_MAX];
-            let path = encode_storage_path(path, &mut wire).map_err(|_| FsErr::Bad)?;
-            match berry_fsclient::lookup(h, path) {
-                Ok(()) => Ok(true),
-                Err(FsErr::Noent) => Ok(false),
-                Err(e) => Err(e),
-            }
-        }
-        #[cfg(not(all(not(test), target_env = "musl", target_arch = "aarch64")))]
-        {
-            let _ = path;
-            Err(FsErr::NoFs)
+        let mut wire = [0; berry_fsclient::PATH_MAX];
+        let path = encode_storage_path(path, &mut wire).map_err(|_| FsErr::Bad)?;
+        match runtime::lookup(self.0, path) {
+            Ok(()) => Ok(true),
+            Err(FsErr::Noent) => Ok(false),
+            Err(e) => Err(e),
         }
     }
 }
@@ -180,18 +208,12 @@ pub struct Storage;
 
 impl Storage {
     pub fn available() -> bool {
-        #[cfg(all(not(test), target_env = "musl", target_arch = "aarch64"))]
-        {
-            berry_libc::io::fs_h() != 0
-        }
-        #[cfg(not(all(not(test), target_env = "musl", target_arch = "aarch64")))]
-        {
-            false
-        }
+        CheckedFs::probe().is_ok()
     }
 
     pub fn read_all(path: &[u8], max_bytes: usize) -> Result<Vec<u8>, StorageErr> {
-        read_all_with(&LiveFs, path, max_bytes)
+        validate_sandbox_path(path)?;
+        read_chunks(&CheckedFs::probe()?, path, max_bytes)
     }
 
     pub fn write_all(path: &[u8], data: &[u8]) -> Result<(), StorageErr> {
@@ -201,6 +223,114 @@ impl Storage {
     pub fn exists(path: &[u8]) -> Result<bool, StorageErr> {
         validate_sandbox_path(path)?;
         LiveFs.exists(path).map_err(StorageErr::from)
+    }
+}
+
+// 仅替换 gifts、内核查询与 RPC 边界；实际入口、判别和路径编码均走生产逻辑。
+#[cfg(test)]
+mod runtime {
+    use super::*;
+    use std::cell::Cell;
+
+    const ROOTFS: u32 = 11;
+    const FS: u32 = 12;
+    const WM: u32 = 13;
+    const WM_ALIAS: u32 = 14;
+    const LIFECYCLE: u32 = 15;
+    const STATE: u32 = 16;
+    const EMPTY: u32 = 17;
+    const NO_READ: u32 = 18;
+
+    thread_local! {
+        static GIFTS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+        static SIZE_CALLS: Cell<usize> = const { Cell::new(0) };
+        static READ_CHECKS: Cell<usize> = const { Cell::new(0) };
+        static RPCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn gifts() -> (u32, u32) {
+        GIFTS.get()
+    }
+
+    pub fn vmo_size(h: u32) -> Option<u64> {
+        SIZE_CALLS.set(SIZE_CALLS.get() + 1);
+        match h {
+            ROOTFS | STATE | NO_READ => Some(4096),
+            EMPTY => Some(0),
+            _ => None,
+        }
+    }
+
+    pub fn readable(h: u32) -> bool {
+        READ_CHECKS.set(READ_CHECKS.get() + 1);
+        matches!(h, ROOTFS | STATE | EMPTY)
+    }
+
+    fn rpc(h: u32, path: &[u8]) {
+        RPCS.set(RPCS.get() + 1);
+        assert_eq!(h, FS);
+        assert_eq!(path, b"dir\0file");
+    }
+
+    pub fn get_chunk(h: u32, path: &[u8], off: u32, buf: &mut [u8; berry_fsclient::RPC_BUF])
+        -> Result<(usize, bool), FsErr>
+    {
+        rpc(h, path);
+        buf[0] = b"ab"[off as usize];
+        Ok((1, off == 0))
+    }
+
+    pub fn put_chunk(h: u32, path: &[u8], off: u32, data: &[u8]) -> Result<(), FsErr> {
+        rpc(h, path);
+        assert_eq!((off, data), (0, b"ab".as_slice()));
+        Ok(())
+    }
+
+    pub fn commit(h: u32, path: &[u8], size: u32) -> Result<(), FsErr> {
+        rpc(h, path);
+        assert_eq!(size, 2);
+        Ok(())
+    }
+
+    pub fn lookup(h: u32, path: &[u8]) -> Result<(), FsErr> {
+        rpc(h, path);
+        Ok(())
+    }
+
+    #[test]
+    fn absent_or_misleading_gifts_never_send_fs_rpc() {
+        let path = b"dir/file";
+        for pair in [
+            (0, FS), (ROOTFS, 0), (WM, WM_ALIAS), (LIFECYCLE, STATE),
+            (EMPTY, FS), (NO_READ, FS),
+        ] {
+            GIFTS.set(pair);
+            assert!(!Storage::available(), "gifts={pair:?}");
+            assert_eq!(Storage::read_all(path, 2), Err(StorageErr::NotGranted));
+            assert_eq!(Storage::write_all(path, b"ab"), Err(StorageErr::NotGranted));
+            assert_eq!(Storage::exists(path), Err(StorageErr::NotGranted));
+            let mut buf = [0; berry_fsclient::RPC_BUF];
+            assert_eq!(LiveFs.read_chunk(path, 0, &mut buf), Err(FsErr::NoFs));
+            assert_eq!(LiveFs.write_all_chunks(path, b"ab"), Err(FsErr::NoFs));
+            assert_eq!(LiveFs.exists(path), Err(FsErr::NoFs));
+            assert_eq!(RPCS.get(), 0);
+        }
+    }
+
+    #[test]
+    fn rootfs_pair_is_checked_once_per_operation_not_per_chunk() {
+        GIFTS.set((ROOTFS, FS));
+        assert!(Storage::available());
+        assert_eq!(RPCS.get(), 0);
+        let path = b"dir/file";
+        assert_eq!(Storage::read_all(path, 2), Ok(b"ab".to_vec()));
+        assert_eq!((SIZE_CALLS.get(), READ_CHECKS.get(), RPCS.get()), (2, 2, 2));
+        assert_eq!(Storage::write_all(path, b"ab"), Ok(()));
+        assert_eq!(Storage::exists(path), Ok(true));
+        assert_eq!((SIZE_CALLS.get(), READ_CHECKS.get(), RPCS.get()), (4, 4, 5));
+        GIFTS.set((WM, WM_ALIAS));
+        assert_eq!(Storage::read_all(path, 2), Err(StorageErr::NotGranted));
+        assert_eq!(RPCS.get(), 5);
     }
 }
 

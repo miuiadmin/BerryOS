@@ -51,16 +51,27 @@ class ReceiptTest(unittest.TestCase):
         answers = (b"x86-probe> commands: echo help exit", b"x86-probe> test123",
                    b"x86-probe> unknown command", b"x86-probe> bye")
         prefix = (staged, ebs, tables, kernel, rootfs, pages)
-        complete = (*prefix, stack, abi, *answers, userspace)
+        tls = b"x86 static TLS ok"
+        restored = b"X86 EFI FS base restored"
+        complete = (*prefix, stack, abi, tls, *answers, restored, userspace)
         self.assertTrue(HANDOFF(serial(*complete)))
+        window = (*prefix[:4], b"X86 EFI GOP window drawn", b"X86 EFI input=ps2 ready", *complete[4:])
+        self.assertTrue(SMOKE["handoff_complete"](serial(*window), b"test123", True))
+        self.assertFalse(HANDOFF(serial(*window)))
+        self.assertFalse(SMOKE["handoff_complete"](serial(*complete), b"test123", True))
+        self.assertFalse(HANDOFF(serial(staged, tls, *complete[1:])))
         for i, line in enumerate(complete):
             with self.subTest(missing=line):
                 self.assertFalse(HANDOFF(serial(*complete[:i], *complete[i + 1:])))
-        for receipt in [(abi, stack), (stack, abi, abi), (stack, stack, abi),
-                        (stack, abi + b" later"), (stack, b"ResetSystem", abi)]:
+                self.assertFalse(HANDOFF(serial(*complete[:i], line, *complete[i:])))
+            if i >= 1:
+                self.assertFalse(HANDOFF(serial(*complete[:i-1], line, complete[i-1], *complete[i+1:])))
+        for receipt in [(abi, stack, tls), (stack, abi, abi, tls), (stack, stack, abi, tls),
+                        (stack, abi + b" later", tls), (stack, b"ResetSystem", abi, tls),
+                        (stack, abi, tls + b" later"), (stack, abi, b"ResetSystem", tls)]:
             with self.subTest(receipt=receipt):
-                self.assertFalse(HANDOFF(serial(*prefix, *receipt, *answers, userspace)))
-        self.assertFalse(HANDOFF(serial(*prefix, stack, abi, answers[0], b"x86-probe> wrong", *answers[2:], userspace)))
+                self.assertFalse(HANDOFF(serial(*prefix, *receipt, *answers, restored, userspace)))
+        self.assertFalse(HANDOFF(serial(*prefix, stack, abi, tls, answers[0], b"x86-probe> wrong", *answers[2:], restored, userspace)))
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, userspace)))
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel)))
         self.assertFalse(HANDOFF(serial(staged, ebs, kernel)))
@@ -70,19 +81,27 @@ class ReceiptTest(unittest.TestCase):
         self.assertFalse(HANDOFF(serial(*complete)[:-2]))
         self.assertFalse(HANDOFF(serial(VOLUME_OK, *FACTS)))
 
-    def test_first_prompt_requires_both_complete_user_receipts(self):
+    def test_first_prompt_requires_same_boot_and_all_user_receipts(self):
         ready = SMOKE["first_prompt_ready"]
+        kernel = (b"X86 EFI kernel staged", b"X86 EFI EBS ok", b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok")
+        window = (b"X86 EFI GOP window drawn", b"X86 EFI input=ps2 ready")
+        image = (b"X86 EFI rootfs user ELF entry=0x200080", b"X86 EFI user pages RX+RW-NX ok")
         stack = b"x86 entry registers and stack ok"
         abi = b"x86 sysv amd64 call ok"
+        tls = b"x86 static TLS ok"
         prompt = b"x86-probe> "
-        valid = serial(b"previous line", stack, abi) + prompt
+        valid = serial(*kernel, *image, stack, abi, tls) + prompt
         self.assertTrue(ready(valid))
         self.assertTrue(ready(valid.replace(b"\r\n", b"\n")))
         self.assertFalse(ready(valid[:-1]))
-        for lines in [(stack,), (abi,), (abi, stack), (stack, abi[:-1]),
-                      (b"prefix " + stack, abi), (stack, b"ResetSystem", abi)]:
+        self.assertFalse(ready(valid, True))
+        self.assertTrue(ready(serial(*kernel, *window, *image, stack, abi, tls) + prompt, True))
+        self.assertFalse(ready(serial(*kernel, *reversed(window), *image, stack, abi, tls) + prompt, True))
+        for lines in [(stack, abi), (abi, tls), (abi, stack, tls), (stack, tls, abi),
+                      (stack, abi, tls[:-1]), (stack, abi, tls, tls), (tls, stack, abi, tls),
+                      (b"prefix " + stack, abi, tls), (stack, abi, b"ResetSystem", tls)]:
             with self.subTest(lines=lines):
-                self.assertFalse(ready(serial(*lines) + prompt))
+                self.assertFalse(ready(serial(*kernel, *image, *lines) + prompt))
 
     def test_window_rejects_sparse_white_pixels(self):
         pixels = bytearray(640 * 200 * 3)
@@ -101,7 +120,7 @@ class ReceiptTest(unittest.TestCase):
                   for row in re.findall(r"/\*[^\n]*?\*/ \[([^\]\n]+)\],", font.read_text())]
         pixels = bytearray(640 * 200 * 3)
         lines = (b"BerryOS x86 EFI console", b"", b"x86 entry registers and stack ok", b"x86 sysv amd64 call ok",
-                 b"x86-probe> commands: echo help exit", b"x86-probe> aabb1122",
+                 b"x86 static TLS ok", b"x86-probe> commands: echo help exit", b"x86-probe> aabb1122",
                  b"x86-probe> unknown command", b"x86-probe> bye")
         for line_number, line in enumerate(lines):
             for column, char in enumerate(line):
@@ -113,11 +132,12 @@ class ReceiptTest(unittest.TestCase):
         ppm = b"P6\n640 200\n255\n" + pixels
         verify = SMOKE["verify_window_pixels"]
         verify(ppm, b"aabb1122")
-        with self.assertRaisesRegex(ValueError, "text row 5"):
+        with self.assertRaisesRegex(ValueError, "text row 6"):
             verify(ppm, b"ccdd3344")
-        pixels[3 * 16 * 640 * 3:4 * 16 * 640 * 3] = bytes(16 * 640 * 3)
-        with self.assertRaisesRegex(ValueError, "text row 3"):
-            verify(b"P6\n640 200\n255\n" + pixels, b"aabb1122")
+        for row in (4, 3):
+            pixels[row * 16 * 640 * 3:(row + 1) * 16 * 640 * 3] = bytes(16 * 640 * 3)
+            with self.assertRaisesRegex(ValueError, f"text row {row}"):
+                verify(b"P6\n640 200\n255\n" + pixels, b"aabb1122")
 
     def test_qmp_keys_have_balanced_press_and_release(self):
         from unittest.mock import patch
