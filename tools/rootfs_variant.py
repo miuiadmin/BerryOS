@@ -158,31 +158,38 @@ def derive(entries: dict, symlinks: dict, v: Variant) -> tuple[dict, dict]:
     )
 
 
-def install_desktop_env(
-    base_entries: dict,
-    base_symlinks: dict,
-    variant_entries: dict,
-    variant_symlinks: dict,
-) -> tuple[dict, dict]:
-    """纯函数：将独立桌面环境层 DESKTOP_ENV_LAYER 从平台基座按需叠加到已有变体。
+def _desktop_pair(entries: dict, links: dict):
+    """Project both complete manifests from one checked platform catalog."""
+    if entries.keys() & links.keys():
+        raise SystemExit("rootfs_variant: FAIL: 基座条目和符号链接重名")
+    stages = []
+    for name in ("server-headless", "server-with-desktop"):
+        v = VARIANTS[name]
+        check_table(entries, links, name, v)
+        current = derive(entries, links, v)
+        check_derived(*current)
+        if not v.allow_gui:
+            check_no_gui_family({**current[0], **current[1]}, name)
+        stages.append(current)
+    return stages
 
-    不修改传入的 variant_entries / variant_symlinks；只补齐 DESKTOP_ENV_LAYER
-    声明的桌面运行时与核心主字库/符号包，绝不混入 app/*.bap 与回落大字库；
-    叠加后执行 check_derived 整表符号链接闭环校验。基座缺层内任一件即 loud。
-    """
-    out_entries = dict(variant_entries)
-    out_symlinks = dict(variant_symlinks)
-    for item in DESKTOP_ENV_LAYER:
-        if item in base_entries:
-            out_entries[item] = base_entries[item]
-        elif item in base_symlinks:
-            out_symlinks[item] = base_symlinks[item]
-        else:
-            raise SystemExit(
-                f"rootfs_variant: FAIL: DESKTOP_ENV_LAYER 条目 {item} 不在平台基座表"
-            )
-    check_derived(out_entries, out_symlinks)
-    return out_entries, out_symlinks
+
+def install_desktop_env(base_entries: dict, base_symlinks: dict,
+                        variant_entries: dict, variant_symlinks: dict) -> tuple[dict, dict]:
+    """Only the exact headless or already-installed set can accept this layer."""
+    bare, desktop = _desktop_pair(base_entries, base_symlinks)
+    if (variant_entries, variant_symlinks) not in (bare, desktop):
+        raise SystemExit("rootfs_variant: FAIL: 桌面安装要求完整的服务器基座或已安装清单")
+    return desktop
+
+
+def uninstall_desktop_env(base_entries: dict, base_symlinks: dict,
+                          installed_entries: dict, installed_symlinks: dict) -> tuple[dict, dict]:
+    """Never drop native changes or unknown entries by projecting a dirty input."""
+    bare, desktop = _desktop_pair(base_entries, base_symlinks)
+    if (installed_entries, installed_symlinks) != desktop:
+        raise SystemExit("rootfs_variant: FAIL: 卸载要求完整且未漂移的桌面清单")
+    return bare
 
 
 def check_derived(entries: dict, symlinks: dict) -> None:
@@ -276,12 +283,27 @@ def plan(variant: str, base_path: Path) -> tuple[dict, dict, int]:
     return entries, symlinks, len(base_entries) + len(base_symlinks)
 
 
-def emit(variant: str, out: Path, base_path: Path) -> tuple[int, int]:
+def emit(variant: str, out: Path, base_path: Path, current: Path | None = None) -> tuple[int, int]:
     """产件 = plan + render + 落盘（唯一写盘路径；--list 只用 plan）。"""
-    entries, symlinks, n_base = plan(variant, base_path)
+    if current is None:
+        entries, symlinks, n_base = plan(variant, base_path)
+    else:
+        if variant not in ("server-headless", "server-with-desktop"):
+            raise SystemExit("rootfs_variant: FAIL: 桌面转换只接受服务器变体")
+        if out.resolve() in (base_path.resolve(), current.resolve()):
+            raise SystemExit("rootfs_variant: FAIL: 输出不得覆盖基座或当前清单")
+        op = install_desktop_env if variant == "server-with-desktop" else uninstall_desktop_env
+        previous = load_manifest_full(str(current))
+        n_base = len(previous[0]) + len(previous[1])
+        entries, symlinks = op(*load_manifest_full(str(base_path)), *previous)
     blob = render(variant, entries, symlinks)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(blob)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".berry-manifest-") as temp:
+        staged = Path(temp) / "manifest.toml"
+        staged.write_bytes(blob)
+        if load_manifest_full(str(staged)) != (entries, symlinks):
+            raise SystemExit("rootfs_variant: FAIL: 清单回读不一致")
+        staged.replace(out)
     return n_base, len(entries) + len(symlinks)
 
 
@@ -368,6 +390,36 @@ def _selftest() -> int:
                 lambda: install_desktop_env(
                     {k: v for k, v in base_entries.items() if k != "bin/guifbd"},
                     base_links, sh_entries, sh_links))
+    # 真实 rootfs roundtrip：重复安装幂等；完整卸载回到同一无头基座；半安装与错源拒绝。
+    ov_again = install_desktop_env(base_entries, base_links, ov_entries, ov_links)
+    leg("叠装桌面层：重复安装字典幂等", ov_again == (ov_entries, ov_links))
+    un_entries, un_links = uninstall_desktop_env(base_entries, base_links, ov_entries, ov_links)
+    leg("叠装桌面层：卸载 roundtrip 精确回到无头基座",
+        (un_entries, un_links) == (sh_entries, sh_links))
+    half_entries = dict(ov_entries)
+    del half_entries[DESKTOP_ENV_LAYER[0]]
+    expect_exit("叠装桌面层：半安装清单拒绝卸载",
+                lambda: uninstall_desktop_env(base_entries, base_links, half_entries, ov_links))
+    polluted_entries = dict(sh_entries)
+    polluted_entries[DESKTOP_ENV_LAYER[0]] = "wrong/source"
+    expect_exit("叠装桌面层：污染原生槽位拒绝叠装",
+                lambda: install_desktop_env(base_entries, base_links, polluted_entries, sh_links))
+    expect_exit("叠装桌面层：半安装拒绝补齐", lambda: install_desktop_env(
+        base_entries, base_links, half_entries, ov_links))
+    with tempfile.TemporaryDirectory() as tmp:
+        bare, installed, restored = (Path(tmp) / n for n in ("base", "desktop", "restored"))
+        emit("server-headless", bare, DEFAULT_BASE)
+        emit("server-with-desktop", installed, DEFAULT_BASE, bare)
+        emit("server-headless", restored, DEFAULT_BASE, installed)
+        leg("叠装桌面层：写盘卸载逐字回归", bare.read_bytes() == restored.read_bytes())
+        expect_exit("叠装桌面层：不覆盖输入", lambda: emit("server-headless", installed, DEFAULT_BASE, installed))
+        installed.write_bytes(render("server-with-desktop", half_entries, ov_links))
+        expect_exit("叠装桌面层：拒绝半装且保留上一件", lambda: emit("server-headless", restored, DEFAULT_BASE, installed))
+        leg("叠装桌面层：失败后输出未变", bare.read_bytes() == restored.read_bytes())
+    wrong_removed = dict(ov_entries)
+    wrong_removed["bin/bsh"] = "wrong/native"
+    expect_exit("叠装桌面层：原生组件误改拒绝卸载",
+                lambda: uninstall_desktop_env(base_entries, base_links, wrong_removed, ov_links))
 
     watch = VARIANTS["watch"]
     watch_entries, watch_links = derive(
@@ -465,10 +517,13 @@ def main() -> int:
     ap.add_argument("variant", nargs="?", choices=sorted(VARIANTS))
     ap.add_argument("--out", help="输出清单路径（schema v1）")
     ap.add_argument("--base", default=str(DEFAULT_BASE), help="基座清单（缺省平台基座表）")
+    ap.add_argument("--from-manifest", type=Path, help="核验现有服务器清单后再安装或卸载桌面层")
     ap.add_argument("--list", action="store_true", help="只列变体条目，不写文件")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
 
+    if a.from_manifest and (a.list or a.selftest):
+        ap.error("--from-manifest 只用于写出新清单")
     if a.selftest:
         return _selftest()
     if not a.variant:
@@ -481,7 +536,7 @@ def main() -> int:
         return 0
     if not a.out:
         ap.error("须给 --out（或 --list）")
-    n_base, n_out = emit(a.variant, Path(a.out), Path(a.base))
+    n_base, n_out = emit(a.variant, Path(a.out), Path(a.base), a.from_manifest)
     print(f"rootfs_variant: {a.variant} ← {Path(a.base).name}：{n_base} → {n_out} 条 → {a.out}")
     return 0
 
