@@ -190,6 +190,14 @@ berry semantic-snapshot --input regions.p0 --expect regions.expected.json --json
 
 `--expect` 比较完整 `berry.semantic-snapshot.v1` 对象，忽略 JSON 排版和对象键顺序，保留区域数组顺序及字段值。缺失或非普通夹具文件返回 6；非法 JSON、超过 1 MiB 或报告不一致返回 7。失败只输出错误，不输出部分成功结果。
 
+### 连续语义帧断言
+
+```sh
+berry semantic-stable --frame a.frame --frame b.frame --expect regions.expected.json --json
+```
+
+传入同一次运行的 2–32 个**连续**呈现样本。每个样本为 `struct.pack("<Q", presented_id) + p0_bytes`；帧号从正数开始，P0 载荷非空且至多 64 KiB。所有样本都要与独立金样完整匹配；缺帧、倒序、重复或中途改变均返回 7，文件错误返回 6。成功结果中的 `guest_confirmed: false` 表明这是离线验证，不是客机认证或输入操作。不要用循环计数器代替呈现序号。
+
 ### 创作离线语义测试数据
 
 `semantic-fixture` 接受版本化 JSON，写出可被 `semantic-snapshot` 读取的 `.p0`。例如把以下内容保存为 `watch.json`：
