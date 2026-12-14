@@ -11,4 +11,4 @@ dependencies = [
 
 [[package]]
 name = "berry-emface"
-version = "0.2.1-beta.5"
+version = "0.2.1-beta.6"

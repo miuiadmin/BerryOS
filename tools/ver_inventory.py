@@ -2,10 +2,12 @@
 """Report committed BerryOS version sources, without writing tags or building packages."""
 
 import argparse
+import hashlib
 import io
 import json
+import os
 import posixpath
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tarfile
@@ -89,24 +91,59 @@ def inventory_delta(before, after):
             "cargo_packages": changed("cargo_packages"), "app_manifests": changed("app_manifests")}
 
 
+def release_fingerprint(report, record_path, env):
+    commit = report["commit"]
+    if not re.fullmatch(r"[0-9a-f]{40}", env["GITHUB_SHA"]) or commit != resolve_revision("HEAD"):
+        raise ValueError("release requires a full GITHUB_SHA and matching checkout")
+    ref, version = env["GITHUB_REF"], report["system_version"]
+    if ref.startswith("refs/tags/") and ref != f"refs/tags/v{version}":
+        raise ValueError("release tag does not match committed system version")
+    expected = {"schema": 1, "commit": commit, "version": version, "ref": ref,
+                "repository": env["GITHUB_REPOSITORY"], "event": env["GITHUB_EVENT_NAME"],
+                "run_id": env["GITHUB_RUN_ID"]}
+    # image-build-record.py emits deterministic JSON. Reject duplicate keys too.
+    if record_path.read_bytes() != render(expected):
+        raise ValueError("build record differs from the release run or system version")
+    cargo, apps = len(report["cargo_packages"]), len(report["app_manifests"])
+    if not cargo or not apps:
+        raise ValueError("release inventory must include Cargo packages and app manifests")
+    digest = hashlib.sha256(render(report)).hexdigest()
+    return f"SHA256={digest} Cargo={cargo} Apps={apps}"
+
+
+def render(report):
+    return (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", default="HEAD", help="Git revision to inventory (default: HEAD)")
     parser.add_argument("--expect-beta-tag", help="require a matching v0.x.y-beta.N name; does not create a tag")
     parser.add_argument("--compare-from", metavar="REV", help="report only version metadata changes since a Git revision")
+    parser.add_argument("--check-inventory", type=Path, help="compare canonical JSON with the complete committed inventory")
+    parser.add_argument("--release-record", type=Path, help="check Actions build identity and print inventory SHA-256 and counts")
     args = parser.parse_args()
+    if args.compare_from is not None and (args.check_inventory or args.release_record):
+        parser.error("inventory checks require a full report, not a delta")
     try:
+        if args.release_record and args.revision != os.environ["GITHUB_SHA"]:
+            raise ValueError("release revision must be GITHUB_SHA")
         commit = resolve_revision(args.revision)
         report = inventory(commit)
         if args.expect_beta_tag is not None:
             version = report["system_version"]
             if not BETA.fullmatch(version) or args.expect_beta_tag != f"v{version}":
                 raise ValueError(f"expected a v0.x.y-beta.N tag matching committed system version {version}")
+        if args.check_inventory and args.check_inventory.read_bytes() != render(report):
+            raise ValueError("inventory differs from committed version sources")
+        if args.release_record:
+            print(release_fingerprint(report, args.release_record, os.environ))
+            return
         if args.compare_from is not None:
             report = inventory_delta(inventory(resolve_revision(args.compare_from)), report)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"version inventory: {exc}\n")
-    print(json.dumps(report, indent=2, sort_keys=True))
+    print(render(report).decode("utf-8"), end="")
 
 
 if __name__ == "__main__":
