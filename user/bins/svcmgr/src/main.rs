@@ -26,6 +26,7 @@
 
 // 纯函数面在 lib（同包 lib 加 bin——host 单测腿，见 src/lib.rs 头注）：应用输出尾部的
 // 环形缓冲与按帧切分。
+use svcmgr::admission::{boot_fs, FsGrant};
 use svcmgr::apptail::{self, APP_TAIL_SZ};
 use svcmgr::dpgyield;
 use svcmgr::fontgift;
@@ -7927,7 +7928,7 @@ fn p3_sig_guard(console: Handle, id: &[u8], bap_off: u64, bap_len: u64, step: &m
 
 /// 纯读守卫链（kill-before-validate 反序修正，2026-11-21 冻结案审查 P2
 /// 两案收口）：bap_scan → manifest 解析 → type/id/entry 双守卫 → compat
-/// → net → [ui] 验证（`ui_face`）——`app_launch` 的守卫前缀**单源抽出**
+/// → net → fs 准入 → [ui] 验证（`ui_face`）——`app_launch` 的守卫前缀**单源抽出**
 /// （原句原序原行零漂，boot 批与 SPAWN 形同一守卫面），供两路消费：
 /// ① `app_serve_spawn` 在回收/驱逐决策**之前**先验——守卫败 = 拒新不杀
 /// 旧（旧实例零净损失，降级行不再追随 recycle 行之后误导判读）；②
@@ -7946,7 +7947,7 @@ fn app_read_guards<'a>(
     mf: &'a mut [u8],
     icons: &mut [UiEntry],
     views: &mut [UiEntry],
-) -> Option<(BapScan, berry_manifest::Manifest<'a>, UiFace)> {
+) -> Option<(BapScan, berry_manifest::Manifest<'a>, FsGrant, UiFace)> {
     let mut entry = [0u8; ENTRY_MAX];
     let sc = match bap_scan(step, mf, &mut entry, icons, views, bap_off, bap_len) {
         Ok(sc) => sc,
@@ -8018,7 +8019,13 @@ fn app_read_guards<'a>(
         eco_app(console, id, b"net unserved"); // 11B ≤ 24B
         return None;
     }
-    // GUI-7：[ui] 验证（net 检后、console 分岔前——纯读零句柄零清理；
+    // 仅 H_ROOTFS 的 app/ 注册槽，且已核实外层 ID 与包内入口。目录收集不是授权。
+    // 先于 GUI deferred、SPAWN 驱逐及任何应用句柄复制；未识别的词也拒起。
+    let Some(grant) = boot_fs(man.id, man.entry, man.fs) else {
+        eco_app(console, id, b"fs denied");
+        return None;
+    };
+    // GUI-7：[ui] 验证（fs 检后、console 分岔前——纯读零句柄零清理；
     // 失败隔离：Bad 只打 diag 不拦 spawn，与下方拉起链独立计谓词）。
     let uface = ui_face(
         console,
@@ -8028,7 +8035,7 @@ fn app_read_guards<'a>(
         &views[..sc.views_n],
         bap_off,
     );
-    Some((sc, man, uface))
+    Some((sc, man, grant, uface))
 }
 
 /// 系统资产（字库在前、系统符号包在后）的共享只读 VMO：第一次拉起图形进程时造
@@ -8042,14 +8049,12 @@ static mut FONT_VMO: Option<(Handle, fontgift::Gift)> = None;
 const FONT_WINDOW_RO: SpawnOpts = SpawnOpts { window_read_only: true, syscall_mask: None };
 
 /// API 1 防绕过底座：按应用身份生成最小 syscall 允许位图（剥夺系统管理/设备/特权号）。
-fn app_syscall_mask(id: &[u8]) -> [u64; 4] {
+fn app_syscall_mask(grant: FsGrant) -> [u64; 4] {
     let mut w0 = u64::MAX;
     // 剥夺 pager 供页与挂起原语
     w0 &= !((1u64 << 0x21) | (1u64 << 0x23) | (1u64 << 0x24) | (1u64 << 0x3E));
-    // 非终端应用剥夺进程创建/启动/强杀能力
-    if id != b"TERMINAL" {
-        w0 &= !((1u64 << 0x31) | (1u64 << 0x32) | (1u64 << 0x3B));
-    }
+    // 仅已获主端点许可的终端保留进程创建/启动/强杀能力。
+    w0 &= !grant.denied_process_calls();
     let mut w1 = u64::MAX;
     // 剥夺 cbox 排液、boot_event、受限态、设备 IRQ/MMIO 与 MicroVM
     w1 &= !((1u64 << (0x42 - 64))
@@ -8161,7 +8166,7 @@ fn app_launch(
     // 守卫前缀单源抽出（kill-before-validate 反序修正，2026-11-21 冻结案
     // ——`app_read_guards` 头注）：本函数行为零漂（同守卫同序同行；boot
     // 批与 SPAWN 形同一守卫面，裁决二「守卫单源」字面落实不变）。
-    let (sc, man, uface) = match app_read_guards(console, id, bap_off, bap_len, step, mf, icons, views) {
+    let (sc, man, grant, uface) = match app_read_guards(console, id, bap_off, bap_len, step, mf, icons, views) {
         Some(v) => v,
         None => return (false, UiFace::Absent, None),
     };
@@ -8204,8 +8209,8 @@ fn app_launch(
         c
     };
     // SDK-1a §5.2 步骤 4：fs 四元装配（uu_run/bsh fs_gifts 同款）——manifest
-    // fs 词在场 = 真授能：rootfs RO dup（env hs[4]→GIFT_H[0]→rootfs_h()）+
-    // fsmgr 对 SEND|RECV dup（env hs[5]→GIFT_H[1]→fs_h()）。半途失败两枚
+    // 准入后才交付 rootfs RO dup（env hs[4]→GIFT_H[0]→rootfs_h()）+
+    // fsmgr 私有派生端或主端 dup（env hs[5]→GIFT_H[1]→fs_h()）。半途失败两枚
     // 都试关（bsh fs_gifts 同款）；失败清理含 console=false 的 out 对（此
     // 时已分岔——spawn Err 面同款显式关两值）。wants_fs=false 两枚恒 0，
     // spawn Ok/Err 面的关闭分支不触。RIGHT_DUPLICATE 位（GUI 根修第二轮
@@ -8214,7 +8219,7 @@ fn app_launch(
     // 执法（源柄无 DUP 位即 -EACCES）；svcmgr 给 bsh 的同一对柄本就带位。
     // 放权面：带 fs 词的应用从此可以再 dup 这两柄（句柄配额帽仍在，内核
     // handle 表 65536 为界）；不带 fs 词的应用不受影响。
-    let wants_fs = man.fs.is_some();
+    let wants_fs = grant != FsGrant::Absent;
     let mut rootfs_dup: Handle = 0;
     let mut fs_dup: Handle = 0;
     if wants_fs {
@@ -8238,28 +8243,27 @@ fn app_launch(
             }
             return (false, uface, None);
         }
-        if man.fs == Some("$appdata") {
-            match fs_fork_sandbox_rpc(fs_a, id) {
-                Some(h) => fs_dup = h,
-                None => {
-                    let _ = berry_handle_close(rootfs_dup);
-                    eco_app(console, id, b"fs sb");
-                    if out_s != 0
-                        && (berry_handle_close(out_s) != 0 || berry_handle_close(stdout) != 0)
-                    {
-                        trap();
-                    }
-                    return (false, uface, None);
+        let failure: Option<&[u8]> = match grant {
+            FsGrant::Sandbox => match fs_fork_sandbox_rpc(fs_a, id) {
+                Some(h) => {
+                    fs_dup = h;
+                    None
                 }
+                None => Some(b"fs sb"),
+            },
+            FsGrant::Main | FsGrant::TerminalMain => {
+                let rc = berry_handle_duplicate(
+                    fs_a,
+                    RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER | RIGHT_DUPLICATE,
+                    &mut fs_dup,
+                );
+                (rc != 0).then_some(&b"fs dup"[..])
             }
-        } else if berry_handle_duplicate(
-            fs_a,
-            RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER | RIGHT_DUPLICATE,
-            &mut fs_dup,
-        ) != 0 {
-            // 半途失败：rootfs_dup 已成，先试关再走 out 对清理。
+            FsGrant::Absent => Some(b"fs denied"), // wants_fs 已排除
+        };
+        if let Some(why) = failure {
             let _ = berry_handle_close(rootfs_dup);
-            eco_app(console, id, b"fs dup");
+            eco_app(console, id, why);
             if out_s != 0
                 && (berry_handle_close(out_s) != 0 || berry_handle_close(stdout) != 0)
             {
@@ -8489,7 +8493,7 @@ fn app_launch(
             env: font_env,
             boot_role: false,
         },
-        SpawnOpts { window_read_only: FONT_WINDOW_RO.window_read_only, syscall_mask: Some(app_syscall_mask(id)) },
+        SpawnOpts { window_read_only: FONT_WINDOW_RO.window_read_only, syscall_mask: Some(app_syscall_mask(grant)) },
     );
     match spawned {
         Err(()) => {
@@ -8840,7 +8844,10 @@ fn tomb_selftest(console: Handle, step: &mut [u8], mf: &mut [u8], icons: &mut [U
             return;
         }
     };
-    if man.id.as_bytes() != *b"APPTOMB" || man.entry.as_bytes() != &entry_name[..sc.entry_len] {
+    // 自测首启与墓碑复活共用这次解析；专用槽仅交付 lifecycle/state，不承接 fs。
+    if man.id.as_bytes() != *b"APPTOMB" || man.entry.as_bytes() != &entry_name[..sc.entry_len]
+        || man.fs.is_some()
+    {
         eco_note(console, b"tomb guard");
         if berry_handle_close(lc_a) != 0 || berry_handle_close(lc_b) != 0 {
             trap();
@@ -9851,6 +9858,14 @@ fn app_serve_list(console: Handle, svc: Handle) {
                 continue;
             }
         };
+        // 生产形仅收集目录，不走 boot 批。列表也不展示冒名或越权申请；
+        // APP_SPAWN 不依赖这次过滤，仍独立走完整 app_read_guards。
+        if man.id.as_bytes() != id || man.entry.as_bytes() != &entry_name[..sc.entry_len]
+            || boot_fs(man.id, man.entry, man.fs).is_none()
+        {
+            eco_app(console, id, b"list skip");
+            continue;
+        }
         // label：manifest [ui].label（parse 执法非空 ≤32 ≤ wire 64）缺席回填
         // id 本串——桌显示名恒在。
         let label: &[u8] = match man.ui.and_then(|u| u.label) {
