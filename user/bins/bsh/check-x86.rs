@@ -40,5 +40,99 @@ fn main() {
     assert!(!asm
         .split_whitespace()
         .any(|s| matches!(s, "syscall" | "sysenter")));
+
+    // Variant II TLS 单页装载（非实靴：宿主内存里的目标页——不装 FS、
+    // 不建进程页表、不映射、不启动客机；真实安装 = 装载方后续义务）。
+    // 消费端映射策略占位：页对齐且在映像跨度外的目标页。
+    const TLS_PAGE: u64 = 0x400_0000;
+    let tls_plan = berry_loader::x86_tls::plan(&bytes).expect("static TLS plan");
+    let mut page = [0xa5u8; 4096]; // 填脏页：清零覆盖面 = 装载写面的证据
+    let fs_base =
+        berry_loader::x86_tls::init(&tls_plan, &mut page, TLS_PAGE).expect("TLS page init");
+
+    // —— 独立核验：手走 phdr 重算，不复用 plan/解析器字段 ——
+    let phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let phentsize = u16::from_le_bytes(bytes[54..56].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as usize;
+    assert_eq!(phentsize, 56, "phdr stride");
+    assert!(phoff + phnum * 56 <= bytes.len(), "phdr window in file");
+    let be = |p: &[u8], o: usize| u64::from_le_bytes(p[o..o + 8].try_into().unwrap());
+    let mut tls_hdr = None;
+    let mut tls_count = 0u32;
+    let mut loads = Vec::new();
+    for i in 0..phnum {
+        let p = &bytes[phoff + i * 56..phoff + (i + 1) * 56];
+        match u32::from_le_bytes(p[0..4].try_into().unwrap()) {
+            1 => loads.push((be(p, 8), be(p, 16), be(p, 32), be(p, 40))),
+            7 => {
+                tls_count += 1;
+                tls_hdr = Some((be(p, 8), be(p, 16), be(p, 32), be(p, 40), be(p, 48)));
+            }
+            2 | 3 => panic!("dynamic program header in static bsh"),
+            _ => {}
+        }
+    }
+    assert_eq!(tls_count, 1, "single static TLS module");
+    let (p_off, vaddr, filesz, memsz, align) = tls_hdr.expect("PT_TLS");
+    assert_eq!((filesz, memsz, align), (32, 80, 8), "bsh TLS shape 32/80/8");
+    // 边界核验：单页容量、页对齐、模板文件区间、覆盖与绑定区间。
+    assert_eq!(TLS_PAGE % 4096, 0, "aligned target page");
+    assert!(memsz + 8 <= 4096, "TLS block + self slot fits one page");
+    assert!(p_off + filesz <= bytes.len() as u64, "template in file");
+    let (load_off, load_vaddr, load_filesz, load_memsz) = loads
+        .iter()
+        .copied()
+        .find(|(_, lv, _, lm)| *lv <= vaddr && vaddr + memsz <= lv + lm)
+        .expect("covering PT_LOAD");
+    assert!(
+        vaddr >= load_vaddr && vaddr + memsz <= load_vaddr + load_memsz,
+        "TLS range inside covering LOAD memsz"
+    );
+    assert!(
+        vaddr + filesz <= load_vaddr + load_filesz,
+        "tdata within LOAD file-backed range"
+    );
+    assert_eq!(
+        p_off,
+        load_off + (vaddr - load_vaddr),
+        "first byte offset bound"
+    );
+    // 字节核验：FS 基址、模板、tbss 清零、FS:0 自指针、页尾零。
+    assert_eq!(fs_base, TLS_PAGE + memsz);
+    assert_eq!(
+        &page[..filesz as usize],
+        &bytes[p_off as usize..(p_off + filesz) as usize]
+    );
+    assert!(
+        page[filesz as usize..memsz as usize]
+            .iter()
+            .all(|&b| b == 0),
+        "tbss zero"
+    );
+    assert_eq!(
+        &page[memsz as usize..memsz as usize + 8],
+        &fs_base.to_le_bytes(),
+        "FS:0 self"
+    );
+    assert!(
+        page[memsz as usize + 8..].iter().all(|&b| b == 0),
+        "page tail zero"
+    );
+    // 边界核验：链接期 %fs:-N 负偏移区须完整落在预留块 [tp-memsz, tp) 内。
+    let max_neg = asm
+        .split_whitespace()
+        .filter_map(|tok| tok.trim_end_matches(',').strip_prefix("%fs:-0x"))
+        .filter_map(|hex| u64::from_str_radix(hex, 16).ok())
+        .max()
+        .expect("negative %fs offsets");
+    assert!(max_neg <= memsz, "%fs:-0x{max_neg:x} beyond reserved block");
+    // 失败不改目标：非页对齐 page_va 上的 init 必须原样退回脏页。
+    let mut dirty = [0xa5u8; 4096];
+    assert!(berry_loader::x86_tls::init(&tls_plan, &mut dirty, TLS_PAGE + 8).is_err());
+    assert!(
+        dirty.iter().all(|&b| b == 0xa5),
+        "target page untouched on failure"
+    );
     println!("bsh static ELF: {tls:?}");
+    println!("bsh TLS page: fs_base={fs_base:#x} max_fs_neg=-0x{max_neg:x}");
 }

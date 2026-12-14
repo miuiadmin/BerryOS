@@ -26,11 +26,17 @@
 //! 共享页）；页对齐是**消费端**约束，svcmgr 以「页铺平单 VMO」消化（同
 //! tools/elf2flat.py 语义）。filesz ≤ memsz 纪律保留（.bss = memsz 尾部
 //! 由 VMO 零初始化页免费覆盖）。
+//!
+//! x86_64 静态单模块面（VM 里程碑 x86 TLS 刀）：[`x86_tls`]（Variant II
+//! TLS 模板装载计划 + 单页初始化——复用 [`elf_head_x86_user_strict`]
+//! 严格门，模板源绑定唯一覆盖 LOAD；**非实靴**：不装 FS 不建映射，
+//! 详见该模块头）。
 
 #![cfg_attr(not(test), no_std)]
 #![deny(static_mut_refs)]
 
 pub mod x86_efi_note;
+pub mod x86_tls;
 
 /// 页大小（vmar_map 映射基址/长度粒度，与内核 PAGE_SIZE 同值）。
 pub const PAGE_SIZE: u64 = 4096;
