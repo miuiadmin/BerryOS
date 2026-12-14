@@ -212,6 +212,7 @@ struct PendingSpawn {
 /// 即抽取前 frameloop::run 的局部态）。
 struct LoopHost {
     native_keys: Handle,
+    tablet_down: bool,
     /// wm/present 客户端端柄（back 键查表/收窗 RPC 面）。
     hw: Handle,
     /// 桌面静态面句柄。
@@ -388,6 +389,7 @@ pub fn run(
     let rtc_readable = berry_clock_read(CLOCK_REALTIME, &mut rt0) == 0;
     let selftest = selftest_gate(prod_form, smoke, rtc_readable);
     let mut host = LoopHost {
+        tablet_down: false,
         native_keys: if std::env::var_os("BERRY_DESKTOP_KEYS").is_some() {
             berry_libc::io::stdin_h()
         } else { 0 },
@@ -640,6 +642,12 @@ impl appshell::pump::HostHooks for LoopHost {
                     core::ptr::null_mut(), &mut nh);
                 if rc == BERRY_ERR_AGAIN { break; }
                 if rc != 0 || n == 0 { self.native_keys = 0; break; }
+                // Native absolute HID messages have their own channel framing;
+                // ASCII keyboard batches can never start with this tag.
+                if bytes[0] == 0xff {
+                    if n == 6 { self.native_pointer(ui, &bytes[..6], t_now); }
+                    continue;
+                }
                 for &c in &bytes[..n] {
                     // Native keyboards have no virtio pointer: make the existing
                     // three tabs reachable without dispatching blind shell input.
@@ -1253,6 +1261,38 @@ impl appshell::pump::HostHooks for LoopHost {
         if let Err(e) = desktop::rehang_view(ui, &mut self.desktop) {
             fail(&format!("key rehang view err={e:?}"));
         }
+    }
+}
+
+impl LoopHost {
+    fn native_pointer(&mut self, ui: &mut UiMain, bytes: &[u8], t_now: u64) {
+        use appshell::pump::HostHooks;
+        if bytes.len() != 6 || bytes[1] > 1 || bytes[3] >= 128 || bytes[5] >= 128 { return; }
+        let pressed = bytes[1] == 1;
+        let phase = match (self.tablet_down, pressed) {
+            (false, true) => gp::PHASE_DOWN,
+            (true, true) => gp::PHASE_MOVE,
+            (true, false) => gp::PHASE_UP,
+            (false, false) => return,
+        };
+        self.tablet_down = pressed;
+        let (w, h) = ui.viewport();
+        let scale = |lo, hi, extent: u32| {
+            ((u16::from_le_bytes([lo, hi]) as u64 * extent as u64) >> 15) as u32
+        };
+        let x = scale(bytes[2], bytes[3], w);
+        let y = scale(bytes[4], bytes[5], h);
+        let ev = gp::PointerEvent {
+            phase, x, y, timestamp_ns: t_now, pointer_id: 1, device_id: gp::DEV_POINTER,
+            buttons: if pressed { gp::BUTTON_L } else { 0 }, flags: 0,
+            pressure: gp::PRESSURE_UNAVAILABLE, contact_major: 0, contact_minor: 0, history_len: 0,
+            history: [gp::Sample { timestamp_ns: 0, x: 0, y: 0 }; gp::INPUT_SAMPLES_MAX - 1],
+        };
+        if !self.on_pointer_frame(&ev) {
+            let pe = PtrEvent::from_wire(phase, 1, x, y, t_now, ev.buttons, ev.pressure);
+            if let Err(e) = ui.push_pointer(pe) { elog!("launcher: tablet err={e:?}"); }
+        }
+        ui.wake(t_now);
     }
 }
 
