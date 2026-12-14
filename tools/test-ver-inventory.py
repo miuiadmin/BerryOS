@@ -1,6 +1,8 @@
 """Version inventory checks against a disposable Git history."""
 
+import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -65,6 +67,11 @@ class InventoryTest(unittest.TestCase):
                  "commit.gpgsign=false", "commit", "-qm", "version changes")
         after = self.git("rev-parse", "HEAD")
         self.write("Cargo.toml", '[workspace.package]\nversion="9.9.9"\n')
+        historical = self.run_inventory("--revision", before)
+        self.assertEqual(historical.returncode, 0, historical.stderr)
+        old = json.loads(historical.stdout)
+        self.assertEqual((old["schema"], old["commit"], old["system_version"]), (1, before, "0.2.1-beta.1"))
+        self.assertEqual(old["app_manifests"][0]["version"], "0.1.0")
         out = self.run_inventory("--compare-from", before, "--expect-beta-tag", "v0.2.1-beta.2")
         self.assertEqual(out.returncode, 0, out.stderr)
         delta = json.loads(out.stdout)
@@ -98,6 +105,68 @@ class InventoryTest(unittest.TestCase):
                 self.assertEqual(result.returncode, rc, result.stderr)
                 if rc:
                     self.assertEqual(result.stdout, "")
+
+
+class ReleaseInventoryTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.inventory = Path(temp.name) / "inventory.json"
+        self.record = Path(temp.name) / "build-record.json"
+        self.root = SCRIPT.parents[1]
+        self.sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        self.env = dict(os.environ, GITHUB_SHA=self.sha, GITHUB_REF="refs/heads/main",
+                        GITHUB_EVENT_NAME="push", GITHUB_REPOSITORY="example/BerryOS", GITHUB_RUN_ID="123")
+        self.inventory.write_bytes(subprocess.check_output(
+            [sys.executable, SCRIPT, "--revision", self.sha], cwd=self.root))
+        self.record.write_bytes(subprocess.check_output(
+            [sys.executable, SCRIPT.with_name("image-build-record.py")], cwd=self.root, env=self.env))
+        self.data = json.loads(self.inventory.read_bytes())
+        self.build = json.loads(self.record.read_bytes())
+
+    def check(self, ok, *, attach=False, revision=None):
+        cmd = [sys.executable, SCRIPT, "--revision", revision or self.sha, "--release-record", self.record]
+        if not attach:
+            cmd.extend(["--check-inventory", self.inventory])
+        result = subprocess.run(cmd, env=self.env, cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
+        if not ok:
+            self.assertEqual(result.stdout, "")
+        return result.stdout.strip()
+
+    def save(self, path, data):
+        path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    def test_main_and_tag_fingerprint(self):
+        digest = hashlib.sha256(self.inventory.read_bytes()).hexdigest()
+        expected = (f"SHA256={digest} Cargo={len(self.data['cargo_packages'])} "
+                    f"Apps={len(self.data['app_manifests'])}")
+        self.assertEqual(self.check(True), expected)
+        for suffix in ("", "-wrong"):
+            ref = f"refs/tags/v{self.data['system_version']}{suffix}"
+            self.env["GITHUB_REF"] = ref
+            self.save(self.record, dict(self.build, ref=ref))
+            if not suffix:
+                self.assertEqual(self.check(True, attach=True), expected)
+            else:
+                self.check(False, attach=True)
+
+    def test_missing_or_replaced_component(self):
+        for field in ("cargo_packages", "app_manifests"):
+            rows = self.data[field]
+            identity = "name" if field == "cargo_packages" else "id"
+            replacement = dict(rows[0], **{identity: "replacement"})
+            for altered in (rows[1:], [replacement, *rows[1:]]):
+                with self.subTest(field=field, count=len(altered)):
+                    self.save(self.inventory, dict(self.data, **{field: altered}))
+                    self.check(False)
+
+    def test_build_identity(self):
+        self.check(False, revision="HEAD")
+        for field in ("commit", "version", "ref", "event", "repository", "run_id"):
+            with self.subTest(field=field):
+                self.save(self.record, dict(self.build, **{field: "other"}))
+                self.check(False, attach=True)
 
 
 if __name__ == "__main__":
