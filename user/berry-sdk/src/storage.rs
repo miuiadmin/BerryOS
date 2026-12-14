@@ -154,8 +154,9 @@ impl FsTransport for LiveFs {
     }
 }
 
-/// 只在一笔操作内复用。受信应用 gifts 为 [rootfs VMO, fs, …]；无 fs GUI
-/// 和 APPTOMB 的首槽是通道，次槽即便非零也不是 fs。此判别只防误发，
+/// 只在一笔操作内复用。应用文件 gifts 为 [VMO, fs, …]；rootfs_h() 是旧槽名，
+/// $appdata 首槽是独立的 4096 B 只读零页，只有主端授权才交付 rootfs VMO。
+/// 无 fs GUI 和 APPTOMB 的首槽是通道，次槽即便非零也不是 fs。此判别只防误发，
 /// 不认证 VMO 内容或对端身份，也不授予能力。
 struct CheckedFs(u32);
 
