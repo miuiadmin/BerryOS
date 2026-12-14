@@ -83,6 +83,12 @@ class ReceiptTest(unittest.TestCase):
         self.assertFalse(HANDOFF(serial(*complete)[:-2]))
         self.assertFalse(HANDOFF(serial(VOLUME_OK, *FACTS)))
 
+    def test_keypad_challenge_preserves_regular_return(self):
+        keys = SMOKE["keyboard_line"]
+        self.assertEqual(list(keys(b"echo /a9")),
+                         ["e", "c", "h", "o", "spc", "kp_divide", "a", "9", "kp_enter"])
+        self.assertEqual(list(keys(b"help")), ["h", "e", "l", "p", "ret"])
+
     def test_first_prompt_requires_same_boot_and_all_user_receipts(self):
         ready = SMOKE["first_prompt_ready"]
         kernel = (b"X86 EFI kernel staged", b"X86 EFI EBS ok", b"X86 EFI kernel tables ok", b"BERRY x86 EFI kernel ok")

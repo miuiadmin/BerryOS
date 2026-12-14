@@ -144,7 +144,9 @@ bash tools/check-bsh-x86.sh
 
 串口与 GOP 窗口都须依次出现 `x86 entry registers and stack ok`、`x86 sysv amd64 call ok`、`x86 static TLS ok 32 80 8`、`x86-probe> `。冒烟在三条完整回执后才发命令，分别通过虚拟键盘和无 VGA 串口核对帮助、随机 `echo`、未知命令、退出响应以及返回内核后依次出现的 `X86 EFI FS base restored` 和 `X86 EFI CPL3 ok n=128 irq=off`。x86_64 SysV 宿主可用 `rustc --edition 2021 --test arch/x86_64/src/probe_user.rs` 编译同桥切栈测试；宿主测试和静态对拍均不替代验证盘实靴。探针仍限每行 32 字节，仅解释 `help`、`echo`、`exit`，不扩展端口权限或向内核传递用户指针；本次调用不代表通用 CRT、完整 auxv、通用 TLS 或产品 `bsh` 启动 ABI。
 
-**窗口输出验收**：验证盘只接受可线性写入的 32 位 GOP 模式。内核在切 CR3 前为 GOP 增加独立的 supervisor-only 映射；用户态仍只能经已有单字节诊断接口输出。`--kernel-handoff --screenshot window.ppm` 在关闭宿主串口输入后，经 QMP 送键给 q35 的 PS/2 键盘，并对拍虚拟显示设备中对应的探针响应。窗口探针仅接受小写字母、数字、空格和回车，使用轮询，不用 UEFI ConIn；`--kernel-handoff --no-vga` 独立回归无显卡串口路径。两者均不涵盖 VMware 或 VirtualBox 的窗口键盘、完整 `bsh` 或产品镜像验收。
+**窗口输出验收**：验证盘只接受可线性写入的 32 位 GOP 模式。内核在切 CR3 前为 GOP 增加独立的 supervisor-only 映射；用户态仍只能经已有单字节诊断接口输出。`--kernel-handoff --screenshot window.ppm` 在关闭宿主串口输入后，经 QMP 送键给 q35 的 PS/2 键盘，并对拍虚拟显示设备中对应的探针响应。`--kernel-handoff --no-vga` 独立回归无显卡串口路径。两者均不涵盖 VMware 或 VirtualBox 的窗口键盘、完整 `bsh` 或产品镜像验收。
+
+**窗口键盘输入**：内核轮询 PS/2 控制器翻译后的 Set 1 字节，不用 UEFI ConIn。按美式键位输出字母、数字、标点、空格、退格和换行；左右 Shift、左右 Ctrl（右 Ctrl 为 `E0 1D`）各自跟踪，Ctrl 加字母输出控制码。小键盘 `E0 1C` 和 `E0 35` 分别输出换行和 `/`。窗口冒烟用小键盘除号输入随机串的 `/` 前缀、用小键盘 Enter 提交该命令；其余命令使用主键盘 Enter。独立无显卡串口挑战不加前缀。Pause、PrintScreen 不改变修饰键；AUX 字节不推进译码，键盘超时或奇偶校验错误丢弃该字节并清空状态。宿主用 `rustc --edition 2021 --test arch/x86_64/src/efi_set1.rs` 测同一译码模块；译码覆盖不代表探针命令集扩大或实靴验收通过。
 
 ### V-5b 盘驱动（按事实表选型）
 - NVMe（预测概率大）：admin queue + IO queue + PRP——berry-virtio 同形纯函数 crate（RingLayout/描述符编解码拆 host 测）+ 常驻服务（vblk 纪律全套：静默常驻/超时重臂/服务不死）。
