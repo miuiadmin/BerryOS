@@ -124,7 +124,13 @@ rustup component add llvm-tools-preview
 bash tools/check-bsh-x86.sh
 ```
 
-**原 `bsh` 无输入实靴门（非发行）**：`bash tools/check-bsh-x86.sh --boot CODE.fd VARS.fd LOG_DIR` 将同一份已审计的退出实验 ELF 打进临时 EFI raw 盘。仅配对实验构建使用 `[2,8) MiB` 专属后备，根归档单独保留；内核逐字节核对 `bin/bsh` 与编译时固定副本。只开放 LOAD 页、32 页向下生长的栈和独立静态 TLS，栈下、TLS 两侧留保护页，其余页拒绝。设置 16 字节对齐的 `bsh --no-selftest` 首栈，无环境、无启动句柄。用户入口取 `e_entry`，不是诊断解释器。实验调用域仅允许已核验桩的退出；不授予诊断字节口。正常验收从同一 LLD map 取地址，独立比对 QEMU 执行轨迹 `_start → bsh::interactive → bsh::missing_stdin → __berry_x86_process_exit`。没有 stdin 时尝试输出诊断；即使 stderr 同样缺席也应退出 **1**，不能 panic 退出 134 或空转。核对 CRT 的 argv、TP 写入、FS 恢复和用户映射撤除。另以同一内核配单字节篡改归档，在入用户态前拒绝。该负向启动证明到达无输入分支，不算提示符、交互、虚拟机窗口或产品发行验收。下一步接 bootstrap、控制台和等待，保留无句柄用例。
+**原 `bsh` 无输入实靴门（非发行）**：`bash tools/check-bsh-x86.sh --boot CODE.fd VARS.fd LOG_DIR` 将同一份已审计的退出实验 ELF 打进临时 EFI raw 盘。仅配对实验构建使用 `[2,8) MiB` 专属后备，根归档单独保留；内核逐字节核对 `bin/bsh` 与编译时固定副本。只开放 LOAD 页、32 页向下生长的栈和独立静态 TLS，栈下、TLS 两侧留保护页，其余页拒绝。设置 16 字节对齐的 `bsh --no-selftest` 首栈，无环境、无启动句柄。用户入口取 `e_entry`，不是诊断解释器。实验调用域仅允许已核验桩的退出；不授予诊断字节口。正常验收从同一 LLD map 取地址，独立比对 QEMU 执行轨迹 `_start → bsh::interactive → bsh::missing_stdin → __berry_x86_process_exit`。没有 stdin 时尝试输出诊断；即使 stderr 同样缺席也应退出 **1**，不能 panic 退出 134 或空转。核对 CRT 的 argv、TP 写入、FS 恢复和用户映射撤除。另以同一内核配单字节篡改归档，在入用户态前拒绝。该负向启动证明到达无输入分支，不算提示符、交互、虚拟机窗口或产品发行验收。无句柄用例持续作为独立回归；授权输出与等待分步验收。
+
+**x86_64 启动通道与单向输出（非发行）**：保留默认零陷入、原退出单桩和篡改拒载。第三份 `berry-libc/x86-guest-stdio` 实验 ELF 使用原 `berry_libc_boot` 接收 processargs v1.1 首消息。内核编译策略决定是否发放 bootstrap，首跳 RDI 仅在授权构建为 1，零值走原 SysV 首栈无句柄路径。首收仅交付 `bsh\0--no-selftest\0` 和输出柄 2（[0]，stdout/stderr 共用）；不交付 stdin、自描述对、文件系统或其他设备。无第二条环境消息，再收应回 `-EAGAIN`。授权状态属于单执行体，且退出必撤销，不继承原探针的 3/4/5 号接口。
+
+`CHANNEL_SEND/RECV` 沿用在册 0x52/0x53、原参数次序和 `0x21520000` 标记；寄存器 RDI、RSI、RDX、R10、R8，返回 RAX。两桩固定为 `mov %rcx,%r10; mov $word,%eax; syscall; ret`，与退出桩分别核验关联 ELF 字节及返回 IP。内核先核对完整传输字和入口，再判端、方向和用户缓冲范围。只收首栈上的自举出参，拒绝覆盖、回绕、越界或容量不足；失败不消费消息。只发已验证可读页中的至多 256 字节，不转交句柄；零长 EOF 后禁止继续发送。单线程 IRQ 关闭，无后台轮询。不是通用 IPC 队列或完整句柄表。
+
+用同一份带通道的 ELF 配对两次独立冷启动。无授权时原 stderr 仍尝试一次 send(0)，内核必须拒绝，且无输出；仅授输出时两次接收、诊断与 EOF 两次发送均须命中真实入口，并且必须从原 `bsh` 收到完整缺 stdin 诊断及 EOF，两者都退 1、撤映射并恢复 FS。按同份链接图核验真实启动、交互、错误分支和退出入口。此后再接输入、等待和真正的 `bsh>`，不以诊断输出冒充可交互 Shell。
 
 **x86_64 单执行体退出（非发行实验）**：正式逻辑号沿用 `PROCESS_EXIT`（`0x33`），x86 实验传输字为 `0x21520000 | 0x33`。仅精确匹配该字，不能把低位截断后派发到诊断号。`RAX` 传输字，`EDI` 有符号 32 位退出码，调用不返回；默认构建保持零陷入，第二次静态链接显式开启 `berry-sys/x86-guest-exit`，只准一处固定机器码桩。此特性只用于 BerryOS 交叉链接，不能把 musl 目标当作 Linux 可执行文件运行。其他正式调用仍不支持。静态对拍是构建检查，不是内核来源认证。
 

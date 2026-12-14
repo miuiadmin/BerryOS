@@ -37,27 +37,27 @@ fn main() {
         asm.contains("%fs:0x0") && asm.contains("%fs:-"),
         "expected Variant II TLS"
     );
-    let guest_exit = match args.next() {
-        None => false,
-        Some(arg) => {
-            assert_eq!(arg, "--guest-exit");
-            assert!(args.next().is_none());
-            true
-        }
+    let stubs = match args.next() {
+        None => &STUBS[..0],
+        Some(arg) if arg == "--guest-exit" => &STUBS[..1],
+        Some(arg) if arg == "--guest-stdio" => &STUBS[..],
+        _ => panic!("expected --guest-exit or --guest-stdio"),
     };
-    if let Some(addr) = check_traps(&asm, &map, guest_exit) {
+    assert!(args.next().is_none());
+    for (stub, addr) in stubs.iter().zip(check_traps(&asm, &map, stubs)) {
+        let end = addr.checked_add(stub.code.len() as u64).unwrap();
         let seg = plan
             .segments()
             .iter()
-            .find(|seg| {
-                seg.flags == 5
-                    && seg.vaddr <= addr
-                    && addr + EXIT_STUB.len() as u64 <= seg.vaddr + seg.filesz
-            })
-            .expect("exit outside RX");
+            .find(|seg| seg.flags == 5 && seg.vaddr <= addr && end <= seg.vaddr + seg.filesz)
+            .unwrap_or_else(|| panic!("{} outside file-backed RX", stub.symbol));
         let off = (seg.file_off + (addr - seg.vaddr)) as usize;
-        check_bytes(&bytes[off..off + EXIT_STUB.len()]);
-        println!("bsh tagged process_exit: sole syscall at {:#x}", addr + 5);
+        stub.check_bytes(&bytes[off..off + stub.code.len()]);
+        if stubs.len() == 1 {
+            println!("bsh tagged process_exit: sole syscall at {:#x}", addr + 5);
+        } else {
+            println!("bsh {} syscall at {:#x}", stub.symbol, addr + stub.trap);
+        }
     }
 
     // Variant II TLS 单页装载（非实靴：宿主内存里的目标页——不装 FS、
@@ -228,96 +228,208 @@ fn main() {
     println!("bsh TLS page: fs_base={fs_base:#x} max_fs_neg=-0x{max_neg:x}");
 }
 
-// Independent artifact expectation: mov $0x21520033,%eax; syscall; ud2.
-const EXIT_STUB: [u8; 9] = [0xb8, 0x33, 0x00, 0x52, 0x21, 0x0f, 0x05, 0x0f, 0x0b];
-
-fn check_bytes(code: &[u8]) {
-    assert_eq!(code, &EXIT_STUB, "unexpected exit instructions");
+// Independent expectations, in mode order: none, exit only, all three.
+struct Stub {
+    symbol: &'static str,
+    section: &'static str,
+    code: &'static [u8],
+    trap: u64,
 }
 
-fn check_traps(asm: &str, map: &str, guest_exit: bool) -> Option<u64> {
-    let entries: Vec<_> = asm
-        .lines()
-        .filter(|line| {
-            line.split_whitespace()
-                .any(|token| matches!(token, "syscall" | "sysenter"))
-        })
-        .collect();
-    assert_eq!(
-        entries.len(),
-        usize::from(guest_exit),
-        "unexpected traps: {entries:?}"
-    );
-    if !guest_exit {
-        return None;
+const STUBS: [Stub; 3] = [
+    Stub {
+        symbol: "__berry_x86_process_exit",
+        section: ":(.text.berry_x86_exit)",
+        code: &[0xb8, 0x33, 0x00, 0x52, 0x21, 0x0f, 0x05, 0x0f, 0x0b],
+        trap: 5,
+    },
+    Stub {
+        symbol: "__berry_x86_channel_send",
+        section: ":(.text.berry_x86_send)",
+        code: &[
+            0x49, 0x89, 0xca, 0xb8, 0x52, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3,
+        ],
+        trap: 8,
+    },
+    Stub {
+        symbol: "__berry_x86_channel_recv",
+        section: ":(.text.berry_x86_recv)",
+        code: &[
+            0x49, 0x89, 0xca, 0xb8, 0x53, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3,
+        ],
+        trap: 8,
+    },
+];
+
+impl Stub {
+    fn check_bytes(&self, code: &[u8]) {
+        assert_eq!(code, self.code, "unexpected instructions: {}", self.symbol);
     }
-    // LLD map retains the symbol address and input section even when stripped.
-    let mut symbols = map
-        .lines()
-        .filter(|l| l.split_whitespace().last() == Some("__berry_x86_process_exit"));
-    let row = symbols.next().expect("missing exit trampoline");
-    assert!(symbols.next().is_none());
-    let addr = u64::from_str_radix(row.split_whitespace().next().unwrap(), 16).unwrap();
-    assert!(
-        map.lines().any(|line| {
-            let mut fields = line.split_whitespace();
-            fields.next().and_then(|s| u64::from_str_radix(s, 16).ok()) == Some(addr)
-                && fields.nth(1) == Some("9")
-                && line.ends_with(":(.text.berry_x86_exit)")
-        }),
-        "wrong input section or extent"
-    );
-    let ip = u64::from_str_radix(entries[0].split_once(':').unwrap().0.trim(), 16).unwrap();
-    assert_eq!(ip, addr + 5, "trap outside the exit trampoline");
-    // Reject a retained but unreferenced stub. Only accept a direct branch to
-    // the instruction loading the wire word, never one to the syscall itself.
-    let target = format!("0x{addr:x}");
-    assert!(
-        asm.lines().any(|line| {
-            let mut fields = line.split_whitespace();
-            fields.any(|v| matches!(v, "callq" | "jmpq" | "call" | "jmp"))
-                && fields.next() == Some(target.as_str())
-        }),
-        "no direct branch to exit stub"
-    );
-    Some(addr)
+
+    fn address(&self, map: &str) -> u64 {
+        // LLD map VMAs and section sizes are hexadecimal, including 'b' for 11.
+        let mut symbols = map
+            .lines()
+            .filter(|l| l.split_whitespace().last() == Some(self.symbol));
+        let row = symbols
+            .next()
+            .unwrap_or_else(|| panic!("missing {}", self.symbol));
+        assert!(symbols.next().is_none(), "duplicate {}", self.symbol);
+        let addr = hex(row.split_whitespace().next().unwrap());
+        let mut sections = map.lines().filter(|l| l.trim_end().ends_with(self.section));
+        let section = sections
+            .next()
+            .unwrap_or_else(|| panic!("missing {}", self.section));
+        assert!(sections.next().is_none(), "duplicate {}", self.section);
+        let mut fields = section.split_whitespace();
+        assert_eq!(
+            hex(fields.next().unwrap()),
+            addr,
+            "wrong VMA: {}",
+            self.section
+        );
+        assert_eq!(
+            hex(fields.nth(1).unwrap()),
+            self.code.len() as u64,
+            "wrong extent: {}",
+            self.section
+        );
+        addr
+    }
+}
+
+fn hex(s: &str) -> u64 {
+    u64::from_str_radix(s, 16).unwrap()
+}
+
+fn check_traps(asm: &str, map: &str, stubs: &[Stub]) -> Vec<u64> {
+    let addrs: Vec<_> = stubs.iter().map(|stub| stub.address(map)).collect();
+    let mut expected = Vec::new();
+    for (stub, &addr) in stubs.iter().zip(&addrs) {
+        expected.push(addr.checked_add(stub.trap).unwrap());
+    }
+    expected.sort_unstable();
+    assert!(expected.windows(2).all(|w| w[0] != w[1]), "aliased traps");
+    let mut actual = Vec::new();
+    let mut referenced = vec![false; stubs.len()];
+    for line in asm.lines() {
+        let Some((ip, insn)) = line.split_once(':') else {
+            continue;
+        };
+        let mut fields = insn.split_whitespace();
+        while let Some(token) = fields.next() {
+            match token {
+                "syscall" => actual.push(hex(ip.trim())),
+                "sysenter" | "int" | "intq" => panic!("unexpected trap: {line}"),
+                op if op.starts_with('j') || matches!(op, "callq" | "call") => {
+                    // Direct references only, to the first instruction, not the syscall.
+                    if let Some(target) = fields.next().and_then(|s| s.strip_prefix("0x")) {
+                        let target = hex(target);
+                        for (i, &addr) in addrs.iter().enumerate() {
+                            assert!(!target.checked_sub(addr).is_some_and(|off| off != 0 && off < stubs[i].code.len() as u64), "branch into stub: {line}");
+                            if addr == target && matches!(op, "callq" | "call" | "jmpq" | "jmp") {
+                                referenced[i] = true;
+                            }
+                        }
+                    }
+                    break;
+                }
+                "#" => break,
+                _ => (),
+            }
+        }
+    }
+    actual.sort_unstable();
+    assert_eq!(actual, expected, "unexpected syscall addresses");
+    for (stub, found) in stubs.iter().zip(referenced) {
+        assert!(found, "no direct branch to {}", stub.symbol);
+    }
+    addrs
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    const MAP: &str =
-        "2000 2000 9 1 sys.o:(.text.berry_x86_exit)\n2000 2000 9 1 __berry_x86_process_exit";
+    const MAP: &str = "2000 2000 9 1 sys.o:(.text.berry_x86_exit)
+2000 2000 9 1 __berry_x86_process_exit";
     const ASM: &str = "1000: e8 fb 0f 00 00 callq 0x2000\n2005: 0f 05 syscall";
+    const CHANNEL_MAP: &str = "4000 4000 b 1 sys.o:(.text.berry_x86_recv)
+4000 4000 b 1 __berry_x86_channel_recv
+3000 3000 b 1 sys.o:(.text.berry_x86_send)
+3000 3000 b 1 __berry_x86_channel_send";
+    const CHANNEL_ASM: &str = "1010: e8 eb 1f 00 00 callq 0x3000
+1020: e9 db 2f 00 00 jmp 0x4000
+3008: 0f 05 syscall
+4008: 0f 05 syscall";
+
+    fn reject(asm: &str, map: &str, n: usize) {
+        assert!(std::panic::catch_unwind(|| check_traps(asm, map, &STUBS[..n])).is_err());
+    }
 
     #[test]
     fn only_opt_in_direct_entry_passes() {
-        assert_eq!(check_traps("", "", false), None);
-        assert_eq!(check_traps(ASM, MAP, true), Some(0x2000));
-        assert!(std::panic::catch_unwind(|| check_traps(ASM, MAP, false)).is_err());
+        assert!(check_traps("", "", &[]).is_empty());
+        assert_eq!(check_traps(ASM, MAP, &STUBS[..1]), [0x2000]);
+        reject(ASM, MAP, 0);
+        reject(ASM, MAP, 3);
         for bad in [
             ASM.replace("0x2000", "0x2005"),
             ASM.replace("callq", "nop"),
             ASM.replace("2005:", "2006:"),
             format!("{ASM}\n2010: 0f 34 sysenter"),
         ] {
-            assert!(std::panic::catch_unwind(|| check_traps(&bad, MAP, true)).is_err());
+            reject(&bad, MAP, 1);
         }
         for bad in [
             MAP.replace("9 1 sys", "8 1 sys"),
             MAP.replace(".text.", ".data."),
         ] {
-            assert!(std::panic::catch_unwind(|| check_traps(ASM, &bad, true)).is_err());
+            reject(ASM, &bad, 1);
+        }
+    }
+
+    #[test]
+    fn stdio_requires_each_exact_entry() {
+        let map = format!("{MAP}\n{CHANNEL_MAP}");
+        let asm = format!("{ASM}\n{CHANNEL_ASM}");
+        assert_eq!(check_traps(&asm, &map, &STUBS), [0x2000, 0x3000, 0x4000]);
+        reject(&asm, &map, 1);
+        for row in map.lines() {
+            reject(&asm, &format!("{map}\n{row}"), 3);
+            reject(&asm, &map.replace(row, ""), 3);
+        }
+        for row in asm.lines() {
+            reject(&asm.replace(row, ""), &map, 3);
+        }
+        for bad in [
+            map.replace("b 1 sys", "a 1 sys"),
+            map.replace("4000 4000 b 1 sys", "4001 4001 b 1 sys"),
+        ] {
+            reject(&asm, &bad, 3);
+        }
+        for bad in [
+            asm.replace("0x3000", "0x3008"),
+            asm.replace("0x4000", "*0x4000"),
+            asm.replace("4008:", "3008:"),
+            asm.replace("syscall", "sysenter"),
+            format!("{asm}\n5000: 0f 05 syscall"),
+            format!("{asm}\n5000: cd 80 int $0x80"),
+            format!("{asm}\n5000: callq 0x3008"),
+            format!("{asm}\n5000: jne 0x4008"),
+        ] {
+            reject(&bad, &map, 3);
         }
     }
 
     #[test]
     fn every_stub_byte_matters() {
-        check_bytes(&EXIT_STUB);
-        for i in 0..EXIT_STUB.len() {
-            let mut bad = EXIT_STUB;
-            bad[i] ^= 1;
-            assert!(std::panic::catch_unwind(|| check_bytes(&bad)).is_err());
+        for stub in &STUBS {
+            stub.check_bytes(stub.code);
+            for i in 0..stub.code.len() {
+                let mut bad = stub.code.to_vec();
+                bad[i] ^= 1;
+                assert!(std::panic::catch_unwind(|| stub.check_bytes(&bad)).is_err());
+            }
         }
     }
 }

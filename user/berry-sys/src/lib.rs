@@ -42,6 +42,10 @@ mod x86_guest {
     use super::{nr, x86_wire};
     const _: () = assert!(x86_wire::PROCESS_EXIT == x86_wire::TAG | nr::PROCESS_EXIT as u32);
     const _: () = assert!(x86_wire::HANDLE_CLOSE == x86_wire::TAG | nr::HANDLE_CLOSE as u32);
+    #[cfg(feature = "x86-guest-stdio")]
+    const _: () = assert!(x86_wire::CHANNEL_SEND == x86_wire::TAG | nr::CHANNEL_SEND as u32);
+    #[cfg(feature = "x86-guest-stdio")]
+    const _: () = assert!(x86_wire::CHANNEL_RECV == x86_wire::TAG | nr::CHANNEL_RECV as u32);
     core::arch::global_asm!(
         ".pushsection .text.berry_x86_exit,\"ax\",@progbits",
         include_str!("x86_exit.S"),
@@ -49,8 +53,31 @@ mod x86_guest {
         exit_word = const x86_wire::PROCESS_EXIT,
         options(att_syntax),
     );
+    #[cfg(feature = "x86-guest-stdio")]
+    core::arch::global_asm!(
+        include_str!("x86_stdio.S"),
+        send_word = const x86_wire::CHANNEL_SEND,
+        recv_word = const x86_wire::CHANNEL_RECV,
+        options(att_syntax),
+    );
     extern "C" {
         pub(super) fn __berry_x86_process_exit(code: i32) -> !;
+        #[cfg(feature = "x86-guest-stdio")]
+        pub(super) fn __berry_x86_channel_send(
+            ch: u32,
+            bytes: *const u8,
+            nbytes: usize,
+            handles: *const u32,
+            nhandles: usize,
+        ) -> i32;
+        #[cfg(feature = "x86-guest-stdio")]
+        pub(super) fn __berry_x86_channel_recv(
+            ch: u32,
+            bytes: *mut u8,
+            nbytes: *mut usize,
+            handles: *mut u32,
+            nhandles: *mut usize,
+        ) -> i32;
     }
 }
 
@@ -1185,6 +1212,11 @@ pub extern "C" fn berry_channel_send(
     handles: *const Handle,
     nhandles: usize,
 ) -> Status {
+    #[cfg(all(feature = "x86-guest-stdio", target_arch = "x86_64", target_env = "musl"))]
+    {
+        return unsafe { x86_guest::__berry_x86_channel_send(ch, bytes, nbytes, handles, nhandles) };
+    }
+    #[cfg(not(all(feature = "x86-guest-stdio", target_arch = "x86_64", target_env = "musl")))]
     unsafe {
         sys(
             nr::CHANNEL_SEND,
@@ -1208,6 +1240,11 @@ pub extern "C" fn berry_channel_recv(
     handles: *mut Handle,
     nhandles: *mut usize,
 ) -> Status {
+    #[cfg(all(feature = "x86-guest-stdio", target_arch = "x86_64", target_env = "musl"))]
+    {
+        return unsafe { x86_guest::__berry_x86_channel_recv(ch, bytes, nbytes, handles, nhandles) };
+    }
+    #[cfg(not(all(feature = "x86-guest-stdio", target_arch = "x86_64", target_env = "musl")))]
     unsafe {
         sys(
             nr::CHANNEL_RECV,

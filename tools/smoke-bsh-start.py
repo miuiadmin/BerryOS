@@ -1,4 +1,4 @@
-"""Boot the audited exit-only bsh and a mismatched archive, without stdin."""
+"""Boot exit-only bsh + mismatch, or stdio bsh with and without output."""
 import hashlib
 import json
 import re
@@ -15,6 +15,8 @@ PREFIX = (b"X86 EFI kernel staged", b"X86 EFI EBS ok", b"X86 EFI kernel tables o
 SUCCESS = (b"X86 bsh ELF pinned", b"X86 bsh pages ready",
            b"X86 bsh CRT argv + TLS ok, user mappings revoked",
            b"X86 bsh exit=1", b"X86 bsh missing stdin ok")
+OUTPUT = (*SUCCESS[:2], b"bsh: no stdin; interactive needs a console input channel",
+          b"X86 bsh output EOF", *SUCCESS[2:])
 REJECT = (b"X86 bsh archive rejected",)
 
 
@@ -22,7 +24,7 @@ def complete(data, expected):
     lines = data.replace(b"\r\n", b"\n").split(b"\n")
     suffix = [*PREFIX, *expected, b""]
     return (lines[-len(suffix):] == suffix and lines.count(PREFIX[0]) == 1
-            and not any(line.startswith((b"X86 bsh ", b"EXC panic", b"x86 panic"))
+            and not any(line.startswith((b"X86 bsh ", b"bsh: ", b"EXC panic", b"x86 panic"))
                         for line in lines[:-len(suffix)]))
 
 
@@ -71,36 +73,53 @@ def boot(disk, code, variables, log, expected, addresses):
                         vm.wait()
 
         events = [int(v, 16) for v in re.findall(rb"\[[^/\n]+/([a-fA-F0-9]+)/", trace.read_bytes())]
-        target = list(addresses.values()) if expected == SUCCESS else []
+        target = [] if expected == REJECT else list(addresses.values())[:4]
+        if expected == OUTPUT:
+            start, interactive, missing, exit_pc = target
+            recv = addresses["__berry_x86_channel_recv"]
+            send = addresses["__berry_x86_channel_send"]
+            target = [start, addresses["berry_libc_boot"], recv, recv, interactive, missing, send, send, exit_pc]
+        elif expected == SUCCESS and "__berry_x86_channel_send" in addresses:
+            # stderr still calls send(0, ...). The kernel must deny it without
+            # emitting any payload, handing out a gift or accepting EOF.
+            target.insert(-1, addresses["__berry_x86_channel_send"])
         if events != target:
             raise RuntimeError(f"unexpected executed entry PCs: {events}, expected {target}")
         log.with_suffix(".json").write_text(json.dumps({"symbols": addresses, "executed": events}, indent=2))
         print(log.name, expected[-1].decode(), events, flush=True)
 
 
-def main(code, variables, logs, elf, kernel, efi, link_map):
+def main(code, variables, logs, elf, kernel, efi, link_map, output_kernel=None):
     rows = link_map.read_text().splitlines()
     addresses = {}
-    for symbol in ("_start", "bsh::interactive", "bsh::missing_stdin", "__berry_x86_process_exit"):
+    symbols = ["_start", "bsh::interactive", "bsh::missing_stdin", "__berry_x86_process_exit"]
+    if output_kernel is not None:
+        symbols.extend(["berry_libc_boot", "__berry_x86_channel_recv", "__berry_x86_channel_send"])
+    for symbol in symbols:
         row, = [r for r in rows if r.split() and r.split()[-1] == symbol]
         addresses[symbol] = int(row.split()[0], 16)
-    if len(set(addresses.values())) != 4:
+    if len(set(addresses.values())) != len(symbols):
         raise RuntimeError("aliased branch evidence")
     logs.mkdir(parents=True, exist_ok=True)
     original = elf.read_bytes()
     print("bsh ELF SHA-256:", hashlib.sha256(original).hexdigest(), flush=True)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        bad = work / "changed.elf"
-        # Keep program headers and entry valid: the byte pin, not ELF syntax,
-        # must catch a substitution, even outside the LOAD ranges.
-        bad.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
-        for name, binary, expected in [("bsh-no-stdin", elf, SUCCESS), ("bsh-mismatch", bad, REJECT)]:
+        if output_kernel is None:
+            bad = work / "changed.elf"
+            # Keep program headers and entry valid: the byte pin, not ELF syntax,
+            # must catch a substitution, even outside the LOAD ranges.
+            bad.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+            cases = [("bsh-no-stdin", elf, kernel, SUCCESS), ("bsh-mismatch", bad, kernel, REJECT)]
+        else:
+            cases = [("bsh-stdio-none", elf, kernel, SUCCESS),
+                     ("bsh-stdio-output", elf, output_kernel, OUTPUT)]
+        for name, binary, image_kernel, expected in cases:
             root = work / (name + ".cpi")
             disk = work / (name + ".img")
             subprocess.run([sys.executable, "tools/mkcpio.py", root, f"bin/bsh={binary}"], check=True)
             subprocess.run([sys.executable, "tools/mkfat.py", disk, "--size-mib", "4",
-                            "--put", f"{efi}:/EFI/BOOT/BOOTX64.EFI", "--put", f"{kernel}:/KERNEL.ELF",
+                            "--put", f"{efi}:/EFI/BOOT/BOOTX64.EFI", "--put", f"{image_kernel}:/KERNEL.ELF",
                             "--put", f"{root}:/ROOTFS.CPI"], check=True)
             boot(disk, code, variables, logs / (name + ".log"), expected, addresses)
 

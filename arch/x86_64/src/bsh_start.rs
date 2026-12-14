@@ -1,4 +1,4 @@
-//! Non-shipping, single-exec EFI gate. No console or bootstrap capability.
+//! Non-shipping, single-exec EFI gate. No stdin; output requires the separate kernel grant.
 use super::*;
 use berry_loader::{
     x86_image::{Image, Permission},
@@ -42,6 +42,51 @@ pub(super) fn dispatch(nr: u64, arg: u64, rip: u64) -> Dispatch {
     } else {
         Dispatch::reply((-95i64) as u64)
     }
+}
+
+#[cfg(feature = "bsh-stdio")]
+static CHANNEL: bsh_channel::Session = bsh_channel::Session::new();
+
+#[cfg(feature = "bsh-stdio")]
+fn endpoints() -> Option<[(usize, u32); 2]> {
+    Some([
+        (env!("BERRY_BSH_SEND").parse().ok()?, x86_wire::CHANNEL_SEND),
+        (env!("BERRY_BSH_RECV").parse().ok()?, x86_wire::CHANNEL_RECV),
+    ])
+}
+
+#[cfg(feature = "bsh-stdio")]
+pub(super) unsafe fn channel(nr: u64, handle: u64, rip: u64, tail: [usize; 4]) -> Option<i32> {
+    // One immutable image and one task; no scheduling or mapping changes
+    // between preflight and copy. No transfer of arbitrary handles or MMIO.
+    let (address, word) = endpoints()?
+        .into_iter()
+        .find(|(_, word)| nr == u64::from(*word))?;
+    if rip != address as u64 + 10 {
+        return Some(-13);
+    }
+    if word == x86_wire::CHANNEL_RECV {
+        // The complete stack was zeroed by EFI and checked RW-NX before entry.
+        let stack = core::slice::from_raw_parts_mut(STACK as *mut u8, TOP - STACK);
+        return Some(CHANNEL.receive(handle, tail, STACK, stack));
+    }
+    let status = CHANNEL.send(handle, tail, |ptr, len| {
+        let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
+        if !bsh_channel::readable(ptr, len, BASE, END, |i| pt.add(i).read_volatile()) {
+            return Err(-14);
+        }
+        let mut bytes = [0u8; 256];
+        core::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), len);
+        if bytes[..len].iter().copied().all(serial_putc) {
+            Ok(())
+        } else {
+            Err(-5)
+        }
+    });
+    if status == 0 && tail[1] == 0 {
+        serial_puts(b"X86 bsh output EOF\n");
+    }
+    Some(status)
 }
 
 fn pinned(archive: &[u8]) -> Option<&[u8]> {
@@ -126,6 +171,20 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
     {
         return None;
     }
+    #[cfg(feature = "bsh-stdio")]
+    for (addr, word) in endpoints()? {
+        let last = addr.checked_add(10)?;
+        if flags(&image, addr & !4095) != 5 || flags(&image, last & !4095) != 5 {
+            return None;
+        }
+        let code = core::slice::from_raw_parts(addr as *const u8, 11);
+        if code[..4] != [0x49, 0x89, 0xca, 0xb8]
+            || code[4..8] != word.to_le_bytes()
+            || code[8..] != [0x0f, 5, 0xc3]
+        {
+            return None;
+        }
+    }
     let tp = x86_tls::init(&tls, &mut *(TLS as *mut [u8; PAGE]), TLS as u64).ok()?;
     let sp = stack(&mut *((TOP - PAGE) as *mut [u8; PAGE]), entry);
     if (argv as *const usize).read_volatile() != 0 || (tp_slot as *const usize).read_volatile() != 0
@@ -138,6 +197,12 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
     let mut cr4: u64;
     asm!("mov {}, cr0",out(reg) cr0,options(nostack));
     asm!("mov {}, cr4",out(reg) cr4,options(nostack));
+    #[cfg(feature = "bsh-stdio")]
+    // Never turn off supervisor access prevention to service a user buffer.
+    // This fixed boot profile needs a separate copy window if SMAP is active.
+    if cr4 & (1 << 21) != 0 {
+        return None;
+    }
     // x86_64 musl code uses SSE2. Only this single task executes before halt.
     asm!("mov cr0, {}", in(reg) (cr0 | (1<<16) | 2) & !12u64, options(nostack));
     asm!("mov cr4, {}", in(reg) cr4 | 0x600, options(nostack));
@@ -177,16 +242,24 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
                 return None;
             }
         }
+        #[cfg(feature = "bsh-output")]
+        if !CHANNEL.grant() {
+            return None;
+        }
         wrmsr(FS, tp);
         let installed = rdmsr(FS) == tp;
         EXIT_RIP.store(exit + 7, Ordering::Relaxed);
         serial_puts(b"X86 bsh pages ready\n");
         let result = if installed {
-            enter_user(entry, sp, 2)
+            enter_user(entry, sp, 2, cfg!(feature = "bsh-output") as usize)
         } else {
             u64::MAX
         };
         EXIT_RIP.store(0, Ordering::Relaxed);
+        #[cfg(feature = "bsh-stdio")]
+        if !CHANNEL.finish(cfg!(feature = "bsh-output")) {
+            return None;
+        }
         Some(result)
     })();
     wrmsr(FS, saved);
@@ -202,8 +275,39 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
         || l3.read_volatile() & 4 != 0
         || (1..=3).any(|n| l2.add(n).read_volatile() & 4 != 0)
         || (tp_slot as *const u64).read_volatile() != tp
-        || (argv as *const usize).read_volatile() != sp + 8
     {
+        return None;
+    }
+    let vec = (argv as *const usize).read_volatile();
+    if cfg!(feature = "bsh-output") {
+        // berry_libc_boot placed argv in its private writable static storage.
+        if vec & 7 != 0
+            || vec < BASE
+            || vec.checked_add(24)? > GUARD
+            || flags(&image, vec & !4095) != (NX | 7)
+            || flags(&image, (vec + 23) & !4095) != (NX | 7)
+        {
+            return None;
+        }
+        let strings = core::slice::from_raw_parts(vec as *const usize, 3);
+        if strings[2] != 0 {
+            return None;
+        }
+        for (ptr, text) in [
+            (strings[0], &b"bsh\0"[..]),
+            (strings[1], &b"--no-selftest\0"[..]),
+        ] {
+            let end = ptr.checked_add(text.len())?;
+            if ptr < BASE
+                || end > GUARD
+                || flags(&image, ptr & !4095) != (NX | 7)
+                || flags(&image, (end - 1) & !4095) != (NX | 7)
+                || core::slice::from_raw_parts(ptr as *const u8, text.len()) != text
+            {
+                return None;
+            }
+        }
+    } else if vec != sp + 8 {
         return None;
     }
     serial_puts(b"X86 bsh CRT argv + TLS ok, user mappings revoked\nX86 bsh exit=");
