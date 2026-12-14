@@ -51,9 +51,11 @@ class ReceiptTest(unittest.TestCase):
         answers = (b"x86-probe> commands: echo help exit", b"x86-probe> test123",
                    b"x86-probe> unknown command", b"x86-probe> bye")
         prefix = (staged, ebs, tables, kernel, rootfs, pages)
-        tls = b"x86 static TLS ok"
+        tls = b"x86 static TLS ok 32 80 8"
         restored = b"X86 EFI FS base restored"
         complete = (*prefix, stack, abi, tls, *answers, restored, userspace)
+        # An older boot used only two qwords. It must not qualify as this probe.
+        self.assertFalse(HANDOFF(serial(*prefix, stack, abi, b"x86 static TLS ok", *answers, restored, userspace)))
         self.assertTrue(HANDOFF(serial(*complete)))
         window = (*prefix[:4], b"X86 EFI GOP window drawn", b"X86 EFI input=ps2 ready", *complete[4:])
         self.assertTrue(SMOKE["handoff_complete"](serial(*window), b"test123", True))
@@ -88,7 +90,7 @@ class ReceiptTest(unittest.TestCase):
         image = (b"X86 EFI rootfs user ELF entry=0x200080", b"X86 EFI user pages RX+RW-NX ok")
         stack = b"x86 entry registers and stack ok"
         abi = b"x86 sysv amd64 call ok"
-        tls = b"x86 static TLS ok"
+        tls = b"x86 static TLS ok 32 80 8"
         prompt = b"x86-probe> "
         valid = serial(*kernel, *image, stack, abi, tls) + prompt
         self.assertTrue(ready(valid))
@@ -120,7 +122,7 @@ class ReceiptTest(unittest.TestCase):
                   for row in re.findall(r"/\*[^\n]*?\*/ \[([^\]\n]+)\],", font.read_text())]
         pixels = bytearray(640 * 200 * 3)
         lines = (b"BerryOS x86 EFI console", b"", b"x86 entry registers and stack ok", b"x86 sysv amd64 call ok",
-                 b"x86 static TLS ok", b"x86-probe> commands: echo help exit", b"x86-probe> aabb1122",
+                 b"x86 static TLS ok 32 80 8", b"x86-probe> commands: echo help exit", b"x86-probe> aabb1122",
                  b"x86-probe> unknown command", b"x86-probe> bye")
         for line_number, line in enumerate(lines):
             for column, char in enumerate(line):

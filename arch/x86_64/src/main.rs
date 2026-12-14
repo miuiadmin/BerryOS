@@ -1576,7 +1576,7 @@ enum UserBoot {
     #[cfg(feature = "mini-shell")]
     Mini,
     #[cfg(not(feature = "mini-shell"))]
-    StaticTls(&'static [u8; 8]),
+    StaticTls(berry_loader::x86_tls::TlsPlan<'static>),
 }
 
 fn efi_rootfs_payload(pa: usize, len: usize) -> Option<(usize, &'static [u8], UserBoot)> {
@@ -1601,7 +1601,7 @@ fn efi_rootfs_payload(pa: usize, len: usize) -> Option<(usize, &'static [u8], Us
         #[cfg(not(feature = "mini-shell"))]
         {
             let image = efi_user_tls::parse(item.data, embedded_user_probe())?;
-            payload = Some((image.entry, image.rx, UserBoot::StaticTls(image.template)));
+            payload = Some((image.entry, image.rx, UserBoot::StaticTls(image.tls)));
         }
         #[cfg(feature = "mini-shell")]
         {
@@ -1638,21 +1638,26 @@ fn sys_roundtrip_payload(entry: usize, payload: &[u8], boot: UserBoot) -> bool {
         return false;
     }
     unsafe {
+        // EFI exposes the entire RX leaf, including the LOAD zero tail and
+        // non-file padding. Never disclose residual firmware bytes to CPL3.
+        if !legacy_pvh {
+            core::ptr::write_bytes(USER_CODE_VA as *mut u8, 0, 4096);
+        }
         // Copy while the leaf is still supervisor-only (before SMAP matters).
         for (i, byte) in payload.iter().enumerate() {
             (entry as *mut u8).add(i).write_volatile(*byte);
         }
     }
     if !legacy_pvh {
-        // The firmware reserved this window; initialize both pages while
+        // The firmware reserved this window; initialize stack and TLS while
         // supervisor-only, before the SMAP-sensitive permission change.
         let base = USER_STACK_TOP - 4096;
         let page = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, 4096) };
         let Some(sp) = efi_user_stack::build(page, base, entry) else { return false };
         #[cfg(not(feature = "mini-shell"))]
-        if let UserBoot::StaticTls(template) = boot {
+        if let UserBoot::StaticTls(plan) = boot {
             let tls = unsafe { &mut *(efi_user_tls::PAGE as *mut [u8; 4096]) };
-            efi_user_tls::init(tls, template);
+            if !efi_user_tls::init(tls, &plan) { return false; }
         }
         if !unsafe { efi_install_user_pages() } { return false; }
         serial_puts(b"X86 EFI user pages RX+RW-NX ok\n");

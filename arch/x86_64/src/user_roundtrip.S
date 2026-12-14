@@ -1,14 +1,14 @@
 .set TLS_SEED, 0x544c5301
 # The same object is linked twice. The kernel keeps only the plain pin;
-# the user ELF keeps only the TLS sections. Both RX images end in this word.
+# the user ELF keeps only the TLS sections. Both RX images end in the same four words.
 .section .usrprog.pin, "a", @progbits
-    .quad TLS_SEED
+    .quad TLS_SEED, TLS_SEED+1, TLS_SEED+2, TLS_SEED+3
 .section .tdata.probe, "awT", @progbits
     .balign 8
-    .quad TLS_SEED
+    .quad TLS_SEED, TLS_SEED+1, TLS_SEED+2, TLS_SEED+3
 .section .tbss.probe, "awT", @nobits
     .balign 8
-    .zero 8
+    .zero 48
 .section .usrprog, "ax"
 .globl user_prog_start
 user_prog_start:
@@ -90,25 +90,31 @@ user_prog_start:
     repe cmpsb
     jne 2f
     probe_sysv_call 2f           # EFI only; first stack write is the CALL
-    # EFI only: Variant II, two 8-byte words immediately before the TCB.
-    cmpq $0x202010, %fs:0
+    # EFI only: match the 32/80/8 static layout of the linked bsh. Check all
+    # ten qwords, including both ends and the tdata/tbss seam, before writes.
+    cmpq $0x202050, %fs:0
     jne 2f
-    cmpq $TLS_SEED, %fs:-16
-    jne 2f
-    cmpq $0, %fs:-8
-    jne 2f
-    incq %fs:-16
-    movq %rbx, %fs:-8
+    .irp i,0,1,2,3
+        cmpq $(TLS_SEED+\i), %fs:(-80+8*\i)
+        jne 2f
+    .endr
+    .irp i,4,5,6,7,8,9
+        cmpq $0, %fs:(-80+8*\i)
+        jne 2f
+    .endr
+    .irp i,0,1,2,3,4,5,6,7,8,9
+        movq $(128+\i), %fs:(-80+8*\i)
+    .endr
     movq $3, %rax                # same non-mutating console query, not a ping
     syscall
     testq %rax, %rax
     jne 2f
-    cmpq $0x202010, %fs:0
+    cmpq $0x202050, %fs:0
     jne 2f
-    cmpq $(TLS_SEED+1), %fs:-16
-    jne 2f
-    cmpq $128, %fs:-8
-    jne 2f
+    .irp i,0,1,2,3,4,5,6,7,8,9
+        cmpq $(128+\i), %fs:(-80+8*\i)
+        jne 2f
+    .endr
     subq $48, %rsp               # stack within the owned user leaf
     movq %rsp, %rbp
     movb $0, 32(%rbp)           # previous delimiter was CR
@@ -232,7 +238,7 @@ user_prog_start:
 .Lstack_ok:
     .ascii "x86 entry registers and stack ok\n"
     .ascii "x86 sysv amd64 call ok\n"
-    .ascii "x86 static TLS ok\n"
+    .ascii "x86 static TLS ok 32 80 8\n"
 .Lstack_ok_end:
 .Lprompt:
     .ascii "x86-probe> "
