@@ -56,7 +56,7 @@ def diagnostic_complete(serial):
 
 STACK_OK = b"x86 entry registers and stack ok"
 ABI_OK = b"x86 sysv amd64 call ok"
-TLS_OK = b"x86 static TLS ok"
+TLS_OK = b"x86 static TLS ok 32 80 8"
 PROMPT = b"x86-probe> "
 
 
