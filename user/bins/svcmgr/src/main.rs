@@ -551,8 +551,14 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
     // `STD ok`、`STD err ok`——G-eco-d d-1c）。
     let mut fs_child = None;
     run_rootfs_child(console, &mut fs_child);
-    let mut fs_diag = false;
 
+    post_boot_checks(console);
+    supervise(console, end0, fs_child)
+}
+
+// Do not reserve test scratch across the rootfs walk or the service loop.
+#[inline(never)]
+fn post_boot_checks(console: Handle) {
     // —— 开机双模式 §9（任务书 V5）：生产形自检走查整段不跑——dns/tcp/ps/bc/feeddead/
     //    thr/dpg/input/DPGS/DPGN/DPGF/bench/foot/dpgx/x5 十五臂全在门内（逐臂副作用读码：
     //    零稳态依赖，清单见 services-report 依赖表；PagerHold 只在 dpg 族内取放，门关即不再
@@ -632,7 +638,15 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
         // 门（bench E2 臂 rootfs 专递；多段 k 表逐窗分解新路的首个现役差分面）。
         x5_foot(console);
     }
+}
 
+// Startup includes deep app/ELF scans. Keep steady-state wait buffers and
+// inlined supervisor frames off that call chain on the fixed boot stack.
+#[inline(never)]
+fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) -> ! {
+    let mut fs_diag = false;
+    let mut buf = [0u8; 8];
+    let req = ECHO_REQ.to_le_bytes();
     // ---- 稳态：节流 + 实证往返 + 'v'（每个 'v' = 一次 ECHO_REQ 往返）+
     // GUI-8 段② 双插面（裁决二/四-d，guifbd wait_many 多路先例）：app 域
     // serve 泵（APP_SVC READABLE——命中帧消化毕续泵至 -EAGAIN 静默）+

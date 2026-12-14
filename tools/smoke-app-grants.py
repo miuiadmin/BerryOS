@@ -107,6 +107,7 @@ def boot(kernel, rootfs, log, timeout, denied, *, disk=None):
         try:
             while time.monotonic() < deadline:
                 data = log.read_bytes().replace(b'\r', b'')
+                require(b"kill user task 'user_svcmgr'" not in data, f'supervisor died: {log}')
                 require(b'KERNEL PANIC' not in data, f'kernel panic: {log}')
                 if re.search(rb'APPUI ok n=\d+\n', data):
                     break
