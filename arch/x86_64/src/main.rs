@@ -36,6 +36,8 @@
 #![no_main]
 
 mod efi_keyboard;
+#[cfg(feature = "bsh-start")]
+mod bsh_start;
 #[cfg(not(feature = "mini-shell"))]
 mod efi_console;
 #[cfg(not(feature = "mini-shell"))]
@@ -262,6 +264,16 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
     if data == 0x4245_5252_5945_4649 && bss == 0 && unsafe { efi_own_cpu_tables(window) } {
         serial_puts(b"X86 EFI kernel tables ok\n");
         serial_puts(b"BERRY x86 EFI kernel ok\n");
+        #[cfg(feature = "bsh-start")]
+        if user_len != bsh_start::SIZE {
+            serial_puts(b"X86 bsh window failed\n");
+            park();
+        }
+        #[cfg(feature = "bsh-start")]
+        if user_len == bsh_start::SIZE {
+            unsafe { bsh_start::run(user_base, rootfs, rootfs_len) };
+            park();
+        }
         if let Some(window) = window {
             window.start();
             serial_puts(b"X86 EFI GOP window drawn\n");
@@ -1069,6 +1081,7 @@ global_asm!(
     "    pushq %rdi",
     "    pushq %rax",
     "    cld",
+    "    movq %rcx, %rdx",              // saved user return IP; mini replaces this with its frame
     "    movq %rax, %rdi",              // nr → 首参
     "    movq 8(%rsp), %rsi",           // [rsp]=nr、[rsp+8]=arg → 次参
     // Only the foreground execution ABI switches between user contexts.
@@ -1380,7 +1393,12 @@ static EFI_KEYBOARD_PROBE: AtomicBool = AtomicBool::new(false);
 /// x86 验证 ABI：IF=0，位于内核栈；串口仅供固定 EFI 探针，
 /// 不接受用户指针、不阻塞、不执行命令。
 #[no_mangle]
-extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shell")] frame: *mut u64) -> Dispatch {
+extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shell")] frame: *mut u64,
+    #[cfg(feature = "bsh-start")] rip: u64) -> Dispatch {
+    #[cfg(feature = "bsh-start")]
+    if bsh_start::active() {
+        return bsh_start::dispatch(nr, arg, rip);
+    }
     #[cfg(not(feature = "mini-shell"))]
     let mut arg = arg;
     #[cfg(not(feature = "mini-shell"))]

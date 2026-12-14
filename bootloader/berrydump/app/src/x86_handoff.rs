@@ -12,7 +12,7 @@ const SCRATCH_SIZE: usize = 1024 * 1024;
 const PHYS_BASE: u64 = 0x10_0000;
 const PHYS_TOP: u64 = 0x1000_0000; // this product probe uses a 256 MiB QEMU guest
 const USER_BASE: u64 = 0x20_0000;
-const USER_SIZE: usize = 0x20_0000;
+const USER_SIZE: usize = if cfg!(feature = "bsh-start") { 0x60_0000 } else { 0x20_0000 };
 const INVALID_PARAMETER: EfiStatus = (1 << (usize::BITS - 1)) | 2;
 
 type FreePages = unsafe extern "efiapi" fn(u64, usize) -> EfiStatus;
@@ -86,8 +86,8 @@ unsafe fn load(image: *mut c_void, bs: &EfiBootServices) -> Result<Image> {
 }
 
 unsafe fn reserve_user(bs: &EfiBootServices, kernel: Image) -> Result<Image> {
-    // Reserve and clear the entire temporary 2 MiB identity leaf. The kernel
-    // replaces it before CPL3, exposing only the code and stack pages.
+    // Reserve and clear the complete temporary window. Before CPL3 the kernel
+    // replaces the supervisor leaves with individual approved user pages.
     let free: FreePages = core::mem::transmute(bs.free_pages);
     let mut base = USER_BASE;
     let result = status((bs.allocate_pages)(2, 2, USER_SIZE / PAGE, &mut base));
@@ -111,7 +111,7 @@ unsafe fn load_rootfs(
     bs: &EfiBootServices,
     kernel: Image,
 ) -> Result<(Image, u64, usize)> {
-    const LIMIT: usize = 64 * 1024;
+    const LIMIT: usize = if cfg!(feature = "bsh-start") { 1024 * 1024 } else { 64 * 1024 };
     const PAGES: usize = LIMIT / PAGE + 1; // one extra byte for EOF detection
     let free: FreePages = core::mem::transmute(bs.free_pages);
     let mut pa = PHYS_TOP - 1;
