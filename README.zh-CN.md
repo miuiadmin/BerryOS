@@ -55,6 +55,21 @@ just download diagnostics   # x86_64 诊断工具
 
 ARM64 在指定配置的 VirtualBox 7.2.22 和 Parallels Desktop 27 上验证了桌面和命令行。VirtualBox 的 USB Tablet 点击路径见 [beta.9 说明](https://github.com/miuiadmin/BerryOS/releases/tag/v0.2.1-beta.9)。需要 VDI 或 VMDK 时用 `just export-vm-images <原盘.img>` 本地转换；转换不改变 CPU 架构。VMware 本体尚未验收。
 
+### 原生 SATA 数据盘 · ARM64（自 v0.2.1-beta.11 起）
+
+使用与 QEMU 相同的 IMG。实测布局：Apple Silicon 上的 VirtualBox 7.2.22，Other_arm64、EFI、1 核、2048 MiB、VMSVGA 32 MiB、USB xHCI 键盘和 USB Tablet，关闭网卡及串口，Intel AHCI 控制器设两个端口。只支持已测的高地址 MMIO 和 PCI 布局。安装 `just`、Python 3.11+ 和 `qemu-img`，在仓库根目录用**新目录**生成磁盘：
+
+```sh
+image=$(just download core)   # Desktop 请改用 desktop，下面用 desktop-data
+pair="$HOME/BerryOS/Core-SATA"   # Desktop 使用另一目录
+mkdir -p "$HOME/BerryOS" && mkdir "$pair" &&
+  just core-data "$pair/data.img" &&
+  just export-vm-images "$image" system "$pair" &&
+  just export-vm-images "$pair/data.img" data-volume "$pair"
+```
+
+端口 **0** 挂 `system.vdi`，端口 **1** 挂 `data-volume.vdi`。转换只做一次，以后复用同一对盘。关机后备份实际写入的 **VDI**，而非最初的空白 IMG。勿热插拔。Core 用 `df` 确认 16334 KiB 后使用根目录大写 8.3 文件名（如 `NOTE.TXT`）；Desktop 可在设置第 3 页改语言或主题，返回主页，等待保存后重启。缺盘或错盘时可能仅使用内存。验证范围是独立 16 MiB FAT16 数据分区，不含系统分区写入、通用 SATA、物理硬件或 VMware。
+
 ### Desktop · 保存桌面偏好（ARM64 / QEMU virt）
 
 需要带图形前端的 QEMU、AAVMF 和 Python 3.11+。启动原盘使用临时快照，偏好和布局写入构建目录外的独立数据盘：

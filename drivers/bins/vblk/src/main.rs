@@ -67,6 +67,9 @@
 //! InterruptStatus 读 + ACK 只是整洁面。v1 无 IOMMU 板上 PA 披露 = 已授
 //! MMIO 窗口的设备本可 DMA 全内存（ABI 注记），v1 接受并文档化。
 
+// The high-MMIO production profile has a separate port-1 AHCI transport.
+mod ahci;
+mod profile;
 use berry_exec::{VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_STRIDE, VIRTIO_MMIO_VA};
 use berry_sys::{
     berry_boot_event, berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close,
@@ -482,6 +485,13 @@ fn lba0_table_type(sector: &[u8]) -> Option<u8> {
 }
 
 fn main() {
+    if let Ok(profile) = std::env::var("BERRY_DATA_PORT") {
+        match profile.as_str() {
+            "desktop" => ahci::start(true),
+            "core" => ahci::start(false),
+            _ => serve_nodev(),
+        }
+    }
     let Some(slot) = find_device() else {
         serve_nodev();
     };
@@ -662,6 +672,20 @@ fn serve_nodev() -> ! {
 /// 数据面往返 → close 随行别名 → 应答。client 错误一律 ST_BAD/ST_RANGE
 /// 应答（服务不死）；设备面失败走 blk_op 内 trap（loud）。
 fn serve(d: &Dma, regs: &mut VirtioMmio, cap: u64) -> ! {
+    serve_with(cap, |sector, data, writing| {
+        if writing {
+            blk_op(d, regs, vio::BLK_T_OUT, sector, Some(data));
+        } else {
+            blk_op(d, regs, vio::BLK_T_IN, sector, None);
+            // SAFETY: single outstanding request in the virtio transport.
+            let iob = unsafe { &*core::ptr::addr_of!(IOB) };
+            data.copy_from_slice(&iob[vio::BLK_HDR_SZ..vio::BLK_HDR_SZ + SECTOR_SZ]);
+        }
+        true
+    })
+}
+
+fn serve_with(cap: u64, mut op: impl FnMut(u64, &mut [u8; SECTOR_SZ], bool) -> bool) -> ! {
     let h = gift2_h();
     if h == 0 {
         // env 块无 gift[2] = svcmgr 没走 A-4 拓扑（旧归档）——服务无端可
@@ -692,11 +716,9 @@ fn serve(d: &Dma, regs: &mut VirtioMmio, cap: u64) -> ! {
         } else {
             match parse_request(&msg[..nb]) {
                 Some(Req::Read { sector }) if sector < cap => {
-                    blk_op(d, regs, vio::BLK_T_IN, sector, None);
-                    // SAFETY: 单线程独占窗；blk_op 已把数据读回 IOB[16..528]。
-                    let iob: &[u8; 544] = unsafe { &*core::ptr::addr_of!(IOB) };
-                    let data = &iob[vio::BLK_HDR_SZ..vio::BLK_HDR_SZ + SECTOR_SZ];
-                    if berry_vmo_write(hs[0], data.as_ptr(), 0, SECTOR_SZ) != 0 {
+                    // SAFETY: single-threaded request loop; no reference escapes.
+                    let data = unsafe { &mut *core::ptr::addr_of_mut!(CLI) };
+                    if !op(sector, data, false) || berry_vmo_write(hs[0], data.as_ptr(), 0, SECTOR_SZ) != 0 {
                         ST_BAD // client VMO 访问失败（未 commit/尺寸不足）——服务不死
                     } else {
                         ST_OK
@@ -707,9 +729,10 @@ fn serve(d: &Dma, regs: &mut VirtioMmio, cap: u64) -> ! {
                     let cli: &mut [u8; SECTOR_SZ] = unsafe { &mut *core::ptr::addr_of_mut!(CLI) };
                     if berry_vmo_read(hs[0], cli.as_mut_ptr(), 0, SECTOR_SZ) != 0 {
                         ST_BAD
-                    } else {
-                        blk_op(d, regs, vio::BLK_T_OUT, sector, Some(cli));
+                    } else if op(sector, cli, true) {
                         ST_OK
+                    } else {
+                        ST_BAD
                     }
                 }
                 Some(_) => ST_RANGE, // 解析过且恰 1 VMO → 只剩扇区越界一途
