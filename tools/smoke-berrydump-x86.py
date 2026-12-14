@@ -96,6 +96,7 @@ def console_commands(challenge):
 def handoff_complete(serial, challenge, window=False):
     answers = [PROMPT + answer for _, answer in console_commands(challenge)]
     return boot_receipt(serial, window, [*answers, b"X86 EFI FS base restored",
+                                        b"X86 EFI process exit=-37",
                                         b"X86 EFI CPL3 ok n=128 irq=off", b""])
 
 

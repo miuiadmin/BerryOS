@@ -37,9 +37,37 @@ fn main() {
         asm.contains("%fs:0x0") && asm.contains("%fs:-"),
         "expected Variant II TLS"
     );
-    assert!(!asm
-        .split_whitespace()
-        .any(|s| matches!(s, "syscall" | "sysenter")));
+    let guest_exit = match args.next() {
+        None => false,
+        Some(arg) => {
+            assert_eq!(arg, "--guest-exit");
+            assert!(args.next().is_none());
+            true
+        }
+    };
+    let entries: Vec<_> = asm.lines().filter(|line| {
+        line.split_whitespace().any(|token| matches!(token, "syscall" | "sysenter"))
+    }).collect();
+    assert_eq!(entries.len(), usize::from(guest_exit), "unexpected traps: {entries:?}");
+    if guest_exit {
+        // LLD map keeps symbol addresses even with strip=true. Check instruction
+        // location AND the actual bytes in the single executable file mapping.
+        let mut symbols = map.lines().filter(|l| {
+            l.split_whitespace().last() == Some("__berry_x86_process_exit")
+        });
+        let row = symbols.next().expect("missing exit trampoline");
+        assert!(symbols.next().is_none());
+        let addr = u64::from_str_radix(row.split_whitespace().next().unwrap(), 16).unwrap();
+        let ip = u64::from_str_radix(entries[0].split_once(':').unwrap().0.trim(), 16).unwrap();
+        assert_eq!(ip, addr + 5, "trap outside the exit trampoline");
+        let stub = [0xb8, 0x33, 0x00, 0x52, 0x21, 0x0f, 0x05, 0x0f, 0x0b];
+        let seg = plan.segments().iter().find(|seg| {
+            seg.flags == 5 && seg.vaddr <= addr && addr + 9 <= seg.vaddr + seg.filesz
+        }).expect("exit outside RX");
+        let off = (seg.file_off + (addr - seg.vaddr)) as usize;
+        assert_eq!(&bytes[off..off + stub.len()], &stub);
+        println!("bsh tagged process_exit: sole syscall at {ip:#x}");
+    }
 
     // Variant II TLS 单页装载（非实靴：宿主内存里的目标页——不装 FS、
     // 不建进程页表、不映射、不启动客机；真实安装 = 装载方后续义务）。

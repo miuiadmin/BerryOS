@@ -36,6 +36,9 @@
 #![no_main]
 
 mod efi_keyboard;
+#[cfg(not(feature = "mini-shell"))]
+#[path = "../../../user/berry-sys/src/x86_wire.rs"]
+mod x86_wire;
 #[cfg(feature = "mini-shell")]
 mod mini_fs;
 #[cfg(feature = "mini-shell")]
@@ -1048,9 +1051,8 @@ global_asm!(
 // [nr][arg][rcx][r11]——r11/rcx 是 sysret 的返回对（rip/rflags），随帧保全。
 // dispatch 是普通 SysV 调用：callee-saved 过 call 存活，用户 rbx 计数器往返
 // 不丢；caller-saved 由桩帧 + dispatch 自身 prologue 自管（本桩刻意不碰）。
-// DONE 哨兵（SYS_RESUME = u64::MAX）走 sys_kern_return：恢复 x86_main 现场
-// （enter_user 压的 callee-saved + 其调用帧）——`cmpq $-1` 的 imm8 符号扩展
-// 恰为全 1，rdi/rsi/rax 等调用残值不影响（只看 rax）。
+// SysV AMD64 returns Dispatch in RAX (value) and RDX (resume kernel).
+// Keep the control bit separate: even a user result of -1 must go to SYSRET.
 global_asm!(
     ".section .text, \"ax\"",
     ".globl syscall_entry",
@@ -1071,16 +1073,18 @@ global_asm!(
     "    movq %rsp, %rdx",
     "    .endif",
     "    call x86_syscall_dispatch",
+    "    movq %rdx, %r10",
     "    .if {mini}",
     "    popq %r15", "    popq %r14", "    popq %r13", "    popq %r12", "    popq %rbp", "    popq %rbx",
     "    xor %edi, %edi", "    xor %esi, %esi", "    xor %edx, %edx",
-    "    xor %r8d, %r8d", "    xor %r9d, %r9d", "    xor %r10d, %r10d",
+    "    xor %r8d, %r8d", "    xor %r9d, %r9d",
     "    .endif",
     "    addq $16, %rsp",               // 弹 nr/arg
     "    popq %rcx",
     "    popq %r11",
-    "    cmpq $-1, %rax",               // u64::MAX = 内核恢复哨兵
-    "    je sys_kern_return",
+    "    testq %r10, %r10",
+    "    jne sys_kern_return",
+    "    xor %r10d, %r10d",
     "    movq sys_user_rsp(%rip), %rsp",
     "    sysretq",                      // rip←rcx、rflags←r11（PVH IF=1，EFI IF=0）
     "sys_kern_return:",
@@ -1099,7 +1103,7 @@ global_asm!(
 );
 
 // 首跳 CPL3：rdi=用户 rip、rsi=用户 rsp、rdx=用户 RFLAGS。压 6 个 callee-saved——用户面/桩都
-// 不保它们，没有这层，用户寄存器状态会砸 x86_main 调用帧（DONE 哨兵的恢复
+// 不保它们，没有这层，用户寄存器状态会砸 x86_main 调用帧（内核续行的恢复
 // 对称面），另保存调用者 RFLAGS。IRET 五槽：PVH 开 IF，EFI 自检保持 IF=0。
 global_asm!(
     ".section .text, \"ax\"",
@@ -1142,7 +1146,7 @@ global_asm!(
 );
 
 // build.rs 单独编译 CPL3 探针，链接器用 [user_prog_start, user_prog_end)
-// 钉住完整字节。两路皆在入口检查寄存器、做 128 轮 3i+7 往返并以 DONE
+// 钉住完整字节。两路皆在入口检查寄存器、做 128 轮 3i+7 往返；PVH 用 DONE，EFI 用带标记的退出桩
 // 归位；只有 PVH 在 0x200000 执行且全程不用栈。EFI 从 rootfs ELF 入口
 // 执行，先检查首栈，再用该栈调用 Rust 校验函数并进入诊断控制台。
 
@@ -1165,9 +1169,9 @@ unsafe extern "C" {
     static user_prog_end: u8;
     /// # Safety
     /// 首跳 CPL3（iretq 换特权级）：rip 须指向已拷贝就绪的用户代码、rsp 为
-    /// 用户栈顶；返回不走正常路径——用户经 DONE 哨兵 syscall 时从
+    /// 用户栈顶；返回不走正常路径——用户经退出或 PVH DONE 时从
     /// sys_kern_return 恢复到本函数调用点的下一条指令。
-    fn enter_user(rip: usize, rsp: usize, rflags: u64);
+    fn enter_user(rip: usize, rsp: usize, rflags: u64) -> u64;
 }
 
 /// 任务栈（.bss 静态，16 对齐——ret 仿真 call 入口的 ABI 前提）。16KiB =
@@ -1348,8 +1352,16 @@ const SYS_PROBE_CONSOLE_READ: u64 = 4;
 const SYS_PROBE_CONSOLE_WRITE: u64 = 5;
 const SYS_PROBE_NO_BYTE: u64 = 256;
 const SYS_CALLS: u64 = 128;
-/// DONE 返回哨兵 = u64::MAX（syscall_entry 的 cmpq $-1 据此走内核恢复）。
-const SYS_RESUME: u64 = u64::MAX;
+#[repr(C)]
+struct Dispatch {
+    value: u64,
+    resume: u64,
+}
+
+impl Dispatch {
+    fn reply(value: u64) -> Self { Self { value, resume: 0 } }
+    fn finish(value: u64) -> Self { Self { value, resume: 1 } }
+}
 const USER_CODE_VA: usize = 0x20_0000;
 /// 两路测试窗 [2 MiB, 4 MiB) 的排他端点，本身不是用户映射。仅 PVH 沿用
 /// 2 MiB 叶和此初始 RSP：全程不访栈，syscall 桩保存 RSP 后立即换内核栈。
@@ -1364,25 +1376,36 @@ static EFI_KEYBOARD_PROBE: AtomicBool = AtomicBool::new(false);
 /// x86 验证 ABI：IF=0，位于内核栈；串口仅供固定 EFI 探针，
 /// 不接受用户指针、不阻塞、不执行命令。
 #[no_mangle]
-extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shell")] frame: *mut u64) -> u64 {
+extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shell")] frame: *mut u64) -> Dispatch {
+    #[cfg(not(feature = "mini-shell"))]
+    if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) {
+        // The fixed EFI image is the sole user context. No address is read,
+        // no diagnostic number is obtained by truncating an untrusted word.
+        if nr == u64::from(x86_wire::PROCESS_EXIT) {
+            return Dispatch::finish(arg as i32 as i64 as u64);
+        }
+        if nr == SYS_DONE {
+            return Dispatch::reply((-95i64) as u64);
+        }
+    }
     #[cfg(feature = "mini-shell")]
     if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) {
         match nr {
             SYS_DONE if mini_exec::child() => {
                 let status = unsafe { mini_exec::finish(arg, frame) };
-                return mini_data::finish(status);
+                return Dispatch::reply(mini_data::finish(status));
             }
-            SYS_PROBE_CONSOLE_WRITE if mini_exec::child() && mini_data::capture(arg) => return 0,
-            9..=11 if !mini_exec::child() => return mini_data::syscall(nr, arg),
-            7 => return mini_exec::append(arg),
+            SYS_PROBE_CONSOLE_WRITE if mini_exec::child() && mini_data::capture(arg) => return Dispatch::reply(0),
+            9..=11 if !mini_exec::child() => return Dispatch::reply(mini_data::syscall(nr, arg)),
+            7 => return Dispatch::reply(mini_exec::append(arg)),
             8 if !mini_exec::child() => {
                 let status = unsafe { mini_exec::run(arg, frame) };
-                return if status == 0 { 0 } else { mini_data::finish(status) };
+                return Dispatch::reply(if status == 0 { 0 } else { mini_data::finish(status) });
             }
             _ => (),
         }
     }
-    match nr {
+    Dispatch::reply(match nr {
         SYS_PING => {
             SYS_COUNT.fetch_add(1, Ordering::Relaxed);
             arg.wrapping_mul(3).wrapping_add(7)
@@ -1396,7 +1419,7 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shel
             if arg == SYS_CALLS && SYS_COUNT.load(Ordering::Relaxed) == SYS_CALLS as usize {
                 SYS_USER_OK.store(true, Ordering::Relaxed);
             }
-            SYS_RESUME
+            return Dispatch::finish(0);
         }
         #[cfg(feature = "mini-shell")]
         6 if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) => mini_fs::byte(arg),
@@ -1419,13 +1442,13 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shel
                 serial_putc(arg as u8);
                 return 0;
             }
-            if inb(0x3fd) & 0x20 == 0 { return SYS_PROBE_NO_BYTE; }
+            if inb(0x3fd) & 0x20 == 0 { return Dispatch::reply(SYS_PROBE_NO_BYTE); }
             outb(0x3f8, arg as u8);
             efi_window::put(arg as u8);
             0
         },
         _ => (-95i64) as u64, // -ENOTSUP：未知号永不杀调用者（ABI §8.0 最小集版）
-    }
+    })
 }
 
 /// 写两条启动路径共用的 SYSCALL/SYSRET MSR。
@@ -1675,11 +1698,13 @@ fn sys_roundtrip_payload(entry: usize, payload: &[u8], boot: UserBoot) -> bool {
                 let saved = rdmsr(FS_BASE);
                 wrmsr(FS_BASE, efi_user_tls::TP as u64);
                 let installed = rdmsr(FS_BASE) == efi_user_tls::TP as u64;
-                if installed { enter_user(entry, sp, 0x02); }
+                let status = if installed { enter_user(entry, sp, 0x02) } else { 0 };
                 wrmsr(FS_BASE, saved);
-                if rdmsr(FS_BASE) != saved || !installed { return false; }
+                if rdmsr(FS_BASE) != saved || !installed || status != (-37i64) as u64 { return false; }
             }
             serial_puts(b"X86 EFI FS base restored\n");
+            serial_puts(b"X86 EFI process exit=-37\n");
+            return SYS_COUNT.load(Ordering::Relaxed) == SYS_CALLS as usize;
         }
     } else {
         sysret_init(true);

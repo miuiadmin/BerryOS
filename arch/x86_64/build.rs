@@ -22,7 +22,8 @@ fn main() {
 
     // Build a private copy from source, not from the staged EFI archive. The
     // checker must not inherit the kernel's LTO/profile or call kernel code.
-    for file in ["probe_user.rs", "probe_abi.S", "user_roundtrip.S"] {
+    for file in ["probe_user.rs", "probe_abi.S", "user_roundtrip.S",
+                 "../../../user/berry-sys/src/x86_wire.rs", "../../../user/berry-sys/src/x86_exit.S"] {
         println!("cargo:rerun-if-changed={dir}/src/{file}");
     }
     let obj = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("probe_user.o");

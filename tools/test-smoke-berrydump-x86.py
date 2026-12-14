@@ -53,10 +53,12 @@ class ReceiptTest(unittest.TestCase):
         prefix = (staged, ebs, tables, kernel, rootfs, pages)
         tls = b"x86 static TLS ok 32 80 8"
         restored = b"X86 EFI FS base restored"
-        complete = (*prefix, stack, abi, tls, *answers, restored, userspace)
+        exited = b"X86 EFI process exit=-37"
+        complete = (*prefix, stack, abi, tls, *answers, restored, exited, userspace)
         # An older boot used only two qwords. It must not qualify as this probe.
-        self.assertFalse(HANDOFF(serial(*prefix, stack, abi, b"x86 static TLS ok", *answers, restored, userspace)))
+        self.assertFalse(HANDOFF(serial(*prefix, stack, abi, b"x86 static TLS ok", *answers, restored, exited, userspace)))
         self.assertTrue(HANDOFF(serial(*complete)))
+        self.assertFalse(HANDOFF(serial(*complete[:-2], b"X86 EFI process exit=37", userspace)))
         window = (*prefix[:4], b"X86 EFI GOP window drawn", b"X86 EFI input=ps2 ready", *complete[4:])
         self.assertTrue(SMOKE["handoff_complete"](serial(*window), b"test123", True))
         self.assertFalse(HANDOFF(serial(*window)))
@@ -72,8 +74,8 @@ class ReceiptTest(unittest.TestCase):
                         (stack, abi + b" later", tls), (stack, b"ResetSystem", abi, tls),
                         (stack, abi, tls + b" later"), (stack, abi, b"ResetSystem", tls)]:
             with self.subTest(receipt=receipt):
-                self.assertFalse(HANDOFF(serial(*prefix, *receipt, *answers, restored, userspace)))
-        self.assertFalse(HANDOFF(serial(*prefix, stack, abi, tls, answers[0], b"x86-probe> wrong", *answers[2:], restored, userspace)))
+                self.assertFalse(HANDOFF(serial(*prefix, *receipt, *answers, restored, exited, userspace)))
+        self.assertFalse(HANDOFF(serial(*prefix, stack, abi, tls, answers[0], b"x86-probe> wrong", *answers[2:], restored, exited, userspace)))
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel, userspace)))
         self.assertFalse(HANDOFF(serial(staged, ebs, tables, kernel)))
         self.assertFalse(HANDOFF(serial(staged, ebs, kernel)))

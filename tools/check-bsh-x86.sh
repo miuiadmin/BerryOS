@@ -25,3 +25,8 @@ rustc --edition=2021 --crate-name berry_loader --crate-type rlib user/berry-load
 rustc --edition=2021 --extern berry_loader="$work/libberry_loader.rlib" \
     user/bins/bsh/check-x86.rs -o "$work/check-x86"
 "$work/check-x86" "$CARGO_TARGET_DIR/$t/release/bsh" "$work/bsh.map" "$objdump"
+# Explicit second build, never installed. The default check above still rejects
+# every syscall. The opt-in build must contain exactly the audited exit stub.
+CARGO_PROFILE_RELEASE_LTO=thin cargo build --release --locked --manifest-path user/bins/bsh/Cargo.toml \
+    --target "$t" --features berry-sys/x86-guest-exit
+"$work/check-x86" "$CARGO_TARGET_DIR/$t/release/bsh" "$work/bsh.map" "$objdump" --guest-exit
