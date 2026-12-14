@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "berry-hofface"
-version = "0.2.1-beta.9"
+version = "0.2.1-beta.10"
 
 [[package]]
 name = "berry-libc"
@@ -96,7 +96,7 @@ version = "0.2.0"
 
 [[package]]
 name = "berry-progface"
-version = "0.2.1-beta.9"
+version = "0.2.1-beta.10"
 
 [[package]]
 name = "berry-signal"
@@ -127,11 +127,11 @@ dependencies = [
 
 [[package]]
 name = "berry-telface"
-version = "0.2.1-beta.9"
+version = "0.2.1-beta.10"
 
 [[package]]
 name = "berry-tierface"
-version = "0.2.1-beta.9"
+version = "0.2.1-beta.10"
 
 [[package]]
 name = "berry-tls"
@@ -143,7 +143,7 @@ version = "0.2.0"
 
 [[package]]
 name = "berry-virtio"
-version = "0.2.1-beta.9"
+version = "0.2.1-beta.10"
 dependencies = [
  "berry-gpuproto",
  "berry-tierface",
