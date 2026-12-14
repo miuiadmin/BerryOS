@@ -55,6 +55,19 @@ Pick one command. It downloads the image and its own verification files into `ou
 
 ARM64 desktop and console boots were tested on specific VirtualBox 7.2.22 and Parallels Desktop 27 profiles. See the [beta.9 notes](https://github.com/miuiadmin/BerryOS/releases/tag/v0.2.1-beta.9) for VirtualBox USB Tablet support. If required, use `just export-vm-images <disk.img>` to convert to VDI or VMDK locally. Conversion does not change the guest CPU architecture. VMware guest boot has not been verified.
 
+### Desktop · Persistent preferences (ARM64 / QEMU virt)
+
+Use QEMU with a graphical display backend, AAVMF and Python 3.11+. The original Desktop image boots with a temporary overlay. Use a separate profile for settings and layout, outside the build tree:
+
+```sh
+image=$(just download desktop)  # or set image to your existing Desktop IMG
+profile="$HOME/BerryOS/Desktop/data.img"
+just desktop-data "$profile"   # first time only; never overwrites a disk
+just run-desktop "$image" "$profile"
+```
+
+Open Settings, page 3. Change the theme or language, return Home, wait for writes to finish and exit QEMU. Run the last command again. Back up the 17 MiB profile while stopped. Core and Desktop disks have separate identities. `just smoke-desktop-data "$image"` uses new test disks and checks the FAT files and visible state through four cold boots (A/A/B/A). This verifies preferences, not arbitrary app data, power-loss recovery or SATA persistence on other hypervisors.
+
 ### Core · Persistent data disk (ARM64 / QEMU virt)
 
 With Python 3.11+, QEMU and AAVMF installed, run from the checkout:

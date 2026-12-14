@@ -26,7 +26,7 @@ def sha(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def empty_volume():
+def empty_volume(*, desktop=False):
     # Keep the boot disk completely separate. A real MBR also tells vblk not
     # to perform its legacy write/read self-test in the reserved sectors.
     vol, geo = build_volume_puts([], SECTORS, fat16=True, hidden=START)
@@ -40,15 +40,15 @@ def empty_volume():
     for sector in (1, 1 + geo['fat_sz']):
         vol[sector * 512] = 0xf8
     mbr = bytearray(OFFSET)
-    mbr[:16] = b'BerryOS Core v1!'
+    mbr[:16] = b'BerryOS Desk v1!' if desktop else b'BerryOS Core v1!'
     mbr[450] = 0x06
     struct.pack_into('<II', mbr, 454, START, SECTORS)
     mbr[510:512] = b'\x55\xaa'
     return mbr + vol
 
 
-def create(path):
-    raw = empty_volume()
+def create(path, *, desktop=False):
+    raw = empty_volume(desktop=desktop)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         staged = Path(tmp) / 'new.raw'
@@ -59,11 +59,11 @@ def create(path):
         os.link(staged, path)  # exclusive publication, never replace an existing disk
 
 
-def validate(data):
+def validate(data, *, desktop=False):
     if data.is_symlink() or not data.is_file() or data.stat().st_size != SIZE:
-        raise ValueError('expected a dedicated 17 MiB Core data disk; run create once')
+        raise ValueError('expected a dedicated 17 MiB data disk; run create once')
     with data.open('rb') as f:
-        if f.read(OFFSET + 512) != empty_volume()[:OFFSET + 512]:
+        if f.read(OFFSET + 512) != empty_volume(desktop=desktop)[:OFFSET + 512]:
             raise ValueError('wrong data disk header or partition layout')
         first, second = f.read(32 * 512), f.read(32 * 512)
         if first != second or first[:4] != b'\xf8\xff\xff\xff' or f.read(11) != LABEL:
