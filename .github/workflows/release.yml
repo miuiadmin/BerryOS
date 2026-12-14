@@ -43,6 +43,8 @@ jobs:
     if: github.repository == 'miuiadmin/BerryOS'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      inventory: ${{ steps.inventory.outputs.fingerprint }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,8 +52,10 @@ jobs:
           # （ver-check / image-build-record）与 Release 附件绑定仍需全史和 tag。
           fetch-depth: 0
 
-      - name: 校验版本与构建来源
-        run: python3 tools/image-build-record.py > /dev/null
+      - name: 校验版本与构建来源，记录提交的组件清单
+        run: |
+          python3 tools/image-build-record.py > /dev/null
+          python3 tools/ver_inventory.py --revision "$GITHUB_SHA" > "$RUNNER_TEMP/component-inventory.json"
 
       - name: 安装 QEMU >= 10 与 just
         run: bash tools/hosted-ci-setup.sh
@@ -129,6 +133,16 @@ jobs:
             --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
             --run-id "$GITHUB_RUN_ID" --ref "$GITHUB_REF" --event "$GITHUB_EVENT_NAME" \
             --require-boot-version --require-arch aarch64 --require-variant-stamp
+
+      # full 的 SHA256SUMS 只接受既有四项，清单另走作业摘要与跨作业对拍。
+      - name: 对拍组件清单与镜像构建身份
+        id: inventory
+        run: |
+          fingerprint=$(python3 tools/ver_inventory.py --revision "$GITHUB_SHA" \
+            --check-inventory "$RUNNER_TEMP/component-inventory.json" --release-record out/build-record.json)
+          test -n "$fingerprint"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+          echo "Component inventory ($GITHUB_SHA): $fingerprint" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 纯 shell 镜像（CLI 版整盘 + EFI 自举到 bsh 交互）
         env:
@@ -294,7 +308,12 @@ jobs:
       contents: write
       actions: read
     steps:
-      # 本作业不 checkout：gh 从 GH_REPO 认仓，不从 git 目录猜（没猜到即红）。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: source
+
       - name: 取回镜像产物
         env:
           GH_TOKEN: ${{ github.token }}
@@ -305,6 +324,18 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --name berryos-shell-vm --dir bundle-shell
           gh run download "$GITHUB_RUN_ID" --name berryos-x86-vm --dir bundle-x86
           gh run download "$GITHUB_RUN_ID" --name berryos-x86-shell-preview --dir bundle-x86-shell
+
+      - name: 从标签提交重算组件清单，核对本次构建
+        working-directory: source
+        env:
+          EXPECTED_INVENTORY: ${{ needs.image.outputs.inventory }}
+        run: |
+          actual=$(python3 tools/ver_inventory.py --revision "$GITHUB_SHA" \
+            --release-record ../bundle-image/build-record.json)
+          if [ -z "$EXPECTED_INVENTORY" ] || [ "$actual" != "$EXPECTED_INVENTORY" ]; then
+            echo '::error::组件清单摘要或数量与 image 作业不符'
+            exit 1
+          fi
 
       - name: 挂到 Release（不替人建 Release）
         env:
