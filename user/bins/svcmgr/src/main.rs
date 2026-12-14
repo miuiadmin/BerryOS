@@ -1053,6 +1053,9 @@ static APP_SVC: AtomicU32 = AtomicU32::new(0);
 /// 的地方，说的是当年立规矩时的理由。
 static FS_A: AtomicU32 = AtomicU32::new(0);
 
+/// Only this supervisor holds the client. Never a source of application gifts.
+static FS_CONTROL: AtomicU32 = AtomicU32::new(0);
+
 /// launcher 装配成立标志（Ok 置 1；崩溃收口置 0）——bsh arm 的 fs 让位
 /// 路由判别器（裁决四-b：GUI 形 fs 端让位 launcher、bsh 退三元皮）+
 /// 走查尾兜底/Ok 关口 fs_a_h 的让位门。与 FS_A 分立：FS_A 是端点真值
@@ -1381,9 +1384,9 @@ fn run_rootfs_child(console: Handle) {
     // vblk（libc `gift2_h()`，每进程 env 块独立）；本表暂持 blk_a 落
     // `blk_cli`——P1-1 自验门后置：spawn 即返不阻塞，blk_selftest（BLKD
     // ok 第 14 标记）挪到 GUI 链后的后置收割点统一执行，过门 blk_cli 才
-    // 被下方 fsmgr 预拉段 take 迁移（进 fsmgr 表 = env gift[3]，libc
+    // 被下方 fsmgr 预拉段 take 迁移（进 fsmgr 表 = extras[2]，libc
     // `blk_h()`）——此后 fsmgr 是 vblk 唯一 client，串行 RPC 无回复抢答面。
-    // 缺席/失败 = blk_cli=0 → fsmgr gift 三元（RAM-only 降级，fat.rs init
+    // 缺席/失败 = blk_cli=0 → fsmgr extras 两项（RAM-only 降级，fat.rs init
     // 对 blk_h()==0 静默 None）。
     let mut blk_cli: Handle = 0;
     let mut msz = 0u64;
@@ -2120,7 +2123,7 @@ fn run_rootfs_child(console: Handle) {
     // BLK_OK 置位，blk_cli 交下方 fsmgr 预拉段（take 迁移 = env gift[3]）
     // ——此后 fsmgr 是 vblk 唯一 client，串行 RPC 无回复抢答面（A-5 语义
     // 零漂：fsmgr 仍只见「已过门」端点，boot 序不变）。未过门 → close 止
-    // 损 + blk_cli=0 → fsmgr gift 三元（RAM-only 降级）。
+    // 损 + blk_cli=0 → fsmgr extras 两项（RAM-only 降级）。
     // 开机双模式 §9（任务书 V5）：生产形走只读探针 [`blk_probe`]（读 LBA0 印章扇区、
     // 验应答链回填——不写用户盘），`BLKD ok` 与 BLK_OK 语义不变（数据盘在位 = vblk
     // 应答读）；ktest 形照旧写 LBA5 读回对拍（smoke 断言面零漂）。
@@ -2145,12 +2148,12 @@ fn run_rootfs_child(console: Handle) {
             }
         }
     }
-    // ---- P6 A-1：fsmgr（RAM-fs 服务）预拉起（A-5：+ gift[3] blk 端）----
+    // ---- P6 A-1：fsmgr（RAM-fs 服务）预拉起（公共、控制、可选块设备端）----
     // mkcpio 名序 bsh 首位、fsmgr 第 3——但 bsh 的 gift[3]（fs 客户端端）
     // 依赖 fsmgr 先起：主走查前 cpio_find 直查先拉（主走查无 fsmgr arm，
     // 条目自然跳过）。拓扑：本表持 fs_a → dup 出 SEND|RECV 交 bsh（bsh
-    // arm 内）；fs_b 随 env 块 gift[2] 迁入 fsmgr（libc `gift2_h()`）；
-    // A-5：blk_cli（vblk 服务端端，自验门已过）随 gift[3] 一并 take 迁入
+    // arm 内）；fs_b 随 env 块 extras[0] 迁入 fsmgr（libc `gift2_h()`）；
+    // extras[1] 仅受理私有派生；blk_cli（vblk 服务端端，自验门已过）随 extras[2] 迁入
     // （libc `blk_h()`）——fsmgr 启动即 eager FAT init（vblk 已在服务，
     // 首读不候）。无 bin/fsmgr / spawn 失败 = fs_client=0 → bsh 退回三元
     // gift（libc `fs_h()==0` → 「fs not available」降级不死 shell，向后
@@ -2167,15 +2170,10 @@ fn run_rootfs_child(console: Handle) {
         if berry_handle_duplicate(fs_a, RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER | RIGHT_DUPLICATE, &mut fs_dup) != 0 {
             trap();
         }
-        // A-5 gift 数组：blk_cli==0（vblk 缺席/未过自验）= 三元（RAM-only）。
-        let mut fgifts = [0 as Handle; 2];
-        fgifts[0] = fs_b;
-        let fgifts: &[Handle] = if blk_cli != 0 {
-            fgifts[1] = blk_cli;
-            &fgifts
-        } else {
-            &fgifts[..1]
-        };
+        // 公共文件客户端永远只收到 fs_a 的副本。控制端不经主通道传递。
+        let (control, control_server) = channel_pair();
+        let fgifts = [fs_b, control_server, blk_cli];
+        let fgifts = &fgifts[..if blk_cli == 0 { 2 } else { 3 }];
         // stdin 面：gift[2] 前要求 gift[1] 在位（berry-exec assert）——占位
         // dummy（空 feeder + 立即 EOF；fsmgr 永不读 stdin，EOF 留队无害）。
         // 栈 8 页（stdhello 同款 std 小程序档；A-5 Fat 结构体 ≈3.6KB 在 main
@@ -2204,6 +2202,7 @@ fn run_rootfs_child(console: Handle) {
                 ps_reg(b"fsmgr", psp::STATE_ALIVE, 0); // 拉起即常驻（FAT 降级不影响活性）
                 // 开机事件环的 SYS_FS 由 fsmgr 自己在就绪点投（它经 SpawnSpec.boot_role
                 // 持角色；svcmgr 无进程面，在这里投恒 -EACCES）。
+                FS_CONTROL.store(control, Ordering::Relaxed);
                 fs_a_h = fs_a;
                 fs_client = fs_dup;
                 // blk_cli 已被 take 迁移（旧值必 -EBADF，勿关）——清零防
@@ -2214,6 +2213,9 @@ fn run_rootfs_child(console: Handle) {
                 ps_reg(b"fsmgr", psp::STATE_SPAWNFAIL, 0);
                 // Err 路全在 env send 前——fs_b/blk_cli 均未被 take、fs_dup
                 // 是 fresh dup 非 take 产物，显式回收防表槽泄漏。
+                if berry_handle_close(control) != 0 || berry_handle_close(control_server) != 0 {
+                    trap();
+                }
                 if berry_handle_close(fs_dup) != 0 {
                     trap();
                 }
@@ -8235,7 +8237,9 @@ fn app_launch(
     };
     // env hs[4..6] → GIFT_H[0..2] = [非空可读 VMO, fs]。下文的 rootfs_dup
     // 仅主端授权时才引用 rootfs；Sandbox 为独立的只读零页，绝不交付镜像。
-    let files = match svcmgr::fs_gifts::prepare(grant, H_ROOTFS, fs_a, id, fs_fork_sandbox_rpc) {
+    // Resolve the endpoint from the trusted grant, never from app-provided data.
+    let source = if grant == FsGrant::Sandbox { FS_CONTROL.load(Ordering::Relaxed) } else { fs_a };
+    let files = match svcmgr::fs_gifts::prepare(grant, H_ROOTFS, source, id, fs_fork_sandbox_rpc) {
         Ok(pair) => pair,
         Err(why) => {
             eco_app(console, id, why);
@@ -8270,7 +8274,9 @@ fn app_launch(
     //    经本函数拉起的 [ui] 应用各得一对专属输入通道（见下方「输入通道对」）。
     let wants_gui = man.ui.is_some();
     let wmd_src = WMD_CLI_DUP.load(Ordering::Relaxed);
-    let inp_src = INPUT_A.load(Ordering::Relaxed);
+    // The native desktop has its own trusted USB event source. Applications
+    // still get only their private endpoint, never the raw HID channel.
+    let has_input = INPUT_A.load(Ordering::Relaxed) != 0 || DESKTOP_KEYS.load(Ordering::Relaxed) != 0;
     // slot 布局（前缀紧致律——berry-exec「零 0 洞」与 libc io.rs GIFT_H
     // 按位落种的对偶）：wants_fs = [rootfs, fs, cli?]（cli 落 [2]——
     // berry-libc wm_present_h）或满配 [rootfs, fs, cli, input]；!wants_fs =
@@ -8343,7 +8349,7 @@ fn app_launch(
         //    **占位 dup 掩码必须保 RIGHT_TRANSFER**（berry-exec env 块 send 预检律）：占位柄随 gifts[1]/[2]
         //    进 channel_send 随行迁移，内核逐柄验 TRANSFER——去位即 -EACCES(-13) 反杀本进程（G1.5 全服务连灭，
         //    2026-11-19 云桌面 CONTACTS 点击实抓：x0=-13/nhandles=8/plen=13）。
-        if !bad && inp_src != 0 {
+        if !bad && has_input {
             let pref_ok = if wants_fs {
                 true
             } else {
@@ -8390,7 +8396,7 @@ fn app_launch(
     //    INPUT_POLL。建不出对就不装输入位、照常拉起（应用是静态页），打一行诊断，不 trap
     //    （内核通道资源枯竭不升格成 init 自陷）。boot 批（[ui] 应用入册不拉起）与无 wm 面
     //    的应用到这里 wm_cli 为 0，不建。
-    if wm_cli != 0 && inp_src != 0 {
+    if wm_cli != 0 && has_input {
         let (s, c) = app_input_pair(console, id);
         in_srv = s;
         in_cli = c;
