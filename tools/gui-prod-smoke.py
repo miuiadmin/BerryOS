@@ -555,8 +555,8 @@ def text_rows(shot, rect) -> list[tuple[int, int, int, int]]:
     """矩形里按亮度分出来的文字行：返回 [(y0, y1, x0, x1)]（含端点；x0、x1 是这一行的首墨列与末墨列）。
 
     有墨的扫描行连成带；带间空行数不超过 ROW_MERGE_GAP 的并成一行，薄带（高不超过 ROW_THIN_H）紧跟一条文字带、空隙
-    不超过两倍 ROW_MERGE_GAP 的也并进去（提示行字底之下 2 行的光标下划线、字的下伸部掉的碎片）；行与行之间隔着字高的
-    三分之一以上，并不到一起。矩形夹进画面；零面积返回空表。
+    不超过两倍 ROW_MERGE_GAP 的也并进去（提示行字底之下 2 行的光标下划线、字的下伸部掉的碎片）。
+    紧凑字格 16px 的两行各可占 12px，间隙恰 4px；两条完整字带须分开。矩形夹进画面；零面积返回空表。
     """
     w, _h, px = shot
     x, y, rw, rh = clip_rect(rect, w, _h)
@@ -587,7 +587,10 @@ def text_rows(shot, rect) -> list[tuple[int, int, int, int]]:
         if merged:
             gap = b[0] - merged[-1][1] - 1
             thin = (b[1] - b[0] + 1) <= ROW_THIN_H
-            if gap <= ROW_MERGE_GAP or (thin and gap <= 2 * ROW_MERGE_GAP):
+            # S8x16 descenders leave only four blank scanlines between
+            # full rows. Preserve the old cursor / broken-glyph merge rule.
+            full_rows = (merged[-1][1] - merged[-1][0] + 1 >= 8 and b[1] - b[0] + 1 >= 8)
+            if (gap <= ROW_MERGE_GAP and not full_rows) or (thin and gap <= 2 * ROW_MERGE_GAP):
                 merged[-1][1] = b[1]
                 merged[-1][2] = min(merged[-1][2], b[2])
                 merged[-1][3] = max(merged[-1][3], b[3])
@@ -3300,6 +3303,23 @@ def self_test(args) -> int:
         def extent(n_cells: int) -> int:
             """合成字 n 格的墨迹宽度（首墨列在格内第 1 列、末墨列在第 6 列）：(n − 1) × 8 + 6。"""
             return (n_cells - 1) * TCW + (TCW - 2)
+
+        # Compact terminal: a long command and its echo both have descenders.
+        # Exercise the actual three-row verdict, including a detached cursor.
+        compact = _mk_img(800, 600)
+        zone = (0, 40, 800, 246)
+        _paint(compact, (16, 91, 30, 10), TGREEN)
+        _paint(compact, (56, 102, 7, 1), TGREEN)
+        after = _mk_img(800, 600)
+        _paint(after, (16, 91, 318, 10), TWHITE)
+        _paint(after, (90, 101, 2, 2), TWHITE)
+        _paint(after, (18, 107, 238, 12), TWHITE)
+        _paint(after, (19, 107, 1, 8), (0, 0, 0))
+        _paint(after, (16, 123, 30, 10), TGREEN)
+        _paint(after, (56, 134, 7, 1), TGREEN)
+        got = typing_verdict(compact, after, zone, "A9 input：compact")
+        if got["rows_after"] != 3 or got["out_extent"] != 238:
+            raise SmokeError(f"compact terminal rows: {got}")
 
         idle = term((P_, "prm"))
         s_hi = term_hist(("bsh> echo hi", "hi"))
