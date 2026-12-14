@@ -24,8 +24,11 @@ fn run(_: &AppContext) -> ExitCode {
         BERRY_ERR_ACCESS_DENIED
     );
     assert_eq!(dup, 0);
+    // Use a resident stack byte: a lazy literal page may fail the user-pointer
+    // check with EFAULT before the VMO permission check is reached.
+    let byte = std::hint::black_box(1u8);
     assert_eq!(
-        berry_vmo_write(first, b"x".as_ptr(), 0, 1),
+        berry_vmo_write(first, &byte, 0, 1),
         BERRY_ERR_ACCESS_DENIED
     );
     let mut addr = 0;
