@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""After just build: exercise svcmgr's filesystem admission on ARM64, not a mock.
+
+Repack the real MMS application with one extra capability request. Boot two
+fresh rootfs archives; never modify the staged application or the boot disk.
+"""
+import argparse
+import hashlib
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+
+from mkapp import _cpio_entries_typed
+
+ROOT = Path(__file__).resolve().parents[1]
+USER = ROOT / 'user'
+APPS = {b'APPDEMO', b'BROWSER', b'CAMERA', b'CONTACTS', b'FILES', b'MMS',
+        b'PHOTOS', b'SETTINGS', b'TERMINAL'}
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def command(*args):
+    return subprocess.check_output(args, cwd=ROOT, text=True).strip()
+
+
+def catalog(archive):
+    items = _cpio_entries_typed(archive.read_bytes())
+    members = {name: (mode, hashlib.sha256(data).digest()) for name, mode, data in items}
+    require(len(items) == len(members), 'duplicate cpio member')
+    return members
+
+
+def prepare(tmp):
+    host = command('rustc', '--print', 'host-tuple')
+    mkapp = ROOT / 'tools/mkapp/cargo-target' / host / 'release/mkapp'
+    mkcpio = ROOT / 'tools/mkcpio/cargo-target' / host / 'release/mkcpio'
+    base = ROOT / 'rootfs.cpio'
+    src = tmp / 'MMS'
+    shutil.copytree(USER / 'userbins/app-stage/MMS', src)
+    manifest = src / 'manifest.toml'
+    text = manifest.read_text(encoding='utf-8')
+    anchor = '[capabilities]\nconsole = false\n'
+    require(text.count(anchor) == 1 and 'fs =' not in text, 'unexpected MMS capabilities')
+    manifest.write_text(text.replace(anchor, anchor + 'fs = ["rootfs"]\n'), encoding='utf-8')
+    candidate = tmp / 'MMS.bap'
+    subprocess.run([mkapp, candidate, src], check=True, cwd=USER)
+    source = (ROOT / 'tools/rootfs-manifest.toml').read_text(encoding='utf-8')
+    slot = 'userbins/app/MMS.bap'
+    require(source.count(slot) == 1, 'expected exactly one MMS package in platform image')
+    # The generated path is relative to the user directory; no checkout path
+    # or arbitrary environment string is interpolated into the TOML.
+    recipe = tmp / 'manifest.toml'
+    recipe.write_text(source.replace(slot, candidate.relative_to(USER).as_posix()), encoding='utf-8')
+    denied = tmp / 'denied.cpio'
+    subprocess.run([mkcpio, denied, '--manifest', recipe], check=True, cwd=USER)
+    before, after = catalog(base), catalog(denied)
+    changed = {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
+    require(changed == {b'app/MMS.bap'}, f'unexpected rootfs delta: {changed}')
+    return base, denied
+
+
+def verify(log, denied):
+    require(log.count(b'BerryOS boot ') == 1 and log.count(b'ROOTFS ok src=fwcfg') == 1,
+            'missing or repeated direct boot')
+    require(b'panic' not in log and b'X86 FAIL' not in log, 'unexpected fault')
+    expect = APPS - {b'MMS'} if denied else APPS
+    # Early UART trace characters may precede a line; check full receipt suffixes.
+    apps = re.findall(rb'app ([A-Z0-9]+) gui deferred\n', log)
+    require(len(apps) == len(expect) and set(apps) == expect, f'wrong deferred set {apps}')
+    refused = re.findall(rb'eco: app ([A-Z0-9]+) fs denied\n', log)
+    require(refused == ([b'MMS'] if denied else []), f'wrong refused set {refused}')
+    require(re.findall(rb'APPUI ok n=(\d+)\n', log) == [str(len(expect)).encode()], 'UI count')
+    require(re.findall(rb'APP ok n=(\d+)\n', log) == ([] if denied else [b'10']), 'batch count')
+
+
+def boot(kernel, rootfs, log, timeout, denied):
+    require(rootfs.stat().st_size <= 32 * 1024**2, 'fixture needs a single fw_cfg volume')
+    args = ['qemu-system-aarch64', '-machine', 'virt', '-cpu', 'cortex-a72', '-m', '128M',
+            '-accel', 'tcg', '-nographic', '-monitor', 'none', '-serial', 'stdio', '-net', 'none',
+            '-kernel', kernel, '-fw_cfg', 'name=opt/berry/rootfs0,file=' + str(rootfs).replace(',', ',,'),
+            '-global', 'virtio-mmio.force-legacy=false', '-device', 'virtio-tablet-device,id=tab0',
+            '-no-reboot']
+    deadline = time.monotonic() + timeout
+    with log.open('xb') as stream:
+        vm = subprocess.Popen(args, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
+                              stderr=subprocess.STDOUT)
+        try:
+            while time.monotonic() < deadline:
+                data = log.read_bytes().replace(b'\r', b'')
+                if re.search(rb'APPUI ok n=\d+\n', data):
+                    break
+                require(vm.poll() is None and b'EXC panic' not in data, f'boot failed: {log}')
+                time.sleep(0.25)
+            else:
+                raise TimeoutError(f'missing APPUI receipt: {log}')
+        finally:
+            if vm.poll() is None:
+                vm.terminate()
+                try:
+                    vm.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    vm.kill()
+                    vm.wait()
+    verify(log.read_bytes().replace(b'\r', b''), denied)
+    print(f'PASS {log.name}: MMS={"denied" if denied else "deferred"}, '
+          f'rootfs SHA256={hashlib.sha256(rootfs.read_bytes()).hexdigest()}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, required=True, help='new directory for serial receipts')
+    parser.add_argument('--timeout', type=int, default=900, help='seconds per cold boot')
+    args = parser.parse_args()
+    kernel = command('bash', 'tools/paths.sh', 'kernel')
+    args.output.mkdir(parents=True, exist_ok=False)
+    # Keep both paths reproducible and avoid changing tracked files or build IDs.
+    with tempfile.TemporaryDirectory(prefix='admission-', dir=USER / 'userbins') as tmp:
+        base, denied = prepare(Path(tmp))
+        boot(kernel, base, args.output / 'base.log', args.timeout, False)
+        boot(kernel, denied, args.output / 'denied.log', args.timeout, True)
+
+
+if __name__ == '__main__':
+    main()
