@@ -8,7 +8,7 @@
 <section class="intro row"><div><h1>选择你的 BerryOS</h1><p>按虚拟机或设备的 CPU 架构选盘。下载的是可启动硬盘镜像，不是安装 ISO。</p></div><nav aria-label="来宾处理器架构"><button aria-pressed="true" data-cpu="arm64">ARM64</button><button aria-pressed="false" data-cpu="x86_64">x86_64</button></nav></section>
 <section id="cards" class="grid" aria-live="polite"></section><div id="notice" role="status"></div>
 <section class="verify"><div><h3>校验本地镜像</h3><p>选择或拖入原始 .img，按文件内容识别四个版本。文件只在本机读取，不会上传。</p></div><div><button class="drop" id="drop">选择文件或拖到这里</button><input id="file" type="file" accept=".img" hidden><output id="result" aria-live="polite"></output></div></section>
-<details><summary>如何启动和核对来源？</summary><p>ARM64 · Apple Silicon 上实测 VirtualBox 7.2.22：EFI、1 核、2048 MiB、VMSVGA 32 MiB、SATA AHCI 端口 0、USB xHCI 键盘、USB Tablet，关闭网络和串口。Desktop 可点文件图标；Core 开机进入 bsh。</p><p>x86_64 · 预览版在 QEMU q35、OVMF、256 MiB、SATA、VGA 和 PS/2 下验证。此架构暂无桌面版。Diagnostics 仅用于 EFI 诊断。</p><p>需要 VDI 时使用 <code>qemu-img convert -f raw -O vdi 原盘.img 新磁盘.vdi</code>。请使用新文件名。转换格式不改变处理器架构，也不代表 VMware 已通过启动测试。</p><p>页面内置对应标签的 SHA-256。若页面来源不确定，请去 GitHub 独立对照清单。<a id="record">构建记录</a> · <a id="run">发布作业</a></p><p>提交 <code id="commit"></code></p></details>
+<details><summary>如何启动和核对来源？</summary><p>ARM64 · Apple Silicon 上实测 VirtualBox 7.2.22：EFI、1 核、2048 MiB、VMSVGA 32 MiB、SATA AHCI 端口 0、USB xHCI 键盘、USB Tablet，关闭网络和串口。Desktop 可点文件图标；Core 开机进入 bsh。</p><p id="sata-info" hidden>ARM64 · 原生数据盘：Intel AHCI 端口 0 挂系统盘，端口 1 挂对应产品的独立数据盘。仅验证上述 VirtualBox 布局。重新启动时复用可写数据盘。<a id="sata-doc">创建与挂载步骤 ↗</a></p><p>x86_64 · 预览版在 QEMU q35、OVMF、256 MiB、SATA、VGA 和 PS/2 下验证。此架构暂无桌面版。Diagnostics 仅用于 EFI 诊断。</p><p>需要 VDI 时使用 <code>qemu-img convert -f raw -O vdi 原盘.img 新磁盘.vdi</code>。请使用新文件名。转换格式不改变处理器架构，也不代表 VMware 已通过启动测试。</p><p>页面内置对应标签的 SHA-256。若页面来源不确定，请去 GitHub 独立对照清单。<a id="record">构建记录</a> · <a id="run">发布作业</a></p><p>提交 <code id="commit"></code></p></details>
 </main><footer><span>BerryOS · 开源操作系统</span><a id="repo" href="https://github.com/miuiadmin/BerryOS" target="_blank" rel="noopener">GitHub ↗</a></footer>
 <script>
 const cfg=@@CONFIG@@;
@@ -17,6 +17,10 @@ const el=id=>document.getElementById(id), disks=Object.entries(cfg.disks);
 const text={desktop:['Desktop','图形桌面','开机进入桌面，使用文件、设置和应用启动器。','BerryOS Desktop'],core:['Core','纯命令行','直接进入 bsh，不加载图形服务。适合希望从终端开始的用户。','bsh> run echo BerryOS'], 'core-preview':['Core Preview','实验性预览','进入 mini>，可运行预置工具并使用可选数据盘。不是完整 bsh。','mini> storage'],diagnostics:['Diagnostics','仅诊断','通过 BerryDump 检查 EFI 硬件环境。不包含日常系统或交互式命令行。','BerryDump · EFI']};
 const desktopArt=`<div class="art"><svg width="192" height="125" viewBox="0 0 192 125" aria-label="桌面示意图"><rect x="6" y="5" width="180" height="105" rx="9" fill="#153263"/><rect x="12" y="11" width="168" height="92" rx="5" fill="#148bb5"/><path d="M12 80 Q60 15 120 56 T180 46 V103 H12Z" fill="#1bd9bd"/><path d="M84 110H108L112 120H80Z" fill="#153263"/></svg></div>`;
 const screen='@@SCREEN@@';
+const version=cfg.tag.match(/^v0\.(\d+)\.(\d+)-beta\.(\d+)$/);
+if(version && (+version[1]>2 || (+version[1]===2 && (+version[2]>1 || (+version[2]===1 && +version[3]>=11))))){
+ el('sata-info').hidden=false;el('sata-doc').href=base+'/blob/'+cfg.commit+'/README.zh-CN.md';
+}
 el('release').textContent=cfg.tag+' · 预发行 ↗';el('release').href=base+'/releases/tag/'+cfg.tag;
 el('record').href=url+'build-record.json';el('run').href=base+'/actions/runs/'+cfg.run;el('commit').textContent=cfg.commit;
 let seq=0;

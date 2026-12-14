@@ -60,6 +60,8 @@ jobs:
           python3 tools/test-release-assets.py
           python3 tools/test-download-center.py
           python3 tools/test-core-data.py
+          rustc --edition 2021 --test tools/test-native-profile.rs -o "$RUNNER_TEMP/native-profile-test"
+          "$RUNNER_TEMP/native-profile-test"
           python3 tools/test-ver-inventory.py
 
       - name: 工具链地板（与本地同一脚本）

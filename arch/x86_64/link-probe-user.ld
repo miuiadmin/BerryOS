@@ -17,10 +17,13 @@ SECTIONS {
         user_prog_end = .;
     } :text :tls
     .tbss (NOLOAD) : { KEEP(*(.tbss.probe)) } :tls
-    ASSERT(SIZEOF(.tdata) == 8 && SIZEOF(.tbss) == 8 &&
+    /* TLS NOBITS alone does not enlarge the ordinary RX LOAD in LLD.
+     * Reserve its virtual tail without adding bytes to the pinned file. */
+    .zero_tail user_prog_end (NOLOAD) : { . += SIZEOF(.tbss); } :text
+    ASSERT(SIZEOF(.tdata) == 32 && SIZEOF(.tbss) == 48 &&
            ADDR(.tbss) == user_prog_end, "invalid static TLS layout")
     ASSERT(user_prog_start == 0x200080 && probe_check >= user_prog_start &&
-           probe_check < ADDR(.tdata) && user_prog_end <= 0x201000,
+           probe_check < ADDR(.tdata) && user_prog_end + SIZEOF(.tbss) <= 0x201000,
            "invalid x86 user probe extent")
     /* With --orphan-handling=error, only non-loaded metadata may remain. */
     .symtab 0 : { *(.symtab) }
