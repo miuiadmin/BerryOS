@@ -34,6 +34,17 @@ BerryOS 用同一套微内核面向手表、手机、平板、电脑和无头服
 | BerryOS Core Preview | x86_64 | `berryos-<版本>-core-preview-x86_64.img` | 实验性 `mini>`，并非完整 `bsh` |
 | BerryOS Diagnostics | x86_64 | `berryos-<版本>-diagnostics-x86_64.img` | 运行 EFI 硬件诊断，不是日常系统 |
 
+**只下载一个版本**（Python 3.11+、`just`，无需登录 GitHub）。以下命令任选一条：
+
+```sh
+just download desktop       # ARM64 图形版
+just download core          # ARM64 命令行版
+just download core-preview  # x86_64 预览版
+just download diagnostics   # x86_64 诊断工具
+```
+
+默认下载与当前源码版本对应的标签。也可用 `just download core v0.2.1-beta.10 out/second` 指定标签和目录。工具只下载所选产品和配套校验文件，核对公开标签提交、成功的发布作业、GitHub 附件摘要、清单及盘内内容。通过后才生成 `out/downloads/<镜像名前缀>/`，并输出 `.img` 路径。已有目录不会被覆盖。beta.9 及以前请使用原发行页。
+
 **校验下载：** 同一版本的镜像、启动日志、清单与 `.sha256` 使用同一文件名前缀。下载该前缀的所有文件和共享的 `build-record.json`，在同一目录运行 `shasum -a 256 -c <前缀>.sha256`。Linux 也可用 `sha256sum -c`。不要混用不同版本的构建记录。
 
 **本地生成：** `just images` 一次构建四种版本到 `out/editions/local/`，并写入 `SHA256SUMS.txt`。再次构建可指定新目录，如 `just images out/editions/second`。需要两种架构的工具链，本地构建与 GitHub 发行附件分开保存。使用 `just export-vm-images core`（也可选 `desktop`、`core-preview`、`diagnostics`）或传入下载的 `.img`，在 `out/vm/` 生成同名 VDI、VMDK 和 QCOW2，逐一比较虚拟磁盘内容。不覆盖已有磁盘；换目录使用 `just export-vm-images core '' out/second`。
