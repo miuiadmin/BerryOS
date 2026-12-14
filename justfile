@@ -3267,6 +3267,10 @@ smoke-gpt: image-gpt
     SMOKE_CLI_LEGS=cli-efi,cli-nogfx {{BASH}} tools/smoke-cli.sh "{{KERNEL}}" "{{BOOT_EFI}}" "{{BOOT_DIR}}/hello.txt" "{{AAVMF_CODE}}" out/gpt/berryos-shell.img
     {{BASH}} tools/smoke-image.sh out/gpt/berryos.img "{{AAVMF_CODE}}" "{{AAVMF_VARS}}"
 
+# Fetch one verified public edition: desktop, core, core-preview or diagnostics.
+download edition tag="" output="out/downloads":
+    python3 tools/download_edition.py {{quote(edition)}} --tag {{quote(tag)}} --output {{quote(output)}}
+
 # Build Desktop, Core, Core Preview and Diagnostics under one fresh directory.
 images output="out/editions/local": image-gpt image-x86-shell image-berrydump-x86
     python3 tools/local_editions.py --output {{quote(output)}}

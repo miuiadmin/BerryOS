@@ -34,6 +34,17 @@ At its core is **Meihe (莓核)**. Scheduling, memory, IPC, and capability enfor
 | BerryOS Core Preview | x86_64 | `berryos-<version>-core-preview-x86_64.img` | Experimental `mini>`, not full `bsh` |
 | BerryOS Diagnostics | x86_64 | `berryos-<version>-diagnostics-x86_64.img` | EFI hardware diagnostics, not a daily-use OS |
 
+**Download one edition** (Python 3.11+, `just`, no GitHub login):
+
+```sh
+just download desktop
+just download core
+just download core-preview
+just download diagnostics
+```
+
+Pick one command. It downloads the image and its own verification files into `out/downloads/<image-stem>/`. The default tag matches the checkout; use `just download core v0.2.1-beta.10 out/second` to pin a release and destination. The command checks the public tag commit, successful release run, GitHub asset hashes, checksums and guest contents before publishing the folder. It prints the verified `.img` path on stdout. Existing destinations are not replaced. For beta.9 and earlier use the original release page.
+
 **Verify downloads:** fetch every file sharing your image's stem, including its `.sha256`, plus the common `build-record.json`. In a fresh directory run `shasum -a 256 -c <stem>.sha256` or `sha256sum -c <stem>.sha256` on Linux. Keep each release in a separate directory.
 
 **Build locally:** `just images` builds all four editions into `out/editions/local/`, including `SHA256SUMS.txt`. Use `just images out/editions/second` for a fresh destination. The full matrix needs both guest toolchains. Local builds are not GitHub assets. `just export-vm-images core` (also `desktop`, `core-preview`, `diagnostics`) or `just export-vm-images <disk.img>` creates VDI, VMDK and QCOW2 files in `out/vm/` with the edition name. Existing disks are never replaced. Use `just export-vm-images core '' out/second` for a different directory. Verify conversions with `qemu-img compare`; conversion does not prove boot compatibility.
