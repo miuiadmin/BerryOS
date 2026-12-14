@@ -185,6 +185,8 @@ const USER_ENV_GUI_OFF: usize = 1 << 2;
 /// 有可重复的靴证（调度审计 S27）。门只作用于开机批——SPAWN RPC 形
 ///（launcher 点击拉起常驻 app）的 `app_launch` 不吃门，回执不被等待拖住。
 const USER_ENV_IT_WAIT: usize = 1 << 3;
+// Kernel x1[63:32] is a boot-only AHCI handle, never the virtio slot.
+static DATA_MMIO: AtomicU32 = AtomicU32::new(0);
 // Boot-only native keyboard channel, separate from bsh stdin and inputd.
 static DESKTOP_KEYS: AtomicU32 = AtomicU32::new(0);
 /// 回读等待门等子线程 TERMINATED 的帽（绝对 deadline = now + 本值）：对齐
@@ -490,6 +492,7 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
     // ——OFF 态 idle 环的 svcmgr 税源清零）；ON 态（位清零）逐字零漂移。
     // PM 双服务/guifbd/wmd/launcher 预拉与全部 boot 自验不动（真服务非演示）。
     let demo_off = env & USER_ENV_DEMO_OFF != 0;
+    DATA_MMIO.store((env >> 32) as u32, Ordering::Relaxed);
     // 开机双模式 §9：生产形旗（bit1 = `noktest` 在席）——首段单写，此后全程只读。
     // 置位 = 自检走查整段不跑（见 USER_ENV_PROD_FORM 注与 run_rootfs_child 内各门）。
     PROD_FORM.store(env & USER_ENV_PROD_FORM != 0, core::sync::atomic::Ordering::Relaxed);
@@ -1434,7 +1437,10 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // 对 blk_h()==0 静默 None）。
     let mut blk_cli: Handle = 0;
     let mut msz = 0u64;
-    if berry_vmo_get_size(H_MMIO, &mut msz) != 0 {
+    let data_mmio = DATA_MMIO.load(Ordering::Relaxed);
+    let native = prod_form() && data_mmio != 0;
+    let block_window = if native { data_mmio } else { H_MMIO };
+    if berry_vmo_get_size(block_window, &mut msz) != 0 || (native && msz != 4096) {
         eco_skip(b"mmio absent");
     } else if let Some((data_off, data_len)) = cpio_find(H_ROOTFS, b"bin/vblk") {
         let (blk_a, blk_b) = channel_pair();
@@ -1452,11 +1458,15 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                 stdin_handle: None,
                 args: &[],
                 extra_gifts: &[blk_b],
-                mmio_vmo: Some(H_MMIO),
+                mmio_vmo: Some(block_window),
                 mmio_va: VIRTIO_MMIO_VA,
                 intent: 0,
                 force_eager: true,
-                env: &[],
+                env: if !native { &[] } else if GUI_OFF.load(Ordering::Relaxed) {
+                    &[b"BERRY_DATA_PORT=core"]
+                } else {
+                    &[b"BERRY_DATA_PORT=desktop"]
+                },
                 boot_role: true,
             },
         ) {
