@@ -1,0 +1,65 @@
+name: Download center
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/download-center.yml'
+      - 'tools/download-center.html'
+      - 'tools/download_center.py'
+      - 'tools/download-preview/**'
+      - 'tools/build_download_site.py'
+      - 'tools/berry/web/berry-logo.svg'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: berryos-public-download-center
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'miuiadmin/BerryOS' && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        startsWith(github.event.workflow_run.head_branch, 'v0.')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Check release selection and publication guards
+        run: python3 tools/test-download-center.py
+      - name: Verify the published disks and render a static site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/build_download_site.py public-site
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: public-site
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
