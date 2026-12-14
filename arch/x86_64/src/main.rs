@@ -38,6 +38,8 @@
 mod efi_keyboard;
 #[cfg(feature = "bsh-start")]
 mod bsh_start;
+#[cfg(feature = "bsh-stdio")]
+mod bsh_channel;
 #[cfg(not(feature = "mini-shell"))]
 mod efi_console;
 #[cfg(not(feature = "mini-shell"))]
@@ -594,16 +596,17 @@ fn serial_init() {
     }
 }
 
-fn serial_putc(c: u8) {
+fn serial_putc(c: u8) -> bool {
     unsafe {
         // LSR bit5 = THR 空；QEMU model 下首写即就绪，轮询为真机保真
         // Optional COM1 must not prevent the local GOP console from starting.
         for _ in 0..65536 {
             let status = inb(COM1 + 5);
-            if status == 0xff { return; }
-            if status & 0x20 != 0 { outb(COM1, c); return; }
+            if status == 0xff { return false; }
+            if status & 0x20 != 0 { outb(COM1, c); return true; }
         }
     }
+    false
 }
 
 fn serial_puts(s: &[u8]) {
@@ -1081,9 +1084,17 @@ global_asm!(
     "    pushq %rdi",
     "    pushq %rax",
     "    cld",
-    "    movq %rcx, %rdx",              // saved user return IP; mini replaces this with its frame
+    // Capture the four trailing channel arguments before rearranging SysV
+    // registers. Four pushes preserve stack alignment, unlike a fifth argument.
+    "    .if {stdio}",
+    "    pushq %r8", "    pushq %r10", "    pushq %rdx", "    pushq %rsi",
+    "    movq %rcx, %rdx",
+    "    movq %rsp, %rcx",
+    "    .else",
+    "    movq %rcx, %rdx",
+    "    .endif",
     "    movq %rax, %rdi",              // nr → 首参
-    "    movq 8(%rsp), %rsi",           // [rsp]=nr、[rsp+8]=arg → 次参
+    "    movq 8+32*{stdio}(%rsp), %rsi",
     // Only the foreground execution ABI switches between user contexts.
     "    .if {mini}",
     "    pushq %rbx", "    pushq %rbp", "    pushq %r12", "    pushq %r13", "    pushq %r14", "    pushq %r15",
@@ -1091,6 +1102,11 @@ global_asm!(
     "    .endif",
     "    call x86_syscall_dispatch",
     "    movq %rdx, %r10",
+    "    .if {stdio}",
+    "    addq $32, %rsp",
+    "    xor %edi, %edi", "    xor %esi, %esi", "    xor %edx, %edx",
+    "    xor %r8d, %r8d", "    xor %r9d, %r9d",
+    "    .endif",
     "    .if {mini}",
     "    popq %r15", "    popq %r14", "    popq %r13", "    popq %r12", "    popq %rbp", "    popq %rbx",
     "    xor %edi, %edi", "    xor %esi, %esi", "    xor %edx, %edx",
@@ -1116,6 +1132,7 @@ global_asm!(
     "    ret",
     ".size syscall_entry, . - syscall_entry",
     mini = const cfg!(feature = "mini-shell") as usize,
+    stdio = const cfg!(feature = "bsh-stdio") as usize,
     options(att_syntax)
 );
 
@@ -1140,13 +1157,13 @@ global_asm!(
     "    pushq %rdx",                   // rflags：调用方选择 IF，仅内核可调用
     "    pushq $0x1B",                  // cs 用户代码 RPL3
     "    pushq %rdi",                   // rip
-    // The kernel frame retains all needed values. No caller registers,
-    // including the flags argument in RDX, survive first entry to CPL3.
+    // Only the explicit fourth kernel argument survives as the bootstrap
+    // handle. All default entry points pass zero (including PVH and mini).
+    "    movl %ecx, %edi",
     "    xor %eax, %eax",
     "    xor %ebx, %ebx",
     "    xor %ecx, %ecx",
     "    xor %edx, %edx",
-    "    xor %edi, %edi",
     "    xor %esi, %esi",
     "    xor %ebp, %ebp",
     "    xor %r8d, %r8d",
@@ -1188,7 +1205,7 @@ unsafe extern "C" {
     /// 首跳 CPL3（iretq 换特权级）：rip 须指向已拷贝就绪的用户代码、rsp 为
     /// 用户栈顶；返回不走正常路径——用户经退出或 PVH DONE 时从
     /// sys_kern_return 恢复到本函数调用点的下一条指令。
-    fn enter_user(rip: usize, rsp: usize, rflags: u64) -> u64;
+    fn enter_user(rip: usize, rsp: usize, rflags: u64, bootstrap: usize) -> u64;
 }
 
 /// 任务栈（.bss 静态，16 对齐——ret 仿真 call 入口的 ABI 前提）。16KiB =
@@ -1394,9 +1411,15 @@ static EFI_KEYBOARD_PROBE: AtomicBool = AtomicBool::new(false);
 /// 不接受用户指针、不阻塞、不执行命令。
 #[no_mangle]
 extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shell")] frame: *mut u64,
-    #[cfg(feature = "bsh-start")] rip: u64) -> Dispatch {
+    #[cfg(feature = "bsh-start")] rip: u64,
+    #[cfg(feature = "bsh-stdio")] tail: *const [usize; 4]) -> Dispatch {
     #[cfg(feature = "bsh-start")]
     if bsh_start::active() {
+        #[cfg(feature = "bsh-stdio")]
+        // SAFETY: syscall_entry created this exact array on the kernel stack.
+        if let Some(reply) = unsafe { bsh_start::channel(nr, arg, rip, tail.read()) } {
+            return Dispatch::reply(reply as i64 as u64);
+        }
         return bsh_start::dispatch(nr, arg, rip);
     }
     #[cfg(not(feature = "mini-shell"))]
@@ -1731,7 +1754,7 @@ fn sys_roundtrip_payload(entry: usize, payload: &[u8], boot: UserBoot) -> bool {
         // The preview and its foreground programs retain the original two
         // leaves. Never expose parent TLS to a foreground program.
         #[cfg(feature = "mini-shell")]
-        unsafe { enter_user(entry, sp, 0x02); }
+        unsafe { enter_user(entry, sp, 0x02, 0); }
         #[cfg(not(feature = "mini-shell"))]
         {
             // EFI loaded a null FS selector. This single-threaded, IRQ-off kernel
@@ -1741,7 +1764,7 @@ fn sys_roundtrip_payload(entry: usize, payload: &[u8], boot: UserBoot) -> bool {
                 let saved = rdmsr(FS_BASE);
                 wrmsr(FS_BASE, efi_user_tls::TP as u64);
                 let installed = rdmsr(FS_BASE) == efi_user_tls::TP as u64;
-                let status = if installed && CONSOLE.begin() { enter_user(entry, sp, 0x02) } else { 0 };
+                let status = if installed && CONSOLE.begin() { enter_user(entry, sp, 0x02, 0) } else { 0 };
                 let closed = CONSOLE.finish();
                 wrmsr(FS_BASE, saved);
                 if rdmsr(FS_BASE) != saved || !installed || !closed || status != (-37i64) as u64 { return false; }
@@ -1753,7 +1776,7 @@ fn sys_roundtrip_payload(entry: usize, payload: &[u8], boot: UserBoot) -> bool {
         }
     } else {
         sysret_init(true);
-        unsafe { enter_user(entry, USER_STACK_TOP, 0x202); }
+        unsafe { enter_user(entry, USER_STACK_TOP, 0x202, 0); }
     }
     SYS_USER_OK.load(Ordering::Relaxed) && SYS_COUNT.load(Ordering::Relaxed) == SYS_CALLS as usize
 }

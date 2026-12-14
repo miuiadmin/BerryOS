@@ -19,6 +19,8 @@ license = "Apache-2.0"
 [features]
 mini-shell = []
 bsh-start = []
+bsh-stdio = ["bsh-start"]
+bsh-output = ["bsh-stdio"]
 
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }

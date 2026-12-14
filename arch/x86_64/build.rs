@@ -12,7 +12,12 @@ fn main() {
         }
         let map = std::fs::read_to_string(std::env::var("BERRY_X86_BSH_MAP").unwrap()).unwrap();
         for (symbol, key) in [("__berry_x86_process_exit", "EXIT"), ("BERRY_MAIN_TP", "TP"),
-                              ("BERRY_ARGV", "ARGV"), ("_start", "ENTRY")] {
+                              ("BERRY_ARGV", "ARGV"), ("_start", "ENTRY"),
+                              ("__berry_x86_channel_send", "SEND"),
+                              ("__berry_x86_channel_recv", "RECV")] {
+            if matches!(key, "SEND" | "RECV") && std::env::var_os("CARGO_FEATURE_BSH_STDIO").is_none() {
+                continue;
+            }
             let mut matches = map.lines().filter(|l| l.split_whitespace().last() == Some(symbol));
             let value = matches.next().unwrap().split_whitespace().next().unwrap();
             assert!(matches.next().is_none());

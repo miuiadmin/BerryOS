@@ -57,6 +57,8 @@ berry-signal = { path = "../berry-signal", version = "0.2.0" }
 berry-lifecycle = { path = "../berry-lifecycle", version = "0.2.0" }
 
 [features]
+# x86 guest stdio cross-link: bootstrap RDI=1, channel output and exit stubs.
+x86-guest-stdio = ["berry-sys/x86-guest-stdio"]
 # 波3-件⑦验收债清偿（W3A-IMPL-SA 记账）：launcher 图标常驻质量
 # （PX_CAP 225'000 px ≈ 879KiB）+ UiMain 87KiB + scratch 贴 1MiB 堆
 # 悬崖——wave4 七真应用图标入册后 UiMain::new 87432B 分配 abort。

@@ -45,7 +45,8 @@ use core::arch::{asm, global_asm};
 pub(crate) static BERRY_MAIN_TP: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
-// SysV initial stack, not the ARM bootstrap channel. No product gifts yet.
+// Both paths require a valid main-thread TP before entering libc. Only the
+// paired stdio artifact accepts a nonzero kernel-supplied bootstrap handle.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".text",
@@ -57,16 +58,32 @@ core::arch::global_asm!(
     "    test rax, rax",
     "    jz 2f",
     "    mov [rip + BERRY_MAIN_TP], rax",
+    "    .if {stdio}",
+    "    test rdi, rdi",
+    "    jz 3f",
+    "    cmp rdi, 1",
+    "    jne 2f",
+    "    mov rsi, rsp",
+    "    call berry_libc_boot",
+    "    test eax, eax",
+    "    jle 2f",
+    "    mov edi, eax",
+    "    mov rsi, [rip + BERRY_ARGV]",
+    "    lea rdx, [rsi + rdi*8]", // pointer to the terminating NULL (empty envp)
+    "    jmp 4f",
+    "3:",
+    "    .endif",
     "    mov rdi, rsp",
     "    call berry_init_stdio",
     "    mov rdi, [rsp]",
     "    lea rsi, [rsp + 8]",
     "    mov [rip + BERRY_ARGV], rsi",
     "    lea rdx, [rsi + rdi*8 + 8]",
-    "    call main",
+    "4:  call main",
     "    mov edi, eax",
     "    call berry_libc_park_after_main",
     "2:  ud2",
+    stdio = const cfg!(all(feature = "x86-guest-stdio", target_env = "musl")) as usize,
 );
 
 // T-1 裁决三：TLS 模板四全局 + 纯放置/phdr 走查面（单一事实源 = berry-tls；
