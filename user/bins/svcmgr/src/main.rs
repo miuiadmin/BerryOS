@@ -549,7 +549,9 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
     // 上述 4-5b/4-6 契约零扰动；带 rootfs（just run-rootfs / smoke rootfs
     // 相）→ hello + stdhello 各自拉起（`ECO ok` 第 24 标记 / 子自打
     // `STD ok`、`STD err ok`——G-eco-d d-1c）。
-    run_rootfs_child(console);
+    let mut fs_child = None;
+    run_rootfs_child(console, &mut fs_child);
+    let mut fs_diag = false;
 
     // —— 开机双模式 §9（任务书 V5）：生产形自检走查整段不跑——dns/tcp/ps/bc/feeddead/
     //    thr/dpg/input/DPGS/DPGN/DPGF/bench/foot/dpgx/x5 十五臂全在门内（逐臂副作用读码：
@@ -635,10 +637,9 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
     // GUI-8 段② 双插面（裁决二/四-d，guifbd wait_many 多路先例）：app 域
     // serve 泵（APP_SVC READABLE——命中帧消化毕续泵至 -EAGAIN 静默）+
     // launcher 监督探活 + SPAWN 活子探活/drain（app_supervise，M-C 异步
-    // 收口的稳态兑现点）。三路皆空（APP_SVC==0 且无 launcher 子且子表空
-    // ——rootfs/裸跑/重启帽尽形）= **保现状纯 echo 紧环**（50 标记零漂，
-    // n=1 字面落实）；GUI 形才并等（B1 起必等 n≤1+4+APP_SPAWN_LIVE_MAX+1=12：
-    // svc READABLE + launcher/wmd/guifbd/inputd 四 hp TERMINATED + 每活子
+    // 收口的稳态兑现点）。无头也并等已装配的 fsmgr；裸跑无服务仍走原空集分支。
+    // 必等 n≤1+5+APP_SPAWN_LIVE_MAX+1=13：
+    // svc READABLE + launcher/wmd/guifbd/inputd/fsmgr 五 hp TERMINATED + 每活子
     // hp TERMINATED；有等通道的稳态诊断行时再加一路 console WRITABLE——余下
     // 名额给活子 out_s READABLE 的唤醒提示（drain 唤醒面——EOF 后停挂；排
     // 满时每条都在，排不满时轮转，见 wakehints），总路数 ≤ 内核上限 16）——deadline =
@@ -663,7 +664,36 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
         // poll-first：先收干再并等（guifbd 三路同序）；SPAWN 帧异步形
         // （M-C）：拉起即 ACK、收口尾入 APP_CHILDREN——app_supervise 探
         // 活兑现，echo/监督零长停。
-        while app_serve_one(console) {}
+        // 先摘旧端再分派；持续有帧时也在帧间检查，避免饿死监督。
+        loop {
+            if let Some(code) = svcmgr::fs_watch::collect(
+                &mut fs_child,
+                |child| {
+                    let mut obs = 0u64;
+                    match berry_object_wait_one(child.hp, SIGNAL_TERMINATED, 0, &mut obs) {
+                        BERRY_ERR_AGAIN => false,
+                        0 if obs & SIGNAL_TERMINATED != 0 => true,
+                        _ => trap(),
+                    }
+                },
+                &FS_CONTROL,
+                &FS_A,
+                |h| {
+                    if berry_handle_close(h) != 0 {
+                        trap();
+                    }
+                },
+                // 已命中 TERMINATED；reap 失败沿用 launcher 的非零兜底。
+                |child| child.reap().unwrap_or(1),
+            ) {
+                ps_exit(b"fsmgr", code);
+                fs_diag = console != 0;
+            }
+            svcmgr::fs_watch::flush(&mut fs_diag, &mut ConsolePort(console));
+            if !app_serve_one(console) {
+                break;
+            }
+        }
         launcher_supervise(console);
         // I2：wmd 监督探活（poll 形同上——死亡面一次重启帽内重拉）。
         wmd_supervise(console);
@@ -733,8 +763,8 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
                 APP_SPAWN_LIVE_MAX,
             )
         };
-        let mut hs = [0 as Handle; 6 + 2 * APP_SPAWN_LIVE_MAX];
-        let mut sigs = [0u64; 6 + 2 * APP_SPAWN_LIVE_MAX];
+        let mut hs = [0 as Handle; wakehints::WAIT_MANY_MAX];
+        let mut sigs = [0u64; wakehints::WAIT_MANY_MAX];
         let mut n = 0usize;
         if svc != 0 {
             hs[n] = svc;
@@ -761,7 +791,12 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
             sigs[n] = SIGNAL_TERMINATED;
             n += 1;
         }
-        // 必等先排（至多 1 + 4 + APP_SPAWN_LIVE_MAX + 1 路——常量处的编译期断言
+        if let Some(child) = &fs_child {
+            hs[n] = child.hp;
+            sigs[n] = SIGNAL_TERMINATED;
+            n += 1;
+        }
+        // 必等先排（至多 1 + 5 + APP_SPAWN_LIVE_MAX + 1 路——常量处的编译期断言
         // 保证留得出提示的名额）：每活子的退出句柄在这里。
         for c in children.iter().flatten() {
             hs[n] = c.child.hp;
@@ -770,7 +805,7 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
         }
         // 有等通道的稳态诊断行（apptail::SteadyDiag）时把 console 的 WRITABLE 也挂进并等集：
         // 通道一有空位就醒，下一圈 app_supervise 开头补发——不等空闲帽（那会是 10 秒）。
-        if console != 0 && children.iter().flatten().any(|c| c.diag.pending()) {
+        if console != 0 && (fs_diag || children.iter().flatten().any(|c| c.diag.pending())) {
             hs[n] = console;
             sigs[n] = SIGNAL_WRITABLE;
             n += 1;
@@ -1041,7 +1076,7 @@ static APP_SVC: AtomicU32 = AtomicU32::new(0);
 /// 先例——**不随 bsh 关闭**）。两面消费：app 域 serve 的 fs 授能源
 /// （`app_launch` 的 fs_a 参数——GUI spawn 的 fs 词 app 走 dup 授能，
 /// 裁决四-b「授出端 dup 子自持 + 父收口后再用」）+ 监督重启的 fs gift
-/// 现 dup 源。0 = rootfs 形（bsh Ok 路照旧关 fs_a_h，零漂移）。
+/// 现 dup 源。0 = 未留存或 fsmgr 已收割。
 ///
 /// fs 私有应答通道刀（2026-11-30）之后的现状：fs_a 这条共用端只剩**请求
 /// 方向**（只有 fsmgr 一个人读请求）；应答走每个请求自带的一次性通道，
@@ -1056,11 +1091,6 @@ static FS_A: AtomicU32 = AtomicU32::new(0);
 /// Only this supervisor holds the client. Never a source of application gifts.
 static FS_CONTROL: AtomicU32 = AtomicU32::new(0);
 
-/// launcher 装配成立标志（Ok 置 1；崩溃收口置 0）——bsh arm 的 fs 让位
-/// 路由判别器（裁决四-b：GUI 形 fs 端让位 launcher、bsh 退三元皮）+
-/// 走查尾兜底/Ok 关口 fs_a_h 的让位门。与 FS_A 分立：FS_A 是端点真值
-/// （可为 0 的降级形），本标志是相判别器。
-static LAUNCHER_LIVE: AtomicU32 = AtomicU32::new(0);
 
 /// 监督子柄（裁决四-d）：launcher spawn Ok 留存（`reap` 全链柄集），
 /// 稳态 loop 非阻塞探活用；None = 无 launcher（rootfs 形/已收口）。
@@ -1163,15 +1193,15 @@ static INPUTD_RESTARTED: AtomicU32 = AtomicU32::new(0);
 /// （desktop-boot 总体设计的桌面与多任务门禁写的是六个）。连带同值的三处：
 /// 启动器输入馈送表 `inputfeed::FEEDERS_MAX`、应用壳泵 `pump::EXTRA_WAKE_MAX`；
 /// 窗口表 `WM_APPS_MAX` = 启动器常驻 1 + 6，8 仍有余。稳态并等集的算术随之
-/// 变了——必等路数至多 `1 + 4 + APP_SPAWN_LIVE_MAX + 1`，须留出名额给活子
+/// 变了——必等路数至多 `1 + 5 + APP_SPAWN_LIVE_MAX + 1`，须留出名额给活子
 /// 输出通道的唤醒提示（`wakehints` 模块头注）；下面两条编译期断言把账钉住。
 const APP_SPAWN_LIVE_MAX: usize = 6;
-/// 必等路数（服务通道 + 四个被监督服务 + 每活子退出句柄 + console）不得把
+/// 必等路数（服务通道 + 五个被监督服务 + 每活子退出句柄 + console）不得把
 /// 内核 `wait_many` 的名额占满——至少给输出通道提示留一路（真机上限见
 /// `wakehints::WAIT_MANY_MAX`；超了在那边是 -EINVAL、这边 `trap()`）。
-const _: () = assert!(1 + 4 + APP_SPAWN_LIVE_MAX + 1 < wakehints::WAIT_MANY_MAX);
-/// 稳态并等集两个定长数组的长度：装得下「必等 + 全部提示」与内核上限二者的大者。
-const _: () = assert!(6 + 2 * APP_SPAWN_LIVE_MAX >= wakehints::WAIT_MANY_MAX);
+const _: () = assert!(1 + 5 + APP_SPAWN_LIVE_MAX + 1 < wakehints::WAIT_MANY_MAX);
+/// 满载时两轮提示应覆盖全部活子。
+const _: () = assert!(2 * (wakehints::WAIT_MANY_MAX - (1 + 5 + APP_SPAWN_LIVE_MAX + 1)) >= APP_SPAWN_LIVE_MAX);
 /// 输出通道唤醒提示的轮转游标（`wakehints::place` 持有的跨圈状态——单线程
 /// 稳态 loop 独占，Relaxed 即可；它不是同步面，只是不写 `static mut`）。
 static APP_OUT_HINT_CURSOR: AtomicUsize = AtomicUsize::new(0);
@@ -1316,7 +1346,7 @@ static mut TOMB_EPOCH: u64 = 0;
 /// `verify_hexyl`）+ best-effort reap。hello（10s 周期睡眠）/bsh（交互）
 /// 常驻不回收（句柄留存 = 有界泄漏，v1 政策）。
 /// 有 rootfs 而链断 = 打一行原因后跳过（可见降级，不静默吞）。
-fn run_rootfs_child(console: Handle) {
+fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     let mut cap = 0u64;
     if berry_vmo_get_size(H_ROOTFS, &mut cap) != 0 {
         return; // 裸跑：vmo=none → -EBADF，零扰动
@@ -1378,7 +1408,7 @@ fn run_rootfs_child(console: Handle) {
     let mut bsh_geom: Option<(u64, u64)> = None;
     // ---- P6 A-5：vblk（常驻块设备服务）预拉起——先于 fsmgr ----
     // A-4 时 vblk 在主走查 arm 拉起（mkcpio 名序靠后，仅 svcmgr 自验消费）；
-    // A-5 起 fsmgr 的 FAT 层要 blk 服务端端（env gift[3]），而 fsmgr 预拉在
+    // A-5 起 fsmgr 的 FAT 层要 blk 服务端端（extras[2]），而 fsmgr 预拉在
     // 主走查前 ⇒ vblk 必须更早。迁出主走查（arm 退役，条目自然跳过）。
     // 拓扑：channel_pair 得 (blk_a, blk_b)——blk_b 随 env 块 gift[2] 迁入
     // vblk（libc `gift2_h()`，每进程 env 块独立）；本表暂持 blk_a 落
@@ -2120,7 +2150,7 @@ fn run_rootfs_child(console: Handle) {
     // 无依赖预拉（vblk/vnet/guifbd + wmd/inputd 接线链）的 spawn 已全部
     // 发出、gfxdemo 阻塞 reap 已过——此刻 vblk 与整条 GUI 链并行 boot 已
     // 久，自验 RPC 通常即刻应答（60s 帽只兜整体挂死）。过门 → `BLKD ok` +
-    // BLK_OK 置位，blk_cli 交下方 fsmgr 预拉段（take 迁移 = env gift[3]）
+    // BLK_OK 置位，blk_cli 交下方 fsmgr 预拉段（take 迁移 = extras[2]）
     // ——此后 fsmgr 是 vblk 唯一 client，串行 RPC 无回复抢答面（A-5 语义
     // 零漂：fsmgr 仍只见「已过门」端点，boot 序不变）。未过门 → close 止
     // 损 + blk_cli=0 → fsmgr extras 两项（RAM-only 降级）。
@@ -2198,7 +2228,8 @@ fn run_rootfs_child(console: Handle) {
                 boot_role: true,
             },
         ) {
-            Ok(_) => {
+            Ok(child) => {
+                *fs_child = Some(child);
                 ps_reg(b"fsmgr", psp::STATE_ALIVE, 0); // 拉起即常驻（FAT 降级不影响活性）
                 // 开机事件环的 SYS_FS 由 fsmgr 自己在就绪点投（它经 SpawnSpec.boot_role
                 // 持角色；svcmgr 无进程面，在这里投恒 -EACCES）。
@@ -2434,6 +2465,16 @@ fn run_rootfs_child(console: Handle) {
     if !prod_form() && fs_a_h != 0 && u1_selftest(console, fs_a_h) {
         let _ = send_retry(console, U1_OK.as_ptr(), U1_OK.len());
     }
+    // 走查早退、无 bsh 和 bsh 收尾共用。只接收尚未迁出的客户端；
+    // FS_A 是原柄别名，不是 dup，留到 fsmgr 死亡才关。
+    let release_boot_fs = |client: Handle, source: Handle| {
+        if client != 0 && berry_handle_close(client) != 0 {
+            trap();
+        }
+        if source != 0 && source != FS_A.load(Ordering::Relaxed) && berry_handle_close(source) != 0 {
+            trap();
+        }
+    };
     // 开机双模式 §5.3（任务书 V5）：生产形走查循环一次不进——hello/hexyl/
     // simbattery/vprobe/devmgr 五个 spawn 臂与 .bap 收集臂全在体内；.bap 入表
     // 与 bsh 几何改由上方 launcher 装配前的 [`cpio_catalog_scan`] 同步承担。
@@ -2442,6 +2483,7 @@ fn run_rootfs_child(console: Handle) {
         let want = ((cap - pos).min(step.len() as u64)) as usize;
         if berry_vmo_read(H_ROOTFS, step.as_mut_ptr(), pos, want) != 0 {
             eco_skip(b"vmo_read failed");
+            release_boot_fs(fs_client, fs_a_h);
             return;
         }
         match berry_loader::cpio_step(&step[..want], pos, cap) {
@@ -2809,6 +2851,7 @@ fn run_rootfs_child(console: Handle) {
             }
             Err(_) => {
                 eco_skip(b"cpio bad");
+                release_boot_fs(fs_client, fs_a_h);
                 return;
             }
         }
@@ -2825,27 +2868,12 @@ fn run_rootfs_child(console: Handle) {
     // SDK-1a §1.2：bsh 延后拉起——bsh_geom.is_some() 时 fs 端点还要交给
     // app 批（fs 授能）与 bsh 拉起段（fs_client take），此处不得提前关
     // （旧序「bsh arm spawn Ok 已置 0」的隐式跳过条件在延后态失效，显式
-    // 门取代；bsh spawn Err 面的 fs_a_h 留表 = 有界 1 槽，v1 常驻泄漏政策）。
-    // GUI-8 段②：GUI 形（LAUNCHER_LIVE≠0）fs_a_h 是 FS_A 常驻别名本体
-    // （app 域 serve fs 授能 + 监督重启源）——让位门同 bsh_geom 门并联；
-    // fs_client 在 GUI 形已于 launcher arm 归零，闭包内自然 no-op。
-    if bsh_geom.is_none() && LAUNCHER_LIVE.load(Ordering::Relaxed) == 0 {
-        if fs_client != 0 {
-            if berry_handle_close(fs_client) != 0 {
-                trap();
-            }
-            fs_client = 0;
-        }
-        if fs_a_h != 0 {
-            if berry_handle_close(fs_a_h) != 0 {
-                trap();
-            }
-            // 关后置 0：app 批仍会把 fs_a_h 传进 app_launch——陈旧非零值
-            // 会绕过其 `fs_a == 0` 守卫，在已关（或更糟：槽位被复用的错
-            // 对象）句柄上 duplicate（对抗审查 minor：无 bsh+fs app 拓扑
-            // v1 无 recipe，潜伏面堵死）。
-            fs_a_h = 0;
-        }
+    // 门取代；bsh spawn 成败均在其后收尾）。
+    if bsh_geom.is_none() {
+        release_boot_fs(fs_client, fs_a_h);
+        fs_client = 0;
+        // app 批只能使用仍在表中的常驻源，不能沿用刚关掉的值。
+        fs_a_h = FS_A.load(Ordering::Relaxed);
     }
     if blk_cli != 0 {
         if berry_handle_close(blk_cli) != 0 {
@@ -3110,7 +3138,6 @@ fn run_rootfs_child(console: Handle) {
             // Err 三路（首窗读/elf_head/几何前置）全在 env send 前——
             // rootfs_dup/fs_client/netd_dup/input_dup 均未被 take，显式回
             // 收防表槽泄漏（Ok 路径已被 take，关旧值必 -EBADF，勿在此关）。
-            // fs_a_h 不在此关（走查尾兜底已被 bsh_geom 门挡，留表 = 有界 1 槽）。
             if berry_handle_close(rootfs_dup) != 0 {
                 trap();
             }
@@ -3136,16 +3163,9 @@ fn run_rootfs_child(console: Handle) {
             // 只剩回退到共享端的进程：登记成功的进程在私有端点上收自己的
             // 应答，bsh 的 EVS 自验也走它的私有端点），不随 bsh 关闭。fs_client/fs_a_h 的旧「置 0 收尾」
             // 随 §1.2 迁居成为死写（本块即函数末语）——删。
-            // GUI-8 段②：GUI 形（LAUNCHER_LIVE≠0）fs_a_h 让位 FS_A 常驻
-            // 别名（NET_A 先例——app 域 serve fs 授能 + 监督重启源，不随
-            // bsh 关）；rootfs 形照旧关。
-            if fs_a_h != 0
-                && LAUNCHER_LIVE.load(Ordering::Relaxed) == 0
-                && berry_handle_close(fs_a_h) != 0
-            {
-                trap();
-            }
         }
+        // 成败均只关未交给 FS_A 的本地原柄。别名不是 dup，由稳态收割一次。
+        release_boot_fs(0, fs_a_h);
     }
     // X-6 观测行（boot 尾点）：走查 + app 批毕——尾窗（simbattery/vprobe/
     // app 批拉页）至此收口。恰 {hello, hexyl, 尾} 三点对齐 bench 冻结词形
@@ -9523,7 +9543,7 @@ fn app_reap_tail(console: Handle, t: AppSpawnTail, killed: bool, detail: bool) -
 /// Err）原样归还不动**（本函数只 close 自建端：wm cli 面（自留 dup/交接
 /// 端）/app 对两端/input dup——wm srv 端收口归 attach RPC；调用方局部
 /// 零收尾义务两形同口不变）；返回 true = 装配成立（LAUNCHER_CHILD/
-/// APP_SVC/LAUNCHER_LIVE/LAUNCHER_WM 面已落值）。
+/// APP_SVC/LAUNCHER_WM 面已落值）。
 /// 三源：wm = per-app `channel_pair()` + attach（K1 §1.3 换轨——监督重
 /// 启共用本函数 = 每次装配自获新通道，WMD_CLI_DUP 常驻源依赖解除；自留
 /// cli dup 落 LAUNCHER_WMCLI 供死亡面 DETACH）+ app 对 = `channel_pair()`
@@ -9697,7 +9717,6 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
             // SAFETY: svcmgr 单线程独占（boot arm / 稳态 loop 不交叠——
             // PS_TAB 同纪律）。
             unsafe { LAUNCHER_CHILD = Some(child); }
-            LAUNCHER_LIVE.store(1, Ordering::Relaxed);
             true
         }
         Err(()) => {
@@ -10237,7 +10256,6 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
 /// reap（TERMINATED 已落 → 内部 wait 瞬回）→ ps_exit 账本收口 → eco 行
 /// loud（**非 smoke 标记**——崩溃本是异常面，十段对拍不承crash行）→
 /// APP_SVC 收口（对端已死，serve 面撤；已 close 值不可复用 → swap 清零）→
-/// LAUNCHER_LIVE 落 0（bsh/fs 已在早前路径定局，此标志只作相真值）→
 /// per-app wm 通道注销（K1：DETACH 回收 wmd apps 槽）→ **一次重启帽**
 /// （LAUNCHER_RESTARTED swap 惯取——帽后再生崩溃 = 终报不再试、打一行
 /// `eco: launcher restart cap exhausted`：循环
@@ -10275,7 +10293,6 @@ fn launcher_supervise(console: Handle) {
     if old != 0 && berry_handle_close(old) != 0 {
         trap();
     }
-    LAUNCHER_LIVE.store(0, Ordering::Relaxed);
     // init 窗随死亡收口（[5]）：此后队列里的在途 fs 应答 = 死者孤儿，
     // drain_stale 吃它们正是本义（窗已无保护对象）。
     LAUNCHER_INIT_UNTIL.store(0, Ordering::Relaxed);
