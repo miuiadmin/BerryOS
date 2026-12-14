@@ -1,3 +1,14 @@
+.set TLS_SEED, 0x544c5301
+# The same object is linked twice. The kernel keeps only the plain pin;
+# the user ELF keeps only the TLS sections. Both RX images end in this word.
+.section .usrprog.pin, "a", @progbits
+    .quad TLS_SEED
+.section .tdata.probe, "awT", @progbits
+    .balign 8
+    .quad TLS_SEED
+.section .tbss.probe, "awT", @nobits
+    .balign 8
+    .zero 8
 .section .usrprog, "ax"
 .globl user_prog_start
 user_prog_start:
@@ -79,6 +90,25 @@ user_prog_start:
     repe cmpsb
     jne 2f
     probe_sysv_call 2f           # EFI only; first stack write is the CALL
+    # EFI only: Variant II, two 8-byte words immediately before the TCB.
+    cmpq $0x202010, %fs:0
+    jne 2f
+    cmpq $TLS_SEED, %fs:-16
+    jne 2f
+    cmpq $0, %fs:-8
+    jne 2f
+    incq %fs:-16
+    movq %rbx, %fs:-8
+    movq $3, %rax                # same non-mutating console query, not a ping
+    syscall
+    testq %rax, %rax
+    jne 2f
+    cmpq $0x202010, %fs:0
+    jne 2f
+    cmpq $(TLS_SEED+1), %fs:-16
+    jne 2f
+    cmpq $128, %fs:-8
+    jne 2f
     subq $48, %rsp               # stack within the owned user leaf
     movq %rsp, %rbp
     movb $0, 32(%rbp)           # previous delimiter was CR
@@ -202,6 +232,7 @@ user_prog_start:
 .Lstack_ok:
     .ascii "x86 entry registers and stack ok\n"
     .ascii "x86 sysv amd64 call ok\n"
+    .ascii "x86 static TLS ok\n"
 .Lstack_ok_end:
 .Lprompt:
     .ascii "x86-probe> "

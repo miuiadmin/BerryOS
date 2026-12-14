@@ -2159,6 +2159,7 @@ test-host: check-contributor-links
     python3 tools/rootfs_variant.py --selftest
     python3 tools/board_check.py --selftest && python3 tools/board_check.py --all
     python3 tools/release_lock.py --selftest
+    python3 tools/board_check.py tools/boards/qcom-sdm660-r11s.toml --product-manifest products/qcom-sdm660-r11s-phone/product.toml --local-inputs products/qcom-sdm660-r11s-phone/local-inputs.toml
     # 宿主门 hostgate（2026-12-05；仓里 tools/hostgate*.py 是源，常驻件部署在
     # 仓外、各会话的重活入口都指着它）：纯逻辑面全平台跑，实机腿（起停、守一步、
     # 处置演练、传令兵、部署）只在 darwin 上跑——CI 的 linux 上自动跳过。
@@ -2898,6 +2899,46 @@ image-x86-kernel-probe: build-x86
         --put "{{X86_KERNEL}}:/KERNEL.ELF" \
         --put "$stage/ROOTFS.CPI:/ROOTFS.CPI"
     mv "$stage/berryos-x86-kernel-probe.img" out/berryos-x86-kernel-probe.img
+
+# Experimental standalone x86_64 CPL3 mini shell, separate from the diagnostic and full bsh.
+image-x86-shell: docs-guard
+    #!/bin/sh
+    set -eu
+    mkdir -p out
+    target="$PWD/out/x86-mini-target"
+    stage=$(mktemp -d out/.x86-mini.XXXXXXXX)
+    trap 'rm -rf "$stage"' EXIT
+    host=$(rustc -vV | sed -n 's/^host: //p')
+    lld="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
+    rustc --edition=2021 --target=x86_64-unknown-none --crate-type=lib --emit=obj \
+        -Copt-level=z -Cpanic=abort -Crelocation-model=static -Ccode-model=small \
+        arch/x86_64/src/mini_shell.rs -o "$stage/mini.o"
+    "$lld" -flavor ld -m elf_x86_64 -static --gc-sections --orphan-handling=error \
+        -T arch/x86_64/link-mini.ld -z max-page-size=4096 -o "$stage/mini.elf" "$stage/mini.o"
+    for app in echo upper; do
+        rustc --edition=2021 --target=x86_64-unknown-none --crate-type=lib --emit=obj \
+            -Copt-level=z -Cpanic=abort -Crelocation-model=static -Ccode-model=small \
+            --cfg "$app" arch/x86_64/src/mini_util.rs -o "$stage/$app.o"
+        "$lld" -flavor ld -m elf_x86_64 -static --gc-sections --orphan-handling=error \
+            -T arch/x86_64/link-mini.ld -z max-page-size=4096 -o "$stage/$app.elf" "$stage/$app.o"
+    done
+    export BERRY_X86_ECHO_ELF="$PWD/$stage/echo.elf"
+    export BERRY_X86_UPPER_ELF="$PWD/$stage/upper.elf"
+    export BERRY_X86_SHELL_ELF="$PWD/$stage/mini.elf"
+    (cd arch/x86_64 && CARGO_TARGET_DIR="$target" cargo build --locked --offline \
+        --release --features mini-shell --target x86_64-unknown-none)
+    CARGO_TARGET_DIR="$target" cargo rustc --locked --offline --release -p berrydump \
+        --manifest-path bootloader/berrydump/Cargo.toml --target x86_64-unknown-uefi \
+        --features x86-handoff --bin berrydump-x86 -- -C link-arg=/timestamp:0
+    printf 'BerryOS x86_64 experimental mini shell\nRead-only initramfs. Use help or ls.\n' > "$stage/issue"
+    python3 tools/mkcpio.py "$stage/ROOTFS.CPI" "bin/mini=$stage/mini.elf" \
+        "bin/echo=$stage/echo.elf" "bin/upper=$stage/upper.elf" \
+        "etc/issue=$stage/issue" "etc/version=user/berry-libc/uname-release.txt"
+    CARGO_TARGET_DIR="$target" cargo run --locked --offline --release --target "$host" \
+        --manifest-path tools/mkimage/Cargo.toml --example x86_shell -- \
+        "$target/x86_64-unknown-uefi/release/berrydump-x86.efi" \
+        "$target/x86_64-unknown-none/release/berry-x86" "$stage/ROOTFS.CPI" "$stage/mini.img"
+    mv "$stage/mini.img" out/berryos-x86_64-shell-preview.img
 
 # S-2b 副核参与冒烟——十一相（`docs/SMP-S2实施设计草案-v1.0.md` §5.1 起源双相，
 # 相 3-8 = S-3b/S-4/S-5b/S-5c 逐相增扩，相 9-10 = 九刀遗漏审计清偿增扩，相 11 =

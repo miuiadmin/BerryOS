@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Cold boot one mini-shell image twice: SATA/GOP with no COM1, then USB/serial."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import runpy
+import secrets
+import shutil
+import subprocess
+import tempfile
+import time
+
+from image_arch import efi_machine, elf_machine
+from imgledger import fat_files
+from mkapp import _cpio_entries_typed
+
+ROOT = Path(__file__).resolve().parents[1]
+qmp = runpy.run_path(str(ROOT / 'tools/smoke-berrydump-x86.py'))['qmp_session']
+
+
+def check_disk(image, record=None):
+    # Separate from the product verifier, which must still require /bin/bsh.
+    path = '/EFI/BOOT/BOOTX64.EFI'
+    parts = fat_files(image, (path, '/KERNEL.ELF', '/ROOTFS.CPI'))
+    efi_machine(parts[path], 0x8664, path)
+    elf_machine(parts['/KERNEL.ELF'], 62, 'kernel')
+    entries = _cpio_entries_typed(parts['/ROOTFS.CPI'])
+    if record is not None:
+        commit = record['commit']
+        if not re.fullmatch(r'[0-9a-f]{40}', commit):
+            raise ValueError('malformed build commit')
+        expected = {
+            b'.berryver': f"{commit[:12]}|level 1|v{record['version']}".encode('ascii'),
+            b'etc/version': (record['version'] + '\n').encode('ascii'),
+        }
+        for name, body in expected.items():
+            values = [(mode, data) for path, mode, data in entries if path == name]
+            if len(values) != 1 or values[0][0] & 0o170000 != 0o100000 or values[0][1] != body:
+                raise ValueError(f'{name!r}: version differs from the release record')
+    for name in (b'bin/mini', b'bin/echo', b'bin/upper'):
+        programs = [(mode,data) for path, mode, data in entries if path == name]
+        if len(programs) != 1 or programs[0][0] & 0o170000 != 0o100000 or not programs[0][0] & 0o111:
+            raise ValueError(f'expected one executable {name!r}')
+        elf_machine(programs[0][1], 62, name.decode())
+
+
+def pixels(path, lines):
+    # Check every pixel of the expected text rows, including inter-glyph spacing.
+    magic, size, limit, data = path.read_bytes().split(b'\n', 3)
+    width, height = map(int, size.split())
+    if magic != b'P6' or limit != b'255' or len(data) != width * height * 3:
+        raise ValueError('bad QMP screenshot')
+    src = (ROOT / 'user/berry-fbcon/src/font_data.rs').read_text()
+    font = [bytes(int(v, 16) for v in re.findall(r'0x[0-9A-Fa-f]{2}', row))
+            for row in re.findall(r'^    /\*.*?\*/ \[(.*?)\],$', src, re.M)]
+    if len(font) != 95:
+        raise ValueError('unexpected font')
+    for i, line in enumerate(lines):
+        for y in range(16):
+            start = (16*i+y)*width*3
+            want = b''.join((b'\xff' if font[ord(c)-32][y] & (128 >> x) else b'\0') * 3
+                            for c in line.ljust(width//8) for x in range(8))
+            if data[start:start+len(want)] != want:
+                return False
+    return True
+
+
+def send(sock, text):
+    def keys(request):
+        for c in text + '\n':
+            name = {' ': 'spc', '\n': 'ret', '/': 'slash', '\b': 'backspace', '-': 'minus'}.get(c, c)
+            request('input-send-event', {'events': [
+                {'type': 'key', 'data': {'down': down, 'key': {'type': 'qcode', 'data': name}}}
+                for down in (True, False)]})
+            time.sleep(.035)
+    qmp(sock, keys)
+
+
+def boot(args, window, damaged=False, container=None):
+    with tempfile.TemporaryDirectory(prefix='mini-', dir='/tmp') as td:
+        tmp = Path(td)
+        sock = tmp / 'qmp'
+        nvram = tmp / 'vars.fd'
+        shutil.copyfile(args.vars, nvram)
+        image = args.image
+        fmt = 'raw'
+        if container:
+            fmt = container
+            image = tmp / ('guest.' + fmt)
+            subprocess.run(['qemu-img', 'convert', '-f', 'raw', '-O', fmt, args.image, image], check=True)
+            subprocess.run(['qemu-img', 'check', '-q', image], check=True)
+            subprocess.run(['qemu-img', 'compare', '-f', 'raw', '-F', fmt, args.image, image], check=True)
+        log = args.output / ('window.log' if window else 'serial.log')
+        if damaged:
+            # Alter only the archived executable, not the kernel's reference.
+            # Our deterministic GPT writer lays the archive in consecutive clusters.
+            raw = args.image.read_bytes()
+            archive = fat_files(args.image, ('/ROOTFS.CPI',))['/ROOTFS.CPI']
+            upper, = [d for n, _, d in _cpio_entries_typed(archive) if n == b'bin/upper']
+            if raw.count(archive) != 1 or archive.count(upper) != 1:
+                raise ValueError('no unique contiguous program')
+            at = raw.index(archive) + archive.index(upper) + len(upper) - 1
+            image = tmp / 'changed.img'
+            image.write_bytes(raw[:at] + bytes([raw[at] ^ 1]) + raw[at+1:])
+            check_disk(image)  # PE/ELF machine types alone must not suffice.
+            log = args.output / 'changed.log'
+        cmd = ['qemu-system-x86_64', '-machine', 'q35', '-accel', 'tcg', '-m', '256',
+               '-display', 'none', '-monitor', 'none', '-nic', 'none', '-no-reboot',
+               '-drive', f'if=pflash,format=raw,readonly=on,file={str(args.code.resolve()).replace(",", ",,")}',
+               '-drive', f'if=pflash,format=raw,file={nvram}',
+               '-drive', f'if=none,format={fmt},snapshot=on,id=os,file={str(image.resolve()).replace(",", ",,")}']
+        if window:
+            cmd += ['-serial', 'none', '-device', 'ide-hd,drive=os,bus=ide.0,bootindex=0',
+                    '-qmp', f'unix:{sock},server=on,wait=off']
+        else:
+            cmd += ['-vga', 'none', '-serial', 'stdio', '-device', 'qemu-xhci',
+                    '-device', 'usb-storage,drive=os,bootindex=0']
+        token = secrets.token_hex(5)
+        version = (ROOT / 'user/berry-libc/uname-release.txt').read_text().strip()
+        with log.open('xb') as out, subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL if window else subprocess.PIPE) as vm:
+            def wait_for(predicate, what, seconds=15):
+                end = time.monotonic() + seconds
+                while time.monotonic() < end:
+                    if vm.poll() is not None:
+                        raise RuntimeError(f'guest stopped: {log}')
+                    if predicate():
+                        return
+                    time.sleep(.2)
+                raise TimeoutError(f'{what}: {log}')
+
+            def screen(name, lines):
+                if not sock.exists():
+                    return False
+                path = args.output / name
+                qmp(sock, lambda request: request('screendump', {'filename': str(path.resolve())}))
+                return pixels(path, lines)
+
+            try:
+                if window:
+                    boot_lines = ['BerryOS x86 EFI console', '', 'BerryOS x86_64 | mini shell | type help', 'mini> ']
+                    wait_for(lambda: screen('boot.ppm', boot_lines), 'window boot', 90)
+                    send(sock, 'clear')
+                    send(sock, 'uname')
+                    send(sock, 'ls')
+                    send(sock, 'cat /etc/version')
+                    send(sock, 'echo ' + token + 'x\b')
+                    send(sock, 'upper hello-' + token)
+                    send(sock, 'status')
+                    lines = ['mini> uname', 'BerryOS x86_64', 'mini> ls', '/.berryver', '/bin/echo', '/bin/mini', '/bin/upper',
+                             '/etc/issue', '/etc/version', 'mini> cat /etc/version', version,
+                             'mini> echo ' + token, token, 'mini> upper hello-' + token,
+                             'HELLO-' + token.upper(), 'mini> status', '0', 'mini> ']
+                    wait_for(lambda: screen('shell.ppm', lines), 'keyboard pixel comparison')
+                    # Fill the entire screen with short ls calls, then require
+                    # a fresh challenge on the last rows without clearing it.
+                    rows = int((args.output / 'shell.ppm').read_bytes().split(b'\n', 2)[1].split()[1]) // 16
+                    history = lines[:-1]
+                    for _ in range(rows // 7 + 2):
+                        send(sock, 'ls')
+                        history.extend(lines[2:9])
+                    tail = secrets.token_hex(4)
+                    send(sock, 'echo ' + tail)
+                    history.extend(['mini> echo ' + tail, tail, 'mini> '])
+                    wait_for(lambda: screen('scroll.ppm', history[-rows:]), 'scroll and new prompt', 30)
+                    print('PASS SATA/GOP/PS2, serial disabled, pixel-verified token:', token)
+                else:
+                    wait_for(lambda: log.read_bytes().endswith(b'mini> '), 'serial boot', 90)
+                    if b'X86 EFI user pages RX+RW-NX ok' not in log.read_bytes():
+                        raise ValueError('missing page receipt')
+                    cases = [('cat /etc/issue', 'Read-only initramfs. Use help or ls.'),
+                                            ('cat /bin/mini', 'cat: not a text file'),
+                                            ('cat /missing', 'cat: no such file'),
+                                            ('x'*129, 'line too long'), ('upper', 'usage: upper TEXT'), ('status','2'),
+                                            ('/bin/upper abc'+token, 'ABC'+token.upper()), ('status','0'),
+                                            ('/bin/echo '+token, token), ('pwd','/')]
+                    if damaged:
+                        cases = [('upper ' + token, 'program missing or invalid'), ('status','127'),
+                                 ('echo '+token,token), ('status','0')]
+                    else:
+                        # Full 128-byte line, alternating children and exit codes.
+                        cases += [('echo ' + 'a'*123, 'a'*123)]
+                        for _ in range(8):
+                            value = secrets.token_hex(4)
+                            cases.extend([('upper '+value,value.upper()), ('echo '+value,value)])
+                    for command, result in cases:
+                        start = log.stat().st_size
+                        for b in (command+'\r').encode('ascii'):
+                            vm.stdin.write(bytes([b]))
+                            vm.stdin.flush()
+                            time.sleep(.01)
+                        expected = b'\n' + result.encode('ascii') + b'\nmini> '
+                        wait_for(lambda: log.read_bytes()[start:].endswith(expected), command)
+                    vm.stdin.write(b'exit\r')
+                    vm.stdin.flush()
+                    wait_for(lambda: b'X86 EFI mini shell exited' in log.read_bytes(), 'exit')
+                    print('PASS USB/serial, no VGA, modified archive:' , damaged, 'token:', token)
+                return {'format': fmt, 'transport': 'sata' if window else 'usb',
+                        'input': 'ps2' if window else 'serial', 'token': token,
+                        'modified_copy': damaged}
+            finally:
+                if vm.poll() is None:
+                    vm.terminate()
+                    try:
+                        vm.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        vm.kill()
+                        vm.wait()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('image', type=Path)
+    parser.add_argument('--containers', action='store_true', help='also boot temporary VMDK and VDI copies under QEMU')
+    for key in ('code', 'vars', 'output'):
+        parser.add_argument('--' + key, required=True, type=Path)
+    parser.add_argument('--release-record', type=Path,
+                        help='require clean on-disk version and commit from image-build-record.py')
+    args = parser.parse_args()
+    record = json.loads(args.release_record.read_text()) if args.release_record else None
+    digest = hashlib.sha256(args.image.read_bytes()).hexdigest()
+    check_disk(args.image, record)
+    args.output.mkdir(parents=True, exist_ok=False)
+    root = args.output
+    results = []
+    for mode, damaged in ((True, False), (False, False), (False, True)):
+        results.append(boot(args, mode, damaged))
+        if hashlib.sha256(args.image.read_bytes()).hexdigest() != digest:
+            raise ValueError('disk modified')
+    if args.containers:
+        for kind in ('vmdk', 'vdi'):
+            args.output = root / kind
+            args.output.mkdir()
+            print('QEMU with', kind)
+            results.append(boot(args, True, container=kind))
+        if hashlib.sha256(args.image.read_bytes()).hexdigest() != digest:
+            raise ValueError('disk modified')
+    receipt = {'schema': 1, 'arch': 'x86_64', 'variant': 'mini-shell-preview',
+               'image_sha256': digest, 'build': record, 'qemu_boots': results,
+               'evidence': {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+                            for p in sorted(root.rglob('*')) if p.is_file()}}
+    (root / 'x86-shell-receipt.json').write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n')
+    print('unchanged raw SHA256:', digest)
