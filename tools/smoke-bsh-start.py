@@ -96,8 +96,8 @@ def verify(directory, commit, pin):
         for key in ("run", "elf", "kernel", "efi", "disk"):
             if not isinstance(r[key], str) or not re.fullmatch(r"[0-9a-f]{64}", r[key]):
                 raise ValueError(f"{case}: bad {key}")
-        if (r["executed"] != expected_pcs(case, r["symbols"])
-                or any(type(pc) is not int for pc in r["executed"])):
+        if (any(type(pc) is not int for pc in r["executed"])
+                or not trace_runs_match(r["executed"], expected_pcs(case, r["symbols"]))):
             raise ValueError(f"{case}: wrong executed path")
         cases[case] = r
     plain, bad, none, output = cases.values()
@@ -118,29 +118,55 @@ def drive(path):
     return str(path.absolute()).replace(",", ",,")
 
 
-def trace_pcs(raw):
-    """Guest execution points from complete QEMU `-d exec` lines only.
+def trace_lines(raw):
+    """Complete QEMU `-d exec` lines only: a line truncated when QEMU is
+    signalled mid-write never parses. Consecutive repeats are kept: real
+    executions repeat traced functions back to back."""
+    pcs = []
+    for line in raw.split(b"\n"):
+        line = line.strip()
+        if not line.startswith(b"Trace ") or not line.endswith(b"]"):
+            continue
+        found = re.search(rb"\[[^/\n]+/([a-fA-F0-9]+)/", line)
+        if found is not None:
+            pcs.append(int(found.group(1), 16))
+    return pcs
 
-    Two artifacts must not reach the path checks:
-    - A TB entered right after the kernel reloads CR3 can take an internally
-      resolved fault (MMU walk, no kernel or serial effect) and be re-entered,
-      logging the same Trace line twice. The byte-exact transcript already
-      proves the real execution count, so adjacent duplicates are collapsed.
-    - A line truncated when QEMU is signalled mid-write must not parse.
+
+def trace_runs(pcs):
+    """Run-length view: one entry per maximal run of the same PC."""
+    runs = []
+    for pc in pcs:
+        if runs and runs[-1][0] == pc:
+            runs[-1][1] += 1
+        else:
+            runs.append([pc, 1])
+    return runs
+
+
+def trace_pcs(raw):
+    """trace_lines with adjacent duplicates collapsed.
+
+    QEMU can log one guest execution twice when a TB is re-entered after
+    an internally resolved fault (no kernel or serial effect). The
+    byte-exact transcript proves the real execution count, and the input
+    family checkers are repeat-count agnostic, so artifacts collapse here.
     """
     pcs = []
-    for line in raw.split(b'\n'):
-        line = line.strip()
-        if not line.startswith(b'Trace ') or not line.endswith(b']'):
-            continue
-        found = re.search(rb'\[[^/\n]+/([a-fA-F0-9]+)/', line)
-        if found is None:
-            continue
-        pc = int(found.group(1), 16)
-        if pcs and pcs[-1] == pc:
-            continue
-        pcs.append(pc)
+    for pc in trace_lines(raw):
+        if not pcs or pcs[-1] != pc:
+            pcs.append(pc)
     return pcs
+
+
+def trace_runs_match(events, target):
+    """True when both have the same run sequence and every observed run is at
+    least as long as expected. Extra repeats cover the QEMU re-entry artifact;
+    shorter runs are real regressions and stay red."""
+    observed, expected = trace_runs(events), trace_runs(target)
+    return len(observed) == len(expected) and all(
+        o[0] == e[0] and o[1] >= e[1] for o, e in zip(observed, expected)
+    )
 
 
 def boot(disk, code, variables, log, expected, addresses, record):
@@ -183,9 +209,9 @@ def boot(disk, code, variables, log, expected, addresses, record):
                         vm.kill()
                         vm.wait()
 
-        events = trace_pcs(trace.read_bytes())
+        events = trace_lines(trace.read_bytes())
         target = expected_pcs(log.stem, addresses)
-        if events != target:
+        if not trace_runs_match(events, target):
             raise RuntimeError(f"unexpected executed entry PCs: {events}, expected {target}")
         record.update(symbols=addresses, executed=events, log=digest(read_record(log)))
         with log.with_suffix(".json").open("x", encoding="utf-8") as out:

@@ -180,5 +180,31 @@ class TraceLines(unittest.TestCase):
         self.assertEqual(gate.trace_pcs(raw), [0x210040, 0x210030])
 
 
+
+class StartRuns(unittest.TestCase):
+    start = runpy.run_path(str(SCRIPT.with_name('smoke-bsh-start.py')))
+    CORE = [0x210000, 0x210010, 0x210020, 0x210030]
+    CHANNEL = [0x210040, 0x210050, 0x210060]
+
+    def test_artifact_double_is_tolerated_real_double_required(self):
+        target = self.CORE
+        events = [self.CORE[0]] * 2 + self.CORE[1:]
+        self.assertTrue(gate.trace_runs_match(events, target))
+        stdio = [self.CORE[0], self.CHANNEL[0], self.CHANNEL[1], self.CHANNEL[1],
+                 self.CORE[1], self.CORE[2], self.CHANNEL[2], self.CHANNEL[2], self.CORE[3]]
+        self.assertTrue(gate.trace_runs_match(stdio, stdio))
+        self.assertTrue(gate.trace_runs_match([stdio[0]]*3 + stdio[1:], stdio))
+        for bad in (stdio[:-1] + [self.CORE[2]], stdio[:2] + [self.CHANNEL[2]] + stdio[3:],
+                    stdio + [self.CORE[0]], stdio[:-1], stdio[1:],
+                    [stdio[0], self.CORE[0], self.CHANNEL[0]] + stdio[3:]):
+            self.assertFalse(gate.trace_runs_match(bad, stdio))
+
+    def test_raw_lines_keep_real_repeats(self):
+        line = self.start['trace_lines']
+        mk = lambda pc: f'Trace 0: 0x7001 [00000000/{pc:016x}/a/ff0] \n'.encode()
+        raw = mk(0x210000)*2 + mk(0x210010) + b'Trace 0: 0x7001 [00000000/0000000000210' + mk(0x210030)
+        self.assertEqual(line(raw), [0x210000, 0x210000, 0x210010, 0x210030])
+
+
 if __name__ == '__main__':
     unittest.main()

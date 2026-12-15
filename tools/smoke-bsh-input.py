@@ -18,6 +18,7 @@ from pathlib import Path
 start = runpy.run_path(str(Path(__file__).with_name('smoke-bsh-start.py')))
 # Single source: QEMU `-d exec` line parsing lives in smoke-bsh-start.py.
 trace_pcs = start['trace_pcs']
+trace_runs_match = start['trace_runs_match']
 digest, drive, read_record = (start[k] for k in ('digest', 'drive', 'read_record'))
 SCHEMA = 'berry.bsh-input.v1'
 LOG, RECORD = 'bsh-input.log', 'bsh-input.json'
