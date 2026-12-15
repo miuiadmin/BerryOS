@@ -244,7 +244,7 @@ global_asm!(
     ".balign 4096",
     ".globl efi_gop_pd",
     "efi_gop_pd:",
-    "    .zero 4096",
+    "    .zero 8192",
     ".globl efi_user_pt",
     "efi_user_pt:",
     "    .zero 4096",
@@ -264,7 +264,13 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
         (core::ptr::read_volatile(&raw const EFI_PROBE_DATA),
          core::ptr::read_volatile(&raw const EFI_PROBE_BSS))
     };
-    let window = efi_window::Window::decode(fb, geometry);
+    let window = efi_window::Window::decode(fb, geometry).filter(|window| {
+        use core::arch::x86_64::__cpuid;
+        let bits = if __cpuid(0x8000_0000).eax >= 0x8000_0008 {
+            __cpuid(0x8000_0008).eax as u8
+        } else { 32 };
+        window.fits(bits)
+    });
     if data == 0x4245_5252_5945_4649 && bss == 0 && unsafe { efi_own_cpu_tables(window) } {
         serial_puts(b"X86 EFI kernel tables ok\n");
         serial_puts(b"BERRY x86 EFI kernel ok\n");
@@ -331,7 +337,7 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
 unsafe fn efi_own_cpu_tables(window: Option<efi_window::Window>) -> bool {
     extern "C" {
         fn berry_x86_efi_reload_segments();
-        static mut efi_gop_pd: [u64; 512];
+        static mut efi_gop_pd: [u64; 1024];
     }
     let mut cr4: u64;
     asm!("mov %cr4, {}", out(reg) cr4, options(att_syntax, nostack));
