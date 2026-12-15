@@ -1,12 +1,13 @@
-# Shell 设计（bsh 与命令行生态）（v1.3）
+# Shell 设计（bsh 与命令行生态）（v1.4）
 
 Type: standard
 Status: current
-Updated: 2026-12-09
-Version: 1.3.1
+Updated: 2026-12-15
+Version: 1.4.0
 
 > 回答三件事：**用什么 shell、配哪些命令、管道怎么实现**。
 > 本标准规定现行生效的 `bsh` 命令行、内建命令与管道契约；终端优先（CLI-First）全栈闭环演进目标（用户态伪终端 `ptyd / consoled / berry-vt / bmux`、`ProcessArgs v2` 全双工流式继承与 `/svc` 服务发现、`bsh` 3.0 词法/AST 脚本与 `Job + SuspendToken` 作业控制、`sandbox` 能力裁剪及 `bed / less / btop / lscap / btrace / bdbg` 完整工具链）分别见 [pty 总体设计](../.agents/plans/pty/design.md)、[bsh 总体设计](../.agents/plans/bsh/design.md) 与 [cli-suite 总体设计](../.agents/plans/cli-suite/design.md)。
+> **v1.4.0 修订（2026-12-15）**：§2.3 新增 `test` 和 `[` 条件内建，补录已有 `boot-events`；按 §4 属 MINOR。原文件路径保留供既有引用。
 > **v1.3.1 修订（2026-12-09）**：增补 §2.5「无头服务器管理终端契约」，明确 `server-headless` 下串口管理通道（`mgmt:serial`）与网络管理通道（`mgmt:net`）分离声明、`berryctl` 与 `ps` 迁向 `/svc` 服务发现与 `--json` 机读输出，以及不以 GUI 或 `berry-launcher` 存在为前提的跨形态边界。
 > **v1.0.1 修订（2026-11-18）**：升格 Curia `Type: standard`；补齐第 21 内建 `export` 与 `processargs v1.1` 环境变量传递现状，明确 v1/v2 外部命令缓冲执行与 `gift` 传递的适用边界，并将 3.0 全栈终端演进统一锚定至对应模块总体设计。
 > **v1.1.0 修订（2026-11-19）**：作业控制 v2 过渡面入册——行尾 `&` 后台单段外部命令与第 22、23 内建 `jobs`/`kill`；`$!`、退出收杀与 Ctrl-C 的范围见 §2.2，过渡面边界见 §5。
@@ -83,11 +84,19 @@ bsh> cat a.txt | grep boot
 - **前台等待与收杀**：交互态前台命令分两期等待——收集期活动帽与续等期绝对帽各 30 秒，任何事件刷新活动帽、续等期不刷新；两期帽尽子进程仍活、或回收前置等待帽尽，即 `terminate(129)` 加 1 秒有界收割（孤儿与整组句柄不再留表），状态码 1 并打 `reap failed (killed)` 行；收割仍失败是句柄留存的有界泄漏（`reap failed (leak)` 行）。非交互路（启动自验与脚本）是 10 秒活动帽加盲回收，收杀同形。
 - **Ctrl-C 杀链**：交互态前台等待期全程盯 `stdin`——收到 `0x03` 即回显 `^C` 并对持有的子进程句柄直调 `process_terminate(130)`（`128 + SIGINT` 惯例码），`$?` 为 130，管道是全段同杀（`$?` 取末段退出码——末段被 Ctrl-C 所杀时为 130，末段已自退、只剩早段被杀时仍是末段自退码）。前台期其余按键进入 `TYPEAHEAD` 缓冲不丢键；后台作业不进前台 kill 集。提示符下的 Ctrl-C 只作废当前行（回显 `^C`、重显提示符、草稿不入历史），不改 `$?`。四个边界例外见 §5。
 
-### 2.3 内建命令（27 件现役单源）
+### 2.3 内建命令（30 个入口，含别名）
 
-改 shell 自身进程状态的命令必须是内建；名单由 `const BUILTINS` 单源维护（`type` 身份查询、`HELP_LINES` 互钉自检、后台与管道段的内建拒形、`Tab` 补全候选同表消费），现役共 27 件：`help`、`exit`、`env`、`export`、`echo`、`run`、`cat`、`ls`、`mkdir`、`rm`、`cd`、`pwd`、`inputpoll`、`clear`、`uname`、`uptime`、`sleep`、`type`、`history`、`dmesg`、`unset`、`jobs`、`kill`、`free`、`ps`、`source`、`.`。非内建裸命令名自动按 `bin/<name>` 查 `rootfs` 派发并透传参数与导出环境变量集，含 `/` 的词不派发。
+改 shell 自身进程状态的命令必须是内建；名单由 `const BUILTINS` 单源维护（`type` 身份查询、`HELP_LINES` 互钉自检、后台与管道段的内建拒形、`Tab` 补全候选同表消费），现役共 30 个入口：`help`、`exit`、`env`、`export`、`echo`、`run`、`cat`、`ls`、`mkdir`、`rm`、`cd`、`pwd`、`inputpoll`、`clear`、`uname`、`uptime`、`sleep`、`type`、`history`、`dmesg`、`unset`、`jobs`、`kill`、`free`、`ps`、`boot-events`、`source`、`.`、`test`、`[`。非内建裸命令名自动按 `bin/<name>` 查 `rootfs` 派发并透传参数与导出环境变量集，含 `/` 的词不派发。
 
-无参族 `help`、`env`、`pwd`、`inputpoll`、`clear`、`uname`、`uptime`、`dmesg`、`ps`、`free`、`history`、`jobs` 带参一律 usage 2；单参族 `cat`、`ls`、`mkdir`、`rm`、`cd`、`sleep`、`type`、`kill` 取命令名之后的余文；`echo [-n] <text>`（首字段恰为 `-n` 时不换行，引号包住的 `-n` 同样算——字段不携引号出处）、`run <name> [args]` 与 `exit [n]` 见 §2.1 与 §2.2。`help` 的文案走数据面（同 `env`、`history`、`jobs`）：`help > F` 把六行文案落盘，usage 与诊断打屏不进文件。`ps` 是内建，直读内核进程账（`0x84` op=4 单源人读面）；外部 `bin/ps` 的 RPC 拉起账本由 `berryctl ps` 承接，两账本互补。`help` 的六行文案单源是 `HELP_LINES`（行体帽 191 字节，自验与 `BUILTINS` 双向互钉），各命令的用法以它为准。
+无参族 `help`、`env`、`pwd`、`inputpoll`、`clear`、`uname`、`uptime`、`dmesg`、`ps`、`free`、`history`、`jobs` 带参一律 usage 2；单参族 `cat`、`ls`、`mkdir`、`rm`、`cd`、`sleep`、`type`、`kill` 取命令名之后的余文；`echo [-n] <text>`（首字段恰为 `-n` 时不换行，引号包住的 `-n` 同样算——字段不携引号出处）、`run <name> [args]` 与 `exit [n]` 见 §2.1 与 §2.2。`help` 的文案走数据面（同 `env`、`history`、`jobs`）：`help > F` 把七行文案落盘，usage 与诊断打屏不进文件。`ps` 是内建，直读内核进程账（`0x84` op=4 单源人读面）；外部 `bin/ps` 的 RPC 拉起账本由 `berryctl ps` 承接，两账本互补。`help` 的七行文案单源是 `HELP_LINES`（行体帽 191 字节，自验与 `BUILTINS` 双向互钉），各命令的用法以它为准。
+
+#### 2.3.1 跨形态脚本断言
+
+`test EXPR` 与 `[ EXPR ]` 在当前壳执行，后者的 `]` 必须是独立末字段。复用 `berry-lex` 展开后的实参数组，不拼接、不二次求值、不拉起进程，也不申请文件、窗口或设备能力。真返回 0，假返回 1，两者输出为空；参数或运算符错误只报 usage，返回 2，前置 `!` 不反转错误。结果可由 `$?`、裸 `exit`、`&&`、`||` 直接消费。
+
+- 空表达式为假；单字段按非空判真（包括单独的 `!`）。`-n S`、`-z S` 检查非空与空；`A = B`、`A != B` 按完整字符串比较。三字段中间是二元运算符时优先解析二元式，允许 `!` 等字面操作数。
+- `-eq -ne -lt -le -gt -ge` 比较有符号 64 位十进制整数，允许正负号、前导零；空、空白、溢出或其他进制报 2。可在完整表达式前加一层 `!`。复合判断用既有 `&&`、`||`，不引入 `-a`、`-o`、括号或算术求值。
+- 示例：`test -n "$NAME" && [ "$NAME" != reserved ]`；`test -2 -lt 01`。文件谓词不是此子集的一部分；单字段 `test -e` 只检查字面非空，不查文件。`test` 与 `[` 和其他普通内建一样，禁止隐式进入后台或外部管道。
 
 ### 2.4 行编辑与哑终端管道契约
 

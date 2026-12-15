@@ -13,6 +13,7 @@ use berry_lex::{Item, Op};
 /// 行编辑器（C-4）：按键状态机与回显字节拼装——不碰系统调用、不持 stdout、
 /// 不持句柄，候选源经 [`editor::TabSource`] 注入。原是壳的私有模块，第六刀
 /// 整模块原文照搬归 lib，宿主上立测试。
+pub mod condition;
 pub mod editor;
 pub mod boot_events;
 pub mod version;

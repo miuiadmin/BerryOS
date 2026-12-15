@@ -93,7 +93,7 @@
 //! 不进前台 kill 集）；通报时机＝下条命令前（Line 臂 [`job_sweep`]——
 //! bash 哑终端本真行为）。
 //!
-//! 内建 27 件（单源 [`BUILTINS`]，编号沿各刀入表序）：v1 十二件 help / exit /
+//! 内建 30 个入口（含 boot-events 与 test/[）（单源 [`BUILTINS`]，编号沿各刀入表序）：v1 十二件 help / exit /
 //! env / echo / run / cat / ls / mkdir / rm / cd / pwd / inputpoll（GUI-4 段②
 //! input 域 POLL 消费端——探针面，交互态无事件时阻塞到服务端帽；
 //! `--no-selftest` argv 旗 = 子 bsh 跳链直进交互循环——term_selftest 哑终端
@@ -4438,11 +4438,11 @@ const _: () = {
 const BUILTINS: &[&str] = &[
     "help", "exit", "env", "export", "echo", "run", "cat", "ls", "mkdir", "rm", "cd", "pwd",
     "inputpoll", "clear", "uname", "uptime", "sleep", "type", "history", "dmesg", "unset", "jobs",
-    "kill", "free", "ps", "boot-events", "source", ".",
+    "kill", "free", "ps", "boot-events", "source", ".", "test", "[",
 ];
 
-/// help 文案六行（A60 的行体帽 191B——行加尾随换行不超过 console_write 的
-/// 192B 分片；cli_selftest ④ 逐行断言。F210 起六行经数据面一次写出，分片
+/// help 文案七行（A60 的行体帽 191B——行加尾随换行不超过 console_write 的
+/// 192B 分片；cli_selftest ④ 逐行断言。F210 起七行经数据面一次写出，分片
 /// 按整块切，「一行恰一条消息」不再是保证面，帽只是 help 文案的尺寸契约）。
 /// 全栈遗漏清偿刀 4→6：第 1 行补 `echo [-n]`、`run <name> [args]`、路径前导
 /// `/` 与 `..`；第 2 行补 sleep 帽；第 3 行补「管道仅外部命令、内建写
@@ -4451,12 +4451,13 @@ const BUILTINS: &[&str] = &[
 /// 赋值与赋值前缀；第 6 行 `$NAME`/`$?`/`$!` 与 inputpoll 探针语义。与
 /// [`BUILTINS`] 的双向一致性由 cli_selftest ④ 探针执法
 /// （[`help_segments`]/[`help_seg_head`]/[`HELP_SYNTAX_HEADS`]）。
-const HELP_LINES: [&str; 6] = [
+const HELP_LINES: [&str; 7] = [
     "bsh 内建：help | echo [-n] <text> | env | export K=V | run <name> [args] | cat <file>（可带前导 /）| ls | ls <dir> | mkdir <dir> | rm <path> | cd <dir>（可用 .. 与 /）| pwd",
     "…续：| clear | uname | uptime | sleep <s>（0..=60 整秒）| type <name> | history | dmesg | boot-events | unset <name> | free（RAM 面板）| ps（进程账）",
     "……续：| 裸名 = bin/<name> 派发 | jobs | kill %n | cmd &（后台）| A | B（rootfs 管道，段可带参，仅外部命令，内建写 run <名>）| 2> &> < 不支持（usage 2）",
     "……续：| A && B | A || B | A ; B（顺序执行）| A > file | A >> file | # 词首注释至行尾 | 'x' 全字面 | \"x\" 保空格 | exit [n]（n = 0..=255）",
     "……续：| . <file>（POSIX dot）| source <file>（当前上下文装载，同 . <file>）| bsh <file>（脚本执行）| A=1（赋值）| A=1 cmd（只进该命令的环境）",
+    "……续：| test [!] expr | [ [!] expr ]（-n -z = != -eq -ne -lt -le -gt -ge；真 0，假 1，用法 2）",
     "……续：| $NAME（变量展开，未设为空）| $?（上条状态码）| $!（最近后台作业号）| $0（shell 名）| inputpoll（输入探针，交互态无事件时阻塞）",
 ];
 
@@ -4599,6 +4600,13 @@ fn render_cmd_items(
         "help" => {
             writeln!(out, "usage: help").unwrap();
             (Vec::new(), 2)
+        }
+        "test" | "[" => {
+            let code = bsh::condition::status(args, h.name == "[");
+            if code == 2 {
+                writeln!(out, "usage: test [!] expr | [ [!] expr ]").unwrap();
+            }
+            (Vec::new(), code)
         }
         "exit" => exit_arm(rest, status, out),
         "env" if !has => (env_list(vars, xenv), 0),
@@ -6636,10 +6644,19 @@ fn cli_selftest() {
     if render("type", &mut out).1 != 2 {
         fails.push("④ type 缺参未拒");
     }
+    for (cmd, expected) in [
+        ("test", 1), ("test -z ''", 0), ("[ 'a b' = 'a b' ]", 0),
+        ("test -7 -gt +8", 1), ("[ ! 42 -lt 0 ]", 0),
+    ] {
+        let (data, code) = render(cmd, &mut out);
+        if code != expected || !data.is_empty() {
+            fails.push("④ test/[ 状态或数据输出不符");
+        }
+    }
     // help 文案 ↔ BUILTINS 双向探针（F208：原子串包含对 `.` 任一句点即过，
     // 改段首名精确匹配双向；语法段段首词入 HELP_SYNTAX_HEADS 白名单）+
     // 逐行字节帽（行体 ≤191B——行加换行不超过 console_write 的 192B 分片；
-    // 六行经数据面一次写出，帽是尺寸契约，不保「一行一条消息」）。
+    // 七行经数据面一次写出，帽是尺寸契约，不保「一行一条消息」）。
     let segs = help_segments();
     for b in BUILTINS {
         if !segs.iter().any(|s| help_seg_head(s) == *b) {
