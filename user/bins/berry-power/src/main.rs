@@ -50,7 +50,7 @@
 
 use core::fmt::Write as _;
 
-use berry_power::commit::PowerCommits;
+use berry_power::commit::{PowerCommits, SampleState, SampleWindow};
 use berry_power::util::UTIL_NR_CPU;
 use berry_power::{
     AdaptivePollPolicy, CoreEvent, PolicyParams, PowerCore, PowerFormTier, CAP_SRC_LOWBATT,
@@ -126,7 +126,9 @@ pub extern "C" fn _start(env: Handle) -> ! {
 
     // 探针结束后才建生产核。首次读取失败不注入合成窗账，也不把缺数当空闲。
     let mut core = PowerCore::new(PolicyParams::default_sim());
-    let mut have_util = read_util(&mut core);
+    let have_util = read_util(&mut core);
+    let mut samples = SampleWindow::default();
+    samples.observe(have_util, now());
     let util_src = if have_util { 'k' } else { '?' };
     line.reset();
     let _ = write!(
@@ -159,15 +161,19 @@ pub extern "C" fn _start(env: Handle) -> ! {
     let poll_policy = AdaptivePollPolicy::new(PowerFormTier::MainsServer);
     let mut idle_ticks: u32 = 0;
     loop {
-        // ① 暂失读数时保留上一份真实快照；从未成功则保持写面静默。
-        have_util |= read_util(&mut core);
-        let plan_now = core.freq_plan();
+        // ① 失采不当空闲，也不让旧频点在续写时获得无限生命。
+        let complete = read_util(&mut core);
         let t = now();
+        let sample = samples.observe(complete, t);
+        let plan_now = core.freq_plan();
         // ② 复用既有 STATUS 对自描述句柄的资格检查，不以 AI COMMIT
         //    结果为门（C0/C1 可读 STATUS、可写 PM）。不会借用别的句柄。
-        let ready = have_util && gen_echo.is_ok();
-        let writes = commits.submit(
-            if ready { auth } else { 0 },
+        let ready = complete && gen_echo.is_ok();
+        let writes = commits.tick(
+            // Expiry only withdraws previously accepted votes on the same
+            // handle. The commit syscall checks MANAGE again on each write.
+            if gen_echo.is_ok() || sample == SampleState::Expired { auth } else { 0 },
+            sample,
             &plan_now,
             t,
             |h, tier, khz| berry_power_cap_commit(h, tier, khz),
@@ -184,7 +190,7 @@ pub extern "C" fn _start(env: Handle) -> ! {
             Err(berry_sys::BERRY_ERR_BAD_HANDLE | berry_sys::BERRY_ERR_ACCESS_DENIED) => false,
             Err(_) => true,
         };
-        if have_util && needs_policy && t >= next_commit_ok {
+        if complete && needs_policy && t >= next_commit_ok {
             gen_echo = submit_policy4(&mut line, console, auth, Some(&hints), quiet);
             last_hint = Some(key);
             commit_seq_ok = commit_seq_ok.saturating_add(1);
@@ -222,14 +228,14 @@ pub extern "C" fn _start(env: Handle) -> ! {
                 Some(status) => write!(line, "{}", status),
                 None => line.write_str("skip"),
             };
-            let _ = line.write_str("\n");
+            let _ = write!(line, " sample={:?}\n", sample);
             line.flush(console);
         }
         tick = tick.wrapping_add(1);
 
         // ⑤ 自适应轮询睡：按 util 负载与 hint 变动逐级退避（50ms → 200ms → 1000ms），
         // 绝对 deadline = now() + wait_ns（时钟失败按链断处理——simbattery 同律）。
-        let active_load = core.util.max_est() >= 100 || hint_changed;
+        let active_load = sample == SampleState::Fresh && (core.util.max_est() >= 100 || hint_changed);
         let low_batt = core
             .last_batt
             .map_or(false, |b| b.capacity_pct <= core.policy.lowbatt_cap_pct)

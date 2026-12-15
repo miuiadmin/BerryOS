@@ -9,6 +9,35 @@ use berry_sys::{Handle, Status};
 
 const REASSERT_NS: u64 = 5_000_000_000;
 
+/// Freshness of a complete 0x40 sample, independent of per-slot write times.
+#[derive(Default)]
+pub struct SampleWindow {
+    last_ns: Option<u64>,
+    expired: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleState {
+    Fresh,
+    Hold,
+    Expired,
+}
+
+impl SampleWindow {
+    pub fn observe(&mut self, complete: bool, now_ns: u64) -> SampleState {
+        if complete {
+            self.last_ns = Some(now_ns);
+            self.expired = false;
+            SampleState::Fresh
+        } else if self.expired || self.last_ns.is_some_and(|t| now_ns < t || now_ns - t >= REASSERT_NS) {
+            self.expired = true;
+            SampleState::Expired
+        } else {
+            SampleState::Hold
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Accepted {
     value: u32,
@@ -21,6 +50,10 @@ pub struct PowerCommits {
     auth: Handle,
     caps: [Option<Accepted>; CLUSTERS],
     floor: Option<Accepted>,
+    // A failed replacement invalidates the cache but does not release the
+    // last successful nonzero vote. Track that obligation independently.
+    outstanding: [bool; CLUSTERS],
+    boosted: bool,
 }
 
 /// 本拍真实系统调用结果。`None` = 未发，不能计为成功。
@@ -48,6 +81,44 @@ fn commit_one(
 }
 
 impl PowerCommits {
+    /// Missing samples neither renew stale votes nor synthesize idle load.
+    /// Withdraw only successful nonzero writes for this unchanged authority.
+    pub fn tick(
+        &mut self,
+        auth: Handle,
+        state: SampleState,
+        plan: &FreqPlan,
+        now_ns: u64,
+        mut write_cap: impl FnMut(Handle, u8, u32) -> Status,
+        write_floor: impl FnOnce(Handle, u32) -> Status,
+    ) -> CommitReport {
+        if auth == 0 {
+            return CommitReport::default();
+        }
+        if state == SampleState::Fresh {
+            return self.submit(auth, plan, now_ns, write_cap, write_floor);
+        }
+        let mut report = CommitReport::default();
+        if state != SampleState::Expired || self.auth != auth {
+            return report;
+        }
+        for tier in 0..CLUSTERS {
+            if self.outstanding[tier] {
+                let status = write_cap(auth, tier as u8, 0);
+                self.caps[tier] = None;
+                self.outstanding[tier] = status != 0;
+                report.caps[tier] = Some(status);
+            }
+        }
+        if self.boosted {
+            let status = write_floor(auth, 0);
+            self.floor = None;
+            self.boosted = status != 0;
+            report.floor = Some(status);
+        }
+        report
+    }
+
     /// 每槽每拍至多写一次。`dsu_khz` 仅供遥测，不是这两个写口的输入。
     pub fn submit(
         &mut self,
@@ -67,10 +138,16 @@ impl PowerCommits {
         for (tier, slot) in self.caps.iter_mut().enumerate() {
             let khz = plan.clusters_khz[tier];
             report.caps[tier] = commit_one(slot, khz, now_ns, || write_cap(auth, tier as u8, khz));
+            if report.caps[tier] == Some(0) {
+                self.outstanding[tier] = khz != 0;
+            }
         }
         report.floor = commit_one(&mut self.floor, plan.jank_uclamp, now_ns, || {
             write_floor(auth, plan.jank_uclamp)
         });
+        if report.floor == Some(0) {
+            self.boosted = plan.jank_uclamp != 0;
+        }
         report
     }
 }
@@ -106,6 +183,45 @@ mod tests {
         );
         assert_eq!(report, seen);
         report
+    }
+
+    #[test]
+    fn complete_sample_only_renews_freshness() {
+        use SampleState::*;
+        let mut window = SampleWindow::default();
+        assert_eq!(window.observe(false, u64::MAX), Hold);
+        assert_eq!(window.observe(true, 3), Fresh);
+        assert_eq!(window.observe(false, REASSERT_NS + 2), Hold);
+        assert_eq!(window.observe(false, REASSERT_NS + 3), Expired);
+        assert_eq!(window.observe(true, 90), Fresh);
+        assert_eq!(window.observe(false, 89), Expired);
+        assert_eq!(window.observe(false, 91), Expired);
+        assert_eq!(window.observe(true, 92), Fresh);
+    }
+
+    #[test]
+    fn missing_samples_release_only_live_votes_and_retry_only_failures() {
+        use SampleState::*;
+        let mut pm = PowerCommits::default();
+        let p = FreqPlan { clusters_khz: [0, 0, 0, 250_000], jank_uclamp: 64, ..CLEAR };
+        assert_eq!(accept(&mut pm, 7, &p, 0), ALL_OK);
+        // Failed replacement must not forget the previous obligation.
+        pm.submit(7, &CLEAR, 1, |_, _, _| BERRY_ERR_BUSY, |_, _| BERRY_ERR_BUSY);
+        for (h, state) in [(7, Hold), (0, Expired), (8, Expired)] {
+            assert_eq!(pm.tick(h, state, &p, REASSERT_NS, |_,_,_| panic!(), |_,_| unreachable!()), CommitReport::default());
+        }
+        let first = pm.tick(7, Expired, &p, REASSERT_NS, |h, tier, value| {
+            assert_eq!((h, tier, value), (7, 3, 0));
+            BERRY_ERR_AGAIN
+        }, |h, value| { assert_eq!((h, value), (7, 0)); 0 });
+        assert_eq!(first.caps, [None, None, None, Some(BERRY_ERR_AGAIN)]);
+        assert_eq!(first.floor, Some(0));
+        let retry = pm.tick(7, Expired, &p, REASSERT_NS+1, |_,tier,v| {
+            assert_eq!((tier,v),(3,0)); 0
+        }, |_,_| panic!());
+        assert_eq!(retry.caps, [None, None, None, Some(0)]);
+        assert_eq!(pm.tick(7, Expired, &p, 3*REASSERT_NS, |_,_,_| panic!(), |_,_| panic!()), CommitReport::default());
+        assert_eq!(pm.tick(7, Fresh, &p, 3*REASSERT_NS+1, |_,_,_| 0, |_,_| 0), ALL_OK);
     }
 
     #[test]
