@@ -10,7 +10,9 @@ use core::{arch::asm, ffi::c_void, mem::MaybeUninit, ptr, slice};
 const PAGE: usize = 4096;
 const SCRATCH_SIZE: usize = 1024 * 1024;
 const PHYS_BASE: u64 = 0x10_0000;
-const PHYS_TOP: u64 = 0x1000_0000; // this product probe uses a 256 MiB QEMU guest
+const PHYS_TOP: u64 = 0x1000_0000; // kernel ELF staging limit, not the guest RAM size
+// Only the bsh kernel accepts archives throughout the first supervisor GiB.
+const ARCHIVE_TOP: u64 = if cfg!(feature = "bsh-start") { 1 << 30 } else { PHYS_TOP };
 const USER_BASE: u64 = 0x20_0000;
 const USER_SIZE: usize = if cfg!(feature = "bsh-start") { 0x60_0000 } else { 0x20_0000 };
 const INVALID_PARAMETER: EfiStatus = (1 << (usize::BITS - 1)) | 2;
@@ -114,13 +116,13 @@ unsafe fn load_rootfs(
     const LIMIT: usize = if cfg!(feature = "bsh-start") { 1024 * 1024 } else { 64 * 1024 };
     const PAGES: usize = LIMIT / PAGE + 1; // one extra byte for EOF detection
     let free: FreePages = core::mem::transmute(bs.free_pages);
-    let mut pa = PHYS_TOP - 1;
+    let mut pa = ARCHIVE_TOP - 1;
     let allocated = status((bs.allocate_pages)(1, 2, PAGES, &mut pa));
     let archive = allocated.and_then(|()| {
         let end = pa.checked_add((PAGES * PAGE) as u64).ok_or(LOAD_ERROR)?;
         if pa < PHYS_BASE
             || pa & (PAGE as u64 - 1) != 0
-            || end > PHYS_TOP
+            || end > ARCHIVE_TOP
             || (pa < USER_BASE + USER_SIZE as u64 && USER_BASE < end)
             || (pa < kernel.base + (kernel.pages * PAGE) as u64 && kernel.base < end)
         {
@@ -260,6 +262,16 @@ pub(super) unsafe fn run(
     let kernel = load(image, bs)
         .and_then(|kernel| reserve_user(bs, kernel))
         .and_then(|kernel| load_rootfs(image, bs, kernel));
+    #[cfg(feature = "bsh-start")]
+    if let Ok((_, pa, _)) = &kernel {
+        if *pa >= PHYS_TOP {
+            let mut line = *b"X86 EFI archive pa=00000000\r\n";
+            for i in 0..8 {
+                line[19+i] = b"0123456789abcdef"[((*pa >> (28 - i * 4)) & 15) as usize];
+            }
+            serial(&line);
+        }
+    }
     let mut text = [0; 64];
     utf16_encode(
         if kernel.is_ok() {

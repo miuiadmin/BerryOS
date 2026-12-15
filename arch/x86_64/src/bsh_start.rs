@@ -375,7 +375,8 @@ pub(super) unsafe fn run(base: usize, pa: usize, len: usize) {
         || pa % PAGE != 0
         || len == 0
         || len > 1024 * 1024
-        || pa.checked_add(len).is_none_or(|end| end > 0x10000000)
+        // The loader reserves the full archive plus the EOF probe page.
+        || pa.checked_add(1024 * 1024 + PAGE).is_none_or(|end| end > 1 << 30)
     {
         serial_puts(b"X86 bsh geometry failed\n");
         return;

@@ -58,7 +58,7 @@ def lines(i, tokens):
     return [row.ljust(24) for row in (text + [PROMPT] + [b''] * (6 - len(text)))]
 
 
-def exercise(vm, out, qmp, screen):
+def exercise(vm, out, qmp, screen, *, inspect_first=None):
     window = screen is not None
     deadline = time.monotonic() + 150
     data, expected, tokens = b'', B['dialogue']([], window), []
@@ -73,6 +73,8 @@ def exercise(vm, out, qmp, screen):
             if not chunk or len(data) > 262144 or not expected.startswith(B['body'](data).removesuffix(b'\r')):
                 raise ValueError(f'prompt {i}: unexpected transcript')
         B['require_halt'](qmp)
+        if i == 0 and inspect_first is not None:
+            inspect_first(qmp, data)
         if window:
             shot = screen.parent / f'prompt-{i}.ppm'
             B['GOP']['qmp_session'](qmp, lambda req: req('screendump', {'filename': str(shot.absolute())}))

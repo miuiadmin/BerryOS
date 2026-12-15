@@ -204,6 +204,8 @@ jobs:
           python3 tools/smoke-bsh-sata.py /usr/share/OVMF/OVMF_CODE_4M.fd \
             /usr/share/OVMF/OVMF_VARS_4M.fd "$BERRY_BSH_SESSION_IMG" out/logs/bsh-session out/logs/bsh-sata
 
+          python3 -B tools/smoke-bsh-memory.py /usr/share/OVMF/OVMF_CODE_4M.fd \
+            /usr/share/OVMF/OVMF_VARS_4M.fd "$BERRY_BSH_SESSION_IMG" out/logs/bsh-session out/logs/bsh-memory
           python3 -B tools/bsh_artifact.py pack "$RUNNER_TEMP/bsh-artifact" out/logs "$GITHUB_SHA" "$BERRY_BSH_SESSION_IMG"
           python3 -B tools/test-bsh-artifact.py "$RUNNER_TEMP/bsh-artifact" out/logs "$GITHUB_SHA"
 

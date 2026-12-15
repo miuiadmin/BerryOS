@@ -126,7 +126,7 @@ def qmp_session(qmp, operation):
                     if reply.get("id") == ident:
                         if "return" not in reply:
                             raise ValueError(f"QMP {command}: {reply}")
-                        return
+                        return reply["return"]
                 raise ValueError(f"QMP {command} deadline expired")
 
             request("qmp_capabilities", {})
