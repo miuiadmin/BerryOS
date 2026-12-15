@@ -2,58 +2,11 @@
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-#[derive(Clone, Copy)]
-pub(super) struct Window {
-    base: u64,
-    stride: u64,
-    height: u64,
-    width: u64,
-}
+#[path = "efi_gop.rs"]
+mod gop;
+pub(super) use gop::Window;
 
 impl Window {
-    pub(super) fn decode(base: u64, geometry: u64) -> Option<Self> {
-        let (width, height, stride) =
-            (geometry & 0xffff, (geometry >> 16) & 0xffff, geometry >> 32);
-        if !(0x4000_0000..0x1_0000_0000).contains(&base)
-            || base & 3 != 0
-            || !(640..=4096).contains(&width)
-            || !(200..=2160).contains(&height)
-            || stride < width
-            || stride > 4096
-        {
-            return None;
-        }
-        let last = base.checked_add(stride * height * 4 - 1)?;
-        if last >> 30 != base >> 30 {
-            return None;
-        }
-        Some(Self {
-            base,
-            stride,
-            height,
-            width,
-        })
-    }
-
-    /// Add only the enclosing framebuffer leaves to one otherwise empty PDPT
-    /// slot. The leaves are supervisor-only; no graphics pages reach CPL3.
-    pub(super) unsafe fn map(self, pdpt: *mut u64, table: *mut u64, nx: bool) {
-        core::ptr::write_bytes(table, 0, 512);
-        let last = self.base + self.stride * self.height * 4 - 1;
-        let mut offset = self.base & !0x1f_ffff;
-        let mut flags = 0x9b; // P, RW, PWT, PCD, PS
-        if nx {
-            flags |= 1 << 63;
-        }
-        while offset <= last {
-            table
-                .add(((offset >> 21) & 0x1ff) as usize)
-                .write(offset | flags);
-            offset += 0x20_0000;
-        }
-        pdpt.add((self.base >> 30) as usize).write(table as u64 | 3);
-    }
-
     pub(super) fn start(self) {
         for y in 0..self.height {
             for x in 0..self.width {
