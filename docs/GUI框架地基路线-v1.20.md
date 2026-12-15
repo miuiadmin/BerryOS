@@ -4,9 +4,9 @@
 
 > 版本：**1.22**｜2026-12-03
 >
-> 定位：GUI 线**执行序的现行权威**。本路线不取代 [GUI里程碑规划-2026-10-v1.0.md](GUI里程碑规划-2026-10-v1.0.md) 的目标形态、协议语义与长期架构裁决；它约束其后的实施顺序——先把 UI 地基夯实，再继续堆应用界面。任何 GUI 应用、UI SDK、桌面壳或视觉改动与本路线冲突时，先改本路线或停止该改动。
+> **归档说明**：本页记录 2026-12-03 当时的执行顺序，不再规定现役导入或授权。下文 Berry Room、`berry-room` 和 Room 均为历史称谓，旧阶段的完成标记不作为现行 API 或服务可用性证据。现行执行清单见[路线图](路线图-v1.2.md)，命名迁移见[命名体系](BerryOS命名体系-v1.1.md)。
 >
-> **2026-12-03 执行基线归一（owner 批准）**：主树现役出货编译面为产品线（`berry-launcher`、`berry-appwin`、`berry-appshell`、`berry-ui` 编译面、`berry-gfx`、`gui-wmd`、`guifbd`、`berry-guiproto`），上文所列 F/P/R/C/L 地基线的若干文件停留在盘上未编态（事实盘点见[系统栏契约与界面骨架调研](../.agents/research/2026-12-03-系统栏契约与界面骨架调研.md)）。自即日起，日常 GUI 与 SDK 建设以现役产品线为唯一执行基线，按 §2.1 五阶段推进系统栏、安全区与原生组件包；不编译孤儿模块按 §2.2 处置表收口。
+> 新应用使用 `berry-sdk`：GUI 开启 `ui`，在 musl 应用经 `Gui` 进入会话，布局与控件使用 `berry_sdk::ui`；无头应用禁用默认特性。`berry-appwin` 承接底层建窗，既有应用的兼容入口不向新应用开放额外能力。旧 `berry-room`、`berry-nshfont`、`guest-font-vmo` 不再是依赖选项。应用 Cargo 声明须同时校验依赖键和显式 `package` 真名；构建、开发和目标条件表也受约束，不能借改名恢复旧入口。验证用 `python3 tools/gui_guard.py --self-test` 和 `python3 tools/gui_guard.py`。静态表检查不代表运行时授权。
 
 ## §0 裁决与问题
 
@@ -33,7 +33,7 @@ Browser / Settings / Files / Photos / Contacts 各自维护 WM client
 
 这五个 Native Shell 是迁移前的兼容基线，不是继续扩展的实现模板。
 
-## §1 目标分层
+## §1 历史目标分层（非现行依赖指南）
 
 目标依赖方向固定为自上而下依赖、自下而上建设：
 

@@ -204,6 +204,39 @@ def read_toml(path: Path) -> dict:
 AUTHORIZED_SURFACE_ESCAPE: set[str] = set()
 
 
+def dependency_rows(cargo: dict, *, runtime_only: bool = False):
+    """Read actual dependency tables, including target-specific and legacy spellings."""
+    tables = [cargo] if runtime_only else [cargo, cargo.get("workspace", {})]
+    targets = cargo.get("target", {})
+    if isinstance(targets, dict):
+        tables.extend(targets.values())
+    for table in tables:
+        if not isinstance(table, dict):
+            continue
+        for kind in ("dependencies", "build-dependencies", "dev-dependencies",
+                     "build_dependencies", "dev_dependencies"):
+            if runtime_only and kind != "dependencies":
+                continue
+            deps = table.get(kind, {})
+            if not isinstance(deps, dict):
+                continue
+            for alias, value in deps.items():
+                cfg = value if isinstance(value, dict) else {}
+                actual = cfg.get("package", alias)
+                yield alias, actual if isinstance(actual, str) else "<invalid package>", cfg
+
+
+def retired_errors(app_id: str, cargo: dict) -> list[str]:
+    errors = []
+    for alias, actual, cfg in dependency_rows(cargo):
+        retired = sorted({alias, actual} & RETIRED_DEPENDENCIES)
+        if retired:
+            errors.append(f"{app_id}: 出现已退役依赖 {retired}（键 {alias}）")
+        if "berry-ui" in (alias, actual) and "guest-font-vmo" in cfg.get("features", []):
+            errors.append(f"{app_id}: 禁止使用已退役特性 guest-font-vmo")
+    return errors
+
+
 def gui_manifest_surface(manifest: dict, cargo: dict | None = None) -> str | None:
     """返回 GUI app surface 形态；None = 非 GUI app。"""
     app = manifest.get("app", {})
@@ -214,16 +247,15 @@ def gui_manifest_surface(manifest: dict, cargo: dict | None = None) -> str | Non
         return "surface-escape"
     if capabilities.get("wm") is True:
         return "retired-wm"
-    deps = cargo.get("dependencies", {}) if isinstance(cargo, dict) else {}
-    has_sdk_ui = False
-    if "berry-sdk" in deps:
-        sdk_cfg = deps["berry-sdk"]
-        has_sdk_ui = not (isinstance(sdk_cfg, dict) and sdk_cfg.get("default-features") is False)
-        if isinstance(sdk_cfg, dict) and "ui" in sdk_cfg.get("features", []):
-            has_sdk_ui = True
-    if has_sdk_ui:
-        return "sdk"
-    if "berry-ui" in deps or "berry-appwin" in deps:
+    legacy = False
+    for alias, actual, cfg in dependency_rows(cargo or {}, runtime_only=True):
+        if "berry-sdk" in (alias, actual):
+            defaults = cfg.get("default-features", cfg.get("default_features", True))
+            if defaults is not False or "ui" in cfg.get("features", []):
+                return "sdk"
+        if {alias, actual} & {"berry-ui", "berry-appwin"}:
+            legacy = True
+    if legacy:
         return "legacy-appwin"
     return None
 
@@ -248,28 +280,17 @@ def check_app(app_dir: Path) -> list[str]:
     dependencies = cargo.get("dependencies", {})
     surface = gui_manifest_surface(manifest, cargo)
 
-    def collect_dependency_names(table: dict) -> set[str]:
-        names: set[str] = set()
-        for key, value in table.items():
-            if key in {"dependencies", "build-dependencies", "dev-dependencies"}:
-                if isinstance(value, dict):
-                    names.update(value)
-            elif isinstance(value, dict):
-                names.update(collect_dependency_names(value))
-        return names
-
-    runtime_dependency_names = set(dependencies)
-    dependency_names = collect_dependency_names(cargo)
+    # A local alias cannot grant a package allowlist membership. Runtime
+    # requirements must be satisfied by real direct packages, not build tools.
+    runtime_dependency_names = {name for name, cfg in dependencies.items()
+                                if not isinstance(cfg, dict) or cfg.get("package", name) == name}
+    dependency_names = set()
+    for alias, actual, _ in dependency_rows(cargo):
+        dependency_names.update((alias, actual))
+        if alias != actual:
+            errors.append(f"{app_id}: GUI 直接依赖必须使用规范包名 {actual}，不能改名为 {alias}")
     uses_fs = bool(manifest.get("capabilities", {}).get("fs"))
-
-    retired_hits = sorted(RETIRED_DEPENDENCIES & dependency_names)
-    if retired_hits:
-        errors.append(f"{app_id}: 出现已退役依赖 {retired_hits}")
-
-    ui_dependency = dependencies.get("berry-ui")
-    features = ui_dependency.get("features", []) if isinstance(ui_dependency, dict) else []
-    if "guest-font-vmo" in features:
-        errors.append(f"{app_id}: 禁止使用已退役特性 guest-font-vmo")
+    errors.extend(retired_errors(app_id, cargo))
 
     if surface == "sdk":
         unexpected = dependency_names - SDK_ALLOWED_DEPENDENCIES
@@ -565,6 +586,9 @@ def scan_root(root: Path) -> tuple[list[str], list[str]]:
             errors.append(f"{manifest_path}: app id 重复/冒用 {app_id}")
             continue
         seen_app_ids.add(app_id)
+        # A retired-only manifest must not disappear during GUI discovery.
+        if surface is None and manifest.get("app", {}).get("type") == "app":
+            errors.extend(retired_errors(app_id, cargo))
         if surface == "retired-wm":
             errors.append(f"{manifest_path}: capabilities.wm=true 已退役，改用 [ui] + berry-sdk/berry-ui")
             continue
@@ -802,6 +826,30 @@ def self_test() -> int:
         )
         _, errors = scan_root(root)
         expect_error("build 依赖冒充 berry-room", errors)
+
+    with tempfile.TemporaryDirectory(prefix="berry-gui-guard-identities.") as name:
+        root = Path(name)
+        make_fixture(root)
+        extra = root / "user" / "bins" / "alias-fixture"
+        extra.mkdir()
+        (extra / "manifest.toml").write_text('[app]\nid="IDENTITY"\ntype="app"\n', encoding="utf-8")
+        cargo = extra / "Cargo.toml"
+        for table, dep, message in [
+            ("dependencies", 'old = {package="berry-room",version="0.1"}', "已退役依赖"),
+            ("target.'cfg(unix)'.build-dependencies", 'berry-ui = {package="berry-room",version="0.1"}', "已退役依赖"),
+            ("dev-dependencies", 'berry-gfx = {package="berry-nshfont",version="0.1"}', "已退役依赖"),
+            ("target.'cfg(unix)'.dependencies", 'alias = {package="berry-ui",features=["guest-font-vmo"]}', "已退役特性"),
+            ("dependencies", 'alias = {package="berry-sdk",version="0.2"}', "规范包名"),
+            ("dependencies", 'berry-sdk = {package="berry-sys",version="0.2"}', "越界直接依赖"),
+        ]:
+            cargo.write_text(f"[workspace]\n[{table}]\n{dep}\n", encoding="utf-8")
+            _, errors = scan_root(root)
+            expect_error(table + dep, [e for e in errors if "IDENTITY" in e and message in e])
+        cargo.write_text('[dependencies]\nberry-sdk = {version="0.2",default-features=false}\n[dev-dependencies]\nberry-ui="0.2"\n', encoding="utf-8")
+        _, errors = scan_root(root)
+        if errors:
+            failures += 1
+            print("无头 SDK 被误判为 GUI", errors)
 
     with tempfile.TemporaryDirectory(prefix="berry-gui-guard-density.") as name:
         root = Path(name)
@@ -1051,7 +1099,7 @@ def self_test() -> int:
 
     if failures:
         return 1
-    print("gui-guard self-test: 正样本 + 22 类负样本 fail closed 全绿；启动器运行环 fs 入口门 4 类负样本；fs 应答通道私有化钉 5 类负样本 + 暂存槽回忙新形 2 类；系统栏与安全区契约 7 类负样本")
+    print("gui-guard self-test: 正样本 + 依赖身份对拍 + 22 类负样本 fail closed 全绿；启动器运行环 fs 入口门 4 类负样本；fs 应答通道私有化钉 5 类负样本 + 暂存槽回忙新形 2 类；系统栏与安全区契约 7 类负样本")
     return 0
 
 
