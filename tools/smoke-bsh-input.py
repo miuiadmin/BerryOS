@@ -253,7 +253,13 @@ def boot(work, code, variables, disk, log, symbols, window=False, *, drive_guest
                     vm.kill()
                     vm.wait()
     pcs = [int(v, 16) for v in re.findall(rb'\[[^/\n]+/([a-fA-F0-9]+)/', trace.read_bytes())]
-    validate(symbols, pcs)
+    try:
+        validate(symbols, pcs)
+    except ValueError as exc:
+        # Preserve a bounded symbolic trace, never the full QEMU execution log.
+        labels = dict(zip((symbols[k] for k in SYMBOLS), 'EIMLWX'))
+        path = ''.join(labels.get(pc, '?') for pc in pcs[:256])
+        raise ValueError(f'{exc}; {log.parent.name} pcs={len(pcs)} path={path}') from exc
     return tokens, pcs
 
 
