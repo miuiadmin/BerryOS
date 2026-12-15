@@ -58,8 +58,9 @@ use berry_power::{
 use berry_sys::{
     berry_channel_recv, berry_channel_send, berry_clock_read, berry_policy_bind,
     berry_policy_status, berry_power_cap_commit, berry_power_uclamp_commit,
-    berry_sched_util_snapshot, berry_thread_sleep, berry_thread_yield, Handle, PolicyEntry,
-    BERRY_ERR_BUSY, CLOCK_MONOTONIC, POLICY_EPP_HAS, POLICY_EPP_VAL, POLICY_OP_COMMIT,
+    berry_object_wait_many, berry_sched_util_snapshot, berry_thread_sleep, berry_thread_yield, Handle,
+    PolicyEntry, BERRY_ERR_BUSY, BERRY_ERR_TIMEDOUT, CLOCK_MONOTONIC, POLICY_EPP_HAS,
+    POLICY_EPP_VAL, POLICY_OP_COMMIT, SIGNAL_READABLE,
 };
 
 /// 非 quiet 模式每 100 拍一行，50 ms 活跃采样时约 5 s，静置退避时更长。
@@ -279,7 +280,28 @@ pub extern "C" fn _start(env: Handle) -> ! {
         } else {
             idle_ticks = idle_ticks.saturating_add(1);
         }
-        berry_thread_sleep(now() + wait_ns);
+        // 帧反馈通道可读即刻醒：首帧不再在通道里排队退避周期而过 TTL
+        // （间歇 fr=…/1/… 拒收的根因——PM 空闲退避最长 1s，TTL 只有 250ms）。
+        // 无消息时到 deadline 醒，退避语义与纯 sleep 等效；超时是正常返面。
+        // 等待面其余错误不 trip（时钟失败按链断处理的旧语义保留），回退纯睡防热旋。
+        if frame_rx != 0 {
+            let hs = [frame_rx];
+            let sigs = [SIGNAL_READABLE];
+            let (mut idx, mut obs) = (0usize, 0u64);
+            let status = berry_object_wait_many(
+                hs.as_ptr(),
+                sigs.as_ptr(),
+                1,
+                now() + wait_ns,
+                &mut idx,
+                &mut obs,
+            );
+            if status != 0 && status != BERRY_ERR_TIMEDOUT {
+                berry_thread_sleep(now() + wait_ns);
+            }
+        } else {
+            berry_thread_sleep(now() + wait_ns);
+        }
     }
 }
 
