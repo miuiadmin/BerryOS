@@ -10,6 +10,18 @@
 //! 键盘箭头序列重组（[`keynav`]）也住在这里：同出 launcher 的 keynav，原样整模块
 //! 搬来，那边只留再导出。
 
+/// Application launch/return share a single veto. This never grants budget.
+pub const fn app_zoom_allowed(smoke: bool, user_enabled: bool, renderer_allows: bool) -> bool {
+    !smoke && user_enabled && renderer_allows
+}
+
+#[test]
+fn zoom_needs_every_permission() {
+    for mask in 0..8 {
+        assert_eq!(app_zoom_allowed(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0), mask == 6);
+    }
+}
+
 /// 双击幂等窗帽（`LoopHost::spawn_dedup` 兜底面，总审计 input-chain P2
 /// 「双击闪现」2026-11-22）：覆盖 referee 250ms 双击窗之外的人手慢二击
 /// + 应用冷启动建窗竞速（第二击先到、应用窗未上 wm 表——此形二次

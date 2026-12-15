@@ -146,6 +146,14 @@ impl Device {
         }
     }
 
+    /// Test the primitive's minimum requirement against the *active* backend,
+    /// not a physical GPU advertised by the host. A future GPU implementation
+    /// must additionally intersect its current per-window pressure plan.
+    pub const fn supports_app_zoom(&self) -> bool {
+        berry_tierface::spring_allowed(GpuTier::G1SwRaster,
+            berry_tierface::EffectsTier::E3SpringFluid, false)
+    }
+
     /// This Device currently submits to the CPU rasterizer, regardless of
     /// physical GPU presence. Do not infer a hardware tier from the viewport.
     pub const fn page_slide_ns(&self, ceiling: berry_tierface::EffectsTier) -> u64 {
@@ -280,6 +288,8 @@ mod tests {
         flag.shell_kind = berry_tierface::ShellKind::Desktop as u8;
         let p_nom = dev.tier_render_plan(&flag, &RuntimePressure::nominal());
         assert!(p_nom.allow_blur());
+        assert!(p_nom.effects.spring_physics);
+        assert!(!dev.supports_app_zoom());
         assert_eq!(dev.page_slide_ns(p_nom.effects.tier), 160_000_000);
         assert_eq!((p_nom.tdr_timeout_ms, p_nom.fallback_deadline_ms), (50, 60));
         let mut fault = RuntimePressure::nominal();

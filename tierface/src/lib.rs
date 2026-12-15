@@ -887,6 +887,13 @@ const fn gpu_effects_cap(gpu: GpuTier) -> EffectsTier {
     }
 }
 
+/// Spatial spring effects need both renderer support and a sufficient ceiling.
+/// User preferences may only tighten this intersection.
+pub const fn spring_allowed(gpu: GpuTier, ceiling: EffectsTier, reduce_motion: bool) -> bool {
+    !reduce_motion && matches!(min_effects(gpu_effects_cap(gpu), ceiling),
+        EffectsTier::E3SpringFluid | EffectsTier::E4LiquidGlassOptical)
+}
+
 /// Budget for the simple horizontal slide (not app open or a spring).
 /// This primitive never requests more than E2 even on a richer renderer.
 pub const fn page_slide_budget_ms(gpu: GpuTier, ceiling: EffectsTier) -> u16 {
@@ -1606,7 +1613,7 @@ const fn project_policies(
         blur_mode,
         shadow_layers,
         glass_passes,
-        spring_physics: (eff.effects as u8) >= (EffectsTier::E3SpringFluid as u8) && !reduce_motion,
+        spring_physics: spring_allowed(eff.gpu, eff.effects, reduce_motion),
         edge_refraction: matches!(eff.effects, EffectsTier::E4LiquidGlassOptical)
             && !reduce_transparency
             && !no_blur,
@@ -1725,6 +1732,20 @@ mod tests {
     }
 
     // ---- 1–5：五形态典型硬件画像 ----
+
+    #[test]
+    fn spring_gate_intersects_backend_ceiling_and_preference() {
+        for (g, gpu) in [GpuTier::G0None, GpuTier::G1SwRaster, GpuTier::G2EntryGpu,
+                         GpuTier::G3MidGpu, GpuTier::G4FlagshipGpu].into_iter().enumerate() {
+            for (e, ceiling) in [EffectsTier::E0None, EffectsTier::E1InstantCut,
+                EffectsTier::E2SimpleFadeSlide, EffectsTier::E3SpringFluid,
+                EffectsTier::E4LiquidGlassOptical].into_iter().enumerate() {
+                for reduced in [true, false] {
+                    assert_eq!(spring_allowed(gpu, ceiling, reduced), g >= 3 && e >= 3 && !reduced);
+                }
+            }
+        }
+    }
 
     #[test]
     fn profile_01_server_headless() {

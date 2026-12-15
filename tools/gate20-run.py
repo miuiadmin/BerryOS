@@ -311,7 +311,7 @@ GRID_GAP = 12
 RE_NAVGEOM = re.compile(r"launcher: navgeom w=(\d+) h=(\d+) back=(-?\d+),(-?\d+)")
 # 开应用放大动画的起点格 = 该应用图标的命中格。
 RE_OPEN_ZOOM = re.compile(
-    r"launcher: open zoom app=APPDEMO \S+ from=(\d+),(\d+) (\d+)x(\d+)"
+    r"launcher: open (?:zoom|cut) app=APPDEMO \S+ from=(\d+),(\d+) (\d+)x(\d+)"
 )
 RE_LAUNCH_GEOM = re.compile(r"LAUNCH v=\d+ wmax=\d+ (\d+)x(\d+)")
 RE_FB_GEOM = re.compile(r"FB ok (\d+)x(\d+)")
@@ -456,7 +456,7 @@ def resolve_geometry(text: str) -> tuple[int, int, int, int]:
 
 
 def parse_icon_center(text: str) -> tuple[int, int] | None:
-    """串口全文 → 最后一条 open zoom 行给出的 APPDEMO 图标格中心；没有则 None。"""
+    """串口全文 → 最后一条 open cut 或 open zoom 行给出的 APPDEMO 图标格中心；没有则 None。"""
     ms = RE_OPEN_ZOOM.findall(text)
     if not ms:
         return None
@@ -3432,7 +3432,9 @@ def run_self_test() -> int:
     # 横向差 32 已在命中区外）。写死常量若回潮，这一条先红。
     _expect(resolve_geometry(real)[2:] != (280, 570),
             "回归钉：旧版写死的返回键 (280,570) 不等于启动器自报的——两者相等即夹具失真，上面的腿都没在测真事")
-    # 图标格：首击之后取 open zoom 行的起点格中心。
+    # 图标格：首击之后取 open cut 或 open zoom 行的起点格中心。
+    _expect(parse_icon_center("launcher: open cut app=APPDEMO instant=1 from=70,85 90x90\n") == (115, 130),
+            "图标格：瞬切路径也应上报真实命中中心")
     _expect(parse_icon_center("xlauncher: open zoom app=APPDEMO warm=1 from=70,85 90x90\n") == (115, 130),
             "图标格：open zoom 起点格 (70,85) 90x90 的中心须是 (115,130)")
     _expect(parse_icon_center("launcher: open zoom app=BROWSER warm=0 from=76,171 162x162\n") is None
