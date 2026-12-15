@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
+from contextlib import contextmanager
 import subprocess as sp
 import sys
 import tempfile
@@ -56,16 +58,19 @@ def verify(raw):
     require(len(clients) == 3 and len({c[2] for c in clients}) == 3
             and all(0 < t <= d and token for t, d, token in clients)
             and all(a[1] < b[0] for a, b in zip(clients, clients[1:])), 'bad client callback sequence')
+    require(data.count(b'BFR workload complete') == 1 and data.count(b'FBW ok') == 1
+            and data.count(b'[exc] brk recovered (eret ok)') == 1, 'duplicate boot or completion')
+    senders = [tuple(map(int, m.groups())) for m in TX.finditer(data, ready, end)]
+    require(len(senders) == data.count(b'BFR TX ') == data.count(b'BFR CLIENT ') == 3,
+            'expected three sends and callbacks')
+    for (target, period, done, misses), client in zip(senders, clients, strict=True):
+        require((target, done) == client[:2] and period > 0 and done - target >= 60_000_000
+                and done - target > period // 2 and misses == 1, 'unmatched or unbudgeted frame')
     rows = [(m.start(), *map(int, m.groups())) for m in PM.finditer(data, ready, end)]
-    # Delivery may preempt the sender before its printf. Join on the actual
-    # completion timestamp, not an assumed ordering of two console writers.
-    for tx in TX.finditer(data, ready, end):
-        target, period, done, misses = map(int, tx.groups())
-        if not any(c[:2] == (target, done) for c in clients):
-            continue
-        if not (target > 0 and period > 0 and done - target >= 60_000_000
-                and done - target > period // 2):
-            continue
+    require(len(rows) == data[ready:end].count(b'BFR PM ') and
+            all(a[2] < b[2] for a, b in zip(rows, rows[1:])), 'invalid or duplicate PM receipt')
+    # A private send may wake the reader before the producer prints its trace.
+    for target, period, done, misses in senders:
         for pos, stamp, at, floor, accepted, rejected, applied in rows:
             if not (stamp == done and 0 <= at - done <= TTL and floor == misses * 128
                     and accepted >= applied >= 1 and rejected == 0):
@@ -85,6 +90,8 @@ def self_test():
             b'BFR PM stamp=160000000 at=180000000 floor=128 status=0 fr=1/0/1\n'
             b'BFR PM stamp=160000000 at=410000001 floor=0 status=0 fr=1/0/1\n'
             b'BFR CLIENT target=100000000 done=160000000 token=1\n'
+            b'BFR TX target=500000000 period=16000000 done=560000000 misses=1 sent=1\n'
+            b'BFR TX target=900000000 period=16000000 done=960000000 misses=1 sent=1\n'
             b'BFR CLIENT target=500000000 done=560000000 token=2\n'
             b'BFR CLIENT target=900000000 done=960000000 token=3\nBFR workload complete\n')
     require(verify(good.replace(b'\n', b'\r\n'))['floor'] == 128, 'valid receipt rejected')
@@ -101,12 +108,80 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError(old)
-    print('frame-link verifier: positive and 18 negative fixtures passed')
+    for prefix in (b'BFR TX ', b'BFR PM ', b'BFR workload', b'[exc] brk recovered', b'BFR CLIENT '):
+        line = next(row for row in good.splitlines(keepends=True) if row.startswith(prefix))
+        try:
+            verify(good.replace(line, line * 2))
+        except ValueError:
+            continue
+        raise AssertionError(prefix)
+    test_cleanup()
+    print('frame-link verifier: positive, 23 negative fixtures and cleanup passed')
 
 
 def digest(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def verify_archive(raw, facts, commit):
+    require(re.fullmatch('[0-9a-f]{40}', commit) and facts['commit'] == commit,
+            'checkout differs from receipt')
+    banner = re.search(rb'BerryOS boot [^\r\n]*?\(([0-9a-f]{12}) ', raw)
+    require(banner and banner[1] == commit[:12].encode(), 'wrong guest banner')
+    result = verify(raw)
+    require(result == facts['receipt'], 'log digest or receipt mismatch')
+    return result
+
+
+@contextmanager
+def child(cmd, **kwargs):
+    # Only signal the process group we started, never other QEMU/Cargo jobs.
+    proc = sp.Popen(cmd, start_new_session=True, **kwargs)
+    try:
+        yield proc
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=8)
+            except ProcessLookupError:
+                proc.wait()
+            except sp.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+
+
+def checked(cmd, **kwargs):
+    with child(cmd, **kwargs) as proc:
+        status = proc.wait()
+        if status:
+            raise sp.CalledProcessError(status, cmd)
+
+
+def interrupted(signum, _frame):
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
+def test_cleanup():
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            with child([sys.executable, '-c', 'import signal; signal.pause()']) as proc:
+                signal.signal(signal.SIGTERM, interrupted)
+                signal.raise_signal(signal.SIGTERM)
+                raise AssertionError('SIGTERM was ignored')
+    except SystemExit as exc:
+        require(exc.code == 143 and proc.poll() is not None and not Path(td).exists(),
+                'interrupted probe left a child or directory')
+    finally:
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
 
 
 def build(tmp):
@@ -118,8 +193,8 @@ def build(tmp):
     expected = {}
     flags = f'-C linker={ROOT}/tools/berry-ld -C linker-flavor=ld.lld -C link-arg=-zmax-page-size=4096'
     for name in ('guifbd', 'berry-power', 'gfxdemo'):
-        sp.run(['cargo', 'build', '--locked', '--release', '--target', TARGET, '--features', 'frame-probe',
-                '--manifest-path', f'bins/{name}/Cargo.toml'], cwd=USER, check=True,
+        checked(['cargo', 'build', '--locked', '--release', '--target', TARGET, '--features', 'frame-probe',
+                '--manifest-path', f'bins/{name}/Cargo.toml'], cwd=USER,
                env=dict(os.environ, CARGO_TARGET_DIR=str(tmp/'target'), RUSTFLAGS=flags))
         slot = f'cargo-target/{TARGET}/release/{name}'
         elf = tmp/'target'/TARGET/'release'/name
@@ -129,8 +204,8 @@ def build(tmp):
     manifest = tmp/'manifest.toml'
     manifest.write_text(recipe)
     initrd = tmp/'probe.cpio'
-    sp.run([ROOT/'tools/mkcpio/cargo-target'/host/'release/mkcpio', initrd, '--manifest', manifest],
-           cwd=USER, check=True)
+    checked([ROOT/'tools/mkcpio/cargo-target'/host/'release/mkcpio', initrd, '--manifest', manifest],
+           cwd=USER)
 
     def catalog(path):
         entries = list(_cpio_entries_typed(path.read_bytes()))
@@ -143,51 +218,52 @@ def build(tmp):
             'diagnostic archive must change exactly two services and the diagnostic client')
     for k, sha in expected.items():
         require(after[k] == (before[k][0], sha), 'wrong probe or file mode')
-    sp.run(['cargo', 'build', '--release', '--manifest-path', 'tools/mkimage/Cargo.toml', '--target', host],
-           env=dict(os.environ, CARGO_TARGET_DIR=str(tmp/'mkimage')), check=True)
+    checked(['cargo', 'build', '--release', '--manifest-path', 'tools/mkimage/Cargo.toml', '--target', host],
+           env=dict(os.environ, CARGO_TARGET_DIR=str(tmp/'mkimage')))
     disk = tmp/'diagnostic.img'
-    sp.run([tmp/'mkimage'/host/'release/mkimage', disk, '--efi', 'bootloader/berryboot/out/BERRYBOOT.EFI',
+    checked([tmp/'mkimage'/host/'release/mkimage', disk, '--efi', 'bootloader/berryboot/out/BERRYBOOT.EFI',
             '--hello', 'bootloader/berryboot/hello.txt', '--kernel', kernel, '--initrd', initrd,
-            '--size-mib', '96'], check=True)
+            '--size-mib', '96'])
     return disk, dict(kernel=digest(kernel), base=digest(base), initrd=digest(initrd),
                       disk=digest(disk), services=expected)
 
 
-def run():
-    out = ROOT/'out/logs/frame-link'
-    out.mkdir(parents=True, exist_ok=False)
+def run(out):
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, interrupted)
     qemu = shutil.which('qemu-system-aarch64')
     require(qemu, 'missing QEMU')
     default = Path(qemu).resolve().parents[1]/'share/qemu/edk2-aarch64-code.fd'
     firmware = Path(os.environ.get('AAVMF_CODE', default))
     require(firmware.is_file(), f'missing {firmware}')
-    with tempfile.TemporaryDirectory(dir=USER/'userbins') as td:
+    out.mkdir(parents=True, exist_ok=False)
+    with tempfile.TemporaryDirectory(prefix='frame-probe-', dir=USER/'userbins') as td:
         tmp = Path(td)
         disk, facts = build(tmp)
+        # Release compiler outputs before allocating the firmware variable store.
+        for generated in ('target', 'mkimage'):
+            shutil.rmtree(tmp/generated)
+        (tmp/'probe.cpio').unlink()
         facts.update(commit=sp.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), firmware=digest(firmware))
-        sp.run([sys.executable, 'tools/mkvars.py', tmp/'vars.fd'], check=True)
+        checked([sys.executable, 'tools/mkvars.py', tmp/'vars.fd'])
         log = out/'serial.log'
         args = [qemu, '-machine', 'virt', '-cpu', 'cortex-a72', '-m', '256M', '-display', 'none',
                 '-monitor', 'none', '-serial', 'stdio', '-no-reboot', '-pflash', firmware,
                 '-pflash', tmp/'vars.fd', '-drive', f'if=none,file={disk},format=raw,id=bb,snapshot=on',
                 '-device', 'qemu-xhci', '-device', 'usb-storage,drive=bb', '-device', 'ramfb']
-        with log.open('xb') as stream, sp.Popen(args, stdin=sp.DEVNULL, stdout=stream, stderr=sp.STDOUT) as proc:
+        with log.open('xb') as stream, child(args, stdin=sp.DEVNULL, stdout=stream, stderr=sp.STDOUT) as proc:
             deadline = time.monotonic() + 360
-            try:
-                while proc.poll() is None and time.monotonic() < deadline:
-                    if b'BFR workload complete' in log.read_bytes():
-                        break
-                    time.sleep(0.5)
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(8)
-                    except sp.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
-        require(facts['commit'][:12].encode() in log.read_bytes(), 'guest checkout mismatch')
-        facts['receipt'] = verify(log.read_bytes())
+            while True:
+                require(proc.poll() is None, 'guest exited before controlled shutdown')
+                require(time.monotonic() < deadline, 'frame probe timeout')
+                require(log.stat().st_size <= 8 * 1024**2, 'serial trace exceeds 8 MiB')
+                if b'BFR workload complete\n' in log.read_bytes().replace(b'\r', b''):
+                    require(proc.poll() is None, 'guest died at completion')
+                    break
+                time.sleep(0.5)
+        raw = log.read_bytes()
+        facts['receipt'] = verify(raw)
+        verify_archive(raw, facts, facts['commit'])
         (out/'receipt.json').write_text(json.dumps(facts, sort_keys=True, indent=2)+'\n')
         print(json.dumps(facts, sort_keys=True))
 
@@ -197,10 +273,17 @@ if __name__ == '__main__':
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--self-test', action='store_true')
     group.add_argument('--verify', type=Path)
+    parser.add_argument('--output', type=Path, default=ROOT/'out/logs/frame-link')
+    parser.add_argument('--receipt', type=Path)
+    parser.add_argument('--commit')
     args = parser.parse_args()
+    if (args.receipt or args.commit) and not (args.verify and args.receipt and args.commit):
+        parser.error('--receipt and --commit require each other and --verify')
     if args.self_test:
         self_test()
     elif args.verify:
-        print(json.dumps(verify(args.verify.read_bytes()), sort_keys=True))
+        raw = args.verify.read_bytes()
+        result = verify_archive(raw, json.loads(args.receipt.read_bytes()), args.commit) if args.receipt else verify(raw)
+        print(json.dumps(result, sort_keys=True))
     else:
-        run()
+        run(args.output)
