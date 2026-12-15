@@ -26,6 +26,9 @@ berry-guiproto = { path = "../../berry-guiproto" }
 # 同款先例：no_std rlib 入 musl std 程序）。
 berry-ui = { path = "../../berry-ui" }
 
+[features]
+frame-probe = [] # dedicated workload, distinct from the k6p latency test
+
 [profile.release]
 opt-level = "z"
 lto = true

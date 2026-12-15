@@ -193,6 +193,14 @@ pub extern "C" fn _start(env: Handle) -> ! {
             |h, floor| {
                 let status = berry_power_uclamp_commit(h, floor);
                 feedback.note_floor(floor, Some(status));
+                #[cfg(feature = "frame-probe")]
+                if feedback.last_stamp() != 0 {
+                    let (accepted, rejected, applied) = feedback.counts();
+                    let mut trace = Line::new();
+                    let _ = writeln!(trace, "BFR PM stamp={} at={} floor={} status={} fr={}/{}/{}",
+                        feedback.last_stamp(), now(), floor, status, accepted, rejected, applied);
+                    trace.flush(console);
+                }
                 status
             },
         );

@@ -2572,6 +2572,7 @@ test-host: check-contributor-links
     # 下声明 --selftest 而 justfile 无接线行即红。本刀元自证——恢复时
     # 门禁先咬到自己与 sync-public 两件未接线。改 tools/ 新增自检 /
     # justfile test-host 面必跑（本行即自证）。
+    python3 tools/smoke-frame-link.py --self-test
     python3 tools/selftest_guard.py --selftest
     python3 tools/selftest_guard.py
     # 工程纪律刀阶段 2 接线：判据单源与新鲜度三门自检——markers（canon

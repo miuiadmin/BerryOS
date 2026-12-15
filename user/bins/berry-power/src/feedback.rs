@@ -11,6 +11,11 @@ pub struct Feedback {
 }
 
 impl Feedback {
+    #[cfg(feature = "frame-probe")]
+    pub fn last_stamp(&self) -> u64 {
+        self.receiver.last_stamp()
+    }
+
     pub fn drain(
         &mut self,
         rx: Handle,

@@ -136,6 +136,12 @@ jobs:
             echo "::endgroup::"
           done
 
+      - name: ARM64 EFI frame feedback and UClamp expiry
+        run: |
+          python3 -B tools/smoke-frame-link.py --self-test
+          just build-boot
+          python3 -B tools/smoke-frame-link.py
+
       - name: 构建 release（链接守卫）
         run: just build-release
 
