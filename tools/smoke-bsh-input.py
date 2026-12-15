@@ -220,6 +220,31 @@ def interact(vm, out, qmp, screen=None):
             vm.stdin.flush()
 
 
+def trace_pcs(raw):
+    """Guest execution points from complete QEMU `-d exec` lines only.
+
+    Two artifacts must not reach the path checks:
+    - A TB entered right after the kernel reloads CR3 can take an internally
+      resolved fault (MMU walk, no kernel or serial effect) and be re-entered,
+      logging the same Trace line twice. The byte-exact transcript already
+      proves the real execution count, so adjacent duplicates are collapsed.
+    - A line truncated when QEMU is signalled mid-write must not parse.
+    """
+    pcs = []
+    for line in raw.split(b'\n'):
+        line = line.strip()
+        if not line.startswith(b'Trace ') or not line.endswith(b']'):
+            continue
+        found = re.search(rb'\[[^/\n]+/([a-fA-F0-9]+)/', line)
+        if found is None:
+            continue
+        pc = int(found.group(1), 16)
+        if pcs and pcs[-1] == pc:
+            continue
+        pcs.append(pc)
+    return pcs
+
+
 def boot(work, code, variables, disk, log, symbols, window=False, *, drive_guest=interact, validate=check_path, sata=False, memory_mib=256):
     var, trace = work / 'vars.fd', work / 'exec.log'
     shutil.copyfile(variables, var)
@@ -252,7 +277,7 @@ def boot(work, code, variables, disk, log, symbols, window=False, *, drive_guest
                 except subprocess.TimeoutExpired:
                     vm.kill()
                     vm.wait()
-    pcs = [int(v, 16) for v in re.findall(rb'\[[^/\n]+/([a-fA-F0-9]+)/', trace.read_bytes())]
+    pcs = trace_pcs(trace.read_bytes())
     try:
         validate(symbols, pcs)
     except ValueError as exc:

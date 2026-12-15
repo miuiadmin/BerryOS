@@ -159,5 +159,26 @@ class InputTest(unittest.TestCase):
             self.assertEqual(out.getvalue(), LOG)
 
 
+
+class TraceLines(unittest.TestCase):
+    def line(self, pc, host='0x70013f4a80'):
+        return f'Trace 0: {host} [00000000/{pc:016x}/0040c2b3/ff020200] \n'.encode()
+
+    def test_complete_lines_only(self):
+        raw = (b'OVMF output\n' + self.line(0x210000)
+               + b'Trace 0: 0x7001 [00000000/000000000021\n' + self.line(0x210020)
+               + b'\r\n' + self.line(0x210030).rstrip()[:-8])
+        self.assertEqual(gate.trace_pcs(raw), [0x210000, 0x210020])
+
+    def test_adjacent_reentry_collapsed(self):
+        for twice in (1, 3):
+            raw = self.line(0x210000) * twice + self.line(0x210040) + self.line(0x210000)
+            self.assertEqual(gate.trace_pcs(raw), [0x210000, 0x210040, 0x210000])
+
+    def test_repeated_waits_and_ragged_tail_survive(self):
+        raw = self.line(0x210040) * 5 + self.line(0x210030) + b'Trace 0: 0x7001 [00000000/0000000000210030/'
+        self.assertEqual(gate.trace_pcs(raw), [0x210040, 0x210030])
+
+
 if __name__ == '__main__':
     unittest.main()
