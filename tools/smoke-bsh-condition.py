@@ -14,7 +14,8 @@ import time
 
 S = runpy.run_path(str(Path(__file__).with_name('smoke-bsh-session.py')))
 B, H, READ = S['B'], S['H'], S['READ']
-SCHEMA = 'berry.bsh-condition.v1'
+SCHEMA = 'berry.bsh-condition.v2'
+NO_FS = b'test: fs not available\n'
 USAGE = b'usage: test [!] expr | [ [!] expr ]\n'
 
 
@@ -33,6 +34,9 @@ def cases(token):
          (b'test && echo X', b''), (b'[ ] || echo ok', b'ok\n'),
          (b'test a != a', b''), (b'exit', None)],
         [(b'test -z "$V"', b''), (b'echo $?', b'0\n'),
+         (b'test -e /', NO_FS), (b'echo $?', b'2\n'),
+         (b'[ ! -f note ]', NO_FS), (b'echo $?', b'2\n'),
+         (b'test -d a//b', USAGE), (b'echo $?', b'2\n'),
          (b'[ 3 -eq x ]', USAGE), (b'echo $?', b'2\n'),
          (b'[ 3 -eq 3', USAGE), (b'exit', None)],
         [(b'history', b'1  history\n')],

@@ -34,34 +34,120 @@ fn predicate(words: &[String]) -> Option<bool> {
     }
 }
 
-/// Returns 0/1/2 for true/false/usage. The closing bracket is not part of EXPR.
+/// The guest supplies only the metadata required by the four file tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    Missing,
+    Directory,
+    File(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryError {
+    NoHandle,
+    Failed,
+}
+
+/// Pure entry for callers without file authority.
 pub fn status(args: &[String], bracket: bool) -> i32 {
+    evaluate(args, bracket, |_| Err(QueryError::NoHandle)).unwrap_or(2)
+}
+
+/// Query failures are not false predicates: `!` must never turn them into success.
+pub fn evaluate(
+    args: &[String],
+    bracket: bool,
+    lookup: impl FnOnce(&str) -> Result<Entry, QueryError>,
+) -> Result<i32, QueryError> {
     let words = match (bracket, args) {
         (true, [rest @ .., close]) if close == "]" => rest,
-        (true, _) => return 2,
+        (true, _) => return Ok(2),
         (false, all) => all,
     };
-    // Three-word equality takes precedence, so `test ! = !` is true.
-    let result = match words {
+    let (negate, expr) = match words {
         [bang, rest @ ..]
             if bang == "!"
                 && !rest.is_empty()
                 && !matches!(rest, [op, _] if op == "=" || op == "!=") =>
         {
-            predicate(rest).map(|value| !value)
+            (true, rest)
         }
-        _ => predicate(words),
+        _ => (false, words),
     };
-    match result {
-        Some(true) => 0,
-        Some(false) => 1,
-        None => 2,
-    }
+    let value = match expr {
+        [op, path] if matches!(op.as_str(), "-e" | "-d" | "-f" | "-s") => {
+            if !crate::valid_path(path) {
+                return Ok(2);
+            }
+            let entry = lookup(path)?;
+            match op.as_str() {
+                "-e" => entry != Entry::Missing,
+                "-d" => entry == Entry::Directory,
+                "-f" => matches!(entry, Entry::File(_)),
+                _ => matches!(entry, Entry::File(size) if size > 0),
+            }
+        }
+        _ => match predicate(expr) {
+            Some(value) => value,
+            None => return Ok(2),
+        },
+    };
+    Ok(i32::from(value == negate))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_truth_table_and_negation() {
+        for (entry, expected) in [
+            (Entry::Missing, [1, 1, 1, 1]),
+            (Entry::Directory, [0, 0, 1, 1]),
+            (Entry::File(0), [0, 1, 0, 1]),
+            (Entry::File(7), [0, 1, 0, 0]),
+        ] {
+            for (op, code) in ["-e", "-d", "-f", "-s"].into_iter().zip(expected) {
+                for bracket in [false, true] {
+                    let mut args = vec![op.to_owned(), "../note".to_owned()];
+                    if bracket {
+                        args.push("]".into());
+                    }
+                    assert_eq!(
+                        evaluate(&args, bracket, |p| {
+                            assert_eq!(p, "../note");
+                            Ok(entry)
+                        }),
+                        Ok(code)
+                    );
+                    args.insert(0, "!".into());
+                    assert_eq!(evaluate(&args, bracket, |_| Ok(entry)), Ok(1 - code));
+                    for error in [QueryError::NoHandle, QueryError::Failed] {
+                        assert_eq!(evaluate(&args, bracket, |_| Err(error)), Err(error));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reject_before_lookup() {
+        for path in ["", "a//b", "bad name", "a/", "a\0b"] {
+            assert_eq!(
+                evaluate(&["!".into(), "-e".into(), path.into()], false, |_| panic!()),
+                Ok(2)
+            );
+        }
+        assert_eq!(
+            evaluate(&["-f".into(), "file".into()], true, |_| panic!()),
+            Ok(2)
+        );
+        assert_eq!(
+            evaluate(&["-f".into(), "=".into(), "-f".into()], false, |_| panic!()),
+            Ok(0)
+        );
+        assert_eq!(evaluate(&["-e".into()], false, |_| panic!()), Ok(0));
+    }
 
     fn check(words: &[&str], expected: i32) {
         let mut args: Vec<_> = words.iter().map(|w| w.to_string()).collect();
