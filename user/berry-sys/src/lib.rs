@@ -60,6 +60,8 @@ mod x86_guest {
         recv_word = const x86_wire::CHANNEL_RECV,
         options(att_syntax),
     );
+    #[cfg(feature = "x86-guest-spawn")]
+    const _: () = assert!(x86_wire::PROCESS_SPAWN == x86_wire::TAG | 0x54);
     #[cfg(feature = "x86-guest-input")]
     const _: () = assert!(x86_wire::OBJECT_WAIT_ONE == x86_wire::TAG | nr::OBJECT_WAIT_ONE as u32);
     #[cfg(feature = "x86-guest-input")]
@@ -78,7 +80,24 @@ mod x86_guest {
         word = const x86_wire::OBJECT_WAIT_ONE,
         options(att_syntax),
     );
+    #[cfg(feature = "x86-guest-spawn")]
+    core::arch::global_asm!(
+        ".pushsection .text.berry_x86_spawn,\"ax\",@progbits",
+        ".globl __berry_x86_guest_spawn",
+        ".hidden __berry_x86_guest_spawn",
+        ".type __berry_x86_guest_spawn,@function",
+        "__berry_x86_guest_spawn:",
+        "    movl ${word}, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_guest_spawn, .-__berry_x86_guest_spawn",
+        ".popsection",
+        word = const x86_wire::PROCESS_SPAWN,
+        options(att_syntax),
+    );
     extern "C" {
+        #[cfg(feature = "x86-guest-spawn")]
+        pub(super) fn __berry_x86_guest_spawn(name: *const u8, len: usize) -> i32;
         #[cfg(feature = "x86-guest-input")]
         pub(super) fn __berry_x86_object_wait_one(h: u32, signals: u64, deadline: u64, observed: *mut u64) -> i32;
         pub(super) fn __berry_x86_process_exit(code: i32) -> !;
@@ -102,6 +121,15 @@ mod x86_guest {
 }
 
 // —— 基础类型（§8.4；宽度属 G2 冻结面：handle u32 / rights u64 / status i32 / time u64）——
+
+/// Blocking window-swap spawn on the x86 guest: the kernel verifies the name,
+/// runs the pinned child ELF in a second isolated user window, and returns the
+/// child's exit status directly to the caller.
+#[cfg(all(feature = "x86-guest-spawn", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_guest_spawn(name: &[u8]) -> i32 {
+    // SAFETY: the stub reads only the given contiguous name bytes.
+    unsafe { x86_guest::__berry_x86_guest_spawn(name.as_ptr(), name.len()) }
+}
 
 pub type Handle = u32;
 pub type Rights = u64;

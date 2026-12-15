@@ -1102,6 +1102,17 @@ global_asm!(
     "    pushq %rdi",
     "    pushq %rax",
     "    cld",
+    // bsh-exec: the user callee-saved registers are still pristine here; the
+    // window-swap reply path restores them from these slots because it
+    // bypasses every Rust epilogue.
+    "    .if {bshexec}",
+    "    movq %rbx, SAVED_RBX(%rip)",
+    "    movq %rbp, SAVED_RBP(%rip)",
+    "    movq %r12, SAVED_R12(%rip)",
+    "    movq %r13, SAVED_R13(%rip)",
+    "    movq %r14, SAVED_R14(%rip)",
+    "    movq %r15, SAVED_R15(%rip)",
+    "    .endif",
     // Capture the four trailing channel arguments before rearranging SysV
     // registers. Four pushes preserve stack alignment, unlike a fifth argument.
     "    .if {stdio}",
@@ -1151,6 +1162,7 @@ global_asm!(
     ".size syscall_entry, . - syscall_entry",
     mini = const cfg!(feature = "mini-shell") as usize,
     stdio = const cfg!(feature = "bsh-stdio") as usize,
+    bshexec = const cfg!(feature = "bsh-exec") as usize,
     options(att_syntax)
 );
 
@@ -1217,6 +1229,7 @@ unsafe extern "C" {
     static sys_kstack_top: u8;   // syscall 主体栈顶（RSP0/IST0 共用基）
     static ist_stack_top: u8;    // IST1 专用栈顶（#DF/#SS）
     static syscall_entry: u8;    // LSTAR 目标
+    static mut sysret_main_rsp: u64; // enter_user 调用者的续行栈
     static user_prog_start: u8;  // 用户自证程序 [start, end)
     static user_prog_end: u8;
     /// # Safety
@@ -1433,6 +1446,12 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shel
     #[cfg(feature = "bsh-stdio")] tail: *const [usize; 4]) -> Dispatch {
     #[cfg(feature = "bsh-start")]
     if bsh_start::active() {
+        // Window-swap spawn: the parent blocks in its stub while one pinned
+        // child ELF runs in a second isolated user window.
+        #[cfg(feature = "bsh-exec")]
+        if let Some(reply) = unsafe { bsh_start::spawn(nr, arg as usize, rip, tail.read()[0]) } {
+            return Dispatch::reply(reply as i64 as u64);
+        }
         #[cfg(feature = "bsh-stdio")]
         // SAFETY: syscall_entry created this exact array on the kernel stack.
         if let Some(reply) = unsafe { bsh_start::channel(nr, arg, rip, tail.read()) } {

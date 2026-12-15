@@ -1,0 +1,28 @@
+[package]
+name = "xhello"
+# L-SYS 0.2.0：字面版本不走 workspace 继承（musl 链独立小工作区，版本治理
+# 规则/14；与 user/bins 件同批同值）。升版 = 逐 crate 手同步。
+version = "0.2.0"
+edition = "2021"
+
+# bsh-exec 实验的最小子 ELF：tools/check-bsh-x86.sh --exec 面专用——经
+# berry-sys/x86-guest-stdio（含 exit/send/recv 桩）静态链接，由内核在第二
+# 用户窗（8–14 MiB）独立执行：stdout 走自己的 bootstrap 通道，退出码经
+# PROCESS_EXIT 返回内核并作为 spawn 系统调用的返回值交给 bsh 的 `$?`。
+# 不进 rootfs-manifest（生产盘不收录）；与 ARM64 生产包 user/bins/hello
+# （G-eco-c）无关——那是 rootfs 全链拉起的生产程序，本件仅 x86 实验用。
+license = "Apache-2.0"
+
+[workspace]
+
+[dependencies]
+# 仅客机面依赖（同 bsh 款门控：宿主测试构建不链 berry-libc）。
+[target.'cfg(target_env = "musl")'.dependencies]
+berry-libc = { path = "../../berry-libc" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

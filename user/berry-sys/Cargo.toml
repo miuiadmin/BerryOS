@@ -24,6 +24,9 @@ targets = ["aarch64-unknown-none", "aarch64-unknown-linux-musl"]
 # Non-shipping cross-link only. No host/default syscall backend.
 x86-guest-exit = []
 x86-guest-stdio = ["x86-guest-exit"]
+# 阻塞换窗 spawn 桩：bsh 调用后阻塞，内核在第二用户窗运行固定子 ELF 并
+# 直返其退出码（tools/check-bsh-x86.sh --exec 面专用，不进生产盘）。
+x86-guest-spawn = []
 x86-guest-input = ["x86-guest-stdio"]
 
 [dependencies]

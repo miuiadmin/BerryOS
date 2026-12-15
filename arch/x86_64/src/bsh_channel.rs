@@ -145,6 +145,47 @@ impl Session {
         0
     }
 
+    /// Kernel-arranged bootstrap for the second window: output-only, no input.
+    pub fn grant_once(&self) {
+        self.0.store(PENDING, Relaxed);
+    }
+
+    /// Bootstrap receive with a caller-supplied argv payload (the child ELF
+    /// gets its own name instead of the parent's fixed arguments).
+    pub fn receive_named(
+        &self,
+        h: u64,
+        args: [usize; 4],
+        payload: &[u8],
+        base: usize,
+        stack: &mut [u8],
+    ) -> i32 {
+        let raw = self.0.load(Relaxed);
+        let state = raw & !INPUT;
+        if h != BOOT || state != PENDING {
+            return if state == 0 || state == DEAD { BAD_HANDLE } else { AGAIN };
+        }
+        let fields = [
+            (args[0], payload.len(), 1),
+            (args[1], 8, 8),
+            (args[2], 4, 4),
+            (args[3], 8, 8),
+        ];
+        let [bytes, nb, handles, nh] = match outputs(base, stack.len(), fields) {
+            Ok(offsets) => offsets,
+            Err(e) => return e,
+        };
+        if capacity(stack, nb) < payload.len() as u64 || capacity(stack, nh) < 1 {
+            return INVALID;
+        }
+        stack[bytes..bytes + payload.len()].copy_from_slice(payload);
+        stack[nb..nb + 8].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        stack[handles..handles + 4].copy_from_slice(&(OUT as u32).to_le_bytes());
+        stack[nh..nh + 8].copy_from_slice(&1u64.to_le_bytes());
+        self.0.store(DELIVERED, Relaxed);
+        0
+    }
+
     /// Only fixed bsh bootstrap destinations on its own user stack are accepted.
     /// Validate every range and both capacities before touching any output.
     pub fn receive(&self, h: u64, args: [usize; 4], base: usize, stack: &mut [u8]) -> i32 {

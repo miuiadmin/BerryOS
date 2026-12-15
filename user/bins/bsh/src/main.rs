@@ -4875,6 +4875,9 @@ fn render_cmd_items(
             }
             if !name.contains('/') {
                 let argv: Vec<&str> = f[1..].iter().map(String::as_str).collect();
+                // x86 客机实验：跳过 cpio 存在性预检——rootfs 句柄缺席会让
+                // 预检恒假，名字权威验证在内核 spawn（run_output 的实验分支）。
+                #[cfg(not(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl")))]
                 if cpio_find(rootfs_h(), format!("bin/{}", name).as_bytes()).is_some() {
                     // export 面刀 B3：派发臂同接真值（与 `run ` 臂同集——裸名子件
                     // 与 run 子件环境面同形）。
@@ -4884,6 +4887,13 @@ fn render_cmd_items(
                 } else {
                     writeln!(out, "bsh: {}: not found", cmd).unwrap();
                     (Vec::new(), 127)
+                }
+                #[cfg(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl"))]
+                {
+                    // 直接进 run_output 的实验分支——退出码/文案由内核面决定。
+                    let env_kv = build_export_set(vars, xenv);
+                    let env_set: Vec<&[u8]> = env_kv.iter().map(|e| e.as_slice()).collect();
+                    run_output(name, &argv, &env_set, out)
                 }
             } else {
                 writeln!(out, "bsh: {}: not found", cmd).unwrap();
@@ -4913,6 +4923,24 @@ fn run_output(
         writeln!(out, "usage: run <name>").unwrap();
         return (Vec::new(), 2);
     }
+    // x86 换窗阻塞 spawn：内核在第二用户窗独立执行钉住的子 ELF 并直返其
+    // 退出码（控制台输出由子进程直写）。必须先于 cpio 查找——x86 客机无
+    // fs 句柄，rootfs_h 常量折叠会让 LTO 把其后的整段判为死代码。名字与
+    // 通道合法性由内核验证；负状态 = not found（127 语义），0..=255 = 子
+    // 真码。ARM64 真进程路径不变。
+    #[cfg(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl"))]
+    {
+        let _ = (args, env);
+        let code = berry_sys::x86_guest_spawn(name.as_bytes());
+        return if (0..=255).contains(&code) {
+            (Vec::new(), code)
+        } else {
+            writeln!(out, "bsh: run: {}: not found", name).unwrap();
+            (Vec::new(), 127)
+        };
+    }
+    #[cfg(not(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl")))]
+    {
     let full = format!("bin/{}", name);
     let Some((data_off, data_len)) = cpio_find(rootfs_h(), full.as_bytes()) else {
         writeln!(out, "bsh: run: {}: not found", name).unwrap();
@@ -5015,6 +5043,7 @@ fn run_output(
         berry_libc::park(); // 关不掉 = 泄漏面，loud 死（不 trap：交互面不死 shell）
     }
     (data, code)
+    }
 }
 
 /// B4/B5 扫荡（作业控制 v2；jobs 内建「先扫荡后列示」的前半 + interactive

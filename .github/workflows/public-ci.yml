@@ -194,6 +194,12 @@ jobs:
           bash tools/check-bsh-x86.sh --interactive /usr/share/OVMF/OVMF_CODE_4M.fd \
             /usr/share/OVMF/OVMF_VARS_4M.fd out/logs/bsh-input
 
+      - name: Execute a pinned external ELF in a second user window
+        run: |
+          python3 tools/test-bsh-exec.py
+          bash tools/check-bsh-x86.sh --exec /usr/share/OVMF/OVMF_CODE_4M.fd \
+            /usr/share/OVMF/OVMF_VARS_4M.fd out/logs/bsh-exec
+
       - name: Recreate bsh sessions without reboot on serial and PS/2
         run: |
           python3 tools/test-bsh-session.py
@@ -301,6 +307,7 @@ jobs:
             out/logs/bsh-start/
             out/logs/bsh-input/
             out/logs/bsh-input-window/
+            out/logs/bsh-exec/
             out/logs/bsh-session/
             out/logs/bsh-sata/
             out/logs/bsh-memory/
