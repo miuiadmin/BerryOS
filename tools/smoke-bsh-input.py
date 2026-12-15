@@ -16,6 +16,9 @@ from pathlib import Path
 
 
 start = runpy.run_path(str(Path(__file__).with_name('smoke-bsh-start.py')))
+# Single source: QEMU `-d exec` line parsing lives in smoke-bsh-start.py.
+trace_pcs = start['trace_pcs']
+trace_runs_match = start['trace_runs_match']
 digest, drive, read_record = (start[k] for k in ('digest', 'drive', 'read_record'))
 SCHEMA = 'berry.bsh-input.v1'
 LOG, RECORD = 'bsh-input.log', 'bsh-input.json'
@@ -218,31 +221,6 @@ def interact(vm, out, qmp, screen=None):
         else:
             vm.stdin.write(command)
             vm.stdin.flush()
-
-
-def trace_pcs(raw):
-    """Guest execution points from complete QEMU `-d exec` lines only.
-
-    Two artifacts must not reach the path checks:
-    - A TB entered right after the kernel reloads CR3 can take an internally
-      resolved fault (MMU walk, no kernel or serial effect) and be re-entered,
-      logging the same Trace line twice. The byte-exact transcript already
-      proves the real execution count, so adjacent duplicates are collapsed.
-    - A line truncated when QEMU is signalled mid-write must not parse.
-    """
-    pcs = []
-    for line in raw.split(b'\n'):
-        line = line.strip()
-        if not line.startswith(b'Trace ') or not line.endswith(b']'):
-            continue
-        found = re.search(rb'\[[^/\n]+/([a-fA-F0-9]+)/', line)
-        if found is None:
-            continue
-        pc = int(found.group(1), 16)
-        if pcs and pcs[-1] == pc:
-            continue
-        pcs.append(pc)
-    return pcs
 
 
 def boot(work, code, variables, disk, log, symbols, window=False, *, drive_guest=interact, validate=check_path, sata=False, memory_mib=256):
