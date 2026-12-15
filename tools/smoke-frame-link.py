@@ -49,13 +49,20 @@ def verify(raw):
         found = data.find(marker, cursor, boundary)
         require(found >= 0, f'missing ordered boot self-test: {marker!r}')
         cursor = found + len(marker)
-    end = data.find(b'gfx: k6p n=4', ready)
+    end = data.find(b'BFR workload complete', ready)
     require(boot < data.find(b'FBW ok', boot) < ready < end, 'missing framebuffer or gfxdemo evidence')
+    clients = [tuple(map(int, row)) for row in re.findall(
+        rb'BFR CLIENT target=(\d+) done=(\d+) token=(\d+)\n', data[ready:end])]
+    require(len(clients) == 3 and len({c[2] for c in clients}) == 3
+            and all(0 < t <= d and token for t, d, token in clients)
+            and all(a[1] < b[0] for a, b in zip(clients, clients[1:])), 'bad client callback sequence')
     rows = [(m.start(), *map(int, m.groups())) for m in PM.finditer(data, ready, end)]
     # Delivery may preempt the sender before its printf. Join on the actual
     # completion timestamp, not an assumed ordering of two console writers.
     for tx in TX.finditer(data, ready, end):
         target, period, done, misses = map(int, tx.groups())
+        if not any(c[:2] == (target, done) for c in clients):
+            continue
         if not (target > 0 and period > 0 and done - target >= 60_000_000
                 and done - target > period // 2):
             continue
@@ -77,21 +84,24 @@ def self_test():
             b'BFR TX target=100000000 period=16000000 done=160000000 misses=1 sent=1\n'
             b'BFR PM stamp=160000000 at=180000000 floor=128 status=0 fr=1/0/1\n'
             b'BFR PM stamp=160000000 at=410000001 floor=0 status=0 fr=1/0/1\n'
-            b'gfx: k6p n=4\n')
+            b'BFR CLIENT target=100000000 done=160000000 token=1\n'
+            b'BFR CLIENT target=500000000 done=560000000 token=2\n'
+            b'BFR CLIENT target=900000000 done=960000000 token=3\nBFR workload complete\n')
     require(verify(good.replace(b'\n', b'\r\n'))['floor'] == 128, 'valid receipt rejected')
     for old, new in [(b'brk recovered', b'brk failed'), (b'user_rogue_ptr', b'guifbd'),
                      (b'FBW ok', b'FBW ok\n=== EXCEPTION'), (b'FBW ok', b'FBW ok\nKERNEL PANIC'),
                      (b'BerryOS boot ', b'BerryOS boot x\nBerryOS boot '), (b'BFR link ready', b''),
                      (b'sent=1', b'sent=0'), (b'floor=128', b'floor=256'), (b'floor=0', b'floor=128'),
                      (b'status=0', b'status=-1'), (b'410000001', b'410000000'), (b'fr=1/0/1', b'fr=0/0/0'),
-                     (b'stamp=160000000', b'stamp=160000001'), (b'gfx: k6p', b'kernel panic'),
+                     (b'stamp=160000000', b'stamp=160000001'), (b'BFR workload', b'kernel panic'), (b'token=3', b'token=1'),
+                     (b'CLIENT target=100000000', b'CLIENT target=100000001'),
                      (b'180000000', b'420000000'), (b'target=100000000', b'target=159999999')]:
         try:
             verify(good.replace(old, new, 1))
         except ValueError:
             continue
         raise AssertionError(old)
-    print('frame-link verifier: positive and 16 negative fixtures passed')
+    print('frame-link verifier: positive and 18 negative fixtures passed')
 
 
 def digest(path):
@@ -107,7 +117,7 @@ def build(tmp):
     base = ROOT / 'rootfs.cpio'
     expected = {}
     flags = f'-C linker={ROOT}/tools/berry-ld -C linker-flavor=ld.lld -C link-arg=-zmax-page-size=4096'
-    for name in ('guifbd', 'berry-power'):
+    for name in ('guifbd', 'berry-power', 'gfxdemo'):
         sp.run(['cargo', 'build', '--locked', '--release', '--target', TARGET, '--features', 'frame-probe',
                 '--manifest-path', f'bins/{name}/Cargo.toml'], cwd=USER, check=True,
                env=dict(os.environ, CARGO_TARGET_DIR=str(tmp/'target'), RUSTFLAGS=flags))
@@ -130,7 +140,7 @@ def build(tmp):
 
     before, after = catalog(base), catalog(initrd)
     require(before.keys() == after.keys() and {k for k in before if before[k] != after[k]} == set(expected),
-            'diagnostic archive must change exactly two services')
+            'diagnostic archive must change exactly two services and the diagnostic client')
     for k, sha in expected.items():
         require(after[k] == (before[k][0], sha), 'wrong probe or file mode')
     sp.run(['cargo', 'build', '--release', '--manifest-path', 'tools/mkimage/Cargo.toml', '--target', host],
@@ -165,7 +175,7 @@ def run():
             deadline = time.monotonic() + 360
             try:
                 while proc.poll() is None and time.monotonic() < deadline:
-                    if b'gfx: k6p n=4' in log.read_bytes():
+                    if b'BFR workload complete' in log.read_bytes():
                         break
                     time.sleep(0.5)
             finally:

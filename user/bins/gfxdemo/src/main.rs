@@ -841,6 +841,27 @@ fn main() {
     }
     close_h(rhs[0]);
 
+    // Separate diagnostic phase: never inject stalls into the k6p latency test.
+    #[cfg(feature = "frame-probe")]
+    {
+        for _ in 0..3 {
+            let target = now() + 3_000_000_000;
+            let probe = submit_full(hw, vmo, target);
+            let cb = frame_callback(hw, probe);
+            let valid = timing_probe(hw, probe).is_some_and(|r| {
+                r.flags == gp::FRAME_TIMING_F_PRESENTED | gp::FRAME_TIMING_F_FULL
+                    && r.presented_ns == cb.presented_ns && r.frame_token == probe
+            });
+            if cb.status != gp::FRAME_PRESENTED || !valid {
+                fail("frame-probe callback/timing mismatch");
+            }
+            release_n(hw, 1);
+            println!("BFR CLIENT target={} done={} token={}", target, cb.presented_ns, probe);
+        }
+        sleep_ns(1_500_000_000);
+        println!("BFR workload complete");
+    }
+
     // —— VOTE/POWER_MODE：1B 烘焙线成功形（§0「只记账不仲裁」——票收下
     // 即回执；POWER_DIM = §3#6 钉的 DIM 档）。VOTE scene 位携 berry_intent
     // 六档值（GUI-8 §4 段①/ADR #58 收官——常态票 = INTERACTIVE，SCENE

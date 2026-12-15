@@ -717,6 +717,8 @@ struct Srv<'a> {
     /// wm 表跟随面（私有通道版——见 `WmFace` 注；Disabled/未接入 = 快照
     /// 恒空，wid 全归 AppCompat）。
     wm: WmFace,
+    #[cfg(feature = "frame-probe")]
+    probe_remaining: u8,
     frame_tx: Handle,
     frame_feedback: berry_pwproto::frame::Producer,
     feedback_visible: bool,
@@ -868,6 +870,8 @@ impl<'a> Srv<'a> {
             // 窗投递交接——poll_wm 臂接收），10s 帽同拍起算；带集 = fallback
             // 底带（band_replan boot 拍——快照接入拍重算是双调用点之二）；
             // 缓存 None 时双写/重放全短路（带面禁用零回归）。
+            #[cfg(feature = "frame-probe")]
+            probe_remaining: 3,
             frame_tx: 0,
             frame_feedback: Default::default(),
             feedback_visible: false,
@@ -1165,7 +1169,8 @@ impl<'a> Srv<'a> {
         let (scan_ns, seq) = self.present_stamp(now);
         // Diagnostic image only: delay real queued work, not the measured clock.
         #[cfg(feature = "frame-probe")]
-        if pf.feedback_target != 0 && !self.panel.per_frame() {
+        if self.probe_remaining > 0 && pf.feedback_target != 0 && !self.panel.per_frame() {
+            self.probe_remaining -= 1;
             let until = pf.feedback_target.saturating_add(60_000_000);
             if now_ns() < until {
                 let _ = berry_thread_sleep(until);
