@@ -275,6 +275,12 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
         }
         #[cfg(feature = "bsh-start")]
         if user_len == bsh_start::SIZE {
+            #[cfg(feature = "bsh-input")]
+            if let Some(gop) = window {
+                gop.start();
+                EFI_KEYBOARD_PROBE.store(true, Ordering::Relaxed);
+                serial_puts(b"X86 bsh console=ps2+gop\n");
+            }
             unsafe { bsh_start::run(user_base, rootfs, rootfs_len) };
             park();
         }
@@ -783,7 +789,7 @@ fn make_gate(isr: usize, ist: u8) -> GateEntry {
 }
 
 fn idt_init() {
-    // 0..31 CPU 异常门 + 0x20 定时器门。仅 bsh-input 另装 IRQ4。其他向量无门 →
+    // 0..31 CPU 异常门 + 0x20 定时器门。仅 bsh-input 另装 IRQ1/4。其他向量无门 →
     // 触发即 #GP(13) → dump + EXC panic halt（有门可观测，三重故障路退役）。
     let stubs: [usize; 32] = [
         core::ptr::addr_of!(exc_stub_0) as usize,
@@ -825,6 +831,8 @@ fn idt_init() {
             idt.add(v).write(make_gate(*s, 0));
         }
         idt.add(0x20).write(make_gate(core::ptr::addr_of!(timer_isr) as usize, 0));
+        #[cfg(feature = "bsh-input")]
+        idt.add(0x21).write(make_gate(core::ptr::addr_of!(bsh_uart::bsh_key_irq) as usize, 0));
         #[cfg(feature = "bsh-input")]
         idt.add(0x24).write(make_gate(core::ptr::addr_of!(bsh_uart::bsh_rx_irq) as usize, 0));
         // #DF(8)/#SS(12) 挂 IST1：栈类故障自身常因栈坏——ist=0 会把 handler

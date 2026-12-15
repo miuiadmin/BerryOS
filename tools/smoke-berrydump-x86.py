@@ -158,6 +158,12 @@ def capture_window(qmp, screenshot, challenge):
 
 
 def verify_window_pixels(data, challenge):
+    lines = (b"BerryOS x86 EFI console", b"", STACK_OK, ABI_OK, TLS_OK,
+             *(PROMPT + answer for _, answer in console_commands(challenge)))
+    verify_text_pixels(data, lines)
+
+
+def verify_text_pixels(data, lines):
     magic, grid, maxval, pixels = data.split(b"\n", 3)
     width, height = map(int, grid.split())
     if magic != b"P6" or maxval != b"255" or not (640 <= width <= 4096 and 200 <= height <= 2160):
@@ -169,8 +175,6 @@ def verify_window_pixels(data, challenge):
               for row in re.findall(r"^    /\*.*?\*/ \[(.*?)\],$", font_source.read_text(), re.M)]
     if len(glyphs) != 95 or any(len(g) != 16 for g in glyphs):
         raise ValueError("unexpected Berry glyph table")
-    lines = (b"BerryOS x86 EFI console", b"", STACK_OK, ABI_OK, TLS_OK,
-             *(PROMPT + answer for _, answer in console_commands(challenge)))
     columns = max(map(len, lines))
     for text_row, text in enumerate(lines):
         for glyph_row in range(16):

@@ -1,4 +1,4 @@
-//! Polling PS/2 input for the x86 EFI window probe, not a general input driver.
+//! PS/2 translated Set 1 input; only bsh-input opts into interrupt wakeups.
 
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -38,7 +38,18 @@ unsafe fn reply() -> Option<u8> {
     None
 }
 
-pub(super) fn start() -> bool {
+pub(super) fn start() -> bool { configure(false) }
+
+#[cfg(feature = "bsh-input")]
+pub(super) fn start_irq() -> bool { configure(true) }
+
+#[cfg(feature = "bsh-input")]
+pub(super) fn pending() -> bool { unsafe { inb(STATUS) & 1 != 0 } }
+
+#[cfg(feature = "bsh-input")]
+pub(super) fn disable() -> bool { unsafe { write(STATUS, 0xad) } }
+
+fn configure(irq: bool) -> bool {
     // Boot services have exited. Interrupts stay masked; install a known
     // scan-code set rather than relying on the firmware's selected mode.
     unsafe {
@@ -55,7 +66,7 @@ pub(super) fn start() -> bool {
             return false;
         }
         let Some(config) = reply() else { return false };
-        if !write(STATUS, 0x60) || !write(DATA, (config | 0x40) & !3) || !write(STATUS, 0xae) {
+        if !write(STATUS, 0x60) || !write(DATA, ((config | 0x40) & !3) | u8::from(irq)) || !write(STATUS, 0xae) {
             return false;
         }
         for byte in [0xf5, 0xf0, 0x02, 0xf4] {
