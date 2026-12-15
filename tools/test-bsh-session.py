@@ -83,5 +83,35 @@ class Sessions(unittest.TestCase):
             self.verify()
 
 
+class Conditions(unittest.TestCase):
+    module = runpy.run_path(str(Path(__file__).with_name('smoke-bsh-condition.py')))
+
+    def test_bare_exit_and_status(self):
+        token = 'fa7100ab'
+        good = S['B']['dialogue']([], False) + b''.join(r for _, r in self.module['steps'](token))
+        check = self.module['check_dialogue']
+        check(good, token)
+        for old, new in [(b'exit=1', b'exit=0'), (b'exit=2', b'exit=1'),
+                         (b'echo $?\n2', b'echo $?\n1'), (b'echo $?\n0', b'echo $?\n1'),
+                         (b'echo $?\n1', b'echo $?\n0'), (b'\nok\n', b'\n'),
+                         (b'echo X\n', b'echo X\nX\n'), (b'1  history', b'2  history'),
+                         (b'usage: test', b'not found'), (b'\nfa7100ab\n', b'\nold\n')]:
+            self.assertIn(old, good)
+            with self.assertRaises(ValueError):
+                check(good.replace(old, new, 1), token)
+
+    def test_execution_boundaries(self):
+        symbols = dict(zip(S['B']['SYMBOLS'], range(0x210000, 0x210060, 16)))
+        trace = []
+        for i, count in enumerate([10, 6, 1]):
+            trace.extend([ENTRY, INTERACTIVE] + [WAIT, LINE]*count + [EXIT if i < 2 else WAIT])
+        check = self.module['check_path']
+        check(symbols, trace)
+        for bad in [trace[:-1], trace[1:], trace[:2] + trace[3:], trace + [EXIT],
+                    trace[:4] + [MISSING] + trace[4:], trace[:4] + [WAIT, LINE] + trace[4:]]:
+            with self.assertRaises(ValueError):
+                check(symbols, bad)
+
+
 if __name__ == '__main__':
     unittest.main()

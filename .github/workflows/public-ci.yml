@@ -210,6 +210,8 @@ jobs:
           pin=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$RUNNER_TEMP/bsh-memory-pin.json")
           python3 -B tools/smoke-bsh-memory.py --verify "$GITHUB_SHA" "$pin" \
             "$BERRY_BSH_SESSION_IMG" out/logs/bsh-session out/logs/bsh-memory >/dev/null
+          python3 -B tools/smoke-bsh-condition.py /usr/share/OVMF/OVMF_CODE_4M.fd \
+            /usr/share/OVMF/OVMF_VARS_4M.fd "$BERRY_BSH_SESSION_IMG" out/logs/bsh-session out/logs/bsh-condition
           python3 -B tools/bsh_artifact.py pack "$RUNNER_TEMP/bsh-artifact" out/logs "$GITHUB_SHA" "$BERRY_BSH_SESSION_IMG"
           python3 -B tools/test-bsh-artifact.py "$RUNNER_TEMP/bsh-artifact" out/logs "$GITHUB_SHA"
 
@@ -302,6 +304,7 @@ jobs:
             out/logs/bsh-session/
             out/logs/bsh-sata/
             out/logs/bsh-memory/
+            out/logs/bsh-condition/
 
   supply-chain:
     name: Dependency policy
