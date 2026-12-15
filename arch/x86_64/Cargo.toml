@@ -17,6 +17,7 @@ license = "Apache-2.0"
 [workspace]
 
 [features]
+bsh-exec = ["bsh-start", "bsh-stdio", "bsh-input"] # 第二用户窗换入执行固定子 ELF
 mini-shell = []
 bsh-start = []
 bsh-stdio = ["bsh-start"]

@@ -11,12 +11,34 @@ fn main() {
             println!("cargo:rerun-if-changed={file}");
         }
         let map = std::fs::read_to_string(std::env::var("BERRY_X86_BSH_MAP").unwrap()).unwrap();
+        if std::env::var_os("CARGO_FEATURE_BSH_EXEC").is_some() {
+            for key in ["BERRY_X86_XHELLO_ELF", "BERRY_X86_XHELLO_MAP"] {
+                println!("cargo:rerun-if-env-changed={key}");
+                let file = std::env::var(key).expect("use tools/check-bsh-x86.sh --exec");
+                println!("cargo:rerun-if-changed={file}");
+            }
+            let child = std::fs::read_to_string(std::env::var("BERRY_X86_XHELLO_MAP").unwrap()).unwrap();
+            let elf = std::fs::read(std::env::var("BERRY_X86_XHELLO_ELF").unwrap()).unwrap();
+            println!("cargo:rustc-env=BERRY_CHILD_LEN={}", elf.len());
+            for (symbol, key) in [("_start", "ENTRY"), ("__berry_x86_process_exit", "EXIT"),
+                                  ("__berry_x86_channel_send", "SEND"),
+                                  ("__berry_x86_channel_recv", "RECV")] {
+                let mut matches = child.lines().filter(|l| l.split_whitespace().last() == Some(symbol));
+                let value = matches.next().unwrap().split_whitespace().next().unwrap();
+                assert!(matches.next().is_none());
+                println!("cargo:rustc-env=BERRY_CHILD_{key}={}", u64::from_str_radix(value, 16).unwrap());
+            }
+        }
         for (symbol, key) in [("__berry_x86_process_exit", "EXIT"), ("BERRY_MAIN_TP", "TP"),
                               ("BERRY_ARGV", "ARGV"), ("_start", "ENTRY"),
                               ("__berry_x86_channel_send", "SEND"),
                               ("__berry_x86_channel_recv", "RECV"),
-                              ("__berry_x86_object_wait_one", "WAIT")] {
+                              ("__berry_x86_object_wait_one", "WAIT"),
+                ("__berry_x86_guest_spawn", "SPAWN")] {
             if key == "WAIT" && std::env::var_os("CARGO_FEATURE_BSH_INPUT").is_none() {
+                continue;
+            }
+            if key == "SPAWN" && std::env::var_os("CARGO_FEATURE_BSH_EXEC").is_none() {
                 continue;
             }
             if matches!(key, "SEND" | "RECV") && std::env::var_os("CARGO_FEATURE_BSH_STDIO").is_none() {

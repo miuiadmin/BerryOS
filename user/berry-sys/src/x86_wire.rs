@@ -9,3 +9,7 @@ pub const CHANNEL_RECV: u32 = TAG | 0x53;
 pub const HANDLE_CLOSE: u32 = TAG | 0x01;
 #[allow(dead_code)] // also included in non-interactive profiles
 pub const OBJECT_WAIT_ONE: u32 = TAG | 0x04;
+// Window-swap spawn: the parent blocks in the stub while the kernel runs one
+// additional pinned ELF in a second isolated user window.
+#[allow(dead_code)] // only the exec experiment links the spawn stub
+pub const PROCESS_SPAWN: u32 = TAG | 0x54;

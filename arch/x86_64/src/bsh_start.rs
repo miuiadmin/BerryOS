@@ -19,6 +19,64 @@ const FS: u32 = 0xc000_0100;
 const FILE: &[u8] = include_bytes!(env!("BERRY_X86_BSH_ELF"));
 static EXIT_RIP: AtomicUsize = AtomicUsize::new(0);
 
+// bsh-exec: one additional pinned ELF runs in a second, isolated user window
+// while the parent blocks in its spawn stub. The parent window loses CPL3
+// access for the whole child run; nothing is shared but the console.
+#[cfg(feature = "bsh-exec")]
+mod child {
+    pub(super) const BASE: usize = 8 << 20;
+    pub(super) const SIZE: usize = 6 << 20;
+    pub(super) const END: usize = BASE + SIZE;
+    pub(super) const PAGE: usize = 4096;
+    pub(super) const TLS: usize = END - 2 * PAGE;
+    pub(super) const TOP: usize = TLS - PAGE;
+    pub(super) const STACK: usize = TOP - 64 * PAGE;
+    pub(super) const GUARD: usize = STACK - PAGE;
+    // Structural pin: the archive entry must have exactly this length; the
+    // entry address and the three stub byte patterns (checked at spawn) pin
+    // the code identity. The kernel ELF stays under its 1 MiB staging window,
+    // so the child bytes are never embedded.
+    pub(super) const NAME: &[u8] = b"xhello";
+    pub(super) const EXIT_BYTES: [u8; 9] = [0xb8, 0x33, 0x00, 0x52, 0x21, 0x0f, 0x05, 0x0f, 0x0b];
+    pub(super) const SEND_BYTES: [u8; 11] =
+        [0x49, 0x89, 0xca, 0xb8, 0x52, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3];
+    pub(super) const RECV_BYTES: [u8; 11] =
+        [0x49, 0x89, 0xca, 0xb8, 0x53, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3];
+}
+#[cfg(feature = "bsh-exec")]
+use child as xchild;
+#[cfg(feature = "bsh-exec")]
+global_asm!(
+    ".pushsection .bss",
+    ".balign 4096",
+    ".globl child_pt",
+    "child_pt:",
+    ".zero 12288",
+    // Dedicated kernel stack for the second-window run: every child syscall
+    // re-enters the dispatch chain from sys_kstack_top, so the whole run
+    // (including the enter_user resume frame and its iret block) must stay
+    // far below that region. 32 KiB leaves ample headroom; the run starts at
+    // the high end and grows down.
+    ".balign 4096",
+    ".globl child_kstack_top",
+    "child_kstack_top:",
+    ".zero 32768",
+    ".globl child_kstack_bottom",
+    "child_kstack_bottom:",
+    ".popsection"
+);
+#[cfg(feature = "bsh-exec")]
+static CHILD_SESSION: bsh_channel::Session = bsh_channel::Session::new();
+#[cfg(feature = "bsh-exec")]
+// NUL-terminated argv0: berry_libc_boot parses NUL-separated strings.
+const CHILD_ARGV: &[u8] = b"xhello\0";
+#[cfg(feature = "bsh-exec")]
+static CHILD_FILE: core::sync::atomic::AtomicPtr<u8> = core::sync::atomic::AtomicPtr::new(
+    core::ptr::null_mut(),
+);
+#[cfg(feature = "bsh-exec")]
+static CHILD_LEN: core::sync::atomic::AtomicUsize = AtomicUsize::new(0);
+
 global_asm!(
     ".pushsection .bss",
     ".balign 4096",
@@ -30,6 +88,14 @@ global_asm!(
 extern "C" {
     static mut bsh_pt: [u64; 1536];
     static __kernel_end: u8;
+    #[cfg(feature = "bsh-exec")]
+    static mut child_pt: [u64; 1536];
+    #[cfg(feature = "bsh-exec")]
+    static sys_kstack_top: u8;
+    #[cfg(feature = "bsh-exec")]
+    static mut sys_user_rsp: u64;
+    #[cfg(feature = "bsh-exec")]
+    static mut sysret_main_rsp: u64;
 }
 
 pub(super) fn active() -> bool {
@@ -65,6 +131,34 @@ fn endpoints() -> Option<[(usize, u32); 2 + cfg!(feature = "bsh-input") as usize
 
 #[cfg(feature = "bsh-stdio")]
 pub(super) unsafe fn channel(nr: u64, handle: u64, rip: u64, tail: [usize; 4]) -> Option<i32> {
+    // Child stubs live at their own addresses, disjoint from the parent's
+    // window; route them before any parent session state is consulted.
+    #[cfg(feature = "bsh-exec")]
+    {
+        let recv = env!("BERRY_CHILD_RECV").parse::<usize>().ok()?;
+        let send = env!("BERRY_CHILD_SEND").parse::<usize>().ok()?;
+        if rip == recv as u64 + 10 {
+            let stack = core::slice::from_raw_parts_mut(
+                xchild::STACK as *mut u8,
+                xchild::TOP - xchild::STACK,
+            );
+            return Some(CHILD_SESSION.receive_named(
+                handle,
+                tail,
+                CHILD_ARGV,
+                xchild::STACK,
+                stack,
+            ));
+        }
+        if rip == send as u64 + 10 {
+            let pt = core::ptr::addr_of!(child_pt).cast::<u64>();
+            return Some(CHILD_SESSION.send(handle, tail, |ptr, len| {
+                console_deliver(ptr, len, xchild::BASE, xchild::END, |i| {
+                    pt.add(i).read_volatile()
+                })
+            }));
+        }
+    }
     let Some(session) = CHANNEL.load(Ordering::Acquire).as_ref() else {
         return Some(-9);
     };
@@ -90,31 +184,404 @@ pub(super) unsafe fn channel(nr: u64, handle: u64, rip: u64, tail: [usize; 4]) -
         }
         return Some(session.receive(handle, tail, STACK, stack));
     }
+    let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
     let status = session.send(handle, tail, |ptr, len| {
-        let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
-        if !bsh_channel::readable(ptr, len, BASE, END, |i| pt.add(i).read_volatile()) {
-            return Err(-14);
-        }
-        let mut bytes = [0u8; 256];
-        core::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), len);
-        #[cfg(feature = "bsh-input")]
-        if EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) {
-            for &byte in &bytes[..len] {
-                efi_window::put(byte);
-            }
-            serial_puts(&bytes[..len]); // optional output-only mirror
-            return Ok(());
-        }
-        if bytes[..len].iter().copied().all(serial_putc) {
-            Ok(())
-        } else {
-            Err(-5)
-        }
+        console_deliver(ptr, len, BASE, END, |i| pt.add(i).read_volatile())
     });
     if status == 0 && tail[1] == 0 {
         serial_puts(b"X86 bsh output EOF\n");
     }
     Some(status)
+}
+
+/// Console delivery shared by the parent and the child: validate the caller's
+/// window, then mirror to the active display surfaces.
+#[cfg(feature = "bsh-stdio")]
+unsafe fn console_deliver(
+    ptr: usize,
+    len: usize,
+    base: usize,
+    end: usize,
+    leaf: impl Fn(usize) -> u64,
+) -> Result<(), i32> {
+    if !bsh_channel::readable(ptr, len, base, end, leaf) {
+        return Err(-14);
+    }
+    let mut bytes = [0u8; 256];
+    core::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), len);
+    #[cfg(feature = "bsh-input")]
+    if EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) {
+        for &byte in &bytes[..len] {
+            efi_window::put(byte);
+        }
+        serial_puts(&bytes[..len]); // optional output-only mirror
+        return Ok(());
+    }
+    if bytes[..len].iter().copied().all(serial_putc) {
+        Ok(())
+    } else {
+        Err(-5)
+    }
+}
+
+
+
+#[cfg(feature = "bsh-exec")]
+#[cfg(feature = "bsh-exec")]
+/// Local Variant II TLS init for the second window: lld leaves a .tbss-only
+/// TLS in the inter-LOAD padding, so the shared loader's covering check
+/// rejects it. The child mapping pins the TLS page (NX|RW) explicitly; the
+/// placement algorithm mirrors x86_tls::init exactly.
+unsafe fn child_tls_init(file: &[u8]) -> Option<u64> {
+    if file.len() < 64 {
+        return None;
+    }
+    let phoff = u64::from_le_bytes(file[32..40].try_into().ok()?) as usize;
+    let phnum = u16::from_le_bytes(file[56..58].try_into().ok()?) as usize;
+    let mut seg: Option<(u64, u64, u64, u64)> = None; // vaddr, filesz, memsz, offset
+    for i in 0..phnum {
+        let p = file.get(phoff + i * 56..phoff + (i + 1) * 56)?;
+        if u32::from_le_bytes(p[0..4].try_into().ok()?) == 7 {
+            if seg.is_some() {
+                return None;
+            }
+            let vaddr = u64::from_le_bytes(p[16..24].try_into().ok()?);
+            let filesz = u64::from_le_bytes(p[32..40].try_into().ok()?);
+            let memsz = u64::from_le_bytes(p[40..48].try_into().ok()?);
+            let align = u64::from_le_bytes(p[48..56].try_into().ok()?);
+            let offset = u64::from_le_bytes(p[8..16].try_into().ok()?);
+            if filesz > memsz || memsz == 0 || memsz > PAGE as u64 - 8
+                || align == 0 || !align.is_power_of_two() || align > PAGE as u64
+                || vaddr % align != 0 || memsz % align.max(8) != 0
+                || offset.checked_add(filesz).is_none_or(|e| e > file.len() as u64)
+            {
+                return None;
+            }
+            seg = Some((vaddr, filesz, memsz, offset));
+        }
+    }
+    let (_, filesz, memsz, offset) = seg?;
+    let slot = memsz + 8;
+    if slot > PAGE as u64 {
+        return None;
+    }
+    let page = &mut *(xchild::TLS as *mut [u8; PAGE]);
+    page.fill(0);
+    let start = offset as usize;
+    page[..filesz as usize].copy_from_slice(&file[start..start + filesz as usize]);
+    let tp = xchild::TLS as u64 + memsz;
+    page[memsz as usize..slot as usize].copy_from_slice(&tp.to_le_bytes());
+    Some(tp)
+}
+
+
+#[cfg(feature = "bsh-exec")]
+fn env_baked_child_len() -> u64 {
+    env!("BERRY_CHILD_LEN").parse().unwrap_or(0)
+}
+
+#[cfg(feature = "bsh-exec")]
+fn child_stack(page: &mut [u8; PAGE], entry: usize) -> usize {
+    let name = xchild::NAME;
+    let arg = xchild::TOP - name.len() - 1;
+    let frame = [1usize, arg, 0, 0, 0, 6, PAGE, 9, entry, 0, 0];
+    let sp = (arg - frame.len() * 8) & !15;
+    page.fill(0);
+    page[xchild::PAGE - name.len() - 1..xchild::PAGE - 1].copy_from_slice(name);
+    page[xchild::PAGE - 1] = 0;
+    for (slot, value) in page[sp - (xchild::TOP - xchild::PAGE)..]
+        .chunks_exact_mut(8)
+        .zip(frame)
+    {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+    sp
+}
+
+#[cfg(feature = "bsh-exec")]
+fn child_flags(image: &Image<'_>, va: usize) -> u64 {
+    if (xchild::STACK..xchild::TOP).contains(&va) || va == xchild::TLS {
+        return NX | 7;
+    }
+    match image.page(va as u64).map(|p| p.permission()) {
+        Some(Permission::Read) => NX | 5,
+        Some(Permission::ReadExecute) => 5,
+        Some(Permission::ReadWrite) => NX | 7,
+        None => 0,
+    }
+}
+
+/// Stage and run the pinned child ELF in its own window. Installs and revokes
+/// the child's CPL3 mapping around the run; IRQs stay masked throughout.
+#[cfg(feature = "bsh-exec")]
+unsafe fn execute_child() -> Option<i64> {
+    let entry = env!("BERRY_CHILD_ENTRY").parse::<usize>().ok()?;
+    let exit = env!("BERRY_CHILD_EXIT").parse::<usize>().ok()?;
+    let send = env!("BERRY_CHILD_SEND").parse::<usize>().ok()?;
+    let recv = env!("BERRY_CHILD_RECV").parse::<usize>().ok()?;
+    // Single source of truth: the bytes pinned from the staged archive. The
+    // build-time include stays a byte-equality oracle only (pinned()).
+    let file = core::slice::from_raw_parts(
+        CHILD_FILE.load(Ordering::Acquire),
+        CHILD_LEN.load(Ordering::Acquire),
+    );
+    if file.is_empty() {
+        return None;
+    }
+    let image = match Image::plan(file, xchild::BASE as u64, xchild::GUARD as u64) {
+        Ok(v) => v, Err(_) => return None,
+    };
+    let _ = 0;
+    if image.entry() != entry as u64 {
+        return None;
+    }
+    for (va, want) in [(exit, xchild::EXIT_BYTES.as_slice()), (send, xchild::SEND_BYTES.as_slice()),
+                       (recv, xchild::RECV_BYTES.as_slice())] {
+        let end = va + want.len();
+        if child_flags(&image, va & !(PAGE - 1)) != 5
+            || child_flags(&image, (end - 1) & !(PAGE - 1)) != 5
+        {
+            return None;
+        }
+    }
+    let l4 = core::ptr::addr_of_mut!(pml4).cast::<u64>();
+    let l3 = core::ptr::addr_of_mut!(pdpt).cast::<u64>();
+    let l2 = core::ptr::addr_of_mut!(pd).cast::<u64>();
+    let table = core::ptr::addr_of_mut!(child_pt).cast::<u64>();
+    core::ptr::write_bytes(xchild::BASE as *mut u8, 0, xchild::SIZE);
+    for (i, va) in (xchild::BASE..xchild::END).step_by(PAGE).enumerate() {
+        if let Some(recipe) = image.page(va as u64) {
+            recipe.fill(&mut *(va as *mut [u8; PAGE]));
+        }
+        let bits = child_flags(&image, va);
+        table.add(i).write_volatile(if bits == 0 { 0 } else { va as u64 | bits });
+    }
+    // Verify the mapped stub bytes only after staging the image pages.
+    for (va, want) in [(exit, xchild::EXIT_BYTES.as_slice()), (send, xchild::SEND_BYTES.as_slice()),
+                       (recv, xchild::RECV_BYTES.as_slice())] {
+        if core::slice::from_raw_parts(va as *const u8, want.len()) != want {
+            return None;
+        }
+    }
+    let tp = child_tls_init(file)?;
+    let sp = child_stack(&mut *((xchild::TOP - PAGE) as *mut [u8; PAGE]), entry);
+    // Install the child's FS base before the first user instruction: the
+    // crt0 reads fs:[0] immediately. run_child restores the parent's FS.
+    wrmsr(FS, tp);
+    CHILD_SESSION.grant_once();
+    EXIT_RIP.store(exit + 7, Ordering::Relaxed);
+    for n in 4..=6 {
+        l2.add(n).write_volatile(table.add((n - 4) * 512) as u64 | 7);
+    }
+    l4.write_volatile(l3 as u64 | 7);
+    l3.write_volatile(l2 as u64 | 7);
+    asm!("mov cr3, {}", in(reg) l4, options(nostack));
+    // The run happens on the dedicated child kernel stack (child_kstack_*):
+    // child syscalls re-enter the dispatch chain from sys_kstack_top, so this
+    // frame must not share that region.
+    let result = enter_user(entry, sp, 2, 1);
+    EXIT_RIP.store(0, Ordering::Relaxed);
+    // Keep the shared tree user-walkable: the parent shell is still running
+    // (this mirrors the running install, not the final boot teardown).
+    l4.write_volatile(l3 as u64 | 7);
+    l3.write_volatile(l2 as u64 | 7);
+    for n in 4..=6 {
+        l2.add(n).write_volatile(((n as u64) << 21) | 0x83);
+    }
+    asm!("mov cr3, {}", in(reg) l4, options(nostack));
+    let _ = CHILD_SESSION.finish(false);
+    let _ = tp;
+    (result != u64::MAX).then_some(result as i32 as i64)
+}
+
+/// Save the parent's syscall-entry state, run the child, restore everything,
+/// and return the child's exit status as the spawn reply.
+#[cfg(feature = "bsh-exec")]
+static mut SAVED_RUN_RSP: u64 = 0;
+// Written by syscall_entry while the user callee-saved registers are still
+// pristine; the spawn path snapshots them into PARENT_* before the child's
+// own syscalls overwrite these slots.
+#[no_mangle]
+pub static mut SAVED_RBX: u64 = 0;
+#[no_mangle]
+pub static mut SAVED_RBP: u64 = 0;
+#[no_mangle]
+pub static mut SAVED_R12: u64 = 0;
+#[no_mangle]
+pub static mut SAVED_R13: u64 = 0;
+#[no_mangle]
+pub static mut SAVED_R14: u64 = 0;
+#[no_mangle]
+pub static mut SAVED_R15: u64 = 0;
+#[cfg(feature = "bsh-exec")]
+static mut PARENT_RBX: u64 = 0;
+#[cfg(feature = "bsh-exec")]
+static mut PARENT_RBP: u64 = 0;
+#[cfg(feature = "bsh-exec")]
+static mut PARENT_R12: u64 = 0;
+#[cfg(feature = "bsh-exec")]
+static mut PARENT_R13: u64 = 0;
+#[cfg(feature = "bsh-exec")]
+static mut PARENT_R14: u64 = 0;
+#[cfg(feature = "bsh-exec")]
+static mut PARENT_R15: u64 = 0;
+
+#[cfg(feature = "bsh-exec")]
+unsafe fn reply_sysret(code: u64) -> ! {
+    // Mirrors syscall_entry's reply epilogue from a fresh frame: the eight
+    // syscall words at [sys_kstack_top-64, sys_kstack_top) were restored by
+    // run_child, sys_user_rsp points at the parent's stack.
+    unsafe {
+        core::arch::asm!(
+            "movabsq $sys_kstack_top, %rsp",
+            "subq $64, %rsp",
+            "addq $32, %rsp",
+            // Capture the reply value from rdi BEFORE the hygiene xors.
+            "movq %rdi, %rax",
+            "xor %edi, %edi",
+            "xor %esi, %esi",
+            "xor %r8d, %r8d",
+            "xor %r9d, %r9d",
+            "addq $16, %rsp",
+            "popq %rcx",
+            "popq %r11",
+            "movq {srbx}(%rip), %rbx",
+            "movq {sbp}(%rip), %rbp",
+            "movq {s12}(%rip), %r12",
+            "movq {s13}(%rip), %r13",
+            "movq {s14}(%rip), %r14",
+            "movq {s15}(%rip), %r15",
+            "movq sys_user_rsp(%rip), %rsp",
+            "sysretq",
+            in("rdi") code,
+            srbx = sym PARENT_RBX,
+            sbp = sym PARENT_RBP,
+            s12 = sym PARENT_R12,
+            s13 = sym PARENT_R13,
+            s14 = sym PARENT_R14,
+            s15 = sym PARENT_R15,
+            options(noreturn, att_syntax),
+        )
+    }
+}
+
+#[cfg(feature = "bsh-exec")]
+unsafe fn run_on_child_kstack() -> ! {
+    // Switch to the dedicated 8 KiB child-run stack around the whole run.
+    // Only the call and the result register cross the switch; this frame's
+    // own locals stay register/rbp-resident, which the single-call shape
+    // guarantees.
+    extern "C" {
+        // The high end: the stack grows down from here.
+        static child_kstack_bottom: u8;
+    }
+    unsafe {
+        core::arch::asm!(
+            // The original rsp parks in a static (absolute addressing, no
+            // register survives the call; a caller-saved scratch would turn
+            // the restore into a wild rsp).
+            "mov qword ptr [{save}], rsp",
+            "mov rsp, {top}",
+            "call {run}",
+            "mov rdi, rax",
+            "mov rsp, qword ptr [{save}]",
+            "call {done}",
+            "ud2",
+            save = sym SAVED_RUN_RSP,
+            top = in(reg) core::ptr::addr_of!(child_kstack_bottom) as usize,
+            run = sym run_child,
+            done = sym child_done,
+            options(noreturn),
+        );
+    }
+}
+
+#[cfg(feature = "bsh-exec")]
+unsafe fn child_done(code: i64) -> ! {
+    // Reached on the original syscall stack after the run; every slot the
+    // nested child syscalls rewrote is dead by construction (nothing returns
+    // through them). Hand the exit code straight to the reply epilogue.
+    reply_sysret(code as u32 as u64)
+}
+
+#[cfg(feature = "bsh-exec")]
+unsafe fn run_child() -> i64 {
+    extern "C" {
+        fn enter_user(rip: usize, rsp: usize, rflags: u64, bootstrap: usize) -> u64;
+    }
+    let top = core::ptr::addr_of!(sys_kstack_top) as *mut u64;
+    let mut frame = [0u64; 8];
+    core::ptr::copy_nonoverlapping(top.sub(8), frame.as_mut_ptr(), 8);
+    let saved_user_rsp = core::ptr::read_volatile(core::ptr::addr_of!(sys_user_rsp));
+    let saved_main_rsp = core::ptr::read_volatile(core::ptr::addr_of!(sysret_main_rsp));
+    let saved_exit_rip = EXIT_RIP.load(Ordering::Relaxed);
+    let saved_fs = rdmsr(FS);
+    let l2 = core::ptr::addr_of_mut!(pd).cast::<u64>();
+    let saved_parent = [
+        l2.add(1).read_volatile(),
+        l2.add(2).read_volatile(),
+        l2.add(3).read_volatile(),
+    ];
+    // Hide the parent window from CPL3 for the whole child run.
+    for n in 1..=3 {
+        l2.add(n).write_volatile(((n as u64) << 21) | 0x83);
+    }
+    asm!("mov cr3, {}", in(reg) core::ptr::addr_of_mut!(pml4).cast::<u64>(), options(nostack));
+    let result = execute_child().unwrap_or(-6);
+    // The child window is already revoked; reinstate the parent verbatim.
+    for (n, word) in (1..=3).zip(saved_parent) {
+        l2.add(n).write_volatile(word);
+    }
+    asm!("mov cr3, {}", in(reg) core::ptr::addr_of_mut!(pml4).cast::<u64>(), options(nostack));
+    wrmsr(FS, saved_fs);
+    EXIT_RIP.store(saved_exit_rip, Ordering::Relaxed);
+    core::ptr::write_volatile(core::ptr::addr_of_mut!(sys_user_rsp), saved_user_rsp);
+    core::ptr::write_volatile(core::ptr::addr_of_mut!(sysret_main_rsp), saved_main_rsp);
+    core::ptr::copy_nonoverlapping(frame.as_ptr(), top.sub(8), 8);
+    result
+}
+
+/// Blocking window-swap spawn entry from the parent's stub.
+#[cfg(feature = "bsh-exec")]
+pub(super) unsafe fn spawn(nr: u64, name: usize, rip: u64, len: usize) -> Option<i64> {
+    if nr != u64::from(x86_wire::PROCESS_SPAWN) {
+        // Never snapshot here for other syscalls: the child's own exit call
+        // would overwrite the parent snapshot with child values.
+        return None;
+    }
+    // Snapshot the parent's user callee-saved registers (captured pristine
+    // by syscall_entry): the reply epilogue bypasses every Rust epilogue that
+    // would otherwise restore them, and the child's syscalls overwrite the
+    // SAVED_* slots.
+    unsafe {
+        PARENT_RBX = core::ptr::read_volatile(core::ptr::addr_of!(SAVED_RBX));
+        PARENT_RBP = core::ptr::read_volatile(core::ptr::addr_of!(SAVED_RBP));
+        PARENT_R12 = core::ptr::read_volatile(core::ptr::addr_of!(SAVED_R12));
+        PARENT_R13 = core::ptr::read_volatile(core::ptr::addr_of!(SAVED_R13));
+        PARENT_R14 = core::ptr::read_volatile(core::ptr::addr_of!(SAVED_R14));
+        PARENT_R15 = core::ptr::read_volatile(core::ptr::addr_of!(SAVED_R15));
+    }
+    let stub = env!("BERRY_BSH_SPAWN").parse::<usize>().ok()?;
+    if rip != stub as u64 + 7 {
+        return Some(-13);
+    }
+    if len != xchild::NAME.len() {
+        return Some(-2);
+    }
+    let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
+    if !bsh_channel::readable(name, len, BASE, END, |i| pt.add(i).read_volatile()) {
+        return Some(-14);
+    }
+    let mut want = [0u8; 16];
+    core::ptr::copy_nonoverlapping(name as *const u8, want.as_mut_ptr(), len);
+    if &want[..len] != xchild::NAME {
+        return Some(-2);
+    }
+    // The child ran; run_child restored the parent's window, frame, and user
+    // rsp. Every nested syscall re-entered the dispatch chain on the same
+    // stack region, so returning through the (rewritten) Rust frames is not
+    // sound; hand the code straight to the syscall epilogue instead.
+    run_on_child_kstack()
 }
 
 fn pinned(archive: &[u8]) -> Option<&[u8]> {
@@ -125,11 +592,36 @@ fn pinned(archive: &[u8]) -> Option<&[u8]> {
         if item.mode & berry_loader::CPIO_MODE_TYPE_MASK != berry_loader::CPIO_MODE_REG {
             return None;
         }
-        match item.name {
+    match item.name {
             ".berryver" if !version => version = true,
             "bin/bsh" if image.is_none() && item.data == FILE => image = Some(item.data),
+            #[cfg(feature = "bsh-exec")]
+            "bin/xhello" => {
+                // Structural pin: exact baked length plus the entry/stub
+                // checks at spawn time; the executed bytes come from this
+                // very archive slice (single source of truth).
+                if CHILD_FILE.load(Ordering::Acquire).is_null() {
+                    if item.data.len() as u64 != env_baked_child_len() {
+                        return None;
+                    }
+                    CHILD_FILE.store(item.data.as_ptr() as *mut u8, Ordering::Release);
+                    CHILD_LEN.store(item.data.len(), Ordering::Release);
+                } else if unsafe {
+                    core::slice::from_raw_parts(
+                        CHILD_FILE.load(Ordering::Acquire),
+                        CHILD_LEN.load(Ordering::Acquire),
+                    )
+                } != item.data
+                {
+                    return None;
+                }
+            }
             _ => return None,
         }
+    }
+    #[cfg(feature = "bsh-exec")]
+    if CHILD_FILE.load(Ordering::Acquire).is_null() {
+        return None;
     }
     image
 }

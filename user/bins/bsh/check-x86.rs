@@ -41,8 +41,9 @@ fn main() {
         None => &STUBS[..0],
         Some(arg) if arg == "--guest-exit" => &STUBS[..1],
         Some(arg) if arg == "--guest-stdio" => &STUBS[..3],
-        Some(arg) if arg == "--guest-input" => &STUBS[..],
-        _ => panic!("expected --guest-exit, --guest-stdio or --guest-input"),
+        Some(arg) if arg == "--guest-input" => &STUBS[..4],
+        Some(arg) if arg == "--guest-exec" => &STUBS[..],
+        _ => panic!("expected --guest-exit, --guest-stdio, --guest-input or --guest-exec"),
     };
     assert!(args.next().is_none());
     for (stub, addr) in stubs.iter().zip(check_traps(&asm, &map, stubs)) {
@@ -237,7 +238,7 @@ struct Stub {
     trap: u64,
 }
 
-const STUBS: [Stub; 4] = [
+const STUBS: [Stub; 5] = [
     Stub {
         symbol: "__berry_x86_process_exit",
         section: ":(.text.berry_x86_exit)",
@@ -265,6 +266,12 @@ const STUBS: [Stub; 4] = [
         section: ":(.text.berry_x86_wait)",
         code: &[0x49, 0x89, 0xca, 0xb8, 4, 0, 0x52, 0x21, 0x0f, 5, 0xc3],
         trap: 8,
+    },
+    Stub {
+        symbol: "__berry_x86_guest_spawn",
+        section: ":(.text.berry_x86_spawn)",
+        code: &[0xb8, 0x54, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3],
+        trap: 5,
     },
 ];
 

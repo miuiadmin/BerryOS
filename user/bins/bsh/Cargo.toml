@@ -13,6 +13,11 @@ edition = "2021"
 # rootfs 相第 8 标记，不依赖交互输入（rootfs 相 stdin=/dev/null）。
 license = "Apache-2.0"
 
+[features]
+# x86 换窗 spawn 派发：需同时启用 berry-sys/x86-guest-spawn（桩符号），
+# 由 tools/check-bsh-x86.sh --exec 统一开启。生产 ARM64 路径不受影响。
+x86-guest-exec = []
+
 [workspace]
 
 [dependencies]
