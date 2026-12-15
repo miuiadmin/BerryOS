@@ -138,9 +138,11 @@ bash tools/check-bsh-x86.sh
 
 **同一实验原盘、两条输入路径**：`--interactive` 只制作一次 raw 盘，分别用独立固件变量和写时快照引导。无显卡时从 COM1 等 IRQ4；存在可用 GOP 时屏幕由内核独占，输入仅取 PS/2，等 IRQ1。窗口路径在宿主关闭串口输入；诊断串口只镜像输出，缺失不得阻断本地显示。每次提示后先核实屏幕和休眠状态，再经 QMP 虚拟键盘发送新的随机命令；最终逐像素核对提示符、两条命令、两次结果及退出行。独立 `berry.bsh-window.v1` 将屏幕、串口镜像、执行轨迹和原串口门外部指纹关联，要求两路同盘、同构建、不同挑战。`python3 tools/smoke-bsh-input.py --verify-window LOG_DIR-window COMMIT SHA256` 用 CI 外部指纹离线复核两路。设置 `BERRY_BSH_EXPERIMENT_IMG` 为尚不存在的文件路径，可在两路验收通过后保留实测原盘（仅用于测试，退出后停机，非完整系统）。该实验只验证 QEMU/OVMF 客机通路，非 VMware 或 VirtualBox 前台键盘实证，也不是产品发行。
 
-**同内核连续会话（非发行）**：`--sessions CODE.fd VARS.fd LOG_DIR` 使用同一份受审 bsh 用户 ELF 与独立 `bsh-session` 内核。正常 `exit` 不再绑定验收码；内核只在收到 EOF、已实际唤醒、停用设备、撤销会话、恢复 FS 和主管映射并回读成功后重建。清零整段 6 MiB 用户窗口，重新装载 ELF、栈与 TLS；重置输入缓存、修饰键、唤醒计数和屏幕，每轮创建独立授权对象，绝不从 DEAD 回授。异常清偿失败即终止，避免崩溃重启循环。单执行体串行重建不等同于通用进程管理或用户身份隔离。
+**同内核连续会话（非发行）**：`--sessions CODE.fd VARS.fd LOG_DIR` 使用同一份受审 bsh 用户 ELF 与独立 `bsh-session` 内核。正常 `exit` 不再绑定验收码；内核只在收到 EOF、已实际唤醒、停用设备、撤销会话、恢复 FS 和内核专属映射并回读成功后重建。清零整段 6 MiB 用户窗口，重新装载 ELF、栈与 TLS；重置输入缓存、修饰键、唤醒计数和屏幕，每轮创建独立授权对象，绝不从 DEAD 回授。异常清偿失败即终止，避免崩溃重启循环。单执行体串行重建不等同于通用进程管理或用户身份隔离。
 
-机器门 `berry.bsh-session.v1`：一盘分别经无显卡 COM1 与 GOP/PS2 两次启动；每次只进一次 EFI，第一轮随机 echo 两次后 `exit 7`，第二轮首条 `history` 只能看到自身，再随机 echo 和 `exit 3`，第三轮回到真实 `bsh> ` 并在内核休眠。退出码由宿主检查而非内核指定。逐轮核对真实入口、命令执行、等待、退出、屏幕清除和输出，旧 `--interactive`、四靴及已发版本保持独立。仅此实验可用 `BERRY_BSH_SESSION_IMG` 保留通过两路验证的同一 raw 盘。
+机器门 `berry.bsh-session.v1`：一盘分别经无显卡 COM1 与 GOP/PS2 两次启动；每次只进一次 EFI，第一轮随机 echo 两次后 `exit 7`，第二轮首条 `history` 只能看到自身，再随机 echo 和 `exit 3`，第三轮回到真实 `bsh> ` 并在内核休眠。退出码由宿主检查而非内核指定。逐轮核对真实入口、命令执行、等待、退出、屏幕清除和输出，旧 `--interactive`、四靴及已发版本保持独立。用 `BERRY_BSH_SESSION_IMG` 保留通过两路验证的同一 raw 盘。
+
+**无串口 SATA 追加门**：CI 将上述原盘按同一哈希直接挂到 q35 SATA，`-serial none`、宿主标准输入关闭，第三次独立引导。仅以真实屏幕像素判断何时发送 PS/2 按键，按每个提示符核实 CPL0 HLT，覆盖两次退出、历史清空、第三次等待。`berry.bsh-sata.v1` 绑定原两路证据、七张屏幕、三次执行轨迹与三枚独立挑战。离线用 `python3 tools/smoke-bsh-sata.py --verify SESSION_DIR SATA_DIR COMMIT SHA256`；提交与摘要从独立 CI 日志取得。该验收不改变发行目录或磁盘格式，不替代双虚拟机窗口验收。
 
 **四靴离线断言（`berry.bsh-start.v1`）**：`--boot` 一次执行只用一个新日志目录，四路各产 `.log` 与 `.json`；末尾输出一行 JSON，包含四路结果、执行入口次数、受测版本及整组 SHA-256。重验命令 `python3 tools/smoke-bsh-start.py --verify LOG_DIR COMMIT SHA256`，其中 `COMMIT` 是当次 checkout 的完整提交（PR 通常为合并预演提交），两个值须从独立可信 CI 日志取得，而不是从待测目录自证。只接受八个普通文件，逐一重验精确回执、具名执行序列、同组标识、固件、内核和用户文件的同异关系；缺失、错配、重复键、额外陷入、旧结果重放到另一提交均须非零退出。摘要固定取证文件，不等价于平台签名或前台实机证明。复验无需启动虚拟机或网络。
 
