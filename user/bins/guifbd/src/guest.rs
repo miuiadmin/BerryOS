@@ -603,6 +603,7 @@ struct WmFace {
 /// 诚实形）。`token == 0` = P5 COMMIT 面（无回执域——COMMIT wire 无 token
 /// 位，呈现证据 = vblank 拍 + 一次性 `P5C ok` 行）。
 struct PendingFrame {
+    feedback_target: u64,
     token: u32,
     /// SUBMIT 随行 buffer 别名（已入 held——latch 呈现后归 RELEASE 面）/
     /// P5 面 = 槽 VMO（服务端持有，不入 held；别名生命周期挂槽，blit
@@ -716,6 +717,9 @@ struct Srv<'a> {
     /// wm 表跟随面（私有通道版——见 `WmFace` 注；Disabled/未接入 = 快照
     /// 恒空，wid 全归 AppCompat）。
     wm: WmFace,
+    frame_tx: Handle,
+    frame_feedback: berry_pwproto::frame::Producer,
+    feedback_visible: bool,
     /// 当前带集（`plan_bands` 产物——双调用点：boot 拍 fallback 底带起步
     /// + 快照接入拍随真值重算）。
     bands: [Option<BandPlan>; BAND_SLOTS],
@@ -864,6 +868,9 @@ impl<'a> Srv<'a> {
             // 窗投递交接——poll_wm 臂接收），10s 帽同拍起算；带集 = fallback
             // 底带（band_replan boot 拍——快照接入拍重算是双调用点之二）；
             // 缓存 None 时双写/重放全短路（带面禁用零回归）。
+            frame_tx: 0,
+            frame_feedback: Default::default(),
+            feedback_visible: false,
             wm: WmFace {
                 entries: [wm_entry_zero(); gp::WM_WINDOWS_MAX],
                 count: 0,
@@ -1186,6 +1193,7 @@ impl<'a> Srv<'a> {
             }
             return;
         };
+        self.publish_frame(pf.feedback_target, presented_ns);
         if pf.token != 0 {
             self.present_seq = self.present_seq.wrapping_add(1);
             let rec = gp::FrameTimingRep {
@@ -1213,6 +1221,15 @@ impl<'a> Srv<'a> {
         if self.rel_park.is_some() {
             self.answer_release();
         }
+    }
+
+    // Only successful, visible, budgeted periodic frames enter the aggregate.
+    fn publish_frame(&mut self, target: u64, done: u64) {
+        let tx = self.frame_tx;
+        if tx == 0 || !self.feedback_visible || self.panel.per_frame() { return; }
+        self.frame_feedback.observe(target, self.panel.period_ns(), done, |msg| {
+            berry_channel_send(tx, msg.as_ptr(), msg.len(), core::ptr::null(), 0) == 0
+        });
     }
 
     /// 在途帧压弃（新 P2 到席 / UNSQUASHABLE 除外）：回执环记 DISCARDED、
@@ -1578,6 +1595,15 @@ impl<'a> Srv<'a> {
         }
         if s != 0 {
             trap(); // 非 -EAGAIN 错码 = 交接通道链断（boot 定值接线，真死亡面）
+        }
+        // Optional send-only feedback endpoint; never extend the WM deadline.
+        if nb == 1 && msg[0] == b'f' {
+            if nh == 1 && self.frame_tx == 0 {
+                self.frame_tx = hout[0];
+            } else {
+                close_all(&hout[..nh]);
+            }
+            return true;
         }
         if nb == 1 && msg[0] == b'm' && nh == 1 {
             // 随行 handle 持全四权（内核 channel_create 两端恒授、权随消息
@@ -2677,6 +2703,7 @@ impl<'a> Srv<'a> {
                 self.reveal = Some(RevealRun {
                     step: RevealStep::new(now),
                     frame: PendingFrame {
+                        feedback_target: 0, // exclude splash reveal
                         token,
                         vmo: hvmo,
                         full,
@@ -2706,6 +2733,11 @@ impl<'a> Srv<'a> {
             && self.wm.state == WmPrivState::Active
             && table_lagging(self.wm.dirty, self.wm.get_inflight, false)
             && class_reads_table(class);
+        let feedback_target = if target_present_ns >= now && !self.panel.per_frame() {
+            target_present_ns
+        } else {
+            0
+        };
         if latch_ns <= now && !defer_table && !held_gate {
             // —— 即时呈现（P1 特例）：blit + 抽样 + 回执环 + 应答 ——
             // （带裁剪/vgpu 钩子/带缓存/带重放统一在 blit_and_sample 共尾
@@ -2720,6 +2752,7 @@ impl<'a> Srv<'a> {
                 return;
             };
             self.present_seq = self.present_seq.wrapping_add(1);
+            self.publish_frame(feedback_target, presented_ns);
             // 刀4 P3 五元组：呈现归属拍 = 下一将拍点全点序（panel.next_seq
             // ——与 vblank 事件 seq 同域，T6 一号到底）；refresh = 呈现时
             // 面板周期；flags = PRESENTED 恒置（即时面无弃帧）+ FULL 位。
@@ -2749,6 +2782,7 @@ impl<'a> Srv<'a> {
         let mut rcopy = [gp::Rect { x: 0, y: 0, w: 0, h: 0 }; gp::DAMAGE_MAX];
         rcopy[..rect_count].copy_from_slice(&rects[..rect_count]);
         self.pending = Some(PendingFrame {
+            feedback_target,
             token,
             vmo: hvmo,
             full,
@@ -2803,6 +2837,7 @@ impl<'a> Srv<'a> {
         class: SurfaceClass,
         surface_id: u32,
     ) -> (bool, bool, usize) {
+        self.feedback_visible = false;
         let fbw = self.w as u32;
         let fbh = self.h as u32;
         let fullrect = gp::Rect { x: 0, y: 0, w: fbw, h: fbh };
@@ -2847,6 +2882,7 @@ impl<'a> Srv<'a> {
         let own_idx = plan.own;
         let occ_n = plan.occ_n;
         let final_n = plan.final_n;
+        self.feedback_visible = final_n != 0 && !plan.overflow;
         if plan.overflow && !self.diag_overflow_loud {
             self.diag_overflow_loud = true;
             eprintln!("guifbd: clip overflow (pieces dropped) cls={:?}", class);
@@ -3499,6 +3535,7 @@ impl<'a> Srv<'a> {
                         // 迁权，槽复用竞态面 = latch 读失败 loud 弃）。
                         self.slots[slot as usize].commit_target = target;
                         self.pending = Some(PendingFrame {
+                            feedback_target: 0,
                             token: 0,
                             vmo: self.slots[slot as usize].vmo,
                             full: true,

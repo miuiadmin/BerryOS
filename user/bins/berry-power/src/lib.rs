@@ -252,7 +252,7 @@ pub struct PowerCore {
     pub thermal_level: Option<u8>,
     /// 最近 modem 尾能窗（遥测 only——PM-05 尾能面，消费随维护窗刀）。
     pub modem_tail_ms: Option<u32>,
-    /// 连续掉帧数（Jank 闭环输入——帧统计遥测面未接前恒 0，见 [`plan`]
+    /// 连续掉帧数（Jank 闭环输入——仅新鲜私有显示反馈有效，见 [`plan`]
     /// 模块留窗注）。
     pub jank_misses: u32,
     /// 访存停顿率（Q10 定点——PMU/LLC 遥测未接前恒 0 = 计算受限口径，
