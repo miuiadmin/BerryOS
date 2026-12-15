@@ -40,6 +40,8 @@ mod efi_keyboard;
 mod bsh_start;
 #[cfg(feature = "bsh-stdio")]
 mod bsh_channel;
+#[cfg(feature = "bsh-input")]
+mod bsh_uart;
 #[cfg(not(feature = "mini-shell"))]
 mod efi_console;
 #[cfg(not(feature = "mini-shell"))]
@@ -781,7 +783,7 @@ fn make_gate(isr: usize, ist: u8) -> GateEntry {
 }
 
 fn idt_init() {
-    // 0..31 CPU 异常门（P7-x2）+ 0x20 定时器门（P7-x1）。32..255 无门 →
+    // 0..31 CPU 异常门 + 0x20 定时器门。仅 bsh-input 另装 IRQ4。其他向量无门 →
     // 触发即 #GP(13) → dump + EXC panic halt（有门可观测，三重故障路退役）。
     let stubs: [usize; 32] = [
         core::ptr::addr_of!(exc_stub_0) as usize,
@@ -823,6 +825,8 @@ fn idt_init() {
             idt.add(v).write(make_gate(*s, 0));
         }
         idt.add(0x20).write(make_gate(core::ptr::addr_of!(timer_isr) as usize, 0));
+        #[cfg(feature = "bsh-input")]
+        idt.add(0x24).write(make_gate(core::ptr::addr_of!(bsh_uart::bsh_rx_irq) as usize, 0));
         // #DF(8)/#SS(12) 挂 IST1：栈类故障自身常因栈坏——ist=0 会把 handler
         // 落回腐化栈再故障 = 三重故障静默退场；IST1 专用栈保住 dump 面。
         // （lidt 起 ist=1 门就可能真读 TSS——gdt_tss_init 必须已先跑。）

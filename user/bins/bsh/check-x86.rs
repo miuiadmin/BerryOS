@@ -40,8 +40,9 @@ fn main() {
     let stubs = match args.next() {
         None => &STUBS[..0],
         Some(arg) if arg == "--guest-exit" => &STUBS[..1],
-        Some(arg) if arg == "--guest-stdio" => &STUBS[..],
-        _ => panic!("expected --guest-exit or --guest-stdio"),
+        Some(arg) if arg == "--guest-stdio" => &STUBS[..3],
+        Some(arg) if arg == "--guest-input" => &STUBS[..],
+        _ => panic!("expected --guest-exit, --guest-stdio or --guest-input"),
     };
     assert!(args.next().is_none());
     for (stub, addr) in stubs.iter().zip(check_traps(&asm, &map, stubs)) {
@@ -236,7 +237,7 @@ struct Stub {
     trap: u64,
 }
 
-const STUBS: [Stub; 3] = [
+const STUBS: [Stub; 4] = [
     Stub {
         symbol: "__berry_x86_process_exit",
         section: ":(.text.berry_x86_exit)",
@@ -257,6 +258,12 @@ const STUBS: [Stub; 3] = [
         code: &[
             0x49, 0x89, 0xca, 0xb8, 0x53, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3,
         ],
+        trap: 8,
+    },
+    Stub {
+        symbol: "__berry_x86_object_wait_one",
+        section: ":(.text.berry_x86_wait)",
+        code: &[0x49, 0x89, 0xca, 0xb8, 4, 0, 0x52, 0x21, 0x0f, 5, 0xc3],
         trap: 8,
     },
 ];
@@ -392,7 +399,10 @@ mod tests {
     fn stdio_requires_each_exact_entry() {
         let map = format!("{MAP}\n{CHANNEL_MAP}");
         let asm = format!("{ASM}\n{CHANNEL_ASM}");
-        assert_eq!(check_traps(&asm, &map, &STUBS), [0x2000, 0x3000, 0x4000]);
+        assert_eq!(
+            check_traps(&asm, &map, &STUBS[..3]),
+            [0x2000, 0x3000, 0x4000]
+        );
         reject(&asm, &map, 1);
         for row in map.lines() {
             reject(&asm, &format!("{map}\n{row}"), 3);

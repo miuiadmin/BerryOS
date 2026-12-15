@@ -1,4 +1,4 @@
-//! Bootstrap receive + synchronous output, for the pinned, IRQ-off bsh only.
+//! Bootstrap, synchronous output and optional serial input for the pinned bsh.
 //! No blanket process or device authority. Only one owner; never reissued.
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -17,6 +17,38 @@ const EOF: u8 = 4;
 const DEAD: u8 = 5;
 const REJECTED_NULL: u8 = 6;
 
+// Keep the grant mode in the same atomic as the bootstrap/output phase.
+#[cfg(any(test, feature = "bsh-input"))]
+const INPUT: u8 = 0x80;
+#[cfg(not(any(test, feature = "bsh-input")))]
+const INPUT: u8 = 0;
+#[cfg(any(test, feature = "bsh-input"))]
+const IN: u64 = 3;
+
+fn outputs<const N: usize>(
+    base: usize,
+    len: usize,
+    fields: [(usize, usize, usize); N], // address, size, alignment
+) -> Result<[usize; N], i32> {
+    let mut starts = [0; N];
+    for (i, (addr, size, align)) in fields.into_iter().enumerate() {
+        let start = addr.checked_sub(base).ok_or(FAULT)?;
+        let end = start.checked_add(size).ok_or(FAULT)?;
+        if end > len || !addr.is_multiple_of(align) || addr.checked_add(size).is_none() {
+            return Err(FAULT);
+        }
+        if (0..i).any(|j| start < starts[j] + fields[j].1 && starts[j] < end) {
+            return Err(INVALID);
+        }
+        starts[i] = start;
+    }
+    Ok(starts)
+}
+
+fn capacity(stack: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(stack[i..i + 8].try_into().unwrap())
+}
+
 pub struct Session(AtomicU8);
 
 impl Session {
@@ -24,17 +56,101 @@ impl Session {
         Self(AtomicU8::new(0))
     }
 
-    #[cfg(any(test, feature = "bsh-output"))]
+    #[cfg(any(test, all(feature = "bsh-output", not(feature = "bsh-input"))))]
     pub fn grant(&self) -> bool {
         self.0
             .compare_exchange(0, PENDING, Relaxed, Relaxed)
             .is_ok()
     }
 
+    #[cfg(any(test, feature = "bsh-input"))]
+    pub fn grant_input(&self) -> bool {
+        self.0
+            .compare_exchange(0, PENDING | INPUT, Relaxed, Relaxed)
+            .is_ok()
+    }
+
+    #[cfg(any(test, feature = "bsh-input"))]
+    fn check_input(&self, h: u64) -> Result<(), i32> {
+        let raw = self.0.load(Relaxed);
+        let state = raw & !INPUT;
+        if h == BOOT && state == PENDING {
+            return Err(DENIED);
+        }
+        if !matches!(state, DELIVERED | EMPTY | EOF) {
+            return Err(BAD_HANDLE);
+        }
+        match h {
+            IN if raw & INPUT != 0 => Ok(()),
+            OUT | BOOT => Err(DENIED),
+            _ => Err(BAD_HANDLE),
+        }
+    }
+
+    #[cfg(any(test, feature = "bsh-input"))]
+    pub fn input(
+        &self,
+        h: u64,
+        args: [usize; 4],
+        base: usize,
+        stack: &mut [u8],
+        read: impl FnOnce() -> Option<u8>,
+    ) -> i32 {
+        if let Err(e) = self.check_input(h) {
+            return e;
+        }
+        // libc requests one byte-only message with a null handle array.
+        let [bytes, nb, handles, nh] = args;
+        let fields = [(bytes, 1, 1), (nb, 8, 8), (nh, 8, 8)];
+        let [bytes, nb, nh] = match outputs(base, stack.len(), fields) {
+            Ok(offsets) => offsets,
+            Err(e) => return e,
+        };
+        if handles != 0 || capacity(stack, nh) != 0 || capacity(stack, nb) == 0 {
+            return INVALID;
+        }
+        let Some(byte) = read() else {
+            return AGAIN;
+        };
+        stack[bytes] = byte;
+        stack[nb..nb + 8].copy_from_slice(&1u64.to_le_bytes());
+        stack[nh..nh + 8].fill(0);
+        0
+    }
+
+    #[cfg(any(test, feature = "bsh-input"))]
+    pub fn wait(
+        &self,
+        h: u64,
+        args: [usize; 4],
+        base: usize,
+        stack: &mut [u8],
+        wait: impl FnOnce() -> bool,
+    ) -> i32 {
+        if let Err(e) = self.check_input(h) {
+            return e;
+        }
+        let [signals, deadline, observed, _] = args;
+        if signals != 1 || deadline != usize::MAX {
+            return INVALID;
+        }
+        let [obs] = match outputs(base, stack.len(), [(observed, 8, 8)]) {
+            Ok(offsets) => offsets,
+            Err(e) => return e,
+        };
+        if !wait() {
+            return AGAIN;
+        }
+        stack[obs..obs + 8].copy_from_slice(&1u64.to_le_bytes());
+        0
+    }
+
     /// Only fixed bsh bootstrap destinations on its own user stack are accepted.
     /// Validate every range and both capacities before touching any output.
     pub fn receive(&self, h: u64, args: [usize; 4], base: usize, stack: &mut [u8]) -> i32 {
-        let state = self.0.load(Relaxed);
+        let raw = self.0.load(Relaxed);
+        let mode = raw & INPUT;
+        let state = raw & !INPUT;
         if h == OUT && matches!(state, DELIVERED | EMPTY | EOF) {
             return DENIED;
         }
@@ -43,37 +159,33 @@ impl Session {
         }
         if state != PENDING {
             if state == DELIVERED {
-                self.0.store(EMPTY, Relaxed);
+                self.0.store(EMPTY | mode, Relaxed);
             }
             return AGAIN;
         }
-        let mut starts = [0usize; 4];
-        let sizes = [ARGS.len(), 8, 4, 8];
-        for i in 0..4 {
-            let Some(start) = args[i].checked_sub(base) else {
-                return FAULT;
-            };
-            let Some(end) = start.checked_add(sizes[i]) else {
-                return FAULT;
-            };
-            if end > stack.len() || (i != 0 && !args[i].is_multiple_of(sizes[i])) {
-                return FAULT;
-            }
-            if (0..i).any(|j| start < starts[j] + sizes[j] && starts[j] < end) {
-                return INVALID;
-            }
-            starts[i] = start;
-        }
-        let [bytes, nb, handles, nh] = starts;
-        let cap = |i| u64::from_le_bytes(stack[i..i + 8].try_into().unwrap());
-        if cap(nb) < ARGS.len() as u64 || cap(nh) < 1 {
+        let count = if mode != 0 { 2 } else { 1 };
+        let fields = [
+            (args[0], ARGS.len(), 1),
+            (args[1], 8, 8),
+            (args[2], 4 * count, 4),
+            (args[3], 8, 8),
+        ];
+        let [bytes, nb, handles, nh] = match outputs(base, stack.len(), fields) {
+            Ok(offsets) => offsets,
+            Err(e) => return e,
+        };
+        if capacity(stack, nb) < ARGS.len() as u64 || capacity(stack, nh) < count as u64 {
             return INVALID;
         }
         stack[bytes..bytes + ARGS.len()].copy_from_slice(ARGS);
         stack[nb..nb + 8].copy_from_slice(&(ARGS.len() as u64).to_le_bytes());
         stack[handles..handles + 4].copy_from_slice(&(OUT as u32).to_le_bytes());
-        stack[nh..nh + 8].copy_from_slice(&1u64.to_le_bytes());
-        self.0.store(DELIVERED, Relaxed);
+        #[cfg(any(test, feature = "bsh-input"))]
+        if mode != 0 {
+            stack[handles + 4..handles + 8].copy_from_slice(&(IN as u32).to_le_bytes());
+        }
+        stack[nh..nh + 8].copy_from_slice(&(count as u64).to_le_bytes());
+        self.0.store(DELIVERED | mode, Relaxed);
         0
     }
 
@@ -83,13 +195,19 @@ impl Session {
         args: [usize; 4],
         deliver: impl FnOnce(usize, usize) -> Result<(), i32>,
     ) -> i32 {
-        let state = self.0.load(Relaxed);
+        let raw = self.0.load(Relaxed);
+        let mode = raw & INPUT;
+        let state = raw & !INPUT;
         if h == 0 && state == 0 && args[1] != 0 && args[3] == 0 {
             // The ungranted run must reach a genuine failed stderr send.
             self.0.store(REJECTED_NULL, Relaxed);
             return BAD_HANDLE;
         }
         if h == BOOT && !matches!(state, 0 | DEAD | REJECTED_NULL) {
+            return DENIED;
+        }
+        #[cfg(any(test, feature = "bsh-input"))]
+        if h == IN && mode != 0 && matches!(state, DELIVERED | EMPTY | EOF) {
             return DENIED;
         }
         if h != OUT || !matches!(state, DELIVERED | EMPTY | EOF) {
@@ -103,7 +221,7 @@ impl Session {
             return INVALID;
         }
         if n == 0 {
-            self.0.store(EOF, Relaxed);
+            self.0.store(EOF | mode, Relaxed);
             return 0;
         }
         if ptr.checked_add(n).is_none() {
@@ -115,7 +233,7 @@ impl Session {
     pub fn finish(&self, granted: bool) -> bool {
         let old = self.0.swap(DEAD, Relaxed);
         if granted {
-            old == EOF
+            old & !INPUT == EOF
         } else {
             old == REJECTED_NULL
         }
@@ -223,6 +341,108 @@ mod tests {
         assert!(s.finish(true));
         assert_eq!(s.send(OUT, [0; 4], |_, _| panic!()), BAD_HANDLE);
     }
+    const READ: [usize; 4] = [BASE + 32, BASE, 0, BASE + 8];
+    const WAIT: [usize; 4] = [1, usize::MAX, BASE + 56, 42];
+
+    fn input_memory() -> [u8; 64] {
+        let mut m = memory();
+        m[8..16].fill(0);
+        m
+    }
+
+    fn denied_input(s: &Session, h: u64, code: i32) {
+        let mut m = input_memory();
+        assert_eq!(s.input(h, READ, BASE, &mut m, || panic!()), code);
+        assert_eq!(s.wait(h, WAIT, BASE, &mut m, || panic!()), code);
+        assert_eq!(m, input_memory());
+    }
+
+    #[test]
+    fn dual_grant_is_atomic_directional_and_revocable() {
+        let output = Session::new();
+        assert!(output.grant());
+        assert!(!output.grant_input());
+        assert_eq!(output.receive(BOOT, ARGS_IN, BASE, &mut memory()), 0);
+        denied_input(&output, IN, BAD_HANDLE);
+
+        let s = Session::new();
+        denied_input(&s, IN, BAD_HANDLE);
+        assert!(s.grant_input());
+        assert!(!s.grant());
+        let mut m = memory();
+        m[8] = 1;
+        let before = m;
+        assert_eq!(s.receive(BOOT, ARGS_IN, BASE, &mut m), INVALID);
+        assert_eq!(m, before);
+        m[8] = 2;
+        for (ptr, err) in [(BASE + 60, FAULT), (BASE + 28, INVALID)] {
+            let before = m;
+            let mut args = ARGS_IN;
+            args[2] = ptr;
+            assert_eq!(s.receive(BOOT, args, BASE, &mut m), err);
+            assert_eq!(m, before);
+        }
+        denied_input(&s, IN, BAD_HANDLE);
+        assert_eq!(s.receive(BOOT, ARGS_IN, BASE, &mut m), 0);
+        assert_eq!(&m[16..24], &[2, 0, 0, 0, 3, 0, 0, 0]);
+        assert_eq!(capacity(&m, 8), 2);
+        denied_input(&s, OUT, DENIED);
+        denied_input(&s, BOOT, DENIED);
+        denied_input(&s, IN | 1 << 32, BAD_HANDLE);
+        assert_eq!(s.send(IN, [0; 4], |_, _| panic!()), DENIED);
+        assert_eq!(s.receive(BOOT, ARGS_IN, BASE, &mut m), AGAIN);
+        assert_eq!(s.send(OUT, [0; 4], |_, _| panic!()), 0);
+        assert!(s.finish(true));
+        denied_input(&s, IN, BAD_HANDLE);
+        assert!(!s.grant_input());
+    }
+
+    #[test]
+    fn validate_before_device_access_and_retry_empty_read() {
+        let s = Session::new();
+        assert!(s.grant_input());
+        assert_eq!(s.receive(BOOT, ARGS_IN, BASE, &mut memory()), 0);
+        let mut m = input_memory();
+        for (i, bad, err) in [
+            (0, BASE + 64, FAULT),
+            (1, BASE + 1, FAULT),
+            (3, usize::MAX, FAULT),
+            (0, BASE + 7, INVALID),
+            (3, BASE, INVALID),
+            (2, BASE, INVALID),
+        ] {
+            let mut args = READ;
+            args[i] = bad;
+            assert_eq!(s.input(IN, args, BASE, &mut m, || panic!()), err);
+        }
+        for i in [1, 8] {
+            let mut bad = m;
+            bad[i] ^= 1;
+            let before = bad;
+            assert_eq!(s.input(IN, READ, BASE, &mut bad, || panic!()), INVALID);
+            assert_eq!(bad, before);
+        }
+        for (i, bad, err) in [
+            (0, 3, INVALID),
+            (1, usize::MAX - 1, INVALID),
+            (2, BASE + 1, FAULT),
+            (2, BASE + 64, FAULT),
+        ] {
+            let mut args = WAIT;
+            args[i] = bad;
+            assert_eq!(s.wait(IN, args, BASE, &mut m, || panic!()), err);
+        }
+        assert_eq!(s.input(IN, READ, BASE, &mut m, || None), AGAIN);
+        assert_eq!(s.wait(IN, WAIT, BASE, &mut m, || false), AGAIN);
+        assert_eq!(m, input_memory());
+        assert_eq!(s.wait(IN, WAIT, BASE, &mut m, || true), 0);
+        assert_eq!(capacity(&m, 56), 1);
+        assert_eq!(s.input(IN, READ, BASE, &mut m, || Some(0xff)), 0);
+        assert_eq!(&m[32..34], &[0xff, 0xa5]);
+        assert_eq!(capacity(&m, 0), 1);
+        assert_eq!(capacity(&m, 8), 0);
+    }
+
     #[test]
     fn no_partial_copy_across_guard_or_non_user_leaf() {
         let ok = |i: usize| ((i + 1) * 4096) as u64 | 5;

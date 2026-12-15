@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Non-shipping artifact gate: do not start a Linux shell or modify either VM image.
 set -euo pipefail
-if [[ $# != 0 && ( $# != 4 || ${1:-} != --boot ) ]]; then
-    echo 'usage: check-bsh-x86.sh [--boot CODE VARS LOG_DIR]' >&2
+if [[ $# != 0 && ( $# != 4 || ( ${1:-} != --boot && ${1:-} != --interactive ) ) ]]; then
+    echo 'usage: check-bsh-x86.sh [--boot CODE VARS LOG_DIR | --interactive CODE VARS LOG_DIR]' >&2
     exit 2
 fi
 cd "$(dirname "$0")/.."
@@ -31,7 +31,11 @@ build_user() {
         cargo build --bin bsh --release --locked --manifest-path user/bins/bsh/Cargo.toml --target "$t" "$@"
     cp "$CARGO_TARGET_DIR/$t/release/bsh" "$work/$variant.elf"
 }
-build_user default
+if [[ ${1:-} == --interactive ]]; then
+    build_user input --features berry-libc/x86-guest-input
+else
+    build_user default
+fi
 rustc --edition=2021 --crate-name berry_loader --crate-type rlib user/berry-loader/src/lib.rs \
     -o "$work/libberry_loader.rlib"
 rustc --edition=2021 --extern berry_loader="$work/libberry_loader.rlib" \
@@ -39,12 +43,16 @@ rustc --edition=2021 --extern berry_loader="$work/libberry_loader.rlib" \
 rustc --edition=2021 --test --extern berry_loader="$work/libberry_loader.rlib" \
     user/bins/bsh/check-x86.rs -o "$work/check-x86-tests"
 "$work/check-x86-tests"
-"$work/check-x86" "$work/default.elf" "$work/default.map" "$objdump"
-# The default rejects all syscalls. Audit each opt-in stub set separately.
-build_user exit --features berry-sys/x86-guest-exit
-"$work/check-x86" "$work/exit.elf" "$work/exit.map" "$objdump" --guest-exit
-build_user stdio --features berry-libc/x86-guest-stdio
-"$work/check-x86" "$work/stdio.elf" "$work/stdio.map" "$objdump" --guest-stdio
+if [[ ${1:-} == --interactive ]]; then
+    "$work/check-x86" "$work/input.elf" "$work/input.map" "$objdump" --guest-input
+else
+    "$work/check-x86" "$work/default.elf" "$work/default.map" "$objdump"
+    # The default rejects all syscalls. Audit each opt-in stub set separately.
+    build_user exit --features berry-sys/x86-guest-exit
+    "$work/check-x86" "$work/exit.elf" "$work/exit.map" "$objdump" --guest-exit
+    build_user stdio --features berry-libc/x86-guest-stdio
+    "$work/check-x86" "$work/stdio.elf" "$work/stdio.map" "$objdump" --guest-stdio
+fi
 
 build_kernel() {
     local feature=$1 variant=$2
@@ -60,12 +68,21 @@ if [[ $# == 4 ]]; then
     BERRY_BSH_COMMIT=$(git rev-parse HEAD)
     BERRY_BSH_CAPTURE=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
     export BERRY_BSH_COMMIT BERRY_BSH_CAPTURE
-    build_kernel bsh-start exit
-    build_kernel bsh-stdio stdio
-    build_kernel bsh-output stdio
+    if [[ $1 == --interactive ]]; then
+        build_kernel bsh-input input
+    else
+        build_kernel bsh-start exit
+        build_kernel bsh-stdio stdio
+        build_kernel bsh-output stdio
+    fi
     cargo build --locked --offline --release --manifest-path bootloader/berrydump/Cargo.toml \
         --target x86_64-unknown-uefi --features bsh-start --bin berrydump-x86
     efi="$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/berrydump-x86.efi"
+    if [[ $1 == --interactive ]]; then
+        python3 tools/smoke-bsh-input.py "$2" "$3" "$4" "$work/input.elf" "$work/bsh-input.kernel" \
+            "$efi" "$work/input.map"
+        exit 0
+    fi
     python3 tools/smoke-bsh-start.py "$2" "$3" "$4" "$work/exit.elf" "$work/bsh-start.kernel" \
         "$efi" "$work/exit.map"
     python3 tools/smoke-bsh-start.py "$2" "$3" "$4" "$work/stdio.elf" "$work/bsh-stdio.kernel" \
