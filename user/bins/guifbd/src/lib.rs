@@ -62,6 +62,7 @@ use berry_virtio as vio;
 
 pub mod bootface;
 pub mod bootlog;
+pub mod completion;
 
 /// 交接字节：virtio 窗已映进本进程空间（svcmgr 后映射成功后发）。
 pub const HANDOFF_VGPU: u8 = b'w';

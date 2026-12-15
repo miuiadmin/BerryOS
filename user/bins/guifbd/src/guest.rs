@@ -1155,12 +1155,14 @@ impl<'a> Srv<'a> {
     /// 一帧的原样呈现（`latch_fire` 的本体；揭幕末步也走这里——与现役提交
     /// 路径逐字节同、带缓存 seed 与 7 点抽样照跑）。
     fn present_frame(&mut self, pf: PendingFrame, now: u64) {
-        let (presented_ns, seq) = self.present_stamp(now);
+        let (scan_ns, seq) = self.present_stamp(now);
         // 带裁剪/vgpu 钩子/带缓存双写/带重放统一在 blit_and_sample 共尾
         //——surface 分类随行（P2 latch 呈现与 SUBMIT 即时面同口径）。
-        let (read_ok, all_pass, n_pass) =
-            self.blit_and_sample(pf.vmo, pf.full, &pf.rects, pf.rect_count, pf.class, pf.surface_id);
-        if !read_ok {
+        let Some((presented_ns, all_pass, n_pass)) = guifbd::completion::after_blit(
+            self.panel.per_frame(), scan_ns,
+            || self.blit_and_sample(pf.vmo, pf.full, &pf.rects, pf.rect_count, pf.class, pf.surface_id),
+            now_ns,
+        ) else {
             // 读失败 = loud + 诚实弃帧（不 trap——单客户端槽复用竞态是已
             // 知面）：环记 DISCARDED、parked callback 答弃、parked release
             // 归还（别名留 held 由 release 面迁回），谱系不动。
@@ -1183,7 +1185,7 @@ impl<'a> Srv<'a> {
                 self.answer_release();
             }
             return;
-        }
+        };
         if pf.token != 0 {
             self.present_seq = self.present_seq.wrapping_add(1);
             let rec = gp::FrameTimingRep {
@@ -2708,20 +2710,22 @@ impl<'a> Srv<'a> {
             // —— 即时呈现（P1 特例）：blit + 抽样 + 回执环 + 应答 ——
             // （带裁剪/vgpu 钩子/带缓存/带重放统一在 blit_and_sample 共尾
             //——分类先于可变借用落局部。）
-            let (read_ok, all_pass, n_pass) =
-                self.blit_and_sample(hvmo, full, &rects, rect_count, class, surface_id);
-            if !read_ok {
+            let Some((presented_ns, all_pass, n_pass)) = guifbd::completion::after_blit(
+                self.panel.per_frame(), now,
+                || self.blit_and_sample(hvmo, full, &rects, rect_count, class, surface_id),
+                now_ns,
+            ) else {
                 let _ = berry_handle_close(hvmo);
                 st_rep(ch, gp::ST_BAD);
                 return;
-            }
+            };
             self.present_seq = self.present_seq.wrapping_add(1);
             // 刀4 P3 五元组：呈现归属拍 = 下一将拍点全点序（panel.next_seq
             // ——与 vblank 事件 seq 同域，T6 一号到底）；refresh = 呈现时
             // 面板周期；flags = PRESENTED 恒置（即时面无弃帧）+ FULL 位。
             let rec = gp::FrameTimingRep {
                 frame_token: token,
-                presented_ns: now,
+                presented_ns,
                 seq: self.panel.next_seq(),
                 refresh_ns: self.panel.period_ns() as u32,
                 flags: gp::FRAME_TIMING_F_PRESENTED
@@ -2731,7 +2735,7 @@ impl<'a> Srv<'a> {
             self.held[self.held_n] = (buffer_id, hvmo);
             self.held_n += 1;
             self.gfxf_check(all_pass, n_pass);
-            self.cc_track(now);
+            self.cc_track(presented_ns);
             // 8B token 应答（blit 已完成——应答即呈现，credits 剩余随
             // FRAME_CALLBACK 面）。
             let mut out = [0u8; 8];
@@ -3457,16 +3461,20 @@ impl<'a> Srv<'a> {
                             // surface 语义）。批B 起显式传 InternalRefresh
                             //（不再冒用 0xFFFF 值域）：槽内容属任意应用
                             // ——不写带缓存（防 P5 污染）、不重放。
-                            let (read_ok, all_pass, n_pass) = self.blit_and_sample(
-                                self.slots[slot as usize].vmo,
-                                true,
-                                &[gp::Rect { x: 0, y: 0, w: 0, h: 0 }; gp::DAMAGE_MAX],
-                                0,
-                                SurfaceClass::InternalRefresh,
-                                SID_P5,
+                            let result = guifbd::completion::after_blit(
+                                self.panel.per_frame(), now,
+                                || self.blit_and_sample(
+                                    self.slots[slot as usize].vmo,
+                                    true,
+                                    &[gp::Rect { x: 0, y: 0, w: 0, h: 0 }; gp::DAMAGE_MAX],
+                                    0,
+                                    SurfaceClass::InternalRefresh,
+                                    SID_P5,
+                                ),
+                                now_ns,
                             );
-                            if read_ok {
-                                let (presented_ns, _seq) = self.present_stamp(now);
+                            if let Some((stamp, all_pass, n_pass)) = result {
+                                let (presented_ns, _seq) = self.present_stamp(stamp);
                                 self.present_seq = self.present_seq.wrapping_add(1);
                                 self.slots[slot as usize].commit_target = target;
                                 if !self.p5c_seen {
