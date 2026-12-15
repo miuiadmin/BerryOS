@@ -4457,7 +4457,7 @@ const HELP_LINES: [&str; 7] = [
     "……续：| 裸名 = bin/<name> 派发 | jobs | kill %n | cmd &（后台）| A | B（rootfs 管道，段可带参，仅外部命令，内建写 run <名>）| 2> &> < 不支持（usage 2）",
     "……续：| A && B | A || B | A ; B（顺序执行）| A > file | A >> file | # 词首注释至行尾 | 'x' 全字面 | \"x\" 保空格 | exit [n]（n = 0..=255）",
     "……续：| . <file>（POSIX dot）| source <file>（当前上下文装载，同 . <file>）| bsh <file>（脚本执行）| A=1（赋值）| A=1 cmd（只进该命令的环境）",
-    "……续：| test [!] expr | [ [!] expr ]（-n -z = != -eq -ne -lt -le -gt -ge；真 0，假 1，用法 2）",
+    "……续：| test [!] expr | [ [!] expr ]（-n -z = != -eq -ne -lt -le -gt -ge -e -f -d -s；真 0，假 1，错误 2）",
     "……续：| $NAME（变量展开，未设为空）| $?（上条状态码）| $!（最近后台作业号）| $0（shell 名）| inputpoll（输入探针，交互态无事件时阻塞）",
 ];
 
@@ -4602,10 +4602,34 @@ fn render_cmd_items(
             (Vec::new(), 2)
         }
         "test" | "[" => {
-            let code = bsh::condition::status(args, h.name == "[");
-            if code == 2 {
-                writeln!(out, "usage: test [!] expr | [ [!] expr ]").unwrap();
-            }
+            use bsh::condition::{evaluate, Entry, QueryError};
+            let result = evaluate(args, h.name == "[", |path| {
+                // libc maps NoFs and Noent to ENOENT. Disambiguate before stat.
+                if fs_h() == 0 {
+                    return Err(QueryError::NoHandle);
+                }
+                match stat_of(path) {
+                    Ok((true, _)) => Ok(Entry::Directory),
+                    Ok((false, n)) if n >= 0 => Ok(Entry::File(n as u64)),
+                    Err(ENOENT) => Ok(Entry::Missing),
+                    _ => Err(QueryError::Failed),
+                }
+            });
+            let code = match result {
+                Ok(2) => {
+                    writeln!(out, "usage: test [!] expr | [ [!] expr ]").unwrap();
+                    2
+                }
+                Ok(code) => code,
+                Err(error) => {
+                    let reason = match error {
+                        QueryError::NoHandle => "fs not available",
+                        QueryError::Failed => "stat failed",
+                    };
+                    writeln!(out, "test: {reason}").unwrap();
+                    2
+                }
+            };
             (Vec::new(), code)
         }
         "exit" => exit_arm(rest, status, out),
@@ -5311,7 +5335,7 @@ fn dir_lines(path: &str) -> Result<Vec<u8>, i32> {
     Ok(out)
 }
 
-/// 单点 stat（自验用）：Ok((is_dir, size))——v1 fs_stat 的 (TYPE, n) 同义
+/// 单点 stat（自验与 test 共用）：Ok((is_dir, size))——v1 fs_stat 的 (TYPE, n) 同义
 /// （dir 的 size = 子项数，fstree 语义；libc fill_stat 同源）。S_IFMT/
 /// S_IFDIR = aarch64 musl 同值（berry-fsclient `st_mode_of` 同源）。
 fn stat_of(path: &str) -> Result<(bool, i64), i32> {
@@ -5323,7 +5347,11 @@ fn stat_of(path: &str) -> Result<(bool, i64), i32> {
     if unsafe { stat(p.as_ptr() as *const _, &mut st) } != 0 {
         return Err(errno());
     }
-    Ok((st.st_mode & S_IFMT == S_IFDIR, st.st_size))
+    match st.st_mode & S_IFMT {
+        S_IFDIR => Ok((true, st.st_size)),
+        0o100000 => Ok((false, st.st_size)),
+        _ => Err(EIO),
+    }
 }
 
 /// mkdir 薄封装（内建/自验共用）：Err(errno)——Exists→EEXIST、帽满→
@@ -7489,6 +7517,23 @@ fn cli_selftest() {
             run_line(&full, &mut vv, &mut st, &mut out, &[]);
             if st != 0 || get_file("__p1") != Ok(b"path face\n".to_vec()) {
                 fails.push("⑰c 补全行执行破缺（cat /__pc/mnote > __p1 != 写入字节）");
+            }
+            if put_file("/__pc/zero", b"").is_err() {
+                fails.push("⑰c 空文件创建失败");
+            } else {
+                for (cmd, expected) in [
+                    ("[ -d /__pc ]", 0), ("test -s /__pc", 1),
+                    ("test -f /__pc/mnote", 0), ("[ -s /__pc/mnote ]", 0),
+                    ("test -e /__pc/zero", 0), ("[ ! -s /__pc/zero ]", 0),
+                    ("test ! -e /__pc/absent", 0), ("[ -f /__pc ]", 1),
+                ] {
+                    if render(cmd, &mut out) != (Vec::new(), expected) {
+                        fails.push("⑰c 文件条件断言失败");
+                    }
+                }
+                if unlink_of("/__pc/zero").is_err() {
+                    fails.push("⑰c 空文件清理失败");
+                }
             }
             // __p1 预期在场，缺席名关掉即清场；自建目录两件必须清掉。
             let _ = unlink_of("__p1");

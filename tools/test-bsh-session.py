@@ -95,6 +95,8 @@ class Conditions(unittest.TestCase):
                          (b'echo $?\n2', b'echo $?\n1'), (b'echo $?\n0', b'echo $?\n1'),
                          (b'echo $?\n1', b'echo $?\n0'), (b'\nok\n', b'\n'),
                          (b'echo X\n', b'echo X\nX\n'), (b'1  history', b'2  history'),
+                         (b'test: fs not available', b'test: not found'),
+                         (b'[ ! -f note ]', b'[ -f note ]'),
                          (b'usage: test', b'not found'), (b'\nfa7100ab\n', b'\nold\n')]:
             self.assertIn(old, good)
             with self.assertRaises(ValueError):
@@ -103,7 +105,7 @@ class Conditions(unittest.TestCase):
     def test_execution_boundaries(self):
         symbols = dict(zip(S['B']['SYMBOLS'], range(0x210000, 0x210060, 16)))
         trace = []
-        for i, count in enumerate([10, 6, 1]):
+        for i, count in enumerate([10, 12, 1]):
             trace.extend([ENTRY, INTERACTIVE] + [WAIT, LINE]*count + [EXIT if i < 2 else WAIT])
         check = self.module['check_path']
         check(symbols, trace)
