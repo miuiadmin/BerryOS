@@ -196,6 +196,9 @@ jobs:
           python3 tools/smoke-bsh-sata.py /usr/share/OVMF/OVMF_CODE_4M.fd \
             /usr/share/OVMF/OVMF_VARS_4M.fd "$BERRY_BSH_SESSION_IMG" out/logs/bsh-session out/logs/bsh-sata
 
+          python3 -B tools/bsh_artifact.py pack "$RUNNER_TEMP/bsh-artifact" out/logs "$GITHUB_SHA" "$BERRY_BSH_SESSION_IMG"
+          python3 -B tools/test-bsh-artifact.py "$RUNNER_TEMP/bsh-artifact" out/logs "$GITHUB_SHA"
+
       - name: 构建 x86_64 最小集
         run: just build-x86
 
@@ -253,6 +256,14 @@ jobs:
             --code /usr/share/OVMF/OVMF_CODE_4M.fd \
             --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
             --output out/logs/x86-mini --storage
+
+      - name: Archive the verified experimental bsh disk (not a release)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: berryos-experimental-bsh-x86_64
+          path: ${{ runner.temp }}/bsh-artifact/
+          retention-days: 14
+          if-no-files-found: error
 
       - name: 收串口日志
         if: always()
