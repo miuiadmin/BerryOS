@@ -220,19 +220,24 @@ def interact(vm, out, qmp, screen=None):
             vm.stdin.flush()
 
 
-def boot(work, code, variables, disk, log, symbols, window=False, *, drive_guest=interact, validate=check_path):
+def boot(work, code, variables, disk, log, symbols, window=False, *, drive_guest=interact, validate=check_path, sata=False):
     var, trace = work / 'vars.fd', work / 'exec.log'
     shutil.copyfile(variables, var)
     ranges = ','.join(f'{va:#x}..{va:#x}' for va in symbols.values())
     qmp = work / 'qmp.sock'
     cmd = ['qemu-system-x86_64', '-qmp', f'unix:{qmp},server=on,wait=off', '-machine', 'q35', '-accel', 'tcg', '-m', '256',
-           '-display', 'none', '-monitor', 'none', '-serial', 'stdio',
+           '-display', 'none', '-monitor', 'none', '-serial', 'none' if sata else 'stdio',
            '-nic', 'none', '-no-reboot',
            '-drive', f'if=pflash,format=raw,readonly=on,file={drive(code)}',
            '-drive', f'if=pflash,format=raw,file={drive(var)}',
            '-drive', f'if=none,id=os,format=raw,snapshot=on,file={drive(disk)}',
-           '-device', 'qemu-xhci', '-device', 'usb-storage,drive=os,bootindex=0',
            '-d', 'exec,nochain', '-dfilter', ranges, '-D', str(trace)]
+    if sata:
+        if not window:
+            raise ValueError('SATA gate needs GOP')
+        cmd += ['-device', 'ide-hd,drive=os,bus=ide.0,bootindex=0']
+    else:
+        cmd += ['-device', 'qemu-xhci', '-device', 'usb-storage,drive=os,bootindex=0']
     if not window:
         cmd += ['-vga', 'none']
     source = subprocess.DEVNULL if window else subprocess.PIPE

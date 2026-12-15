@@ -189,8 +189,12 @@ jobs:
       - name: Recreate bsh sessions without reboot on serial and PS/2
         run: |
           python3 tools/test-bsh-session.py
+          python3 tools/test-bsh-sata.py
+          export BERRY_BSH_SESSION_IMG="$RUNNER_TEMP/berry-bsh-session.img"
           bash tools/check-bsh-x86.sh --sessions /usr/share/OVMF/OVMF_CODE_4M.fd \
             /usr/share/OVMF/OVMF_VARS_4M.fd out/logs/bsh-session
+          python3 tools/smoke-bsh-sata.py /usr/share/OVMF/OVMF_CODE_4M.fd \
+            /usr/share/OVMF/OVMF_VARS_4M.fd "$BERRY_BSH_SESSION_IMG" out/logs/bsh-session out/logs/bsh-sata
 
       - name: 构建 x86_64 最小集
         run: just build-x86
@@ -271,6 +275,7 @@ jobs:
             out/logs/bsh-input/
             out/logs/bsh-input-window/
             out/logs/bsh-session/
+            out/logs/bsh-sata/
 
   supply-chain:
     name: Dependency policy
