@@ -38,5 +38,21 @@ class Sata(unittest.TestCase):
         self.reject(executed=TRACE + [MISSING])
 
 
+class MemoryPlacement(unittest.TestCase):
+    def test_full_reserved_span_and_unique_handoff(self):
+        m = runpy.run_path(str(Path(__file__).with_name('smoke-bsh-memory.py')))
+        prefix = m['B']['start']['PREFIX'][0]
+        def line(pa):
+            return f'X86 EFI archive pa={pa:08x}\r\n'.encode()
+        for mib, ceiling in [(512, 512), (2048, 1024)]:
+            top = (ceiling - 1) * 1024**2 - 4096
+            for pa in [256 << 20, top]:
+                self.assertEqual(m['address'](line(pa) + prefix, mib), pa)
+            for raw in [prefix, line(top), prefix + line(top), line(top)*2 + prefix,
+                        line(top + 4096) + prefix, line(top - 1) + prefix, line(0xffff000) + prefix]:
+                with self.assertRaises(ValueError):
+                    m['address'](raw, mib)
+
+
 if __name__ == '__main__':
     unittest.main()

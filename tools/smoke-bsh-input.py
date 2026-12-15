@@ -220,12 +220,12 @@ def interact(vm, out, qmp, screen=None):
             vm.stdin.flush()
 
 
-def boot(work, code, variables, disk, log, symbols, window=False, *, drive_guest=interact, validate=check_path, sata=False):
+def boot(work, code, variables, disk, log, symbols, window=False, *, drive_guest=interact, validate=check_path, sata=False, memory_mib=256):
     var, trace = work / 'vars.fd', work / 'exec.log'
     shutil.copyfile(variables, var)
     ranges = ','.join(f'{va:#x}..{va:#x}' for va in symbols.values())
     qmp = work / 'qmp.sock'
-    cmd = ['qemu-system-x86_64', '-qmp', f'unix:{qmp},server=on,wait=off', '-machine', 'q35', '-accel', 'tcg', '-m', '256',
+    cmd = ['qemu-system-x86_64', '-qmp', f'unix:{qmp},server=on,wait=off', '-machine', 'q35', '-accel', 'tcg', '-m', str(memory_mib),
            '-display', 'none', '-monitor', 'none', '-serial', 'none' if sata else 'stdio',
            '-nic', 'none', '-no-reboot',
            '-drive', f'if=pflash,format=raw,readonly=on,file={drive(code)}',
