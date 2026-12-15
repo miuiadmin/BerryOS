@@ -83,7 +83,7 @@ BerryOS 应用与交互栈严格划分为三层，依赖方向只允许自上而
 
 下表是**下发契约**，不是 API v1 的 Rust 字段清单。显示服务与窗口管理器/合成器是显示元数据与窗口几何的唯一权威，须在建窗、尺寸、DPI、显示比例、朝向、安全区或输入拓扑变化时下发结构化元数据。客户端只读消费。
 
-**API v1 实现边界**：`berry_sdk::WindowMetrics` 是本地快照，持有 `shell`（手机为 `ShellKind::Mobile`）、`width_px`、`height_px`、`density_q8` 和四边像素 `SafeInsets`；`width_vp()` / `height_vp()` 换算逻辑尺寸。`WmInsets` 转入时下边取 `max(nav_bottom, ime_bottom)`；`from_display*` 对桌面清零四边，无 DPI 时仍经 `display_spec_for` 按短边折算密度。这个过渡实现不等于服务端已下发完整 `DisplayMetrics`，也不是新增跨形态推断的依据。
+**API v1 实现边界**：`berry_sdk::WindowMetrics` 是本地快照，持有 `shell`（手机为 `ShellKind::Mobile`）、`width_px`、`height_px`、`density_q8` 和四边像素 `SafeInsets`；`width_vp()` / `height_vp()` 换算逻辑尺寸。`WmInsets` 转入时下边取 `max(nav_bottom, ime_bottom)`；`from_display*` 对桌面清零四边，显式 DPI 走 `Density::from_dpi`（含 0 的既有 1× 语义）；缺席时仅 `Mobile` 可按短边折算，其余显示外壳用中性 1×。`AppWindow::metrics()` 直接取当前 `AppWin::density()`（已含用户比例），用视口算逻辑宽高，不再用视口反推密度；服务器无头不构造显示外壳。例：720×1080 未报 DPI 的平板按 720vp 判 Medium，桌面 1920×1080 未报 DPI 判 Expanded，明确 480 DPI 时为 640vp、Medium。`Gui::display_density()` 的旧基准密度入口与生效样式不同，不能重复乘用户缩放。这个过渡实现不等于服务端已下发完整 `DisplayMetrics`，也不是新增跨形态推断的依据。
 
 | 结构体与字段 | 类型语义 | 权威来源 | 跨形态不变量 |
 |---|---|---|---|

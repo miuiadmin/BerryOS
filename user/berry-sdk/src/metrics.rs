@@ -140,7 +140,7 @@ pub struct WindowMetrics {
 }
 
 impl WindowMetrics {
-    /// 基于显示物理尺寸与 `berry_guiproto::display_spec` 构造默认度量快照。
+    /// 无显示元数据的兼容快照。只有显式手机外壳沿用短边兜底。
     pub fn from_display(
         shell: ShellKind,
         width_px: u32,
@@ -150,7 +150,7 @@ impl WindowMetrics {
         Self::from_display_with_dpi(shell, width_px, height_px, None, insets)
     }
 
-    /// 基于显式 DPI（或缺省按短边推导）构造窗口度量快照。
+    /// 按显式 DPI 构造；未上报时，非手机外壳使用中性密度。
     pub fn from_display_with_dpi(
         shell: ShellKind,
         width_px: u32,
@@ -158,8 +158,23 @@ impl WindowMetrics {
         dpi: Option<u32>,
         insets: SafeInsets,
     ) -> Self {
-        let spec = gp::display_spec_for(width_px, height_px, dpi, 1000);
-        let density_q8 = (u32::from(spec.density.num) * 256) / u32::from(spec.density.den.max(1));
+        let density = match (shell, dpi) {
+            (_, Some(value)) => gp::Density::from_dpi(value),
+            (ShellKind::Mobile, None) => gp::Density::from_short_side(width_px.min(height_px)),
+            _ => gp::Density::ONE,
+        };
+        Self::from_effective_density(shell, width_px, height_px, density, insets)
+    }
+
+    // WM style includes the user scale. Never infer it from a split viewport.
+    pub(crate) fn from_effective_density(
+        shell: ShellKind,
+        width_px: u32,
+        height_px: u32,
+        density: gp::Density,
+        insets: SafeInsets,
+    ) -> Self {
+        let density_q8 = (u32::from(density.num) * 256) / u32::from(density.den.max(1));
         Self {
             shell,
             width_px,
@@ -242,9 +257,15 @@ mod tests {
             1080,
             SafeInsets { top: 39, bottom: 0, left: 0, right: 0 },
         );
-        // Desktop 外壳强制 safe_insets 归零；1920x1080 在真机 3x 密度下为 640vp -> Medium
+        // Missing DPI is not evidence for phone-like 3x on a desktop.
         assert_eq!(m_desktop_1080p.safe_insets, SafeInsets::default());
-        assert_eq!(m_desktop_1080p.size_class(), SizeClass::Medium);
+        assert_eq!(m_desktop_1080p.width_vp(), 1920);
+        assert_eq!(m_desktop_1080p.size_class(), SizeClass::Expanded);
+        let dense = WindowMetrics::from_display_with_dpi(
+            ShellKind::Desktop, 1920, 1080, Some(480), SafeInsets::default(),
+        );
+        assert_eq!(dense.width_vp(), 640);
+        assert_eq!(dense.size_class(), SizeClass::Medium);
 
         let m_expanded = WindowMetrics::from_display_with_dpi(
             ShellKind::Desktop,
@@ -255,6 +276,38 @@ mod tests {
         );
         assert_eq!(m_expanded.safe_insets, SafeInsets::default());
         assert_eq!(m_expanded.size_class(), SizeClass::Expanded);
+    }
+
+    #[test]
+    fn absent_dpi_is_not_a_global_phone_default() {
+        let safe = SafeInsets { top: 17, ..SafeInsets::default() };
+        for (shell, width, class) in [
+            (ShellKind::Mobile, 360, SizeClass::Compact),
+            (ShellKind::Watch, 720, SizeClass::Watch),
+            (ShellKind::Tablet, 720, SizeClass::Medium),
+            (ShellKind::Desktop, 720, SizeClass::Medium),
+        ] {
+            let m = WindowMetrics::from_display(shell, 720, 1080, safe);
+            assert_eq!((m.width_vp(), m.size_class()), (width, class));
+            assert_eq!(m.safe_insets.top, if shell == ShellKind::Desktop { 0 } else { 17 });
+            for (dpi, q8) in [(0, 256), (160, 256), (240, 384), (320, 512)] {
+                let explicit = WindowMetrics::from_display_with_dpi(shell, 720, 1080, Some(dpi), safe);
+                assert_eq!(explicit.density_q8, q8);
+            }
+        }
+        assert_eq!(ShellKind::from_form(DeviceForm::ServerHeadless), None);
+    }
+
+    #[test]
+    fn split_viewports_reuse_effective_density() {
+        let density = gp::Density::from_dpi(240);
+        for (width, class) in [(899, SizeClass::Compact), (900, SizeClass::Medium),
+                               (1259, SizeClass::Medium), (1260, SizeClass::Expanded)] {
+            let m = WindowMetrics::from_effective_density(
+                ShellKind::Tablet, width, 480, density, SafeInsets::default(),
+            );
+            assert_eq!((m.density_q8, m.height_vp(), m.size_class()), (384, 320, class));
+        }
     }
 
     #[test]
