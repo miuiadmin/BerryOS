@@ -33,13 +33,13 @@
 //!
 //! ## 留窗表（如实注，不做假接线）
 //!
-//! - **窗 1（设备输入）**：`svcmgr` 只给空 stdin，无设备帧和 ACK 端点。
+//! - **窗 1（设备输入）**：空 stdin，不经它接收传感器帧和 ACK。
 //!   sim 电池帧归 `simbattery`；生产核 `last_batt` 保持 `None`。op=8
 //!   整份替换压力，缺少独占全量来源，不用未知值填补温控/内存等字段。
 //! - **窗 2（写回）**：0x65 只写 `CAP_SRC_PM`，与内核压力帽 `CAP_SRC_POWER`
 //!   分席；0x66 写全局 UClamp 下限，不破 per-task `uclamp_max`。
-//! - **窗 3（Jank/停顿输入）**：帧统计与 PMU 停顿率遥测未接——`jank_misses`/
-//!   `mem_stall_q10` 恒 0（输入口已开，见 lib `plan` 留窗注）。
+//! - **窗 3（Jank/停顿输入）**：可选 gift[4] 只收显示完成统计；缺端或过期归零。
+//!   PMU 停顿率遥测未接，`mem_stall_q10` 恒 0。
 //! - **窗 4（簇拓扑真机化）**：运行期 v1 单频域（全部在线 CPU 同簇）；
 //!   真机 1+3+4/四簇表随 EM 注册面（CP-09/CP-19）供表后换
 //!   `single_domain_topology` 输入。
@@ -100,6 +100,8 @@ pub extern "C" fn _start(env: Handle) -> ! {
     let quiet = blob.get(..nb) == Some(&b"bin/berry-power\0--quiet\0"[..]);
     // gift[2] = 自身 Process；旧调用面缺席时跳过受权调用。
     let auth: Handle = if nh >= 3 { hs[2] } else { 0 };
+    let frame_rx = if nh == 5 { hs[4] } else { 0 };
+    let mut feedback = berry_pwproto::frame::Receiver::default();
     let mut line = Line::new();
 
     // —— 起机自检①：合成三设备帧流走会话/策略/ACK 链（loopback 代源；
@@ -165,6 +167,7 @@ pub extern "C" fn _start(env: Handle) -> ! {
         let complete = read_util(&mut core);
         let t = now();
         let sample = samples.observe(complete, t);
+        core.jank_misses = drain_frames(frame_rx, &mut feedback);
         let plan_now = core.freq_plan();
         // ② 复用既有 STATUS 对自描述句柄的资格检查，不以 AI COMMIT
         //    结果为门（C0/C1 可读 STATUS、可写 PM）。不会借用别的句柄。
@@ -172,7 +175,7 @@ pub extern "C" fn _start(env: Handle) -> ! {
         let writes = commits.tick(
             // Expiry only withdraws previously accepted votes on the same
             // handle. The commit syscall checks MANAGE again on each write.
-            if gen_echo.is_ok() || sample == SampleState::Expired { auth } else { 0 },
+            if gen_echo.is_ok() || sample != SampleState::Fresh { auth } else { 0 },
             sample,
             &plan_now,
             t,
@@ -235,7 +238,8 @@ pub extern "C" fn _start(env: Handle) -> ! {
 
         // ⑤ 自适应轮询睡：按 util 负载与 hint 变动逐级退避（50ms → 200ms → 1000ms），
         // 绝对 deadline = now() + wait_ns（时钟失败按链断处理——simbattery 同律）。
-        let active_load = sample == SampleState::Fresh && (core.util.max_est() >= 100 || hint_changed);
+        let active_load = sample == SampleState::Fresh
+            && (core.util.max_est() >= 100 || hint_changed || core.jank_misses != 0);
         let low_batt = core
             .last_batt
             .map_or(false, |b| b.capacity_pct <= core.policy.lowbatt_cap_pct)
@@ -388,6 +392,25 @@ fn submit_policy4(
         line.flush(console);
     }
     if echo == 0 { Ok(gen_echo) } else { Err(echo) }
+}
+
+/// Drain at most one channel depth. Never wait on the graphics service.
+fn drain_frames(rx: Handle, feedback: &mut berry_pwproto::frame::Receiver) -> u32 {
+    if rx == 0 { return 0; }
+    let mut bytes = [0u8; 256];
+    let mut handles = [0u32; 8];
+    for _ in 0..berry_pwproto::frame::MAX_DRAIN {
+        let mut nb = bytes.len();
+        let mut nh = handles.len();
+        let status = berry_channel_recv(rx, bytes.as_mut_ptr(), &mut nb, handles.as_mut_ptr(), &mut nh);
+        if status != 0 { break; }
+        if nh != 0 {
+            for &h in handles.iter().take(nh) { let _ = berry_sys::berry_handle_close(h); }
+            continue;
+        }
+        if let Some(msg) = bytes.get(..nb) { feedback.accept(msg, now()); }
+    }
+    feedback.misses(now())
 }
 
 /// 0x40 成功返回实写槽数；不接受半份或失败快照，保留上次真实读数。

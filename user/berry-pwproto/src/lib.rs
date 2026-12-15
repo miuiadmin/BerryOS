@@ -52,6 +52,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod frame;
+
 /// 帧魔数：线序字节 `"PWSM"`（Power-Well SiM bus）。
 pub const MAGIC: u32 = u32::from_le_bytes(*b"PWSM");
 

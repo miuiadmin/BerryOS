@@ -1158,6 +1158,36 @@ static WMD_HDI_SRC: AtomicU32 = AtomicU32::new(0);
 
 // ---- B1（总攻 P0 簇）：guifbd/inputd 单点监督接线 ----
 
+// One private source for the initial handoff and the existing single restart.
+// Children receive directional duplicates, never the full channel pair.
+static FRAME_SOURCE: AtomicU32 = AtomicU32::new(0);
+
+fn close_frame(h: Handle) {
+    if h != 0 { let _ = berry_handle_close(h); }
+}
+
+fn frame_pair() -> Option<(Handle, Handle)> {
+    let (tx, rx) = berry_exec::channel_pair_try()?;
+    let mut reader = 0;
+    let status = berry_handle_duplicate(rx, RIGHT_RECV | RIGHT_TRANSFER, &mut reader);
+    close_frame(rx);
+    if status != 0 || reader == 0 {
+        close_frame(tx);
+        return None;
+    }
+    Some((tx, reader))
+}
+
+fn frame_handoff(source: Handle, channel: Handle) {
+    if source == 0 { return; }
+    let mut writer = 0;
+    if berry_handle_duplicate(source, RIGHT_SEND | RIGHT_TRANSFER, &mut writer) == 0
+        && berry_channel_send(channel, b"f".as_ptr(), 1, &writer, 1) != 0
+    {
+        close_frame(writer);
+    }
+}
+
 /// guifbd 监督子柄（B1）：guifbd spawn Ok 留存（boot arm 落值），稳态 loop
 /// `guifbd_supervise` 非阻塞探活用；None = 无 guifbd（rootfs 形/死亡收口
 /// 后重启未成/帽尽）。旧形 Ok(_child) 弃柄 = 零监督（总审计 P0：进程死 =
@@ -1581,7 +1611,13 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // 分端执法刀（thr 先例：PS ok n= 零漂移）；拉起成功观测行走 eco_note
     // （`eco: VER ok` 同族非标记）。cpio 缺席（裸跑档/裁剪镜像）= 静默跳
     // 过零扰动（主走查未知名算术跳过，a-1 先例）。
+    let mut frame_source = 0;
     if let Some((data_off, data_len)) = cpio_find(H_ROOTFS, b"bin/berry-power") {
+        let (source, rx) = if berry_vmo_get_size(H_FB, &mut msz) == 0 && !gui_off()
+            && cpio_find(H_ROOTFS, b"bin/guifbd").is_some()
+        {
+            frame_pair().unwrap_or_default()
+        } else { (0, 0) };
         // A dedicated interactive console is not the PM service log. Request
         // quiet success output at the producer; failures remain visible.
         let power_args: &[&[u8]] = if prod_form() && cpio_find(H_ROOTFS, b"etc/berry-variant").is_some() {
@@ -1602,7 +1638,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                 stdin_feed: Some(&[]),
                 stdin_handle: None,
                 args: power_args,
-                extra_gifts: &[], // 通道端点随分端执法刀（窗 1/2 注）
+                extra_gifts: if rx == 0 { &[] } else { core::slice::from_ref(&rx) },
                 mmio_vmo: None,
                 mmio_va: 0,
                 intent: 0,
@@ -1613,9 +1649,14 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         ) {
             Ok(_child) => {
                 // 拉起即常驻（park 睡环，不 reap——vblk 同款政策）。
+                frame_source = source;
                 eco_note(console, b"berry-power up");
             }
-            Err(()) => eco_skip(b"power spawn"),
+            Err(()) => {
+                close_frame(source);
+                close_frame(rx);
+                eco_skip(b"power spawn");
+            }
         }
     }
     if let Some((data_off, data_len)) = cpio_find(H_ROOTFS, b"bin/berry-thermal") {
@@ -1768,9 +1809,12 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                     // 交接失败：子读 stdin 10s 帽超时 → EOF 化 → Ramfb
                     // （缺省安全）；单行诊断非标记。
                     eco_skip(b"fb handoff");
+                } else {
+                    frame_handoff(frame_source, fbx_a);
                 }
+                FRAME_SOURCE.store(core::mem::take(&mut frame_source), Ordering::Relaxed);
                 // wm 订阅私有通道刀：交接对写端升格函数域落值（下方 wmd arm
-                // 代发块消费——'m'+handle 即本通道第二条消息，'w'/'n' 已被
+                // 代发块消费——'m'+handle 排在可选 'f' 之后，'w'/'n' 已被
                 // guifbd 首读吃掉恰序在后）。fb handoff send 失败路原柄仍活
                 // 不 close，照落——代发块自身失败面 loud 跳过，不依赖此处
                 // 分流。
@@ -1797,6 +1841,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
             }
         }
     }
+    close_frame(frame_source); // skipped GUI or failed spawn
     // ---- AM-2b：压力 Event 装载断言（机制面接线）+ AM-2e 观测臂起 ----
     // 门 = H_FB 在席（GOP 相——内核侧第 8 插与 fb VMO 5/fbinfo 6/endB_fb 7
     // 同分支插入，同相必在表）。探针 = `object_signal(H_PRESSURE, 0, 0)`
@@ -10584,6 +10629,12 @@ fn guifbd_supervise(console: Handle) {
     if old_h != 0 && berry_handle_close(old_h) != 0 {
         trap();
     }
+    // Drop on every early return; only one reissue is permitted by supervision.
+    struct LastSource(Handle);
+    impl Drop for LastSource {
+        fn drop(&mut self) { close_frame(self.0); }
+    }
+    let source = LastSource(FRAME_SOURCE.swap(0, Ordering::Relaxed));
     if GUIFBD_RESTARTED.swap(1, Ordering::Relaxed) != 0 {
         return; // 一次重启帽已用——终报不再试（循环重启风暴比不重启更伤稳态）
     }
@@ -10690,12 +10741,14 @@ fn guifbd_supervise(console: Handle) {
                 && va == VIRTIO_MMIO_VA as usize;
             let tag = if ok { b"w" } else { b"n" };
             if berry_channel_send(fx_a, tag.as_ptr(), 1, core::ptr::null(), 0) != 0 {
-                eco_line(console, b"guifbd handoff"); // 交接失败诊断非标记（boot fb handoff 行同义）
+                eco_line(console, b"guifbd handoff");
+            } else {
+                frame_handoff(source.0, fx_a);
             }
             // SAFETY: 同上单线程独占。
             unsafe { GUIFBD_CHILD = Some(child); }
             // wm 表跟随面重订阅（WMD_CLI_DUP==0 静默跳过——头注；'m' 为
-            // 交接通道内第二消息恰序在 'w'/'n' 后，boot 代发块同序）。
+            // 交接通道在 'w'/'n' 和可选 'f' 后，boot 代发块同序）。
             wm_subscribe_deliver(console, fx_a);
             eco_line(console, b"guifbd respawn");
         }

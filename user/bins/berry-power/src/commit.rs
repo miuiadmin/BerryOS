@@ -99,18 +99,20 @@ impl PowerCommits {
             return self.submit(auth, plan, now_ns, write_cap, write_floor);
         }
         let mut report = CommitReport::default();
-        if state != SampleState::Expired || self.auth != auth {
+        if self.auth != auth {
             return report;
         }
         for tier in 0..CLUSTERS {
-            if self.outstanding[tier] {
+            if state == SampleState::Expired && self.outstanding[tier] {
                 let status = write_cap(auth, tier as u8, 0);
                 self.caps[tier] = None;
                 self.outstanding[tier] = status != 0;
                 report.caps[tier] = Some(status);
             }
         }
-        if self.boosted {
+        // A frame boost has its own shorter lease. Even on Hold we may
+        // withdraw a stale boost, never renew or increase it.
+        if self.boosted && (state == SampleState::Expired || plan.jank_uclamp == 0) {
             let status = write_floor(auth, 0);
             self.floor = None;
             self.boosted = status != 0;
@@ -183,6 +185,35 @@ mod tests {
         );
         assert_eq!(report, seen);
         report
+    }
+
+    #[test]
+    fn frame_wire_to_actual_policy_and_expiry_during_util_loss() {
+        use berry_pwproto::frame::{Producer, Receiver};
+        let mut tx = Producer::default();
+        let mut rx = Receiver::default();
+        let mut pm = PowerCommits::default();
+        let mut core = PowerCore::new(PolicyParams::default_sim());
+        core.ingest_util_snapshot_direct(&[512, 128]);
+        for i in 1..=6 {
+            let target = i * 16_000_000;
+            let done = target + 9_000_000;
+            tx.observe(target, 16_000_000, done, |msg| rx.accept(msg, done));
+            core.jank_misses = rx.misses(done);
+            let plan = core.freq_plan();
+            assert_eq!(plan.jank_uclamp, (i as u32 * 128).min(512));
+            let report = accept(&mut pm, 7, &plan, done);
+            assert_eq!(report.floor, (i <= 4).then_some(0));
+        }
+        core.jank_misses = rx.misses(400_000_000);
+        let plan = core.freq_plan();
+        assert_eq!(plan.jank_uclamp, 0);
+        for (status, expected) in [(BERRY_ERR_BUSY, Some(BERRY_ERR_BUSY)), (0, Some(0)), (0, None)] {
+            let report = pm.tick(7, SampleState::Hold, &plan, 400_000_000,
+                |_, _, _| panic!("util cap still held"),
+                |h, floor| { assert_eq!((h, floor), (7, 0)); status });
+            assert_eq!(report.floor, expected);
+        }
     }
 
     #[test]
