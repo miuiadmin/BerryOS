@@ -71,7 +71,7 @@ impl AppWindow {
 
     pub fn metrics(&self) -> WindowMetrics {
         let (w, h) = self.inner.viewport();
-        WindowMetrics::from_display(self.shell, w, h, self.safe_insets())
+        WindowMetrics::from_effective_density(self.shell, w, h, self.inner.density(), self.safe_insets())
     }
 
     /// 供主循环消费的新建窗口，底层走 `AppWin::create_edge_to_edge`。
