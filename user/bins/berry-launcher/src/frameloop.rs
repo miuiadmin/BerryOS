@@ -110,7 +110,7 @@ use appshell::fg::{
     Look, BAND_DIRTY_MAX,
 };
 use appshell::launchgate::{
-    boot_input_dropped, click_ready_gate, note_spawn_ack, selftest_gate, spawn_dedup_hit,
+    app_zoom_allowed, boot_input_dropped, click_ready_gate, note_spawn_ack, selftest_gate, spawn_dedup_hit,
 };
 use appshell::rpc::{fail, rpc};
 
@@ -1531,7 +1531,7 @@ impl LoopHost {
         // 此刻还摆在应用窗位：上面那次整帧重画的第一帧看不出换过画面，之后才收向桌面上的图标。
         // 进多任务的离前台不起收起（那是前卡收进卡位的另一条动画）；其余来源才收向图标。
         match self.pending_close.take() {
-            Some((cap, at)) if src != "recents" && t_now.saturating_sub(at) <= CLOSE_ARM_CAP_NS => {
+            Some((cap, at)) if self.allow_zoom() && src != "recents" && t_now.saturating_sub(at) <= CLOSE_ARM_CAP_NS => {
                 self.start_close(ui, cap, t_now);
             }
             Some((cap, _)) => crate::openanim::drop_capture(cap),
@@ -1539,9 +1539,22 @@ impl LoopHost {
         }
     }
 
-    /// 关闭动效的前置：前台有应用（冒烟模式除外——自测的帧序不变）就先抓它最后一帧，记进 `pending_close`。
+    fn allow_zoom(&self) -> bool {
+        // G1 software rendering never meets the E3 launch/return threshold.
+        app_zoom_allowed(self.smoke, self.desktop.sys.settings.anim,
+            berry_gfx::caps::Device::new().supports_app_zoom())
+    }
+
+    fn discard_pending_close(&mut self) {
+        if let Some((cap, _)) = self.pending_close.take() {
+            crate::openanim::drop_capture(cap);
+        }
+    }
+
+    /// Reject before taking a snapshot, not after allocating it.
     fn arm_close(&mut self, wm_h: Handle, t_now: u64) {
-        self.pending_close = if !self.smoke && self.fgst.fg {
+        self.discard_pending_close();
+        self.pending_close = if self.allow_zoom() && self.fgst.fg {
             crate::openanim::capture_fg(wm_h).map(|cap| (cap, t_now))
         } else {
             None
@@ -2327,7 +2340,7 @@ impl LoopHost {
             self.arm_fast_poll(t_now);
             self.poll_fg(ui, t_now, "home");
             // 没在这一拍离前台（表还没变）就不起动画了，照旧收口。
-            self.pending_close = None;
+            self.discard_pending_close();
             // 原回桌面语义：sys 页在树先回桌面 tab（R1 同律）；再落翻页回
             // page 0。起了收起动画的不翻页——卡收向应用图标所在的那一页（落点已翻过去）。
             if self.opening.is_none() {
@@ -2820,13 +2833,20 @@ impl LoopHost {
         let Some(slot) = slot else { return }; // 壁纸/状态栏/圆点/格间缝 = 无格
         let Some(idx) = slot.app else { return }; // 占位/幽灵格不可 spawn
         let Some(entry) = icons::registry().get(idx) else { return };
-        // 开应用放大动画（2026-12-04）：非冒烟模式下起得来就起，spawn 等动画收口再发（`step_opening`）；
+        // 仅授权的 E3+ 后端延迟到弹簧收口；其余当拍入队。
         // 冒烟模式或起不来照旧这一拍入队（零冒烟时延扰动）。
         self.collect_next_fg_until = None;
         if let Some(old) = self.opening.take() {
             crate::openanim::finish(ui, old);
         }
-        let started = if self.smoke {
+        let started = if !self.allow_zoom() {
+            if !self.smoke {
+                if let Ok(r) = ui.bounds(slot.icon.unwrap_or(slot.cell)) {
+                    let name = core::str::from_utf8(entry.id_bytes()).unwrap_or("?");
+                    elog!("launcher: open cut app={} instant=1 from={},{} {}x{}",
+                        name, r.x, r.y, r.w.max(0), r.h.max(0));
+                }
+            }
             None
         } else {
             let icon_node = slot.icon;
