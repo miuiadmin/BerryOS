@@ -40,6 +40,8 @@ extern "C" {
 
 /// Called with IF clear after the EFI IDT is installed. No periodic PIT.
 pub(super) unsafe fn start() -> bool {
+    WAKES.store(0, Ordering::Relaxed);
+    BYTE.store(256, Ordering::Relaxed);
     if EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) {
         pic_init();
         outb(PIC1_DATA, 0xff);

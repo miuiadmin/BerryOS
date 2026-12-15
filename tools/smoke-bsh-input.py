@@ -220,7 +220,7 @@ def interact(vm, out, qmp, screen=None):
             vm.stdin.flush()
 
 
-def boot(work, code, variables, disk, log, symbols, window=False):
+def boot(work, code, variables, disk, log, symbols, window=False, *, drive_guest=interact, validate=check_path):
     var, trace = work / 'vars.fd', work / 'exec.log'
     shutil.copyfile(variables, var)
     ranges = ','.join(f'{va:#x}..{va:#x}' for va in symbols.values())
@@ -238,7 +238,7 @@ def boot(work, code, variables, disk, log, symbols, window=False):
     source = subprocess.DEVNULL if window else subprocess.PIPE
     with log.open('xb') as out, subprocess.Popen(cmd, stdin=source, stdout=subprocess.PIPE) as vm:
         try:
-            tokens = interact(vm, out, qmp, log.parent / SCREEN if window else None)
+            tokens = drive_guest(vm, out, qmp, log.parent / SCREEN if window else None)
         finally:
             if vm.poll() is None:
                 vm.terminate()
@@ -248,7 +248,7 @@ def boot(work, code, variables, disk, log, symbols, window=False):
                     vm.kill()
                     vm.wait()
     pcs = [int(v, 16) for v in re.findall(rb'\[[^/\n]+/([a-fA-F0-9]+)/', trace.read_bytes())]
-    check_path(symbols, pcs)
+    validate(symbols, pcs)
     return tokens, pcs
 
 
