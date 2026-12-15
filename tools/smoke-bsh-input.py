@@ -1,4 +1,4 @@
-"""Independent COM1 challenge/response gate for the input-enabled original bsh."""
+"""Paired COM1 and PS/2 + GOP challenge/response gate for the input-enabled original bsh."""
 import json
 import os
 import re
@@ -7,6 +7,7 @@ import secrets
 import select
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,36 @@ SYMBOLS = ('_start', 'bsh::interactive', 'bsh::missing_stdin', 'bsh::run_line',
 READY = b'\n'.join((*start['PREFIX'], *start['SUCCESS'][:2], b'bsh> '))
 TAIL = (b'exit 7\nX86 bsh output EOF\nX86 bsh CRT argv + TLS ok, user mappings revoked\n'
         b'X86 bsh exit=7\nX86 bsh interactive ok\n')
+
+
+WINDOW = 'berry.bsh-window.v1'
+SCREEN = 'bsh-window.ppm'
+KEYBOARD = b'X86 bsh console=ps2+gop\n'
+GOP = runpy.run_path(str(Path(__file__).with_name('smoke-berrydump-x86.py')))
+
+
+def display_lines(tokens, exited=False):
+    lines = [b'BerryOS x86 EFI console', b'']
+    for token in tokens:
+        value = token.encode('ascii')
+        lines.extend([b'bsh> echo ' + value, value])
+    lines.append(b'bsh> exit 7' if exited else b'bsh> ')
+    return lines
+
+
+def pixels(path):
+    if not stat.S_ISREG(path.lstat().st_mode) or path.stat().st_size > 4096 * 2160 * 3 + 128:
+        raise ValueError('invalid screen file')
+    return path.read_bytes()
+
+
+def capture(qmp, path, tokens, exited):
+    GOP['qmp_session'](qmp, lambda req: req('screendump', {'filename': str(path.absolute())}))
+    GOP['verify_text_pixels'](pixels(path), display_lines(tokens, exited))
+
+
+def screen_dir(logs):
+    return logs.with_name(logs.name + '-window')
 
 
 def check_symbols(symbols):
@@ -55,8 +86,8 @@ def check_path(symbols, pcs):
     return {'pcs': len(pcs), 'run_line': pcs.count(line), 'wait': pcs.count(wait)}
 
 
-def dialogue(tokens):
-    expected = READY
+def dialogue(tokens, window=False):
+    expected = READY.replace(start['SUCCESS'][0], KEYBOARD + start['SUCCESS'][0]) if window else READY
     for token in tokens:
         value = token.encode('ascii')
         expected += b'echo ' + value + b'\n' + value + b'\nbsh> '
@@ -73,29 +104,44 @@ def body(data):
     return mark + rest
 
 
-def verify(directory, commit, pin):
+def verify(directory, commit, pin, window=False):
+    required = {LOG, RECORD, SCREEN} if window else {LOG, RECORD}
     if (not re.fullmatch('[0-9a-f]{40}', commit) or directory.is_symlink()
-            or {p.name for p in directory.iterdir()} != {LOG, RECORD}):
+            or {p.name for p in directory.iterdir()} != required):
         raise ValueError('bad commit or input record set')
     log, raw = read_record(directory / LOG), read_record(directory / RECORD)
     r = json.loads(raw, object_pairs_hook=start['unique'])
     hashes = ('run', 'elf', 'kernel', 'efi', 'disk')
     fields = {'schema', 'commit', 'log', 'tokens', 'symbols', 'executed', *hashes}
-    if (not isinstance(r, dict) or set(r) != fields or r['schema'] != SCHEMA
+    if (not isinstance(r, dict) or set(r) != fields or r['schema'] != (WINDOW if window else SCHEMA)
             or r['commit'] != commit or r['log'] != digest(log)
             or any(not isinstance(r[k], str) or not re.fullmatch('[0-9a-f]{64}', r[k]) for k in hashes)):
         raise ValueError('invalid input record')
     tokens = r['tokens']
     if (not isinstance(tokens, list) or len(tokens) != 2 or tokens[0] == tokens[1]
             or any(not isinstance(t, str) or not re.fullmatch('[0-9a-f]{8}', t) for t in tokens)
-            or body(log) != dialogue(tokens) + TAIL):
+            or body(log) != dialogue(tokens, window) + TAIL):
         raise ValueError('invalid input transcript')
     counts = check_path(r['symbols'], r['executed'])
-    fingerprint = digest(json.dumps({LOG: digest(log), RECORD: digest(raw)}, sort_keys=True,
-                                    separators=(',', ':')).encode())
+    hashes = {LOG: digest(log), RECORD: digest(raw)}
+    if window:
+        image = pixels(directory / SCREEN)
+        GOP['verify_text_pixels'](image, display_lines(tokens, True))
+        hashes[SCREEN] = digest(image)
+        suffix = '-window'
+        if not directory.name.endswith(suffix):
+            raise ValueError('invalid window directory')
+        serial = directory.with_name(directory.name[:-len(suffix)])
+        ref = verify(serial, commit, None)
+        peer = json.loads(read_record(serial / RECORD), object_pairs_hook=start['unique'])
+        if (any(peer[k] != r[k] for k in ('elf', 'kernel', 'efi', 'disk', 'run', 'symbols'))
+                or set(peer['tokens']) & set(tokens)):
+            raise ValueError('mismatched paired images or repeated challenge')
+        hashes['serial'] = ref['sha256']
+    fingerprint = digest(json.dumps(hashes, sort_keys=True, separators=(',', ':')).encode())
     if pin is not None and pin != fingerprint:
         raise ValueError('external input receipt digest mismatch')
-    return {'schema': SCHEMA, 'commit': commit, 'sha256': fingerprint, 'elf': r['elf'], **counts}
+    return {'schema': r['schema'], 'commit': commit, 'sha256': fingerprint, 'elf': r['elf'], **counts}
 
 
 def require_halt(qmp):
@@ -128,9 +174,10 @@ def require_halt(qmp):
             raise RuntimeError('guest did not sleep in kernel wait')
 
 
-def interact(vm, out, qmp):
+def interact(vm, out, qmp, screen=None):
+    window = screen is not None
     deadline = time.monotonic() + 150
-    data, expected, tokens = b'', READY, []
+    data, expected, tokens = b'', dialogue([], window), []
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not select.select([vm.stdout], [], [], remaining)[0]:
@@ -148,8 +195,12 @@ def interact(vm, out, qmp):
         if expected.endswith(TAIL):
             if select.select([vm.stdout], [], [], 0.25)[0] or vm.poll() is not None:
                 raise RuntimeError('unstable terminal receipt')
+            if window:
+                capture(qmp, screen, tokens, True)
             return tokens
         require_halt(qmp)
+        if window:
+            capture(qmp, qmp.with_suffix('.ppm'), tokens, False)
         # Generate only after the complete prompt, including the previous
         # editor echo AND result. Each line fits a 16-byte UART FIFO.
         if len(tokens) < 2:
@@ -158,30 +209,36 @@ def interact(vm, out, qmp):
                 raise RuntimeError('duplicate challenge')
             tokens.append(token)
             command = b'echo ' + token.encode() + b'\n'
-            expected = dialogue(tokens)
+            expected = dialogue(tokens, window)
         else:
             command = b'exit 7\n'
             expected += TAIL
-        vm.stdin.write(command)
-        vm.stdin.flush()
+        if window:
+            GOP['send_keyboard'](qmp, command[:-1])
+        else:
+            vm.stdin.write(command)
+            vm.stdin.flush()
 
 
-def boot(work, code, variables, disk, log, symbols):
+def boot(work, code, variables, disk, log, symbols, window=False):
     var, trace = work / 'vars.fd', work / 'exec.log'
     shutil.copyfile(variables, var)
     ranges = ','.join(f'{va:#x}..{va:#x}' for va in symbols.values())
     qmp = work / 'qmp.sock'
     cmd = ['qemu-system-x86_64', '-qmp', f'unix:{qmp},server=on,wait=off', '-machine', 'q35', '-accel', 'tcg', '-m', '256',
-           '-display', 'none', '-vga', 'none', '-monitor', 'none', '-serial', 'stdio',
+           '-display', 'none', '-monitor', 'none', '-serial', 'stdio',
            '-nic', 'none', '-no-reboot',
            '-drive', f'if=pflash,format=raw,readonly=on,file={drive(code)}',
            '-drive', f'if=pflash,format=raw,file={drive(var)}',
            '-drive', f'if=none,id=os,format=raw,snapshot=on,file={drive(disk)}',
            '-device', 'qemu-xhci', '-device', 'usb-storage,drive=os,bootindex=0',
            '-d', 'exec,nochain', '-dfilter', ranges, '-D', str(trace)]
-    with log.open('xb') as out, subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as vm:
+    if not window:
+        cmd += ['-vga', 'none']
+    source = subprocess.DEVNULL if window else subprocess.PIPE
+    with log.open('xb') as out, subprocess.Popen(cmd, stdin=source, stdout=subprocess.PIPE) as vm:
         try:
-            tokens = interact(vm, out, qmp)
+            tokens = interact(vm, out, qmp, log.parent / SCREEN if window else None)
         finally:
             if vm.poll() is None:
                 vm.terminate()
@@ -209,19 +266,33 @@ def main(code, variables, logs, elf, kernel, efi, link_map):
         record = {'schema': SCHEMA, 'commit': commit, 'run': os.environ['BERRY_BSH_CAPTURE'],
                   'elf': digest(elf.read_bytes()), 'kernel': digest(kernel.read_bytes()),
                   'efi': digest(efi.read_bytes()), 'disk': digest(disk.read_bytes()), 'symbols': symbols}
-        tokens, pcs = boot(work, code, variables, disk, logs / LOG, symbols)
-        record.update(tokens=tokens, executed=pcs, log=digest(read_record(logs / LOG)))
-        with (logs / RECORD).open('x', encoding='utf-8') as out:
-            json.dump(record, out, indent=2)
-    return verify(logs, commit, None)
+        for directory, window in [(logs, False), (screen_dir(logs), True)]:
+            if window:
+                directory.mkdir()
+            portion = work / ('gop' if window else 'serial')
+            portion.mkdir()
+            tokens, pcs = boot(portion, code, variables, disk, directory / LOG, symbols, window)
+            if digest(disk.read_bytes()) != record['disk']:
+                raise RuntimeError('source disk changed')
+            record.update(schema=WINDOW if window else SCHEMA, tokens=tokens, executed=pcs,
+                          log=digest(read_record(directory / LOG)))
+            with (directory / RECORD).open('x', encoding='utf-8') as out:
+                json.dump(record, out, indent=2)
+        serial = verify(logs, commit, None)
+        paired = verify(screen_dir(logs), commit, None, True)
+        print(json.dumps(serial, sort_keys=True))
+        if 'BERRY_BSH_EXPERIMENT_IMG' in os.environ:
+            with Path(os.environ['BERRY_BSH_EXPERIMENT_IMG']).open('xb') as out:
+                out.write(disk.read_bytes())
+        return paired
 
 
 if __name__ == '__main__':
     try:
-        if sys.argv[1:2] == ['--verify']:
+        if sys.argv[1:2] in (['--verify'], ['--verify-window']):
             if len(sys.argv) != 5:
                 raise ValueError('usage: --verify LOG_DIR COMMIT SHA256')
-            result = verify(Path(sys.argv[2]), sys.argv[3], sys.argv[4])
+            result = verify(Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[1] == '--verify-window')
         else:
             result = main(*map(Path, sys.argv[1:]))
         print(json.dumps(result, sort_keys=True))

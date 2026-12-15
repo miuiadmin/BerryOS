@@ -134,7 +134,9 @@ bash tools/check-bsh-x86.sh
 
 **x86_64 原 bsh 串口交互门（非发行）**：独立 `bsh-input` 内核及 `berry-libc/x86-guest-input` 用户构建；不修改既有零、单、三桩或四靴证据协议。固定单执行体仅交付 `[stdout/stderr, stdin]`，这是一项仅限此 x86 实验的两柄子集，不伪造通用 processargs 中的进程与 VMAR 自描述柄。输入柄 3 只能接收和等待读就绪，输出柄 2 只能发送。无有效授权、错误方向、栈区越界、出参重叠或容量不足均不得消费设备输入。原 `CHANNEL_RECV` 非阻塞，空读回 `-EAGAIN`；仅实验构建的 libc 使用既有 `OBJECT_WAIT_ONE`（0x04，READABLE、无限等待）阻塞后重收。只在内核等待窗开放设备唤醒，空闲执行 HLT，不靠用户循环、固定睡眠或预置脚本制造输入。退出关闭中断源、清偿能力并回读映射。
 
-`bash tools/check-bsh-x86.sh --interactive CODE.fd VARS.fd LOG_DIR` 使用新目录收录真实输入交互，每次见原 `bsh> ` 后由宿主观察到 `CPL=0`、`HLT=1` 才送下一行；挑战串在提示符出现后生成，两次 echo 都须区分编辑器回显与命令结果，第三个提示后 `exit 7`，验证 EOF、用户映射撤销和退出码。对照 ELF 链接图检查 `interactive`、`run_line`、每条命令前至少一次等待与退出执行路径，禁止触达缺输入分支。独立 CI 日志记录 `berry.bsh-input.v1`；用 `python3 tools/smoke-bsh-input.py --verify LOG_DIR COMMIT SHA256` 离线复验。该门仅为 QEMU/OVMF COM1 的原程序验证，不作为 VMware、VirtualBox 窗口键盘验收或新增分发版别。
+`bash tools/check-bsh-x86.sh --interactive CODE.fd VARS.fd LOG_DIR` 使用新目录收录真实输入交互，每次见原 `bsh> ` 后由宿主观察到 `CPL=0`、`HLT=1` 才送下一行；挑战串在提示符出现后生成，两次 echo 都须区分编辑器回显与命令结果，第三个提示后 `exit 7`，验证 EOF、用户映射撤销和退出码。对照 ELF 链接图检查 `interactive`、`run_line`、每条命令前至少一次等待与退出执行路径，禁止触达缺输入分支。独立 CI 日志记录 `berry.bsh-input.v1`；用 `python3 tools/smoke-bsh-input.py --verify LOG_DIR COMMIT SHA256` 离线复验。串口门不替代窗口验收。
+
+**同一实验原盘、两条输入路径**：`--interactive` 只制作一次 raw 盘，分别用独立固件变量和写时快照引导。无显卡时从 COM1 等 IRQ4；存在可用 GOP 时屏幕由内核独占，输入仅取 PS/2，等 IRQ1。窗口路径在宿主关闭串口输入；诊断串口只镜像输出，缺失不得阻断本地显示。每次提示后先核实屏幕和休眠状态，再经 QMP 虚拟键盘发送新的随机命令；最终逐像素核对提示符、两条命令、两次结果及退出行。独立 `berry.bsh-window.v1` 将屏幕、串口镜像、执行轨迹和原串口门外部指纹关联，要求两路同盘、同构建、不同挑战。`python3 tools/smoke-bsh-input.py --verify-window LOG_DIR-window COMMIT SHA256` 用 CI 外部指纹离线复核两路。设置 `BERRY_BSH_EXPERIMENT_IMG` 为尚不存在的文件路径，可在两路验收通过后保留实测原盘（仅用于测试，退出后停机，非完整系统）。该实验只验证 QEMU/OVMF 客机通路，非 VMware 或 VirtualBox 前台键盘实证，也不是产品发行。
 
 **四靴离线断言（`berry.bsh-start.v1`）**：`--boot` 一次执行只用一个新日志目录，四路各产 `.log` 与 `.json`；末尾输出一行 JSON，包含四路结果、执行入口次数、受测版本及整组 SHA-256。重验命令 `python3 tools/smoke-bsh-start.py --verify LOG_DIR COMMIT SHA256`，其中 `COMMIT` 是当次 checkout 的完整提交（PR 通常为合并预演提交），两个值须从独立可信 CI 日志取得，而不是从待测目录自证。只接受八个普通文件，逐一重验精确回执、具名执行序列、同组标识、固件、内核和用户文件的同异关系；缺失、错配、重复键、额外陷入、旧结果重放到另一提交均须非零退出。摘要固定取证文件，不等价于平台签名或前台实机证明。复验无需启动虚拟机或网络。
 

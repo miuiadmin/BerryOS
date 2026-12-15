@@ -180,7 +180,7 @@ jobs:
           bash tools/check-bsh-x86.sh --boot /usr/share/OVMF/OVMF_CODE_4M.fd \
             /usr/share/OVMF/OVMF_VARS_4M.fd out/logs/bsh-start
 
-      - name: Boot actual bsh and challenge IRQ-backed stdin via COM1
+      - name: Boot actual bsh twice from one raw disk via COM1 and PS/2 + GOP
         run: |
           python3 tools/test-bsh-input.py
           bash tools/check-bsh-x86.sh --interactive /usr/share/OVMF/OVMF_CODE_4M.fd \
@@ -263,6 +263,7 @@ jobs:
             out/logs/x86-mini/
             out/logs/bsh-start/
             out/logs/bsh-input/
+            out/logs/bsh-input-window/
 
   supply-chain:
     name: Dependency policy

@@ -100,6 +100,35 @@ class InputTest(unittest.TestCase):
         (self.logs / 'unexpected').touch()
         self.reject()
 
+    def test_window_requires_identical_image_and_distinct_challenges(self):
+        other = gate.screen_dir(self.logs)
+        other.mkdir()
+        log = gate.dialogue(['a1234567', 'e7654321'], True) + gate.TAIL
+        record = json.loads(self.raw.read_bytes())
+        record.update(schema=gate.WINDOW, tokens=['a1234567', 'e7654321'], log=gate.digest(log))
+        (other / gate.LOG).write_bytes(log)
+        (other / gate.RECORD).write_text(json.dumps(record))
+        (other / gate.SCREEN).write_bytes(b'invalid pixels')
+        with self.assertRaises(ValueError):
+            gate.verify(other, COMMIT, None, True)
+        # Isolate the pair-identity checks from pixel comparison (which has
+        # its own real GOP boot gate and the malformed screenshot case above).
+        with patch.dict(gate.GOP, verify_text_pixels=lambda data, lines: None):
+            pin = gate.verify(other, COMMIT, None, True)['sha256']
+            for key in ('disk', 'kernel', 'efi', 'elf', 'run'):
+                (other / gate.RECORD).write_text(json.dumps({**record, key: 'f'*64}))
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    gate.verify(other, COMMIT, None, True)
+            (other / gate.RECORD).write_text(json.dumps(record))
+            (other / gate.SCREEN).write_bytes(b'changed pixels')
+            with self.assertRaises(ValueError):
+                gate.verify(other, COMMIT, pin, True)
+            same = gate.dialogue(TOKENS, True) + gate.TAIL
+            (other / gate.LOG).write_bytes(same)
+            (other / gate.RECORD).write_text(json.dumps({**record, 'tokens': TOKENS, 'log': gate.digest(same)}))
+            with self.assertRaises(ValueError):
+                gate.verify(other, COMMIT, None, True)
+
     def test_prompt_gated_pipe(self):
         # Supply the next response only after the exact command, and check
         # that randomness is drawn after each prompt, not at startup.

@@ -91,6 +91,14 @@ pub(super) unsafe fn channel(nr: u64, handle: u64, rip: u64, tail: [usize; 4]) -
         }
         let mut bytes = [0u8; 256];
         core::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), len);
+        #[cfg(feature = "bsh-input")]
+        if EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) {
+            for &byte in &bytes[..len] {
+                efi_window::put(byte);
+            }
+            serial_puts(&bytes[..len]); // optional output-only mirror
+            return Ok(());
+        }
         if bytes[..len].iter().copied().all(serial_putc) {
             Ok(())
         } else {
