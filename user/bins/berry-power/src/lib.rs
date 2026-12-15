@@ -36,6 +36,7 @@
 pub mod cap;
 pub mod charge;
 pub mod commit;
+pub mod feedback;
 pub mod hint;
 pub mod plan;
 pub mod session;

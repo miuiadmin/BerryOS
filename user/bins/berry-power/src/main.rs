@@ -75,7 +75,7 @@ const BOOT_QUIET_NS: u64 = 30_000_000_000;
 const ENV_HS_MAX: usize = 8;
 
 /// 诊断行缓冲（整行一条 channel 消息——console 单写者拼行契约）。
-const LINE_CAP: usize = 192;
+const LINE_CAP: usize = 256;
 
 /// 合成帧流缓冲（三设备四帧 ≤ 640B——loopback 代源，会话机自检用）。
 const WIRE_CAP: usize = 640;
@@ -101,7 +101,7 @@ pub extern "C" fn _start(env: Handle) -> ! {
     // gift[2] = 自身 Process；旧调用面缺席时跳过受权调用。
     let auth: Handle = if nh >= 3 { hs[2] } else { 0 };
     let frame_rx = if nh == 5 { hs[4] } else { 0 };
-    let mut feedback = berry_pwproto::frame::Receiver::default();
+    let mut feedback = berry_power::feedback::Feedback::default();
     let mut line = Line::new();
 
     // —— 起机自检①：合成三设备帧流走会话/策略/ACK 链（loopback 代源；
@@ -167,7 +167,17 @@ pub extern "C" fn _start(env: Handle) -> ! {
         let complete = read_util(&mut core);
         let t = now();
         let sample = samples.observe(complete, t);
-        core.jank_misses = drain_frames(frame_rx, &mut feedback);
+        core.jank_misses = feedback.drain(
+            frame_rx,
+            |rx, bytes, handles| {
+                let mut nb = bytes.len();
+                let mut nh = handles.len();
+                let status = berry_channel_recv(rx, bytes.as_mut_ptr(), &mut nb, handles.as_mut_ptr(), &mut nh);
+                (status == 0).then_some((nb, nh))
+            },
+            |h| { let _ = berry_sys::berry_handle_close(h); },
+            now,
+        );
         let plan_now = core.freq_plan();
         // ② 复用既有 STATUS 对自描述句柄的资格检查，不以 AI COMMIT
         //    结果为门（C0/C1 可读 STATUS、可写 PM）。不会借用别的句柄。
@@ -180,7 +190,11 @@ pub extern "C" fn _start(env: Handle) -> ! {
             &plan_now,
             t,
             |h, tier, khz| berry_power_cap_commit(h, tier, khz),
-            |h, floor| berry_power_uclamp_commit(h, floor),
+            |h, floor| {
+                let status = berry_power_uclamp_commit(h, floor);
+                feedback.note_floor(floor, Some(status));
+                status
+            },
         );
 
         // ③ 起机缺样本时的首次补交也遵守静默窗，未到期不靠加快轮询补交。
@@ -231,7 +245,12 @@ pub extern "C" fn _start(env: Handle) -> ! {
                 Some(status) => write!(line, "{}", status),
                 None => line.write_str("skip"),
             };
-            let _ = write!(line, " sample={:?}\n", sample);
+            let _ = write!(line, " sample={:?}", sample);
+            if frame_rx != 0 {
+                let (accepted, rejected, applied) = feedback.counts();
+                let _ = write!(line, " fr={}/{}/{}", accepted, rejected, applied);
+            }
+            let _ = line.write_str("\n");
             line.flush(console);
         }
         tick = tick.wrapping_add(1);
@@ -392,25 +411,6 @@ fn submit_policy4(
         line.flush(console);
     }
     if echo == 0 { Ok(gen_echo) } else { Err(echo) }
-}
-
-/// Drain at most one channel depth. Never wait on the graphics service.
-fn drain_frames(rx: Handle, feedback: &mut berry_pwproto::frame::Receiver) -> u32 {
-    if rx == 0 { return 0; }
-    let mut bytes = [0u8; 256];
-    let mut handles = [0u32; 8];
-    for _ in 0..berry_pwproto::frame::MAX_DRAIN {
-        let mut nb = bytes.len();
-        let mut nh = handles.len();
-        let status = berry_channel_recv(rx, bytes.as_mut_ptr(), &mut nb, handles.as_mut_ptr(), &mut nh);
-        if status != 0 { break; }
-        if nh != 0 {
-            for &h in handles.iter().take(nh) { let _ = berry_sys::berry_handle_close(h); }
-            continue;
-        }
-        if let Some(msg) = bytes.get(..nb) { feedback.accept(msg, now()); }
-    }
-    feedback.misses(now())
 }
 
 /// 0x40 成功返回实写槽数；不接受半份或失败快照，保留上次真实读数。
