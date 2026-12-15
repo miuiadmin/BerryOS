@@ -18,6 +18,15 @@ TARGET = 'aarch64-unknown-linux-musl'
 TX = re.compile(rb'BFR TX target=(\d+) period=(\d+) done=(\d+) misses=([1-4]) sent=1\n')
 PM = re.compile(rb'BFR PM stamp=(\d+) at=(\d+) floor=(\d+) status=0 fr=(\d+)/(\d+)/(\d+)\n')
 TTL = 250_000_000
+# The debug EFI kernel deliberately executes two fault isolation tests.
+BOOT_TESTS = (
+    b'[exc] inject brk #0x42', b'=== EXCEPTION: sync (current-EL SPx) ===',
+    b'EC=0x000000000000003c (BRK)  ISS=0x0000000000000042',
+    b'[exc] brk recovered (eret ok)', b'=== EXCEPTION: sync (from EL0, user) ===',
+    b'EC=0x0000000000000024 (D-abort(lower))', b'PC  =0x0000000000001004',
+    b'FAR=0x0000000040000000', b"G1.5: kill user task 'user_rogue_ptr'",
+    b'G1.5 ok (rogue dead, abuser alive, canaries alive)',
+)
 
 
 def require(ok, message):
@@ -29,10 +38,17 @@ def verify(raw):
     data = raw.replace(b'\r', b'')
     require(data.count(b'BerryOS boot ') == 1 and data.count(b'BFR link ready') == 1,
             'expected one boot and one private link')
-    require(not any(x in data for x in (b'=== EXCEPTION', b'kernel panic', b'VER mix', b'guifbd died')),
+    require(data.count(b'=== EXCEPTION') == 2 and not any(x in data.lower() for x in
+            (b'kernel panic', b'ver mix', b'guifbd died', b'berry-power died')),
             'guest fault, restart or mismatched build')
     boot = data.index(b'BerryOS boot ')
     ready = data.index(b'BFR link ready')
+    boundary = data.find(b'FBW ok', boot)
+    cursor = boot
+    for marker in BOOT_TESTS:
+        found = data.find(marker, cursor, boundary)
+        require(found >= 0, f'missing ordered boot self-test: {marker!r}')
+        cursor = found + len(marker)
     end = data.find(b'gfx: k6p n=4', ready)
     require(boot < data.find(b'FBW ok', boot) < ready < end, 'missing framebuffer or gfxdemo evidence')
     rows = [(m.start(), *map(int, m.groups())) for m in PM.finditer(data, ready, end)]
@@ -57,13 +73,15 @@ def verify(raw):
 
 
 def self_test():
-    good = (b'BerryOS boot x\nFBW ok\nBFR link ready\n'
+    good = (b'BerryOS boot x\n' + b'\n'.join(BOOT_TESTS) + b'\nFBW ok\nBFR link ready\n'
             b'BFR TX target=100000000 period=16000000 done=160000000 misses=1 sent=1\n'
             b'BFR PM stamp=160000000 at=180000000 floor=128 status=0 fr=1/0/1\n'
             b'BFR PM stamp=160000000 at=410000001 floor=0 status=0 fr=1/0/1\n'
             b'gfx: k6p n=4\n')
     require(verify(good.replace(b'\n', b'\r\n'))['floor'] == 128, 'valid receipt rejected')
-    for old, new in [(b'BerryOS boot ', b'BerryOS boot x\nBerryOS boot '), (b'BFR link ready', b''),
+    for old, new in [(b'brk recovered', b'brk failed'), (b'user_rogue_ptr', b'guifbd'),
+                     (b'FBW ok', b'FBW ok\n=== EXCEPTION'), (b'FBW ok', b'FBW ok\nKERNEL PANIC'),
+                     (b'BerryOS boot ', b'BerryOS boot x\nBerryOS boot '), (b'BFR link ready', b''),
                      (b'sent=1', b'sent=0'), (b'floor=128', b'floor=256'), (b'floor=0', b'floor=128'),
                      (b'status=0', b'status=-1'), (b'410000001', b'410000000'), (b'fr=1/0/1', b'fr=0/0/0'),
                      (b'stamp=160000000', b'stamp=160000001'), (b'gfx: k6p', b'kernel panic'),
@@ -73,7 +91,7 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError(old)
-    print('frame-link verifier: positive and 12 negative fixtures passed')
+    print('frame-link verifier: positive and 16 negative fixtures passed')
 
 
 def digest(path):
@@ -158,6 +176,7 @@ def run():
                     except sp.TimeoutExpired:
                         proc.kill()
                         proc.wait()
+        require(facts['commit'][:12].encode() in log.read_bytes(), 'guest checkout mismatch')
         facts['receipt'] = verify(log.read_bytes())
         (out/'receipt.json').write_text(json.dumps(facts, sort_keys=True, indent=2)+'\n')
         print(json.dumps(facts, sort_keys=True))
