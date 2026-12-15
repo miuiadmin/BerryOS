@@ -62,7 +62,9 @@ fn configure(irq: bool) -> bool {
             }
             let _ = inb(DATA);
         }
-        if !write(STATUS, 0x20) {
+        MODS.store(0, Relaxed);
+        PREFIX.store(0, Relaxed);
+        if inb(STATUS) & 1 != 0 || !write(STATUS, 0x20) {
             return false;
         }
         let Some(config) = reply() else { return false };

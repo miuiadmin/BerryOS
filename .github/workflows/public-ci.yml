@@ -186,6 +186,12 @@ jobs:
           bash tools/check-bsh-x86.sh --interactive /usr/share/OVMF/OVMF_CODE_4M.fd \
             /usr/share/OVMF/OVMF_VARS_4M.fd out/logs/bsh-input
 
+      - name: Recreate bsh sessions without reboot on serial and PS/2
+        run: |
+          python3 tools/test-bsh-session.py
+          bash tools/check-bsh-x86.sh --sessions /usr/share/OVMF/OVMF_CODE_4M.fd \
+            /usr/share/OVMF/OVMF_VARS_4M.fd out/logs/bsh-session
+
       - name: 构建 x86_64 最小集
         run: just build-x86
 
@@ -264,6 +270,7 @@ jobs:
             out/logs/bsh-start/
             out/logs/bsh-input/
             out/logs/bsh-input-window/
+            out/logs/bsh-session/
 
   supply-chain:
     name: Dependency policy

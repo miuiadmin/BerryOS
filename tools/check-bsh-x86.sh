@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Non-shipping artifact gate: do not start a Linux shell or modify either VM image.
 set -euo pipefail
-if [[ $# != 0 && ( $# != 4 || ( ${1:-} != --boot && ${1:-} != --interactive ) ) ]]; then
-    echo 'usage: check-bsh-x86.sh [--boot CODE VARS LOG_DIR | --interactive CODE VARS LOG_DIR]' >&2
+if [[ $# != 0 && ( $# != 4 || ( ${1:-} != --boot && ${1:-} != --interactive && ${1:-} != --sessions ) ) ]]; then
+    echo 'usage: check-bsh-x86.sh [--boot CODE VARS LOG_DIR | --interactive CODE VARS LOG_DIR | --sessions CODE VARS LOG_DIR]' >&2
     exit 2
 fi
 cd "$(dirname "$0")/.."
@@ -31,7 +31,7 @@ build_user() {
         cargo build --bin bsh --release --locked --manifest-path user/bins/bsh/Cargo.toml --target "$t" "$@"
     cp "$CARGO_TARGET_DIR/$t/release/bsh" "$work/$variant.elf"
 }
-if [[ ${1:-} == --interactive ]]; then
+if [[ ${1:-} == --interactive || ${1:-} == --sessions ]]; then
     build_user input --features berry-libc/x86-guest-input
 else
     build_user default
@@ -43,7 +43,7 @@ rustc --edition=2021 --extern berry_loader="$work/libberry_loader.rlib" \
 rustc --edition=2021 --test --extern berry_loader="$work/libberry_loader.rlib" \
     user/bins/bsh/check-x86.rs -o "$work/check-x86-tests"
 "$work/check-x86-tests"
-if [[ ${1:-} == --interactive ]]; then
+if [[ ${1:-} == --interactive || ${1:-} == --sessions ]]; then
     "$work/check-x86" "$work/input.elf" "$work/input.map" "$objdump" --guest-input
 else
     "$work/check-x86" "$work/default.elf" "$work/default.map" "$objdump"
@@ -68,7 +68,9 @@ if [[ $# == 4 ]]; then
     BERRY_BSH_COMMIT=$(git rev-parse HEAD)
     BERRY_BSH_CAPTURE=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
     export BERRY_BSH_COMMIT BERRY_BSH_CAPTURE
-    if [[ $1 == --interactive ]]; then
+    if [[ $1 == --sessions ]]; then
+        build_kernel bsh-session input
+    elif [[ $1 == --interactive ]]; then
         build_kernel bsh-input input
     else
         build_kernel bsh-start exit
@@ -78,6 +80,11 @@ if [[ $# == 4 ]]; then
     cargo build --locked --offline --release --manifest-path bootloader/berrydump/Cargo.toml \
         --target x86_64-unknown-uefi --features bsh-start --bin berrydump-x86
     efi="$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/berrydump-x86.efi"
+    if [[ $1 == --sessions ]]; then
+        python3 tools/smoke-bsh-session.py "$2" "$3" "$4" "$work/input.elf" "$work/bsh-session.kernel" \
+            "$efi" "$work/input.map"
+        exit 0
+    fi
     if [[ $1 == --interactive ]]; then
         python3 tools/smoke-bsh-input.py "$2" "$3" "$4" "$work/input.elf" "$work/bsh-input.kernel" \
             "$efi" "$work/input.map"

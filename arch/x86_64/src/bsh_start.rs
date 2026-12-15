@@ -1,4 +1,4 @@
-//! Non-shipping, single-exec EFI gate. Input and output require separate kernel grants.
+//! Non-shipping, one active user context per EFI kernel. Input and output require separate kernel grants.
 use super::*;
 use berry_loader::{
     x86_image::{Image, Permission},
@@ -45,7 +45,10 @@ pub(super) fn dispatch(nr: u64, arg: u64, rip: u64) -> Dispatch {
 }
 
 #[cfg(feature = "bsh-stdio")]
-static CHANNEL: bsh_channel::Session = bsh_channel::Session::new();
+// The kernel continuation owns the session. No references escape the
+// synchronous syscall path; IRQ handlers never access this slot.
+static CHANNEL: core::sync::atomic::AtomicPtr<bsh_channel::Session> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 #[cfg(feature = "bsh-stdio")]
 fn endpoints() -> Option<[(usize, u32); 2 + cfg!(feature = "bsh-input") as usize]> {
@@ -62,6 +65,9 @@ fn endpoints() -> Option<[(usize, u32); 2 + cfg!(feature = "bsh-input") as usize
 
 #[cfg(feature = "bsh-stdio")]
 pub(super) unsafe fn channel(nr: u64, handle: u64, rip: u64, tail: [usize; 4]) -> Option<i32> {
+    let Some(session) = CHANNEL.load(Ordering::Acquire).as_ref() else {
+        return Some(-9);
+    };
     // One immutable image and one task; no scheduling or mapping changes
     // between preflight and copy. No transfer of arbitrary handles or MMIO.
     let (address, word) = endpoints()?
@@ -73,18 +79,18 @@ pub(super) unsafe fn channel(nr: u64, handle: u64, rip: u64, tail: [usize; 4]) -
     #[cfg(feature = "bsh-input")]
     if word == x86_wire::OBJECT_WAIT_ONE {
         let stack = core::slice::from_raw_parts_mut(STACK as *mut u8, TOP - STACK);
-        return Some(CHANNEL.wait(handle, tail, STACK, stack, bsh_uart::wait));
+        return Some(session.wait(handle, tail, STACK, stack, bsh_uart::wait));
     }
     if word == x86_wire::CHANNEL_RECV {
         // The complete stack was zeroed by EFI and checked RW-NX before entry.
         let stack = core::slice::from_raw_parts_mut(STACK as *mut u8, TOP - STACK);
         #[cfg(feature = "bsh-input")]
         if handle == 3 {
-            return Some(CHANNEL.input(handle, tail, STACK, stack, bsh_uart::read));
+            return Some(session.input(handle, tail, STACK, stack, bsh_uart::read));
         }
-        return Some(CHANNEL.receive(handle, tail, STACK, stack));
+        return Some(session.receive(handle, tail, STACK, stack));
     }
-    let status = CHANNEL.send(handle, tail, |ptr, len| {
+    let status = session.send(handle, tail, |ptr, len| {
         let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
         if !bsh_channel::readable(ptr, len, BASE, END, |i| pt.add(i).read_volatile()) {
             return Err(-14);
@@ -153,7 +159,7 @@ fn flags(image: &Image<'_>, va: usize) -> u64 {
     }
 }
 
-// SAFETY: called once, IRQs masked, with a cleared and exclusively reserved
+// SAFETY: called serially, IRQs masked, with a cleared and exclusively reserved
 // window. Identity mappings are supervisor-only before staging and after exit.
 unsafe fn execute(file: &[u8]) -> Option<()> {
     let entry = env!("BERRY_BSH_ENTRY").parse::<usize>().ok()?;
@@ -225,7 +231,7 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
     if cr4 & (1 << 21) != 0 {
         return None;
     }
-    // x86_64 musl code uses SSE2. Only this single task executes before halt.
+    // x86_64 musl uses SSE2; only one user context at a time.
     asm!("mov cr0, {}", in(reg) (cr0 | (1<<16) | 2) & !12u64, options(nostack));
     asm!("mov cr4, {}", in(reg) cr4 | 0x600, options(nostack));
     for n in 0..3 {
@@ -264,16 +270,25 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
                 return None;
             }
         }
+        #[cfg(feature = "bsh-stdio")]
+        let session = bsh_channel::Session::new();
+        #[cfg(feature = "bsh-stdio")]
+        if !CHANNEL.load(Ordering::Acquire).is_null() {
+            return None;
+        }
         #[cfg(feature = "bsh-input")]
-        if !bsh_uart::start() || !CHANNEL.grant_input() {
+        if !bsh_uart::start() || !session.grant_input() {
+            let _ = bsh_uart::stop();
             return None;
         }
         #[cfg(all(feature = "bsh-output", not(feature = "bsh-input")))]
-        if !CHANNEL.grant() {
+        if !session.grant() {
             return None;
         }
         wrmsr(FS, tp);
         let installed = rdmsr(FS) == tp;
+        #[cfg(feature = "bsh-stdio")]
+        CHANNEL.store(core::ptr::from_ref(&session).cast_mut(), Ordering::Release);
         EXIT_RIP.store(exit + 7, Ordering::Relaxed);
         serial_puts(b"X86 bsh pages ready\n");
         let result = if installed {
@@ -282,10 +297,12 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
             u64::MAX
         };
         EXIT_RIP.store(0, Ordering::Relaxed);
+        #[cfg(feature = "bsh-stdio")]
+        CHANNEL.store(core::ptr::null_mut(), Ordering::Release);
         #[cfg(feature = "bsh-input")]
         let woke_and_masked = bsh_uart::stop();
         #[cfg(feature = "bsh-stdio")]
-        if !CHANNEL.finish(cfg!(feature = "bsh-output")) {
+        if !session.finish(cfg!(feature = "bsh-output")) {
             return None;
         }
         #[cfg(feature = "bsh-input")]
@@ -301,7 +318,6 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
         l2.add(n).write_volatile(((n as u64) << 21) | 0x83);
     }
     asm!("mov cr3, {}",in(reg) l4,options(nostack));
-    let result = attempt?;
     if rdmsr(FS) != saved
         || l4.read_volatile() & 4 != 0
         || l3.read_volatile() & 4 != 0
@@ -310,6 +326,7 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
     {
         return None;
     }
+    let result = attempt?;
     let vec = (argv as *const usize).read_volatile();
     if cfg!(feature = "bsh-output") {
         // berry_libc_boot placed argv in its private writable static storage.
@@ -345,6 +362,9 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
     serial_puts(b"X86 bsh CRT argv + TLS ok, user mappings revoked\nX86 bsh exit=");
     put_dec(result as u32);
     serial_puts(b"\n");
+    #[cfg(feature = "bsh-session")]
+    return Some(());
+    #[cfg(not(feature = "bsh-session"))]
     (result == if cfg!(feature = "bsh-input") { 7 } else { 1 }).then_some(())
 }
 
@@ -365,6 +385,25 @@ pub(super) unsafe fn run(base: usize, pa: usize, len: usize) {
         return;
     };
     serial_puts(b"X86 bsh ELF pinned\n");
+    #[cfg(feature = "bsh-session")]
+    loop {
+        // EFI reserved the entire range; the supervisor alone can address it
+        // on entry and after a successful execute. Include all 32 stack pages.
+        if active() || !CHANNEL.load(Ordering::Acquire).is_null() {
+            serial_puts(b"X86 bsh stale execution context\n");
+            return;
+        }
+        core::ptr::write_bytes(BASE as *mut u8, 0, SIZE);
+        if execute(file).is_none() {
+            serial_puts(b"X86 bsh execution failed\n");
+            return;
+        }
+        if EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) {
+            efi_window::put(12);
+        }
+        serial_puts(b"X86 bsh session closed\n");
+    }
+    #[cfg(not(feature = "bsh-session"))]
     if execute(file).is_some() {
         #[cfg(feature = "bsh-input")]
         serial_puts(b"X86 bsh interactive ok\n");
