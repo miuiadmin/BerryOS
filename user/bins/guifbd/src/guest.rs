@@ -1163,6 +1163,14 @@ impl<'a> Srv<'a> {
     /// 路径逐字节同、带缓存 seed 与 7 点抽样照跑）。
     fn present_frame(&mut self, pf: PendingFrame, now: u64) {
         let (scan_ns, seq) = self.present_stamp(now);
+        // Diagnostic image only: delay real queued work, not the measured clock.
+        #[cfg(feature = "frame-probe")]
+        if pf.feedback_target != 0 && !self.panel.per_frame() {
+            let until = pf.feedback_target.saturating_add(60_000_000);
+            if now_ns() < until {
+                let _ = berry_thread_sleep(until);
+            }
+        }
         // 带裁剪/vgpu 钩子/带缓存双写/带重放统一在 blit_and_sample 共尾
         //——surface 分类随行（P2 latch 呈现与 SUBMIT 即时面同口径）。
         let Some((presented_ns, all_pass, n_pass)) = guifbd::completion::after_blit(
@@ -1227,8 +1235,13 @@ impl<'a> Srv<'a> {
     fn publish_frame(&mut self, target: u64, done: u64) {
         let tx = self.frame_tx;
         if tx == 0 || !self.feedback_visible || self.panel.per_frame() { return; }
-        self.frame_feedback.observe(target, self.panel.period_ns(), done, |msg| {
-            berry_channel_send(tx, msg.as_ptr(), msg.len(), core::ptr::null(), 0) == 0
+        let period = self.panel.period_ns();
+        self.frame_feedback.observe(target, period, done, |msg| {
+            let sent = berry_channel_send(tx, msg.as_ptr(), msg.len(), core::ptr::null(), 0) == 0;
+            #[cfg(feature = "frame-probe")]
+            println!("BFR TX target={} period={} done={} misses={} sent={}",
+                target, period, done, msg[4], sent as u8);
+            sent
         });
     }
 
@@ -1600,6 +1613,8 @@ impl<'a> Srv<'a> {
         if nb == 1 && msg[0] == b'f' {
             if nh == 1 && self.frame_tx == 0 {
                 self.frame_tx = hout[0];
+                #[cfg(feature = "frame-probe")]
+                println!("BFR link ready");
             } else {
                 close_all(&hout[..nh]);
             }

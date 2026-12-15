@@ -56,6 +56,11 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    /// Last accepted observation (not an indication of current freshness).
+    pub fn last_stamp(&self) -> u64 {
+        self.stamp
+    }
+
     pub fn accept(&mut self, msg: &[u8], now: u64) -> bool {
         if msg.len() != LEN || &msg[..4] != b"BFR1" || msg[4] > 4 || msg[5..8] != [0; 3] {
             return false;

@@ -66,6 +66,9 @@ berry-hofface = { path = "../../../hofface" }
 [target.'cfg(target_env = "musl")'.dependencies]
 berry-libc = { path = "../../berry-libc", features = ["heap-4m"] }
 
+[features]
+frame-probe = [] # isolated EFI diagnostics only
+
 [profile.release]
 opt-level = "z"
 lto = true

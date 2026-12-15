@@ -27,6 +27,7 @@ test = false
 # 改造后 bin 直用 berry-sys、不再经 berry-libc shim——feature 保留为空以
 # 兼容既有构建命令，无行为面。
 wired = []
+frame-probe = [] # isolated EFI diagnostics only
 
 [dependencies]
 # 契约单源：sim 三设备快照协议（帧/ACK/流式解码——ADR #68 ③ SDK 面零新
