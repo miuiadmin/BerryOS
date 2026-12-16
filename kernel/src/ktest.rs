@@ -135,6 +135,7 @@ pub fn run(efi_boot: bool) {
     test_intent_profile_runtime();
     test_tier_slack();
     test_tier_runtime_pressure();
+    test_tier_receipt_loop();
     test_runtime_placement_bias();
     // 调度深水区收官·任务②（M4 首批 band 激活 2026-11-16 ×4→×2；CP-09
     // EAS M2 批次 2026-11-17 ×2→×4 四带全开——06 号 §2 Top-3 ③）：
@@ -9446,6 +9447,109 @@ fn test_tier_runtime_pressure() {
 ///   档同源，小核散热压力小 / 无交互面能效优先）；
 /// ③唤醒洪泛 / 内存压力（768 档）→ `0`（那是「降频」不是「改放置」——
 ///   偏置面不越权）。
+/// Wave 2CL：六端执行回执闭环（总纲轮 04）——同代 HardwareCaps ×
+/// RuntimePressure 经 `set_runtime_pressure` 投影分发（调度静态存 + DVFS
+/// 帽 + 六端回执落账），内存端经 `mm::apply_mem_pressure` 同次重算。
+/// 本测钉「降档 → 恢复（滞回语义的对称面：同输入必同投影）→ 边界稳定
+/// （同压重复提交零漂移——无抖动）」三段律；静默执法（fail = panic 停机
+/// 冒烟自然红）。`opt/berry/tier-loop-echo` fw_cfg 文件在场时回显
+/// TIERLOOP 标记（供 tools/smoke-tier-loop.py 宿主侧对账；正常靴零漂移）。
+fn test_tier_receipt_loop() {
+    use berry_sched::{tier_receipt, RuntimePressure};
+
+    // 入场快照（此前 TIERP 已提交过压力——gen 任意，本测只看相对量）。
+    let entry = berry_sched::runtime_pressure();
+    let r1 = tier_receipt();
+    let p0 = crate::mm::mem_policy();
+
+
+    // ①降档：热临界 + 低电 + 内存压力 + 储备 + 降动效。
+    let degraded = RuntimePressure {
+        thermal_level: 5,
+        battery_pct: 8,
+        on_ac_power: false,
+        power_reserve: true,
+        power_mode: 3,
+        mem_pressure: 3,
+        wake_flood_active: true,
+        gpu_fault_fallback: false,
+        reduce_motion: true,
+        reduce_transparency: true,
+        _pad: [0; 2],
+    };
+    let _ = berry_sched::set_runtime_pressure(&degraded);
+    crate::mm::apply_mem_pressure(3);
+    let r2 = tier_receipt();
+    assert_eq!(r2.gen, r1.gen.wrapping_add(1), "TIERLOOP：降档提交世代须 +1");
+    assert_eq!(r2.thermal_level, 5, "TIERLOOP：回执热档须回显输入");
+    assert_eq!(r2.battery_pct, 8, "TIERLOOP：回执电量须回显输入");
+    assert_eq!(r2.mem_pressure, 3, "TIERLOOP：回执内存压力须回显输入");
+    assert!(
+        r2.effects_tier <= r1.effects_tier
+            && r2.target_fps_cap <= r1.target_fps_cap
+            && r2.max_refresh_hz <= r1.max_refresh_hz,
+        "TIERLOOP：降档面须单调不升（特效档/帧率帽/刷新率帽）"
+    );
+    assert!(
+        r2.effects_tier < r1.effects_tier
+            || r2.target_fps_cap < r1.target_fps_cap
+            || r2.freeze_bg_strict > r1.freeze_bg_strict
+            || r2.sched_deep_idle > r1.sched_deep_idle,
+        "TIERLOOP：降档面须至少一维严格收紧（特效档/帧率帽下降或省电位收紧）"
+    );
+    assert!(
+        r2.freeze_bg_strict >= r1.freeze_bg_strict || r2.sched_deep_idle >= r1.sched_deep_idle,
+        "TIERLOOP：严重压力省电位（严格后台/激进深睡）须不回退"
+    );
+    let p3 = crate::mm::mem_policy();
+    assert!(
+        p3.max_cached_apps <= p0.max_cached_apps
+            && p3.texture_cache_limit_kib <= p0.texture_cache_limit_kib
+            && p3.max_tombstones <= p0.max_tombstones,
+        "TIERLOOP：内存端压力预算须单调收紧"
+    );
+
+    // ②恢复：回 nominal——同 caps 同压必同投影（字节级回到基线）。
+    let nominal = RuntimePressure::nominal();
+    let _ = berry_sched::set_runtime_pressure(&nominal);
+    crate::mm::apply_mem_pressure(0);
+    let r3 = tier_receipt();
+    assert_eq!(r3.gen, r2.gen.wrapping_add(1), "TIERLOOP：恢复提交世代须 +1");
+    assert_eq!(r3.thermal_level, 0, "TIERLOOP：恢复后热档须回 0");
+    assert_eq!(
+        (r3.effects_tier, r3.target_fps_cap, r3.max_refresh_hz),
+        (r1.effects_tier, r1.target_fps_cap, r1.max_refresh_hz),
+        "TIERLOOP：恢复后降档面须回到基线（同输入同投影）"
+    );
+    let pr = crate::mm::mem_policy();
+    assert!(
+        pr.max_cached_apps >= p3.max_cached_apps && pr.texture_cache_limit_kib >= p3.texture_cache_limit_kib,
+        "TIERLOOP：恢复后内存端预算须不小于降档态"
+    );
+
+    // ③边界稳定：同压重复提交——投影零漂移（无抖动面）。
+    let _ = berry_sched::set_runtime_pressure(&degraded);
+    crate::mm::apply_mem_pressure(3);
+    let r4 = tier_receipt();
+    assert_eq!(r4.gen, r3.gen.wrapping_add(1), "TIERLOOP：重复提交世代须 +1");
+    assert!(
+        (r4.effects_tier, r4.target_fps_cap, r4.max_refresh_hz, r4.freeze_bg_strict, r4.sched_deep_idle, r4.thermal_level)
+            == (r2.effects_tier, r2.target_fps_cap, r2.max_refresh_hz, r2.freeze_bg_strict, r2.sched_deep_idle, r2.thermal_level),
+        "TIERLOOP：同压重复提交投影须零漂移"
+    );
+
+    // ④收口：还原入场压力与内存端档位（后续测试零漂移）。
+    let _ = berry_sched::set_runtime_pressure(&entry);
+    crate::mm::apply_mem_pressure(entry.mem_pressure);
+
+    // ⑤回显（仅测试形在场：正常靴零输出行）。
+    if berry_hal_aarch64::fwcfg::find_file("opt/berry/tier-loop-echo").is_some() {
+        berry_hal_aarch64::uart_puts(b"TIERLOOP base gen=");
+        berry_hal_aarch64::uart_put_dec(r1.gen as u64);
+        berry_hal_aarch64::uart_puts(b" drop ok recover ok stable ok mm ok\n");
+    }
+}
+
 fn test_runtime_placement_bias() {
     use berry_hal_aarch64::smp::{cpu_capacity, nr_cpus, set_cpu_capacity, set_nr_cpus};
     use berry_sched::{

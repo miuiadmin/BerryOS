@@ -40,7 +40,7 @@
 //!   AI 门 true（移动异构档起启用轻量 advisor）。
 
 use berry_hal_aarch64 as hal;
-use berry_tierface::{HardwareCaps, RuntimePressure, SchedPolicy, TierProfile};
+use berry_tierface::{HardwareCaps, RuntimePressure, SchedPolicy, TierProfile, TierReceipt};
 use crate::spin::TypedSpinLock;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
@@ -208,6 +208,13 @@ pub fn idle_residency_scale() -> u64 {
 static RUNTIME_PRESSURE: TypedSpinLock<RuntimePressure> =
     TypedSpinLock::new(RuntimePressure::nominal());
 
+/// 压力世代号（每次 [`set_runtime_pressure`]/op=8 提交 +1；0 = boot 基线）。
+static PRESSURE_GEN: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+/// 六端执行回执（Wave 2CL：op=8 提交时同代投影落账，op=10 读回）。
+static TIER_RECEIPT: TypedSpinLock<TierReceipt> =
+    TypedSpinLock::new(TierReceipt::zeroed());
+
 /// 读当前运行期压力快照（整份拷贝——读窗内不受后续换装影响）。
 pub fn runtime_pressure() -> RuntimePressure {
     *RUNTIME_PRESSURE.lock()
@@ -233,11 +240,39 @@ pub fn set_runtime_pressure(p: &RuntimePressure) -> SchedPolicy {
     *guard = *p;
     let policy = sched_policy_with_pressure(&caps, &guard);
     apply_policy(&policy);
+    // Wave 2CL：六端执行回执落账——同代 caps × 压力完整投影（六域
+    // `EffectivePolicies`），世代号 +1 原子递增后整份换装（读面
+    // [`tier_receipt`] 拷快照，见 op=10 TIER_RECEIPT）。
+    let gen = PRESSURE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let profile: TierProfile = berry_tierface::classify(&caps);
+    let eff = berry_tierface::derive_policies(profile, &guard);
+    *TIER_RECEIPT.lock() = TierReceipt {
+        gen,
+        thermal_level: guard.thermal_level,
+        battery_pct: guard.battery_pct,
+        mem_pressure: guard.mem_pressure,
+        cpu_tier: profile.cpu as u8,
+        mem_tier: profile.memory as u8,
+        gpu_tier: profile.gpu as u8,
+        power_tier: profile.power as u8,
+        screen_tier: profile.screen as u8,
+        effects_tier: eff.effects.tier as u8,
+        max_refresh_hz: eff.screen.max_refresh_hz,
+        target_fps_cap: eff.effects.target_fps_cap,
+        freeze_bg_strict: u8::from(eff.power.freeze_bg_strict),
+        sched_deep_idle: u8::from(eff.sched.aggressive_deep_idle),
+        _rsv: 0,
+    };
     // Wave 2CK：运行期设备情况同步落 DVFS 频率帽（「该省电时省电、该爆发
     // 时爆发」的功耗预算面——CAP_SRC_POWER 槽；不碰热控槽的 per-CPU
     // 热压联动，避免与热控来源双写竞争）。
     crate::dvfs::apply_runtime_pressure(p);
     policy
+}
+
+/// 读当前六端执行回执（整份拷快照；boot 基线 gen=0，op=8 每提交 +1）。
+pub fn tier_receipt() -> TierReceipt {
+    *TIER_RECEIPT.lock()
 }
 
 /// 复位回常态无压力快照 + 重投影（测试/boot 收口面）。
@@ -376,6 +411,27 @@ pub fn init() {
     let pressure = runtime_pressure();
     let policy = sched_policy_with_pressure(&caps, &pressure);
     apply_policy(&policy);
+    // Wave 2CL：基线回执刷新（gen 取当前计数器——boot 首调时天然 0；
+    // ktest/重投影再入时保累计值不归零：重投影不是一次新的压力提交）。
+    let profile: TierProfile = berry_tierface::classify(&caps);
+    let eff = berry_tierface::derive_policies(profile, &pressure);
+    *TIER_RECEIPT.lock() = TierReceipt {
+        gen: PRESSURE_GEN.load(Ordering::Acquire),
+        thermal_level: pressure.thermal_level,
+        battery_pct: pressure.battery_pct,
+        mem_pressure: pressure.mem_pressure,
+        cpu_tier: profile.cpu as u8,
+        mem_tier: profile.memory as u8,
+        gpu_tier: profile.gpu as u8,
+        power_tier: profile.power as u8,
+        screen_tier: profile.screen as u8,
+        effects_tier: eff.effects.tier as u8,
+        max_refresh_hz: eff.screen.max_refresh_hz,
+        target_fps_cap: eff.effects.target_fps_cap,
+        freeze_bg_strict: u8::from(eff.power.freeze_bg_strict),
+        sched_deep_idle: u8::from(eff.sched.aggressive_deep_idle),
+        _rsv: 0,
+    };
 }
 
 #[cfg(test)]
