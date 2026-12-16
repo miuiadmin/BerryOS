@@ -27,6 +27,7 @@ pub fn readdir_reply(
     rep: &mut [u8; 256],
     txid: u32,
     name: &[u8],
+    fat_name: &[u8],
     start: usize,
     page_names: &mut [u8],
     page_ty: &mut [u8],
@@ -49,11 +50,13 @@ pub fn readdir_reply(
         match tree.readdir_page(name, &mut page, start) {
             ReadDirRes::Page { more } => more,
             ReadDirRes::NotDir => return err_out(rep, txid, ST_BAD),
-            ReadDirRes::Noent => match fat.as_mut().map(|f| f.readdir_page(name, &mut page, start)) {
+            ReadDirRes::Noent => {
+                match fat.as_mut().map(|f| f.readdir_page(fat_name, &mut page, start)) {
                 Some(FatList::Names(more)) => more,
                 Some(FatList::NotDir) | Some(FatList::Bad) => return err_out(rep, txid, ST_BAD),
                 Some(FatList::Noent) | None => return err_out(rep, txid, berry_fsproto::ST_NOENT),
-            },
+                }
+            }
         }
     };
     page_out(rep, txid, &page, more)

@@ -99,12 +99,33 @@ impl SandboxClient {
     };
 }
 
-/// 将相对路径重写为 `DATA\0<APP_ID>` 或 `DATA\0<APP_ID>\0<rel>`；超长度或段深上限返 None。
+/// 沙箱路径的两棵树：首段 `tmp` → 共享易失根 `TMP\0<rel>`（无人拥有、重启
+/// 即空、仅 RAM）；其余 → 每应用私有 `DATA\0<APP_ID>[\0<rel>]`（RAM 覆盖层
+/// + FAT 持久回落，见 serve_sandbox_msg）。超长度或段深上限返 None。
 fn rewrite_sandbox_path<'a>(
     app_id: &[u8],
     rel: &[u8],
     out: &'a mut [u8; PATH_MAX],
 ) -> Option<&'a [u8]> {
+    let first = rel.iter().position(|&b| b == 0).unwrap_or(rel.len());
+    if rel.len() >= 3 && &rel[..first.min(3)] == b"tmp" && first == 3 {
+        // `tmp` / `tmp\0...` → 共享易失根；不含任何应用前缀。裸 `tmp` 映射
+        // 到根目录名 `TMP` 本身；带余段时跳过 `tmp` 与分隔符（余段原样
+        // 拼在 `TMP\0` 之后——双 NUL 会造出空段，父解析必失败）。
+        let head: &[u8] = if rel.len() > 3 { b"TMP\0" } else { b"TMP" };
+        let rest = rel.get(4..).unwrap_or(&[]);
+        let total = head.len() + rest.len();
+        if total > PATH_MAX {
+            return None;
+        }
+        let depth = 1 + usize::from(!rest.is_empty()) + rest.iter().filter(|&&b| b == 0).count();
+        if depth > PATH_DEPTH_MAX {
+            return None;
+        }
+        out[..head.len()].copy_from_slice(head);
+        out[head.len()..total].copy_from_slice(rest);
+        return Some(&out[..total]);
+    }
     let prefix_len = 5 + app_id.len(); // "DATA\0" + app_id
     let total = if rel.is_empty() {
         prefix_len
@@ -131,6 +152,26 @@ fn rewrite_sandbox_path<'a>(
 }
 
 /// 懒建 `/DATA/<APP_ID>` RAM 目录（不触及 FAT，不与用户根路径混用）。
+/// 沙箱面在卷上的保留命名空间：RAM 形 `DATA\0<APP_ID>[\0<rel>]` 映射为
+/// `SBX\0<APP_ID>[\0<rel>]`（首段换名，其余原样）。公面夹具可在卷上种
+/// 同名公面文件（DATA\0<APP_ID>\0<NAME>），私有面若按 RAM 形回落即会
+/// 读到它们——沙箱盲于公面的铁律由保留首段保证；公面对 SBX 前缀的访问
+/// 由服务臂守卫拒绝（见 serve 分支）。非 DATA 首段（不会出现）返回 None。
+fn fat_scoped<'a>(scoped: &[u8], out: &'a mut [u8]) -> Option<&'a [u8]> {
+    const HEAD: usize = 5; // "DATA\0"
+    if !scoped.starts_with(b"DATA\0") || scoped.len() < HEAD {
+        return None;
+    }
+    let rest = &scoped[HEAD..];
+    let total = 4 + rest.len(); // "SBX\0" + rest
+    if total > out.len() {
+        return None;
+    }
+    out[..4].copy_from_slice(b"SBX\0");
+    out[4..total].copy_from_slice(rest);
+    Some(&out[..total])
+}
+
 fn ensure_appdata_dir(tree: &mut Tree, app_id: &[u8]) -> u8 {
     // At the shared directory limit mkdir can return ST_FULL even for an
     // existing directory. Reopening an existing identity needs no new slots.
@@ -253,6 +294,7 @@ fn main() {
                     id_copy[..id_len].copy_from_slice(&sandboxes[i].id[..id_len]);
                     tree.with_private(|private| serve_sandbox_msg(
                         private,
+                        &mut fat,
                         &id_copy[..id_len],
                         &msg[..sb_nb],
                         &hs[..sb_nh],
@@ -335,8 +377,42 @@ fn main() {
                     if sb_len >= SANDBOX_MAX {
                         ST_FULL
                     } else {
-                        let d_st = tree.with_private(|private| ensure_appdata_dir(private, app_id));
+                        // Volatile shared root: every boot starts empty (RAM
+                        // only, never on the volume).
+                        let d_st = tree.with_private(|private| {
+                            let t_st = match private.stat(b"TMP") {
+                                StatRes::Ok(TYPE_DIR, _) => ST_OK,
+                                StatRes::Ok(..) => ST_BAD,
+                                StatRes::Noent => private.mkdir(b"TMP"),
+                            };
+                            if t_st != ST_OK {
+                                return t_st;
+                            }
+                            ensure_appdata_dir(private, app_id)
+                        });
+                        // Persist the app's directory inside the reserved
+                        // SBX namespace on the volume so uppercase 8.3 writes
+                        // stage into FAT and a later boot reads them back
+                        // through the fallback. The reserved first segment
+                        // keeps the private face blind to anything the public
+                        // face plants under DATA. Existing directories
+                        // (ST_EXISTS) or a missing FAT layer are not errors;
+                        // genuine volume failures surface on the first write.
                         if d_st == ST_OK {
+                            let mut scoped = [0u8; PATH_MAX];
+                            let mut vol = [0u8; PATH_MAX];
+                            if let Some(ram) = rewrite_sandbox_path(app_id, b"", &mut scoped) {
+                                if let Some(dir) = fat_scoped(ram, &mut vol) {
+                                    if let Some(f) = fat.as_mut() {
+                                        if let FatStat::Noent = f.stat(b"SBX") {
+                                            let _ = f.mkdir(b"SBX");
+                                        }
+                                        if let FatStat::Noent = f.stat(dir) {
+                                            let _ = f.mkdir(dir);
+                                        }
+                                    }
+                                }
+                            }
                             let mut entry = SandboxClient::EMPTY;
                             entry.h = sb_end;
                             entry.id_len = app_id.len();
@@ -383,7 +459,36 @@ fn main() {
         // 上一个写请求已关的旧号——句柄号会被内核再发给别人，不能拿去关）。
         let proc_h = if nh == 2 { hs[1] } else { 0 };
         let mut proc_taken = false;
-        let rep_len: usize = match parse_request(&msg[..nb]) {
+        let req = parse_request(&msg[..nb]);
+        // SBX 保留命名空间守卫（公面）：沙箱应用的卷上持久数据落 SBX\0<APP_ID>，
+        // 公面客户端不得读写该前缀（私面数据的保密边界——公面回落 FAT 会命中
+        // 卷上任意 8.3 路径，守卫先于所有带路径公面请求）。拒 = ST_BAD + 关全部
+        // 随行句柄（与句柄数畸形面同流）。
+        let reserved = match req.as_ref() {
+            Some(r) => match r {
+            Req::Put { path, .. }
+            | Req::Trunc { path, .. }
+            | Req::Get { path, .. }
+            | Req::Lookup { path }
+            | Req::Mkdir { path }
+            | Req::Unlink { path }
+            | Req::Readdir { path, .. }
+            | Req::Stat { path } => path == b"SBX" || path.starts_with(b"SBX\0"),
+            Req::List | Req::Statfs | Req::ForkSandbox { .. } => false,
+            },
+            None => false,
+        };
+        if reserved {
+            if let Some(l) = encode_reply_status(&mut rep, txid, ST_BAD) {
+                send_reply(rep_h, &rep, l);
+            }
+            let _ = berry_handle_close(rep_h);
+            if proc_h != 0 {
+                let _ = berry_handle_close(proc_h);
+            }
+            continue;
+        }
+        let rep_len: usize = match req {
             Some(Req::Put { path: name, off, data, held }) => {
                 // A-6 路由：全大写 8.3 路径且父目录是盘上目录 → FAT 层暂存槽（写事务，
                 // 见 fat.rs；2026-12-03 起含子目录里的文件）；其余（小写、父目录不在
@@ -518,6 +623,7 @@ fn main() {
                 &mut rep,
                 txid,
                 name,
+                name,
                 start as usize,
                 &mut page_names,
                 &mut page_ty,
@@ -582,6 +688,7 @@ fn main() {
 /// 绝不暴露全局根、`/etc/mtab`、FAT 卷或其他应用数据。
 fn serve_sandbox_msg(
     tree: &mut Tree,
+    fat: &mut Option<Fat>,
     app_id: &[u8],
     msg: &[u8],
     hs: &[Handle],
@@ -606,34 +713,108 @@ fn serve_sandbox_msg(
     }
     let rep_h = hs[0];
     let proc_h = if nh == 2 { hs[1] } else { 0 };
+    let mut proc_taken = false;
     let mut path_buf = [0u8; PATH_MAX];
+    let mut fat_buf = [0u8; PATH_MAX];
+    // The persistent face: RAM overlay first, FAT staging/fallback under the
+    // rewritten per-app prefix (uppercase 8.3 paths stage into the volume, a
+    // later boot reads them back). The volatile face (TMP) is RAM-only.
     let rep_len: usize = match parse_request(msg) {
-        Some(Req::Put { path, off, data, held: _ }) => {
+        Some(Req::Put { path, off, data, held }) => {
             match rewrite_sandbox_path(app_id, path, &mut path_buf) {
                 Some(scoped) => {
-                    let st = tree.put(scoped, off, data);
-                    encode_reply_wr(rep, txid, st, 0).unwrap_or_else(|| trap())
+                    let volatile = scoped == b"TMP" || scoped.starts_with(b"TMP\0");
+                    let (st, now) = if volatile {
+                        (tree.put(scoped, off, data), 0)
+                    } else {
+                        match (fat.as_mut(), fat_scoped(scoped, &mut fat_buf)) {
+                            (Some(f), Some(fscope)) => match f.stage_put(
+                                fscope,
+                                off,
+                                data,
+                                held,
+                                proc_h,
+                            ) {
+                                None => (tree.put(scoped, off, data), f.txn_now(held)),
+                                Some((fat::StageRes::Staged, now)) => {
+                                    proc_taken = true;
+                                    (berry_fsproto::ST_OK, now)
+                                }
+                                Some((fat::StageRes::Deny(st), now)) => {
+                                    proc_taken = true;
+                                    (st, now)
+                                }
+                            },
+                            (_, _) => (tree.put(scoped, off, data), 0),
+                        }
+                    };
+                    encode_reply_wr(rep, txid, st, now).unwrap_or_else(|| trap())
                 }
                 None => encode_reply_wr(rep, txid, ST_BAD, 0).unwrap_or_else(|| trap()),
             }
         }
-        Some(Req::Trunc { path, size, held: _ }) => {
+        Some(Req::Trunc { path, size, held }) => {
             match rewrite_sandbox_path(app_id, path, &mut path_buf) {
                 Some(scoped) => {
-                    let st = tree.trunc(scoped, size);
-                    encode_reply_wr(rep, txid, st, 0).unwrap_or_else(|| trap())
+                    let volatile = scoped == b"TMP" || scoped.starts_with(b"TMP\0");
+                    let (st, now) = if volatile {
+                        (tree.trunc(scoped, size), 0)
+                    } else {
+                        match (fat.as_mut(), fat_scoped(scoped, &mut fat_buf)) {
+                            (Some(f), Some(fscope)) => {
+                                match f.stage_trunc(fscope, size, held, proc_h) {
+                                    None => (tree.trunc(scoped, size), f.txn_now(held)),
+                                    Some((st, now)) => {
+                                        proc_taken = true;
+                                        (st, now)
+                                    }
+                                }
+                            }
+                            (_, _) => (tree.trunc(scoped, size), 0),
+                        }
+                    };
+                    encode_reply_wr(rep, txid, st, now).unwrap_or_else(|| trap())
                 }
                 None => encode_reply_wr(rep, txid, ST_BAD, 0).unwrap_or_else(|| trap()),
             }
         }
         Some(Req::Get { path, off }) => match rewrite_sandbox_path(app_id, path, &mut path_buf) {
-            Some(scoped) => match tree.read(scoped, off) {
-                ReadRes::Win(slice, more) => {
-                    encode_reply_get(rep, txid, off, slice, more).unwrap_or_else(|| trap())
+            Some(scoped) => {
+                let volatile = scoped == b"TMP" || scoped.starts_with(b"TMP\0");
+                match tree.read(scoped, off) {
+                    ReadRes::Win(slice, more) => {
+                        encode_reply_get(rep, txid, off, slice, more).unwrap_or_else(|| trap())
+                    }
+                    ReadRes::Miss if !volatile => {
+                        let fscope = fat_scoped(scoped, &mut fat_buf);
+                        match fat.as_mut().zip(fscope).map(|(f, fs)| f.handle_get(fs, off, rep, txid)) {
+                            Some(GetRes::Served(n)) => n,
+                            Some(GetRes::Full) => {
+                                encode_reply_status(rep, txid, berry_fsproto::ST_FULL)
+                                    .unwrap_or_else(|| trap())
+                            }
+                            Some(GetRes::Bad) => {
+                                encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap())
+                            }
+                            Some(GetRes::IsDir) => {
+                                encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap())
+                            }
+                            Some(GetRes::Miss) | None => encode_reply_status(
+                                rep,
+                                txid,
+                                berry_fsproto::ST_NOENT,
+                            )
+                            .unwrap_or_else(|| trap()),
+                        }
+                    }
+                    ReadRes::Miss => {
+                        encode_reply_status(rep, txid, ST_NOENT).unwrap_or_else(|| trap())
+                    }
+                    ReadRes::IsDir => {
+                        encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap())
+                    }
                 }
-                ReadRes::Miss => encode_reply_status(rep, txid, ST_NOENT).unwrap_or_else(|| trap()),
-                ReadRes::IsDir => encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap()),
-            },
+            }
             None => encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap()),
         },
         Some(Req::List) => {
@@ -646,8 +827,19 @@ fn serve_sandbox_msg(
         }
         Some(Req::Lookup { path }) => match rewrite_sandbox_path(app_id, path, &mut path_buf) {
             Some(scoped) => {
+                let volatile = scoped == b"TMP" || scoped.starts_with(b"TMP\0");
+                let fscope = if volatile { None } else { fat_scoped(scoped, &mut fat_buf) };
                 let st = match tree.stat(scoped) {
                     StatRes::Ok(..) => ST_OK,
+                    StatRes::Noent if fscope.is_some() => match fat
+                        .as_mut()
+                        .zip(fscope)
+                        .map(|(f, fs)| f.stat(fs))
+                    {
+                        Some(FatStat::Ok(..)) => ST_OK,
+                        Some(FatStat::Bad) => ST_BAD,
+                        _ => ST_NOENT,
+                    },
                     StatRes::Noent => ST_NOENT,
                 };
                 encode_reply_status(rep, txid, st).unwrap_or_else(|| trap())
@@ -656,8 +848,16 @@ fn serve_sandbox_msg(
         },
         Some(Req::Mkdir { path }) => match rewrite_sandbox_path(app_id, path, &mut path_buf) {
             Some(scoped) => {
+                let volatile = scoped == b"TMP" || scoped.starts_with(b"TMP\0");
+                let fscope = if volatile { None } else { fat_scoped(scoped, &mut fat_buf) };
                 let st = match tree.stat(scoped) {
                     StatRes::Ok(..) => ST_EXISTS,
+                    StatRes::Noent if fscope.is_some() => {
+                        match fat.as_mut().zip(fscope).and_then(|(f, fs)| f.mkdir(fs)) {
+                            Some(st) => st,
+                            None => tree.mkdir(scoped),
+                        }
+                    }
                     StatRes::Noent => tree.mkdir(scoped),
                 };
                 encode_reply_status(rep, txid, st).unwrap_or_else(|| trap())
@@ -666,7 +866,16 @@ fn serve_sandbox_msg(
         },
         Some(Req::Unlink { path }) => match rewrite_sandbox_path(app_id, path, &mut path_buf) {
             Some(scoped) => {
-                let st = tree.unlink(scoped);
+                let volatile = scoped == b"TMP" || scoped.starts_with(b"TMP\0");
+                let fscope = if volatile { None } else { fat_scoped(scoped, &mut fat_buf) };
+                let st = match tree.unlink(scoped) {
+                    berry_fsproto::ST_NOENT if fscope.is_some() => fat
+                        .as_mut()
+                        .zip(fscope)
+                        .and_then(|(f, fs)| f.unlink(fs, 0))
+                        .unwrap_or(berry_fsproto::ST_NOENT),
+                    other => other,
+                };
                 encode_reply_status(rep, txid, st).unwrap_or_else(|| trap())
             }
             None => encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap()),
@@ -674,30 +883,68 @@ fn serve_sandbox_msg(
         Some(Req::Readdir { path, start }) => {
             match rewrite_sandbox_path(app_id, path, &mut path_buf) {
                 Some(scoped) => {
-                    let mut page = DirPage::new(page_names, page_ty);
-                    match tree.readdir_page(scoped, &mut page, start as usize) {
-                        ReadDirRes::Page { more } => {
-                            encode_reply_dir(rep, txid, page.names(), page.types(), more)
-                                .unwrap_or_else(|| trap())
+                    let volatile = scoped == b"TMP" || scoped.starts_with(b"TMP\0");
+                    if volatile {
+                        let mut page = DirPage::new(page_names, page_ty);
+                        match tree.readdir_page(scoped, &mut page, start as usize) {
+                            ReadDirRes::Page { more } => encode_reply_dir(
+                                rep,
+                                txid,
+                                page.names(),
+                                page.types(),
+                                more,
+                            )
+                            .unwrap_or_else(|| trap()),
+                            ReadDirRes::NotDir => {
+                                encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap())
+                            }
+                            ReadDirRes::Noent => {
+                                encode_reply_status(rep, txid, ST_NOENT).unwrap_or_else(|| trap())
+                            }
                         }
-                        ReadDirRes::NotDir => {
-                            encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap())
-                        }
-                        ReadDirRes::Noent => {
-                            encode_reply_status(rep, txid, ST_NOENT).unwrap_or_else(|| trap())
-                        }
+                    } else {
+                        let fscope = fat_scoped(scoped, &mut fat_buf);
+                        readdir_reply(
+                            tree,
+                            fat,
+                            rep,
+                            txid,
+                            scoped,
+                            fscope.unwrap_or(scoped),
+                            start as usize,
+                            page_names,
+                            page_ty,
+                        )
                     }
                 }
                 None => encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap()),
             }
         }
         Some(Req::Stat { path }) => match rewrite_sandbox_path(app_id, path, &mut path_buf) {
-            Some(scoped) => match tree.stat(scoped) {
-                StatRes::Ok(ty, sz) => {
-                    encode_reply_stat(rep, txid, ty, sz).unwrap_or_else(|| trap())
+            Some(scoped) => {
+                let volatile = scoped == b"TMP" || scoped.starts_with(b"TMP\0");
+                let fscope = if volatile { None } else { fat_scoped(scoped, &mut fat_buf) };
+                match tree.stat(scoped) {
+                    StatRes::Ok(ty, sz) => {
+                        encode_reply_stat(rep, txid, ty, sz).unwrap_or_else(|| trap())
+                    }
+                    StatRes::Noent if fscope.is_some() => {
+                        match fat.as_mut().zip(fscope).map(|(f, fs)| f.stat(fs)) {
+                            Some(FatStat::Ok(ty, sz)) => {
+                                encode_reply_stat(rep, txid, ty, sz).unwrap_or_else(|| trap())
+                            }
+                            Some(FatStat::Bad) => {
+                                encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap())
+                            }
+                            _ => encode_reply_status(rep, txid, berry_fsproto::ST_NOENT)
+                                .unwrap_or_else(|| trap()),
+                        }
+                    }
+                    StatRes::Noent => {
+                        encode_reply_status(rep, txid, ST_NOENT).unwrap_or_else(|| trap())
+                    }
                 }
-                StatRes::Noent => encode_reply_status(rep, txid, ST_NOENT).unwrap_or_else(|| trap()),
-            },
+            }
             None => encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap()),
         },
         Some(Req::Statfs) => encode_reply_status(rep, txid, ST_NOENT).unwrap_or_else(|| trap()),
@@ -707,7 +954,7 @@ fn serve_sandbox_msg(
     };
     send_reply(rep_h, rep, rep_len);
     let _ = berry_handle_close(rep_h);
-    if proc_h != 0 {
+    if proc_h != 0 && !proc_taken {
         let _ = berry_handle_close(proc_h);
     }
 }
