@@ -54,6 +54,28 @@ struct Block {
 
 static mut FREE_HEAD: *mut Block = ptr::null_mut();
 
+/// 在用足迹（payload 字节）与历史峰值（高水位——轮 06 形态烟测的堆峰值面）。
+/// 计数在 HEAP_LOCK 内维护，与分配/释放同锁序，免撕裂。
+static HEAP_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static HEAP_PEAK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn note_alloc(size: usize) {
+    let used = HEAP_USED.fetch_add(size, Ordering::Relaxed) + size;
+    let mut peak = HEAP_PEAK.load(Ordering::Relaxed);
+    while used > peak {
+        match HEAP_PEAK.compare_exchange_weak(
+            peak,
+            used,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(cur) => peak = cur,
+        }
+    }
+}
+
 #[inline]
 unsafe fn block_payload(b: *mut Block) -> *mut u8 {
     unsafe { b.add(1) as *mut u8 }
@@ -223,7 +245,14 @@ unsafe fn grow_vmar_heap(need: usize) -> bool {
 #[no_mangle]
 pub extern "C" fn malloc(n: size_t) -> *mut c_void {
     crate::futex::mutex_lock(&HEAP_LOCK);
-    let p = unsafe { inner_malloc(if n == 0 { 1 } else { n }) };
+    let want = if n == 0 { 1 } else { n };
+    let p = unsafe { inner_malloc(want) };
+    if !p.is_null() {
+        // 峰值按块实际足迹计（读回头 size——整块吃下的内部碎片也算占用；
+        // 与 free 侧减同值，计数严格对称不漂移）。
+        let size = unsafe { (*(p as *mut Block).sub(1)).size };
+        note_alloc(size);
+    }
     crate::futex::mutex_unlock(&HEAP_LOCK);
     if p.is_null() {
         crate::set_errno(crate::ENOMEM);
@@ -240,6 +269,7 @@ pub extern "C" fn free(p: *mut c_void) {
     crate::futex::mutex_lock(&HEAP_LOCK);
     unsafe {
         let b = (p as *mut Block).sub(1);
+        HEAP_USED.fetch_sub((*b).size, Ordering::Relaxed);
         free_insert(b);
     }
     crate::futex::mutex_unlock(&HEAP_LOCK);
@@ -318,6 +348,11 @@ pub extern "C" fn posix_memalign(out: *mut *mut c_void, align: size_t, n: size_t
     }
     crate::futex::mutex_unlock(&HEAP_LOCK);
     0
+}
+
+/// 堆历史峰值（payload 高水位字节；形态烟测的预算上限面对此断言）。
+pub fn heap_peak_bytes() -> usize {
+    HEAP_PEAK.load(Ordering::Relaxed)
 }
 
 /// 堆余量（调试/`STD ok` 自检面可读；锁保链走查不被并发分配撕裂）。
