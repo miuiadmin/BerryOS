@@ -24,19 +24,11 @@ static EXIT_RIP: AtomicUsize = AtomicUsize::new(0);
 // access for the whole child run; nothing is shared but the console.
 #[cfg(feature = "bsh-exec")]
 mod child {
-    pub(super) const BASE: usize = 8 << 20;
-    pub(super) const SIZE: usize = 6 << 20;
-    pub(super) const END: usize = BASE + SIZE;
     pub(super) const PAGE: usize = 4096;
-    pub(super) const TLS: usize = END - 2 * PAGE;
-    pub(super) const TOP: usize = TLS - PAGE;
-    pub(super) const STACK: usize = TOP - 64 * PAGE;
-    pub(super) const GUARD: usize = STACK - PAGE;
-    // Structural pin: the archive entry must have exactly this length; the
-    // entry address and the three stub byte patterns (checked at spawn) pin
-    // the code identity. The kernel ELF stays under its 1 MiB staging window,
-    // so the child bytes are never embedded.
-    pub(super) const NAME: &[u8] = b"xhello";
+    // Structural pin: the three stub byte patterns are shared by every
+    // manifest child (same berry-libc crt0); the entry address and baked
+    // length are per-spec. The kernel ELF stays under its 1 MiB staging
+    // window, so the child bytes are never embedded.
     pub(super) const EXIT_BYTES: [u8; 9] = [0xb8, 0x33, 0x00, 0x52, 0x21, 0x0f, 0x05, 0x0f, 0x0b];
     pub(super) const SEND_BYTES: [u8; 11] =
         [0x49, 0x89, 0xca, 0xb8, 0x52, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3];
@@ -46,12 +38,42 @@ mod child {
 #[cfg(feature = "bsh-exec")]
 use child as xchild;
 #[cfg(feature = "bsh-exec")]
+/// One manifest entry: everything the kernel needs to pin and run a child in
+/// its own window. Generated at build time from BERRY_X86_CHILD_ELFS.
+pub(super) struct ChildSpec {
+    pub(super) path: &'static str,
+    pub(super) name: &'static [u8],
+    /// NUL-terminated argv0 (berry_libc_boot parses NUL-separated strings).
+    pub(super) argv: &'static [u8],
+    pub(super) baked_len: usize,
+    pub(super) entry: usize,
+    pub(super) exit: usize,
+    pub(super) send: usize,
+    pub(super) recv: usize,
+    // Window geometry: [base, end) with TLS/top/stack/guard derived.
+    pub(super) base: usize,
+    pub(super) end: usize,
+    pub(super) tls: usize,
+    pub(super) top: usize,
+    pub(super) stack: usize,
+    pub(super) guard: usize,
+    // child_pt slot (entries) and the first l2 index of this window.
+    pub(super) pt_off: usize,
+    pub(super) l2_n: usize,
+}
+#[cfg(feature = "bsh-exec")]
+include!(concat!(env!("OUT_DIR"), "/children.rs"));
+#[cfg(feature = "bsh-exec")]
+/// The child the current spawn is running; only that window is mapped, so a
+/// stub-address hit can only be the current child.
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "bsh-exec")]
 global_asm!(
     ".pushsection .bss",
     ".balign 4096",
     ".globl child_pt",
     "child_pt:",
-    ".zero 12288",
+    ".zero 36864",
     // Dedicated kernel stack for the second-window run: every child syscall
     // re-enters the dispatch chain from sys_kstack_top, so the whole run
     // (including the enter_user resume frame and its iret block) must stay
@@ -67,15 +89,6 @@ global_asm!(
 );
 #[cfg(feature = "bsh-exec")]
 static CHILD_SESSION: bsh_channel::Session = bsh_channel::Session::new();
-#[cfg(feature = "bsh-exec")]
-// NUL-terminated argv0: berry_libc_boot parses NUL-separated strings.
-const CHILD_ARGV: &[u8] = b"xhello\0";
-#[cfg(feature = "bsh-exec")]
-static CHILD_FILE: core::sync::atomic::AtomicPtr<u8> = core::sync::atomic::AtomicPtr::new(
-    core::ptr::null_mut(),
-);
-#[cfg(feature = "bsh-exec")]
-static CHILD_LEN: core::sync::atomic::AtomicUsize = AtomicUsize::new(0);
 
 global_asm!(
     ".pushsection .bss",
@@ -135,28 +148,32 @@ pub(super) unsafe fn channel(nr: u64, handle: u64, rip: u64, tail: [usize; 4]) -
     // window; route them before any parent session state is consulted.
     #[cfg(feature = "bsh-exec")]
     {
-        let recv = env!("BERRY_CHILD_RECV").parse::<usize>().ok()?;
-        let send = env!("BERRY_CHILD_SEND").parse::<usize>().ok()?;
-        if rip == recv as u64 + 10 {
-            let stack = core::slice::from_raw_parts_mut(
-                xchild::STACK as *mut u8,
-                xchild::TOP - xchild::STACK,
-            );
-            return Some(CHILD_SESSION.receive_named(
-                handle,
-                tail,
-                CHILD_ARGV,
-                xchild::STACK,
-                stack,
-            ));
-        }
-        if rip == send as u64 + 10 {
-            let pt = core::ptr::addr_of!(child_pt).cast::<u64>();
-            return Some(CHILD_SESSION.send(handle, tail, |ptr, len| {
-                console_deliver(ptr, len, xchild::BASE, xchild::END, |i| {
-                    pt.add(i).read_volatile()
-                })
-            }));
+        // Only the current child's window is mapped, so a stub-address hit
+        // is unambiguous even though every child links its own stubs.
+        for spec in CHILD_SPECS.iter() {
+            if rip == spec.recv as u64 + 10 {
+                let stack = core::slice::from_raw_parts_mut(
+                    spec.stack as *mut u8,
+                    spec.top - spec.stack,
+                );
+                return Some(CHILD_SESSION.receive_named(
+                    handle,
+                    tail,
+                    spec.argv,
+                    spec.stack,
+                    stack,
+                ));
+            }
+            if rip == spec.send as u64 + 10 {
+                // The leaf page index is window-relative, so the base has to
+                // carry this child's child_pt slot offset.
+                let pt = core::ptr::addr_of!(child_pt).cast::<u64>().add(spec.pt_off);
+                return Some(CHILD_SESSION.send(handle, tail, |ptr, len| {
+                    console_deliver(ptr, len, spec.base, spec.end, |i| {
+                        pt.add(i).read_volatile()
+                    })
+                }));
+            }
         }
     }
     let Some(session) = CHANNEL.load(Ordering::Acquire).as_ref() else {
@@ -232,7 +249,7 @@ unsafe fn console_deliver(
 /// TLS in the inter-LOAD padding, so the shared loader's covering check
 /// rejects it. The child mapping pins the TLS page (NX|RW) explicitly; the
 /// placement algorithm mirrors x86_tls::init exactly.
-unsafe fn child_tls_init(file: &[u8]) -> Option<u64> {
+unsafe fn child_tls_init(file: &[u8], spec: &ChildSpec) -> Option<u64> {
     if file.len() < 64 {
         return None;
     }
@@ -265,31 +282,26 @@ unsafe fn child_tls_init(file: &[u8]) -> Option<u64> {
     if slot > PAGE as u64 {
         return None;
     }
-    let page = &mut *(xchild::TLS as *mut [u8; PAGE]);
+    let page = &mut *(spec.tls as *mut [u8; PAGE]);
     page.fill(0);
     let start = offset as usize;
     page[..filesz as usize].copy_from_slice(&file[start..start + filesz as usize]);
-    let tp = xchild::TLS as u64 + memsz;
+    let tp = spec.tls as u64 + memsz;
     page[memsz as usize..slot as usize].copy_from_slice(&tp.to_le_bytes());
     Some(tp)
 }
 
 
 #[cfg(feature = "bsh-exec")]
-fn env_baked_child_len() -> u64 {
-    env!("BERRY_CHILD_LEN").parse().unwrap_or(0)
-}
-
-#[cfg(feature = "bsh-exec")]
-fn child_stack(page: &mut [u8; PAGE], entry: usize) -> usize {
-    let name = xchild::NAME;
-    let arg = xchild::TOP - name.len() - 1;
-    let frame = [1usize, arg, 0, 0, 0, 6, PAGE, 9, entry, 0, 0];
+fn child_stack(page: &mut [u8; PAGE], spec: &ChildSpec) -> usize {
+    let name = spec.name;
+    let arg = spec.top - name.len() - 1;
+    let frame = [1usize, arg, 0, 0, 0, 6, PAGE, 9, spec.entry, 0, 0];
     let sp = (arg - frame.len() * 8) & !15;
     page.fill(0);
-    page[xchild::PAGE - name.len() - 1..xchild::PAGE - 1].copy_from_slice(name);
-    page[xchild::PAGE - 1] = 0;
-    for (slot, value) in page[sp - (xchild::TOP - xchild::PAGE)..]
+    page[PAGE - name.len() - 1..PAGE - 1].copy_from_slice(name);
+    page[PAGE - 1] = 0;
+    for (slot, value) in page[sp - (spec.top - PAGE)..]
         .chunks_exact_mut(8)
         .zip(frame)
     {
@@ -299,8 +311,8 @@ fn child_stack(page: &mut [u8; PAGE], entry: usize) -> usize {
 }
 
 #[cfg(feature = "bsh-exec")]
-fn child_flags(image: &Image<'_>, va: usize) -> u64 {
-    if (xchild::STACK..xchild::TOP).contains(&va) || va == xchild::TLS {
+fn child_flags(image: &Image<'_>, spec: &ChildSpec, va: usize) -> u64 {
+    if (spec.stack..spec.top).contains(&va) || va == spec.tls {
         return NX | 7;
     }
     match image.page(va as u64).map(|p| p.permission()) {
@@ -315,31 +327,29 @@ fn child_flags(image: &Image<'_>, va: usize) -> u64 {
 /// the child's CPL3 mapping around the run; IRQs stay masked throughout.
 #[cfg(feature = "bsh-exec")]
 unsafe fn execute_child() -> Option<i64> {
-    let entry = env!("BERRY_CHILD_ENTRY").parse::<usize>().ok()?;
-    let exit = env!("BERRY_CHILD_EXIT").parse::<usize>().ok()?;
-    let send = env!("BERRY_CHILD_SEND").parse::<usize>().ok()?;
-    let recv = env!("BERRY_CHILD_RECV").parse::<usize>().ok()?;
+    let spec = &CHILD_SPECS[CURRENT.load(Ordering::Acquire)];
     // Single source of truth: the bytes pinned from the staged archive. The
-    // build-time include stays a byte-equality oracle only (pinned()).
+    // build-time manifest stays a length/address oracle only (pinned()).
     let file = core::slice::from_raw_parts(
-        CHILD_FILE.load(Ordering::Acquire),
-        CHILD_LEN.load(Ordering::Acquire),
+        CHILD_FILES[CURRENT.load(Ordering::Acquire)].load(Ordering::Acquire),
+        CHILD_LENS[CURRENT.load(Ordering::Acquire)].load(Ordering::Acquire),
     );
     if file.is_empty() {
         return None;
     }
-    let image = match Image::plan(file, xchild::BASE as u64, xchild::GUARD as u64) {
+    let image = match Image::plan(file, spec.base as u64, spec.guard as u64) {
         Ok(v) => v, Err(_) => return None,
     };
     let _ = 0;
-    if image.entry() != entry as u64 {
+    if image.entry() != spec.entry as u64 {
         return None;
     }
-    for (va, want) in [(exit, xchild::EXIT_BYTES.as_slice()), (send, xchild::SEND_BYTES.as_slice()),
-                       (recv, xchild::RECV_BYTES.as_slice())] {
+    for (va, want) in [(spec.exit, xchild::EXIT_BYTES.as_slice()),
+                       (spec.send, xchild::SEND_BYTES.as_slice()),
+                       (spec.recv, xchild::RECV_BYTES.as_slice())] {
         let end = va + want.len();
-        if child_flags(&image, va & !(PAGE - 1)) != 5
-            || child_flags(&image, (end - 1) & !(PAGE - 1)) != 5
+        if child_flags(&image, spec, va & !(PAGE - 1)) != 5
+            || child_flags(&image, spec, (end - 1) & !(PAGE - 1)) != 5
         {
             return None;
         }
@@ -347,31 +357,32 @@ unsafe fn execute_child() -> Option<i64> {
     let l4 = core::ptr::addr_of_mut!(pml4).cast::<u64>();
     let l3 = core::ptr::addr_of_mut!(pdpt).cast::<u64>();
     let l2 = core::ptr::addr_of_mut!(pd).cast::<u64>();
-    let table = core::ptr::addr_of_mut!(child_pt).cast::<u64>();
-    core::ptr::write_bytes(xchild::BASE as *mut u8, 0, xchild::SIZE);
-    for (i, va) in (xchild::BASE..xchild::END).step_by(PAGE).enumerate() {
+    let table = core::ptr::addr_of_mut!(child_pt).cast::<u64>().add(spec.pt_off);
+    core::ptr::write_bytes(spec.base as *mut u8, 0, spec.end - spec.base);
+    for (i, va) in (spec.base..spec.end).step_by(PAGE).enumerate() {
         if let Some(recipe) = image.page(va as u64) {
             recipe.fill(&mut *(va as *mut [u8; PAGE]));
         }
-        let bits = child_flags(&image, va);
+        let bits = child_flags(&image, spec, va);
         table.add(i).write_volatile(if bits == 0 { 0 } else { va as u64 | bits });
     }
     // Verify the mapped stub bytes only after staging the image pages.
-    for (va, want) in [(exit, xchild::EXIT_BYTES.as_slice()), (send, xchild::SEND_BYTES.as_slice()),
-                       (recv, xchild::RECV_BYTES.as_slice())] {
+    for (va, want) in [(spec.exit, xchild::EXIT_BYTES.as_slice()),
+                       (spec.send, xchild::SEND_BYTES.as_slice()),
+                       (spec.recv, xchild::RECV_BYTES.as_slice())] {
         if core::slice::from_raw_parts(va as *const u8, want.len()) != want {
             return None;
         }
     }
-    let tp = child_tls_init(file)?;
-    let sp = child_stack(&mut *((xchild::TOP - PAGE) as *mut [u8; PAGE]), entry);
+    let tp = child_tls_init(file, spec)?;
+    let sp = child_stack(&mut *((spec.top - PAGE) as *mut [u8; PAGE]), spec);
     // Install the child's FS base before the first user instruction: the
     // crt0 reads fs:[0] immediately. run_child restores the parent's FS.
     wrmsr(FS, tp);
     CHILD_SESSION.grant_once();
-    EXIT_RIP.store(exit + 7, Ordering::Relaxed);
-    for n in 4..=6 {
-        l2.add(n).write_volatile(table.add((n - 4) * 512) as u64 | 7);
+    EXIT_RIP.store(spec.exit + 7, Ordering::Relaxed);
+    for n in spec.l2_n..spec.l2_n + 3 {
+        l2.add(n).write_volatile(table.add((n - spec.l2_n) * 512) as u64 | 7);
     }
     l4.write_volatile(l3 as u64 | 7);
     l3.write_volatile(l2 as u64 | 7);
@@ -379,13 +390,13 @@ unsafe fn execute_child() -> Option<i64> {
     // The run happens on the dedicated child kernel stack (child_kstack_*):
     // child syscalls re-enter the dispatch chain from sys_kstack_top, so this
     // frame must not share that region.
-    let result = enter_user(entry, sp, 2, 1);
+    let result = enter_user(spec.entry, sp, 2, 1);
     EXIT_RIP.store(0, Ordering::Relaxed);
     // Keep the shared tree user-walkable: the parent shell is still running
     // (this mirrors the running install, not the final boot teardown).
     l4.write_volatile(l3 as u64 | 7);
     l3.write_volatile(l2 as u64 | 7);
-    for n in 4..=6 {
+    for n in spec.l2_n..spec.l2_n + 3 {
         l2.add(n).write_volatile(((n as u64) << 21) | 0x83);
     }
     asm!("mov cr3, {}", in(reg) l4, options(nostack));
@@ -565,7 +576,7 @@ pub(super) unsafe fn spawn(nr: u64, name: usize, rip: u64, len: usize) -> Option
     if rip != stub as u64 + 7 {
         return Some(-13);
     }
-    if len != xchild::NAME.len() {
+    if len == 0 || len > 16 {
         return Some(-2);
     }
     let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
@@ -574,9 +585,14 @@ pub(super) unsafe fn spawn(nr: u64, name: usize, rip: u64, len: usize) -> Option
     }
     let mut want = [0u8; 16];
     core::ptr::copy_nonoverlapping(name as *const u8, want.as_mut_ptr(), len);
-    if &want[..len] != xchild::NAME {
+    let found = CHILD_SPECS
+        .iter()
+        .position(|spec| &want[..len] == spec.name);
+    let Some(index) = found else {
+        // Unknown name: reject without ever entering a child window.
         return Some(-2);
-    }
+    };
+    CURRENT.store(index, Ordering::Relaxed);
     // The child ran; run_child restored the parent's window, frame, and user
     // rsp. Every nested syscall re-entered the dispatch chain on the same
     // stack region, so returning through the (rewritten) Rust frames is not
@@ -592,35 +608,53 @@ fn pinned(archive: &[u8]) -> Option<&[u8]> {
         if item.mode & berry_loader::CPIO_MODE_TYPE_MASK != berry_loader::CPIO_MODE_REG {
             return None;
         }
-    match item.name {
-            ".berryver" if !version => version = true,
-            "bin/bsh" if image.is_none() && item.data == FILE => image = Some(item.data),
+        let known = if item.name == ".berryver" && !version {
+            version = true;
+            true
+        } else if item.name == "bin/bsh" && image.is_none() && item.data == FILE {
+            image = Some(item.data);
+            true
+        } else {
+            false
+        };
+        if !known {
             #[cfg(feature = "bsh-exec")]
-            "bin/xhello" => {
-                // Structural pin: exact baked length plus the entry/stub
-                // checks at spawn time; the executed bytes come from this
-                // very archive slice (single source of truth).
-                if CHILD_FILE.load(Ordering::Acquire).is_null() {
-                    if item.data.len() as u64 != env_baked_child_len() {
+            if let Some(index) =
+                CHILD_SPECS.iter().position(|spec| spec.path == item.name)
+            {
+                // Structural pin: exact baked manifest length plus the
+                // entry/stub checks at spawn time; the executed bytes come
+                // from this very archive slice.
+                if CHILD_FILES[index].load(Ordering::Acquire).is_null() {
+                    if item.data.len() != CHILD_SPECS[index].baked_len {
                         return None;
                     }
-                    CHILD_FILE.store(item.data.as_ptr() as *mut u8, Ordering::Release);
-                    CHILD_LEN.store(item.data.len(), Ordering::Release);
+                    CHILD_FILES[index]
+                        .store(item.data.as_ptr() as *mut u8, Ordering::Release);
+                    CHILD_LENS[index].store(item.data.len(), Ordering::Release);
                 } else if unsafe {
                     core::slice::from_raw_parts(
-                        CHILD_FILE.load(Ordering::Acquire),
-                        CHILD_LEN.load(Ordering::Acquire),
+                        CHILD_FILES[index].load(Ordering::Acquire),
+                        CHILD_LENS[index].load(Ordering::Acquire),
                     )
                 } != item.data
                 {
                     return None;
                 }
+            } else {
+                #[cfg(not(feature = "bsh-exec"))]
+                {
+                    return None;
+                }
             }
-            _ => return None,
+            #[cfg(not(feature = "bsh-exec"))]
+            {
+                return None;
+            }
         }
     }
     #[cfg(feature = "bsh-exec")]
-    if CHILD_FILE.load(Ordering::Acquire).is_null() {
+    if (0..CHILD_COUNT).any(|i| CHILD_FILES[i].load(Ordering::Acquire).is_null()) {
         return None;
     }
     image
@@ -866,9 +900,10 @@ pub(super) unsafe fn run(base: usize, pa: usize, len: usize) {
         || pa < END
         || pa % PAGE != 0
         || len == 0
-        || len > 1024 * 1024
-        // The loader reserves the full archive plus the EOF probe page.
-        || pa.checked_add(1024 * 1024 + PAGE).is_none_or(|end| end > 1 << 30)
+        || len > 2 * 1024 * 1024
+        // The loader reserves the full archive plus the EOF probe page; the
+        // 2 MiB cap carries the multi-child manifest (bsh + three ELFs).
+        || pa.checked_add(2 * 1024 * 1024 + PAGE).is_none_or(|end| end > 1 << 30)
     {
         serial_puts(b"X86 bsh geometry failed\n");
         return;

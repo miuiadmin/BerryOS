@@ -165,7 +165,7 @@ def verify(disk, output, commit, pin, symbols):
     return dict(schema=SCHEMA, commit=commit, disk=obj['disk'], sha256=digest)
 
 
-def boot(code, variables, logs, elf, kernel, efi, bsh_map, child_map):
+def boot(code, variables, logs, elf, kernel, efi, bsh_map, child_map, extra_children=()):
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     logs.mkdir(parents=True)
     symbols = merged_symbols(bsh_map, child_map)
@@ -173,8 +173,11 @@ def boot(code, variables, logs, elf, kernel, efi, bsh_map, child_map):
     with tempfile.TemporaryDirectory(prefix='bx-', dir='/tmp') as tmp:
         work = Path(tmp)
         root, disk = work / 'root.cpi', work / 'exec.img'
-        subprocess.run([sys.executable, 'tools/mkcpio.py', root, f'bin/bsh={elf}',
-                        f'bin/xhello={child_elf}'], check=True)
+        # The kernel manifest pins every child, so the archive must carry them
+        # all; this smoke's dialogue still exercises only the primary one.
+        puts = [f'bin/bsh={elf}', f'bin/xhello={child_elf}']
+        puts += [f'bin/{Path(c).stem}={c}' for c in extra_children]
+        subprocess.run([sys.executable, 'tools/mkcpio.py', root, *puts], check=True)
         subprocess.run([sys.executable, 'tools/mkfat.py', disk, '--size-mib', '4',
                         '--put', f'{efi}:/EFI/BOOT/BOOTX64.EFI', '--put', f'{kernel}:/KERNEL.ELF',
                         '--put', f'{root}:/ROOTFS.CPI'], check=True)
@@ -202,10 +205,11 @@ if __name__ == '__main__':
     if args.verify and len(args.paths) == 4:
         result = verify(args.paths[0], args.paths[1], args.verify[0], args.verify[1],
                         merged_symbols(args.paths[2], args.paths[3]))
-    elif not args.verify and len(args.paths) == 8:
+    elif not args.verify and len(args.paths) in (8, 10):
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, stop)
-        result = boot(*args.paths)
+        extra = args.paths[8:10]
+        result = boot(*args.paths[:8], extra_children=extra)
     else:
         parser.error('expected CODE VARS LOGS ELF KERNEL EFI BSH_MAP CHILD_MAP '
                      'or --verify COMMIT SHA256 DISK LOGS BSH_MAP CHILD_MAP (4 paths)')
