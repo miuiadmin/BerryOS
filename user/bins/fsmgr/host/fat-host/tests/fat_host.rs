@@ -2367,7 +2367,7 @@ fn root_readdir(tree: &Tree, fat: &mut Option<fat::Fat>) -> Vec<(String, u8)> {
         let mut rep = [0u8; 256];
         let mut names = [0u8; DIR_PAGE_MAX];
         let mut ty = [0u8; DIR_PAGE_MAX_CNT];
-        let n = dispatch::readdir_reply(tree, fat, &mut rep, 7, b"", start, &mut names, &mut ty);
+        let n = dispatch::readdir_reply(tree, fat, &mut rep, 7, b"", b"", start, &mut names, &mut ty);
         let r = parse_reply_dir(&rep[..n]).unwrap().unwrap();
         assert!(!r.ty.is_empty() || !r.more, "空页却报 more（客户端会空转）");
         out.extend(
@@ -2393,7 +2393,7 @@ fn readdir_of(
     let mut rep = [0u8; 256];
     let mut names = [0u8; DIR_PAGE_MAX];
     let mut ty = [0u8; DIR_PAGE_MAX_CNT];
-    let n = dispatch::readdir_reply(tree, fat, &mut rep, 7, path, 0, &mut names, &mut ty);
+    let n = dispatch::readdir_reply(tree, fat, &mut rep, 7, path, path, 0, &mut names, &mut ty);
     let r = parse_reply_dir(&rep[..n]).unwrap();
     r.map(|r| {
         r.names
@@ -2510,7 +2510,7 @@ fn root_readdir_pages_across_the_ram_and_fat_boundary_and_survives_a_shrink_betw
     let mut rep = [0u8; 256];
     let mut names = [0u8; DIR_PAGE_MAX];
     let mut ty = [0u8; DIR_PAGE_MAX_CNT];
-    let n = dispatch::readdir_reply(&tree, &mut fat, &mut rep, 7, b"", 0, &mut names, &mut ty);
+    let n = dispatch::readdir_reply(&tree, &mut fat, &mut rep, 7, b"", b"", 0, &mut names, &mut ty);
     let first = parse_reply_dir(&rep[..n]).unwrap().unwrap();
     assert!(first.more);
     let first_names: Vec<&str> = std::str::from_utf8(first.names)
@@ -2534,7 +2534,7 @@ fn root_readdir_pages_across_the_ram_and_fat_boundary_and_survives_a_shrink_betw
         assert_eq!(tree.unlink(format!("ramdir{i:02}").as_bytes()), ST_OK);
     }
     let n = dispatch::readdir_reply(
-        &tree, &mut fat, &mut rep, 7, b"", start, &mut names, &mut ty,
+        &tree, &mut fat, &mut rep, 7, b"", b"", start, &mut names, &mut ty,
     );
     let after = parse_reply_dir(&rep[..n]).unwrap().unwrap();
     assert!(!after.more, "目录缩了：起点之后没有项了");
@@ -3610,6 +3610,7 @@ fn random_interleaved_transactions_idle_flushes_and_read_faults_match_model() {
                 &mut rep,
                 7,
                 b"",
+                b"",
                 start,
                 &mut nb,
                 &mut tb,
@@ -4666,7 +4667,7 @@ fn root_overlay_random_interleaving_keeps_readdir_stat_and_list_in_agreement() {
             let mut rep = [0u8; 256];
             let mut nb = [0u8; DIR_PAGE_MAX];
             let mut tb = [0u8; DIR_PAGE_MAX_CNT];
-            let n = dispatch::readdir_reply(&tree, &mut fat, &mut rep, 7, b"", past, &mut nb, &mut tb);
+            let n = dispatch::readdir_reply(&tree, &mut fat, &mut rep, 7, b"", b"", past, &mut nb, &mut tb);
             let p = parse_reply_dir(&rep[..n]).unwrap().unwrap();
             assert!(p.ty.is_empty() && !p.more, "步{step}：根越尾 start={past} 非空");
         }
