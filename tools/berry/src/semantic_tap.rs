@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 /// Use the run's configured render size, never the host window or panel size.
-fn configured_screen(run: &Path) -> Result<(u32, u32)> {
+pub(crate) fn configured_screen(run: &Path) -> Result<(u32, u32)> {
     #[derive(Deserialize)]
     struct Meta {
         display_mode: Option<String>,
@@ -36,7 +36,7 @@ fn configured_screen(run: &Path) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
-fn plan(records: &[A11yRegion], node_id: u32, (w, h): (u32, u32)) -> Result<(u16, u16)> {
+pub(crate) fn plan(records: &[A11yRegion], node_id: u32, (w, h): (u32, u32)) -> Result<(u16, u16)> {
     let mut ids = HashSet::with_capacity(records.len());
     let mut target = None;
     for r in records {

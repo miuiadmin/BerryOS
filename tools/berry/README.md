@@ -258,6 +258,33 @@ berry semantic-tap --run "$RUN_ID" --input generated.p0 \
 
 `--expect` 固定的是离线内容，不证明文件来自该会话或仍对应当前帧。P0 ID 不保证跨帧稳定；命令不抓帧、不做客机语义派发，也不授予应用任何能力。
 
+### 点击后收三面执行取证（tap-forensics）
+
+`berry tap-forensics --run <id> --input ui.p0 --expect gold.json --node-id N
+--marker "CLICK node=2" [--timeout-ms 8000] [--settle-ms 200]`：发送一次与
+`semantic-tap` 同源的点击，然后**以点击动作为界**收三面证据——
+
+1. **客机状态**：串口出现含 `--marker` 子串的**新行**（字节偏移在点击前取，
+   偏移前的历史行一律旧证据）；
+2. **新帧**：点击后经控制端能取到一帧截图（取不到即缺帧）；
+3. **像素**：点击前后截图字节有差异。
+
+三面齐绿才判 `confirmed`（exit 0）；否则按证据面分型判红（exit 8）：
+`sent-only`（指针事件写出了但客机无新标记——**仅发送成功不当执行**）、
+`replay`（标记在点击前已存在且无新行——旧证据重放）、`missing-frame`（缺帧）、
+`pixel-unchanged`（帧在但像素无变化）。JSON 回执 schema =
+`berry.tap-forensics.v1`（含 `marker_fresh`/`marker_replay`/`frame`/
+`pixel_changed`/`classification`）。
+
+### play 的事件断言（marker expect）
+
+`play` 脚本的 `expect` 步新增 `marker` 面：
+`{"op":"expect","args":{"marker":"CLICK node=2","timeout_ms":8000}}`——等待串口
+出现含该子串的**新行**（以进入本步时的字节偏移为界）。这是「固定等待换事件
+断言」的落地面：有客机标记可等的编排一律用 marker 断言替代 `wait` 盲等；
+超时红，偏移前已有且无新行按**重放**分型红。`wait` 步保留给确无标记可等的
+编排。
+
 ## 环境变量
 
 | 变量 | 作用 |

@@ -540,6 +540,29 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 
 fn expect_step(run: &Path, args: &serde_json::Value, step: usize) -> Result<()> {
     let mut checked = false;
+    // 轮 05（在线语义与执行取证）：marker = 事件断言——等待串口出现含该
+    // 子串的**新行**（以进入本步时的字节偏移为界，旧行重放不算）。固定
+    // sleep 的 `wait` 步仅供无标记可等的编排；有客机标记面的脚本一律用
+    // marker 断言替代盲等。超时红；偏移前已有且无新行 = 重放红（分型报）。
+    if let Some(marker) = args.get("marker").and_then(|v| v.as_str()) {
+        checked = true;
+        let timeout = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000);
+        let serial = run.join("serial.log");
+        let offset = std::fs::metadata(&serial).map(|m| m.len()).unwrap_or(0);
+        match crate::semantic_forensics::wait_fresh_marker(&serial, marker, timeout, offset) {
+            crate::semantic_forensics::FreshMarker::Fresh => {}
+            crate::semantic_forensics::FreshMarker::Replay => {
+                return Err(BerryError::device(format!(
+                    "expect step {step}: marker {marker:?} is stale evidence (replay) — no new serial line within {timeout} ms"
+                )));
+            }
+            crate::semantic_forensics::FreshMarker::Missing => {
+                return Err(BerryError::device(format!(
+                    "expect step {step}: marker {marker:?} not seen within {timeout} ms"
+                )));
+            }
+        }
+    }
     if let Some(want) = args.get("state").and_then(|v| v.as_str()) {
         checked = true;
         let v = control::request(run, "status", json!({}))?;

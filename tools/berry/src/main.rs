@@ -14,7 +14,7 @@ use berry::commands::{
     ScreenshotArgs, ShellArgs, ShotArgs,
 };
 use berry::error::{BerryError, Result};
-use berry::{semantic_snapshot, semantic_tap, semantic_tree};
+use berry::{semantic_forensics, semantic_snapshot, semantic_tap, semantic_tree};
 
 mod semantic_fixture;
 
@@ -120,6 +120,32 @@ enum Cmd {
         /// Check against run metadata only; do not connect or send input.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Send one RFB tap and require three faces of execution evidence
+    /// (fresh serial marker, a new control frame, pixel change); replay,
+    /// missing frame, and send-only all classify red.
+    TapForensics {
+        /// Test session ID or run directory.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        run: String,
+        /// Offline P0 records in 1:1 screen coordinates.
+        #[arg(long)]
+        input: PathBuf,
+        /// Independent, complete berry.semantic-snapshot.v1 JSON expectation.
+        #[arg(long)]
+        expect: PathBuf,
+        /// Unique P0 node with visible, enabled Activate semantics.
+        #[arg(long)]
+        node_id: std::num::NonZeroU32,
+        /// Substring that must appear in a NEW serial.log line after the tap.
+        #[arg(long)]
+        marker: String,
+        /// Fresh-marker wait budget in milliseconds.
+        #[arg(long, default_value_t = 8000)]
+        timeout_ms: u64,
+        /// Screenshot settle in milliseconds (pre and post).
+        #[arg(long, default_value_t = 200)]
+        settle_ms: u64,
     },
     /// Compile explicitly authored JSON into an offline semantic test fixture.
     SemanticFixture {
@@ -872,6 +898,24 @@ fn dispatch(cli: Cli) -> Result<()> {
             node_id,
             dry_run,
         }) => semantic_tap::run(&run, &input, &expect, node_id.get(), dry_run, cli.json),
+        Some(Cmd::TapForensics {
+            run,
+            input,
+            expect,
+            node_id,
+            marker,
+            timeout_ms,
+            settle_ms,
+        }) => semantic_forensics::run(
+            Some(&run),
+            &input,
+            &expect,
+            node_id.get(),
+            &marker,
+            timeout_ms,
+            settle_ms,
+            cli.json,
+        ),
         Some(Cmd::SemanticFixture { input, output }) => {
             semantic_fixture::run(&input, &output, cli.json)
         }
