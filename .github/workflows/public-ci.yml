@@ -96,6 +96,11 @@ jobs:
       - name: ARM64 six-end tier distribution receipt loop
         run: python3 -B tools/smoke-tier-loop.py --output out/logs/tier-loop
 
+      - name: ARM64 form assembly and heap-peak invariant
+        run: |
+          just build-user-watch
+          python3 -B tools/smoke-forms.py --output out/logs/forms
+
       - name: ARM64 API v1 generated SDK application cold boot
         run: python3 -B tools/smoke-sdk-scaffold.py --output out/logs/sdk-scaffold
 

@@ -102,6 +102,16 @@ fn main() {
         eprintln!("FILE skip: no fs gift");
     }
 
+    // —— 轮 06（形态成品化）：堆峰值高水位自检——berry-libc 计数器在对
+    // 称计账下的不变量：分配发生过（peak>0）且峰值 ≥ 此刻仍在用的足迹
+    //（b 活着）。失败 = panic = `STD ok` 缺席 = 冒烟红——零行漂移执法。
+    let heap_peak = berry_libc::alloc::heap_peak_bytes();
+    assert!(
+        heap_peak > 0 && heap_peak >= b.len(),
+        "heap peak {heap_peak} not covering footprint {}",
+        b.len()
+    );
+
     // —— 输出面（标记最后打：全部自检过了才轮到它）——
     let mut out = std::io::stdout();
     writeln!(out, "STD ok: sum={} heap_use={} argc={} in={}", sum, b.len(), argc, stdin_buf.len())

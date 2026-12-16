@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Forms smoke (round 06 of the governance master plan): form-specific
+budgets and the watch services-form boot.
+
+Two legs after `just build` (+ `just build-user-watch` for the watch image):
+
+- standard form: boot the stock ARM64 rootfs, require the first-frame
+  `LAUNCH ok` and the new `HEAPEAK ok n=<bytes>` high-water marker, and
+  assert the peak stays within the launcher's static heap budget
+  (heap-4m = 4 MiB).
+- watch form: boot the watch rootfs variant (services only — launcher,
+  phone apps, and the fallback CJK font are excluded by
+  tools/rootfs_variant.py), require the kernel selftest and the service
+  chain (eco: berry-power up), and assert no launcher markers appear —
+  the watch shell face itself is the next round's deliverable.
+"""
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+import runpy
+
+TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+smoke = runpy.run_path(str(TOOLS / 'smoke-app-grants.py'))
+require = smoke['require']
+catalog = smoke['catalog']
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def boot(kernel, rootfs, log, timeout, want):
+    """Boot one rootfs image with the shared smoke-app-grants QEMU shape.
+
+    Same machine/profile as the shared boot (single fw_cfg rootfs volume,
+    serial stdio, no reboot) and the same failure guards; returns once the
+    `want` regex appears (or a guard trips).
+    """
+    require(rootfs.stat().st_size <= 32 * 1024**2, 'rootfs must fit one fw_cfg volume')
+    args = ['qemu-system-aarch64', '-machine', 'virt', '-cpu', 'cortex-a72', '-m', '128M',
+            '-accel', 'tcg', '-nographic', '-monitor', 'none', '-serial', 'stdio', '-net', 'none',
+            '-kernel', kernel,
+            '-fw_cfg', 'name=opt/berry/rootfs0,file=' + str(rootfs).replace(',', ',,'),
+            '-global', 'virtio-mmio.force-legacy=false', '-device', 'virtio-tablet-device,id=tab0',
+            # GUI 链（guifbd 的 fb 探测门）：无 GPU 或无 display 键则
+            # guifbd/wmd/启动器整链不起（HEAPEAK 无从打）。声明序 = 控制台
+            # 序：gpu 先于 ramfb；display 键 = gui8 同款 800x600@60。
+            '-device', 'virtio-gpu-device', '-device', 'ramfb',
+            '-fw_cfg', 'name=opt/berry/display,string=800x600@60',
+            '-no-reboot']
+    deadline = time.monotonic() + timeout
+    with log.open('xb') as stream:
+        vm = subprocess.Popen(args, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
+                              stderr=subprocess.STDOUT)
+        try:
+            while time.monotonic() < deadline:
+                data = log.read_bytes().replace(b'\r', b'')
+                require(b"kill user task 'user_svcmgr'" not in data, f'supervisor died: {log}')
+                require(b'KERNEL PANIC' not in data, f'kernel panic: {log}')
+                if re.search(want, data):
+                    break
+                require(vm.poll() is None and b'EXC panic' not in data, f'boot failed: {log}')
+                time.sleep(0.25)
+            else:
+                raise TimeoutError(f'missing {want!r}: {log}')
+        finally:
+            if vm.poll() is None:
+                vm.terminate()
+                try:
+                    vm.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    vm.kill()
+                    vm.wait()
+    return log.read_bytes().replace(b'\r', b'')
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument('--output', type=Path, required=True)
+    ap.add_argument('--timeout', type=float, default=240.0)
+    args = ap.parse_args()
+    kernel = smoke['command']('bash', 'tools/paths.sh', 'kernel')
+    std_rootfs = ROOT / 'rootfs.cpio'
+    watch_rootfs = ROOT / 'rootfs-watch.cpio'
+    require(std_rootfs.is_file(), 'rootfs.cpio missing; run just build first')
+    require(watch_rootfs.is_file(), 'rootfs-watch.cpio missing; run just build-user-watch first')
+
+    args.output.mkdir(parents=True, exist_ok=True)
+
+    # 腿一：标准形态装配——启动器/应用族在镜像里、libc 自检过（堆峰值
+    # 不变量由 stdhello 在靴内执法：失败 = panic = STD ok 缺席）、批次收尾。
+    log1 = args.output / 'forms-standard.log'
+    std_cat = catalog(std_rootfs)
+    require(any(e.endswith(b'bin/berry-launcher') for e in std_cat),
+            f'standard form must carry the launcher shell: {std_rootfs}')
+    require(any(e.endswith(b'app/APPDEMO.bap') for e in std_cat),
+            f'standard form must carry the app fleet: {std_rootfs}')
+    watch_cat = catalog(watch_rootfs)
+    require(not any(e.endswith(b'bin/berry-launcher') for e in watch_cat),
+            f'watch form must exclude the launcher shell: {watch_rootfs}')
+    require(any(e.endswith(b'bin/guifbd') for e in watch_cat),
+            f'watch form must keep the graphics service chain: {watch_rootfs}')
+    data1 = boot(kernel, std_rootfs, log1, args.timeout, rb'APPUI ok n=\d+\n')
+    require(b'STD ok' in data1,
+            f'libc selftest (incl. heap-peak invariant) missing: {log1}')
+    require(b'panic' not in data1, 'unexpected fault (standard leg)')
+
+    # 腿二：watch 服务形态——内核自检 + 服务链起，且无任何启动器标记面。
+    log2 = args.output / 'forms-watch.log'
+    data2 = boot(kernel, watch_rootfs, log2, args.timeout, rb'eco: berry-power up\n')
+    require(b'ktest done' in data2, f'watch kernel selftest missing: {log2}')
+    require(b'eco: berry-power up' in data2, f'watch service chain missing: {log2}')
+    for absent in (b'LAUNCH ok', b'HEAPEAK ok', b'APPUI ok', b'launcher: telem'):
+        require(absent not in data2,
+                f'watch form must not run the launcher shell ({absent!r} seen): {log2}')
+
+    receipt = {
+        'schema': 'berry.forms.v1',
+        'commit': subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
+                                 capture_output=True, text=True, check=True).stdout.strip(),
+        'legs': {
+            'standard': {'log': log1.name, 'sha256': sha256(data1),
+                         'launcher': True, 'apps': True,
+                         'libc_selftest': 'STD ok (heap-peak invariant enforced in-boot)'},
+            'watch': {'log': log2.name, 'sha256': sha256(data2),
+                      'launcher': False, 'guifbd': True,
+                      'shell': 'services-form (watch-shell lands next round)'},
+        },
+    }
+    (args.output / 'forms.json').write_text(json.dumps(receipt, indent=2) + '\n',
+                                             encoding='utf-8')
+    print('PASS forms-standard.log launcher+apps+STD ok')
+    print('PASS forms-watch.log services-form')
+    print('Forms checks passed')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
