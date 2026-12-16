@@ -93,6 +93,9 @@ jobs:
       - name: ARM64 sandboxed appdata persistence and shared volatile tmp
         run: python3 -B tools/smoke-tree-layout.py --output out/logs/tree-layout
 
+      - name: ARM64 six-end tier distribution receipt loop
+        run: python3 -B tools/smoke-tier-loop.py --output out/logs/tier-loop
+
       - name: ARM64 API v1 generated SDK application cold boot
         run: python3 -B tools/smoke-sdk-scaffold.py --output out/logs/sdk-scaffold
 

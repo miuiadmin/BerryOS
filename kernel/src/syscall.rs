@@ -4681,10 +4681,11 @@ extern "C" fn sys_policy_bind(tf: &mut TrapFrame) -> i64 {
     // Wave 2CG/2CH：op=7（IntentProfile 表换装）与 op=8（运行期压力
     // 换装）**不吃 AI advisor 门**——前者是平台档位面、后者是设备情况
     // 面（热/电/唤醒洪泛），都不是 AI 策略注入；资格仍由上方 auth
-    // MANAGE 门把守。
+    // MANAGE 门把守。Wave 2CL：op=10（TIER_RECEIPT 六端回执读回）
+    // 同 op=2 只读面，不受门。
     // `tier_init` 前静态门恒 `true`（ktest 纯函数面零漂移）；`sched::init`
     // 后按平台 CPU 分级落位。
-    if op != 2 && op != 7 && op != 8 && !berry_sched::tier::ai_advisor_enabled() {
+    if op != 2 && op != 7 && op != 8 && op != 10 && !berry_sched::tier::ai_advisor_enabled() {
         return ERR_ACCESS_DENIED as i64;
     }
     let el1 = caller_is_el1(tf);
@@ -4791,6 +4792,10 @@ extern "C" fn sys_policy_bind(tf: &mut TrapFrame) -> i64 {
                 Err(e) => return e as i64,
             };
             let _ = berry_sched::tier::set_runtime_pressure(&pressure);
+            // Wave 2CL：内存端分发——压力档位（0..=3）重算当前生效
+            // `MemPolicy`（内核侧预算静态存：shell 堆/纹理缓存/常驻缓存
+            // 应用/墓碑上限/丢弃激进位等），与调度端同次提交同代生效。
+            crate::mm::apply_mem_pressure(pressure.mem_pressure);
             0
         }
         // Wave 2DC：CP-13 v3 band 位写路——p1 = `&[PolicyBandEntryAbi]`
@@ -4807,6 +4812,33 @@ extern "C" fn sys_policy_bind(tf: &mut TrapFrame) -> i64 {
             } else {
                 ERR_AGAIN as i64 // 陈旧拒收（gen ≤ 活跃世代）或满覆盖
             }
+        }
+        // op=10（TIER_RECEIPT，Wave 2CL——六端执行回执读回）：p1 =
+        // `*TierReceipt`（24B，tierface 定义）出参首址、p2/p3 保留 0。
+        // → `berry_sched::tier::tier_receipt()` 整份拷快照（同代
+        // HardwareCaps × RuntimePressure 投影落账值：世代号 + 压力回显
+        // + 六端生效档——特效档/刷新率帽/帧率帽/严格后台/激进深睡为
+        // 压力作用后值）。只读面：不动任何状态、不吃 AI advisor 门；
+        // 资格仍由上方 auth MANAGE 门把守（同 op=2 STATUS 纪律——
+        // 持 Process MANAGE 权的监控/服务面读回，对象不消费）。
+        // copy 失败 → -EFAULT 透传。
+        10 => {
+            if p2 != 0 || p3 != 0 {
+                return ERR_INVALID_ARG as i64;
+            }
+            let receipt = berry_sched::tier_receipt();
+            // SAFETY：TierReceipt 为 #[repr(C)] POD（tierface const_assert
+            // 钉 24B/对齐 4），按字节整份拷出——读侧同结构重组。
+            let raw = unsafe {
+                core::slice::from_raw_parts(
+                    &receipt as *const berry_sched::TierReceipt as *const u8,
+                    core::mem::size_of::<berry_sched::TierReceipt>(),
+                )
+            };
+            if let Err(e) = copy_to_user(el1, p1, raw) {
+                return e as i64;
+            }
+            0
         }
         _ => ERR_NOT_SUPPORTED as i64, // 未定义 op（options 纪律）
     }

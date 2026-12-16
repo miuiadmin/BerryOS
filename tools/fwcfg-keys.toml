@@ -271,6 +271,13 @@ consumer = "kernel/src/dtb.rs fwcfg_slice（取频 boot 块的设备树字节源
 polarity = "在位即作为取频补值的设备树字节（在席优先于入口 x0——QEMU -kernel ELF 路的 x0 恒 0）；空件、超过 64KiB 帽或读失败按缺席；initrd 探测不读本键；缺席 = run/smoke 零输出零扰动（EFI 路天然缺席）"
 
 [[keys]]
+name = "tier-loop-echo"
+kind = "string"
+injectors = ["tools/smoke-tier-loop.py（-fw_cfg name=opt/berry/tier-loop-echo,string=1——六维闭环烟测专用测试形；正常靴/生产/其余烟测恒缺席）"]
+consumer = "kernel/src/ktest.rs test_tier_receipt_loop（在位才回显 TIERLOOP 标记行供宿主对账——Wave 2CL 六端回执闭环；值面不解析：键在即回显；缺席 = 靴日志零新增行，正常靴零漂移）"
+polarity = "在位才回显；缺席 = 零输出行（静默执法断言照常跑，fail = panic 停机冒烟自然红）。"
+
+[[keys]]
 name = "ram-mib"
 kind = "string"
 injectors = ["（无仓内常驻注入方——QEMU -kernel 直靴配非 128MiB 内存时手拼或脚本专递，如 `-m 64M -fw_cfg name=opt/berry/ram-mib,string=64`）"]

@@ -48,7 +48,7 @@ pub use berry_em::SchedProfileMode;
 pub use berry_peltface::MicroarchClass;
 pub use berry_tierface::{
     ComputeCoupling, ComputePolicy, CpuSchedTier, GpuTier, HardwareCaps, RuntimePressure,
-    SchedPolicy,
+    SchedPolicy, TierReceipt,
 };
 pub use tier::{
     aggressive_deep_idle, ai_advisor_enabled, apply_runtime_pressure, eas_hetero_enabled,
@@ -56,7 +56,7 @@ pub use tier::{
     init as tier_init, prefer_tail_latency_guard, runtime_placement_bias, runtime_pressure,
     runtime_pressure_reset, sched_policy_from_caps, sched_policy_from_caps_and_pressure,
     sched_policy_with_pressure, set_runtime_pressure, slack_background_ns, slack_utility_ns,
-    slice_hz, timer_coalesce_enabled, IDLE_RESIDENCY_AGGRESSIVE_SCALE,
+    slice_hz, tier_receipt, timer_coalesce_enabled, IDLE_RESIDENCY_AGGRESSIVE_SCALE,
 };
 
 // Wave 2BA：跨 crate per-CPU 槽宽编译期同宽钉板——balface（runqueue/LB 面）、
