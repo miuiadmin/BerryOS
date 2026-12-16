@@ -47,7 +47,7 @@
 | 04 六维实测闭环 | P0 | 同代 HardwareCaps 与 RuntimePressure 分发六端并收执行回执；`tools/smoke-tier-loop.py` 验降档与滞回恢复 | tierface/、kernel/、drivers/、user/ |
 | 05 在线语义与执行取证 | P1 | play 固定等待换事件断言；点击后新帧+客机状态+像素三面取证；重放/缺帧/仅发送成功均判红 | tools/berry/、user/bins/berry-launcher/ |
 | 06 手表与平板成品化 | P1 | 独立 watch-shell（预算内）与 tablet 装配（宽窄切换保状态）；`tools/smoke-forms.py` 验堆峰值与熄屏唤醒 | products/、profiles/、user/ |
-| 07 桌面可逆装卸 | P1 | DesktopEnvOverlay 接入客机；`tools/product-e2e.py` 验无头启动、插拔两轮、引用归零、失败回退 | user/berry-svcctl/、user/bins/svcmgr/ |
+| 07 桌面可逆装卸 | P1 | DesktopEnvOverlay 接入客机；`tools/product-e2e.py` 验无头启动、插拔两轮、引用归零、失败回退 | user/berry-svcctl/、user/bins/svcmgr/（首片已落：OP_DESKTOP_PLUG 客机 serve + berryctl desktop 客户端 + 状态机真值面；两轮插拔/引用归零负例的靴级机检=smoke-desktop-plug.py 驱动件〔宿主慢靴环境待定〕；运行期四链拉起与失败整组回退=后续片） |
 | 08 数据热更与服务重启 | P1 | 客机视图换代 + 服务受控重启两条独立验收链；`tools/smoke-reload.py` 验新帧、旧状态恢复、权限不增、生产拒入 | user/berry-svcctl/、user/bins/svcmgr/、tools/berry/ |
 | 09 断点到客机调试 | P2 | kgdb-stub/debugserver 接 trapface 停止帧与 berry-rspproto；`tools/smoke-debug.py` 验断点/单步/继续/断连恢复/生产入口缺席 | trapface/、kernel/、user/berry-rspproto/ |
 | 10 骁龙实机逐级取证 | P2 | 首个 Vendor HAL 先过 release_lock+board_check；`tools/check-board-evidence.py` 核实机串口、恢复与外设记录；L1→L2 按证据晋级 | soc/、boards/、drivers/、products/ |

@@ -27,6 +27,8 @@ path = "src/main.rs"
 [dependencies]
 berry-tierface = { path = "../../../tierface" }
 berry-sys = { path = "../../berry-sys" }
+# 轮 07：desktop 子命令走 svcctl 帧协议。
+berry-svcctl = { path = "../../berry-svcctl" }
 
 # guest 面依赖（musl/linux 侧）：env 块里的礼物句柄、RPC 协议编解码与 crt0 锚——只 `src/main.rs`
 # 用。按靶门控（gui-wmd / devmgr / guifbd 同款）：berry-libc 的 crt0 与 inline asm 在 macOS 宿主

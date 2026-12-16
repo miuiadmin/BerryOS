@@ -113,6 +113,7 @@ use berry_manifest::{
 };
 // C-3 段①：ps 查询 RPC 协议面（ps_selftest 服务端：请求解析 + 账本编码）。
 use berry_psproto as psp;
+use berry_svcctl as svcctl;
 // cbox 刀 2：黑匣子账本纯核（排液快照解码/CBOX.LOG 行编解码/合并轮转 +
 // 跨写者 boot id 续号——单源，launcher/宿主 berry crash-log 同引）。
 use berry_cbox as cbox;
@@ -585,6 +586,11 @@ fn post_boot_checks(console: Handle) {
         // ---- C-3 段②：berryctl v0 自验（`BC ok`）——ver/ps/mem 三子命令
         // 全跑通（psproto 三 op 服务面 + 渲染行断言）。裸跑档缺静默跳过。----
         bc_selftest(console);
+
+        // ---- 轮 07：桌面插拔协议自验（cpio 哨兵 `etc/desktop-plug` 门控——
+        // 正常靴零新行零漂移；测试形注入哨兵开面：无头基线 status、两轮
+        // install/uninstall、引用归零负例）----
+        desktop_selftest(console);
 
         // ---- 通道 DEAD 错误面清偿：feeder 对端 DEAD 端到端自验（`FEEDDEAD ok`）
         // ——子先退不反杀 spawner（berry-exec `feed_all` 的 PeerGone 臂）。裸跑档
@@ -4070,6 +4076,251 @@ fn bc_run_sub(console: Handle, sub: &[u8], data_off: u64, data_len: u64) -> Opti
 /// （形状——bytes 值随 rootfs 内容漂，非定值断言）/ ps（家常驻锚行 +
 /// 自身可见）。`bin/berryctl` 缺席（裸跑档/旧 rootfs）静默跳过零扰动；
 /// 链内坏面 = eco 降级行 + 标记缺失（smoke FAIL 兜底）。
+// ---- 轮 07（客机桌面插拔协议面）：svcctl OP_DESKTOP_PLUG 的服务端 ----
+
+/// 桌面插拔协议状态机（svcctl 模型：install 记资产 / start_slot 改位图 /
+/// 引用归零才准卸载）。单线程 serve 域独占（boot 自检链 + 稳态 loop 同
+/// 线程不交叠——PS_TAB 同纪律）。
+static mut DESKTOP_OV: svcctl::DesktopEnvOverlay = svcctl::DesktopEnvOverlay::new_headless();
+
+/// 实进程位图（`desktop status` 的运行真值面——四 CHILD 静态 Some/None；
+/// 协议位图与实进程位图的活动同步〔含启动期初始化与运行期插拔拉起〕为
+/// 后续片，本片 status 诚实合并两源：协议模型 ∪ 实进程）。
+fn desktop_real_mask() -> u8 {
+    let g = unsafe { (*core::ptr::addr_of!(GUIFBD_CHILD)).is_some() } as u8;
+    let w = unsafe { (*core::ptr::addr_of!(WMD_CHILD)).is_some() } as u8;
+    let i = unsafe { (*core::ptr::addr_of!(INPUTD_CHILD)).is_some() } as u8;
+    let l = unsafe { (*core::ptr::addr_of!(LAUNCHER_CHILD)).is_some() } as u8;
+    (g << 0) | (w << 1) | (i << 2) | (l << 3)
+}
+
+/// 一帧 svcctl 请求的服务面：解析 → 状态机分派 → 应答编码 → 回发。
+/// 返回 false = 运输面坏（对端 DEAD 等），调用方降级收口。
+fn desktop_serve_frame(q_a: Handle, console: Handle) -> bool {
+    const DP_CAP_NS: u64 = 60 * 1_000_000_000;
+    let mut msg = [0u8; 16];
+    let mut hh = [0 as Handle; 4];
+    let mut nb = msg.len();
+    let mut nh = hh.len();
+    let req = loop {
+        let s = berry_channel_recv(q_a, msg.as_mut_ptr(), &mut nb, hh.as_mut_ptr(), &mut nh);
+        if s == 0 {
+            for i in 0..nh {
+                let _ = berry_handle_close(hh[i]);
+            }
+            break svcctl::parse_req(&msg[..nb]);
+        }
+        if s != BERRY_ERR_AGAIN {
+            trap();
+        }
+        let mut obs = 0u64;
+        if berry_object_wait_one(q_a, SIGNAL_READABLE, now() + DP_CAP_NS, &mut obs) != 0 {
+            eco_note(console, b"dp: no req");
+            return false;
+        }
+    };
+    // SAFETY: serve 域单线程独占（DESKTOP_OV）。
+    let ov: &mut svcctl::DesktopEnvOverlay = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
+    let mut rep = [0u8; 8];
+    match req {
+        Some(svcctl::SvcCtlReq::DesktopPlug { action }) => {
+            if action == svcctl::DESKTOP_ACTION_STATUS {
+                let mut snap = ov.snapshot();
+                // 真值合并：实进程在跑 ⇒ 报真实位（协议模型 ∪ 实进程）。
+                let real = desktop_real_mask();
+                snap.running_mask |= real;
+                if real != 0 {
+                    snap.installed = true;
+                }
+                match svcctl::encode_desktop_status_rep(&mut rep, &snap) {
+                    Some(l) => {
+                        if !send_retry(q_a, rep.as_ptr(), l) {
+                            eco_note(console, b"dp: peer dead");
+                            return false;
+                        }
+                    }
+                    None => {
+                        eco_note(console, b"dp: enc");
+                        return false;
+                    }
+                }
+                return true;
+            }
+            // install = 协议资产面（svcctl 模型里 install 与 start 分离——
+            // 运行期四链拉起为后续片，本片不谎报运行位）；uninstall = 引用
+            // 归零门。两形都回 1B 状态。
+            let st = if action == svcctl::DESKTOP_ACTION_INSTALL {
+                ov.install()
+            } else {
+                ov.uninstall()
+            };
+            rep[0] = match st {
+                Ok(()) => svcctl::ST_OK,
+                Err(e) => e,
+            };
+        }
+        _ => {
+            rep[0] = svcctl::ST_BAD;
+        }
+    }
+    if !send_retry(q_a, rep.as_ptr(), 1) {
+        eco_note(console, b"dp: peer dead");
+        return false;
+    }
+    true
+}
+
+/// berryctl desktop 单子命令一轮（bc_run_sub 同拓扑）：spawn（argv=
+/// [desktop, action]，gift=查询端）→ 服务一帧 svcctl → 渲染行收齐并
+/// **原样转发到 console**（冒烟的串口取证面——宿主单源断言）。成功 = 收
+/// 到至少一行回执。
+fn desktop_run_sub(console: Handle, action: &[u8], data_off: u64, data_len: u64) -> bool {
+    let (q_a, q_b) = channel_pair();
+    let (out_s, out_c) = channel_pair();
+    let child = match spawn_rootfs_elf(
+        H_ROOTFS,
+        &SpawnSpec {
+            name: b"bin/berryctl",
+            data_off,
+            data_len,
+            stdout: out_c,
+            stack_pages: 16, // std 小程序（bc/ps 同档）
+            stdin_feed: Some(&[]),
+            stdin_handle: None,
+            args: &[b"desktop", action],
+            extra_gifts: &[q_b],
+            mmio_vmo: None,
+            mmio_va: 0,
+            intent: 0,
+            force_eager: false,
+            env: &[],
+            boot_role: false,
+        },
+    ) {
+        Ok(c) => c,
+        Err(()) => {
+            if berry_handle_close(q_b) != 0
+                || berry_handle_close(q_a) != 0
+                || berry_handle_close(out_c) != 0
+                || berry_handle_close(out_s) != 0
+            {
+                trap();
+            }
+            eco_note(console, b"dp spawn");
+            return false;
+        }
+    };
+    if !desktop_serve_frame(q_a, console) {
+        let _ = child.reap();
+        if berry_handle_close(q_a) != 0
+            || berry_handle_close(out_c) != 0
+            || berry_handle_close(out_s) != 0
+        {
+            trap();
+        }
+        return false;
+    }
+    // 渲染行收齐（EOF 帽 60s）并转发（回执行 = 冒烟断言面）。
+    const DP_EOF_NS: u64 = 60 * 1_000_000_000;
+    let mut got = 0usize;
+    let mut eof = false;
+    while !eof {
+        let mut m2 = [0u8; 128];
+        let mut h2 = [0 as Handle; 4];
+        let mut nb2 = m2.len();
+        let mut nh2 = h2.len();
+        let s = berry_channel_recv(out_s, m2.as_mut_ptr(), &mut nb2, h2.as_mut_ptr(), &mut nh2);
+        if s == 0 {
+            for i in 0..nh2 {
+                let _ = berry_handle_close(h2[i]);
+            }
+            if nb2 == 0 {
+                eof = true;
+            } else {
+                let _ = send_retry(console, m2.as_ptr(), nb2);
+                got += nb2;
+            }
+            continue;
+        }
+        if s != BERRY_ERR_AGAIN {
+            trap();
+        }
+        let mut obs = 0u64;
+        if berry_object_wait_one(out_s, SIGNAL_READABLE, now() + DP_EOF_NS, &mut obs) != 0 {
+            eco_note(console, b"dp: no EOF");
+            let _ = child.reap();
+            if berry_handle_close(q_a) != 0
+                || berry_handle_close(out_c) != 0
+                || berry_handle_close(out_s) != 0
+            {
+                trap();
+            }
+            return false;
+        }
+    }
+    let _ = child.reap();
+    if berry_handle_close(q_a) != 0
+        || berry_handle_close(out_c) != 0
+        || berry_handle_close(out_s) != 0
+    {
+        trap();
+    }
+    got > 0
+}
+
+/// 轮 07 桌面插拔自验（**cpio 哨兵门控**：`etc/desktop-plug` 在卷才跑——
+/// 正常靴/冒烟零新行零漂移；测试形经 cpio_filter 注入哨兵开面）。
+/// 验收四件：无头基线 status、两轮 install/uninstall 插拔、引用归零
+/// 负例（持引用+运行槽时 uninstall 拒收）、卸载后回纯净基线。回执经
+/// berryctl 单行 stdout（正向）与 stderr（拒面）双双落到串口日志。
+fn desktop_selftest(console: Handle) {
+    if cpio_find(H_ROOTFS, b"etc/desktop-plug").is_none() {
+        return;
+    }
+    let Some((data_off, data_len)) = cpio_find(H_ROOTFS, b"bin/berryctl") else {
+        eco_note(console, b"dp noimg");
+        return;
+    };
+    // SAFETY: 自检链单线程独占（DESKTOP_OV）。
+    let ov: &mut svcctl::DesktopEnvOverlay = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
+    for round in 1..=2u8 {
+        // 基线 status（两轮开始时都应为「未装」——上轮卸载归零的延续证）。
+        // 任一子命令失败 = loud 降级行（不静默——冒烟可诊断）。
+        if !desktop_run_sub(console, b"status", data_off, data_len) {
+            eco_note(console, b"dp status");
+            return;
+        }
+        if !desktop_run_sub(console, b"install", data_off, data_len) {
+            eco_note(console, b"dp install");
+            return;
+        }
+        if !desktop_run_sub(console, b"status", data_off, data_len) {
+            eco_note(console, b"dp status2");
+            return;
+        }
+        if round == 2 {
+            // 引用归零负例：协议侧持一运行槽 + 一活引用 → uninstall 必拒
+            //（ST_IN_USE=6；berryctl 打「desktop: uninstall refused st=6」
+            // 到 stderr 并退 1——串口可断言的负例回执）。
+            let _ = ov.start_slot(0);
+            let _ = ov.acquire_ref();
+        }
+        // uninstall（round1 = 归零放行；round2 = 拒收负例）。
+        if !desktop_run_sub(console, b"uninstall", data_off, data_len) {
+            // 拒收也是回执（stderr 行已落串口）——负例成立，继续收口。
+        }
+        if round == 2 {
+            let _ = ov.release_ref();
+            ov.stop_all_slots();
+            // 拒收后归零重试：本轮收口必须成功（「引用归零才放行」的
+            // 正向兑现）。
+            if !desktop_run_sub(console, b"uninstall", data_off, data_len) {
+                return;
+            }
+        }
+    }
+}
+
 fn bc_selftest(console: Handle) {
     let Some((data_off, data_len)) = cpio_find(H_ROOTFS, b"bin/berryctl") else {
         return;

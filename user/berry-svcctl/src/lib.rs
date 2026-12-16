@@ -1,5 +1,12 @@
 //! berry-svcctl —— 可插拔桌面与服务热替换控制协议、就绪四态与 `.bui` 热重载门控纯函数库。
 //!
+//! 轮 07 落地记录（2026-12-17）：`OP_DESKTOP_PLUG`（op=7）首次接客机——
+//! svcmgr serve（状态机真值源 [`DesktopEnvOverlay`]）+ berryctl `desktop
+//! <status|install|uninstall>` 客户端（单行回执）；status 应答帧
+//! [`encode_desktop_status_rep`]（6B 四元组）。运行期四链拉起（guifbd→
+//! inputd→wmd→launcher 的通道拓扑重建）与 install 中途失败整组回退为
+//! 后续片（本轮 install = svcctl 模型的资产面，运行位图不谎报）。
+//!
 //! 遵循十维整顿硬裁决 #3 与 #5：
 //! - **独立协议**：不挤占已冻结 256B/18 槽的 `berry-psproto` v1，以 [`SVCCTL_MAGIC`]（`0x53`）
 //!   定界服务控制面与 `desktop-env` 插拔控制面；
@@ -342,6 +349,56 @@ impl DesktopEnvOverlay {
         self.mounted_assets = 0;
         Ok(())
     }
+
+    /// 只读快照（轮 07 客机接入：`desktop status` 应答的真值源——
+    /// installed / 运行位图 / 活跃引用 / 挂载资产四元组）。
+    pub fn snapshot(&self) -> DesktopEnvStatus {
+        DesktopEnvStatus {
+            installed: self.installed,
+            running_mask: self.running_mask,
+            active_refs: self.active_refs,
+            mounted_assets: self.mounted_assets,
+        }
+    }
+}
+
+/// `desktop status` 的四元组真值（ [`DesktopEnvOverlay::snapshot`] 产）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopEnvStatus {
+    pub installed: bool,
+    pub running_mask: u8,
+    pub active_refs: u16,
+    pub mounted_assets: u8,
+}
+
+/// `OP_DESKTOP_PLUG action=STATUS` 的数据应答帧（6B）：
+/// `[st=ST_OK][installed 0/1][running_mask][refs_lo][refs_hi][assets]`。
+/// 错误面 = 单字节 `[st]`（install/uninstall 的 1B 约定同形）。
+pub const DESKTOP_STATUS_REP_LEN: usize = 6;
+
+pub fn encode_desktop_status_rep(out: &mut [u8], s: &DesktopEnvStatus) -> Option<usize> {
+    if out.len() < DESKTOP_STATUS_REP_LEN {
+        return None;
+    }
+    out[0] = ST_OK;
+    out[1] = u8::from(s.installed);
+    out[2] = s.running_mask;
+    out[3] = (s.active_refs & 0xff) as u8;
+    out[4] = (s.active_refs >> 8) as u8;
+    out[5] = s.mounted_assets;
+    Some(DESKTOP_STATUS_REP_LEN)
+}
+
+pub fn parse_desktop_status_rep(buf: &[u8]) -> Option<DesktopEnvStatus> {
+    if buf.len() != DESKTOP_STATUS_REP_LEN || buf[0] != ST_OK || buf[1] > 1 {
+        return None;
+    }
+    Some(DesktopEnvStatus {
+        installed: buf[1] != 0,
+        running_mask: buf[2],
+        active_refs: u16::from_le_bytes([buf[3], buf[4]]),
+        mounted_assets: buf[5],
+    })
 }
 
 // ---- 分层热重载与沙箱硬防线兼容门控（硬裁决 #5：支柱 6 vs 9-10） ----
@@ -657,6 +714,36 @@ mod tests {
         assert_eq!(overlay.release_ref(), Ok(0));
         overlay.uninstall().unwrap();
         assert!(overlay.is_pure_headless());
+    }
+
+    #[test]
+    fn desktop_status_wire_roundtrip_and_rejects() {
+        let ov = DesktopEnvOverlay::new_headless();
+        let mut buf = [0u8; DESKTOP_STATUS_REP_LEN];
+        let n = encode_desktop_status_rep(&mut buf, &ov.snapshot()).unwrap();
+        assert_eq!(n, DESKTOP_STATUS_REP_LEN);
+        let back = parse_desktop_status_rep(&buf).unwrap();
+        assert_eq!(back, DesktopEnvStatus {
+            installed: false, running_mask: 0, active_refs: 0, mounted_assets: 0,
+        });
+        let mut ov = DesktopEnvOverlay::new_headless();
+        ov.install().unwrap();
+        ov.start_slot(3).unwrap();
+        ov.start_slot(0).unwrap();
+        ov.acquire_ref().unwrap();
+        ov.acquire_ref().unwrap();
+        encode_desktop_status_rep(&mut buf, &ov.snapshot()).unwrap();
+        let back = parse_desktop_status_rep(&buf).unwrap();
+        assert_eq!(back, DesktopEnvStatus {
+            installed: true, running_mask: 0b1001, active_refs: 2, mounted_assets: 3,
+        });
+        assert_eq!(parse_desktop_status_rep(&buf[..5]), None);
+        let mut bad = buf;
+        bad[0] = ST_IN_USE;
+        assert_eq!(parse_desktop_status_rep(&bad), None);
+        let mut bad = buf;
+        bad[1] = 2;
+        assert_eq!(parse_desktop_status_rep(&bad), None);
     }
 
     #[test]
