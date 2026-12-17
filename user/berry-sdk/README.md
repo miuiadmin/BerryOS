@@ -11,3 +11,7 @@ BerryOS 官方应用开发套件（L4 门面层）：将 `crt0` 锚点、安全�
   - `Storage::available()` 检查应用的 `[VMO, fs, …]` 交付布局。首槽必须是非空、可读的 VMO，次槽非零。`$appdata` 首槽为每次启动新建的 4096 B 全零 VMO（仅 `READ | TRANSFER`），不是启动镜像；仅获准使用主端点的应用收到只读 rootfs VMO。无文件授权的 GUI 即使交付了 WM 占位别名也返回 `false`，有效路径的读写及查询返回 `NotGranted`，不发送文件 RPC。每笔操作重新判别，分片读只判一次。它不认证对端身份、不发授权，也不适用于启动器的专用 `[wm, fs, …]` 布局。
 - `AppWindow`: 托管 `berry-appwin` 建窗、安全区（`safe_insets`）、系统栏墨色与 `UiMain` 接入；
 - `ui`：再导出 `berry_ui::sdk` 冻结公开 API。`tools/mkbui.py` 离线校验 BUI1 视图数据，`berryctl caps/forms` 查询能力与形态。离线校验与调试路由不表示应用已在线重载视图。
+
+## Tablet window migration contract
+
+`WindowStateMigration` consumes a strict, paired `WM_EVT_CONFIGURE` (logical `vp`) and `WM_EVT_DISPLAY_METRICS` frame. The host contract test `window_metrics_migration` performs encode→parse before applying each pair, enforces monotonically increasing serials and matching window IDs, and preserves selected/focus/filter/pager identity while clamping only the scroll projection. It covers 599→600→840 and portrait→landscape→portrait, duplicate/out-of-order frames, malformed frames, and rejected density. This is an SDK/host projection contract only: it does not drive launcher runtime re-layout, reuse old NodeIds, or claim a physical tablet product.
