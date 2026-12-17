@@ -170,11 +170,13 @@ dependencies = [
  "berry-polface",
  "berry-reapface",
  "berry-rootface",
+ "berry-rspproto",
  "berry-safeck",
  "berry-sched",
  "berry-susface",
  "berry-svcctl",
  "berry-telface",
+ "berry-trapface",
  "berry-vdsoface",
  "berry-vmoledger",
  "berry-vslotface",
@@ -245,6 +247,10 @@ version = "0.2.1-beta.12"
 [[package]]
 name = "berry-rootface"
 version = "0.2.1-beta.12"
+
+[[package]]
+name = "berry-rspproto"
+version = "0.2.0"
 
 [[package]]
 name = "berry-safeck"
