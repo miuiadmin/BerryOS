@@ -531,6 +531,30 @@ impl SemSnapshot {
     }
 }
 
+/// 语义全树回执（轮 12「客机全树在线 API」读树首片）：与 SEMFRAME/
+/// SEMTARGET **同一次 dump、同一份快照、同一呈现帧**——对快照全部有效
+/// 条目逐条打 `launcher: SEMTREE <i> <hex104>`（i=条目序号 0 起），末行打
+/// `launcher: SEMTREE end n=<entries>` 作帧界（宿主防与下一帧串接；n=
+/// bytes/A11Y_REGION_LEN 有效条目数）。条目量受 A11Y_MAX=40 钳制（正常
+/// 桌面 34 条），只在 smoke 门内打印——常态（无 GUI8.SMK 哨兵）本函数
+/// 不可达：零采样零打印，普通路径零额外动作。名与 SEMFRAME/SEMTARGET
+/// 互非子串。
+#[inline(never)]
+fn smoke_semantic_tree(snap: &SemSnapshot, presented: u64) {
+    let alphabet = b"0123456789abcdef";
+    for (i, record) in snap.wire[..snap.bytes].chunks_exact(A11Y_REGION_LEN).enumerate() {
+        let mut hex = [0; 2 * A11Y_REGION_LEN];
+        for (pair, byte) in hex.chunks_exact_mut(2).zip(record) {
+            pair[0] = alphabet[(byte >> 4) as usize];
+            pair[1] = alphabet[(byte & 15) as usize];
+        }
+        if let Ok(text) = core::str::from_utf8(&hex) {
+            elog!("launcher: SEMTREE {i} {text}");
+        }
+    }
+    elog!("launcher: SEMTREE end n={} p={presented}", snap.entries());
+}
+
 #[inline(never)]
 fn smoke_semantic_frame(snap: &SemSnapshot, presented: u64) {
     let mut anchor = None;
@@ -937,10 +961,13 @@ impl appshell::pump::HostHooks for LoopHost {
                 // （无哨兵）上面的门已短路，此处零额外动作。
                 if let Some(snap) = SemSnapshot::dump(ui) {
                     smoke_semantic_frame(&snap, presented);
-                    // 语义点击目标（#107）：Done 态样本 = 点击前末帧（click
-                    // ready 在同一迭代的 on_frame 才打——本回执之后、注入
-                    // 之前不再有采样）。
+                    // 轮 12 读树首片：Done 态样本（点击前末帧）全树回执——
+                    // 同一次 dump、同一份快照、同一呈现帧。
                     if matches!(self.st, Selftest::Done) {
+                        smoke_semantic_tree(&snap, presented);
+                        // 语义点击目标（#107）：Done 态样本 = 点击前末帧（click
+                        // ready 在同一迭代的 on_frame 才打——本回执之后、注入
+                        // 之前不再有采样）。
                         smoke_semantic_target(ui, &self.desktop, &snap, presented);
                     }
                 }

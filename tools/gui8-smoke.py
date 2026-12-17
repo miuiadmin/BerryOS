@@ -158,6 +158,23 @@ RE_SEMFRAME = re.compile(re.escape(MARK_SEMFRAME) + r" ([1-9][0-9]{0,19}) ([0-9a
 SEMTARGET_TOKEN = "SEMTARGET"
 MARK_SEMTARGET = f"launcher: {SEMTARGET_TOKEN}"
 RE_SEMTARGET = re.compile(re.escape(MARK_SEMTARGET) + r" ([1-9][0-9]{0,19}) ([0-9a-f]{104})\r?\n")
+# —— 语义全树回执（轮 12「客机全树在线 API」读树首片）——
+# 客机在哨兵门内、Done 态样本（点击前末帧，与末条 SEMFRAME/SEMTARGET 同拍
+# 同一次 a11y dump）对快照**全部**有效条目逐条打 `launcher: SEMTREE <i>
+# <hex104>`，末行 `launcher: SEMTREE end n=<entries> p=<帧号>` 作帧界。宿主
+# 验：end 恰一、n 与条目行数一致、n 在 [30,40] 地板/帽内（桌面实需 34）、
+# 每条 hex 解码为合法 P0（node 全树唯一、几何在屏内、label ≤32 且 UTF-8）、
+# 至少一条含 Activate 且可见（「选节点」面的存在性）、SEMTARGET 的记录必
+# 须恰为集合中某一条（同帧同树一致性）。与 SEMFRAME/SEMTARGET 互非子串。
+SEMTREE_TOKEN = "SEMTREE"
+MARK_SEMTREE = f"launcher: {SEMTREE_TOKEN}"
+RE_SEMTREE = re.compile(re.escape(MARK_SEMTREE) + r" ([0-9]+) ([0-9a-f]{104})\r?\n")
+RE_SEMTREE_END = re.compile(
+    re.escape(MARK_SEMTREE) + r" end n=([0-9]+) p=([1-9][0-9]{0,19})\r?\n"
+)
+# 全树条目数地板/帽：正常桌面 a11y 实需 34（berry-ui A11Y_MAX=40 注记）。
+# 地板 30 容形差、帽 40 = A11Y_MAX；超出即快照或断言面漂移。
+SEMTREE_MIN, SEMTREE_MAX = 30, 40
 # P0 记录 52B 布局（berry-ui sem::A11yRegion：node/parent u32 + x/y/w/h u16 +
 # role/actions/state/label_len u8 + label[32]；RE_SEMFRAME 的验码同式）。
 P0_FMT = "<IIHHHHBBBB32s"
@@ -1326,6 +1343,94 @@ def verify_semantic_target(
     }
 
 
+def verify_semantic_tree(text: str, w: int, h: int, sem_seqs: list[int],
+                         target_record: bytes | None = None,
+                         log_path: Path | None = None) -> int:
+    """语义全树回执（SEMTREE）验收：轮 12 读树首片。
+
+    click ready 前恰一组条目行 + 恰一行 end 帧界；就绪后任何 `SEMTREE`
+    （含残片/坏 hex/无行尾）即 FAIL。每条 hex 解码为 52B P0 记录并独立
+    核对：node_id 全树唯一且非零不与父重合、几何 (x+w, y+h) 在靴形屏内、
+    label_len ≤ 32 且尾部零、label 为 UTF-8；至少一条 actions 含 Activate
+    且 state 可见（「选节点」面存在性）；end 帧号 == 末条 SEMFRAME 的帧
+    号（客机同拍同源，即点击前末帧）；n 与条目行数一致且在 [30,40] 地
+    板/帽内。若给出 target_record（SEMTARGET 解码后的 52B），须恰为集合
+    中某一条——同帧同树一致性。返回 n（条目数）。
+    """
+    ready = text.find(MARK_CLICK_READY)
+    if ready < 0:
+        raise SmokeError("semantic tree: missing click-ready boundary", log_path)
+    if text.find(SEMTREE_TOKEN, ready) >= 0:
+        raise SmokeError("semantic tree: SEMTREE receipt emitted after click ready", log_path)
+    # 条目行与 end 行共用裸名计数（先查裸名再解码，防残片逃逸）。
+    count = text.count(SEMTREE_TOKEN, 0, ready)
+    marks = RE_SEMTREE.findall(text, 0, ready)
+    ends = RE_SEMTREE_END.findall(text, 0, ready)
+    if len(ends) != 1:
+        raise SmokeError(
+            f"semantic tree: expected exactly one end boundary, got {len(ends)}", log_path
+        )
+    n, frame = int(ends[0][0]), int(ends[0][1])
+    # end 行本身带序号槽「end」不是十进制数——RE_SEMTREE 不匹配 end 行。
+    if len(marks) != n:
+        raise SmokeError(
+            f"semantic tree: end n={n} != 实际条目行数 {len(marks)}", log_path
+        )
+    if count != n + 1:
+        raise SmokeError(
+            f"semantic tree: 裸名计数 {count} != 条目+end {n + 1}（残片/坏行）",
+            log_path,
+        )
+    if not (SEMTREE_MIN <= n <= SEMTREE_MAX):
+        raise SmokeError(
+            f"semantic tree: n={n} 不在 [{SEMTREE_MIN},{SEMTREE_MAX}] 地板/帽内（实际行数 {len(marks)}）",
+            log_path,
+        )
+    if not sem_seqs or frame != sem_seqs[-1]:
+        last = sem_seqs[-1] if sem_seqs else None
+        raise SmokeError(
+            f"semantic tree: end 帧号 {frame} != 点击前末帧（末条 SEMFRAME 的帧号 {last}）",
+            log_path,
+        )
+    nodes, records = set(), []
+    activate_visible = False
+    for i, (idx, payload) in enumerate(marks):
+        if int(idx) != i:
+            raise SmokeError(
+                f"semantic tree: 条目序号 {idx} != 期望 {i}（缺行/乱序）", log_path
+            )
+        record = bytes.fromhex(payload)
+        node, parent, x, y, rw, rh, role, actions, state, label_len, label32 = struct.unpack(
+            P0_FMT, record
+        )
+        if node == 0 or node == parent:
+            raise SmokeError(f"semantic tree: 条目 {i} 节点锚非法", log_path)
+        if node in nodes:
+            raise SmokeError(f"semantic tree: node {node} 在条目 {i} 重复", log_path)
+        nodes.add(node)
+        if not rw or not rh:
+            raise SmokeError(f"semantic tree: 条目 {i} 零尺寸", log_path)
+        if x + rw > w or y + rh > h:
+            raise SmokeError(
+                f"semantic tree: 条目 {i} 矩形 ({x},{y},{rw}x{rh}) 出屏 {w}x{h}",
+                log_path,
+            )
+        if label_len > 32 or any(label32[label_len:]):
+            raise SmokeError(f"semantic tree: 条目 {i} 标签形态坏", log_path)
+        try:
+            label32[:label_len].decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise SmokeError(f"semantic tree: 条目 {i} 标签非 UTF-8: {e}", log_path) from e
+        if actions & A11Y_ACTION_ACTIVATE and state & A11Y_STATE_VISIBLE:
+            activate_visible = True
+        records.append(record)
+    if not activate_visible:
+        raise SmokeError("semantic tree: 无任何含 Activate 且可见的条目（选节点面缺席）", log_path)
+    if target_record is not None and target_record not in records:
+        raise SmokeError("semantic tree: SEMTARGET 记录不在全树集合中（同帧同树不一致）", log_path)
+    return n
+
+
 def _semantic_tap_files(run_dir: Path, target: dict, w: int, h: int, port: int) -> tuple[Path, Path]:
     """临时显式 run 目录四件套（meta.json / vnc.port / 有界 P0 / 完整期望）。
 
@@ -2385,6 +2490,14 @@ def run_dual_boot(args) -> int:
                 f"{sem_target['y'] + sem_target['h'] // 2})，"
                 f"label {sem_target['label']!r}）"
             )
+        if args.semantic_frames:
+            # 轮 12 读树首片：全树回执（就绪窗口 + 同帧同树一致性）。
+            tree_n = verify_semantic_tree(
+                boot_a.log.text, w, h, seqs,
+                sem_target["record"] if sem_target else None,
+                boot_a.log_path,
+            )
+            log(f"boot A: SEMTREE 全树就绪 n={tree_n}（含 SEMTARGET 同帧一致性）")
 
         boot_a.qmp_connect()
         # 点开前的基线帧（看屏幕的参照）；尺寸要对上串口几何，对不上就是截屏面不对，fail closed。
@@ -2454,8 +2567,16 @@ def run_dual_boot(args) -> int:
             # 终态重验（停机后读完全量串口）：恰一条、点击前末帧、晚到零
             # ——点击/返回/停机期间才到的任何 SEMTARGET 数据一律拒绝。
             full_seqs = verify_presented_semantics(watcher_a.text)
-            verify_semantic_target(watcher_a.text, w, h, full_seqs, log_path_a)
+            full_target = verify_semantic_target(watcher_a.text, w, h, full_seqs, log_path_a)
+            full_n = verify_semantic_tree(
+                watcher_a.text, w, h, full_seqs, full_target["record"], log_path_a
+            )
+            if full_n != tree_n:
+                raise SmokeError(
+                    f"boot A: SEMTREE 终态 n={full_n} != 就绪 n={tree_n}", log_path_a
+                )
             log("boot A: SEMTARGET 终态 ok（恰一条、点击前末帧、晚到零）")
+            log(f"boot A: SEMTREE 终态 ok（n={full_n}，晚到零，同帧同树一致）")
         verify_vector_text("A", watcher_a.text, log_path_a)
         log(
             "boot A: 精确计数 CLICK×1 LAYOUTW×1 LAYOUT×0；"
@@ -3195,6 +3316,104 @@ def self_test(args) -> int:
             "self-test: SEMTARGET ok（正例/CRLF；缺席、重复、截断、帧号、角色、"
             "Activate/可见/禁用、几何、出屏、零宽、节点、UTF-8、标签形态、晚到、"
             "缺边界各红在点上）"
+        )
+
+        # 0b2) 语义全树（SEMTREE，轮 12 读树首片）：正例 + 独立核对负样本。
+        #      构造 34 条合法 P0（帧号 8 = 末条 SEMFRAME）：1 条可激活按钮
+        #      （含 SEMTARGET 记录本体）、33 条静默格。
+        def tree_entry(i: int, node: int, label: bytes, *, x: int = 0, y: int = 0,
+                       w: int = 100, h: int = 20, role: int = 2, actions: int = 0,
+                       state: int = 1, parent: int = 40) -> str:
+            record = struct.pack(
+                P0_FMT, node, parent, x, y, w, h, role, actions, state,
+                len(label), label + b"\x00" * (32 - len(label)),
+            )
+            return f"launcher: SEMTREE {i} {record.hex()}"
+
+        def tree_sample(tree_lines, end_n=34, end_p=8):
+            return "\n".join([
+                *semantic_lines, *tree_lines,
+                f"launcher: SEMTREE end n={end_n} p={end_p}",
+                MARK_CLICK_READY, "",
+            ])
+
+        tree_lines = [tree_entry(i, 100 + i, f"格{i}".encode()) for i in range(33)]
+        # 末条 = 目标本体（node 7 与 good_target 同记录——含 Activate+可见）。
+        tree_lines.append(
+            f"launcher: SEMTREE 33 {good_target.split()[-1]}"
+        )
+        # 出帽负例：40 条静默 + 目标 = 41 行真超 A11Y_MAX。
+        over_lines = [tree_entry(i, 200 + i, f"帽{i}".encode()) for i in range(40)]
+        over_lines.append(f"launcher: SEMTREE 40 {good_target.split()[-1]}")
+        tree_full = tree_sample(tree_lines)
+        n = verify_semantic_tree(tree_full, 800, 600, [1, 3, 6, 8])
+        if n != 34:
+            raise SmokeError(f"semantic tree: 正例 n={n} != 34")
+        rec = verify_semantic_tree(
+            tree_full, 800, 600, [1, 3, 6, 8], bytes.fromhex(good_target.split()[-1])
+        )
+        if rec != 34:
+            raise SmokeError("semantic tree: 同帧同树一致性正例异常")
+        if verify_semantic_tree(
+            "AAAA" + tree_full.replace("\n", "\r\n"), 800, 600, [1, 3, 6, 8]
+        ) != 34:
+            raise SmokeError("semantic tree: noisy serial / CRLF 解码漂移")
+        # 负样本（仿 SEMTARGET 自检手法——删行/n 漂移/重复节点/目标不在集合/晚到）。
+        for name, text, reason in (
+            ("缺席", tree_sample(tree_lines[:33]), "实际条目行数 33"),
+            ("n 与行数不符", tree_sample(tree_lines, end_n=33), "实际条目行数 34"),
+            ("end 重复", tree_full.replace(MARK_CLICK_READY, f"launcher: SEMTREE end n=34 p=8\n{MARK_CLICK_READY}"), "exactly one end"),
+            ("帧号非末帧", tree_sample(tree_lines, end_p=7), "点击前末帧"),
+            ("出帽", tree_sample(over_lines, end_n=41), "地板/帽"),
+            ("无 Activate", tree_sample(
+                [tree_entry(i, 100 + i, f"格{i}".encode(), actions=0, state=1)
+                 for i in range(33)] + [tree_entry(33, 7, demo_label, actions=0)]), "Activate"),
+        ):
+            _red(
+                f"semantic tree {name}",
+                lambda text=text: verify_semantic_tree(text, 800, 600, [1, 3, 6, 8]),
+                reason,
+            )
+        dup = tree_lines[:]
+        dup[5] = tree_entry(5, 100, "格0".encode())  # node 100 与条目 0 重复
+        _red(
+            "semantic tree 重复 node",
+            lambda: verify_semantic_tree(tree_sample(dup), 800, 600, [1, 3, 6, 8]),
+            "重复",
+        )
+        out = tree_lines[:]
+        out[33] = tree_entry(33, 777, "格33".encode(), role=1, actions=2)  # 目标不在集合（仍含 Activate+可见）
+        _red(
+            "semantic tree 目标不在集合",
+            lambda: verify_semantic_tree(
+                tree_sample(out), 800, 600, [1, 3, 6, 8],
+                bytes.fromhex(good_target.split()[-1]),
+            ),
+            "不在全树集合",
+        )
+        for name, late in (
+            ("晚到完整", tree_entry(0, 999, "晚".encode()) + "\n"),
+            ("晚到残片", MARK_SEMTREE),
+            ("晚到裸名", "SEMTREE"),
+        ):
+            _red(
+                f"semantic tree {name}",
+                lambda late=late: verify_semantic_tree(
+                    tree_full + late, 800, 600, [1, 3, 6, 8]
+                ),
+                "after click ready",
+            )
+        _red(
+            "semantic tree 截断行",
+            lambda: verify_semantic_tree(
+                tree_sample([*tree_lines[:-1], tree_lines[-1][:-2]]),
+                800, 600, [1, 3, 6, 8],
+            ),
+            "实际条目行数 33",
+        )
+        log(
+            "self-test: SEMTREE ok（正例/CRLF/n=34；缺席、n 漂移、end 重复、帧号、"
+            "出帽、无 Activate、重复 node、目标不在集合、晚到、截断各红在点上）"
         )
         # 0c) 语义点击注入（--semantic-tap-cli）：极小假 CLI（真子进程、罐头
         #     响应）+ 假 QMP（query-vnc 端口发现）——调用形、临时四件套、结构

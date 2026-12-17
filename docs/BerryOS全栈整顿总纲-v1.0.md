@@ -52,7 +52,7 @@
 | 09 断点到客机调试 | P2 | kgdb-stub/debugserver 接 trapface 停止帧与 berry-rspproto；`tools/smoke-debug.py` 验断点/单步/继续/断连恢复/生产入口缺席 | trapface/、kernel/、user/berry-rspproto/（首片：`tools/smoke-debug.py` 同核验缺键静默、UART0 断点/单步/继续、半包断连恢复、生产 `noktest` 即使带键也无入口。仅 ktest + `debug-stub` 文件值 `1`；行协议为 hex(从 0 递增的 u8 序号 ‖ RSP 请求帧或应答载荷 ‖ 大端 CRC16/CCITT-FALSE)。请求 `Z0,1004,4`、`z0,1004,4`、`?`、`s`、`c`、`D`；回 `DEBUG reply ` 前缀及封装的 OK、104B DSTP 或 W03，坏帧回 `DEBUG rejected` 且不推进。仅两步内建解释目标，停止帧为模型值，非通用 GDB 服务、真实 CPU 单步或寄存器/内存读写） |
 | 10 骁龙实机逐级取证 | P2 | 首个 Vendor HAL 先过 release_lock+board_check；`tools/check-board-evidence.py` 核实机串口、恢复与外设记录；L1→L2 按证据晋级 | soc/、boards/、drivers/、products/ |
 | 11 发布与下载闭环 | P1 | 同 SHA 主线四作业通过设为打标前置；attach 仅写草稿、四族摘要一致后公开；发布事件刷新 Pages 并回读版本 | .github/workflows/、tools/（`ver_inventory.py --expect-beta-tag TAG --require-mainline-jobs` 打标前查主线，attach 复查并按草稿 ID 补缺、回验 16 件；维护者公开预发布后由主线刷新 Pages，回读 release.json 与首页摘要。旧标签不回写，流程见 CONTRIBUTING.md） |
-| 12 语义闭环（AI 全自动） | P1 | 客机全树在线 API + 动作面扩列 + 帧级验证；AI 代理可「读树→选节点→执行→验证」 | tools/berry/、user/berry-ui/、gui 链 |
+| 12 语义闭环（AI 全自动） | P1 | 客机全树在线 API + 动作面扩列 + 帧级验证；AI 代理可「读树→选节点→执行→验证」 | tools/berry/、user/berry-ui/、gui 链（首片：launcher 在哨兵门内 Done 态样本与 SEMFRAME/SEMTARGET 同一次 dump、同一呈现帧追加**全树**回执——`launcher: SEMTREE <i> <hex104>` 逐条 + `SEMTREE end n=<条目> p=<帧号>` 帧界；gui8-smoke `--semantic-frames` 腿增 SEMTREE 面：end 恰一、n 与行数一致且 ∈[30,40]、逐条 P0 解码（node 唯一/几何在屏/label UTF-8）、至少一条 Activate+可见、SEMTARGET 记录恰在集合中（同帧同树一致性）；自检 10 腿反例（缺席/n 漂移/end 重复/帧号/出帽/无 Activate/重复 node/目标不在集合/晚到/截断）全红在点上；常态（无哨兵）零打印零漂移。动作面扩列与帧级执行验证闭环为后续片） |
 
 ## §4 文档治理
 
