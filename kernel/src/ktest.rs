@@ -315,6 +315,12 @@ pub fn run(efi_boot: bool) {
     test_wave0_hardening();
     // Wave 2AI：PI 侧路置位/清位并入 misfit 账本单源。
     test_pi_misfit_ledger();
+    if let Some(key) = berry_hal_aarch64::fwcfg::find_file("opt/berry/debug-stub") {
+        let mut gate = [0];
+        if key.size == 1 && berry_hal_aarch64::fwcfg::read_to(&key, &mut gate) && gate == *b"1" {
+            debug_stub::serve();
+        }
+    }
     if berry_hal_aarch64::fwcfg::find_file("opt/berry/reload-selftest").is_some() {
         test_reload_policy();
     }
@@ -25258,3 +25264,6 @@ fn test_reload_policy() {
     }
     berry_hal_aarch64::uart_puts(b"RELOAD ok bui auth overlay stop restart\n");
 }
+
+#[path = "debug_stub.rs"]
+mod debug_stub;

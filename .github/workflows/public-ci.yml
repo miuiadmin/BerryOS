@@ -99,6 +99,9 @@ jobs:
       - name: ARM64 reload policy selftest (gate absent and present)
         run: python3 -B tools/smoke-reload-selftest.py --output out/logs/reload
 
+      - name: ARM64 serial debug probe and disconnect recovery
+        run: python3 -B tools/smoke-debug.py --output out/logs/debug-stub
+
       - name: ARM64 form assembly and heap-peak invariant
         run: |
           just build-user-watch

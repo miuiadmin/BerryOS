@@ -49,7 +49,7 @@
 | 06 手表与平板成品化 | P1 | 独立 watch-shell（预算内）与 tablet 装配（宽窄切换保状态）；`tools/smoke-forms.py` 验堆峰值与熄屏唤醒 | products/、profiles/、user/ |
 | 07 桌面可逆装卸 | P1 | DesktopEnvOverlay 接入客机；`tools/product-e2e.py` 验无头启动、插拔两轮、引用归零、失败回退 | user/berry-svcctl/、user/bins/svcmgr/（首片已落：OP_DESKTOP_PLUG 客机 serve + berryctl desktop 客户端 + 状态机真值面；两轮插拔/引用归零负例的靴级机检=smoke-desktop-plug.py 驱动件〔宿主慢靴环境待定〕；运行期四链拉起与失败整组回退=后续片） |
 | 08 数据热更与服务重启 | P1 | 客机视图换代 + 服务受控重启两条独立验收链；`tools/smoke-reload.py` 验新帧、旧状态恢复、权限不增、生产拒入 | user/berry-svcctl/、user/bins/svcmgr/、tools/berry/（首片：`tools/smoke-reload-selftest.py` 双靴验 `reload-selftest` 缺席静默、在位只读自检 BUI 校验、授权路由、桌面局部状态机及 Stop/Restart 编解码；不触发服务操作，不代表已实现生产文件监听、运行时 BUI 双树或 `.bap` 原地换载） |
-| 09 断点到客机调试 | P2 | kgdb-stub/debugserver 接 trapface 停止帧与 berry-rspproto；`tools/smoke-debug.py` 验断点/单步/继续/断连恢复/生产入口缺席 | trapface/、kernel/、user/berry-rspproto/ |
+| 09 断点到客机调试 | P2 | kgdb-stub/debugserver 接 trapface 停止帧与 berry-rspproto；`tools/smoke-debug.py` 验断点/单步/继续/断连恢复/生产入口缺席 | trapface/、kernel/、user/berry-rspproto/（首片：`tools/smoke-debug.py` 同核验缺键静默、UART0 断点/单步/继续、半包断连恢复、生产 `noktest` 即使带键也无入口。仅 ktest + `debug-stub` 文件值 `1`；行协议为 hex(从 0 递增的 u8 序号 ‖ RSP 请求帧或应答载荷 ‖ 大端 CRC16/CCITT-FALSE)。请求 `Z0,1004,4`、`z0,1004,4`、`?`、`s`、`c`、`D`；回 `DEBUG reply ` 前缀及封装的 OK、104B DSTP 或 W03，坏帧回 `DEBUG rejected` 且不推进。仅两步内建解释目标，停止帧为模型值，非通用 GDB 服务、真实 CPU 单步或寄存器/内存读写） |
 | 10 骁龙实机逐级取证 | P2 | 首个 Vendor HAL 先过 release_lock+board_check；`tools/check-board-evidence.py` 核实机串口、恢复与外设记录；L1→L2 按证据晋级 | soc/、boards/、drivers/、products/ |
 | 11 发布与下载闭环 | P1 | 同 SHA 主线四作业通过设为打标前置；attach 仅写草稿、四族摘要一致后公开；发布事件刷新 Pages 并回读版本 | .github/workflows/、tools/ |
 | 12 语义闭环（AI 全自动） | P1 | 客机全树在线 API + 动作面扩列 + 帧级验证；AI 代理可「读树→选节点→执行→验证」 | tools/berry/、user/berry-ui/、gui 链 |
