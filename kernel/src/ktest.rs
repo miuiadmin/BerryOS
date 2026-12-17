@@ -315,6 +315,9 @@ pub fn run(efi_boot: bool) {
     test_wave0_hardening();
     // Wave 2AI：PI 侧路置位/清位并入 misfit 账本单源。
     test_pi_misfit_ledger();
+    if berry_hal_aarch64::fwcfg::find_file("opt/berry/reload-selftest").is_some() {
+        test_reload_policy();
+    }
     berry_hal_aarch64::uart_puts(b"ktest done\n");
     crate::splash::step(8);
     // 开机事件环里程碑 KTEST_SELFTEST（契约 §6.1：ktest 形才有，`ktest done`；
@@ -25201,4 +25204,57 @@ fn test_wave0_hardening() {
         let _ = bootstrap_table().close(hp);
     }
     hal::uart_puts(b"WAVE0 ok\n");
+}
+
+/// 轮 08：只在栈上演算，不持服务句柄、不发送帧、不装载代码。
+#[inline(never)]
+fn test_reload_policy() {
+    use berry_svcctl::{
+        authorize_reload, encode_req, parse_req, validate_bui_tlv, BuildType as Build,
+        DesktopEnvOverlay, ReloadDenyReason as Deny, ReloadPayloadKind as Kind,
+        ReloadRoute::{Denied, HotReloadInPlace, WarmRestartViaSvcmgr},
+        SvcCtlReq, DESKTOP_SLOTS, OP_SVC_RESTART, OP_SVC_STOP, ST_IN_USE, ST_NOENT,
+    };
+    berry_hal_aarch64::uart_puts(b"RELOAD gate on\n");
+    let valid = core::hint::black_box(b"BUI1\x01\0\x01\0\x01\x01\0A");
+    let truncated = &valid[..valid.len() - 1];
+    assert!(validate_bui_tlv(valid));
+    assert!(!validate_bui_tlv(truncated));
+    let route = |build, debug, kind| authorize_reload(build, debug, kind, valid);
+    assert_eq!(route(Build::UserDebug, true, Kind::PureBuiTlv), HotReloadInPlace);
+    assert_eq!(route(Build::Eng, true, Kind::RustStaticElf), WarmRestartViaSvcmgr);
+    assert_eq!(route(Build::User, true, Kind::PureBuiTlv), Denied(Deny::UserBuildForbidden));
+    assert_eq!(route(Build::Eng, false, Kind::PureBuiTlv), Denied(Deny::DebuggableRequired));
+    assert_eq!(route(Build::Eng, true, Kind::DynamicSoOrJit), Denied(Deny::DynamicCodeForbidden));
+    assert_eq!(
+        authorize_reload(Build::UserDebug, true, Kind::PureBuiTlv, truncated),
+        Denied(Deny::InvalidBuiTlv)
+    );
+
+    let mut desktop = DesktopEnvOverlay::new_headless();
+    assert!(desktop.is_pure_headless());
+    assert_eq!(desktop.install(), Ok(()));
+    for i in 0..DESKTOP_SLOTS.len() {
+        assert_eq!(desktop.start_slot(i), Ok(()));
+    }
+    assert_eq!(desktop.acquire_ref(), Ok(1));
+    desktop.stop_all_slots();
+    assert_eq!(desktop.acquire_ref(), Err(ST_NOENT));
+    assert_eq!(desktop.uninstall(), Err(ST_IN_USE));
+    assert_eq!(desktop.release_ref(), Ok(0));
+    assert_eq!(desktop.uninstall(), Ok(()));
+    assert!(desktop.is_pure_headless());
+
+    let slot = DESKTOP_SLOTS[0];
+    let mut buf = [0u8; 32];
+    for (req, op) in [
+        (SvcCtlReq::Stop { slot }, OP_SVC_STOP),
+        (SvcCtlReq::Restart { slot }, OP_SVC_RESTART),
+    ] {
+        let n = encode_req(&mut buf, req).expect("reload request");
+        assert_eq!(buf[2], op);
+        assert_eq!(parse_req(&buf[..n]), Some(req));
+        assert!(parse_req(&buf[..n - 1]).is_none());
+    }
+    berry_hal_aarch64::uart_puts(b"RELOAD ok bui auth overlay stop restart\n");
 }

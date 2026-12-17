@@ -96,6 +96,9 @@ jobs:
       - name: ARM64 six-end tier distribution receipt loop
         run: python3 -B tools/smoke-tier-loop.py --output out/logs/tier-loop
 
+      - name: ARM64 reload policy selftest (gate absent and present)
+        run: python3 -B tools/smoke-reload-selftest.py --output out/logs/reload
+
       - name: ARM64 form assembly and heap-peak invariant
         run: |
           just build-user-watch
