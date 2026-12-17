@@ -1,6 +1,8 @@
 """Version inventory checks against a disposable Git history."""
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import ver_inventory
 
 
 SCRIPT = Path(__file__).with_name("ver_inventory.py").resolve()
@@ -105,6 +110,68 @@ class InventoryTest(unittest.TestCase):
                 self.assertEqual(result.returncode, rc, result.stderr)
                 if rc:
                     self.assertEqual(result.stdout, "")
+
+
+class MainlineFlagTest(unittest.TestCase):
+    """--require-mainline-jobs gates tagging on the same-SHA mainline jobs (offline)."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.git("init", "-q")
+        self.write("Cargo.toml", '[workspace.package]\nversion="0.2.1-beta.1"\n')
+        self.write("tools/abi.toml", '[platform]\nlevel=2\n')
+        self.git("add", ".")
+        self.git("-c", "user.name=Test", "-c", "user.email=fixture@example.invalid", "-c",
+                 "commit.gpgsign=false", "commit", "-qm", "fixture")
+        self.sha = self.git("rev-parse", "HEAD")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.root, text=True).strip()
+
+    def write(self, path, text):
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text, encoding="utf-8")
+
+    def run_main(self, *flags, gate):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.chdir(self.root), \
+                patch("sys.argv", ["ver_inventory.py", *flags]), \
+                patch.object(ver_inventory, "require_mainline", **gate):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                try:
+                    code = ver_inventory.main()
+                except SystemExit as exit_code:
+                    code = exit_code.code
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_flag_green_prints_report_and_summary(self):
+        rows = [{"workflow": ".github/workflows/public-ci.yml",
+                 "job": "ARM64 · build + boot smoke", "run_id": 11,
+                 "run_url": "u", "job_url": "u"}]
+        code, stdout, stderr = self.run_main(
+            "--revision", self.sha, "--require-mainline-jobs",
+            gate=dict(return_value=rows))
+        self.assertIsNone(code)
+        self.assertEqual(json.loads(stdout)["commit"], self.sha)
+        self.assertIn(f"mainline gate: all {len(rows)} mainline jobs green at {self.sha}", stderr)
+
+    def test_flag_red_exits_without_report(self):
+        code, stdout, stderr = self.run_main(
+            "--revision", self.sha, "--require-mainline-jobs",
+            gate=dict(side_effect=ValueError("mainline job 'ARM64 · build + boot smoke' in run 11 is completed/failure")))
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("version inventory: mainline job", stderr)
+
+    def test_flag_absent_stays_offline(self):
+        with patch.object(ver_inventory, "require_mainline") as gate:
+            with contextlib.chdir(self.root), \
+                    patch("sys.argv", ["ver_inventory.py"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                ver_inventory.main()
+            gate.assert_not_called()
 
 
 class ReleaseInventoryTest(unittest.TestCase):

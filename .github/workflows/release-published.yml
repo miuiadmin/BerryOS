@@ -1,0 +1,13 @@
+name: Release published
+
+# Pages 环境只接受 main。标签事件只发信号，主线自行重取并校验公开资产。
+on:
+  release:
+    types: [published]
+permissions: {}
+jobs:
+  notify:
+    if: github.repository == 'miuiadmin/BerryOS' && startsWith(github.ref, 'refs/tags/v0.')
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo 'Refresh the verified download center from main.'

@@ -22,7 +22,7 @@
 | 8 berry- 命名统一 | 基本完成：53 workspace 成员全 berry-*；例外全在规范白名单；berry-room/berry-nshfont 已退役并被守卫拦截 | Cargo.toml、tools/gui_guard.py:50 |
 | 9 应用拦截防旁路 | 三层有码（mkapp 白名单+gui_guard 裸 syscall 拒、svcmgr 验签装载、内核句柄只收紧）；默认未签名构建装载期不设防为 dev 取舍 | tools/mkapp/src/gate.rs、user/bins/svcmgr admission.rs、kernel/src/handle.rs |
 | 10 应用沙箱 | 能力沙箱有码（FsGrant::Sandbox 独立只读零页）；四棵树/零分区仅文档 | kernel/src/handle.rs、docs/存储布局与沙箱设计-v1.0.md |
-| 11 版本号管理 | 单源+对拍链成熟（root 0.2.1-beta.12/level 1）；缺公开闭环（草稿-公开-下载页刷新串联） | Cargo.toml:59、tools/ver_inventory.py、release.yml |
+| 11 版本号管理 | 单源+对拍链成熟（root 0.2.1-beta.12/level 1）；公开闭环见 §3 轮 11（草稿核验与人工公开分离） | Cargo.toml:59、tools/ver_inventory.py、release.yml |
 | 12 多平台镜像 | aarch64 四族 raw .img + 多 VM 格式导出齐；x86_64 仅实验/诊断盘；下载中心本地脚本无公网发布实证 | tools/export_vm_images.sh、tools/release_assets.py |
 
 总体画像：0.2.x beta「内核与验收体系厚、形态与真机面薄」。
@@ -51,7 +51,7 @@
 | 08 数据热更与服务重启 | P1 | 客机视图换代 + 服务受控重启两条独立验收链；`tools/smoke-reload.py` 验新帧、旧状态恢复、权限不增、生产拒入 | user/berry-svcctl/、user/bins/svcmgr/、tools/berry/（首片：`tools/smoke-reload-selftest.py` 双靴验 `reload-selftest` 缺席静默、在位只读自检 BUI 校验、授权路由、桌面局部状态机及 Stop/Restart 编解码；不触发服务操作，不代表已实现生产文件监听、运行时 BUI 双树或 `.bap` 原地换载） |
 | 09 断点到客机调试 | P2 | kgdb-stub/debugserver 接 trapface 停止帧与 berry-rspproto；`tools/smoke-debug.py` 验断点/单步/继续/断连恢复/生产入口缺席 | trapface/、kernel/、user/berry-rspproto/（首片：`tools/smoke-debug.py` 同核验缺键静默、UART0 断点/单步/继续、半包断连恢复、生产 `noktest` 即使带键也无入口。仅 ktest + `debug-stub` 文件值 `1`；行协议为 hex(从 0 递增的 u8 序号 ‖ RSP 请求帧或应答载荷 ‖ 大端 CRC16/CCITT-FALSE)。请求 `Z0,1004,4`、`z0,1004,4`、`?`、`s`、`c`、`D`；回 `DEBUG reply ` 前缀及封装的 OK、104B DSTP 或 W03，坏帧回 `DEBUG rejected` 且不推进。仅两步内建解释目标，停止帧为模型值，非通用 GDB 服务、真实 CPU 单步或寄存器/内存读写） |
 | 10 骁龙实机逐级取证 | P2 | 首个 Vendor HAL 先过 release_lock+board_check；`tools/check-board-evidence.py` 核实机串口、恢复与外设记录；L1→L2 按证据晋级 | soc/、boards/、drivers/、products/ |
-| 11 发布与下载闭环 | P1 | 同 SHA 主线四作业通过设为打标前置；attach 仅写草稿、四族摘要一致后公开；发布事件刷新 Pages 并回读版本 | .github/workflows/、tools/ |
+| 11 发布与下载闭环 | P1 | 同 SHA 主线四作业通过设为打标前置；attach 仅写草稿、四族摘要一致后公开；发布事件刷新 Pages 并回读版本 | .github/workflows/、tools/（`ver_inventory.py --expect-beta-tag TAG --require-mainline-jobs` 打标前查主线，attach 复查并按草稿 ID 补缺、回验 16 件；维护者公开预发布后由主线刷新 Pages，回读 release.json 与首页摘要。旧标签不回写，流程见 CONTRIBUTING.md） |
 | 12 语义闭环（AI 全自动） | P1 | 客机全树在线 API + 动作面扩列 + 帧级验证；AI 代理可「读树→选节点→执行→验证」 | tools/berry/、user/berry-ui/、gui 链 |
 
 ## §4 文档治理

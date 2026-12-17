@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline checks for the public Pages build. No GitHub credentials needed."""
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -7,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import build_download_site as site
+import check_download_site as pages
 from release_assets import EDITIONS, RECORD, public_names
 
 
@@ -62,6 +64,36 @@ class SiteTests(unittest.TestCase):
             self.assertEqual({p.name for p in output.iterdir()}, {'index.html', 'release.json'})
             with self.assertRaisesRegex(ValueError, 'new site directory'):
                 site.render(output)
+
+
+class ReadbackTests(unittest.TestCase):
+    url = 'https://example.org/BerryOS'
+    expected = dict(version='0.2.1-beta.12', commit='a' * 40, run_id='42')
+    html = b'<html>verified</html>'
+    digest = hashlib.sha256(html).hexdigest()
+
+    @patch.object(pages.time, 'sleep')
+    @patch.object(pages, 'fetch')
+    def test_eventual_publication(self, fetch, sleep):
+        fetch.side_effect = [TimeoutError('timeout'), b'not json', b'{}',
+                             json.dumps(self.expected).encode(), self.html]
+        pages.check(self.url, self.expected, self.digest)
+        self.assertEqual(sleep.call_count, 3)
+        paths = [call.args[0].split('?')[0] for call in fetch.call_args_list]
+        self.assertEqual(paths, [self.url + '/release.json'] * 4 + [self.url + '/'])
+
+    @patch.object(pages.time, 'sleep')
+    @patch.object(pages, 'fetch')
+    @patch('builtins.print')
+    def test_stale_deployment_fails(self, _print, fetch, sleep):
+        for field, wrong in [('version', '0.2.1-beta.11'), ('commit', 'b' * 40), ('run_id', '41')]:
+            fetch.return_value = json.dumps({**self.expected, field: wrong}).encode()
+            with self.assertRaisesRegex(ValueError, 'release mismatch'):
+                pages.check(self.url + '/', self.expected, self.digest)
+        fetch.side_effect = [json.dumps(self.expected).encode(), b'old homepage'] * 8
+        with self.assertRaisesRegex(ValueError, 'homepage digest mismatch'):
+            pages.check(self.url, self.expected, self.digest)
+        self.assertEqual(sleep.call_count, 4 * 7)
 
 
 if __name__ == '__main__':
