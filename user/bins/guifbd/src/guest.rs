@@ -596,6 +596,8 @@ struct WmFace {
     wmsub_latched: bool,
     /// 畸形/错误应答 loud 一次位（不刷屏；下拍 Table 通知再臂自愈）。
     bad_rep_loud: bool,
+    /// 最近有效 Configure/DisplayMetrics（仅可观测状态；不改变合成/输入）。
+    metrics: guifbd::WmMetricsState,
 }
 
 /// 刀6 P2 在途帧（深度 1 管线——SUBMIT 记帧、latch 拍呈现；spec §7-P2：
@@ -886,6 +888,7 @@ impl<'a> Srv<'a> {
                 await_deadline_ns: now_ns() + WM_AWAIT_CAP_NS,
                 wmsub_latched: false,
                 bad_rep_loud: false,
+                metrics: guifbd::WmMetricsState::EMPTY,
             },
             bands: [None; BAND_SLOTS],
             band_cache,
@@ -1676,7 +1679,15 @@ impl<'a> Srv<'a> {
                         self.wm.dirty = true;
                     }
                 }
-                Some(_) => {} // Back/BackAck 防御忽略
+                Some(gp::WmEvt::Configure(v)) => {
+                    let evt = gp::WmEvt::Configure(v);
+                    let _ = guifbd::apply_wm_metrics(&mut self.wm.metrics, &evt, true);
+                }
+                Some(gp::WmEvt::DisplayMetrics(v)) => {
+                    let evt = gp::WmEvt::DisplayMetrics(v);
+                    let _ = guifbd::apply_wm_metrics(&mut self.wm.metrics, &evt, true);
+                }
+                Some(_) => {} // Back/BackAck/Vis/Style 防御忽略
                 None => match gp::parse_wm_snapshot_rep(&msg[..nb]) {
                     Some(Ok(snap)) => {
                         self.wm.entries = snap.entries;

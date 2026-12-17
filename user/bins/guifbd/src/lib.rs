@@ -58,6 +58,48 @@ extern crate alloc;
 use berry_fbcon::render::PixelFormat;
 use berry_guiproto as gp;
 use berry_gpuproto as vgp;
+
+/// WM 事件接入后的最小可观测状态（不触碰合成/输入；仅记录最近有效度量）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WmMetricsState {
+    pub configure: Option<gp::WmConfigureMetrics>,
+    pub display: Option<gp::WmDisplayMetrics>,
+}
+
+impl WmMetricsState {
+    pub const EMPTY: Self = Self { configure: None, display: None };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WmMetricsApply {
+    Ignored,
+    Unsupported,
+    Updated,
+}
+
+/// 仅在已持有 WM 事件能力的会话中接纳新事件；解析层已完成严格长度/值域校验。
+/// 其他 WM 事件保持原有静默路径，Configure/DisplayMetrics 只更新可观测快照，
+/// 不伪造物理唤醒、不改变合成与输入路由。
+pub fn apply_wm_metrics(
+    state: &mut WmMetricsState,
+    event: &gp::WmEvt,
+    has_capability: bool,
+) -> WmMetricsApply {
+    let next = match event {
+        gp::WmEvt::Configure(v) => {
+            if !has_capability { return WmMetricsApply::Unsupported; }
+            state.configure = Some(*v);
+            true
+        }
+        gp::WmEvt::DisplayMetrics(v) => {
+            if !has_capability { return WmMetricsApply::Unsupported; }
+            state.display = Some(*v);
+            true
+        }
+        _ => false,
+    };
+    if next { WmMetricsApply::Updated } else { WmMetricsApply::Ignored }
+}
 use berry_virtio as vio;
 
 pub mod bootface;
@@ -3578,6 +3620,20 @@ mod tests {
         under_cov_set(&mut cov, 999);
         under_cov_clear(&mut cov, 999);
         assert!(under_cov_full(&cov, 160));
+    }
+
+    #[test]
+    fn wm_metrics_helper_updates_only_capability_gated_events() {
+        let c = gp::WmConfigureMetrics { window_id: 7, width_vp: 800, height_vp: 1280, safe_top: 1, safe_bottom: 2, safe_left: 3, safe_right: 4, safe_ime: 5, src_bits: 1 };
+        let d = gp::WmDisplayMetrics { shell_kind: 2, density_q8: 512, input_caps: 3 };
+        let mut st = WmMetricsState::EMPTY;
+        assert_eq!(apply_wm_metrics(&mut st, &gp::WmEvt::Configure(c), false), WmMetricsApply::Unsupported);
+        assert_eq!(st, WmMetricsState::EMPTY);
+        assert_eq!(apply_wm_metrics(&mut st, &gp::WmEvt::Configure(c), true), WmMetricsApply::Updated);
+        assert_eq!(st.configure, Some(c));
+        assert_eq!(apply_wm_metrics(&mut st, &gp::WmEvt::DisplayMetrics(d), true), WmMetricsApply::Updated);
+        assert_eq!(st.display, Some(d));
+        assert_eq!(apply_wm_metrics(&mut st, &gp::WmEvt::Back(1), true), WmMetricsApply::Ignored);
     }
 
     #[test]
