@@ -11,12 +11,12 @@ uninstall` over the svcctl wire protocol through svcmgr's serve face and
 relays the single-line receipts to the serial log.
 
 Assertions (berry.desktop-plug.v1):
-- headless baseline: `bootparams gui=off` + `eco: gui off` + the first
+- headless baseline: `bootparams gui=off` + the first
   status reports installed=0 mask=0x00 refs=0 assets=0;
 - two plug rounds: install ok → status installed=1 assets=3 → uninstall ok,
-  twice;
+  twice; assets=3 counts protocol model entries only, not rootfs files;
 - zero-refs gate: while a slot runs and a ref is held, uninstall is refused
-  (st=6) and after draining it succeeds;
+  (st=6) and after draining it succeeds; runtime rollback is deferred;
 - no GUI chain markers (the headless form never spawns them).
 """
 import argparse
@@ -70,6 +70,46 @@ def boot(kernel, rootfs, log, timeout):
     return log.read_bytes().replace(b'\r', b'')
 
 
+def verify(data, log):
+    # ① 无头基线（内核读到键 → status 四零 + GUI 链零标记）。svcmgr 的
+    # `eco: gui off` 行只在帧缓存在席的靴形打（本 -kernel 无 GPU 形走
+    # `eco: fb absent` 同臂）——gui=off 的 svcmgr 侧证据 = 四槽全零。
+    require(b'bootparams gui=off' in data, f'kernel did not read gui=false: {log}')
+    base = re.findall(rb'desktop: status installed=0 mask=0x00 refs=0 assets=0\n', data)
+    require(len(base) == 2, f'headless baseline status x2 expected: {log}')
+    # ② 两轮插拔。
+    installs = re.findall(rb'desktop: install ok\n', data)
+    require(len(installs) == 2, f'install ok x2 expected: {log}')
+    installed = re.findall(rb'desktop: status installed=1 mask=0x00 refs=0 assets=3\n', data)
+    require(len(installed) == 2, f'installed status x2 expected: {log}')
+    uninstalls = re.findall(rb'desktop: uninstall ok\n', data)
+    require(len(uninstalls) == 2, f'uninstall ok x2 expected: {log}')
+    # ③ 引用归零门：持引用+运行槽 → 拒收；归零 → 放行。
+    refused = re.findall(rb'desktop: uninstall refused st=6\n', data)
+    require(len(refused) == 1, f'zero-refs refusal expected exactly once: {log}')
+    # ④ 无头形态：GUI 链标记缺席。
+    for absent in (b'FBW ok', b'FBSERVE ok', b'LAUNCH ok', b'APPUI ok'):
+        require(absent not in data, f'headless form must not spawn GUI chain ({absent!r}): {log}')
+
+    return {
+        'schema': 'berry.desktop-plug.v1',
+        'commit': subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
+                                 capture_output=True, text=True, check=True).stdout.strip(),
+        'log': log.name,
+        'sha256': hashlib.sha256(data).hexdigest(),
+        'rounds': 2,
+        'baseline_status': 2,
+        'install_ok': 2,
+        'uninstall_ok': 2,
+        'uninstall_refused_st6': 1,
+        'headless': True,
+        'serve': 'svcmgr OP_DESKTOP_PLUG (svcctl wire) via berryctl desktop',
+        'runtime_chain': False,
+        'assets_semantics': 'protocol-model-only',
+        'rollback': 'deferred',
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--output', type=Path, required=True)
@@ -96,45 +136,10 @@ def main() -> int:
     log = run_dir / 'desktop-plug.log'
     data = boot(kernel, injected, log, args.timeout)
 
-    # ① 无头基线（内核读到键 → status 四零 + GUI 链零标记）。svcmgr 的
-    # `eco: gui off` 行只在帧缓存在席的靴形打（本 -kernel 无 GPU 形走
-    # `eco: fb absent` 同臂）——gui=off 的 svcmgr 侧证据 = 四槽全零。
-    require(b'bootparams gui=off' in data, f'kernel did not read gui=false: {log}')
-    base = re.findall(rb'desktop: status installed=0 mask=0x00 refs=0 assets=0\n', data)
-    require(len(base) == 2, f'headless baseline status x2 expected: {log}')
-    # ② 两轮插拔。
-    installs = re.findall(rb'desktop: install ok\n', data)
-    require(len(installs) == 2, f'install ok x2 expected: {log}')
-    installed = re.findall(rb'desktop: status installed=1 mask=0x00 refs=0 assets=3\n', data)
-    require(len(installed) == 2, f'installed status x2 expected: {log}')
-    uninstalls = re.findall(rb'desktop: uninstall ok\n', data)
-    require(len(uninstalls) == 2, f'uninstall ok x2 expected: {log}')
-    # ③ 引用归零门：持引用+运行槽 → 拒收；归零 → 放行。
-    refused = re.findall(rb'desktop: uninstall refused st=6\n', data)
-    require(len(refused) == 1, f'zero-refs refusal expected exactly once: {log}')
-    # ④ 无头形态：GUI 链标记缺席。
-    for absent in (b'FBW ok', b'FBSERVE ok', b'LAUNCH ok', b'APPUI ok'):
-        require(absent not in data, f'headless form must not spawn GUI chain ({absent!r}): {log}')
-
-    receipt = {
-        'schema': 'berry.desktop-plug.v1',
-        'commit': subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
-                                 capture_output=True, text=True, check=True).stdout.strip(),
-        'log': log.name,
-        'sha256': hashlib.sha256(data).hexdigest(),
-        'rounds': 2,
-        'baseline_status': 2,
-        'install_ok': 2,
-        'uninstall_ok': 2,
-        'uninstall_refused_st6': 1,
-        'headless': True,
-        'serve': 'svcmgr OP_DESKTOP_PLUG (svcctl wire) via berryctl desktop',
-        'rollback': 'install mid-chain failure rollback: structure in place, '
-                    'machine leg deferred (runtime four-chain spawn is the next slice)',
-    }
+    receipt = verify(data, log)
     (run_dir / 'desktop-plug.json').write_text(json.dumps(receipt, indent=2) + '\n',
                                                encoding='utf-8')
-    print('PASS desktop-plug.log headless+two-rounds+refgate')
+    print('PASS desktop-plug.log headless+protocol-model-only+refgate')
     print('Desktop plug checks passed')
     return 0
 

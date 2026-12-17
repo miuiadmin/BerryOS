@@ -15,7 +15,7 @@
 | 1 五形态正交 | 有码：form 词表（server-headless/watch/phone/tablet/desktop）与 tier 档位在产品配置层正交派生 | products/*/product.toml、tools/rootfs_variant.py、justfile `image-product` |
 | 2 六维能力 | 有码但未贯通：电源频率帽已跨侧接通；CPU×GPU 两侧独立计算无实测画像交换；调度/内存偏内核、屏幕/特效偏用户态；tier 阈值占位 | tierface、kernel/src/syscall.rs、user/bins/berry-power、berry-gfx/caps.rs |
 | 3 骁龙真机与 Vendor HAL | 契约建模层齐备，自评 L1_ASSEMBLABLE：无实机刷写证据，Vendor HAL（Adreno/Audio/Camera/Modem/PIL）零实施 | soc/qcom-sdm660、tools/boards/qcom-sdm660-r11s.toml、boards/*/RECOVERY.md |
-| 4 无头 Shell + 可插拔桌面 | 无头 bsh 成熟（x86 换窗执行已合入 #195）；DesktopEnvOverlay 协议在 svcctl 但无客机消费者 | user/bins/bsh、user/berry-svcctl/src/lib.rs:270 |
+| 4 无头 Shell + 可插拔桌面 | 无头 bsh 成熟（x86 换窗执行已合入 #195）；DesktopEnvOverlay 已接客机哨兵自检，运行期装卸仍待实现 | user/bins/bsh、user/berry-svcctl/src/lib.rs:270 |
 | 5 AI 测试调试 | host 侧语义五命令闭环（tree/snapshot/stable/tap/fixture）；客机语义采集仅 GUI8 哨兵；断点只有解码件无 kgdb-stub | tools/berry/src/semantic_*.rs、trapface/src/debug.rs |
 | 6 热重载 | 协议+门控先行：authorize_reload/W^X 禁令、mkbui 三档门；运行时换码本体与推送通道未实装 | user/berry-svcctl、tools/mkbui.py:91 |
 | 7 SDK/API v1 | 脚手架+台账+治理齐备；多数 API 条目仍 experimental，冻结成 v1 的面有限 | tools/sdk_api.toml、tools/api1_manifest.py、user/berry-sdk |
@@ -47,7 +47,7 @@
 | 04 六维实测闭环 | P0 | 同代 HardwareCaps 与 RuntimePressure 分发六端并收执行回执；`tools/smoke-tier-loop.py` 验降档与滞回恢复 | tierface/、kernel/、drivers/、user/ |
 | 05 在线语义与执行取证 | P1 | play 固定等待换事件断言；点击后新帧+客机状态+像素三面取证；重放/缺帧/仅发送成功均判红 | tools/berry/、user/bins/berry-launcher/ |
 | 06 手表与平板成品化 | P1 | 独立 watch-shell（预算内）与 tablet 装配（宽窄切换保状态）；`tools/smoke-forms.py` 验堆峰值与熄屏唤醒 | products/、profiles/、user/（首片：`tools/test-watch-shell.py` 静态锁定 watch 派生锚点以 `bsh` 为壳入口、无 launcher/app/fallback 大字库，核验 `--no-selftest`/`BERRY_PROD_FORM` 与 stdin 守卫及 ≤1MiB/NORMAL-DIM-AOD-OFF/无 OFF 轮询契约；不生成镜像、不声称硬件功耗或真实 watch 启动；#211/#212 已落显示事件 codec/guifbd 可观测消费，#213 已落 SDK tablet 状态迁移纯函数） |
-| 07 桌面可逆装卸 | P1 | DesktopEnvOverlay 接入客机；`tools/product-e2e.py` 验无头启动、插拔两轮、引用归零、失败回退 | user/berry-svcctl/、user/bins/svcmgr/ |
+| 07 桌面可逆装卸 | P1 | DesktopEnvOverlay 接入客机；`tools/product-e2e.py` 验无头启动、插拔两轮、引用归零、失败回退 | user/berry-svcctl/、user/bins/svcmgr/（#202 `tools/smoke-desktop-plug.py` 仅验 `gui=false` 客机协议模型，`assets=3` 非 rootfs 资产计数；四链运行期装卸、引用回收与失败回退待实现。`tools/test-desktop-boundary.py` 只验边界） |
 | 08 数据热更与服务重启 | P1 | 客机视图换代 + 服务受控重启两条独立验收链；`tools/smoke-reload.py` 验新帧、旧状态恢复、权限不增、生产拒入 | user/berry-svcctl/、user/bins/svcmgr/、tools/berry/ |
 | 09 断点到客机调试 | P2 | kgdb-stub/debugserver 接 trapface 停止帧与 berry-rspproto；`tools/smoke-debug.py` 验断点/单步/继续/断连恢复/生产入口缺席 | trapface/、kernel/、user/berry-rspproto/ |
 | 10 骁龙实机逐级取证 | P2 | 首个 Vendor HAL 先过 release_lock+board_check；`tools/check-board-evidence.py` 核实机串口、恢复与外设记录；L1→L2 按证据晋级 | soc/、boards/、drivers/、products/ |
