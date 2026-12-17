@@ -22,7 +22,7 @@
 | 8 berry- 命名统一 | 基本完成：53 workspace 成员全 berry-*；例外全在规范白名单；berry-room/berry-nshfont 已退役并被守卫拦截 | Cargo.toml、tools/gui_guard.py:50 |
 | 9 应用拦截防旁路 | 三层有码（mkapp 白名单+gui_guard 裸 syscall 拒、svcmgr 验签装载、内核句柄只收紧）；默认未签名构建装载期不设防为 dev 取舍 | tools/mkapp/src/gate.rs、user/bins/svcmgr admission.rs、kernel/src/handle.rs |
 | 10 应用沙箱 | 能力沙箱有码（FsGrant::Sandbox 独立只读零页）；四棵树/零分区仅文档 | kernel/src/handle.rs、docs/存储布局与沙箱设计-v1.0.md |
-| 11 版本号管理 | 单源+对拍链成熟（root 0.2.1-beta.12/level 1）；公开闭环见 §3 轮 11（草稿核验与人工公开分离） | Cargo.toml:59、tools/ver_inventory.py、release.yml |
+| 11 版本号管理 | 单源+对拍链成熟（root 0.2.1-beta.12/level 1）；缺公开闭环（草稿-公开-下载页刷新串联） | Cargo.toml:59、tools/ver_inventory.py、release.yml |
 | 12 多平台镜像 | aarch64 四族 raw .img + 多 VM 格式导出齐；x86_64 仅实验/诊断盘；下载中心本地脚本无公网发布实证 | tools/export_vm_images.sh、tools/release_assets.py |
 
 总体画像：0.2.x beta「内核与验收体系厚、形态与真机面薄」。
@@ -46,15 +46,13 @@
 | 03 四棵树与能力沙箱 | P0 | 按归属实现 /sys /apps /user /tmp；`tools/smoke-tree-layout.py` 验跨应用拒写、掉电恢复、重启清 tmp、user 字节不变 | fs/、user/bins/svcmgr/、tools/ |
 | 04 六维实测闭环 | P0 | 同代 HardwareCaps 与 RuntimePressure 分发六端并收执行回执；`tools/smoke-tier-loop.py` 验降档与滞回恢复 | tierface/、kernel/、drivers/、user/ |
 | 05 在线语义与执行取证 | P1 | play 固定等待换事件断言；点击后新帧+客机状态+像素三面取证；重放/缺帧/仅发送成功均判红 | tools/berry/、user/bins/berry-launcher/ |
-| 06 手表与平板成品化 | P1 | 独立 watch-shell（预算内）与 tablet 装配（宽窄切换保状态）；`tools/smoke-forms.py` 验堆峰值与熄屏唤醒 | products/、profiles/、user/（首片：形态预算/装配门；GUI 事件协议与 guifbd 可观测度量已落；本片新增 `berry-sdk::WindowStateMigration` 纯函数，按 Configure vp + DisplayMetrics 仅重投影布局，稳定业务键/焦点/筛选/分页保持，拒重复/乱序/错窗/非法输入；未接 launcher 运行期重排或真实 tablet 产品） |
-| 07 桌面可逆装卸 | P1 | DesktopEnvOverlay 接入客机；`tools/product-e2e.py` 验无头启动、插拔两轮、引用归零、失败回退 | user/berry-svcctl/、user/bins/svcmgr/（首片已落：OP_DESKTOP_PLUG 客机 serve + berryctl desktop 客户端 + 状态机真值面；两轮插拔/引用归零负例的靴级机检=smoke-desktop-plug.py 驱动件〔宿主慢靴环境待定〕；运行期四链拉起与失败整组回退=后续片） |
-| 08 数据热更与服务重启 | P1 | 客机视图换代 + 服务受控重启两条独立验收链；`tools/smoke-reload.py` 验新帧、旧状态恢复、权限不增、生产拒入 | user/berry-svcctl/、user/bins/svcmgr/、tools/berry/（首片：`tools/smoke-reload-selftest.py` 双靴验 `reload-selftest` 缺席静默、在位只读自检 BUI 校验、授权路由、桌面局部状态机及 Stop/Restart 编解码；不触发服务操作，不代表已实现生产文件监听、运行时 BUI 双树或 `.bap` 原地换载） |
-| 09 断点到客机调试 | P2 | kgdb-stub/debugserver 接 trapface 停止帧与 berry-rspproto；`tools/smoke-debug.py` 验断点/单步/继续/断连恢复/生产入口缺席 | trapface/、kernel/、user/berry-rspproto/（首片：`tools/smoke-debug.py` 同核验缺键静默、UART0 断点/单步/继续、半包断连恢复、生产 `noktest` 即使带键也无入口。仅 ktest + `debug-stub` 文件值 `1`；行协议为 hex(从 0 递增的 u8 序号 ‖ RSP 请求帧或应答载荷 ‖ 大端 CRC16/CCITT-FALSE)。请求 `Z0,1004,4`、`z0,1004,4`、`?`、`s`、`c`、`D`；回 `DEBUG reply ` 前缀及封装的 OK、104B DSTP 或 W03，坏帧回 `DEBUG rejected` 且不推进。仅两步内建解释目标，停止帧为模型值，非通用 GDB 服务、真实 CPU 单步或寄存器/内存读写） |
-| 12 语义闭环（续片） | P1 | `berry semloop` 单命令闭环：SEMTREE 在线树解析→锚对拍（在线树为准、离线期望五面核、漂移拒发）→ control tap（如实记 coordinate-rfb）→ 三面取证验证；动作面纯函数（四动作位判定+测试身份只放行 activate）。离线 14 腿矩阵（绿/树解析红/锚漂移红/四分型红）；执行仍是坐标层非客机 node_id 派发 | tools/berry/、user/berry-ui/ |
-| 12 语义闭环（三片） | P1 | 客机 node_id 语义派发首片：宿主 `berry semdispatch` 经**正常输入链**（control text → RFB 键 → on_key 收敛点）注入哨兵 `SEMDISPATCH <node_id>\n`；客机在 smoke 门内重组哨兵、在**当前活树**校验 Activate/可见/未禁用/几何命中（侧表同序取 NodeId——smoke_semantic_target 同款纪律）、走与真实点击同一 dispatch_desktop_click 路径，打 `launcher: SEMDISPATCH <node> ok` 或分型拒绝行（node-absent/not-activate/not-visible/disabled/geometry-mismatch）。宿主三面取证（新鲜回执行+marker+取帧+像素差）+ 客机拒绝透传红。离线 10 腿矩阵全绿（确认/客机拒绝×3/坏 verdict/sent-only/重放/缺帧/像素不变/marker 缺席）；客机可达谓词已加固为 `smoke && !prod_form`：生产形误带 GUI8.SMK 也不重组、不输出、不吞哨兵，普通输入保持原路；离线 GUI8 self-test 覆盖 smoke 正例与生产组合注入。生产按需查询 API 与非 Activate 动作派发为后续片 | user/bins/berry-launcher/、tools/berry/ |
+| 06 手表与平板成品化 | P1 | 独立 watch-shell（预算内）与 tablet 装配（宽窄切换保状态）；`tools/smoke-forms.py` 验堆峰值与熄屏唤醒 | products/、profiles/、user/（首片：`tools/test-watch-shell.py` 静态锁定 watch 派生锚点以 `bsh` 为壳入口、无 launcher/app/fallback 大字库，核验 `--no-selftest`/`BERRY_PROD_FORM` 与 stdin 守卫及 ≤1MiB/NORMAL-DIM-AOD-OFF/无 OFF 轮询契约；不生成镜像、不声称硬件功耗或真实 watch 启动；#211/#212 已落显示事件 codec/guifbd 可观测消费，#213 已落 SDK tablet 状态迁移纯函数） |
+| 07 桌面可逆装卸 | P1 | DesktopEnvOverlay 接入客机；`tools/product-e2e.py` 验无头启动、插拔两轮、引用归零、失败回退 | user/berry-svcctl/、user/bins/svcmgr/ |
+| 08 数据热更与服务重启 | P1 | 客机视图换代 + 服务受控重启两条独立验收链；`tools/smoke-reload.py` 验新帧、旧状态恢复、权限不增、生产拒入 | user/berry-svcctl/、user/bins/svcmgr/、tools/berry/ |
+| 09 断点到客机调试 | P2 | kgdb-stub/debugserver 接 trapface 停止帧与 berry-rspproto；`tools/smoke-debug.py` 验断点/单步/继续/断连恢复/生产入口缺席 | trapface/、kernel/、user/berry-rspproto/ |
 | 10 骁龙实机逐级取证 | P2 | 首个 Vendor HAL 先过 release_lock+board_check；`tools/check-board-evidence.py` 核实机串口、恢复与外设记录；L1→L2 按证据晋级 | soc/、boards/、drivers/、products/ |
-| 11 发布与下载闭环 | P1 | 同 SHA 主线四作业通过设为打标前置；attach 仅写草稿、四族摘要一致后公开；发布事件刷新 Pages 并回读版本 | .github/workflows/、tools/（`ver_inventory.py --expect-beta-tag TAG --require-mainline-jobs` 打标前查主线，attach 复查并按草稿 ID 补缺、回验 16 件；维护者公开预发布后由主线刷新 Pages，回读 release.json 与首页摘要。旧标签不回写，流程见 CONTRIBUTING.md） |
-| 12 语义闭环（AI 全自动） | P1 | 客机全树在线 API + 动作面扩列 + 帧级验证；AI 代理可「读树→选节点→执行→验证」 | tools/berry/、user/berry-ui/、gui 链（首片：launcher 在哨兵门内 Done 态样本与 SEMFRAME/SEMTARGET 同一次 dump、同一呈现帧追加**全树**回执——`launcher: SEMTREE <i> <hex104>` 逐条 + `SEMTREE end n=<条目> p=<帧号>` 帧界；gui8-smoke `--semantic-frames` 腿增 SEMTREE 面：end 恰一、n 与行数一致且 ∈[30,40]、逐条 P0 解码（node 唯一/几何在屏/label UTF-8）、至少一条 Activate+可见、SEMTARGET 记录恰在集合中（同帧同树一致性）；自检 10 腿反例（缺席/n 漂移/end 重复/帧号/出帽/无 Activate/重复 node/目标不在集合/晚到/截断）全红在点上；常态（无哨兵）零打印零漂移。动作面扩列与帧级执行验证闭环为后续片） |
+| 11 发布与下载闭环 | P1 | 同 SHA 主线四作业通过设为打标前置；attach 仅写草稿、四族摘要一致后公开；发布事件刷新 Pages 并回读版本 | .github/workflows/、tools/ |
+| 12 语义闭环（AI 全自动） | P1 | 客机全树在线 API + 动作面扩列 + 帧级验证；AI 代理可「读树→选节点→执行→验证」 | tools/berry/、user/berry-ui/、gui 链 |
 
 ## §4 文档治理
 
@@ -89,9 +87,7 @@
 - 命名：Berry Room 落点收至 berry-appwin/berry-sdk、BERRYDEMO 收至 APPDEMO、uitest 验收收至 gui8-smoke.py；历史引文留白名单；存量 ABI 不改名；新增面按命名规范审查。残留修一处：susface/Cargo.toml 字面 version 加例外注释或改 workspace 继承。
 - 版本：以根 Cargo.toml 为系统版本单源（现 0.2.1-beta.12、API level 1）；里程碑升 minor、修复集升 patch、同线候选递增 beta.N、ABI 破坏独升 abi.toml level；扩 ver_inventory 对拍锁、uname、完整 banner 与生成 .berryver；正式发版走 §3 轮 11 闭环；发版前不得声称 1.0。
 
-
-
-> 轮06协议/状态机首片（2026-12-18）：`berry-guiproto` 新增严格小端 `WM_EVT_CONFIGURE=0x97`（22B）与 `WM_EVT_DISPLAY_METRICS=0x98`（11B）codec，并统一 `WmEvt` 解析入口；`Arbiter::on_physical_wake` 将 POWER_OFF→NORMAL 与物理唤醒分离，软件 NORMAL 不自动 Resume。仅纯库与测试，尚未接 guifbd 实际事件、watch-shell、tablet 运行期重排或真实硬件唤醒。
+## §6 交付纪律（既有门禁不动）
 
 - 每轮：本地 `just check`（含 writable-globals/abi-check）→ PR → public-ci 三 job（ARM64/x86_64/supply-chain）+ host-tests 全绿 → 串行 squash 合入 main → 主线复核。
 - 磁盘纪律：任何产物（构建/日志/临时盘）完成或中断即清理；调试目录不留宿主。
