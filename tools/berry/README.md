@@ -320,8 +320,7 @@ marker 新行 + 控制端取帧 + 前后像素差）——客机拒绝行本身�
 （`guest-*`），其余分型红沿用 sent-only / replay / missing-frame /
 pixel-unchanged。回执 schema = `berry.semdispatch.v1`（`dispatch:
 "guest-node-id"`、`channel: "input-chain-text-sentinel"` 如实记）。
-常态（无 GUI8.SMK）客机侧哨兵整族短路——零重组零输出，防旁路铁律
-（测试入口不构成生产授权）。
+常态（无 GUI8.SMK）或生产形（`BERRY_PROD_FORM`）客机侧哨兵整族短路——即使生产形误带 GUI8.SMK，也不重组、不输出、不吞哨兵，字节继续走正常输入链；门控谓词为 `smoke && !prod_form`。这保持防旁路铁律（测试入口不构成生产授权）。
 
 ## 环境变量
 
