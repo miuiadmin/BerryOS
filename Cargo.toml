@@ -57,7 +57,7 @@ members = [
 resolver = "2"
 [workspace.package]
 edition = "2021"
-version = "0.2.1-beta.12"
+version = "0.2.1-beta.13"
 
 # panic=abort 消除对 eh_personality 语言项的依赖（no_std 内核不需要 unwind）。
 [profile.dev]
