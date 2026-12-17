@@ -1,3 +1,5 @@
+#![cfg(feature = "ui")]
+
 //! Protocol-to-migration pairing contract for tablet window events.
 //!
 //! This host-only suite proves the strict codec boundary before the SDK projection:
