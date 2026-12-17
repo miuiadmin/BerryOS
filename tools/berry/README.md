@@ -285,6 +285,27 @@ berry semantic-tap --run "$RUN_ID" --input generated.p0 \
 超时红，偏移前已有且无新行按**重放**分型红。`wait` 步保留给确无标记可等的
 编排。
 
+### 在线树语义闭环（semloop）
+
+`berry semloop --run <id> --tree-from <serial.log> --input ui.p0 --expect
+gold.json --node-id N --marker "CLICK node=2" [--timeout-ms 8000]
+[--settle-ms 200]`——「读树→选节点→执行→验证」单命令闭环（轮 12 续片）：
+
+1. **读树**：从靴日志解析最近一组完整 SEMTREE 回执（序号连续、n 与行数
+   一致、node 唯一、几何屏内、end 帧界后零晚到行）；
+2. **选节点（在线树为准）**：期望 node_id 须在在线树在场，且与离线期望锚
+   （--input/--expect）在几何/角色/动作/状态/标签面逐位一致——任何漂移即
+   拒发（防拿过期模型点错位置）；
+3. **执行**：节点中心经 control tap 发送（坐标层 RFB——回执如实记
+   `dispatch: "coordinate-rfb"`）；
+4. **验证**：轮 05 三面取证（新鲜串口标记/控制端取帧/前后像素差），分型红
+   沿用 sent-only / replay / missing-frame / pixel-unchanged。
+
+回执 schema = `berry.semloop.v2`。动作面纯函数
+（`available_actions`/`authorize_action`）：测试身份只放行 activate
+（AI工程面 :145-149「测试入口不构成生产授权」），Focus/Adjust/TextEdit 位
+可判可拒、生产派发须验签+验能力（后续片）。
+
 ## 环境变量
 
 | 变量 | 作用 |

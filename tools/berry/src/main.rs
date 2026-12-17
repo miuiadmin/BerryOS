@@ -14,7 +14,7 @@ use berry::commands::{
     ScreenshotArgs, ShellArgs, ShotArgs,
 };
 use berry::error::{BerryError, Result};
-use berry::{semantic_forensics, semantic_snapshot, semantic_tap, semantic_tree};
+use berry::{semantic_forensics, semantic_loop2, semantic_snapshot, semantic_tap, semantic_tree};
 
 mod semantic_fixture;
 
@@ -154,6 +154,34 @@ enum Cmd {
         /// New P0 file; an existing path is never replaced.
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Read the online SEMTREE receipt, anchor a node, tap it, and verify three
+    /// faces of execution evidence (read -> select -> execute -> verify).
+    Semloop {
+        /// Test session ID or run directory.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        run: String,
+        /// Serial log carrying a complete SEMTREE receipt set.
+        #[arg(long)]
+        tree_from: PathBuf,
+        /// Offline P0 records used as the pinned expectation anchor.
+        #[arg(long)]
+        input: PathBuf,
+        /// Independent, complete berry.semantic-snapshot.v1 JSON expectation.
+        #[arg(long)]
+        expect: PathBuf,
+        /// Node to anchor in the online tree (must match the offline anchor).
+        #[arg(long)]
+        node_id: std::num::NonZeroU32,
+        /// Substring that must appear in a NEW serial.log line after the tap.
+        #[arg(long)]
+        marker: String,
+        /// Fresh-marker wait budget in milliseconds.
+        #[arg(long, default_value_t = 8000)]
+        timeout_ms: u64,
+        /// Screenshot settle in milliseconds (pre and post).
+        #[arg(long, default_value_t = 200)]
+        settle_ms: u64,
     },
     /// Capture a PNG sequence or APNG from a running device.
     Record(RecordCmd),
@@ -919,6 +947,26 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::SemanticFixture { input, output }) => {
             semantic_fixture::run(&input, &output, cli.json)
         }
+        Some(Cmd::Semloop {
+            run,
+            tree_from,
+            input,
+            expect,
+            node_id,
+            marker,
+            timeout_ms,
+            settle_ms,
+        }) => semantic_loop2::run(
+            Some(&run),
+            &tree_from,
+            &input,
+            &expect,
+            node_id.get(),
+            &marker,
+            timeout_ms,
+            settle_ms,
+            cli.json,
+        ),
         Some(Cmd::Record(c)) => {
             commands::record(
                 c.run.as_deref(),
