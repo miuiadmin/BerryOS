@@ -89,7 +89,9 @@
 - 命名：Berry Room 落点收至 berry-appwin/berry-sdk、BERRYDEMO 收至 APPDEMO、uitest 验收收至 gui8-smoke.py；历史引文留白名单；存量 ABI 不改名；新增面按命名规范审查。残留修一处：susface/Cargo.toml 字面 version 加例外注释或改 workspace 继承。
 - 版本：以根 Cargo.toml 为系统版本单源（现 0.2.1-beta.12、API level 1）；里程碑升 minor、修复集升 patch、同线候选递增 beta.N、ABI 破坏独升 abi.toml level；扩 ver_inventory 对拍锁、uname、完整 banner 与生成 .berryver；正式发版走 §3 轮 11 闭环；发版前不得声称 1.0。
 
-## §6 交付纪律（既有门禁不动）
+
+
+> 轮06协议/状态机首片（2026-12-18）：`berry-guiproto` 新增严格小端 `WM_EVT_CONFIGURE=0x97`（22B）与 `WM_EVT_DISPLAY_METRICS=0x98`（11B）codec，并统一 `WmEvt` 解析入口；`Arbiter::on_physical_wake` 将 POWER_OFF→NORMAL 与物理唤醒分离，软件 NORMAL 不自动 Resume。仅纯库与测试，尚未接 guifbd 实际事件、watch-shell、tablet 运行期重排或真实硬件唤醒。
 
 - 每轮：本地 `just check`（含 writable-globals/abi-check）→ PR → public-ci 三 job（ARM64/x86_64/supply-chain）+ host-tests 全绿 → 串行 squash 合入 main → 主线复核。
 - 磁盘纪律：任何产物（构建/日志/临时盘）完成或中断即清理；调试目录不留宿主。
