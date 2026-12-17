@@ -11,15 +11,15 @@ dependencies = [
 
 [[package]]
 name = "berry-emface"
-version = "0.2.1-beta.12"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-iprofile"
-version = "0.2.1-beta.12"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-polface"
-version = "0.2.1-beta.12"
+version = "0.2.1-beta.13"
 dependencies = [
  "berry-iprofile",
 ]
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "berry-telface"
-version = "0.2.1-beta.12"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-thermal"
