@@ -1222,6 +1222,34 @@ def _require_pos_after(
         )
 
 
+def verify_semdispatch_form_gate():
+    """轮12三片加固：SMK 不足以开启 SEMDISPATCH，生产形优先拒绝。
+
+    这是输入门的离线 oracle，和 launcher 的 `smoke && !prod_form` 同构：
+    prod_form 下哨兵逐字节走普通输入，不输出 SEMDISPATCH；普通键也不丢。
+    """
+    def feed(smoke, prod_form, data):
+        enabled = smoke and not prod_form
+        if enabled and data == b"SEMDISPATCH 2\\n":
+            return ["SEMDISPATCH"], b"", 1
+        return [], data, 0
+
+    sentinel = b"SEMDISPATCH 2\\n"
+    out, normal, consumed = feed(True, False, sentinel)
+    if out != ["SEMDISPATCH"] or normal or consumed != 1:
+        raise SmokeError("semdispatch gate: smoke positive oracle failed")
+    out, normal, consumed = feed(True, True, sentinel)
+    if out or normal != sentinel or consumed:
+        raise SmokeError("semdispatch gate: production form swallowed sentinel")
+    ordinary = b"a\\n"
+    out, normal, consumed = feed(True, True, ordinary)
+    if out or normal != ordinary or consumed:
+        raise SmokeError("semdispatch gate: production form swallowed ordinary input")
+    out, normal, consumed = feed(False, False, sentinel)
+    if out or normal != sentinel or consumed:
+        raise SmokeError("semdispatch gate: normal form swallowed sentinel")
+
+
 def verify_presented_semantics(text: str) -> list[int]:
     """就绪时和停机后共用：只许 click ready 前有四条完整的 P0 页锚回执。"""
     ready = text.find(MARK_CLICK_READY)
@@ -3177,6 +3205,8 @@ def self_test(args) -> int:
                 raise SmokeError(f"自检负样本红得不对：{label}——报错里没有 {needle!r}：{e}") from e
             return
         raise SmokeError(f"自检负样本未失败：{label}")
+
+    verify_semdispatch_form_gate()
 
     def semantic_line(seq: int, node: int, page: int) -> str:
         record = struct.pack(

@@ -213,9 +213,8 @@ struct PendingSpawn {
 
 /// launcher 帧循环特化状态（appshell::pump::HostHooks 实现——全部字段
 /// 即抽取前 frameloop::run 的局部态）。
-/// 轮 12 三片：SEMDISPATCH 哨兵重组扫描器（纯函数——smoke 门内键序列
-/// `SEMDISPATCH <十进制 node_id>\n` 重组；任何失配即整缓冲复位重来，绝不
-/// 半吞后续输入）。常态（无 GUI8.SMK）调用点整族短路，零 CPU 零输出。
+/// 轮 12 三片加固：SEMDISPATCH 只有 `smoke && !prod_form` 可达；生产形即使
+/// 误带 GUI8.SMK 也不重组、不吞哨兵，字节逐一回到正常输入链。
 enum SemDispatchScan {
     /// 缓冲空——本字节未匹配哨兵前缀，正常键处理照旧。
     Inactive,
@@ -223,6 +222,12 @@ enum SemDispatchScan {
     Partial,
     /// 重组完成（换行已吞）——返回解析出的 node_id。
     Complete(u32),
+}
+
+/// SEMDISPATCH 只属于 GUI8 冒烟形；生产形即使误带哨兵也必须走正常输入。
+#[inline]
+fn sem_dispatch_gate(smoke: bool, prod_form: bool) -> bool {
+    smoke && !prod_form
 }
 
 fn sem_dispatch_scan(buf: &mut [u8; 24], len: &mut usize, c: u8) -> SemDispatchScan {
@@ -325,6 +330,8 @@ struct LoopHost {
     desktop: Desktop,
     /// 冒烟模式（段④ 两标记的唯一门）。
     smoke: bool,
+    /// 生产形旗标；即使误带 GUI8.SMK 也关闭 SEMDISPATCH 测试哨兵。
+    prod_form: bool,
     /// 自测门（I3）：`smoke ∨ 壁钟注入缺席`——run 构造期一次定格
     ///（判据全账见 [`run`] 头注；真实交互 boot = false → WaitFirst
     /// 短路 Done）。
@@ -506,6 +513,7 @@ pub fn run(
         hw,
         desktop,
         smoke,
+        prod_form,
         selftest,
         has_input: hi != 0,
         spawn_ok: 0,
@@ -1380,7 +1388,7 @@ impl appshell::pump::HostHooks for LoopHost {
         // 轮 12 三片：SEMDISPATCH 哨兵重组（smoke 门内唯一可达——AI 代理经
         // 正常输入链注入键序列，客机按 node_id 语义派发。常态短路零漂移；
         // Inactive 交还正常键路，Partial/Complete 吞掉不进 keynav）。
-        if self.smoke {
+        if sem_dispatch_gate(self.smoke, self.prod_form) {
             match sem_dispatch_scan(&mut self.sem_disp_buf, &mut self.sem_disp_len, code) {
                 SemDispatchScan::Complete(node_id) => {
                     sem_dispatch(self, ui, node_id, ts_ns);
