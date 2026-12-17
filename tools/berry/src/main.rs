@@ -14,7 +14,7 @@ use berry::commands::{
     ScreenshotArgs, ShellArgs, ShotArgs,
 };
 use berry::error::{BerryError, Result};
-use berry::{semantic_forensics, semantic_loop2, semantic_snapshot, semantic_tap, semantic_tree};
+use berry::{semantic_dispatch, semantic_forensics, semantic_loop2, semantic_snapshot, semantic_tap, semantic_tree};
 
 mod semantic_fixture;
 
@@ -175,6 +175,25 @@ enum Cmd {
         node_id: std::num::NonZeroU32,
         /// Substring that must appear in a NEW serial.log line after the tap.
         #[arg(long)]
+        marker: String,
+        /// Fresh-marker wait budget in milliseconds.
+        #[arg(long, default_value_t = 8000)]
+        timeout_ms: u64,
+        /// Screenshot settle in milliseconds (pre and post).
+        #[arg(long, default_value_t = 200)]
+        settle_ms: u64,
+    },
+    /// Dispatch one node by guest-side node_id semantics through the normal
+    /// input chain (smoke-gated guest sentinel); three-face verified.
+    Semdispatch {
+        /// Test session ID or run directory.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        run: String,
+        /// P0 node to dispatch (the guest validates it against the live tree).
+        #[arg(long)]
+        node_id: std::num::NonZeroU32,
+        /// Substring that must appear in a NEW serial.log line after dispatch.
+        #[arg(long, default_value = "SEMDISPATCH")]
         marker: String,
         /// Fresh-marker wait budget in milliseconds.
         #[arg(long, default_value_t = 8000)]
@@ -961,6 +980,20 @@ fn dispatch(cli: Cli) -> Result<()> {
             &tree_from,
             &input,
             &expect,
+            node_id.get(),
+            &marker,
+            timeout_ms,
+            settle_ms,
+            cli.json,
+        ),
+        Some(Cmd::Semdispatch {
+            run,
+            node_id,
+            marker,
+            timeout_ms,
+            settle_ms,
+        }) => semantic_dispatch::run(
+            Some(&run),
             node_id.get(),
             &marker,
             timeout_ms,

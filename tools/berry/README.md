@@ -306,6 +306,23 @@ gold.json --node-id N --marker "CLICK node=2" [--timeout-ms 8000]
 （AI工程面 :145-149「测试入口不构成生产授权」），Focus/Adjust/TextEdit 位
 可判可拒、生产派发须验签+验能力（后续片）。
 
+### 按客机 node_id 语义派发（semdispatch）
+
+`berry semdispatch --run <id> --node-id N [--marker SEMDISPATCH] [--timeout-ms 8000]
+[--settle-ms 200]`：经**正常输入链**（control `text` op → RFB 键事件 →
+virtio 键盘 → 启动器 `on_key` 收敛点）注入哨兵键序列 `SEMDISPATCH <N>\n`。
+客机在 smoke 门（GUI8.SMK 数据盘哨兵）内重组哨兵，在**当前活树**校验该节
+点（Activate 动作位 + 可见 + 未禁用 + 几何中心命中同一节点），然后走与
+真实点击**同一**命中路径派发，打 `launcher: SEMDISPATCH <N> ok`；任何校验
+不过打分型拒绝行（`node-absent` / `not-activate` / `not-visible` /
+`disabled` / `geometry-mismatch`）。宿主随后收三面证据（新鲜回执行 +
+marker 新行 + 控制端取帧 + 前后像素差）——客机拒绝行本身即红且分型透传
+（`guest-*`），其余分型红沿用 sent-only / replay / missing-frame /
+pixel-unchanged。回执 schema = `berry.semdispatch.v1`（`dispatch:
+"guest-node-id"`、`channel: "input-chain-text-sentinel"` 如实记）。
+常态（无 GUI8.SMK）客机侧哨兵整族短路——零重组零输出，防旁路铁律
+（测试入口不构成生产授权）。
+
 ## 环境变量
 
 | 变量 | 作用 |
