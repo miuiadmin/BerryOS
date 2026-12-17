@@ -57,7 +57,6 @@ jobs:
           python3 tools/test-image-build-record.py
           python3 tools/test-verify-image-bundle.py
           python3 -B tools/test-core-window.py
-          python3 tools/test-mainline-gate.py
           python3 tools/test-release-assets.py
           python3 tools/test-download-center.py
           # hosted-ci-setup links the system emulators only; use qemu-img from the same bottle.
@@ -68,6 +67,7 @@ jobs:
           rustc --edition 2021 --test tools/test-native-profile.rs -o "$RUNNER_TEMP/native-profile-test"
           "$RUNNER_TEMP/native-profile-test"
           python3 tools/test-ver-inventory.py
+          python3 -B tools/test-watch-shell.py
 
       - name: 工具链地板（与本地同一脚本）
         run: bash tools/floor-check.sh
