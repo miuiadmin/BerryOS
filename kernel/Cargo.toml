@@ -20,6 +20,8 @@ berry-fbcon = { path = "../user/berry-fbcon" }
 # berry-fbcon 跨工作区 path；消费 = 本 crate vdso.rs 建页 + berry-sys
 # fast path 同源镜像）。
 berry-vdsoface = { path = "../user/berry-vdsoface" }
+# ktest 专用：复用无依赖的 no_std 协议与策略，不引入服务实现。
+berry-svcctl = { path = "../user/berry-svcctl" }
 berry-mm = { path = "../mm" }
 berry-sched = { path = "../sched" }
 # 调度深水区收官·任务②（M4 首批 band 激活，2026-11-16）：IntentBand 带表

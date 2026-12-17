@@ -173,6 +173,7 @@ dependencies = [
  "berry-safeck",
  "berry-sched",
  "berry-susface",
+ "berry-svcctl",
  "berry-telface",
  "berry-vdsoface",
  "berry-vmoledger",
@@ -294,6 +295,10 @@ version = "0.1.0"
 [[package]]
 name = "berry-susface"
 version = "0.1.0"
+
+[[package]]
+name = "berry-svcctl"
+version = "0.2.0"
 
 [[package]]
 name = "berry-svcface"
