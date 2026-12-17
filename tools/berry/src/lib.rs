@@ -18,6 +18,7 @@ pub mod qr;
 pub mod run_dir;
 pub mod semantic_snapshot;
 pub mod semantic_forensics;
+pub mod semantic_loop2;
 pub mod semantic_tap;
 pub mod semantic_tree;
 pub mod symbolize;
