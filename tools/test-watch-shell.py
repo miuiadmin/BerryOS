@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the watch and standard bsh feature sets, build paths and final manifest.
 
-Static heap only: neither dynamic VMAR use nor hardware power is measured.
+Static heap and static dynamic-heap clamp only: hardware power is not measured.
 """
 import math
 import shlex
@@ -37,8 +37,10 @@ WATCH = f'cargo-target/watch/{TARGET}/release/bsh'
 def observe_heap(cargo, libc, alloc, recipe, manifest):
     features = cargo['features']
     dep = cargo['target']['cfg(target_env = "musl")']['dependencies']['berry-libc']
-    if (features['default'] != ['berry-libc/heap-4m'] or features['watch-small'] != []
+    if (features['default'] != ['berry-libc/heap-4m']
+            or features['watch-small'] != ['berry-libc/dynamic-heap-off']
             or dep != {'path': '../../berry-libc'} or libc['features']['heap-4m'] != []
+            or libc['features'].get('dynamic-heap-off') != []
             or libc['features'].get('default', []) != []):
         fail('unexpected bsh or berry-libc heap features')
     source = re.sub(r'//[^\n]*|\s+', '', alloc)
@@ -49,6 +51,11 @@ def observe_heap(cargo, libc, alloc, recipe, manifest):
     standard, watch = (math.prod(map(int, expr.split('*'))) for expr in sizes[0])
     if (standard, watch) != (4194304, WATCH_HEAP_SPEC_BYTES):
         fail(f'heap size mismatch: standard={standard}, watch={watch}')
+    caps = re.findall(
+        r'constDYNAMIC_HEAP_MAX:usize=ifcfg!\(feature="dynamic-heap-off"\)\{0\}'
+        r'else\{([0-9*]+)\};', source)
+    if len(caps) != 1 or math.prod(map(int, caps[0].split('*'))) != 32 * 1024 * 1024:
+        fail('dynamic heap cap must be 0 with dynamic-heap-off and 32 MiB otherwise')
 
     # 逐条核对实际命令，不能让注释、其他配方或后加的 --features 蒙混过关。
     def body(name):
@@ -146,7 +153,9 @@ def check(anchors, bsh_text, sources, power_cfg):
         'heap_budget_spec_bytes': WATCH_HEAP_SPEC_BYTES,
         'heap_budget_gap': heap_observed > WATCH_HEAP_SPEC_BYTES,
         'ordinary_heap_bytes': ordinary,
-        'heap_budget_gap_note': 'within static budget; runtime peak unmeasured',
+        'runtime_cap': 'dynamic-heap-off',
+        'dynamic_heap_cap_bytes': 0,
+        'heap_budget_gap_note': 'within static budget; dynamic growth statically clamped to 0; runtime peak unmeasured',
         'power_modes': power_cfg['power_modes'],
         'aod_max_hz': power_cfg['aod_hz'],
         'off_hz': power_cfg['off_hz'],
@@ -230,7 +239,8 @@ def self_test():
 
     check(*real_inputs())
     for label in ('heap-4m', 'default-on', 'wrong-artifact', 'missing-feature', 'missing-config',
-                  'wrong-size', 'wrong-target', 'ordinary-small'):
+                  'wrong-size', 'wrong-target', 'ordinary-small', 'grow-on', 'grow-cap-removed',
+                  'libc-missing-dynamic-off', 'watch-empty'):
         anchors, bsh, sources, power = real_inputs()
         features = sources['cargo']['features']
         if label == 'heap-4m':
@@ -247,6 +257,18 @@ def self_test():
             sources['alloc'] = sources['alloc'].replace('1024 * 1024', '2048 * 1024')
         elif label == 'wrong-target':
             sources['recipe'] = sources['recipe'].replace('cargo-target/watch', 'cargo-target')
+        elif label == 'grow-on':
+            sources['alloc'] = sources['alloc'].replace(
+                'if cfg!(feature = "dynamic-heap-off") {', 'if false {')
+        elif label == 'grow-cap-removed':
+            sources['alloc'] = re.sub(
+                r'const DYNAMIC_HEAP_MAX: usize = if cfg!\(feature = "dynamic-heap-off"\) \{\n    0\n\} else \{\n    32 \* 1024 \* 1024\n\};',
+                'const DYNAMIC_HEAP_MAX: usize = 32 * 1024 * 1024;',
+                sources['alloc'])
+        elif label == 'libc-missing-dynamic-off':
+            del sources['libc']['features']['dynamic-heap-off']
+        elif label == 'watch-empty':
+            features['watch-small'] = []
         else:
             features['default'] = []
         try:
@@ -254,7 +276,7 @@ def self_test():
         except (AssertionError, KeyError):
             continue
         fail(f'mutation not rejected: {label}')
-    print('watch-shell-contract self-test: PASS（12 装配/入口/电源变异 + 8 堆档变异）')
+    print('watch-shell-contract self-test: PASS（12 装配/入口/电源变异 + 12 堆档变异）')
 
 
 def main():

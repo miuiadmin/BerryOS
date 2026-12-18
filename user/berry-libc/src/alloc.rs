@@ -1,8 +1,9 @@
-//! malloc 族 —— 静态 1MiB `.bss` 堆 + first-fit 空闲链（G-eco-d 真实现档）
+//! malloc 族 —— 静态 `.bss` 堆 + first-fit 空闲链 + 按需动态 VMAR 扩堆
+//!（`dynamic-heap-off` feature 把动态帽钳 0——watch-small 形态）。
 //!
 //! v1 口径（附录 A + T-1）：
-//! - 子进程不向内核要页（bootstrap 面无堆 VMO 增长通道）——堆 = 链接进
-//!   `.bss` 的静态数组；
+//! - 堆 = 链接进 `.bss` 的静态数组（1MiB 缺省 / `heap-4m` 4MiB），
+//!   静态耗尽后可按 `DYNAMIC_HEAP_MAX` 帽向内核申请 RW VMAR 块；
 //! - first-fit + 地址序插入 + 相邻合并（无合并的碎片化在 Vec 增长模式下
 //!   几轮就散架）；
 //! - **多线程根基（T-1）**：全路径 futex 锁（`futex::mutex_lock`——CAS
@@ -32,8 +33,26 @@ pub const HEAP_SIZE: usize = if cfg!(feature = "heap-4m") {
 
 /// 动态 VMAR 堆增长单次最小粒度（256 KiB）与单进程增长上限（32 MiB，防失控耗尽系统帧）。
 const VMAR_CHUNK_MIN: usize = 256 * 1024;
-const DYNAMIC_HEAP_MAX: usize = 32 * 1024 * 1024;
+const DYNAMIC_HEAP_MAX: usize = if cfg!(feature = "dynamic-heap-off") {
+    0
+} else {
+    32 * 1024 * 1024
+};
 static DYNAMIC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static HEAP_USED: AtomicUsize = AtomicUsize::new(0);
+static HEAP_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn note_alloc(bytes: usize) {
+    let used = HEAP_USED.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    let mut peak = HEAP_PEAK.load(Ordering::Relaxed);
+    while used > peak {
+        match HEAP_PEAK.compare_exchange_weak(peak, used, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(current) => peak = current,
+        }
+    }
+}
 
 /// 堆互斥（futex 化：0 = 空、1 = 持有）。**不可重入**——持锁路径只走
 /// inner_* 私函数，public 面（malloc/free/…）不得嵌套互调。
@@ -53,28 +72,6 @@ struct Block {
 }
 
 static mut FREE_HEAD: *mut Block = ptr::null_mut();
-
-/// 在用足迹（payload 字节）与历史峰值（高水位——轮 06 形态烟测的堆峰值面）。
-/// 计数在 HEAP_LOCK 内维护，与分配/释放同锁序，免撕裂。
-static HEAP_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static HEAP_PEAK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-#[inline]
-fn note_alloc(size: usize) {
-    let used = HEAP_USED.fetch_add(size, Ordering::Relaxed) + size;
-    let mut peak = HEAP_PEAK.load(Ordering::Relaxed);
-    while used > peak {
-        match HEAP_PEAK.compare_exchange_weak(
-            peak,
-            used,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => break,
-            Err(cur) => peak = cur,
-        }
-    }
-}
 
 #[inline]
 unsafe fn block_payload(b: *mut Block) -> *mut u8 {
@@ -245,11 +242,8 @@ unsafe fn grow_vmar_heap(need: usize) -> bool {
 #[no_mangle]
 pub extern "C" fn malloc(n: size_t) -> *mut c_void {
     crate::futex::mutex_lock(&HEAP_LOCK);
-    let want = if n == 0 { 1 } else { n };
-    let p = unsafe { inner_malloc(want) };
+    let p = unsafe { inner_malloc(if n == 0 { 1 } else { n }) };
     if !p.is_null() {
-        // 峰值按块实际足迹计（读回头 size——整块吃下的内部碎片也算占用；
-        // 与 free 侧减同值，计数严格对称不漂移）。
         let size = unsafe { (*(p as *mut Block).sub(1)).size };
         note_alloc(size);
     }
@@ -295,9 +289,13 @@ pub extern "C" fn realloc(p: *mut c_void, n: size_t) -> *mut c_void {
             crate::set_errno(crate::ENOMEM);
             return ptr::null_mut();
         }
+        let new_size = (*(newp as *mut Block).sub(1)).size;
+        note_alloc(new_size);
         let copy = if old < n { old } else { n };
         crate::strmem::memcpy_volatile(newp, p as *const u8, copy);
-        free_insert((p as *mut Block).sub(1));
+        let old_hdr = (p as *mut Block).sub(1);
+        HEAP_USED.fetch_sub((*old_hdr).size, Ordering::Relaxed);
+        free_insert(old_hdr);
         crate::futex::mutex_unlock(&HEAP_LOCK);
         newp as *mut c_void
     }
@@ -344,15 +342,21 @@ pub extern "C" fn posix_memalign(out: *mut *mut c_void, align: size_t, n: size_t
         let hdr = (p as *mut Block).sub(1);
         (*hdr).size = end - p - core::mem::size_of::<Block>();
         (*hdr).next = ptr::null_mut();
+        note_alloc((*hdr).size);
         *out = p as *mut c_void;
     }
     crate::futex::mutex_unlock(&HEAP_LOCK);
     0
 }
 
-/// 堆历史峰值（payload 高水位字节；形态烟测的预算上限面对此断言）。
+/// 堆历史峰值（payload + 块内部足迹）。
 pub fn heap_peak_bytes() -> usize {
     HEAP_PEAK.load(Ordering::Relaxed)
+}
+
+/// 动态 VMAR 已提交字节（watch-small 应恒为 0）。
+pub fn dynamic_heap_bytes() -> usize {
+    DYNAMIC_BYTES.load(Ordering::Relaxed)
 }
 
 /// 堆余量（调试/`STD ok` 自检面可读；锁保链走查不被并发分配撕裂）。
