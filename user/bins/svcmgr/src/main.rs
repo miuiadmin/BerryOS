@@ -651,6 +651,10 @@ fn post_boot_checks(console: Handle) {
         // G4 X-5：同形帧、现役 musl 多段族版（hexyl/grep 双件两胎）——`x5.on`
         // 门（bench E2 臂 rootfs 专递；多段 k 表逐窗分解新路的首个现役差分面）。
         x5_foot(console);
+        // 轮 07 续片：稳态常驻 desktop 入口装配（etc/desktop-steady 哨兵门）。
+        // 放在自检末尾：此刻四链/监督面全部在位，驱动子进程 spawn 后即进入
+        // supervise 稳态期由 loop 服务其帧。
+        desktop_steady_arm(console);
     }
 }
 
@@ -722,6 +726,8 @@ fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) 
                 break;
             }
         }
+        // 轮 07 续片：稳态 desktop 帧/stdout/驱动子清场（无哨兵时零开销短路）。
+        desktop_steady_serve(console);
         launcher_supervise(console);
         // I2：wmd 监督探活（poll 形同上——死亡面一次重启帽内重拉）。
         wmd_supervise(console);
@@ -796,6 +802,13 @@ fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) 
         let mut n = 0usize;
         if svc != 0 {
             hs[n] = svc;
+            sigs[n] = SIGNAL_READABLE;
+            n += 1;
+        }
+        // 轮 07 续片：稳态 desktop 通道（etc/desktop-steady 哨兵门内才非 0）。
+        let dsteady = DESKTOP_STEADY_SVC.load(Ordering::Relaxed) as Handle;
+        if dsteady != 0 {
+            hs[n] = dsteady;
             sigs[n] = SIGNAL_READABLE;
             n += 1;
         }
@@ -4193,6 +4206,147 @@ fn desktop_serve_frame(q_a: Handle, console: Handle) -> bool {
         return false;
     }
     true
+}
+
+// ---- 轮 07 续片：稳态常驻 desktop 控制入口（etc/desktop-steady 哨兵门）----
+//
+// #230 落了 boot 自检窗四链启停；#231 钉了「稳态 wait_many 零 desktop 端
+// 点」的阻断。本片把阻断真实打通：**etc/desktop-steady 哨兵在卷时**，boot
+// 自检窗末尾创建**持久** channel_pair（服务端入 static，客户端端经
+// berryctl 稳态驱动子进程的 extra_gifts 递出）；稳态 supervise() 把服务端
+// 句柄排进 wait_many（READABLE——有帧即醒），readable 时消化一帧
+// desktop_serve_frame（复用 #230 动作体——Start/Stop 在稳态同样走真实四
+// 链启停）。常态（无哨兵）：通道不建、wait 位不排、零新行零漂移。
+//
+// strand 裁决（#231 已钉 v1 接受域）：稳态 stop 后旧端点 strand、客户端
+// 自愈——沿用既定文档表述。
+static DESKTOP_STEADY_SVC: AtomicU32 = AtomicU32::new(0);
+
+/// 驱动子进程句柄（一次性、无重启帽——死亡仅 reap 清场）。
+static mut DESKTOP_STEADY_CHILD: Option<ChildHandles> = None;
+/// 驱动子 stdout 汇聚端（渲染行转发面；EOF 后停挂）。
+static DESKTOP_STEADY_OUT: AtomicU32 = AtomicU32::new(0);
+
+/// boot 自检窗末尾的稳态入口装配：哨兵在卷才建（否则零动作返回）。
+/// 服务端句柄入 static（稳态 loop 排 wait 位消费）；驱动子进程在此 spawn
+/// （berryctl 稳态驱动：收敛等待 → status → stop → start → status——
+/// 它在 supervise 起来后发帧，由稳态 loop 服务，构成「boot 完成标记先于
+/// desktop 行」的稳态顺序判据）。失败 = eco loud（哨兵在而装配失败）。
+#[inline(never)]
+fn desktop_steady_arm(console: Handle) {
+    if cpio_find(H_ROOTFS, b"etc/desktop-steady").is_none() {
+        return; // 常态：通道不建、零新行零漂移。
+    }
+    let Some((off, len)) = cpio_find(H_ROOTFS, b"bin/berryctl") else {
+        eco_line(console, b"steady: no ctl");
+        return;
+    };
+    let (q_a, q_b) = channel_pair();
+    // 持久服务端先入位（稳态 loop 从 static 读——子进程退出不清理本端）。
+    if DESKTOP_STEADY_SVC.swap(q_a as u32, Ordering::Relaxed) != 0 {
+        trap(); // 装配面只跑一次；旧值非零 = 契约面破。
+    }
+    // 驱动子进程：argv=[desktop-steady]，gift=客户端端（退出即弃；服务端
+    // 持久不随子进程清理）。stdout 转发通道同 desktop_run_sub 拓扑（渲染
+    // 行落串口 = 冒烟取证面）。
+    let (out_s, out_c) = channel_pair();
+    let child = match spawn_rootfs_elf(
+        H_ROOTFS,
+        &SpawnSpec {
+            name: b"bin/berryctl",
+            data_off: off,
+            data_len: len,
+            stdout: out_c,
+            stack_pages: 16,
+            stdin_feed: Some(&[]),
+            stdin_handle: None,
+            args: &[b"desktop-steady"],
+            extra_gifts: &[q_b],
+            mmio_vmo: None,
+            mmio_va: 0,
+            intent: 0,
+            force_eager: false,
+            env: &[],
+            boot_role: false,
+        },
+    ) {
+        Ok(c) => c,
+        Err(()) => {
+            eco_line(console, b"steady: spawn");
+            return;
+        }
+    };
+    // 常驻子挂独立静态（不占监督槽位——驱动一次性、死亡无需重启；稳态
+    // loop 顺带 poll/reap 防僵尸）。
+    unsafe { DESKTOP_STEADY_CHILD = Some(child); }
+    // stdout 汇聚端挂静态供稳态 loop 机会性 drain（渲染行转发 console）。
+    if DESKTOP_STEADY_OUT.swap(out_s as u32, Ordering::Relaxed) != 0 {
+        trap();
+    }
+    eco_line(console, b"steady: armed");
+}
+
+/// 稳态 loop 每圈调用：① 通道可读时消化一帧（复用 desktop_serve_frame——
+/// Start/Stop 走 #230 动作体）；② 驱动子 stdout drain 转发；③ 驱动子死亡
+/// poll/reap 清场。全部动作无哨兵时为纯空转（句柄 0 短路）。运输面坏 =
+/// 通道退役零 panic——稳态保命（与 boot 窗「loud 失败」不同：稳态不因
+/// 一次性驱动的退出而打断四服务监督）。
+fn desktop_steady_serve(console: Handle) {
+    let q = DESKTOP_STEADY_SVC.load(Ordering::Relaxed) as Handle;
+    if q != 0 {
+        // 一帧消化（recv 0 = 有帧；-EAGAIN 静默短路——wait_many 下圈再醒）。
+        let mut msg = [0u8; 16];
+        let mut hh = [0 as Handle; 4];
+        let mut nb = msg.len();
+        let mut nh = hh.len();
+        if berry_channel_recv(q, msg.as_mut_ptr(), &mut nb, hh.as_mut_ptr(), &mut nh) == 0 {
+            for i in 0..nh {
+                let _ = berry_handle_close(hh[i]);
+            }
+            if nb > 0 {
+                let _ = desktop_serve_frame(q, console);
+            }
+        }
+    }
+    // 驱动子 stdout：机会性 drain（渲染行原样转发 console——冒烟取证面）。
+    let out = DESKTOP_STEADY_OUT.load(Ordering::Relaxed) as Handle;
+    if out != 0 {
+        let mut m = [0u8; 128];
+        let mut h = [0 as Handle; 4];
+        let mut nb = m.len();
+        let mut nh = h.len();
+        if berry_channel_recv(out, m.as_mut_ptr(), &mut nb, h.as_mut_ptr(), &mut nh) == 0 {
+            for i in 0..nh {
+                let _ = berry_handle_close(h[i]);
+            }
+            if nb > 0 {
+                // 渲染行原样转发 console（best-effort；冒烟取证面）。
+                let _ = send_retry(console, m.as_ptr(), nb);
+            }
+            if nb == 0 && nh == 0 {
+                // EOF：停挂汇聚端（句柄留给 reap 路径统一关）。
+                DESKTOP_STEADY_OUT.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+    // 驱动子死亡 poll（无帽——一次性驱动；reap 清场防僵尸）。
+    // SAFETY: 稳态 loop 单线程独占（DESKTOP_STEADY_CHILD）。
+    if let Some(child) = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_STEADY_CHILD) } {
+        let mut obs = 0u64;
+        match berry_object_wait_one(child.hp, SIGNAL_TERMINATED, 0, &mut obs) {
+            BERRY_ERR_AGAIN => {}
+            0 if obs & SIGNAL_TERMINATED != 0 => {
+                let Ok(_code) = child.reap() else { trap() };
+                unsafe { *core::ptr::addr_of_mut!(DESKTOP_STEADY_CHILD) = None; }
+                let out = DESKTOP_STEADY_OUT.swap(0, Ordering::Relaxed) as Handle;
+                if out != 0 && berry_handle_close(out) != 0 {
+                    trap();
+                }
+                eco_line(console, b"steady: done");
+            }
+            _ => trap(),
+        }
+    }
 }
 
 /// berryctl desktop 单子命令一轮（bc_run_sub 同拓扑）：spawn（argv=

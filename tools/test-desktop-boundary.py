@@ -60,6 +60,11 @@ def reject_claims(text):
         window = text[text.rfind('\n', 0, match.start()) + 1:match.start()] + text[match.start():].split('\n', 1)[0]
         if PHASE_WINDOW.search(window) and re.search(r'启停|拉起|启动|runtime chain', match[0]):
             continue  # 相限定声明：仅在自检窗内的诚实边界表述。
+        # 稳态宣称豁免：steady_state=true 须同窗带 etc/desktop-steady 哨兵
+        # 限定（v2 接线后的诚实表述 = 哨兵门内稳态；无限定的真值宣称仍拒）。
+        if re.fullmatch(r'steady_state\s*=\s*true', match[0]) and re.search(
+                r'desktop-steady|steady-boundary\.v2', window, re.IGNORECASE):
+            continue
         raise ValueError(f'unsupported runtime claim: {match[0]}')
 
 
@@ -147,6 +152,11 @@ class DesktopBoundary(unittest.TestCase):
                       '稳态常驻 desktop serve 已完成'):
             with self.subTest(claim=claim), self.assertRaises(ValueError):
                 reject_claims(claim)
+        # v2 豁免面：steady_state=true 配 etc/desktop-steady 哨兵限定词放行
+        #（真接线后的诚实表述）；无限定仍拒。
+        reject_claims('steady_state=true under etc/desktop-steady sentinel gate')
+        with self.assertRaises(ValueError):
+            reject_claims('steady_state=true in production, no gate')
 
         receipt = RT_VERIFY(rt_sample(), Path('synthetic-rt.log'))
         self.assertEqual(receipt['schema'], 'berry.desktop-rt.v1')
