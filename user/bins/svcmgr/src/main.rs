@@ -30,6 +30,7 @@ use svcmgr::admission::{boot_fs, FsGrant};
 use svcmgr::apptail::{self, APP_TAIL_SZ};
 use svcmgr::dpgyield;
 use svcmgr::fontgift;
+use svcmgr::sigproto;
 use svcmgr::wakehints;
 
 use berry_sys::{
@@ -8191,14 +8192,6 @@ fn ui_face(
 
 // ---- P3 案 c：装载期验签守卫（dev 档 v1 最小形态——verifier 助手进程）----
 
-/// hex8 定宽发射（berry-verify `hex8` 解析的产侧镜像——双侧同改）。
-fn p3_hex8(out: &mut [u8; 8], v: u64) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for i in 0..8 {
-        out[7 - i] = HEX[((v >> (i * 4)) & 0xf) as usize];
-    }
-}
-
 /// P3 案 c 装载期守卫（ADR #77 / `docs/设备侧验签与账本落盘设计-v1.0.md`
 /// §1.3）：伴生 `app/<ID>.bap.sig` 在档（mkcpio `sig_companions` 同名直映，
 /// 轮十数据面）才起守卫——
@@ -8233,23 +8226,19 @@ fn p3_sig_guard(console: Handle, id: &[u8], bap_off: u64, bap_len: u64, step: &m
         return; // 无伴生 .sig：守卫惰性（现状直装，零扰动）
     };
     let Some((voff, vlen)) = cpio_find(H_ROOTFS, b"bin/berry-verify") else {
-        eco_app(console, id, b"sig nosvc"); // 助手件缺席（手工裁剪镜像面）
+        eco_app(console, id, sigproto::ECO_SIG_NOSVC); // 助手件缺席（手工裁剪镜像面）
         return;
     };
     let Some((pk_off, _pk_len)) = cpio_find(H_ROOTFS, b"etc/trust-pk") else {
-        eco_app(console, id, b"sig nopk"); // 锚件缺席（未布签名布景面）
+        eco_app(console, id, sigproto::ECO_SIG_NOPK); // 锚件缺席（未布签名布景面）
         return;
     };
     let mut args = [[0u8; 8]; 5];
-    p3_hex8(&mut args[0], bap_off);
-    p3_hex8(&mut args[1], bap_len);
-    p3_hex8(&mut args[2], sig_off);
-    p3_hex8(&mut args[3], sig_len);
-    p3_hex8(&mut args[4], pk_off);
+    sigproto::verify_argv(&mut args, bap_off, bap_len, sig_off, sig_len, pk_off);
     let argv: [&[u8]; 5] = [&args[0], &args[1], &args[2], &args[3], &args[4]];
     let mut rd = 0 as Handle;
     if berry_handle_duplicate(H_ROOTFS, RIGHT_READ | RIGHT_TRANSFER, &mut rd) != 0 {
-        eco_app(console, id, b"sig dup");
+        eco_app(console, id, sigproto::ECO_SIG_DUP);
         return;
     }
     match spawn_rootfs_elf(
@@ -8280,15 +8269,15 @@ fn p3_sig_guard(console: Handle, id: &[u8], bap_off: u64, bap_len: u64, step: &m
             if berry_handle_close(rd) != 0 {
                 trap();
             }
-            eco_app(console, id, b"sig spawn");
+            eco_app(console, id, sigproto::ECO_SIG_SPAWN);
         }
         Ok(child) => match child.reap() {
-            Ok(0) => eco_app(console, id, b"sig ok"),
+            Ok(0) => eco_app(console, id, sigproto::ECO_SIG_OK),
             // exit 1（验签拒）/2（用法·IO 面）同脸——词面细分随策略档刀。
-            Ok(_) => eco_app(console, id, b"sig bad"),
+            Ok(_) => eco_app(console, id, sigproto::ECO_SIG_BAD),
             // 30s 帽挂死：berry-exec 不冒险回收，句柄留存 = 有界泄漏
             // （v1 政策；标记族不 gate，eco 行 loud 兜底）。
-            Err(()) => eco_app(console, id, b"sig hang"),
+            Err(()) => eco_app(console, id, sigproto::ECO_SIG_HANG),
         },
     }
 }
@@ -8935,7 +8924,7 @@ fn app_launch(
                     trap();
                 }
                 let mut hx = [0u8; 8];
-                p3_hex8(&mut hx, ra.intent as u64);
+                sigproto::hex8_encode(&mut hx, ra.intent as u64);
                 let it_line = [b'i', b't', b' ', hx[6], hx[7]];
                 eco_app(console, id, &it_line);
             }
