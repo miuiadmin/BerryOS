@@ -474,6 +474,10 @@ struct LoopHost {
     /// 零漂移；键盘事件两路收敛点 on_key 喂入）。
     sem_disp_buf: [u8; 24],
     sem_disp_len: usize,
+    /// 运行期 BUIRELOAD 哨兵重组与代数（仅 smoke 且非生产形）。
+    bui_reload_buf: [u8; 12],
+    bui_reload_len: usize,
+    bui_generation: u32,
 }
 
 /// 帧循环入口（W2 面——`hw` = wm 客户端端柄（wm/present 同端混流，ADR #61
@@ -565,6 +569,9 @@ pub fn run(
         band_retry_ns: None,
         sem_disp_buf: [0; 24],
         sem_disp_len: 0,
+        bui_reload_buf: [0; 12],
+        bui_reload_len: 0,
+        bui_generation: 1,
     };
     // —— 开机事件环（契约 §6.1 第 27 行「LAUNCH_ROUTE | 路由与表订阅完成」）：
     //    `launcher: route on` 已打（main）、表订阅（上方 `subscribe_table`——
@@ -1367,8 +1374,23 @@ impl appshell::pump::HostHooks for LoopHost {
         n
     }
 
+}
+
+fn bui_reload_gate(smoke: bool, prod_form: bool) -> bool { smoke && !prod_form }
+
+fn bui_reload_scan(_buf: &mut [u8; 12], len: &mut usize, byte: u8) -> bool {
+    const PREFIX: &[u8] = b"BUIRELOAD\n";
+    if *len >= PREFIX.len() || byte != PREFIX[*len] {
+        *len = 0;
+        return false;
+    }
+    *len += 1;
+    if *len == PREFIX.len() { *len = 0; return true; }
+    false
+}
+
+impl LoopHost {
     /// 键盘消费面（输入链族批 2026-11-21，总审计 input-chain P1「键盘
-    /// 全链死三连」第三连——635dc0e62 曾落、14a9b16fa G0G1 sweep 连坐
     /// 回退后本批重建；Router/焦点路由面不含——归 B-infra 刀自理）：
     /// 覆写 on_key 接 [`keynav::seq_step`] 重组 ESC[A/B 序列，上/下键
     /// 落 pager 相邻页。三重门（2026-11-20 键盘消费刀原设计）：
@@ -1385,7 +1407,22 @@ impl appshell::pump::HostHooks for LoopHost {
     /// 该 wake 是键盘路径唯一起振面）——本覆写零 wake 笔零打印（翻页
     /// 非冒烟断言件，PAGE ok 是 swipe 自测标记）。
     fn on_key(&mut self, ui: &mut UiMain, code: u8, ts_ns: u64) {
-        // 轮 12 三片：SEMDISPATCH 哨兵重组（smoke 门内唯一可达——AI 代理经
+        if bui_reload_gate(self.smoke, self.prod_form)
+            && bui_reload_scan(&mut self.bui_reload_buf, &mut self.bui_reload_len, code)
+        {
+            if let Some((buf, len)) = crate::layout_io::load_bui_clock_runtime() {
+                if ui.set_text(self.desktop.clock, &buf[..len]).is_ok() {
+                    self.bui_generation = self.bui_generation.saturating_add(1);
+                    println!("launcher: BUISWAP gen={} ok", self.bui_generation);
+                } else {
+                    elog!("launcher: BUISWAP gen={} capacity", self.bui_generation.saturating_add(1));
+                }
+            } else {
+                elog!("launcher: BUISWAP gen={} bad-tlv", self.bui_generation.saturating_add(1));
+            }
+            return;
+        }
+
         // 正常输入链注入键序列，客机按 node_id 语义派发。常态短路零漂移；
         // Inactive 交还正常键路，Partial/Complete 吞掉不进 keynav）。
         if sem_dispatch_gate(self.smoke, self.prod_form) {

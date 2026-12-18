@@ -56,11 +56,17 @@ use crate::icons::AppEntry;
 /// 双侧执法单源）。
 const LAYOUT_KEY: ConfKey = ConfKey { path: b"LAYOUT.JSN\0", cap: LAYOUT_BYTES_MAX };
 const BUI_KEY: ConfKey = ConfKey { path: b"BUI.HOT\0", cap: 4096 };
+const BUI_HOT2_KEY: ConfKey = ConfKey { path: b"BUI.HOT2\0", cap: 4096 };
 
 /// 装载期 BUI 首片：只接受单个纯文本节点作为状态栏时钟覆盖。
 /// 这是装载换代，不是运行期热替换；任何坏帧都保留旧默认文本。
 pub fn load_bui_clock() -> Option<([u8; appshell::scene::STATUS_CLOCK_MAX], usize)> {
     let ReadOutcome::Bytes(blob) = read_key(&BUI_KEY) else { return None };
+    parse_bui_clock(&blob)
+}
+
+pub fn load_bui_clock_runtime() -> Option<([u8; appshell::scene::STATUS_CLOCK_MAX], usize)> {
+    let ReadOutcome::Bytes(blob) = read_key(&BUI_HOT2_KEY) else { return None };
     parse_bui_clock(&blob)
 }
 
