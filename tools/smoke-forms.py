@@ -24,6 +24,8 @@ smoke = runpy.run_path(str(TOOLS / 'smoke-app-grants.py'))
 require = smoke['require']
 catalog = smoke['catalog']
 WATCH_HEAP = rb'bsh: WATCHHEAP peak=([0-9]+) dyn=([0-9]+)\n'
+WATCH_ENTER = rb'bsh: WATCHENTER peak=([0-9]+) dyn=([0-9]+)\n'
+WATCH_EXIT = rb'bsh: WATCHEXIT peak=([0-9]+) dyn=([0-9]+)\n'
 
 
 def watch_heap(data):
@@ -40,7 +42,7 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def boot(kernel, rootfs, log, timeout, want):
+def boot(kernel, rootfs, log, timeout, want, *, prod=False, commands=()):
     """Boot one rootfs image with the shared smoke-app-grants QEMU shape.
 
     Same machine/profile as the shared boot (single fw_cfg rootfs volume,
@@ -59,9 +61,14 @@ def boot(kernel, rootfs, log, timeout, want):
             '-device', 'virtio-gpu-device', '-device', 'ramfb',
             '-fw_cfg', 'name=opt/berry/display,string=800x600@60',
             '-no-reboot']
+    prod_file = None
+    if prod:
+        prod_file = log.parent / 'noktest-probe'
+        prod_file.write_bytes(b'1')
+        args[args.index('-no-reboot'):args.index('-no-reboot')] = ['-fw_cfg', 'name=opt/berry/noktest,file=' + str(prod_file).replace(',', ',,')]
     deadline = time.monotonic() + timeout
     with log.open('xb') as stream:
-        vm = subprocess.Popen(args, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
+        vm = subprocess.Popen(args, cwd=ROOT, stdin=subprocess.PIPE if prod else subprocess.DEVNULL, stdout=stream,
                               stderr=subprocess.STDOUT)
         try:
             while time.monotonic() < deadline:
@@ -74,6 +81,11 @@ def boot(kernel, rootfs, log, timeout, want):
                 time.sleep(0.25)
             else:
                 raise TimeoutError(f'missing {want!r}: {log}')
+            if prod:
+                for command in commands:
+                    vm.stdin.write(command.encode() + b'\n')
+                    vm.stdin.flush()
+                    time.sleep(3.0)
         finally:
             if vm.poll() is None:
                 vm.terminate()
@@ -136,6 +148,19 @@ def main() -> int:
         require(absent not in data2,
                 f'watch form must not run the launcher shell ({absent!r} seen): {log2}')
 
+    # 腿三：生产交互形（noktest -> BERRY_PROD_FORM），真实命令驱动后读高水位。
+    log3 = args.output / 'forms-watch-prod.log'
+    data3 = boot(kernel, watch_rootfs, log3, args.timeout, rb'bsh> ', prod=True,
+                 commands=('ls', 'echo WATCH_CMD', 'cat /etc/boot-params.toml', 'exit'))
+    enter = re.search(WATCH_ENTER, data3)
+    leave = re.search(WATCH_EXIT, data3)
+    require(enter and leave, f'watch production heap markers missing: {log3}')
+    enter_peak, enter_dyn = map(int, enter.groups())
+    exit_peak, exit_dyn = map(int, leave.groups())
+    require(0 < enter_peak <= 1048576 and 0 < exit_peak <= 1048576,
+            f'watch production peak outside budget: {enter_peak}/{exit_peak}')
+    require(enter_dyn == 0 and exit_dyn == 0, f'watch production dynamic heap grew: {enter_dyn}/{exit_dyn}')
+
     receipt = {
         'schema': 'berry.forms.v1',
         'commit': subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
@@ -149,12 +174,16 @@ def main() -> int:
                       'shell': 'watch-small bsh (hexyl selftest park)',
                       'heap_peak_bytes': peak, 'dynamic_heap_bytes': dynamic,
                       'runtime_cap': 'dynamic-heap-off'},
+            'prod_interactive': {'log': log3.name, 'sha256': sha256(data3),
+                                'enter_peak': enter_peak, 'exit_peak': exit_peak,
+                                'dynamic_heap_bytes': exit_dyn, 'commands_driven': ['ls', 'echo WATCH_CMD', 'cat /etc/boot-params.toml', 'exit']},
         },
     }
     (args.output / 'forms.json').write_text(json.dumps(receipt, indent=2) + '\n',
                                              encoding='utf-8')
     print('PASS forms-standard.log launcher+apps+STD ok')
     print(f'PASS forms-watch.log bsh: WATCHHEAP peak={peak} dyn={dynamic}')
+    print(f'PASS forms-watch-prod.log bsh: WATCHENTER peak={enter_peak} dyn={enter_dyn}; WATCHEXIT peak={exit_peak} dyn={exit_dyn}')
     print('Forms checks passed')
     return 0
 

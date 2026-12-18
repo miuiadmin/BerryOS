@@ -354,6 +354,21 @@ fn missing_stdin() -> ! {
     std::process::exit(1);
 }
 
+/// watch-small production interactive evidence. This is deliberately gated at
+/// compile time: normal bsh never emits the lines, while the watch budget
+/// smoke can observe both entry and exit high-water marks without claiming a
+/// production-wide telemetry channel.
+#[cfg(feature = "watch-small")]
+#[inline(never)]
+fn watch_prod_heap_mark(kind: &str) {
+    println!(
+        "bsh: {} peak={} dyn={}",
+        kind,
+        berry_libc::alloc::heap_peak_bytes(),
+        berry_libc::alloc::dynamic_heap_bytes()
+    );
+}
+
 fn main() {
     // —— P5 v0：变量/状态壳（`&&` 自验与交互循环共享——`$?` 跨行语义）。
     let mut vars: Vec<(String, String)> = Vec::new();
@@ -715,6 +730,8 @@ fn interactive(vars: &mut Vec<(String, String)>, status: &mut i32) -> ! {
     if stdin_h() == 0 {
         missing_stdin();
     }
+    #[cfg(feature = "watch-small")]
+    watch_prod_heap_mark("WATCHENTER");
     // export 面刀 B4：environ → vars 播种（继承链闭环——子 bsh `echo $K`/
     // `env` 可见、which 的 PATH 来源链通）。脚本执行与分号注释刀起抽
     // [env_seed] 共享 fn（run_script 同调）；先于 rc_load——rc 后载同名
@@ -4500,6 +4517,8 @@ const HELP_SYNTAX_HEADS: &[&str] = &[
 /// 是本命令执行前的 `$?`）。非法实参打 usage 行后以 2 退出（POSIX 特殊
 /// 内建出错——非交互 shell 须退；交互态同退——bash 本真行为）。
 fn exit_arm(rest: &str, status: i32, out: &mut std::io::Stdout) -> ! {
+    #[cfg(feature = "watch-small")]
+    watch_prod_heap_mark("WATCHEXIT");
     let code = match exit_code_of(rest) {
         Ok(None) => status,
         Ok(Some(n)) => n,
