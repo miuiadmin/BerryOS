@@ -165,10 +165,8 @@ pub struct Tcp<'a> {
     pub payload: &'a [u8],
 }
 
-/// RFC1071 累加（不折叠）：BE 16 位字累加、奇尾字节进高半字（BE 语义 =
-/// 尾字节后补零）。u32 wrapping 加法精确可结合——**分段累加后折叠 == 整段
-/// 折叠**（UDP 校验和 = 伪头 + 头(置零镜像) + payload 三段分开喂的数学
-/// 前提）。
+/// Sum big-endian words, padding a final odd byte with zero. Callers must
+/// keep the unfolded sum within u32 and split only on word boundaries.
 fn rfc1071_sum(data: &[u8]) -> u32 {
     let mut sum: u32 = 0;
     let mut i = 0;
@@ -198,7 +196,18 @@ fn fold_invert(sum: u32) -> u16 {
 /// checksum 字段置零的字节串上算出后写入；解析侧对含 checksum 的
 /// 原样字节串复核 ==0（正确报文恒折叠为 0xFFFF → 取反 0）。
 pub fn checksum_rfc1071(data: &[u8]) -> u16 {
-    fold_invert(rfc1071_sum(data))
+    // Each block has at most 32768 words. Even with the previous folded
+    // sum, 32768 * 0xffff + 0xffff fits in u32. Only the last block may
+    // end with a partial word.
+    const BLOCK: usize = 1 << 16;
+    if data.len() <= BLOCK {
+        return fold_invert(rfc1071_sum(data));
+    }
+    let mut sum = 0u16;
+    for block in data.chunks(BLOCK) {
+        sum = !fold_invert(u32::from(sum) + rfc1071_sum(block));
+    }
+    !sum
 }
 
 /// 编码以太网帧头（写 out[0..14]；ethertype 只收 ARP/IPV4——其余 None，
@@ -427,7 +436,7 @@ pub fn encode_udp(
     m[4..6].copy_from_slice(&(total as u16).to_be_bytes());
     m[UDP_HDR_SZ..].copy_from_slice(payload);
     // 三段分开累加（伪头 / 头的 csum 置零镜像 / payload）——rfc1071_sum
-    // 的 u32 wrapping 加法精确可结合，等价于拼接整算（零拼缓冲）。
+    // 在这里的总长度上不会溢出，且分段点均在字边界。
     let pseudo = [
         src[0], src[1], src[2], src[3],
         dst[0], dst[1], dst[2], dst[3],
@@ -542,7 +551,7 @@ pub fn encode_tcp(
     }
     m[TCP_HDR_SZ + opt_len..].copy_from_slice(payload);
     // 三段分开累加（伪头 / 头+选项的 csum 置零镜像 / payload）——
-    // rfc1071_sum 的 u32 wrapping 加法精确可结合，等价拼接整算。
+    // 此处总和不溢出，且分段点均在字边界，等价于拼接整算。
     let pseudo = [
         src[0], src[1], src[2], src[3],
         dst[0], dst[1], dst[2], dst[3],
