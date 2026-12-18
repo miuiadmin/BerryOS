@@ -198,12 +198,21 @@ impl TermCore {
         // 常规字节解释。
         match b {
             b'\n' => {
-                // 尾段整段成完成行（先拷出脱离借用——push_line 需 &mut self）。
+                // The tail becomes the completed line: its chunks are copied
+                // straight from the tail into the row ring — disjoint fields,
+                // so no temporary full-line buffer (empty tail still files
+                // one empty row; long tails soft-wrap exactly like push_line).
                 let n = self.tail_len;
-                let mut line = [0u8; TAIL_MAX];
-                line[..n].copy_from_slice(&self.tail[..n]);
+                let cap = self.cap;
+                Self::push_line_at(
+                    &mut self.rows,
+                    &mut self.lens,
+                    &mut self.head,
+                    &mut self.used,
+                    cap,
+                    &self.tail[..n],
+                );
                 self.tail_len = 0;
-                self.push_line(&line[..n]);
             }
             b'\r' => {} // 丢弃（bsh 回显词汇表无 \r）
             0x08 => {
@@ -225,28 +234,55 @@ impl TermCore {
     /// 完成行入环（软换行）：超 LINE_MAX 按 64B 切多物理行；空行入一条
     /// 空行（bsh 空命令的回显行形态）。
     pub fn push_line(&mut self, bytes: &[u8]) {
+        let cap = self.cap;
+        Self::push_line_at(&mut self.rows, &mut self.lens, &mut self.head, &mut self.used, cap, bytes);
+    }
+
+    /// Ring-field split-borrow form of [`Self::push_line`]: the `\n` arm
+    /// pushes straight from `tail` while the ring fields are borrowed
+    /// mutably — tail and ring are disjoint fields, so no temporary line
+    /// buffer is needed.
+    fn push_line_at(
+        rows: &mut [[u8; LINE_MAX]; TERM_ROWS_MAX],
+        lens: &mut [usize; TERM_ROWS_MAX],
+        head: &mut usize,
+        used: &mut usize,
+        cap: usize,
+        bytes: &[u8],
+    ) {
         if bytes.is_empty() {
-            self.push_row(&[]);
+            Self::push_row_at(rows, lens, head, used, cap, &[]);
             return;
         }
         for c in bytes.chunks(LINE_MAX) {
-            self.push_row(c);
+            Self::push_row_at(rows, lens, head, used, cap, c);
         }
     }
 
-    /// 单物理行入环（≤LINE_MAX；满环覆写最老行并推进 head）。
-    fn push_row(&mut self, bytes: &[u8]) {
+    /// Push one physical row into the ring (len ≤ LINE_MAX; a full ring
+    /// overwrites the oldest row and advances head). Ring fields are
+    /// explicit parameters so a caller holding a borrow of `tail` can push
+    /// straight from it (disjoint fields, no temporary line buffer).
+    fn push_row_at(
+        rows: &mut [[u8; LINE_MAX]; TERM_ROWS_MAX],
+        lens: &mut [usize; TERM_ROWS_MAX],
+        head: &mut usize,
+        used: &mut usize,
+        cap: usize,
+        bytes: &[u8],
+    ) {
         let n = bytes.len();
-        if self.used < self.cap {
-            let idx = (self.head + self.used) % self.cap;
-            self.rows[idx][..n].copy_from_slice(bytes);
-            self.lens[idx] = n;
-            self.used += 1;
+        if *used < cap {
+            let idx = (*head + *used) % cap;
+            rows[idx][..n].copy_from_slice(bytes);
+            lens[idx] = n;
+            *used += 1;
         } else {
-            // 满环：head 位即被顶掉的最老行（覆写 + 推进）。
-            self.rows[self.head][..n].copy_from_slice(bytes);
-            self.lens[self.head] = n;
-            self.head = (self.head + 1) % self.cap;
+            // Full ring: the head slot is the oldest row being displaced
+            // (overwrite + advance).
+            rows[*head][..n].copy_from_slice(bytes);
+            lens[*head] = n;
+            *head = (*head + 1) % cap;
         }
     }
 
@@ -1028,6 +1064,39 @@ mod tests {
         ];
         for e in &table {
             assert_eq!(e.converge(), DeathVerdict::TerminateThenReap);
+        }
+    }
+}
+
+#[cfg(test)]
+mod newline_equivalence {
+    use super::*;
+
+    #[test]
+    fn committing_a_batched_tail_matches_pushing_the_line() {
+        for cap in [TERM_ROWS_MIN, 12, TERM_ROWS_MAX] {
+            let mut fed = TermCore::with_rows(cap);
+            let mut direct = TermCore::with_rows(cap);
+            for n in 0..=TAIL_MAX {
+                let line = vec![b'a' + (n % 26) as u8; n];
+                for part in line.chunks(17) {
+                    fed.feed(part);
+                }
+                fed.feed(&[10]);
+                direct.push_line(&line);
+                assert!(fed.tail().is_empty());
+                assert_eq!(fed.input_index(), direct.input_index());
+                let first = fed.input_index() - n.div_ceil(LINE_MAX).max(1);
+                for (i, chunk) in line.chunks(LINE_MAX).enumerate() {
+                    assert_eq!(fed.view_row(first + i), chunk);
+                }
+                if n == 0 {
+                    assert_eq!(fed.view_row(first), b"");
+                }
+                for y in 0..=fed.input_index() {
+                    assert_eq!(fed.view_row(y), direct.view_row(y));
+                }
+            }
         }
     }
 }
