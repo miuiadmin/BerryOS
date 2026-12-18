@@ -27,7 +27,7 @@ def self_test():
       ('remove-gate', frame.replace('bui_reload_gate(self.smoke, self.prod_form)', 'true', 1), layout),
       ('remove-scan', frame.replace('bui_reload_scan(&mut self.bui_reload_buf, &mut self.bui_reload_len, code)', 'bui_reload_scan_untrusted(&mut self.bui_reload_buf, &mut self.bui_reload_len, code)', 1), layout),
       ('remove-atomic-set', frame.replace('ui.set_text(self.desktop.clock, &buf[..len])', 'ui.set_text(0, &buf[..len])', 1), layout),
-      ('remove-parser', frame, layout.replace('parse_bui_clock_override','parse_bui_clock_unsafe',1)),
+      ('remove-parser', frame, layout.replace('parse_bui_clock_override','parse_bui_clock_unsafe')),
       ('remove-mark', frame.replace('BUISWAP gen=', 'BUI_OTHER gen=', 1), layout),
     ]
     for name, f, l in muts:
