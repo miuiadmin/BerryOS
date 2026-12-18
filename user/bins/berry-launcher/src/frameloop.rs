@@ -121,6 +121,7 @@ use crate::desktop::{self, Desktop, NavNodes, POWER_ARM_WINDOW_NS};
 use crate::icons;
 use crate::inputfeed::{self, Router, FEEDERS_MAX};
 use crate::keynav;
+use crate::layout_io::{bui_hot2_is_bad, take_bui_hot2_runtime};
 use crate::settings_io;
 use crate::syspages;
 
@@ -1410,14 +1411,16 @@ impl LoopHost {
         if bui_reload_gate(self.smoke, self.prod_form)
             && bui_reload_scan(&mut self.bui_reload_buf, &mut self.bui_reload_len, code)
         {
-            if let Some((buf, len)) = crate::layout_io::load_bui_clock_runtime() {
+            // 预读 stash 应用（零 fs——帧环 fs 会按帽卡住桌面，gui_guard
+            // 布局数据面门）：boot 期 stash_bui_hot2 已完成读与解析分型。
+            if let Some((buf, len)) = take_bui_hot2_runtime() {
                 if ui.set_text(self.desktop.clock, &buf[..len]).is_ok() {
                     self.bui_generation = self.bui_generation.saturating_add(1);
                     println!("launcher: BUISWAP gen={} ok", self.bui_generation);
                 } else {
                     elog!("launcher: BUISWAP gen={} capacity", self.bui_generation.saturating_add(1));
                 }
-            } else {
+            } else if bui_hot2_is_bad() {
                 elog!("launcher: BUISWAP gen={} bad-tlv", self.bui_generation.saturating_add(1));
             }
             return;

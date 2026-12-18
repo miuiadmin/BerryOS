@@ -65,9 +65,42 @@ pub fn load_bui_clock() -> Option<([u8; appshell::scene::STATUS_CLOCK_MAX], usiz
     parse_bui_clock(&blob)
 }
 
-pub fn load_bui_clock_runtime() -> Option<([u8; appshell::scene::STATUS_CLOCK_MAX], usize)> {
-    let ReadOutcome::Bytes(blob) = read_key(&BUI_HOT2_KEY) else { return None };
-    parse_bui_clock(&blob)
+/// 运行期 BUI 帧的**boot 期预读 stash**：fs 读只发生在装载相位（gui_guard
+/// 禁运行环 fs 入口——帧环一次 fs 请求会按帽卡住桌面）。坏帧在装载期就
+/// 分型入 stash，运行环零 fs 零阻塞。
+pub enum BuiHot2Stash {
+    Absent,
+    Bad,
+    Ok(([u8; appshell::scene::STATUS_CLOCK_MAX], usize)),
+}
+
+static mut BUI_HOT2_STASH: BuiHot2Stash = BuiHot2Stash::Absent;
+
+/// 装载相位调用（main 布局装载点旁）；一次性读 + 解析 + 入仓。
+pub fn stash_bui_hot2() {
+    let stash = match read_key(&BUI_HOT2_KEY) {
+        ReadOutcome::Bytes(blob) => match parse_bui_clock(&blob) {
+            Some(v) => BuiHot2Stash::Ok(v),
+            None => BuiHot2Stash::Bad,
+        },
+        _ => BuiHot2Stash::Absent,
+    };
+    unsafe { BUI_HOT2_STASH = stash };
+}
+
+/// 运行环取帧：只读 stash，零 fs（on_key 哨兵触发应用）。
+pub fn take_bui_hot2_runtime() -> Option<([u8; appshell::scene::STATUS_CLOCK_MAX], usize)> {
+    unsafe {
+        if let BuiHot2Stash::Ok(v) = BUI_HOT2_STASH {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// 运行环坏帧分型（Absent 静默——与 #237 缺席纪律一致）。
+pub fn bui_hot2_is_bad() -> bool {
+    unsafe { matches!(BUI_HOT2_STASH, BuiHot2Stash::Bad) }
 }
 
 fn parse_bui_clock(blob: &[u8]) -> Option<([u8; appshell::scene::STATUS_CLOCK_MAX], usize)> {
