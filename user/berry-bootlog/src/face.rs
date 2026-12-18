@@ -445,48 +445,24 @@ impl Face {
 /// 前缀留给下一段续拼，行内中段的非法字节照常推进（交给 `utf8::decode` 换占位框），
 /// 不提前在非法字节处截断整行；没有可切字节时由调用方 `.max(1)` 保底。
 fn last_boundary(buf: &[u8]) -> usize {
-    let mut i = 0;
-    let mut last = 0;
-    while i < buf.len() {
-        let (need, lo, hi) = match buf[i] {
-            0x00..=0x7F => {
-                i += 1;
-                last = i;
-                continue;
+    // An incomplete UTF-8 scalar has at most three bytes. A valid lead
+    // cannot be a continuation of a scalar starting before this window.
+    for start in (buf.len().saturating_sub(3)..buf.len()).rev() {
+        match buf[start] {
+            0x80..=0xBF => continue,
+            0xC2..=0xF4 => {
+                // Only a legal but incomplete prefix may cross the hard cut.
+                if let Err(err) = core::str::from_utf8(&buf[start..]) {
+                    if err.error_len().is_none() {
+                        return start;
+                    }
+                }
             }
-            0xC2..=0xDF => (1, 0x80u8, 0xBFu8),
-            0xE0 => (2, 0xA0, 0xBF),
-            0xE1..=0xEC | 0xEE..=0xEF => (2, 0x80, 0xBF),
-            0xED => (2, 0x80, 0x9F),
-            0xF0 => (3, 0x90, 0xBF),
-            0xF1..=0xF3 => (3, 0x80, 0xBF),
-            0xF4 => (3, 0x80, 0x8F),
-            _ => {
-                i += 1;
-                last = i;
-                continue;
-            }
-        };
-        let rem = buf.len() - i - 1;
-        let valid_tail = |k: usize| {
-            (k < 1 || (lo..=hi).contains(&buf[i + 1]))
-                && buf[i + 1 + usize::from(k >= 1)..i + 1 + k]
-                    .iter()
-                    .all(|&b| (0x80..=0xBF).contains(&b))
-        };
-        if rem >= need && valid_tail(need) {
-            i += need + 1;
-            last = i;
-        } else if rem < need && valid_tail(rem) {
-            // 落在缓冲尾部的合法残缺前缀：留给下一段与后续字节续拼。
-            break;
-        } else {
-            // 行内非法序列或已越界的第二字节：推进一字节继续扫到尾。
-            i += 1;
-            last = i;
+            _ => {}
         }
+        break;
     }
-    last
+    buf.len()
 }
 
 /// 心跳文本 `waiting <svc> <secs>s` 写进 `out`，返回字节数；`out` 不够返回
@@ -792,6 +768,22 @@ mod tests {
         let l = Layout::for_screen(1088, 1920);
         let f = Face::for_layout(&l).unwrap();
         assert_eq!((f.cols(), f.rows(), f.cap()), (134, 119, DEFAULT_CAP));
+    }
+
+    #[test]
+    fn hard_cut_retains_only_a_completable_suffix() {
+        for prefix in [b"".as_slice(), b"abc", &[0xff, 0xe0, 0x80], &[0xf0, 0x90, 0x80, 0x80]] {
+            for ch in ['a', 'é', '界', '🫐'] {
+                let mut bytes = [0; 4];
+                let encoded = ch.encode_utf8(&mut bytes).as_bytes();
+                for len in 0..=encoded.len() {
+                    let mut input = prefix.to_vec();
+                    input.extend_from_slice(&encoded[..len]);
+                    let expected = if len == encoded.len() { input.len() } else { prefix.len() };
+                    assert_eq!(last_boundary(&input), expected, "{input:?}");
+                }
+            }
+        }
     }
 
     /// last_boundary：纯 ASCII 切满、末尾残缺序列之前切、非法字节按一字节。
