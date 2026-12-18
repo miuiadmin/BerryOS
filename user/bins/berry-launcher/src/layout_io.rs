@@ -43,6 +43,7 @@ use berry_appshell as appshell;
 use berry_layout::{parse, LAYOUT_BYTES_MAX};
 
 use appshell::conf::{read_key, write_key, ConfKey, ReadOutcome};
+use berry_svcctl::parse_bui_clock_override;
 
 pub use appshell::launchlayout::{
     default_layout, encode_owned, owned_from, same_cells, smoke_payload_matches, smoke_variant,
@@ -54,6 +55,21 @@ use crate::icons::AppEntry;
 /// 相对路径同形）。单簇帽 = `LAYOUT_BYTES_MAX`（2048——berry-layout
 /// 双侧执法单源）。
 const LAYOUT_KEY: ConfKey = ConfKey { path: b"LAYOUT.JSN\0", cap: LAYOUT_BYTES_MAX };
+const BUI_KEY: ConfKey = ConfKey { path: b"BUI.HOT\0", cap: 4096 };
+
+/// 装载期 BUI 首片：只接受单个纯文本节点作为状态栏时钟覆盖。
+/// 这是装载换代，不是运行期热替换；任何坏帧都保留旧默认文本。
+pub fn load_bui_clock() -> Option<([u8; appshell::scene::STATUS_CLOCK_MAX], usize)> {
+    let ReadOutcome::Bytes(blob) = read_key(&BUI_KEY) else { return None };
+    parse_bui_clock(&blob)
+}
+
+fn parse_bui_clock(blob: &[u8]) -> Option<([u8; appshell::scene::STATUS_CLOCK_MAX], usize)> {
+    let val = berry_svcctl::parse_bui_clock_override(blob, appshell::scene::STATUS_CLOCK_MAX)?;
+    let mut text = [0u8; appshell::scene::STATUS_CLOCK_MAX];
+    text[..val.len()].copy_from_slice(val);
+    Some((text, val.len()))
+}
 
 /// 冒烟相哨兵文件（8.3 大写；smoke-image 交互相数据盘根造此件）。**授权
 /// 面 = 内容不是文件名**：仅当载荷逐字节 == [`SMOKE_MAGIC`] 才进 [`load`]
