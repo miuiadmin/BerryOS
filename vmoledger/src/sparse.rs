@@ -289,7 +289,9 @@ impl RadixPageLedger {
     pub fn ensure_committed(&self, offset: usize, len: usize) -> Result<(), VmoError> {
         let Some(end) = offset.checked_add(len) else { return Err(VmoError::OutOfRange) };
         let (first, last) = (offset / PAGE_SIZE, end.div_ceil(PAGE_SIZE));
-        if first >= last {
+        // An empty range covers no page and always succeeds: an unaligned
+        // `offset` in a hole must not be mistaken for a one-page request.
+        if len == 0 || first >= last {
             return Ok(());
         }
         match self.backing {
@@ -941,5 +943,34 @@ mod tests {
         assert_eq!(refs.release(7), Release::Shared(1));
         assert_eq!(refs.release(7), Release::Last);
         assert_eq!((refs.frames(), refs.get(7), refs.metadata_bytes()), (0, 0, 0));
+    }
+
+    /// An empty range covers no page and must always succeed: an unaligned
+    /// `offset` landing on a hole (uncommitted page, or past the end of the
+    /// object) must not be mistaken for a one-page request.
+    #[test]
+    fn ensure_committed_empty_range_on_unaligned_hole() {
+        let mut led = RadixPageLedger::new_anon(4 * PAGE_SIZE).unwrap();
+        led.reserve(0, PAGE_SIZE).unwrap();
+        led.mark_committed(0, Some(PAGE_SIZE)).unwrap();
+        // Page 0 is committed; page 1 is a hole.
+        assert!(led.ensure_committed(PAGE_SIZE / 2, 0).is_ok(), "committed page");
+        assert!(led.ensure_committed(PAGE_SIZE + PAGE_SIZE / 2, 0).is_ok(), "unaligned hole");
+        assert!(led.ensure_committed(3 * PAGE_SIZE + 1, 0).is_ok(), "last page, uncommitted");
+        assert!(led.ensure_committed(4 * PAGE_SIZE + 123, 0).is_ok(), "past the end");
+        // Sanity: a non-empty range over the same hole is still rejected.
+        assert!(matches!(
+            led.ensure_committed(PAGE_SIZE + PAGE_SIZE / 2, 1),
+            Err(VmoError::NotCommitted)
+        ));
+        assert!(led.ensure_committed(0, PAGE_SIZE).is_ok());
+
+        // MMIO: the same rule holds past the end of the window.
+        let mmio = RadixPageLedger::new_mmio(0x1000_0000, PAGE_SIZE).unwrap();
+        assert!(mmio.ensure_committed(PAGE_SIZE + 1, 0).is_ok(), "past the MMIO window");
+        assert!(matches!(
+            mmio.ensure_committed(PAGE_SIZE + 1, 1),
+            Err(VmoError::NotCommitted)
+        ));
     }
 }
