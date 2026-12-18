@@ -402,7 +402,19 @@ impl PageLedger {
 
     /// 校验 `[offset, offset+len)` 全部落已提交页（read/write 前置）。
     pub fn ensure_committed(&self, offset: usize, len: usize) -> Result<(), VmoError> {
-        for page in offset / PAGE_SIZE..(offset + len).div_ceil(PAGE_SIZE) {
+        // An empty range covers no page and must always pass, even when an
+        // unaligned offset sits inside an uncommitted page: the page span
+        // `offset/PAGE_SIZE..ceil(offset/PAGE_SIZE)` is non-empty there and
+        // would otherwise turn a zero-byte request into NotCommitted.
+        if len == 0 {
+            return Ok(());
+        }
+        // Checked end arithmetic: `offset + len` overflow folds to OutOfRange
+        // (same law as check_bounds) instead of wrapping around.
+        let Some(end) = offset.checked_add(len) else {
+            return Err(VmoError::OutOfRange);
+        };
+        for page in offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
             if self.page_pa(page).is_none() {
                 return Err(VmoError::NotCommitted);
             }
@@ -1053,6 +1065,33 @@ mod tests {
             led.ensure_committed(0, KIB4 + 1),
             Err(VmoError::NotCommitted)
             ), "半段未提交整段拒");
+    }
+
+    #[test]
+    fn ensure_committed_empty_range_passes_on_unaligned_holes() {
+        // Empty ranges cover no page and must always pass, even when the
+        // unaligned offset sits inside an uncommitted page (hole). Before the
+        // fix the page span `offset/PAGE_SIZE..ceil(offset/PAGE_SIZE)` was
+        // non-empty there and a zero-byte request came back NotCommitted.
+        let mut led = PageLedger::new_anon(2 * KIB4).unwrap();
+        led.mark_committed(0, Some(0x1000_0000)); // page 1 stays a hole
+        for off in [0, 0x800, KIB4 - 1, KIB4, KIB4 + 0x800, 2 * KIB4 - 1, 2 * KIB4] {
+            assert!(led.ensure_committed(off, 0).is_ok(), "empty range off={off:#x}");
+        }
+        // Same law through the read/write gate (bounds pass; committed gate must not misfire).
+        assert_eq!(copy_gate(&led, KIB4 + 0x800, 0), Ok(()));
+        // Contrast: a one-byte window inside the hole is still refused.
+        assert_eq!(led.ensure_committed(KIB4 + 0x800, 1), Err(VmoError::NotCommitted));
+        assert_eq!(copy_gate(&led, KIB4 + 0x800, 1), Err(VmoError::NotCommitted));
+        // A fully committed ledger still passes real ranges.
+        led.mark_committed(1, Some(0x1000_0000 + KIB4));
+        assert_eq!(led.ensure_committed(0x800, KIB4), Ok(()));
+        // Checked end arithmetic: `offset + len` overflow folds to OutOfRange
+        // (no wrap-around, no debug overflow panic), same law as check_bounds.
+        assert_eq!(led.ensure_committed(usize::MAX, 1), Err(VmoError::OutOfRange));
+        assert_eq!(led.ensure_committed(usize::MAX - 1, usize::MAX), Err(VmoError::OutOfRange));
+        // Empty range at the top of the domain: nothing to cover, still Ok.
+        assert_eq!(led.ensure_committed(usize::MAX, 0), Ok(()));
     }
 
     #[test]
