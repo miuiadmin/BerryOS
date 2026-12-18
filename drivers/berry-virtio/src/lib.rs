@@ -190,6 +190,11 @@ pub fn get_u64(buf: &[u8], off: usize) -> Option<u64> {
 
 /// 写 split 描述符 `idx`（addr/len/flags/next；next 仅 NEXT 位置时有效——
 /// 调用方纪律，此处不解释字段）。
+///
+/// On failure, the buffer is unchanged. The full 16-byte extent of entry `idx` is checked against
+/// `ring.len()` before the first byte is stored. A ring too short for the whole
+/// entry yields `None` with `ring` untouched; once the
+/// check passes, the four field stores cannot fail.
 pub fn put_desc(
     ring: &mut [u8],
     lay: &RingLayout,
@@ -203,6 +208,9 @@ pub fn put_desc(
         return None;
     }
     let off = lay.desc_off.checked_add(idx.checked_mul(DESC_SZ)?)?;
+    if off.checked_add(DESC_SZ)? > ring.len() {
+        return None; // extent check precedes every store: no partial descriptor
+    }
     put_u64(ring, off, addr)?;
     put_u32(ring, off + 8, len)?;
     put_u16(ring, off + 12, flags)?;
@@ -235,9 +243,19 @@ pub fn used_idx(ring: &[u8], lay: &RingLayout) -> Option<u16> {
 /// `used.idx` 都写成 `published`，其余字节不动（调用方给的是清过零的页）。
 /// 之后第一条 [`publish`] 得到 `published + 1`，与设备写回的 `used.idx` 对齐。
 /// `published` 为零是空操作的等价形（复位初始化的路也走它，不分叉）。
+///
+/// On failure, the buffer is unchanged. The extents of both `avail.idx` and `used.idx` are checked
+/// against `ring.len()` before the first byte is stored. A ring too short for
+/// either field (or an offset that overflows) yields `None` with `ring`
+/// untouched; once the checks pass, neither store can fail.
 pub fn seed_live(ring: &mut [u8], lay: &RingLayout, published: u16) -> Option<()> {
-    put_u16(ring, lay.avail_off.checked_add(2)?, published)?;
-    put_u16(ring, lay.used_off.checked_add(2)?, published)
+    let avail_idx = lay.avail_off.checked_add(2)?;
+    let used_idx = lay.used_off.checked_add(2)?;
+    if avail_idx.checked_add(2)? > ring.len() || used_idx.checked_add(2)? > ring.len() {
+        return None; // extent checks precede every store: no partial seed
+    }
+    put_u16(ring, avail_idx, published)?;
+    put_u16(ring, used_idx, published)
 }
 
 /// used ring 第 `i` 项（id u32 + len u32）——id = 完成请求的头描述符号。

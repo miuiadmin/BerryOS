@@ -390,3 +390,25 @@ fn gpu_ctrl_types_and_sizes_match_the_uapi_header() {
         assert_eq!(got, want, "{name}");
     }
 }
+
+#[test]
+fn rejected_descriptor_keeps_the_ring_intact() {
+    let layout = RingLayout::new(16).unwrap();
+    for end in 16..32 {
+        let mut ring = [0xa5; 32];
+        assert_eq!(put_desc(&mut ring[..end], &layout, 1, 42, 512, 1, 2), None);
+        assert_eq!(ring, [0xa5; 32], "end={end}");
+    }
+}
+
+#[test]
+fn rejected_seed_keeps_both_indices_intact() {
+    let mut layout = RingLayout::new(16).unwrap();
+    let mut ring = vec![0xa5; layout.used_off + 3];
+    let before = ring.clone();
+    for offset in [layout.used_off, usize::MAX - 2, usize::MAX] {
+        layout.used_off = offset;
+        assert_eq!(seed_live(&mut ring, &layout, 7), None);
+        assert_eq!(ring, before);
+    }
+}

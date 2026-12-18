@@ -43,10 +43,12 @@ pub struct VirtioInputEvent {
     pub value: u32,
 }
 
-/// 编事件到 `buf[off..off+8]`（LE 逐字段）。缓冲不足拒 None——「编不出就
-/// 拒绝，不截断」（调用方缓冲 = eventq 预投读缓冲的暂存页；失败可能留
-/// 部分写入，调用方按 None 整体弃用，同 `put_desc` 形态）。
+/// Encode a little-endian event. An invalid offset or short buffer returns
+/// `None` without modifying any bytes.
 pub fn put_input_event(buf: &mut [u8], off: usize, ev: &VirtioInputEvent) -> Option<()> {
+    if off.checked_add(INPUT_EVENT_SZ)? > buf.len() {
+        return None;
+    }
     put_u16(buf, off, ev.ev_type)?;
     put_u16(buf, off + 2, ev.code)?;
     put_u32(buf, off + 4, ev.value)
@@ -389,6 +391,30 @@ mod input_tests {
         assert!(get_input_event(&buf, 8).is_some());
         assert!(get_input_event(&buf, 9).is_none());
         assert!(get_input_event(&tiny, 0).is_none());
+    }
+
+    #[test]
+    fn event_put_short_write_leaves_buffer_unchanged() {
+        // Regression: a rejected put must not store a single byte. The old
+        // field-by-field `?` chain wrote the leading u16 fields before failing
+        // on the trailing u32, leaving a partial frame behind.
+        let ev = VirtioInputEvent { ev_type: EV_KEY, code: BTN_TOUCH, value: 0x0403_0201 };
+        let mut buf = [0xaau8; 16];
+        let before = buf;
+        assert!(put_input_event(&mut buf, 9, &ev).is_none()); // window crosses the tail
+        assert!(put_input_event(&mut buf, usize::MAX, &ev).is_none()); // offset overflow
+        assert_eq!(buf, before, "rejected put must leave the buffer untouched");
+        // Every short-buffer shape 0..8B (2..8B are the sizes that used to take
+        // partial writes) stays byte-identical after a rejected put.
+        let mut tiny = [0xaau8; INPUT_EVENT_SZ];
+        for len in 0..INPUT_EVENT_SZ {
+            assert!(put_input_event(&mut tiny[..len], 0, &ev).is_none());
+            assert_eq!(tiny, [0xaa; INPUT_EVENT_SZ], "{len}B short buffer must be untouched");
+        }
+        // Exact fit still encodes fully; bytes outside the window stay put.
+        assert_eq!(put_input_event(&mut buf, 8, &ev), Some(()));
+        assert_eq!(&buf[8..], &[0x01, 0x00, 0x4a, 0x01, 0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(&buf[..8], &[0xaa; 8]);
     }
 
     #[test]
