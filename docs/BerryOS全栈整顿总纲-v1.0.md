@@ -41,7 +41,7 @@
 
 | 轮 | 级 | 目标与验收 | 涉及面 |
 |---|---|---|---|
-| 01 文档与门禁先行 | P0 | 本总纲落库 + 索引双向修复（断链/漏录/十维标记回写）；后续建 `tools/docs-audit.py` 接入 host-tests 校验基准指纹、索引覆盖与取代链，变异样本必须失败 | docs/、tools/ |
+| 01 文档与门禁先行 | P0 | 本总纲落库 + 索引双向修复（断链/漏录/十维标记回写）；后续建 `tools/docs-audit.py` 接入 host-tests 校验基准指纹、索引覆盖与取代链，变异样本必须失败（**已落 2026-12-18**：三面执法 + 5 变异矩阵全红，索引两处现行标签误标（BerryDesign-F3/BerrySession-P1）与 MIRROR/轮次实施记录漏录已修，淘汰账恰 56 件、非现行 57 ≥ 56；回执 `berry.docs-audit.v1`） | docs/、tools/ |
 | 02 x86 从单例到清单装载 | P0 | 换窗执行由钉死单子升级为按清单装载与退出回收；`tools/test-x86-multiapp.py` 验三种程序乱序重启与越界失败；旧单例降为夹具记录 | arch/x86_64/、user/、tools/ |
 | 03 四棵树与能力沙箱 | P0 | 按归属实现 /sys /apps /user /tmp；`tools/smoke-tree-layout.py` 验跨应用拒写、掉电恢复、重启清 tmp、user 字节不变 | fs/、user/bins/svcmgr/、tools/ |
 | 04 六维实测闭环 | P0 | 同代 HardwareCaps 与 RuntimePressure 分发六端并收执行回执；`tools/smoke-tier-loop.py` 验降档与滞回恢复 | tierface/、kernel/、drivers/、user/ |
