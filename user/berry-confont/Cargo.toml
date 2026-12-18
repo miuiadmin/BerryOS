@@ -1,0 +1,12 @@
+[package]
+name = "berry-confont"
+version = "0.1.0"
+edition = "2021"
+# 控制台字体统一面（wip/x86-shell-font）：x86 EFI 窗口与 aarch64 内核镜像
+# 控制台共用的单源点阵 + UTF-8 解码。表在 src/font_data.rs（生成件——
+# tools/genconfont.py 产，勿手编；字源 BerrySansSC-Regular.otf 思源黑体 SC
+# 子集，SIL OFL 1.1）。本 crate 零依赖零分配；口径与 berry-bootlog 的 cjk16
+# 对偶（行自上而下、字节内 MSB=最左列、宽形每行两字节）。
+license = "Apache-2.0"
+
+[dependencies]

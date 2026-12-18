@@ -14,8 +14,10 @@ berry-hal-aarch64 = { path = "../arch/aarch64" }
 # no_std 纯函数 crate，全 GPR 指令、零堆——装载器第 0 帧与 guifbd 开机面同一份代码；
 # 跨工作区 path 依赖 = 仓内先例。verbose 形字形的 berry-fbcon 依赖随镜像路径退役）。
 berry-bootprogress = { path = "../user/berry-bootprogress" }
-# Same self-drawn font as the x86 EFI console. No GUI service in the Shell rootfs.
-berry-fbcon = { path = "../user/berry-fbcon" }
+# 统一控制台字体面（wip/x86-shell-font）：BerrySansSC 点阵（ASCII+CJK 3500
+# +Latin 窄形+全宽符号）+ UTF-8 解码——与 x86 EFI 窗口同源同表。原
+# berry-fbcon 自绘 8×16 表在内核侧退役（aarch64 gfx s2/s3 档照旧用）。
+berry-confont = { path = "../user/berry-confont" }
 # W3-Q106：vDSO 数据页布局与换算单源（user/berry-vdsoface——先例同
 # berry-fbcon 跨工作区 path；消费 = 本 crate vdso.rs 建页 + berry-sys
 # fast path 同源镜像）。

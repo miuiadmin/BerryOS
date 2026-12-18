@@ -6,6 +6,7 @@ use super::{inb, outb};
 
 #[path = "efi_set1.rs"]
 mod set1;
+pub(super) use set1::{PGDN_SENTINEL, PGUP_SENTINEL};
 
 const DATA: u16 = 0x60;
 const STATUS: u16 = 0x64;

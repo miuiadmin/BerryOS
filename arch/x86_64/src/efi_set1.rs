@@ -6,6 +6,12 @@ const LEFT_CTRL: u8 = 4;
 const RIGHT_CTRL: u8 = 8;
 const E0: u8 = 0xe0;
 
+/// PgUp 滚回哨兵（仅内核读拦截面消费，用户态永不见——控制台写字节域
+/// 32..=126 与 8|9|10|12|13|27 之外）。
+pub(crate) const PGUP_SENTINEL: u8 = 0xFE;
+/// PgDn 滚回哨兵。
+pub(crate) const PGDN_SENTINEL: u8 = 0xFF;
+
 #[derive(Default)]
 pub(crate) struct Decoder {
     pub(crate) mods: u8,
@@ -44,6 +50,11 @@ impl Decoder {
                         return match code {
                             0x1c => Some(b'\n'),
                             0x35 => Some(b'/'),
+                            // PgUp/PgDn（E0 49/51）：控制台滚回哨兵（main 读
+                            // 拦截面消费，不透传用户态——Linux VT 吃 Shift-PgUp
+                            // 同位；此处裸 PgUp/PgDn 直达，简化一层）。
+                            0x49 => Some(PGUP_SENTINEL),
+                            0x51 => Some(PGDN_SENTINEL),
                             _ => None,
                         };
                     }

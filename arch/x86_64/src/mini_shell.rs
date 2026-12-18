@@ -183,7 +183,7 @@ fn execute(line: &[u8], status: &mut usize) -> bool {
         b"cat" if arg.starts_with(b"/data/") => *status = file_status(data(3, arg)),
         b"cat" if arg.is_empty() => println_bytes(b"usage: cat PATH"),
         b"cat" => files(Some(arg)),
-        b"clear" => put(12),
+        b"clear" => print(b"\x1b[2J\x1b[H"),
         b"exit" => return false,
         _ => {
             print(cmd);

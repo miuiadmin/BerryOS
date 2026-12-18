@@ -17,7 +17,8 @@ from imgledger import fat_files
 from mkapp import _cpio_entries_typed
 
 ROOT = Path(__file__).resolve().parents[1]
-qmp = runpy.run_path(str(ROOT / 'tools/smoke-berrydump-x86.py'))['qmp_session']
+GOP = runpy.run_path(str(ROOT / 'tools/smoke-berrydump-x86.py'))
+qmp = GOP['qmp_session']
 
 
 def check_disk(image, record=None):
@@ -48,22 +49,27 @@ def check_disk(image, record=None):
 
 def pixels(path, lines):
     # Check every pixel of the expected text rows, including inter-glyph spacing.
+    # 统一控制台字体面（wip/x86-shell-font）：字源 = berry-confont；横幅行 =
+    # 分段着色（GOP['BANNER_SEGMENTS']）；终态提示符行可带实心光标格段
+    # （(None, ink)）。
     raw = path if isinstance(path, bytes) else path.read_bytes()
     magic, size, limit, data = raw.split(b'\n', 3)
     width, height = map(int, size.split())
     if magic != b'P6' or limit != b'255' or len(data) != width * height * 3:
         raise ValueError('bad QMP screenshot')
-    src = (ROOT / 'user/berry-fbcon/src/font_data.rs').read_text()
-    font = [bytes(int(v, 16) for v in re.findall(r'0x[0-9A-Fa-f]{2}', row))
-            for row in re.findall(r'^    /\*.*?\*/ \[(.*?)\],$', src, re.M)]
-    if len(font) != 95:
-        raise ValueError('unexpected font')
+    font = GOP['load_confont']()
+    ink = GOP['DEFAULT_INK']
+    row_bytes = width * 3
     for i, line in enumerate(lines):
-        for y in range(16):
-            start = (16*i+y)*width*3
-            want = b''.join((b'\xff' if font[ord(c)-32][y] & (128 >> x) else b'\0') * 3
-                            for c in line.ljust(width//8) for x in range(8))
-            if data[start:start+len(want)] != want:
+        if isinstance(line, list):
+            segments = line
+        else:
+            text = line if isinstance(line, bytes) else line.encode('ascii')
+            segments = [(text, ink)]
+        for y, row in enumerate(GOP['render_line_rows'](segments, font)):
+            start = (16 * i + y) * row_bytes
+            want = row.ljust(row_bytes, b'\0') if len(row) < row_bytes else row
+            if data[start:start + row_bytes] != want:
                 return False
     return True
 
@@ -142,7 +148,9 @@ def boot(args, window, damaged=False, container=None):
 
             try:
                 if window:
-                    boot_lines = ['BerryOS x86 EFI console', '', 'BerryOS x86_64 | mini shell | type help', 'mini> ']
+                    ink = GOP['DEFAULT_INK']
+                    boot_lines = [GOP['BANNER_SEGMENTS'], '', 'BerryOS x86_64 | mini shell | type help',
+                                  [(b'mini> ', ink), (None, ink)]]
                     wait_for(lambda: screen('boot.ppm', boot_lines), 'window boot', 90)
                     send(sock, 'clear')
                     send(sock, 'uname')
@@ -154,14 +162,16 @@ def boot(args, window, damaged=False, container=None):
                     lines = ['mini> uname', 'BerryOS x86_64', 'mini> ls', '/.berryver', '/bin/echo', '/bin/mini', '/bin/upper',
                              '/etc/issue', '/etc/version', 'mini> cat /etc/version', version,
                              'mini> echo ' + token, token, 'mini> upper hello-' + token,
-                             'HELLO-' + token.upper(), 'mini> status', '0', 'mini> ']
+                             'HELLO-' + token.upper(), 'mini> status', '0',
+                             [(b'mini> ', ink), (None, ink)]]
                     wait_for(lambda: screen('shell.ppm', lines), 'keyboard pixel comparison')
                     if args.storage:
                         commands = ['storage', 'echo '+token+' > /data/n', 'upper test >> /data/n', 'cat /data/n']
                         for cmdline in commands:
                             send(sock, cmdline)
                         lines = lines[:-1] + ['mini> storage', '/data: RAM only'] + [
-                            'mini> '+c for c in commands[1:]] + [token, 'TEST', 'mini> ']
+                            'mini> '+c for c in commands[1:]] + [token, 'TEST',
+                            [(b'mini> ', ink), (None, ink)]]
                         wait_for(lambda: screen('data.ppm', lines), 'RAM redirect pixel check')
                     # Fill the entire screen with short ls calls, then require
                     # a fresh challenge on the last rows without clearing it.
@@ -172,7 +182,7 @@ def boot(args, window, damaged=False, container=None):
                         history.extend(lines[2:9])
                     tail = secrets.token_hex(4)
                     send(sock, 'echo ' + tail)
-                    history.extend(['mini> echo ' + tail, tail, 'mini> '])
+                    history.extend(['mini> echo ' + tail, tail, [(b'mini> ', ink), (None, ink)]])
                     wait_for(lambda: screen('scroll.ppm', history[-rows:]), 'scroll and new prompt', 30)
                     print('PASS SATA/GOP/PS2, serial disabled, pixel-verified token:', token)
                 else:

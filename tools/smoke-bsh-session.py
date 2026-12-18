@@ -55,7 +55,11 @@ def lines(i, tokens):
         value = tokens[2].encode('ascii')
         text.extend([b'bsh> echo ' + value, value])
     # Verify the old session is erased, including the previous result rows.
-    return [row.ljust(24) for row in (text + [PROMPT] + [b''] * (6 - len(text)))]
+    # 终态提示符 = 等待输入处：段形式带块状光标实心格（行 0 起的换窗新面）。
+    ink = B['GOP']['DEFAULT_INK']
+    return ([row.ljust(24) for row in text]
+            + [[(PROMPT, ink), (None, ink)]]
+            + [b''] * (6 - len(text)))
 
 
 def exercise(vm, out, qmp, screen, *, inspect_first=None):

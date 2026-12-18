@@ -1526,7 +1526,24 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shel
         SYS_PROBE_CONSOLE_PRESENT if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) => 0,
         SYS_PROBE_CONSOLE_READ if EFI_CONSOLE_PROBE.load(Ordering::Relaxed)
             && EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) => {
-                efi_keyboard::poll().map_or(SYS_PROBE_NO_BYTE, u64::from)
+                // 滚回翻页哨兵在 VT 层消费（Linux 吃 Shift-PgUp 同位）；
+                // 其余任何键离开滚回视图后照常透传。
+                match efi_keyboard::poll() {
+                    Some(efi_keyboard::PGUP_SENTINEL) => {
+                        efi_window::scrollback_page(true);
+                        SYS_PROBE_NO_BYTE
+                    }
+                    Some(efi_keyboard::PGDN_SENTINEL) => {
+                        efi_window::scrollback_page(false);
+                        SYS_PROBE_NO_BYTE
+                    }
+                    other => {
+                        if other.is_some() {
+                            efi_window::scrollback_leave();
+                        }
+                        other.map_or(SYS_PROBE_NO_BYTE, u64::from)
+                    }
+                }
             }
         SYS_PROBE_CONSOLE_READ if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) => unsafe {
             let state = inb(0x3fd);
@@ -1535,7 +1552,10 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shel
         },
         SYS_PROBE_CONSOLE_WRITE if EFI_CONSOLE_PROBE.load(Ordering::Relaxed)
             && (arg == 10 || (32..=126).contains(&arg)
-                || (cfg!(feature = "mini-shell") && matches!(arg, 8 | 12))) => unsafe {
+                || matches!(arg, 8 | 9 | 12 | 13 | 27)) => unsafe {
+            // 27(ESC)/13(CR)/9(TAB)：Linux VT 对齐面——SGR 转义序列与回车、
+            // 制表从用户态直达控制台（原门只放 LF+可打印，转义首字节被滤，
+            // 用户侧永远上不了色——真机判例 2026-12-18）。
             #[cfg(feature = "mini-shell")]
             if EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) {
                 efi_window::put(arg as u8);
