@@ -69,7 +69,9 @@ def verify(image, receipt, evidence, record=None, require_storage=False):
                 rows = ['mini> storage', '/data: persistent']
                 if phase == 'write':
                     rows += ['mini> echo '+token+' > /data/n', 'mini> upper persistent >> /data/n']
-                rows += ['mini> cat /data/n', token, 'PERSISTENT', 'mini> ']
+                # The live window check includes the solid cursor after the prompt.
+                ink = helpers['GOP']['DEFAULT_INK']
+                rows += ['mini> cat /data/n', token, 'PERSISTENT', [(b'mini> ', ink), (None, ink)]]
                 if not helpers['pixels'](z.read('data/window-'+phase+'.ppm'), rows):
                     raise ValueError('persistent window challenge mismatch: '+phase)
             for case, commands in proof.items():
