@@ -22,7 +22,7 @@ LAYOUT_NAME11 = b"LAYOUT  JSN"
 LAYOUT = (
     b'{"schema":1,"cells":['
     b'{"app":"BROWSER","page":0,"row":0,"col":0},'
-    b'{"app":"BERRYDEMO","page":0,"row":0,"col":1},'
+    b'{"app":"APPDEMO","page":0,"row":0,"col":1},'
     b'{"app":"MMS","page":0,"row":0,"col":2},'
     b'{"app":"FILES","page":1,"row":0,"col":0},'
     b'{"app":"APPDEMO","page":1,"row":0,"col":1}]}'

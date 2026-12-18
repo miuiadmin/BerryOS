@@ -4,7 +4,9 @@
 聚合四份单源 TOML 账本：
   - L0 内核系统调用：`tools/abi.toml`
   - L1 服务 wire 协议：`tools/wire_api.toml`
-  - L2 UI SDK 冻结面：`tools/sdk_api.toml`
+  - L2 UI SDK 冻结面 + L4 berry-sdk 门面：`tools/sdk_api.toml`
+    （berry_ui::sdk::* 与 berry_sdk::* 双前缀；对账器 sdk_ledger.py /
+    sdk_facade_ledger.py）
   - L3 设计令牌：`tools/design_tokens.toml`
 
 输出规范化确定性 JSON：`docs/api1-manifest.json`。
@@ -12,7 +14,7 @@
 用法：
   python3 tools/api1_manifest.py --write     # 重产 docs/api1-manifest.json
   python3 tools/api1_manifest.py --check     # 核对 docs/api1-manifest.json 零漂移
-  python3 tools/api1_manifest.py --selftest  # 6 腿纯合成自检
+  python3 tools/api1_manifest.py --selftest  # 7 腿纯合成自检
 """
 
 from __future__ import annotations
@@ -90,6 +92,10 @@ def build_manifest(root: Path) -> dict:
         )
     token_pairs.sort(key=lambda x: (x["scheme"], x["token"]))
 
+    stability_counts: dict[str, int] = {}
+    for item in sdk_items:
+        stability_counts[item["stability"]] = (
+            stability_counts.get(item["stability"], 0) + 1)
     return {
         "schema": 1,
         "platform_level": int(abi["platform"]["level"]),
@@ -99,6 +105,12 @@ def build_manifest(root: Path) -> dict:
             "wire_protos": len(protos),
             "wire_ops": sum(len(p["ops"]) for p in protos),
             "sdk_items": len(sdk_items),
+            # 稳定性分布：四档计数钉板——「冻结面为空」「实验面多少」
+            # 从 grep 事实变成对账输出；漂移即 --check 红。
+            "sdk_stable": stability_counts.get("stable", 0),
+            "sdk_experimental": stability_counts.get("experimental", 0),
+            "sdk_frozen": stability_counts.get("frozen", 0),
+            "sdk_deprecated": stability_counts.get("deprecated", 0),
             "design_token_pairs": len(token_pairs),
         },
         "abi_syscalls": syscalls,
@@ -158,27 +170,47 @@ def run_selftest() -> int:
         out.write_text(txt1, encoding="utf-8")
         # 3) check 通过
         assert check_manifest(tmp, out) == [], "3) 刚写出必须 --check 通过"
-        # 4) 摘要计数正确
+        # 4) 摘要计数正确（含稳定性四档分布）
         parsed = json.loads(txt1)
         assert parsed["summary"] == {
             "syscalls": 1,
             "wire_protos": 1,
             "wire_ops": 1,
             "sdk_items": 1,
+            "sdk_stable": 1,
+            "sdk_experimental": 0,
+            "sdk_frozen": 0,
+            "sdk_deprecated": 0,
             "design_token_pairs": 1,
         }, f"4) summary mismatch: {parsed['summary']}"
+        # 7) 稳定性分布重算：改一档 → 计数变 → 与旧 JSON 漂移即红。
+        (tmp / "tools" / "sdk_api.toml").write_text(
+            (tmp / "tools" / "sdk_api.toml").read_text(encoding="utf-8").replace(
+                'stability = "stable"', 'stability = "experimental"', 1),
+            encoding="utf-8",
+        )
+        assert check_manifest(tmp, out), "7) 稳定性档位漂移必须 --check 咬出"
+        shifted = json.loads(render_manifest_json(build_manifest(tmp)))
+        assert shifted["summary"]["sdk_experimental"] == 1
+        assert shifted["summary"]["sdk_stable"] == 0
         # 5) 漂移拒
         out.write_text(txt1 + " ", encoding="utf-8")
         assert check_manifest(tmp, out), "5) 篡改末尾空格必须 --check 咬出"
         # 6) 真仓对账可构造
         live = build_manifest(ROOT)
+        s_live = live["summary"]
         assert (
             live["platform_level"] == 1
             and live["summary"]["syscalls"] >= 45
             and live["summary"]["wire_ops"] >= 70
             and live["summary"]["sdk_items"] >= 170
         )
-    print("api1_manifest selftest: 6 腿全绿（缺件/确定性/对账/计数/篡改/真仓）")
+        # 真仓分布自洽：四档计数之和 == sdk_items（无未知档位漏计）。
+        assert s_live["sdk_stable"] + s_live["sdk_experimental"] + \
+            s_live["sdk_frozen"] + s_live["sdk_deprecated"] == s_live["sdk_items"]
+        assert s_live["sdk_frozen"] == 0, "api1 未冻结任何 SDK 面"
+        assert s_live["sdk_experimental"] >= 65
+    print("api1_manifest selftest: 7 腿全绿（缺件/确定性/对账/计数/篡改/真仓/稳定性分布）")
     return 0
 
 

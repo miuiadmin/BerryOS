@@ -6,7 +6,11 @@
     "syscalls": 73,
     "wire_protos": 6,
     "wire_ops": 78,
-    "sdk_items": 171,
+    "sdk_items": 201,
+    "sdk_stable": 106,
+    "sdk_experimental": 95,
+    "sdk_frozen": 0,
+    "sdk_deprecated": 0,
     "design_token_pairs": 36
   },
   "abi_syscalls": [
@@ -945,6 +949,216 @@
     }
   ],
   "ui_sdk": [
+    {
+      "id": "berry_sdk::AppContext",
+      "kind": "type",
+      "module": "app",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::AppWindow",
+      "kind": "type",
+      "module": "window",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::Area",
+      "kind": "type",
+      "module": "gui",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::CRT0_ANCHOR",
+      "kind": "const",
+      "module": "app",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::FrameCycle",
+      "kind": "type",
+      "module": "window",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::FrameView",
+      "kind": "type",
+      "module": "gui",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::FsErr",
+      "kind": "type",
+      "module": "storage",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::Gui",
+      "kind": "type",
+      "module": "gui",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::GuiError",
+      "kind": "type",
+      "module": "gui",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::InputItem",
+      "kind": "type",
+      "module": "gui",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::Phase",
+      "kind": "type",
+      "module": "gui",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::PhaseError",
+      "kind": "type",
+      "module": "gui",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::PresentSeq",
+      "kind": "type",
+      "module": "gui",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::Rect",
+      "kind": "type",
+      "module": "window",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::RenderConfig",
+      "kind": "type",
+      "module": "window",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::SafeInsets",
+      "kind": "type",
+      "module": "metrics",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::SharedPixels",
+      "kind": "type",
+      "module": "gui",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::ShellKind",
+      "kind": "type",
+      "module": "metrics",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::SizeClass",
+      "kind": "type",
+      "module": "metrics",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::Storage",
+      "kind": "type",
+      "module": "storage",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::StorageErr",
+      "kind": "type",
+      "module": "storage",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::VoteHint",
+      "kind": "type",
+      "module": "gui",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::WindowConfig",
+      "kind": "type",
+      "module": "window",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::WindowError",
+      "kind": "type",
+      "module": "window",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::WindowMetrics",
+      "kind": "type",
+      "module": "metrics",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::checked_framebuffer_stride_bytes",
+      "kind": "fn",
+      "module": "window",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::clamp_rect_to_bounds",
+      "kind": "fn",
+      "module": "window",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::classify_event",
+      "kind": "fn",
+      "module": "gui",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::clip_area",
+      "kind": "fn",
+      "module": "gui",
+      "stability": "experimental",
+      "since": "api1"
+    },
+    {
+      "id": "berry_sdk::framebuffer_stride_bytes",
+      "kind": "fn",
+      "module": "window",
+      "stability": "experimental",
+      "since": "api1"
+    },
     {
       "id": "berry_ui::sdk::ACTIONS_MAX",
       "kind": "const",

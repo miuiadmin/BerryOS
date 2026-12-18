@@ -71,6 +71,8 @@ jobs:
           python3 -B tools/test-desktop-boundary.py
           python3 -B tools/docs-audit.py --self-test
           python3 -B tools/docs-audit.py --check
+          python3 -B tools/sdk_facade_ledger.py --check
+          python3 -B tools/sdk_facade_ledger.py --selftest
 
       - name: 工具链地板（与本地同一脚本）
         run: bash tools/floor-check.sh
