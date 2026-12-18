@@ -116,7 +116,18 @@ pub fn fill_rect(fb: &mut [u8], stride_px: usize, width: usize, height: usize, r
     }
     let y0 = rect.y.min(height);
     let y1 = rect.y.saturating_add(rect.h).min(height);
-    for y in y0..y1 {
+    // The row loop is bounded by the slice, not by `height` (which may be usize::MAX). The first pixel
+    // of row `y` sits at `y * stride * 4`, so from row `len / (stride * 4) + 1` on every row starts past
+    // the end of the slice and `fill_row` would skip it anyway. The partial last row is still visited and
+    // `fill_row` still skips it whole when its segment does not fit. Stride 0: every row aliases the bytes
+    // of row 0, so one pass is equivalent to the whole range. `stride * 4` overflowing usize: only row 0
+    // can land inside the slice.
+    let rows_in_fb = match stride_px.checked_mul(4) {
+        None => 1,
+        Some(0) => y0.saturating_add(1),
+        Some(row_bytes) => fb.len() / row_bytes + 1,
+    };
+    for y in y0..y1.min(rows_in_fb) {
         fill_row(fb, stride_px, width, y, rect.x, rect.x.saturating_add(rect.w), color);
     }
 }
@@ -1143,6 +1154,42 @@ mod tests {
         assert!(tiny.iter().all(|&b| b == 0), "整行 64 字节放不进 40 字节");
         fill_rect(&mut tiny, w, w, h, Rect::new(0, 0, 8, 1), WHITE);
         assert_eq!(tiny.iter().filter(|&&b| b != 0).count(), 32, "放得下的 8 个像素照写");
+    }
+
+    /// `fill_rect` bounds its row loop by the slice, not by `height`: a `usize::MAX`-tall rectangle on a
+    /// `usize::MAX`-tall screen finishes after the rows the slice can hold, and the bytes are exactly those
+    /// of the rows that fit: whole rows written, a trailing partial row skipped whole. Expected values are
+    /// hand-computed; buffers start zeroed.
+    #[test]
+    fn fill_rect_is_bounded_by_buffer_capacity_at_usize_max_height() {
+        let w = 8usize;
+        let row = w * 4;
+        // Two whole rows plus a 12-byte (3-pixel) partial row: the partial row is skipped whole.
+        let mut fb = vec![0u8; 2 * row + 12];
+        fill_rect(&mut fb, w, w, usize::MAX, Rect::new(0, 0, w, usize::MAX), WHITE);
+        assert!(fb[..2 * row].iter().all(|&b| b == 0xFF), "whole rows are written");
+        assert!(fb[2 * row..].iter().all(|&b| b == 0), "partial trailing row is skipped whole");
+        // Identical to an in-bounds fill of exactly the rows that fit.
+        let mut expect = vec![0u8; 2 * row + 12];
+        fill_rect(&mut expect, w, w, 2, Rect::new(0, 0, w, 2), WHITE);
+        assert_eq!(fb, expect);
+        // Stride 0: every row aliases the bytes of row 0 (the address rule of `px_offset`), so one pass is
+        // equivalent to the whole range: no division by zero, no runaway loop.
+        let mut fb = vec![0u8; row];
+        fill_rect(&mut fb, 0, w, usize::MAX, Rect::new(0, 0, w, usize::MAX), WHITE);
+        assert!(fb.iter().all(|&b| b == 0xFF), "stride 0 writes the aliased row once");
+        let mut fb = vec![0u8; row];
+        fill_rect(&mut fb, 0, w, usize::MAX, Rect::new(0, 5, w / 2, usize::MAX), WHITE);
+        assert!(fb[..row / 2].iter().all(|&b| b == 0xFF), "stride 0: rows 5.. alias row 0");
+        assert!(fb[row / 2..].iter().all(|&b| b == 0), "stride 0: columns past the segment stay untouched");
+        let mut fb = vec![0u8; 20];
+        fill_rect(&mut fb, 0, w, usize::MAX, Rect::new(0, 0, w, usize::MAX), WHITE);
+        assert!(fb.iter().all(|&b| b == 0), "stride 0: a segment that does not fit is skipped whole");
+        // Stride whose byte size overflows usize: only row 0 can land inside the slice.
+        let mut fb = vec![0u8; 2 * row];
+        fill_rect(&mut fb, 1usize << (usize::BITS - 2), w, usize::MAX, Rect::new(0, 0, w, usize::MAX), WHITE);
+        assert!(fb[..row].iter().all(|&b| b == 0xFF), "row 0 is written");
+        assert!(fb[row..].iter().all(|&b| b == 0), "rows past row 0 are skipped");
     }
 
     #[test]
