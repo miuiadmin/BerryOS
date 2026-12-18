@@ -9,6 +9,9 @@ version = "0.2.0"
 [[package]]
 name = "berry-bootlog"
 version = "0.1.0"
+dependencies = [
+ "berry-confont",
+]
 
 [[package]]
 name = "berry-bootprogress"
@@ -16,6 +19,10 @@ version = "0.1.0"
 dependencies = [
  "berry-splashlogo",
 ]
+
+[[package]]
+name = "berry-confont"
+version = "0.1.0"
 
 [[package]]
 name = "berry-exec"
@@ -166,6 +173,7 @@ version = "0.2.0"
 dependencies = [
  "berry-bootlog",
  "berry-bootprogress",
+ "berry-confont",
  "berry-exec",
  "berry-fbcon",
  "berry-gpuproto",

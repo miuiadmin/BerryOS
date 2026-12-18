@@ -3,7 +3,7 @@
 //!
 //! 格元编码（[`Line::cells`] 的一个字节配宽字位图的对应位）：
 //!
-//! - `0x20..=0x7E`：ASCII 可打印码点原值，一格，字形走 berry-fbcon。
+//! - `0x20..=0x7E`：ASCII 可打印码点原值，一格，字形走 berry-confont。
 //! - `0x80..=0xFF` 且宽位清：窄非 ASCII，表下标 = 低 7 位 →
 //!   [`cjk16::NARROW_GLYPHS`]，一格（窄表至多 128 形，生成器执法）。
 //! - `0x80..=0xFF` 且宽位置：宽非 ASCII 两字节对的首字节，表下标 =
@@ -14,13 +14,15 @@
 //!
 //! 设计稿写的「码点低 8 位」对 CJK 有歧义（扫仓得几百上千个码点挤 256 个值），
 //! 所以非 ASCII 段带表下标；ASCII 段仍是码点原值，调用方对 `cells[i] < 0x80`
-//! 直接走 berry-fbcon 的 `font::glyph`。
+//! 直接走 berry-confont 的共享位图表。
 //!
 //! 位序与 berry-fbcon 对偶：行自上而下，字节内 MSB = 最左列；宽形每行两字节
 //! （`[0]` 列 0..=7、`[1]` 列 8..=15），基线窄形 row 13、宽形 row 14。
 
 use crate::cjk16;
 use crate::line::Line;
+
+use berry_confont as confont;
 
 /// 占位框码点 U+25A1（解码失败或无字形的码点画它，一格）。
 pub const PLACEHOLDER_CP: u32 = 0x25A1;
@@ -77,19 +79,27 @@ pub fn width_of(cp: u32) -> usize {
 /// 窄形位图。
 #[inline]
 pub fn narrow_bitmap(idx: u8) -> &'static [u8; 16] {
-    &cjk16::NARROW_GLYPHS[idx as usize]
+    let cp = cjk16::NARROW_CODES[idx as usize];
+    confont::narrow(cp).unwrap_or_else(confont::placeholder)
 }
 
-/// 宽形位图。
+const WIDE_PLACEHOLDER: [u8; 32] = [
+    0x00, 0x00, 0x7E, 0x00, 0x42, 0x00, 0x42, 0x00, 0x42, 0x00, 0x42, 0x00,
+    0x42, 0x00, 0x42, 0x00, 0x42, 0x00, 0x42, 0x00, 0x42, 0x00, 0x42, 0x00,
+    0x42, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// 宽形位图。共享表缺形时返回稳定的 16×16 占位框。
 #[inline]
 pub fn wide_bitmap(idx: u16) -> &'static [u8; 32] {
-    &cjk16::WIDE_GLYPHS[idx as usize]
+    let cp = cjk16::WIDE_CODES[idx as usize];
+    confont::wide(cp).unwrap_or(&WIDE_PLACEHOLDER)
 }
 
 /// 占位框位图。
 #[inline]
 pub fn placeholder() -> &'static [u8; 16] {
-    narrow_bitmap(cjk16::PLACEHOLDER_IDX as u8)
+    confont::placeholder()
 }
 
 /// 把一个码点写进行的末尾（调用方先按 [`width_of`] 确认放得下）：ASCII 原值、
@@ -142,10 +152,13 @@ pub fn cell_at(cells: &[u8], wide: &[u64; 3], i: usize) -> Option<(CellGlyph, us
 fn wide_at(cells: &[u8], start: usize) -> Option<(CellGlyph, usize)> {
     let lo = *cells.get(start + 1).unwrap_or(&0);
     let idx = (((cells[start] & 0x7F) as u16) << 8) | lo as u16;
-    let glyph = match cjk16::WIDE_GLYPHS.get(idx as usize) {
-        Some(b) => CellGlyph::Wide(b),
-        // 表外下标：占位框仍占两格——位图说这两格是一个字，迭代与列算术按位图走。
-        None => CellGlyph::Narrow(placeholder()),
+    let glyph = if (idx as usize) < cjk16::WIDE_CODES.len()
+        && confont::wide(cjk16::WIDE_CODES[idx as usize]).is_some()
+    {
+        CellGlyph::Wide(wide_bitmap(idx))
+    } else {
+        // 表外或共享表缺形：占位框仍占两格，保持行列算术。
+        CellGlyph::Narrow(placeholder())
     };
     Some((glyph, 2))
 }
@@ -228,6 +241,27 @@ mod tests {
         assert!(placeholder().iter().any(|&b| b != 0));
         // 码点都是非 ASCII。
         assert!(cjk16::NARROW_CODES.iter().chain(cjk16::WIDE_CODES.iter()).all(|&c| c > 0x7F));
+    }
+
+    #[test]
+    fn generated_subset_is_byte_identical_to_shared_confont() {
+        for (i, &cp) in cjk16::NARROW_CODES.iter().enumerate() {
+            if cp == PLACEHOLDER_CP {
+                assert_eq!(narrow_bitmap(i as u8), confont::placeholder(), "占位框 U+{cp:04X}");
+            } else if let Some(g) = confont::narrow(cp) {
+                assert_eq!(Some(g), Some(narrow_bitmap(i as u8)), "窄形 U+{cp:04X}");
+            } else {
+                assert_eq!(narrow_bitmap(i as u8), confont::placeholder(), "缺字占位 U+{cp:04X}");
+            }
+        }
+        for (i, &cp) in cjk16::WIDE_CODES.iter().enumerate() {
+            if let Some(g) = confont::wide(cp) {
+                assert_eq!(Some(g), Some(wide_bitmap(i as u16)), "宽形 U+{cp:04X}");
+            } else {
+                assert_eq!(wide_bitmap(i as u16), &WIDE_PLACEHOLDER, "缺字占位 U+{cp:04X}");
+            }
+        }
+        assert_eq!(placeholder(), confont::placeholder());
     }
 
     /// 查表：汉字判宽、ASCII 不查、未知码点 None、占位框在表。

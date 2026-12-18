@@ -25,7 +25,7 @@
 //! 定成一个专门游标值，改这一处常量即可。
 
 use berry_bootlog::{Delta, Layout, Row};
-use berry_fbcon::font::{self, GLYPH_H, GLYPH_W};
+use berry_confont as confont;
 use berry_guiproto as gp;
 
 /// 自证行前缀（只在 verbose 形打；小写 kebab、不带 ` ok`、与 `tools/markers.sh`
@@ -134,9 +134,9 @@ pub fn paint_row(
     if scale == 0 {
         return;
     }
-    let cw = GLYPH_W.saturating_mul(scale);
+    let cw = confont::GLYPH_W.saturating_mul(scale);
     let width = cols.saturating_mul(cw);
-    let height = GLYPH_H.saturating_mul(scale);
+    let height = confont::GLYPH_H.saturating_mul(scale);
     fill_rect_px(fb, stride_px, w_px, h_px, x0, y0, width, height, bg);
     for (col, g, _cells) in row.glyphs() {
         let x = x0.saturating_add(col.saturating_mul(cw));
@@ -145,7 +145,7 @@ pub fn paint_row(
         }
         match g {
             berry_bootlog::glyph::CellGlyph::Ascii(ch) => {
-                if let Some(bits) = font::glyph(ch) {
+                if let Some(bits) = confont::ascii(ch) {
                     paint_bits(fb, stride_px, w_px, h_px, x, y0, bits, 1, fg, scale);
                 }
             }
@@ -170,13 +170,13 @@ pub fn paint_ascii(
     if scale == 0 {
         return;
     }
-    let step = GLYPH_W.saturating_mul(scale);
+    let step = confont::GLYPH_W.saturating_mul(scale);
     for (i, &ch) in bytes.iter().enumerate() {
         let x = x0.saturating_add(i.saturating_mul(step));
         if x >= w_px {
             break;
         }
-        if let Some(bits) = font::glyph(ch) {
+        if let Some(bits) = confont::ascii(ch) {
             paint_bits(fb, stride_px, w_px, h_px, x, y0, bits, 1, fg, scale);
         }
     }
@@ -271,7 +271,7 @@ pub fn scroll_up_from(
         return;
     }
     let region_h = h_px - top_px;
-    let dy = lines.saturating_mul(GLYPH_H.saturating_mul(scale)).min(region_h);
+    let dy = lines.saturating_mul(confont::GLYPH_H.saturating_mul(scale)).min(region_h);
     if dy == 0 {
         return;
     }
@@ -691,8 +691,8 @@ mod tests {
         let row = f.row(0);
         assert_eq!(row.n, 2);
         paint_row(&mut fb, stride, w, h, 0, 0, &row, 0xFF00_FFFF, 0xFF00_0000, 4, 1);
-        let ga = font::glyph(b'A').unwrap();
-        let gb = font::glyph(b'B').unwrap();
+        let ga = confont::ascii(b'A').unwrap();
+        let gb = confont::ascii(b'B').unwrap();
         let mut ink = 0usize;
         for y in 0..16 {
             for x in 0..8 {
@@ -721,7 +721,7 @@ mod tests {
         }
         let bits = |g: &[u8; 16]| g.iter().map(|b| b.count_ones() as usize).sum::<usize>();
         assert_eq!(ink, bits(ga) + bits(gb));
-        let _ = GLYPH_H;
+        let _ = confont::GLYPH_H;
     }
 
     /// 像素画家宽字：CJK 一字占两格（16 像素），墨迹全落在前 16 列内、第二格
@@ -846,19 +846,19 @@ mod tests {
     /// 2×2 的方块——格子 16×32、行铺底宽 `cols × 16`，宽字 32 像素占两格。
     #[test]
     fn paint_row_at_scale_two_is_the_nearest_neighbour_double() {
-        let (cw, ch) = (GLYPH_W * 2, GLYPH_H * 2);
+        let (cw, ch) = (confont::GLYPH_W * 2, confont::GLYPH_H * 2);
         let (w1, stride1) = (8 * cw, 8 * cw);
-        let (w2, stride2) = (4 * GLYPH_W, 4 * GLYPH_W);
+        let (w2, stride2) = (4 * confont::GLYPH_W, 4 * confont::GLYPH_W);
         let text = "A分\u{2022}\n";
-        let mut small = vec![0x1234_5678u32; stride2 * GLYPH_H];
+        let mut small = vec![0x1234_5678u32; stride2 * confont::GLYPH_H];
         let mut big = vec![0x1234_5678u32; stride1 * ch];
         let mut f = Face::new(4, 1, 4).unwrap();
         f.feed(text.as_bytes());
-        paint_row(&mut small, stride2, w2, GLYPH_H, 0, 0, &f.row(0), 9, 0, 4, 1);
+        paint_row(&mut small, stride2, w2, confont::GLYPH_H, 0, 0, &f.row(0), 9, 0, 4, 1);
         let mut f = Face::new(4, 1, 4).unwrap();
         f.feed(text.as_bytes());
         paint_row(&mut big, stride1, w1, ch, 0, 0, &f.row(0), 9, 0, 4, 2);
-        for y in 0..GLYPH_H {
+        for y in 0..confont::GLYPH_H {
             for x in 0..w2 {
                 for (dy, dx) in [(0usize, 0usize), (0, 1), (1, 0), (1, 1)] {
                     assert_eq!(big[(y * 2 + dy) * stride1 + x * 2 + dx], small[y * stride2 + x], "格点 {},{} 的 {},{}", x, y, dx, dy);
@@ -872,11 +872,11 @@ mod tests {
             }
         }
         // ASCII 串的画家同倍。
-        let mut a1 = vec![0u32; stride2 * GLYPH_H];
+        let mut a1 = vec![0u32; stride2 * confont::GLYPH_H];
         let mut a2 = vec![0u32; stride1 * ch];
-        paint_ascii(&mut a1, stride2, w2, GLYPH_H, 0, 0, b"Hi", 3, 1);
+        paint_ascii(&mut a1, stride2, w2, confont::GLYPH_H, 0, 0, b"Hi", 3, 1);
         paint_ascii(&mut a2, stride1, w1, ch, 0, 0, b"Hi", 3, 2);
-        for y in 0..GLYPH_H {
+        for y in 0..confont::GLYPH_H {
             for x in 0..w2 {
                 assert_eq!(a2[(y * 2) * stride1 + x * 2], a1[y * stride2 + x], "{},{}", x, y);
                 assert_eq!(a2[(y * 2 + 1) * stride1 + x * 2 + 1], a1[y * stride2 + x], "{},{}", x, y);
