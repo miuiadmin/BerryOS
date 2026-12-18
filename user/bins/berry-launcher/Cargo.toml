@@ -28,6 +28,8 @@ license = "Apache-2.0"
 # heap-4m：launcher 图标常驻面堆提档（PX_CAP 879KiB + UiMain 87KiB 贴
 # 1MiB 悬崖——W3A-IMPL-SA 验收记账债；feature 分档法默认 1MiB 不动）。
 berry-libc = { path = "../../berry-libc", features = ["heap-4m"] }
+# 轮08 BUI 装载换代首片：validate_bui_tlv/parse_bui_clock_override 纯面单源（svcctl 无 syscall 面，musl 直入安全）。
+berry-svcctl = { path = "../../berry-svcctl" }
 berry-sys = { path = "../../berry-sys" }
 berry-guiproto = { path = "../../berry-guiproto" }
 # `vector`：带上矢量文字引擎的实现（字库读取、排面、字形缓存、光栅）——

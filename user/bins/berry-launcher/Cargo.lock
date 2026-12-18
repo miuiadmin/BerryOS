@@ -70,6 +70,7 @@ dependencies = [
  "berry-libc",
  "berry-locale",
  "berry-prefs",
+ "berry-svcctl",
  "berry-sys",
  "berry-telface",
  "berry-tzdb",
@@ -129,6 +130,10 @@ version = "0.2.0"
 
 [[package]]
 name = "berry-strmem"
+version = "0.2.0"
+
+[[package]]
+name = "berry-svcctl"
 version = "0.2.0"
 
 [[package]]
