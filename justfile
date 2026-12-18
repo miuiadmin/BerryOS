@@ -2595,6 +2595,11 @@ test-host: check-contributor-links
     # 另由 host-tests.yml 镜像来源记录步直跑（纯只读 <1s）。
     python3 tools/docs-audit.py --self-test
     python3 tools/docs-audit.py --check
+    # 轮 07 稳态通道阻断证据（2026-12-19）：desktop serve 仅 boot 自检窗可达，
+    # 稳态 supervise() wait_many 集零 desktop 端点——4 变异矩阵钉死，防任何
+    # steady_state=true 宣称（对拍面 = test-desktop-boundary reject_claims）。
+    python3 tools/test-desktop-steady-boundary.py --self-test
+    python3 tools/test-desktop-steady-boundary.py
     # 工程纪律刀阶段 2 接线：判据单源与新鲜度三门自检——markers（canon
     # 互非子串 + 哨兵↔消费者 1:1 映射）、image-fresh（manifest 对拍、镜像内容
     # 对账与生产盘形坏样本、经 run_check 两条入口的接线腿）、floor-check

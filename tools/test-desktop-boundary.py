@@ -54,7 +54,10 @@ def reject_claims(text):
     pattern = (r'真实安装|四链(?:启动|启停|拉起)|'
                r'(?:已实现|已完成|已验证|证明了|已实测)(?:真实)?(?:运行期|运行时|在线)(?:装卸|回收|启停|拉起)|'
                r'assets=3\s*(?:证明|表示|即为|means)\s*(?:真实|rootfs|四链)|'
-               r'(?:real installation|runtime (?:installation|rollback|chain) (?:verified|passed|measured))')
+               r'(?:real installation|runtime (?:installation|rollback|chain) (?:verified|passed|measured)|'
+               r'steady_state\s*=\s*true|steady-state desktop control|稳态常驻\s*desktop\s*serve)')
+    if 'steady-state desktop control' in text or '稳态常驻' in text:
+        raise ValueError('unsupported steady-state claim')
     for match in re.finditer(pattern, text, re.IGNORECASE):
         window = text[text.rfind('\n', 0, match.start()) + 1:match.start()] + text[match.start():].split('\n', 1)[0]
         if PHASE_WINDOW.search(window) and re.search(r'启停|拉起|启动|runtime chain', match[0]):
@@ -141,7 +144,12 @@ class DesktopBoundary(unittest.TestCase):
             with self.subTest(claim=claim), self.assertRaises(ValueError):
                 reject_claims(claim)
 
-    def test_rt_phase_receipt(self):
+    def test_steady_state_claims_are_unsupported(self):
+        for claim in ('steady_state=true', 'steady-state desktop control is live',
+                      '稳态常驻 desktop serve 已完成'):
+            with self.subTest(claim=claim), self.assertRaises(ValueError):
+                reject_claims(claim)
+
         receipt = RT_VERIFY(rt_sample(), Path('synthetic-rt.log'))
         self.assertEqual(receipt['schema'], 'berry.desktop-rt.v1')
         self.assertIs(receipt['runtime_chain'], True)
