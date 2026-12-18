@@ -8565,6 +8565,50 @@ mod tests {
     }
 
     #[test]
+    fn arb_physical_wake_boundary_matrix() {
+        // 物理唤醒边界：POWER_OFF 下 helper 不能绕过停帧；
+        // POWER_NORMAL 的静默停帧可由物理源恢复一次；重复源幂等。
+        let mut off = ar_boot(60);
+        assert_eq!(off.on_power_mode(T, false, POWER_OFF), Decision::StopFrame);
+        assert_eq!(off.on_physical_wake(2 * T), Decision::Stay,
+            "仍在 POWER_OFF 时物理 helper 不能越过 OFF 门");
+        assert!(off.stopped());
+        assert_eq!(off.on_power_mode(3 * T, false, POWER_NORMAL), Decision::Stay);
+        assert!(off.stopped(), "软件 NORMAL 请求不应成为唤醒源");
+        assert_eq!(off.on_physical_wake(4 * T), Decision::Resume);
+        assert!(!off.stopped());
+        assert_eq!(off.on_physical_wake(5 * T), Decision::Stay,
+            "重复物理源必须幂等");
+
+        // quiet=true 的 A7 停帧：离开 OFF 后仍保持 stopped，只有物理源破停。
+        let mut quiet = ar_boot(60);
+        assert_eq!(quiet.on_power_mode(T, true, POWER_OFF), Decision::StopFrame);
+        assert_eq!(quiet.on_power_mode(2 * T, true, POWER_NORMAL), Decision::Stay);
+        assert!(quiet.stopped());
+        assert_eq!(quiet.on_physical_wake(3 * T), Decision::Resume);
+        assert!(!quiet.stopped());
+
+        // AOD 不是 OFF：物理 helper 不得破坏 1Hz 锁定或制造 Resume。
+        let mut aod = ar_boot(60);
+        assert_eq!(aod.on_power_mode(T, false, POWER_AOD),
+            Decision::Switch { hz: 1, src: Src::Platform });
+        assert!(!aod.stopped());
+        assert_eq!(aod.on_physical_wake(2 * T), Decision::Stay);
+        assert_eq!(aod.power_mode(), POWER_AOD);
+        assert_eq!(aod.hz(), 1);
+
+        // DIM 回归：物理 helper 不改变既有降档/触摸路径。
+        let mut dim = ar_boot(30);
+        dim.on_vote(0, false, bal(Intent::Interactive as u8, 0, 0, 120));
+        assert_eq!(dim.on_power_mode(T, false, POWER_DIM), Decision::Stay);
+        assert_eq!(dim.on_physical_wake(2 * T), Decision::Stay);
+        assert_eq!(dim.power_mode(), POWER_DIM);
+        assert!(!dim.stopped());
+        assert_eq!(dim.on_input_pulse(3 * T, false),
+            Decision::Switch { hz: 120, src: Src::Boost });
+    }
+
+    #[test]
     fn arb_power_dim_regression_preserved() {
         // 既有 POWER_DIM 语义零变更回归：偏好降一档、不强制停帧、不锁 1Hz、触摸与活动照常有效。
         let mut a = ar_boot(30);
