@@ -8,7 +8,7 @@
 
 单一事实源 = tools/rootfs-manifest.toml（平台基座自描述——加 bin 只改该表）。
 本件不持第二份条目表：加载走 mkcpio.load_manifest_full（禁第二份加载器——
-berry_assemble 同纪律），只按变体表做「基座减剔除集」的纯投影，写出 schema v1
+berry_assemble 同纪律），只按变体表做「基座减剔除集」的投影（仅 watch 的 bin/bsh 换堆档），写出 schema v1
 清单（mkcpio --manifest 直收）。cli 按排除集继承新增组件；server-headless 与
 watch 按必需组件正选，仅表示装配清单，不表示服务器/手表已启动或续航验收。
 
@@ -149,13 +149,18 @@ def excluded(name: str, v: Variant) -> bool:
     return name in v.exact or any(name.startswith(p) for p in v.prefix)
 
 
+STANDARD_BSH = "cargo-target/aarch64-unknown-linux-musl/release/bsh"
+WATCH_BSH = "cargo-target/watch/aarch64-unknown-linux-musl/release/bsh"
+
+
 def derive(entries: dict, symlinks: dict, v: Variant) -> tuple[dict, dict]:
-    """基座（条目表 + 符号链接表）→ 变体（纯投影：只减不改——留下条目的名与
-    路径/目标逐字同基座；两表同一剔除律）。"""
-    return (
-        {n: p for n, p in entries.items() if not excluded(n, v)},
-        {n: t for n, t in symlinks.items() if not excluded(n, v)},
-    )
+    """仅 watch 的 bin/bsh 可由标准构建路径替换为专用构建路径。"""
+    out = {n: p for n, p in entries.items() if not excluded(n, v)}
+    if v == VARIANTS["watch"]:
+        if out.get("bin/bsh") != STANDARD_BSH or "bin/bsh" in symlinks:
+            raise SystemExit("rootfs_variant: FAIL: watch requires the standard bin/bsh source")
+        out["bin/bsh"] = WATCH_BSH
+    return out, {n: t for n, t in symlinks.items() if not excluded(n, v)}
 
 
 def _desktop_pair(entries: dict, links: dict):
@@ -425,6 +430,14 @@ def _selftest() -> int:
     watch_entries, watch_links = derive(
         {**base_entries, "bin/future-phone-svc": "new", "app/FUTURE.bap": "new"},
         {**base_links, "bin/future-watch-alias": "bsh"}, watch)
+    leg("watch：仅 bsh 切到专用堆档且基座不变",
+        watch_entries["bin/bsh"] == WATCH_BSH and base_entries["bin/bsh"] == STANDARD_BSH)
+    try:
+        derive({**base_entries, "bin/bsh": "wrong/source"}, base_links, watch)
+    except SystemExit:
+        leg("watch：拒绝未知 bsh 来源", True)
+    else:
+        leg("watch：拒绝未知 bsh 来源", False)
     watch_all = set(watch_entries) | set(watch_links)
     leg("手表：仅显式组件入包，未点名新增 ELF 与链接零滑入",
         watch_all == set(watch.anchors))
@@ -441,8 +454,9 @@ def _selftest() -> int:
         leg(f"{name}：计划基座计数正确", planned_base == n_base)
         n_out = len(out_entries) + len(out_links)
         leg(f"{name}：非空且真减了东西", 0 < n_out < n_base)
-        leg(f"{name}：子集不变量（名与路径/目标逐字同基座）",
-            all(base_entries.get(k) == p for k, p in out_entries.items())
+        leg(f"{name}：子集不变量（仅 watch bsh 换档）",
+            all((WATCH_BSH if name == "watch" and k == "bin/bsh" else base_entries.get(k)) == p
+                for k, p in out_entries.items())
             and all(base_links.get(k) == t for k, t in out_links.items()))
         leg(f"{name}：剔除集零残留",
             not any(excluded(k, var) for k in out_entries)

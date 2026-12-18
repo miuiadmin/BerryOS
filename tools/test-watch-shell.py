@@ -1,20 +1,11 @@
 #!/usr/bin/env python3
-"""Static watch-form shell contract v2: bound to real sources, not self-asserted.
+"""Check the watch and standard bsh feature sets, build paths and final manifest.
 
-v1 缺陷（2026-12-18 审计）：heap/power 断言把脚本内常量与自身比较——永不失败
-（vacuous coverage），堆档漂移无法检出。v2 修复——装配/入口断言保持 v1 真实面，
-heap 与电源契约改绑真实源：
-  - heap：解析 bsh Cargo.toml 的 berry-libc feature → 观察实际堆档
-    （heap-4m=4MiB / 缺省=1MiB），与 watch 规范 1MiB 对拍。超档不掩盖：
-    回执记 heap_budget_gap=True（strict 模式才判红——watch 独立壳分档前
-    共享 bsh 是已记录的现实，不是隐藏项）。
-  - power_modes：解析 berry-guiproto lib.rs 的 POWER_* 常量真值与值序。
-  - aod_hz/off_hz：解析 ltpo.rs software_ltpo_hz 的 AOD→1 / OFF→0 分支。
-  - off_polling：OFF=0Hz ⇒ 无软 vblank 排程（零轮询观察面），绑 ltpo
-    OFF 分支文本；分支漂移即解析红。
-自检（--self-test）：变异矩阵——装配/入口/电源变异必须全部红；非 strict
-的堆档超观察必须如实出现在回执。
+Static heap only: neither dynamic VMAR use nor hardware power is measured.
 """
+import math
+import shlex
+import tomllib
 import argparse
 import json
 import re
@@ -38,15 +29,55 @@ def fail(message):
     raise AssertionError(message)
 
 
-def parse_heap_feature(cargo_text):
-    """从 bsh Cargo.toml 观察实际 berry-libc 堆档（真实源，非脚本常量）。"""
-    m = re.search(r'berry-libc\s*=\s*\{[^}]*features\s*=\s*\[([^\]]*)\]', cargo_text)
-    features = re.findall(r'"([^"]+)"', m[1]) if m else []
-    if 'heap-4m' in features:
-        return 4 * 1024 * 1024
-    if features:
-        fail(f'unknown berry-libc heap feature: {features}')
-    return 1024 * 1024  # 缺省档（alloc.rs：无 feature = 1MiB）
+TARGET = 'aarch64-unknown-linux-musl'
+STANDARD = f'cargo-target/{TARGET}/release/bsh'
+WATCH = f'cargo-target/watch/{TARGET}/release/bsh'
+
+
+def observe_heap(cargo, libc, alloc, recipe, manifest):
+    features = cargo['features']
+    dep = cargo['target']['cfg(target_env = "musl")']['dependencies']['berry-libc']
+    if (features['default'] != ['berry-libc/heap-4m'] or features['watch-small'] != []
+            or dep != {'path': '../../berry-libc'} or libc['features']['heap-4m'] != []
+            or libc['features'].get('default', []) != []):
+        fail('unexpected bsh or berry-libc heap features')
+    source = re.sub(r'//[^\n]*|\s+', '', alloc)
+    sizes = re.findall(r'pubconstHEAP_SIZE:usize=ifcfg!\(feature="heap-4m"\)'
+                       r'\{([0-9*]+)\}else\{([0-9*]+)\};', source)
+    if len(sizes) != 1 or '_data:[u8;HEAP_SIZE]' not in source:
+        fail('unknown berry-libc static heap layout')
+    standard, watch = (math.prod(map(int, expr.split('*'))) for expr in sizes[0])
+    if (standard, watch) != (4194304, WATCH_HEAP_SPEC_BYTES):
+        fail(f'heap size mismatch: standard={standard}, watch={watch}')
+
+    # 逐条核对实际命令，不能让注释、其他配方或后加的 --features 蒙混过关。
+    def body(name):
+        match = re.findall(r'^' + name + r':[^\n]*\n(?:[ \t]+.*\n)+', recipe, re.M)
+        if len(match) != 1:
+            fail(f'missing or ambiguous recipe {name}')
+        return match[0].replace('\\\n', ' ')
+
+    for name, directory, flags in [('build-user', 'cargo-target', []),
+                                   ('build-watch-bsh', 'cargo-target/watch',
+                                    ['--no-default-features', '--features', 'watch-small'])]:
+        lines = body(name).splitlines()
+        commands = [shlex.split(line, comments=True) for line in lines if 'bins/bsh/Cargo.toml' in line]
+        if len(commands) != 1 or 'cd user' not in [line.strip() for line in lines]:
+            fail(f'{name}: expected one bsh build under user/')
+        args = commands[0]
+        expected = ['cargo', 'build'] + (['--locked'] if flags else []) + [
+            '--release', '--manifest-path', 'bins/bsh/Cargo.toml', *flags, '--target', TARGET]
+        if (len(args) < 2 or args[0] != 'CARGO_TARGET_DIR=' + directory
+                or not args[1].startswith('RUSTFLAGS=') or args[2:] != expected):
+            fail(f'{name}: unexpected bsh build arguments')
+    pack = body('build-user-watch')
+    if (pack.splitlines()[0].split() != ['build-user-watch:', 'build-user', 'build-watch-bsh']
+            or 'python3 tools/rootfs_variant.py watch --out out/rootfs-watch-manifest.toml' not in pack
+            or '--manifest ../out/rootfs-watch-manifest.toml' not in pack):
+        fail('watch package is not bound to the watch recipe')
+    if manifest['entries']['bin/bsh'] != WATCH:
+        fail('watch manifest must point to watch-small bsh')
+    return standard, watch
 
 
 def parse_power_modes(guiproto_text):
@@ -68,14 +99,13 @@ def parse_ltpo_hz(ltpo_text):
     return int(aod[1]), int(off[1])
 
 
-def check(anchors, bsh_text, libc_features_text, power_cfg, strict=False):
+def check(anchors, bsh_text, sources, power_cfg):
     """契约核心：输入为（可变异的）真实观察，违规即 AssertionError。
 
     anchors: watch 变体锚点集合（真实来自 rootfs_variant.VARIANTS）
     bsh_text: bsh main.rs 全文（校验生产入口与 stdin 守卫）
-    libc_features_text: bsh Cargo.toml 依赖段（观察堆档）
+    sources: 构建配置、分配器源码与最终派生清单
     power_cfg: {power_modes, aod_hz, off_hz, off_polling}（真实观察或变异）
-    strict: True 时堆档超规范直接红（watch 独立壳分档落地后启用）
     """
     anchors = set(anchors)
     if 'bin/bsh' not in anchors:
@@ -90,6 +120,7 @@ def check(anchors, bsh_text, libc_features_text, power_cfg, strict=False):
         if name not in anchors:
             fail(f'watch graphics chain missing {name}')
 
+    bsh_text = re.sub(r'//[^\n]*', '', bsh_text)
     if '--no-selftest' not in bsh_text or 'BERRY_PROD_FORM' not in bsh_text:
         fail('bsh production entry lacks --no-selftest/BERRY_PROD_FORM')
     if not re.search(r'if\s+stdin_h\(\)\s*==\s*0', bsh_text):
@@ -104,11 +135,7 @@ def check(anchors, bsh_text, libc_features_text, power_cfg, strict=False):
     if power_cfg['off_polling']:
         fail('watch OFF must not poll')
 
-    heap_observed = parse_heap_feature(libc_features_text)
-    gap = heap_observed > WATCH_HEAP_SPEC_BYTES
-    if strict and gap:
-        fail(f'watch heap budget {heap_observed}B exceeds spec {WATCH_HEAP_SPEC_BYTES}B')
-
+    ordinary, heap_observed = observe_heap(**sources)
     return {
         'schema': 'berry.watch-shell-contract.v2',
         'form': 'watch',
@@ -117,11 +144,9 @@ def check(anchors, bsh_text, libc_features_text, power_cfg, strict=False):
         'graphics_chain': list(GRAPHICS_CHAIN),
         'heap_budget_observed_bytes': heap_observed,
         'heap_budget_spec_bytes': WATCH_HEAP_SPEC_BYTES,
-        'heap_budget_gap': gap,
-        'heap_budget_gap_note': (
-            'watch shares the phone bsh bin compiled with berry-libc heap-4m (4MiB); '
-            'the watch spec <=1MiB needs a dedicated shell feature split'
-        ) if gap else 'within spec',
+        'heap_budget_gap': heap_observed > WATCH_HEAP_SPEC_BYTES,
+        'ordinary_heap_bytes': ordinary,
+        'heap_budget_gap_note': 'within static budget; runtime peak unmeasured',
         'power_modes': power_cfg['power_modes'],
         'aod_max_hz': power_cfg['aod_hz'],
         'off_hz': power_cfg['off_hz'],
@@ -131,8 +156,11 @@ def check(anchors, bsh_text, libc_features_text, power_cfg, strict=False):
 
 
 def real_inputs():
-    watch = VARIANT['VARIANTS']['watch']
-    anchors = set(watch.anchors)
+    entries, links, _ = VARIANT['plan']('watch', VARIANT['DEFAULT_BASE'])
+    manifest = tomllib.loads(VARIANT['render']('watch', entries, links).decode())
+    anchors = set(entries) | set(links)
+    if VARIANT['load_manifest_full'](str(VARIANT['DEFAULT_BASE']))[0]['bin/bsh'] != STANDARD:
+        fail('standard bsh path drift')
     bsh = (ROOT / 'user' / 'bins' / 'bsh' / 'src' / 'main.rs').read_text(encoding='utf-8')
     libc = (ROOT / 'user' / 'bins' / 'bsh' / 'Cargo.toml').read_text(encoding='utf-8')
     guiproto = (ROOT / 'user' / 'berry-guiproto' / 'src' / 'lib.rs').read_text(encoding='utf-8')
@@ -144,7 +172,11 @@ def real_inputs():
         'off_hz': off_hz,
         'off_polling': off_hz != 0,  # OFF=0Hz ⇒ 无软 vblank 排程
     }
-    return anchors, bsh, libc, power_cfg
+    sources = dict(cargo=tomllib.loads(libc), manifest=manifest,
+                   libc=tomllib.loads((ROOT / 'user/berry-libc/Cargo.toml').read_text()),
+                   alloc=(ROOT / 'user/berry-libc/src/alloc.rs').read_text(),
+                   recipe=(ROOT / 'justfile').read_text())
+    return anchors, bsh, sources, power_cfg
 
 
 def must_fail(mutator, label):
@@ -196,20 +228,33 @@ def self_test():
             continue
         raise AssertionError(f'mutation not rejected: {label}')
 
-    # 堆档观察必须真实：非 strict 记 gap；strict 判红（重新取真实输入——
-    # 上方循环的变异不得泄入基线观察）。
-    anchors, bsh, libc, power = real_inputs()
-    contract = check(anchors, bsh, libc, power, strict=False)
-    if contract['heap_budget_observed_bytes'] != parse_heap_feature(libc):
-        raise AssertionError('heap observation not bound to real source')
-    try:
-        check(anchors, bsh, libc, power, strict=True)
-        if contract['heap_budget_gap']:
-            raise AssertionError('strict mode must reject a real heap gap')
-    except AssertionError:
-        if not contract['heap_budget_gap']:
-            raise AssertionError('strict mode must pass within budget')
-    print('watch-shell-contract self-test: PASS（14 变异全拒 + 堆档真实观察）')
+    check(*real_inputs())
+    for label in ('heap-4m', 'default-on', 'wrong-artifact', 'missing-feature', 'missing-config',
+                  'wrong-size', 'wrong-target', 'ordinary-small'):
+        anchors, bsh, sources, power = real_inputs()
+        features = sources['cargo']['features']
+        if label == 'heap-4m':
+            features['watch-small'].append('berry-libc/heap-4m')
+        elif label == 'default-on':
+            sources['recipe'] = sources['recipe'].replace('--no-default-features', '')
+        elif label == 'wrong-artifact':
+            sources['manifest']['entries']['bin/bsh'] = STANDARD
+        elif label == 'missing-feature':
+            del features['watch-small']
+        elif label == 'missing-config':
+            del sources['cargo']['target']
+        elif label == 'wrong-size':
+            sources['alloc'] = sources['alloc'].replace('1024 * 1024', '2048 * 1024')
+        elif label == 'wrong-target':
+            sources['recipe'] = sources['recipe'].replace('cargo-target/watch', 'cargo-target')
+        else:
+            features['default'] = []
+        try:
+            check(anchors, bsh, sources, power)
+        except (AssertionError, KeyError):
+            continue
+        fail(f'mutation not rejected: {label}')
+    print('watch-shell-contract self-test: PASS（12 装配/入口/电源变异 + 8 堆档变异）')
 
 
 def main():
@@ -219,6 +264,7 @@ def main():
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--strict', action='store_true', help='explicit strict check (also the default)')
     parser.add_argument('--self-test', action='store_true', help='run the mutation matrix')
     args = parser.parse_args()
     try:
@@ -226,5 +272,5 @@ if __name__ == '__main__':
             self_test()
         else:
             main()
-    except AssertionError as error:
+    except (AssertionError, KeyError, OSError, ValueError, TypeError) as error:
         sys.exit(f'watch-shell-contract: {error}')

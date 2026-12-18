@@ -4,15 +4,9 @@ budgets and the watch services-form boot.
 
 Two legs after `just build` (+ `just build-user-watch` for the watch image):
 
-- standard form: boot the stock ARM64 rootfs, require the first-frame
-  `LAUNCH ok` and the new `HEAPEAK ok n=<bytes>` high-water marker, and
-  assert the peak stays within the launcher's static heap budget
-  (heap-4m = 4 MiB).
-- watch form: boot the watch rootfs variant (services only — launcher,
-  phone apps, and the fallback CJK font are excluded by
-  tools/rootfs_variant.py), require the kernel selftest and the service
-  chain (eco: berry-power up), and assert no launcher markers appear —
-  the watch shell face itself is the next round's deliverable.
+- Verify both archived bin/bsh hashes against their distinct build outputs.
+- Standard: require STD ok and APPUI registration; no launcher peak measurement.
+- Watch: require ktest and berry-power startup, not a bsh interactive session.
 """
 import argparse
 import hashlib
@@ -48,7 +42,7 @@ def boot(kernel, rootfs, log, timeout, want):
             '-fw_cfg', 'name=opt/berry/rootfs0,file=' + str(rootfs).replace(',', ',,'),
             '-global', 'virtio-mmio.force-legacy=false', '-device', 'virtio-tablet-device,id=tab0',
             # GUI 链（guifbd 的 fb 探测门）：无 GPU 或无 display 键则
-            # guifbd/wmd/启动器整链不起（HEAPEAK 无从打）。声明序 = 控制台
+            # guifbd/wmd/启动器整链不起。声明序 = 控制台
             # 序：gpu 先于 ramfb；display 键 = gui8 同款 800x600@60。
             '-device', 'virtio-gpu-device', '-device', 'ramfb',
             '-fw_cfg', 'name=opt/berry/display,string=800x600@60',
@@ -101,6 +95,12 @@ def main() -> int:
     require(any(e.endswith(b'app/APPDEMO.bap') for e in std_cat),
             f'standard form must carry the app fleet: {std_rootfs}')
     watch_cat = catalog(watch_rootfs)
+    variants = runpy.run_path(str(TOOLS / 'rootfs_variant.py'))
+    for members, key in ((std_cat, 'STANDARD_BSH'), (watch_cat, 'WATCH_BSH')):
+        artifact = ROOT / 'user' / variants[key]
+        require(b'bin/bsh' in members and members[b'bin/bsh'][1].hex() == sha256(artifact.read_bytes()),
+                f'bin/bsh does not match {artifact}')
+    require(std_cat[b'bin/bsh'][1] != watch_cat[b'bin/bsh'][1], 'identical bsh across heap tiers')
     require(not any(e.endswith(b'bin/berry-launcher') for e in watch_cat),
             f'watch form must exclude the launcher shell: {watch_rootfs}')
     require(any(e.endswith(b'bin/guifbd') for e in watch_cat),
@@ -129,7 +129,7 @@ def main() -> int:
                          'libc_selftest': 'STD ok (heap-peak invariant enforced in-boot)'},
             'watch': {'log': log2.name, 'sha256': sha256(data2),
                       'launcher': False, 'guifbd': True,
-                      'shell': 'services-form (watch-shell lands next round)'},
+                      'shell': 'watch-small bsh (archive digest only)'},
         },
     }
     (args.output / 'forms.json').write_text(json.dumps(receipt, indent=2) + '\n',
