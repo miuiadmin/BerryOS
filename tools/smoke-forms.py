@@ -86,6 +86,12 @@ def boot(kernel, rootfs, log, timeout, want, *, prod=False, commands=()):
                     vm.stdin.write(command.encode() + b'\n')
                     vm.stdin.flush()
                     time.sleep(3.0)
+                # 末条命令（exit）后给慢靴一个有界收敛窗：进程退出标记
+                # （WATCHEXIT）与任务收尾行需要额外时间落串口；本地快靴
+                # 通常 0s 即到，CI TCG 可能 >3s。最多再等 timeout/3。
+                settle = time.monotonic() + max(timeout / 3, 30.0)
+                while time.monotonic() < settle and vm.poll() is None:
+                    time.sleep(0.5)
         finally:
             if vm.poll() is None:
                 vm.terminate()
