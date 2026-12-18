@@ -1043,3 +1043,67 @@ mod tests {
         );
     }
 }
+
+/// 装载期 BUI 时钟覆盖的首片解析（客机 berry-launcher 消费同形函数）：
+/// 只接受恰好一个纯文本（tag=0x04）节点作为状态栏时钟文本；任何坏帧
+/// （截断/尾随/坏魔数/坏版本/零节点/超帽/禁用标签/多文本/空文本）都返回
+/// None——调用方保留旧树。这是**装载换代**，不是运行期热替换。
+pub fn parse_bui_clock_override(blob: &[u8], max_text: usize) -> Option<&[u8]> {
+    if blob.len() < 11 || &blob[..4] != BUI_MAGIC || u16::from_le_bytes([blob[4], blob[5]]) != BUI_VERSION {
+        return None;
+    }
+    let count = u16::from_le_bytes([blob[6], blob[7]]) as usize;
+    if count == 0 || count > BUI_MAX_NODES as usize { return None; }
+    let mut off = 8usize;
+    let mut text: Option<&[u8]> = None;
+    for _ in 0..count {
+        let (tag, len, next) = match off.checked_add(3).and_then(|n| blob.get(n..).map(|_| n)) {
+            Some(header_end) => {
+                let tag = blob[off];
+                let len = usize::from(u16::from_le_bytes([blob[off + 1], blob[off + 2]]));
+                (tag, len, header_end + len)
+            }
+            None => return None,
+        };
+        if next > blob.len() || tag == 0 || tag >= 0x80 { return None; }
+        if tag == 0x04 {
+            let val = &blob[next - len..next];
+            if text.is_some() || val.is_empty() || val.len() > max_text { return None; }
+            text = Some(val);
+        }
+        off = next;
+    }
+    if off != blob.len() { return None; }
+    text
+}
+
+#[cfg(test)]
+mod bui_clock_tests {
+    use super::parse_bui_clock_override;
+    const MAX: usize = 16;
+    #[test]
+    fn accepts_single_text_node() {
+        let blob = b"BUI1\x01\x00\x01\x00\x04\x05\x00hello";
+        assert_eq!(parse_bui_clock_override(blob, MAX), Some(&b"hello"[..]));
+    }
+    #[test]
+    fn rejects_truncated_trailing_and_bad_frames() {
+        let blob = b"BUI1\x01\x00\x01\x00\x04\x05\x00hello";
+        let bad = [
+            &blob[..blob.len() - 1],
+            b"NOPE\x01\x00\x01\x00\x04\x05\x00hello" as &[u8],
+            b"BUI1\x01\x00\x01\x00\x80\x05\x00hello" as &[u8],
+            b"BUI1\x01\x00\x02\x00\x04\x05\x00hello" as &[u8],
+            b"BUI1\x01\x00\x01\x00\x04\x11\x00hello-extended!!" as &[u8],
+            b"BUI1\x01\x00\x01\x00\x04\x00\x00" as &[u8],
+        ];
+        for b in bad { assert!(parse_bui_clock_override(b, MAX).is_none(), "must reject {b:?}"); }
+    }
+    #[test]
+    fn mirrors_validate_bui_tlv_boundary() {
+        // 非文本节点合法存在时不覆盖时钟（返回 None），但整帧仍须过 TLV 校验。
+        let other = b"BUI1\x01\x00\x01\x00\x07\x03\x00abc";
+        assert!(super::validate_bui_tlv(other));
+        assert_eq!(parse_bui_clock_override(other, MAX), None);
+    }
+}

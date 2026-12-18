@@ -17,6 +17,8 @@
 
 轮 08 受控重启（2026-12-19）：`python3 -B tools/smoke-svcctl-reload.py --output out/svcctl-reload`（EFI 靴同 desktop-steady 形；本机 TCG 阻断即回执记 env_blocked、CI 为判）。`etc/svcctl-reload` 哨兵门内 svcmgr 建持久 svcctl 通道 + 稳态 wait 位，每圈 `svcctl_reload_serve` 消费一帧 `Restart{slot:"gui-wmd"}`：受控停（不烧监督死亡帽、非死亡面行）→ `wmd_respawn`（监督装配体）→ RestartState 状态机接真值（观测构造 ReadyDiag）→ Healthy 回 ST_OK。`berry.svcctl-reload.v1` 记事务链（stop→respawn→stranded→ok 按序，TCG 实靴 PASS）与事务后缺陷（活 GUI app 于 stranded wm 通道 D-abort——自愈证伪，客户端迁移后续片）。诚实边界：既有镜像的重启，非 RustStaticElf 换码本体、非 BUI 视图换代。`#233 稳态双 recv 丢首帧缺陷本片修正`（desktop_steady_serve 直喂分派面）。
 
+轮 08 BUI 装载换代首片（2026-12-19）：数据盘根 `BUI.HOT`（BUI1 严格 TLV，恰一个纯文本节点）经 berry-svcctl `parse_bui_clock_override` 单源解析，launcher 在 `desktop::build` 前覆盖状态栏时钟建树输入——恰一行 `launcher: BUISWAP gen=1 ok`；坏帧（截断/尾随/坏魔数/禁用标签/多文本/空文本）一律保旧树零输出。`tools/test-bui-load-swap.py` 六变异契约锁（键摘除/单源绕过/标记摘除/标记重复/标记移进帧循环/解析器隐藏）。诚实边界：装载换代非运行期热替换；仅覆盖状态栏时钟文本一个节点面。
+
 轮 08 域收口（2026-12-19，#234 D-abort 缺陷修复路线 A）：受控 wmd 重启事务扩为 **wmd 域重启**——`reload: domain` 分界后先有序停 wm 客户端域（活 app 全 park + DETACH、launcher 停 + DETACH——wmd 存活时发），再 wmd 停启（`wmd_respawn(stranded=false)`——域内零孤儿端点）+ `launcher_respawn`（新端点重连）。稳定性窗（--stability 秒，默认 12s TCG）事务后零 `=== EXCEPTION`/零 `wmd died` = #234 缺陷关闭的验收面；`wmd stranded cli` 行必须缺席。TCG 实靴 PASS（事务链 domain→stop→respawn→ok、launcher 重装新端点、窗内零缺陷；本轮靴事务时 app 表空——park 腿结构性在位但未被活件行使，如实记回执 apps_note）。活 app 不自动恢复（桌面重装非无缝）；活客户端**迁移**（不杀换端点）= 路线 B 后续片。
 
 
