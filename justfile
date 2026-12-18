@@ -515,8 +515,18 @@ build-user-server-headless: build-user
         --split 32
     python3 ../tools/tlsscan.py --check ../rootfs-server-headless.cpio
 
+# 同源独立产物，不覆盖普通 bsh。可单独运行，无需先构建镜像。
+build-watch-bsh:
+    #!/bin/sh
+    set -eu
+    ROOT=$(pwd)
+    cd user
+    CARGO_TARGET_DIR=cargo-target/watch RUSTFLAGS="-C linker=$ROOT/tools/berry-ld -C linker-flavor=ld.lld -C link-arg=-zmax-page-size=4096" \
+        cargo build --locked --release --manifest-path bins/bsh/Cargo.toml \
+        --no-default-features --features watch-small --target aarch64-unknown-linux-musl
+
 # 穿戴手表专用 rootfs 变体（显式正选锚点：零 launcher / 手机 app/*.bap / 回落大字库）。
-build-user-watch: build-user
+build-user-watch: build-user build-watch-bsh
     #!/bin/sh
     set -e
     ROOT_ABS=$(pwd)
