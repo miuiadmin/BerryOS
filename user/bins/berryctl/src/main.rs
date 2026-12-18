@@ -802,6 +802,27 @@ fn stats_cmd(json: bool) {
     }
 }
 
+/// 轮 07 续片：稳态 desktop 驱动（`desktop-steady` 子命令——svcmgr 在
+/// `etc/desktop-steady` 哨兵门内 spawn 本形态）。**与 `desktop` 单发形不同**：
+/// 驱动进程先真睡收敛（等 supervise 稳态 loop 就位——boot 完成标记先于
+/// 本进程发帧 = 「稳态」判据），再顺序 status → stop → start → status 四
+/// 轮，每轮重用 [`desktop_cmd`] 的单帧往返；轮间真睡 2s 适配 TCG 慢靴。
+/// 任何一轮失败（exit≠0 路径）= 整体 stderr 一行 + exit 1；全绿打终行
+/// `berryctl: desktop-steady done`（冒烟终态标记）。
+fn desktop_steady_cmd() {
+    const STEADY_SETTLE_NS: u64 = 3 * 1_000_000_000;
+    const STEADY_GAP_NS: u64 = 2 * 1_000_000_000;
+    let _ = berry_sys::berry_thread_sleep(now() + STEADY_SETTLE_NS);
+    for (i, action) in ["status", "stop", "start", "status"].iter().enumerate() {
+        if i > 0 {
+            let _ = berry_sys::berry_thread_sleep(now() + STEADY_GAP_NS);
+        }
+        // desktop_cmd 失败路径直接 exit(1)——本驱动不吞错（loud 失败）。
+        desktop_cmd(action);
+    }
+    println!("berryctl: desktop-steady done");
+}
+
 fn desktop_cmd(action: &str) {
     let a = match action {
         "status" => svcctl::DESKTOP_ACTION_STATUS,
@@ -911,6 +932,12 @@ fn main() {
     // stdout（shell 设计 §3 铁律）；拒面 stderr 一行 + exit 1。
     if sub == "desktop" {
         desktop_cmd(args.get(2).map(String::as_str).unwrap_or(""));
+        exit(0);
+    }
+    // `desktop-steady` 早分支（轮 07 续片——稳态驱动形态：svcmgr 哨兵门内
+    // spawn，收敛等待后四轮单帧往返；bsh 手跑亦可（需 gift 通道在位））。
+    if sub == "desktop-steady" {
+        desktop_steady_cmd();
         exit(0);
     }
     if sub == "power" {

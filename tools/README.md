@@ -13,6 +13,8 @@
 轮 07 运行期首片：`python3 -B tools/smoke-desktop-rt.py --output out/desktop-rt`（先 `just build build-boot`，按脚本头注编译 `mkimage`）。`berry.desktop-rt.v1` 的 `runtime_chain=true` **仅限 `etc/desktop-rt` 非生产 EFI 自检窗**。TCG 实测：一次模型 install，初始四个 CHILD 在席且模型未置运行位时卸载被拒（`st=6`）；两轮停 launcher→wmd→inputd→guifbd、逆序重启，TERM 各 4 条。status 是模型与 CHILD 并集，停后 `assets=3` 保留；另验四进程未终止、服务启动输出、WM 订阅、FRAME_SOURCE 复用与监督帽未消耗。该相不代表稳态控制通道、首帧可用、在线换装或失败回退。
 该相不代表稳态控制通道、首帧可用、在线换装或失败回退。
 
+稳态真接线（2026-12-19）：`etc/desktop-steady` 哨兵门内 svcmgr 建持久 svcctl 通道（服务端入 static、稳态 wait_many 排 READABLE 位、每圈 `desktop_steady_serve` 消费一帧——复用 #230 自检窗四链启停动作体）；berryctl 新增 `desktop-steady` 驱动形态（收敛 3s 后 status→stop→start→status 四轮、轮间 2s）。`tools/smoke-desktop-steady.py`（`berry.desktop-steady.v2`，`steady_state: true` **仅限 etc/desktop-steady 哨兵门内**）——本机 TCG 环境阻断（fresh-vars 时序漂移致走查段不达 steady 面；rt 靴同形复现=既有环境面）以 CI 为判。常态（无哨兵）零新行零漂移（`test-desktop-steady-boundary.py` v2 六变异钉死：哨兵门摘除/wait 位摘除/每圈消费摘除/短路摘除/arm 调用摘除/对拍摘除全红）。
+
 稳态通道阻断证据（2026-12-19 裁定）：`python3 -B tools/test-desktop-steady-boundary.py` 机器钉死「desktop serve 仅 boot 自检窗可达、稳态 `supervise()` 的 wait_many 集零 desktop 端点」。接稳态需新增持久 svcctl gift + wait_many 预算 + 生命周期交接，裁定为后续片；`--self-test` 四变异（serve 泄漏/状态泄漏/端点注入/对拍摘除）全拒。`test-desktop-boundary.py` 的 `reject_claims` 同步拒收任何把稳态面写成已就绪/已完成/已验证的宣称（含 steady_state 字面真值与稳态 serve 措辞）。
 
 ### 文档审计三面（docs-audit）

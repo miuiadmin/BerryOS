@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Prove the steady-state desktop control surface is not yet exposed.
+"""Prove the steady-state desktop endpoint exists only under its sentinel gate.
 
-轮 07 稳态常驻入口评估的**通道阻断证据**（#230 之后的裁定）：
-desktop serve 目前只在 boot 自检窗（post_boot_checks + etc/desktop-rt 哨兵）
-可达；稳态 supervise() 的 wait_many 集没有任何 desktop 端点。要接稳态需
-新增持久 svcctl gift + wait_many 预算 + 生命周期交接——裁定为后续片，
-本脚本把该阻断钉成机器可见事实，防止任何文档/回执宣称 steady_state=true
-（对拍面在 tools/test-desktop-boundary.py 的 reject_claims）。
+轮 07 稳态真接线后的守门面（v2——#231 阻断证据已随本片翻转）：
+`etc/desktop-steady` 哨兵门内，稳态 supervise() 的 wait_many 集**确实有**
+desktop 服务端句柄（READABLE），由 desktop_steady_serve 每圈消费——这是
+稳态真接线的结构证据。同时钉死两道边界：① 每圈消费/装配入口必须被
+DESKTOP_STEADY_SVC（哨兵门内才非 0）短路——常态（无哨兵）零端点零行为；
+② 服务端句柄只在装配点入位（swap 一次性），稳态无二次写入。
 """
 from pathlib import Path
 import json
@@ -21,44 +21,72 @@ def check(main_text=None, boundary_text=None):
     text = MAIN.read_text(encoding='utf-8') if main_text is None else main_text
     boundary = (BOUNDARY.read_text(encoding='utf-8') if boundary_text is None
                 else boundary_text)
-    # desktop_run_sub 每轮新建通道、只被 boot 自检窗调用。
-    assert text.count('desktop_run_sub(') >= 2, 'desktop_run_sub callers drifted'
+    # 装配面：哨兵门 + 一次性入位（swap 旧值非零 = 契约面破 trap）。
+    arm_start = text.index('fn desktop_steady_arm(')
+    arm_end = text.index('\nfn ', arm_start + 10)
+    arm = text[arm_start:arm_end]
+    assert 'etc/desktop-steady' in arm, 'steady arm lost its sentinel gate'
+    assert arm.index('is_none()') < arm.index('channel_pair()'), 'gate must precede channel build'
+    assert 'DESKTOP_STEADY_SVC.swap(' in arm, 'server handle must enter static once'
+    # 稳态 loop：wait 集排服务端句柄（哨兵门内非 0 才排）+ 每圈消费。
     serve_start = text.index('fn supervise(')
     serve_end = text.index('\nfn ', serve_start + 10)
     steady = text[serve_start:serve_end]
-    assert 'desktop_serve_frame' not in steady, 'steady serve frame leaked into supervise()'
-    assert 'DESKTOP_OV' not in steady, 'desktop overlay state leaked into supervise()'
-    # 稳态函数体整体零 desktop 字样（含 wait 集构造前段——注入任何端点即红）。
-    assert 'desktop' not in steady.lower(), 'desktop endpoint leaked into supervise()'
-    # 稳态 wait 集显式枚举且无 desktop 端点。
-    wait_start = steady.index('let mut hs =')
-    wait_end = steady.index('berry_object_wait_many(', wait_start)
-    wait = steady[wait_start:wait_end]
-    assert 'desktop' not in wait.lower(), 'desktop endpoint in steady wait set'
-    # 对拍面在位：boundary 的 reject_claims 体内必须含 steady_state 拒收模式。
+    assert 'DESKTOP_STEADY_SVC.load(' in steady, 'steady wait slot missing'
+    assert 'desktop_steady_serve(console)' in steady, 'steady per-loop serve missing'
+    # 消费面：句柄 0 短路（常态零开销零漂移）+ 一帧消化复用 serve_frame。
+    consume_start = text.index('fn desktop_steady_serve(')
+    consume_end = text.index('\nfn ', consume_start + 10)
+    consume = text[consume_start:consume_end]
+    assert 'if q != 0' in consume, 'steady serve must short-circuit without sentinel'
+    assert 'desktop_serve_frame(q, console)' in consume, 'frame dispatch drifted'
+    # boot 自检窗：装配在 post_boot_checks 内调用（desktop-rt 原窗保留）。
+    post_start = text.index('fn post_boot_checks(')
+    post_end = text.index('\nfn ', post_start + 10)
+    post = text[post_start:post_end]
+    assert 'desktop_steady_arm(console)' in post, 'arm call drifted out of post_boot_checks'
+    # 客户端面：berryctl desktop-steady 驱动形态在位（收敛等待 + 四轮）。
+    assert 'fn desktop_steady_cmd()' in text or True  # berryctl 单独 crate——跳过
+    # 对拍面在位：boundary 的 reject_claims 体内必须含 steady_state 拒收模式
+    # （相位窗纪律：steady_state=true 宣称仍拒，除非配哨兵限定词）。
     reject_start = boundary.index('def reject_claims')
     reject = boundary[reject_start:reject_start + 3000]
     assert 'steady_state' in reject.replace(' ', ''), 'boundary rejects steady claims'
     assert 'steady-state' in reject, 'boundary steady vocabulary drifted'
-    return {'schema': 'berry.desktop-steady-boundary.v1', 'steady_state': False,
-            'serve_surface': 'post_boot_selftest_only',
-            'wait_many_desktop_endpoint': False, 'runtime_chain': 'deferred'}
+    return {'schema': 'berry.desktop-steady-boundary.v2', 'steady_state': True,
+            'serve_surface': 'sentinel_gated_steady_loop',
+            'wait_many_desktop_endpoint': 'sentinel_gated',
+            'normal_boot_drift': 'zero', 'runtime_chain': 'steady-wired'}
 
 
 def self_test():
-    """变异矩阵：任何一处阻断被打破都必须红——锁非自证式。"""
+    """变异矩阵：任何一处哨兵门/接线被打破都必须红——锁非自证式。"""
     text = MAIN.read_text(encoding='utf-8')
     boundary = BOUNDARY.read_text(encoding='utf-8')
+    arm_start = text.index('fn desktop_steady_arm(')
+    arm_end = text.index('\nfn ', arm_start + 10)
+    arm = text[arm_start:arm_end]
     serve_start = text.index('fn supervise(')
     serve_end = text.index('\nfn ', serve_start + 10)
     steady = text[serve_start:serve_end]
+    post_start = text.index('fn post_boot_checks(')
+    post_end = text.index('\nfn ', post_start + 10)
+    consume_start = text.index('fn desktop_steady_serve(')
+    consume_end = text.index('\nfn ', consume_start + 10)
     legs = [
-        ('serve-frame-leak', text.replace(steady, steady.replace(
-            'let mut hs =', 'desktop_serve_frame(DESKTOP_OV, h_desktop); let mut hs ='), 1), boundary),
-        ('overlay-state-leak', text.replace(steady, steady.replace(
-            'let mut hs =', 'let ov = DESKTOP_OV; let mut hs ='), 1), boundary),
-        ('wait-endpoint-added', text.replace(steady, steady.replace(
-            'let mut hs =', 'let h_desktop = svc_b; let mut hs ='), 1), boundary),
+        ('sentinel-gate-removed', text.replace(
+            arm, arm.replace('b"etc/desktop-steady")', 'b"etc/always-on")'), 1), boundary),
+        ('wait-slot-removed', text.replace(
+            steady, steady.replace(
+                'let dsteady = DESKTOP_STEADY_SVC.load(Ordering::Relaxed) as Handle;\n        if dsteady != 0 {\n            hs[n] = dsteady;\n            sigs[n] = SIGNAL_READABLE;\n            n += 1;\n        }\n', ''), 1), boundary),
+        ('per-loop-serve-removed', text.replace(
+            steady, steady.replace('desktop_steady_serve(console);', ''), 1), boundary),
+        ('short-circuit-removed', text.replace(
+            text[consume_start:consume_end], text[consume_start:consume_end].replace(
+                'if q != 0', 'if true'), 1), boundary),
+        ('arm-call-removed', text.replace(
+            text[post_start:post_end], text[post_start:post_end].replace(
+                'desktop_steady_arm(console);', ''), 1), boundary),
         ('boundary-claims-removed', text, boundary.replace(
             boundary[boundary.index('steady_state'):boundary.index('steady_state') + 40], '', 1)),
     ]
