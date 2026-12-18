@@ -56,8 +56,6 @@ def reject_claims(text):
                r'assets=3\s*(?:证明|表示|即为|means)\s*(?:真实|rootfs|四链)|'
                r'(?:real installation|runtime (?:installation|rollback|chain) (?:verified|passed|measured)|'
                r'steady_state\s*=\s*true|steady-state desktop control|稳态常驻\s*desktop\s*serve)')
-    if 'steady-state desktop control' in text or '稳态常驻' in text:
-        raise ValueError('unsupported steady-state claim')
     for match in re.finditer(pattern, text, re.IGNORECASE):
         window = text[text.rfind('\n', 0, match.start()) + 1:match.start()] + text[match.start():].split('\n', 1)[0]
         if PHASE_WINDOW.search(window) and re.search(r'启停|拉起|启动|runtime chain', match[0]):

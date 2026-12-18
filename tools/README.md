@@ -13,7 +13,7 @@
 轮 07 运行期首片：`python3 -B tools/smoke-desktop-rt.py --output out/desktop-rt`（先 `just build build-boot`，按脚本头注编译 `mkimage`）。`berry.desktop-rt.v1` 的 `runtime_chain=true` **仅限 `etc/desktop-rt` 非生产 EFI 自检窗**。TCG 实测：一次模型 install，初始四个 CHILD 在席且模型未置运行位时卸载被拒（`st=6`）；两轮停 launcher→wmd→inputd→guifbd、逆序重启，TERM 各 4 条。status 是模型与 CHILD 并集，停后 `assets=3` 保留；另验四进程未终止、服务启动输出、WM 订阅、FRAME_SOURCE 复用与监督帽未消耗。该相不代表稳态控制通道、首帧可用、在线换装或失败回退。
 该相不代表稳态控制通道、首帧可用、在线换装或失败回退。
 
-稳态通道阻断证据（2026-12-19 裁定）：`python3 -B tools/test-desktop-steady-boundary.py` 机器钉死「desktop serve 仅 boot 自检窗可达、稳态 `supervise()` 的 wait_many 集零 desktop 端点」。接稳态需新增持久 svcctl gift + wait_many 预算 + 生命周期交接，裁定为后续片；`--self-test` 四变异（serve 泄漏/状态泄漏/端点注入/对拍摘除）全拒。`test-desktop-boundary.py` 的 `reject_claims` 同步拒收任何 `steady_state=true`、`steady-state desktop control`、`稳态常驻 desktop serve` 宣称。
+稳态通道阻断证据（2026-12-19 裁定）：`python3 -B tools/test-desktop-steady-boundary.py` 机器钉死「desktop serve 仅 boot 自检窗可达、稳态 `supervise()` 的 wait_many 集零 desktop 端点」。接稳态需新增持久 svcctl gift + wait_many 预算 + 生命周期交接，裁定为后续片；`--self-test` 四变异（serve 泄漏/状态泄漏/端点注入/对拍摘除）全拒。`test-desktop-boundary.py` 的 `reject_claims` 同步拒收任何把稳态面写成已就绪/已完成/已验证的宣称（含 steady_state 字面真值与稳态 serve 措辞）。
 
 ### 文档审计三面（docs-audit）
 

@@ -77,4 +77,3 @@ if __name__ == '__main__':
         self_test()
     else:
         print(json.dumps(check(), sort_keys=True))
-
