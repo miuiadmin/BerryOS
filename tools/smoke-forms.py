@@ -6,7 +6,7 @@ Two legs after `just build` (+ `just build-user-watch` for the watch image):
 
 - Verify both archived bin/bsh hashes against their distinct build outputs.
 - Standard: require STD ok and APPUI registration; no launcher peak measurement.
-- Watch: require ktest and berry-power startup, not a bsh interactive session.
+- Watch: require ktest, berry-power and bsh heap counters at the selftest park, not interactive usage.
 """
 import argparse
 import hashlib
@@ -23,6 +23,18 @@ ROOT = TOOLS.parent
 smoke = runpy.run_path(str(TOOLS / 'smoke-app-grants.py'))
 require = smoke['require']
 catalog = smoke['catalog']
+WATCH_HEAP = rb'bsh: WATCHHEAP peak=([0-9]+) dyn=([0-9]+)\n'
+
+
+def watch_heap(data):
+    # 演示任务会在串口行首混入字符；要求标记本体完整，且不接受重复或残片。
+    match = re.search(WATCH_HEAP, data)
+    require(match and data.count(b'WATCHHEAP') == 1, 'expected one complete WATCHHEAP receipt')
+    peak, dynamic = map(int, match.groups())
+    require(0 < peak <= 1048576, f'watch bsh heap peak outside budget: {peak}')
+    require(dynamic == 0, f'watch bsh dynamic heap grew: {dynamic}')
+    return peak, dynamic
+
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -98,7 +110,10 @@ def main() -> int:
     variants = runpy.run_path(str(TOOLS / 'rootfs_variant.py'))
     for members, key in ((std_cat, 'STANDARD_BSH'), (watch_cat, 'WATCH_BSH')):
         artifact = ROOT / 'user' / variants[key]
-        require(b'bin/bsh' in members and members[b'bin/bsh'][1].hex() == sha256(artifact.read_bytes()),
+        elf = artifact.read_bytes()
+        # 标准腿可能早于 bsh 自验结束；同时核对装包 ELF，避免仅凭日志缺席误判。
+        require((b'WATCHHEAP' in elf) == (key == 'WATCH_BSH'), f'wrong marker tier: {artifact}')
+        require(b'bin/bsh' in members and members[b'bin/bsh'][1].hex() == sha256(elf),
                 f'bin/bsh does not match {artifact}')
     require(std_cat[b'bin/bsh'][1] != watch_cat[b'bin/bsh'][1], 'identical bsh across heap tiers')
     require(not any(e.endswith(b'bin/berry-launcher') for e in watch_cat),
@@ -108,13 +123,15 @@ def main() -> int:
     data1 = boot(kernel, std_rootfs, log1, args.timeout, rb'APPUI ok n=\d+\n')
     require(b'STD ok' in data1,
             f'libc selftest (incl. heap-peak invariant) missing: {log1}')
+    require(b'WATCHHEAP' not in data1, f'watch-only marker in standard boot: {log1}')
     require(b'panic' not in data1, 'unexpected fault (standard leg)')
 
     # 腿二：watch 服务形态——内核自检 + 服务链起，且无任何启动器标记面。
     log2 = args.output / 'forms-watch.log'
-    data2 = boot(kernel, watch_rootfs, log2, args.timeout, rb'eco: berry-power up\n')
+    data2 = boot(kernel, watch_rootfs, log2, args.timeout, WATCH_HEAP)
+    peak, dynamic = watch_heap(data2)
     require(b'ktest done' in data2, f'watch kernel selftest missing: {log2}')
-    require(b'eco: berry-power up' in data2, f'watch service chain missing: {log2}')
+    require(b'eco: berry-power up\n' in data2, f'watch service chain missing: {log2}')
     for absent in (b'LAUNCH ok', b'HEAPEAK ok', b'APPUI ok', b'launcher: telem'):
         require(absent not in data2,
                 f'watch form must not run the launcher shell ({absent!r} seen): {log2}')
@@ -129,13 +146,15 @@ def main() -> int:
                          'libc_selftest': 'STD ok (heap-peak invariant enforced in-boot)'},
             'watch': {'log': log2.name, 'sha256': sha256(data2),
                       'launcher': False, 'guifbd': True,
-                      'shell': 'watch-small bsh (archive digest only)'},
+                      'shell': 'watch-small bsh (hexyl selftest park)',
+                      'heap_peak_bytes': peak, 'dynamic_heap_bytes': dynamic,
+                      'runtime_cap': 'dynamic-heap-off'},
         },
     }
     (args.output / 'forms.json').write_text(json.dumps(receipt, indent=2) + '\n',
                                              encoding='utf-8')
     print('PASS forms-standard.log launcher+apps+STD ok')
-    print('PASS forms-watch.log services-form')
+    print(f'PASS forms-watch.log bsh: WATCHHEAP peak={peak} dyn={dynamic}')
     print('Forms checks passed')
     return 0
 
