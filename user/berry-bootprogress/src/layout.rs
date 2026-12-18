@@ -69,14 +69,21 @@ impl Rect {
     }
 
     /// 像素数。
+    /// Saturates to `usize::MAX` on overflow.
     #[inline]
     pub const fn area(&self) -> usize {
-        self.w * self.h
+        self.w.saturating_mul(self.h)
     }
 
     /// 与另一矩形有重叠像素。
+    /// Empty rectangles never overlap.
     pub const fn overlaps(&self, other: Rect) -> bool {
-        self.x < other.right() && other.x < self.right() && self.y < other.bottom() && other.y < self.bottom()
+        !self.is_empty()
+            && !other.is_empty()
+            && self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
     }
 }
 
@@ -138,8 +145,9 @@ impl Dirty {
     }
 
     /// 两块的像素数之和（包围盒之和，不是并集）。
+    /// Saturates to `usize::MAX` on overflow.
     pub fn area(&self) -> usize {
-        self.bar.map_or(0, |r| r.area()) + self.pct.map_or(0, |r| r.area())
+        self.bar.map_or(0, |r| r.area()).saturating_add(self.pct.map_or(0, |r| r.area()))
     }
 }
 
@@ -400,6 +408,12 @@ mod tests {
         // 并集：半空的另一块不贡献包围盒。
         assert_eq!(a.union(Rect::new(0, 0, 0, 100)), a);
         assert_eq!(a.union(Rect::new(0, 0, 100, 0)), a);
+        // Empty rectangles never overlap, even when geometrically inside the other.
+        assert!(!a.overlaps(Rect::new(15, 25, 0, 10)), "zero-width inside a");
+        assert!(!a.overlaps(Rect::new(15, 25, 10, 0)), "zero-height inside a");
+        assert!(!Rect::new(15, 25, 0, 10).overlaps(a), "zero-width inside a, reversed");
+        assert!(!Rect::new(15, 25, 10, 0).overlaps(a), "zero-height inside a, reversed");
+        assert!(!Rect::default().overlaps(Rect::default()), "empty vs empty");
         // 贴边不算重叠：左邻（右沿 10 == a.x）、上邻（下沿 20 == a.y）、下邻（上沿 60 == a 下沿）。
         assert!(!a.overlaps(Rect::new(0, 20, 10, 40)), "左邻");
         assert!(!Rect::new(0, 20, 10, 40).overlaps(a), "左邻（对称）");
@@ -414,6 +428,29 @@ mod tests {
         assert!(!Dirty { bar: Some(a), pct: None }.is_empty());
         assert!(!Dirty { bar: None, pct: Some(a) }.is_empty());
         assert!(Dirty { bar: None, pct: None }.is_empty());
+    }
+
+    /// `Rect::area` and `Dirty::area` saturate on overflow instead of wrapping or panicking.
+    #[test]
+    fn area_saturates_on_overflow() {
+        const MAX: usize = usize::MAX;
+        // Below the limit nothing changes.
+        assert_eq!(Rect::default().area(), 0);
+        assert_eq!(Rect::new(0, 0, MAX / 2, 2).area(), MAX - 1, "largest exact product");
+        // Rect: an overflowing product clamps to usize::MAX.
+        assert_eq!(Rect::new(0, 0, MAX / 2 + 1, 2).area(), MAX);
+        assert_eq!(Rect::new(0, 0, MAX, 2).area(), MAX);
+        assert_eq!(Rect::new(0, 0, 2, MAX).area(), MAX);
+        assert_eq!(Rect::new(0, 0, MAX, MAX).area(), MAX);
+        // Dirty: each block saturates, and the sum saturates too.
+        let lo = Rect::new(0, 0, MAX / 2, 1);
+        let hi = Rect::new(0, 0, MAX / 2 + 1, 1);
+        let huge = Rect::new(0, 0, MAX, MAX);
+        assert_eq!(Dirty { bar: Some(lo), pct: Some(hi) }.area(), MAX, "sum exactly at the limit");
+        assert_eq!(Dirty { bar: Some(hi), pct: Some(hi) }.area(), MAX, "sum overflow");
+        assert_eq!(Dirty { bar: Some(huge), pct: Some(huge) }.area(), MAX);
+        assert_eq!(Dirty { bar: None, pct: Some(huge) }.area(), MAX);
+        assert_eq!(Dirty::default().area(), 0);
     }
 
     /// 屏幕边长帽恰界：恰 2^15 照收，多 1 就拒——宽、高各自独立判。
