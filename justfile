@@ -2583,6 +2583,10 @@ test-host: check-contributor-links
     # 门禁先咬到自己与 sync-public 两件未接线。改 tools/ 新增自检 /
     # justfile test-host 面必跑（本行即自证）。
     python3 tools/smoke-frame-link.py --self-test
+    # 统一控制台字体面（wip/x86-shell-font）：生成器自检 + 漂移守卫（PIL 重产
+    # 对拍）——字表变更必须过生成链，勿手编生成物。
+    python3 tools/genconfont.py --selftest
+    python3 tools/genconfont.py --check
     python3 tools/selftest_guard.py --selftest
     python3 tools/selftest_guard.py
     # 轮 06 watch 壳契约 v2（2026-12-18）：v1 自证式断言根治——电源/堆档
