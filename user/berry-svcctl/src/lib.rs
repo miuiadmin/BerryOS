@@ -103,6 +103,127 @@ impl ReadyDiag {
     }
 }
 
+
+/// 受控重启健康判据（host-only 纯状态面；不触发 spawn、不发送 wire）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartHealth {
+    Healthy,
+    Degraded,
+    Failed,
+}
+
+/// 重启策略。`required_degraded_mask` 中的任一位代表硬失败；其它降级位可运行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartPolicy {
+    pub max_attempts: u8,
+    pub timeout_ticks: u32,
+    pub required_degraded_mask: u32,
+}
+
+impl RestartPolicy {
+    pub const fn new(max_attempts: u8, timeout_ticks: u32, required_degraded_mask: u32) -> Option<Self> {
+        if max_attempts == 0 || timeout_ticks == 0 { return None; }
+        Some(Self { max_attempts, timeout_ticks, required_degraded_mask })
+    }
+}
+
+/// 重启事务状态。状态只记录观测与裁决，不代表客机已经执行重启。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartState {
+    Idle,
+    AwaitingReady,
+    Healthy,
+    Degraded,
+    Failed,
+    Exhausted,
+}
+
+/// 带代数的事件；代数由调用方持有，重复事件可幂等，旧代/跳代拒绝。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartEvent {
+    Request { generation: u32 },
+    Ready { generation: u32, diag: ReadyDiag },
+    Tick { generation: u32, elapsed: u32 },
+    Exited { generation: u32 },
+    ResourceError { generation: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartError {
+    InvalidGeneration,
+    StaleGeneration,
+    OutOfOrder,
+    InvalidPolicy,
+    Terminal,
+}
+
+/// 只读健康判据：Ready 且无目标失败槽为 Healthy；可选降级为 Degraded；
+/// Booting/Unready 或目标失败槽均为 Failed。ReadyDiag 仍是观测，不是服务执行证明。
+pub fn restart_health(diag: &ReadyDiag, policy: RestartPolicy) -> Result<RestartHealth, RestartError> {
+    if policy.max_attempts == 0 || policy.timeout_ticks == 0 { return Err(RestartError::InvalidPolicy); }
+    if !diag.failed_slot_bytes().is_empty() { return Ok(RestartHealth::Failed); }
+    Ok(match diag.state {
+        ProductReadyState::Ready if diag.degraded_mask & policy.required_degraded_mask == 0 => {
+            if diag.degraded_mask == 0 { RestartHealth::Healthy } else { RestartHealth::Degraded }
+        }
+        ProductReadyState::Degraded if diag.degraded_mask & policy.required_degraded_mask == 0 => RestartHealth::Degraded,
+        _ => RestartHealth::Failed,
+    })
+}
+
+/// 纯状态推进器。Request 只进入 AwaitingReady，不启动进程；资源/退出/超时
+/// 失败在达到策略上限后进入 Exhausted，attempt 不回绕。
+pub fn restart_step(
+    state: &mut RestartState,
+    generation: &mut u32,
+    attempt: &mut u8,
+    elapsed: &mut u32,
+    event: RestartEvent,
+    policy: RestartPolicy,
+) -> Result<RestartState, RestartError> {
+    if policy.max_attempts == 0 || policy.timeout_ticks == 0 { return Err(RestartError::InvalidPolicy); }
+    let ev_gen = match event {
+        RestartEvent::Request { generation } | RestartEvent::Ready { generation, .. }
+        | RestartEvent::Tick { generation, .. } | RestartEvent::Exited { generation }
+        | RestartEvent::ResourceError { generation } => generation,
+    };
+    if ev_gen == 0 { return Err(RestartError::InvalidGeneration); }
+    if matches!(*state, RestartState::Exhausted) { return Err(RestartError::Terminal); }
+    if *generation != 0 && ev_gen < *generation { return Err(RestartError::StaleGeneration); }
+    if *generation != 0 && ev_gen > *generation && !matches!(*state, RestartState::Idle | RestartState::Failed | RestartState::Degraded | RestartState::Healthy) {
+        return Err(RestartError::OutOfOrder);
+    }
+    match event {
+        RestartEvent::Request { generation: g } => {
+            if g == *generation && matches!(*state, RestartState::AwaitingReady) { return Ok(*state); }
+            if g <= *generation { return Err(RestartError::StaleGeneration); }
+            if matches!(*state, RestartState::Exhausted) { return Err(RestartError::Terminal); }
+            *generation = g;
+            *attempt = attempt.saturating_add(1);
+            *elapsed = 0;
+            *state = RestartState::AwaitingReady;
+        }
+        RestartEvent::Ready { diag, .. } => {
+            if *state != RestartState::AwaitingReady { return Err(RestartError::OutOfOrder); }
+            match restart_health(&diag, policy)? {
+                RestartHealth::Healthy => *state = RestartState::Healthy,
+                RestartHealth::Degraded => *state = RestartState::Degraded,
+                RestartHealth::Failed => *state = RestartState::Failed,
+            }
+        }
+        RestartEvent::Tick { elapsed: e, .. } => {
+            if *state != RestartState::AwaitingReady { return Ok(*state); }
+            *elapsed = elapsed.saturating_add(e);
+            if *elapsed >= policy.timeout_ticks { *state = RestartState::Failed; }
+        }
+        RestartEvent::Exited { .. } | RestartEvent::ResourceError { .. } => {
+            if *state != RestartState::AwaitingReady { return Ok(*state); }
+            *state = RestartState::Failed;
+        }
+    }
+    if *state == RestartState::Failed && *attempt >= policy.max_attempts { *state = RestartState::Exhausted; }
+    Ok(*state)
+}
 /// 校验服务槽位名：`1..=16B` ASCII `[a-z0-9_-]`，首字符为小写字母或数字。
 pub fn slot_name_valid(name: &[u8]) -> bool {
     if name.is_empty() || name.len() > SLOT_NAME_MAX {
@@ -641,6 +762,39 @@ impl<'a> BuiReloadSession<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_state_machine_health_cap_timeout_and_idempotency() {
+        let p = RestartPolicy::new(2, 3, 0x04).unwrap();
+        let good = ReadyDiag::new(ProductReadyState::Ready, 0, 0, b"").unwrap();
+        let degraded = ReadyDiag::new(ProductReadyState::Degraded, 0x01, 0, b"").unwrap();
+        let required_bad = ReadyDiag::new(ProductReadyState::Ready, 0x04, 0, b"gui-wmd").unwrap();
+        assert_eq!(restart_health(&good, p), Ok(RestartHealth::Healthy));
+        assert_eq!(restart_health(&degraded, p), Ok(RestartHealth::Degraded));
+        assert_eq!(restart_health(&required_bad, p), Ok(RestartHealth::Failed));
+        let mut s = RestartState::Idle; let mut gen = 0; let mut attempt = 0; let mut elapsed = 0;
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:1},p),Ok(RestartState::AwaitingReady));
+        assert_eq!(attempt,1);
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:1},p),Ok(RestartState::AwaitingReady));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Ready{generation:1,diag:good},p),Ok(RestartState::Healthy));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Ready{generation:1,diag:good},p),Err(RestartError::OutOfOrder));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:0},p),Err(RestartError::InvalidGeneration));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:1},p),Err(RestartError::StaleGeneration));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:2},p),Ok(RestartState::AwaitingReady));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Tick{generation:2,elapsed:3},p),Ok(RestartState::Exhausted));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:3},p),Err(RestartError::Terminal));
+    }
+
+    #[test]
+    fn restart_state_machine_resource_error_and_old_generation() {
+        let p = RestartPolicy::new(3,5,0).unwrap();
+        let mut s=RestartState::Idle; let mut gen=0; let mut attempt=0; let mut elapsed=0;
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:7},p),Ok(RestartState::AwaitingReady));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::ResourceError{generation:7},p),Ok(RestartState::Failed));
+        let d=ReadyDiag::new(ProductReadyState::Ready,0,0,b"").unwrap();
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Ready{generation:6,diag:d},p),Err(RestartError::StaleGeneration));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:8},p),Ok(RestartState::AwaitingReady));
+    }
 
     #[test]
     fn svcctl_req_roundtrip_and_rejects() {
