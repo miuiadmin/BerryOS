@@ -71,6 +71,8 @@ jobs:
           python3 -B tools/test-desktop-boundary.py
           python3 -B tools/docs-audit.py --self-test
           python3 -B tools/docs-audit.py --check
+          python3 -B tools/test-desktop-steady-boundary.py --self-test
+          python3 -B tools/test-desktop-steady-boundary.py
           python3 -B tools/sdk_facade_ledger.py --check
           python3 -B tools/sdk_facade_ledger.py --selftest
 
