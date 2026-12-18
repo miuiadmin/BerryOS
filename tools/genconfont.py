@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成 x86 控制台字体表（arch/x86_64/src/confont_data.rs）。
+"""生成统一控制台字体表（user/berry-confont/src/font_data.rs）。
 
 字源 `user/berry-gfx/fonts/BerrySansSC-Regular.otf`（思源黑体 Source Han Sans SC
 的仓内子集，SIL OFL 1.1，sha256 前缀 dc349fa33173d9d7——与
@@ -32,7 +32,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FONT = ROOT / "user/berry-gfx/fonts/BerrySansSC-Regular.otf"
 FREQ = ROOT / "user/berry-gfx/fonts/cjk3500-frequency.txt"
-OUT = ROOT / "arch/x86_64/src/confont_data.rs"
+OUT = ROOT / "user/berry-confont/src/font_data.rs"
 
 FONT_SHA_PREFIX = "dc349fa33173d9d7"  # 字源指纹前缀（错源即拒）
 
@@ -173,7 +173,7 @@ def render_rs(tables: dict) -> str:
     n_ascii = len(tables["ascii"])
     n_wide = len(tables["wide"])
     parts = [
-        "//! 生成件（勿手编）——`tools/genconfont.py` 产；改字源/字号/阈值/字表后重跑生成器。",
+        "//! 生成件（勿手编）——`tools/genconfont.py` 产（输出本件）；改字源/字号/阈值/字表后重跑生成器。",
         "//! 字源 BerrySansSC-Regular.otf（思源黑体 SC 仓内子集，SIL OFL 1.1，",
         f"//! sha256 前缀 {FONT_SHA_PREFIX}）。口径：1bpp、行自上而下、字节内 MSB=最左列；",
         "//! 窄形 8×16（基线 row 13）、宽形 16×16（基线 row 14，每行两字节",

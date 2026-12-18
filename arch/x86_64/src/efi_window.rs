@@ -21,8 +21,7 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
-#[path = "confont.rs"]
-mod confont;
+use berry_confont as confont;
 
 #[path = "efi_gop.rs"]
 mod gop;

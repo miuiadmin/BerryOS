@@ -1,4 +1,4 @@
-//! 生成件（勿手编）——`tools/genconfont.py` 产；改字源/字号/阈值/字表后重跑生成器。
+//! 生成件（勿手编）——`tools/genconfont.py` 产（输出本件）；改字源/字号/阈值/字表后重跑生成器。
 //! 字源 BerrySansSC-Regular.otf（思源黑体 SC 仓内子集，SIL OFL 1.1，
 //! sha256 前缀 dc349fa33173d9d7）。口径：1bpp、行自上而下、字节内 MSB=最左列；
 //! 窄形 8×16（基线 row 13）、宽形 16×16（基线 row 14，每行两字节
