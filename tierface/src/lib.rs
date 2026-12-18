@@ -417,6 +417,71 @@ impl Default for RuntimePressure {
     }
 }
 
+/// 六端执行回执（0x83 op=10 TIER_RECEIPT 的出参结构；24B）。
+///
+/// 一次 `PRESSURE_COMMIT`（op=8）在内核完成「同代 HardwareCaps × RuntimePressure
+/// 投影 + 分发」后原子落账的紧凑快照：世代号 + 压力输入回显 + 六端生效值
+/// （CPU/内存/GPU/电源/屏幕为静态画像轴；特效档、刷新率帽、帧率帽、严格后台、
+/// 激进深睡为压力作用后的投影值）。读写两侧共用本结构（`#[repr(C)]` +
+/// 尾部 add-only 预留），字段语义与 [`EffectivePolicies`] 同源。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TierReceipt {
+    /// 压力世代（每次 op=8 提交 +1；0 = boot 期 nominal 基线，从未提交）。
+    pub gen: u32,
+    /// 压力输入回显：热档（0..=5）。
+    pub thermal_level: u8,
+    /// 压力输入回显：电量百分比（0..=100）。
+    pub battery_pct: u8,
+    /// 压力输入回显：内存压力档（0..=3）。
+    pub mem_pressure: u8,
+    /// CPU 调度轴：`C0`–`C4`（静态画像）。
+    pub cpu_tier: u8,
+    /// 内存轴：`M0`–`M4`（静态画像）。
+    pub mem_tier: u8,
+    /// GPU 轴：`G0`–`G4`（静态画像）。
+    pub gpu_tier: u8,
+    /// 电源轴：`P0`–`P3`（静态画像）。
+    pub power_tier: u8,
+    /// 屏幕轴：`S0`–`S4`（静态画像）。
+    pub screen_tier: u8,
+    /// 特效档：`E0`–`E4`（压力作用后——降档即见）。
+    pub effects_tier: u8,
+    /// 压力作用后最高允许刷新率（Hz；无屏/熄屏 0）。
+    pub max_refresh_hz: u16,
+    /// 压力作用后目标渲染帧率帽（Hz）。
+    pub target_fps_cap: u16,
+    /// 压力作用后是否严格后台冻结。
+    pub freeze_bg_strict: u8,
+    /// 压力作用后是否激进深睡。
+    pub sched_deep_idle: u8,
+    /// 尾部保留（add-only 兼容预留，恒 0）。
+    pub _rsv: u16,
+}
+
+impl TierReceipt {
+    /// 全零保守基线（`gen` = 0；字段由投影方填）。
+    pub const fn zeroed() -> Self {
+        TierReceipt {
+            gen: 0,
+            thermal_level: 0,
+            battery_pct: 0,
+            mem_pressure: 0,
+            cpu_tier: 0,
+            mem_tier: 0,
+            gpu_tier: 0,
+            power_tier: 0,
+            screen_tier: 0,
+            effects_tier: 0,
+            max_refresh_hz: 0,
+            target_fps_cap: 0,
+            freeze_bg_strict: 0,
+            sched_deep_idle: 0,
+            _rsv: 0,
+        }
+    }
+}
+
 /// 六维正交能力分级画像（`classify` 与 `apply_runtime_pressure` 的稳定 C-ABI 输出）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -761,6 +826,7 @@ const _: () = {
     assert!(size_of::<ScreenPolicy>() == 16 && align_of::<ScreenPolicy>() == 2);
     assert!(size_of::<EffectsPolicy>() == 16 && align_of::<EffectsPolicy>() == 2);
     assert!(size_of::<EffectivePolicies>() == 116 && align_of::<EffectivePolicies>() == 4);
+    assert!(size_of::<TierReceipt>() == 24 && align_of::<TierReceipt>() == 4);
 
     // 硬红线常量钉板
     assert!(WATCH_SKIN_TEMP_LIMIT_MC == 41_000);

@@ -41,6 +41,7 @@
 use std::process::exit;
 
 use berry_libc::io::{gift2_h, self_proc_h};
+use berry_svcctl as svcctl;
 use berry_psproto::{
     encode_request_op, parse_mem_reply, parse_reply, parse_ver_reply, OP_MEM, OP_PS_LIST, OP_VER,
     STATE_ALIVE, STATE_EXITED,
@@ -801,6 +802,102 @@ fn stats_cmd(json: bool) {
     }
 }
 
+fn desktop_cmd(action: &str) {
+    let a = match action {
+        "status" => svcctl::DESKTOP_ACTION_STATUS,
+        "install" => svcctl::DESKTOP_ACTION_INSTALL,
+        "uninstall" => svcctl::DESKTOP_ACTION_UNINSTALL,
+        "start" | "stop" => 0, // 走既有 SVC_START/STOP，非 DesktopPlug 新动作
+        _ => {
+            eprintln!("usage: berryctl desktop <status|install|uninstall|start|stop>");
+            exit(2);
+        }
+    };
+    let ch = gift2_h();
+    if ch == 0 {
+        eprintln!("berryctl: desktop: no gift channel");
+        exit(1);
+    }
+    let mut req = [0u8; 16];
+    let op = match action {
+        "start" => svcctl::SvcCtlReq::Start { slot: b"desktop" },
+        "stop" => svcctl::SvcCtlReq::Stop { slot: b"desktop" },
+        _ => svcctl::SvcCtlReq::DesktopPlug { action: a },
+    };
+    let n = svcctl::encode_req(&mut req, op).unwrap_or(0);
+    if n == 0 {
+        eprintln!("berryctl: desktop: bad request frame");
+        exit(1);
+    }
+    // 新鲜查询对（bc/ps 同链）：send 单趟 + BUSY 重试，recv 等可读帽。
+    let s = loop {
+        let s = berry_channel_send(ch, req.as_ptr(), n, core::ptr::null(), 0);
+        if s == 0 {
+            break;
+        }
+        if s != BERRY_ERR_BUSY {
+            eprintln!("berryctl: desktop: send err={s}");
+            exit(1);
+        }
+        let mut obs = 0u64;
+        if berry_object_wait_one(ch, SIGNAL_WRITABLE, now() + RPC_CAP_NS, &mut obs) != 0 {
+            eprintln!("berryctl: desktop: send wait");
+            exit(1);
+        }
+    };
+    let _ = s;
+    let mut rep = [0u8; 64];
+    let mut hh = [0 as Handle; 4];
+    let mut nb = rep.len();
+    let mut nh = hh.len();
+    let r = loop {
+        let r = berry_channel_recv(ch, rep.as_mut_ptr(), &mut nb, hh.as_mut_ptr(), &mut nh);
+        if r == 0 {
+            break;
+        }
+        if r != BERRY_ERR_AGAIN {
+            eprintln!("berryctl: desktop: recv err={r}");
+            exit(1);
+        }
+        let mut obs = 0u64;
+        if berry_object_wait_one(ch, SIGNAL_READABLE, now() + RPC_CAP_NS, &mut obs) != 0 {
+            eprintln!("berryctl: desktop: reply timeout");
+            exit(1);
+        }
+    };
+    let _ = r;
+    for i in 0..nh {
+        let _ = berry_handle_close(hh[i]);
+    }
+    if a == svcctl::DESKTOP_ACTION_STATUS {
+        match svcctl::parse_desktop_status_rep(&rep[..nb]) {
+            Some(st) => println!(
+                "desktop: status installed={} mask=0x{:02x} refs={} assets={}",
+                st.installed as u8, st.running_mask, st.active_refs, st.mounted_assets
+            ),
+            None => {
+                eprintln!("berryctl: desktop: bad status rep len={nb}");
+                exit(1);
+            }
+        }
+    } else {
+        match rep.first().filter(|_| nb == 1 && nh == 0) {
+            Some(0) if action == "start" => println!("desktop: start accepted"),
+            Some(0) => println!("desktop: {action} ok"),
+            Some(st) => {
+                // 拒收也是回执（单行 stdout——经 svcmgr 原子转发到串口，
+                // 免与演示环噪声逐字交错；退出码 1 保持拒面语义）。
+                println!("desktop: {action} refused st={st}");
+                exit(1);
+            }
+            None => {
+                eprintln!("berryctl: desktop: empty reply");
+                exit(1);
+            }
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let sub = args.get(1).map(String::as_str).unwrap_or("");
@@ -808,6 +905,14 @@ fn main() {
     // psproto RPC 面——无 svcmgr gift 亦可调（bsh 手跑档同形）。成功 =
     // 不归（整机退出）；失败 stderr 一行诊断 + exit 1（无 PSCI 拓扑
     // 诚实降级——「宿主工具栏 OFF」为唯一关机路的机器上如实报）。
+    // `desktop <status|install|uninstall|start|stop>` 早分支（轮 07——客机桌面插拔
+    // 客户端）：svcctl 帧协议（SVCCTL_MAGIC/OP_DESKTOP_PLUG），经 env 块
+    // gift 查询对（bc/ps 同链拓扑——服务端 svcmgr serve）。回执单行
+    // stdout（shell 设计 §3 铁律）；拒面 stderr 一行 + exit 1。
+    if sub == "desktop" {
+        desktop_cmd(args.get(2).map(String::as_str).unwrap_or(""));
+        exit(0);
+    }
     if sub == "power" {
         let st = berry_sys::berry_power_off();
         eprintln!("berryctl: power off unsupported (st={st}) -- use host toolbar OFF");

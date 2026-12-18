@@ -1,7 +1,7 @@
 name: Release
 
 # 发版链：整盘镜像 → EFI 引导冒烟 → 产物留档；推送 v* tag 时，把通过冒烟的产物
-# 挂到对应的 GitHub Release。
+# 挂到对应的 GitHub Release 预发布草稿，验齐后由维护者公开。
 #
 #   image   main 每次推送都跑：just image-gpt（BerryBoot EFI + 内核 + 两种 rootfs）→
 #           smoke-image.sh（AAVMF 挂盘自举，boot 相）→ SHA256SUMS + 串口日志
@@ -12,7 +12,7 @@ name: Release
 #           → OVMF 自举冒烟（q35 + pflash，无 QEMU 专载路径）→ 第三个
 #           raw 产物束（berryos-x86-vm）。
 #   x86-image 另行产出经过无串口窗口/无显卡/损坏组件对照的 x86_64 mini Shell 预览盘。
-#   attach  只在 tag 上跑：把 image 与 x86-image 作业的四束产物挂到同名 Release。Release 不
+#   attach  只在 tag 上跑：把 image 与 x86-image 作业的四束产物挂到同名草稿，不覆盖已有附件。草稿不
 #           存在时等它出现（最多 10 分钟），仍没有就让附件作业失败——不替人建 Release、
 #           不改说明。
 #
@@ -301,7 +301,7 @@ jobs:
   attach:
     name: Attach verified image to the Release
     needs: [image, x86-image]
-    if: github.repository == 'miuiadmin/BerryOS' && startsWith(github.ref, 'refs/tags/')
+    if: github.repository == 'miuiadmin/BerryOS' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v0.')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -313,6 +313,12 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           path: source
+
+      - name: 复核标签所指提交的主线四项检查
+        working-directory: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/mainline_gate.py --revision "$GITHUB_SHA"
 
       - name: 取回镜像产物
         env:
@@ -337,7 +343,7 @@ jobs:
             exit 1
           fi
 
-      - name: 挂到 Release（不替人建 Release）
+      - name: 只补齐预发布草稿并回读四族摘要
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -345,10 +351,10 @@ jobs:
         run: |
           set -eu
           i=0
-          until gh release view "${TAG}" --json tagName >/dev/null 2>&1; do
+          until rid=$(gh release view "$TAG" --json databaseId --jq .databaseId); do
             i=$((i + 1))
             if [ "${i}" -gt 20 ]; then
-              echo "::error::Release ${TAG} 在 10 分钟内没有出现——未挂附件。产物仍留在本 run（berryos-image / berryos-shell-vm / berryos-x86-vm / berryos-x86-shell-preview）；建好 Release 后重跑附件作业。"
+              echo "::error::Release ${TAG} 在 10 分钟内没有出现——未挂附件。产物仍留在本 run（berryos-image / berryos-shell-vm / berryos-x86-vm / berryos-x86-shell-preview）；建好预发布草稿后重跑附件作业。"
               exit 1
             fi
             sleep 30
@@ -373,5 +379,6 @@ jobs:
           done
           python3 source/tools/verify-x86-mini.py public-assets --require-storage \
             --release-record public-assets/build-record.json
-          gh release upload "${TAG}" public-assets/* --clobber
-          echo "已挂到 Release ${TAG}"
+          python3 -B source/tools/attach_draft.py public-assets --tag "$TAG" \
+            --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --draft-id "$rid"
+          echo "草稿附件核验完成：$TAG；仍未公开。" >> "$GITHUB_STEP_SUMMARY"

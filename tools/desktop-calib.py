@@ -1,3 +1,5 @@
+# 2026-12 退役名清偿：同 product-e2e.py 头注——`APPDEMO*` 标记族待富
+# 控件后继件（现行客机无发射者）；`--selftest` 全合成文本不受影响。
 #!/usr/bin/env python3
 """desktop-calib —— Mac 1080×1920 GPU/ramfb 双臂性能标定。
 
@@ -44,7 +46,7 @@ def write_vars_store(path) -> None:
 class ArmResult:
     backend: str
     boot_ready_s: float
-    berrydemo_launch_s: float
+    appdemo_launch_s: float
     appbar_back_s: float
     page_transition_s: float
     switch_s: float
@@ -673,9 +675,9 @@ def measure_vgpu_swipe(
 
 
 def latest_layout(gui8, serial: Path):
-    matches = list(gui8.BERRYDEMO_LAYOUT_RE.finditer(text_of(serial)))
+    matches = list(gui8.APPDEMO_LAYOUT_RE.finditer(text_of(serial)))
     if not matches:
-        raise RuntimeError("missing BERRYDEMOLAYOUT")
+        raise RuntimeError("missing APPDEMOLAYOUT")
     return matches[-1]
 
 
@@ -750,43 +752,43 @@ def run_arm(
             else []
         )
 
-        home_layouts_before = count_marker(serial, "BERRYDEMOLAYOUT ok page=0")
+        home_layouts_before = count_marker(serial, "APPDEMOLAYOUT ok page=0")
         start = quick_click(qmp, 412, 282, 1080, 1920)
         wait_new_marker(
-            serial, "BERRYDEMOLAYOUT ok page=0", home_layouts_before, proc, 20
+            serial, "APPDEMOLAYOUT ok page=0", home_layouts_before, proc, 20
         )
         launch = time.monotonic() - start
 
         home = latest_layout(gui8, serial)
         nav_x, nav_y = rect_center(home, "extra")
-        page1_before = count_marker(serial, "BERRYDEMOPAGE ok page=1")
+        page1_before = count_marker(serial, "APPDEMOPAGE ok page=1")
         start = quick_click(qmp, nav_x, nav_y, 1080, 1920)
         wait_new_marker(
-            serial, "BERRYDEMOPAGE ok page=1", page1_before, proc, 20
+            serial, "APPDEMOPAGE ok page=1", page1_before, proc, 20
         )
         page = time.monotonic() - start
 
         detail = latest_layout(gui8, serial)
         back_x, back_y = rect_center(detail, "back")
-        page0_before = count_marker(serial, "BERRYDEMOPAGE ok page=0")
+        page0_before = count_marker(serial, "APPDEMOPAGE ok page=0")
         start = quick_click(qmp, back_x, back_y, 1080, 1920)
         wait_new_marker(
-            serial, "BERRYDEMOPAGE ok page=0", page0_before, proc, 20
+            serial, "APPDEMOPAGE ok page=0", page0_before, proc, 20
         )
         back = time.monotonic() - start
 
         home = latest_layout(gui8, serial)
         nav_x, nav_y = rect_center(home, "extra")
-        page1_before = count_marker(serial, "BERRYDEMOPAGE ok page=1")
+        page1_before = count_marker(serial, "APPDEMOPAGE ok page=1")
         quick_click(qmp, nav_x, nav_y, 1080, 1920)
         wait_new_marker(
-            serial, "BERRYDEMOPAGE ok page=1", page1_before, proc, 20
+            serial, "APPDEMOPAGE ok page=1", page1_before, proc, 20
         )
         time.sleep(0.1)
         detail = latest_layout(gui8, serial)
         switch_x, switch_y = rect_center(detail, "extra")
         start = quick_click(qmp, switch_x, switch_y, 1080, 1920)
-        wait_marker(serial, "BERRYDEMOSWITCH ok checked=1", proc, 20)
+        wait_marker(serial, "APPDEMOSWITCH ok checked=1", proc, 20)
         switch = time.monotonic() - start
 
         serial_text = text_of(serial)
@@ -812,7 +814,7 @@ def run_arm(
         return ArmResult(
             backend="virtio-gpu" if vgpu else "ramfb",
             boot_ready_s=round(boot_ready, 3),
-            berrydemo_launch_s=round(launch, 3),
+            appdemo_launch_s=round(launch, 3),
             appbar_back_s=round(back, 3),
             page_transition_s=round(page, 3),
             switch_s=round(switch, 3),
@@ -967,7 +969,7 @@ def main() -> int:
     )
     md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|")
     md.append(
-        f"| {vgpu.backend} | {vgpu.boot_ready_s} | {vgpu.berrydemo_launch_s} | "
+        f"| {vgpu.backend} | {vgpu.boot_ready_s} | {vgpu.appdemo_launch_s} | "
         f"{vgpu.appbar_back_s} | {vgpu.page_transition_s} | {vgpu.switch_s} | "
         f"{num(vgpu.launcher_swipe_s)} | {num(vgpu.launcher_swipe_s_worst)} | "
         f"{vgpu.launcher_swipe_frames} | {vgpu.launcher_swipe_frames_min} | "
@@ -977,7 +979,7 @@ def main() -> int:
         f"{vgpu.launcher_swipe_dma_drained} | {vgpu.vgpuhdi_marker} |"
     )
     md.append(
-        f"| {ramfb.backend} | {ramfb.boot_ready_s} | {ramfb.berrydemo_launch_s} | "
+        f"| {ramfb.backend} | {ramfb.boot_ready_s} | {ramfb.appdemo_launch_s} | "
         f"{ramfb.appbar_back_s} | {ramfb.page_transition_s} | {ramfb.switch_s} | "
         " | ".join(["n/a"] * 11) + " |"
     )

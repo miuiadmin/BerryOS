@@ -258,6 +258,70 @@ berry semantic-tap --run "$RUN_ID" --input generated.p0 \
 
 `--expect` 固定的是离线内容，不证明文件来自该会话或仍对应当前帧。P0 ID 不保证跨帧稳定；命令不抓帧、不做客机语义派发，也不授予应用任何能力。
 
+### 点击后收三面执行取证（tap-forensics）
+
+`berry tap-forensics --run <id> --input ui.p0 --expect gold.json --node-id N
+--marker "CLICK node=2" [--timeout-ms 8000] [--settle-ms 200]`：发送一次与
+`semantic-tap` 同源的点击，然后**以点击动作为界**收三面证据——
+
+1. **客机状态**：串口出现含 `--marker` 子串的**新行**（字节偏移在点击前取，
+   偏移前的历史行一律旧证据）；
+2. **新帧**：点击后经控制端能取到一帧截图（取不到即缺帧）；
+3. **像素**：点击前后截图字节有差异。
+
+三面齐绿才判 `confirmed`（exit 0）；否则按证据面分型判红（exit 8）：
+`sent-only`（指针事件写出了但客机无新标记——**仅发送成功不当执行**）、
+`replay`（标记在点击前已存在且无新行——旧证据重放）、`missing-frame`（缺帧）、
+`pixel-unchanged`（帧在但像素无变化）。JSON 回执 schema =
+`berry.tap-forensics.v1`（含 `marker_fresh`/`marker_replay`/`frame`/
+`pixel_changed`/`classification`）。
+
+### play 的事件断言（marker expect）
+
+`play` 脚本的 `expect` 步新增 `marker` 面：
+`{"op":"expect","args":{"marker":"CLICK node=2","timeout_ms":8000}}`——等待串口
+出现含该子串的**新行**（以进入本步时的字节偏移为界）。这是「固定等待换事件
+断言」的落地面：有客机标记可等的编排一律用 marker 断言替代 `wait` 盲等；
+超时红，偏移前已有且无新行按**重放**分型红。`wait` 步保留给确无标记可等的
+编排。
+
+### 在线树语义闭环（semloop）
+
+`berry semloop --run <id> --tree-from <serial.log> --input ui.p0 --expect
+gold.json --node-id N --marker "CLICK node=2" [--timeout-ms 8000]
+[--settle-ms 200]`——「读树→选节点→执行→验证」单命令闭环（轮 12 续片）：
+
+1. **读树**：从靴日志解析最近一组完整 SEMTREE 回执（序号连续、n 与行数
+   一致、node 唯一、几何屏内、end 帧界后零晚到行）；
+2. **选节点（在线树为准）**：期望 node_id 须在在线树在场，且与离线期望锚
+   （--input/--expect）在几何/角色/动作/状态/标签面逐位一致——任何漂移即
+   拒发（防拿过期模型点错位置）；
+3. **执行**：节点中心经 control tap 发送（坐标层 RFB——回执如实记
+   `dispatch: "coordinate-rfb"`）；
+4. **验证**：轮 05 三面取证（新鲜串口标记/控制端取帧/前后像素差），分型红
+   沿用 sent-only / replay / missing-frame / pixel-unchanged。
+
+回执 schema = `berry.semloop.v2`。动作面纯函数
+（`available_actions`/`authorize_action`）：测试身份只放行 activate
+（AI工程面 :145-149「测试入口不构成生产授权」），Focus/Adjust/TextEdit 位
+可判可拒、生产派发须验签+验能力（后续片）。
+
+### 按客机 node_id 语义派发（semdispatch）
+
+`berry semdispatch --run <id> --node-id N [--marker SEMDISPATCH] [--timeout-ms 8000]
+[--settle-ms 200]`：经**正常输入链**（control `text` op → RFB 键事件 →
+virtio 键盘 → 启动器 `on_key` 收敛点）注入哨兵键序列 `SEMDISPATCH <N>\n`。
+客机在 smoke 门（GUI8.SMK 数据盘哨兵）内重组哨兵，在**当前活树**校验该节
+点（Activate 动作位 + 可见 + 未禁用 + 几何中心命中同一节点），然后走与
+真实点击**同一**命中路径派发，打 `launcher: SEMDISPATCH <N> ok`；任何校验
+不过打分型拒绝行（`node-absent` / `not-activate` / `not-visible` /
+`disabled` / `geometry-mismatch`）。宿主随后收三面证据（新鲜回执行 +
+marker 新行 + 控制端取帧 + 前后像素差）——客机拒绝行本身即红且分型透传
+（`guest-*`），其余分型红沿用 sent-only / replay / missing-frame /
+pixel-unchanged。回执 schema = `berry.semdispatch.v1`（`dispatch:
+"guest-node-id"`、`channel: "input-chain-text-sentinel"` 如实记）。
+常态（无 GUI8.SMK）或生产形（`BERRY_PROD_FORM`）客机侧哨兵整族短路——即使生产形误带 GUI8.SMK，也不重组、不输出、不吞哨兵，字节继续走正常输入链；门控谓词为 `smoke && !prod_form`。这保持防旁路铁律（测试入口不构成生产授权）。
+
 ## 环境变量
 
 | 变量 | 作用 |

@@ -40,6 +40,49 @@ class EditionTest(unittest.TestCase):
                  for f in directory.iterdir() if f.name != 'SHA256SUMS.txt']
         (directory / 'SHA256SUMS.txt').write_text(''.join(lines))
 
+    def test_draft_upload_resume_and_refusal(self):
+        import attach_draft as draft
+        from unittest.mock import patch
+        stage(self.root, self.dest, self.tag)
+        rel = dict(id=9, tag_name=self.tag, draft=True, prerelease=True, assets=[])
+        tag = {'sha': 'a' * 40}
+        endpoints = {'commits/' + self.tag: tag, 'releases/9': rel}
+
+        def upload(rid, path):
+            self.assertEqual(rid, 9)
+            rel['assets'].append(dict(name=path.name, size=path.stat().st_size,
+                                      digest='sha256:' + digest(path), state='uploaded'))
+
+        def attach():
+            return draft.attach(self.dest, self.tag, 'a' * 40, '42', 9)
+
+        with patch.object(draft, 'api', side_effect=endpoints.__getitem__), \
+                patch.object(draft, 'upload', side_effect=upload) as send:
+            for field, bad in [('draft', False), ('prerelease', False), ('id', 10), ('tag_name', 'v0.0.1')]:
+                with patch.dict(rel, {field: bad}), self.assertRaises(ValueError):
+                    attach()
+            with patch.dict(tag, sha='b' * 40), self.assertRaises(ValueError):
+                attach()
+            send.assert_not_called()
+            self.assertEqual(attach()['verified_assets'], 16)
+            rel['assets'].pop()
+            attach()
+            attach()
+            self.assertEqual(send.call_count, 17)
+            for field, bad in [('digest', None), ('digest', 'sha256:' + '0' * 64),
+                               ('state', 'starter'), ('size', -1), ('name', 'extra.vdi')]:
+                with patch.dict(rel['assets'][0], {field: bad}), self.assertRaises(ValueError):
+                    attach()
+            rel['assets'].append(rel['assets'][0])
+            with self.assertRaises(ValueError):
+                attach()
+            self.assertEqual(send.call_count, 17)
+            rel['assets'].clear()
+            send.side_effect = lambda *_: rel.update(draft=False)
+            with self.assertRaises(ValueError):
+                attach()
+            self.assertEqual(send.call_count, 18)
+
     def test_exact_names_and_contents(self):
         stage(self.root, self.dest, self.tag)
         self.assertEqual(len(list(self.dest.iterdir())), 16)

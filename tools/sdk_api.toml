@@ -2059,3 +2059,364 @@ owner = "berry-ui"
 stability = "stable"
 spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
+
+# berry-sdk L4 门面（SDK-S0 第二面；对账器 tools/sdk_facade_ledger.py）。
+[[item]]
+id = "berry_sdk::AppContext"
+kind = "type"
+module = "app"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::AppWindow"
+kind = "type"
+module = "window"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::Area"
+kind = "type"
+module = "gui"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::CRT0_ANCHOR"
+kind = "const"
+module = "app"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::FrameCycle"
+kind = "type"
+module = "window"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::FrameView"
+kind = "type"
+module = "gui"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::FsErr"
+kind = "type"
+module = "storage"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::Gui"
+kind = "type"
+module = "gui"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::GuiError"
+kind = "type"
+module = "gui"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::InputItem"
+kind = "type"
+module = "gui"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::Phase"
+kind = "type"
+module = "gui"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::PhaseError"
+kind = "type"
+module = "gui"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::PresentSeq"
+kind = "type"
+module = "gui"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::Rect"
+kind = "type"
+module = "window"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::RenderConfig"
+kind = "type"
+module = "window"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::SafeInsets"
+kind = "type"
+module = "metrics"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::SharedPixels"
+kind = "type"
+module = "gui"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::ShellKind"
+kind = "type"
+module = "metrics"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::SizeClass"
+kind = "type"
+module = "metrics"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::Storage"
+kind = "type"
+module = "storage"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::StorageErr"
+kind = "type"
+module = "storage"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::VoteHint"
+kind = "type"
+module = "gui"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::WindowConfig"
+kind = "type"
+module = "window"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::WindowError"
+kind = "type"
+module = "window"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::WindowMetrics"
+kind = "type"
+module = "metrics"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::checked_framebuffer_stride_bytes"
+kind = "fn"
+module = "window"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::clamp_rect_to_bounds"
+kind = "fn"
+module = "window"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::classify_event"
+kind = "fn"
+module = "gui"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::clip_area"
+kind = "fn"
+module = "gui"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::framebuffer_stride_bytes"
+kind = "fn"
+module = "window"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []

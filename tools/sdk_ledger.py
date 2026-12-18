@@ -35,6 +35,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 LEDGER = ROOT / "tools/sdk_api.toml"
 SDK = ROOT / "user/berry-ui/src/sdk.rs"
+
+# 第二面（L4）：berry-sdk 门面条目共用本账本文件；对账器独立成
+# tools/sdk_facade_ledger.py。本器只认/只对 berry_ui::sdk:: 面，
+# 但校验全账本：两个前缀各按各的词表/属主执法，防串面错账。
+UI_PREFIX = "berry_ui::sdk::"
+SDK_PREFIX = "berry_sdk::"
+SDK_MODULES = {"app", "gui", "metrics", "storage", "window"}
 SRC_DIR = ROOT / "user/berry-ui/src"
 DOC = ROOT / "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 BEGIN = "<!-- BEGIN generated:sdk-availability -->"
@@ -488,25 +495,36 @@ def validate(data: dict) -> list[dict]:
         if missing:
             raise LedgerError(f"item[{index}] missing: {', '.join(sorted(missing))}")
         item_id = raw["id"]
-        if not isinstance(item_id, str) or not item_id.startswith("berry_ui::sdk::"):
+        if not isinstance(item_id, str) or not (
+                item_id.startswith(UI_PREFIX) or item_id.startswith(SDK_PREFIX)):
             raise LedgerError(f"item[{index}].id invalid: {item_id!r}")
         if item_id in ids:
             raise LedgerError(f"duplicate id: {item_id}")
         ids.add(item_id)
+        # 面内词表/属主：L4 面模块集独立、属主 berry-sdk；L2 面维持原判。
+        on_sdk = item_id.startswith(SDK_PREFIX)
+        modules = SDK_MODULES if on_sdk else MODULES
+        if raw["module"] not in modules:
+            raise LedgerError(f"{item_id}: unknown module {raw['module']!r}")
         if raw["kind"] not in {"fn", "type", "const"}:
             raise LedgerError(f"{item_id}: kind must be fn/type/const")
-        if raw["module"] not in MODULES:
-            raise LedgerError(f"{item_id}: unknown module {raw['module']!r}")
+        if on_sdk:
+            if raw["owner"] != "berry-sdk":
+                raise LedgerError(f"{item_id}: L4 面 owner must be berry-sdk")
+        elif raw["owner"] != owner:
+            raise LedgerError(f"{item_id}: owner mismatch")
         if not isinstance(raw["since"], str) or not raw["since"]:
             raise LedgerError(f"{item_id}: since empty")
         if raw["channel"] not in channels:
             raise LedgerError(f"{item_id}: unknown channel {raw['channel']!r}")
         if raw["capability"] not in capabilities:
             raise LedgerError(f"{item_id}: unknown capability {raw['capability']!r}")
-        if raw["owner"] != owner:
-            raise LedgerError(f"{item_id}: owner mismatch")
         if raw["stability"] not in stability:
             raise LedgerError(f"{item_id}: unknown stability {raw['stability']!r}")
+        if on_sdk and raw["spec"] != "user/berry-sdk/README.md":
+            raise LedgerError(f"{item_id}: L4 面 spec 钉 user/berry-sdk/README.md")
+        if on_sdk and raw["stability"] != "experimental":
+            raise LedgerError(f"{item_id}: L4 面未定稿，stability 须 experimental")
         spec = raw["spec"]
         if not isinstance(spec, str) or not (ROOT / spec).is_file():
             raise LedgerError(f"{item_id}: spec missing or not a file: {spec}")
@@ -524,7 +542,8 @@ def validate(data: dict) -> list[dict]:
 
 
 def compare_facade(items: list[dict]) -> None:
-    ledger_names = {item["id"].removeprefix("berry_ui::sdk::") for item in items}
+    ui_items = [item for item in items if item["id"].startswith(UI_PREFIX)]
+    ledger_names = {item["id"].removeprefix("berry_ui::sdk::") for item in ui_items}
     source_names = set(public_facade_names())
     missing = sorted(source_names - ledger_names)
     stale = sorted(ledger_names - source_names)
@@ -776,12 +795,16 @@ def main() -> int:
     data = load()
     items = validate(data)
     compare_facade(items)
+    ui_items = [item for item in items if item["id"].startswith(UI_PREFIX)]
+    sdk_items = [item for item in items if item["id"].startswith(SDK_PREFIX)]
     if args.write:
-        write_doc(items)
-        print(f"sdk ledger: wrote {len(items)} entries")
+        write_doc(ui_items)
+        print(f"sdk ledger: wrote {len(ui_items)} entries "
+              f"({len(sdk_items)} berry_sdk:: 条目不进本矩阵——见 tools/sdk_facade_ledger.py)")
     else:
-        check_doc(items)
-        print(f"sdk ledger: PASS ({len(items)} entries)")
+        check_doc(ui_items)
+        print(f"sdk ledger: PASS ({len(ui_items)} ui entries, "
+              f"{len(sdk_items)} berry_sdk:: entries)")
     return 0
 
 

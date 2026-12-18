@@ -1,5 +1,12 @@
 //! berry-svcctl —— 可插拔桌面与服务热替换控制协议、就绪四态与 `.bui` 热重载门控纯函数库。
 //!
+//! 轮 07 落地记录（2026-12-17）：`OP_DESKTOP_PLUG`（op=7）首次接客机——
+//! svcmgr serve（状态机真值源 [`DesktopEnvOverlay`]）+ berryctl `desktop
+//! <status|install|uninstall>` 客户端（单行回执）；status 应答帧
+//! [`encode_desktop_status_rep`]（6B 四元组）。运行期四链拉起（guifbd→
+//! inputd→wmd→launcher 的通道拓扑重建）与 install 中途失败整组回退为
+//! 后续片（本轮 install = svcctl 模型的资产面，运行位图不谎报）。
+//!
 //! 遵循十维整顿硬裁决 #3 与 #5：
 //! - **独立协议**：不挤占已冻结 256B/18 槽的 `berry-psproto` v1，以 [`SVCCTL_MAGIC`]（`0x53`）
 //!   定界服务控制面与 `desktop-env` 插拔控制面；
@@ -91,11 +98,137 @@ impl ReadyDiag {
         })
     }
 
+    /// 直接构造的诊断可能超长，仅返回数组内可读前缀；不替代 wire 校验。
     pub fn failed_slot_bytes(&self) -> &[u8] {
-        &self.failed_slot[..usize::from(self.failed_slot_len)]
+        &self.failed_slot[..usize::from(self.failed_slot_len).min(SLOT_NAME_MAX)]
     }
 }
 
+
+/// 受控重启健康判据（host-only 纯状态面；不触发 spawn、不发送 wire）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartHealth {
+    Healthy,
+    Degraded,
+    Failed,
+}
+
+/// 重启策略。`required_degraded_mask` 中的任一位代表硬失败；其它降级位可运行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartPolicy {
+    pub max_attempts: u8,
+    pub timeout_ticks: u32,
+    pub required_degraded_mask: u32,
+}
+
+impl RestartPolicy {
+    pub const fn new(max_attempts: u8, timeout_ticks: u32, required_degraded_mask: u32) -> Option<Self> {
+        if max_attempts == 0 || timeout_ticks == 0 { return None; }
+        Some(Self { max_attempts, timeout_ticks, required_degraded_mask })
+    }
+}
+
+/// 重启事务状态。状态只记录观测与裁决，不代表客机已经执行重启。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartState {
+    Idle,
+    AwaitingReady,
+    Healthy,
+    Degraded,
+    Failed,
+    Exhausted,
+}
+
+/// 带代数的事件；代数由调用方持有，重复事件可幂等，旧代/跳代拒绝。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartEvent {
+    Request { generation: u32 },
+    Ready { generation: u32, diag: ReadyDiag },
+    Tick { generation: u32, elapsed: u32 },
+    Exited { generation: u32 },
+    ResourceError { generation: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartError {
+    InvalidGeneration,
+    StaleGeneration,
+    OutOfOrder,
+    InvalidPolicy,
+    Terminal,
+}
+
+/// 只读健康判据：Ready 且无目标失败槽为 Healthy；可选降级为 Degraded；
+/// Booting/Unready 或目标失败槽均为 Failed。ReadyDiag 仍是观测，不是服务执行证明。
+pub fn restart_health(diag: &ReadyDiag, policy: RestartPolicy) -> Result<RestartHealth, RestartError> {
+    if policy.max_attempts == 0 || policy.timeout_ticks == 0 { return Err(RestartError::InvalidPolicy); }
+    if diag.failed_slot_len != 0 { return Ok(RestartHealth::Failed); }
+    Ok(match diag.state {
+        ProductReadyState::Ready if diag.degraded_mask & policy.required_degraded_mask == 0 => {
+            if diag.degraded_mask == 0 { RestartHealth::Healthy } else { RestartHealth::Degraded }
+        }
+        ProductReadyState::Degraded if diag.degraded_mask & policy.required_degraded_mask == 0 => RestartHealth::Degraded,
+        _ => RestartHealth::Failed,
+    })
+}
+
+/// 纯状态推进器。Request 只进入 AwaitingReady，不启动进程；资源/退出/超时
+/// 失败在达到策略上限后进入 Exhausted，attempt 不回绕。
+pub fn restart_step(
+    state: &mut RestartState,
+    generation: &mut u32,
+    attempt: &mut u8,
+    elapsed: &mut u32,
+    event: RestartEvent,
+    policy: RestartPolicy,
+) -> Result<RestartState, RestartError> {
+    if policy.max_attempts == 0 || policy.timeout_ticks == 0 { return Err(RestartError::InvalidPolicy); }
+    let ev_gen = match event {
+        RestartEvent::Request { generation } | RestartEvent::Ready { generation, .. }
+        | RestartEvent::Tick { generation, .. } | RestartEvent::Exited { generation }
+        | RestartEvent::ResourceError { generation } => generation,
+    };
+    if ev_gen == 0 { return Err(RestartError::InvalidGeneration); }
+    // 先核代次再处理终态/幂等：未来的观测不能被静默吞掉，只有 Request 可开下一代。
+    if ev_gen > *generation && (!matches!(event, RestartEvent::Request { .. })
+        || generation.checked_add(1) != Some(ev_gen)) {
+        return Err(RestartError::OutOfOrder);
+    }
+    if *state == RestartState::Exhausted { return Err(RestartError::Terminal); }
+    if ev_gen < *generation { return Err(RestartError::StaleGeneration); }
+    match event {
+        RestartEvent::Request { generation: g } => {
+            if g == *generation {
+                return if *state == RestartState::AwaitingReady { Ok(*state) }
+                    else { Err(RestartError::StaleGeneration) };
+            }
+            if *state == RestartState::AwaitingReady { return Err(RestartError::OutOfOrder); }
+            *generation = g;
+            *attempt = attempt.saturating_add(1);
+            *elapsed = 0;
+            *state = RestartState::AwaitingReady;
+        }
+        RestartEvent::Ready { diag, .. } => {
+            if *state != RestartState::AwaitingReady { return Err(RestartError::OutOfOrder); }
+            match restart_health(&diag, policy)? {
+                RestartHealth::Healthy => *state = RestartState::Healthy,
+                RestartHealth::Degraded => *state = RestartState::Degraded,
+                RestartHealth::Failed => *state = RestartState::Failed,
+            }
+        }
+        RestartEvent::Tick { elapsed: e, .. } => {
+            if *state != RestartState::AwaitingReady { return Ok(*state); }
+            *elapsed = elapsed.saturating_add(e);
+            if *elapsed >= policy.timeout_ticks { *state = RestartState::Failed; }
+        }
+        RestartEvent::Exited { .. } | RestartEvent::ResourceError { .. } => {
+            if *state != RestartState::AwaitingReady { return Ok(*state); }
+            *state = RestartState::Failed;
+        }
+    }
+    if *state == RestartState::Failed && *attempt >= policy.max_attempts { *state = RestartState::Exhausted; }
+    Ok(*state)
+}
 /// 校验服务槽位名：`1..=16B` ASCII `[a-z0-9_-]`，首字符为小写字母或数字。
 pub fn slot_name_valid(name: &[u8]) -> bool {
     if name.is_empty() || name.len() > SLOT_NAME_MAX {
@@ -342,6 +475,56 @@ impl DesktopEnvOverlay {
         self.mounted_assets = 0;
         Ok(())
     }
+
+    /// 只读快照（轮 07 客机接入：`desktop status` 应答的真值源——
+    /// installed / 运行位图 / 活跃引用 / 挂载资产四元组）。
+    pub fn snapshot(&self) -> DesktopEnvStatus {
+        DesktopEnvStatus {
+            installed: self.installed,
+            running_mask: self.running_mask,
+            active_refs: self.active_refs,
+            mounted_assets: self.mounted_assets,
+        }
+    }
+}
+
+/// `desktop status` 的四元组真值（ [`DesktopEnvOverlay::snapshot`] 产）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopEnvStatus {
+    pub installed: bool,
+    pub running_mask: u8,
+    pub active_refs: u16,
+    pub mounted_assets: u8,
+}
+
+/// `OP_DESKTOP_PLUG action=STATUS` 的数据应答帧（6B）：
+/// `[st=ST_OK][installed 0/1][running_mask][refs_lo][refs_hi][assets]`。
+/// 错误面 = 单字节 `[st]`（install/uninstall 的 1B 约定同形）。
+pub const DESKTOP_STATUS_REP_LEN: usize = 6;
+
+pub fn encode_desktop_status_rep(out: &mut [u8], s: &DesktopEnvStatus) -> Option<usize> {
+    if out.len() < DESKTOP_STATUS_REP_LEN {
+        return None;
+    }
+    out[0] = ST_OK;
+    out[1] = u8::from(s.installed);
+    out[2] = s.running_mask;
+    out[3] = (s.active_refs & 0xff) as u8;
+    out[4] = (s.active_refs >> 8) as u8;
+    out[5] = s.mounted_assets;
+    Some(DESKTOP_STATUS_REP_LEN)
+}
+
+pub fn parse_desktop_status_rep(buf: &[u8]) -> Option<DesktopEnvStatus> {
+    if buf.len() != DESKTOP_STATUS_REP_LEN || buf[0] != ST_OK || buf[1] > 1 {
+        return None;
+    }
+    Some(DesktopEnvStatus {
+        installed: buf[1] != 0,
+        running_mask: buf[2],
+        active_refs: u16::from_le_bytes([buf[3], buf[4]]),
+        mounted_assets: buf[5],
+    })
 }
 
 // ---- 分层热重载与沙箱硬防线兼容门控（硬裁决 #5：支柱 6 vs 9-10） ----
@@ -586,6 +769,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restart_state_machine_health_cap_timeout_and_idempotency() {
+        let p = RestartPolicy::new(2, 3, 0x04).unwrap();
+        let good = ReadyDiag::new(ProductReadyState::Ready, 0, 0, b"").unwrap();
+        let degraded = ReadyDiag::new(ProductReadyState::Degraded, 0x01, 0, b"").unwrap();
+        let required_bad = ReadyDiag::new(ProductReadyState::Ready, 0x04, 0, b"gui-wmd").unwrap();
+        assert_eq!(restart_health(&good, p), Ok(RestartHealth::Healthy));
+        assert_eq!(restart_health(&degraded, p), Ok(RestartHealth::Degraded));
+        assert_eq!(restart_health(&required_bad, p), Ok(RestartHealth::Failed));
+        let mut s = RestartState::Idle; let mut gen = 0; let mut attempt = 0; let mut elapsed = 0;
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:1},p),Ok(RestartState::AwaitingReady));
+        assert_eq!(attempt,1);
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:1},p),Ok(RestartState::AwaitingReady));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Ready{generation:1,diag:good},p),Ok(RestartState::Healthy));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Ready{generation:1,diag:good},p),Err(RestartError::OutOfOrder));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:0},p),Err(RestartError::InvalidGeneration));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:1},p),Err(RestartError::StaleGeneration));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:2},p),Ok(RestartState::AwaitingReady));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Tick{generation:2,elapsed:3},p),Ok(RestartState::Exhausted));
+        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:3},p),Err(RestartError::Terminal));
+    }
+
+    #[test]
+    fn restart_state_machine_resource_error_and_old_generation() {
+        use RestartEvent::*;
+        let p = RestartPolicy::new(3, 5, 0).unwrap();
+        let mut s = RestartState::Idle;
+        let (mut gen, mut attempt, mut elapsed) = (0, 0, 0);
+        let mut step = |event| {
+            let before = (s, gen, attempt, elapsed);
+            let result = restart_step(&mut s, &mut gen, &mut attempt, &mut elapsed, event, p);
+            if result.is_err() {
+                assert_eq!((s, gen, attempt, elapsed), before);
+            }
+            result
+        };
+        let diag = ReadyDiag::new(ProductReadyState::Ready, 0, 0, b"").unwrap();
+        let rejected = Err(RestartError::OutOfOrder);
+        assert_eq!(step(Request { generation: 2 }), rejected);
+        assert_eq!(step(Exited { generation: 1 }), rejected);
+        assert_eq!(step(Request { generation: 1 }), Ok(RestartState::AwaitingReady));
+        assert_eq!(step(Request { generation: 2 }), rejected);
+        assert_eq!(step(ResourceError { generation: 1 }), Ok(RestartState::Failed));
+        assert_eq!(step(ResourceError { generation: 2 }), rejected);
+        assert_eq!(step(Request { generation: 3 }), rejected);
+        assert_eq!(step(Request { generation: 2 }), Ok(RestartState::AwaitingReady));
+        assert_eq!(step(Ready { generation: 1, diag }), Err(RestartError::StaleGeneration));
+        assert_eq!(step(Ready { generation: 2, diag }), Ok(RestartState::Healthy));
+        assert_eq!(step(Tick { generation: 3, elapsed: 1 }), rejected);
+        assert_eq!(step(Ready { generation: 3, diag }), rejected);
+        assert_eq!((gen, attempt), (2, 2));
+    }
+
+    #[test]
+    fn oversized_public_failed_slot_is_unhealthy() {
+        let policy = RestartPolicy::new(2, 5, 0).unwrap();
+        let mut diag = ReadyDiag::new(ProductReadyState::Ready, 0, 0, b"").unwrap();
+        for len in [17, u8::MAX] {
+            diag.failed_slot_len = len;
+            assert_eq!(diag.failed_slot_bytes().len(), SLOT_NAME_MAX);
+            assert_eq!(restart_health(&diag, policy), Ok(RestartHealth::Failed));
+        }
+    }
+
+    #[test]
     fn svcctl_req_roundtrip_and_rejects() {
         let mut buf = [0u8; 64];
         for req in [
@@ -657,6 +904,36 @@ mod tests {
         assert_eq!(overlay.release_ref(), Ok(0));
         overlay.uninstall().unwrap();
         assert!(overlay.is_pure_headless());
+    }
+
+    #[test]
+    fn desktop_status_wire_roundtrip_and_rejects() {
+        let ov = DesktopEnvOverlay::new_headless();
+        let mut buf = [0u8; DESKTOP_STATUS_REP_LEN];
+        let n = encode_desktop_status_rep(&mut buf, &ov.snapshot()).unwrap();
+        assert_eq!(n, DESKTOP_STATUS_REP_LEN);
+        let back = parse_desktop_status_rep(&buf).unwrap();
+        assert_eq!(back, DesktopEnvStatus {
+            installed: false, running_mask: 0, active_refs: 0, mounted_assets: 0,
+        });
+        let mut ov = DesktopEnvOverlay::new_headless();
+        ov.install().unwrap();
+        ov.start_slot(3).unwrap();
+        ov.start_slot(0).unwrap();
+        ov.acquire_ref().unwrap();
+        ov.acquire_ref().unwrap();
+        encode_desktop_status_rep(&mut buf, &ov.snapshot()).unwrap();
+        let back = parse_desktop_status_rep(&buf).unwrap();
+        assert_eq!(back, DesktopEnvStatus {
+            installed: true, running_mask: 0b1001, active_refs: 2, mounted_assets: 3,
+        });
+        assert_eq!(parse_desktop_status_rep(&buf[..5]), None);
+        let mut bad = buf;
+        bad[0] = ST_IN_USE;
+        assert_eq!(parse_desktop_status_rep(&bad), None);
+        let mut bad = buf;
+        bad[1] = 2;
+        assert_eq!(parse_desktop_status_rep(&bad), None);
     }
 
     #[test]

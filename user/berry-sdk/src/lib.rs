@@ -13,6 +13,8 @@ pub mod app;
 pub mod gui;
 #[cfg(feature = "ui")]
 pub mod metrics;
+#[cfg(feature = "ui")]
+pub mod window_migration;
 pub mod storage;
 #[cfg(feature = "ui")]
 pub mod window;

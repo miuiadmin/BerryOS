@@ -515,8 +515,18 @@ build-user-server-headless: build-user
         --split 32
     python3 ../tools/tlsscan.py --check ../rootfs-server-headless.cpio
 
+# 同源独立产物，不覆盖普通 bsh。可单独运行，无需先构建镜像。
+build-watch-bsh:
+    #!/bin/sh
+    set -eu
+    ROOT=$(pwd)
+    cd user
+    CARGO_TARGET_DIR=cargo-target/watch RUSTFLAGS="-C linker=$ROOT/tools/berry-ld -C linker-flavor=ld.lld -C link-arg=-zmax-page-size=4096" \
+        cargo build --locked --release --manifest-path bins/bsh/Cargo.toml \
+        --no-default-features --features watch-small --target aarch64-unknown-linux-musl
+
 # 穿戴手表专用 rootfs 变体（显式正选锚点：零 launcher / 手机 app/*.bap / 回落大字库）。
-build-user-watch: build-user
+build-user-watch: build-user build-watch-bsh
     #!/bin/sh
     set -e
     ROOT_ABS=$(pwd)
@@ -2575,6 +2585,21 @@ test-host: check-contributor-links
     python3 tools/smoke-frame-link.py --self-test
     python3 tools/selftest_guard.py --selftest
     python3 tools/selftest_guard.py
+    # 轮 06 watch 壳契约 v2（2026-12-18）：v1 自证式断言根治——电源/堆档
+    # 绑真实源 + 14 变异矩阵。接线本处（selftest_guard 零豁免）；真实回执
+    # 另由 host-tests.yml 镜像来源记录步直跑（纯静态 <1s，双跑幂等）。
+    python3 tools/test-watch-shell.py --self-test
+    python3 tools/test-watch-shell.py
+    # 轮 01 遗留 P0 机检腿（2026-12-18）：docs-audit 三面（定稿基准指纹/
+    # 索引覆盖对账/取代链三方一致）——selftest_guard 零豁免接线；真仓回执
+    # 另由 host-tests.yml 镜像来源记录步直跑（纯只读 <1s）。
+    python3 tools/docs-audit.py --self-test
+    python3 tools/docs-audit.py --check
+    # 轮 07 稳态通道阻断证据（2026-12-19）：desktop serve 仅 boot 自检窗可达，
+    # 稳态 supervise() wait_many 集零 desktop 端点——4 变异矩阵钉死，防任何
+    # steady_state=true 宣称（对拍面 = test-desktop-boundary reject_claims）。
+    python3 tools/test-desktop-steady-boundary.py --self-test
+    python3 tools/test-desktop-steady-boundary.py
     # 工程纪律刀阶段 2 接线：判据单源与新鲜度三门自检——markers（canon
     # 互非子串 + 哨兵↔消费者 1:1 映射）、image-fresh（manifest 对拍、镜像内容
     # 对账与生产盘形坏样本、经 run_check 两条入口的接线腿）、floor-check
@@ -2628,6 +2653,10 @@ test-host: check-contributor-links
     # sdk_api 词表必跑。
     python3 tools/sdk_ledger.py --check
     python3 tools/sdk_ledger.py --selftest
+    # L4 门面第二面（sdk_facade_ledger 3 腿：提取形/恰等对账/拒面族）——
+    # berry_sdk::* 与 berry-ui 面共用 sdk_api.toml，各自独立双向对账。
+    python3 tools/sdk_facade_ledger.py --check
+    python3 tools/sdk_facade_ledger.py --selftest
     python3 tools/design_ledger.py --selftest
     # 多平台镜像导出件自检（VMware/VirtualBox/QEMU 磁盘格式 + VM 模板）：
     # 合成小盘端到端导出三格式，转回 raw 与源盘逐字节等（容器无损），

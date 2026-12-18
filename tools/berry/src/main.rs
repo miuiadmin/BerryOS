@@ -14,7 +14,7 @@ use berry::commands::{
     ScreenshotArgs, ShellArgs, ShotArgs,
 };
 use berry::error::{BerryError, Result};
-use berry::{semantic_snapshot, semantic_tap, semantic_tree};
+use berry::{semantic_dispatch, semantic_forensics, semantic_loop2, semantic_snapshot, semantic_tap, semantic_tree};
 
 mod semantic_fixture;
 
@@ -121,6 +121,32 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Send one RFB tap and require three faces of execution evidence
+    /// (fresh serial marker, a new control frame, pixel change); replay,
+    /// missing frame, and send-only all classify red.
+    TapForensics {
+        /// Test session ID or run directory.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        run: String,
+        /// Offline P0 records in 1:1 screen coordinates.
+        #[arg(long)]
+        input: PathBuf,
+        /// Independent, complete berry.semantic-snapshot.v1 JSON expectation.
+        #[arg(long)]
+        expect: PathBuf,
+        /// Unique P0 node with visible, enabled Activate semantics.
+        #[arg(long)]
+        node_id: std::num::NonZeroU32,
+        /// Substring that must appear in a NEW serial.log line after the tap.
+        #[arg(long)]
+        marker: String,
+        /// Fresh-marker wait budget in milliseconds.
+        #[arg(long, default_value_t = 8000)]
+        timeout_ms: u64,
+        /// Screenshot settle in milliseconds (pre and post).
+        #[arg(long, default_value_t = 200)]
+        settle_ms: u64,
+    },
     /// Compile explicitly authored JSON into an offline semantic test fixture.
     SemanticFixture {
         #[arg(long)]
@@ -128,6 +154,53 @@ enum Cmd {
         /// New P0 file; an existing path is never replaced.
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Read the online SEMTREE receipt, anchor a node, tap it, and verify three
+    /// faces of execution evidence (read -> select -> execute -> verify).
+    Semloop {
+        /// Test session ID or run directory.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        run: String,
+        /// Serial log carrying a complete SEMTREE receipt set.
+        #[arg(long)]
+        tree_from: PathBuf,
+        /// Offline P0 records used as the pinned expectation anchor.
+        #[arg(long)]
+        input: PathBuf,
+        /// Independent, complete berry.semantic-snapshot.v1 JSON expectation.
+        #[arg(long)]
+        expect: PathBuf,
+        /// Node to anchor in the online tree (must match the offline anchor).
+        #[arg(long)]
+        node_id: std::num::NonZeroU32,
+        /// Substring that must appear in a NEW serial.log line after the tap.
+        #[arg(long)]
+        marker: String,
+        /// Fresh-marker wait budget in milliseconds.
+        #[arg(long, default_value_t = 8000)]
+        timeout_ms: u64,
+        /// Screenshot settle in milliseconds (pre and post).
+        #[arg(long, default_value_t = 200)]
+        settle_ms: u64,
+    },
+    /// Dispatch one node by guest-side node_id semantics through the normal
+    /// input chain (smoke-gated guest sentinel); three-face verified.
+    Semdispatch {
+        /// Test session ID or run directory.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        run: String,
+        /// P0 node to dispatch (the guest validates it against the live tree).
+        #[arg(long)]
+        node_id: std::num::NonZeroU32,
+        /// Substring that must appear in a NEW serial.log line after dispatch.
+        #[arg(long, default_value = "SEMDISPATCH")]
+        marker: String,
+        /// Fresh-marker wait budget in milliseconds.
+        #[arg(long, default_value_t = 8000)]
+        timeout_ms: u64,
+        /// Screenshot settle in milliseconds (pre and post).
+        #[arg(long, default_value_t = 200)]
+        settle_ms: u64,
     },
     /// Capture a PNG sequence or APNG from a running device.
     Record(RecordCmd),
@@ -872,9 +945,61 @@ fn dispatch(cli: Cli) -> Result<()> {
             node_id,
             dry_run,
         }) => semantic_tap::run(&run, &input, &expect, node_id.get(), dry_run, cli.json),
+        Some(Cmd::TapForensics {
+            run,
+            input,
+            expect,
+            node_id,
+            marker,
+            timeout_ms,
+            settle_ms,
+        }) => semantic_forensics::run(
+            Some(&run),
+            &input,
+            &expect,
+            node_id.get(),
+            &marker,
+            timeout_ms,
+            settle_ms,
+            cli.json,
+        ),
         Some(Cmd::SemanticFixture { input, output }) => {
             semantic_fixture::run(&input, &output, cli.json)
         }
+        Some(Cmd::Semloop {
+            run,
+            tree_from,
+            input,
+            expect,
+            node_id,
+            marker,
+            timeout_ms,
+            settle_ms,
+        }) => semantic_loop2::run(
+            Some(&run),
+            &tree_from,
+            &input,
+            &expect,
+            node_id.get(),
+            &marker,
+            timeout_ms,
+            settle_ms,
+            cli.json,
+        ),
+        Some(Cmd::Semdispatch {
+            run,
+            node_id,
+            marker,
+            timeout_ms,
+            settle_ms,
+        }) => semantic_dispatch::run(
+            Some(&run),
+            node_id.get(),
+            &marker,
+            timeout_ms,
+            settle_ms,
+            cli.json,
+        ),
         Some(Cmd::Record(c)) => {
             commands::record(
                 c.run.as_deref(),

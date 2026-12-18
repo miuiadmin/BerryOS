@@ -10,8 +10,11 @@ import posixpath
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import sys
 import tarfile
 import tomllib
+
+from mainline_gate import require_mainline
 
 
 BETA = re.compile(r"0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-beta\.[1-9][0-9]*")
@@ -119,6 +122,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", default="HEAD", help="Git revision to inventory (default: HEAD)")
     parser.add_argument("--expect-beta-tag", help="require a matching v0.x.y-beta.N name; does not create a tag")
+    parser.add_argument("--require-mainline-jobs", action="store_true",
+                        help="require the four mainline CI jobs to have passed at the revision on "
+                             "public main before tagging (same-SHA gate; queries the GitHub API)")
     parser.add_argument("--compare-from", metavar="REV", help="report only version metadata changes since a Git revision")
     parser.add_argument("--check-inventory", type=Path, help="compare canonical JSON with the complete committed inventory")
     parser.add_argument("--release-record", type=Path, help="check Actions build identity and print inventory SHA-256 and counts")
@@ -134,6 +140,12 @@ def main():
             version = report["system_version"]
             if not BETA.fullmatch(version) or args.expect_beta_tag != f"v{version}":
                 raise ValueError(f"expected a v0.x.y-beta.N tag matching committed system version {version}")
+        if args.require_mainline_jobs:
+            # 打标前置：同 SHA 主线四作业（public-ci arm64/x86_64/supply-chain + Host
+            # tests）须在公仓 main 上绿（总纲轮 11）。摘要走 stderr，stdout 报告面不变。
+            rows = require_mainline(commit)
+            print(f"mainline gate: all {len(rows)} mainline jobs green at {commit}",
+                  file=sys.stderr)
         if args.check_inventory and args.check_inventory.read_bytes() != render(report):
             raise ValueError("inventory differs from committed version sources")
         if args.release_record:

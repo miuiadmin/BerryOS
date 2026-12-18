@@ -727,7 +727,58 @@ pub const WM_EVT_STYLE: u8 = 0x95;
 /// 事件帧型：返回键已被应用在应用内消费（属主 → wmd，1B 无域；2026-12-05 返回层级）。应用在二级页上收到
 /// 返回键、自己退回了一级，回这一帧，wmd 撤掉这一次返回的兜底、窗不动。与 [`WM_EVT_BACK_ACK`] 互斥：
 /// 那一帧的意思是「收到了，我会在两秒内销窗」。
+/// 事件帧型：窗口配置变化（add-only，固定 22B，小端）。
+pub const WM_EVT_CONFIGURE: u8 = 0x97;
+/// 事件帧型：显示形态/输入能力变化（add-only，固定 11B，小端；末字节保留=0）。
 pub const WM_EVT_BACK_HANDLED: u8 = 0x96;
+/// 事件帧型：显示形态/输入能力变化。
+pub const WM_EVT_DISPLAY_METRICS: u8 = 0x98;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmConfigureMetrics { pub window_id:u16, pub width_vp:u32, pub height_vp:u32, pub safe_top:u16, pub safe_bottom:u16, pub safe_left:u16, pub safe_right:u16, pub safe_ime:u16, pub src_bits:u8 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmDisplayMetrics { pub shell_kind:u8, pub density_q8:u32, pub input_caps:u32 }
+pub const WM_EVT_CONFIGURE_LEN: usize = 22;
+pub const WM_EVT_DISPLAY_METRICS_LEN: usize = 11;
+pub const WM_EVT_SRC_KNOWN: u8 = 0b11;
+pub const WM_INPUT_CAP_KNOWN: u32 = 0b111;
+fn wm_shell_kind_known(v:u8)->bool { v<=4 }
+pub fn encode_wm_evt_configure(out: &mut [u8], v: WmConfigureMetrics) -> Option<usize> {
+    if out.len() < WM_EVT_CONFIGURE_LEN || v.width_vp == 0 || v.height_vp == 0 || v.src_bits & !WM_EVT_SRC_KNOWN != 0 { return None; }
+    out[0] = WM_EVT_CONFIGURE;
+    out[1..3].copy_from_slice(&v.window_id.to_le_bytes());
+    out[3..7].copy_from_slice(&v.width_vp.to_le_bytes());
+    out[7..11].copy_from_slice(&v.height_vp.to_le_bytes());
+    for (i, x) in [v.safe_top, v.safe_bottom, v.safe_left, v.safe_right, v.safe_ime].into_iter().enumerate() {
+        out[11 + i * 2..13 + i * 2].copy_from_slice(&x.to_le_bytes());
+    }
+    out[21] = v.src_bits;
+    Some(WM_EVT_CONFIGURE_LEN)
+}
+
+pub fn parse_wm_evt_configure(b: &[u8]) -> Option<WmConfigureMetrics> {
+    if b.len() != WM_EVT_CONFIGURE_LEN || b[0] != WM_EVT_CONFIGURE { return None; }
+    let width = u32::from_le_bytes(b[3..7].try_into().ok()?);
+    let height = u32::from_le_bytes(b[7..11].try_into().ok()?);
+    if width == 0 || height == 0 || b[21] & !WM_EVT_SRC_KNOWN != 0 { return None; }
+    Some(WmConfigureMetrics { window_id: u16::from_le_bytes([b[1], b[2]]), width_vp: width, height_vp: height,
+        safe_top: u16::from_le_bytes([b[11], b[12]]), safe_bottom: u16::from_le_bytes([b[13], b[14]]),
+        safe_left: u16::from_le_bytes([b[15], b[16]]), safe_right: u16::from_le_bytes([b[17], b[18]]),
+        safe_ime: u16::from_le_bytes([b[19], b[20]]), src_bits: b[21] })
+}
+
+pub fn encode_wm_evt_display_metrics(out: &mut [u8], v: WmDisplayMetrics) -> Option<usize> {
+    if out.len() < WM_EVT_DISPLAY_METRICS_LEN || !wm_shell_kind_known(v.shell_kind) || v.density_q8 == 0 || v.input_caps & !WM_INPUT_CAP_KNOWN != 0 { return None; }
+    out[0] = WM_EVT_DISPLAY_METRICS; out[1] = v.shell_kind;
+    out[2..6].copy_from_slice(&v.density_q8.to_le_bytes()); out[6..10].copy_from_slice(&v.input_caps.to_le_bytes()); out[10] = 0;
+    Some(WM_EVT_DISPLAY_METRICS_LEN)
+}
+
+pub fn parse_wm_evt_display_metrics(b: &[u8]) -> Option<WmDisplayMetrics> {
+    if b.len() != WM_EVT_DISPLAY_METRICS_LEN || b[0] != WM_EVT_DISPLAY_METRICS || b[10] != 0 { return None; }
+    let density = u32::from_le_bytes(b[2..6].try_into().ok()?); let caps = u32::from_le_bytes(b[6..10].try_into().ok()?);
+    if !wm_shell_kind_known(b[1]) || density == 0 || caps & !WM_INPUT_CAP_KNOWN != 0 { return None; }
+    Some(WmDisplayMetrics { shell_kind: b[1], density_q8: density, input_caps: caps })
+}
 
 // ---------- wm 域值域（GUI-5；钦定位域未知位双侧拒）----------
 
@@ -3237,10 +3288,19 @@ pub mod arbiter {
             }
             self.power_mode = mode;
             self.dim = mode == super::POWER_DIM;
+            if mode == super::POWER_NORMAL && self.stopped {
+                return Decision::Stay;
+            }
             self.evaluate(now, quiet, Kind::Event)
         }
 
-        /// A6：输入脉冲——起臂 boost 窗 + 立即裁决（BoostArm 绕 streak）。
+        pub fn on_physical_wake(&mut self, now: u64) -> Decision {
+            if self.power_mode == super::POWER_OFF || !self.stopped { return Decision::Stay; }
+            self.stopped = false;
+            let _ = now;
+            Decision::Resume
+        }
+
         /// 脉冲即活动：停帧态先破停（Resume 证据由调用方经 [`Arbiter::on_activity`]
         /// 先行取走——guifbd 接线序 = on_activity → on_input_pulse）。
         /// `POWER_OFF` 拒唤醒、`POWER_AOD` 冻结低刷档不因触摸升档。
@@ -4278,20 +4338,8 @@ pub fn parse_wm_back_handled(buf: &[u8]) -> Option<()> {
 /// BACK_ACK、BACK_HANDLED 共用；错帧型 None 交调用方策略）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WmEvt {
-    /// 返回键投递（携带目标窗 id）。
-    Back(u16),
-    /// 表变更通知（携带表 version）。
-    Table(u32),
-    /// 返回应答（1B 无域）。
-    BackAck,
-    /// 返回键已被应用在应用内消费（1B 无域）。
-    BackHandled,
-    /// 窗可见性变更通知（携带目标窗 id 与可见位——`WM_VIS_SHOW`/`WM_VIS_HIDE`）。
-    Vis(u16, u8),
-    /// 状态栏轻点回顶通知（携带目标窗 id）。
-    ScrollTop(u16),
-    /// 界面样式变更通知（携带新样式）。
-    Style(WmStyle),
+    Back(u16), Table(u32), BackAck, BackHandled, Vis(u16, u8), ScrollTop(u16), Style(WmStyle),
+    Configure(WmConfigureMetrics), DisplayMetrics(WmDisplayMetrics),
 }
 
 /// 解析事件通道帧 → [`WmEvt`]（帧型互斥判别面——各单帧解析器的收口）。
@@ -4303,6 +4351,8 @@ pub fn parse_wm_evt(buf: &[u8]) -> Option<WmEvt> {
         Some(&WM_EVT_VIS) => parse_wm_evt_vis(buf).map(|(w, v)| WmEvt::Vis(w, v)),
         Some(&WM_EVT_SCROLL_TOP) => parse_wm_evt_scroll_top(buf).map(WmEvt::ScrollTop),
         Some(&WM_EVT_STYLE) => parse_wm_evt_style(buf).map(WmEvt::Style),
+        Some(&WM_EVT_CONFIGURE) => parse_wm_evt_configure(buf).map(WmEvt::Configure),
+        Some(&WM_EVT_DISPLAY_METRICS) => parse_wm_evt_display_metrics(buf).map(WmEvt::DisplayMetrics),
         Some(&WM_EVT_BACK_HANDLED) => parse_wm_back_handled(buf).map(|_| WmEvt::BackHandled),
         _ => None,
     }
@@ -7508,6 +7558,19 @@ mod tests {
     }
 
     #[test]
+    fn wm_metrics_events_roundtrip_and_reject_matrix() {
+        let c = WmConfigureMetrics { window_id: 0x1234, width_vp: 800, height_vp: 1280, safe_top: 1, safe_bottom: 2, safe_left: 3, safe_right: 4, safe_ime: 5, src_bits: 1 };
+        let mut b = [0u8; 32]; let n = encode_wm_evt_configure(&mut b, c).unwrap();
+        assert_eq!(n, 22); assert_eq!(&b[..3], &[0x97, 0x34, 0x12]); assert_eq!(parse_wm_evt_configure(&b[..n]), Some(c));
+        assert_eq!(parse_wm_evt_configure(&b[..n-1]), None); assert_eq!(parse_wm_evt_configure(&b[..n+1]), None);
+        let mut bad = b[..n].to_vec(); bad[21] = 4; assert_eq!(parse_wm_evt_configure(&bad), None);
+        let d = WmDisplayMetrics { shell_kind: 2, density_q8: 512, input_caps: 3 };
+        let m = encode_wm_evt_display_metrics(&mut b, d).unwrap(); assert_eq!(m, 11); assert_eq!(parse_wm_evt_display_metrics(&b[..m]), Some(d));
+        assert_eq!(parse_wm_evt_display_metrics(&b[..m-1]), None); assert_eq!(parse_wm_evt_display_metrics(&b[..m+1]), None);
+        let mut bad = b[..m].to_vec(); bad[10] = 1; assert_eq!(parse_wm_evt_display_metrics(&bad), None);
+        assert_eq!(parse_wm_evt(&b[..m]), Some(WmEvt::DisplayMetrics(d)));
+    }
+    #[test]
     fn wm_evt_frames_roundtrip_and_rejects() {
         let mut buf = [0u8; 8];
         // BACK 事件：`[kind][wid u16][r]` 恰 4B；尾 r 解析侧恒不校验。
@@ -8470,11 +8533,16 @@ mod tests {
         assert_eq!(a.on_power_mode(T, false, POWER_OFF), Decision::StopFrame);
         assert_eq!(a.on_activity(2 * T), Decision::Stay);
         assert!(a.stopped());
-        assert_eq!(a.on_power_mode(3 * T, false, POWER_NORMAL), Decision::Resume);
+        assert_eq!(a.on_power_mode(3 * T, false, POWER_NORMAL), Decision::Stay);
+        assert!(a.stopped());
+        assert_eq!(a.on_physical_wake(4 * T), Decision::Resume);
         assert!(!a.stopped());
+        assert_eq!(a.on_physical_wake(5 * T), Decision::Stay);
         assert_eq!(a.power_mode(), POWER_NORMAL);
         assert_eq!(a.on_input_pulse(4 * T, false), Decision::Switch { hz: 120, src: Src::Boost });
         assert_eq!(a.hz(), 120);
+
+        assert_eq!(a.on_physical_wake(6 * T), Decision::Stay);
 
         // 场景②：静默态 POWER_OFF → POWER_NORMAL(quiet=true) 仍遵循 A7 静默停帧，但此后 on_activity 恢复生效。
         let mut q = ar_boot(60);
@@ -8494,6 +8562,50 @@ mod tests {
         assert_eq!(b.on_power_mode(3 * T, false, POWER_NORMAL), Decision::Stay);
         assert_eq!(b.on_tick(4 * T, false), Decision::Stay);
         assert_eq!(b.on_tick(5 * T, false), Decision::Switch { hz: 60, src: Src::Platform });
+    }
+
+    #[test]
+    fn arb_physical_wake_boundary_matrix() {
+        // 物理唤醒边界：POWER_OFF 下 helper 不能绕过停帧；
+        // POWER_NORMAL 的静默停帧可由物理源恢复一次；重复源幂等。
+        let mut off = ar_boot(60);
+        assert_eq!(off.on_power_mode(T, false, POWER_OFF), Decision::StopFrame);
+        assert_eq!(off.on_physical_wake(2 * T), Decision::Stay,
+            "仍在 POWER_OFF 时物理 helper 不能越过 OFF 门");
+        assert!(off.stopped());
+        assert_eq!(off.on_power_mode(3 * T, false, POWER_NORMAL), Decision::Stay);
+        assert!(off.stopped(), "软件 NORMAL 请求不应成为唤醒源");
+        assert_eq!(off.on_physical_wake(4 * T), Decision::Resume);
+        assert!(!off.stopped());
+        assert_eq!(off.on_physical_wake(5 * T), Decision::Stay,
+            "重复物理源必须幂等");
+
+        // quiet=true 的 A7 停帧：离开 OFF 后仍保持 stopped，只有物理源破停。
+        let mut quiet = ar_boot(60);
+        assert_eq!(quiet.on_power_mode(T, true, POWER_OFF), Decision::StopFrame);
+        assert_eq!(quiet.on_power_mode(2 * T, true, POWER_NORMAL), Decision::Stay);
+        assert!(quiet.stopped());
+        assert_eq!(quiet.on_physical_wake(3 * T), Decision::Resume);
+        assert!(!quiet.stopped());
+
+        // AOD 不是 OFF：物理 helper 不得破坏 1Hz 锁定或制造 Resume。
+        let mut aod = ar_boot(60);
+        assert_eq!(aod.on_power_mode(T, false, POWER_AOD),
+            Decision::Switch { hz: 1, src: Src::Platform });
+        assert!(!aod.stopped());
+        assert_eq!(aod.on_physical_wake(2 * T), Decision::Stay);
+        assert_eq!(aod.power_mode(), POWER_AOD);
+        assert_eq!(aod.hz(), 1);
+
+        // DIM 回归：物理 helper 不改变既有降档/触摸路径。
+        let mut dim = ar_boot(30);
+        dim.on_vote(0, false, bal(Intent::Interactive as u8, 0, 0, 120));
+        assert_eq!(dim.on_power_mode(T, false, POWER_DIM), Decision::Stay);
+        assert_eq!(dim.on_physical_wake(2 * T), Decision::Stay);
+        assert_eq!(dim.power_mode(), POWER_DIM);
+        assert!(!dim.stopped());
+        assert_eq!(dim.on_input_pulse(3 * T, false),
+            Decision::Switch { hz: 120, src: Src::Boost });
     }
 
     #[test]

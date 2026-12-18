@@ -48,6 +48,13 @@ KNOWN_GUI_APPS = {
 }
 RETIRED_APP_DIRS = {"berrydemo", "uitest"}
 RETIRED_DEPENDENCIES = {"berry-room", "berry-nshfont"}
+# 退役词零残留扫描（tools 在役面）：这三个词在 berrydemo/uitest 物理删除
+# （67b9eca58）后不得再出现在任何驱动构建/冒烟/分析的现役工具里——
+# product-e2e/desktop-calib/make_desktop_disk 曾整族漏改（等待已删除件的
+# 标记，工具永不绿），此腿钉死防复发。豁免：本守卫自身（词表所在）与
+# docs-audit.py（淘汰账文件名模式所在）——治理件合法引用退役名。
+RETIRED_TOKENS = ("berrydemo", "uitest", "berry-room", "berry-nshfont")
+RETIRED_SCAN_EXEMPT = {"gui_guard.py", "docs-audit.py"}
 LEGACY_ALLOWED_DEPENDENCIES = {
     "berry-appwin", "berry-ui", "berry-gfx", "berry-fsclient",
     "berry-libc", "berry-sys", "berry-guiproto",
@@ -623,8 +630,34 @@ def scan_root(root: Path) -> tuple[list[str], list[str]]:
     errors.extend(check_launcher_loop_fs(root))
     errors.extend(check_fs_reply_private(root))
     errors.extend(check_edge_to_edge(root))
+    errors.extend(check_tools_retired_words(root))
 
     return [str(app) for app in apps], errors
+
+
+def check_tools_retired_words(root: Path) -> list[str]:
+    """tools/ 在役面退役词零残留（豁免两个治理件自身）。"""
+    errors: list[str] = []
+    tools_dir = root / "tools"
+    if not tools_dir.is_dir():
+        return errors
+    for path in sorted(tools_dir.iterdir()):
+        if not path.is_file() or path.name in RETIRED_SCAN_EXEMPT:
+            continue
+        if path.suffix not in {".py", ".sh", ".toml"}:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            errors.append(f"{path}: 读取失败：{error}")
+            continue
+        lowered = text.lower()
+        for token in RETIRED_TOKENS:
+            if token in lowered:
+                errors.append(
+                    f"{path}: 退役词 {token!r} 残留——退役件已于 67b9eca58 "
+                    "物理删除，工具不得再等待/引用其标记或名字")
+    return errors
 
 
 def make_fixture(root: Path, *, valid: bool = True) -> None:
@@ -688,6 +721,17 @@ def self_test() -> int:
         _, errors = scan_root(root)
         if errors:
             print(f"gui-guard self-test FAIL: 正样本误报 {errors}")
+        # 退役词扫描：正（干净过）+ 负（注入 berrydemo 必须红）。
+        bad_tool = root / "tools" / "stale_wait.py"
+        bad_tool.parent.mkdir(parents=True, exist_ok=True)
+        bad_tool.write_text('WAIT = "BERRYDEMO up"\n', encoding="utf-8")
+        _, errors = scan_root(root)
+        expect_error("tools 退役词残留", errors)
+        assert any("berrydemo" in error for error in errors), errors
+        bad_tool.unlink()
+        _, errors = scan_root(root)
+        if any("退役词" in error for error in errors):
+            print(f"gui-guard self-test FAIL: 清理后仍报 {errors}")
             failures += 1
 
     negative_cases = {

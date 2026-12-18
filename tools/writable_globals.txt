@@ -132,3 +132,4 @@ sched/src/sched.rs::WAKE_HOOK	scheduler
 sched/src/stuck.rs::NAMER	scheduler
 sched/src/stuck.rs::POLL	scheduler
 sched/src/tier.rs::RUNTIME_PRESSURE	scheduler
+sched/src/tier.rs::TIER_RECEIPT	scheduler

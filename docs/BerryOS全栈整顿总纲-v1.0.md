@@ -15,12 +15,12 @@
 | 1 五形态正交 | 有码：form 词表（server-headless/watch/phone/tablet/desktop）与 tier 档位在产品配置层正交派生 | products/*/product.toml、tools/rootfs_variant.py、justfile `image-product` |
 | 2 六维能力 | 有码但未贯通：电源频率帽已跨侧接通；CPU×GPU 两侧独立计算无实测画像交换；调度/内存偏内核、屏幕/特效偏用户态；tier 阈值占位 | tierface、kernel/src/syscall.rs、user/bins/berry-power、berry-gfx/caps.rs |
 | 3 骁龙真机与 Vendor HAL | 契约建模层齐备，自评 L1_ASSEMBLABLE：无实机刷写证据，Vendor HAL（Adreno/Audio/Camera/Modem/PIL）零实施 | soc/qcom-sdm660、tools/boards/qcom-sdm660-r11s.toml、boards/*/RECOVERY.md |
-| 4 无头 Shell + 可插拔桌面 | 无头 bsh 成熟（x86 换窗执行已合入 #195）；DesktopEnvOverlay 协议在 svcctl 但无客机消费者 | user/bins/bsh、user/berry-svcctl/src/lib.rs:270 |
+| 4 无头 Shell + 可插拔桌面 | 无头 bsh 成熟（x86 换窗执行已合入 #195）；DesktopEnvOverlay 已接客机哨兵自检，运行期装卸仍待实现 | user/bins/bsh、user/berry-svcctl/src/lib.rs:270 |
 | 5 AI 测试调试 | host 侧语义五命令闭环（tree/snapshot/stable/tap/fixture）；客机语义采集仅 GUI8 哨兵；断点只有解码件无 kgdb-stub | tools/berry/src/semantic_*.rs、trapface/src/debug.rs |
 | 6 热重载 | 协议+门控先行：authorize_reload/W^X 禁令、mkbui 三档门；运行时换码本体与推送通道未实装 | user/berry-svcctl、tools/mkbui.py:91 |
 | 7 SDK/API v1 | 脚手架+台账+治理齐备；多数 API 条目仍 experimental，冻结成 v1 的面有限 | tools/sdk_api.toml、tools/api1_manifest.py、user/berry-sdk |
 | 8 berry- 命名统一 | 基本完成：53 workspace 成员全 berry-*；例外全在规范白名单；berry-room/berry-nshfont 已退役并被守卫拦截 | Cargo.toml、tools/gui_guard.py:50 |
-| 9 应用拦截防旁路 | 三层有码（mkapp 白名单+gui_guard 裸 syscall 拒、svcmgr 验签装载、内核句柄只收紧）；默认未签名构建装载期不设防为 dev 取舍 | tools/mkapp/src/gate.rs、user/bins/svcmgr admission.rs、kernel/src/handle.rs |
+| 9 应用拦截防旁路 | 三层有码（mkapp 白名单+gui_guard 裸 syscall 拒、svcmgr 验签装载、内核句柄只收紧）；默认未签名构建装载期不设防为 dev 取舍。**协议锁首片已落（2026-12-19）**：验签链双侧（svcmgr 产侧 `sigproto` argv 编码/eco 七词表 ↔ berry-verify 消费侧 `hex8`/`parse_argv`）金向量钉板——双侧各 8/8 金值 + 拒收面 + 字段序/词表断言（svcmgr lib 67 腿 + berry-verify 18 腿，变异实测编码漂移即红）；靴级 `eco: app <id> sig ok` 断言待签名镜像烟测片（现役烟测全走无签默认构建，守卫惰性零行） | tools/mkapp/src/gate.rs、user/bins/svcmgr admission.rs + sigproto.rs、user/bins/berry-verify、kernel/src/handle.rs |
 | 10 应用沙箱 | 能力沙箱有码（FsGrant::Sandbox 独立只读零页）；四棵树/零分区仅文档 | kernel/src/handle.rs、docs/存储布局与沙箱设计-v1.0.md |
 | 11 版本号管理 | 单源+对拍链成熟（root 0.2.1-beta.12/level 1）；缺公开闭环（草稿-公开-下载页刷新串联） | Cargo.toml:59、tools/ver_inventory.py、release.yml |
 | 12 多平台镜像 | aarch64 四族 raw .img + 多 VM 格式导出齐；x86_64 仅实验/诊断盘；下载中心本地脚本无公网发布实证 | tools/export_vm_images.sh、tools/release_assets.py |
@@ -41,14 +41,14 @@
 
 | 轮 | 级 | 目标与验收 | 涉及面 |
 |---|---|---|---|
-| 01 文档与门禁先行 | P0 | 本总纲落库 + 索引双向修复（断链/漏录/十维标记回写）；后续建 `tools/docs-audit.py` 接入 host-tests 校验基准指纹、索引覆盖与取代链，变异样本必须失败 | docs/、tools/ |
+| 01 文档与门禁先行 | P0 | 本总纲落库 + 索引双向修复（断链/漏录/十维标记回写）；后续建 `tools/docs-audit.py` 接入 host-tests 校验基准指纹、索引覆盖与取代链，变异样本必须失败（**已落 2026-12-18**：三面执法 + 5 变异矩阵全红，索引两处现行标签误标（BerryDesign-F3/BerrySession-P1）与 MIRROR/轮次实施记录漏录已修，淘汰账恰 56 件、非现行 57 ≥ 56；回执 `berry.docs-audit.v1`） | docs/、tools/ |
 | 02 x86 从单例到清单装载 | P0 | 换窗执行由钉死单子升级为按清单装载与退出回收；`tools/test-x86-multiapp.py` 验三种程序乱序重启与越界失败；旧单例降为夹具记录 | arch/x86_64/、user/、tools/ |
 | 03 四棵树与能力沙箱 | P0 | 按归属实现 /sys /apps /user /tmp；`tools/smoke-tree-layout.py` 验跨应用拒写、掉电恢复、重启清 tmp、user 字节不变 | fs/、user/bins/svcmgr/、tools/ |
 | 04 六维实测闭环 | P0 | 同代 HardwareCaps 与 RuntimePressure 分发六端并收执行回执；`tools/smoke-tier-loop.py` 验降档与滞回恢复 | tierface/、kernel/、drivers/、user/ |
 | 05 在线语义与执行取证 | P1 | play 固定等待换事件断言；点击后新帧+客机状态+像素三面取证；重放/缺帧/仅发送成功均判红 | tools/berry/、user/bins/berry-launcher/ |
-| 06 手表与平板成品化 | P1 | 独立 watch-shell（预算内）与 tablet 装配（宽窄切换保状态）；`tools/smoke-forms.py` 验堆峰值与熄屏唤醒 | products/、profiles/、user/ |
-| 07 桌面可逆装卸 | P1 | DesktopEnvOverlay 接入客机；`tools/product-e2e.py` 验无头启动、插拔两轮、引用归零、失败回退 | user/berry-svcctl/、user/bins/svcmgr/ |
-| 08 数据热更与服务重启 | P1 | 客机视图换代 + 服务受控重启两条独立验收链；`tools/smoke-reload.py` 验新帧、旧状态恢复、权限不增、生产拒入 | user/berry-svcctl/、user/bins/svcmgr/、tools/berry/ |
+| 06 手表与平板成品化 | P1 | 独立 watch-shell（预算内）与 tablet 装配（宽窄切换保状态）；`tools/smoke-forms.py` 验堆峰值与熄屏唤醒 | products/、profiles/、user/（首片：`tools/test-watch-shell.py` 静态锁定 watch 派生锚点以 `bsh` 为壳入口、无 launcher/app/fallback 大字库，核验 `--no-selftest`/`BERRY_PROD_FORM` 与 stdin 守卫；v2 审计修复〔2026-12-18〕：电源契约改绑 guiproto POWER_*/ltpo 真实源、堆档改绑 bsh Cargo.toml 真实观察——`build-watch-bsh` 隔离编译，watch 清单只换 `bin/bsh`（1 MiB），普通版保留 4 MiB；严格回执 `heap_budget_gap=false`，`smoke-forms.py` 对拍装包字节。续片〔2026-12-18 晚〕：watch-small 转发 `berry-libc/dynamic-heap-off`——动态 VMAR 增长静态钳 0（`DYNAMIC_HEAP_MAX=0` 档），分配器计账对称化（malloc/realloc/posix_memalign 按块实际足迹，free 同值递减），回执 `runtime_cap=dynamic-heap-off`；契约变异矩阵 24 腿（含 grow-on/帽摘除）。R6–R7：`smoke-forms.py` 双靴核验普通档无 WATCHHEAP、watch 档在 hexyl 缺席停驻前恰一条；靴内自验负载已证 dyn=0、peak≤1MiB，`berry.forms.v1` 记录两项实测字节数和动态堆策略。生产交互路峰值〔2026-12-18 末片补〕：fw_cfg `noktest`（file=1B）置 PROD_FORM→bsh 直进 interactive，串口 stdin 驱动 ls/echo/cat/exit 四条真命令，实测 WATCHENTER 48 B、WATCHEXIT peak=10960 B、dyn=0（标记 cfg(watch-small) 门控，普通档 ELF 零编入零输出；smoke-forms 第三腿 `prod_interactive` 回执 enter/exit 峰值与命令清单）；独立图形壳与实机功耗仍未证，非独立图形壳或实机功耗证明；#211/#212 已落显示事件 codec/guifbd 可观测消费，#213 已落 SDK tablet 状态迁移纯函数；本片新增严格 Configure+DisplayMetrics encode→parse→migration 配对 host 测试，覆盖阈值、方向往返、序号/窗口/密度拒绝；未接 launcher 运行期重排） |
+| 07 桌面可逆装卸 | P1 | DesktopEnvOverlay 接入客机；`tools/product-e2e.py` 验无头启动、插拔两轮、引用归零、失败回退 | user/berry-svcctl/、user/bins/svcmgr/（#202 `tools/smoke-desktop-plug.py` 仅验 `gui=false` 客机协议模型，`assets=3` 非 rootfs 资产计数；稳态四链运行期装卸、引用回收与失败回退待实现。`tools/test-desktop-boundary.py` 只验边界。续片 `tools/smoke-desktop-rt.py`：**etc/desktop-rt 非生产 EFI 自检窗内**四链启停两轮（起 guifbd→inputd→wmd→launcher、停逆序；真实位图取 CHILD 存在性，启动后轮询核验进程未终止、FRAME_SOURCE 保留、帽未烧=`eco: rt caps zero`；断言 mask 0x0f↔0x00 与 TERM≥8；TCG 实测每轮 TERM 4 条、实槽非零拒卸 st=6；不代表生产常驻控制面）稳态常驻入口评估（#230 后裁定）：desktop serve 仅 boot 自检窗、稳态 wait_many 零 desktop 端点——需持久 gift+预算+生命周期交接，列后续片；`tools/test-desktop-steady-boundary.py` 4 变异钉死该阻断，`test-desktop-boundary.py` 拒收任何把稳态面写成已就绪的宣称。） |
+ | 08 数据热更与服务重启 | P1 | 客机视图换代 + 服务受控重启两条独立验收链；`tools/smoke-reload.py` 验新帧、旧状态恢复、权限不增、生产拒入 | user/berry-svcctl/、user/bins/svcmgr/、tools/berry/（已落：`RestartState` host-only 健康/代数/超帽状态机；请求从第 1 代逐代递增，观测仅认当前代，超长失败槽判为不健康；不触发 spawn、不新增 wire/guest 通道，真实 svcmgr 接线仍待后续） |
 | 09 断点到客机调试 | P2 | kgdb-stub/debugserver 接 trapface 停止帧与 berry-rspproto；`tools/smoke-debug.py` 验断点/单步/继续/断连恢复/生产入口缺席 | trapface/、kernel/、user/berry-rspproto/ |
 | 10 骁龙实机逐级取证 | P2 | 首个 Vendor HAL 先过 release_lock+board_check；`tools/check-board-evidence.py` 核实机串口、恢复与外设记录；L1→L2 按证据晋级 | soc/、boards/、drivers/、products/ |
 | 11 发布与下载闭环 | P1 | 同 SHA 主线四作业通过设为打标前置；attach 仅写草稿、四族摘要一致后公开；发布事件刷新 Pages 并回读版本 | .github/workflows/、tools/ |
@@ -86,6 +86,24 @@
 
 - 命名：Berry Room 落点收至 berry-appwin/berry-sdk、BERRYDEMO 收至 APPDEMO、uitest 验收收至 gui8-smoke.py；历史引文留白名单；存量 ABI 不改名；新增面按命名规范审查。残留修一处：susface/Cargo.toml 字面 version 加例外注释或改 workspace 继承。
 - 版本：以根 Cargo.toml 为系统版本单源（现 0.2.1-beta.12、API level 1）；里程碑升 minor、修复集升 patch、同线候选递增 beta.N、ABI 破坏独升 abi.toml level；扩 ver_inventory 对拍锁、uname、完整 banner 与生成 .berryver；正式发版走 §3 轮 11 闭环；发版前不得声称 1.0。
+
+### 实施记录：方向 7/8 台账与退役词治理（host-only）
+
+- **L4 门面零台账修复**：berry-sdk（应用真依赖面——mkapp 脚手架与 SDK
+  白名单所指）此前不在任何 API 台账（sdk_api.toml 171 项全为
+  berry_ui::sdk::*）。新增 `tools/sdk_facade_ledger.py`：`berry_sdk::*`
+  30 项（app 2/gui 12/metrics 4/storage 3/window 9）与 lib.rs 根级再导出
+  双向 100% 对账；与 berry-ui 面共用账本、各按各的词表/属主执法（owner
+  berry-sdk、全部 experimental、spec 钉 user/berry-sdk/README.md）。
+- **api1 稳定性分布机检化**：api1-manifest.json summary 增
+  stable/experimental/frozen/deprecated 四计数（现 106/95/0/0=201 项），
+  「冻结面为空」从 grep 事实变成对账输出；selftest 第 7 腿钉分布重算。
+- **工具退役词零残留**：gui_guard 新腿扫 tools/ 在役面（豁免两个治理件
+  自身）；修复 product-e2e.py / desktop-calib.py / make_desktop_disk.py
+  整族漏改——布局夹具 app 名 BERRYDEMO→APPDEMO（对齐 layout_io canonical
+  emit，真 bug）；现行发射点照实改（app APPDEMO up / appdemo: first
+  frame）；富控件导航族标记（page/switch/badge）现行客机无发射者，保
+  测量点结构、头注声明待后继件——工具未接 CI/justfile，不虚报可绿。
 
 ## §6 交付纪律（既有门禁不动）
 

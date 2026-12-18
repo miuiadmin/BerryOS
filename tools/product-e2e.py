@@ -1,3 +1,9 @@
+# 2026-12 退役名清偿：Berry Demo 演示件已于 67b9eca58 物理删除；
+# 本工具曾等待其标记族。现行发射点照实改：`app APPDEMO up`
+# （user/bins/appdemo/src/main.rs）、`appdemo: first frame`（首帧回执）。
+# `APPDEMOPAGE/APPDEMOLAYOUT ok page=` 与 `tabbadge=` 族**现行客机无发射
+# 者**（画廊单页滚动形态，无富控件页栈）——保测量点结构待富控件后继件，
+# 在后继件落地前该 suite 对真机不可绿（工具未接 CI/justfile，手动跑）。
 #!/usr/bin/env python3
 """Reproducible product-shell e2e suites for the 1080x1920 desktop image.
 
@@ -384,8 +390,8 @@ def print_checks(name: str, checks: dict[str, bool]) -> None:
 def run_recents(rig: ProductRig) -> None:
     progress, desktop = wait_boot_and_desktop(rig)
     rig.tap(412, 282)
-    rig.wait("BERRYDEMO up", 180)
-    rig.wait("BERRYDEMOFRAME ok", 180)
+    rig.wait("app APPDEMO up", 180)
+    rig.wait("appdemo: first frame", 180)
     rig.wait("WMAPPFRAME ok owner=2", 240)
     time.sleep(0.5)
     app = rig.shot("app-first-frame")
@@ -393,8 +399,8 @@ def run_recents(rig: ProductRig) -> None:
     # Exercise the standard app bottom slot and its visual-only Inputs badge.
     # With six cells the third cell center is x=450; the slot is y=1704..1812.
     rig.tap(450, 1764)
-    rig.wait("BERRYDEMOPAGE ok page=2", 120)
-    rig.wait("BERRYDEMOLAYOUT ok page=2", 120)
+    rig.wait("APPDEMOPAGE ok page=2", 120)
+    rig.wait("APPDEMOLAYOUT ok page=2", 120)
     if " tabbadge=3 tbadge=" not in rig.text():
         raise ProductE2EError("Inputs tab badge absent from product layout")
 
@@ -455,7 +461,7 @@ def run_recents(rig: ProductRig) -> None:
             "VGPU": "VGPU ok",
             "BOOT100": "VGPUBOOT ok stage=5 permille=1000",
             "LAUNCH": "LAUNCH ok",
-            "APP": "BERRYDEMO up",
+            "APP": "app APPDEMO up",
             "APPFRAME": "WMAPPFRAME ok owner=2",
             "SYSTEM_OVERLAYS": "WMSYSOVERLAY ok id=",
             "TASK": "SHELLNAV ok action=3",
@@ -492,11 +498,11 @@ def run_recents(rig: ProductRig) -> None:
 def run_frame_cache(rig: ProductRig) -> None:
     progress, desktop = wait_boot_and_desktop(rig)
     rig.tap(412, 282)
-    rig.wait("BERRYDEMO up", 180)
-    rig.wait("BERRYDEMOFRAME ok", 180)
+    rig.wait("app APPDEMO up", 180)
+    rig.wait("appdemo: first frame", 180)
     rig.wait("WMAPPFRAME ok owner=2", 240)
     time.sleep(0.3)
-    app1 = rig.shot("app1-berrydemo")
+    app1 = rig.shot("app1-appdemo")
 
     rig.key(60)
     rig.wait("WMNAV ok home owner=1", 120)
@@ -518,7 +524,7 @@ def run_frame_cache(rig: ProductRig) -> None:
     rig.wait("WMTASKSEL ok owner=2", 120)
     rig.wait("WMREPLAY ok owner=2", 120)
     time.sleep(0.8)
-    selected = rig.shot("selected-berrydemo-from-cache")
+    selected = rig.shot("selected-appdemo-from-cache")
 
     histograms = list(
         map(rig.hist, [progress, desktop, app1, app2, recents, selected])
@@ -528,7 +534,7 @@ def run_frame_cache(rig: ProductRig) -> None:
         "progress_black": progress_h[(0, 0, 0)] > 2_000_000,
         "progress_white": progress_h[(255, 255, 255)] > 10_000,
         "desktop": sum(desktop_h.values()) > 0 and desktop_h[(0, 0, 0)] < 1_000_000,
-        "berrydemo_first": sum(app1_h.values()) > 0
+        "appdemo_first": sum(app1_h.values()) > 0
         and app1_h[(0, 0, 0)] < 1_000_000,
         "settings_second": sum(app2_h.values()) > 0
         and app2_h[(0, 0, 0)] < 1_000_000,
@@ -553,7 +559,7 @@ def run_frame_cache(rig: ProductRig) -> None:
             "VGPU": "VGPU ok",
             "BOOT100": "VGPUBOOT ok stage=5 permille=1000",
             "LAUNCH": "LAUNCH ok",
-            "BERRYDEMO": "BERRYDEMO up",
+            "APPDEMO": "app APPDEMO up",
             "SETTINGS": "SETTINGS up",
             "APPFRAME2": "WMAPPFRAME ok owner=2",
             "APPFRAME3": "WMAPPFRAME ok owner=3",

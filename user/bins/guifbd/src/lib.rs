@@ -58,6 +58,48 @@ extern crate alloc;
 use berry_fbcon::render::PixelFormat;
 use berry_guiproto as gp;
 use berry_gpuproto as vgp;
+
+/// WM 事件接入后的最小可观测状态（不触碰合成/输入；仅记录最近有效度量）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WmMetricsState {
+    pub configure: Option<gp::WmConfigureMetrics>,
+    pub display: Option<gp::WmDisplayMetrics>,
+}
+
+impl WmMetricsState {
+    pub const EMPTY: Self = Self { configure: None, display: None };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WmMetricsApply {
+    Ignored,
+    Unsupported,
+    Updated,
+}
+
+/// 仅在已持有 WM 事件能力的会话中接纳新事件；解析层已完成严格长度/值域校验。
+/// 其他 WM 事件保持原有静默路径，Configure/DisplayMetrics 只更新可观测快照，
+/// 不伪造物理唤醒、不改变合成与输入路由。
+pub fn apply_wm_metrics(
+    state: &mut WmMetricsState,
+    event: &gp::WmEvt,
+    has_capability: bool,
+) -> WmMetricsApply {
+    let next = match event {
+        gp::WmEvt::Configure(v) => {
+            if !has_capability { return WmMetricsApply::Unsupported; }
+            state.configure = Some(*v);
+            true
+        }
+        gp::WmEvt::DisplayMetrics(v) => {
+            if !has_capability { return WmMetricsApply::Unsupported; }
+            state.display = Some(*v);
+            true
+        }
+        _ => false,
+    };
+    if next { WmMetricsApply::Updated } else { WmMetricsApply::Ignored }
+}
 use berry_virtio as vio;
 
 pub mod bootface;
@@ -3581,6 +3623,20 @@ mod tests {
     }
 
     #[test]
+    fn wm_metrics_helper_updates_only_capability_gated_events() {
+        let c = gp::WmConfigureMetrics { window_id: 7, width_vp: 800, height_vp: 1280, safe_top: 1, safe_bottom: 2, safe_left: 3, safe_right: 4, safe_ime: 5, src_bits: 1 };
+        let d = gp::WmDisplayMetrics { shell_kind: 2, density_q8: 512, input_caps: 3 };
+        let mut st = WmMetricsState::EMPTY;
+        assert_eq!(apply_wm_metrics(&mut st, &gp::WmEvt::Configure(c), false), WmMetricsApply::Unsupported);
+        assert_eq!(st, WmMetricsState::EMPTY);
+        assert_eq!(apply_wm_metrics(&mut st, &gp::WmEvt::Configure(c), true), WmMetricsApply::Updated);
+        assert_eq!(st.configure, Some(c));
+        assert_eq!(apply_wm_metrics(&mut st, &gp::WmEvt::DisplayMetrics(d), true), WmMetricsApply::Updated);
+        assert_eq!(st.display, Some(d));
+        assert_eq!(apply_wm_metrics(&mut st, &gp::WmEvt::Back(1), true), WmMetricsApply::Ignored);
+    }
+
+    #[test]
     fn point_in_any_handles_u32_edge_without_overflow() {
         let edge = [rc(u32::MAX - 5, u32::MAX - 5, 100, 100)];
         assert!(point_in_any(&edge, 1, u32::MAX, u32::MAX));
@@ -3629,4 +3685,85 @@ mod tests {
         let carved2 = plan_band_carve(&bands, 1, w8);
         assert!(!carved2[0].unwrap().two_layer, "byte-offset overflow must reject carving");
     }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct MetricsSeqState {
+        window_id: u16,
+        serial: u32,
+        density_q8: u32,
+        width_vp: u32,
+        height_vp: u32,
+    }
+
+    fn apply_metrics_event(
+        state: &mut MetricsSeqState,
+        expected_window: u16,
+        serial: u32,
+        frame: &[u8],
+    ) -> bool {
+        let Some(evt) = gp::parse_wm_evt(frame) else { return false };
+        match evt {
+            gp::WmEvt::Configure(c) => {
+                if c.window_id != expected_window || c.width_vp == 0 || c.height_vp == 0 || serial <= state.serial {
+                    return false;
+                }
+                state.window_id = c.window_id;
+                state.serial = serial;
+                state.width_vp = c.width_vp;
+                state.height_vp = c.height_vp;
+                true
+            }
+            gp::WmEvt::DisplayMetrics(d) => {
+                if d.density_q8 < 128 || d.density_q8 > 1536 || serial <= state.serial {
+                    return false;
+                }
+                state.serial = serial;
+                state.density_q8 = d.density_q8;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn wm_metrics_sequence_accepts_latest_and_rejects_stale_or_wrong_window() {
+        let mut state = MetricsSeqState { window_id: 7, serial: 0, density_q8: 256, width_vp: 800, height_vp: 1280 };
+        let c = gp::WmConfigureMetrics { window_id: 7, width_vp: 600, height_vp: 800, safe_top: 0, safe_bottom: 0, safe_left: 0, safe_right: 0, safe_ime: 0, src_bits: 0 };
+        let d = gp::WmDisplayMetrics { shell_kind: 3, density_q8: 512, input_caps: 0 };
+        let mut buf = [0u8; 32];
+        let n = gp::encode_wm_evt_configure(&mut buf, c).unwrap();
+        assert!(apply_metrics_event(&mut state, 7, 1, &buf[..n]));
+        let after = state;
+        let m = gp::encode_wm_evt_display_metrics(&mut buf, d).unwrap();
+        assert!(apply_metrics_event(&mut state, 7, 2, &buf[..m]));
+        assert_eq!(state.density_q8, 512);
+        assert!(!apply_metrics_event(&mut state, 7, 2, &buf[..m]));
+        assert_eq!(state.serial, 2);
+        assert!(!apply_metrics_event(&mut state, 7, 1, &buf[..m]));
+        let wrong = gp::WmConfigureMetrics { window_id: 9, ..c };
+        let k = gp::encode_wm_evt_configure(&mut buf, wrong).unwrap();
+        assert!(!apply_metrics_event(&mut state, 7, 3, &buf[..k]));
+        assert_eq!(state.serial, 2);
+        assert_eq!(after.width_vp, 600);
+    }
+
+    #[test]
+    fn wm_metrics_sequence_rejects_low_density_truncation_and_tail_without_state_change() {
+        let mut state = MetricsSeqState { window_id: 7, serial: 4, density_q8: 256, width_vp: 800, height_vp: 1280 };
+        let before = state;
+        let bad = gp::WmDisplayMetrics { shell_kind: 3, density_q8: 127, input_caps: 0 };
+        let mut buf = [0u8; 32];
+        let n = gp::encode_wm_evt_display_metrics(&mut buf, bad).unwrap();
+        assert!(!apply_metrics_event(&mut state, 7, 5, &buf[..n]));
+        assert_eq!(state, before);
+        let good = gp::WmConfigureMetrics { window_id: 7, width_vp: 840, height_vp: 1280, safe_top: 0, safe_bottom: 0, safe_left: 0, safe_right: 0, safe_ime: 0, src_bits: 0 };
+        let n = gp::encode_wm_evt_configure(&mut buf, good).unwrap();
+        assert!(!apply_metrics_event(&mut state, 7, 5, &buf[..n - 1]));
+        assert_eq!(state, before);
+        let mut tail = [0u8; 23];
+        tail[..n].copy_from_slice(&buf[..n]);
+        tail[n] = 0xaa;
+        assert!(!apply_metrics_event(&mut state, 7, 5, &tail[..n + 1]));
+        assert_eq!(state, before);
+    }
+
 }

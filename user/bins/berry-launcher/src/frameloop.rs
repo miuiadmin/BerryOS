@@ -102,7 +102,10 @@ use berry_sys::{
 use berry_telface::{STAGE_DESKTOP, STAGE_LAUNCH_ROUTE};
 use berry_ui::desc::{IconProps, MsgBuf, Props};
 use berry_ui::hit::PtrEvent;
-use berry_ui::sem::{A11yRegion, A11Y_LABEL_MAX, A11Y_REGION_LEN};
+use berry_ui::sem::{
+    A11yRegion, A11Y_ACTION_ACTIVATE, A11Y_LABEL_MAX, A11Y_REGION_LEN, A11Y_STATE_DISABLED,
+    A11Y_STATE_VISIBLE,
+};
 use berry_ui::{Msg, NodeId, UiMain};
 
 use appshell::fg::{
@@ -210,6 +213,114 @@ struct PendingSpawn {
 
 /// launcher 帧循环特化状态（appshell::pump::HostHooks 实现——全部字段
 /// 即抽取前 frameloop::run 的局部态）。
+/// 轮 12 三片加固：SEMDISPATCH 只有 `smoke && !prod_form` 可达；生产形即使
+/// 误带 GUI8.SMK 也不重组、不吞哨兵，字节逐一回到正常输入链。
+enum SemDispatchScan {
+    /// 缓冲空——本字节未匹配哨兵前缀，正常键处理照旧。
+    Inactive,
+    /// 已吞入部分前缀（调用方须吞掉本键不进正常键路）。
+    Partial,
+    /// 重组完成（换行已吞）——返回解析出的 node_id。
+    Complete(u32),
+}
+
+/// SEMDISPATCH 只属于 GUI8 冒烟形；生产形即使误带哨兵也必须走正常输入。
+#[inline]
+fn sem_dispatch_gate(smoke: bool, prod_form: bool) -> bool {
+    smoke && !prod_form
+}
+
+fn sem_dispatch_scan(buf: &mut [u8; 24], len: &mut usize, c: u8) -> SemDispatchScan {
+    const PREFIX: &[u8] = b"SEMDISPATCH ";
+    if *len == 0 {
+        if c == PREFIX[0] {
+            buf[0] = c;
+            *len = 1;
+            return SemDispatchScan::Partial;
+        }
+        return SemDispatchScan::Inactive;
+    }
+    // 前缀段：逐字节对拍；失配即整复位（本字节按 Inactive 交还正常键路）。
+    if *len < PREFIX.len() {
+        if c == PREFIX[*len] {
+            buf[*len] = c;
+            *len += 1;
+            return SemDispatchScan::Partial;
+        }
+        *len = 0;
+        return sem_dispatch_scan(buf, len, c);
+    }
+    // 数字段：累计 node_id（十进制，最多 9 位防 u32 溢出）。
+    if c.is_ascii_digit() && *len < PREFIX.len() + 9 {
+        buf[*len] = c;
+        *len += 1;
+        return SemDispatchScan::Partial;
+    }
+    let digits = &buf[PREFIX.len()..*len];
+    *len = 0;
+    if c != b'\n' || digits.is_empty() {
+        return SemDispatchScan::Inactive;
+    }
+    let mut id = 0u32;
+    for &d in digits {
+        id = id.wrapping_mul(10).wrapping_add(u32::from(d - b'0'));
+    }
+    SemDispatchScan::Complete(id)
+}
+
+/// 哨兵派发执行（smoke 门内）：在**当前活树**的 P0 快照里按 node_id 定位，
+/// 校验 Activate 动作位 + 可见 + 未禁用 + 几何中心命中同一节点，然后走与
+/// 真实点击**同一**命中路径（dispatch_desktop_click——不新造旁路）。回执
+/// 分型行：ok / node-absent / not-activate / not-visible / disabled /
+/// geometry-mismatch。
+fn sem_dispatch(host: &mut LoopHost, ui: &mut UiMain, node_id: u32, t_now: u64) {
+    let Some(snap) = SemSnapshot::dump(ui) else {
+        elog!("launcher: SEMDISPATCH {node_id} node-absent");
+        return;
+    };
+    let Some(pos) = snap.scratch[..snap.entries()]
+        .iter()
+        .position(|r| r.node_id == node_id)
+    else {
+        elog!("launcher: SEMDISPATCH {node_id} node-absent");
+        return;
+    };
+    // 侧表条目与快照同序（同一迭代器产 dump——smoke_semantic_target 的
+    // 同款对应纪律）：按条目序号取 NodeId（NodeId 的 u32 是 crate 私有，
+    // 只能经侧表拿，不从 P0 数值构造）。
+    let Some(node) = ui.a11y_iter().nth(pos).map(|e| e.node) else {
+        elog!("launcher: SEMDISPATCH {node_id} node-absent");
+        return;
+    };
+    let region = &snap.scratch[pos];
+    if region.actions & A11Y_ACTION_ACTIVATE == 0 {
+        elog!("launcher: SEMDISPATCH {node_id} not-activate");
+        return;
+    }
+    if region.state & A11Y_STATE_VISIBLE == 0 {
+        elog!("launcher: SEMDISPATCH {node_id} not-visible");
+        return;
+    }
+    if region.state & A11Y_STATE_DISABLED != 0 {
+        elog!("launcher: SEMDISPATCH {node_id} disabled");
+        return;
+    }
+    // 几何中心命中同一节点才算派发命中（树/几何漂移防错点）。
+    let (cx, cy) = (
+        u32::from(region.x) + u32::from(region.w) / 2,
+        u32::from(region.y) + u32::from(region.h) / 2,
+    );
+    match ui.node_at(cx, cy) {
+        Some(hit) if hit == node => {
+            host.dispatch_desktop_click(ui, node, t_now);
+            elog!("launcher: SEMDISPATCH {node_id} ok");
+        }
+        _ => {
+            elog!("launcher: SEMDISPATCH {node_id} geometry-mismatch");
+        }
+    }
+}
+
 struct LoopHost {
     native_keys: Handle,
     tablet_down: bool,
@@ -219,6 +330,8 @@ struct LoopHost {
     desktop: Desktop,
     /// 冒烟模式（段④ 两标记的唯一门）。
     smoke: bool,
+    /// 生产形旗标；即使误带 GUI8.SMK 也关闭 SEMDISPATCH 测试哨兵。
+    prod_form: bool,
     /// 自测门（I3）：`smoke ∨ 壁钟注入缺席`——run 构造期一次定格
     ///（判据全账见 [`run`] 头注；真实交互 boot = false → WaitFirst
     /// 短路 Done）。
@@ -357,6 +470,10 @@ struct LoopHost {
     feed_last_ns: Option<u64>,
     /// 带内帧让路之后再看的时刻（进泵的等待帽，静下来准时醒；None = 没有让路的帧）。
     band_retry_ns: Option<u64>,
+    /// 轮 12 三片：SEMDISPATCH 哨兵重组缓冲（smoke 门内唯一可达——常态恒空
+    /// 零漂移；键盘事件两路收敛点 on_key 喂入）。
+    sem_disp_buf: [u8; 24],
+    sem_disp_len: usize,
 }
 
 /// 帧循环入口（W2 面——`hw` = wm 客户端端柄（wm/present 同端混流，ADR #61
@@ -396,6 +513,7 @@ pub fn run(
         hw,
         desktop,
         smoke,
+        prod_form,
         selftest,
         has_input: hi != 0,
         spawn_ok: 0,
@@ -445,6 +563,8 @@ pub fn run(
         ink_seeded: false,
         feed_last_ns: None,
         band_retry_ns: None,
+        sem_disp_buf: [0; 24],
+        sem_disp_len: 0,
     };
     // —— 开机事件环（契约 §6.1 第 27 行「LAUNCH_ROUTE | 路由与表订阅完成」）：
     //    `launcher: route on` 已打（main）、表订阅（上方 `subscribe_table`——
@@ -529,6 +649,30 @@ impl SemSnapshot {
     fn entries(&self) -> usize {
         self.bytes / A11Y_REGION_LEN
     }
+}
+
+/// 语义全树回执（轮 12「客机全树在线 API」读树首片）：与 SEMFRAME/
+/// SEMTARGET **同一次 dump、同一份快照、同一呈现帧**——对快照全部有效
+/// 条目逐条打 `launcher: SEMTREE <i> <hex104>`（i=条目序号 0 起），末行打
+/// `launcher: SEMTREE end n=<entries>` 作帧界（宿主防与下一帧串接；n=
+/// bytes/A11Y_REGION_LEN 有效条目数）。条目量受 A11Y_MAX=40 钳制（正常
+/// 桌面 34 条），只在 smoke 门内打印——常态（无 GUI8.SMK 哨兵）本函数
+/// 不可达：零采样零打印，普通路径零额外动作。名与 SEMFRAME/SEMTARGET
+/// 互非子串。
+#[inline(never)]
+fn smoke_semantic_tree(snap: &SemSnapshot, presented: u64) {
+    let alphabet = b"0123456789abcdef";
+    for (i, record) in snap.wire[..snap.bytes].chunks_exact(A11Y_REGION_LEN).enumerate() {
+        let mut hex = [0; 2 * A11Y_REGION_LEN];
+        for (pair, byte) in hex.chunks_exact_mut(2).zip(record) {
+            pair[0] = alphabet[(byte >> 4) as usize];
+            pair[1] = alphabet[(byte & 15) as usize];
+        }
+        if let Ok(text) = core::str::from_utf8(&hex) {
+            elog!("launcher: SEMTREE {i} {text}");
+        }
+    }
+    elog!("launcher: SEMTREE end n={} p={presented}", snap.entries());
 }
 
 #[inline(never)]
@@ -937,10 +1081,13 @@ impl appshell::pump::HostHooks for LoopHost {
                 // （无哨兵）上面的门已短路，此处零额外动作。
                 if let Some(snap) = SemSnapshot::dump(ui) {
                     smoke_semantic_frame(&snap, presented);
-                    // 语义点击目标（#107）：Done 态样本 = 点击前末帧（click
-                    // ready 在同一迭代的 on_frame 才打——本回执之后、注入
-                    // 之前不再有采样）。
+                    // 轮 12 读树首片：Done 态样本（点击前末帧）全树回执——
+                    // 同一次 dump、同一份快照、同一呈现帧。
                     if matches!(self.st, Selftest::Done) {
+                        smoke_semantic_tree(&snap, presented);
+                        // 语义点击目标（#107）：Done 态样本 = 点击前末帧（click
+                        // ready 在同一迭代的 on_frame 才打——本回执之后、注入
+                        // 之前不再有采样）。
                         smoke_semantic_target(ui, &self.desktop, &snap, presented);
                     }
                 }
@@ -1237,7 +1384,20 @@ impl appshell::pump::HostHooks for LoopHost {
     /// wake 归 pump 键帧批后统一 wake（on_key continue 不 push_pointer，
     /// 该 wake 是键盘路径唯一起振面）——本覆写零 wake 笔零打印（翻页
     /// 非冒烟断言件，PAGE ok 是 swipe 自测标记）。
-    fn on_key(&mut self, ui: &mut UiMain, code: u8, _ts_ns: u64) {
+    fn on_key(&mut self, ui: &mut UiMain, code: u8, ts_ns: u64) {
+        // 轮 12 三片：SEMDISPATCH 哨兵重组（smoke 门内唯一可达——AI 代理经
+        // 正常输入链注入键序列，客机按 node_id 语义派发。常态短路零漂移；
+        // Inactive 交还正常键路，Partial/Complete 吞掉不进 keynav）。
+        if sem_dispatch_gate(self.smoke, self.prod_form) {
+            match sem_dispatch_scan(&mut self.sem_disp_buf, &mut self.sem_disp_len, code) {
+                SemDispatchScan::Complete(node_id) => {
+                    sem_dispatch(self, ui, node_id, ts_ns);
+                    return;
+                }
+                SemDispatchScan::Partial => return,
+                SemDispatchScan::Inactive => {}
+            }
+        }
         let Some(nav) = keynav::seq_step(&mut self.kseq, code) else {
             return; // 吞/续态（keynav 吞面纪律——表外/失序/基态字节全静默）
         };
