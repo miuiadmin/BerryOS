@@ -407,6 +407,11 @@ fn main() {
         }
         o.data
     } else {
+        // watch 裁掉 hexyl；只在自验探测结束、停驻前记录本进程的实际高水位。
+        // 生产形及 --no-selftest 已直进交互；普通档不编入此行。
+        #[cfg(feature = "watch-small")]
+        println!("bsh: WATCHHEAP peak={} dyn={}",
+            berry_libc::alloc::heap_peak_bytes(), berry_libc::alloc::dynamic_heap_bytes());
         eprintln!("bsh: selftest: hexyl not found");
         berry_libc::park();
     };
