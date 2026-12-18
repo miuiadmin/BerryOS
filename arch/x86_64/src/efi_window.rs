@@ -87,8 +87,9 @@ impl Window {
             Relaxed,
         );
         BASE.store(self.base, Relaxed);
-        // 横幅带 SGR + Latin 窄形样本：开机即证色彩/中文/拉丁链路。
-        for &byte in b"\x1b[1;36mBerryOS\x1b[0m x86 EFI console \x1b[1;33m\xe4\xb8\xad\xe6\x96\x87\xe6\x8e\xa7\xe5\x88\xb6\xe5\x8f\xb0\x1b[0m caf\xc3\xa9 na\xc3\xafve\n" {
+        // 横幅带 SGR + Latin 窄形样本：开机即证色彩/中文/拉丁链路（钉板见
+        // tools/smoke-berrydump-x86.py 的 BANNER_SEGMENTS——改横幅须同步重钉）。
+        for &byte in b"\x1b[1;36mBerryOS\x1b[0m x86 EFI console \x1b[1;33m\xe4\xb8\xad\xe6\x96\x87\xe6\x8e\xa7\xe5\x88\xb6\xe5\x8f\xb0\x1b[0m caf\xc3\xa9 na\xc3\xafve\n\n" {
             put(byte);
         }
     }

@@ -124,22 +124,24 @@ class ReceiptTest(unittest.TestCase):
             SMOKE["verify_window_pixels"](b"P6\n640 200\n255\n" + pixels, b"test123")
 
     def test_window_binds_pixels_to_this_challenge(self):
-        import re
-
-        font = Path(__file__).resolve().parents[1] / "user/berry-fbcon/src/font_data.rs"
-        glyphs = [bytes.fromhex(row.replace("0x", "").replace(",", ""))
-                  for row in re.findall(r"/\*[^\n]*?\*/ \[([^\]\n]+)\],", font.read_text())]
+        font = SMOKE["load_confont"]()
+        render = SMOKE["render_line_rows"]
+        segments = [
+            SMOKE["BANNER_SEGMENTS"],
+            [],
+            [(b"x86 entry registers and stack ok", SMOKE["DEFAULT_INK"])],
+            [(b"x86 sysv amd64 call ok", SMOKE["DEFAULT_INK"])],
+            [(b"x86 static TLS ok 32 80 8", SMOKE["DEFAULT_INK"])],
+            [(b"x86-probe> commands: echo help exit", SMOKE["DEFAULT_INK"])],
+            [(b"x86-probe> aabb1122", SMOKE["DEFAULT_INK"])],
+            [(b"x86-probe> unknown command", SMOKE["DEFAULT_INK"])],
+            [(b"x86-probe> bye", SMOKE["DEFAULT_INK"])],
+        ]
         pixels = bytearray(640 * 200 * 3)
-        lines = (b"BerryOS x86 EFI console", b"", b"x86 entry registers and stack ok", b"x86 sysv amd64 call ok",
-                 b"x86 static TLS ok 32 80 8", b"x86-probe> commands: echo help exit", b"x86-probe> aabb1122",
-                 b"x86-probe> unknown command", b"x86-probe> bye")
-        for line_number, line in enumerate(lines):
-            for column, char in enumerate(line):
-                for y, mask in enumerate(glyphs[char - 32]):
-                    for x in range(8):
-                        if mask & (128 >> x):
-                            offset = 3 * ((16 * line_number + y) * 640 + 8 * column + x)
-                            pixels[offset:offset + 3] = b"\xff\xff\xff"
+        for line_number, segs in enumerate(segments):
+            for y, row in enumerate(render(segs, font)):
+                offset = 3 * (16 * line_number + y) * 640
+                pixels[offset:offset + len(row)] = row
         ppm = b"P6\n640 200\n255\n" + pixels
         verify = SMOKE["verify_window_pixels"]
         verify(ppm, b"aabb1122")

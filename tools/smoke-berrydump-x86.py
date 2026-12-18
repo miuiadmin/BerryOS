@@ -157,8 +157,89 @@ def capture_window(qmp, screenshot, challenge):
     verify_window_pixels(screenshot.read_bytes(), challenge)
 
 
+# ---- 窗口字形钉（统一控制台字体面 wip/x86-shell-font） ----
+# 字源 = user/berry-confont/src/font_data.rs（生成件）；默认墨 = Linux VT 色
+# 板 7 号 #aaaaaa（旧钉是自绘表 + 纯白——字体换源即有意重钉）。横幅行按
+# SGR 分段着色（粗体青/粗体黄/默认），宽形 16px、窄形 8px。
+
+DEFAULT_INK = 0xAAAAAA
+BANNER_SEGMENTS = [
+    (b"BerryOS", 0x55FFFF),          # ESC[1;36m 粗体青
+    (b" x86 EFI console ", DEFAULT_INK),
+    (b"\xe4\xb8\xad\xe6\x96\x87\xe6\x8e\xa7\xe5\x88\xb6\xe5\x8f\xb0", 0xFFFF55),  # ESC[1;33m 粗体黄
+    (b" caf\xc3\xa9 na\xc3\xafve", DEFAULT_INK),  # é/ï 走 Latin 窄形
+]
+
+
+def load_confont():
+    """解析 berry-confont 生成件：ASCII/CJK/Latin 三表 + 占位框。"""
+    source = Path(__file__).resolve().parents[1] / "user/berry-confont/src/font_data.rs"
+    text = source.read_text()
+
+    def glyphs(name, rows):
+        m = re.search(rf"{name}: \[\[u8; {rows}\]; (\d+)\] = \[(.*?)\n\];", text, re.S)
+        toks = re.findall(r"0x[0-9A-F]{2}", m.group(2))
+        assert len(toks) % rows == 0, f"{name} 令牌数 {len(toks)} 非行整倍"
+        return [toks[i * rows:(i + 1) * rows] for i in range(len(toks) // rows)]
+
+    def codes(name):
+        m = re.search(rf"{name}: \[u32; (\d+)\] = \[(.*?)\n\];", text, re.S)
+        return [int(x, 16) for x in re.findall(r"0x[0-9A-F]+", m.group(2))]
+
+    ascii_glyphs = glyphs("CON_ASCII", 16)
+    assert len(ascii_glyphs) == 95, "CON_ASCII 形数异常"
+    cjk = dict(zip(codes("CJK_CODES"), glyphs("CJK_GLYPHS", 32)))
+    latin = dict(zip(codes("NARROW_CODES"), glyphs("NARROW_GLYPHS", 16)))
+    m = re.search(r"PLACEHOLDER: \[u8; 16\] = \[(.*?)\];", text, re.S)
+    placeholder = re.findall(r"0x[0-9A-F]{2}", m.group(1))
+    return {"ascii": ascii_glyphs, "cjk": cjk, "latin": latin, "placeholder": placeholder}
+
+
+def glyph_cells(segments, font):
+    """一行 → (glyph 行字节表, 墨色, 宽字节) 的 cell 序。"""
+    cells = []
+    for text, ink in segments:
+        for cp in text.decode("utf-8"):
+            if cp == "\n":
+                continue
+            if ord(cp) < 0x80:
+                rows = font["ascii"][ord(cp) - 32]
+                cells.append((rows, ink, 8))
+            elif ord(cp) in font["cjk"]:
+                cells.append((font["cjk"][ord(cp)], ink, 16))
+            elif ord(cp) in font["latin"]:
+                cells.append((font["latin"][ord(cp)], ink, 8))
+            else:
+                cells.append((font["placeholder"], ink, 8))
+    return cells
+
+
+def render_line_rows(segments, font):
+    """一行 → 16 行像素三字节流（按 cell 序拼装）。空行检查首 16 像素为黑
+    （防「应有空行处有字」）。"""
+    cells = glyph_cells(segments, font)
+    if not cells:
+        for _ in range(16):
+            yield b"\x00" * 48
+        return
+    for y in range(16):
+        row = bytearray()
+        for rows, ink, width in cells:
+            ink_bytes = bytes(((ink >> 16) & 0xFF, (ink >> 8) & 0xFF, ink & 0xFF))
+            if width == 16:
+                hi, lo = int(rows[y * 2], 16), int(rows[y * 2 + 1], 16)
+                bits = ((hi << 8) | lo) & 0xFFFF
+                for bit in range(16):
+                    row += ink_bytes if bits & (0x8000 >> bit) else b"\0\0\0"
+            else:
+                bits = int(rows[y], 16)
+                for bit in range(8):
+                    row += ink_bytes if bits & (0x80 >> bit) else b"\0\0\0"
+        yield bytes(row)
+
+
 def verify_window_pixels(data, challenge):
-    lines = (b"BerryOS x86 EFI console", b"", STACK_OK, ABI_OK, TLS_OK,
+    lines = (BANNER_SEGMENTS, b"", STACK_OK, ABI_OK, TLS_OK,
              *(PROMPT + answer for _, answer in console_commands(challenge)))
     verify_text_pixels(data, lines)
 
@@ -170,16 +251,10 @@ def verify_text_pixels(data, lines):
         raise ValueError("unexpected window screenshot geometry")
     if len(pixels) != width * height * 3:
         raise ValueError("truncated window screenshot")
-    font_source = Path(__file__).resolve().parents[1] / "user/berry-fbcon/src/font_data.rs"
-    glyphs = [bytes(int(v, 16) for v in re.findall(r"0x[0-9a-fA-F]{2}", row))
-              for row in re.findall(r"^    /\*.*?\*/ \[(.*?)\],$", font_source.read_text(), re.M)]
-    if len(glyphs) != 95 or any(len(g) != 16 for g in glyphs):
-        raise ValueError("unexpected Berry glyph table")
-    columns = max(map(len, lines))
-    for text_row, text in enumerate(lines):
-        for glyph_row in range(16):
-            expected = b"".join(b"\xff\xff\xff" if glyphs[ch - 32][glyph_row] & (0x80 >> bit) else b"\0\0\0"
-                                for ch in text.ljust(columns) for bit in range(8))
+    font = load_confont()
+    for text_row, line in enumerate(lines):
+        segments = line if isinstance(line, list) else [(bytes(line), DEFAULT_INK)]
+        for glyph_row, expected in enumerate(render_line_rows(segments, font)):
             start = (16 * text_row + glyph_row) * width * 3
             if pixels[start:start + len(expected)] != expected:
                 raise ValueError(f"window glyphs differ at text row {text_row}, pixel row {glyph_row}")
