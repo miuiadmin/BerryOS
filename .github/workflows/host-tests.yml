@@ -75,6 +75,8 @@ jobs:
           python3 -B tools/test-desktop-steady-boundary.py
           python3 -B tools/test-bui-load-swap.py --self-test
           python3 -B tools/test-bui-load-swap.py
+          python3 -B tools/test-bui-runtime-swap.py --self-test
+          python3 -B tools/test-bui-runtime-swap.py
           python3 -B tools/sdk_facade_ledger.py --check
           python3 -B tools/sdk_facade_ledger.py --selftest
 
