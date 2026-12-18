@@ -2575,6 +2575,11 @@ test-host: check-contributor-links
     python3 tools/smoke-frame-link.py --self-test
     python3 tools/selftest_guard.py --selftest
     python3 tools/selftest_guard.py
+    # 轮 06 watch 壳契约 v2（2026-12-18）：v1 自证式断言根治——电源/堆档
+    # 绑真实源 + 14 变异矩阵。接线本处（selftest_guard 零豁免）；真实回执
+    # 另由 host-tests.yml 镜像来源记录步直跑（纯静态 <1s，双跑幂等）。
+    python3 tools/test-watch-shell.py --self-test
+    python3 tools/test-watch-shell.py
     # 工程纪律刀阶段 2 接线：判据单源与新鲜度三门自检——markers（canon
     # 互非子串 + 哨兵↔消费者 1:1 映射）、image-fresh（manifest 对拍、镜像内容
     # 对账与生产盘形坏样本、经 run_check 两条入口的接线腿）、floor-check

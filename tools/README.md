@@ -2,7 +2,7 @@
 
 ### watch 壳静态契约
 
-`python3 -B tools/test-watch-shell.py` 不构建镜像，核对 watch 变体的正选锚点与 `bsh` 生产入口：watch 保留 `bin/bsh` 和轻图形链，排除 `bin/berry-launcher`、`app/*.bap` 与回落大字库；`bsh` 必须支持 `--no-selftest`、`BERRY_PROD_FORM` 和 stdin 句柄守卫。脚本同时输出 `berry.watch-shell-contract.v1` 的静态预算/电源约束：shell=bsh、heap≤1MiB、NORMAL/DIM/AOD/OFF、AOD≤1Hz、OFF=0Hz、off_polling=false。该契约证明装配与入口设计，不证明 cpio、真实手表硬件、功耗或运行期唤醒。
+`python3 -B tools/test-watch-shell.py` 不构建镜像，核对 watch 变体的正选锚点与 `bsh` 生产入口：watch 保留 `bin/bsh` 和轻图形链，排除 `bin/berry-launcher`、`app/*.bap` 与回落大字库；`bsh` 必须支持 `--no-selftest`、`BERRY_PROD_FORM` 和 stdin 句柄守卫。回执 `berry.watch-shell-contract.v2`（2026-12-18 v2 审计修复：v1 的 heap/power 断言曾以脚本常量自证——漂移永不检出）——电源契约改绑真实源（guiproto `POWER_*` 常量值序、ltpo `software_ltpo_hz` 的 AOD→1/OFF→0 分支、OFF=0Hz ⇒ off_polling=false）；堆档改绑 bsh `Cargo.toml` 的 berry-libc feature 真实观察：当前 watch 共享手机档 bsh（heap-4m=4MiB），回执如实记 `heap_budget_gap=true`（规范 1MiB 需独立壳分档，非隐藏项；`--self-test` 的 strict 腿验证超档必红）。`--self-test` 变异矩阵 14 腿（锚点/入口/电源变异全拒 + 堆档真实观察），证明断言非自证式。该契约证明装配与入口设计及真实源绑定，不证明 cpio、真实手表硬件、功耗或运行期唤醒。
 
 ### 桌面装卸证据边界（#202）
 
