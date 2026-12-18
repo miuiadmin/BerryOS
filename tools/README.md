@@ -13,6 +13,13 @@
 轮 07 运行期首片：`python3 -B tools/smoke-desktop-rt.py --output out/desktop-rt`（先 `just build build-boot`，按脚本头注编译 `mkimage`）。`berry.desktop-rt.v1` 的 `runtime_chain=true` **仅限 `etc/desktop-rt` 非生产 EFI 自检窗**。TCG 实测：一次模型 install，初始四个 CHILD 在席且模型未置运行位时卸载被拒（`st=6`）；两轮停 launcher→wmd→inputd→guifbd、逆序重启，TERM 各 4 条。status 是模型与 CHILD 并集，停后 `assets=3` 保留；另验四进程未终止、服务启动输出、WM 订阅、FRAME_SOURCE 复用与监督帽未消耗。该相不代表稳态控制通道、首帧可用、在线换装或失败回退。
 该相不代表稳态控制通道、首帧可用、在线换装或失败回退。
 
+稳态真接线（2026-12-19）：`etc/desktop-steady` 哨兵门内 svcmgr 建持久 svcctl 通道（服务端入 static、稳态 wait_many 排 READABLE 位、每圈 `desktop_steady_serve` 消费一帧——复用 #230 自检窗四链启停动作体）；berryctl 新增 `desktop-steady` 驱动形态（收敛 3s 后 status→stop→start→status 四轮、轮间 2s）。`tools/smoke-desktop-steady.py`（`berry.desktop-steady.v2`，`steady_state: true` **仅限 etc/desktop-steady 哨兵门内**）——本机 TCG 环境阻断（fresh-vars 时序漂移致走查段不达 steady 面；rt 靴同形复现=既有环境面）以 CI 为判。常态（无哨兵）零新行零漂移（`test-desktop-steady-boundary.py` v2 六变异钉死：哨兵门摘除/wait 位摘除/每圈消费摘除/短路摘除/arm 调用摘除/对拍摘除全红）。
+
+轮 08 受控重启（2026-12-19）：`python3 -B tools/smoke-svcctl-reload.py --output out/svcctl-reload`（EFI 靴同 desktop-steady 形；本机 TCG 阻断即回执记 env_blocked、CI 为判）。`etc/svcctl-reload` 哨兵门内 svcmgr 建持久 svcctl 通道 + 稳态 wait 位，每圈 `svcctl_reload_serve` 消费一帧 `Restart{slot:"gui-wmd"}`：受控停（不烧监督死亡帽、非死亡面行）→ `wmd_respawn`（监督装配体）→ RestartState 状态机接真值（观测构造 ReadyDiag）→ Healthy 回 ST_OK。`berry.svcctl-reload.v1` 记事务链（stop→respawn→stranded→ok 按序，TCG 实靴 PASS）与事务后缺陷（活 GUI app 于 stranded wm 通道 D-abort——自愈证伪，客户端迁移后续片）。诚实边界：既有镜像的重启，非 RustStaticElf 换码本体、非 BUI 视图换代。`#233 稳态双 recv 丢首帧缺陷本片修正`（desktop_steady_serve 直喂分派面）。
+
+轮 08 域收口（2026-12-19，#234 D-abort 缺陷修复路线 A）：受控 wmd 重启事务扩为 **wmd 域重启**——`reload: domain` 分界后先有序停 wm 客户端域（活 app 全 park + DETACH、launcher 停 + DETACH——wmd 存活时发），再 wmd 停启（`wmd_respawn(stranded=false)`——域内零孤儿端点）+ `launcher_respawn`（新端点重连）。稳定性窗（--stability 秒，默认 12s TCG）事务后零 `=== EXCEPTION`/零 `wmd died` = #234 缺陷关闭的验收面；`wmd stranded cli` 行必须缺席。TCG 实靴 PASS（事务链 domain→stop→respawn→ok、launcher 重装新端点、窗内零缺陷；本轮靴事务时 app 表空——park 腿结构性在位但未被活件行使，如实记回执 apps_note）。活 app 不自动恢复（桌面重装非无缝）；活客户端**迁移**（不杀换端点）= 路线 B 后续片。
+
+
 稳态通道阻断证据（2026-12-19 裁定）：`python3 -B tools/test-desktop-steady-boundary.py` 机器钉死「desktop serve 仅 boot 自检窗可达、稳态 `supervise()` 的 wait_many 集零 desktop 端点」。接稳态需新增持久 svcctl gift + wait_many 预算 + 生命周期交接，裁定为后续片；`--self-test` 四变异（serve 泄漏/状态泄漏/端点注入/对拍摘除）全拒。`test-desktop-boundary.py` 的 `reject_claims` 同步拒收任何把稳态面写成已就绪/已完成/已验证的宣称（含 steady_state 字面真值与稳态 serve 措辞）。
 
 ### 文档审计三面（docs-audit）

@@ -651,6 +651,12 @@ fn post_boot_checks(console: Handle) {
         // G4 X-5：同形帧、现役 musl 多段族版（hexyl/grep 双件两胎）——`x5.on`
         // 门（bench E2 臂 rootfs 专递；多段 k 表逐窗分解新路的首个现役差分面）。
         x5_foot(console);
+        // 轮 07 续片：稳态常驻 desktop 入口装配（etc/desktop-steady 哨兵门）。
+        // 放在自检末尾：此刻四链/监督面全部在位，驱动子进程 spawn 后即进入
+        // supervise 稳态期由 loop 服务其帧。
+        desktop_steady_arm(console);
+        // 轮 08 续片：受控重启入口装配（etc/svcctl-reload 哨兵门——同形）。
+        svcctl_reload_arm(console);
     }
 }
 
@@ -722,6 +728,10 @@ fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) 
                 break;
             }
         }
+        // 轮 07 续片：稳态 desktop 帧/stdout/驱动子清场（无哨兵时零开销短路）。
+        desktop_steady_serve(console);
+        // 轮 08 续片：稳态 reload 帧/stdout/驱动子清场（同形；无哨兵零开销）。
+        svcctl_reload_serve(console);
         launcher_supervise(console);
         // I2：wmd 监督探活（poll 形同上——死亡面一次重启帽内重拉）。
         wmd_supervise(console);
@@ -796,6 +806,20 @@ fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) 
         let mut n = 0usize;
         if svc != 0 {
             hs[n] = svc;
+            sigs[n] = SIGNAL_READABLE;
+            n += 1;
+        }
+        // 轮 07 续片：稳态 desktop 通道（etc/desktop-steady 哨兵门内才非 0）。
+        let dsteady = DESKTOP_STEADY_SVC.load(Ordering::Relaxed) as Handle;
+        if dsteady != 0 {
+            hs[n] = dsteady;
+            sigs[n] = SIGNAL_READABLE;
+            n += 1;
+        }
+        // 轮 08 续片：受控重启通道（etc/svcctl-reload 哨兵门内才非 0）。
+        let rload = SVCCTL_RELOAD_SVC.load(Ordering::Relaxed) as Handle;
+        if rload != 0 {
+            hs[n] = rload;
             sigs[n] = SIGNAL_READABLE;
             n += 1;
         }
@@ -4126,6 +4150,15 @@ fn desktop_serve_frame(q_a: Handle, console: Handle) -> bool {
             return false;
         }
     };
+    desktop_serve_req(req, q_a, console)
+}
+
+/// 已读出请求的分派面（recv 归调用方——`desktop_serve_frame` 自带收帧等
+/// 待，稳态面 `desktop_steady_serve` 的探测 recv 已把帧弹出，**必须**直
+/// 接喂本函数：再走 serve_frame 的收帧循环会等下一帧而把当前请求静默丢
+/// 失（recv 弹帧即消费——内核 ABI §8.3；#233 探测-再服务的双 recv 丢首
+/// 帧缺陷在本片修正）。
+fn desktop_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handle) -> bool {
     // 仅允许非生产、自检窗的专用查询对。先答 accepted，最终结果只认后续 status。
     if matches!(req, Some(svcctl::SvcCtlReq::Start { slot: b"desktop" } | svcctl::SvcCtlReq::Stop { slot: b"desktop" })) {
         let start = matches!(req, Some(svcctl::SvcCtlReq::Start { .. }));
@@ -4193,6 +4226,457 @@ fn desktop_serve_frame(q_a: Handle, console: Handle) -> bool {
         return false;
     }
     true
+}
+
+// ---- 轮 07 续片：稳态常驻 desktop 控制入口（etc/desktop-steady 哨兵门）----
+//
+// #230 落了 boot 自检窗四链启停；#231 钉了「稳态 wait_many 零 desktop 端
+// 点」的阻断。本片把阻断真实打通：**etc/desktop-steady 哨兵在卷时**，boot
+// 自检窗末尾创建**持久** channel_pair（服务端入 static，客户端端经
+// berryctl 稳态驱动子进程的 extra_gifts 递出）；稳态 supervise() 把服务端
+// 句柄排进 wait_many（READABLE——有帧即醒），readable 时消化一帧
+// desktop_serve_frame（复用 #230 动作体——Start/Stop 在稳态同样走真实四
+// 链启停）。常态（无哨兵）：通道不建、wait 位不排、零新行零漂移。
+//
+// strand 裁决（#231 已钉 v1 接受域）：稳态 stop 后旧端点 strand、客户端
+// 自愈——沿用既定文档表述。
+static DESKTOP_STEADY_SVC: AtomicU32 = AtomicU32::new(0);
+
+/// 驱动子进程句柄（一次性、无重启帽——死亡仅 reap 清场）。
+static mut DESKTOP_STEADY_CHILD: Option<ChildHandles> = None;
+/// 驱动子 stdout 汇聚端（渲染行转发面；EOF 后停挂）。
+static DESKTOP_STEADY_OUT: AtomicU32 = AtomicU32::new(0);
+
+/// boot 自检窗末尾的稳态入口装配：哨兵在卷才建（否则零动作返回）。
+/// 服务端句柄入 static（稳态 loop 排 wait 位消费）；驱动子进程在此 spawn
+/// （berryctl 稳态驱动：收敛等待 → status → stop → start → status——
+/// 它在 supervise 起来后发帧，由稳态 loop 服务，构成「boot 完成标记先于
+/// desktop 行」的稳态顺序判据）。失败 = eco loud（哨兵在而装配失败）。
+#[inline(never)]
+fn desktop_steady_arm(console: Handle) {
+    if cpio_find(H_ROOTFS, b"etc/desktop-steady").is_none() {
+        return; // 常态：通道不建、零新行零漂移。
+    }
+    let Some((off, len)) = cpio_find(H_ROOTFS, b"bin/berryctl") else {
+        eco_line(console, b"steady: no ctl");
+        return;
+    };
+    let (q_a, q_b) = channel_pair();
+    // 持久服务端先入位（稳态 loop 从 static 读——子进程退出不清理本端）。
+    if DESKTOP_STEADY_SVC.swap(q_a as u32, Ordering::Relaxed) != 0 {
+        trap(); // 装配面只跑一次；旧值非零 = 契约面破。
+    }
+    // 驱动子进程：argv=[desktop-steady]，gift=客户端端（退出即弃；服务端
+    // 持久不随子进程清理）。stdout 转发通道同 desktop_run_sub 拓扑（渲染
+    // 行落串口 = 冒烟取证面）。
+    let (out_s, out_c) = channel_pair();
+    let child = match spawn_rootfs_elf(
+        H_ROOTFS,
+        &SpawnSpec {
+            name: b"bin/berryctl",
+            data_off: off,
+            data_len: len,
+            stdout: out_c,
+            stack_pages: 16,
+            stdin_feed: Some(&[]),
+            stdin_handle: None,
+            args: &[b"desktop-steady"],
+            extra_gifts: &[q_b],
+            mmio_vmo: None,
+            mmio_va: 0,
+            intent: 0,
+            force_eager: false,
+            env: &[],
+            boot_role: false,
+        },
+    ) {
+        Ok(c) => c,
+        Err(()) => {
+            eco_line(console, b"steady: spawn");
+            return;
+        }
+    };
+    // 常驻子挂独立静态（不占监督槽位——驱动一次性、死亡无需重启；稳态
+    // loop 顺带 poll/reap 防僵尸）。
+    unsafe { DESKTOP_STEADY_CHILD = Some(child); }
+    // stdout 汇聚端挂静态供稳态 loop 机会性 drain（渲染行转发 console）。
+    if DESKTOP_STEADY_OUT.swap(out_s as u32, Ordering::Relaxed) != 0 {
+        trap();
+    }
+    eco_line(console, b"steady: armed");
+}
+
+/// 稳态 loop 每圈调用：① 通道可读时消化一帧（复用 desktop_serve_frame——
+/// Start/Stop 走 #230 动作体）；② 驱动子 stdout drain 转发；③ 驱动子死亡
+/// poll/reap 清场。全部动作无哨兵时为纯空转（句柄 0 短路）。运输面坏 =
+/// 通道退役零 panic——稳态保命（与 boot 窗「loud 失败」不同：稳态不因
+/// 一次性驱动的退出而打断四服务监督）。
+fn desktop_steady_serve(console: Handle) {
+    let q = DESKTOP_STEADY_SVC.load(Ordering::Relaxed) as Handle;
+    if q != 0 {
+        // 一帧消化（recv 0 = 有帧；-EAGAIN 静默短路——wait_many 下圈再醒）。
+        let mut msg = [0u8; 16];
+        let mut hh = [0 as Handle; 4];
+        let mut nb = msg.len();
+        let mut nh = hh.len();
+        if berry_channel_recv(q, msg.as_mut_ptr(), &mut nb, hh.as_mut_ptr(), &mut nh) == 0 {
+            for i in 0..nh {
+                let _ = berry_handle_close(hh[i]);
+            }
+            if nb > 0 {
+                // 探测 recv 已把帧弹出（recv 弹帧即消费）——直接喂分派面；
+                // 再走 serve_frame 收帧循环会等下一帧而丢当前请求。
+                let _ = desktop_serve_req(svcctl::parse_req(&msg[..nb]), q, console);
+            }
+        }
+    }
+    // 驱动子 stdout：机会性 drain（渲染行原样转发 console——冒烟取证面）。
+    let out = DESKTOP_STEADY_OUT.load(Ordering::Relaxed) as Handle;
+    if out != 0 {
+        let mut m = [0u8; 128];
+        let mut h = [0 as Handle; 4];
+        let mut nb = m.len();
+        let mut nh = h.len();
+        if berry_channel_recv(out, m.as_mut_ptr(), &mut nb, h.as_mut_ptr(), &mut nh) == 0 {
+            for i in 0..nh {
+                let _ = berry_handle_close(h[i]);
+            }
+            if nb > 0 {
+                // 渲染行原样转发 console（best-effort；冒烟取证面）。
+                let _ = send_retry(console, m.as_ptr(), nb);
+            }
+            if nb == 0 && nh == 0 {
+                // EOF：停挂汇聚端（句柄留给 reap 路径统一关）。
+                DESKTOP_STEADY_OUT.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+    // 驱动子死亡 poll（无帽——一次性驱动；reap 清场防僵尸）。
+    // SAFETY: 稳态 loop 单线程独占（DESKTOP_STEADY_CHILD）。
+    if let Some(child) = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_STEADY_CHILD) } {
+        let mut obs = 0u64;
+        match berry_object_wait_one(child.hp, SIGNAL_TERMINATED, 0, &mut obs) {
+            BERRY_ERR_AGAIN => {}
+            0 if obs & SIGNAL_TERMINATED != 0 => {
+                let Ok(_code) = child.reap() else { trap() };
+                unsafe { *core::ptr::addr_of_mut!(DESKTOP_STEADY_CHILD) = None; }
+                let out = DESKTOP_STEADY_OUT.swap(0, Ordering::Relaxed) as Handle;
+                if out != 0 && berry_handle_close(out) != 0 {
+                    trap();
+                }
+                eco_line(console, b"steady: done");
+            }
+            _ => trap(),
+        }
+    }
+}
+
+// ---- 轮 08 续片：svcmgr 受控重启真接线（etc/svcctl-reload 哨兵门）----
+//
+// 总纲轮 08「服务受控重启」链首片：SVCCTL 协议 / authorize_reload /
+// RestartState 健康状态机（#217/#220）此前只有 host 纯面，客机零消费。
+// 本片循 #233 稳态通道先例（持久 channel + 稳态 wait 位 + berryctl 驱动
+// 子进程）把 **Restart 帧真实接进稳态 serve**：单槽白名单 = gui-wmd（重
+// 启面小、监督装配体现役可复用）。受控重启 ≠ 死亡监督：
+//   · 停：park_terminate + reap + 清 WMD_CHILD + ps_exit——**不烧一次
+//     性重启帽**（帽归监督死亡面独占）、不打 "wmd died"（那是死亡面行）；
+//   · **域收口（#234 缺陷修复路线 A）**：受控 wmd 重启前先有序停 wm 客
+//     户端域——活 app 全 park（wmd 仍活 → 每表 DETACH 正常摘除 wmd 侧
+//     槽）+ launcher 停 + DETACH（#230 停序约束：DETACH 须在 wmd 存活时
+//     发）；重装后 wmd_respawn(**stranded=false**) + launcher_respawn——
+//     域内**零孤儿端点**（#234 实测的活 app stranded wm 通道 D-abort 面
+//     就此关闭；「客户端自愈」v1 接受域不再被依赖）。guifbd/inputd 不动
+//     （比 #230 四链细粒度：显示/输入栈保持）。
+//   · 状态机接真值：Request → AwaitingReady，重装后按 WMD_CHILD/
+//     LAUNCHER_CHILD/四源/空 app 表观测构造 ReadyDiag 喂 restart_step——
+//     Healthy 才回 ST_OK（观测即证据，不代表「服务已自证就绪」之外更多
+//     语义）。
+// 诚实边界：本片是**既有镜像的重启**（复用监督装配体），不是 RustStaticElf
+// 换码本体、不是 BUI 视图换代（总纲轮 08 另一链）；域收口 = app 短暂下线
+// 后桌面重装（非无缝——活 app 不自动恢复，launcher 拉新桌面）。活客户端
+// **迁移**（不杀 app 换端点）为路线 B 后续片。常态（无哨兵）：通道不建、
+// wait 位不排、零新行零漂移。
+static SVCCTL_RELOAD_SVC: AtomicU32 = AtomicU32::new(0);
+/// 驱动子进程句柄（一次性、无重启帽——死亡仅 reap 清场）。
+static mut SVCCTL_RELOAD_CHILD: Option<ChildHandles> = None;
+/// 驱动子 stdout 汇聚端（渲染行转发面；EOF 后停挂）。
+static SVCCTL_RELOAD_OUT: AtomicU32 = AtomicU32::new(0);
+// RestartState 状态机真值面（serve 域单线程独占——稳态 loop 内，与监督
+// 不交叠）。策略：attempts=3、tick=1（单事务同步收口；帽语义沿用 #220）。
+static mut RELOAD_STATE: svcctl::RestartState = svcctl::RestartState::Idle;
+static mut RELOAD_GEN: u32 = 0;
+static mut RELOAD_ATTEMPT: u8 = 0;
+static mut RELOAD_ELAPSED: u32 = 0;
+
+/// boot 自检窗末尾的 reload 入口装配：`etc/svcctl-reload` 哨兵在卷才建
+/// （否则零动作返回）。形态照抄 desktop_steady_arm：持久服务端入 static、
+/// berryctl 驱动子进程持客户端端（argv=[svcctl-reload]）、stdout 汇聚端
+/// 供稳态 loop 机会性 drain。失败 = eco loud。
+#[inline(never)]
+fn svcctl_reload_arm(console: Handle) {
+    if cpio_find(H_ROOTFS, b"etc/svcctl-reload").is_none() {
+        return; // 常态：通道不建、零新行零漂移。
+    }
+    let Some((off, len)) = cpio_find(H_ROOTFS, b"bin/berryctl") else {
+        eco_line(console, b"reload: no ctl");
+        return;
+    };
+    let (q_a, q_b) = channel_pair();
+    if SVCCTL_RELOAD_SVC.swap(q_a as u32, Ordering::Relaxed) != 0 {
+        trap(); // 装配面只跑一次；旧值非零 = 契约面破。
+    }
+    let (out_s, out_c) = channel_pair();
+    let child = match spawn_rootfs_elf(
+        H_ROOTFS,
+        &SpawnSpec {
+            name: b"bin/berryctl",
+            data_off: off,
+            data_len: len,
+            stdout: out_c,
+            stack_pages: 16,
+            stdin_feed: Some(&[]),
+            stdin_handle: None,
+            args: &[b"svcctl-reload"],
+            extra_gifts: &[q_b],
+            mmio_vmo: None,
+            mmio_va: 0,
+            intent: 0,
+            force_eager: false,
+            env: &[],
+            boot_role: false,
+        },
+    ) {
+        Ok(c) => c,
+        Err(()) => {
+            eco_line(console, b"reload: spawn");
+            return;
+        }
+    };
+    unsafe { SVCCTL_RELOAD_CHILD = Some(child); }
+    if SVCCTL_RELOAD_OUT.swap(out_s as u32, Ordering::Relaxed) != 0 {
+        trap();
+    }
+    eco_line(console, b"reload: armed");
+}
+
+/// 稳态 loop 每圈调用（desktop_steady_serve 同形三段）：① 通道可读时弹
+/// 一帧直喂分派（recv 弹帧即消费——#233 丢帧缺陷已在 desktop 侧修正，
+/// 本面生而正确）；② 驱动子 stdout drain 转发；③ 驱动子死亡 poll/reap。
+/// 无哨兵时纯空转（句柄 0 短路）。
+fn svcctl_reload_serve(console: Handle) {
+    let q = SVCCTL_RELOAD_SVC.load(Ordering::Relaxed) as Handle;
+    if q != 0 {
+        // Restart 帧恰长 4+7=11B（slot "gui-wmd"）；20B 缓冲容至槽名上限。
+        let mut msg = [0u8; 20];
+        let mut hh = [0 as Handle; 4];
+        let mut nb = msg.len();
+        let mut nh = hh.len();
+        if berry_channel_recv(q, msg.as_mut_ptr(), &mut nb, hh.as_mut_ptr(), &mut nh) == 0 {
+            for i in 0..nh {
+                let _ = berry_handle_close(hh[i]);
+            }
+            if nb > 0 {
+                let _ = svcctl_reload_serve_req(svcctl::parse_req(&msg[..nb]), q, console);
+            }
+        }
+    }
+    let out = SVCCTL_RELOAD_OUT.load(Ordering::Relaxed) as Handle;
+    if out != 0 {
+        let mut m = [0u8; 128];
+        let mut h = [0 as Handle; 4];
+        let mut nb = m.len();
+        let mut nh = h.len();
+        if berry_channel_recv(out, m.as_mut_ptr(), &mut nb, h.as_mut_ptr(), &mut nh) == 0 {
+            for i in 0..nh {
+                let _ = berry_handle_close(h[i]);
+            }
+            if nb > 0 {
+                let _ = send_retry(console, m.as_ptr(), nb);
+            }
+            if nb == 0 && nh == 0 {
+                SVCCTL_RELOAD_OUT.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+    // SAFETY: 稳态 loop 单线程独占（SVCCTL_RELOAD_CHILD）。
+    if let Some(child) = unsafe { &mut *core::ptr::addr_of_mut!(SVCCTL_RELOAD_CHILD) } {
+        let mut obs = 0u64;
+        match berry_object_wait_one(child.hp, SIGNAL_TERMINATED, 0, &mut obs) {
+            BERRY_ERR_AGAIN => {}
+            0 if obs & SIGNAL_TERMINATED != 0 => {
+                let Ok(_code) = child.reap() else { trap() };
+                unsafe { *core::ptr::addr_of_mut!(SVCCTL_RELOAD_CHILD) = None; }
+                let out = SVCCTL_RELOAD_OUT.swap(0, Ordering::Relaxed) as Handle;
+                if out != 0 && berry_handle_close(out) != 0 {
+                    trap();
+                }
+                eco_line(console, b"reload: done");
+            }
+            _ => trap(),
+        }
+    }
+}
+
+/// 已读出 Restart 帧的分派面：单槽白名单 gui-wmd。受控停（不烧帽、非死
+/// 亡面行）→ 重装（监督装配体）→ RestartState 状态机接真值（观测构造
+/// ReadyDiag）→ 1B 应答（ST_OK=Healthy；ST_BUSY=失败/耗尽；其余分型）。
+fn svcctl_reload_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handle) -> bool {
+    let Some(svcctl::SvcCtlReq::Restart { slot }) = req else {
+        return send_retry(q_a, [svcctl::ST_BAD].as_ptr(), 1);
+    };
+    // 门 1：仅 gui-wmd 白名单（其他槽 = 显式拒绝，不静默）。
+    if slot != b"gui-wmd" {
+        return send_retry(q_a, [svcctl::ST_DENIED].as_ptr(), 1);
+    }
+    // 门 2：生产形/gui-off 无 wmd 运行面。
+    if prod_form() || gui_off() {
+        return send_retry(q_a, [svcctl::ST_DENIED].as_ptr(), 1);
+    }
+    // 门 3：wmd 须在跑（受控重启的「停」面——无进程 = 状态机 Exited 面非本路）。
+    let Some(child) = (unsafe { &*core::ptr::addr_of!(WMD_CHILD) }).as_ref() else {
+        return send_retry(q_a, [svcctl::ST_IN_USE].as_ptr(), 1);
+    };
+    // 门 4：launcher 须在跑（域收口事务 = 完整桌面域：launcher 缺席 =
+    // 非本事务形，显式拒绝不静默）。
+    if (unsafe { (*core::ptr::addr_of!(LAUNCHER_CHILD)).is_none() }) {
+        return send_retry(q_a, [svcctl::ST_DENIED].as_ptr(), 1);
+    }
+    // 状态机开代（Request 只进 AwaitingReady——#220 加固后的连续代次面）。
+    // SAFETY: serve 域单线程独占（RELOAD_* 四元组）。
+    let (state, gen, attempt, elapsed) = unsafe {
+        (
+            &mut *core::ptr::addr_of_mut!(RELOAD_STATE),
+            &mut *core::ptr::addr_of_mut!(RELOAD_GEN),
+            &mut *core::ptr::addr_of_mut!(RELOAD_ATTEMPT),
+            &mut *core::ptr::addr_of_mut!(RELOAD_ELAPSED),
+        )
+    };
+    let policy = match svcctl::RestartPolicy::new(3, 1, 0) {
+        Some(p) => p,
+        None => trap(),
+    };
+    let next_gen = match gen.checked_add(1) {
+        Some(g) => g,
+        None => return send_retry(q_a, [svcctl::ST_BAD].as_ptr(), 1),
+    };
+    match svcctl::restart_step(state, gen, attempt, elapsed, svcctl::RestartEvent::Request { generation: next_gen }, policy) {
+        Ok(_) => {}
+        Err(svcctl::RestartError::Terminal) => return send_retry(q_a, [svcctl::ST_BUSY].as_ptr(), 1),
+        Err(_) => return send_retry(q_a, [svcctl::ST_BAD].as_ptr(), 1),
+    }
+    // ---- 域收口（路线 A）：先有序停 wm 客户端域，再 wmd 停启 ----
+    // 活 app 全 park（wmd 仍活 → 每表 DETACH 经自留 dup 正常摘除 wmd 侧
+    // 槽——app_reap_tail 死亡面同款收口）；launcher 停 + DETACH（同 #230
+    // 停序约束）。域内零孤儿端点 = #234 D-abort 根因面关闭。
+    eco_line(console, b"reload: domain");
+    // SAFETY: APP_CHILDREN 单线程独占（serve 域与稳态探活/插入不交叠——
+    // app_supervise 同纪律）。
+    {
+        let children: &mut [Option<AppSpawnTail>] = unsafe {
+            core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(APP_CHILDREN) as *mut Option<AppSpawnTail>,
+                APP_SPAWN_LIVE_MAX,
+            )
+        };
+        for slot in children.iter_mut() {
+            let t = match slot.take() {
+                Some(t) => t,
+                None => continue,
+            };
+            if !park_terminate(console, t.child.hp, b"reload app dead") {
+                return send_retry(q_a, [svcctl::ST_BAD].as_ptr(), 1);
+            }
+            // killed=true：预期态击杀（跳 EOF 收集；ps_exit 落账；DETACH/
+            // 输入通道/句柄全链收口 = app_reap_tail 契约面）。
+            let _ = app_reap_tail(console, t, true, false);
+        }
+    }
+    // launcher 停（DETACH 须在 wmd 存活时发——launcher_release 头注；
+    // #230 desktop_rt_stop idx-3 同序）。
+    {
+        // SAFETY: serve 域单线程独占（LAUNCHER_CHILD）。
+        let Some(lchild) = (unsafe { &*core::ptr::addr_of!(LAUNCHER_CHILD) }).as_ref()
+        else {
+            return send_retry(q_a, [svcctl::ST_BAD].as_ptr(), 1);
+        };
+        if !park_terminate(console, lchild.hp, b"reload lch dead") {
+            return send_retry(q_a, [svcctl::ST_BAD].as_ptr(), 1);
+        }
+        let code = match lchild.reap() {
+            Ok(c) => c,
+            Err(()) => 1,
+        };
+        unsafe { LAUNCHER_CHILD = None; }
+        ps_exit(b"launcher", code);
+        launcher_release(console);
+    }
+    // 先打串口分界再 terminate（内核同步 TERM 先于异步 console 行——#230 实测教训）。
+    eco_line(console, b"reload: wmd stop");
+    // 受控停：terminate + reap + 清槽 + 账本收口。**不碰 WMD_RESTARTED**
+    // （帽归监督死亡面独占）、不打 "wmd died"（那是死亡面行——冒烟以行
+    // 区分两路）。
+    if !park_terminate(console, child.hp, b"reload already dead") {
+        return send_retry(q_a, [svcctl::ST_BAD].as_ptr(), 1);
+    }
+    let code = match child.reap() {
+        Ok(c) => c,
+        Err(()) => 1,
+    };
+    // SAFETY: serve 域单线程独占（WMD_CHILD）。
+    unsafe { WMD_CHILD = None; }
+    ps_exit(b"gui-wmd", code);
+    // 重装：监督死亡面同一装配体——**stranded=false**（域收口后无孤儿端
+    // 点：客户端已先停，#234 的 v1 接受域面不再触发）。
+    wmd_respawn(console, false);
+    // launcher 重装（新端点重连新 wmd——launcher_respawn = launcher_
+    // assemble 同一装配体；fs dup 门沿用既有形）。
+    launcher_respawn(console);
+    // 状态机接真值：观测构造 ReadyDiag（WMD_CHILD + LAUNCHER_CHILD 在位
+    // + 四源仍在 + app 表空 = Ready；否则失败槽 gui-wmd / Unready）——
+    // 观测是证据，Healthy 只证明「域重装后进程在位、源端仍在、客户端域
+    // 清空」，不代更多语义（#217 口径）。
+    let diag = {
+        let apps_empty = {
+            // SAFETY: APP_CHILDREN 单线程独占（同上域收口纪律）。
+            let children: &[Option<AppSpawnTail>] = unsafe {
+                core::slice::from_raw_parts(
+                    core::ptr::addr_of!(APP_CHILDREN) as *const Option<AppSpawnTail>,
+                    APP_SPAWN_LIVE_MAX,
+                )
+            };
+            children.iter().all(|slot| slot.is_none())
+        };
+        let live = (unsafe { (*core::ptr::addr_of!(WMD_CHILD)).is_some() })
+            && (unsafe { (*core::ptr::addr_of!(LAUNCHER_CHILD)).is_some() })
+            && apps_empty
+            && WMD_WM_SRV_SRC.load(Ordering::Relaxed) != 0
+            && WMD_PUSH_SRV_SRC.load(Ordering::Relaxed) != 0
+            && WMD_PRESENT_SRC.load(Ordering::Relaxed) != 0
+            && WMD_HDI_SRC.load(Ordering::Relaxed) != 0;
+        if live {
+            svcctl::ReadyDiag::new(svcctl::ProductReadyState::Ready, 0, 0, b"")
+        } else {
+            svcctl::ReadyDiag::new(svcctl::ProductReadyState::Unready, 0, 0, b"gui-wmd")
+        }
+    };
+    let Some(diag) = diag else { trap() };
+    let verdict = match svcctl::restart_step(state, gen, attempt, elapsed, svcctl::RestartEvent::Ready { generation: *gen, diag }, policy) {
+        Ok(svcctl::RestartState::Healthy) => {
+            // 域收口成功分界（launcher 重装在位 + 域内零孤儿）。
+            eco_line(console, b"reload: wmd ok");
+            svcctl::ST_OK
+        }
+        Ok(_) => {
+            eco_line(console, b"reload: wmd f");
+            svcctl::ST_BUSY
+        }
+        Err(svcctl::RestartError::Terminal) => {
+            eco_line(console, b"reload: wmd cap");
+            svcctl::ST_BUSY
+        }
+        Err(_) => return send_retry(q_a, [svcctl::ST_BAD].as_ptr(), 1),
+    };
+    send_retry(q_a, [verdict].as_ptr(), 1)
 }
 
 /// berryctl desktop 单子命令一轮（bc_run_sub 同拓扑）：spawn（argv=
