@@ -58,7 +58,10 @@ use berry_manifest::{BAP_MAX, MANIFEST_MAX};
 
 // ---- 共通纯面（argv 解析 + 关键域派生 + 验签链——host 单测同源盖） ----
 
-/// argv 定宽 hex8 解析（svcmgr `p3_sig_guard` 产侧镜像——双侧同改）。
+/// argv 定宽 hex8 解析（svcmgr `sigproto::hex8_encode` 产侧镜像——双侧
+/// 金向量钉板：本文件 `tests::WIRE_GOLDEN` 与 svcmgr `sigproto` 的 GOLDEN
+/// 同表，unilateral 编码漂移在改侧即红）。wire = 8 个小写 hex（32 位
+/// 偏移、最高位在前）；len≠8/大写/非 hex 一律拒。
 fn hex8(s: &[u8]) -> Option<u64> {
     if s.len() != 8 {
         return None;
@@ -494,6 +497,39 @@ mod tests {
             *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
         }
         out
+    }
+
+    // ---- 协议锁：wire 金向量（与 svcmgr::sigproto GOLDEN 同表——双侧同改；
+    //  unilateral 编码漂移在本侧即红） ----
+
+    /// wire 金向量：消费侧（截断形态的高 32 位消费侧永不收到——值域钳
+    /// 0xffffffff 内）。产侧表含 (0x1_0000_0002, "00000002") 截断腿。
+    const WIRE_GOLDEN: &[(u64, &[u8; 8])] = &[
+        (0x0000_0000, b"00000000"),
+        (0x0000_0001, b"00000001"),
+        (0x0000_000a, b"0000000a"),
+        (0x0000_00ff, b"000000ff"),
+        (0x1234_5678, b"12345678"),
+        (0xdead_beef, b"deadbeef"),
+        (0xffff_ffff, b"ffffffff"),
+        (0x0000_0002, b"00000002"),
+    ];
+
+    #[test]
+    fn wire_hex8_golden_decode() {
+        for (v, s) in WIRE_GOLDEN {
+            assert_eq!(hex8(s.as_slice()), Some(*v), "decode {s:?}");
+        }
+    }
+
+    #[test]
+    fn wire_hex8_rejects_non_canonical() {
+        assert_eq!(hex8(b""), None);
+        assert_eq!(hex8(b"1234567"), None); // 短
+        assert_eq!(hex8(b"123456789"), None); // 长
+        assert_eq!(hex8(b"DEADBEEF"), None); // 大写拒（产侧恒小写）
+        assert_eq!(hex8(b"1234567g"), None); // 非 hex
+        assert_eq!(hex8(b"deadbee "), None); // 空格混入
     }
 
     // ---- argv 解析 ----
