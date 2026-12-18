@@ -4380,14 +4380,22 @@ fn desktop_steady_serve(console: Handle) {
 // 启面小、监督装配体现役可复用）。受控重启 ≠ 死亡监督：
 //   · 停：park_terminate + reap + 清 WMD_CHILD + ps_exit——**不烧一次
 //     性重启帽**（帽归监督死亡面独占）、不打 "wmd died"（那是死亡面行）；
-//   · 起：wmd_respawn(stranded=true)——与监督死亡面同一装配体，旧 per-app
-//     通道 strand = v1 接受域（#231 钉板、客户端自愈）；
-//   · 状态机接真值：Request → AwaitingReady，重装后按 WMD_CHILD/四源观
-//     测构造 ReadyDiag 喂 restart_step——Healthy 才回 ST_OK（观测即证据，
-//     不代表「服务已自证就绪」之外更多语义）。
+//   · **域收口（#234 缺陷修复路线 A）**：受控 wmd 重启前先有序停 wm 客
+//     户端域——活 app 全 park（wmd 仍活 → 每表 DETACH 正常摘除 wmd 侧
+//     槽）+ launcher 停 + DETACH（#230 停序约束：DETACH 须在 wmd 存活时
+//     发）；重装后 wmd_respawn(**stranded=false**) + launcher_respawn——
+//     域内**零孤儿端点**（#234 实测的活 app stranded wm 通道 D-abort 面
+//     就此关闭；「客户端自愈」v1 接受域不再被依赖）。guifbd/inputd 不动
+//     （比 #230 四链细粒度：显示/输入栈保持）。
+//   · 状态机接真值：Request → AwaitingReady，重装后按 WMD_CHILD/
+//     LAUNCHER_CHILD/四源/空 app 表观测构造 ReadyDiag 喂 restart_step——
+//     Healthy 才回 ST_OK（观测即证据，不代表「服务已自证就绪」之外更多
+//     语义）。
 // 诚实边界：本片是**既有镜像的重启**（复用监督装配体），不是 RustStaticElf
-// 换码本体、不是 BUI 视图换代（总纲轮 08 另一链）。常态（无哨兵）：通道
-// 不建、wait 位不排、零新行零漂移。
+// 换码本体、不是 BUI 视图换代（总纲轮 08 另一链）；域收口 = app 短暂下线
+// 后桌面重装（非无缝——活 app 不自动恢复，launcher 拉新桌面）。活客户端
+// **迁移**（不杀 app 换端点）为路线 B 后续片。常态（无哨兵）：通道不建、
+// wait 位不排、零新行零漂移。
 static SVCCTL_RELOAD_SVC: AtomicU32 = AtomicU32::new(0);
 /// 驱动子进程句柄（一次性、无重启帽——死亡仅 reap 清场）。
 static mut SVCCTL_RELOAD_CHILD: Option<ChildHandles> = None;
@@ -4528,6 +4536,11 @@ fn svcctl_reload_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console:
     let Some(child) = (unsafe { &*core::ptr::addr_of!(WMD_CHILD) }).as_ref() else {
         return send_retry(q_a, [svcctl::ST_IN_USE].as_ptr(), 1);
     };
+    // 门 4：launcher 须在跑（域收口事务 = 完整桌面域：launcher 缺席 =
+    // 非本事务形，显式拒绝不静默）。
+    if (unsafe { (*core::ptr::addr_of!(LAUNCHER_CHILD)).is_none() }) {
+        return send_retry(q_a, [svcctl::ST_DENIED].as_ptr(), 1);
+    }
     // 状态机开代（Request 只进 AwaitingReady——#220 加固后的连续代次面）。
     // SAFETY: serve 域单线程独占（RELOAD_* 四元组）。
     let (state, gen, attempt, elapsed) = unsafe {
@@ -4551,6 +4564,52 @@ fn svcctl_reload_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console:
         Err(svcctl::RestartError::Terminal) => return send_retry(q_a, [svcctl::ST_BUSY].as_ptr(), 1),
         Err(_) => return send_retry(q_a, [svcctl::ST_BAD].as_ptr(), 1),
     }
+    // ---- 域收口（路线 A）：先有序停 wm 客户端域，再 wmd 停启 ----
+    // 活 app 全 park（wmd 仍活 → 每表 DETACH 经自留 dup 正常摘除 wmd 侧
+    // 槽——app_reap_tail 死亡面同款收口）；launcher 停 + DETACH（同 #230
+    // 停序约束）。域内零孤儿端点 = #234 D-abort 根因面关闭。
+    eco_line(console, b"reload: domain");
+    // SAFETY: APP_CHILDREN 单线程独占（serve 域与稳态探活/插入不交叠——
+    // app_supervise 同纪律）。
+    {
+        let children: &mut [Option<AppSpawnTail>] = unsafe {
+            core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(APP_CHILDREN) as *mut Option<AppSpawnTail>,
+                APP_SPAWN_LIVE_MAX,
+            )
+        };
+        for slot in children.iter_mut() {
+            let t = match slot.take() {
+                Some(t) => t,
+                None => continue,
+            };
+            if !park_terminate(console, t.child.hp, b"reload app dead") {
+                return send_retry(q_a, [svcctl::ST_BAD].as_ptr(), 1);
+            }
+            // killed=true：预期态击杀（跳 EOF 收集；ps_exit 落账；DETACH/
+            // 输入通道/句柄全链收口 = app_reap_tail 契约面）。
+            let _ = app_reap_tail(console, t, true, false);
+        }
+    }
+    // launcher 停（DETACH 须在 wmd 存活时发——launcher_release 头注；
+    // #230 desktop_rt_stop idx-3 同序）。
+    {
+        // SAFETY: serve 域单线程独占（LAUNCHER_CHILD）。
+        let Some(lchild) = (unsafe { &*core::ptr::addr_of!(LAUNCHER_CHILD) }).as_ref()
+        else {
+            return send_retry(q_a, [svcctl::ST_BAD].as_ptr(), 1);
+        };
+        if !park_terminate(console, lchild.hp, b"reload lch dead") {
+            return send_retry(q_a, [svcctl::ST_BAD].as_ptr(), 1);
+        }
+        let code = match lchild.reap() {
+            Ok(c) => c,
+            Err(()) => 1,
+        };
+        unsafe { LAUNCHER_CHILD = None; }
+        ps_exit(b"launcher", code);
+        launcher_release(console);
+    }
     // 先打串口分界再 terminate（内核同步 TERM 先于异步 console 行——#230 实测教训）。
     eco_line(console, b"reload: wmd stop");
     // 受控停：terminate + reap + 清槽 + 账本收口。**不碰 WMD_RESTARTED**
@@ -4566,13 +4625,30 @@ fn svcctl_reload_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console:
     // SAFETY: serve 域单线程独占（WMD_CHILD）。
     unsafe { WMD_CHILD = None; }
     ps_exit(b"gui-wmd", code);
-    // 重装：监督死亡面同一装配体（stranded=true = v1 接受域串口可见）。
-    wmd_respawn(console, true);
-    // 状态机接真值：观测构造 ReadyDiag（WMD_CHILD 在位 + 四源仍在 = Ready；
-    // 否则失败槽 gui-wmd / Unready）——观测是证据，Healthy 只证明「重装后
-    // 进程在位、源端仍在」，不代更多语义（#217 口径）。
+    // 重装：监督死亡面同一装配体——**stranded=false**（域收口后无孤儿端
+    // 点：客户端已先停，#234 的 v1 接受域面不再触发）。
+    wmd_respawn(console, false);
+    // launcher 重装（新端点重连新 wmd——launcher_respawn = launcher_
+    // assemble 同一装配体；fs dup 门沿用既有形）。
+    launcher_respawn(console);
+    // 状态机接真值：观测构造 ReadyDiag（WMD_CHILD + LAUNCHER_CHILD 在位
+    // + 四源仍在 + app 表空 = Ready；否则失败槽 gui-wmd / Unready）——
+    // 观测是证据，Healthy 只证明「域重装后进程在位、源端仍在、客户端域
+    // 清空」，不代更多语义（#217 口径）。
     let diag = {
+        let apps_empty = {
+            // SAFETY: APP_CHILDREN 单线程独占（同上域收口纪律）。
+            let children: &[Option<AppSpawnTail>] = unsafe {
+                core::slice::from_raw_parts(
+                    core::ptr::addr_of!(APP_CHILDREN) as *const Option<AppSpawnTail>,
+                    APP_SPAWN_LIVE_MAX,
+                )
+            };
+            children.iter().all(|slot| slot.is_none())
+        };
         let live = (unsafe { (*core::ptr::addr_of!(WMD_CHILD)).is_some() })
+            && (unsafe { (*core::ptr::addr_of!(LAUNCHER_CHILD)).is_some() })
+            && apps_empty
             && WMD_WM_SRV_SRC.load(Ordering::Relaxed) != 0
             && WMD_PUSH_SRV_SRC.load(Ordering::Relaxed) != 0
             && WMD_PRESENT_SRC.load(Ordering::Relaxed) != 0
@@ -4586,6 +4662,7 @@ fn svcctl_reload_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console:
     let Some(diag) = diag else { trap() };
     let verdict = match svcctl::restart_step(state, gen, attempt, elapsed, svcctl::RestartEvent::Ready { generation: *gen, diag }, policy) {
         Ok(svcctl::RestartState::Healthy) => {
+            // 域收口成功分界（launcher 重装在位 + 域内零孤儿）。
             eco_line(console, b"reload: wmd ok");
             svcctl::ST_OK
         }
