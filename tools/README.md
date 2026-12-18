@@ -13,3 +13,34 @@
 ### 文档审计三面（docs-audit）
 
 `python3 -B tools/docs-audit.py --check` 对 `docs/索引.md`、总纲 §4.1/§4.2 与全部文档头块做三面对账：定稿基准指纹（可机械推导 62 件钉板，其余 11 件摘要粒度不可推导如实记覆盖）、索引覆盖对账（漏录/幽灵登记双拒）、取代链三方一致（头块归族⇒索引归族；索引归族但头块 plain 仅 §4.2 淘汰账 56 件放行）。`--self-test` 为临时目录变异矩阵（删行/翻标签/摘头块标记/未登记/幽灵登记 5 腿全红）。纯只读 <1s，不构建。本轮落仓修复：BerryDesign-F3 与 BerrySession-P1 索引行由「现行」改「已被取代」，MIRROR.md 与 轮次实施记录.md 补录。
+
+### SDK L4 门面对账（sdk_facade_ledger）
+
+`python3 -B tools/sdk_facade_ledger.py --check` 把 `tools/sdk_api.toml` 的
+`berry_sdk::*` 条目与 `user/berry-sdk/src/lib.rs` 根级再导出做双向 100%
+对账（缺席=missing、多出=stale、模块漂移=红）：此前 L4 门面零台账（171
+项全是 `berry_ui::sdk::*`），而应用真依赖面就是 berry-sdk（mkapp 脚手架
+与 SDK 白名单所指）。L4 面全部 experimental、owner=berry-sdk、spec 钉
+`user/berry-sdk/README.md`——与 berry-ui 面共用账本、各按各的词表执法
+（`sdk_ledger.py --check` 同时校验双面防串面错账）。`--selftest` 3 腿
+（提取形三形+pub mod 不计/恰等对账/拒面族：owner/稳定性/模块/kind/重复/
+零条目）。
+
+### api1 稳定性分布（api1_manifest）
+
+`docs/api1-manifest.json` summary 新增 `sdk_stable/sdk_experimental/
+sdk_frozen/sdk_deprecated` 四计数——「冻结面为空」「实验面 95 项（65
+berry-ui shell + 30 berry-sdk L4）」从 grep 事实变成对账输出，任一条目
+改档位即 `--check` 红。selftest 第 7 腿断言分布重算与真仓分布自洽
+（四档之和 == sdk_items、frozen==0）。
+
+### 工具退役词零残留（gui_guard 新腿）
+
+`tools/` 在役面（.py/.sh/.toml，豁免 gui_guard.py 与 docs-audit.py 两个
+治理件自身）不得出现 berrydemo/uitest/berry-room/berry-nshfont——
+product-e2e.py / desktop-calib.py / make_desktop_disk.py 曾整族漏改
+（等待已物理删除件的标记，永不绿）：make_desktop_disk 布局夹具 app 名
+改 APPDEMO（对齐 layout_io canonical emit——真 bug 修复），两个 e2e 工具
+的现行发射点照实改（`app APPDEMO up` / `appdemo: first frame`），富控件
+导航族标记（page/switch/badge）现行客机无发射者，保测量点结构并头注声明
+待后继件。自检注入退役词必红。

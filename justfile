@@ -2648,6 +2648,10 @@ test-host: check-contributor-links
     # sdk_api 词表必跑。
     python3 tools/sdk_ledger.py --check
     python3 tools/sdk_ledger.py --selftest
+    # L4 门面第二面（sdk_facade_ledger 3 腿：提取形/恰等对账/拒面族）——
+    # berry_sdk::* 与 berry-ui 面共用 sdk_api.toml，各自独立双向对账。
+    python3 tools/sdk_facade_ledger.py --check
+    python3 tools/sdk_facade_ledger.py --selftest
     python3 tools/design_ledger.py --selftest
     # 多平台镜像导出件自检（VMware/VirtualBox/QEMU 磁盘格式 + VM 模板）：
     # 合成小盘端到端导出三格式，转回 raw 与源盘逐字节等（容器无损），

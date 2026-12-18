@@ -87,6 +87,24 @@
 - 命名：Berry Room 落点收至 berry-appwin/berry-sdk、BERRYDEMO 收至 APPDEMO、uitest 验收收至 gui8-smoke.py；历史引文留白名单；存量 ABI 不改名；新增面按命名规范审查。残留修一处：susface/Cargo.toml 字面 version 加例外注释或改 workspace 继承。
 - 版本：以根 Cargo.toml 为系统版本单源（现 0.2.1-beta.12、API level 1）；里程碑升 minor、修复集升 patch、同线候选递增 beta.N、ABI 破坏独升 abi.toml level；扩 ver_inventory 对拍锁、uname、完整 banner 与生成 .berryver；正式发版走 §3 轮 11 闭环；发版前不得声称 1.0。
 
+### 实施记录：方向 7/8 台账与退役词治理（host-only）
+
+- **L4 门面零台账修复**：berry-sdk（应用真依赖面——mkapp 脚手架与 SDK
+  白名单所指）此前不在任何 API 台账（sdk_api.toml 171 项全为
+  berry_ui::sdk::*）。新增 `tools/sdk_facade_ledger.py`：`berry_sdk::*`
+  30 项（app 2/gui 12/metrics 4/storage 3/window 9）与 lib.rs 根级再导出
+  双向 100% 对账；与 berry-ui 面共用账本、各按各的词表/属主执法（owner
+  berry-sdk、全部 experimental、spec 钉 user/berry-sdk/README.md）。
+- **api1 稳定性分布机检化**：api1-manifest.json summary 增
+  stable/experimental/frozen/deprecated 四计数（现 106/95/0/0=201 项），
+  「冻结面为空」从 grep 事实变成对账输出；selftest 第 7 腿钉分布重算。
+- **工具退役词零残留**：gui_guard 新腿扫 tools/ 在役面（豁免两个治理件
+  自身）；修复 product-e2e.py / desktop-calib.py / make_desktop_disk.py
+  整族漏改——布局夹具 app 名 BERRYDEMO→APPDEMO（对齐 layout_io canonical
+  emit，真 bug）；现行发射点照实改（app APPDEMO up / appdemo: first
+  frame）；富控件导航族标记（page/switch/badge）现行客机无发射者，保
+  测量点结构、头注声明待后继件——工具未接 CI/justfile，不虚报可绿。
+
 ## §6 交付纪律（既有门禁不动）
 
 - 每轮：本地 `just check`（含 writable-globals/abi-check）→ PR → public-ci 三 job（ARM64/x86_64/supply-chain）+ host-tests 全绿 → 串行 squash 合入 main → 主线复核。
