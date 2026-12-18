@@ -67,21 +67,25 @@ def ensure_signed(sig: Path, bap: Path, pk: Path) -> Path:
         return sig
     import shutil
     bs = None
+    host = subprocess.check_output(['rustc', '-vV'], text=True, cwd=ROOT)
+    triple = next(line.split()[1] for line in host.splitlines() if line.startswith('host:'))
     for tdir in (ROOT / 'target-cargo', ROOT / 'tools/gensourceindex/cargo-target'):
         for prof in ('release', 'debug'):
-            cand = tdir / 'aarch64-apple-darwin' / prof / 'berry-sign'
+            cand = tdir / triple / prof / 'berry-sign'
             if cand.is_file():
                 bs = cand
                 break
         if bs:
             break
     if bs is None:
-        import subprocess as sp
-        env = dict(__import__('os').environ, CARGO_TARGET_DIR=str(ROOT / 'target-cargo'))
-        sp.run(['cargo', 'build', '--manifest-path', str(ROOT / 'user/Cargo.toml'), '-p',
-                'berry-crypto', '--bin', 'berry-sign', '--target', 'aarch64-apple-darwin'],
-               check=True, env=env, cwd=ROOT)
-        bs = ROOT / 'target-cargo/aarch64-apple-darwin/debug/berry-sign'
+        import os
+        host = subprocess.check_output(['rustc', '-vV'], text=True, cwd=ROOT)
+        triple = next(line.split()[1] for line in host.splitlines() if line.startswith('host:'))
+        env = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / 'target-cargo'))
+        subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'user/Cargo.toml'), '-p',
+                        'berry-crypto', '--bin', 'berry-sign', '--target', triple],
+                       check=True, env=env, cwd=ROOT)
+        bs = ROOT / 'target-cargo' / triple / 'debug' / 'berry-sign'
     keys = ROOT / 'tools/testkeys/dev'
     keys.mkdir(parents=True, exist_ok=True)
     sk, pkf = keys / 'dev.sk', keys / 'dev.pk'
@@ -116,9 +120,10 @@ def main() -> int:
         data = boot(kernel, image, log, args.timeout, re.escape(want) + rb'\n')
         n_ok = data.count(SIG_OK_MARK)
         n_bad = data.count(SIG_BAD_MARK)
-        # app 批不破（本靴形 = -kernel ktest 形 eco 链）：装载照旧的证明 =
-        # APPDEMO 的自验/deferral 行仍在（dev 档宽容装载——§1.3.2 表 dev
-        # 行）+ STD/ECO 自检链不破。
+        # 自检链不破（断言面）：STD/ECO ok 仍到。APPDEMO it/deferred 行
+        # 是 boot 截止窗内的时序性回执（可到可不到）——只作观察字段；
+        # 宽容装载语义由坏腿本身证明：sig bad 出现 = 守卫未拒载、批继续
+        # 走到验签点（§1.3.2 dev 行）。
         app_ok = data.count(b'eco: app APPDEMO it ')
         deferred = data.count(b'app APPDEMO gui deferred')
         std_ok = data.count(b'STD ok')
