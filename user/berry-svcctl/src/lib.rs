@@ -98,8 +98,9 @@ impl ReadyDiag {
         })
     }
 
+    /// 直接构造的诊断可能超长，仅返回数组内可读前缀；不替代 wire 校验。
     pub fn failed_slot_bytes(&self) -> &[u8] {
-        &self.failed_slot[..usize::from(self.failed_slot_len)]
+        &self.failed_slot[..usize::from(self.failed_slot_len).min(SLOT_NAME_MAX)]
     }
 }
 
@@ -161,7 +162,7 @@ pub enum RestartError {
 /// Booting/Unready 或目标失败槽均为 Failed。ReadyDiag 仍是观测，不是服务执行证明。
 pub fn restart_health(diag: &ReadyDiag, policy: RestartPolicy) -> Result<RestartHealth, RestartError> {
     if policy.max_attempts == 0 || policy.timeout_ticks == 0 { return Err(RestartError::InvalidPolicy); }
-    if !diag.failed_slot_bytes().is_empty() { return Ok(RestartHealth::Failed); }
+    if diag.failed_slot_len != 0 { return Ok(RestartHealth::Failed); }
     Ok(match diag.state {
         ProductReadyState::Ready if diag.degraded_mask & policy.required_degraded_mask == 0 => {
             if diag.degraded_mask == 0 { RestartHealth::Healthy } else { RestartHealth::Degraded }
@@ -188,16 +189,20 @@ pub fn restart_step(
         | RestartEvent::ResourceError { generation } => generation,
     };
     if ev_gen == 0 { return Err(RestartError::InvalidGeneration); }
-    if matches!(*state, RestartState::Exhausted) { return Err(RestartError::Terminal); }
-    if *generation != 0 && ev_gen < *generation { return Err(RestartError::StaleGeneration); }
-    if *generation != 0 && ev_gen > *generation && !matches!(*state, RestartState::Idle | RestartState::Failed | RestartState::Degraded | RestartState::Healthy) {
+    // 先核代次再处理终态/幂等：未来的观测不能被静默吞掉，只有 Request 可开下一代。
+    if ev_gen > *generation && (!matches!(event, RestartEvent::Request { .. })
+        || generation.checked_add(1) != Some(ev_gen)) {
         return Err(RestartError::OutOfOrder);
     }
+    if *state == RestartState::Exhausted { return Err(RestartError::Terminal); }
+    if ev_gen < *generation { return Err(RestartError::StaleGeneration); }
     match event {
         RestartEvent::Request { generation: g } => {
-            if g == *generation && matches!(*state, RestartState::AwaitingReady) { return Ok(*state); }
-            if g <= *generation { return Err(RestartError::StaleGeneration); }
-            if matches!(*state, RestartState::Exhausted) { return Err(RestartError::Terminal); }
+            if g == *generation {
+                return if *state == RestartState::AwaitingReady { Ok(*state) }
+                    else { Err(RestartError::StaleGeneration) };
+            }
+            if *state == RestartState::AwaitingReady { return Err(RestartError::OutOfOrder); }
             *generation = g;
             *attempt = attempt.saturating_add(1);
             *elapsed = 0;
@@ -787,13 +792,44 @@ mod tests {
 
     #[test]
     fn restart_state_machine_resource_error_and_old_generation() {
-        let p = RestartPolicy::new(3,5,0).unwrap();
-        let mut s=RestartState::Idle; let mut gen=0; let mut attempt=0; let mut elapsed=0;
-        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:7},p),Ok(RestartState::AwaitingReady));
-        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::ResourceError{generation:7},p),Ok(RestartState::Failed));
-        let d=ReadyDiag::new(ProductReadyState::Ready,0,0,b"").unwrap();
-        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Ready{generation:6,diag:d},p),Err(RestartError::StaleGeneration));
-        assert_eq!(restart_step(&mut s,&mut gen,&mut attempt,&mut elapsed,RestartEvent::Request{generation:8},p),Ok(RestartState::AwaitingReady));
+        use RestartEvent::*;
+        let p = RestartPolicy::new(3, 5, 0).unwrap();
+        let mut s = RestartState::Idle;
+        let (mut gen, mut attempt, mut elapsed) = (0, 0, 0);
+        let mut step = |event| {
+            let before = (s, gen, attempt, elapsed);
+            let result = restart_step(&mut s, &mut gen, &mut attempt, &mut elapsed, event, p);
+            if result.is_err() {
+                assert_eq!((s, gen, attempt, elapsed), before);
+            }
+            result
+        };
+        let diag = ReadyDiag::new(ProductReadyState::Ready, 0, 0, b"").unwrap();
+        let rejected = Err(RestartError::OutOfOrder);
+        assert_eq!(step(Request { generation: 2 }), rejected);
+        assert_eq!(step(Exited { generation: 1 }), rejected);
+        assert_eq!(step(Request { generation: 1 }), Ok(RestartState::AwaitingReady));
+        assert_eq!(step(Request { generation: 2 }), rejected);
+        assert_eq!(step(ResourceError { generation: 1 }), Ok(RestartState::Failed));
+        assert_eq!(step(ResourceError { generation: 2 }), rejected);
+        assert_eq!(step(Request { generation: 3 }), rejected);
+        assert_eq!(step(Request { generation: 2 }), Ok(RestartState::AwaitingReady));
+        assert_eq!(step(Ready { generation: 1, diag }), Err(RestartError::StaleGeneration));
+        assert_eq!(step(Ready { generation: 2, diag }), Ok(RestartState::Healthy));
+        assert_eq!(step(Tick { generation: 3, elapsed: 1 }), rejected);
+        assert_eq!(step(Ready { generation: 3, diag }), rejected);
+        assert_eq!((gen, attempt), (2, 2));
+    }
+
+    #[test]
+    fn oversized_public_failed_slot_is_unhealthy() {
+        let policy = RestartPolicy::new(2, 5, 0).unwrap();
+        let mut diag = ReadyDiag::new(ProductReadyState::Ready, 0, 0, b"").unwrap();
+        for len in [17, u8::MAX] {
+            diag.failed_slot_len = len;
+            assert_eq!(diag.failed_slot_bytes().len(), SLOT_NAME_MAX);
+            assert_eq!(restart_health(&diag, policy), Ok(RestartHealth::Failed));
+        }
     }
 
     #[test]
