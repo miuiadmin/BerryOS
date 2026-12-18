@@ -2604,6 +2604,12 @@ test-host: check-contributor-links
     # steady_state=true 宣称（对拍面 = test-desktop-boundary reject_claims）。
     python3 tools/test-desktop-steady-boundary.py --self-test
     python3 tools/test-desktop-steady-boundary.py
+
+    # 轮 08 BUI 装载换代首片（2026-12-19）：launcher 消费 berry-svcctl
+    # parse_bui_clock_override 单源（BUI.HOT 合法纯文本帧覆盖状态栏时钟
+    # 建树输入；坏帧保旧树）；6 变异契约锁；运行期热替换仍是后续片。
+    python3 tools/test-bui-load-swap.py --self-test
+    python3 tools/test-bui-load-swap.py
     # 轮 07 稳态真接线（2026-12-19）：smoke-desktop-steady 本机 TCG 环境阻断
     # （fresh-vars 时序漂移——rt 靴同形复现）——CI 判据面；host 契约在位。
     # 轮 08 受控重启真接线（2026-12-19）：smoke-svcctl-reload 同靴形同纪律

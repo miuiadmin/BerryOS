@@ -515,7 +515,21 @@ fn main() {
             );
         }
     }
-    let clock_text: &[u8] = if clock_len > 0 { &clock_buf[..clock_len] } else { appshell::scene::STATUS_CLOCK };
+    // BUI1 装载换代首片：坏帧静默保留现有时钟，合法纯文本节点覆盖建树输入。
+    let mut bui_clock_buf = [0u8; appshell::scene::STATUS_CLOCK_MAX];
+    let mut bui_clock_len = 0usize;
+    if let Some((buf, len)) = layout_io::load_bui_clock() {
+        bui_clock_buf = buf;
+        bui_clock_len = len;
+        println!("launcher: BUISWAP gen=1 ok");
+    }
+    let clock_text: &[u8] = if bui_clock_len > 0 {
+        &bui_clock_buf[..bui_clock_len]
+    } else if clock_len > 0 {
+        &clock_buf[..clock_len]
+    } else {
+        appshell::scene::STATUS_CLOCK
+    };
     // 桌面建树（几何全 GETINFO 动态——ui.viewport()；Err = 容量/文本域
     // 违例 → fail 收口：eprintln + park，监督重启归 svcmgr 域）。
     // —— 波3-件⑤c：设置真值首读（BOOT.JSN / SETTINGS.JSN——I/O 走
