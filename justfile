@@ -2590,6 +2590,11 @@ test-host: check-contributor-links
     # 另由 host-tests.yml 镜像来源记录步直跑（纯静态 <1s，双跑幂等）。
     python3 tools/test-watch-shell.py --self-test
     python3 tools/test-watch-shell.py
+    # 轮 01 遗留 P0 机检腿（2026-12-18）：docs-audit 三面（定稿基准指纹/
+    # 索引覆盖对账/取代链三方一致）——selftest_guard 零豁免接线；真仓回执
+    # 另由 host-tests.yml 镜像来源记录步直跑（纯只读 <1s）。
+    python3 tools/docs-audit.py --self-test
+    python3 tools/docs-audit.py --check
     # 工程纪律刀阶段 2 接线：判据单源与新鲜度三门自检——markers（canon
     # 互非子串 + 哨兵↔消费者 1:1 映射）、image-fresh（manifest 对拍、镜像内容
     # 对账与生产盘形坏样本、经 run_check 两条入口的接线腿）、floor-check
