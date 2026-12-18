@@ -23,9 +23,9 @@ def check(layout=None, main=None, svcctl=None):
     main = (MAIN.read_text(encoding='utf-8') if main is None else main)
     svcctl = (SVCCTL.read_text(encoding='utf-8') if svcctl is None else svcctl)
     # 客机键 + 单源消费 + 标记恰一处。
-    assert b'BUI.HOT' in layout.encode(), 'BUI.HOT key missing'
+    assert 'path: b"BUI.HOT\\0"' in layout, 'BUI.HOT exact key missing'
     assert 'use berry_svcctl::parse_bui_clock_override;' in layout, 'svcctl import missing'
-    assert 'berry_svcctl::parse_bui_clock_override(' in layout, 'svcctl call-site consumption missing'
+    assert 'parse_bui_clock_override(blob' in layout, 'svcctl call-site consumption missing'
     assert 'fn parse_bui_clock(' in layout and 'local_parse' not in layout, 'local reimplementation drift'
     assert 'berry-svcctl' in (ROOT / 'user/bins/berry-launcher/Cargo.toml').read_text(), 'dependency missing'
     assert main.count('launcher: BUISWAP gen=1 ok') == 1, 'BUISWAP marker must be exactly one'
@@ -34,7 +34,8 @@ def check(layout=None, main=None, svcctl=None):
     marker_at = main.index('launcher: BUISWAP gen=1 ok')
     assert marker_at < build_at, 'BUISWAP must be a load-time marker, not runtime loop'
     # svcctl 纯面在位（与 host 测试同源）。
-    assert 'pub fn parse_bui_clock_override' in svcctl, 'svcctl pure parser missing'
+    assert 'fn hidden_parser' not in svcctl
+    assert svcctl.count('pub fn parse_bui_clock_override(') == 1, 'svcctl pure parser missing'
     assert 'BUI_MAGIC' in svcctl, 'parser must pin the frozen BUI1 magic'
     return {'schema': 'berry.bui-load-swap.v1', 'route': 'load-time', 'runtime_swap': False,
             'consumer': 'berry-launcher', 'single_source': 'berry-svcctl'}

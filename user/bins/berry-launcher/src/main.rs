@@ -518,6 +518,9 @@ fn main() {
     // BUI1 装载换代首片：坏帧静默保留现有时钟，合法纯文本节点覆盖建树输入。
     let mut bui_clock_buf = [0u8; appshell::scene::STATUS_CLOCK_MAX];
     let mut bui_clock_len = 0usize;
+    // 运行期 BUI 帧预读入仓（fs 只在此装载相位发生；运行环哨兵触发
+    // 只消费 stash——gui_guard 帧环零 fs 纪律）。
+    layout_io::stash_bui_hot2();
     if let Some((buf, len)) = layout_io::load_bui_clock() {
         bui_clock_buf = buf;
         bui_clock_len = len;
