@@ -67,3 +67,4 @@ x86-guest-input = ["x86-guest-stdio", "berry-sys/x86-guest-input"]
 # （launcher）开 feature 提档 4MiB。堆本体静态数组（alloc.rs），
 # feature 只换常量——零运行期差异。
 heap-4m = []
+dynamic-heap-off = []

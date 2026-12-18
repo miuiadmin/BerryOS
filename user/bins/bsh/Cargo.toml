@@ -14,11 +14,9 @@ edition = "2021"
 license = "Apache-2.0"
 
 [features]
-# 普通壳保留大文件缓冲；watch 必须同时关闭默认特性，空标记不抵消 Cargo 特性合并。
 default = ["berry-libc/heap-4m"]
-watch-small = []
-# x86 换窗 spawn 派发：需同时启用 berry-sys/x86-guest-spawn（桩符号），
-# 由 tools/check-bsh-x86.sh --exec 统一开启。生产 ARM64 路径不受影响。
+watch-small = ["berry-libc/dynamic-heap-off"]
+# x86 换窗 spawn 派发：需同时启用 berry-sys/x86-guest-spawn（桩符号）。
 x86-guest-exec = []
 
 [workspace]
@@ -57,7 +55,7 @@ berry-guiproto = { path = "../../berry-guiproto" }
 # 客机面依赖（musl/linux 侧才在场——devmgr / berryctl 同款按靶门控）：berry-libc 的 crt0 与
 # 内联汇编在 macOS 宿主的测试构建里编不过，不门控的话整包连 lib 的宿主测试都建不起来。
 # 只 `src/main.rs` 用；宿主上 `cargo nextest run --lib` 只建 lib 纯面（见 src/lib.rs）。
-# 大文件刀（2026-12-03）：普通壳堆放到 4 MiB——内建 cat 的装载帽跟协议帽（1 MiB），整件缓冲
+# 大文件刀（2026-12-03）：堆放到 4 MiB——内建 cat 的装载帽跟协议帽（1 MiB），整件缓冲
 # 加扩容瞬时要 1.5 MiB 上下，1 MiB 的缺省堆装不下；堆是静态数组、按需调页，没碰到的页不占物理内存。
 [target.'cfg(target_env = "musl")'.dependencies]
 berry-libc = { path = "../../berry-libc" }
