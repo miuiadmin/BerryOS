@@ -15,6 +15,8 @@
 
 稳态真接线（2026-12-19）：`etc/desktop-steady` 哨兵门内 svcmgr 建持久 svcctl 通道（服务端入 static、稳态 wait_many 排 READABLE 位、每圈 `desktop_steady_serve` 消费一帧——复用 #230 自检窗四链启停动作体）；berryctl 新增 `desktop-steady` 驱动形态（收敛 3s 后 status→stop→start→status 四轮、轮间 2s）。`tools/smoke-desktop-steady.py`（`berry.desktop-steady.v2`，`steady_state: true` **仅限 etc/desktop-steady 哨兵门内**）——本机 TCG 环境阻断（fresh-vars 时序漂移致走查段不达 steady 面；rt 靴同形复现=既有环境面）以 CI 为判。常态（无哨兵）零新行零漂移（`test-desktop-steady-boundary.py` v2 六变异钉死：哨兵门摘除/wait 位摘除/每圈消费摘除/短路摘除/arm 调用摘除/对拍摘除全红）。
 
+轮 08 受控重启（2026-12-19）：`python3 -B tools/smoke-svcctl-reload.py --output out/svcctl-reload`（EFI 靴同 desktop-steady 形；本机 TCG 阻断即回执记 env_blocked、CI 为判）。`etc/svcctl-reload` 哨兵门内 svcmgr 建持久 svcctl 通道 + 稳态 wait 位，每圈 `svcctl_reload_serve` 消费一帧 `Restart{slot:"gui-wmd"}`：受控停（不烧监督死亡帽、非死亡面行）→ `wmd_respawn`（监督装配体）→ RestartState 状态机接真值（观测构造 ReadyDiag）→ Healthy 回 ST_OK。`berry.svcctl-reload.v1` 记事务链（stop→respawn→stranded→ok 按序，TCG 实靴 PASS）与事务后缺陷（活 GUI app 于 stranded wm 通道 D-abort——自愈证伪，客户端迁移后续片）。诚实边界：既有镜像的重启，非 RustStaticElf 换码本体、非 BUI 视图换代。`#233 稳态双 recv 丢首帧缺陷本片修正`（desktop_steady_serve 直喂分派面）。
+
 稳态通道阻断证据（2026-12-19 裁定）：`python3 -B tools/test-desktop-steady-boundary.py` 机器钉死「desktop serve 仅 boot 自检窗可达、稳态 `supervise()` 的 wait_many 集零 desktop 端点」。接稳态需新增持久 svcctl gift + wait_many 预算 + 生命周期交接，裁定为后续片；`--self-test` 四变异（serve 泄漏/状态泄漏/端点注入/对拍摘除）全拒。`test-desktop-boundary.py` 的 `reject_claims` 同步拒收任何把稳态面写成已就绪/已完成/已验证的宣称（含 steady_state 字面真值与稳态 serve 措辞）。
 
 ### 文档审计三面（docs-audit）

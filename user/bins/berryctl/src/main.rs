@@ -823,6 +823,79 @@ fn desktop_steady_cmd() {
     println!("berryctl: desktop-steady done");
 }
 
+/// 轮 08 续片：受控重启驱动（`svcctl-reload` 子命令——svcmgr 在
+/// `etc/svcctl-reload` 哨兵门内 spawn 本形态）。与 desktop-steady 同纪律：
+/// 先真睡收敛（等 supervise 稳态 loop 就位——boot 完成标记先于本进程发帧
+/// = 「稳态」判据），再发一帧 `Restart { slot: "gui-wmd" }`（svcctl 帧，
+/// gift2_h() 通道），收 1B 应答渲染。失败（exit≠0 路径）= stderr 一行 +
+/// exit 1；全绿打终行 `berryctl: svcctl-reload done`（冒烟终态标记）。
+/// bsh 手跑亦可（需 svcmgr 哨兵通道在位——常态无此 gift 即降级退出）。
+fn svcctl_reload_cmd() {
+    const RELOAD_SETTLE_NS: u64 = 3 * 1_000_000_000;
+    let _ = berry_sys::berry_thread_sleep(now() + RELOAD_SETTLE_NS);
+    let ch = gift2_h();
+    if ch == 0 {
+        eprintln!("berryctl: svcctl-reload: no gift channel");
+        exit(1);
+    }
+    let mut req = [0u8; 16];
+    let n = match svcctl::encode_req(&mut req, svcctl::SvcCtlReq::Restart { slot: b"gui-wmd" }) {
+        Some(n) => n,
+        None => {
+            eprintln!("berryctl: svcctl-reload: bad request frame");
+            exit(1);
+        }
+    };
+    // send 单趟 + BUSY 重试（desktop_cmd 同链）。
+    loop {
+        let s = berry_channel_send(ch, req.as_ptr(), n, core::ptr::null(), 0);
+        if s == 0 {
+            break;
+        }
+        if s != BERRY_ERR_BUSY {
+            eprintln!("berryctl: svcctl-reload: send err={s}");
+            exit(1);
+        }
+        let mut obs = 0u64;
+        if berry_object_wait_one(ch, SIGNAL_WRITABLE, now() + RPC_CAP_NS, &mut obs) != 0 {
+            eprintln!("berryctl: svcctl-reload: send wait");
+            exit(1);
+        }
+    }
+    // recv 等可读帽（1B 应答）。
+    let mut rep = [0u8; 8];
+    let mut hh = [0 as Handle; 4];
+    let mut nb = rep.len();
+    let mut nh = hh.len();
+    loop {
+        let r = berry_channel_recv(ch, rep.as_mut_ptr(), &mut nb, hh.as_mut_ptr(), &mut nh);
+        if r == 0 {
+            break;
+        }
+        if r != BERRY_ERR_AGAIN {
+            eprintln!("berryctl: svcctl-reload: recv err={r}");
+            exit(1);
+        }
+        let mut obs = 0u64;
+        if berry_object_wait_one(ch, SIGNAL_READABLE, now() + RPC_CAP_NS, &mut obs) != 0 {
+            eprintln!("berryctl: svcctl-reload: reply timeout");
+            exit(1);
+        }
+    }
+    for i in 0..nh {
+        let _ = berry_handle_close(hh[i]);
+    }
+    if nb != 1 {
+        eprintln!("berryctl: svcctl-reload: bad rep len={nb}");
+        exit(1);
+    }
+    println!("svcctl: reload gui-wmd st={}", rep[0]);
+    if rep[0] != svcctl::ST_OK {
+        exit(1);
+    }
+    println!("berryctl: svcctl-reload done");
+}
+
 fn desktop_cmd(action: &str) {
     let a = match action {
         "status" => svcctl::DESKTOP_ACTION_STATUS,
@@ -938,6 +1011,12 @@ fn main() {
     // spawn，收敛等待后四轮单帧往返；bsh 手跑亦可（需 gift 通道在位））。
     if sub == "desktop-steady" {
         desktop_steady_cmd();
+        exit(0);
+    }
+    // `svcctl-reload` 早分支（轮 08 续片——受控重启驱动形态：svcmgr 哨兵
+    // 门内 spawn，收敛等待后一帧 Restart 往返；bsh 手跑亦可（需通道在位））。
+    if sub == "svcctl-reload" {
+        svcctl_reload_cmd();
         exit(0);
     }
     if sub == "power" {

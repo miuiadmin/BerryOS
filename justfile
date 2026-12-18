@@ -2602,6 +2602,9 @@ test-host: check-contributor-links
     python3 tools/test-desktop-steady-boundary.py
     # 轮 07 稳态真接线（2026-12-19）：smoke-desktop-steady 本机 TCG 环境阻断
     # （fresh-vars 时序漂移——rt 靴同形复现）——CI 判据面；host 契约在位。
+    # 轮 08 受控重启真接线（2026-12-19）：smoke-svcctl-reload 同靴形同纪律
+    # （本地 TCG 阻断即 env_blocked 记录、CI 为判）；host 契约 =
+    # test-desktop-steady-boundary v3（reload 端点四断言 + 帧直喂锁）。
     # 工程纪律刀阶段 2 接线：判据单源与新鲜度三门自检——markers（canon
     # 互非子串 + 哨兵↔消费者 1:1 映射）、image-fresh（manifest 对拍、镜像内容
     # 对账与生产盘形坏样本、经 run_check 两条入口的接线腿）、floor-check
