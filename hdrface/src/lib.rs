@@ -113,7 +113,9 @@ pub const fn bucket_upper(idx: usize) -> u64 {
 /// （pm × n）溢出——`util.rs` EWMA 同款。
 pub fn rank_of(pm: u64, n: u64) -> u64 {
     let pm = pm.min(1000);
-    (((pm as u128) * (n as u128) / 1000) as u64 + 1).min(n)
+    // Clamp before narrowing: at p100 the one-based rank can be 2^64.
+    let rank = u128::from(pm) * u128::from(n) / 1000 + 1;
+    rank.min(u128::from(n)) as u64
 }
 
 /// 桶零初值常量（数组 repeat 操作数须 const——原子 !Copy）。
@@ -473,6 +475,19 @@ mod tests {
         g.record(65);
         assert_eq!(g.bucket(192), 2, "64/65 同桶 192");
         assert_eq!(g.percentile(500), 65, "同桶两值 → 保守上界 65");
+    }
+
+    #[test]
+    fn rank_stays_in_range_at_the_sample_count_limit() {
+        // At and above 1000 permille the capped rank equals the sample count.
+        for total in [0, 1, 1000, u64::MAX - 1, u64::MAX] {
+            for pm in [1000, 1001, u64::MAX] {
+                assert_eq!(rank_of(pm, total), total);
+            }
+        }
+        // Just below the cap, n - ceil(n/1000) + 1 is the exact rank.
+        let n = u64::MAX;
+        assert_eq!(rank_of(999, n), n - n.div_ceil(1000) + 1);
     }
 
     /// reset 回出生态：全字段回 new() 等价态（清场后可重灌）。
