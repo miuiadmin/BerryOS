@@ -92,7 +92,14 @@ def ensure_signed(sig: Path, bap: Path, pk: Path) -> Path:
     if not (sk.is_file() and pkf.is_file()):
         subprocess.run([str(bs), 'keygen', str(sk), str(pkf)], check=True, cwd=ROOT)
     if not sig.is_file():
+        # .sig 挪临时目录（不留在 user/userbins/app/——mkcpio sig_companions
+        # 见构建树 .sig 即把 stock rootfs 也收编，会撞 sdk-scaffold 等既有
+        # 差集断言面；本片注入副本自带 .sig，主 rootfs 逐字节零漂移）。
         subprocess.run([str(bs), 'sign', str(sk), str(bap)], check=True, cwd=ROOT)
+        import tempfile, shutil
+        out = Path(tempfile.mkdtemp(prefix='sigsmoke-')) / 'APPDEMO.bap.sig'
+        shutil.move(f'{bap}.sig', out)
+        return out
     return sig
 
 
