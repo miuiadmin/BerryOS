@@ -807,8 +807,9 @@ fn desktop_cmd(action: &str) {
         "status" => svcctl::DESKTOP_ACTION_STATUS,
         "install" => svcctl::DESKTOP_ACTION_INSTALL,
         "uninstall" => svcctl::DESKTOP_ACTION_UNINSTALL,
+        "start" | "stop" => 0, // 走既有 SVC_START/STOP，非 DesktopPlug 新动作
         _ => {
-            eprintln!("usage: berryctl desktop <status|install|uninstall>");
+            eprintln!("usage: berryctl desktop <status|install|uninstall|start|stop>");
             exit(2);
         }
     };
@@ -817,12 +818,13 @@ fn desktop_cmd(action: &str) {
         eprintln!("berryctl: desktop: no gift channel");
         exit(1);
     }
-    let mut req = [0u8; 8];
-    let n = svcctl::encode_req(
-        &mut req,
-        svcctl::SvcCtlReq::DesktopPlug { action: a },
-    )
-    .unwrap_or(0);
+    let mut req = [0u8; 16];
+    let op = match action {
+        "start" => svcctl::SvcCtlReq::Start { slot: b"desktop" },
+        "stop" => svcctl::SvcCtlReq::Stop { slot: b"desktop" },
+        _ => svcctl::SvcCtlReq::DesktopPlug { action: a },
+    };
+    let n = svcctl::encode_req(&mut req, op).unwrap_or(0);
     if n == 0 {
         eprintln!("berryctl: desktop: bad request frame");
         exit(1);
@@ -879,7 +881,8 @@ fn desktop_cmd(action: &str) {
             }
         }
     } else {
-        match rep.first() {
+        match rep.first().filter(|_| nb == 1 && nh == 0) {
+            Some(0) if action == "start" => println!("desktop: start accepted"),
             Some(0) => println!("desktop: {action} ok"),
             Some(st) => {
                 // 拒收也是回执（单行 stdout——经 svcmgr 原子转发到串口，
@@ -902,7 +905,7 @@ fn main() {
     // psproto RPC 面——无 svcmgr gift 亦可调（bsh 手跑档同形）。成功 =
     // 不归（整机退出）；失败 stderr 一行诊断 + exit 1（无 PSCI 拓扑
     // 诚实降级——「宿主工具栏 OFF」为唯一关机路的机器上如实报）。
-    // `desktop <status|install|uninstall>` 早分支（轮 07——客机桌面插拔
+    // `desktop <status|install|uninstall|start|stop>` 早分支（轮 07——客机桌面插拔
     // 客户端）：svcctl 帧协议（SVCCTL_MAGIC/OP_DESKTOP_PLUG），经 env 块
     // gift 查询对（bc/ps 同链拓扑——服务端 svcmgr serve）。回执单行
     // stdout（shell 设计 §3 铁律）；拒面 stderr 一行 + exit 1。
