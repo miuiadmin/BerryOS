@@ -130,6 +130,8 @@ def check(anchors, bsh_text, sources, power_cfg):
     bsh_text = re.sub(r'//[^\n]*', '', bsh_text)
     if '--no-selftest' not in bsh_text or 'BERRY_PROD_FORM' not in bsh_text:
         fail('bsh production entry lacks --no-selftest/BERRY_PROD_FORM')
+    if 'WATCHENTER' not in bsh_text or 'WATCHEXIT' not in bsh_text:
+        fail('watch production heap markers missing from bsh')
     if not re.search(r'if\s+stdin_h\(\)\s*==\s*0', bsh_text):
         fail('bsh interactive path lacks stdin handle guard')
 
@@ -218,7 +220,9 @@ def self_test():
     must_fail(drop('bin/gui-inputd'), 'input chain broken')
 
     anchors, bsh, libc, power = real_inputs()
-    for text, label in ((bsh.replace('--no-selftest', ''), 'no-selftest flag removed'),
+    for text, label in ((bsh.replace('WATCHENTER', 'REMOVED1'), 'watch enter marker removed'),
+                        (bsh.replace('WATCHEXIT', 'REMOVED2'), 'watch exit marker removed'),
+                        (bsh.replace('--no-selftest', ''), 'no-selftest flag removed'),
                         (bsh.replace('BERRY_PROD_FORM', 'OTHER_FORM'), 'prod form removed'),
                         (re.sub(r'if\s+stdin_h\(\)\s*==\s*0', 'if false', bsh), 'stdin guard removed')):
         try:
@@ -276,7 +280,7 @@ def self_test():
         except (AssertionError, KeyError):
             continue
         fail(f'mutation not rejected: {label}')
-    print('watch-shell-contract self-test: PASS（12 装配/入口/电源变异 + 12 堆档变异）')
+    print('watch-shell-contract self-test: PASS（14 装配/入口/标记/电源变异 + 12 堆档变异）')
 
 
 def main():
