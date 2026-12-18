@@ -196,9 +196,13 @@ def load_confont():
 
 
 def glyph_cells(segments, font):
-    """一行 → (glyph 行字节表, 墨色, 宽字节) 的 cell 序。"""
+    """一行 → (glyph 行字节表, 墨色, 宽字节) 的 cell 序。
+    段文本为 `None` = 实心格（块状光标在席的期望形式）。"""
     cells = []
     for text, ink in segments:
+        if text is None:
+            cells.append((None, ink, 8))
+            continue
         for cp in text.decode("utf-8"):
             if cp == "\n":
                 continue
@@ -226,7 +230,9 @@ def render_line_rows(segments, font):
         row = bytearray()
         for rows, ink, width in cells:
             ink_bytes = bytes(((ink >> 16) & 0xFF, (ink >> 8) & 0xFF, ink & 0xFF))
-            if width == 16:
+            if rows is None:
+                row += ink_bytes * 8  # 实心格（块状光标）
+            elif width == 16:
                 hi, lo = int(rows[y * 2], 16), int(rows[y * 2 + 1], 16)
                 bits = ((hi << 8) | lo) & 0xFFFF
                 for bit in range(16):

@@ -71,26 +71,13 @@ fn files(path: Option<&[u8]>) {
             }
             return;
         }
-        // Linux ls --color 风格：/bin 条目 = 可执行（粗体绿），其余默认。
-        let mut name = [0u8; 256];
-        let mut len = 0;
+        put(b'/');
         for pos in 0..256 {
             let b = byte(index, pos, false);
             if b >= 256 {
                 break;
             }
-            name[pos] = b as u8;
-            len = pos + 1;
-        }
-        if len >= 5 && &name[..4] == b"/bin" {
-            print(b"\x1b[1;32m");
-        }
-        put(b'/');
-        for pos in 0..len {
-            put(name[pos]);
-        }
-        if len >= 5 && &name[..4] == b"/bin" {
-            print(b"\x1b[0m");
+            put(b as u8);
         }
         put(b'\n');
     }
@@ -207,12 +194,12 @@ fn execute(line: &[u8], status: &mut usize) -> bool {
 }
 #[no_mangle]
 pub extern "C" fn shell() -> ! {
-    print(b"\x1b[1;36mBerryOS\x1b[0m x86_64 | mini shell | type help\n");
+    println_bytes(b"BerryOS x86_64 | mini shell | type help");
     let mut line = [0u8; 128];
     let mut cr = false;
     let mut status = 0;
     loop {
-        print(b"\x1b[1;32mmini>\x1b[0m ");
+        print(b"mini> ");
         let mut n = 0;
         let mut excess = 0usize;
         loop {
