@@ -88,3 +88,81 @@ fn p0_record_matches_little_endian_wire_golden() {
     assert_eq!(actual, golden);
     assert_eq!(p0::parse_a11y_region(&golden), Some(region));
 }
+
+#[test]
+fn tree_query_pairs_live_snapshot_with_strict_client_decoder() {
+    use berry_guiproto::tree_query::{self as wire, Reply, Request, Session};
+    use ui::desc::{ColProps, Props, ViewSpec};
+    assert_eq!(wire::MAX_BYTES, ui::A11Y_MAX * p0::A11Y_REGION_LEN);
+    let mut tree = ui::Ui::<16>::new(320, 240);
+    let root = tree.root();
+    let child = tree
+        .add(
+            root,
+            ViewSpec {
+                kind: ui::ViewKind::Col,
+                key: 1,
+                props: Props::Col(ColProps {
+                    gap: 0,
+                    w: Some(30),
+                    h: Some(30),
+                    cross: ui::layout::CrossAlign::Start,
+                }),
+            },
+        )
+        .unwrap();
+    tree.set_a11y(root, ui::ROLE_NONE, b"Root").unwrap();
+    tree.layout();
+    let mut session = Session::default();
+    let mut dst = [0xa5; 105];
+    let mut scratch = [p0::parse_a11y_region(&{
+        let mut empty = [0; 52];
+        empty[0] = 1;
+        empty[12] = 1;
+        empty[14] = 1;
+        empty
+    })
+    .unwrap(); 2];
+    let mut snapshot = [0; 104];
+    for (seq, capacity, frame, label) in [
+        (1, 104, 7, "开始"),
+        (2, 103, 8, "暂停"),
+        (3, 104, 8, "暂停"),
+    ] {
+        tree.set_a11y(child, ui::ROLE_TEXT, label.as_bytes())
+            .unwrap();
+        let req = Request { seq, capacity };
+        let before = dst;
+        let raw = session
+            .answer(&req.encode().unwrap(), &mut dst, || {
+                let bytes = tree.dump_a11y_snapshot(&mut scratch, &mut snapshot).ok()?;
+                Some((frame, &snapshot[..bytes]))
+            })
+            .unwrap();
+        let reply = wire::parse_reply(req, &raw).unwrap();
+        if seq == 2 {
+            assert_eq!(reply, Reply::TooSmall { required: 104 });
+            assert_eq!(dst, before);
+            continue;
+        }
+        let Reply::Snapshot {
+            frame_seq,
+            tree_seq,
+            bytes,
+        } = reply
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (frame_seq, tree_seq, bytes),
+            (frame, if seq == 1 { 1 } else { 2 }, 104)
+        );
+        let records: Vec<_> = dst[..bytes]
+            .chunks_exact(wire::RECORD_LEN)
+            .map(|r| p0::parse_a11y_region(r).unwrap())
+            .collect();
+        assert_eq!(records, scratch);
+        assert_eq!(&records[1].label[..label.len()], label.as_bytes());
+        assert_eq!(dst[104], 0xa5);
+    }
+}
