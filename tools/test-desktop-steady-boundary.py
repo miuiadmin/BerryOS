@@ -39,7 +39,10 @@ def check(main_text=None, boundary_text=None):
     consume_end = text.index('\nfn ', consume_start + 10)
     consume = text[consume_start:consume_end]
     assert 'if q != 0' in consume, 'steady serve must short-circuit without sentinel'
-    assert 'desktop_serve_frame(q, console)' in consume, 'frame dispatch drifted'
+    # 丢帧修复（#233 双 recv 丢首帧——本片修正）：探测 recv 弹帧即消费，
+    # 必须直喂分派面 desktop_serve_req（再走 serve_frame 收帧循环 = 丢帧回归）。
+    assert 'desktop_serve_req(svcctl::parse_req(' in consume, 'frame must feed req dispatcher directly'
+    assert 'desktop_serve_frame(q, console)' not in consume, 'double-recv frame-loss regression'
     # boot 自检窗：装配在 post_boot_checks 内调用（desktop-rt 原窗保留）。
     post_start = text.index('fn post_boot_checks(')
     post_end = text.index('\nfn ', post_start + 10)
@@ -53,9 +56,28 @@ def check(main_text=None, boundary_text=None):
     reject = boundary[reject_start:reject_start + 3000]
     assert 'steady_state' in reject.replace(' ', ''), 'boundary rejects steady claims'
     assert 'steady-state' in reject, 'boundary steady vocabulary drifted'
-    return {'schema': 'berry.desktop-steady-boundary.v2', 'steady_state': True,
+    # 轮 08 续片：svcctl-reload 稳态端点同款四断言（哨兵门/一次性入位/
+    # wait 位/每圈消费+短路）。
+    rarm_start = text.index('fn svcctl_reload_arm(')
+    rarm_end = text.index('\nfn ', rarm_start + 10)
+    rarm = text[rarm_start:rarm_end]
+    assert 'etc/svcctl-reload' in rarm, 'reload arm lost its sentinel gate'
+    assert rarm.index('is_none()') < rarm.index('channel_pair()'), 'reload gate must precede channel build'
+    assert 'SVCCTL_RELOAD_SVC.swap(' in rarm, 'reload server handle must enter static once'
+    rsteady = text[serve_start:serve_end]
+    assert 'SVCCTL_RELOAD_SVC.load(' in rsteady, 'reload wait slot missing'
+    assert 'svcctl_reload_serve(console)' in rsteady, 'reload per-loop serve missing'
+    rconsume_start = text.index('fn svcctl_reload_serve(')
+    rconsume_end = text.index('\nfn ', rconsume_start + 10)
+    rconsume = text[rconsume_start:rconsume_end]
+    assert 'if q != 0' in rconsume, 'reload serve must short-circuit without sentinel'
+    assert 'svcctl_reload_serve_req(svcctl::parse_req(' in rconsume, 'reload frame must feed req dispatcher directly'
+    rpost = text[post_start:post_end]
+    assert 'svcctl_reload_arm(console)' in rpost, 'reload arm call drifted out of post_boot_checks'
+    return {'schema': 'berry.desktop-steady-boundary.v3', 'steady_state': True,
             'serve_surface': 'sentinel_gated_steady_loop',
             'wait_many_desktop_endpoint': 'sentinel_gated',
+            'svcctl_reload_endpoint': 'sentinel_gated',
             'normal_boot_drift': 'zero', 'runtime_chain': 'steady-wired'}
 
 
@@ -87,6 +109,18 @@ def self_test():
         ('arm-call-removed', text.replace(
             text[post_start:post_end], text[post_start:post_end].replace(
                 'desktop_steady_arm(console);', ''), 1), boundary),
+        ('reload-sentinel-gate-removed', text.replace(
+            'b"etc/svcctl-reload")', 'b"etc/always-on")', 1), boundary),
+        ('reload-wait-slot-removed', text.replace(
+            'let rload = SVCCTL_RELOAD_SVC.load(Ordering::Relaxed) as Handle;\n        if rload != 0 {\n            hs[n] = rload;\n            sigs[n] = SIGNAL_READABLE;\n            n += 1;\n        }\n', '', 1), boundary),
+        ('reload-per-loop-serve-removed', text.replace(
+            'svcctl_reload_serve(console);', '', 1), boundary),
+        ('reload-short-circuit-removed', text.replace(
+            'fn svcctl_reload_serve(console: Handle) {\n    let q = SVCCTL_RELOAD_SVC.load(Ordering::Relaxed) as Handle;\n    if q != 0 {',
+            'fn svcctl_reload_serve(console: Handle) {\n    let q = SVCCTL_RELOAD_SVC.load(Ordering::Relaxed) as Handle;\n    if true {', 1), boundary),
+        ('frame-loss-regression', text.replace(
+            'svcctl_reload_serve_req(svcctl::parse_req(&msg[..nb]), q, console);',
+            'desktop_serve_frame(q, console);', 1), boundary),
         ('boundary-claims-removed', text, boundary.replace(
             boundary[boundary.index('steady_state'):boundary.index('steady_state') + 40], '', 1)),
     ]
