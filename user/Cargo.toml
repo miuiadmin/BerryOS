@@ -255,6 +255,7 @@ members = ["berry-sys", "berry-loader", "berry-libc", "berry-exec", "berry-winpl
     "berry-anrwatch",
     "berry-vqvec",
     "berry-fatfs", "berry-netproto", "berry-netdproto", "berry-tcp", "berry-manifest", "berry-layout", "berry-psproto", "berry-complete", "berry-tls", "berry-mmap", "berry-signal", "berry-fbcon", "berry-bootprogress", "berry-splashlogo", "berry-bootlog", "berry-gfx", "berry-text", "berry-poll",
+    "berry-confont", # 控制台字体统一面（wip/x86-shell-font）：BerrySansSC 点阵（ASCII+CJK+Latin 窄形+全宽符号）+ UTF-8 解码——x86 EFI 窗口与 aarch64 内核镜像控制台双消费；表由 tools/genconfont.py 产
     "berry-jobs", "berry-lex", "berry-guiproto", "berry-ui", "berry-appshell", "berry-softime", "berry-appproto", "berry-keystore", "berry-svcctl", "berry-cbox", "berry-pwproto", "berry-lifecycle", "berry-crypto", "berry-spawngeo", "berry-driver", "berry-hal", "berry-rtc", "berry-watchdog", "berry-aiproto", "bins/abuser", "bins/berry-verify", "bins/echo", "bins/hello", "bins/talker", "bins/svcmgr", "bins/thrchild", "bins/dpgp", "bins/policydemo"]
 exclude = ["bins/stdhello", "bins/appdemo", "bins/appquiet", "bins/apptomb", "bins/devmgr"]
 

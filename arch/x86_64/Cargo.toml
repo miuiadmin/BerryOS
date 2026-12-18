@@ -27,7 +27,10 @@ bsh-session = ["bsh-input"]
 
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }
-berry-fbcon = { path = "../../user/berry-fbcon" }
+# 统一控制台字体面（wip/x86-shell-font）：ASCII/CJK/Latin 点阵 + UTF-8
+# 解码——与 aarch64 内核镜像控制台（kernel/src/linear_console.rs）同源。
+# berry-fbcon 的自绘 8×16 表在 x86 侧已无消费（aarch64 gfx s2/s3 档照旧）。
+berry-confont = { path = "../../user/berry-confont" }
 
 [profile.release]
 opt-level = "z"

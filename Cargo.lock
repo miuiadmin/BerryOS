@@ -51,6 +51,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "berry-confont"
+version = "0.1.0"
+
+[[package]]
 name = "berry-dmface"
 version = "0.2.1-beta.13"
 
@@ -79,10 +83,6 @@ version = "0.2.1-beta.13"
 [[package]]
 name = "berry-evface"
 version = "0.2.1-beta.13"
-
-[[package]]
-name = "berry-fbcon"
-version = "0.2.0"
 
 [[package]]
 name = "berry-frzface"
@@ -153,11 +153,11 @@ dependencies = [
  "berry-bootprogress",
  "berry-bpface",
  "berry-chanface",
+ "berry-confont",
  "berry-dmface",
  "berry-dpgface",
  "berry-dtbface",
  "berry-evface",
- "berry-fbcon",
  "berry-hal-aarch64",
  "berry-hdlface",
  "berry-heapface",

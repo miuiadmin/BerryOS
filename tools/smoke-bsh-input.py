@@ -36,11 +36,18 @@ GOP = runpy.run_path(str(Path(__file__).with_name('smoke-berrydump-x86.py')))
 
 
 def display_lines(tokens, exited=False):
-    lines = [b'BerryOS x86 EFI console', b'']
+    # 窗口钉（统一控制台字体面）：行 0 = 内核横幅（分段着色，见
+    # smoke-berrydump-x86.py 的 BANNER_SEGMENTS）；终态提示符行带块状
+    # 光标实心格（shell 等待输入处）。
+    ink = GOP['DEFAULT_INK']
+    lines = [GOP['BANNER_SEGMENTS'], b'']
     for token in tokens:
         value = token.encode('ascii')
         lines.extend([b'bsh> echo ' + value, value])
-    lines.append(b'bsh> exit 7' if exited else b'bsh> ')
+    if exited:
+        lines.append(b'bsh> exit 7')
+    else:
+        lines.append([(b'bsh> ', ink), (None, ink)])
     return lines
 
 

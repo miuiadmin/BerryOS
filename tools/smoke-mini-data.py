@@ -104,7 +104,9 @@ def window_pair(args, disk, token):
                         time.sleep(.25)
                     raise ValueError('missing window data receipt: '+mode)
                 try:
-                    check(['BerryOS x86 EFI console', '', 'BerryOS x86_64 | mini shell | type help', 'mini> '])
+                    # 横幅行 = 分段着色（共享 BANNER_SEGMENTS）；终态提示符 = 实心光标格。
+                    check([helpers['GOP']['BANNER_SEGMENTS'], '', 'BerryOS x86_64 | mini shell | type help',
+                           [(b'mini> ', helpers['GOP']['DEFAULT_INK']), (None, helpers['GOP']['DEFAULT_INK'])]])
                     commands = ['storage']
                     if mode == 'write':
                         commands.extend(['echo '+token+' > /data/n', 'upper persistent >> /data/n'])
@@ -112,8 +114,9 @@ def window_pair(args, disk, token):
                     helpers['send'](sock, 'clear')
                     for line in commands:
                         helpers['send'](sock, line)
+                    ink = helpers['GOP']['DEFAULT_INK']
                     check(['mini> storage', '/data: persistent'] + ['mini> '+c for c in commands[1:]]
-                          + [token, 'PERSISTENT', 'mini> '])
+                          + [token, 'PERSISTENT', [(b'mini> ', ink), (None, ink)]])
                     print('PASS no-serial window', mode, token, flush=True)
                 finally:
                     if vm.poll() is None:
