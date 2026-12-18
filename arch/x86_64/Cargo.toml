@@ -27,7 +27,8 @@ bsh-session = ["bsh-input"]
 
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }
-berry-fbcon = { path = "../../user/berry-fbcon" }
+# 字体面迁 arch/x86_64/src/confont_data.rs（genconfont.py 产，ASCII+CJK）：
+# berry-fbcon 的自绘 8×16 表在 x86 侧已无消费（aarch64 侧照旧）。
 
 [profile.release]
 opt-level = "z"

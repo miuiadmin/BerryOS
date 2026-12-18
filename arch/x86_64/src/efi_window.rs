@@ -1,10 +1,80 @@
 //! EFI diagnostic window output, kept independent of the serial input path.
+//!
+//! Linux VT 对齐的控制台引擎（wip/x86-shell-font）：
+//! - **cell 缓冲为真源**：屏幕 = `[Cell; 3]`（码点 + 已解析前景 + 背景|下
+//!   划线位），帧缓冲只是视图（每格写时同步 blit）——滚回/整屏重绘有真源。
+//! - **滚回缓冲**：`HIST_ROWS` 行历史环（仅全屏顶行出屏入环；区滚/IL/DL
+//!   不污染历史）+ `PgUp/PgDn` 翻页视图（efi_set1 哨兵 → main 读拦截）。
+//! - **延迟回卷**（xterm/Linux auto-wrap deferred）：满列后游标驻留行尾置
+//!   pending，下一可打印先折行；紧随的 CR/LF 不再产生空行。
+//! - SGR 色彩：8/16 基色 + 粗体促亮 + 256 色 + 真彩；反显/暗淡/下划线在
+//!   写时解析进 cell（历史保真）；背景不受强度（Linux 语义）。
+//! - 光标控制：CUP/CUU/CUD/CUF/CUB/CHA/VPA、DECSC/DECRC、CSI s/u、块状
+//!   光标 `ESC[?25l/h`（IRQ-off 无定时器，闪烁结构性不可用——注释在案）。
+//! - 擦除/滚动：ED/EL/ECH、DECSTBM + SU/SD/IL/DL、IND/RI。
+//! - 语义：CR 回列 0、TAB 8 列制表位、LF=ONLCR、FF 清屏归零。
+//! 单执行上下文（IRQ-off 串行，efi_console 契约在案）：SCREEN/HISTORY/
+//! CSI 缓冲用 `static mut`，游标/属性走原子量。
+//!
+//! 列/行帽：`MAX_COLS=160`（1280px）/`MAX_ROWS=52`（832px）——更宽的 GOP
+//! 控制台占左上角（预览目标形态 1280×800；帽值钉历史环尺寸）。
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+
+#[path = "confont.rs"]
+mod confont;
 
 #[path = "efi_gop.rs"]
 mod gop;
 pub(super) use gop::Window;
+
+/// Linux VT 缺省 16 色板（0x00RRGGBB，BGRX 内存序直写）。
+const PALETTE: [u32; 16] = [
+    0x0000_0000, 0x00AA_0000, 0x0000_AA00, 0x00AA_5500, 0x0000_00AA, 0x00AA_00AA, 0x0000_AAAA, 0x00AA_AAAA,
+    0x0055_5555, 0x00FF_5555, 0x0055_FF55, 0x00FF_FF55, 0x0055_55FF, 0x00FF_55FF, 0x0055_FFFF, 0x00FF_FFFF,
+];
+
+/// 属性标记位。
+const BOLD: u8 = 1;
+const DIM: u8 = 2;
+const UNDERLINE: u8 = 4;
+const REVERSE: u8 = 8;
+
+/// 颜色编码：`0x01..` = 基本色板下标（0..=15，值 = 0x0100_0000|idx，
+/// 粗体在解析时促亮）；`0x02..` = 精确 RGB（值 = 0x0200_0000|rgb）。
+const BASIC: u32 = 0x0100_0000;
+const EXACT: u32 = 0x0200_0000;
+
+/// 256 色 → RGB（Linux VT 同式：16 色板 + 6×6×6 立方 + 24 级灰）。
+fn color_256(n: u32) -> u32 {
+    match n {
+        0..=15 => PALETTE[n as usize],
+        16..=231 => {
+            let v = n - 16;
+            let level = [0u32, 95, 135, 175, 215, 255];
+            let (r, g, b) = ((v / 36) as usize, ((v % 36) / 6) as usize, (v % 6) as usize);
+            (level[r] << 16) | (level[g] << 8) | level[b]
+        }
+        232..=255 => {
+            let gray = 8 + 10 * (n - 232);
+            (gray << 16) | (gray << 8) | gray
+        }
+        _ => 0,
+    }
+}
+
+/// cell：[码点, 前景(已解析含反显交换), 背景 | 下划线<<24]。码点 0 = 空白。
+type Cell = [u32; 3];
+
+const MAX_COLS: usize = 160;
+const MAX_ROWS: usize = 52;
+const HIST_ROWS: usize = 64;
+
+// SAFETY 契约（全件）：单执行上下文——put/scrollback 只从 efi_console 的
+// IRQ-off 串行路径进入（见 efi_console.rs「Device access follows
+// immediately in the same IRQ-off execution context」）。
+static mut SCREEN: [[Cell; MAX_COLS]; MAX_ROWS] = [[[0, 0, 0]; MAX_COLS]; MAX_ROWS];
+static mut HISTORY: [[Cell; MAX_COLS]; HIST_ROWS] = [[[0, 0, 0]; MAX_COLS]; HIST_ROWS];
 
 impl Window {
     pub(super) fn start(self) {
@@ -18,7 +88,8 @@ impl Window {
             Relaxed,
         );
         BASE.store(self.base, Relaxed);
-        for &byte in b"BerryOS x86 EFI console\n\n" {
+        // 横幅带 SGR + Latin 窄形样本：开机即证色彩/中文/拉丁链路。
+        for &byte in b"\x1b[1;36mBerryOS\x1b[0m x86 EFI console \x1b[1;33m\xe4\xb8\xad\xe6\x96\x87\xe6\x8e\xa7\xe5\x88\xb6\xe5\x8f\xb0\x1b[0m caf\xc3\xa9 na\xc3\xafve\n" {
             put(byte);
         }
     }
@@ -37,63 +108,813 @@ impl Window {
 static BASE: AtomicU64 = AtomicU64::new(0);
 static GEOMETRY: AtomicU64 = AtomicU64::new(0);
 static CURSOR: AtomicUsize = AtomicUsize::new(0);
+/// UTF-8 增量解码态（confont::decode_step 的打包；0 = 空闲）。
+static DECODE: AtomicU64 = AtomicU64::new(0);
+/// 前景/背景（编码见 BASIC/EXACT）。
+static FG: AtomicU32 = AtomicU32::new(BASIC | 7);
+static BG: AtomicU32 = AtomicU32::new(BASIC);
+/// 属性标记（BOLD|DIM|UNDERLINE|REVERSE）。
+static FLAGS: AtomicU8 = AtomicU8::new(0);
+/// 保存的游标（DECSC/DECRC 与 CSI s/u 共用；usize::MAX = 未存）。
+static SAVED: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// 滚动区（top<<32|bot，全屏哨兵 = u64::MAX；行号 0 基）。
+static REGION: AtomicU64 = AtomicU64::new(u64::MAX);
+/// 块状光标显隐。IRQ-off 控制台无定时器——闪烁结构性不可用，静态光标。
+static CURSOR_ON: AtomicU8 = AtomicU8::new(1);
+/// 转义解析相位：0=常态 1=ESC 2=CSI 收集。
+static PHASE: AtomicU8 = AtomicU8::new(0);
+/// CSI 参数缓冲（含 '?' 等私用前缀）。单执行上下文。
+static mut CSI_BUF: [u8; 24] = [0; 24];
+static CSI_LEN: AtomicU8 = AtomicU8::new(0);
+/// 延迟回卷 pending（xterm auto-wrap deferred：满列游标驻留行尾）。
+static WRAP_PEND: AtomicU8 = AtomicU8::new(0);
+/// 滚回视图：0 = 实时屏；n = 向后 n 行。
+static SCROLLBACK: AtomicUsize = AtomicUsize::new(0);
+/// 历史环写指针 / 已填行数。
+static HIST_NEXT: AtomicU8 = AtomicU8::new(0);
+static HIST_COUNT: AtomicU8 = AtomicU8::new(0);
+
+/// 解析后的有效前景色（粗体促亮、暗淡压暗）。
+fn effective(kind: u32, flags: u8) -> u32 {
+    let base = kind & 0x00FF_FFFF;
+    if kind & 0xFF00_0000 == BASIC {
+        let idx = if flags & BOLD != 0 && base < 8 { base + 8 } else { base };
+        let c = PALETTE[idx as usize & 15];
+        if flags & DIM != 0 {
+            (c >> 1) & 0x007F_7F7F
+        } else {
+            c
+        }
+    } else if flags & DIM != 0 {
+        (base >> 1) & 0x007F_7F7F
+    } else {
+        base
+    }
+}
+
+/// 背景解析：不受粗体/暗淡（Linux VT 强度语义只作用前景）。
+fn bg_color() -> u32 {
+    let kind = BG.load(Relaxed);
+    let base = kind & 0x00FF_FFFF;
+    if kind & 0xFF00_0000 == BASIC {
+        PALETTE[base as usize & 15]
+    } else {
+        base
+    }
+}
+
+/// 写时解析的 cell 值（反显交换、下划线入位）。
+fn current_cell(cp: u32) -> Cell {
+    let flags = FLAGS.load(Relaxed);
+    let (mut f, mut b) = (effective(FG.load(Relaxed), flags), bg_color());
+    if flags & REVERSE != 0 {
+        core::mem::swap(&mut f, &mut b);
+    }
+    [cp, f, b | ((flags & UNDERLINE) as u32) << 24]
+}
+
+/// 8×16 窄形 blit（MSB=最左列；下划线 row 14 前景线）。
+fn blit_narrow(window: &Window, x: usize, y: usize, glyph: &[u8; 16], cell: Cell) {
+    let (fg, bg_flags) = (cell[1], cell[2]);
+    let bg = bg_flags & 0x00FF_FFFF;
+    for (row, bits) in glyph.iter().enumerate() {
+        for col in 0..8 {
+            let white = bits & (0x80 >> col) != 0;
+            window.pixel(
+                (x * 8 + col) as u64,
+                (y * 16 + row) as u64,
+                if white { fg } else { bg },
+            );
+        }
+    }
+    if bg_flags >> 24 & UNDERLINE as u32 != 0 {
+        for col in 0..8 {
+            window.pixel((x * 8 + col) as u64, (y * 16 + 14) as u64, fg);
+        }
+    }
+}
+
+/// 16×16 宽形 blit（每行两字节，[0]=列 0..=7、[1]=列 8..=15）。
+fn blit_wide(window: &Window, x: usize, y: usize, glyph: &[u8; 32], cell: Cell) {
+    let (fg, bg_flags) = (cell[1], cell[2]);
+    let bg = bg_flags & 0x00FF_FFFF;
+    for row in 0..16usize {
+        for col in 0..16usize {
+            let bits = glyph[row * 2 + col / 8];
+            let white = bits & (0x80 >> (col % 8)) != 0;
+            window.pixel(
+                (x * 8 + col) as u64,
+                (y * 16 + row) as u64,
+                if white { fg } else { bg },
+            );
+        }
+    }
+    if bg_flags >> 24 & UNDERLINE as u32 != 0 {
+        for col in 0..16 {
+            window.pixel((x * 8 + col) as u64, (y * 16 + 14) as u64, fg);
+        }
+    }
+}
+
+/// 单格渲染（cell 真源 → 像素）。宽形跨两格（右格存空白 cell，由本格覆盖）。
+fn render_cell(window: &Window, _columns: usize, x: usize, y: usize, cell: Cell) {
+    let cp = cell[0];
+    let bg = cell[2] & 0x00FF_FFFF;
+    if cp == 0 {
+        for row in 0..16 {
+            for col in 0..8 {
+                window.pixel((x * 8 + col) as u64, (y * 16 + row) as u64, bg);
+            }
+        }
+        return;
+    }
+    if cp < 0x80 {
+        if let Some(glyph) = confont::ascii(cp as u8) {
+            blit_narrow(window, x, y, glyph, cell);
+        }
+        return;
+    }
+    if confont::wide(cp).is_some() {
+        if let Some(glyph) = confont::wide(cp) {
+            blit_wide(window, x, y, glyph, cell);
+        }
+        return;
+    }
+    if let Some(glyph) = confont::narrow(cp) {
+        blit_narrow(window, x, y, glyph, cell);
+        return;
+    }
+    blit_narrow(window, x, y, confont::placeholder(), cell);
+}
+
+/// 整格填充（光标块 = 前景色；隐光标/擦除 = 背景）。
+fn fill_cell(window: &Window, columns: usize, cursor: usize, color: u32) {
+    let (x, y) = (cursor % columns, cursor / columns);
+    for row in 0..16 {
+        for col in 0..8 {
+            window.pixel((x * 8 + col) as u64, (y * 16 + row) as u64, color);
+        }
+    }
+}
+
+/// 光标块重绘（隐 = 背景）。
+fn redraw_cursor(window: &Window, columns: usize) {
+    if CURSOR_ON.load(Relaxed) == 0 || SCROLLBACK.load(Relaxed) != 0 {
+        return;
+    }
+    fill_cell(window, columns, CURSOR.load(Relaxed), effective(FG.load(Relaxed), 0));
+}
+
+fn hide_cursor(window: &Window, columns: usize, at: usize) {
+    if CURSOR_ON.load(Relaxed) != 0 && SCROLLBACK.load(Relaxed) == 0 {
+        fill_cell(window, columns, at, bg_color());
+    }
+}
+
+/// 滚动区（top,bot 行号 0 基；越界/未设 = 全屏）。
+fn region_of(rows: usize) -> (usize, usize) {
+    let r = REGION.load(Relaxed);
+    if r == u64::MAX {
+        return (0, rows - 1);
+    }
+    let (top, bot) = ((r >> 32) as usize, (r & 0xffff_ffff) as usize);
+    if top < bot && bot < rows {
+        (top, bot)
+    } else {
+        (0, rows - 1)
+    }
+}
+
+/// 顶行入历史环（仅全屏顶——区滚/IL/DL 不污染历史）。
+fn history_push(row: &[Cell]) {
+    let next = HIST_NEXT.load(Relaxed) as usize;
+    // SAFETY：单执行上下文契约（文件头注）。
+    let dst = unsafe { &mut HISTORY[next] };
+    dst.copy_from_slice(row);
+    HIST_NEXT.store(((next + 1) % HIST_ROWS) as u8, Relaxed);
+    let count = HIST_COUNT.load(Relaxed) as usize;
+    HIST_COUNT.store(count.min(HIST_ROWS - 1).saturating_add(1) as u8, Relaxed);
+}
+
+/// 流序取历史行（L = 自最旧行起 0 基）。
+fn history_line(line: usize) -> [Cell; MAX_COLS] {
+    let count = HIST_COUNT.load(Relaxed) as usize;
+    if line >= count {
+        return [[0, 0, 0]; MAX_COLS];
+    }
+    let next = HIST_NEXT.load(Relaxed) as usize;
+    let idx = (next + HIST_ROWS - count + line) % HIST_ROWS;
+    // SAFETY：单执行上下文契约。
+    unsafe { HISTORY[idx] }
+}
+
+/// 区内上滚 n 行（cell + 像素同步；top==0 时顶行入历史）。
+fn scroll_up(window: &Window, columns: usize, top: usize, bot: usize, n: usize) {
+    for _ in 0..n {
+        // SAFETY：单执行上下文契约。
+        let screen = unsafe { &mut SCREEN };
+        if top == 0 {
+            history_push(&screen[0]);
+        }
+        for y in top..bot {
+            for x in 0..MAX_COLS {
+                screen[y][x] = screen[y + 1][x]; // 逐元素拷贝（借用不重叠）
+            }
+        }
+        let blank = [current_cell(0); MAX_COLS];
+        screen[bot].copy_from_slice(&blank);
+        // 像素面：整 16 行带上移 + 底行重绘（blank cell 的背景）。
+        for y in (top * 16)..(bot * 16) {
+            for x in 0..columns as u64 * 8 {
+                let src = window.base + (((y + 16) as u64) * window.stride + x) * 4;
+                let color = unsafe { core::ptr::read_volatile(src as *const u32) };
+                window.pixel(x, y as u64, color);
+            }
+        }
+        for x in 0..columns {
+            render_cell(window, columns, x, bot, blank[x]);
+        }
+    }
+}
+
+/// 区内下滚 n 行（cell + 像素同步）。
+fn scroll_down(window: &Window, columns: usize, top: usize, bot: usize, n: usize) {
+    for _ in 0..n {
+        // SAFETY：单执行上下文契约。
+        let screen = unsafe { &mut SCREEN };
+        for y in (top..bot).rev() {
+            for x in 0..MAX_COLS {
+                screen[y + 1][x] = screen[y][x]; // 逐元素拷贝（借用不重叠）
+            }
+        }
+        let blank = [current_cell(0); MAX_COLS];
+        screen[top].copy_from_slice(&blank);
+        for y in (((top + 1) * 16)..((bot + 1) * 16)).rev() {
+            for x in 0..columns as u64 * 8 {
+                let src = window.base + (((y - 16) as u64) * window.stride + x) * 4;
+                let color = unsafe { core::ptr::read_volatile(src as *const u32) };
+                window.pixel(x, y as u64, color);
+            }
+        }
+        for x in 0..columns {
+            render_cell(window, columns, x, top, blank[x]);
+        }
+    }
+}
+
+/// 滚回视图整屏重渲染（sb=0 即实时屏）。
+fn render_view(window: &Window, columns: usize, rows: usize) {
+    let sb = SCROLLBACK.load(Relaxed);
+    let count = HIST_COUNT.load(Relaxed) as usize;
+    let start = count.saturating_sub(sb);
+    for i in 0..rows {
+        let line = start + i;
+        // SAFETY：单执行上下文契约。
+        let cells: [Cell; MAX_COLS] = if line < count {
+            history_line(line)
+        } else {
+            let sy = line - count;
+            if sy < MAX_ROWS {
+                unsafe { SCREEN[sy] }
+            } else {
+                [[0, 0, 0]; MAX_COLS]
+            }
+        };
+        for x in 0..columns {
+            render_cell(window, columns, x, i, cells[x]);
+        }
+    }
+}
+
+/// 滚回翻页（PgUp/PgDn；整页步进；入界即整屏重渲染）。
+pub(super) fn scrollback_page(up: bool) {
+    let Some(window) = Window::decode(BASE.load(Relaxed), GEOMETRY.load(Relaxed)) else {
+        return;
+    };
+    let rows = ((window.height / 16) as usize).min(MAX_ROWS);
+    let page = (rows - 1) as i32;
+    scrollback(if up { page } else { -page });
+}
+
+/// 任意步进滚回（测试/内部用）。
+pub(super) fn scrollback(delta: i32) {
+    let Some(window) = Window::decode(BASE.load(Relaxed), GEOMETRY.load(Relaxed)) else {
+        return;
+    };
+    let columns = ((window.width / 8) as usize).min(MAX_COLS);
+    let rows = ((window.height / 16) as usize).min(MAX_ROWS);
+    let count = HIST_COUNT.load(Relaxed) as usize;
+    let cur = SCROLLBACK.load(Relaxed) as i64;
+    let next = (cur + delta as i64).clamp(0, count as i64);
+    if next != cur {
+        SCROLLBACK.store(next as usize, Relaxed);
+        render_view(&window, columns, rows);
+    }
+}
+
+/// 离开滚回视图回实时屏（任何非翻页键触发；main 读拦截面调用）。
+pub(super) fn scrollback_leave() {
+    let Some(window) = Window::decode(BASE.load(Relaxed), GEOMETRY.load(Relaxed)) else {
+        return;
+    };
+    let columns = ((window.width / 8) as usize).min(MAX_COLS);
+    let rows = ((window.height / 16) as usize).min(MAX_ROWS);
+    leave_scrollback(&window, columns, rows);
+}
+
+/// 离开滚回视图回实时屏（任何输入/输出触发）。
+fn leave_scrollback(window: &Window, columns: usize, rows: usize) {
+    if SCROLLBACK.load(Relaxed) != 0 {
+        SCROLLBACK.store(0, Relaxed);
+        render_view(window, columns, rows);
+    }
+}
+
+/// CSI 参数解析：'?' 前缀 + 分号/冒号数值表（空段 = 0；越界段饱和 u32；
+/// ':' 冒号子参并作分隔——SGR 38:5:N 罕见形态折到 38;5;N）。
+fn csi_params(buf: &[u8], len: usize) -> (bool, [u32; 8], usize) {
+    let mut private = false;
+    let mut vals = [0u32; 8];
+    let mut n = 0;
+    let mut cur: u32 = 0;
+    let mut any = false;
+    for i in 0..len {
+        let b = buf[i];
+        if b == b'?' && i == 0 {
+            private = true;
+            continue;
+        }
+        if b.is_ascii_digit() {
+            cur = cur.saturating_mul(10).saturating_add((b - b'0') as u32);
+            any = true;
+        } else if b == b';' || b == b':' {
+            if n < 8 {
+                vals[n] = if any { cur } else { 0 };
+                n += 1;
+            }
+            cur = 0;
+            any = false;
+        }
+    }
+    if n < 8 {
+        vals[n] = if any { cur } else { 0 };
+        n += 1;
+    }
+    (private, vals, n)
+}
+
+/// SGR（最终字节 'm'）。参数流逐段消费（38/48 扩展取后续段）。
+fn apply_sgr(vals: &[u32; 8], n: usize) {
+    let mut i = 0;
+    while i < n {
+        let v = vals[i];
+        match v {
+            0 => {
+                FG.store(BASIC | 7, Relaxed);
+                BG.store(BASIC, Relaxed);
+                FLAGS.store(0, Relaxed);
+            }
+            1 => {
+                FLAGS.fetch_or(BOLD, Relaxed);
+            }
+            2 => {
+                FLAGS.fetch_or(DIM, Relaxed);
+            }
+            4 => {
+                FLAGS.fetch_or(UNDERLINE, Relaxed);
+            }
+            7 => {
+                FLAGS.fetch_or(REVERSE, Relaxed);
+            }
+            22 => {
+                FLAGS.fetch_and(!(BOLD | DIM), Relaxed);
+            }
+            24 => {
+                FLAGS.fetch_and(!UNDERLINE, Relaxed);
+            }
+            27 => {
+                FLAGS.fetch_and(!REVERSE, Relaxed);
+            }
+            30..=37 => FG.store(BASIC | (v - 30), Relaxed),
+            90..=97 => FG.store(BASIC | (v - 90 + 8), Relaxed),
+            40..=47 => BG.store(BASIC | (v - 40), Relaxed),
+            100..=107 => BG.store(BASIC | (v - 100 + 8), Relaxed),
+            39 => FG.store(BASIC | 7, Relaxed),
+            49 => BG.store(BASIC, Relaxed),
+            38 | 48 => {
+                // 38;5;N 或 38;2;R;G;B（48 同）。
+                let kind = v;
+                let mode = vals.get(i + 1).copied().unwrap_or(0);
+                if mode == 5 {
+                    if let Some(&x) = vals.get(i + 2) {
+                        let c = EXACT | color_256(x);
+                        if kind == 38 { FG.store(c, Relaxed) } else { BG.store(c, Relaxed) }
+                    }
+                    i += 2;
+                } else if mode == 2 {
+                    let (r, g, b) = (
+                        vals.get(i + 2).copied().unwrap_or(0).min(255),
+                        vals.get(i + 3).copied().unwrap_or(0).min(255),
+                        vals.get(i + 4).copied().unwrap_or(0).min(255),
+                    );
+                    let c = EXACT | (r << 16) | (g << 8) | b;
+                    if kind == 38 { FG.store(c, Relaxed) } else { BG.store(c, Relaxed) }
+                    i += 4;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// cell 置空 + 像素填背景（整格擦）。
+fn erase_cells(window: &Window, columns: usize, from: usize, to: usize) {
+    let blank = current_cell(0);
+    // SAFETY：单执行上下文契约。
+    let screen = unsafe { &mut SCREEN };
+    for cell in from..=to {
+        let (x, y) = (cell % columns, cell / columns);
+        screen[y][x] = blank;
+        render_cell(window, columns, x, y, blank);
+    }
+}
+
+/// CSI 分发（final 字节 0x40..=0x7E）。
+fn dispatch_csi(window: &Window, columns: usize, rows: usize, fin: u8, buf: &[u8], len: usize) {
+    let (private, vals, n) = csi_params(buf, len);
+    let cursor = CURSOR.load(Relaxed).min(rows * columns - 1); // 入口夹紧护不变量
+    let (top, bot) = region_of(rows);
+    if private {
+        match fin {
+            b'h' if vals[0] == 25 => CURSOR_ON.store(1, Relaxed),
+            b'l' if vals[0] == 25 => CURSOR_ON.store(0, Relaxed),
+            _ => {}
+        }
+        redraw_cursor(window, columns);
+        return;
+    }
+    let p0 = vals[0].max(1) as usize; // 缺省参数 = 1（0 也按 1，VT 惯例）
+    match fin {
+        b'm' => apply_sgr(&vals, n),
+        b'H' | b'f' => {
+            // CUP：1 基 [行;列]，越界夹紧。
+            let row = (vals[0] as usize).saturating_sub(1).min(rows - 1);
+            let col = vals.get(1).copied().unwrap_or(1).saturating_sub(1) as usize;
+            let col = col.min(columns - 1);
+            hide_cursor(window, columns, cursor);
+            WRAP_PEND.store(0, Relaxed);
+            CURSOR.store(row * columns + col, Relaxed);
+        }
+        b'A' => {
+            let row = cursor / columns;
+            hide_cursor(window, columns, cursor);
+            WRAP_PEND.store(0, Relaxed);
+            CURSOR.store((row.saturating_sub(p0)) * columns + cursor % columns, Relaxed);
+        }
+        b'B' => {
+            let row = cursor / columns;
+            hide_cursor(window, columns, cursor);
+            WRAP_PEND.store(0, Relaxed);
+            CURSOR.store((row + p0).min(rows - 1) * columns + cursor % columns, Relaxed);
+        }
+        b'C' => {
+            hide_cursor(window, columns, cursor);
+            WRAP_PEND.store(0, Relaxed);
+            let col = cursor % columns;
+            CURSOR.store(cursor + (col + p0).min(columns - 1) - col, Relaxed);
+        }
+        b'D' => {
+            hide_cursor(window, columns, cursor);
+            WRAP_PEND.store(0, Relaxed);
+            let col = cursor % columns;
+            CURSOR.store(cursor - (col - col.saturating_sub(p0)), Relaxed);
+        }
+        b'G' => {
+            // CHA：列绝对（1 基）。
+            hide_cursor(window, columns, cursor);
+            WRAP_PEND.store(0, Relaxed);
+            let col = (vals[0] as usize).saturating_sub(1).min(columns - 1);
+            CURSOR.store((cursor / columns) * columns + col, Relaxed);
+        }
+        b'd' => {
+            // VPA：行绝对（1 基）。
+            hide_cursor(window, columns, cursor);
+            WRAP_PEND.store(0, Relaxed);
+            let row = (vals[0] as usize).saturating_sub(1).min(rows - 1);
+            CURSOR.store(row * columns + cursor % columns, Relaxed);
+        }
+        b'J' => {
+            // ED：0=游标至末 1=首至游标 2/3=全屏（3J 滚回区同 2——历史归滚回键管）。
+            hide_cursor(window, columns, cursor);
+            match vals[0] {
+                0 => erase_cells(window, columns, cursor, rows * columns - 1),
+                1 => erase_cells(window, columns, 0, cursor),
+                _ => erase_cells(window, columns, 0, rows * columns - 1),
+            }
+        }
+        b'K' => {
+            // EL：0=游标至行末 1=行首至游标 2=整行。
+            hide_cursor(window, columns, cursor);
+            let line_start = (cursor / columns) * columns;
+            match vals[0] {
+                0 => erase_cells(window, columns, cursor, line_start + columns - 1),
+                1 => erase_cells(window, columns, line_start, cursor),
+                _ => erase_cells(window, columns, line_start, line_start + columns - 1),
+            }
+        }
+        b'X' => {
+            // ECH：游标起 n 格擦除（readline 常用）。
+            hide_cursor(window, columns, cursor);
+            erase_cells(window, columns, cursor, (cursor + p0 - 1).min(rows * columns - 1));
+        }
+        b's' => SAVED.store(cursor, Relaxed),
+        b'u' => {
+            let s = SAVED.load(Relaxed);
+            if s != usize::MAX && s < rows * columns {
+                hide_cursor(window, columns, cursor);
+                WRAP_PEND.store(0, Relaxed);
+                CURSOR.store(s, Relaxed);
+            }
+        }
+        b'r' => {
+            // DECSTBM：1 基 [顶;底]；顶<底否则全屏。归位游标（Linux 同）。
+            let t = (vals[0] as usize).saturating_sub(1);
+            let b = vals.get(1).copied().unwrap_or(rows as u32).saturating_sub(1) as usize;
+            if t < b && b < rows {
+                REGION.store(((t as u64) << 32) | b as u64, Relaxed);
+            } else {
+                REGION.store(u64::MAX, Relaxed);
+            }
+            hide_cursor(window, columns, cursor);
+            WRAP_PEND.store(0, Relaxed);
+            CURSOR.store(0, Relaxed);
+        }
+        b'S' => scroll_up(window, columns, top, bot, p0),
+        b'T' => scroll_down(window, columns, top, bot, p0),
+        b'L' => {
+            // IL：游标行起区内下移 n 行。
+            let row = cursor / columns;
+            if row >= top && row <= bot {
+                scroll_down(window, columns, row, bot, p0);
+            }
+        }
+        b'M' => {
+            // DL：游标行起区内上移 n 行。
+            let row = cursor / columns;
+            if row >= top && row <= bot {
+                scroll_up(window, columns, row, bot, p0);
+            }
+        }
+        _ => {}
+    }
+    redraw_cursor(window, columns);
+}
+
+/// 游标进一行（LF/IND 共用；区底区内滚，屏底全滚，ONLCR 回列 0）。
+fn advance_line(window: &Window, columns: usize, rows: usize, cursor: usize) -> usize {
+    let (top, bot) = region_of(rows);
+    let row = cursor / columns;
+    if row == bot {
+        scroll_up(window, columns, top, bot, 1);
+        bot * columns
+    } else if row + 1 >= rows {
+        scroll_up(window, columns, 0, rows - 1, 1);
+        (rows - 1) * columns
+    } else {
+        (row + 1) * columns
+    }
+}
+
+/// 可打印前的延迟回卷消费（pending → 折行；宽形不够两格 → 折行）。
+fn consume_wrap(window: &Window, columns: usize, rows: usize, cursor: usize, width: usize) -> usize {
+    let mut cursor = cursor;
+    if WRAP_PEND.load(Relaxed) != 0 {
+        WRAP_PEND.store(0, Relaxed);
+        cursor = advance_line(window, columns, rows, cursor);
+    }
+    if width == 2 && cursor % columns == columns - 1 {
+        // 宽形行尾仅剩一格：先折（与中文排版惯例一致）。
+        cursor = advance_line(window, columns, rows, cursor);
+    }
+    cursor
+}
 
 pub(super) fn put(byte: u8) {
     let Some(window) = Window::decode(BASE.load(Relaxed), GEOMETRY.load(Relaxed)) else {
         return;
     };
-    let columns = (window.width / 8) as usize;
+    let columns = ((window.width / 8) as usize).min(MAX_COLS);
+    let rows = ((window.height / 16) as usize).min(MAX_ROWS);
     let mut cursor = CURSOR.load(Relaxed);
+    let (top, bot) = region_of(rows);
+    // ---- 转义解析（先于控制/解码） ----
+    if byte == 0x1B && PHASE.load(Relaxed) == 0 {
+        // ESC 入口：常态下进入相位 1（相位 2 内的中止逻辑已在下方分支处理）。
+        PHASE.store(1, Relaxed);
+        DECODE.store(0, Relaxed);
+        return;
+    }
+    let phase = PHASE.load(Relaxed);
+    if phase == 1 {
+        if byte == b'[' {
+            PHASE.store(2, Relaxed);
+            CSI_LEN.store(0, Relaxed);
+            DECODE.store(0, Relaxed);
+            return;
+        }
+        if byte == 0x1B {
+            return; // 连续 ESC 维持相位
+        }
+        PHASE.store(0, Relaxed);
+        leave_scrollback(&window, columns, rows);
+        match byte {
+            b'7' => {
+                SAVED.store(cursor, Relaxed);
+                return;
+            }
+            b'8' => {
+                let s = SAVED.load(Relaxed);
+                if s != usize::MAX && s < rows * columns {
+                    hide_cursor(&window, columns, cursor);
+                    CURSOR.store(s, Relaxed);
+                    redraw_cursor(&window, columns);
+                }
+                return;
+            }
+            b'D' => {
+                // IND：行进（区底滚）。
+                hide_cursor(&window, columns, cursor);
+                cursor = advance_line(&window, columns, rows, cursor);
+                CURSOR.store(cursor, Relaxed);
+                redraw_cursor(&window, columns);
+                return;
+            }
+            b'M' => {
+                // RI：区顶上滚一行，否则上移。
+                let row = cursor / columns;
+                hide_cursor(&window, columns, cursor);
+                if row == top {
+                    scroll_down(&window, columns, top, bot, 1);
+                } else {
+                    cursor = cursor.saturating_sub(columns);
+                    CURSOR.store(cursor, Relaxed);
+                }
+                redraw_cursor(&window, columns);
+                return;
+            }
+            _ => return, // 其余 ESC 序列 v1 静默忽略（宁缺勿猜）
+        }
+    }
+    if phase == 2 {
+        let len = CSI_LEN.load(Relaxed) as usize;
+        if (0x40..=0x7E).contains(&byte) {
+            PHASE.store(0, Relaxed);
+            DECODE.store(0, Relaxed);
+            leave_scrollback(&window, columns, rows);
+            // SAFETY：单执行上下文（IRQ-off 串行，efi_console 契约）独占访问。
+            let buf = unsafe { &CSI_BUF };
+            dispatch_csi(&window, columns, rows, byte, buf, len);
+            return;
+        }
+        if (byte == 0x1B) || (byte < 0x20) {
+            // C0/新 ESC 中止序列：复位相位，字节按常态落回。
+            PHASE.store(0, Relaxed);
+            if byte == 0x1B {
+                PHASE.store(1, Relaxed);
+                return;
+            }
+        } else if matches!(byte, b'0'..=b'9' | b';' | b'?' | b':' | b'<' | b'=' | b'>')
+            || (0x20..=0x2F).contains(&byte)
+        {
+            if len < 24 {
+                // SAFETY：同上。
+                unsafe { CSI_BUF[len] = byte };
+                CSI_LEN.store(len as u8 + 1, Relaxed);
+            } else {
+                PHASE.store(0, Relaxed); // 超长序列丢弃
+            }
+            return;
+        } else {
+            PHASE.store(0, Relaxed);
+            return;
+        }
+    }
+    // ---- 控制字节（先于解码器；复位半途序列） ----
     if byte == 12 {
+        leave_scrollback(&window, columns, rows);
+        let blank = current_cell(0);
+        // SAFETY：单执行上下文契约。
+        let screen = unsafe { &mut SCREEN };
+        for y in 0..rows {
+            for x in 0..columns {
+                screen[y][x] = blank;
+            }
+        }
         for y in 0..window.height {
             for x in 0..window.width {
                 window.pixel(x, y, 0);
             }
         }
         CURSOR.store(0, Relaxed);
+        WRAP_PEND.store(0, Relaxed);
+        DECODE.store(0, Relaxed);
         return;
     }
     if byte == 8 {
+        leave_scrollback(&window, columns, rows);
+        hide_cursor(&window, columns, cursor);
         CURSOR.store(cursor.saturating_sub(1), Relaxed);
+        WRAP_PEND.store(0, Relaxed);
+        DECODE.store(0, Relaxed);
+        redraw_cursor(&window, columns);
         return;
     }
-    if byte == b'\n' && cursor < columns * (window.height / 16) as usize {
-        cursor += columns - cursor % columns;
+    if byte == b'\r' {
+        leave_scrollback(&window, columns, rows);
+        hide_cursor(&window, columns, cursor);
+        CURSOR.store((cursor / columns) * columns, Relaxed);
+        WRAP_PEND.store(0, Relaxed);
+        DECODE.store(0, Relaxed);
+        redraw_cursor(&window, columns);
+        return;
     }
-    let rows = (window.height / 16) as usize;
-    if cursor >= rows * columns {
-        // Copy top-down by complete aligned pixels. The stride padding belongs
-        // to the firmware and must not be touched or used as console storage.
-        let end = (rows * 16) as u64;
-        for y in 0..end {
-            for x in 0..columns as u64 * 8 {
-                let color = if y + 16 < end {
-                    let src = window.base + ((y + 16) * window.stride + x) * 4;
-                    unsafe { core::ptr::read_volatile(src as *const u32) }
-                } else {
-                    0
-                };
-                window.pixel(x, y, color);
-            }
+    if byte == b'\t' {
+        leave_scrollback(&window, columns, rows);
+        hide_cursor(&window, columns, cursor);
+        let col = cursor % columns;
+        let next = ((col / 8) + 1) * 8;
+        cursor += if next < columns { next - col } else { columns - col };
+        CURSOR.store(cursor, Relaxed);
+        WRAP_PEND.store(0, Relaxed);
+        DECODE.store(0, Relaxed);
+        redraw_cursor(&window, columns);
+        return;
+    }
+    if byte < 0x20 {
+        DECODE.store(0, Relaxed);
+        if byte == b'\n' {
+            // LF（ONLCR）：行进回列 0；pending 随之行进（满行后紧跟 LF 不
+            // 产生空行——延迟回卷语义）。
+            leave_scrollback(&window, columns, rows);
+            hide_cursor(&window, columns, cursor);
+            cursor = advance_line(&window, columns, rows, cursor);
+            CURSOR.store(cursor, Relaxed);
+            WRAP_PEND.store(0, Relaxed);
+            redraw_cursor(&window, columns);
         }
-        cursor -= columns;
-    }
-    CURSOR.store(cursor, Relaxed);
-    if byte == b'\n' {
         return;
     }
+    // ---- 可打印路径：UTF-8 解码 → cell 写入 + 同步 blit ----
+    leave_scrollback(&window, columns, rows);
+    let (state, cp) = confont::decode_step(DECODE.load(Relaxed), byte);
+    DECODE.store(state, Relaxed);
+    let Some(cp) = cp else {
+        return; // 序列未完成（等续字节）或非法（已复位，下字节从零起）
+    };
+    if cp == 0x7F {
+        return;
+    }
+    if cp < 0x20 {
+        return;
+    }
+    let width = if cp < 0x80 {
+        1
+    } else {
+        confont::width_of(cp)
+    };
+    cursor = consume_wrap(&window, columns, rows, cursor, width);
     let (x, y) = (cursor % columns, cursor / columns);
-    if let Some(glyph) = berry_fbcon::font::glyph(byte) {
-        for (row, bits) in glyph.iter().enumerate() {
-            for col in 0..8 {
-                let white = bits & (0x80 >> col) != 0;
-                window.pixel(
-                    (x * 8 + col) as u64,
-                    (y * 16 + row) as u64,
-                    if white { 0x00ff_ffff } else { 0 },
-                );
-            }
+    let cell = current_cell(cp);
+    // SAFETY：单执行上下文契约。
+    let screen = unsafe { &mut SCREEN };
+    screen[y][x] = cell;
+    if width == 2 {
+        if x + 1 < columns {
+            screen[y][x + 1] = current_cell(0); // 宽形尾格空白（头格渲染覆盖）
         }
-        CURSOR.store(cursor + 1, Relaxed);
+        if let Some(glyph) = confont::wide(cp) {
+            blit_wide(&window, x, y, glyph, cell);
+        }
+    } else if cp < 0x80 {
+        if let Some(glyph) = confont::ascii(cp as u8) {
+            blit_narrow(&window, x, y, glyph, cell);
+        } else {
+            screen[y][x] = current_cell(0);
+        }
+    } else if let Some(glyph) = confont::narrow(cp) {
+        blit_narrow(&window, x, y, glyph, cell);
+    } else {
+        // 无字形码点：占位框（一格），宁缺勿猜。
+        blit_narrow(&window, x, y, confont::placeholder(), cell);
     }
+    // 进格：满列 → 延迟回卷 pending（游标驻留行尾）。
+    let col = cursor % columns;
+    if col + width >= columns {
+        WRAP_PEND.store(1, Relaxed);
+        CURSOR.store((cursor / columns) * columns + columns - 1, Relaxed);
+    } else {
+        CURSOR.store(cursor + width, Relaxed);
+    }
+    redraw_cursor(&window, columns);
 }
