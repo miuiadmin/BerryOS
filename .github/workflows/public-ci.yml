@@ -107,6 +107,12 @@ jobs:
           just build-user-watch
           python3 -B tools/smoke-forms.py --output out/logs/forms
 
+      - name: ARM64 admission signature chain truth (signed and tampered)
+        # 验签守卫真值面：现场构造带签 rootfs（.sig 伴生 + etc/trust-pk）
+        # → `eco: app APPDEMO sig ok` 恰一；信封尾字节翻转 → `sig bad`。
+        # dev 档宽容装载（§2 裁决 4/5）由 deferral 行钉板。
+        run: python3 -B tools/smoke-signed-app.py --output out/logs/signed-app
+
       - name: ARM64 API v1 generated SDK application cold boot
         run: python3 -B tools/smoke-sdk-scaffold.py --output out/logs/sdk-scaffold
 
