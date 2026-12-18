@@ -458,7 +458,18 @@ pub fn find_free_cluster(
         let free = match bits {
             FatBits::Fat12 => matches!(fat12_entry(fat, c), Some(FatEntry::Free)),
             FatBits::Fat16 => matches!(fat16_entry(fat, c), Some(FatEntry::Free)),
-            FatBits::Fat32 => matches!(fat32_entry(fat, c), Some(FatEntry::Free)),
+            FatBits::Fat32 => {
+                // Fixed-width entries: walk the rest of the bounded range as
+                // whole 4-byte words, keeping the low 28 bits only (the
+                // reserved high nibble is masked, never validated, exactly as
+                // `fat32_entry` does). `end <= fat.len() / 4`, so every word
+                // is whole and a partial tail is never read.
+                let stop = end as usize * 4;
+                return fat[c as usize * 4..stop]
+                    .chunks_exact(4)
+                    .position(|e| u32le(e, 0) & FAT32_MASK == 0)
+                    .map(|i| c + i as u32);
+            }
         };
         if free {
             return Some(c);
@@ -1683,6 +1694,82 @@ mod tests {
             fat16_set(&mut full, c, FAT16_EOC).unwrap();
         }
         assert_eq!(find_free_cluster(&full, 2, 7, FatBits::Fat16), None);
+    }
+
+    #[test]
+    fn find_free_cluster_fat32() {
+        // FAT32 arm: fixed-width 4-byte entries (entry n at 4n), low 28 bits
+        // only. 48 bytes hold entries 0..=11; cluster_count 10 puts the scan
+        // bound at 12.
+        let mut fat = [0u8; 48];
+        fat32_set(&mut fat, 2, FAT32_EOC).unwrap();
+        fat32_set(&mut fat, 3, 4).unwrap(); // Next
+        fat32_set(&mut fat, 4, FAT32_BAD).unwrap();
+        // Reserved high nibble: 0xF000_0000 is Free and 0xFFFF_FFF8 is Eoc
+        // once masked. fat32_set refuses values above FAT32_MASK, so these are
+        // written raw. Entry 7 carries reserved value 1 (malformed, skipped).
+        fat[20..24].copy_from_slice(&0xF000_0000u32.to_le_bytes()); // entry 5
+        fat[24..28].copy_from_slice(&0xFFFF_FFF8u32.to_le_bytes()); // entry 6
+        fat[28..32].copy_from_slice(&1u32.to_le_bytes()); // entry 7
+        fat32_set(&mut fat, 10, FAT32_EOC).unwrap();
+        fat32_set(&mut fat, 11, 5).unwrap();
+        // Entries 8 and 9 are zero. First free: 5 from the start, 8 after the
+        // Eoc and the malformed entry, 9 from 9, nothing from 10 on.
+        assert_eq!(find_free_cluster(&fat, 2, 10, FatBits::Fat32), Some(5));
+        assert_eq!(find_free_cluster(&fat, 0, 10, FatBits::Fat32), Some(5)); // from clamped to 2
+        assert_eq!(find_free_cluster(&fat, 1, 10, FatBits::Fat32), Some(5));
+        assert_eq!(find_free_cluster(&fat, 6, 10, FatBits::Fat32), Some(8));
+        assert_eq!(find_free_cluster(&fat, 9, 10, FatBits::Fat32), Some(9));
+        assert_eq!(find_free_cluster(&fat, 10, 10, FatBits::Fat32), None);
+        assert_eq!(find_free_cluster(&fat, 12, 10, FatBits::Fat32), None); // from at the bound
+        assert_eq!(find_free_cluster(&fat, u32::MAX, 10, FatBits::Fat32), None);
+        // Domain bound: a narrower cluster_count stops the scan before entry 5.
+        assert_eq!(find_free_cluster(&fat, 2, 3, FatBits::Fat32), None);
+        assert_eq!(find_free_cluster(&fat, 2, 6, FatBits::Fat32), Some(5));
+        assert_eq!(find_free_cluster(&fat, 2, 0, FatBits::Fat32), None);
+        // A huge cluster_count is clamped by the table size, never overflowed.
+        assert_eq!(find_free_cluster(&fat, 2, u32::MAX, FatBits::Fat32), Some(5));
+        // Short table: only whole entries count. 34 bytes leave entry 8
+        // partial (bound 8, not scanned); 36 bytes make it whole.
+        assert_eq!(find_free_cluster(&fat[..34], 6, 10, FatBits::Fat32), None);
+        assert_eq!(find_free_cluster(&fat[..36], 6, 10, FatBits::Fat32), Some(8));
+        // 26 bytes leave entry 6 partial (never read): entry 5 is still found
+        // from 2, while from 6 the range is empty.
+        assert_eq!(find_free_cluster(&fat[..26], 2, 10, FatBits::Fat32), Some(5));
+        assert_eq!(find_free_cluster(&fat[..26], 6, 10, FatBits::Fat32), None);
+        assert_eq!(find_free_cluster(&fat[..7], 2, 10, FatBits::Fat32), None); // one whole entry
+        // Oracle: from every start, the chunked scan agrees with a plain
+        // per-entry walk over fat32_entry (the decode it replaces).
+        for start in 2..=12u32 {
+            let want = (start..12u32).find(|&k| fat32_entry(&fat, k) == Some(FatEntry::Free));
+            assert_eq!(find_free_cluster(&fat, start, 10, FatBits::Fat32), want, "start={start}");
+        }
+        // Wider mixed table: free every 7th entry (every other one carries the
+        // high nibble), Bad every 5th, Eoc every 3rd, malformed every 11th,
+        // Next otherwise. Same oracle from every start.
+        let mut big = vec![0u8; 4 * 300];
+        for n in 2..300u32 {
+            let v = if n % 7 == 0 {
+                if n % 14 == 0 {
+                    0xF000_0000 // Free with the reserved high nibble set
+                } else {
+                    0
+                }
+            } else if n % 5 == 0 {
+                0xFFFF_FFF7 // Bad with the high nibble set
+            } else if n % 3 == 0 {
+                0xFFFF_FFFF // Eoc with the high nibble set
+            } else if n % 11 == 0 {
+                1 // reserved value in a file-cluster slot: malformed
+            } else {
+                0xF000_0000 | n // Next(n) with the high nibble set
+            };
+            big[n as usize * 4..n as usize * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for start in 2..=300u32 {
+            let want = (start..300u32).find(|&k| fat32_entry(&big, k) == Some(FatEntry::Free));
+            assert_eq!(find_free_cluster(&big, start, 298, FatBits::Fat32), want, "start={start}");
+        }
     }
 
     #[test]
