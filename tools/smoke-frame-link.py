@@ -81,7 +81,17 @@ def verify(raw):
                     return dict(target=target, period=period, done=done, misses=misses,
                                 applied_at=at, floor=floor, released_at=release,
                                 fr=[a, r, p], log_sha256=hashlib.sha256(raw).hexdigest())
-    raise ValueError('no correlated successful boost and expired withdrawal')
+
+    # Report why the captured rows failed without changing the acceptance path.
+    stamps = {done: misses for _, _, done, misses in senders}
+    matched = [row for row in rows if row[1] in stamps]
+    timely = [row for row in matched if 0 <= row[2] - row[1] <= TTL]
+    boosts = [row for row in timely if row[3] == stamps[row[1]] * 128
+              and row[4] >= row[6] >= 1 and row[5] == 0]
+    rejected = max((row[5] for row in matched), default=0)
+    raise ValueError('no correlated successful boost and expired withdrawal: '
+                     f'sends={len(senders)} pm={len(rows)} matched={len(matched)} '
+                     f'timely={len(timely)} boosts={len(boosts)} max_rejected={rejected}')
 
 
 def self_test():
@@ -115,8 +125,22 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError(prefix)
+    no_pm = b''.join(line for line in good.splitlines(keepends=True) if not line.startswith(b'BFR PM '))
+    for sample, expected in [
+        (no_pm, 'sends=3 pm=0 matched=0 timely=0 boosts=0 max_rejected=0'),
+        (good.replace(b'fr=1/0/1', b'fr=1/2/1'), 'timely=1 boosts=0 max_rejected=2'),
+        (good.replace(b'at=180000000', b'at=410000001').replace(
+            b'at=410000001 floor=0', b'at=410000002 floor=0'), 'matched=2 timely=0 boosts=0'),
+        (good.replace(b'floor=0', b'floor=128'), 'timely=1 boosts=1 max_rejected=0'),
+    ]:
+        try:
+            verify(sample)
+        except ValueError as exc:
+            require(expected in str(exc), f'wrong frame-link diagnostic: {exc}')
+        else:
+            raise AssertionError(expected)
     test_cleanup()
-    print('frame-link verifier: positive, 23 negative fixtures and cleanup passed')
+    print('frame-link verifier: positive, 23 negative fixtures, 4 diagnostic checks and cleanup passed')
 
 
 def digest(path):
