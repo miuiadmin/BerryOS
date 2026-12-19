@@ -557,42 +557,42 @@ since = "api1"
 # Semantic session surface (轮12)：仅登记实验面，升档须过 api1_manifest promotion_gate。
 [[op]]
 proto = "berry-semproto"
-name = "TREE_QUERY"
+name = "OP_TREE_QUERY"
 op = 0x01
 stability = "experimental"
 since = "api1"
 
 [[op]]
 proto = "berry-semproto"
-name = "SEM_ACTIVATE"
+name = "OP_SEM_ACTIVATE"
 op = 0x02
 stability = "experimental"
 since = "api1"
 
 [[op]]
 proto = "berry-semproto"
-name = "SEM_FOCUS"
+name = "OP_SEM_FOCUS"
 op = 0x03
 stability = "experimental"
 since = "api1"
 
 [[op]]
 proto = "berry-semproto"
-name = "SEM_ADJUST"
+name = "OP_SEM_ADJUST"
 op = 0x04
 stability = "experimental"
 since = "api1"
 
 [[op]]
 proto = "berry-semproto"
-name = "SEM_TEXT_EDIT"
+name = "OP_SEM_TEXT_EDIT"
 op = 0x05
 stability = "experimental"
 since = "api1"
 
 [[op]]
 proto = "berry-semproto"
-name = "SEM_SEARCH_FILTER"
+name = "OP_SEM_SEARCH_FILTER"
 op = 0x06
 stability = "experimental"
 since = "api1"
