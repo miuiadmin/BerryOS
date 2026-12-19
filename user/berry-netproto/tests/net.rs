@@ -927,3 +927,27 @@ fn tcp_psh_urg_ignored() {
     assert!(t.flags.syn && t.flags.ack);
     assert_eq!(t.mss, Some(1460));
 }
+
+#[test]
+fn long_checksum_matches_per_word_end_around_carry() {
+    fn reference(bytes: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        for word in bytes.chunks(2) {
+            let low = word.get(1).copied().unwrap_or(0);
+            sum += u32::from(u16::from_be_bytes([word[0], low]));
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+    let mut input = vec![0xff; 524_291];
+    for pass in 0..2 {
+        if pass == 1 {
+            for (i, byte) in input.iter_mut().enumerate() {
+                *byte = (i * 19 + i / 13) as u8;
+            }
+        }
+        for n in [0, 1, 65_535, 65_536, 65_537, 131_074, 131_075, 131_076, 524_290, 524_291] {
+            assert_eq!(berry_netproto::checksum_rfc1071(&input[..n]), reference(&input[..n]), "n={n}");
+        }
+    }
+}

@@ -30,15 +30,17 @@ impl Rect {
     }
 
     /// 右边界（开区间）。
+    /// Saturates to `usize::MAX` on overflow.
     #[inline]
     pub const fn right(&self) -> usize {
-        self.x + self.w
+        self.x.saturating_add(self.w)
     }
 
     /// 下边界（开区间）。
+    /// Saturates to `usize::MAX` on overflow.
     #[inline]
     pub const fn bottom(&self) -> usize {
-        self.y + self.h
+        self.y.saturating_add(self.h)
     }
 
     /// 空矩形。
@@ -451,6 +453,73 @@ mod tests {
         assert_eq!(Dirty { bar: Some(huge), pct: Some(huge) }.area(), MAX);
         assert_eq!(Dirty { bar: None, pct: Some(huge) }.area(), MAX);
         assert_eq!(Dirty::default().area(), 0);
+    }
+
+    /// `right`/`bottom` saturate instead of wrapping when `x + w` or `y + h`
+    /// exceeds `usize::MAX`: `contains` stays exact for every representable pixel
+    /// below the clamped endpoint, touching adjacent edges (including at the
+    /// clamp boundary) never count as overlaps, and `union` returns the widest
+    /// representable bounding box.
+    #[test]
+    fn rect_right_and_bottom_saturate_on_overflow() {
+        const MAX: usize = usize::MAX;
+        // Overflows on both axes: true extent is [MAX-5, MAX+5) x [MAX-5, MAX+5),
+        // so the exclusive endpoints clamp to MAX.
+        let huge = Rect::new(MAX - 5, MAX - 5, 10, 10);
+        assert_eq!((huge.right(), huge.bottom()), (MAX, MAX));
+        // Same origin, exact fit: lands on MAX without overflowing.
+        let edge = Rect::new(MAX - 5, MAX - 5, 5, 5);
+        assert_eq!((edge.right(), edge.bottom()), (MAX, MAX));
+        // One axis overflowing, and no overflow at all.
+        assert_eq!(Rect::new(MAX - 5, 0, 10, 5).right(), MAX);
+        assert_eq!(Rect::new(0, MAX - 5, 5, 10).bottom(), MAX);
+        let small = Rect::new(MAX - 10, MAX - 10, 5, 5);
+        assert_eq!((small.right(), small.bottom()), (MAX - 5, MAX - 5));
+
+        // contains: every representable pixel below the clamped endpoint is
+        // reported; the clamped coordinate itself stays outside (open interval).
+        assert!(huge.contains(MAX - 5, MAX - 5), "origin");
+        assert!(huge.contains(MAX - 1, MAX - 1), "last representable pixel");
+        assert!(!huge.contains(MAX, MAX - 1), "x at the clamp");
+        assert!(!huge.contains(MAX - 1, MAX), "y at the clamp");
+        assert!(!huge.contains(MAX - 6, MAX - 5), "left of the origin");
+        assert!(!huge.contains(MAX - 5, MAX - 6), "above the origin");
+
+        // overlaps: shared representable pixels, with either or both sides
+        // overflowing.
+        let inner = Rect::new(MAX - 2, MAX - 2, 1, 1);
+        let shifted = Rect::new(MAX - 3, MAX - 3, 10, 10);
+        assert!(huge.overlaps(inner) && inner.overlaps(huge), "overflowing vs contained");
+        assert!(huge.overlaps(shifted) && shifted.overlaps(huge), "both overflowing");
+        assert!(huge.overlaps(edge) && edge.overlaps(huge), "overflowing vs exact fit");
+        // Touching adjacent edges are not overlaps, even at the clamp boundary:
+        // a rect ending exactly at MAX and one starting at MAX share no pixel.
+        let before = Rect::new(MAX - 15, MAX - 5, 10, 10);
+        assert!(!before.overlaps(huge) && !huge.overlaps(before), "ends exactly at huge.x");
+        let above = Rect::new(MAX - 5, MAX - 15, 10, 10);
+        assert!(!above.overlaps(huge) && !huge.overlaps(above), "ends exactly at huge.y");
+        let after = Rect::new(MAX, MAX - 5, 10, 5);
+        assert!(!edge.overlaps(after) && !after.overlaps(edge), "ends at MAX vs starts at MAX");
+        let below = Rect::new(MAX - 5, MAX, 5, 10);
+        assert!(!edge.overlaps(below) && !below.overlaps(edge), "bottom at MAX vs top at MAX");
+        // One pixel past the touching edge is a real overlap again.
+        assert!(Rect::new(MAX - 15, MAX - 5, 11, 10).overlaps(huge));
+        assert!(Rect::new(MAX - 5, MAX - 15, 10, 11).overlaps(huge));
+
+        // union: widest representable bounding box; both endpoints land exactly
+        // on MAX (no wrap, no underflow in the width/height subtraction).
+        assert_eq!(huge.union(inner), edge);
+        assert_eq!(inner.union(huge), edge);
+        assert_eq!(huge.union(shifted), edge);
+        let far = Rect::new(MAX - 10, MAX - 8, 3, 3);
+        let merged = huge.union(far);
+        assert_eq!(merged, Rect::new(MAX - 10, MAX - 8, 10, 8));
+        assert_eq!(far.union(huge), merged);
+        assert_eq!((merged.right(), merged.bottom()), (MAX, MAX));
+        assert!(merged.contains(MAX - 10, MAX - 8), "far origin");
+        assert!(merged.contains(MAX - 8, MAX - 6), "far last pixel");
+        assert!(merged.contains(MAX - 1, MAX - 1), "huge last pixel");
+        assert!(!merged.contains(MAX, MAX), "clamped corner stays outside");
     }
 
     /// 屏幕边长帽恰界：恰 2^15 照收，多 1 就拒——宽、高各自独立判。
