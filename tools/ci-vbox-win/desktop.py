@@ -1,5 +1,4 @@
 """Windows Shell open and visible-window checks for the exact public .cmd pair."""
-import json
 from pathlib import Path
 import subprocess
 import sys
@@ -27,15 +26,14 @@ WINDOW = r'''
 $ErrorActionPreference = 'Stop'
 $limit = [DateTime]::UtcNow.AddSeconds(45)
 do {
-    $vm = Get-Process -Name VirtualBoxVM -ErrorAction SilentlyContinue | Where-Object {
-        $_.Path -eq $env:BERRY_GUI_EXE -and $_.MainWindowHandle -ne 0 -and
-        $_.MainWindowTitle.Contains($env:BERRY_VM_NAME)
-    } | Select-Object -First 1
-    if ($vm) {
-        [ordered]@{exe='VirtualBoxVM.exe';pid=$vm.Id;visible=$true;vm=$env:BERRY_VM_NAME} | ConvertTo-Json -Compress
-        exit 0
+    foreach ($vm in [Diagnostics.Process]::GetProcessesByName('VirtualBoxVM')) {
+        if (!$vm.HasExited -and $vm.MainWindowHandle -ne 0 -and
+            $vm.MainWindowTitle.Contains($env:BERRY_VM_NAME) -and $vm.MainModule.FileName -eq $env:BERRY_GUI_EXE) {
+            [Console]::WriteLine($vm.Id)
+            exit 0
+        }
     }
-    Start-Sleep -Milliseconds 500
+    [Threading.Thread]::Sleep(500)
 } while ([DateTime]::UtcNow -lt $limit)
 throw 'No visible VirtualBoxVM window with the expected title'
 '''
@@ -53,6 +51,23 @@ class Desktop(verify.VBox):
         if proc.returncode:
             raise RuntimeError(proc.stderr.decode('utf-8', 'replace')[-900:])
         return proc.stdout.decode('utf-8-sig').strip()
+
+    def check_rejection(self, script, source):
+        # Corrupt a disposable copy, never the disk being installed. Require the
+        # checksum-specific failure, not just an arbitrary non-zero exit code.
+        trial = self.work / 'tamper-test'
+        (trial / 'kit').mkdir(parents=True)
+        sample = bytearray(source.read_bytes())
+        sample[-1] ^= 1
+        (trial / 'kit' / source.name).write_bytes(sample)
+        (trial / script.name).write_bytes(script.read_bytes())
+        proc = subprocess.run([self.env['COMSPEC'], '/d', '/c', script.name], cwd=trial,
+                              env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=50)
+        if (proc.returncode != 1 or b'VDI checksum mismatch' not in proc.stderr + proc.stdout
+                or (self.work / self.name).exists() or self.name in self.run('list', 'vms')):
+            reason = (proc.stderr + proc.stdout).decode('utf-8', 'replace')[-1000:]
+            raise RuntimeError(f'Unexpected installer tamper test: {proc.returncode}: {reason}')
+        self.details['tampered_disk_rejected_before_creation'] = True
 
     def start(self, source):
         if self.engine != 'interpreter':
@@ -74,6 +89,7 @@ class Desktop(verify.VBox):
         with script.open('xb') as f:
             f.write(fixture.installer(mode))
         self.details = {'verb': 'open', 'installer_sha256': verify.digest(script)}
+        self.check_rejection(script, source)
         try:
             self.powershell(OPEN)
         except Exception:
@@ -110,7 +126,8 @@ class Desktop(verify.VBox):
             raise RuntimeError('Installer exited but VM is not running')
         if not (self.work / self.name / 'System.vdi').is_file():
             raise RuntimeError('Expected a private clone')
-        self.details['window'] = json.loads(self.powershell(WINDOW))
+        pid = int(self.powershell(WINDOW))
+        self.details['window'] = dict(exe='VirtualBoxVM.exe', pid=pid, visible=True, vm=self.name)
         self.details['session_name'] = fields.get('SessionName')
         print('Shell open:', self.details, flush=True)
 

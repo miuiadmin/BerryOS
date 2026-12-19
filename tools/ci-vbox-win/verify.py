@@ -224,10 +224,19 @@ class VBox:
     def close(self):
         if not self.created:
             return
-        if self.state() in ('running','paused','stuck'):
+        deadline = time.monotonic()+20
+        def cleanup_state():
+            # After an unsuccessful launch the COM object may still be unlocking.
+            while True:
+                try:
+                    return self.state()
+                except RuntimeError as exc:
+                    if 'The object is not ready' not in str(exc) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.6)
+        if cleanup_state() in ('running','paused','stuck'):
             self.vm('controlvm','poweroff')
-        deadline = time.monotonic()+15
-        while self.state() not in ('poweroff','aborted'):
+        while cleanup_state() not in ('poweroff','aborted'):
             if time.monotonic() > deadline:
                 raise RuntimeError('Guest not stopped; temporary VM retained for inspection.')
             time.sleep(.5)
@@ -239,7 +248,7 @@ class VBox:
                 return
             except RuntimeError as exc:
                 if ('locked' not in str(exc).lower() or time.monotonic() >= deadline
-                        or self.state() not in ('poweroff','aborted')):
+                        or cleanup_state() not in ('poweroff','aborted')):
                     raise
                 time.sleep(.6)
 
@@ -346,6 +355,7 @@ def audit(root, plan, frontend):
             desktop = result['desktop']
             window = desktop['window']
             if (desktop['verb'] != 'open' or desktop['exit_code'] != 0
+                    or desktop.get('tampered_disk_rejected_before_creation') is not True
                     or desktop['installer_sha256'] != fixture.PINS[variant]['cmd']
                     or not window['visible'] or window['exe'] != 'VirtualBoxVM.exe'
                     or window['vm'] != 'BerryOS-165d780ed-IEM-' + variant or window['pid'] <= 0):

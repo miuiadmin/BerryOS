@@ -1,4 +1,4 @@
-"""Replay the two public VDI envelopes and installers from Actions 50499712520."""
+"""Replay the VDI envelopes from Actions 50499712520 and verify the current installer pair."""
 import hashlib
 from pathlib import Path
 import struct
@@ -11,13 +11,13 @@ PINS = {
         'raw': 'df33da048722cac636b81cbb38de27e467dcda20fafe21ce2e7cc5188c2b76c5',
         'ids': '1485996aec6afd4994bd94ec0f42d5884d4ada8f4c49a040a7639400a9039d19',
         'vdi': '95fd81f121f10dac9d47e2d5284b2af83e9a1ca26d4ab3d7c0563d7ac1344e67',
-        'cmd': '7e840353d1f9bb620c0a5caadf76011ea7613db630c99bba7e8e4c060423cbac',
+        'cmd': 'b7aaa3646d3dfa559ca07a869e53ccbb3a2c67426f72f2c12bcfdc9b4e1aaa2c',
     },
     'Standard': {
         'raw': '12f11b2f03caf19657a76a9addc649b2dc773d019f6c14a460bfb4b9d4ad8d5e',
         'ids': '26654f91366ad94488ce4c655d88d7672f9ff9062b6ed14dadba3946a58983c3',
         'vdi': '4c3de8242c408bacfbc6add8da022a8afee712ca2638f68bd2222ea8228790c5',
-        'cmd': '5866491b47e12b7de162c94609e423e93c5f2ad067375c81264af70ffac3911c',
+        'cmd': '57df632236bc619bbf33ee2ce0e93e05c4d84f6990adf7018ff98745a9d240b2',
     },
 }
 

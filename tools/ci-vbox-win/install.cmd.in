@@ -16,7 +16,7 @@ set "DISK=%ROOT%\%VM%\System.vdi"
 if not errorlevel 1 goto exists
 if exist "%ROOT%\%VM%" goto exists
 if not exist "%SOURCE%" goto failed
-powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; if ((Get-FileHash -LiteralPath $env:SOURCE -Algorithm SHA256).Hash -ne $env:HASH) {exit 1}" || goto failed
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $stream=[IO.File]::OpenRead($env:SOURCE); try { $sha=[Security.Cryptography.SHA256]::Create(); try { $actual=[BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') } finally { $sha.Dispose() } } finally { $stream.Dispose() }; if ($actual -ne $env:HASH) { [Console]::Error.WriteLine('VDI checksum mismatch'); exit 1 }; exit 0" || goto failed
 if not exist "%ROOT%" mkdir "%ROOT%"
 if not exist "%ROOT%" goto failed
 "%VBOX%" createvm --name "%VM%" --basefolder "%ROOT%" --ostype Other_64 --register || goto failed
@@ -43,6 +43,6 @@ goto stop
 echo Setup stopped. Check the error above, the extracted VDI and VirtualBox Manager.
 echo No existing VM was deleted. A partially created VM may need manual review.
 :stop
-pause
+if not defined CI pause
 popd
 exit /b 1
