@@ -802,6 +802,20 @@ impl LoopHost {
         if self.pending_spawn.is_some() || self.opening.is_some() { S::Ok } else { S::Unsupported }
     }
 
+    fn focus_live(&mut self, ui: &mut UiMain, id: u32) -> gp::tree_query::ActionStatus {
+        use gp::tree_query::ActionStatus as S;
+        if !self.tree_activate || self.fgst.fg || self.covered_by_app() || self.switcher.is_some()
+            || self.opening.is_some() || self.pending_spawn.is_some() || self.desktop.tabs.cur != 0 { return S::Unsupported; }
+        let Some(snap) = SemSnapshot::dump(ui) else { return S::Unsupported; };
+        let Some(i) = snap.scratch[..snap.entries()].iter().position(|r| r.node_id == id) else { return S::NoSuchNode; };
+        let r = &snap.scratch[i];
+        if r.actions & berry_ui::sem::A11Y_ACTION_FOCUS == 0 { return S::NotFocusable; }
+        if r.state & A11Y_STATE_VISIBLE == 0 { return S::NotVisible; }
+        if r.state & A11Y_STATE_DISABLED != 0 { return S::Disabled; }
+        let Some(node) = ui.a11y_iter().nth(i).map(|e| e.node) else { return S::NoSuchNode; };
+        if ui.set_focus(Some(node)).is_err() { return S::NotFocusable; }
+        S::Ok
+    }
     fn tree_query_recv(&mut self, ui: &mut UiMain, now: u64) {
         if self.tree_query_h == 0 || !self.launched || self.tree_query_pending.is_some() { return; }
         let mut raw = [0u8; 256];
@@ -812,6 +826,21 @@ impl LoopHost {
         if rc != 0 { return; }
         if nh == 0 {
             // 与读请求共用防重放水位，先消耗序号，再做不可重试的点击。
+            if let Some(req) = self.tree_query.take_focus(&raw[..n]) {
+                let status = self.focus_live(ui, req.node_id);
+                elog!("launcher: tf node={} {:?}", req.node_id, status);
+                let reply = req.reply(status);
+                let _ = berry_channel_send(self.tree_query_h, reply.as_ptr(), reply.len(), core::ptr::null(), 0);
+                return;
+            }
+            if let Some(req) = self.tree_query.take_focus(&raw[..n]) {
+                let status = self.focus_live(ui, req.node_id);
+                if status == gp::tree_query::ActionStatus::Ok { elog!("launcher: tf node={} ok", req.node_id); }
+                else { elog!("launcher: tf node={} {:?}", req.node_id, status); }
+                let reply = req.reply(status);
+                let _ = berry_channel_send(self.tree_query_h, reply.as_ptr(), reply.len(), core::ptr::null(), 0);
+                return;
+            }
             if let Some(req) = self.tree_query.take_activate(&raw[..n]) {
                 let status = self.activate_live(ui, req.node_id, now);
                 if status == gp::tree_query::ActionStatus::Ok {
