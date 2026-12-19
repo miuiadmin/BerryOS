@@ -34,11 +34,12 @@ def read(path):
 
 def checksum_list(root):
     """Ignore user-created Hardware-* directories, never unrelated files in the kit itself."""
-    paths = sorted(p for p in root.rglob('*') if p.is_file() and p != root/'SHA256SUMS.txt'
-                   and not p.relative_to(root).parts[0].startswith('Hardware-')
-                   and '__pycache__' not in p.relative_to(root).parts)
+    # PureWindowsPath sorts case-insensitively, unlike the Linux build host.
+    paths = (p for p in root.rglob('*') if p.is_file() and p != root/'SHA256SUMS.txt'
+             and not (p.parent != root and p.relative_to(root).parts[0].startswith('Hardware-'))
+             and '__pycache__' not in p.relative_to(root).parts)
     rows = []
-    for path in paths:
+    for path in sorted(paths, key=lambda p: p.relative_to(root).as_posix()):
         require(path.resolve().is_relative_to(root.resolve()) and not path.is_symlink(), 'Linked file in kit')
         rows.append(f'{verify.digest(path)}  {path.relative_to(root).as_posix()}\n')
     return ''.join(rows).encode('utf-8')

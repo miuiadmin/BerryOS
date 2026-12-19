@@ -67,6 +67,17 @@ class Packaging(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'inventory'):
             audit.check(self.stage)
 
+    def test_manifest_order(self):
+        directory = self.work/'test-kit'
+        for name in ('audit/verify.py', 'Verify-Results.py', 'Check-Hardware.cmd', 'Hardware-local/x.json',
+                     'Hardware-unexpected.cmd'):
+            p = directory/name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b'test')
+        items = [line.split('  ', 1)[1] for line in audit.checksum_list(directory).decode().splitlines()]
+        self.assertEqual(items, ['Check-Hardware.cmd', 'Hardware-unexpected.cmd',
+                                 'Verify-Results.py', 'audit/verify.py'])
+
     def test_stale_guest_with_current_host_header(self):
         path = self.gui/'Large/report.json'
         report = audit.read(path)
