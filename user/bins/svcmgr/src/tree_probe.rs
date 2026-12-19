@@ -19,6 +19,13 @@ pub(super) fn provision() -> Option<(Handle, Handle)> {
     channel_pair_try()
 }
 
+// 只读使能绝不隐含动作权。调用点均须先持有 provision 发出的同一会话端。
+pub(super) fn activate_enabled() -> bool {
+    let Some((off, 1)) = cpio_find(H_ROOTFS, b"etc/tree-activate") else { return false; };
+    let mut flag = 0;
+    berry_vmo_read(H_ROOTFS, &mut flag, off, 1) == 0 && flag == b'1'
+}
+
 fn close(h: Handle) {
     if h != 0 {
         let _ = berry_handle_close(h);
@@ -49,7 +56,12 @@ pub(super) fn tree_steady_arm(console: Handle) -> Option<Probe> {
     let child = spawn_rootfs_elf(H_ROOTFS, &SpawnSpec {
         name: b"bin/berryctl", data_off: off, data_len: len,
         stdout: tx, stack_pages: 16, stdin_feed: Some(&[]), stdin_handle: None,
-        args: &[b"tree-query", b"3", b"103"], extra_gifts: &[client],
+        args: if activate_enabled() {
+            &[b"tree-query", b"3", b"103", b"--activate"]
+        } else {
+            &[b"tree-query", b"3", b"103"]
+        },
+        extra_gifts: &[client],
         mmio_vmo: None, mmio_va: 0, intent: 0, force_eager: false,
         env: &[], boot_role: false,
     });

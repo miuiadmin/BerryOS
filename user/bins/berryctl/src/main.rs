@@ -898,8 +898,55 @@ fn svcctl_reload_cmd() {
 }
 
 
-// launcher 只服务三帧。第二轮为小容量探针，首末轮按协议上限取完整树。
-fn tree_query_cmd(rounds: u32, capacity: usize) -> Option<()> {
+fn tree_recv(ch: Handle, msg: &mut [u8; 256]) -> Option<usize> {
+    let until = now().saturating_add(120_000_000_000);
+    loop {
+        let mut gifts = [0; 8];
+        let mut n = msg.len();
+        let mut count = gifts.len();
+        match berry_channel_recv(ch, msg.as_mut_ptr(), &mut n, gifts.as_mut_ptr(), &mut count) {
+            0 => {
+                for &h in &gifts[..count] { let _ = berry_handle_close(h); }
+                if count != 0 { return None; }
+                return Some(n);
+            }
+            BERRY_ERR_AGAIN => {
+                let mut obs = 0;
+                if berry_object_wait_one(ch, SIGNAL_READABLE, until, &mut obs) != 0 { return None; }
+            }
+            _ => return None,
+        }
+    }
+}
+
+// 不打印标签；只选第一个可用的有名桌面按钮，导航与页签不属桌面格。
+fn tree_activate(ch: Handle, records: &[u8]) -> Option<()> {
+    let r = records.chunks_exact(tq::RECORD_LEN).find(|r| {
+        let label = &r[20..20 + r[19] as usize]; // 调用前已逐条通过 valid_record
+        r[16] == 1 && r[17] & 2 != 0 && r[18] & 5 == 1 && !label.is_empty()
+            && !matches!(label, b"home" | b"back" | b"recents") && !label.ends_with(b" tab")
+    })?;
+    let target = u32::from_le_bytes(r[..4].try_into().ok()?);
+    let text = records.chunks_exact(tq::RECORD_LEN).find(|r| r[16] == 2)?;
+    let text_id = u32::from_le_bytes(text[..4].try_into().ok()?);
+    for (seq, node_id, expected, name) in [
+        (4, u32::MAX, tq::ActionStatus::NoSuchNode, "no-such-node"),
+        (5, text_id, tq::ActionStatus::NotActivate, "not-activate"),
+        (6, target, tq::ActionStatus::Ok, "ok"),
+    ] {
+        let req = tq::Activate { seq, node_id };
+        let wire = req.encode()?;
+        if berry_channel_send(ch, wire.as_ptr(), wire.len(), core::ptr::null(), 0) != 0 { return None; }
+        let mut msg = [0; 256];
+        let n = tree_recv(ch, &mut msg)?;
+        if req.parse_reply(&msg[..n])? != expected { return None; }
+        println!("eco: ta node={node_id} status={name}");
+    }
+    Some(())
+}
+
+// 只读模式三轮；动作模式保留前三轮，4/5 号作拒绝探针，6 号点按，7 号复查帧号。
+fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool) -> Option<()> {
     use berry_sys::{berry_handle_duplicate, berry_vmo_commit, berry_vmo_create, berry_vmo_read,
                     berry_vmo_write, RIGHT_TRANSFER, RIGHT_WRITE};
     let ch = gift2_h();
@@ -911,7 +958,7 @@ fn tree_query_cmd(rounds: u32, capacity: usize) -> Option<()> {
     let mut frame = 1;
     let mut tree = 0;
     let mut last_size = 0;
-    for seq in 1..=rounds {
+    for seq in (1..=rounds).chain(activate.then_some(7)) {
         let cap = if seq == 2 { capacity } else { tq::MAX_BYTES };
         let request = tq::Request { seq, capacity: cap as u32 };
         let req = request.encode()?;
@@ -926,25 +973,9 @@ fn tree_query_cmd(rounds: u32, capacity: usize) -> Option<()> {
             let _ = berry_handle_close(writer);
             return None;
         }
-        let until = now().saturating_add(120_000_000_000);
         let mut msg = [0; 256];
-        let reply = loop {
-            let mut gifts = [0; 8];
-            let mut n = msg.len();
-            let mut count = gifts.len();
-            match berry_channel_recv(ch, msg.as_mut_ptr(), &mut n, gifts.as_mut_ptr(), &mut count) {
-                0 => {
-                    for &h in &gifts[..count] { let _ = berry_handle_close(h); }
-                    if count != 0 { return None; }
-                    break tq::parse_reply(request, &msg[..n])?;
-                }
-                BERRY_ERR_AGAIN => {
-                    let mut obs = 0;
-                    if berry_object_wait_one(ch, SIGNAL_READABLE, until, &mut obs) != 0 { return None; }
-                }
-                _ => return None,
-            }
-        };
+        let n = tree_recv(ch, &mut msg)?;
+        let reply = tq::parse_reply(request, &msg[..n])?;
         if berry_vmo_read(page, data.as_mut_ptr(), 0, data.len()) != 0 { return None; }
         match reply {
             tq::Reply::Snapshot { frame_seq, tree_seq, bytes } => {
@@ -957,6 +988,7 @@ fn tree_query_cmd(rounds: u32, capacity: usize) -> Option<()> {
                 frame = frame_seq;
                 last_size = bytes;
                 println!("eco: tq seq={seq} tree={tree} frame={frame} entries={}", bytes / tq::RECORD_LEN);
+                if activate && seq == 3 { tree_activate(ch, &data[..bytes])?; }
             }
             tq::Reply::TooSmall { required } if seq == 2 && required == last_size
                 && data.iter().all(|&b| b == 0xa5) => {
@@ -1080,15 +1112,16 @@ fn main() {
     if sub == "tree-query" {
         let rounds = args.get(2).map_or(Some(3), |x| x.parse::<u32>().ok());
         let cap = args.get(3).map_or(Some(103), |x| x.parse::<usize>().ok());
+        let activate = args.len() == 5 && args[4] == "--activate" && rounds == Some(3);
         match (rounds, cap) {
-            (Some(n @ 1..=3), Some(c @ 1..=tq::MAX_BYTES)) if args.len() <= 4 => {
-                if tree_query_cmd(n, c).is_none() {
+            (Some(n @ 1..=3), Some(c @ 1..=tq::MAX_BYTES)) if args.len() <= 4 || activate => {
+                if tree_query_cmd(n, c, activate).is_none() {
                     eprintln!("berryctl: tree-query failed");
                     exit(1);
                 }
                 exit(0);
             }
-            _ => { eprintln!("usage: berryctl tree-query [rounds] [probe-capacity]"); exit(2); }
+            _ => { eprintln!("usage: berryctl tree-query [rounds] [probe-capacity] [--activate]"); exit(2); }
         }
     }
     if sub == "desktop" {

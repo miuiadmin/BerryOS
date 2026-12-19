@@ -27,7 +27,7 @@ require = _desktop["require"]
 command = _desktop["command"]
 
 RE_LAUNCH = re.compile(rb"LAUNCH ok(?:\r?\n|$)")
-RE_TREE = re.compile(rb"eco: tq seq=([13]) tree=([12]) frame=([0-9]+) entries=([0-9]+)")
+RE_TREE = re.compile(rb"eco: tq seq=([137]) tree=([123]) frame=([0-9]+) entries=([0-9]+)")
 RE_SMALL = re.compile(rb"eco: tq seq=2 small required=([0-9]+) unchanged")
 
 
@@ -39,7 +39,7 @@ def _markers(data: bytes):
             for line in clean.splitlines()]
 
 
-def verify(data: bytes, log: Path | str = Path("treeq-wire.log")) -> dict:
+def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=False) -> dict:
     """Verify the ordered production wire receipts and capacity contract."""
     lines = _markers(data)
     bad = (b"SEMTREE", b"SEMDISPATCH", b"eco: tq error", b"PANIC", b"panic")
@@ -55,7 +55,7 @@ def verify(data: bytes, log: Path | str = Path("treeq-wire.log")) -> dict:
                 b"G1.5: kill user task 'user_rogue_ptr'" in lines[faults[0]:prod[0]],
                 f"{log}: unexpected guest fault")
     seq_lines = [i for i, line in enumerate(lines) if line.startswith(b"eco: tq seq=")]
-    require(len(seq_lines) == 3, f"{log}: seq receipt count {len(seq_lines)}")
+    require(len(seq_lines) == (4 if activate else 3), f"{log}: seq receipt count {len(seq_lines)}")
     trees = []
     small = []
     done = []
@@ -71,9 +71,9 @@ def verify(data: bytes, log: Path | str = Path("treeq-wire.log")) -> dict:
             small.append((i, int(m.group(1))))
         if line.endswith(b"eco: tq done"):
             done.append(i)
-    require(len(trees) == 2, f"{log}: tree receipt count {len(trees)}")
+    require(len(trees) == (3 if activate else 2), f"{log}: tree receipt count {len(trees)}")
     require(len(small) == 1 and len(done) == 1, f"{log}: small/done count")
-    t1, t3 = trees
+    t1, t3 = trees[:2]
     require((t1[1], t1[2]) == (1, 1) and (t3[1], t3[2]) == (3, 2), f"{log}: sequence ids")
     require(launch[0] < t1[0] < small[0][0] < t3[0] < done[0], f"{log}: receipt order")
     require(1 < t1[3] < t3[3], f"{log}: frames must be positive/increasing")
@@ -85,7 +85,7 @@ def verify(data: bytes, log: Path | str = Path("treeq-wire.log")) -> dict:
     require(t3[0] < client[0] < done[0], f"{log}: berryctl completion order")
     required = small[0][1]
     require(required == t1[4] * 52, f"{log}: required={required} expected={t1[4] * 52}")
-    return {
+    result = {
         "schema": "berry.treeq-arm.v1",
         "client": "berryctl",
         "roundtrips": 3,
@@ -98,6 +98,38 @@ def verify(data: bytes, log: Path | str = Path("treeq-wire.log")) -> dict:
         "launch": "LAUNCH ok",
     }
 
+    actions = [line for line in lines if b"ta node=" in line]
+    if not activate:
+        require(not actions, f"{log}: unexpected action in read-only session")
+        return result
+    # 客户端 stdout 经监督进程转发，跨进程行序可能交错；分别核验每端顺序及身份。
+    guest = [line.split(b"launcher: ta node=")[-1] for line in actions if b"launcher: ta node=" in line]
+    cli = [line.split(b"eco: ta node=")[-1] for line in actions if b"eco: ta node=" in line]
+    require(len(actions) == 6 and len(guest) == len(cli) == 3, f"{log}: action count")
+    ids = []
+    for i, (code, name) in enumerate([(b"NoSuchNode", b"no-such-node"), (b"NotActivate", b"not-activate"), (b"ok", b"ok")]):
+        node, _, status = guest[i].partition(b" ")
+        require(node.isdigit() and 0 < int(node) <= 0xffffffff and status == code and
+                cli[i] == node + b" status=" + name, f"{log}: action identity/status {i}")
+        ids.append(int(node))
+    require(ids[0] == 0xffffffff and len(set(ids)) == 3, f"{log}: invalid targets")
+    after = trees[2]
+    require(after[1:3] == (7, 3) and after[3] > t3[3] and 0 < after[4] <= 40,
+            f"{log}: missing new presented frame")
+    ci = [i for i, line in enumerate(lines) if b"eco: ta node=" in line]
+    gi = [i for i, line in enumerate(lines) if b"launcher: ta node=" in line]
+    require(t3[0] < ci[0] < ci[2] < after[0] < client[0] and launch[0] < gi[0] < gi[2] < after[0],
+            f"{log}: action sequence")
+    # 复查查询本身也会 invalidate；另验真实应用装配，不能用查询重绘冒充点击。
+    require(any(b"eco: app CONTACTS it " in line for line in lines[gi[2]+1:done[0]]),
+            f"{log}: missing post-action CONTACTS launch")
+    result.update(schema="berry.sema2.v1", activate=True, node_id=ids[2], status="ok",
+                  execution_evidence={"app": "CONTACTS", "before_frame": t3[3], "after_frame": after[3]},
+                  roundtrips=7, seq_roundtrips=7, frames=[t1[3], t3[3], after[3]],
+                  rejected=["no-such-node", "not-activate"])
+    result["entries"]["tree3"] = after[4]
+    return result
+
 
 def boot(args, tmp: Path, log: Path) -> list[str]:
     gui = runpy.run_path(str(TOOLS / "gui8-smoke.py"))
@@ -106,7 +138,8 @@ def boot(args, tmp: Path, log: Path) -> list[str]:
     cpio = tmp / "rootfs-treeq.cpio"
     subprocess.run(
         [sys.executable, "-B", str(TOOLS / "cpio_filter.py"), "rootfs.cpio", str(cpio),
-         "--add", f"etc/tree-query={sentinel}"], cwd=ROOT, check=True)
+         "--add", f"etc/tree-query={sentinel}",
+         *(["--add", f"etc/tree-activate={sentinel}"] if args.activate else [])], cwd=ROOT, check=True)
     host = command("just", "--evaluate", "host")
     mkimage = TOOLS / "mkimage/cargo-target" / host / "release/mkimage"
     image = tmp / "treeq-wire.img"
@@ -150,6 +183,7 @@ def boot(args, tmp: Path, log: Path) -> list[str]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--activate", action="store_true", help="仅在临时 EFI 盘显式授权 SEM-A2 点击")
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--timeout", type=float, default=300)
     ap.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
@@ -162,7 +196,7 @@ def main() -> None:
     report.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix="tqw-", dir="/tmp") as td:
         cmd = boot(args, Path(td), log)
-    result = verify(log.read_bytes(), log)
+    result = verify(log.read_bytes(), log, activate=args.activate)
     result["sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
     report.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     (out / "treeq-wire.cmd.txt").write_text(" ".join(cmd) + "\n", encoding="utf-8")
