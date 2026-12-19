@@ -8,40 +8,48 @@ SMOKE = Path(__file__).resolve().parent / "smoke-treeq-wire.py"
 VERIFY = runpy.run_path(str(SMOKE))["verify"]
 
 GOOD = (b"eco: tq prod armed\nLAUNCH ok\n"
-        b"eco: tq seq=1 tree=1 frame=12 entries=2\n"
-        b"eco: tq seq=2 small required=104 unchanged\n"
-        b"eco: tq seq=3 tree=2 frame=13 entries=3\n"
+        b"eco: tq seq=1 tree=1 frame=12 entries=14\n"
+        b"eco: tq seq=2 small required=728 unchanged\n"
+        b"eco: tq seq=3 tree=2 frame=13 entries=14\n"
+        b"berryctl: tree-query done rounds=3 probe=103\n"
         b"eco: tq done\n")
 
 
 class TreeQueryWireHost(unittest.TestCase):
     def test_receipt(self):
         got = VERIFY(GOOD, Path("synthetic.log"))
-        self.assertEqual(got["schema"], "berry.treeq-wire.v1")
+        self.assertEqual(got["schema"], "berry.treeq-arm.v1")
+        self.assertEqual(got["client"], "berryctl")
+        self.assertEqual(got["roundtrips"], 3)
         self.assertEqual(got["route"], "dedicated-stdin-slot+channel+vmo")
         self.assertEqual(got["seq_roundtrips"], 3)
-        self.assertEqual(got["entries"], {"tree1": 2, "tree2": 3})
+        self.assertEqual(got["entries"], {"tree1": 14, "tree2": 14})
         self.assertTrue(got["capacity_check"]["ok"])
         self.assertTrue(got["production_form"])
 
     def test_mutations_rejected(self):
         mutations = {
+            "missing client": GOOD.replace(b"berryctl: tree-query done rounds=3 probe=103\n", b""),
+            "duplicate client": GOOD + b"berryctl: tree-query done rounds=3 probe=103\n",
+            "wrong entry count": GOOD.replace(b"entries=14", b"entries=13"),
+            "wrong probe capacity": GOOD.replace(b"probe=103", b"probe=1"),
+            "late client": GOOD.replace(b"berryctl: tree-query done rounds=3 probe=103\n", b"") + b"berryctl: tree-query done rounds=3 probe=103\n",
             "launch missing": GOOD.replace(b"LAUNCH ok\n", b"", 1),
             "old launch form": GOOD.replace(b"LAUNCH ok", b"LAUNCH v=7", 1),
             "armed after launch": GOOD.replace(b"eco: tq prod armed\nLAUNCH", b"LAUNCH", 1) + b"eco: tq prod armed\n",
             "seq1 before launch": GOOD.replace(b"LAUNCH ok\n", b"LAUNCH ok\n", 1).replace(
                 b"eco: tq prod armed\nLAUNCH ok\n", b"eco: tq prod armed\n", 1) + b"LAUNCH ok\n",
-            "seq1 missing": GOOD.replace(b"eco: tq seq=1 tree=1 frame=12 entries=2\n", b"", 1),
-            "unknown seq": GOOD.replace(b"seq=3 tree=2 frame=13 entries=3", b"seq=4 tree=2 frame=13 entries=3", 1),
-            "seq order": GOOD.replace(b"seq=1 tree=1 frame=12 entries=2", b"seq=3 tree=2 frame=12 entries=2", 1),
+            "seq1 missing": GOOD.replace(b"eco: tq seq=1 tree=1 frame=12 entries=14\n", b"", 1),
+            "unknown seq": GOOD.replace(b"seq=3 tree=2 frame=13 entries=14", b"seq=4 tree=2 frame=13 entries=14", 1),
+            "seq order": GOOD.replace(b"seq=1 tree=1 frame=12 entries=14", b"seq=3 tree=2 frame=12 entries=14", 1),
             "frame zero": GOOD.replace(b"frame=12", b"frame=0", 1),
             "stale frame": GOOD.replace(b"frame=13", b"frame=12"),
             "unrelated early fault": b"EXCEPTION\n" + GOOD,
-            "trailing junk": GOOD.replace(b"entries=3", b"entries=3 junk"),
+            "trailing junk": GOOD.replace(b"entries=14", b"entries=14 junk"),
             "frame backwards": GOOD.replace(b"frame=13", b"frame=11", 1),
-            "entries zero": GOOD.replace(b"entries=2", b"entries=0", 1),
-            "entries over cap": GOOD.replace(b"entries=3", b"entries=41", 1),
-            "capacity drift": GOOD.replace(b"required=104", b"required=105", 1),
+            "entries zero": GOOD.replace(b"entries=14", b"entries=0", 1),
+            "entries over cap": GOOD.replace(b"entries=14", b"entries=41", 1),
+            "capacity drift": GOOD.replace(b"required=728", b"required=729", 1),
             "done missing": GOOD.replace(b"eco: tq done\n", b"", 1),
             "tq error": GOOD + b"eco: tq error\n",
             "exception": GOOD + b"EXCEPTION tree query\n",
@@ -61,7 +69,7 @@ class TreeQueryWireHost(unittest.TestCase):
         self.assertEqual(VERIFY(GOOD + b"ordinary error text\n")["seq_roundtrips"], 3)
 
         sample = GOOD.replace(b"frame=12", b"frame=999", 1).replace(b"frame=13", b"frame=1000", 1)
-        self.assertEqual(VERIFY(sample)["entries"]["tree1"], 2)
+        self.assertEqual(VERIFY(sample)["entries"]["tree1"], 14)
 
 
 if __name__ == "__main__":
