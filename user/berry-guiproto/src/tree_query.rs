@@ -25,6 +25,7 @@ pub const OP_SEM_FOCUS: u8 = 0x03;
 pub const OP_SEM_ADJUST: u8 = 0x04;
 pub const OP_SEM_TEXT_EDIT: u8 = 0x05;
 pub const OP_SEM_SEARCH_FILTER: u8 = 0x06;
+pub const ST_TOO_SMALL: u8 = super::ST_FULL;
 
 /// 非 UI 客户端校验 P0 线形；不引入 UI 引擎或输出标签内容。
 pub fn valid_record(record: &[u8]) -> bool {
