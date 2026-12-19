@@ -41,6 +41,12 @@ def _markers(data: bytes):
 
 def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=False) -> dict:
     """Verify the ordered production wire receipts and capacity contract."""
+    # Inspect the original lines before _markers strips scheduler noise.
+    # An action and a query receipt on one line are not a valid prefix.
+    for line in data.replace(b"\r", b"").splitlines():
+        if b"ta node=" in line:
+            require(line.count(b"ta node=") == 1 and b"eco: tq " not in line,
+                    f"{log}: merged action receipt")
     lines = _markers(data)
     bad = (b"SEMTREE", b"SEMDISPATCH", b"eco: tq error", b"PANIC", b"panic")
     require(not any(token in data for token in bad), f"{log}: forbidden marker")
@@ -121,7 +127,8 @@ def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=Fa
     require(t3[0] < ci[0] < ci[2] < after[0] < client[0] and launch[0] < gi[0] < gi[2] < after[0],
             f"{log}: action sequence")
     # 复查查询本身也会 invalidate；另验真实应用装配，不能用查询重绘冒充点击。
-    require(any(b"eco: app CONTACTS it " in line for line in lines[gi[2]+1:done[0]]),
+    require(any(re.search(rb"eco: app CONTACTS it (?:[0-9a-fA-F]{2}|--)\Z", line)
+                for line in lines[gi[2]+1:done[0]]),
             f"{log}: missing post-action CONTACTS launch")
     result.update(schema="berry.sema2.v1", activate=True, node_id=ids[2], status="ok",
                   execution_evidence={"app": "CONTACTS", "before_frame": t3[3], "after_frame": after[3]},
