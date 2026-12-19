@@ -457,7 +457,14 @@ pub fn find_free_cluster(
     while c < end {
         let free = match bits {
             FatBits::Fat12 => matches!(fat12_entry(fat, c), Some(FatEntry::Free)),
-            FatBits::Fat16 => matches!(fat16_entry(fat, c), Some(FatEntry::Free)),
+            FatBits::Fat16 => {
+                // Only a zero word denotes a free cluster. The loop guard
+                // and fat_entries bound exclude partial words and empty ranges.
+                return fat[c as usize * 2..end as usize * 2]
+                    .chunks_exact(2)
+                    .position(|entry| entry == [0, 0])
+                    .map(|offset| c + offset as u32);
+            }
             FatBits::Fat32 => {
                 // Fixed-width entries: walk the rest of the bounded range as
                 // whole 4-byte words, keeping the low 28 bits only (the
@@ -1862,6 +1869,29 @@ mod tests {
             fat16_set(&mut full, c, FAT16_EOC).unwrap();
         }
         assert_eq!(find_free_cluster(&full, 2, 7, FatBits::Fat16), None);
+    }
+
+    #[test]
+    fn fat16_first_free_obeys_start_domain_and_short_table() {
+        // Two reserved words followed by a variable word, a malformed
+        // entry (1), a free cluster, an EOC, then another free cluster.
+        let mut fat = [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0xff, 0xff, 0, 0];
+        for value in 0..=u16::MAX {
+            fat[4..6].copy_from_slice(&value.to_le_bytes());
+            let expected = if value == 0 { 2 } else { 4 };
+            assert_eq!(find_free_cluster(&fat, 0, 5, FatBits::Fat16), Some(expected));
+        }
+        for len in 0..=fat.len() {
+            for start in [0, 2, 3, 4, 5, 6, 7, u32::MAX] {
+                for count in [0, 1, 2, 3, 4, 5, u32::MAX] {
+                    let end = (len / 2).min(2 + count.min(5) as usize) as u32;
+                    let want = (start.max(2)..end).find(|&idx| {
+                        fat16_entry(&fat[..len], idx) == Some(FatEntry::Free)
+                    });
+                    assert_eq!(find_free_cluster(&fat[..len], start, count, FatBits::Fat16), want);
+                }
+            }
+        }
     }
 
     #[test]
