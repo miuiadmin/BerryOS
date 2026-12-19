@@ -121,6 +121,12 @@ impl Utf8 {
             }
             return None;
         }
+        // E0 的首个续字节须 >= A0，F0 的须 >= 90；否则会把过长编码
+        // 误当作合法的双字节或三字节码点。合法 F0 首续后 acc 必非零。
+        if self.acc == 0 && ((self.need == 2 && b < 0xA0) || (self.need == 3 && b < 0x90)) {
+            self.reset();
+            return None;
+        }
         // 续字节 0x80..=0xBF。
         self.acc = (self.acc << 6) | (b & 0x3F) as u32;
         self.need -= 1;
@@ -167,6 +173,17 @@ const _: () = {
     assert!(matches!(d.push(0xED), None)); // 代理区三字节首
     assert!(matches!(d.push(0xA0), None));
     assert!(matches!(d.push(0x80), None)); // 拼出 D800 拒 + 复位
+    assert!(matches!(d.push(0xE0), None));
+    assert!(matches!(d.push(0x9F), None) && d.need == 0);
+    assert!(matches!(d.push(0xF0), None));
+    assert!(matches!(d.push(0x8F), None) && d.need == 0);
+    assert!(matches!(d.push(0xE0), None));
+    assert!(matches!(d.push(0xA0), None));
+    assert!(matches!(d.push(0x80), Some(0x800)));
+    assert!(matches!(d.push(0xF0), None));
+    assert!(matches!(d.push(0x90), None));
+    assert!(matches!(d.push(0x80), None));
+    assert!(matches!(d.push(0x80), Some(0x10000)));
     assert!(matches!(d.push(0xF0), None)); // 四字节首
     assert!(matches!(d.push(0x9F), None));
     assert!(matches!(d.push(0x98), None));

@@ -167,17 +167,39 @@ impl<'a> Fbcon<'a> {
             Some(g) => &g[..],
             None => &BLANK,
         };
+        self.blit(col, row, g, fg, bg);
+        true
+    }
+
+    /// 流式写一或两格，宽形每行先左后右。拒绝不完整的位图或超宽字形。
+    pub fn put_bitmap(&mut self, g: &[u8], fg: (u8, u8, u8), bg: (u8, u8, u8)) -> bool {
+        let cells = match g.len() {
+            16 => 1,
+            32 if self.cols() >= 2 => 2,
+            _ => return false,
+        };
+        self.bg = bg;
+        if self.col + cells > self.cols() {
+            self.col = 0;
+            self.feed_row();
+        }
+        self.blit(self.col, self.row, g, fg, bg);
+        self.col += cells;
+        true
+    }
+
+    fn blit(&mut self, col: usize, row: usize, g: &[u8], fg: (u8, u8, u8), bg: (u8, u8, u8)) {
         let fg_px = self.fmt.pack(fg.0, fg.1, fg.2);
         let bg_px = self.fmt.pack(bg.0, bg.1, bg.2);
+        let cells = g.len() / 16;
         for gy in 0..16 {
-            let bits = g[gy];
-            for gx in 0..8 {
+            for gx in 0..8 * cells {
+                let bits = g[gy * cells + gx / 8];
                 // MSB=最左列（font 约定对偶）。
-                let px = if bits & (0x80 >> gx) != 0 { fg_px } else { bg_px };
+                let px = if bits & (0x80 >> (gx % 8)) != 0 { fg_px } else { bg_px };
                 self.put_px(col * 8 + gx, row * 16 + gy, px);
             }
         }
-        true
     }
 
     /// 流式写字（内部光标推进，跨调用持续）：
