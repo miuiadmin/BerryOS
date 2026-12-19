@@ -665,7 +665,7 @@ fn post_boot_checks(console: Handle) {
 // inlined supervisor frames off that call chain on the fixed boot stack.
 #[inline(never)]
 fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) -> ! {
-    let mut tree_probe = tree_probe::Probe::default();
+    let mut tree_probe = tree_probe::tree_steady_arm(console);
     let mut fs_diag = false;
     let mut buf = [0u8; 8];
     let req = ECHO_REQ.to_le_bytes();
@@ -735,7 +735,7 @@ fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) 
         // 轮 08 续片：稳态 reload 帧/stdout/驱动子清场（同形；无哨兵零开销）。
         svcctl_reload_serve(console);
         launcher_supervise(console);
-        tree_probe.tick(console);
+        tree_probe::tick(&mut tree_probe, console);
         // I2：wmd 监督探活（poll 形同上——死亡面一次重启帽内重拉）。
         wmd_supervise(console);
         // B1：guifbd/inputd 监督探活（poll 形同上——单点零监督面根治，
@@ -826,9 +826,12 @@ fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) 
             sigs[n] = SIGNAL_READABLE;
             n += 1;
         }
-        // 生产形与上面两个自检端点互斥，最多增加一路必等。
-        if tree_probe.handle() != 0 {
-            hs[n] = tree_probe.handle();
+        // 生产形与上面两个自检端点互斥：复用两席，分别等退出和输出。
+        if let Some(probe) = &tree_probe {
+            hs[n] = probe.child.hp;
+            sigs[n] = SIGNAL_TERMINATED;
+            n += 1;
+            hs[n] = probe.out;
             sigs[n] = SIGNAL_READABLE;
             n += 1;
         }
@@ -1293,7 +1296,7 @@ const APP_SPAWN_LIVE_MAX: usize = 6;
 /// 必等路数（服务通道 + 五个被监督服务 + 每活子退出句柄 + console）不得把
 /// 内核 `wait_many` 的名额占满——至少给输出通道提示留一路（真机上限见
 /// `wakehints::WAIT_MANY_MAX`；超了在那边是 -EINVAL、这边 `trap()`）。
-const _: () = assert!(1 + 5 + APP_SPAWN_LIVE_MAX + 1 < wakehints::WAIT_MANY_MAX);
+const _: () = assert!(1 + 5 + APP_SPAWN_LIVE_MAX + 1 + 2 < wakehints::WAIT_MANY_MAX);
 /// 满载时两轮提示应覆盖全部活子。
 const _: () = assert!(2 * (wakehints::WAIT_MANY_MAX - (1 + 5 + APP_SPAWN_LIVE_MAX + 1)) >= APP_SPAWN_LIVE_MAX);
 /// 输出通道唤醒提示的轮转游标（`wakehints::place` 持有的跨圈状态——单线程

@@ -898,20 +898,76 @@ fn svcctl_reload_cmd() {
 }
 
 
-fn tree_query_cmd(rounds: u32, capacity: usize) {
-    let ch = gift2_h(); if ch == 0 { eprintln!("berryctl: tree-query: no gift channel"); exit(1); }
-    let mut vmo: Handle = 0; let cap = capacity.min(tq::MAX_BYTES);
-    if berry_sys::berry_vmo_create(tq::MAX_BYTES as u64, 0, &mut vmo) != 0 || vmo == 0 { eprintln!("berryctl: tree-query: vmo create"); exit(1); }
-    let _ = berry_sys::berry_vmo_commit(vmo, 0, tq::MAX_BYTES as u64);
-    for seq in 1..=rounds.max(1) {
-        let req=tq::Request{seq,capacity:cap as u32}.encode().unwrap(); let mut hs=[vmo];
-        if berry_channel_send(ch,req.as_ptr(),req.len(),hs.as_mut_ptr(),1)!=0 { eprintln!("berryctl: tree-query: send"); exit(1); }
-        let mut rep=[0u8;tq::REPLY_LEN]; let mut n=rep.len(); let mut rh=[0 as Handle;4]; let mut nh=rh.len();
-        loop { let r=berry_channel_recv(ch,rep.as_mut_ptr(),&mut n,rh.as_mut_ptr(),&mut nh); if r==0{break;} if r!=BERRY_ERR_AGAIN{eprintln!("berryctl: tree-query recv={r}");exit(1);} let mut obs=0; if berry_object_wait_one(ch,SIGNAL_READABLE,now()+RPC_CAP_NS,&mut obs)!=0{eprintln!("berryctl: tree-query timeout");exit(1);} }
-        for h in rh.iter().take(nh){let _=berry_handle_close(*h);}
-        match tq::parse_reply(tq::Request{seq,capacity:cap as u32},&rep[..n]) { Some(tq::Reply::Snapshot{frame_seq,tree_seq,bytes})=>println!("eco: tq seq={seq} tree={tree_seq} frame={frame_seq} entries={}",bytes/tq::RECORD_LEN), Some(tq::Reply::TooSmall{required})=>println!("eco: tq seq={seq} small required={required} unchanged"), _=>{eprintln!("berryctl: tree-query bad reply");exit(1);} }
+// launcher 只服务三帧。第二轮为小容量探针，首末轮按协议上限取完整树。
+fn tree_query_cmd(rounds: u32, capacity: usize) -> Option<()> {
+    use berry_sys::{berry_handle_duplicate, berry_vmo_commit, berry_vmo_create, berry_vmo_read,
+                    berry_vmo_write, RIGHT_TRANSFER, RIGHT_WRITE};
+    let ch = gift2_h();
+    let mut page = 0;
+    if ch == 0 || berry_vmo_create(4096, 0, &mut page) != 0 || berry_vmo_commit(page, 0, 4096) != 0 {
+        return None;
     }
-    let _=berry_handle_close(vmo); println!("berryctl: tree-query done");
+    let mut data = [0xa5; 4096];
+    let mut frame = 1;
+    let mut tree = 0;
+    let mut last_size = 0;
+    for seq in 1..=rounds {
+        let cap = if seq == 2 { capacity } else { tq::MAX_BYTES };
+        let request = tq::Request { seq, capacity: cap as u32 };
+        let req = request.encode()?;
+        // 原柄留作读回；send 消费的仅为写副本，禁止转授读权。
+        data.fill(0xa5);
+        let mut writer = 0;
+        if berry_vmo_write(page, data.as_ptr(), 0, data.len()) != 0
+            || berry_handle_duplicate(page, RIGHT_WRITE | RIGHT_TRANSFER, &mut writer) != 0 {
+            return None;
+        }
+        if berry_channel_send(ch, req.as_ptr(), req.len(), &writer, 1) != 0 {
+            let _ = berry_handle_close(writer);
+            return None;
+        }
+        let until = now().saturating_add(120_000_000_000);
+        let mut msg = [0; 256];
+        let reply = loop {
+            let mut gifts = [0; 8];
+            let mut n = msg.len();
+            let mut count = gifts.len();
+            match berry_channel_recv(ch, msg.as_mut_ptr(), &mut n, gifts.as_mut_ptr(), &mut count) {
+                0 => {
+                    for &h in &gifts[..count] { let _ = berry_handle_close(h); }
+                    if count != 0 { return None; }
+                    break tq::parse_reply(request, &msg[..n])?;
+                }
+                BERRY_ERR_AGAIN => {
+                    let mut obs = 0;
+                    if berry_object_wait_one(ch, SIGNAL_READABLE, until, &mut obs) != 0 { return None; }
+                }
+                _ => return None,
+            }
+        };
+        if berry_vmo_read(page, data.as_mut_ptr(), 0, data.len()) != 0 { return None; }
+        match reply {
+            tq::Reply::Snapshot { frame_seq, tree_seq, bytes } => {
+                if tree_seq != tree + 1 || frame_seq <= frame || bytes == 0
+                    || !data[bytes..].iter().all(|&b| b == 0xa5)
+                    || !data[..bytes].chunks_exact(tq::RECORD_LEN).all(tq::valid_record) {
+                    return None;
+                }
+                tree = tree_seq;
+                frame = frame_seq;
+                last_size = bytes;
+                println!("eco: tq seq={seq} tree={tree} frame={frame} entries={}", bytes / tq::RECORD_LEN);
+            }
+            tq::Reply::TooSmall { required } if seq == 2 && required == last_size
+                && data.iter().all(|&b| b == 0xa5) => {
+                println!("eco: tq seq=2 small required={required} unchanged");
+            }
+            _ => return None,
+        }
+    }
+    let _ = berry_handle_close(page);
+    println!("berryctl: tree-query done rounds={rounds} probe={capacity}");
+    Some(())
 }
 
 fn desktop_cmd(action: &str) {
@@ -1021,7 +1077,20 @@ fn main() {
     // 客户端）：svcctl 帧协议（SVCCTL_MAGIC/OP_DESKTOP_PLUG），经 env 块
     // gift 查询对（bc/ps 同链拓扑——服务端 svcmgr serve）。回执单行
     // stdout（shell 设计 §3 铁律）；拒面 stderr 一行 + exit 1。
-    if sub == "tree-query" { let rounds=args.get(2).and_then(|x|x.parse().ok()).unwrap_or(3); let cap=args.get(3).and_then(|x|x.parse().ok()).unwrap_or(tq::MAX_BYTES); tree_query_cmd(rounds,cap); exit(0); }
+    if sub == "tree-query" {
+        let rounds = args.get(2).map_or(Some(3), |x| x.parse::<u32>().ok());
+        let cap = args.get(3).map_or(Some(103), |x| x.parse::<usize>().ok());
+        match (rounds, cap) {
+            (Some(n @ 1..=3), Some(c @ 1..=tq::MAX_BYTES)) if args.len() <= 4 => {
+                if tree_query_cmd(n, c).is_none() {
+                    eprintln!("berryctl: tree-query failed");
+                    exit(1);
+                }
+                exit(0);
+            }
+            _ => { eprintln!("usage: berryctl tree-query [rounds] [probe-capacity]"); exit(2); }
+        }
+    }
     if sub == "desktop" {
         desktop_cmd(args.get(2).map(String::as_str).unwrap_or(""));
         exit(0);
