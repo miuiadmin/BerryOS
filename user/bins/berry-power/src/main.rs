@@ -211,7 +211,11 @@ pub extern "C" fn _start(env: Handle) -> ! {
         #[cfg(feature = "frame-probe")]
         if let Some(reason) = feedback.take_first_reject() {
             let mut trace = Line::new();
-            let _ = writeln!(trace, "BFR REJECT first={}", reason);
+            if let Some((stamp, at)) = feedback.take_expired_times() {
+                let _ = writeln!(trace, "BFR REJECT first={} stamp={} at={}", reason, stamp, at);
+            } else {
+                let _ = writeln!(trace, "BFR REJECT first={}", reason);
+            }
             trace.flush(console);
         }
 
