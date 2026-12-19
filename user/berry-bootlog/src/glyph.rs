@@ -157,10 +157,8 @@ pub fn cell_at(cells: &[u8], wide: &[u64; 3], i: usize) -> Option<(CellGlyph, us
 fn wide_at(cells: &[u8], start: usize) -> Option<(CellGlyph, usize)> {
     let lo = *cells.get(start + 1).unwrap_or(&0);
     let idx = (((cells[start] & 0x7F) as u16) << 8) | lo as u16;
-    let glyph = if (idx as usize) < cjk16::WIDE_CODES.len()
-        && confont::wide(cjk16::WIDE_CODES[idx as usize]).is_some()
-    {
-        CellGlyph::Wide(wide_bitmap(idx))
+    let glyph = if let Some(bits) = cjk16::WIDE_CODES.get(idx as usize).and_then(|&cp| confont::wide(cp)) {
+        CellGlyph::Wide(bits)
     } else {
         // 表外或共享表缺形：占位框仍占两格，保持行列算术。
         CellGlyph::Narrow(placeholder())
@@ -170,7 +168,11 @@ fn wide_at(cells: &[u8], start: usize) -> Option<(CellGlyph, usize)> {
 
 /// 窄表下标取位图；表外（编码的洞）给占位框。
 fn narrow_or_placeholder(idx: u8) -> &'static [u8; 16] {
-    cjk16::NARROW_GLYPHS.get(idx as usize).unwrap_or_else(|| placeholder())
+    if (idx as usize) < cjk16::NARROW_CODES.len() {
+        narrow_bitmap(idx)
+    } else {
+        placeholder()
+    }
 }
 
 /// 一行格元的逐字迭代：只在一个字形的起始格产出 `(列, 字形, 占格)`；空格元
@@ -246,6 +248,21 @@ mod tests {
         assert!(placeholder().iter().any(|&b| b != 0));
         // 码点都是非 ASCII。
         assert!(cjk16::NARROW_CODES.iter().chain(cjk16::WIDE_CODES.iter()).all(|&c| c > 0x7F));
+    }
+
+    #[test]
+    fn decoded_narrow_cells_use_the_same_bitmap_as_direct_lookup() {
+        for (i, &cp) in cjk16::NARROW_CODES.iter().enumerate() {
+            let cells = [0x80 | i as u8];
+            let Some((CellGlyph::Narrow(bits), 1)) = cell_at(&cells, &[0; 3], 0) else {
+                panic!("expected narrow U+{cp:04X}");
+            };
+            assert_eq!(bits, narrow_bitmap(i as u8), "U+{cp:04X}");
+            let Some((0, CellGlyph::Narrow(rendered), 1)) = iter(&cells, &[0; 3]).next() else {
+                panic!("missing U+{cp:04X}");
+            };
+            assert_eq!(rendered, bits);
+        }
     }
 
     #[test]
