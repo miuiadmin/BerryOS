@@ -959,6 +959,48 @@ fn tree_focus(ch: Handle, records: &[u8]) -> Option<()> {
     println!("eco: tf node={node_id} status=ok"); Some(())
 }
 
+struct TreeTextEdit {
+    target: Option<u32>,
+    text: String,
+    signature: [u8; 64],
+}
+
+impl TreeTextEdit {
+    fn from_args(args: &[String]) -> Option<Self> {
+        if args.len() != 7 || args[2] != "3" || args[3] != "103" || args[4] != "--text-edit" { return None; }
+        let target = match args[5].as_str() {
+            "auto" => None,
+            id => Some(id.parse::<u32>().ok().filter(|&n| n != 0)?),
+        };
+        if args[6].is_empty() || args[6].len() > tq::TEXT_EDIT_MAX || args[6].contains('\0') { return None; }
+        let h = berry_libc::io::gift3_h();
+        if gift2_h() == 0 || h == 0 { return None; }
+        let mut signature = [0; 64];
+        if berry_sys::berry_vmo_read(h, signature.as_mut_ptr(), 0, signature.len()) != 0 { let _ = berry_handle_close(h); return None; }
+        let _ = berry_handle_close(h);
+        Some(Self { target, text: args[6].clone(), signature })
+    }
+
+    fn send(&self, ch: Handle, records: &[u8]) -> Option<tq::ActionStatus> {
+        let target = if let Some(target) = self.target { target } else {
+            let r = records.chunks_exact(tq::RECORD_LEN).find(|r| r[16] == 2 && r[18] & 1 != 0 && r[18] & 4 == 0)?;
+            u32::from_le_bytes(r[..4].try_into().ok()?)
+        };
+        let req = tq::TextEdit::new(4, target, &self.text).ok()?;
+        let mut frame = [0u8; tq::TEXT_EDIT_FRAME_MAX];
+        let raw = req.encode(&mut frame);
+        let mut wire = [0u8; tq::TEXT_EDIT_FRAME_MAX + 64];
+        wire[..raw.len()].copy_from_slice(raw);
+        wire[raw.len()..raw.len()+64].copy_from_slice(&self.signature);
+        let total = raw.len() + 64;
+        if berry_channel_send(ch, wire.as_ptr(), total, core::ptr::null(), 0) != 0 { return None; }
+        let mut msg = [0u8; 256]; let n = tree_recv(ch, &mut msg)?;
+        let status = req.parse_reply(&msg[..n])?;
+        println!("eco: tte status={:?}", status);
+        Some(status)
+    }
+}
+
 struct TreeAdjust {
     target: Option<u32>,
     delta: i32,
@@ -1020,7 +1062,7 @@ fn tree_page(records: &[u8]) -> Option<(u32, i32)> {
     pages.next().is_none().then_some(current)
 }
 
-fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool, adjust: Option<TreeAdjust>) -> Option<()> {
+fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool, adjust: Option<TreeAdjust>, text_edit: Option<TreeTextEdit>) -> Option<()> {
     use berry_sys::{berry_handle_duplicate, berry_vmo_commit, berry_vmo_create, berry_vmo_read,
                     berry_vmo_write, RIGHT_TRANSFER, RIGHT_WRITE};
     let ch = gift2_h();
@@ -1093,6 +1135,13 @@ fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool, adj
                 println!("eco: tq seq=2 small required={required} unchanged");
             }
             _ => return None,
+        }
+    }
+    if let Some(edit) = &text_edit {
+        match edit.send(ch, &data[..last_size]) {
+            Some(tq::ActionStatus::Ok) => println!("berryctl: text-edit ok"),
+            Some(status) => println!("berryctl: text-edit rejected status={:?}", status),
+            None => return None,
         }
     }
     let _ = berry_handle_close(page);
@@ -1212,7 +1261,17 @@ fn main() {
         let cap = args.get(3).map_or(Some(103), |x| x.parse::<usize>().ok());
         let activate = args.iter().any(|a| a == "--activate") && rounds == Some(3);
         let focus = args.iter().any(|a| a == "--focus") && rounds == Some(3);
-        let adjust = if let Some(action) = args.iter().find(|a| *a == "--adjust" || *a == "--text-edit") {
+        let text_edit = args.iter().any(|a| a == "--text-edit");
+        if text_edit {
+            let Some(edit) = TreeTextEdit::from_args(&args) else {
+                eprintln!("berryctl: tree-query --text-edit unsupported: signed mode 2 required"); exit(2);
+            };
+            if tree_query_cmd(3, 103, false, false, None, Some(edit)).is_none() {
+                eprintln!("berryctl: tree-query text-edit failed"); exit(1);
+            }
+            exit(0);
+        }
+        let adjust = if let Some(action) = args.iter().find(|a| *a == "--adjust") {
             let Some(adjust) = TreeAdjust::from_args(&args) else {
                 eprintln!("berryctl: tree-query {action} unsupported: production dispatch requires signed authorization");
                 exit(2);
@@ -1221,13 +1280,13 @@ fn main() {
         } else { None };
         match (rounds, cap) {
             (Some(n @ 1..=3), Some(c @ 1..=tq::MAX_BYTES)) if args.len() <= 4 || activate || focus || adjust.is_some() => {
-                if tree_query_cmd(n, c, activate, focus, adjust).is_none() {
+                if tree_query_cmd(n, c, activate, focus, adjust, None).is_none() {
                     eprintln!("berryctl: tree-query failed");
                     exit(1);
                 }
                 exit(0);
             }
-            _ => { eprintln!("usage: berryctl tree-query [rounds] [probe-capacity] [--activate] [--focus] | berryctl tree-query 3 103 --adjust <auto|ID> <delta>"); exit(2); }
+            _ => { eprintln!("usage: berryctl tree-query [rounds] [probe-capacity] [--activate] [--focus] | tree-query 3 103 --adjust <auto|ID> <delta> | berryctl tree-query 3 103 --text-edit <ID> <text>"); exit(2); }
         }
     }
     if sub == "desktop" {

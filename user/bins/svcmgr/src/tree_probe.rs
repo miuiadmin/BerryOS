@@ -59,6 +59,17 @@ fn signature() -> Option<Handle> {
     ok.then_some(rd)
 }
 
+fn text_signature() -> Option<Handle> {
+    let (off, 64) = cpio_find(H_ROOTFS, b"etc/tree-text-edit.sig")? else { return None; };
+    let mut bytes = [0; 64]; let mut src = 0; let mut rd = 0;
+    if berry_vmo_read(H_ROOTFS, bytes.as_mut_ptr(), off, 64) != 0
+        || berry_vmo_create(4096, 0, &mut src) != 0
+        || berry_vmo_commit(src, 0, 4096) != 0
+        || berry_vmo_write(src, bytes.as_ptr(), 0, 64) != 0
+        || berry_handle_duplicate(src, RIGHT_READ | RIGHT_TRANSFER, &mut rd) != 0 { close(src); return None; }
+    close(src); Some(rd)
+}
+
 fn close(h: Handle) {
     if h != 0 {
         let _ = berry_handle_close(h);
@@ -87,6 +98,8 @@ pub(super) fn tree_steady_arm(console: Handle) -> Option<Probe> {
         return None;
     };
     let adjust = adjust_env(&mut [0; 82]);
+    let text_edit = !adjust && matches!(cpio_find(H_ROOTFS, b"etc/tree-text-edit.txt"), Some((_, len)) if len > 0 && len <= 128)
+        && cpio_find(H_ROOTFS, b"etc/tree-text-edit.sig").is_some();
     let sig = if adjust {
         let Some(h) = signature() else {
             close(client); close(tx); close(out);
@@ -94,19 +107,30 @@ pub(super) fn tree_steady_arm(console: Handle) -> Option<Probe> {
             return None;
         };
         h
+    } else if text_edit {
+        let Some(h) = text_signature() else {
+            close(client); close(tx); close(out);
+            eco_note(console, b"tq error");
+            return None;
+        };
+        h
     } else { 0 };
     let gifts = [client, sig];
+    let text_arg = &text_buf[..text_len];
+    let args: &[&[u8]] = if adjust {
+        &[b"tree-query", b"3", b"103", b"--adjust", b"auto", b"1"]
+    } else if text_edit {
+        &[b"tree-query", b"3", b"103", b"--text-edit", b"auto", text_arg]
+    } else if activate_enabled() {
+        &[b"tree-query", b"3", b"103", b"--activate", b"--focus"]
+    } else {
+        &[b"tree-query", b"3", b"103"]
+    };
     let child = spawn_rootfs_elf(H_ROOTFS, &SpawnSpec {
         name: b"bin/berryctl", data_off: off, data_len: len,
         stdout: tx, stack_pages: 16, stdin_feed: Some(&[]), stdin_handle: None,
-        args: if adjust {
-            &[b"tree-query", b"3", b"103", b"--adjust", b"auto", b"1"]
-        } else if activate_enabled() {
-            &[b"tree-query", b"3", b"103", b"--activate", b"--focus"]
-        } else {
-            &[b"tree-query", b"3", b"103"]
-        },
-        extra_gifts: &gifts[..if adjust { 2 } else { 1 }],
+        args,
+        extra_gifts: &gifts[..if adjust || text_edit { 2 } else { 1 }],
         mmio_vmo: None, mmio_va: 0, intent: 0, force_eager: false,
         env: &[], boot_role: false,
     });
