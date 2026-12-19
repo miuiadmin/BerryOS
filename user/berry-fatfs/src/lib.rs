@@ -540,7 +540,7 @@ pub fn count_free_clusters(fat: &[u8], cluster_count: u32, bits: FatBits) -> Opt
         // masked, never validated, exactly as `fat32_entry` does). The
         // coverage gate above guarantees `fat.len() >= 4 * need`, so every
         // word is whole and a partial tail is never read. `stop` is the same
-        // bound as the generic loop below, clamped to the u32 cluster domain.
+        // bound as the packed scan below, clamped to the u32 cluster domain.
         let stop = (need.min(u32::MAX as u64) as usize) * 4;
         for e in fat[8..stop].chunks_exact(4) {
             match u32le(e, 0) & FAT32_MASK {
@@ -555,15 +555,22 @@ pub fn count_free_clusters(fat: &[u8], cluster_count: u32, bits: FatBits) -> Opt
         }
         return Some(n);
     }
-    for c in 2..need.min(u32::MAX as u64) as u32 {
-        let e = match bits {
-            FatBits::Fat12 => fat12_entry(fat, c)?,
-            FatBits::Fat16 => fat16_entry(fat, c)?,
-            FatBits::Fat32 => fat32_entry(fat, c)?,
-        };
-        if matches!(e, FatEntry::Free) {
-            n += 1;
+    // FAT12 packs two entries in three bytes. Skip reserved entries 0/1.
+    // Unlike allocation, counting must reject value 1 in either half.
+    let end = need.min(u32::MAX as u64) as u32;
+    let stop = end as usize / 2 * 3;
+    for pair in fat[3..stop].chunks_exact(3) {
+        let even = u16le(pair, 0) & 0x0fff;
+        let odd = u16le(pair, 1) >> 4;
+        if even == 1 || odd == 1 {
+            return None;
         }
+        n += u32::from(even == 0) + u32::from(odd == 0);
+    }
+    // An odd count ends with a single even entry. Its neighbour's high
+    // nibble may be present but is outside the requested domain.
+    if end & 1 != 0 && matches!(fat12_entry(fat, end - 1)?, FatEntry::Free) {
+        n += 1;
     }
     Some(n)
 }
@@ -2060,6 +2067,29 @@ mod tests {
         });
         assert_eq!(end, DirScan::End);
         assert_eq!(seen, [true]);
+    }
+
+    #[test]
+    fn fat12_free_count_obeys_shared_nibbles_and_odd_tail() {
+        // Entries 0/1 are reserved. The final byte may be incomplete.
+        for shared in 0..=u8::MAX {
+            for lo in [0, 1, 2, 255] {
+                for hi in [0, 1, 255] {
+                    let fat = [1, 0, 0, lo, shared, hi, 0, 0x10, 0];
+                    for count in 0..=4 {
+                        for len in 3..=fat.len() {
+                            let table = &fat[..len];
+                            let expected = (2..2 + count).try_fold(0, |sum, c| {
+                                fat12_entry(table, c).map(|e| sum + u32::from(e == FatEntry::Free))
+                            });
+                            assert_eq!(count_free_clusters(table, count, FatBits::Fat12), expected);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(count_free_clusters(&[0; 2], 0, FatBits::Fat12), None);
+        assert_eq!(count_free_clusters(&[0; 9], u32::MAX, FatBits::Fat12), None);
     }
 
     #[test]
