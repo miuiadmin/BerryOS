@@ -329,6 +329,7 @@ struct LoopHost {
     tree_activate: bool,
     adjust_key: Option<[u8; 32]>,
     clock_key: Option<[u8; 32]>,
+    search_key: Option<[u8; 32]>,
     tree_last_seq: u32,
     tree_query: gp::tree_query::Session,
     tree_query_pending: Option<(Handle, [u8; gp::tree_query::REQUEST_LEN])>,
@@ -523,20 +524,22 @@ pub fn run(
     } else { None };
     let adjust_key = mode.as_deref().and_then(crate::adjust::anchor);
     let clock_key = mode.as_deref().and_then(crate::adjust::clock_anchor);
+    let search_key = mode.as_deref().and_then(crate::adjust::search_anchor);
     let mut host = LoopHost {
+        search_key,
         adjust_key,
         clock_key,
         tablet_down: false,
         native_keys: if std::env::var_os("BERRY_DESKTOP_KEYS").is_some() {
             berry_libc::io::stdin_h()
         } else { 0 },
-        tree_query_h: if adjust_key.is_some() || clock_key.is_some()
+        tree_query_h: if adjust_key.is_some() || clock_key.is_some() || search_key.is_some()
             || matches!(mode.as_deref(), Some("1" | "activate")) {
             berry_libc::io::stdin_h()
         } else { 0 },
         tree_activate: mode.as_deref() == Some("activate"),
         tree_last_seq: if mode.as_deref() == Some("activate") { 7 }
-            else if adjust_key.is_some() || clock_key.is_some() { 5 } else { 3 },
+            else if adjust_key.is_some() || clock_key.is_some() || search_key.is_some() { 5 } else { 3 },
         tree_query: gp::tree_query::Session::default(),
         tree_query_pending: None,
         hw,
@@ -598,6 +601,19 @@ pub fn run(
         bui_reload_len: 0,
         bui_generation: 1,
     };
+    // 只有显式搜索诊断会话从应用列表起步。复用原页，不加桌面常驻节点。
+    if search_key.is_some() {
+        let ready = desktop::switch_sys_page(ui, &mut host.desktop, 1).is_ok()
+            && host.desktop.sys.apps.as_ref().is_some_and(|page| {
+                ui.set_input_text(page.search, b"").is_ok()
+                    && ui.set_a11y(page.search, berry_ui::ROLE_TEXT, b"search apps").is_ok()
+                    && ui.set_focus(Some(page.search)).is_ok()
+            });
+        if !ready {
+            host.search_key = None;
+            elog!("launcher: search setup failed");
+        }
+    }
     // —— 开机事件环（契约 §6.1 第 27 行「LAUNCH_ROUTE | 路由与表订阅完成」）：
     //    `launcher: route on` 已打（main）、表订阅（上方 `subscribe_table`——
     //    成败皆「完成」：失败形退化为表查拍，路由照启）、输入代答路由随帧循环
@@ -837,8 +853,39 @@ impl LoopHost {
             && ui.kind_of(clock).ok()? == berry_ui::ViewKind::Text).then_some(i)
     }
 
+    // P0 v1 无独立 Input 角色。用真实 Input 句柄反查同一次 dump，
+    // 仅在签名会话中投影 Focus|TextEdit；标签不作为授权依据。
+    fn search_index(&self, ui: &UiMain, snap: &SemSnapshot) -> Option<usize> {
+        if self.desktop.tabs.cur != 1 || self.fgst.fg || self.switcher.is_some()
+            || self.opening.is_some() || self.pending_spawn.is_some() { return None; }
+        let node = self.desktop.sys.apps.as_ref()?.search;
+        if ui.kind_of(node).ok()? != berry_ui::ViewKind::Input || ui.focus() != Some(node) { return None; }
+        let i = ui.a11y_iter().position(|e| e.node == node)?;
+        if i >= snap.entries() { return None; }
+        let r = &snap.scratch[i];
+        (r.role == berry_ui::ROLE_TEXT && r.w > 0 && r.h > 0
+            && r.state & (A11Y_STATE_VISIBLE | A11Y_STATE_DISABLED) == A11Y_STATE_VISIBLE).then_some(i)
+    }
+
     fn text_edit_live(&mut self, ui: &mut UiMain, req: gp::tree_query::TextEdit<'_>, sig: &[u8], now: u64) -> gp::tree_query::ActionStatus {
         use gp::tree_query::ActionStatus as S;
+        if let Some(pk) = self.search_key.as_ref() {
+            if let Err(status) = crate::adjust::authorize_search(pk, req, self.desktop.pager.page(), sig) {
+                return status;
+            }
+            if !self.table_get().is_ok_and(|table| !foreground(&table)) { return S::Unsupported; }
+            let Some(snap) = SemSnapshot::dump(ui) else { return S::Unsupported; };
+            let Some(i) = self.search_index(ui, &snap) else { return S::NotEditable; };
+            if snap.scratch[i].node_id != req.node_id() { return S::NotEditable; }
+            let text = req.text().as_bytes();
+            if text.len() > A11Y_LABEL_MAX { return S::TextTooLong; }
+            if req.text().chars().any(char::is_control) { return S::NotEditable; }
+            let Some(page) = self.desktop.sys.apps.as_ref() else { return S::NotEditable; };
+            // 输入侧表一次提交：上限与槽位检查先于写入，光标由 UI 落在末尾。
+            if ui.set_input_text(page.search, text).is_err() { return S::NotEditable; }
+            self.wake_unless_fg(ui, now);
+            return S::Ok;
+        }
         if let Err(status) = crate::adjust::authorize_clock(self.clock_key.as_ref(), req, self.desktop.pager.page(), sig) {
             return status;
         }
@@ -906,7 +953,7 @@ impl LoopHost {
             if let Some((frame, sig)) = raw[..n].split_last_chunk::<64>() {
                 if let Some(req) = self.tree_query.take_text_edit(frame) {
                     let status = self.text_edit_live(ui, req, sig, now);
-                    let mode = if self.clock_key.is_some() { 2 } else if self.tree_activate { 1 } else { 0 };
+                    let mode = if self.clock_key.is_some() || self.search_key.is_some() { 2 } else if self.tree_activate { 1 } else { 0 };
                     elog!("launcher: tte mode={mode} node={} {:?}", req.node_id(), status);
                     if let Some(reply) = req.reply(status) {
                         let _ = berry_channel_send(self.tree_query_h, reply.as_ptr(), reply.len(), core::ptr::null(), 0);
@@ -973,6 +1020,23 @@ impl LoopHost {
                     snapshot.wire[i * A11Y_REGION_LEN + 17] = berry_ui::sem::A11Y_ACTION_ADJUST;
                 }
             }
+        }
+        if self.search_key.is_some() {
+            // 不复述请求。只读取呈现后仍有焦点的输入槽；字节光标必须落在合法边界。
+            snap = snap.and_then(|mut snapshot| {
+                let i = self.search_index(ui, &snapshot)?;
+                let state = ui.text_input_state(self.desktop.sys.apps.as_ref()?.search)?;
+                if !state.focused || !core::str::from_utf8(state.text).ok()?.is_char_boundary(state.caret) { return None; }
+                let r = &mut snapshot.scratch[i];
+                r.actions = berry_ui::sem::A11Y_ACTION_FOCUS | berry_ui::sem::A11Y_ACTION_TEXT_EDIT;
+                r.state |= berry_ui::sem::A11Y_STATE_FOCUSED;
+                r.label.fill(0);
+                r.label.get_mut(..state.text.len())?.copy_from_slice(state.text);
+                r.label_len = state.text.len() as u8;
+                berry_ui::sem::encode_a11y_region(&mut snapshot.wire[i * A11Y_REGION_LEN..], r)?;
+                elog!("launcher: input verified node={} bytes={} focused=1", r.node_id, state.text.len());
+                Some(snapshot)
+            });
         }
         if self.clock_key.is_some() {
             // 限本会话时钟：P0 的标签取本次呈现的 Text 属性而非上次的读屏文案。

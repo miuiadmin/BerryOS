@@ -10,6 +10,9 @@ pub fn clock_record(records: &[u8], probe: bool) -> Option<(u32, &[u8])> {
         if !tq::valid_record(r) { return None; }
         if r[16] != 2 || r[18] & 5 != 1 { continue; }
         let editable = r[17] & 8 != 0;
+        // ROLE_TEXT 的 Focus+TextEdit（actions=9）专属 --text-input，
+        // 旧 --text-edit / probe 绝不消费该节点。
+        if r[17] == 9 { continue; }
         if probe && editable { return None; }
         if !probe && !editable { continue; }
         if found.is_some() { return None; }
@@ -21,7 +24,24 @@ pub fn clock_record(records: &[u8], probe: bool) -> Option<(u32, &[u8])> {
     found
 }
 
-/// 比较两次呈现回调产生的 P0 记录，动作回执本身不作执行证明。
+/// --text-input 只选择唯一 ROLE_TEXT、Focus+TextEdit（actions=9）、
+/// visible+focused（state=3）且未禁用的节点；空初值是合法的。
+pub fn input_record(records: &[u8]) -> Option<(u32, &[u8])> {
+    if records.len() % tq::RECORD_LEN != 0 { return None; }
+    let mut found = None;
+    for r in records.chunks_exact(tq::RECORD_LEN) {
+        if !tq::valid_record(r) { return None; }
+        if r[16] != 2 || r[17] != 9 || r[18] != 3 { continue; }
+        if found.is_some() { return None; }
+        let id = u32::from_le_bytes(r[..4].try_into().ok()?);
+        let value = &r[20..20 + usize::from(r[19])];
+        found = Some((id, value));
+    }
+    found
+}
+
+/// 比较两次呈现回调产生的输入记录，要求写后逐字节等于目标正文。
+/// SignatureRequired 仍代表拒绝写入，仅可在原值保持且目标不同的情况下成立。
 pub fn clock_confirmed(status: ActionStatus, before: &[u8], after: &[u8], expected: &[u8]) -> bool {
     match status {
         ActionStatus::Ok => before != after && after == expected,
@@ -81,6 +101,31 @@ fn clock_records_and_mutations() {
     assert!(!clock_confirmed(ok, b"a", b"x", b"b"));
     assert!(!clock_confirmed(denied, b"a", b"b", b"b"));
     assert!(!clock_confirmed(denied, b"b", b"b", b"b"));
+}
+
+#[test]
+fn input_record_selects_only_focused_text_edit_and_allows_empty() {
+    let mut r = [0u8; tq::RECORD_LEN];
+    r[0] = 42;
+    r[12] = 20;
+    r[14] = 10;
+    r[16..19].copy_from_slice(&[2, 9, 3]);
+    assert_eq!(input_record(&r), Some((42, &b""[..])));
+    assert!(clock_record(&r, false).is_none());
+
+    let mut non_input = r;
+    non_input[18] = 1;
+    assert!(input_record(&non_input).is_none());
+    let mut duplicate = r;
+    duplicate[0] = 43;
+    assert!(input_record(&[r, duplicate].concat()).is_none());
+
+    let mut wrong_actions = r;
+    wrong_actions[17] = 8;
+    wrong_actions[19] = 1;
+    wrong_actions[20] = b'x';
+    assert!(input_record(&wrong_actions).is_none());
+    assert_eq!(clock_record(&wrong_actions, false), Some((42, &b"x"[..])));
 }
 
 #[test]

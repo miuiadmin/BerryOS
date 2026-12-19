@@ -174,6 +174,8 @@ pub struct AppRow {
 
 /// 应用列表页句柄。
 pub struct AppPage {
+    /// 应用列表真实输入格；随整页摘除，禁止缓存旧代句柄。
+    pub search: NodeId,
     /// 页根（Stack——desktop.sys 持有以整树摘除）。
     pub node: NodeId,
     /// List 容器（a11y ROLE_LIST 锚）。
@@ -227,7 +229,7 @@ pub fn build_apps(
             }),
         },
     )?;
-    ui.add(
+    let search = ui.add(
         search_row,
         ViewSpec {
             kind: ViewKind::Input,
@@ -343,7 +345,7 @@ pub fn build_apps(
         let text = ui.add(padding, text_spec(b"", PAGE_BG, body)?)?;
         *r = AppRow { card, row, pad: padding, text, app: None };
     }
-    let mut page = AppPage { node: page, list, words, rows, rows_n };
+    let mut page = AppPage { node: page, search, list, words, rows, rows_n };
     apply_filter(ui, &mut page, filter)?;
     Ok(page)
 }

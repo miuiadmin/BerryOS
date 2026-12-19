@@ -10,6 +10,25 @@ pub fn clock_anchor(mode: &str) -> Option<[u8; 32]> {
     decode_key(mode.strip_prefix("2t")?)
 }
 
+pub fn search_anchor(mode: &str) -> Option<[u8; 32]> {
+    decode_key(mode.strip_prefix("2s")?)
+}
+
+// 节点号可能随建树次序复用，签名域还必须独立于诊断时钟。
+const SEARCH: &[u8] = b"berry.search.v1\0";
+
+pub fn authorize_search(pk: &[u8; 32], req: TextEdit<'_>, page: u8, signature: &[u8]) -> Result<(), ActionStatus> {
+    let denied = ActionStatus::SignatureRequired;
+    let sig = signature.try_into().map_err(|_| denied)?;
+    let mut msg = [0; TEXT_EDIT_MESSAGE_MAX];
+    let frame = req.message(page, &mut msg);
+    let mut signed = [0; SEARCH.len() + TEXT_EDIT_MESSAGE_MAX];
+    let end = SEARCH.len() + frame.len();
+    signed[..SEARCH.len()].copy_from_slice(SEARCH);
+    signed[SEARCH.len()..end].copy_from_slice(frame);
+    berry_crypto::ed25519::verify(pk, sig, &signed[..end]).then_some(()).ok_or(denied)
+}
+
 fn decode_key(hex: &str) -> Option<[u8; 32]> {
     let hex = hex.as_bytes();
     if hex.len() != 64 { return None; }
@@ -50,6 +69,24 @@ pub fn authorize_clock(key: Option<&[u8; 32]>, req: TextEdit<'_>, page: u8, sign
 mod tests {
     use super::*;
     use berry_crypto::ed25519::{sign, public_key};
+
+    #[test]
+    fn search_is_not_a_clock_grant() {
+        let sk = [19; 32];
+        let pk = public_key(&sk);
+        let hex: String = pk.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(search_anchor(&format!("2s{hex}")), Some(pk));
+        assert_eq!(clock_anchor(&format!("2s{hex}")), None);
+        assert_eq!(search_anchor(&format!("2t{hex}")), None);
+        let req = TextEdit::new(4, 8, "应用").unwrap();
+        let mut buf = [0; TEXT_EDIT_MESSAGE_MAX];
+        let msg = req.message(0, &mut buf);
+        let sig = sign(&sk, &[SEARCH, msg].concat());
+        assert!(authorize_search(&pk, req, 0, &sig).is_ok());
+        assert!(authorize_search(&pk, req, 1, &sig).is_err());
+        assert!(authorize_search(&pk, req, 0, &sign(&sk, msg)).is_err());
+        assert!(authorize_clock(Some(&pk), req, 0, &sig).is_err());
+    }
 
     #[test]
     fn text_edit_requires_clock_grant_and_bound_frame() {
