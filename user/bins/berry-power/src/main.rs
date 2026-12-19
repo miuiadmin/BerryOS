@@ -206,6 +206,15 @@ pub extern "C" fn _start(env: Handle) -> ! {
             },
         );
 
+        // Probe only: one line per boot, after the floor commit, even if
+        // no packet was accepted and therefore no PM receipt was printed.
+        #[cfg(feature = "frame-probe")]
+        if let Some(reason) = feedback.take_first_reject() {
+            let mut trace = Line::new();
+            let _ = writeln!(trace, "BFR REJECT first={}", reason);
+            trace.flush(console);
+        }
+
         // ③ 起机缺样本时的首次补交也遵守静默窗，未到期不靠加快轮询补交。
         let hints = core.action_hints();
         let key = (hints.placement, hints.weight_delta, hints.epp_flags);

@@ -49,6 +49,15 @@ impl Producer {
     }
 }
 
+/// Why an observation did not update the receiver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reject {
+    Malformed,
+    Replay,
+    Future,
+    Expired,
+}
+
 #[derive(Default)]
 pub struct Receiver {
     stamp: u64,
@@ -62,18 +71,30 @@ impl Receiver {
     }
 
     pub fn accept(&mut self, msg: &[u8], now: u64) -> bool {
+        self.try_accept(msg, now).is_ok()
+    }
+
+    /// Check the same packet against the same clock sample as `accept`.
+    /// Failure leaves the previous observation untouched.
+    pub fn try_accept(&mut self, msg: &[u8], now: u64) -> Result<(), Reject> {
         if msg.len() != LEN || &msg[..4] != b"BFR1" || msg[4] > 4 || msg[5..8] != [0; 3] {
-            return false;
+            return Err(Reject::Malformed);
         }
         let mut bytes = [0; 8];
         bytes.copy_from_slice(&msg[8..]);
         let stamp = u64::from_le_bytes(bytes);
-        if stamp <= self.stamp || stamp > now || now - stamp > TTL {
-            return false;
+        if stamp <= self.stamp {
+            return Err(Reject::Replay);
+        }
+        if stamp > now {
+            return Err(Reject::Future);
+        }
+        if now - stamp > TTL {
+            return Err(Reject::Expired);
         }
         self.stamp = stamp;
         self.misses = msg[4];
-        true
+        Ok(())
     }
 
     pub fn misses(&mut self, now: u64) -> u32 {
@@ -154,5 +175,22 @@ mod tests {
             true
         });
         assert_eq!(p.published, 1);
+    }
+
+    #[test]
+    fn rejection_reasons_preserve_the_last_observation() {
+        let mut receiver = Receiver::default();
+        let mut msg = [0u8; LEN];
+        msg[..4].copy_from_slice(b"BFR1");
+        msg[4] = 2;
+        msg[8..].copy_from_slice(&10u64.to_le_bytes());
+        assert_eq!(receiver.try_accept(&msg, 10 + TTL), Ok(()));
+        assert_eq!(receiver.try_accept(&msg[..15], 10), Err(Reject::Malformed));
+        assert_eq!(receiver.try_accept(&msg, 10), Err(Reject::Replay));
+        msg[8..].copy_from_slice(&11u64.to_le_bytes());
+        assert_eq!(receiver.try_accept(&msg, 10), Err(Reject::Future));
+        assert_eq!(receiver.try_accept(&msg, 12 + TTL), Err(Reject::Expired));
+        assert_eq!(receiver.last_stamp(), 10);
+        assert_eq!(receiver.misses(10 + TTL), 2);
     }
 }
