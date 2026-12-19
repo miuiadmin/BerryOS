@@ -821,6 +821,21 @@ impl LoopHost {
         if ui.set_focus(Some(node)).is_err() { return S::NotFocusable; }
         S::Ok
     }
+    fn text_edit_live(&mut self, ui: &mut UiMain, req: gp::tree_query::TextEdit<'_>, sig: &[u8]) -> gp::tree_query::ActionStatus {
+        use gp::tree_query::ActionStatus as S;
+        let Some(pk) = self.adjust_key.as_ref() else { return S::SignatureRequired; };
+        if sig.len() != 64 { return S::SignatureRequired; }
+        let mut msg = [0u8; gp::tree_query::TEXT_EDIT_MESSAGE_MAX];
+        let signed = req.message(self.desktop.pager.page(), &mut msg);
+        if !berry_crypto::ed25519::verify(pk, &sig.try_into().unwrap(), signed) { return S::SignatureRequired; }
+        let Some((clock_i, clock)) = ui.a11y_iter().enumerate().find(|(_, e)| e.node == self.desktop.clock) else { return S::NoSuchNode; };
+        let Some(snap) = SemSnapshot::dump(ui) else { return S::Unsupported; };
+        if clock_i >= snap.entries() || req.node_id() != snap.scratch[clock_i].node_id { return S::NotEditable; }
+        if clock.role != berry_ui::ROLE_TEXT { return S::NotEditable; }
+        if ui.set_text(self.desktop.clock, req.text().as_bytes()).is_err() { return S::NotEditable; }
+        S::Ok
+    }
+
     // 仅当前桌面页容器可调整；按侧表顺序回取真实节点，禁用字符串匹配授权。
     fn pager_index(&self, ui: &UiMain, snap: &SemSnapshot) -> Option<usize> {
         if self.desktop.tabs.cur != 0 || self.fgst.fg || self.switcher.is_some()
@@ -858,6 +873,20 @@ impl LoopHost {
         let rc = berry_channel_recv(self.tree_query_h, raw.as_mut_ptr(), &mut n, hs.as_mut_ptr(), &mut nh);
         if rc != 0 { return; }
         if nh == 0 {
+            // TE v1 + 64B 伴签；按解析器识别可变长度正文，避免与 TA2 交叉。
+            if n >= 14 + 1 + 64 {
+                let split = n - 64;
+                if gp::tree_query::TextEdit::parse(&raw[..split]).is_some() {
+                    if let Some(req) = self.tree_query.take_text_edit(&raw[..split]) {
+                        let status = self.text_edit_live(ui, req, &raw[split..n]);
+                        elog!("launcher: tte node={} {:?}", req.node_id(), status);
+                        if let Some(reply) = req.reply(status) {
+                            let _ = berry_channel_send(self.tree_query_h, reply.as_ptr(), reply.len(), core::ptr::null(), 0);
+                        }
+                        return;
+                    }
+                }
+            }
             // 与读请求共用防重放水位，先消耗序号，再做不可重试的点击。
             if n >= gp::tree_query::ADJUST_LEN {
                 let (header, sig) = raw[..n].split_at(gp::tree_query::ADJUST_LEN);
