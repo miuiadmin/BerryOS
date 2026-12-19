@@ -24,14 +24,18 @@ license = "Apache-2.0"
 
 [workspace]
 
+[lib]
+path = "src/adjust.rs"
+
 [dependencies]
-# heap-4m：launcher 图标常驻面堆提档（PX_CAP 879KiB + UiMain 87KiB 贴
-# 1MiB 悬崖——W3A-IMPL-SA 验收记账债；feature 分档法默认 1MiB 不动）。
+berry-crypto = { path = "../../berry-crypto" }
+berry-guiproto = { path = "../../berry-guiproto" }
+
+[target.'cfg(target_env = "musl")'.dependencies]
+# 客机启动汇编仅在 musl 目标链接；宿主只测试同源授权逻辑。
 berry-libc = { path = "../../berry-libc", features = ["heap-4m"] }
-# 轮08 BUI 装载换代首片：validate_bui_tlv/parse_bui_clock_override 纯面单源（svcctl 无 syscall 面，musl 直入安全）。
 berry-svcctl = { path = "../../berry-svcctl" }
 berry-sys = { path = "../../berry-sys" }
-berry-guiproto = { path = "../../berry-guiproto" }
 # `vector`：带上矢量文字引擎的实现（字库读取、排面、字形缓存、光栅）——
 # 启动器的文字经八位覆盖率蒙版落笔；字库是系统字库（拉起方映射进本进程）。
 berry-ui = { path = "../../berry-ui", features = ["vector"] }

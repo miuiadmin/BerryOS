@@ -327,6 +327,7 @@ struct LoopHost {
     /// 只读诊断独占原空 stdin 槽，与原生键盘互斥。
     tree_query_h: Handle,
     tree_activate: bool,
+    adjust_key: Option<[u8; 32]>,
     tree_query: gp::tree_query::Session,
     tree_query_pending: Option<(Handle, [u8; gp::tree_query::REQUEST_LEN])>,
     tablet_down: bool,
@@ -515,12 +516,16 @@ pub fn run(
     let mut rt0 = 0u64;
     let rtc_readable = berry_clock_read(CLOCK_REALTIME, &mut rt0) == 0;
     let selftest = selftest_gate(prod_form, smoke, rtc_readable);
+    let adjust_key = if prod_form && !smoke && std::env::var_os("BERRY_DESKTOP_KEYS").is_none() {
+        std::env::var("BERRY_TREE_QUERY").ok().and_then(|v| crate::adjust::anchor(&v))
+    } else { None };
     let mut host = LoopHost {
+        adjust_key,
         tablet_down: false,
         native_keys: if std::env::var_os("BERRY_DESKTOP_KEYS").is_some() {
             berry_libc::io::stdin_h()
         } else { 0 },
-        tree_query_h: if prod_form && !smoke && std::env::var_os("BERRY_DESKTOP_KEYS").is_none()
+        tree_query_h: if adjust_key.is_some() || prod_form && !smoke && std::env::var_os("BERRY_DESKTOP_KEYS").is_none()
             && matches!(std::env::var("BERRY_TREE_QUERY").as_deref(), Ok("1" | "activate")) {
             berry_libc::io::stdin_h()
         } else { 0 },
@@ -816,6 +821,34 @@ impl LoopHost {
         if ui.set_focus(Some(node)).is_err() { return S::NotFocusable; }
         S::Ok
     }
+    // 仅当前桌面页容器可调整；按侧表顺序回取真实节点，禁用字符串匹配授权。
+    fn pager_index(&self, ui: &UiMain, snap: &SemSnapshot) -> Option<usize> {
+        if self.desktop.tabs.cur != 0 || self.fgst.fg || self.switcher.is_some()
+            || self.opening.is_some() || self.pending_spawn.is_some() { return None; }
+        let node = self.desktop.pager.page_node(self.desktop.pager.page())?;
+        let i = ui.a11y_iter().position(|e| e.node == node)?;
+        (i < snap.entries() && snap.scratch[i].role == desktop::ROLE_LIST).then_some(i)
+    }
+
+    fn adjust_live(&mut self, ui: &mut UiMain, req: gp::tree_query::Adjust, sig: &[u8]) -> gp::tree_query::ActionStatus {
+        use gp::tree_query::ActionStatus as S;
+        let page = self.desktop.pager.page();
+        if let Err(status) = crate::adjust::authorize(self.adjust_key.as_ref(), req, page, sig) {
+            return status;
+        }
+        if self.covered_by_app() { return S::Unsupported; }
+        let Some(snap) = SemSnapshot::dump(ui) else { return S::Unsupported; };
+        let Some(i) = self.pager_index(ui, &snap) else { return S::NotAdjustable; };
+        let r = &snap.scratch[i];
+        if r.node_id != req.node_id { return S::NotAdjustable; }
+        if r.state & A11Y_STATE_VISIBLE == 0 { return S::NotVisible; }
+        if r.state & A11Y_STATE_DISABLED != 0 { return S::Disabled; }
+        let Some(target) = i32::from(page).checked_add(req.delta).and_then(|t| u8::try_from(t).ok())
+            else { return S::NotAdjustable; };
+        if !self.move_page(ui, target) { return S::NotAdjustable; }
+        S::Ok
+    }
+
     fn tree_query_recv(&mut self, ui: &mut UiMain, now: u64) {
         if self.tree_query_h == 0 || !self.launched || self.tree_query_pending.is_some() { return; }
         let mut raw = [0u8; 256];
@@ -826,11 +859,14 @@ impl LoopHost {
         if rc != 0 { return; }
         if nh == 0 {
             // 与读请求共用防重放水位，先消耗序号，再做不可重试的点击。
-            if let Some(req) = self.tree_query.take_focus(&raw[..n]) {
-                let status = self.focus_live(ui, req.node_id);
-                elog!("launcher: tf node={} {:?}", req.node_id, status);
-                let reply = req.reply(status);
-                let _ = berry_channel_send(self.tree_query_h, reply.as_ptr(), reply.len(), core::ptr::null(), 0);
+            if n >= gp::tree_query::ADJUST_LEN {
+                let (header, sig) = raw[..n].split_at(gp::tree_query::ADJUST_LEN);
+                if let Some(req) = self.tree_query.take_adjust(header) {
+                    let status = self.adjust_live(ui, req, sig);
+                    elog!("launcher: tadj node={} {:?}", req.node_id, status);
+                    let reply = req.reply(status);
+                    let _ = berry_channel_send(self.tree_query_h, reply.as_ptr(), reply.len(), core::ptr::null(), 0);
+                }
                 return;
             }
             if let Some(req) = self.tree_query.take_focus(&raw[..n]) {
@@ -871,7 +907,15 @@ impl LoopHost {
     fn tree_query_present(&mut self, ui: &UiMain, presented: u64) {
         let Some((vmo, raw)) = self.tree_query_pending.take() else { return; };
         let mut out = [0u8; gp::tree_query::MAX_BYTES];
-        let snap = SemSnapshot::dump(ui);
+        let mut snap = SemSnapshot::dump(ui);
+        // 只改变已授权会话的带外快照，普通 P0/冒烟快照逐字节不变。
+        if self.adjust_key.is_some() {
+            if let Some(snapshot) = snap.as_mut() {
+                if let Some(i) = self.pager_index(ui, snapshot) {
+                    snapshot.wire[i * A11Y_REGION_LEN + 17] = berry_ui::sem::A11Y_ACTION_ADJUST;
+                }
+            }
+        }
         let mut next = self.tree_query.clone();
         let Some(mut rep) = next.answer(&raw, &mut out, || {
             let snap = snap.as_ref()?;
@@ -893,7 +937,7 @@ impl LoopHost {
             self.tree_query = next;
         }
         // 只读三轮或动作后复查结束后不再轮询；stdin 句柄仍由 libc 持有。
-        if gp::tree_query::Request::parse(&raw).is_some_and(|req| req.seq >= if self.tree_activate { 7 } else { 3 }) {
+        if gp::tree_query::Request::parse(&raw).is_some_and(|req| req.seq >= if self.tree_activate { 7 } else if self.adjust_key.is_some() { 5 } else { 3 }) {
             self.tree_query_h = 0;
         }
     }
@@ -1596,13 +1640,19 @@ impl LoopHost {
             keynav::KeyNav::PagePrev => p.saturating_sub(1),
             keynav::KeyNav::PageNext => p.saturating_add(1),
         };
-        if target == p || self.desktop.pager.page_node(target).is_none() {
-            return; // 边界页：饱和停驻/越界拒——无操作
+        self.move_page(ui, target);
+    }
+
+    // 键盘与已授权的语义动作共用翻页和重挂路径。
+    fn move_page(&mut self, ui: &mut UiMain, target: u8) -> bool {
+        if target == self.desktop.pager.page() || self.desktop.pager.page_node(target).is_none() {
+            return false;
         }
         self.desktop.pager.snap_to(ui, target);
         if let Err(e) = desktop::rehang_view(ui, &mut self.desktop) {
             fail(&format!("key rehang view err={e:?}"));
         }
+        self.desktop.pager.page() == target
     }
 }
 

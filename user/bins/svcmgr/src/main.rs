@@ -10573,9 +10573,12 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
     let mut env_lines: [&[u8]; 8] = [&[]; 8];
     // 与原生键盘严格互斥；只替换原本的空 stdin，不占四枚 extra 槽。
     let (query_client, query_server) = tree_probe::provision().unwrap_or((0, 0));
+    let mut adjust_env = [0; 82];
     let font_env = if query_server != 0 {
         env_lines[..font_env.len()].copy_from_slice(font_env);
-        env_lines[font_env.len()] = if tree_probe::activate_enabled() {
+        env_lines[font_env.len()] = if tree_probe::adjust_env(&mut adjust_env) {
+            &adjust_env
+        } else if tree_probe::activate_enabled() {
             b"BERRY_TREE_QUERY=activate"
         } else { b"BERRY_TREE_QUERY=1" };
         keys = query_server;

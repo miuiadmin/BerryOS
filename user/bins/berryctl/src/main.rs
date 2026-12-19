@@ -959,7 +959,68 @@ fn tree_focus(ch: Handle, records: &[u8]) -> Option<()> {
     println!("eco: tf node={node_id} status=ok"); Some(())
 }
 
-fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool) -> Option<()> {
+struct TreeAdjust {
+    target: Option<u32>,
+    delta: i32,
+    signature: [u8; 64],
+}
+
+impl TreeAdjust {
+    // 仅 svcmgr 的授权模式交付 extras[0] 查询端和 extras[1] 签名 VMO。
+    // 在第一帧查询前完成预检；签名按原样交给服务端验证。
+    fn from_args(args: &[String]) -> Option<Self> {
+        if args.len() != 7 || args[2] != "3" || args[3] != "103" || args[4] != "--adjust" {
+            return None;
+        }
+        let target = match args[5].as_str() {
+            "auto" => None,
+            id => Some(id.parse::<u32>().ok().filter(|&n| n != 0)?),
+        };
+        let delta = args[6].parse::<i32>().ok().filter(|&n| n != 0)?;
+        let h = berry_libc::io::gift3_h();
+        if gift2_h() == 0 || h == 0 { return None; }
+        let mut signature = [0; 64];
+        let rc = berry_sys::berry_vmo_read(h, signature.as_mut_ptr(), 0, signature.len());
+        let _ = berry_handle_close(h);
+        if rc != 0 { return None; }
+        Some(Self { target, delta, signature })
+    }
+
+    fn send(&self, ch: Handle, records: &[u8]) -> Option<(i32, tq::ActionStatus)> {
+        let (node_id, before) = tree_page(records)?;
+        if self.target.is_some_and(|id| id != node_id) { return None; }
+        let delta = self.delta;
+        let req = tq::Adjust { seq: 4, node_id, delta };
+        let mut wire = [0; tq::ADJUST_LEN + 64];
+        wire[..tq::ADJUST_LEN].copy_from_slice(&req.encode()?);
+        wire[tq::ADJUST_LEN..].copy_from_slice(&self.signature);
+        if berry_channel_send(ch, wire.as_ptr(), wire.len(), core::ptr::null(), 0) != 0 { return None; }
+        let mut msg = [0; 256];
+        let n = tree_recv(ch, &mut msg)?;
+        let result = req.parse_reply(&msg[..n])?;
+        let status = match result {
+            tq::ActionStatus::Ok => "ok",
+            tq::ActionStatus::SignatureRequired => "signature-required",
+            _ => return None,
+        };
+        println!("eco: tadj node={node_id} delta={delta} status={status}");
+        Some((before, result))
+    }
+}
+
+// 桌面仅挂载当前页；输入记录已通过 valid_record 校验。
+fn tree_page(records: &[u8]) -> Option<(u32, i32)> {
+    const ROLE_LIST: u8 = 6;
+    let mut pages = records.chunks_exact(tq::RECORD_LEN).filter_map(|r| {
+        if r[16] != ROLE_LIST || r[17] & 4 == 0 { return None; }
+        let [digit @ b'0'..=b'3'] = r[20..20 + r[19] as usize].strip_prefix(b"page ")? else { return None; };
+        Some((u32::from_le_bytes(r[..4].try_into().ok()?), i32::from(*digit - b'0')))
+    });
+    let current = pages.next()?;
+    pages.next().is_none().then_some(current)
+}
+
+fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool, adjust: Option<TreeAdjust>) -> Option<()> {
     use berry_sys::{berry_handle_duplicate, berry_vmo_commit, berry_vmo_create, berry_vmo_read,
                     berry_vmo_write, RIGHT_TRANSFER, RIGHT_WRITE};
     let ch = gift2_h();
@@ -971,7 +1032,12 @@ fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool) -> 
     let mut frame = 1;
     let mut tree = 0;
     let mut last_size = 0;
-    for seq in (1..=rounds).chain(activate.then_some(7)).chain(focus.then_some(9)) {
+    let mut page_check = None;
+    // TA 先派发会改变前台；不能拿旧树在 seq=7 之前发 seq=8 的 Focus。
+    // 组合诊断中只允许先完成 TA 复查，焦点需单独会话读取新鲜输入节点。
+    let focus_only = focus && !activate;
+    for seq in (1..=rounds).chain(adjust.is_some().then_some(5))
+        .chain(activate.then_some(7)).chain(focus_only.then_some(9)) {
         let cap = if seq == 2 { capacity } else { tq::MAX_BYTES };
         let request = tq::Request { seq, capacity: cap as u32 };
         let req = request.encode()?;
@@ -1002,7 +1068,25 @@ fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool) -> 
                 last_size = bytes;
                 println!("eco: tq seq={seq} tree={tree} frame={frame} entries={}", bytes / tq::RECORD_LEN);
                 if activate && seq == 3 { tree_activate(ch, &data[..bytes])?; }
-                if focus && seq == 3 { tree_focus(ch, &data[..bytes])?; }
+                if focus_only && seq == 3 { tree_focus(ch, &data[..bytes])?; }
+                if activate && focus && seq == 7 {
+                    println!("berryctl: focus skipped: activation changed foreground");
+                }
+                if let Some(action) = &adjust {
+                    if seq == 3 {
+                        page_check = Some(action.send(ch, &data[..bytes])?);
+                    } else if seq == 5 {
+                        let (before, result) = page_check?;
+                        let (_, after) = tree_page(&data[..bytes])?;
+                        println!("eco: tadj page={before}->{after}");
+                        let expected = before.checked_add(action.delta)?;
+                        match result {
+                            tq::ActionStatus::Ok if after != before && after == expected => {}
+                            tq::ActionStatus::SignatureRequired if after == before => {}
+                            _ => return None,
+                        }
+                    }
+                }
             }
             tq::Reply::TooSmall { required } if seq == 2 && required == last_size
                 && data.iter().all(|&b| b == 0xa5) => {
@@ -1128,21 +1212,22 @@ fn main() {
         let cap = args.get(3).map_or(Some(103), |x| x.parse::<usize>().ok());
         let activate = args.iter().any(|a| a == "--activate") && rounds == Some(3);
         let focus = args.iter().any(|a| a == "--focus") && rounds == Some(3);
-        // SEM-A2 边界：Adjust/TextEdit 生产面未验签不开放（协议未定义生产
-        // 帧）——客户端直接拒，不发帧（诚实面）。
-        if args.iter().any(|a| a == "--adjust" || a == "--text-edit") {
-            eprintln!("berryctl: tree-query {} unsupported: production dispatch requires signed authorization", args.iter().find(|a| *a == "--adjust" || *a == "--text-edit").map(|s| s.as_str()).unwrap_or("action"));
-            exit(2);
-        }
+        let adjust = if let Some(action) = args.iter().find(|a| *a == "--adjust" || *a == "--text-edit") {
+            let Some(adjust) = TreeAdjust::from_args(&args) else {
+                eprintln!("berryctl: tree-query {action} unsupported: production dispatch requires signed authorization");
+                exit(2);
+            };
+            Some(adjust)
+        } else { None };
         match (rounds, cap) {
-            (Some(n @ 1..=3), Some(c @ 1..=tq::MAX_BYTES)) if args.len() <= 4 || activate || focus => {
-                if tree_query_cmd(n, c, activate, focus).is_none() {
+            (Some(n @ 1..=3), Some(c @ 1..=tq::MAX_BYTES)) if args.len() <= 4 || activate || focus || adjust.is_some() => {
+                if tree_query_cmd(n, c, activate, focus, adjust).is_none() {
                     eprintln!("berryctl: tree-query failed");
                     exit(1);
                 }
                 exit(0);
             }
-            _ => { eprintln!("usage: berryctl tree-query [rounds] [probe-capacity] [--activate] [--focus]"); exit(2); }
+            _ => { eprintln!("usage: berryctl tree-query [rounds] [probe-capacity] [--activate] [--focus] | berryctl tree-query 3 103 --adjust <auto|ID> <delta>"); exit(2); }
         }
     }
     if sub == "desktop" {

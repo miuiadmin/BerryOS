@@ -891,6 +891,7 @@ test-host: check-contributor-links
     # （同上面的雷），berry-libc 在 Cargo.toml 里按靶门控，这里只建 lib；lib 经 berry-sys 带进
     # aarch64 专属 asm!，守卫同下方 berry-sys 线。
     @if [ "$(echo '{{host}}' | cut -d- -f1)" = aarch64 ]; then cargo nextest run --manifest-path user/bins/berryctl/Cargo.toml --lib --target {{host}}; else echo "skip berryctl host tests: need aarch64 host (host={{host}})"; fi
+    cargo nextest run --manifest-path user/bins/berry-launcher/Cargo.toml --lib --target {{host}}
     cargo nextest run --manifest-path user/bins/uu/Cargo.toml -p uubox-dispatch --target {{host}}
     cargo nextest run --manifest-path tools/berry/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/berry-ksproto/Cargo.toml --target {{host}}
