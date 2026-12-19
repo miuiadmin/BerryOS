@@ -32,6 +32,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FONT = ROOT / "user/berry-gfx/fonts/BerrySansSC-Regular.otf"
 FREQ = ROOT / "user/berry-gfx/fonts/cjk3500-frequency.txt"
+BOOTLOG_CJK16 = ROOT / "user/berry-bootlog/src/cjk16.rs"
 OUT = ROOT / "user/berry-confont/src/font_data.rs"
 
 FONT_SHA_PREFIX = "dc349fa33173d9d7"  # 字源指纹前缀（错源即拒）
@@ -101,20 +102,42 @@ def render_rows(font, ch: str, wide: bool) -> list[int]:
 
 # ---- 字表 ----
 
+def bootlog_code_sets() -> tuple[set[int], set[int]]:
+    """读取 bootlog 的码点清单（只取码点，不复用其旧位图）。"""
+    text = BOOTLOG_CJK16.read_text(encoding="utf-8")
+    import re
+    wide = re.search(r"WIDE_CODES: \[u32; \d+\] = \[(.*?)\n\];", text, re.S)
+    narrow = re.search(r"NARROW_CODES: \[u32; \d+\] = \[(.*?)\n\];", text, re.S)
+    if not wide or not narrow:
+        raise SystemExit("bootlog cjk16 码点段缺失")
+    parse = lambda m: {int(x, 16) for x in re.findall(r"0x[0-9A-F]+", m.group(1))}
+    return parse(wide), parse(narrow)
+
+
 def cjk_set() -> list[int]:
     text = FREQ.read_text(encoding="utf-8")
     cps = sorted({ord(c) for c in text if not unicodedata.category(c).startswith("C")})
     if not 3400 < len(cps) <= 3500:
         raise SystemExit(f"cjk3500-frequency.txt 码点数异常: {len(cps)}")
-    return cps
+    boot_wide, _ = bootlog_code_sets()
+    return sorted(set(cps) | boot_wide)
+
+
+# berry-bootlog 的开机文本会出现这些非 Latin 窄形；纳入统一表后，bootlog
+# 不再需要独立位图源。U+25A1 是统一占位框，不进入窄形查表。
+BOOTLOG_NARROW_EXTRAS = {
+    0x00A0, 0x00A1, 0x00B0, 0x00B2, 0x00B5, 0x00C5, 0x00DF, 0x00E1,
+    0x00E9, 0x0394, 0x03A3, 0x03B8, 0x03C0, 0x2007, 0x2012, 0x2013,
+    0x2022, 0x202F, 0x2212, 0x22C4, 0x2713, 0xFB01,
+}
 
 
 def latin_set() -> list[int]:
-    """Latin-1 补充（0xA0..=0xFF）+ 拉丁扩展 A（0x100..=0x17F）窄形集。
-    类目过滤同 bootlog 生成器：组合符（Mn/Me/Mc）与格式符（Cf/Cc/Cs）不收。"""
-    cps = list(range(0xA0, 0x180))
+    """Latin-1/Latin Extended-A + bootlog 所需非 Latin 窄形集。"""
+    _, boot_narrow = bootlog_code_sets()
+    cps = (set(range(0xA0, 0x180)) | BOOTLOG_NARROW_EXTRAS | boot_narrow) - {0x25A1}
     out = []
-    for cp in cps:
+    for cp in sorted(cps):
         cat = unicodedata.category(chr(cp))
         if cat in ("Mn", "Me", "Mc", "Cf", "Cc", "Cs"):
             continue
@@ -156,7 +179,10 @@ def build_tables() -> dict:
     # 非窄即宽：GB2312 符号区（§©±×÷ 等）在思源黑体里是全宽形——按宽形烘焙
     # （占两格，CJK 终端惯例）；窄形 = Latin-1 补充 + 拉丁扩展 A 的窄步进形。
     narrow, narrow_skipped = [], []
+    wide_cps = set(cjk_set())
     for cp in latin_set():
+        if cp in wide_cps:
+            continue
         ch = chr(cp)
         if _is_absent(font, ch, notdef):
             narrow_skipped.append(cp)
@@ -269,7 +295,7 @@ def selftest() -> int:
     n = int(m.group(1))
     codes = [int(x, 16) for x in re.findall(r"0x[0-9A-F]+", m.group(2))]
     # 3500 CJK + GB2312 符号区全宽形（§©± 等）——合流宽表。
-    assert len(codes) == n and 3500 <= n <= 3600, f"cjk+符号码点数 {len(codes)} vs {n}"
+    assert len(codes) == n and 3500 <= n <= 4000, f"cjk+bootlog 码点数 {len(codes)} vs {n}"
     assert codes == sorted(codes) and len(set(codes)) == n, "cjk 表非升序或有重"
     m = re.search(r"CJK_GLYPHS: \[\[u8; 32\]; (\d+)\] = \[(.*?)\n\];", text, re.S)
     assert m, "cjk glyphs 段缺"
@@ -301,7 +327,9 @@ def selftest() -> int:
         got = set(codes)
         assert want <= got, f"CJK 覆盖面缺: {len(want - got)}"
         extra = got - want
-        assert all(0xA0 <= cp < 0x180 for cp in extra), f"宽表混入意外码点: {sorted(extra)[:4]}"
+        boot_wide, _ = bootlog_code_sets()
+        assert all((0xA0 <= cp < 0x180) or cp in BOOTLOG_NARROW_EXTRAS or cp in boot_wide for cp in extra), \
+            f"宽表混入意外码点: {sorted(extra)[:4]}"
         if "NARROW_CODES" in text:
             ncodes = [int(x, 16) for x in re.findall(
                 r"0x[0-9A-F]+", re.search(r"NARROW_CODES: \[u32; \d+\] = \[(.*?)\n\];", text, re.S).group(1))]

@@ -37,6 +37,7 @@ license = "Apache-2.0"
 berry-pwproto = { path = "../../berry-pwproto" }
 berry-sys = { path = "../../berry-sys" }
 berry-exec = { path = "../../berry-exec" }
+berry-confont = { path = "../../berry-confont" }
 berry-fbcon = { path = "../../berry-fbcon" }
 berry-guiproto = { path = "../../berry-guiproto" }
 # B1-b：virtio-gpu 2D 控制队列协议（九命令 encode/parse + BGRX 直配）。

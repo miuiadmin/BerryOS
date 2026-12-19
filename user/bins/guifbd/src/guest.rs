@@ -118,7 +118,7 @@
 
 use berry_exec::{FB_VA, VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_STRIDE, VIRTIO_MMIO_VA};
 use berry_bootlog::FOLLOW_V2_HDR_BYTES;
-use berry_fbcon::font::{self, GLYPH_H};
+use berry_confont as confont;
 use berry_fbcon::render::{Fbcon, PixelFormat};
 use berry_guiproto as gp;
 use berry_libc::io::{gift2_h, gift3_h, hdi_srv_h, present_srv_h, read, stdin_h};
@@ -372,22 +372,22 @@ fn write_rect(out: &mut [u8], slot: usize, tag: &str, r: &gp::Rect) -> usize {
     w.n
 }
 
-/// 蜂格全对拍：字形 GLYPH_H×8 位图逐像素（bit = glyph[y] & (0x80>>x)，
+/// 蜂格全对拍：字形 confont::GLYPH_H×8 位图逐像素（bit = glyph[y] & (0x80>>x)，
 /// MSB=最左列）——期望值与 Fbcon::put_char 同一编码路径（pack(fg/bg)）。
 fn cell_ok(stride: usize, fmt: PixelFormat, col: usize, row: usize, ch: u8,
            fg: (u8, u8, u8), bg: (u8, u8, u8)) -> bool {
-    let g = match font::glyph(ch) {
+    let g = match confont::ascii(ch) {
         Some(g) => g,
         None => return false,
     };
-    for y in 0..GLYPH_H {
+    for y in 0..confont::GLYPH_H {
         for x in 0..8 {
             let want = if g[y] & (0x80 >> x) != 0 {
                 fmt.pack(fg.0, fg.1, fg.2)
             } else {
                 fmt.pack(bg.0, bg.1, bg.2)
             };
-            if px(stride, col * 8 + x, row * GLYPH_H + y) != want {
+            if px(stride, col * 8 + x, row * confont::GLYPH_H + y) != want {
                 return false;
             }
         }
@@ -4683,7 +4683,7 @@ pub(crate) fn main() {
     // boot info VMO（与映射幅同源构造），界内必然已映射。
     let fb: &mut [u8] =
         unsafe { core::slice::from_raw_parts_mut(FB_VA as *mut u8, stride * h) };
-    let mut con = match Fbcon::new(fb, w, h, stride, fmt) {
+    let mut con = match guifbd::console(fb, w, h, stride, fmt) {
         Some(c) => c,
         None => {
             eprintln!("guifbd: fbcon geometry rejected");
