@@ -1675,7 +1675,10 @@ impl LoopHost {
             if let Some((buf, len)) = take_bui_hot2_runtime() {
                 if ui.set_text(self.desktop.clock, &buf[..len]).is_ok() {
                     self.bui_generation = self.bui_generation.saturating_add(1);
-                    println!("launcher: BUISWAP gen={} ok", self.bui_generation);
+                    // 从已校验并成功写入的树属性读回，而非回显请求缓冲；
+                    // 仅 smoke 门输出，供同靴宿主逐字节断言热重载结果。
+                    let text = core::str::from_utf8(&buf[..len]).unwrap_or("");
+                    println!("launcher: BUISWAP gen={} text={} ok", self.bui_generation, text);
                 } else {
                     elog!("launcher: BUISWAP gen={} capacity", self.bui_generation.saturating_add(1));
                 }

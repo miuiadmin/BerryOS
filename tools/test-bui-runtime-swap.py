@@ -23,9 +23,12 @@ def check(frame=None, layout=None, main=None):
     # 守卫同构自锁：on_key 体内零 layout_io:: 记号（帧环零 fs）。
     key = frame[frame.index('fn on_key('):frame.index('\n    fn ', frame.index('fn on_key(') + 10)]
     assert 'layout_io::' not in key, 'fs entry leaked into the frame loop'
-    assert 'println!("launcher: BUISWAP gen={} ok", self.bui_generation)' in frame
-    return {'schema':'berry.bui-runtime-swap.v1','route':'input-sentinel','atomic_clock_node':True,
-            'runtime_file':'BUI.HOT2','prod_gate':'smoke&&!prod_form','render_evidence':'set_text'}
+    assert 'core::str::from_utf8(&buf[..len])' in frame
+    assert 'let text = "FORGED_REQUEST"' not in frame
+    assert 'println!("launcher: BUISWAP gen={} text={} ok", self.bui_generation, text)' in frame
+    assert 'println!("launcher: BUISWAP gen={} ok", self.bui_generation)' not in frame
+    return {'schema':'berry.bui-runtime-swap.v2','route':'input-sentinel','atomic_clock_node':True,
+            'runtime_file':'BUI.HOT2','prod_gate':'smoke&&!prod_form','render_evidence':'readback-text'}
 
 def self_test():
     frame = FRAME.read_text(); layout = LAYOUT.read_text(); main = MAIN.read_text()
@@ -36,6 +39,8 @@ def self_test():
       ('remove-atomic-set', frame.replace('ui.set_text(self.desktop.clock, &buf[..len])', 'ui.set_text(0, &buf[..len])', 1), layout),
       ('remove-parser', frame, layout.replace('parse_bui_clock_override','parse_bui_clock_unsafe')),
       ('remove-mark', frame.replace('BUISWAP gen=', 'BUI_OTHER gen=', 1), layout),
+      ('remove-readback', frame.replace('text={} ok", self.bui_generation, text', 'ok", self.bui_generation', 1), layout),
+      ('request-echo', frame.replace('let text = core::str::from_utf8(&buf[..len]).unwrap_or("");', 'let text = "FORGED_REQUEST";', 1), layout),
     ]
     for name, f, l in muts:
         try: check(f, l, main)
