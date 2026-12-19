@@ -100,6 +100,12 @@ pub(super) fn tree_steady_arm(console: Handle) -> Option<Probe> {
     let adjust = adjust_env(&mut [0; 82]);
     let text_edit = !adjust && matches!(cpio_find(H_ROOTFS, b"etc/tree-text-edit.txt"), Some((_, len)) if len > 0 && len <= 128)
         && cpio_find(H_ROOTFS, b"etc/tree-text-edit.sig").is_some();
+    let mut text_buf = [0u8; 128];
+    let text_len = if text_edit {
+        let Some((text_off, text_len)) = cpio_find(H_ROOTFS, b"etc/tree-text-edit.txt") else { return None; };
+        if berry_vmo_read(H_ROOTFS, text_buf.as_mut_ptr(), text_off, text_len) != 0 { return None; }
+        text_len
+    } else { 0 };
     let sig = if adjust {
         let Some(h) = signature() else {
             close(client); close(tx); close(out);
