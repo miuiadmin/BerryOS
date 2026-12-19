@@ -492,6 +492,27 @@ pub fn count_free_clusters(fat: &[u8], cluster_count: u32, bits: FatBits) -> Opt
         return None;
     }
     let mut n = 0u32;
+    if matches!(bits, FatBits::Fat32) {
+        // Fixed-width entries: walk the whole bounded range as whole 4-byte
+        // words, keeping the low 28 bits only (the reserved high nibble is
+        // masked, never validated, exactly as `fat32_entry` does). The
+        // coverage gate above guarantees `fat.len() >= 4 * need`, so every
+        // word is whole and a partial tail is never read. `stop` is the same
+        // bound as the generic loop below, clamped to the u32 cluster domain.
+        let stop = (need.min(u32::MAX as u64) as usize) * 4;
+        for e in fat[8..stop].chunks_exact(4) {
+            match u32le(e, 0) & FAT32_MASK {
+                0 => n += 1,
+                // The only value `fat32_entry` rejects for an in-range,
+                // covered cluster (reserved value 1 = malformed): abort with
+                // None exactly like `?` did.
+                1 => return None,
+                // Bad / Eoc / Next: not free, nothing else to do.
+                _ => {}
+            }
+        }
+        return Some(n);
+    }
     for c in 2..need.min(u32::MAX as u64) as u32 {
         let e = match bits {
             FatBits::Fat12 => fat12_entry(fat, c)?,
@@ -503,6 +524,132 @@ pub fn count_free_clusters(fat: &[u8], cluster_count: u32, bits: FatBits) -> Opt
         }
     }
     Some(n)
+}
+
+#[cfg(test)]
+mod count_free_clusters_fat32_diff_tests {
+    use super::*;
+
+    /// Oracle: the generic per-entry shape (every cluster decoded through
+    /// `fat32_entry`, a malformed entry aborting with None). The word-walk
+    /// FAT32 path must agree with it on every input.
+    fn entrywise(fat: &[u8], cluster_count: u32) -> Option<u32> {
+        let need = 2u64 + cluster_count as u64;
+        if fat_entries(fat, FatBits::Fat32) < need {
+            return None;
+        }
+        let mut n = 0u32;
+        for c in 2..need.min(u32::MAX as u64) as u32 {
+            if matches!(fat32_entry(fat, c)?, FatEntry::Free) {
+                n += 1;
+            }
+        }
+        Some(n)
+    }
+
+    fn put(fat: &mut [u8], clus: u32, v: u32) {
+        let off = clus as usize * 4;
+        fat[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    #[test]
+    fn fat32_word_walk_matches_entrywise_decode_exhaustively() {
+        // One raw word per class `fat32_entry` tells apart, including words
+        // whose reserved high nibble is set: 0xF000_0000 masks to Free,
+        // 0xF000_0001 masks to the malformed reserved value 1, 0x1000_0002
+        // masks to a plain Next. Entries 0/1 carry garbage on purpose: they
+        // are reserved and must never be consulted.
+        let values: [u32; 10] = [
+            0x0000_0000, 0x0000_0001, 0x0000_0002, 0x0FFF_FFF6, 0x0FFF_FFF7,
+            0x0FFF_FFF8, 0x0FFF_FFFF, 0xF000_0000, 0xF000_0001, 0x1000_0002,
+        ];
+        let mut fat = [0u8; 32];
+        put(&mut fat, 0, 0xFFFF_FFF0);
+        put(&mut fat, 1, 0xFFFF_FFF1);
+        put(&mut fat, 5, 0x0FFF_FFF7);
+        put(&mut fat, 6, 0xF000_0000);
+        put(&mut fat, 7, 0x0000_0001);
+        for &a in &values {
+            for &b in &values {
+                for &c in &values {
+                    put(&mut fat, 2, a);
+                    put(&mut fat, 3, b);
+                    put(&mut fat, 4, c);
+                    // Fully covered tables.
+                    for cluster_count in 0..=6u32 {
+                        assert_eq!(
+                            count_free_clusters(&fat, cluster_count, FatBits::Fat32),
+                            entrywise(&fat, cluster_count),
+                            "a={:#x} b={:#x} c={:#x} cluster_count={}",
+                            a,
+                            b,
+                            c,
+                            cluster_count
+                        );
+                    }
+                    // Every shorter slice, partial trailing bytes included:
+                    // the coverage gate must fire exactly where the oracle's does.
+                    for cluster_count in 0..=6u32 {
+                        let covered = (2 + cluster_count as usize) * 4;
+                        for len in 0..covered {
+                            let short = &fat[..len];
+                            assert_eq!(
+                                count_free_clusters(short, cluster_count, FatBits::Fat32),
+                                entrywise(short, cluster_count),
+                                "a={:#x} b={:#x} c={:#x} len={} cluster_count={}",
+                                a,
+                                b,
+                                c,
+                                len,
+                                cluster_count
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fat32_word_walk_matches_entrywise_decode_on_long_tables() {
+        // Deterministic xorshift, so the test is reproducible without deps.
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..200 {
+            let entries = 2 + (next() % 4096) as usize;
+            // 0..=3 trailing bytes that never form a whole entry.
+            let mut fat = vec![0u8; entries * 4 + (next() % 4) as usize];
+            for clus in 0..entries as u32 {
+                let v = match next() % 16 {
+                    0..=5 => 0,
+                    6 => 1,
+                    7 => 0x0FFF_FFF7,
+                    8 | 9 => 0x0FFF_FFF8 | ((next() & 7) as u32),
+                    10 => 0xF000_0000,
+                    11 => 0xF000_0001,
+                    _ => ((next() as u32) & 0x0FFF_FFF6) | 2,
+                };
+                put(&mut fat, clus, v);
+            }
+            // Sampled counts: covered ones (both ends and the middle) and
+            // ones that overshoot the table so the gate is exercised too.
+            let e = entries as u32;
+            for &cluster_count in &[0, 1, e / 2, e - 2, e - 1, e, e + 1, e + 3] {
+                assert_eq!(
+                    count_free_clusters(&fat, cluster_count, FatBits::Fat32),
+                    entrywise(&fat, cluster_count),
+                    "entries={} cluster_count={}",
+                    entries,
+                    cluster_count
+                );
+            }
+        }
+    }
 }
 
 /// 解析 32B 根目录项（长度 != 32 → None）。子目录（attr 0x10）与文件同
