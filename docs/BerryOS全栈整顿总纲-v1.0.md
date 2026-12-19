@@ -57,6 +57,8 @@
 
 **轮 05/12：TREE_QUERY v1（协议定稿，生产形显式诊断）**。现有 APP_SVC 由 launcher 发请求、svcmgr 应答，不反向复用；launcher 四个 extra gift 槽已满。svcmgr 仅在生产形、GUI 开启、无原生键盘占槽、rootfs `etc/tree-query` 恰一字节 `1` 时，以原空 stdin 槽授予独立双向通道；launcher 另验环境旗、生产形和非 GUI8 冒烟。每请求附一枚专用 4 KiB VMO 写柄，实查容量，回执前关闭；不借输入哨兵授权，不常驻采样。`berry_guiproto::tree_query` 定义 TQ v1 小端请求 12 B、应答 32 B；P0 带外最多 40×52 B。请求号严格递增，呈现帧号可重复但不倒退，树号仅随完整快照提交递增；容量不足回所需字节且不写前缀。`berry-ui/tests/a11y_contract.rs` 在宿主对拍真实 UI 快照与 P0 解析（帧号为夹具输入）。`tools/smoke-treeq-wire.py` 用 noktest EFI 生产形执行 `berry.treeq-arm.v1`：svcmgr 在启动检查后进入监督循环时通过 `tree_steady_arm` 将唯一查询端以 extra gift 交给 `berryctl tree-query 3 103`，移除内置驱动，缺件或失败不回退。客户端按 2080/103/2080 B 串行请求，每次仅转移写副本；首帧后两次完整快照各 14 条，第二次所需 728 B，拒绝时核对整页未变。监督者并等 stdout 可读与子进程终止，排干后回收，串口只记元数据。限显式授予的诊断会话，普通 shell 无此授权；原生键盘占槽时不启用。动作派发归 SEM-A2。
 
+**轮 05/12：SEM-A2 Activate 诊断首片**。只读授权不含点击权；在上述生产形条件外，另须只读 rootfs `etc/tree-activate` 恰为单字节 `1`，才由 svcmgr 给同一通道两端配置动作模式。`berryctl tree-query 3 103 --activate` 在三轮查询后，从最新 P0 快照选可用桌面按钮。TA v1（`TA` + 版本 1 + 保留 0，seq、node_id 各 u32 LE；无附柄）与 TQ 共用递增序号；32 B 应答回显域、序号、状态，余字节清零。launcher 先消费序号，再检活树、按钮角色、动作、可见性、禁用态与中心命中，复用桌面点击去重和前台门。`python3 -B tools/smoke-treeq-wire.py --activate --output out/sema2` 验缺席节点、文本拒绝、有效按钮触发 CONTACTS 与第 7 轮呈现帧前进；默认仍是只读三轮。仅为固定诊断流程，不给普通应用授权，Focus/Adjust/TextEdit、签名授权与通用持续控制后续实施。
+
 ## §4 文档治理
 
 ### 4.1 定稿基准保护（禁止重复调研或重投票）

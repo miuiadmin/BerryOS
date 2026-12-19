@@ -1,4 +1,4 @@
-//! 只读 TREE_QUERY v1：独立会话内串行请求，所有整数小端。
+//! TREE_QUERY v1 与独立授权的 SEM-A2 Activate：独立会话内串行请求，所有整数小端。
 //! 仅定义元数据；不向 APP_SVC 注册反向请求，不授予任何权限。
 //! 52B P0 流放在调用方独占的带外缓冲，不塞进 256B 消息。
 //! 接线方须先核验会话能力和实际映射范围，再提供同一呈现帧的完整快照。
@@ -7,6 +7,8 @@ use super::{ST_BAD, ST_OK};
 
 // 本地协议域标识，不占用 WM/present/input 的 op 空间。
 const TAG: [u8; 4] = *b"TQ\x01\x00";
+/// 独立动作域标签；与 TREE_QUERY 读树域严格分离。
+const ACTIVATE_TAG: [u8; 4] = *b"TA\x01\x00";
 pub const REQUEST_LEN: usize = 12;
 pub const REPLY_LEN: usize = 32;
 pub const RECORD_LEN: usize = 52;
@@ -55,6 +57,91 @@ impl Request {
             capacity: u32::from_le_bytes(raw[8..].try_into().ok()?),
         };
         req.valid().then_some(req)
+    }
+}
+
+/// Activate 动作请求：仅携带会话序号和节点身份。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Activate {
+    pub seq: u32,
+    pub node_id: u32,
+}
+
+impl Activate {
+    fn valid(self) -> bool {
+        self.seq != 0 && self.node_id != 0
+    }
+
+    /// 编码为独立 TA 域 12B 请求，所有整数均为小端。
+    pub fn encode(self) -> Option<[u8; REQUEST_LEN]> {
+        if !self.valid() {
+            return None;
+        }
+        let mut out = [0; REQUEST_LEN];
+        out[..4].copy_from_slice(&ACTIVATE_TAG);
+        out[4..8].copy_from_slice(&self.seq.to_le_bytes());
+        out[8..12].copy_from_slice(&self.node_id.to_le_bytes());
+        Some(out)
+    }
+
+    /// 严格解析 TA 请求；跨域标签、截断和尾随字节一律拒绝。
+    pub fn parse(raw: &[u8]) -> Option<Self> {
+        if raw.len() != REQUEST_LEN || raw[..4] != ACTIVATE_TAG {
+            return None;
+        }
+        let req = Self {
+            seq: u32::from_le_bytes(raw[4..8].try_into().ok()?),
+            node_id: u32::from_le_bytes(raw[8..12].try_into().ok()?),
+        };
+        req.valid().then_some(req)
+    }
+
+    /// 生成与本请求序号绑定的 32B 动作应答。
+    pub fn reply(self, status: ActionStatus) -> [u8; REPLY_LEN] {
+        let mut out = [0; REPLY_LEN];
+        out[..4].copy_from_slice(&ACTIVATE_TAG);
+        out[4..8].copy_from_slice(&self.seq.to_le_bytes());
+        out[8] = status as u8;
+        out
+    }
+
+    /// 严格解析与本请求匹配的动作应答。
+    pub fn parse_reply(self, raw: &[u8]) -> Option<ActionStatus> {
+        if !self.valid()
+            || raw.len() != REPLY_LEN
+            || raw[..4] != ACTIVATE_TAG
+            || raw[4..8] != self.seq.to_le_bytes()
+            || raw[9..].iter().any(|&b| b != 0)
+        {
+            return None;
+        }
+        ActionStatus::from_wire(raw[8])
+    }
+}
+
+/// Activate 派发结果；值域固定在 TA 动作域内。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ActionStatus {
+    Ok,
+    NoSuchNode,
+    NotActivate,
+    NotVisible,
+    Disabled,
+    Unsupported,
+}
+
+impl ActionStatus {
+    fn from_wire(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::Ok,
+            1 => Self::NoSuchNode,
+            2 => Self::NotActivate,
+            3 => Self::NotVisible,
+            4 => Self::Disabled,
+            5 => Self::Unsupported,
+            _ => return None,
+        })
     }
 }
 
@@ -127,6 +214,17 @@ impl Session {
         Request::parse(raw).is_some_and(|req| req.seq > self.last_request)
     }
 
+    /// 消费一次 TA Activate 请求。序号先登记再返回动作，防止派发期间重放；
+    /// 尚未成功读树时也消费新序号，但不返回动作。
+    pub fn take_activate(&mut self, raw: &[u8]) -> Option<Activate> {
+        let req = Activate::parse(raw)?;
+        if req.seq <= self.last_request {
+            return None;
+        }
+        self.last_request = req.seq;
+        (self.tree_seq != 0).then_some(req)
+    }
+
     /// 畸形或重放请求无应答且不触发采样。输出区长度不可信，先验容量再采样。
     /// 回调须返回完整、已编码 P0 流；记录语义校验由 berry-ui::sem 单源负责。
     pub fn answer<'a>(
@@ -179,6 +277,68 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activate_wire_strict_and_statuses() {
+        let req = Activate { seq: 0x0102_0304, node_id: 0xa0b0_c0d0 };
+        let raw = req.encode().unwrap();
+        assert_eq!(raw, [b'T', b'A', 1, 0, 4, 3, 2, 1, 0xd0, 0xc0, 0xb0, 0xa0]);
+        assert_eq!(Activate::parse(&raw), Some(req));
+        for n in 0..REQUEST_LEN {
+            assert_eq!(Activate::parse(&raw[..n]), None);
+        }
+        assert_eq!(Activate::parse(&[raw.as_slice(), &[0]].concat()), None);
+        let mut cross = raw;
+        cross[..4].copy_from_slice(&TAG);
+        assert_eq!(Activate::parse(&cross), None);
+        assert_eq!(Activate { seq: 0, ..req }.encode(), None);
+        assert_eq!(Activate { node_id: 0, ..req }.encode(), None);
+
+        let rep = req.reply(ActionStatus::NotActivate);
+        assert_eq!(rep[..9], [b'T', b'A', 1, 0, 4, 3, 2, 1, 2]);
+        assert_eq!(req.parse_reply(&rep), Some(ActionStatus::NotActivate));
+        for n in 0..REPLY_LEN {
+            assert_eq!(req.parse_reply(&rep[..n]), None);
+        }
+        let mut bad = rep;
+        bad[0] = b'Q';
+        assert_eq!(req.parse_reply(&bad), None);
+        let mut bad = rep;
+        bad[9] = 1;
+        assert_eq!(req.parse_reply(&bad), None);
+        let mut bad = rep;
+        bad[8] = 0xff;
+        assert_eq!(req.parse_reply(&bad), None);
+        let mut bad = rep;
+        bad[4] ^= 1;
+        assert_eq!(req.parse_reply(&bad), None);
+    }
+
+    #[test]
+    fn activate_consumes_seq_only_after_tree_read_and_rejects_replay() {
+        let activate = Activate { seq: 1, node_id: 7 };
+        let mut session = Session::default();
+        assert_eq!(session.take_activate(&activate.encode().unwrap()), None);
+        // 未读树时序号已消费，原请求重放不能再次派发。
+        assert_eq!(session.take_activate(&activate.encode().unwrap()), None);
+
+        let tree = Request { seq: 2, capacity: RECORD_LEN as u32 };
+        let mut out = [0; RECORD_LEN];
+        let rep = session
+            .answer(&tree.encode().unwrap(), &mut out, || Some((1, &[9; RECORD_LEN])))
+            .unwrap();
+        assert_eq!(parse_reply(tree, &rep), Some(Reply::Snapshot { frame_seq: 1, tree_seq: 1, bytes: RECORD_LEN }));
+
+        let activate = Activate { seq: 3, node_id: 7 };
+        assert_eq!(session.take_activate(&activate.encode().unwrap()), Some(activate));
+        assert_eq!(session.take_activate(&activate.encode().unwrap()), None);
+
+        // TREE_QUERY 请求不能冒充 TA；非 Activate 标签也不会消费序号。
+        let other = Request { seq: 4, capacity: 0 }.encode().unwrap();
+        assert_eq!(session.take_activate(&other), None);
+        let next = Activate { seq: 4, node_id: 7 };
+        assert_eq!(session.take_activate(&next.encode().unwrap()), Some(next));
+    }
 
     #[test]
     fn wire_golden_and_no_sample_on_invalid_input() {
