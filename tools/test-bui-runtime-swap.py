@@ -23,8 +23,9 @@ def check(frame=None, layout=None, main=None):
     # 守卫同构自锁：on_key 体内零 layout_io:: 记号（帧环零 fs）。
     key = frame[frame.index('fn on_key('):frame.index('\n    fn ', frame.index('fn on_key(') + 10)]
     assert 'layout_io::' not in key, 'fs entry leaked into the frame loop'
-    assert 'core::str::from_utf8(&buf[..len])' in frame
-    assert 'let text = "FORGED_REQUEST"' not in frame
+    assert 'ui.text_content(self.desktop.clock)' in frame
+    assert 'readback-mismatch' in frame
+    assert 'readback-missing' in frame
     assert 'println!("launcher: BUISWAP gen={} text={} ok", self.bui_generation, text)' in frame
     assert 'println!("launcher: BUISWAP gen={} ok", self.bui_generation)' not in frame
     return {'schema':'berry.bui-runtime-swap.v2','route':'input-sentinel','atomic_clock_node':True,
@@ -40,7 +41,7 @@ def self_test():
       ('remove-parser', frame, layout.replace('parse_bui_clock_override','parse_bui_clock_unsafe')),
       ('remove-mark', frame.replace('BUISWAP gen=', 'BUI_OTHER gen=', 1), layout),
       ('remove-readback', frame.replace('text={} ok", self.bui_generation, text', 'ok", self.bui_generation', 1), layout),
-      ('request-echo', frame.replace('let text = core::str::from_utf8(&buf[..len]).unwrap_or("");', 'let text = "FORGED_REQUEST";', 1), layout),
+      ('request-echo', frame.replace('ui.text_content(self.desktop.clock)', 'Some(&buf[..len])', 1), layout),
     ]
     for name, f, l in muts:
         try: check(f, l, main)
