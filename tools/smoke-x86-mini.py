@@ -109,7 +109,11 @@ def send(sock, text):
     def keys(request):
         for c in [*text, '\n']:
             name = {' ': 'spc', '\n': 'ret', '/': 'slash', '\b': 'backspace', '-': 'minus', '>': 'dot'}.get(c, c)
-            events = [('shift', True), (name, True), (name, False), ('shift', False)] if c == '>' else [(name, True), (name, False)]
+            if c in ('>', '\x03'):
+                modifier, key = ('shift', 'dot') if c == '>' else ('ctrl', 'c')
+                events = [(modifier, True), (key, True), (key, False), (modifier, False)]
+            else:
+                events = [(name, True), (name, False)]
             request('input-send-event', {'events': [
                 {'type': 'key', 'data': {'down': down, 'key': {'type': 'qcode', 'data': key}}}
                 for key, down in events]})
@@ -188,7 +192,10 @@ def boot(args, window, damaged=False, container=None):
                     send(sock, 'clear')
                     send(sock, [*'xuname', 'home', 'delete', 'right', 'end'])
                     send(sock, [*'upper brry', 'left', 'left', 'left', 'e', 'end', 'o', 's'])
+                    # Cancel from Home; pwd must run at a fresh prompt with Ctrl released.
+                    send(sock, [*'echo stale', 'home', '\x03', *'pwd'])
                     edited = ['mini> uname', 'BerryOS x86_64', 'mini> upper berryos', 'BERRYOS',
+                              'mini> echo stale^C', 'mini> pwd', '/',
                               [(b'mini> ', ink), (None, ink)]]
                     wait_for(lambda: screen('edit.ppm', edited), 'inline edit and cursor restore')
                     send(sock, 'clear')
