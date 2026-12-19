@@ -1,5 +1,7 @@
 """Windows Shell open and visible-window checks for the exact public .cmd pair."""
 from pathlib import Path
+import re
+import time
 import subprocess
 import sys
 import uuid
@@ -22,21 +24,38 @@ if (!$child -or !$child.WaitForExit(100000)) { throw 'Shell open did not finish 
 if ($child.ExitCode -ne 0) { throw "Installer failed: $($child.ExitCode)" }
 '''
 
-WINDOW = r'''
-$ErrorActionPreference = 'Stop'
-$limit = [DateTime]::UtcNow.AddSeconds(45)
-do {
-    foreach ($vm in [Diagnostics.Process]::GetProcessesByName('VirtualBoxVM')) {
-        if (!$vm.HasExited -and $vm.MainWindowHandle -ne 0 -and
-            $vm.MainWindowTitle.Contains($env:BERRY_VM_NAME) -and $vm.MainModule.FileName -eq $env:BERRY_GUI_EXE) {
-            [Console]::WriteLine($vm.Id)
-            exit 0
-        }
-    }
-    [Threading.Thread]::Sleep(500)
-} while ([DateTime]::UtcNow -lt $limit)
-throw 'No visible VirtualBoxVM window with the expected title'
-'''
+def window_info(pid, name):
+    # A Qt dialog can be Process.MainWindow, so enumerate all top-level windows
+    # belonging to the PID taken from this guest's own VirtualBox log.
+    import ctypes as c
+    from ctypes import wintypes as w
+    user = c.WinDLL('user32', use_last_error=True)
+    callback = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    user.EnumWindows.argtypes = [callback, w.LPARAM]
+    user.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
+    user.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
+    user.IsWindowVisible.argtypes = [w.HWND]
+    user.GetClientRect.argtypes = [w.HWND, c.POINTER(w.RECT)]
+    found = []
+
+    @callback
+    def visit(hwnd, _):
+        owner = w.DWORD()
+        user.GetWindowThreadProcessId(hwnd, c.byref(owner))
+        if owner.value != pid:
+            return True
+        rect = w.RECT()
+        if not user.GetClientRect(hwnd, c.byref(rect)):
+            return True
+        title = c.create_unicode_buffer(512)
+        user.GetWindowTextW(hwnd, title, len(title))
+        found.append(dict(pid=pid, visible=bool(user.IsWindowVisible(hwnd)),
+                          title_matches=name in title.value, width=rect.right, height=rect.bottom))
+        return True
+
+    if not user.EnumWindows(visit, 0):
+        raise c.WinError(c.get_last_error())
+    return found
 
 
 class Desktop(verify.VBox):
@@ -81,9 +100,7 @@ class Desktop(verify.VBox):
         appdata.mkdir(exist_ok=False)
         self.work = appdata / 'BerryOS-Preview'
         self.work.mkdir()
-        self.env.update(LOCALAPPDATA=str(appdata), BERRY_INSTALLER=str(script),
-                        BERRY_GUI_EXE=str(self.exe.with_name('VirtualBoxVM.exe')),
-                        BERRY_VM_NAME=self.name)
+        self.env.update(LOCALAPPDATA=str(appdata), BERRY_INSTALLER=str(script))
         if (self.work / self.name).exists() or self.name in self.run('list', 'vms'):
             raise RuntimeError('Installer target already exists')
         with script.open('xb') as f:
@@ -126,10 +143,31 @@ class Desktop(verify.VBox):
             raise RuntimeError('Installer exited but VM is not running')
         if not (self.work / self.name / 'System.vdi').is_file():
             raise RuntimeError('Expected a private clone')
-        pid = int(self.powershell(WINDOW))
-        self.details['window'] = dict(exe='VirtualBoxVM.exe', pid=pid, visible=True, vm=self.name)
         self.details['session_name'] = fields.get('SessionName')
         print('Shell open:', self.details, flush=True)
+
+    def confirm_window(self):
+        log = self.work / self.name / 'Logs' / 'VBox.log'
+        data = log.read_text(errors='replace')
+        pid = re.search(r'Process ID:\s*(\d+)', data)
+        exe = re.search(r'Executable:\s*([^\r\n]+)', data)
+        self.details['process_record'] = bool(pid and exe)
+        if not pid or not exe or Path(exe[1].strip()) != self.exe.with_name('VirtualBoxVM.exe'):
+            raise RuntimeError('No matching VirtualBoxVM process record in guest log')
+        ident = int(pid[1])
+        deadline = time.monotonic() + 15
+        while True:
+            candidates = window_info(ident, self.name)
+            for window in candidates:
+                if (window['visible'] and window['title_matches'] and
+                        window['width'] > 0 and window['height'] > 0):
+                    self.details['window'] = dict(window, exe='VirtualBoxVM.exe', vm=self.name)
+                    print('Visible desktop window:', self.details['window'], flush=True)
+                    return
+            if time.monotonic() >= deadline:
+                self.details['windows'] = candidates[:12]
+                raise RuntimeError('No visible guest window with exact VM name')
+            time.sleep(.5)
 
 
 if __name__ == '__main__':

@@ -298,6 +298,8 @@ def exercise(box, root, mode, entry, kit):
             item['png_sha256'] = digest(dest)
             item['status']='PASS'
             print(entry['variant'], stage['name'], 'PASS', flush=True)
+        if box.frontend == 'gui':
+            box.confirm_window()
     except Exception as exc:
         entry['guest_error'] = str(exc)
         raise
@@ -357,6 +359,8 @@ def audit(root, plan, frontend):
             if (desktop['verb'] != 'open' or desktop['exit_code'] != 0
                     or desktop.get('tampered_disk_rejected_before_creation') is not True
                     or desktop['installer_sha256'] != fixture.PINS[variant]['cmd']
+                    or not desktop['process_record'] or not window['title_matches']
+                    or window['width'] <= 0 or window['height'] <= 0
                     or not window['visible'] or window['exe'] != 'VirtualBoxVM.exe'
                     or window['vm'] != 'BerryOS-165d780ed-IEM-' + variant or window['pid'] <= 0):
                 raise ValueError('Missing GUI or shell evidence')
