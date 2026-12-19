@@ -95,7 +95,7 @@ pub struct State {
     pub region: Region,
     /// 时间制那一项。
     pub hour: HourSetting,
-    /// 地区内的时区覆盖；`None` 即地区的默认时区。
+    /// 地区内的时区覆盖；`None` 或空串即地区的默认时区。
     pub zone: Option<&'static [u8]>,
     /// 卡片多任务排布：0 = 卡片堆叠（iOS，默认），1 = 悬浮卡片（2026-12-04 起两个值对调）。
     pub recents: u8,
@@ -130,7 +130,7 @@ impl State {
 
     /// 时区的 IANA 名：覆盖了就是覆盖的那个，否则是地区的默认时区。
     pub fn zone(&self) -> &'static [u8] {
-        self.zone.unwrap_or_else(|| self.region.default_zone())
+        self.zone.filter(|name| !name.is_empty()).unwrap_or_else(|| self.region.default_zone())
     }
 
     /// 设置档对应的界面样式：密度 = 面板基准密度 `base` 乘显示比例，两个比例是百分数乘十（千分比）。
@@ -495,6 +495,18 @@ mod tests {
         assert_eq!(parse(&canonical(&st)), Some(st));
         let st = State { wifi: false, bright: 0, sync: false, dark: false, ..State::default_state() };
         assert_eq!(parse(&canonical(&st)), Some(st));
+    }
+
+    #[test]
+    fn empty_zone_override_matches_the_persisted_region_default() {
+        for code in [b"CN", b"US"] {
+            let region = region(code).unwrap();
+            let state = State { region, zone: Some(b""), ..State::default_state() };
+            let restored = parse(&canonical(&state)).unwrap();
+            assert_eq!(restored.zone, None);
+            assert_eq!(state.zone(), region.default_zone());
+            assert_eq!(state.zone(), restored.zone());
+        }
     }
 
     /// 语言与地区四键：两种语言、时间制三项、时区覆盖都往返；值域由 berry-locale 执法。
