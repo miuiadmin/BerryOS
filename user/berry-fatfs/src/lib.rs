@@ -133,7 +133,7 @@ pub enum DirKind {
     End,
     /// 跳过项（0xE5 删除 / attr 带卷标位 0x08——LFN 0x0F、卷标 0x08 及混置）。
     Skip,
-    /// 子目录（attr 0x10）：`first_clus` = 子项表簇链头（走查消费方 fsmgr）；
+    /// 子目录（attr 含 0x10 且不含 0x08）：`first_clus` = 子项表簇链头（走查消费方 fsmgr）；
     /// `size` 恒 0（规范面——非 0 解码即拒）；first_clus 0 = 空目录。
     Dir(DirFile),
     /// 普通文件（attr 0x20 且非删除）。
@@ -671,7 +671,7 @@ mod count_free_clusters_fat32_diff_tests {
     }
 }
 
-/// 解析 32B 根目录项（长度 != 32 → None）。子目录（attr 0x10）与文件同
+/// 解析 32B 根目录项（长度 != 32 → None）。子目录（attr 含 0x10 且不含 0x08）与文件同
 /// 构解码（C-0 刀 3：DIR 属性项即目录文件——簇链头的载体）；目录的
 /// size 域按规范恒 0、簇 1 保留同拒。
 pub fn dir_entry(e: &[u8]) -> Option<DirKind> {
@@ -699,7 +699,9 @@ pub fn dir_entry(e: &[u8]) -> Option<DirKind> {
     // 卷标略过：列得出的目录删得掉。2026-12-07 对抗巡检）。
     match e[11] {
         a if a & 0x08 != 0 => Some(DirKind::Skip),
-        0x10 => {
+        // Directory is a flag, not a complete attribute value. Volume
+        // labels (including LFN fragments) have already been skipped.
+        a if a & 0x10 != 0 => {
             if u32le(e, 28) != 0 {
                 return None; // 目录项 size 域规范恒 0（两端同约定——mkfat
             }              // 造 0，非 0 = 畸形拒绝不静默按文件面目走查）
@@ -1950,6 +1952,46 @@ mod tests {
         assert_eq!(count_free_clusters(&table[..7], 2, FatBits::Fat16), None);
         assert_eq!(count_free_clusters(&table, 3, FatBits::Fat16), None);
         assert_eq!(count_free_clusters(&table, u32::MAX, FatBits::Fat16), None);
+    }
+
+
+    #[test]
+    fn directory_flag_is_independent_of_other_attributes() {
+        let mut e = [0u8; 32];
+        e[..11].copy_from_slice(b"FOLDER     ");
+        e[26] = 2;
+        for attr in 0u8..64 {
+            e[11] = attr;
+            e[28] = 0;
+            let kind = dir_entry(&e);
+            if attr & 0x08 != 0 {
+                assert!(matches!(kind, Some(DirKind::Skip)), "attr={attr:#x}");
+            } else if attr & 0x10 != 0 {
+                assert!(matches!(kind, Some(DirKind::Dir(_))), "attr={attr:#x}");
+                e[28] = 1;
+                assert!(dir_entry(&e).is_none(), "directory with nonzero size: {attr:#x}");
+            } else {
+                assert!(matches!(kind, Some(DirKind::File(_))), "attr={attr:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn directory_scan_reports_hidden_system_directory() {
+        let mut table = [0u8; 96];
+        for entry in table[..64].chunks_exact_mut(32) {
+            entry[..11].copy_from_slice(b"FOLDER     ");
+            entry[11] = 0x16;
+            entry[26] = 2;
+        }
+        table[28] = 1; // malformed directory, not a visible file
+        let mut seen = Vec::new();
+        let end = dir_scan(&table, &mut 0, None, &mut |_, dir| {
+            seen.push(dir);
+            true
+        });
+        assert_eq!(end, DirScan::End);
+        assert_eq!(seen, [true]);
     }
 
     #[test]
