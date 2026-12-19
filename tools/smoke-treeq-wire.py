@@ -31,6 +31,11 @@ RE_LAUNCH = re.compile(rb"LAUNCH ok(?:\r?\n|$)")
 RE_ADJUST = re.compile(rb"eco: tadj node=([1-9][0-9]*) delta=1 status=(ok|signature-required)")
 RE_TREE = re.compile(rb"eco: tq seq=([1357]) tree=([123]) frame=([0-9]+) entries=([0-9]+)")
 RE_SMALL = re.compile(rb"eco: tq seq=2 small required=([0-9]+) unchanged")
+# 刻意与时钟格式不同，避免同文更新碰巧命中。输出只记长度及逐字节比对结论。
+CLOCK_TEXT = b"TE-42!"
+RE_TE_GUEST = re.compile(rb"launcher: tte mode=([12]) node=([1-9][0-9]*) (Ok|SignatureRequired)$")
+RE_TE_REPLY = re.compile(rb"eco: tte node=([1-9][0-9]*) status=(ok|signature-required)$")
+RE_TE_READ = re.compile(rb"eco: tte clock=([1-9][0-9]*) p0=(changed-exact|unchanged) bytes=([1-9][0-9]*)->([1-9][0-9]*)$")
 
 
 def _markers(data: bytes):
@@ -42,11 +47,14 @@ def _markers(data: bytes):
 
 
 def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=False,
-           adjust=False, signed_node=None) -> dict:
+           adjust=False, signed_node=None, text_case=None) -> dict:
     """Verify the ordered production wire receipts and capacity contract."""
-    require(not (activate and adjust), f"{log}: conflicting action modes")
+    require(text_case in (None, "mode1", "tampered", "signed"), f"{log}: unknown text case")
+    require(sum((activate, adjust, text_case is not None)) <= 1, f"{log}: conflicting action modes")
     require(adjust or b"tadj" not in data, f"{log}: unexpected Adjust output")
-    has_action = activate or adjust
+    require(text_case or b": tte " not in data, f"{log}: unexpected TextEdit output")
+    require(b"tf node=" not in data, f"{log}: unexpected focus dispatch")
+    has_action = activate or adjust or text_case is not None
     # Inspect the original lines before _markers strips scheduler noise.
     # An action and a query receipt on one line are not a valid prefix.
     for line in data.replace(b"\r", b"").splitlines():
@@ -110,7 +118,46 @@ def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=Fa
         "launch": "LAUNCH ok",
     }
 
+    focus_skip = [i for i, line in enumerate(lines) if b"berryctl: focus skipped" in line]
+    require(len(focus_skip) == int(activate), f"{log}: wrong focus skip count")
     actions = [line for line in lines if b"ta node=" in line]
+    if text_case:
+        require(not actions and b"eco: app CONTACTS it " not in data and CLOCK_TEXT not in data,
+                f"{log}: foreign action or plaintext in text-edit trace")
+        require(data.count(b": tte ") == 3, f"{log}: TextEdit marker count")
+        hits = []
+        for regex in (RE_TE_GUEST, RE_TE_REPLY, RE_TE_READ):
+            matches = [(i, m) for i, line in enumerate(lines) if (m := regex.search(line))]
+            require(len(matches) == 1, f"{log}: missing or repeated TextEdit receipt")
+            hits.append(matches[0])
+        (gi, guest), (ci, action), (ri, read) = hits
+        node = int(action[1])
+        mode = 1 if text_case == "mode1" else 2
+        ok = text_case == "signed"
+        require(0 < node <= 0xffffffff and guest[2] == action[1] == read[1], f"{log}: wrong clock identity")
+        require(int(guest[1]) == mode and signed_node == (0 if text_case == "tampered" else node),
+                f"{log}: wrong TextEdit mode or signature binding")
+        require(guest[3] == (b"Ok" if ok else b"SignatureRequired") and
+                action[2] == (b"ok" if ok else b"signature-required"), f"{log}: wrong TextEdit status")
+        before, after = int(read[3]), int(read[4])
+        require(0 < before <= 32 and 0 < after <= 32 and
+                read[2] == (b"changed-exact" if ok else b"unchanged") and
+                after == (len(CLOCK_TEXT) if ok else before), f"{log}: bad clock readback")
+        t5 = trees[2]
+        require(t5[1:3] == (5, 3) and t5[3] > t3[3] and t5[4] == t3[4],
+                f"{log}: missing post-TextEdit presentation")
+        # 同端严格有序；launcher 的日志与经 svcmgr 中转的客户端 stdout 可交错。
+        require(launch[0] < gi < t5[0] and t3[0] < ci < t5[0] < ri < client[0],
+                f"{log}: wrong TextEdit order")
+        result.update(schema="berry.sema2-te.v2", textedit=True, text_case=text_case,
+                      node_id=node, signed_node=signed_node, mode=mode, status=action[2].decode(),
+                      roundtrips=5, seq_roundtrips=5, guest_dispatch=ok,
+                      execution_evidence={"target": "status-clock", "readback": read[2].decode(),
+                                          "before_bytes": before, "after_bytes": after,
+                                          "before_frame": t3[3], "after_frame": t5[3]})
+        result["frames"].append(t5[3])
+        result["entries"]["tree3"] = t5[4]
+        return result
     if adjust:
         require(not actions and signed_node is not None, f"{log}: unexpected Activate or missing signed node")
         # Probe signs node zero, which is never a valid desktop target.
@@ -167,6 +214,9 @@ def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=Fa
     require(any(re.search(rb"eco: app CONTACTS it (?:[0-9a-fA-F]{2}|--)\Z", line)
                 for line in lines[gi[2]+1:done[0]]),
             f"{log}: missing post-action CONTACTS launch")
+    require(after[0] < focus_skip[0] < client[0] and
+            lines[focus_skip[0]].endswith(b"berryctl: focus skipped: activation changed foreground"),
+            f"{log}: missing foreground change focus guard")
     result.update(schema="berry.sema2.v1", activate=True, node_id=ids[2], status="ok",
                   execution_evidence={"app": "CONTACTS", "before_frame": t3[3], "after_frame": after[3]},
                   roundtrips=7, seq_roundtrips=7, frames=[t1[3], t3[3], after[3]],
@@ -176,9 +226,17 @@ def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=Fa
 
 
 def sign_adjust(tmp: Path, key: bytes, node: int) -> tuple[bytes, bytes]:
+    return sign_message(tmp / "adjust.msg", key, b"BerryAdjust-v1:\x00TA2\x01" + struct.pack("<III", 4, node, 1))
+
+
+def sign_clock(tmp: Path, key: bytes, node: int) -> tuple[bytes, bytes]:
+    frame = b"TE\x01\x00" + struct.pack("<IIH", 4, node, len(CLOCK_TEXT)) + CLOCK_TEXT
+    return sign_message(tmp / "clock.msg", key, b"BerryTextEdit-v1:\x00" + frame)
+
+
+def sign_message(msg: Path, key: bytes, body: bytes) -> tuple[bytes, bytes]:
     # OpenSSL's one-shot Ed25519 signer needs a seekable message, not a key file.
-    msg = tmp / "adjust.msg"
-    msg.write_bytes(b"BerryAdjust-v1:\x00TA2\x01" + struct.pack("<III", 4, node, 1))
+    msg.write_bytes(body)
     der = subprocess.check_output(["openssl", "pkey", "-pubout", "-outform", "DER"], input=key)
     prefix = bytes.fromhex("302a300506032b6570032100")  # Ed25519 SubjectPublicKeyInfo
     require(der.startswith(prefix) and len(der) == len(prefix) + 32, "invalid Ed25519 public key")
@@ -191,7 +249,12 @@ def sign_adjust(tmp: Path, key: bytes, node: int) -> tuple[bytes, bytes]:
 def boot(args, tmp: Path, log: Path, *, signed=None) -> list[str]:
     gui = runpy.run_path(str(TOOLS / "gui8-smoke.py"))
     files = {"tree-query": b"1"}
-    if args.activate:
+    if getattr(args, "text_case", None):
+        pk, sig = signed
+        mode = b"1" if args.text_case == "mode1" else b"2"
+        files.update({"tree-activate": mode, "trust-pk": pk,
+                      "tree-text-edit.sig": sig, "tree-text-edit.txt": CLOCK_TEXT})
+    elif args.activate:
         files["tree-activate"] = b"1"
     elif args.adjust:
         pk, sig = signed
@@ -250,7 +313,8 @@ def run_case(args, tmp, log, *, signed=None, signed_node=None):
     cmd = boot(args, tmp, log, signed=signed)
     log.with_suffix(".cmd.txt").write_text(" ".join(cmd) + "\n", encoding="utf-8")
     data = log.read_bytes()
-    result = verify(data, log, activate=args.activate, adjust=args.adjust, signed_node=signed_node)
+    result = verify(data, log, activate=args.activate, adjust=args.adjust, signed_node=signed_node,
+                    text_case=getattr(args, "text_case", None))
     result["sha256"] = hashlib.sha256(data).hexdigest()
     return result
 
@@ -273,11 +337,37 @@ def run_adjust(args, tmp, log):
     return result
 
 
+def run_text_edit(args, tmp: Path, log: Path):
+    # 错签靴先发现真实 clock id；同一把密钥为该节点签名，模式 1/2 复用同一份伴签。
+    # 每场各自释放 GPT、变量盘和临时 rootfs，输出仅保留串口与回执。
+    def run(case, signed=None, node=None):
+        target = log if case == "signed" else log.with_name(f"treeq-wire-{case or 'readonly'}.log")
+        with tempfile.TemporaryDirectory(dir=tmp) as td:
+            opts = argparse.Namespace(**vars(args), text_case=case)
+            return run_case(opts, Path(td), target, signed=signed, signed_node=node)
+
+    readonly = run(None)
+    key = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ED25519"])
+    try:
+        wrong = run("tampered", sign_clock(tmp, key, 0), 0)
+        node = wrong["node_id"]
+        signed = sign_clock(tmp, key, node)
+    finally:
+        del key
+    mode1 = run("mode1", signed, node)
+    result = run("signed", signed, node)
+    result["signature_gate"] = {"algorithm": "Ed25519", "wrong_node_rejected": True,
+                                "mode1_rejected": True, "same_signed_frame": True}
+    result["probes"] = {"readonly": readonly, "tampered": wrong, "mode1": mode1}
+    return result
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--activate", action="store_true", help="仅在临时 EFI 盘显式授权 SEM-A2 点击")
     mode.add_argument("--adjust", action="store_true", help="两次启动，验证错节点签名被拒及正确签名翻页")
+    mode.add_argument("--text-edit", action="store_true", help="四次启动，复查签名时钟编辑与模式隔离")
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--timeout", type=float, default=300)
     ap.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
@@ -289,7 +379,8 @@ def main() -> None:
     log = out / "treeq-wire.log"; report = out / "treeq-wire.json"
     report.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix="tqw-", dir="/tmp") as td:
-        result = (run_adjust if args.adjust else run_case)(args, Path(td), log)
+        runner = run_text_edit if args.text_edit else run_adjust if args.adjust else run_case
+        result = runner(args, Path(td), log)
     report.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print("PASS treeq-wire", result)
 

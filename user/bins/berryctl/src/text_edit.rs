@@ -1,7 +1,36 @@
-//! 仅供宿主预检。参数不传入签名或授权档；它们只能来自独立的会话上下文。
-use berry_guiproto::tree_query::{ActionStatus, TextEdit};
+//! 宿主和客机共用的无副作用预检。输入、标签和签名都不进入日志。
+use berry_guiproto::tree_query::{self as tq, ActionStatus, TextEdit};
 
-/// 只接受完整命令尾。没有真实编辑控件，不猜测 auto 的目标。
+/// auto 只选唯一被投影 TE 动作位的时钟。模式 1 拒绝探针只读无此动作位的
+/// 唯一文本记录；只接受 SignatureRequired，绝不把拒绝探针当作写授权。
+pub fn clock_record(records: &[u8], probe: bool) -> Option<(u32, &[u8])> {
+    if records.len() % tq::RECORD_LEN != 0 { return None; }
+    let mut found = None;
+    for r in records.chunks_exact(tq::RECORD_LEN) {
+        if !tq::valid_record(r) { return None; }
+        if r[16] != 2 || r[18] & 5 != 1 { continue; }
+        let editable = r[17] & 8 != 0;
+        if probe && editable { return None; }
+        if !probe && !editable { continue; }
+        if found.is_some() { return None; }
+        let id = u32::from_le_bytes(r[..4].try_into().ok()?);
+        let value = &r[20..20 + usize::from(r[19])];
+        if value.is_empty() { return None; }
+        found = Some((id, value));
+    }
+    found
+}
+
+/// 比较两次呈现回调产生的 P0 记录，动作回执本身不作执行证明。
+pub fn clock_confirmed(status: ActionStatus, before: &[u8], after: &[u8], expected: &[u8]) -> bool {
+    match status {
+        ActionStatus::Ok => before != after && after == expected,
+        ActionStatus::SignatureRequired => before == after && after != expected,
+        _ => false,
+    }
+}
+
+/// 只接受完整命令尾。auto 必须先从快照中解析为确切身份。
 /// 返回值仅可供验签，绝不代表许可或已发送。
 pub fn preflight<'a>(
     args: &[&'a str],
@@ -24,6 +53,34 @@ pub fn preflight<'a>(
         return Err(ActionStatus::SignatureRequired);
     }
     Ok(request)
+}
+
+#[test]
+fn clock_records_and_mutations() {
+    let mut r = [0u8; tq::RECORD_LEN];
+    r[0] = 8;
+    r[12] = 20;
+    r[14] = 10;
+    r[16..25].copy_from_slice(b"\x02\x08\x01\x0512:00");
+    assert_eq!(clock_record(&r, false), Some((8, &b"12:00"[..])));
+    assert!(clock_record(&r, true).is_none());
+    for (index, value) in [(16, 1), (17, 2), (18, 0), (18, 5), (19, 33)] {
+        let mut bad = r;
+        bad[index] = value;
+        assert_eq!(clock_record(&bad, false), None);
+    }
+    assert!(clock_record(&r[..51], false).is_none());
+    assert!(clock_record(&[r, r].concat(), false).is_none());
+    r[17] = 2;
+    assert_eq!(clock_record(&r, true), Some((8, &b"12:00"[..])));
+    let ok = ActionStatus::Ok;
+    let denied = ActionStatus::SignatureRequired;
+    assert!(clock_confirmed(ok, b"a", b"b", b"b"));
+    assert!(clock_confirmed(denied, b"a", b"a", b"b"));
+    assert!(!clock_confirmed(ok, b"a", b"a", b"a"));
+    assert!(!clock_confirmed(ok, b"a", b"x", b"b"));
+    assert!(!clock_confirmed(denied, b"a", b"b", b"b"));
+    assert!(!clock_confirmed(denied, b"b", b"b", b"b"));
 }
 
 #[test]

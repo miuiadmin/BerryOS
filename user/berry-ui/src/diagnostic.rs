@@ -10,6 +10,17 @@ use crate::desc::{NodeId, ViewKind};
 use crate::hit;
 use crate::{Node, UiError, NONE};
 
+/// 只读当前保留树的 Text 属性，不从读屏标签猜测画面文本。
+/// 仅供本进程诊断；输入框、失效代次和其他种类一律无值。
+pub fn retained_text<const N: usize>(ui: &crate::Ui<N>, id: NodeId) -> Option<&[u8]> {
+    let slot = ui.slot_of(id).ok()?;
+    let node = ui.nodes.get(slot)?.as_ref()?;
+    match (&node.kind, &node.props) {
+        (ViewKind::Text, crate::Props::Text(p)) => Some(p.text.as_bytes()),
+        _ => None,
+    }
+}
+
 /// 单个节点的布局/保留状态快照。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayoutDumpEntry {
