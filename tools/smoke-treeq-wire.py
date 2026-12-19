@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Tree-query wire production-form EFI smoke.
+
+The guest is booted with ``etc/tree-query`` containing ``b'1'`` and the
+production ``noktest=1`` fw_cfg key.  The data disk is deliberately created
+without ``GUI8.SMK``.  No GUI8 semantic-test path is enabled.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+_desktop = runpy.run_path(str(TOOLS / "smoke-desktop-rt.py"))
+require = _desktop["require"]
+command = _desktop["command"]
+
+RE_LAUNCH = re.compile(rb"LAUNCH ok(?:\r?\n|$)")
+RE_TREE = re.compile(rb"eco: tq seq=([13]) tree=([12]) frame=([0-9]+) entries=([0-9]+)")
+RE_SMALL = re.compile(rb"eco: tq seq=2 small required=([0-9]+) unchanged")
+
+
+def _markers(data: bytes):
+    clean = data.replace(b"\r", b"")
+    # 调度器单字符与提示符可能无换行。只去除首个完整 tq 前缀之前的噪声，
+    # 尾随内容保留给 fullmatch 拒收，同一行两个回执也不能合为一个。
+    return [line[line.index(b"eco: tq "):] if b"eco: tq " in line else line
+            for line in clean.splitlines()]
+
+
+def verify(data: bytes, log: Path | str = Path("treeq-wire.log")) -> dict:
+    """Verify the ordered production wire receipts and capacity contract."""
+    lines = _markers(data)
+    bad = (b"SEMTREE", b"SEMDISPATCH", b"eco: tq error", b"PANIC", b"panic")
+    require(not any(token in data for token in bad), f"{log}: forbidden marker")
+    launch = [i for i, line in enumerate(lines) if RE_LAUNCH.search(line)]
+    require(len(launch) == 1, f"{log}: LAUNCH ok count {len(launch)}")
+    prod = [i for i, line in enumerate(lines) if line.endswith(b"eco: tq prod armed")]
+    require(len(prod) == 1 and prod[0] <= launch[0], f"{log}: prod armed ordering")
+    # 仅允许进入查询前内核既有的 user_rogue_ptr 故意故障，其他异常一律拒收。
+    faults = [i for i, line in enumerate(lines) if b"EXCEPTION" in line]
+    if faults:
+        require(len(faults) == 1 and faults[0] < prod[0] and
+                b"G1.5: kill user task 'user_rogue_ptr'" in lines[faults[0]:prod[0]],
+                f"{log}: unexpected guest fault")
+    seq_lines = [i for i, line in enumerate(lines) if line.startswith(b"eco: tq seq=")]
+    require(len(seq_lines) == 3, f"{log}: seq receipt count {len(seq_lines)}")
+    trees = []
+    small = []
+    done = []
+    for i, line in enumerate(lines):
+        if line.startswith(b"eco: tq seq="):
+            require(RE_TREE.fullmatch(line) or RE_SMALL.fullmatch(line),
+                    f"{log}: malformed/unknown seq receipt {line!r}")
+        m = RE_TREE.fullmatch(line)
+        if m:
+            trees.append((i, int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))))
+        m = RE_SMALL.fullmatch(line)
+        if m:
+            small.append((i, int(m.group(1))))
+        if line.endswith(b"eco: tq done"):
+            done.append(i)
+    require(len(trees) == 2, f"{log}: tree receipt count {len(trees)}")
+    require(len(small) == 1 and len(done) == 1, f"{log}: small/done count")
+    t1, t3 = trees
+    require((t1[1], t1[2]) == (1, 1) and (t3[1], t3[2]) == (3, 2), f"{log}: sequence ids")
+    require(launch[0] < t1[0] < small[0][0] < t3[0] < done[0], f"{log}: receipt order")
+    require(1 < t1[3] < t3[3], f"{log}: frames must be positive/increasing")
+    require(1 <= t1[4] <= 40 and 1 <= t3[4] <= 40, f"{log}: entries outside 1..40")
+    required = small[0][1]
+    require(required == t1[4] * 52, f"{log}: required={required} expected={t1[4] * 52}")
+    return {
+        "schema": "berry.treeq-wire.v1",
+        "route": "dedicated-stdin-slot+channel+vmo",
+        "seq_roundtrips": 3,
+        "frames": [t1[3], t3[3]],
+        "entries": {"tree1": t1[4], "tree2": t3[4]},
+        "capacity_check": {"required": required, "formula": "N*52", "ok": True},
+        "production_form": True,
+        "launch": "LAUNCH ok",
+    }
+
+
+def boot(args, tmp: Path, log: Path) -> list[str]:
+    gui = runpy.run_path(str(TOOLS / "gui8-smoke.py"))
+    sentinel = tmp / "tree-query"
+    sentinel.write_bytes(b"1")
+    cpio = tmp / "rootfs-treeq.cpio"
+    subprocess.run(
+        [sys.executable, "-B", str(TOOLS / "cpio_filter.py"), "rootfs.cpio", str(cpio),
+         "--add", f"etc/tree-query={sentinel}"], cwd=ROOT, check=True)
+    host = command("just", "--evaluate", "host")
+    mkimage = TOOLS / "mkimage/cargo-target" / host / "release/mkimage"
+    image = tmp / "treeq-wire.img"
+    args.image = image
+    subprocess.run(
+        [str(mkimage), str(image), "--gpt", "--efi", "bootloader/berryboot/out/BERRYBOOT.EFI",
+         "--hello", "bootloader/berryboot/hello.txt", "--kernel", command("bash", "tools/paths.sh", "kernel"),
+         "--initrd", str(cpio), "--size-mib", "96"], cwd=ROOT, check=True)
+    disk = tmp / "data.img"
+    gui["create_data_disk"](disk, with_smoke=False)
+    nvram = tmp / "vars.fd"
+    shutil.copyfile(args.vars, nvram)
+    cmd = gui["qemu_command"](args, disk, nvram, tmp / "qmp", log)
+    noktest = tmp / "noktest"
+    noktest.write_bytes(b"1")
+    cmd += ["-fw_cfg", "name=opt/berry/noktest,file=" + str(noktest).replace(",", ",,")]
+    if args.accel == "hvf":
+        cmd[cmd.index("cortex-a72")] = "host"
+    cmd += ["-accel", args.accel]
+    log.write_bytes(b"")
+    vm = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + args.timeout
+        while time.monotonic() < deadline:
+            data = log.read_bytes()
+            if b"eco: tq done\n" in data or b"KERNEL PANIC" in data or b"eco: tq error" in data:
+                break
+            require(vm.poll() is None, f"QEMU exited early: {log}")
+            time.sleep(0.25)
+        else:
+            raise TimeoutError(f"tree-query done not seen: {log}")
+    finally:
+        if vm.poll() is None:
+            vm.terminate()
+            try:
+                vm.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                vm.kill(); vm.wait()
+    return cmd
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--output", type=Path, required=True)
+    ap.add_argument("--timeout", type=float, default=300)
+    ap.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
+    ap.add_argument("--qemu", default="qemu-system-aarch64")
+    ap.add_argument("--code", default=os.environ.get("AAVMF_CODE", "/opt/homebrew/share/qemu/edk2-aarch64-code.fd"))
+    ap.add_argument("--vars", default=os.environ.get("AAVMF_VARS", "/opt/homebrew/share/qemu/edk2-arm-vars.fd"))
+    args = ap.parse_args()
+    out = args.output.resolve(); out.mkdir(parents=True, exist_ok=True)
+    log = out / "treeq-wire.log"; report = out / "treeq-wire.json"
+    report.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(prefix="tqw-", dir="/tmp") as td:
+        cmd = boot(args, Path(td), log)
+    result = verify(log.read_bytes(), log)
+    result["sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+    report.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    (out / "treeq-wire.cmd.txt").write_text(" ".join(cmd) + "\n", encoding="utf-8")
+    print("PASS treeq-wire", result)
+
+
+if __name__ == "__main__":
+    main()
