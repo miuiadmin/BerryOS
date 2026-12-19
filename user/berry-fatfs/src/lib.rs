@@ -133,7 +133,7 @@ pub enum DirKind {
     End,
     /// 跳过项（0xE5 删除 / attr 带卷标位 0x08——LFN 0x0F、卷标 0x08 及混置）。
     Skip,
-    /// 子目录（attr 0x10）：`first_clus` = 子项表簇链头（走查消费方 fsmgr）；
+    /// 子目录（attr 含 0x10 且不含 0x08）：`first_clus` = 子项表簇链头（走查消费方 fsmgr）；
     /// `size` 恒 0（规范面——非 0 解码即拒）；first_clus 0 = 空目录。
     Dir(DirFile),
     /// 普通文件（attr 0x20 且非删除）。
@@ -457,7 +457,14 @@ pub fn find_free_cluster(
     while c < end {
         let free = match bits {
             FatBits::Fat12 => matches!(fat12_entry(fat, c), Some(FatEntry::Free)),
-            FatBits::Fat16 => matches!(fat16_entry(fat, c), Some(FatEntry::Free)),
+            FatBits::Fat16 => {
+                // Only a zero word denotes a free cluster. The loop guard
+                // and fat_entries bound exclude partial words and empty ranges.
+                return fat[c as usize * 2..end as usize * 2]
+                    .chunks_exact(2)
+                    .position(|entry| entry == [0, 0])
+                    .map(|offset| c + offset as u32);
+            }
             FatBits::Fat32 => {
                 // Fixed-width entries: walk the rest of the bounded range as
                 // whole 4-byte words, keeping the low 28 bits only (the
@@ -492,6 +499,46 @@ pub fn count_free_clusters(fat: &[u8], cluster_count: u32, bits: FatBits) -> Opt
         return None;
     }
     let mut n = 0u32;
+    if matches!(bits, FatBits::Fat16) {
+        // Fixed-width entries: the FAT16 mirror of the FAT32 path below,
+        // walked as whole 2-byte words. The coverage gate above guarantees
+        // `fat.len() >= 2 * need`, so every word is whole; cluster 2 starts
+        // at byte 4, so clusters 2..need are exactly bytes 4..2*need.
+        let stop = (need.min(u32::MAX as u64) as usize) * 2;
+        for e in fat[4..stop].chunks_exact(2) {
+            match u16le(e, 0) {
+                0 => n += 1,
+                // Reserved value 1: the only value `fat16_entry` rejects
+                // for an in-range, covered cluster (malformed) -> abort
+                // with None exactly like `?` did.
+                1 => return None,
+                // Bad / Eoc / Next: not free, nothing else to do.
+                _ => {}
+            }
+        }
+        return Some(n);
+    }
+    if matches!(bits, FatBits::Fat32) {
+        // Fixed-width entries: walk the whole bounded range as whole 4-byte
+        // words, keeping the low 28 bits only (the reserved high nibble is
+        // masked, never validated, exactly as `fat32_entry` does). The
+        // coverage gate above guarantees `fat.len() >= 4 * need`, so every
+        // word is whole and a partial tail is never read. `stop` is the same
+        // bound as the generic loop below, clamped to the u32 cluster domain.
+        let stop = (need.min(u32::MAX as u64) as usize) * 4;
+        for e in fat[8..stop].chunks_exact(4) {
+            match u32le(e, 0) & FAT32_MASK {
+                0 => n += 1,
+                // The only value `fat32_entry` rejects for an in-range,
+                // covered cluster (reserved value 1 = malformed): abort with
+                // None exactly like `?` did.
+                1 => return None,
+                // Bad / Eoc / Next: not free, nothing else to do.
+                _ => {}
+            }
+        }
+        return Some(n);
+    }
     for c in 2..need.min(u32::MAX as u64) as u32 {
         let e = match bits {
             FatBits::Fat12 => fat12_entry(fat, c)?,
@@ -505,7 +552,133 @@ pub fn count_free_clusters(fat: &[u8], cluster_count: u32, bits: FatBits) -> Opt
     Some(n)
 }
 
-/// 解析 32B 根目录项（长度 != 32 → None）。子目录（attr 0x10）与文件同
+#[cfg(test)]
+mod count_free_clusters_fat32_diff_tests {
+    use super::*;
+
+    /// Oracle: the generic per-entry shape (every cluster decoded through
+    /// `fat32_entry`, a malformed entry aborting with None). The word-walk
+    /// FAT32 path must agree with it on every input.
+    fn entrywise(fat: &[u8], cluster_count: u32) -> Option<u32> {
+        let need = 2u64 + cluster_count as u64;
+        if fat_entries(fat, FatBits::Fat32) < need {
+            return None;
+        }
+        let mut n = 0u32;
+        for c in 2..need.min(u32::MAX as u64) as u32 {
+            if matches!(fat32_entry(fat, c)?, FatEntry::Free) {
+                n += 1;
+            }
+        }
+        Some(n)
+    }
+
+    fn put(fat: &mut [u8], clus: u32, v: u32) {
+        let off = clus as usize * 4;
+        fat[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    #[test]
+    fn fat32_word_walk_matches_entrywise_decode_exhaustively() {
+        // One raw word per class `fat32_entry` tells apart, including words
+        // whose reserved high nibble is set: 0xF000_0000 masks to Free,
+        // 0xF000_0001 masks to the malformed reserved value 1, 0x1000_0002
+        // masks to a plain Next. Entries 0/1 carry garbage on purpose: they
+        // are reserved and must never be consulted.
+        let values: [u32; 10] = [
+            0x0000_0000, 0x0000_0001, 0x0000_0002, 0x0FFF_FFF6, 0x0FFF_FFF7,
+            0x0FFF_FFF8, 0x0FFF_FFFF, 0xF000_0000, 0xF000_0001, 0x1000_0002,
+        ];
+        let mut fat = [0u8; 32];
+        put(&mut fat, 0, 0xFFFF_FFF0);
+        put(&mut fat, 1, 0xFFFF_FFF1);
+        put(&mut fat, 5, 0x0FFF_FFF7);
+        put(&mut fat, 6, 0xF000_0000);
+        put(&mut fat, 7, 0x0000_0001);
+        for &a in &values {
+            for &b in &values {
+                for &c in &values {
+                    put(&mut fat, 2, a);
+                    put(&mut fat, 3, b);
+                    put(&mut fat, 4, c);
+                    // Fully covered tables.
+                    for cluster_count in 0..=6u32 {
+                        assert_eq!(
+                            count_free_clusters(&fat, cluster_count, FatBits::Fat32),
+                            entrywise(&fat, cluster_count),
+                            "a={:#x} b={:#x} c={:#x} cluster_count={}",
+                            a,
+                            b,
+                            c,
+                            cluster_count
+                        );
+                    }
+                    // Every shorter slice, partial trailing bytes included:
+                    // the coverage gate must fire exactly where the oracle's does.
+                    for cluster_count in 0..=6u32 {
+                        let covered = (2 + cluster_count as usize) * 4;
+                        for len in 0..covered {
+                            let short = &fat[..len];
+                            assert_eq!(
+                                count_free_clusters(short, cluster_count, FatBits::Fat32),
+                                entrywise(short, cluster_count),
+                                "a={:#x} b={:#x} c={:#x} len={} cluster_count={}",
+                                a,
+                                b,
+                                c,
+                                len,
+                                cluster_count
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fat32_word_walk_matches_entrywise_decode_on_long_tables() {
+        // Deterministic xorshift, so the test is reproducible without deps.
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..200 {
+            let entries = 2 + (next() % 4096) as usize;
+            // 0..=3 trailing bytes that never form a whole entry.
+            let mut fat = vec![0u8; entries * 4 + (next() % 4) as usize];
+            for clus in 0..entries as u32 {
+                let v = match next() % 16 {
+                    0..=5 => 0,
+                    6 => 1,
+                    7 => 0x0FFF_FFF7,
+                    8 | 9 => 0x0FFF_FFF8 | ((next() & 7) as u32),
+                    10 => 0xF000_0000,
+                    11 => 0xF000_0001,
+                    _ => ((next() as u32) & 0x0FFF_FFF6) | 2,
+                };
+                put(&mut fat, clus, v);
+            }
+            // Sampled counts: covered ones (both ends and the middle) and
+            // ones that overshoot the table so the gate is exercised too.
+            let e = entries as u32;
+            for &cluster_count in &[0, 1, e / 2, e - 2, e - 1, e, e + 1, e + 3] {
+                assert_eq!(
+                    count_free_clusters(&fat, cluster_count, FatBits::Fat32),
+                    entrywise(&fat, cluster_count),
+                    "entries={} cluster_count={}",
+                    entries,
+                    cluster_count
+                );
+            }
+        }
+    }
+}
+
+/// 解析 32B 根目录项（长度 != 32 → None）。子目录（attr 含 0x10 且不含 0x08）与文件同
 /// 构解码（C-0 刀 3：DIR 属性项即目录文件——簇链头的载体）；目录的
 /// size 域按规范恒 0、簇 1 保留同拒。
 pub fn dir_entry(e: &[u8]) -> Option<DirKind> {
@@ -533,7 +706,9 @@ pub fn dir_entry(e: &[u8]) -> Option<DirKind> {
     // 卷标略过：列得出的目录删得掉。2026-12-07 对抗巡检）。
     match e[11] {
         a if a & 0x08 != 0 => Some(DirKind::Skip),
-        0x10 => {
+        // Directory is a flag, not a complete attribute value. Volume
+        // labels (including LFN fragments) have already been skipped.
+        a if a & 0x10 != 0 => {
             if u32le(e, 28) != 0 {
                 return None; // 目录项 size 域规范恒 0（两端同约定——mkfat
             }              // 造 0，非 0 = 畸形拒绝不静默按文件面目走查）
@@ -1697,6 +1872,29 @@ mod tests {
     }
 
     #[test]
+    fn fat16_first_free_obeys_start_domain_and_short_table() {
+        // Two reserved words followed by a variable word, a malformed
+        // entry (1), a free cluster, an EOC, then another free cluster.
+        let mut fat = [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0xff, 0xff, 0, 0];
+        for value in 0..=u16::MAX {
+            fat[4..6].copy_from_slice(&value.to_le_bytes());
+            let expected = if value == 0 { 2 } else { 4 };
+            assert_eq!(find_free_cluster(&fat, 0, 5, FatBits::Fat16), Some(expected));
+        }
+        for len in 0..=fat.len() {
+            for start in [0, 2, 3, 4, 5, 6, 7, u32::MAX] {
+                for count in [0, 1, 2, 3, 4, 5, u32::MAX] {
+                    let end = (len / 2).min(2 + count.min(5) as usize) as u32;
+                    let want = (start.max(2)..end).find(|&idx| {
+                        fat16_entry(&fat[..len], idx) == Some(FatEntry::Free)
+                    });
+                    assert_eq!(find_free_cluster(&fat[..len], start, count, FatBits::Fat16), want);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn find_free_cluster_fat32() {
         // FAT32 arm: fixed-width 4-byte entries (entry n at 4n), low 28 bits
         // only. 48 bytes hold entries 0..=11; cluster_count 10 puts the scan
@@ -1770,6 +1968,60 @@ mod tests {
             let want = (start..300u32).find(|&k| fat32_entry(&big, k) == Some(FatEntry::Free));
             assert_eq!(find_free_cluster(&big, start, 298, FatBits::Fat32), want, "start={start}");
         }
+    }
+
+    #[test]
+    fn count_free_fat16_checks_only_the_requested_words() {
+        // Reserved entries and the out-of-range tail must not affect the count.
+        let mut table = [1, 0, 1, 0, 0, 0, 0, 0, 1, 0];
+        for raw in 0..=u16::MAX {
+            table[6..8].copy_from_slice(&raw.to_le_bytes());
+            let expected = fat16_entry(&table, 3).map(|entry| 1 + u32::from(entry == FatEntry::Free));
+            assert_eq!(count_free_clusters(&table, 2, FatBits::Fat16), expected);
+        }
+        assert_eq!(count_free_clusters(&table[..7], 2, FatBits::Fat16), None);
+        assert_eq!(count_free_clusters(&table, 3, FatBits::Fat16), None);
+        assert_eq!(count_free_clusters(&table, u32::MAX, FatBits::Fat16), None);
+    }
+
+
+    #[test]
+    fn directory_flag_is_independent_of_other_attributes() {
+        let mut e = [0u8; 32];
+        e[..11].copy_from_slice(b"FOLDER     ");
+        e[26] = 2;
+        for attr in 0u8..64 {
+            e[11] = attr;
+            e[28] = 0;
+            let kind = dir_entry(&e);
+            if attr & 0x08 != 0 {
+                assert!(matches!(kind, Some(DirKind::Skip)), "attr={attr:#x}");
+            } else if attr & 0x10 != 0 {
+                assert!(matches!(kind, Some(DirKind::Dir(_))), "attr={attr:#x}");
+                e[28] = 1;
+                assert!(dir_entry(&e).is_none(), "directory with nonzero size: {attr:#x}");
+            } else {
+                assert!(matches!(kind, Some(DirKind::File(_))), "attr={attr:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn directory_scan_reports_hidden_system_directory() {
+        let mut table = [0u8; 96];
+        for entry in table[..64].chunks_exact_mut(32) {
+            entry[..11].copy_from_slice(b"FOLDER     ");
+            entry[11] = 0x16;
+            entry[26] = 2;
+        }
+        table[28] = 1; // malformed directory, not a visible file
+        let mut seen = Vec::new();
+        let end = dir_scan(&table, &mut 0, None, &mut |_, dir| {
+            seen.push(dir);
+            true
+        });
+        assert_eq!(end, DirScan::End);
+        assert_eq!(seen, [true]);
     }
 
     #[test]

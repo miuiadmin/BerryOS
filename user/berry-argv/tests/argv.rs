@@ -232,10 +232,31 @@ fn env_exact_256_fill() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
 #[should_panic(expected = "env_blob")]
 fn env_embedded_nul_intercepted() {
     // 内嵌 NUL 项 = 产侧构造缺陷（KEY=VALUE 预拼面不含 NUL）——debug
     // 构建拦（host cargo test 默认 debug）；release 编译出为防御面。
     let mut b = [0u8; ENV_BLOB_SZ];
     let _ = env_blob(&mut b, &[b"K=V", b"BA\0D=2"]);
+}
+
+#[test]
+fn argv_zero_and_one_byte_destinations() {
+    let mut buf = [0xa5; 3];
+    for name in [b"".as_slice(), b"bin/echo"] {
+        assert_eq!(argv_blob(&mut buf[1..1], name, &[b"x"]), 0);
+        assert_eq!(buf, [0xa5; 3]);
+    }
+    assert_eq!(argv_blob(&mut buf[1..2], b"bin/echo", &[b"x"]), 1);
+    assert_eq!(buf, [0xa5, 0, 0xa5]);
+}
+
+#[cfg(not(debug_assertions))]
+#[test]
+fn env_embedded_nul_rejects_the_whole_blob_before_writing() {
+    let mut buf = [0xa5; ENV_BLOB_SZ];
+    let len = env_blob(&mut buf, &[b"OK=1", b"BAD=x\0MORE=y"]);
+    assert_eq!(len, 0);
+    assert_eq!(buf, [0xa5; ENV_BLOB_SZ]);
 }

@@ -125,6 +125,7 @@ use berry_fsproto as fsp;
 // GUI-4 段②：GUI wire 协议面（input 域 boot 自验——SUBSCRIBE 请求编码 +
 // 1B 状态应答收口，no_std 纯函数 crate）。
 use berry_guiproto as gp;
+mod tree_probe;
 // GUI-8 段②：app 域 RPC 协议面（launcher ↔ svcmgr：APP_LIST/APP_SPAWN
 // 编解码——段① 落库，本刀接 serve 消费侧）。
 use berry_appproto as appp;
@@ -664,6 +665,7 @@ fn post_boot_checks(console: Handle) {
 // inlined supervisor frames off that call chain on the fixed boot stack.
 #[inline(never)]
 fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) -> ! {
+    let mut tree_probe = tree_probe::Probe::default();
     let mut fs_diag = false;
     let mut buf = [0u8; 8];
     let req = ECHO_REQ.to_le_bytes();
@@ -733,6 +735,7 @@ fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) 
         // 轮 08 续片：稳态 reload 帧/stdout/驱动子清场（同形；无哨兵零开销）。
         svcctl_reload_serve(console);
         launcher_supervise(console);
+        tree_probe.tick(console);
         // I2：wmd 监督探活（poll 形同上——死亡面一次重启帽内重拉）。
         wmd_supervise(console);
         // B1：guifbd/inputd 监督探活（poll 形同上——单点零监督面根治，
@@ -820,6 +823,12 @@ fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) 
         let rload = SVCCTL_RELOAD_SVC.load(Ordering::Relaxed) as Handle;
         if rload != 0 {
             hs[n] = rload;
+            sigs[n] = SIGNAL_READABLE;
+            n += 1;
+        }
+        // 生产形与上面两个自检端点互斥，最多增加一路必等。
+        if tree_probe.handle() != 0 {
+            hs[n] = tree_probe.handle();
             sigs[n] = SIGNAL_READABLE;
             n += 1;
         }
@@ -4607,6 +4616,7 @@ fn svcctl_reload_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console:
             Err(()) => 1,
         };
         unsafe { LAUNCHER_CHILD = None; }
+        tree_probe::replace(0);
         ps_exit(b"launcher", code);
         launcher_release(console);
     }
@@ -10558,7 +10568,14 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
         keys = 0;
     }
     let mut env_lines: [&[u8]; 8] = [&[]; 8];
-    let font_env = if keys != 0 {
+    // 与原生键盘严格互斥；只替换原本的空 stdin，不占四枚 extra 槽。
+    let (query_client, query_server) = tree_probe::provision().unwrap_or((0, 0));
+    let font_env = if query_server != 0 {
+        env_lines[..font_env.len()].copy_from_slice(font_env);
+        env_lines[font_env.len()] = b"BERRY_TREE_QUERY=1";
+        keys = query_server;
+        &env_lines[..font_env.len()+1]
+    } else if keys != 0 {
         env_lines[..font_env.len()].copy_from_slice(font_env);
         env_lines[font_env.len()] = b"BERRY_DESKTOP_KEYS=1";
         &env_lines[..font_env.len()+1]
@@ -10605,6 +10622,8 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
         FONT_WINDOW_RO,
     );
     if spawned.is_err() && keys != 0 { let _ = berry_handle_close(keys); }
+    if spawned.is_err() && query_client != 0 { let _ = berry_handle_close(query_client); }
+    if spawned.is_ok() { tree_probe::replace(query_client); }
     match spawned {
         Ok(child) => {
             ps_reg(b"launcher", psp::STATE_ALIVE, 0); // 常驻入账（帽 18 同刀，见 arm 注）
@@ -11195,6 +11214,7 @@ fn launcher_supervise(console: Handle) {
     };
     // SAFETY: 单线程独占（稳态 loop 内，装配/serve 不交叠）。
     unsafe { LAUNCHER_CHILD = None; }
+    tree_probe::replace(0);
     ps_exit(b"launcher", code);
     eco_line(console, b"launcher died");
     launcher_release(console);

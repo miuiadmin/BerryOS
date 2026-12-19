@@ -69,13 +69,15 @@ fn oracle_dir(e: &[u8]) -> Option<DirKind> {
     }
     let first = u16::from_le_bytes([e[26], e[27]]) as u32;
     let size = u32::from_le_bytes([e[28], e[29], e[30], e[31]]);
-    if (e[11] == 0x10 && size != 0) || first == 1 || (first == 0 && size > 0) {
+    // The two class bits select regular (00), volume (01/11) or directory (10).
+    let is_directory = e[11] & 0x18 == 0x10;
+    if (is_directory && size != 0) || first == 1 || (first == 0 && size > 0) {
         return None;
     }
     let mut name = [0u8; 11];
     name.copy_from_slice(&e[..11]);
     let f = DirFile { name, first_clus: first, size };
-    Some(if e[11] == 0x10 { DirKind::Dir(f) } else { DirKind::File(f) })
+    Some(if is_directory { DirKind::Dir(f) } else { DirKind::File(f) })
 }
 
 /// ≤11 字节字面量补空格成 8.3 名域。

@@ -25,7 +25,7 @@
 //! - 每项为产侧预拼好的完整 KEY=VALUE 字节串（'=' 语义校验不在编码
 //!   层——归产侧构造纪律与收侧解析防御）；
 //! - 整项或零项单调截断（argv 同律）；空项跳过（编码面禁 \0\0 歧义）；
-//!   含内嵌 NUL 项 debug_assert 拦。
+//!   含内嵌 NUL 项在写入前拦截（调试断言，发布配置返回 0）。
 //!
 //! v1 参数都是短 CLI 词，实测最长的 uu_ls 长参面也在 192 内——截断是
 //! 防御面不是运行期常态（env 项同律）。
@@ -40,6 +40,7 @@ pub const ARGV_BLOB_SZ: usize = 192;
 
 /// argv blob 组装：`argv0\0` + `args` 各项 `\0` 续装，返回有效长度。
 ///
+/// - 输出为空时连终止符也放不下，返回 0；以下规则适用于非空输出。
 /// - argv0 截 [`ARGV_BLOB_SZ`] − 1（NUL 终结占位——argv0 恒在场）；
 /// - 追加参「整参或零参」：装不下（`plen + len + 1 > 192`）即停，其后
 ///   参不再尝试（单调截断——消费端不会读到中段洞）；
@@ -49,6 +50,9 @@ pub const ARGV_BLOB_SZ: usize = 192;
 ///   `[..plen]`，余部不动）。
 pub fn argv_blob(out: &mut [u8], argv0: &[u8], args: &[&[u8]]) -> usize {
     let cap = out.len().min(ARGV_BLOB_SZ);
+    if cap == 0 {
+        return 0;
+    }
     let n0 = argv0.len().min(cap - 1);
     out[..n0].copy_from_slice(&argv0[..n0]);
     // NUL 分隔符自立写入（原 berry-exec 内嵌版靠调用方预零 [0u8; 192]
@@ -75,9 +79,8 @@ pub const ENV_BLOB_SZ: usize = 256;
 ///
 /// - 空集（或全空项）返 0——空导出集零发送由调用方判，本函数纯组装；
 /// - 空项跳过（空项若装即裸 NUL——编码面禁 \0\0 歧义）；
-/// - 含内嵌 NUL 项 debug_assert 拦（KEY=VALUE 预拼面不含 NUL；预检
-///   覆盖全部入参，含因截断不再装的项——release 构建编译出，防御面
-///   非运行期常态）；
+/// - 含内嵌 NUL 时不写任何字节，发布配置返回 0；调试配置触发断言（KEY=VALUE 预拼面不含 NUL；预检
+///   覆盖全部入参，包括因容量限制不会装入的项）；
 /// - 「整项或零项」：装不下（`plen + len + 1 > 256`）即停，其后项不
 ///   再尝试（单调截断——消费端不会读到中段洞；argv 同律）；
 /// - out 由调用方提供（berry-exec 传栈上 `[0u8; 256]`；本函数只写
@@ -87,7 +90,10 @@ pub fn env_blob(out: &mut [u8], entries: &[&[u8]]) -> usize {
     // 输入面卫生预检：任何项含 NUL 即拦（"env_blob:" 前缀供 host 侧
     // should_panic 断言锚定）。
     for e in entries.iter() {
-        debug_assert!(!e.contains(&0), "env_blob: 内嵌 NUL 项");
+        if e.contains(&0) {
+            debug_assert!(false, "env_blob: 内嵌 NUL 项");
+            return 0;
+        }
     }
     let mut plen = 0usize;
     for e in entries.iter() {

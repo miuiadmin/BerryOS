@@ -53,7 +53,9 @@
 | 09 断点到客机调试 | P2 | kgdb-stub/debugserver 接 trapface 停止帧与 berry-rspproto；`tools/smoke-debug.py` 验断点/单步/继续/断连恢复/生产入口缺席 | trapface/、kernel/、user/berry-rspproto/ |
 | 10 骁龙实机逐级取证 | P2 | 首个 Vendor HAL 先过 release_lock+board_check；`tools/check-board-evidence.py` 核实机串口、恢复与外设记录；L1→L2 按证据晋级 | soc/、boards/、drivers/、products/ |
 | 11 发布与下载闭环 | P1 | 同 SHA 主线四作业通过设为打标前置；attach 仅写草稿、四族摘要一致后公开；发布事件刷新 Pages 并回读版本 | .github/workflows/、tools/ |
-| 12 语义闭环（AI 全自动） | P1 | 客机全树在线 API + 动作面扩列 + 帧级验证；AI 代理可「读树→选节点→执行→验证」 | tools/berry/、user/berry-ui/、gui 链 |
+| 12 语义闭环（AI 全自动） | P1 | 客机全树在线 API + 动作面扩列 + 帧级验证；AI 代理可「读树→选节点→执行→验证」 | tools/berry/、user/berry-ui/、gui 链；轮 05/12 只读查询设计见下 |
+
+**轮 05/12：TREE_QUERY v1（协议定稿，生产形显式诊断）**。现有 APP_SVC 由 launcher 发请求、svcmgr 应答，不反向复用；launcher 四个 extra gift 槽已满。svcmgr 仅在生产形、GUI 开启、无原生键盘占槽、rootfs `etc/tree-query` 恰一字节 `1` 时，以原空 stdin 槽授予独立双向通道；launcher 另验环境旗、生产形和非 GUI8 冒烟。每请求附一枚专用 4 KiB VMO 写柄，实查容量，回执前关闭；不借输入哨兵授权，不常驻采样。`berry_guiproto::tree_query` 定义 TQ v1 小端请求 12 B、应答 32 B；P0 带外最多 40×52 B。请求号严格递增，呈现帧号可重复但不倒退，树号仅随完整快照提交递增；容量不足回所需字节且不写前缀。`berry-ui/tests/a11y_contract.rs` 在宿主对拍真实 UI 快照与 P0 解析（帧号为夹具输入）。`tools/smoke-treeq-wire.py` 用 noktest EFI 生产形执行 `berry.treeq-wire.v1`：首帧后按需呈现，svcmgr 串行请求容量 2080/1/2080 B，解析所有记录并核对第二次拒绝未改写缓冲，串口只记元数据。仅限固定三次会话诊断，不开放通用客户端；原生键盘占槽时不启用。动作派发归 SEM-A2。
 
 ## §4 文档治理
 

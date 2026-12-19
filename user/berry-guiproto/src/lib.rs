@@ -60,6 +60,7 @@
 
 pub mod insets;
 pub mod ltpo;
+pub mod tree_query;
 
 // ---------- 显示模型（2026-12-03 横屏适配；接管 2026-11-29 的两档判据）----------
 //
