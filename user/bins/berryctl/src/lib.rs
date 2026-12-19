@@ -9,6 +9,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod text_edit;
+
 use berry_tierface::{
     classify, derive_policies, HardwareCaps, RuntimePressure, ShellKind,
 };
