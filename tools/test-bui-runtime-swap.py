@@ -14,19 +14,24 @@ def check(frame=None, layout=None, main=None):
     main = MAIN.read_text() if main is None else main
     assert 'BUIRELOAD\\n' in frame
     assert frame.count('bui_reload_scan(') >= 2
-    assert 'bui_reload_gate(self.smoke, self.prod_form)' in frame
-    assert 'take_bui_hot2_runtime()' in frame
-    assert 'ui.set_text(self.desktop.clock, &buf[..len])' in frame
     assert 'stash_bui_hot2' in layout and 'stash_bui_hot2()' in main
     assert 'read_key(&BUI_HOT2_KEY)' in layout
     assert 'parse_bui_clock_override' in layout
     # 守卫同构自锁：on_key 体内零 layout_io:: 记号（帧环零 fs）。
     key = frame[frame.index('fn on_key('):frame.index('\n    fn ', frame.index('fn on_key(') + 10)]
     assert 'layout_io::' not in key, 'fs entry leaked into the frame loop'
-    assert 'ui.text_content(self.desktop.clock)' in frame
-    assert 'readback-mismatch' in frame
-    assert 'readback-missing' in frame
-    assert 'println!("launcher: BUISWAP gen={} text={} ok", self.bui_generation, text)' in frame
+    # A read alone does not prove success. Check the comparison and the
+    # origin of the printed value in the successful readback arm of on_key.
+    key = '\n'.join(line for line in key.splitlines() if not line.lstrip().startswith('//'))
+    assert 'bui_reload_gate(self.smoke, self.prod_form)' in key
+    assert 'take_bui_hot2_runtime()' in key
+    write = key.partition('if ui.set_text(self.desktop.clock, &buf[..len]).is_ok() {')[2]
+    read = write.partition('if let Some(actual) = ui.text_content(self.desktop.clock) {')[2]
+    success, _, failures = read.partition('} else {')
+    assert 'readback-mismatch' in failures and 'readback-missing' in failures
+    checked = success.partition('if actual == &buf[..len] {')[2]
+    printed = checked.partition('let text = core::str::from_utf8(actual)')[2]
+    assert 'println!("launcher: BUISWAP gen={} text={} ok", self.bui_generation, text)' in printed
     assert 'println!("launcher: BUISWAP gen={} ok", self.bui_generation)' not in frame
     return {'schema':'berry.bui-runtime-swap.v2','route':'input-sentinel','atomic_clock_node':True,
             'runtime_file':'BUI.HOT2','prod_gate':'smoke&&!prod_form','render_evidence':'readback-text'}
@@ -42,6 +47,9 @@ def self_test():
       ('remove-mark', frame.replace('BUISWAP gen=', 'BUI_OTHER gen=', 1), layout),
       ('remove-readback', frame.replace('text={} ok", self.bui_generation, text', 'ok", self.bui_generation', 1), layout),
       ('request-echo', frame.replace('ui.text_content(self.desktop.clock)', 'Some(&buf[..len])', 1), layout),
+      ('comment-success', frame.replace('println!("launcher: BUISWAP gen={} text=', '// println!("launcher: BUISWAP gen={} text=', 1), layout),
+      ('inverted-readback', frame.replace('if actual == &buf[..len]', 'if actual != &buf[..len]', 1), layout),
+      ('print-request', frame.replace('core::str::from_utf8(actual)', 'core::str::from_utf8(&buf[..len])', 1), layout),
     ]
     for name, f, l in muts:
         try: check(f, l, main)
