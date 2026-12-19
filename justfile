@@ -3272,6 +3272,11 @@ image: build build-boot
         --initrd rootfs.cpio \
         --size-mib 96
 
+# ARM64 EFI 启动日志：标准字号与原生大字逐像素对拍，再验交接桌面。证据在 out/logs/bootlog/。
+smoke-bootlog: image
+    python3 -B tools/smoke-bootlog.py --self-test
+    python3 -B tools/smoke-bootlog.py --image {{IMAGE}}
+
 # 命令行版整盘镜像（CLI/GUI 分离）：同 image 配方换 initrd（rootfs-cli.cpio ←
 # build-user-cli）与出档名；盘容取小档 FAT16 64MiB + 尾部 16MiB 0xDA 预留槽
 # = 80MiB 整盘（命令行版 INITRD 约 13MiB + debug 内核约 12MiB，余量约

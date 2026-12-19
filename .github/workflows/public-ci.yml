@@ -159,6 +159,9 @@ jobs:
             echo "::endgroup::"
           done
 
+      - name: ARM64 EFI boot log pixels and desktop handoff (three displays)
+        run: just smoke-bootlog
+
       - name: ARM64 EFI frame feedback and UClamp expiry
         run: |
           python3 -B tools/smoke-frame-link.py --self-test

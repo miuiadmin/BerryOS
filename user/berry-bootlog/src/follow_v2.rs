@@ -9,7 +9,7 @@
 //! berry-telface 的单源为准，差一改常量。
 //!
 //! 读法与 op=5 同构：调用方首次 `cur[i]` 填 0（内核从环尾最新处起给），之后
-//! 填上次回填的 `pos[i]`；回包 16 段各喂 [`Face::feed`]，半行由面留存续拼；
+//! 填上次实读末尾 `cur[i]`；回包 16 段各喂 [`Face::feed`]，半行由面留存续拼；
 //! `gap` 置位表示对应 CPU 的游标落后超过环长、内核改从最老一条起给。
 //!
 //! 消费侧缓冲不必一次装满 16 环（256KiB）——内核按 `len` 逐 CPU 写到装不下
@@ -29,9 +29,9 @@ pub const FOLLOW_V2_HDR_BYTES: usize = 328;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(C)]
 pub struct FollowHdrV2 {
-    /// 调用方填：CPU 0..15 环游标（首次 0）。
+    /// 调用方填：CPU 0..15 环游标；回包为本轮实读末尾。
     pub cur: [u64; FOLLOW_V2_CPUS],
-    /// 内核回填：CPU 0..15 环的 `pos` 快照，下次当 `cur[i]`。
+    /// 内核回填：CPU 0..15 环的写位快照，可能超过本轮实读末尾。
     pub pos: [u64; FOLLOW_V2_CPUS],
     /// 内核回填：游标落后超过环长的位图（bit i = 第 i 环）。
     pub gap: u32,
@@ -54,9 +54,9 @@ impl FollowHdrV2 {
         FollowHdrV2 { cur, ..FollowHdrV2::default() }
     }
 
-    /// 下一次请求的游标：本次回填的 `pos`。
+    /// `cur` 才是实读末尾；使用 `pos` 会跳过缓冲装不下的后半段。
     pub fn next_cursors(&self) -> [u64; FOLLOW_V2_CPUS] {
-        self.pos
+        self.cur
     }
 
     /// 从回包前 328 字节解头；不够长返回 `None`（内核 `-EINVAL` 面之外的自保）。
@@ -139,6 +139,17 @@ fn merge_delta(a: Delta, b: Delta) -> Delta {
 ///
 /// 16 段的增量逐段合并；任一段坏即整包拒收（与 op=5 消费侧同律）。
 pub fn feed_follow_v2(face: &mut Face, buf: &[u8]) -> Option<(Delta, FollowHdrV2)> {
+    feed_with_prefix(face, buf, None)
+}
+
+/// 首字节和 32 字节重合区。
+pub const PREFIX_BYTES: usize = 33;
+
+/// op=8 的 0 游标直接跳到环尾。初始游标 1 时，从已核对的 op=0 前缀补首字节。
+/// 先验证全部段；有缺口、已回绕或未匹配时，沿用原跟读内容。
+pub fn feed_with_prefix(
+    face: &mut Face, buf: &[u8], first: Option<&[u8; PREFIX_BYTES]>,
+) -> Option<(Delta, FollowHdrV2)> {
     let hdr = FollowHdrV2::parse(buf)?;
     // 先校验全 16 段总长都在缓冲界内且不溢出：任一段越界则一个字节都不喂（与 op=5 同律）。
     let mut total = FOLLOW_V2_HDR_BYTES;
@@ -149,6 +160,14 @@ pub fn feed_follow_v2(face: &mut Face, buf: &[u8]) -> Option<(Delta, FollowHdrV2
         return None;
     }
     let mut merged = Delta::default();
+    if let Some(snapshot) = first {
+        let cpu0 = segment_v2(buf, &hdr, 0)?;
+        if hdr.gap & 1 == 0 && hdr.pos[0] <= 16 * 1024 && hdr.cur[0] == cpu0.len() as u64 + 1
+            && hdr.cur[0] <= hdr.pos[0] && cpu0.starts_with(&snapshot[1..])
+        {
+            merged = face.feed(&snapshot[..1]);
+        }
+    }
     let mut off = FOLLOW_V2_HDR_BYTES;
     for &len in &hdr.n {
         let end = off + len as usize;
@@ -190,7 +209,43 @@ mod tests {
         assert_eq!(FollowHdrV2::parse(&b[..327]), None);
         let want = FollowHdrV2 { cur, ..FollowHdrV2::default() };
         assert_eq!(FollowHdrV2::request(cur), want);
-        assert_eq!(h.next_cursors(), pos);
+        assert_eq!(h.next_cursors(), cur);
+    }
+
+    #[test]
+    fn first_byte_requires_matching_snapshot_and_valid_segments() {
+        let text = b"Boot log line with a stable prefix for matching\n";
+        let snapshot: &[u8; PREFIX_BYTES] = text[..PREFIX_BYTES].try_into().unwrap();
+        let mut h = FollowHdrV2::default();
+        h.n[0] = (text.len() - 1) as u32;
+        h.cur[0] = text.len() as u64;
+        h.pos[0] = h.cur[0];
+        h.cur[1] = 7;
+        h.pos[1] = 100;
+        for case in 0..6 {
+            let mut hdr = h;
+            let mut prefix = *snapshot;
+            match case {
+                1 => prefix[8] ^= 1,
+                2 => hdr.gap = 1,
+                3 => hdr.pos[0] = 16385,
+                4 => hdr.cur[0] -= 1,
+                5 => hdr.n[15] = 1,
+                _ => {}
+            }
+            let mut bytes = hdr.to_bytes().to_vec();
+            bytes.extend_from_slice(&text[1..]);
+            let mut face = Face::new(80, 1, 4).unwrap();
+            let result = feed_with_prefix(&mut face, &bytes, Some(&prefix));
+            if case == 5 {
+                assert!(result.is_none());
+                assert_eq!((face.ring_len(), face.pending()), (0, 0));
+            } else {
+                let (d, got) = result.unwrap();
+                assert_eq!((d.new_rows, got.next_cursors()[1]), (1, 7));
+                assert_eq!(face.row(0).cells(), &text[usize::from(case != 0)..text.len()-1]);
+            }
+        }
     }
 
     /// 段切分：按 CPU 序、长度按头、不符返 None；加法溢出也只返 None。

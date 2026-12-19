@@ -19,6 +19,11 @@ pub use font_data::{ASCII_FIRST, ASCII_LAST, CJK_COUNT};
 
 use font_data::{CJK_CODES, CJK_GLYPHS, CON_ASCII, NARROW_CODES, NARROW_GLYPHS, PLACEHOLDER};
 
+/// 共享字形的有序码点表。仅供同一镜像中的紧凑索引使用，下标不是持久化格式。
+pub const WIDE_CODEPOINTS: &[u32] = &CJK_CODES;
+/// 非 ASCII 窄形，与 [`narrow`] 和 [`large_narrow`] 使用同一顺序。
+pub const NARROW_CODEPOINTS: &[u32] = &NARROW_CODES;
+
 /// 窄形格宽（像素）。
 pub const GLYPH_W: usize = 8;
 /// 窄形格高（像素）；宽形同高、宽 16。

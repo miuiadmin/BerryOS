@@ -117,7 +117,8 @@ BOOT_WINDOW_CPS = (
 #   原始码点 1359）；轻道第 18 步的字形门自检红在「PIL 重产对拍失败」，由合龙人重产重钉。
 #   2026-12-10 再钉（CP-13/14/19 批：ktest/调度器新串带进新码点——narrow 23 / wide 1286，原始码点 1386）；
 #   同批提交里改了串没重产的，火车装配点会自动重产并重钉（merge-train stage_derived_artifacts）。
-GOLDEN_SHA256 = "dd91b3766bc04030b542c9d8d4246c944910f87fc08370fc8a10d65189fbd068"
+# ARM64 日志复验：同步主线扫描计数 1387；码点表、位图及占位框下标均不变。
+GOLDEN_SHA256 = "5c055a31258cc84fe613bf19bc9760eabfd44d675d77aa16680e7bc3a3b50880"
 
 try:
     from PIL import Image, ImageDraw, ImageFont  # type: ignore

@@ -896,13 +896,13 @@ pub const TELEMETRY_OP_BOOTEV: u64 = 6;
 /// `cur0 u64, cur1 u64, pos0 u64, pos1 u64, gap u32, n0 u32, n1 u32, rsv u32`
 /// 之和是 48——**按字段表落 48**，本常量是唯一事实源（消费方一律引它，别手抄）。
 pub const KLOG_FOLLOW_HDR: usize = 48;
-/// op=5 的环数（每 CPU 一环——HAL `KLOG_NCPUS` 同值）。
+/// op=5 的固定导出前缀（HAL `KLOG_SNAPSHOT_CPUS_V1` 同值）。
 pub const KLOG_FOLLOW_CPUS: usize = 2;
 
-/// op=8 = klog 跟随读 V2（16 核全域——Wave 2BR 起；add-only 取号）。
+/// op=8 = klog 跟随读 V2（Wave 2BR 起；add-only 取号）。
 pub const TELEMETRY_OP_KLOGFOLLOW_V2: u64 = 8;
 
-/// op=8 的环数（V2 全域 16 核）。
+/// op=8 固定导出前 16 环，即使 HAL 的内部环数更多。
 pub const KLOG_FOLLOW_CPUS_V2: usize = 16;
 
 /// op=8 缓冲头字节数（V2——`cur/pos/n` 各 16 槽 + gap/rsv）。

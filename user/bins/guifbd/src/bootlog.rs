@@ -6,8 +6,8 @@
 //! - **纯面**（host `cargo test --lib` 可测；零 syscall、零分配）：停绘条件
 //!   [`first_stop`]（`LAUNCH ok` 行或第一张整幅 present，先到者停）、心跳判据
 //!   [`heartbeat_due`]、行文本判等 [`row_is_marker`]、像素画家 [`paint_row`]
-//!   （ASCII 走 berry-fbcon 的 8×16 字形、非 ASCII 一律走 `berry_bootlog`
-//!   的窄/宽位图、宽字占两格；字与格元按屏放大，倍数见 [`pick_scale`]）、
+//!   （标准格 8×16，大字格使用共享 16×32 覆盖率窄字和 28×28 居中宽字；
+//!   宽字占两格，倍数见 [`pick_scale`]）、
 //!   整幅滚动 [`scroll_up`]（屏满后每轮至多一次）、
 //!   脏区推导 [`dirty_rect`]（滚动了整幅、否则只画新增行带）、自证行前缀常量。
 //! - **guest 胶水**（`cfg(target_env = "musl")`）：[`BootLog`]——`Face`
@@ -15,14 +15,8 @@
 //!   跟随节流、心跳、停绘记账与 `max_ms` 量具。读不到、认不出、做不了的输入
 //!   一律降级（不喂、不画、照旧跟随），不 panic。
 //!
-//! 首读游标（与任务书「游标全零」的有意偏差，读码定谳）：内核 op=8 对
-//! `cur == 0` 的语义是「首读对齐环尾、不拷」（`berry_telface::klog_follow::
-//! read_since`：`cur == 0 || cur > pos → (pos, 0, false)`），也就是不给历史；
-//! 而设计稿 §3.4 要「首次调用取 16 环全量」——内核纪元那些行（`HANDOFF ok`
-//! 到 `DPG ok`）要在首帧上屏。本面首读填 [`KLOG_FIRST_CURSOR`] = 1：按文档
-//! 语义「落后超过环长置 gap 并从最旧起给」拿到整环（环未回绕时丢环首一个
-//! 字节——那一字节取不回来：`cur=0` 不给、op=1 丢热尾）。内核侧若把「给全量」
-//! 定成一个专门游标值，改这一处常量即可。
+//! 首读游标 0 跳到环尾，故以 1 取历史。首轮借用已有缓冲先取 op=0 快照前缀，
+//! 和 op=8 首段核对后才补回第一个字节。
 
 use berry_bootlog::{Delta, Layout, Row};
 use berry_confont as confont;
@@ -116,8 +110,7 @@ pub fn row_is_marker(row: &Row, pat: &[u8]) -> bool {
 
 /// 像素画家：把一行格元画进 `fb`（u32 像素、跨距 `stride_px` 像素、屏
 /// `w_px × h_px`）的 `(x0, y0)` 起、`cols × 8 × scale` 宽 × `16 × scale` 高的格子：
-/// 先整块铺 `bg`，再按格画字形（ASCII 走 berry-fbcon、非 ASCII 走 bootlog 位图；宽字
-/// 两格宽）。字形位图里的一个点画成 `scale × scale` 的方块。越界像素跳过（不 panic）。
+/// 先铺底，再按格落笔。2 倍时优先用共享原生大字；缺字与专用符号保留原位图放大。
 pub fn paint_row(
     fb: &mut [u32],
     stride_px: usize,
@@ -131,17 +124,22 @@ pub fn paint_row(
     cols: usize,
     scale: usize,
 ) {
-    if scale == 0 {
+    if scale == 0 || w_px > stride_px || y0 >= h_px {
         return;
     }
     let cw = confont::GLYPH_W.saturating_mul(scale);
     let width = cols.saturating_mul(cw);
     let height = confont::GLYPH_H.saturating_mul(scale);
     fill_rect_px(fb, stride_px, w_px, h_px, x0, y0, width, height, bg);
-    for (col, g, _cells) in row.glyphs() {
+    let w_px = x0.saturating_add(width).min(w_px);
+    let palette = (scale == 2).then(|| core::array::from_fn(|a| blend4(fg, bg, a as u32)));
+    for (col, g, cells, cp) in row.glyphs().with_codepoints() {
         let x = x0.saturating_add(col.saturating_mul(cw));
-        if x >= w_px || y0 >= h_px {
-            continue;
+        if x >= w_px { break; }
+        if let (Some(colors), Some(cp)) = (&palette, cp) {
+            if paint_large(fb, stride_px, w_px, h_px, x, y0, cp, cells, fg, Some(colors)) {
+                continue;
+            }
         }
         match g {
             berry_bootlog::glyph::CellGlyph::Ascii(ch) => {
@@ -155,7 +153,7 @@ pub fn paint_row(
     }
 }
 
-/// ASCII 字节串按 berry-fbcon 字形落笔（不铺底——调用方刚重画过那一行）。
+/// 心跳文字覆盖已有行，不铺底；半透明边缘与原来的像素混合。
 pub fn paint_ascii(
     fb: &mut [u32],
     stride_px: usize,
@@ -176,10 +174,62 @@ pub fn paint_ascii(
         if x >= w_px {
             break;
         }
-        if let Some(bits) = confont::ascii(ch) {
-            paint_bits(fb, stride_px, w_px, h_px, x, y0, bits, 1, fg, scale);
+        let Some(bits) = confont::ascii(ch) else { continue };
+        if scale == 2 && paint_large(fb, stride_px, w_px, h_px, x, y0, ch as u32, 1, fg, None) {
+            continue;
+        }
+        paint_bits(fb, stride_px, w_px, h_px, x, y0, bits, 1, fg, scale);
+    }
+}
+
+/// 与 x86 EFI 相同的 4 位覆盖率和舍入；按通道运算兼容 RGBX 与 BGRX。
+fn blend4(fg: u32, bg: u32, a: u32) -> u32 {
+    if a == 15 { return fg; }
+    let mut rgb = bg & 0xff00_0000;
+    for shift in [0, 8, 16] {
+        let f = (fg >> shift) & 255u32;
+        let b = (bg >> shift) & 255u32;
+        rgb |= ((f * a + b * (15 - a) + 7) / 15) << shift;
+    }
+    rgb
+}
+
+/// 仅在缺少原生字形时返回 false。按原有格数选宽窄，单格符号不跨列。
+fn paint_large(
+    fb: &mut [u32], stride: usize, w: usize, h: usize, x: usize, y: usize,
+    cp: u32, cells: usize, fg: u32, palette: Option<&[u32; 16]>,
+) -> bool {
+    if x >= w || y >= h || w > stride { return true; }
+    let width = if cells == 2 { 32 } else { 16 };
+    let end = x + width.min(w - x);
+    let rows = fb.chunks_mut(stride).skip(y).take(32.min(h - y)).enumerate();
+    if cells == 2 {
+        let Some(ink) = confont::large_wide(cp) else { return false };
+        // 28×28 连续位流：四周各留两像素，奇数行从半字节开始。
+        for (dy, row) in rows.skip(2).take(28) {
+            let Some(dst) = row.get_mut(x..end) else { break };
+            for (dx, pixel) in dst.iter_mut().skip(2).take(28).enumerate() {
+                let i = (dy - 2) * 28 + dx;
+                if ink[i / 8] & (0x80 >> (i % 8)) != 0 { *pixel = fg; }
+            }
+        }
+    } else {
+        let Some(coverage) = confont::large_narrow(cp) else { return false };
+        for (dy, row) in rows {
+            let Some(dst) = row.get_mut(x..end) else { break };
+            for (dx, pixel) in dst.iter_mut().enumerate() {
+                let pair = coverage[dy * 8 + dx / 2];
+                let a = if dx % 2 == 0 { pair >> 4 } else { pair & 15 };
+                if a != 0 {
+                    *pixel = match palette {
+                        Some(colors) => colors[a as usize],
+                        None => blend4(fg, *pixel, a as u32),
+                    };
+                }
+            }
         }
     }
+    true
 }
 
 /// 1bpp 位图落笔：每行 `bytes_per_row` 字节、MSB = 最左列；一个点画成 `scale × scale` 方块。
@@ -330,7 +380,8 @@ pub fn dirty_rect(delta: &Delta, lay: &Layout, extra: Option<u16>, scale: usize)
 mod glue {
     use super::*;
     use alloc::boxed::Box;
-    use berry_bootlog::{feed_follow_v2, Face, FollowHdrV2, FOLLOW_V2_CPUS, FOLLOW_V2_HDR_BYTES};
+    use berry_bootlog::follow_v2::{feed_with_prefix, PREFIX_BYTES};
+    use berry_bootlog::{Face, FollowHdrV2, FOLLOW_V2_CPUS, FOLLOW_V2_HDR_BYTES};
     use berry_fbcon::render::PixelFormat;
     use berry_sys::berry_telemetry_klog_follow_v2;
     use crate::bootface::{due, ns_to_ms, POLL_PERIOD_NS};
@@ -341,6 +392,12 @@ mod glue {
     pub const KLOG_DATA_MAX: usize = 16 * 16 * 1024;
     /// op=8 缓冲长：头加数据。
     pub const KLOG_BUF_LEN: usize = FOLLOW_V2_HDR_BYTES + KLOG_BUF_DATA;
+    const RING_BYTES: usize = berry_sys::KLOG_FOLLOW_V2_MAX / FOLLOW_V2_CPUS;
+    const _: () = {
+        assert!(FOLLOW_V2_CPUS == berry_sys::KLOG_FOLLOW_CPUS_V2);
+        assert!(FOLLOW_V2_HDR_BYTES == berry_sys::KLOG_FOLLOW_V2_HDR);
+        assert!(RING_BYTES <= KLOG_BUF_LEN);
+    };
     /// `LAUNCH ok` 行（停绘判据一）。
     const LAUNCH_OK: &[u8] = b"LAUNCH ok";
 
@@ -433,6 +490,16 @@ mod glue {
         /// 一次 op=8 → `feed_follow_v2`；返回脏增量（出错 → `None`、计数）。
         fn follow(&mut self, now_ns: u64) -> Option<Delta> {
             self.last_poll_ns = now_ns;
+            // 短请求给的是环尾；借用跟读缓冲取整环快照，只保存前缀。
+            let mut prefix = [0u8; PREFIX_BYTES];
+            let first = if self.polls == 0 && berry_sys::berry_telemetry_klog_snapshot(
+                self.buf.as_mut_ptr(), RING_BYTES,
+            ) >= PREFIX_BYTES as i32 {
+                prefix.copy_from_slice(&self.buf[..PREFIX_BYTES]);
+                Some(&prefix)
+            } else {
+                None
+            };
             let hdr = FollowHdrV2::request(self.cur);
             self.buf[..FOLLOW_V2_HDR_BYTES].copy_from_slice(&hdr.to_bytes());
             let r = berry_telemetry_klog_follow_v2(self.buf.as_mut_ptr(), self.buf.len());
@@ -442,7 +509,7 @@ mod glue {
                 return None;
             }
             let got = r as usize;
-            let Some((d, rh)) = feed_follow_v2(self.face, &self.buf[..got]) else {
+            let Some((d, rh)) = feed_with_prefix(self.face, &self.buf[..got], first) else {
                 self.poll_errs += 1;
                 return None;
             };
@@ -842,46 +909,107 @@ mod tests {
         assert_eq!((half.cols, half.rows), (60, 20));
     }
 
-    /// 放大一倍的像素画家：同一行字在 2 倍下画出来，逐像素等于 1 倍的图每个点扩成
-    /// 2×2 的方块——格子 16×32、行铺底宽 `cols × 16`，宽字 32 像素占两格。
     #[test]
-    fn paint_row_at_scale_two_is_the_nearest_neighbour_double() {
-        let (cw, ch) = (confont::GLYPH_W * 2, confont::GLYPH_H * 2);
-        let (w1, stride1) = (8 * cw, 8 * cw);
-        let (w2, stride2) = (4 * confont::GLYPH_W, 4 * confont::GLYPH_W);
-        let text = "A分\u{2022}\n";
-        let mut small = vec![0x1234_5678u32; stride2 * confont::GLYPH_H];
-        let mut big = vec![0x1234_5678u32; stride1 * ch];
-        let mut f = Face::new(4, 1, 4).unwrap();
-        f.feed(text.as_bytes());
-        paint_row(&mut small, stride2, w2, confont::GLYPH_H, 0, 0, &f.row(0), 9, 0, 4, 1);
-        let mut f = Face::new(4, 1, 4).unwrap();
-        f.feed(text.as_bytes());
-        paint_row(&mut big, stride1, w1, ch, 0, 0, &f.row(0), 9, 0, 4, 2);
-        for y in 0..confont::GLYPH_H {
-            for x in 0..w2 {
-                for (dy, dx) in [(0usize, 0usize), (0, 1), (1, 0), (1, 1)] {
-                    assert_eq!(big[(y * 2 + dy) * stride1 + x * 2 + dx], small[y * stride2 + x], "格点 {},{} 的 {},{}", x, y, dx, dy);
+    fn native_large_mixed_row_matches_coverage_and_centered_cjk() {
+        let mut f = Face::new(8, 1, 4).unwrap();
+        // 按字节分段，确保 ï 通过扩展表命中而非依靠启动日志的旧子集。
+        for &b in b"A\xc3\xa9\xe4\xb8\xad\xc3\xaf\n" { f.feed(&[b]); }
+        assert_eq!(f.row(0).n(), 5);
+        let (stride, sentinel) = (91usize, 0xdead_beef);
+        let mut fb = vec![sentinel; stride * 34];
+        paint_row(&mut fb, stride, 87, 34, 3, 1, &f.row(0), 0xffffff, 0, 5, 2);
+        let ink = confont::large_wide('中' as u32).unwrap();
+        let mut partial = false;
+        for y in 0..34 {
+            for x in 0..stride {
+                let actual = fb[y * stride + x];
+                if !(3..83).contains(&x) || !(1..33).contains(&y) {
+                    assert_eq!(actual, sentinel);
+                    continue;
                 }
+                let (x, y) = (x - 3, y - 1);
+                let expected = if (32..64).contains(&x) {
+                    if (34..62).contains(&x) && (2..30).contains(&y) {
+                        let bit = (y - 2) * 28 + (x - 34);
+                        if ink[bit / 8] & (128 >> (bit % 8)) != 0 { 0xffffff } else { 0 }
+                    } else { 0 }
+                } else {
+                    let cp = match x / 16 { 0 => 0x41, 1 => 0xe9, _ => 0xef };
+                    let bits = confont::large_narrow(cp).unwrap();
+                    let a = (bits[y * 8 + x % 16 / 2] >> (4 * (1 - x % 2))) & 15;
+                    partial |= a > 0 && a < 15;
+                    a as u32 * 0x111111
+                };
+                assert_eq!(actual, expected, "pixel ({x}, {y})");
             }
         }
-        // 右边距（第 4 格之后）原样。
-        for y in 0..ch {
-            for x in (4 * cw)..stride1 {
-                assert_eq!(big[y * stride1 + x], 0x1234_5678, "右边距 x={} y={}", x, y);
+        assert!(partial);
+    }
+
+    #[test]
+    fn large_heartbeat_blends_over_existing_pixels_for_all_ascii() {
+        let fg = 0x00eb_5123u32;
+        let mut touched = [false; 16];
+        for ch in b' '..=b'~' {
+            let mut fb = [0u32; 512];
+            for (i, dst) in fb.iter_mut().enumerate() { *dst = 0x0024_739c ^ i as u32; }
+            let before = fb;
+            paint_ascii(&mut fb, 16, 16, 32, 0, 0, &[ch], fg, 2);
+            let glyph = confont::large_narrow(ch as u32).unwrap();
+            for (i, p) in fb.iter().enumerate() {
+                let a = (glyph[i / 2] >> (4 * (1 - i % 2))) & 15;
+                touched[a as usize] = true;
+                let mut want = 0;
+                for shift in [0, 8, 16] {
+                    let delta = ((fg >> shift) & 255u32) as i32 - ((before[i] >> shift) & 255u32) as i32;
+                    let value = ((before[i] >> shift) & 255u32) as i32 * 15 + delta * a as i32;
+                    want |= (((value + 7) / 15) as u32) << shift;
+                }
+                assert_eq!(*p, want, "ASCII {ch} pixel {i}");
             }
         }
-        // ASCII 串的画家同倍。
-        let mut a1 = vec![0u32; stride2 * confont::GLYPH_H];
-        let mut a2 = vec![0u32; stride1 * ch];
-        paint_ascii(&mut a1, stride2, w2, confont::GLYPH_H, 0, 0, b"Hi", 3, 1);
-        paint_ascii(&mut a2, stride1, w1, ch, 0, 0, b"Hi", 3, 2);
-        for y in 0..confont::GLYPH_H {
-            for x in 0..w2 {
-                assert_eq!(a2[(y * 2) * stride1 + x * 2], a1[y * stride2 + x], "{},{}", x, y);
-                assert_eq!(a2[(y * 2 + 1) * stride1 + x * 2 + 1], a1[y * stride2 + x], "{},{}", x, y);
-            }
+        assert!(touched.iter().all(|seen| *seen));
+    }
+
+    #[test]
+    fn ascii_overlay_ignores_control_and_non_ascii_bytes() {
+        for scale in [1, 2] {
+            let mut fb = [0x123456; 64 * 32];
+            paint_ascii(&mut fb, 64, 64, 32, 0, 0, b"\x1b\x7f\xe9\xff", 0xffffff, scale);
+            assert!(fb.iter().all(|&p| p == 0x123456));
         }
+    }
+
+    #[test]
+    fn missing_native_glyphs_keep_their_single_cell_double() {
+        let mut f = Face::new(4, 1, 4).unwrap();
+        f.feed(b"\xe2\x80\xa2\xe2\x8b\x84\xe2\x96\xa1\xf0\x9f\xab\x90\n");
+        assert_eq!(f.row(0).n(), 4);
+        let mut small = [0u32; 32 * 16];
+        let mut big = [0u32; 64 * 32];
+        paint_row(&mut small, 32, 32, 16, 0, 0, &f.row(0), 9, 0, 4, 1);
+        paint_row(&mut big, 64, 64, 32, 0, 0, &f.row(0), 9, 0, 4, 2);
+        for y in 0..32 {
+            for x in 0..64 { assert_eq!(big[y * 64 + x], small[y / 2 * 32 + x / 2]); }
+        }
+    }
+
+    #[test]
+    fn large_rows_clip_to_dirty_band_and_short_stride() {
+        let mut f = Face::new(4, 1, 4).unwrap();
+        f.feed("中文\n".as_bytes());
+        let mut fb = vec![0xabc; 72 * 32];
+        paint_row(&mut fb, 72, 64, 32, 5, 0, &f.row(0), 1, 0, 1, 2);
+        for row in fb.chunks_exact(72) {
+            assert!(row[..5].iter().chain(&row[21..]).all(|&p| p == 0xabc));
+        }
+        let mut short = [0x1234; 67];
+        paint_row(&mut short, 0, 0, 32, 0, 0, &f.row(0), 9, 0, 2, 2);
+        paint_ascii(&mut short, 15, 16, 32, 0, 0, b"A", 9, 2);
+        paint_ascii(&mut short, 16, 16, usize::MAX, 0, usize::MAX - 1, b"A", 9, 2);
+        assert_eq!(short, [0x1234; 67]);
+        paint_row(&mut short, 32, 32, 32, 0, 0, &f.row(0), 9, 0, 2, 2);
+        assert_eq!(&short[64..], &[0x1234; 3]);
     }
 
     /// 自证行前缀：小写 ASCII、空格与等号、不带 ` ok`；拼接后的整行同样。

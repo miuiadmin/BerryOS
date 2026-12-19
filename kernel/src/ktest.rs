@@ -22921,6 +22921,39 @@ fn test_bootface() {
     assert_eq!(kh3.cur, kh3.pos, "BOOTFACE：op=5 乱填游标须对齐 pos");
     assert_eq!(kh3.gap, 0, "BOOTFACE：op=5 乱填无 gap");
 
+    // F. 启动文字面实际使用 op=8。复用 KBUF，不新增静态区或输出行。
+    const V2: usize = KLOG_FOLLOW_V2_HDR;
+    const _: () = assert!(V2 + 2 <= KLOG_FOLLOW_HDR + 1024);
+    let op = TELEMETRY_OP_KLOGFOLLOW_V2;
+    assert_eq!(crate::syscall::telemetry_out_len(op, u64::MAX), Some(V2 + KLOG_FOLLOW_V2_MAX));
+    assert_eq!(crate::syscall::telemetry_out_len(op, (V2 - 1) as u64), None);
+    assert_eq!(svc4(0x84, op, pk, (V2 - 1) as u64), -22);
+    // SAFETY: 单核测试私有缓冲，调用期间不持有对它的引用。
+    unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(KBUF);
+        buf[..V2 + 2].fill(0xa5);
+        buf[..KLOG_FOLLOW_CPUS_V2 * 8].fill(0);
+    }
+    assert_eq!(svc4(0x84, op, pk, V2 as u64), V2 as i64);
+    // SAFETY: 头已完整回填，数据区首字节应保持哨兵；下一次从 CPU0 游标 1 读。
+    unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(KBUF);
+        let hdr = klog_follow_hdr_v2_read(buf[..V2].try_into().unwrap());
+        assert!(hdr.pos[0] > 1 && hdr.cur == hdr.pos);
+        assert!(hdr.n.iter().all(|&n| n == 0));
+        assert_eq!((hdr.gap, hdr.rsv, buf[V2]), (0, 0, 0xa5));
+        buf[..8].copy_from_slice(&1u64.to_le_bytes());
+    }
+    assert_eq!(svc4(0x84, op, pk, (V2 + 1) as u64), (V2 + 1) as i64);
+    // SAFETY: 同步返回后仅共享读，末字节在传入长度以外。
+    unsafe {
+        let buf = &*core::ptr::addr_of!(KBUF);
+        let hdr = klog_follow_hdr_v2_read(buf[..V2].try_into().unwrap());
+        assert_eq!(hdr.n[0], 1);
+        assert!(hdr.n[1..].iter().all(|&n| n == 0));
+        assert_eq!(buf[V2 + 1], 0xa5);
+    }
+
     bootface::ktest_restore(&saved);
     assert_eq!(bootface::pos(), pos0, "BOOTFACE：快存恢复后 pos 须归位");
 }
