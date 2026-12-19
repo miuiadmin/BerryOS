@@ -102,8 +102,9 @@ pub(super) fn tree_steady_arm(console: Handle) -> Option<Probe> {
         && cpio_find(H_ROOTFS, b"etc/tree-text-edit.sig").is_some();
     let mut text_buf = [0u8; 128];
     let text_len = if text_edit {
-        let Some((text_off, text_len)) = cpio_find(H_ROOTFS, b"etc/tree-text-edit.txt") else { return None; };
-        if berry_vmo_read(H_ROOTFS, text_buf.as_mut_ptr(), text_off, text_len) != 0 { return None; }
+        let Some((text_off, raw_len)) = cpio_find(H_ROOTFS, b"etc/tree-text-edit.txt") else { return None; };
+        let text_len = usize::try_from(raw_len).ok()?.min(128);
+        if text_len == 0 || berry_vmo_read(H_ROOTFS, text_buf.as_mut_ptr(), text_off, text_len) != 0 { return None; }
         text_len
     } else { 0 };
     let sig = if adjust {
