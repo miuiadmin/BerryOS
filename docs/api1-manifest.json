@@ -912,32 +912,32 @@
       "ops": [
         {
           "op": 1,
-          "name": "TREE_QUERY",
+          "name": "OP_TREE_QUERY",
           "stability": "experimental"
         },
         {
           "op": 2,
-          "name": "SEM_ACTIVATE",
+          "name": "OP_SEM_ACTIVATE",
           "stability": "experimental"
         },
         {
           "op": 3,
-          "name": "SEM_FOCUS",
+          "name": "OP_SEM_FOCUS",
           "stability": "experimental"
         },
         {
           "op": 4,
-          "name": "SEM_ADJUST",
+          "name": "OP_SEM_ADJUST",
           "stability": "experimental"
         },
         {
           "op": 5,
-          "name": "SEM_TEXT_EDIT",
+          "name": "OP_SEM_TEXT_EDIT",
           "stability": "experimental"
         },
         {
           "op": 6,
-          "name": "SEM_SEARCH_FILTER",
+          "name": "OP_SEM_SEARCH_FILTER",
           "stability": "experimental"
         }
       ]
