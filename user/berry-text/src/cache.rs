@@ -100,7 +100,7 @@ impl GlyphCache {
         })
     }
 
-    /// 存一枚蒙版。同一个键再存即替换（旧字节留在板上，随下次换板回收）。
+    /// 存一枚蒙版。同一个键再存即替换。追加会触发换板时，能放下新蒙版的活动板末项可原位复用。
     pub fn insert(
         &mut self,
         key: GlyphKey,
@@ -118,7 +118,20 @@ impl GlyphCache {
         if need > slab {
             return Err(CacheError::TooLarge { need, slab });
         }
-        if self.bump + need > slab {
+        // Only look up a replacement when appending would evict a slab.
+        // No later allocation can overlap the last active mask. All geometry
+        // checks above have succeeded, so the write below can reuse its bytes.
+        if need > slab - self.bump {
+            if let Some(&(old, board)) = self.map.get(&key) {
+                let start = old.off as usize;
+                if board as usize == self.active && start + old.len as usize == self.bump
+                    && need <= slab - start
+                {
+                    self.bump = start;
+                }
+            }
+        }
+        if need > slab - self.bump {
             // 换板：另一板整板作废。
             self.active ^= 1;
             self.bump = 0;
@@ -181,6 +194,64 @@ mod tests {
         assert_eq!(bytes, &[9, 9, 9, 9]);
         assert_eq!(c.stats().entries, 1);
         assert_eq!(c.stats().used, 8, "旧字节留在板上，随下次换板回收");
+    }
+
+    #[test]
+    fn replacing_the_active_tail_can_avoid_a_slab_switch() {
+        let mut c = GlyphCache::new(8);
+        c.insert(key(1, 0), 0, 0, 2, 4, &[1; 8]).unwrap();
+        c.insert(key(2, 0), 0, 0, 2, 2, &[2; 4]).unwrap();
+        c.insert(key(3, 0), 0, 0, 2, 2, &[3; 4]).unwrap();
+        assert_eq!(c.stats().evictions, 1);
+        for value in 4..32 {
+            let m = c.insert(key(3, 0), -2, 1, 4, 1, &[value; 4]).unwrap();
+            assert_eq!((m.off, m.left, m.top, m.w, m.h), (4, -2, 1, 4, 1));
+            assert_eq!(c.get(key(3, 0)).unwrap().1, &[value; 4]);
+        }
+        assert_eq!(c.stats(), CacheStats { entries: 3, used: 8, evictions: 1 });
+        assert_eq!(c.get(key(1, 0)).unwrap().1, &[1; 8]);
+        assert_eq!(c.get(key(2, 0)).unwrap().1, &[2; 4]);
+        // A rejected update must not rewind the bump pointer or alter the mask.
+        let before = c.stats();
+        assert!(c.insert(key(3, 0), 0, 0, 4, 1, &[0; 3]).is_err());
+        assert_eq!(c.stats(), before);
+        assert_eq!(c.get(key(3, 0)).unwrap().1, &[31; 4]);
+        // A non-tail replacement must still rotate, not overwrite its neighbour.
+        c.insert(key(2, 0), 0, 0, 2, 2, &[42; 4]).unwrap();
+        assert_eq!(c.stats().evictions, 2);
+        assert_eq!(c.get(key(3, 0)).unwrap().1, &[31; 4]);
+    }
+
+    #[test]
+    fn tail_can_grow_into_unused_space_or_shrink_before_an_append() {
+        let mut c = GlyphCache::new(8);
+        c.insert(key(1, 0), 0, 0, 1, 3, &[1; 3]).unwrap();
+        c.insert(key(2, 0), 0, 0, 1, 3, &[2; 3]).unwrap();
+        c.insert(key(2, 0), 0, 0, 1, 5, &[3; 5]).unwrap();
+        assert_eq!(c.stats().used, 8);
+        c.insert(key(2, 0), 0, 0, 1, 2, &[4; 2]).unwrap();
+        assert_eq!(c.stats().used, 5);
+        c.insert(key(3, 0), 0, 0, 1, 3, &[5; 3]).unwrap();
+        assert_eq!(c.stats().evictions, 0);
+        assert_eq!(c.get(key(1, 0)).unwrap().1, &[1; 3]);
+        assert_eq!(c.get(key(2, 0)).unwrap().1, &[4; 2]);
+        assert_eq!(c.get(key(3, 0)).unwrap().1, &[5; 3]);
+        // Even reclaiming the tail is insufficient here.
+        c.insert(key(3, 0), 0, 0, 1, 4, &[6; 4]).unwrap();
+        assert_eq!(c.stats().evictions, 1);
+        assert_eq!(c.get(key(3, 0)).unwrap().1, &[6; 4]);
+    }
+
+    #[test]
+    fn a_matching_offset_on_the_inactive_slab_is_not_reusable() {
+        let mut c = GlyphCache::new(8);
+        for gid in 1..=2 {
+            c.insert(key(gid, 0), 0, 0, 2, 4, &[gid as u8; 8]).unwrap();
+        }
+        c.insert(key(1, 0), 0, 0, 2, 4, &[3; 8]).unwrap();
+        assert_eq!(c.stats().evictions, 2);
+        assert_eq!(c.get(key(2, 0)).unwrap().1, &[2; 8]);
+        assert_eq!(c.get(key(1, 0)).unwrap().1, &[3; 8]);
     }
 
     // —— 换板：活动板放不下就换板，换到的那块板上原有的条目整板作废 ——
