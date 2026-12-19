@@ -497,7 +497,6 @@ mod tests {
         assert_eq!(parse(&canonical(&st)), Some(st));
     }
 
-    /// 语言与地区四键：两种语言、时间制三项、时区覆盖都往返；值域由 berry-locale 执法。
     #[test]
     fn empty_zone_override_matches_the_persisted_region_default() {
         for code in [b"CN", b"US"] {
@@ -510,6 +509,7 @@ mod tests {
         }
     }
 
+    /// 语言与地区四键：两种语言、时间制三项、时区覆盖都往返；值域由 berry-locale 执法。
     #[test]
     fn locale_keys_parse_and_roundtrip() {
         for lang in Lang::ALL {
