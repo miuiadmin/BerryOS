@@ -80,7 +80,12 @@ pub fn width_of(cp: u32) -> usize {
 #[inline]
 pub fn narrow_bitmap(idx: u8) -> &'static [u8; 16] {
     let cp = cjk16::NARROW_CODES[idx as usize];
-    confont::narrow(cp).unwrap_or_else(confont::placeholder)
+    if cp == PLACEHOLDER_CP {
+        return confont::placeholder();
+    }
+    // The log encodes a single cell here, even for symbols that only have
+    // a wide shared glyph (•) or are absent from the shared font (⋄).
+    confont::narrow(cp).unwrap_or(&cjk16::NARROW_GLYPHS[idx as usize])
 }
 
 const WIDE_PLACEHOLDER: [u8; 32] = [
@@ -244,6 +249,17 @@ mod tests {
     }
 
     #[test]
+    fn bootlog_symbols_keep_their_single_cell_ink() {
+        for cp in [0x2022, 0x22C4] {
+            let Some(Glyph::Narrow(i)) = lookup(cp) else { panic!("U+{cp:04X}") };
+            assert_eq!(width_of(cp), 1);
+            let glyph = narrow_bitmap(i);
+            assert_ne!(glyph, placeholder(), "U+{cp:04X} rendered as a placeholder");
+            assert!(glyph.iter().any(|&row| row != 0));
+        }
+    }
+
+    #[test]
     fn generated_subset_is_byte_identical_to_shared_confont() {
         for (i, &cp) in cjk16::NARROW_CODES.iter().enumerate() {
             if cp == PLACEHOLDER_CP {
@@ -251,7 +267,7 @@ mod tests {
             } else if let Some(g) = confont::narrow(cp) {
                 assert_eq!(Some(g), Some(narrow_bitmap(i as u8)), "窄形 U+{cp:04X}");
             } else {
-                assert_eq!(narrow_bitmap(i as u8), confont::placeholder(), "缺字占位 U+{cp:04X}");
+                assert_eq!(narrow_bitmap(i as u8), &cjk16::NARROW_GLYPHS[i], "窄形回退 U+{cp:04X}");
             }
         }
         for (i, &cp) in cjk16::WIDE_CODES.iter().enumerate() {
