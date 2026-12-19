@@ -12,3 +12,6 @@ edition = "2021"
 # 边界命中——berryboot 同款 gotcha）。
 description = "BerryOS framebuffer console: self-drawn 8x16 font + cell-grid renderer (pure functions, host-tested)"
 license = "Apache-2.0"
+
+[dependencies]
+berry-confont = { path = "../berry-confont" }

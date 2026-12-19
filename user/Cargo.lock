@@ -143,6 +143,9 @@ dependencies = [
 [[package]]
 name = "berry-fbcon"
 version = "0.2.0"
+dependencies = [
+ "berry-confont",
+]
 
 [[package]]
 name = "berry-fsclient"
