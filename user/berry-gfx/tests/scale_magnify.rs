@@ -3,7 +3,7 @@
 //! - 比例恰为 1：预乘缩放逐字节等于不缩放的预乘 blit（两种格式、不透明面与 alpha 面、整层不透明度不到 255）；
 //! - 放大：与测试侧照慢径写的参考（Q16 像素中心、三角权重、u128 累加归一）逐通道至多差 2——
 //!   几种放大倍数（含一轴恰为 1）、目标偏移出界面被裁、源图子矩形、整层不透明度、alpha 目标面；
-//! - 非预乘快路径（壁纸 Cover 一类）换成游标之后与旧式逐像素除法逐字节相同；
+//! - 非预乘快路径与逐像素除法参考逐字节相同；透明键按未截断的覆盖面积判断；
 //! - 常量色放大逐字节等于常量色；透明源像素不改目标。
 //!
 //! 目标面高都不小于 16 行（`TextureDesc` 的字形蜂格下限）。
@@ -314,7 +314,33 @@ fn rect_premul_subrect_magnify_matches_reference() {
     }
 }
 
-/// 非预乘快路径（一位透明键、不透明样本归一）换成游标之后与旧式逐像素除法逐字节相同。
+/// A horizontal half-covered edge must be continuous, even at odd horizontal phases.
+#[test]
+fn keyed_half_coverage_has_no_holes() {
+    // At (1, 1) in 5×3, fx=25 and fy=128. The opaque weights sum to
+    // 32768, but separately truncating 231/2 and 25/2 yields only 127.
+    let src = [0xFF_12_34_56, 0xFF_12_34_56, 0x00_FF_FF_FF, 0x00_FF_FF_FF];
+    for fmt in FORMATS {
+        for image in [
+            ImageSrc::SmoothArgb { sw: 2, sh: 2, dw: 5, dh: 3, px: &src },
+            ImageSrc::RectArgb {
+                sw: 2, sh: 2, sx: 0, sy: 0, cw: 2, ch: 2, dw: 5, dh: 3, premul: false, px: &src,
+            },
+        ] {
+            let mut s = Surface::new(8, 16, 36, fmt, false, bg);
+            s.submit(|e| e.draw_image(image, 0, 0, WHITE, None).unwrap());
+            for y in 0..3 {
+                for x in 0..5 {
+                    let want = if y < 2 { [0x12, 0x34, 0x56] } else { bg(x, y) };
+                    assert_eq!(s.rgba(x, y)[..3], want, "{fmt:?} ({x},{y})");
+                }
+            }
+            assert_eq!(&s.fb[32..36], &[0xEE; 4]);
+        }
+    }
+}
+
+/// 非预乘快路径（一位透明键、不透明样本归一）与逐像素除法参考逐字节相同。
 #[test]
 fn nonpremul_fast_path_equals_per_pixel_division() {
     let mut g = Lcg(31337);
@@ -370,7 +396,10 @@ fn nonpremul_fast_path_equals_per_pixel_division() {
                                 bb += (p & 0xFF) * wk;
                             }
                         }
-                        if norm >= 128 {
+                        // Compute uncovered area independently of the colour accumulator.
+                        let transparent = [(p00, w00), (p01, w01), (p10, w10), (p11, w11)]
+                            .into_iter().filter(|&(p, _)| p >> 24 == 0).map(|(_, w)| w).sum::<u32>();
+                        if transparent <= 32768 {
                             [(rr / norm) as u8, (gg / norm) as u8, (bb / norm) as u8, 0]
                         } else {
                             bg(x, y).iter().copied().chain(core::iter::once(0)).collect::<Vec<_>>().try_into().unwrap()
