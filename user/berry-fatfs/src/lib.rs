@@ -492,6 +492,25 @@ pub fn count_free_clusters(fat: &[u8], cluster_count: u32, bits: FatBits) -> Opt
         return None;
     }
     let mut n = 0u32;
+    if matches!(bits, FatBits::Fat16) {
+        // Fixed-width entries: the FAT16 mirror of the FAT32 path below,
+        // walked as whole 2-byte words. The coverage gate above guarantees
+        // `fat.len() >= 2 * need`, so every word is whole; cluster 2 starts
+        // at byte 4, so clusters 2..need are exactly bytes 4..2*need.
+        let stop = (need.min(u32::MAX as u64) as usize) * 2;
+        for e in fat[4..stop].chunks_exact(2) {
+            match u16le(e, 0) {
+                0 => n += 1,
+                // Reserved value 1: the only value `fat16_entry` rejects
+                // for an in-range, covered cluster (malformed) -> abort
+                // with None exactly like `?` did.
+                1 => return None,
+                // Bad / Eoc / Next: not free, nothing else to do.
+                _ => {}
+            }
+        }
+        return Some(n);
+    }
     if matches!(bits, FatBits::Fat32) {
         // Fixed-width entries: walk the whole bounded range as whole 4-byte
         // words, keeping the low 28 bits only (the reserved high nibble is
@@ -1917,6 +1936,20 @@ mod tests {
             let want = (start..300u32).find(|&k| fat32_entry(&big, k) == Some(FatEntry::Free));
             assert_eq!(find_free_cluster(&big, start, 298, FatBits::Fat32), want, "start={start}");
         }
+    }
+
+    #[test]
+    fn count_free_fat16_checks_only_the_requested_words() {
+        // Reserved entries and the out-of-range tail must not affect the count.
+        let mut table = [1, 0, 1, 0, 0, 0, 0, 0, 1, 0];
+        for raw in 0..=u16::MAX {
+            table[6..8].copy_from_slice(&raw.to_le_bytes());
+            let expected = fat16_entry(&table, 3).map(|entry| 1 + u32::from(entry == FatEntry::Free));
+            assert_eq!(count_free_clusters(&table, 2, FatBits::Fat16), expected);
+        }
+        assert_eq!(count_free_clusters(&table[..7], 2, FatBits::Fat16), None);
+        assert_eq!(count_free_clusters(&table, 3, FatBits::Fat16), None);
+        assert_eq!(count_free_clusters(&table, u32::MAX, FatBits::Fat16), None);
     }
 
     #[test]
