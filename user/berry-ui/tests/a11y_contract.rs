@@ -132,6 +132,7 @@ fn tree_query_pairs_live_snapshot_with_strict_client_decoder() {
         tree.set_a11y(child, ui::ROLE_TEXT, label.as_bytes())
             .unwrap();
         let req = Request { seq, capacity };
+        assert!(session.accepts(&req.encode().unwrap()));
         let before = dst;
         let raw = session
             .answer(&req.encode().unwrap(), &mut dst, || {
@@ -139,6 +140,7 @@ fn tree_query_pairs_live_snapshot_with_strict_client_decoder() {
                 Some((frame, &snapshot[..bytes]))
             })
             .unwrap();
+        assert!(!session.accepts(&req.encode().unwrap()));
         let reply = wire::parse_reply(req, &raw).unwrap();
         if seq == 2 {
             assert_eq!(reply, Reply::TooSmall { required: 104 });
@@ -161,6 +163,14 @@ fn tree_query_pairs_live_snapshot_with_strict_client_decoder() {
             .chunks_exact(wire::RECORD_LEN)
             .map(|r| p0::parse_a11y_region(r).unwrap())
             .collect();
+        for r in dst[..bytes].chunks_exact(wire::RECORD_LEN) {
+            assert!(wire::valid_record(r));
+            for i in 0..r.len() {
+                let mut mutation = r.to_vec();
+                mutation[i] ^= 0xff;
+                assert_eq!(wire::valid_record(&mutation), p0::parse_a11y_region(&mutation).is_some());
+            }
+        }
         assert_eq!(records, scratch);
         assert_eq!(&records[1].label[..label.len()], label.as_bytes());
         assert_eq!(dst[104], 0xa5);

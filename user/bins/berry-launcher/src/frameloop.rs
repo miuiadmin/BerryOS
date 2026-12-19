@@ -94,7 +94,7 @@ use berry_appproto as ap;
 use berry_guiproto as gp;
 use berry_libc::io::{app_cli_h, self_vmar_h};
 use berry_sys::{
-    berry_boot_event, berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close, berry_power_off, Handle,
+    berry_boot_event, berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close, berry_power_off, berry_vmo_get_size, berry_vmo_write, Handle,
     BERRY_ERR_AGAIN, BERRY_ERR_BUSY, CLOCK_REALTIME,
 };
 // 开机双模式（契约 §6.1 第 27/28 行）：表订阅毕投 LAUNCH_ROUTE、`LAUNCH ok` 同点投
@@ -324,6 +324,10 @@ fn sem_dispatch(host: &mut LoopHost, ui: &mut UiMain, node_id: u32, t_now: u64) 
 
 struct LoopHost {
     native_keys: Handle,
+    /// 只读诊断独占原空 stdin 槽，与原生键盘互斥。
+    tree_query_h: Handle,
+    tree_query: gp::tree_query::Session,
+    tree_query_pending: Option<(Handle, [u8; gp::tree_query::REQUEST_LEN])>,
     tablet_down: bool,
     /// wm/present 客户端端柄（back 键查表/收窗 RPC 面）。
     hw: Handle,
@@ -515,6 +519,12 @@ pub fn run(
         native_keys: if std::env::var_os("BERRY_DESKTOP_KEYS").is_some() {
             berry_libc::io::stdin_h()
         } else { 0 },
+        tree_query_h: if prod_form && !smoke && std::env::var_os("BERRY_DESKTOP_KEYS").is_none()
+            && std::env::var("BERRY_TREE_QUERY").as_deref() == Ok("1") {
+            berry_libc::io::stdin_h()
+        } else { 0 },
+        tree_query: gp::tree_query::Session::default(),
+        tree_query_pending: None,
         hw,
         desktop,
         smoke,
@@ -764,6 +774,61 @@ fn smoke_semantic_target(ui: &UiMain, desktop: &Desktop, snap: &SemSnapshot, pre
     }
 }
 
+impl LoopHost {
+    fn tree_query_recv(&mut self, ui: &mut UiMain) {
+        if self.tree_query_h == 0 || !self.launched || self.tree_query_pending.is_some() { return; }
+        let mut raw = [0u8; 256];
+        let mut hs = [0 as Handle; 8];
+        let mut n = raw.len();
+        let mut nh = hs.len();
+        let rc = berry_channel_recv(self.tree_query_h, raw.as_mut_ptr(), &mut n, hs.as_mut_ptr(), &mut nh);
+        if rc != 0 { return; }
+        let mut size = 0;
+        if nh != 1 || !self.tree_query.accepts(&raw[..n])
+            || berry_vmo_get_size(hs[0], &mut size) != 0 || size != 4096
+            || ui.invalidate(self.desktop.clock).is_err() {
+            for &h in &hs[..nh] { let _ = berry_handle_close(h); }
+            return;
+        }
+        let vmo = hs[0];
+        let mut req = [0u8; gp::tree_query::REQUEST_LEN];
+        req.copy_from_slice(&raw[..n]);
+        self.tree_query_pending = Some((vmo, req));
+    }
+
+    // 在影子会话试算，写完带外页并成功回复才发布新树序号。
+    #[inline(never)]
+    fn tree_query_present(&mut self, ui: &UiMain, presented: u64) {
+        let Some((vmo, raw)) = self.tree_query_pending.take() else { return; };
+        let mut out = [0u8; gp::tree_query::MAX_BYTES];
+        let snap = SemSnapshot::dump(ui);
+        let mut next = self.tree_query.clone();
+        let Some(mut rep) = next.answer(&raw, &mut out, || {
+            let snap = snap.as_ref()?;
+            Some((presented, &snap.wire[..snap.bytes]))
+        }) else { let _ = berry_handle_close(vmo); return; };
+        if rep[8] == gp::ST_OK {
+            let bytes = u16::from_le_bytes([rep[12], rep[13]]) as usize;
+            if berry_vmo_write(vmo, out.as_ptr(), 0, bytes) != 0 {
+                next = self.tree_query.clone();
+                let Some(bad) = next.answer(&raw, &mut out, || None) else {
+                    let _ = berry_handle_close(vmo);
+                    return;
+                };
+                rep = bad;
+            }
+        }
+        let _ = berry_handle_close(vmo);
+        if berry_channel_send(self.tree_query_h, rep.as_ptr(), rep.len(), core::ptr::null(), 0) == 0 {
+            self.tree_query = next;
+        }
+        // 固定三次诊断结束后不再轮询；stdin 句柄仍由 libc 持有。
+        if gp::tree_query::Request::parse(&raw).is_some_and(|req| req.seq == 3) {
+            self.tree_query_h = 0;
+        }
+    }
+}
+
 impl appshell::pump::HostHooks for LoopHost {
     /// 字形存储区：整个启动器只有这一个界面树，帧循环独占这一块。
     fn text_arena(&mut self) -> &'static mut [u8] {
@@ -786,6 +851,7 @@ impl appshell::pump::HostHooks for LoopHost {
         //    即查一次表（flush 内 poll_fg）：应用若已建窗，熄灯帧就是带内
         //    帧而不是盖住它的整帧。
         self.flush_pending_spawn(ui, t_now);
+        self.tree_query_recv(ui);
         if self.native_keys != 0 {
             let mut bytes = [0u8; 256];
             for _ in 0..8 {
@@ -1135,6 +1201,7 @@ impl appshell::pump::HostHooks for LoopHost {
             self.launched = true;
             self.first_frame_ns = Some(appshell::rpc::now());
         }
+        self.tree_query_present(ui, presented);
         if self.fgst.fg && self.fg_e2e {
             self.ink_seeded = true;
         }
@@ -1368,11 +1435,16 @@ impl appshell::pump::HostHooks for LoopHost {
         for (o, h) in out.iter_mut().zip(hs.iter()).take(n) {
             *o = *h;
         }
-        if self.native_keys != 0 && n < out.len() {
-            out[n] = self.native_keys;
-            return n+1;
+        let mut used = n;
+        if self.native_keys != 0 && used < out.len() {
+            out[used] = self.native_keys;
+            used += 1;
         }
-        n
+        if self.tree_query_h != 0 && used < out.len() {
+            out[used] = self.tree_query_h;
+            used += 1;
+        }
+        used
     }
 
 }

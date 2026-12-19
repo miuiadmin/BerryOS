@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Host-only tests for smoke-treeq-wire.verify (no build, QEMU, or image start)."""
+import runpy
+import unittest
+from pathlib import Path
+
+SMOKE = Path(__file__).resolve().parent / "smoke-treeq-wire.py"
+VERIFY = runpy.run_path(str(SMOKE))["verify"]
+
+GOOD = (b"eco: tq prod armed\nLAUNCH ok\n"
+        b"eco: tq seq=1 tree=1 frame=12 entries=2\n"
+        b"eco: tq seq=2 small required=104 unchanged\n"
+        b"eco: tq seq=3 tree=2 frame=13 entries=3\n"
+        b"eco: tq done\n")
+
+
+class TreeQueryWireHost(unittest.TestCase):
+    def test_receipt(self):
+        got = VERIFY(GOOD, Path("synthetic.log"))
+        self.assertEqual(got["schema"], "berry.treeq-wire.v1")
+        self.assertEqual(got["route"], "dedicated-stdin-slot+channel+vmo")
+        self.assertEqual(got["seq_roundtrips"], 3)
+        self.assertEqual(got["entries"], {"tree1": 2, "tree2": 3})
+        self.assertTrue(got["capacity_check"]["ok"])
+        self.assertTrue(got["production_form"])
+
+    def test_mutations_rejected(self):
+        mutations = {
+            "launch missing": GOOD.replace(b"LAUNCH ok\n", b"", 1),
+            "old launch form": GOOD.replace(b"LAUNCH ok", b"LAUNCH v=7", 1),
+            "armed after launch": GOOD.replace(b"eco: tq prod armed\nLAUNCH", b"LAUNCH", 1) + b"eco: tq prod armed\n",
+            "seq1 before launch": GOOD.replace(b"LAUNCH ok\n", b"LAUNCH ok\n", 1).replace(
+                b"eco: tq prod armed\nLAUNCH ok\n", b"eco: tq prod armed\n", 1) + b"LAUNCH ok\n",
+            "seq1 missing": GOOD.replace(b"eco: tq seq=1 tree=1 frame=12 entries=2\n", b"", 1),
+            "unknown seq": GOOD.replace(b"seq=3 tree=2 frame=13 entries=3", b"seq=4 tree=2 frame=13 entries=3", 1),
+            "seq order": GOOD.replace(b"seq=1 tree=1 frame=12 entries=2", b"seq=3 tree=2 frame=12 entries=2", 1),
+            "frame zero": GOOD.replace(b"frame=12", b"frame=0", 1),
+            "stale frame": GOOD.replace(b"frame=13", b"frame=12"),
+            "unrelated early fault": b"EXCEPTION\n" + GOOD,
+            "trailing junk": GOOD.replace(b"entries=3", b"entries=3 junk"),
+            "frame backwards": GOOD.replace(b"frame=13", b"frame=11", 1),
+            "entries zero": GOOD.replace(b"entries=2", b"entries=0", 1),
+            "entries over cap": GOOD.replace(b"entries=3", b"entries=41", 1),
+            "capacity drift": GOOD.replace(b"required=104", b"required=105", 1),
+            "done missing": GOOD.replace(b"eco: tq done\n", b"", 1),
+            "tq error": GOOD + b"eco: tq error\n",
+            "exception": GOOD + b"EXCEPTION tree query\n",
+            "forbidden SEMTREE": GOOD + b"launcher: SEMTREE 1 deadbeef\n",
+        }
+        for name, sample in mutations.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                VERIFY(sample, Path("synthetic.log"))
+
+    def test_early_kernel_probe_and_serial_prefix(self):
+        data = b"=== EXCEPTION ===\nG1.5: kill user task 'user_rogue_ptr'\n" + GOOD.replace(b"eco:", b"bsh> AAAveco:")
+        self.assertTrue(VERIFY(data)["capacity_check"]["ok"])
+        with self.assertRaises(ValueError):
+            VERIFY(data + b"EXCEPTION\n")
+
+    def test_unrelated_error_text_is_ignored(self):
+        self.assertEqual(VERIFY(GOOD + b"ordinary error text\n")["seq_roundtrips"], 3)
+
+        sample = GOOD.replace(b"frame=12", b"frame=999", 1).replace(b"frame=13", b"frame=1000", 1)
+        self.assertEqual(VERIFY(sample)["entries"]["tree1"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
