@@ -9,6 +9,7 @@ use super::{ST_BAD, ST_OK};
 const TAG: [u8; 4] = *b"TQ\x01\x00";
 /// 独立动作域标签；与 TREE_QUERY 读树域严格分离。
 const ACTIVATE_TAG: [u8; 4] = *b"TA\x01\x00";
+const FOCUS_TAG: [u8; 4] = *b"TF\x01\x00";
 pub const REQUEST_LEN: usize = 12;
 pub const REPLY_LEN: usize = 32;
 pub const RECORD_LEN: usize = 52;
@@ -129,6 +130,7 @@ pub enum ActionStatus {
     NotVisible,
     Disabled,
     Unsupported,
+    NotFocusable,
 }
 
 impl ActionStatus {
@@ -225,7 +227,14 @@ impl Session {
         (self.tree_seq != 0).then_some(req)
     }
 
-    /// 畸形或重放请求无应答且不触发采样。输出区长度不可信，先验容量再采样。
+    pub fn take_focus(&mut self, raw: &[u8]) -> Option<Focus> {
+        let req = Focus::parse(raw)?;
+        if req.seq <= self.last_request { return None; }
+        self.last_request = req.seq;
+        (self.tree_seq != 0).then_some(req)
+    }
+
+
     /// 回调须返回完整、已编码 P0 流；记录语义校验由 berry-ui::sem 单源负责。
     pub fn answer<'a>(
         &mut self,
@@ -480,4 +489,15 @@ mod tests {
             None
         );
     }
+}
+
+/// SEM-A2 Focus 请求，与 Activate 共享严格串行会话但使用独立标签。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Focus { pub seq: u32, pub node_id: u32 }
+impl Focus {
+    fn valid(self) -> bool { self.seq != 0 && self.node_id != 0 }
+    pub fn encode(self) -> Option<[u8; REQUEST_LEN]> { if !self.valid(){return None} let mut o=[0;REQUEST_LEN];o[..4].copy_from_slice(&FOCUS_TAG);o[4..8].copy_from_slice(&self.seq.to_le_bytes());o[8..12].copy_from_slice(&self.node_id.to_le_bytes());Some(o) }
+    pub fn parse(raw:&[u8])->Option<Self>{if raw.len()!=REQUEST_LEN||raw[..4]!=FOCUS_TAG{return None} let r=Self{seq:u32::from_le_bytes(raw[4..8].try_into().ok()?),node_id:u32::from_le_bytes(raw[8..12].try_into().ok()?)};r.valid().then_some(r)}
+    pub fn reply(self,status:ActionStatus)->[u8;REPLY_LEN]{let mut o=[0;REPLY_LEN];o[..4].copy_from_slice(&FOCUS_TAG);o[4..8].copy_from_slice(&self.seq.to_le_bytes());o[8]=status as u8;o}
+    pub fn parse_reply(self,raw:&[u8])->Option<ActionStatus>{if !self.valid()||raw.len()!=REPLY_LEN||raw[..4]!=FOCUS_TAG||raw[4..8]!=self.seq.to_le_bytes()||raw[9..].iter().any(|&b|b!=0){return None}ActionStatus::from_wire(raw[8])}
 }
