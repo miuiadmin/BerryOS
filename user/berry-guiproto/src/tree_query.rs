@@ -13,6 +13,17 @@ pub const RECORD_LEN: usize = 52;
 pub const MAX_BYTES: usize = 40 * RECORD_LEN;
 pub const ST_TOO_SMALL: u8 = super::ST_FULL;
 
+/// 非 UI 客户端校验 P0 线形；不引入 UI 引擎或输出标签内容。
+pub fn valid_record(record: &[u8]) -> bool {
+    if record.len() != RECORD_LEN { return false; }
+    let len = usize::from(record[19]);
+    record[..4] != [0; 4] && record[..4] != record[4..8]
+        && record[12..14] != [0; 2] && record[14..16] != [0; 2]
+        && record[16] <= 7 && record[17] <= 15 && record[18] <= 31
+        && len <= 32 && core::str::from_utf8(&record[20..20+len]).is_ok()
+        && record[20+len..].iter().all(|&b| b == 0)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     pub seq: u32,
@@ -103,7 +114,7 @@ pub fn parse_reply(req: Request, raw: &[u8]) -> Option<Reply> {
 }
 
 /// 每条已授权会话各持一份。请求号严格递增（含失败请求）；仅成功提交才递增树号。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Session {
     last_request: u32,
     last_frame: u64,
@@ -111,6 +122,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// 请求呈现前先做无副作用的准入检查；answer 仍会复验。
+    pub fn accepts(&self, raw: &[u8]) -> bool {
+        Request::parse(raw).is_some_and(|req| req.seq > self.last_request)
+    }
+
     /// 畸形或重放请求无应答且不触发采样。输出区长度不可信，先验容量再采样。
     /// 回调须返回完整、已编码 P0 流；记录语义校验由 berry-ui::sem 单源负责。
     pub fn answer<'a>(
