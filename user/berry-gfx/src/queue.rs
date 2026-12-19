@@ -273,6 +273,8 @@ impl Queue {
         // 整层不透明度同环维护：`cur_alpha` 是回放态的一格（初值 255），
         // `SetAlpha` 改它，其余落笔命令带着它进光栅核（模块头）。
         let mut clip_stack = [Rect::new(0, 0, 0, 0); CLIP_STACK_MAX];
+        // 逻辑深度含折为 no-op 的 push，最多为显示列表命令数。超帽时
+        // 不再存矩形，但仍须配对消费 pop，避免提前放开外层裁剪。
         let mut clip_depth = 0usize;
         let mut cur_clip = base_clip;
         let mut cur_alpha = 255u8;
@@ -282,7 +284,6 @@ impl Queue {
                 Cmd::PushClip { rect } => {
                     if clip_depth < CLIP_STACK_MAX {
                         clip_stack[clip_depth] = cur_clip;
-                        clip_depth += 1;
                         cur_clip = rect
                             .intersect(&cur_clip)
                             .unwrap_or(Rect::new(0, 0, 0, 0));
@@ -292,11 +293,14 @@ impl Queue {
                             "PushClip 超 CLIP_STACK_MAX={CLIP_STACK_MAX}（病态嵌套）"
                         );
                     }
+                    clip_depth += 1;
                 }
                 Cmd::PopClip => {
                     if clip_depth > 0 {
                         clip_depth -= 1;
-                        cur_clip = clip_stack[clip_depth];
+                        if clip_depth < CLIP_STACK_MAX {
+                            cur_clip = clip_stack[clip_depth];
+                        }
                     } else {
                         debug_assert!(false, "PopClip 空栈（配对破缺）");
                     }
@@ -791,6 +795,40 @@ mod tests {
             .unwrap();
         assert_eq!(px(&fb2, 64, 0, 0), 0x00FF_00FF, "dirty ∩ clip 内照写");
         assert_eq!(px(&fb2, 64, 5, 5), 0, "dirty 区外结构性不写");
+    }
+
+    // Debug still reports excessive nesting. In release, an ignored push
+    // must consume its own pop instead of removing an enclosing clip.
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "PushClip 超 CLIP_STACK_MAX"))]
+    fn over_depth_pops_preserve_enclosing_clips() {
+        let d = desc16();
+        let full = Rect::new(0, 0, 16, 16);
+        let mut enc = CommandEncoder::new();
+        for _ in 0..CLIP_STACK_MAX - 2 {
+            enc.push_clip(full).unwrap();
+        }
+        enc.push_clip(Rect::new(0, 0, 8, 16)).unwrap();
+        enc.push_clip(Rect::new(0, 0, 4, 16)).unwrap();
+        for _ in 0..2 {
+            enc.push_clip(Rect::new(0, 0, 1, 16)).unwrap();
+        }
+        enc.fill_rect(Rect::new(0, 0, 16, 1), RED).unwrap();
+        for y in 1..=4 {
+            enc.pop_clip().unwrap();
+            enc.fill_rect(Rect::new(0, y, 16, 1), RED).unwrap();
+        }
+        for _ in 0..CLIP_STACK_MAX - 2 {
+            enc.pop_clip().unwrap();
+        }
+        let mut fb = vec![0; d.need_bytes()];
+        Queue::new().submit(&enc.finish(), &mut fb, &d, &PassDescriptor::load()).unwrap();
+        for (y, width) in [4, 4, 4, 8, 16].into_iter().enumerate() {
+            for x in 0..16 {
+                let expected = if x < width { 0x00FF_0000 } else { 0 };
+                assert_eq!(px(&fb, 64, x, y as i32), expected, "pixel ({x},{y})");
+            }
+        }
     }
 
     // —— 整层不透明度：回放态跨裁剪段保持、Present 不复位；每次 submit 从 255 起 ——

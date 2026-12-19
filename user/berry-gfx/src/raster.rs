@@ -865,13 +865,15 @@ fn smooth_argb_blit(
             let p10 = px.get(y1 * sw as usize + x0).copied().unwrap_or(0);
             let p11 = px.get(y1 * sw as usize + x1).copied().unwrap_or(0);
             let samples = [(p00, (256 - fx) * (256 - fy)), (p01, fx * (256 - fy)), (p10, (256 - fx) * fy), (p11, fx * fy)];
+            // Keep the full Q8 × Q8 products for the binary coverage test.
+            // Rounding down each tap can turn an exact half into 127/256.
             let mut aw = 0u32;
             for (p, w) in samples {
                 if p >> 24 != 0 {
-                    aw += w / 256;
+                    aw += w;
                 }
             }
-            if aw >= 128 {
+            if aw >= 1 << 15 {
                 let mut rgb = [0u32; 3];
                 let mut norm = 0u32;
                 for (p, w) in samples {
@@ -1740,9 +1742,12 @@ fn rect_argb_blit(
                         >> 16;
                     put_row_a(desc, dst_row, off, [r as u8, g as u8, b as u8], alpha);
                 } else {
+                    // Match SmoothArgb coverage without changing Q8 colour normalization.
+                    let mut coverage = 0u32;
                     let (mut norm, mut rr, mut gg, mut bb) = (0u32, 0u32, 0u32, 0u32);
                     for (p, w) in [(p00, w00), (p01, w01), (p10, w10), (p11, w11)] {
                         if p >> 24 != 0 {
+                            coverage += w;
                             let wk = w >> 8;
                             norm += wk;
                             rr += ((p >> 16) & 0xFF) * wk;
@@ -1750,7 +1755,8 @@ fn rect_argb_blit(
                             bb += (p & 0xFF) * wk;
                         }
                     }
-                    if norm >= 128 {
+                    // At most four truncations: half coverage implies norm >= 125.
+                    if coverage >= 1 << 15 {
                         put_row_a(
                             desc,
                             dst_row,
