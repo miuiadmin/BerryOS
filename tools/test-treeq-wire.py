@@ -37,7 +37,21 @@ class TreeQueryWireHost(unittest.TestCase):
                   b"eco: app CONTACTS it 03\n"
                   b"eco: tq seq=7 tree=3 frame=15 entries=14\n")
         boot = GOOD.replace(b"berryctl:", events + b"berryctl:")
-        self.assertEqual(VERIFY(boot, activate=True)["node_id"], 163)
+        got = VERIFY(boot, activate=True)
+        self.assertEqual(got["node_id"], 163)
+        self.assertEqual(got["schema"], "berry.sema2.v1")
+        self.assertEqual(got["frames"], [12, 13, 15])
+        self.assertEqual(got["roundtrips"], 7)
+        self.assertEqual(got["execution_evidence"],
+                         {"app": "CONTACTS", "before_frame": 13, "after_frame": 15})
+        # A child that already exited legitimately produces the dash form.
+        self.assertTrue(VERIFY(boot.replace(b"it 03", b"it --"), activate=True)["activate"])
+        for replacement in [b"it ", b"it 0", b"it 03 junk", b"it xx"]:
+            with self.subTest(replacement=replacement), self.assertRaises(ValueError):
+                VERIFY(boot.replace(b"it 03", replacement), activate=True)
+        with self.assertRaises(ValueError):
+            VERIFY(boot.replace(b"launcher: ta node=163 ok",
+                                b"launcher: ta node=7 ok launcher: ta node=163 ok"), activate=True)
         for old, new in [(b"frame=15", b"frame=13"), (b"CONTACTS", b"other"),
                          (b"node=163 ok", b"node=162 ok"), (b"NotActivate", b"ok"),
                          (b"status=no-such-node", b"status=ok"), (b"seq=7", b"seq=6"),
@@ -46,6 +60,11 @@ class TreeQueryWireHost(unittest.TestCase):
                 VERIFY(boot.replace(old, new), activate=True)
         with self.assertRaises(ValueError):
             VERIFY(GOOD + b"launcher: ta node=163 ok\n")
+
+    def test_action_cannot_hide_in_query_prefix(self):
+        for action in [b"launcher: ta node=163 ok", b"eco: ta node=163 status=ok"]:
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                VERIFY(GOOD.replace(b"eco: tq done", action + b"eco: tq done"))
 
     def test_mutations_rejected(self):
         mutations = {
