@@ -66,6 +66,98 @@ pub fn console(fb: &mut [u8], w: usize, h: usize, stride: usize, fmt: PixelForma
     Some(berry_fbcon::render::Fbcon::new(fb, w, h, stride, fmt)?.with_glyphs(berry_confont::ascii))
 }
 
+/// 非 GUI 串口转屏。仅保存尚未完整的 UTF-8 码点，不分配消息字符串。
+#[derive(Default)]
+pub struct ConsoleText {
+    state: u64,
+}
+
+impl ConsoleText {
+    pub fn write(&mut self, con: &mut berry_fbcon::render::Fbcon<'_>, bytes: &[u8],
+                 fg: (u8, u8, u8), bg: (u8, u8, u8)) {
+        use berry_confont as font;
+        for &b in bytes {
+            if self.state != 0 && b & 0xc0 != 0x80 {
+                con.put_bitmap(font::placeholder(), fg, bg);
+                self.state = 0;
+            }
+            if b == b'\n' {
+                con.put_str("\n", fg, bg);
+                continue;
+            }
+            let (state, cp) = font::decode_step(self.state, b);
+            self.state = state;
+            let glyph = match cp {
+                None if state != 0 => continue,
+                None => font::placeholder(),
+                Some(c) if c < 128 => font::ascii(c as u8).unwrap_or(&[0; 16]),
+                Some(c) => {
+                    if let Some(wide) = font::wide(c) {
+                        if con.put_bitmap(wide, fg, bg) {
+                            continue;
+                        }
+                    }
+                    font::narrow(c).unwrap_or_else(font::placeholder)
+                }
+            };
+            con.put_bitmap(glyph, fg, bg);
+        }
+    }
+}
+
+#[test]
+fn split_utf8_wraps_and_scrolls_whole_glyphs() {
+    const STRIDE: usize = 3 * 8 * 4 + 4;
+    let mut fb = [0x55; STRIDE * 32];
+    let fmt = PixelFormat::Rgbx;
+    let mut con = console(&mut fb, 24, 32, STRIDE, fmt).unwrap();
+    let mut stream = ConsoleText::default();
+    for b in "AB中C\n文".bytes() {
+        stream.write(&mut con, &[b], (255, 255, 255), (0, 0, 0));
+    }
+    for (row, c) in ['中', '文'].into_iter().enumerate() {
+        let g = berry_confont::wide(c as u32).unwrap();
+        for y in 0..16 {
+            let start = (row * 16 + y) * STRIDE;
+            for x in 0..24 {
+                let bits = match x / 8 {
+                    0 | 1 => g[2 * y + x / 8],
+                    _ if row == 0 => berry_confont::ascii(b'C').unwrap()[y],
+                    _ => 0,
+                };
+                let v = if bits & (0x80 >> (x % 8)) == 0 { 0 } else { 255 };
+                let i = start + x * 4;
+                assert_eq!(&fb[i..i + 4], &fmt.pack(v, v, v).to_le_bytes());
+            }
+            assert_eq!(&fb[start + 96..start + STRIDE], &[0x55; 4]);
+        }
+    }
+}
+
+#[test]
+fn console_fallback_and_utf8_recovery() {
+    let mut fb = [0u8; 32 * 16];
+    let fmt = PixelFormat::Rgbx;
+    let fg = (255, 255, 255);
+    let bg = (0, 0, 0);
+    let mut con = console(&mut fb, 8, 16, 32, fmt).unwrap();
+    let mut stream = ConsoleText::default();
+    for bytes in ["中".as_bytes(), "🫐".as_bytes(), &[0xff]] {
+        stream.write(&mut con, bytes, fg, bg);
+        for (y, bits) in berry_confont::placeholder().iter().enumerate() {
+            for x in 0..8 {
+                assert_eq!(fb[y * 32 + x * 4] != 0, bits & (0x80 >> x) != 0);
+            }
+        }
+        con = console(&mut fb, 8, 16, 32, fmt).unwrap();
+    }
+    stream.write(&mut con, b"\xe4", fg, bg);
+    stream.write(&mut con, b"A", fg, bg);
+    let mut expected = [0u8; 32 * 16];
+    console(&mut expected, 8, 16, 32, fmt).unwrap().put_str("A", fg, bg);
+    assert_eq!(fb, expected);
+}
+
 #[test]
 fn console_renders_shared_ascii_pixels() {
     const STRIDE: usize = 8 * 4;

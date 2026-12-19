@@ -642,6 +642,7 @@ struct PendingFrame {
 /// 段③ 服务状态（全静态定容——见模块头⑧注；无堆分配、无生长面）。
 struct Srv<'a> {
     con: Fbcon<'a>,
+    console_text: guifbd::ConsoleText,
     w: usize,
     h: usize,
     stride: usize,
@@ -827,6 +828,7 @@ impl<'a> Srv<'a> {
         let band_rows = band_cache.as_ref().map_or(0, |c| c.len() / (w * BAND_SLOTS));
         let mut srv = Srv {
             con,
+            console_text: Default::default(),
             w,
             h,
             stride,
@@ -1540,14 +1542,9 @@ impl<'a> Srv<'a> {
             // 发，无风暴——put_str 上屏不再回发）。
             println!("FBSERVE ok");
         }
-        // 上屏：字节流 put_str（自维护行缓冲/换行滚动/行尾回绕在 Fbcon——
-        // '\n'→换行、col==cols 回绕、越底自动 scroll_up）。串口字节流非保证
-        // UTF-8，lossy 容错（无效序列 U+FFFD——显示面语义，串口主路不受
-        // 影响）。**恒同步直写**（A2-a 立法）：console 文本路禁入任何
-        // vsync 排队呈现路径——误读形 = 文本路 +16.67ms/队深打满/屏显冻结。
-        let s = String::from_utf8_lossy(&msg[..nb]);
+        // 消息边界可能落在 UTF-8 码点内部，解码状态随服务保留。
         if !self.gui {
-            self.con.put_str(&s, CON_FG, CON_BG);
+            self.console_text.write(&mut self.con, &msg[..nb], CON_FG, CON_BG);
             // B1-b：vgpu 帧提交钩子（v2 全帧异步——console 路 Fbcon 零脏区
             // 上报保持全帧形；ramfb 相 None 恒短路零开销）。
             if let Some(v) = self.vgpu.as_mut() {
@@ -4683,6 +4680,28 @@ pub(crate) fn main() {
     // boot info VMO（与映射幅同源构造），界内必然已映射。
     let fb: &mut [u8] =
         unsafe { core::slice::from_raw_parts_mut(FB_VA as *mut u8, stride * h) };
+    // 仅诊断镜像：在 FBW 清屏前用独立光标向实际映射写入拆包汉字。
+    #[cfg(feature = "frame-probe")]
+    if info.wants_fbw() {
+        let fg = (255, 255, 255);
+        let bg = (0, 0, 0);
+        {
+            let mut probe = guifbd::console(fb, w, h, stride, fmt).expect("console geometry");
+            assert!(probe.cols() >= 2, "CJK probe requires two columns");
+            let mut text = guifbd::ConsoleText::default();
+            for byte in "中".bytes() {
+                text.write(&mut probe, &[byte], fg, bg);
+            }
+        }
+        let glyph = confont::wide('中' as u32).expect("console CJK coverage");
+        for y in 0..16 {
+            for x in 0..16 {
+                let v = if glyph[y * 2 + x / 8] & (0x80 >> (x % 8)) != 0 { 255 } else { 0 };
+                assert_eq!(px(stride, x, y), fmt.pack(v, v, v), "CJK pixel {x},{y}");
+            }
+        }
+        println!("FB UTF8 split ok");
+    }
     let mut con = match guifbd::console(fb, w, h, stride, fmt) {
         Some(c) => c,
         None => {
