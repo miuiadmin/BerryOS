@@ -25,7 +25,7 @@ use berry_confont as confont;
 
 #[path = "efi_gop.rs"]
 mod gop;
-pub(super) use gop::Window;
+pub(crate) use gop::Window;
 
 /// Linux VT 缺省 16 色板（0x00RRGGBB，BGRX 内存序直写）。
 const PALETTE: [u32; 16] = [
@@ -76,7 +76,7 @@ static mut SCREEN: [[Cell; MAX_COLS]; MAX_ROWS] = [[[0, 0, 0]; MAX_COLS]; MAX_RO
 static mut HISTORY: [[Cell; MAX_COLS]; HIST_ROWS] = [[[0, 0, 0]; MAX_COLS]; HIST_ROWS];
 
 impl Window {
-    pub(super) fn start(self) {
+    pub(crate) fn start(self) {
         for y in 0..self.height {
             for x in 0..self.width {
                 self.pixel(x, y, 0);
@@ -375,13 +375,13 @@ fn history_line(line: usize) -> [Cell; MAX_COLS] {
     unsafe { HISTORY[idx] }
 }
 
-/// 区内上滚 n 行（cell + 像素同步；top==0 时顶行入历史）。
-fn scroll_up(window: &Window, columns: usize, top: usize, bot: usize, n: usize) {
+/// 仅整屏上滚入历史；局部滚动和删行即使从第 0 行开始也不入历史。
+fn scroll_up(window: &Window, columns: usize, top: usize, bot: usize, n: usize, history: bool) {
     let band = 16 * window.scale() as usize;
     for _ in 0..n.min(bot - top + 1) {
         // SAFETY：单执行上下文契约。
         let screen = unsafe { &mut SCREEN };
-        if top == 0 {
+        if history {
             history_push(&screen[0]);
         }
         for y in top..bot {
@@ -456,7 +456,7 @@ fn render_view(window: &Window, columns: usize, rows: usize) {
 }
 
 /// 滚回翻页（PgUp/PgDn；整页步进；入界即整屏重渲染）。
-pub(super) fn scrollback_page(up: bool) {
+pub(crate) fn scrollback_page(up: bool) {
     let Some(window) = Window::decode(BASE.load(Relaxed), GEOMETRY.load(Relaxed)) else {
         return;
     };
@@ -466,7 +466,7 @@ pub(super) fn scrollback_page(up: bool) {
 }
 
 /// 任意步进滚回（测试/内部用）。
-pub(super) fn scrollback(delta: i32) {
+pub(crate) fn scrollback(delta: i32) {
     let Some(window) = Window::decode(BASE.load(Relaxed), GEOMETRY.load(Relaxed)) else {
         return;
     };
@@ -483,7 +483,7 @@ pub(super) fn scrollback(delta: i32) {
 }
 
 /// 离开滚回视图回实时屏（任何非翻页键触发；main 读拦截面调用）。
-pub(super) fn scrollback_leave() {
+pub(crate) fn scrollback_leave() {
     let Some(window) = Window::decode(BASE.load(Relaxed), GEOMETRY.load(Relaxed)) else {
         return;
     };
@@ -713,7 +713,8 @@ fn dispatch_csi(window: &Window, columns: usize, rows: usize, fin: u8, buf: &[u8
         b'r' => {
             // DECSTBM：1 基 [顶;底]；顶<底否则全屏。归位游标（Linux 同）。
             let t = (vals[0] as usize).saturating_sub(1);
-            let b = vals.get(1).copied().unwrap_or(rows as u32).saturating_sub(1) as usize;
+            // The fixed parameter array is zero-filled, even for omitted fields.
+            let b = if vals[1] == 0 { rows - 1 } else { vals[1] as usize - 1 };
             if t < b && b < rows {
                 REGION.store(((t as u64) << 32) | b as u64, Relaxed);
             } else {
@@ -722,7 +723,7 @@ fn dispatch_csi(window: &Window, columns: usize, rows: usize, fin: u8, buf: &[u8
             WRAP_PEND.store(0, Relaxed);
             CURSOR.store(0, Relaxed);
         }
-        b'S' => scroll_up(window, columns, top, bot, p0),
+        b'S' => scroll_up(window, columns, top, bot, p0, top == 0 && bot == rows - 1),
         b'T' => scroll_down(window, columns, top, bot, p0),
         b'L' => {
             // IL：游标行起区内下移 n 行。
@@ -735,7 +736,7 @@ fn dispatch_csi(window: &Window, columns: usize, rows: usize, fin: u8, buf: &[u8
             // DL：游标行起区内上移 n 行。
             let row = cursor / columns;
             if row >= top && row <= bot {
-                scroll_up(window, columns, row, bot, p0);
+                scroll_up(window, columns, row, bot, p0, false);
             }
         }
         _ => {}
@@ -743,15 +744,15 @@ fn dispatch_csi(window: &Window, columns: usize, rows: usize, fin: u8, buf: &[u8
     redraw_cursor(window, columns);
 }
 
-/// 游标进一行（LF/IND 共用；区底区内滚，屏底全滚，ONLCR 回列 0）。
+/// 返回下一行行首；LF 和自动折行从列 0 起，IND 另加回原列。
 fn advance_line(window: &Window, columns: usize, rows: usize, cursor: usize) -> usize {
     let (top, bot) = region_of(rows);
     let row = cursor / columns;
     if row == bot {
-        scroll_up(window, columns, top, bot, 1);
+        scroll_up(window, columns, top, bot, 1, top == 0 && bot == rows - 1);
         bot * columns
     } else if row + 1 >= rows {
-        scroll_up(window, columns, 0, rows - 1, 1);
+        scroll_up(window, columns, 0, rows - 1, 1, true);
         (rows - 1) * columns
     } else {
         (row + 1) * columns
@@ -772,10 +773,13 @@ fn consume_wrap(window: &Window, columns: usize, rows: usize, cursor: usize, wid
     cursor
 }
 
-pub(super) fn put(byte: u8) {
-    let Some(window) = Window::decode(BASE.load(Relaxed), GEOMETRY.load(Relaxed)) else {
-        return;
-    };
+pub(crate) fn put(byte: u8) {
+    if let Some(window) = Window::decode(BASE.load(Relaxed), GEOMETRY.load(Relaxed)) {
+        put_in(window, byte);
+    }
+}
+
+fn put_in(window: Window, byte: u8) {
     let columns = ((window.width / window.scale() / 8) as usize).min(MAX_COLS);
     let rows = ((window.height / window.scale() / 16) as usize).min(MAX_ROWS);
     let mut cursor = CURSOR.load(Relaxed);
@@ -809,15 +813,17 @@ pub(super) fn put(byte: u8) {
                 let s = SAVED.load(Relaxed);
                 if s != usize::MAX && s < rows * columns {
                     hide_cursor(&window, columns, cursor);
+                    WRAP_PEND.store(0, Relaxed); // Same position-only restore as CSI u.
                     CURSOR.store(s, Relaxed);
                     redraw_cursor(&window, columns);
                 }
                 return;
             }
             b'D' => {
-                // IND：行进（区底滚）。
+                // IND moves vertically, unlike an ONLCR newline.
                 hide_cursor(&window, columns, cursor);
-                cursor = advance_line(&window, columns, rows, cursor);
+                WRAP_PEND.store(0, Relaxed);
+                cursor = advance_line(&window, columns, rows, cursor) + cursor % columns;
                 CURSOR.store(cursor, Relaxed);
                 redraw_cursor(&window, columns);
                 return;
@@ -826,10 +832,11 @@ pub(super) fn put(byte: u8) {
                 // RI：区顶上滚一行，否则上移。
                 let row = cursor / columns;
                 hide_cursor(&window, columns, cursor);
+                WRAP_PEND.store(0, Relaxed);
                 if row == top {
                     scroll_down(&window, columns, top, bot, 1);
-                } else {
-                    cursor = cursor.saturating_sub(columns);
+                } else if row > 0 {
+                    cursor -= columns;
                     CURSOR.store(cursor, Relaxed);
                 }
                 redraw_cursor(&window, columns);
@@ -1000,4 +1007,62 @@ pub(super) fn put(byte: u8) {
         CURSOR.store(cursor + width, Relaxed);
     }
     redraw_cursor(&window, columns);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // One writer, just like the IRQ-off console. The GOP tests only use local data.
+    #[test]
+    fn escape_motion_and_scrollback_on_padded_framebuffer() {
+        const STRIDE: usize = 648;
+        const PAD: u32 = 0xdead_beef;
+        let mut pixels = vec![PAD; STRIDE * 200];
+        let window = Window {
+            base: pixels.as_mut_ptr() as u64,
+            stride: STRIDE as u64,
+            width: 640,
+            height: 200,
+        };
+        let send = |bytes: &[u8]| {
+            for &b in bytes {
+                put_in(window, b);
+            }
+        };
+        // SAFETY: this is the only test accessing the serialized screen state.
+        let cell = |row: usize, col: usize| unsafe { SCREEN[row][col][0] };
+        send(b"\x1b[?25l\x1b[1;80HA\x1b8B"); // No saved cursor: still wrap normally.
+        assert_eq!(cell(1, 0), b'B' as u32);
+        send(b"\x1b[2;6H\x1bD!");
+        assert_eq!(cell(2, 5), b'!' as u32);
+        send(b"\x1b[3;80HX\x1bDY\x1bMZ");
+        assert_eq!(cell(3, 79), b'Y' as u32);
+        assert_eq!(cell(2, 79), b'Z' as u32);
+        send(b"\nN"); // LF still returns to column zero, without another wrap.
+        assert_eq!(cell(3, 0), b'N' as u32);
+        send(b"\x1b[4;3H\x1b7\x1b[5;80HX\x1b8R");
+        assert_eq!(cell(3, 2), b'R' as u32);
+        send("\x1b[6;79H中\x1bDW".as_bytes());
+        assert_eq!(cell(6, 79), b'W' as u32);
+
+        send(b"\x1b[1;3r\x1b[S\x1b[r\x1b[M"); // Partial SU, then DL at screen top.
+        assert_eq!(HIST_COUNT.load(Relaxed), 0);
+        send(b"\x1b[HA\x1b[3r\x1b[12;1H\n"); // Omitted bottom = last row.
+        assert_eq!(cell(0, 0), b'A' as u32);
+        assert_eq!(HIST_COUNT.load(Relaxed), 0);
+        send(b"\x1b[3;0r\x1b[1;6H\x1bMT"); // Above the margin: RI stops at row zero.
+        assert_eq!(cell(0, 5), b'T' as u32);
+        send(b"\x1b[r\x1b[12;80HX\x1bDY"); // One full scroll, not two.
+        assert_eq!(HIST_COUNT.load(Relaxed), 1);
+        assert_eq!(history_line(0)[0][0], b'A' as u32);
+        assert_eq!(cell(11, 79), b'Y' as u32);
+        for (y, bits) in confont::ascii(b'Y').unwrap().iter().enumerate() {
+            for x in 0..8 {
+                let expected = if bits & (0x80 >> x) != 0 { PALETTE[7] } else { 0 };
+                assert_eq!(pixels[(11 * 16 + y) * STRIDE + 79 * 8 + x], expected);
+            }
+        }
+        assert!(pixels.chunks_exact(STRIDE).all(|row| row[640..].iter().all(|&v| v == PAD)));
+    }
 }

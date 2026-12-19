@@ -77,6 +77,12 @@ if [[ $# == 4 ]]; then
     if [[ $1 == --sessions ]]; then
         build_kernel bsh-session input
     elif [[ $1 == --interactive ]]; then
+        # Replay terminal controls on a host buffer before the real OVMF boot.
+        rustc --edition=2021 --crate-name berry_confont --crate-type rlib \
+            user/berry-confont/src/lib.rs -o "$work/libberry_confont.rlib"
+        rustc --edition=2021 --test arch/x86_64/src/efi_window.rs \
+            --extern berry_confont="$work/libberry_confont.rlib" -o "$work/efi-window-test"
+        "$work/efi-window-test"
         build_kernel bsh-input input
     elif [[ $1 == --exec || $1 == --multiapp ]]; then
         # Manifest children: each links at its own image base (8+8i MiB) so
