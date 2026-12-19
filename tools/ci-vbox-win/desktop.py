@@ -45,7 +45,8 @@ class Desktop(verify.VBox):
     frontend = 'gui'
 
     def powershell(self, code):
-        shell = Path(self.env['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        # The plain dict copied from Windows os.environ has uppercase keys.
+        shell = Path(self.env['SYSTEMROOT']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
         proc = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command', code],
                               cwd=self.work, env=self.env, stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=115)
