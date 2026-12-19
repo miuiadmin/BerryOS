@@ -6,7 +6,7 @@ set -euo pipefail
 [[ $(uname -m) == x86_64 && $(lsb_release -rs) == 24.04 ]]
 cd "$(dirname "$0")"
 export LC_ALL=C
-uname -srml
+uname -srm
 lscpu | awk '/^(Architecture|Virtualization|Hypervisor vendor|Vendor ID):/ {print}'
 file=$(python3 -B -c 'import direct; print(direct.PACKAGE)')
 sha=$(python3 -B -c 'import direct; print(direct.SHA256)')
