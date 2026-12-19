@@ -1,0 +1,40 @@
+BerryOS $version · Mini Shell · x86_64 · $short
+
+Windows 首次启动（无需 Python）
+1. 在 Intel / AMD Windows x64 上安装 Oracle VirtualBox 7.2.24。把整个 ZIP 解压到可写的短路径，例如 C:\BerryVT。
+2. 双击 Install-Large.cmd（推荐，80 列 × 25 行），或 Install-Standard.cmd（160 列 × 50 行）。
+   这两个入口使用 IEM 软件解释执行，校验原始 VDI，克隆磁盘，再打开独立虚拟机。再次启动请用 VirtualBox 管理器。
+   遇到同名虚拟机或目录就停止，不会覆盖旧环境。不要单独移动或改写 kit 内的硬盘。
+3. 配置为 EFI64、1280×800、512 MB 内存、32 MB 显存、SATA、无网络。分辨率不足时大字版会回退到标准字号。
+   支持中文和英文显示，行内命令输入为 ASCII；这是命令行预览，不是完整图形桌面。
+
+在本机开启加速（可选，需 Python 3.9+，无需额外依赖）
+1. 双击 Check-Hardware.cmd，等待临时虚拟机验证直连 VT-x / AMD-V 和 Windows Hypervisor API。
+2. 仅通过双字号检查的后端才会生成安装器。打开新建的 Hardware-日期-时间-编号 目录，双击其中的
+   Install-Accelerated-Large.cmd 或 Install-Accelerated-Standard.cmd。两种后端均通过时优先选择直连。
+   安装后在管理器里启动带 HM 或 NEM 标记的虚拟机。二者与兼容版 IEM 互相独立。
+3. 两项都是 UNAVAILABLE 时用根目录兼容版。出现 FAIL 时查看对应报告。检测不更改 BIOS 或 Hyper-V 设置。
+4. Hardware-*\Results.zip 仅包含报告和客机截图，不上传任何数据。把它拖到 Check-Hardware.cmd 上可以离线复核；
+   离线复核不会启动 VM，也不会为另一台主机生成加速入口。
+
+体验终端
+试试 help、ls、uname、cat /etc/version，滚屏后按 Page Up / Page Down。
+输入 echo stale 不回车，按 Home 和 Ctrl+C，应保留 echo stale^C 且不执行命令。直接输入 pwd 回车，应返回 /。
+
+本次托管机验收：$guests 台成功启动的客机，$frames 项画面检查
+$rows
+以下是本次托管机未开放的能力，不计入通过项：
+$unavailable
+Linux 的硬件路径只证明 Linux 节点的实际后端。托管环境的能力和本机能力可能不同，不代表裸机性能。
+
+离线复核
+用浏览器打开 Results.html 查看原始画面，或双击 Verify-Results.cmd（需要 Python 3.9+）。
+跨平台命令：python3 -I -B Verify-Results.py
+只复核 Linux 证据：python3 -I -B audit/direct.py --kit kit --audit evidence/Ubuntu-HM
+在已安装相同 Oracle VirtualBox 版本的 Ubuntu 24.04 x86_64 上，用 Python 3.10+ 实测新副本，输出目录须不存在：
+python3 -I -B audit/direct.py --kit kit --output ../Local-HM
+
+镜像源码：$source
+验收代码：$revision
+CI 运行：$url
+这是独立验收分支的预览包，并非签名发行版。许可证位于 licenses 目录。

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'">
+<title>BerryOS · VirtualBox 跨宿主验证</title>
+<style>
+*{box-sizing:border-box}body{background:#f1f5f7;color:#172838;margin:0 auto;max-width:1100px;padding:40px 5vw;font:16px/1.6 system-ui,'Microsoft YaHei',sans-serif}
+small{color:#046761;letter-spacing:.1em;font-weight:700}h1{font-size:clamp(28px,4vw,42px);line-height:1.2;letter-spacing:-.03em;margin:10px 0}h2{font-size:21px;margin:30px 0 8px}
+p{margin:.6em 0}a{color:#075d79}strong{color:#006956}code{background:#e7eef0;padding:2px 6px;border-radius:5px;overflow-wrap:anywhere}
+section,article{background:white;border-radius:14px;padding:18px;margin:12px 0;border:1px solid #dbe4ea}section,aside{display:grid;gap:18px;grid-template-columns:repeat(2,minmax(0,1fr))}
+header,nav,footer{display:flex;align-items:center;flex-wrap:wrap;gap:7px}header{justify-content:space-between}nav{font-size:14px;margin-top:10px}nav a{background:#ebf5f8;padding:5px 10px;border-radius:6px;text-decoration:none}
+nav a:hover,nav a:focus{background:#cee8eb}aside a{background:#101e2b;color:#fff;border-radius:10px;overflow:hidden;text-decoration:none}img{display:block;width:100%}span{display:block;padding:10px 14px}footer{margin:28px 0;font-size:14px;gap:18px}.notes{white-space:pre-line;overflow-wrap:anywhere}
+@media(max-width:680px){section,aside{grid-template-columns:1fr}body{padding:24px 4vw}article{padding:12px}}
+</style>
+<small>BERRYOS　/　X86_64　/　$short</small>
+<h1>VirtualBox 跨宿主验证</h1>
+<p>本次 CI 运行中，$guests 台客机通过了 <strong>$frames 项画面检查</strong>。这些记录不代表你的电脑已启用硬件加速。</p>
+<section><div><b>直接启动</b><p>双击 <code>Install-Large.cmd</code> 使用兼容模式，无需 Python。</p></div><div><b>按本机条件启用加速</b><p>双击 <code>Check-Hardware.cmd</code> 实测。通过后在新建的 Hardware 目录里选择安装器。<a href="README.txt">详细步骤</a></p></div></section>
+<h2>同一条命令，两种字号</h2>
+<aside><a href="evidence/GUI-2025/Large/Large/edit.png"><img src="evidence/GUI-2025/Large/Large/edit.png" alt="大字版中英文控制台"><span>大字版 · 80 列 × 25 行</span></a>
+<a href="evidence/GUI-2025/Standard/Standard/edit.png"><img src="evidence/GUI-2025/Standard/Standard/edit.png" alt="标准版中英文控制台"><span>标准版 · 160 列 × 50 行</span></a></aside>
+<h2>逐项核对</h2>
+<p>点击查看原始 1280 × 800 客机画面或报告。每次运行按实际成功的引擎计数，Linux 结果与 Windows 分开记录。</p>
+$cards
+<h2>未开放的能力（不计入通过项）</h2><p class="notes">$unavailable</p>
+<footer><a href="README.txt">使用说明</a><a href="bundle.json">运行摘要</a><a href="SHA256SUMS.txt">校验清单</a><a href="$url">GitHub 运行 $run</a></footer>
+</html>

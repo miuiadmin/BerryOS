@@ -420,6 +420,9 @@ def main(factory=VBox):
     out.mkdir(mode=0o700,parents=True,exist_ok=False)
     report={'status':'FAIL','commit':plan['commit'],'backend':'VirtualBox','frontend':factory.frontend,'requested_engine':args.engine,
             'plan_sha256':args.sha256, 'requested':args.mode,'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(), 'results':[]}
+    if os.environ.get('BERRY_PROBE_ORIGIN'):
+        report['ci'] = {'run': os.environ['GITHUB_RUN_ID'], 'revision': os.environ['GITHUB_SHA'],
+                        'origin': os.environ['BERRY_PROBE_ORIGIN']}
     try:
         exe=vbox_path(args.vbox)
         for key,mode in plan['modes'].items():
