@@ -1076,6 +1076,14 @@ fn props_geom_equal(a: &Props, b: &Props) -> bool {
     }
 }
 
+/// 活输入侧表的只读借用；光标按 UTF-8 字节计，不是屏幕坐标或码点数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextInputState<'a> {
+    pub text: &'a [u8],
+    pub caret: usize,
+    pub focused: bool,
+}
+
 /// 输入内容侧表的一条：输入框的文本、光标（文本里的字节偏移，落在码点边界上）与它
 /// 自己的键序列重组态（导航键的 ESC 序列会分几帧到，各输入框各记各的）。
 #[derive(Debug, Clone, Copy)]
@@ -2802,6 +2810,26 @@ impl<const N: usize> Ui<N> {
     /// 当前焦点节点（无焦点 None）。
     pub fn focus(&self) -> Option<NodeId> {
         self.focus
+    }
+
+    /// 读取活树文本属性；非文本节点或失效节点返回 None。
+    pub fn text_content(&self, node: NodeId) -> Option<&[u8]> {
+        let idx = self.slot_of(node).ok()? as usize;
+        match self.nodes[idx].as_ref().map(|n| &n.props) {
+            Some(Props::Text(p)) => Some(p.text.as_bytes()),
+            _ => None,
+        }
+    }
+
+    /// 同一槽读取文本、光标与焦点；不物化空槽，不把静态文本冒充输入框。
+    pub fn text_input_state(&self, node: NodeId) -> Option<TextInputState<'_>> {
+        self.input_node(node).ok()?;
+        let slot = self.input_bufs[self.input_slot_of(node)?].as_ref()?;
+        Some(TextInputState {
+            text: slot.text.as_bytes(),
+            caret: slot.caret.into(),
+            focused: self.focus() == Some(node),
+        })
     }
 
     /// 读输入内容（侧表——props 只载约束）。没写过内容的输入框返回 None。

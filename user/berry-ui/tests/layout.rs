@@ -220,6 +220,24 @@ fn measure_cache_color_change_zero_remeasure() {
 }
 
 #[test]
+fn retained_text_reads_live_props_not_the_accessibility_label() {
+    use berry_ui::diagnostic::retained_text;
+    let mut ui = Ui::<16>::new(100, 200);
+    let root = ui.root();
+    let clock = ui.add(root, text(b"12:00", FontSize::S8x16)).unwrap();
+    ui.set_a11y(clock, berry_ui::ROLE_TEXT, b"clock").unwrap();
+    assert_eq!(retained_text(&ui, root), None);
+    assert_eq!(retained_text(&ui, clock), Some(&b"12:00"[..]));
+    ui.set_text(clock, b"12:01").unwrap();
+    ui.layout();
+    assert_eq!(retained_text(&ui, clock), Some(&b"12:01"[..]));
+    assert_eq!(ui.a11y_iter().next().unwrap().label.as_bytes(), b"clock");
+    ui.remove(clock).unwrap();
+    let _new = ui.add(root, text(b"12:02", FontSize::S8x16)).unwrap();
+    assert_eq!(retained_text(&ui, clock), None);
+}
+
+#[test]
 fn measure_cache_text_change_remeasures_subtree_only() {
     let mut ui = Ui::<16>::new(100, 200);
     let root = ui.root();

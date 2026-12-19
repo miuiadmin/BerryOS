@@ -12,12 +12,20 @@ pub struct Feedback {
     first_reject: Option<&'static str>,
     #[cfg(feature = "frame-probe")]
     expired_times: Option<(u64, u64)>,
+    #[cfg(feature = "frame-probe")]
+    received_at: u64,
 }
 
 impl Feedback {
     #[cfg(feature = "frame-probe")]
     pub fn last_stamp(&self) -> u64 {
         self.receiver.last_stamp()
+    }
+
+    /// Clock sample paired with the last accepted stamp, even on withdrawal.
+    #[cfg(feature = "frame-probe")]
+    pub fn received_at(&self) -> u64 {
+        self.received_at
     }
 
     #[cfg(feature = "frame-probe")]
@@ -60,7 +68,9 @@ impl Feedback {
                 } else if let Some(msg) = bytes.get(..nb) {
                     let at = now();
                     let outcome = self.receiver.try_accept(msg, at);
-                    if self.rejected == 0 && outcome == Err(Reject::Expired) {
+                    if outcome.is_ok() {
+                        self.received_at = at;
+                    } else if self.rejected == 0 && outcome == Err(Reject::Expired) {
                         // Expired implies that the receiver validated the full BFR1 packet.
                         let mut bytes = [0; 8];
                         bytes.copy_from_slice(&msg[8..]);
@@ -174,6 +184,23 @@ mod tests {
         f.applied = u32::MAX;
         f.note_floor(512, Some(0));
         assert_eq!(f.applied, u32::MAX);
+    }
+
+    #[cfg(feature = "frame-probe")]
+    #[test]
+    fn receive_time_tracks_the_accepted_packet_not_a_replay_or_withdrawal() {
+        let mut f = Feedback::default();
+        let mut queue = [packet(10), packet(20), packet(20)].into_iter();
+        let mut clock = [11, 23, 24, 25].into_iter();
+        assert_eq!(f.drain(7, |_, buf, _| {
+            buf[..LEN].copy_from_slice(&queue.next()?);
+            Some((LEN, 0))
+        }, |_| panic!(), || clock.next().unwrap()), 1);
+        assert_eq!(clock.next(), None);
+        assert_eq!((f.last_stamp(), f.received_at()), (20, 23));
+        assert_eq!(f.drain(7, |_, _, _| None, |_| panic!(), || 250_000_021), 0);
+        assert_eq!((f.last_stamp(), f.received_at()), (20, 23));
+        assert_eq!(f.counts(), (2, 1, 0));
     }
 
     #[cfg(feature = "frame-probe")]

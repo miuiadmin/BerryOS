@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 USER = ROOT / 'user'
 TARGET = 'aarch64-unknown-linux-musl'
 TX = re.compile(rb'BFR TX target=(\d+) period=(\d+) done=(\d+) misses=([1-4]) sent=1\n')
-PM = re.compile(rb'BFR PM stamp=(\d+) at=(\d+) floor=(\d+) status=0 fr=(\d+)/(\d+)/(\d+)\n')
+PM = re.compile(rb'BFR PM stamp=(\d+) at=(\d+) floor=(\d+) status=0 fr=(\d+)/(\d+)/(\d+)'
+                rb'(?: rx=(\d{1,20}))?\n')
 TTL = 250_000_000
 # The debug EFI kernel deliberately executes two fault isolation tests.
 BOOT_TESTS = (
@@ -66,7 +67,19 @@ def verify(raw):
     for (target, period, done, misses), client in zip(senders, clients, strict=True):
         require((target, done) == client[:2] and period > 0 and done - target >= 60_000_000
                 and done - target > period // 2 and misses == 1, 'unmatched or unbudgeted frame')
-    rows = [(m.start(), *map(int, m.groups())) for m in PM.finditer(data, ready, end)]
+    rows = []
+    received = {}
+    timed_rows = 0
+    for m in PM.finditer(data, ready, end):
+        rows.append((m.start(), *map(int, m.groups()[:6])))
+        # Older archives have no receiver timestamp. A withdrawal retains the
+        # original receive time, not the clock at the later policy commit.
+        if m[7] is not None:
+            timed_rows += 1
+            stamp, at, rx = int(m[1]), int(m[2]), int(m[7])
+            require(stamp <= rx <= at and rx - stamp <= TTL, 'invalid frame receive time')
+            require(received.setdefault(stamp, rx) == rx, 'inconsistent frame receive time')
+    require(timed_rows in (0, len(rows)), 'mixed frame receive timestamps')
     require(len(rows) == data[ready:end].count(b'BFR PM ') and
             all(a[2] < b[2] for a, b in zip(rows, rows[1:])), 'invalid or duplicate PM receipt')
     # A private send may wake the reader before the producer prints its trace.
@@ -78,9 +91,13 @@ def verify(raw):
             for pos2, stamp2, release, value, a, r, p in rows:
                 if (pos2 > pos and stamp2 == stamp and release > done + TTL and value == 0
                         and (a, r, p) == (accepted, rejected, applied)):
-                    return dict(target=target, period=period, done=done, misses=misses,
-                                applied_at=at, floor=floor, released_at=release,
-                                fr=[a, r, p], log_sha256=hashlib.sha256(raw).hexdigest())
+                    receipt = dict(target=target, period=period, done=done, misses=misses,
+                                   applied_at=at, floor=floor, released_at=release,
+                                   fr=[a, r, p], log_sha256=hashlib.sha256(raw).hexdigest())
+                    if stamp in received:
+                        rx = received[stamp]
+                        receipt.update(received_at=rx, receive_age_ns=rx - done, commit_lag_ns=at - rx)
+                    return receipt
 
     # Report why the captured rows failed without changing the acceptance path.
     stamps = {done: misses for _, _, done, misses in senders}
@@ -91,14 +108,19 @@ def verify(raw):
     rejected = max((row[5] for row in matched), default=0)
     detail = ''
     rejection = re.search(rb'BFR REJECT first=(handles|oversize|malformed|replay|future|expired)'
-                          rb'(?: stamp=(\d{1,20}) at=(\d{1,20}))?\n', data[ready:end])
+                          rb'(?: stamp=(\d{1,20}) at=(\d{1,20})(?: sample=(\d{1,20}))?)?\n', data[ready:end])
     if rejection:
-        reason, stamp, at = rejection.groups()
+        reason, stamp, at, sample = rejection.groups()
         detail = f' first_reject={reason.decode()}'
         if reason == b'expired' and stamp is not None and int(stamp) in stamps:
             age = int(at) - int(stamp)
             if age > TTL:
                 detail += f' stamp={int(stamp)} age_ns={age} over_ttl_ns={age - TTL}'
+                # The existing util sample precedes drain. Only split the age
+                # if the sample lies inside this frame's measured interval.
+                if sample is not None and int(stamp) <= int(sample) <= int(at):
+                    detail += (f' to_sample_ns={int(sample) - int(stamp)}'
+                               f' sample_to_rx_ns={int(at) - int(sample)}')
     raise ValueError('no correlated successful boost and expired withdrawal: '
                      f'sends={len(senders)} pm={len(rows)} matched={len(matched)} '
                      f'timely={len(timely)} boosts={len(boosts)} max_rejected={rejected}{detail}')
@@ -115,6 +137,19 @@ def self_test():
             b'BFR CLIENT target=500000000 done=560000000 token=2\n'
             b'BFR CLIENT target=900000000 done=960000000 token=3\nBFR workload complete\n')
     require(verify(good.replace(b'\n', b'\r\n'))['floor'] == 128, 'valid receipt rejected')
+    timed = good.replace(b'fr=1/0/1', b'fr=1/0/1 rx=175000000')
+    receipt = verify(timed)
+    require((receipt['receive_age_ns'], receipt['commit_lag_ns']) == (15_000_000, 5_000_000),
+            'wrong receive/commit split')
+    require('received_at' not in verify(good), 'legacy receipt changed')
+    edge = timed.replace(b'rx=175000000', b'rx=410000000').replace(b'at=180000000', b'at=410000000')
+    require(verify(edge)['receive_age_ns'] == TTL, 'exact TTL must remain valid')
+    for rx in (b'159999999', b'180000001', b'175000001'):
+        try:
+            verify(timed.replace(b'rx=175000000', b'rx=' + rx, 1))
+        except ValueError:
+            continue
+        raise AssertionError(rx)
     for old, new in [(b'brk recovered', b'brk failed'), (b'user_rogue_ptr', b'guifbd'),
                      (b'FBW ok', b'FBW ok\n=== EXCEPTION'), (b'FBW ok', b'FBW ok\nKERNEL PANIC'),
                      (b'BerryOS boot ', b'BerryOS boot x\nBerryOS boot '), (b'BFR link ready', b''),
@@ -144,8 +179,11 @@ def self_test():
     for sample, expected in [
         (rejected_before_tx(b'BFR REJECT first=expired stamp=160000000 at=410000001'),
          'first_reject=expired stamp=160000000 age_ns=250000001 over_ttl_ns=1'),
+        (rejected_before_tx(b'BFR REJECT first=expired stamp=160000000 at=410000001 sample=400000000'),
+         'to_sample_ns=240000000 sample_to_rx_ns=10000001'),
         (rejected_before_tx(b'BFR REJECT first=expired'), 'first_reject=expired'),
         (rejected_before_tx(b'BFR REJECT first=replay'), 'first_reject=replay'),
+        (timed.replace(b' rx=175000000', b'', 1), 'mixed frame receive timestamps'),
         (no_pm, 'sends=3 pm=0 matched=0 timely=0 boosts=0 max_rejected=0'),
         (good.replace(b'fr=1/0/1', b'fr=1/2/1'), 'timely=1 boosts=0 max_rejected=2'),
         (good.replace(b'at=180000000', b'at=410000001').replace(
@@ -159,7 +197,7 @@ def self_test():
         else:
             raise AssertionError(expected)
     test_cleanup()
-    print('frame-link verifier: positive, 23 negative fixtures, 7 diagnostic checks and cleanup passed')
+    print('frame-link verifier: positive, 26 negative fixtures, 9 diagnostic checks and cleanup passed')
 
 
 def digest(path):
@@ -235,6 +273,11 @@ def build(tmp):
     base = ROOT / 'rootfs.cpio'
     expected = {}
     flags = f'-C linker={ROOT}/tools/berry-ld -C linker-flavor=ld.lld -C link-arg=-zmax-page-size=4096'
+    # The regular host suite omits the probe-only receive timestamps. Reuse the
+    # disposable target that is removed before starting QEMU.
+    checked(['cargo', 'test', '--locked', '--lib', '--target', host, '--features', 'frame-probe',
+             '--manifest-path', 'bins/berry-power/Cargo.toml', 'feedback::tests'], cwd=USER,
+            env=dict(os.environ, CARGO_TARGET_DIR=str(tmp/'target')))
     for name in ('guifbd', 'berry-power', 'gfxdemo'):
         checked(['cargo', 'build', '--locked', '--release', '--target', TARGET, '--features', 'frame-probe',
                 '--manifest-path', f'bins/{name}/Cargo.toml'], cwd=USER,
@@ -306,6 +349,7 @@ def run(out):
                 time.sleep(0.5)
         raw = log.read_bytes()
         facts['receipt'] = verify(raw)
+        require('received_at' in facts['receipt'], 'missing frame receive timestamp')
         verify_archive(raw, facts, facts['commit'])
         (out/'receipt.json').write_text(json.dumps(facts, sort_keys=True, indent=2)+'\n')
         print(json.dumps(facts, sort_keys=True))

@@ -174,6 +174,8 @@ pub struct AppRow {
 
 /// 应用列表页句柄。
 pub struct AppPage {
+    /// 应用列表真实输入格；随整页摘除，禁止缓存旧代句柄。
+    pub search: NodeId,
     /// 页根（Stack——desktop.sys 持有以整树摘除）。
     pub node: NodeId,
     /// List 容器（a11y ROLE_LIST 锚）。
@@ -227,7 +229,7 @@ pub fn build_apps(
             }),
         },
     )?;
-    ui.add(
+    let search = ui.add(
         search_row,
         ViewSpec {
             kind: ViewKind::Input,
@@ -343,7 +345,7 @@ pub fn build_apps(
         let text = ui.add(padding, text_spec(b"", PAGE_BG, body)?)?;
         *r = AppRow { card, row, pad: padding, text, app: None };
     }
-    let mut page = AppPage { node: page, list, words, rows, rows_n };
+    let mut page = AppPage { node: page, search, list, words, rows, rows_n };
     apply_filter(ui, &mut page, filter)?;
     Ok(page)
 }
@@ -394,6 +396,41 @@ pub fn apply_filter(ui: &mut UiMain, page: &mut AppPage, filter: u8) -> Result<(
     Ok(())
 }
 
+/// 输入搜索词驱动应用列表：按注册表 id/label 的 ASCII 子串匹配，空词恢复当前固定过滤档。
+/// 只改既有行槽位，不重建 UI 树；尾部清空，保持节点身份与焦点稳定。
+pub fn apply_search(ui: &mut UiMain, page: &mut AppPage, term: &[u8], filter: u8) -> Result<(), UiError> {
+    if term.is_empty() {
+        return apply_filter(ui, page, filter);
+    }
+    let reg = icons::registry();
+    let mut pick = 0usize;
+    for r in page.rows.iter_mut().take(page.rows_n) {
+        let mut found = None;
+        while pick < reg.len() {
+            let e = &reg[pick];
+            let id = e.id_bytes();
+            let label = e.label_bytes();
+            if ascii_contains_ci(id, term) || ascii_contains_ci(label, term) {
+                found = Some(pick);
+                pick += 1;
+                break;
+            }
+            pick += 1;
+        }
+        let (app, label): (Option<usize>, &[u8]) = match found {
+            Some(k) => (Some(k), reg[k].label_bytes()),
+            None => (None, b""),
+        };
+        r.app = app;
+        ui.set_text(r.text, label)?;
+    }
+    Ok(())
+}
+
+fn ascii_contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() { return true; }
+    haystack.windows(needle.len()).any(|w| w.iter().zip(needle).all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase()))
+}
 /// 过滤词切换（frameloop 消费面）：换选视觉 + 重装行（a11y/press 由
 /// 调用方 rehang）。
 pub fn set_filter(
@@ -753,6 +790,13 @@ mod tests {
     use super::*;
 
     /// 首字母四分桶完备且互斥（ASCII 大写域全覆盖、小写/数字落 ALL）。
+    #[test]
+    fn search_term_matches_ascii_id_or_label_case_insensitively() {
+        assert!(ascii_contains_ci(b"CONTACTS", b"cont"));
+        assert!(ascii_contains_ci(b"Contacts", b"TACT"));
+        assert!(!ascii_contains_ci(b"CONTACTS", b"xyz"));
+        assert!(ascii_contains_ci(b"anything", b""));
+    }
     #[test]
     fn filter_buckets_partition_ascii() {
         assert!(filter_matches(0, b'Z')); // ALL

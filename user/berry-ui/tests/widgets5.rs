@@ -94,6 +94,30 @@ fn input_scene() -> (Ui<64>, berry_ui::NodeId) {
 // ---------- ① Input 布局 + 无焦/置焦渲染 ----------
 
 #[test]
+fn live_text_input_state_tracks_byte_caret_focus_and_removal() {
+    let (mut ui, inp) = input_scene();
+    let root = ui.root();
+    assert!(ui.text_input_state(root).is_none());
+    assert!(ui.text_input_state(inp).is_none());
+    ui.set_input_text(inp, b"").unwrap();
+    assert_eq!(ui.text_input_state(inp).unwrap().text, b"");
+    ui.set_focus(Some(inp)).unwrap();
+    let text = "应用A".as_bytes();
+    ui.set_input_text(inp, text).unwrap();
+    let actual = ui.text_input_state(inp).unwrap();
+    assert_eq!((actual.text, actual.caret, actual.focused), (text, text.len(), true));
+    assert!(ui.text_content(inp).is_none()); // 输入态不在静态 Props::Text 里。
+    assert!(ui.set_input_text(inp, &[b'a'; 17]).is_err());
+    assert_eq!(ui.text_input_state(inp).unwrap().text, text);
+    ui.set_input_caret(inp, 5).unwrap();
+    assert_eq!(ui.text_input_state(inp).unwrap().caret, 3);
+    ui.set_focus(None).unwrap();
+    assert!(!ui.text_input_state(inp).unwrap().focused);
+    ui.remove(inp).unwrap();
+    assert!(ui.text_input_state(inp).is_none());
+}
+
+#[test]
 fn input_focus_ring_placeholder_and_caret() {
     let (mut ui, inp) = input_scene();
     assert_eq!(ui.bounds(inp).unwrap(), berry_ui::damage::RectI::new(0, 0, 200, 48));
