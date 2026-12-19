@@ -904,12 +904,12 @@ fn tree_query_cmd(rounds: u32, capacity: usize) {
     if berry_sys::berry_vmo_create(tq::MAX_BYTES as u64, 0, &mut vmo) != 0 || vmo == 0 { eprintln!("berryctl: tree-query: vmo create"); exit(1); }
     let _ = berry_sys::berry_vmo_commit(vmo, 0, tq::MAX_BYTES as u64);
     for seq in 1..=rounds.max(1) {
-        let req=tq::Request{seq,capacity:cap}.encode().unwrap(); let mut hs=[vmo];
+        let req=tq::Request{seq,capacity:cap as u32}.encode().unwrap(); let mut hs=[vmo];
         if berry_channel_send(ch,req.as_ptr(),req.len(),hs.as_mut_ptr(),1)!=0 { eprintln!("berryctl: tree-query: send"); exit(1); }
         let mut rep=[0u8;tq::REPLY_LEN]; let mut n=rep.len(); let mut rh=[0 as Handle;4]; let mut nh=rh.len();
         loop { let r=berry_channel_recv(ch,rep.as_mut_ptr(),&mut n,rh.as_mut_ptr(),&mut nh); if r==0{break;} if r!=BERRY_ERR_AGAIN{eprintln!("berryctl: tree-query recv={r}");exit(1);} let mut obs=0; if berry_object_wait_one(ch,SIGNAL_READABLE,now()+RPC_CAP_NS,&mut obs)!=0{eprintln!("berryctl: tree-query timeout");exit(1);} }
         for h in rh.iter().take(nh){let _=berry_handle_close(*h);}
-        match tq::parse_reply(tq::Request{seq,capacity:cap},&rep[..n]) { Some(tq::Reply::Snapshot{frame_seq,tree_seq,bytes})=>println!("eco: tq seq={seq} tree={tree_seq} frame={frame_seq} entries={}",bytes/tq::RECORD_LEN), Some(tq::Reply::TooSmall{required})=>println!("eco: tq seq={seq} small required={required} unchanged"), _=>{eprintln!("berryctl: tree-query bad reply");exit(1);} }
+        match tq::parse_reply(tq::Request{seq,capacity:cap as u32},&rep[..n]) { Some(tq::Reply::Snapshot{frame_seq,tree_seq,bytes})=>println!("eco: tq seq={seq} tree={tree_seq} frame={frame_seq} entries={}",bytes/tq::RECORD_LEN), Some(tq::Reply::TooSmall{required})=>println!("eco: tq seq={seq} small required={required} unchanged"), _=>{eprintln!("berryctl: tree-query bad reply");exit(1);} }
     }
     let _=berry_handle_close(vmo); println!("berryctl: tree-query done");
 }
