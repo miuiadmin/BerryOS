@@ -604,6 +604,35 @@ mod tests {
     }
 
     #[test]
+    fn focus_not_focusable_round_trips_only_on_a_matching_focus_reply() {
+        let req = Focus { seq: 8, node_id: 42 };
+        let reply = req.reply(ActionStatus::NotFocusable);
+        assert_eq!(reply[8], 6);
+        assert_eq!(req.parse_reply(&reply), Some(ActionStatus::NotFocusable));
+        assert_eq!(req.parse_reply(&req.reply(ActionStatus::Ok)), Some(ActionStatus::Ok));
+
+        let activate = Activate { seq: req.seq, node_id: req.node_id };
+        assert_eq!(activate.parse_reply(&reply), None);
+        let other = activate.reply(ActionStatus::NotFocusable);
+        assert_eq!(activate.parse_reply(&other), None);
+        assert_eq!(req.parse_reply(&other), None);
+        assert_eq!(Focus { seq: 9, ..req }.parse_reply(&reply), None);
+        for n in 0..REPLY_LEN {
+            assert_eq!(req.parse_reply(&reply[..n]), None);
+        }
+        for i in 9..REPLY_LEN {
+            let mut bad = reply;
+            bad[i] = 1;
+            assert_eq!(req.parse_reply(&bad), None);
+        }
+        for code in 7..=u8::MAX {
+            let mut bad = reply;
+            bad[8] = code;
+            assert_eq!(req.parse_reply(&bad), None);
+        }
+    }
+
+    #[test]
     fn zero_capacity_probe_and_maximum_snapshot() {
         let mut s = Session::default();
         let mut dst = [0xa5; MAX_BYTES];
@@ -661,5 +690,20 @@ impl Focus {
     pub fn encode(self) -> Option<[u8; REQUEST_LEN]> { if !self.valid(){return None} let mut o=[0;REQUEST_LEN];o[..4].copy_from_slice(&FOCUS_TAG);o[4..8].copy_from_slice(&self.seq.to_le_bytes());o[8..12].copy_from_slice(&self.node_id.to_le_bytes());Some(o) }
     pub fn parse(raw:&[u8])->Option<Self>{if raw.len()!=REQUEST_LEN||raw[..4]!=FOCUS_TAG{return None} let r=Self{seq:u32::from_le_bytes(raw[4..8].try_into().ok()?),node_id:u32::from_le_bytes(raw[8..12].try_into().ok()?)};r.valid().then_some(r)}
     pub fn reply(self,status:ActionStatus)->[u8;REPLY_LEN]{let mut o=[0;REPLY_LEN];o[..4].copy_from_slice(&FOCUS_TAG);o[4..8].copy_from_slice(&self.seq.to_le_bytes());o[8]=status as u8;o}
-    pub fn parse_reply(self,raw:&[u8])->Option<ActionStatus>{if !self.valid()||raw.len()!=REPLY_LEN||raw[..4]!=FOCUS_TAG||raw[4..8]!=self.seq.to_le_bytes()||raw[9..].iter().any(|&b|b!=0){return None}ActionStatus::from_wire(raw[8])}
+
+    pub fn parse_reply(self, raw: &[u8]) -> Option<ActionStatus> {
+        if !self.valid()
+            || raw.len() != REPLY_LEN
+            || raw[..4] != FOCUS_TAG
+            || raw[4..8] != self.seq.to_le_bytes()
+            || raw[9..].iter().any(|&b| b != 0)
+        {
+            return None;
+        }
+        // NotFocusable is specific to TF. Do not extend Activate's status set.
+        match raw[8] {
+            6 => Some(ActionStatus::NotFocusable),
+            value => ActionStatus::from_wire(value),
+        }
+    }
 }
