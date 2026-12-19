@@ -56,7 +56,7 @@ jobs:
           retention-days: 3
 
   windows:
-    name: VirtualBox on Windows x64
+    name: Windows x64 VirtualBox (IEM interpreter)
     needs: images
     runs-on: windows-2025
     timeout-minutes: 20
@@ -111,12 +111,12 @@ jobs:
           $vbox = "$env:ProgramFiles\Oracle\VirtualBox\VBoxManage.exe"
           & $vbox --version
           if ($LASTEXITCODE) { throw 'VBoxManage did not start' }
-      - name: Boot fresh SATA guests and check 12 RGB screens
+      - name: Boot with VirtualBox interpreter and check 12 RGB screens
         shell: pwsh
         run: |
           $failed = @()
           foreach ($mode in 'Large','Standard') {
-            python -I -B -u tools/ci-vbox-win/verify.py --kit kit --sha256 $env:PLAN_SHA256 --mode $mode --output "evidence/$mode"
+            python -I -B -u tools/ci-vbox-win/verify.py --kit kit --sha256 $env:PLAN_SHA256 --engine interpreter --mode $mode --output "evidence/$mode"
             if ($LASTEXITCODE -ne 0) { $failed += $mode }
           }
           if ($failed.Count) { throw "VirtualBox verification failed: $failed" }

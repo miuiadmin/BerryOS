@@ -156,7 +156,8 @@ def vbox_path(explicit):
 
 
 class VBox:
-    def __init__(self, exe, work):
+    def __init__(self, exe, work, engine):
+        self.engine = engine
         self.exe, self.work = exe, work.resolve()
         self.uid = str(uuid.uuid4())
         self.name = 'BerryVT-' + self.uid[:12]
@@ -192,6 +193,8 @@ class VBox:
         self.vm('modifyvm','--memory','512','--cpus','1','--firmware','efi64','--ioapic','on',
                 '--graphicscontroller','vboxsvga','--vram','32','--nic1','none','--uart1','off',
                 '--boot1','disk','--boot2','none','--boot3','none','--boot4','none')
+        if self.engine != 'default':
+            self.vm('modifyvm', '--vm-execution-engine', self.engine)
         self.vm('setextradata','VBoxInternal2/EfiGraphicsResolution','1280x800')
         self.vm('storagectl','--name','SATA','--add','sata','--controller','IntelAhci')
         disk = self.work / self.name / 'test.vdi'
@@ -219,8 +222,17 @@ class VBox:
             if time.monotonic() > deadline:
                 raise RuntimeError('Guest not stopped; temporary VM retained for inspection.')
             time.sleep(.5)
-        self.vm('unregistervm','--delete')
-        self.created = False
+        # VBoxHeadless can hold a session lock briefly after poweroff/start failure.
+        while True:
+            try:
+                self.vm('unregistervm','--delete')
+                self.created = False
+                return
+            except RuntimeError as exc:
+                if ('locked' not in str(exc).lower() or time.monotonic() >= deadline
+                        or self.state() not in ('poweroff','aborted')):
+                    raise
+                time.sleep(.6)
 
 
 def capture(box, stage, path, timeout):
@@ -251,10 +263,13 @@ def exercise(box, root, mode, entry, kit):
             if stage['keys']:
                 box.send(stage['keys'])
             dest = root / (stage['name']+'.png')
-            item['rgb_sha256'] = capture(box,stage,dest,120 if stage['name']=='boot' else 20)
+            item['rgb_sha256'] = capture(box,stage,dest,180 if stage['name']=='boot' else 30)
             item['png_sha256'] = digest(dest)
             item['status']='PASS'
             print(entry['variant'], stage['name'], 'PASS', flush=True)
+    except Exception as exc:
+        entry['guest_error'] = str(exc)
+        raise
     finally:
         try:
             # Preserve hypervisor diagnostics before the isolated machine is removed.
@@ -262,12 +277,16 @@ def exercise(box, root, mode, entry, kit):
             if log.is_file():
                 lines = log.read_text(errors='replace').splitlines()
                 entry['hypervisor'] = [line[:256] for line in lines if any(
-                    tag in line for tag in ('VERR_', 'HM:', 'NEM:', 'IEM:', 'Guru Meditation'))][:60]
+                    tag in line for tag in ('VERR_', 'HM:', 'NEM:', 'IEM:', 'Guru Meditation', 'Execution engine', 'EM:'))][-45:]
         except OSError:
             pass
         try:
             box.close()
             entry['cleanup'] = 'OK'
+        except Exception as exc:
+            entry['cleanup_error'] = str(exc)
+            if 'guest_error' not in entry:
+                raise
         finally:
             entry['source_unchanged'] = digest(source) == mode['sha256']
     if not entry['source_unchanged']:
@@ -307,13 +326,15 @@ def main():
     cli.add_argument('--output', type=Path)
     cli.add_argument('--audit', type=Path, help='recheck pixels in a result directory, no VM')
     cli.add_argument('--mode',choices=['Large','Standard','Both'],default='Both')
+    cli.add_argument('--engine',choices=['default','interpreter','recompiler'],default='default')
     cli.add_argument('--vbox',help='absolute path to VBoxManage')
     args=cli.parse_args()
     kit = args.kit.resolve()
     plan = load_plan(kit, args.sha256)
     if args.audit:
         result = json.loads((args.audit/'report.json').read_bytes())
-        if result['requested'] != args.mode or result['plan_sha256'] != args.sha256:
+        if (result['requested'] != args.mode or result['plan_sha256'] != args.sha256
+                or result['requested_engine'] != args.engine):
             raise ValueError('Wrong audit variant or input manifest')
         for variant, entry in plan['modes'].items():
             if args.mode in ('Both', variant):
@@ -324,7 +345,7 @@ def main():
         cli.error('--output is required when booting')
     out = args.output.resolve()
     out.mkdir(mode=0o700,parents=True,exist_ok=False)
-    report={'status':'FAIL','commit':plan['commit'],'backend':'VirtualBox',
+    report={'status':'FAIL','commit':plan['commit'],'backend':'VirtualBox','requested_engine':args.engine,
             'plan_sha256':args.sha256, 'requested':args.mode,'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(), 'results':[]}
     try:
         exe=vbox_path(args.vbox)
@@ -335,7 +356,7 @@ def main():
             path.mkdir()
             entry={'variant':key,'status':'FAIL','checks':[], 'vdi_sha256':mode['sha256'], 'grid':mode['grid']}
             report['results'].append(entry)
-            box=VBox(exe,out.parent / ('vm-'+key+'-'+uuid.uuid4().hex[:6]))
+            box=VBox(exe,out.parent / ('vm-'+key+'-'+uuid.uuid4().hex[:6]),args.engine)
             entry['machine']=box.uid
             report['version']=box.run('--version')
             exercise(box,path,mode,entry,kit)
