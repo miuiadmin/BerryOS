@@ -8,12 +8,19 @@ pub struct Feedback {
     accepted: u32,
     rejected: u32,
     applied: u32,
+    #[cfg(feature = "frame-probe")]
+    first_reject: Option<&'static str>,
 }
 
 impl Feedback {
     #[cfg(feature = "frame-probe")]
     pub fn last_stamp(&self) -> u64 {
         self.receiver.last_stamp()
+    }
+
+    #[cfg(feature = "frame-probe")]
+    pub fn take_first_reject(&mut self) -> Option<&'static str> {
+        self.first_reject.take()
     }
 
     pub fn drain(
@@ -35,11 +42,29 @@ impl Feedback {
             for &h in handles.iter().take(nh) {
                 close(h);
             }
-            if nh == 0
-                && bytes
-                    .get(..nb)
-                    .is_some_and(|msg| self.receiver.accept(msg, now()))
-            {
+            #[cfg(not(feature = "frame-probe"))]
+            let accepted = nh == 0 && bytes.get(..nb).is_some_and(|msg| self.receiver.accept(msg, now()));
+            #[cfg(feature = "frame-probe")]
+            let accepted = {
+                use berry_pwproto::frame::Reject;
+                let result = if nh != 0 {
+                    Err("handles")
+                } else if let Some(msg) = bytes.get(..nb) {
+                    self.receiver.try_accept(msg, now()).map_err(|why| match why {
+                        Reject::Malformed => "malformed",
+                        Reject::Replay => "replay",
+                        Reject::Future => "future",
+                        Reject::Expired => "expired",
+                    })
+                } else {
+                    Err("oversize")
+                };
+                if self.rejected == 0 {
+                    self.first_reject = result.err();
+                }
+                result.is_ok()
+            };
+            if accepted {
                 self.accepted = self.accepted.saturating_add(1);
             } else {
                 self.rejected = self.rejected.saturating_add(1);
@@ -133,5 +158,26 @@ mod tests {
         f.applied = u32::MAX;
         f.note_floor(512, Some(0));
         assert_eq!(f.applied, u32::MAX);
+    }
+
+    #[cfg(feature = "frame-probe")]
+    #[test]
+    fn first_rejection_is_reported_once_without_extra_clock_reads() {
+        let mut f = Feedback::default();
+        let mut ticks = 0;
+        for expected in [Some("expired"), None] {
+            let mut queue = [packet(10), packet(20)].into_iter();
+            f.drain(7, |_, buf, _| {
+                buf[..LEN].copy_from_slice(&queue.next()?);
+                Some((LEN, 0))
+            }, |_| panic!(), || {
+                ticks += 1;
+                250_000_011
+            });
+            assert_eq!(f.take_first_reject(), expected);
+            assert_eq!(f.take_first_reject(), None);
+        }
+        assert_eq!(ticks, 6);
+        assert_eq!(f.counts(), (1, 3, 0));
     }
 }
