@@ -883,6 +883,10 @@ impl LoopHost {
             let Some(page) = self.desktop.sys.apps.as_ref() else { return S::NotEditable; };
             // 输入侧表一次提交：上限与槽位检查先于写入，光标由 UI 落在末尾。
             if ui.set_input_text(page.search, text).is_err() { return S::NotEditable; }
+            if syspages::apply_search(ui, &mut self.desktop.sys.apps.as_mut().unwrap(), text, self.desktop.sys.filter).is_err() {
+                return S::NotEditable;
+            }
+            if desktop::rehang_view(ui, &mut self.desktop).is_err() { return S::NotEditable; }
             self.wake_unless_fg(ui, now);
             return S::Ok;
         }

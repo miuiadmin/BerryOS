@@ -2613,6 +2613,8 @@ test-host: check-contributor-links
     python3 tools/test-bui-load-swap.py
     python3 tools/test-bui-runtime-swap.py --self-test
     python3 tools/test-bui-runtime-swap.py
+    python3 tools/test-search-filter.py --self-test
+    python3 tools/test-search-filter.py
     # 轮 07 稳态真接线（2026-12-19）：smoke-desktop-steady 本机 TCG 环境阻断
     # （fresh-vars 时序漂移——rt 靴同形复现）——CI 判据面；host 契约在位。
     # 轮 08 受控重启真接线（2026-12-19）：smoke-svcctl-reload 同靴形同纪律
