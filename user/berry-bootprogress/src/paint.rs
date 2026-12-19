@@ -142,13 +142,22 @@ pub fn cap_inset(h: usize, row: usize) -> usize {
     if h == 0 || row >= h {
         return h;
     }
-    let v = (2 * row + 1) as i64 - h as i64;
-    let n = (h as i64) * (h as i64) - v * v;
-    if n <= 0 {
-        return h;
-    }
-    let s = (n as usize).isqrt();
-    if h >= 1 + s { (h - s) / 2 } else { 0 }
+    // Distance from the midline in half-pixels: |2*row + 1 - h|.
+    // Both operands fit because row < h, even at usize::MAX.
+    row_inset(h, row.abs_diff(h - 1 - row))
+}
+
+// Caller guarantees distance < diameter. Keep the usual small geometry
+// on the native-width path, widening only when the square would overflow.
+fn row_inset(diameter: usize, distance: usize) -> usize {
+    let span = if let Some(square) = diameter.checked_mul(diameter) {
+        (square - distance * distance).isqrt()
+    } else {
+        let d = diameter as u128;
+        let v = distance as u128;
+        (d * d - v * v).isqrt() as usize
+    };
+    (diameter - span) / 2
 }
 
 /// 填充形（宽 `w`、高 `h`，`h` 为条高）在 `row` 行相对左端的覆盖区间 `[a, w − a)`。
@@ -158,19 +167,13 @@ pub fn fill_row_span(h: usize, w: usize, row: usize) -> Option<(usize, usize)> {
     if w == 0 || h == 0 || row >= h {
         return None;
     }
-    if w >= h {
-        let a = cap_inset(h, row);
-        Some((a, w - a))
-    } else {
-        let v = (2 * row + 1) as i64 - h as i64;
-        let n = (w as i64) * (w as i64) - v * v;
-        if n <= 0 {
-            return None;
-        }
-        let s = (n as usize).isqrt();
-        let a = if w >= 1 + s { (w - s) / 2 } else { 0 };
-        Some((a, w - a))
+    let diameter = w.min(h);
+    let distance = row.abs_diff(h - 1 - row);
+    if distance >= diameter {
+        return None;
     }
+    let a = row_inset(diameter, distance);
+    Some((a, w - a))
 }
 
 /// 整颗填充形（胶囊或圆），左上 `(x, y)`。
@@ -1321,3 +1324,28 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod large_circle_tests {
+    use super::{cap_inset, fill_row_span};
+
+    #[test]
+    fn extreme_diameters_preserve_symmetry_and_center() {
+        let h = usize::MAX;
+        let mid = h / 2;
+        assert_eq!(cap_inset(h, mid), 0);
+        assert_eq!(fill_row_span(h, h, mid), Some((0, h)));
+        assert_eq!(fill_row_span(h, 3, mid), Some((0, 3)));
+        assert_eq!(fill_row_span(h, 3, mid + 2), None);
+        assert_eq!(fill_row_span(h, 3, h - 1), None);
+        assert_eq!(cap_inset(h, h), h);
+        for diameter in [1usize << (usize::BITS / 2), h - 1, h] {
+            let top = cap_inset(diameter, 0);
+            // d² - (d - 1)² = 2d - 1.
+            let chord = (2 * diameter as u128 - 1).isqrt() as usize;
+            assert_eq!(top, (diameter - chord) / 2);
+            assert_eq!(cap_inset(diameter, diameter - 1), top);
+            assert_eq!(fill_row_span(diameter, h, 0), Some((top, h - top)));
+        }
+    }
+}
