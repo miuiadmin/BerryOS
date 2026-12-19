@@ -26,15 +26,8 @@ name = "berry-cbox"
 version = "0.1.0"
 
 [[package]]
-name = "berry-confont"
-version = "0.1.0"
-
-[[package]]
 name = "berry-fbcon"
 version = "0.2.0"
-dependencies = [
- "berry-confont",
-]
 
 [[package]]
 name = "berry-fsclient"

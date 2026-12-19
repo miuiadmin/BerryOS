@@ -1213,28 +1213,17 @@ fn frame_pair() -> Option<(Handle, Handle)> {
     Some((tx, reader))
 }
 
-fn frame_handoff(source: &mut Handle, channel: Handle) -> bool {
-    if *source == 0 {
+fn frame_handoff(source: Handle, channel: Handle) -> bool {
+    if source == 0 { return false; }
+    let mut writer = 0;
+    if berry_handle_duplicate(source, RIGHT_SEND | RIGHT_TRANSFER, &mut writer) != 0 {
         return false;
     }
-    let mut writer = 0;
-    if berry_handle_duplicate(*source, RIGHT_SEND | RIGHT_TRANSFER, &mut writer) == 0 {
-        if berry_channel_send(channel, b"f".as_ptr(), 1, &writer, 1) == 0 {
-            return true;
-        }
+    if berry_channel_send(channel, b"f".as_ptr(), 1, &writer, 1) != 0 {
         close_frame(writer);
         return false;
     }
-    // Some channel-pair endpoints carry SEND|TRANSFER but not DUPLICATE.
-    // Transfer the original endpoint in that case; the caller clears its
-    // source slot after a successful send. Without this fallback guifbd
-    // waits forever in wm_await and the frame probe never reaches BFR link ready.
-    writer = *source;
-    if berry_channel_send(channel, b"f".as_ptr(), 1, &writer, 1) == 0 {
-        *source = 0;
-        return true;
-    }
-    false
+    true
 }
 
 /// guifbd 监督子柄（B1）：guifbd spawn Ok 留存（boot arm 落值），稳态 loop
@@ -1859,11 +1848,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                     // （缺省安全）；单行诊断非标记。
                     eco_skip(b"fb handoff");
                 } else {
-                    if !frame_handoff(&mut frame_source, fbx_a) {
-                        eco_skip(b"frame handoff");
-                    } else {
-                        eco_note(console, b"frame handoff");
-                    }
+                    frame_handoff(frame_source, fbx_a);
                 }
                 FRAME_SOURCE.store(core::mem::take(&mut frame_source), Ordering::Relaxed);
                 // wm 订阅私有通道刀：交接对写端升格函数域落值（下方 wmd arm
@@ -11508,7 +11493,6 @@ fn guifbd_supervise(console: Handle) {
 }
 
 fn guifbd_respawn(console: Handle, source: Handle, defer: Option<&mut Handle>) {
-    let mut source = source;
     // 门 = cpio guifbd 在席（镜像被裁剪角：loud 即止——「没重启」与「重启
     // 过」两态分串，wmd noimg 同款）。
     let (data_off, data_len) = match cpio_find(H_ROOTFS, b"bin/guifbd") {
@@ -11613,8 +11597,7 @@ fn guifbd_respawn(console: Handle, source: Handle, defer: Option<&mut Handle>) {
             let tag = if ok { b"w" } else { b"n" };
             let sent = berry_channel_send(fx_a, tag.as_ptr(), 1, core::ptr::null(), 0) == 0;
             if !sent { eco_line(console, b"guifbd handoff"); }
-            let frame_sent = sent && frame_handoff(&mut source, fx_a);
-            if !frame_sent { eco_line(console, b"frame handoff"); }
+            let frame_sent = sent && frame_handoff(source, fx_a);
             // SAFETY: 同上单线程独占。
             unsafe { GUIFBD_CHILD = Some(child); }
             // wm 表跟随面重订阅（WMD_CLI_DUP==0 静默跳过——头注；'m' 为

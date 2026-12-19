@@ -59,6 +59,31 @@ use berry_fbcon::render::PixelFormat;
 use berry_guiproto as gp;
 use berry_gpuproto as vgp;
 
+/// FBW 自检与后续串口转屏必须使用和 Bootlog 相同的字形。
+pub fn console(fb: &mut [u8], w: usize, h: usize, stride: usize, fmt: PixelFormat)
+    -> Option<berry_fbcon::render::Fbcon<'_>>
+{
+    Some(berry_fbcon::render::Fbcon::new(fb, w, h, stride, fmt)?.with_glyphs(berry_confont::ascii))
+}
+
+#[test]
+fn console_renders_shared_ascii_pixels() {
+    const STRIDE: usize = 8 * 4;
+    for ch in b' '..=b'~' {
+        let mut fb = [0u8; STRIDE * 16];
+        let fmt = PixelFormat::Rgbx;
+        let mut con = console(&mut fb, 8, 16, STRIDE, fmt).unwrap();
+        con.put_str(core::str::from_utf8(&[ch]).unwrap(), (255, 255, 255), (0, 0, 0));
+        for (y, &bits) in berry_confont::ascii(ch).unwrap().iter().enumerate() {
+            for x in 0..8 {
+                let i = y * STRIDE + x * 4;
+                let v = if bits & (0x80 >> x) != 0 { 255 } else { 0 };
+                assert_eq!(&fb[i..i + 4], &fmt.pack(v, v, v).to_le_bytes(), "ch={ch} ({x},{y})");
+            }
+        }
+    }
+}
+
 /// WM 事件接入后的最小可观测状态（不触碰合成/输入；仅记录最近有效度量）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WmMetricsState {

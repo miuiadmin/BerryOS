@@ -1,6 +1,6 @@
 //! 蜂格渲染核（V-6 刀 2 前置段——`docs/VM里程碑设计草案-v1.0.md` §4 V-6）：
 //! 帧缓冲 console 的几何/打包/滚动半边，与 [`crate::font`]（字形半边）
-//! 只经 `font::glyph` 一个接缝对偶。谁消费：刀 2 后段的 fbcon 服务
+//! 默认使用 `font::glyph`，控制台可按实例指定字形源。谁消费：刀 2 后段的 fbcon 服务
 //! （BerryHandoff `gop_info` 的 w/h/stride/fmt 四事实 → [`Fbcon::new`]
 //! → earlycon/诊断落屏）+ 本文件尾的 host 纯函数测试。
 //!
@@ -62,7 +62,7 @@ impl PixelFormat {
 /// 纯屏面操作，均不动光标——「`scroll_up(n ≥ rows)` 等价 `clear(bg)`」
 /// 在内容面与光标面严格同形，归位语义留给上层（服务可重建实例）。
 pub struct Fbcon<'a> {
-    /// 帧缓冲借用（服务侧是 VMO 映射；测试侧是宿主 Vec）。
+    glyph: fn(u8) -> Option<&'static [u8; 16]>,
     fb: &'a mut [u8],
     /// 像素宽/高（sliver 含在内的几何全集——写入面按 cols/rows 收敛）。
     w: usize,
@@ -115,10 +115,17 @@ impl<'a> Fbcon<'a> {
             h,
             stride,
             fmt,
+            glyph: crate::font::glyph,
             col: 0,
             row: 0,
             bg: (0, 0, 0),
         })
+    }
+
+    /// 为此实例指定 8×16、MSB 在左的字形源。默认保持 GUI 的点阵表。
+    pub fn with_glyphs(mut self, glyph: fn(u8) -> Option<&'static [u8; 16]>) -> Self {
+        self.glyph = glyph;
+        self
     }
 
     /// 蜂格列数 = w/8（右侧余数 sliver 不属蜂格）。
@@ -156,7 +163,7 @@ impl<'a> Fbcon<'a> {
         }
         self.bg = bg;
         const BLANK: [u8; 16] = [0; 16]; // 全零位图 = 空格（bit 全 0 → 全 bg）
-        let g: &[u8] = match crate::font::glyph(ch) {
+        let g: &[u8] = match (self.glyph)(ch) {
             Some(g) => &g[..],
             None => &BLANK,
         };

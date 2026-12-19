@@ -4683,7 +4683,7 @@ pub(crate) fn main() {
     // boot info VMO（与映射幅同源构造），界内必然已映射。
     let fb: &mut [u8] =
         unsafe { core::slice::from_raw_parts_mut(FB_VA as *mut u8, stride * h) };
-    let mut con = match Fbcon::new(fb, w, h, stride, fmt) {
+    let mut con = match guifbd::console(fb, w, h, stride, fmt) {
         Some(c) => c,
         None => {
             eprintln!("guifbd: fbcon geometry rejected");
