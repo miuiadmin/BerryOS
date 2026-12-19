@@ -14,6 +14,7 @@ import os
 import re
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,8 @@ require = _desktop["require"]
 command = _desktop["command"]
 
 RE_LAUNCH = re.compile(rb"LAUNCH ok(?:\r?\n|$)")
-RE_TREE = re.compile(rb"eco: tq seq=([137]) tree=([123]) frame=([0-9]+) entries=([0-9]+)")
+RE_ADJUST = re.compile(rb"eco: tadj node=([1-9][0-9]*) delta=1 status=(ok|signature-required)")
+RE_TREE = re.compile(rb"eco: tq seq=([1357]) tree=([123]) frame=([0-9]+) entries=([0-9]+)")
 RE_SMALL = re.compile(rb"eco: tq seq=2 small required=([0-9]+) unchanged")
 
 
@@ -39,8 +41,12 @@ def _markers(data: bytes):
             for line in clean.splitlines()]
 
 
-def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=False) -> dict:
+def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=False,
+           adjust=False, signed_node=None) -> dict:
     """Verify the ordered production wire receipts and capacity contract."""
+    require(not (activate and adjust), f"{log}: conflicting action modes")
+    require(adjust or b"tadj" not in data, f"{log}: unexpected Adjust output")
+    has_action = activate or adjust
     # Inspect the original lines before _markers strips scheduler noise.
     # An action and a query receipt on one line are not a valid prefix.
     for line in data.replace(b"\r", b"").splitlines():
@@ -61,7 +67,7 @@ def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=Fa
                 b"G1.5: kill user task 'user_rogue_ptr'" in lines[faults[0]:prod[0]],
                 f"{log}: unexpected guest fault")
     seq_lines = [i for i, line in enumerate(lines) if line.startswith(b"eco: tq seq=")]
-    require(len(seq_lines) == (4 if activate else 3), f"{log}: seq receipt count {len(seq_lines)}")
+    require(len(seq_lines) == (4 if has_action else 3), f"{log}: seq receipt count {len(seq_lines)}")
     trees = []
     small = []
     done = []
@@ -77,7 +83,7 @@ def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=Fa
             small.append((i, int(m.group(1))))
         if line.endswith(b"eco: tq done"):
             done.append(i)
-    require(len(trees) == (3 if activate else 2), f"{log}: tree receipt count {len(trees)}")
+    require(len(trees) == (3 if has_action else 2), f"{log}: tree receipt count {len(trees)}")
     require(len(small) == 1 and len(done) == 1, f"{log}: small/done count")
     t1, t3 = trees[:2]
     require((t1[1], t1[2]) == (1, 1) and (t3[1], t3[2]) == (3, 2), f"{log}: sequence ids")
@@ -105,6 +111,37 @@ def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=Fa
     }
 
     actions = [line for line in lines if b"ta node=" in line]
+    if adjust:
+        require(not actions and signed_node is not None, f"{log}: unexpected Activate or missing signed node")
+        # Probe signs node zero, which is never a valid desktop target.
+        probe = signed_node == 0
+        receipts = [(i, line) for i, line in enumerate(lines) if b"eco: tadj" in line]
+        require(len(receipts) == data.count(b"eco: tadj") == 2, f"{log}: Adjust receipt count")
+        (action_i, action), (page_i, page) = receipts
+        match = RE_ADJUST.search(action)
+        require(match and match.end() == len(action), f"{log}: malformed Adjust action")
+        node = int(match[1])
+        require(node <= 0xffffffff and (probe or node == signed_node), f"{log}: Adjust target mismatch")
+        require(match[2] == (b"signature-required" if probe else b"ok"), f"{log}: Adjust status")
+        require(page.endswith(b"eco: tadj page=0->0" if probe else b"eco: tadj page=0->1"),
+                f"{log}: Adjust page transition")
+        after = trees[2]
+        require(after[1:3] == (5, 3) and after[3] > t3[3] and 0 < after[4] <= 40,
+                f"{log}: missing post-Adjust frame")
+        guest = [(i, line) for i, line in enumerate(lines) if b"launcher: tadj" in line]
+        code = b"SignatureRequired" if probe else b"Ok"
+        require(len(guest) == 1 and data.count(b"tadj") == 3 and
+                guest[0][1].endswith(b"launcher: tadj node=" + match[1] + b" " + code),
+                f"{log}: launcher Adjust identity/status")
+        require(launch[0] < guest[0][0] < after[0] and t3[0] < action_i < after[0] < page_i < client[0],
+                f"{log}: Adjust sequence")
+        result.update(schema="berry.sema2.v3", adjust=True, node_id=node, signed_node=signed_node,
+                      delta=1, status=match[2].decode(), roundtrips=5, seq_roundtrips=5,
+                      execution_evidence={"before_page": 0, "after_page": 0 if probe else 1,
+                                          "before_frame": t3[3], "after_frame": after[3]})
+        result["frames"].append(after[3])
+        result["entries"]["tree3"] = after[4]
+        return result
     if not activate:
         require(not actions, f"{log}: unexpected action in read-only session")
         return result
@@ -138,15 +175,36 @@ def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=Fa
     return result
 
 
-def boot(args, tmp: Path, log: Path) -> list[str]:
+def sign_adjust(tmp: Path, key: bytes, node: int) -> tuple[bytes, bytes]:
+    # OpenSSL's one-shot Ed25519 signer needs a seekable message, not a key file.
+    msg = tmp / "adjust.msg"
+    msg.write_bytes(b"BerryAdjust-v1:\x00TA2\x01" + struct.pack("<III", 4, node, 1))
+    der = subprocess.check_output(["openssl", "pkey", "-pubout", "-outform", "DER"], input=key)
+    prefix = bytes.fromhex("302a300506032b6570032100")  # Ed25519 SubjectPublicKeyInfo
+    require(der.startswith(prefix) and len(der) == len(prefix) + 32, "invalid Ed25519 public key")
+    sig = subprocess.check_output(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin",
+                                   "-in", str(msg)], input=key)
+    require(len(sig) == 64, "invalid Ed25519 signature length")
+    return der[len(prefix):], sig
+
+
+def boot(args, tmp: Path, log: Path, *, signed=None) -> list[str]:
     gui = runpy.run_path(str(TOOLS / "gui8-smoke.py"))
-    sentinel = tmp / "tree-query"
-    sentinel.write_bytes(b"1")
+    files = {"tree-query": b"1"}
+    if args.activate:
+        files["tree-activate"] = b"1"
+    elif args.adjust:
+        pk, sig = signed
+        files.update({"tree-activate": b"2", "trust-pk": pk, "tree-adjust.sig": sig})
+    additions = []
+    for name, contents in files.items():
+        path = tmp / name
+        path.write_bytes(contents)
+        additions.extend(["--add", f"etc/{name}={path}"])
     cpio = tmp / "rootfs-treeq.cpio"
     subprocess.run(
         [sys.executable, "-B", str(TOOLS / "cpio_filter.py"), "rootfs.cpio", str(cpio),
-         "--add", f"etc/tree-query={sentinel}",
-         *(["--add", f"etc/tree-activate={sentinel}"] if args.activate else [])], cwd=ROOT, check=True)
+         *additions], cwd=ROOT, check=True)
     host = command("just", "--evaluate", "host")
     mkimage = TOOLS / "mkimage/cargo-target" / host / "release/mkimage"
     image = tmp / "treeq-wire.img"
@@ -188,9 +246,38 @@ def boot(args, tmp: Path, log: Path) -> list[str]:
     return cmd
 
 
+def run_case(args, tmp, log, *, signed=None, signed_node=None):
+    cmd = boot(args, tmp, log, signed=signed)
+    log.with_suffix(".cmd.txt").write_text(" ".join(cmd) + "\n", encoding="utf-8")
+    data = log.read_bytes()
+    result = verify(data, log, activate=args.activate, adjust=args.adjust, signed_node=signed_node)
+    result["sha256"] = hashlib.sha256(data).hexdigest()
+    return result
+
+
+def run_adjust(args, tmp, log):
+    probe_dir = tmp / "probe"
+    probe_dir.mkdir()
+    key = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ED25519"])
+    try:
+        probe = run_case(args, probe_dir, log.with_name("treeq-wire-rejected.log"),
+                         signed=sign_adjust(probe_dir, key, 0), signed_node=0)
+        node = probe["node_id"]
+        signed = sign_adjust(tmp, key, node)
+    finally:
+        del key
+    result = run_case(args, tmp, log, signed=signed, signed_node=node)
+    result["rejected"] = [probe["status"]]
+    result["signature_gate"] = {"mode": 2, "wrong_node_rejected": True, "algorithm": "Ed25519"}
+    result["probe"] = probe
+    return result
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--activate", action="store_true", help="仅在临时 EFI 盘显式授权 SEM-A2 点击")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--activate", action="store_true", help="仅在临时 EFI 盘显式授权 SEM-A2 点击")
+    mode.add_argument("--adjust", action="store_true", help="两次启动，验证错节点签名被拒及正确签名翻页")
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--timeout", type=float, default=300)
     ap.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
@@ -202,11 +289,8 @@ def main() -> None:
     log = out / "treeq-wire.log"; report = out / "treeq-wire.json"
     report.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix="tqw-", dir="/tmp") as td:
-        cmd = boot(args, Path(td), log)
-    result = verify(log.read_bytes(), log, activate=args.activate)
-    result["sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+        result = (run_adjust if args.adjust else run_case)(args, Path(td), log)
     report.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    (out / "treeq-wire.cmd.txt").write_text(" ".join(cmd) + "\n", encoding="utf-8")
     print("PASS treeq-wire", result)
 
 

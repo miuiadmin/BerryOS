@@ -10,6 +10,8 @@ const TAG: [u8; 4] = *b"TQ\x01\x00";
 /// 独立动作域标签；与 TREE_QUERY 读树域严格分离。
 const ACTIVATE_TAG: [u8; 4] = *b"TA\x01\x00";
 const FOCUS_TAG: [u8; 4] = *b"TF\x01\x00";
+const ADJUST_TAG: [u8; 4] = *b"TA2\x01";
+pub const ADJUST_LEN: usize = 16;
 pub const REQUEST_LEN: usize = 12;
 pub const REPLY_LEN: usize = 32;
 pub const RECORD_LEN: usize = 52;
@@ -120,7 +122,79 @@ impl Activate {
     }
 }
 
-/// Activate 派发结果；值域固定在 TA 动作域内。
+/// TA2 调整请求。外层负责拆分并验证帧后的 64B 签名。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Adjust {
+    pub seq: u32,
+    pub node_id: u32,
+    pub delta: i32,
+}
+
+impl Adjust {
+    fn valid(self) -> bool {
+        self.seq != 0 && self.node_id != 0 && self.delta != 0
+    }
+
+    fn frame(self) -> [u8; ADJUST_LEN] {
+        let mut out = [0; ADJUST_LEN];
+        out[..4].copy_from_slice(&ADJUST_TAG);
+        out[4..8].copy_from_slice(&self.seq.to_le_bytes());
+        out[8..12].copy_from_slice(&self.node_id.to_le_bytes());
+        out[12..].copy_from_slice(&self.delta.to_le_bytes());
+        out
+    }
+
+    pub fn encode(self) -> Option<[u8; ADJUST_LEN]> {
+        self.valid().then(|| self.frame())
+    }
+
+    pub fn parse(raw: &[u8]) -> Option<Self> {
+        if raw.len() != ADJUST_LEN || raw[..4] != ADJUST_TAG {
+            return None;
+        }
+        let req = Self {
+            seq: u32::from_le_bytes(raw[4..8].try_into().ok()?),
+            node_id: u32::from_le_bytes(raw[8..12].try_into().ok()?),
+            delta: i32::from_le_bytes(raw[12..].try_into().ok()?),
+        };
+        req.valid().then_some(req)
+    }
+
+    /// 签名消息绑定页面和完整请求；请求有效性由 encode/parse 检查。
+    pub fn message(self, page: u8) -> [u8; 32] {
+        let mut out = [0; 32];
+        out[..15].copy_from_slice(b"BerryAdjust-v1:");
+        out[15] = page;
+        out[16..].copy_from_slice(&self.frame());
+        out
+    }
+
+    pub fn reply(self, status: ActionStatus) -> [u8; REPLY_LEN] {
+        let mut out = [0; REPLY_LEN];
+        out[..4].copy_from_slice(&ADJUST_TAG);
+        out[4..8].copy_from_slice(&self.seq.to_le_bytes());
+        out[8] = status as u8;
+        out
+    }
+
+    pub fn parse_reply(self, raw: &[u8]) -> Option<ActionStatus> {
+        if !self.valid()
+            || raw.len() != REPLY_LEN
+            || raw[..4] != ADJUST_TAG
+            || raw[4..8] != self.seq.to_le_bytes()
+            || raw[9..].iter().any(|&b| b != 0)
+        {
+            return None;
+        }
+        match raw[8] {
+            7 => Some(ActionStatus::NotAdjustable),
+            8 => Some(ActionStatus::SignatureRequired),
+            value => ActionStatus::from_wire(value),
+        }
+    }
+}
+
+/// 动作派发结果；各域分别校验允许的状态码。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ActionStatus {
@@ -131,6 +205,8 @@ pub enum ActionStatus {
     Disabled,
     Unsupported,
     NotFocusable,
+    NotAdjustable = 7,
+    SignatureRequired = 8,
 }
 
 impl ActionStatus {
@@ -234,6 +310,15 @@ impl Session {
         (self.tree_seq != 0).then_some(req)
     }
 
+    /// 仅消费格式正确的新序号；成功查询之前不派发调整。
+    pub fn take_adjust(&mut self, raw: &[u8]) -> Option<Adjust> {
+        let req = Adjust::parse(raw)?;
+        if req.seq <= self.last_request {
+            return None;
+        }
+        self.last_request = req.seq;
+        (self.tree_seq != 0).then_some(req)
+    }
 
     /// 回调须返回完整、已编码 P0 流；记录语义校验由 berry-ui::sem 单源负责。
     pub fn answer<'a>(
@@ -286,6 +371,83 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjust_frame_and_message_binding() {
+        let req = Adjust { seq: 1, node_id: 2, delta: -2 };
+        let raw = req.encode().unwrap();
+        assert_eq!(raw, [84, 65, 50, 1, 1, 0, 0, 0, 2, 0, 0, 0, 254, 255, 255, 255]);
+        assert_eq!(Adjust::parse(&raw), Some(req));
+        let msg = req.message(3);
+        assert_eq!(&msg[..16], b"BerryAdjust-v1:\x03");
+        assert_eq!(&msg[16..], &raw);
+        assert_ne!(msg, req.message(4));
+        for n in 0..ADJUST_LEN {
+            assert_eq!(Adjust::parse(&raw[..n]), None);
+            let mut bad = raw;
+            bad[n] ^= 0x80;
+            if n < 4 {
+                assert_eq!(Adjust::parse(&bad), None);
+            } else {
+                assert_ne!(Adjust::parse(&bad).unwrap().message(3), msg);
+            }
+        }
+        assert_eq!(Adjust::parse(&[raw.as_slice(), &[0; 64]].concat()), None);
+        for bad in [Adjust { seq: 0, ..req }, Adjust { node_id: 0, ..req }, Adjust { delta: 0, ..req }] {
+            assert_eq!(bad.encode(), None);
+            assert_eq!(Adjust::parse(&bad.frame()), None);
+        }
+        for delta in [i32::MIN, 1, i32::MAX] {
+            let next = Adjust { delta, ..req };
+            assert_eq!(Adjust::parse(&next.encode().unwrap()), Some(next));
+        }
+    }
+
+    #[test]
+    fn adjust_reply_domain_and_mutations() {
+        let req = Adjust { seq: 1, node_id: 2, delta: 1 };
+        let ta = Activate { seq: 1, node_id: 2 };
+        let tf = Focus { seq: 1, node_id: 2 };
+        for (code, status) in [(7, ActionStatus::NotAdjustable), (8, ActionStatus::SignatureRequired)] {
+            let rep = req.reply(status);
+            assert_eq!(rep[..9], [84, 65, 50, 1, 1, 0, 0, 0, code]);
+            assert_eq!(req.parse_reply(&rep), Some(status));
+            assert_eq!(ta.parse_reply(&ta.reply(status)), None);
+            assert_eq!(tf.parse_reply(&tf.reply(status)), None);
+            for i in 0..REPLY_LEN {
+                assert_eq!(req.parse_reply(&rep[..i]), None);
+                let mut bad = rep;
+                bad[i] ^= 0x80;
+                assert_eq!(req.parse_reply(&bad), None);
+            }
+            assert_eq!(req.parse_reply(&[rep.as_slice(), &[0]].concat()), None);
+        }
+        assert_eq!(req.parse_reply(&req.reply(ActionStatus::Ok)), Some(ActionStatus::Ok));
+        assert_eq!(req.parse_reply(&ta.reply(ActionStatus::Ok)), None);
+        assert_eq!(req.parse_reply(&tf.reply(ActionStatus::Ok)), None);
+    }
+
+    #[test]
+    fn adjust_requires_snapshot_and_shares_replay_guard() {
+        let mut s = Session::default();
+        let query = |seq| Request { seq, capacity: 0 }.encode().unwrap();
+        let req = Adjust { seq: 2, node_id: 7, delta: -1 };
+        s.answer(&query(1), &mut [], || None).unwrap();
+        assert_eq!(s.take_adjust(&req.encode().unwrap()), None);
+        assert!(!s.accepts(&query(2)));
+        s.answer(&query(3), &mut [], || Some((1, &[]))).unwrap();
+        assert_eq!(s.take_adjust(&req.encode().unwrap()), None);
+        let next = Adjust { seq: 4, ..req };
+        let raw = next.encode().unwrap();
+        assert_eq!(s.take_adjust(&Adjust { delta: 0, ..next }.frame()), None);
+        assert_eq!(s.take_adjust(&raw), Some(next));
+        assert_eq!(s.take_adjust(&raw), None);
+        assert!(!s.accepts(&query(4)));
+        assert_eq!(s.take_activate(&Activate { seq: 4, node_id: 7 }.encode().unwrap()), None);
+        let focus = Focus { seq: 5, node_id: 7 };
+        assert_eq!(s.take_focus(&focus.encode().unwrap()), Some(focus));
+        assert_eq!(s.take_adjust(&Adjust { seq: 5, ..req }.encode().unwrap()), None);
+    }
 
     #[test]
     fn activate_wire_strict_and_statuses() {

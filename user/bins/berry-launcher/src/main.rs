@@ -103,6 +103,7 @@ macro_rules! elog {
     ($($arg:tt)*) => { $crate::elog_fmt(format_args!($($arg)*)) };
 }
 
+use berry_launcher as adjust;
 mod cbox_io;
 mod desktop;
 mod frameloop;
