@@ -74,7 +74,31 @@ class Desktop(verify.VBox):
         with script.open('xb') as f:
             f.write(fixture.installer(mode))
         self.details = {'verb': 'open', 'installer_sha256': verify.digest(script)}
-        self.powershell(OPEN)
+        try:
+            self.powershell(OPEN)
+        except Exception:
+            # The installer can pause on failure. Save the first partial state,
+            # and, only if no VM exists, reproduce its diagnostics on stdin EOF.
+            target = self.work / self.name
+            self.details['machine_folder'] = target.is_dir()
+            self.details['disk_created'] = (target / 'System.vdi').is_file()
+            if not target.exists() and self.name not in self.run('list', 'vms'):
+                with (self.work / 'cmd.log').open('xb') as log:
+                    proc = subprocess.run([self.env['COMSPEC'], '/d', '/c', script.name],
+                                          cwd=script.parent, env=self.env, stdin=subprocess.DEVNULL,
+                                          stdout=log, stderr=subprocess.STDOUT, timeout=90)
+                self.details['diagnostic_exit'] = proc.returncode
+                self.details['diagnostic'] = (self.work / 'cmd.log').read_text(errors='replace')[-1400:]
+            if target.is_dir() and self.name in self.run('list', 'vms'):
+                fields = self.info(self.name)
+                if self.config(fields) == (target / (self.name + '.vbox')).resolve():
+                    self.uid = str(uuid.UUID(fields['UUID']))
+                    self.created = True
+                    self.details['state_after_failure'] = self.state()
+                    self.details['registered_settings'] = {key: value for key, value in fields.items()
+                        if key in ('firmware', 'memory', 'graphicscontroller', 'storagecontrollername0',
+                                   'SessionName', 'VMExecutionEngine', 'vramext', 'vram')}
+            raise
         self.details['exit_code'] = 0
         fields = self.info(self.name)
         expected = self.work / self.name / (self.name + '.vbox')
