@@ -58,7 +58,7 @@ use berry_power::{
 use berry_sys::{
     berry_channel_recv, berry_channel_send, berry_clock_read, berry_policy_bind,
     berry_policy_status, berry_power_cap_commit, berry_power_uclamp_commit,
-    berry_object_wait_many, berry_sched_util_snapshot, berry_thread_sleep, berry_thread_yield, Handle,
+    berry_object_wait_one, berry_sched_util_snapshot, berry_thread_sleep, berry_thread_yield, Handle,
     PolicyEntry, BERRY_ERR_BUSY, BERRY_ERR_TIMEDOUT, CLOCK_MONOTONIC, POLICY_EPP_HAS,
     POLICY_EPP_VAL, POLICY_OP_COMMIT, SIGNAL_READABLE,
 };
@@ -198,8 +198,9 @@ pub extern "C" fn _start(env: Handle) -> ! {
                 if feedback.last_stamp() != 0 {
                     let (accepted, rejected, applied) = feedback.counts();
                     let mut trace = Line::new();
-                    let _ = writeln!(trace, "BFR PM stamp={} at={} floor={} status={} fr={}/{}/{}",
-                        feedback.last_stamp(), now(), floor, status, accepted, rejected, applied);
+                    let _ = writeln!(trace, "BFR PM stamp={} at={} floor={} status={} fr={}/{}/{} rx={}",
+                        feedback.last_stamp(), now(), floor, status, accepted, rejected, applied,
+                        feedback.received_at());
                     trace.flush(console);
                 }
                 status
@@ -212,7 +213,8 @@ pub extern "C" fn _start(env: Handle) -> ! {
         if let Some(reason) = feedback.take_first_reject() {
             let mut trace = Line::new();
             if let Some((stamp, at)) = feedback.take_expired_times() {
-                let _ = writeln!(trace, "BFR REJECT first={} stamp={} at={}", reason, stamp, at);
+                let _ = writeln!(trace, "BFR REJECT first={} stamp={} at={} sample={}",
+                    reason, stamp, at, t);
             } else {
                 let _ = writeln!(trace, "BFR REJECT first={}", reason);
             }
@@ -293,22 +295,12 @@ pub extern "C" fn _start(env: Handle) -> ! {
         } else {
             idle_ticks = idle_ticks.saturating_add(1);
         }
-        // 帧反馈通道可读即刻醒：首帧不再在通道里排队退避周期而过 TTL
-        // （间歇 fr=…/1/… 拒收的根因——PM 空闲退避最长 1s，TTL 只有 250ms）。
-        // 无消息时到 deadline 醒，退避语义与纯 sleep 等效；超时是正常返面。
-        // 等待面其余错误不 trip（时钟失败按链断处理的旧语义保留），回退纯睡防热旋。
+        // 仅等帧端点：wait_many 即使只有一项也会挂 WAIT_ANY，其他通道
+        // 可读也会把 PM 唤醒重验。单对象等待保留相同的绝对期限与退避。
+        // 超时是正常返面；其余错误回退纯睡防热旋。无通道时仍纯睡。
         if frame_rx != 0 {
-            let hs = [frame_rx];
-            let sigs = [SIGNAL_READABLE];
-            let (mut idx, mut obs) = (0usize, 0u64);
-            let status = berry_object_wait_many(
-                hs.as_ptr(),
-                sigs.as_ptr(),
-                1,
-                now() + wait_ns,
-                &mut idx,
-                &mut obs,
-            );
+            let mut observed = 0;
+            let status = berry_object_wait_one(frame_rx, SIGNAL_READABLE, now() + wait_ns, &mut observed);
             if status != 0 && status != BERRY_ERR_TIMEDOUT {
                 berry_thread_sleep(now() + wait_ns);
             }
