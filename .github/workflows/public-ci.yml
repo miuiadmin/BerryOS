@@ -307,6 +307,11 @@ jobs:
             --code /usr/share/OVMF/OVMF_CODE_4M.fd \
             --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
             --output out/logs/x86-mini --storage
+          BERRY_LARGE_CONSOLE=1 just image-x86-shell
+          python3 tools/smoke-x86-mini.py out/berryos-x86_64-shell-large.img \
+            --code /usr/share/OVMF/OVMF_CODE_4M.fd \
+            --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
+            --output out/logs/x86-mini-large --large
 
       - name: Archive the verified experimental bsh disk (not a release)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

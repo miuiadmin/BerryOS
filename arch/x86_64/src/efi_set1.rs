@@ -53,6 +53,12 @@ impl Decoder {
                             // PgUp/PgDn（E0 49/51）：控制台滚回哨兵（main 读
                             // 拦截面消费，不透传用户态——Linux VT 吃 Shift-PgUp
                             // 同位；此处裸 PgUp/PgDn 直达，简化一层）。
+                            // Mini shell accepts the same commands from Ctrl keys and PS/2.
+                            0x4b if cfg!(feature = "mini-shell") => Some(2), // Left / Ctrl-B
+                            0x4d if cfg!(feature = "mini-shell") => Some(6), // Right / Ctrl-F
+                            0x47 if cfg!(feature = "mini-shell") => Some(1), // Home / Ctrl-A
+                            0x4f if cfg!(feature = "mini-shell") => Some(5), // End / Ctrl-E
+                            0x53 if cfg!(feature = "mini-shell") => Some(4), // Delete / Ctrl-D
                             0x49 => Some(PGUP_SENTINEL),
                             0x51 => Some(PGDN_SENTINEL),
                             _ => None,

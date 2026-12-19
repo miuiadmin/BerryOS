@@ -11,6 +11,7 @@ global_asm!(
 );
 
 // The EFI kernel uses the SysV caller-saved register set on SYSCALL.
+#[inline(never)]
 fn call(n: usize, arg: usize) -> usize {
     let result: usize;
     unsafe {
@@ -23,10 +24,15 @@ fn put(c: u8) {
         core::hint::spin_loop();
     }
 }
+#[inline(never)]
 fn print(s: &[u8]) {
     for &b in s {
         put(b);
     }
+}
+#[inline(never)]
+fn show(line: &[u8; 128], start: usize, end: usize) {
+    print(line.get(start..end).unwrap_or_default());
 }
 fn println_bytes(s: &[u8]) {
     print(s);
@@ -118,10 +124,17 @@ fn file_status(status: usize) -> usize {
     }
     status
 }
+// Reuse the same bounded split for commands and redirection in the single RX page.
+#[inline(never)]
+fn split(s: &[u8], sep: u8) -> (&[u8], Option<&[u8]>) {
+    for (i, &b) in s.iter().enumerate() {
+        if b == sep { return (s.get(..i).unwrap_or_default(), s.get(i + 1..)); }
+    }
+    (s, None)
+}
 fn launch(id: usize, arg: &[u8]) -> usize {
-    let mut parts = arg.splitn(2, |&c| c == b'>');
-    let arg = parts.next().unwrap_or_default().trim_ascii_end();
-    let dest = parts.next();
+    let (arg, dest) = split(arg, b'>');
+    let arg = arg.trim_ascii_end();
     if call(7, 0) != 0 {
         return 126;
     }
@@ -131,8 +144,8 @@ fn launch(id: usize, arg: &[u8]) -> usize {
         }
     }
     if let Some(target) = dest {
-        let (op, path) = if let Some(p) = target.strip_prefix(b">") {
-            (2, p)
+        let (op, path) = if target.first() == Some(&b'>') {
+            (2, target.get(1..).unwrap_or_default())
         } else {
             (1, target)
         };
@@ -149,17 +162,24 @@ fn launch(id: usize, arg: &[u8]) -> usize {
     }
     status
 }
+#[inline(never)]
 fn execute(line: &[u8], status: &mut usize) -> bool {
     let line = line.trim_ascii();
-    let mut parts = line.splitn(2, |&c| c == b' ');
-    let cmd = parts.next().unwrap_or_default();
-    let arg = parts.next().unwrap_or_default().trim_ascii_start();
-    match cmd {
-        b"" => (),
-        b"help" => println_bytes(b"help echo upper status uname pwd ls cat rm storage clear exit\necho TEXT > /data/file   upper TEXT >> /data/file"),
-        b"echo" | b"/bin/echo" => *status = launch(1, arg),
-        b"upper" | b"/bin/upper" => *status = launch(2, arg),
-        b"status" => {
+    let (cmd, arg) = split(line, b' ');
+    let arg = arg.unwrap_or_default().trim_ascii_start();
+    // Compact dispatch: share the help string with the command lookup table.
+    const COMMANDS: &[u8] = b"help echo upper status uname pwd ls cat rm storage clear exit";
+    let key = match cmd {
+        b"" => return true,
+        b"/bin/echo" => 1,
+        b"/bin/upper" => 2,
+        _ => COMMANDS.split(|&b| b == b' ').position(|name| name == cmd).unwrap_or(usize::MAX),
+    };
+    match key {
+        0 /* help */ => { println_bytes(COMMANDS); println_bytes(b"echo TEXT > /data/file   upper TEXT >> /data/file"); }
+        1 /* echo */ => *status = launch(1, arg),
+        2 /* upper */ => *status = launch(2, arg),
+        3 /* status */ => {
             if *status >= 100 {
                 put(b'0' + (*status / 100) as u8);
             }
@@ -169,22 +189,22 @@ fn execute(line: &[u8], status: &mut usize) -> bool {
             put(b'0' + (*status % 10) as u8);
             put(b'\n');
         }
-        b"uname" => println_bytes(b"BerryOS x86_64"),
-        b"pwd" => println_bytes(b"/"),
-        b"ls" if matches!(arg, b"" | b"/" | b".") => files(None),
-        b"ls" if matches!(arg, b"/data" | b"/data/") => *status = data(5, b""),
-        b"ls" => println_bytes(b"ls: use / or /data"),
-        b"storage" => println_bytes(match data(6, b"") {
+        4 /* uname */ => println_bytes(b"BerryOS x86_64"),
+        5 /* pwd */ => println_bytes(b"/"),
+        6 /* ls */ if matches!(arg, b"" | b"/" | b".") => files(None),
+        6 /* ls */ if matches!(arg, b"/data" | b"/data/") => *status = data(5, b""),
+        6 /* ls */ => println_bytes(b"ls: use / or /data"),
+        9 /* storage */ => println_bytes(match data(6, b"") {
             0 => b"/data: RAM only",
             1 => b"/data: persistent",
             _ => b"/data: I/O error",
         }),
-        b"rm" => *status = file_status(data(4, arg)),
-        b"cat" if arg.starts_with(b"/data/") => *status = file_status(data(3, arg)),
-        b"cat" if arg.is_empty() => println_bytes(b"usage: cat PATH"),
-        b"cat" => files(Some(arg)),
-        b"clear" => print(b"\x1b[2J\x1b[H"),
-        b"exit" => return false,
+        8 /* rm */ => *status = file_status(data(4, arg)),
+        7 /* cat */ if arg.starts_with(b"/data/") => *status = file_status(data(3, arg)),
+        7 /* cat */ if arg.is_empty() => println_bytes(b"usage: cat PATH"),
+        7 /* cat */ => files(Some(arg)),
+        10 /* clear */ => print(b"\x1b[2J\x1b[H"),
+        11 /* exit */ => return false,
         _ => {
             print(cmd);
             println_bytes(b": command not found");
@@ -201,6 +221,7 @@ pub extern "C" fn shell() -> ! {
     loop {
         print(b"mini> ");
         let mut n = 0;
+        let mut pos = 0usize;
         let mut excess = 0usize;
         loop {
             let value = call(4, 0);
@@ -216,6 +237,7 @@ pub extern "C" fn shell() -> ! {
             }
             match c {
                 b'\n' | b'\r' => {
+                    show(&line, pos, n);
                     put(b'\n');
                     break;
                 }
@@ -226,14 +248,38 @@ pub extern "C" fn shell() -> ! {
                     break;
                 }
                 8 | 127 if excess != 0 => excess -= 1,
-                8 | 127 if n != 0 => {
+                1 | 2 if pos > 0 && excess == 0 => {
+                    let dest = if c == 1 { 0 } else { pos - 1 };
+                    while pos > dest { put(8); pos -= 1; }
+                }
+                5 | 6 if pos < n && excess == 0 => {
+                    let dest = if c == 5 { n } else { pos + 1 };
+                    show(&line, pos, dest);
+                    pos = dest;
+                }
+                8 | 127 | 4 if excess == 0 => {
+                    if c != 4 {
+                        if pos == 0 { continue; }
+                        pos -= 1;
+                        put(8);
+                    }
+                    if pos == n { continue; }
                     n -= 1;
-                    print(b"\x08 \x08");
+                    if let Some(tail) = line.get_mut(pos..=n) {
+                        for i in 1..tail.len() { tail[i - 1] = tail[i]; }
+                    }
+                    show(&line, pos, n);
+                    put(b' ');
+                    for _ in pos..=n { put(8); }
                 }
                 32..=126 if n < line.len() => {
-                    line[n] = c;
+                    if pos > n { continue; }
+                    for i in (pos..n).rev() { line[i + 1] = line[i]; }
+                    line[pos] = c;
                     n += 1;
-                    put(c);
+                    show(&line, pos, n);
+                    pos += 1;
+                    for _ in pos..n { put(8); }
                 }
                 32..=126 => excess = excess.saturating_add(1),
                 _ => (),
