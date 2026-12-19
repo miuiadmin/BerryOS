@@ -19,7 +19,12 @@ pub const REQUEST_LEN: usize = 12;
 pub const REPLY_LEN: usize = 32;
 pub const RECORD_LEN: usize = 52;
 pub const MAX_BYTES: usize = 40 * RECORD_LEN;
-pub const ST_TOO_SMALL: u8 = super::ST_FULL;
+pub const OP_TREE_QUERY: u8 = 0x01;
+pub const OP_SEM_ACTIVATE: u8 = 0x02;
+pub const OP_SEM_FOCUS: u8 = 0x03;
+pub const OP_SEM_ADJUST: u8 = 0x04;
+pub const OP_SEM_TEXT_EDIT: u8 = 0x05;
+pub const OP_SEM_SEARCH_FILTER: u8 = 0x06;
 
 /// 非 UI 客户端校验 P0 线形；不引入 UI 引擎或输出标签内容。
 pub fn valid_record(record: &[u8]) -> bool {
