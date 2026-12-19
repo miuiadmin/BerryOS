@@ -94,6 +94,20 @@ impl Window {
         }
     }
 
+    // Retain at least 80x25 cells when opting into the larger preview.
+    fn scale(self) -> u64 {
+        if cfg!(feature = "large-console") && self.width >= 1280 && self.height >= 800 { 2 } else { 1 }
+    }
+
+    fn dot(self, x: u64, y: u64, color: u32) {
+        let scale = self.scale();
+        for dy in 0..scale {
+            for dx in 0..scale {
+                self.pixel(x * scale + dx, y * scale + dy, color);
+            }
+        }
+    }
+
     fn pixel(self, x: u64, y: u64, color: u32) {
         debug_assert!(x < self.width && y < self.height);
         let address = self.base + (y * self.stride + x) * 4;
@@ -173,14 +187,43 @@ fn current_cell(cp: u32) -> Cell {
     [cp, f, b | ((flags & UNDERLINE) as u32) << 24]
 }
 
+fn blend(fg: u32, bg: u32, a: u32) -> u32 {
+    let mut rgb = 0;
+    for shift in [0, 8, 16] {
+        let f = (fg >> shift) & 255u32;
+        let b = (bg >> shift) & 255u32;
+        rgb |= ((f * a + b * (15 - a) + 7) / 15) << shift;
+    }
+    rgb
+}
+
 /// 8×16 窄形 blit（MSB=最左列；下划线 row 14 前景线）。
 fn blit_narrow(window: &Window, x: usize, y: usize, glyph: &[u8; 16], cell: Cell) {
     let (fg, bg_flags) = (cell[1], cell[2]);
     let bg = bg_flags & 0x00FF_FFFF;
+    if window.scale() == 2 {
+        if let Some(coverage) = confont::large_narrow(cell[0]) {
+            let mut palette = [0; 16];
+            for (a, color) in palette.iter_mut().enumerate() {
+                *color = blend(fg, bg, a as u32);
+            }
+            for (index, &pair) in coverage.iter().enumerate() {
+                let row = index / 8;
+                let col = (index % 8) * 2;
+                let pair = if (28..30).contains(&row) && bg_flags >> 24 & UNDERLINE as u32 != 0 {
+                    0xff
+                } else { pair };
+                for (dx, a) in [pair >> 4, pair & 15].iter().enumerate() {
+                    window.pixel((x * 16 + col + dx) as u64, (y * 32 + row) as u64, palette[*a as usize]);
+                }
+            }
+            return;
+        }
+    }
     for (row, bits) in glyph.iter().enumerate() {
         for col in 0..8 {
             let white = bits & (0x80 >> col) != 0;
-            window.pixel(
+            window.dot(
                 (x * 8 + col) as u64,
                 (y * 16 + row) as u64,
                 if white { fg } else { bg },
@@ -189,7 +232,7 @@ fn blit_narrow(window: &Window, x: usize, y: usize, glyph: &[u8; 16], cell: Cell
     }
     if bg_flags >> 24 & UNDERLINE as u32 != 0 {
         for col in 0..8 {
-            window.pixel((x * 8 + col) as u64, (y * 16 + 14) as u64, fg);
+            window.dot((x * 8 + col) as u64, (y * 16 + 14) as u64, fg);
         }
     }
 }
@@ -198,11 +241,27 @@ fn blit_narrow(window: &Window, x: usize, y: usize, glyph: &[u8; 16], cell: Cell
 fn blit_wide(window: &Window, x: usize, y: usize, glyph: &[u8; 32], cell: Cell) {
     let (fg, bg_flags) = (cell[1], cell[2]);
     let bg = bg_flags & 0x00FF_FFFF;
+    if window.scale() == 2 {
+        if let Some(ink) = confont::large_wide(cell[0]) {
+            for row in 0..32 {
+                let underline = (28..30).contains(&row) && bg_flags >> 24 & UNDERLINE as u32 != 0;
+                for col in 0..32 {
+                    let set = if (2..30).contains(&row) && (2..30).contains(&col) {
+                        let i = (row - 2) * 28 + col - 2;
+                        ink[i / 8] & (0x80 >> (i % 8)) != 0
+                    } else { false };
+                    window.pixel((x * 16 + col) as u64, (y * 32 + row) as u64,
+                                 if set || underline { fg } else { bg });
+                }
+            }
+            return;
+        }
+    }
     for row in 0..16usize {
         for col in 0..16usize {
             let bits = glyph[row * 2 + col / 8];
             let white = bits & (0x80 >> (col % 8)) != 0;
-            window.pixel(
+            window.dot(
                 (x * 8 + col) as u64,
                 (y * 16 + row) as u64,
                 if white { fg } else { bg },
@@ -211,19 +270,23 @@ fn blit_wide(window: &Window, x: usize, y: usize, glyph: &[u8; 32], cell: Cell) 
     }
     if bg_flags >> 24 & UNDERLINE as u32 != 0 {
         for col in 0..16 {
-            window.pixel((x * 8 + col) as u64, (y * 16 + 14) as u64, fg);
+            window.dot((x * 8 + col) as u64, (y * 16 + 14) as u64, fg);
         }
     }
 }
 
-/// 单格渲染（cell 真源 → 像素）。宽形跨两格（右格存空白 cell，由本格覆盖）。
+// Not a Unicode scalar. Redrawing this slot as a blank would erase the right half.
+const WIDE_TAIL: u32 = u32::MAX;
+
+/// 单格渲染，宽字尾格由头格覆盖。
 fn render_cell(window: &Window, _columns: usize, x: usize, y: usize, cell: Cell) {
     let cp = cell[0];
+    if cp == WIDE_TAIL { return; }
     let bg = cell[2] & 0x00FF_FFFF;
     if cp == 0 {
         for row in 0..16 {
             for col in 0..8 {
-                window.pixel((x * 8 + col) as u64, (y * 16 + row) as u64, bg);
+                window.dot((x * 8 + col) as u64, (y * 16 + row) as u64, bg);
             }
         }
         return;
@@ -252,7 +315,7 @@ fn fill_cell(window: &Window, columns: usize, cursor: usize, color: u32) {
     let (x, y) = (cursor % columns, cursor / columns);
     for row in 0..16 {
         for col in 0..8 {
-            window.pixel((x * 8 + col) as u64, (y * 16 + row) as u64, color);
+            window.dot((x * 8 + col) as u64, (y * 16 + row) as u64, color);
         }
     }
 }
@@ -267,7 +330,11 @@ fn redraw_cursor(window: &Window, columns: usize) {
 
 fn hide_cursor(window: &Window, columns: usize, at: usize) {
     if CURSOR_ON.load(Relaxed) != 0 && SCROLLBACK.load(Relaxed) == 0 {
-        fill_cell(window, columns, at, bg_color());
+        let (mut x, y) = (at % columns, at / columns);
+        // SAFETY: serialized console access. Restore both halves of a covered glyph.
+        let row = unsafe { &SCREEN[y] };
+        if x > 0 && row[x][0] == WIDE_TAIL { x -= 1; }
+        render_cell(window, columns, x, y, row[x]);
     }
 }
 
@@ -310,7 +377,8 @@ fn history_line(line: usize) -> [Cell; MAX_COLS] {
 
 /// 区内上滚 n 行（cell + 像素同步；top==0 时顶行入历史）。
 fn scroll_up(window: &Window, columns: usize, top: usize, bot: usize, n: usize) {
-    for _ in 0..n {
+    let band = 16 * window.scale() as usize;
+    for _ in 0..n.min(bot - top + 1) {
         // SAFETY：单执行上下文契约。
         let screen = unsafe { &mut SCREEN };
         if top == 0 {
@@ -324,9 +392,9 @@ fn scroll_up(window: &Window, columns: usize, top: usize, bot: usize, n: usize) 
         let blank = [current_cell(0); MAX_COLS];
         screen[bot].copy_from_slice(&blank);
         // 像素面：整 16 行带上移 + 底行重绘（blank cell 的背景）。
-        for y in (top * 16)..(bot * 16) {
-            for x in 0..columns as u64 * 8 {
-                let src = window.base + (((y + 16) as u64) * window.stride + x) * 4;
+        for y in (top * band)..(bot * band) {
+            for x in 0..columns as u64 * 8 * window.scale() {
+                let src = window.base + (((y + band) as u64) * window.stride + x) * 4;
                 let color = unsafe { core::ptr::read_volatile(src as *const u32) };
                 window.pixel(x, y as u64, color);
             }
@@ -339,7 +407,8 @@ fn scroll_up(window: &Window, columns: usize, top: usize, bot: usize, n: usize) 
 
 /// 区内下滚 n 行（cell + 像素同步）。
 fn scroll_down(window: &Window, columns: usize, top: usize, bot: usize, n: usize) {
-    for _ in 0..n {
+    let band = 16 * window.scale() as usize;
+    for _ in 0..n.min(bot - top + 1) {
         // SAFETY：单执行上下文契约。
         let screen = unsafe { &mut SCREEN };
         for y in (top..bot).rev() {
@@ -349,9 +418,9 @@ fn scroll_down(window: &Window, columns: usize, top: usize, bot: usize, n: usize
         }
         let blank = [current_cell(0); MAX_COLS];
         screen[top].copy_from_slice(&blank);
-        for y in (((top + 1) * 16)..((bot + 1) * 16)).rev() {
-            for x in 0..columns as u64 * 8 {
-                let src = window.base + (((y - 16) as u64) * window.stride + x) * 4;
+        for y in (((top + 1) * band)..((bot + 1) * band)).rev() {
+            for x in 0..columns as u64 * 8 * window.scale() {
+                let src = window.base + (((y - band) as u64) * window.stride + x) * 4;
                 let color = unsafe { core::ptr::read_volatile(src as *const u32) };
                 window.pixel(x, y as u64, color);
             }
@@ -391,7 +460,7 @@ pub(super) fn scrollback_page(up: bool) {
     let Some(window) = Window::decode(BASE.load(Relaxed), GEOMETRY.load(Relaxed)) else {
         return;
     };
-    let rows = ((window.height / 16) as usize).min(MAX_ROWS);
+    let rows = ((window.height / window.scale() / 16) as usize).min(MAX_ROWS);
     let page = (rows - 1) as i32;
     scrollback(if up { page } else { -page });
 }
@@ -401,14 +470,15 @@ pub(super) fn scrollback(delta: i32) {
     let Some(window) = Window::decode(BASE.load(Relaxed), GEOMETRY.load(Relaxed)) else {
         return;
     };
-    let columns = ((window.width / 8) as usize).min(MAX_COLS);
-    let rows = ((window.height / 16) as usize).min(MAX_ROWS);
+    let columns = ((window.width / window.scale() / 8) as usize).min(MAX_COLS);
+    let rows = ((window.height / window.scale() / 16) as usize).min(MAX_ROWS);
     let count = HIST_COUNT.load(Relaxed) as usize;
     let cur = SCROLLBACK.load(Relaxed) as i64;
     let next = (cur + delta as i64).clamp(0, count as i64);
     if next != cur {
         SCROLLBACK.store(next as usize, Relaxed);
         render_view(&window, columns, rows);
+        redraw_cursor(&window, columns);
     }
 }
 
@@ -417,8 +487,8 @@ pub(super) fn scrollback_leave() {
     let Some(window) = Window::decode(BASE.load(Relaxed), GEOMETRY.load(Relaxed)) else {
         return;
     };
-    let columns = ((window.width / 8) as usize).min(MAX_COLS);
-    let rows = ((window.height / 16) as usize).min(MAX_ROWS);
+    let columns = ((window.width / window.scale() / 8) as usize).min(MAX_COLS);
+    let rows = ((window.height / window.scale() / 16) as usize).min(MAX_ROWS);
     leave_scrollback(&window, columns, rows);
 }
 
@@ -427,6 +497,7 @@ fn leave_scrollback(window: &Window, columns: usize, rows: usize) {
     if SCROLLBACK.load(Relaxed) != 0 {
         SCROLLBACK.store(0, Relaxed);
         render_view(window, columns, rows);
+        redraw_cursor(window, columns);
     }
 }
 
@@ -533,6 +604,12 @@ fn erase_cells(window: &Window, columns: usize, from: usize, to: usize) {
     let blank = current_cell(0);
     // SAFETY：单执行上下文契约。
     let screen = unsafe { &mut SCREEN };
+    let from = if from % columns > 0 && screen[from / columns][from % columns][0] == WIDE_TAIL {
+        from - 1
+    } else { from };
+    let to = if to % columns + 1 < columns && screen[to / columns][to % columns + 1][0] == WIDE_TAIL {
+        to + 1
+    } else { to };
     for cell in from..=to {
         let (x, y) = (cell % columns, cell / columns);
         screen[y][x] = blank;
@@ -545,6 +622,7 @@ fn dispatch_csi(window: &Window, columns: usize, rows: usize, fin: u8, buf: &[u8
     let (private, vals, n) = csi_params(buf, len);
     let cursor = CURSOR.load(Relaxed).min(rows * columns - 1); // 入口夹紧护不变量
     let (top, bot) = region_of(rows);
+    hide_cursor(window, columns, cursor);
     if private {
         match fin {
             b'h' if vals[0] == 25 => CURSOR_ON.store(1, Relaxed),
@@ -562,51 +640,49 @@ fn dispatch_csi(window: &Window, columns: usize, rows: usize, fin: u8, buf: &[u8
             let row = (vals[0] as usize).saturating_sub(1).min(rows - 1);
             let col = vals.get(1).copied().unwrap_or(1).saturating_sub(1) as usize;
             let col = col.min(columns - 1);
-            hide_cursor(window, columns, cursor);
             WRAP_PEND.store(0, Relaxed);
             CURSOR.store(row * columns + col, Relaxed);
         }
         b'A' => {
             let row = cursor / columns;
-            hide_cursor(window, columns, cursor);
             WRAP_PEND.store(0, Relaxed);
             CURSOR.store((row.saturating_sub(p0)) * columns + cursor % columns, Relaxed);
         }
-        b'B' => {
+        b'B' | b'e' => {
             let row = cursor / columns;
-            hide_cursor(window, columns, cursor);
             WRAP_PEND.store(0, Relaxed);
             CURSOR.store((row + p0).min(rows - 1) * columns + cursor % columns, Relaxed);
         }
-        b'C' => {
-            hide_cursor(window, columns, cursor);
+        b'C' | b'a' => {
             WRAP_PEND.store(0, Relaxed);
             let col = cursor % columns;
             CURSOR.store(cursor + (col + p0).min(columns - 1) - col, Relaxed);
         }
         b'D' => {
-            hide_cursor(window, columns, cursor);
             WRAP_PEND.store(0, Relaxed);
             let col = cursor % columns;
             CURSOR.store(cursor - (col - col.saturating_sub(p0)), Relaxed);
         }
-        b'G' => {
+        b'E' | b'F' => {
+            let row = cursor / columns;
+            let next = if fin == b'E' { (row + p0).min(rows - 1) } else { row.saturating_sub(p0) };
+            WRAP_PEND.store(0, Relaxed);
+            CURSOR.store(next * columns, Relaxed);
+        }
+        b'G' | b'`' => {
             // CHA：列绝对（1 基）。
-            hide_cursor(window, columns, cursor);
             WRAP_PEND.store(0, Relaxed);
             let col = (vals[0] as usize).saturating_sub(1).min(columns - 1);
             CURSOR.store((cursor / columns) * columns + col, Relaxed);
         }
         b'd' => {
             // VPA：行绝对（1 基）。
-            hide_cursor(window, columns, cursor);
             WRAP_PEND.store(0, Relaxed);
             let row = (vals[0] as usize).saturating_sub(1).min(rows - 1);
             CURSOR.store(row * columns + cursor % columns, Relaxed);
         }
         b'J' => {
             // ED：0=游标至末 1=首至游标 2/3=全屏（3J 滚回区同 2——历史归滚回键管）。
-            hide_cursor(window, columns, cursor);
             match vals[0] {
                 0 => erase_cells(window, columns, cursor, rows * columns - 1),
                 1 => erase_cells(window, columns, 0, cursor),
@@ -615,7 +691,6 @@ fn dispatch_csi(window: &Window, columns: usize, rows: usize, fin: u8, buf: &[u8
         }
         b'K' => {
             // EL：0=游标至行末 1=行首至游标 2=整行。
-            hide_cursor(window, columns, cursor);
             let line_start = (cursor / columns) * columns;
             match vals[0] {
                 0 => erase_cells(window, columns, cursor, line_start + columns - 1),
@@ -625,14 +700,12 @@ fn dispatch_csi(window: &Window, columns: usize, rows: usize, fin: u8, buf: &[u8
         }
         b'X' => {
             // ECH：游标起 n 格擦除（readline 常用）。
-            hide_cursor(window, columns, cursor);
-            erase_cells(window, columns, cursor, (cursor + p0 - 1).min(rows * columns - 1));
+            erase_cells(window, columns, cursor, (cursor + p0 - 1).min(cursor / columns * columns + columns - 1));
         }
         b's' => SAVED.store(cursor, Relaxed),
         b'u' => {
             let s = SAVED.load(Relaxed);
             if s != usize::MAX && s < rows * columns {
-                hide_cursor(window, columns, cursor);
                 WRAP_PEND.store(0, Relaxed);
                 CURSOR.store(s, Relaxed);
             }
@@ -646,7 +719,6 @@ fn dispatch_csi(window: &Window, columns: usize, rows: usize, fin: u8, buf: &[u8
             } else {
                 REGION.store(u64::MAX, Relaxed);
             }
-            hide_cursor(window, columns, cursor);
             WRAP_PEND.store(0, Relaxed);
             CURSOR.store(0, Relaxed);
         }
@@ -704,8 +776,8 @@ pub(super) fn put(byte: u8) {
     let Some(window) = Window::decode(BASE.load(Relaxed), GEOMETRY.load(Relaxed)) else {
         return;
     };
-    let columns = ((window.width / 8) as usize).min(MAX_COLS);
-    let rows = ((window.height / 16) as usize).min(MAX_ROWS);
+    let columns = ((window.width / window.scale() / 8) as usize).min(MAX_COLS);
+    let rows = ((window.height / window.scale() / 16) as usize).min(MAX_ROWS);
     let mut cursor = CURSOR.load(Relaxed);
     let (top, bot) = region_of(rows);
     // ---- 转义解析（先于控制/解码） ----
@@ -824,7 +896,7 @@ pub(super) fn put(byte: u8) {
     if byte == 8 {
         leave_scrollback(&window, columns, rows);
         hide_cursor(&window, columns, cursor);
-        CURSOR.store(cursor.saturating_sub(1), Relaxed);
+        if WRAP_PEND.load(Relaxed) == 0 { CURSOR.store(cursor.saturating_sub(1), Relaxed); }
         WRAP_PEND.store(0, Relaxed);
         DECODE.store(0, Relaxed);
         redraw_cursor(&window, columns);
@@ -844,7 +916,7 @@ pub(super) fn put(byte: u8) {
         hide_cursor(&window, columns, cursor);
         let col = cursor % columns;
         let next = ((col / 8) + 1) * 8;
-        cursor += if next < columns { next - col } else { columns - col };
+        cursor += next.min(columns - 1) - col;
         CURSOR.store(cursor, Relaxed);
         WRAP_PEND.store(0, Relaxed);
         DECODE.store(0, Relaxed);
@@ -883,15 +955,26 @@ pub(super) fn put(byte: u8) {
     } else {
         confont::width_of(cp)
     };
+    hide_cursor(&window, columns, cursor);
     cursor = consume_wrap(&window, columns, rows, cursor, width);
     let (x, y) = (cursor % columns, cursor / columns);
     let cell = current_cell(cp);
     // SAFETY：单执行上下文契约。
     let screen = unsafe { &mut SCREEN };
+    // Overwriting either half of a wide glyph also clears its other half.
+    let blank = current_cell(0);
+    if x > 0 && screen[y][x][0] == WIDE_TAIL {
+        screen[y][x - 1] = blank;
+        render_cell(&window, columns, x - 1, y, blank);
+    }
+    if x + width < columns && screen[y][x + width][0] == WIDE_TAIL {
+        screen[y][x + width] = blank;
+        render_cell(&window, columns, x + width, y, blank);
+    }
     screen[y][x] = cell;
     if width == 2 {
         if x + 1 < columns {
-            screen[y][x + 1] = current_cell(0); // 宽形尾格空白（头格渲染覆盖）
+            screen[y][x + 1] = current_cell(WIDE_TAIL);
         }
         if let Some(glyph) = confont::wide(cp) {
             blit_wide(&window, x, y, glyph, cell);

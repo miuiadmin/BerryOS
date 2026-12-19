@@ -340,7 +340,65 @@ def selftest() -> int:
     return 0
 
 
+LARGE = OUT.with_name('narrow16x32.bin')
+LARGE_SHA = '9772ad2bd8e1564949f892d6f19c1723179b3179a812b5a9850f542642d56281'
+
+
+WIDE_LARGE = OUT.with_name('wide28.bin')
+WIDE_SHA = 'ff05d8aa368a8c6a10da875d75987a79d238c66d6e26741c152df8f5a6260e8a'
+
+
+def large_wide() -> bytes:
+    """28x28 native CJK ink centered in a 32x32 cell, 98 bytes per glyph."""
+    font = ImageFont.truetype(str(FONT), 28)
+    data = bytearray()
+    for cp, _ in build_tables()['wide']:
+        img = Image.new('L', (28, 28))
+        ImageDraw.Draw(img).text((0, 24), chr(cp), font=font, fill=255, anchor='ls')
+        bits = 0
+        for i, v in enumerate(img.tobytes()):
+            bits = (bits << 1) | int(v >= THRESH)
+            if i % 8 == 7:
+                data.append(bits)
+                bits = 0
+    return bytes(data)
+
+
+def large_narrow() -> bytes:
+    """ASCII + NARROW_CODES order, 16x32 coverage, two 4-bit pixels per byte."""
+    tables = build_tables()
+    font = ImageFont.truetype(str(FONT), 28)
+    data = bytearray()
+    for cp in list(range(ASCII_FIRST, ASCII_LAST + 1)) + [cp for cp, _ in tables['narrow']]:
+        # Render into an oversized canvas first: proportional M/W must not be clipped.
+        img = Image.new('L', (64, 64))
+        ImageDraw.Draw(img).text((8, 32), chr(cp), font=font, fill=255, anchor='ls')
+        cell = Image.new('L', (16, 32))
+        box = img.getbbox()
+        if box:
+            ink = img.crop(box)
+            w, h = min(15, ink.width), min(32, ink.height)
+            ink = ink.resize((w, h), Image.Resampling.LANCZOS)
+            cell.paste(ink, ((16 - w) // 2, max(0, min(32 - h, box[1] - 7))))
+        pixels = cell.tobytes()
+        for a, b in zip(pixels[::2], pixels[1::2]):
+            data.append(((a + 8) // 17 << 4) | ((b + 8) // 17))
+    return bytes(data)
+
+
 def check() -> int:
+    if not WIDE_LARGE.is_file() or hashlib.sha256(WIDE_LARGE.read_bytes()).hexdigest() != WIDE_SHA:
+        print('FAIL: wide28 table drift')
+        return 1
+    if _pil_available() and WIDE_LARGE.read_bytes() != large_wide():
+        print('FAIL: wide28 regeneration mismatch')
+        return 1
+    if not LARGE.is_file() or hashlib.sha256(LARGE.read_bytes()).hexdigest() != LARGE_SHA:
+        print('FAIL: 16x32 coverage table drift')
+        return 1
+    if _pil_available() and LARGE.read_bytes() != large_narrow():
+        print('FAIL: 16x32 coverage regeneration mismatch')
+        return 1
     if not OUT.is_file():
         print("FAIL: 产物缺")
         return 1
@@ -371,6 +429,8 @@ def main() -> int:
         return check()
     data = build_file()
     OUT.write_bytes(data)
+    LARGE.write_bytes(large_narrow())
+    WIDE_LARGE.write_bytes(large_wide())
     print(f"written: {OUT} ({len(data)} bytes; sha256={hashlib.sha256(data).hexdigest()[:16]}…)")
     return 0
 

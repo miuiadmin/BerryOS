@@ -2974,8 +2974,14 @@ image-x86-shell: docs-guard
     export BERRY_X86_ECHO_ELF="$PWD/$stage/echo.elf"
     export BERRY_X86_UPPER_ELF="$PWD/$stage/upper.elf"
     export BERRY_X86_SHELL_ELF="$PWD/$stage/mini.elf"
+    features=mini-shell
+    output=out/berryos-x86_64-shell-preview.img
+    if [ "${BERRY_LARGE_CONSOLE:-0}" = 1 ]; then
+        features=mini-shell,large-console
+        output=out/berryos-x86_64-shell-large.img
+    fi
     (cd arch/x86_64 && CARGO_TARGET_DIR="$target" cargo build --locked --offline \
-        --release --features mini-shell --target x86_64-unknown-none)
+        --release --features "$features" --target x86_64-unknown-none)
     CARGO_TARGET_DIR="$target" cargo rustc --locked --offline --release -p berrydump \
         --manifest-path bootloader/berrydump/Cargo.toml --target x86_64-unknown-uefi \
         --features x86-handoff --bin berrydump-x86 -- -C link-arg=/timestamp:0
@@ -2987,7 +2993,7 @@ image-x86-shell: docs-guard
         --manifest-path tools/mkimage/Cargo.toml --example x86_shell -- \
         "$target/x86_64-unknown-uefi/release/berrydump-x86.efi" \
         "$target/x86_64-unknown-none/release/berry-x86" "$stage/ROOTFS.CPI" "$stage/mini.img"
-    mv "$stage/mini.img" out/berryos-x86_64-shell-preview.img
+    mv "$stage/mini.img" "$output"
 
 # S-2b 副核参与冒烟——十一相（`docs/SMP-S2实施设计草案-v1.0.md` §5.1 起源双相，
 # 相 3-8 = S-3b/S-4/S-5b/S-5c 逐相增扩，相 9-10 = 九刀遗漏审计清偿增扩，相 11 =

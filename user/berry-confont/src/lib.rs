@@ -52,6 +52,26 @@ pub fn narrow(cp: u32) -> Option<&'static [u8; 16]> {
     NARROW_CODES.binary_search(&cp).ok().map(|i| &NARROW_GLYPHS[i])
 }
 
+/// 28×28 宽形，按行连续打包，不按行补齐；每形 98 字节。
+pub fn large_wide(cp: u32) -> Option<&'static [u8; 98]> {
+    static DATA: &[u8; CJK_COUNT * 98] = include_bytes!("wide28.bin");
+    let i = CJK_CODES.binary_search(&cp).ok()?;
+    DATA.get(i * 98..(i + 1) * 98)?.try_into().ok()
+}
+
+/// 16×32 窄形覆盖率，逐行每字节两个像素，左侧占高四位。
+/// 由 genconfont.py 按 ASCII、NARROW_CODES 顺序生成。
+pub fn large_narrow(cp: u32) -> Option<&'static [u8; 256]> {
+    static DATA: &[u8; (CON_ASCII.len() + NARROW_CODES.len()) * 256] =
+        include_bytes!("narrow16x32.bin");
+    let i = if (ASCII_FIRST as u32..=ASCII_LAST as u32).contains(&cp) {
+        (cp - ASCII_FIRST as u32) as usize
+    } else {
+        CON_ASCII.len() + NARROW_CODES.binary_search(&cp).ok()?
+    };
+    DATA.get(i * 256..(i + 1) * 256)?.try_into().ok()
+}
+
 /// 占位框（8×16 合成件）：解码失败或无字形的码点画它。
 pub fn placeholder() -> &'static [u8; 16] {
     &PLACEHOLDER

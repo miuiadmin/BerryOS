@@ -47,7 +47,37 @@ def check_disk(image, record=None):
         elf_machine(programs[0][1], 62, name.decode())
 
 
-def pixels(path, lines):
+def large_rows(segments, font):
+    # Decode the checked-in coverage independently of the guest blitter.
+    root = ROOT / 'user/berry-confont/src'
+    wide = (root / 'wide28.bin').read_bytes()
+    narrow = (root / 'narrow16x32.bin').read_bytes()
+    widths = {cp: i for i, cp in enumerate(font['cjk'])}
+    indices = {cp: i for i, cp in enumerate([*range(32, 127), *font['latin']])}
+    rows = [bytearray() for _ in range(32)]
+    for text, ink in segments:
+        rgb = ink.to_bytes(3, 'big')
+        if text is None:
+            for row in rows:
+                row.extend(rgb * 16)
+            continue
+        palette = [bytes(round(c * a / 15) for c in rgb) for a in range(16)]
+        for cp in map(ord, text.decode()):
+            if cp in widths:
+                start = widths[cp] * 98
+                bits = f"{int.from_bytes(wide[start:start + 98], 'big'):0784b}"
+                for y, row in enumerate(rows):
+                    line = bits[(y - 2)*28:(y - 1)*28] if 2 <= y < 30 else ''
+                    row.extend(b''.join(rgb if b == '1' else bytes(3) for b in line.center(32)))
+            else:
+                start = indices[cp] * 256
+                for y, row in enumerate(rows):
+                    for pair in narrow[start + y*8:start + y*8 + 8]:
+                        row.extend(palette[pair >> 4] + palette[pair & 15])
+    return rows
+
+
+def pixels(path, lines, large=False):
     # Check every pixel of the expected text rows, including inter-glyph spacing.
     # 统一控制台字体面（wip/x86-shell-font）：字源 = berry-confont；横幅行 =
     # 分段着色（GOP['BANNER_SEGMENTS']）；终态提示符行可带实心光标格段
@@ -66,8 +96,9 @@ def pixels(path, lines):
         else:
             text = line if isinstance(line, bytes) else line.encode('ascii')
             segments = [(text, ink)]
-        for y, row in enumerate(GOP['render_line_rows'](segments, font)):
-            start = (16 * i + y) * row_bytes
+        render = large_rows if large else GOP['render_line_rows']
+        for y, row in enumerate(render(segments, font)):
+            start = ((32 if large else 16) * i + y) * row_bytes
             want = row.ljust(row_bytes, b'\0') if len(row) < row_bytes else row
             if data[start:start + row_bytes] != want:
                 return False
@@ -76,7 +107,7 @@ def pixels(path, lines):
 
 def send(sock, text):
     def keys(request):
-        for c in text + '\n':
+        for c in [*text, '\n']:
             name = {' ': 'spc', '\n': 'ret', '/': 'slash', '\b': 'backspace', '-': 'minus', '>': 'dot'}.get(c, c)
             events = [('shift', True), (name, True), (name, False), ('shift', False)] if c == '>' else [(name, True), (name, False)]
             request('input-send-event', {'events': [
@@ -142,9 +173,10 @@ def boot(args, window, damaged=False, container=None):
             def screen(name, lines):
                 if not sock.exists():
                     return False
-                path = args.output / name
+                # Transient edit checks must not change the release evidence schema.
+                path = (tmp if name == 'edit.ppm' else args.output) / name
                 qmp(sock, lambda request: request('screendump', {'filename': str(path.resolve())}))
-                return pixels(path, lines)
+                return pixels(path, lines, args.large)
 
             try:
                 if window:
@@ -152,6 +184,13 @@ def boot(args, window, damaged=False, container=None):
                     boot_lines = [GOP['BANNER_SEGMENTS'], '', 'BerryOS x86_64 | mini shell | type help',
                                   [(b'mini> ', ink), (None, ink)]]
                     wait_for(lambda: screen('boot.ppm', boot_lines), 'window boot', 90)
+                    # Correct xuname and upper brryos using physical edit keys.
+                    send(sock, 'clear')
+                    send(sock, [*'xuname', 'home', 'delete', 'right', 'end'])
+                    send(sock, [*'upper brry', 'left', 'left', 'left', 'e', 'end', 'o', 's'])
+                    edited = ['mini> uname', 'BerryOS x86_64', 'mini> upper berryos', 'BERRYOS',
+                              [(b'mini> ', ink), (None, ink)]]
+                    wait_for(lambda: screen('edit.ppm', edited), 'inline edit and cursor restore')
                     send(sock, 'clear')
                     send(sock, 'uname')
                     send(sock, 'ls')
@@ -175,7 +214,7 @@ def boot(args, window, damaged=False, container=None):
                         wait_for(lambda: screen('data.ppm', lines), 'RAM redirect pixel check')
                     # Fill the entire screen with short ls calls, then require
                     # a fresh challenge on the last rows without clearing it.
-                    rows = int((args.output / 'shell.ppm').read_bytes().split(b'\n', 2)[1].split()[1]) // 16
+                    rows = int((args.output / 'shell.ppm').read_bytes().split(b'\n', 2)[1].split()[1]) // (32 if args.large else 16)
                     history = lines[:-1]
                     for _ in range(rows // 7 + 2):
                         send(sock, 'ls')
@@ -232,6 +271,7 @@ def boot(args, window, damaged=False, container=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path)
+    parser.add_argument('--large', action='store_true', help='verify native 16x32 / 32x32 cells')
     parser.add_argument('--storage', action='store_true', help='also verify RAM and persistent data, using fresh disks')
     parser.add_argument('--containers', action='store_true', help='also boot temporary VMDK and VDI copies under QEMU')
     for key in ('code', 'vars', 'output'):
