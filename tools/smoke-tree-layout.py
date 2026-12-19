@@ -153,14 +153,15 @@ def boot(kernel, rootfs, log, timeout, *, disk=None):
                 data = log.read_bytes().replace(b'\r', b'')
                 require(b"kill user task 'user_svcmgr'" not in data, f'supervisor died: {log}')
                 require(b'KERNEL PANIC' not in data, f'kernel panic: {log}')
-                # Wait for the batch receipt: the fixture apps issue real
-                # storage RPCs (fork, FAT commit) after the APPUI line.
-                if re.search(rb'APP ok n=\d+\n', data):
+                # svcmgr sends APP and APPUI separately. Polling can observe
+                # the first line before the UI receipt has reached the UART.
+                # Wait for both complete lines; validate counts below as before.
+                if re.search(rb'APP ok n=\d+\n', data) and re.search(rb'APPUI ok n=\d+\n', data):
                     break
                 require(vm.poll() is None and b'EXC panic' not in data, f'boot failed: {log}')
                 time.sleep(0.25)
             else:
-                raise TimeoutError(f'missing batch receipt: {log}')
+                raise TimeoutError(f'missing APP or APPUI receipt: {log}')
         finally:
             if vm.poll() is None:
                 vm.terminate()
