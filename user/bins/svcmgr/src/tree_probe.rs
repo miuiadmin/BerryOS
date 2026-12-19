@@ -57,7 +57,7 @@ pub(super) fn tree_steady_arm(console: Handle) -> Option<Probe> {
         name: b"bin/berryctl", data_off: off, data_len: len,
         stdout: tx, stack_pages: 16, stdin_feed: Some(&[]), stdin_handle: None,
         args: if activate_enabled() {
-            &[b"tree-query", b"3", b"103", b"--activate"]
+            &[b"tree-query", b"3", b"103", b"--activate", b"--focus"]
         } else {
             &[b"tree-query", b"3", b"103"]
         },
