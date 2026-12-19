@@ -26,6 +26,39 @@ pub(super) fn activate_enabled() -> bool {
     berry_vmo_read(H_ROOTFS, &mut flag, off, 1) == 0 && flag == b'1'
 }
 
+// 模式 2 只签发翻页能力。锚来自只读 rootfs，绝不采信请求方自带的公钥。
+// 伴签独立存放；缺件或尺寸漂移均退回只读，不升级为模式 1。
+pub(super) fn adjust_env(out: &mut [u8; 82]) -> bool {
+    let Some((off, 1)) = cpio_find(H_ROOTFS, b"etc/tree-activate") else { return false; };
+    let mut flag = 0;
+    if berry_vmo_read(H_ROOTFS, &mut flag, off, 1) != 0 || flag != b'2' { return false; }
+    let Some((pk, 32)) = cpio_find(H_ROOTFS, b"etc/trust-pk") else { return false; };
+    if !matches!(cpio_find(H_ROOTFS, b"etc/tree-adjust.sig"), Some((_, 64))) { return false; }
+    let mut bytes = [0; 32];
+    if berry_vmo_read(H_ROOTFS, bytes.as_mut_ptr(), pk, 32) != 0 { return false; }
+    out[..18].copy_from_slice(b"BERRY_TREE_QUERY=2");
+    let digits = b"0123456789abcdef";
+    for (pair, b) in out[18..].chunks_exact_mut(2).zip(bytes) {
+        pair[0] = digits[(b >> 4) as usize];
+        pair[1] = digits[(b & 15) as usize];
+    }
+    true
+}
+
+fn signature() -> Option<Handle> {
+    let (off, 64) = cpio_find(H_ROOTFS, b"etc/tree-adjust.sig")? else { return None; };
+    let mut bytes = [0; 64];
+    let mut src = 0;
+    if berry_vmo_read(H_ROOTFS, bytes.as_mut_ptr(), off, 64) != 0
+        || berry_vmo_create(4096, 0, &mut src) != 0 { return None; }
+    let mut rd = 0;
+    let ok = berry_vmo_commit(src, 0, 4096) == 0
+        && berry_vmo_write(src, bytes.as_ptr(), 0, 64) == 0
+        && berry_handle_duplicate(src, RIGHT_READ | RIGHT_TRANSFER, &mut rd) == 0;
+    close(src);
+    ok.then_some(rd)
+}
+
 fn close(h: Handle) {
     if h != 0 {
         let _ = berry_handle_close(h);
@@ -53,15 +86,27 @@ pub(super) fn tree_steady_arm(console: Handle) -> Option<Probe> {
         eco_note(console, b"tq error");
         return None;
     };
+    let adjust = adjust_env(&mut [0; 82]);
+    let sig = if adjust {
+        let Some(h) = signature() else {
+            close(client); close(tx); close(out);
+            eco_note(console, b"tq error");
+            return None;
+        };
+        h
+    } else { 0 };
+    let gifts = [client, sig];
     let child = spawn_rootfs_elf(H_ROOTFS, &SpawnSpec {
         name: b"bin/berryctl", data_off: off, data_len: len,
         stdout: tx, stack_pages: 16, stdin_feed: Some(&[]), stdin_handle: None,
-        args: if activate_enabled() {
+        args: if adjust {
+            &[b"tree-query", b"3", b"103", b"--adjust", b"auto", b"1"]
+        } else if activate_enabled() {
             &[b"tree-query", b"3", b"103", b"--activate", b"--focus"]
         } else {
             &[b"tree-query", b"3", b"103"]
         },
-        extra_gifts: &[client],
+        extra_gifts: &gifts[..if adjust { 2 } else { 1 }],
         mmio_vmo: None, mmio_va: 0, intent: 0, force_eager: false,
         env: &[], boot_role: false,
     });
@@ -72,7 +117,7 @@ pub(super) fn tree_steady_arm(console: Handle) -> Option<Probe> {
             Some(Probe { child, out })
         }
         Err(()) => {
-            if !matches!(spawn_nomem_take(), Some(SpawnNomem::Migrated)) { close(client); }
+            if !matches!(spawn_nomem_take(), Some(SpawnNomem::Migrated)) { close(client); close(sig); }
             close(out);
             eco_note(console, b"tq error");
             None

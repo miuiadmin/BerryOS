@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Host-only tests for smoke-treeq-wire.verify (no build, QEMU, or image start)."""
 import runpy
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 SMOKE = Path(__file__).resolve().parent / "smoke-treeq-wire.py"
-VERIFY = runpy.run_path(str(SMOKE))["verify"]
+MODULE = runpy.run_path(str(SMOKE))
+VERIFY = MODULE["verify"]
 
 GOOD = (b"eco: tq prod armed\nLAUNCH ok\n"
         b"eco: tq seq=1 tree=1 frame=12 entries=14\n"
@@ -60,6 +65,62 @@ class TreeQueryWireHost(unittest.TestCase):
                 VERIFY(boot.replace(old, new), activate=True)
         with self.assertRaises(ValueError):
             VERIFY(GOOD + b"launcher: ta node=163 ok\n")
+
+        for extra in [b"launcher: tadj node=163 ok\n", b"eco: tadj page=0->1\n"]:
+            with self.assertRaises(ValueError):
+                VERIFY(boot + extra, activate=True)
+            with self.assertRaises(ValueError):
+                VERIFY(GOOD + extra)
+
+    ADJUST = GOOD.replace(b"berryctl:", b"launcher: tadj node=16909060 Ok\n"
+                          b"eco: tadj node=16909060 delta=1 status=ok\n"
+                          b"eco: tq seq=5 tree=3 frame=15 entries=10\n"
+                          b"eco: tadj page=0->1\nberryctl:")
+    PROBE = (ADJUST.replace(b" Ok", b" SignatureRequired").replace(b"status=ok", b"status=signature-required")
+             .replace(b"0->1", b"0->0"))
+
+    def test_adjust_roundtrip(self):
+        keys = []
+
+        def fake_boot(args, tmp, log, *, signed):
+            pk, sig = signed
+            self.assertEqual((len(pk), len(sig)), (32, 64))
+            node = b"\x04\x03\x02\x01" if keys else bytes(4)
+            msg = b"BerryAdjust-v1:\0TA2\x01\x04\0\0\0" + node + b"\x01\0\0\0"
+            self.assertEqual((tmp / "adjust.msg").read_bytes(), msg)
+            (tmp / "pk.der").write_bytes(bytes.fromhex("302a300506032b6570032100") + pk)
+            (tmp / "sig").write_bytes(sig)
+            subprocess.check_output(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin",
+                                     "-keyform", "DER", "-inkey", "pk.der", "-sigfile", "sig",
+                                     "-in", "adjust.msg"], cwd=tmp)
+            log.write_bytes(self.ADJUST if keys else self.PROBE)
+            keys.append(pk)
+            return ["mock"]
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(VERIFY.__globals__, boot=fake_boot):
+            args = SimpleNamespace(adjust=True, activate=False)
+            got = MODULE["run_adjust"](args, Path(td), Path(td) / "treeq-wire.log")
+        self.assertEqual(keys, [keys[0], keys[0]])
+        self.assertEqual(got["schema"], "berry.sema2.v3")
+        self.assertEqual(got["node_id"], 0x01020304)
+        self.assertEqual(got["probe"]["status"], "signature-required")
+        self.assertEqual(got["execution_evidence"]["after_page"], 1)
+        self.assertEqual(got["roundtrips"], 5)
+
+    def test_adjust_invalid(self):
+        for data, node in [(self.PROBE, 0), (self.ADJUST, 16909060)]:
+            for old, new in [(b"seq=5", b"seq=7"), (b"frame=15", b"frame=13"),
+                             (b"launcher: tadj node=16909060", b"launcher: tadj node=7"),
+                             (b"delta=1", b"delta=2"), (b"node=16909060", b"node=0"),
+                             (b"page=0->", b"page=1->"), (b"eco: tadj", b"eco: tadj eco: tadj"),
+                             (b"berryctl:", b"eco: ta node=1 status=ok\nberryctl:")]:
+                with self.subTest(old=old, node=node), self.assertRaises(ValueError):
+                    VERIFY(data.replace(old, new), adjust=True, signed_node=node)
+        for data, node in [(self.ADJUST, 0), (self.ADJUST, 5), (self.PROBE, 16909060),
+                           (self.PROBE.replace(b"0->0", b"0->1"), 0),
+                           (self.ADJUST.replace(b"0->1", b"0->0"), 16909060)]:
+            with self.assertRaises(ValueError):
+                VERIFY(data, adjust=True, signed_node=node)
 
     def test_action_cannot_hide_in_query_prefix(self):
         for action in [b"launcher: ta node=163 ok", b"eco: ta node=163 status=ok"]:
