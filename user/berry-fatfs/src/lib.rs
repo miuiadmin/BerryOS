@@ -454,36 +454,52 @@ pub fn find_free_cluster(
     // 空转到域顶（2026-12-09 对抗巡检）。
     let end = (2u64 + cluster_count as u64).min(fat_entries(fat, bits)).min(u32::MAX as u64) as u32;
     let mut c = if from < 2 { 2 } else { from };
-    while c < end {
-        let free = match bits {
-            FatBits::Fat12 => matches!(fat12_entry(fat, c), Some(FatEntry::Free)),
-            FatBits::Fat16 => {
-                // Only a zero word denotes a free cluster. The loop guard
-                // and fat_entries bound exclude partial words and empty ranges.
-                return fat[c as usize * 2..end as usize * 2]
-                    .chunks_exact(2)
-                    .position(|entry| entry == [0, 0])
-                    .map(|offset| c + offset as u32);
-            }
-            FatBits::Fat32 => {
-                // Fixed-width entries: walk the rest of the bounded range as
-                // whole 4-byte words, keeping the low 28 bits only (the
-                // reserved high nibble is masked, never validated, exactly as
-                // `fat32_entry` does). `end <= fat.len() / 4`, so every word
-                // is whole and a partial tail is never read.
-                let stop = end as usize * 4;
-                return fat[c as usize * 4..stop]
-                    .chunks_exact(4)
-                    .position(|e| u32le(e, 0) & FAT32_MASK == 0)
-                    .map(|i| c + i as u32);
-            }
-        };
-        if free {
-            return Some(c);
-        }
-        c += 1;
+    if c >= end {
+        return None;
     }
-    None
+    match bits {
+        FatBits::Fat16 => {
+            // Only a zero word denotes a free cluster. The range guard
+            // and fat_entries bound exclude partial words and empty ranges.
+            fat[c as usize * 2..end as usize * 2]
+                .chunks_exact(2)
+                .position(|entry| entry == [0, 0])
+                .map(|offset| c + offset as u32)
+        }
+        FatBits::Fat32 => {
+            // Fixed-width entries: walk the rest of the bounded range as
+            // whole 4-byte words, keeping the low 28 bits only (the
+            // reserved high nibble is masked, never validated, exactly as
+            // `fat32_entry` does). `end <= fat.len() / 4`, so every word
+            // is whole and a partial tail is never read.
+            let stop = end as usize * 4;
+            fat[c as usize * 4..stop]
+                .chunks_exact(4)
+                .position(|e| u32le(e, 0) & FAT32_MASK == 0)
+                .map(|i| c + i as u32)
+        }
+        FatBits::Fat12 => {
+            // Align to the even member of a packed pair. The two edges
+            // may be unpaired, so keep the ordinary decoder for them.
+            if c & 1 != 0 {
+                if matches!(fat12_entry(fat, c), Some(FatEntry::Free)) {
+                    return Some(c);
+                }
+                c += 1;
+            }
+            let pairs = &fat[c as usize / 2 * 3..end as usize / 2 * 3];
+            for bytes in pairs.chunks_exact(3) {
+                if bytes[0] == 0 && bytes[1] & 0x0f == 0 {
+                    return Some(c);
+                }
+                if bytes[2] == 0 && bytes[1] & 0xf0 == 0 {
+                    return Some(c + 1);
+                }
+                c += 2;
+            }
+            (c < end && matches!(fat12_entry(fat, c), Some(FatEntry::Free))).then_some(c)
+        }
+    }
 }
 
 /// 计 FAT 域 2..2+cluster_count 内 Free 项数（C-2 刀 2：df/STATFS 的卷级
@@ -1889,6 +1905,28 @@ mod tests {
                         fat16_entry(&fat[..len], idx) == Some(FatEntry::Free)
                     });
                     assert_eq!(find_free_cluster(&fat[..len], start, count, FatBits::Fat16), want);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_fat12_search_respects_nibbles_start_and_truncation() {
+        // Cluster 2 and 3 share byte 4. Exercise all combinations of
+        // their shared nibbles, with and without nonzero outer bytes.
+        for middle in 0..=u8::MAX {
+            for (lo, hi) in [(0, 0), (0, 255), (255, 0), (255, 255)] {
+                let fat = [0, 0, 0, lo, middle, hi, 0, 0, 0];
+                for len in 0..=fat.len() {
+                    for start in [0, 2, 3, 4, 5, 6, u32::MAX] {
+                        for count in [0, 1, 2, 3, 4, u32::MAX] {
+                            let table = &fat[..len];
+                            let want = (start.max(2)..2 + count.min(4)).find(|&c| {
+                                fat12_entry(table, c) == Some(FatEntry::Free)
+                            });
+                            assert_eq!(find_free_cluster(table, start, count, FatBits::Fat12), want);
+                        }
+                    }
                 }
             }
         }
