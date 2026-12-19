@@ -26,13 +26,22 @@ const EDIT_SIG: &[u8] = b"etc/tree-text-edit.sig";
 const EDIT_TEXT: &[u8] = b"etc/tree-text-edit.txt";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Route { Read, Activate, Adjust, Clock, Probe }
+enum Route { Read, Activate, Adjust, Clock, Search, Probe }
 
 fn route() -> Route {
     let Some((off, 1)) = cpio_find(H_ROOTFS, b"etc/tree-activate") else { return Route::Read; };
     let mut flag = 0;
     if berry_vmo_read(H_ROOTFS, &mut flag, off, 1) != 0 { return Route::Read; }
     let size = |name| cpio_find(H_ROOTFS, name).map(|(_, n)| n);
+    // 独立选择器精确匹配；配置不完整时不能退回到改时钟或点击。
+    if let Some((offset, len)) = cpio_find(H_ROOTFS, b"etc/tree-search") {
+        let mut b = 0;
+        return if len == 1 && berry_vmo_read(H_ROOTFS, &mut b, offset, 1) == 0 && b == b'1'
+            && flag == b'2' && size(ADJUST_SIG).is_none() && size(EDIT_SIG) == Some(64)
+            && matches!(size(EDIT_TEXT), Some(1..=32)) {
+            Route::Search
+        } else { Route::Read };
+    }
     match (flag, size(ADJUST_SIG), size(EDIT_SIG), size(EDIT_TEXT)) {
         (b'1', None, None, None) => Route::Activate,
         (b'1', None, Some(64), Some(1..=128)) => Route::Probe,
@@ -47,6 +56,7 @@ fn signed_env(route: Route, out: &mut [u8; 83]) -> Option<&[u8]> {
     let prefix: &[u8] = match route {
         Route::Adjust => b"BERRY_TREE_QUERY=2",
         Route::Clock => b"BERRY_TREE_QUERY=2t",
+        Route::Search => b"BERRY_TREE_QUERY=2s",
         _ => return None,
     };
     let (pk, 32) = cpio_find(H_ROOTFS, b"etc/trust-pk")? else { return None; };
@@ -119,7 +129,7 @@ pub(super) fn tree_steady_arm(console: Handle) -> Option<Probe> {
         return None;
     };
     let mut route = route();
-    if matches!(route, Route::Clock | Route::Adjust) && signed_env(route, &mut [0; 83]).is_none() {
+    if matches!(route, Route::Clock | Route::Search | Route::Adjust) && signed_env(route, &mut [0; 83]).is_none() {
         route = Route::Read;
     }
     let failed = || {
@@ -130,9 +140,13 @@ pub(super) fn tree_steady_arm(console: Handle) -> Option<Probe> {
     let mut text_buf = [0; gp::tree_query::TEXT_EDIT_MAX];
     let (args, sig_path): (&[&[u8]], Option<&[u8]>) = match route {
         Route::Adjust => (&[b"tree-query", b"3", b"103", b"--adjust", b"auto", b"1"], Some(ADJUST_SIG)),
-        Route::Clock | Route::Probe => {
+        Route::Clock | Route::Search | Route::Probe => {
             let Some(text) = edit_text(&mut text_buf) else { return failed(); };
-            let action: &[u8] = if route == Route::Probe { b"--probe-text-edit" } else { b"--text-edit" };
+            let action: &[u8] = match route {
+                Route::Probe => b"--probe-text-edit",
+                Route::Search => b"--text-input",
+                _ => b"--text-edit",
+            };
             (&[b"tree-query", b"3", b"103", action, b"auto", text], Some(EDIT_SIG))
         }
         Route::Activate => (&[b"tree-query", b"3", b"103", b"--activate", b"--focus"], None),
