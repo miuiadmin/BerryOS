@@ -1,5 +1,5 @@
 """Produce the test plan and RAW RGB hashes for the exact BerryOS mini-shell build.
-Run from the repository root on commit 165d780ed or an identical tree.
+Run from a clean checkout of fixture.SOURCE.
 """
 import hashlib
 import json
@@ -9,7 +9,7 @@ import sys
 import subprocess as sp
 import tomllib
 
-from fixture import PLAN, restore_envelope
+from fixture import SOURCE, stabilize_envelope, installer_hash
 
 ROOT = Path.cwd()
 sys.path.insert(0, str(ROOT / 'tools'))
@@ -19,13 +19,12 @@ font = gop['load_confont']()
 ink = gop['DEFAULT_INK']
 prompt = [(b'mini> ', ink), (None, ink)]
 
-SOURCE = '165d780ed5063095ed9a4aea969b88f24c87c461'
 
 def git(*args):
     return sp.check_output(['git', *args], text=True).strip()
 
 if git('rev-parse','HEAD') != SOURCE or git('status','--porcelain'):
-    raise SystemExit('Expected clean 165d780ed source checkout')
+    raise SystemExit(f'Expected clean {SOURCE} source checkout')
 version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
 report = {'commit':SOURCE, 'version':version}
 result = {**report, 'width':1280, 'height':800, 'modes':{}}
@@ -41,11 +40,12 @@ for mode, variant in [('Large','large'), ('Standard','preview')]:
     helpers['check_disk'](raw, report)  # ELF, EFI, .berryver, version, child binaries
     vdi = kit / f'BerryOS-{SOURCE[:9]}-{mode}.vdi'
     sp.run(['qemu-img','convert','-f','raw','-O','vdi',raw,vdi],check=True)
-    restore_envelope(mode, digest(raw), vdi)
+    stabilize_envelope(mode, digest(raw), vdi)
     sp.run(['qemu-img','check','-f','vdi',vdi],check=True)
     sp.run(['qemu-img','compare','-f','raw','-F','vdi',raw,vdi],check=True)
     disk = {'disk':vdi.name, 'sha256':digest(vdi), 'raw_sha256':digest(raw),
             'grid':'80x25' if mode=='Large' else '160x50'}
+    disk['cmd_sha256'] = installer_hash(mode, disk['sha256'])
     large = mode == 'Large'
     rows = 25 if large else 50
     render = helpers['large_rows'] if large else gop['render_line_rows']
@@ -79,10 +79,15 @@ for mode, variant in [('Large','large'), ('Standard','preview')]:
     stage('history', lines[:rows], ['pgup'])
     stage('restore', live, ['pgdn'])
     stage('resume', (lines + ['mini> upper main', 'MAIN', prompt])[-rows:], [*'upper main', 'enter'])
+    # #275: Home puts the cursor at the start of the current input. A bad
+    # implementation places ^C over 'ec', leaving 'ho stale' after it.
+    stage('cancel', ['mini> echo stale^C', prompt],
+          [*'clear', 'enter', *'echo stale', 'home', 'ctrl-c'])
+    # No extra Enter: require a fresh prompt, a cleared input buffer and Ctrl up.
+    stage('after-cancel', ['mini> echo stale^C', 'mini> pwd', '/', prompt],
+          [*'pwd', 'enter'])
     result['modes'][mode] = {**disk, 'checks':stages}
 
 plan = kit/'expected.json'
 plan.write_bytes((json.dumps(result, indent=2)+'\n').encode())
-if digest(plan) != PLAN:
-    raise ValueError('Expected byte-identical plan from run 50499712520')
 print('Plan SHA256:',digest(plan))

@@ -6,6 +6,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture import STAGES
+
 # A missing CPU feature is a host result, never a successful guest test.
 NO_ENGINE = re.compile(
     r'\bVERR_(?:VMX_NO_VMX|VMX_MSR_ALL_VMX_DISABLED|SVM_NO_SVM|SVM_DISABLED|'
@@ -20,9 +23,10 @@ def classify(report, engine, rc):
     if rc == 0 and report['status'] == 'PASS':
         if ([e['variant'] for e in entries] != ['Large', 'Standard']
                 or not all(e['observed_engine'] == engine and e['status'] == 'PASS'
-                           and len(e['checks']) == 6 for e in entries)):
+                           and tuple(c['name'] for c in e['checks']) == STAGES
+                           and all(c['status'] == 'PASS' for c in e['checks']) for e in entries)):
             raise ValueError('Incomplete hardware evidence')
-        return {'status': 'PASS', 'passed': 12}
+        return {'status': 'PASS', 'passed': 2 * len(STAGES)}
     if rc != 0 and len(entries) == 1:
         entry = entries[0]
         error = entry.get('guest_error', '')

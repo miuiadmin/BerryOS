@@ -1,8 +1,8 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 pushd "%~dp0" || exit /b 1
-set "VM=BerryOS-165d780ed-IEM-@MODE@"
-set "SOURCE=%CD%\kit\BerryOS-165d780ed-@MODE@.vdi"
+set "VM=BerryOS-@BUILD@-IEM-@MODE@"
+set "SOURCE=%CD%\kit\BerryOS-@BUILD@-@MODE@.vdi"
 set "HASH=@SHA@"
 set "VBOX=%ProgramFiles%\Oracle\VirtualBox\VBoxManage.exe"
 if not exist "%VBOX%" if defined VBOX_MSI_INSTALL_PATH set "VBOX=%VBOX_MSI_INSTALL_PATH%\VBoxManage.exe"

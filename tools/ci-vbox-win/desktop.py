@@ -91,8 +91,9 @@ class Desktop(verify.VBox):
     def start(self, source):
         if self.engine != 'interpreter':
             raise ValueError('The distributed GUI installers use IEM')
-        mode = next(k for k, v in fixture.PINS.items() if v['vdi'] == verify.digest(source))
-        self.name = 'BerryOS-165d780ed-IEM-' + mode
+        mode = next(k for k in ('Large', 'Standard')
+                    if source.name == f'BerryOS-{fixture.SOURCE[:9]}-{k}.vdi')
+        self.name = f'BerryOS-{fixture.SOURCE[:9]}-IEM-{mode}'
         script = source.parent.parent / f'Install-{mode}.cmd'
         # Refuse collisions before launching. Even the VM registration and
         # LocalAppData tree are private to this invocation.
@@ -104,7 +105,7 @@ class Desktop(verify.VBox):
         if (self.work / self.name).exists() or self.name in self.run('list', 'vms'):
             raise RuntimeError('Installer target already exists')
         with script.open('xb') as f:
-            f.write(fixture.installer(mode))
+            f.write(fixture.installer(mode, verify.digest(source)))
         self.details = {'verb': 'open', 'installer_sha256': verify.digest(script)}
         self.check_rejection(script, source)
         try:

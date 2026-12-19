@@ -17,7 +17,10 @@ import time
 import uuid
 import zlib
 
-SOURCE = '165d780ed5063095ed9a4aea969b88f24c87c461'
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fixture
+from fixture import SOURCE, STAGES
+
 WIDTH, HEIGHT = 1280, 800
 SCANS = dict(zip('qwertyuiop', range(16, 26)))
 SCANS.update(zip('asdfghjkl', range(30, 39)))
@@ -27,6 +30,8 @@ EXT = {'home': 71, 'end': 79, 'left': 75, 'right': 77, 'delete': 83, 'pgup': 73,
 
 
 def scancodes(key):
+    if key == 'ctrl-c':
+        return ['1d', '2e', 'ae', '9d']  # left Ctrl down, C down/up, Ctrl up
     prefix = ['e0'] if key in EXT else []
     code = EXT[key] if prefix else SCANS[key]
     return prefix + [f'{code:02x}'] + prefix + [f'{code + 128:02x}']
@@ -47,14 +52,20 @@ def load_plan(base, checksum):
     plan = json.loads(raw)
     if plan['commit'] != SOURCE or set(plan['modes']) != {'Large','Standard'}:
         raise ValueError('Wrong source or variants')
-    checks = {key: m['checks'] for key, m in plan['modes'].items()}
+    checks = {key: m['checks'][:6] for key, m in plan['modes'].items()}
     golden = hashlib.sha256(json.dumps(checks, sort_keys=True).encode()).hexdigest()
     if golden != '6795d39e32ef269d814900d1413c849a696ead77850d247ce73af69f619a7a72':
         raise ValueError('Input sequence or pixel reference drifted from the 165d780ed kit')
+    cancel = {key: m['checks'][6:] for key, m in plan['modes'].items()}
+    if hashlib.sha256(json.dumps(cancel, sort_keys=True).encode()).hexdigest() != (
+            'a7f3a94dbc7d3482ac874a7ef2a2f19a01329da051144feca03c12bc471d09fd'):
+        raise ValueError('Ctrl+C input sequence or expected screen changed')
     for name, mode in plan['modes'].items():
+        if mode['cmd_sha256'] != fixture.installer_hash(name, mode['sha256']):
+            raise ValueError('Installer template does not match the disk manifest')
         if mode['disk'] != f'BerryOS-{SOURCE[:9]}-{name}.vdi':
             raise ValueError('Unexpected disk name')
-        if [s['name'] for s in mode['checks']] != ['boot','edit','scroll','history','restore','resume']:
+        if tuple(s['name'] for s in mode['checks']) != STAGES:
             raise ValueError('Unexpected stages')
     return plan
 
@@ -353,16 +364,15 @@ def audit(root, plan, frontend):
             if result.get('observed_engine') != report['requested_engine']:
                 raise ValueError('No proof of hardware engine')
         if frontend == 'gui':
-            import fixture
             desktop = result['desktop']
             window = desktop['window']
             if (desktop['verb'] != 'open' or desktop['exit_code'] != 0
                     or desktop.get('tampered_disk_rejected_before_creation') is not True
-                    or desktop['installer_sha256'] != fixture.PINS[variant]['cmd']
+                    or desktop['installer_sha256'] != mode['cmd_sha256']
                     or not desktop['process_record'] or not window['title_matches']
                     or window['width'] <= 0 or window['height'] <= 0
                     or not window['visible'] or window['exe'] != 'VirtualBoxVM.exe'
-                    or window['vm'] != 'BerryOS-165d780ed-IEM-' + variant or window['pid'] <= 0):
+                    or window['vm'] != f'BerryOS-{SOURCE[:9]}-IEM-{variant}' or window['pid'] <= 0):
                 raise ValueError('Missing GUI or shell evidence')
         for stage, actual in zip(mode['checks'], result['checks']):
             path = root / variant / (stage['name']+'.png')
@@ -415,7 +425,7 @@ def main(factory=VBox):
             report['version']=box.run('--version')
             exercise(box,path,mode,entry,kit)
         expected=2 if args.mode=='Both' else 1
-        if len(report['results']) != expected or not all(e['status']=='PASS' and len(e['checks'])==6 for e in report['results']):
+        if len(report['results']) != expected or not all(e['status']=='PASS' and len(e['checks'])==len(STAGES) for e in report['results']):
             raise ValueError('Incomplete evidence')
         report['status']='PASS'
         (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
