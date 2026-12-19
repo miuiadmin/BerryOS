@@ -2,9 +2,8 @@
 """docs-audit：轮 01 遗留 P0 机检腿（总纲 :44——索引/定稿基准/取代链三方对账）。
 
 三面执法（只读 docs/ 与总纲，不改任何文档内容）：
-1. 定稿基准指纹：总纲 §4.1 :61 的核心摘要清单（可机械推导 61 件——43 单件 +
-   BerryUIControl×5 + SDK-2×4 + SMP-S3/S4×2 + PM 仿真×2 + 冻结五件）逐件
-   断言：索引在册、标签非归档族、头块无归档/取代标记。
+1. 定稿基准指纹：总纲 §4.1 核心摘要展开 62 件，索引与头块交叉核实另 11 件。
+   逐件断言：索引在册、标签非归档族、头块无归档/取代标记；总数须与 §4.1 一致。
 2. 索引覆盖对账：docs/（含子目录）每件 .md 在索引.md 有登记；索引登记但
    文件缺席即红。豁免面显式：索引.md 自身（自索引）。
 3. 取代链三方一致：
@@ -15,59 +14,67 @@
    - 淘汰账计数对账：账内件数 == 总纲声明 56；实况非现行总数 >= 56
      （后续轮次新增归档为超集，如实记录不判红）。
 
-回执 berry.docs-audit.v1；--self-test 为纯内存变异矩阵（临时目录，不碰真仓）。
+回执 berry.docs-audit.v1；--self-test 在内存中变异，不写仓库和临时目录。
 """
 import argparse
 import json
 import re
-import shutil
 import sys
-import tempfile
+from collections import Counter
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-DOCS = REPO / 'docs'
-INDEX = DOCS / '索引.md'
-MASTER = DOCS / 'BerryOS全栈整顿总纲-v1.0.md'
+INDEX = '索引.md'
+MASTER = 'BerryOS全栈整顿总纲-v1.0.md'
 
 ARCHIVE_TOKENS = ('已被取代', '历史归档', '归档-历史记录', '归档', 'superseded', 'historical')
-CURRENT_TOKENS = ('现行', 'current', '定稿')
 
 
-def head_status(text: str) -> str:
-    """头块（前 12 行）归档态：archived（十维/历史归档标记）或 superseded。"""
-    head = '\n'.join(text.splitlines()[:12])
-    if '历史归档' in head:
+def head_status(head: str) -> str:
+    """仅识别头块的状态行和原地退役标记，不把正文的历史引文算作归档。"""
+    if '历史归档' in head or re.search(r'(?im)^[ >*-]*Status: *historical\b', head):
         return 'archived'
-    if 'Superseded-by' in head:
+    if 'Superseded-by' in head or re.search(r'(?im)^[ >*-]*Status: *superseded\b', head):
         return 'superseded'
     return 'plain'
 
 
-def index_label(idx: str, name: str):
-    """索引行第二列标签（按文件名/相对路径定位行）。"""
-    m = re.search(r'^\|[^|]*' + re.escape(name) + r'[^|]*\|([^|]+)\|', idx, re.M)
-    return m.group(1).strip() if m else None
+def index_labels(idx: str):
+    """逐行只认首列完整相对路径：路线图与系统优化路线图不得互相顶替。"""
+    labels = {}
+    for line in idx.splitlines():
+        if not line.startswith('|') or line.count('|') < 3:
+            continue
+        _, cell, label, _ = line.split('|', 3)
+        if '未随仓迁移' in cell:
+            continue
+        names = re.findall(r'\[([^\]]+\.md)\]\(\1\)', cell)
+        names += re.findall(r'`([^`()\[\]\n]*\.md)`', cell)
+        for name in names:
+            if name in labels:
+                raise ValueError(f'索引重复登记: {name}')
+            labels[name] = label.strip()
+    return labels
 
 
 def is_archive_label(label):
-    return label is not None and any(t in label for t in ARCHIVE_TOKENS)
+    return label is not None and any(t in label.lower() for t in ARCHIVE_TOKENS)
 
 
-# —— 总纲 §4.1 核心摘要清单 → 文件（可机械推导 61 件；73 件的其余 12 件
-#    摘要粒度不可推导，对账面如实记覆盖数）——
-SETTLED = {
+# §4.1 核心 49 项逐项映射：44 单件 + 控件 5 + SDK 4 + SMP 2 + PM 2 + 冻结 5 = 62。
+CORE_SETTLED = {
     '版本管理标准': ['版本管理标准v1.0.md'],
     '命名与前缀规范': ['命名与前缀规范-v1.1.md'],
     'BerryOS命名体系': ['BerryOS命名体系-v1.1.md'],
     '内核定名': ['内核定名-v1.0.md'],
     '多形态规范': ['多形态产品与板级组合规范-v1.0.md'],
-    'BSP契约': ['BSP与板级平台契约标准-v1.0.md'],
+    'BSP 契约': ['BSP与板级平台契约标准-v1.0.md'],
     '能力分级规范': ['能力分级与弹性伸缩架构规范-v1.0.md'],
     '能力模型': ['能力模型设计-v1.0.md'],
     'IPC': ['IPC设计-v1.0.md'],
     '内存管理 v1.1': ['内存管理设计-v1.1.md'],
-    '系统调用 ABI v1.0': ['系统调用ABI设计-v1.0.md'],
+    '系统调用 ABI v1.0（v1 冻结 + abi.toml 单源）': ['系统调用ABI设计-v1.0.md'],
     '调度器设计 v1.2': ['调度器设计-v1.2.md'],
     '调度器白皮书': ['调度器架构白皮书-v1.1.md'],
     'AI 调度': ['AI调度设计-v1.0.md'],
@@ -110,12 +117,23 @@ SETTLED = {
     'sim 设备通道 v1.1': ['sim设备通道与契约设计-v1.1.md'],
     'PM 仿真 S2/S3': ['PM仿真S2断言实施设计-v1.0.md', 'PM仿真S3断言实施设计-v1.0.md'],
     '手表低功耗规范': ['手表低功耗与多形态电源管理规范-v1.0.md'],
-    'TCP 栈': ['TCP栈设计草案-v1.0.md'],
-    'P6-A8': ['P6-A8网络服务化设计草案-v1.0.md'],
-    'G-eco': ['G-eco编译侧设计草案-v1.0.md'],
-    '4-6 出口': ['4-6出口演示设计草案-v1.0.md'],
-    'app-0': ['app-0实施设计草案-v1.0.md'],
+    'TCP 栈/P6-A8/G-eco/4-6 出口/app-0 冻结五件': [
+        'TCP栈设计草案-v1.0.md', 'P6-A8网络服务化设计草案-v1.0.md',
+        'G-eco编译侧设计草案-v1.0.md', '4-6出口演示设计草案-v1.0.md',
+        'app-0实施设计草案-v1.0.md'],
 }
+
+# §4.1 的「在册标签与文档头块」补集。#196 总纲入库前（364eb564c^）与当前
+# 索引扣除核心、总纲自身及非现行件后，按下列两种证据得到相同的 11 件。
+EXPLICIT_SETTLED = (
+    # 索引一、二、五：首标签为「定稿」，头块无归档标记。
+    '架构综合纲领.md', '路线图-v1.2.md', '优化议程-v1.0.md', '系统优化路线图-v1.0.md',
+    '调度器API参考-v1.28.md', 'UI组件清单与实施规划-v1.0.md',
+    '显示管线调度集成指南-v1.0.md', '触摸响应设计-v1.0.md',
+    # 索引七：标签为现行，头块同时声明 Type: standard 和 Status: current。
+    '系统栏与安全区规范-v1.0.md', 'BerryMacEmulator-GPU2-v1.5.md',
+    'BerryBoot-BootProgress-P1-v1.3.md',
+)
 
 # —— §4.2 淘汰账链名 → 文件名模式（展开应恰 56 件）——
 LEDGER_PATTERNS = [
@@ -150,91 +168,120 @@ LEDGER_PATTERNS = [
     '全局版本号治理方案-v1.0.md',               # 1
 ]
 LEDGER_DECLARED = 56
-INDEX_SELF_EXEMPT = {'索引.md'}
+INDEX_SELF_EXEMPT = {INDEX}
 
 
-def all_docs():
-    return sorted(str(p.relative_to(DOCS)) for p in DOCS.rglob('*.md'))
+def expand_core(master: str):
+    """只读 §4.1 的声明与摘要，不从实施记录或索引说明中捡数。"""
+    sections = re.findall(r'^### 4\.1 [^\n]*\n(.*?)^### 4\.2 ', master, re.M | re.S)
+    if len(sections) != 1:
+        raise ValueError('总纲 §4.1 缺席或重复')
+    rows = re.findall(r'^(\d+) 件定稿基准[^\n]*?（核心：(.*?)）。', sections[0], re.M | re.S)
+    if len(rows) != 1:
+        raise ValueError('总纲 §4.1 定稿基准声明缺席或重复')
+    declared, summary = rows[0]
+    items = [item.strip() for item in summary.split('、')]
+    actual, expected = Counter(items), Counter(CORE_SETTLED.keys())
+    if actual != expected:
+        raise ValueError(f'总纲 §4.1 核心摘要漂移: 少 {list(expected - actual)}, 多 {list(actual - expected)}')
+    return int(declared), [name for item in items for name in CORE_SETTLED[item]]
+
+
+def is_current_standard(head: str, label: str) -> bool:
+    """「现行」单独不足以证明定稿，索引与标准头块须同时成立。"""
+    tags = {part.strip() for part in label.split('·')}
+    return (bool(tags & {'现行', 'current'})
+            and re.search(r'(?m)^[ >*-]*Type: *standard *$', head) is not None
+            and re.search(r'(?m)^[ >*-]*Status: *current *$', head) is not None)
+
+
+def read_documents(root: Path):
+    docs = root / 'docs'
+    return {p.relative_to(docs).as_posix(): p.read_text(encoding='utf-8')
+            for p in docs.rglob('*.md')}
 
 
 def run(root: Path):
-    """三面对账，返回回执；漂移抛 ValueError。"""
-    docs = root / 'docs'
-    idx_text = (docs / '索引.md').read_text(encoding='utf-8')
-    master = (docs / 'BerryOS全栈整顿总纲-v1.0.md').read_text(encoding='utf-8')
-    files = sorted(str(p.relative_to(docs)) for p in docs.rglob('*.md'))
+    return audit(read_documents(root), EXPLICIT_SETTLED)
+
+
+def audit(documents, explicit):
+    """三面对账；自检与真仓用同一判据，漂移抛 ValueError。"""
+    files = set(documents)
+    if not {INDEX, MASTER} <= files:
+        raise ValueError(f'审计入口缺席: {sorted({INDEX, MASTER} - files)}')
+    labels = index_labels(documents[INDEX])
+    heads = {name: '\n'.join(text.split('\n', 12)[:12]) for name, text in documents.items()}
+    head_map = {name: head_status(head) for name, head in heads.items()}
     drift = []
 
-    # —— 面 1：定稿基准指纹 ——
-    settled_files = [f for names in SETTLED.values() for f in names]
-    missing_files = [f for f in settled_files if not (docs / f).is_file()]
-    if missing_files:
-        drift.append(f'定稿基准文件缺席: {missing_files}')
-    settled_bad = []
+    # —— 面 1：独立重算显式补集，等量换件也要报错。总纲不是自身的上游基准。——
+    declared, core = expand_core(documents[MASTER])
+    candidates = {f for f in files - set(core) - {MASTER} if head_map[f] == 'plain'
+                  and labels.get(f) and not is_archive_label(labels[f])}
+    by_index = {f for f in candidates if labels[f].split('·')[0].strip() == '定稿'}
+    by_header = {f for f in candidates - by_index if is_current_standard(heads[f], labels[f])}
+    derived = by_index | by_header
+    listed = set(explicit)
+    if derived != listed:
+        drift.append(f'显式枚举漂移: 漏列 {sorted(derived - listed)}, 多列 {sorted(listed - derived)}')
+    settled_files = core + list(explicit)
+    duplicates = [f for f, count in Counter(settled_files).items() if count > 1]
+    if duplicates:
+        drift.append(f'定稿基准重复: {duplicates}')
+    if len(settled_files) != declared:
+        drift.append(f'定稿基准 {len(settled_files)} 件 != 总纲 §4.1 声明 {declared} 件')
     for f in settled_files:
-        if not (docs / f).is_file() or f not in idx_text:
-            settled_bad.append(f'{f}: 索引未登记')
+        if f not in files:
+            drift.append(f'定稿基准文件缺席: {f}')
             continue
-        label = index_label(idx_text, f)
-        if is_archive_label(label):
-            settled_bad.append(f'{f}: 索引标签归档族 [{label}]')
-        hs = head_status((docs / f).read_text(encoding='utf-8'))
-        if hs != 'plain':
-            settled_bad.append(f'{f}: 头块含归档/取代标记 [{hs}]')
-    if settled_bad:
-        drift.append(f'定稿基准漂移: {settled_bad}')
+        label = labels.get(f)
+        if not label:
+            drift.append(f'定稿基准 {f}: 索引未登记')
+        elif is_archive_label(label):
+            drift.append(f'定稿基准 {f}: 索引标签归档族 [{label}]')
+        if head_map[f] != 'plain':
+            drift.append(f'定稿基准 {f}: 头块含归档/取代标记 [{head_map[f]}]')
 
-    # —— 面 2：索引覆盖对账 ——
-    first_cells = [line.split('|')[1] for line in idx_text.splitlines()
-                   if line.startswith('|') and '|' in line[1:]]
-    def is_registered(f):
-        return f in idx_text and any(f in c for c in first_cells)
-    unregistered = [f for f in files if not is_registered(f) and f not in INDEX_SELF_EXEMPT]
+    # —— 面 2：索引覆盖对账（含子目录）——
+    unregistered = sorted(files - labels.keys() - INDEX_SELF_EXEMPT)
     if unregistered:
         drift.append(f'docs 文件未入索引: {unregistered}')
-    # 登记 = 名字出现在表格行首列（文档列）；口径表/阅读路径行的提及不算登记。
-    reg_names = set()
-    for line in idx_text.splitlines():
-        if not line.startswith('|') or '未随仓迁移' in line:
-            continue
-        first_cell = line.split('|')[1] if '|' in line[1:] else ''
-        for name in re.findall(r'\[([^\]]+)\]\(\1\)', first_cell):
-            reg_names.add(name)
-        for name in re.findall(r'`([^`()\[\]\n]*\.md)`', first_cell):
-            reg_names.add(name)
-    ghost = sorted(n for n in reg_names
-                   if '/' not in n and not (docs / n).is_file())
+    ghost = sorted(labels.keys() - files)
     if ghost:
         drift.append(f'索引登记但文件缺席: {ghost}')
 
     # —— 面 3：取代链三方一致 ——
-    ledger = set()
-    for pat in LEDGER_PATTERNS:
-        ledger.update(p.name for p in docs.glob(pat))
+    ledger = {f for f in files if '/' not in f and any(fnmatchcase(f, pat) for pat in LEDGER_PATTERNS)}
     if len(ledger) != LEDGER_DECLARED:
         drift.append(f'淘汰账展开 {len(ledger)} 件 != 总纲声明 {LEDGER_DECLARED} 件')
-    head_map = {f: head_status((docs / f).read_text(encoding='utf-8')) for f in files}
-    for f in files:
-        label = index_label(idx_text, f.split('/')[-1])
+    non_current = 0
+    for f in sorted(files):
+        label = labels.get(f)
         hs = head_map[f]
-        if hs != 'plain' and not is_archive_label(label):
+        archived = is_archive_label(label)
+        if hs != 'plain' and not archived:
             drift.append(f'取代链漂移: {f} 头块[{hs}]但索引标签非归档族 [{label}]')
-        if hs == 'plain' and is_archive_label(label):
-            name = f.split('/')[-1]
-            if name not in ledger and f not in ledger:
-                drift.append(f'取代链漂移: {f} 索引归档族但头块 plain 且不在 §4.2 淘汰账')
-    non_current = sum(1 for f in files if head_map[f] != 'plain' or is_archive_label(index_label(idx_text, f.split('/')[-1])))
+        if hs == 'plain' and archived and f not in ledger:
+            drift.append(f'取代链漂移: {f} 索引归档族但头块 plain 且不在 §4.2 淘汰账')
+        if hs != 'plain' or archived:
+            non_current += 1
     if non_current < LEDGER_DECLARED:
         drift.append(f'非现行总数 {non_current} < 淘汰账声明 {LEDGER_DECLARED}')
 
     if drift:
         raise ValueError('; '.join(drift))
 
+    note = (f'全量钉板 {len(settled_files)}/{declared}：§4.1 核心展开 {len(core)} 件，'
+            f'显式枚举 {len(explicit)} 件（索引定稿 {len(by_index)} + 现行标准头块 {len(by_header)}）')
     return {
         'schema': 'berry.docs-audit.v1',
         'settled_checked': len(settled_files),
-        'settled_declared': 73,
-        'settled_note': '总纲摘要清单可机械推导 62 件钉板；其余 11 件摘要粒度不可逐件推导，对账面如实记覆盖',
+        'settled_declared': declared,
+        'settled_sources': {'core': len(core), 'explicit': len(explicit),
+                            'index_final': len(by_index), 'current_standard': len(by_header)},
+        'settled_note': note,
+        'summary_note': note,
         'index_files': len(files),
         'ledger_files': len(ledger),
         'non_current_files': non_current,
@@ -247,92 +294,62 @@ def run(root: Path):
     }
 
 
-def _fix_baseline(docs: Path):
-    """对临时副本应用与真仓同刀的索引修复（两处标签翻转 + 两行补录）。"""
-    idx = docs / '索引.md'
-    text = idx.read_text(encoding='utf-8')
-    for name in ('BerryDesign-F3主题与基元-v1.0.md', 'BerrySession-P1SurfaceMode生产接线-v1.0.md'):
-        row = next(l for l in text.splitlines() if name in l and l.startswith('|'))
-        text = text.replace(row, row.replace('现行', '已被取代', 1), 1)
-    text = text.rstrip('\n') + '\n\n## 十七、导航与实施记录（docs-audit 补录）\n\n'
-    text += '| 文档 | 标签 | 一句话定位 |\n|------|------|-----------|\n'
-    text += '| [MIRROR.md](MIRROR.md) | 导航 · 现行 | 公仓主入口导航（旧镜像链接读者重定向；贡献/下载/漏洞报告三链） |\n'
-    text += '| [轮次实施记录.md](轮次实施记录.md) | 实施记录 · 现行 | 总纲 §3 实施轮次的逐片落地记录（随轮追加） |\n'
-    idx.write_text(text, encoding='utf-8')
-
-
-# —— 自检变异矩阵（临时目录真跑，每变异必须红）——
 def self_test() -> int:
-    import fnmatch
+    """在真仓基线上逐次只改一个输入。既不复制 docs/，也不预先修正待检索引。"""
+    docs = read_documents(REPO)
+    receipt = audit(docs, EXPLICIT_SETTLED)
+    if (receipt['settled_checked'] != 73 or receipt['settled_declared'] != 73
+            or receipt['settled_sources'] != {'core': 62, 'explicit': 11,
+                                              'index_final': 8, 'current_standard': 3}):
+        raise AssertionError(f'基准或来源拆分漂移: {receipt}')
     legs = 0
 
-    def expect_red(tag, root):
+    def expect_red(tag, changed=None, explicit=EXPLICIT_SETTLED):
         nonlocal legs
         legs += 1
         try:
-            run(root)
+            audit({**docs, **(changed or {})}, explicit)
         except ValueError as e:
             if tag not in str(e):
-                raise AssertionError(f'变异 {tag} 红因不符: {e}')
+                raise AssertionError(f'变异 {tag} 红因不符: {e}') from e
             return
         raise AssertionError(f'变异 {tag} 未红（应拒未拒）')
 
-    base = Path(tempfile.mkdtemp(prefix='docs-audit-'))
-    try:
-        shutil.copytree(DOCS, base / 'docs')
-        # 基线 = 真仓漂移修复后的形态（与落仓修复同一刀法）
-        _fix_baseline(base / 'docs')
-        run(base)
+    # 原五腿：摘定稿行、翻归档标签、摘取代标记、未登记、幽灵登记。
+    idx = docs[INDEX]
+    row = next(line for line in idx.splitlines() if line.startswith('| [版本管理标准v1.0.md]'))
+    expect_red('版本管理标准v1.0.md: 索引未登记', {INDEX: idx.replace(row + '\n', '', 1)})
+    row = next(line for line in idx.splitlines() if line.startswith('| [系统优化路线图-v1.0.md]'))
+    expect_red('取代链漂移', {INDEX: idx.replace(row, row.replace('现行', '历史归档', 1), 1)})
+    old = '策略服务用户指南-v1.1.md'
+    expect_red('取代链漂移', {old: docs[old].replace('Superseded-by', 'X', 1)})
+    expect_red('未入索引', {'ZZ-未登记草稿-v1.0.md': '# test\n'})
+    expect_red('索引登记但文件缺席', {INDEX: idx.replace('测试策略-v1.0.md', '测试策略-v1.0X.md')})
 
-        def restore():
-            shutil.rmtree(base / 'docs')
-            shutil.copytree(DOCS, base / 'docs')
+    # 显式表删一件、加幽灵件；等量换入在册普通件或重复件也不能凑满 73。
+    short = EXPLICIT_SETTLED[:-1]
+    expect_red('显式枚举漂移: 漏列', explicit=short)
+    expect_red('定稿基准文件缺席: ZZ-幽灵.md', explicit=EXPLICIT_SETTLED + ('ZZ-幽灵.md',))
+    expect_red('显式枚举漂移', explicit=short + ('命令速览.md',))
+    expect_red('定稿基准重复', explicit=short + ('版本管理标准v1.0.md',))
 
-        idx = base / 'docs' / '索引.md'
-        # ① 删一条定稿基准索引行
-        text = idx.read_text(encoding='utf-8')
-        row = next(l for l in text.splitlines() if '版本管理标准v1.0.md' in l and l.startswith('|'))
-        idx.write_text(text.replace(row + '\n', ''), encoding='utf-8')
-        expect_red('版本管理标准', base)
-        restore()
+    # 反向对账：不能只看非归档；定稿标签与头块现行身份均构成独立证据。
+    expect_red('显式枚举漂移', {INDEX: idx.replace('定稿 · 方法论基线', '草案 · 方法论基线', 1)})
+    standard = 'BerryBoot-BootProgress-P1-v1.3.md'
+    expect_red('显式枚举漂移', {standard: docs[standard].replace('Type: standard', 'Type: note', 1)})
+    expect_red('头块含归档', {standard: docs[standard].replace('Status: current', 'Status: historical', 1)})
+    master = docs[MASTER]
+    expect_red('总纲 §4.1 声明 72 件', {MASTER: master.replace('73 件定稿基准', '72 件定稿基准', 1)})
+    expect_red('核心摘要漂移', {MASTER: master.replace('SDK-2 四件', 'SDK-2 三件', 1)})
 
-        # ② 翻非基准现行件索引标签 现行→历史归档（头块 plain、非账内件——面3双向）
-        text = idx.read_text(encoding='utf-8')
-        row = next(l for l in text.splitlines() if '系统优化路线图-v1.0.md' in l and l.startswith('|'))
-        assert '现行' in row
-        idx.write_text(text.replace(row, row.replace('现行', '历史归档', 1)), encoding='utf-8')
-        expect_red('取代链漂移', base)
-        restore()
-
-        # ③ 摘头块 Superseded-by（索引仍归档、非账内件 → 红）
-        doc = base / 'docs' / '策略服务用户指南-v1.1.md'
-        text = doc.read_text(encoding='utf-8')
-        assert 'Superseded-by' in '\n'.join(text.splitlines()[:12])
-        doc.write_text(text.replace('Superseded-by', 'X', 1), encoding='utf-8')
-        expect_red('取代链漂移', base)
-        restore()
-
-        # ④ 引入未登记文件
-        (base / 'docs' / 'ZZ-未登记草稿-v1.0.md').write_text('# test\n', encoding='utf-8')
-        expect_red('未入索引', base)
-        restore()
-
-        # ⑤ 索引登记但文件缺席（对既有定稿行改指向不存在件）
-        text = idx.read_text(encoding='utf-8')
-        idx.write_text(text.replace('测试策略-v1.0.md', '测试策略-v1.0X.md'), encoding='utf-8')
-        expect_red('缺席', base)
-        restore()
-
-        print(f'docs-audit self-test: PASS（{legs} 变异全红 + 基线绿）')
-        return 0
-    finally:
-        shutil.rmtree(base, ignore_errors=True)
+    print(f'docs-audit self-test: PASS（{legs} 变异全红 + 基线绿）')
+    return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--check', action='store_true', help='对真仓跑三面（默认）')
-    ap.add_argument('--self-test', action='store_true', help='纯临时目录变异矩阵')
+    ap.add_argument('--self-test', action='store_true', help='纯内存变异矩阵')
     args = ap.parse_args()
     try:
         if args.self_test:
