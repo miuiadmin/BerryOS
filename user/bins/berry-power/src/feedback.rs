@@ -10,6 +10,8 @@ pub struct Feedback {
     applied: u32,
     #[cfg(feature = "frame-probe")]
     first_reject: Option<&'static str>,
+    #[cfg(feature = "frame-probe")]
+    expired_times: Option<(u64, u64)>,
 }
 
 impl Feedback {
@@ -21,6 +23,12 @@ impl Feedback {
     #[cfg(feature = "frame-probe")]
     pub fn take_first_reject(&mut self) -> Option<&'static str> {
         self.first_reject.take()
+    }
+
+    /// Original frame completion and receiver sample, only for an expired first packet.
+    #[cfg(feature = "frame-probe")]
+    pub fn take_expired_times(&mut self) -> Option<(u64, u64)> {
+        self.expired_times.take()
     }
 
     pub fn drain(
@@ -50,7 +58,15 @@ impl Feedback {
                 let result = if nh != 0 {
                     Err("handles")
                 } else if let Some(msg) = bytes.get(..nb) {
-                    self.receiver.try_accept(msg, now()).map_err(|why| match why {
+                    let at = now();
+                    let outcome = self.receiver.try_accept(msg, at);
+                    if self.rejected == 0 && outcome == Err(Reject::Expired) {
+                        // Expired implies that the receiver validated the full BFR1 packet.
+                        let mut bytes = [0; 8];
+                        bytes.copy_from_slice(&msg[8..]);
+                        self.expired_times = Some((u64::from_le_bytes(bytes), at));
+                    }
+                    outcome.map_err(|why| match why {
                         Reject::Malformed => "malformed",
                         Reject::Replay => "replay",
                         Reject::Future => "future",
@@ -175,6 +191,8 @@ mod tests {
                 250_000_011
             });
             assert_eq!(f.take_first_reject(), expected);
+            assert_eq!(f.take_expired_times(), expected.map(|_| (10, 250_000_011)));
+            assert_eq!(f.take_expired_times(), None);
             assert_eq!(f.take_first_reject(), None);
         }
         assert_eq!(ticks, 6);
