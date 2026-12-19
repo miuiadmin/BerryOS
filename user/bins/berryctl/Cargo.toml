@@ -40,6 +40,9 @@ berry-guiproto = { path = "../../berry-guiproto" }
 berry-libc = { path = "../../berry-libc" }
 berry-psproto = { path = "../../berry-psproto" }
 
+[dev-dependencies]
+berry-guiproto = { path = "../../berry-guiproto" }
+
 [profile.release]
 opt-level = "z"
 lto = true

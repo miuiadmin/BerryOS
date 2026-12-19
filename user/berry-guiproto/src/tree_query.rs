@@ -3,6 +3,9 @@
 //! 52B P0 流放在调用方独占的带外缓冲，不塞进 256B 消息。
 //! 接线方须先核验会话能力和实际映射范围，再提供同一呈现帧的完整快照。
 
+mod text_edit;
+pub use text_edit::{TextEdit, TEXT_EDIT_FRAME_MAX, TEXT_EDIT_MAX, TEXT_EDIT_MESSAGE_MAX};
+
 use super::{ST_BAD, ST_OK};
 
 // 本地协议域标识，不占用 WM/present/input 的 op 空间。
@@ -207,6 +210,8 @@ pub enum ActionStatus {
     NotFocusable,
     NotAdjustable = 7,
     SignatureRequired = 8,
+    NotEditable = 9,
+    TextTooLong = 10,
 }
 
 impl ActionStatus {

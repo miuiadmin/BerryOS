@@ -61,6 +61,8 @@
 
 **轮 05/12：签名 Adjust**。沿用只读会话前提，模式 `etc/tree-activate=2` 仅授权桌面页容器，不继承模式 1 的点击权。只读 rootfs 提供 `etc/trust-pk`（32 B Ed25519 公钥）和 `etc/tree-adjust.sig`（64 B 原始伴签），缺件降为只读。svcmgr 只向 berryctl 交付只读伴签副本；`berryctl tree-query 3 103 --adjust auto 1` 取当前页，发送 16 B 小端 TA2 v1（seq、node_id、非零 i32 delta）加伴签。签名消息为 ASCII `BerryAdjust-v1:`、当前页 u8、完整 16 B 帧。launcher 先检查会话水位、验签，再核活树页容器、前台、可见及禁用状态，沿键盘翻页路径重挂；模式 1 或签名失败返回 SignatureRequired。会话内防重放，离线伴签是可跨启动复用的固定诊断授权，不提供跨启动一次性票据。`python3 -B tools/smoke-treeq-wire.py --adjust --output out/adjust` 用临时密钥实靴两次，错节点签名保页，签名正确再由下一帧 P0 复查翻页。未授权普通 shell、任意控件或文本编辑。
 
+**轮 05/12：SEM-A2 TextEdit v1（仅宿主合同）**。`TE` + 版本 1 + 保留 0 + 非零 seq、node_id（各 u32 LE）+ 字节长 u16 LE + 1..128 B 无 NUL 的 UTF-8 全文，恰长，无隐式截断。复用查询会话水位，完整读树后才接受动作；32 B 应答回显域、序号，状态沿用 SignatureRequired=8，新增 NotEditable=9、TextTooLong=10，其余保留字节清零。宿主 `--text-edit <正整数节点> <文本>` 预检与 Adjust 同受模式 2 约束；Ed25519 64 B 伴签覆盖 ASCII `BerryTextEdit-v1:` + 当前页 u8 + 完整 TE 帧，信任锚来自会话，Adjust 签名不可代用。`berry-guiproto/tests/sema2_te.rs` 以金向量对拍 `berry.sema2-te.v1`，不记录文本。仅会话内防重放；客机仍拒绝文本编辑，未接 TextInputState、控件能力与焦点复核、实际发送或实靴。
+
 ## §4 文档治理
 
 ### 4.1 定稿基准保护（禁止重复调研或重投票）
