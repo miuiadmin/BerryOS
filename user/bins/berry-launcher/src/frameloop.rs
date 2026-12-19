@@ -326,6 +326,7 @@ struct LoopHost {
     native_keys: Handle,
     /// 只读诊断独占原空 stdin 槽，与原生键盘互斥。
     tree_query_h: Handle,
+    tree_activate: bool,
     tree_query: gp::tree_query::Session,
     tree_query_pending: Option<(Handle, [u8; gp::tree_query::REQUEST_LEN])>,
     tablet_down: bool,
@@ -520,9 +521,10 @@ pub fn run(
             berry_libc::io::stdin_h()
         } else { 0 },
         tree_query_h: if prod_form && !smoke && std::env::var_os("BERRY_DESKTOP_KEYS").is_none()
-            && std::env::var("BERRY_TREE_QUERY").as_deref() == Ok("1") {
+            && matches!(std::env::var("BERRY_TREE_QUERY").as_deref(), Ok("1" | "activate")) {
             berry_libc::io::stdin_h()
         } else { 0 },
+        tree_activate: prod_form && !smoke && std::env::var("BERRY_TREE_QUERY").as_deref() == Ok("activate"),
         tree_query: gp::tree_query::Session::default(),
         tree_query_pending: None,
         hw,
@@ -775,7 +777,32 @@ fn smoke_semantic_target(ui: &UiMain, desktop: &Desktop, snap: &SemSnapshot, pre
 }
 
 impl LoopHost {
-    fn tree_query_recv(&mut self, ui: &mut UiMain) {
+    fn activate_live(&mut self, ui: &mut UiMain, id: u32, now: u64) -> gp::tree_query::ActionStatus {
+        use gp::tree_query::ActionStatus as S;
+        if !self.tree_activate || self.fgst.fg || self.covered_by_app() || self.switcher.is_some()
+            || self.opening.is_some() || self.pending_spawn.is_some() || self.desktop.tabs.cur != 0 {
+            return S::Unsupported;
+        }
+        // 派发前重新观察，不能把旧树序号或线上的数值强转成 NodeId。
+        let Some(snap) = SemSnapshot::dump(ui) else { return S::Unsupported; };
+        let Some(i) = snap.scratch[..snap.entries()].iter().position(|r| r.node_id == id)
+            else { return S::NoSuchNode; };
+        let r = &snap.scratch[i];
+        if r.actions & A11Y_ACTION_ACTIVATE == 0 || r.role != berry_ui::ROLE_BUTTON { return S::NotActivate; }
+        if r.state & A11Y_STATE_VISIBLE == 0 { return S::NotVisible; }
+        if r.state & A11Y_STATE_DISABLED != 0 { return S::Disabled; }
+        let Some(node) = ui.a11y_iter().nth(i).map(|e| e.node) else { return S::NoSuchNode; };
+        let x = u32::from(r.x) + u32::from(r.w) / 2;
+        let y = u32::from(r.y) + u32::from(r.h) / 2;
+        if ui.node_at(x, y) != Some(node) { return S::NotVisible; }
+        // 仅桌面有主格；导航、壁纸与占位格不属于本动作域。
+        if click_cell_app_id(node, &self.desktop).is_none() { return S::Unsupported; }
+        self.dispatch_desktop_click(ui, node, now);
+        // 前台切换或点击去重可以吞掉点击，不把这些情况报为成功。
+        if self.pending_spawn.is_some() || self.opening.is_some() { S::Ok } else { S::Unsupported }
+    }
+
+    fn tree_query_recv(&mut self, ui: &mut UiMain, now: u64) {
         if self.tree_query_h == 0 || !self.launched || self.tree_query_pending.is_some() { return; }
         let mut raw = [0u8; 256];
         let mut hs = [0 as Handle; 8];
@@ -783,6 +810,20 @@ impl LoopHost {
         let mut nh = hs.len();
         let rc = berry_channel_recv(self.tree_query_h, raw.as_mut_ptr(), &mut n, hs.as_mut_ptr(), &mut nh);
         if rc != 0 { return; }
+        if nh == 0 {
+            // 与读请求共用防重放水位，先消耗序号，再做不可重试的点击。
+            if let Some(req) = self.tree_query.take_activate(&raw[..n]) {
+                let status = self.activate_live(ui, req.node_id, now);
+                if status == gp::tree_query::ActionStatus::Ok {
+                    elog!("launcher: ta node={} ok", req.node_id);
+                } else {
+                    elog!("launcher: ta node={} {:?}", req.node_id, status);
+                }
+                let reply = req.reply(status);
+                let _ = berry_channel_send(self.tree_query_h, reply.as_ptr(), reply.len(), core::ptr::null(), 0);
+            }
+            return;
+        }
         let mut size = 0;
         if nh != 1 || !self.tree_query.accepts(&raw[..n])
             || berry_vmo_get_size(hs[0], &mut size) != 0 || size != 4096
@@ -822,8 +863,8 @@ impl LoopHost {
         if berry_channel_send(self.tree_query_h, rep.as_ptr(), rep.len(), core::ptr::null(), 0) == 0 {
             self.tree_query = next;
         }
-        // 固定三次诊断结束后不再轮询；stdin 句柄仍由 libc 持有。
-        if gp::tree_query::Request::parse(&raw).is_some_and(|req| req.seq == 3) {
+        // 只读三轮或动作后复查结束后不再轮询；stdin 句柄仍由 libc 持有。
+        if gp::tree_query::Request::parse(&raw).is_some_and(|req| req.seq >= if self.tree_activate { 7 } else { 3 }) {
             self.tree_query_h = 0;
         }
     }
@@ -851,7 +892,7 @@ impl appshell::pump::HostHooks for LoopHost {
         //    即查一次表（flush 内 poll_fg）：应用若已建窗，熄灯帧就是带内
         //    帧而不是盖住它的整帧。
         self.flush_pending_spawn(ui, t_now);
-        self.tree_query_recv(ui);
+        self.tree_query_recv(ui, t_now);
         if self.native_keys != 0 {
             let mut bytes = [0u8; 256];
             for _ in 0..8 {

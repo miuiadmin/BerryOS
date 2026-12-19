@@ -27,6 +27,26 @@ class TreeQueryWireHost(unittest.TestCase):
         self.assertTrue(got["capacity_check"]["ok"])
         self.assertTrue(got["production_form"])
 
+    def test_activate(self):
+        events = (b"launcher: ta node=4294967295 NoSuchNode\n"
+                  b"eco: ta node=4294967295 status=no-such-node\n"
+                  b"launcher: ta node=8 NotActivate\n"
+                  b"eco: ta node=8 status=not-activate\n"
+                  b"launcher: ta node=163 ok\n"
+                  b"eco: ta node=163 status=ok\n"
+                  b"eco: app CONTACTS it 03\n"
+                  b"eco: tq seq=7 tree=3 frame=15 entries=14\n")
+        boot = GOOD.replace(b"berryctl:", events + b"berryctl:")
+        self.assertEqual(VERIFY(boot, activate=True)["node_id"], 163)
+        for old, new in [(b"frame=15", b"frame=13"), (b"CONTACTS", b"other"),
+                         (b"node=163 ok", b"node=162 ok"), (b"NotActivate", b"ok"),
+                         (b"status=no-such-node", b"status=ok"), (b"seq=7", b"seq=6"),
+                         (events, events * 2), (events, b"")]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                VERIFY(boot.replace(old, new), activate=True)
+        with self.assertRaises(ValueError):
+            VERIFY(GOOD + b"launcher: ta node=163 ok\n")
+
     def test_mutations_rejected(self):
         mutations = {
             "missing client": GOOD.replace(b"berryctl: tree-query done rounds=3 probe=103\n", b""),
