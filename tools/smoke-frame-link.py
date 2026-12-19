@@ -276,7 +276,10 @@ def run(out):
                 '-pflash', tmp/'vars.fd', '-drive', f'if=none,file={disk},format=raw,id=bb,snapshot=on',
                 '-device', 'qemu-xhci', '-device', 'usb-storage,drive=bb', '-device', 'ramfb']
         with log.open('xb') as stream, child(args, stdin=sp.DEVNULL, stdout=stream, stderr=sp.STDOUT) as proc:
-            deadline = time.monotonic() + 360
+            # 共享 runner 的 TCG 冷启动包含内核、rootfs、EFI probe 和 frame
+            # workload；构建门已在前面完成，运行门给足 15 分钟，避免宿主
+            # 抢占把功能正确的 guest 判成 probe timeout。
+            deadline = time.monotonic() + 900
             while True:
                 require(proc.poll() is None, 'guest exited before controlled shutdown')
                 require(time.monotonic() < deadline, 'frame probe timeout')
