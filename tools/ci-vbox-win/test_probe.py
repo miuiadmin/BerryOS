@@ -10,6 +10,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import accelerators
+import direct
 import fixture
 import hardware
 import verify
@@ -74,6 +75,25 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(verify.engine_from_log([marker, 'Falling back on IEM']), 'unconfirmed')
         self.assertEqual(verify.engine_from_log(['NEM: Created partition']), 'unconfirmed')
         self.assertEqual(verify.engine_from_log(['NEM: Successfully set up partition']), 'native-api')
+
+    def test_direct_host_engine_binding(self):
+        # Synthetic metadata only. Not a substitute for actual frame checks.
+        host = dict(os='Ubuntu 24.04 test', arch='x86_64', source=fixture.SOURCE, plan=hardware.PLAN,
+                    package=direct.PACKAGE, package_sha256=direct.SHA256, extensions=['AMD-V'])
+        rows = [dict(variant=mode, machine=f'test-{i}', observed_engine='hwvirt',
+                     hypervisor=['HM: Using AMD-V implementation 2.0'])
+                for i, mode in enumerate(hardware.MODES)]
+        report = dict(version='7.2.24r175303', commit=fixture.SOURCE, plan_sha256=hardware.PLAN,
+                      requested_engine='hwvirt', requested='Both', frontend='headless',
+                      backend='VirtualBox', status='PASS', results=rows)
+        self.assertEqual(direct.check_binding(host, report), 'AMD-V')
+        for bad_host in (dict(host, os='Windows'), dict(host, extensions=['VT-x']), dict(host, extensions=[])):
+            with self.assertRaises(ValueError):
+                direct.check_binding(bad_host, report)
+        for change in (dict(machine='test-0'), dict(hypervisor=['NEM: Successfully set up partition']),
+                       dict(hypervisor=['HM: Using AMD-V implementation 2.0','Falling back on IEM'])):
+            with self.assertRaises(ValueError):
+                direct.check_binding(host, dict(report, results=[rows[0],dict(rows[1], **change)]))
 
     def test_archive_rejects_non_evidence(self):
         with tempfile.TemporaryDirectory() as td:

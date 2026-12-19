@@ -62,6 +62,40 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  direct-hm:
+    name: Ubuntu x86_64 · VirtualBox direct HM (not a Windows result)
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci-vbox-win
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vbox-inputs
+          path: kit
+      - name: Set up the pinned Oracle package on the disposable runner
+        env:
+          BERRY_RUNNER_TYPE: ${{ runner.environment }}
+        run: bash tools/ci-vbox-win/hosted-hm.sh
+      - name: Require two HM sessions, exact backend markers and all 16 frames
+        run: |
+          python3 -I -B tools/ci-vbox-win/direct.py --kit kit --output direct
+          python3 -I -B tools/ci-vbox-win/direct.py --kit kit --audit direct
+      - name: Collect only HM provenance, report and guest frames
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vbox-linux-hm
+          path: |
+            direct/host.json
+            direct/guest/report.json
+            direct/guest/*/*.png
+          if-no-files-found: warn
+          retention-days: 7
+
   windows:
     name: ${{ matrix.os }} · ${{ matrix.task }}
     needs: images
