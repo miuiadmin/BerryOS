@@ -89,9 +89,19 @@ def verify(raw):
     boosts = [row for row in timely if row[3] == stamps[row[1]] * 128
               and row[4] >= row[6] >= 1 and row[5] == 0]
     rejected = max((row[5] for row in matched), default=0)
+    detail = ''
+    rejection = re.search(rb'BFR REJECT first=(handles|oversize|malformed|replay|future|expired)'
+                          rb'(?: stamp=(\d{1,20}) at=(\d{1,20}))?\n', data[ready:end])
+    if rejection:
+        reason, stamp, at = rejection.groups()
+        detail = f' first_reject={reason.decode()}'
+        if reason == b'expired' and stamp is not None and int(stamp) in stamps:
+            age = int(at) - int(stamp)
+            if age > TTL:
+                detail += f' stamp={int(stamp)} age_ns={age} over_ttl_ns={age - TTL}'
     raise ValueError('no correlated successful boost and expired withdrawal: '
                      f'sends={len(senders)} pm={len(rows)} matched={len(matched)} '
-                     f'timely={len(timely)} boosts={len(boosts)} max_rejected={rejected}')
+                     f'timely={len(timely)} boosts={len(boosts)} max_rejected={rejected}{detail}')
 
 
 def self_test():
@@ -126,7 +136,16 @@ def self_test():
             continue
         raise AssertionError(prefix)
     no_pm = b''.join(line for line in good.splitlines(keepends=True) if not line.startswith(b'BFR PM '))
+    # A rejection can be traced before the producer prints TX. Old archives
+    # have no timestamps and must still produce a useful failure message.
+    def rejected_before_tx(line):
+        return no_pm.replace(b'BFR TX ', line + b'\nBFR TX ', 1)
+
     for sample, expected in [
+        (rejected_before_tx(b'BFR REJECT first=expired stamp=160000000 at=410000001'),
+         'first_reject=expired stamp=160000000 age_ns=250000001 over_ttl_ns=1'),
+        (rejected_before_tx(b'BFR REJECT first=expired'), 'first_reject=expired'),
+        (rejected_before_tx(b'BFR REJECT first=replay'), 'first_reject=replay'),
         (no_pm, 'sends=3 pm=0 matched=0 timely=0 boosts=0 max_rejected=0'),
         (good.replace(b'fr=1/0/1', b'fr=1/2/1'), 'timely=1 boosts=0 max_rejected=2'),
         (good.replace(b'at=180000000', b'at=410000001').replace(
@@ -140,7 +159,7 @@ def self_test():
         else:
             raise AssertionError(expected)
     test_cleanup()
-    print('frame-link verifier: positive, 23 negative fixtures, 4 diagnostic checks and cleanup passed')
+    print('frame-link verifier: positive, 23 negative fixtures, 7 diagnostic checks and cleanup passed')
 
 
 def digest(path):
