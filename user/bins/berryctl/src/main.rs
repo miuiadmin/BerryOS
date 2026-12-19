@@ -945,8 +945,21 @@ fn tree_activate(ch: Handle, records: &[u8]) -> Option<()> {
     Some(())
 }
 
-// 只读模式三轮；动作模式保留前三轮，4/5 号作拒绝探针，6 号点按，7 号复查帧号。
-fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool) -> Option<()> {
+fn tree_focus(ch: Handle, records: &[u8]) -> Option<()> {
+    let r = records.chunks_exact(tq::RECORD_LEN).find(|r| {
+        let role = r[16]; let actions = r[17]; let state = r[18];
+        (role == 1 || role == 2) && actions & 1 != 0 && state & 1 != 0 && state & 4 == 0
+    })?;
+    let node_id = u32::from_le_bytes(r[..4].try_into().ok()?);
+    let req = tq::Focus { seq: 8, node_id };
+    let wire = req.encode()?;
+    if berry_channel_send(ch, wire.as_ptr(), wire.len(), core::ptr::null(), 0) != 0 { return None; }
+    let mut msg = [0; 256]; let n = tree_recv(ch, &mut msg)?;
+    if req.parse_reply(&msg[..n])? != tq::ActionStatus::Ok { return None; }
+    println!("eco: tf node={node_id} status=ok"); Some(())
+}
+
+fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool) -> Option<()> {
     use berry_sys::{berry_handle_duplicate, berry_vmo_commit, berry_vmo_create, berry_vmo_read,
                     berry_vmo_write, RIGHT_TRANSFER, RIGHT_WRITE};
     let ch = gift2_h();
@@ -958,7 +971,7 @@ fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool) -> Option<()> {
     let mut frame = 1;
     let mut tree = 0;
     let mut last_size = 0;
-    for seq in (1..=rounds).chain(activate.then_some(7)) {
+    for seq in (1..=rounds).chain(activate.then_some(7)).chain(focus.then_some(9)) {
         let cap = if seq == 2 { capacity } else { tq::MAX_BYTES };
         let request = tq::Request { seq, capacity: cap as u32 };
         let req = request.encode()?;
@@ -989,6 +1002,7 @@ fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool) -> Option<()> {
                 last_size = bytes;
                 println!("eco: tq seq={seq} tree={tree} frame={frame} entries={}", bytes / tq::RECORD_LEN);
                 if activate && seq == 3 { tree_activate(ch, &data[..bytes])?; }
+                if focus && seq == 3 { tree_focus(ch, &data[..bytes])?; }
             }
             tq::Reply::TooSmall { required } if seq == 2 && required == last_size
                 && data.iter().all(|&b| b == 0xa5) => {
@@ -1112,16 +1126,23 @@ fn main() {
     if sub == "tree-query" {
         let rounds = args.get(2).map_or(Some(3), |x| x.parse::<u32>().ok());
         let cap = args.get(3).map_or(Some(103), |x| x.parse::<usize>().ok());
-        let activate = args.len() == 5 && args[4] == "--activate" && rounds == Some(3);
+        let activate = args.iter().any(|a| a == "--activate") && rounds == Some(3);
+        let focus = args.iter().any(|a| a == "--focus") && rounds == Some(3);
+        // SEM-A2 边界：Adjust/TextEdit 生产面未验签不开放（协议未定义生产
+        // 帧）——客户端直接拒，不发帧（诚实面）。
+        if args.iter().any(|a| a == "--adjust" || a == "--text-edit") {
+            eprintln!("berryctl: tree-query {} unsupported: production dispatch requires signed authorization", args.iter().find(|a| *a == "--adjust" || *a == "--text-edit").map(|s| s.as_str()).unwrap_or("action"));
+            exit(2);
+        }
         match (rounds, cap) {
-            (Some(n @ 1..=3), Some(c @ 1..=tq::MAX_BYTES)) if args.len() <= 4 || activate => {
-                if tree_query_cmd(n, c, activate).is_none() {
+            (Some(n @ 1..=3), Some(c @ 1..=tq::MAX_BYTES)) if args.len() <= 4 || activate || focus => {
+                if tree_query_cmd(n, c, activate, focus).is_none() {
                     eprintln!("berryctl: tree-query failed");
                     exit(1);
                 }
                 exit(0);
             }
-            _ => { eprintln!("usage: berryctl tree-query [rounds] [probe-capacity] [--activate]"); exit(2); }
+            _ => { eprintln!("usage: berryctl tree-query [rounds] [probe-capacity] [--activate] [--focus]"); exit(2); }
         }
     }
     if sub == "desktop" {
