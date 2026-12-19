@@ -14,7 +14,8 @@
 用法：
   python3 tools/api1_manifest.py --write     # 重产 docs/api1-manifest.json
   python3 tools/api1_manifest.py --check     # 核对 docs/api1-manifest.json 零漂移
-  python3 tools/api1_manifest.py --selftest  # 7 腿纯合成自检
+  python3 tools/api1_manifest.py --selftest  # 8 腿纯合成自检
+  python3 tools/api1_manifest.py --promotion-check  # 实验面升档前置门（只检查，不升档）
 """
 
 from __future__ import annotations
@@ -210,20 +211,41 @@ def run_selftest() -> int:
             s_live["sdk_frozen"] + s_live["sdk_deprecated"] == s_live["sdk_items"]
         assert s_live["sdk_frozen"] == 0, "api1 未冻结任何 SDK 面"
         assert s_live["sdk_experimental"] >= 65
-    print("api1_manifest selftest: 7 腿全绿（缺件/确定性/对账/计数/篡改/真仓/稳定性分布）")
+    assert promotion_check(ROOT) == 0, "8) promotion gate must preserve experimental semantic ledger"
+    print("api1_manifest selftest: 8 腿全绿（缺件/确定性/对账/计数/篡改/真仓/稳定性分布/升档门）")
     return 0
 
+
+def promotion_check(root: Path) -> int:
+    wire = tomllib.loads((root / "tools" / "wire_api.toml").read_text(encoding="utf-8"))
+    sem = [x for x in wire.get("op", []) if x.get("proto") == "berry-semproto"]
+    if not sem:
+        print("promotion gate: semantic session wire ledger missing", file=sys.stderr)
+        return 1
+    bad = [x["name"] for x in sem if x.get("stability") != "experimental"]
+    if bad:
+        print("promotion gate: semantic surfaces must remain experimental: " + ",".join(bad), file=sys.stderr)
+        return 1
+    missing = [x["name"] for x in sem if not x.get("since")]
+    if missing:
+        print("promotion gate: missing since metadata: " + ",".join(missing), file=sys.stderr)
+        return 1
+    print(f"promotion gate: {len(sem)} semantic wire surfaces remain experimental; no upgrade performed")
+    return 0
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--write", action="store_true", help="生成/覆盖 docs/api1-manifest.json")
     ap.add_argument("--check", action="store_true", help="检查 docs/api1-manifest.json 与四源 TOML 一致")
-    ap.add_argument("--selftest", action="store_true", help="运行 6 腿合成自检")
+    ap.add_argument("--selftest", action="store_true", help="运行 8 腿合成自检")
+    ap.add_argument("--promotion-check", action="store_true", help="检查升档前置但不改变稳定性")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = ap.parse_args()
 
     if args.selftest:
         return run_selftest()
+    if args.promotion_check:
+        return promotion_check(ROOT)
     if args.write:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(render_manifest_json(build_manifest(ROOT)), encoding="utf-8")

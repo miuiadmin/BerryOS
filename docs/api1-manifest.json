@@ -4,8 +4,8 @@
   "abi_revision": 1,
   "summary": {
     "syscalls": 73,
-    "wire_protos": 6,
-    "wire_ops": 78,
+    "wire_protos": 7,
+    "wire_ops": 84,
     "sdk_items": 201,
     "sdk_stable": 106,
     "sdk_experimental": 95,
@@ -904,6 +904,41 @@
           "op": 13,
           "name": "OP_EP_SYNC",
           "stability": "frozen"
+        }
+      ]
+    },
+    {
+      "name": "berry-semproto",
+      "ops": [
+        {
+          "op": 1,
+          "name": "TREE_QUERY",
+          "stability": "experimental"
+        },
+        {
+          "op": 2,
+          "name": "SEM_ACTIVATE",
+          "stability": "experimental"
+        },
+        {
+          "op": 3,
+          "name": "SEM_FOCUS",
+          "stability": "experimental"
+        },
+        {
+          "op": 4,
+          "name": "SEM_ADJUST",
+          "stability": "experimental"
+        },
+        {
+          "op": 5,
+          "name": "SEM_TEXT_EDIT",
+          "stability": "experimental"
+        },
+        {
+          "op": 6,
+          "name": "SEM_SEARCH_FILTER",
+          "stability": "experimental"
         }
       ]
     },
