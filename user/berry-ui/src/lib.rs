@@ -2804,6 +2804,15 @@ impl<const N: usize> Ui<N> {
         self.focus
     }
 
+    /// 读取活树文本属性；非文本节点或失效节点返回 None。
+    pub fn text_content(&self, node: NodeId) -> Option<&[u8]> {
+        let idx = self.slot_of(node).ok()? as usize;
+        match self.nodes[idx].as_ref().map(|n| &n.props) {
+            Some(Props::Text(p)) => Some(p.text.as_bytes()),
+            _ => None,
+        }
+    }
+
     /// 读输入内容（侧表——props 只载约束）。没写过内容的输入框返回 None。
     pub fn input_text(&self, node: NodeId) -> Option<&[u8]> {
         let k = self.input_slot_of(node)?;

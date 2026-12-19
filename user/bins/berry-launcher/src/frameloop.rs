@@ -1675,7 +1675,18 @@ impl LoopHost {
             if let Some((buf, len)) = take_bui_hot2_runtime() {
                 if ui.set_text(self.desktop.clock, &buf[..len]).is_ok() {
                     self.bui_generation = self.bui_generation.saturating_add(1);
-                    println!("launcher: BUISWAP gen={} ok", self.bui_generation);
+                    // 从活树 Props::Text 读回，区别于请求缓冲回显；仅一致时
+                    // 宣布闭环成功。
+                    if let Some(actual) = ui.text_content(self.desktop.clock) {
+                        if actual == &buf[..len] {
+                            let text = core::str::from_utf8(actual).unwrap_or("");
+                            println!("launcher: BUISWAP gen={} text={} ok", self.bui_generation, text);
+                        } else {
+                            elog!("launcher: BUISWAP gen={} readback-mismatch", self.bui_generation);
+                        }
+                    } else {
+                        elog!("launcher: BUISWAP gen={} readback-missing", self.bui_generation);
+                    }
                 } else {
                     elog!("launcher: BUISWAP gen={} capacity", self.bui_generation.saturating_add(1));
                 }
