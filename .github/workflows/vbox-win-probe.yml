@@ -136,20 +136,10 @@ jobs:
           }
           Copy-Item -Path 'Install-*.cmd' -Destination evidence
           if ($failed.Count) { throw "VirtualBox verification failed: $failed" }
-      - name: Measure HM and Windows Hypervisor Platform availability
+      - name: Test local hardware checker, receipt replay and eligible GUI launchers
         if: matrix.task == 'capability'
         shell: pwsh
-        run: |
-          python -I -B -u tools/ci-vbox-win/accelerators.py --kit kit --sha256 $env:PLAN_SHA256 --output evidence
-          $rc = $LASTEXITCODE
-          if (Test-Path evidence/capability.json) {
-            $caps = Get-Content evidence/capability.json -Raw | ConvertFrom-Json
-            foreach ($item in $caps.PSObject.Properties) {
-              $line = "$($item.Name): $($item.Value.status) / $($item.Value.reason) / guest checks passed: $($item.Value.passed)"
-              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $line
-            }
-          }
-          exit $rc
+        run: ./tools/ci-vbox-win/check-hardware.ps1
       - name: Save only runner facts, test reports and guest frames
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -157,6 +147,11 @@ jobs:
           name: vbox-${{ matrix.os }}-${{ matrix.task }}
           path: |
             evidence/Install-*.cmd
+            evidence/Check-Hardware.cmd
+            evidence/Results.zip
+            evidence/accelerated/Install-Accelerated-*.cmd
+            evidence/accelerated/*/report.json
+            evidence/accelerated/*/*/*.png
             evidence/host.json
             evidence/capability.json
             evidence/installer.txt

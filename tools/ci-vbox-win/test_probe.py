@@ -5,10 +5,13 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import accelerators
 import fixture
+import hardware
 import verify
 
 
@@ -50,6 +53,66 @@ class ProbeTests(unittest.TestCase):
             target.write_text(json.dumps(bad))
             with self.assertRaises(ValueError):
                 verify.load_plan(base, verify.digest(target))
+
+    def test_accelerated_installers(self):
+        self.assertEqual(verify.digest(root / 'expected.json'), hardware.PLAN)
+        for name, mode in plan['modes'].items():
+            for engine in hardware.ENGINES:
+                script = fixture.installer(name, mode['sha256'], engine)
+                self.assertIn(fixture.vm_name(name, engine).encode(), script)
+                self.assertIn(b'--vm-execution-engine ' + engine.encode(), script)
+                self.assertIn(b'..\\kit\\' + mode['disk'].encode(), script)
+                self.assertNotIn(b'--vm-execution-engine interpreter', script)
+                self.assertEqual(script.count(b'\n'), script.count(b'\r\n'))
+        with self.assertRaises(ValueError):
+            fixture.installer('Large', '0' * 64, 'unknown')
+
+    def test_ambiguous_engine_rejected(self):
+        for cpu in ('AMD-V', 'VT-x'):
+            marker = f'HM: Using {cpu} implementation 3.0'
+            self.assertEqual(verify.engine_from_log([marker]), 'hwvirt')
+            self.assertEqual(verify.engine_from_log([marker, 'Falling back on IEM']), 'unconfirmed')
+        self.assertEqual(verify.engine_from_log(['NEM: Created partition']), 'unconfirmed')
+        self.assertEqual(verify.engine_from_log(['NEM: Successfully set up partition']), 'native-api')
+
+    def test_archive_rejects_non_evidence(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)/'result.zip'
+            for name in ('../escape', 'host/secret', 'hwvirt/Large/boot.cmd', 'profile.vdi'):
+                with zipfile.ZipFile(path, 'w') as z:
+                    z.writestr(name, b'wrong member')
+                with self.assertRaises(ValueError):
+                    hardware.audit_archive(path, plan)
+            self.assertFalse((path.parent/'escape').exists())
+
+    def test_unavailable_is_not_a_pass(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            summary = {}
+            for engine, code in [('hwvirt', 'VERR_VMX_NO_VMX'), ('native-api', 'VERR_NEM_NOT_AVAILABLE')]:
+                error = 'startvm: ' + code
+                row = dict(status='FAIL', checks=[], variant='Large', guest_error=error,
+                           vdi_sha256=plan['modes']['Large']['sha256'], cleanup='OK', source_unchanged=True)
+                report = dict(requested='Both', requested_engine=engine, status='FAIL', error=error,
+                              plan_sha256=hardware.PLAN, backend='VirtualBox', frontend='headless',
+                              commit=fixture.SOURCE, version='offline fixture', results=[row])
+                summary[engine] = accelerators.classify(report, engine, 1)
+                self.assertEqual(summary[engine]['passed'], 0)
+                (folder/engine).mkdir()
+                (folder/engine/'report.json').write_text(json.dumps(report))
+                row['checks'] = [{'name':'boot','status':'FAIL'}]
+                self.assertEqual(accelerators.classify(report, engine, 1)['status'], 'FAIL')
+            (folder/'capability.json').write_text(json.dumps(summary))
+            (folder/'local.vdi').write_bytes(b'not part of a receipt')
+            (folder/'private.cmd').write_bytes(b'not part of a receipt')
+            self.assertEqual(hardware.export_receipt(folder, plan), [])
+            with zipfile.ZipFile(folder/'Results.zip') as z:
+                self.assertEqual(set(z.namelist()), hardware.receipt_names([]))
+            with patch.object(hardware, 'measure') as measure, patch.object(sys, 'argv', [
+                    'hardware.py', '--kit', str(root), '--audit', str(folder/'Results.zip')]):
+                hardware.main()
+                measure.assert_not_called()
+            self.assertFalse(list(folder.glob('Install-*.cmd')))
 
     def test_incomplete_results_cannot_pass(self):
         reports = [dict(variant=variant, status='PASS', observed_engine='native-api',

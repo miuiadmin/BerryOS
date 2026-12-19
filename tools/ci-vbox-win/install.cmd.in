@@ -1,8 +1,8 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 pushd "%~dp0" || exit /b 1
-set "VM=BerryOS-@BUILD@-IEM-@MODE@"
-set "SOURCE=%CD%\kit\BerryOS-@BUILD@-@MODE@.vdi"
+set "VM=BerryOS-@BUILD@-@TAG@-@MODE@"
+set "SOURCE=%CD%\@KIT@\BerryOS-@BUILD@-@MODE@.vdi"
 set "HASH=@SHA@"
 set "VBOX=%ProgramFiles%\Oracle\VirtualBox\VBoxManage.exe"
 if not exist "%VBOX%" if defined VBOX_MSI_INSTALL_PATH set "VBOX=%VBOX_MSI_INSTALL_PATH%\VBoxManage.exe"
@@ -21,7 +21,7 @@ if not exist "%ROOT%" mkdir "%ROOT%"
 if not exist "%ROOT%" goto failed
 "%VBOX%" createvm --name "%VM%" --basefolder "%ROOT%" --ostype Other_64 --register || goto failed
 "%VBOX%" modifyvm "%VM%" --memory 512 --cpus 1 --vram 32 --firmware efi64 --ioapic on --graphicscontroller vboxsvga --nic1 none --boot1 disk --boot2 none --boot3 none --boot4 none || goto failed
-"%VBOX%" modifyvm "%VM%" --vm-execution-engine interpreter || goto failed
+"%VBOX%" modifyvm "%VM%" --vm-execution-engine @ENGINE@ || goto failed
 "%VBOX%" setextradata "%VM%" "VBoxInternal2/EfiGraphicsResolution" "1280x800" || goto failed
 "%VBOX%" storagectl "%VM%" --name SATA --add sata --controller IntelAhci || goto failed
 "%VBOX%" clonemedium disk "%SOURCE%" "%DISK%" --format VDI || goto failed

@@ -282,15 +282,21 @@ def capture(box, stage, path, timeout):
         time.sleep(.8)
 
 
-def engine_from_log(lines):
-    # Settings only show what was requested; require an active backend marker.
-    if any('Falling back on IEM' in s for s in lines):
+def engine_marker(line):
+    if 'Falling back on IEM' in line:
         return 'interpreter'
-    if any('HM: Using VT-x implementation' in s or 'HM: Using AMD-V implementation' in s for s in lines):
+    if 'HM: Using VT-x implementation' in line or 'HM: Using AMD-V implementation' in line:
         return 'hwvirt'
-    if any('NEM: Successfully set up partition' in s or
-           ('NEM: NEMR3Init:' in s and 'execution mode is active!' in s) for s in lines):
+    if 'NEM: Successfully set up partition' in line:
         return 'native-api'
+    return None
+
+
+def engine_from_log(lines):
+    # Keep the active marker, not just the requested setting or an attempted fallback.
+    engines = {engine_marker(s) for s in lines} - {None}
+    if len(engines) == 1:
+        return engines.pop()
     return 'unconfirmed'
 
 
@@ -323,8 +329,9 @@ def exercise(box, root, mode, entry, kit):
             if log.is_file():
                 lines = log.read_text(errors='replace').splitlines()
                 entry['observed_engine'] = engine_from_log(lines)
-                entry['hypervisor'] = [line[:256] for line in lines if any(
-                    tag in line for tag in ('VERR_', 'HM:', 'NEM:', 'IEM:', 'Guru Meditation', 'Execution engine', 'EM:'))][-45:]
+                # Early VT-x/AMD-V markers may precede hundreds of verbose log entries.
+                entry['hypervisor'] = [s[:256] for s in lines if engine_marker(s)][:12]
+                entry['hypervisor'] += [s[:256] for s in lines if 'VERR_' in s][-6:]
         except OSError:
             pass
         try:
@@ -338,8 +345,8 @@ def exercise(box, root, mode, entry, kit):
             entry['source_unchanged'] = digest(source) == mode['sha256']
     if not entry['source_unchanged']:
         raise ValueError('Input VDI changed')
-    if box.engine in ('hwvirt','native-api') and entry.get('observed_engine') != box.engine:
-        raise ValueError('Requested hardware engine not proven by VBox.log')
+    if box.engine in fixture.TAGS and entry.get('observed_engine') != box.engine:
+        raise ValueError('Requested execution engine not proven by VBox.log')
     entry['status']='PASS'
 
 
@@ -360,19 +367,21 @@ def audit(root, plan, frontend):
                 or result['cleanup'] != 'OK' or result['source_unchanged'] is not True
                 or len(result['checks']) != len(mode['checks'])):
             raise ValueError('Incomplete result: '+variant)
-        if report['requested_engine'] in ('hwvirt', 'native-api'):
-            if result.get('observed_engine') != report['requested_engine']:
-                raise ValueError('No proof of hardware engine')
+        engine = report['requested_engine']
+        if engine in fixture.TAGS and (result.get('observed_engine') != engine
+                or engine_from_log(result['hypervisor']) != engine):
+            raise ValueError('Unconfirmed engine or inconsistent log marker')
         if frontend == 'gui':
             desktop = result['desktop']
             window = desktop['window']
             if (desktop['verb'] != 'open' or desktop['exit_code'] != 0
                     or desktop.get('tampered_disk_rejected_before_creation') is not True
-                    or desktop['installer_sha256'] != mode['cmd_sha256']
+                    or desktop['session_name'] != 'GUI/Qt'
+                    or desktop['installer_sha256'] != fixture.installer_hash(variant, mode['sha256'], engine)
                     or not desktop['process_record'] or not window['title_matches']
                     or window['width'] <= 0 or window['height'] <= 0
                     or not window['visible'] or window['exe'] != 'VirtualBoxVM.exe'
-                    or window['vm'] != f'BerryOS-{SOURCE[:9]}-IEM-{variant}' or window['pid'] <= 0):
+                    or window['vm'] != fixture.vm_name(variant, engine) or window['pid'] <= 0):
                 raise ValueError('Missing GUI or shell evidence')
         for stage, actual in zip(mode['checks'], result['checks']):
             path = root / variant / (stage['name']+'.png')

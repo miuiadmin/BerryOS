@@ -27,11 +27,11 @@ def classify(report, engine, rc):
                            and all(c['status'] == 'PASS' for c in e['checks']) for e in entries)):
             raise ValueError('Incomplete hardware evidence')
         return {'status': 'PASS', 'passed': 2 * len(STAGES)}
-    if rc != 0 and len(entries) == 1:
+    if rc != 0 and report['status'] == 'FAIL' and len(entries) == 1:
         entry = entries[0]
         error = entry.get('guest_error', '')
         code = NO_ENGINE.search(error)
-        if (not entry['checks'] and error.startswith('startvm:') and code
+        if (entry['status'] == 'FAIL' and not entry['checks'] and error.startswith('startvm:') and code
                 and entry.get('cleanup') == 'OK' and entry.get('source_unchanged') is True):
             return {'status': 'UNAVAILABLE', 'passed': 0, 'reason': code.group(0)}
     return {'status': 'FAIL', 'reason': 'See the engine report'}
@@ -43,6 +43,8 @@ def main():
     cli.add_argument('--sha256', required=True)
     cli.add_argument('--output', required=True, type=Path)
     args = cli.parse_args()
+    # Never consume a previous run's reports if the child fails to create its output.
+    args.output.mkdir(parents=True, exist_ok=False)
     summary = {}
     for engine in ('hwvirt', 'native-api'):
         out = args.output / engine

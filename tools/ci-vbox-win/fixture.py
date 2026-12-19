@@ -2,10 +2,10 @@
 import hashlib
 from pathlib import Path
 import struct
-
 import uuid
 
 SOURCE = 'b926e2d9870125111ef721d32737016325828965'
+TAGS = {'interpreter': 'IEM', 'hwvirt': 'HM', 'native-api': 'NEM'}
 STAGES = ('boot', 'edit', 'scroll', 'history', 'restore', 'resume', 'cancel', 'after-cancel')
 
 
@@ -22,14 +22,22 @@ def stabilize_envelope(mode, raw_hash, new_vdi):
     new_vdi.write_bytes(data)
 
 
-def installer(mode, disk_hash):
+def vm_name(mode, engine):
+    return f'BerryOS-{SOURCE[:9]}-{TAGS[engine]}-{mode}'
+
+
+def installer(mode, disk_hash, engine='interpreter'):
     if mode not in ('Large', 'Standard') or len(disk_hash) != 64 or any(
             ch not in '0123456789abcdef' for ch in disk_hash):
         raise ValueError('Invalid installer parameters')
+    if engine not in TAGS:
+        raise ValueError('Unsupported installer engine')
     source = Path(__file__).with_name('install.cmd.in').read_text(encoding='ascii')
     data = source.replace('@BUILD@', SOURCE[:9]).replace('@MODE@', mode).replace('@SHA@', disk_hash)
+    data = data.replace('@TAG@', TAGS[engine]).replace('@ENGINE@', engine)
+    data = data.replace('@KIT@', 'kit' if engine == 'interpreter' else r'..\kit')
     return data.replace('\n', '\r\n').encode('ascii')
 
 
-def installer_hash(mode, disk_hash):
-    return hashlib.sha256(installer(mode, disk_hash)).hexdigest()
+def installer_hash(mode, disk_hash, engine='interpreter'):
+    return hashlib.sha256(installer(mode, disk_hash, engine)).hexdigest()
