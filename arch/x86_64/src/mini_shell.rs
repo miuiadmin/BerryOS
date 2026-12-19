@@ -236,15 +236,16 @@ pub extern "C" fn shell() -> ! {
                 continue;
             }
             match c {
-                b'\n' | b'\r' => {
+                3 | b'\n' | b'\r' => {
+                    // Finish the visible line before printing ^C or submitting it.
+                    // The cursor may be inside text that has already been echoed.
                     show(&line, pos, n);
+                    if c == 3 {
+                        print(b"^C");
+                        n = 0;
+                        excess = 0;
+                    }
                     put(b'\n');
-                    break;
-                }
-                3 => {
-                    println_bytes(b"^C");
-                    n = 0;
-                    excess = 0;
                     break;
                 }
                 8 | 127 if excess != 0 => excess -= 1,
