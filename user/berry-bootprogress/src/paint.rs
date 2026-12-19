@@ -188,14 +188,42 @@ pub fn paint_capsule(
     h: usize,
     color: u32,
 ) {
-    for row in 0..h {
-        if y + row >= height {
-            break;
+    let rows = h.min(height.saturating_sub(y));
+    let pixels = fb.len() / 4;
+    if rows == 0 || w == 0 || x >= width.min(pixels) {
+        return;
+    }
+    // A narrow circle can be vertically centered far outside the visible rows.
+    let first = h.saturating_sub(w).div_ceil(2);
+    let mut end = rows.min(h - first);
+    if stride_px != 0 {
+        // Last absolute row that can hold even the leftmost possible pixel.
+        let last = (pixels - 1 - x) / stride_px;
+        end = end.min((last + 1).saturating_sub(y));
+    } else {
+        // All rows alias. Spans are nested and symmetric, so only the widest
+        // fitting one matters. A clipped row that exceeds the slice must be
+        // skipped as a whole, not truncated to the remaining bytes.
+        end = end.min(h.div_ceil(2));
+        let mut lo = first;
+        let mut hi = end;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fill_row_span(h, w, mid).is_some_and(|(_, b)| x.saturating_add(b).min(width) <= pixels) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
         }
+        if lo > first {
+            if let Some((a, b)) = fill_row_span(h, w, lo - 1) {
+                fill_row(fb, 0, width, y, x.saturating_add(a), x.saturating_add(b), color);
+            }
+        }
+        return;
+    }
+    for row in first..end {
         if let Some((a, b)) = fill_row_span(h, w, row) {
-            // 端部内缩走饱和加：离谱的 `x` 加上内缩会回卷成小坐标，画到屏里别的位置去。
-            // `y + row` 不用设防：走到这一行说明上一行同一道门判过 `y + row − 1 < height`，
-            // 加一越不出 usize。
             fill_row(fb, stride_px, width, y + row, x.saturating_add(a), x.saturating_add(b), color);
         }
     }
@@ -1346,6 +1374,44 @@ mod large_circle_tests {
             assert_eq!(top, (diameter - chord) / 2);
             assert_eq!(cap_inset(diameter, diameter - 1), top);
             assert_eq!(fill_row_span(diameter, h, 0), Some((top, h - top)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod capsule_clipping_tests {
+    use super::*;
+
+    #[test]
+    fn capsule_extreme_height_respects_storage_and_aliasing() {
+        let mut fb = [0u8; 13];
+        paint_capsule(&mut fb, 1, 3, usize::MAX, 0, 0, 3, usize::MAX, WHITE);
+        assert_eq!(fb, [0; 13]); // The centered circle starts beyond the slice.
+        paint_capsule(&mut fb, 0, 3, usize::MAX, 0, 0, 3, usize::MAX, WHITE);
+        assert_eq!(&fb[..12], &[255; 12]);
+        assert_eq!(fb[12], 0);
+    }
+
+    #[test]
+    fn clipped_capsules_match_row_by_row_rendering() {
+        for h in 1..=16 {
+            for w in 1..=18 {
+                for stride in [0, 1, 9, usize::MAX] {
+                    for len in [0, 3, 4, 13, 24, 35, 78, 192] {
+                        for height in [1, 3, 7, 18] {
+                            let mut expected = [0x5a; 192];
+                            let mut actual = expected;
+                            for row in 0..h.min(height - 1) {
+                                if let Some((a, b)) = fill_row_span(h, w, row) {
+                                    fill_row(&mut expected[..len], stride, 9, row + 1, a + 1, b + 1, WHITE);
+                                }
+                            }
+                            paint_capsule(&mut actual[..len], stride, 9, height, 1, 1, w, h, WHITE);
+                            assert_eq!(actual, expected, "{h} {w} {stride} {len} {height}");
+                        }
+                    }
+                }
+            }
         }
     }
 }
