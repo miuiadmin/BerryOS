@@ -9,6 +9,8 @@ import sys
 import subprocess as sp
 import tomllib
 
+from fixture import PLAN, restore_envelope
+
 ROOT = Path.cwd()
 sys.path.insert(0, str(ROOT / 'tools'))
 helpers = runpy.run_path(str(ROOT / 'tools/smoke-x86-mini.py'))
@@ -39,6 +41,7 @@ for mode, variant in [('Large','large'), ('Standard','preview')]:
     helpers['check_disk'](raw, report)  # ELF, EFI, .berryver, version, child binaries
     vdi = kit / f'BerryOS-{SOURCE[:9]}-{mode}.vdi'
     sp.run(['qemu-img','convert','-f','raw','-O','vdi',raw,vdi],check=True)
+    restore_envelope(mode, digest(raw), vdi)
     sp.run(['qemu-img','check','-f','vdi',vdi],check=True)
     sp.run(['qemu-img','compare','-f','raw','-F','vdi',raw,vdi],check=True)
     disk = {'disk':vdi.name, 'sha256':digest(vdi), 'raw_sha256':digest(raw),
@@ -80,4 +83,6 @@ for mode, variant in [('Large','large'), ('Standard','preview')]:
 
 plan = kit/'expected.json'
 plan.write_bytes((json.dumps(result, indent=2)+'\n').encode())
+if digest(plan) != PLAN:
+    raise ValueError('Expected byte-identical plan from run 50499712520')
 print('Plan SHA256:',digest(plan))

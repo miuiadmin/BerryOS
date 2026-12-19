@@ -1,0 +1,94 @@
+"""Windows Shell open and visible-window checks for the exact public .cmd pair."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fixture
+import verify
+
+# Use the Windows open verb (as used by Explorer), not cmd /c or an emulated
+# installer. Only inspect the assigned VirtualBoxVM process, not the host screen.
+OPEN = r'''
+$ErrorActionPreference = 'Stop'
+$start = [Diagnostics.ProcessStartInfo]::new()
+$start.FileName = $env:BERRY_INSTALLER
+$start.WorkingDirectory = [IO.Path]::GetDirectoryName($start.FileName)
+$start.Verb = 'open'
+$start.UseShellExecute = $true
+$child = [Diagnostics.Process]::Start($start)
+if (!$child -or !$child.WaitForExit(100000)) { throw 'Shell open did not finish in 100 seconds' }
+if ($child.ExitCode -ne 0) { throw "Installer failed: $($child.ExitCode)" }
+'''
+
+WINDOW = r'''
+$ErrorActionPreference = 'Stop'
+$limit = [DateTime]::UtcNow.AddSeconds(45)
+do {
+    $vm = Get-Process -Name VirtualBoxVM -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -eq $env:BERRY_GUI_EXE -and $_.MainWindowHandle -ne 0 -and
+        $_.MainWindowTitle.Contains($env:BERRY_VM_NAME)
+    } | Select-Object -First 1
+    if ($vm) {
+        [ordered]@{exe='VirtualBoxVM.exe';pid=$vm.Id;visible=$true;vm=$env:BERRY_VM_NAME} | ConvertTo-Json -Compress
+        exit 0
+    }
+    Start-Sleep -Milliseconds 500
+} while ([DateTime]::UtcNow -lt $limit)
+throw 'No visible VirtualBoxVM window with the expected title'
+'''
+
+
+class Desktop(verify.VBox):
+    frontend = 'gui'
+
+    def powershell(self, code):
+        shell = Path(self.env['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        proc = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command', code],
+                              cwd=self.work, env=self.env, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=115)
+        if proc.returncode:
+            raise RuntimeError(proc.stderr.decode('utf-8', 'replace')[-900:])
+        return proc.stdout.decode('utf-8-sig').strip()
+
+    def start(self, source):
+        if self.engine != 'interpreter':
+            raise ValueError('The distributed GUI installers use IEM')
+        mode = next(k for k, v in fixture.PINS.items() if v['vdi'] == verify.digest(source))
+        self.name = 'BerryOS-165d780ed-IEM-' + mode
+        script = source.parent.parent / f'Install-{mode}.cmd'
+        # Refuse collisions before launching. Even the VM registration and
+        # LocalAppData tree are private to this invocation.
+        appdata = self.work / 'appdata'
+        appdata.mkdir(exist_ok=False)
+        self.work = appdata / 'BerryOS-Preview'
+        self.work.mkdir()
+        self.env.update(LOCALAPPDATA=str(appdata), BERRY_INSTALLER=str(script),
+                        BERRY_GUI_EXE=str(self.exe.with_name('VirtualBoxVM.exe')),
+                        BERRY_VM_NAME=self.name)
+        if (self.work / self.name).exists() or self.name in self.run('list', 'vms'):
+            raise RuntimeError('Installer target already exists')
+        with script.open('xb') as f:
+            f.write(fixture.installer(mode))
+        self.details = {'verb': 'open', 'installer_sha256': verify.digest(script)}
+        self.powershell(OPEN)
+        self.details['exit_code'] = 0
+        fields = self.info(self.name)
+        expected = self.work / self.name / (self.name + '.vbox')
+        if self.config(fields) != expected.resolve() or fields['name'] != self.name:
+            raise RuntimeError('Unexpected desktop target')
+        self.uid = str(uuid.UUID(fields['UUID']))
+        self.created = True
+        if self.state() != 'running':
+            raise RuntimeError('Installer exited but VM is not running')
+        if not (self.work / self.name / 'System.vdi').is_file():
+            raise RuntimeError('Expected a private clone')
+        self.details['window'] = json.loads(self.powershell(WINDOW))
+        self.details['session_name'] = fields.get('SessionName')
+        print('Shell open:', self.details, flush=True)
+
+
+if __name__ == '__main__':
+    sys.exit(verify.main(Desktop))

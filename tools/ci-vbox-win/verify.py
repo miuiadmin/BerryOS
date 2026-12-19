@@ -156,6 +156,8 @@ def vbox_path(explicit):
 
 
 class VBox:
+    frontend = 'headless'
+
     def __init__(self, exe, work, engine):
         self.engine = engine
         self.exe, self.work = exe, work.resolve()
@@ -176,10 +178,17 @@ class VBox:
     def vm(self, op, *args):
         return self.run(op, self.uid, *args)
 
+    def info(self, ident):
+        info = self.run('showvminfo', ident, '--machinereadable')
+        return {s.partition('=')[0]:s.partition('=')[2].strip('"') for s in info.splitlines() if '=' in s}
+
+    @staticmethod
+    def config(fields):
+        return Path(fields.get('CfgFile','').replace('\\\\','\\')).resolve()
+
     def state(self):
-        info = self.vm('showvminfo','--machinereadable')
-        fields = {s.partition('=')[0]:s.partition('=')[2].strip('"') for s in info.splitlines() if '=' in s}
-        path = Path(fields.get('CfgFile','').replace('\\\\','\\')).resolve()
+        fields = self.info(self.uid)
+        path = self.config(fields)
         if (fields.get('UUID','').strip('{}').lower() != self.uid or fields.get('name') != self.name
                 or not path.is_relative_to(self.work) or path.suffix != '.vbox'):
             raise RuntimeError('Unexpected VM identity/path; stopped without controlling that machine.')
@@ -253,10 +262,23 @@ def capture(box, stage, path, timeout):
         time.sleep(.8)
 
 
+def engine_from_log(lines):
+    # Settings only show what was requested; require an active backend marker.
+    if any('Falling back on IEM' in s for s in lines):
+        return 'interpreter'
+    if any('HM: Using VT-x implementation' in s or 'HM: Using AMD-V implementation' in s for s in lines):
+        return 'hwvirt'
+    if any('NEM: Successfully set up partition' in s or
+           ('NEM: NEMR3Init:' in s and 'execution mode is active!' in s) for s in lines):
+        return 'native-api'
+    return 'unconfirmed'
+
+
 def exercise(box, root, mode, entry, kit):
     source = validate_disk(kit,mode)
     try:
         box.start(source)
+        entry['machine'] = box.uid
         for stage in mode['checks']:
             item = {'name':stage['name'],'status':'FAIL'}
             entry['checks'].append(item)
@@ -271,11 +293,14 @@ def exercise(box, root, mode, entry, kit):
         entry['guest_error'] = str(exc)
         raise
     finally:
+        if hasattr(box, 'details'):
+            entry['desktop'] = box.details
         try:
             # Preserve hypervisor diagnostics before the isolated machine is removed.
             log = box.work / box.name / 'Logs' / 'VBox.log'
             if log.is_file():
                 lines = log.read_text(errors='replace').splitlines()
+                entry['observed_engine'] = engine_from_log(lines)
                 entry['hypervisor'] = [line[:256] for line in lines if any(
                     tag in line for tag in ('VERR_', 'HM:', 'NEM:', 'IEM:', 'Guru Meditation', 'Execution engine', 'EM:'))][-45:]
         except OSError:
@@ -291,14 +316,17 @@ def exercise(box, root, mode, entry, kit):
             entry['source_unchanged'] = digest(source) == mode['sha256']
     if not entry['source_unchanged']:
         raise ValueError('Input VDI changed')
+    if box.engine in ('hwvirt','native-api') and entry.get('observed_engine') != box.engine:
+        raise ValueError('Requested hardware engine not proven by VBox.log')
     entry['status']='PASS'
 
 
-def audit(root, plan):
+def audit(root, plan, frontend):
     """Recheck a local result directory against the shipped image and reference hashes."""
     report = json.loads((root / 'report.json').read_bytes())
     if (report.get('commit') != plan['commit'] or report.get('status') != 'PASS'
-            or report.get('backend') != 'VirtualBox' or not report.get('version')):
+            or report.get('frontend') != frontend or report.get('backend') != 'VirtualBox'
+            or not report.get('version')):
         raise ValueError('Not a successful matching VirtualBox report')
     requested = report['requested']
     keys = list(plan['modes']) if requested == 'Both' else [requested]
@@ -310,6 +338,18 @@ def audit(root, plan):
                 or result['cleanup'] != 'OK' or result['source_unchanged'] is not True
                 or len(result['checks']) != len(mode['checks'])):
             raise ValueError('Incomplete result: '+variant)
+        if report['requested_engine'] in ('hwvirt', 'native-api'):
+            if result.get('observed_engine') != report['requested_engine']:
+                raise ValueError('No proof of hardware engine')
+        if frontend == 'gui':
+            import fixture
+            desktop = result['desktop']
+            window = desktop['window']
+            if (desktop['verb'] != 'open' or desktop['exit_code'] != 0
+                    or desktop['installer_sha256'] != fixture.PINS[variant]['cmd']
+                    or not window['visible'] or window['exe'] != 'VirtualBoxVM.exe'
+                    or window['vm'] != 'BerryOS-165d780ed-IEM-' + variant or window['pid'] <= 0):
+                raise ValueError('Missing GUI or shell evidence')
         for stage, actual in zip(mode['checks'], result['checks']):
             path = root / variant / (stage['name']+'.png')
             if (stage['name'] != actual['name'] or actual['status'] != 'PASS'
@@ -319,14 +359,14 @@ def audit(root, plan):
     print('Evidence verified:', ', '.join(keys))
 
 
-def main():
+def main(factory=VBox):
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--kit', type=Path, required=True)
     cli.add_argument('--sha256', required=True)
     cli.add_argument('--output', type=Path)
     cli.add_argument('--audit', type=Path, help='recheck pixels in a result directory, no VM')
     cli.add_argument('--mode',choices=['Large','Standard','Both'],default='Both')
-    cli.add_argument('--engine',choices=['default','interpreter','recompiler'],default='default')
+    cli.add_argument('--engine',choices=['default','interpreter','recompiler','hwvirt','native-api'],default='default')
     cli.add_argument('--vbox',help='absolute path to VBoxManage')
     args=cli.parse_args()
     kit = args.kit.resolve()
@@ -339,13 +379,13 @@ def main():
         for variant, entry in plan['modes'].items():
             if args.mode in ('Both', variant):
                 validate_disk(kit, entry)
-        audit(args.audit, plan)
+        audit(args.audit, plan, factory.frontend)
         return 0
     if not args.output:
         cli.error('--output is required when booting')
     out = args.output.resolve()
     out.mkdir(mode=0o700,parents=True,exist_ok=False)
-    report={'status':'FAIL','commit':plan['commit'],'backend':'VirtualBox','requested_engine':args.engine,
+    report={'status':'FAIL','commit':plan['commit'],'backend':'VirtualBox','frontend':factory.frontend,'requested_engine':args.engine,
             'plan_sha256':args.sha256, 'requested':args.mode,'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(), 'results':[]}
     try:
         exe=vbox_path(args.vbox)
@@ -356,7 +396,7 @@ def main():
             path.mkdir()
             entry={'variant':key,'status':'FAIL','checks':[], 'vdi_sha256':mode['sha256'], 'grid':mode['grid']}
             report['results'].append(entry)
-            box=VBox(exe,out.parent / ('vm-'+key+'-'+uuid.uuid4().hex[:6]),args.engine)
+            box=factory(exe,out.parent / ('vm-'+key+'-'+uuid.uuid4().hex[:6]),args.engine)
             entry['machine']=box.uid
             report['version']=box.run('--version')
             exercise(box,path,mode,entry,kit)
@@ -365,7 +405,7 @@ def main():
             raise ValueError('Incomplete evidence')
         report['status']='PASS'
         (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
-        audit(out, plan)
+        audit(out, plan, factory.frontend)
     except (Exception,KeyboardInterrupt) as exc:
         report['status']='FAIL'
         report['error']=str(exc) or type(exc).__name__

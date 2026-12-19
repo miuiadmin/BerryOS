@@ -56,10 +56,17 @@ jobs:
           retention-days: 3
 
   windows:
-    name: Windows x64 VirtualBox (IEM interpreter)
+    name: ${{ matrix.os }} · ${{ matrix.task }}
     needs: images
-    runs-on: windows-2025
-    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-2025, task: gui}
+          - {os: windows-2025, task: capability}
+          - {os: windows-2022, task: capability}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     env:
       PLAN_SHA256: ${{ needs.images.outputs.plan }}
       PYTHONUTF8: '1'
@@ -111,22 +118,38 @@ jobs:
           $vbox = "$env:ProgramFiles\Oracle\VirtualBox\VBoxManage.exe"
           & $vbox --version
           if ($LASTEXITCODE) { throw 'VBoxManage did not start' }
-      - name: Boot with VirtualBox interpreter and check 12 RGB screens
+      - name: Open the shipped installers with the Windows shell and verify 12 GUI guest screens
+        if: matrix.task == 'gui'
         shell: pwsh
         run: |
           $failed = @()
           foreach ($mode in 'Large','Standard') {
-            python -I -B -u tools/ci-vbox-win/verify.py --kit kit --sha256 $env:PLAN_SHA256 --engine interpreter --mode $mode --output "evidence/$mode"
+            python -I -B -u tools/ci-vbox-win/desktop.py --kit kit --sha256 $env:PLAN_SHA256 --engine interpreter --mode $mode --output "evidence/$mode"
             if ($LASTEXITCODE -ne 0) { $failed += $mode }
           }
           if ($failed.Count) { throw "VirtualBox verification failed: $failed" }
+      - name: Measure HM and Windows Hypervisor Platform availability
+        if: matrix.task == 'capability'
+        shell: pwsh
+        run: |
+          python -I -B -u tools/ci-vbox-win/accelerators.py --kit kit --sha256 $env:PLAN_SHA256 --output evidence
+          $rc = $LASTEXITCODE
+          if (Test-Path evidence/capability.json) {
+            $caps = Get-Content evidence/capability.json -Raw | ConvertFrom-Json
+            foreach ($item in $caps.PSObject.Properties) {
+              $line = "$($item.Name): $($item.Value.status) / $($item.Value.reason) / guest checks passed: $($item.Value.passed)"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $line
+            }
+          }
+          exit $rc
       - name: Save only runner facts, test reports and guest frames
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vbox-windows-evidence
+          name: vbox-${{ matrix.os }}-${{ matrix.task }}
           path: |
             evidence/host.json
+            evidence/capability.json
             evidence/installer.txt
             evidence/*/report.json
             evidence/*/*/*.png

@@ -1,0 +1,48 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+pushd "%~dp0" || exit /b 1
+set "VM=BerryOS-165d780ed-IEM-@MODE@"
+set "SOURCE=%CD%\kit\BerryOS-165d780ed-@MODE@.vdi"
+set "HASH=@SHA@"
+set "VBOX=%ProgramFiles%\Oracle\VirtualBox\VBoxManage.exe"
+if not exist "%VBOX%" if defined VBOX_MSI_INSTALL_PATH set "VBOX=%VBOX_MSI_INSTALL_PATH%\VBoxManage.exe"
+if not exist "%VBOX%" goto missing
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" goto arch
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" goto arch
+if not defined LOCALAPPDATA goto failed
+set "ROOT=%LOCALAPPDATA%\BerryOS-Preview"
+set "DISK=%ROOT%\%VM%\System.vdi"
+"%VBOX%" showvminfo "%VM%" >nul 2>&1
+if not errorlevel 1 goto exists
+if exist "%ROOT%\%VM%" goto exists
+if not exist "%SOURCE%" goto failed
+powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; if ((Get-FileHash -LiteralPath $env:SOURCE -Algorithm SHA256).Hash -ne $env:HASH) {exit 1}" || goto failed
+if not exist "%ROOT%" mkdir "%ROOT%"
+if not exist "%ROOT%" goto failed
+"%VBOX%" createvm --name "%VM%" --basefolder "%ROOT%" --ostype Other_64 --register || goto failed
+"%VBOX%" modifyvm "%VM%" --memory 512 --cpus 1 --vram 32 --firmware efi64 --ioapic on --graphicscontroller vboxsvga --nic1 none --boot1 disk --boot2 none --boot3 none --boot4 none || goto failed
+"%VBOX%" modifyvm "%VM%" --vm-execution-engine interpreter || goto failed
+"%VBOX%" setextradata "%VM%" "VBoxInternal2/EfiGraphicsResolution" "1280x800" || goto failed
+"%VBOX%" storagectl "%VM%" --name SATA --add sata --controller IntelAhci || goto failed
+"%VBOX%" clonemedium disk "%SOURCE%" "%DISK%" --format VDI || goto failed
+"%VBOX%" storageattach "%VM%" --storagectl SATA --port 0 --device 0 --type hdd --medium "%DISK%" || goto failed
+"%VBOX%" startvm "%VM%" --type gui || goto failed
+popd
+exit /b 0
+:exists
+echo A machine or folder named %VM% already exists. No changes made.
+echo Use VirtualBox Manager to start an existing VM or review its configuration.
+goto stop
+:arch
+echo This x86-64 disk needs an Intel or AMD VirtualBox host.
+goto stop
+:missing
+echo VirtualBox was not found. Use VirtualBox 7 on Windows x64 or see README.txt.
+goto stop
+:failed
+echo Setup stopped. Check the error above, the extracted VDI and VirtualBox Manager.
+echo No existing VM was deleted. A partially created VM may need manual review.
+:stop
+pause
+popd
+exit /b 1
