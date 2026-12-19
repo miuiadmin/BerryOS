@@ -41,6 +41,7 @@
 use std::process::exit;
 
 use berry_libc::io::{gift2_h, self_proc_h};
+use berry_guiproto::tree_query as tq;
 use berry_svcctl as svcctl;
 use berry_psproto::{
     encode_request_op, parse_mem_reply, parse_reply, parse_ver_reply, OP_MEM, OP_PS_LIST, OP_VER,
@@ -896,6 +897,23 @@ fn svcctl_reload_cmd() {
     println!("berryctl: svcctl-reload done");
 }
 
+
+fn tree_query_cmd(rounds: u32, capacity: usize) {
+    let ch = gift2_h(); if ch == 0 { eprintln!("berryctl: tree-query: no gift channel"); exit(1); }
+    let mut vmo: Handle = 0; let cap = capacity.min(tq::MAX_BYTES);
+    if berry_sys::berry_vmo_create(tq::MAX_BYTES as u64, 0, &mut vmo) != 0 || vmo == 0 { eprintln!("berryctl: tree-query: vmo create"); exit(1); }
+    let _ = berry_sys::berry_vmo_commit(vmo, 0, tq::MAX_BYTES as u64);
+    for seq in 1..=rounds.max(1) {
+        let req=tq::Request{seq,capacity:cap as u32}.encode().unwrap(); let mut hs=[vmo];
+        if berry_channel_send(ch,req.as_ptr(),req.len(),hs.as_mut_ptr(),1)!=0 { eprintln!("berryctl: tree-query: send"); exit(1); }
+        let mut rep=[0u8;tq::REPLY_LEN]; let mut n=rep.len(); let mut rh=[0 as Handle;4]; let mut nh=rh.len();
+        loop { let r=berry_channel_recv(ch,rep.as_mut_ptr(),&mut n,rh.as_mut_ptr(),&mut nh); if r==0{break;} if r!=BERRY_ERR_AGAIN{eprintln!("berryctl: tree-query recv={r}");exit(1);} let mut obs=0; if berry_object_wait_one(ch,SIGNAL_READABLE,now()+RPC_CAP_NS,&mut obs)!=0{eprintln!("berryctl: tree-query timeout");exit(1);} }
+        for h in rh.iter().take(nh){let _=berry_handle_close(*h);}
+        match tq::parse_reply(tq::Request{seq,capacity:cap as u32},&rep[..n]) { Some(tq::Reply::Snapshot{frame_seq,tree_seq,bytes})=>println!("eco: tq seq={seq} tree={tree_seq} frame={frame_seq} entries={}",bytes/tq::RECORD_LEN), Some(tq::Reply::TooSmall{required})=>println!("eco: tq seq={seq} small required={required} unchanged"), _=>{eprintln!("berryctl: tree-query bad reply");exit(1);} }
+    }
+    let _=berry_handle_close(vmo); println!("berryctl: tree-query done");
+}
+
 fn desktop_cmd(action: &str) {
     let a = match action {
         "status" => svcctl::DESKTOP_ACTION_STATUS,
@@ -1003,6 +1021,7 @@ fn main() {
     // 客户端）：svcctl 帧协议（SVCCTL_MAGIC/OP_DESKTOP_PLUG），经 env 块
     // gift 查询对（bc/ps 同链拓扑——服务端 svcmgr serve）。回执单行
     // stdout（shell 设计 §3 铁律）；拒面 stderr 一行 + exit 1。
+    if sub == "tree-query" { let rounds=args.get(2).and_then(|x|x.parse().ok()).unwrap_or(3); let cap=args.get(3).and_then(|x|x.parse().ok()).unwrap_or(tq::MAX_BYTES); tree_query_cmd(rounds,cap); exit(0); }
     if sub == "desktop" {
         desktop_cmd(args.get(2).map(String::as_str).unwrap_or(""));
         exit(0);

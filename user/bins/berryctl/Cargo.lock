@@ -16,6 +16,13 @@ name = "berry-fsproto"
 version = "0.2.0"
 
 [[package]]
+name = "berry-guiproto"
+version = "0.2.0"
+dependencies = [
+ "berry-manifest",
+]
+
+[[package]]
 name = "berry-libc"
 version = "0.2.0"
 dependencies = [
@@ -31,6 +38,10 @@ dependencies = [
 
 [[package]]
 name = "berry-lifecycle"
+version = "0.2.0"
+
+[[package]]
+name = "berry-manifest"
 version = "0.2.0"
 
 [[package]]
@@ -85,6 +96,7 @@ version = "0.2.0"
 name = "berryctl"
 version = "0.2.0"
 dependencies = [
+ "berry-guiproto",
  "berry-libc",
  "berry-psproto",
  "berry-svcctl",
