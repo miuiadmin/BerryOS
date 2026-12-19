@@ -36,6 +36,7 @@ berry-svcctl = { path = "../../berry-svcctl" }
 # `cargo nextest run --lib` 只建 lib 纯面（内核快照的走读与聚合、分位、JSON 转义，加 caps 与
 # forms 的六维分级与五形态输出——见 src/lib.rs）。
 [target.'cfg(target_env = "musl")'.dependencies]
+berry-guiproto = { path = "../../berry-guiproto" }
 berry-libc = { path = "../../berry-libc" }
 berry-psproto = { path = "../../berry-psproto" }
 
