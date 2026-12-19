@@ -328,6 +328,8 @@ struct LoopHost {
     tree_query_h: Handle,
     tree_activate: bool,
     adjust_key: Option<[u8; 32]>,
+    clock_key: Option<[u8; 32]>,
+    tree_last_seq: u32,
     tree_query: gp::tree_query::Session,
     tree_query_pending: Option<(Handle, [u8; gp::tree_query::REQUEST_LEN])>,
     tablet_down: bool,
@@ -516,20 +518,25 @@ pub fn run(
     let mut rt0 = 0u64;
     let rtc_readable = berry_clock_read(CLOCK_REALTIME, &mut rt0) == 0;
     let selftest = selftest_gate(prod_form, smoke, rtc_readable);
-    let adjust_key = if prod_form && !smoke && std::env::var_os("BERRY_DESKTOP_KEYS").is_none() {
-        std::env::var("BERRY_TREE_QUERY").ok().and_then(|v| crate::adjust::anchor(&v))
+    let mode = if prod_form && !smoke && std::env::var_os("BERRY_DESKTOP_KEYS").is_none() {
+        std::env::var("BERRY_TREE_QUERY").ok()
     } else { None };
+    let adjust_key = mode.as_deref().and_then(crate::adjust::anchor);
+    let clock_key = mode.as_deref().and_then(crate::adjust::clock_anchor);
     let mut host = LoopHost {
         adjust_key,
+        clock_key,
         tablet_down: false,
         native_keys: if std::env::var_os("BERRY_DESKTOP_KEYS").is_some() {
             berry_libc::io::stdin_h()
         } else { 0 },
-        tree_query_h: if adjust_key.is_some() || prod_form && !smoke && std::env::var_os("BERRY_DESKTOP_KEYS").is_none()
-            && matches!(std::env::var("BERRY_TREE_QUERY").as_deref(), Ok("1" | "activate")) {
+        tree_query_h: if adjust_key.is_some() || clock_key.is_some()
+            || matches!(mode.as_deref(), Some("1" | "activate")) {
             berry_libc::io::stdin_h()
         } else { 0 },
-        tree_activate: prod_form && !smoke && std::env::var("BERRY_TREE_QUERY").as_deref() == Ok("activate"),
+        tree_activate: mode.as_deref() == Some("activate"),
+        tree_last_seq: if mode.as_deref() == Some("activate") { 7 }
+            else if adjust_key.is_some() || clock_key.is_some() { 5 } else { 3 },
         tree_query: gp::tree_query::Session::default(),
         tree_query_pending: None,
         hw,
@@ -821,6 +828,43 @@ impl LoopHost {
         if ui.set_focus(Some(node)).is_err() { return S::NotFocusable; }
         S::Ok
     }
+
+    // 命中依据是桌面建树保留的时钟句柄，不是客户端标签、角色或坐标。
+    fn clock_index(&self, ui: &UiMain, snap: &SemSnapshot) -> Option<usize> {
+        let clock = self.desktop.clock;
+        let i = ui.a11y_iter().position(|entry| entry.node == clock)?;
+        (i < snap.entries() && snap.scratch[i].role == berry_ui::ROLE_TEXT
+            && ui.kind_of(clock).ok()? == berry_ui::ViewKind::Text).then_some(i)
+    }
+
+    fn text_edit_live(&mut self, ui: &mut UiMain, req: gp::tree_query::TextEdit<'_>, sig: &[u8], now: u64) -> gp::tree_query::ActionStatus {
+        use gp::tree_query::ActionStatus as S;
+        if let Err(status) = crate::adjust::authorize_clock(self.clock_key.as_ref(), req, self.desktop.pager.page(), sig) {
+            return status;
+        }
+        if self.fgst.fg || self.switcher.is_some() || self.opening.is_some() || self.pending_spawn.is_some()
+            || self.desktop.tabs.cur != 0 || !self.table_get().is_ok_and(|table| !foreground(&table)) {
+            return S::Unsupported;
+        }
+        let Some(snap) = SemSnapshot::dump(ui) else { return S::Unsupported; };
+        let Some(i) = self.clock_index(ui, &snap) else { return S::NoSuchNode; };
+        let r = &snap.scratch[i];
+        if req.node_id() != r.node_id { return S::NotEditable; }
+        if r.state & A11Y_STATE_VISIBLE == 0 { return S::NotVisible; }
+        if r.state & A11Y_STATE_DISABLED != 0 { return S::Disabled; }
+        let text = req.text().as_bytes();
+        if text.len() > appshell::scene::STATUS_CLOCK_MAX { return S::TextTooLong; }
+        if req.text().chars().any(char::is_control) { return S::NotEditable; }
+        // 活节点已有读屏槽，字节上限同时满足 TextBuf 和 P0；覆写不分配新槽。
+        let clock = self.desktop.clock;
+        if ui.set_text(clock, text).is_err() || ui.set_a11y(clock, berry_ui::ROLE_TEXT, text).is_err() {
+            return S::NotEditable;
+        }
+        self.mark_band(self.desktop.status.left);
+        self.wake_unless_fg(ui, now);
+        S::Ok
+    }
+
     // 仅当前桌面页容器可调整；按侧表顺序回取真实节点，禁用字符串匹配授权。
     fn pager_index(&self, ui: &UiMain, snap: &SemSnapshot) -> Option<usize> {
         if self.desktop.tabs.cur != 0 || self.fgst.fg || self.switcher.is_some()
@@ -858,6 +902,20 @@ impl LoopHost {
         let rc = berry_channel_recv(self.tree_query_h, raw.as_mut_ptr(), &mut n, hs.as_mut_ptr(), &mut nh);
         if rc != 0 { return; }
         if nh == 0 {
+            // TE v1 + 64B 伴签。先消费合法请求的序号，再验签和复核活树。
+            if let Some((frame, sig)) = raw[..n].split_last_chunk::<64>() {
+                if let Some(req) = self.tree_query.take_text_edit(frame) {
+                    let status = self.text_edit_live(ui, req, sig, now);
+                    let mode = if self.clock_key.is_some() { 2 } else if self.tree_activate { 1 } else { 0 };
+                    elog!("launcher: tte mode={mode} node={} {:?}", req.node_id(), status);
+                    if let Some(reply) = req.reply(status) {
+                        let _ = berry_channel_send(self.tree_query_h, reply.as_ptr(), reply.len(), core::ptr::null(), 0);
+                    }
+                    // 即使是模式 1 的无锚拒绝探针，下一次复查也结束本会话。
+                    self.tree_last_seq = 5;
+                    return;
+                }
+            }
             // 与读请求共用防重放水位，先消耗序号，再做不可重试的点击。
             if n >= gp::tree_query::ADJUST_LEN {
                 let (header, sig) = raw[..n].split_at(gp::tree_query::ADJUST_LEN);
@@ -916,6 +974,21 @@ impl LoopHost {
                 }
             }
         }
+        if self.clock_key.is_some() {
+            // 限本会话时钟：P0 的标签取本次呈现的 Text 属性而非上次的读屏文案。
+            // 缺字段、超长或编码失败都让整次读树失败，不返回假成功或截断值。
+            snap = snap.and_then(|mut snapshot| {
+                let i = self.clock_index(ui, &snapshot)?;
+                let text = berry_ui::diagnostic::retained_text(ui, self.desktop.clock)?;
+                let r = &mut snapshot.scratch[i];
+                r.actions = berry_ui::sem::A11Y_ACTION_TEXT_EDIT;
+                r.label.fill(0);
+                r.label.get_mut(..text.len())?.copy_from_slice(text);
+                r.label_len = text.len() as u8;
+                berry_ui::sem::encode_a11y_region(&mut snapshot.wire[i * A11Y_REGION_LEN..], r)?;
+                Some(snapshot)
+            });
+        }
         let mut next = self.tree_query.clone();
         let Some(mut rep) = next.answer(&raw, &mut out, || {
             let snap = snap.as_ref()?;
@@ -937,7 +1010,7 @@ impl LoopHost {
             self.tree_query = next;
         }
         // 只读三轮或动作后复查结束后不再轮询；stdin 句柄仍由 libc 持有。
-        if gp::tree_query::Request::parse(&raw).is_some_and(|req| req.seq >= if self.tree_activate { 7 } else if self.adjust_key.is_some() { 5 } else { 3 }) {
+        if gp::tree_query::Request::parse(&raw).is_some_and(|req| req.seq >= self.tree_last_seq) {
             self.tree_query_h = 0;
         }
     }
