@@ -94,37 +94,31 @@ pub enum Completion {
 /// 前缀匹配 + 结果分类。candidates 顺序任意、可含重复（内部排序去重）。
 /// prefix 空 → 全命中（Tab 在空 token 上列全域）。
 pub fn complete_from(prefix: &[u8], candidates: &[&[u8]], add_space: bool) -> Completion {
-    let mut hits: Vec<&[u8]> = candidates
-        .iter()
-        .copied()
-        .filter(|c| c.starts_with(prefix))
-        .collect();
-    if hits.is_empty() {
+    // Keep the first match borrowed. Repeated copies of it do not make a
+    // completion ambiguous, so only allocate a list on a distinct hit.
+    let mut matching = candidates.iter().copied().filter(|c| c.starts_with(prefix));
+    let Some(first) = matching.next() else {
         return Completion::None;
-    }
-    hits.sort_unstable(); // 列示确定性（字节序）
-    hits.dedup(); // 双源同名（内建 ∪ bin/ 的 echo 族）
-    if hits.len() == 1 {
-        let c = hits[0];
-        // 前缀过滤保证 c.len() >= prefix.len()。
+    };
+    let Some(second) = matching.find(|&c| c != first) else {
         return Completion::Unique {
-            suffix: c[prefix.len()..].to_vec(),
+            suffix: first[prefix.len()..].to_vec(),
             add_space,
         };
-    }
-    // 全候选公共前缀（都含 prefix，lcp 长 ≥ prefix 长）。
-    let mut lcp = prefix.len();
-    'outer: while lcp < hits[0].len() {
-        let b = hits[0][lcp];
-        for c in &hits[1..] {
-            if lcp >= c.len() || c[lcp] != b {
-                break 'outer;
-            }
-        }
-        lcp += 1;
-    }
+    };
+    let mut hits = Vec::with_capacity(4);
+    hits.push(first);
+    hits.push(second);
+    hits.extend(matching);
+    hits.sort_unstable();
+    hits.dedup();
+    // In byte order, every intermediate hit shares the common prefix of
+    // the two endpoints. The supplied prefix has already been checked.
+    let left = &hits[0][prefix.len()..];
+    let right = &hits[hits.len() - 1][prefix.len()..];
+    let extra = left.iter().zip(right).take_while(|(a, b)| a == b).count();
     Completion::Ambiguous {
-        common: hits[0][prefix.len()..lcp].to_vec(),
+        common: left[..extra].to_vec(),
         matches: hits.iter().map(|c| c.to_vec()).collect(),
     }
 }
@@ -324,6 +318,36 @@ mod tests {
     fn no_match_is_none() {
         assert_eq!(complete_from(b"zz", &[b"echo", b"env"], true), Completion::None);
         assert_eq!(complete_from(b"x", &[], true), Completion::None);
+    }
+
+    #[test]
+    fn duplicate_hits_collapse_to_unique() {
+        // Same name from several sources: dedup leaves a single candidate, so
+        // the result stays Unique even though the raw hit count is > 1.
+        assert_eq!(
+            complete_from(b"ec", &[b"echo", b"echo", b"echo"], true),
+            Completion::Unique {
+                suffix: b"ho".to_vec(),
+                add_space: true,
+            }
+        );
+        // A distinct hit later in the list upgrades to Ambiguous: sorted,
+        // deduped, common increment beyond the prefix (here empty).
+        assert_eq!(
+            complete_from(b"e", &[b"echo", b"echo", b"env"], false),
+            Completion::Ambiguous {
+                common: Vec::new(),
+                matches: vec![b"echo".to_vec(), b"env".to_vec()],
+            }
+        );
+        // Distinct hit ahead of duplicates of the first one: same result.
+        assert_eq!(
+            complete_from(b"e", &[b"env", b"echo", b"echo"], true),
+            Completion::Ambiguous {
+                common: Vec::new(),
+                matches: vec![b"echo".to_vec(), b"env".to_vec()],
+            }
+        );
     }
 
     // —— render_matches 字节格式 ——
