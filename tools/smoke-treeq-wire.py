@@ -77,16 +77,23 @@ def verify(data: bytes, log: Path | str = Path("treeq-wire.log")) -> dict:
     require((t1[1], t1[2]) == (1, 1) and (t3[1], t3[2]) == (3, 2), f"{log}: sequence ids")
     require(launch[0] < t1[0] < small[0][0] < t3[0] < done[0], f"{log}: receipt order")
     require(1 < t1[3] < t3[3], f"{log}: frames must be positive/increasing")
-    require(1 <= t1[4] <= 40 and 1 <= t3[4] <= 40, f"{log}: entries outside 1..40")
+    # 默认 EFI 夹具的桌面固定为 14 条；客户端退出成功并回收后才允许 done。
+    require(t1[4] == t3[4] == 14, f"{log}: expected 14 entries per snapshot")
+    client = [i for i, line in enumerate(lines) if b"berryctl: tree-query done" in line]
+    require(len(client) == 1 and lines[client[0]].endswith(b"berryctl: tree-query done rounds=3 probe=103"),
+            f"{log}: wrong client or probe capacity")
+    require(t3[0] < client[0] < done[0], f"{log}: berryctl completion order")
     required = small[0][1]
     require(required == t1[4] * 52, f"{log}: required={required} expected={t1[4] * 52}")
     return {
-        "schema": "berry.treeq-wire.v1",
+        "schema": "berry.treeq-arm.v1",
+        "client": "berryctl",
+        "roundtrips": 3,
         "route": "dedicated-stdin-slot+channel+vmo",
         "seq_roundtrips": 3,
         "frames": [t1[3], t3[3]],
         "entries": {"tree1": t1[4], "tree2": t3[4]},
-        "capacity_check": {"required": required, "formula": "N*52", "ok": True},
+        "capacity_check": {"capacity": 103, "unchanged": True, "required": required, "formula": "N*52", "ok": True},
         "production_form": True,
         "launch": "LAUNCH ok",
     }
