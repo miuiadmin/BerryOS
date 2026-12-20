@@ -3203,7 +3203,8 @@ fn spawn_by_id_inner(id: &[u8], smoke: bool, spawn_ok: &mut u32) -> (SpawnOut, H
             // app_serve_spawn 冻结款：1 = 守卫/拉起败/槽满（细节归 svcmgr
             // eco: app 行）、2 = id 不在册、3 = 同 id 已活（契约 C5 形——
             // 本侧特判走前台确保面，不打拒绝诊断；svcmgr 侧另有 eco
-            // `alive` 行）。失败面永不产标记（eprintln 非 canon 前缀，与
+            // `alive` 行）、4 = product-locked 拒载（验签未过/缺签，细节归
+            // svcmgr `sig-refused` 行）。失败面永不产标记（eprintln 非 canon 前缀，与
             // CLICK ok / click ready 互非子串）。
             let out = match ack {
                 Some((true, _)) => SpawnOut::Spawned,
@@ -3217,6 +3218,8 @@ fn spawn_by_id_inner(id: &[u8], smoke: bool, spawn_ok: &mut u32) -> (SpawnOut, H
                             "guard/slots"
                         } else if st == 2 {
                             "unknown id"
+                        } else if st == 4 {
+                            "sig refused"
                         } else {
                             "?"
                         }
