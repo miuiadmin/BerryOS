@@ -115,6 +115,7 @@ def main() -> int:
     ap.add_argument('--pk', type=Path, default=ROOT / 'tools/testkeys/dev/dev.pk')
     ap.add_argument('--bap', type=Path, default=ROOT / 'user/userbins/app/APPDEMO.bap')
     ap.add_argument('--policy', choices=('dev', 'product-locked'), default='dev')
+    ap.add_argument('--timeout', type=float, default=420.0)
     args = ap.parse_args()
     kernel = smoke['command']('bash', 'tools/paths.sh', 'kernel')
     # 输入自举：.sig / dev 钥缺则现场产（berry-sign 发现序 = justfile
@@ -154,7 +155,7 @@ def main() -> int:
     if args.policy == 'product-locked':
         require(results['ok']['sig_ok_count'] == 1 and results['ok']['sig_refused_count'] == 0,
                 f"locked ok-leg must load exactly once: {results}")
-        require(results['bad']['sig_refused_count'] >= 1 and results['bad']['sig_bad_count'] == 0
+        require(results['bad']['sig_refused_count'] >= 1 and results['bad']['sig_bad_count'] >= 1
                 and results['bad']['app_batch_ok'] == 0,
                 f"locked bad-leg must refuse before batch: {results}")
     else:
