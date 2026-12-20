@@ -61,6 +61,22 @@ product-e2e.py / desktop-calib.py / make_desktop_disk.py 曾整族漏改
 导航族标记（page/switch/badge）现行客机无发射者，保测量点结构并头注声明
 待后继件。自检注入退役词必红。
 
+### 厂商 HAL 桥接槽位（`board_check.py`，仅静态）
+
+运行 `python3 -B tools/board_check.py --selftest` 和 `python3 -B tools/board_check.py --all`。`vendor_bridge=true` 表示交付驱动桥，而非预留硬件位置。R11s 的 `drv-gpu-adreno` 只有预留槽，ADSP 固件不是 GPU 桥，核心仓当前也没有冻结的 Adreno 合同；R11s 与 QEMU 均输出 `vendor_contract=NOT_RUN declared=0 hardware=NOT_PROVEN`。这不同于跳过板表校验。启用桥的可解析 TOML 片段见 `tools/fixtures/vendor-display.toml`，自检将其拼到仿真板副本，临时写入 15 字节合成制品，刻意换成等长内容并重算锁以验证拒绝路径。
+
+`[[peripherals]]` 的 `slot` 是唯一 `drv-*` 标识；`required=false`、`absent_policy="disable-feature"`。启用时附 `[peripherals.vendor_contract]`，以下 11 个键全部必填，未知键拒绝：
+
+| 约束 | 字段及核验 |
+|---|---|
+| 本槽制品 | `blob_slot` 等于 `slot`；`blob_path` 为不越界的包内相对路径，`blob_sha256` 为非零小写摘要，`blob_usage` 逐字对照本槽披露。只接受一份内嵌 `[peripherals.blob]` 或顶层 `[blob]` / `[[blob]]` / `[[blobs]]` 同槽披露，含 path、license、origin、usage、正 size、sha256。顶层须显式标 slot。 |
+| 进程与协议 | `el0_cage="required"`；`l1_wire` 对照 `tools/abi.toml` 当前平台代次 `bcts-t2@N.toml` 中同槽的 `interface`。 |
+| 隔离 | 板级强制 SMMU 时 `smmu_domain` 独立命名且 `d7_disclosure=""`；未启用时须 `smmu_domain="none"` 并逐槽说明 `d7_disclosure="ADR-82-D7: 原因"`。D7 不替代 L4 硬件隔离要求。 |
+| 降级 | `missing_policy` 为 `disable-feature`、`degrade` 或 `skip`；`dead_policy` 为 `disable-feature`、`degrade` 或 `restart-on-dead`，不得阻塞启动。 |
+| 冻结用例 | `bcts_case_ids` 从同槽 `[[contract.case]]` 取已冻结 ID，须覆盖正、负例且无重复；引用不等于执行，Stage 5 仍要独立提交功能、降级、披露和隔离报告。 |
+
+带 `--release-lock LOCK` 时按槽对照路径及五字段，不接收同名换件或重复项；取证阶段还会拒绝未在板表启用的 `drv-*` 锁项。静态 `PASS` 只证明声明匹配；无锁时不读取厂商二进制，阶段 1–5 联合检查才按锁实算文件。检查不证明厂商库运行、DMA 实际隔离或真机支持。
+
 ### 板级 Bring-up 证据包（离线，不连接设备）
 
 ```sh

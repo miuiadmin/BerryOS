@@ -1,0 +1,32 @@
+# 仅用于 board_check 宿主自检，追加在 qemu-virt.toml 的独立副本后。
+# 15 字节合成文本由 board_evidence_fixture.write_assets 在临时目录生成，非驱动实体。
+[[peripherals]]
+id = "display-bridge"
+class = "display"
+bus = "mmio"
+match = ["dt:test,display"]
+slot = "drv-display-backend"
+vendor_bridge = true
+required = false
+absent_policy = "disable-feature"
+
+[peripherals.blob]
+path = "blobs/fixture-display.so"
+license = "test-only"
+origin = "synthetic"
+usage = "display bridge fixture"
+size = 15
+sha256 = "3d700980f74407dc8ff35d0c36198c126d1953f47ee32c54f0bd6ffcbc15b07f"
+
+[peripherals.vendor_contract]
+blob_slot = "drv-display-backend"
+blob_path = "blobs/fixture-display.so"
+blob_sha256 = "3d700980f74407dc8ff35d0c36198c126d1953f47ee32c54f0bd6ffcbc15b07f"
+blob_usage = "display bridge fixture"
+el0_cage = "required"
+l1_wire = "berry-guiproto/hdi"
+smmu_domain = "none"
+d7_disclosure = "ADR-82-D7: synthetic fixture without SMMU"
+missing_policy = "disable-feature"
+dead_policy = "disable-feature"
+bcts_case_ids = ["hdi-commit-pos", "hdi-commit-neg"]
