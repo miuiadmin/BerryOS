@@ -42,6 +42,7 @@ PROTO_SOURCES: dict[str, str] = {
     "berry-appproto": "user/berry-appproto/src/lib.rs",
     "berry-netdproto": "user/berry-netdproto/src/lib.rs",
     "berry-blkproto": "user/berry-blkproto/src/lib.rs",
+    "berry-semproto": "user/berry-guiproto/src/tree_query.rs",
     "berry-svcctl": "user/berry-svcctl/src/lib.rs",
 }
 
