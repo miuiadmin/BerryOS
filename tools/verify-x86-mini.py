@@ -8,6 +8,7 @@ import re
 import runpy
 import zipfile
 
+from x86_static_gate import check_image
 
 def verify(image, receipt, evidence, record=None, require_storage=False):
     info = json.loads(receipt.read_text())
@@ -104,15 +105,39 @@ def verify(image, receipt, evidence, record=None, require_storage=False):
     print(f'PASS: {len(boots)} boot cases, {len(required)} evidence files, {info["image_sha256"]}')
 
 
+
+def verify_static(image, record, manifest=None):
+    facts = check_image(image, record, manifest)
+    receipt = {
+        "schema": "berry.x86-static-gate.v1",
+        "static": facts,
+        "runtime_boot": "NOT_PROVEN",
+        "qemu_input": "NOT_RUN",
+        "persistence": "NOT_PROVEN",
+    }
+    print(json.dumps(receipt, sort_keys=True))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--require-storage', action='store_true')
     parser.add_argument('--release-record', type=Path)
+    parser.add_argument('--manifest-only', action='store_true',
+                        help='check only static x86 image bytes; never reads QEMU evidence or fonts')
+    parser.add_argument('--manifest', type=Path,
+                        help='optional berry.x86-static-gate.v1 component manifest JSON')
     args = parser.parse_args()
     root = args.directory
     from release_assets import resolve
     names, _ = resolve(root, 'preview')
-    verify(root / names['berryos-x86_64-shell-preview.img'], root / names['x86-shell-receipt.json'],
-           root / names['x86-shell-evidence.zip'],
-           json.loads(args.release_record.read_text()) if args.release_record else None, args.require_storage)
+    if args.manifest_only:
+        if args.release_record is None:
+            parser.error('--manifest-only requires --release-record')
+        record = json.loads(args.release_record.read_text())
+        manifest = json.loads(args.manifest.read_text()) if args.manifest else None
+        verify_static(root / names['berryos-x86_64-shell-preview.img'], record, manifest)
+    else:
+        verify(root / names['berryos-x86_64-shell-preview.img'], root / names['x86-shell-receipt.json'],
+               root / names['x86-shell-evidence.zip'],
+               json.loads(args.release_record.read_text()) if args.release_record else None, args.require_storage)
