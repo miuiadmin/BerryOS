@@ -2612,10 +2612,12 @@ test-host: check-contributor-links
     python3 tools/selftest_guard.py --selftest
     python3 tools/selftest_guard.py
     # 轮 06 watch 壳契约 v2（2026-12-18）：v1 自证式断言根治——电源/堆档
-    # 绑真实源 + 14 变异矩阵。接线本处（selftest_guard 零豁免）；真实回执
-    # 另由 host-tests.yml 镜像来源记录步直跑（纯静态 <1s，双跑幂等）。
+    # 绑真实源 + 26 变异矩阵（14 装配/入口/电源 + 12 堆档）。接线本处
+    #（selftest_guard 零豁免）；真实回执另由 host-tests.yml 镜像来源记录步直跑。
     python3 tools/test-watch-shell.py --self-test
     python3 tools/test-watch-shell.py
+    # Watch receipt v2：CLI marker 唯一/顺序 + packaged/GUI/功耗状态分层；无镜像自检固定 packaged=NOT_RUN。
+    python3 -B tools/smoke-forms.py --self-test
     # 轮 01 遗留 P0 机检腿（2026-12-18）：docs-audit 三面（定稿基准指纹/
     # 索引覆盖对账/取代链三方一致）——selftest_guard 零豁免接线；真仓回执
     # 另由 host-tests.yml 镜像来源记录步直跑（纯只读 <1s）。
