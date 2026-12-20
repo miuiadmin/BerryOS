@@ -3035,13 +3035,17 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
             // 批面零特判（v1.0 白名单 skip 立法已退役）。
             // P3 案 c：装载期验签守卫（调用侧插入——头注/app_launch 注记；
             // 先于守卫链 = 验签子独立解析面，语义零漂）。
-            p3_sig_guard(
+            let sig_ok = p3_sig_guard(
                 console,
                 &apps[i].id[..apps[i].id_len],
                 apps[i].bap_off,
                 apps[i].bap_len,
                 step,
             );
+            if tree_probe::product_locked() && !sig_ok {
+                eco_app(console, &apps[i].id[..apps[i].id_len], sigproto::ECO_SIG_REFUSED);
+                continue;
+            }
             let (launched, uface, tail) = app_launch(
                 console,
                 fs_a_h,
@@ -8826,24 +8830,24 @@ fn ui_face(
 /// 语义插入位「app_launch 守卫链 manifest 解析后」的等价上移，理由与
 /// 论证见 app_launch 内注记）：守卫 spawn→reap 链不得嵌在 app_launch
 /// 帧内（boot 任务栈 1 页 + 1 页缓冲，嵌套即溢出踩 .bss 顶静态窗）。
-fn p3_sig_guard(console: Handle, id: &[u8], bap_off: u64, bap_len: u64, step: &mut [u8]) {
+fn p3_sig_guard(console: Handle, id: &[u8], bap_off: u64, bap_len: u64, step: &mut [u8]) -> bool {
     let n = 4 + id.len() + 8;
     if id.is_empty() || id.len() > ID_MAX || n > step.len() {
-        return; // 收集面已执法（id ≤ ID_MAX）——防御直退不吵
+        return false; // 收集面已执法（id ≤ ID_MAX）——防御直退不吵
     }
     step[..4].copy_from_slice(b"app/");
     step[4..4 + id.len()].copy_from_slice(id);
     step[4 + id.len()..n].copy_from_slice(b".bap.sig");
     let Some((sig_off, sig_len)) = cpio_find(H_ROOTFS, &step[..n]) else {
-        return; // 无伴生 .sig：守卫惰性（现状直装，零扰动）
+        return false; // 无伴生 .sig：策略调用侧在 locked 档拒载
     };
     let Some((voff, vlen)) = cpio_find(H_ROOTFS, b"bin/berry-verify") else {
-        eco_app(console, id, sigproto::ECO_SIG_NOSVC); // 助手件缺席（手工裁剪镜像面）
-        return;
+        eco_app(console, id, sigproto::ECO_SIG_NOSVC); // 助手件缺席
+        return false;
     };
     let Some((pk_off, _pk_len)) = cpio_find(H_ROOTFS, b"etc/trust-pk") else {
-        eco_app(console, id, sigproto::ECO_SIG_NOPK); // 锚件缺席（未布签名布景面）
-        return;
+        eco_app(console, id, sigproto::ECO_SIG_NOPK); // 锚件缺席
+        return false;
     };
     let mut args = [[0u8; 8]; 5];
     sigproto::verify_argv(&mut args, bap_off, bap_len, sig_off, sig_len, pk_off);
@@ -8851,7 +8855,7 @@ fn p3_sig_guard(console: Handle, id: &[u8], bap_off: u64, bap_len: u64, step: &m
     let mut rd = 0 as Handle;
     if berry_handle_duplicate(H_ROOTFS, RIGHT_READ | RIGHT_TRANSFER, &mut rd) != 0 {
         eco_app(console, id, sigproto::ECO_SIG_DUP);
-        return;
+        return false;
     }
     match spawn_rootfs_elf(
         H_ROOTFS,
@@ -8882,14 +8886,13 @@ fn p3_sig_guard(console: Handle, id: &[u8], bap_off: u64, bap_len: u64, step: &m
                 trap();
             }
             eco_app(console, id, sigproto::ECO_SIG_SPAWN);
+            false
         }
         Ok(child) => match child.reap() {
-            Ok(0) => eco_app(console, id, sigproto::ECO_SIG_OK),
-            // exit 1（验签拒）/2（用法·IO 面）同脸——词面细分随策略档刀。
-            Ok(_) => eco_app(console, id, sigproto::ECO_SIG_BAD),
-            // 30s 帽挂死：berry-exec 不冒险回收，句柄留存 = 有界泄漏
-            // （v1 政策；标记族不 gate，eco 行 loud 兜底）。
-            Err(()) => eco_app(console, id, sigproto::ECO_SIG_HANG),
+            Ok(0) => { eco_app(console, id, sigproto::ECO_SIG_OK); true },
+            // exit 1/2 = verification or IO rejection
+            Ok(_) => { eco_app(console, id, sigproto::ECO_SIG_BAD); false },
+            Err(()) => { eco_app(console, id, sigproto::ECO_SIG_HANG); false },
         },
     }
 }
@@ -11123,7 +11126,11 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
                 } else {
                     // P3 案 c：装载期验签守卫（调用侧插入——boot 批同源单点，头注/
                     // app_launch 注记；先于 app_launch = 验签子独立解析面零漂）。
-                    p3_sig_guard(console, id, off, len, step);
+                    let sig_ok = p3_sig_guard(console, id, off, len, step);
+                    if tree_probe::product_locked() && !sig_ok {
+                        eco_app(console, id, sigproto::ECO_SIG_REFUSED);
+                        (false, 4)
+                    } else {
                     let (_, _, tail) = app_launch(
                         console,
                         FS_A.load(Ordering::Relaxed),
@@ -11166,6 +11173,7 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
                             }
                             (false, 1)
                         }
+                    }
                     }
                 }
             }

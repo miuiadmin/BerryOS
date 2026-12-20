@@ -46,6 +46,8 @@ pub const ECO_SIG_NOSVC: &[u8] = b"sig nosvc";
 pub const ECO_SIG_NOPK: &[u8] = b"sig nopk";
 pub const ECO_SIG_SPAWN: &[u8] = b"sig spawn";
 pub const ECO_SIG_DUP: &[u8] = b"sig dup";
+/// product-locked 档拒绝进入 spawn 批；不改既有 sig bad 词义。
+pub const ECO_SIG_REFUSED: &[u8] = b"sig-refused";
 
 #[cfg(test)]
 mod tests {
@@ -107,13 +109,14 @@ mod tests {
             (ECO_SIG_NOPK, "sig nopk"),
             (ECO_SIG_SPAWN, "sig spawn"),
             (ECO_SIG_DUP, "sig dup"),
+            (ECO_SIG_REFUSED, "sig-refused"),
         ];
         for (word, s) in table {
             assert_eq!(word, s.as_bytes());
             assert!(word.len() <= 24);
         }
         // 互异（拼写撞车 = eco 分型不可辨）。
-        let mut seen: [&[u8]; 7] = [b""; 7];
+        let mut seen: [&[u8]; 8] = [b""; 8];
         for (i, (word, _)) in table.iter().enumerate() {
             assert!(!seen[..i].contains(word));
             seen[i] = word;
