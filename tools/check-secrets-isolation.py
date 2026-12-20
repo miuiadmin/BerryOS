@@ -38,6 +38,13 @@ SECRET_WORD_RE = re.compile(
     r"(?i)(?:private[_ -]?key|secret[_ -]?key|signing[_ -]?(?:key|seed)|"
     r"ed25519[_ -]?(?:private|seed)|(?:^|[^a-z])(?:sk|seed)(?:[^a-z]|$))"
 )
+# 字节数组/跨行判定只用强语义词：普通 RNG 的 seed/sk 变量不进窗口。
+STRICT_SECRET_RE = re.compile(
+    r"(?i)(?:private[_ -]?key|secret[_ -]?key|signing[_ -]?(?:key|seed)|ed25519[_ -]?(?:private|seed))"
+)
+# 32B seed = 32 个 0x?? 字节；跨行拼接后计数。
+HEX_BYTE_RE = re.compile(r"(?i)0x[0-9a-f]{2}")
+WINDOW_LINES = 6
 HEX_RE = re.compile(r"(?i)([0-9a-f]{64}|[0-9a-f]{128})")
 # RFC 8032 公共向量只能出现在这些明确的标准向量文件中；其它文件
 # 即使复用了相同的 32B 值也按敏感字面量处理。
@@ -108,7 +115,13 @@ def _check_text(rel: str, data: bytes) -> None:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return
-    for line_no, line in enumerate(text.splitlines(), 1):
+    lines = text.splitlines()
+    # 强语义词后的 WINDOW_LINES 行窗口：同值可跨行拆分、0x 字节数组可换行。
+    windows: list[tuple[int, list[str]]] = []
+    for i, line in enumerate(lines):
+        if STRICT_SECRET_RE.search(line):
+            windows.append((i + 1, lines[i : i + 1 + WINDOW_LINES]))
+    for line_no, line in enumerate(lines, 1):
         # 只在密钥语义上下文中判断固定 hex，避免把普通摘要误当钥。
         if not SECRET_WORD_RE.search(line):
             continue
@@ -117,6 +130,15 @@ def _check_text(rel: str, data: bytes) -> None:
             if rel in PUBLIC_VECTOR_FILES and value in PUBLIC_RFC_SEEDS:
                 continue
             fail(f"疑似固定私钥/seed 字面量：{rel}:{line_no}")
+    for start, window in windows:
+        joined = "\n".join(window)
+        for match in HEX_RE.finditer(joined):
+            value = match.group(1).lower()
+            if rel in PUBLIC_VECTOR_FILES and value in PUBLIC_RFC_SEEDS:
+                continue
+            fail(f"疑似固定私钥/seed 字面量（跨行）：{rel}:{start}")
+        if rel not in PUBLIC_VECTOR_FILES and len(HEX_BYTE_RE.findall(joined)) >= 32:
+            fail(f"疑似字节数组私钥/seed：{rel}:{start}")
 
 
 def audit(root: Path = ROOT) -> dict[str, object]:
@@ -176,6 +198,8 @@ def self_test() -> None:
             "OpenSSH 私钥": ("leak.txt", b"openssh-key-v1\x00fake"),
             "固定 32B seed": ("seed.txt", b"signing_seed = \"" + b"ab" * 32 + b"\"\n"),
             "固定 64B 私钥": ("seed64.txt", b"private_key = \"" + b"cd" * 64 + b"\"\n"),
+            "跨行 32B seed": ("seed_split.txt", b"signing_seed =\n    \"" + b"ab" * 32 + b"\"\n"),
+            "字节数组 32B seed": ("seed_bytes.rs", b"static SIGNING_SEED: [u8; 32] = [\n    " + b", ".join(b"0x%02x" % i for i in range(32)) + b"\n];\n"),
             "私钥扩展名": ("secret.sk", b"x" * 32),
             "key 扩展名": ("secret.key", b"x" * 32),
             "生产 .sig 伴生": ("app/APPDEMO.bap.sig", b"fixture-signature"),
@@ -201,7 +225,7 @@ def self_test() -> None:
         else:
             raise AssertionError("应拒未拒：敏感符号链接")
         link.unlink()
-        assert len(rejected) == 9
+        assert len(rejected) == 11
     print(f"secrets-isolation self-test: {len(rejected)} mutations rejected, baseline green")
 
 
