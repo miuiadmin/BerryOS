@@ -31,6 +31,41 @@
 //! 「HandleTable 无类型无关查询面」注释与 `rights_of` 在册事实相抵，
 //! 随本刀翻正。
 
+/// Handle 权利全集（内核 `Rights = u64`）及 SAME 哨兵的 host 合同镜像。
+pub type Rights = u64;
+
+/// `handle_duplicate` 的 SAME 哨兵：请求全 1 时保留当前持有权利全集。
+pub const RIGHTS_SAME: Rights = u64::MAX;
+/// `RIGHT_DUPLICATE` 只在 syscall 源柄门控消费；本函数只负责 rights 收紧。
+pub const RIGHT_DUPLICATE: Rights = 1 << 4;
+
+/// 生产 rights duplicate 的敏感位集合（ABI §2）。这些位只能随持有集合
+/// 保留，绝不能从请求中凭空新增；普通 READ/WRITE/SEND/RECV 同样受子集门。
+pub const DUP_SENSITIVE_RIGHTS: Rights = (1 << 3) | // MAP
+    (1 << 2) | // EXECUTE
+    (1 << 5) | // TRANSFER
+    (1 << 6) | // INSPECT
+    (1 << 10) | // MANAGE
+    (1 << 11) | // SET_POLICY
+    (1 << 63); // 保留高位
+
+/// 计算 duplicate 后的权利集合：SAME 精确保留 `held`，显式请求必须是
+/// `held` 的严格位子集/等集且非零。返回 None 表示拒绝。
+///
+/// 这张纯函数合同不包含 syscall 的 `RIGHT_DUPLICATE` 源柄门；该门只在
+/// `sys_handle_duplicate` 的不受信 syscall 面执行。内部 HandleTable API
+/// 继续保持授能语境，不在此函数或表 API 追加 DUP 门。
+#[inline]
+pub fn duplicate_rights(held: Rights, requested: Rights, same: Rights) -> Option<Rights> {
+    let new_rights = if requested == same { held } else { requested };
+    let added = new_rights & !held;
+    if new_rights == 0 || added != 0 || added & DUP_SENSITIVE_RIGHTS != 0 {
+        None
+    } else {
+        Some(new_rights)
+    }
+}
+
 /// wait 面错误码镜像：坏 handle（kernel `ERR_BAD_HANDLE` = -9）。
 pub const ERR_DEAD: i32 = -9;
 /// wait 面错误码镜像：缺权利位（kernel `ERR_ACCESS_DENIED` = -13）。
@@ -89,6 +124,30 @@ pub fn probe_transfer_ok(probe: Result<u32, i32>) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// duplicate rights 三态合同：SAME 保留原集，显式子集收紧，零/超集/敏感新增拒。
+    #[test]
+    fn duplicate_rights_same_subset_and_escalation() {
+        let held = (1 << 0) | (1 << 1) | RIGHT_DUPLICATE | (1 << 5);
+        assert_eq!(duplicate_rights(held, RIGHTS_SAME, RIGHTS_SAME), Some(held));
+        assert_eq!(duplicate_rights(held, 1 << 0, RIGHTS_SAME), Some(1 << 0));
+        assert_eq!(duplicate_rights(held, 0, RIGHTS_SAME), None);
+        assert_eq!(duplicate_rights(held, held | (1 << 10), RIGHTS_SAME), None);
+        assert_eq!(duplicate_rights(held, held | (1 << 63), RIGHTS_SAME), None);
+        // DUP 可随原柄保留，但不能凭空新增。
+        assert_eq!(duplicate_rights(held, RIGHT_DUPLICATE, RIGHTS_SAME), Some(RIGHT_DUPLICATE));
+        assert_eq!(duplicate_rights(1 << 0, RIGHT_DUPLICATE, RIGHTS_SAME), None);
+    }
+
+    /// 二次增权合同：只读副本的 SAME 仍只读，WRITE/敏感位恢复均拒。
+    #[test]
+    fn duplicate_rights_second_hop_cannot_escalate() {
+        let root = (1 << 0) | (1 << 1) | RIGHT_DUPLICATE;
+        let child = duplicate_rights(root, 1 << 0, RIGHTS_SAME).expect("只读副本");
+        assert_eq!(duplicate_rights(child, RIGHTS_SAME, RIGHTS_SAME), Some(1 << 0));
+        assert_eq!(duplicate_rights(child, (1 << 0) | (1 << 1), RIGHTS_SAME), None);
+        assert_eq!(duplicate_rights(child, (1 << 0) | DUP_SENSITIVE_RIGHTS, RIGHTS_SAME), None);
+    }
 
     /// 值域钉板：错误码/权利位镜像与 kernel abi_gen 冻结值逐位一致。
     /// （ERR_BAD_HANDLE=-9、ERR_ACCESS_DENIED=-13、RIGHT_TRANSFER=1<<5
