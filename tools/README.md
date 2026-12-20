@@ -9,8 +9,16 @@ python3 -B tools/check-secrets-isolation.py
 
 `check-secrets-isolation.py` 扫描跟踪文件和被忽略的敏感候选路径：拒绝 PEM/OpenSSH/Putty 私钥头、私钥扩展名、私钥/seed 固定字面量；`etc/trust-pk` 只接受 32B raw 公钥；`.sig` 只允许 `tools/*fixtures/`、`tests/fixtures/` 和证据目录。RFC 8032 公开向量只在三份标准向量源文件中豁免，夹具复制同值仍拒绝。回执 schema=`berry.secrets-isolation.v1`，`private_material=absent`；`runtime_memory=NOT_PROVEN` 固定保留。该静态门不证明运行期内存、寄存器、HSM 或进程权限隔离。
 
+### 非特权载荷拒载顺序（方向 9）
 
-`just build-watch-bsh` 只构建手表版 `bsh`，`just build-user-watch` 打包时只把 `bin/bsh` 换成 `user/cargo-target/watch/aarch64-unknown-linux-musl/release/bsh`。普通版默认转发 `berry-libc/heap-4m`（4 MiB）；手表版须同时传 `--no-default-features --features watch-small`（1 MiB）。空 feature 本身不抵消默认特性。
+```sh
+python3 -B tools/smoke-nonpriv-signed-app.py --self-test
+python3 -B tools/smoke-nonpriv-signed-app.py
+```
+
+`smoke-nonpriv-signed-app.py` 读取现行 `PRELOADS`、rootfs manifest、svcmgr boot/app-spawn 顺序以及既有 `smoke-signed-app.py` 策略面，随后用确定性日志矩阵对拍：特权 `APPDEMO` 的载荷改动必须先得 `content denied`；非特权 `APPQUIET` 必须绕过 content gate 进入 P3，dev 为 `sig bad → app up`，`product-locked` 为 `sig bad → sig-refused` 且零 app 装载；MMS APP_SPAWN 的 dev/locked 顺序也有合成合同。回执 `berry.admission-nonpriv.v1` 固定 `hardware=NOT_PROVEN`、`runtime_efi=NOT_RUN`，因此不冒充实机证据。真实 APP_SPAWN 靴腿仍需设备级回执。
+
+ 只构建手表版 `bsh`，`just build-user-watch` 打包时只把 `bin/bsh` 换成 `user/cargo-target/watch/aarch64-unknown-linux-musl/release/bsh`。普通版默认转发 `berry-libc/heap-4m`（4 MiB）；手表版须同时传 `--no-default-features --features watch-small`（1 MiB）。空 feature 本身不抵消默认特性。
 
 `python3 -B tools/test-watch-shell.py --strict`（默认同样严格）从 TOML、分配器、构建参数与派生清单核对两档，回执 `berry.watch-shell-contract.v2` 要求 `heap_budget_gap=false`。`--self-test` 覆盖装配、壳入口、电源及堆档漂移。`smoke-forms.py` 另对拍两份 cpio 内壳与对应 ELF 摘要。穿戴档通过 `dynamic-heap-off` 关闭动态扩堆；`berry.forms.v1` 记录 watch bsh 自验探测 hexyl 后、停驻前的 `heap_peak_bytes`、`dynamic_heap_bytes` 和 `runtime_cap`。普通档不输出 WATCHHEAP；生产交互路径跳过自验，未测其峰值。OFF 0 Hz 只描述软件 vblank，不证明整机停轮询或续航。
 

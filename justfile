@@ -2180,6 +2180,10 @@ test-host: check-contributor-links
     # 静态门不冒充运行期内存/寄存器证明。
     python3 -B tools/check-secrets-isolation.py --self-test
     python3 -B tools/check-secrets-isolation.py
+    # 方向 9 续片：非特权载荷先绕 content gate，再按策略档走 P3；
+    # APPDEMO 特权载荷改动必须先 content denied。宿主合成矩阵不冒充 EFI。
+    python3 -B tools/smoke-nonpriv-signed-app.py --self-test
+    python3 -B tools/smoke-nonpriv-signed-app.py
     python3 tools/board_check.py tools/boards/qcom-sdm660-r11s.toml --product-manifest products/qcom-sdm660-r11s-phone/product.toml --local-inputs products/qcom-sdm660-r11s-phone/local-inputs.toml
     # 宿主门 hostgate（2026-12-05；仓里 tools/hostgate*.py 是源，常驻件部署在
     # 仓外、各会话的重活入口都指着它）：纯逻辑面全平台跑，实机腿（起停、守一步、
