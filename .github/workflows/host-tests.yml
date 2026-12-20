@@ -79,6 +79,8 @@ jobs:
           python3 -B tools/check-source-topology.py --self-test
           python3 -B tools/check-secrets-isolation.py --self-test
           python3 -B tools/check-secrets-isolation.py
+          python3 -B tools/smoke-nonpriv-signed-app.py --self-test
+          python3 -B tools/smoke-nonpriv-signed-app.py
           python3 -B tools/test-desktop-steady-boundary.py --self-test
           python3 -B tools/test-desktop-steady-boundary.py
           python3 -B tools/test-bui-load-swap.py --self-test

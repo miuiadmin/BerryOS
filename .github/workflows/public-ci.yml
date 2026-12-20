@@ -118,6 +118,14 @@ jobs:
         # sig-refused 且 APPDEMO 不进入 APP 批；默认 dev 腿保持上一项 sig bad 宽容。
         run: python3 -B tools/smoke-signed-app.py --policy product-locked --output out/logs/signed-app-locked
 
+      - name: Host contract for non-privileged payload admission order
+        # APPQUIET 是非特权目标：dev 允许 sig bad 后继续，product-locked
+        # 必须 sig-refused 且不进入 APP/CLICK；APPDEMO 特权载荷改动则先 content denied。
+        # 本腿是宿主合成矩阵，不冒充 EFI 靴证据；真实 APP_SPAWN 设备腿另行记录。
+        run: |
+          python3 -B tools/smoke-nonpriv-signed-app.py --self-test
+          python3 -B tools/smoke-nonpriv-signed-app.py
+
       - name: ARM64 API v1 generated SDK application cold boot
         run: python3 -B tools/smoke-sdk-scaffold.py --output out/logs/sdk-scaffold
 
