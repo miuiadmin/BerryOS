@@ -12,6 +12,17 @@ BerryOS 官方应用开发套件（L4 门面层）：将 `crt0` 锚点、安全�
 - `AppWindow`: 托管 `berry-appwin` 建窗、安全区（`safe_insets`）、系统栏墨色与 `UiMain` 接入；
 - `ui`：再导出 `berry_ui::sdk` 冻结公开 API。`tools/mkbui.py` 离线校验 BUI1 视图数据，`berryctl caps/forms` 查询能力与形态。离线校验与调试路由不表示应用已在线重载视图。
 
-## Tablet window migration contract
+## 窗口迁移：协议声明与 SDK 投影
 
-`WindowStateMigration` consumes a strict, paired `WM_EVT_CONFIGURE` (logical `vp`) and `WM_EVT_DISPLAY_METRICS` frame. The host contract test `window_metrics_migration` performs encode→parse before applying each pair, enforces monotonically increasing serials and matching window IDs, and preserves selected/focus/filter/pager identity while clamping only the scroll projection. It covers 599→600→840 and portrait→landscape→portrait, duplicate/out-of-order frames, malformed frames, and rejected density. This is an SDK/host projection contract only: it does not drive launcher runtime re-layout, reuse old NodeIds, or claim a physical tablet product.
+`WindowStateMigration::apply` 接收配对的 `WM_EVT_CONFIGURE`（逻辑 vp）与 `WM_EVT_DISPLAY_METRICS`。窗口 ID 必须匹配，成功的序号严格递增；重放、乱序、异常视口或密度均不提交状态。`shell_kind` 取协议值，不使用 SDK 枚举的排列顺序：
+
+| `shell_kind` | 窗口投影 |
+|---|---|
+| 0（无头） | 合法显示帧，但没有图形窗口。即便宽度为 840 vp 也返回 `MigrationError::InvalidDisplayMetrics`，保留原状态和序号，允许同序号重试。 |
+| 1（Watch） | 宽度 599、840 vp 均为 `SizeClass::Watch`，两列。 |
+| 2/3/4（手机/平板/桌面） | 仍按 600、840 vp 断点分为 `Compact` / `Medium` / `Expanded`，分别为 2/4/6 列。 |
+| 5 及以上 | 编解码拒绝；直接传结构体也返回 `InvalidDisplayMetrics`。 |
+
+投影可按可见行数钳制滚动位置，但不回写业务滚动锚；选中项、焦点、过滤键和分页身份都随状态保留，不复用旧节点 ID。
+
+从仓根运行 `python3 -B tools/test-sdk-projection.py --self-test`，在临时 SDK 副本中执行 `window_metrics_migration` 编码→解析→投影测试及源码变异。只验证宿主投影，不证明图形壳启动、运行期重排、熄屏唤醒、功耗或真机支持。
