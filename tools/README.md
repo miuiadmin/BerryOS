@@ -60,3 +60,28 @@ product-e2e.py / desktop-calib.py / make_desktop_disk.py 曾整族漏改
 的现行发射点照实改（`app APPDEMO up` / `appdemo: first frame`），富控件
 导航族标记（page/switch/badge）现行客机无发射者，保测量点结构并头注声明
 待后继件。自检注入退役词必红。
+
+### 板级 Bring-up 证据包（离线，不连接设备）
+
+```sh
+python3 -B tools/check-board-evidence.py --self-test
+python3 -B tools/check-board-evidence.py bundle/bringup-evidence.toml --release-lock bundle/release.lock.toml
+python3 -B tools/release_lock.py --verify bundle/release.lock.toml
+```
+
+BSP §6.1–6.2 规定逐阶证据，BCTS §四级状态与产品组合规范规定声明含义，**未规定等级与阶段数字等价**。本轮沿用 `release_lock._sample_spec` 的 0/2/3/5 样例，收紧发行策略：L1=0/1，L2=2（仅 sim），L3=3/4（hw），L4=5（hw）。L1 省略阶段按 0，只表示装配、未验恢复；仅该档可留固件占位。L1 阶段 1 需 hw 包但不升级等级。L2 的模拟演练不抵扣实机阶段。R11s 保持 L1。合成自检即使模拟 `source=hw` 分支也不是硬件记录。
+
+阶段 1–5 的 `[verification]` 必填 `bringup_stage`、`boot_fw`、`evidence_path`（相对 `--root`，验证默认锁旁；生成时显式给 `--root`）。L2 `sim_evidence_sha256`、其余 `device_evidence_sha256` 绑定清单原始字节。L3/L4 `recovery_evidence_sha256` 绑定恢复 JSON；L4 `bcts_report_sha256`、手表 `power_budget_report_sha256` 绑定相应 JSON。联合 `board_check.py BOARD --release-lock LOCK` 另验板表固件与厂商槽位；实际交付需将引用的固件、blob、SBOM 与分区文件放在包内。
+
+`bringup-evidence.toml`：`schema="berry.bringup.v1"`，`stage` 为 0..5 整数，`slots` 为字符串数组。身份六字段 `board_id/board_rev/boot_fw/entry_el(el1 或 el2)/source(sim 或 hw)/inputs_sha256` 逐件复核；末项为 `json.dumps(lock["inputs"], sort_keys=True, separators=(",", ":"), ensure_ascii=True)` 的 UTF-8 SHA-256，绑定四仓提交、制品及产品，不引入锁摘要自引用。`[[stages]]` 按 0 到 stage 恰各一项，字段 `stage`、`[[stages.artifacts]]`；每件有 `kind/path/sha256/markers`（相对清单目录的 JSON，禁符号链接，清单和单件各限 1 MiB；非空标记数组须逐个出现在 `log`）。
+
+| 阶段 | 必交 kind（每项独立 JSON） |
+|---|---|
+| 0 | runbook、recovery |
+| 1 | cold_boot、fdt、dram、reserved_no_map |
+| 2 | irq、devmgr_dtb、shell、ready、unready |
+| 3 | smp_sgi、storage_reboot、network、headless_negative |
+| 4 | compositor、touch_resume、screen_off |
+| 5 | bcts、budget，及每个 `slot:<槽名>`（锁中 blobs.slot 与 firmware.subsystem 的并集） |
+
+JSON 精确字段：`schema="berry.bringup-record.v1"`、上述六个身份字段、`stage/kind/log`；L2 的 ready 加 `topology` 对拍 `sim_topology`，L4 的 bcts 加 `frozen_version` 对拍 `bcts_frozen_version`。逐槽件另有 `conformance` 对象，`positive/degraded/disclosure/isolation` 须各为 `"pass"`，不抵消锁本身的 SMMU 要求。参考合成器 `board_evidence_fixture.py`。省略 `--release-lock` 仅检查包内一致性。每阶 PASS/NOT_RUN 只描述静态对拍；`hardware=NOT_PROVEN` 始终保留，不证明日志来源、实机启动或厂商件运行效果。

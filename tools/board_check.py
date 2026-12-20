@@ -318,6 +318,10 @@ def validate_board_data(data: dict[str, Any], label: str = "<board>") -> list[st
         else:
             for idx, item in enumerate(fws):
                 _validate_blob_fields(item, f"[[firmware_refs]][{idx}]", errors)
+                if (isinstance(item, dict) and isinstance(board, dict)
+                        and board.get("support_level") != "L1_ASSEMBLABLE"
+                        and (item.get("sha256") == "0" * 64 or item.get("size") == 0)):
+                    errors.append(f"[[firmware_refs]][{idx}] 仅 L1 允许固件占位")
                 blob_count += 1
 
     # 11. [[peripherals]]
@@ -347,11 +351,12 @@ def validate_board_data(data: dict[str, Any], label: str = "<board>") -> list[st
     return errors
 
 
-def _check_lock_binding(board: dict[str, Any], lock: dict[str, Any]) -> list[str]:
+def _check_lock_binding(board: dict[str, Any], lock: dict[str, Any], root: Path) -> list[str]:
     """Compare a validated declaration to a structurally checked release lock."""
     from release_lock import check_platform_level_req, verify_lock
 
-    errors = verify_lock(lock)
+    ver = lock.get("verification")
+    errors = verify_lock(lock, root if isinstance(ver, dict) and ver.get("bringup_stage") else None)
     if errors:
         return errors
     locked = lock["inputs"]["board"]
@@ -425,7 +430,18 @@ def check_file(path: Path, lock_file: Path | None = None,
             lock = tomllib.loads(lock_file.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
             return [f"{lock_file}: release lock 读取失败：{exc}"]
-        errs.extend(_check_lock_binding(data["board"], lock))
+        errs.extend(_check_lock_binding(data["board"], lock, lock_file.parent))
+        if not errs and lock["verification"].get("bringup_stage", 0) > 0:
+            for ref in data.get("firmware_refs", []):
+                if not any(all(fw.get(k) == ref.get(k) for k in ("subsystem", "size", "sha256"))
+                           for fw in lock.get("firmware", [])):
+                    errs.append("firmware_refs 与发行锁固件不一致或仍为占位")
+            if lock["verification"]["claim_level"] == "L4_SUPPORTED":
+                slots = {blob["slot"] for blob in lock.get("blobs", [])}
+                for dev in data.get("peripherals", []):
+                    if dev.get("vendor_bridge") is True and (not _is_nonempty_str(dev.get("slot"))
+                                                              or dev["slot"] not in slots):
+                        errs.append(f"Stage 5 厂商槽 {dev.get('slot')} 缺独立 blob 与验收记录")
         if not errs and product_file is not None:
             errs.extend(_check_product_binding(product_file, data["board"], lock))
     return errs
@@ -486,6 +502,11 @@ def _selftest() -> int:
 
     # 基准合成板表（从真表拷贝，确保含完整节与合法值）
     base_data = tomllib.loads((DEFAULT_BOARDS_DIR / "qemu-virt.toml").read_text(encoding="utf-8"))
+    base_data["firmware_refs"] = [dict(license="test", origin="fixture", usage="test", sha256="a" * 64, size=1)]
+    for field, value in (("size", 0), ("sha256", "0" * 64)):
+        bad = copy.deepcopy(base_data)
+        bad["firmware_refs"][0][field] = value
+        leg(f"L2 板表拒固件占位 {field}", any("仅 L1" in e for e in validate_board_data(bad)))
     base_data["hardware_caps"]["power_tier"] = "P0_MAINS_SERVER"
     base_data["hardware_caps"]["screen_tier"] = "S0_HEADLESS"
     leg("合成正例（含 power_tier + screen_tier）通过", validate_board_data(base_data) == [])
@@ -636,7 +657,11 @@ def _selftest() -> int:
         lock_file.write_text(generate_lock(mut)[1], encoding="utf-8")
         errs = check_file(bp, lock_file)
         leg("配对拒板表范围外的实际 level", len(errs) == 1 and "[board].platform_level_req" in errs[0], str(errs))
-        lock_file.write_text(generate_lock(_sample_spec("L2_SIM_BOOTED"))[1], encoding="utf-8")
+        from board_evidence_fixture import fixture, write_assets
+        sim = _sample_spec("L2_SIM_BOOTED")
+        write_assets(lock_file.parent, sim)
+        fixture(lock_file.parent, sim)
+        lock_file.write_text(generate_lock(sim, root_dir=lock_file.parent)[1], encoding="utf-8")
         errs = check_file(bp, lock_file)
         leg("板表未升级时拒更高等级", len(errs) == 1 and "verification.claim_level" in errs[0], str(errs))
 

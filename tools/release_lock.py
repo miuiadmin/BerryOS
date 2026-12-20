@@ -24,6 +24,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from board_evidence import STAGES, check_manifest, read_file
+
 SCHEMA_VERSION = 1
 DEFAULT_GENERATOR = "release_lock 1.0.0"
 
@@ -83,6 +85,8 @@ PARTITION_ALLOWED: frozenset[str] = frozenset(PARTITION_REQUIRED) | frozenset({"
 VERIFICATION_ALLOWED: frozenset[str] = frozenset({
     "claim_level",
     "bringup_stage",
+    "evidence_path",
+    "boot_fw",
     "form_factor",
     "sim_topology",
     "sim_evidence_sha256",
@@ -273,7 +277,7 @@ def render_lock(doc: dict[str, Any]) -> str:
             lines.append("")
 
     ver_order = (
-        "claim_level", "bringup_stage", "form_factor",
+        "claim_level", "bringup_stage", "form_factor", "boot_fw", "evidence_path",
         "sim_topology", "sim_evidence_sha256",
         "recovery_drill_verified", "recovery_evidence_sha256", "device_evidence_sha256",
         "bcts_frozen_version", "bcts_result", "bcts_report_sha256",
@@ -597,14 +601,34 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
     else:
         _check_exact_keys(ver, "[verification]", ("claim_level",), VERIFICATION_ALLOWED, errors)
         claim = ver.get("claim_level")
-        if claim not in CLAIM_LEVEL_SET:
+        if not isinstance(claim, str) or claim not in CLAIM_LEVEL_SET:
             errors.append(
                 f"[verification].claim_level 值 {claim!r} 不在白名单 {list(CLAIM_LEVELS)} 内"
             )
-        if "bringup_stage" in ver:
-            st = ver["bringup_stage"]
-            if not _is_int(st) or not (0 <= st <= 5):
-                errors.append("[verification].bringup_stage 须为 0..5 整数")
+        # §5.2 的 L1 示例未声明阶段：视为尚未提供运行证据，绝非通过 Stage 0。
+        stage = ver.get("bringup_stage", 0)
+        if not _is_int(stage) or not isinstance(claim, str) or stage not in STAGES.get(claim, ()):
+            errors.append(f"[verification].bringup_stage={stage!r} 与 {claim} 不符")
+        elif stage == 0:
+            if ("boot_fw" in ver or "evidence_path" in ver or ver.get("recovery_drill_verified")
+                    or any(k.endswith("_evidence_sha256") for k in ver)):
+                errors.append("L1 阶段 0 仅声明装配，不接受未验证的证据路径")
+        else:
+            for key in ("boot_fw", "evidence_path"):
+                if not _is_nonempty_str(ver.get(key)):
+                    errors.append(f"[verification].{key} 须为非空字符串")
+            for where, entry in non_cargo_entries:
+                if entry.get("sha256") == ZERO_SHA256 or entry.get("size") == 0:
+                    errors.append(f"{where} 禁止全零占位 sha256 或零长度")
+            if isinstance(inputs, dict):
+                for section, key in INPUT_FILE_DIGESTS.items():
+                    item = inputs.get(section)
+                    if isinstance(item, dict) and (item.get(key) == ZERO_SHA256 or item.get("git_commit") == "0" * 40):
+                        errors.append(f"inputs.{section} 禁止全零摘要或提交")
+            if root_dir is None:
+                errors.append("阶段证据须指定 --root 以实算证据、固件与制品摘要")
+            if stage == 1 and not _is_nonzero_hex64(ver.get("device_evidence_sha256")):
+                errors.append("Stage 1 须提供 device_evidence_sha256")
         if "form_factor" in ver:
             form = ver["form_factor"]
             if not isinstance(form, str) or form not in FORM_FACTOR_VALUES:
@@ -629,13 +653,8 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
                 errors.append(
                     f"claim_level = {claim} 须提供非全零实机证据摘要 device_evidence_sha256"
                 )
-            if "recovery_evidence_sha256" in ver and not _is_nonzero_hex64(ver["recovery_evidence_sha256"]):
+            if not _is_nonzero_hex64(ver.get("recovery_evidence_sha256")):
                 errors.append("[verification].recovery_evidence_sha256 须为非全零 64 位小写十六进制串")
-            for where, entry in non_cargo_entries:
-                if entry.get("sha256") == ZERO_SHA256:
-                    errors.append(
-                        f"claim_level = {claim} 禁止 {where} 使用全零占位 sha256"
-                    )
 
         if claim == "L4_SUPPORTED":
             if ver.get("bcts_result") != "pass":
@@ -657,6 +676,15 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
                         "Stage 5 接入外置 DMA Vendor HAL ([[blobs]]) 升级 claim_level = L4_SUPPORTED 前"
                         "须开启 [inputs.board].smmu_enforced = true"
                     )
+
+        if not errors and stage > 0:
+            key = "sim_evidence_sha256" if claim == "L2_SIM_BOOTED" else "device_evidence_sha256"
+            try:
+                path = ver["evidence_path"]
+                raw = read_file(root_dir, path, ver[key])
+                check_manifest(raw, (root_dir / path).parent, doc)
+            except (ValueError, OSError, RecursionError) as exc:
+                errors.append(f"[verification].evidence_path: {exc}")
 
     return errors
 
@@ -744,6 +772,10 @@ def verify_lock_file(
         doc = tomllib.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         return [f"{path}: TOML 解析失败：{exc}"]
+    # 未指定 --root 时，有阶段声明的锁仍须核对同目录证据；保留 L1 纯声明兼容。
+    verification = doc.get("verification")
+    if root_dir is None and isinstance(verification, dict) and verification.get("bringup_stage"):
+        root_dir = path.parent
     errors = verify_lock(doc, root_dir=root_dir)
     if not errors and input_files is not None:
         errors.extend(verify_l1_machine_inputs(doc, input_files) if l1_machine_check else verify_input_files(doc, input_files))
@@ -896,16 +928,9 @@ def _selftest() -> int:
             suffix = f"（{detail}）" if detail else ""
             print(f"release_lock: selftest FAIL: {name}{suffix}", file=sys.stderr)
 
-    # ① 正例：四级 claim_level 确定性生成 + 字节恒等 + 回读校验全过
-    for lvl in CLAIM_LEVELS:
-        spec = _sample_spec(lvl)
-        _, text_a = generate_lock(spec)
-        _, text_b = generate_lock(spec)
-        leg(f"正例 {lvl}：两次生成字节完全一致", text_a == text_b)
-        parsed = tomllib.loads(text_a)
-        errs = verify_lock(parsed)
-        leg(f"正例 {lvl}：回读校验通过", errs == [], "; ".join(errs))
+    from board_evidence_fixture import fixture
 
+    # ① 正例：四级 claim_level 确定性生成 + 字节恒等 + 回读校验全过
     errors = _check_bsp_example()
     leg("BSP 标准 §5.2 release.lock.toml 原例", not errors, "; ".join(errors))
 
@@ -922,8 +947,26 @@ def _selftest() -> int:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(content)
 
+        for lvl in CLAIM_LEVELS:
+            spec = _sample_spec(lvl)
+            fixture(root, spec)
+            _, text_a = generate_lock(spec, root_dir=root)
+            _, text_b = generate_lock(spec, root_dir=root)
+            leg(f"正例 {lvl}：两次生成字节完全一致", text_a == text_b)
+            errs = verify_lock(tomllib.loads(text_a), root_dir=root)
+            leg(f"正例 {lvl}：回读校验通过", errs == [], "; ".join(errs))
+
+        for form in FORM_FACTOR_VALUES:
+            spec = _sample_spec("L4_SUPPORTED")
+            spec["verification"]["form_factor"] = form
+            fixture(root, spec)
+            _, text = generate_lock(spec, root_dir=root)
+            errors = verify_lock(tomllib.loads(text), root_dir=root)
+            leg(f"形态正例：{form} 回读", not errors, "; ".join(errors))
+
         spec = _sample_spec("L4_SUPPORTED")
-        _, rendered = generate_lock(spec, root_dir=root)
+        fixture(root, spec)
+        valid_lock, rendered = generate_lock(spec, root_dir=root)
         lock_path = root / "release.lock.toml"
         lock_path.write_text(rendered, encoding="utf-8")
 
@@ -1003,22 +1046,13 @@ def _selftest() -> int:
 
     # ③ 越级虚报 L4_SUPPORTED 拒面（缺恢复记录 / 缺 BCTS 摘要 / BCTS 未过 / 全零占位 / 手表缺能耗报告）
     def expect_invalid(name: str, mutate_fn, expect_substr: str) -> None:
-        base_doc, _ = generate_lock(_sample_spec("L4_SUPPORTED"))
+        base_doc = copy.deepcopy(valid_lock)
         mutate_fn(base_doc)
         # 重封 canonical_sha256，专注检验语义诚实门而非签名门
         if isinstance(base_doc.get("supply_chain"), dict):
             base_doc["supply_chain"]["canonical_sha256"] = compute_canonical_sha256(base_doc)
         errs = verify_lock(base_doc)
         leg(name, any(expect_substr in e for e in errs), "; ".join(errs))
-
-    for form in FORM_FACTOR_VALUES:
-        spec = _sample_spec("L4_SUPPORTED")
-        spec["verification"]["form_factor"] = form
-        if form == "watch":
-            spec["verification"]["power_budget_report_sha256"] = "4" * 64
-        _, text = generate_lock(spec)
-        errors = verify_lock(tomllib.loads(text))
-        leg(f"形态正例：{form} 回读", not errors, "; ".join(errors))
 
     for bad_form in ("Watch", "wacth", "server", 123, ["watch"], {"name": "watch"}):
         expect_invalid(
