@@ -19,6 +19,8 @@ import time
 from pathlib import Path
 import runpy
 
+from watch_cpio_package import check_watch_cpio_package
+
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 smoke = runpy.run_path(str(TOOLS / 'smoke-app-grants.py'))
@@ -264,6 +266,7 @@ def main() -> int:
     require(any(e.endswith(b'app/APPDEMO.bap') for e in std_cat),
             f'standard form must carry the app fleet: {std_rootfs}')
     watch_cat = catalog(watch_rootfs)
+    watch_package = check_watch_cpio_package(watch_cat)
     variants = runpy.run_path(str(TOOLS / 'rootfs_variant.py'))
     for members, key in ((std_cat, 'STANDARD_BSH'), (watch_cat, 'WATCH_BSH')):
         artifact = ROOT / 'user' / variants[key]
@@ -309,6 +312,7 @@ def main() -> int:
         'commit': subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
                                  capture_output=True, text=True, check=True).stdout.strip(),
         **receipt_status('PASS_STATIC'),
+        'watch_package': watch_package,
         'legs': {
             'standard': {'log': log1.name, 'sha256': sha256(data1),
                          'launcher': True, 'apps': True,

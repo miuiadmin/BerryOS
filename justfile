@@ -2618,6 +2618,8 @@ test-host: check-contributor-links
     python3 tools/test-watch-shell.py
     # Watch receipt v2：CLI marker 唯一/顺序 + packaged/GUI/功耗状态分层；无镜像自检固定 packaged=NOT_RUN。
     python3 -B tools/smoke-forms.py --self-test
+    # Watch CPIO 包体合同：实际 catalog 精确核 core regular anchors、禁 launcher/app/Noto；GUI/功耗独立分层。
+    python3 -B tools/test-watch-cpio-package.py --self-test
     # 轮 01 遗留 P0 机检腿（2026-12-18）：docs-audit 三面（定稿基准指纹/
     # 索引覆盖对账/取代链三方一致）——selftest_guard 零豁免接线；真仓回执
     # 另由 host-tests.yml 镜像来源记录步直跑（纯只读 <1s）。
