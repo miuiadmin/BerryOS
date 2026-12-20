@@ -100,21 +100,9 @@ match = ["dt:arm,pl061"]
 required = false
 absent_policy = "disable-feature"
 
-[[firmware_refs]]
-# UEFI BerryBoot 仿真链使用宿主 QEMU 随附的 EDK2 AAVMF 只读固件；
-# qemu-direct (-kernel) 快路不依赖此件，实际交付前在 release.lock.toml 中锁定实测摘要与字节数。
-subsystem = "uefi-pflash"
-name = "qemu-edk2-aarch64-code"
-role = "boot-firmware"
-version = "host-qemu-edk2"
-path = "fw/qemu/edk2-aarch64-code.fd"
-license = "BSD-2-Clause-Patent"
-origin = "upstream-edk2-via-host-qemu"
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-size = 0
-usage = "qemu-virt-uefi-berryboot-pflash"
-redistributable = true
-required = false
+# qemu-direct (-kernel) 无固件依赖。可选 uefi-pflash 使用宿主 EDK2 AAVMF
+# (BSD-2-Clause-Patent)，交付时在 release.lock.toml 的 [[firmware]] 中
+# 绑定实际固件来源、用途、文件、大小和 SHA-256；此处不以零摘要代替。
 
 [recovery]
 method = "qemu-reset"
