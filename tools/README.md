@@ -48,7 +48,7 @@ python3 -B tools/smoke-nonpriv-signed-app.py
 
 `just build-watch-bsh` 只构建手表版 `bsh`，`just build-user-watch` 打包时只把 `bin/bsh` 换成 `user/cargo-target/watch/aarch64-unknown-linux-musl/release/bsh`。普通版默认转发 `berry-libc/heap-4m`（4 MiB）；手表版须同时传 `--no-default-features --features watch-small`（1 MiB）。空 feature 本身不抵消默认特性。
 
-`python3 -B tools/test-watch-shell.py --strict`（默认同样严格）从 TOML、分配器、构建参数与派生清单核对两档，回执 `berry.watch-shell-contract.v2` 要求 `heap_budget_gap=false`。`--self-test` 覆盖装配、壳入口、电源及堆档漂移。`smoke-forms.py` 另对拍两份 cpio 内壳与对应 ELF 摘要。穿戴档通过 `dynamic-heap-off` 关闭动态扩堆；`berry.forms.v1` 记录 watch bsh 自验探测 hexyl 后、停驻前的 `heap_peak_bytes`、`dynamic_heap_bytes` 和 `runtime_cap`。普通档不输出 WATCHHEAP；生产交互路径跳过自验，未测其峰值。OFF 0 Hz 只描述软件 vblank，不证明整机停轮询或续航。
+`python3 -B tools/test-watch-shell.py --strict`（默认同样严格）从 TOML、分配器、构建参数与派生清单核对两档，回执 `berry.watch-shell-contract.v2` 要求 `heap_budget_gap=false`。`--self-test` 覆盖装配、壳入口、电源及堆档漂移。`smoke-forms.py` 另对拍两份 cpio 内壳与对应 ELF 摘要，并以 `--self-test` 检验 WATCHENTER/WATCHEXIT 唯一性、完整行与顺序。穿戴档通过 `dynamic-heap-off` 关闭动态扩堆；`berry.forms.v2` 分层记录 `packaged=PASS_STATIC`、`cli_measured=PASS_HEAP_MARKERS_ONLY`、`cli_scope=heap_markers_only`、`gui_ready=NOT_PROVEN`、`off_wakeups=NOT_MEASURED`；无镜像 self-test 回执 `packaged=NOT_RUN`。GUI shell/GUI ready 与整机 POWER_OFF 60s telemetry 仍未测。OFF 0 Hz 只描述软件 vblank，不证明整机停轮询或续航。
 
 ### 桌面装卸证据边界（#202）
 
