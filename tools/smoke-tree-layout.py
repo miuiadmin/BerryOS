@@ -179,21 +179,32 @@ def boot(kernel, rootfs, log, timeout, *, disk=None):
     print(f'PASS {log.name}')
 
 
-def check_boot(log: Path, boot: int) -> None:
-    data = log.read_bytes().replace(b'\r', b'')
-    if boot == 1:
-        tokens = [b'TREEA prior=absent\n', b'TREEA storage roundtrip ok\n',
-                  b'TREEA tmp volatile-write ok\n',
-                  b'TREEB cross-invisible ok\n', b'TREEB storage roundtrip ok\n',
-                  b'TREEB tmp shared ok\n', b'APP ok n=10\n']
-    else:
-        tokens = [b'TREEA prior=survived\n', b'TREEA storage roundtrip ok\n',
-                  b'TREEA tmp volatile-write ok\n',
-                  b'TREEB prior=survived\n', b'TREEB storage roundtrip ok\n',
-                  b'TREEB tmp shared ok\n', b'APP ok n=10\n']
-    for token in tokens:
-        require(data.count(token) == 1, f'boot {boot}: missing or duplicate {token!r}')
-        data = data.partition(token)[2]
+def check_receipts(data: bytes, boot: int) -> None:
+    # 对整份串口记录比序列：分型失败、前置重复和另一靴的互斥回执均不得混入。
+    require(boot in (1, 2), 'unknown tree boot')
+    expected = [
+        b'TREEA prior=absent' if boot == 1 else b'TREEA prior=survived',
+        b'TREEA storage roundtrip ok', b'TREEA tmp volatile-write ok',
+        b'TREEB cross-invisible ok' if boot == 1 else b'TREEB prior=survived',
+        b'TREEB cross-write=InvalidPath', b'TREEB storage roundtrip ok',
+        b'TREEB tmp shared ok', b'APP ok n=10',
+    ]
+    # 允许串口行前缀；不接受截断行或同一行粘连多条回执。
+    data = data.replace(b'\r\n', b'\n')
+    actual = re.findall(rb'(?:TREE[AB] |APP ok n=)[^\n]*', data)
+    require(actual == expected and b'APP ok n=10\n' in data,
+            f'boot {boot}: unexpected tree receipts: {actual!r}')
+
+
+def check_volume(disk: Path, user_before: bytes) -> dict[str, bytes]:
+    files = volume_files(disk, ('/DATA/NOTE.TXT', '/SBX/APPQUIET/NOTE.TXT',
+                                '/SBX/CONTACTS/NOTE.TXT'))
+    require(files['/DATA/NOTE.TXT'] == user_before, 'user tree bytes changed')
+    require(files['/SBX/APPQUIET/NOTE.TXT'] == b'tree-a-boot-payload',
+            'app A bytes changed after B write probe')
+    require(files['/SBX/CONTACTS/NOTE.TXT'] == b'tree-b-boot-payload',
+            'app B data did not persist')
+    return files
 
 
 def main():
@@ -214,24 +225,20 @@ def main():
         user_before = volume_files(disk, ('/DATA/NOTE.TXT',))['/DATA/NOTE.TXT']
         log1 = args.output / 'tree-boot1.log'
         boot(kernel, image, log1, args.timeout, disk=disk)
-        check_boot(log1, 1)
+        check_receipts(log1.read_bytes(), 1)
+        files_first = check_volume(disk, user_before)
         log2 = args.output / 'tree-boot2.log'
         boot(kernel, image, log2, args.timeout, disk=disk)
-        check_boot(log2, 2)
-        files_after = volume_files(
-            disk, ('/DATA/NOTE.TXT', '/SBX/APPQUIET/NOTE.TXT', '/SBX/CONTACTS/NOTE.TXT'))
-        require(files_after['/DATA/NOTE.TXT'] == user_before,
-                'user tree bytes changed across the reboot')
-        require(files_after['/SBX/APPQUIET/NOTE.TXT'] == b'tree-a-boot-payload',
-                'app A data did not persist')
-        require(files_after['/SBX/CONTACTS/NOTE.TXT'] == b'tree-b-boot-payload',
-                'app B data did not persist')
+        check_receipts(log2.read_bytes(), 2)
+        files_after = check_volume(disk, user_before)
         record = {
             'schema': 'berry.tree-layout.v1',
             'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
             'disk': sha256(disk.read_bytes()),
             'user_note_before': sha256(user_before),
             'user_note_after': sha256(files_after['/DATA/NOTE.TXT']),
+            'sdk_cross_write': 'InvalidPath',
+            'app_a_after_first_boot': sha256(files_first['/SBX/APPQUIET/NOTE.TXT']),
             'appdata': {'APPQUIET': sha256(files_after['/SBX/APPQUIET/NOTE.TXT']),
                         'CONTACTS': sha256(files_after['/SBX/CONTACTS/NOTE.TXT'])},
             'boots': [{'log': log.name, 'sha256': sha256(log.read_bytes())}

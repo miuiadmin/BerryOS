@@ -69,6 +69,7 @@ jobs:
           python3 tools/test-ver-inventory.py
           python3 -B tools/test-watch-shell.py
           python3 -B tools/test-desktop-boundary.py
+          python3 -B tools/test-tree-layout-receipts.py
           python3 -B tools/test-treeq-wire.py
           python3 -B tools/docs-audit.py --self-test
           python3 -B tools/docs-audit.py --check

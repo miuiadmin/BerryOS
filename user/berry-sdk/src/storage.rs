@@ -319,6 +319,15 @@ mod runtime {
     }
 
     #[test]
+    fn reserved_app_path_is_not_a_missing_grant() {
+        GIFTS.set((ROOTFS, FS));
+        assert!(Storage::available());
+        assert_eq!(Storage::write_all(b"DATA/APPQUIET/NOTE.TXT", b"tree-b-boot-payload"),
+                   Err(StorageErr::InvalidPath));
+        assert_eq!(RPCS.get(), 0);
+    }
+
+    #[test]
     fn rootfs_pair_is_checked_once_per_operation_not_per_chunk() {
         GIFTS.set((ROOTFS, FS));
         assert!(Storage::available());
@@ -400,6 +409,20 @@ mod tests {
     fn scripted_read(replies: &[Result<(usize, bool), FsErr>]) -> Result<Vec<u8>, StorageErr> {
         let fs = ReadScript { replies: RefCell::new(replies.iter()) };
         read_all_with(&fs, b"settings.cfg", 4096)
+    }
+
+    #[test]
+    fn first_read_failure_is_not_absence_even_when_retry_succeeds() {
+        for (first, expected) in [
+            (Err(FsErr::Rpc), StorageErr::Io(FsErr::Rpc)),
+            (Ok((4, false)), StorageErr::TooLarge),
+            (Err(FsErr::NoFs), StorageErr::NotGranted),
+        ] {
+            let replies = [first, Ok((3, false))];
+            let fs = ReadScript { replies: RefCell::new(replies.iter()) };
+            assert_eq!(read_all_with(&fs, b"NOTE.TXT", 3), Err(expected));
+            assert_eq!(read_all_with(&fs, b"NOTE.TXT", 3), Ok(b"xxx".to_vec()));
+        }
     }
 
     #[test]
