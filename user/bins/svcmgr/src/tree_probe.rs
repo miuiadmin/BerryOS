@@ -117,7 +117,7 @@ pub(super) fn product_locked() -> bool {
     }
     let mut buf = [0u8; berry_crypto::admit::POLICY_SRC_MAX];
     let n = len as usize;
-    if berry_vmo_read(H_ROOTFS, buf.as_mut_ptr(), off, len) != 0 {
+    if berry_vmo_read(H_ROOTFS, buf.as_mut_ptr(), off, n) != 0 {
         return true;
     }
     match parse_policy(&buf[..n]) {
