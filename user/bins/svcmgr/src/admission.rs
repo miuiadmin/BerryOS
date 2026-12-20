@@ -223,3 +223,72 @@ mod tests {
         }
     }
 }
+
+/// `etc/load-policy.toml` 的档位判定（纯判定面；bin 侧 `tree_probe::product_locked`
+/// 读到 `(len, bytes)` 后调用）。缺文件不在本函数面——调用方按既有 dev 默认。
+/// 在场但空档 / 超帽 / 读败（`None`）/ 读回长度不符 / 坏档一律保守锁死；
+/// 未知档不降级为宽容档。
+pub fn policy_locked(len: u64, src: Option<&[u8]>) -> bool {
+    use berry_crypto::admit::{parse_policy, Policy, POLICY_SRC_MAX};
+    if len == 0 || len > POLICY_SRC_MAX as u64 {
+        return true;
+    }
+    let Some(src) = src else { return true };
+    if src.len() as u64 != len {
+        return true;
+    }
+    match parse_policy(src) {
+        Ok(Policy::ProductLocked) => true,
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod policy_lock_tests {
+    use super::policy_locked;
+    use berry_crypto::admit::POLICY_SRC_MAX;
+
+    fn n(src: &[u8]) -> u64 {
+        src.len() as u64
+    }
+
+    #[test]
+    fn tiers_map_to_lock_state() {
+        for (src, locked) in [
+            (b"schema = 1\ntier = \"dev\"\n".as_slice(), false),
+            (b"schema = 1\ntier = \"product-open\"\n".as_slice(), false),
+            (b"schema = 1\ntier = \"product-locked\"\n".as_slice(), true),
+            // smoke-signed-app.py 写入的正是这一形状；注释容许。
+            (b"# policy\nschema = 1\ntier = \"product-locked\" # locked\n".as_slice(), true),
+        ] {
+            assert_eq!(policy_locked(n(src), Some(src)), locked, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn absent_bytes_and_bad_bounds_lock() {
+        let dev = b"schema = 1\ntier = \"dev\"\n";
+        assert!(policy_locked(0, Some(&[]))); // 空档在场：锁
+        assert!(policy_locked(POLICY_SRC_MAX as u64 + 1, Some(&[]))); // 超帽：锁
+        assert!(policy_locked(n(dev), None)); // 读败：锁
+        assert!(policy_locked(n(dev) + 1, Some(dev))); // 读回长度不符：锁
+        assert!(policy_locked(n(dev) - 1, Some(dev)));
+    }
+
+    #[test]
+    fn malformed_policy_never_downgrades_to_dev() {
+        for src in [
+            b"schema = 1\ntier = \"nope\"\n".as_slice(),       // 未知档
+            b"schema = 2\ntier = \"dev\"\n".as_slice(),        // 坏 schema
+            b"tier = \"dev\"\n".as_slice(),                      // 缺 schema
+            b"schema = 1\n".as_slice(),                           // 缺 tier
+            b"schema = 1\ntier = \"dev\"\ntier = \"dev\"\n".as_slice(), // 重复键
+            b"schema = 1\ntier = dev\n".as_slice(),              // 引号错
+            b"schema = 1\r\ntier = \"dev\"\n".as_slice(),      // CR 坏行
+            b"schema = 1\nextra = 1\ntier = \"dev\"\n".as_slice(), // 未知键
+        ] {
+            assert!(policy_locked(n(src), Some(src)), "must lock: {src:?}");
+        }
+    }
+}
