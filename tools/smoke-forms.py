@@ -175,6 +175,7 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def boot(kernel, rootfs, log, timeout, want, *, prod=False, commands=()):
     """Boot one rootfs image with the shared smoke-app-grants QEMU shape.
 
     Same machine/profile as the shared boot (single fw_cfg rootfs volume,
