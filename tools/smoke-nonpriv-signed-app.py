@@ -53,14 +53,20 @@ def source_contract(preloads: str, svcmgr: str, manifest: str, signed_smoke: str
     require(TARGET_NONPRIV not in privileged, "APPQUIET must remain non-privileged")
     require(f'"app/{TARGET_PRIV}.bap"' in manifest, "APPDEMO manifest slot missing")
     require(f'"app/{TARGET_NONPRIV}.bap"' in manifest, "APPQUIET manifest slot missing")
-    # Boot batch order: content gate -> P3 -> locked refusal -> app launch.
+    # Boot batch order: content gate -> P3 -> locked refusal -> app launch. Anchors
+    # are located inside run_rootfs_child's body only: a whole-file first-occurrence
+    # search can re-anchor on an earlier comment or doc string and then pass while the
+    # real call order is inverted (or fail on a harmless mention).
+    fn_pos = svcmgr.find("fn run_rootfs_child(")
+    require(fn_pos >= 0, "run_rootfs_child source anchor missing")
+    body = svcmgr[fn_pos:]
     marks = (
         "if !apps[i].content_ok",
         "p3_sig_guard(",
         "if tree_probe::product_locked() && !sig_ok",
         "app_launch(",
     )
-    pos = [svcmgr.find(mark) for mark in marks]
+    pos = [body.find(mark) for mark in marks]
     require(all(p >= 0 for p in pos), f"missing admission order anchors: {marks}")
     require(pos == sorted(pos), f"admission order inverted: {pos}")
     # APP_SPAWN must have the same product-locked refusal and diagnostic word.
@@ -226,6 +232,11 @@ def self_test() -> int:
          smoke_signed.replace("choices=('dev', 'product-locked')", "choices=('dev',)", 1)),
         ("global-count", preloads, svcmgr, manifest, smoke_signed.replace("SIG_BAD_MARK", "SIG_BAD_MARK_GLOBAL", 1)),
         ("spawn-order", preloads, spawn_mutated, manifest, smoke_signed),
+        # Decoy anchors in an earlier comment with the real P3 anchor removed: a
+        # whole-file first-occurrence search passes this; the body-scoped search must not.
+        ("decoy-anchors", preloads,
+         "// if !apps[i].content_ok -> p3_sig_guard( -> if tree_probe::product_locked() && !sig_ok -> app_launch(\n"
+         + svcmgr.replace("p3_sig_guard(", "p3_sig_guard_removed(", 1), manifest, smoke_signed),
     ]
     passed = 0
     for name, *mut in mutations:
