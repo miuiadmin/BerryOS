@@ -2174,6 +2174,10 @@ test-host: check-contributor-links
     python3 tools/release_lock.py --selftest
     python3 tools/check-board-evidence.py --self-test
     python3 tools/check-source-topology.py --self-test
+    # 方向 10：私钥不入仓、trust-pk 仅公钥、生产路径不带 .sig；
+    # 静态门不冒充运行期内存/寄存器证明。
+    python3 -B tools/check-secrets-isolation.py --self-test
+    python3 -B tools/check-secrets-isolation.py
     python3 tools/board_check.py tools/boards/qcom-sdm660-r11s.toml --product-manifest products/qcom-sdm660-r11s-phone/product.toml --local-inputs products/qcom-sdm660-r11s-phone/local-inputs.toml
     # 宿主门 hostgate（2026-12-05；仓里 tools/hostgate*.py 是源，常驻件部署在
     # 仓外、各会话的重活入口都指着它）：纯逻辑面全平台跑，实机腿（起停、守一步、

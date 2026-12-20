@@ -1,6 +1,14 @@
 # BerryOS 工具说明
 
-### watch 壳静态契约
+### 密钥与敏感权限隔离（方向 10）
+
+```sh
+python3 -B tools/check-secrets-isolation.py --self-test
+python3 -B tools/check-secrets-isolation.py
+```
+
+`check-secrets-isolation.py` 扫描跟踪文件和被忽略的敏感候选路径：拒绝 PEM/OpenSSH/Putty 私钥头、私钥扩展名、私钥/seed 固定字面量；`etc/trust-pk` 只接受 32B raw 公钥；`.sig` 只允许 `tools/*fixtures/`、`tests/fixtures/` 和证据目录。RFC 8032 公开向量只在三份标准向量源文件中豁免，夹具复制同值仍拒绝。回执 schema=`berry.secrets-isolation.v1`，`private_material=absent`；`runtime_memory=NOT_PROVEN` 固定保留。该静态门不证明运行期内存、寄存器、HSM 或进程权限隔离。
+
 
 `just build-watch-bsh` 只构建手表版 `bsh`，`just build-user-watch` 打包时只把 `bin/bsh` 换成 `user/cargo-target/watch/aarch64-unknown-linux-musl/release/bsh`。普通版默认转发 `berry-libc/heap-4m`（4 MiB）；手表版须同时传 `--no-default-features --features watch-small`（1 MiB）。空 feature 本身不抵消默认特性。
 
