@@ -61,6 +61,8 @@ jobs:
         run: |
           python3 -B tools/check-version-sources.py --self-test
           python3 -B tools/check-version-sources.py
+          python3 -B tools/test-x86-static-gate.py --self-test
+          python3 -B tools/test-x86-static-gate.py
 
       - name: 磁盘余量
         run: df -h / | tail -1

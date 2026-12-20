@@ -9,6 +9,16 @@ python3 -B tools/check-version-sources.py
 
 `check-version-sources.py` 严格对拍根 `Cargo.toml`、独立用户工作区 `user/Cargo.toml` 与打包 uname 快照 `user/berry-libc/uname-release.txt`。三者必须是同一严格 SemVer（包括 `0.x.y-beta.N`）；缺文件、非法版本、注释伪造或任一漂移均拒绝。回执 schema=`berry.version-sources.v1`，`match=true`；`image_runtime=NOT_PROVEN` 固定保留——本门只证明源文件一致，不证明已构建镜像或运行态版本。
 
+
+### x86 shell 静态发布门（方向 12）
+
+```sh
+python3 -B tools/test-x86-static-gate.py --self-test
+python3 -B tools/test-x86-static-gate.py
+```
+
+`x86_static_gate.py` 是不依赖 QEMU、字体、`runpy` 或子进程的纯字节门：严格核对 `BOOTX64.EFI`/`KERNEL.ELF`/`ROOTFS.CPI` 的 x86_64 机型、newc CPIO 的 NUL/尾零/TRAILER/重名、`.berryver` 与 `etc/version`，以及 `bin/mini`/`bin/echo`/`bin/upper` 的可执行 ELF。可选 manifest 固定对拍三组件、整盘与 build-record 的大小/sha256；`verify-x86-mini.py --manifest-only` 走同一静态适配器，默认 QEMU/像素证据路径不变。回执 schema=`berry.x86-static-gate.v1`，固定 `runtime_boot=NOT_PROVEN`、`qemu_input=NOT_RUN`、`persistence=NOT_PROVEN`；该门只证明静态发布内容，不替代启动、输入或持久化实证。
+
 ### 密钥与敏感权限隔离（方向 10）
 
 ```sh
