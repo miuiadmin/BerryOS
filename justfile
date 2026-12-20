@@ -939,6 +939,8 @@ test-host: check-contributor-links
     cargo nextest run --manifest-path user/berry-appwin/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target {{host}}
+    # 形态迁移：独立临时 SDK 上运行同一套 Rust 契约；编译失败不算拒绝变异。
+    python3 -B tools/test-sdk-projection.py --self-test
     cargo nextest run --manifest-path user/widgets/scene-ir/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/widgets/widgetd/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/widgets/island/Cargo.toml --target {{host}}

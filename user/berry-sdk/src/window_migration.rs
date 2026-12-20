@@ -1,4 +1,4 @@
-//! Window-state migration across tablet narrow/wide reconfiguration.
+//! 图形外壳窗口状态迁移：穿戴布局优先，手机、平板、桌面按逻辑宽度分档。
 //!
 //! The protocol inputs are logical viewport units (`vp`), never physical pixels.
 //! Business identity is deliberately separate from layout identity: a configure
@@ -73,7 +73,9 @@ impl WindowStateMigration {
         {
             return Err(MigrationError::InvalidConfigure);
         }
-        if display.shell_kind > 4 || !(128..=1536).contains(&display.density_q8)
+        // wire 上的 0 表示无头：即使附有非零视口，也没有窗口可投影。
+        // 在提交序号之前拒绝，调用方可用同序号重试有效的图形帧。
+        if !(1..=4).contains(&display.shell_kind) || !(128..=1536).contains(&display.density_q8)
             || display.input_caps & !gp::WM_INPUT_CAP_KNOWN != 0
         {
             return Err(MigrationError::InvalidDisplayMetrics);
@@ -187,7 +189,7 @@ mod tests {
     #[test]
     fn tablet_shell_only_changes_layout_not_identity() {
         let mut m = WindowStateMigration::new(1, state(), 20);
-        let p = m.apply(1, cfg(1, 1, 600, 900), gp::WmDisplayMetrics { shell_kind: 2, density_q8: 256, input_caps: 0 }).unwrap();
+        let p = m.apply(1, cfg(1, 1, 600, 900), display()).unwrap();
         assert_eq!(p.size_class, SizeClass::Medium);
         assert_eq!(m.state.selected_key, Some(7));
     }
