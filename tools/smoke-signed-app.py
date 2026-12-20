@@ -28,14 +28,15 @@ boot = runpy.run_path(str(TOOLS / 'smoke-forms.py'))['boot']
 
 SIG_OK_MARK = b'eco: app APPDEMO sig ok'
 SIG_BAD_MARK = b'eco: app APPDEMO sig bad'
+SIG_REFUSED_MARK = b'eco: app APPDEMO sig-refused'
 
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def build_images(stock: Path, sig: Path, pk: Path, bap: Path, tmp: Path):
-    """现场构造正/负例镜像。返回 (ok_cpio, bad_cpio)。
+def build_images(stock: Path, sig: Path, pk: Path, bap: Path, tmp: Path, *, policy: str = 'dev'):
+    """现场构造正/负例镜像；policy 可选 dev/product-locked。返回 (ok_cpio, bad_cpio)。
 
     负例 = 篡改信封件本体（尾字节翻转）：manifest 关键域/载荷哈希不变
     （不撞特权身份内容校验 matches_boot_content——APPDEMO 在 PRELOADS
@@ -49,12 +50,15 @@ def build_images(stock: Path, sig: Path, pk: Path, bap: Path, tmp: Path):
     tam[-1] ^= 0x01
     bad_sig = tmp / 'APPDEMO.bap.sig'
     bad_sig.write_bytes(bytes(tam))
+    policy_file = tmp / f'load-policy-{policy}.toml'
+    policy_file.write_text(f'schema = 1\ntier = "{policy}"\n', encoding='utf-8')
+    add_policy = ['--add', f'etc/load-policy.toml={policy_file}']
     r = subprocess.run([sys.executable, '-B', str(TOOLS / 'cpio_filter.py'), str(stock), str(ok_cpio),
-                        '--add', f'app/APPDEMO.bap.sig={sig}', '--add', f'etc/trust-pk={pk}'],
+                        '--add', f'app/APPDEMO.bap.sig={sig}', '--add', f'etc/trust-pk={pk}', *add_policy],
                        capture_output=True, text=True)
     require(r.returncode == 0, f'cpio_filter ok-leg failed: {r.stderr or r.stdout}')
     r = subprocess.run([sys.executable, '-B', str(TOOLS / 'cpio_filter.py'), str(stock), str(bad_cpio),
-                        '--add', f'app/APPDEMO.bap.sig={bad_sig}', '--add', f'etc/trust-pk={pk}'],
+                        '--add', f'app/APPDEMO.bap.sig={bad_sig}', '--add', f'etc/trust-pk={pk}', *add_policy],
                        capture_output=True, text=True)
     require(r.returncode == 0, f'cpio_filter bad-leg failed: {r.stderr or r.stdout}')
     return ok_cpio, bad_cpio
@@ -110,6 +114,7 @@ def main() -> int:
     ap.add_argument('--sig', type=Path, default=ROOT / 'user/userbins/app/APPDEMO.bap.sig')
     ap.add_argument('--pk', type=Path, default=ROOT / 'tools/testkeys/dev/dev.pk')
     ap.add_argument('--bap', type=Path, default=ROOT / 'user/userbins/app/APPDEMO.bap')
+    ap.add_argument('--policy', choices=('dev', 'product-locked'), default='dev')
     ap.add_argument('--timeout', type=float, default=420.0)
     args = ap.parse_args()
     kernel = smoke['command']('bash', 'tools/paths.sh', 'kernel')
@@ -119,14 +124,16 @@ def main() -> int:
     for f in (args.stock, args.sig, args.pk, args.bap):
         require(f.is_file(), f'missing input: {f}')
     args.output.mkdir(parents=True, exist_ok=True)
-    ok_cpio, bad_cpio = build_images(args.stock, args.sig, args.pk, args.bap, args.output)
+    ok_cpio, bad_cpio = build_images(args.stock, args.sig, args.pk, args.bap, args.output, policy=args.policy)
 
     results = {}
-    for tag, image, want in (('ok', ok_cpio, SIG_OK_MARK), ('bad', bad_cpio, SIG_BAD_MARK)):
+    for tag, image in (('ok', ok_cpio), ('bad', bad_cpio)):
+        want = SIG_REFUSED_MARK if args.policy == 'product-locked' and tag == 'bad' else SIG_OK_MARK if tag == 'ok' else SIG_BAD_MARK
         log = args.output / f'signed-{tag}.log'
         data = boot(kernel, image, log, args.timeout, re.escape(want) + rb'\n')
         n_ok = data.count(SIG_OK_MARK)
         n_bad = data.count(SIG_BAD_MARK)
+        n_refused = data.count(SIG_REFUSED_MARK)
         # 自检链不破（断言面）：STD/ECO ok 仍到。APPDEMO it/deferred 行
         # 是 boot 截止窗内的时序性回执（可到可不到）——只作观察字段；
         # 宽容装载语义由坏腿本身证明：sig bad 出现 = 守卫未拒载、批继续
@@ -138,14 +145,23 @@ def main() -> int:
         require(std_ok >= 1 and eco_ok >= 1, f'{tag}-leg: selftest chain broken: {log}')
         results[tag] = {
             'log': log.name, 'sha256': sha256(data),
-            'sig_ok_count': n_ok, 'sig_bad_count': n_bad,
+            'policy': args.policy,
+            'sig_ok_count': n_ok, 'sig_bad_count': n_bad, 'sig_refused_count': n_refused,
             'appdemo_selftest': app_ok, 'appdemo_deferred': deferred,
+            'app_batch_ok': data.count(b'APP ok n='),
             'std_ok': std_ok, 'eco_ok': eco_ok,
         }
         print(f"PASS signed-{tag}.log sig_ok={n_ok} sig_bad={n_bad} it={app_ok} deferred={deferred}")
-    require(results['ok']['sig_ok_count'] == 1, f"ok-leg: sig ok must appear exactly once: {results}")
-    require(results['ok']['sig_bad_count'] == 0, f"ok-leg: sig bad must not appear: {results}")
-    require(results['bad']['sig_bad_count'] >= 1, f"bad-leg: sig bad must appear: {results}")
+    if args.policy == 'product-locked':
+        require(results['ok']['sig_ok_count'] == 1 and results['ok']['sig_refused_count'] == 0,
+                f"locked ok-leg must load exactly once: {results}")
+        require(results['bad']['sig_refused_count'] >= 1 and results['bad']['sig_bad_count'] >= 1
+                and results['bad']['app_batch_ok'] == 0,
+                f"locked bad-leg must refuse before batch: {results}")
+    else:
+        require(results['ok']['sig_ok_count'] == 1, f"ok-leg: sig ok must appear exactly once: {results}")
+        require(results['ok']['sig_bad_count'] == 0, f"ok-leg: sig bad must not appear: {results}")
+        require(results['bad']['sig_bad_count'] >= 1, f"bad-leg: sig bad must appear: {results}")
 
     receipt = {
         'schema': 'berry.signed-app.v1',

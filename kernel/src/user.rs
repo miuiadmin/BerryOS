@@ -143,9 +143,9 @@ const _: () = assert!(
 /// 同值双改；2026-12-04 再抬 176→192KiB——活应用名额四提到六之后余量只剩
 /// 336 字节，调度域小刀四把的 svcmgr 面再长 415 字节，钉位 0x2C000→0x30000
 /// 同值双改）：flat binary 约定输入的体积上限——防调用方手滑把整段 ELF
-/// 塞进来（elf2flat.py `--max 196608` 同值执法；48 页 = 192KiB——此前写作
+/// 塞进来（elf2flat.py `--max 212992` 同值执法；52 页 = 208KiB——此前写作
 /// `160 * PAGE_SIZE` 是 160 页，比产链墙宽了四倍）。
-pub const USER_CODE_MAX: usize = 48 * PAGE_SIZE;
+pub const USER_CODE_MAX: usize = 52 * PAGE_SIZE;
 
 /// 数据页 canary（非零——good 的「页内容正确」自检依据）。
 pub const USER_MAGIC: u64 = 0x00C0_FFEe_E000_0E10;
@@ -2135,17 +2135,18 @@ impl UserProcess {
     /// （`0x1000 + code_len` / data 一页 / 再上一页保护页不映 / 栈区 4 页）
     /// ——单页程序：data@0x2000、保护页@[0x3000,0x4000)、栈@[0x4000,0x8000)
     /// （asm 模板硬编槽位全在 data 页，零扰动；`USER_STACK_TOP` 同值双改）；
-    /// 多页（svcmgr 编译镜像，内嵌双子程序平像）：映像 [0x1000,0x31000)、
-    /// data [0x31000,0x32000)、保护页 [0x32000,0x33000)、栈 [0x33000,
-    /// 0x37000)、sp0=0x37000——pager 钉位（入口 0x30000/栈顶 0x31000）在
+    /// 多页（svcmgr 编译镜像，内嵌双子程序平像）：映像 [0x1000,0x35000)、
+    /// data [0x35000,0x36000)、保护页 [0x36000,0x37000)、栈 [0x37000,
+    /// 0x3B000)、sp0=0x3B000——pager 钉位（入口 0x34000/栈顶 0x35000）在
     /// 映像内不受影响；`stack_top` 交给调用方。
-    /// 帽 192KiB（`USER_CODE_MAX`，A7-4 段② 64→128KiB 同步抬；CP-08
+    /// 帽 208KiB（`USER_CODE_MAX`，A7-4 段② 64→128KiB 同步抬；CP-08
     /// 128→160KiB——PM 预拉 arm 扩容；2026-11-29 160→176KiB——字体图标线与
     /// 九刀收口线并入后平像超旧钉；2026-12-04 176→192KiB——活应用名额四提
-    /// 到六后调度域小刀四把的 svcmgr 面超旧钉）：防调用方手滑传整段 ELF——
+    /// 到六后调度域小刀四把的 svcmgr 面超旧钉；2026-12-20 192→208KiB——
+    /// product-locked 执法刀（load-policy 档）并入后超旧钉）：防调用方手滑传整段 ELF——
     /// flat 才是约定输入（elf2flat.py `--max` 同值执法）。
     pub fn build(code: &[u8], data_magic: u64) -> &'static mut Self {
-        assert!(code.len() <= USER_CODE_MAX, "用户代码镜像超 192KiB 帽（flat 才是约定输入）");
+        assert!(code.len() <= USER_CODE_MAX, "用户代码镜像超 208KiB 帽（flat 才是约定输入）");
         assert!(code.len() % 4 == 0, "用户代码模板须 4 字节对齐长度");
         let code_pages = (code.len() + PAGE_SIZE - 1) / PAGE_SIZE;
         let code_len = code_pages * PAGE_SIZE;
