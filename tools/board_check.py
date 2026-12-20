@@ -112,6 +112,12 @@ HARDWARE_CAPS_KEYS = frozenset({
     "gpu_kind", "power_kind", "power_tier", "screen_tier", "shell_kind",
 })
 ABSENT_POLICY_VALUES: frozenset[str] = frozenset({"fail-not-ready", "disable-feature"})
+VENDOR_CONTRACT_REQUIRED: tuple[str, ...] = (
+    "blob_slot", "blob_path", "blob_sha256", "blob_usage",
+    "el0_cage", "l1_wire", "smmu_domain", "d7_disclosure",
+    "missing_policy", "dead_policy", "bcts_case_ids",
+)
+VENDOR_CONTRACT_ALLOWED = frozenset(VENDOR_CONTRACT_REQUIRED)
 
 BLOB_REQUIRED_FIELDS: tuple[str, ...] = ("license", "origin", "sha256", "size", "usage")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -343,6 +349,35 @@ def validate_board_data(data: dict[str, Any], label: str = "<board>") -> list[st
                 if "blob" in p:
                     _validate_blob_fields(p["blob"], f"[[peripherals]][{idx}].blob", errors)
                     blob_count += 1
+                if p.get("vendor_bridge") is True:
+                    contract = p.get("vendor_contract")
+                    if not isinstance(contract, dict):
+                        errors.append(f"[[peripherals]][{idx}] vendor_bridge=true 缺少 vendor_contract 槽位合同")
+                    else:
+                        unknown = sorted(set(contract) - VENDOR_CONTRACT_ALLOWED)
+                        if unknown:
+                            errors.append(f"[[peripherals]][{idx}].vendor_contract 未知字段：{unknown}")
+                        for key in VENDOR_CONTRACT_REQUIRED:
+                            if key not in contract:
+                                errors.append(f"[[peripherals]][{idx}].vendor_contract 缺少 {key!r}")
+                        for key in ("blob_slot", "blob_path", "blob_usage", "el0_cage", "l1_wire", "smmu_domain", "d7_disclosure", "missing_policy", "dead_policy"):
+                            if key in contract and not _is_nonempty_str(contract[key]):
+                                errors.append(f"[[peripherals]][{idx}].vendor_contract.{key} 须为非空字符串")
+                        if "blob_sha256" in contract and (not isinstance(contract["blob_sha256"], str) or not HEX64_RE.match(contract["blob_sha256"])):
+                            errors.append(f"[[peripherals]][{idx}].vendor_contract.blob_sha256 须为 64 位小写十六进制串")
+                        cases = contract.get("bcts_case_ids")
+                        if not isinstance(cases, list) or not cases or not all(_is_nonempty_str(x) for x in cases):
+                            errors.append(f"[[peripherals]][{idx}].vendor_contract.bcts_case_ids 须为非空字符串数组")
+                        if p.get("slot") != contract.get("blob_slot"):
+                            errors.append(f"[[peripherals]][{idx}] vendor_contract.blob_slot 须与 peripheral.slot 一致")
+                        if isinstance(p.get("blob"), dict) and contract.get("blob_sha256") != p["blob"].get("sha256"):
+                            errors.append(f"[[peripherals]][{idx}] vendor_contract.blob_sha256 须与 peripheral.blob.sha256 一致")
+                        if contract.get("blob_path") and p.get("blob_path") and contract.get("blob_path") != p.get("blob_path"):
+                            errors.append(f"[[peripherals]][{idx}] vendor_contract.blob_path 须与 peripheral blob 路径一致")
+                        if contract.get("missing_policy") not in ABSENT_POLICY_VALUES or contract.get("dead_policy") not in ABSENT_POLICY_VALUES:
+                            errors.append(f"[[peripherals]][{idx}] vendor_contract missing/dead policy 非法")
+                        if contract.get("smmu_domain") == "none" and not _is_nonempty_str(contract.get("d7_disclosure")):
+                            errors.append(f"[[peripherals]][{idx}] 无 SMMU 域时须提供 D7 披露")
                 if p.get("vendor_bridge") is True and blob_count == 0 and "blob" not in p:
                     errors.append(
                         f"[[peripherals]][{idx}] 声明 vendor_bridge = true 但缺少 [blob] / [[firmware_refs]] 五字段披露"
@@ -603,7 +638,37 @@ def _selftest() -> int:
     }]
     leg("vendor_bridge 无 [blob] 披露拒", any("vendor_bridge" in e for e in validate_board_data(mut)))
 
-    # ⑦ 无 SMMU 缺少 D7 披露拒
+    # ⑥b vendor bridge slot contract: all required fields and cross-slot binding.
+    vendor_fixture = copy.deepcopy(base_data)
+    vendor_fixture["peripherals"] = [{
+        "id": "gpu-bridge", "class": "gpu", "bus": "mmio", "match": ["dt:test,gpu"],
+        "slot": "drv-test", "vendor_bridge": True, "required": False,
+        "absent_policy": "disable-feature", "blob": {
+            "license": "test", "origin": "fixture", "usage": "bridge", "sha256": "a" * 64, "size": 1,
+        },
+        "vendor_contract": {
+            "blob_slot": "drv-test", "blob_path": "blobs/test.so", "blob_sha256": "a" * 64,
+            "blob_usage": "bridge", "el0_cage": "required", "l1_wire": "wire-v1",
+            "smmu_domain": "none", "d7_disclosure": "ADR-82-D7 fixture",
+            "missing_policy": "disable-feature", "dead_policy": "disable-feature",
+            "bcts_case_ids": ["BCTS-TEST-POS", "BCTS-TEST-NEG"],
+        },
+    }]
+    leg("vendor bridge 完整槽位合同通过", validate_board_data(vendor_fixture) == [])
+    for key in VENDOR_CONTRACT_REQUIRED:
+        mut = copy.deepcopy(vendor_fixture)
+        del mut["peripherals"][0]["vendor_contract"][key]
+        leg(f"vendor contract 缺 {key} 拒", any("vendor_contract" in e for e in validate_board_data(mut)))
+    mut = copy.deepcopy(vendor_fixture)
+    mut["peripherals"][0]["vendor_contract"]["blob_slot"] = "other-slot"
+    leg("vendor contract 跨槽绑定拒", any("blob_slot" in e for e in validate_board_data(mut)))
+    mut = copy.deepcopy(vendor_fixture)
+    mut["peripherals"][0]["vendor_contract"]["blob_sha256"] = "b" * 64
+    leg("vendor contract blob hash 漂移拒", any("blob_sha256" in e for e in validate_board_data(mut)))
+    mut = copy.deepcopy(vendor_fixture)
+    mut["peripherals"][0]["vendor_contract"]["bcts_case_ids"] = []
+    leg("vendor contract BCTS 空引用拒", any("bcts_case_ids" in e for e in validate_board_data(mut)))
+
     mut = copy.deepcopy(base_data)
     mut["board"]["smmu_enforced"] = False
     mut["board"]["smmu_disclosure"] = ""
