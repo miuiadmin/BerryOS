@@ -383,7 +383,7 @@ mod glue {
     use berry_bootlog::follow_v2::{feed_with_prefix, PREFIX_BYTES};
     use berry_bootlog::{Face, FollowHdrV2, FOLLOW_V2_CPUS, FOLLOW_V2_HDR_BYTES};
     use berry_fbcon::render::PixelFormat;
-    use berry_sys::berry_telemetry_klog_follow_v2;
+    use berry_sys::{berry_clock_read, berry_telemetry_klog_follow_v2, CLOCK_MONOTONIC};
     use crate::bootface::{due, ns_to_ms, POLL_PERIOD_NS};
 
     /// 首读游标（见模块头「首读游标」注）。
@@ -431,6 +431,8 @@ mod glue {
         /// 读口记账：调用次数 / 出错次数（出错只计数，照旧跟随）。
         pub polls: u32,
         pub poll_errs: u32,
+        /// 首读 op=0 前缀（cur=1 的补首字节证据）；首次 op=8 成功前跨失败保留。
+        first_prefix: Option<[u8; PREFIX_BYTES]>,
     }
 
     impl BootLog {
@@ -476,6 +478,7 @@ mod glue {
                 max_ms: 0,
                 polls: 0,
                 poll_errs: 0,
+                first_prefix: None,
             };
             // 装载器日志（fbinfo 页内 +512；行尾在 BerryBoot 侧已规范成 LF）。
             if !loader_log.is_empty() {
@@ -492,15 +495,18 @@ mod glue {
         fn follow(&mut self, now_ns: u64) -> Option<Delta> {
             self.last_poll_ns = now_ns;
             // 短请求给的是环尾；借用跟读缓冲取整环快照，只保存前缀。
-            let mut prefix = [0u8; PREFIX_BYTES];
-            let first = if self.polls == 0 && berry_sys::berry_telemetry_klog_snapshot(
-                self.buf.as_mut_ptr(), RING_BYTES,
-            ) >= PREFIX_BYTES as i32 {
-                prefix.copy_from_slice(&self.buf[..PREFIX_BYTES]);
-                Some(&prefix)
-            } else {
-                None
-            };
+            // 首读证据只在还没有成功回包时取；失败重试时沿用同一份前缀，
+            // 直到 op=8 首次成功消费后清掉（cur=1 的首字节只在此时可补）。
+            if self.first_prefix.is_none() && self.polls == 0 {
+                let mut prefix = [0u8; PREFIX_BYTES];
+                if berry_sys::berry_telemetry_klog_snapshot(
+                    self.buf.as_mut_ptr(), RING_BYTES,
+                ) >= PREFIX_BYTES as i32 {
+                    prefix.copy_from_slice(&self.buf[..PREFIX_BYTES]);
+                    self.first_prefix = Some(prefix);
+                }
+            }
+            let first = self.first_prefix.as_ref();
             let hdr = FollowHdrV2::request(self.cur);
             self.buf[..FOLLOW_V2_HDR_BYTES].copy_from_slice(&hdr.to_bytes());
             let r = berry_telemetry_klog_follow_v2(self.buf.as_mut_ptr(), self.buf.len());
@@ -514,6 +520,7 @@ mod glue {
                 self.poll_errs += 1;
                 return None;
             };
+            self.first_prefix = None;
             self.cur = rh.next_cursors();
             self.note_delta(&d, now_ns);
             Some(d)
@@ -618,7 +625,12 @@ mod glue {
                 self.hb_row = u16::MAX;
                 self.hb_secs = u32::MAX;
             }
-            self.note_ms(now_ns.saturating_sub(t0));
+            // t0 是本拍进入时刻；绘制完成后再读一次单调钟，max_ms 才反映
+            // follow + 滚动 + 重画的真实耗时（失败/无新行早退不加读口）。
+            let mut end = 0u64;
+            if berry_clock_read(CLOCK_MONOTONIC, &mut end) == 0 {
+                self.note_ms(end.saturating_sub(t0));
+            }
             Some(rect)
         }
 
