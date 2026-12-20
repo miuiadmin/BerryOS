@@ -2185,6 +2185,8 @@ test-host: check-contributor-links
     # 静态门不冒充运行期内存/寄存器证明。
     python3 -B tools/check-secrets-isolation.py --self-test
     python3 -B tools/check-secrets-isolation.py
+    python3 -B tools/test-handle-rights-contract.py --self-test
+    python3 -B tools/test-handle-rights-contract.py
     # 方向 9 续片：非特权载荷先绕 content gate，再按策略档走 P3；
     # APPDEMO 特权载荷改动必须先 content denied。宿主合成矩阵不冒充 EFI。
     python3 -B tools/smoke-nonpriv-signed-app.py --self-test

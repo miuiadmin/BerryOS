@@ -19,6 +19,15 @@ python3 -B tools/test-x86-static-gate.py
 
 `x86_static_gate.py` 是不依赖 QEMU、字体、`runpy` 或子进程的纯字节门：严格核对 `BOOTX64.EFI`/`KERNEL.ELF`/`ROOTFS.CPI` 的 x86_64 机型、newc CPIO 的 NUL/尾零/TRAILER/重名、`.berryver` 与 `etc/version`，以及 `bin/mini`/`bin/echo`/`bin/upper` 的可执行 ELF。可选 manifest 固定对拍三组件、整盘与 build-record 的大小/sha256；`verify-x86-mini.py --manifest-only` 走同一静态适配器，默认 QEMU/像素证据路径不变。release.yml 在 x86-image 的 QEMU 前、tag attach 的 public-assets staging 后各直接执行 `--manifest-only`，只写 runner 临时目录和 step summary，不增加 16 件 public assets。回执 schema=`berry.x86-static-gate.v1`，固定 `runtime_boot=NOT_PROVEN`、`qemu_input=NOT_RUN`、`persistence=NOT_PROVEN`；该门只证明静态发布内容，不替代启动、输入或持久化实证。
 
+### 句柄权限 duplicate/SAME 合同（方向 10）
+
+```sh
+python3 -B tools/test-handle-rights-contract.py --self-test
+python3 -B tools/test-handle-rights-contract.py
+```
+
+`test-handle-rights-contract.py` 限定检查 `kernel/src/handle.rs` 的 `HandleTable::duplicate` 函数体：源码顺序必须是取原 rights、SAME 展开、零/严格子集拒绝、分槽、retain、写回 `new_rights`；内部表 API 不增加 syscall `RIGHT_DUPLICATE` 门。纯函数矩阵覆盖 SAME、只读子集、DUP 随持有集合保留、零/超集/MAP/EXECUTE/TRANSFER/INSPECT/MANAGE/SET_POLICY/bit63 新增拒绝及二次增权。回执 schema=`berry.handle-rights.v1`，`scope=host-static-contract`、`runtime_isolation=NOT_PROVEN`；16 个源码变异全拒。本门只证明静态合同与 host 纯函数，不证明运行期 capability 隔离。
+
 ### 密钥与敏感权限隔离（方向 10）
 
 ```sh

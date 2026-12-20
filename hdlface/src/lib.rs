@@ -44,7 +44,7 @@ pub mod probe;
 // Lock Model #62 Wave 2A：每进程 HandleTable 64B 公平队列锁与跨表规范序双锁协议。
 pub mod table_lock;
 
-pub use probe::{probe_transfer_ok, waitable};
+pub use probe::{duplicate_rights, probe_transfer_ok, waitable};
 pub use table_lock::{
     dual_table_order, lock_table_pair, DualTableGuard, DualTableOrder, TableLockGuard,
     TableTicketLock,
