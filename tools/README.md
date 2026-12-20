@@ -1,5 +1,14 @@
 # BerryOS 工具说明
 
+### 三版本源一致性（方向 11）
+
+```sh
+python3 -B tools/check-version-sources.py --self-test
+python3 -B tools/check-version-sources.py
+```
+
+`check-version-sources.py` 严格对拍根 `Cargo.toml`、独立用户工作区 `user/Cargo.toml` 与打包 uname 快照 `user/berry-libc/uname-release.txt`。三者必须是同一严格 SemVer（包括 `0.x.y-beta.N`）；缺文件、非法版本、注释伪造或任一漂移均拒绝。回执 schema=`berry.version-sources.v1`，`match=true`；`image_runtime=NOT_PROVEN` 固定保留——本门只证明源文件一致，不证明已构建镜像或运行态版本。
+
 ### 密钥与敏感权限隔离（方向 10）
 
 ```sh

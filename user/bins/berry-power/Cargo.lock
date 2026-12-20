@@ -29,11 +29,11 @@ dependencies = [
 
 [[package]]
 name = "berry-pwproto"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-sys"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 dependencies = [
  "berry-telface",
  "berry-vdsoface",
@@ -45,4 +45,4 @@ version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-vdsoface"
-version = "0.2.0"
+version = "0.2.1-beta.13"

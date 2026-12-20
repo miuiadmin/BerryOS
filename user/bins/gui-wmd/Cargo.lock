@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "berry-fsclient"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 dependencies = [
  "berry-fsproto",
  "berry-netdproto",
@@ -13,18 +13,18 @@ dependencies = [
 
 [[package]]
 name = "berry-fsproto"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-guiproto"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 dependencies = [
  "berry-manifest",
 ]
 
 [[package]]
 name = "berry-libc"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 dependencies = [
  "berry-fsclient",
  "berry-lifecycle",
@@ -38,31 +38,31 @@ dependencies = [
 
 [[package]]
 name = "berry-lifecycle"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-manifest"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-mmap"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-netdproto"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-signal"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-strmem"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-sys"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 dependencies = [
  "berry-telface",
  "berry-vdsoface",
@@ -74,11 +74,11 @@ version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-tls"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-vdsoface"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "gui-wmd"

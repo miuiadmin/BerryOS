@@ -11,7 +11,7 @@ dependencies = [
 
 [[package]]
 name = "berry-crypto"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 dependencies = [
  "berry-manifest",
 ]
@@ -30,15 +30,15 @@ version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-gpuproto"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-loader"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-manifest"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-slot"

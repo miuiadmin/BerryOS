@@ -250,7 +250,7 @@ version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-rspproto"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-safeck"
@@ -304,7 +304,7 @@ version = "0.1.0"
 
 [[package]]
 name = "berry-svcctl"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-svcface"
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "berry-vdsoface"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-vmarface"
