@@ -1,0 +1,31 @@
+# 仅测试声明，不是四个实际仓库、设备证据或发行输入。
+schema = "berry.source-topology.v1"
+exceptions = []
+
+[sources.core]
+repo = "https://git.example.org/berry/berryos.git"
+arch = "aarch64"
+git_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+version = "0.2.1-beta.12"
+platform_level = 2
+
+[sources.soc]
+repo = "ssh://git@git.example.org/berry/berryos-soc-demo.git"
+arch = "aarch64"
+git_commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+version = "0.2.0"
+platform_level = ">=2, <4"
+
+[sources.board]
+repo = "https://git.example.org/berry/berryos-ports.git"
+arch = "aarch64"
+git_commit = "cccccccccccccccccccccccccccccccccccccccc"
+version = "0.3.0"
+platform_level = ">=1, <=3"
+
+[sources.product]
+repo = "https://git.example.org/berry/berryos-product-demo.git"
+arch = "aarch64"
+git_commit = "dddddddddddddddddddddddddddddddddddddddd"
+version = "0.1.0"
+platform_level = "==2"

@@ -471,10 +471,9 @@ def validate_board_data(data: dict[str, Any], label: str = "<board>") -> list[st
 
 def _check_lock_binding(board: dict[str, Any], lock: dict[str, Any], root: Path) -> list[str]:
     """Compare a validated declaration to a structurally checked release lock."""
-    from release_lock import check_platform_level_req, verify_lock
+    from release_lock import check_platform_level_req, needs_bundle, verify_lock
 
-    ver = lock.get("verification")
-    errors = verify_lock(lock, root if isinstance(ver, dict) and ver.get("bringup_stage") else None)
+    errors = verify_lock(lock, root if needs_bundle(lock) else None)
     if errors:
         return errors
     locked = lock["inputs"]["board"]

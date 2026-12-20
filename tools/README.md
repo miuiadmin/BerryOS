@@ -61,6 +61,25 @@ product-e2e.py / desktop-calib.py / make_desktop_disk.py 曾整族漏改
 导航族标记（page/switch/badge）现行客机无发射者，保测量点结构并头注声明
 待后继件。自检注入退役词必红。
 
+### 四层来源拓扑（BSP §4、§5.1–5.2，仅离线）
+
+```sh
+python3 -B tools/check-source-topology.py --self-test
+python3 -B tools/check-source-topology.py tools/fixtures/source-topology.toml
+# 实际发行输入；只指定有本地镜像的层（重复 --mirror，不访问远端）
+python3 -B tools/check-source-topology.py bundle/sources.toml --release-lock bundle/release.lock.toml \
+  --mirror core=/path/to/core.git --mirror board=/path/to/board.git
+```
+
+`tools/fixtures/source-topology.toml` 是四仓合成样例。`schema="berry.source-topology.v1"`，`[sources.core]`、`[sources.soc]`、`[sources.board]`、`[sources.product]` 各含 `repo`、非零 40 位小写 `git_commit`、独立 `version`（三段无前导零，开发期可用 `0.x.y-beta.N`，N 从 1 开始）、一致的 `arch` 和 `platform_level`。Core 为精确正 u32，三外层均为含 Core 的整数区间（逗号取交，`>=`、`<=`、`==`、`>`、`<`）。在 BSP §5.1 的选定级别交集要求之上，来源拓扑门另要求 SoC 区间包含于 Board；Product 可进一步收窄。原锁的普通区间检查不添加此嵌套要求。
+
+- 远程 `repo` 用 HTTPS 或 SSH URL，SSH 可带用户名，禁口令、查询、片段和转义。按主机和仓路径归一，协议、端口、大小写、尾斜杠和 `.git` 不构成不同来源。可选 `subdir` 声明仓内目录。
+- 在树内时 `repo` 直接填写**相对清单目录**的实存目录，不加 `subdir`。各段以 ASCII 字母、数字或下划线开头，可再含 `.`、`-`，禁止点段、符号链接和嵌套 Git 仓。所有树内层同属一仓。
+- 无共享仓时顶层 `exceptions = []`。同仓须在表头前按完整层集合逐仓声明例外，例如 `exceptions = [{ layers = ["soc", "board"], reason = "同一维护方按目录隔离" }]`。例外要求同一提交、互不重叠的目录；远程同仓每层都须给 `subdir`。不接受重复、遗漏、过期例外或同目录异版本。例外不放宽 `release_lock.py --l1-machine-check` 的四份实物、四个不同 URL 身份要求。
+- `--mirror 层=DIR` 由操作者指明可信本地 Git 裸仓或工作树，同仓共享检查。URL 镜像核唯一的本地 `remote.origin.url`；在树内的镜像须指定清单根。检查对象类型为 commit、本地分支/标签或 `origin` 跟踪引用可达，以及指定目录在该提交中为 tree。明确指定却缺失、错仓或无提交即失败。未指定的仓不扫描磁盘，逐层 `commits=NOT_RUN`，远端目录也只核声明。静态结果固定 `source_independence=NOT_PROVEN`；本地引用可人为设置，不证明远端可达、维护方独立、未 fork、提交签名或真机支持。
+
+`--release-lock` 先验锁，再逐层按原文对拍 `repo`、`version`、`git_commit`、`arch`（锁顶层 `target_arch`）、平台（锁顶层 `platform_level` / 外层 `platform_level_req`）。旧锁未绑定时仅对账这些字段（`release_lock=PASS`、`manifest_digest=NOT_RUN`）。要锁住目录与例外等完整清单，在 `[supply_chain]` 成对写入 `source_manifest_path` 和 `source_manifest_sha256`（原始字节 SHA-256；相对包根的普通文件，逐段禁符号链接，限 1 MiB）。`release_lock.py --emit` 须指定 `--root`，不自动重算此摘要；`--verify` 与 `board_check.py --release-lock` 默认锁旁实算清单及包内工件，`check-source-topology.py --release-lock` 另核给定清单路径。无绑定的旧 L1 纯声明仍可单独校验。
+
 ### 厂商 HAL 桥接槽位（`board_check.py`，仅静态）
 
 运行 `python3 -B tools/board_check.py --selftest` 和 `python3 -B tools/board_check.py --all`。`vendor_bridge=true` 表示交付驱动桥，而非预留硬件位置。R11s 的 `drv-gpu-adreno` 只有预留槽，ADSP 固件不是 GPU 桥，核心仓当前也没有冻结的 Adreno 合同；R11s 与 QEMU 均输出 `vendor_contract=NOT_RUN declared=0 hardware=NOT_PROVEN`。这不同于跳过板表校验。启用桥的可解析 TOML 片段见 `tools/fixtures/vendor-display.toml`，自检将其拼到仿真板副本，临时写入 15 字节合成制品，刻意换成等长内容并重算锁以验证拒绝路径。

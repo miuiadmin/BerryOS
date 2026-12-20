@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from board_evidence import STAGES, check_manifest, read_file
+from source_topology import ARCH_VALUES, INPUT_SECTIONS, check_sources, platform_interval, repo_identity
 
 SCHEMA_VERSION = 1
 DEFAULT_GENERATOR = "release_lock 1.0.0"
@@ -43,7 +44,6 @@ ALLOWED_TOP_KEYS: frozenset[str] = frozenset({
     "verification",
 })
 
-ARCH_VALUES: frozenset[str] = frozenset({"aarch64", "x86_64"})
 BUILD_TYPE_VALUES: frozenset[str] = frozenset({"eng", "userdebug", "user"})
 ENTRY_EL_VALUES: frozenset[str] = frozenset({"el1", "el2"})
 CLAIM_LEVELS: tuple[str, ...] = (
@@ -56,7 +56,6 @@ CLAIM_LEVEL_SET: frozenset[str] = frozenset(CLAIM_LEVELS)
 FORM_FACTOR_VALUES = ("server-headless", "watch", "phone", "tablet", "desktop")
 BCTS_RESULT_VALUES: frozenset[str] = frozenset({"pass", "fail", "not-run"})
 
-INPUT_SECTIONS: tuple[str, ...] = ("core", "soc", "board", "product")
 CORE_KEYS: tuple[str, ...] = ("repo", "version", "git_commit", "artifact_sha256")
 SOC_KEYS: tuple[str, ...] = (
     "id", "repo", "version", "platform_level_req", "git_commit", "artifact_sha256",
@@ -79,6 +78,7 @@ SUPPLY_CHAIN_REQUIRED: tuple[str, ...] = (
 )
 SUPPLY_CHAIN_ALLOWED: frozenset[str] = frozenset(SUPPLY_CHAIN_REQUIRED) | frozenset({
     "attestation_format", "attestation_path", "attestation_sha256",
+    "source_manifest_path", "source_manifest_sha256",
 })
 PARTITION_REQUIRED: tuple[str, ...] = ("name", "format", "size_bytes", "sha256")
 PARTITION_ALLOWED: frozenset[str] = frozenset(PARTITION_REQUIRED) | frozenset({"path"})
@@ -102,7 +102,6 @@ VERIFICATION_ALLOWED: frozenset[str] = frozenset({
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 ZERO_SHA256 = "0" * 64
-REQ_CLAUSE_RE = re.compile(r"^(>=|<=|==|>|<)\s*(\d+)$")
 
 
 def _is_int(v: Any) -> bool:
@@ -158,26 +157,11 @@ def _asset_path(root: Path, value: str) -> Path:
 
 def check_platform_level_req(level: int, req: str) -> bool:
     """校验 platform_level 是否满足类似 '>=1, <2' 的兼容区间约束。"""
-    clauses = [c.strip() for c in req.split(",") if c.strip()]
-    if not clauses:
+    try:
+        low, high = platform_interval(req)
+    except ValueError:
         return False
-    for clause in clauses:
-        m = REQ_CLAUSE_RE.match(clause)
-        if not m:
-            return False
-        op, num_s = m.groups()
-        num = int(num_s)
-        if op == ">=" and not (level >= num):
-            return False
-        if op == "<=" and not (level <= num):
-            return False
-        if op == "==" and not (level == num):
-            return False
-        if op == ">" and not (level > num):
-            return False
-        if op == "<" and not (level < num):
-            return False
-    return True
+    return _is_int(level) and low <= level <= high
 
 
 def _canonical_payload(doc: dict[str, Any]) -> dict[str, Any]:
@@ -263,7 +247,8 @@ def render_lock(doc: dict[str, Any]) -> str:
 
     sc_order = (
         "sbom_format", "sbom_path", "sbom_sha256", "sbom_covers_non_cargo_blobs",
-        "attestation_format", "attestation_path", "attestation_sha256", "canonical_sha256",
+        "attestation_format", "attestation_path", "attestation_sha256",
+        "source_manifest_path", "source_manifest_sha256", "canonical_sha256",
     )
     _emit_table(lines, "supply_chain", doc["supply_chain"], sc_order)
 
@@ -543,6 +528,13 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
         if "attestation_sha256" in sc and not _is_nonzero_hex64(sc["attestation_sha256"]):
             errors.append("[supply_chain].attestation_sha256 须为非全零 64 位小写十六进制串")
 
+        if "source_manifest_path" in sc or "source_manifest_sha256" in sc:
+            if not (_is_nonempty_str(sc.get("source_manifest_path")) and
+                    _is_nonzero_hex64(sc.get("source_manifest_sha256"))):
+                errors.append("[supply_chain] source_manifest_path/source_manifest_sha256 须成对填写且摘要非零")
+            elif root_dir is None:
+                errors.append("来源清单须指定 --root 以实算摘要并核对四层来源")
+
         if root_dir is not None:
             for kind, label in (("sbom", "SBOM"), ("attestation", "attestation")):
                 path = sc.get(f"{kind}_path")
@@ -686,6 +678,14 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
             except (ValueError, OSError, RecursionError) as exc:
                 errors.append(f"[verification].evidence_path: {exc}")
 
+    # 仅已通过结构门的锁才能和外置清单对拍；不自动发现镜像、不联网。
+    if not errors and "source_manifest_path" in sc:
+        try:
+            path = sc["source_manifest_path"]
+            raw = read_file(root_dir, path, sc["source_manifest_sha256"])
+            check_sources(raw, (root_dir / path).parent, doc)
+        except (ValueError, OSError, RecursionError) as exc:
+            errors.append(f"[supply_chain].source_manifest_path: {exc}")
     return errors
 
 
@@ -723,8 +723,6 @@ def verify_l1_machine_inputs(doc: dict[str, Any], paths: dict[str, Path]) -> lis
 
     This does not contact the remotes, authenticate them or certify a device.
     """
-    from urllib.parse import urlsplit
-
     errors = verify_input_files(doc, paths)
     if paths.keys() != INPUT_FILE_DIGESTS.keys():
         return errors
@@ -743,21 +741,21 @@ def verify_l1_machine_inputs(doc: dict[str, Any], paths: dict[str, Path]) -> lis
         if section[INPUT_FILE_DIGESTS[kind]] == "0" * 64 or section["git_commit"] == "0" * 40:
             errors.append(f"[inputs.{kind}] 禁止全零摘要或提交")
         try:
-            url = urlsplit(section["repo"])
-            host = (url.hostname or "").lower().rstrip(".")
-            repo = url.path.rstrip("/").removesuffix(".git").casefold()
-            if (url.scheme not in ("https", "ssh") or not host or host.endswith(".invalid")
-                    or url.query or url.fragment or not repo or url.password is not None
-                    or any(x in ("", ".", "..") for x in repo.split("/")[1:])
-                    or "%" in repo or any(c.isspace() for c in section["repo"])):
-                raise ValueError
+            origin = repo_identity(section["repo"])
         except ValueError:
             errors.append(f"[inputs.{kind}].repo 合成占位来源或非规范仓路径")
             continue
-        if (host, repo) in origins:
+        if origin in origins:
             errors.append(f"[inputs.{kind}].repo 重复来源仓")
-        origins.add((host, repo))
+        origins.add(origin)
     return errors
+
+
+def needs_bundle(doc: dict[str, Any]) -> bool:
+    """只对阶段证据或显式绑定来源清单的锁默认按锁旁包实算；旧 L1 声明不变。"""
+    ver, sc = doc.get("verification"), doc.get("supply_chain")
+    return ((isinstance(ver, dict) and bool(ver.get("bringup_stage"))) or
+            (isinstance(sc, dict) and "source_manifest_path" in sc))
 
 
 def verify_lock_file(
@@ -772,9 +770,7 @@ def verify_lock_file(
         doc = tomllib.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         return [f"{path}: TOML 解析失败：{exc}"]
-    # 未指定 --root 时，有阶段声明的锁仍须核对同目录证据；保留 L1 纯声明兼容。
-    verification = doc.get("verification")
-    if root_dir is None and isinstance(verification, dict) and verification.get("bringup_stage"):
+    if root_dir is None and needs_bundle(doc):
         root_dir = path.parent
     errors = verify_lock(doc, root_dir=root_dir)
     if not errors and input_files is not None:

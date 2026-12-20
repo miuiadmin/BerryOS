@@ -14,7 +14,7 @@
 |---|---|---|
 | 1 五形态正交 | 有码：form 词表（server-headless/watch/phone/tablet/desktop）与 tier 档位在产品配置层正交派生 | products/*/product.toml、tools/rootfs_variant.py、justfile `image-product` |
 | 2 六维能力 | 有码但未贯通：电源频率帽已跨侧接通；CPU×GPU 两侧独立计算无实测画像交换；调度/内存偏内核、屏幕/特效偏用户态；tier 阈值占位 | tierface、kernel/src/syscall.rs、user/bins/berry-power、berry-gfx/caps.rs |
-| 3 骁龙真机与 Vendor HAL | 契约建模层齐备，自评 L1_ASSEMBLABLE：无实机刷写证据，Vendor HAL（Adreno/Audio/Camera/Modem/PIL）零实施 | soc/qcom-sdm660、tools/boards/qcom-sdm660-r11s.toml、boards/*/RECOVERY.md |
+| 3 骁龙真机与 Vendor HAL | R11s 保持 L1_ASSEMBLABLE，未交付厂商桥；`tools/check-source-topology.py` 校验四层仓库身份、目录例外、平台区间与可选发行锁，指定镜像才核本地提交。无镜像 `NOT_RUN`；`source_independence=NOT_PROVEN`，静态检查不代替独立来源或真机取证 | tools/README.md、tools/release_lock.py、soc/qcom-sdm660、tools/boards/qcom-sdm660-r11s.toml、boards/*/RECOVERY.md |
 | 4 无头 Shell + 可插拔桌面 | 无头 bsh 成熟（x86 换窗执行已合入 #195）；DesktopEnvOverlay 已接客机哨兵自检，运行期装卸仍待实现 | user/bins/bsh、user/berry-svcctl/src/lib.rs:270 |
 | 5 AI 测试调试 | host 侧语义五命令闭环（tree/snapshot/stable/tap/fixture）；客机语义采集仅 GUI8 哨兵；断点只有解码件无 kgdb-stub | tools/berry/src/semantic_*.rs、trapface/src/debug.rs |
 | 6 热重载 | 协议+门控先行：authorize_reload/W^X 禁令、mkbui 三档门；运行时换码本体与推送通道未实装 | user/berry-svcctl、tools/mkbui.py:91 |
