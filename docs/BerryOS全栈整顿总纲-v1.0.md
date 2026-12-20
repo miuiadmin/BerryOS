@@ -21,7 +21,7 @@
 | 7 SDK/API v1 | 脚手架+台账+治理齐备；多数 API 条目仍 experimental，冻结成 v1 的面有限 | tools/sdk_api.toml、tools/api1_manifest.py、user/berry-sdk |
 | 8 berry- 命名统一 | 基本完成：53 workspace 成员全 berry-*；例外全在规范白名单；berry-room/berry-nshfont 已退役并被守卫拦截 | Cargo.toml、tools/gui_guard.py:50 |
 | 9 应用拦截防旁路 | 三层有码（mkapp 白名单+gui_guard 裸 syscall 拒、svcmgr 验签装载、内核句柄只收紧）；默认未签名构建装载期不设防为 dev 取舍。**协议锁首片已落（2026-12-19）**：验签链双侧（svcmgr 产侧 `sigproto` argv 编码/eco 七词表 ↔ berry-verify 消费侧 `hex8`/`parse_argv`）金向量钉板——双侧各 8/8 金值 + 拒收面 + 字段序/词表断言（svcmgr lib 67 腿 + berry-verify 18 腿，变异实测编码漂移即红）；靴级 `eco: app <id> sig ok` 断言待签名镜像烟测片（现役烟测全走无签默认构建，守卫惰性零行） | tools/mkapp/src/gate.rs、user/bins/svcmgr admission.rs + sigproto.rs、user/bins/berry-verify、kernel/src/handle.rs |
-| 10 应用沙箱 | 能力沙箱有码（FsGrant::Sandbox 独立只读零页）；四棵树/零分区仅文档 | kernel/src/handle.rs、docs/存储布局与沙箱设计-v1.0.md |
+| 10 应用沙箱 | `FsGrant::Sandbox` 独立只读零页；双靴夹具仅认 `NotFound` 为缺席，B 写 `DATA/APPQUIET/NOTE.TXT` 必须由 SDK 返回 `InvalidPath`（缺授权为 `NotGranted`，另测）；逐靴回读 A/B 私有文件与用户文件，不等同服务端跨域写拒绝或四棵树/零分区完整验收 | kernel/src/handle.rs、docs/存储布局与沙箱设计-v1.0.md |
 | 11 版本号管理 | 单源+对拍链成熟（root 0.2.1-beta.12/level 1）；缺公开闭环（草稿-公开-下载页刷新串联） | Cargo.toml:59、tools/ver_inventory.py、release.yml |
 | 12 多平台镜像 | aarch64 四族 raw .img + 多 VM 格式导出齐；x86_64 仅实验/诊断盘；下载中心本地脚本无公网发布实证 | tools/export_vm_images.sh、tools/release_assets.py |
 

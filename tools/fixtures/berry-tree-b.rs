@@ -2,7 +2,7 @@
 //! Never added to the platform catalog or release image. B launches after A
 //! in the serial boot batch, so it witnesses A's same-name note and the
 //! shared volatile root from the same boot.
-use berry_sdk::{AppContext, Storage};
+use berry_sdk::{AppContext, Storage, StorageErr};
 use std::process::ExitCode;
 
 berry_sdk::app_entry!("bin/contacts", run);
@@ -20,7 +20,20 @@ fn run(_: &AppContext) -> ExitCode {
             assert_eq!(prior, NOTE);
             println!("TREEB prior=survived");
         }
-        Err(_) => println!("TREEB cross-invisible ok"),
+        Err(StorageErr::NotFound) => println!("TREEB cross-invisible ok"),
+        Err(err) => {
+            println!("TREEB error prior={err:?}");
+            return ExitCode::FAILURE;
+        }
+    }
+    // DATA 是 SDK 禁用的私有根前缀。这里验证路径门；B 已持有自己的 fs
+    // 授权，NotGranted 反而意味着端点异常。A 的字节由宿主直接读卷复核。
+    match Storage::write_all(b"DATA/APPQUIET/NOTE.TXT", NOTE) {
+        Err(StorageErr::InvalidPath) => println!("TREEB cross-write=InvalidPath"),
+        result => {
+            println!("TREEB error cross-write={result:?}");
+            return ExitCode::FAILURE;
+        }
     }
     Storage::write_all(b"NOTE.TXT", NOTE).unwrap();
     assert_eq!(Storage::read_all(b"NOTE.TXT", NOTE.len()).unwrap(), NOTE);

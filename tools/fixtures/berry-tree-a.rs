@@ -1,6 +1,6 @@
 //! Test-only application for the tree-layout smoke (slot A: APPQUIET).
 //! Never added to the platform catalog or release image.
-use berry_sdk::{AppContext, Storage};
+use berry_sdk::{AppContext, Storage, StorageErr};
 use std::process::ExitCode;
 
 berry_sdk::app_entry!("bin/appquiet", run);
@@ -17,7 +17,11 @@ fn run(_: &AppContext) -> ExitCode {
             assert_eq!(prior, NOTE);
             println!("TREEA prior=survived");
         }
-        Err(_) => println!("TREEA prior=absent"),
+        Err(StorageErr::NotFound) => println!("TREEA prior=absent"),
+        Err(err) => {
+            println!("TREEA error prior={err:?}");
+            return ExitCode::FAILURE;
+        }
     }
     Storage::write_all(b"NOTE.TXT", NOTE).unwrap();
     assert_eq!(Storage::read_all(b"NOTE.TXT", NOTE.len()).unwrap(), NOTE);
