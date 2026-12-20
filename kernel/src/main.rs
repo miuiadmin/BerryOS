@@ -2570,8 +2570,8 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
 
     // D3（G-eco-b）：svcmgr 是首个多页镜像（编译产物内嵌 echo/talker 平像），
     // data/stack 上移——sp 从 `stack_top` 取，不读单页常量。svcmgr 双崩刀
-    // 件 1 起几何（2026-12-04 帽 176→192KiB 后的现值）：栈 4 页 [0x33000,0x37000) + 保护页 [0x32000,0x33000)
-    // （sp0=0x37000 动态字段自动同步——user.rs `USER_STACK_PAGES` 注；下行
+    // 件 1 起几何（2026-12-20 帽 192→208KiB 后的现值）：栈 4 页 [0x37000,0x3B000) + 保护页 [0x36000,0x37000)
+    // （sp0=0x3B000 动态字段自动同步——user.rs `USER_STACK_PAGES` 注；下行
     // 溢出踩保护页 = 干净 D-abort 被杀，不再静默扎进 data 页腐化控制流）。
     // 06 号修窗件 1 后半：demo-face 门值经 x1 env 旗标随 spawn 递 svcmgr
     //（[`USER_ENV_DEMO_OFF`]——门关时 svcmgr 侧 talker/echo/echo2 演示链
@@ -2634,13 +2634,13 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     }
     // X-3c-1：svcmgr pager 任务（exec demand 装载收货面）——共享同
     // ttbr0/asid/句柄表：寄存表即 svcmgr .bss 静态（PAGER_REQS），零 IPC。
-    // 入口/栈顶 = svcmgr link-user.ld 钉位（.pager_entry@0x30000 /
+    // 入口/栈顶 = svcmgr link-user.ld 钉位（.pager_entry@0x34000 /
     // .pager_stack 顶 0x31000——**同值双改**；CP-08 扩容自 0x1E000/
     // 0x20000 上移，2026-11-29 再上移 16KiB，2026-12-04 三度上移 16KiB，D3 帽
-    // 192KiB = user.rs `USER_CODE_MAX` 同步）；
+    // 208KiB = user.rs `USER_CODE_MAX` 同步）；
     // x0=0（pager 无 console 面，入口不读参数）。boot 即在（svcmgr
     // _start 装钩子前空转小睡，无害）。
-    berry_sched::spawn_user(0x30_000, 0, 0x31_000, b"user_svcmgr_pager",
+    berry_sched::spawn_user(0x34_000, 0, 0x35_000, b"user_svcmgr_pager",
                           up_svcmgr.ttbr0_pa, up_svcmgr.asid,
                           ht_svcmgr as *mut HandleTable as usize);
 

@@ -52,12 +52,14 @@ default: run
 # echo/talker/thrchild/dpgp 平像进 user/userbins/，pass 2 svcmgr 才 include_bytes!
 # 内嵌（单遍 workspace 无编排保证，鸡生蛋只能拆两刀）。--max 墙：子程序
 # 4096（2 页映射 [0x1000,0x3000) 里首页装镜像、次页是栈——越页即吃栈）；
-# svcmgr 196608 = UserProcess::build 的 D3 帽（A7-4 段② 64→128KiB 同步抬
+# svcmgr 212992 = UserProcess::build 的 D3 帽（A7-4 段② 64→128KiB 同步抬
 # ——libc 信号面并入后平像 69.6KB 超 64KiB 旧帽；CP-08 再抬 128→160KiB——
 # PM 预拉 arm 落段 + pager 钉位 0x1E000→0x28000 同值双改；2026-11-29 字体
 # 图标线与九刀收口线并入后再抬 160→176KiB、钉位上移到 0x2C000；2026-12-04
 # 活应用名额四提到六把余量用到只剩 336 字节，调度域小刀四把的 svcmgr 面再长
-# 415 字节，再抬 176→192KiB、钉位上移到 0x30000，内核
+# 415 字节，再抬 176→192KiB、钉位上移到 0x30000；2026-12-20 四度
+# 抬 192→208KiB、钉位 0x34000（product-locked 执法刀并入后 .bss 超旧钉
+# 0x23F 字节），内核
 # USER_CODE_MAX 同步对齐成 48 页；平像恰满帽零余量 by design）；T-1 thrchild 16384（4 页墙
 # ——t2 栈 2048B 内嵌 .bss 与代码共页，平像恰 1 页；镜像最大 4 页时 svcmgr
 # 映射窗 [0x1000,0x7000) 的主栈区仍余 2 页）；G4-2 dpgp 8192（2 页墙——零
@@ -425,7 +427,7 @@ build-user:
         ../kernel/src/userbins/abuser.bin --max 4096
     "$ELF2FLAT" \
         cargo-target/aarch64-unknown-none/release/svcmgr \
-        ../kernel/src/userbins/svcmgr.bin --max 196608
+        ../kernel/src/userbins/svcmgr.bin --max 212992
     # G-eco-c/d + app-0：rootfs.cpio（hello + stdhello + hexyl + bsh + fail + bench1 + fsmgr + vprobe + vblk + vnet ELF 本体——装载走
     # svcmgr 流式 cpio/ELF 链，非 include_bytes 内嵌；产物在仓库根 =
     # `run-rootfs` 既有约定；条目按名排序 = 确定性输出。app-0 起加
