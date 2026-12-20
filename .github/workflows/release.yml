@@ -57,6 +57,11 @@ jobs:
           python3 tools/image-build-record.py > /dev/null
           python3 tools/ver_inventory.py --revision "$GITHUB_SHA" > "$RUNNER_TEMP/component-inventory.json"
 
+      - name: 独立复核版本源（root/user/uname）
+        run: |
+          python3 -B tools/check-version-sources.py > "$RUNNER_TEMP/version-sources.json"
+          cat "$RUNNER_TEMP/version-sources.json" >> "$GITHUB_STEP_SUMMARY"
+
       - name: 安装 QEMU >= 10 与 just
         run: bash tools/hosted-ci-setup.sh
 
@@ -224,6 +229,11 @@ jobs:
       - name: 校验版本与构建来源
         run: python3 tools/image-build-record.py > /dev/null
 
+      - name: 独立复核版本源（root/user/uname）
+        run: |
+          python3 -B tools/check-version-sources.py > "$RUNNER_TEMP/version-sources-x86.json"
+          cat "$RUNNER_TEMP/version-sources-x86.json" >> "$GITHUB_STEP_SUMMARY"
+
       - name: 安装 QEMU >= 10、just 与 OVMF
         run: |
           bash tools/hosted-ci-setup.sh
@@ -280,6 +290,8 @@ jobs:
           mkdir -p out/x86-shell
           cp out/berryos-x86_64-shell-preview.img out/x86-shell/
           cp out/x86-64/build-record.json out/x86-shell/
+          python3 -B tools/verify-x86-mini.py out/x86-shell --manifest-only --release-record out/x86-shell/build-record.json > "$RUNNER_TEMP/x86-static.json"
+          cat "$RUNNER_TEMP/x86-static.json" >> "$GITHUB_STEP_SUMMARY"
           python3 tools/smoke-x86-mini.py out/x86-shell/berryos-x86_64-shell-preview.img \
             --code /usr/share/OVMF/OVMF_CODE_4M.fd --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
             --release-record out/x86-shell/build-record.json --output out/logs/x86-shell --storage
@@ -343,6 +355,12 @@ jobs:
             exit 1
           fi
 
+      - name: 独立复核标签提交版本源（root/user/uname）
+        working-directory: source
+        run: |
+          python3 -B tools/check-version-sources.py > "$RUNNER_TEMP/attach-version-sources.json"
+          cat "$RUNNER_TEMP/attach-version-sources.json" >> "$GITHUB_STEP_SUMMARY"
+
       - name: 只补齐预发布草稿并回读四族摘要
         env:
           GH_TOKEN: ${{ github.token }}
@@ -371,6 +389,9 @@ jobs:
           # Keep build paths stable. Publish one versioned name per edition.
           python3 source/tools/release_assets.py . public-assets --tag "$TAG"
           (cd public-assets && sha256sum --check --strict ./*.sha256)
+          python3 -B source/tools/verify-x86-mini.py public-assets --manifest-only \
+            --release-record public-assets/build-record.json > "$RUNNER_TEMP/attach-x86-static.json"
+          cat "$RUNNER_TEMP/attach-x86-static.json" >> "$GITHUB_STEP_SUMMARY"
           for variant in full shell; do
             python3 source/tools/verify-image-bundle.py public-assets --layout release \
               --variant "$variant" --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
