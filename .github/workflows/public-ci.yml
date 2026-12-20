@@ -113,7 +113,11 @@ jobs:
         # dev 档宽容装载（§2 裁决 4/5）由 deferral 行钉板。
         run: python3 -B tools/smoke-signed-app.py --output out/logs/signed-app
 
-      - name: ARM64 API v1 generated SDK application cold boot
+      - name: ARM64 admission product-locked refusal (bad signature does not spawn)
+        # 同一 smoke 构造链，策略件切到 product-locked：正签仍装载，篡改信封输出
+        # sig-refused 且 APPDEMO 不进入 APP 批；默认 dev 腿保持上一项 sig bad 宽容。
+        run: python3 -B tools/smoke-signed-app.py --policy product-locked --output out/logs/signed-app-locked
+
         run: python3 -B tools/smoke-sdk-scaffold.py --output out/logs/sdk-scaffold
 
       - name: ARM64 fsmgr termination and continued bsh input

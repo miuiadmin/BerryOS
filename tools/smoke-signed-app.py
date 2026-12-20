@@ -144,15 +144,18 @@ def main() -> int:
         require(std_ok >= 1 and eco_ok >= 1, f'{tag}-leg: selftest chain broken: {log}')
         results[tag] = {
             'log': log.name, 'sha256': sha256(data),
+            'policy': args.policy,
             'sig_ok_count': n_ok, 'sig_bad_count': n_bad, 'sig_refused_count': n_refused,
             'appdemo_selftest': app_ok, 'appdemo_deferred': deferred,
+            'app_batch_ok': data.count(b'APP ok n='),
             'std_ok': std_ok, 'eco_ok': eco_ok,
         }
         print(f"PASS signed-{tag}.log sig_ok={n_ok} sig_bad={n_bad} it={app_ok} deferred={deferred}")
     if args.policy == 'product-locked':
         require(results['ok']['sig_ok_count'] == 1 and results['ok']['sig_refused_count'] == 0,
                 f"locked ok-leg must load exactly once: {results}")
-        require(results['bad']['sig_refused_count'] >= 1 and results['bad']['sig_bad_count'] == 0,
+        require(results['bad']['sig_refused_count'] >= 1 and results['bad']['sig_bad_count'] == 0
+                and results['bad']['app_batch_ok'] == 0,
                 f"locked bad-leg must refuse before batch: {results}")
     else:
         require(results['ok']['sig_ok_count'] == 1, f"ok-leg: sig ok must appear exactly once: {results}")
