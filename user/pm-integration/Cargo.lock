@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "berry-pwproto"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "berry-slackface"
@@ -44,7 +44,7 @@ version = "0.2.0"
 
 [[package]]
 name = "berry-sys"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 dependencies = [
  "berry-telface",
  "berry-vdsoface",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "berry-vdsoface"
-version = "0.2.0"
+version = "0.2.1-beta.13"
 
 [[package]]
 name = "pm-integration"

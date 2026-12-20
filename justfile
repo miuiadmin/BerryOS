@@ -851,6 +851,9 @@ check-contributor-links:
     python3 tools/check-contributor-links.py
 
 test-host: check-contributor-links
+    # 方向 11：根 workspace、独立 user workspace 与 uname 快照必须同版本。
+    python3 -B tools/check-version-sources.py --self-test
+    python3 -B tools/check-version-sources.py
     # Host-only input decoder tests: do not link the bare-metal HAL on the host.
     mkdir -p target-cargo
     rustc --edition 2021 --test kernel/host/hid_test.rs -o target-cargo/hid_test

@@ -57,6 +57,11 @@ jobs:
       - name: 工具链地板（与本地同一脚本）
         run: bash tools/floor-check.sh
 
+      - name: 版本源一致性（root/user/uname）
+        run: |
+          python3 -B tools/check-version-sources.py --self-test
+          python3 -B tools/check-version-sources.py
+
       - name: 磁盘余量
         run: df -h / | tail -1
 
