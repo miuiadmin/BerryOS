@@ -76,6 +76,7 @@ jobs:
           python3 -B tools/board_check.py --selftest
           python3 -B tools/board_check.py --all
           python3 -B tools/check-board-evidence.py --self-test
+          python3 -B tools/check-source-topology.py --self-test
           python3 -B tools/test-desktop-steady-boundary.py --self-test
           python3 -B tools/test-desktop-steady-boundary.py
           python3 -B tools/test-bui-load-swap.py --self-test
