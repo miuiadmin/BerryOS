@@ -64,10 +64,10 @@ def check_pixels(frame, mode, rows):
 def check_log(text):
     require('KERNEL PANIC' not in text and 'guifbd died' not in text and
             not any(rx.search(text) for _, rx in GUI['FATAL']), 'fatal boot diagnostic')
-    require(text.count('BerryOS boot ') == 1, 'unexpected kernel boot count')
+    require(len(re.findall(r'^\dBerryOS boot ', text, re.M)) == 1, 'unexpected kernel boot count')
     on, off, launch = [list(rx.finditer(text)) for rx in (ON, OFF, GUI['RE_LAUNCH'])]
     require(len(on) == len(off) == len(launch) == 1, 'missing or duplicate log/launch markers')
-    require(on[0].start() < min(off[0].start(), launch[0].start()), 'incorrect handoff order')
+    require(on[0].start() < off[0].start() < launch[0].start(), 'incorrect handoff order')
     require(int(off[0][3]) > 0, 'verbose log did not scroll')
     return {'initial_rows': int(on[0][1]), 'reason': off[0][1], 'scrolls': int(off[0][3])}
 
@@ -76,9 +76,9 @@ def check_desktop(frame, size):
     w, h, rgb = frame
     require((w, h) == size and len(rgb) == 3*w*h, 'wrong desktop geometry')
     # Reject blank frames, a single colored pixel and a stale text screen.
-    samples = [bytes(rgb[i:i+3]) for i in range(0, len(rgb), 3 * 97)]
-    require(len(set(samples)) > 32 and
-            sum(max(p) - min(p) > 15 for p in samples) > len(samples) // 20,
+    pixels = [bytes(rgb[i:i+3]) for i in range(0, len(rgb), 3)]
+    require(len(set(pixels)) > 32 and
+            sum(max(p) - min(p) > 15 for p in pixels) > len(pixels) // 20,
             'no color desktop after handoff')
 
 
@@ -140,7 +140,8 @@ def self_test():
     log = ('1BerryOS boot test\nbootlog face on rows=30\n'
            'bootlog face off why=present rows=32 scrolls=5 max_ms=0\nLAUNCH ok\n')
     require(check_log(log)['scrolls'] == 5, 'wrong scroll counter')
-    for bad in [log + 'KERNEL PANIC\n', log + 'LAUNCH ok\n', log.replace('LAUNCH ok', ''),
+    for bad in [log.replace('bootlog face off', 'LAUNCH ok\nbootlog face off'),
+                 log + 'KERNEL PANIC\n', log + 'LAUNCH ok\n', log.replace('LAUNCH ok', ''),
                 log.replace('scrolls=5', 'scrolls=0'), log.replace('rows=30', 'rows=0'),
                 log.replace('why=present', 'why=error')]:
         reject(check_log, bad)
