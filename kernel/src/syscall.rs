@@ -276,7 +276,7 @@ pub(crate) fn telemetry_out_len(op: u64, len: u64) -> Option<usize> {
                 )
             }
         }
-        // op=8 klog 跟随读 V2（Wave 2BR——16 核全域）：len 门 = 328B 头；
+        // op=8 klog 跟随读 V2（ABI 固定 16 槽）：len 门 = 328B 头；
         // 写回上界 = 头 + 16 环满载（256KiB）——超过部分本臂不写。
         TELEMETRY_OP_KLOGFOLLOW_V2 => {
             if (len as usize) < berry_telface::KLOG_FOLLOW_V2_HDR {
@@ -285,7 +285,7 @@ pub(crate) fn telemetry_out_len(op: u64, len: u64) -> Option<usize> {
                 Some(
                     (len as usize).min(
                         berry_telface::KLOG_FOLLOW_V2_HDR
-                            + berry_hal_aarch64::klog_ring::KLOG_NCPUS * TELEMETRY_SNAPSHOT_MAX,
+                            + berry_telface::KLOG_FOLLOW_V2_MAX,
                     ),
                 )
             }
@@ -653,6 +653,14 @@ const MEMSTAT_REC_V1: usize = 40;
 /// 段；bsh dmesg 消费面 4KiB 尾帽远在其下。op=1 memstat 定长 40B，len 门
 /// 是 [`MEMSTAT_REC_V1`] 冻结下限——len 帽语义 op 专属，各在臂内）。
 const TELEMETRY_SNAPSHOT_MAX: usize = berry_hal_aarch64::klog_ring::KLOG_RING_SIZE;
+
+// 导出容量只由接口槽数和单环字节数决定。
+const _: () = {
+    use berry_telface::{KLOG_FOLLOW_CPUS_V2, KLOG_FOLLOW_V2_MAX};
+    assert!(KLOG_FOLLOW_CPUS_V2 <= berry_hal_aarch64::klog_ring::KLOG_NCPUS);
+    assert!(KLOG_FOLLOW_CPUS_V2 <= u32::BITS as usize);
+    assert!(KLOG_FOLLOW_V2_MAX == KLOG_FOLLOW_CPUS_V2 * TELEMETRY_SNAPSHOT_MAX);
+};
 
 /// klog 快照暂存（ring 快照 → copy_out 之间的稳定缓冲）。**单写者 = KL**：
 /// 本 handler 恒 TABLE 类（KL 全局互斥跨核串行）+ ktest EL1 面同经 dispatch
@@ -1060,7 +1068,7 @@ extern "C" fn sys_telemetry_open(tf: &mut TrapFrame) -> i64 {
                 Err(e) => e as i64,
             }
         }
-        // op=8 klog 跟随读 V2（Wave 2BR——16 核全域）：328B 头 copy_in →
+        // op=8 klog 跟随读 V2（ABI 固定 16 槽）：328B 头 copy_in →
         // 逐 CPU 跟读（区间判定 berry-telface::klog_follow 单源；数据经
         // KLOG_SNAP_STAGE 单写者暂存、按 CPU 序拷到头后）→ 头回填 copy_out。
         // **不取打印锁**；不丢 128B 热尾。返回实写总字节（头 + 数据）。
@@ -1077,16 +1085,17 @@ extern "C" fn sys_telemetry_open(tf: &mut TrapFrame) -> i64 {
             let mut hdr = berry_telface::klog_follow_hdr_v2_read(&hraw);
             hdr.rsv = 0;
             let data_cap = (len as usize - berry_telface::KLOG_FOLLOW_V2_HDR)
-                .min(berry_hal_aarch64::klog_ring::KLOG_NCPUS * TELEMETRY_SNAPSHOT_MAX);
+                .min(berry_telface::KLOG_FOLLOW_V2_MAX);
             let mut gap = 0u32;
             let mut off = 0usize;
             // SAFETY: 单写者 = KL（见 KLOG_SNAP_STAGE 注）；本 handler 全程 KL 窗。
             let stage = unsafe { &mut *core::ptr::addr_of_mut!(KLOG_SNAP_STAGE) };
-            for cpu in 0..berry_hal_aarch64::klog_ring::KLOG_NCPUS {
+            // 内部有 32 环，V2 只有 16 个游标，循环上界必须来自接口数组。
+            for (cpu, cur) in hdr.cur.iter_mut().enumerate() {
                 let rem = (data_cap - off).min(TELEMETRY_SNAPSHOT_MAX);
                 let (new_cur, n, g, pos) = berry_hal_aarch64::klog_ring::read_since(
                     cpu,
-                    hdr.cur[cpu],
+                    *cur,
                     &mut stage[..rem],
                 );
                 if n > 0 {
@@ -1099,7 +1108,7 @@ extern "C" fn sys_telemetry_open(tf: &mut TrapFrame) -> i64 {
                         Err(e) => return e as i64, // -EFAULT 透传（已写段诚实保留）
                     }
                 }
-                hdr.cur[cpu] = new_cur;
+                *cur = new_cur;
                 hdr.pos[cpu] = pos;
                 hdr.n[cpu] = n as u32;
                 if g {

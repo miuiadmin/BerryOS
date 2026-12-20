@@ -25,8 +25,8 @@ use core::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
 /// 帽量级，取 16KiB：裸相 boot 全程日志可整装）。
 pub const KLOG_RING_SIZE: usize = 16 * 1024;
 
-/// 环数 = NCPUS（Wave 2BR/2CC 起全域 32 核；V1 ABI 冻结面仍只导出前
-/// [`KLOG_SNAPSHOT_CPUS_V1`] 两环——全域读口走 op=8 V2）。
+/// 内部每核一环。V1 只导出前两环，V2 由 `berry_telface::KLOG_FOLLOW_CPUS_V2`
+/// 限定导出前缀，不随内部环数增长。
 pub const KLOG_NCPUS: usize = 32;
 
 /// V1 op=0 / op=5 的导出环数（ABI 冻结——旧消费方恒收 2 环前缀）。
@@ -77,20 +77,28 @@ pub fn put(c: u8) {
     r.depth.fetch_sub(1, Ordering::Release);
 }
 
-/// 快照读：本核环内**最新** `out.len()` 字节按旧→新序拷入 `out`，返回实拷
-/// 数（零 `unsafe`、零 UB）。
-pub fn snapshot_into(cpu: usize, out: &mut [u8]) -> usize {
-    /// 热尾丢弃量：远大于任何现实同核嵌套写者深度（IRQ 在 fetch_add 与
-    /// 数据 store 间被打断的窗口是几条指令）。
+/// op=0 只读稳定窗口：先从写位扣掉热尾，短请求再从稳定终点倒推起点。
+const fn snapshot_range(pos: usize, limit: usize) -> (usize, usize) {
     const HOT_TAIL: usize = 128;
+    let end = pos.saturating_sub(HOT_TAIL);
+    let available = end - pos.saturating_sub(KLOG_RING_SIZE);
+    let take = if limit < available { limit } else { available };
+    (end - take, take)
+}
+
+const _: () = {
+    assert!(snapshot_range(128, 1024).1 == 0);
+    assert!(snapshot_range(129, 1024).0 == 0 && snapshot_range(129, 1024).1 == 1);
+    assert!(snapshot_range(300, 4).0 == 168 && snapshot_range(300, 4).1 == 4);
+    assert!(snapshot_range(KLOG_RING_SIZE + 3, KLOG_RING_SIZE).0 == 3);
+    assert!(snapshot_range(KLOG_RING_SIZE + 3, KLOG_RING_SIZE).1 == KLOG_RING_SIZE - 128);
+};
+
+/// 快照读：稳定窗口内最新的 `out.len()` 字节，按旧→新序拷入 `out`，返回实拷数。
+pub fn snapshot_into(cpu: usize, out: &mut [u8]) -> usize {
     let r = &KLOG_RINGS[cpu.min(KLOG_NCPUS - 1)];
     let pos = r.pos.load(Ordering::Acquire);
-    let avail = pos.min(KLOG_RING_SIZE);
-    let take = avail.saturating_sub(HOT_TAIL).min(out.len());
-    if take == 0 {
-        return 0;
-    }
-    let start = pos - take; // 最旧待拷位（热尾丢弃后的最新窗起点，模 SIZE 取槽）
+    let (start, take) = snapshot_range(pos, out.len());
     for (i, dst) in out[..take].iter_mut().enumerate() {
         *dst = r.buf[(start + i) % KLOG_RING_SIZE].load(Ordering::Relaxed);
     }

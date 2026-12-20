@@ -5,10 +5,10 @@
 //!
 //! - `0x20..=0x7E`：ASCII 可打印码点原值，一格，字形走 berry-confont。
 //! - `0x80..=0xFF` 且宽位清：窄非 ASCII，表下标 = 低 7 位 →
-//!   [`cjk16::NARROW_GLYPHS`]，一格（窄表至多 128 形，生成器执法）。
+//!   旧窄表或共享窄形的补充区，一格（下标总数至多 128）。
 //! - `0x80..=0xFF` 且宽位置：宽非 ASCII 两字节对的首字节，表下标 =
 //!   `((首 & 0x7F) << 8) | 次字节`，次字节占 `cells` 里紧随的那一格（它的宽位
-//!   清；「左邻宽位置」即次字节格）→ [`cjk16::WIDE_GLYPHS`]，占两格；两格任一
+//!   清；「左邻宽位置」即次字节格）→ 旧宽表或共享宽形的补充区，占两格；两格任一
 //!   都能解出同一字形。
 //! - `0x00`：空格元。
 //!
@@ -35,19 +35,61 @@ pub const WIDE_MAX: usize = 1 << 15;
 /// [`iter`] 到此为止。
 const WIDE_BITS: usize = 64 * 3;
 
+// 保留开机子集的全部旧下标及其边界空洞。窄表只有 7 位，只编入差集；
+// 宽表有 15 位，高半区可直接引用共享表。行环仍为每格一个字节。
+const NARROW_BASE: usize = cjk16::NARROW_CODES.len() + 1;
+const WIDE_BASE: usize = WIDE_MAX / 2;
+const _: () = {
+    assert!(cjk16::WIDE_CODES.len() < WIDE_BASE);
+    assert!(WIDE_BASE + confont::CJK_COUNT < WIDE_MAX);
+};
+const EXTRA: [u32; NARROW_MAX - NARROW_BASE - 1] = {
+    let mut out = [u32::MAX; NARROW_MAX - NARROW_BASE - 1];
+    let (mut i, mut j, mut n) = (0, 0, 0);
+    while i < confont::NARROW_CODEPOINTS.len() {
+        let cp = confont::NARROW_CODEPOINTS[i];
+        while j < cjk16::NARROW_CODES.len() && cjk16::NARROW_CODES[j] < cp {
+            j += 1;
+        }
+        if j == cjk16::NARROW_CODES.len() || cjk16::NARROW_CODES[j] != cp {
+            assert!(n < out.len(), "bootlog narrow cell index overflow");
+            out[n] = cp;
+            n += 1;
+        }
+        i += 1;
+    }
+    out
+};
+
+fn narrow_cp(idx: u8) -> Option<u32> {
+    let i = idx as usize;
+    cjk16::NARROW_CODES.get(i).copied().or_else(|| {
+        EXTRA.get(i.checked_sub(NARROW_BASE)?).copied().filter(|&cp| cp != u32::MAX)
+    })
+}
+
+fn wide_cp(idx: u16) -> Option<u32> {
+    let i = idx as usize;
+    if i < WIDE_BASE {
+        cjk16::WIDE_CODES.get(i).copied()
+    } else {
+        confont::WIDE_CODEPOINTS.get(i - WIDE_BASE).copied()
+    }
+}
+
 /// 查表结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Glyph {
-    /// 窄形（8×16），[`cjk16::NARROW_GLYPHS`] 下标。
+    /// 窄形（8×16），交给 [`narrow_bitmap`] 解码。
     Narrow(u8),
-    /// 宽形（16×16），[`cjk16::WIDE_GLYPHS`] 下标。
+    /// 宽形（16×16），交给 [`wide_bitmap`] 解码。
     Wide(u16),
 }
 
 /// 一个格元的解码结果（给 blit）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellGlyph {
-    /// ASCII 可打印码点原值，字形走 berry-fbcon。
+    /// ASCII 可打印码点原值，字形走 berry-confont。
     Ascii(u8),
     /// 窄非 ASCII 位图（16 字节，每行一字节，MSB = 最左列）。
     Narrow(&'static [u8; 16]),
@@ -57,6 +99,9 @@ pub enum CellGlyph {
 
 /// 非 ASCII 码点查表（升序二分）；ASCII 与查不到的返回 `None`。
 pub fn lookup(cp: u32) -> Option<Glyph> {
+    if !(0x80..=0x10FFFF).contains(&cp) {
+        return None;
+    }
     if let Ok(i) = cjk16::NARROW_CODES.binary_search(&cp) {
         debug_assert!(i < NARROW_MAX);
         return Some(Glyph::Narrow(i as u8));
@@ -65,7 +110,10 @@ pub fn lookup(cp: u32) -> Option<Glyph> {
         debug_assert!(i < WIDE_MAX);
         return Some(Glyph::Wide(i as u16));
     }
-    None
+    if let Ok(i) = EXTRA.binary_search(&cp) {
+        return Some(Glyph::Narrow((NARROW_BASE + i) as u8));
+    }
+    confont::WIDE_CODEPOINTS.binary_search(&cp).ok().map(|i| Glyph::Wide((WIDE_BASE + i) as u16))
 }
 
 /// 码点占几格：ASCII 与窄形 1、宽形 2；查不到（将画占位框）1。
@@ -79,13 +127,15 @@ pub fn width_of(cp: u32) -> usize {
 /// 窄形位图。
 #[inline]
 pub fn narrow_bitmap(idx: u8) -> &'static [u8; 16] {
-    let cp = cjk16::NARROW_CODES[idx as usize];
+    let Some(cp) = narrow_cp(idx) else { return placeholder() };
     if cp == PLACEHOLDER_CP {
         return confont::placeholder();
     }
     // The log encodes a single cell here, even for symbols that only have
     // a wide shared glyph (•) or are absent from the shared font (⋄).
-    confont::narrow(cp).unwrap_or(&cjk16::NARROW_GLYPHS[idx as usize])
+    confont::narrow(cp)
+        .or_else(|| cjk16::NARROW_GLYPHS.get(idx as usize))
+        .unwrap_or_else(placeholder)
 }
 
 const WIDE_PLACEHOLDER: [u8; 32] = [
@@ -97,8 +147,7 @@ const WIDE_PLACEHOLDER: [u8; 32] = [
 /// 宽形位图。共享表缺形时返回稳定的 16×16 占位框。
 #[inline]
 pub fn wide_bitmap(idx: u16) -> &'static [u8; 32] {
-    let cp = cjk16::WIDE_CODES[idx as usize];
-    confont::wide(cp).unwrap_or(&WIDE_PLACEHOLDER)
+    wide_cp(idx).and_then(confont::wide).unwrap_or(&WIDE_PLACEHOLDER)
 }
 
 /// 占位框位图。
@@ -133,9 +182,8 @@ pub(crate) fn put_cp(line: &mut Line, cp: u32) -> usize {
 /// 第 `i` 格的字形与占格数；传入宽字的两格之一都解出同一字形、占格 2。`i` 越过
 /// `cells.len()` 或位图覆盖的 192 格返回 `None`。
 ///
-/// 格元里的表下标落在表外（窄下标 7 位而表只有 21 形、宽下标 15 位而表只有
-/// 1257 形——编码留了洞）画占位框、占格不变，不 panic：与本 crate「非法输入只画
-/// 出占位框」同一律。本模块的 `put_cp` 只写表内下标，但 [`crate::Row`] 的字段是
+/// 格元下标不属于旧表或共享补充区时，画占位框、占格不变，不 panic。
+/// 本模块的 `put_cp` 只写有效下标，但 [`crate::Row`] 的字段是
 /// 公开的，格元不只从它来（P0 巡检 URG-20261207-083605-21c1a9）。
 pub fn cell_at(cells: &[u8], wide: &[u64; 3], i: usize) -> Option<(CellGlyph, usize)> {
     if i >= cells.len() || i >= WIDE_BITS {
@@ -148,31 +196,24 @@ pub fn cell_at(cells: &[u8], wide: &[u64; 3], i: usize) -> Option<(CellGlyph, us
         // 宽字的次字节格：左邻是首格。
         wide_at(cells, i - 1)
     } else if cells[i] >= 0x80 {
-        Some((CellGlyph::Narrow(narrow_or_placeholder(cells[i] & 0x7F)), 1))
+        Some((CellGlyph::Narrow(narrow_bitmap(cells[i] & 0x7F)), 1))
     } else {
         Some((CellGlyph::Ascii(cells[i]), 1))
     }
 }
 
+fn wide_index(cells: &[u8], start: usize) -> u16 {
+    u16::from_be_bytes([cells[start] & 0x7F, cells.get(start + 1).copied().unwrap_or(0)])
+}
+
 fn wide_at(cells: &[u8], start: usize) -> Option<(CellGlyph, usize)> {
-    let lo = *cells.get(start + 1).unwrap_or(&0);
-    let idx = (((cells[start] & 0x7F) as u16) << 8) | lo as u16;
-    let glyph = if let Some(bits) = cjk16::WIDE_CODES.get(idx as usize).and_then(|&cp| confont::wide(cp)) {
+    let glyph = if let Some(bits) = wide_cp(wide_index(cells, start)).and_then(confont::wide) {
         CellGlyph::Wide(bits)
     } else {
         // 表外或共享表缺形：占位框仍占两格，保持行列算术。
         CellGlyph::Narrow(placeholder())
     };
     Some((glyph, 2))
-}
-
-/// 窄表下标取位图；表外（编码的洞）给占位框。
-fn narrow_or_placeholder(idx: u8) -> &'static [u8; 16] {
-    if (idx as usize) < cjk16::NARROW_CODES.len() {
-        narrow_bitmap(idx)
-    } else {
-        placeholder()
-    }
 }
 
 /// 一行格元的逐字迭代：只在一个字形的起始格产出 `(列, 字形, 占格)`；空格元
@@ -186,6 +227,22 @@ pub struct CellIter<'a> {
     cells: &'a [u8],
     wide: &'a [u64; 3],
     i: usize,
+}
+
+impl<'a> CellIter<'a> {
+    /// 同步交出原码点，以便按列宽选择原生大字形。非法格保留原回退位图与占格数。
+    pub fn with_codepoints(self) -> impl Iterator<Item = (usize, CellGlyph, usize, Option<u32>)> + 'a {
+        let cells = self.cells;
+        self.map(move |(col, g, width)| {
+            let cp = match g {
+                CellGlyph::Ascii(ch) => Some(ch as u32),
+                CellGlyph::Narrow(_) if width == 1 => narrow_cp(cells[col] & 0x7F),
+                CellGlyph::Wide(_) => wide_cp(wide_index(cells, col)),
+                CellGlyph::Narrow(_) => None,
+            };
+            (col, g, width, cp)
+        })
+    }
 }
 
 impl<'a> Iterator for CellIter<'a> {
@@ -248,6 +305,32 @@ mod tests {
         assert!(placeholder().iter().any(|&b| b != 0));
         // 码点都是非 ASCII。
         assert!(cjk16::NARROW_CODES.iter().chain(cjk16::WIDE_CODES.iter()).all(|&c| c > 0x7F));
+    }
+
+    #[test]
+    fn shared_codepoints_round_trip_without_expanding_the_ring() {
+        assert_eq!(core::mem::size_of::<Line>(), crate::line::LINE_BYTES);
+        for &cp in confont::NARROW_CODEPOINTS.iter().chain(confont::WIDE_CODEPOINTS) {
+            let mut line = Line::blank();
+            let width = put_cp(&mut line, cp);
+            let mut decoded = iter(line.cells(), line.wide_bits()).with_codepoints();
+            let (col, g, n, actual) = decoded.next().unwrap();
+            assert_eq!((col, n, actual), (0, width, Some(cp)), "U+{cp:04X}");
+            assert!(decoded.next().is_none());
+            assert_eq!(width_of(cp), width);
+            if let Ok(i) = cjk16::NARROW_CODES.binary_search(&cp) {
+                assert_eq!(line.cells(), &[0x80 | i as u8]);
+            } else if let Some(bits) = confont::wide(cp) {
+                assert_eq!((g, n), (CellGlyph::Wide(bits), 2));
+                assert_eq!(cell_at(line.cells(), line.wide_bits(), 1), Some((g, n)));
+            } else {
+                assert_eq!((g, n), (CellGlyph::Narrow(confont::narrow(cp).unwrap()), 1));
+            }
+        }
+        assert_eq!(lookup(u32::MAX), None);
+        assert_eq!(narrow_bitmap(0x7f), placeholder());
+        assert_eq!(iter(&[0xff, 0xff], &[1, 0, 0]).with_codepoints().next(),
+                   Some((0, CellGlyph::Narrow(placeholder()), 2, None)));
     }
 
     #[test]
