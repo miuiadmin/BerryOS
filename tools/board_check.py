@@ -121,6 +121,7 @@ VENDOR_CONTRACT_ALLOWED = frozenset(VENDOR_CONTRACT_REQUIRED)
 
 BLOB_REQUIRED_FIELDS: tuple[str, ...] = ("license", "origin", "sha256", "size", "usage")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+ZERO_SHA256 = "0" * 64
 
 
 def _is_int(v: Any) -> bool:
@@ -169,6 +170,140 @@ def _check_enum(
         errors.append(
             f"[{section}].{key} 值 {val!r} 不在白名单 {sorted(allowed)} 内"
         )
+
+
+def _check_frozen_cases(slot: str, contract: dict[str, Any], where: str, errors: list[str]) -> None:
+    """只认核心仓当前平台代次的同槽 Tier 2 wire 及正、负例，不接受板包自报的用例。"""
+    try:
+        tools = REPO_ROOT / "tools"
+        level = tomllib.loads((tools / "abi.toml").read_text(encoding="utf-8"))["platform"]["level"]
+        if not _is_int(level) or level < 0:
+            raise ValueError("平台代次无效")
+        path = tools / "bcts" / "frozen" / f"bcts-t2@{level}.toml"
+        frozen = tomllib.loads(path.read_text(encoding="utf-8"))
+        if (frozen["suite"], frozen["tier"], frozen["platform_revision"]) != ("bcts", 2, level):
+            raise ValueError("冻结件代次或层级不符")
+        (entry,) = (c for c in frozen["contract"] if c["id"] == slot)
+        interface = entry["interface"]
+        kinds = {case["id"]: case["kind"] for case in entry["case"]}
+        if (not _is_nonempty_str(interface) or len(kinds) != len(entry["case"])
+                or any(k not in ("pos", "neg") for k in kinds.values())):
+            raise ValueError("槽位协议或冻结用例身份无效")
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        errors.append(f"{where}: BCTS 冻结件缺失、无同槽唯一合同或内容无效（{slot}）：{exc}")
+        return
+    if contract["l1_wire"] != interface:
+        errors.append(f"{where}.l1_wire 与 BCTS 槽位 {slot} 的标准接口不符")
+    ids = contract["bcts_case_ids"]
+    if (not isinstance(ids, list) or not all(_is_nonempty_str(k) for k in ids)
+            or len(set(ids)) != len(ids) or {kinds.get(k) for k in ids} != {"pos", "neg"}):
+        errors.append(f"{where}.bcts_case_ids 只接受同槽已冻结、无重复且含正负例的 case ID")
+
+
+def _vendor_blob_sources(data: dict[str, Any], dev: dict[str, Any]) -> list[dict[str, Any]]:
+    """只收本外设内嵌披露或显式标注同槽的顶层披露。固件、邻槽都不是本槽的供应者。"""
+    sources = []
+    if isinstance(dev.get("blob"), dict):
+        sources.append(dev["blob"])
+    for name in ("blob", "blobs"):
+        rows = data.get(name, [])
+        if isinstance(rows, dict):
+            rows = [rows]
+        if isinstance(rows, list):
+            sources.extend(row for row in rows if isinstance(row, dict) and row.get("slot") == dev["slot"])
+    return sources
+
+
+def _check_vendor_slot(data: dict[str, Any], dev: dict[str, Any], idx: int,
+                       seen: set[tuple[str, str]], errors: list[str]) -> None:
+    where = f"peripherals[{idx}].vendor_contract"
+    contract = dev.get("vendor_contract")
+    if not isinstance(contract, dict):
+        errors.append(f"{where}: vendor_bridge=true 缺少槽位合同")
+        return
+    if set(contract) != VENDOR_CONTRACT_ALLOWED:
+        errors.append(f"{where} 字段不符：缺少 {sorted(VENDOR_CONTRACT_ALLOWED - contract.keys())}，"
+                      f"多出 {sorted(contract.keys() - VENDOR_CONTRACT_ALLOWED)}")
+        return
+    slot = dev.get("slot")
+    if not isinstance(slot, str) or not re.fullmatch(r"drv-[a-z0-9]+(?:-[a-z0-9]+)*", slot):
+        errors.append(f"{where}: 须有明确的 drv-* 驱动槽位")
+        return
+    if slot != contract["blob_slot"]:
+        errors.append(f"{where}.blob_slot 须与 peripheral.slot 一致")
+    if dev.get("required") is not False or dev.get("absent_policy") != "disable-feature":
+        errors.append(f"{where}: 厂商桥不得阻塞基础启动")
+    if contract["missing_policy"] not in ("disable-feature", "degrade", "skip"):
+        errors.append(f"{where}.missing_policy 须降级或跳过")
+    if contract["dead_policy"] not in ("disable-feature", "degrade", "restart-on-dead"):
+        errors.append(f"{where}.dead_policy 须降级或按 DEAD 重启")
+    if contract["el0_cage"] != "required":
+        errors.append(f"{where}.el0_cage 须为 required")
+    path, digest = contract["blob_path"], contract["blob_sha256"]
+    if (not _is_nonempty_str(path) or "\\" in path or ":" in path or "\x00" in path
+            or any(part in ("", ".", "..") for part in path.split("/"))):
+        errors.append(f"{where}.blob_path 须为规范的包内相对路径")
+    if not _is_nonempty_str(contract["blob_usage"]):
+        errors.append(f"{where}.blob_usage 须声明用途")
+    if not isinstance(digest, str) or not HEX64_RE.fullmatch(digest):
+        errors.append(f"{where}.blob_sha256 须为 64 位小写十六进制串")
+    board = data.get("board")
+    if not isinstance(board, dict):
+        return  # 必填节校验已报错。
+    domain, disclosure = contract["smmu_domain"], contract["d7_disclosure"]
+    if board.get("smmu_enforced") is True:
+        if (not isinstance(domain, str) or not re.fullmatch(r"[a-z][a-z0-9._-]*", domain)
+                or domain in ("none", "shared", "disabled", "off") or disclosure != ""):
+            errors.append(f"{where}.smmu_domain 须独立命名，启用时 d7_disclosure 留空")
+    elif (domain != "none" or not isinstance(disclosure, str)
+          or not re.fullmatch(r"ADR-82-D7:\s*\S.*", disclosure)):
+        errors.append(f"{where}: 无 SMMU 时须声明 none 和逐槽 d7_disclosure（ADR-82-D7: 原因）")
+    for key, value in (("slot", slot), ("blob_path", path), ("smmu_domain", domain)):
+        if not isinstance(value, str) or (key == "smmu_domain" and value == "none"):
+            continue
+        if (key, value) in seen:
+            errors.append(f"{where}: 不同桥不得复用 {key}={value!r}")
+        seen.add((key, value))
+
+    if digest == ZERO_SHA256:
+        errors.append(f"{where}.blob_sha256 不接受全零占位；只预留硬件时勿启用 vendor_bridge")
+    sources = _vendor_blob_sources(data, dev)
+    _check_frozen_cases(slot, contract, where, errors)
+    if len(sources) != 1:
+        errors.append(f"{where}: vendor_bridge 须有且仅有一份本槽 blob 五字段披露")
+        return
+    blob = sources[0]
+    if blob.get("slot", slot) != slot:
+        errors.append(f"{where}.blob_slot 与内嵌 blob.slot 错绑")
+    if not _is_int(blob.get("size")) or blob["size"] <= 0:
+        errors.append(f"{where}: blob.size 须为正整数字节数")
+    for key in ("path", "sha256", "usage"):
+        if contract[f"blob_{key}"] != blob.get(key):
+            errors.append(f"{where}.blob_{key} 与本槽 blob 披露不符")
+
+
+def _vendor_summary(data: dict[str, Any]) -> str:
+    """板表通过后才出回执；静态绑定不等价于厂商件实跑。"""
+    count = sum(p.get("vendor_bridge") is True for p in data.get("peripherals", []))
+    status = "PASS" if count else "NOT_RUN"
+    return f"vendor_contract={status} declared={count} hardware=NOT_PROVEN"
+
+
+def _check_vendor_lock(data: dict[str, Any], lock: dict[str, Any]) -> list[str]:
+    """仅在板表和锁各自合法后调用；同槽名不代表同一份制品。"""
+    bridges = {dev["slot"]: dev for dev in data.get("peripherals", []) if dev.get("vendor_bridge") is True}
+    errors = []
+    for slot, dev in bridges.items():
+        (disclosed,) = _vendor_blob_sources(data, dev)
+        matches = [b for b in lock.get("blobs", []) if b["slot"] == slot]
+        if len(matches) != 1 or any(matches[0][k] != disclosed[k] for k in ("path", *BLOB_REQUIRED_FIELDS)):
+            errors.append(f"厂商槽 {slot} 与发行锁 blob 路径或五字段不一致，或存在缺件、重复")
+    # L1 Stage 0 仍允许 BSP §5.2 的纯装配示例；取证阶段不接受锁携带未声明的驱动桥。
+    if lock["verification"].get("bringup_stage", 0) > 0:
+        for blob in lock.get("blobs", []):
+            if blob["slot"].startswith("drv-") and blob["slot"] not in bridges:
+                errors.append(f"发行锁驱动槽 {blob['slot']} 未声明 vendor_bridge=true")
+    return errors
 
 
 def validate_board_data(data: dict[str, Any], label: str = "<board>") -> list[str]:
@@ -294,94 +429,42 @@ def validate_board_data(data: dict[str, Any], label: str = "<board>") -> list[st
         if not isinstance(rec.get("stock_backup_partitions"), list):
             errors.append("[recovery].stock_backup_partitions 须为数组")
 
-    # 10. [blob] / [[blobs]] / [[firmware_refs]] 五字段完整性校验
-    blob_count = 0
-    if "blob" in data:
-        b = data["blob"]
-        if isinstance(b, dict):
-            _validate_blob_fields(b, "[blob]", errors)
-            blob_count += 1
-        elif isinstance(b, list):
-            for idx, item in enumerate(b):
-                _validate_blob_fields(item, f"[[blob]][{idx}]", errors)
-                blob_count += 1
-        else:
-            errors.append("[blob] 须为表或表数组")
-
-    if "blobs" in data:
-        bs = data["blobs"]
-        if not isinstance(bs, list):
-            errors.append("[[blobs]] 须为表数组")
-        else:
-            for idx, item in enumerate(bs):
-                _validate_blob_fields(item, f"[[blobs]][{idx}]", errors)
-                blob_count += 1
-
-    if "firmware_refs" in data:
-        fws = data["firmware_refs"]
-        if not isinstance(fws, list):
-            errors.append("[[firmware_refs]] 须为表数组")
-        else:
-            for idx, item in enumerate(fws):
-                _validate_blob_fields(item, f"[[firmware_refs]][{idx}]", errors)
-                if (isinstance(item, dict) and isinstance(board, dict)
-                        and board.get("support_level") != "L1_ASSEMBLABLE"
-                        and (item.get("sha256") == "0" * 64 or item.get("size") == 0)):
-                    errors.append(f"[[firmware_refs]][{idx}] 仅 L1 允许固件占位")
-                blob_count += 1
+    # 10. 披露字段独立校验；厂商合同比对另按外设和槽位解析，不从固件计数推断。
+    for name in ("blob", "blobs", "firmware_refs"):
+        rows = data.get(name, [])
+        if name == "blob" and isinstance(rows, dict):
+            rows = [rows]
+        if not isinstance(rows, list):
+            errors.append(f"[[{name}]] 须为表数组")
+            continue
+        for idx, item in enumerate(rows):
+            _validate_blob_fields(item, f"[[{name}]][{idx}]", errors)
+            if (name == "firmware_refs" and isinstance(item, dict) and isinstance(board, dict)
+                    and board.get("support_level") != "L1_ASSEMBLABLE"
+                    and (item.get("sha256") == ZERO_SHA256 or item.get("size") == 0)):
+                errors.append(f"[[firmware_refs]][{idx}] 仅 L1 允许固件占位")
 
     # 11. [[peripherals]]
-    if "peripherals" in data:
-        periphs = data["peripherals"]
-        if not isinstance(periphs, list):
-            errors.append("[[peripherals]] 须为表数组")
-        else:
-            for idx, p in enumerate(periphs):
-                if not isinstance(p, dict):
-                    errors.append(f"[[peripherals]][{idx}] 须为表")
-                    continue
-                if not _is_nonempty_str(p.get("id")):
-                    errors.append(f"[[peripherals]][{idx}].id 须为非空字符串")
-                _check_enum(
-                    p, "absent_policy", ABSENT_POLICY_VALUES,
-                    f"peripherals[{idx}]", errors,
-                )
-                if "blob" in p:
-                    _validate_blob_fields(p["blob"], f"[[peripherals]][{idx}].blob", errors)
-                    blob_count += 1
-                if p.get("vendor_bridge") is True:
-                    contract = p.get("vendor_contract")
-                    if not isinstance(contract, dict):
-                        errors.append(f"[[peripherals]][{idx}] vendor_bridge=true 缺少 vendor_contract 槽位合同")
-                    else:
-                        unknown = sorted(set(contract) - VENDOR_CONTRACT_ALLOWED)
-                        if unknown:
-                            errors.append(f"[[peripherals]][{idx}].vendor_contract 未知字段：{unknown}")
-                        for key in VENDOR_CONTRACT_REQUIRED:
-                            if key not in contract:
-                                errors.append(f"[[peripherals]][{idx}].vendor_contract 缺少 {key!r}")
-                        for key in ("blob_slot", "blob_path", "blob_usage", "el0_cage", "l1_wire", "smmu_domain", "d7_disclosure", "missing_policy", "dead_policy"):
-                            if key in contract and not _is_nonempty_str(contract[key]):
-                                errors.append(f"[[peripherals]][{idx}].vendor_contract.{key} 须为非空字符串")
-                        if "blob_sha256" in contract and (not isinstance(contract["blob_sha256"], str) or not HEX64_RE.match(contract["blob_sha256"])):
-                            errors.append(f"[[peripherals]][{idx}].vendor_contract.blob_sha256 须为 64 位小写十六进制串")
-                        cases = contract.get("bcts_case_ids")
-                        if not isinstance(cases, list) or not cases or not all(_is_nonempty_str(x) for x in cases):
-                            errors.append(f"[[peripherals]][{idx}].vendor_contract.bcts_case_ids 须为非空字符串数组")
-                        if p.get("slot") != contract.get("blob_slot"):
-                            errors.append(f"[[peripherals]][{idx}] vendor_contract.blob_slot 须与 peripheral.slot 一致")
-                        if isinstance(p.get("blob"), dict) and contract.get("blob_sha256") != p["blob"].get("sha256"):
-                            errors.append(f"[[peripherals]][{idx}] vendor_contract.blob_sha256 须与 peripheral.blob.sha256 一致")
-                        if contract.get("blob_path") and p.get("blob_path") and contract.get("blob_path") != p.get("blob_path"):
-                            errors.append(f"[[peripherals]][{idx}] vendor_contract.blob_path 须与 peripheral blob 路径一致")
-                        if contract.get("missing_policy") not in ABSENT_POLICY_VALUES or contract.get("dead_policy") not in ABSENT_POLICY_VALUES:
-                            errors.append(f"[[peripherals]][{idx}] vendor_contract missing/dead policy 非法")
-                        if contract.get("smmu_domain") == "none" and not _is_nonempty_str(contract.get("d7_disclosure")):
-                            errors.append(f"[[peripherals]][{idx}] 无 SMMU 域时须提供 D7 披露")
-                if p.get("vendor_bridge") is True and blob_count == 0 and "blob" not in p:
-                    errors.append(
-                        f"[[peripherals]][{idx}] 声明 vendor_bridge = true 但缺少 [blob] / [[firmware_refs]] 五字段披露"
-                    )
+    seen: set[tuple[str, str]] = set()
+    periphs = data.get("peripherals", [])
+    if not isinstance(periphs, list):
+        errors.append("[[peripherals]] 须为表数组")
+        return errors
+    for idx, p in enumerate(periphs):
+        if not isinstance(p, dict):
+            errors.append(f"[[peripherals]][{idx}] 须为表")
+            continue
+        if not _is_nonempty_str(p.get("id")):
+            errors.append(f"[[peripherals]][{idx}].id 须为非空字符串")
+        _check_enum(p, "absent_policy", ABSENT_POLICY_VALUES, f"peripherals[{idx}]", errors)
+        if "blob" in p:
+            _validate_blob_fields(p["blob"], f"[[peripherals]][{idx}].blob", errors)
+        if not isinstance(p.get("vendor_bridge", False), bool):
+            errors.append(f"peripherals[{idx}].vendor_bridge 须为布尔值")
+        elif p.get("vendor_bridge") is True:
+            _check_vendor_slot(data, p, idx, seen, errors)
+        elif "vendor_contract" in p:
+            errors.append(f"peripherals[{idx}].vendor_contract 须显式声明 vendor_bridge=true")
 
     return errors
 
@@ -442,7 +525,7 @@ def _check_product_binding(path: Path, board: dict[str, Any], lock: dict[str, An
 
 
 def check_file(path: Path, lock_file: Path | None = None,
-               product_file: Path | None = None) -> list[str]:
+               product_file: Path | None = None, *, summaries: list[str] | None = None) -> list[str]:
     if product_file is not None and lock_file is None:
         return ["产品绑定须提供发行锁"]
     try:
@@ -471,14 +554,12 @@ def check_file(path: Path, lock_file: Path | None = None,
                 if not any(all(fw.get(k) == ref.get(k) for k in ("subsystem", "size", "sha256"))
                            for fw in lock.get("firmware", [])):
                     errs.append("firmware_refs 与发行锁固件不一致或仍为占位")
-            if lock["verification"]["claim_level"] == "L4_SUPPORTED":
-                slots = {blob["slot"] for blob in lock.get("blobs", [])}
-                for dev in data.get("peripherals", []):
-                    if dev.get("vendor_bridge") is True and (not _is_nonempty_str(dev.get("slot"))
-                                                              or dev["slot"] not in slots):
-                        errs.append(f"Stage 5 厂商槽 {dev.get('slot')} 缺独立 blob 与验收记录")
+        if not errs:
+            errs.extend(_check_vendor_lock(data, lock))
         if not errs and product_file is not None:
             errs.extend(_check_product_binding(product_file, data["board"], lock))
+    if not errs and summaries is not None:
+        summaries.append(_vendor_summary(data))
     return errs
 
 
@@ -638,22 +719,10 @@ def _selftest() -> int:
     }]
     leg("vendor_bridge 无 [blob] 披露拒", any("vendor_bridge" in e for e in validate_board_data(mut)))
 
-    # ⑥b vendor bridge slot contract: all required fields and cross-slot binding.
+    # ⑥b 同一 TOML 夹具同时用于字段变异和下方发行锁联合测试。
+    fragment = (REPO_ROOT / "tools/fixtures/vendor-display.toml").read_text(encoding="utf-8")
     vendor_fixture = copy.deepcopy(base_data)
-    vendor_fixture["peripherals"] = [{
-        "id": "gpu-bridge", "class": "gpu", "bus": "mmio", "match": ["dt:test,gpu"],
-        "slot": "drv-test", "vendor_bridge": True, "required": False,
-        "absent_policy": "disable-feature", "blob": {
-            "license": "test", "origin": "fixture", "usage": "bridge", "sha256": "a" * 64, "size": 1,
-        },
-        "vendor_contract": {
-            "blob_slot": "drv-test", "blob_path": "blobs/test.so", "blob_sha256": "a" * 64,
-            "blob_usage": "bridge", "el0_cage": "required", "l1_wire": "wire-v1",
-            "smmu_domain": "none", "d7_disclosure": "ADR-82-D7 fixture",
-            "missing_policy": "disable-feature", "dead_policy": "disable-feature",
-            "bcts_case_ids": ["BCTS-TEST-POS", "BCTS-TEST-NEG"],
-        },
-    }]
+    vendor_fixture["peripherals"] = tomllib.loads(fragment)["peripherals"]
     leg("vendor bridge 完整槽位合同通过", validate_board_data(vendor_fixture) == [])
     for key in VENDOR_CONTRACT_REQUIRED:
         mut = copy.deepcopy(vendor_fixture)
@@ -669,6 +738,87 @@ def _selftest() -> int:
     mut["peripherals"][0]["vendor_contract"]["bcts_case_ids"] = []
     leg("vendor contract BCTS 空引用拒", any("bcts_case_ids" in e for e in validate_board_data(mut)))
 
+    # ⑥c 不查关键字，逐项扰动并核对命中的校验理由；基础板已含一个无关 firmware_ref。
+    leg("零桥仅 NOT_RUN", _vendor_summary(base_data) == "vendor_contract=NOT_RUN declared=0 hardware=NOT_PROVEN")
+    leg("合成桥仅静态 PASS", _vendor_summary(vendor_fixture) == "vendor_contract=PASS declared=1 hardware=NOT_PROVEN")
+    for key, value in (
+        ("el0_cage", "no"), ("l1_wire", "binder"), ("l1_wire", "berry-fsproto"),
+        ("blob_path", "blobs/other.so"), ("blob_usage", "other"),
+        ("blob_sha256", "a" * 64 + "\n"), ("missing_policy", "fail-not-ready"),
+        ("dead_policy", "fail-not-ready"), ("dead_policy", []), ("d7_disclosure", "none"),
+        ("bcts_case_ids", ["hdi-commit-pos"]), ("bcts_case_ids", ["fs-put-pos", "fs-put-neg-full"]),
+        ("bcts_case_ids", ["hdi-commit-pos", "hdi-commit-neg", "ghost"]),
+        ("bcts_case_ids", ["hdi-commit-pos", "hdi-commit-neg", "hdi-commit-pos"]),
+        ("bcts_case_ids", [[]]), ("unknown", True),
+    ):
+        mut = copy.deepcopy(vendor_fixture)
+        mut["peripherals"][0]["vendor_contract"][key] = value
+        errs = validate_board_data(mut)
+        leg(f"逐槽拒 {key}={value!r}", any(key in e for e in errs), str(errs))
+    for key, val, diagnostic in (("required", True, "阻塞"), ("absent_policy", "fail-not-ready", "阻塞"),
+                                 ("vendor_bridge", "true", "布尔"), ("vendor_bridge", False, "显式"),
+                                 ("slot", "svc-fs", "驱动槽位")):
+        mut = copy.deepcopy(vendor_fixture)
+        mut["peripherals"][0][key] = val
+        errs = validate_board_data(mut)
+        leg(f"逐槽拒外设 {key}={val!r}", any(diagnostic in e for e in errs), str(errs))
+    for path in ("../vendor.so", "/absolute.so", "a//b.so", "a\\b.so", "a/./b.so"):
+        mut = copy.deepcopy(vendor_fixture)
+        dev = mut["peripherals"][0]
+        dev["vendor_contract"]["blob_path"] = dev["blob"]["path"] = path
+        leg("合同与披露同改仍拒越界路径", any("包内" in e for e in validate_board_data(mut)))
+    mut = copy.deepcopy(vendor_fixture)
+    mut["board"]["support_level"] = "L1_ASSEMBLABLE"
+    dev = mut["peripherals"][0]
+    dev["vendor_contract"]["blob_sha256"] = dev["blob"]["sha256"] = ZERO_SHA256
+    leg("L1 启用桥也拒零摘要", any("全零" in e for e in validate_board_data(mut)))
+    mut = copy.deepcopy(vendor_fixture)
+    dev = mut["peripherals"][0]
+    dev["blob"]["size"] = 0
+    leg("拒零字节桥", any("正整数" in e for e in validate_board_data(mut)))
+    dev["blob"]["size"] = 1
+    dev["blob"]["slot"] = "drv-test"
+    leg("内嵌披露拒跨槽", any("内嵌" in e for e in validate_board_data(mut)))
+    blob = dev.pop("blob")
+    leg("独立固件不得顶替本槽 blob", any("一份本槽" in e for e in validate_board_data(mut)))
+    mut["blobs"] = [blob]
+    leg("同摘要异槽披露不补缺", any("一份本槽" in e for e in validate_board_data(mut)))
+    blob["slot"] = dev["slot"]
+    leg("同槽顶层披露通过", not validate_board_data(mut))
+    dev["blob"] = blob
+    leg("双来源冲突即拒", any("一份本槽" in e for e in validate_board_data(mut)))
+
+    isolated = copy.deepcopy(vendor_fixture)
+    isolated["board"]["smmu_enforced"] = True
+    dev = isolated["peripherals"][0]
+    leg("板级已隔离时拒槽位走 D7", any("smmu_domain" in e for e in validate_board_data(isolated)))
+    dev["vendor_contract"].update(smmu_domain="display-1", d7_disclosure="")
+    leg("显式 SMMU 私域通过", not validate_board_data(isolated))
+    other = copy.deepcopy(dev)
+    isolated["peripherals"].append(other)
+    other["id"] = "second-bridge"
+    errs = validate_board_data(isolated)
+    for key in ("slot", "blob_path", "smmu_domain"):
+        leg(f"拒双槽复用 {key}", any(f"复用 {key}=" in e for e in errs), str(errs))
+    other["slot"] = other["vendor_contract"]["blob_slot"] = "drv-other"
+    other.pop("blob")
+    errs = validate_board_data(isolated)
+    leg("邻槽已有披露仍拒缺件", any("一份本槽" in e for e in errs), str(errs))
+    leg("同一 wire 不能冒用其他槽的冻结件", any("BCTS" in e and "drv-other" in e for e in errs))
+
+    # 扰动独立锁，而非同改两边；细分同槽同名但制品身份已变的情形。
+    locked_blob = dict(dev["blob"], slot=dev["slot"])
+    vendor_lock = {"blobs": [locked_blob], "verification": {"bringup_stage": 5}}
+    leg("按槽精确绑定发行锁", not _check_vendor_lock(vendor_fixture, vendor_lock))
+    for key in ("slot", "path", *BLOB_REQUIRED_FIELDS):
+        corrupt = copy.deepcopy(vendor_lock)
+        corrupt["blobs"][0][key] = {"sha256": "b" * 64, "size": 2}.get(key, "other")
+        leg(f"锁中 {key} 漂移拒", bool(_check_vendor_lock(vendor_fixture, corrupt)))
+    leg("拒锁中额外未声明桥", bool(_check_vendor_lock(base_data, vendor_lock)))
+    vendor_lock["blobs"].append(locked_blob)
+    leg("拒锁中重复桥", bool(_check_vendor_lock(vendor_fixture, vendor_lock)))
+
+    # ⑦ 无 SMMU 缺少 D7 披露拒
     mut = copy.deepcopy(base_data)
     mut["board"]["smmu_enforced"] = False
     mut["board"]["smmu_disclosure"] = ""
@@ -729,6 +879,27 @@ def _selftest() -> int:
         lock_file.write_text(generate_lock(sim, root_dir=lock_file.parent)[1], encoding="utf-8")
         errs = check_file(bp, lock_file)
         leg("板表未升级时拒更高等级", len(errs) == 1 and "verification.claim_level" in errs[0], str(errs))
+
+        # 让文件、锁与证据包各自合法；仅板表保持原披露，换件重封锁仍须拒绝。
+        board_file = Path(td) / "synthetic.toml"
+        qemu = (DEFAULT_BOARDS_DIR / "qemu-virt.toml").read_text(encoding="utf-8")
+        board_file.write_text(qemu + "\n" + fragment, encoding="utf-8")
+        board = base_data["board"]
+        for key in ("id", "board_rev", "entry_el", "smmu_enforced", "smmu_disclosure"):
+            sim["inputs"]["board"][key] = board[key]
+        sim["inputs"]["soc"]["id"] = board["soc"]
+        sim["blobs"] = [locked_blob]
+        write_assets(Path(td), sim)
+        fixture(Path(td), sim)
+        lock_file.write_text(generate_lock(sim, root_dir=Path(td))[1], encoding="utf-8")
+        reports: list[str] = []
+        errs = check_file(board_file, lock_file, summaries=reports)
+        leg("同一槽位文件、披露、锁和模拟证据联合通过",
+            not errs and reports == [_vendor_summary(vendor_fixture)], str(errs))
+        (Path(td) / locked_blob["path"]).write_bytes(b"synthetic drift")
+        lock_file.write_text(generate_lock(sim, root_dir=Path(td))[1], encoding="utf-8")
+        errs = check_file(board_file, lock_file)
+        leg("同长度换件重封锁仍拒绝与板表不一致", len(errs) == 1 and "厂商槽" in errs[0], str(errs))
 
     # Real registry recipe, synthetic declarations only (no vendor artifacts).
     with tempfile.TemporaryDirectory() as td:
@@ -828,14 +999,15 @@ def main(argv: list[str] | None = None) -> int:
 
     any_err = False
     for path in targets:
-        errs = check_file(path, args.release_lock, args.product_manifest)
+        summaries: list[str] = []
+        errs = check_file(path, args.release_lock, args.product_manifest, summaries=summaries)
         if errs:
             any_err = True
             for e in errs:
                 print(f"board_check: FAIL: {path.name}: {e}", file=sys.stderr)
         else:
             suffix = "（发行锁与选定板表声明一致）" if args.release_lock is not None else ""
-            print(f"board_check: ok {path.name}{suffix}")
+            print(f"board_check: ok {path.name}{suffix} {summaries[0]}")
 
     if any_err:
         return 1

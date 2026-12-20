@@ -141,21 +141,11 @@ class = "gpu"
 bus = "mmio"
 match = ["dt:qcom,adreno-512.0"]
 slot = "drv-gpu-adreno"
-vendor_bridge = true
+# L1 仅预留硬件槽：尚无交付的桥、匹配的 L1 wire 或冻结的 GPU BCTS 用例。
+# Stage 5 交付时须同时启用 vendor_bridge、给出本槽 blob 披露和完整 vendor_contract。
+vendor_bridge = false
 required = false
 absent_policy = "disable-feature"
-[peripherals.vendor_contract]
-blob_slot = "drv-gpu-adreno"
-blob_path = "blobs/libadreno.so"
-blob_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-blob_usage = "adreno-512 bridge placeholder; Stage 5 artifact required"
-el0_cage = "required"
-l1_wire = "berry-vendor-bridge-v1"
-smmu_domain = "none"
-d7_disclosure = "ADR-82-D7 until Stage 5 SMMU domain is enabled"
-missing_policy = "disable-feature"
-dead_policy = "disable-feature"
-bcts_case_ids = ["BCTS-GPU-POSITIVE", "BCTS-GPU-MISSING", "BCTS-GPU-DEAD"]
 
 [[firmware_refs]]
 # 占位元数据（Stage 0 提取原厂分区固件后须填实测 sha256 与 size 方可通过发布门禁）；
