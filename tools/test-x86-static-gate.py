@@ -139,6 +139,9 @@ def self_test():
                       ("missing-record", lambda r: {k:v for k,v in r.items() if k != "commit"}),
                       ("bad-commit", lambda r: {**r, "commit": "deadbeef"}),
                       ("bad-version", lambda r: {**r, "version": "1.0"}),
+                      ("bad-version-leading-zero-prerelease", lambda r: {**r, "version": "0.2.1-beta.01"}),
+                      ("bad-version-empty-prerelease", lambda r: {**r, "version": "0.2.1-."}),
+                      ("bad-version-double-dot-prerelease", lambda r: {**r, "version": "0.2.1-beta..13"}),
                       ("bad-run", lambda r: {**r, "run_id": "0"}),
                       ("bad-ref", lambda r: {**r, "ref": "refs/tags/v0.1.0-beta.1"})]:
         mutations.append((key, lambda rfn=edit: gate.check_x86_parts(parts, rfn(RECORD))))

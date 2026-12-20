@@ -20,7 +20,14 @@ KERNEL = "/KERNEL.ELF"
 ROOTFS = "/ROOTFS.CPI"
 PARTS = (EFI, KERNEL, ROOTFS)
 RECORD_KEYS = {"schema", "commit", "version", "ref", "event", "repository", "run_id"}
-SEMVER = re.compile(r"0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?$")
+# Strict 0.x.y SemVer: numeric prerelease identifiers cannot have leading zeroes;
+# empty/dotted/trailing prerelease identifiers are rejected. Build metadata is
+# intentionally out of the x86 release-record contract (the record is a tag key).
+_PRERELEASE_ID = r"(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
+SEMVER = re.compile(
+    r"^0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    rf"(?:-{_PRERELEASE_ID}(?:\.{_PRERELEASE_ID})*)?$"
+)
 HEX40 = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
