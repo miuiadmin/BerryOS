@@ -59,10 +59,10 @@ impl StopWhy {
 /// 先到者停绘。两个条件同拍都真时取 `Launch`（确定性裁决；实际时序上
 /// `LAUNCH ok` 在首帧呈现之后才打，present 先到）。
 pub const fn first_stop(saw_launch_ok: bool, presented: bool) -> Option<StopWhy> {
-    if saw_launch_ok {
-        Some(StopWhy::Launch)
-    } else if presented {
+    if presented {
         Some(StopWhy::Present)
+    } else if saw_launch_ok {
+        Some(StopWhy::Launch)
     } else {
         None
     }
@@ -443,7 +443,7 @@ mod glue {
             }
             let scale = pick_scale(w as u16, h as u16);
             let lay = Layout::for_screen((w / scale) as u16, (h / scale) as u16);
-            let face: &'static mut Face = Box::leak(Box::new(Face::for_layout(&lay)?));
+            let face = Box::new(Face::for_layout(&lay)?);
             // 两处分配都可失败：显示服务只有 4 MiB 静态堆，宽幅帧缓存的带缓存先占
             // （门 = 堆 − 保留额，lib `BAND_CACHE_RESERVE` 给本面留了位置；2026-12-01
             // 前门等于整堆，1920 宽上这里分不到）——堆不够仍返回 `None`（不起
@@ -452,6 +452,7 @@ mod glue {
             vbuf.try_reserve_exact(KLOG_BUF_LEN).ok()?;
             vbuf.resize(KLOG_BUF_LEN, 0);
             let buf: &'static mut [u8] = Box::leak(vbuf.into_boxed_slice());
+            let face: &'static mut Face = Box::leak(face);
             let mut bl = BootLog {
                 face,
                 lay,
@@ -712,7 +713,7 @@ mod tests {
         assert_eq!(first_stop(false, false), None);
         assert_eq!(first_stop(true, false), Some(StopWhy::Launch));
         assert_eq!(first_stop(false, true), Some(StopWhy::Present));
-        assert_eq!(first_stop(true, true), Some(StopWhy::Launch));
+        assert_eq!(first_stop(true, true), Some(StopWhy::Present));
         assert_eq!(StopWhy::Launch.label(), "launch");
         assert_eq!(StopWhy::Present.label(), "present");
     }
