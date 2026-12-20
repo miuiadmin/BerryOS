@@ -2,7 +2,6 @@
 //! 不注册反向 APP_SVC op、不借用按键权限、不导出标签。查询端只转交给 berryctl，
 //! svcmgr 仅监督子进程、转发输出，不在失败时退回内置查询。
 use super::*;
-use berry_crypto::admit::{parse_policy, Policy};
 
 static CLIENT: AtomicU32 = AtomicU32::new(0);
 
@@ -109,22 +108,20 @@ fn close(h: Handle) {
 }
 
 pub(super) fn product_locked() -> bool {
+    // 缺策略件 = 既有 dev 默认（零漂移）；在场后的空档/超帽/读败/坏档保守锁死
+    // 与档位语义全在 lib 纯判定 `admission::policy_locked`（host 单测盖）。
     let Some((off, len)) = cpio_find(H_ROOTFS, b"etc/load-policy.toml") else {
-        return false; // 未布策略件保持既有 dev 默认，零漂移。
+        return false;
     };
-    if len == 0 || len > berry_crypto::admit::POLICY_SRC_MAX as u64 {
-        return true; // 策略件在场但越界：保守锁死。
-    }
     let mut buf = [0u8; berry_crypto::admit::POLICY_SRC_MAX];
-    let n = len as usize;
-    if berry_vmo_read(H_ROOTFS, buf.as_mut_ptr(), off, n) != 0 {
-        return true;
+    let mut src: Option<&[u8]> = None;
+    if len > 0 && len <= berry_crypto::admit::POLICY_SRC_MAX as u64 {
+        let n = len as usize;
+        if berry_vmo_read(H_ROOTFS, buf.as_mut_ptr(), off, n) == 0 {
+            src = Some(&buf[..n]);
+        }
     }
-    match parse_policy(&buf[..n]) {
-        Ok(Policy::ProductLocked) => true,
-        Ok(_) => false,
-        Err(_) => true, // 在场坏档不降级为宽容档。
-    }
+    svcmgr::admission::policy_locked(len, src)
 }
 
 pub(super) fn replace(h: Handle) {
