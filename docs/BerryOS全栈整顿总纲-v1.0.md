@@ -138,3 +138,7 @@
 - 每轮：本地 `just check`（含 writable-globals/abi-check）→ PR → public-ci 三 job（ARM64/x86_64/supply-chain）+ host-tests 全绿 → 串行 squash 合入 main → 主线复核。
 - 磁盘纪律：任何产物（构建/日志/临时盘）完成或中断即清理；调试目录不留宿主。
 - 诚实边界：不声称未经证据的能力（实机功耗、厂商 VM 前台、公网发布、通用装载器）；实验盘/预览盘/产品盘三档身份不混。
+
+
+### WindowStateMigration public API 不变量封装（host contract）
+SDK 公开迁移状态的 `window_id`、`last_serial`、`state`、`content_rows` 已封装为私有字段，仅提供只读 accessor；`apply` 的窗口/序号单调合同保持不变。`tools/test-window-migration-invariants.py` 以 `berry.sdk-window-invariants.v1` 机检字段私有、accessor 完整和 8 个变异拒绝。范围是 SDK host/source contract；客机运行时隔离仍 NOT_PROVEN。

@@ -62,7 +62,9 @@ jobs:
           python3 -B tools/test-x86-static-gate.py
 
       - name: SDK 穿戴与无头投影基线（变异矩阵见 just test-host）
-        run: python3 -B tools/test-sdk-projection.py
+        run: |
+         python3 -B tools/test-sdk-projection.py
+         python3 -B tools/test-window-migration-invariants.py --self-test
 
       - name: 镜像来源记录回归测试
         run: |
