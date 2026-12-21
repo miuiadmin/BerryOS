@@ -11,10 +11,15 @@ use berry_svcctl::{
     ReloadDenyReason,
 };
 use berry_ui::{
-    desc::{ColProps, TextProps, TextStyle},
+    damage::{DamageSet, RectI},
+    desc::{ColProps, RectProps, TextProps, TextStyle},
+    diagnostic::LayoutDumpEntry,
     layout::CrossAlign,
-    sem::{A11yRegion, A11Y_LABEL_MAX, A11Y_REGION_LEN, A11Y_ROLE_DOCUMENT, A11Y_ROLE_TEXT},
-    NodeId, Props, TextBuf, Ui, ViewKind, ViewSpec,
+    sem::{
+        A11yRegion, A11Y_LABEL_MAX, A11Y_REGION_LEN, A11Y_ROLE_DOCUMENT, A11Y_ROLE_IMAGE,
+        A11Y_ROLE_TEXT,
+    },
+    NodeId, Props, TextBuf, Ui, UiError, ViewKind, ViewSpec,
 };
 use serde_json::{json, Value};
 use std::{fs, path::Path, path::PathBuf, process::Command};
@@ -133,7 +138,10 @@ fn capture(ui: &mut Ui<4>, rows: &[(NodeId, &[u8])], records: usize) -> Sample {
         assert!(row.chunks_exact(4).any(|p| p[..3] != [0; 3]));
     }
     let _ = ui.drain_damage();
+    (pixels, semantic_bytes(ui, records))
+}
 
+fn semantic_bytes(ui: &Ui<4>, records: usize) -> Vec<u8> {
     let mut scratch = vec![
         A11yRegion {
             node_id: 0,
@@ -155,7 +163,7 @@ fn capture(ui: &mut Ui<4>, rows: &[(NodeId, &[u8])], records: usize) -> Sample {
         ui.dump_a11y_snapshot(&mut scratch, &mut wire),
         Ok(wire.len())
     );
-    (pixels, wire)
+    wire
 }
 
 fn stable(dir: &Path, first: u64, gold: &str, code: i32, flags: &[&str]) {
@@ -323,18 +331,14 @@ fn narrow_application_contract_is_checked_before_commit() {
     );
 }
 
-#[test]
-fn two_retained_text_rows_commit_together_and_match_whole_tree() {
-    let root = std::env::temp_dir().join(format!("berry-bui-tree-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
-    let temp = Temp(root);
-    let dir = &temp.0;
+fn write_tree_golds(dir: &Path) {
     // Literal expectations, not derived from the source, UI, P0 or CLI output.
     for (file, top, w1, bottom, w2) in [
         ("a.json", "Off", 24, "Low", 24),
         ("b.json", "On", 16, "Low", 24),
         ("c.json", "On", 16, "High", 32),
         ("d.json", "Idle", 32, "Mid", 24),
+        ("e.json", "Busy", 32, "Max", 24),
     ] {
         let gold = json!({"v":1,"t":"semantic_tree","schema":"berry.semantic-tree.v1",
         "source":"offline-file","mode":"whole-tree","roots":[1],"missing_parents":[],
@@ -348,9 +352,16 @@ fn two_retained_text_rows_commit_together_and_match_whole_tree() {
         ]});
         fs::write(dir.join(file), serde_json::to_vec(&gold).unwrap()).unwrap();
     }
-    let (mut active, mut staging) = ([0; 128], [0; 128]);
-    let mut session = BuiReloadSession::new_empty(&mut active, &mut staging);
-    let mut ui = Ui::<4>::new(256, 32);
+}
+
+struct Panel {
+    ui: Box<Ui<4>>,
+    panel: NodeId,
+    nodes: [NodeId; 2],
+}
+
+fn text_panel() -> Panel {
+    let mut ui = Box::new(Ui::<4>::new(256, 32));
     let root = ui.root();
     let panel = ui
         .add(
@@ -369,6 +380,19 @@ fn two_retained_text_rows_commit_together_and_match_whole_tree() {
         .unwrap();
     ui.set_a11y(panel, A11Y_ROLE_DOCUMENT, b"Panel").unwrap();
     let nodes = [add_text(&mut ui, panel, 2), add_text(&mut ui, panel, 3)];
+    Panel { ui, panel, nodes }
+}
+
+#[test]
+fn two_retained_text_rows_commit_together_and_match_whole_tree() {
+    let root = std::env::temp_dir().join(format!("berry-bui-tree-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let temp = Temp(root);
+    let dir = &temp.0;
+    write_tree_golds(dir);
+    let (mut active, mut staging) = ([0; 128], [0; 128]);
+    let mut session = BuiReloadSession::new_empty(&mut active, &mut staging);
+    let Panel { mut ui, nodes, .. } = text_panel();
     let compile = |top: &str, bottom: &str| {
         pack(
             dir,
@@ -433,4 +457,259 @@ fn two_retained_text_rows_commit_together_and_match_whole_tree() {
         );
     }
     assert!(!dir.join("unused").exists());
+}
+
+// 只测同步宿主调用方；BuiReloadSession 只管字节与代数，不替应用回滚 UI。
+mod transaction {
+    use super::*;
+
+    const OLD: &[u8] = b"BUI1\x01\0\x02\0\x04\x04\0Idle\x04\x03\0Mid";
+    const NEXT: &[u8] = b"BUI1\x01\0\x02\0\x04\x04\0Busy\x04\x03\0Max";
+
+    fn initial(session: &mut BuiReloadSession<'_>) -> Panel {
+        let mut live = text_panel();
+        update(session, &mut live.ui, live.nodes, 0, OLD, true).unwrap();
+        live
+    }
+
+    // 真实错型：替换槽时同时更换句柄，避免把“错型”误测成“过期句柄”。
+    fn replace_bottom(panel: &mut Panel) {
+        panel.ui.remove(panel.nodes[1]).unwrap();
+        let rect = panel
+            .ui
+            .add(
+                panel.panel,
+                ViewSpec {
+                    kind: ViewKind::Rect,
+                    key: 3,
+                    props: Props::Rect(RectProps {
+                        bg: Color {
+                            r: 40,
+                            g: 80,
+                            b: 160,
+                        },
+                        w: Some(24),
+                        h: Some(16),
+                        radius: 0,
+                    }),
+                },
+            )
+            .unwrap();
+        panel.ui.set_a11y(rect, A11Y_ROLE_IMAGE, b"Box").unwrap();
+        panel.nodes[1] = rect;
+    }
+
+    #[derive(Default)]
+    struct Trace {
+        checked: Vec<NodeId>,
+        writes: Vec<Result<(), UiError>>,
+        swaps: usize,
+    }
+
+    fn submit(
+        session: &mut BuiReloadSession<'_>,
+        live: &mut Panel,
+        expected: u64,
+        bytes: &[u8],
+        build: impl FnOnce() -> Panel,
+        trace: &mut Trace,
+    ) -> Result<BuiApplyReceipt, BuiReloadError> {
+        let context = BuiReloadContext {
+            build: BuildType::UserDebug,
+            debuggable: true,
+            trusted: true,
+            permission_granted: true,
+        };
+        let identical = session.snapshot().bytes == bytes;
+        let mut staged = None;
+        let receipt = session.apply(context, expected, bytes, |blob| {
+            let Some(values) = labels::<2>(blob) else {
+                return false;
+            };
+            // 校验全部活目标后才允许首笔写；重复帧仍须经过会话授权、代数及应用预检。
+            for id in live.nodes {
+                trace.checked.push(id);
+                if live.ui.kind_of(id) != Ok(ViewKind::Text) {
+                    return false;
+                }
+            }
+            if identical {
+                return true;
+            }
+            // 错误只丢弃候选，绝不在原树上重放描述（重建会改变原句柄代数）。
+            let mut next = build();
+            for (id, label) in next.nodes.into_iter().zip(values) {
+                let result = next
+                    .ui
+                    .set_text(id, label.as_bytes())
+                    .and_then(|()| next.ui.set_a11y(id, A11Y_ROLE_TEXT, label.as_bytes()));
+                trace.writes.push(result);
+                if result.is_err() || next.ui.text_content(id) != Some(label.as_bytes()) {
+                    return false;
+                }
+            }
+            staged = Some(next);
+            true
+        })?;
+        // apply 在回调后仍可能失败；只有成功换代才一次交换树和句柄，无二次写入。
+        if let (true, Some(mut next)) = (receipt.changed, staged) {
+            std::mem::swap(live, &mut next);
+            trace.swaps += 1;
+        }
+        Ok(receipt)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Snapshot {
+        generation: u64,
+        bytes: Vec<u8>,
+        nodes: [NodeId; 2],
+        kinds: [ViewKind; 2],
+        text: [Option<Vec<u8>>; 2],
+        layout: [LayoutDumpEntry; 4],
+        damage: DamageSet,
+        desc: Vec<u8>,
+        tree: Vec<u8>,
+    }
+
+    // 必须在下一次布局、标脏或 drain 前调用。读的是整个 DamageSet，含 adds 与 full。
+    fn snapshot(session: &BuiReloadSession<'_>, live: &Panel) -> Snapshot {
+        let ui = &live.ui;
+        let mut layout = [LayoutDumpEntry {
+            id: live.panel,
+            parent: None,
+            first_child: None,
+            next_sibling: None,
+            kind: ViewKind::Root,
+            key: 0,
+            depth: 0,
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            bounds: RectI::new(0, 0, 0, 0),
+            measured_w: 0,
+            measured_h: 0,
+            layout_dirty: false,
+            paint_dirty: false,
+        }; 4];
+        assert_eq!(ui.dump_layout(&mut layout), Ok(4));
+        let mut desc = vec![0; 1024];
+        let used = ui.encode_desc(&mut desc).unwrap();
+        desc.truncate(used);
+        let current = session.snapshot();
+        Snapshot {
+            generation: current.generation,
+            bytes: current.bytes.to_vec(),
+            nodes: live.nodes,
+            kinds: live.nodes.map(|id| ui.kind_of(id).unwrap()),
+            text: live.nodes.map(|id| ui.text_content(id).map(<[u8]>::to_vec)),
+            layout,
+            damage: *ui.damage(),
+            desc,
+            tree: semantic_bytes(ui, 3),
+        }
+    }
+
+    #[test]
+    fn reject_mid_transaction() {
+        let (mut a, mut b) = ([0; 128], [0; 128]);
+        let mut session = BuiReloadSession::new_empty(&mut a, &mut b);
+        let mut live = initial(&mut session);
+        replace_bottom(&mut live);
+        let rows: [(NodeId, &[u8]); 2] = [(live.nodes[0], b"Idle"), (live.nodes[1], b"")];
+        let old_frame = capture(&mut live.ui, &rows, 3);
+        assert!(live.ui.damage().is_empty());
+        // 留一块待提交的小脏区，既能抓额外标脏，也能抓偷偷清空脏区。
+        live.ui.invalidate_rect(RectI::new(9, 2, 3, 4));
+        let before = snapshot(&session, &live);
+        assert_eq!(before.generation, 1);
+        assert_eq!(before.bytes, OLD);
+        assert_eq!(before.kinds, [ViewKind::Text, ViewKind::Rect]);
+        assert_eq!(before.text, [Some(b"Idle".to_vec()), None]);
+        assert_eq!(before.damage.count, 1);
+        let mut trace = Trace::default();
+        assert_eq!(
+            submit(&mut session, &mut live, 1, NEXT, text_panel, &mut trace),
+            Err(BuiReloadError::AppRejected)
+        );
+        assert_eq!(trace.checked, before.nodes);
+        assert!(trace.writes.is_empty());
+        assert_eq!(trace.swaps, 0);
+        assert_eq!(snapshot(&session, &live), before);
+        assert!(capture(&mut live.ui, &rows, 3) == old_frame);
+        assert!(live.ui.damage().is_empty());
+    }
+
+    #[test]
+    fn commit_and_idempotent() {
+        let root = std::env::temp_dir().join(format!("berry-bui-txn-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let temp = Temp(root);
+        let dir = &temp.0;
+        write_tree_golds(dir);
+        let (mut a, mut b) = ([0; 128], [0; 128]);
+        let mut session = BuiReloadSession::new_empty(&mut a, &mut b);
+        let mut live = initial(&mut session);
+        let old_rows: [(NodeId, &[u8]); 2] = [(live.nodes[0], b"Idle"), (live.nodes[1], b"Mid")];
+        let old = pair(dir, &mut live.ui, &old_rows, 1, "d.json");
+        let before = snapshot(&session, &live);
+        let mut trace = Trace::default();
+
+        // 活树两行预检通过，但新模板第二槽错型。首笔已写入候选，第二笔真报 NodeBad。
+        let faulty = || {
+            let mut next = text_panel();
+            replace_bottom(&mut next);
+            next
+        };
+        assert_eq!(
+            submit(&mut session, &mut live, 1, NEXT, faulty, &mut trace),
+            Err(BuiReloadError::AppRejected)
+        );
+        assert_eq!(trace.writes, [Ok(()), Err(UiError::NodeBad)]);
+        assert_eq!(trace.swaps, 0);
+        assert_eq!(snapshot(&session, &live), before);
+        assert!(pair(dir, &mut live.ui, &old_rows, 3, "d.json") == old);
+        stable(dir, 3, "e.json", 7, WHOLE);
+
+        // 同一代同一字节重试，两个像素行和整树金样必须一起切换。
+        let mut trace = Trace::default();
+        let committed = submit(&mut session, &mut live, 1, NEXT, text_panel, &mut trace).unwrap();
+        assert!(committed.changed);
+        assert_eq!(committed.generation, before.generation + 1);
+        assert_eq!(trace.writes, [Ok(()), Ok(())]);
+        assert_eq!(trace.swaps, 1);
+        let rows: [(NodeId, &[u8]); 2] = [(live.nodes[0], b"Busy"), (live.nodes[1], b"Max")];
+        let new = pair(dir, &mut live.ui, &rows, 5, "e.json");
+        for (a, b) in old
+            .0
+            .chunks_exact(ROW_BYTES)
+            .zip(new.0.chunks_exact(ROW_BYTES))
+        {
+            assert!(a != b, "本次两行都应重绘");
+        }
+        stable(dir, 5, "d.json", 7, WHOLE);
+        let after = snapshot(&session, &live);
+        assert_eq!(after.generation, 2);
+        assert_eq!(after.bytes, NEXT);
+        assert_eq!(after.text, [Some(b"Busy".to_vec()), Some(b"Max".to_vec())]);
+        assert!(after.damage.is_empty());
+        // “重复”指当前期望代，旧期望代即使字节相同也应被拒，不能跳过会话门。
+        assert_eq!(
+            submit(&mut session, &mut live, 1, NEXT, text_panel, &mut trace),
+            Err(BuiReloadError::StaleGeneration {
+                expected: 1,
+                current: 2
+            })
+        );
+        assert_eq!(trace.checked, before.nodes);
+        let repeat = submit(&mut session, &mut live, 2, NEXT, text_panel, &mut trace).unwrap();
+        assert!(!repeat.changed);
+        assert_eq!(repeat.generation, committed.generation);
+        assert_eq!(trace.checked[2..], after.nodes);
+        assert_eq!(trace.writes.len(), 2);
+        assert_eq!(trace.swaps, 1);
+        assert_eq!(snapshot(&session, &live), after);
+        assert!(pair(dir, &mut live.ui, &rows, 7, "e.json") == new);
+    }
 }

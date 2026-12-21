@@ -140,3 +140,8 @@ jobs:
           # 不吞——日志里看得见。
           NEXTEST_RETRIES: '1'
         run: just test-host
+
+      - name: BUI 双节点候选事务宿主回执（变异矩阵见 just test-host）
+        env:
+          CARGO_TARGET_DIR: target/host-tests
+        run: python3 -B tools/test-bui-transaction.py

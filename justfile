@@ -901,6 +901,8 @@ test-host: check-contributor-links
     cargo nextest run --manifest-path user/bins/berry-launcher/Cargo.toml --lib --target {{host}}
     cargo nextest run --manifest-path user/bins/uu/Cargo.toml -p uubox-dispatch --target {{host}}
     cargo nextest run --manifest-path tools/berry/Cargo.toml --target {{host}}
+    # 方向 6：同一双节点事务测试在私有副本上逐项变异；编译失败不算检出。
+    python3 -B tools/test-bui-transaction.py --self-test
     cargo nextest run --manifest-path user/berry-ksproto/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path rootface/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/berry-softime/Cargo.toml --target {{host}}
