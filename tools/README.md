@@ -50,6 +50,16 @@ python3 -B tools/smoke-nonpriv-signed-app.py
 
 `python3 -B tools/test-watch-shell.py --strict`（默认同样严格）从 TOML、分配器、构建参数与派生清单核对两档，回执 `berry.watch-shell-contract.v2` 要求 `heap_budget_gap=false`。`--self-test` 覆盖装配、壳入口、电源及堆档漂移。`smoke-forms.py` 另对拍两份 cpio 内壳与对应 ELF 摘要，并以 `--self-test` 检验 WATCHENTER/WATCHEXIT 唯一性、完整行与顺序。穿戴档通过 `dynamic-heap-off` 关闭动态扩堆；`berry.forms.v2` 分层记录 `packaged=PASS_STATIC`、`cli_measured=PASS_HEAP_MARKERS_ONLY`、`cli_scope=heap_markers_only`、`gui_ready=NOT_PROVEN`、`off_wakeups=NOT_MEASURED`；无镜像 self-test 回执 `packaged=NOT_RUN`。GUI shell/GUI ready 与整机 POWER_OFF 60s telemetry 仍未测。OFF 0 Hz 只描述软件 vblank，不证明整机停轮询或续航。
 
+### Watch CPIO 包体合同（方向 1/4）
+
+```sh
+python3 -B tools/test-watch-cpio-package.py --self-test
+```
+
+`watch_cpio_package.py` 复用实际 CPIO catalog，对 Watch 包体做精确 name/type 合同：`bin/devmgr`、`bin/fsmgr`、`bin/vblk`、`bin/berry-verify`、`bin/berry-power`、`bin/berry-thermal`、`bin/bsh`、`bin/berryctl`、`bin/ps`、`bin/uubox` 必须是 regular 文件；`bin/berry-launcher`、三份 Noto fallback、任何 `app/*.bap` 及其前缀伪造名必须缺席；非核心命令 alias symlink 不能满足核心锚。回执 schema=`berry.watch-cpio.v1`，`scope=package-static`、`gui_ready=NOT_PROVEN`、`off_wakeups=NOT_MEASURED`。本门只证明实际包体成员名/类型，不证明 GUI ready、独立图形表壳、功耗或真机行为。
+
+`smoke-forms.py` 在真实 `rootfs-watch.cpio` catalog 读取后调用同一函数；无镜像 self-test 保持 `packaged=NOT_RUN`。`bsh` 仍是 CLI 入口，GUI/POWER 证据继续由独立分层门负责。
+
 ### 桌面装卸证据边界（#202）
 
 `python3 -B tools/test-desktop-boundary.py` 用合成日志调用冒烟判据，并对照 watch、服务器派生清单与总纲。无需镜像或 QEMU。`smoke-desktop-plug.py` 的 `berry.desktop-plug.v1` 仅验证 `gui=false` 下的客机协议模型：`assets=3` 表示三项模型资产，`mask=0x00`；`st=6` 是持引用拒收，不是失败回退。回执固定 `runtime_chain=false`、`assets_semantics=protocol-model-only`、`rollback=deferred`。清单往返与模型插拔均不证明 rootfs 在线变更、四个服务启停或资源回收。
