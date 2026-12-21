@@ -103,7 +103,7 @@ python3 -B tools/test-watch-cpio-package.py --self-test
 
 ### berry- 命名 inventory（check-berry-naming）
 
-`python3 -B tools/check-berry-naming.py --self-test && python3 -B tools/check-berry-naming.py` 只读扫描 git tracked 的 `tools/*/Cargo.toml`，分别盘点 `[package].name` 与 `[[bin]].name`，不把 Rust `[lib].name` 当包名。package 默认必须 `berry-`；当前 10 个历史独立工具包（elf2flat/elf2pe/mkcpio/mkimage/berryassemble/gensourceindex/mkapp/bctsrun/berry/mkfat）以结构化 legacy exception 记录，新增非 `berry-` 包直接失败。bin 单独按规范短 bin/POSIX 白名单与历史例外分类。回执为 `berry.naming.v1`，命名 inventory 不进行 rename、不证明运行时行为。
+`python3 -B tools/check-berry-naming.py --self-test && python3 -B tools/check-berry-naming.py` 只读扫描 git tracked 的 `tools/*/Cargo.toml`，分别盘点 `[package].name` 与 `[[bin]].name`，不把 Rust `[lib].name` 当包名。package 默认必须 `berry-`；当前 10 个历史独立工具包（elf2flat/elf2pe/mkcpio/mkimage/berryassemble/gensourceindex/mkapp/bctsrun/berry/mkfat）与 10 个历史 bin 以结构化 legacy exception 记录，**例外按精确 `(Cargo.toml 路径, 名称)` 绑定**：旧名出现在未登记路径、例外没有对应的 observed 行（陈旧）、新增非 `berry-` 包/命令均直接失败。`BIN_ALLOW` 是 user/drivers 的名称策略预留，不绑定 tools 路径，命中 0 不算陈旧；回执列 `configured/hits/misses`。回执为 `berry.naming.v1`（packages/bins 逐行 status、`legacy_exceptions` 逐条 observed/stale、`stale_exceptions`、counts），命名 inventory 不进行 rename、不证明运行时行为。
 
 
 `python3 -B tools/sdk_ledger.py --sync` 只重对齐 `berry_ui::sdk::*` 门面，保留全部 `berry_sdk::*` L4 条目；每个 UI/L4 条目都与源声明 `kind` 对拍，struct/enum/trait/fn/const 漂移直接报错，不能靠重写账本绕过。随后依次运行 `--check`、`sdk_facade_ledger.py --check` 与 `api1_manifest.py --check`。
