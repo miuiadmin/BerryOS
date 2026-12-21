@@ -854,6 +854,8 @@ test-host: check-contributor-links
     # 方向 11：组件 SDK_CURRENT/ABI_REVISION 以 berry-manifest 为单一事实源。
     python3 -B tools/check-sdk-current.py --self-test
     python3 -B tools/check-sdk-current.py
+    python3 -B tools/check-berry-naming.py --self-test
+    python3 -B tools/check-berry-naming.py
     python3 -B tools/check-version-sources.py --self-test
     python3 -B tools/check-version-sources.py
     python3 -B tools/test-x86-static-gate.py --self-test
