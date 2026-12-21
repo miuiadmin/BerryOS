@@ -19,6 +19,16 @@ python3 -B tools/test-x86-static-gate.py
 
 `x86_static_gate.py` 是不依赖 QEMU、字体、`runpy` 或子进程的纯字节门：严格核对 `BOOTX64.EFI`/`KERNEL.ELF`/`ROOTFS.CPI` 的 x86_64 机型、newc CPIO 的 NUL/尾零/TRAILER/重名、`.berryver` 与 `etc/version`，以及 `bin/mini`/`bin/echo`/`bin/upper` 的可执行 ELF。可选 manifest 固定对拍三组件、整盘与 build-record 的大小/sha256；`verify-x86-mini.py --manifest-only` 走同一静态适配器，默认 QEMU/像素证据路径不变。release.yml 在 x86-image 的 QEMU 前、tag attach 的 public-assets staging 后各直接执行 `--manifest-only`，只写 runner 临时目录和 step summary，不增加 16 件 public assets。回执 schema=`berry.x86-static-gate.v1`，固定 `runtime_boot=NOT_PROVEN`、`qemu_input=NOT_RUN`、`persistence=NOT_PROVEN`；该门只证明静态发布内容，不替代启动、输入或持久化实证。
 
+
+### Wire metadata/source equality（方向 7）
+
+```sh
+python3 -B tools/wire_ledger.py --selftest
+python3 -B tools/wire_ledger.py --check
+```
+
+`wire_ledger.py` 现在严格要求 `tools/wire_api.toml` 的 `[meta].protos` 是字符串数组，并按 `PROTO_SOURCES` 的声明顺序与集合逐字相等。当前为 7 项：`berry-guiproto`、`berry-fsproto`、`berry-appproto`、`berry-netdproto`、`berry-blkproto`、`berry-semproto`、`berry-svcctl`。`berry-semproto` 是 `user/berry-guiproto/src/tree_query.rs` 的逻辑协议源，不是新增 Cargo crate。缺失、空数组、重复、额外协议、错类型或乱序均拒绝；`--sync` 与 `--check` 共用该门。回执仍只证明 wire 台账与源码映射一致，不扩大为运行期协议行为证据。
+
 ### 句柄权限 duplicate/SAME 合同（方向 10）
 
 ```sh

@@ -2,12 +2,13 @@
 """L1 服务 Wire 协议冻结账本与防撞号守卫（API 1 L1 执法件）。
 
 单源真值表：`tools/wire_api.toml`。
-覆盖 L1 六个服务协议 crate 的全部 `pub const OP_*: u8 = ...` 操作码：
+覆盖 L1 七个协议源的全部 `pub const OP_*: u8 = ...` 操作码：
   - berry-guiproto（present/input/hdi/wm）
   - berry-fsproto
   - berry-appproto
   - berry-netdproto
   - berry-blkproto
+  - berry-semproto（berry-guiproto/src/tree_query.rs 逻辑协议源）
   - berry-svcctl（服务热替换 / 可插拔桌面控制面——十维 Wave 40 入账：op 号先占位
     防撞号防漂移，契约稳定级如实标 experimental，svcmgr/berryctl 消费方接线前不升档）
 
@@ -56,6 +57,19 @@ OP_CONST_RE = re.compile(
 )
 
 
+def validate_proto_metadata(meta: dict) -> None:
+    """校验 [meta].protos 与协议源码映射同源、同序、同集合。"""
+    expected = list(PROTO_SOURCES)
+    actual = meta.get("protos")
+    if not isinstance(actual, list) or any(not isinstance(item, str) for item in actual):
+        raise WireLedgerError("meta.protos 必须是字符串数组")
+    if actual != expected:
+        raise WireLedgerError(
+            "meta.protos 必须按 PROTO_SOURCES 保序完全相等: "
+            f"expected={expected!r} actual={actual!r}"
+        )
+
+
 class WireLedgerError(Exception):
     pass
 
@@ -98,6 +112,7 @@ def validate_ledger(data: dict) -> list[dict]:
         raise WireLedgerError(f"meta.format 必须为 1，实得 {meta.get('format')!r}")
     if meta.get("api_level") != 1:
         raise WireLedgerError(f"meta.api_level 必须为 1，实得 {meta.get('api_level')!r}")
+    validate_proto_metadata(meta)
 
     items = data.get("op")
     if not isinstance(items, list):
@@ -263,14 +278,54 @@ def selftest() -> int:
         # 登记新 proto 不应把本腿打红（Wave 40 入 berry-svcctl 时实抓）。
         assert not errs and cnt == 1 + len(PROTO_SOURCES), (cnt, errs)
 
-    # 2. 负例：源码 op 号冲突（同 crate 两个 OP 共用 0x67）
+    # 2. 负例：meta.protos 必须与 PROTO_SOURCES 同源、同序、同集合
+    base_meta = {
+        "format": 1,
+        "api_level": 1,
+        "stability_vocab": list(STABILITY_VOCAB),
+        "protos": list(PROTO_SOURCES),
+    }
+
+    def expect_meta_reject(meta: dict, label: str) -> None:
+        try:
+            validate_ledger({"meta": meta, "op": []})
+        except WireLedgerError:
+            return
+        raise AssertionError(f"metadata 变异未拒: {label}")
+
+    missing = dict(base_meta)
+    missing.pop("protos")
+    expect_meta_reject(missing, "missing")
+    expect_meta_reject({**base_meta, "protos": []}, "empty")
+    expect_meta_reject(
+        {**base_meta, "protos": [p for p in PROTO_SOURCES if p != "berry-semproto"]},
+        "missing berry-semproto",
+    )
+    expect_meta_reject(
+        {**base_meta, "protos": list(PROTO_SOURCES) + ["berry-ghostproto"]},
+        "extra",
+    )
+    expect_meta_reject({**base_meta, "protos": "berry-semproto"}, "wrong type")
+    reordered = list(PROTO_SOURCES)
+    reordered[0], reordered[1] = reordered[1], reordered[0]
+    expect_meta_reject({**base_meta, "protos": reordered}, "reordered")
+    duplicated = list(PROTO_SOURCES)
+    duplicated.insert(1, duplicated[0])
+    expect_meta_reject({**base_meta, "protos": duplicated}, "duplicate")
+
+    # 3. 负例：源码 op 号冲突（同 crate 两个 OP 共用 0x67）
     with tempfile.TemporaryDirectory(prefix="wire-ledger-dup.") as tmp:
         root = Path(tmp)
         make_tree(root, "pub const OP_SURFACE_MODE: u8 = 0x67;\npub const OP_WM_BACK: u8 = 0x67;\n")
         ledger = root / "tools/wire_api.toml"
         ledger.parent.mkdir(parents=True, exist_ok=True)
         ledger.write_text(
-            '[meta]\nformat = 1\napi_level = 1\n\n[[op]]\nproto = "berry-guiproto"\nname = "OP_SURFACE_MODE"\nop = 0x67\nstability = "frozen"\nsince = "api1"\n',
+            '[meta]\nformat = 1\napi_level = 1\n'
+            'stability_vocab = ["frozen", "stable", "experimental", "deprecated"]\n'
+            'protos = ["berry-guiproto", "berry-fsproto", "berry-appproto", '
+            '"berry-netdproto", "berry-blkproto", "berry-semproto", "berry-svcctl"]\n\n'
+            '[[op]]\nproto = "berry-guiproto"\nname = "OP_SURFACE_MODE"\nop = 0x67\n'
+            'stability = "frozen"\nsince = "api1"\n',
             encoding="utf-8",
         )
         _, errs = check_against_source(root, ledger)
@@ -328,7 +383,9 @@ def selftest() -> int:
         cnt, errs = check_against_source(root, ledger)
         assert not errs and cnt == len(PROTO_SOURCES), (cnt, errs)
 
-    print("wire_ledger selftest: 6 腿全绿（往返/号冲突/漏记/漂移/残留/cfg(test)隔离）")
+    print(
+        "wire_ledger selftest: 13 腿全绿（往返/元数据同源同序/号冲突/漏记/漂移/残留/cfg(test)隔离）"
+    )
     return 0
 
 
