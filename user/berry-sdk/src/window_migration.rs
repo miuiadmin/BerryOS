@@ -46,13 +46,22 @@ pub enum MigrationError {
 /// reusing any old node ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowStateMigration {
-    pub window_id: u16,
-    pub last_serial: Option<u32>,
-    pub state: WindowState,
-    pub content_rows: u32,
+    window_id: u16,
+    last_serial: Option<u32>,
+    state: WindowState,
+    content_rows: u32,
 }
 
 impl WindowStateMigration {
+    /// The window identity bound to this migration stream.
+    pub const fn window_id(&self) -> u16 { self.window_id }
+    /// The most recently accepted configure serial, if any.
+    pub const fn last_serial(&self) -> Option<u32> { self.last_serial }
+    /// A copy of the business state carried across projections.
+    pub const fn state(&self) -> WindowState { self.state }
+    /// The immutable row count used for scroll clamping.
+    pub const fn content_rows(&self) -> u32 { self.content_rows }
+
     pub const fn new(window_id: u16, state: WindowState, content_rows: u32) -> Self {
         Self { window_id, last_serial: None, state, content_rows }
     }
@@ -151,7 +160,7 @@ mod tests {
             let mut m = WindowStateMigration::new(5, state(), 200);
             let p = m.apply(serial, cfg(5, serial, w, 1200), display()).unwrap();
             assert_eq!((p.size_class, p.columns), (class, cols));
-            assert_eq!((m.state.selected_key, m.state.focus_key, m.state.filter_key, m.state.pager_page),
+            assert_eq!((m.state().selected_key, m.state().focus_key, m.state().filter_key, m.state().pager_page),
                 (Some(7), Some(9), Some(11), 3));
         }
     }
@@ -163,7 +172,7 @@ mod tests {
         let b = m.apply(2, cfg(1, 2, 900, 599), display()).unwrap();
         let c = m.apply(3, cfg(1, 3, 599, 900), display()).unwrap();
         assert!(!a.orientation_landscape && b.orientation_landscape && !c.orientation_landscape);
-        assert_eq!(m.state, state());
+        assert_eq!(m.state(), state());
     }
 
     #[test]
@@ -182,7 +191,7 @@ mod tests {
         let mut m = WindowStateMigration::new(1, state(), 5);
         let p = m.apply(1, cfg(1, 1, 840, 240), display()).unwrap();
         assert_eq!(p.scroll_anchor, 3); // 5 rows - 2 visible rows
-        assert_eq!(m.state.scroll_anchor, 99);
+        assert_eq!(m.state().scroll_anchor, 99);
         assert_eq!(p.pager_page, 3);
     }
 
@@ -191,6 +200,6 @@ mod tests {
         let mut m = WindowStateMigration::new(1, state(), 20);
         let p = m.apply(1, cfg(1, 1, 600, 900), display()).unwrap();
         assert_eq!(p.size_class, SizeClass::Medium);
-        assert_eq!(m.state.selected_key, Some(7));
+        assert_eq!(m.state().selected_key, Some(7));
     }
 }

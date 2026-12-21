@@ -26,3 +26,5 @@ BerryOS 官方应用开发套件（L4 门面层）：将 `crt0` 锚点、安全�
 投影可按可见行数钳制滚动位置，但不回写业务滚动锚；选中项、焦点、过滤键和分页身份都随状态保留，不复用旧节点 ID。
 
 从仓根运行 `python3 -B tools/test-sdk-projection.py --self-test`，在临时 SDK 副本中执行 `window_metrics_migration` 编码→解析→投影测试及源码变异。只验证宿主投影，不证明图形壳启动、运行期重排、熄屏唤醒、功耗或真机支持。
+
+`WindowStateMigration` 的 `window_id`、`last_serial`、`state`、`content_rows` 是迁移不变量字段，保持私有；调用方只能通过同名只读 accessor 观察，不能重置序号、改换窗口或修改行数来绕过 `apply` 的窗口/重放/顺序校验。宿主源码合同由 `tools/test-window-migration-invariants.py --self-test` 检查，回执 `berry.sdk-window-invariants.v1`；该合同不证明客机运行时隔离。

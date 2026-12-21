@@ -56,8 +56,8 @@ fn watch_preserves_identity_across_widths() {
         assert_eq!((p.visible_rows, p.scroll_anchor), (rows, anchor));
         assert_eq!(p.pager_page, state().pager_page);
         assert_eq!(p.orientation_landscape, w > h);
-        assert_eq!(m.state, state());
-        assert_eq!(m.last_serial, Some(serial));
+        assert_eq!(m.state(), state());
+        assert_eq!(m.last_serial(), Some(serial));
     }
 }
 
@@ -74,7 +74,7 @@ fn headless_wire_frame_never_consumes_a_window_serial() {
         );
         assert_eq!(m, before);
         roundtrip_pair(&mut m, serial, cfg, display(4, 256)).unwrap();
-        assert_eq!(m.last_serial, Some(serial));
+        assert_eq!(m.last_serial(), Some(serial));
     }
 }
 
@@ -92,7 +92,7 @@ fn graphical_shells_follow_logical_width() {
         ] {
             let p = roundtrip_pair(&mut m, width, configure(width, 900), display(shell, 512)).unwrap();
             assert_eq!((p.size_class, p.columns), (class, cols));
-            assert_eq!(m.state, state());
+            assert_eq!(m.state(), state());
         }
     }
 }
@@ -129,8 +129,8 @@ fn strict_codec_pair_preserves_identity_through_portrait_wide_portrait() {
     let b = roundtrip_pair(&mut m, 2, configure(840, 599), display(2, 512)).unwrap();
     let c = roundtrip_pair(&mut m, 3, configure(599, 900), display(2, 256)).unwrap();
     assert!(!a.orientation_landscape && b.orientation_landscape && !c.orientation_landscape);
-    assert_eq!(m.state, state(), "projection cannot mutate application identity");
-    assert_eq!(m.last_serial, Some(3));
+    assert_eq!(m.state(), state(), "projection cannot mutate application identity");
+    assert_eq!(m.last_serial(), Some(3));
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn migration_clamps_scroll_without_feeding_legacy_grid_or_node_ids() {
     let p = roundtrip_pair(&mut m, 1, configure(840, 240), display(2, 256)).unwrap();
     assert_eq!(p.scroll_anchor, 3);
     assert_eq!(p.pager_page, 4);
-    assert_eq!(m.state, state());
+    assert_eq!(m.state(), state());
     // The adapter exposes projection only; launcher grid columns/NodeIds are not inputs.
     assert_eq!(p.columns, 6);
 }
