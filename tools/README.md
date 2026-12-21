@@ -9,8 +9,15 @@ python3 -B tools/check-version-sources.py
 
 `check-version-sources.py` 严格对拍根 `Cargo.toml`、独立用户工作区 `user/Cargo.toml` 与打包 uname 快照 `user/berry-libc/uname-release.txt`。三者必须是同一严格 SemVer（包括 `0.x.y-beta.N`）；缺文件、非法版本、注释伪造或任一漂移均拒绝。回执 schema=`berry.version-sources.v1`，`match=true`；image、x86-image 与 tag attach 均直接复跑该门并把 JSON 写入 runner 临时目录/step summary；`image_runtime=NOT_PROVEN` 固定保留——本门只证明源文件一致，不证明已构建镜像或运行态版本。
 
+### SDK 组件版本单源一致性（方向 11）
 
-### x86 shell 静态发布门（方向 12）
+```sh
+python3 -B tools/check-sdk-current.py --self-test
+python3 -B tools/check-sdk-current.py
+```
+
+`berry-manifest` 是 `SDK_CURRENT` 与 `ABI_REVISION_V1` 的唯一事实源；`tools/mkapp.py` 与 Rust `tools/mkapp/src/lib.rs` 只允许镜像同值。回执 schema=`berry.sdk-current.v1`，当前 `SDK_CURRENT=0.1.0`、`ABI_REVISION_V1=1`；本门只证明源码常量与镜像一致，不证明构建镜像或运行态版本。
+
 
 ```sh
 python3 -B tools/test-x86-static-gate.py --self-test
