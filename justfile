@@ -2691,16 +2691,17 @@ test-host: check-contributor-links
     python3 tools/sched_v2_sim.py --selftest
     # W1 接线（tools 弱面扫描件）：sdk/design 两本 ledger 门禁自检——
     # CI smoke 消费位（ci.yml sdk/design ledger 步）此前零自检：门禁
-    # 自身坏 = 静默劣化（a-3 U4 纪律同款）。sdk_ledger 6 腿（facade
-    # 提取三形/validate 拒面族 12 变异/双向对账 missing·stale/matrix
-    # 黄金形/doc 往返漂移红）；design_ledger 7 腿（WCAG 数学锚 21:1
+    # 自身坏 = 静默劣化（a-3 U4 纪律同款）。sdk_ledger 10 腿（facade
+    # 提取三形/validate 拒面族/双向对账 missing·stale/matrix
+    # 黄金形/doc 往返漂移红/L4 retention/UI+L4 source-kind）；design_ledger 7 腿（WCAG 数学锚 21:1
     # 极值与 448/451 门槛夹逼/parse_color 拒梯/enum 提取/36 对全谱
     # matrix/validate 全链拒面 9 变异含 rogue widgets.rs 硬编码色与
     # cfg(test) 豁免/doc 往返）。改两件门禁逻辑或 design_tokens/
     # sdk_api 词表必跑。
+    python3 tools/sdk_ledger.py --sync
     python3 tools/sdk_ledger.py --check
     python3 tools/sdk_ledger.py --selftest
-    # L4 门面第二面（sdk_facade_ledger 3 腿：提取形/恰等对账/拒面族）——
+    # L4 门面第二面（sdk_facade_ledger 4 腿：提取形/恰等对账/模块与 kind 漂移/拒面族）——
     # berry_sdk::* 与 berry-ui 面共用 sdk_api.toml，各自独立双向对账。
     python3 tools/sdk_facade_ledger.py --check
     python3 tools/sdk_facade_ledger.py --selftest

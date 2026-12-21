@@ -32,6 +32,8 @@ except ImportError:
     sys.exit(1)
 from pathlib import Path
 
+from sdk_kind import direct_kind, source_kind as infer_source_kind
+
 ROOT = Path(__file__).resolve().parents[1]
 LEDGER = ROOT / "tools/sdk_api.toml"
 SDK = ROOT / "user/berry-ui/src/sdk.rs"
@@ -180,7 +182,7 @@ def selftest() -> int:
             lines.append(f'since = "{entry["since"]}"')
             lines.append(f'channel = "{entry["channel"]}"')
             lines.append(f'capability = "{entry["capability"]}"')
-            lines.append('owner = "berry-ui"')
+            lines.append(f'owner = "{entry["owner"]}"')
             lines.append(f'stability = "{entry["stability"]}"')
             lines.append(f'spec = "{entry["spec"]}"')
             lines.append("breaking = []")
@@ -353,6 +355,13 @@ def selftest() -> int:
         (tmp_path / spec_rel).write_text("spec\n", encoding="utf-8")
         (tmp_path / mod.DEFAULT_SPEC).write_text("core\n", encoding="utf-8")
         (tmp_path / mod.SPEC_BY_MODULE["shell"]).write_text("shell\n", encoding="utf-8")
+        (tmp_path / "user" / "berry-sdk" / "src").mkdir(parents=True)
+        (tmp_path / "user" / "berry-sdk" / "README.md").write_text("sdk\n", encoding="utf-8")
+        sdk_src = tmp_path / "user" / "berry-sdk" / "src"
+        (sdk_src / "app.rs").write_text(
+            "pub struct AppContext;\npub const CRT0_ANCHOR: u8 = 0;\n", encoding="utf-8")
+        (sdk_src / "storage.rs").write_text("pub struct Storage;\n", encoding="utf-8")
+        (sdk_src / "metrics.rs").write_text("pub struct WindowMetrics;\n", encoding="utf-8")
         src = tmp_path / "src"
         src.mkdir()
         (src / "lib.rs").write_text("pub const fn vp(v: u32) -> u32 { v }\n", encoding="utf-8")
@@ -364,11 +373,25 @@ def selftest() -> int:
         (src / "pattern.rs").write_text("pub struct NavItem { pub icon: u16 }\n", encoding="utf-8")
         ledger = tmp_path / "sdk_api.toml"
         keep = dict(items[1], id="berry_ui::sdk::Bar", module="shell", stability="experimental")
+        l4_items = [
+            {"id": "berry_sdk::AppContext", "kind": "type", "module": "app",
+             "since": "api1", "channel": "in-tree", "capability": "none",
+             "owner": "berry-sdk", "stability": "experimental",
+             "spec": "user/berry-sdk/README.md", "breaking": []},
+            {"id": "berry_sdk::Storage", "kind": "type", "module": "storage",
+             "since": "api1", "channel": "in-tree", "capability": "none",
+             "owner": "berry-sdk", "stability": "experimental",
+             "spec": "user/berry-sdk/README.md", "breaking": []},
+            {"id": "berry_sdk::WindowMetrics", "kind": "type", "module": "metrics",
+             "since": "api1", "channel": "in-tree", "capability": "none",
+             "owner": "berry-sdk", "stability": "experimental",
+             "spec": "user/berry-sdk/README.md", "breaking": []},
+        ]
         # 同名而来源模块变了：TOP 在旧账里记在 theme 名下（地基线的同名物），对齐后改挂 shell。
         stale_top = dict(items[0], id="berry_ui::sdk::TOP", kind="const", module="theme", since="F4")
         ghost = dict(items[0], id="berry_ui::sdk::Ghost")
         ledger.write_text(
-            item_toml([keep, stale_top, ghost]).replace(
+            item_toml([keep, stale_top, ghost] + l4_items).replace(
                 'stability_vocab = ["stable", "deprecated"]',
                 'stability_vocab = ["experimental", "stable", "deprecated"]'),
             encoding="utf-8",
@@ -389,7 +412,10 @@ def selftest() -> int:
             added, rebound, dropped = mod.sync()
             assert (added, rebound, dropped) == (4, 1, 1), (added, rebound, dropped)
             synced = mod.validate(mod.load())
+            mod.compare_source_kinds(synced)
             by_id = {item["id"]: item for item in synced}
+            retained_l4 = {item_id for item_id in by_id if item_id.startswith("berry_sdk::")}
+            assert retained_l4 == {item["id"] for item in l4_items}, retained_l4
             assert by_id["berry_ui::sdk::Bar"]["stability"] == "experimental", "已有条目的字段原样保留"
             assert by_id["berry_ui::sdk::Bar"]["since"] == "F2"
             new = by_id["berry_ui::sdk::TOP"]
@@ -401,6 +427,19 @@ def selftest() -> int:
             assert by_id["berry_ui::sdk::vp"]["module"] == "crate"
             assert by_id["berry_ui::sdk::vp"]["spec"] == mod.DEFAULT_SPEC
             mod.compare_facade(synced)
+            # UI kind drift must fail even when names/modules still match.
+            shell_path = src / "shell.rs"
+            shell_text = shell_path.read_text(encoding="utf-8")
+            shell_path.write_text(shell_text.replace("pub struct Bar;", "pub fn Bar() {}"), encoding="utf-8")
+            try:
+                mod.compare_source_kinds(synced)
+            except mod.LedgerError as error:
+                assert "kind drifted" in str(error)
+            else:
+                raise AssertionError("UI kind drift must reject")
+            finally:
+                shell_path.write_text(shell_text, encoding="utf-8")
+            mod.compare_source_kinds(synced)
             # 幂等：再对齐一次零增零改零减；写回的文件自身能被再次读出。
             assert mod.sync() == (0, 0, 0)
             mod.compare_facade(mod.validate(mod.load()))
@@ -419,8 +458,8 @@ def selftest() -> int:
             mod.ROOT = real_root
 
     print(
-        "sdk_ledger selftest: 7 腿全绿"
-        "（exported_name 三形/facade 提取/validate 拒面族/双向对账/matrix 黄金形/doc 往返/sync 对齐）"
+        "sdk_ledger selftest: 10 腿全绿"
+        "（exported_name 三形/facade 提取/validate 拒面族/双向对账/matrix 黄金形/doc 往返/sync 对齐/L4 retention/UI kind drift/source-kind）"
     )
     return 0
 
@@ -602,13 +641,7 @@ def facade_origin() -> list[tuple[str, str]]:
 
 
 def _kind_in(source: str, name: str) -> str | None:
-    if re.search(rf"^\s*pub\s+const\s+{re.escape(name)}\b", source, re.M):
-        return "const"
-    if re.search(rf"^\s*pub\s+(?:const\s+)?fn\s+{re.escape(name)}\b", source, re.M):
-        return "fn"
-    if re.search(rf"^\s*pub\s+(?:struct|enum|type|trait)\s+{re.escape(name)}\b", source, re.M):
-        return "type"
-    return None
+    return direct_kind(source, name)
 
 
 def _read(module: str) -> str:
@@ -661,6 +694,39 @@ def source_kind(name: str, module: str) -> str:
     raise LedgerError(f"cannot infer the kind of berry_ui::sdk::{name} (module {module})")
 
 
+def sdk_source_kind(name: str, module: str) -> str:
+    """Infer the L4 berry-sdk face kind from its source workspace."""
+    try:
+        return infer_source_kind(ROOT / "user" / "berry-sdk" / "src", name, module)
+    except ValueError as error:
+        raise LedgerError(str(error)) from error
+
+
+def compare_source_kinds(items: list[dict], *, skip_stale_ui: bool = False) -> None:
+    """Reject ledger kind drift against the current UI and L4 source faces.
+
+    During --sync, stale UI entries are intentionally dropped and therefore are
+    skipped here; all retained L4 entries are always checked.
+    """
+    ui_names = set(public_facade_names())
+    for item in items:
+        item_id = item["id"]
+        if item_id.startswith(UI_PREFIX):
+            name = item_id.removeprefix(UI_PREFIX)
+            if skip_stale_ui and name not in ui_names:
+                continue
+            expected = source_kind(name, item["module"])
+        elif item_id.startswith(SDK_PREFIX):
+            name = item_id.removeprefix(SDK_PREFIX)
+            expected = sdk_source_kind(name, item["module"])
+        else:
+            continue
+        if item["kind"] != expected:
+            raise LedgerError(
+                f"{item_id}: kind drifted (ledger={item['kind']!r}, source={expected!r})"
+            )
+
+
 def _toml_str(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -706,8 +772,15 @@ def sync() -> tuple[int, int, int]:
     if not isinstance(meta, dict):
         raise LedgerError("missing [meta]")
     items = validate(data)
+    compare_source_kinds(items, skip_stale_ui=True)
     existing = {item["id"]: item for item in items}
-    aligned: list[dict] = []
+    # Non-UI faces are independent ledgers.  They remain byte-for-byte
+    # semantically intact; --sync only realigns the berry_ui facade.
+    aligned: list[dict] = [
+        item for item in items if not item["id"].startswith(UI_PREFIX)
+    ]
+    for item in aligned:
+        existing.pop(item["id"], None)
     added = rebound = 0
     for name, module in facade_origin():
         item_id = f"berry_ui::sdk::{name}"
@@ -733,7 +806,8 @@ def sync() -> tuple[int, int, int]:
         })
         added += 1
     dropped = len(existing)
-    LEDGER.write_text(toml_text(meta, aligned), encoding="utf-8")
+    if added or rebound or dropped:
+        LEDGER.write_text(toml_text(meta, aligned), encoding="utf-8")
     return added, rebound, dropped
 
 
@@ -795,6 +869,7 @@ def main() -> int:
     data = load()
     items = validate(data)
     compare_facade(items)
+    compare_source_kinds(items)
     ui_items = [item for item in items if item["id"].startswith(UI_PREFIX)]
     sdk_items = [item for item in items if item["id"].startswith(SDK_PREFIX)]
     if args.write:
