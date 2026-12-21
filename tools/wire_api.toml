@@ -6,7 +6,7 @@
 format = 1
 api_level = 1
 stability_vocab = ["frozen", "stable", "experimental", "deprecated"]
-protos = ["berry-guiproto", "berry-fsproto", "berry-appproto", "berry-netdproto", "berry-blkproto", "berry-svcctl"]
+protos = ["berry-guiproto", "berry-fsproto", "berry-appproto", "berry-netdproto", "berry-blkproto", "berry-semproto", "berry-svcctl"]
 
 [[op]]
 proto = "berry-appproto"

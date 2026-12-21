@@ -122,6 +122,7 @@
   UI 与 L4 条目均和源声明 kind 对拍，struct/enum/trait/fn/const 漂移拒绝，
   不能通过更新账本绕过；宿主自检分别覆盖 L4 retention、UI kind drift 与 L4
   kind drift。全程不升 stable、不改 API 行为。
+- **Wire 元数据同源门**：`tools/wire_api.toml` 的 `[meta].protos` 与 `wire_ledger.py` 的 `PROTO_SOURCES` 现在按顺序、集合严格相等，`berry-semproto` 明确登记为 `user/berry-guiproto/src/tree_query.rs` 的逻辑协议源（不新增 Cargo crate）。`wire_ledger --selftest` 新增缺失/空/重复/额外/错类型/乱序等 metadata 负例，当前 13 腿全绿；不改变 84 个 op 或稳定性档，不把台账一致扩大为运行期协议行为证明。
 - **api1 稳定性分布机检化**：api1-manifest.json summary 增
   stable/experimental/frozen/deprecated 四计数（现 106/95/0/0=201 项），
   「冻结面为空」从 grep 事实变成对账输出；selftest 第 7 腿钉分布重算。
