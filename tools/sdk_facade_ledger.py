@@ -33,9 +33,12 @@ except ImportError:
     sys.exit(1)
 from pathlib import Path
 
+from sdk_kind import source_kind as infer_source_kind
+
 ROOT = Path(__file__).resolve().parents[1]
 LEDGER = ROOT / "tools/sdk_api.toml"
 SDK_CRATE = ROOT / "user/berry-sdk/src/lib.rs"
+SDK_SRC_DIR = ROOT / "user/berry-sdk/src"
 SPEC = "user/berry-sdk/README.md"
 
 PREFIX = "berry_sdk::"
@@ -118,13 +121,24 @@ def validate(items: list[dict]) -> None:
             raise FacadeError(f"{item_id}: kind must be fn/type/const")
 
 
+def source_kind(name: str, module: str) -> str:
+    try:
+        return infer_source_kind(SDK_SRC_DIR, name, module)
+    except ValueError as error:
+        raise FacadeError(str(error)) from error
+
+
 def compare(items: list[dict]) -> None:
-    ledger = {item["id"].removeprefix(PREFIX): item["module"] for item in items}
+    ledger = {item["id"].removeprefix(PREFIX): item for item in items}
     source = dict(facade_names())
     missing = sorted(set(source) - set(ledger))
     stale = sorted(set(ledger) - set(source))
     drifted = sorted(name for name in set(source) & set(ledger)
-                     if ledger[name] != source[name])
+                     if ledger[name]["module"] != source[name])
+    kind_drifted = sorted(
+        name for name in set(source) & set(ledger)
+        if ledger[name]["kind"] != source_kind(name, source[name])
+    )
     details = []
     if missing:
         details.append("missing from ledger: " + ", ".join(missing))
@@ -132,6 +146,8 @@ def compare(items: list[dict]) -> None:
         details.append("absent from berry-sdk facade: " + ", ".join(stale))
     if drifted:
         details.append("module drifted: " + ", ".join(drifted))
+    if kind_drifted:
+        details.append("kind drifted: " + ", ".join(kind_drifted))
     if details:
         raise FacadeError("; ".join(details))
 
@@ -173,12 +189,20 @@ def selftest() -> int:
     ], f"提取面漂移: {names}"
 
     # ②③ 对账/校验全链（合成 tmp 树真跑，真变体逐项拒）。
-    real = {"LEDGER": globals()["LEDGER"], "ROOT": globals()["ROOT"]}
+    real = {"LEDGER": globals()["LEDGER"], "ROOT": globals()["ROOT"],
+            "SDK_SRC_DIR": globals()["SDK_SRC_DIR"]}
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         (tmp_path / "user" / "berry-sdk" / "src").mkdir(parents=True)
         (tmp_path / "user" / "berry-sdk" / "README.md").write_text(
             "spec\n", encoding="utf-8")
+
+        (tmp_path / "user" / "berry-sdk" / "src" / "app.rs").write_text(
+            "pub struct AppContext;\npub const CRT0_ANCHOR: u8 = 0;\n", encoding="utf-8")
+        (tmp_path / "user" / "berry-sdk" / "src" / "storage.rs").write_text(
+            "pub struct Storage;\n", encoding="utf-8")
+        (tmp_path / "user" / "berry-sdk" / "src" / "metrics.rs").write_text(
+            "pub struct WindowMetrics;\n", encoding="utf-8")
         synthetic = (
             "pub use app::{AppContext, CRT0_ANCHOR};\n"
             "pub use storage::Storage;\n"
@@ -196,10 +220,11 @@ def selftest() -> int:
             item.update(override)
             return item
 
-        good = [entry("AppContext", "app"), entry("CRT0_ANCHOR", "app"),
+        good = [entry("AppContext", "app"), entry("CRT0_ANCHOR", "app", kind="const"),
                 entry("Storage", "storage")]
         globals()["LEDGER"] = _TOML(good)
         globals()["ROOT"] = tmp_path
+        globals()["SDK_SRC_DIR"] = tmp_path / "user" / "berry-sdk" / "src"
         globals()["SDK_CRATE"] = tmp_path / "user" / "berry-sdk" / "src" / "lib.rs"
         try:
             # 正面：3 条恰等过。
@@ -226,7 +251,7 @@ def selftest() -> int:
                 raise AssertionError("账本多出须 stale 拒")
             # 模块漂移。
             globals()["LEDGER"] = _TOML(
-                [entry("AppContext", "gui"), entry("CRT0_ANCHOR", "app"),
+                [entry("AppContext", "gui"), entry("CRT0_ANCHOR", "app", kind="const"),
                  entry("Storage", "storage")])
             try:
                 check()
@@ -234,9 +259,22 @@ def selftest() -> int:
                 assert "module drifted: AppContext" in str(error)
             else:
                 raise AssertionError("模块漂移必须红")
+            # 源码 kind 漂移：名字/模块仍相同也必须拒绝。
+            app_path = tmp_path / "user" / "berry-sdk" / "src" / "app.rs"
+            app_text = app_path.read_text(encoding="utf-8")
+            app_path.write_text(app_text.replace("pub struct AppContext;", "pub fn AppContext() {}"), encoding="utf-8")
+            globals()["LEDGER"] = _TOML(good)
+            try:
+                check()
+            except FacadeError as error:
+                assert "kind drifted: AppContext" in str(error)
+            else:
+                raise AssertionError("L4 kind 漂移必须红")
+            finally:
+                app_path.write_text(app_text, encoding="utf-8")
             # 校验拒面族（owner/稳定性/模块/kind/重复）。
             base = [entry("AppContext", "app"),
-                    entry("CRT0_ANCHOR", "app"), entry("Storage", "storage")]
+                    entry("CRT0_ANCHOR", "app", kind="const"), entry("Storage", "storage")]
             for mutator, needle in (
                 (lambda item: item.update(owner="berry-ui"),
                  "owner must be berry-sdk"),
@@ -273,9 +311,10 @@ def selftest() -> int:
         finally:
             globals()["LEDGER"] = real["LEDGER"]
             globals()["ROOT"] = real["ROOT"]
+            globals()["SDK_SRC_DIR"] = real["SDK_SRC_DIR"]
             globals()["SDK_CRATE"] = real_crate
 
-    print("sdk_facade_ledger selftest: 3 腿全绿（提取形/恰等对账/拒面族）")
+    print("sdk_facade_ledger selftest: 4 腿全绿（提取形/恰等对账/模块与 kind 漂移/拒面族）")
     return 0
 
 

@@ -86,14 +86,16 @@ python3 -B tools/test-watch-cpio-package.py --self-test
 
 ### SDK L4 门面对账（sdk_facade_ledger）
 
+`python3 -B tools/sdk_ledger.py --sync` 只重对齐 `berry_ui::sdk::*` 门面，保留全部 `berry_sdk::*` L4 条目；每个 UI/L4 条目都与源声明 `kind` 对拍，struct/enum/trait/fn/const 漂移直接报错，不能靠重写账本绕过。随后依次运行 `--check`、`sdk_facade_ledger.py --check` 与 `api1_manifest.py --check`。
+
 `python3 -B tools/sdk_facade_ledger.py --check` 把 `tools/sdk_api.toml` 的
 `berry_sdk::*` 条目与 `user/berry-sdk/src/lib.rs` 根级再导出做双向 100%
-对账（缺席=missing、多出=stale、模块漂移=红）：此前 L4 门面零台账（171
+对账（缺席=missing、多出=stale、模块/kind 漂移=红）：此前 L4 门面零台账（171
 项全是 `berry_ui::sdk::*`），而应用真依赖面就是 berry-sdk（mkapp 脚手架
 与 SDK 白名单所指）。L4 面全部 experimental、owner=berry-sdk、spec 钉
 `user/berry-sdk/README.md`——与 berry-ui 面共用账本、各按各的词表执法
-（`sdk_ledger.py --check` 同时校验双面防串面错账）。`--selftest` 3 腿
-（提取形三形+pub mod 不计/恰等对账/拒面族：owner/稳定性/模块/kind/重复/
+（`sdk_ledger.py --check` 同时校验双面防串面错账）。`--selftest` 4 腿
+（提取形三形+pub mod 不计/恰等对账/模块与 kind 漂移/拒面族：owner/稳定性/模块/kind/重复/
 零条目）。
 
 ### api1 稳定性分布（api1_manifest）

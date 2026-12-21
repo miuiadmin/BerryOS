@@ -116,6 +116,12 @@
   30 项（app 2/gui 12/metrics 4/storage 3/window 9）与 lib.rs 根级再导出
   双向 100% 对账；与 berry-ui 面共用账本、各按各的词表/属主执法（owner
   berry-sdk、全部 experimental、spec 钉 user/berry-sdk/README.md）。
+- **同步工具非破坏性与 kind 合同**：`sdk_ledger.py --sync` 只重对齐
+  `berry_ui::sdk::*` 门面，保留全部 30 个 `berry_sdk::*` L4 条目；随后串行
+  `--check`、`sdk_facade_ledger.py --check`、`api1_manifest.py --check`。
+  UI 与 L4 条目均和源声明 kind 对拍，struct/enum/trait/fn/const 漂移拒绝，
+  不能通过更新账本绕过；宿主自检分别覆盖 L4 retention、UI kind drift 与 L4
+  kind drift。全程不升 stable、不改 API 行为。
 - **api1 稳定性分布机检化**：api1-manifest.json summary 增
   stable/experimental/frozen/deprecated 四计数（现 106/95/0/0=201 项），
   「冻结面为空」从 grep 事实变成对账输出；selftest 第 7 腿钉分布重算。
