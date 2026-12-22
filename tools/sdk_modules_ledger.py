@@ -14,25 +14,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LEDGER = ROOT / "tools/sdk_modules.toml"
-LIB = ROOT / "user/berry-sdk/src/lib.rs"
-GUI = ROOT / "user/berry-sdk/src/gui.rs"
-SESSION = ROOT / "user/berry-sdk/src/gui/session.rs"
-METRICS = ROOT / "user/berry-sdk/src/metrics.rs"
-WINDOW_MIGRATION = ROOT / "user/berry-sdk/src/window_migration.rs"
-STORAGE = ROOT / "user/berry-sdk/src/storage.rs"
-WINDOW = ROOT / "user/berry-sdk/src/window.rs"
-APP = ROOT / "user/berry-sdk/src/app.rs"
+SRC = "user/berry-sdk/src"
 SPEC = "user/berry-sdk/README.md"
-SOURCE_LABELS = {
-    "lib": "user/berry-sdk/src/lib.rs",
-    "gui": "user/berry-sdk/src/gui.rs",
-    "session": "user/berry-sdk/src/gui/session.rs",
-    "metrics": "user/berry-sdk/src/metrics.rs",
-    "window_migration": "user/berry-sdk/src/window_migration.rs",
-    "storage": "user/berry-sdk/src/storage.rs",
-    "window": "user/berry-sdk/src/window.rs",
-    "app": "user/berry-sdk/src/app.rs",
-}
 
 FIELDS = ("public_path", "kind", "source", "cfg", "wiring")
 
@@ -65,11 +48,13 @@ class MacroDecl:
 
 
 def source_files() -> dict[str, str]:
-    return {key: path.read_text(encoding="utf-8") for key, path in (
-        ("lib", LIB), ("gui", GUI), ("session", SESSION),
-        ("metrics", METRICS), ("window_migration", WINDOW_MIGRATION),
-        ("storage", STORAGE), ("window", WINDOW), ("app", APP)
-    )}
+    # Keys are paths relative to src without .rs (e.g. gui/session). Never
+    # open a path derived from an attribute; resolve only inside this map.
+    root = ROOT / SRC
+    return {
+        path.relative_to(root).as_posix().removesuffix(".rs"): path.read_text(encoding="utf-8")
+        for path in root.rglob("*.rs") if not path.is_symlink() and path.is_file()
+    }
 
 
 def _blank_spans(text: str, spans: list[tuple[int, int]]) -> str:
@@ -258,6 +243,8 @@ def _attribute_spans(code: str, position: int) -> list[tuple[int, int]]:
                 if depth == 0:
                     break
             cursor -= 1
+        while cursor > 0 and code[cursor - 1].isspace():
+            cursor -= 1
         if cursor < 1 or code[cursor - 1] != "#":
             break
         start = cursor - 1
@@ -282,6 +269,8 @@ def _attrs(source: str, code: str, position: int) -> list[tuple[str, str | None]
     for start, end in _attribute_spans(code, position):
         parsed = _attribute_parts(source[start:end])
         if parsed is not None:
+            if parsed[0] == "cfg_attr":
+                raise ModuleError("cfg_attr on a module or macro requires explicit inventory support")
             out.append(parsed)
     return out
 
@@ -330,11 +319,11 @@ def _parse_modules(key: str, source: str) -> list[ModuleDecl]:
     code = mask_literals(stripped)
     pairs = _brace_pairs(code)
     pattern = re.compile(
-        r"(?<![A-Za-z0-9_$])(?:(?P<vis>pub(?:\s*\([^)]*\))?)\s+)?"
-        r"mod\s+(?P<name>[A-Za-z_]\w*)\s*(?P<tail>;|\{)"
+        r"(?<![\w$])(?:(?P<vis>pub(?:\s*\([^)]*\))?)\s+)?"
+        r"mod\s+(?:r#)?(?P<name>[^\W\d]\w*)\s*(?P<tail>;|\{)"
     )
     out: list[ModuleDecl] = []
-    label = SOURCE_LABELS[key]
+    label = f"{SRC}/{key}.rs"
     for match in pattern.finditer(code):
         attrs = _attrs(stripped, code, match.start())
         if match.group("tail") == "{":
@@ -361,31 +350,22 @@ def _parse_modules(key: str, source: str) -> list[ModuleDecl]:
     return out
 
 
-def _module_parents(declarations: list[ModuleDecl]) -> dict[int, ModuleDecl | None]:
-    parents: dict[int, ModuleDecl | None] = {}
-    for declaration in declarations:
-        candidates = [
-            parent for parent in declarations
-            if parent.form == "inline"
-            and parent.body_start is not None
-            and parent.body_end is not None
-            and parent.body_start < declaration.start < parent.body_end
-        ]
-        parents[declaration.start] = max(candidates, key=lambda item: item.start) if candidates else None
-    return parents
-
-
-def _module_directory(label: str) -> str:
-    directory = posixpath.dirname(label)
-    stem = posixpath.basename(label).rsplit(".", 1)[0]
-    if stem in {"lib", "main"}:
-        return directory
-    return posixpath.join(directory, stem)
-
-
-def _resolve_external(label: str, module: ModuleDecl) -> str:
-    target = module.path or f"{module.name}.rs"
-    return posixpath.normpath(posixpath.join(_module_directory(label), target))
+def _resolve_external(module: ModuleDecl, directory: str, path_base: str,
+                      files: dict[str, str]) -> str:
+    if module.path is not None:
+        # An explicit path outside inline modules is relative to the file,
+        # not to the directory used by `mod name;` in name.rs.
+        if not module.path.endswith(".rs") or posixpath.isabs(module.path):
+            raise ModuleError(f"unsupported module path: {module.path!r}")
+        key = posixpath.normpath(posixpath.join(path_base, module.path)).removesuffix(".rs")
+        if key.startswith("../") or key not in files:
+            raise ModuleError(f"external source missing or outside SDK: {module.path!r}")
+        return key
+    stem = posixpath.join(directory, module.name)
+    candidates = [key for key in (stem, stem + "/mod") if key in files]
+    if len(candidates) != 1:
+        raise ModuleError(f"missing or ambiguous external module: {stem}")
+    return candidates[0]
 
 
 def _inline_wiring(source: str, module: ModuleDecl) -> str:
@@ -406,131 +386,71 @@ def _line_at(source: str, position: int) -> int:
     return source.count("\n", 0, position) + 1
 
 
-def line_for(text: str, needle: str) -> int:
-    position = text.find(needle)
-    if position < 0:
-        raise ModuleError(f"source declaration missing: {needle}")
-    return _line_at(text, position)
+def _inventory(files: dict[str, str]) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Walk declarations once. Visibility gates module rows, not macro exports."""
+    modules: list[dict[str, str]] = []
+    macros: list[dict[str, str]] = []
+    seen: set[str] = set()
 
-
-def _module_row(source: str, module: ModuleDecl, public_path: str, effective_cfg: str) -> dict[str, str]:
-    if module.form == "inline":
-        wiring = _inline_wiring(source, module)
-    else:
-        wiring = "external:" + _resolve_external(module.label, module)
-        path_parts = public_path.split("::")
-        if len(path_parts) > 2:
-            wiring += ";parent=" + path_parts[-2]
-    return {
-        "public_path": public_path,
-        "kind": "module",
-        "source": f"{module.label}:{_line_at(source, module.start)}",
-        "cfg": effective_cfg,
-        "wiring": wiring,
-    }
-
-
-def _collect_rows(
-    key: str,
-    source: str,
-    declarations: list[ModuleDecl],
-    prefix: str,
-    parent_cfg: str,
-    files: dict[str, str],
-    output: list[dict[str, str]],
-) -> None:
-    parents = _module_parents(declarations)
-    by_parent: dict[int | None, list[ModuleDecl]] = {}
-    for declaration in declarations:
-        parent = parents[declaration.start]
-        by_parent.setdefault(None if parent is None else parent.start, []).append(declaration)
-    for children in by_parent.values():
-        children.sort(key=lambda item: item.start)
-
-    label_to_key = {label: item for item, label in SOURCE_LABELS.items()}
-
-    def walk(module: ModuleDecl, path_prefix: str, cfg_prefix: str) -> None:
-        if module.visibility != "pub":
-            return
-        public_path = f"{path_prefix}::{module.name}"
-        effective_cfg = _combine_cfg(cfg_prefix, module.own_cfg)
-        output.append(_module_row(source, module, public_path, effective_cfg))
-        if module.form == "inline":
-            for child in by_parent.get(module.start, []):
-                walk(child, public_path, effective_cfg)
-            return
-        target = _resolve_external(module.label, module)
-        target_key = label_to_key.get(target)
-        if target_key is None:
-            raise ModuleError(f"external target outside SDK source graph: {target}")
-        if target_key not in files:
-            raise ModuleError(f"external target fixture missing: {target}")
-        target_source = files[target_key]
-        target_decls = _parse_modules(target_key, target_source)
-        _collect_rows(
-            target_key,
-            target_source,
-            target_decls,
-            public_path,
-            effective_cfg,
-            files,
-            output,
-        )
-
-    for root in by_parent.get(None, []):
-        walk(root, prefix, parent_cfg)
-
-
-def cfg_for(text: str, needle: str) -> str:
-    """Return the cfg attribute directly governing a declaration, or always."""
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        if needle not in line:
-            continue
-        for previous in reversed(lines[:index]):
-            s = previous.strip()
-            if not s or s.startswith("//"):
+    def visit(key: str, prefix: str, public: bool, cfg: str, directory: str) -> None:
+        if key in seen:
+            raise ModuleError(f"cyclic or repeated SDK source: {key}.rs")
+        seen.add(key)
+        source = files[key]
+        items = [*_parse_modules(key, source), *_parse_macros(key, source)]
+        # A scope lasts until the closing brace of its inline module. The
+        # file's own scope resolves #[path] relative to its containing folder.
+        scopes = [(len(source), prefix, public, cfg, directory, posixpath.dirname(key))]
+        for item in sorted(items, key=lambda decl: decl.start):
+            while item.start > scopes[-1][0]:
+                scopes.pop()
+            _, parent, visible, inherited, folder, path_base = scopes[-1]
+            location = f"{item.label}:{_line_at(source, item.start)}"
+            if isinstance(item, MacroDecl):
+                macros.append({"public_path": f"berry_sdk::{item.name}!", "kind": "macro",
+                               "source": location, "cfg": _combine_cfg(inherited, item.cfg),
+                               "wiring": "macro_export"})
                 continue
-            if s.startswith("#[cfg(") and s.endswith(")]"):
-                return s[6:-2]
-            if s.startswith("#["):
-                continue
-            break
-        return "always"
-    raise ModuleError(f"source declaration missing: {needle}")
 
+            path = f"{parent}::{item.name}"
+            visible = visible and item.visibility == "pub"
+            effective = _combine_cfg(inherited, item.own_cfg)
+            if item.form == "inline":
+                if item.path is not None:
+                    raise ModuleError(f"unsupported #[path] on inline module: {path}")
+                assert item.body_end is not None
+                subdir = posixpath.join(folder, item.name)
+                scopes.append((item.body_end, path, visible, effective, subdir, subdir))
+                if not visible:
+                    continue
+                wiring = _inline_wiring(source, item)
+            else:
+                target = _resolve_external(item, folder, path_base, files)
+                wiring = f"external:{SRC}/{target}.rs"
+                if parent != "berry_sdk":
+                    wiring += ";parent=" + parent.rsplit("::", 1)[-1]
+            if visible:
+                modules.append({"public_path": path, "kind": "module", "source": location,
+                                "cfg": effective, "wiring": wiring})
+            if item.form == "external":
+                # A non-mod-rs file owns the directory named after itself.
+                subdir = posixpath.dirname(target) if target.endswith("/mod") else target
+                visit(target, path, visible, effective, subdir)
 
-def combine_cfg(*conditions: str) -> str:
-    active = [condition for condition in conditions if condition != "always"]
-    if not active:
-        return "always"
-    if len(active) == 1:
-        return active[0]
-    return f"all({', '.join(active)})"
-
-
-def wiring_path(wiring: str) -> str | None:
-    if not wiring.startswith("external:"):
-        return None
-    return wiring.removeprefix("external:").split(";", 1)[0]
+    if "lib" not in files:
+        raise ModuleError("SDK crate root missing")
+    visit("lib", "berry_sdk", True, "always", "")
+    return modules, macros
 
 
 def source_inventory(files: dict[str, str]) -> list[dict[str, str]]:
-    missing = [key for key in SOURCE_LABELS if key not in files]
-    if missing:
-        raise ModuleError(f"source fixture missing: {', '.join(missing)}")
-    output: list[dict[str, str]] = []
-    # lib.rs is the crate root. External gui.rs/app.rs are traversed only when
-    # their actual declaration target points at those files, so #[path] is source of truth.
-    lib_decls = _parse_modules("lib", files["lib"])
-    _collect_rows("lib", files["lib"], lib_decls, "berry_sdk", "always", files, output)
-    return output
+    return _inventory(files)[0]
 
 
 def _parse_macros(key: str, source: str) -> list[MacroDecl]:
     stripped = strip_comments(source)
     code = mask_literals(stripped)
-    pattern = re.compile(r"\bmacro_rules!\s*([A-Za-z_]\w*)")
+    pattern = re.compile(r"\bmacro_rules\s*!\s*(?:r#)?([^\W\d]\w*)")
     out: list[MacroDecl] = []
     for match in pattern.finditer(code):
         attrs = _attrs(stripped, code, match.start())
@@ -538,7 +458,7 @@ def _parse_macros(key: str, source: str) -> list[MacroDecl]:
             continue
         out.append(MacroDecl(
             key=key,
-            label=SOURCE_LABELS[key],
+            label=f"{SRC}/{key}.rs",
             start=match.start(1),
             name=match.group(1),
             cfg=_cfg_from_attrs(attrs),
@@ -547,20 +467,7 @@ def _parse_macros(key: str, source: str) -> list[MacroDecl]:
 
 
 def macro_inventory(files: dict[str, str]) -> list[dict[str, str]]:
-    output: list[dict[str, str]] = []
-    for key in SOURCE_LABELS:
-        if key not in files:
-            raise ModuleError(f"source fixture missing: {key}")
-        source = files[key]
-        for macro in _parse_macros(key, source):
-            output.append({
-                "public_path": f"berry_sdk::{macro.name}!",
-                "kind": "macro",
-                "source": f"{macro.label}:{_line_at(source, macro.start)}",
-                "cfg": macro.cfg,
-                "wiring": "macro_export",
-            })
-    return output
+    return _inventory(files)[1]
 
 
 def load_ledger(path: Path = LEDGER) -> dict:
@@ -601,8 +508,7 @@ def check(data: dict, files: dict[str, str] | None = None) -> dict:
 
     got = _project_rows(data.get("module"), "module")
     got_macros = _project_rows(data.get("macro"), "macro")
-    expected = source_inventory(files)
-    expected_macros = macro_inventory(files)
+    expected, expected_macros = _inventory(files)
     exp = [{field: row[field] for field in FIELDS} for row in expected]
     exp_macros = [{field: row[field] for field in FIELDS} for row in expected_macros]
     if len({row["public_path"] for row in got}) != len(got):
@@ -653,7 +559,36 @@ def self_test() -> None:
 
     # Source mutations specifically exercise comment/string masking and wiring discovery.
     mutations.append(("source-rogue-module", lambda d, f: f.__setitem__("lib", f["lib"] + "\npub mod rogue;\n")))
-    mutations.append(("nested-source-rogue", lambda d, f: f.__setitem__("session", f["session"] + "\npub mod rogue;\n")))
+    mutations.append(("nested-source-rogue", lambda d, f: f.__setitem__(
+        "gui/session", f["gui/session"] + "\npub mod rogue;\n")))
+    exported = "#[macro_export]\nmacro_rules! hidden_entry { () => {}; }\n"
+    for declaration in ("mod hidden;", "pub(crate) mod hidden;", "mod r#hidden;", "mod hidden_alias;"):
+        attr = '#[path = "hidden.rs"] ' if "alias" in declaration else ""
+        mutations.append(("private-export:" + declaration, lambda d, f, decl=attr + declaration:
+                          f.update(lib=f["lib"] + "\n" + decl, hidden=exported)))
+    mutations.append(("private-missing", lambda d, f: f.update(lib=f["lib"] + "\nmod absent;")))
+    mutations.append(("private-ambiguous", lambda d, f: f.update({
+        "lib": f["lib"] + "\nmod hidden;", "hidden": "", "hidden/mod": "",
+    })))
+    mutations.append(("private-cycle", lambda d, f: f.update(
+        lib=f["lib"] + '\n#[path = "lib.rs"] mod back;')))
+    mutations.append(("conditional-export", lambda d, f: f.update(
+        app=f["app"] + '\n#[cfg_attr(test, macro_export)] macro_rules! maybe { () => {}; }')))
+    # Mere presence of a private or unreferenced file is not a violation.
+    # Pin the positive case so rejecting all private modules cannot pass.
+    fixture = dict(files, unused=exported, hidden='// mod fake;\nconst S: &str = "mod ghost;";')
+    fixture["lib"] += '\n#[cfg(feature = "ui")] mod hidden;\n'
+    check(base, fixture)
+    fixture["hidden"] += '\n#[cfg(target_env = "musl")] pub(crate) mod branch { pub mod leaf; }'
+    fixture["hidden/branch/leaf/mod"] = '#[cfg(test)]\n' + exported
+    registered = copy.deepcopy(base)
+    registered["macro"].append({
+        "public_path": "berry_sdk::hidden_entry!", "kind": "macro",
+        "source": f"{SRC}/hidden/branch/leaf/mod.rs:3",
+        "cfg": 'all(all(feature = "ui", target_env = "musl"), test)', "wiring": "macro_export",
+    })
+    check(registered, fixture)
+    mutations.append(("nested-private-export", lambda d, f: f.update(fixture)))
     mutations.append(("source-cfg-drift", lambda d, f: f.__setitem__(
         "lib", f["lib"].replace('#[cfg(feature = "ui")]\npub mod gui;', '#[cfg(feature = "other")]\npub mod gui;', 1))))
     mutations.append(("commented-declaration", lambda d, f: (
