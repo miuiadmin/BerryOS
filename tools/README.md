@@ -199,4 +199,4 @@ JSON 精确字段：`schema="berry.bringup-record.v1"`、上述六个身份字�
 
 ### berry-sdk public module inventory
 
-`python3 -B tools/sdk_modules_ledger.py --check` 对照 `user/berry-sdk/src/lib.rs`、`gui.rs` 与 `app.rs` 的公开模块和根宏：9 个模块节点（含 `gui::session`）+ 1 个 `#[macro_export] app_entry!`。这是源码 public-module 第三面，不并入 `sdk_api.toml`，不执行 `sdk_ledger --sync`，也不重复根级 `berry_sdk::*` symbol ledger。`--selftest` 变异覆盖缺/多模块、可见性、cfg、嵌套路径、源文件、宏与清单字段漂移；该门只证明源文本清单一致，不证明目标 cfg 编译可达或运行时行为。
+`python3 -B tools/sdk_modules_ledger.py --check` 对照 `user/berry-sdk/src/lib.rs`、`gui.rs` 与 `app.rs` 的公开模块和根宏：9 个模块节点（含 `gui::session`）+ 1 个 `#[macro_export] app_entry!`。这是源码 public-module 第三面，不并入 `sdk_api.toml`，不执行 `sdk_ledger --sync`，也不重复根级 `berry_sdk::*` symbol ledger。cfg 从声明前的源码属性解析，嵌套 `gui::session` 组合父模块与子模块条件；external wiring 目标文件逐项存在性对账。`--selftest` 变异覆盖缺/多模块、可见性、源码 cfg 漂移、cfg ledger 漂移、嵌套路径、wiring/source/path、宏与清单字段漂移（16 条）；该门只证明源文本清单一致，不证明目标 cfg 编译可达或运行时行为。
