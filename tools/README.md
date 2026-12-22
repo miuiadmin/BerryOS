@@ -197,6 +197,12 @@ BSP §6.1–6.2 规定逐阶证据，BCTS §四级状态与产品组合规范规
 
 JSON 精确字段：`schema="berry.bringup-record.v1"`、上述六个身份字段、`stage/kind/log`；L2 的 ready 加 `topology` 对拍 `sim_topology`，L4 的 bcts 加 `frozen_version` 对拍 `bcts_frozen_version`。逐槽件另有 `conformance` 对象，`positive/degraded/disclosure/isolation` 须各为 `"pass"`，不抵消锁本身的 SMMU 要求。参考合成器 `board_evidence_fixture.py`。省略 `--release-lock` 仅检查包内一致性。每阶 PASS/NOT_RUN 只描述静态对拍；`hardware=NOT_PROVEN` 始终保留，不证明日志来源、实机启动或厂商件运行效果。
 
+### SharedPixels 帧租约
+
+从仓根执行 `python3 -B tools/sdk_gui_lease_contract.py --check`，按 [SDK 使用约定](../user/berry-sdk/README.md#sharedpixels-帧租约) 核对 `SharedPixels` 与 `IconSource` 的实际签名、`render/record` → `ImageSrc` → `CommandEncoder` → `DisplayList` 的借用链，以及软件 `Queue::submit` 的先验与光栅回放。读租约到同步提交返回且列表离开作用域（`drop`）才结束。相机的动画、闪光和翻转写点均在录制前；绘制分支内按 `finish` → 软件提交 → `gui.submit` → `frame_callback` → `release` 排序。`gui.rs` 旧注释与该约定的偏差列在 `rust_comment_drift`，不拿注释代替真实 trait 或生命周期。
+
+`python3 -B tools/sdk_gui_lease_contract.py --selftest` 只在内存中变异源码、文档、事件轨迹和参数，逐项核对失败原因；覆盖写入重入、租约期间改写、过早释放、换线程和空帧跳过。回执 `berry.sdk-gui-lease.v1` 的 `scope=source-order+lease-model`、`owner=single-frame-thread` 只表示源码顺序与模型约束，不证明 Rust 类型排他或未定义行为已修复：`runtime_race=NOT_MEASURED`、`guest_confirmed=false`、`async_backend=NOT_PROVEN`。
+
 ### berry-sdk public module inventory
 
 `python3 -B tools/sdk_modules_ledger.py --check` 从 `user/berry-sdk/src/lib.rs` 出发沿 `mod` 声明图遍历 SDK 源码：先剥除 `//`/`/* */` 注释并屏蔽字符串（保留原始行号），再从 `pub mod`、inline body 的 `pub use` 与 `#[macro_export] macro_rules!` 枚举 9 个模块节点（含 `gui::session`）+ 1 个宏。外置目标按 Rust 规则解析（`name.rs` / `name/mod.rs` 二选一，`#[path]` 只许落在 `src/` 内），缺失、歧义、循环或越界即红；未被声明引用的文件不参与清单。可见性只决定模块行是否入账：`pub(crate)`/私有模块不产生公开路径，但其可达文件里的 `#[macro_export]` 仍按根级宏入账并继承各级 cfg。台账与 `sdk_modules.toml` 的 `path/kind/source/cfg/wiring` 做顺序逐字对拍；源 extra/missing、注释/字符串伪声明、cfg/path/wiring/macro drift、外部目标缺失、`cfg_attr` 修饰的模块或宏以及 `user/berry-sdk/README.md` 缺失均为红。该面不并入 `sdk_api.toml`，不执行 `sdk_ledger --sync`，也不重复根级 `berry_sdk::*` symbol ledger。`--selftest` 运行 37 个内存 fixture mutation（含私有/受限/嵌套/原始标识符模块导出宏、缺失/歧义/循环/越界目标、`cfg_attr` 导出，及原有 ledger/source 变异），并钉住“未引用文件与无导出的私有模块不误报”的正例；该门只证明源码清单一致，不证明目标 cfg 编译可达或运行时行为。
