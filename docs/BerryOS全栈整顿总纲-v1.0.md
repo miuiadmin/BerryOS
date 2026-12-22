@@ -126,7 +126,7 @@
 - **api1 稳定性分布机检化**：api1-manifest.json summary 增
   stable/experimental/frozen/deprecated 四计数（现 106/95/0/0=201 项），
   「冻结面为空」从 grep 事实变成对账输出；selftest 第 7 腿钉分布重算。
-- **SDK public module inventory 第三面**：新增 `tools/sdk_modules.toml` 与 `tools/sdk_modules_ledger.py`，独立盘点 `berry-sdk` 源码的 9 个公开模块节点（含 `gui::session`）及单独 `kind=macro` 的 `app_entry!`。该面不写入 `sdk_api.toml`、不调用 `sdk_ledger --sync`、不重复根级 `berry_sdk::*` 符号台账；cfg 从源码声明属性解析，嵌套模块组合父子条件，external wiring 目标逐项核对；selftest 覆盖源码 cfg 漂移等 16 条变异。仅证明源文本的 public path/cfg/wiring 清单一致，不证明目标 cfg 编译可达或运行时行为。
+- **SDK public module inventory 第三面**：`tools/sdk_modules.toml` 与 `tools/sdk_modules_ledger.py` 独立盘点 `berry-sdk` 源码的 9 个公开模块节点（含 `gui::session`）及宏。ledger 不再 hardcode 模块名/CFG/path：解析 `lib.rs`/`gui.rs`/`gui/session.rs`/`app.rs` 时先剥除 `//`、`/* */` 注释并屏蔽字符串（保留行号），从真实 `pub mod`、inline `pub use` body、紧邻 `cfg`、`#[path]` 外部目标和 `#[macro_export] macro_rules!` 推导 source inventory，计算 `gui::session` effective cfg，再与台账的 `public_path/kind/source/cfg/wiring` 顺序逐字对拍；source extra/missing、可见性、cfg/path/wiring/comment/macro drift、外部文件缺失和 spec README 缺失均拒绝。`--selftest` 真实运行 27 个内存 fixture mutation（含原有 ledger 变异、source rogue/cfg drift、注释/字符串伪声明、外部 path 改动/缺失、inline wiring body、nested session 移除/移动、fake/commented macro 与 spec 漂移）。该面不写入 `sdk_api.toml`、不调用 `sdk_ledger --sync`、不重复根级 `berry_sdk::*` 符号台账；仅证明源码 public-module 清单一致，不证明目标 cfg 编译可达或运行时行为。
 - **工具退役词零残留**：gui_guard 新腿扫 tools/ 在役面（豁免两个治理件
   自身）；修复 product-e2e.py / desktop-calib.py / make_desktop_disk.py
   整族漏改——布局夹具 app 名 BERRYDEMO→APPDEMO（对齐 layout_io canonical
