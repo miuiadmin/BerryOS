@@ -16,11 +16,21 @@ ROOT = Path(__file__).resolve().parents[1]
 LEDGER = ROOT / "tools/sdk_modules.toml"
 LIB = ROOT / "user/berry-sdk/src/lib.rs"
 GUI = ROOT / "user/berry-sdk/src/gui.rs"
+SESSION = ROOT / "user/berry-sdk/src/gui/session.rs"
+METRICS = ROOT / "user/berry-sdk/src/metrics.rs"
+WINDOW_MIGRATION = ROOT / "user/berry-sdk/src/window_migration.rs"
+STORAGE = ROOT / "user/berry-sdk/src/storage.rs"
+WINDOW = ROOT / "user/berry-sdk/src/window.rs"
 APP = ROOT / "user/berry-sdk/src/app.rs"
 SPEC = "user/berry-sdk/README.md"
 SOURCE_LABELS = {
     "lib": "user/berry-sdk/src/lib.rs",
     "gui": "user/berry-sdk/src/gui.rs",
+    "session": "user/berry-sdk/src/gui/session.rs",
+    "metrics": "user/berry-sdk/src/metrics.rs",
+    "window_migration": "user/berry-sdk/src/window_migration.rs",
+    "storage": "user/berry-sdk/src/storage.rs",
+    "window": "user/berry-sdk/src/window.rs",
     "app": "user/berry-sdk/src/app.rs",
 }
 
@@ -56,7 +66,9 @@ class MacroDecl:
 
 def source_files() -> dict[str, str]:
     return {key: path.read_text(encoding="utf-8") for key, path in (
-        ("lib", LIB), ("gui", GUI), ("app", APP)
+        ("lib", LIB), ("gui", GUI), ("session", SESSION),
+        ("metrics", METRICS), ("window_migration", WINDOW_MIGRATION),
+        ("storage", STORAGE), ("window", WINDOW), ("app", APP)
     )}
 
 
@@ -449,8 +461,10 @@ def _collect_rows(
             return
         target = _resolve_external(module.label, module)
         target_key = label_to_key.get(target)
-        if target_key is None or target_key not in files:
-            return
+        if target_key is None:
+            raise ModuleError(f"external target outside SDK source graph: {target}")
+        if target_key not in files:
+            raise ModuleError(f"external target fixture missing: {target}")
         target_source = files[target_key]
         target_decls = _parse_modules(target_key, target_source)
         _collect_rows(
@@ -534,7 +548,7 @@ def _parse_macros(key: str, source: str) -> list[MacroDecl]:
 
 def macro_inventory(files: dict[str, str]) -> list[dict[str, str]]:
     output: list[dict[str, str]] = []
-    for key in ("lib", "gui", "app"):
+    for key in SOURCE_LABELS:
         if key not in files:
             raise ModuleError(f"source fixture missing: {key}")
         source = files[key]
@@ -639,6 +653,7 @@ def self_test() -> None:
 
     # Source mutations specifically exercise comment/string masking and wiring discovery.
     mutations.append(("source-rogue-module", lambda d, f: f.__setitem__("lib", f["lib"] + "\npub mod rogue;\n")))
+    mutations.append(("nested-source-rogue", lambda d, f: f.__setitem__("session", f["session"] + "\npub mod rogue;\n")))
     mutations.append(("source-cfg-drift", lambda d, f: f.__setitem__(
         "lib", f["lib"].replace('#[cfg(feature = "ui")]\npub mod gui;', '#[cfg(feature = "other")]\npub mod gui;', 1))))
     mutations.append(("commented-declaration", lambda d, f: (
