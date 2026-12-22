@@ -108,6 +108,10 @@
 - 命名：Berry Room 落点收至 berry-appwin/berry-sdk、BERRYDEMO 收至 APPDEMO、uitest 验收收至 gui8-smoke.py；历史引文留白名单；存量 ABI 不改名；新增面按命名规范审查。残留修一处：susface/Cargo.toml 字面 version 加例外注释或改 workspace 继承。
 - 版本：以根 Cargo.toml 为系统版本单源（现 0.2.1-beta.12、API level 1）；里程碑升 minor、修复集升 patch、同线候选递增 beta.N、ABI 破坏独升 abi.toml level；扩 ver_inventory 对拍锁、uname、完整 banner 与生成 .berryver；正式发版走 §3 轮 11 闭环；发版前不得声称 1.0。
 
+### 实施记录：方向 6/7/10 共享像素帧租约（纯宿主）
+
+按 [SharedPixels 帧租约](../user/berry-sdk/README.md#sharedpixels-帧租约)，帧线程在 `render/record` 期间取得的切片可由命令表持有。软件 `Queue::submit` 同步返回且 `DisplayList` 离开作用域（`drop`）后，才可在帧间重新生成像素；热替换也不得缩短此时界。`tools/sdk_gui_lease_contract.py --check` 核对实际签名、借用链和相机写入、录制、回放、送帧及释放顺序；`--selftest` 检验单线程模型与定向变异。回执 `berry.sdk-gui-lease.v1` 仅覆盖源码顺序和租约模型，不代表类型排他、别名问题已修复或已实测客机并发：`runtime_race=NOT_MEASURED`、`guest_confirmed=false`、`async_backend=NOT_PROVEN`。
+
 ### 实施记录：方向 7/8 台账与退役词治理（host-only）
 
 - **L4 门面零台账修复**：berry-sdk（应用真依赖面——mkapp 脚手架与 SDK

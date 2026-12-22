@@ -12,6 +12,14 @@ BerryOS 官方应用开发套件（L4 门面层）：将 `crt0` 锚点、安全�
 - `AppWindow`: 托管 `berry-appwin` 建窗、安全区（`safe_insets`）、系统栏墨色与 `UiMain` 接入；
 - `ui`：再导出 `berry_ui::sdk` 冻结公开 API。`tools/mkbui.py` 离线校验 BUI1 视图数据，`berryctl caps/forms` 查询能力与形态。离线校验与调试路由不表示应用已在线重载视图。
 
+## SharedPixels 帧租约
+
+`SharedPixels::new` 接管唯一的进程期像素板。读、写、录制与软件回放由同一帧线程（`single-frame-thread`）串行执行。`SharedPixels::regen` 只在帧间独占写入；闭包内禁止重入 `get`、`pixels` 或 `regen`。
+
+读租约覆盖整帧：`render/record` 时，`IconSource::pixels` 经 `SharedPixels::get` 取得的切片由 `ImageSrc` 传给 `CommandEncoder`。`finish` 只转移借用；必须等 `Queue::submit` 同步返回且 `DisplayList` 离开作用域（`drop`），才能再调 `SharedPixels::regen`。无绘制且没有取得读租约时可跳帧。相机在 `out.drew` 分支内还要按 `gui.submit` → `frame_callback` → `release` 完成窗口送帧，退出该分支后下一轮才可改写。
+
+`IconSource` 没有 `Send` 或 `Sync` 超 trait；原子加载指针不保护像素内容。`gui.rs` 中关于调用内消费和跨线程约束的旧注释与实际借用链不符，使用方以本节为准。该约定不是 Rust 类型层的排他保证，不证明别名问题已修复，也不覆盖异步后端或跨线程使用。
+
 ## 窗口迁移：协议声明与 SDK 投影
 
 `WindowStateMigration::apply` 接收配对的 `WM_EVT_CONFIGURE`（逻辑 vp）与 `WM_EVT_DISPLAY_METRICS`。窗口 ID 必须匹配，成功的序号严格递增；重放、乱序、异常视口或密度均不提交状态。`shell_kind` 取协议值，不使用 SDK 枚举的排列顺序：
