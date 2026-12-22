@@ -196,3 +196,7 @@ BSP §6.1–6.2 规定逐阶证据，BCTS §四级状态与产品组合规范规
 | 5 | bcts、budget，及每个 `slot:<槽名>`（锁中 blobs.slot 与 firmware.subsystem 的并集） |
 
 JSON 精确字段：`schema="berry.bringup-record.v1"`、上述六个身份字段、`stage/kind/log`；L2 的 ready 加 `topology` 对拍 `sim_topology`，L4 的 bcts 加 `frozen_version` 对拍 `bcts_frozen_version`。逐槽件另有 `conformance` 对象，`positive/degraded/disclosure/isolation` 须各为 `"pass"`，不抵消锁本身的 SMMU 要求。参考合成器 `board_evidence_fixture.py`。省略 `--release-lock` 仅检查包内一致性。每阶 PASS/NOT_RUN 只描述静态对拍；`hardware=NOT_PROVEN` 始终保留，不证明日志来源、实机启动或厂商件运行效果。
+
+### berry-sdk public module inventory
+
+`python3 -B tools/sdk_modules_ledger.py --check` 对照 `user/berry-sdk/src/lib.rs`、`gui.rs` 与 `app.rs` 的公开模块和根宏：9 个模块节点（含 `gui::session`）+ 1 个 `#[macro_export] app_entry!`。这是源码 public-module 第三面，不并入 `sdk_api.toml`，不执行 `sdk_ledger --sync`，也不重复根级 `berry_sdk::*` symbol ledger。`--selftest` 变异覆盖缺/多模块、可见性、cfg、嵌套路径、源文件、宏与清单字段漂移；该门只证明源文本清单一致，不证明目标 cfg 编译可达或运行时行为。

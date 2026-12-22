@@ -1,0 +1,76 @@
+# berry-sdk public module inventory (SDK-S0 third surface).
+# Root re-export symbols remain in tools/sdk_api.toml; this file records modules and macros only.
+[meta]
+format = 1
+owner = "berry-sdk"
+spec = "user/berry-sdk/README.md"
+
+[[module]]
+public_path = "berry_sdk::app"
+kind = "module"
+source = "user/berry-sdk/src/lib.rs:11"
+cfg = "always"
+wiring = "external:user/berry-sdk/src/app.rs"
+
+[[module]]
+public_path = "berry_sdk::gui"
+kind = "module"
+source = "user/berry-sdk/src/lib.rs:13"
+cfg = "feature = \"ui\""
+wiring = "external:user/berry-sdk/src/gui.rs"
+
+[[module]]
+public_path = "berry_sdk::gui::session"
+kind = "module"
+source = "user/berry-sdk/src/gui.rs:21"
+cfg = "all(feature = \"ui\", target_env = \"musl\")"
+wiring = "external:user/berry-sdk/src/gui/session.rs;parent=gui"
+
+[[module]]
+public_path = "berry_sdk::metrics"
+kind = "module"
+source = "user/berry-sdk/src/lib.rs:15"
+cfg = "feature = \"ui\""
+wiring = "external:user/berry-sdk/src/metrics.rs"
+
+[[module]]
+public_path = "berry_sdk::window_migration"
+kind = "module"
+source = "user/berry-sdk/src/lib.rs:17"
+cfg = "feature = \"ui\""
+wiring = "external:user/berry-sdk/src/window_migration.rs"
+
+[[module]]
+public_path = "berry_sdk::storage"
+kind = "module"
+source = "user/berry-sdk/src/lib.rs:18"
+cfg = "always"
+wiring = "external:user/berry-sdk/src/storage.rs"
+
+[[module]]
+public_path = "berry_sdk::window"
+kind = "module"
+source = "user/berry-sdk/src/lib.rs:20"
+cfg = "feature = \"ui\""
+wiring = "external:user/berry-sdk/src/window.rs"
+
+[[module]]
+public_path = "berry_sdk::lifecycle"
+kind = "module"
+source = "user/berry-sdk/src/lib.rs:24"
+cfg = "target_env = \"musl\""
+wiring = "inline:berry_libc::lifecycle::*"
+
+[[module]]
+public_path = "berry_sdk::ui"
+kind = "module"
+source = "user/berry-sdk/src/lib.rs:30"
+cfg = "feature = \"ui\""
+wiring = "inline:berry_ui::sdk::*"
+
+[[macro]]
+public_path = "berry_sdk::app_entry!"
+kind = "macro"
+source = "user/berry-sdk/src/app.rs:59"
+cfg = "always"
+wiring = "macro_export"
