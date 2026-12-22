@@ -2708,6 +2708,8 @@ test-host: check-contributor-links
     python3 tools/sdk_ledger.py --selftest
     python3 tools/sdk_modules_ledger.py --check
     python3 tools/sdk_modules_ledger.py --selftest
+    python3 -B tools/sdk_gui_lease_contract.py --check
+    python3 -B tools/sdk_gui_lease_contract.py --selftest
     # L4 门面第二面（sdk_facade_ledger 4 腿：提取形/恰等对账/模块与 kind 漂移/拒面族）——
     # berry_sdk::* 与 berry-ui 面共用 sdk_api.toml，各自独立双向对账。
     python3 tools/sdk_facade_ledger.py --check
