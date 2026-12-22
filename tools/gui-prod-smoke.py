@@ -163,7 +163,7 @@ def write_vars_store(path) -> None:
 PROG = "gui-prod-smoke"
 
 # —— 串口标记（判语的单源；自检喂合成串口文本时也用这几条）——
-RE_LAUNCH = re.compile(r"^LAUNCH ok(?![A-Za-z])", re.M)
+RE_LAUNCH = re.compile(r"^LAUNCH ok\r?$", re.M)
 # 启动器具备并启用输入路由时每进程打一行（建完窗、进帧循环之前）：有它 = 内容带里的指针与
 # 键盘事件投给前台应用（简报 S5），门据此选 A5 的判法与要不要跑 --input 档。
 # 串口不是按行原子的——别的进程的半行会粘在启动器这一行的前面（gui8 的串口里就有

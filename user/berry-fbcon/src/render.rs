@@ -188,6 +188,18 @@ impl<'a> Fbcon<'a> {
         true
     }
 
+    /// Explicit VT cell write. Leaves the stream cursor alone; never touches
+    /// partial cells, row padding or an incomplete wide glyph at the margin.
+    pub fn put_bitmap_at(&mut self, col: usize, row: usize, g: &[u8],
+                         fg: (u8, u8, u8), bg: (u8, u8, u8)) -> bool {
+        if !matches!(g.len(), 16 | 32) || row >= self.rows()
+            || self.cols().saturating_sub(col) < g.len() / 16 {
+            return false;
+        }
+        self.blit(col, row, g, fg, bg);
+        true
+    }
+
     fn blit(&mut self, col: usize, row: usize, g: &[u8], fg: (u8, u8, u8), bg: (u8, u8, u8)) {
         let fg_px = self.fmt.pack(fg.0, fg.1, fg.2);
         let bg_px = self.fmt.pack(bg.0, bg.1, bg.2);

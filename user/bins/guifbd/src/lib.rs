@@ -49,10 +49,9 @@
 //! 揭幕状态机、α 混合像素式；musl 侧胶水 `Splash`）与 [`bootlog`]（verbose
 //! 形文字面：停绘条件、心跳、像素画家、整幅滚动、脏区、自证行前缀；musl
 //! 侧胶水 `BootLog`）。两模块的纯面 host 可测，胶水 `cfg(target_env = "musl")`
-//! 门控（alloc 只在 musl 侧引入）。
+//! 门控；BootLog 另在宿主测试中编译以复验回包和增量重画。
 
 #![cfg_attr(not(test), no_std)]
-#[cfg(target_env = "musl")]
 extern crate alloc;
 
 use berry_fbcon::render::PixelFormat;
@@ -66,41 +65,43 @@ pub fn console(fb: &mut [u8], w: usize, h: usize, stride: usize, fmt: PixelForma
     Some(berry_fbcon::render::Fbcon::new(fb, w, h, stride, fmt)?.with_glyphs(berry_confont::ascii))
 }
 
-/// 非 GUI 串口转屏。仅保存尚未完整的 UTF-8 码点，不分配消息字符串。
+/// Serial mirror, not the verbose boot face. The screen is allocated only for
+/// non-GUI writes. Never allocate a message string or put a frame on the stack.
 #[derive(Default)]
 pub struct ConsoleText {
-    state: u64,
+    cells: alloc::vec::Vec<berry_confont::vt::Cell>,
+    terminal: Option<berry_confont::vt::Terminal>,
 }
 
 impl ConsoleText {
-    pub fn write(&mut self, con: &mut berry_fbcon::render::Fbcon<'_>, bytes: &[u8],
-                 fg: (u8, u8, u8), bg: (u8, u8, u8)) {
-        use berry_confont as font;
-        for &b in bytes {
-            if self.state != 0 && b & 0xc0 != 0x80 {
-                con.put_bitmap(font::placeholder(), fg, bg);
-                self.state = 0;
+    pub fn write(
+        &mut self,
+        con: &mut berry_fbcon::render::Fbcon<'_>,
+        bytes: &[u8],
+        fg: (u8, u8, u8),
+        bg: (u8, u8, u8),
+    ) {
+        use berry_confont::vt::{bitmap, Pen, Terminal};
+        let (cols, rows) = (con.cols(), con.rows());
+        let rgb = |(r, g, b)| u32::from_be_bytes([0, r, g, b]);
+        let channels = |c: u32| ((c >> 16) as u8, (c >> 8) as u8, c as u8);
+        if self.terminal.as_ref().map(Terminal::geometry) != Some((cols, rows)) {
+            let pen = Pen::rgb(rgb(fg), rgb(bg));
+            self.cells.clear();
+            if self.cells.try_reserve_exact(cols * rows).is_err() {
+                // Memory pressure must not take down the display service.
+                self.terminal = None;
+                return;
             }
-            if b == b'\n' {
-                con.put_str("\n", fg, bg);
-                continue;
-            }
-            let (state, cp) = font::decode_step(self.state, b);
-            self.state = state;
-            let glyph = match cp {
-                None if state != 0 => continue,
-                None => font::placeholder(),
-                Some(c) if c < 128 => font::ascii(c as u8).unwrap_or(&[0; 16]),
-                Some(c) => {
-                    if let Some(wide) = font::wide(c) {
-                        if con.put_bitmap(wide, fg, bg) {
-                            continue;
-                        }
-                    }
-                    font::narrow(c).unwrap_or_else(font::placeholder)
+            self.cells.resize(cols * rows, pen.cell(0));
+            self.terminal = Terminal::new(cols, rows, pen, false);
+        }
+        if let Some(t) = self.terminal.as_mut() {
+            t.write(&mut self.cells, bytes, |i, cell| {
+                if let Some(g) = bitmap(cell, &mut [0; 32]) {
+                    con.put_bitmap_at(i % cols, i / cols, g, channels(cell[1]), channels(cell[2]));
                 }
-            };
-            con.put_bitmap(glyph, fg, bg);
+            });
         }
     }
 }
