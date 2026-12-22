@@ -126,7 +126,7 @@
 - **api1 稳定性分布机检化**：api1-manifest.json summary 增
   stable/experimental/frozen/deprecated 四计数（现 106/95/0/0=201 项），
   「冻结面为空」从 grep 事实变成对账输出；selftest 第 7 腿钉分布重算。
-- **SDK public module inventory 第三面**：新增 `tools/sdk_modules.toml` 与 `tools/sdk_modules_ledger.py`，独立盘点 `berry-sdk` 源码的 9 个公开模块节点（含 `gui::session`）及单独 `kind=macro` 的 `app_entry!`。该面不写入 `sdk_api.toml`、不调用 `sdk_ledger --sync`、不重复根级 `berry_sdk::*` 符号台账；仅证明源文本的 public path/cfg/wiring 清单一致，不证明目标 cfg 编译可达或运行时行为。
+- **SDK public module inventory 第三面**：新增 `tools/sdk_modules.toml` 与 `tools/sdk_modules_ledger.py`，独立盘点 `berry-sdk` 源码的 9 个公开模块节点（含 `gui::session`）及单独 `kind=macro` 的 `app_entry!`。该面不写入 `sdk_api.toml`、不调用 `sdk_ledger --sync`、不重复根级 `berry_sdk::*` 符号台账；cfg 从源码声明属性解析，嵌套模块组合父子条件，external wiring 目标逐项核对；selftest 覆盖源码 cfg 漂移等 16 条变异。仅证明源文本的 public path/cfg/wiring 清单一致，不证明目标 cfg 编译可达或运行时行为。
 - **工具退役词零残留**：gui_guard 新腿扫 tools/ 在役面（豁免两个治理件
   自身）；修复 product-e2e.py / desktop-calib.py / make_desktop_disk.py
   整族漏改——布局夹具 app 名 BERRYDEMO→APPDEMO（对齐 layout_io canonical

@@ -36,37 +36,77 @@ def line_for(text: str, needle: str) -> int:
     return text[:pos].count("\n") + 1
 
 
+def cfg_for(text: str, needle: str) -> str:
+    """Return the cfg attribute directly governing a declaration, or always."""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if needle not in line:
+            continue
+        for previous in reversed(lines[:index]):
+            s = previous.strip()
+            if not s or s.startswith("//"):
+                continue
+            if s.startswith("#[cfg(") and s.endswith(")]"):
+                return s[6:-2]
+            if s.startswith("#["):
+                continue
+            break
+        return "always"
+    raise ModuleError(f"source declaration missing: {needle}")
+
+
+def combine_cfg(*conditions: str) -> str:
+    active = [condition for condition in conditions if condition != "always"]
+    if not active:
+        return "always"
+    if len(active) == 1:
+        return active[0]
+    return f"all({', '.join(active)})"
+
+
+def wiring_path(wiring: str) -> str | None:
+    if not wiring.startswith("external:"):
+        return None
+    return wiring.removeprefix("external:").split(";", 1)[0]
+
+
 def source_inventory(files: dict[str, str]) -> list[dict[str, str]]:
     lib = files["lib"]
     out: list[dict[str, str]] = []
     roots = [
-        ("app", "always", "external:user/berry-sdk/src/app.rs"),
-        ("gui", 'feature = "ui"', "external:user/berry-sdk/src/gui.rs"),
-        ("metrics", 'feature = "ui"', "external:user/berry-sdk/src/metrics.rs"),
-        ("window_migration", 'feature = "ui"', "external:user/berry-sdk/src/window_migration.rs"),
-        ("storage", "always", "external:user/berry-sdk/src/storage.rs"),
-        ("window", 'feature = "ui"', "external:user/berry-sdk/src/window.rs"),
+        ("app", "external:user/berry-sdk/src/app.rs"),
+        ("gui", "external:user/berry-sdk/src/gui.rs"),
+        ("metrics", "external:user/berry-sdk/src/metrics.rs"),
+        ("window_migration", "external:user/berry-sdk/src/window_migration.rs"),
+        ("storage", "external:user/berry-sdk/src/storage.rs"),
+        ("window", "external:user/berry-sdk/src/window.rs"),
     ]
-    for name, cfg, wiring in roots:
+    root_cfg: dict[str, str] = {}
+    for name, wiring in roots:
         needle = f"pub mod {name};"
         line = line_for(lib, needle)
+        cfg = cfg_for(lib, needle)
+        root_cfg[name] = cfg
         out.append({"public_path": f"berry_sdk::{name}", "kind": "module",
                     "source": f"user/berry-sdk/src/lib.rs:{line}", "cfg": cfg,
                     "wiring": wiring})
-    lifecycle_line = line_for(lib, "pub mod lifecycle {")
+    lifecycle_needle = "pub mod lifecycle {"
+    lifecycle_line = line_for(lib, lifecycle_needle)
     out.append({"public_path":"berry_sdk::lifecycle", "kind":"module",
                 "source":f"user/berry-sdk/src/lib.rs:{lifecycle_line}",
-                "cfg":'target_env = "musl"',
+                "cfg":cfg_for(lib, lifecycle_needle),
                 "wiring":"inline:berry_libc::lifecycle::*"})
-    ui_line = line_for(lib, "pub mod ui {")
+    ui_needle = "pub mod ui {"
+    ui_line = line_for(lib, ui_needle)
     out.append({"public_path":"berry_sdk::ui", "kind":"module",
                 "source":f"user/berry-sdk/src/lib.rs:{ui_line}",
-                "cfg":'feature = "ui"', "wiring":"inline:berry_ui::sdk::*"})
+                "cfg":cfg_for(lib, ui_needle), "wiring":"inline:berry_ui::sdk::*"})
     gui = files["gui"]
-    session_line = line_for(gui, "pub mod session;")
+    session_needle = "pub mod session;"
+    session_line = line_for(gui, session_needle)
     out.insert(2, {"public_path":"berry_sdk::gui::session", "kind":"module",
                    "source":f"user/berry-sdk/src/gui.rs:{session_line}",
-                   "cfg":'all(feature = "ui", target_env = "musl")',
+                   "cfg":combine_cfg(root_cfg["gui"], cfg_for(gui, session_needle)),
                    "wiring":"external:user/berry-sdk/src/gui/session.rs;parent=gui"})
     return out
 
@@ -114,6 +154,9 @@ def check(data: dict, files: dict[str, str] | None = None) -> dict:
             p = ROOT / row["source"].split(":",1)[0]
             if not p.is_file():
                 raise ModuleError(f"source missing: {p}")
+        target = wiring_path(row["wiring"])
+        if target is not None and not (ROOT / target).is_file():
+            raise ModuleError(f"wiring target missing: {ROOT / target}")
     return {"schema":"berry.sdk-modules.v1", "modules":len(got), "macros":len(got_macros),
             "scope":"source-public-modules", "cfg":"textual-gates", "ledger_write":"disabled"}
 
@@ -127,6 +170,8 @@ def self_test() -> None:
     mutations.append(("nested-rooted", lambda d,f: d["module"][2].update(public_path="berry_sdk::session")))
     mutations.append(("private-gui", lambda d,f: f.__setitem__("lib", f["lib"].replace('pub mod gui;', 'mod gui;', 1))))
     mutations.append(("cfg-drift", lambda d,f: d["module"][1].update(cfg="target_env = \"musl\"")))
+    mutations.append(("source-cfg-drift", lambda d,f: f.__setitem__("lib", f["lib"].replace('#[cfg(feature = "ui")]\npub mod gui;', '#[cfg(feature = "other")]\npub mod gui;', 1))))
+    mutations.append(("nested-source-cfg-drift", lambda d,f: f.__setitem__("gui", f["gui"].replace('#[cfg(target_env = "musl")]\npub mod session;', '#[cfg(target_env = "gnu")]\npub mod session;', 1))))
     mutations.append(("duplicate-app", lambda d,f: d["module"].append(copy.deepcopy(d["module"][0]))))
     mutations.append(("source-missing", lambda d,f: f.__setitem__("lib", f["lib"].replace('pub mod storage;', 'pub mod storage_missing;', 1))))
     mutations.append(("wiring-drift", lambda d,f: d["module"][0].update(wiring="inline:wrong")))
