@@ -209,6 +209,9 @@ JSON 精确字段：`schema="berry.bringup-record.v1"`、上述六个身份字�
 
 执行 `cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --target "$(rustc --print host-tuple)"`，用真实协议字节及模拟关闭函数检验 [SDK 送帧规则](../user/berry-sdk/README.md#送帧与归还)。已发送但未确认时保留在途状态，不等价于提交被拒。`RETURN-ALL` 核对实际句柄数，不用跨客户端可重复的 buffer 编号认证身份。相机顺序仍归上一节；旧应用直连路径不在本门内。
 
-### berry-sdk public module inventory
+
+### WMD present 清场回执
+
+`cargo nextest run --manifest-path user/bins/gui-wmd/Cargo.toml --target "$(rustc --print host-tuple)"` 覆盖 `presarb::drain_orphans` 的合法 `RETURN-ALL`（含 0/0、2/2）以及短帧、`ST_BUSY`、数量失配、随行关闭失败和出参越界负例。清场只有 `parse_release_rep` 成功且 `count == nh` 才完成；异常逐柄关收并保留 `stale_release`，由既有降级/清淤路径接管。该门是 host 逻辑和 wire 解析证据，不证明客机故障复现或跨客户端运行期 race。
 
 `python3 -B tools/sdk_modules_ledger.py --check` 从 `user/berry-sdk/src/lib.rs` 出发沿 `mod` 声明图遍历 SDK 源码：先剥除 `//`/`/* */` 注释并屏蔽字符串（保留原始行号），再从 `pub mod`、inline body 的 `pub use` 与 `#[macro_export] macro_rules!` 枚举 9 个模块节点（含 `gui::session`）+ 1 个宏。外置目标按 Rust 规则解析（`name.rs` / `name/mod.rs` 二选一，`#[path]` 只许落在 `src/` 内），缺失、歧义、循环或越界即红；未被声明引用的文件不参与清单。可见性只决定模块行是否入账：`pub(crate)`/私有模块不产生公开路径，但其可达文件里的 `#[macro_export]` 仍按根级宏入账并继承各级 cfg。台账与 `sdk_modules.toml` 的 `path/kind/source/cfg/wiring` 做顺序逐字对拍；源 extra/missing、注释/字符串伪声明、cfg/path/wiring/macro drift、外部目标缺失、`cfg_attr` 修饰的模块或宏以及 `user/berry-sdk/README.md` 缺失均为红。该面不并入 `sdk_api.toml`，不执行 `sdk_ledger --sync`，也不重复根级 `berry_sdk::*` symbol ledger。`--selftest` 运行 37 个内存 fixture mutation（含私有/受限/嵌套/原始标识符模块导出宏、缺失/歧义/循环/越界目标、`cfg_attr` 导出，及原有 ledger/source 变异），并钉住“未引用文件与无导出的私有模块不误报”的正例；该门只证明源码清单一致，不证明目标 cfg 编译可达或运行时行为。
