@@ -199,9 +199,9 @@ JSON 精确字段：`schema="berry.bringup-record.v1"`、上述六个身份字�
 
 ### SharedPixels 帧租约
 
-从仓根执行 `python3 -B tools/sdk_gui_lease_contract.py --check`，按 [SDK 使用约定](../user/berry-sdk/README.md#sharedpixels-帧租约) 核对 `SharedPixels` 与 `IconSource` 的实际签名、`render/record` → `ImageSrc` → `CommandEncoder` → `DisplayList` 的借用链，以及软件 `Queue::submit` 的先验与光栅回放。读租约到同步提交返回且列表离开作用域（`drop`）才结束。相机的动画、闪光和翻转写点均在录制前；绘制分支内按 `finish` → 软件提交 → `gui.submit` → `frame_callback` → `release` 排序。`gui.rs` 旧注释与该约定的偏差列在 `rust_comment_drift`，不拿注释代替真实 trait 或生命周期。
+从仓根执行 `python3 -B tools/sdk_gui_lease_contract.py --check`，按 [SDK 使用约定](../user/berry-sdk/README.md#sharedpixels-帧租约) 核对：owner 是独占 `&'static mut [u32]`＋非 `Send/Sync` 标记，无 `AtomicPtr`、无 unsafe `Send/Sync`；`regen(&mut self, ..)` 与 `get(&self)` 的借用互斥由 Rust 类型表达。`render/record` → `ImageSrc` → `CommandEncoder` → `DisplayList` 借用链不变；软件 `Queue::submit` 同步返回、列表 drop 后租约结束。相机改为每帧借用 `CamSource`，经 `Ui::render_text_frame_with_icons` 传入；动画、闪光和翻转写点仍在录制前。
 
-`python3 -B tools/sdk_gui_lease_contract.py --selftest` 只在内存中变异源码、文档、事件轨迹和参数，逐项核对失败原因；覆盖写入重入、租约期间改写、过早释放、换线程和空帧跳过。回执 `berry.sdk-gui-lease.v1` 的 `scope=source-order+lease-model`、`owner=single-frame-thread` 只表示源码顺序与模型约束，不证明 Rust 类型排他或未定义行为已修复：`runtime_race=NOT_MEASURED`、`guest_confirmed=false`、`async_backend=NOT_PROVEN`。
+`python3 -B tools/sdk_gui_lease_contract.py --selftest` 在内存中变异源码、文档、事件轨迹和参数，逐项核对失败原因（59 项）。回执 `berry.sdk-gui-lease.v1` 的 `scope=source-order+lease-model`、`owner=single-frame-thread` 只表示源码合同与模型约束；`runtime_race=NOT_MEASURED`、`guest_confirmed=false`、`async_backend=NOT_PROVEN`。
 
 ### SDK 帧令牌与归还
 

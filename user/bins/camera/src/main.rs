@@ -323,13 +323,13 @@ fn gen_scene(front: bool, flash_auto: bool, tick: u64, out: &mut [u32]) {
 /// 取景/快门供件（berry-ui `IconSource` 真供件——launcher
 /// `LauncherIcons`/photos `PhotoSource` 先例）：slab 启动期一次堆置；
 /// 取景 slab 每拍重生成（读写不交叠——单线程主循环内严格先后序）。
-struct CamSource {
-    scene: SharedPixels,
-    shutter: SharedPixels,
+struct CamSource<'a> {
+    scene: &'a SharedPixels,
+    shutter: &'a SharedPixels,
     shutter_sz: u32,
 }
 
-impl metrics::IconSource for CamSource {
+impl metrics::IconSource for CamSource<'_> {
     fn dims(&self, id: u16) -> Option<(u32, u32)> {
         match id {
             SCENE_ID => Some((SCENE_W, SCENE_H)),
@@ -359,7 +359,7 @@ impl metrics::IconSource for CamSource {
 
 /// 重生成取景 slab（写侧半程——与 `CamSource::pixels` 读侧半程在帧循环
 /// 内严格先后，见 Sync 注）。
-fn scene_regen(front: bool, flash_auto: bool, tick: u64, scene: &SharedPixels) {
+fn scene_regen(front: bool, flash_auto: bool, tick: u64, scene: &mut SharedPixels) {
     scene.regen(|out| gen_scene(front, flash_auto, tick, out));
 }
 
@@ -589,8 +589,8 @@ struct App {
     m: CamMetrics,
     /// 全屏白闪节点（在席 = 本帧白闪；呈现后即撤）。
     flash_fx: Option<NodeId>,
-    /// 取景 slab 裸指针（regen 写侧）。
-    scene: &'static SharedPixels,
+    scene: SharedPixels,
+    shutter: SharedPixels,
     /// 微动节拍计数（场景确定性相位源）。
     tick: u64,
     /// 下拍时刻（帧循环 deadline 面之一）。
@@ -931,14 +931,6 @@ fn app(_ctx: &berry_sdk::AppContext) -> std::process::ExitCode {
         let band: Rgb = [t.bg_comp.r, t.bg_comp.g, t.bg_comp.b];
         shutter::gen_shutter(band, m.shutter_sz, shutter_slab);
     }
-    static CAM_SRC: std::sync::OnceLock<CamSource> = std::sync::OnceLock::new();
-    let src: &'static CamSource = CAM_SRC.get_or_init(|| CamSource {
-        scene: SharedPixels::new(scene_slab),
-        shutter: SharedPixels::new(shutter_slab),
-        shutter_sz: m.shutter_sz,
-    });
-    ui.set_icon_source(src);
-
     // —— 持久态读入 + 建树（占位锚先挂根下隐形 spacer，随即覆写——
     //    NodeId 无外部可造哨兵的折衷，photos 同形）。
     let root = ui.root();
@@ -964,7 +956,8 @@ fn app(_ctx: &berry_sdk::AppContext) -> std::process::ExitCode {
         shutter_mask: ph,
         m,
         flash_fx: None,
-        scene: &src.scene,
+        scene: SharedPixels::new(scene_slab),
+        shutter: SharedPixels::new(shutter_slab),
         tick: 0,
         next_motion: 0,
     };
@@ -972,7 +965,7 @@ fn app(_ctx: &berry_sdk::AppContext) -> std::process::ExitCode {
         fail(&format!("page build err={e:?}"));
     }
     let _ = ui.remove(ph); // 建树占位锚退役
-    scene_regen(app.front, app.flash_auto, app.tick, app.scene);
+    scene_regen(app.front, app.flash_auto, app.tick, &mut app.scene);
 
     run(&mut gui, ui, app)
 }
@@ -1084,7 +1077,7 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, mut app: App) -> ! {
         // —— 取景器动画节拍（应用特有）：到点重生成景片、失效取景节点、带抖动的下一拍。
         if t_now >= app.next_motion {
             app.tick = app.tick.wrapping_add(1);
-            scene_regen(app.front, app.flash_auto, app.tick, app.scene);
+            scene_regen(app.front, app.flash_auto, app.tick, &mut app.scene);
             if let Err(e) = ui.invalidate(app.vf) {
                 eprintln!("camera: vf invalidate err={e:?}");
             }
@@ -1144,7 +1137,7 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, mut app: App) -> ! {
                     if let Err(e) = ui.set_text(app.flash_cap, cap) {
                         eprintln!("camera: flash cap err={e:?}");
                     }
-                    scene_regen(app.front, app.flash_auto, app.tick, app.scene);
+                    scene_regen(app.front, app.flash_auto, app.tick, &mut app.scene);
                     let _ = ui.invalidate(app.vf);
                     ui.wake(now());
                 }
@@ -1154,7 +1147,7 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, mut app: App) -> ! {
                     if let Err(e) = ui.set_text(app.flip_cap, cap) {
                         eprintln!("camera: flip cap err={e:?}");
                     }
-                    scene_regen(app.front, app.flash_auto, app.tick, app.scene);
+                    scene_regen(app.front, app.flash_auto, app.tick, &mut app.scene);
                     let _ = ui.invalidate(app.vf);
                     ui.wake(now());
                 }
@@ -1164,7 +1157,18 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, mut app: App) -> ! {
 
         // —— 渲染（damage 空集零提交——跳过帧零 RPC）。
         let mut enc = CommandEncoder::new();
-        let out = ui.render_text_frame(t_now, scratch, berry_ui::TextScratch { bytes: text_bytes, glyphs: text_records }, &mut enc);
+        let src = CamSource {
+            scene: &app.scene,
+            shutter: &app.shutter,
+            shutter_sz: app.m.shutter_sz,
+        };
+        let out = ui.render_text_frame_with_icons(
+            t_now,
+            scratch,
+            berry_ui::TextScratch { bytes: text_bytes, glyphs: text_records },
+            &src,
+            &mut enc,
+        );
         // 文字引擎在位却退回点阵的段数变了就出声（现役进程里恒为零）。
         if ui.text_tally().fallbacks != text_fb {
             text_fb = ui.text_tally().fallbacks;
