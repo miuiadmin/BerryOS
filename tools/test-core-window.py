@@ -77,7 +77,7 @@ class WindowTest(unittest.TestCase):
         data = json.loads(self.path.read_text())
         data['steps'][3]['sha256'] = hashlib.sha256(dst.read_bytes()).hexdigest()
         self.path.write_text(json.dumps(data))
-        with self.assertRaisesRegex(ValueError, 'shared'):
+        with self.assertRaisesRegex(ValueError, 'reused'):
             self.check()
 
     def test_tamper_and_missing_capture(self):
@@ -101,6 +101,87 @@ class WindowTest(unittest.TestCase):
         plan.write_text(json.dumps(original))
         with self.assertRaisesRegex(ValueError, 'independent'):
             self.check()
+
+
+class BshWindowTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / 'fixture'
+        self.bundle = Path(tmp.name) / 'bundle'
+        self.bundle.mkdir()
+        disk = self.bundle / 'tested.img'
+        disk.write_bytes(bytes([7]) * (4 * 1024 * 1024))
+        disk_hash = hashlib.sha256(disk.read_bytes()).hexdigest()
+        components = {
+            name: {'version': '0.1.0', 'sha256': chr(100 + i) * 64, 'bytes': 100 + i}
+            for i, name in enumerate(('berrydump', 'berry-x86', 'bsh'))
+        }
+        manifest = {
+            'schema': 'berry.bsh-artifact.v1', 'commit': 'a' * 40,
+            'os_version': '0.2.1-beta.13', 'abi_level': 1,
+            'architecture': 'x86_64', 'variant': 'experimental-bsh',
+            'format': 'raw', 'firmware': 'UEFI', 'release': False,
+            'filename': disk.name, 'sha256': disk_hash, 'bytes': 4 * 1024 * 1024,
+            'components': components,
+        }
+        manifest_path = self.bundle / 'manifest.json'
+        manifest_path.write_text(json.dumps(manifest, sort_keys=True))
+        manifest_hash = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        (self.bundle / 'SHA256SUMS.txt').write_text(f'{disk_hash}  {disk.name}\n{manifest_hash}  manifest.json\n')
+        self.identity = {
+            'schema': 'berry.core-window.v1', 'commit': 'a' * 40,
+            'sha256': disk_hash, 'arch': 'x86_64', 'variant': 'experimental-bsh',
+            'artifact': {
+                'schema': 'berry.bsh-artifact.v1', 'commit': 'a' * 40,
+                'manifest_sha256': manifest_hash, 'disk': disk_hash,
+                'architecture': 'x86_64', 'variant': 'experimental-bsh',
+                'format': 'raw', 'firmware': 'UEFI', 'release': False,
+                'components': components,
+            },
+        }
+        self.tokens = api['prepare'](self.root, self.identity)['tokens']
+
+    def fill(self):
+        for offset, platform in enumerate(['vmware', 'virtualbox']):
+            path = self.root / platform / 'receipt.json'
+            data = json.loads(path.read_text())
+            data.update(conditions_confirmed=True, version='test', host_arch='x86_64', controller='test')
+            wanted = api['template'](self.identity, platform, self.tokens[platform])['steps']
+            for i, step in enumerate(wanted):
+                step['lines'] = api['expected_lines'](self.identity, i, step, self.tokens[platform])
+                shade = 33 if i in (3, 6) else i + offset * 10 + 1
+                content = b'P6\n320 240\n255\n' + bytes([shade]) * (320 * 240 * 3)
+                (path.parent / step['file']).write_bytes(content)
+                step['sha256'] = hashlib.sha256(content).hexdigest()
+            data['steps'] = wanted
+            path.write_text(json.dumps(data))
+
+    def test_bsh_binding_and_clear_frames(self):
+        with self.assertRaises(ValueError):
+            api['verify'](self.root, self.identity, self.bundle)
+        self.fill()
+        result = api['verify'](self.root, self.identity, self.bundle)
+        self.assertEqual(result['state'], 'review-required')
+        self.assertIs(result['boot_verified'], False)
+        self.assertEqual(result['frames'], 14)
+
+    def test_bsh_binding_or_challenge_reuse_is_rejected(self):
+        self.fill()
+        original = json.loads((self.root / 'plan.json').read_text())
+        original['artifact']['disk'] = 'd' * 64
+        (self.root / 'plan.json').write_text(json.dumps(original))
+        with self.assertRaisesRegex(ValueError, 'wrong plan'):
+            api['verify'](self.root, self.identity, self.bundle)
+        (self.root / 'plan.json').write_text(json.dumps(dict(self.identity, tokens=self.tokens)))
+        source = self.root / 'vmware/1.ppm'
+        target = self.root / 'virtualbox/1.ppm'
+        target.write_bytes(source.read_bytes())
+        receipt = json.loads((self.root / 'virtualbox/receipt.json').read_text())
+        receipt['steps'][1]['sha256'] = hashlib.sha256(target.read_bytes()).hexdigest()
+        (self.root / 'virtualbox/receipt.json').write_text(json.dumps(receipt))
+        with self.assertRaisesRegex(ValueError, 'reused'):
+            api['verify'](self.root, self.identity, self.bundle)
 
 
 if __name__ == '__main__':
