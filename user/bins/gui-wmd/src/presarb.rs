@@ -470,10 +470,21 @@ pub fn drain_orphans<R: RelayIo>(
     loop {
         match io.recv_try(cli, &mut rep, &mut rhs) {
             ChRecv::Frame(nb, nh) => {
-                // 毒化门已排除陈旧在途——本帧即本趟应答（帧形不细究：
-                // drain 语义 = 「排空到空」，随行关收即返）。
-                let _ = nb;
-                io.close_all(&rhs[..nh.min(rhs.len())]);
+                // 先守出参窗边界，再解析 RETURN-ALL；异常回执保持陈旧位，
+                // 让 serve 的清淤/降级路径接管，绝不把未知帧当作清场完成。
+                if nb > rep.len() || nh > rhs.len() {
+                    io.close_all(&rhs[..nh.min(rhs.len())]);
+                    arb.stale_release = true;
+                    return false;
+                }
+                let valid = gp::parse_release_rep(&rep[..nb])
+                    .map(|rel| rel.count == nh)
+                    .unwrap_or(false);
+                io.close_all(&rhs[..nh]);
+                if !valid {
+                    arb.stale_release = true;
+                    return false;
+                }
                 return true;
             }
             ChRecv::Empty => {
@@ -637,11 +648,38 @@ mod tests {
         let mut st = RelayState::new();
         let mut arb = PresentArb::new();
         let mut io = RelayIoMock::new(CLI);
-        io.inflight_at(5, &[gp::ST_OK, 0, 0], &[7, 8]);
+        let mut release = [0u8; 256];
+        let release_n = gp::encode_release_rep(&mut release, &[1, 2]).unwrap();
+        io.inflight_at(5, &release[..release_n], &[7, 8]);
         assert!(drain_orphans(&mut st, &mut arb, &mut io, Domain::Present, CLI));
         assert_eq!(io.sent.len(), 1, "代发恰一趟 RELEASE_WAIT");
         assert!(io.closed.contains(&7) && io.closed.contains(&8), "应答随行关收");
         assert!(!arb.stale_release(), "成功清场零陈旧遗留");
+
+        // 非 ReleaseRep、数量失配和 ST_BUSY 都不能清掉闸门。
+        for (frame, handles) in [
+            (vec![gp::ST_OK, 0, 0], vec![7, 8]),
+            (vec![gp::ST_BUSY], vec![]),
+        ] {
+            let mut bad_st = RelayState::new();
+            let mut bad_arb = PresentArb::new();
+            let mut bad_io = RelayIoMock::new(CLI);
+            bad_io.inflight_at(1, &frame, &handles);
+            assert!(!drain_orphans(&mut bad_st, &mut bad_arb, &mut bad_io, Domain::Present, CLI));
+            assert!(bad_arb.stale_release(), "坏清场回执必须保留陈旧位");
+            for handle in handles {
+                assert!(bad_io.closed.contains(&handle), "坏回执随行也必须关收");
+            }
+        }
+        let mut mismatch_st = RelayState::new();
+        let mut mismatch_arb = PresentArb::new();
+        let mut mismatch_io = RelayIoMock::new(CLI);
+        let mut mismatch = [0u8; 256];
+        let mismatch_n = gp::encode_release_rep(&mut mismatch, &[1]).unwrap();
+        mismatch_io.inflight_at(1, &mismatch[..mismatch_n], &[7, 8]);
+        assert!(!drain_orphans(&mut mismatch_st, &mut mismatch_arb, &mut mismatch_io, Domain::Present, CLI));
+        assert!(mismatch_arb.stale_release());
+        assert_eq!(mismatch_io.closed, vec![7, 8]);
 
         // 毒化在席（RelayState 面）：禁发（零 send）+ false。
         let mut st2 = RelayState::new();
