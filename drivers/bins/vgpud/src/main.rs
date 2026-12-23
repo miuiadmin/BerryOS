@@ -782,7 +782,7 @@ impl PresentSrv {
             && self.pending.iter().flatten().next().is_none()
             && self.held_n == 0;
 
-        self.submit_seq = self.submit_seq.wrapping_add(1);
+        self.submit_seq = gp::next_frame_token(self.submit_seq);
         let token = self.submit_seq;
         if first_synchronous {
             // Boot/first frame remains flush-at-ack: the boot milestone and the

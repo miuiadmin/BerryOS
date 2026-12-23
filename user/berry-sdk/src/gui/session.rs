@@ -23,7 +23,8 @@ use berry_sys::{
     RIGHT_READ, RIGHT_WRITE, SIGNAL_READABLE, SIGNAL_WRITABLE,
 };
 
-use crate::gui::{classify_event, InputItem, PhaseError, PresentSeq};
+use super::present::{drain, release_reply, submit_reply, ReleaseStep, SubmitStep};
+use crate::gui::{classify_event, InputItem, Phase, PhaseError, PresentSeq};
 
 pub use berry_appwin::{exit, text_arena, CHECK_PERIOD_NS, EXIT_FAIL, EXIT_WINDOW_GONE};
 pub use berry_appwin::{Geom, Poll};
@@ -33,7 +34,7 @@ pub use berry_guiproto::{
     HOST_LANG_EN, HOST_LANG_ZH_HANS, HOST_ZONE_DEFAULT,
 };
 
-/// 单趟 RPC 的等待帽（与现役应用同值：3s）。
+/// 单次 RPC 等待帽；与收到 ST_BUSY 之后的重试预算分开计时。
 pub const RPC_CAP_NS: u64 = 300 * 1_000_000_000;
 /// `ST_BUSY` 步进重试：步长 100ms、总帽 8s。
 pub const BUSY_RETRY_CAP_NS: u64 = 8 * 1_000_000_000;
@@ -45,6 +46,7 @@ pub const FRAME_VA: usize = 0x5100_0000;
 const RPC_OK: u8 = 0;
 const RPC_ERR_TIMEOUT: u8 = 0xE1;
 const RPC_ERR_EMPTY: u8 = 0xE2;
+const RPC_ERR_CLOSE: u8 = 0xE3;
 
 /// 一帧送出后的呈现回执。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,7 +269,14 @@ fn rpc(
 fn take_rpc_err() -> Result<(), GuiError> {
     match RPC_ERR.swap(RPC_OK, Ordering::Relaxed) {
         RPC_OK => Ok(()),
-        e => Err(GuiError::Rpc(e)),
+        e => Err(rpc_error(e)),
+    }
+}
+
+fn rpc_error(code: u8) -> GuiError {
+    match code {
+        RPC_ERR_CLOSE => GuiError::HandleClose,
+        _ => GuiError::Rpc(code),
     }
 }
 
@@ -311,6 +320,7 @@ fn rpc_recv_round(
         let s = berry_channel_recv(ch, rep.as_mut_ptr(), &mut nb, rhs.as_mut_ptr(), &mut nh);
         if s == 0 {
             if nb == 0 {
+                close_handles(&rhs[..nh]).map_err(|_| RPC_ERR_CLOSE)?;
                 return Err(RPC_ERR_EMPTY);
             }
             return Ok((nb, nh));
@@ -353,12 +363,34 @@ fn busy_step(what: &'static str, cap_dl: &mut u64) -> Result<(), GuiError> {
 }
 
 fn close_handles(rhs: &[Handle]) -> Result<(), GuiError> {
-    for h in rhs {
-        if berry_handle_close(*h) != 0 {
-            return Err(GuiError::HandleClose);
+    if drain(rhs, |h| berry_handle_close(h)) {
+        Ok(())
+    } else {
+        Err(GuiError::HandleClose)
+    }
+}
+
+/// 开窗排孤儿与逐帧 RELEASE 使用相同协议。只有不带句柄的 BUSY 允许重试。
+fn release_wait(
+    hw: Handle,
+    req: &mut [u8; 256],
+    rep: &mut [u8; 256],
+    rhs: &mut [Handle; 8],
+    busy_label: &'static str,
+) -> Result<(), GuiError> {
+    let m = gp::encode_present_req(req, &gp::PresentReq::ReleaseWait)
+        .ok_or(GuiError::Encode("release encode"))?;
+    let mut busy_dl = 0;
+    loop {
+        let (n, nh) = rpc_round(hw, &req[..m], &[], rep, rhs).map_err(rpc_error)?;
+        match release_reply(&rep[..n], &rhs[..nh], |h| berry_handle_close(h)) {
+            ReleaseStep::Busy => busy_step(busy_label, &mut busy_dl)?,
+            ReleaseStep::Done => return Ok(()),
+            ReleaseStep::CloseFailed => return Err(GuiError::HandleClose),
+            ReleaseStep::BadReply => return Err(GuiError::Release("release rep bad")),
+            ReleaseStep::CountMismatch => return Err(GuiError::Release("release count mismatch")),
         }
     }
-    Ok(())
 }
 
 /// 屏幕坐标矩形数组（`Submit` 的 damage 载体）；应用不命名 wire 层的矩形与上限常量。
@@ -462,23 +494,17 @@ impl Gui {
         }
 
         // 跨代清账：前代实例的孤儿别名全量排空（ST_BUSY 步进——拉起时 launcher 常有在途事务）。
-        let m = match gp::encode_present_req(&mut req, &gp::PresentReq::ReleaseWait) {
-            Some(m) => m,
-            None => return Err(GuiError::Encode("release encode")),
-        };
-        let mut busy_dl = 0u64;
-        let (n, nh) = loop {
-            let (n, nh) = rpc(hw, &req[..m], &[], &mut rep, &mut rhs);
-            take_rpc_err()?;
-            if gp::parse_release_rep(&rep[..n]).is_some() || !(n == 1 && rep[0] == gp::ST_BUSY) {
-                break (n, nh);
-            }
-            busy_step("boot release busy（present 单飞让位重试）", &mut busy_dl)?;
-        };
-        if gp::parse_release_rep(&rep[..n]).is_none() {
-            return Err(GuiError::ReleaseBoot);
-        }
-        close_handles(&rhs[..nh])?;
+        release_wait(
+            hw,
+            &mut req,
+            &mut rep,
+            &mut rhs,
+            "boot release busy（present 单飞让位重试）",
+        )
+        .map_err(|error| match error {
+            GuiError::Release(_) => GuiError::ReleaseBoot,
+            other => other,
+        })?;
 
         // 帧 VMO 三连：行距 = w*4（tight），长度页取整；映射到固定地址。
         let (w, h) = (pinfo.display_w as usize, pinfo.display_h as usize);
@@ -734,6 +760,9 @@ impl Gui {
 
     /// 帧纹理对：`TextureDesc` 罩住窗矩形（行距已在内部算好）+ 自窗原点起的整片帧缓冲。
     pub fn frame_texture(&mut self) -> Result<(TextureDesc, &mut [u8]), GuiError> {
+        if self.seq.phase() != Phase::Idle {
+            return Err(PhaseError::NotAllowed(self.seq.phase()).into());
+        }
         let (vw, vh) = self.win.viewport();
         let desc = match TextureDesc::new(vw as usize, vh as usize, self.stride, TextureFormat::Rgbx)
         {
@@ -775,33 +804,49 @@ impl Gui {
             },
         ) {
             Some(m) => m,
-            None => return Err(GuiError::Encode("submit encode")),
+            None => {
+                self.seq.abort_submit()?;
+                return Err(GuiError::Encode("submit encode"));
+            }
         };
         let mut busy_dl = 0u64;
-        let token = loop {
+        loop {
             let mut alias: Handle = 0;
             if berry_handle_duplicate(self.vmo, berry_appwin::FRAME_ALIAS_RIGHTS, &mut alias) != 0
                 || alias == 0
             {
+                self.seq.abort_submit()?;
                 return Err(GuiError::Vmo("dup alias"));
             }
-            let (n, _) = rpc(self.hw, &self.req[..m], &[alias], &mut self.rep, &mut self.rhs);
-            take_rpc_err()?;
-            if let Some(t) = gp::parse_submit_ack(&self.rep[..n]) {
-                break t;
+            // 仅 send 成功才移交别名；失败时它仍在本进程的表中。
+            if let Err(error) = rpc_send_round(self.hw, &self.req[..m], &[alias]) {
+                close_handles(&[alias])?;
+                self.seq.abort_submit()?;
+                return Err(GuiError::Rpc(error));
             }
-            if n == 1 && self.rep[0] == gp::ST_BUSY {
-                busy_step("submit busy（present 单飞让位重试）", &mut busy_dl)?;
-                continue;
+            // 已移交但未得有效回执时保留 Submitted(0)，不重发、不重复 close。
+            let (n, nh) = rpc_recv_round(self.hw, &mut self.rep, &mut self.rhs).map_err(rpc_error)?;
+            match submit_reply(&mut self.seq, &self.rep[..n], &self.rhs[..nh], |h| {
+                berry_handle_close(h)
+            })? {
+                SubmitStep::Ack(token) => return Ok(token),
+                SubmitStep::Busy => {
+                    if let Err(error) = busy_step("submit busy（present 单飞让位重试）", &mut busy_dl)
+                    {
+                        self.seq.abort_submit()?;
+                        return Err(error);
+                    }
+                }
+                SubmitStep::Rejected(status) => return Err(GuiError::Submit(status)),
+                SubmitStep::Invalid => return Err(GuiError::Submit(self.rep[0])),
+                SubmitStep::CloseFailed => return Err(GuiError::HandleClose),
             }
-            return Err(GuiError::Submit(self.rep[0]));
-        };
-        self.seq.submit_acked(token)?;
-        Ok(token)
+        }
     }
 
     /// `FrameCallback`：等这一帧的呈现回执；非 `FRAME_PRESENTED` 即错。
     pub fn frame_callback(&mut self, token: u32) -> Result<FrameDone, GuiError> {
+        self.seq.require_callback(token)?;
         let m = match gp::encode_present_req(
             &mut self.req,
             &gp::PresentReq::FrameCallback { frame_token: token },
@@ -811,8 +856,12 @@ impl Gui {
         };
         let mut busy_dl = 0u64;
         let done = loop {
-            let (n, _) = rpc(self.hw, &self.req[..m], &[], &mut self.rep, &mut self.rhs);
-            take_rpc_err()?;
+            let (n, nh) = rpc_round(self.hw, &self.req[..m], &[], &mut self.rep, &mut self.rhs)
+                .map_err(rpc_error)?;
+            if nh != 0 {
+                close_handles(&self.rhs[..nh])?;
+                return Err(GuiError::FrameDone(self.rep[0]));
+            }
             if let Some(d) = gp::parse_frame_done_rep(&self.rep[..n]) {
                 break d;
             }
@@ -822,10 +871,11 @@ impl Gui {
             }
             return Err(GuiError::FrameDone(self.rep[0]));
         };
+        // DISCARDED 同样是终态，先允许归还；错误仍向应用报告，不冒充已呈现。
+        self.seq.frame_done(done.credits)?;
         if done.status != gp::FRAME_PRESENTED {
             return Err(GuiError::NotPresented(done.status));
         }
-        self.seq.frame_done(done.credits)?;
         Ok(FrameDone {
             status: done.status,
             credits: done.credits,
@@ -836,29 +886,14 @@ impl Gui {
 
     /// `ReleaseWait`：归还别名即关（在途 ≤ 1 的结构性背压），相位回 `Idle`。
     pub fn release(&mut self) -> Result<(), GuiError> {
-        let m = match gp::encode_present_req(&mut self.req, &gp::PresentReq::ReleaseWait) {
-            Some(m) => m,
-            None => return Err(GuiError::Encode("release encode")),
-        };
-        let mut busy_dl = 0u64;
-        let (n, nh) = loop {
-            let (n, nh) = rpc(self.hw, &self.req[..m], &[], &mut self.rep, &mut self.rhs);
-            take_rpc_err()?;
-            if gp::parse_release_rep(&self.rep[..n]).is_some()
-                || !(n == 1 && self.rep[0] == gp::ST_BUSY)
-            {
-                break (n, nh);
-            }
-            busy_step("release busy（present 单飞让位重试）", &mut busy_dl)?;
-        };
-        let rel = match gp::parse_release_rep(&self.rep[..n]) {
-            Some(r) => r,
-            None => return Err(GuiError::Release("release rep bad")),
-        };
-        if rel.count != 0 && nh != rel.count {
-            return Err(GuiError::Release("release count mismatch"));
-        }
-        close_handles(&self.rhs[..nh])?;
+        self.seq.require_release()?;
+        release_wait(
+            self.hw,
+            &mut self.req,
+            &mut self.rep,
+            &mut self.rhs,
+            "release busy（present 单飞让位重试）",
+        )?;
         self.seq.released()?;
         Ok(())
     }

@@ -2701,7 +2701,7 @@ impl<'a> Srv<'a> {
         }
         let d = self.arb.on_present_hint(now, self.quiet_now(now), dense);
         self.arb_exec(d);
-        self.submit_seq = self.submit_seq.wrapping_add(1);
+        self.submit_seq = gp::next_frame_token(self.submit_seq);
         let token = self.submit_seq;
         // 批B/C6：入途拍按本地快照分类（分类冻结在入途拍 = 与应答同拍语义；
         // 呈现拍由 lib `plan_targets` 复查带窗帧的自窗——已摘或已隐藏即按
