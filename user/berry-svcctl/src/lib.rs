@@ -764,6 +764,76 @@ impl<'a> BuiReloadSession<'a> {
 
 }
 
+/// Host-only APP_RELOAD ACK 投影；不代表 wire 或 guest 执行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppReloadAck {
+    Applied { generation: u64, changed: bool },
+    Rejected(BuiReloadError),
+}
+
+/// APP_RELOAD 单槽生命周期结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppReloadDispatch {
+    Accepted,
+    Duplicate(AppReloadAck),
+    Busy,
+    StaleRequestId,
+}
+
+/// 单请求、单 ACK 的 host 控制夹具；ACK 必须显式消费后才能接收下一请求。
+#[derive(Debug, Default)]
+pub struct AppReloadHost {
+    last_id: u64,
+    pending: Option<(u64, AppReloadAck)>,
+}
+
+impl AppReloadHost {
+    pub const fn new() -> Self {
+        Self { last_id: 0, pending: None }
+    }
+
+    pub fn dispatch<F>(
+        &mut self,
+        session: &mut BuiReloadSession<'_>,
+        request_id: u64,
+        expected_generation: u64,
+        candidate: &[u8],
+        context: BuiReloadContext,
+        app_validate: F,
+    ) -> AppReloadDispatch
+    where
+        F: FnOnce(&[u8]) -> bool,
+    {
+        if let Some((id, ack)) = self.pending.as_ref() {
+            return if *id == request_id {
+                AppReloadDispatch::Duplicate(ack.clone())
+            } else {
+                AppReloadDispatch::Busy
+            };
+        }
+        if request_id == 0 || request_id <= self.last_id {
+            return AppReloadDispatch::StaleRequestId;
+        }
+        let ack = match session.apply(context, expected_generation, candidate, app_validate) {
+            Ok(receipt) => AppReloadAck::Applied {
+                generation: receipt.generation,
+                changed: receipt.changed,
+            },
+            Err(error) => AppReloadAck::Rejected(error),
+        };
+        self.last_id = request_id;
+        self.pending = Some((request_id, ack));
+        AppReloadDispatch::Accepted
+    }
+
+    pub fn peek_ack(&self) -> Option<(u64, &AppReloadAck)> {
+        self.pending.as_ref().map(|(id, ack)| (*id, ack))
+    }
+
+    pub fn take_ack(&mut self) -> Option<(u64, AppReloadAck)> {
+        self.pending.take()
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
