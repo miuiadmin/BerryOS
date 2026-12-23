@@ -99,17 +99,28 @@ def verify_boot_version(directory, version, variant="full", *, log_name=None):
             raise ValueError("boot serial log has no BerryOS boot banner")
         if variant == "shell":
             stage = 0
-            for line in stream:
-                if b"BerryOS boot " in line:
+            for raw_line in stream:
+                if b"BerryOS boot " in raw_line:
                     break  # Do not stitch the command result across boots.
-                line = line.rstrip(b"\r\n")
-                if stage == 0 and b"bsh>" in line:
+                line = raw_line.rstrip(b"\r\n")
+                if stage == 0 and b"bsh> " in line:
                     stage = 1
                 elif stage == 1 and line == b"guifbd not found":
                     stage = 2
-                elif stage == 2 and line == b"cli-efi-ok":
+                elif stage == 2 and line == b"bsh is /bin/bsh":
+                    stage = 3
+                elif stage == 3 and line == b"cli-efi-ok":
+                    stage = 4
+                elif stage == 4 and re.fullmatch(
+                    rb"mem: total=[0-9]+K reserved=[0-9]+K alloc=[0-9]+K free=[0-9]+K committed=[0-9]+K",
+                    line,
+                ):
+                    stage = 5
+                elif stage == 5 and b"bsh> " in line:
                     return
-            raise ValueError("Shell log has no complete CLI EFI command evidence")
+            raise ValueError(
+                "Shell log has no complete CLI EFI command evidence and returned prompt"
+            )
 
 
 def main():
