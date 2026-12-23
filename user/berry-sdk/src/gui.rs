@@ -20,46 +20,37 @@
 #[cfg(target_env = "musl")]
 pub mod session;
 
-/// 共享像素源：图标源在 `&self` 下读、帧与帧之间独占写——取景器、相机 HUD 这类
-/// 「画面在变的图标」的唯一安全通道（应用零 `unsafe`；别名纪律收在库内）。
-///
-/// 不变量：[`SharedPixels::get`] 返回的切片只在界面库一次 `pixels()` 调用内被读取，
-/// 不得跨 [`SharedPixels::regen`] 存活——界面库的 `IconSource` 契约正是如此
-/// （`pixels(&self) -> Option<&[u32]>` 借在 `&self` 上，当次调用内消费）。
+/// 共享像素源：唯一 owner 持有一块进程期像素板；读借用与帧间改写由
+/// `&self` / `&mut self` 互斥表达。该类型刻意不跨线程共享，UI 图标读取只在当前帧线程内完成。
 pub struct SharedPixels {
-    ptr: core::sync::atomic::AtomicPtr<u32>,
-    len: usize,
+    slab: &'static mut [u32],
+    // Raw-pointer marker keeps the owner local even though the slab itself is static.
+    _thread_local: core::marker::PhantomData<*mut ()>,
 }
 
-// SAFETY: 所有权唯一（`new` 吃进终身像素板）；跨线程读写受上述不变量约束，
-// 与界面库 `IconSource: Send + Sync` 的要求配套。
-unsafe impl Send for SharedPixels {}
-unsafe impl Sync for SharedPixels {}
-
 impl SharedPixels {
-    /// 独占一份终身像素板（`Box::leak` 得来的 `&'static mut [u32]` 当场吃进，之后只经本类型读写）。
+    /// 独占一份终身像素板（`Box::leak` 得来的 `&'static mut [u32]` 当场吃进）。
     pub fn new(slab: &'static mut [u32]) -> Self {
         Self {
-            ptr: core::sync::atomic::AtomicPtr::new(slab.as_mut_ptr()),
-            len: slab.len(),
+            slab,
+            _thread_local: core::marker::PhantomData,
         }
     }
 
     /// 像素数。
     pub fn len(&self) -> usize {
-        self.len
+        self.slab.len()
     }
 
-    /// 只读视图（借在 `&self` 上；不得跨 `regen` 持有）。
+    /// 只读帧借用。返回的切片生命周期绑定到 owner 的共享借用，
+    /// 因而不能与 `regen(&mut self, ..)` 重叠或逃逸到 owner 之后。
     pub fn get(&self) -> &[u32] {
-        // SAFETY: 指针终身有效、长度恰为建源时的板长；见类型级不变量。
-        unsafe { core::slice::from_raw_parts(self.ptr.load(core::sync::atomic::Ordering::Acquire), self.len) }
+        self.slab
     }
 
-    /// 帧间独占改写。
-    pub fn regen(&self, f: impl FnOnce(&mut [u32])) {
-        // SAFETY: 同上；调用方保证此刻没有存活的 `get()` 切片。
-        unsafe { f(core::slice::from_raw_parts_mut(self.ptr.load(core::sync::atomic::Ordering::Relaxed), self.len)) }
+    /// 帧间独占改写；编译器阻止任何存活的 `get()` 读借用同时存在。
+    pub fn regen(&mut self, f: impl FnOnce(&mut [u32])) {
+        f(self.slab)
     }
 }
 
@@ -353,7 +344,7 @@ mod shared_pixels_tests {
     #[test]
     fn shared_pixels_roundtrip_and_len() {
         let slab: &'static mut [u32] = Box::leak(vec![0u32; 16].into_boxed_slice());
-        let px = SharedPixels::new(slab);
+        let mut px = SharedPixels::new(slab);
         assert_eq!(px.len(), 16);
         assert_eq!(px.get(), &[0u32; 16]);
         px.regen(|out| out[3] = 0x00FF_0000);

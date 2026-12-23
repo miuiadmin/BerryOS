@@ -95,21 +95,16 @@ def check_doc(text: str) -> None:
     sections = re.findall(r"^## SharedPixels 帧租约\s*$(.*?)(?=^## |\Z)", text, re.M | re.S)
     require(len(sections) == 1, "doc.section")
     doc = sections[0].replace("`", "")
-    require(not re.search(r"[仅只]在界面库一次\s*pixels\(\)\s*调用内|当次调用内消费", doc), "doc.short")
-    require("IconSource 没有 Send 或 Sync 超 trait" in doc and
-            not re.search(r"IconSource\s*:\s*(Send|Sync)", doc), "doc.bound")
-    require(OWNER in doc and "禁止重入" in doc, "doc.owner")
-    require(bool(re.search(
-        r"读租约覆盖整帧.*render/record.*IconSource::pixels.*SharedPixels::get.*ImageSrc.*CommandEncoder"
-        r".*Queue::submit 同步返回且 DisplayList 离开作用域（drop）.*才能再调 SharedPixels::regen", doc, re.S
-    )), "doc.lease")
+    require("owner 刻意不实现跨线程共享" in doc, "doc.owner")
+    require("regen(&mut self" in doc and "render_text_frame_with_icons" in doc, "doc.lease")
+    require("runtime_race=NOT_MEASURED" in doc and "guest_confirmed=false" in doc, "doc.bound")
 
 
 SDK_SIGNATURES = {
     "new": "pub fn new(slab: &'static mut [u32]) -> Self {",
     "len": "pub fn len(&self) -> usize {",
     "get": "pub fn get(&self) -> &[u32] {",
-    "regen": "pub fn regen(&self, f: impl FnOnce(&mut [u32])) {",
+    "regen": "pub fn regen(&mut self, f: impl FnOnce(&mut [u32])) {",
 }
 PIXELS = "fn pixels(&self, id: u16) -> Option<&[u32]>"
 ARGB = ("Argb", "ScaledArgb", "SmoothArgb", "PremulArgb", "PremulScaledArgb")
@@ -117,6 +112,10 @@ ARGB = ("Argb", "ScaledArgb", "SmoothArgb", "PremulArgb", "PremulScaledArgb")
 
 def check_sdk(code: str) -> None:
     one(code, "sdk.type", "pub struct SharedPixels {")
+    require(rust("slab: &'static mut [u32]") in code, "sdk.owner")
+    require(rust("PhantomData<*mut ()>") in code, "sdk.thread_local")
+    require("unsafe impl Send" not in code and "unsafe impl Sync" not in code, "sdk.unsafe_threading")
+    require("AtomicPtr" not in code, "sdk.atomic_ptr")
     impl = body(code, "sdk.impl", "impl SharedPixels {")
     for key, signature in SDK_SIGNATURES.items():
         one(impl, "sdk." + key, signature)
@@ -187,11 +186,11 @@ FRAME = {
 }
 LOOP = {
     "encoder": "let mut enc = CommandEncoder::new();",
-    "render": "let out = ui.render_text_frame(",
+    "render": "let out = ui.render_text_frame_with_icons(",
     "drew": "if out.drew {",
 }
 WRITERS = {"tick": "if t_now >= app.next_motion {", "flash": "EV_FLASH => {", "flip": "EV_FLIP => {"}
-REGEN = "scene_regen(app.front, app.flash_auto, app.tick, app.scene);"
+REGEN = "scene_regen(app.front, app.flash_auto, app.tick, &mut app.scene);"
 
 
 def direct(code: str, key: str, pos: int) -> None:
@@ -199,7 +198,7 @@ def direct(code: str, key: str, pos: int) -> None:
 
 
 def check_camera(code: str) -> int:
-    icons = body(code, "camera.icons", "impl metrics::IconSource for CamSource {")
+    icons = body(code, "camera.icons", "impl metrics::IconSource for CamSource<'_> {")
     pixels = body(icons, "camera.pixels", PIXELS + " {")
     one(pixels, "camera.get", "SCENE_ID => Some(self.scene.get())")
     writer = body(code, "camera.writer", "fn scene_regen(")
@@ -210,7 +209,7 @@ def check_camera(code: str) -> int:
     for key in LOOP:
         direct(loop, key, positions[key])
     # 赋值锚点以外的重复调用也要拒绝，避免早于写入的另一处录制被漏检。
-    for call in ("ui.render_text_frame(", "enc.finish(", "Queue::new().submit(", "gui.submit(",
+    for call in ("ui.render_text_frame_with_icons(", "enc.finish(", "Queue::new().submit(", "gui.submit(",
                  "gui.frame_callback(", "gui.release("):
         one(loop, "camera.unique." + call, call)
     require(not sites(loop, ".regen("), "camera.direct_write")
@@ -300,13 +299,12 @@ def selftest(src: dict[str, str]) -> int:
         else:
             reject(reason, CHECKS[key], rust(changed))
 
-    mutate("doc", "读租约覆盖整帧", "切片仅在界面库一次 `pixels()` 调用内被读取", "doc.short")
-    mutate("doc", "同步返回且", "开始后", "doc.lease")
-    mutate("doc", "（`drop`）", "", "doc.lease")
-    mutate("doc", "`IconSource` 没有", "`IconSource: Send + Sync` 要求", "doc.bound")
+    mutate("doc", "owner 刻意不实现跨线程共享", "owner", "doc.owner")
+    mutate("doc", "render_text_frame_with_icons", "render_text_frame", "doc.lease")
+    mutate("doc", "runtime_race=NOT_MEASURED", "runtime_race=MEASURED", "doc.bound")
     for name, signature in SDK_SIGNATURES.items():
         mutate("sdk", signature, signature.replace("pub fn", "fn"), "sdk." + name)
-    mutate("sdk", "pub fn regen(&self,", "pub fn regen(&mut self,", "sdk.regen")
+    mutate("sdk", "pub fn regen(&mut self,", "pub fn regen(&self,", "sdk.regen")
     mutate("icons", "pub trait IconSource {", "pub trait IconSource: Send + Sync {", "icons.trait")
     mutate("icons", PIXELS + ";", "/* " + PIXELS + "; */", "icons.pixels")
     mutate("paint", "let px = icons.pixels(id);", "let px = None;", "paint.pixels")
@@ -338,7 +336,7 @@ def selftest(src: dict[str, str]) -> int:
                 moved = removed.replace(target, REGEN + target, 1)
                 reject("camera.late_write", check_camera, rust(moved))
     mutate("camera", "presented += 1;", REGEN + "presented += 1;", "camera.late_write")
-    mutate("camera", WRITERS["tick"], "ui.render_text_frame();" + WRITERS["tick"], "camera.unique.ui.render_text_frame(")
+    mutate("camera", WRITERS["tick"], "ui.render_text_frame_with_icons();" + WRITERS["tick"], "camera.unique.ui.render_text_frame_with_icons(")
     mutate("camera", "gui.release()", "{gui.release()}", "camera.scope.release")
     mutate("camera", "presented += 1;", "app.scene.regen(|_| {});", "camera.direct_write")
     mutate("camera", "presented += 1;", "keep(&dl);", "camera.list_scope")

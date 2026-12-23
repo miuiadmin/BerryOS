@@ -3877,7 +3877,7 @@ impl<const N: usize> Ui<N> {
         scratch: &'a mut [GlyphPos],
         enc: &mut CommandEncoder<'a>,
     ) -> frame::FrameOutcome {
-        self.render_frame_impl(now_ns, scratch, None, enc)
+        self.render_frame_impl(now_ns, scratch, None, self.icons, enc)
     }
 
     /// [`Ui::render_frame`] 的矢量文字形：文字经文字引擎（[`Ui::set_text_engine`]
@@ -3895,7 +3895,20 @@ impl<const N: usize> Ui<N> {
         text: TextScratch<'a>,
         enc: &mut CommandEncoder<'a>,
     ) -> frame::FrameOutcome {
-        self.render_frame_impl(now_ns, scratch, Some(text), enc)
+        self.render_frame_impl(now_ns, scratch, Some(text), self.icons, enc)
+    }
+
+    /// 帧级 IconSource 形：图标供件与命令编码器共享同一借用期，适合
+    /// `SharedPixels` 这类帧间可变、帧内只读的 owner。
+    pub fn render_text_frame_with_icons<'a>(
+        &mut self,
+        now_ns: u64,
+        scratch: &'a mut [GlyphPos],
+        text: TextScratch<'a>,
+        icons: &'a dyn IconSource,
+        enc: &mut CommandEncoder<'a>,
+    ) -> frame::FrameOutcome {
+        self.render_frame_impl(now_ns, scratch, Some(text), icons, enc)
     }
 
     fn render_frame_impl<'a>(
@@ -3903,6 +3916,7 @@ impl<const N: usize> Ui<N> {
         now_ns: u64,
         scratch: &'a mut [GlyphPos],
         text: Option<TextScratch<'a>>,
+        icons: &'a dyn IconSource,
         enc: &mut CommandEncoder<'a>,
     ) -> frame::FrameOutcome {
         // doFrame 序列（§3.8）：anim tick → layout → paint → 遥测 → 相位推进。
@@ -3966,7 +3980,7 @@ impl<const N: usize> Ui<N> {
             &mut self.damage,
             &self.free_stack[..self.free_count],
             metrics,
-            self.icons,
+            icons,
             self.symbols,
             layout::Constraints::Viewport,
             self.density,
@@ -4005,7 +4019,7 @@ impl<const N: usize> Ui<N> {
                     self.radius_scale,
                 ),
                 enc,
-                self.icons, // D28 槽取传
+                icons, // 帧级 D28 供件
                 self.symbols,
                 &pressed,
                 focus_slot,
