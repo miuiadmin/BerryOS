@@ -79,7 +79,7 @@ python3 -B tools/test-watch-cpio-package.py --self-test
 
 ### 桌面装卸证据边界（#202）
 
-`python3 -B tools/test-desktop-boundary.py` 用合成日志调用冒烟判据，并对照 watch、服务器派生清单与总纲。无需镜像或 QEMU。`smoke-desktop-plug.py` 的 `berry.desktop-plug.v1` 仅验证 `gui=false` 下的客机协议模型：`assets=3` 表示三项模型资产，`mask=0x00`；`st=6` 是持引用拒收，不是失败回退。回执固定 `runtime_chain=false`、`assets_semantics=protocol-model-only`、`rollback=deferred`。清单往返与模型插拔均不证明 rootfs 在线变更、四个服务启停或资源回收。
+`python3 -B tools/test-desktop-boundary.py` 用合成日志调用冒烟判据，并对照 watch、服务器派生清单与总纲。无需镜像或 QEMU。`smoke-desktop-plug.py` 的 `berry.desktop-plug.v1` 仅验证 `gui=false` 下的客机协议模型：`assets=3` 表示三项模型资产，`mask=0x00`；`st=6` 是持引用拒收，不是失败回退。清单派生器可用 `--receipt PATH` 生成 `berry.desktop-env.tx.v1` host 回执，记录 base/before/after manifest SHA-256、精确 added/removed、条目数、headless 前后状态及 `runtime_chain=false`；回执与清单均经临时文件+回读校验后替换。回执和清单往返只证明 manifest 投影事务，不证明 rootfs 在线变更、四个服务启停、挂载、资源回收或运行期回滚。
 
 轮 07 运行期首片：`python3 -B tools/smoke-desktop-rt.py --output out/desktop-rt`（先 `just build build-boot`，按脚本头注编译 `mkimage`）。`berry.desktop-rt.v1` 的 `runtime_chain=true` **仅限 `etc/desktop-rt` 非生产 EFI 自检窗**。TCG 实测：一次模型 install，初始四个 CHILD 在席且模型未置运行位时卸载被拒（`st=6`）；两轮停 launcher→wmd→inputd→guifbd、逆序重启，TERM 各 4 条。status 是模型与 CHILD 并集，停后 `assets=3` 保留；另验四进程未终止、服务启动输出、WM 订阅、FRAME_SOURCE 复用与监督帽未消耗。该相不代表稳态控制通道、首帧可用、在线换装或失败回退。
 该相不代表稳态控制通道、首帧可用、在线换装或失败回退。
