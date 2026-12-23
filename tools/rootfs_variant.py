@@ -35,6 +35,8 @@ rootfs 里有 bin/bsh。
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -288,8 +290,26 @@ def plan(variant: str, base_path: Path) -> tuple[dict, dict, int]:
     return entries, symlinks, len(base_entries) + len(base_symlinks)
 
 
-def emit(variant: str, out: Path, base_path: Path, current: Path | None = None) -> tuple[int, int]:
-    """产件 = plan + render + 落盘（唯一写盘路径；--list 只用 plan）。"""
+def _sha256(blob: bytes) -> str:
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _write_receipt(path: Path, receipt: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".berry-receipt-") as temp:
+        staged = Path(temp) / "receipt.json"
+        staged.write_text(json.dumps(receipt, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+        staged.replace(path)
+
+
+def emit(variant: str, out: Path, base_path: Path, current: Path | None = None,
+         receipt: Path | None = None) -> tuple[int, int]:
+    """产件 = plan + render + 落盘；可选生成 host-only 事务回执。"""
+    base_entries, base_symlinks = load_manifest_full(str(base_path))
+    base_blob = render("server-headless", base_entries, base_symlinks)
+    op_name = "derive"
+    before_blob = base_blob
+    before_entries, before_symlinks = base_entries, base_symlinks
     if current is None:
         entries, symlinks, n_base = plan(variant, base_path)
     else:
@@ -298,10 +318,40 @@ def emit(variant: str, out: Path, base_path: Path, current: Path | None = None) 
         if out.resolve() in (base_path.resolve(), current.resolve()):
             raise SystemExit("rootfs_variant: FAIL: 输出不得覆盖基座或当前清单")
         op = install_desktop_env if variant == "server-with-desktop" else uninstall_desktop_env
-        previous = load_manifest_full(str(current))
-        n_base = len(previous[0]) + len(previous[1])
-        entries, symlinks = op(*load_manifest_full(str(base_path)), *previous)
+        op_name = "install" if variant == "server-with-desktop" else "uninstall"
+        before_entries, before_symlinks = load_manifest_full(str(current))
+        before_blob = render(variant, before_entries, before_symlinks)
+        n_base = len(before_entries) + len(before_symlinks)
+        entries, symlinks = op(base_entries, base_symlinks, before_entries, before_symlinks)
     blob = render(variant, entries, symlinks)
+    before_names = set(before_entries) | set(before_symlinks)
+    after_names = set(entries) | set(symlinks)
+    added = sorted(after_names - before_names)
+    removed = sorted(before_names - after_names)
+    if current is not None:
+        expected_delta = set(DESKTOP_ENV_LAYER)
+        if op_name == "install" and (set(added) != expected_delta or removed):
+            raise SystemExit("rootfs_variant: FAIL: desktop-env 安装 delta 非精确层集合")
+        if op_name == "uninstall" and (set(removed) != expected_delta or added):
+            raise SystemExit("rootfs_variant: FAIL: desktop-env 卸载 delta 非精确层集合")
+    receipt_data = None
+    if receipt is not None:
+        receipt_data = {
+            "schema": "berry.desktop-env.tx.v1",
+            "op": op_name,
+            "base_manifest_sha256": _sha256(base_blob),
+            "before_manifest_sha256": _sha256(before_blob),
+            "after_manifest_sha256": _sha256(blob),
+            "before_entry_count": len(before_names),
+            "after_entry_count": len(after_names),
+            "added": added,
+            "removed": removed,
+            "headless_before": not (set(DESKTOP_ENV_LAYER) <= before_names),
+            "headless_after": variant == "server-headless",
+            "runtime_chain": False,
+            "assets_semantics": "manifest-only",
+            "rollback": "not-runtime",
+        }
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".berry-manifest-") as temp:
         staged = Path(temp) / "manifest.toml"
@@ -309,7 +359,9 @@ def emit(variant: str, out: Path, base_path: Path, current: Path | None = None) 
         if load_manifest_full(str(staged)) != (entries, symlinks):
             raise SystemExit("rootfs_variant: FAIL: 清单回读不一致")
         staged.replace(out)
-    return n_base, len(entries) + len(symlinks)
+    if receipt_data is not None:
+        _write_receipt(receipt, receipt_data)
+    return n_base, len(after_names)
 
 
 def _selftest() -> int:
@@ -413,9 +465,18 @@ def _selftest() -> int:
         base_entries, base_links, half_entries, ov_links))
     with tempfile.TemporaryDirectory() as tmp:
         bare, installed, restored = (Path(tmp) / n for n in ("base", "desktop", "restored"))
+        install_receipt, uninstall_receipt = (Path(tmp) / n for n in ("install.json", "uninstall.json"))
         emit("server-headless", bare, DEFAULT_BASE)
-        emit("server-with-desktop", installed, DEFAULT_BASE, bare)
-        emit("server-headless", restored, DEFAULT_BASE, installed)
+        emit("server-with-desktop", installed, DEFAULT_BASE, bare, install_receipt)
+        emit("server-headless", restored, DEFAULT_BASE, installed, uninstall_receipt)
+        for path, op, added, removed in (
+            (install_receipt, "install", set(DESKTOP_ENV_LAYER), set()),
+            (uninstall_receipt, "uninstall", set(), set(DESKTOP_ENV_LAYER)),
+        ):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            leg(f"回执：{op} schema", data["schema"] == "berry.desktop-env.tx.v1" and data["op"] == op)
+            leg(f"回执：{op} delta", set(data["added"]) == added and set(data["removed"]) == removed)
+            leg(f"回执：{op} host-only", data["runtime_chain"] is False and data["assets_semantics"] == "manifest-only")
         leg("叠装桌面层：写盘卸载逐字回归", bare.read_bytes() == restored.read_bytes())
         expect_exit("叠装桌面层：不覆盖输入", lambda: emit("server-headless", installed, DEFAULT_BASE, installed))
         installed.write_bytes(render("server-with-desktop", half_entries, ov_links))
@@ -532,6 +593,7 @@ def main() -> int:
     ap.add_argument("--out", help="输出清单路径（schema v1）")
     ap.add_argument("--base", default=str(DEFAULT_BASE), help="基座清单（缺省平台基座表）")
     ap.add_argument("--from-manifest", type=Path, help="核验现有服务器清单后再安装或卸载桌面层")
+    ap.add_argument("--receipt", type=Path, help="写入 host-only desktop-env 事务 JSON 回执")
     ap.add_argument("--list", action="store_true", help="只列变体条目，不写文件")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
@@ -550,7 +612,7 @@ def main() -> int:
         return 0
     if not a.out:
         ap.error("须给 --out（或 --list）")
-    n_base, n_out = emit(a.variant, Path(a.out), Path(a.base), a.from_manifest)
+    n_base, n_out = emit(a.variant, Path(a.out), Path(a.base), a.from_manifest, a.receipt)
     print(f"rootfs_variant: {a.variant} ← {Path(a.base).name}：{n_base} → {n_out} 条 → {a.out}")
     return 0
 
