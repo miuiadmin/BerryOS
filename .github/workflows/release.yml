@@ -415,6 +415,10 @@ jobs:
               --ref "$GITHUB_REF" --event "$GITHUB_EVENT_NAME" --require-boot-version \
               --require-arch aarch64 --require-variant-stamp
           done
+          python3 -B source/tools/verify-release-set.py public-assets \
+            --tag "$TAG" --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+            > "$RUNNER_TEMP/release-set.json"
+          cat "$RUNNER_TEMP/release-set.json" >> "$GITHUB_STEP_SUMMARY"
           python3 source/tools/verify-x86-mini.py public-assets --require-storage \
             --release-record public-assets/build-record.json
           python3 -B source/tools/attach_draft.py public-assets --tag "$TAG" \
