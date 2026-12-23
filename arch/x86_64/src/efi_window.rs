@@ -593,11 +593,9 @@ fn advance_line(window: &Window, columns: usize, rows: usize, cursor: usize) -> 
     if row == bot {
         scroll_up(window, columns, top, bot, 1, top == 0 && bot == rows - 1);
         bot * columns
-    } else if row + 1 >= rows {
-        scroll_up(window, columns, 0, rows - 1, 1, true);
-        (rows - 1) * columns
     } else {
-        (row + 1) * columns
+        // Below a partial region, clamp to the screen edge without appending history.
+        (row + 1).min(rows - 1) * columns
     }
 }
 
@@ -895,6 +893,15 @@ mod tests {
         assert_eq!(HIST_COUNT.load(Relaxed), 0);
         send(b"\x1b[3;0r\x1b[1;6H\x1bMT"); // Above the margin: RI stops at row zero.
         assert_eq!(cell(0, 5), b'T' as u32);
+        // Below the scroll region, IND keeps the column and LF returns to column zero.
+        send(b"\x1b[2;3r\x1b[12;4H\x1bDX\nZ");
+        assert_eq!(cell(0, 0), b'A' as u32);
+        assert_eq!(cell(11, 3), b'X' as u32);
+        assert_eq!(cell(11, 0), b'Z' as u32);
+        send(b"\x1b[12;80Hxy"); // Deferred wrap also stays on the last physical row.
+        assert_eq!(cell(11, 79), b'x' as u32);
+        assert_eq!(cell(11, 0), b'y' as u32);
+        assert_eq!(HIST_COUNT.load(Relaxed), 0);
         send(b"\x1b[r\x1b[12;80HX\x1bDY"); // One full scroll, not two.
         assert_eq!(HIST_COUNT.load(Relaxed), 1);
         assert_eq!(history_line(0)[0][0], b'A' as u32);
