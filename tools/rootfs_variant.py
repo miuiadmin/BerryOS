@@ -305,8 +305,10 @@ def _write_receipt(path: Path, receipt: dict) -> None:
 def emit(variant: str, out: Path, base_path: Path, current: Path | None = None,
          receipt: Path | None = None) -> tuple[int, int]:
     """产件 = plan + render + 落盘；可选生成 host-only 事务回执。"""
+    if receipt is not None and (current is None or variant not in ("server-headless", "server-with-desktop")):
+        raise SystemExit("rootfs_variant: FAIL: --receipt 只用于 server-headless/server-with-desktop install/uninstall")
     base_entries, base_symlinks = load_manifest_full(str(base_path))
-    base_blob = render("server-headless", base_entries, base_symlinks)
+    base_blob = base_path.read_bytes()
     op_name = "derive"
     before_blob = base_blob
     before_entries, before_symlinks = base_entries, base_symlinks
@@ -320,7 +322,7 @@ def emit(variant: str, out: Path, base_path: Path, current: Path | None = None,
         op = install_desktop_env if variant == "server-with-desktop" else uninstall_desktop_env
         op_name = "install" if variant == "server-with-desktop" else "uninstall"
         before_entries, before_symlinks = load_manifest_full(str(current))
-        before_blob = render(variant, before_entries, before_symlinks)
+        before_blob = current.read_bytes()
         n_base = len(before_entries) + len(before_symlinks)
         entries, symlinks = op(base_entries, base_symlinks, before_entries, before_symlinks)
     blob = render(variant, entries, symlinks)
@@ -330,9 +332,12 @@ def emit(variant: str, out: Path, base_path: Path, current: Path | None = None,
     removed = sorted(before_names - after_names)
     if current is not None:
         expected_delta = set(DESKTOP_ENV_LAYER)
-        if op_name == "install" and (set(added) != expected_delta or removed):
+        if op_name == "install" and expected_delta <= before_names:
+            if set(added) or set(removed):
+                raise SystemExit("rootfs_variant: FAIL: desktop-env 重复安装必须保持空 delta")
+        elif op_name == "install" and (set(added) != expected_delta or removed):
             raise SystemExit("rootfs_variant: FAIL: desktop-env 安装 delta 非精确层集合")
-        if op_name == "uninstall" and (set(removed) != expected_delta or added):
+        elif op_name == "uninstall" and (set(removed) != expected_delta or added):
             raise SystemExit("rootfs_variant: FAIL: desktop-env 卸载 delta 非精确层集合")
     receipt_data = None
     if receipt is not None:
@@ -477,6 +482,13 @@ def _selftest() -> int:
             leg(f"回执：{op} schema", data["schema"] == "berry.desktop-env.tx.v1" and data["op"] == op)
             leg(f"回执：{op} delta", set(data["added"]) == added and set(data["removed"]) == removed)
             leg(f"回执：{op} host-only", data["runtime_chain"] is False and data["assets_semantics"] == "manifest-only")
+            leg(f"回执：{op} 文件摘要", data["after_manifest_sha256"] == _sha256((installed if op == "install" else restored).read_bytes())
+                  and data["before_manifest_sha256"] == _sha256((bare if op == "install" else installed).read_bytes()))
+        duplicate, duplicate_receipt = Path(tmp) / "duplicate", Path(tmp) / "duplicate.json"
+        emit("server-with-desktop", duplicate, DEFAULT_BASE, installed, duplicate_receipt)
+        duplicate_data = json.loads(duplicate_receipt.read_text(encoding="utf-8"))
+        leg("回执：重复安装空 delta", duplicate_data["added"] == [] and duplicate_data["removed"] == [])
+        expect_exit("回执：禁止 cli derive", lambda: emit("cli", Path(tmp) / "cli.toml", DEFAULT_BASE, None, Path(tmp) / "bad.json"))
         leg("叠装桌面层：写盘卸载逐字回归", bare.read_bytes() == restored.read_bytes())
         expect_exit("叠装桌面层：不覆盖输入", lambda: emit("server-headless", installed, DEFAULT_BASE, installed))
         installed.write_bytes(render("server-with-desktop", half_entries, ov_links))

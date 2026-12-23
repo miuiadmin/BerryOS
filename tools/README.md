@@ -204,7 +204,12 @@ JSON 精确字段：`schema="berry.bringup-record.v1"`、上述六个身份字�
 
 `cargo nextest run --locked --manifest-path user/berry-svcctl/Cargo.toml --target "$(rustc --print host-tuple)" --test app_reload_mock` 执行 `AppReloadRequest{expected_generation,candidate,context}` → `AppReloadAck` 的本地控制模型。夹具直接复用 `BuiReloadSession::apply`：成功映射 `generation/changed` ACK；坏 BUI1、撤权、User build、应用拒绝和旧代映射失败 ACK，并断言 active bytes 与 generation 保持。另跑 `bui_tool_parity` 对拍实际 `mkbui.py` 产物。
 
-`AppReloadHost` 进一步把 ACK 约束为单槽生命周期：`Idle → Pending → take_ack() → Idle`；未消费时同 request id 返回 `Duplicate(ack)`，不同 id 返回 `Busy`，消费后旧 id 返回 `StaleRequestId`。该 adapter 仍只复用 `BuiReloadSession::apply`，不创建 wire、不接 svcmgr/guest。回执仍固定 `app_reload_wire=NOT_IMPLEMENTED`、`guest_confirmed=false`、`spawn_or_window=NOT_PROVEN`；不宣称已接入真实 guest 进程重载或新呈现帧。
+该回执是 host 缓冲/门控事务证据，`app_reload_wire=NOT_IMPLEMENTED`、`guest_confirmed=false`、`spawn_or_window=NOT_PROVEN`；不宣称已接入 svcmgr、真实 guest 进程重载或新呈现帧。
+
+### Desktop-env receipt 摘要链
+
+回执中的 `base/before/after_manifest_sha256` 是对应最终写盘 manifest 文件的原始字节 SHA-256（不是另一份 canonical render）；因此 install 的 `after` 必须等于后续 uninstall 的 `before`。重复安装允许且必须生成 `added=[]/removed=[]` 空 delta。`--receipt` 仅接受 `server-headless`/`server-with-desktop` 的 current manifest 事务；仍固定 `runtime_chain=false`、`assets_semantics=manifest-only`、`rollback=not-runtime`。
+
 
 执行：
 
