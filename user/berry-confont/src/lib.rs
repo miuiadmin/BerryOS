@@ -12,6 +12,8 @@
 
 #![no_std]
 
+pub mod vt;
+
 #[path = "font_data.rs"]
 mod font_data;
 

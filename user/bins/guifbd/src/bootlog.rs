@@ -11,7 +11,7 @@
 //!   整幅滚动 [`scroll_up`]（屏满后每轮至多一次）、
 //!   脏区推导 [`dirty_rect`]（滚动了整幅、否则只画新增行带）、自证行前缀常量。
 //! - **guest 胶水**（`cfg(target_env = "musl")`）：[`BootLog`]——`Face`
-//!   （`Box::leak`，分配次序在 band_cache 之后）、op=8 跟随读缓冲（堆上）、
+//!   （`Box`，分配次序在 band_cache 之后）、op=8 跟随读缓冲（堆上）、
 //!   跟随节流、心跳、停绘记账与 `max_ms` 量具。读不到、认不出、做不了的输入
 //!   一律降级（不喂、不画、照旧跟随），不 panic。
 //!
@@ -56,7 +56,7 @@ impl StopWhy {
     }
 }
 
-/// 先到者停绘。两个条件同拍都真时取 `Launch`（确定性裁决；实际时序上
+/// 先到者停绘。两个条件同拍都真时取 `Present`（确定性裁决；实际时序上
 /// `LAUNCH ok` 在首帧呈现之后才打，present 先到）。
 pub const fn first_stop(saw_launch_ok: bool, presented: bool) -> Option<StopWhy> {
     if presented {
@@ -376,7 +376,7 @@ pub fn dirty_rect(delta: &Delta, lay: &Layout, extra: Option<u16>, scale: usize)
 // guest 胶水（musl 侧）：verbose 文字面
 // ================================================================================================
 
-#[cfg(target_env = "musl")]
+#[cfg(any(target_env = "musl", test))]
 mod glue {
     use super::*;
     use alloc::boxed::Box;
@@ -401,9 +401,9 @@ mod glue {
     /// `LAUNCH ok` 行（停绘判据一）。
     const LAUNCH_OK: &[u8] = b"LAUNCH ok";
 
-    /// 文字面状态体（`Box::leak` 常驻，分配次序在 band_cache 之后）。
+    /// 文字面状态体（`Box` 常驻，分配次序在 band_cache 之后）。
     pub struct BootLog {
-        face: &'static mut Face,
+        face: Box<Face>,
         /// 格子版式：按「屏 ÷ 放大倍数」算（[`Layout::for_screen`]），像素量乘回 `scale` 才是屏上的位置。
         lay: Layout,
         /// 文字放大倍数（[`pick_scale`]）。
@@ -413,7 +413,7 @@ mod glue {
         h: usize,
         fg: u32,
         bg: u32,
-        buf: &'static mut [u8],
+        buf: Box<[u8]>,
         cur: [u64; FOLLOW_V2_CPUS],
         last_poll_ns: u64,
         last_line_ns: u64,
@@ -431,30 +431,37 @@ mod glue {
         /// 读口记账：调用次数 / 出错次数（出错只计数，照旧跟随）。
         pub polls: u32,
         pub poll_errs: u32,
-        /// 首读 op=0 前缀（cur=1 的补首字节证据）；首次 op=8 成功前跨失败保留。
+        /// 首读 op=0 前缀（cur=1 的补首字节证据）；CPU0 首段进展前跨失败和忙回包保留。
         first_prefix: Option<[u8; PREFIX_BYTES]>,
     }
 
     impl BootLog {
-        /// 起面：版式 → `Face::for_layout`（`Box::leak`）→ op=8 缓冲（堆）→
+        /// 起面：版式 → `Face::for_layout`（`Box`）→ op=8 缓冲（堆）→
         /// 先 `feed` 装载器日志，再首次 op=8（游标 [`KLOG_FIRST_CURSOR`]）→
         /// `feed_follow`。版式或面构造不成立、或堆不够 → `None`（不起面、照今天走）。
         pub fn new(w: usize, h: usize, stride_px: usize, fmt: PixelFormat, loader_log: &[u8], now_ns: u64) -> Option<BootLog> {
+            let mut bl = Self::prepare(w, h, stride_px, fmt, loader_log, now_ns)?;
+            let _ = bl.follow(now_ns);
+            bl.rows_on = bl.face.shown();
+            Some(bl)
+        }
+
+        // 与取样分开：宿主对同一条渲染路径重放 op=8 回包，不执行来宾系统调用。
+        fn prepare(w: usize, h: usize, stride_px: usize, fmt: PixelFormat, loader_log: &[u8], now_ns: u64) -> Option<BootLog> {
             if w == 0 || h == 0 || w > u16::MAX as usize || h > u16::MAX as usize {
                 return None;
             }
             let scale = pick_scale(w as u16, h as u16);
             let lay = Layout::for_screen((w / scale) as u16, (h / scale) as u16);
             let face = Box::new(Face::for_layout(&lay)?);
-            // 两处分配都可失败：显示服务只有 4 MiB 静态堆，宽幅帧缓存的带缓存先占
+            // 显示服务只有 4 MiB 静态堆，宽幅帧缓存的带缓存先占
             // （门 = 堆 − 保留额，lib `BAND_CACHE_RESERVE` 给本面留了位置；2026-12-01
             // 前门等于整堆，1920 宽上这里分不到）——堆不够仍返回 `None`（不起
             // 文字面），不中止。
             let mut vbuf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
             vbuf.try_reserve_exact(KLOG_BUF_LEN).ok()?;
             vbuf.resize(KLOG_BUF_LEN, 0);
-            let buf: &'static mut [u8] = Box::leak(vbuf.into_boxed_slice());
-            let face: &'static mut Face = Box::leak(face);
+            let buf = vbuf.into_boxed_slice();
             let mut bl = BootLog {
                 face,
                 lay,
@@ -485,9 +492,6 @@ mod glue {
                 let d = bl.face.feed(loader_log);
                 bl.note_delta(&d, now_ns);
             }
-            // 首次跟随读：整环回放（见模块头「首读游标」注）。
-            let _ = bl.follow(now_ns);
-            bl.rows_on = bl.face.shown();
             Some(bl)
         }
 
@@ -495,8 +499,8 @@ mod glue {
         fn follow(&mut self, now_ns: u64) -> Option<Delta> {
             self.last_poll_ns = now_ns;
             // 短请求给的是环尾；借用跟读缓冲取整环快照，只保存前缀。
-            // 首读证据只在还没有成功回包时取；失败重试时沿用同一份前缀，
-            // 直到 op=8 首次成功消费后清掉（cur=1 的首字节只在此时可补）。
+            // 只在首轮取前缀；失败重试或 CPU0 忙回包时沿用同一份证据，
+            // 直到 CPU0 消费数据或证据失效后清掉（cur=1 的首字节只在此时可补）。
             if self.first_prefix.is_none() && self.polls == 0 {
                 let mut prefix = [0u8; PREFIX_BYTES];
                 if berry_sys::berry_telemetry_klog_snapshot(
@@ -506,21 +510,31 @@ mod glue {
                     self.first_prefix = Some(prefix);
                 }
             }
-            let first = self.first_prefix.as_ref();
             let hdr = FollowHdrV2::request(self.cur);
             self.buf[..FOLLOW_V2_HDR_BYTES].copy_from_slice(&hdr.to_bytes());
             let r = berry_telemetry_klog_follow_v2(self.buf.as_mut_ptr(), self.buf.len());
+            self.consume(r, now_ns)
+        }
+
+        fn consume(&mut self, r: i32, now_ns: u64) -> Option<Delta> {
+            let first = self.first_prefix.as_ref();
             self.polls += 1;
             if r < FOLLOW_V2_HDR_BYTES as i32 || r as usize > self.buf.len() {
                 self.poll_errs += 1;
                 return None;
             }
             let got = r as usize;
-            let Some((d, rh)) = feed_with_prefix(self.face, &self.buf[..got], first) else {
+            let Some((d, rh)) = feed_with_prefix(&mut self.face, &self.buf[..got], first) else {
                 self.poll_errs += 1;
                 return None;
             };
-            self.first_prefix = None;
+            // 写者忙时 op=8 可以只返回头（甚至其他核的数据）。只有 CPU0
+            // 仍在起点且证据有效才继续等；进展、回卷或 gap 都永久作废。
+            if rh.n[0] != 0 || rh.cur[0] != KLOG_FIRST_CURSOR || rh.gap & 1 != 0
+                || !(KLOG_FIRST_CURSOR..=RING_BYTES as u64).contains(&rh.pos[0])
+            {
+                self.first_prefix = None;
+            }
             self.cur = rh.next_cursors();
             self.note_delta(&d, now_ns);
             Some(d)
@@ -584,6 +598,15 @@ mod glue {
             }
             let t0 = now_ns;
             let d = self.follow(now_ns)?;
+            let rect = self.repaint(fb, d)?;
+            let mut end = 0u64;
+            if berry_clock_read(CLOCK_MONOTONIC, &mut end) == 0 {
+                self.note_ms(end.saturating_sub(t0));
+            }
+            Some(rect)
+        }
+
+        fn repaint(&mut self, fb: &mut [u32], d: Delta) -> Option<gp::Rect> {
             let scrolled = d.scrolled > 0;
             // 没有新行上屏（只有被过滤的行或半行）：不画、心跳原样留着
             // （心跳的秒数推进归 `heartbeat`）。
@@ -606,13 +629,14 @@ mod glue {
                 );
             }
             let (a, b) = if scrolled {
-                // 搬完后只有底部 s 行是空的，加上旧心跳行上移后的位置；整窗
-                // 都滚出去了（s ≥ shown）就整窗重画。
+                // 搬完后，新增行可能多于实际滚动行数：底部空行和本轮新行都要
+                // 重画；旧心跳上移后的位置也必须并入脏带。
                 let shown = self.face.shown();
                 if shown == 0 {
                     return None;
                 }
-                let mut lo = if s >= shown { 0 } else { shown - s };
+                let added = d.new_rows.min(u32::from(shown)) as u16;
+                let mut lo = shown - added;
                 if self.hb_row != u16::MAX {
                     lo = lo.min(self.hb_row.saturating_sub(s));
                 }
@@ -625,16 +649,10 @@ mod glue {
                 self.hb_row = u16::MAX;
                 self.hb_secs = u32::MAX;
             }
-            // t0 是本拍进入时刻；绘制完成后再读一次单调钟，max_ms 才反映
-            // follow + 滚动 + 重画的真实耗时（失败/无新行早退不加读口）。
-            let mut end = 0u64;
-            if berry_clock_read(CLOCK_MONOTONIC, &mut end) == 0 {
-                self.note_ms(end.saturating_sub(t0));
-            }
             Some(rect)
         }
 
-        /// 心跳：距上一新行超过 1 秒时在末行右端画 `waiting <最近服务> <秒>s`
+        /// 心跳：距上一新行超过 1 秒时在末行或下一空行右端画 `waiting <最近服务> <秒>s`
         /// （文字形态的等待指示；不进串口）；秒数变了才重画。返回要推的行带。
         pub fn heartbeat(&mut self, now_ns: u64, fb: &mut [u32]) -> Option<gp::Rect> {
             if !self.active || !heartbeat_due(self.last_line_ns, now_ns) {
@@ -654,18 +672,33 @@ mod glue {
             let last = shown - 1;
             let mut tmp = [0u8; 40];
             let n = self.face.heartbeat(&mut tmp, secs)?;
-            // 擦旧心跳 + 重画末行，再把心跳落在末行右端。
-            let a = if self.hb_row != u16::MAX { self.hb_row.min(last) } else { last };
-            self.paint_rows(fb, a, last);
             let lay = self.lay;
             let scale = self.scale;
-            let x = lay.right_align_x(n as u16) as usize * scale;
-            let (_, ry, _, _) = lay.row_rect(last);
-            paint_ascii(fb, self.stride_px, self.w, self.h, x, ry as usize * scale, &tmp[..n], self.fg, scale);
+            // 格数包含宽字尾格。先按格判空，再转换到像素；不能把 x 像素当列号。
+            let target = if n > usize::from(lay.cols) {
+                None
+            } else if self.face.row(last).n() <= lay.cols - n as u16 {
+                Some(last)
+            } else {
+                (shown < lay.rows).then_some(shown)
+            };
+            let old = (self.hb_row != u16::MAX).then_some(self.hb_row);
             self.hb_secs = secs;
-            self.hb_row = last;
+            self.hb_row = target.unwrap_or(u16::MAX);
+            // 秒数增加了一位时可能放不下；仍要传输擦除旧心跳的脏行。
+            let (a, b) = match (old, target) {
+                (None, None) => return None,
+                (Some(i), None) | (None, Some(i)) => (i, i),
+                (Some(i), Some(j)) => (i.min(j), i.max(j)),
+            };
+            self.paint_rows(fb, a, b);
+            if let Some(y) = target {
+                let x = lay.right_align_x(n as u16) as usize * scale;
+                let (_, ry, _, _) = lay.row_rect(y);
+                paint_ascii(fb, self.stride_px, self.w, self.h, x, ry as usize * scale, &tmp[..n], self.fg, scale);
+            }
             let (rx, ry0, rw, rh) = lay.row_rect(a);
-            let height = (u32::from(last) - u32::from(a) + 1) * u32::from(rh);
+            let height = (u32::from(b) - u32::from(a) + 1) * u32::from(rh);
             Some(scaled_rect(rx, ry0, rw, height, scale))
         }
 
@@ -709,9 +742,101 @@ mod glue {
             self.face.shown()
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn incremental_crossing_matches_full_repaint() {
+            for (w, h, rows) in [(1920, 1080, 32), (1088, 1920, 59), (800, 600, 36)] {
+                for (before, add) in [(rows - 2, 4), (rows - 2, 2), (rows, 4), (1, rows + 5)] {
+                    let lines = "row\n".repeat(before);
+                    let mut b = BootLog::prepare(w, h, w, PixelFormat::Rgbx, lines.as_bytes(), 1).unwrap();
+                    let mut inc = vec![0; w * h];
+                    b.first_frame(&mut inc);
+                    let d = b.face.feed("A中B\n".repeat(add).as_bytes());
+                    assert_eq!(d.new_rows, add as u32);
+                    assert_eq!(d.scrolled as usize, (before + add).saturating_sub(rows));
+                    b.repaint(&mut inc, d).unwrap();
+                    let mut full = vec![0; inc.len()];
+                    b.first_frame(&mut full);
+                    assert_eq!(
+                        inc.iter().zip(&full).position(|(a, b)| a != b),
+                        None,
+                        "{w}x{h} {before}+{add}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn heartbeat_respects_text_and_clears_stale_overlay() {
+            // 66 columns: the 15-column heartbeat fits at 9s but not at 10s.
+            let (w, h) = (1088, 672);
+            let lines = format!("{}vblk: {}中\n", "row\n".repeat(19), "x".repeat(43));
+            let mut b = BootLog::prepare(w, h, w, PixelFormat::Rgbx, lines.as_bytes(), 1).unwrap();
+            let mut fb = vec![0; w * h];
+            b.first_frame(&mut fb);
+            let text = fb.clone();
+            b.heartbeat(9_000_000_001, &mut fb).unwrap();
+            assert!(fb != text);
+            b.heartbeat(10_000_000_001, &mut fb).unwrap();
+            assert!(
+                fb == text,
+                "old heartbeat must disappear without covering the final wide cell"
+            );
+            assert!(b.heartbeat(11_000_000_001, &mut fb).is_none());
+            let line = format!("vblk: {}\n", "x".repeat(60));
+            let mut b = BootLog::prepare(w, h, w, PixelFormat::Rgbx, line.as_bytes(), 1).unwrap();
+            b.first_frame(&mut fb);
+            let original = fb.clone();
+            let rect = b.heartbeat(1_000_000_001, &mut fb).unwrap();
+            assert_eq!(rect.y, 48);
+            assert_eq!(&fb[..w * 48], &original[..w * 48]);
+            let d = b.face.feed(b"next\n");
+            b.repaint(&mut fb, d).unwrap();
+            let mut full = vec![0; fb.len()];
+            b.first_frame(&mut full);
+            assert!(fb == full);
+        }
+
+        #[test]
+        fn cpu0_prefix_waits_for_progress_not_just_success() {
+            let title = b"BerryOS boot line with a long enough overlapping snapshot\n";
+            for case in 0..4 {
+                let mut b = BootLog::prepare(800, 600, 800, PixelFormat::Rgbx, &[], 1).unwrap();
+                b.first_prefix = Some(title[..PREFIX_BYTES].try_into().unwrap());
+                assert!(b.consume(-1, 2).is_none());
+                assert!(b.first_prefix.is_some());
+                let mut hdr = FollowHdrV2::request(b.cur);
+                hdr.pos[0] = title.len() as u64;
+                match case {
+                    1 => hdr.gap = 1,
+                    2 => hdr.pos[0] = RING_BYTES as u64 + 1,
+                    3 => hdr.cur[0] = 2,
+                    _ => {}
+                }
+                b.buf[..FOLLOW_V2_HDR_BYTES].copy_from_slice(&hdr.to_bytes());
+                b.consume(FOLLOW_V2_HDR_BYTES as i32, 3).unwrap();
+                assert_eq!(b.first_prefix.is_some(), case == 0);
+                if case != 0 {
+                    continue;
+                }
+                hdr.n[0] = (title.len() - 1) as u32;
+                hdr.cur[0] = hdr.pos[0];
+                let len = FOLLOW_V2_HDR_BYTES + title.len() - 1;
+                b.buf[..FOLLOW_V2_HDR_BYTES].copy_from_slice(&hdr.to_bytes());
+                b.buf[FOLLOW_V2_HDR_BYTES..len].copy_from_slice(&title[1..]);
+                b.consume(len as i32, 4).unwrap();
+                assert!(b.first_prefix.is_none());
+                assert_eq!(b.face.row(0).cells(), &title[..title.len() - 1]);
+            }
+        }
+    }
 }
 
-#[cfg(target_env = "musl")]
+#[cfg(any(target_env = "musl", test))]
 pub use glue::{BootLog, KLOG_BUF_LEN, KLOG_DATA_MAX, KLOG_FIRST_CURSOR};
 
 #[cfg(test)]
@@ -719,9 +844,9 @@ mod tests {
     use super::*;
     use berry_bootlog::Face;
 
-    /// 停绘条件：都没发生不停；`LAUNCH ok` 优先；只有 present 走 present。
+    /// 停绘条件：都没发生不停；两个同时发生时优先 present。
     #[test]
-    fn first_stop_prefers_launch_and_handles_none() {
+    fn first_stop_prefers_present_and_handles_none() {
         assert_eq!(first_stop(false, false), None);
         assert_eq!(first_stop(true, false), Some(StopWhy::Launch));
         assert_eq!(first_stop(false, true), Some(StopWhy::Present));

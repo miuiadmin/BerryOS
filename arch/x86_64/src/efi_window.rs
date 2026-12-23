@@ -27,43 +27,9 @@ use berry_confont as confont;
 mod gop;
 pub(crate) use gop::Window;
 
-/// Linux VT 缺省 16 色板（0x00RRGGBB，BGRX 内存序直写）。
-const PALETTE: [u32; 16] = [
-    0x0000_0000, 0x00AA_0000, 0x0000_AA00, 0x00AA_5500, 0x0000_00AA, 0x00AA_00AA, 0x0000_AAAA, 0x00AA_AAAA,
-    0x0055_5555, 0x00FF_5555, 0x0055_FF55, 0x00FF_FF55, 0x0055_55FF, 0x00FF_55FF, 0x0055_FFFF, 0x00FF_FFFF,
-];
-
-/// 属性标记位。
-const BOLD: u8 = 1;
-const DIM: u8 = 2;
-const UNDERLINE: u8 = 4;
-const REVERSE: u8 = 8;
-
-/// 颜色编码：`0x01..` = 基本色板下标（0..=15，值 = 0x0100_0000|idx，
-/// 粗体在解析时促亮）；`0x02..` = 精确 RGB（值 = 0x0200_0000|rgb）。
-const BASIC: u32 = 0x0100_0000;
-const EXACT: u32 = 0x0200_0000;
-
-/// 256 色 → RGB（Linux VT 同式：16 色板 + 6×6×6 立方 + 24 级灰）。
-fn color_256(n: u32) -> u32 {
-    match n {
-        0..=15 => PALETTE[n as usize],
-        16..=231 => {
-            let v = n - 16;
-            let level = [0u32, 95, 135, 175, 215, 255];
-            let (r, g, b) = ((v / 36) as usize, ((v % 36) / 6) as usize, (v % 6) as usize);
-            (level[r] << 16) | (level[g] << 8) | level[b]
-        }
-        232..=255 => {
-            let gray = 8 + 10 * (n - 232);
-            (gray << 16) | (gray << 8) | gray
-        }
-        _ => 0,
-    }
-}
-
-/// cell：[码点, 前景(已解析含反显交换), 背景 | 下划线<<24]。码点 0 = 空白。
-type Cell = [u32; 3];
+use confont::vt::{csi_params, effective, Cell, Pen, BASIC, UNDERLINE, WIDE_TAIL};
+#[cfg(test)]
+use confont::vt::PALETTE;
 
 const MAX_COLS: usize = 160;
 const MAX_ROWS: usize = 52;
@@ -148,43 +114,12 @@ static SCROLLBACK: AtomicUsize = AtomicUsize::new(0);
 static HIST_NEXT: AtomicU8 = AtomicU8::new(0);
 static HIST_COUNT: AtomicU8 = AtomicU8::new(0);
 
-/// 解析后的有效前景色（粗体促亮、暗淡压暗）。
-fn effective(kind: u32, flags: u8) -> u32 {
-    let base = kind & 0x00FF_FFFF;
-    if kind & 0xFF00_0000 == BASIC {
-        let idx = if flags & BOLD != 0 && base < 8 { base + 8 } else { base };
-        let c = PALETTE[idx as usize & 15];
-        if flags & DIM != 0 {
-            (c >> 1) & 0x007F_7F7F
-        } else {
-            c
-        }
-    } else if flags & DIM != 0 {
-        (base >> 1) & 0x007F_7F7F
-    } else {
-        base
-    }
+fn pen() -> Pen {
+    Pen { fg: FG.load(Relaxed), bg: BG.load(Relaxed), flags: FLAGS.load(Relaxed) }
 }
 
-/// 背景解析：不受粗体/暗淡（Linux VT 强度语义只作用前景）。
-fn bg_color() -> u32 {
-    let kind = BG.load(Relaxed);
-    let base = kind & 0x00FF_FFFF;
-    if kind & 0xFF00_0000 == BASIC {
-        PALETTE[base as usize & 15]
-    } else {
-        base
-    }
-}
-
-/// 写时解析的 cell 值（反显交换、下划线入位）。
 fn current_cell(cp: u32) -> Cell {
-    let flags = FLAGS.load(Relaxed);
-    let (mut f, mut b) = (effective(FG.load(Relaxed), flags), bg_color());
-    if flags & REVERSE != 0 {
-        core::mem::swap(&mut f, &mut b);
-    }
-    [cp, f, b | ((flags & UNDERLINE) as u32) << 24]
+    pen().cell(cp)
 }
 
 fn blend(fg: u32, bg: u32, a: u32) -> u32 {
@@ -274,9 +209,6 @@ fn blit_wide(window: &Window, x: usize, y: usize, glyph: &[u8; 32], cell: Cell) 
         }
     }
 }
-
-// Not a Unicode scalar. Redrawing this slot as a blank would erase the right half.
-const WIDE_TAIL: u32 = u32::MAX;
 
 /// 单格渲染，宽字尾格由头格覆盖。
 fn render_cell(window: &Window, _columns: usize, x: usize, y: usize, cell: Cell) {
@@ -501,102 +433,12 @@ fn leave_scrollback(window: &Window, columns: usize, rows: usize) {
     }
 }
 
-/// CSI 参数解析：'?' 前缀 + 分号/冒号数值表（空段 = 0；越界段饱和 u32；
-/// ':' 冒号子参并作分隔——SGR 38:5:N 罕见形态折到 38;5;N）。
-fn csi_params(buf: &[u8], len: usize) -> (bool, [u32; 8], usize) {
-    let mut private = false;
-    let mut vals = [0u32; 8];
-    let mut n = 0;
-    let mut cur: u32 = 0;
-    let mut any = false;
-    for i in 0..len {
-        let b = buf[i];
-        if b == b'?' && i == 0 {
-            private = true;
-            continue;
-        }
-        if b.is_ascii_digit() {
-            cur = cur.saturating_mul(10).saturating_add((b - b'0') as u32);
-            any = true;
-        } else if b == b';' || b == b':' {
-            if n < 8 {
-                vals[n] = if any { cur } else { 0 };
-                n += 1;
-            }
-            cur = 0;
-            any = false;
-        }
-    }
-    if n < 8 {
-        vals[n] = if any { cur } else { 0 };
-        n += 1;
-    }
-    (private, vals, n)
-}
-
-/// SGR（最终字节 'm'）。参数流逐段消费（38/48 扩展取后续段）。
 fn apply_sgr(vals: &[u32; 8], n: usize) {
-    let mut i = 0;
-    while i < n {
-        let v = vals[i];
-        match v {
-            0 => {
-                FG.store(BASIC | 7, Relaxed);
-                BG.store(BASIC, Relaxed);
-                FLAGS.store(0, Relaxed);
-            }
-            1 => {
-                FLAGS.fetch_or(BOLD, Relaxed);
-            }
-            2 => {
-                FLAGS.fetch_or(DIM, Relaxed);
-            }
-            4 => {
-                FLAGS.fetch_or(UNDERLINE, Relaxed);
-            }
-            7 => {
-                FLAGS.fetch_or(REVERSE, Relaxed);
-            }
-            22 => {
-                FLAGS.fetch_and(!(BOLD | DIM), Relaxed);
-            }
-            24 => {
-                FLAGS.fetch_and(!UNDERLINE, Relaxed);
-            }
-            27 => {
-                FLAGS.fetch_and(!REVERSE, Relaxed);
-            }
-            30..=37 => FG.store(BASIC | (v - 30), Relaxed),
-            90..=97 => FG.store(BASIC | (v - 90 + 8), Relaxed),
-            40..=47 => BG.store(BASIC | (v - 40), Relaxed),
-            100..=107 => BG.store(BASIC | (v - 100 + 8), Relaxed),
-            39 => FG.store(BASIC | 7, Relaxed),
-            49 => BG.store(BASIC, Relaxed),
-            38 | 48 => {
-                // 38;5;N 或 38;2;R;G;B（48 同）。
-                let kind = v;
-                let mode = vals.get(i + 1).copied().unwrap_or(0);
-                if mode == 5 {
-                    if let Some(&x) = vals.get(i + 2) {
-                        let c = EXACT | color_256(x);
-                        if kind == 38 { FG.store(c, Relaxed) } else { BG.store(c, Relaxed) }
-                    }
-                    i += 2;
-                } else if mode == 2 {
-                    let (r, g, b) = (
-                        vals.get(i + 2).copied().unwrap_or(0).min(255),
-                        vals.get(i + 3).copied().unwrap_or(0).min(255),
-                        vals.get(i + 4).copied().unwrap_or(0).min(255),
-                    );
-                    let c = EXACT | (r << 16) | (g << 8) | b;
-                    if kind == 38 { FG.store(c, Relaxed) } else { BG.store(c, Relaxed) }
-                    i += 4;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
+    let mut p = pen();
+    p.sgr(&vals[..n], Pen::default());
+    FG.store(p.fg, Relaxed);
+    BG.store(p.bg, Relaxed);
+    FLAGS.store(p.flags, Relaxed);
 }
 
 /// cell 置空 + 像素填背景（整格擦）。
@@ -619,7 +461,7 @@ fn erase_cells(window: &Window, columns: usize, from: usize, to: usize) {
 
 /// CSI 分发（final 字节 0x40..=0x7E）。
 fn dispatch_csi(window: &Window, columns: usize, rows: usize, fin: u8, buf: &[u8], len: usize) {
-    let (private, vals, n) = csi_params(buf, len);
+    let (private, vals, n) = csi_params(&buf[..len]);
     let cursor = CURSOR.load(Relaxed).min(rows * columns - 1); // 入口夹紧护不变量
     let (top, bot) = region_of(rows);
     hide_cursor(window, columns, cursor);

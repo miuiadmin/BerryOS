@@ -4718,7 +4718,12 @@ pub(crate) fn main() {
     // 文字面起不来；lib `BAND_CACHE_RESERVE`）。分配次序写死（契约 §0）：带缓存
     // 先、开机面状态体后——开机面的首帧内容要在接管 TRANSFER 之前定进缓冲，
     // 所以带缓存提到 FBW/vio_init 之前分配（它只依赖帧宽）。——
+    // Non-GUI serial mirroring needs a RAM shadow for wide-cell editing.
+    // Prefer that screen over optional band caches on unusually tall displays.
+    let vt_bytes = (w / 8).saturating_mul(h / 16).saturating_mul(core::mem::size_of::<berry_confont::vt::Cell>());
     let band_cache: Option<&'static mut [u32]> = match band_cache_bytes(w as u32) {
+        Some(bytes) if !gui && bytes.saturating_add(vt_bytes).saturating_add(32 << 10)
+            > guifbd::BAND_CACHE_HEAP => None,
         Some(bytes) => {
             let mut v: Vec<u32> = Vec::new();
             match v.try_reserve_exact(bytes / 4) {
