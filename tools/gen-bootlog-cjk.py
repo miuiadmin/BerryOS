@@ -118,7 +118,8 @@ BOOT_WINDOW_CPS = (
 #   2026-12-10 再钉（CP-13/14/19 批：ktest/调度器新串带进新码点——narrow 23 / wide 1286，原始码点 1386）；
 #   同批提交里改了串没重产的，火车装配点会自动重产并重钉（merge-train stage_derived_artifacts）。
 # ARM64 日志复验：同步主线扫描计数 1387；码点表、位图及占位框下标均不变。
-GOLDEN_SHA256 = "5c055a31258cc84fe613bf19bc9760eabfd44d675d77aa16680e7bc3a3b50880"
+# #329 的折行样本新增「後」和 6 个半角假名/标记：扫描 1394；字源收「後」，23 窄 + 1287 宽。
+GOLDEN_SHA256 = "bcb4062896c063b034be7e72fc6a269450f1154edd1ce772ef0d20734a1cb0ae"
 
 try:
     from PIL import Image, ImageDraw, ImageFont  # type: ignore
