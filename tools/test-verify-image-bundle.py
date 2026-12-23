@@ -103,7 +103,12 @@ class BundleTest(unittest.TestCase):
         self.assert_rejected("unexpected etc/berry-variant", *strict)
         pack(0xAA64, 183, 183)
         self.manifest.rename(self.root / "SHA256SUMS-image.txt")
-        self.shell_fixture(b"bsh> type guifbd\nguifbd not found\ncli-efi-ok\nbsh> ")
+        self.shell_fixture(
+            b"bsh> type guifbd\nguifbd not found\n"
+            b"bsh is /bin/bsh\ncli-efi-ok\n"
+            b"mem: total=128K reserved=16K alloc=32K free=80K committed=48K\n"
+            b"bsh> "
+        )
         for extra, reason in [([], "etc/berry-variant"),
                               ([(stamp[0], b"shell")], "etc/berry-variant"),
                               ([stamp, (b"bin/gui-wmd", b"unexpected")], "desktop entry")]:
@@ -195,20 +200,43 @@ class BundleTest(unittest.TestCase):
         (self.root / self.names[2]).write_bytes(b"BerryOS boot 0.2.1-beta.1 (fixture)\r\n" + serial)
         self.write_record()
 
+    def shell_ok(self):
+        return (
+            b"bsh> type guifbd\nguifbd not found\n"
+            b"bsh is /bin/bsh\ncli-efi-ok\n"
+            b"mem: total=128K reserved=16K alloc=32K free=80K committed=48K\n"
+            b"bsh> "
+        )
+
     def test_shell_artifact_uses_own_files_and_command_evidence(self):
-        self.shell_fixture(b"bsh> type guifbd\n\nguifbd not found\ncli-efi-ok\n")
+        self.shell_fixture(self.shell_ok())
         self.assertEqual(self.run_verify("--variant", "shell").returncode, 0)
         self.assert_rejected("unexpected, invalid, or duplicate checksum entry")
 
+    def test_shell_requires_bsh_identity_memory_and_return_prompt(self):
+        good = self.shell_ok()
+        for bad, reason in [
+            (good.replace(b"bsh is /bin/bsh", b"bsh is /bin/sh"), "no complete CLI EFI command evidence"),
+            (good.replace(b"mem: total=128K reserved=16K alloc=32K free=80K committed=48K", b"free: 80K"), "no complete CLI EFI command evidence"),
+            (good[:-5], "no complete CLI EFI command evidence"),
+            (good.replace(b"bsh> ", b"bsh>", 1), "no complete CLI EFI command evidence"),
+        ]:
+            with self.subTest(bad=bad):
+                self.shell_fixture(bad)
+                self.assert_rejected(reason, "--variant", "shell")
+
     def test_shell_rejects_transcript_without_same_boot_command_result(self):
-        for tail in (b"bsh> run echo cli-efi-ok\n", b"bsh>\nguifbd not found\nBerryOS boot 0.2.1-beta.1 (next)\ncli-efi-ok\n"):
+        for tail in (
+            b"bsh> run echo cli-efi-ok\n",
+            b"bsh> type guifbd\nguifbd not found\nBerryOS boot 0.2.1-beta.1 (next)\ncli-efi-ok\n",
+        ):
             with self.subTest(tail=tail):
                 self.shell_fixture(tail)
                 self.assert_rejected("no complete CLI EFI command evidence", "--variant", "shell")
 
     def test_flat_release_selects_each_checksum_table(self):
         self.manifest.rename(self.root / "SHA256SUMS-image.txt")
-        self.shell_fixture(b"bsh>\nguifbd not found\ncli-efi-ok\n")
+        self.shell_fixture(self.shell_ok())
         self.manifest.rename(self.root / "SHA256SUMS-shell.txt")
         for variant in ("full", "shell"):
             with self.subTest(variant=variant):
