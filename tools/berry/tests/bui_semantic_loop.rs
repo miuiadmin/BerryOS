@@ -75,13 +75,43 @@ fn text(blob: &[u8]) -> Option<&str> {
     Some(labels::<1>(blob)?[0])
 }
 
-fn update<const N: usize>(
+trait UpdateOwner<const N: usize>: Sized {
+    fn ui(&self) -> &Ui<4>;
+    fn ui_mut(&mut self) -> &mut Ui<4>;
+    fn nodes(&self) -> [NodeId; N];
+}
+
+struct TextTarget {
+    ui: Box<Ui<4>>,
+    nodes: [NodeId; 1],
+}
+
+impl UpdateOwner<1> for TextTarget {
+    fn ui(&self) -> &Ui<4> {
+        &self.ui
+    }
+    fn ui_mut(&mut self) -> &mut Ui<4> {
+        &mut self.ui
+    }
+    fn nodes(&self) -> [NodeId; 1] {
+        self.nodes
+    }
+}
+
+fn text_target() -> TextTarget {
+    let mut ui = Box::new(Ui::<4>::new(256, 16));
+    let root = ui.root();
+    let node = add_text(&mut ui, root, 1);
+    TextTarget { ui, nodes: [node] }
+}
+
+fn update<const N: usize, O: UpdateOwner<N>>(
     session: &mut BuiReloadSession<'_>,
-    ui: &mut Ui<4>,
-    nodes: [NodeId; N],
+    live: &mut O,
     generation: u64,
     candidate: &[u8],
     permission_granted: bool,
+    build: impl FnOnce() -> Result<O, UiError>,
 ) -> Result<BuiApplyReceipt, BuiReloadError> {
     // Local policy inputs, not a guest grant or data supplied by the BUI.
     let context = BuiReloadContext {
@@ -90,13 +120,48 @@ fn update<const N: usize>(
         trusted: true,
         permission_granted,
     };
-    let receipt = session.apply(context, generation, candidate, |b| labels::<N>(b).is_some())?;
-    for (node, label) in nodes
-        .into_iter()
-        .zip(labels::<N>(session.snapshot().bytes).unwrap())
-    {
-        ui.set_text(node, label.as_bytes()).unwrap();
-        ui.set_a11y(node, A11Y_ROLE_TEXT, label.as_bytes()).unwrap();
+    let identical = session.snapshot().bytes == candidate;
+    let mut staged: Option<O> = None;
+    let receipt = session.apply(context, generation, candidate, |blob| {
+        let Some(values) = labels::<N>(blob) else {
+            return false;
+        };
+        // Validate every live target before constructing or publishing a candidate.
+        if live
+            .nodes()
+            .into_iter()
+            .any(|node| live.ui().kind_of(node) != Ok(ViewKind::Text))
+        {
+            return false;
+        }
+        if identical {
+            return true;
+        }
+        let mut next = match build() {
+            Ok(next) => next,
+            Err(_) => return false,
+        };
+        for (node, label) in next.nodes().into_iter().zip(values) {
+            let result = next
+                .ui_mut()
+                .set_text(node, label.as_bytes())
+                .and_then(|()| next.ui_mut().set_a11y(node, A11Y_ROLE_TEXT, label.as_bytes()));
+            if result.is_err() || next.ui().text_content(node) != Some(label.as_bytes()) {
+                return false;
+            }
+        }
+        staged = Some(next);
+        true
+    })?;
+    if receipt.changed {
+        if let Some(next) = staged.take() {
+            *live = next;
+        } else {
+            // This is unreachable for a changed receipt: the callback only returns
+            // true with a staged owner for non-identical bytes. Keep it a normal
+            // error rather than panic if that invariant ever changes.
+            return Err(BuiReloadError::AppRejected);
+        }
     }
     Ok(receipt)
 }
@@ -258,21 +323,20 @@ fn edits_repaint_one_retained_text_node_and_rejections_preserve_it() {
     }
     let (mut active, mut staging) = ([0; 128], [0; 128]);
     let mut session = BuiReloadSession::new_empty(&mut active, &mut staging);
-    let mut ui = Ui::<4>::new(256, 16);
-    let root = ui.root();
-    let node = add_text(&mut ui, root, 1);
+    let mut live = text_target();
+    let node = live.nodes[0];
 
     let off = pack(dir, "[[node]]\nkind='text'\nlabel='Off'\n");
-    let one = update(&mut session, &mut ui, [node], 0, &off, true).unwrap();
+    let one = update(&mut session, &mut live, 0, &off, true, || Ok(text_target())).unwrap();
     assert!(one.changed && one.generation == 1);
     assert_eq!(session.snapshot().bytes, off);
-    let old = pair(dir, &mut ui, &[(node, b"Off")], 1, "old.json");
+    let old = pair(dir, &mut live.ui, &[(node, b"Off")], 1, "old.json");
 
     let on = pack(dir, "[[node]]\nkind='text'\nlabel='On'\n");
-    let two = update(&mut session, &mut ui, [node], 1, &on, true).unwrap();
+    let two = update(&mut session, &mut live, 1, &on, true, || Ok(text_target())).unwrap();
     assert!(two.changed && two.generation == 2);
     assert_eq!(session.snapshot().bytes, on);
-    let new = pair(dir, &mut ui, &[(node, b"On")], 3, "new.json");
+    let new = pair(dir, &mut live.ui, &[(live.nodes[0], b"On")], 3, "new.json");
     assert!(old.0 != new.0, "repaint did not change pixels");
     assert_ne!(old.1, new.1);
     stable(dir, 3, "old.json", 7, &[]);
@@ -287,12 +351,12 @@ fn edits_repaint_one_retained_text_node_and_rejections_preserve_it() {
         (7, off.as_slice(), false, BuiReloadError::PermissionDenied),
     ] {
         assert_eq!(
-            update(&mut session, &mut ui, [node], 2, candidate, granted),
+            update(&mut session, &mut live, 2, candidate, granted, || Ok(text_target())),
             Err(error)
         );
         assert_eq!(session.snapshot().generation, 2);
         assert_eq!(session.snapshot().bytes, on);
-        assert!(pair(dir, &mut ui, &[(node, b"On")], first, "new.json") == new);
+        assert!(pair(dir, &mut live.ui, &[(live.nodes[0], b"On")], first, "new.json") == new);
     }
     assert!(!dir.join("unused").exists());
 }
@@ -360,6 +424,18 @@ struct Panel {
     nodes: [NodeId; 2],
 }
 
+impl UpdateOwner<2> for Panel {
+    fn ui(&self) -> &Ui<4> {
+        &self.ui
+    }
+    fn ui_mut(&mut self) -> &mut Ui<4> {
+        &mut self.ui
+    }
+    fn nodes(&self) -> [NodeId; 2] {
+        self.nodes
+    }
+}
+
 fn text_panel() -> Panel {
     let mut ui = Box::new(Ui::<4>::new(256, 32));
     let root = ui.root();
@@ -392,7 +468,8 @@ fn two_retained_text_rows_commit_together_and_match_whole_tree() {
     write_tree_golds(dir);
     let (mut active, mut staging) = ([0; 128], [0; 128]);
     let mut session = BuiReloadSession::new_empty(&mut active, &mut staging);
-    let Panel { mut ui, nodes, .. } = text_panel();
+    let mut live = text_panel();
+    let nodes = live.nodes;
     let compile = |top: &str, bottom: &str| {
         pack(
             dir,
@@ -409,12 +486,20 @@ fn two_retained_text_rows_commit_together_and_match_whole_tree() {
         (3, "Idle", "Mid", "d.json", [true, true]),
     ] {
         let blob = compile(top, bottom);
-        let receipt = update(&mut session, &mut ui, nodes, generation, &blob, true).unwrap();
+        let receipt = update(
+            &mut session,
+            &mut live,
+            generation,
+            &blob,
+            true,
+            || Ok(text_panel()),
+        )
+        .unwrap();
         assert!(receipt.changed && receipt.generation == generation + 1);
         assert_eq!(session.snapshot().bytes, blob);
         let first = generation * 2 + 1;
         let rows = [(nodes[0], top.as_bytes()), (nodes[1], bottom.as_bytes())];
-        let current = pair(dir, &mut ui, &rows, first, gold);
+        let current = pair(dir, &mut live.ui, &rows, first, gold);
         if let Some((old, stale)) = previous {
             for (i, dirty) in changed.into_iter().enumerate() {
                 let range = i * ROW_BYTES..(i + 1) * ROW_BYTES;
@@ -441,7 +526,14 @@ fn two_retained_text_rows_commit_together_and_match_whole_tree() {
         (13, next.as_slice(), false, BuiReloadError::PermissionDenied),
     ] {
         assert_eq!(
-            update(&mut session, &mut ui, nodes, 4, candidate, granted),
+            update(
+                &mut session,
+                &mut live,
+                4,
+                candidate,
+                granted,
+                || Ok(text_panel()),
+            ),
             Err(error)
         );
         assert_eq!(session.snapshot().generation, 4);
@@ -449,7 +541,7 @@ fn two_retained_text_rows_commit_together_and_match_whole_tree() {
         assert!(
             pair(
                 dir,
-                &mut ui,
+                &mut live.ui,
                 &[(nodes[0], b"Idle"), (nodes[1], b"Mid")],
                 first,
                 gold
@@ -468,7 +560,7 @@ mod transaction {
 
     fn initial(session: &mut BuiReloadSession<'_>) -> Panel {
         let mut live = text_panel();
-        update(session, &mut live.ui, live.nodes, 0, OLD, true).unwrap();
+        update(session, &mut live, 0, OLD, true, || Ok(text_panel())).unwrap();
         live
     }
 
@@ -639,6 +731,81 @@ mod transaction {
         assert_eq!(snapshot(&session, &live), before);
         assert!(capture(&mut live.ui, &rows, 3) == old_frame);
         assert!(live.ui.damage().is_empty());
+    }
+
+    #[test]
+    fn update_rejects_second_shadow_write_atomically() {
+        let (mut a, mut b) = ([0; 128], [0; 128]);
+        let mut session = BuiReloadSession::new_empty(&mut a, &mut b);
+        let mut live = initial(&mut session);
+        live.ui.invalidate_rect(RectI::new(9, 2, 3, 4));
+        let before = snapshot(&session, &live);
+        assert_eq!(before.generation, 1);
+        assert_eq!(before.bytes, OLD);
+        assert_eq!(before.text, [Some(b"Idle".to_vec()), Some(b"Mid".to_vec())]);
+        assert_eq!(before.kinds, [ViewKind::Text, ViewKind::Text]);
+        assert_eq!(before.damage.count, 1);
+
+        let faulty = || {
+            let mut next = text_panel();
+            replace_bottom(&mut next);
+            Ok(next)
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            update(&mut session, &mut live, 1, NEXT, true, faulty)
+        }));
+        assert!(matches!(result, Ok(Err(BuiReloadError::AppRejected))));
+        assert_eq!(snapshot(&session, &live), before);
+
+        let stale = update(
+            &mut session,
+            &mut live,
+            0,
+            NEXT,
+            true,
+            || Err(UiError::NodeBad),
+        );
+        assert_eq!(stale, Err(BuiReloadError::StaleGeneration { expected: 0, current: 1 }));
+        assert_eq!(snapshot(&session, &live), before);
+
+        let repeat = update(
+            &mut session,
+            &mut live,
+            1,
+            OLD,
+            true,
+            || Err(UiError::NodeBad),
+        );
+        assert_eq!(repeat.as_ref().map(|r| r.changed), Ok(false));
+        let repeat = repeat.unwrap();
+        assert_eq!(repeat.generation, 1);
+        assert_eq!(snapshot(&session, &live), before);
+
+        let committed = update(
+            &mut session,
+            &mut live,
+            1,
+            NEXT,
+            true,
+            || Ok(text_panel()),
+        );
+        assert_eq!(committed.as_ref().map(|r| r.changed), Ok(true));
+        let committed = committed.unwrap();
+        assert!(committed.changed && committed.generation == 2);
+        let after = snapshot(&session, &live);
+        assert_eq!(after.bytes, NEXT);
+        assert_eq!(after.text, [Some(b"Busy".to_vec()), Some(b"Max".to_vec())]);
+        let repeat_next = update(
+            &mut session,
+            &mut live,
+            2,
+            NEXT,
+            true,
+            || Err(UiError::NodeBad),
+        )
+        .unwrap();
+        assert!(!repeat_next.changed && repeat_next.generation == 2);
+        assert_eq!(snapshot(&session, &live), after);
     }
 
     #[test]
