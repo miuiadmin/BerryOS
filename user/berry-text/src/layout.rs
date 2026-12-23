@@ -246,6 +246,8 @@ struct Item {
     start: u32,
     len: u8,
     class: Class,
+    /// 半角浊点/半浊点有自己的推进量，只禁止在它和前一个半角假名之间折行。
+    kana_suffix: bool,
     gid: u32,
     /// 推进量（26.6，已含其后的中西文间距与字距调整）。
     adv: i32,
@@ -285,7 +287,9 @@ pub fn layout(text: &str, font: &dyn FontSource, max_width: i32, style: &TextSty
         if rendered {
             prev = Some((gid, latin, ideo));
         }
-        items.push(Item { start: start as u32, len: ch.len_utf8() as u8, class, gid, adv, kern });
+        let kana_suffix = matches!(ch, '\u{FF9E}' | '\u{FF9F}')
+            && matches!(text[..start].chars().next_back(), Some('\u{FF66}'..='\u{FF9D}'));
+        items.push(Item { start: start as u32, len: ch.len_utf8() as u8, class, kana_suffix, gid, adv, kern });
     }
     layout_items(&items, font, max_width, style)
 }
@@ -368,7 +372,7 @@ fn lay_lines(
             continue;
         }
         // 与前一字之间的断点：只在下一字不是空格时登记（空格自己不起新行）。
-        if it.class != Class::Space && visible.0 > start {
+        if it.class != Class::Space && !it.kana_suffix && visible.0 > start {
             if let Some(p) = prev {
                 let ok = if p == Class::Space { break_after_space(it.class) } else { may_break(p, it.class) };
                 if ok {
@@ -672,6 +676,40 @@ mod tests {
         let bl: Vec<i32> = l.lines.iter().map(|ln| ln.baseline).collect();
         assert_eq!(bl, [px(23), px(59), px(95)]);
         assert_eq!(l.height, px(108));
+    }
+
+    #[test]
+    fn halfwidth_kana_mark_wraps_with_base_but_keeps_its_advance() {
+        let f = Mock::new(10, 0);
+        for pair in ["ｶﾞ", "ﾊﾟ"] {
+            let text = format!("前{pair}後");
+            for width in [10, 19, 20, 29] {
+                let l = layout(&text, &f, px(width), &TextStyle::default());
+                assert_eq!(texts(&text, &l), ["前", pair, "後"]);
+                let middle = &l.lines[1];
+                assert_eq!((middle.width, middle.range.clone()), (px(20), 3..9));
+                assert_eq!(middle.glyphs.len(), 2);
+                assert_eq!((middle.glyphs[1].x, middle.glyphs[1].cluster), (px(10), 6));
+            }
+            let exact = layout(&text, &f, px(30), &TextStyle::default());
+            assert_eq!(exact.lines[0].range, 0..9);
+            let style = TextStyle { max_lines: 1, ellipsis: true, ..TextStyle::default() };
+            let short = layout(&text, &f, px(30), &style);
+            assert!(short.truncated);
+            let ids: Vec<_> = short.lines[0].glyphs.iter().map(|g| g.gid).collect();
+            assert_eq!(ids, [u32::from('前'), u32::from(ELLIPSIS)]);
+        }
+    }
+
+    #[test]
+    fn halfwidth_kana_boundaries_preserve_spacing_and_explicit_breaks() {
+        let f = Mock::new(10, 0);
+        let style = TextStyle::default();
+        for (s, lines) in [("ｶﾊ", ["ｶ", "ﾊ"]), ("ｶ\nﾞ", ["ｶ", "ﾞ"]), ("ﾞｶ", ["ﾞ", "ｶ"])] {
+            assert_eq!(texts(s, &layout(s, &f, px(10), &style)), lines);
+        }
+        let l = layout("ｶﾞA", &f, px(32), &style);
+        assert_eq!((l.lines.len(), l.width, l.lines[0].glyphs[2].x), (1, px(32), px(22)));
     }
 
     // —— 假名与表情按汉字规矩断；缺字符占一格不丢字；组合符号跟前一字 ——
