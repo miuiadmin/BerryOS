@@ -14,6 +14,7 @@ SUITE = 'bui_semantic_loop'
 SOURCE = Path('tests') / f'{SUITE}.rs'
 REJECT = 'transaction::reject_mid_transaction'
 COMMIT = 'transaction::commit_and_idempotent'
+UPDATE = 'transaction::update_rejects_second_shadow_write_atomically'
 
 # 只在 transaction 模块内单点替换。每次都须能编译、启动并由指定用例检出。
 LOOP = 'for id in live.nodes {'
@@ -37,12 +38,29 @@ MUTATIONS = [
     (COMMIT, 'Ok(receipt)', 'Ok(BuiApplyReceipt { generation: 0, ..receipt })'),
 ]
 
+PREFIX_MUTATIONS = [
+    # update lives before `mod transaction`, so these mutations compile a prefix+module candidate.
+    (UPDATE,
+     'if result.is_err() || next.ui().text_content(node) != Some(label.as_bytes()) {',
+     'if false {'),
+    (UPDATE,
+     'if identical {\n            return true;\n        }',
+     'if false {\n            return true;\n        }'),
+    (UPDATE,
+     '*live = next;',
+     'let _discarded = next;'),
+]
+
 # 测试断言本身被删时，单跑正例仍可能绿；单列断言完整性，不计作编译变异。
 ORACLES = (
     'assert_eq!(before.text, [Some(b"Idle".to_vec()), None]);',
     'assert_eq!(committed.generation, before.generation + 1);',
     'assert_eq!(repeat.generation, committed.generation);',
-    'assert_eq!(snapshot(&session, &live), after);',
+    'let repeat_next = update(',
+    'fn update_rejects_second_shadow_write_atomically() {',
+    'assert!(matches!(result, Ok(Err(BuiReloadError::AppRejected))));',
+    'assert_eq!(before.kinds, [ViewKind::Text, ViewKind::Text]);',
+    'assert!(!repeat_next.changed && repeat_next.generation == 2);',
 )
 
 
@@ -96,21 +114,29 @@ def check(self_test):
         def require_green(exe):
             baseline = run(exe, 'transaction::')
             if baseline.returncode or not all(f'test {case} ... ok' in baseline.stdout
-                                              for case in (REJECT, COMMIT)):
+                                              for case in (REJECT, COMMIT, UPDATE)):
                 raise SystemExit('BUI 事务基线未通过：\n' + baseline.stdout)
 
-        def compile_copy(module):
+        def compile_copy(source):
             exe = work / 'mutant'
-            result = subprocess.run([*compiler, '-', '-o', exe], input=prefix + marker + module,
+            result = subprocess.run([*compiler, '-', '-o', exe], input=source,
                                     cwd=ROOT, env=env, text=True, capture_output=True)
             if result.returncode:
                 raise SystemExit('隔离副本编译失败，不能算检出：\n' + result.stderr)
             return exe
 
+        def run_mutation(case, source, label):
+            mutant = compile_copy(source)
+            result = run(mutant, '--exact', case)
+            mutant.unlink()
+            if (result.returncode != 101 or f'test {case} ... FAILED' not in result.stdout
+                    or 'assertion ' not in result.stdout):
+                raise SystemExit(f'变异未被目标测试捕获：{label}\n{result.stdout}')
+
         require_green(suite)
         if self_test:
             # 原件与隔离编译的空白对照均须全绿，方能把红归因于单点变异。
-            control = compile_copy(body)
+            control = compile_copy(prefix + marker + body)
             require_green(control)
             control.unlink()
             for oracle in ORACLES:
@@ -119,16 +145,17 @@ def check(self_test):
             for case, old, new in MUTATIONS:
                 if body.count(old) != 1:
                     raise SystemExit(f'变异锚缺失或不唯一：{old}')
-                mutant = compile_copy(body.replace(old, new, 1))
-                result = run(mutant, '--exact', case)
-                mutant.unlink()
-                if (result.returncode != 101 or f'test {case} ... FAILED' not in result.stdout
-                        or 'assertion ' not in result.stdout):
-                    raise SystemExit(f'变异未被目标测试捕获：{old} → {new}\n{result.stdout}')
-    print(json.dumps({'schema': 'berry.bui-transaction.v1', 'scope': 'host-candidate-transaction',
+                run_mutation(case, prefix + marker + body.replace(old, new, 1), old)
+            for case, old, new in PREFIX_MUTATIONS:
+                if prefix.count(old) != 1:
+                    raise SystemExit(f'update 变异锚缺失或不唯一：{old}')
+                run_mutation(case, prefix.replace(old, new, 1) + marker + body, old)
+    mutation_count = len(MUTATIONS) + len(PREFIX_MUTATIONS)
+    print(json.dumps({'schema': 'berry.bui-transaction.v1', 'scope': 'host-candidate-transaction+update-owner',
                       'guest_confirmed': False, 'runtime_rollback': 'NOT_PROVEN',
                       'reject_preserved': True, 'idempotent_commit': True,
-                      'compiled_mutations_rejected': len(MUTATIONS) if self_test else 0,
+                      'update_reject_preserved': True, 'update_idempotent': True,
+                      'compiled_mutations_rejected': mutation_count if self_test else 0,
                       'missing_oracles_rejected': len(ORACLES) if self_test else 0}))
 
 

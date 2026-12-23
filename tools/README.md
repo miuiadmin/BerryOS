@@ -197,7 +197,19 @@ BSP §6.1–6.2 规定逐阶证据，BCTS §四级状态与产品组合规范规
 
 JSON 精确字段：`schema="berry.bringup-record.v1"`、上述六个身份字段、`stage/kind/log`；L2 的 ready 加 `topology` 对拍 `sim_topology`，L4 的 bcts 加 `frozen_version` 对拍 `bcts_frozen_version`。逐槽件另有 `conformance` 对象，`positive/degraded/disclosure/isolation` 须各为 `"pass"`，不抵消锁本身的 SMMU 要求。参考合成器 `board_evidence_fixture.py`。省略 `--release-lock` 仅检查包内一致性。每阶 PASS/NOT_RUN 只描述静态对拍；`hardware=NOT_PROVEN` 始终保留，不证明日志来源、实机启动或厂商件运行效果。
 
-### SharedPixels 帧租约
+### BUI update owner 原子事务
+
+`tools/berry/tests/bui_semantic_loop.rs` 的 `update` 与 `transaction::submit` 共用 staged owner 纪律：UI 与全部 NodeId 由同一 owner 持有；session callback 只做 BUI1 labels/kind 预检和影子写入，失败返回 `false`；`receipt.changed` 且影子完整时才交换 owner。不得在 live 上先写再回滚，亦不得假定 NodeId 槽位可跨代复用。
+
+执行：
+
+```sh
+python3 -B tools/test-bui-transaction.py --self-test
+cargo nextest run --locked --manifest-path tools/berry/Cargo.toml \
+  --target "$(rustc --print host-tuple)" --test bui_semantic_loop
+```
+
+回执 `berry.bui-transaction.v1` 的 `scope=host-candidate-transaction+update-owner` 覆盖 17 项编译变异和 8 项断言完整性；`update_reject_preserved=true`、`update_idempotent=true`。证据限同步 host candidate/owner 事务，`runtime_rollback=NOT_PROVEN`、`guest_confirmed=false`。
 
 从仓根执行 `python3 -B tools/sdk_gui_lease_contract.py --check`，按 [SDK 使用约定](../user/berry-sdk/README.md#sharedpixels-帧租约) 核对：owner 是独占 `&'static mut [u32]`＋非 `Send/Sync` 标记，无 `AtomicPtr`、无 unsafe `Send/Sync`；`regen(&mut self, ..)` 与 `get(&self)` 的借用互斥由 Rust 类型表达。`render/record` → `ImageSrc` → `CommandEncoder` → `DisplayList` 借用链不变；软件 `Queue::submit` 同步返回、列表 drop 后租约结束。相机改为每帧借用 `CamSource`，经 `Ui::render_text_frame_with_icons` 传入；动画、闪光和翻转写点仍在录制前。
 
