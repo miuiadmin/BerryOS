@@ -165,6 +165,24 @@ class EditionTest(unittest.TestCase):
         failure = subprocess.run(command, capture_output=True)
         self.assertEqual((failure.returncode, failure.stdout), (1, b''))
 
+    def test_release_verifier_treats_diagnostic_raw_as_opaque(self):
+        stage(self.root, self.dest, self.tag)
+        names, sums = public_names('diagnostic', self.version)
+        image = next(name for name in names.values() if name.endswith('.img'))
+        path = self.dest / image
+        path.write_bytes(b'\x00\xffraw-fixture\x00')
+        manifest = self.dest / sums
+        lines = manifest.read_text().splitlines()
+        manifest.write_text('\n'.join(
+            (digest(path) + '  ' + image) if line.endswith('  ' + image) else line
+            for line in lines
+        ) + '\n')
+        result = verify(self.dest, self.tag, 'a' * 40, '42')
+        self.assertEqual(result['images'][image], digest(path))
+        path.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+            verify(self.dest, self.tag, 'a' * 40, '42')
+
     def test_expected_identity_is_not_self_asserted(self):
         stage(self.root, self.dest, self.tag)
         for tag, sha, run in [(self.tag, 'b' * 40, '42'), (self.tag, 'a' * 40, '43'),
