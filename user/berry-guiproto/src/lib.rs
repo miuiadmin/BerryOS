@@ -1715,6 +1715,14 @@ pub fn parse_getinfo_rep(buf: &[u8]) -> Option<GetinfoRep> {
     })
 }
 
+/// guifbd 与 vgpud 共用的 SUBMIT 令牌序列。环槽的 0 表示空，回绕也要跳过。
+pub const fn next_frame_token(previous: u32) -> u32 {
+    match previous.wrapping_add(1) {
+        0 => 1,
+        next => next,
+    }
+}
+
 /// 编码 SUBMIT 应答（恰 8B `[st=0][r][r16][frame_token u32 LE]`；buf 不足
 /// = 调用方错，assert）。
 pub fn encode_submit_ack(out: &mut [u8], frame_token: u32) -> usize {
@@ -5329,6 +5337,15 @@ mod tests {
         let mut cr = buf;
         cr[2] = CREDITS_MAX + 1;
         assert_eq!(parse_frame_done_rep(&cr), None);
+    }
+
+    #[test]
+    fn submit_token_wrap_never_encodes_the_empty_slot() {
+        let mut bytes = [0; SUBMIT_ACK_LEN];
+        for (previous, expected) in [(0, 1), (1, 2), (u32::MAX - 1, u32::MAX), (u32::MAX, 1)] {
+            let len = encode_submit_ack(&mut bytes, next_frame_token(previous));
+            assert_eq!(parse_submit_ack(&bytes[..len]), Some(expected));
+        }
     }
 
     #[test]

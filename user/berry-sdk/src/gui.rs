@@ -20,46 +20,37 @@
 #[cfg(target_env = "musl")]
 pub mod session;
 
-/// 共享像素源：图标源在 `&self` 下读、帧与帧之间独占写——取景器、相机 HUD 这类
-/// 「画面在变的图标」的唯一安全通道（应用零 `unsafe`；别名纪律收在库内）。
-///
-/// 不变量：[`SharedPixels::get`] 返回的切片只在界面库一次 `pixels()` 调用内被读取，
-/// 不得跨 [`SharedPixels::regen`] 存活——界面库的 `IconSource` 契约正是如此
-/// （`pixels(&self) -> Option<&[u32]>` 借在 `&self` 上，当次调用内消费）。
+/// 共享像素源：唯一 owner 持有一块进程期像素板；读借用与帧间改写由
+/// `&self` / `&mut self` 互斥表达。该类型刻意不跨线程共享，UI 图标读取只在当前帧线程内完成。
 pub struct SharedPixels {
-    ptr: core::sync::atomic::AtomicPtr<u32>,
-    len: usize,
+    slab: &'static mut [u32],
+    // Raw-pointer marker keeps the owner local even though the slab itself is static.
+    _thread_local: core::marker::PhantomData<*mut ()>,
 }
 
-// SAFETY: 所有权唯一（`new` 吃进终身像素板）；跨线程读写受上述不变量约束，
-// 与界面库 `IconSource: Send + Sync` 的要求配套。
-unsafe impl Send for SharedPixels {}
-unsafe impl Sync for SharedPixels {}
-
 impl SharedPixels {
-    /// 独占一份终身像素板（`Box::leak` 得来的 `&'static mut [u32]` 当场吃进，之后只经本类型读写）。
+    /// 独占一份终身像素板（`Box::leak` 得来的 `&'static mut [u32]` 当场吃进）。
     pub fn new(slab: &'static mut [u32]) -> Self {
         Self {
-            ptr: core::sync::atomic::AtomicPtr::new(slab.as_mut_ptr()),
-            len: slab.len(),
+            slab,
+            _thread_local: core::marker::PhantomData,
         }
     }
 
     /// 像素数。
     pub fn len(&self) -> usize {
-        self.len
+        self.slab.len()
     }
 
-    /// 只读视图（借在 `&self` 上；不得跨 `regen` 持有）。
+    /// 只读帧借用。返回的切片生命周期绑定到 owner 的共享借用，
+    /// 因而不能与 `regen(&mut self, ..)` 重叠或逃逸到 owner 之后。
     pub fn get(&self) -> &[u32] {
-        // SAFETY: 指针终身有效、长度恰为建源时的板长；见类型级不变量。
-        unsafe { core::slice::from_raw_parts(self.ptr.load(core::sync::atomic::Ordering::Acquire), self.len) }
+        self.slab
     }
 
-    /// 帧间独占改写。
-    pub fn regen(&self, f: impl FnOnce(&mut [u32])) {
-        // SAFETY: 同上；调用方保证此刻没有存活的 `get()` 切片。
-        unsafe { f(core::slice::from_raw_parts_mut(self.ptr.load(core::sync::atomic::Ordering::Relaxed), self.len)) }
+    /// 帧间独占改写；编译器阻止任何存活的 `get()` 读借用同时存在。
+    pub fn regen(&mut self, f: impl FnOnce(&mut [u32])) {
+        f(self.slab)
     }
 }
 
@@ -250,11 +241,18 @@ pub enum Phase {
 pub enum PhaseError {
     /// 当前相位不允许该步。
     NotAllowed(Phase),
+    /// 0 是 present token 的空哨兵，不能作为有效应答。
+    ZeroToken,
 }
+
+// 设备侧和宿主故障注入测试共用这份验收逻辑。无 UI 构建不带入帧协议。
+#[cfg(any(target_env = "musl", test))]
+mod present;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresentSeq {
     phase: Phase,
+    // 从 begin_submit 到 released 成功前，该值就是当前 buffer_id。
     next_buf: u32,
 }
 
@@ -292,10 +290,16 @@ impl PresentSeq {
         Ok(id)
     }
 
-    /// `Submit` 应答已到：记下帧令牌（相位不变）。
+    /// `Submit` 应答只接收一次。0 是占位符，拒绝时不覆盖已有令牌。
     pub fn submit_acked(&mut self, frame_token: u32) -> Result<(), PhaseError> {
+        if frame_token == 0 {
+            return Err(PhaseError::ZeroToken);
+        }
         match self.phase {
-            Phase::Submitted { buffer_id, .. } => {
+            Phase::Submitted {
+                buffer_id,
+                frame_token: 0,
+            } => {
                 self.phase = Phase::Submitted {
                     buffer_id,
                     frame_token,
@@ -309,7 +313,7 @@ impl PresentSeq {
     /// `FrameCallback` 应答已到：`Submitted → FrameDone`。
     pub fn frame_done(&mut self, credits: u8) -> Result<(), PhaseError> {
         match self.phase {
-            Phase::Submitted { .. } => {
+            Phase::Submitted { frame_token, .. } if frame_token != 0 => {
                 self.phase = Phase::FrameDone { credits };
                 Ok(())
             }
@@ -340,7 +344,7 @@ mod shared_pixels_tests {
     #[test]
     fn shared_pixels_roundtrip_and_len() {
         let slab: &'static mut [u32] = Box::leak(vec![0u32; 16].into_boxed_slice());
-        let px = SharedPixels::new(slab);
+        let mut px = SharedPixels::new(slab);
         assert_eq!(px.len(), 16);
         assert_eq!(px.get(), &[0u32; 16]);
         px.regen(|out| out[3] = 0x00FF_0000);
@@ -461,5 +465,25 @@ mod tests {
         s.frame_done(0).unwrap();
         s.released().unwrap();
         assert_eq!(s.begin_submit().unwrap(), PresentSeq::FIRST_BUFFER_ID, "回绕跳过 0");
+    }
+
+    #[test]
+    fn present_seq_rejects_zero_and_duplicate_ack() {
+        let mut seq = PresentSeq::new();
+        let id = seq.begin_submit().unwrap();
+        let pending = seq.clone();
+        assert_eq!(seq.submit_acked(0), Err(PhaseError::ZeroToken));
+        assert_eq!(seq.frame_done(1), Err(PhaseError::NotAllowed(pending.phase())));
+        assert_eq!(seq, pending);
+        seq.submit_acked(7).unwrap();
+        let acked = seq.clone();
+        for token in [7, 8] {
+            assert_eq!(seq.submit_acked(token), Err(PhaseError::NotAllowed(acked.phase())));
+            assert_eq!(seq, acked);
+        }
+        seq.frame_done(1).unwrap();
+        assert_eq!(seq.require_release(), Ok(()));
+        seq.released().unwrap();
+        assert_eq!(seq.begin_submit(), Ok(id + 1));
     }
 }

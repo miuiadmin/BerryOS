@@ -14,11 +14,15 @@ BerryOS 官方应用开发套件（L4 门面层）：将 `crt0` 锚点、安全�
 
 ## SharedPixels 帧租约
 
-`SharedPixels::new` 接管唯一的进程期像素板。读、写、录制与软件回放由同一帧线程（`single-frame-thread`）串行执行。`SharedPixels::regen` 只在帧间独占写入；闭包内禁止重入 `get`、`pixels` 或 `regen`。
+`SharedPixels::new` 接管唯一的进程期像素板，owner 刻意不实现跨线程共享。`get(&self)` 返回绑定到 owner 共享借用的只读切片；`regen(&mut self, ..)` 需要独占可变借用，因此 Rust 类型直接阻止重入、在读租约存活时改写，以及把读切片带过 owner 的可变阶段。相机等动态供件每帧构造借用 `CamSource`，经 `Ui::render_text_frame_with_icons` 传给布局、录制和软件回放；命令表与 `CommandEncoder` 同寿命，`Queue::submit` 返回并丢弃列表后才结束该帧租约。
 
-读租约覆盖整帧：`render/record` 时，`IconSource::pixels` 经 `SharedPixels::get` 取得的切片由 `ImageSrc` 传给 `CommandEncoder`。`finish` 只转移借用；必须等 `Queue::submit` 同步返回且 `DisplayList` 离开作用域（`drop`），才能再调 `SharedPixels::regen`。无绘制且没有取得读租约时可跳帧。相机在 `out.drew` 分支内还要按 `gui.submit` → `frame_callback` → `release` 完成窗口送帧，退出该分支后下一轮才可改写。
+旧的静态 `set_icon_source` 继续服务终身不变资源；动态资源不得注册为静态全局供件。该改造移除了 SharedPixels 的原子裸指针、手写 `Send/Sync` 和 unsafe 读写。仍不声称异步后端竞争、客机异常或硬件测量已覆盖；`runtime_race=NOT_MEASURED`、`guest_confirmed=false`。
 
-`IconSource` 没有 `Send` 或 `Sync` 超 trait；原子加载指针不保护像素内容。`gui.rs` 中关于调用内消费和跨线程约束的旧注释与实际借用链不符，使用方以本节为准。该约定不是 Rust 类型层的排他保证，不证明别名问题已修复，也不覆盖异步后端或跨线程使用。
+## 送帧与归还
+
+1. `Idle` 才可借出可写帧纹理或 `submit`。编码、复制失败或发送未成功且别名已关收、对端明确拒收时，回到 `Idle`，重试沿用 buffer 代际。`ST_BUSY` 在同一提交内退避，重发使用新别名。
+2. 发送成功即移交别名。若收答超时、应答畸形或 token 为 0，保留未确认的 `Submitted`，不要重发、覆盖纹理或由调用者关闭已发送的别名；终止本次会话，交由窗口服务回收。只有确认过的非零 token 可传给 `frame_callback`，错 token 在发出请求前返回错误。实验性 `PhaseError` 增加 `ZeroToken`，穷举匹配需同步处理。
+3. `FrameDone` 才可 `release`。`NotPresented` 表示收到丢弃终态，并非呈现成功；此时仍需归还。启动清账与运行期共用 `RETURN-ALL`：0..=2 个别名，声明数量与实际随行数恰等，所有非零句柄逐一尝试关闭。错误不推进代际。空表可能是另一会话已清账；列表中的 buffer 编号不是客户端身份。完整归还后代际加一，回绕跳过 0。
 
 ## 窗口迁移：协议声明与 SDK 投影
 
