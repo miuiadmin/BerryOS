@@ -199,7 +199,12 @@ JSON 精确字段：`schema="berry.bringup-record.v1"`、上述六个身份字�
 
 ### BUI update owner 原子事务
 
-`tools/berry/tests/bui_semantic_loop.rs` 的 `update` 与 `transaction::submit` 共用 staged owner 纪律：UI 与全部 NodeId 由同一 owner 持有；session callback 只做 BUI1 labels/kind 预检和影子写入，失败返回 `false`；`receipt.changed` 且影子完整时才交换 owner。不得在 live 上先写再回滚，亦不得假定 NodeId 槽位可跨代复用。
+
+### APP_RELOAD host-only ACK 夹具
+
+`cargo nextest run --locked --manifest-path user/berry-svcctl/Cargo.toml --target "$(rustc --print host-tuple)" --test app_reload_mock` 执行 `AppReloadRequest{expected_generation,candidate,context}` → `AppReloadAck` 的本地控制模型。夹具直接复用 `BuiReloadSession::apply`：成功映射 `generation/changed` ACK；坏 BUI1、撤权、User build、应用拒绝和旧代映射失败 ACK，并断言 active bytes 与 generation 保持。另跑 `bui_tool_parity` 对拍实际 `mkbui.py` 产物。
+
+该回执是 host 缓冲/门控事务证据，`app_reload_wire=NOT_IMPLEMENTED`、`guest_confirmed=false`、`spawn_or_window=NOT_PROVEN`；不宣称已接入 svcmgr、真实 guest 进程重载或新呈现帧。
 
 执行：
 
