@@ -250,11 +250,18 @@ pub enum Phase {
 pub enum PhaseError {
     /// 当前相位不允许该步。
     NotAllowed(Phase),
+    /// 0 是 present token 的空哨兵，不能作为有效应答。
+    ZeroToken,
 }
+
+// 设备侧和宿主故障注入测试共用这份验收逻辑。无 UI 构建不带入帧协议。
+#[cfg(any(target_env = "musl", test))]
+mod present;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresentSeq {
     phase: Phase,
+    // 从 begin_submit 到 released 成功前，该值就是当前 buffer_id。
     next_buf: u32,
 }
 
@@ -292,10 +299,16 @@ impl PresentSeq {
         Ok(id)
     }
 
-    /// `Submit` 应答已到：记下帧令牌（相位不变）。
+    /// `Submit` 应答只接收一次。0 是占位符，拒绝时不覆盖已有令牌。
     pub fn submit_acked(&mut self, frame_token: u32) -> Result<(), PhaseError> {
+        if frame_token == 0 {
+            return Err(PhaseError::ZeroToken);
+        }
         match self.phase {
-            Phase::Submitted { buffer_id, .. } => {
+            Phase::Submitted {
+                buffer_id,
+                frame_token: 0,
+            } => {
                 self.phase = Phase::Submitted {
                     buffer_id,
                     frame_token,
@@ -309,7 +322,7 @@ impl PresentSeq {
     /// `FrameCallback` 应答已到：`Submitted → FrameDone`。
     pub fn frame_done(&mut self, credits: u8) -> Result<(), PhaseError> {
         match self.phase {
-            Phase::Submitted { .. } => {
+            Phase::Submitted { frame_token, .. } if frame_token != 0 => {
                 self.phase = Phase::FrameDone { credits };
                 Ok(())
             }
@@ -461,5 +474,25 @@ mod tests {
         s.frame_done(0).unwrap();
         s.released().unwrap();
         assert_eq!(s.begin_submit().unwrap(), PresentSeq::FIRST_BUFFER_ID, "回绕跳过 0");
+    }
+
+    #[test]
+    fn present_seq_rejects_zero_and_duplicate_ack() {
+        let mut seq = PresentSeq::new();
+        let id = seq.begin_submit().unwrap();
+        let pending = seq.clone();
+        assert_eq!(seq.submit_acked(0), Err(PhaseError::ZeroToken));
+        assert_eq!(seq.frame_done(1), Err(PhaseError::NotAllowed(pending.phase())));
+        assert_eq!(seq, pending);
+        seq.submit_acked(7).unwrap();
+        let acked = seq.clone();
+        for token in [7, 8] {
+            assert_eq!(seq.submit_acked(token), Err(PhaseError::NotAllowed(acked.phase())));
+            assert_eq!(seq, acked);
+        }
+        seq.frame_done(1).unwrap();
+        assert_eq!(seq.require_release(), Ok(()));
+        seq.released().unwrap();
+        assert_eq!(seq.begin_submit(), Ok(id + 1));
     }
 }

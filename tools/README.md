@@ -203,6 +203,12 @@ JSON 精确字段：`schema="berry.bringup-record.v1"`、上述六个身份字�
 
 `python3 -B tools/sdk_gui_lease_contract.py --selftest` 只在内存中变异源码、文档、事件轨迹和参数，逐项核对失败原因；覆盖写入重入、租约期间改写、过早释放、换线程和空帧跳过。回执 `berry.sdk-gui-lease.v1` 的 `scope=source-order+lease-model`、`owner=single-frame-thread` 只表示源码顺序与模型约束，不证明 Rust 类型排他或未定义行为已修复：`runtime_race=NOT_MEASURED`、`guest_confirmed=false`、`async_backend=NOT_PROVEN`。
 
+### SDK 帧令牌与归还
+
+`python3 -B tools/test-sdk-present-release.py --check` 检查 guifbd 与 vgpud 的非零令牌序列，以及 musl 会话中发送、接收、回调、启动清账和逐帧归还的接线。`--selftest` 对词元锚逐个变异，另测检查后置、重复关闭和多余撤销，核对具体错误。`berry.sdk-present-release.v1` 的 `scope=source-wiring` 只表示源码接线；`guest_confirmed=false`，`runtime_race=NOT_MEASURED`。
+
+执行 `cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --target "$(rustc --print host-tuple)"`，用真实协议字节及模拟关闭函数检验 [SDK 送帧规则](../user/berry-sdk/README.md#送帧与归还)。已发送但未确认时保留在途状态，不等价于提交被拒。`RETURN-ALL` 核对实际句柄数，不用跨客户端可重复的 buffer 编号认证身份。相机顺序仍归上一节；旧应用直连路径不在本门内。
+
 ### berry-sdk public module inventory
 
 `python3 -B tools/sdk_modules_ledger.py --check` 从 `user/berry-sdk/src/lib.rs` 出发沿 `mod` 声明图遍历 SDK 源码：先剥除 `//`/`/* */` 注释并屏蔽字符串（保留原始行号），再从 `pub mod`、inline body 的 `pub use` 与 `#[macro_export] macro_rules!` 枚举 9 个模块节点（含 `gui::session`）+ 1 个宏。外置目标按 Rust 规则解析（`name.rs` / `name/mod.rs` 二选一，`#[path]` 只许落在 `src/` 内），缺失、歧义、循环或越界即红；未被声明引用的文件不参与清单。可见性只决定模块行是否入账：`pub(crate)`/私有模块不产生公开路径，但其可达文件里的 `#[macro_export]` 仍按根级宏入账并继承各级 cfg。台账与 `sdk_modules.toml` 的 `path/kind/source/cfg/wiring` 做顺序逐字对拍；源 extra/missing、注释/字符串伪声明、cfg/path/wiring/macro drift、外部目标缺失、`cfg_attr` 修饰的模块或宏以及 `user/berry-sdk/README.md` 缺失均为红。该面不并入 `sdk_api.toml`，不执行 `sdk_ledger --sync`，也不重复根级 `berry_sdk::*` symbol ledger。`--selftest` 运行 37 个内存 fixture mutation（含私有/受限/嵌套/原始标识符模块导出宏、缺失/歧义/循环/越界目标、`cfg_attr` 导出，及原有 ledger/source 变异），并钉住“未引用文件与无导出的私有模块不误报”的正例；该门只证明源码清单一致，不证明目标 cfg 编译可达或运行时行为。
