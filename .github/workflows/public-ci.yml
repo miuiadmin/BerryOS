@@ -407,7 +407,6 @@ jobs:
 
       - name: Cold-boot the product disk once over OVMF serial into bsh> (echo challenge, exit back to a new session)
         run: |
-          python3 tools/smoke-x86-headless-product.py --verify out/products/x86-headless/evidence "$(git rev-parse HEAD)"
           just smoke-x86-headless-product /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_VARS_4M.fd
           python3 tools/smoke-x86-headless-product.py --verify out/products/x86-headless/evidence "$(git rev-parse HEAD)"
 
