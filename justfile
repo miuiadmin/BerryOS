@@ -3288,7 +3288,8 @@ build-boot:
 # AAVMF 十段+接续全绿，2026-10-25）。产物 out/berryos.img（gitignored）
 # ——UTM/真机挂盘即用；EDK2 PartitionDxe+FatDxe 消化 MBR/分区偏移，
 # BerryBoot SFS 面零改动。
-# 裸 `just image` 保持 96MiB；image-product desktop 传入产品清单尺寸。
+# 裸 `just image` 保持 96MiB 且独占 out/berryos.img；产品镜像（含 desktop）
+# 一律走 image-product 的 pack_mbr_product，落 out/products/<id>/。
 image size="96": build build-boot
     #!/bin/sh
     set -e
@@ -3428,14 +3429,15 @@ image-product product:
     # 形态；实产分派仍按归一化形态路由——防御面：外部注入 plan 携带历史
     # 别名（server/pc）时照常归一，派发结果与正式值输入一致。
     #   server-headless（历史 server）→ 独立的无头 rootfs 与 MBR 镜像
-    #   desktop（历史 pc）→ 现役 just image 链
+    #   desktop（历史 pc）→ 基座 rootfs.cpio 的产品 MBR 镜像（独立产物目录，
+    #                   不覆盖裸 just image 独占的 out/berryos.img）
     #   watch → MBR 镜像实产（rootfs-watch.cpio + plan size，几何门 size+16MiB）
     #   phone / tablet → 仅 resolved-plan（无 rootfs 变体，不生成 .img）
     FORM=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["product"]["form"])' "$plan_dir/resolved-plan.json")
     SIZE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["storage"]["image_size_mib"])' "$plan_dir/resolved-plan.json")
     ROUTE=$(PYTHONPATH=tools python3 -c 'import sys; from berry_assemble import normalize_form; print(normalize_form(sys.argv[1]))' "$FORM")
     echo "image-product: form=$FORM size=${SIZE}MiB"
-    # MBR 产品镜像实产（server-headless / watch 共用）：rootfs 配方 → 产品
+    # MBR 产品镜像实产（server-headless / desktop / watch 共用）：rootfs 配方 → 产品
     # [platform.boot.params] 经 --emit 序列化并注入主档 → 四件套 mkimage →
     # 盘长几何门（legacy MBR = size + 16MiB keymeta 尾槽，与
     # tools/mkimage/src/lib.rs build_image 的 total 同源）→ 打包清单定稿
@@ -3489,8 +3491,7 @@ image-product product:
         pack_mbr_product build-user-watch rootfs-watch.cpio
         ;;
       desktop)
-        mv "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
-        just image "$SIZE"
+        pack_mbr_product build-user rootfs.cpio
         ;;
       phone|tablet)
         cp "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"

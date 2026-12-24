@@ -52,7 +52,7 @@ class DispatchTest(unittest.TestCase):
             # （历史 server → server-headless、历史 pc → desktop；仓内注册表
             # 清单已迁移正式值，别名只可能来自外部注入 plan——兼容面照读）。
             "server": "build build-boot", "server-headless": "build build-boot",
-            "pc": "image 128", "desktop": "image 128",
+            "pc": "build build-boot", "desktop": "build build-boot",
             "phone": None, "tablet": None, "watch": "build build-boot",
             "phablet": None,
         }
@@ -122,8 +122,12 @@ esac
         image_product = image_product[:image_product.index("\n# v4 刀3")]
         self.assertIn("--split 32", headless_recipe)
         self.assertIn('--size-mib "$SIZE"', image_product)
-        self.assertIn('just image "$SIZE"', image_product)
         self.assertIn("pack_mbr_product build-user-server-headless rootfs-server-headless.cpio", image_product)
+        self.assertIn("pack_mbr_product build-user rootfs.cpio", image_product)
+        # Only bare `just image` may write the global disk; no product arm may
+        # shell out to it (a command line starting with `just image`).
+        self.assertIsNone(re.search(r"\n[ \t]*just image\b", image_product),
+                         "product arms must not delegate to the bare global-disk recipe")
         self.assertIn("pack_mbr_product build-user-watch rootfs-watch.cpio", image_product)
         self.assertIn('--initrd "$initrd"', image_product)
         self.assertIn('want=$(( (SIZE + 16) * 1024 * 1024 ))', image_product)
@@ -147,7 +151,7 @@ esac
                 self.assertGreaterEqual(storage["image_size_mib"], 48, path)
                 self.assertLessEqual(storage["image_size_mib"], 1024, path)
             if form == "desktop":
-                self.assertIn('just image "$SIZE"', image_product)
+                self.assertIn("pack_mbr_product build-user rootfs.cpio", image_product)
             elif form == "server-headless":
                 self.assertIn('--size-mib "$SIZE"', image_product)
             else:
@@ -182,7 +186,7 @@ esac
     WATCH_BSH = "cargo-target/watch/aarch64-unknown-linux-musl/release/bsh"
 
     def _publish_mbr_product(self, product, rootfs_recipe, initrd, size_override=None,
-                             short_image=False, drop_params=False, corrupt_rootfs=False):
+                             short_image=False, drop_params=False, corrupt_rootfs=False, before_run=None):
         """Drive the real image-product recipe with build/mkimage sentinels.
 
         The rootfs sentinel is a real minimal newc archive; the real
@@ -272,6 +276,8 @@ image.with_name(args["--manifest-name"]).write_text(f"item path=/KERNEL.ELF sha2
                             "PYTHONDONTWRITEBYTECODE": "1"}
         if short_image:
             env["SHORT_IMAGE"] = "1"
+        if before_run is not None:
+            before_run(root)
         run = subprocess.run(["sh", "-c", script], cwd=root, env=env,
                              capture_output=True, text=True, timeout=90)
         return root, run, root / "out/products" / product
@@ -346,6 +352,33 @@ image.with_name(args["--manifest-name"]).write_text(f"item path=/KERNEL.ELF sha2
         self.assertNotIn(b"etc/boot-params.toml", self._initrd_entries(root / "packed-initrd.cpio"))
         self.assertEqual((root / "packed-initrd.cpio").read_bytes(), (root / "fixture.cpio").read_bytes())
         self.assertTrue((published / f"berryos-{product}.img").is_file())
+
+    def test_registered_desktop_publishes_product_image_without_touching_global_disk(self):
+        product = "qemu-virt-rich"
+        # Bare `just image` exclusively owns the global disk; the desktop product
+        # arm must publish into its own directory and leave it byte-identical.
+        def plant_global_disk(root):
+            (root / "out").mkdir(exist_ok=True)
+            (root / "out/berryos.img").write_bytes(b"global disk sentinel")
+            (root / "out/manifest.txt").write_bytes(b"global manifest sentinel")
+        root, run, published = self._publish_mbr_product(
+            product, "build-user", "rootfs.cpio", before_run=plant_global_disk)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        result = json.loads((published / "resolved-plan.json").read_text())
+        self.assertEqual((result["product"]["form"], result["tier"]["tier"], result["board"]["id"]),
+                         ("desktop", "t4", "qemu-virt"))
+        size = result["storage"]["image_size_mib"]
+        initrd_arg, size_arg = (root / "packed-args").read_text().split(" ")
+        self.assertEqual((os.path.basename(initrd_arg), size_arg), ("initrd.cpio", str(size)))
+        self.assertEqual(self._initrd_entries(root / "packed-initrd.cpio")[b"etc/boot-params.toml"],
+                         b'schema = 1\nintent_default = "interactive"\nsched_slice_hz = 64\n')
+        image = published / f"berryos-{product}.img"
+        self.assertEqual(image.stat().st_size, (size + 16) * self.MIB)
+        self.assertEqual(result["kernel"]["measured_sha"], hashlib.sha256(b"new packed kernel").hexdigest())
+        self.assertEqual(sorted(p.name for p in published.iterdir()),
+                         [f"berryos-{product}.img", f"{product}.manifest.txt", "resolved-plan.json"])
+        self.assertEqual((root / "out/berryos.img").read_bytes(), b"global disk sentinel")
+        self.assertEqual((root / "out/manifest.txt").read_bytes(), b"global manifest sentinel")
 
     def test_injection_or_geometry_failure_publishes_nothing(self):
         for kwargs, needle in ((dict(short_image=True), "镜像几何"),
