@@ -31,7 +31,7 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
-from imgledger import BOOT_ENTRIES, LedgerError, image_mismatches, manifest_sha256  # noqa: E402
+from imgledger import BOOT_ENTRIES, LedgerError, image_mismatches, parse_manifest  # noqa: E402
 
 # 产品形态 → build 配方产出的主档名（与 justfile image-product 的 pack 臂同表）。
 FORM_ROOTFS = {
@@ -49,10 +49,15 @@ def sha256_file(path: Path) -> str:
 
 
 def source_mismatches(manifest_text: str, sources: dict[str, Path]) -> list[str]:
-    """清单四条目 ↔ 现场源件：缺条目/缺件/摘要不符逐条报出（空 = 全符）。"""
+    """清单四条目 ↔ 现场源件：清单先按 mkimage v1 文法整份严格解析，再逐条
+    比对；缺条目/缺件/摘要不符逐条报出（空 = 全符）。"""
+    try:
+        ledger = parse_manifest(manifest_text)
+    except LedgerError as error:
+        return [f"账本读不出：{error}"]
     bad = []
     for entry in BOOT_ENTRIES:
-        want = manifest_sha256(manifest_text, entry)
+        want = ledger.get(entry)
         path = sources[entry]
         if want is None:
             bad.append(f"{entry}: manifest 无条目")

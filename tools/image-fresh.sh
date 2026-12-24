@@ -24,17 +24,25 @@ sha256_of() { # 便携哈希：Linux sha256sum / macOS shasum
   else echo "image-fresh: 无 sha256 工具（sha256sum/shasum 均缺席）" >&2; return 3; fi
 }
 
-manifest_sha() { # $1=manifest $2=条目（如 /KERNEL.ELF）→ 哈希或空
-  # 经 ENVIRON 传条目名（macOS awk 的 -v 不接受含 '=' 的值——path=/KERNEL.ELF）
-  EPATH="$2" awk '$1=="item" && $2==("path=" ENVIRON["EPATH"]) {for (i=3; i<=NF; i++) if ($i ~ /^sha256=/) {sub(/^sha256=/, "", $i); print $i; exit}}' "$1"
+# manifest_sha <manifest> <条目>：0 并打印 sha256 / 1 文法合法但无该条目 /
+# 3 账本缺席、不可读或文法坏。单源 = imgledger entry-sha：整份按 mkimage v1
+# 冻结文法严格解析后才取条目（2026-12-24 前是 awk 按行扫首个 sha256——重复
+# path 首条胜出、计数与列宽无人核，坏账本照样当「记了」）。
+manifest_sha() {
+  python3 "$SCRIPT_DIR/imgledger.py" entry-sha "$1" "$2"
 }
 
-# check_pair <manifest> <entry> <file> <label>：0 新鲜 / 1 陈旧 / 2 缺件
+# check_pair <manifest> <entry> <file> <label>：0 新鲜 / 1 陈旧 / 2 缺件 / 3 对账工具出错
 check_pair() {
   local manifest=$1 ent=$2 file=$3 label=$4 want have
   [ -f "$manifest" ] || { echo "image-fresh: manifest 缺席（${manifest}）" >&2; return 2; }
-  want=$(manifest_sha "$manifest" "$ent")
-  [ -n "$want" ] || { echo "image-fresh: manifest 无条目 $ent" >&2; return 2; }
+  want=$(manifest_sha "$manifest" "$ent" 2>&1); rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf '%s\n' "$want" >&2
+    [ "$rc" -eq 1 ] && { echo "image-fresh: manifest 无条目 $ent" >&2; return 2; }
+    echo "image-fresh: 账本读不出/对账工具出错（imgledger entry-sha 退出码 ${rc}）——不背书" >&2
+    return 3
+  fi
   [ -f "$file" ] || { echo "image-fresh: $label 源文件缺席（${file}）" >&2; return 2; }
   have=$(sha256_of "$file") || return 2
   if [ "$want" = "$have" ]; then return 0; fi
@@ -69,12 +77,16 @@ run_check() {
   local stale=0 missing=0 r kernel
   kernel=$(bash "$SCRIPT_DIR/paths.sh" kernel) || return 2
   r=0; check_pair out/manifest.txt /EFI/BOOT/BOOTAA64.EFI bootloader/berryboot/out/BERRYBOOT.EFI "引导件 BERRYBOOT.EFI" || r=$?
+  [ "$r" -eq 3 ] && return 3
   [ "$r" -eq 1 ] && stale=1; [ "$r" -eq 2 ] && missing=1
   r=0; check_pair out/manifest.txt /HELLO.TXT bootloader/berryboot/hello.txt "引导件 hello.txt" || r=$?
+  [ "$r" -eq 3 ] && return 3
   [ "$r" -eq 1 ] && stale=1; [ "$r" -eq 2 ] && missing=1
   r=0; check_pair out/manifest.txt /KERNEL.ELF "$kernel" "内核 ELF" || r=$?
+  [ "$r" -eq 3 ] && return 3
   [ "$r" -eq 1 ] && stale=1; [ "$r" -eq 2 ] && missing=1
   r=0; check_pair out/manifest.txt /INITRD.BIN rootfs.cpio "rootfs.cpio" || r=$?
+  [ "$r" -eq 3 ] && return 3
   [ "$r" -eq 1 ] && stale=1; [ "$r" -eq 2 ] && missing=1
   r=0; check_content out/manifest.txt out/berryos.img || r=$?
   [ "$r" -eq 3 ] && return 3
@@ -92,11 +104,26 @@ case "${1:-check}" in
     trap 'rm -rf "$T"' EXIT
     echo aaaa > "$T/k.elf"
     H=$(sha256_of "$T/k.elf") || exit 2
-    printf 'berryos-manifest v1\nitem path=/KERNEL.ELF   sha256=%s size=0004\n' "$H" > "$T/m1"
+    # 源侧夹具 = 真 mkimage 编码器产出的合法 v1 账本（文法单源，不手拼列宽）。
+    v1_of() { # $1=源文件 $2=条目路径 $3=输出账本
+      python3 - "$1" "$2" "$3" <<'PYV1' || { echo "自检 FAIL: 造源侧账本失败" >&2; exit 1; }
+import sys; sys.path.insert(0, "tools")
+from mkimage import build_manifest
+open(sys.argv[3], "wb").write(build_manifest([(sys.argv[2], open(sys.argv[1], "rb").read())], platform_revision=1))
+PYV1
+    }
+    v1_of "$T/k.elf" /KERNEL.ELF "$T/m1"
     check_pair "$T/m1" /KERNEL.ELF "$T/k.elf" 夹具 || { echo "自检 FAIL: 正例未过" >&2; exit 1; }
-    printf 'item path=/KERNEL.ELF   sha256=deadbeef\n' > "$T/m2"
-    check_pair "$T/m2" /KERNEL.ELF "$T/k.elf" 夹具 2>/dev/null && { echo "自检 FAIL: 篡改哈希未红" >&2; exit 1; }
-    check_pair "$T/m3" /KERNEL.ELF "$T/k.elf" 夹具 2>/dev/null && { echo "自检 FAIL: 缺 manifest 未判缺件" >&2; exit 1; }
+    sed 's/sha256=[0-9a-f]\{64\}/sha256=0000000000000000000000000000000000000000000000000000000000000000/' "$T/m1" > "$T/m2"
+    check_pair "$T/m2" /KERNEL.ELF "$T/k.elf" 夹具 2>/dev/null; [ "$?" -eq 1 ] || { echo "自检 FAIL: 篡改哈希未判陈旧" >&2; exit 1; }
+    check_pair "$T/m3" /KERNEL.ELF "$T/k.elf" 夹具 2>/dev/null; [ "$?" -eq 2 ] || { echo "自检 FAIL: 缺 manifest 未判缺件" >&2; exit 1; }
+    sed 's/entries=01/entries=02/' "$T/m1" > "$T/m_bad"
+    check_pair "$T/m_bad" /KERNEL.ELF "$T/k.elf" 夹具 2>"$T/bad.err"; [ "$?" -eq 3 ] && command grep -q "账本读不出" "$T/bad.err" \
+      || { echo "自检 FAIL: 账本文法坏（计数不符）须判对账工具出错 3，不得归缺件 2 放行" >&2; exit 1; }
+    v1_of "$T/k.elf" /INITRD.BIN "$T/m_noentry"
+    check_pair "$T/m_noentry" /KERNEL.ELF "$T/k.elf" 夹具 2>/dev/null; [ "$?" -eq 2 ] || { echo "自检 FAIL: 文法合法无条目须判缺件 2" >&2; exit 1; }
+    mkdir -p "$T/shim0"; printf '#!/bin/sh\nexit 127\n' > "$T/shim0/python3"; chmod +x "$T/shim0/python3"
+    ( export PATH="$T/shim0:$PATH"; check_pair "$T/m1" /KERNEL.ELF "$T/k.elf" 夹具 2>/dev/null ); [ "$?" -eq 3 ] || { echo "自检 FAIL: 源侧对账工具出错须判 3" >&2; exit 1; }
     echo cccc >> "$T/k.elf"
     check_pair "$T/m1" /KERNEL.ELF "$T/k.elf" 夹具 2>/dev/null && { echo "自检 FAIL: 源变更未红" >&2; exit 1; }
     # 内容面：真 FAT16 盘形（Python 版 mkimage 的模块面出口，零 cargo）。
@@ -200,7 +227,7 @@ case "${1:-check}" in
     : > "$T/just.calls"
     PATH="$W/bin:$PATH" bash "$W/tools/image-fresh.sh" --ensure >/dev/null 2>&1; rc=$?
     [ "$rc" -eq 1 ] && [ -s "$T/just.calls" ] || { echo "自检 FAIL: --ensure 未因镜像缺席触发重建（rc=${rc}）" >&2; exit 1; }
-    echo "image-fresh 自检：PASS（对拍正例 / 篡改哈希 / 缺 manifest / 源变更 / 内容对账正反 / 镜像缺席 / 对账工具出错 / 生产盘形正例与截尾·分区类型·卷签名四坏样本 / 接线七腿：正例·账本被重写·--ensure 重建·源变更·引导件源变更·工具出错·镜像缺席）"
+    echo "image-fresh 自检：PASS（对拍正例 / 篡改哈希 / 缺 manifest / 账本文法坏→工具错 / 无条目→缺件 / 源侧工具出错 / 源变更 / 内容对账正反 / 镜像缺席 / 对账工具出错 / 生产盘形正例与截尾·分区类型·卷签名四坏样本 / 接线七腿：正例·账本被重写·--ensure 重建·源变更·引导件源变更·工具出错·镜像缺席）"
     ;;
   --ensure)
     run_check

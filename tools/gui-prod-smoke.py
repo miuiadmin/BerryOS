@@ -154,6 +154,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+from imgledger import LedgerError, parse_manifest  # noqa: E402  账本文法单源（mkimage v1 严格解析）
+from mkimage import build_manifest  # noqa: E402  自检夹具的账本编码单源
 
 
 def write_vars_store(path) -> None:
@@ -1013,17 +1017,21 @@ def verify_data_disk(path: Path) -> None:
 
 
 def manifest_sha(manifest: Path, entry: str = "/KERNEL.ELF") -> str | None:
-    """out/manifest.txt 里某条目（如 /KERNEL.ELF、/INITRD.BIN）的 sha256（没有条目返回 None）。"""
+    """mkimage v1 账本里某条目（如 /KERNEL.ELF、/INITRD.BIN）的 sha256。
+
+    账本整份先按冻结文法严格解析（tools/imgledger.parse_manifest 单源）：账本缺席
+    回 None（走 mtime 面）；文法合法而无该条目回 None（逐条目对拍语义）；文法坏
+    抛 SmokeError——坏账本不得当作「没记」放行（2026-12-24 前按行扫首个 sha256：
+    重复 path 首条胜出、计数与列宽无人核）。
+    """
     try:
-        for line in manifest.read_text(encoding="utf-8", errors="replace").splitlines():
-            parts = line.split()
-            if len(parts) >= 3 and parts[0] == "item" and parts[1] == f"path={entry}":
-                for p in parts[2:]:
-                    if p.startswith("sha256="):
-                        return p[len("sha256="):]
-    except OSError:
+        text = manifest.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
         return None
-    return None
+    try:
+        return parse_manifest(text).get(entry)
+    except LedgerError as e:
+        raise SmokeError(f"账本文法坏（mkimage v1）：{manifest}：{e}") from None
 
 
 def kernel_elf_path() -> Path | None:
@@ -2928,10 +2936,11 @@ def self_test(args) -> int:
         img = kd / "berryos.img"
         img.write_bytes(b"IMAGE-OLD")
         man = kd / "manifest.txt"
-        man.write_text(
-            "item path=/KERNEL.ELF sha256=%s\nitem path=/INITRD.BIN sha256=%s\n"
-            % (sha256_file(kelf), sha256_file(cpio))
-        )
+        man.write_bytes(build_manifest([("/KERNEL.ELF", kelf.read_bytes()), ("/INITRD.BIN", cpio.read_bytes())],
+                                       platform_revision=1))
+        bad_ledger = kd / "manifest-bad.txt"
+        bad_ledger.write_bytes(man.read_bytes().replace(b"entries=02", b"entries=03"))
+        expect_error("账本文法坏", lambda: manifest_sha(bad_ledger), "账本文法坏")
         fresh, why = check_image_freshness(img, kelf, cpio, man)
         if not fresh or "/INITRD.BIN" not in why or "/KERNEL.ELF" not in why:
             raise SmokeError(f"两条目哈希一致应判新鲜并点名两条：{fresh} {why}")
@@ -2957,7 +2966,7 @@ def self_test(args) -> int:
             raise SmokeError(f"manifest 记了哈希而现场无内核应判陈旧：{fresh} {why}")
         # manifest 只有内核条目：rootfs 不在比对里，内核一致就新鲜（与 image-fresh.sh 的逐条目同款）。
         man_k = kd / "manifest-k.txt"
-        man_k.write_text("item path=/KERNEL.ELF sha256=%s\n" % sha256_file(kelf))
+        man_k.write_bytes(build_manifest([("/KERNEL.ELF", kelf.read_bytes())], platform_revision=1))
         if not check_image_freshness(img, kelf, None, man_k)[0]:
             raise SmokeError("manifest 只有内核条目、内核一致应判新鲜")
         img.write_bytes(b"IMAGE-NEWER")
