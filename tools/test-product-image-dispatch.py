@@ -75,7 +75,7 @@ class DispatchTest(unittest.TestCase):
     dir="out/products/$3"
     if [ "${4:-}" = --out-dir ]; then dir=$5; fi
     mkdir -p "$dir"
-    printf '{"product":{"form":"%s"},"storage":{"image_size_mib":%s}}\n' "$FIXTURE_FORM" "${FIXTURE_SIZE:-96}" \
+    printf '{"product":{"form":"%s"},"platform":{"arch":"%s"},"storage":{"image_size_mib":%s}}\n' "$FIXTURE_FORM" "${FIXTURE_ARCH:-aarch64}" "${FIXTURE_SIZE:-96}" \
       > "$dir/resolved-plan.json" ;;
   *) exec "$REAL_PYTHON" "$@" ;;
 esac
@@ -89,7 +89,7 @@ esac
                     shutil.rmtree(published, ignore_errors=True)
                     env = os.environ | {
                         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
-                        "FIXTURE_FORM": form, "FIXTURE_SIZE": "128" if form in {"pc", "desktop"} else "96",
+                        "FIXTURE_FORM": form, "FIXTURE_ARCH": "aarch64", "FIXTURE_SIZE": "128" if form in {"pc", "desktop"} else "96",
                         "TRACE": str(trace), "REAL_PYTHON": sys.executable,
                         "PYTHONDONTWRITEBYTECODE": "1",
                     }
@@ -99,6 +99,7 @@ esac
                         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                         self.assertEqual((published / "static-route.txt").read_text(),
                                          "schema=berry.image-product-route.v1\n"
+                                         "arch=aarch64\n"
                                          f"form={form}\n"
                                          f"rootfs_variant={variant}\n"
                                          f"build_recipe={recipe}\n"
@@ -139,13 +140,20 @@ esac
         add_at = image_product.index("--add ")
         self.assertLess(emit_at, add_at, "params must be emitted before injection")
         self.assertLess(add_at, image_product.index("release/mkimage"), "params must be injected before mkimage")
-        self.assertIn("phone|tablet)", image_product)
+        self.assertIn("*:phone|*:tablet)", image_product)
+        self.assertIn("x86_64:server-headless)", image_product)
         self.assertIn("artifact_state=NOT_BUILT", image_product)
         self.assertNotIn("watch|phone|tablet)", image_product, "watch must not stay plan-only")
         seen = set()
         for path in sorted((ROOT / "products").glob("*/product.toml")):
             form, storage = _product_storage(path)
             seen.add(form)
+            if path.parent.name == "x86-headless":
+                doc = tomllib.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(doc["platform"]["arch"], "x86_64")
+                self.assertEqual(doc["product"]["board"], "x86-uefi-virt")
+                self.assertEqual(doc["product"].get("desktop_env"), False)
+                self.assertEqual(doc["product"]["apps"]["preset"], [])
             self.assertEqual(storage["rootfs_split_mib"], 32, path)
             if form in {"desktop", "server-headless"}:
                 self.assertGreaterEqual(storage["image_size_mib"], 48, path)
@@ -157,6 +165,78 @@ esac
             else:
                 self.assertIn(form, {"phone", "tablet", "watch"})
         self.assertEqual(seen, {"server-headless", "desktop", "phone", "tablet", "watch"})
+
+    def test_x86_headless_plan_is_deterministic_and_plan_only(self):
+        product = "x86-headless"
+        with TemporaryDirectory() as tmp:
+            out_a, out_b = Path(tmp) / "a", Path(tmp) / "b"
+            for out in (out_a, out_b):
+                run = subprocess.run(
+                    [sys.executable, "-B", "tools/berry_assemble.py", "--product", product,
+                     "--out-dir", str(out)],
+                    cwd=ROOT, capture_output=True, text=True, check=True,
+                )
+                self.assertIn("form=server-headless", run.stdout)
+            self.assertEqual((out_a / "resolved-plan.json").read_bytes(),
+                             (out_b / "resolved-plan.json").read_bytes())
+            plan = json.loads((out_a / "resolved-plan.json").read_text())
+            self.assertEqual(plan["product"]["form"], "server-headless")
+            self.assertEqual(plan["platform"]["arch"], "x86_64")
+            self.assertEqual(plan["product"]["board"], "x86-uefi-virt")
+            self.assertFalse(plan["kernel"]["measured"])
+            self.assertEqual(plan["product"].get("preset", []), [])
+
+    def test_x86_headless_image_product_is_plan_only(self):
+        product = "x86-headless"
+        script = subprocess.run(
+            ["just", "--dry-run", "image-product", product],
+            cwd=ROOT, capture_output=True, text=True, check=True,
+        ).stderr
+        self.assertIn("x86_64:server-headless)", script)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").symlink_to(ROOT / "tools", target_is_directory=True)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            python_stub = bin_dir / "python3"
+            python_stub.write_text(r'''#!/bin/sh
+set -eu
+case "$1 $2" in
+  'tools/berry_assemble.py --product')
+    dir="out/products/$3"
+    if [ "${4:-}" = --out-dir ]; then dir=$5; fi
+    mkdir -p "$dir"
+    printf '{"product":{"form":"server-headless"},"platform":{"arch":"x86_64"},"storage":{"image_size_mib":96}}\n' > "$dir/resolved-plan.json" ;;
+  *) exec "$REAL_PYTHON" "$@" ;;
+esac
+''', encoding="utf-8")
+            python_stub.chmod(0o700)
+            just_stub = bin_dir / "just"
+            just_stub.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$TRACE"\nexit 42\n', encoding="utf-8")
+            just_stub.chmod(0o700)
+            trace = root / "trace"
+            env = os.environ | {
+                "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+                "REAL_PYTHON": sys.executable,
+                "TRACE": str(trace),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            run = subprocess.run(["sh", "-c", script], cwd=root, env=env,
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            published = root / "out/products" / product
+            self.assertEqual((published / "static-route.txt").read_text(),
+                             "schema=berry.image-product-route.v1\n"
+                             "arch=x86_64\n"
+                             "form=server-headless\n"
+                             "rootfs_variant=none\n"
+                             "build_recipe=none\n"
+                             "artifact_state=NOT_BUILT\n"
+                             "support_level=PLAN_ONLY\n")
+            self.assertTrue((published / "resolved-plan.json").is_file())
+            self.assertFalse(trace.exists(), "x86 plan-only must not invoke any just build arm")
+            self.assertFalse(list(published.glob("*.img")))
+            self.assertFalse(list(published.glob("*.cpio")))
 
     def test_image_geometry_source_contract(self):
         py = (ROOT / "tools/mkimage.py").read_text(encoding="utf-8")

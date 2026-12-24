@@ -156,7 +156,7 @@ DEFAULT_USER_DIR = os.path.join(REPO, "user")                # 基座表 path �
 APP_SLOTS = 10         # berry-manifest APP_SLOTS（设计文档 §1.4 引 :120；mkapp 镜像同款）
 NAME_MAX = 24          # product.name 帽（ID_MAX 同规，§1.4）
 VENDOR_MAX = 16        # product.vendor lineage 帽（SDK-2 §二轨道）
-BOARDS = ("qemu-virt", "qcom-sdm660-r11s")   # 板表数据文件目录 tools/boards/*.toml
+BOARDS = ("qemu-virt", "qcom-sdm660-r11s", "x86-uefi-virt")   # 板表数据文件目录 tools/boards/*.toml
 ARCHES = ("aarch64", "x86_64")             # x86_64=最小集（§1.3）
 FEATURE_LEVELS = ("rich",)                 # Q7：v0 只 rich 在册（骨架 add-only）
 BUILD_TYPES = ("eng", "userdebug", "user")

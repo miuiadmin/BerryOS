@@ -1,0 +1,17 @@
+# tools/boards/x86-uefi-virt.toml —— x86_64 UEFI 计划装配板（非 board_check 完整 BSP）
+# 本片只服务 berry_assemble 三层解析与 image-product plan-only：不伪填
+# GIC/PSCI/DTB 等 AArch64 字段。ACPI/UEFI handoff、firmware_refs、恢复与
+# board_check 完整契约归后续 x86 BSP slice；此板声明不代表启动 READY。
+
+schema = 1
+
+[board]
+id = "x86-uefi-virt"
+soc = "x86_64-generic"
+arch = "x86_64"
+
+[boot_protocol]
+kind = "uefi-x86-handoff"
+
+[dram_policy]
+min_ram_mib = 256
