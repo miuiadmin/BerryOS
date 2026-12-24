@@ -11,14 +11,14 @@ dependencies = [
 
 [[package]]
 name = "berry-crypto"
-version = "0.2.1-beta.13"
+version = "0.2.1-beta.14"
 dependencies = [
  "berry-manifest",
 ]
 
 [[package]]
 name = "berry-dtbface"
-version = "0.2.1-beta.13"
+version = "0.2.1-beta.14"
 
 [[package]]
 name = "berry-efi"
@@ -26,19 +26,19 @@ version = "0.2.0"
 
 [[package]]
 name = "berry-fwcfgface"
-version = "0.2.1-beta.13"
+version = "0.2.1-beta.14"
 
 [[package]]
 name = "berry-gpuproto"
-version = "0.2.1-beta.13"
+version = "0.2.1-beta.14"
 
 [[package]]
 name = "berry-loader"
-version = "0.2.1-beta.13"
+version = "0.2.1-beta.14"
 
 [[package]]
 name = "berry-manifest"
-version = "0.2.1-beta.13"
+version = "0.2.1-beta.14"
 
 [[package]]
 name = "berry-slot"
@@ -50,11 +50,11 @@ version = "0.1.0"
 
 [[package]]
 name = "berry-tierface"
-version = "0.2.1-beta.13"
+version = "0.2.1-beta.14"
 
 [[package]]
 name = "berry-virtio"
-version = "0.2.1-beta.13"
+version = "0.2.1-beta.14"
 dependencies = [
  "berry-gpuproto",
  "berry-tierface",
