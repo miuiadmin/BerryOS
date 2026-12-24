@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "berry-fatfs"
-version = "0.2.1-beta.13"
+version = "0.2.1-beta.14"
 
 [[package]]
 name = "mkfat"
