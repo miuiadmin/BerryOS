@@ -1,17 +1,89 @@
-# tools/boards/x86-uefi-virt.toml —— x86_64 UEFI 计划装配板（非 board_check 完整 BSP）
-# 本片只服务 berry_assemble 三层解析与 image-product plan-only：不伪填
-# GIC/PSCI/DTB 等 AArch64 字段。ACPI/UEFI handoff、firmware_refs、恢复与
-# board_check 完整契约归后续 x86 BSP slice；此板声明不代表启动 READY。
+# tools/boards/x86-uefi-virt.toml —— x86_64 UEFI 仿真板级描述符（plan-only / L1_ASSEMBLABLE）
+#
+# 契约来源：
+#   - .agents/plans/bsp/design.md §2（schema = 1，未知键硬拒）
+#   - docs/BSP与板级平台契约标准-v1.0.md §2.1（UEFI 入口覆盖 x86_64 UEFI 设备）、
+#     §2.3（x86_64 UEFI 平台以 ACPI 为主硬件枚举源；无 AArch64 EL / GIC / PSCI / DTB）
+#   - docs/能力分级与弹性伸缩架构规范-v1.0.md §8.1（[hardware_caps] 对接 berry-tierface）
+#
+# 说明：
+#   - 本板表只服务 berry_assemble 三层解析与 image-product 的 x86_64/server-headless
+#     plan-only 回执；support_level = L1_ASSEMBLABLE，不代表启动 READY；
+#   - x86_64 按 BSP §2.3 省略 entry_el / gic_version / psci_conduit / dtb_source，
+#     acpi_allowed = true（ACPI 为主枚举源）；tools/board_check.py 按架构条件化执法；
+#   - 当前 x86 预览/诊断盘经 berrydump EFI 以寄存器交接（非 BerryBoot），x86 产品
+#     rootfs、BOOTX64.EFI、ROOTFS.CPI、ACPI handoff、A/B 与 OVMF/VMware/VirtualBox
+#     启动证据归后续 BSP/产品实产 slice；此处声明不替代运行时探测与实靴。
 
 schema = 1
 
 [board]
 id = "x86-uefi-virt"
-soc = "x86_64-generic"
+name = "QEMU x86_64 OVMF Reference Board"
+board_rev = "q35-9.x"
 arch = "x86_64"
+soc = "x86-uefi-generic"
+smmu_enforced = false
+smmu_disclosure = "ADR-82-D7: default QEMU q35 runs without Intel VT-d; enable -machine q35,iommu=intel for isolation leg"
+tier = "sim"
+support_level = "L1_ASSEMBLABLE"
+platform_level_req = ">=1, <2"
+
+[soc]
+family = "x86-uefi"
+dma_coherent = true
+cache_line_bytes = 64
+timer_freq_fallback_hz = 0
 
 [boot_protocol]
-kind = "uefi-x86-handoff"
+kind = "uefi-berryboot"
+entry_abi = "x86-efi-register-handoff"
+acpi_allowed = true
+image_format = "raw-gpt-ab"
+
+[boot_protocol.early_console]
+kind = "serial-port-0x3f8"
+baud = 115200
 
 [dram_policy]
+mode = "dynamic-memmap"
 min_ram_mib = 256
+max_window_mib = 1024
+ramoops_mode = "not-available"
+reserved_source = "efi-memmap-and-acpi"
+no_map_strict = true
+
+[hardware_caps]
+# x86_64 现役为单核最小集；无 GPU 加速（GOP/ramfb 仅搬运像素）；无头产品板
+# has_display=false / S0_HEADLESS；shell_kind 由装配的 product.toml 提供。
+nr_cpus = 1
+max_cpu_capacity = 1024
+is_symmetric_domains = true
+gpu_kind = "G0_NONE"
+power_kind = "P0_MAINS_SERVER"
+screen_tier = "S0_HEADLESS"
+has_display = false
+shell_kind = "none"
+ram_mib = 256
+primary_width_vp = 0
+battery_energy_mwh = 0
+panel_max_hz = 0
+panel_free_range = false
+
+[[peripherals]]
+id = "console-com1"
+class = "serial"
+bus = "io-port"
+match = ["acpi:PNP0501"]
+required = true
+absent_policy = "fail-not-ready"
+
+# OVMF（BSD-2-Clause-Patent）由宿主提供；交付时在 release.lock.toml 的
+# [[firmware]] 绑定实际固件来源、用途、文件、大小和 SHA-256，此处不以零摘要代替。
+
+[recovery]
+method = "qemu-reset"
+stock_backup_partitions = []
+restore_runbook = "docs/虚拟机镜像与验收矩阵.md"
+serial_access = "stdio-com1"
+brick_risk = "none"
