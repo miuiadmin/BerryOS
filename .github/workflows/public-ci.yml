@@ -6,9 +6,9 @@ name: CI
 #   arm64          just build → QEMU virt boot 冒烟（SMOKE_PHASES=boot，32 标记）
 #                  → just run 启动探针 → 启动矩阵（256M / cortex-a53 / 双核各启一次）
 #                  → just build-release（release 链接守卫）
-#   x86_64         just build-x86 → QEMU 冒烟（7 标记）
-#   x86-headless   just image-product x86-headless（GPT/UEFI raw 三件 + 三面对账）→
-#                  just verify-product-image → OVMF 串口 bsh> 冷启动冒烟（证据腿，非发行）
+#   x86_64         just build-x86 → QEMU 冒烟（7 标记）→ … → just image-product x86-headless
+#                  （GPT/UEFI raw 三件 + 三面对账）→ just verify-product-image → OVMF 串口
+#                  bsh> 冷启动冒烟 + 回执离线复核（证据腿，非发行；同 job 串行保四项检查契约）
 #   supply-chain   cargo-deny：全部 workspace 的 licenses + advisories
 #
 # 宿主单元测试（just test-host）在 host-tests.yml：比「能构建、能启动」慢得多，
@@ -340,6 +340,26 @@ jobs:
             --vars /usr/share/OVMF/OVMF_VARS_4M.fd \
             --output out/logs/x86-mini-large --large
 
+      # x86_64 server-headless 产品盘（方向 12）：GPT/UEFI raw 三件 + 三面对账 → 发布后复核
+      # → OVMF 串口冷启动到 bsh>（随机挑战回显、exit 回新会话）→ 离线复核回执。同一 job
+      # 内串行以保持主线四项检查契约；盘与证据归档为仿真证据 artifact（非 Release）。
+      - name: Build, re-derive and cold-boot the x86_64 headless product disk over OVMF serial into bsh>
+        run: |
+          just image-product x86-headless
+          just verify-product-image x86-headless
+          just smoke-x86-headless-product /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_VARS_4M.fd
+          python3 tools/smoke-x86-headless-product.py --verify out/products/x86-headless/evidence "$(git rev-parse HEAD)"
+
+      - name: Archive the verified x86_64 headless product disk (simulation evidence, not a release)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: berryos-x86-headless-product
+          path: |
+            out/products/x86-headless/
+          retention-days: 14
+          if-no-files-found: ignore
+
       - name: Archive the verified experimental bsh disk (not a release)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -374,51 +394,6 @@ jobs:
             out/logs/bsh-sata/
             out/logs/bsh-memory/
             out/logs/bsh-condition/
-
-  x86-headless-product:
-    name: x86_64 · headless product disk + OVMF serial bsh>
-    if: github.repository == 'miuiadmin/BerryOS'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: 安装 QEMU >= 10 与 just
-        run: bash tools/hosted-ci-setup.sh
-
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: 1.97.0
-          targets: x86_64-unknown-none,x86_64-unknown-uefi,x86_64-unknown-linux-musl
-          components: llvm-tools-preview
-
-      - name: 工具链地板（与本地同一脚本）
-        run: bash tools/floor-check.sh
-
-      - name: 安装 OVMF
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ovmf
-
-      - name: Build the x86_64 headless product disk and re-derive it against its sources
-        run: |
-          just image-product x86-headless
-          just verify-product-image x86-headless
-
-      - name: Cold-boot the product disk once over OVMF serial into bsh> (echo challenge, exit back to a new session)
-        run: |
-          just smoke-x86-headless-product /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_VARS_4M.fd
-          python3 tools/smoke-x86-headless-product.py --verify out/products/x86-headless/evidence "$(git rev-parse HEAD)"
-
-      - name: Archive the verified x86_64 headless product disk (simulation evidence, not a release)
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: berryos-x86-headless-product
-          path: |
-            out/products/x86-headless/
-          retention-days: 14
-          if-no-files-found: ignore
 
   supply-chain:
     name: Dependency policy
