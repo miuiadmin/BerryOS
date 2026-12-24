@@ -2025,6 +2025,7 @@ test-host: check-contributor-links
     # rootfs-manifest.toml / abi.toml 平台 level 联动面必跑。
     python3 tools/berry_assemble.py --selftest
     python3 tools/test-product-image-dispatch.py
+    python3 tools/test-verify-product-image.py
     # V-0a 刀 1：berry-efi（EFI 结构最小面——偏移/尺寸/签名/UTF-16 编码
     # host 钉板）+ elf2pe 自检（合成 ELF 全链转换钉板 + 未知重定位型负样本）
     # + mkfat --selftest（--put 引导盘构造面：链回读/嵌套目录/负样本——此前
@@ -3477,6 +3478,12 @@ image-product product:
       want=$(( (SIZE + 16) * 1024 * 1024 ))
       got=$(wc -c < "$img" | tr -d ' ')
       [ "$got" -eq "$want" ] || { echo "image-product: $ROUTE 镜像几何 ${got}B ≠ (size+16MiB) ${want}B"; exit 1; }
+      # 三面对账（fail-closed）：盘内四件 ↔ 清单（imgledger）、清单 ↔ mkimage 实际
+      # 吃进的四源（注入后的 $initrd 瞬态件此刻仍在）。不符即退出，不落 packed
+      # plan、不发布。发布后复核口：just verify-product-image <id>（重建期望 initrd）。
+      python3 tools/imgledger.py verify "$img" "$plan_dir/$product.manifest.txt"
+      python3 tools/verify-product-image.py sources "$plan_dir/$product.manifest.txt" \
+          --efi {{BOOT_EFI}} --hello {{BOOT_DIR}}/hello.txt --kernel "{{KERNEL}}" --initrd "$initrd"
       python3 tools/berry_assemble.py --finalize-packed-plan "$plan_dir/resolved-plan.json" \
           "$plan_dir/$product.manifest.txt"
       mv "$img" "$plan_dir/$product.manifest.txt" "$product_dir/"
@@ -3527,6 +3534,22 @@ smoke-headless-product:
 # 解析与本仓 `image` 配方同源（tools/paths.sh kernel，调用者环境）。
 verify-image image="out/berryos.img":
     python3 tools/gate20-run.py --verify-image "{{image}}"
+
+# 产品盘复核（零构建/零 QEMU/不写 out/，与裸盘 verify-image 分离）：几何 → 盘内四件
+# ↔ 清单 → 清单 ↔ 现场源件；INITRD 以同一 product.toml 重跑 --emit + cpio_filter 重建
+# （发布目录不留瞬态件）。退出 0 全符；1 缺件/不符（含 phone/tablet plan-only、源件
+# 已变更 = 盘陈旧，请重新 just image-product）；2 用法错。
+verify-product-image product:
+    #!/bin/sh
+    set -e
+    product={{quote(product)}}
+    case "$product" in
+      ''|*[!A-Za-z0-9_-]*) echo "verify-product-image: 非法产品编号" >&2; exit 2 ;;
+    esac
+    test -f "products/$product/product.toml" || { echo "verify-product-image: products/$product/product.toml 不在册"; exit 1; }
+    python3 tools/verify-product-image.py rederive --product-dir "out/products/$product" \
+        --product-toml "products/$product/product.toml" \
+        --efi {{BOOT_EFI}} --hello {{BOOT_DIR}}/hello.txt --kernel "{{KERNEL}}"
 
 # 宿主设备壳（ADR #62）：tools/berry = host-only 独立 workspace。根 .cargo/config.toml
 # 把 build.target 锁成 aarch64-unknown-none，故必须显式 --target <host>；裸 cargo build

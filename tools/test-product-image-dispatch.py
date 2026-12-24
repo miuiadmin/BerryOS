@@ -186,7 +186,8 @@ esac
     WATCH_BSH = "cargo-target/watch/aarch64-unknown-linux-musl/release/bsh"
 
     def _publish_mbr_product(self, product, rootfs_recipe, initrd, size_override=None,
-                             short_image=False, drop_params=False, corrupt_rootfs=False, before_run=None):
+                             short_image=False, drop_params=False, corrupt_rootfs=False, before_run=None,
+                             tamper_manifest=False):
         """Drive the real image-product recipe with build/mkimage sentinels.
 
         The rootfs sentinel is a real minimal newc archive; the real
@@ -224,10 +225,16 @@ esac
         tools = root / "tools"
         tools.mkdir()
         for name in ("berry_assemble.py", "mkcpio.py", "mkapp.py", "cpio_filter.py", "imgledger.py",
-                     "boards", "abi.toml", "rootfs-manifest.toml"):
+                     "verify-product-image.py", "mkimage.py", "mkfat.py", "boards", "abi.toml",
+                     "rootfs-manifest.toml"):
             (tools / name).symlink_to(ROOT / "tools" / name)
         (tools / "paths.sh").write_text('printf "%s\\n" kernel.elf\n', encoding="ascii")
         (root / "kernel.elf").write_bytes(b"previous kernel")
+        # mkimage sources as the recipe sees them ({{BOOT_EFI}} / {{BOOT_DIR}}/hello.txt).
+        for boot_file, body in ((root / "bootloader/berryboot/out/BERRYBOOT.EFI", b"stub-efi"),
+                                (root / "bootloader/berryboot/hello.txt", b"stub-hello")):
+            boot_file.parent.mkdir(parents=True, exist_ok=True)
+            boot_file.write_bytes(body)
         # --emit walks the whole base table for existence: stand in empty files
         # under user/ for every entry (no build tree, no bytes).
         base_entries, _ = load_manifest_full(str(ROOT / "tools" / "rootfs-manifest.toml"))
@@ -257,25 +264,34 @@ esac
 ''')
         executable(bindir / "rustc", '#!/bin/sh\nprintf "host: fixture-host\\n"\n')
         executable(bindir / "cargo", '#!/bin/sh\nexit 0\n')
-        executable(tools / "mkimage/cargo-target/fixture-host/release/mkimage", r'''#!/usr/bin/env python3
-import hashlib, os, shutil
+        # mkimage sentinel: the real Python mkimage builds a real FAT image from
+        # the sources it was handed (so imgledger/sources verification is real),
+        # then the optional mutations simulate a short disk or a tampered ledger.
+        executable(tools / "mkimage/cargo-target/fixture-host/release/mkimage", f'''#!/usr/bin/env python3
+import os, re, shutil, subprocess, sys
 from pathlib import Path
-import sys
 image = Path(sys.argv[1])
 args = dict(zip(sys.argv[2::2], sys.argv[3::2]))
 Path("packed-args").write_text(args["--initrd"] + " " + args["--size-mib"])
 shutil.copyfile(args["--initrd"], "packed-initrd.cpio")
-size = int(args["--size-mib"])
-with image.open("wb") as f:
-    f.write(Path(args["--kernel"]).read_bytes())
-    f.truncate(1024 if os.environ.get("SHORT_IMAGE") else (size + 16) * 1024 * 1024)
-sha = hashlib.sha256(Path(args["--kernel"]).read_bytes()).hexdigest()
-image.with_name(args["--manifest-name"]).write_text(f"item path=/KERNEL.ELF sha256={sha}\n")
+rc = subprocess.run([sys.executable, "-B", {str(ROOT / "tools" / "mkimage.py")!r}, *sys.argv[1:]]).returncode
+if rc != 0:
+    sys.exit(rc)
+if os.environ.get("SHORT_IMAGE"):
+    with image.open("r+b") as f:
+        f.truncate(1024)
+if os.environ.get("TAMPER_MANIFEST"):
+    ledger = image.with_name(args["--manifest-name"])
+    text = ledger.read_text()
+    hit = re.search(r"sha256=([0-9a-f])", text)
+    ledger.write_text(text[:hit.start(1)] + ("1" if hit.group(1) == "0" else "0") + text[hit.end(1):])
 ''')
         env = os.environ | {"PATH": str(bindir) + os.pathsep + os.environ["PATH"],
                             "PYTHONDONTWRITEBYTECODE": "1"}
         if short_image:
             env["SHORT_IMAGE"] = "1"
+        if tamper_manifest:
+            env["TAMPER_MANIFEST"] = "1"
         if before_run is not None:
             before_run(root)
         run = subprocess.run(["sh", "-c", script], cwd=root, env=env,
@@ -308,7 +324,8 @@ image.with_name(args["--manifest-name"]).write_text(f"item path=/KERNEL.ELF sha2
         image = published / f"berryos-{product}.img"
         self.assertEqual(image.stat().st_size, (size + 16) * self.MIB, "legacy MBR geometry gate")
         with image.open("rb") as f:
-            self.assertEqual(f.read(len(b"new packed kernel")), b"new packed kernel")
+            f.seek(510)
+            self.assertEqual(f.read(2), b"\x55\xaa", "image must be a real MBR disk, not a stub blob")
         self.assertEqual(before["kernel"]["measured_sha"], hashlib.sha256(b"previous kernel").hexdigest())
         sha = hashlib.sha256(b"new packed kernel").hexdigest()
         self.assertIn(sha, (published / f"{product}.manifest.txt").read_text())
@@ -382,7 +399,8 @@ image.with_name(args["--manifest-name"]).write_text(f"item path=/KERNEL.ELF sha2
 
     def test_injection_or_geometry_failure_publishes_nothing(self):
         for kwargs, needle in ((dict(short_image=True), "镜像几何"),
-                               (dict(corrupt_rootfs=True), "cpio")):
+                               (dict(corrupt_rootfs=True), "cpio"),
+                               (dict(tamper_manifest=True), "imgledger")):
             with self.subTest(**kwargs):
                 product = "qemu-virt-watch"
                 root, run, published = self._publish_mbr_product(
