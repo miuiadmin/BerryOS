@@ -3430,6 +3430,7 @@ image-product product:
     #   server-headless（历史 server）→ 独立的无头 rootfs 与镜像
     #   desktop（历史 pc）→ 现役 just image 链
     #   watch → 静态 rootfs 计划（仅验清单，不生成 .img）
+    #   phone / tablet → 仅 resolved-plan（无 rootfs 变体，不生成 .img）
     FORM=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["product"]["form"])' "$plan_dir/resolved-plan.json")
     SIZE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["storage"]["image_size_mib"])' "$plan_dir/resolved-plan.json")
     ROUTE=$(PYTHONPATH=tools python3 -c 'import sys; from berry_assemble import normalize_form; print(normalize_form(sys.argv[1]))' "$FORM")
@@ -3462,20 +3463,26 @@ image-product product:
         mv "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
         just image "$SIZE"
         ;;
-      watch)
-        python3 tools/rootfs_variant.py watch --list > "$product_dir/watch-rootfs.list"
+      watch|phone|tablet)
+        case "$ROUTE" in
+          watch)
+            python3 tools/rootfs_variant.py watch --list > "$product_dir/watch-rootfs.list"
+            RV=watch; BR=build-user-watch ;;
+          *)
+            RV=none; BR=none ;;
+        esac
         cp "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
         {
           echo "schema=berry.image-product-route.v1"
           echo "form=$FORM"
-          echo "rootfs_variant=watch"
-          echo "build_recipe=build-user-watch"
+          echo "rootfs_variant=$RV"
+          echo "build_recipe=$BR"
           echo "artifact_state=NOT_BUILT"
         } > "$product_dir/static-route.txt"
-        echo "image-product: watch plan only; no .img built"
+        echo "image-product: $ROUTE plan only; no .img built"
         ;;
       *)
-        echo "image-product: form=$FORM 实产链未接线（现役 server-headless / desktop；watch 仅 plan-only）"
+        echo "image-product: form=$FORM 实产链未接线（现役 server-headless / desktop；watch/phone/tablet 仅 plan-only）"
         exit 1
         ;;
     esac

@@ -1,0 +1,38 @@
+# products/qemu-virt-tablet/product.toml —— Tablet 静态计划配方
+# 本片只接 image-product 的 tablet plan-only 路由；不产 rootfs、EFI 或 .img。
+# 当前无 tablet rootfs 变体；分屏/宽窄切换/触控/GUI ready/真机证据归后续独立门。
+
+schema = 1
+
+[product]
+name = "berryos-qemu-tablet"
+vendor = "berryos"
+board = "qemu-virt"
+form = "tablet"
+desktop_env = true
+
+[platform]
+arch = "aarch64"
+feature_level = "rich"
+build_type = "userdebug"
+sideload = false
+profile = "t4"
+tier_mode = "berry-tierface"
+
+[platform.boot]
+kernel = "KERNEL.ELF@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[platform.boot.params]
+sched_slice_hz = 64
+intent_default = "interactive"
+
+[platform.storage]
+image_size_mib = 96
+rootfs_split_mib = 32
+min_power_atomicity = "p0"
+
+[product.apps]
+preset = []
+
+[product.defaults]
+launcher = "bin/berry-launcher"
