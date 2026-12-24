@@ -341,14 +341,16 @@ jobs:
             --output out/logs/x86-mini-large --large
 
       # x86_64 server-headless 产品盘（方向 12）：GPT/UEFI raw 三件 + 三面对账 → 发布后复核
-      # → OVMF 串口冷启动到 bsh>（随机挑战回显、exit 回新会话）→ 离线复核回执。同一 job
+      # → OVMF 串口冷启动到 bsh>（xhello 钉死子 ELF 执行/$?=42、run nosuch 拒绝/127、随机挑战
+      # 回显、exit 回新会话）→ 离线复核回执（绑盘：盘 sha + 盘内子 ELF 摘要）。同一 job
       # 内串行以保持主线四项检查契约；盘与证据归档为仿真证据 artifact（非 Release）。
       - name: Build, re-derive and cold-boot the x86_64 headless product disk over OVMF serial into bsh>
         run: |
           just image-product x86-headless
           just verify-product-image x86-headless
           just smoke-x86-headless-product /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_VARS_4M.fd
-          python3 tools/smoke-x86-headless-product.py --verify out/products/x86-headless/evidence "$(git rev-parse HEAD)"
+          python3 tools/smoke-x86-headless-product.py --verify out/products/x86-headless/evidence "$(git rev-parse HEAD)" \
+              --image out/products/x86-headless/berryos-x86-headless.img
 
       - name: Archive the verified x86_64 headless product disk (simulation evidence, not a release)
         if: always()

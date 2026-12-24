@@ -1,0 +1,47 @@
+{
+  "arch": "x86_64",
+  "board": "x86-uefi-virt",
+  "bsh": "214f9e984f9b830111fdfffc8232eb13c76f6b6aa0cd2fc180167c51de571214",
+  "children": {
+    "xcount": "a4361ed124b58b9e513415b8ca3735dc832fe668af14b923cc90b9b7b240600c",
+    "xhello": "30edb35a67bf77212ec9a9b38e2fc1d235a140123c03b4c1d4bb868a56b84fed",
+    "xtrue": "26d5fb271b77e8d8752fcc292b450d3888ea572f48379d494d460ab6dec3bc95"
+  },
+  "commit": "1483b8937361f69b1728e262443abd87ad4d906b",
+  "efi": "2cb00d7d84b54b6d8c3728a377fd2cd6b68789571bc863c70ddce4357072406b",
+  "evidence": "boot-smoke",
+  "executed": {
+    "child_window_pcs": 5,
+    "new_session_pcs": 3,
+    "pcs": 26,
+    "run_line": 7,
+    "spawn_windows": 2
+  },
+  "form": "server-headless",
+  "formal_support_level": "L1_ASSEMBLABLE",
+  "image": "9425e670963b5004ed3acae9306fde696e16e0e26da52dc87a5c8924e02b5348",
+  "image_size_mib": 96,
+  "kernel": "9384b80fb9eec6d63d7025c65d920d42b5d94f3086e3364eaa597f6c918cfa2a",
+  "log": "e482430947028b117bf029d40a07235afc062f22c6afcd1308280ab578270248",
+  "manifest": "e8f41558f72d08c93801b63bd729fcfb850e8dfe1940bffd5e16fd78734d5b5e",
+  "not_proven": [
+    "core_complete",
+    "general_elf_loader",
+    "persistence",
+    "network",
+    "vmware_window",
+    "virtualbox_window",
+    "real_hardware",
+    "ab_slots",
+    "release_edition"
+  ],
+  "ovmf_code": "3c50ff1f61152d1d859c091714b2eb491fcaba53aefdb6449714de12cc31dfae",
+  "ovmf_vars": "6be60cb1262630be79a89c09b4dae9c7c959cb4c9b26c7ab169676cb7a33e782",
+  "product": "berryos-x86-headless",
+  "schema": "berry.x86-headless-product.v2",
+  "tokens": [
+    "4801563e",
+    "099b18e2"
+  ],
+  "topology": "qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage snapshot=on -vga none -serial stdio -nic none -no-reboot -d exec"
+}

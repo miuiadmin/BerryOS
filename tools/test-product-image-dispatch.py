@@ -153,10 +153,20 @@ esac
         for entry in X86_BOOT_ENTRIES:
             self.assertIn(f"--entry {entry}", x86_pack)
         self.assertIn('sources "$plan_dir/$product.manifest.txt" --arch x86_64', x86_pack)
-        self.assertIn("--features bsh-session", x86_pack)
+        self.assertIn("--features bsh-session,bsh-exec", x86_pack)
         self.assertIn("--features bsh-start", x86_pack)
-        self.assertIn("--features berry-libc/x86-guest-input", x86_pack)
-        self.assertIn('"$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-input', x86_pack)
+        self.assertIn("--features berry-libc/x86-guest-input --features berry-sys/x86-guest-spawn --features x86-guest-exec", x86_pack)
+        self.assertIn('"$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-exec', x86_pack)
+        # Pinned children: three crates at distinct image bases, maps beside the ELFs
+        # (kernel build.rs reads <elf>.map), manifest baked into the kernel, archive must carry all.
+        self.assertIn("for name in xhello xtrue xcount; do", x86_pack)
+        self.assertIn("base=$((0x800000 + i * 0x800000))", x86_pack)
+        self.assertIn('-C "link-arg=--image-base=$base"', x86_pack)
+        self.assertIn('-C "link-arg=-Map=$td/$t/release/$name.map"', x86_pack)
+        self.assertIn('BERRY_X86_CHILD_ELFS="$children"', x86_pack)
+        self.assertIn('"bin/xhello=$td/$t/release/xhello" "bin/xtrue=$td/$t/release/xtrue" "bin/xcount=$td/$t/release/xcount"', x86_pack)
+        # -Map is outside cargo's fingerprint: the recipe must force a fresh link.
+        self.assertIn("touch user/bins/bsh/src/main.rs", x86_pack)
         for forbidden in ("--emit", "boot-params", "INITRD", "BOOTAA64", "pack_mbr_product", "just image", "static-route"):
             self.assertNotIn(forbidden, x86_pack)
         self.assertNotIn("PLAN_ONLY", image_product, "x86-headless is no longer plan-only")
@@ -164,6 +174,8 @@ esac
         smoke = smoke[:smoke.index("\n# ")]
         self.assertIn("tools/smoke-x86-headless-product.py", smoke)
         self.assertIn("out/products/x86-headless/evidence", smoke)
+        for name in ("xhello", "xtrue", "xcount"):
+            self.assertIn(f"$td/x86_64-unknown-linux-musl/release/{name}.map", smoke)
         self.assertIn("artifact_state=NOT_BUILT", image_product)
         self.assertNotIn("watch|phone|tablet)", image_product, "watch must not stay plan-only")
         seen = set()
@@ -282,9 +294,19 @@ esac
             td / "x86_64-unknown-none/release/berry-x86": b"stub-kernel-x86",
             td / "x86_64-unknown-uefi/release/berrydump-x86.efi": b"stub-efi-x86",
         }
+        for name in ("xhello", "xtrue", "xcount"):
+            artifacts[td / f"x86_64-unknown-linux-musl/release/{name}"] = f"stub-{name}-x86".encode()
         for path, body in artifacts.items():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(body)
+        # The recipe touches each crate's source root to force a fresh link (-Map is
+        # not fingerprinted) and later reads the children's link maps next to them.
+        for name in ("bsh", "xhello", "xtrue", "xcount"):
+            src = root / f"user/bins/{name}/src/main.rs"
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_text("", encoding="utf-8")
+            if name != "bsh":
+                (td / f"x86_64-unknown-linux-musl/release/{name}.map").write_text("", encoding="utf-8")
         bindir = root / "bin"
         bindir.mkdir()
         sysroot = root / "sysroot"
@@ -388,6 +410,15 @@ if os.environ.get("TAMPER_MANIFEST"):
         rootfs = args[args.index("--rootfs") + 1]
         self.assertTrue(rootfs.endswith("rootfs.cpio"))
         self.assertFalse((published / "static-route.txt").exists())
+        # ROOTFS.CPI = .berryver + bin/bsh + the three pinned children (kernel bsh-exec
+        # rejects the archive unless every baked child is present byte-for-byte).
+        from mkapp import _cpio_entries_typed
+        from imgledger import fat_files
+        archive = fat_files(image, ("/ROOTFS.CPI",))["/ROOTFS.CPI"]
+        entries = {name.decode(): data for name, _, data in _cpio_entries_typed(archive)}
+        self.assertEqual(set(entries), {".berryver", "bin/bsh", "bin/xhello", "bin/xtrue", "bin/xcount"})
+        self.assertEqual(entries["bin/xhello"], b"stub-xhello-x86")
+        self.assertEqual(entries["bin/bsh"], b"stub-bsh-x86")
         plan = json.loads((published / "resolved-plan.json").read_text(encoding="utf-8"))
         self.assertEqual(plan["platform"]["arch"], "x86_64")
         self.assertTrue(plan["kernel"]["measured"])
