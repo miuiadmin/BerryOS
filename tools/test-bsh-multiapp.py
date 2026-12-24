@@ -1,4 +1,5 @@
 """Reject forged multiapp evidence before an external pin is ever consulted."""
+import base64
 from pathlib import Path
 import json
 import runpy
@@ -48,7 +49,45 @@ class Multiapp(unittest.TestCase):
                          disk=S['H'](DISK), elf=S['H'](b'elf'), kernel=S['H'](b'kernel'),
                          efi=S['H'](b'efi'), children=[S['H'](b'a'), S['H'](b'b'), S['H'](b'c')])
         self.transcript()
+        self.rejects()
         self.pin = self.verify()['sha256']
+
+    def rejects(self, **override):
+        """The six broken-manifest cold boots: each transcript stops at the kernel's rejection."""
+        rejects = {label: dict(disk=S['H'](b'reject-' + label.encode()),
+                               log=base64.b64encode(b'BdsDxe: boot\r\n' + S['REJECTED']).decode())
+                   for label in S['REJECT_LABELS']}
+        rejects.update(override)
+        (self.logs / S['REJECTS']).write_text(json.dumps(rejects, sort_keys=True))
+        return rejects
+
+    def test_reject_record(self):
+        for label in S['REJECT_LABELS']:
+            good = base64.b64encode(b'BdsDxe: boot\r\n' + S['REJECTED']).decode()
+            for log in (base64.b64encode(b'BdsDxe: boot\r\nbsh> ').decode(),      # accepted
+                        base64.b64encode(b'ELF pinned\r\n' + S['REJECTED']).decode(),  # ran first
+                        base64.b64encode(b'quiet').decode(),                        # no verdict
+                        'not base64!'):
+                with self.subTest(label=label, log=log):
+                    self.rejects(**{label: dict(disk=S['H'](b'x'), log=log)})
+                    with self.assertRaises(ValueError):
+                        self.verify()
+        self.rejects()
+        keep = (self.logs / S['REJECTS']).read_text()
+        for text in (json.dumps({k: v for k, v in json.loads(keep).items() if k != 'over-cap'}),
+                     json.dumps({**json.loads(keep), 'seventh': next(iter(json.loads(keep).values()))}),
+                     json.dumps({**json.loads(keep), 'over-cap': dict(disk='short', log='')}),
+                     json.dumps({**json.loads(keep), 'over-cap': dict(next(iter(json.loads(keep).values())), extra=1)})):
+            with self.subTest(text=text[:40]):
+                (self.logs / S['REJECTS']).write_text(text)
+                with self.assertRaises(ValueError):
+                    self.verify()
+        (self.logs / S['REJECTS']).write_text(keep)
+        (self.logs / S['REJECTS']).unlink()
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.rejects()
+        self.verify(self.pin)
 
     def transcript(self, token=TOKEN):
         def child(name, out):

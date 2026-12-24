@@ -318,8 +318,14 @@ def verify(out: Path, commit: str, image: Path | None = None) -> dict:
     if image is not None:
         if sha256_file(image) != r["image"]:
             raise ValueError("image digest drift")
-        if archive_children(image) != {"bsh": r["bsh"], **r["children"]}:
-            raise ValueError("archive children digests drift")
+        # Offline image binding checks the archive's own manifest and child bytes;
+        # its map-derived addresses were already checked during image-product. No
+        # build tree is required for --verify on CI/release evidence.
+        archive = fat_files(image, ("/ROOTFS.CPI",))["/ROOTFS.CPI"]
+        entries = {name.decode("ascii"): data for name, _, data in _cpio_entries_typed(archive)}
+        for name, digest in {"bsh": r["bsh"], **r["children"]}.items():
+            if hashlib.sha256(entries[f"bin/{name}"]).hexdigest() != digest:
+                raise ValueError(f"archive child digest drift: {name}")
     return dict(schema=SCHEMA, commit=commit, image=r["image"][:12], tokens=tokens,
                 image_bound=image is not None)
 
