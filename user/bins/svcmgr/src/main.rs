@@ -4203,6 +4203,7 @@ fn desktop_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handl
                 snap.running_mask |= real;
                 if real != 0 {
                     snap.installed = true;
+                    snap.mounted_assets = 3;
                 }
                 match svcctl::encode_desktop_status_rep(&mut rep, &snap) {
                     Some(l) => {

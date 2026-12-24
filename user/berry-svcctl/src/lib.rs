@@ -497,13 +497,31 @@ pub struct DesktopEnvStatus {
     pub mounted_assets: u8,
 }
 
-/// `OP_DESKTOP_PLUG action=STATUS` 的数据应答帧（6B）：
+/// Wire invariant: running_mask uses only the four desktop-slot bits; an
+/// uninstalled overlay is all-zero; installed overlays expose three protocol
+/// model assets. `installed + mask=0 + active_refs>0` is the legal drain state
+/// after slots stop and before the last reference is released.
+impl DesktopEnvStatus {
+    fn valid(&self) -> bool {
+        const RUNNING_MASK: u8 = (1u8 << DESKTOP_SLOTS.len()) - 1;
+        const MOUNTED_ASSETS: u8 = 3;
+        if self.running_mask & !RUNNING_MASK != 0 {
+            return false;
+        }
+        if !self.installed {
+            return self.running_mask == 0 && self.active_refs == 0 && self.mounted_assets == 0;
+        }
+        self.mounted_assets == MOUNTED_ASSETS
+    }
+}
+
+
 /// `[st=ST_OK][installed 0/1][running_mask][refs_lo][refs_hi][assets]`。
 /// 错误面 = 单字节 `[st]`（install/uninstall 的 1B 约定同形）。
 pub const DESKTOP_STATUS_REP_LEN: usize = 6;
 
 pub fn encode_desktop_status_rep(out: &mut [u8], s: &DesktopEnvStatus) -> Option<usize> {
-    if out.len() < DESKTOP_STATUS_REP_LEN {
+    if out.len() < DESKTOP_STATUS_REP_LEN || !s.valid() {
         return None;
     }
     out[0] = ST_OK;
@@ -519,12 +537,13 @@ pub fn parse_desktop_status_rep(buf: &[u8]) -> Option<DesktopEnvStatus> {
     if buf.len() != DESKTOP_STATUS_REP_LEN || buf[0] != ST_OK || buf[1] > 1 {
         return None;
     }
-    Some(DesktopEnvStatus {
+    let status = DesktopEnvStatus {
         installed: buf[1] != 0,
         running_mask: buf[2],
         active_refs: u16::from_le_bytes([buf[3], buf[4]]),
         mounted_assets: buf[5],
-    })
+    };
+    status.valid().then_some(status)
 }
 
 // ---- 分层热重载与沙箱硬防线兼容门控（硬裁决 #5：支柱 6 vs 9-10） ----
@@ -1004,6 +1023,25 @@ mod tests {
         let mut bad = buf;
         bad[1] = 2;
         assert_eq!(parse_desktop_status_rep(&bad), None);
+        for (installed, mask, refs, assets) in [
+            (true, 0x10, 0, 3),
+            (false, 0, 1, 0),
+            (false, 0, 0, 1),
+            (false, 1, 0, 0),
+            (true, 0, 0, 0),
+            (true, 0, 0, 4),
+        ] {
+            let status = DesktopEnvStatus { installed, running_mask: mask, active_refs: refs, mounted_assets: assets };
+            assert_eq!(encode_desktop_status_rep(&mut buf, &status), None);
+            buf[0] = ST_OK;
+            buf[1] = u8::from(installed);
+            buf[2] = mask;
+            buf[3..5].copy_from_slice(&refs.to_le_bytes());
+            buf[5] = assets;
+            assert_eq!(parse_desktop_status_rep(&buf), None);
+        }
+        let draining = DesktopEnvStatus { installed: true, running_mask: 0, active_refs: 2, mounted_assets: 3 };
+        assert_eq!(encode_desktop_status_rep(&mut buf, &draining), Some(DESKTOP_STATUS_REP_LEN));
     }
 
     #[test]
