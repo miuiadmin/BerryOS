@@ -1,0 +1,37 @@
+# products/qemu-virt-watch/product.toml —— Watch 静态计划配方
+# 本片只接 image-product 的 watch plan-only 路由；不产 rootfs、EFI 或 .img。
+# 真机功耗、GUI ready、冷启动与手表硬件证据归后续独立门。
+
+schema = 1
+
+[product]
+name = "berryos-qemu-watch"
+vendor = "berryos"
+board = "qemu-virt"
+form = "watch"
+
+[platform]
+arch = "aarch64"
+feature_level = "rich"
+build_type = "userdebug"
+sideload = false
+profile = "t1"
+tier_mode = "berry-tierface"
+
+[platform.boot]
+kernel = "KERNEL.ELF@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[platform.boot.params]
+sched_slice_hz = 64
+intent_default = "background"
+
+[platform.storage]
+image_size_mib = 96
+rootfs_split_mib = 32
+min_power_atomicity = "p0"
+
+[product.apps]
+preset = []
+
+[product.defaults]
+launcher = "bin/bsh"

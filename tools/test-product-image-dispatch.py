@@ -45,7 +45,8 @@ class DispatchTest(unittest.TestCase):
             # （历史 server → server-headless、历史 pc → desktop；仓内注册表
             # 清单已迁移正式值，别名只可能来自外部注入 plan——兼容面照读）。
             "server": "build build-boot", "server-headless": "build build-boot",
-            "pc": "image 128", "desktop": "image 128", "phone": None, "tablet": None, "watch": None,
+            "pc": "image 128", "desktop": "image 128", "phone": None, "tablet": None,
+            "watch": "watch-plan",
         }
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -80,8 +81,14 @@ esac
                         "PYTHONDONTWRITEBYTECODE": "1",
                     }
                     run = subprocess.run(["sh", "-c", script], cwd=root, env=env, text=True, capture_output=True)
-                    self.assertEqual(run.returncode, 42 if command else 1, run.stdout + run.stderr)
-                    self.assertEqual(trace.read_text().strip() if trace.exists() else None, command)
+                    if form == "watch":
+                        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                        route = root / "out/products/route-fixture/static-route.txt"
+                        self.assertIn("artifact_state=NOT_BUILT", route.read_text())
+                        self.assertFalse(list((root / "out/products/route-fixture").glob("*.img")))
+                    else:
+                        self.assertEqual(run.returncode, 42 if command else 1, run.stdout + run.stderr)
+                        self.assertEqual(trace.read_text().strip() if trace.exists() else None, command)
 
     def test_product_storage_matches_supported_recipe(self):
         justfile = (ROOT / "justfile").read_text(encoding="utf-8")
@@ -106,7 +113,7 @@ esac
                 self.assertIn('--size-mib "$SIZE"', image_product)
             else:
                 self.assertIn(form, {"phone", "tablet", "watch"})
-        self.assertEqual(seen, {"server-headless", "desktop", "phone"})
+        self.assertEqual(seen, {"server-headless", "desktop", "phone", "watch"})
 
     def test_image_geometry_source_contract(self):
         py = (ROOT / "tools/mkimage.py").read_text(encoding="utf-8")
