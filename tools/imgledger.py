@@ -26,6 +26,9 @@ mkimage 造盘时在镜像同目录落一份账本（`manifest.txt` 或 `--manif
   python3 tools/imgledger.py verify <镜像> <账本> [--entry /路径]...   # 退出 0 全符；1 不符；2 用法错
   --entry 缺省 = mkimage 四件套；--entry 须是 8.3 短名可表达的 ASCII 路径。
   python3 tools/imgledger.py --selftest                              # 账本文法严格解析自检（接 just test-host）
+  python3 tools/imgledger.py entry-sha <账本> <条目>                # 源侧对拍用的单条目读取（整份严格解析后取条目）：
+                                                                      #   0 打印 sha256；1 文法合法但无该条目；
+                                                                      #   3 账本缺席/不可读/文法坏（不背书，不归缺件）；2 用法错
 
 账本文法 = mkimage v1 逐字节冻结（tools/mkimage build_manifest，Rust/Python
 同构）：头 `berryos-manifest v1 format_frozen=2026-11-10 entries=NN`、N 条
@@ -449,7 +452,28 @@ def selftest() -> int:
         ok(len(bad) == 1 and bad[0].startswith("账本读不出"), "image_mismatches：坏文法先拒，不读盘")
         bad = image_mismatches(absent, good, BOOT_ENTRIES)
         ok(len(bad) == 1 and bad[0].startswith("镜像内容读不出"), "image_mismatches：文法好、盘缺仍按读盘拒")
-    print(f"imgledger: selftest ok（{legs} 腿：文法正例/签名/额外条目 + 坏样本逐拒 + 对账入口接线）")
+        # entry-sha 子命令（源侧对拍单条目读取）：退出码语义即消费方的分类依据。
+        ledger = _P(td) / "ledger.txt"
+        ledger.write_text(good)
+        import io as _io
+        import contextlib as _ctx
+        def entry_sha(argv: list[str]) -> tuple[int, str]:
+            out = _io.StringIO()
+            with _ctx.redirect_stdout(out), _ctx.redirect_stderr(out):
+                rc = main(argv)
+            return rc, out.getvalue()
+        rc, out = entry_sha(["entry-sha", str(ledger), "/KERNEL.ELF"])
+        ok(rc == 0 and out.strip() == sha_a, "entry-sha：正例打印 sha256")
+        rc, out = entry_sha(["entry-sha", str(ledger), "/NOPE.BIN"])
+        ok(rc == 1 and "无条目" in out, "entry-sha：文法合法无条目回 1")
+        ledger.write_text(good.replace("entries=02", "entries=03"))
+        rc, out = entry_sha(["entry-sha", str(ledger), "/KERNEL.ELF"])
+        ok(rc == 3 and "账本读不出" in out, "entry-sha：文法坏回 3（不归缺件）")
+        rc, out = entry_sha(["entry-sha", str(_P(td) / "absent.txt"), "/KERNEL.ELF"])
+        ok(rc == 3 and "缺席" in out, "entry-sha：账本缺席回 3")
+        rc, _ = entry_sha(["entry-sha", str(ledger)])
+        ok(rc == 2, "entry-sha：用法错回 2")
+    print(f"imgledger: selftest ok（{legs} 腿：文法正例/签名/额外条目 + 坏样本逐拒 + 对账入口接线 + entry-sha 退出码）")
     return 0
 
 
@@ -460,6 +484,27 @@ def main(argv: list[str] | None = None) -> int:
     it = iter(args)
     if args == ["--selftest"]:
         return selftest()
+    if args and args[0] == "entry-sha":
+        if len(args) != 3:
+            print(__doc__, file=sys.stderr)
+            return 2
+        ledger, entry = Path(args[1]), args[2]
+        try:
+            text = ledger.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            print(f"imgledger: 账本缺席或不可读（{ledger}）：{e}", file=sys.stderr)
+            return 3
+        try:
+            manifest = parse_manifest(text)
+        except LedgerError as e:
+            print(f"imgledger: 账本读不出：{e}", file=sys.stderr)
+            return 3
+        sha = manifest.get(entry)
+        if sha is None:
+            print(f"imgledger: 账本无条目 {entry}", file=sys.stderr)
+            return 1
+        print(sha)
+        return 0
     for a in it:
         if a == "--entry":
             try:
