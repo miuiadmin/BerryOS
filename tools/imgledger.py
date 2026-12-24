@@ -24,6 +24,8 @@ mkimage 造盘时在镜像同目录落一份账本（`manifest.txt` 或 `--manif
 
 用法：
   python3 tools/imgledger.py verify <镜像> <账本> [--entry /路径]...   # 退出 0 全符；1 不符；2 用法错
+      x86_64 产品盘：--entry /EFI/BOOT/BOOTX64.EFI --entry /KERNEL.ELF --entry /ROOTFS.CPI
+      （X86_BOOT_ENTRIES；GPT 主备/CRC/ESP/keymeta 由同一读取器校验，默认四件套是 ARM）
   --entry 缺省 = mkimage 四件套；--entry 须是 8.3 短名可表达的 ASCII 路径。
   python3 tools/imgledger.py --selftest                              # 账本文法严格解析自检（接 just test-host）
   python3 tools/imgledger.py entry-sha <账本> <条目>                # 源侧对拍用的单条目读取（整份严格解析后取条目）：
@@ -64,6 +66,11 @@ BOOT_ENTRIES = (
     "/KERNEL.ELF",
     "/INITRD.BIN",
 )
+# x86_64 产品盘（GPT/FAT32 raw，UEFI SimpleFileSystem 读 ESP——berrydump x86_handoff
+# 约定，tools/mkimage `--arch x86_64`）三条引导链条目。verify 须显式三条 --entry
+# （或以此常量传 image_mismatches）；不与 ARM 四件套混用。
+X86_BOOT_ENTRIES = ("/EFI/BOOT/BOOTX64.EFI", "/KERNEL.ELF", "/ROOTFS.CPI")
+
 
 
 class LedgerError(Exception):
@@ -473,7 +480,10 @@ def selftest() -> int:
         ok(rc == 3 and "缺席" in out, "entry-sha：账本缺席回 3")
         rc, _ = entry_sha(["entry-sha", str(ledger)])
         ok(rc == 2, "entry-sha：用法错回 2")
-    print(f"imgledger: selftest ok（{legs} 腿：文法正例/签名/额外条目 + 坏样本逐拒 + 对账入口接线 + entry-sha 退出码）")
+    ok(X86_BOOT_ENTRIES == ("/EFI/BOOT/BOOTX64.EFI", "/KERNEL.ELF", "/ROOTFS.CPI")
+       and not set(X86_BOOT_ENTRIES) & {"EFI/BOOT/BOOTAA64.EFI", "HELLO.TXT", "INITRD.BIN"}
+       and "/KERNEL.ELF" in X86_BOOT_ENTRIES, "x86 三件条目集形（与 ARM 四件套不混）")
+    print(f"imgledger: selftest ok（{legs} 腿：文法正例/签名/额外条目 + 坏样本逐拒 + 对账入口接线 + entry-sha 退出码 + x86 三件条目集）")
     return 0
 
 

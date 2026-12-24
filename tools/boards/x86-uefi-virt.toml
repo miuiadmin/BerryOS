@@ -7,8 +7,9 @@
 #   - docs/能力分级与弹性伸缩架构规范-v1.0.md §8.1（[hardware_caps] 对接 berry-tierface）
 #
 # 说明：
-#   - 本板表只服务 berry_assemble 三层解析与 image-product 的 x86_64/server-headless
-#     plan-only 回执；support_level = L1_ASSEMBLABLE，不代表启动 READY；
+#   - 本板表服务 berry_assemble 三层解析与 image-product 的 x86_64/server-headless
+#     GPT 产品盘；support_level = L1_ASSEMBLABLE——产品盘 OVMF 串口 bsh> 回执只是
+#     boot-smoke 证据腿，不是板级 L2（board_evidence/release_lock 仍 FDT/EL 口径）；
 #   - x86_64 按 BSP §2.3 省略 entry_el / gic_version / psci_conduit / dtb_source，
 #     acpi_allowed = true（ACPI 为主枚举源）；tools/board_check.py 按架构条件化执法；
 #   - 当前 x86 预览/诊断盘经 berrydump EFI 以寄存器交接（非 BerryBoot），x86 产品

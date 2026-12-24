@@ -7,6 +7,11 @@
 //!             --initrd <rootfs.cpio> [--size-mib N] [--key-hash <64hex>]
 //!             [--source-instance <dir>] [--sign-key <sk> --trust-pk <pk>]
 //!             [--manifest-name <name>] [--gpt]
+//! 用法（x86_64 产品盘，2026-12-24）：mkimage <out.img> --arch x86_64 --gpt --efi <BOOTX64.EFI>
+//!             --kernel <berry-x86> --rootfs <rootfs.cpio> [--size-mib N] [--manifest-name <name>]
+//!             三件套 /EFI/BOOT/BOOTX64.EFI + /KERNEL.ELF + /ROOTFS.CPI（UEFI SimpleFileSystem
+//!             读盘，berrydump x86_handoff 约定）；拒 --hello/--initrd/--kernel-b/--initrd-b/
+//!             --sign-key/--trust-pk；几何 = size + 16MiB keymeta + 1MiB GPT 尾。
 //! 自检：mkimage --selftest（走 cargo test，tools/mkimage——纯面全在 lib
 //!       + tests/selftest.rs 挂 test-host，bin 面只做分发）。
 
@@ -14,7 +19,7 @@ use std::process::ExitCode;
 
 fn usage_fail(msg: &str) -> ExitCode {
     eprintln!("mkimage: {msg}");
-    eprintln!("用法：mkimage <out.img> --efi <BERRYBOOT.EFI> --hello <hello.txt> --kernel <kernel.elf> --initrd <rootfs.cpio> [--size-mib N] [--key-hash <64hex>] [--source-instance <dir>] [--sign-key <sk> --trust-pk <pk>] [--manifest-name <name>] [--gpt]");
+    eprintln!("用法：mkimage <out.img> --efi <BERRYBOOT.EFI> --hello <hello.txt> --kernel <kernel.elf> --initrd <rootfs.cpio> [--size-mib N] [--key-hash <64hex>] [--source-instance <dir>] [--sign-key <sk> --trust-pk <pk>] [--manifest-name <name>] [--gpt] [--arch x86_64 --rootfs <rootfs.cpio>]");
     ExitCode::from(2)
 }
 
@@ -111,6 +116,11 @@ fn main() -> ExitCode {
     let mut manifest_name: Option<&str> = None;
     let mut kernel_b: Option<&str> = None;
     let mut initrd_b: Option<&str> = None;
+    // x86_64 产品盘入口（2026-12-24）：--arch x86_64 须配 --gpt，三件套
+    // /EFI/BOOT/BOOTX64.EFI + /KERNEL.ELF + /ROOTFS.CPI（UEFI SimpleFileSystem
+    // 读盘，berrydump x86_handoff 约定）；aarch64 缺省路径字节零漂移。
+    let mut arch: Option<&str> = None;
+    let mut rootfs: Option<&str> = None;
     let mut i = 0;
     fn need<'a>(flag: &str, args: &'a [String], i: &mut usize) -> Result<&'a str, String> {
         *i += 1;
@@ -140,6 +150,14 @@ fn main() -> ExitCode {
             },
             "--initrd" => match need("--initrd", &args, &mut i) {
                 Ok(v) => initrd = Some(v),
+                Err(e) => return usage_fail(&e),
+            },
+            "--rootfs" => match need("--rootfs", &args, &mut i) {
+                Ok(v) => rootfs = Some(v),
+                Err(e) => return usage_fail(&e),
+            },
+            "--arch" => match need("--arch", &args, &mut i) {
+                Ok(v) => arch = Some(v),
                 Err(e) => return usage_fail(&e),
             },
             "--size-mib" => match need("--size-mib", &args, &mut i).map(|v| v.parse::<usize>()) {
@@ -195,11 +213,28 @@ fn main() -> ExitCode {
         Ok(v) => v,
         Err(e) => return usage_fail(&e),
     };
-    let efi = match flag_of(&efi, "--efi") {
-        Ok(v) => v,
-        Err(e) => return usage_fail(&e),
+    let x86 = match arch {
+        None | Some("aarch64") => false,
+        Some("x86_64") => true,
+        Some(other) => {
+            return usage_fail(&format!("--arch 只认 aarch64|x86_64（got {other}）"));
+        }
     };
-    let hello = match flag_of(&hello, "--hello") {
+    if x86 {
+        if !gpt {
+            return usage_fail("--arch x86_64 须配 --gpt（x86 产品盘 = GPT/FAT32 raw，UEFI 读 ESP）");
+        }
+        for (name, present) in [("--hello", hello.is_some()), ("--initrd", initrd.is_some()),
+                                ("--kernel-b", kernel_b.is_some()), ("--initrd-b", initrd_b.is_some()),
+                                ("--sign-key", sign_key.is_some()), ("--trust-pk", trust_pk.is_some())] {
+            if present {
+                return usage_fail(&format!("--arch x86_64 不接受 {name}（x86 三件套：--efi/--kernel/--rootfs）"));
+            }
+        }
+    } else if rootfs.is_some() {
+        return usage_fail("--rootfs 只随 --arch x86_64（aarch64 四件套走 --initrd）");
+    }
+    let efi = match flag_of(&efi, "--efi") {
         Ok(v) => v,
         Err(e) => return usage_fail(&e),
     };
@@ -207,9 +242,25 @@ fn main() -> ExitCode {
         Ok(v) => v,
         Err(e) => return usage_fail(&e),
     };
-    let initrd = match flag_of(&initrd, "--initrd") {
-        Ok(v) => v,
-        Err(e) => return usage_fail(&e),
+    let (hello, initrd) = if x86 {
+        let _ = hello;
+        let _ = initrd;
+        (None, None)
+    } else {
+        (Some(flag_of(&hello, "--hello")), Some(flag_of(&initrd, "--initrd")))
+    };
+    let (hello, initrd) = match (hello, initrd) {
+        (Some(Ok(h)), Some(Ok(i))) => (h, i),
+        (Some(Err(e)), _) | (_, Some(Err(e))) => return usage_fail(&e),
+        _ => ("" , ""),
+    };
+    let rootfs = if x86 {
+        match flag_of(&rootfs, "--rootfs") {
+            Ok(v) => Some(v),
+            Err(e) => return usage_fail(&e),
+        }
+    } else {
+        None
     };
 
     // 成对执法（半装签名镜像 = BerryBoot 验签面静默半装态，注入口炸好过
@@ -234,14 +285,22 @@ fn main() -> ExitCode {
 
     let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut nbytes = 0usize;
-    for (local, fat_path) in [
+    let x86_rootfs = rootfs.unwrap_or("");
+    let pieces: Vec<(&str, &[u8])> = if x86 {
+        vec![(efi, b"/EFI/BOOT/BOOTX64.EFI".as_slice()),
+             (kernel, b"/KERNEL.ELF".as_slice()),
+             (x86_rootfs, b"/ROOTFS.CPI".as_slice())]
+    } else {
+        vec![
         (efi, b"/EFI/BOOT/BOOTAA64.EFI".as_slice()),
         (hello, b"/HELLO.TXT".as_slice()),
         // G0 刀 1 双槽模式：A 槽也走槽名（KERNELA.ELF）——slot crate
         // arbitrate 槽 0 返此名；旧单槽盘（无 --kernel-b）仍写 KERNEL.ELF。
         (kernel, if kernel_b.is_some() { b"/KERNELA.ELF".as_slice() } else { b"/KERNEL.ELF".as_slice() }),
         (initrd, if kernel_b.is_some() { b"/INITRDA.BIN".as_slice() } else { b"/INITRD.BIN".as_slice() }),
-    ] {
+        ]
+    };
+    for (local, fat_path) in pieces {
         match std::fs::read(local) {
             Ok(data) => {
                 nbytes += data.len();

@@ -3437,7 +3437,7 @@ image-product product:
     #                   不覆盖裸 just image 独占的 out/berryos.img）
     #   watch → MBR 镜像实产（rootfs-watch.cpio + plan size，几何门 size+16MiB）
     #   phone / tablet → 仅 resolved-plan（无 rootfs 变体，不生成 .img）
-    #   x86_64/server-headless → 仅 resolved-plan（x86 rootfs/EFI 闭包未齐）
+    #   x86_64/server-headless → GPT 三件产品盘（pack_gpt_x86_product，bsh> 串口）
     FORM=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["product"]["form"])' "$plan_dir/resolved-plan.json")
     ARCH=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["platform"]["arch"])' "$plan_dir/resolved-plan.json")
     SIZE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["storage"]["image_size_mib"])' "$plan_dir/resolved-plan.json")
@@ -3495,19 +3495,85 @@ image-product product:
       mv "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
       echo "image-product: out/products/$product/berryos-$product.img（${got}B = ${SIZE}MiB + 16MiB keymeta）"
     }
+    # x86_64 产品盘实产（GPT/FAT32 raw，UEFI SimpleFileSystem 读 ESP——berrydump
+    # x86_handoff 约定）：独立构建树 cargo-target/x86-headless（持久，供发布后复核
+    # 以源件对账）→ bsh musl（x86-guest-input，串口 COM1 可交互）+ check-x86 静态
+    # 审计 → 内核 bsh-session（BERRY_X86_BSH_ELF 钉死唯一用户 ELF）→ berrydump-x86
+    # EFI（bsh-start）→ mkcpio 最小档（.berryver + bin/bsh——bsh_start::pinned 白名单，
+    # 不注入 boot-params）→ Rust mkimage `--arch x86_64 --gpt` 三件 → 几何门
+    # (size+17MiB：16MiB keymeta + 1MiB GPT 尾，与 tools/mkimage/src/gpt.rs 同源)
+    # → 三面对账（imgledger 三条 --entry / sources --arch x86_64）→ 定稿 plan → 发布
+    # 三件套。OVMF 串口 bsh> 冒烟另走 just smoke-x86-headless-product（CI 接线）。
+    pack_gpt_x86_product() {
+      td="$PWD/cargo-target/x86-headless"
+      t=x86_64-unknown-linux-musl
+      mkdir -p "$td"
+      unset CARGO_ENCODED_RUSTFLAGS
+      lib=$(rustc --print target-libdir --target "$t")/self-contained
+      objdump="$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-objdump"
+      test -x "$objdump" || { echo "image-product: 缺 llvm-objdump（rustup component add llvm-tools-preview）"; exit 1; }
+      audit="$td/audit"
+      mkdir -p "$audit"
+      rustc --edition=2021 --crate-name berry_loader --crate-type rlib user/berry-loader/src/lib.rs \
+          -o "$audit/libberry_loader.rlib"
+      rustc --edition=2021 --extern berry_loader="$audit/libberry_loader.rlib" \
+          user/bins/bsh/check-x86.rs -o "$audit/check-x86"
+      rustc --edition=2021 --test --extern berry_loader="$audit/libberry_loader.rlib" \
+          user/bins/bsh/check-x86.rs -o "$audit/check-x86-tests"
+      "$audit/check-x86-tests"
+      # 配方壳是 POSIX sh（CI dash）：不用数组——逐 token 以 \x1f 拼 CARGO_ENCODED_RUSTFLAGS
+      # （与 tools/check-bsh-x86.sh 的 bash 数组同值；含空格路径亦逐 token 安全）。
+      us=$(printf '\037')   # 0x1F（八进制 037）——CARGO_ENCODED_RUSTFLAGS 分隔符
+      enc=""
+      for f in -C linker=rust-lld -C relocation-model=static -C link-self-contained=no \
+               -L "native=$lib" -C "link-arg=-Map=$td/bsh.map"; do
+        enc="${enc:+$enc$us}$f"
+      done
+      CARGO_TARGET_DIR="$td" CARGO_ENCODED_RUSTFLAGS="$enc" CARGO_PROFILE_RELEASE_LTO=thin \
+          cargo build --bin bsh --release --locked --manifest-path user/bins/bsh/Cargo.toml --target "$t" \
+          --features berry-libc/x86-guest-input
+      bsh_elf="$td/$t/release/bsh"
+      test -f "$bsh_elf" || { echo "image-product: x86 bsh 缺席 $bsh_elf"; exit 1; }
+      "$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-input
+      (cd arch/x86_64 && CARGO_TARGET_DIR="$td" BERRY_X86_BSH_ELF="$bsh_elf" BERRY_X86_BSH_MAP="$td/bsh.map" \
+          cargo build --locked --release --target x86_64-unknown-none --features bsh-session)
+      kernel="$td/x86_64-unknown-none/release/berry-x86"
+      test -f "$kernel" || { echo "image-product: x86 内核缺席 $kernel"; exit 1; }
+      CARGO_TARGET_DIR="$td" cargo build --locked --release --manifest-path bootloader/berrydump/Cargo.toml \
+          --target x86_64-unknown-uefi --features bsh-start --bin berrydump-x86
+      efi="$td/x86_64-unknown-uefi/release/berrydump-x86.efi"
+      test -f "$efi" || { echo "image-product: BOOTX64.EFI 源缺席 $efi"; exit 1; }
+      python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf"
+      HOST=$(rustc -vV | sed -n 's/^host: //p')
+      CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
+          cargo build --release --manifest-path tools/mkimage/Cargo.toml \
+          --target "$HOST"
+      "$PWD/tools/mkimage/cargo-target/$HOST/release/mkimage" \
+          "$plan_dir/berryos-$product.img" \
+          --arch x86_64 --gpt \
+          --efi "$efi" \
+          --kernel "$kernel" \
+          --rootfs "$plan_dir/rootfs.cpio" \
+          --size-mib "$SIZE" \
+          --manifest-name "$product.manifest.txt"
+      img="$plan_dir/berryos-$product.img"
+      want=$(( (SIZE + 17) * 1024 * 1024 ))
+      got=$(wc -c < "$img" | tr -d ' ')
+      [ "$got" -eq "$want" ] || { echo "image-product: x86 GPT 镜像几何 ${got}B ≠ (size+17MiB) ${want}B"; exit 1; }
+      python3 tools/imgledger.py verify "$img" "$plan_dir/$product.manifest.txt" \
+          --entry /EFI/BOOT/BOOTX64.EFI --entry /KERNEL.ELF --entry /ROOTFS.CPI
+      python3 tools/verify-product-image.py sources "$plan_dir/$product.manifest.txt" --arch x86_64 \
+          --efi "$efi" --kernel "$kernel" --rootfs "$plan_dir/rootfs.cpio"
+      python3 tools/berry_assemble.py --finalize-packed-plan "$plan_dir/resolved-plan.json" \
+          "$plan_dir/$product.manifest.txt"
+      # 三面对账全过才发布：ROOTFS.CPI 源档留 out/ 供发布后复核（just verify-product-image）。
+      mv "$img" "$plan_dir/$product.manifest.txt" "$plan_dir/resolved-plan.json" "$product_dir/"
+      mv "$plan_dir/rootfs.cpio" out/rootfs-x86-headless.cpio
+      echo "image-product: out/products/$product/berryos-$product.img（${got}B = ${SIZE}MiB + 16MiB keymeta + 1MiB GPT 尾；OVMF 串口 bsh> 冒烟另走 just smoke-x86-headless-product）"
+    }
     case "$ARCH:$ROUTE" in
       x86_64:server-headless)
-        cp "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
-        {
-          echo "schema=berry.image-product-route.v1"
-          echo "arch=$ARCH"
-          echo "form=$FORM"
-          echo "rootfs_variant=none"
-          echo "build_recipe=none"
-          echo "artifact_state=NOT_BUILT"
-          echo "support_level=PLAN_ONLY"
-        } > "$product_dir/static-route.txt"
-        echo "image-product: x86_64 server-headless plan only; no .img built"
+        pack_gpt_x86_product
         ;;
       aarch64:server-headless)
         pack_mbr_product build-user-server-headless rootfs-server-headless.cpio
@@ -3531,7 +3597,7 @@ image-product product:
         echo "image-product: $ROUTE plan only; no .img built"
         ;;
       *)
-        echo "image-product: arch=$ARCH form=$FORM 实产链未接线（现役 aarch64 server-headless / desktop / watch；x86_64 仅 plan-only）"
+        echo "image-product: arch=$ARCH form=$FORM 实产链未接线（现役 aarch64 server-headless / desktop / watch；x86_64 仅 server-headless）"
         exit 1
         ;;
     esac
@@ -3566,9 +3632,43 @@ verify-product-image product:
       ''|*[!A-Za-z0-9_-]*) echo "verify-product-image: 非法产品编号" >&2; exit 2 ;;
     esac
     test -f "products/$product/product.toml" || { echo "verify-product-image: products/$product/product.toml 不在册"; exit 1; }
-    python3 tools/verify-product-image.py rederive --product-dir "out/products/$product" \
-        --product-toml "products/$product/product.toml" \
-        --efi {{BOOT_EFI}} --hello {{BOOT_DIR}}/hello.txt --kernel "{{KERNEL}}"
+    ARCH=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["platform"]["arch"])' "out/products/$product/resolved-plan.json" 2>/dev/null) || ARCH=aarch64
+    case "$ARCH" in
+      x86_64)
+        # x86 GPT 三件：源件 = 持久构建树 cargo-target/x86-headless + out/rootfs-x86-headless.cpio
+        td="$PWD/cargo-target/x86-headless"
+        python3 tools/verify-product-image.py rederive --product-dir "out/products/$product" \
+            --product-toml "products/$product/product.toml" \
+            --efi "$td/x86_64-unknown-uefi/release/berrydump-x86.efi" \
+            --kernel "$td/x86_64-unknown-none/release/berry-x86" \
+            --rootfs out/rootfs-x86-headless.cpio ;;
+      *)
+        python3 tools/verify-product-image.py rederive --product-dir "out/products/$product" \
+            --product-toml "products/$product/product.toml" \
+            --efi {{BOOT_EFI}} --hello {{BOOT_DIR}}/hello.txt --kernel "{{KERNEL}}" ;;
+    esac
+
+# x86_64 产品盘 OVMF 串口 bsh> boot-smoke（L2 证据腿，不改板表 support_level）：
+# 先以 imgledger 三件复核盘 ↔ 清单与 (size+17MiB) 几何，再按 smoke-bsh-input 的
+# QEMU/OVMF（q35/TCG/256M，pflash 临时 VARS 副本，raw snapshot，USB 盘，-vga none，
+# 串口 stdio）冷启动一次：READY 对话 → echo 随机挑战回显 → exit 7 退场尾 + 执行
+# 轨迹钉板；盘 sha256 前后恒等。回执 berry.x86-headless-product.v1 + console.log 落
+# out/products/x86-headless/evidence/。只证明仿真启动与串口 Shell，不证明 Core 完整、
+# 持久化/网络、两家 VM 前台或实机。
+smoke-x86-headless-product ovmf_code ovmf_vars:
+    #!/bin/sh
+    set -e
+    td="$PWD/cargo-target/x86-headless"
+    test -f out/products/x86-headless/berryos-x86-headless.img || { echo "smoke-x86-headless-product: 先 just image-product x86-headless"; exit 1; }
+    python3 tools/smoke-x86-headless-product.py {{quote(ovmf_code)}} {{quote(ovmf_vars)}} \
+        out/products/x86-headless/berryos-x86-headless.img \
+        out/products/x86-headless/x86-headless.manifest.txt \
+        out/products/x86-headless/resolved-plan.json \
+        out/products/x86-headless/evidence \
+        "$td/x86_64-unknown-linux-musl/release/bsh" \
+        "$td/x86_64-unknown-none/release/berry-x86" \
+        "$td/x86_64-unknown-uefi/release/berrydump-x86.efi" \
+        "$td/bsh.map"
 
 # 宿主设备壳（ADR #62）：tools/berry = host-only 独立 workspace。根 .cargo/config.toml
 # 把 build.target 锁成 aarch64-unknown-none，故必须显式 --target <host>；裸 cargo build

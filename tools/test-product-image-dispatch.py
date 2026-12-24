@@ -142,6 +142,28 @@ esac
         self.assertLess(add_at, image_product.index("release/mkimage"), "params must be injected before mkimage")
         self.assertIn("*:phone|*:tablet)", image_product)
         self.assertIn("x86_64:server-headless)", image_product)
+        # x86_64 产品盘实产臂：GPT 三件、size+17MiB 几何、三条 --entry 对账、sources --arch；
+        # 绝不借 ARM MBR 臂的任何一件（--emit/boot-params/INITRD/BOOTAA64/pack_mbr_product）。
+        from imgledger import X86_BOOT_ENTRIES
+        x86_pack = image_product[image_product.index("pack_gpt_x86_product() {"):
+                                 image_product.index('\n    case "$ARCH:$ROUTE" in')]
+        self.assertIn("--arch x86_64 --gpt", x86_pack)
+        self.assertIn("want=$(( (SIZE + 17) * 1024 * 1024 ))", x86_pack)
+        self.assertIn('--manifest-name "$product.manifest.txt"', x86_pack)
+        for entry in X86_BOOT_ENTRIES:
+            self.assertIn(f"--entry {entry}", x86_pack)
+        self.assertIn('sources "$plan_dir/$product.manifest.txt" --arch x86_64', x86_pack)
+        self.assertIn("--features bsh-session", x86_pack)
+        self.assertIn("--features bsh-start", x86_pack)
+        self.assertIn("--features berry-libc/x86-guest-input", x86_pack)
+        self.assertIn('"$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-input', x86_pack)
+        for forbidden in ("--emit", "boot-params", "INITRD", "BOOTAA64", "pack_mbr_product", "just image", "static-route"):
+            self.assertNotIn(forbidden, x86_pack)
+        self.assertNotIn("PLAN_ONLY", image_product, "x86-headless is no longer plan-only")
+        smoke = justfile[justfile.index("smoke-x86-headless-product ovmf_code ovmf_vars:"):]
+        smoke = smoke[:smoke.index("\n# ")]
+        self.assertIn("tools/smoke-x86-headless-product.py", smoke)
+        self.assertIn("out/products/x86-headless/evidence", smoke)
         self.assertIn("artifact_state=NOT_BUILT", image_product)
         self.assertNotIn("watch|phone|tablet)", image_product, "watch must not stay plan-only")
         seen = set()
@@ -154,6 +176,9 @@ esac
                 self.assertEqual(doc["product"]["board"], "x86-uefi-virt")
                 self.assertEqual(doc["product"].get("desktop_env"), False)
                 self.assertEqual(doc["product"]["apps"]["preset"], [])
+                # x86 rootfs = .berryver + bin/bsh（bsh_start::pinned 白名单）：boot.params
+                # 不得声明（ARM 臂的 --emit 注入在 x86 盘上会被归档拒载）。
+                self.assertNotIn("params", doc["platform"]["boot"], path)
             self.assertEqual(storage["rootfs_split_mib"], 32, path)
             if form in {"desktop", "server-headless"}:
                 self.assertGreaterEqual(storage["image_size_mib"], 48, path)
@@ -198,57 +223,195 @@ esac
             else:
                 self.assertFalse(plan["kernel"]["measured"])
 
-    def test_x86_headless_image_product_is_plan_only(self):
+    @staticmethod
+    def _x86_mkimage_binary():
+        """x86 GPT 没有 Python oracle：测试桩直接 exec 真 Rust mkimage CLI。
+
+        Build location = tools/mkimage/cargo-target（生产配方与 tools/mkimage/tests
+        selftest.rs build_then_poll 同一位置——三条消费面共用一次编译，命中即免建）。"""
+        host = subprocess.run(["rustc", "-vV"], capture_output=True, text=True, check=True).stdout
+        host = next(l[len("host: "):] for l in host.splitlines() if l.startswith("host: "))
+        target = ROOT / "tools/mkimage/cargo-target"
+        binary = target / host / "release/mkimage"
+        if not binary.is_file():
+            subprocess.run(["cargo", "build", "--release", "--manifest-path",
+                            str(ROOT / "tools/mkimage/Cargo.toml"), "--target", host,
+                            "--target-dir", str(target)], cwd=ROOT, check=True, capture_output=True)
+        return binary
+
+    def _publish_x86_product(self, size_mib=48, short_image=False, tamper_manifest=False,
+                             stub_just=False):
+        """Drive the real x86_64 arm of image-product with build sentinels.
+
+        cargo/rustc are stubbed (the x86 artifacts are pre-placed in the fixture's
+        cargo-target/x86-headless tree), but mkcpio, the Rust mkimage CLI (the
+        production GPT encoder), imgledger, verify-product-image sources and
+        --finalize-packed-plan are real, so geometry, the three-entry ledger and
+        the packed kernel digest are checked against a real GPT/FAT32 image.
+        """
         product = "x86-headless"
         script = subprocess.run(
             ["just", "--dry-run", "image-product", product],
             cwd=ROOT, capture_output=True, text=True, check=True,
         ).stderr
-        self.assertIn("x86_64:server-headless)", script)
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "tools").symlink_to(ROOT / "tools", target_is_directory=True)
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            python_stub = bin_dir / "python3"
-            python_stub.write_text(r'''#!/bin/sh
-set -eu
-case "$1 $2" in
-  'tools/berry_assemble.py --product')
-    dir="out/products/$3"
-    if [ "${4:-}" = --out-dir ]; then dir=$5; fi
-    mkdir -p "$dir"
-    printf '{"product":{"form":"server-headless"},"platform":{"arch":"x86_64"},"storage":{"image_size_mib":96}}\n' > "$dir/resolved-plan.json" ;;
-  *) exec "$REAL_PYTHON" "$@" ;;
-esac
-''', encoding="utf-8")
-            python_stub.chmod(0o700)
-            just_stub = bin_dir / "just"
-            just_stub.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$TRACE"\nexit 42\n', encoding="utf-8")
-            just_stub.chmod(0o700)
-            trace = root / "trace"
-            env = os.environ | {
-                "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
-                "REAL_PYTHON": sys.executable,
-                "TRACE": str(trace),
-                "PYTHONDONTWRITEBYTECODE": "1",
-            }
-            run = subprocess.run(["sh", "-c", script], cwd=root, env=env,
-                                 capture_output=True, text=True)
-            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            published = root / "out/products" / product
-            self.assertEqual((published / "static-route.txt").read_text(),
-                             "schema=berry.image-product-route.v1\n"
-                             "arch=x86_64\n"
-                             "form=server-headless\n"
-                             "rootfs_variant=none\n"
-                             "build_recipe=none\n"
-                             "artifact_state=NOT_BUILT\n"
-                             "support_level=PLAN_ONLY\n")
-            self.assertTrue((published / "resolved-plan.json").is_file())
-            self.assertFalse(trace.exists(), "x86 plan-only must not invoke any just build arm")
-            self.assertFalse(list(published.glob("*.img")))
-            self.assertFalse(list(published.glob("*.cpio")))
+        self.assertIn("pack_gpt_x86_product\n", script)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        root = Path(tmp)
+        shutil.copytree(ROOT / "products", root / "products")
+        plan_toml = root / "products" / product / "product.toml"
+        plan_toml.write_text(plan_toml.read_text(encoding="utf-8").replace(
+            "image_size_mib = 96", f"image_size_mib = {size_mib}"), encoding="utf-8")
+        (root / "profiles").symlink_to(ROOT / "profiles", target_is_directory=True)
+        # mkcpio anchors .berryver at its own tree: root Cargo.toml (system semver) and
+        # the libc uname snapshot must resolve next to the symlinked tools/.
+        for rel in ("Cargo.toml", "user/berry-libc/uname-release.txt"):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).symlink_to(ROOT / rel)
+        tools = root / "tools"
+        tools.mkdir()
+        for name in ("berry_assemble.py", "mkcpio.py", "mkapp.py", "imgledger.py",
+                     "verify-product-image.py", "boards", "abi.toml", "rootfs-manifest.toml"):
+            (tools / name).symlink_to(ROOT / "tools" / name)
+        # The kernel step runs `cd arch/x86_64 && cargo build` (cargo stubbed).
+        (root / "arch/x86_64").mkdir(parents=True)
+        # Pre-placed x86 build tree (normally produced by cargo in pack_gpt_x86_product).
+        td = root / "cargo-target/x86-headless"
+        artifacts = {
+            td / "x86_64-unknown-linux-musl/release/bsh": b"stub-bsh-x86",
+            td / "x86_64-unknown-none/release/berry-x86": b"stub-kernel-x86",
+            td / "x86_64-unknown-uefi/release/berrydump-x86.efi": b"stub-efi-x86",
+        }
+        for path, body in artifacts.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+        bindir = root / "bin"
+        bindir.mkdir()
+        sysroot = root / "sysroot"
+        objdump = sysroot / "lib/rustlib/fixture-host/bin/llvm-objdump"
+        objdump.parent.mkdir(parents=True)
+
+        def executable(path, body):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body, encoding="utf-8")
+            path.chmod(0o700)
+
+        executable(objdump, "#!/bin/sh\nexit 0\n")
+        # rustc sentinel: answer the --print probes and materialise no-op binaries
+        # for the check-x86 audit tools; never compile.
+        executable(bindir / "rustc", f'''#!/usr/bin/env python3
+import os, sys
+a = sys.argv[1:]
+if a[:1] == ["-vV"]:
+    print("host: fixture-host"); sys.exit(0)
+if "--print" in a:
+    what = a[a.index("--print") + 1]
+    print({{"host-tuple": "fixture-host", "sysroot": {str(sysroot)!r},
+           "target-libdir": {str(sysroot / "lib")!r}}}[what]); sys.exit(0)
+if "-o" in a:
+    out = a[a.index("-o") + 1]
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w") as fh:
+        fh.write("#!/bin/sh\\nexit 0\\n")
+    os.chmod(out, 0o700)
+sys.exit(0)
+''')
+        executable(bindir / "cargo", "#!/bin/sh\nexit 0\n")
+        executable(bindir / "just", '#!/bin/sh\nprintf "%s\\n" "$*" > "$TRACE"\nexit 42\n')
+        mkimage = self._x86_mkimage_binary()
+        # mkimage sentinel: the production Rust GPT encoder really builds the disk
+        # (so imgledger/sources verification is real), then optional mutations
+        # simulate a short disk or a tampered ledger.
+        executable(tools / "mkimage/cargo-target/fixture-host/release/mkimage", f'''#!/usr/bin/env python3
+import os, re, subprocess, sys
+args = sys.argv[1:]
+fixed = [os.path.abspath(args[0])]
+i = 1
+while i < len(args):
+    if args[i] in ("--efi", "--kernel", "--rootfs") and i + 1 < len(args):
+        fixed += [args[i], os.path.abspath(args[i + 1])]; i += 2
+    else:
+        fixed.append(args[i]); i += 1
+with open("packed-args", "w") as fh:
+    fh.write(" ".join(fixed[1:]) + "\\n")
+rc = subprocess.run([{str(mkimage)!r}, fixed[0]] + fixed[1:], cwd={str(ROOT)!r}).returncode
+if rc != 0:
+    sys.exit(rc)
+if os.environ.get("SHORT_IMAGE"):
+    with open(fixed[0], "r+b") as fh:
+        fh.truncate(1024)
+if os.environ.get("TAMPER_MANIFEST"):
+    ledger = os.path.join(os.path.dirname(fixed[0]), "x86-headless.manifest.txt")
+    text = open(ledger).read()
+    hit = re.search(r"sha256=([0-9a-f])", text)
+    open(ledger, "w").write(text[:hit.start(1)] + ("1" if hit.group(1) == "0" else "0") + text[hit.end(1):])
+''')
+        env = os.environ | {"PATH": str(bindir) + os.pathsep + os.environ["PATH"],
+                            "TRACE": str(root / "trace"), "PYTHONDONTWRITEBYTECODE": "1"}
+        if short_image:
+            env["SHORT_IMAGE"] = "1"
+        if tamper_manifest:
+            env["TAMPER_MANIFEST"] = "1"
+        return root, env, ["sh", "-c", script], td, artifacts
+
+    def test_x86_headless_publishes_gpt_product_disk(self):
+        from imgledger import X86_BOOT_ENTRIES, image_mismatches
+        root, env, cmd, td, artifacts = self._publish_x86_product()
+        run = subprocess.run(cmd, cwd=root, env=env, text=True, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        published = root / "out/products/x86-headless"
+        self.assertEqual(sorted(p.name for p in published.iterdir()),
+                         ["berryos-x86-headless.img", "resolved-plan.json", "x86-headless.manifest.txt"])
+        self.assertFalse((root / "trace").exists(), "x86 arm must not invoke any just build recipe")
+        self.assertEqual(list(published.glob(".plan.*")), [], "temporary plan dir must be cleaned")
+        image = published / "berryos-x86-headless.img"
+        self.assertEqual(image.stat().st_size, (48 + 17) * self.MIB, "GPT geometry = size+17MiB")
+        with image.open("rb") as fh:
+            mbr = fh.read(512)
+        self.assertEqual(mbr[510:512], b"\x55\xaa")
+        self.assertEqual(mbr[450], 0xEE, "protective MBR partition type = GPT")
+        manifest = (published / "x86-headless.manifest.txt").read_text(encoding="utf-8")
+        self.assertEqual(image_mismatches(image, manifest, X86_BOOT_ENTRIES), [])
+        self.assertIn("entries=03", manifest)
+        for path in X86_BOOT_ENTRIES:
+            self.assertIn(f"item path={path:<24} ", manifest)
+        args = (root / "packed-args").read_text().split()
+        self.assertIn("--arch", args)
+        self.assertEqual(args[args.index("--arch") + 1], "x86_64")
+        self.assertIn("--gpt", args)
+        canon = lambda v: os.path.realpath(v)  # noqa: E731  macOS /private 前缀归一
+        self.assertEqual(canon(args[args.index("--efi") + 1]), canon(td / "x86_64-unknown-uefi/release/berrydump-x86.efi"))
+        self.assertEqual(canon(args[args.index("--kernel") + 1]), canon(td / "x86_64-unknown-none/release/berry-x86"))
+        self.assertEqual(args[args.index("--size-mib") + 1], "48", "size comes from the product plan")
+        self.assertNotIn("--hello", args)
+        self.assertNotIn("--initrd", args)
+        rootfs = args[args.index("--rootfs") + 1]
+        self.assertTrue(rootfs.endswith("rootfs.cpio"))
+        self.assertFalse((published / "static-route.txt").exists())
+        plan = json.loads((published / "resolved-plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan["platform"]["arch"], "x86_64")
+        self.assertTrue(plan["kernel"]["measured"])
+        self.assertEqual(plan["kernel"]["measured_sha"], hashlib.sha256(artifacts[
+            next(k for k in artifacts if k.name == "berry-x86")]).hexdigest(),
+            "packed kernel digest = the x86 kernel actually packed")
+        # The published rootfs source archive is exactly what mkimage consumed (kept for rederive).
+        published_rootfs = root / "out/rootfs-x86-headless.cpio"
+        self.assertTrue(published_rootfs.is_file())
+
+    def test_x86_headless_geometry_or_ledger_failure_publishes_nothing(self):
+        for kwargs, needle in ((dict(short_image=True), "几何"), (dict(tamper_manifest=True), "账本不是这份镜像的账本")):
+            with self.subTest(**kwargs):
+                root, env, cmd, td, artifacts = self._publish_x86_product(**kwargs)
+                run = subprocess.run(cmd, cwd=root, env=env, text=True, capture_output=True)
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn(needle, run.stdout + run.stderr)
+                published = root / "out/products/x86-headless"
+                self.assertFalse((published / "berryos-x86-headless.img").exists())
+                self.assertFalse((published / "x86-headless.manifest.txt").exists())
+                self.assertFalse((published / "resolved-plan.json").exists())
+                self.assertEqual(list(published.glob(".plan.*")), [], "temporary plan dir must be cleaned")
+                self.assertFalse((root / "out/rootfs-x86-headless.cpio").exists())
+
 
     def test_image_geometry_source_contract(self):
         py = (ROOT / "tools/mkimage.py").read_text(encoding="utf-8")
