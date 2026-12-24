@@ -1,8 +1,9 @@
 # products/x86-headless/product.toml —— x86_64 无头产品（GPT/UEFI raw，串口 bsh>）
 # `just image-product x86-headless` 产出 out/products/x86-headless/berryos-x86-headless.img
-# （/EFI/BOOT/BOOTX64.EFI + /KERNEL.ELF + /ROOTFS.CPI：bsh musl + 内核 bsh-session +
-# berrydump-x86 bsh-start + .berryver/bin/bsh 最小档），`just smoke-x86-headless-product`
-# 以 QEMU/OVMF 串口冷启动到 bsh> 并回显随机挑战、exit 回新会话（证据腿，非板级 L2）。
+# （/EFI/BOOT/BOOTX64.EFI + /KERNEL.ELF + /ROOTFS.CPI：bsh musl exec 变体 + 三只钉死子 ELF
+# xhello/xtrue/xcount + 内核 bsh-session,bsh-exec + berrydump-x86 bsh-start + 五条目档），
+# `just smoke-x86-headless-product` 以 QEMU/OVMF 串口冷启动到 bsh>、执行 xhello（$?=42）、
+# 拒绝 run nosuch（127）、回显随机挑战、exit 回新会话（证据腿，非板级 L2；钉死清单非通用装载器）。
 # 边界：不进发行 EDITIONS；不证明 Core 完整、持久化、网络、A/B、VMware/VirtualBox
 # 前台或实机。x86 内核现无 boot.params 消费者（ROOTFS.CPI 白名单拒注入），故不声明
 # [platform.boot.params]——声明而不生效即静默契约缺口。
