@@ -61,7 +61,8 @@ class VerifyProductImageTest(unittest.TestCase):
         self.hello.write_bytes(b"stub-hello")
         self.kernel.write_bytes(b"stub-kernel")
         self.rootfs.write_bytes(build_archive([(b"bin/bsh", b"stub-bsh")]))
-        self.plan.write_text(json.dumps({"product": {"form": "watch"}, "storage": {"image_size_mib": 48}}))
+        self.plan.write_text(json.dumps({"product": {"form": "watch"}, "platform": {"arch": "aarch64"},
+                                         "storage": {"image_size_mib": 48}}))
         self.originals = {}
         self.build_product_image()
 
@@ -145,7 +146,8 @@ class VerifyProductImageTest(unittest.TestCase):
         self.assert_rejected("几何")
 
     def test_plan_only_or_missing_product_rejected(self):
-        self.plan.write_text(json.dumps({"product": {"form": "tablet"}, "storage": {"image_size_mib": 48}}))
+        self.plan.write_text(json.dumps({"product": {"form": "tablet"}, "platform": {"arch": "aarch64"},
+                                         "storage": {"image_size_mib": 48}}))
         self.assert_rejected("plan-only")
         self.image.unlink()
         self.assert_rejected("缺件")
@@ -186,6 +188,97 @@ class VerifyProductImageTest(unittest.TestCase):
         self.assertIn("tools/verify-product-image.py rederive", recipe)
         self.assertNotIn("just image", recipe, "verify must never rebuild through the global disk recipe")
         self.assertIn("python3 tools/test-verify-product-image.py", justfile, "must be wired into just test-host")
+
+
+class X86GptRederiveTest(unittest.TestCase):
+    """x86_64 GPT 产品盘复核：真 Rust mkimage 产 (size+17MiB) 三件盘，rederive/sources
+    按 plan/参数架构分流；几何、盘内篡改、源件漂移、缺 --rootfs、ARM 条目集误用全拒。"""
+
+    @classmethod
+    def setUpClass(cls):
+        host = subprocess.run(["rustc", "-vV"], capture_output=True, text=True, check=True).stdout
+        host = next(l[len("host: "):] for l in host.splitlines() if l.startswith("host: "))
+        target = ROOT / "tools/mkimage/cargo-target"
+        cls.mkimage = target / host / "release/mkimage"
+        if not cls.mkimage.is_file():
+            subprocess.run(["cargo", "build", "--release", "--manifest-path", str(ROOT / "tools/mkimage/Cargo.toml"),
+                            "--target", host, "--target-dir", str(target)], cwd=ROOT, check=True, capture_output=True)
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        self.root = Path(tmp)
+        self.src = self.root / "src"
+        self.src.mkdir()
+        self.efi, self.kernel, self.rootfs = (self.src / n for n in ("bootx64.efi", "berry-x86", "rootfs.cpio"))
+        self.efi.write_bytes(b"stub-bootx64-efi")
+        self.kernel.write_bytes(b"stub-x86-kernel")
+        self.rootfs.write_bytes(build_archive([(b"bin/bsh", b"stub-bsh")]))
+        self.product_dir = self.root / "out/products/x86-headless"
+        self.product_dir.mkdir(parents=True)
+        self.image = self.product_dir / "berryos-x86-headless.img"
+        self.manifest = self.product_dir / "x86-headless.manifest.txt"
+        self.plan_toml = self.root / "products/x86-headless/product.toml"
+        self.plan_toml.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / "products/x86-headless/product.toml", self.plan_toml)
+        self.plan = self.product_dir / "resolved-plan.json"
+        self.plan.write_text(json.dumps({"product": {"form": "server-headless"}, "platform": {"arch": "x86_64"},
+                                         "storage": {"image_size_mib": 48}}))
+        run = subprocess.run([str(self.mkimage), str(self.image), "--arch", "x86_64", "--gpt",
+                              "--efi", str(self.efi), "--kernel", str(self.kernel), "--rootfs", str(self.rootfs),
+                              "--size-mib", "48", "--manifest-name", self.manifest.name],
+                             cwd=ROOT, text=True, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.image.stat().st_size, 65 * MIB, "GPT geometry = 48+16+1 MiB")
+
+    @staticmethod
+    def _flip(image, payload):
+        at = image.find(payload)
+        assert at > 0, "ROOTFS.CPI bytes must be inside the image"
+        return image[:at + 64] + bytes([image[at + 64] ^ 0xFF]) + image[at + 65:]
+
+    def rederive(self, *extra):
+        args = [sys.executable, "-B", str(TOOL), "rederive", "--product-dir", str(self.product_dir),
+                "--product-toml", str(self.plan_toml), "--efi", str(self.efi), "--kernel", str(self.kernel)]
+        return subprocess.run(args + list(extra), cwd=self.root, env=ENV, text=True, capture_output=True)
+
+    def sources(self, *extra):
+        return subprocess.run([sys.executable, "-B", str(TOOL), "sources", str(self.manifest), *extra],
+                              cwd=self.root, env=ENV, text=True, capture_output=True)
+
+    def test_untouched_x86_disk_passes(self):
+        run = self.rederive("--rootfs", str(self.rootfs))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("arch=x86_64 几何 48+17MiB", run.stdout)
+        self.assertNotIn("boot-params", run.stdout, "x86 disk never derives params")
+        ok = self.sources("--arch", "x86_64", "--efi", str(self.efi), "--kernel", str(self.kernel),
+                          "--rootfs", str(self.rootfs))
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+    def test_rejections(self):
+        base = self.image.read_bytes()
+        cases = {
+            "几何": lambda: self.image.write_bytes(base[:-MIB]),
+            "源件": lambda: self.kernel.write_bytes(b"rebuilt x86 kernel"),
+            # 篡改盘内 ROOTFS.CPI 的一个数据字节（FAT 数据区，非 keymeta/空闲区）。
+            "盘内": lambda: self.image.write_bytes(self._flip(base, self.rootfs.read_bytes())),
+        }
+        for needle, mutate in cases.items():
+            with self.subTest(needle=needle):
+                mutate()
+                run = self.rederive("--rootfs", str(self.rootfs))
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn(needle, run.stdout + run.stderr)
+                self.image.write_bytes(base)
+                self.kernel.write_bytes(b"stub-x86-kernel")
+        missing = self.rederive()
+        self.assertEqual(missing.returncode, 2 if "须 --rootfs" in missing.stdout else 1, missing.stdout + missing.stderr)
+        arm = self.sources("--efi", str(self.efi), "--hello", str(self.efi), "--kernel", str(self.kernel),
+                           "--initrd", str(self.rootfs))
+        self.assertEqual(arm.returncode, 1, "ARM entry set must not accept an x86 ledger")
+        mixed = self.sources("--arch", "x86_64", "--efi", str(self.efi), "--kernel", str(self.kernel),
+                             "--rootfs", str(self.rootfs), "--hello", str(self.efi))
+        self.assertEqual(mixed.returncode, 2, "x86 sources must reject ARM inputs as usage error")
 
 
 if __name__ == "__main__":

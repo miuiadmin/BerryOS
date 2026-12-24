@@ -7,15 +7,19 @@
   sources MANIFEST --efi F --hello F --kernel F --initrd F
       清单 ↔ mkimage 实际吃进的四个现场源件（pack 内在注入后的 initrd 瞬态件
       尚存时调用）。
+  sources MANIFEST --arch x86_64 --efi F --kernel F --rootfs F
+      x86_64 产品盘三件（BOOTX64.EFI / KERNEL.ELF / ROOTFS.CPI）↔ 现场源件。
   rederive --product-dir out/products/<id> --product-toml products/<id>/product.toml
-           --efi F --hello F --kernel F
-      发布后复核：几何（legacy MBR = plan size + 16MiB keymeta）→ 盘内四件 ↔ 清单
+           --efi F --hello F --kernel F [--rootfs F]
+      发布后复核：几何（aarch64 legacy MBR = plan size + 16MiB keymeta；x86_64 GPT =
+      size + 17MiB，按 plan platform.arch 分流）→ 盘内条目 ↔ 清单
       （imgledger.image_mismatches）→ 以同一 product.toml 重跑 berry_assemble --emit 与
       cpio_filter 重建期望 INITRD（空参数即原档）→ 清单 ↔ 现场源件。源件已变更
       （内核/EFI/hello/rootfs/参数）即判陈旧，不自动重建、不触碰裸 just image 独占的
       out/berryos.img。
 
 退出码：0 四面全符；1 缺件/读错/不符（含 plan-only 形态）；2 用法错。
+x86_64 盘不注入 boot-params（ROOTFS.CPI = .berryver + bin/bsh 最小档），复核以 --rootfs 源档对账。
 """
 from __future__ import annotations
 
@@ -31,7 +35,8 @@ TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
-from imgledger import BOOT_ENTRIES, LedgerError, image_mismatches, parse_manifest  # noqa: E402
+from imgledger import (BOOT_ENTRIES, X86_BOOT_ENTRIES, LedgerError,  # noqa: E402
+                       image_mismatches, parse_manifest)
 
 # 产品形态 → build 配方产出的主档名（与 justfile image-product 的 pack 臂同表）。
 FORM_ROOTFS = {
@@ -41,22 +46,39 @@ FORM_ROOTFS = {
 }
 MIB = 1024 * 1024
 KEYMETA_MIB = 16            # legacy MBR keymeta 尾槽（tools/mkimage META_SECTORS）
+GPT_TAIL_MIB = 1            # GPT 尾（tools/mkimage/src/gpt.rs TRAILER）——x86_64 产品盘
 PARAMS_ENTRY = "etc/boot-params.toml"
+# (arch, 形态) → 产品盘源件布局。aarch64：legacy MBR 四件 + 注入参数的 INITRD
+# （rootfs 主档来自 build 配方）；x86_64：GPT 三件（UEFI SimpleFileSystem 读 ESP，
+# berrydump x86_handoff 约定），ROOTFS.CPI = mkcpio `bin/bsh=<elf>` 最小档
+# （.berryver + bin/bsh——bsh_start::pinned 白名单），不注入 boot-params。
+X86_SOURCES = {"efi": "/EFI/BOOT/BOOTX64.EFI", "kernel": "/KERNEL.ELF", "rootfs": "/ROOTFS.CPI"}
+
+
+def layout_for(arch: str):
+    """(条目集, 几何尾槽 MiB)。未知架构 → None（调用方按缺件处理）。"""
+    if arch == "x86_64":
+        return X86_BOOT_ENTRIES, KEYMETA_MIB + GPT_TAIL_MIB
+    if arch == "aarch64":
+        return BOOT_ENTRIES, KEYMETA_MIB
+    return None
 
 
 def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def source_mismatches(manifest_text: str, sources: dict[str, Path]) -> list[str]:
-    """清单四条目 ↔ 现场源件：清单先按 mkimage v1 文法整份严格解析，再逐条
-    比对；缺条目/缺件/摘要不符逐条报出（空 = 全符）。"""
+def source_mismatches(manifest_text: str, sources: dict[str, Path],
+                      entries=BOOT_ENTRIES) -> list[str]:
+    """清单条目 ↔ 现场源件：清单先按 mkimage v1 文法整份严格解析，再逐条
+    比对；缺条目/缺件/摘要不符逐条报出（空 = 全符）。entries 缺省 ARM 四件，
+    x86_64 传 X86_BOOT_ENTRIES。"""
     try:
         ledger = parse_manifest(manifest_text)
     except LedgerError as error:
         return [f"账本读不出：{error}"]
     bad = []
-    for entry in BOOT_ENTRIES:
+    for entry in entries:
         want = ledger.get(entry)
         path = sources[entry]
         if want is None:
@@ -104,7 +126,8 @@ def derive_initrd(product_toml: Path, rootfs: Path, scratch: Path) -> tuple[Path
     return out, True
 
 
-def rederive(product_dir: Path, product_toml: Path, efi: Path, hello: Path, kernel: Path) -> int:
+def rederive(product_dir: Path, product_toml: Path, efi: Path, hello: Path | None, kernel: Path,
+             rootfs: Path | None = None) -> int:
     product = product_dir.name
     plan_path = product_dir / "resolved-plan.json"
     manifest_path = product_dir / f"{product}.manifest.txt"
@@ -116,22 +139,45 @@ def rederive(product_dir: Path, product_toml: Path, efi: Path, hello: Path, kern
         return 1
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     form = plan["product"]["form"]
+    arch = plan["platform"]["arch"]
     size = plan["storage"]["image_size_mib"]
-    if form not in FORM_ROOTFS:
+    layout = layout_for(arch)
+    if layout is None:
+        print(f"verify-product-image: plan platform.arch={arch!r} 无现役产品盘布局")
+        return 1
+    entries, tail_mib = layout
+    if arch == "aarch64" and form not in FORM_ROOTFS:
         print(f"verify-product-image: form={form} 无现役 MBR 产链（plan-only），无盘可核")
         return 1
-    want_bytes = (size + KEYMETA_MIB) * MIB
+    want_bytes = (size + tail_mib) * MIB
     got_bytes = image.stat().st_size
     if got_bytes != want_bytes:
-        print(f"verify-product-image: 几何不符 {got_bytes}B ≠ ({size}+16)MiB={want_bytes}B")
+        print(f"verify-product-image: 几何不符 {got_bytes}B ≠ ({size}+{tail_mib})MiB={want_bytes}B（arch={arch}）")
         return 1
     manifest_text = manifest_path.read_text(encoding="utf-8")
-    bad = image_mismatches(image, manifest_text, BOOT_ENTRIES)
+    bad = image_mismatches(image, manifest_text, entries)
     if bad:
-        print("verify-product-image: 盘内四件 ↔ 清单不符")
+        print(f"verify-product-image: 盘内{'三' if arch == 'x86_64' else '四'}件 ↔ 清单不符（arch={arch}）")
         for line in bad:
             print("  " + line)
         return 1
+    if arch == "x86_64":
+        if rootfs is None:
+            print("verify-product-image: x86_64 复核须 --rootfs（产品 ROOTFS.CPI 源档）")
+            return 2
+        missing = [str(p) for p in (efi, kernel, rootfs) if not p.is_file()]
+        if missing:
+            print("verify-product-image: 现场源件缺席 " + ", ".join(missing) + "（先 just image-product）")
+            return 1
+        bad = source_mismatches(manifest_text, {
+            X86_SOURCES["efi"]: efi, X86_SOURCES["kernel"]: kernel, X86_SOURCES["rootfs"]: rootfs}, entries)
+        if bad:
+            print(f"verify-product-image: 清单 ↔ 现场源件不符（盘已陈旧，源件变更后请重新 just image-product {product}）")
+            for line in bad:
+                print("  " + line)
+            return 1
+        print(f"verify-product-image: ok（{product} arch=x86_64 几何 {size}+17MiB，盘内三件↔清单↔源件一致）")
+        return 0
     rootfs = Path(FORM_ROOTFS[form])
     if not rootfs.is_file():
         print(f"verify-product-image: 现场源件缺席 {rootfs}（先 just build-user*）")
@@ -165,34 +211,45 @@ def rederive(product_dir: Path, product_toml: Path, efi: Path, hello: Path, kern
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="产品镜像三面对账（fail-closed）")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("sources", help="清单 ↔ 四个现场源件")
+    s = sub.add_parser("sources", help="清单 ↔ 现场源件（ARM 四件 / x86_64 三件）")
     s.add_argument("manifest", type=Path)
-    for name in ("efi", "hello", "kernel", "initrd"):
-        s.add_argument(f"--{name}", type=Path, required=True)
+    s.add_argument("--arch", default="aarch64", choices=("aarch64", "x86_64"))
+    for name in ("efi", "hello", "kernel", "initrd", "rootfs"):
+        s.add_argument(f"--{name}", type=Path)
     r = sub.add_parser("rederive", help="发布后复核：几何 → 盘内↔清单 → 清单↔源件")
     r.add_argument("--product-dir", type=Path, required=True)
     r.add_argument("--product-toml", type=Path, required=True)
-    for name in ("efi", "hello", "kernel"):
-        r.add_argument(f"--{name}", type=Path, required=True)
+    for name in ("efi", "hello", "kernel", "rootfs"):
+        r.add_argument(f"--{name}", type=Path)
     args = ap.parse_args(argv)
     if args.cmd == "sources":
         if not args.manifest.is_file():
             print(f"verify-product-image: 清单缺席 {args.manifest}")
             return 1
-        bad = source_mismatches(args.manifest.read_text(encoding="utf-8"), {
-            "/EFI/BOOT/BOOTAA64.EFI": args.efi,
-            "/HELLO.TXT": args.hello,
-            "/KERNEL.ELF": args.kernel,
-            "/INITRD.BIN": args.initrd,
-        })
+        given = {name: getattr(args, name) for name in ("efi", "hello", "kernel", "initrd", "rootfs")}
+        if args.arch == "x86_64":
+            need, reject = ("efi", "kernel", "rootfs"), ("hello", "initrd")
+            entries, mapping = X86_BOOT_ENTRIES, X86_SOURCES
+        else:
+            need, reject = ("efi", "hello", "kernel", "initrd"), ("rootfs",)
+            entries, mapping = BOOT_ENTRIES, {
+                "efi": "/EFI/BOOT/BOOTAA64.EFI", "hello": "/HELLO.TXT",
+                "kernel": "/KERNEL.ELF", "initrd": "/INITRD.BIN"}
+        if any(given[n] is not None for n in reject) or any(given[n] is None for n in need):
+            print(f"verify-product-image: sources --arch {args.arch} 须给 {'/'.join('--' + n for n in need)}，不接受 {'/'.join('--' + n for n in reject)}")
+            return 2
+        bad = source_mismatches(args.manifest.read_text(encoding="utf-8"),
+                                {mapping[n]: given[n] for n in need}, entries)
         if bad:
             print("verify-product-image: 清单 ↔ 源件不符")
             for line in bad:
                 print("  " + line)
             return 1
-        print("verify-product-image: ok（清单 ↔ 四源件一致）")
+        print(f"verify-product-image: ok（清单 ↔ {len(need)} 源件一致，arch={args.arch}）")
         return 0
-    return rederive(args.product_dir, args.product_toml, args.efi, args.hello, args.kernel)
+    if args.kernel is None or args.efi is None:
+        ap.error("rederive 须给 --efi 与 --kernel")
+    return rederive(args.product_dir, args.product_toml, args.efi, args.hello, args.kernel, args.rootfs)
 
 
 if __name__ == "__main__":

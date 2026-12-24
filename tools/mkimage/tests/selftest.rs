@@ -449,6 +449,87 @@ fn oracle_byte_parity() {
 
 /// sha256 实现自检（对抗 FIPS 180-4 标准向量——哈希实现自身的门禁；
 /// golden manifest 的哈希值双侧（Python hashlib 与本实现）必须同值）。
+
+/// x86_64 产品盘入口（2026-12-24）：`--arch x86_64 --gpt` 三件套
+/// /EFI/BOOT/BOOTX64.EFI + /KERNEL.ELF + /ROOTFS.CPI，几何 = size + 16MiB keymeta
+/// + 1MiB GPT 尾；清单恰三条；整盘确定性；拒面（缺 --gpt / 带 ARM 件 / 未知架构 /
+/// aarch64 带 --rootfs）。aarch64 缺省路径由 oracle_byte_parity 等既有腿兜底。
+#[test]
+fn x86_gpt_cli_three_entries() {
+    let repo = repo_root();
+    // 两枚 65MiB 盘落仓内 cargo-target（gitignored，与 build_then_poll 同一棵树；
+    // 目录名带 pid，测试尾清理）——不在系统临时目录留大文件。
+    let td = repo.join("tools/mkimage/cargo-target").join(format!("x86-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+    let efi = td.join("BOOTX64.EFI");
+    std::fs::write(&efi, (0..3000).map(|i| ((i * 7 + 3) % 256) as u8).collect::<Vec<_>>()).unwrap();
+    let kernel = td.join("berry-x86");
+    std::fs::write(&kernel, (0..5000).map(|i| ((i * 31 + 7) % 256) as u8).collect::<Vec<_>>()).unwrap();
+    let rootfs = td.join("rootfs.cpio");
+    std::fs::write(&rootfs, (0..2048).map(|i| ((i * 13 + 1) % 256) as u8).collect::<Vec<_>>()).unwrap();
+    let host = {
+        let o = std::process::Command::new("rustc").arg("-vV").output().unwrap();
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("host: ").map(str::to_string))
+            .unwrap()
+    };
+    let cargo_target = repo.join("tools/mkimage/cargo-target");
+    let bin = build_then_poll(&repo, &cargo_target, &host);
+    let run = |out: &std::path::Path, extra: &[&str]| {
+        let mut c = std::process::Command::new(&bin);
+        c.arg(out)
+            .args(["--arch", "x86_64", "--gpt", "--efi", efi.to_str().unwrap(),
+                   "--kernel", kernel.to_str().unwrap(), "--rootfs", rootfs.to_str().unwrap(),
+                   "--size-mib", "48", "--manifest-name", "x86.manifest.txt"])
+            .args(extra)
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+    };
+    let (a, b) = (td.join("a.img"), td.join("b.img"));
+    let ra = run(&a, &[]);
+    assert!(ra.status.success(), "{}", String::from_utf8_lossy(&ra.stderr));
+    let rb = run(&b, &[]);
+    assert!(rb.status.success(), "{}", String::from_utf8_lossy(&rb.stderr));
+    let (ia, ib) = (std::fs::read(&a).unwrap_or_else(|e| panic!("read {}: {e}; stdout={}", a.display(), String::from_utf8_lossy(&ra.stdout))),
+                    std::fs::read(&b).unwrap());
+    assert_eq!(ia.len(), (48 + 17) * 1024 * 1024, "x86 GPT 几何 = size+17MiB");
+    assert_eq!(ia, ib, "x86 GPT 整盘确定性");
+    assert_eq!(&ia[510..512], b"\x55\xaa", "保护性 MBR 签章");
+    assert_eq!(ia[450], 0xEE, "保护性 MBR 分区类型 = GPT");
+    let ledger = std::fs::read_to_string(td.join("x86.manifest.txt")).unwrap();
+    let items: Vec<&str> = ledger.lines().filter(|l| l.starts_with("item path=")).collect();
+    assert_eq!(items.len(), 3, "清单恰三条：{ledger}");
+    assert!(items.iter().all(|l| l.contains("platform_revision=")), "v1 列齐");
+    for path in ["/EFI/BOOT/BOOTX64.EFI", "/KERNEL.ELF", "/ROOTFS.CPI"] {
+        assert!(ledger.contains(&format!("item path={path:<24} ")), "缺条目 {path}");
+    }
+    assert!(ledger.contains("entries=03"), "entries=03");
+    assert!(!ledger.contains("BOOTAA64") && !ledger.contains("HELLO.TXT") && !ledger.contains("INITRD"),
+            "x86 盘不得混入 ARM 四件套条目");
+    // 拒面：每条都须非零退出、stderr 点名、不落盘。
+    let bad = td.join("bad.img");
+    let efi_s = efi.to_str().unwrap();
+    let kernel_s = kernel.to_str().unwrap();
+    let rootfs_s = rootfs.to_str().unwrap();
+    let cases: [(&str, Vec<&str>, &str); 4] = [
+        ("缺 --gpt", vec!["--arch", "x86_64", "--efi", efi_s, "--kernel", kernel_s, "--rootfs", rootfs_s], "须配 --gpt"),
+        ("带 --hello", vec!["--arch", "x86_64", "--gpt", "--efi", efi_s, "--kernel", kernel_s, "--rootfs", rootfs_s, "--hello", efi_s], "不接受 --hello"),
+        ("未知架构", vec!["--arch", "riscv64", "--gpt", "--efi", efi_s, "--kernel", kernel_s, "--rootfs", rootfs_s], "只认 aarch64|x86_64"),
+        ("aarch64 带 --rootfs", vec!["--arch", "aarch64", "--efi", efi_s, "--hello", efi_s, "--kernel", kernel_s, "--initrd", rootfs_s, "--rootfs", rootfs_s], "只随 --arch x86_64"),
+    ];
+    for (label, args, needle) in cases {
+        let r = std::process::Command::new(&bin).arg(&bad).args(&args).current_dir(&repo).output().unwrap();
+        assert!(!r.status.success(), "拒面须红：{label}");
+        let err = String::from_utf8_lossy(&r.stderr);
+        assert!(err.contains(needle), "{label}: stderr 应含 {needle:?}：{err}");
+        assert!(!bad.exists(), "{label}: 拒面不得落盘");
+    }
+    let _ = std::fs::remove_dir_all(&td);
+}
+
 #[test]
 fn sha256_standard_vectors() {
     assert_eq!(
