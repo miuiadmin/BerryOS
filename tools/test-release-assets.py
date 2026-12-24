@@ -120,6 +120,16 @@ class EditionTest(unittest.TestCase):
         from unittest.mock import patch
         stage(self.root, self.dest, self.tag)
         files = {p.name: p.read_bytes() for p in self.dest.iterdir()}
+        fixture_path = self.root / 'diagnostic-fixture.img'
+        LocalEditionTest()._diagnostic_fixture(fixture_path)
+        names, sums = public_names('diagnostic', self.version)
+        img = next(n for n in names.values() if n.endswith('.img'))
+        files[img] = fixture_path.read_bytes()
+        checksum_lines = files[sums].decode().splitlines()
+        files[sums] = ('\n'.join(
+            (hashlib.sha256(files[img]).hexdigest() + '  ' + img) if line.endswith('  ' + img) else line
+            for line in checksum_lines
+        ) + '\n').encode()
         release = dict(tag_name=self.tag, draft=False, assets=[
             dict(name=n, size=len(data), digest='sha256:' + hashlib.sha256(data).hexdigest(),
                  state='uploaded', browser_download_url=dl.DOWNLOAD + self.tag + '/' + n)
@@ -131,8 +141,7 @@ class EditionTest(unittest.TestCase):
         out = self.root / 'downloads'
         def get(url):
             return io.BytesIO(files[url.rsplit('/', 1)[-1]])
-        with patch.object(dl, 'api', side_effect=endpoints.__getitem__), patch.object(dl, 'get', side_effect=get), \
-                patch.object(dl, 'inspect') as inspect_disk:
+        with patch.object(dl, 'api', side_effect=endpoints.__getitem__), patch.object(dl, 'get', side_effect=get):
             run['conclusion'] = 'failure'
             with self.assertRaisesRegex(ValueError, 'workflow'):
                 dl.download('diagnostics', self.tag, out)
@@ -147,7 +156,6 @@ class EditionTest(unittest.TestCase):
                 self.assertEqual(list(out.iterdir()), [])
             files[img] = original
             path = dl.download('diagnostics', self.tag, out)
-            inspect_disk.assert_called_once()
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual({p.name for p in path.parent.iterdir()}, {*names.values(), sums})
             with self.assertRaisesRegex(ValueError, 'already exists'):
