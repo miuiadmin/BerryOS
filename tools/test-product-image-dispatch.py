@@ -183,8 +183,20 @@ esac
             self.assertEqual(plan["product"]["form"], "server-headless")
             self.assertEqual(plan["platform"]["arch"], "x86_64")
             self.assertEqual(plan["product"]["board"], "x86-uefi-virt")
-            self.assertFalse(plan["kernel"]["measured"])
             self.assertEqual(plan["product"].get("preset", []), [])
+            # CI 先构建 ARM64 内核再跑 test-host，本地则无内核：无论哪种现场，
+            # x86 产品都绝不能把 tools/paths.sh 解析到的 ARM64 内核摘要记成
+            # 自己的锚——与同树 ARM 产品的 plan 对拍。
+            arm_out = Path(tmp) / "arm"
+            subprocess.run([sys.executable, "-B", "tools/berry_assemble.py", "--product", "qemu-virt-headless",
+                            "--out-dir", str(arm_out)], cwd=ROOT, capture_output=True, text=True, check=True)
+            arm_plan = json.loads((arm_out / "resolved-plan.json").read_text())
+            if arm_plan["kernel"]["measured"]:
+                # ARM 产品带真锚现算 sha；x86 产品的锚必须仍是声明占位（零 sha、measured=false）。
+                self.assertFalse(plan["kernel"]["measured"], "x86 plan must not borrow the ARM64 kernel digest")
+                self.assertNotEqual(plan["kernel"].get("measured_sha"), arm_plan["kernel"]["measured_sha"])
+            else:
+                self.assertFalse(plan["kernel"]["measured"])
 
     def test_x86_headless_image_product_is_plan_only(self):
         product = "x86-headless"
