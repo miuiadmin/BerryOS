@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,10 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+from mkapp import _cpio_entries_typed  # noqa: E402  real newc reader for INITRD receipts
+from mkcpio import build_archive, load_manifest_full  # noqa: E402
 
 
 def _product_storage(path):
@@ -122,6 +127,14 @@ esac
         self.assertIn("pack_mbr_product build-user-watch rootfs-watch.cpio", image_product)
         self.assertIn('--initrd "$initrd"', image_product)
         self.assertIn('want=$(( (SIZE + 16) * 1024 * 1024 ))', image_product)
+        # Product [platform.boot.params] must reach INITRD through the real
+        # serializer and the single cpio encoder before mkimage consumes it.
+        self.assertIn('--emit "products/$product/product.toml" --out-dir "$plan_dir/emit"', image_product)
+        self.assertIn('--add "etc/boot-params.toml=$plan_dir/emit/etc/boot-params.toml"', image_product)
+        emit_at = image_product.index("--emit ")
+        add_at = image_product.index("--add ")
+        self.assertLess(emit_at, add_at, "params must be emitted before injection")
+        self.assertLess(add_at, image_product.index("release/mkimage"), "params must be injected before mkimage")
         self.assertIn("phone|tablet)", image_product)
         self.assertIn("artifact_state=NOT_BUILT", image_product)
         self.assertNotIn("watch|phone|tablet)", image_product, "watch must not stay plan-only")
@@ -166,14 +179,20 @@ esac
         self.assertIn("--size-mib '96'", default)
 
     MIB = 1024 * 1024
+    WATCH_BSH = "cargo-target/watch/aarch64-unknown-linux-musl/release/bsh"
 
-    def _publish_mbr_product(self, product, rootfs_recipe, initrd, size_override=None, short_image=False):
+    def _publish_mbr_product(self, product, rootfs_recipe, initrd, size_override=None,
+                             short_image=False, drop_params=False, corrupt_rootfs=False):
         """Drive the real image-product recipe with build/mkimage sentinels.
 
-        The mkimage sentinel writes a sparse (size+16MiB) image — or a 1KiB one
-        for the negative geometry case — plus a manifest whose /KERNEL.ELF digest
-        is the new kernel; the real --finalize-packed-plan then runs. Nothing is
-        actually built and no real disk image material is allocated.
+        The rootfs sentinel is a real minimal newc archive; the real
+        berry_assemble --emit (full validation against stand-in base entries) and
+        the real cpio_filter then run, so the INITRD receipt reflects the real
+        serializer and the single cpio encoder. The mkimage sentinel writes a
+        sparse (size+16MiB) image — 1KiB for the negative geometry case — keeps a
+        copy of the initrd it was handed, and emits a manifest whose /KERNEL.ELF
+        digest is the new kernel; the real --finalize-packed-plan then runs.
+        Nothing is built and no real disk image material is allocated.
         """
         script = subprocess.run(
             ["just", "--dry-run", "image-product", product],
@@ -182,22 +201,38 @@ esac
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         root = Path(tmp)
-        if size_override is None:
+        if size_override is None and not drop_params:
             (root / "products").symlink_to(ROOT / "products", target_is_directory=True)
         else:
-            # Temporary registry copy with a non-default size proves the route
-            # forwards the manifest value instead of a hard-coded default.
+            # Temporary registry copy: a non-default size/params proves the INITRD
+            # bytes come from the product manifest; dropping the section proves
+            # empty params leave the rootfs untouched.
             shutil.copytree(ROOT / "products", root / "products")
             plan = root / "products" / product / "product.toml"
-            plan.write_text(plan.read_text(encoding="utf-8").replace(
-                "image_size_mib = 96", f"image_size_mib = {size_override}"), encoding="utf-8")
+            text = plan.read_text(encoding="utf-8")
+            if size_override is not None:
+                text = text.replace("image_size_mib = 96", f"image_size_mib = {size_override}")
+                text = text.replace("sched_slice_hz = 64", "sched_slice_hz = 100")
+            if drop_params:
+                text = re.sub(r"\n\[platform\.boot\.params\]\n(?:[^\[\n]+\n)*", "\n", text)
+            plan.write_text(text, encoding="utf-8")
         (root / "profiles").symlink_to(ROOT / "profiles", target_is_directory=True)
         tools = root / "tools"
         tools.mkdir()
-        for name in ("berry_assemble.py", "mkcpio.py", "imgledger.py", "boards"):
+        for name in ("berry_assemble.py", "mkcpio.py", "mkapp.py", "cpio_filter.py", "imgledger.py",
+                     "boards", "abi.toml", "rootfs-manifest.toml"):
             (tools / name).symlink_to(ROOT / "tools" / name)
         (tools / "paths.sh").write_text('printf "%s\\n" kernel.elf\n', encoding="ascii")
         (root / "kernel.elf").write_bytes(b"previous kernel")
+        # --emit walks the whole base table for existence: stand in empty files
+        # under user/ for every entry (no build tree, no bytes).
+        base_entries, _ = load_manifest_full(str(ROOT / "tools" / "rootfs-manifest.toml"))
+        for path in set(base_entries.values()) | {self.WATCH_BSH}:
+            placeholder = root / "user" / path
+            placeholder.parent.mkdir(parents=True, exist_ok=True)
+            placeholder.touch()
+        fixture = b"not-a-cpio-archive" if corrupt_rootfs else build_archive([(b"bin/bsh", b"stub-bsh")])
+        (root / "fixture.cpio").write_bytes(fixture)
         bindir = root / "bin"
         bindir.mkdir()
 
@@ -212,19 +247,20 @@ case "$*" in
   'build build-boot')
     cp out/products/{product}/.plan.*/resolved-plan.json before.json
     printf 'new packed kernel' > kernel.elf ;;
-  {rootfs_recipe}) touch {initrd} ;;
+  {rootfs_recipe}) cp fixture.cpio {initrd} ;;
   *) exit 42 ;;
 esac
 ''')
         executable(bindir / "rustc", '#!/bin/sh\nprintf "host: fixture-host\\n"\n')
         executable(bindir / "cargo", '#!/bin/sh\nexit 0\n')
         executable(tools / "mkimage/cargo-target/fixture-host/release/mkimage", r'''#!/usr/bin/env python3
-import hashlib, os
+import hashlib, os, shutil
 from pathlib import Path
 import sys
 image = Path(sys.argv[1])
 args = dict(zip(sys.argv[2::2], sys.argv[3::2]))
 Path("packed-args").write_text(args["--initrd"] + " " + args["--size-mib"])
+shutil.copyfile(args["--initrd"], "packed-initrd.cpio")
 size = int(args["--size-mib"])
 with image.open("wb") as f:
     f.write(Path(args["--kernel"]).read_bytes())
@@ -237,8 +273,12 @@ image.with_name(args["--manifest-name"]).write_text(f"item path=/KERNEL.ELF sha2
         if short_image:
             env["SHORT_IMAGE"] = "1"
         run = subprocess.run(["sh", "-c", script], cwd=root, env=env,
-                             capture_output=True, text=True, timeout=60)
+                             capture_output=True, text=True, timeout=90)
         return root, run, root / "out/products" / product
+
+    @staticmethod
+    def _initrd_entries(path):
+        return {name: body for name, _mode, body in _cpio_entries_typed(path.read_bytes())}
 
     def test_registered_headless_publishes_packed_kernel_measurement(self):
         product = "qemu-virt-headless"
@@ -250,7 +290,15 @@ image.with_name(args["--manifest-name"]).write_text(f"item path=/KERNEL.ELF sha2
         self.assertEqual((result["product"]["form"], result["tier"]["tier"], result["board"]["id"]),
                          ("server-headless", "t6", "qemu-virt"))
         size = result["storage"]["image_size_mib"]
-        self.assertEqual((root / "packed-args").read_text(), f"rootfs-server-headless.cpio {size}")
+        initrd_arg, size_arg = (root / "packed-args").read_text().split(" ")
+        self.assertEqual(size_arg, str(size))
+        self.assertEqual(os.path.basename(initrd_arg), "initrd.cpio", initrd_arg)
+        # The real --emit serializer + real cpio_filter put the manifest params
+        # into the INITRD actually handed to mkimage (schema=1, sorted keys, LF).
+        entries = self._initrd_entries(root / "packed-initrd.cpio")
+        self.assertEqual(entries[b"etc/boot-params.toml"],
+                         b'schema = 1\nintent_default = "background"\nsched_slice_hz = 64\n')
+        self.assertEqual(entries[b"bin/bsh"], b"stub-bsh", "injection must preserve the base archive")
         image = published / f"berryos-{product}.img"
         self.assertEqual(image.stat().st_size, (size + 16) * self.MIB, "legacy MBR geometry gate")
         with image.open("rb") as f:
@@ -273,7 +321,14 @@ image.with_name(args["--manifest-name"]).write_text(f"item path=/KERNEL.ELF sha2
         self.assertEqual((result["product"]["form"], result["tier"]["tier"], result["board"]["id"]),
                          ("watch", "t1", "qemu-virt"))
         self.assertEqual(result["storage"]["image_size_mib"], 128)
-        self.assertEqual((root / "packed-args").read_text(), "rootfs-watch.cpio 128")
+        initrd_arg, size_arg = (root / "packed-args").read_text().split(" ")
+        self.assertEqual(size_arg, "128")
+        self.assertEqual(os.path.basename(initrd_arg), "initrd.cpio", initrd_arg)
+        # The temporary manifest copy (sched 100) is what landed in
+        # the INITRD: params are read from the product, never hard-coded.
+        entries = self._initrd_entries(root / "packed-initrd.cpio")
+        self.assertEqual(entries[b"etc/boot-params.toml"],
+                         b'schema = 1\nintent_default = "background"\nsched_slice_hz = 100\n')
         image = published / f"berryos-{product}.img"
         self.assertEqual(image.stat().st_size, (128 + 16) * self.MIB)
         self.assertEqual(result["kernel"]["measured_sha"], hashlib.sha256(b"new packed kernel").hexdigest())
@@ -281,14 +336,29 @@ image.with_name(args["--manifest-name"]).write_text(f"item path=/KERNEL.ELF sha2
                          [f"berryos-{product}.img", f"{product}.manifest.txt", "resolved-plan.json"])
         self.assertFalse((published / "static-route.txt").exists(), "stale plan-only receipt must not survive")
 
-    def test_product_geometry_gate_rejects_short_image(self):
+    def test_empty_params_leave_rootfs_untouched(self):
         product = "qemu-virt-watch"
         root, run, published = self._publish_mbr_product(
-            product, "build-user-watch", "rootfs-watch.cpio", short_image=True)
-        self.assertNotEqual(run.returncode, 0)
-        self.assertIn("镜像几何", run.stdout + run.stderr)
-        self.assertEqual([p.name for p in published.iterdir()], [], "nothing may be published on geometry failure")
-        self.assertEqual(list(published.glob(".plan.*")), [], "temporary plan dir must be cleaned")
+            product, "build-user-watch", "rootfs-watch.cpio", drop_params=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        initrd_arg, _size = (root / "packed-args").read_text().split(" ")
+        self.assertEqual(initrd_arg, "rootfs-watch.cpio", initrd_arg)
+        self.assertNotIn(b"etc/boot-params.toml", self._initrd_entries(root / "packed-initrd.cpio"))
+        self.assertEqual((root / "packed-initrd.cpio").read_bytes(), (root / "fixture.cpio").read_bytes())
+        self.assertTrue((published / f"berryos-{product}.img").is_file())
+
+    def test_injection_or_geometry_failure_publishes_nothing(self):
+        for kwargs, needle in ((dict(short_image=True), "镜像几何"),
+                               (dict(corrupt_rootfs=True), "cpio")):
+            with self.subTest(**kwargs):
+                product = "qemu-virt-watch"
+                root, run, published = self._publish_mbr_product(
+                    product, "build-user-watch", "rootfs-watch.cpio", **kwargs)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(needle, run.stdout + run.stderr)
+                self.assertEqual([p.name for p in published.iterdir()], [],
+                                 "nothing may be published when injection or geometry fails")
+                self.assertEqual(list(published.glob(".plan.*")), [], "temporary plan dir must be cleaned")
 
 if __name__ == "__main__":
     unittest.main()
