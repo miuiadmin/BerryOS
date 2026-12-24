@@ -3281,14 +3281,15 @@ build-boot:
 # 段）。mkimage.py = MBR 薄层（LBA 假几何 255H/63S，protective CHS 自洽即可
 # ——草案 §V-3 原话）+ mkfat.build_volume_puts 单编码器（FAT 写法单源）；
 # 四件套 BOOTAA64.EFI/HELLO.TXT/KERNEL.ELF/INITRD.BIN；hidden = 分区起始
-# LBA（BPB 与分区表自洽）。盘容 96MiB（A1-3b：rootfs 40MB+ 验收形态
+# LBA（BPB 与分区表自洽）。默认盘容 96MiB（A1-3b：rootfs 40MB+ 验收形态
 # （尾部放大件凑量）+ EFI/hello/kernel 三件后余量 ~2x；C-2c 史 48MiB
 # = text 批后 rootfs ≈21MB 抬 2x；V-3 史：24MiB 修 C-2a 后 14.4MB
 # 超 V-1c 8MiB FAT12 盘约定的存量断裂，FatDxe 实验已证 24MiB FAT16
 # AAVMF 十段+接续全绿，2026-10-25）。产物 out/berryos.img（gitignored）
 # ——UTM/真机挂盘即用；EDK2 PartitionDxe+FatDxe 消化 MBR/分区偏移，
 # BerryBoot SFS 面零改动。
-image: build build-boot
+# 裸 `just image` 保持 96MiB；image-product desktop 传入产品清单尺寸。
+image size="96": build build-boot
     #!/bin/sh
     set -e
     # V-0b 刀 1（裁决 C）口径沿承：KERNEL.ELF = 内核 debug ELF 直进盘——
@@ -3311,7 +3312,7 @@ image: build build-boot
         --hello {{BOOT_DIR}}/hello.txt \
         --kernel {{KERNEL}} \
         --initrd rootfs.cpio \
-        --size-mib 96
+        --size-mib {{quote(size)}}
 
 # ARM64 EFI 启动日志：标准字号与原生大字逐像素对拍，再验交接桌面。证据在 out/logs/bootlog/。
 smoke-bootlog: image
@@ -3458,7 +3459,7 @@ image-product product:
         ;;
       desktop)
         mv "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
-        just image
+        just image "$SIZE"
         ;;
       *)
         echo "image-product: form=$FORM 实产链未接线（现役 server-headless / desktop）"

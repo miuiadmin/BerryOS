@@ -45,7 +45,7 @@ class DispatchTest(unittest.TestCase):
             # （历史 server → server-headless、历史 pc → desktop；仓内注册表
             # 清单已迁移正式值，别名只可能来自外部注入 plan——兼容面照读）。
             "server": "build build-boot", "server-headless": "build build-boot",
-            "pc": "image", "desktop": "image", "phone": None, "tablet": None, "watch": None,
+            "pc": "image 128", "desktop": "image 128", "phone": None, "tablet": None, "watch": None,
         }
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -63,7 +63,7 @@ class DispatchTest(unittest.TestCase):
     dir="out/products/$3"
     if [ "${4:-}" = --out-dir ]; then dir=$5; fi
     mkdir -p "$dir"
-    printf '{"product":{"form":"%s"},"storage":{"image_size_mib":96}}\n' "$FIXTURE_FORM" \
+    printf '{"product":{"form":"%s"},"storage":{"image_size_mib":%s}}\n' "$FIXTURE_FORM" "${FIXTURE_SIZE:-96}" \
       > "$dir/resolved-plan.json" ;;
   *) exec "$REAL_PYTHON" "$@" ;;
 esac
@@ -75,7 +75,8 @@ esac
                     trace.unlink(missing_ok=True)
                     env = os.environ | {
                         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
-                        "FIXTURE_FORM": form, "TRACE": str(trace), "REAL_PYTHON": sys.executable,
+                        "FIXTURE_FORM": form, "FIXTURE_SIZE": "128" if form in {"pc", "desktop"} else "96",
+                        "TRACE": str(trace), "REAL_PYTHON": sys.executable,
                         "PYTHONDONTWRITEBYTECODE": "1",
                     }
                     run = subprocess.run(["sh", "-c", script], cwd=root, env=env, text=True, capture_output=True)
@@ -90,17 +91,17 @@ esac
         image_product = image_product[:image_product.index("\n# v4 刀3")]
         self.assertIn("--split 32", headless_recipe)
         self.assertIn('--size-mib "$SIZE"', image_product)
-        self.assertIn("desktop)\n        mv", image_product)
-        self.assertIn("just image", image_product)
+        self.assertIn('just image "$SIZE"', image_product)
         seen = set()
         for path in sorted((ROOT / "products").glob("*/product.toml")):
             form, storage = _product_storage(path)
             seen.add(form)
             self.assertEqual(storage["rootfs_split_mib"], 32, path)
+            if form in {"desktop", "server-headless"}:
+                self.assertGreaterEqual(storage["image_size_mib"], 48, path)
+                self.assertLessEqual(storage["image_size_mib"], 1024, path)
             if form == "desktop":
-                # 当前 desktop route delegates to `just image`, whose MBR
-                # recipe is intentionally fixed at 96MiB.
-                self.assertEqual(storage["image_size_mib"], 96, path)
+                self.assertIn('just image "$SIZE"', image_product)
             elif form == "server-headless":
                 self.assertIn('--size-mib "$SIZE"', image_product)
             else:
@@ -118,6 +119,18 @@ esac
             _assert_geometry_sources(py, rust.replace("pub const META_SECTORS", "REMOVED"), gpt)
         with self.assertRaises(AssertionError):
             _assert_geometry_sources(py, rust, gpt.replace("const TRAILER:", "REMOVED"))
+
+    def test_image_recipe_forwards_position_argument(self):
+        dry = subprocess.run(
+            ["just", "--dry-run", "image", "128"],
+            cwd=ROOT, capture_output=True, text=True, check=True,
+        ).stderr
+        self.assertIn("--size-mib '128'", dry)
+        default = subprocess.run(
+            ["just", "--dry-run", "image"],
+            cwd=ROOT, capture_output=True, text=True, check=True,
+        ).stderr
+        self.assertIn("--size-mib '96'", default)
 
     def test_registered_headless_publishes_packed_kernel_measurement(self):
         product = "qemu-virt-headless"
