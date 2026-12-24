@@ -8,9 +8,29 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _product_storage(path):
+    doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    return doc["product"]["form"], doc["platform"]["storage"]
+
+
+def _assert_geometry_sources(py, rust, gpt):
+    required = (
+        (py, "META_SECTORS = 16 * 1024 * 1024 // SECTOR"),
+        (py, "total = PART_LBA + vol_sectors + META_SECTORS"),
+        (rust, "pub const META_SECTORS: usize = 16 * 1024 * 1024 / SECTOR"),
+        (rust, "let total = PART_LBA + vol_sectors + META_SECTORS"),
+        (gpt, "const TRAILER: usize = 1024 * 1024 / SECTOR"),
+        (gpt, "let total = sectors + META_SECTORS + TRAILER"),
+    )
+    for source, needle in required:
+        if needle not in source:
+            raise AssertionError(f"missing geometry contract: {needle}")
 
 
 class DispatchTest(unittest.TestCase):
@@ -61,6 +81,43 @@ esac
                     run = subprocess.run(["sh", "-c", script], cwd=root, env=env, text=True, capture_output=True)
                     self.assertEqual(run.returncode, 42 if command else 1, run.stdout + run.stderr)
                     self.assertEqual(trace.read_text().strip() if trace.exists() else None, command)
+
+    def test_product_storage_matches_supported_recipe(self):
+        justfile = (ROOT / "justfile").read_text(encoding="utf-8")
+        headless_recipe = justfile[justfile.index("build-user-server-headless:"):]
+        headless_recipe = headless_recipe[:headless_recipe.index("\n# 同源独立产物")]
+        image_product = justfile[justfile.index("image-product product:"):]
+        image_product = image_product[:image_product.index("\n# v4 刀3")]
+        self.assertIn("--split 32", headless_recipe)
+        self.assertIn('--size-mib "$SIZE"', image_product)
+        self.assertIn("desktop)\n        mv", image_product)
+        self.assertIn("just image", image_product)
+        seen = set()
+        for path in sorted((ROOT / "products").glob("*/product.toml")):
+            form, storage = _product_storage(path)
+            seen.add(form)
+            self.assertEqual(storage["rootfs_split_mib"], 32, path)
+            if form == "desktop":
+                # 当前 desktop route delegates to `just image`, whose MBR
+                # recipe is intentionally fixed at 96MiB.
+                self.assertEqual(storage["image_size_mib"], 96, path)
+            elif form == "server-headless":
+                self.assertIn('--size-mib "$SIZE"', image_product)
+            else:
+                self.assertIn(form, {"phone", "tablet", "watch"})
+        self.assertEqual(seen, {"server-headless", "desktop", "phone"})
+
+    def test_image_geometry_source_contract(self):
+        py = (ROOT / "tools/mkimage.py").read_text(encoding="utf-8")
+        rust = (ROOT / "tools/mkimage/src/lib.rs").read_text(encoding="utf-8")
+        gpt = (ROOT / "tools/mkimage/src/gpt.rs").read_text(encoding="utf-8")
+        _assert_geometry_sources(py, rust, gpt)
+        with self.assertRaises(AssertionError):
+            _assert_geometry_sources(py.replace("META_SECTORS =", "REMOVED"), rust, gpt)
+        with self.assertRaises(AssertionError):
+            _assert_geometry_sources(py, rust.replace("pub const META_SECTORS", "REMOVED"), gpt)
+        with self.assertRaises(AssertionError):
+            _assert_geometry_sources(py, rust, gpt.replace("const TRAILER:", "REMOVED"))
 
     def test_registered_headless_publishes_packed_kernel_measurement(self):
         product = "qemu-virt-headless"
