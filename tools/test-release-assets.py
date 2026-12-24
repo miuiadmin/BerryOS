@@ -267,6 +267,43 @@ class EditionTest(unittest.TestCase):
 
 
 class LocalEditionTest(unittest.TestCase):
+    def _diagnostic_fixture(self, path, machine=0x8664):
+        from mkfat import build_volume_puts
+        efi = bytearray(158)
+        efi[:2] = b'MZ'
+        efi[60:64] = (64).to_bytes(4, 'little')
+        efi[64:68] = b'PE\0\0'
+        efi[68:70] = machine.to_bytes(2, 'little')
+        efi[84:86] = (70).to_bytes(2, 'little')
+        efi[88:90] = b'\x0b\x02'
+        efi[156:158] = (10).to_bytes(2, 'little')
+        volume, _ = build_volume_puts([
+            (b'/EFI/BOOT/BOOTX64.EFI', bytes(efi)),
+            (b'/VOLPROOF.TXT', b'BerryOS x86 EFI volume v1\n'),
+        ], vol_sectors=32)
+        path.write_bytes(volume)
+        return bytes(efi)
+
+    def test_diagnostic_fat_volume_and_efi_structure(self):
+        from image_arch import efi_machine
+        from local_editions import inspect, export_identity
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'berryos-0.2.1-beta.10-diagnostics-x86_64.img'
+            efi = self._diagnostic_fixture(path)
+            files = inspect(path, 'diagnostic', '0.2.1-beta.10')
+            self.assertEqual(files['/VOLPROOF.TXT'], b'BerryOS x86 EFI volume v1\n')
+            efi_machine(files['/EFI/BOOT/BOOTX64.EFI'], 0x8664, '/EFI/BOOT/BOOTX64.EFI')
+            self.assertEqual(export_identity(path, '0.2.1-beta.10'),
+                             ('berryos-0.2.1-beta.10-diagnostics-x86_64', 'x86_64'))
+            bad = bytearray(path.read_bytes())
+            bad[510:512] = b'\0\0'
+            path.write_bytes(bad)
+            with self.assertRaises(Exception):
+                inspect(path, 'diagnostic', '0.2.1-beta.10')
+            self._diagnostic_fixture(path, machine=0xAA64)
+            with self.assertRaises(Exception):
+                inspect(path, 'diagnostic', '0.2.1-beta.10')
+
     def test_architecture_and_version_are_from_download(self):
         from imgledger import LedgerError
         from local_editions import export_identity, image_name
