@@ -25,10 +25,23 @@ mkimage 造盘时在镜像同目录落一份账本（`manifest.txt` 或 `--manif
 用法：
   python3 tools/imgledger.py verify <镜像> <账本> [--entry /路径]...   # 退出 0 全符；1 不符；2 用法错
   --entry 缺省 = mkimage 四件套；--entry 须是 8.3 短名可表达的 ASCII 路径。
-  本件是库模块、不带独立自检入口：对账逻辑的坏样本夹具在 gate20-run.py 与
-  image-fresh.sh 各自的自检里（两件都接在 justfile 的 test-host 面或其配方
-  上）——生产盘形（96MiB、total32 路径、多簇簇链）、FAT12 盘形、截尾、簇链
-  成环与越界、total16 与 total32 互换、分区类型错、卷签名缺各有坏样本。
+  python3 tools/imgledger.py --selftest                              # 账本文法严格解析自检（接 just test-host）
+
+账本文法 = mkimage v1 逐字节冻结（tools/mkimage build_manifest，Rust/Python
+同构）：头 `berryos-manifest v1 format_frozen=2026-11-10 entries=NN`、N 条
+`item path=<24 左对齐> sha256=<64 小写 hex> size=<12 零垫> rollback_index=
+<20 零垫，v1 恒 0> platform_revision=<10 零垫，≤u32>`、尾 `key_hash=none|<64hex>`；
+ASCII、LF、末行有换行、无空行、N 与条目数相等、路径去右补空后非空且唯一。
+额外合法条目（source-instance 两件、/KERNEL.SIG、/TRUSTPK）允许——条目白名单
+是对账面的事，不是文法的事。对账前先整份解析：坏文法（含 entries 计数不符、
+重复 path、非 64hex sha、CR、缺末换行）一律 fail closed，不再按行扫首个 sha256
+（旧行为：重复 path 时首条胜出、计数与列宽无人核）。`manifest_sha256` 保留
+行级读法，只服务 berry_assemble 的单条 packed 行摘要，不是对账入口。
+
+镜像读不出对账的坏样本夹具在 gate20-run.py 与 image-fresh.sh 各自的自检里
+（两件都接在 justfile 的 test-host 面或其配方上）——生产盘形（96MiB、total32
+路径、多簇簇链）、FAT12 盘形、截尾、簇链成环与越界、total16 与 total32 互换、
+分区类型错、卷签名缺各有坏样本。
 """
 from __future__ import annotations
 
@@ -285,12 +298,16 @@ def image_mismatches(image: Path, text: str, entries) -> list[str]:
     （空 = 账本确实描述这份镜像）。读不出内容也算不符（fail closed）。"""
     entries = tuple(entries)
     try:
+        ledger = parse_manifest(text)
+    except LedgerError as e:
+        return [f"账本读不出：{e}"]
+    try:
         files = fat_files(image, entries)
     except (LedgerError, OSError) as e:
         return [f"镜像内容读不出：{e}"]
     bad = []
     for entry in entries:
-        want = manifest_sha256(text, entry)
+        want = ledger.get(entry)
         have = hashlib.sha256(files[entry]).hexdigest()
         if want is None:
             bad.append(f"{entry}: manifest 无条目")
@@ -299,11 +316,150 @@ def image_mismatches(image: Path, text: str, entries) -> list[str]:
     return bad
 
 
+MANIFEST_FROZEN = "2026-11-10"
+_HEADER_RE = re.compile(r"berryos-manifest v1 format_frozen=" + MANIFEST_FROZEN + r" entries=([0-9]{2})")
+_ITEM_RE = re.compile(r"item path=(.{24}) sha256=([0-9a-f]{64}) size=([0-9]{12}) "
+                      r"rollback_index=([0-9]{20}) platform_revision=([0-9]{10})")
+_TAIL_RE = re.compile(r"key_hash=(none|[0-9a-f]{64})")
+PR_MAX = 2**32 - 1
+
+
+def parse_manifest(text: str) -> dict[str, str]:
+    """mkimage v1 冻结文法严格解析 → {路径: sha256}；任一结构性违例抛 LedgerError。
+
+    文法（tools/mkimage build_manifest 逐字节冻结，Rust/Python 同构）：
+      header  `berryos-manifest v1 format_frozen=2026-11-10 entries=NN`（NN 两位零垫）
+      item×N  `item path=<24 左对齐右补空> sha256=<64 小写 hex> size=<12 零垫>
+               rollback_index=<20 零垫，v1 恒 0> platform_revision=<10 零垫，≤u32>`
+      tail    `key_hash=none|<64 小写 hex>`
+    ASCII、LF 行尾、末行有换行、无空行；N 与条目数相等；路径去右补空后非空、
+    不含空白且唯一。额外合法条目（source-instance、签名件）允许——条目白名单是
+    对账面的事，不是文法的事。
+    """
+    try:
+        text.encode("ascii")
+    except UnicodeEncodeError as e:
+        raise LedgerError(f"账本须 ASCII（{e}）") from None
+    if "\r" in text:
+        raise LedgerError("账本须 LF 行尾（含 CR）")
+    if not text or not text.endswith("\n"):
+        raise LedgerError("账本末行须有换行（或账本为空）")
+    lines = text[:-1].split("\n")
+    if any(line == "" for line in lines):
+        raise LedgerError("账本含空行")
+    head = _HEADER_RE.fullmatch(lines[0])
+    if head is None:
+        raise LedgerError(f"账本头不符 v1 冻结文法：{lines[0][:60]!r}")
+    count = int(head.group(1))
+    if len(lines) != count + 2:
+        raise LedgerError(f"账本 entries={count:02d} 与条目数 {max(len(lines) - 2, 0)} 不符")
+    ledger: dict[str, str] = {}
+    for line in lines[1:1 + count]:
+        item = _ITEM_RE.fullmatch(line)
+        if item is None:
+            raise LedgerError(f"条目行不符 v1 五键文法：{line[:60]!r}")
+        path, sha, _size, rollback, revision = item.groups()
+        path = path.rstrip(" ")
+        if not path or any(ch.isspace() for ch in path):
+            raise LedgerError(f"条目 path 非法：{path!r}")
+        if path in ledger:
+            raise LedgerError(f"条目 path 重复：{path}")
+        if rollback.strip("0"):
+            raise LedgerError(f"条目 {path} rollback_index={rollback} 非 v1 恒 0")
+        if int(revision) > PR_MAX:
+            raise LedgerError(f"条目 {path} platform_revision={revision} 越 u32 域")
+        ledger[path] = sha
+    if _TAIL_RE.fullmatch(lines[-1]) is None:
+        raise LedgerError(f"账本尾行不符 key_hash=none|<64hex>：{lines[-1][:60]!r}")
+    return ledger
+
+
+def selftest() -> int:
+    """账本文法严格解析的变异矩阵：每条坏样本恰判一条文法错，合法变体全过。"""
+    import hashlib
+    from pathlib import Path as _P
+    import tempfile
+
+    def line(entry: str, sha: str, size: int = 6, rollback: int = 0, pr: int = 1) -> str:
+        return (f"item path={entry:<24} sha256={sha} size={size:012} "
+                f"rollback_index={rollback:020} platform_revision={pr:010}\n")
+
+    sha_a, sha_b = "a" * 64, "0" * 64
+    head = lambda n: f"berryos-manifest v1 format_frozen={MANIFEST_FROZEN} entries={n:02d}\n"  # noqa: E731
+    good = head(2) + line("/KERNEL.ELF", sha_a) + line("/INITRD.BIN", sha_b) + "key_hash=none\n"
+    legs = 0
+
+    def ok(cond: bool, label: str) -> None:
+        nonlocal legs
+        legs += 1
+        if not cond:
+            print(f"imgledger: selftest FAIL: {label}")
+            raise SystemExit(1)
+
+    def rejected(text: str, needle: str, label: str) -> None:
+        try:
+            parse_manifest(text)
+        except LedgerError as e:
+            ok(needle in str(e), f"{label}（拒因 {e}）")
+            return
+        ok(False, f"{label}：坏账本未被拒")
+
+    ok(parse_manifest(good) == {"/KERNEL.ELF": sha_a, "/INITRD.BIN": sha_b}, "正例：两条目 v1")
+    signed = good.replace("key_hash=none", "key_hash=" + "f" * 64)
+    ok(parse_manifest(signed) == {"/KERNEL.ELF": sha_a, "/INITRD.BIN": sha_b}, "正例：签名 key_hash")
+    extras = head(4) + "".join(line(e, sha_a) for e in
+                               ("/EFI/BOOT/BOOTAA64.EFI", "/KERNEL.SIG", "/TRUSTPK", "/SOURCE/IDX.BIN")) + "key_hash=none\n"
+    ok(len(parse_manifest(extras)) == 4, "正例：source-instance/签名额外条目允许")
+    ok(parse_manifest(head(1) + line("/X.Y", sha_a, pr=PR_MAX) + "key_hash=none\n") == {"/X.Y": sha_a},
+       "正例：platform_revision 取 u32 上界")
+    rejected("", "末行", "空账本")
+    rejected("berryos-manifest v2 format_frozen=2026-11-10 entries=02\n", "头", "版本号漂移")
+    rejected(good.replace("format_frozen=2026-11-10", "format_frozen=2026-12-01"), "头", "冻结日期漂移")
+    rejected(good.replace("entries=02", "entries=2 "), "头", "计数非两位零垫")
+    rejected(good.replace("entries=02", "entries=03"), "不符", "entries 计数多于条目")
+    rejected(good.replace("entries=02", "entries=01"), "不符", "entries 计数少于条目")
+    rejected(head(2) + line("/KERNEL.ELF", sha_a) + line("/KERNEL.ELF", sha_b) + "key_hash=none\n",
+             "重复", "重复 path")
+    rejected(good.replace(sha_a, sha_a[:63]), "五键文法", "sha 63 位")
+    rejected(good.replace(sha_a, sha_a.upper()), "五键文法", "sha 大写")
+    rejected(good.replace(sha_a, "g" * 64), "五键文法", "sha 非 hex")
+    rejected(good.replace(" size=000000000006", ""), "五键文法", "缺 size 列")
+    rejected(good.replace(" size=000000000006 rollback_index=", " rollback_index=00000000000000000000 size="),
+             "五键文法", "列序颠倒")
+    rejected(good.replace("size=000000000006", "size=6"), "五键文法", "size 非 12 位零垫")
+    rejected(good.replace("platform_revision=0000000001", "platform_revision=4294967296"), "u32",
+             "platform_revision 越 u32")
+    rejected(head(2) + line("/KERNEL.ELF", sha_a, rollback=1) + line("/INITRD.BIN", sha_b) + "key_hash=none\n",
+             "恒 0", "rollback_index 非零")
+    rejected(good.replace("path=/KERNEL.ELF" + " " * 13, "path=" + " " * 24), "path 非法", "path 全空格")
+    rejected(good.replace("path=/KERNEL.ELF", "path=/KERNEL.E F"), "path 非法", "path 含空白")
+    rejected(good.replace("\n", "\r\n"), "CR", "CRLF 行尾")
+    rejected(good[:-1], "末行", "缺末换行")
+    rejected(good.replace("\n", "\n\n"), "空行", "含空行")
+    rejected(good.replace("key_hash=none", "key_hash=abc"), "尾行", "key_hash 非 64hex")
+    rejected(good.replace("key_hash=none\n", "key_hash=none\nextra=1\n"), "不符", "尾行后多出未知行")
+    rejected(head(2) + "item path=/KERNEL.ELF sha256=" + sha_a + "\n" + line("/INITRD.BIN", sha_b)
+             + "key_hash=none\n", "五键文法", "条目列缺失")
+    # 行级 API 仍只读单条 item（berry_assemble packed 行摘要消费面），不是对账入口。
+    ok(manifest_sha256(line("/KERNEL.ELF", sha_a), "/KERNEL.ELF") == sha_a, "行级 manifest_sha256 兼容单条")
+    # 对账入口先整份解析：坏文法 fail closed，且不触碰镜像。
+    with tempfile.TemporaryDirectory() as td:
+        absent = _P(td) / "absent.img"
+        bad = image_mismatches(absent, good.replace("entries=02", "entries=03"), BOOT_ENTRIES)
+        ok(len(bad) == 1 and bad[0].startswith("账本读不出"), "image_mismatches：坏文法先拒，不读盘")
+        bad = image_mismatches(absent, good, BOOT_ENTRIES)
+        ok(len(bad) == 1 and bad[0].startswith("镜像内容读不出"), "image_mismatches：文法好、盘缺仍按读盘拒")
+    print(f"imgledger: selftest ok（{legs} 腿：文法正例/签名/额外条目 + 坏样本逐拒 + 对账入口接线）")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     entries: list[str] = []
     positional: list[str] = []
     it = iter(args)
+    if args == ["--selftest"]:
+        return selftest()
     for a in it:
         if a == "--entry":
             try:

@@ -3044,11 +3044,21 @@ def run_self_test() -> int:
                     "略过即镜像里的旧件记到账本的新件名下")
             other.unlink()
         build(src, probe)
+        # 缺条目样本须保持文法合法（计数同步 03），才落到「无条目」判据；
+        # 文法坏（计数不符）的账本由 imgledger 严格解析先拒，见下一腿。
         no_hello = "".join(l for l in mf_text(src).splitlines(keepends=True)
-                           if "path=/HELLO.TXT" not in l)
+                           if "path=/HELLO.TXT" not in l).replace("entries=04", "entries=03")
         bad = image_mismatches(probe, no_hello, src)
         _expect(len(bad) == 1 and bad[0].startswith("/HELLO.TXT:") and "无条目" in bad[0],
                 "镜像内容对账负例：账本缺条目须判不符——缺条目当略过即账本没记的件照样背书")
+        kern = src["/KERNEL.ELF"]
+        for label, broken in (("计数不符", mf_text(src).replace("entries=04", "entries=05")),
+                              ("重复 path", mf_text(src) + mf_line("/KERNEL.ELF", kern)),
+                              ("sha 非 64hex", mf_text(src).replace(_sha256(kern)[:60], _sha256(kern)[:59], 1))):
+            bad = image_mismatches(probe, broken, src)
+            _expect(len(bad) == 1 and bad[0].startswith("账本读不出"),
+                    f"镜像内容对账负例：账本文法坏（{label}）须整份先拒——"
+                    "按行扫首个 sha256 会让重复/计数错位的账本照样背书")
         probe.write_bytes(b"not-a-fat-image " * 512)
         bad = image_mismatches(probe, mf_text(src), src)
         _expect(len(bad) == 1 and bad[0].startswith("镜像内容读不出"),
