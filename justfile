@@ -2465,6 +2465,9 @@ test-host: check-contributor-links
     # 假绿或假红无人咬合（旧 slope_ok 硬界即实例）。零 QEMU 秒级。改
     # gate20-run.py 的 decompose/judge 判据面必跑。
     python3 tools/gate20-run.py --self-test
+    # imgledger 账本文法严格解析（mkimage v1 冻结：头/计数/五键/唯一 path/64hex/尾 key_hash）
+    # ——坏文法 fail closed；改 imgledger.py 或 mkimage build_manifest 必跑。
+    python3 tools/imgledger.py --selftest
     # W1 接线（*.sh 件清尾·ADR #84 立法门）：bcts-run 门禁自检——BCTS v0
     # runner 的工件 schema/拒面/两态清单对拍 8 腿（零 QEMU）。此前两轮
     # 扫描只扫 *.py，bcts-run.sh --selftest 自称 8/8 绿但从未接线：
