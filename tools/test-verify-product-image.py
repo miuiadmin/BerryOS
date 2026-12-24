@@ -175,7 +175,7 @@ class VerifyProductImageTest(unittest.TestCase):
 
     def test_recipe_wiring(self):
         justfile = (ROOT / "justfile").read_text(encoding="utf-8")
-        pack = justfile[justfile.index("pack_mbr_product() {"):justfile.index("\n    case \"$ROUTE\" in")]
+        pack = justfile[justfile.index("pack_mbr_product() {"):justfile.index("\n    case \"$ARCH:$ROUTE\" in")]
         verify_at = pack.index('tools/imgledger.py verify "$img"')
         sources_at = pack.index("tools/verify-product-image.py sources")
         finalize_at = pack.index("--finalize-packed-plan")

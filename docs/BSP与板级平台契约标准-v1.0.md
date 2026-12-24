@@ -110,6 +110,7 @@ BerryOS 内核与板级引导适配层统一支持以下三类标准入口，按
 - **嵌入式、手机、平板、手表等 ARM64 平台**：**默认且唯一要求 FDT（DTB）**，明确不要求厂商固件提供 ACPI 表，不在手机与穿戴设备上人为维护 ACPI DSDT 转换层。
 - **服务器 ARM64 SBSA 与 `x86_64` UEFI 平台**：允许以 ACPI 作为主硬件枚举源。`BerryHandoff` 结构体遵循尾部 add-only 演进规则，在需要启用 ACPI 的协议版本中于结构尾追加可选字段 `acpi_rsdp_pa: u64`（缺席时恒填 `0`，双侧偏移表断言同步升级 `HANDOFF_VERSION`）。内核对 ACPI 表的处理遵循与 DTB 相同的只读保留与能力交付原则，由用户态 ACPI 解析与设备管理组件消费，不将完整 AML 解释器塞入微内核。
 - **双源共存仲裁**：若同一引导交接中 `fdt_paddr` 与 `acpi_rsdp_pa` 同时非零，必须依据平台类别择一作为设备枚举真源——ARM64 移动与嵌入式板固定以 FDT 为准，ARM64 SBSA 与 `x86_64` 服务器板固定以 ACPI 为准，严禁混用两套表导致设备重复认领或中断号冲突。
+- **板表执法**：`tools/board_check.py` 按 `[board].arch` 条件化——`x86_64` 板表省略 `entry_el`、`gic_version`、`psci_conduit` 与 `dtb_source`（无 AArch64 特权级、GIC/PSCI 与 DTB，不得伪填），`acpi_allowed` 必须为 `true`；`aarch64` 板表四字段必填。`tools/boards/x86-uefi-virt.toml` 是 `L1_ASSEMBLABLE` 的 plan-only 装配板，不代表启动 READY。
 
 ### 2.4 动态多段 DRAM 与 `/reserved-memory` 规范
 

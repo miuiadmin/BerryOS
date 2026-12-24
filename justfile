@@ -3437,10 +3437,12 @@ image-product product:
     #                   不覆盖裸 just image 独占的 out/berryos.img）
     #   watch → MBR 镜像实产（rootfs-watch.cpio + plan size，几何门 size+16MiB）
     #   phone / tablet → 仅 resolved-plan（无 rootfs 变体，不生成 .img）
+    #   x86_64/server-headless → 仅 resolved-plan（x86 rootfs/EFI 闭包未齐）
     FORM=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["product"]["form"])' "$plan_dir/resolved-plan.json")
+    ARCH=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["platform"]["arch"])' "$plan_dir/resolved-plan.json")
     SIZE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["storage"]["image_size_mib"])' "$plan_dir/resolved-plan.json")
     ROUTE=$(PYTHONPATH=tools python3 -c 'import sys; from berry_assemble import normalize_form; print(normalize_form(sys.argv[1]))' "$FORM")
-    echo "image-product: form=$FORM size=${SIZE}MiB"
+    echo "image-product: arch=$ARCH form=$FORM size=${SIZE}MiB"
     # MBR 产品镜像实产（server-headless / desktop / watch 共用）：rootfs 配方 → 产品
     # [platform.boot.params] 经 --emit 序列化并注入主档 → 四件套 mkimage →
     # 盘长几何门（legacy MBR = size + 16MiB keymeta 尾槽，与
@@ -3493,20 +3495,34 @@ image-product product:
       mv "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
       echo "image-product: out/products/$product/berryos-$product.img（${got}B = ${SIZE}MiB + 16MiB keymeta）"
     }
-    case "$ROUTE" in
-      server-headless)
-        pack_mbr_product build-user-server-headless rootfs-server-headless.cpio
-        ;;
-      watch)
-        pack_mbr_product build-user-watch rootfs-watch.cpio
-        ;;
-      desktop)
-        pack_mbr_product build-user rootfs.cpio
-        ;;
-      phone|tablet)
+    case "$ARCH:$ROUTE" in
+      x86_64:server-headless)
         cp "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
         {
           echo "schema=berry.image-product-route.v1"
+          echo "arch=$ARCH"
+          echo "form=$FORM"
+          echo "rootfs_variant=none"
+          echo "build_recipe=none"
+          echo "artifact_state=NOT_BUILT"
+          echo "support_level=PLAN_ONLY"
+        } > "$product_dir/static-route.txt"
+        echo "image-product: x86_64 server-headless plan only; no .img built"
+        ;;
+      aarch64:server-headless)
+        pack_mbr_product build-user-server-headless rootfs-server-headless.cpio
+        ;;
+      aarch64:watch)
+        pack_mbr_product build-user-watch rootfs-watch.cpio
+        ;;
+      aarch64:desktop)
+        pack_mbr_product build-user rootfs.cpio
+        ;;
+      *:phone|*:tablet)
+        cp "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
+        {
+          echo "schema=berry.image-product-route.v1"
+          echo "arch=$ARCH"
           echo "form=$FORM"
           echo "rootfs_variant=none"
           echo "build_recipe=none"
@@ -3515,7 +3531,7 @@ image-product product:
         echo "image-product: $ROUTE plan only; no .img built"
         ;;
       *)
-        echo "image-product: form=$FORM 实产链未接线（现役 server-headless / desktop / watch；phone/tablet 仅 plan-only）"
+        echo "image-product: arch=$ARCH form=$FORM 实产链未接线（现役 aarch64 server-headless / desktop / watch；x86_64 仅 plan-only）"
         exit 1
         ;;
     esac

@@ -33,8 +33,9 @@ pub const NAME_MAX: usize = 24;
 pub const VENDOR_MAX: usize = 16;
 
 /// 板表（Python `BOARDS` 镜像——数据文件目录 tools/boards/*.toml）。
-/// 十维 Wave 26：qcom-sdm660-r11s 入表（真机移植 Stage 0–3 主仓内四层隔离期）。
-const BOARDS: [&str; 2] = ["qemu-virt", "qcom-sdm660-r11s"];
+/// 十维 Wave 26：qcom-sdm660-r11s 入表（真机移植 Stage 0–3 主仓内四层隔离期）；
+/// x86-uefi-virt 仅为 plan-only 装配板，完整 ACPI/UEFI BSP 另刀。
+const BOARDS: [&str; 3] = ["qemu-virt", "qcom-sdm660-r11s", "x86-uefi-virt"];
 const CAPS_KEYS: [&str; 3] = ["console", "fs", "net"];
 const TOP_KEYS: [&str; 3] = ["platform", "product", "schema"];
 /// Python `PLATFORM_KEYS` 镜像（必填六键——`_check_platform_section` 在场

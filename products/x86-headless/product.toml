@@ -1,0 +1,40 @@
+# products/x86-headless/product.toml —— x86_64 无头产品计划（plan-only）
+# 仅完成三层声明与确定性 resolved-plan：不调用 x86 mini 预览盘、不产 .img。
+# x86 rootfs/BOOTX64.EFI/ROOTFS.CPI/mkimage 产品闭包、ACPI/UEFI handoff、
+# OVMF/VMware/VirtualBox 启动与窗口键盘证据归后续 BSP/产品实产 slice。
+
+schema = 1
+
+[product]
+name = "berryos-x86-headless"
+vendor = "berryos"
+board = "x86-uefi-virt"
+form = "server-headless"
+desktop_env = false
+
+[platform]
+arch = "x86_64"
+feature_level = "rich"
+build_type = "userdebug"
+sideload = false
+profile = "t6"
+tier_mode = "berry-tierface"
+
+[platform.boot]
+kernel = "KERNEL.ELF@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[platform.boot.params]
+sched_slice_hz = 64
+intent_default = "background"
+gui = false
+
+[platform.storage]
+image_size_mib = 96
+rootfs_split_mib = 32
+min_power_atomicity = "p0"
+
+[product.apps]
+preset = []
+
+[product.defaults]
+launcher = "bin/bsh"

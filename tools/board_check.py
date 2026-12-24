@@ -132,6 +132,11 @@ def _is_nonempty_str(v: Any) -> bool:
     return isinstance(v, str) and len(v.strip()) > 0
 
 
+def _is_x86(board: Any) -> bool:
+    """[board].arch == "x86_64" → BSP §2.1/§2.3 UEFI/ACPI 条件分支（其余按 aarch64）。"""
+    return isinstance(board, dict) and board.get("arch") == "x86_64"
+
+
 def _validate_blob_fields(obj: Any, where: str, errors: list[str]) -> None:
     if not isinstance(obj, dict):
         errors.append(f"{where} 须为表（dict）")
@@ -336,7 +341,13 @@ def validate_board_data(data: dict[str, Any], label: str = "<board>") -> list[st
             if not _is_nonempty_str(board.get(req_str)):
                 errors.append(f"[board].{req_str} 须为非空字符串")
         _check_enum(board, "arch", ARCH_VALUES, "board", errors)
-        _check_enum(board, "entry_el", ENTRY_EL_VALUES, "board", errors)
+        # BSP §2.1/§2.3 架构条件化：x86_64 UEFI 入口无 AArch64 特权级概念；
+        # aarch64 板必填 entry_el。
+        if _is_x86(board):
+            if "entry_el" in board:
+                errors.append("[board].entry_el：x86_64 无 AArch64 特权级概念，须省略（BSP §2.1 UEFI 入口）")
+        else:
+            _check_enum(board, "entry_el", ENTRY_EL_VALUES, "board", errors)
         _check_enum(board, "tier", TIER_VALUES, "board", errors)
         _check_enum(board, "support_level", SUPPORT_LEVEL_VALUES, "board", errors)
         smmu_enforced = board.get("smmu_enforced")
@@ -353,8 +364,14 @@ def validate_board_data(data: dict[str, Any], label: str = "<board>") -> list[st
     if isinstance(soc, dict):
         if not _is_nonempty_str(soc.get("family")):
             errors.append("[soc].family 须为非空字符串")
-        _check_enum(soc, "gic_version", GIC_VERSION_VALUES, "soc", errors)
-        _check_enum(soc, "psci_conduit", PSCI_CONDUIT_VALUES, "soc", errors)
+        if _is_x86(board):
+            # BSP §2.1/§2.3：x86_64 以 ACPI 为枚举源，无 GIC / PSCI，二者须省略而非伪填。
+            for arm_only in ("gic_version", "psci_conduit"):
+                if arm_only in soc:
+                    errors.append(f"[soc].{arm_only}：x86_64 无 GIC/PSCI，须省略（BSP §2.3 ACPI 为主枚举源）")
+        else:
+            _check_enum(soc, "gic_version", GIC_VERSION_VALUES, "soc", errors)
+            _check_enum(soc, "psci_conduit", PSCI_CONDUIT_VALUES, "soc", errors)
         if not isinstance(soc.get("dma_coherent"), bool):
             errors.append("[soc].dma_coherent 须为布尔值")
         if not _is_int(soc.get("cache_line_bytes")) or soc["cache_line_bytes"] <= 0:
@@ -367,12 +384,20 @@ def validate_board_data(data: dict[str, Any], label: str = "<board>") -> list[st
     if isinstance(bp, dict):
         _check_enum(bp, "kind", BOOT_KIND_VALUES, "boot_protocol", errors)
         _check_enum(bp, "fallback_kind", BOOT_KIND_VALUES, "boot_protocol", errors, required=False)
-        _check_enum(bp, "dtb_source", DTB_SOURCE_VALUES, "boot_protocol", errors)
+        if _is_x86(board):
+            # BSP §2.3：x86_64 UEFI 平台固定以 ACPI 为主硬件枚举源——不得声明 dtb_source，
+            # 且 acpi_allowed 必须为 true。
+            if "dtb_source" in bp:
+                errors.append("[boot_protocol].dtb_source：x86_64 以 ACPI 为主枚举源，须省略（BSP §2.3）")
+            if bp.get("acpi_allowed") is not True:
+                errors.append("[boot_protocol].acpi_allowed：x86_64 须为 true（BSP §2.3 ACPI 为主枚举源）")
+        else:
+            _check_enum(bp, "dtb_source", DTB_SOURCE_VALUES, "boot_protocol", errors)
+            if not isinstance(bp.get("acpi_allowed"), bool):
+                errors.append("[boot_protocol].acpi_allowed 须为布尔值")
         for req_str in ("entry_abi", "image_format"):
             if not _is_nonempty_str(bp.get(req_str)):
                 errors.append(f"[boot_protocol].{req_str} 须为非空字符串")
-        if not isinstance(bp.get("acpi_allowed"), bool):
-            errors.append("[boot_protocol].acpi_allowed 须为布尔值")
         ec = bp.get("early_console")
         if not isinstance(ec, dict):
             errors.append("[boot_protocol.early_console] 须为表")
@@ -480,6 +505,7 @@ def _check_lock_binding(board: dict[str, Any], lock: dict[str, Any], root: Path)
     pairs = [
         (f"inputs.board.{key}", locked[key], board[key])
         for key in ("id", "board_rev", "entry_el", "smmu_enforced")
+        if key in board  # entry_el 为 aarch64 专有（BSP §2.1），x86_64 板表省略
     ]
     pairs.extend((
         ("inputs.soc.id", lock["inputs"]["soc"]["id"], board["soc"]),
@@ -669,6 +695,34 @@ def _selftest() -> int:
     caps.update(max_cpu_capacity=0, has_display=False, primary_width_vp=0,
                 battery_energy_mwh=0, panel_max_hz=0, panel_free_range=False)
     leg("合法零值及历史 power_tier 单独使用", validate_board_data(mut) == [])
+
+    # ④b 架构条件化（BSP §2.1/§2.3）：aarch64 必填 ARM 专有字段；x86_64 须省略且 ACPI 为主
+    for sec, key in (("board", "entry_el"), ("soc", "gic_version"), ("soc", "psci_conduit"),
+                     ("boot_protocol", "dtb_source")):
+        mut = copy.deepcopy(base_data)
+        del mut[sec][key]
+        errs = validate_board_data(mut)
+        leg(f"aarch64 缺 [{sec}].{key} 拒",
+            any(f"[{sec}]" in e and key in e for e in errs), str(errs))
+    x86_data = tomllib.loads((DEFAULT_BOARDS_DIR / "x86-uefi-virt.toml").read_text(encoding="utf-8"))
+    leg("x86_64 真表正例（ACPI 为主、省略 ARM 专有字段）", validate_board_data(x86_data) == [])
+    x86_vectors = [
+        ("board", "entry_el", "el2", "entry_el"),
+        ("soc", "gic_version", "v2", "gic_version"),
+        ("soc", "psci_conduit", "hvc", "psci_conduit"),
+        ("boot_protocol", "dtb_source", "handoff", "dtb_source"),
+        ("boot_protocol", "acpi_allowed", False, "acpi_allowed"),
+    ]
+    for sec, key, bad_val, needle in x86_vectors:
+        mut = copy.deepcopy(x86_data)
+        mut[sec][key] = bad_val
+        errs = validate_board_data(mut)
+        leg(f"x86_64 [{sec}].{key}={bad_val!r} 拒", any(needle in e and "x86_64" in e for e in errs), str(errs))
+    mut = copy.deepcopy(x86_data)
+    mut["board"]["arch"] = "aarch64"  # 冒充 aarch64 的 x86 板表：ARM 专有字段必填即刻红
+    errs = validate_board_data(mut)
+    leg("x86 板表改 arch=aarch64 后缺 ARM 字段拒",
+        any("entry_el" in e for e in errs) and any("gic_version" in e for e in errs), str(errs))
 
     # ⑤ 枚举白名单拒面（7 枚全部覆盖）
     bad_enums = [
