@@ -23,7 +23,7 @@ MODEL = b'desktop: status installed=1 mask=0x00 refs=0 assets=3\n'
 ROUND = BASE + b'desktop: install ok\n' + MODEL
 DONE = b'desktop: uninstall ok\n'
 BUSY = b'desktop: uninstall refused st=6\n'
-SAMPLE = b'bootparams gui=off\n' + ROUND + DONE + ROUND + BUSY + DONE
+SAMPLE = b'bootparams gui=off\n' + ROUND + DONE + ROUND + BUSY + DONE + BASE
 
 # 新自检窗：只 install 一次；停机时仍保留模型资产，不是卸载。
 RT_STOPPED = MODEL
@@ -76,7 +76,8 @@ class DesktopBoundary(unittest.TestCase):
         self.assertIs(receipt['runtime_chain'], False)
         self.assertEqual(receipt['assets_semantics'], 'protocol-model-only')
         self.assertEqual(receipt['rollback'], 'deferred')
-        self.assertEqual((receipt['rounds'], receipt['uninstall_refused_st6']), (2, 1))
+        self.assertEqual(receipt['chain'], 'status0>install>status1>uninstall>status0>install>status1>busy6>uninstall>status0')
+        self.assertEqual(receipt['terminal_status'], 'installed=0 mask=0x00 refs=0 assets=0')
         reject_claims(json.dumps(receipt, ensure_ascii=False))
 
     def test_headless_evidence_is_required(self):
@@ -91,6 +92,15 @@ class DesktopBoundary(unittest.TestCase):
         for marker in (b'FBW ok', b'FBSERVE ok', b'LAUNCH ok', b'APPUI ok'):
             with self.subTest(marker=marker), self.assertRaises(ValueError):
                 VERIFY(SAMPLE + marker + b'\n', Path('synthetic.log'))
+        for bad in (SAMPLE.replace(b'desktop: install ok\n', b'', 1),
+                    SAMPLE.replace(ROUND + DONE + ROUND, ROUND + ROUND + DONE),
+                    SAMPLE.replace(BUSY, DONE, 1),
+                    SAMPLE.replace(b'desktop: status installed=0 mask=0x00 refs=0 assets=0\n',
+                                  b'desktop: status installed=0 mask=0x0f refs=1 assets=3\n', 1),
+                    SAMPLE + b'desktop: uninstall ok\n'):
+            with self.subTest(data=bad), self.assertRaises(ValueError):
+                VERIFY(bad, Path('synthetic.log'))
+
 
     def test_projection_not_runtime(self):
         def names(variant):

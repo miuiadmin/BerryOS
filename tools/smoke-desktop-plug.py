@@ -71,26 +71,26 @@ def boot(kernel, rootfs, log, timeout):
 
 
 def verify(data, log):
-    # ① 无头基线（内核读到键 → status 四零 + GUI 链零标记）。svcmgr 的
-    # `eco: gui off` 行只在帧缓存在席的靴形打（本 -kernel 无 GPU 形走
-    # `eco: fb absent` 同臂）——gui=off 的 svcmgr 侧证据 = 四槽全零。
     require(b'bootparams gui=off' in data, f'kernel did not read gui=false: {log}')
-    base = re.findall(rb'desktop: status installed=0 mask=0x00 refs=0 assets=0\n', data)
-    require(len(base) == 2, f'headless baseline status x2 expected: {log}')
-    # ② 两轮插拔。
-    installs = re.findall(rb'desktop: install ok\n', data)
-    require(len(installs) == 2, f'install ok x2 expected: {log}')
-    installed = re.findall(rb'desktop: status installed=1 mask=0x00 refs=0 assets=3\n', data)
-    require(len(installed) == 2, f'installed status x2 expected: {log}')
-    uninstalls = re.findall(rb'desktop: uninstall ok\n', data)
-    require(len(uninstalls) == 2, f'uninstall ok x2 expected: {log}')
-    # ③ 引用归零门：持引用+运行槽 → 拒收；归零 → 放行。
-    refused = re.findall(rb'desktop: uninstall refused st=6\n', data)
-    require(len(refused) == 1, f'zero-refs refusal expected exactly once: {log}')
-    # ④ 无头形态：GUI 链标记缺席。
+    lines = data.splitlines(keepends=True)
+    base = b'desktop: status installed=0 mask=0x00 refs=0 assets=0\n'
+    installed = b'desktop: status installed=1 mask=0x00 refs=0 assets=3\n'
+    install = b'desktop: install ok\n'
+    uninstall = b'desktop: uninstall ok\n'
+    refused = b'desktop: uninstall refused st=6\n'
+    expected = [base, install, installed, uninstall, base, install, installed, refused, uninstall, base]
+    require(lines.count(base) == 3, f'headless baseline status x3 expected: {log}')
+    require(lines == [line for line in lines if line not in (b'',)] and all(
+        line in (base, install, installed, uninstall, refused) or
+        not line.startswith(b'desktop:') for line in lines), f'unknown desktop receipt: {log}')
+    desktop_lines = [line for line in lines if line.startswith(b'desktop:')]
+    require(desktop_lines == expected, f'desktop receipt order/terminal mismatch: {log}')
+    require(desktop_lines.count(install) == 2 and desktop_lines.count(installed) == 2,
+            f'install/status rounds mismatch: {log}')
+    require(desktop_lines.count(uninstall) == 2 and desktop_lines.count(refused) == 1,
+            f'uninstall/refusal counts mismatch: {log}')
     for absent in (b'FBW ok', b'FBSERVE ok', b'LAUNCH ok', b'APPUI ok'):
         require(absent not in data, f'headless form must not spawn GUI chain ({absent!r}): {log}')
-
     return {
         'schema': 'berry.desktop-plug.v1',
         'commit': subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
@@ -98,7 +98,9 @@ def verify(data, log):
         'log': log.name,
         'sha256': hashlib.sha256(data).hexdigest(),
         'rounds': 2,
-        'baseline_status': 2,
+        'chain': 'status0>install>status1>uninstall>status0>install>status1>busy6>uninstall>status0',
+        'terminal_status': 'installed=0 mask=0x00 refs=0 assets=0',
+        'baseline_status': 3,
         'install_ok': 2,
         'uninstall_ok': 2,
         'uninstall_refused_st6': 1,
