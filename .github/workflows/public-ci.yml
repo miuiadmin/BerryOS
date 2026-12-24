@@ -372,6 +372,8 @@ jobs:
             out/logs/bsh-multiapp/
             out/logs/bsh-session/
             out/logs/bsh-sata/
+            out/logs/bsh-memory/
+            out/logs/bsh-condition/
 
   x86-headless-product:
     name: x86_64 · headless product disk + OVMF serial bsh>
@@ -418,8 +420,6 @@ jobs:
             out/products/x86-headless/
           retention-days: 14
           if-no-files-found: ignore
-            out/logs/bsh-memory/
-            out/logs/bsh-condition/
 
   supply-chain:
     name: Dependency policy

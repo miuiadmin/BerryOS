@@ -3521,8 +3521,15 @@ image-product product:
       rustc --edition=2021 --test --extern berry_loader="$audit/libberry_loader.rlib" \
           user/bins/bsh/check-x86.rs -o "$audit/check-x86-tests"
       "$audit/check-x86-tests"
-      flags=(-C linker=rust-lld -C relocation-model=static -C link-self-contained=no -L "native=$lib" -C "link-arg=-Map=$td/bsh.map")
-      CARGO_TARGET_DIR="$td" CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; echo "${flags[*]}") CARGO_PROFILE_RELEASE_LTO=thin \
+      # 配方壳是 POSIX sh（CI dash）：不用数组——逐 token 以 \x1f 拼 CARGO_ENCODED_RUSTFLAGS
+      # （与 tools/check-bsh-x86.sh 的 bash 数组同值；含空格路径亦逐 token 安全）。
+      us=$(printf '\037')   # 0x1F（八进制 037）——CARGO_ENCODED_RUSTFLAGS 分隔符
+      enc=""
+      for f in -C linker=rust-lld -C relocation-model=static -C link-self-contained=no \
+               -L "native=$lib" -C "link-arg=-Map=$td/bsh.map"; do
+        enc="${enc:+$enc$us}$f"
+      done
+      CARGO_TARGET_DIR="$td" CARGO_ENCODED_RUSTFLAGS="$enc" CARGO_PROFILE_RELEASE_LTO=thin \
           cargo build --bin bsh --release --locked --manifest-path user/bins/bsh/Cargo.toml --target "$t" \
           --features berry-libc/x86-guest-input
       bsh_elf="$td/$t/release/bsh"
