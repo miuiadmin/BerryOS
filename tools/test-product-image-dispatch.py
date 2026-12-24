@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -45,9 +46,13 @@ class DispatchTest(unittest.TestCase):
             # （历史 server → server-headless、历史 pc → desktop；仓内注册表
             # 清单已迁移正式值，别名只可能来自外部注入 plan——兼容面照读）。
             "server": "build build-boot", "server-headless": "build build-boot",
-            "pc": "image 128", "desktop": "image 128", "phone": None, "tablet": None,
-            "watch": "watch-plan",
+            "pc": "image 128", "desktop": "image 128",
+            "phone": None, "tablet": None, "watch": None,
+            "phablet": None,
         }
+        # plan-only 形态 → static-route.txt 的 (rootfs_variant, build_recipe)；
+        # 仅 watch 有现役 rootfs 变体，phone/tablet 固定 none。
+        plan_only = {"watch": ("watch", "build-user-watch"), "phone": ("none", "none"), "tablet": ("none", "none")}
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "tools").symlink_to(ROOT / "tools", target_is_directory=True)
@@ -71,9 +76,11 @@ esac
 ''')
             stub("just", 'printf "%s\\n" "$*" > "$TRACE"\nexit 42\n')
             trace = root / "trace"
+            published = root / "out/products/route-fixture"
             for form, command in expected.items():
                 with self.subTest(form=form):
                     trace.unlink(missing_ok=True)
+                    shutil.rmtree(published, ignore_errors=True)
                     env = os.environ | {
                         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
                         "FIXTURE_FORM": form, "FIXTURE_SIZE": "128" if form in {"pc", "desktop"} else "96",
@@ -81,14 +88,28 @@ esac
                         "PYTHONDONTWRITEBYTECODE": "1",
                     }
                     run = subprocess.run(["sh", "-c", script], cwd=root, env=env, text=True, capture_output=True)
-                    if form == "watch":
+                    if form in plan_only:
+                        variant, recipe = plan_only[form]
                         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-                        route = root / "out/products/route-fixture/static-route.txt"
-                        self.assertIn("artifact_state=NOT_BUILT", route.read_text())
-                        self.assertFalse(list((root / "out/products/route-fixture").glob("*.img")))
+                        self.assertEqual((published / "static-route.txt").read_text(),
+                                         "schema=berry.image-product-route.v1\n"
+                                         f"form={form}\n"
+                                         f"rootfs_variant={variant}\n"
+                                         f"build_recipe={recipe}\n"
+                                         "artifact_state=NOT_BUILT\n")
+                        self.assertTrue((published / "resolved-plan.json").is_file())
+                        self.assertFalse(list(published.glob("*.img")))
+                        self.assertFalse(trace.exists(), "plan-only routes must not invoke build recipes")
+                        self.assertEqual(list(published.glob(".plan.*")), [], "temporary plan dir must be cleaned")
+                        if form == "watch":
+                            self.assertIn("bin/bsh", (published / "watch-rootfs.list").read_text())
+                        else:
+                            self.assertFalse((published / "watch-rootfs.list").exists())
                     else:
                         self.assertEqual(run.returncode, 42 if command else 1, run.stdout + run.stderr)
                         self.assertEqual(trace.read_text().strip() if trace.exists() else None, command)
+                        if form == "phablet":
+                            self.assertFalse((published / "static-route.txt").exists())
 
     def test_product_storage_matches_supported_recipe(self):
         justfile = (ROOT / "justfile").read_text(encoding="utf-8")
@@ -99,6 +120,8 @@ esac
         self.assertIn("--split 32", headless_recipe)
         self.assertIn('--size-mib "$SIZE"', image_product)
         self.assertIn('just image "$SIZE"', image_product)
+        self.assertIn("watch|phone|tablet)", image_product)
+        self.assertIn("artifact_state=NOT_BUILT", image_product)
         seen = set()
         for path in sorted((ROOT / "products").glob("*/product.toml")):
             form, storage = _product_storage(path)
@@ -113,7 +136,7 @@ esac
                 self.assertIn('--size-mib "$SIZE"', image_product)
             else:
                 self.assertIn(form, {"phone", "tablet", "watch"})
-        self.assertEqual(seen, {"server-headless", "desktop", "phone", "watch"})
+        self.assertEqual(seen, {"server-headless", "desktop", "phone", "tablet", "watch"})
 
     def test_image_geometry_source_contract(self):
         py = (ROOT / "tools/mkimage.py").read_text(encoding="utf-8")
