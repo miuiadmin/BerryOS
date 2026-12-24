@@ -3,17 +3,17 @@
 
 证据腿定位（2026-12-24/25，方向 12）：`just image-product x86-headless` 产出的 GPT/FAT32 raw
 产品盘（/EFI/BOOT/BOOTX64.EFI + /KERNEL.ELF + /ROOTFS.CPI，ROOTFS.CPI = .berryver + bin/bsh
-+ 钉死清单 bin/xhello|xtrue|xcount）在 QEMU/OVMF（q35/TCG/256M，pflash 临时 VARS 副本，
++ 清单子 ELF bin/xhello|xtrue|xcount + etc/x86-exec.manifest）在 QEMU/OVMF（q35/TCG/256M，pflash 临时 VARS 副本，
 raw snapshot，USB 盘，-vga none，串口 stdio）冷启动一次：
 
-  READY 对话 → `xhello`（第二用户窗执行钉死子 ELF，输出 + `$?`=42）→ `run nosuch`
+  READY 对话 → `xhello`（第二用户窗执行清单登记的子 ELF，输出 + `$?`=42）→ `run nosuch`
   （未知名拒绝，127）→ 两条随机挑战 echo 回显 → `exit 7` → 新会话再出 `bsh> `
   （内核 bsh-session：exit 回到新 Shell，不杀控制台），外加 -d exec 执行轨迹钉板
   （复用 tools/smoke-bsh-input.py 的 boot/require_halt/dialogue/body/check_path 与
   tools/smoke-bsh-exec.py 的子窗归属判据）。
 
-只证明「该盘在指定仿真拓扑冷启动到串口 Shell、可交互、可执行钉死清单子 ELF 并拒绝未知名」；
-不改板表 support_level，不证明 Core 完整、通用装载器、持久化、网络、A/B、
+只证明「该盘在指定仿真拓扑冷启动到串口 Shell、可交互、可执行清单登记的子 ELF 并拒绝未知名」；
+不改板表 support_level，不证明 Core 完整、文件系统意义上的通用装载器、持久化、网络、A/B、
 VMware/VirtualBox 前台或实机。
 
 用法：
@@ -216,16 +216,30 @@ def static_checks(image: Path, manifest: Path, plan: Path) -> dict:
     return doc
 
 
-def archive_children(image: Path) -> dict:
-    """从盘内 ROOTFS.CPI 自算钉死清单子 ELF 摘要（单源 = 盘本身）。"""
+MANIFEST = runpy.run_path(str(TOOLS / "x86-exec-manifest.py"))
+
+
+def archive_children(image: Path, maps: dict[str, Path]) -> dict:
+    """从盘内 ROOTFS.CPI 自算子 ELF 摘要，并把归档清单 etc/x86-exec.manifest 与
+    盘内字节、三份 lld 映射逐行对账（窗序 = 清单序 = 映射基址序；单源 = 盘本身）。"""
     archive = fat_files(image, ("/ROOTFS.CPI",))["/ROOTFS.CPI"]
-    entries = {name: data for name, _, data in _cpio_entries_typed(archive)}
-    want = {".berryver", "bin/bsh", *(f"bin/{n}" for n in CHILDREN)}
-    got = {n.decode("ascii") for n in entries}
-    if got != want:
-        raise ValueError(f"ROOTFS.CPI 条目集 {sorted(got)} ≠ {sorted(want)}")
-    return {"bsh": hashlib.sha256(entries[b"bin/bsh"]).hexdigest(),
-            **{n: hashlib.sha256(entries[f"bin/{n}".encode()]).hexdigest() for n in CHILDREN}}
+    entries = {name.decode("ascii"): data for name, _, data in _cpio_entries_typed(archive)}
+    want = {".berryver", "bin/bsh", *(f"bin/{n}" for n in CHILDREN), "etc/x86-exec.manifest"}
+    if set(entries) != want:
+        raise ValueError(f"ROOTFS.CPI 条目集 {sorted(entries)} ≠ {sorted(want)}")
+    rows = [line.split(" ") for line in entries["etc/x86-exec.manifest"].decode("ascii").splitlines()]
+    if [r[0] for r in rows] != list(CHILDREN):
+        raise ValueError(f"清单窗序 {[r[0] for r in rows]} ≠ {list(CHILDREN)}")
+    for name, hexes in ((r[0], r[1:]) for r in rows):
+        data = entries[f"bin/{name}"]
+        symbols = MANIFEST["symbol"]
+        rows_ = maps[name].read_text(encoding="utf-8").splitlines()
+        want_row = [str(len(data)), f"{symbols(rows_, '_start'):x}",
+                    *(f"{symbols(rows_, n):x}" for n, _ in MANIFEST["STUBS"])]
+        if hexes != want_row:
+            raise ValueError(f"清单行 {name} 与盘内字节/映射不符：{hexes} ≠ {want_row}")
+    return {"bsh": hashlib.sha256(entries["bin/bsh"]).hexdigest(),
+            **{n: hashlib.sha256(entries[f"bin/{n}"]).hexdigest() for n in CHILDREN}}
 
 
 def main(code: Path, variables: Path, image: Path, manifest: Path, plan: Path, out: Path,
@@ -241,7 +255,7 @@ def main(code: Path, variables: Path, image: Path, manifest: Path, plan: Path, o
     B = runpy.run_path(str(TOOLS / "smoke-bsh-input.py"))
     maps = dict(zip(CHILDREN, child_maps))
     symbols = merged_symbols(B, bsh_map, maps)
-    children = archive_children(image)
+    children = archive_children(image, maps)
     if children["bsh"] != sha256_file(bsh):
         raise ValueError("bin/bsh in ROOTFS.CPI ≠ bsh source ELF")
     commit = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True,

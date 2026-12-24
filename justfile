@@ -3438,7 +3438,7 @@ image-product product:
     #                   不覆盖裸 just image 独占的 out/berryos.img）
     #   watch → MBR 镜像实产（rootfs-watch.cpio + plan size，几何门 size+16MiB）
     #   phone / tablet → 仅 resolved-plan（无 rootfs 变体，不生成 .img）
-    #   x86_64/server-headless → GPT 三件产品盘（pack_gpt_x86_product，bsh> 串口 + 钉死清单外部命令）
+    #   x86_64/server-headless → GPT 三件产品盘（pack_gpt_x86_product，bsh> 串口 + 归档清单外部命令）
     FORM=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["product"]["form"])' "$plan_dir/resolved-plan.json")
     ARCH=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["platform"]["arch"])' "$plan_dir/resolved-plan.json")
     SIZE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["storage"]["image_size_mib"])' "$plan_dir/resolved-plan.json")
@@ -3499,8 +3499,9 @@ image-product product:
     # x86_64 产品盘实产（GPT/FAT32 raw，UEFI SimpleFileSystem 读 ESP——berrydump
     # x86_handoff 约定）：独立构建树 cargo-target/x86-headless（持久，供发布后复核
     # 以源件对账）→ bsh musl（x86-guest-input + x86-guest-spawn/exec，串口 COM1 可
-    # 交互并可 run 钉死清单子 ELF）+ check-x86 静态审计 → 三个子 ELF（互异基址）→
-    # 内核 bsh-session,bsh-exec（BERRY_X86_BSH_ELF/BERRY_X86_CHILD_ELFS 烘焙钉死）→ berrydump-x86
+    # 交互并可 run 清单子 ELF）+ check-x86 静态审计 → 三个子 ELF（互异基址）+ 归档
+    # 清单 etc/x86-exec.manifest → 内核 bsh-session,bsh-exec（只烘焙 bsh；子 ELF 元数据
+    # 全由归档清单在启动时登记）→ berrydump-x86
     # EFI（bsh-start）→ mkcpio 最小档（.berryver + bin/bsh——bsh_start::pinned 白名单，
     # 不注入 boot-params）→ Rust mkimage `--arch x86_64 --gpt` 三件 → 几何门
     # (size+17MiB：16MiB keymeta + 1MiB GPT 尾，与 tools/mkimage/src/gpt.rs 同源)
@@ -3542,10 +3543,10 @@ image-product product:
       bsh_elf="$td/$t/release/bsh"
       test -f "$bsh_elf" || { echo "image-product: x86 bsh 缺席 $bsh_elf"; exit 1; }
       "$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-exec
-      # 钉死清单子 ELF（xhello/xtrue/xcount）：各链互异镜像基址 8+8i MiB（6MiB 窗 +
-      # 2MiB 守卫），内核 bsh-exec 以 BERRY_X86_CHILD_ELFS 烘焙长度/入口/桩并要求
-      # 归档内字节与之恒等（结构性钉死，非通用装载器）。
-      children=""
+      # 外部命令子 ELF（xhello/xtrue/xcount）：各链互异镜像基址 8+8i MiB（6MiB 窗 +
+      # 2MiB 守卫）。内核 bsh-exec 不烘焙任何子 ELF 元数据——归档内
+      # etc/x86-exec.manifest（tools/x86-exec-manifest.py 自 lld -Map 生成）按窗序
+      # 列出 名字/长度/入口/三桩，内核 pinned() 据此建运行时注册表并与 bin/* 互为闭集。
       i=0
       for name in xhello xtrue xcount; do
         base=$((0x800000 + i * 0x800000))
@@ -3558,11 +3559,14 @@ image-product product:
         CARGO_TARGET_DIR="$td" CARGO_ENCODED_RUSTFLAGS="$cenc" \
             cargo build --bin "$name" --release --locked --manifest-path "user/bins/$name/Cargo.toml" \
             --target "$t" --features berry-libc/x86-guest-stdio
-        children="$children${children:+;}$td/$t/release/$name"
         i=$((i + 1))
       done
+      # 窗序 = 清单序 = 镜像基址序（8+8i MiB）：xhello、xtrue、xcount。
+      python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest" \
+          "xhello=$td/$t/release/xhello:$td/$t/release/xhello.map" \
+          "xtrue=$td/$t/release/xtrue:$td/$t/release/xtrue.map" \
+          "xcount=$td/$t/release/xcount:$td/$t/release/xcount.map"
       (cd arch/x86_64 && CARGO_TARGET_DIR="$td" BERRY_X86_BSH_ELF="$bsh_elf" BERRY_X86_BSH_MAP="$td/bsh.map" \
-          BERRY_X86_CHILD_ELFS="$children" \
           cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec)
       kernel="$td/x86_64-unknown-none/release/berry-x86"
       test -f "$kernel" || { echo "image-product: x86 内核缺席 $kernel"; exit 1; }
@@ -3571,7 +3575,8 @@ image-product product:
       efi="$td/x86_64-unknown-uefi/release/berrydump-x86.efi"
       test -f "$efi" || { echo "image-product: BOOTX64.EFI 源缺席 $efi"; exit 1; }
       python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
-          "bin/xhello=$td/$t/release/xhello" "bin/xtrue=$td/$t/release/xtrue" "bin/xcount=$td/$t/release/xcount"
+          "bin/xhello=$td/$t/release/xhello" "bin/xtrue=$td/$t/release/xtrue" "bin/xcount=$td/$t/release/xcount" \
+          "etc/x86-exec.manifest=$td/x86-exec.manifest"
       HOST=$(rustc -vV | sed -n 's/^host: //p')
       CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
           cargo build --release --manifest-path tools/mkimage/Cargo.toml \
@@ -3682,7 +3687,7 @@ verify-product-image product:
 # 串口 stdio）冷启动一次：READY 对话 → echo 随机挑战回显 → exit 7 退场尾 + 执行
 # 轨迹钉板；盘 sha256 前后恒等。回执 berry.x86-headless-product.v1 + console.log 落
 # out/products/x86-headless/evidence/。对话含 xhello 外部 ELF 执行（$?=42）与 run nosuch
-# 拒绝（127）。只证明仿真启动、串口 Shell 与钉死清单执行，不证明 Core 完整、通用
+# 拒绝（127）。只证明仿真启动、串口 Shell 与清单程序执行，不证明 Core 完整、通用
 # 装载器、持久化/网络、两家 VM 前台或实机。
 smoke-x86-headless-product ovmf_code ovmf_vars:
     #!/bin/sh

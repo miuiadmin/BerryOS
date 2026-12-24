@@ -85,9 +85,10 @@ if [[ $# == 4 ]]; then
         "$work/efi-window-test"
         build_kernel bsh-input input
     elif [[ $1 == --exec || $1 == --multiapp ]]; then
-        # Manifest children: each links at its own image base (8+8i MiB) so
-        # the window-swap run and the execution trace attribute programs.
-        children=()
+        # Archive-manifest children: each links at its own image base (8+8i MiB)
+        # so the window-swap run and the execution trace attribute programs. The
+        # kernel embeds no child metadata; the smokes write etc/x86-exec.manifest
+        # from these maps (tools/x86-exec-manifest.py) into the archive.
         for i in 0 1 2; do
             name=$(echo 'xhello xtrue xcount' | cut -d' ' -f$((i+1)))
             base=$(( 0x800000 + i * 0x800000 ))
@@ -96,9 +97,7 @@ if [[ $# == 4 ]]; then
                 cargo build --bin "$name" --release --locked --manifest-path "user/bins/$name/Cargo.toml" \
                 --target "$t" --features berry-libc/x86-guest-stdio
             cp "$CARGO_TARGET_DIR/$t/release/$name" "$work/$name.elf"
-            children+=("$work/$name.elf")
         done
-        BERRY_X86_CHILD_ELFS=$(IFS=';'; echo "${children[*]}") \
         BERRY_X86_BSH_ELF="$work/exec.elf" BERRY_X86_BSH_MAP="$work/exec.map" \
             build_kernel bsh-input,bsh-exec exec
     else

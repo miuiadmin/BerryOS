@@ -14,6 +14,7 @@ import tempfile
 import time
 
 S = runpy.run_path(str(Path(__file__).with_name('smoke-bsh-session.py')))
+MANIFEST = runpy.run_path(str(Path(__file__).with_name('x86-exec-manifest.py')))
 B, H, READ = S['B'], S['H'], S['READ']
 SCHEMA = 'berry.bsh-exec.v1'
 CHILD_OUT = b'xhello: external ELF executed\n'
@@ -173,10 +174,18 @@ def boot(code, variables, logs, elf, kernel, efi, bsh_map, child_map, extra_chil
     with tempfile.TemporaryDirectory(prefix='bx-', dir='/tmp') as tmp:
         work = Path(tmp)
         root, disk = work / 'root.cpi', work / 'exec.img'
-        # The kernel manifest pins every child, so the archive must carry them
-        # all; this smoke's dialogue still exercises only the primary one.
+        # The archive manifest lists every child (window order = image-base
+        # order), so the archive must carry them all; this smoke's dialogue
+        # still exercises only the primary one.
+        pairs = [f'xhello={child_elf}:{child_map}']
         puts = [f'bin/bsh={elf}', f'bin/xhello={child_elf}']
-        puts += [f'bin/{Path(c).stem}={c}' for c in extra_children]
+        for c in extra_children:
+            c = Path(c)
+            puts.append(f'bin/{c.stem}={c}')
+            pairs.append(f'{c.stem}={c}:{c.with_suffix(".map")}')
+        manifest = work / 'x86-exec.manifest'
+        manifest.write_text(MANIFEST['generate'](pairs), encoding='utf-8')
+        puts.append(f'etc/x86-exec.manifest={manifest}')
         subprocess.run([sys.executable, 'tools/mkcpio.py', root, *puts], check=True)
         subprocess.run([sys.executable, 'tools/mkfat.py', disk, '--size-mib', '4',
                         '--put', f'{efi}:/EFI/BOOT/BOOTX64.EFI', '--put', f'{kernel}:/KERNEL.ELF',

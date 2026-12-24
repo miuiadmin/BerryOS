@@ -163,8 +163,14 @@ esac
         self.assertIn("base=$((0x800000 + i * 0x800000))", x86_pack)
         self.assertIn('-C "link-arg=--image-base=$base"', x86_pack)
         self.assertIn('-C "link-arg=-Map=$td/$t/release/$name.map"', x86_pack)
-        self.assertIn('BERRY_X86_CHILD_ELFS="$children"', x86_pack)
+        # Archive manifest, not a baked list: the kernel embeds no child metadata.
+        self.assertNotIn("BERRY_X86_CHILD_ELFS", x86_pack)
+        self.assertIn('python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest"', x86_pack)
+        for name in ("xhello", "xtrue", "xcount"):
+            self.assertIn(f'"{name}=$td/$t/release/{name}:$td/$t/release/{name}.map"', x86_pack)
+        self.assertIn('"etc/x86-exec.manifest=$td/x86-exec.manifest"', x86_pack)
         self.assertIn('"bin/xhello=$td/$t/release/xhello" "bin/xtrue=$td/$t/release/xtrue" "bin/xcount=$td/$t/release/xcount"', x86_pack)
+        self.assertLess(x86_pack.index("x86-exec-manifest.py"), x86_pack.index("--features bsh-session,bsh-exec"))
         # -Map is outside cargo's fingerprint: the recipe must force a fresh link.
         self.assertIn("touch user/bins/bsh/src/main.rs", x86_pack)
         for forbidden in ("--emit", "boot-params", "INITRD", "BOOTAA64", "pack_mbr_product", "just image", "static-route"):
@@ -283,7 +289,8 @@ esac
         tools = root / "tools"
         tools.mkdir()
         for name in ("berry_assemble.py", "mkcpio.py", "mkapp.py", "imgledger.py",
-                     "verify-product-image.py", "boards", "abi.toml", "rootfs-manifest.toml"):
+                     "verify-product-image.py", "x86-exec-manifest.py", "boards", "abi.toml",
+                     "rootfs-manifest.toml"):
             (tools / name).symlink_to(ROOT / "tools" / name)
         # The kernel step runs `cd arch/x86_64 && cargo build` (cargo stubbed).
         (root / "arch/x86_64").mkdir(parents=True)
@@ -294,19 +301,33 @@ esac
             td / "x86_64-unknown-none/release/berry-x86": b"stub-kernel-x86",
             td / "x86_64-unknown-uefi/release/berrydump-x86.efi": b"stub-efi-x86",
         }
-        for name in ("xhello", "xtrue", "xcount"):
-            artifacts[td / f"x86_64-unknown-linux-musl/release/{name}"] = f"stub-{name}-x86".encode()
+        # Stand-in children: real ELF64 headers (the archive manifest tool checks
+        # e_entry against the map's _start) linked at 8+8i MiB, with stub addresses
+        # the tool also reads from the map.
+        import struct
+        maps = {}
+        for i, name in enumerate(("xhello", "xtrue", "xcount")):
+            entry = 0x800000 + i * 0x800000 + 0x1000
+            stubs = [entry + 0x100 + 0x10 * k for k in range(3)]
+            elf = bytearray(4096)
+            elf[:7] = b"\x7fELF\x02\x01\x01"
+            struct.pack_into("<H", elf, 18, 62)
+            struct.pack_into("<Q", elf, 24, entry)
+            artifacts[td / f"x86_64-unknown-linux-musl/release/{name}"] = bytes(elf)
+            rows = [f"{entry:x} 0 _start"] + [f"{a:x} 0 {n}" for a, n in zip(stubs, (
+                "__berry_x86_process_exit", "__berry_x86_channel_send", "__berry_x86_channel_recv"))]
+            maps[td / f"x86_64-unknown-linux-musl/release/{name}.map"] = "\n".join(rows) + "\n"
         for path, body in artifacts.items():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(body)
+        for path, text in maps.items():
+            path.write_text(text, encoding="utf-8")
         # The recipe touches each crate's source root to force a fresh link (-Map is
         # not fingerprinted) and later reads the children's link maps next to them.
         for name in ("bsh", "xhello", "xtrue", "xcount"):
             src = root / f"user/bins/{name}/src/main.rs"
             src.parent.mkdir(parents=True, exist_ok=True)
             src.write_text("", encoding="utf-8")
-            if name != "bsh":
-                (td / f"x86_64-unknown-linux-musl/release/{name}.map").write_text("", encoding="utf-8")
         bindir = root / "bin"
         bindir.mkdir()
         sysroot = root / "sysroot"
@@ -410,15 +431,22 @@ if os.environ.get("TAMPER_MANIFEST"):
         rootfs = args[args.index("--rootfs") + 1]
         self.assertTrue(rootfs.endswith("rootfs.cpio"))
         self.assertFalse((published / "static-route.txt").exists())
-        # ROOTFS.CPI = .berryver + bin/bsh + the three pinned children (kernel bsh-exec
-        # rejects the archive unless every baked child is present byte-for-byte).
+        # ROOTFS.CPI = .berryver + bin/bsh + the three manifest children + the archive
+        # manifest (kernel bsh-exec builds its window table from it; bin/* and the
+        # manifest must be a closed set).
         from mkapp import _cpio_entries_typed
         from imgledger import fat_files
         archive = fat_files(image, ("/ROOTFS.CPI",))["/ROOTFS.CPI"]
         entries = {name.decode(): data for name, _, data in _cpio_entries_typed(archive)}
-        self.assertEqual(set(entries), {".berryver", "bin/bsh", "bin/xhello", "bin/xtrue", "bin/xcount"})
-        self.assertEqual(entries["bin/xhello"], b"stub-xhello-x86")
+        self.assertEqual(set(entries), {".berryver", "bin/bsh", "bin/xhello", "bin/xtrue", "bin/xcount",
+                                        "etc/x86-exec.manifest"})
+        self.assertEqual(entries["bin/xhello"], artifacts[td / "x86_64-unknown-linux-musl/release/xhello"])
         self.assertEqual(entries["bin/bsh"], b"stub-bsh-x86")
+        rows = [line.split(" ") for line in entries["etc/x86-exec.manifest"].decode().splitlines()]
+        self.assertEqual([r[0] for r in rows], ["xhello", "xtrue", "xcount"])
+        # Window i sits at 8 + 8*i MiB; the stand-in entry is base + 0x1000.
+        self.assertEqual([int(r[2], 16) for r in rows], [0x801000, 0x1001000, 0x1801000])
+        self.assertEqual([int(r[1]) for r in rows], [4096, 4096, 4096])
         plan = json.loads((published / "resolved-plan.json").read_text(encoding="utf-8"))
         self.assertEqual(plan["platform"]["arch"], "x86_64")
         self.assertTrue(plan["kernel"]["measured"])

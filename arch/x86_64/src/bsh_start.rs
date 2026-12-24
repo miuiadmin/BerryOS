@@ -38,14 +38,15 @@ mod child {
 #[cfg(feature = "bsh-exec")]
 use child as xchild;
 #[cfg(feature = "bsh-exec")]
-/// One manifest entry: everything the kernel needs to pin and run a child in
-/// its own window. Generated at build time from BERRY_X86_CHILD_ELFS.
+/// One archive child: identity and window geometry, filled by `pinned()` from
+/// `etc/x86-exec.manifest`. The kernel embeds no child bytes and no child
+/// metadata; the archive is the single manifest (closed set with `bin/*`).
 pub(super) struct ChildSpec {
-    pub(super) path: &'static str,
-    pub(super) name: &'static [u8],
+    pub(super) name_len: usize,
+    pub(super) name: [u8; CHILD_NAME_MAX],
     /// NUL-terminated argv0 (berry_libc_boot parses NUL-separated strings).
-    pub(super) argv: &'static [u8],
-    pub(super) baked_len: usize,
+    pub(super) argv: [u8; CHILD_NAME_MAX + 1],
+    pub(super) len: usize,
     pub(super) entry: usize,
     pub(super) exit: usize,
     pub(super) send: usize,
@@ -62,7 +63,62 @@ pub(super) struct ChildSpec {
     pub(super) l2_n: usize,
 }
 #[cfg(feature = "bsh-exec")]
-include!(concat!(env!("OUT_DIR"), "/children.rs"));
+impl ChildSpec {
+    const EMPTY: ChildSpec = ChildSpec {
+        name_len: 0, name: [0; CHILD_NAME_MAX], argv: [0; CHILD_NAME_MAX + 1], len: 0,
+        entry: 0, exit: 0, send: 0, recv: 0, base: 0, end: 0, tls: 0, top: 0, stack: 0,
+        guard: 0, pt_off: 0, l2_n: 0,
+    };
+    /// Window i sits at 8 + 8*i MiB (6 MiB of user window plus a 2 MiB guard
+    /// gap), so every child links at a distinct image base and the execution
+    /// trace can attribute windows to programs.
+    fn window(index: usize) -> ChildSpec {
+        let base = (8 + 8 * index) << 20;
+        let end = base + SIZE;
+        let tls = end - 2 * PAGE;
+        let top = tls - PAGE;
+        ChildSpec {
+            base, end, tls, top,
+            stack: top - 64 * PAGE,
+            guard: top - 65 * PAGE,
+            pt_off: index * 3 * 512,
+            l2_n: 4 + 4 * index,
+            ..ChildSpec::EMPTY
+        }
+    }
+    fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+}
+#[cfg(feature = "bsh-exec")]
+pub(super) const CHILD_NAME_MAX: usize = 11;
+/// child_pt carries three page-table pages per window and the l2 run is laid
+/// out for three windows: the archive manifest may list at most this many.
+#[cfg(feature = "bsh-exec")]
+pub(super) const CHILD_CAP: usize = 3;
+#[cfg(feature = "bsh-exec")]
+const MANIFEST: &str = "etc/x86-exec.manifest";
+#[cfg(feature = "bsh-exec")]
+const MANIFEST_MAX: usize = 1024;
+#[cfg(feature = "bsh-exec")]
+static mut CHILD_SPECS: [ChildSpec; CHILD_CAP] = [ChildSpec::EMPTY; CHILD_CAP];
+#[cfg(feature = "bsh-exec")]
+static CHILD_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "bsh-exec")]
+static CHILD_FILES: [core::sync::atomic::AtomicPtr<u8>; CHILD_CAP] = [
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+];
+#[cfg(feature = "bsh-exec")]
+static CHILD_LENS: [AtomicUsize; CHILD_CAP] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+#[cfg(feature = "bsh-exec")]
+/// Written once by `pinned()` before the first user instruction (IRQs masked,
+/// single hart); read-only from then on, so the borrow carries no race.
+fn specs() -> &'static [ChildSpec] {
+    let all: &'static [ChildSpec; CHILD_CAP] = unsafe { &*core::ptr::addr_of!(CHILD_SPECS) };
+    &all[..CHILD_COUNT.load(Ordering::Acquire)]
+}
 #[cfg(feature = "bsh-exec")]
 /// The child the current spawn is running; only that window is mapped, so a
 /// stub-address hit can only be the current child.
@@ -150,7 +206,7 @@ pub(super) unsafe fn channel(nr: u64, handle: u64, rip: u64, tail: [usize; 4]) -
     {
         // Only the current child's window is mapped, so a stub-address hit
         // is unambiguous even though every child links its own stubs.
-        for spec in CHILD_SPECS.iter() {
+        for spec in specs() {
             if rip == spec.recv as u64 + 10 {
                 let stack = core::slice::from_raw_parts_mut(
                     spec.stack as *mut u8,
@@ -159,7 +215,7 @@ pub(super) unsafe fn channel(nr: u64, handle: u64, rip: u64, tail: [usize; 4]) -
                 return Some(CHILD_SESSION.receive_named(
                     handle,
                     tail,
-                    spec.argv,
+                    &spec.argv,
                     spec.stack,
                     stack,
                 ));
@@ -294,7 +350,7 @@ unsafe fn child_tls_init(file: &[u8], spec: &ChildSpec) -> Option<u64> {
 
 #[cfg(feature = "bsh-exec")]
 fn child_stack(page: &mut [u8; PAGE], spec: &ChildSpec) -> usize {
-    let name = spec.name;
+    let name = spec.name();
     let arg = spec.top - name.len() - 1;
     let frame = [1usize, arg, 0, 0, 0, 6, PAGE, 9, spec.entry, 0, 0];
     let sp = (arg - frame.len() * 8) & !15;
@@ -327,12 +383,13 @@ fn child_flags(image: &Image<'_>, spec: &ChildSpec, va: usize) -> u64 {
 /// the child's CPL3 mapping around the run; IRQs stay masked throughout.
 #[cfg(feature = "bsh-exec")]
 unsafe fn execute_child() -> Option<i64> {
-    let spec = &CHILD_SPECS[CURRENT.load(Ordering::Acquire)];
+    let index = CURRENT.load(Ordering::Acquire);
+    let spec = &specs()[index];
     // Single source of truth: the bytes pinned from the staged archive. The
-    // build-time manifest stays a length/address oracle only (pinned()).
+    // archive manifest stays a length/address oracle only (pinned()).
     let file = core::slice::from_raw_parts(
-        CHILD_FILES[CURRENT.load(Ordering::Acquire)].load(Ordering::Acquire),
-        CHILD_LENS[CURRENT.load(Ordering::Acquire)].load(Ordering::Acquire),
+        CHILD_FILES[index].load(Ordering::Acquire),
+        CHILD_LENS[index].load(Ordering::Acquire),
     );
     if file.is_empty() {
         return None;
@@ -585,9 +642,7 @@ pub(super) unsafe fn spawn(nr: u64, name: usize, rip: u64, len: usize) -> Option
     }
     let mut want = [0u8; 16];
     core::ptr::copy_nonoverlapping(name as *const u8, want.as_mut_ptr(), len);
-    let found = CHILD_SPECS
-        .iter()
-        .position(|spec| &want[..len] == spec.name);
+    let found = specs().iter().position(|spec| want[..len] == *spec.name());
     let Some(index) = found else {
         // Unknown name: reject without ever entering a child window.
         return Some(-2);
@@ -603,6 +658,12 @@ pub(super) unsafe fn spawn(nr: u64, name: usize, rip: u64, len: usize) -> Option
 fn pinned(archive: &[u8]) -> Option<&[u8]> {
     let mut image = None;
     let mut version = false;
+    #[cfg(feature = "bsh-exec")]
+    let mut bins: [Option<(&str, &[u8])>; CHILD_CAP] = [None; CHILD_CAP];
+    #[cfg(feature = "bsh-exec")]
+    let mut manifest: Option<&[u8]> = None;
+    #[cfg(feature = "bsh-exec")]
+    let mut extra = false;
     for entry in berry_loader::cpio_walk(archive) {
         let item = entry.ok()?;
         if item.mode & berry_loader::CPIO_MODE_TYPE_MASK != berry_loader::CPIO_MODE_REG {
@@ -618,46 +679,129 @@ fn pinned(archive: &[u8]) -> Option<&[u8]> {
             false
         };
         if !known {
-            #[cfg(feature = "bsh-exec")]
-            if let Some(index) =
-                CHILD_SPECS.iter().position(|spec| spec.path == item.name)
-            {
-                // Structural pin: exact baked manifest length plus the
-                // entry/stub checks at spawn time; the executed bytes come
-                // from this very archive slice.
-                if CHILD_FILES[index].load(Ordering::Acquire).is_null() {
-                    if item.data.len() != CHILD_SPECS[index].baked_len {
-                        return None;
-                    }
-                    CHILD_FILES[index]
-                        .store(item.data.as_ptr() as *mut u8, Ordering::Release);
-                    CHILD_LENS[index].store(item.data.len(), Ordering::Release);
-                } else if unsafe {
-                    core::slice::from_raw_parts(
-                        CHILD_FILES[index].load(Ordering::Acquire),
-                        CHILD_LENS[index].load(Ordering::Acquire),
-                    )
-                } != item.data
-                {
-                    return None;
-                }
-            } else {
-                #[cfg(not(feature = "bsh-exec"))]
-                {
-                    return None;
-                }
-            }
             #[cfg(not(feature = "bsh-exec"))]
             {
                 return None;
             }
+            #[cfg(feature = "bsh-exec")]
+            if item.name == MANIFEST && manifest.is_none() && item.data.len() <= MANIFEST_MAX {
+                manifest = Some(item.data);
+            } else {
+                // Closed set: every other regular file must be a `bin/<name>`
+                // program (bounded by the window table); names outside `bin/`
+                // never ride along.
+                let name = item.name.strip_prefix("bin/")?;
+                match bins.iter_mut().find(|slot| slot.is_none()) {
+                    Some(slot) => *slot = Some((name, item.data)),
+                    None => extra = true,
+                }
+            }
         }
     }
     #[cfg(feature = "bsh-exec")]
-    if (0..CHILD_COUNT).any(|i| CHILD_FILES[i].load(Ordering::Acquire).is_null()) {
-        return None;
+    {
+        let manifest = manifest?;
+        let (rows, count) = parse_manifest(manifest)?;
+        if count != bins.iter().filter(|s| s.is_some()).count() || extra {
+            return None;
+        }
+        for (index, row) in rows[..count].iter().enumerate() {
+            let (_, data) = *bins
+                .iter()
+                .flatten()
+                .find(|(name, _)| name.as_bytes() == row.name())?;
+            if data.len() != row.len {
+                return None;
+            }
+            let mut spec = ChildSpec::window(index);
+            let plan = Image::plan(data, spec.base as u64, spec.guard as u64).ok()?;
+            if plan.entry() != row.entry as u64
+                || ![row.exit, row.send, row.recv]
+                    .iter()
+                    .all(|&va| (spec.base..spec.base + row.len).contains(&va))
+            {
+                return None;
+            }
+            spec.name_len = row.name_len;
+            spec.name[..row.name_len].copy_from_slice(row.name());
+            spec.argv.copy_from_slice(&row.id);
+            spec.len = row.len;
+            spec.entry = row.entry;
+            spec.exit = row.exit;
+            spec.send = row.send;
+            spec.recv = row.recv;
+            unsafe { (*core::ptr::addr_of_mut!(CHILD_SPECS))[index] = spec };
+            CHILD_FILES[index].store(data.as_ptr() as *mut u8, Ordering::Release);
+            CHILD_LENS[index].store(data.len(), Ordering::Release);
+        }
+        CHILD_COUNT.store(count, Ordering::Release);
     }
     image
+}
+
+/// One `etc/x86-exec.manifest` row: `<name> <len> <entry> <exit> <send> <recv>`
+/// (decimal length, hex addresses without prefix). Addresses are per-child
+/// link results; the kernel only trusts them after the structural checks.
+#[cfg(feature = "bsh-exec")]
+struct ManifestRow {
+    /// NUL-terminated argv0 right after the name bytes.
+    id: [u8; CHILD_NAME_MAX + 1],
+    name_len: usize,
+    len: usize,
+    entry: usize,
+    exit: usize,
+    send: usize,
+    recv: usize,
+}
+
+#[cfg(feature = "bsh-exec")]
+impl ManifestRow {
+    fn name(&self) -> &[u8] {
+        &self.id[..self.name_len]
+    }
+}
+
+/// No allocator: the rows come back in a window-table-sized array with a count.
+#[cfg(feature = "bsh-exec")]
+fn parse_manifest(text: &[u8]) -> Option<([ManifestRow; CHILD_CAP], usize)> {
+    const EMPTY: ManifestRow = ManifestRow {
+        id: [0; CHILD_NAME_MAX + 1], name_len: 0, len: 0, entry: 0, exit: 0, send: 0, recv: 0,
+    };
+    let mut rows = [EMPTY; CHILD_CAP];
+    let mut count = 0;
+    for line in core::str::from_utf8(text).ok()?.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split(' ');
+        let name = fields.next()?;
+        let name_len = name.len();
+        if count == CHILD_CAP
+            || name_len == 0
+            || name_len > CHILD_NAME_MAX
+            || name == "bsh"
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+        let tokens = [fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next()];
+        if fields.next().is_some() || tokens[5].is_some() || rows[..count].iter().any(|row| row.name() == name.as_bytes()) {
+            return None;
+        }
+        let hex = |t: Option<&str>| usize::from_str_radix(t?, 16).ok();
+        let (len, entry, exit, send, recv) =
+            (tokens[0]?.parse().ok()?, hex(tokens[1])?, hex(tokens[2])?, hex(tokens[3])?, hex(tokens[4])?);
+        let row = &mut rows[count];
+        row.name_len = name_len;
+        row.id[..name_len].copy_from_slice(name.as_bytes());
+        row.len = len;
+        row.entry = entry;
+        row.exit = exit;
+        row.send = send;
+        row.recv = recv;
+        count += 1;
+    }
+    (count != 0).then_some((rows, count))
 }
 
 fn stack(page: &mut [u8; PAGE], entry: usize) -> usize {
