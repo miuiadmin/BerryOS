@@ -1231,7 +1231,10 @@ def do_product(product_id: str, out_dir: str, repo_root: str = ".") -> str:
     产物目录防混装）。kernel 真锚对账：仓内建内核在席 → plan 携现算
     sha（measured_sha）；声明锚占位零（清单先行）时以现算值为产线准绳。"""
     prod, tier, board = resolve_product(product_id, repo_root)
-    ksha = _repo_kernel_sha(repo_root)
+    # tools/paths.sh kernel 只解析 aarch64-unknown-none 构建树：x86_64 产品不得
+    # 把 ARM64 内核摘要记成自己的真锚（跨架构假锚——plan 会被实产当准绳）；
+    # x86 内核度量路径归 x86 BSP/实产 slice，在此之前锚保持声明占位。
+    ksha = _repo_kernel_sha(repo_root) if prod.arch == "aarch64" else None
     if ksha is not None:
         prod.kernel_measured = True
         prod.kernel_measured_sha = ksha
@@ -2812,6 +2815,21 @@ launcher = "bin/berry-launcher"
                 "kernel 真锚对账（仓内建内核现算 sha 进 plan——占位声明锚并存）")
         except Reject as e:
             leg(False, f"真锚对账被拒：{e}")
+
+        # 跨架构假锚拒面（2026-12-24，CI 实抓）：tools/paths.sh kernel 只解析
+        # aarch64 构建树；仓内 ARM 内核在席时 x86_64 产品的 plan 不得把它记成
+        # 自己的 measured_sha。桩住现算函数——不依赖本地/CI 的构建树在席。
+        real_sha_fn = globals()["_repo_kernel_sha"]
+        try:
+            globals()["_repo_kernel_sha"] = lambda root: "c" * 64  # 模拟 ARM64 内核在席
+            o4 = os.path.join(td, "plan4")
+            kx = _json.loads(Path(do_product("x86-headless", o4, ".")).read_text(encoding="utf-8"))["kernel"]
+            leg(kx["measured"] is False and kx["measured_sha"] != "c" * 64,
+                "x86_64 产品不借 ARM64 内核摘要（paths.sh kernel 只认 aarch64 构建树）")
+        except Reject as e:
+            leg(False, f"x86 产品计划被拒：{e}")
+        finally:
+            globals()["_repo_kernel_sha"] = real_sha_fn
 
     if bad:
         print(f"berry-assemble selftest: FAIL x{bad}")
