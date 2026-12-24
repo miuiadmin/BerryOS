@@ -11,7 +11,7 @@ dependencies = [
 
 [[package]]
 name = "berry-sys"
-version = "0.2.1-beta.14"
+version = "0.2.1-beta.15"
 dependencies = [
  "berry-telface",
  "berry-vdsoface",
@@ -19,8 +19,8 @@ dependencies = [
 
 [[package]]
 name = "berry-telface"
-version = "0.2.1-beta.14"
+version = "0.2.1-beta.15"
 
 [[package]]
 name = "berry-vdsoface"
-version = "0.2.1-beta.14"
+version = "0.2.1-beta.15"

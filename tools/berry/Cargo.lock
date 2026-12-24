@@ -199,19 +199,19 @@ version = "0.1.0"
 
 [[package]]
 name = "berry-dmface"
-version = "0.2.1-beta.14"
+version = "0.2.1-beta.15"
 
 [[package]]
 name = "berry-fatfs"
-version = "0.2.1-beta.14"
+version = "0.2.1-beta.15"
 
 [[package]]
 name = "berry-fbcon"
-version = "0.2.1-beta.14"
+version = "0.2.1-beta.15"
 
 [[package]]
 name = "berry-gfx"
-version = "0.2.1-beta.14"
+version = "0.2.1-beta.15"
 dependencies = [
  "berry-fbcon",
  "berry-tierface",
@@ -219,26 +219,26 @@ dependencies = [
 
 [[package]]
 name = "berry-guiproto"
-version = "0.2.1-beta.14"
+version = "0.2.1-beta.15"
 dependencies = [
  "berry-manifest",
 ]
 
 [[package]]
 name = "berry-manifest"
-version = "0.2.1-beta.14"
+version = "0.2.1-beta.15"
 
 [[package]]
 name = "berry-svcctl"
-version = "0.2.1-beta.14"
+version = "0.2.1-beta.15"
 
 [[package]]
 name = "berry-tierface"
-version = "0.2.1-beta.14"
+version = "0.2.1-beta.15"
 
 [[package]]
 name = "berry-ui"
-version = "0.2.1-beta.14"
+version = "0.2.1-beta.15"
 dependencies = [
  "berry-gfx",
  "berry-guiproto",
