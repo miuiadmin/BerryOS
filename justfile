@@ -3435,8 +3435,9 @@ image-product product:
     SIZE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["storage"]["image_size_mib"])' "$plan_dir/resolved-plan.json")
     ROUTE=$(PYTHONPATH=tools python3 -c 'import sys; from berry_assemble import normalize_form; print(normalize_form(sys.argv[1]))' "$FORM")
     echo "image-product: form=$FORM size=${SIZE}MiB"
-    # MBR 产品镜像实产（server-headless / watch 共用）：rootfs 配方 → 四件套
-    # mkimage → 盘长几何门（legacy MBR = size + 16MiB keymeta 尾槽，与
+    # MBR 产品镜像实产（server-headless / watch 共用）：rootfs 配方 → 产品
+    # [platform.boot.params] 经 --emit 序列化并注入主档 → 四件套 mkimage →
+    # 盘长几何门（legacy MBR = size + 16MiB keymeta 尾槽，与
     # tools/mkimage/src/lib.rs build_image 的 total 同源）→ 打包清单定稿
     # plan（kernel.measured_sha 以盘内清单为准）→ 发布三件套。几何不符即
     # loud 退出，不落 packed plan、不发布。
@@ -3447,6 +3448,17 @@ image-product product:
       just "$rootfs_recipe"
       test -f "{{KERNEL}}" || { echo "kernel ELF 缺失（{{KERNEL}}）——先 just build"; exit 1; }
       test -f "$initrd" || { echo "$initrd 缺失——先 just $rootfs_recipe"; exit 1; }
+      # 产品 [platform.boot.params] 投放：--emit 复验 product.toml 并序列化
+      # etc/boot-params.toml（空参数零产件 = 不注入）；cpio_filter 把它追加进
+      # 主档——mkcpio 主档是完整归档（编号卷只切字节流），MBR --initrd 读主档。
+      # 注入失败即退出，不落 packed plan、不发布。
+      python3 tools/berry_assemble.py --emit "products/$product/product.toml" --out-dir "$plan_dir/emit" \
+          > "$plan_dir/emit.log" 2>&1 || { cat "$plan_dir/emit.log"; exit 1; }
+      if [ -f "$plan_dir/emit/etc/boot-params.toml" ]; then
+        python3 tools/cpio_filter.py "$initrd" "$plan_dir/initrd.cpio" \
+            --add "etc/boot-params.toml=$plan_dir/emit/etc/boot-params.toml"
+        initrd="$plan_dir/initrd.cpio"
+      fi
       HOST=$(rustc -vV | sed -n 's/^host: //p')
       CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
           cargo build --release --manifest-path tools/mkimage/Cargo.toml \

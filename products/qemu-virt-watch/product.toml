@@ -1,7 +1,8 @@
 # products/qemu-virt-watch/product.toml —— Watch 产品配方（MBR 镜像实产）
 # `just image-product qemu-virt-watch` 以 rootfs-watch.cpio 打包 legacy MBR 镜像
 # （size+16MiB keymeta 几何门），发布到 out/products/qemu-virt-watch/。
-# [platform.boot.params] 尚未投放进 rootfs；启动、GUI ready、功耗、电池与真机证据归后续独立门。
+# [platform.boot.params] 经 berry_assemble --emit 序列化并由 cpio_filter 注入 INITRD 主档；
+# 启动、GUI ready、功耗、电池与真机证据归后续独立门。
 
 schema = 1
 
