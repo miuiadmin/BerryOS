@@ -1,6 +1,7 @@
-# products/qemu-virt-watch/product.toml —— Watch 静态计划配方
-# 本片只接 image-product 的 watch plan-only 路由；不产 rootfs、EFI 或 .img。
-# 真机功耗、GUI ready、冷启动与手表硬件证据归后续独立门。
+# products/qemu-virt-watch/product.toml —— Watch 产品配方（MBR 镜像实产）
+# `just image-product qemu-virt-watch` 以 rootfs-watch.cpio 打包 legacy MBR 镜像
+# （size+16MiB keymeta 几何门），发布到 out/products/qemu-virt-watch/。
+# [platform.boot.params] 尚未投放进 rootfs；启动、GUI ready、功耗、电池与真机证据归后续独立门。
 
 schema = 1
 

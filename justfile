@@ -3427,62 +3427,72 @@ image-product product:
     # 注册表严格面拒历史别名（products/ 内清单均为正式值），plan 携带正式
     # 形态；实产分派仍按归一化形态路由——防御面：外部注入 plan 携带历史
     # 别名（server/pc）时照常归一，派发结果与正式值输入一致。
-    #   server-headless（历史 server）→ 独立的无头 rootfs 与镜像
+    #   server-headless（历史 server）→ 独立的无头 rootfs 与 MBR 镜像
     #   desktop（历史 pc）→ 现役 just image 链
-    #   watch → 静态 rootfs 计划（仅验清单，不生成 .img）
+    #   watch → MBR 镜像实产（rootfs-watch.cpio + plan size，几何门 size+16MiB）
     #   phone / tablet → 仅 resolved-plan（无 rootfs 变体，不生成 .img）
     FORM=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["product"]["form"])' "$plan_dir/resolved-plan.json")
     SIZE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["storage"]["image_size_mib"])' "$plan_dir/resolved-plan.json")
     ROUTE=$(PYTHONPATH=tools python3 -c 'import sys; from berry_assemble import normalize_form; print(normalize_form(sys.argv[1]))' "$FORM")
     echo "image-product: form=$FORM size=${SIZE}MiB"
+    # MBR 产品镜像实产（server-headless / watch 共用）：rootfs 配方 → 四件套
+    # mkimage → 盘长几何门（legacy MBR = size + 16MiB keymeta 尾槽，与
+    # tools/mkimage/src/lib.rs build_image 的 total 同源）→ 打包清单定稿
+    # plan（kernel.measured_sha 以盘内清单为准）→ 发布三件套。几何不符即
+    # loud 退出，不落 packed plan、不发布。
+    pack_mbr_product() {
+      rootfs_recipe=$1
+      initrd=$2
+      just build build-boot
+      just "$rootfs_recipe"
+      test -f "{{KERNEL}}" || { echo "kernel ELF 缺失（{{KERNEL}}）——先 just build"; exit 1; }
+      test -f "$initrd" || { echo "$initrd 缺失——先 just $rootfs_recipe"; exit 1; }
+      HOST=$(rustc -vV | sed -n 's/^host: //p')
+      CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
+          cargo build --release --manifest-path tools/mkimage/Cargo.toml \
+          --target "$HOST"
+      "$PWD/tools/mkimage/cargo-target/$HOST/release/mkimage" \
+          "$plan_dir/berryos-$product.img" \
+          --efi {{BOOT_EFI}} \
+          --hello {{BOOT_DIR}}/hello.txt \
+          --kernel "{{KERNEL}}" \
+          --initrd "$initrd" \
+          --size-mib "$SIZE" \
+          --manifest-name "$product.manifest.txt"
+      img="$plan_dir/berryos-$product.img"
+      want=$(( (SIZE + 16) * 1024 * 1024 ))
+      got=$(wc -c < "$img" | tr -d ' ')
+      [ "$got" -eq "$want" ] || { echo "image-product: $ROUTE 镜像几何 ${got}B ≠ (size+16MiB) ${want}B"; exit 1; }
+      python3 tools/berry_assemble.py --finalize-packed-plan "$plan_dir/resolved-plan.json" \
+          "$plan_dir/$product.manifest.txt"
+      mv "$img" "$plan_dir/$product.manifest.txt" "$product_dir/"
+      mv "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
+      echo "image-product: out/products/$product/berryos-$product.img（${got}B = ${SIZE}MiB + 16MiB keymeta）"
+    }
     case "$ROUTE" in
       server-headless)
-        just build build-boot
-        just build-user-server-headless
-        test -f "{{KERNEL}}" || { echo "kernel ELF 缺失（{{KERNEL}}）——先 just build"; exit 1; }
-        test -f rootfs-server-headless.cpio || { echo "rootfs-server-headless.cpio 缺失——先 just build-user-server-headless"; exit 1; }
-        HOST=$(rustc -vV | sed -n 's/^host: //p')
-        CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
-            cargo build --release --manifest-path tools/mkimage/Cargo.toml \
-            --target "$HOST"
-        "$PWD/tools/mkimage/cargo-target/$HOST/release/mkimage" \
-            "$plan_dir/berryos-$product.img" \
-            --efi {{BOOT_EFI}} \
-            --hello {{BOOT_DIR}}/hello.txt \
-            --kernel "{{KERNEL}}" \
-            --initrd rootfs-server-headless.cpio \
-            --size-mib "$SIZE" \
-            --manifest-name "$product.manifest.txt"
-        python3 tools/berry_assemble.py --finalize-packed-plan "$plan_dir/resolved-plan.json" \
-            "$plan_dir/$product.manifest.txt"
-        mv "$plan_dir/berryos-$product.img" "$plan_dir/$product.manifest.txt" "$product_dir/"
-        mv "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
-        echo "image-product: out/products/$product/berryos-$product.img（$(du -h out/products/$product/berryos-$product.img | cut -f1)）"
+        pack_mbr_product build-user-server-headless rootfs-server-headless.cpio
+        ;;
+      watch)
+        pack_mbr_product build-user-watch rootfs-watch.cpio
         ;;
       desktop)
         mv "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
         just image "$SIZE"
         ;;
-      watch|phone|tablet)
-        case "$ROUTE" in
-          watch)
-            python3 tools/rootfs_variant.py watch --list > "$product_dir/watch-rootfs.list"
-            RV=watch; BR=build-user-watch ;;
-          *)
-            RV=none; BR=none ;;
-        esac
+      phone|tablet)
         cp "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
         {
           echo "schema=berry.image-product-route.v1"
           echo "form=$FORM"
-          echo "rootfs_variant=$RV"
-          echo "build_recipe=$BR"
+          echo "rootfs_variant=none"
+          echo "build_recipe=none"
           echo "artifact_state=NOT_BUILT"
         } > "$product_dir/static-route.txt"
         echo "image-product: $ROUTE plan only; no .img built"
         ;;
       *)
-        echo "image-product: form=$FORM 实产链未接线（现役 server-headless / desktop；watch/phone/tablet 仅 plan-only）"
+        echo "image-product: form=$FORM 实产链未接线（现役 server-headless / desktop / watch；phone/tablet 仅 plan-only）"
         exit 1
         ;;
     esac
