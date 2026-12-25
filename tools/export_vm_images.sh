@@ -246,6 +246,7 @@ case "${1:-}" in
       desktop) src=out/gpt/berryos.img ;;
       core) src=out/gpt/berryos-shell.img ;;
       core-preview) src=out/berryos-x86_64-shell-preview.img ;;
+      core-x86_64) src=out/products/x86-headless/berryos-x86-headless.img ;;
       diagnostics) src=out/berrydump-x86_64.img ;;
       *) src=$1 ;;
     esac

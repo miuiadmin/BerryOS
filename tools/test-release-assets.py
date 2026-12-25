@@ -16,7 +16,20 @@ VERIFY = Path(__file__).with_name('verify-release-set.py')
 verify = runpy.run_path(str(VERIFY))['verify']
 
 
+# One record plus every edition's files and checksum list (5 editions = 21).
+ASSET_COUNT = sum(len(files) + 1 for _, _, _, files in EDITIONS.values()) + 1
+
+
 class EditionTest(unittest.TestCase):
+    def test_x86_pure_shell_is_a_core_edition(self):
+        # The x86 pure-Shell product disk is the x86_64 peer of the ARM64 core
+        # edition: same `core` edition name, guest ISA in the public stem.
+        names, sums = public_names('x86-headless', self.version)
+        self.assertEqual(EDITIONS['x86-headless'][1:3], ('core', 'x86_64'))
+        self.assertEqual(EDITIONS['shell'][1:3], ('core', 'arm64'))
+        self.assertEqual(names['berryos-x86-headless.img'], f'berryos-{self.version}-core-x86_64.img')
+        self.assertEqual(sums, f'berryos-{self.version}-core-x86_64.sha256')
+        self.assertEqual(ASSET_COUNT, 21)
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -64,11 +77,11 @@ class EditionTest(unittest.TestCase):
             with patch.dict(tag, sha='b' * 40), self.assertRaises(ValueError):
                 attach()
             send.assert_not_called()
-            self.assertEqual(attach()['verified_assets'], 16)
+            self.assertEqual(attach()['verified_assets'], ASSET_COUNT)
             rel['assets'].pop()
             attach()
             attach()
-            self.assertEqual(send.call_count, 17)
+            self.assertEqual(send.call_count, ASSET_COUNT + 1)  # full set + the resumed re-upload
             for field, bad in [('digest', None), ('digest', 'sha256:' + '0' * 64),
                                ('state', 'starter'), ('size', -1), ('name', 'extra.vdi')]:
                 with patch.dict(rel['assets'][0], {field: bad}), self.assertRaises(ValueError):
@@ -76,19 +89,19 @@ class EditionTest(unittest.TestCase):
             rel['assets'].append(rel['assets'][0])
             with self.assertRaises(ValueError):
                 attach()
-            self.assertEqual(send.call_count, 17)
+            self.assertEqual(send.call_count, ASSET_COUNT + 1)
             rel['assets'].clear()
             send.side_effect = lambda *_: rel.update(draft=False)
             with self.assertRaises(ValueError):
                 attach()
-            self.assertEqual(send.call_count, 18)
+            self.assertEqual(send.call_count, ASSET_COUNT + 2)
 
     def test_exact_names_and_contents(self):
         stage(self.root, self.dest, self.tag)
-        self.assertEqual(len(list(self.dest.iterdir())), 16)
+        self.assertEqual(len(list(self.dest.iterdir())), ASSET_COUNT)
         self.assertEqual({f.name for f in self.dest.glob('*.img')}, {
             f'berryos-{self.version}-{suffix}.img' for suffix in
-            ['desktop-arm64', 'core-arm64', 'core-preview-x86_64', 'diagnostics-x86_64']})
+            ['desktop-arm64', 'core-arm64', 'core-preview-x86_64', 'diagnostics-x86_64', 'core-x86_64']})
         for variant, (key, _, _, _) in EDITIONS.items():
             names, sums = resolve(self.dest, variant)
             for old, new in names.items():

@@ -249,6 +249,62 @@ class X86GptRederiveTest(unittest.TestCase):
         return subprocess.run([sys.executable, "-B", str(TOOL), "sources", str(self.manifest), *extra],
                               cwd=self.root, env=ENV, text=True, capture_output=True)
 
+    def test_local_editions_inspects_the_x86_pure_shell_disk(self):
+        """The release-set inspector (tools/local_editions.py) reads the product disk:
+        EFI machine, kernel machine, executable bin/bsh, manifest rows bound to
+        archive entries and the version stamp inside ROOTFS.CPI."""
+        sys.path.insert(0, str(TOOLS))
+        from local_editions import inspect
+        from mkcpio import build_archive_with_modes
+        version = "0.2.1-beta.99"
+        elf = bytearray(64)
+        elf[:4] = b"\x7fELF"
+        elf[4] = 2  # ELFCLASS64
+        elf[5] = 1  # ELFDATA2LSB
+        elf[6] = 1  # EI_VERSION
+        elf[18:20] = (62).to_bytes(2, "little")  # EM_X86_64
+        pe = bytearray(158)
+        pe[:2] = b"MZ"
+        pe[60:64] = (64).to_bytes(4, "little")
+        pe[64:68] = b"PE\0\0"
+        pe[68:70] = (0x8664).to_bytes(2, "little")
+        pe[84:86] = (70).to_bytes(2, "little")
+        pe[88:90] = b"\x0b\x02"
+        pe[156:158] = (10).to_bytes(2, "little")
+        self.efi.write_bytes(bytes(pe))
+        self.kernel.write_bytes(bytes(elf))
+        manifest = b"true 347088 812920 8129b8 8129c1 8129cc\nwc 351064 2812eb0 2812f48 2812f51 2812f5c\n"
+
+        def archive(stamp: bytes, rows: bytes = manifest) -> bytes:
+            return build_archive_with_modes([
+                (b".berryver", stamp, 0o100644),
+                (b"bin/bsh", b"stub-bsh", 0o100755),
+                (b"bin/true", b"stub-true", 0o100755),
+                (b"bin/wc", b"stub-wc", 0o100755),
+                (b"etc/x86-exec.manifest", rows, 0o100644),
+            ])
+
+        def rebuild(blob: bytes) -> None:
+            self.rootfs.write_bytes(blob)
+            run = subprocess.run([str(self.mkimage), str(self.image), "--arch", "x86_64", "--gpt",
+                                  "--efi", str(self.efi), "--kernel", str(self.kernel), "--rootfs", str(self.rootfs),
+                                  "--size-mib", "48", "--manifest-name", self.manifest.name],
+                                 cwd=ROOT, text=True, capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+        good = b"0123456789ab-dirty|level 1|v" + version.encode()
+        rebuild(archive(good))
+        files = inspect(self.image, "x86-headless", version)
+        self.assertEqual(set(files), {"/EFI/BOOT/BOOTX64.EFI", "/KERNEL.ELF", "/ROOTFS.CPI"})
+        with self.assertRaisesRegex(ValueError, "stale x86 pure-Shell"):
+            inspect(self.image, "x86-headless", "0.2.1-beta.98")
+        rebuild(archive(good, manifest + b"seq 1 2 3 4 5\n"))  # row without an archive entry
+        with self.assertRaisesRegex(ValueError, "manifest rows"):
+            inspect(self.image, "x86-headless", version)
+        rebuild(archive(good).replace(b"bin/bsh\0", b"bin/bsx\0", 1))
+        with self.assertRaisesRegex(ValueError, "bin/bsh"):
+            inspect(self.image, "x86-headless", version)
+
     def test_untouched_x86_disk_passes(self):
         run = self.rederive("--rootfs", str(self.rootfs))
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)

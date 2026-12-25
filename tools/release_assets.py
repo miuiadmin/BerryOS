@@ -21,6 +21,11 @@ EDITIONS = {
     'preview': ('x86-shell', 'core-preview', 'x86_64', {
         'berryos-x86_64-shell-preview.img': '.img', 'x86-shell-receipt.json': '.receipt.json',
         'x86-shell-evidence.zip': '.evidence.zip'}),
+    # The x86 pure-Shell product disk (GPT + FAT32, EFI boot to bsh with the
+    # manifest commands, pipes and RAM files): the x86_64 peer of `shell`.
+    'x86-headless': ('x86-headless', 'core', 'x86_64', {
+        'berryos-x86-headless.img': '.img', 'x86-headless.manifest.txt': '.manifest.txt',
+        'x86-headless-receipt.json': '.receipt.json', 'x86-headless-boot.log': '.boot.log'}),
 }
 
 
@@ -101,7 +106,8 @@ def stage(source, output, tag, flat=False):
         if (record['version'] != version or record['ref'] != 'refs/tags/' + tag
                 or record['event'] != 'push' or record['repository'] != 'miuiadmin/BerryOS'):
             raise ValueError('release tag and build record disagree')
-        if len(list(dest.iterdir())) != 16:
+        expected = sum(len(files) + 1 for _, _, _, files in EDITIONS.values()) + 1
+        if len(list(dest.iterdir())) != expected:
             raise ValueError('unexpected asset count')
         dest.rename(output)
 
