@@ -28,6 +28,9 @@ bsh-session = ["bsh-input"]
 # x86 客机时钟：CLOCK_READ/THREAD_SLEEP 两桩的烘焙与处理 + PIT 100Hz 时基放行
 # （产品盘 uptime/sleep 用；实验盘不启用，字节与行为零漂移）。
 bsh-clock = ["bsh-input"]
+# x86 归档只读视图：启动走查旁录全条目表 + ARCHIVE_LIST/ARCHIVE_READ 处理
+# （产品盘 ls/cat 的无 fs 档；实验盘不启用）。
+bsh-archive = ["bsh-exec"]
 
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }

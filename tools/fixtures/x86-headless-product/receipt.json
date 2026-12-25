@@ -1,12 +1,16 @@
 {
   "arch": "x86_64",
+  "archive": {
+    "berryver": "c1fc453335f7-dirty|level 1|v0.2.1-beta.15",
+    "manifest": "true 347072 812920 8129b8 8129c1 8129cc\nfalse 347072 1012920 10129b8 10129c1 10129cc\nsysinfo 349552 1812d40 1812dd8 1812de1 1812dec\nseq 351056 2012eb0 2012f48 2012f51 2012f5c\n"
+  },
   "board": "x86-uefi-virt",
-  "bsh": "ac3b17c643ab863eeb53f99b945cfc35a4546a364e8ab4c797c387e1469369dd",
+  "bsh": "44cea7c889317ddc5a5c1adf67558e68daf1b5d3cefd47876e32cb171c44cc08",
   "children": {
-    "false": "1d324d1c4c44870d23d6a0062d4be76276fe54070837b4e6caf672286b68b6bf",
-    "seq": "f0250609be22aca575d19102c23ed79c49d8fb593f12aca3e8fc1d5f5ef660f0",
-    "sysinfo": "118815b7485e5e1ef8ad0afbac6181c5a31ad7f4f52b7625490c33c1e8e04465",
-    "true": "e110c25a9fe5ea24ca17630eba123468fc84ff1f7214d3920d16898e782f91d9"
+    "false": "12cbc265854b45e9de8045ddc2e0dabd140dee0723143f5209b50585c268b124",
+    "seq": "509e259f05dd4134b5400c96bee69d820a62ad6421354c56c47a5a093940941f",
+    "sysinfo": "9b0fb4e0d51be2500fb19a4cc85ec087ec7bdef67dd5621c6e71625122b656ac",
+    "true": "ee53d47aaff3bcfdb139f86cc788abf336e79aff3da39a59eab3fd477dc112e1"
   },
   "clock": {
     "sleep_wall_s": 1.0,
@@ -15,13 +19,13 @@
       "up 1s"
     ]
   },
-  "commit": "b197c3c2bcb6a07cc3497f0fe9fdefa2849ed959",
-  "efi": "6d2a9b7bda1944d8c395217837cf01c0ac08935520f8900ba8f53a919f11e14d",
+  "commit": "c1fc453335f7abbc785579b5003290bd6f241b23",
+  "efi": "05f5e5f31d916979a4a6858f71ac2b6a203d6ac5795e0d287685644d5f6d3b6a",
   "evidence": "boot-smoke",
   "executed": {
     "new_session_pcs": 3,
-    "pcs": 92,
-    "run_line": 25,
+    "pcs": 112,
+    "run_line": 35,
     "spawn_windows": 8,
     "windows": [
       [
@@ -62,11 +66,11 @@
     "machine": "x86_64",
     "semver": "0.2.1-beta.15"
   },
-  "image": "ebccf902eba857e8b4bc24c0739b9d9c3bc733088e3d1027b7f5cea5bea44c87",
+  "image": "eec56ddb5842f3aadf2ea233eae8e779c2ebce2519c6ca9afff6fe91cfa9ca10",
   "image_size_mib": 96,
-  "kernel": "ad997c402c64b324528d41127acf3fffb138acfcb9ac7b570508f8aaefb4edc6",
-  "log": "ece7cdd344fffe83bd934e22971d3901b2c01bc084849fab6585316897ef6a28",
-  "manifest": "6402b174aa1ea49f20feb531289991100d7ff84c14c8d359f1c3e2eccc85fd00",
+  "kernel": "5ca0f1143a8b1e54ee4ab6ec8d651897f8e7404055a2ce4004dcf45bd42473ea",
+  "log": "c9d755c476b6ce29b152d9d35e4611d796daa60678d7fb72252014c3dfc03b57",
+  "manifest": "d3977ab1507927efaddbf52b0cb6f29046acb7e24fbeda591c2a16c870bebbe5",
   "not_proven": [
     "core_complete",
     "general_elf_loader",
@@ -81,10 +85,10 @@
   "ovmf_code": "3c50ff1f61152d1d859c091714b2eb491fcaba53aefdb6449714de12cc31dfae",
   "ovmf_vars": "6be60cb1262630be79a89c09b4dae9c7c959cb4c9b26c7ab169676cb7a33e782",
   "product": "berryos-x86-headless",
-  "schema": "berry.x86-headless-product.v6",
+  "schema": "berry.x86-headless-product.v7",
   "tokens": [
-    "7935170a",
-    "5788ab25"
+    "786df476",
+    "1b790ef0"
   ],
   "topology": "qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage snapshot=on -vga none -serial stdio -nic none -no-reboot -d exec"
 }

@@ -68,6 +68,31 @@ mod x86_guest {
     const _: () = assert!(x86_wire::CLOCK_READ == x86_wire::TAG | nr::CLOCK_READ as u32);
     #[cfg(feature = "x86-guest-clock")]
     const _: () = assert!(x86_wire::THREAD_SLEEP == x86_wire::TAG | nr::THREAD_SLEEP as u32);
+    #[cfg(feature = "x86-guest-archive")]
+    core::arch::global_asm!(
+        ".pushsection .text.berry_x86_archive_list,\"ax\",@progbits",
+        ".globl __berry_x86_archive_list",
+        ".hidden __berry_x86_archive_list",
+        ".type __berry_x86_archive_list,@function",
+        "__berry_x86_archive_list:",
+        "    movl $0x21520056, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_archive_list, .-__berry_x86_archive_list",
+        ".popsection",
+        ".pushsection .text.berry_x86_archive_read,\"ax\",@progbits",
+        ".globl __berry_x86_archive_read",
+        ".hidden __berry_x86_archive_read",
+        ".type __berry_x86_archive_read,@function",
+        "__berry_x86_archive_read:",
+        "    movq %rcx, %r10",
+        "    movl $0x21520057, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_archive_read, .-__berry_x86_archive_read",
+        ".popsection",
+        options(att_syntax),
+    );
     #[cfg(feature = "x86-guest-clock")]
     core::arch::global_asm!(
         ".pushsection .text.berry_x86_clock,\"ax\",@progbits",
@@ -151,6 +176,16 @@ mod x86_guest {
         pub(super) fn __berry_x86_clock_read(clock_id: u32, out: *mut super::Time) -> super::Status;
         #[cfg(feature = "x86-guest-clock")]
         pub(super) fn __berry_x86_thread_sleep(deadline: super::Time) -> super::Status;
+        #[cfg(feature = "x86-guest-archive")]
+        pub(super) fn __berry_x86_archive_list(buf: *mut u8, cap: usize) -> isize;
+        #[cfg(feature = "x86-guest-archive")]
+        pub(super) fn __berry_x86_archive_read(
+            name: *const u8,
+            name_len: usize,
+            offset: usize,
+            dst: *mut u8,
+            cap: usize,
+        ) -> isize;
         #[cfg(feature = "x86-guest-input")]
         pub(super) fn __berry_x86_object_wait_one(h: u32, signals: u64, deadline: u64, observed: *mut u64) -> i32;
         pub(super) fn __berry_x86_process_exit(code: i32) -> !;
@@ -174,6 +209,34 @@ mod x86_guest {
 }
 
 // —— 基础类型（§8.4；宽度属 G2 冻结面：handle u32 / rights u64 / status i32 / time u64）——
+
+/// Archive entry names of the disk's ROOTFS.CPI (archive order) as a
+/// NUL-separated list. Returns the required byte count; copies into `buf` only
+/// when it fits (listxattr-style sizing). Negative = errno.
+#[cfg(all(feature = "x86-guest-archive", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_archive_list(buf: &mut [u8]) -> isize {
+    // SAFETY: the kernel writes at most `buf.len()` bytes into validated
+    // writable parent pages.
+    unsafe { x86_guest::__berry_x86_archive_list(buf.as_mut_ptr(), buf.len()) }
+}
+
+/// Read `dst.len()` (≤ 256) bytes of archive entry `name` starting at `offset`.
+/// Returns the byte count (0 = past the end), negative = errno (unknown name
+/// -2, offset/cap out of range -22, page errors -14).
+#[cfg(all(feature = "x86-guest-archive", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_archive_read(name: &[u8], offset: usize, dst: &mut [u8]) -> isize {
+    // SAFETY: the kernel reads the name range and writes at most `dst.len()`
+    // bytes into validated parent pages.
+    unsafe {
+        x86_guest::__berry_x86_archive_read(
+            name.as_ptr(),
+            name.len(),
+            offset,
+            dst.as_mut_ptr(),
+            dst.len(),
+        )
+    }
+}
 
 /// Blocking window-swap spawn on the x86 guest: the kernel verifies the name,
 /// runs the pinned child ELF in a second isolated user window, and returns the

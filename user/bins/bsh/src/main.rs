@@ -835,6 +835,13 @@ impl editor::TabSource for RealSrc {
     }
 
     fn entries(&mut self, dir: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
+        if fs_h() == 0 && archive_view() {
+            // 归档只读档：路径候选与 ls 同源（目录由条目路径推导）。
+            let dir = core::str::from_utf8(dir).map_err(|_| ())?;
+            return bsh::x86archive::ls_of(&bsh::x86archive::list(), dir)
+                .map(|names| names.iter().map(|n| n.as_bytes().to_vec()).collect())
+                .ok_or(());
+        }
         let d: Vec<u8> = if dir == b"." {
             let mut buf = [0u8; 160];
             // SAFETY: buf 可写、长度如参；null = 错（cwd 面 Err 静默）。
@@ -5704,6 +5711,24 @@ fn type_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     }
 }
 
+/// x86 产品盘的归档只读视图在位（内核 bsh-archive + ARCHIVE_* 桩）；ARM 无 fs
+/// 句柄时仍走「fs not available」旧文案。
+fn archive_view() -> bool {
+    cfg!(all(
+        feature = "x86-guest-archive",
+        target_arch = "x86_64",
+        target_env = "musl"
+    ))
+}
+
+/// 归档档的目录列示：条目名经内核 ARCHIVE_LIST 单源取，目录由条目路径推导，
+/// 每名一行（与 dir_lines 同形）。
+fn archive_ls(dir: &str) -> Result<Vec<u8>, &'static str> {
+    bsh::x86archive::ls_of(&bsh::x86archive::list(), dir)
+        .map(|names| names.iter().flat_map(|n| [n.as_bytes(), b"\n"].concat()).collect())
+        .ok_or("not found")
+}
+
 /// `cat <path>`：全量读 → 数据字节（fs 错误 → 诊断打 out + errno
 /// 码；装载帽 = 协议帽 `FILE_SIZE_MAX`）。刀 4 起多段（RAM 树 → FAT 子目录链，fsmgr 分层）；目录目标 →
 /// libc open EISDIR（「bad path」——目录不是读面，v1 同文案）。
@@ -5712,9 +5737,20 @@ fn cat_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
         writeln!(out, "usage: cat <file>").unwrap();
         return (Vec::new(), 2);
     }
-    if fs_h() == 0 {
+    if fs_h() == 0 && !archive_view() {
         writeln!(out, "bsh: cat: {}: fs not available", name).unwrap();
         return (Vec::new(), 1);
+    }
+    if fs_h() == 0 {
+        // x86 归档只读档：条目来自内核 bsh-archive 表（ARCHIVE_READ 分片聚合），
+        // 错误文案与 fs 档同形（not found）。
+        return match bsh::x86archive::read(name) {
+            Ok(d) => (d, 0),
+            Err(e) => {
+                writeln!(out, "bsh: cat: {}: {}", name, e.text()).unwrap();
+                (Vec::new(), 1)
+            }
+        };
     }
     // 大文件刀（2026-12-03）：内建 cat 的装载帽 = 协议帽（1 MiB；本进程堆已放到 4 MiB），
     // 不再是脚本的 16 KiB——盘上文件能存多大，内建 cat 就能整件读出来（数据面照旧：
@@ -5819,9 +5855,18 @@ fn cwd_str() -> Option<String> {
 /// = 空输出 0）。cwd 为根时即 opendir("/") → fsmgr READDIR 根并合（RAM 根 +
 /// FAT 未影子名——与 v1 LIST 同源同序，C-1 刀 4 服务侧对齐）。
 fn ls_output(out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
-    if fs_h() == 0 {
+    if fs_h() == 0 && !archive_view() {
         writeln!(out, "bsh: ls: fs not available").unwrap();
         return (Vec::new(), 1);
+    }
+    if fs_h() == 0 {
+        return match archive_ls("/") {
+            Ok(d) => (d, 0),
+            Err(e) => {
+                writeln!(out, "bsh: ls: {}", e).unwrap();
+                (Vec::new(), 1)
+            }
+        };
     }
     let Some(cwd) = cwd_str() else {
         // pwd 臂同口径（ERANGE 面构造性不可达——到这即异常面）。
@@ -5844,9 +5889,18 @@ fn ls_path_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
         writeln!(out, "usage: ls <dir>").unwrap();
         return (Vec::new(), 2);
     }
-    if fs_h() == 0 {
+    if fs_h() == 0 && !archive_view() {
         writeln!(out, "bsh: ls: {}: fs not available", name).unwrap();
         return (Vec::new(), 1);
+    }
+    if fs_h() == 0 {
+        return match archive_ls(name) {
+            Ok(d) => (d, 0),
+            Err(e) => {
+                writeln!(out, "bsh: ls: {}: {}", name, e).unwrap();
+                (Vec::new(), 1)
+            }
+        };
     }
     match dir_lines(name) {
         Ok(d) => (d, 0),
@@ -5924,8 +5978,16 @@ fn cd_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
         writeln!(out, "usage: cd <dir>").unwrap();
         return (Vec::new(), 2);
     }
-    if fs_h() == 0 {
+    if fs_h() == 0 && !archive_view() {
         writeln!(out, "bsh: cd: {}: fs not available", name).unwrap();
+        return (Vec::new(), 1);
+    }
+    if fs_h() == 0 {
+        // 归档只读档：cwd 固定为根——`cd /` 静默成功，其余目标如实拒绝。
+        if name == "/" {
+            return (Vec::new(), 0);
+        }
+        writeln!(out, "bsh: cd: {}: read-only archive", name).unwrap();
         return (Vec::new(), 1);
     }
     let p = cpath(name);

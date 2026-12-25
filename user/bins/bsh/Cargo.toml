@@ -21,6 +21,9 @@ x86-guest-exec = []
 # x86 客机时钟（uptime/sleep）：启用 berry-sys/x86-guest-clock 的 CLOCK_READ/
 # THREAD_SLEEP 桩；产品内核须同时开 bsh-clock（烘焙 + PIT 时基）。
 x86-guest-clock = ["berry-sys/x86-guest-clock"]
+# x86 归档只读视图（ls/cat/pwd 的无 fs 档）：启用 berry-sys/x86-guest-archive 的
+# ARCHIVE_LIST/ARCHIVE_READ 桩；产品内核须同时开 bsh-archive。
+x86-guest-archive = ["berry-sys/x86-guest-archive"]
 
 [workspace]
 

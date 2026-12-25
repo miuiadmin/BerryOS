@@ -16,6 +16,9 @@ import sys
 import tempfile
 import unittest
 
+# tools/verify-product-image.py X86_KERNEL_ELF_MAX (= EFI loader SCRATCH_SIZE).
+OVERSIZE = 2 * 1024 * 1024
+
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
 if str(TOOLS) not in sys.path:
@@ -260,6 +263,8 @@ class X86GptRederiveTest(unittest.TestCase):
         cases = {
             "几何": lambda: self.image.write_bytes(base[:-MIB]),
             "源件": lambda: self.kernel.write_bytes(b"rebuilt x86 kernel"),
+            # KERNEL.ELF larger than the EFI loader scratch can never boot.
+            "暂存帽": lambda: self.kernel.write_bytes(b"\0" * (OVERSIZE + 1)),
             # 篡改盘内 ROOTFS.CPI 的一个数据字节（FAT 数据区，非 keymeta/空闲区）。
             "盘内": lambda: self.image.write_bytes(self._flip(base, self.rootfs.read_bytes())),
         }
@@ -271,6 +276,28 @@ class X86GptRederiveTest(unittest.TestCase):
                 self.assertIn(needle, run.stdout + run.stderr)
                 self.image.write_bytes(base)
                 self.kernel.write_bytes(b"stub-x86-kernel")
+        oversize = self.sources("--arch", "x86_64", "--efi", str(self.efi),
+                                "--kernel", str(self.kernel), "--rootfs", str(self.rootfs))
+        self.assertEqual(oversize.returncode, 0, oversize.stdout + oversize.stderr)
+        self.kernel.write_bytes(b"\0" * (OVERSIZE + 1))
+        oversize = self.sources("--arch", "x86_64", "--efi", str(self.efi),
+                                "--kernel", str(self.kernel), "--rootfs", str(self.rootfs))
+        self.assertEqual(oversize.returncode, 1, "sources must refuse an oversize KERNEL.ELF")
+        self.assertIn("暂存帽", oversize.stdout + oversize.stderr)
+        # A compact file whose LOAD segment spills past 2 MiB is just as unbootable.
+        import struct
+        elf = bytearray(64 + 56)
+        elf[:4] = b"\x7fELF"
+        elf[4] = 2
+        struct.pack_into("<Q", elf, 0x20, 64)
+        struct.pack_into("<HH", elf, 0x36, 56, 1)
+        struct.pack_into("<IIQQQQQQ", elf, 64, 1, 0, 0, 0, 0x100000, 0, 0x100001, 0x1000)
+        self.kernel.write_bytes(bytes(elf))
+        spill = self.sources("--arch", "x86_64", "--efi", str(self.efi),
+                             "--kernel", str(self.kernel), "--rootfs", str(self.rootfs))
+        self.assertEqual(spill.returncode, 1, "sources must refuse a kernel spanning past 2 MiB")
+        self.assertIn("跨度", spill.stdout + spill.stderr)
+        self.kernel.write_bytes(b"stub-x86-kernel")
         missing = self.rederive()
         self.assertEqual(missing.returncode, 2 if "须 --rootfs" in missing.stdout else 1, missing.stdout + missing.stderr)
         arm = self.sources("--efi", str(self.efi), "--hello", str(self.efi), "--kernel", str(self.kernel),

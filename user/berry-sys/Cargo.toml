@@ -31,6 +31,9 @@ x86-guest-input = ["x86-guest-stdio"]
 # x86 客机时钟：CLOCK_READ（MONOTONIC，PIT 100Hz 量化）与 THREAD_SLEEP（绝对
 # deadline 睡眠）两桩——产品盘 uptime/sleep 用；实验盘不启用以保持字节稳定。
 x86-guest-clock = ["x86-guest-exit"]
+# x86 归档只读视图：ARCHIVE_LIST（ROOTFS.CPI 条目名表）与 ARCHIVE_READ（按名分片
+# 读条目）两桩——产品盘 ls/cat 的无 fs 档；实验盘不启用。
+x86-guest-archive = ["x86-guest-exit"]
 
 [dependencies]
 # W3-Q106：vDSO 页布局/换算单源（berry_clock_read MONOTONIC fast path

@@ -8,7 +8,10 @@ use berry_efi::{
 use core::{arch::asm, ffi::c_void, mem::MaybeUninit, ptr, slice};
 
 const PAGE: usize = 4096;
-const SCRATCH_SIZE: usize = 1024 * 1024;
+// KERNEL.ELF is read whole before staging; 2 MiB leaves headroom over the
+// bsh-session kernel (~1.03 MiB with the archive view). tools/verify-product-image.py
+// enforces the same cap on the product side so an unbootable disk never ships.
+const SCRATCH_SIZE: usize = 2 * 1024 * 1024;
 const PHYS_BASE: u64 = 0x10_0000;
 const PHYS_TOP: u64 = 0x1000_0000; // kernel ELF staging limit, not the guest RAM size
 // Only the bsh kernel accepts archives throughout the first supervisor GiB.

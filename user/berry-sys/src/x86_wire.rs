@@ -24,3 +24,9 @@ pub const PROCESS_LIST: u32 = TAG | 0x55;
 pub const CLOCK_READ: u32 = TAG | 0x61;
 #[allow(dead_code)] // only the clock-enabled guest links these stubs
 pub const THREAD_SLEEP: u32 = TAG | 0x37;
+// Read-only archive view for the parent shell (`ls`, `cat`): entry names of
+// ROOTFS.CPI and chunked reads of one entry (no directories, no writes).
+#[allow(dead_code)] // only the archive-enabled guest links these stubs
+pub const ARCHIVE_LIST: u32 = TAG | 0x56;
+#[allow(dead_code)] // only the archive-enabled guest links these stubs
+pub const ARCHIVE_READ: u32 = TAG | 0x57;
