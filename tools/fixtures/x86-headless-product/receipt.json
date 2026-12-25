@@ -1,14 +1,14 @@
 {
   "arch": "x86_64",
   "board": "x86-uefi-virt",
-  "bsh": "214f9e984f9b830111fdfffc8232eb13c76f6b6aa0cd2fc180167c51de571214",
+  "bsh": "e034f2c8fcd86ab682526dee11b42ad5ce3640d0febf75162dd76624eff2e4d4",
   "children": {
-    "xcount": "a4361ed124b58b9e513415b8ca3735dc832fe668af14b923cc90b9b7b240600c",
-    "xhello": "30edb35a67bf77212ec9a9b38e2fc1d235a140123c03b4c1d4bb868a56b84fed",
-    "xtrue": "26d5fb271b77e8d8752fcc292b450d3888ea572f48379d494d460ab6dec3bc95"
+    "xcount": "dc70d83e69183e663a7bb69a0c8e5669b273538e2939caa0febd7b2680097d87",
+    "xhello": "7ad3a3abeefe76bd58dba8ec0b59e44ef5a12ba4b9bf19a79d0cedb87d64bde9",
+    "xtrue": "13aec12cd7d6b7906aa65681ccb3a01e7516ffa3ad15ed9fc1e3ad06db15b619"
   },
-  "commit": "1483b8937361f69b1728e262443abd87ad4d906b",
-  "efi": "2cb00d7d84b54b6d8c3728a377fd2cd6b68789571bc863c70ddce4357072406b",
+  "commit": "45f51de55f4a171c0e143f4b1e4894430f194002",
+  "efi": "f7ee03be15d1814d85242cf7f19a52e41553ac37fad92f0947204042018ffd2c",
   "evidence": "boot-smoke",
   "executed": {
     "child_window_pcs": 5,
@@ -19,11 +19,11 @@
   },
   "form": "server-headless",
   "formal_support_level": "L1_ASSEMBLABLE",
-  "image": "9425e670963b5004ed3acae9306fde696e16e0e26da52dc87a5c8924e02b5348",
+  "image": "2245d7ac56439c10418bbfe28974c788fa18ec59cbef95e82d8d200ae3c83116",
   "image_size_mib": 96,
-  "kernel": "9384b80fb9eec6d63d7025c65d920d42b5d94f3086e3364eaa597f6c918cfa2a",
-  "log": "e482430947028b117bf029d40a07235afc062f22c6afcd1308280ab578270248",
-  "manifest": "e8f41558f72d08c93801b63bd729fcfb850e8dfe1940bffd5e16fd78734d5b5e",
+  "kernel": "aba980a204a1025df1fac297bece7871c9dc0bb5c8b3198d321ee1398e69de92",
+  "log": "bba25d0f69e7cac46468b322bc0542106bdc5fdfab0cad00d13b583ab142cd72",
+  "manifest": "ec3189b0792bf5ed2f337951eef0b0c47f9757275e875ae8296386cc6edcb0dc",
   "not_proven": [
     "core_complete",
     "general_elf_loader",
@@ -40,8 +40,8 @@
   "product": "berryos-x86-headless",
   "schema": "berry.x86-headless-product.v2",
   "tokens": [
-    "4801563e",
-    "099b18e2"
+    "ff4f3c4b",
+    "36f19113"
   ],
   "topology": "qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage snapshot=on -vga none -serial stdio -nic none -no-reboot -d exec"
 }

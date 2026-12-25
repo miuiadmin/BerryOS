@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Manifest-driven multi-program window-swap gate for the x86 bsh disk.
+"""Archive-manifest multi-program window-swap gate for the x86 bsh disk.
 
-Drives three pinned children (xhello, xtrue, xcount) through two out-of-order
+Drives three manifest children (xhello, xtrue, xcount) through two out-of-order
 rounds with a rejection in between, asserting per-program output, exit codes,
 window attribution in the QEMU execution trace, and the teardown tail. The
-receipt (berry.bsh-multiapp.v1) binds commit, disk, and every child digest.
+kernel embeds no child metadata: the archive carries etc/x86-exec.manifest
+(tools/x86-exec-manifest.py) and `pinned()` builds the window table from it, so
+the gate also cold-boots broken manifests (missing, unlisted program, length or
+entry drift, duplicate name, over the window cap) and requires the kernel to
+reject each one before any user instruction. The receipt (berry.bsh-multiapp.v2)
+binds commit, disk, every child digest and the rejection transcripts.
 """
 import argparse
+import base64
 import json
 import os
 import select
@@ -22,9 +28,14 @@ import runpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 S = runpy.run_path(str(Path(__file__).with_name('smoke-bsh-exec.py')))
+MANIFEST = S['MANIFEST']
 B, H, READ = S['B'], S['H'], S['READ']
 PROMPT = S['S']['PROMPT']
-SCHEMA = 'berry.bsh-multiapp.v1'
+SCHEMA = 'berry.bsh-multiapp.v2'
+REJECTS = 'manifest-rejects.json'
+REJECTED = b'X86 bsh archive rejected\n'
+REJECT_LABELS = ('missing-manifest', 'unlisted-program', 'length-drift', 'entry-drift',
+                 'duplicate-name', 'over-cap')
 PROGRAMS = [
     (b'xhello', b'xhello: external ELF executed\n', 42),
     (b'xtrue', b'true: window swap ok\n', 43),
@@ -137,11 +148,25 @@ def check_dialogue(log, token):
     require(B['body'](log) == dialogue(token), 'wrong multiapp transcript')
 
 
+def check_rejects(raw):
+    """Every broken manifest must have stopped the kernel before `bsh> `."""
+    obj = json.loads(raw, object_pairs_hook=B['start']['unique'])
+    require(isinstance(obj, dict) and len(obj) == len(REJECT_LABELS) and set(obj) == set(REJECT_LABELS),
+            'wrong rejects record')
+    for label, item in obj.items():
+        require(isinstance(item, dict) and set(item) == {'log', 'disk'}
+                and isinstance(item['disk'], str) and len(item['disk']) == 64, f'{label}: wrong reject entry')
+        log = base64.b64decode(item['log'], validate=True)
+        require(REJECTED in log and b'bsh> ' not in log and b'ELF pinned' not in log,
+                f'{label}: kernel did not reject the broken manifest')
+
+
 def verify(disk, output, commit, pin, symbols, children):
     require(not disk.is_symlink() and disk.is_file() and disk.stat().st_size == 4 * 1024 * 1024,
             'wrong raw disk')
-    require(not output.is_symlink() and {p.name for p in output.iterdir()} == {'multiapp.json', 'console.log'},
+    require(not output.is_symlink() and {p.name for p in output.iterdir()} == {'multiapp.json', 'console.log', REJECTS},
             'wrong evidence set')
+    check_rejects(READ(output / REJECTS))
     raw = READ(output / 'multiapp.json')
     obj = json.loads(raw, object_pairs_hook=B['start']['unique'])
     require(isinstance(obj, dict) and set(obj) == {'schema', 'commit', 'token', 'executed',
@@ -204,6 +229,11 @@ def boot(code, variables, logs, elf, kernel, efi, bsh_map, child_pairs):
         root, disk = work / 'root.cpi', work / 'multiapp.img'
         puts = [f'bin/bsh={elf}']
         puts += [f'bin/{Path(e).stem}={e}' for e, _ in child_pairs]
+        # Archive manifest: window order = manifest order = image-base order.
+        manifest = work / 'x86-exec.manifest'
+        manifest.write_text(MANIFEST['generate']([f'{Path(e).stem}={e}:{m}' for e, m in child_pairs]),
+                            encoding='utf-8')
+        puts.append(f'etc/x86-exec.manifest={manifest}')
         subprocess.run([sys.executable, 'tools/mkcpio.py', root, *puts], check=True)
         subprocess.run([sys.executable, 'tools/mkfat.py', disk, '--size-mib', '4',
                         '--put', f'{efi}:/EFI/BOOT/BOOTX64.EFI', '--put', f'{kernel}:/KERNEL.ELF',
@@ -220,6 +250,9 @@ def boot(code, variables, logs, elf, kernel, efi, bsh_map, child_pairs):
                                drive_guest=exercise, validate=check_path_wrap(children))
         require(H(disk.read_bytes()) == record['disk'], 'disk changed')
         record.update(token=token, executed=pcs)
+        rejects = negatives(work, code, variables, elf, kernel, efi, bsh_map, child_pairs, symbols)
+        with (logs / REJECTS).open('x') as stream:
+            json.dump(rejects, stream, sort_keys=True)
         with (logs / 'multiapp.json').open('x') as stream:
             json.dump(record, stream, sort_keys=True)
         return verify(disk, logs, commit, None, symbols, children)
@@ -230,6 +263,69 @@ def check_path_wrap(children):
     def validate(symbols, pcs):
         check_path(symbols, children, pcs)
     return validate
+
+
+def drive_rejected(vm, out, qmp, screen):
+    """Read the serial console until the kernel rejects the archive; a prompt
+    or a pinned ELF means the broken manifest was accepted."""
+    require(screen is None, 'serial guest expected')
+    deadline = time.monotonic() + 90
+    data = b''
+    while REJECTED not in data:
+        left = deadline - time.monotonic()
+        require(left > 0 and select.select([vm.stdout], [], [], left)[0], 'rejection timeout')
+        chunk = os.read(vm.stdout.fileno(), 8192)
+        out.write(chunk)
+        data += chunk
+        require(chunk and len(data) <= 262144, 'truncated rejection transcript')
+        require(b'ELF pinned' not in data and b'bsh> ' not in data, 'broken manifest accepted')
+    return None
+
+
+def reject_manifests(good, pairs):
+    """Six broken manifests; `None` = no manifest entry at all."""
+    rows = good.splitlines()
+    name, length, *rest = rows[0].split(' ')
+    name1, length1, entry1, *stubs1 = rows[1].split(' ')
+    return {
+        'missing-manifest': None,
+        'length-drift': '\n'.join([' '.join([name, str(int(length) + 1), *rest])] + rows[1:]) + '\n',
+        'entry-drift': '\n'.join([rows[0], ' '.join([name1, length1, f'{int(entry1, 16) + 16:x}', *stubs1])]
+                                  + rows[2:]) + '\n',
+        'duplicate-name': '\n'.join([rows[0], rows[0], rows[2]]) + '\n',
+        'over-cap': good + f'xfourth {length} {rest[0]} {rest[1]} {rest[2]} {rest[3]}\n',
+    }
+
+
+def negatives(work, code, variables, elf, kernel, efi, bsh_map, child_pairs, symbols):
+    good = MANIFEST['generate']([f'{Path(e).stem}={e}:{m}' for e, m in child_pairs])
+    plans = {label: (None if m is None else m.encode('ascii'))
+             for label, m in reject_manifests(good, child_pairs).items()}
+    # An archive program that no manifest row lists must not ride along.
+    plans['unlisted-program'] = good.encode('ascii')
+    record = {}
+    for label in REJECT_LABELS:
+        case = work / f'reject-{label}'
+        case.mkdir()
+        root, disk = case / 'root.cpi', case / 'reject.img'
+        puts = [f'bin/bsh={elf}'] + [f'bin/{Path(e).stem}={e}' for e, _ in child_pairs]
+        if label == 'unlisted-program':
+            puts.append(f'bin/xextra={child_pairs[0][0]}')
+        if plans[label] is not None:
+            manifest = case / 'x86-exec.manifest'
+            manifest.write_bytes(plans[label])
+            puts.append(f'etc/x86-exec.manifest={manifest}')
+        subprocess.run([sys.executable, 'tools/mkcpio.py', root, *puts], check=True)
+        subprocess.run([sys.executable, 'tools/mkfat.py', disk, '--size-mib', '4',
+                        '--put', f'{efi}:/EFI/BOOT/BOOTX64.EFI', '--put', f'{kernel}:/KERNEL.ELF',
+                        '--put', f'{root}:/ROOTFS.CPI'], check=True)
+        digest = H(disk.read_bytes())
+        log = case / 'console.log'
+        B['boot'](case, code, variables, disk, log, symbols, False,
+                  drive_guest=drive_rejected, validate=lambda sym, pcs: None)
+        require(H(disk.read_bytes()) == digest, 'reject disk changed')
+        record[label] = dict(disk=digest, log=base64.b64encode(log.read_bytes()).decode('ascii'))
+    return record
 
 
 def stop(sig, _frame):

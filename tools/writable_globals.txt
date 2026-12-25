@@ -37,10 +37,8 @@ arch/aarch64/src/uart.rs::RX_NOTIFY	arch
 arch/aarch64/src/uart.rs::RX_RING	arch
 arch/aarch64/src/uart.rs::UART1_NOTIFY	arch
 arch/aarch64/src/uart.rs::UART1_RING	arch
+arch/x86_64/src/bsh_start.rs::CHILD_SPECS	arch
 arch/x86_64/src/bsh_start.rs::PARENT_R12	arch
-arch/x86_64/src/efi_window.rs::CSI_BUF	arch
-arch/x86_64/src/efi_window.rs::HISTORY	arch
-arch/x86_64/src/efi_window.rs::SCREEN	arch
 arch/x86_64/src/bsh_start.rs::PARENT_R13	arch
 arch/x86_64/src/bsh_start.rs::PARENT_R14	arch
 arch/x86_64/src/bsh_start.rs::PARENT_R15	arch
@@ -57,6 +55,9 @@ arch/x86_64/src/bsh_start.rs::bsh_pt	arch
 arch/x86_64/src/bsh_start.rs::child_pt	arch
 arch/x86_64/src/bsh_start.rs::sys_user_rsp	arch
 arch/x86_64/src/bsh_start.rs::sysret_main_rsp	arch
+arch/x86_64/src/efi_window.rs::CSI_BUF	arch
+arch/x86_64/src/efi_window.rs::HISTORY	arch
+arch/x86_64/src/efi_window.rs::SCREEN	arch
 arch/x86_64/src/main.rs::CTX_A	boot
 arch/x86_64/src/main.rs::CTX_B	boot
 arch/x86_64/src/main.rs::EFI_PROBE_BSS	boot
