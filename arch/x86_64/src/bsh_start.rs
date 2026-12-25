@@ -663,6 +663,49 @@ unsafe fn run_child() -> i64 {
     result
 }
 
+/// x86 guest clock: the two bsh stubs (same 11-byte channel shape), baked
+/// from the bsh map; verified byte-for-byte before the first user instruction.
+#[cfg(feature = "bsh-clock")]
+fn clock_endpoints() -> Option<[(usize, u32); 2]> {
+    Some([
+        (env!("BERRY_BSH_CLOCK").parse().ok()?, x86_wire::CLOCK_READ),
+        (env!("BERRY_BSH_SLEEP").parse().ok()?, x86_wire::THREAD_SLEEP),
+    ])
+}
+
+/// PIT tick in nanoseconds (100 Hz): the clock's only quantum.
+#[cfg(feature = "bsh-clock")]
+const TICK_NS: u64 = 10_000_000;
+
+/// CLOCK_READ / THREAD_SLEEP for the parent shell: MONOTONIC ns = ticks × 10 ms
+/// (advances only while the kernel waits in HLT or sleeps; user mode runs with
+/// IF=0), sleep parks on the same ticks until the absolute deadline.
+#[cfg(feature = "bsh-clock")]
+pub(super) unsafe fn clock(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> Option<i32> {
+    let [(read, _), (sleep, _)] = clock_endpoints()?;
+    if rip == read as u64 + 10 && nr == u64::from(x86_wire::CLOCK_READ) {
+        if arg != 0 {
+            return Some(-22); // EINVAL：只有 CLOCK_MONOTONIC
+        }
+        let out = tail[0];
+        let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
+        if !bsh_channel::writable(out, 8, BASE, END, |i| pt.add(i).read_volatile()) {
+            return Some(-14);
+        }
+        (out as *mut u64).write_volatile(TIMER_TICKS.load(Ordering::Relaxed) as u64 * TICK_NS);
+        return Some(0);
+    }
+    if rip == sleep as u64 + 10 && nr == u64::from(x86_wire::THREAD_SLEEP) {
+        let target = (arg as u64).div_ceil(TICK_NS);
+        while (TIMER_TICKS.load(Ordering::Relaxed) as u64) < target {
+            // IRQ0 is the only unmasked source here; HLT wakes on the next tick.
+            core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+        }
+        return Some(0);
+    }
+    None
+}
+
 /// Archive-manifest program names for the parent shell (`type`, Tab completion):
 /// the NUL-separated list in registry order. Returns the required byte count;
 /// copies only when `cap` is large enough and every destination page is a
@@ -962,6 +1005,20 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
     }
     #[cfg(feature = "bsh-stdio")]
     for (addr, word) in endpoints()? {
+        let last = addr.checked_add(10)?;
+        if flags(&image, addr & !4095) != 5 || flags(&image, last & !4095) != 5 {
+            return None;
+        }
+        let code = core::slice::from_raw_parts(addr as *const u8, 11);
+        if code[..4] != [0x49, 0x89, 0xca, 0xb8]
+            || code[4..8] != word.to_le_bytes()
+            || code[8..] != [0x0f, 5, 0xc3]
+        {
+            return None;
+        }
+    }
+    #[cfg(feature = "bsh-clock")]
+    for (addr, word) in clock_endpoints()? {
         let last = addr.checked_add(10)?;
         if flags(&image, addr & !4095) != 5 || flags(&image, last & !4095) != 5 {
             return None;

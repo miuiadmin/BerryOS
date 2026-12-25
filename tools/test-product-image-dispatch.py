@@ -156,7 +156,7 @@ esac
         self.assertIn("--features bsh-session,bsh-exec", x86_pack)
         self.assertIn("--features bsh-start", x86_pack)
         self.assertIn("--features berry-libc/x86-guest-input --features berry-sys/x86-guest-spawn --features x86-guest-exec", x86_pack)
-        self.assertIn('"$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-exec', x86_pack)
+        self.assertIn('"$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-clock', x86_pack)
         # Manifest commands: xcoreutils bins at distinct image bases, maps beside the
         # ELFs, the archive manifest (no baked child metadata in the kernel), and the
         # identity fields baked from the same semver source as .berryver.
@@ -170,6 +170,11 @@ esac
         self.assertIn('BERRYOS_VERSION="$semver"', x86_pack)
         self.assertIn("BERRYOS_BOARD=x86-uefi-virt BERRYOS_FORM=server-headless", x86_pack)
         self.assertIn("--manifest-path user/bins/xcoreutils/Cargo.toml", x86_pack)
+        # Clock for the shell: bsh links the clock stubs, the kernel bakes and
+        # serves them on the PIT tick source, and the audit pins all eight stubs.
+        self.assertIn("--features x86-guest-clock", x86_pack)
+        self.assertIn("--features bsh-session,bsh-exec,bsh-clock", x86_pack)
+        self.assertIn('--guest-clock', x86_pack)
         self.assertIn('python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest"', x86_pack)
         for name in ("true", "false", "sysinfo", "seq"):
             self.assertIn(f'"{name}=$td/$t/release/{name}:$td/$t/release/{name}.map"', x86_pack)

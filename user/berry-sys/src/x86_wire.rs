@@ -18,3 +18,9 @@ pub const PROCESS_SPAWN: u32 = TAG | 0x54;
 // list and copies it only when `cap` is large enough (listxattr-style).
 #[allow(dead_code)] // only the exec experiment links the programs stub
 pub const PROCESS_LIST: u32 = TAG | 0x55;
+// Clock for the x86 guest: the same ABI numbers as the ARM64 kernel
+// (CLOCK_READ 0x61, THREAD_SLEEP 0x37) inside the private x86 tag.
+#[allow(dead_code)] // only the clock-enabled guest links these stubs
+pub const CLOCK_READ: u32 = TAG | 0x61;
+#[allow(dead_code)] // only the clock-enabled guest links these stubs
+pub const THREAD_SLEEP: u32 = TAG | 0x37;

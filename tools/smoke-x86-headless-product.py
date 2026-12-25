@@ -49,7 +49,7 @@ if str(TOOLS) not in sys.path:
 from imgledger import LedgerError, X86_BOOT_ENTRIES, fat_files, image_mismatches  # noqa: E402
 from mkapp import _cpio_entries_typed  # noqa: E402
 
-SCHEMA = "berry.x86-headless-product.v5"
+SCHEMA = "berry.x86-headless-product.v6"
 LOG, RECORD = "console.log", "receipt.json"
 TOPOLOGY = ("qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage "
             "snapshot=on -vga none -serial stdio -nic none -no-reboot -d exec")
@@ -64,6 +64,9 @@ CHILD_SYMBOLS = ("_start", "__berry_x86_channel_recv", "__berry_x86_channel_send
 RUN_ORDER = ("sysinfo", "true", "false", "seq", "seq", "true", "sysinfo")
 TAB_TRUE = b"true \n"        # 编辑器对 tr<TAB> 的回显：补全后的整行
 TAB_SYSINFO = b"sysinfo \n"  # 同上，sy<TAB>
+# x86 客机时钟（内核 bsh-clock：PIT 100Hz，MONOTONIC = ticks × 10ms）：uptime 的秒数
+# 与 sleep 1 的墙钟时间在真实启动时捕获进回执，离线复核断言 n2 ≥ n1 + 1、墙钟 ≥ 0.9s。
+UPTIME_RE = rb"(up [0-9]+s)\n"
 NOT_FOUND = b"bsh: run: nosuch: not found\n"
 SEQ_USAGE = b"seq: usage: seq [FIRST] LAST\n"
 SESSION_TAIL = (b"X86 bsh output EOF\nX86 bsh CRT argv + TLS ok, user mappings revoked\n"
@@ -99,7 +102,7 @@ def uname_line(identity: dict) -> bytes:
     return f"BerryOS {identity['machine']} {identity['semver']}\n".encode()
 
 
-def expected_dialogue(B, tokens, identity):
+def expected_dialogue(B, tokens, identity, clocks):
     """READY → uname/$? → sysinfo/$? → true/$? → false/$? → run nosuch/$? → echo×N → exit 7
     → 新会话提示符（纯函数，--verify 共用）。"""
     out = B["dialogue"]([])
@@ -124,10 +127,31 @@ def expected_dialogue(B, tokens, identity):
     out += b"type nosuch\nnosuch not found\n" + PROMPT
     out += TAB_TRUE + PROMPT
     out += TAB_SYSINFO + sysinfo_body(identity) + PROMPT
+    out += uptime_lines(clocks)
     for token in tokens:
         value = token.encode("ascii")
         out += b"echo " + value + b"\n" + value + b"\n" + PROMPT
     return out + b"exit 7\n" + SESSION_TAIL + PROMPT
+
+
+def uptime_lines(clocks) -> bytes:
+    """`uptime` → `up Ns`；`sleep 1`；`uptime` → `up Ms`（M ≥ N + 1），逐字节回放。"""
+    first, second = clocks["uptime"]
+    return (b"uptime\n" + first.encode("ascii") + b"\n" + PROMPT + b"sleep 1\n" + PROMPT
+            + b"uptime\n" + second.encode("ascii") + b"\n" + PROMPT)
+
+
+def check_clocks(clocks) -> None:
+    if not isinstance(clocks, dict) or set(clocks) != {"uptime", "sleep_wall_s"}:
+        raise ValueError("bad clock record")
+    first, second = clocks["uptime"]
+    if (not isinstance(first, str) or not isinstance(second, str)
+            or not re.fullmatch(r"up [0-9]+s", first) or not re.fullmatch(r"up [0-9]+s", second)
+            or int(first[3:-1]) > 10_000 or int(second[3:-1]) < int(first[3:-1]) + 1):
+        raise ValueError("uptime not monotonic across sleep 1")
+    wall = clocks["sleep_wall_s"]
+    if not isinstance(wall, (int, float)) or not 0.9 <= wall <= 60:
+        raise ValueError("sleep 1 wall time out of range")
 
 
 def interact_exec_session(B, vm, out, qmp, identity):
@@ -135,25 +159,31 @@ def interact_exec_session(B, vm, out, qmp, identity):
     后才发下一行；随机挑战只在到达该步时生成；终态 0.25s 内无新输出。"""
     deadline = time.monotonic() + 150
     data, expected, tokens = b"", B["dialogue"]([]), []
-    plan = [(b"uname", b"uname\n" + uname_line(identity) + PROMPT),
-            (b"echo $?", b"echo $?\n0\n" + PROMPT),
-            (b"sysinfo", b"sysinfo\n" + sysinfo_body(identity) + PROMPT),
-            (b"echo $?", b"echo $?\n0\n" + PROMPT),
-            (b"true", b"true\n" + PROMPT),
-            (b"echo $?", b"echo $?\n0\n" + PROMPT),
-            (b"false", b"false\n" + PROMPT),
-            (b"echo $?", b"echo $?\n1\n" + PROMPT),
-            (b"seq 2 4", b"seq 2 4\n2\n3\n4\n" + PROMPT),
-            (b"echo $?", b"echo $?\n0\n" + PROMPT),
-            (b"seq 9 x", b"seq 9 x\n" + SEQ_USAGE + PROMPT),
-            (b"echo $?", b"echo $?\n1\n" + PROMPT),
-            (b"run nosuch", b"run nosuch\n" + NOT_FOUND + PROMPT),
-            (b"echo $?", b"echo $?\n127\n" + PROMPT),
-            (b"type true", b"type true\ntrue is /bin/true\n" + PROMPT),
-            (b"type seq", b"type seq\nseq is /bin/seq\n" + PROMPT),
-            (b"type nosuch", b"type nosuch\nnosuch not found\n" + PROMPT),
-            (b"tr\t", TAB_TRUE + PROMPT),
-            (b"sy\t", TAB_SYSINFO + sysinfo_body(identity) + PROMPT)]
+    clocks = {"uptime": [], "sleep_wall_s": None}
+    pattern, sent_at = None, None
+    # (command, exact reply | None, regex | None)：正则步的回复在到达时匹配并钉进期望。
+    plan = [(b"uname", b"uname\n" + uname_line(identity) + PROMPT, None),
+            (b"echo $?", b"echo $?\n0\n" + PROMPT, None),
+            (b"sysinfo", b"sysinfo\n" + sysinfo_body(identity) + PROMPT, None),
+            (b"echo $?", b"echo $?\n0\n" + PROMPT, None),
+            (b"true", b"true\n" + PROMPT, None),
+            (b"echo $?", b"echo $?\n0\n" + PROMPT, None),
+            (b"false", b"false\n" + PROMPT, None),
+            (b"echo $?", b"echo $?\n1\n" + PROMPT, None),
+            (b"seq 2 4", b"seq 2 4\n2\n3\n4\n" + PROMPT, None),
+            (b"echo $?", b"echo $?\n0\n" + PROMPT, None),
+            (b"seq 9 x", b"seq 9 x\n" + SEQ_USAGE + PROMPT, None),
+            (b"echo $?", b"echo $?\n1\n" + PROMPT, None),
+            (b"run nosuch", b"run nosuch\n" + NOT_FOUND + PROMPT, None),
+            (b"echo $?", b"echo $?\n127\n" + PROMPT, None),
+            (b"type true", b"type true\ntrue is /bin/true\n" + PROMPT, None),
+            (b"type seq", b"type seq\nseq is /bin/seq\n" + PROMPT, None),
+            (b"type nosuch", b"type nosuch\nnosuch not found\n" + PROMPT, None),
+            (b"tr\t", TAB_TRUE + PROMPT, None),
+            (b"sy\t", TAB_SYSINFO + sysinfo_body(identity) + PROMPT, None),
+            (b"uptime", None, UPTIME_RE),
+            (b"sleep 1", b"sleep 1\n" + PROMPT, None),
+            (b"uptime", None, UPTIME_RE)]
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not select.select([vm.stdout], [], [], remaining)[0]:
@@ -164,29 +194,53 @@ def interact_exec_session(B, vm, out, qmp, identity):
         if not chunk or len(data) > 262144:
             raise RuntimeError("truncated or oversized serial receipt")
         seen = B["body"](data)
-        if not expected.startswith(seen.removesuffix(b"\r")):
-            raise RuntimeError("unexpected COM1 output")
-        if seen != expected:
+        # 正则步期间 seen 可领先于 expected（回复尚待匹配）；其余时刻 must be a prefix.
+        norm = seen.removesuffix(b"\r")
+        ahead = pattern is not None and norm.startswith(expected)
+        if not ahead and not expected.startswith(norm):
+            at = next((i for i, (a, b) in enumerate(zip(norm, expected)) if a != b), min(len(norm), len(expected)))
+            raise RuntimeError(f"unexpected COM1 output at {at}: seen={norm[max(0, at - 30):at + 40]!r} "
+                               f"want={expected[max(0, at - 30):at + 40]!r}")
+        if pattern is not None:
+            # 正则步：回显后的回复以提示符收尾才匹配；匹配即钉为逐字节期望。
+            if not seen.endswith(PROMPT) or len(seen) <= len(expected):
+                continue
+            reply = seen[len(expected):-len(PROMPT)]
+            found = re.fullmatch(pattern, reply)
+            if not found:
+                raise RuntimeError(f"clock reply drift: {reply!r}")
+            clocks["uptime"].append(found.group(1).decode("ascii"))
+            expected, pattern = seen, None
+        elif seen != expected:
             continue
         if expected.endswith(SESSION_TAIL + PROMPT):
             if select.select([vm.stdout], [], [], 0.25)[0] or vm.poll() is not None:
                 raise RuntimeError("unstable terminal receipt")
-            return tokens
+            check_clocks(clocks)
+            return tokens, clocks
         B["require_halt"](qmp)
+        if sent_at is not None:
+            clocks["sleep_wall_s"] = round(time.monotonic() - sent_at, 2)
+            sent_at = None
         if plan:
-            command, reply = plan.pop(0)
+            command, reply, pattern = plan.pop(0)
         elif len(tokens) < CHALLENGES:
             token = secrets.token_hex(4)
             if token in tokens:
                 raise RuntimeError("duplicate challenge")
             tokens.append(token)
             value = token.encode("ascii")
-            command, reply = b"echo " + value, b"echo " + value + b"\n" + value + b"\n" + PROMPT
+            command, reply, pattern = b"echo " + value, b"echo " + value + b"\n" + value + b"\n" + PROMPT, None
         else:
-            command, reply = b"exit 7", b"exit 7\n" + SESSION_TAIL + PROMPT
+            command, reply, pattern = b"exit 7", b"exit 7\n" + SESSION_TAIL + PROMPT, None
         if len(command) >= 16:
             raise RuntimeError("command exceeds UART FIFO")
-        expected += reply
+        if pattern is None:
+            expected += reply
+        else:
+            expected = seen + command + b"\n"
+        if command == b"sleep 1":
+            sent_at = time.monotonic()
         vm.stdin.write(command + b"\n")
         vm.stdin.flush()
 
@@ -218,7 +272,7 @@ def program_stubs(symbols, name):
 
 
 def check_exec_session_path(B, symbols, pcs):
-    """执行轨迹：首会话 = 父书挡 + 22 条命令 + 8 个 spawn 窗（按运行序 sysinfo/true/false/
+    """执行轨迹：首会话 = 父书挡 + 25 条命令（含 uptime/sleep 1/uptime）+ 8 个 spawn 窗（按运行序 sysinfo/true/false/
     seq/seq/true/sysinfo 七活窗 + 一拒绝窗）：每活窗单一程序归属且本程序 `_start` 为首个
     子桩、四桩齐备、拒绝窗零子桩、子桩不逸出；exit 后新会话进入 interactive 并停在等待点。"""
     if not isinstance(pcs, list) or any(type(i) is not int for i in pcs):
@@ -230,7 +284,7 @@ def check_exec_session_path(B, symbols, pcs):
     parent = [pc for pc in first if pc != spawn and pc not in every and pc != wait]
     if (first[:2] != [entry, interactive] or first[-2:] != [line, leave]
             or [pc for pc in parent if pc != line] != [entry, interactive, leave]
-            or parent.count(line) != 22):
+            or parent.count(line) != 25):
         raise ValueError("parent bookends or command count drift")
     if not all(i and pcs[i - 1] == wait for i, pc in enumerate(first) if pc == line):
         raise ValueError("command without a keyboard wait")
@@ -351,16 +405,26 @@ def main(code: Path, variables: Path, image: Path, manifest: Path, plan: Path, o
                             text=True).stdout.strip()
     before = sha256_file(image)
     out.mkdir(parents=True)
+    holder: list = []
+
+    def drive(vm, out_, qmp, screen=None):
+        tokens, clocks = interact_exec_session(B, vm, out_, qmp, identity)
+        holder.append(clocks)
+        return tokens
+
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         tokens, pcs = B["boot"](Path(tmp), code, variables, image, out / LOG, symbols, False,
-                                drive_guest=lambda vm, out_, qmp, screen=None:
-                                interact_exec_session(B, vm, out_, qmp, identity),
+                                drive_guest=drive,
                                 validate=lambda sym, trace: check_exec_session_path(B, sym, trace))
     if sha256_file(image) != before:
         raise ValueError("source disk changed")
     counts = check_exec_session_path(B, symbols, pcs)
+    clocks = holder[0]
+    if B["body"](B["read_record"](out / LOG)) != expected_dialogue(B, tokens, identity, clocks):
+        raise ValueError("clock transcript drift")
     record = {
         "schema": SCHEMA, "commit": commit,
+        "clock": clocks,
         "product": doc["product"]["name"], "form": doc["product"]["form"], "arch": "x86_64",
         "board": doc["product"]["board"], "identity": identity,
         "image_size_mib": doc["storage"]["image_size_mib"],
@@ -407,7 +471,9 @@ def verify(out: Path, commit: str, image: Path | None = None) -> dict:
     if (not isinstance(tokens, list) or len(tokens) != CHALLENGES
             or any(not re.fullmatch(r"[0-9a-f]{8}", t) for t in tokens) or len(set(tokens)) != len(tokens)):
         raise ValueError("bad challenge tokens")
-    if B["body"](log) != expected_dialogue(B, tokens, identity):
+    clocks = r.get("clock")
+    check_clocks(clocks)
+    if B["body"](log) != expected_dialogue(B, tokens, identity, clocks):
         raise ValueError("serial dialogue drift")
     if image is not None:
         if sha256_file(image) != r["image"]:
@@ -418,7 +484,7 @@ def verify(out: Path, commit: str, image: Path | None = None) -> dict:
         if children != {"bsh": r["bsh"], **r["children"]} or semver != identity["semver"]:
             raise ValueError("archive children or .berryver drift")
     return dict(schema=SCHEMA, commit=commit, image=r["image"][:12], tokens=tokens,
-                identity=identity, image_bound=image is not None)
+                identity=identity, clock=clocks, image_bound=image is not None)
 
 
 if __name__ == "__main__":
