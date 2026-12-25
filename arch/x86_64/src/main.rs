@@ -75,7 +75,7 @@ global_asm!(
     "    .long 4",              // descsz
     "    .long 18",             // XEN_ELFNOTE_PHYS32_ENTRY
     "    .asciz \"Xen\"",
-    "    .long _start",         // 32 位物理入口（链接基址 0x100000 < 4GiB）
+    "    .long _start",         // 32 位物理入口（链接基址 0x4000000 < 4GiB）
     // rustc 1.97 默认 Intel 语法（本仓 aarch64 全线 AT&T——显式钉死防漂）
     options(att_syntax)
 );
@@ -1738,7 +1738,7 @@ fn efi_rootfs_payload(pa: usize, len: usize) -> Option<(usize, &'static [u8], Us
     extern "C" { static __kernel_end: u8; }
     if pa & 0xfff != 0 || len == 0 || len > 64 * 1024 { return None; }
     let end = pa.checked_add(len)?.checked_add(0xfff)? & !0xfff;
-    if pa < 0x100000 || end > 0x10000000 || pa < core::ptr::addr_of!(__kernel_end) as usize
+    if pa < 0x400_0000 || end > 0x10000000 || pa < core::ptr::addr_of!(__kernel_end) as usize
         || (pa < USER_STACK_TOP && USER_CODE_VA < end) { return None; }
     // The paired v3 EFI loader retained the read-only archive pages.
     let archive = unsafe { core::slice::from_raw_parts(pa as *const u8, len) };

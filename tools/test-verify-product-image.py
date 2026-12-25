@@ -291,12 +291,19 @@ class X86GptRederiveTest(unittest.TestCase):
         elf[4] = 2
         struct.pack_into("<Q", elf, 0x20, 64)
         struct.pack_into("<HH", elf, 0x36, 56, 1)
-        struct.pack_into("<IIQQQQQQ", elf, 64, 1, 0, 0, 0, 0x100000, 0, 0x100001, 0x1000)
+        # Linked at 64 MiB (arch/x86_64/link-x86.ld) with a 4 MiB LOAD span limit.
+        struct.pack_into("<IIQQQQQQ", elf, 64, 1, 0, 0, 0, 0x4000000, 0, 0x400001, 0x1000)
         self.kernel.write_bytes(bytes(elf))
         spill = self.sources("--arch", "x86_64", "--efi", str(self.efi),
                              "--kernel", str(self.kernel), "--rootfs", str(self.rootfs))
-        self.assertEqual(spill.returncode, 1, "sources must refuse a kernel spanning past 2 MiB")
+        self.assertEqual(spill.returncode, 1, "sources must refuse a kernel spanning past 68 MiB")
         self.assertIn("跨度", spill.stdout + spill.stderr)
+        struct.pack_into("<IIQQQQQQ", elf, 64, 1, 0, 0, 0, 0x100000, 0, 0x1000, 0x1000)
+        self.kernel.write_bytes(bytes(elf))
+        elsewhere = self.sources("--arch", "x86_64", "--efi", str(self.efi),
+                                 "--kernel", str(self.kernel), "--rootfs", str(self.rootfs))
+        self.assertEqual(elsewhere.returncode, 1, "sources must refuse a kernel linked off 64 MiB")
+        self.assertIn("链接基址", elsewhere.stdout + elsewhere.stderr)
         self.kernel.write_bytes(b"stub-x86-kernel")
         missing = self.rederive()
         self.assertEqual(missing.returncode, 2 if "须 --rootfs" in missing.stdout else 1, missing.stdout + missing.stderr)

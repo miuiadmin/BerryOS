@@ -1354,8 +1354,22 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
 }
 
 pub(super) unsafe fn run(base: usize, pa: usize, len: usize) {
+    // The kernel image must not intersect the user windows: the parent shell
+    // window [BASE, END) and, with `bsh-exec`, the manifest windows 8+8i MiB.
+    // It links at 64 MiB (link-x86.ld), i.e. entirely above them.
+    extern "C" {
+        static _start: u8;
+    }
+    let (kernel_lo, kernel_hi) = (
+        core::ptr::addr_of!(_start) as usize,
+        core::ptr::addr_of!(__kernel_end) as usize,
+    );
+    #[cfg(feature = "bsh-exec")]
+    let windows_top = (8 + 8 * CHILD_CAP) << 20;
+    #[cfg(not(feature = "bsh-exec"))]
+    let windows_top = END;
     if base != BASE
-        || core::ptr::addr_of!(__kernel_end) as usize > BASE
+        || !(kernel_hi <= BASE || kernel_lo >= windows_top)
         || pa < END
         || pa % PAGE != 0
         || len == 0

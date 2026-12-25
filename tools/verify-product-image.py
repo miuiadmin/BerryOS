@@ -85,11 +85,12 @@ def kernel_elf_size_error(path: Path) -> str:
             "（不可启动：扩 bootloader/berrydump SCRATCH_SIZE 或缩内核）")
 
 
-# EFI geometry (x86_handoff.rs): the kernel stages at 1 MiB and the loader then
-# reserves the user window at exactly 2 MiB, so the kernel's physical LOAD span
-# must stay within [1, 2) MiB — a larger image fails to load with no hint.
-X86_KERNEL_BASE = 0x10_0000
-X86_KERNEL_SPAN_MAX = 0x10_0000
+# EFI geometry (arch/x86_64/link-x86.ld + x86_handoff.rs): the kernel links and
+# stages at 64 MiB and may span 4 MiB; the low memory below holds the parent
+# shell window [2, 8) MiB and the manifest windows 8+8i MiB, so an image linked
+# elsewhere or spanning past 68 MiB fails to load with no hint.
+X86_KERNEL_BASE = 0x400_0000
+X86_KERNEL_SPAN_MAX = 0x40_0000
 
 
 def kernel_span_oversize(path: Path) -> int:
@@ -99,7 +100,7 @@ def kernel_span_oversize(path: Path) -> int:
         return 0
     phoff = int.from_bytes(data[0x20:0x28], "little")
     phentsize, phnum = int.from_bytes(data[0x36:0x38], "little"), int.from_bytes(data[0x38:0x3a], "little")
-    top = X86_KERNEL_BASE
+    top, bottom = X86_KERNEL_BASE, None
     for i in range(phnum):
         off = phoff + i * phentsize
         if off + 56 > len(data):
@@ -108,14 +109,21 @@ def kernel_span_oversize(path: Path) -> int:
         paddr = int.from_bytes(data[off + 0x18:off + 0x20], "little")  # Elf64_Phdr.p_paddr
         memsz = int.from_bytes(data[off + 0x28:off + 0x30], "little")
         if p_type == 1:
+            bottom = paddr if bottom is None else min(bottom, paddr)
             top = max(top, paddr + memsz)
+    if bottom is None:
+        return 0
+    if bottom != X86_KERNEL_BASE:
+        return -1  # linked elsewhere: the loader bounds and the gates assume 64 MiB
     span = top - X86_KERNEL_BASE
     return span if span > X86_KERNEL_SPAN_MAX else 0
 
 
 def kernel_span_error(path: Path, span: int) -> str:
-    return (f"verify-product-image: KERNEL.ELF 物理跨度 {span}B > 1 MiB（内核须驻 [1,2) MiB："
-            "EFI 装载器在 2 MiB 预留用户窗，超限即 kernel load failed）")
+    if span < 0:
+        return f"verify-product-image: KERNEL.ELF 链接基址 ≠ 0x{X86_KERNEL_BASE:x}（几何裁决：内核驻 [64,68) MiB）"
+    return (f"verify-product-image: KERNEL.ELF 物理跨度 {span}B > {X86_KERNEL_SPAN_MAX >> 20} MiB"
+            "（内核须驻 [64,68) MiB：低内存是父窗 [2,8) 与子窗 8+8i MiB）")
 
 
 def source_mismatches(manifest_text: str, sources: dict[str, Path],
