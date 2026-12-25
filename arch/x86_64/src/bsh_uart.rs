@@ -1,8 +1,22 @@
 //! One IRQ-off user, one selected input device. No serial fallback on GOP.
-//! The interrupt acknowledges the edge; ONLY authorized recv consumes a byte.
+//! The serial receive interrupt drains the 16550 FIFO into a kernel ring so a
+//! whole command line (typed by a host harness in one write) survives while the
+//! shell is still processing the previous byte; ONLY authorized recv consumes
+//! a byte from the ring.
 use super::*;
+use core::sync::atomic::AtomicU8;
 
 static WAKES: AtomicUsize = AtomicUsize::new(0);
+
+// Software receive ring (x86 serial input): the handler appends at HEAD (a
+// wrapping byte index), the authorized receive consumes at TAIL; COUNT is the
+// number of valid bytes (≤ RING_LEN; a full ring drops the byte, as the 16550
+// did before). Ring bytes are only ever touched with interrupts masked.
+const RING_LEN: usize = 256;
+static mut RX_RING: [u8; RING_LEN] = [0; RING_LEN];
+static RX_HEAD: AtomicU8 = AtomicU8::new(0);
+static RX_TAIL: AtomicU8 = AtomicU8::new(0);
+static RX_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 // No call into Rust, no red-zone or SIMD use. Preserve both scratch registers.
 // Disarming the UART before EOI lets the next wait arm a fresh edge.
@@ -19,18 +33,49 @@ global_asm!(
     ".globl bsh_rx_irq",
     "bsh_rx_irq:",
     "pushq %rax",
+    "pushq %rcx",
     "pushq %rdx",
+    "pushq %rsi",
     "movw $0x3f9, %dx",
     "xorb %al, %al",
+    "outb %al, %dx",
+    "leaq {ring}(%rip), %rsi",
+    "1:",
+    "movw $0x3fd, %dx",
+    "inb %dx, %al",
+    "testb $1, %al",
+    "jz 2f",
+    "cmpq $256, {count}(%rip)",
+    "je 3f",
+    "movzbl {head}(%rip), %ecx",
+    "movw $0x3f8, %dx",
+    "inb %dx, %al",
+    "movb %al, (%rsi,%rcx)",
+    "incb %cl",
+    "movb %cl, {head}(%rip)",
+    "lock incq {count}(%rip)",
+    "jmp 1b",
+    "3:",
+    "movw $0x3f8, %dx",
+    "inb %dx, %al",
+    "jmp 1b",
+    "2:",
+    "movw $0x3f9, %dx",
+    "movb $1, %al",
     "outb %al, %dx",
     "lock incq {counter}(%rip)",
     "movb $0x20, %al",
     "outb %al, $0x20",
+    "popq %rsi",
     "popq %rdx",
+    "popq %rcx",
     "popq %rax",
     "iretq",
     ".popsection",
     counter = sym WAKES,
+    ring = sym RX_RING,
+    head = sym RX_HEAD,
+    count = sym RX_COUNT,
     options(att_syntax)
 );
 extern "C" {
@@ -42,6 +87,9 @@ extern "C" {
 pub(super) unsafe fn start() -> bool {
     WAKES.store(0, Ordering::Relaxed);
     BYTE.store(256, Ordering::Relaxed);
+    RX_HEAD.store(0, Ordering::Relaxed);
+    RX_TAIL.store(0, Ordering::Relaxed);
+    RX_COUNT.store(0, Ordering::Relaxed);
     if EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) {
         pic_init();
         outb(PIC1_DATA, 0xff);
@@ -99,6 +147,15 @@ pub(super) fn read() -> Option<u8> {
             .ok()
             .or_else(efi_keyboard::poll);
     }
+    // Ring first (bytes the handler already took off the 16550), then a byte
+    // that reached the FIFO without an interrupt taken yet.
+    if RX_COUNT.load(Ordering::Relaxed) != 0 {
+        let tail = RX_TAIL.load(Ordering::Relaxed);
+        let byte = unsafe { core::ptr::addr_of!(RX_RING).cast::<u8>().add(usize::from(tail)).read_volatile() };
+        RX_TAIL.store(tail.wrapping_add(1), Ordering::Relaxed);
+        RX_COUNT.fetch_sub(1, Ordering::Relaxed);
+        return Some(byte);
+    }
     unsafe {
         let state = inb(COM1 + 5);
         if state & 0x1f != 1 {
@@ -126,6 +183,10 @@ pub(super) fn wait() -> bool {
                 continue;
             }
             outb(COM1 + 1, 1);
+            if RX_COUNT.load(Ordering::Relaxed) != 0 {
+                outb(COM1 + 1, 0);
+                return true;
+            }
             let status = inb(COM1 + 5);
             if status & 0x1f != 0 {
                 outb(COM1 + 1, 0);

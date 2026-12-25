@@ -61,6 +61,7 @@ arch/x86_64/src/bsh_start.rs::bsh_pt	arch
 arch/x86_64/src/bsh_start.rs::child_pt	arch
 arch/x86_64/src/bsh_start.rs::sys_user_rsp	arch
 arch/x86_64/src/bsh_start.rs::sysret_main_rsp	arch
+arch/x86_64/src/bsh_uart.rs::RX_RING	arch
 arch/x86_64/src/efi_window.rs::CSI_BUF	arch
 arch/x86_64/src/efi_window.rs::HISTORY	arch
 arch/x86_64/src/efi_window.rs::SCREEN	arch
