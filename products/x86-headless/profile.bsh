@@ -1,0 +1,8 @@
+# BerryOS x86 pure-Shell startup profile (archive entry etc/profile.bsh, read-only).
+# Executed once per session before the first prompt; the same line grammar as
+# the prompt. An image builder turns this disk into a headless run by appending
+# commands that end with a marker line (e.g. `echo E2E-DONE`): the host watches
+# the serial console for the marker and stops the VM. `exit` only closes the
+# session — the kernel opens a fresh one and runs this profile again.
+export SHELL=/bin/bsh
+export FORM=server-headless

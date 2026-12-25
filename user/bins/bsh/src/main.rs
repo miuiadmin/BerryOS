@@ -676,6 +676,33 @@ fn env_seed(vars: &mut Vec<(String, String)>) {
 /// status）。脚本内 `exit [n]` 带码真退、裸 `exit` 取当前 status（均经
 /// [`exit_arm`] 进程级退出，逐行循环随之终止）；脚本路不武装 Ctrl-C
 /// （int_arm 仅 interactive——与自验链同形记面）。恒不返回。
+/// x86 产品盘启动档（方向 5/12 的无头 e2e 原语）：`etc/motd` 原样打印（无尾换行
+/// 则补一个），`etc/profile.bsh` 逐行走 [`run_line`]（跳空行、剥 CRLF，与
+/// `bsh <file>` 同款）。两者皆归档只读条目（内核钉表）；缺席即静默。无头 e2e
+/// 的收场契约：启动档以标记行（如 `echo E2E-DONE`）结束，宿主在串口读到标记即停机；
+/// `exit` 只结束当前会话（内核 bsh-session 会开新会话并再跑启动档）。
+#[cfg(all(feature = "x86-guest-archive", target_arch = "x86_64", target_env = "musl"))]
+fn x86_profile(vars: &mut Vec<(String, String)>, status: &mut i32) {
+    let mut out = std::io::stdout();
+    if let Ok(banner) = bsh::x86archive::read("etc/motd") {
+        let _ = out.write_all(&banner);
+        if !banner.ends_with(b"\n") {
+            let _ = out.write_all(b"\n");
+        }
+    }
+    let Ok(script) = bsh::x86archive::read("etc/profile.bsh") else {
+        return;
+    };
+    for line in String::from_utf8_lossy(&script).split('\n') {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        run_line(line, vars, status, &mut out, &[]);
+    }
+    let _ = out.flush();
+}
+
 fn run_script(path: &str, vars: &mut Vec<(String, String)>, status: &mut i32) -> ! {
     if !valid_path(path) {
         eprintln!("usage: bsh <file>");
@@ -741,6 +768,10 @@ fn interactive(vars: &mut Vec<(String, String)>, status: &mut i32) -> ! {
     // M2 第 9 步：BSHRC.CFG 装载（静默——见 rc_load 头注；常规链尾与
     // --no-selftest 两路径同机生效）。
     rc_load(vars);
+    // x86 产品盘：归档内 etc/motd（提示符前横幅）与 etc/profile.bsh（启动档，
+    // 与提示符同一行文法、恰执行一次；`exit` 行 = 无头收场）。
+    #[cfg(all(feature = "x86-guest-archive", target_arch = "x86_64", target_env = "musl"))]
+    x86_profile(vars, status);
     let stdin = std::io::stdin();
     let mut sin = stdin.lock();
     let mut out = std::io::stdout();

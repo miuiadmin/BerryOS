@@ -3509,6 +3509,8 @@ image-product product:
     # → 三面对账（imgledger 三条 --entry / sources --arch x86_64）→ 定稿 plan → 发布
     # 三件套。OVMF 串口 bsh> 冒烟另走 just smoke-x86-headless-product（CI 接线）。
     pack_gpt_x86_product() {
+      # 启动档可参数化：X86_PROFILE 指向无头 e2e 档（just e2e-x86-headless）或默认交互档。
+      profile="${X86_PROFILE:-products/x86-headless/profile.bsh}"
       td="$PWD/cargo-target/x86-headless"
       t=x86_64-unknown-linux-musl
       mkdir -p "$td"
@@ -3586,7 +3588,8 @@ image-product product:
       python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
           "bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo" \
           "bin/seq=$td/$t/release/seq" "bin/wc=$td/$t/release/wc" \
-          "etc/x86-exec.manifest=$td/x86-exec.manifest"
+          "etc/x86-exec.manifest=$td/x86-exec.manifest" \
+          "etc/motd=products/x86-headless/motd" "etc/profile.bsh=$profile"
       HOST=$(rustc -vV | sed -n 's/^host: //p')
       CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
           cargo build --release --manifest-path tools/mkimage/Cargo.toml \
@@ -3700,6 +3703,28 @@ verify-product-image product:
 # .berryver 对账）、sysinfo（os/machine/board/form 四行）、true/false（$? 0/1）与 run nosuch
 # 拒绝（127）。只证明仿真启动、串口 Shell 与清单命令执行，不证明 Core 完整、通用
 # 装载器、持久化/网络、两家 VM 前台或实机。
+# 无头 e2e（方向 5）：归档内启动档跑完整条用例并以标记行收场，宿主零按键。
+e2e-x86-headless ovmf_code ovmf_vars:
+      #!/usr/bin/env bash
+      set -euo pipefail
+      X86_PROFILE=products/x86-headless/profile.e2e.bsh just image-product x86-headless
+      just verify-product-image x86-headless
+      bash tools/x86-headless-e2e.sh "{{ovmf_code}}" "{{ovmf_vars}}" \
+        out/products/x86-headless/berryos-x86-headless.img E2E-DONE > out/products/x86-headless/e2e.log
+      python3 - <<'PY'
+      import re
+      from pathlib import Path
+      text = Path("out/products/x86-headless/e2e.log").read_text(encoding="utf-8")
+      session = text[text.index("X86 bsh pages ready\n") + len("X86 bsh pages ready\n"):]
+      body = session[:session.index("bsh> ")]
+      # 启动档输出逐行：seq 2 4 | wc -l → 3；cat /n → 1 2 3；追加后 cat /n → 1 2 3 1..9；
+      # sysinfo | wc -l → 4；标记行收场（内建不进管道，故 cat 不接 |）。
+      lines = [l for l in body.splitlines() if l and not l.startswith("BerryOS core-x86_64") and not l.startswith("manifest commands:")]
+      assert lines == ["3", "1", "2", "3", *[str(i) for i in (1, 2, 3, *range(1, 10))], "4", "E2E-DONE"], lines
+      assert session.count("bsh> ") >= 1 and "FAIL" not in text and "e2e: PASS" in text, session[-200:]
+      print("e2e-x86-headless: PASS", lines)
+      PY
+
 smoke-x86-headless-product ovmf_code ovmf_vars:
     #!/bin/sh
     set -e

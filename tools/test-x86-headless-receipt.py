@@ -56,8 +56,8 @@ ARCHIVE = {"berryver": "0123abcd-dirty|level 1|v0.2.1-beta.15",
            "wc 351064 2812eb0 2812f48 2812f51 2812f5c\n"}
 
 
-def trace(sym, *, live_order=None, child_in_rejected=False, run_line=46, new_session=True,
-          pipe_gaps=True, drains=True):
+def trace(sym, *, live_order=None, child_in_rejected=False, run_line=50, new_session=True,
+          pipe_gaps=True, drains=True, profile=True):
     """Parent landmarks for the 46 dialogue commands. Every spawn is a capturing
     spawn (the product shell has no direct stub): live windows open at #3
     sysinfo, #5 true, #7 false, #9 seq, #11 seq, #18 true (Tab), #19 sysinfo
@@ -70,8 +70,11 @@ def trace(sym, *, live_order=None, child_in_rejected=False, run_line=46, new_ses
     ram_read, ram_write, ram_list = sym["ramfs_read"], sym["ramfs_write"], sym["ramfs_list"]
     stubs = lambda name: [sym[f"{name}_{n}"] for n in S["CHILD_SYMBOLS"]]
     order = live_order if live_order is not None else stubs(S["RUN_ORDER"][0])
+    # Startup profile: run_line's first appearance sits right after interactive
+    # (no keyboard wait); it is the +1 in run_line = 50.
+    pcs = [entry, interactive] + ([line] if profile else [])
     # uname/echo (#1-2), sysinfo (#3 window + drain), echo (#4) ...
-    pcs = [entry, interactive, wait, line, wait, line, wait, line, capture, *order] + ([read] if drains else []) + [wait, line]
+    pcs += [wait, line, wait, line, wait, line, capture, *order] + ([read] if drains else []) + [wait, line]
     # ... true (#5)/echo (#6), false (#7)/echo (#8), seq (#9)/echo (#10), seq (#11)/echo (#12)
     for name in S["RUN_ORDER"][1:5]:
         pcs += [wait, line, capture, *stubs(name)] + ([read] if drains else []) + [wait, line]
@@ -84,7 +87,7 @@ def trace(sym, *, live_order=None, child_in_rejected=False, run_line=46, new_ses
     pcs += [wait, line, capture, *stubs("true"), read]
     # ... sy<TAB> (#19), builtins #20-32 (clock; archive view with ramfs_list/read transfers) ...
     pcs += [wait, line, capture, *stubs("sysinfo"), read]
-    for k in range(run_line - 33):
+    for k in range(run_line - 37):
         pcs += [wait, line, ram_list, ram_read] if k == 3 else [wait, line]
     # ... pipes #33-35 ...
     for first, second in zip(S["RUN_ORDER"][7:13:2], S["RUN_ORDER"][8:13:2]):
@@ -101,11 +104,15 @@ def trace(sym, *, live_order=None, child_in_rejected=False, run_line=46, new_ses
     pcs += [wait, line, sym["ramfs_remove"]]
     pcs += [wait, line, ram_read]
     pcs += [wait, line]
+    # ... startup profile evidence #44-46: echo $SHELL, echo $FORM, ls etc ...
+    pcs += [wait, line]
+    pcs += [wait, line]
+    pcs += [wait, line, ram_list]
     for _ in range(2):
         pcs += [wait, line]
     pcs += [wait, line, leave]
     if new_session:
-        pcs += [entry, interactive, wait]
+        pcs += [entry, interactive, line, wait]
     return pcs
 
 
@@ -171,7 +178,7 @@ class ReceiptTest(unittest.TestCase):
     def test_exec_session_trace_validator(self):
         sym = symbols()
         ok = S["check_exec_session_path"](B, sym, trace(sym))
-        self.assertEqual(ok["run_line"], 46)
+        self.assertEqual(ok["run_line"], 50)
         self.assertEqual(ok["spawn_windows"], 16)
         self.assertEqual(ok["windows"], [["sysinfo", 5], ["true", 5], ["false", 5], ["seq", 5], ["seq", 5],
                                          ["true", 5], ["sysinfo", 5], ["seq", 5], ["wc", 5], ["sysinfo", 5],
@@ -180,7 +187,7 @@ class ReceiptTest(unittest.TestCase):
         # is not a pipe: the transfer stubs are part of the contract.
         with self.assertRaises(ValueError):
             S["check_exec_session_path"](B, sym, trace(sym, pipe_gaps=False))
-        self.assertEqual(ok["new_session_pcs"], 3)
+        self.assertEqual(ok["new_session_pcs"], 4)  # entry, interactive, profile line, wait
         # Window order follows the dialogue (sysinfo, true, false, seq, seq, true,
         # sysinfo), not the archive manifest order (true, false, sysinfo, seq): the
         # first-appearance order of TB starts inside a window is not a contract.
@@ -193,7 +200,8 @@ class ReceiptTest(unittest.TestCase):
             "start not first": trace(sym, live_order=[sym["sysinfo___berry_x86_channel_recv"], sym["sysinfo__start"],
                                                        sym["sysinfo___berry_x86_channel_send"], sym["sysinfo___berry_x86_process_exit"]]),
             "child in rejected window": trace(sym, child_in_rejected=True),
-            "command drift": trace(sym, run_line=45),
+            "command drift": trace(sym, run_line=49),
+            "profile line after a wait": trace(sym, profile=False),
             "undrained window": trace(sym, drains=False),
             "no new session": trace(sym, new_session=False),
         }
@@ -226,6 +234,11 @@ class ReceiptTest(unittest.TestCase):
         clocks = {"uptime": ["up 0s", "up 1s"], "sleep_wall_s": 1.0}
         text = S["expected_dialogue"](B, ["0123abcd", "89abcdef"], ident, clocks, archive)
         self.assertIn(b"bsh> ls /\n.berryver\nbin\netc\nbsh> ls bin\nbsh\nfalse\nseq\nsysinfo\ntrue\nwc\nbsh> ", text)
+        # Startup banner before the first prompt; the profile's exports are visible.
+        self.assertIn(b"X86 bsh pages ready\nBerryOS core-x86_64 \xe2\x80\x94 pure Shell (bsh)\n"
+                      b"manifest commands: true false sysinfo seq wc \xc2\xb7 pipes \xc2\xb7 RAM files (reboot-volatile)\nbsh> uname\n", text)
+        self.assertIn(b"bsh> echo $SHELL\n/bin/bsh\nbsh> echo $FORM\nserver-headless\nbsh> ls etc\nmotd\nprofile.bsh\n"
+                      b"x86-exec.manifest\nbsh> ", text)
         self.assertIn(b"bsh> seq 2 4 | wc -l\n3\nbsh> sysinfo | wc -l\n4\nbsh> seq 9 | wc -l\n9\nbsh> ", text)
         # RAM files: written by a captured command, read back, appended, listed, removed.
         self.assertIn(b"bsh> seq 1 3 > /n\nbsh> cat /n\n1\n2\n3\nbsh> seq 9 >> /n\nbsh> cat /n\n1\n2\n3\n1\n", text)
@@ -270,7 +283,7 @@ class ReceiptTest(unittest.TestCase):
     def test_expected_dialogue_matches_fixture_log(self):
         r = json.loads((self.ev / "receipt.json").read_text(encoding="utf-8"))
         self.assertEqual(hashlib.sha256(LOG).hexdigest(), r["log"])
-        self.assertEqual(r["schema"], "berry.x86-headless-product.v9")
+        self.assertEqual(r["schema"], "berry.x86-headless-product.v10")
         self.assertEqual(B["body"](LOG), S["expected_dialogue"](B, r["tokens"], r["identity"], r["clock"], r["archive"]))
         S["check_clocks"](r["clock"])
         S["check_archive"](r["archive"], r["identity"])

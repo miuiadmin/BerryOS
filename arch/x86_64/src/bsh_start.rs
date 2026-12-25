@@ -1262,6 +1262,13 @@ fn pinned(archive: &[u8]) -> Option<&[u8]> {
             {
                 return None;
             }
+            // The shell's startup banner and profile are the two read-only
+            // `etc/` entries beside the manifest (each ≤ 4 KiB; the archive
+            // view serves them to bsh, which runs the profile once per boot).
+            #[cfg(feature = "bsh-archive")]
+            if matches!(item.name, "etc/motd" | "etc/profile.bsh") && item.data.len() <= 4096 {
+                continue;
+            }
             #[cfg(feature = "bsh-exec")]
             if item.name == MANIFEST && manifest.is_none() && item.data.len() <= MANIFEST_MAX {
                 manifest = Some(item.data);
