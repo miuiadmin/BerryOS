@@ -827,6 +827,11 @@ impl editor::TabSource for RealSrc {
         if h != 0 {
             cpio_names(h, b"bin/", &mut |name| out.push(name.to_vec()));
         }
+        // x86 换窗 spawn 档：清单程序（内核 PROCESS_LIST 单源）与 rootfs bin/
+        // 同为命令候选，由 berry-complete 去重。
+        for program in bsh::x86programs::list() {
+            out.push(program.into_bytes());
+        }
     }
 
     fn entries(&mut self, dir: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
@@ -5688,6 +5693,10 @@ fn type_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     if BUILTINS.contains(&name) {
         (format!("{} is a shell builtin\n", name).into_bytes(), 0)
     } else if cpio_find(rootfs_h(), format!("bin/{}", name).as_bytes()).is_some() {
+        (format!("{} is /bin/{}\n", name, name).into_bytes(), 0)
+    } else if bsh::x86programs::list().iter().any(|program| program == name) {
+        // x86 换窗 spawn 档：清单程序住在归档 bin/<name>，注册表在内核
+        // （PROCESS_LIST 单源）——与 rootfs 档同一文案，不另立第二名单。
         (format!("{} is /bin/{}\n", name, name).into_bytes(), 0)
     } else {
         writeln!(out, "{} not found", name).unwrap();

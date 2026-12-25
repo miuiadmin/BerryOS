@@ -16,11 +16,12 @@ fn main() {
                               ("__berry_x86_channel_send", "SEND"),
                               ("__berry_x86_channel_recv", "RECV"),
                               ("__berry_x86_object_wait_one", "WAIT"),
-                ("__berry_x86_guest_spawn", "SPAWN")] {
+                ("__berry_x86_guest_spawn", "SPAWN"),
+                ("__berry_x86_guest_programs", "PROGRAMS")] {
             if key == "WAIT" && std::env::var_os("CARGO_FEATURE_BSH_INPUT").is_none() {
                 continue;
             }
-            if key == "SPAWN" && std::env::var_os("CARGO_FEATURE_BSH_EXEC").is_none() {
+            if matches!(key, "SPAWN" | "PROGRAMS") && std::env::var_os("CARGO_FEATURE_BSH_EXEC").is_none() {
                 continue;
             }
             if matches!(key, "SEND" | "RECV") && std::env::var_os("CARGO_FEATURE_BSH_STDIO").is_none() {

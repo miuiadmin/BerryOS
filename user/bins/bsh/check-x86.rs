@@ -238,7 +238,7 @@ struct Stub {
     trap: u64,
 }
 
-const STUBS: [Stub; 5] = [
+const STUBS: [Stub; 6] = [
     Stub {
         symbol: "__berry_x86_process_exit",
         section: ":(.text.berry_x86_exit)",
@@ -271,6 +271,12 @@ const STUBS: [Stub; 5] = [
         symbol: "__berry_x86_guest_spawn",
         section: ":(.text.berry_x86_spawn)",
         code: &[0xb8, 0x54, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3],
+        trap: 5,
+    },
+    Stub {
+        symbol: "__berry_x86_guest_programs",
+        section: ":(.text.berry_x86_programs)",
+        code: &[0xb8, 0x55, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3],
         trap: 5,
     },
 ];
