@@ -68,6 +68,52 @@ mod x86_guest {
     const _: () = assert!(x86_wire::CLOCK_READ == x86_wire::TAG | nr::CLOCK_READ as u32);
     #[cfg(feature = "x86-guest-clock")]
     const _: () = assert!(x86_wire::THREAD_SLEEP == x86_wire::TAG | nr::THREAD_SLEEP as u32);
+    #[cfg(feature = "x86-guest-ramfs")]
+    core::arch::global_asm!(
+        ".pushsection .text.berry_x86_ramfs_list,\"ax\",@progbits",
+        ".globl __berry_x86_ramfs_list",
+        ".hidden __berry_x86_ramfs_list",
+        ".type __berry_x86_ramfs_list,@function",
+        "__berry_x86_ramfs_list:",
+        "    movl $0x2152005b, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_ramfs_list, .-__berry_x86_ramfs_list",
+        ".popsection",
+        ".pushsection .text.berry_x86_ramfs_read,\"ax\",@progbits",
+        ".globl __berry_x86_ramfs_read",
+        ".hidden __berry_x86_ramfs_read",
+        ".type __berry_x86_ramfs_read,@function",
+        "__berry_x86_ramfs_read:",
+        "    movq %rcx, %r10",
+        "    movl $0x2152005c, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_ramfs_read, .-__berry_x86_ramfs_read",
+        ".popsection",
+        ".pushsection .text.berry_x86_ramfs_write,\"ax\",@progbits",
+        ".globl __berry_x86_ramfs_write",
+        ".hidden __berry_x86_ramfs_write",
+        ".type __berry_x86_ramfs_write,@function",
+        "__berry_x86_ramfs_write:",
+        "    movq %rcx, %r10",
+        "    movl $0x2152005d, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_ramfs_write, .-__berry_x86_ramfs_write",
+        ".popsection",
+        ".pushsection .text.berry_x86_ramfs_remove,\"ax\",@progbits",
+        ".globl __berry_x86_ramfs_remove",
+        ".hidden __berry_x86_ramfs_remove",
+        ".type __berry_x86_ramfs_remove,@function",
+        "__berry_x86_ramfs_remove:",
+        "    movl $0x2152005e, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_ramfs_remove, .-__berry_x86_ramfs_remove",
+        ".popsection",
+        options(att_syntax),
+    );
     #[cfg(feature = "x86-guest-pipe")]
     core::arch::global_asm!(
         ".pushsection .text.berry_x86_spawn_capture,\"ax\",@progbits",
@@ -213,6 +259,26 @@ mod x86_guest {
         pub(super) fn __berry_x86_thread_sleep(deadline: super::Time) -> super::Status;
         #[cfg(feature = "x86-guest-archive")]
         pub(super) fn __berry_x86_archive_list(buf: *mut u8, cap: usize) -> isize;
+        #[cfg(feature = "x86-guest-ramfs")]
+        pub(super) fn __berry_x86_ramfs_list(buf: *mut u8, cap: usize) -> isize;
+        #[cfg(feature = "x86-guest-ramfs")]
+        pub(super) fn __berry_x86_ramfs_read(
+            name: *const u8,
+            name_len: usize,
+            offset: usize,
+            dst: *mut u8,
+            cap: usize,
+        ) -> isize;
+        #[cfg(feature = "x86-guest-ramfs")]
+        pub(super) fn __berry_x86_ramfs_write(
+            name: *const u8,
+            name_len: usize,
+            src: *const u8,
+            len: usize,
+            append: usize,
+        ) -> i32;
+        #[cfg(feature = "x86-guest-ramfs")]
+        pub(super) fn __berry_x86_ramfs_remove(name: *const u8, name_len: usize) -> i32;
         #[cfg(feature = "x86-guest-pipe")]
         pub(super) fn __berry_x86_guest_spawn_capture(argv: *const u8, len: usize) -> i32;
         #[cfg(feature = "x86-guest-pipe")]
@@ -250,6 +316,38 @@ mod x86_guest {
 }
 
 // —— 基础类型（§8.4；宽度属 G2 冻结面：handle u32 / rights u64 / status i32 / time u64）——
+
+/// RAM file names as a NUL-separated list (listxarg-style sizing).
+#[cfg(all(feature = "x86-guest-ramfs", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_ramfs_list(buf: &mut [u8]) -> isize {
+    // SAFETY: the kernel writes at most `buf.len()` bytes into validated pages.
+    unsafe { x86_guest::__berry_x86_ramfs_list(buf.as_mut_ptr(), buf.len()) }
+}
+
+/// Read ≤ 256 bytes of RAM file `name` at `offset`; 0 = past the end, -2 = no such file.
+#[cfg(all(feature = "x86-guest-ramfs", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_ramfs_read(name: &[u8], offset: usize, dst: &mut [u8]) -> isize {
+    // SAFETY: the kernel reads the name range and writes at most `dst.len()` bytes.
+    unsafe { x86_guest::__berry_x86_ramfs_read(name.as_ptr(), name.len(), offset, dst.as_mut_ptr(), dst.len()) }
+}
+
+/// Write `data` (≤ 64 KiB) to RAM file `name` (replacing it, or appending with
+/// `append = true`). Negative errno: -17 shadows an archive entry, -22 bad
+/// name/size, -28 pool full, -14 page fault.
+#[cfg(all(feature = "x86-guest-ramfs", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_ramfs_write(name: &[u8], data: &[u8], append: bool) -> i32 {
+    // SAFETY: the kernel reads only the given contiguous ranges.
+    unsafe {
+        x86_guest::__berry_x86_ramfs_write(name.as_ptr(), name.len(), data.as_ptr(), data.len(), append as usize)
+    }
+}
+
+/// Remove RAM file `name`; -2 when it does not exist.
+#[cfg(all(feature = "x86-guest-ramfs", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_ramfs_remove(name: &[u8]) -> i32 {
+    // SAFETY: the stub reads only the given contiguous bytes.
+    unsafe { x86_guest::__berry_x86_ramfs_remove(name.as_ptr(), name.len()) }
+}
 
 /// Blocking spawn whose child stdout is captured by the kernel instead of
 /// the console (`PROCESS_SPAWN_CAPTURE`, same argv blob as `x86_guest_spawn`).

@@ -3541,10 +3541,11 @@ image-product product:
       CARGO_TARGET_DIR="$td" CARGO_ENCODED_RUSTFLAGS="$enc" CARGO_PROFILE_RELEASE_LTO=thin \
           cargo build --bin bsh --release --locked --manifest-path user/bins/bsh/Cargo.toml --target "$t" \
           --features berry-libc/x86-guest-input --features berry-sys/x86-guest-spawn --features x86-guest-exec \
-          --features x86-guest-clock --features x86-guest-archive --features x86-guest-pipe
+          --features x86-guest-clock --features x86-guest-archive --features x86-guest-pipe \
+          --features x86-guest-ramfs
       bsh_elf="$td/$t/release/bsh"
       test -f "$bsh_elf" || { echo "image-product: x86 bsh 缺席 $bsh_elf"; exit 1; }
-      "$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-pipe
+      "$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-ramfs
       # 首批真实外部命令（user/bins/xcoreutils：true/false/sysinfo）：各链互异镜像
       # 基址 8+8i MiB（6MiB 窗 + 2MiB 守卫）。内核 bsh-exec 不烘焙任何子 ELF 元数据
       # ——归档内 etc/x86-exec.manifest（tools/x86-exec-manifest.py 自 lld -Map 生成）
@@ -3575,7 +3576,7 @@ image-product product:
           "seq=$td/$t/release/seq:$td/$t/release/seq.map" \
           "wc=$td/$t/release/wc:$td/$t/release/wc.map"
       (cd arch/x86_64 && CARGO_TARGET_DIR="$td" BERRY_X86_BSH_ELF="$bsh_elf" BERRY_X86_BSH_MAP="$td/bsh.map" \
-          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe)
+          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs)
       kernel="$td/x86_64-unknown-none/release/berry-x86"
       test -f "$kernel" || { echo "image-product: x86 内核缺席 $kernel"; exit 1; }
       CARGO_TARGET_DIR="$td" cargo build --locked --release --manifest-path bootloader/berrydump/Cargo.toml \

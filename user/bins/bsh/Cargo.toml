@@ -27,6 +27,9 @@ x86-guest-archive = ["berry-sys/x86-guest-archive"]
 # x86 清单命令管道（A | B）：启用 berry-sys/x86-guest-pipe 的 SPAWN_CAPTURE/
 # CAPTURE_READ/STDIN_LOAD 桩；产品内核须同时开 bsh-pipe。
 x86-guest-pipe = ["berry-sys/x86-guest-pipe"]
+# x86 RAM 文件（`>`/`>>`/cat/rm 的无 fs 档）：启用 berry-sys/x86-guest-ramfs 的
+# RAMFS_LIST/READ/WRITE/REMOVE 桩；产品内核须同时开 bsh-ramfs。
+x86-guest-ramfs = ["berry-sys/x86-guest-ramfs"]
 
 [workspace]
 

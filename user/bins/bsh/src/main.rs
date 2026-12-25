@@ -4973,13 +4973,36 @@ fn run_output(
         let mut blob = [0u8; berry_argv::ARGV_BLOB_SZ];
         let wide: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
         let plen = berry_argv::argv_blob(&mut blob, name.as_bytes(), &wide);
-        let code = berry_sys::x86_guest_spawn(&blob[..plen]);
-        return if (0..=255).contains(&code) {
-            (Vec::new(), code)
-        } else {
-            writeln!(out, "bsh: run: {}: not found", name).unwrap();
-            (Vec::new(), 127)
+        // bsh-pipe 档：子进程 stdout 由内核捕获、数据经调用方打印/定向（与 ARM
+        // 档同路——`seq 1 3 > f` 落文件而非控制台）；无 pipe 的实验盘仍直写。
+        #[cfg(all(feature = "x86-guest-pipe", target_arch = "x86_64", target_env = "musl"))]
+        let (code, data) = {
+            let status = berry_sys::x86_guest_spawn_capture(&blob[..plen]);
+            if !(0..=255).contains(&status) {
+                writeln!(out, "bsh: run: {}: not found", name).unwrap();
+                return (Vec::new(), 127);
+            }
+            let mut data = Vec::new();
+            let mut chunk = [0u8; 256];
+            loop {
+                let n = berry_sys::x86_capture_read(data.len(), &mut chunk);
+                if n <= 0 {
+                    break;
+                }
+                data.extend_from_slice(&chunk[..n as usize]);
+            }
+            (status, data)
         };
+        #[cfg(not(all(feature = "x86-guest-pipe", target_arch = "x86_64", target_env = "musl")))]
+        let (code, data) = {
+            let code = berry_sys::x86_guest_spawn(&blob[..plen]);
+            if !(0..=255).contains(&code) {
+                writeln!(out, "bsh: run: {}: not found", name).unwrap();
+                return (Vec::new(), 127);
+            }
+            (code, Vec::new())
+        };
+        return (data, code);
     }
     #[cfg(not(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl")))]
     {
@@ -5346,6 +5369,10 @@ fn get_file_within(path: &str, max: usize) -> Result<Vec<u8>, i32> {
 /// （`echo > f`）。O_TRUNC 省略 = 覆写幂等（v1 同形：PUT off 0 覆写 +
 /// TRUNC(len) 截到新长——旧长于新时残留被 TRUNC 截断，语义同 v1）。
 fn put_file(path: &str, data: &[u8]) -> Result<(), i32> {
+    // x86 RAM 文件档：无 fs 句柄时整件落内核 RAM 暂存面（替换写）。
+    if fs_h() == 0 && ramfs_view() {
+        return bsh::x86ramfs::write(path, data, false).map_err(|e| e as i32);
+    }
     let p = cpath(path);
     // SAFETY: 同上。
     let fd = unsafe { open(p.as_ptr() as *const _, O_WRONLY | O_CREAT) };
@@ -5495,13 +5522,46 @@ fn do_redirect_items(
     // F178：临时导出集透传（`X=1 cmd > f` 的子件环境含 X）。
     let (data, code) = render_cmd_items(cmd_items, vars, status, out, hist, xenv);
     out.flush().unwrap(); // 诊断先落（stderr 语义——数据进文件）
-    if fs_h() == 0 {
+    if fs_h() == 0 && !ramfs_view() {
         // NoFs 预检（libc 无 gift 面会把 open 降级 ENOENT——文本漂移，故
         // bsh 侧预检保「fs not available」旧文案；append 读旧同面——必须
         // 在此拦下，否则 get_file 的 ENOENT 会误当「空起步」）。
         writeln!(out, "bsh: {}: fs not available", file_s).unwrap();
         out.flush().unwrap();
         return 1;
+    }
+    if fs_h() == 0 {
+        // x86 RAM 文件档：`>>` 先读 RAM 旧件（缺席 = 空起步），拼接后整写；
+        // 名遮蔽归档/坏名/超帽由内核回码经 x86ramfs 文案交代。
+        let data = if append {
+            match bsh::x86ramfs::read(&file_s) {
+                Ok(mut old) => {
+                    if old.len() + data.len() > bsh::x86ramfs::FILE_MAX {
+                        writeln!(out, "bsh: {}: too big", file_s).unwrap();
+                        out.flush().unwrap();
+                        return 1;
+                    }
+                    old.extend_from_slice(&data);
+                    old
+                }
+                Err(bsh::x86ramfs::Error::NotFound) => data,
+                Err(e) => {
+                    writeln!(out, "bsh: {}: {}", file_s, e.text()).unwrap();
+                    out.flush().unwrap();
+                    return 1;
+                }
+            }
+        } else {
+            data
+        };
+        return match put_file(&file_s, &data) {
+            Ok(()) => code,
+            Err(e) => {
+                writeln!(out, "bsh: {}: {}", file_s, ramfs_err_text(e)).unwrap();
+                out.flush().unwrap();
+                1
+            }
+        };
     }
     let data = if append {
         // 读旧按协议帽（2026-12-03 大文件刀起与内建 cat 同帽——此前按脚本帽 16 KiB，
@@ -5713,6 +5773,20 @@ fn type_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
 
 /// x86 产品盘的归档只读视图在位（内核 bsh-archive + ARCHIVE_* 桩）；ARM 无 fs
 /// 句柄时仍走「fs not available」旧文案。
+/// x86 RAM 文件档在位（内核 bsh-ramfs + RAMFS_* 桩）。
+fn ramfs_view() -> bool {
+    cfg!(all(
+        feature = "x86-guest-ramfs",
+        target_arch = "x86_64",
+        target_env = "musl"
+    ))
+}
+
+/// RAM 文件回码 → 文案（put_file 走 errno 面，此处按 x86ramfs::Error 的数值还原）。
+fn ramfs_err_text(e: i32) -> &'static str {
+    bsh::x86ramfs::Error::from_status(e).text()
+}
+
 fn archive_view() -> bool {
     cfg!(all(
         feature = "x86-guest-archive",
@@ -5724,7 +5798,9 @@ fn archive_view() -> bool {
 /// 归档档的目录列示：条目名经内核 ARCHIVE_LIST 单源取，目录由条目路径推导，
 /// 每名一行（与 dir_lines 同形）。
 fn archive_ls(dir: &str) -> Result<Vec<u8>, &'static str> {
-    bsh::x86archive::ls_of(&bsh::x86archive::list(), dir)
+    // 归档条目 + RAM 文件（同表去重排序；RAM 名不遮蔽归档名）。
+    let names = bsh::x86ramfs::merged_names(&bsh::x86archive::list(), &bsh::x86ramfs::list());
+    bsh::x86archive::ls_of(&names, dir)
         .map(|names| names.iter().flat_map(|n| [n.as_bytes(), b"\n"].concat()).collect())
         .ok_or("not found")
 }
@@ -5742,8 +5818,19 @@ fn cat_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
         return (Vec::new(), 1);
     }
     if fs_h() == 0 {
-        // x86 归档只读档：条目来自内核 bsh-archive 表（ARCHIVE_READ 分片聚合），
-        // 错误文案与 fs 档同形（not found）。
+        // x86 归档只读档：RAM 文件优先，其次归档条目（内核 bsh-archive 表，
+        // ARCHIVE_READ 分片聚合）；错误文案与 fs 档同形（not found）。
+        if ramfs_view() {
+            match bsh::x86ramfs::read(name) {
+                Ok(d) => return (d, 0),
+                // RAM 文件缺席或不是扁平名（深层路径只可能是归档条目）→ 查归档。
+                Err(bsh::x86ramfs::Error::NotFound | bsh::x86ramfs::Error::BadName) => {}
+                Err(e) => {
+                    writeln!(out, "bsh: cat: {}: {}", name, e.text()).unwrap();
+                    return (Vec::new(), 1);
+                }
+            }
+        }
         return match bsh::x86archive::read(name) {
             Ok(d) => (d, 0),
             Err(e) => {
@@ -5919,6 +6006,11 @@ fn mkdir_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
         writeln!(out, "usage: mkdir <dir>").unwrap();
         return (Vec::new(), 2);
     }
+    if fs_h() == 0 && ramfs_view() {
+        // RAM 文件是扁平命名空间（目录由归档条目路径推导），无目录可建。
+        writeln!(out, "bsh: mkdir: {}: read-only archive", name).unwrap();
+        return (Vec::new(), 1);
+    }
     if fs_h() == 0 {
         writeln!(out, "bsh: mkdir: {}: fs not available", name).unwrap();
         return (Vec::new(), 1);
@@ -5949,6 +6041,16 @@ fn rm_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     if !valid_path(name) {
         writeln!(out, "usage: rm <path>").unwrap();
         return (Vec::new(), 2);
+    }
+    if fs_h() == 0 && ramfs_view() {
+        // 只删 RAM 文件；归档条目只读（遮蔽名/缺席由内核回码经 x86ramfs 文案交代）。
+        return match bsh::x86ramfs::remove(name) {
+            Ok(()) => (Vec::new(), 0),
+            Err(e) => {
+                writeln!(out, "bsh: rm: {}: {}", name, e.text()).unwrap();
+                (Vec::new(), 1)
+            }
+        };
     }
     if fs_h() == 0 {
         writeln!(out, "bsh: rm: {}: fs not available", name).unwrap();

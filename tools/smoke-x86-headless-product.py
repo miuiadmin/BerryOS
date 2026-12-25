@@ -49,7 +49,7 @@ if str(TOOLS) not in sys.path:
 from imgledger import LedgerError, X86_BOOT_ENTRIES, fat_files, image_mismatches  # noqa: E402
 from mkapp import _cpio_entries_typed  # noqa: E402
 
-SCHEMA = "berry.x86-headless-product.v8"
+SCHEMA = "berry.x86-headless-product.v9"
 LOG, RECORD = "console.log", "receipt.json"
 TOPOLOGY = ("qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage "
             "snapshot=on -vga none -serial stdio -nic none -no-reboot -d exec")
@@ -62,7 +62,9 @@ CHILD_SYMBOLS = ("_start", "__berry_x86_channel_recv", "__berry_x86_channel_send
 # 清单下标而非运行先后归属）；seq 跑两次：带参 2 4 → 逐行 2..4，坏参 → usage/1。
 # 末段经 Tab 补全启动：tr<TAB> → `true `、sy<TAB> → `sysinfo `（清单程序进补全候选）。
 # 末六窗是三条管道（内核 bsh-pipe：先 A 捕获、再 B 喂入）：每条两个捕获窗，顺序执行。
-RUN_ORDER = ("sysinfo", "true", "false", "seq", "seq", "true", "sysinfo", "seq", "wc", "sysinfo", "wc", "seq", "wc")
+# 末两窗是 RAM 文件的两次 `seq` 写入（`>` 与 `>>` 各跑一次命令）。
+RUN_ORDER = ("sysinfo", "true", "false", "seq", "seq", "true", "sysinfo", "seq", "wc", "sysinfo", "wc", "seq", "wc",
+             "seq", "seq")
 TAB_TRUE = b"true \n"        # 编辑器对 tr<TAB> 的回显：补全后的整行
 TAB_SYSINFO = b"sysinfo \n"  # 同上，sy<TAB>
 # x86 客机时钟（内核 bsh-clock：PIT 100Hz，MONOTONIC = ticks × 10ms）：uptime 的秒数
@@ -77,6 +79,9 @@ MANIFEST_RE = rb"cat etc/x86-exec\.manifest\n((?:(?:true|false|sysinfo|seq|wc) [
 CAT_NOT_FOUND = b"bsh: cat: nosuch: not found\n"
 LS_NOT_FOUND = b"bsh: ls: nosuch: not found\n"
 CD_READ_ONLY = b"bsh: cd: /tmp: read-only archive\n"
+# RAM 文件（内核 bsh-ramfs：RAMFS_WRITE/READ/LIST/REMOVE，扁平、关机即失、不遮蔽归档）。
+MKDIR_READ_ONLY = b"bsh: mkdir: /d: read-only archive\n"
+RAM_APPEND = b"".join(f"{i}\n".encode() for i in (1, 2, 3, *range(1, 10)))
 NOT_FOUND = b"bsh: run: nosuch: not found\n"
 SEQ_USAGE = b"seq: usage: seq [FIRST] LAST\n"
 SESSION_TAIL = (b"X86 bsh output EOF\nX86 bsh CRT argv + TLS ok, user mappings revoked\n"
@@ -160,7 +165,16 @@ def archive_lines(archive) -> bytes:
             + b"ls nosuch\n" + LS_NOT_FOUND + PROMPT
             # 管道：末段输出由内核捕获后作为管道数据回给 shell 打印（A 段输出不出 UART）。
             + b"seq 2 4 | wc -l\n3\n" + PROMPT + b"sysinfo | wc -l\n4\n" + PROMPT
-            + b"seq 9 | wc -l\n9\n" + PROMPT)
+            + b"seq 9 | wc -l\n9\n" + PROMPT
+            # RAM 文件（内核 bsh-ramfs）：> / >> / cat / ls 合并 / rm / mkdir 拒。
+            + b"seq 1 3 > /n\n" + PROMPT
+            + b"cat /n\n1\n2\n3\n" + PROMPT
+            + b"seq 9 >> /n\n" + PROMPT
+            + b"cat /n\n" + RAM_APPEND + PROMPT
+            + b"ls /\n.berryver\nbin\netc\nn\n" + PROMPT
+            + b"rm /n\n" + PROMPT
+            + b"cat /n\nbsh: cat: /n: not found\n" + PROMPT
+            + b"mkdir /d\n" + MKDIR_READ_ONLY + PROMPT)
 
 
 def check_archive(archive, identity) -> None:
@@ -241,7 +255,15 @@ def interact_exec_session(B, vm, out, qmp, identity):
             (b"ls nosuch", b"ls nosuch\n" + LS_NOT_FOUND + PROMPT, None),
             (b"seq 2 4 | wc -l", b"seq 2 4 | wc -l\n3\n" + PROMPT, None),
             (b"sysinfo | wc -l", b"sysinfo | wc -l\n4\n" + PROMPT, None),
-            (b"seq 9 | wc -l", b"seq 9 | wc -l\n9\n" + PROMPT, None)]
+            (b"seq 9 | wc -l", b"seq 9 | wc -l\n9\n" + PROMPT, None),
+            (b"seq 1 3 > /n", b"seq 1 3 > /n\n" + PROMPT, None),
+            (b"cat /n", b"cat /n\n1\n2\n3\n" + PROMPT, None),
+            (b"seq 9 >> /n", b"seq 9 >> /n\n" + PROMPT, None),
+            (b"cat /n", b"cat /n\n" + RAM_APPEND + PROMPT, None),
+            (b"ls /", b"ls /\n.berryver\nbin\netc\nn\n" + PROMPT, None),
+            (b"rm /n", b"rm /n\n" + PROMPT, None),
+            (b"cat /n", b"cat /n\nbsh: cat: /n: not found\n" + PROMPT, None),
+            (b"mkdir /d", b"mkdir /d\n" + MKDIR_READ_ONLY + PROMPT, None)]
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not select.select([vm.stdout], [], [], remaining)[0]:
@@ -321,13 +343,17 @@ def load_symbols(map_path: Path, names, prefix=""):
 def merged_symbols(B, bsh_map: Path, child_maps: dict[str, Path]):
     """bsh 书挡 + 两枚 spawn 桩 + 每个命令各自的四桩（前缀 = 命令名），地址互异。"""
     symbols = load_symbols(bsh_map, B["SYMBOLS"])
-    symbols["spawn"] = load_symbols(bsh_map, ["__berry_x86_guest_spawn"])["__berry_x86_guest_spawn"]
-    # The capturing spawn (pipe stages) returns through its own stub.
+    # The product shell spawns only through the capturing stub (its stdout
+    # lands in the kernel buffer; the parent prints, pipes or redirects it).
     symbols["spawn_capture"] = load_symbols(
         bsh_map, ["__berry_x86_guest_spawn_capture"])["__berry_x86_guest_spawn_capture"]
-    transfer = load_symbols(bsh_map, ["__berry_x86_capture_read", "__berry_x86_stdin_load"])
+    transfer = load_symbols(bsh_map, ["__berry_x86_capture_read", "__berry_x86_stdin_load",
+                                      "__berry_x86_ramfs_list", "__berry_x86_ramfs_read",
+                                      "__berry_x86_ramfs_write", "__berry_x86_ramfs_remove"])
     symbols["capture_read"] = transfer["__berry_x86_capture_read"]
     symbols["stdin_load"] = transfer["__berry_x86_stdin_load"]
+    for key in ("ramfs_list", "ramfs_read", "ramfs_write", "ramfs_remove"):
+        symbols[key] = transfer[f"__berry_x86_{key}"]
     for name in CHILDREN:
         symbols.update(load_symbols(child_maps[name], CHILD_SYMBOLS, f"{name}_"))
     if len(set(symbols.values())) != len(symbols):
@@ -340,24 +366,26 @@ def program_stubs(symbols, name):
 
 
 def check_exec_session_path(B, symbols, pcs):
-    """执行轨迹：首会话 = 父书挡 + 38 条命令 + 14 个 spawn 窗（按运行序 sysinfo/true/false/
-    seq/seq/true/sysinfo/seq/wc/sysinfo/wc/seq/wc 十三活窗 + 一拒绝窗）。直接 spawn 紧跟
-    wait,line；捕获 spawn（管道段）紧跟 line 或上一捕获窗（中间只允许 capture_read/
-    stdin_load 两枚传输桩）；每活窗单一程序归属且本程序 `_start` 为首个子桩、四桩齐备、
-    拒绝窗零子桩、子桩不逸出；exit 后新会话进入 interactive 并停在等待点。"""
+    """执行轨迹：首会话 = 父书挡 + 46 条命令 + 16 个 spawn 窗（按运行序 sysinfo/true/false/
+    seq/seq/true/sysinfo/seq/wc/sysinfo/wc/seq/wc/seq/seq 十五活窗 + 一拒绝窗）。产品 shell 只经
+    捕获桩 spawn：每次 spawn 紧跟 line 或上一捕获窗（中间只允许 capture_read/stdin_load/
+    ramfs_* 传输桩）；每活窗单一程序归属且本程序 `_start` 为首个子桩、四桩齐备、活窗后被
+    capture_read 排空、拒绝窗零子桩且不排空、子桩不逸出；exit 后新会话进入 interactive
+    并停在等待点。"""
     if not isinstance(pcs, list) or any(type(i) is not int for i in pcs):
         raise ValueError("invalid execution trace")
     entry, interactive, _, line, wait, leave = (symbols[k] for k in B["SYMBOLS"])
-    spawn = symbols["spawn"]
-    spawns = {spawn, symbols["spawn_capture"]}
-    transfer = {symbols["capture_read"], symbols["stdin_load"]}
+    spawns = {symbols["spawn_capture"]}
+    transfer = {symbols["capture_read"], symbols["stdin_load"], symbols["ramfs_list"],
+                symbols["ramfs_read"], symbols["ramfs_write"], symbols["ramfs_remove"]}
     every = set().union(*(program_stubs(symbols, n) for n in CHILDREN))
     first = pcs[:pcs.index(leave) + 1]
     parent = [pc for pc in first if pc not in spawns and pc not in every and pc != wait and pc not in transfer]
     if (first[:2] != [entry, interactive] or first[-2:] != [line, leave]
             or [pc for pc in parent if pc != line] != [entry, interactive, leave]
-            or parent.count(line) != 38):
-        raise ValueError("parent bookends or command count drift")
+            or parent.count(line) != 46):
+        odd = [pc for pc in parent if pc != line]
+        raise ValueError(f"parent bookends or command count drift: lines={parent.count(line)} odd={[hex(pc) for pc in odd[:12]]}")
     if not all(i and pcs[i - 1] == wait for i, pc in enumerate(first) if pc == line):
         raise ValueError("command without a keyboard wait")
     starts = [i for i, pc in enumerate(first) if pc in spawns]
@@ -371,12 +399,7 @@ def check_exec_session_path(B, symbols, pcs):
             end += 1
         windows.append((begin, end))
     for n, begin in enumerate(starts):
-        if first[begin] == spawn:
-            # Direct spawn: the command line, typed after a keyboard wait.
-            if begin < 3 or first[begin - 1] != line or first[begin - 2] != wait:
-                raise ValueError("spawn outside a command")
-            continue
-        # Capturing spawn: skip the two transfer stubs and the previous
+        # Capturing spawn: skip the transfer stubs and the previous
         # window's child pcs; what remains is either the typed command line
         # (first pipe stage) or the previous window's own spawn (next stage).
         j = begin - 1
@@ -390,13 +413,14 @@ def check_exec_session_path(B, symbols, pcs):
                     or not any(pc == symbols["capture_read"] for pc in stage_gap) \
                     or sum(pc == symbols["stdin_load"] for pc in stage_gap) != 1:
                 raise ValueError("pipe stage without a drained predecessor")
-    # Every capturing window is followed by capture_read before the next
-    # spawn or the next command (the parent drains the stage output).
+    # Every live window is followed by capture_read before the next spawn or
+    # command (the parent drains the output); a rejected spawn has no window
+    # and no drain.
     for n, (b, e) in enumerate(windows):
-        if first[b] == symbols["spawn_capture"]:
+        if any(pc in every for pc in first[b:e]):
             stop = starts[n + 1] if n + 1 < len(starts) else len(first)
             if not any(pc == symbols["capture_read"] for pc in first[e:stop]):
-                raise ValueError("pipe stage drained without capture_read")
+                raise ValueError("spawned program drained without capture_read")
     live, rejected = [], []
     for b, e in windows:
         window = first[b:e]

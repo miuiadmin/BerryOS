@@ -40,3 +40,14 @@ pub const PROCESS_SPAWN_CAPTURE: u32 = TAG | 0x58;
 pub const PROCESS_CAPTURE_READ: u32 = TAG | 0x59;
 #[allow(dead_code)] // only the pipe-enabled guest links these stubs
 pub const PROCESS_STDIN_LOAD: u32 = TAG | 0x5A;
+// RAM files for the parent shell: a flat, reboot-volatile store beside the
+// read-only archive (LIST names, READ chunks, WRITE whole ≤ 64 KiB with an
+// append flag, REMOVE by exact name); names never shadow archive entries.
+#[allow(dead_code)] // only the ramfs-enabled guest links these stubs
+pub const RAMFS_LIST: u32 = TAG | 0x5B;
+#[allow(dead_code)] // only the ramfs-enabled guest links these stubs
+pub const RAMFS_READ: u32 = TAG | 0x5C;
+#[allow(dead_code)] // only the ramfs-enabled guest links these stubs
+pub const RAMFS_WRITE: u32 = TAG | 0x5D;
+#[allow(dead_code)] // only the ramfs-enabled guest links these stubs
+pub const RAMFS_REMOVE: u32 = TAG | 0x5E;

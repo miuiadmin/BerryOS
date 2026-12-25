@@ -37,19 +37,22 @@ fn main() {
         asm.contains("%fs:0x0") && asm.contains("%fs:-"),
         "expected Variant II TLS"
     );
-    let stubs = match args.next() {
-        None => &STUBS[..0],
-        Some(arg) if arg == "--guest-exit" => &STUBS[..1],
-        Some(arg) if arg == "--guest-stdio" => &STUBS[..3],
-        Some(arg) if arg == "--guest-input" => &STUBS[..4],
-        Some(arg) if arg == "--guest-exec" => &STUBS[..6],
-        Some(arg) if arg == "--guest-clock" => &STUBS[..8],
-        Some(arg) if arg == "--guest-archive" => &STUBS[..10],
-        Some(arg) if arg == "--guest-pipe" => &STUBS[..],
-        _ => panic!("expected --guest-exit, --guest-stdio, --guest-input, --guest-exec, --guest-clock, --guest-archive or --guest-pipe"),
+    fn owned(stubs: &[Stub]) -> Vec<&Stub> {
+        stubs.iter().collect()
+    }
+    let stubs: Vec<&Stub> = match args.next() {
+        None => owned(&STUBS[..0]),
+        Some(arg) if arg == "--guest-exit" => owned(&STUBS[..1]),
+        Some(arg) if arg == "--guest-stdio" => owned(&STUBS[..3]),
+        Some(arg) if arg == "--guest-input" => owned(&STUBS[..4]),
+        Some(arg) if arg == "--guest-exec" => owned(&STUBS[..6]),
+        Some(arg) if arg == "--guest-clock" => owned(&STUBS[..8]),
+        Some(arg) if arg == "--guest-archive" => owned(&STUBS[..10]),
+        Some(arg) if arg == "--guest-pipe" => owned(&STUBS[..13]),
+        Some(arg) if arg == "--guest-ramfs" => RAMFS_STUBS.to_vec(),
+        _ => panic!("expected --guest-exit, --guest-stdio, --guest-input, --guest-exec, --guest-clock, --guest-archive, --guest-pipe or --guest-ramfs"),
     };
-    assert!(args.next().is_none());
-    for (stub, addr) in stubs.iter().zip(check_traps(&asm, &map, stubs)) {
+    for (stub, addr) in stubs.iter().zip(check_traps(&asm, &map, &stubs)) {
         let end = addr.checked_add(stub.code.len() as u64).unwrap();
         let seg = plan
             .segments()
@@ -241,7 +244,7 @@ struct Stub {
     trap: u64,
 }
 
-const STUBS: [Stub; 13] = [
+const STUBS: [Stub; 17] = [
     Stub {
         symbol: "__berry_x86_process_exit",
         section: ":(.text.berry_x86_exit)",
@@ -332,6 +335,40 @@ const STUBS: [Stub; 13] = [
         code: &[0xb8, 0x5a, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3],
         trap: 5,
     },
+    Stub {
+        symbol: "__berry_x86_ramfs_list",
+        section: ":(.text.berry_x86_ramfs_list)",
+        code: &[0xb8, 0x5b, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3],
+        trap: 5,
+    },
+    Stub {
+        symbol: "__berry_x86_ramfs_read",
+        section: ":(.text.berry_x86_ramfs_read)",
+        code: &[
+            0x49, 0x89, 0xca, 0xb8, 0x5c, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3,
+        ],
+        trap: 8,
+    },
+    Stub {
+        symbol: "__berry_x86_ramfs_write",
+        section: ":(.text.berry_x86_ramfs_write)",
+        code: &[
+            0x49, 0x89, 0xca, 0xb8, 0x5d, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3,
+        ],
+        trap: 8,
+    },
+    Stub {
+        symbol: "__berry_x86_ramfs_remove",
+        section: ":(.text.berry_x86_ramfs_remove)",
+        code: &[0xb8, 0x5e, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3],
+        trap: 5,
+    },
+];
+/// `--guest-ramfs`: the product shell spawns only through the capturing stub
+/// (its link carries no direct spawn stub); everything else is pinned.
+const RAMFS_STUBS: [&Stub; 16] = [
+    &STUBS[0], &STUBS[1], &STUBS[2], &STUBS[3], &STUBS[5], &STUBS[6], &STUBS[7], &STUBS[8],
+    &STUBS[9], &STUBS[10], &STUBS[11], &STUBS[12], &STUBS[13], &STUBS[14], &STUBS[15], &STUBS[16],
 ];
 
 impl Stub {
@@ -375,7 +412,7 @@ fn hex(s: &str) -> u64 {
     u64::from_str_radix(s, 16).unwrap()
 }
 
-fn check_traps(asm: &str, map: &str, stubs: &[Stub]) -> Vec<u64> {
+fn check_traps(asm: &str, map: &str, stubs: &[&Stub]) -> Vec<u64> {
     let addrs: Vec<_> = stubs.iter().map(|stub| stub.address(map)).collect();
     let mut expected = Vec::new();
     for (stub, &addr) in stubs.iter().zip(&addrs) {
@@ -436,13 +473,14 @@ mod tests {
 4008: 0f 05 syscall";
 
     fn reject(asm: &str, map: &str, n: usize) {
-        assert!(std::panic::catch_unwind(|| check_traps(asm, map, &STUBS[..n])).is_err());
+        let refs: Vec<&Stub> = STUBS[..n].iter().collect();
+        assert!(std::panic::catch_unwind(|| check_traps(asm, map, &refs)).is_err());
     }
 
     #[test]
     fn only_opt_in_direct_entry_passes() {
         assert!(check_traps("", "", &[]).is_empty());
-        assert_eq!(check_traps(ASM, MAP, &STUBS[..1]), [0x2000]);
+        assert_eq!(check_traps(ASM, MAP, &STUBS[..1].iter().collect::<Vec<_>>()), [0x2000]);
         reject(ASM, MAP, 0);
         reject(ASM, MAP, 3);
         for bad in [
@@ -466,7 +504,7 @@ mod tests {
         let map = format!("{MAP}\n{CHANNEL_MAP}");
         let asm = format!("{ASM}\n{CHANNEL_ASM}");
         assert_eq!(
-            check_traps(&asm, &map, &STUBS[..3]),
+            check_traps(&asm, &map, &STUBS[..3].iter().collect::<Vec<_>>()),
             [0x2000, 0x3000, 0x4000]
         );
         reject(&asm, &map, 1);

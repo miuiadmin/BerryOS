@@ -46,6 +46,8 @@ arch/x86_64/src/bsh_start.rs::PARENT_R14	arch
 arch/x86_64/src/bsh_start.rs::PARENT_R15	arch
 arch/x86_64/src/bsh_start.rs::PARENT_RBP	arch
 arch/x86_64/src/bsh_start.rs::PARENT_RBX	arch
+arch/x86_64/src/bsh_start.rs::RAMFS_BYTES	arch
+arch/x86_64/src/bsh_start.rs::RAMFS_ENTRIES	arch
 arch/x86_64/src/bsh_start.rs::SAVED_R12	arch
 arch/x86_64/src/bsh_start.rs::SAVED_R13	arch
 arch/x86_64/src/bsh_start.rs::SAVED_R14	arch
