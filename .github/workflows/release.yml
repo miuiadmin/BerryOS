@@ -329,7 +329,7 @@ jobs:
 
       # x86 纯 Shell 发行册（core-x86_64）：GPT + FAT32 产品原盘，EFI 自举到 bsh，
       # 清单命令 / 管道 / RAM 文件齐备；与 ARM64 core 版别同形（来宾架构各建一盘）。
-      - name: x86_64 纯 Shell 产品原盘（GPT 产品盘 + OVMF 串口冒烟 v9 + 发行束）
+      - name: x86_64 纯 Shell 产品原盘（GPT 产品盘 + OVMF 串口冒烟 v10 + 发行束）
         run: |
           set -eu
           just image-product x86-headless

@@ -187,6 +187,9 @@ esac
         self.assertIn('"etc/x86-exec.manifest=$td/x86-exec.manifest"', x86_pack)
         self.assertIn('"bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo"', x86_pack)
         self.assertIn('"bin/seq=$td/$t/release/seq" "bin/wc=$td/$t/release/wc"', x86_pack)
+        # Startup profile and banner travel as read-only archive entries.
+        self.assertIn('"etc/motd=products/x86-headless/motd" "etc/profile.bsh=$profile"', x86_pack)
+        self.assertIn('profile="${X86_PROFILE:-products/x86-headless/profile.bsh}"', x86_pack)
         self.assertLess(x86_pack.index("x86-exec-manifest.py"), x86_pack.index("--features bsh-session,bsh-exec"))
         # -Map is outside cargo's fingerprint: the recipe must force a fresh link.
         self.assertIn("touch user/bins/bsh/src/main.rs", x86_pack)
@@ -459,7 +462,8 @@ if os.environ.get("TAMPER_MANIFEST"):
         archive = fat_files(image, ("/ROOTFS.CPI",))["/ROOTFS.CPI"]
         entries = {name.decode(): data for name, _, data in _cpio_entries_typed(archive)}
         self.assertEqual(set(entries), {".berryver", "bin/bsh", "bin/true", "bin/false", "bin/sysinfo",
-                                        "bin/seq", "bin/wc", "etc/x86-exec.manifest"})
+                                        "bin/seq", "bin/wc", "etc/x86-exec.manifest", "etc/motd",
+                                        "etc/profile.bsh"})
         self.assertEqual(entries["bin/sysinfo"], artifacts[td / "x86_64-unknown-linux-musl/release/sysinfo"])
         self.assertEqual(entries["bin/bsh"], b"stub-bsh-x86")
         # .berryver semver is the single identity source the recipe bakes into sysinfo.

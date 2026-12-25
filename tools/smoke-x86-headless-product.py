@@ -49,7 +49,7 @@ if str(TOOLS) not in sys.path:
 from imgledger import LedgerError, X86_BOOT_ENTRIES, fat_files, image_mismatches  # noqa: E402
 from mkapp import _cpio_entries_typed  # noqa: E402
 
-SCHEMA = "berry.x86-headless-product.v9"
+SCHEMA = "berry.x86-headless-product.v10"
 LOG, RECORD = "console.log", "receipt.json"
 TOPOLOGY = ("qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage "
             "snapshot=on -vga none -serial stdio -nic none -no-reboot -d exec")
@@ -88,6 +88,10 @@ SESSION_TAIL = (b"X86 bsh output EOF\nX86 bsh CRT argv + TLS ok, user mappings r
                 b"X86 bsh exit=7\nX86 bsh session closed\nX86 bsh pages ready\n")
 PROMPT = b"bsh> "
 CHALLENGES = 2
+# 启动档（归档条目 etc/motd + etc/profile.bsh）：横幅在首个提示符前，启动档恰执行一次
+# （export 的变量在会话里可见）。
+MOTD = (b"BerryOS core-x86_64 \xe2\x80\x94 pure Shell (bsh)\n"
+        b"manifest commands: true false sysinfo seq wc \xc2\xb7 pipes \xc2\xb7 RAM files (reboot-volatile)\n")
 
 
 class Usage(ValueError):
@@ -117,10 +121,17 @@ def uname_line(identity: dict) -> bytes:
     return f"BerryOS {identity['machine']} {identity['semver']}\n".encode()
 
 
+def base_dialogue(B) -> bytes:
+    """Boot text + startup banner + first prompt (the product layer on top of the
+    shared bsh-input base dialogue)."""
+    base = B["dialogue"]([])
+    return base[:base.index(PROMPT)] + MOTD + base[base.index(PROMPT):]
+
+
 def expected_dialogue(B, tokens, identity, clocks, archive):
     """READY → uname/$? → sysinfo/$? → true/$? → false/$? → run nosuch/$? → echo×N → exit 7
     → 新会话提示符（纯函数，--verify 共用）。"""
-    out = B["dialogue"]([])
+    out = base_dialogue(B)
     out += b"uname\n" + uname_line(identity) + PROMPT
     out += b"echo $?\n0\n" + PROMPT
     out += b"sysinfo\n" + sysinfo_body(identity) + PROMPT
@@ -147,7 +158,7 @@ def expected_dialogue(B, tokens, identity, clocks, archive):
     for token in tokens:
         value = token.encode("ascii")
         out += b"echo " + value + b"\n" + value + b"\n" + PROMPT
-    return out + b"exit 7\n" + SESSION_TAIL + PROMPT
+    return out + b"exit 7\n" + SESSION_TAIL + MOTD + PROMPT
 
 
 def archive_lines(archive) -> bytes:
@@ -174,7 +185,11 @@ def archive_lines(archive) -> bytes:
             + b"ls /\n.berryver\nbin\netc\nn\n" + PROMPT
             + b"rm /n\n" + PROMPT
             + b"cat /n\nbsh: cat: /n: not found\n" + PROMPT
-            + b"mkdir /d\n" + MKDIR_READ_ONLY + PROMPT)
+            + b"mkdir /d\n" + MKDIR_READ_ONLY + PROMPT
+            # 启动档：export 的变量进入会话；etc/ 列出三件。
+            + b"echo $SHELL\n/bin/bsh\n" + PROMPT
+            + b"echo $FORM\nserver-headless\n" + PROMPT
+            + b"ls etc\nmotd\nprofile.bsh\nx86-exec.manifest\n" + PROMPT)
 
 
 def check_archive(archive, identity) -> None:
@@ -216,7 +231,7 @@ def interact_exec_session(B, vm, out, qmp, identity):
     """逐条发送：完整期望回显（含上一条结果）出现且客机已在内核等待（QMP 观察 HLT）
     后才发下一行；随机挑战只在到达该步时生成；终态 0.25s 内无新输出。"""
     deadline = time.monotonic() + 150
-    data, expected, tokens = b"", B["dialogue"]([]), []
+    data, expected, tokens = b"", base_dialogue(B), []
     clocks = {"uptime": [], "sleep_wall_s": None}
     captures: dict = {}
     pattern, sent_at = None, None
@@ -263,7 +278,10 @@ def interact_exec_session(B, vm, out, qmp, identity):
             (b"ls /", b"ls /\n.berryver\nbin\netc\nn\n" + PROMPT, None),
             (b"rm /n", b"rm /n\n" + PROMPT, None),
             (b"cat /n", b"cat /n\nbsh: cat: /n: not found\n" + PROMPT, None),
-            (b"mkdir /d", b"mkdir /d\n" + MKDIR_READ_ONLY + PROMPT, None)]
+            (b"mkdir /d", b"mkdir /d\n" + MKDIR_READ_ONLY + PROMPT, None),
+            (b"echo $SHELL", b"echo $SHELL\n/bin/bsh\n" + PROMPT, None),
+            (b"echo $FORM", b"echo $FORM\nserver-headless\n" + PROMPT, None),
+            (b"ls etc", b"ls etc\nmotd\nprofile.bsh\nx86-exec.manifest\n" + PROMPT, None)]
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not select.select([vm.stdout], [], [], remaining)[0]:
@@ -293,7 +311,7 @@ def interact_exec_session(B, vm, out, qmp, identity):
             expected, pattern = seen, None
         elif seen != expected:
             continue
-        if expected.endswith(SESSION_TAIL + PROMPT):
+        if expected.endswith(SESSION_TAIL + MOTD + PROMPT):
             if select.select([vm.stdout], [], [], 0.25)[0] or vm.poll() is not None:
                 raise RuntimeError("unstable terminal receipt")
             clocks["uptime"] = [captures["uptime1"], captures["uptime2"]]
@@ -315,7 +333,7 @@ def interact_exec_session(B, vm, out, qmp, identity):
             value = token.encode("ascii")
             command, reply, pattern = b"echo " + value, b"echo " + value + b"\n" + value + b"\n" + PROMPT, None
         else:
-            command, reply, pattern = b"exit 7", b"exit 7\n" + SESSION_TAIL + PROMPT, None
+            command, reply, pattern = b"exit 7", b"exit 7\n" + SESSION_TAIL + MOTD + PROMPT, None
         if len(command) >= 16:
             raise RuntimeError("command exceeds UART FIFO")
         if pattern is None:
@@ -366,7 +384,7 @@ def program_stubs(symbols, name):
 
 
 def check_exec_session_path(B, symbols, pcs):
-    """执行轨迹：首会话 = 父书挡 + 46 条命令 + 16 个 spawn 窗（按运行序 sysinfo/true/false/
+    """执行轨迹：首会话 = 父书挡 + 启动档首行 + 49 条命令 + 16 个 spawn 窗（按运行序 sysinfo/true/false/
     seq/seq/true/sysinfo/seq/wc/sysinfo/wc/seq/wc/seq/seq 十五活窗 + 一拒绝窗）。产品 shell 只经
     捕获桩 spawn：每次 spawn 紧跟 line 或上一捕获窗（中间只允许 capture_read/stdin_load/
     ramfs_* 传输桩）；每活窗单一程序归属且本程序 `_start` 为首个子桩、四桩齐备、活窗后被
@@ -383,10 +401,13 @@ def check_exec_session_path(B, symbols, pcs):
     parent = [pc for pc in first if pc not in spawns and pc not in every and pc != wait and pc not in transfer]
     if (first[:2] != [entry, interactive] or first[-2:] != [line, leave]
             or [pc for pc in parent if pc != line] != [entry, interactive, leave]
-            or parent.count(line) != 46):
+            or parent.count(line) != 50):
         odd = [pc for pc in parent if pc != line]
         raise ValueError(f"parent bookends or command count drift: lines={parent.count(line)} odd={[hex(pc) for pc in odd[:12]]}")
-    if not all(i and pcs[i - 1] == wait for i, pc in enumerate(first) if pc == line):
+    # The startup profile (etc/profile.bsh) runs through run_line once before
+    # the first prompt: its first line is the only `line` pc without a keyboard wait.
+    lines_at = [i for i, pc in enumerate(first) if pc == line]
+    if first[:3] != [entry, interactive, line] or any(first[i - 1] != wait for i in lines_at[1:]):
         raise ValueError("command without a keyboard wait")
     starts = [i for i, pc in enumerate(first) if pc in spawns]
     if len(starts) != len(RUN_ORDER) + 1:
@@ -475,9 +496,15 @@ def archive_children(image: Path, maps: dict[str, Path] | None) -> tuple[dict, s
     逐行对账、各件摘要（窗序 = 清单序 = 映射基址序；单源 = 盘本身）。"""
     archive = fat_files(image, ("/ROOTFS.CPI",))["/ROOTFS.CPI"]
     entries = {name.decode("ascii"): data for name, _, data in _cpio_entries_typed(archive)}
-    want = {".berryver", "bin/bsh", *(f"bin/{n}" for n in CHILDREN), "etc/x86-exec.manifest"}
+    want = {".berryver", "bin/bsh", *(f"bin/{n}" for n in CHILDREN), "etc/x86-exec.manifest",
+            "etc/motd", "etc/profile.bsh"}
     if set(entries) != want:
         raise ValueError(f"ROOTFS.CPI 条目集 {sorted(entries)} ≠ {sorted(want)}")
+    profile_lines = [line.strip() for line in entries["etc/profile.bsh"].splitlines() if line.strip()]
+    if entries["etc/motd"] != MOTD or not profile_lines or any(
+            line.startswith(b"exit") or line.startswith(b"#") is False and not line.startswith(b"export ")
+            for line in profile_lines):
+        raise ValueError("startup banner/profile drift")
     stamp = entries[".berryver"].decode("ascii").strip()
     parts = stamp.split("|")
     if len(parts) != 3 or not parts[2].startswith("v") or not parts[2][1:]:

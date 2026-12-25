@@ -1,17 +1,17 @@
 {
   "arch": "x86_64",
   "archive": {
-    "berryver": "7f69a6650a02-dirty|level 1|v0.2.1-beta.15",
-    "manifest": "true 347104 812940 8129d8 8129e1 8129ec\nfalse 347104 1012940 10129d8 10129e1 10129ec\nsysinfo 349584 1812d60 1812df8 1812e01 1812e0c\nseq 351088 2012ed0 2012f68 2012f71 2012f7c\nwc 353336 2813070 2813108 2813111 281311c\n"
+    "berryver": "ed3bb675c834-dirty|level 1|v0.2.1-beta.15",
+    "manifest": "true 347120 812950 8129e8 8129f1 8129fc\nfalse 347120 1012950 10129e8 10129f1 10129fc\nsysinfo 349600 1812d70 1812e08 1812e11 1812e1c\nseq 351104 2012ee0 2012f78 2012f81 2012f8c\nwc 353336 2813080 2813118 2813121 281312c\n"
   },
   "board": "x86-uefi-virt",
-  "bsh": "d8d4da25a204c1e7add16252038decc9550bd31b3080caecbd61716b5f9b7a87",
+  "bsh": "2398a73432d1287201e8b25c6aa3a668dcf4566b562440a0f7930649ea4300cc",
   "children": {
-    "false": "eeb1c4ae7dc7a0fc10c0e35ca3def68af7135f9adbc2567db99020c4941d82ca",
-    "seq": "b1c36100cdc01354584e8936819081df97ca6b94b736ae40629122923d5db837",
-    "sysinfo": "ebd255dd90f14829dea63f023f2dff7af6e6aa9005d82909bff71399a2ae74ba",
-    "true": "0aa7da2713056e56972eac9a3c4f50016d0ef633e413aafe3fb2c1697b4efeaf",
-    "wc": "21bc6cb8614fe2ec069fac6e4b3c56f34df5b146aed9c7400ff76e2121fc7bbc"
+    "false": "797f0513d782bf77e5a59ab6d6b446d4de0b203ad1b1c4a3c3ca0294883a2b97",
+    "seq": "fe1091ffd40f913f454ab4047f19c777d89249e0b19e4acb4d35eec9ddcc7f72",
+    "sysinfo": "122c07b1b7fd71608db424e0ef784118f648ae380782fd1387ca8ba63798d933",
+    "true": "98d28fabfe57266a944b08387fbda9cec39261c43358aad22c65b282dcf25e8a",
+    "wc": "4115563d14562f0a02637e5eb68b33ce97feab7c764eb6d6559ab56045a1f4e7"
   },
   "clock": {
     "sleep_wall_s": 1.0,
@@ -20,13 +20,13 @@
       "up 1s"
     ]
   },
-  "commit": "7f69a6650a02fa1dd7478305e730061e8a22c096",
-  "efi": "f5436b898615273d7d8032c05356fd06e04d4ebf40d35e976733a176151cdbeb",
+  "commit": "ed3bb675c83467f065286d24d424dde7337a621e",
+  "efi": "e43ac394d6bd22dacbce7263874c03b2290da226f9768e4a2c09a4721ef58fe3",
   "evidence": "boot-smoke",
   "executed": {
-    "new_session_pcs": 3,
-    "pcs": 205,
-    "run_line": 46,
+    "new_session_pcs": 4,
+    "pcs": 214,
+    "run_line": 50,
     "spawn_windows": 16,
     "windows": [
       [
@@ -99,11 +99,11 @@
     "machine": "x86_64",
     "semver": "0.2.1-beta.15"
   },
-  "image": "80d92e302011823531d6f64730ce18f15bc6ba59fa66cf400e1a1c2168315565",
+  "image": "928092f1ca8edce8ba244acfa7a553bab2f623acba1af2723a6477124aee6e2b",
   "image_size_mib": 96,
-  "kernel": "1df375307e27762df665957cb4696571141d136d980ab0f4dac3f87f80d402e6",
-  "log": "130bcb6cdea0790cf078755fed8727b248176dd611df3136630f6b0c6ed0179a",
-  "manifest": "fd4e6c2daaf5dbd97c02622cffd70602bf42a9c40fc603ecb79d45e655ab9f54",
+  "kernel": "6758153def98fd281f5f9cb88fcba87d4ed2fa53fe7fb3a40f877a82fcbd0a22",
+  "log": "40876e62c0974f6f56cd70040a85a50a9b2288d02864f862f7a8ce6f8acf1551",
+  "manifest": "428b14ad9fd5792417bcda4193d1f6963c957a5cc37ac4cf063257d548c695da",
   "not_proven": [
     "core_complete",
     "general_elf_loader",
@@ -118,10 +118,10 @@
   "ovmf_code": "3c50ff1f61152d1d859c091714b2eb491fcaba53aefdb6449714de12cc31dfae",
   "ovmf_vars": "6be60cb1262630be79a89c09b4dae9c7c959cb4c9b26c7ab169676cb7a33e782",
   "product": "berryos-x86-headless",
-  "schema": "berry.x86-headless-product.v9",
+  "schema": "berry.x86-headless-product.v10",
   "tokens": [
-    "ff218c03",
-    "039c2270"
+    "3d1282f0",
+    "b83173b2"
   ],
   "topology": "qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage snapshot=on -vga none -serial stdio -nic none -no-reboot -d exec"
 }
