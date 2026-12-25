@@ -9124,11 +9124,63 @@ fn pipe_pairs_make(last: usize) -> Option<((Handle, Handle), Vec<(Handle, Handle
 /// env 消息迁移，回收由 berry-exec 的 `spawn_nomem_exit` 与内核承担，本
 /// 臂随后的 close 得 -EBADF 无害。已起前段在 Err 臂逐个 terminate(129)
 /// 加 1s 有界收割（F181——零孤儿），再关本表副本返 `SpawnFail`。
+/// x86 换窗 spawn 档的管道（bsh-pipe）：同一时刻只跑一个子进程，故按段顺序
+/// 执行——每段 stdout 由内核捕获（不出控制台）、作为下一段 stdin 预灌；末段
+/// 输出作为管道数据返回（调用方与 ARM 档同样打 out / 定向）；退出码取末段。
+/// 捕获帽 64KiB（超出计入 dropped，与 ARM 2048B 链帽同形不同值）。
+#[cfg(all(feature = "x86-guest-pipe", target_arch = "x86_64", target_env = "musl"))]
+fn x86_pipe_capture(segs: &[PipeSeg], first_feed: Option<&[u8]>) -> Result<(RunOut, i32), PipeFail> {
+    let programs = bsh::x86programs::list();
+    if let Some(missing) = segs.iter().find(|s| !programs.iter().any(|p| p == s.name)) {
+        return Err(PipeFail::NotFound(missing.name.to_string()));
+    }
+    let mut feed: Option<Vec<u8>> = first_feed.map(|b| b.to_vec());
+    let (mut data, mut dropped, mut code) = (Vec::new(), 0usize, 0i32);
+    for seg in segs {
+        if let Some(bytes) = feed.take() {
+            if berry_sys::x86_stdin_load(&bytes) != 0 {
+                return Err(PipeFail::SpawnFail(seg.name.to_string()));
+            }
+        }
+        let mut blob = [0u8; berry_argv::ARGV_BLOB_SZ];
+        let wide: Vec<&[u8]> = seg.args.iter().map(|a| a.as_bytes()).collect();
+        let plen = berry_argv::argv_blob(&mut blob, seg.name.as_bytes(), &wide);
+        let status = berry_sys::x86_guest_spawn_capture(&blob[..plen]);
+        if !(0..=255).contains(&status) {
+            return Err(PipeFail::SpawnFail(seg.name.to_string()));
+        }
+        code = status;
+        data.clear();
+        let mut chunk = [0u8; 256];
+        loop {
+            let n = berry_sys::x86_capture_read(data.len(), &mut chunk);
+            if n < 0 {
+                return Err(PipeFail::SpawnFail(seg.name.to_string()));
+            }
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&chunk[..n as usize]);
+        }
+        // cap 0 = 该段捕获超出 64KiB 帽被丢弃的字节数（与 ARM 链帽同形的 dropped 面板）。
+        let lost = berry_sys::x86_capture_read(0, &mut []);
+        dropped = lost.max(0) as usize;
+        feed = Some(std::mem::take(&mut data));
+    }
+    data = feed.take().unwrap_or_default();
+    Ok((RunOut { data, eof: true, dropped, killed: false }, code))
+}
+
 fn pipe_capture(
     segs: &[PipeSeg],
     first_feed: Option<&[u8]>,
     env: &[&[u8]],
 ) -> Result<(RunOut, i32), PipeFail> {
+    // x86 归档只读档：管道走「先捕获、再喂入」的顺序换窗模型（见上）。
+    #[cfg(all(feature = "x86-guest-pipe", target_arch = "x86_64", target_env = "musl"))]
+    if fs_h() == 0 && archive_view() {
+        return x86_pipe_capture(segs, first_feed);
+    }
     // fail-fast：全段查档（拼错名 = 零 spawn 零泄漏）。
     let mut found: Vec<(String, (u64, u64))> = Vec::with_capacity(segs.len());
     for s in segs {

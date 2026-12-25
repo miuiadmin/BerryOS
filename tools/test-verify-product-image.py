@@ -305,6 +305,13 @@ class X86GptRederiveTest(unittest.TestCase):
         self.assertEqual(elsewhere.returncode, 1, "sources must refuse a kernel linked off 64 MiB")
         self.assertIn("链接基址", elsewhere.stdout + elsewhere.stderr)
         self.kernel.write_bytes(b"stub-x86-kernel")
+        # ROOTFS.CPI larger than the EFI loader archive cap can never boot.
+        self.rootfs.write_bytes(b"\0" * (2 * OVERSIZE + 1))
+        big = self.sources("--arch", "x86_64", "--efi", str(self.efi),
+                           "--kernel", str(self.kernel), "--rootfs", str(self.rootfs))
+        self.assertEqual(big.returncode, 1, "sources must refuse an oversize ROOTFS.CPI")
+        self.assertIn("归档帽", big.stdout + big.stderr)
+        self.rootfs.write_bytes(build_archive([(b"bin/bsh", b"stub-bsh")]))
         missing = self.rederive()
         self.assertEqual(missing.returncode, 2 if "须 --rootfs" in missing.stdout else 1, missing.stdout + missing.stderr)
         arm = self.sources("--efi", str(self.efi), "--hello", str(self.efi), "--kernel", str(self.kernel),

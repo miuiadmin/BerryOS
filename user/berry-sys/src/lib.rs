@@ -68,6 +68,41 @@ mod x86_guest {
     const _: () = assert!(x86_wire::CLOCK_READ == x86_wire::TAG | nr::CLOCK_READ as u32);
     #[cfg(feature = "x86-guest-clock")]
     const _: () = assert!(x86_wire::THREAD_SLEEP == x86_wire::TAG | nr::THREAD_SLEEP as u32);
+    #[cfg(feature = "x86-guest-pipe")]
+    core::arch::global_asm!(
+        ".pushsection .text.berry_x86_spawn_capture,\"ax\",@progbits",
+        ".globl __berry_x86_guest_spawn_capture",
+        ".hidden __berry_x86_guest_spawn_capture",
+        ".type __berry_x86_guest_spawn_capture,@function",
+        "__berry_x86_guest_spawn_capture:",
+        "    movl $0x21520058, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_guest_spawn_capture, .-__berry_x86_guest_spawn_capture",
+        ".popsection",
+        ".pushsection .text.berry_x86_capture_read,\"ax\",@progbits",
+        ".globl __berry_x86_capture_read",
+        ".hidden __berry_x86_capture_read",
+        ".type __berry_x86_capture_read,@function",
+        "__berry_x86_capture_read:",
+        "    movq %rcx, %r10",
+        "    movl $0x21520059, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_capture_read, .-__berry_x86_capture_read",
+        ".popsection",
+        ".pushsection .text.berry_x86_stdin_load,\"ax\",@progbits",
+        ".globl __berry_x86_stdin_load",
+        ".hidden __berry_x86_stdin_load",
+        ".type __berry_x86_stdin_load,@function",
+        "__berry_x86_stdin_load:",
+        "    movl $0x2152005a, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_stdin_load, .-__berry_x86_stdin_load",
+        ".popsection",
+        options(att_syntax),
+    );
     #[cfg(feature = "x86-guest-archive")]
     core::arch::global_asm!(
         ".pushsection .text.berry_x86_archive_list,\"ax\",@progbits",
@@ -178,6 +213,12 @@ mod x86_guest {
         pub(super) fn __berry_x86_thread_sleep(deadline: super::Time) -> super::Status;
         #[cfg(feature = "x86-guest-archive")]
         pub(super) fn __berry_x86_archive_list(buf: *mut u8, cap: usize) -> isize;
+        #[cfg(feature = "x86-guest-pipe")]
+        pub(super) fn __berry_x86_guest_spawn_capture(argv: *const u8, len: usize) -> i32;
+        #[cfg(feature = "x86-guest-pipe")]
+        pub(super) fn __berry_x86_capture_read(dst: *mut u8, offset: usize, cap: usize) -> isize;
+        #[cfg(feature = "x86-guest-pipe")]
+        pub(super) fn __berry_x86_stdin_load(data: *const u8, len: usize) -> i32;
         #[cfg(feature = "x86-guest-archive")]
         pub(super) fn __berry_x86_archive_read(
             name: *const u8,
@@ -209,6 +250,29 @@ mod x86_guest {
 }
 
 // —— 基础类型（§8.4；宽度属 G2 冻结面：handle u32 / rights u64 / status i32 / time u64）——
+
+/// Blocking spawn whose child stdout is captured by the kernel instead of
+/// the console (`PROCESS_SPAWN_CAPTURE`, same argv blob as `x86_guest_spawn`).
+#[cfg(all(feature = "x86-guest-pipe", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_guest_spawn_capture(argv: &[u8]) -> i32 {
+    // SAFETY: the stub reads only the given contiguous blob bytes.
+    unsafe { x86_guest::__berry_x86_guest_spawn_capture(argv.as_ptr(), argv.len()) }
+}
+
+/// Read the last capture (≤ 256 B per call) at `offset`; 0 = past the end.
+#[cfg(all(feature = "x86-guest-pipe", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_capture_read(offset: usize, dst: &mut [u8]) -> isize {
+    // SAFETY: the kernel writes at most `dst.len()` bytes into validated pages.
+    unsafe { x86_guest::__berry_x86_capture_read(dst.as_mut_ptr(), offset, dst.len()) }
+}
+
+/// Preload the next spawn's stdin (≤ 64 KiB); the child receives it as its
+/// second bootstrap handle and reads it as a pipe (zero-length message = EOF).
+#[cfg(all(feature = "x86-guest-pipe", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_stdin_load(data: &[u8]) -> i32 {
+    // SAFETY: the stub reads only the given contiguous bytes.
+    unsafe { x86_guest::__berry_x86_stdin_load(data.as_ptr(), data.len()) }
+}
 
 /// Archive entry names of the disk's ROOTFS.CPI (archive order) as a
 /// NUL-separated list. Returns the required byte count; copies into `buf` only

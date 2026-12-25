@@ -38,6 +38,7 @@ arch/aarch64/src/uart.rs::RX_RING	arch
 arch/aarch64/src/uart.rs::UART1_NOTIFY	arch
 arch/aarch64/src/uart.rs::UART1_RING	arch
 arch/x86_64/src/bsh_start.rs::ARCHIVE_ENTRIES	arch
+arch/x86_64/src/bsh_start.rs::CAPTURE_BUF	arch
 arch/x86_64/src/bsh_start.rs::CHILD_SPECS	arch
 arch/x86_64/src/bsh_start.rs::PARENT_R12	arch
 arch/x86_64/src/bsh_start.rs::PARENT_R13	arch
@@ -53,6 +54,7 @@ arch/x86_64/src/bsh_start.rs::SAVED_RBP	arch
 arch/x86_64/src/bsh_start.rs::SAVED_RBX	arch
 arch/x86_64/src/bsh_start.rs::SAVED_RUN_RSP	arch
 arch/x86_64/src/bsh_start.rs::SPAWN_BLOB	arch
+arch/x86_64/src/bsh_start.rs::STDIN_BUF	arch
 arch/x86_64/src/bsh_start.rs::bsh_pt	arch
 arch/x86_64/src/bsh_start.rs::child_pt	arch
 arch/x86_64/src/bsh_start.rs::sys_user_rsp	arch

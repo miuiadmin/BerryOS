@@ -116,9 +116,10 @@ unsafe fn load_rootfs(
     bs: &EfiBootServices,
     kernel: Image,
 ) -> Result<(Image, u64, usize)> {
-    // 2 MiB carries the multi-child manifest archive (bsh plus three pinned
-    // program ELFs); the EOF probe page is allocated on top of this.
-    const LIMIT: usize = if cfg!(feature = "bsh-start") { 2 * 1024 * 1024 } else { 64 * 1024 };
+    // 4 MiB carries the multi-child manifest archive (bsh plus up to five
+    // program ELFs of ~350 KiB each); the EOF probe page is allocated on top
+    // of this. tools/verify-product-image.py enforces the same cap on ROOTFS.CPI.
+    const LIMIT: usize = if cfg!(feature = "bsh-start") { 4 * 1024 * 1024 } else { 64 * 1024 };
     const PAGES: usize = LIMIT / PAGE + 1; // one extra byte for EOF detection
     let free: FreePages = core::mem::transmute(bs.free_pages);
     let mut pa = ARCHIVE_TOP - 1;

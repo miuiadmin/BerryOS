@@ -31,6 +31,9 @@ def symbols():
     names = B["SYMBOLS"]
     base = {k: 0x1000 * (i + 1) for i, k in enumerate(names)}
     base["spawn"] = 0x9000
+    base["spawn_capture"] = 0x9100
+    base["capture_read"] = 0x9200
+    base["stdin_load"] = 0x9300
     # Each program links at its own image base: stub addresses never alias.
     for prog, name in enumerate(S["CHILDREN"]):
         for i, stub in enumerate(S["CHILD_SYMBOLS"]):
@@ -46,16 +49,20 @@ ARCHIVE = {"berryver": "0123abcd-dirty|level 1|v0.2.1-beta.15",
            "manifest": "true 347072 812920 8129b8 8129c1 8129cc\n"
                        "false 347072 1012920 10129b8 10129c1 10129cc\n"
                        "sysinfo 349552 1812d40 1812dd8 1812de1 1812dec\n"
-                       "seq 351056 2012eb0 2012f48 2012f51 2012f5c\n"}
+                       "seq 351056 2012eb0 2012f48 2012f51 2012f5c\n"
+           "wc 351064 2812eb0 2812f48 2812f51 2812f5c\n"}
 
 
-def trace(sym, *, live_order=None, child_in_rejected=False, run_line=35, new_session=True):
-    """Parent landmarks for the 35 dialogue commands: live windows open at
+def trace(sym, *, live_order=None, child_in_rejected=False, run_line=38, new_session=True,
+          pipe_gaps=True):
+    """Parent landmarks for the 38 dialogue commands: direct windows open at
     #3 sysinfo, #5 true, #7 false, #9 seq, #11 seq, #18 true (Tab), #19 sysinfo
-    (Tab); #13 is rejected; #20-22 are uptime / sleep 1 / uptime, #23-32 the
-    archive view (ls/cat/pwd/cd), #33-34 the challenge echoes — all builtins."""
+    (Tab), #13 rejected; #20-32 are builtins (clock, archive view); #33-35 are
+    pipes, each = capture window A + capture_read (+ stdin_load) + capture
+    window B + capture_read; #36-38 echo/echo/exit."""
     entry, interactive, _, line, wait, leave = (sym[k] for k in B["SYMBOLS"])
-    spawn = sym["spawn"]
+    spawn, capture = sym["spawn"], sym["spawn_capture"]
+    read, load = sym["capture_read"], sym["stdin_load"]
     stubs = lambda name: [sym[f"{name}_{n}"] for n in S["CHILD_SYMBOLS"]]
     order = live_order if live_order is not None else stubs(S["RUN_ORDER"][0])
     # uname/echo (#1-2), sysinfo (#3 window), echo (#4) ...
@@ -70,11 +77,19 @@ def trace(sym, *, live_order=None, child_in_rejected=False, run_line=35, new_ses
     for _ in range(4):
         pcs += [wait, line]
     pcs += [wait, line, spawn, *stubs("true")]
-    # ... sy<TAB> (#19 window), then builtins #20-35 (clock, archive view, echoes, exit).
+    # ... sy<TAB> (#19 window), builtins #20-32 (clock, archive view) ...
     pcs += [wait, line, spawn, *stubs("sysinfo")]
-    for _ in range(run_line - 19):
+    for _ in range(run_line - 25):
         pcs += [wait, line]
-    pcs += [leave]
+    # ... pipes #33-35: stage A captured, drained, fed into stage B, drained.
+    for first, second in zip(S["RUN_ORDER"][7::2], S["RUN_ORDER"][8::2]):
+        pcs += [wait, line, capture, *stubs(first), read]
+        if pipe_gaps:
+            pcs += [load]
+        pcs += [capture, *stubs(second), read, read]
+    for _ in range(2):
+        pcs += [wait, line]
+    pcs += [wait, line, leave]
     if new_session:
         pcs += [entry, interactive, wait]
     return pcs
@@ -142,10 +157,15 @@ class ReceiptTest(unittest.TestCase):
     def test_exec_session_trace_validator(self):
         sym = symbols()
         ok = S["check_exec_session_path"](B, sym, trace(sym))
-        self.assertEqual(ok["run_line"], 35)
-        self.assertEqual(ok["spawn_windows"], 8)
+        self.assertEqual(ok["run_line"], 38)
+        self.assertEqual(ok["spawn_windows"], 14)
         self.assertEqual(ok["windows"], [["sysinfo", 5], ["true", 5], ["false", 5], ["seq", 5], ["seq", 5],
-                                         ["true", 5], ["sysinfo", 5]])
+                                         ["true", 5], ["sysinfo", 5], ["seq", 5], ["wc", 5], ["sysinfo", 5],
+                                         ["wc", 5], ["seq", 5], ["wc", 5]])
+        # A pipe whose second stage runs before the first was drained and fed
+        # is not a pipe: the transfer stubs are part of the contract.
+        with self.assertRaises(ValueError):
+            S["check_exec_session_path"](B, sym, trace(sym, pipe_gaps=False))
         self.assertEqual(ok["new_session_pcs"], 3)
         # Window order follows the dialogue (sysinfo, true, false, seq, seq, true,
         # sysinfo), not the archive manifest order (true, false, sysinfo, seq): the
@@ -159,7 +179,7 @@ class ReceiptTest(unittest.TestCase):
             "start not first": trace(sym, live_order=[sym["sysinfo___berry_x86_channel_recv"], sym["sysinfo__start"],
                                                        sym["sysinfo___berry_x86_channel_send"], sym["sysinfo___berry_x86_process_exit"]]),
             "child in rejected window": trace(sym, child_in_rejected=True),
-            "command drift": trace(sym, run_line=34),
+            "command drift": trace(sym, run_line=37),
             "no new session": trace(sym, new_session=False),
         }
         for label, pcs in bad.items():
@@ -190,7 +210,8 @@ class ReceiptTest(unittest.TestCase):
         S["check_archive"](archive, ident)
         clocks = {"uptime": ["up 0s", "up 1s"], "sleep_wall_s": 1.0}
         text = S["expected_dialogue"](B, ["0123abcd", "89abcdef"], ident, clocks, archive)
-        self.assertIn(b"bsh> ls /\n.berryver\nbin\netc\nbsh> ls bin\nbsh\nfalse\nseq\nsysinfo\ntrue\nbsh> ", text)
+        self.assertIn(b"bsh> ls /\n.berryver\nbin\netc\nbsh> ls bin\nbsh\nfalse\nseq\nsysinfo\ntrue\nwc\nbsh> ", text)
+        self.assertIn(b"bsh> seq 2 4 | wc -l\n3\nbsh> sysinfo | wc -l\n4\nbsh> seq 9 | wc -l\n9\nbsh> ", text)
         self.assertIn(b"cat .berryver\n0123abcd-dirty|level 1|v0.2.1-beta.15bsh> cat etc/x86-exec.manifest\ntrue 347072", text)
         self.assertIn(b"bsh> cat nosuch\nbsh: cat: nosuch: not found\nbsh> echo $?\n1\nbsh> pwd\n/\nbsh> cd /\nbsh> "
                       b"cd /tmp\nbsh: cd: /tmp: read-only archive\nbsh> ls nosuch\nbsh: ls: nosuch: not found\nbsh> ", text)
@@ -230,7 +251,7 @@ class ReceiptTest(unittest.TestCase):
     def test_expected_dialogue_matches_fixture_log(self):
         r = json.loads((self.ev / "receipt.json").read_text(encoding="utf-8"))
         self.assertEqual(hashlib.sha256(LOG).hexdigest(), r["log"])
-        self.assertEqual(r["schema"], "berry.x86-headless-product.v7")
+        self.assertEqual(r["schema"], "berry.x86-headless-product.v8")
         self.assertEqual(B["body"](LOG), S["expected_dialogue"](B, r["tokens"], r["identity"], r["clock"], r["archive"]))
         S["check_clocks"](r["clock"])
         S["check_archive"](r["archive"], r["identity"])
