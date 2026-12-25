@@ -42,25 +42,31 @@ def identity():
     return S["identity_of"]("0.2.1-beta.15", "x86-uefi-virt", "server-headless")
 
 
-def trace(sym, *, live_order=None, child_in_rejected=False, run_line=17, new_session=True):
-    """Parent landmarks for the 17 dialogue commands: live windows open at
-    #3 sysinfo, #5 true, #7 false, #9 seq, #11 seq (run order); #13 is rejected."""
+def trace(sym, *, live_order=None, child_in_rejected=False, run_line=22, new_session=True):
+    """Parent landmarks for the 22 dialogue commands: live windows open at
+    #3 sysinfo, #5 true, #7 false, #9 seq, #11 seq, #18 true (Tab), #19 sysinfo
+    (Tab); #13 is rejected."""
     entry, interactive, _, line, wait, leave = (sym[k] for k in B["SYMBOLS"])
     spawn = sym["spawn"]
     stubs = lambda name: [sym[f"{name}_{n}"] for n in S["CHILD_SYMBOLS"]]
     order = live_order if live_order is not None else stubs(S["RUN_ORDER"][0])
     # uname/echo (#1-2), sysinfo (#3 window), echo (#4) ...
     pcs = [entry, interactive, wait, line, wait, line, wait, line, spawn, *order, wait, line]
-    # ... true (#5) / echo (#6), false (#7) / echo (#8), seq (#9) / echo (#10), seq (#11) / echo (#12)
-    for name in S["RUN_ORDER"][1:]:
+    # ... true (#5)/echo (#6), false (#7)/echo (#8), seq (#9)/echo (#10), seq (#11)/echo (#12)
+    for name in S["RUN_ORDER"][1:5]:
         pcs += [wait, line, spawn, *stubs(name), wait, line]
-    # ... run nosuch (#13, rejected), echo/echo/echo (#14-16), exit (#17).
+    # ... run nosuch (#13, rejected), echo/type/type/type (#14-17), tr<TAB> (#18 window) ...
     pcs += [wait, line, spawn]
     if child_in_rejected:
         pcs += [child_of(sym)[0]]
-    for _ in range(run_line - 13):
+    for _ in range(4):
         pcs += [wait, line]
-    pcs += [leave]
+    pcs += [wait, line, spawn, *stubs("true")]
+    # ... sy<TAB> (#19 window), echo (#20), echo (#21), exit (#22).
+    pcs += [wait, line, spawn, *stubs("sysinfo"), wait, line]
+    for _ in range(run_line - 21):
+        pcs += [wait, line]
+    pcs += [wait, line, leave]
     if new_session:
         pcs += [entry, interactive, wait]
     return pcs
@@ -122,13 +128,14 @@ class ReceiptTest(unittest.TestCase):
     def test_exec_session_trace_validator(self):
         sym = symbols()
         ok = S["check_exec_session_path"](B, sym, trace(sym))
-        self.assertEqual(ok["run_line"], 17)
-        self.assertEqual(ok["spawn_windows"], 6)
-        self.assertEqual(ok["windows"], [["sysinfo", 5], ["true", 5], ["false", 5], ["seq", 5], ["seq", 5]])
+        self.assertEqual(ok["run_line"], 22)
+        self.assertEqual(ok["spawn_windows"], 8)
+        self.assertEqual(ok["windows"], [["sysinfo", 5], ["true", 5], ["false", 5], ["seq", 5], ["seq", 5],
+                                         ["true", 5], ["sysinfo", 5]])
         self.assertEqual(ok["new_session_pcs"], 3)
-        # Window order follows the dialogue (sysinfo, true, false, seq, seq), not
-        # the archive manifest order (true, false, sysinfo, seq): the first-appearance
-        # order of TB starts inside a window is not a contract.
+        # Window order follows the dialogue (sysinfo, true, false, seq, seq, true,
+        # sysinfo), not the archive manifest order (true, false, sysinfo, seq): the
+        # first-appearance order of TB starts inside a window is not a contract.
         shuffled = [sym[f"sysinfo_{S['CHILD_SYMBOLS'][0]}"], sym[f"sysinfo_{S['CHILD_SYMBOLS'][3]}"],
                     sym[f"sysinfo_{S['CHILD_SYMBOLS'][1]}"], sym[f"sysinfo_{S['CHILD_SYMBOLS'][2]}"]]
         S["check_exec_session_path"](B, sym, trace(sym, live_order=shuffled))
@@ -138,7 +145,7 @@ class ReceiptTest(unittest.TestCase):
             "start not first": trace(sym, live_order=[sym["sysinfo___berry_x86_channel_recv"], sym["sysinfo__start"],
                                                        sym["sysinfo___berry_x86_channel_send"], sym["sysinfo___berry_x86_process_exit"]]),
             "child in rejected window": trace(sym, child_in_rejected=True),
-            "command drift": trace(sym, run_line=16),
+            "command drift": trace(sym, run_line=21),
             "no new session": trace(sym, new_session=False),
         }
         for label, pcs in bad.items():
@@ -157,6 +164,11 @@ class ReceiptTest(unittest.TestCase):
         self.assertIn(b"uname\nBerryOS x86_64 0.2.1-beta.15\nbsh> echo $?\n0\n", text)
         self.assertIn(b"seq 2 4\n2\n3\n4\nbsh> echo $?\n0\n", text)
         self.assertIn(b"seq 9 x\nseq: usage: seq [FIRST] LAST\nbsh> echo $?\n1\n", text)
+        # Program discovery: type resolves manifest programs through the kernel
+        # registry; Tab completion finishes tr<TAB>/sy<TAB> into whole programs.
+        self.assertIn(b"type true\ntrue is /bin/true\nbsh> type seq\nseq is /bin/seq\nbsh> "
+                      b"type nosuch\nnosuch not found\nbsh> true \nbsh> sysinfo \nos      BerryOS 0.2.1-beta.15\n", text)
+        self.assertNotIn(b"\t", text)
         self.assertNotIn(b"aarch64", text)
         forged = S["expected_dialogue"](B, tokens, {**ident, "semver": "9.9.9"})
         self.assertNotEqual(text, forged)
@@ -164,7 +176,7 @@ class ReceiptTest(unittest.TestCase):
     def test_expected_dialogue_matches_fixture_log(self):
         r = json.loads((self.ev / "receipt.json").read_text(encoding="utf-8"))
         self.assertEqual(hashlib.sha256(LOG).hexdigest(), r["log"])
-        self.assertEqual(r["schema"], "berry.x86-headless-product.v4")
+        self.assertEqual(r["schema"], "berry.x86-headless-product.v5")
         self.assertEqual(B["body"](LOG), S["expected_dialogue"](B, r["tokens"], r["identity"]))
         # The receipt's identity is the plan's: board/form + the archive stamp's semver.
         self.assertEqual(r["identity"], identity())

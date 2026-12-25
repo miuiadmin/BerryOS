@@ -1449,6 +1449,10 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shel
         // Window-swap spawn: the parent blocks in its stub while one pinned
         // child ELF runs in a second isolated user window.
         #[cfg(feature = "bsh-exec")]
+        if let Some(reply) = unsafe { bsh_start::programs(nr, arg as usize, rip, tail.read()[0]) } {
+            return Dispatch::reply(reply as i64 as u64);
+        }
+        #[cfg(feature = "bsh-exec")]
         if let Some(reply) = unsafe { bsh_start::spawn(nr, arg as usize, rip, tail.read()[0]) } {
             return Dispatch::reply(reply as i64 as u64);
         }

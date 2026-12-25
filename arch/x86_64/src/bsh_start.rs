@@ -663,6 +663,37 @@ unsafe fn run_child() -> i64 {
     result
 }
 
+/// Archive-manifest program names for the parent shell (`type`, Tab completion):
+/// the NUL-separated list in registry order. Returns the required byte count;
+/// copies only when `cap` is large enough and every destination page is a
+/// writable parent-window page (listxattr-style sizing).
+#[cfg(feature = "bsh-exec")]
+pub(super) unsafe fn programs(nr: u64, ptr: usize, rip: u64, cap: usize) -> Option<isize> {
+    if nr != u64::from(x86_wire::PROCESS_LIST) {
+        return None;
+    }
+    let stub = env!("BERRY_BSH_PROGRAMS").parse::<usize>().ok()?;
+    if rip != stub as u64 + 7 {
+        return Some(-13);
+    }
+    let required: usize = specs().iter().map(|spec| spec.name().len() + 1).sum();
+    if required == 0 || cap < required {
+        return Some(required as isize);
+    }
+    let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
+    if !bsh_channel::writable(ptr, required, BASE, END, |i| pt.add(i).read_volatile()) {
+        return Some(-14);
+    }
+    let mut at = ptr as *mut u8;
+    for spec in specs() {
+        core::ptr::copy_nonoverlapping(spec.name().as_ptr(), at, spec.name().len());
+        at = at.add(spec.name().len());
+        at.write(0);
+        at = at.add(1);
+    }
+    Some(required as isize)
+}
+
 /// Blocking window-swap spawn entry from the parent's stub.
 #[cfg(feature = "bsh-exec")]
 pub(super) unsafe fn spawn(nr: u64, name: usize, rip: u64, len: usize) -> Option<i64> {

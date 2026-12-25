@@ -62,6 +62,8 @@ mod x86_guest {
     );
     #[cfg(feature = "x86-guest-spawn")]
     const _: () = assert!(x86_wire::PROCESS_SPAWN == x86_wire::TAG | 0x54);
+    #[cfg(feature = "x86-guest-spawn")]
+    const _: () = assert!(x86_wire::PROCESS_LIST == x86_wire::TAG | 0x55);
     #[cfg(feature = "x86-guest-input")]
     const _: () = assert!(x86_wire::OBJECT_WAIT_ONE == x86_wire::TAG | nr::OBJECT_WAIT_ONE as u32);
     #[cfg(feature = "x86-guest-input")]
@@ -95,9 +97,26 @@ mod x86_guest {
         word = const x86_wire::PROCESS_SPAWN,
         options(att_syntax),
     );
+    #[cfg(feature = "x86-guest-spawn")]
+    core::arch::global_asm!(
+        ".pushsection .text.berry_x86_programs,\"ax\",@progbits",
+        ".globl __berry_x86_guest_programs",
+        ".hidden __berry_x86_guest_programs",
+        ".type __berry_x86_guest_programs,@function",
+        "__berry_x86_guest_programs:",
+        "    movl ${word}, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_guest_programs, .-__berry_x86_guest_programs",
+        ".popsection",
+        word = const x86_wire::PROCESS_LIST,
+        options(att_syntax),
+    );
     extern "C" {
         #[cfg(feature = "x86-guest-spawn")]
         pub(super) fn __berry_x86_guest_spawn(name: *const u8, len: usize) -> i32;
+        #[cfg(feature = "x86-guest-spawn")]
+        pub(super) fn __berry_x86_guest_programs(buf: *mut u8, cap: usize) -> isize;
         #[cfg(feature = "x86-guest-input")]
         pub(super) fn __berry_x86_object_wait_one(h: u32, signals: u64, deadline: u64, observed: *mut u64) -> i32;
         pub(super) fn __berry_x86_process_exit(code: i32) -> !;
@@ -132,6 +151,17 @@ mod x86_guest {
 pub fn x86_guest_spawn(argv: &[u8]) -> i32 {
     // SAFETY: the stub reads only the given contiguous blob bytes.
     unsafe { x86_guest::__berry_x86_guest_spawn(argv.as_ptr(), argv.len()) }
+}
+
+/// Archive-manifest program names (kernel `bsh-exec` registry, manifest order)
+/// as a NUL-separated list. Returns the required byte count; the list is copied
+/// into `buf` only when it fits (call again with a larger buffer otherwise).
+/// Negative = errno (wrong stub entry / parent page not writable).
+#[cfg(all(feature = "x86-guest-spawn", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_guest_programs(buf: &mut [u8]) -> isize {
+    // SAFETY: the kernel writes at most `buf.len()` bytes and only into
+    // validated writable parent pages.
+    unsafe { x86_guest::__berry_x86_guest_programs(buf.as_mut_ptr(), buf.len()) }
 }
 
 pub type Handle = u32;

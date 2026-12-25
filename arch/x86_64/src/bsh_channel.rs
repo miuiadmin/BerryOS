@@ -281,6 +281,30 @@ impl Session {
     }
 }
 
+/// Same shape as [`readable`] for a kernel-written destination: every page must
+/// be present, user and writable, and map the window's own virtual address.
+pub fn writable(
+    ptr: usize,
+    len: usize,
+    base: usize,
+    end: usize,
+    leaf: impl Fn(usize) -> u64,
+) -> bool {
+    if len == 0 || len > 256 || ptr < base {
+        return false;
+    }
+    let Some(top) = ptr.checked_add(len) else {
+        return false;
+    };
+    if top > end {
+        return false;
+    }
+    ((ptr & !4095)..top).step_by(4096).all(|va| {
+        let bits = leaf((va - base) / 4096);
+        bits & 7 == 7 && bits & 0x000f_ffff_ffff_f000 == va as u64
+    })
+}
+
 /// Check the entire half-open range, including the second page of a split send.
 pub fn readable(
     ptr: usize,
