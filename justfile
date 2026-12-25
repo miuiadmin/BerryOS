@@ -3499,9 +3499,10 @@ image-product product:
     # x86_64 产品盘实产（GPT/FAT32 raw，UEFI SimpleFileSystem 读 ESP——berrydump
     # x86_handoff 约定）：独立构建树 cargo-target/x86-headless（持久，供发布后复核
     # 以源件对账）→ bsh musl（x86-guest-input + x86-guest-spawn/exec，串口 COM1 可
-    # 交互并可 run 清单命令）+ check-x86 静态审计 → xcoreutils 三命令 true/false/
-    # sysinfo（互异基址；身份字段编译期烘焙）+ 归档清单 etc/x86-exec.manifest →
-    # 内核 bsh-session,bsh-exec（只烘焙 bsh；命令元数据全由归档清单在启动时登记）→ berrydump-x86
+    # 交互并可带参 run 清单命令：argv 走 berry-argv 单源 blob、内核按实长回放）+ check-x86
+    # 静态审计 → xcoreutils 四命令 true/false/sysinfo/seq（互异基址；身份字段编译期
+    # 烘焙）+ 归档清单 etc/x86-exec.manifest（上限 4）→ 内核 bsh-session,bsh-exec（只
+    # 烘焙 bsh；命令元数据全由归档清单在启动时登记）→ berrydump-x86
     # EFI（bsh-start）→ mkcpio 最小档（.berryver + bin/bsh——bsh_start::pinned 白名单，
     # 不注入 boot-params）→ Rust mkimage `--arch x86_64 --gpt` 三件 → 几何门
     # (size+17MiB：16MiB keymeta + 1MiB GPT 尾，与 tools/mkimage/src/gpt.rs 同源)
@@ -3551,7 +3552,7 @@ image-product product:
       # （mkcpio --print-semver = 根 Cargo.toml [workspace.package].version）。
       semver=$(python3 tools/mkcpio.py --print-semver)
       i=0
-      for name in true false sysinfo; do
+      for name in true false sysinfo seq; do
         base=$((0x800000 + i * 0x800000))
         cenc=""
         for f in -C linker=rust-lld -C relocation-model=static -C link-self-contained=no \
@@ -3565,11 +3566,12 @@ image-product product:
             --target "$t" --features berry-libc/x86-guest-stdio
         i=$((i + 1))
       done
-      # 窗序 = 清单序 = 镜像基址序（8+8i MiB）：true、false、sysinfo。
+      # 窗序 = 清单序 = 镜像基址序（8+8i MiB）：true、false、sysinfo、seq。
       python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest" \
           "true=$td/$t/release/true:$td/$t/release/true.map" \
           "false=$td/$t/release/false:$td/$t/release/false.map" \
-          "sysinfo=$td/$t/release/sysinfo:$td/$t/release/sysinfo.map"
+          "sysinfo=$td/$t/release/sysinfo:$td/$t/release/sysinfo.map" \
+          "seq=$td/$t/release/seq:$td/$t/release/seq.map"
       (cd arch/x86_64 && CARGO_TARGET_DIR="$td" BERRY_X86_BSH_ELF="$bsh_elf" BERRY_X86_BSH_MAP="$td/bsh.map" \
           cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec)
       kernel="$td/x86_64-unknown-none/release/berry-x86"
@@ -3580,6 +3582,7 @@ image-product product:
       test -f "$efi" || { echo "image-product: BOOTX64.EFI 源缺席 $efi"; exit 1; }
       python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
           "bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo" \
+          "bin/seq=$td/$t/release/seq" \
           "etc/x86-exec.manifest=$td/x86-exec.manifest"
       HOST=$(rustc -vV | sed -n 's/^host: //p')
       CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
@@ -3709,7 +3712,8 @@ smoke-x86-headless-product ovmf_code ovmf_vars:
         "$td/x86_64-unknown-uefi/release/berrydump-x86.efi" \
         "$td/bsh.map" "$td/x86_64-unknown-linux-musl/release/true.map" \
         "$td/x86_64-unknown-linux-musl/release/false.map" \
-        "$td/x86_64-unknown-linux-musl/release/sysinfo.map"
+        "$td/x86_64-unknown-linux-musl/release/sysinfo.map" \
+        "$td/x86_64-unknown-linux-musl/release/seq.map"
 
 # 宿主设备壳（ADR #62）：tools/berry = host-only 独立 workspace。根 .cargo/config.toml
 # 把 build.target 锁成 aarch64-unknown-none，故必须显式 --target <host>；裸 cargo build

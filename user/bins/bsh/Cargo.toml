@@ -51,6 +51,9 @@ berry-netdproto = { path = "../../berry-netdproto" }
 # inputpoll 消费端（`INPUTP ok n=3` smoke RX 注入相标记）的 RPC 面。
 # 仅协议层纯函数，零 syscall/IO 依赖（berry-netdproto 同形态）。
 berry-guiproto = { path = "../../berry-guiproto" }
+# x86 换窗 spawn 的 argv 组装律（argv0\0 + 各参\0，192B 整参或零参截断）与
+# ARM64 berry-exec 同源：processargs v1.1 一份组装函数，两架构一份语义。
+berry-argv = { path = "../../berry-argv" }
 
 # 客机面依赖（musl/linux 侧才在场——devmgr / berryctl 同款按靶门控）：berry-libc 的 crt0 与
 # 内联汇编在 macOS 宿主的测试构建里编不过，不门控的话整包连 lib 的宿主测试都建不起来。

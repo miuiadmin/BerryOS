@@ -1,11 +1,12 @@
 # products/x86-headless/product.toml —— x86_64 无头产品（GPT/UEFI raw，串口 bsh>）
 # `just image-product x86-headless` 产出 out/products/x86-headless/berryos-x86-headless.img
 # （/EFI/BOOT/BOOTX64.EFI + /KERNEL.ELF + /ROOTFS.CPI：bsh musl exec 变体 + Linux 同名真实
-# 命令 true/false/sysinfo（user/bins/xcoreutils，身份字段编译期烘焙、semver 与 .berryver 同源）
-# + etc/x86-exec.manifest + 内核 bsh-session,bsh-exec + berrydump-x86 bsh-start + 六条目档；
+# 命令 true/false/sysinfo/seq（user/bins/xcoreutils，身份字段编译期烘焙、semver 与 .berryver 同源；
+# argv 经 berry-argv 单源 blob 传入）+ etc/x86-exec.manifest + 内核 bsh-session,bsh-exec +
+# berrydump-x86 bsh-start + 七条目档；
 # 内核零烘焙子元数据，窗表由归档清单启动时登记），
 # `just smoke-x86-headless-product` 以 QEMU/OVMF 串口冷启动到 bsh>、uname（BerryOS x86_64
-# <semver> ↔ 盘内 .berryver）、sysinfo 四行身份、true/false（$? 0/1）、
+# <semver> ↔ 盘内 .berryver）、sysinfo 四行身份、true/false（$? 0/1）、seq 2 4（argv 实证）、
 # 拒绝 run nosuch（127）、回显随机挑战、exit 回新会话（证据腿，非板级 L2；清单装载非通用装载器）。
 # 边界：不进发行 EDITIONS；不证明 Core 完整、持久化、网络、A/B、VMware/VirtualBox
 # 前台或实机。x86 内核现无 boot.params 消费者（ROOTFS.CPI 白名单拒注入），故不声明

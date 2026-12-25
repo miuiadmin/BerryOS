@@ -44,8 +44,6 @@ use child as xchild;
 pub(super) struct ChildSpec {
     pub(super) name_len: usize,
     pub(super) name: [u8; CHILD_NAME_MAX],
-    /// NUL-terminated argv0 (berry_libc_boot parses NUL-separated strings).
-    pub(super) argv: [u8; CHILD_NAME_MAX + 1],
     pub(super) len: usize,
     pub(super) entry: usize,
     pub(super) exit: usize,
@@ -65,7 +63,7 @@ pub(super) struct ChildSpec {
 #[cfg(feature = "bsh-exec")]
 impl ChildSpec {
     const EMPTY: ChildSpec = ChildSpec {
-        name_len: 0, name: [0; CHILD_NAME_MAX], argv: [0; CHILD_NAME_MAX + 1], len: 0,
+        name_len: 0, name: [0; CHILD_NAME_MAX], len: 0,
         entry: 0, exit: 0, send: 0, recv: 0, base: 0, end: 0, tls: 0, top: 0, stack: 0,
         guard: 0, pt_off: 0, l2_n: 0,
     };
@@ -92,10 +90,11 @@ impl ChildSpec {
 }
 #[cfg(feature = "bsh-exec")]
 pub(super) const CHILD_NAME_MAX: usize = 11;
-/// child_pt carries three page-table pages per window and the l2 run is laid
-/// out for three windows: the archive manifest may list at most this many.
+/// child_pt carries three page-table pages per window (6 MiB window + 2 MiB
+/// guard = four l2 slots per window, from l2 entry 4): the archive manifest may
+/// list at most this many programs.
 #[cfg(feature = "bsh-exec")]
-pub(super) const CHILD_CAP: usize = 3;
+pub(super) const CHILD_CAP: usize = 4;
 #[cfg(feature = "bsh-exec")]
 const MANIFEST: &str = "etc/x86-exec.manifest";
 #[cfg(feature = "bsh-exec")]
@@ -109,9 +108,11 @@ static CHILD_FILES: [core::sync::atomic::AtomicPtr<u8>; CHILD_CAP] = [
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
 ];
 #[cfg(feature = "bsh-exec")]
-static CHILD_LENS: [AtomicUsize; CHILD_CAP] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+static CHILD_LENS: [AtomicUsize; CHILD_CAP] =
+    [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
 #[cfg(feature = "bsh-exec")]
 /// Written once by `pinned()` before the first user instruction (IRQs masked,
 /// single hart); read-only from then on, so the borrow carries no race.
@@ -124,12 +125,47 @@ fn specs() -> &'static [ChildSpec] {
 /// stub-address hit can only be the current child.
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "bsh-exec")]
+/// argv blob of the current spawn (`argv0\0arg\0…\0`, ≤ [`SPAWN_MAX`] bytes,
+/// ≤ [`SPAWN_ARGS`] items — the ARM64 processargs v1.1 caps). Copied out of the
+/// parent window before the swap: the parent window is unreachable while the
+/// child runs, and the bootstrap channel replays exactly these bytes.
+#[cfg(feature = "bsh-exec")]
+pub(super) const SPAWN_MAX: usize = 192;
+#[cfg(feature = "bsh-exec")]
+pub(super) const SPAWN_ARGS: usize = 16;
+#[cfg(feature = "bsh-exec")]
+static mut SPAWN_BLOB: [u8; SPAWN_MAX] = [0; SPAWN_MAX];
+#[cfg(feature = "bsh-exec")]
+static SPAWN_LEN: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "bsh-exec")]
+fn spawn_blob() -> &'static [u8] {
+    let blob: &'static [u8; SPAWN_MAX] = unsafe { &*core::ptr::addr_of!(SPAWN_BLOB) };
+    &blob[..SPAWN_LEN.load(Ordering::Acquire)]
+}
+
+/// Validate a spawn blob and resolve its program: `argv0\0[arg\0]…` with the
+/// trailing NUL (processargs v1.1), ≤ [`SPAWN_ARGS`] items, argv0 = a manifest
+/// name. Returns the window index; the parent window is still mapped here.
+#[cfg(feature = "bsh-exec")]
+fn resolve_spawn(blob: &[u8]) -> Option<usize> {
+    if blob.len() < 2 || blob.len() > SPAWN_MAX || *blob.last()? != 0 {
+        return None;
+    }
+    let items = blob[..blob.len() - 1].split(|&b| b == 0).count();
+    if items == 0 || items > SPAWN_ARGS {
+        return None;
+    }
+    let argv0 = &blob[..blob.iter().position(|&b| b == 0)?];
+    specs().iter().position(|spec| spec.name() == argv0)
+}
+
+#[cfg(feature = "bsh-exec")]
 global_asm!(
     ".pushsection .bss",
     ".balign 4096",
     ".globl child_pt",
     "child_pt:",
-    ".zero 36864",
+    ".zero 49152",
     // Dedicated kernel stack for the second-window run: every child syscall
     // re-enters the dispatch chain from sys_kstack_top, so the whole run
     // (including the enter_user resume frame and its iret block) must stay
@@ -158,7 +194,7 @@ extern "C" {
     static mut bsh_pt: [u64; 1536];
     static __kernel_end: u8;
     #[cfg(feature = "bsh-exec")]
-    static mut child_pt: [u64; 1536];
+    static mut child_pt: [u64; 6144];
     #[cfg(feature = "bsh-exec")]
     static sys_kstack_top: u8;
     #[cfg(feature = "bsh-exec")]
@@ -215,7 +251,7 @@ pub(super) unsafe fn channel(nr: u64, handle: u64, rip: u64, tail: [usize; 4]) -
                 return Some(CHILD_SESSION.receive_named(
                     handle,
                     tail,
-                    &spec.argv,
+                    spawn_blob(),
                     spec.stack,
                     stack,
                 ));
@@ -350,13 +386,31 @@ unsafe fn child_tls_init(file: &[u8], spec: &ChildSpec) -> Option<u64> {
 
 #[cfg(feature = "bsh-exec")]
 fn child_stack(page: &mut [u8; PAGE], spec: &ChildSpec) -> usize {
-    let name = spec.name();
-    let arg = spec.top - name.len() - 1;
-    let frame = [1usize, arg, 0, 0, 0, 6, PAGE, 9, spec.entry, 0, 0];
-    let sp = (arg - frame.len() * 8) & !15;
+    // SysV-style initial stack over the spawn blob: argc, argv pointers into
+    // the string block, NULL, empty envp, AT_PAGESZ, AT_ENTRY, AT_NULL. The
+    // crt0 takes argv from the bootstrap channel, so this frame only has to be
+    // self-consistent; it is built the same way for every item count.
+    let blob = spawn_blob();
+    let items: [&[u8]; SPAWN_ARGS] = {
+        let mut items: [&[u8]; SPAWN_ARGS] = [&[]; SPAWN_ARGS];
+        for (slot, item) in items.iter_mut().zip(blob[..blob.len() - 1].split(|&b| b == 0)) {
+            *slot = item;
+        }
+        items
+    };
+    let argc = blob[..blob.len() - 1].split(|&b| b == 0).count();
+    let strings = spec.top - blob.len();
+    let mut frame = [0usize; 1 + SPAWN_ARGS + 9];
+    frame[0] = argc;
+    let mut offset = strings;
+    for (i, item) in items.iter().take(argc).enumerate() {
+        frame[1 + i] = offset;
+        offset += item.len() + 1;
+    }
+    frame[3 + argc..9 + argc].copy_from_slice(&[6, PAGE, 9, spec.entry, 0, 0]);
+    let sp = (strings - frame.len() * 8) & !15;
     page.fill(0);
-    page[PAGE - name.len() - 1..PAGE - 1].copy_from_slice(name);
-    page[PAGE - 1] = 0;
+    page[strings - (spec.top - PAGE)..].copy_from_slice(blob);
     for (slot, value) in page[sp - (spec.top - PAGE)..]
         .chunks_exact_mut(8)
         .zip(frame)
@@ -633,20 +687,27 @@ pub(super) unsafe fn spawn(nr: u64, name: usize, rip: u64, len: usize) -> Option
     if rip != stub as u64 + 7 {
         return Some(-13);
     }
-    if len == 0 || len > 16 {
+    // argv blob (argv0\0arg\0…\0): same caps as the ARM64 processargs path.
+    if len < 2 || len > SPAWN_MAX {
         return Some(-2);
     }
     let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
     if !bsh_channel::readable(name, len, BASE, END, |i| pt.add(i).read_volatile()) {
         return Some(-14);
     }
-    let mut want = [0u8; 16];
+    let mut want = [0u8; SPAWN_MAX];
     core::ptr::copy_nonoverlapping(name as *const u8, want.as_mut_ptr(), len);
-    let found = specs().iter().position(|spec| want[..len] == *spec.name());
-    let Some(index) = found else {
-        // Unknown name: reject without ever entering a child window.
+    let Some(index) = resolve_spawn(&want[..len]) else {
+        // Unknown program or malformed argv: reject without ever entering a
+        // child window.
         return Some(-2);
     };
+    // The parent window goes away during the run: keep the blob in kernel
+    // memory, then hand exactly these bytes to the child's bootstrap receive.
+    unsafe {
+        core::ptr::copy_nonoverlapping(want.as_ptr(), core::ptr::addr_of_mut!(SPAWN_BLOB) as *mut u8, len);
+    }
+    SPAWN_LEN.store(len, Ordering::Relaxed);
     CURRENT.store(index, Ordering::Relaxed);
     // The child ran; run_child restored the parent's window, frame, and user
     // rsp. Every nested syscall re-entered the dispatch chain on the same
@@ -724,7 +785,6 @@ fn pinned(archive: &[u8]) -> Option<&[u8]> {
             }
             spec.name_len = row.name_len;
             spec.name[..row.name_len].copy_from_slice(row.name());
-            spec.argv.copy_from_slice(&row.id);
             spec.len = row.len;
             spec.entry = row.entry;
             spec.exit = row.exit;

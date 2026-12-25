@@ -133,6 +133,7 @@ dependencies = [
 name = "bsh"
 version = "0.2.0"
 dependencies = [
+ "berry-argv",
  "berry-complete",
  "berry-exec",
  "berry-fsproto",

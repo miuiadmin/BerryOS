@@ -126,9 +126,12 @@ mod x86_guest {
 /// runs the pinned child ELF in a second isolated user window, and returns the
 /// child's exit status directly to the caller.
 #[cfg(all(feature = "x86-guest-spawn", target_arch = "x86_64", target_env = "musl"))]
-pub fn x86_guest_spawn(name: &[u8]) -> i32 {
-    // SAFETY: the stub reads only the given contiguous name bytes.
-    unsafe { x86_guest::__berry_x86_guest_spawn(name.as_ptr(), name.len()) }
+/// Blocking window-swap spawn (kernel `bsh-exec`): `argv` is the processargs
+/// v1.1 blob `argv0\0[arg\0]…\0` (≤ 192 B, ≤ 16 items; argv0 names the
+/// archive-manifest program). Returns the child's exit code or a negative errno.
+pub fn x86_guest_spawn(argv: &[u8]) -> i32 {
+    // SAFETY: the stub reads only the given contiguous blob bytes.
+    unsafe { x86_guest::__berry_x86_guest_spawn(argv.as_ptr(), argv.len()) }
 }
 
 pub type Handle = u32;
