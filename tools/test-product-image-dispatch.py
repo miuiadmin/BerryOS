@@ -156,11 +156,11 @@ esac
         self.assertIn("--features bsh-session,bsh-exec", x86_pack)
         self.assertIn("--features bsh-start", x86_pack)
         self.assertIn("--features berry-libc/x86-guest-input --features berry-sys/x86-guest-spawn --features x86-guest-exec", x86_pack)
-        self.assertIn('"$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-archive', x86_pack)
+        self.assertIn('"$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-pipe', x86_pack)
         # Manifest commands: xcoreutils bins at distinct image bases, maps beside the
         # ELFs, the archive manifest (no baked child metadata in the kernel), and the
         # identity fields baked from the same semver source as .berryver.
-        self.assertIn("for name in true false sysinfo seq; do", x86_pack)
+        self.assertIn("for name in true false sysinfo seq wc; do", x86_pack)
         self.assertNotIn("xhello", x86_pack)
         self.assertIn("base=$((0x800000 + i * 0x800000))", x86_pack)
         self.assertIn('-C "link-arg=--image-base=$base"', x86_pack)
@@ -174,19 +174,19 @@ esac
         # serves them on the PIT tick source, and the audit pins all eight stubs.
         self.assertIn("--features x86-guest-clock", x86_pack)
         self.assertIn("--features bsh-session,bsh-exec,bsh-clock", x86_pack)
-        self.assertIn('--guest-archive', x86_pack)
+        self.assertIn('--guest-pipe', x86_pack)
         # Archive view: bsh links the archive stubs, the kernel records every
         # archive entry at boot and serves LIST/READ, the audit pins ten stubs.
-        self.assertIn("--features x86-guest-clock --features x86-guest-archive", x86_pack)
-        self.assertIn("--features bsh-session,bsh-exec,bsh-clock,bsh-archive", x86_pack)
-        self.assertIn('--guest-archive', x86_pack)
+        self.assertIn("--features x86-guest-clock --features x86-guest-archive --features x86-guest-pipe", x86_pack)
+        self.assertIn("--features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe", x86_pack)
+        self.assertIn('--guest-pipe', x86_pack)
         self.assertNotIn("--guest-clock'", x86_pack)
         self.assertIn('python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest"', x86_pack)
-        for name in ("true", "false", "sysinfo", "seq"):
+        for name in ("true", "false", "sysinfo", "seq", "wc"):
             self.assertIn(f'"{name}=$td/$t/release/{name}:$td/$t/release/{name}.map"', x86_pack)
         self.assertIn('"etc/x86-exec.manifest=$td/x86-exec.manifest"', x86_pack)
         self.assertIn('"bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo"', x86_pack)
-        self.assertIn('"bin/seq=$td/$t/release/seq"', x86_pack)
+        self.assertIn('"bin/seq=$td/$t/release/seq" "bin/wc=$td/$t/release/wc"', x86_pack)
         self.assertLess(x86_pack.index("x86-exec-manifest.py"), x86_pack.index("--features bsh-session,bsh-exec"))
         # -Map is outside cargo's fingerprint: the recipe must force a fresh link.
         self.assertIn("touch user/bins/bsh/src/main.rs", x86_pack)
@@ -197,7 +197,7 @@ esac
         smoke = smoke[:smoke.index("\n# ")]
         self.assertIn("tools/smoke-x86-headless-product.py", smoke)
         self.assertIn("out/products/x86-headless/evidence", smoke)
-        for name in ("true", "false", "sysinfo", "seq"):
+        for name in ("true", "false", "sysinfo", "seq", "wc"):
             self.assertIn(f"$td/x86_64-unknown-linux-musl/release/{name}.map", smoke)
         self.assertIn("artifact_state=NOT_BUILT", image_product)
         self.assertNotIn("watch|phone|tablet)", image_product, "watch must not stay plan-only")
@@ -323,7 +323,7 @@ esac
         # the tool also reads from the map.
         import struct
         maps = {}
-        for i, name in enumerate(("true", "false", "sysinfo", "seq")):
+        for i, name in enumerate(("true", "false", "sysinfo", "seq", "wc")):
             entry = 0x800000 + i * 0x800000 + 0x1000
             stubs = [entry + 0x100 + 0x10 * k for k in range(3)]
             elf = bytearray(4096)
@@ -344,7 +344,7 @@ esac
         src = root / "user/bins/bsh/src/main.rs"
         src.parent.mkdir(parents=True, exist_ok=True)
         src.write_text("", encoding="utf-8")
-        for name in ("true", "false", "sysinfo", "seq"):
+        for name in ("true", "false", "sysinfo", "seq", "wc"):
             src = root / f"user/bins/xcoreutils/src/bin/{name}.rs"
             src.parent.mkdir(parents=True, exist_ok=True)
             src.write_text("", encoding="utf-8")
@@ -459,7 +459,7 @@ if os.environ.get("TAMPER_MANIFEST"):
         archive = fat_files(image, ("/ROOTFS.CPI",))["/ROOTFS.CPI"]
         entries = {name.decode(): data for name, _, data in _cpio_entries_typed(archive)}
         self.assertEqual(set(entries), {".berryver", "bin/bsh", "bin/true", "bin/false", "bin/sysinfo",
-                                        "bin/seq", "etc/x86-exec.manifest"})
+                                        "bin/seq", "bin/wc", "etc/x86-exec.manifest"})
         self.assertEqual(entries["bin/sysinfo"], artifacts[td / "x86_64-unknown-linux-musl/release/sysinfo"])
         self.assertEqual(entries["bin/bsh"], b"stub-bsh-x86")
         # .berryver semver is the single identity source the recipe bakes into sysinfo.
@@ -468,10 +468,10 @@ if os.environ.get("TAMPER_MANIFEST"):
                                  capture_output=True, text=True, check=True).stdout.strip()
         self.assertEqual(stamp, f"nogit|level {stamp.split('|')[1].split(' ')[1]}|v{version}")
         rows = [line.split(" ") for line in entries["etc/x86-exec.manifest"].decode().splitlines()]
-        self.assertEqual([r[0] for r in rows], ["true", "false", "sysinfo", "seq"])
+        self.assertEqual([r[0] for r in rows], ["true", "false", "sysinfo", "seq", "wc"])
         # Window i sits at 8 + 8*i MiB; the stand-in entry is base + 0x1000.
-        self.assertEqual([int(r[2], 16) for r in rows], [0x801000, 0x1001000, 0x1801000, 0x2001000])
-        self.assertEqual([int(r[1]) for r in rows], [4096, 4096, 4096, 4096])
+        self.assertEqual([int(r[2], 16) for r in rows], [0x801000, 0x1001000, 0x1801000, 0x2001000, 0x2801000])
+        self.assertEqual([int(r[1]) for r in rows], [4096] * 5)
         plan = json.loads((published / "resolved-plan.json").read_text(encoding="utf-8"))
         self.assertEqual(plan["platform"]["arch"], "x86_64")
         self.assertTrue(plan["kernel"]["measured"])

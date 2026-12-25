@@ -24,6 +24,9 @@ x86-guest-clock = ["berry-sys/x86-guest-clock"]
 # x86 归档只读视图（ls/cat/pwd 的无 fs 档）：启用 berry-sys/x86-guest-archive 的
 # ARCHIVE_LIST/ARCHIVE_READ 桩；产品内核须同时开 bsh-archive。
 x86-guest-archive = ["berry-sys/x86-guest-archive"]
+# x86 清单命令管道（A | B）：启用 berry-sys/x86-guest-pipe 的 SPAWN_CAPTURE/
+# CAPTURE_READ/STDIN_LOAD 桩；产品内核须同时开 bsh-pipe。
+x86-guest-pipe = ["berry-sys/x86-guest-pipe"]
 
 [workspace]
 

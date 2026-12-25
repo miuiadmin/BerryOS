@@ -34,6 +34,10 @@ x86-guest-clock = ["x86-guest-exit"]
 # x86 归档只读视图：ARCHIVE_LIST（ROOTFS.CPI 条目名表）与 ARCHIVE_READ（按名分片
 # 读条目）两桩——产品盘 ls/cat 的无 fs 档；实验盘不启用。
 x86-guest-archive = ["x86-guest-exit"]
+# x86 清单命令管道：SPAWN_CAPTURE（子进程 stdout 捕获进内核缓冲）、CAPTURE_READ
+# （分片取回）、STDIN_LOAD（为下一次 spawn 预灌 stdin）三桩——bsh `A | B` 的
+# 换窗阻塞 spawn 档（先 A 捕获、再 B 喂入）；实验盘不启用。
+x86-guest-pipe = ["x86-guest-exit"]
 
 [dependencies]
 # W3-Q106：vDSO 页布局/换算单源（berry_clock_read MONOTONIC fast path

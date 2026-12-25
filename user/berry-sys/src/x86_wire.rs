@@ -30,3 +30,13 @@ pub const THREAD_SLEEP: u32 = TAG | 0x37;
 pub const ARCHIVE_LIST: u32 = TAG | 0x56;
 #[allow(dead_code)] // only the archive-enabled guest links these stubs
 pub const ARCHIVE_READ: u32 = TAG | 0x57;
+// Pipes for the parent shell: the same argv blob as PROCESS_SPAWN but the
+// child's stdout lands in a kernel capture buffer; the parent drains it with
+// CAPTURE_READ (≤ 256 B chunks) and preloads the next spawn's stdin with
+// STDIN_LOAD (≤ 64 KiB).
+#[allow(dead_code)] // only the pipe-enabled guest links these stubs
+pub const PROCESS_SPAWN_CAPTURE: u32 = TAG | 0x58;
+#[allow(dead_code)] // only the pipe-enabled guest links these stubs
+pub const PROCESS_CAPTURE_READ: u32 = TAG | 0x59;
+#[allow(dead_code)] // only the pipe-enabled guest links these stubs
+pub const PROCESS_STDIN_LOAD: u32 = TAG | 0x5A;

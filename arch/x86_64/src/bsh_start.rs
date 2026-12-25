@@ -94,7 +94,7 @@ pub(super) const CHILD_NAME_MAX: usize = 11;
 /// guard = four l2 slots per window, from l2 entry 4): the archive manifest may
 /// list at most this many programs.
 #[cfg(feature = "bsh-exec")]
-pub(super) const CHILD_CAP: usize = 4;
+pub(super) const CHILD_CAP: usize = 5;
 #[cfg(feature = "bsh-exec")]
 const MANIFEST: &str = "etc/x86-exec.manifest";
 #[cfg(feature = "bsh-exec")]
@@ -109,10 +109,16 @@ static CHILD_FILES: [core::sync::atomic::AtomicPtr<u8>; CHILD_CAP] = [
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
 ];
 #[cfg(feature = "bsh-exec")]
-static CHILD_LENS: [AtomicUsize; CHILD_CAP] =
-    [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+static CHILD_LENS: [AtomicUsize; CHILD_CAP] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
 #[cfg(feature = "bsh-exec")]
 /// Written once by `pinned()` before the first user instruction (IRQs masked,
 /// single hart); read-only from then on, so the borrow carries no race.
@@ -165,7 +171,7 @@ global_asm!(
     ".balign 4096",
     ".globl child_pt",
     "child_pt:",
-    ".zero 49152",
+    ".zero 61440",
     // Dedicated kernel stack for the second-window run: every child syscall
     // re-enters the dispatch chain from sys_kstack_top, so the whole run
     // (including the enter_user resume frame and its iret block) must stay
@@ -194,7 +200,7 @@ extern "C" {
     static mut bsh_pt: [u64; 1536];
     static __kernel_end: u8;
     #[cfg(feature = "bsh-exec")]
-    static mut child_pt: [u64; 6144];
+    static mut child_pt: [u64; 7680];
     #[cfg(feature = "bsh-exec")]
     static sys_kstack_top: u8;
     #[cfg(feature = "bsh-exec")]
@@ -248,22 +254,56 @@ pub(super) unsafe fn channel(nr: u64, handle: u64, rip: u64, tail: [usize; 4]) -
                     spec.stack as *mut u8,
                     spec.top - spec.stack,
                 );
-                return Some(CHILD_SESSION.receive_named(
-                    handle,
-                    tail,
-                    spawn_blob(),
-                    spec.stack,
-                    stack,
-                ));
+                #[cfg(feature = "bsh-pipe")]
+                if handle == bsh_channel::CHILD_IN as u64 {
+                    // Preloaded stdin: chunk or EOF, never AGAIN.
+                    let len = STDIN_LEN.load(Ordering::Acquire);
+                    let buffer: &'static [u8; PIPE_BUF] = unsafe { &*core::ptr::addr_of!(STDIN_BUF) };
+                    let data = &buffer[..len];
+                    let pos = STDIN_POS.load(Ordering::Relaxed);
+                    return match CHILD_SESSION.receive_chunk(handle, tail, data, pos, spec.stack, stack) {
+                        Ok(n) => {
+                            STDIN_POS.store(pos + n, Ordering::Relaxed);
+                            Some(0)
+                        }
+                        Err(e) => Some(e),
+                    };
+                }
+                #[cfg(feature = "bsh-pipe")]
+                {
+                    let handles: &[u32] = if STDIN_LEN.load(Ordering::Acquire) > 0 {
+                        &[bsh_channel::CHILD_OUT, bsh_channel::CHILD_IN]
+                    } else {
+                        &[bsh_channel::CHILD_OUT]
+                    };
+                    return Some(CHILD_SESSION.receive_named_with(
+                        handle, tail, spawn_blob(), handles, spec.stack, stack,
+                    ));
+                }
+                #[cfg(not(feature = "bsh-pipe"))]
+                {
+                    return Some(CHILD_SESSION.receive_named(
+                        handle,
+                        tail,
+                        spawn_blob(),
+                        spec.stack,
+                        stack,
+                    ));
+                }
             }
             if rip == spec.send as u64 + 10 {
                 // The leaf page index is window-relative, so the base has to
                 // carry this child's child_pt slot offset.
                 let pt = core::ptr::addr_of!(child_pt).cast::<u64>().add(spec.pt_off);
+                let leaf = |i: usize| pt.add(i).read_volatile();
+                #[cfg(feature = "bsh-pipe")]
+                if CAPTURE_ON.load(Ordering::Relaxed) {
+                    return Some(CHILD_SESSION.send(handle, tail, |ptr, len| {
+                        capture_deliver(ptr, len, spec.base, spec.end, leaf)
+                    }));
+                }
                 return Some(CHILD_SESSION.send(handle, tail, |ptr, len| {
-                    console_deliver(ptr, len, spec.base, spec.end, |i| {
-                        pt.add(i).read_volatile()
-                    })
+                    console_deliver(ptr, len, spec.base, spec.end, leaf)
                 }));
             }
         }
@@ -650,6 +690,8 @@ unsafe fn run_child() -> i64 {
     }
     asm!("mov cr3, {}", in(reg) core::ptr::addr_of_mut!(pml4).cast::<u64>(), options(nostack));
     let result = execute_child().unwrap_or(-6);
+    #[cfg(feature = "bsh-pipe")]
+    pipe_finish();
     // The child window is already revoked; reinstate the parent verbatim.
     for (n, word) in (1..=3).zip(saved_parent) {
         l2.add(n).write_volatile(word);
@@ -737,14 +779,149 @@ pub(super) unsafe fn programs(nr: u64, ptr: usize, rip: u64, cap: usize) -> Opti
     Some(required as isize)
 }
 
+/// Pipes for the parent shell (`bsh-pipe`): the child's stdout is captured
+/// into kernel memory instead of the console, drained by CAPTURE_READ; the
+/// next spawn's stdin is preloaded by STDIN_LOAD and handed to the child as
+/// its second bootstrap handle. One child runs at a time, so plain statics
+/// with acquire/release publication are enough.
+#[cfg(feature = "bsh-pipe")]
+const PIPE_BUF: usize = 64 * 1024;
+#[cfg(feature = "bsh-pipe")]
+static mut CAPTURE_BUF: [u8; PIPE_BUF] = [0; PIPE_BUF];
+#[cfg(feature = "bsh-pipe")]
+static CAPTURE_LEN: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "bsh-pipe")]
+static CAPTURE_DROP: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "bsh-pipe")]
+static CAPTURE_ON: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "bsh-pipe")]
+static mut STDIN_BUF: [u8; PIPE_BUF] = [0; PIPE_BUF];
+#[cfg(feature = "bsh-pipe")]
+static STDIN_LEN: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "bsh-pipe")]
+static STDIN_POS: AtomicUsize = AtomicUsize::new(0);
+
+/// Start of a spawn: fresh capture, stdin cursor at the beginning.
+#[cfg(feature = "bsh-pipe")]
+fn pipe_begin(capture: bool) {
+    CAPTURE_LEN.store(0, Ordering::Relaxed);
+    CAPTURE_DROP.store(0, Ordering::Relaxed);
+    CAPTURE_ON.store(capture, Ordering::Relaxed);
+    STDIN_POS.store(0, Ordering::Relaxed);
+}
+
+/// End of a spawn: capture mode off, preloaded stdin consumed (the next
+/// spawn runs without stdin unless the parent loads again).
+#[cfg(feature = "bsh-pipe")]
+fn pipe_finish() {
+    CAPTURE_ON.store(false, Ordering::Relaxed);
+    STDIN_LEN.store(0, Ordering::Release);
+}
+
+/// Child stdout while capturing: append to the kernel buffer, counting what
+/// does not fit (the parent reports it as dropped, like the ARM64 pipe cap).
+#[cfg(feature = "bsh-pipe")]
+unsafe fn capture_deliver(
+    ptr: usize,
+    len: usize,
+    base: usize,
+    end: usize,
+    leaf: impl Fn(usize) -> u64,
+) -> Result<(), i32> {
+    if !bsh_channel::readable(ptr, len, base, end, leaf) {
+        return Err(-14);
+    }
+    let at = CAPTURE_LEN.load(Ordering::Relaxed);
+    let room = PIPE_BUF - at;
+    let n = len.min(room);
+    core::ptr::copy_nonoverlapping(ptr as *const u8, (core::ptr::addr_of_mut!(CAPTURE_BUF) as *mut u8).add(at), n);
+    CAPTURE_LEN.store(at + n, Ordering::Relaxed);
+    if n < len {
+        CAPTURE_DROP.fetch_add(len - n, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// The three pipe stubs of the parent shell, baked from the bsh map and
+/// verified byte-for-byte before the first user instruction.
+#[cfg(feature = "bsh-pipe")]
+fn pipe_endpoints() -> Option<[(usize, u32); 3]> {
+    Some([
+        (env!("BERRY_BSH_SPAWN_CAPTURE").parse().ok()?, x86_wire::PROCESS_SPAWN_CAPTURE),
+        (env!("BERRY_BSH_CAPTURE_READ").parse().ok()?, x86_wire::PROCESS_CAPTURE_READ),
+        (env!("BERRY_BSH_STDIN_LOAD").parse().ok()?, x86_wire::PROCESS_STDIN_LOAD),
+    ])
+}
+
+/// CAPTURE_READ (dst, offset, cap ≤ 256 → bytes, 0 past the end) and
+/// STDIN_LOAD (data ≤ 64 KiB, every page validated in ≤ 256-byte chunks
+/// before any copy) for the parent shell.
+#[cfg(feature = "bsh-pipe")]
+pub(super) unsafe fn pipe_transfer(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> Option<isize> {
+    let [(_, _), (read, read_word), (load, _)] = pipe_endpoints()?;
+    let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
+    let leaf = |i: usize| unsafe { pt.add(i).read_volatile() };
+    if nr == u64::from(read_word) && rip == read as u64 + 10 {
+        let (offset, cap) = (tail[0], tail[1]);
+        if cap > 256 {
+            return Some(-22);
+        }
+        if cap == 0 {
+            // Sizing/diagnostic call: bytes the capture had to drop.
+            return Some(CAPTURE_DROP.load(Ordering::Acquire) as isize);
+        }
+        let len = CAPTURE_LEN.load(Ordering::Acquire);
+        if offset >= len {
+            return Some(0);
+        }
+        let n = cap.min(len - offset);
+        if !bsh_channel::writable(arg, n, BASE, END, leaf) {
+            return Some(-14);
+        }
+        core::ptr::copy_nonoverlapping((core::ptr::addr_of!(CAPTURE_BUF) as *const u8).add(offset), arg as *mut u8, n);
+        return Some(n as isize);
+    }
+    if nr == u64::from(x86_wire::PROCESS_STDIN_LOAD) && rip == load as u64 + 7 {
+        let len = tail[0];
+        if len > PIPE_BUF {
+            return Some(-22);
+        }
+        let mut at = arg;
+        let mut left = len;
+        while left > 0 {
+            let n = left.min(256);
+            if !bsh_channel::readable(at, n, BASE, END, leaf) {
+                return Some(-14);
+            }
+            at += n;
+            left -= n;
+        }
+        core::ptr::copy_nonoverlapping(arg as *const u8, core::ptr::addr_of_mut!(STDIN_BUF) as *mut u8, len);
+        STDIN_POS.store(0, Ordering::Relaxed);
+        STDIN_LEN.store(len, Ordering::Release);
+        return Some(0);
+    }
+    None
+}
+
+/// ROOTFS.CPI cap shared with the EFI loader (x86_handoff.rs LIMIT, bsh-start).
+pub(super) const ARCHIVE_MAX: usize = 4 * 1024 * 1024;
+
 /// Blocking window-swap spawn entry from the parent's stub.
 #[cfg(feature = "bsh-exec")]
 pub(super) unsafe fn spawn(nr: u64, name: usize, rip: u64, len: usize) -> Option<i64> {
-    if nr != u64::from(x86_wire::PROCESS_SPAWN) {
+    #[cfg(feature = "bsh-pipe")]
+    let capture = nr == u64::from(x86_wire::PROCESS_SPAWN_CAPTURE);
+    #[cfg(not(feature = "bsh-pipe"))]
+    let capture = false;
+    if nr != u64::from(x86_wire::PROCESS_SPAWN) && !capture {
         // Never snapshot here for other syscalls: the child's own exit call
         // would overwrite the parent snapshot with child values.
         return None;
     }
+    #[cfg(feature = "bsh-pipe")]
+    pipe_begin(capture);
+    let _ = capture;
     // Snapshot the parent's user callee-saved registers (captured pristine
     // by syscall_entry): the reply epilogue bypasses every Rust epilogue that
     // would otherwise restore them, and the child's syscalls overwrite the
@@ -757,7 +934,20 @@ pub(super) unsafe fn spawn(nr: u64, name: usize, rip: u64, len: usize) -> Option
         PARENT_R14 = core::ptr::read_volatile(core::ptr::addr_of!(SAVED_R14));
         PARENT_R15 = core::ptr::read_volatile(core::ptr::addr_of!(SAVED_R15));
     }
-    let stub = env!("BERRY_BSH_SPAWN").parse::<usize>().ok()?;
+    // The direct and the capturing spawn arrive through their own stubs;
+    // only the stub matching the syscall number is accepted.
+    let stub = if capture {
+        #[cfg(feature = "bsh-pipe")]
+        {
+            pipe_endpoints()?[0].0
+        }
+        #[cfg(not(feature = "bsh-pipe"))]
+        {
+            unreachable!("capture spawns need bsh-pipe")
+        }
+    } else {
+        env!("BERRY_BSH_SPAWN").parse::<usize>().ok()?
+    };
     if rip != stub as u64 + 7 {
         return Some(-13);
     }
@@ -1163,6 +1353,31 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
             return None;
         }
     }
+    #[cfg(feature = "bsh-pipe")]
+    {
+        let [(spawn_capture, _), (read, word), (load, _)] = pipe_endpoints()?;
+        for (addr, code) in [
+            (spawn_capture, [0xb8u8, 0x58, 0, 0x52, 0x21, 0x0f, 5, 0xc3]),
+            (load, [0xb8u8, 0x5a, 0, 0x52, 0x21, 0x0f, 5, 0xc3]),
+        ] {
+            if flags(&image, addr & !4095) != 5 || flags(&image, (addr + 7) & !4095) != 5
+                || core::slice::from_raw_parts(addr as *const u8, 8) != code
+            {
+                return None;
+            }
+        }
+        let last = read.checked_add(10)?;
+        if flags(&image, read & !4095) != 5 || flags(&image, last & !4095) != 5 {
+            return None;
+        }
+        let code = core::slice::from_raw_parts(read as *const u8, 11);
+        if code[..4] != [0x49, 0x89, 0xca, 0xb8]
+            || code[4..8] != word.to_le_bytes()
+            || code[8..] != [0x0f, 5, 0xc3]
+        {
+            return None;
+        }
+    }
     #[cfg(feature = "bsh-archive")]
     {
         let [(list, _), (read, word)] = archive_endpoints()?;
@@ -1373,10 +1588,10 @@ pub(super) unsafe fn run(base: usize, pa: usize, len: usize) {
         || pa < END
         || pa % PAGE != 0
         || len == 0
-        || len > 2 * 1024 * 1024
+        || len > ARCHIVE_MAX
         // The loader reserves the full archive plus the EOF probe page; the
-        // 2 MiB cap carries the multi-child manifest (bsh + three ELFs).
-        || pa.checked_add(2 * 1024 * 1024 + PAGE).is_none_or(|end| end > 1 << 30)
+        // 4 MiB cap carries the multi-child manifest (bsh + up to five ELFs).
+        || pa.checked_add(ARCHIVE_MAX + PAGE).is_none_or(|end| end > 1 << 30)
     {
         serial_puts(b"X86 bsh geometry failed\n");
         return;

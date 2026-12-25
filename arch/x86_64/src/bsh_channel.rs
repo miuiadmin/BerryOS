@@ -24,6 +24,12 @@ const INPUT: u8 = 0x80;
 const INPUT: u8 = 0;
 #[cfg(any(test, feature = "bsh-input"))]
 const IN: u64 = 3;
+/// Handles of a pipe-enabled child's bootstrap: [OUT, IN] when stdin was
+/// preloaded (libc reads fd 0 from IN), [OUT] otherwise.
+#[cfg(any(test, feature = "bsh-pipe"))]
+pub const CHILD_OUT: u32 = 2;
+#[cfg(any(test, feature = "bsh-pipe"))]
+pub const CHILD_IN: u32 = 3;
 
 fn outputs<const N: usize>(
     base: usize,
@@ -152,6 +158,7 @@ impl Session {
 
     /// Bootstrap receive with a caller-supplied argv payload (the child ELF
     /// gets its own name instead of the parent's fixed arguments).
+    #[cfg_attr(feature = "bsh-pipe", allow(dead_code))] // the pipe build uses receive_named_with
     pub fn receive_named(
         &self,
         h: u64,
@@ -160,6 +167,23 @@ impl Session {
         base: usize,
         stack: &mut [u8],
     ) -> i32 {
+        self.receive_named_with(h, args, payload, &[OUT as u32], base, stack)
+    }
+
+    /// Same bootstrap receive with an explicit handle set (1 or 2 entries:
+    /// the pipe-enabled child gets [OUT, IN]).
+    pub fn receive_named_with(
+        &self,
+        h: u64,
+        args: [usize; 4],
+        payload: &[u8],
+        handles: &[u32],
+        base: usize,
+        stack: &mut [u8],
+    ) -> i32 {
+        if handles.is_empty() || handles.len() > 2 {
+            return INVALID;
+        }
         let raw = self.0.load(Relaxed);
         let state = raw & !INPUT;
         if h != BOOT || state != PENDING {
@@ -168,22 +192,54 @@ impl Session {
         let fields = [
             (args[0], payload.len(), 1),
             (args[1], 8, 8),
-            (args[2], 4, 4),
+            (args[2], handles.len() * 4, 4),
             (args[3], 8, 8),
         ];
-        let [bytes, nb, handles, nh] = match outputs(base, stack.len(), fields) {
+        let [bytes, nb, handles_at, nh] = match outputs(base, stack.len(), fields) {
             Ok(offsets) => offsets,
             Err(e) => return e,
         };
-        if capacity(stack, nb) < payload.len() as u64 || capacity(stack, nh) < 1 {
+        if capacity(stack, nb) < payload.len() as u64 || capacity(stack, nh) < handles.len() as u64 {
             return INVALID;
         }
         stack[bytes..bytes + payload.len()].copy_from_slice(payload);
         stack[nb..nb + 8].copy_from_slice(&(payload.len() as u64).to_le_bytes());
-        stack[handles..handles + 4].copy_from_slice(&(OUT as u32).to_le_bytes());
-        stack[nh..nh + 8].copy_from_slice(&1u64.to_le_bytes());
+        for (i, handle) in handles.iter().enumerate() {
+            stack[handles_at + i * 4..handles_at + i * 4 + 4].copy_from_slice(&handle.to_le_bytes());
+        }
+        stack[nh..nh + 8].copy_from_slice(&(handles.len() as u64).to_le_bytes());
         self.0.store(DELIVERED, Relaxed);
         0
+    }
+
+    /// Preloaded stdin for a pipe-enabled child: one chunk (≤ the caller's
+    /// buffer) from `data[pos..]`, or the zero-length EOF once drained. libc
+    /// requests a data message with a null handle array; never AGAIN — every
+    /// byte is already in kernel memory.
+    #[cfg(any(test, feature = "bsh-pipe"))]
+    pub fn receive_chunk(
+        &self,
+        h: u64,
+        args: [usize; 4],
+        data: &[u8],
+        pos: usize,
+        base: usize,
+        stack: &mut [u8],
+    ) -> Result<usize, i32> {
+        if h != IN {
+            return Err(BAD_HANDLE);
+        }
+        let [bytes, nb, handles, nh] = args;
+        let fields = [(bytes, 1, 1), (nb, 8, 8), (nh, 8, 8)];
+        let [bytes, nb, nh] = outputs(base, stack.len(), fields)?;
+        if handles != 0 || capacity(stack, nh) != 0 {
+            return Err(INVALID);
+        }
+        let n = data.len().saturating_sub(pos).min(capacity(stack, nb) as usize);
+        stack[bytes..bytes + n].copy_from_slice(&data[pos..pos + n]);
+        stack[nb..nb + 8].copy_from_slice(&(n as u64).to_le_bytes());
+        stack[nh..nh + 8].fill(0);
+        Ok(n)
     }
 
     /// Only fixed bsh bootstrap destinations on its own user stack are accepted.

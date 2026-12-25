@@ -21,7 +21,10 @@ fn main() {
                 ("__berry_x86_clock_read", "CLOCK"),
                 ("__berry_x86_thread_sleep", "SLEEP"),
                 ("__berry_x86_archive_list", "ARCHIVE_LIST"),
-                ("__berry_x86_archive_read", "ARCHIVE_READ")] {
+                ("__berry_x86_archive_read", "ARCHIVE_READ"),
+                ("__berry_x86_guest_spawn_capture", "SPAWN_CAPTURE"),
+                ("__berry_x86_capture_read", "CAPTURE_READ"),
+                ("__berry_x86_stdin_load", "STDIN_LOAD")] {
             if key == "WAIT" && std::env::var_os("CARGO_FEATURE_BSH_INPUT").is_none() {
                 continue;
             }
@@ -33,6 +36,11 @@ fn main() {
             }
             if matches!(key, "ARCHIVE_LIST" | "ARCHIVE_READ")
                 && std::env::var_os("CARGO_FEATURE_BSH_ARCHIVE").is_none()
+            {
+                continue;
+            }
+            if matches!(key, "SPAWN_CAPTURE" | "CAPTURE_READ" | "STDIN_LOAD")
+                && std::env::var_os("CARGO_FEATURE_BSH_PIPE").is_none()
             {
                 continue;
             }

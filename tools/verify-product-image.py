@@ -80,6 +80,22 @@ def kernel_elf_oversize(path: Path) -> int:
     return size if size > X86_KERNEL_ELF_MAX else 0
 
 
+# EFI loader archive cap (x86_handoff.rs LIMIT, bsh-start = kernel ARCHIVE_MAX):
+# ROOTFS.CPI is read whole into it; a larger archive fails to load with no hint.
+X86_ROOTFS_MAX = 4 * 1024 * 1024
+
+
+def rootfs_oversize(path: Path) -> int:
+    """0 = within the loader archive cap, else the byte size."""
+    size = path.stat().st_size
+    return size if size > X86_ROOTFS_MAX else 0
+
+
+def rootfs_size_error(path: Path) -> str:
+    return (f"verify-product-image: ROOTFS.CPI {path.stat().st_size}B > EFI 归档帽 {X86_ROOTFS_MAX}B"
+            "（不可启动：扩 x86_handoff LIMIT/内核 ARCHIVE_MAX 或缩归档）")
+
+
 def kernel_elf_size_error(path: Path) -> str:
     return (f"verify-product-image: KERNEL.ELF {path.stat().st_size}B > EFI 暂存帽 {X86_KERNEL_ELF_MAX}B"
             "（不可启动：扩 bootloader/berrydump SCRATCH_SIZE 或缩内核）")
@@ -234,6 +250,9 @@ def rederive(product_dir: Path, product_toml: Path, efi: Path, hello: Path | Non
         if kernel_elf_oversize(kernel):
             print(kernel_elf_size_error(kernel))
             return 1
+        if rootfs_oversize(rootfs):
+            print(rootfs_size_error(rootfs))
+            return 1
         bad = source_mismatches(manifest_text, {
             X86_SOURCES["efi"]: efi, X86_SOURCES["kernel"]: kernel, X86_SOURCES["rootfs"]: rootfs}, entries)
         if bad:
@@ -310,6 +329,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             if kernel_elf_oversize(args.kernel):
                 print(kernel_elf_size_error(args.kernel))
+                return 1
+            if rootfs_oversize(args.rootfs):
+                print(rootfs_size_error(args.rootfs))
                 return 1
         bad = source_mismatches(args.manifest.read_text(encoding="utf-8"),
                                 {mapping[n]: given[n] for n in need}, entries)
