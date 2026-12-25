@@ -40,6 +40,7 @@ arch/aarch64/src/uart.rs::UART1_RING	arch
 arch/x86_64/src/bsh_start.rs::ARCHIVE_ENTRIES	arch
 arch/x86_64/src/bsh_start.rs::CAPTURE_BUF	arch
 arch/x86_64/src/bsh_start.rs::CHILD_SPECS	arch
+arch/x86_64/src/bsh_start.rs::ENV_BUF	arch
 arch/x86_64/src/bsh_start.rs::PARENT_R12	arch
 arch/x86_64/src/bsh_start.rs::PARENT_R13	arch
 arch/x86_64/src/bsh_start.rs::PARENT_R14	arch

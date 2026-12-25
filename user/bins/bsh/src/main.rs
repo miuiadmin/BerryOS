@@ -5008,6 +5008,12 @@ fn run_output(
         // 档同路——`seq 1 3 > f` 落文件而非控制台）；无 pipe 的实验盘仍直写。
         #[cfg(all(feature = "x86-guest-pipe", target_arch = "x86_64", target_env = "musl"))]
         let (code, data) = {
+            // 环境消息：导出集（含 `X=1 cmd` 临时导出）预灌给下一次 spawn（单发）。
+            #[cfg(feature = "x86-guest-env")]
+            if berry_sys::x86_env_load(&bsh::x86env::blob(env)) != 0 {
+                writeln!(out, "bsh: run: {}: spawn failed", name).unwrap();
+                return (Vec::new(), 126);
+            }
             let status = berry_sys::x86_guest_spawn_capture(&blob[..plen]);
             if !(0..=255).contains(&status) {
                 writeln!(out, "bsh: run: {}: not found", name).unwrap();
@@ -9289,7 +9295,11 @@ fn pipe_pairs_make(last: usize) -> Option<((Handle, Handle), Vec<(Handle, Handle
 /// 输出作为管道数据返回（调用方与 ARM 档同样打 out / 定向）；退出码取末段。
 /// 捕获帽 64KiB（超出计入 dropped，与 ARM 2048B 链帽同形不同值）。
 #[cfg(all(feature = "x86-guest-pipe", target_arch = "x86_64", target_env = "musl"))]
-fn x86_pipe_capture(segs: &[PipeSeg], first_feed: Option<&[u8]>) -> Result<(RunOut, i32), PipeFail> {
+fn x86_pipe_capture(
+    segs: &[PipeSeg],
+    first_feed: Option<&[u8]>,
+    env: &[&[u8]],
+) -> Result<(RunOut, i32), PipeFail> {
     let programs = bsh::x86programs::list();
     if let Some(missing) = segs.iter().find(|s| !programs.iter().any(|p| p == s.name)) {
         return Err(PipeFail::NotFound(missing.name.to_string()));
@@ -9305,6 +9315,11 @@ fn x86_pipe_capture(segs: &[PipeSeg], first_feed: Option<&[u8]>) -> Result<(RunO
         let mut blob = [0u8; berry_argv::ARGV_BLOB_SZ];
         let wide: Vec<&[u8]> = seg.args.iter().map(|a| a.as_bytes()).collect();
         let plen = berry_argv::argv_blob(&mut blob, seg.name.as_bytes(), &wide);
+        // 环境消息对每段各预灌一次（内核单发消费）。
+        #[cfg(feature = "x86-guest-env")]
+        if berry_sys::x86_env_load(&bsh::x86env::blob(env)) != 0 {
+            return Err(PipeFail::SpawnFail(seg.name.to_string()));
+        }
         let status = berry_sys::x86_guest_spawn_capture(&blob[..plen]);
         if !(0..=255).contains(&status) {
             return Err(PipeFail::SpawnFail(seg.name.to_string()));
@@ -9339,7 +9354,7 @@ fn pipe_capture(
     // x86 归档只读档：管道走「先捕获、再喂入」的顺序换窗模型（见上）。
     #[cfg(all(feature = "x86-guest-pipe", target_arch = "x86_64", target_env = "musl"))]
     if fs_h() == 0 && archive_view() {
-        return x86_pipe_capture(segs, first_feed);
+        return x86_pipe_capture(segs, first_feed, env);
     }
     // fail-fast：全段查档（拼错名 = 零 spawn 零泄漏）。
     let mut found: Vec<(String, (u64, u64))> = Vec::with_capacity(segs.len());

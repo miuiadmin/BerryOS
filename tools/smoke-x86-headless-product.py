@@ -49,13 +49,13 @@ if str(TOOLS) not in sys.path:
 from imgledger import LedgerError, X86_BOOT_ENTRIES, fat_files, image_mismatches  # noqa: E402
 from mkapp import _cpio_entries_typed  # noqa: E402
 
-SCHEMA = "berry.x86-headless-product.v11"
+SCHEMA = "berry.x86-headless-product.v12"
 LOG, RECORD = "console.log", "receipt.json"
 TOPOLOGY = ("qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage "
             "snapshot=on -vga none -serial stdio -nic none -no-reboot -d exec")
 NOT_PROVEN = ("core_complete", "general_elf_loader", "persistence", "network", "vmware_window",
               "virtualbox_window", "real_hardware", "ab_slots", "release_edition")
-CHILDREN = ("true", "false", "sysinfo", "seq", "wc")
+CHILDREN = ("true", "false", "sysinfo", "seq", "wc", "printenv")
 CHILD_SYMBOLS = ("_start", "__berry_x86_channel_recv", "__berry_x86_channel_send",
                  "__berry_x86_process_exit")
 # 对话顺序即窗序（清单序另为 true/false/sysinfo/seq，与运行序不同——证明窗按
@@ -63,8 +63,9 @@ CHILD_SYMBOLS = ("_start", "__berry_x86_channel_recv", "__berry_x86_channel_send
 # 末段经 Tab 补全启动：tr<TAB> → `true `、sy<TAB> → `sysinfo `（清单程序进补全候选）。
 # 末六窗是三条管道（内核 bsh-pipe：先 A 捕获、再 B 喂入）：每条两个捕获窗，顺序执行。
 # 末两窗是 RAM 文件的两次 `seq` 写入（`>` 与 `>>` 各跑一次命令）。
+# 末四窗：环境消息三条（printenv ×2 捕获窗 + 管道 printenv|wc 两窗）。
 RUN_ORDER = ("sysinfo", "true", "false", "seq", "seq", "true", "sysinfo", "seq", "wc", "sysinfo", "wc", "seq", "wc",
-             "seq", "seq", "seq", "wc", "seq", "wc")
+             "seq", "seq", "seq", "wc", "seq", "wc", "printenv", "printenv", "printenv", "wc")
 TAB_TRUE = b"true \n"        # 编辑器对 tr<TAB> 的回显：补全后的整行
 TAB_SYSINFO = b"sysinfo \n"  # 同上，sy<TAB>
 # x86 客机时钟（内核 bsh-clock：PIT 100Hz，MONOTONIC = ticks × 10ms）：uptime 的秒数
@@ -76,7 +77,7 @@ UPTIME_RE = rb"(up [0-9]+s)\n"
 BERRYVER_RE = rb"((?:[0-9a-f]{7,40}(?:-dirty)?|nogit)\|level [0-9]+\|v[0-9A-Za-z.+-]+)"
 # 长路径名经 Tab 补全键入：回显是补全后的整行。命令行帽 = 内核串口软环 256B
 # 下的宿主一次性写入（LINE_CAP 字节；16550 硬 FIFO 16B 的旧帽已由 bsh_rx_irq 排空解除）。
-MANIFEST_RE = rb"cat etc/x86-exec\.manifest\n((?:(?:true|false|sysinfo|seq|wc) [0-9]+ (?:[0-9a-f]+ ){3}[0-9a-f]+\n){5})"
+MANIFEST_RE = rb"cat etc/x86-exec\.manifest\n((?:(?:true|false|sysinfo|seq|wc|printenv) [0-9]+ (?:[0-9a-f]+ ){3}[0-9a-f]+\n){6})"
 CAT_NOT_FOUND = b"bsh: cat: nosuch: not found\n"
 LS_NOT_FOUND = b"bsh: ls: nosuch: not found\n"
 CD_READ_ONLY = b"bsh: cd: /tmp: read-only archive\n"
@@ -90,6 +91,8 @@ SESSION_TAIL = (b"X86 bsh output EOF\nX86 bsh CRT argv + TLS ok, user mappings r
 PROMPT = b"bsh> "
 CHALLENGES = 2
 LINE_CAP = 120
+# 子进程 environ 的常设集 = 启动档两条 export（products/x86-headless/profile.bsh）。
+ENV_BARE = b"SHELL=/bin/bsh\nFORM=server-headless\n"
 # 启动档（归档条目 etc/motd + etc/profile.bsh）：横幅在首个提示符前，启动档恰执行一次
 # （export 的变量在会话里可见）。
 MOTD = (b"BerryOS core-x86_64 \xe2\x80\x94 pure Shell (bsh)\n"
@@ -167,7 +170,7 @@ def archive_lines(archive) -> bytes:
     """ls / · ls bin · cat .berryver（无尾 LF）· cat etc/x86-exec.manifest · cat nosuch ·
     $?=1 · pwd → / · cd / · cd /tmp 拒 · ls nosuch。"""
     return (b"ls /\n.berryver\nbin\netc\n" + PROMPT
-            + b"ls bin\nbsh\nfalse\nseq\nsysinfo\ntrue\nwc\n" + PROMPT
+            + b"ls bin\nbsh\nfalse\nprintenv\nseq\nsysinfo\ntrue\nwc\n" + PROMPT
             + b"cat .berryver\n" + archive["berryver"].encode("ascii") + PROMPT
             + b"cat etc/x86-exec.manifest\n" + archive["manifest"].encode("ascii") + PROMPT
             + b"cat nosuch\n" + CAT_NOT_FOUND + PROMPT
@@ -196,7 +199,11 @@ def archive_lines(archive) -> bytes:
             + b"echo 'seq 2 4 | wc -l' > /s\n" + PROMPT
             + b"source /s\n3\n" + PROMPT
             + b"echo 'echo E2E-OK' >> /s\n" + PROMPT
-            + b"source /s\n3\nE2E-OK\n" + PROMPT)
+            + b"source /s\n3\nE2E-OK\n" + PROMPT
+            # 环境消息（processargs v1.1 消息二）：子进程 environ = 启动档导出 + 临时导出，管道每段各预灌。
+            + b"printenv\n" + ENV_BARE + PROMPT
+            + b"FOO=bar printenv\n" + ENV_BARE + b"FOO=bar\n" + PROMPT
+            + b"printenv | wc -l\n2\n" + PROMPT)
 
 
 def check_archive(archive, identity) -> None:
@@ -266,7 +273,7 @@ def interact_exec_session(B, vm, out, qmp, identity):
             (b"sleep 1", b"sleep 1\n" + PROMPT, None),
             (b"uptime", None, (UPTIME_RE, "uptime2")),
             (b"ls /", b"ls /\n.berryver\nbin\netc\n" + PROMPT, None),
-            (b"ls bin", b"ls bin\nbsh\nfalse\nseq\nsysinfo\ntrue\nwc\n" + PROMPT, None),
+            (b"ls bin", b"ls bin\nbsh\nfalse\nprintenv\nseq\nsysinfo\ntrue\nwc\n" + PROMPT, None),
             (b"cat .berryver", None, (BERRYVER_RE, "berryver")),
             (b"cat etc/x\t", None, (MANIFEST_RE, "manifest")),
             (b"cat nosuch", b"cat nosuch\n" + CAT_NOT_FOUND + PROMPT, None),
@@ -292,7 +299,10 @@ def interact_exec_session(B, vm, out, qmp, identity):
             (b"echo 'seq 2 4 | wc -l' > /s", b"echo 'seq 2 4 | wc -l' > /s\n" + PROMPT, None),
             (b"source /s", b"source /s\n3\n" + PROMPT, None),
             (b"echo 'echo E2E-OK' >> /s", b"echo 'echo E2E-OK' >> /s\n" + PROMPT, None),
-            (b"source /s", b"source /s\n3\nE2E-OK\n" + PROMPT, None)]
+            (b"source /s", b"source /s\n3\nE2E-OK\n" + PROMPT, None),
+            (b"printenv", b"printenv\n" + ENV_BARE + PROMPT, None),
+            (b"FOO=bar printenv", b"FOO=bar printenv\n" + ENV_BARE + b"FOO=bar\n" + PROMPT, None),
+            (b"printenv | wc -l", b"printenv | wc -l\n2\n" + PROMPT, None)]
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not select.select([vm.stdout], [], [], remaining)[0]:
@@ -395,7 +405,7 @@ def program_stubs(symbols, name):
 
 
 def check_exec_session_path(B, symbols, pcs):
-    """执行轨迹：首会话 = 父书挡 + 启动档首行 + 53 条命令 + 3 条 source 内脚本行 + 20 个 spawn 窗（按运行序 sysinfo/true/false/
+    """执行轨迹：首会话 = 父书挡 + 启动档首行 + 56 条命令 + 3 条 source 内脚本行 + 24 个 spawn 窗（按运行序 sysinfo/true/false/
     seq/seq/true/sysinfo/seq/wc/sysinfo/wc/seq/wc/seq/seq 十五活窗 + 一拒绝窗）。产品 shell 只经
     捕获桩 spawn：每次 spawn 紧跟 line 或上一捕获窗（中间只允许 capture_read/stdin_load/
     ramfs_* 传输桩）；每活窗单一程序归属且本程序 `_start` 为首个子桩、四桩齐备、活窗后被
@@ -412,7 +422,7 @@ def check_exec_session_path(B, symbols, pcs):
     parent = [pc for pc in first if pc not in spawns and pc not in every and pc != wait and pc not in transfer]
     if (first[:2] != [entry, interactive] or first[-2:] != [line, leave]
             or [pc for pc in parent if pc != line] != [entry, interactive, leave]
-            or parent.count(line) != 57):
+            or parent.count(line) != 60):
         odd = [pc for pc in parent if pc != line]
         raise ValueError(f"parent bookends or command count drift: lines={parent.count(line)} odd={[hex(pc) for pc in odd[:12]]}")
     # The startup profile (etc/profile.bsh) runs through run_line once before

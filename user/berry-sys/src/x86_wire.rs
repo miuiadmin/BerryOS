@@ -51,3 +51,7 @@ pub const RAMFS_READ: u32 = TAG | 0x5C;
 pub const RAMFS_WRITE: u32 = TAG | 0x5D;
 #[allow(dead_code)] // only the ramfs-enabled guest links these stubs
 pub const RAMFS_REMOVE: u32 = TAG | 0x5E;
+// Environment message for the next spawn: a NUL-separated `K=V` blob (≤ 192 B,
+// ≤ 16 items) delivered to the child as its bootstrap second message.
+#[allow(dead_code)] // only the env-enabled guest links this stub
+pub const PROCESS_ENV_LOAD: u32 = TAG | 0x5F;

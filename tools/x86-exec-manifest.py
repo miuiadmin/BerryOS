@@ -3,7 +3,7 @@
 
 内核不再烘焙子 ELF 元数据：`ROOTFS.CPI` 内 `etc/x86-exec.manifest` 按窗序逐行列出
 `<name> <len> <entry> <exit> <send> <recv>`（十进制长度、无前缀十六进制地址），内核
-`bsh_start::pinned()` 以此建运行时注册表（上限 5 = child_pt/l2 窗表），并要求归档
+`bsh_start::pinned()` 以此建运行时注册表（上限 6 = child_pt/l2 窗表），并要求归档
 `bin/*` 与清单互为闭集；`entry` 须等于 ELF 头 e_entry，三桩地址须落在
 `[base, base+len)`，spawn 时再核页权限与桩字节模式。
 
@@ -19,7 +19,7 @@ import struct
 import sys
 from pathlib import Path
 
-CHILD_CAP = 5
+CHILD_CAP = 6
 NAME = re.compile(r"[a-z0-9_-]{1,11}\Z")
 STUBS = (("__berry_x86_process_exit", "exit"), ("__berry_x86_channel_send", "send"),
          ("__berry_x86_channel_recv", "recv"))

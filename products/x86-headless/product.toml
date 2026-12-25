@@ -1,9 +1,9 @@
 # products/x86-headless/product.toml —— x86_64 无头产品（GPT/UEFI raw，串口 bsh>）
 # `just image-product x86-headless` 产出 out/products/x86-headless/berryos-x86-headless.img
 # （/EFI/BOOT/BOOTX64.EFI + /KERNEL.ELF + /ROOTFS.CPI：bsh musl exec 变体 + Linux 同名真实
-# 命令 true/false/sysinfo/seq/wc（user/bins/xcoreutils，身份字段编译期烘焙、semver 与 .berryver 同源；
-# argv 经 berry-argv 单源 blob 传入；A | B 经内核 bsh-pipe 捕获/排空/预灌；归档帽 4 MiB）
-# + etc/x86-exec.manifest + 内核 bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs
+# 命令 true/false/sysinfo/seq/wc/printenv（user/bins/xcoreutils，身份字段编译期烘焙、semver 与 .berryver 同源；
+# argv 经 berry-argv 单源 blob 传入；A | B 经内核 bsh-pipe 捕获/排空/预灌；环境消息经内核 bsh-env（FOO=bar cmd、printenv）；归档帽 4 MiB）
+# + etc/x86-exec.manifest + 内核 bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env
 # （RAM 文件：> / >> / cat / rm 的扁平暂存面，关机即失）+
 # berrydump-x86 bsh-start + 七条目档；
 # 内核零烘焙子元数据，窗表由归档清单启动时登记），

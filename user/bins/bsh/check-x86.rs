@@ -244,7 +244,7 @@ struct Stub {
     trap: u64,
 }
 
-const STUBS: [Stub; 17] = [
+const STUBS: [Stub; 18] = [
     Stub {
         symbol: "__berry_x86_process_exit",
         section: ":(.text.berry_x86_exit)",
@@ -363,12 +363,19 @@ const STUBS: [Stub; 17] = [
         code: &[0xb8, 0x5e, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3],
         trap: 5,
     },
+    Stub {
+        symbol: "__berry_x86_env_load",
+        section: ":(.text.berry_x86_env_load)",
+        code: &[0xb8, 0x5f, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3],
+        trap: 5,
+    },
 ];
 /// `--guest-ramfs`: the product shell spawns only through the capturing stub
 /// (its link carries no direct spawn stub); everything else is pinned.
-const RAMFS_STUBS: [&Stub; 16] = [
+const RAMFS_STUBS: [&Stub; 17] = [
     &STUBS[0], &STUBS[1], &STUBS[2], &STUBS[3], &STUBS[5], &STUBS[6], &STUBS[7], &STUBS[8],
     &STUBS[9], &STUBS[10], &STUBS[11], &STUBS[12], &STUBS[13], &STUBS[14], &STUBS[15], &STUBS[16],
+    &STUBS[17],
 ];
 
 impl Stub {

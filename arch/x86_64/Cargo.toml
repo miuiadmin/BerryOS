@@ -37,6 +37,9 @@ bsh-pipe = ["bsh-exec"]
 # x86 RAM 文件：扁平、关机即失的暂存面（32 条 × ≤64KiB，池 512KiB），名不得遮蔽
 # 归档条目（bsh `>`/`>>`/cat/rm 的无 fs 档）；实验盘不启用。
 bsh-ramfs = ["bsh-archive"]
+# x86 环境消息：ENV_LOAD 预灌 `K=V\0…`（≤192B/≤16 项），子进程 bootstrap 第二消息投递进
+# libc environ（processargs v1.1 消息二）；实验盘不启用。
+bsh-env = ["bsh-exec"]
 
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }

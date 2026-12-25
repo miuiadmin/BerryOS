@@ -22,6 +22,17 @@ const REJECTED_NULL: u8 = 6;
 const INPUT: u8 = 0x80;
 #[cfg(not(any(test, feature = "bsh-input")))]
 const INPUT: u8 = 0;
+/// `bsh-env`: a child spawned with a preloaded environment carries an ENV
+/// flag; the second receive on the bootstrap handle delivers it.
+#[cfg(any(test, feature = "bsh-env"))]
+const ENV: u8 = 0x40;
+#[cfg(not(any(test, feature = "bsh-env")))]
+const ENV: u8 = 0;
+/// Flag bits kept in the state atomic but excluded from state comparisons.
+const FLAGS: u8 = INPUT | ENV;
+/// `DELIVERED | ENV`: the bootstrap went out, the environment is still due.
+#[cfg(any(test, feature = "bsh-env"))]
+pub const DELIVERED_WITH_ENV: u8 = DELIVERED | ENV;
 #[cfg(any(test, feature = "bsh-input"))]
 const IN: u64 = 3;
 /// Handles of a pipe-enabled child's bootstrap: [OUT, IN] when stdin was
@@ -79,7 +90,7 @@ impl Session {
     #[cfg(any(test, feature = "bsh-input"))]
     fn check_input(&self, h: u64) -> Result<(), i32> {
         let raw = self.0.load(Relaxed);
-        let state = raw & !INPUT;
+        let state = raw & !FLAGS;
         if h == BOOT && state == PENDING {
             return Err(DENIED);
         }
@@ -151,9 +162,20 @@ impl Session {
         0
     }
 
+    /// Raw state word (state | flags).
+    pub fn raw(&self) -> u8 {
+        self.0.load(Relaxed)
+    }
+
     /// Kernel-arranged bootstrap for the second window: output-only, no input.
     pub fn grant_once(&self) {
         self.0.store(PENDING, Relaxed);
+    }
+
+    /// Bootstrap followed by a second message (the preloaded environment).
+    #[cfg(any(test, feature = "bsh-env"))]
+    pub fn grant_once_env(&self) {
+        self.0.store(PENDING | ENV, Relaxed);
     }
 
     /// Bootstrap receive with a caller-supplied argv payload (the child ELF
@@ -185,7 +207,7 @@ impl Session {
             return INVALID;
         }
         let raw = self.0.load(Relaxed);
-        let state = raw & !INPUT;
+        let state = raw & !FLAGS;
         if h != BOOT || state != PENDING {
             return if state == 0 || state == DEAD { BAD_HANDLE } else { AGAIN };
         }
@@ -208,6 +230,34 @@ impl Session {
             stack[handles_at + i * 4..handles_at + i * 4 + 4].copy_from_slice(&handle.to_le_bytes());
         }
         stack[nh..nh + 8].copy_from_slice(&(handles.len() as u64).to_le_bytes());
+        self.0.store(DELIVERED | (raw & FLAGS), Relaxed);
+        0
+    }
+
+    /// Bootstrap second receive (`bsh-env`): the preloaded environment as one
+    /// NUL-separated `K=V` message with no handles, exactly once after the
+    /// bootstrap; anything else is AGAIN (libc then keeps an empty environ).
+    #[cfg(any(test, feature = "bsh-env"))]
+    pub fn receive_env(&self, h: u64, args: [usize; 4], payload: &[u8], base: usize, stack: &mut [u8]) -> i32 {
+        if h != BOOT || self.raw() != DELIVERED | ENV || payload.is_empty() || payload.len() > 192 {
+            return AGAIN;
+        }
+        let fields = [
+            (args[0], payload.len(), 1),
+            (args[1], 8, 8),
+            (args[2], 4, 4),
+            (args[3], 8, 8),
+        ];
+        let [bytes, nb, _handles, nh] = match outputs(base, stack.len(), fields) {
+            Ok(offsets) => offsets,
+            Err(e) => return e,
+        };
+        if capacity(stack, nb) < payload.len() as u64 {
+            return INVALID;
+        }
+        stack[bytes..bytes + payload.len()].copy_from_slice(payload);
+        stack[nb..nb + 8].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        stack[nh..nh + 8].fill(0);
         self.0.store(DELIVERED, Relaxed);
         0
     }
@@ -247,7 +297,7 @@ impl Session {
     pub fn receive(&self, h: u64, args: [usize; 4], base: usize, stack: &mut [u8]) -> i32 {
         let raw = self.0.load(Relaxed);
         let mode = raw & INPUT;
-        let state = raw & !INPUT;
+        let state = raw & !FLAGS;
         if h == OUT && matches!(state, DELIVERED | EMPTY | EOF) {
             return DENIED;
         }
@@ -294,7 +344,7 @@ impl Session {
     ) -> i32 {
         let raw = self.0.load(Relaxed);
         let mode = raw & INPUT;
-        let state = raw & !INPUT;
+        let state = raw & !FLAGS;
         if h == 0 && state == 0 && args[1] != 0 && args[3] == 0 {
             // The ungranted run must reach a genuine failed stderr send.
             self.0.store(REJECTED_NULL, Relaxed);
@@ -330,7 +380,7 @@ impl Session {
     pub fn finish(&self, granted: bool) -> bool {
         let old = self.0.swap(DEAD, Relaxed);
         if granted {
-            old & !INPUT == EOF
+            old & !FLAGS == EOF
         } else {
             old == REJECTED_NULL
         }

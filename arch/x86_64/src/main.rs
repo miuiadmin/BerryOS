@@ -1464,6 +1464,10 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shel
         if let Some(reply) = unsafe { bsh_start::ramfs(nr, arg as usize, rip, tail.read()) } {
             return Dispatch::reply(reply as i64 as u64);
         }
+        #[cfg(feature = "bsh-env")]
+        if let Some(reply) = unsafe { bsh_start::env_load(nr, arg as usize, rip, tail.read()) } {
+            return Dispatch::reply(reply as i64 as u64);
+        }
         #[cfg(feature = "bsh-exec")]
         if let Some(reply) = unsafe { bsh_start::programs(nr, arg as usize, rip, tail.read()[0]) } {
             return Dispatch::reply(reply as i64 as u64);

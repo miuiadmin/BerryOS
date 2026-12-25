@@ -53,10 +53,11 @@ ARCHIVE = {"berryver": "0123abcd-dirty|level 1|v0.2.1-beta.15",
                        "false 347072 1012920 10129b8 10129c1 10129cc\n"
                        "sysinfo 349552 1812d40 1812dd8 1812de1 1812dec\n"
                        "seq 351056 2012eb0 2012f48 2012f51 2012f5c\n"
-           "wc 351064 2812eb0 2812f48 2812f51 2812f5c\n"}
+           "wc 351064 2812eb0 2812f48 2812f51 2812f5c\n"
+           "printenv 351072 3012eb0 3012f48 3012f51 3012f5c\n"}
 
 
-def trace(sym, *, live_order=None, child_in_rejected=False, run_line=57, new_session=True,
+def trace(sym, *, live_order=None, child_in_rejected=False, run_line=60, new_session=True,
           pipe_gaps=True, drains=True, profile=True):
     """Parent landmarks for the 46 dialogue commands. Every spawn is a capturing
     spawn (the product shell has no direct stub): live windows open at #3
@@ -88,7 +89,7 @@ def trace(sym, *, live_order=None, child_in_rejected=False, run_line=57, new_ses
     # ... sy<TAB> (#19), builtins #20-32 (clock; archive view with ramfs_list/read transfers) ...
     pcs += [wait, line, capture, *stubs("sysinfo"), read]
     # 13 builtins in the canonical dialogue; the command-drift probe shortens only this run.
-    for k in range(13 - (57 - run_line)):
+    for k in range(13 - (60 - run_line)):
         pcs += [wait, line, ram_list, ram_read] if k == 3 else [wait, line]
     # ... pipes #33-35 ...
     for first, second in zip(S["RUN_ORDER"][7:13:2], S["RUN_ORDER"][8:13:2]):
@@ -115,6 +116,10 @@ def trace(sym, *, live_order=None, child_in_rejected=False, run_line=57, new_ses
     pcs += [wait, line, ram_read, line, capture, *stubs("seq"), read, load, capture, *stubs("wc"), read, read]
     pcs += [wait, line, ram_read, ram_read, ram_write]
     pcs += [wait, line, ram_read, line, capture, *stubs("seq"), read, load, capture, *stubs("wc"), read, read, line]
+    # ... environment message #51-53: printenv; FOO=bar printenv; printenv | wc -l ...
+    pcs += [wait, line, capture, *stubs("printenv"), read]
+    pcs += [wait, line, capture, *stubs("printenv"), read]
+    pcs += [wait, line, capture, *stubs("printenv"), read, load, capture, *stubs("wc"), read, read]
     for _ in range(2):
         pcs += [wait, line]
     pcs += [wait, line, leave]
@@ -185,12 +190,13 @@ class ReceiptTest(unittest.TestCase):
     def test_exec_session_trace_validator(self):
         sym = symbols()
         ok = S["check_exec_session_path"](B, sym, trace(sym))
-        self.assertEqual(ok["run_line"], 57)
-        self.assertEqual(ok["spawn_windows"], 20)
+        self.assertEqual(ok["run_line"], 60)
+        self.assertEqual(ok["spawn_windows"], 24)
         self.assertEqual(ok["windows"], [["sysinfo", 5], ["true", 5], ["false", 5], ["seq", 5], ["seq", 5],
                                          ["true", 5], ["sysinfo", 5], ["seq", 5], ["wc", 5], ["sysinfo", 5],
                                          ["wc", 5], ["seq", 5], ["wc", 5], ["seq", 5], ["seq", 5], ["seq", 5],
-                                         ["wc", 5], ["seq", 5], ["wc", 5]])
+                                         ["wc", 5], ["seq", 5], ["wc", 5], ["printenv", 5], ["printenv", 5],
+                                         ["printenv", 5], ["wc", 5]])
         # A pipe whose second stage runs before the first was drained and fed
         # is not a pipe: the transfer stubs are part of the contract.
         with self.assertRaises(ValueError):
@@ -208,7 +214,7 @@ class ReceiptTest(unittest.TestCase):
             "start not first": trace(sym, live_order=[sym["sysinfo___berry_x86_channel_recv"], sym["sysinfo__start"],
                                                        sym["sysinfo___berry_x86_channel_send"], sym["sysinfo___berry_x86_process_exit"]]),
             "child in rejected window": trace(sym, child_in_rejected=True),
-            "command drift": trace(sym, run_line=56),
+            "command drift": trace(sym, run_line=59),
             "profile line after a wait": trace(sym, profile=False),
             "undrained window": trace(sym, drains=False),
             "no new session": trace(sym, new_session=False),
@@ -241,7 +247,7 @@ class ReceiptTest(unittest.TestCase):
         S["check_archive"](archive, ident)
         clocks = {"uptime": ["up 0s", "up 1s"], "sleep_wall_s": 1.0}
         text = S["expected_dialogue"](B, ["0123abcd", "89abcdef"], ident, clocks, archive)
-        self.assertIn(b"bsh> ls /\n.berryver\nbin\netc\nbsh> ls bin\nbsh\nfalse\nseq\nsysinfo\ntrue\nwc\nbsh> ", text)
+        self.assertIn(b"bsh> ls /\n.berryver\nbin\netc\nbsh> ls bin\nbsh\nfalse\nprintenv\nseq\nsysinfo\ntrue\nwc\nbsh> ", text)
         # Startup banner before the first prompt; the profile's exports are visible.
         self.assertIn(b"X86 bsh pages ready\nBerryOS core-x86_64 \xe2\x80\x94 pure Shell (bsh)\n"
                       b"manifest commands: true false sysinfo seq wc \xc2\xb7 pipes \xc2\xb7 RAM files (reboot-volatile)\nbsh> uname\n", text)
@@ -251,6 +257,9 @@ class ReceiptTest(unittest.TestCase):
         # /s and run twice with source (pipe inside; then pipe + echo after >>).
         self.assertIn(b"bsh> echo 'seq 2 4 | wc -l' > /s\nbsh> source /s\n3\nbsh> echo 'echo E2E-OK' >> /s\n"
                       b"bsh> source /s\n3\nE2E-OK\nbsh> ", text)
+        # Environment message: the child's environ = profile exports (+ temporary export), per pipe stage.
+        self.assertIn(b"bsh> printenv\nSHELL=/bin/bsh\nFORM=server-headless\nbsh> FOO=bar printenv\n"
+                      b"SHELL=/bin/bsh\nFORM=server-headless\nFOO=bar\nbsh> printenv | wc -l\n2\nbsh> ", text)
         self.assertIn(b"bsh> seq 2 4 | wc -l\n3\nbsh> sysinfo | wc -l\n4\nbsh> seq 9 | wc -l\n9\nbsh> ", text)
         # RAM files: written by a captured command, read back, appended, listed, removed.
         self.assertIn(b"bsh> seq 1 3 > /n\nbsh> cat /n\n1\n2\n3\nbsh> seq 9 >> /n\nbsh> cat /n\n1\n2\n3\n1\n", text)
@@ -295,7 +304,7 @@ class ReceiptTest(unittest.TestCase):
     def test_expected_dialogue_matches_fixture_log(self):
         r = json.loads((self.ev / "receipt.json").read_text(encoding="utf-8"))
         self.assertEqual(hashlib.sha256(LOG).hexdigest(), r["log"])
-        self.assertEqual(r["schema"], "berry.x86-headless-product.v11")
+        self.assertEqual(r["schema"], "berry.x86-headless-product.v12")
         self.assertEqual(B["body"](LOG), S["expected_dialogue"](B, r["tokens"], r["identity"], r["clock"], r["archive"]))
         S["check_clocks"](r["clock"])
         S["check_archive"](r["archive"], r["identity"])
