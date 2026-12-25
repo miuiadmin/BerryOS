@@ -104,6 +104,13 @@ FIFO——宿主一次性写入的整行命令不再因 shell 处理慢于到达
 会话内 `echo '…' > /s` 逐行编排脚本、`source /s` 同进程执行——AI/测试在会话内自造测试数据与用例的面。
 边界：`bsh <file>` 在 x86 不可用（bsh 非清单程序，不可 spawn）；source 的脚本行同样受管道/内建规则。
 
+**x86 `date`（2026-12-25，内核 `bsh-clock` 的 `CLOCK_DATE = TAG|0x60`）**：内核读 CMOS RTC（MC146818，端口 0x70/0x71；
+UIP 前后双读、BCD/二进制与 12/24 小时制取自状态寄存器 B、世纪寄存器 0x32 缺省 20xx）得 UTC 民用时，打包为
+`year<<40 | month<<32 | day<<24 | hour<<16 | minute<<8 | second` 写入父窗；bsh 内建 `date` 格式化：GNU 缺省形
+`Thu Dec 25 16:00:02 UTC 2025`（星期由民用日期算出）、`-I`/`-Iseconds`（`2025-12-25T16:00:02Z`）、`-Idate`、
+`+FORMAT`（`%Y %m %d %H %M %S %F %T %s %%`），`-u` 等价（无时区、无 locale，只知 UTC）。带空格的格式须引号
+（`date "+%Y/%m/%d %H:%M:%S"`，与 sh 同律）。冒烟以正则捕获三读数并与宿主 UTC 窗口对拍（QEMU RTC = 宿主 UTC）。
+
 **x86 环境消息（2026-12-25，内核 `bsh-env`，processargs v1.1 消息二）**：shell 的导出集（`export` + 启动档 +
 `X=1 cmd` 临时导出）按 ARM64 spawn 产侧同律编码（`K=V\0` 项、≤16 项、≤192B、整项截尾，`x86env::blob`），
 经 `PROCESS_ENV_LOAD = TAG|0x5F` 预灌给下一次 spawn（单发：子进程退出即清；管道每段各预灌）；内核把

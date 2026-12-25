@@ -30,6 +30,8 @@ VMware/VirtualBox 前台或实机。
 """
 from __future__ import annotations
 
+import datetime
+
 import hashlib
 import json
 import os
@@ -49,7 +51,7 @@ if str(TOOLS) not in sys.path:
 from imgledger import LedgerError, X86_BOOT_ENTRIES, fat_files, image_mismatches  # noqa: E402
 from mkapp import _cpio_entries_typed  # noqa: E402
 
-SCHEMA = "berry.x86-headless-product.v12"
+SCHEMA = "berry.x86-headless-product.v13"
 LOG, RECORD = "console.log", "receipt.json"
 TOPOLOGY = ("qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage "
             "snapshot=on -vga none -serial stdio -nic none -no-reboot -d exec")
@@ -71,6 +73,11 @@ TAB_SYSINFO = b"sysinfo \n"  # 同上，sy<TAB>
 # x86 客机时钟（内核 bsh-clock：PIT 100Hz，MONOTONIC = ticks × 10ms）：uptime 的秒数
 # 与 sleep 1 的墙钟时间在真实启动时捕获进回执，离线复核断言 n2 ≥ n1 + 1、墙钟 ≥ 0.9s。
 UPTIME_RE = rb"(up [0-9]+s)\n"
+# date（内核 CLOCK_DATE：CMOS RTC 的 UTC 民用时）：ISO 形、epoch 秒与 GNU 缺省形各采一次，
+# 事后与宿主 UTC 窗口对拍（QEMU RTC = 宿主 UTC）。
+DATE_ISO_RE = rb"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)\n"
+DATE_EPOCH_RE = rb"([0-9]{9,11})\n"
+DATE_GNU_RE = rb"([A-Z][a-z]{2} [A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC [0-9]{4})\n"
 # 归档只读视图（内核 bsh-archive：ARCHIVE_LIST/ARCHIVE_READ）：ls 的列示逐字节钉；cat 的
 # 两份文本（.berryver 戳、etc/x86-exec.manifest）在真实启动时捕获进回执，离线复核形状与
 # 身份（semver 同源、清单程序序 = true/false/sysinfo/seq）。
@@ -159,6 +166,7 @@ def expected_dialogue(B, tokens, identity, clocks, archive):
     out += TAB_TRUE + PROMPT
     out += TAB_SYSINFO + sysinfo_body(identity) + PROMPT
     out += uptime_lines(clocks)
+    out += date_lines(clocks)
     out += archive_lines(archive)
     for token in tokens:
         value = token.encode("ascii")
@@ -221,6 +229,13 @@ def check_archive(archive, identity) -> None:
         raise ValueError("x86-exec.manifest order drift")
 
 
+def date_lines(clocks) -> bytes:
+    """date -I · date +%s · date（时间值经正则捕获回填；宿主窗口对拍见 check_clocks）。"""
+    return (b"date -I\n" + clocks["date_iso"].encode("ascii") + b"\n" + PROMPT
+            + b"date +%s\n" + clocks["date_epoch"].encode("ascii") + b"\n" + PROMPT
+            + b"date\n" + clocks["date_gnu"].encode("ascii") + b"\n" + PROMPT)
+
+
 def uptime_lines(clocks) -> bytes:
     """`uptime` → `up Ns`；`sleep 1`；`uptime` → `up Ms`（M ≥ N + 1），逐字节回放。"""
     first, second = clocks["uptime"]
@@ -229,8 +244,23 @@ def uptime_lines(clocks) -> bytes:
 
 
 def check_clocks(clocks) -> None:
-    if not isinstance(clocks, dict) or set(clocks) != {"uptime", "sleep_wall_s"}:
+    if not isinstance(clocks, dict) or set(clocks) != {"uptime", "sleep_wall_s", "date_iso", "date_epoch",
+                                                     "date_gnu", "host_utc_window"}:
         raise ValueError("bad clock record")
+    # The guest's RTC is the host's UTC clock: every reading must fall inside the
+    # host window observed around the session (±5 s of scheduling slack).
+    iso = datetime.datetime.strptime(clocks["date_iso"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    epoch = int(clocks["date_epoch"])
+    before, after = clocks["host_utc_window"]
+    if not (before - 5 <= iso.timestamp() <= after + 5 and before - 5 <= epoch <= after + 5):
+        raise ValueError(f"guest date {clocks['date_iso']}/{epoch} outside host window {before:.0f}..{after:.0f}")
+    if abs(epoch - iso.timestamp()) > 90:
+        raise ValueError("date -I and date +%s disagree")
+    gnu = datetime.datetime.strptime(clocks["date_gnu"], "%a %b %d %H:%M:%S UTC %Y").replace(tzinfo=datetime.timezone.utc)
+    # The weekday is literal text in the GNU form (strptime would recompute it):
+    # it must agree with the civil date of the ISO reading.
+    if abs(gnu.timestamp() - iso.timestamp()) > 90 or clocks["date_gnu"][:3] != iso.strftime("%a"):
+        raise ValueError("GNU date disagrees with the ISO date or the weekday")
     first, second = clocks["uptime"]
     if (not isinstance(first, str) or not isinstance(second, str)
             or not re.fullmatch(r"up [0-9]+s", first) or not re.fullmatch(r"up [0-9]+s", second)
@@ -245,6 +275,7 @@ def interact_exec_session(B, vm, out, qmp, identity):
     """逐条发送：完整期望回显（含上一条结果）出现且客机已在内核等待（QMP 观察 HLT）
     后才发下一行；随机挑战只在到达该步时生成；终态 0.25s 内无新输出。"""
     deadline = time.monotonic() + 150
+    started_wall = time.time()
     data, expected, tokens = b"", base_dialogue(B), []
     clocks = {"uptime": [], "sleep_wall_s": None}
     captures: dict = {}
@@ -272,6 +303,9 @@ def interact_exec_session(B, vm, out, qmp, identity):
             (b"uptime", None, (UPTIME_RE, "uptime1")),
             (b"sleep 1", b"sleep 1\n" + PROMPT, None),
             (b"uptime", None, (UPTIME_RE, "uptime2")),
+            (b"date -I", None, (DATE_ISO_RE, "date_iso")),
+            (b"date +%s", None, (DATE_EPOCH_RE, "date_epoch")),
+            (b"date", None, (DATE_GNU_RE, "date_gnu")),
             (b"ls /", b"ls /\n.berryver\nbin\netc\n" + PROMPT, None),
             (b"ls bin", b"ls bin\nbsh\nfalse\nprintenv\nseq\nsysinfo\ntrue\nwc\n" + PROMPT, None),
             (b"cat .berryver", None, (BERRYVER_RE, "berryver")),
@@ -336,6 +370,10 @@ def interact_exec_session(B, vm, out, qmp, identity):
             if select.select([vm.stdout], [], [], 0.25)[0] or vm.poll() is not None:
                 raise RuntimeError("unstable terminal receipt")
             clocks["uptime"] = [captures["uptime1"], captures["uptime2"]]
+            clocks["date_iso"] = captures["date_iso"]
+            clocks["date_epoch"] = captures["date_epoch"]
+            clocks["date_gnu"] = captures["date_gnu"]
+            clocks["host_utc_window"] = [started_wall, time.time()]
             archive = {"berryver": captures["berryver"], "manifest": captures["manifest"]}
             check_clocks(clocks)
             check_archive(archive, identity)
@@ -405,7 +443,7 @@ def program_stubs(symbols, name):
 
 
 def check_exec_session_path(B, symbols, pcs):
-    """执行轨迹：首会话 = 父书挡 + 启动档首行 + 56 条命令 + 3 条 source 内脚本行 + 24 个 spawn 窗（按运行序 sysinfo/true/false/
+    """执行轨迹：首会话 = 父书挡 + 启动档首行 + 59 条命令 + 3 条 source 内脚本行 + 24 个 spawn 窗（按运行序 sysinfo/true/false/
     seq/seq/true/sysinfo/seq/wc/sysinfo/wc/seq/wc/seq/seq 十五活窗 + 一拒绝窗）。产品 shell 只经
     捕获桩 spawn：每次 spawn 紧跟 line 或上一捕获窗（中间只允许 capture_read/stdin_load/
     ramfs_* 传输桩）；每活窗单一程序归属且本程序 `_start` 为首个子桩、四桩齐备、活窗后被
@@ -422,7 +460,7 @@ def check_exec_session_path(B, symbols, pcs):
     parent = [pc for pc in first if pc not in spawns and pc not in every and pc != wait and pc not in transfer]
     if (first[:2] != [entry, interactive] or first[-2:] != [line, leave]
             or [pc for pc in parent if pc != line] != [entry, interactive, leave]
-            or parent.count(line) != 60):
+            or parent.count(line) != 63):
         odd = [pc for pc in parent if pc != line]
         raise ValueError(f"parent bookends or command count drift: lines={parent.count(line)} odd={[hex(pc) for pc in odd[:12]]}")
     # The startup profile (etc/profile.bsh) runs through run_line once before

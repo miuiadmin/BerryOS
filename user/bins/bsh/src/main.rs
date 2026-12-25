@@ -703,6 +703,25 @@ fn x86_profile(vars: &mut Vec<(String, String)>, status: &mut i32) {
     let _ = out.flush();
 }
 
+/// `date`（x86 时钟档）：CLOCK_DATE 取 CMOS RTC 的 UTC 民用时，格式化经 `x86date::render`。
+#[cfg(all(feature = "x86-guest-clock", target_arch = "x86_64", target_env = "musl"))]
+fn date_output(rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
+    let mut packed = 0u64;
+    let status = berry_sys::x86_clock_date(&mut packed);
+    let Some(dt) = bsh::x86date::decode(packed).filter(|_| status == 0) else {
+        writeln!(out, "bsh: date: clock read failed").unwrap();
+        return (Vec::new(), 1);
+    };
+    let refs: Vec<&str> = rest.split_whitespace().collect();
+    match bsh::x86date::render(&refs, &dt) {
+        Ok(text) => (text.into_bytes(), 0),
+        Err(usage) => {
+            writeln!(out, "{usage}").unwrap();
+            (Vec::new(), 2)
+        }
+    }
+}
+
 fn run_script(path: &str, vars: &mut Vec<(String, String)>, status: &mut i32) -> ! {
     if !valid_path(path) {
         eprintln!("usage: bsh <file>");
@@ -4851,6 +4870,9 @@ fn render_cmd_items(
             writeln!(out, "usage: uptime").unwrap();
             (Vec::new(), 2)
         }
+        // x86 时钟档：`date` 读内核 CMOS RTC（UTC），GNU 缺省形 / ISO / +FORMAT。
+        #[cfg(all(feature = "x86-guest-clock", target_arch = "x86_64", target_env = "musl"))]
+        "date" => date_output(rest, out),
         "dmesg" if !has => {
             // 阶段五第 17 步：内核日志尾部（0x84 telemetry_open op=0 klog 快照
             // ——berry_sys 薄包装；数据面字节走返回值，`dmesg > file` 天然可重定向）。

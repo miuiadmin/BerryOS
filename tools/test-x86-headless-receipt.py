@@ -57,7 +57,14 @@ ARCHIVE = {"berryver": "0123abcd-dirty|level 1|v0.2.1-beta.15",
            "printenv 351072 3012eb0 3012f48 3012f51 3012f5c\n"}
 
 
-def trace(sym, *, live_order=None, child_in_rejected=False, run_line=60, new_session=True,
+# Guest RTC = host UTC: the canonical record carries the three `date` readings and
+# the host window they must fall into.
+CLOCK = {"uptime": ["up 0s", "up 1s"], "sleep_wall_s": 1.0, "date_iso": "2026-12-25T19:04:42Z",
+         "date_epoch": "1798225482", "date_gnu": "Fri Dec 25 19:04:42 UTC 2026",
+         "host_utc_window": [1798225480.0, 1798225500.0]}
+
+
+def trace(sym, *, live_order=None, child_in_rejected=False, run_line=63, new_session=True,
           pipe_gaps=True, drains=True, profile=True):
     """Parent landmarks for the 46 dialogue commands. Every spawn is a capturing
     spawn (the product shell has no direct stub): live windows open at #3
@@ -89,8 +96,8 @@ def trace(sym, *, live_order=None, child_in_rejected=False, run_line=60, new_ses
     # ... sy<TAB> (#19), builtins #20-32 (clock; archive view with ramfs_list/read transfers) ...
     pcs += [wait, line, capture, *stubs("sysinfo"), read]
     # 13 builtins in the canonical dialogue; the command-drift probe shortens only this run.
-    for k in range(13 - (60 - run_line)):
-        pcs += [wait, line, ram_list, ram_read] if k == 3 else [wait, line]
+    for k in range(16 - (63 - run_line)):
+        pcs += [wait, line, ram_list, ram_read] if k == 6 else [wait, line]
     # ... pipes #33-35 ...
     for first, second in zip(S["RUN_ORDER"][7:13:2], S["RUN_ORDER"][8:13:2]):
         pcs += [wait, line, capture, *stubs(first), read]
@@ -190,7 +197,7 @@ class ReceiptTest(unittest.TestCase):
     def test_exec_session_trace_validator(self):
         sym = symbols()
         ok = S["check_exec_session_path"](B, sym, trace(sym))
-        self.assertEqual(ok["run_line"], 60)
+        self.assertEqual(ok["run_line"], 63)
         self.assertEqual(ok["spawn_windows"], 24)
         self.assertEqual(ok["windows"], [["sysinfo", 5], ["true", 5], ["false", 5], ["seq", 5], ["seq", 5],
                                          ["true", 5], ["sysinfo", 5], ["seq", 5], ["wc", 5], ["sysinfo", 5],
@@ -214,7 +221,7 @@ class ReceiptTest(unittest.TestCase):
             "start not first": trace(sym, live_order=[sym["sysinfo___berry_x86_channel_recv"], sym["sysinfo__start"],
                                                        sym["sysinfo___berry_x86_channel_send"], sym["sysinfo___berry_x86_process_exit"]]),
             "child in rejected window": trace(sym, child_in_rejected=True),
-            "command drift": trace(sym, run_line=59),
+            "command drift": trace(sym, run_line=62),
             "profile line after a wait": trace(sym, profile=False),
             "undrained window": trace(sym, drains=False),
             "no new session": trace(sym, new_session=False),
@@ -225,16 +232,20 @@ class ReceiptTest(unittest.TestCase):
                     S["check_exec_session_path"](B, sym, pcs)
 
     def test_clock_record_is_bound_to_the_dialogue(self):
-        clocks = {"uptime": ["up 0s", "up 1s"], "sleep_wall_s": 1.0}
-        S["check_clocks"](clocks)
-        text = S["expected_dialogue"](B, ["0123abcd", "89abcdef"], identity(), clocks, ARCHIVE)
+        S["check_clocks"](CLOCK)
+        text = S["expected_dialogue"](B, ["0123abcd", "89abcdef"], identity(), CLOCK, ARCHIVE)
         self.assertIn(b"bsh> uptime\nup 0s\nbsh> sleep 1\nbsh> uptime\nup 1s\nbsh> ", text)
+        self.assertIn(b"bsh> date -I\n2026-12-25T19:04:42Z\nbsh> date +%s\n1798225482\nbsh> "
+                      b"date\nFri Dec 25 19:04:42 UTC 2026\nbsh> ", text)
         bad = {
             "equal": {"uptime": ["up 3s", "up 3s"], "sleep_wall_s": 1.0},
             "backwards": {"uptime": ["up 3s", "up 2s"], "sleep_wall_s": 1.0},
             "shape": {"uptime": ["up 3 s", "up 4s"], "sleep_wall_s": 1.0},
             "too fast": {"uptime": ["up 0s", "up 1s"], "sleep_wall_s": 0.1},
             "fields": {"uptime": ["up 0s", "up 1s"]},
+            "date outside host window": {**CLOCK, "date_iso": "2026-12-25T18:00:00Z"},
+            "date epoch disagrees": {**CLOCK, "date_epoch": "1798000000"},
+            "weekday wrong": {**CLOCK, "date_gnu": "Thu Dec 25 19:04:42 UTC 2026"},
         }
         for label, record in bad.items():
             with self.subTest(label=label):
@@ -245,7 +256,7 @@ class ReceiptTest(unittest.TestCase):
         ident = identity()
         archive = dict(ARCHIVE)
         S["check_archive"](archive, ident)
-        clocks = {"uptime": ["up 0s", "up 1s"], "sleep_wall_s": 1.0}
+        clocks = CLOCK
         text = S["expected_dialogue"](B, ["0123abcd", "89abcdef"], ident, clocks, archive)
         self.assertIn(b"bsh> ls /\n.berryver\nbin\netc\nbsh> ls bin\nbsh\nfalse\nprintenv\nseq\nsysinfo\ntrue\nwc\nbsh> ", text)
         # Startup banner before the first prompt; the profile's exports are visible.
@@ -287,7 +298,7 @@ class ReceiptTest(unittest.TestCase):
             b"os      BerryOS 0.2.1-beta.15", b"machine x86_64",
             b"board   x86-uefi-virt", b"form    server-headless"])
         tokens = ["0123abcd", "89abcdef"]
-        text = S["expected_dialogue"](B, tokens, ident, {"uptime": ["up 0s", "up 1s"], "sleep_wall_s": 1.0}, ARCHIVE)
+        text = S["expected_dialogue"](B, tokens, ident, CLOCK, ARCHIVE)
         self.assertIn(b"uname\nBerryOS x86_64 0.2.1-beta.15\nbsh> echo $?\n0\n", text)
         self.assertIn(b"seq 2 4\n2\n3\n4\nbsh> echo $?\n0\n", text)
         self.assertIn(b"seq 9 x\nseq: usage: seq [FIRST] LAST\nbsh> echo $?\n1\n", text)
@@ -298,13 +309,13 @@ class ReceiptTest(unittest.TestCase):
         self.assertNotIn(b"\t", text)
         self.assertNotIn(b"aarch64", text)
         forged = S["expected_dialogue"](B, tokens, {**ident, "semver": "9.9.9"},
-                                         {"uptime": ["up 0s", "up 1s"], "sleep_wall_s": 1.0}, ARCHIVE)
+                                         CLOCK, ARCHIVE)
         self.assertNotEqual(text, forged)
 
     def test_expected_dialogue_matches_fixture_log(self):
         r = json.loads((self.ev / "receipt.json").read_text(encoding="utf-8"))
         self.assertEqual(hashlib.sha256(LOG).hexdigest(), r["log"])
-        self.assertEqual(r["schema"], "berry.x86-headless-product.v12")
+        self.assertEqual(r["schema"], "berry.x86-headless-product.v13")
         self.assertEqual(B["body"](LOG), S["expected_dialogue"](B, r["tokens"], r["identity"], r["clock"], r["archive"]))
         S["check_clocks"](r["clock"])
         S["check_archive"](r["archive"], r["identity"])
