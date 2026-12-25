@@ -156,7 +156,7 @@ esac
         self.assertIn("--features bsh-session,bsh-exec", x86_pack)
         self.assertIn("--features bsh-start", x86_pack)
         self.assertIn("--features berry-libc/x86-guest-input --features berry-sys/x86-guest-spawn --features x86-guest-exec", x86_pack)
-        self.assertIn('"$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-clock', x86_pack)
+        self.assertIn('"$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-archive', x86_pack)
         # Manifest commands: xcoreutils bins at distinct image bases, maps beside the
         # ELFs, the archive manifest (no baked child metadata in the kernel), and the
         # identity fields baked from the same semver source as .berryver.
@@ -174,7 +174,13 @@ esac
         # serves them on the PIT tick source, and the audit pins all eight stubs.
         self.assertIn("--features x86-guest-clock", x86_pack)
         self.assertIn("--features bsh-session,bsh-exec,bsh-clock", x86_pack)
-        self.assertIn('--guest-clock', x86_pack)
+        self.assertIn('--guest-archive', x86_pack)
+        # Archive view: bsh links the archive stubs, the kernel records every
+        # archive entry at boot and serves LIST/READ, the audit pins ten stubs.
+        self.assertIn("--features x86-guest-clock --features x86-guest-archive", x86_pack)
+        self.assertIn("--features bsh-session,bsh-exec,bsh-clock,bsh-archive", x86_pack)
+        self.assertIn('--guest-archive', x86_pack)
+        self.assertNotIn("--guest-clock'", x86_pack)
         self.assertIn('python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest"', x86_pack)
         for name in ("true", "false", "sysinfo", "seq"):
             self.assertIn(f'"{name}=$td/$t/release/{name}:$td/$t/release/{name}.map"', x86_pack)

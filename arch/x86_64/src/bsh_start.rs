@@ -790,9 +790,50 @@ pub(super) unsafe fn spawn(nr: u64, name: usize, rip: u64, len: usize) -> Option
     run_on_child_kstack()
 }
 
+/// Read-only archive view (`bsh-archive`): every regular entry of the disk's
+/// ROOTFS.CPI as the boot walk saw it — name, slice pointer, length. Published
+/// only after the closed-set manifest checks pass, so the shell can only ever
+/// see an archive the kernel accepted.
+#[cfg(feature = "bsh-archive")]
+const ARCHIVE_CAP: usize = 16;
+// The kernel lives in [1, 2) MiB of physical memory (the EFI loader reserves
+// the user window right above it), so the table stays compact: archive entry
+// names are ≤ 32 bytes (the manifest's own `etc/x86-exec.manifest` is the
+// longest at 22).
+#[cfg(feature = "bsh-archive")]
+const ARCHIVE_NAME_MAX: usize = 32;
+#[cfg(feature = "bsh-archive")]
+struct ArchiveEntry {
+    name: [u8; ARCHIVE_NAME_MAX],
+    name_len: usize,
+    data: *const u8,
+    len: usize,
+}
+#[cfg(feature = "bsh-archive")]
+impl ArchiveEntry {
+    const EMPTY: ArchiveEntry = ArchiveEntry {
+        name: [0; ARCHIVE_NAME_MAX],
+        name_len: 0,
+        data: core::ptr::null(),
+        len: 0,
+    };
+
+    fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+}
+#[cfg(feature = "bsh-archive")]
+static mut ARCHIVE_ENTRIES: [ArchiveEntry; ARCHIVE_CAP] = [ArchiveEntry::EMPTY; ARCHIVE_CAP];
+#[cfg(feature = "bsh-archive")]
+static ARCHIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 fn pinned(archive: &[u8]) -> Option<&[u8]> {
     let mut image = None;
     let mut version = false;
+    #[cfg(feature = "bsh-archive")]
+    let mut entries: [ArchiveEntry; ARCHIVE_CAP] = [ArchiveEntry::EMPTY; ARCHIVE_CAP];
+    #[cfg(feature = "bsh-archive")]
+    let mut entry_count = 0usize;
     #[cfg(feature = "bsh-exec")]
     let mut bins: [Option<(&str, &[u8])>; CHILD_CAP] = [None; CHILD_CAP];
     #[cfg(feature = "bsh-exec")]
@@ -803,6 +844,18 @@ fn pinned(archive: &[u8]) -> Option<&[u8]> {
         let item = entry.ok()?;
         if item.mode & berry_loader::CPIO_MODE_TYPE_MASK != berry_loader::CPIO_MODE_REG {
             return None;
+        }
+        #[cfg(feature = "bsh-archive")]
+        {
+            let slot = entries.get_mut(entry_count)?;
+            entry_count += 1;
+            if item.name.len() > ARCHIVE_NAME_MAX {
+                return None;
+            }
+            slot.name[..item.name.len()].copy_from_slice(item.name.as_bytes());
+            slot.name_len = item.name.len();
+            slot.data = item.data.as_ptr();
+            slot.len = item.data.len();
         }
         let known = if item.name == ".berryver" && !version {
             version = true;
@@ -870,7 +923,100 @@ fn pinned(archive: &[u8]) -> Option<&[u8]> {
         }
         CHILD_COUNT.store(count, Ordering::Release);
     }
+    #[cfg(feature = "bsh-archive")]
+    {
+        // Every check above passed: publish the archive table for the shell.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                entries.as_ptr(),
+                core::ptr::addr_of_mut!(ARCHIVE_ENTRIES) as *mut ArchiveEntry,
+                entry_count,
+            );
+        }
+        ARCHIVE_COUNT.store(entry_count, Ordering::Release);
+    }
     image
+}
+
+/// The two archive-view stubs of the parent shell (baked from the bsh map) and
+/// their ABI words: LIST is the 8-byte spawn shape, READ the 11-byte channel
+/// shape. Both are verified byte-for-byte before the first user instruction.
+#[cfg(feature = "bsh-archive")]
+fn archive_endpoints() -> Option<[(usize, u32); 2]> {
+    Some([
+        (env!("BERRY_BSH_ARCHIVE_LIST").parse().ok()?, x86_wire::ARCHIVE_LIST),
+        (env!("BERRY_BSH_ARCHIVE_READ").parse().ok()?, x86_wire::ARCHIVE_READ),
+    ])
+}
+
+/// ARCHIVE_LIST / ARCHIVE_READ for the parent shell. LIST is listxarg-style:
+/// the NUL-separated entry names in archive order, required byte count when
+/// `cap` is short, every destination page validated (in ≤ 256-byte chunks,
+/// all before any copy) otherwise. READ finds an entry by exact name, bounds
+/// `offset`/`cap` (cap ≤ 256), and copies `min(cap, len - offset)` bytes into
+/// validated writable pages; 0 means past the end.
+#[cfg(feature = "bsh-archive")]
+pub(super) unsafe fn archive(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> Option<isize> {
+    let [(list, _), (read, _)] = archive_endpoints()?;
+    let count = ARCHIVE_COUNT.load(Ordering::Acquire);
+    let entries: &[ArchiveEntry] =
+        &unsafe { &*core::ptr::addr_of!(ARCHIVE_ENTRIES) }[..count.min(ARCHIVE_CAP)];
+    let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
+    let leaf = |i: usize| unsafe { pt.add(i).read_volatile() };
+    if rip == list as u64 + 7 && nr == u64::from(x86_wire::ARCHIVE_LIST) {
+        let required: usize = entries.iter().map(|e| e.name_len + 1).sum();
+        let cap = tail[0];
+        if required == 0 || cap < required {
+            return Some(required as isize);
+        }
+        let mut at = arg;
+        let mut left = required;
+        while left > 0 {
+            let n = left.min(256);
+            if !bsh_channel::writable(at, n, BASE, END, leaf) {
+                return Some(-14);
+            }
+            at += n;
+            left -= n;
+        }
+        let mut at = arg as *mut u8;
+        for entry in entries {
+            core::ptr::copy_nonoverlapping(entry.name.as_ptr(), at, entry.name_len);
+            at = at.add(entry.name_len);
+            at.write(0);
+            at = at.add(1);
+        }
+        return Some(required as isize);
+    }
+    if rip == read as u64 + 10 && nr == u64::from(x86_wire::ARCHIVE_READ) {
+        let [name_len, offset, dst, cap] = tail;
+        if cap > 256 {
+            return Some(-22);
+        }
+        if name_len == 0 || name_len > ARCHIVE_NAME_MAX
+            || !bsh_channel::readable(arg, name_len, BASE, END, leaf)
+        {
+            return Some(-14);
+        }
+        let mut want = [0u8; ARCHIVE_NAME_MAX];
+        core::ptr::copy_nonoverlapping(arg as *const u8, want.as_mut_ptr(), name_len);
+        let Some(entry) = entries.iter().find(|e| e.name() == &want[..name_len]) else {
+            return Some(-2); // ENOENT
+        };
+        if offset > entry.len {
+            return Some(-22);
+        }
+        let n = cap.min(entry.len - offset);
+        if n == 0 {
+            return Some(0);
+        }
+        if !bsh_channel::writable(dst, n, BASE, END, leaf) {
+            return Some(-14);
+        }
+        core::ptr::copy_nonoverlapping(entry.data.add(offset), dst as *mut u8, n);
+        return Some(n as isize);
+    }
+    None
 }
 
 /// One `etc/x86-exec.manifest` row: `<name> <len> <entry> <exit> <send> <recv>`
@@ -1010,6 +1156,27 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
             return None;
         }
         let code = core::slice::from_raw_parts(addr as *const u8, 11);
+        if code[..4] != [0x49, 0x89, 0xca, 0xb8]
+            || code[4..8] != word.to_le_bytes()
+            || code[8..] != [0x0f, 5, 0xc3]
+        {
+            return None;
+        }
+    }
+    #[cfg(feature = "bsh-archive")]
+    {
+        let [(list, _), (read, word)] = archive_endpoints()?;
+        let code = core::slice::from_raw_parts(list as *const u8, 8);
+        if flags(&image, list & !4095) != 5 || flags(&image, (list + 7) & !4095) != 5
+            || code != [0xb8, 0x56, 0, 0x52, 0x21, 0x0f, 5, 0xc3]
+        {
+            return None;
+        }
+        let last = read.checked_add(10)?;
+        if flags(&image, read & !4095) != 5 || flags(&image, last & !4095) != 5 {
+            return None;
+        }
+        let code = core::slice::from_raw_parts(read as *const u8, 11);
         if code[..4] != [0x49, 0x89, 0xca, 0xb8]
             || code[4..8] != word.to_le_bytes()
             || code[8..] != [0x0f, 5, 0xc3]

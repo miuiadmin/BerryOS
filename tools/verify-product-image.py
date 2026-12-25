@@ -68,6 +68,56 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+# EFI loader scratch (bootloader/berrydump/app/src/x86_handoff.rs SCRATCH_SIZE):
+# KERNEL.ELF is read whole into it before staging, so a larger file can never
+# boot — the product side refuses it at build/verify time instead.
+X86_KERNEL_ELF_MAX = 2 * 1024 * 1024
+
+
+def kernel_elf_oversize(path: Path) -> int:
+    """0 = within the EFI scratch cap, else the byte size."""
+    size = path.stat().st_size
+    return size if size > X86_KERNEL_ELF_MAX else 0
+
+
+def kernel_elf_size_error(path: Path) -> str:
+    return (f"verify-product-image: KERNEL.ELF {path.stat().st_size}B > EFI 暂存帽 {X86_KERNEL_ELF_MAX}B"
+            "（不可启动：扩 bootloader/berrydump SCRATCH_SIZE 或缩内核）")
+
+
+# EFI geometry (x86_handoff.rs): the kernel stages at 1 MiB and the loader then
+# reserves the user window at exactly 2 MiB, so the kernel's physical LOAD span
+# must stay within [1, 2) MiB — a larger image fails to load with no hint.
+X86_KERNEL_BASE = 0x10_0000
+X86_KERNEL_SPAN_MAX = 0x10_0000
+
+
+def kernel_span_oversize(path: Path) -> int:
+    """0 = LOAD span within [1, 2) MiB, else the span in bytes (0 for a non-ELF64 file)."""
+    data = path.read_bytes()
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2:
+        return 0
+    phoff = int.from_bytes(data[0x20:0x28], "little")
+    phentsize, phnum = int.from_bytes(data[0x36:0x38], "little"), int.from_bytes(data[0x38:0x3a], "little")
+    top = X86_KERNEL_BASE
+    for i in range(phnum):
+        off = phoff + i * phentsize
+        if off + 56 > len(data):
+            break
+        p_type = int.from_bytes(data[off:off + 4], "little")
+        paddr = int.from_bytes(data[off + 0x18:off + 0x20], "little")  # Elf64_Phdr.p_paddr
+        memsz = int.from_bytes(data[off + 0x28:off + 0x30], "little")
+        if p_type == 1:
+            top = max(top, paddr + memsz)
+    span = top - X86_KERNEL_BASE
+    return span if span > X86_KERNEL_SPAN_MAX else 0
+
+
+def kernel_span_error(path: Path, span: int) -> str:
+    return (f"verify-product-image: KERNEL.ELF 物理跨度 {span}B > 1 MiB（内核须驻 [1,2) MiB："
+            "EFI 装载器在 2 MiB 预留用户窗，超限即 kernel load failed）")
+
+
 def source_mismatches(manifest_text: str, sources: dict[str, Path],
                       entries=BOOT_ENTRIES) -> list[str]:
     """清单条目 ↔ 现场源件：清单先按 mkimage v1 文法整份严格解析，再逐条
@@ -169,6 +219,13 @@ def rederive(product_dir: Path, product_toml: Path, efi: Path, hello: Path | Non
         if missing:
             print("verify-product-image: 现场源件缺席 " + ", ".join(missing) + "（先 just image-product）")
             return 1
+        span = kernel_span_oversize(kernel)
+        if span:
+            print(kernel_span_error(kernel, span))
+            return 1
+        if kernel_elf_oversize(kernel):
+            print(kernel_elf_size_error(kernel))
+            return 1
         bad = source_mismatches(manifest_text, {
             X86_SOURCES["efi"]: efi, X86_SOURCES["kernel"]: kernel, X86_SOURCES["rootfs"]: rootfs}, entries)
         if bad:
@@ -238,6 +295,14 @@ def main(argv: list[str] | None = None) -> int:
         if any(given[n] is not None for n in reject) or any(given[n] is None for n in need):
             print(f"verify-product-image: sources --arch {args.arch} 须给 {'/'.join('--' + n for n in need)}，不接受 {'/'.join('--' + n for n in reject)}")
             return 2
+        if args.arch == "x86_64":
+            span = kernel_span_oversize(args.kernel)
+            if span:
+                print(kernel_span_error(args.kernel, span))
+                return 1
+            if kernel_elf_oversize(args.kernel):
+                print(kernel_elf_size_error(args.kernel))
+                return 1
         bad = source_mismatches(args.manifest.read_text(encoding="utf-8"),
                                 {mapping[n]: given[n] for n in need}, entries)
         if bad:

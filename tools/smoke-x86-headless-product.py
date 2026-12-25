@@ -49,7 +49,7 @@ if str(TOOLS) not in sys.path:
 from imgledger import LedgerError, X86_BOOT_ENTRIES, fat_files, image_mismatches  # noqa: E402
 from mkapp import _cpio_entries_typed  # noqa: E402
 
-SCHEMA = "berry.x86-headless-product.v6"
+SCHEMA = "berry.x86-headless-product.v7"
 LOG, RECORD = "console.log", "receipt.json"
 TOPOLOGY = ("qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage "
             "snapshot=on -vga none -serial stdio -nic none -no-reboot -d exec")
@@ -67,6 +67,15 @@ TAB_SYSINFO = b"sysinfo \n"  # 同上，sy<TAB>
 # x86 客机时钟（内核 bsh-clock：PIT 100Hz，MONOTONIC = ticks × 10ms）：uptime 的秒数
 # 与 sleep 1 的墙钟时间在真实启动时捕获进回执，离线复核断言 n2 ≥ n1 + 1、墙钟 ≥ 0.9s。
 UPTIME_RE = rb"(up [0-9]+s)\n"
+# 归档只读视图（内核 bsh-archive：ARCHIVE_LIST/ARCHIVE_READ）：ls 的列示逐字节钉；cat 的
+# 两份文本（.berryver 戳、etc/x86-exec.manifest）在真实启动时捕获进回执，离线复核形状与
+# 身份（semver 同源、清单程序序 = true/false/sysinfo/seq）。
+BERRYVER_RE = rb"((?:[0-9a-f]{7,40}(?:-dirty)?|nogit)\|level [0-9]+\|v[0-9A-Za-z.+-]+)"
+# 长路径名经 Tab 补全键入（UART 行缓冲 < 16B）：回显是补全后的整行。
+MANIFEST_RE = rb"cat etc/x86-exec\.manifest\n((?:(?:true|false|sysinfo|seq) [0-9]+ (?:[0-9a-f]+ ){3}[0-9a-f]+\n){4})"
+CAT_NOT_FOUND = b"bsh: cat: nosuch: not found\n"
+LS_NOT_FOUND = b"bsh: ls: nosuch: not found\n"
+CD_READ_ONLY = b"bsh: cd: /tmp: read-only archive\n"
 NOT_FOUND = b"bsh: run: nosuch: not found\n"
 SEQ_USAGE = b"seq: usage: seq [FIRST] LAST\n"
 SESSION_TAIL = (b"X86 bsh output EOF\nX86 bsh CRT argv + TLS ok, user mappings revoked\n"
@@ -102,7 +111,7 @@ def uname_line(identity: dict) -> bytes:
     return f"BerryOS {identity['machine']} {identity['semver']}\n".encode()
 
 
-def expected_dialogue(B, tokens, identity, clocks):
+def expected_dialogue(B, tokens, identity, clocks, archive):
     """READY → uname/$? → sysinfo/$? → true/$? → false/$? → run nosuch/$? → echo×N → exit 7
     → 新会话提示符（纯函数，--verify 共用）。"""
     out = B["dialogue"]([])
@@ -128,10 +137,40 @@ def expected_dialogue(B, tokens, identity, clocks):
     out += TAB_TRUE + PROMPT
     out += TAB_SYSINFO + sysinfo_body(identity) + PROMPT
     out += uptime_lines(clocks)
+    out += archive_lines(archive)
     for token in tokens:
         value = token.encode("ascii")
         out += b"echo " + value + b"\n" + value + b"\n" + PROMPT
     return out + b"exit 7\n" + SESSION_TAIL + PROMPT
+
+
+def archive_lines(archive) -> bytes:
+    """ls / · ls bin · cat .berryver（无尾 LF）· cat etc/x86-exec.manifest · cat nosuch ·
+    $?=1 · pwd → / · cd / · cd /tmp 拒 · ls nosuch。"""
+    return (b"ls /\n.berryver\nbin\netc\n" + PROMPT
+            + b"ls bin\nbsh\nfalse\nseq\nsysinfo\ntrue\n" + PROMPT
+            + b"cat .berryver\n" + archive["berryver"].encode("ascii") + PROMPT
+            + b"cat etc/x86-exec.manifest\n" + archive["manifest"].encode("ascii") + PROMPT
+            + b"cat nosuch\n" + CAT_NOT_FOUND + PROMPT
+            + b"echo $?\n1\n" + PROMPT
+            + b"pwd\n/\n" + PROMPT
+            + b"cd /\n" + PROMPT
+            + b"cd /tmp\n" + CD_READ_ONLY + PROMPT
+            + b"ls nosuch\n" + LS_NOT_FOUND + PROMPT)
+
+
+def check_archive(archive, identity) -> None:
+    if not isinstance(archive, dict) or set(archive) != {"berryver", "manifest"}:
+        raise ValueError("bad archive record")
+    stamp, manifest = archive["berryver"], archive["manifest"]
+    if (not isinstance(stamp, str) or not re.fullmatch(r"[0-9a-f]{7,40}(?:-dirty)?\|level [0-9]+\|v[0-9A-Za-z.+-]+", stamp)
+            or not stamp.endswith("|v" + identity["semver"])):
+        raise ValueError(".berryver stamp drift")
+    rows = manifest.splitlines() if isinstance(manifest, str) else []
+    if len(rows) != 4 or any(not re.fullmatch(r"(true|false|sysinfo|seq) [0-9]+ ([0-9a-f]+ ){3}[0-9a-f]+", r) for r in rows):
+        raise ValueError("x86-exec.manifest shape drift")
+    if [r.split(" ")[0] for r in rows] != list(CHILDREN):
+        raise ValueError("x86-exec.manifest order drift")
 
 
 def uptime_lines(clocks) -> bytes:
@@ -160,6 +199,7 @@ def interact_exec_session(B, vm, out, qmp, identity):
     deadline = time.monotonic() + 150
     data, expected, tokens = b"", B["dialogue"]([]), []
     clocks = {"uptime": [], "sleep_wall_s": None}
+    captures: dict = {}
     pattern, sent_at = None, None
     # (command, exact reply | None, regex | None)：正则步的回复在到达时匹配并钉进期望。
     plan = [(b"uname", b"uname\n" + uname_line(identity) + PROMPT, None),
@@ -181,9 +221,19 @@ def interact_exec_session(B, vm, out, qmp, identity):
             (b"type nosuch", b"type nosuch\nnosuch not found\n" + PROMPT, None),
             (b"tr\t", TAB_TRUE + PROMPT, None),
             (b"sy\t", TAB_SYSINFO + sysinfo_body(identity) + PROMPT, None),
-            (b"uptime", None, UPTIME_RE),
+            (b"uptime", None, (UPTIME_RE, "uptime1")),
             (b"sleep 1", b"sleep 1\n" + PROMPT, None),
-            (b"uptime", None, UPTIME_RE)]
+            (b"uptime", None, (UPTIME_RE, "uptime2")),
+            (b"ls /", b"ls /\n.berryver\nbin\netc\n" + PROMPT, None),
+            (b"ls bin", b"ls bin\nbsh\nfalse\nseq\nsysinfo\ntrue\n" + PROMPT, None),
+            (b"cat .berryver", None, (BERRYVER_RE, "berryver")),
+            (b"cat etc/x\t", None, (MANIFEST_RE, "manifest")),
+            (b"cat nosuch", b"cat nosuch\n" + CAT_NOT_FOUND + PROMPT, None),
+            (b"echo $?", b"echo $?\n1\n" + PROMPT, None),
+            (b"pwd", b"pwd\n/\n" + PROMPT, None),
+            (b"cd /", b"cd /\n" + PROMPT, None),
+            (b"cd /tmp", b"cd /tmp\n" + CD_READ_ONLY + PROMPT, None),
+            (b"ls nosuch", b"ls nosuch\n" + LS_NOT_FOUND + PROMPT, None)]
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not select.select([vm.stdout], [], [], remaining)[0]:
@@ -206,18 +256,21 @@ def interact_exec_session(B, vm, out, qmp, identity):
             if not seen.endswith(PROMPT) or len(seen) <= len(expected):
                 continue
             reply = seen[len(expected):-len(PROMPT)]
-            found = re.fullmatch(pattern, reply)
+            found = re.fullmatch(pattern[0], reply)
             if not found:
-                raise RuntimeError(f"clock reply drift: {reply!r}")
-            clocks["uptime"].append(found.group(1).decode("ascii"))
+                raise RuntimeError(f"captured reply drift: {reply!r}")
+            captures[pattern[1]] = found.group(1).decode("ascii")
             expected, pattern = seen, None
         elif seen != expected:
             continue
         if expected.endswith(SESSION_TAIL + PROMPT):
             if select.select([vm.stdout], [], [], 0.25)[0] or vm.poll() is not None:
                 raise RuntimeError("unstable terminal receipt")
+            clocks["uptime"] = [captures["uptime1"], captures["uptime2"]]
+            archive = {"berryver": captures["berryver"], "manifest": captures["manifest"]}
             check_clocks(clocks)
-            return tokens, clocks
+            check_archive(archive, identity)
+            return tokens, {"clock": clocks, "archive": archive}
         B["require_halt"](qmp)
         if sent_at is not None:
             clocks["sleep_wall_s"] = round(time.monotonic() - sent_at, 2)
@@ -238,7 +291,8 @@ def interact_exec_session(B, vm, out, qmp, identity):
         if pattern is None:
             expected += reply
         else:
-            expected = seen + command + b"\n"
+            # Tab 补全步的回显是补全后的整行，由正则整体覆盖；其余正则步回显 = 键入。
+            expected = seen if command.endswith(b"\t") else seen + command + b"\n"
         if command == b"sleep 1":
             sent_at = time.monotonic()
         vm.stdin.write(command + b"\n")
@@ -272,7 +326,7 @@ def program_stubs(symbols, name):
 
 
 def check_exec_session_path(B, symbols, pcs):
-    """执行轨迹：首会话 = 父书挡 + 25 条命令（含 uptime/sleep 1/uptime）+ 8 个 spawn 窗（按运行序 sysinfo/true/false/
+    """执行轨迹：首会话 = 父书挡 + 35 条命令（含 uptime/sleep 1/uptime 与 10 条归档视图命令）+ 8 个 spawn 窗（按运行序 sysinfo/true/false/
     seq/seq/true/sysinfo 七活窗 + 一拒绝窗）：每活窗单一程序归属且本程序 `_start` 为首个
     子桩、四桩齐备、拒绝窗零子桩、子桩不逸出；exit 后新会话进入 interactive 并停在等待点。"""
     if not isinstance(pcs, list) or any(type(i) is not int for i in pcs):
@@ -284,7 +338,7 @@ def check_exec_session_path(B, symbols, pcs):
     parent = [pc for pc in first if pc != spawn and pc not in every and pc != wait]
     if (first[:2] != [entry, interactive] or first[-2:] != [line, leave]
             or [pc for pc in parent if pc != line] != [entry, interactive, leave]
-            or parent.count(line) != 25):
+            or parent.count(line) != 35):
         raise ValueError("parent bookends or command count drift")
     if not all(i and pcs[i - 1] == wait for i, pc in enumerate(first) if pc == line):
         raise ValueError("command without a keyboard wait")
@@ -408,8 +462,8 @@ def main(code: Path, variables: Path, image: Path, manifest: Path, plan: Path, o
     holder: list = []
 
     def drive(vm, out_, qmp, screen=None):
-        tokens, clocks = interact_exec_session(B, vm, out_, qmp, identity)
-        holder.append(clocks)
+        tokens, captured = interact_exec_session(B, vm, out_, qmp, identity)
+        holder.append(captured)
         return tokens
 
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -419,12 +473,12 @@ def main(code: Path, variables: Path, image: Path, manifest: Path, plan: Path, o
     if sha256_file(image) != before:
         raise ValueError("source disk changed")
     counts = check_exec_session_path(B, symbols, pcs)
-    clocks = holder[0]
-    if B["body"](B["read_record"](out / LOG)) != expected_dialogue(B, tokens, identity, clocks):
-        raise ValueError("clock transcript drift")
+    clocks, archive = holder[0]["clock"], holder[0]["archive"]
+    if B["body"](B["read_record"](out / LOG)) != expected_dialogue(B, tokens, identity, clocks, archive):
+        raise ValueError("clock/archive transcript drift")
     record = {
         "schema": SCHEMA, "commit": commit,
-        "clock": clocks,
+        "clock": clocks, "archive": archive,
         "product": doc["product"]["name"], "form": doc["product"]["form"], "arch": "x86_64",
         "board": doc["product"]["board"], "identity": identity,
         "image_size_mib": doc["storage"]["image_size_mib"],
@@ -471,9 +525,10 @@ def verify(out: Path, commit: str, image: Path | None = None) -> dict:
     if (not isinstance(tokens, list) or len(tokens) != CHALLENGES
             or any(not re.fullmatch(r"[0-9a-f]{8}", t) for t in tokens) or len(set(tokens)) != len(tokens)):
         raise ValueError("bad challenge tokens")
-    clocks = r.get("clock")
+    clocks, archive = r.get("clock"), r.get("archive")
     check_clocks(clocks)
-    if B["body"](log) != expected_dialogue(B, tokens, identity, clocks):
+    check_archive(archive, identity)
+    if B["body"](log) != expected_dialogue(B, tokens, identity, clocks, archive):
         raise ValueError("serial dialogue drift")
     if image is not None:
         if sha256_file(image) != r["image"]:
@@ -484,7 +539,7 @@ def verify(out: Path, commit: str, image: Path | None = None) -> dict:
         if children != {"bsh": r["bsh"], **r["children"]} or semver != identity["semver"]:
             raise ValueError("archive children or .berryver drift")
     return dict(schema=SCHEMA, commit=commit, image=r["image"][:12], tokens=tokens,
-                identity=identity, clock=clocks, image_bound=image is not None)
+                identity=identity, clock=clocks, archive=archive, image_bound=image is not None)
 
 
 if __name__ == "__main__":
