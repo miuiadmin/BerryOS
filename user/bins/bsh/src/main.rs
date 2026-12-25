@@ -5924,6 +5924,18 @@ fn source_output(
         writeln!(out, "usage: source <file>").unwrap();
         return 2;
     }
+    if fs_h() == 0 && ramfs_view() {
+        // x86 RAM 文件档：脚本来自内核 RAM 暂存面（`echo '…' > /s` 逐行编排、
+        // `source /s` 同进程逐行执行——AI/测试在会话内自造脚本的面）。
+        let data = match bsh::x86ramfs::read(name) {
+            Ok(d) => d,
+            Err(e) => {
+                writeln!(out, "bsh: source: {}: {}", name, e.text()).unwrap();
+                return 1;
+            }
+        };
+        return source_lines(&data, name, vars, status, out, hist);
+    }
     if fs_h() == 0 {
         writeln!(out, "bsh: source: {}: fs not available", name).unwrap();
         return 1;
@@ -5935,6 +5947,21 @@ fn source_output(
             return errno_code(e);
         }
     };
+    source_lines(&data, name, vars, status, out, hist)
+}
+
+/// `source`/`.` 的逐行执行体（fs 档与 x86 RAM 档共用）：深度帽、零命令返 0、
+/// 逐行 run_line（剥 CRLF、跳空行）。
+#[allow(clippy::too_many_arguments)]
+fn source_lines(
+    data: &[u8],
+    name: &str,
+    vars: &mut Vec<(String, String)>,
+    status: &mut i32,
+    out: &mut std::io::Stdout,
+    hist: &[Vec<u8>],
+) -> i32 {
+    let _ = name;
     if *source_depth() >= SOURCE_DEPTH_MAX {
         writeln!(out, "bsh: source: too deep (max {})", SOURCE_DEPTH_MAX).unwrap();
         return 1;

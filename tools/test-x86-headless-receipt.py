@@ -56,7 +56,7 @@ ARCHIVE = {"berryver": "0123abcd-dirty|level 1|v0.2.1-beta.15",
            "wc 351064 2812eb0 2812f48 2812f51 2812f5c\n"}
 
 
-def trace(sym, *, live_order=None, child_in_rejected=False, run_line=50, new_session=True,
+def trace(sym, *, live_order=None, child_in_rejected=False, run_line=57, new_session=True,
           pipe_gaps=True, drains=True, profile=True):
     """Parent landmarks for the 46 dialogue commands. Every spawn is a capturing
     spawn (the product shell has no direct stub): live windows open at #3
@@ -87,7 +87,8 @@ def trace(sym, *, live_order=None, child_in_rejected=False, run_line=50, new_ses
     pcs += [wait, line, capture, *stubs("true"), read]
     # ... sy<TAB> (#19), builtins #20-32 (clock; archive view with ramfs_list/read transfers) ...
     pcs += [wait, line, capture, *stubs("sysinfo"), read]
-    for k in range(run_line - 37):
+    # 13 builtins in the canonical dialogue; the command-drift probe shortens only this run.
+    for k in range(13 - (57 - run_line)):
         pcs += [wait, line, ram_list, ram_read] if k == 3 else [wait, line]
     # ... pipes #33-35 ...
     for first, second in zip(S["RUN_ORDER"][7:13:2], S["RUN_ORDER"][8:13:2]):
@@ -108,6 +109,12 @@ def trace(sym, *, live_order=None, child_in_rejected=False, run_line=50, new_ses
     pcs += [wait, line]
     pcs += [wait, line]
     pcs += [wait, line, ram_list]
+    # ... in-session scripts #47-50: echo '…' > /s; source /s (pipe inside);
+    # echo '…' >> /s; source /s (pipe + echo inside) ...
+    pcs += [wait, line, ram_write]
+    pcs += [wait, line, ram_read, line, capture, *stubs("seq"), read, load, capture, *stubs("wc"), read, read]
+    pcs += [wait, line, ram_read, ram_read, ram_write]
+    pcs += [wait, line, ram_read, line, capture, *stubs("seq"), read, load, capture, *stubs("wc"), read, read, line]
     for _ in range(2):
         pcs += [wait, line]
     pcs += [wait, line, leave]
@@ -178,11 +185,12 @@ class ReceiptTest(unittest.TestCase):
     def test_exec_session_trace_validator(self):
         sym = symbols()
         ok = S["check_exec_session_path"](B, sym, trace(sym))
-        self.assertEqual(ok["run_line"], 50)
-        self.assertEqual(ok["spawn_windows"], 16)
+        self.assertEqual(ok["run_line"], 57)
+        self.assertEqual(ok["spawn_windows"], 20)
         self.assertEqual(ok["windows"], [["sysinfo", 5], ["true", 5], ["false", 5], ["seq", 5], ["seq", 5],
                                          ["true", 5], ["sysinfo", 5], ["seq", 5], ["wc", 5], ["sysinfo", 5],
-                                         ["wc", 5], ["seq", 5], ["wc", 5], ["seq", 5], ["seq", 5]])
+                                         ["wc", 5], ["seq", 5], ["wc", 5], ["seq", 5], ["seq", 5], ["seq", 5],
+                                         ["wc", 5], ["seq", 5], ["wc", 5]])
         # A pipe whose second stage runs before the first was drained and fed
         # is not a pipe: the transfer stubs are part of the contract.
         with self.assertRaises(ValueError):
@@ -200,7 +208,7 @@ class ReceiptTest(unittest.TestCase):
             "start not first": trace(sym, live_order=[sym["sysinfo___berry_x86_channel_recv"], sym["sysinfo__start"],
                                                        sym["sysinfo___berry_x86_channel_send"], sym["sysinfo___berry_x86_process_exit"]]),
             "child in rejected window": trace(sym, child_in_rejected=True),
-            "command drift": trace(sym, run_line=49),
+            "command drift": trace(sym, run_line=56),
             "profile line after a wait": trace(sym, profile=False),
             "undrained window": trace(sym, drains=False),
             "no new session": trace(sym, new_session=False),
@@ -239,6 +247,10 @@ class ReceiptTest(unittest.TestCase):
                       b"manifest commands: true false sysinfo seq wc \xc2\xb7 pipes \xc2\xb7 RAM files (reboot-volatile)\nbsh> uname\n", text)
         self.assertIn(b"bsh> echo $SHELL\n/bin/bsh\nbsh> echo $FORM\nserver-headless\nbsh> ls etc\nmotd\nprofile.bsh\n"
                       b"x86-exec.manifest\nbsh> ", text)
+        # In-session scripts: a 24-byte line typed in one write (serial ring), echo-composed into
+        # /s and run twice with source (pipe inside; then pipe + echo after >>).
+        self.assertIn(b"bsh> echo 'seq 2 4 | wc -l' > /s\nbsh> source /s\n3\nbsh> echo 'echo E2E-OK' >> /s\n"
+                      b"bsh> source /s\n3\nE2E-OK\nbsh> ", text)
         self.assertIn(b"bsh> seq 2 4 | wc -l\n3\nbsh> sysinfo | wc -l\n4\nbsh> seq 9 | wc -l\n9\nbsh> ", text)
         # RAM files: written by a captured command, read back, appended, listed, removed.
         self.assertIn(b"bsh> seq 1 3 > /n\nbsh> cat /n\n1\n2\n3\nbsh> seq 9 >> /n\nbsh> cat /n\n1\n2\n3\n1\n", text)
@@ -283,7 +295,7 @@ class ReceiptTest(unittest.TestCase):
     def test_expected_dialogue_matches_fixture_log(self):
         r = json.loads((self.ev / "receipt.json").read_text(encoding="utf-8"))
         self.assertEqual(hashlib.sha256(LOG).hexdigest(), r["log"])
-        self.assertEqual(r["schema"], "berry.x86-headless-product.v10")
+        self.assertEqual(r["schema"], "berry.x86-headless-product.v11")
         self.assertEqual(B["body"](LOG), S["expected_dialogue"](B, r["tokens"], r["identity"], r["clock"], r["archive"]))
         S["check_clocks"](r["clock"])
         S["check_archive"](r["archive"], r["identity"])
