@@ -1114,14 +1114,40 @@ pub(super) unsafe fn ramfs(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> O
         return Some(required as isize);
     }
     // Shared name lookup for READ/WRITE/REMOVE: a validated ≤ 32-byte flat name.
-    let name_ok = |len: usize, ptr: usize, want: &mut [u8; RAMFS_NAME_MAX]| -> bool {
+    // Path grammar: 1..=32 bytes of `/`-separated segments (each non-empty, not
+    // `.`/`..`, bytes ≥ 0x20 and not DEL), no leading slash; a single trailing
+    // slash marks a directory entry (data-less). `Some(is_dir)` or `None`.
+    let name_ok = |len: usize, ptr: usize, want: &mut [u8; RAMFS_NAME_MAX]| -> Option<bool> {
         if len == 0 || len > RAMFS_NAME_MAX || !bsh_channel::readable(ptr, len, BASE, END, leaf) {
-            return false;
+            return None;
         }
         unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, want.as_mut_ptr(), len) };
         let name = &want[..len];
-        name.iter().all(|&b| b >= 0x20 && b != 0x7f && b != b'/')
-            && name != b"." && name != b".."
+        let is_dir = name.ends_with(b"/");
+        let body = name.strip_suffix(b"/").unwrap_or(name);
+        if body.is_empty() || body.ends_with(b"/") {
+            return None;
+        }
+        body.split(|&b| b == b'/').all(|seg| {
+            !seg.is_empty() && seg != b"." && seg != b".." && seg.iter().all(|&b| b >= 0x20 && b != 0x7f)
+        })
+        .then_some(is_dir)
+    };
+    // Every directory prefix of `name` (`a/`, `a/b/` for `a/b/c`) must exist as
+    // a directory entry; single-segment names need nothing.
+    let parents_exist = |entries: &[RamEntry], name: &[u8]| -> bool {
+        let mut at = 0usize;
+        while let Some(slash) = name[at..].iter().position(|&b| b == b'/') {
+            at += slash + 1;
+            let prefix = &name[..at];
+            if prefix.len() == name.len() {
+                break; // the trailing slash of a directory entry is not a parent
+            }
+            if !entries.iter().any(|e| e.name_len != 0 && e.name() == prefix) {
+                return false;
+            }
+        }
+        true
     };
     if nr == u64::from(read_word) && rip == read as u64 + 10 {
         let [name_len, offset, dst, cap] = tail;
@@ -1129,8 +1155,10 @@ pub(super) unsafe fn ramfs(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> O
         if cap > 256 {
             return Some(-22);
         }
-        if !name_ok(name_len, arg, &mut want) {
-            return Some(-14);
+        match name_ok(name_len, arg, &mut want) {
+            None => return Some(-14),
+            Some(true) => return Some(-22), // EISDIR
+            Some(false) => {}
         }
         let Some(entry) = entries.iter().find(|e| e.name_len != 0 && e.name() == &want[..name_len]) else {
             return Some(-2); // ENOENT
@@ -1152,17 +1180,53 @@ pub(super) unsafe fn ramfs(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> O
     if nr == u64::from(write_word) && rip == write as u64 + 10 {
         let [name_len, src, len, append] = tail;
         let mut want = [0u8; RAMFS_NAME_MAX];
-        if len > RAMFS_FILE_MAX || !name_ok(name_len, arg, &mut want) {
+        let is_dir = match name_ok(name_len, arg, &mut want) {
+            None => return Some(-22),
+            Some(is_dir) => is_dir,
+        };
+        let name = &want[..name_len];
+        if len > RAMFS_FILE_MAX || (is_dir && (len != 0 || append != 0)) {
             return Some(-22);
         }
-        let name = &want[..name_len];
         let archive_count = ARCHIVE_COUNT.load(Ordering::Acquire);
         let table: &'static [ArchiveEntry; ARCHIVE_CAP] = unsafe { &*core::ptr::addr_of!(ARCHIVE_ENTRIES) };
         let archive: &[ArchiveEntry] = &table[..archive_count.min(ARCHIVE_CAP)];
-        if archive.iter().any(|e| e.name() == name) {
-            return Some(-17); // EEXIST: archive entries are read-only
+        // Archive entries are read-only: neither a file nor a directory may
+        // take their name (a directory name shadows every entry below it).
+        let shadows_archive = |name: &[u8]| {
+            archive.iter().any(|e| {
+                let a = e.name();
+                if name.ends_with(b"/") {
+                    a.starts_with(name)
+                } else {
+                    a == name || (a.len() > name.len() && a.starts_with(name) && a[name.len()] == b'/')
+                }
+            })
+        };
+        if shadows_archive(name) {
+            return Some(-17); // EEXIST
+        }
+        if !parents_exist(entries, name) {
+            return Some(-2); // ENOENT: a parent directory does not exist
         }
         let existing = entries.iter().position(|e| e.name_len != 0 && e.name() == name);
+        if is_dir && existing.is_some() {
+            return Some(-17); // EEXIST: mkdir over an existing directory
+        }
+        // A file and a directory of the same name cannot coexist.
+        if existing.is_none() {
+            let mut sibling = [0u8; RAMFS_NAME_MAX];
+            let sibling = if is_dir {
+                &name[..name.len() - 1]
+            } else {
+                sibling[..name.len()].copy_from_slice(name);
+                sibling[name.len()] = b'/';
+                &sibling[..name.len() + 1]
+            };
+            if entries.iter().any(|e| e.name_len != 0 && e.name() == sibling) {
+                return Some(-17);
+            }
+        }
         let old_len = match existing {
             Some(i) if append != 0 => entries[i].len,
             Some(_) => 0,
@@ -1215,12 +1279,32 @@ pub(super) unsafe fn ramfs(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> O
     }
     if nr == u64::from(remove_word) && rip == remove as u64 + 7 {
         let mut want = [0u8; RAMFS_NAME_MAX];
-        if !name_ok(tail[0], arg, &mut want) {
-            return Some(-14);
+        let is_dir = match name_ok(tail[0], arg, &mut want) {
+            None => return Some(-14),
+            Some(is_dir) => is_dir,
+        };
+        let mut name = &want[..tail[0]];
+        // A file name that is not a file may name a directory entry (`d` → `d/`).
+        if !is_dir {
+            let mut dir = [0u8; RAMFS_NAME_MAX];
+            dir[..name.len()].copy_from_slice(name);
+            dir[name.len()] = b'/';
+            let dir = &dir[..name.len() + 1];
+            let found = entries.iter().any(|e| e.name_len != 0 && e.name() == name);
+            if !found && entries.iter().any(|e| e.name_len != 0 && e.name() == dir) {
+                want[..dir.len()].copy_from_slice(dir);
+                name = &want[..dir.len()];
+            }
         }
-        let Some(i) = entries.iter().position(|e| e.name_len != 0 && e.name() == &want[..tail[0]]) else {
+        let Some(i) = entries.iter().position(|e| e.name_len != 0 && e.name() == name) else {
             return Some(-2); // ENOENT
         };
+        if name.ends_with(b"/") && entries.iter().any(|e| {
+            let n = e.name();
+            e.name_len != 0 && n != name && n.starts_with(name)
+        }) {
+            return Some(-39); // ENOTEMPTY
+        }
         let table: &mut [RamEntry; RAMFS_CAP] = unsafe { &mut *core::ptr::addr_of_mut!(RAMFS_ENTRIES) };
         table[i] = RamEntry::EMPTY;
         if table.iter().all(|e| e.name_len == 0) {

@@ -82,11 +82,17 @@ A 段输出不出控制台），shell 以 `PROCESS_CAPTURE_READ`（≤256B 分�
 内核缓冲、由 shell 打印——`seq 1 3 > f` 与 `seq 1 3` 走同一条路。
 
 **x86 产品盘的 RAM 文件（2026-12-25，内核 `bsh-ramfs`）**：无 fs 句柄时 `>`/`>>`/`cat`/`rm`/`ls`
-落到内核的扁平 RAM 暂存面（`RAMFS_WRITE = TAG|0x5D` 整件 ≤64KiB 替换/追加、`RAMFS_READ = TAG|0x5C`
-≤256B 分片、`RAMFS_LIST = TAG|0x5B`、`RAMFS_REMOVE = TAG|0x5E`）：条目 ≤32、名 ≤32B 无 `/`（根下
-单段）、池 512KiB 凸分配不压缩（表空即回收）；名遮蔽归档条目拒写（`read-only archive`），`cat`
-RAM 先于归档，`ls` 归档名 + RAM 名合并去重排序，`mkdir` 拒（目录由归档路径推导）。**关机即失**，
-与 fsmgr 的 RAM 树 + FAT 不是一回事：这是 x86 无 fs 服务档的暂存面，不是持久文件系统。
+落到内核的 RAM 暂存面（`RAMFS_WRITE = TAG|0x5D` 整件 ≤64KiB 替换/追加、`RAMFS_READ = TAG|0x5C`
+≤256B 分片、`RAMFS_LIST = TAG|0x5B`、`RAMFS_REMOVE = TAG|0x5E`）：条目 ≤32、路径 ≤32B（`/` 分段，段非空、
+非 `.`/`..`；**尾斜杠条目 = 目录**，无数据）、池 512KiB 凸分配不压缩（表空即回收）；名遮蔽归档条目拒写
+（`read-only archive`，目录名遮蔽归档前缀同拒），`cat` RAM 先于归档，`ls` 归档名 + RAM 子项合并去重排序。
+**目录语义（2026-12-25，POSIX 形）**：`mkdir d` = 写 `d/` 条目（父目录须存在，缺席 → `not found`；已存在 →
+`read-only archive`/EEXIST）；`> d/f` 父目录须存在；`rm d` = 删目录条目，非空 → `directory not empty`
+（ENOTEMPTY），bsh 的 `rm` 兼删空目录（无单独 `rmdir`）；`cd` 进 RAM 目录或归档目录（存在 = RAM 目录条目
+或归档条目前缀，否则 `not found`），cwd 由 bsh 自管（`x86ramfs::cwd/set_cwd`——libc 在此无 fs 可 chdir），
+`pwd` 打印之，相对路径（`ls`/`cat`/`>`/`>>`/`rm`/`mkdir`/`source`）一律按 cwd 解析（`x86ramfs::resolve`
+折叠 `.`/`..`，根下 `..` 留根）。**关机即失**，与 fsmgr 的 RAM 树 + FAT 不是一回事：这是 x86 无 fs
+服务档的暂存面，不是持久文件系统。
 
 **x86 产品盘启动档（2026-12-25，方向 5 无头 e2e 原语）**：归档内两条只读条目 `etc/motd`（横幅，提示符前
 原样打印）与 `etc/profile.bsh`（启动档，每会话恰执行一次，与提示符同一行文法——`bsh <file>` 同款逐行）。
