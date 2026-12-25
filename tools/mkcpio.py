@@ -798,6 +798,11 @@ def main() -> int:
     while i < len(args):
         if args[i] == "--selftest-split":
             return selftest_split()
+        if args[i] == "--print-semver":
+            # 与 .berryver 同源的 semver（根 Cargo.toml [workspace.package].version）：
+            # 产品配方据此以 BERRYOS_VERSION 烘焙客机身份，冒烟再以真实启动对账。
+            print(_berryver_sources()[1])
+            return 0
         if args[i] == "--manifest":
             # V13：条目映射数据文件（tools/rootfs-manifest.toml——加载/
             # 拒面见 load_manifest 头注；与位置参数可混用，撞名拒）。

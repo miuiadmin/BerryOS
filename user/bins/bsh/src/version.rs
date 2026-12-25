@@ -1,9 +1,18 @@
 //! Compare shell uname output with the system version stamped into the booted archive.
 
+/// utsname.machine of the libc shim this shell links (twin of
+/// `berry_libc::sys::UNAME_MACHINE_STR`; the host test build does not link the
+/// shim, so both derive from the same `target_arch` fact). uname identity must
+/// follow the guest, never a hard-coded architecture.
+const UNAME_MACHINE: &str = if cfg!(target_arch = "x86_64") { "x86_64" } else { "aarch64" };
+
 /// Archive stamp: `IDENT|level N|vVERSION`; shell output has one trailing LF.
 pub fn uname_matches_archive(line: &[u8], stamp: &[u8]) -> bool {
+    let machine = UNAME_MACHINE.as_bytes();
     let Some(release) = line
-        .strip_prefix(b"BerryOS aarch64 ")
+        .strip_prefix(b"BerryOS ")
+        .and_then(|s| s.strip_prefix(machine))
+        .and_then(|s| s.strip_prefix(b" "))
         .and_then(|s| s.strip_suffix(b"\n"))
     else {
         return false;
@@ -34,35 +43,44 @@ pub fn uname_matches_archive(line: &[u8], stamp: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    /// The expected uname line for this build's target machine.
+    fn line(version: &str) -> Vec<u8> {
+        format!("BerryOS {UNAME_MACHINE} {version}\n").into_bytes()
+    }
+
     #[test]
     fn stable_and_beta_must_match_exactly() {
         let stable = b"abc123|level 1|v0.2.0";
         let beta = b"abc123|level 1|v0.2.1-beta.2";
-        assert!(uname_matches_archive(b"BerryOS aarch64 0.2.0\n", stable));
-        assert!(uname_matches_archive(
-            b"BerryOS aarch64 0.2.1-beta.2\n",
-            beta
-        ));
+        assert!(uname_matches_archive(&line("0.2.0"), stable));
+        assert!(uname_matches_archive(&line("0.2.1-beta.2"), beta));
+        assert!(!uname_matches_archive(&line("0.2.1-beta.1"), beta));
+        assert!(!uname_matches_archive(&line("0.2.1"), beta));
+    }
+
+    #[test]
+    fn the_other_architecture_is_not_this_guest() {
+        let stable = b"abc123|level 1|v0.2.0";
+        let other = if cfg!(target_arch = "x86_64") { "aarch64" } else { "x86_64" };
         assert!(!uname_matches_archive(
-            b"BerryOS aarch64 0.2.1-beta.1\n",
-            beta
+            format!("BerryOS {other} 0.2.0\n").as_bytes(),
+            stable
         ));
-        assert!(!uname_matches_archive(b"BerryOS aarch64 0.2.1\n", beta));
     }
 
     #[test]
     fn malformed_records_are_not_equal() {
-        let line = b"BerryOS aarch64 0.2.0\n";
+        let line = line("0.2.0");
         for stamp in [
             &b"abc123|v0.2.0"[..],
             b"abc123|level 1|v0.2.0\n",
             b"abc123|level x|v0.2.0",
             b"abc123|level 1|v0.2.0|extra",
         ] {
-            assert!(!uname_matches_archive(line, stamp));
+            assert!(!uname_matches_archive(&line, stamp));
         }
         assert!(!uname_matches_archive(
-            b"BerryOS aarch64 0.2.0\n\n",
+            &[line.as_slice(), b"\n"].concat(),
             b"abc123|level 1|v0.2.0"
         ));
     }
