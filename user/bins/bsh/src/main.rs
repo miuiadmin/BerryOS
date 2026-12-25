@@ -4954,8 +4954,14 @@ fn run_output(
     // 真码。ARM64 真进程路径不变。
     #[cfg(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl"))]
     {
-        let _ = (args, env);
-        let code = berry_sys::x86_guest_spawn(name.as_bytes());
+        // env：x86 清单命令无环境消息（内核只回放 argv blob）。
+        let _ = env;
+        // argv blob 与 ARM64 同律（berry-argv 单源：192B、整参或零参截断）；
+        // 内核按 argv0 查清单窗表、以实长回放给子进程 bootstrap receive。
+        let mut blob = [0u8; berry_argv::ARGV_BLOB_SZ];
+        let wide: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
+        let plen = berry_argv::argv_blob(&mut blob, name.as_bytes(), &wide);
+        let code = berry_sys::x86_guest_spawn(&blob[..plen]);
         return if (0..=255).contains(&code) {
             (Vec::new(), code)
         } else {

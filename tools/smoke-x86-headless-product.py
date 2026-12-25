@@ -3,12 +3,14 @@
 
 证据腿定位（2026-12-24/25，方向 12）：`just image-product x86-headless` 产出的 GPT/FAT32 raw
 产品盘（/EFI/BOOT/BOOTX64.EFI + /KERNEL.ELF + /ROOTFS.CPI，ROOTFS.CPI = .berryver + bin/bsh
-+ 清单命令 bin/true|false|sysinfo（user/bins/xcoreutils）+ etc/x86-exec.manifest）在 QEMU/OVMF（q35/TCG/256M，pflash 临时 VARS 副本，
++ 清单命令 bin/true|false|sysinfo|seq（user/bins/xcoreutils）+ etc/x86-exec.manifest）在 QEMU/OVMF（q35/TCG/256M，pflash 临时 VARS 副本，
 raw snapshot，USB 盘，-vga none，串口 stdio）冷启动一次：
 
   READY 对话 → `uname`（内建：`BerryOS x86_64 <semver>`，须与盘内 .berryver 同源）→
   `sysinfo`（清单命令，第二用户窗：os/machine/board/form 四行，身份编译期烘焙）→
-  `true`/`false`（清单命令，`$?` 0/1）→ `run nosuch`（未知名拒绝，127）→ 两条随机挑战
+  `true`/`false`（清单命令，`$?` 0/1）→ `seq 2 4`（首个带参命令：argv 经 berry-argv
+  blob → 内核回放 → crt0，逐行 2..4）→ `seq 9 x`（usage，1）→ `run nosuch`（未知名
+  拒绝，127）→ 两条随机挑战
   echo 回显 → `exit 7` → 新会话再出 `bsh> `（内核 bsh-session：exit 回到新 Shell，不杀
   控制台），外加 -d exec 执行轨迹钉板（复用 tools/smoke-bsh-input.py 的
   boot/require_halt/dialogue/body/check_path；三个命令窗按程序各自四桩归属、互不串窗）。
@@ -19,7 +21,7 @@ VMware/VirtualBox 前台或实机。
 
 用法：
   python3 tools/smoke-x86-headless-product.py OVMF_CODE OVMF_VARS IMG MANIFEST PLAN OUT_DIR \\
-      BSH_ELF KERNEL_ELF EFI BSH_MAP TRUE_MAP FALSE_MAP SYSINFO_MAP     # OUT_DIR 须为新目录
+      BSH_ELF KERNEL_ELF EFI BSH_MAP TRUE_MAP FALSE_MAP SYSINFO_MAP SEQ_MAP  # OUT_DIR 须为新目录
   python3 tools/smoke-x86-headless-product.py --verify OUT_DIR COMMIT [--image IMG]
       离线复核回执（给出 --image 时另核盘 sha 与盘内 ROOTFS.CPI 子 ELF 摘要）
 退出：0 过；1 盘不符/启动失败/回执不符；2 用法错。
@@ -45,19 +47,20 @@ if str(TOOLS) not in sys.path:
 from imgledger import LedgerError, X86_BOOT_ENTRIES, fat_files, image_mismatches  # noqa: E402
 from mkapp import _cpio_entries_typed  # noqa: E402
 
-SCHEMA = "berry.x86-headless-product.v3"
+SCHEMA = "berry.x86-headless-product.v4"
 LOG, RECORD = "console.log", "receipt.json"
 TOPOLOGY = ("qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage "
             "snapshot=on -vga none -serial stdio -nic none -no-reboot -d exec")
 NOT_PROVEN = ("core_complete", "general_elf_loader", "persistence", "network", "vmware_window",
               "virtualbox_window", "real_hardware", "ab_slots", "release_edition")
-CHILDREN = ("true", "false", "sysinfo")
+CHILDREN = ("true", "false", "sysinfo", "seq")
 CHILD_SYMBOLS = ("_start", "__berry_x86_channel_recv", "__berry_x86_channel_send",
                  "__berry_x86_process_exit")
-# 对话顺序即窗序：sysinfo 先于 true 先于 false（清单序另为 true/false/sysinfo，
-# 与运行序不同——证明窗按清单下标而非运行先后归属）。
-RUN_ORDER = ("sysinfo", "true", "false")
+# 对话顺序即窗序（清单序另为 true/false/sysinfo/seq，与运行序不同——证明窗按
+# 清单下标而非运行先后归属）；seq 跑两次：带参 2 4 → 逐行 2..4，坏参 → usage/1。
+RUN_ORDER = ("sysinfo", "true", "false", "seq", "seq")
 NOT_FOUND = b"bsh: run: nosuch: not found\n"
+SEQ_USAGE = b"seq: usage: seq [FIRST] LAST\n"
 SESSION_TAIL = (b"X86 bsh output EOF\nX86 bsh CRT argv + TLS ok, user mappings revoked\n"
                 b"X86 bsh exit=7\nX86 bsh session closed\nX86 bsh pages ready\n")
 PROMPT = b"bsh> "
@@ -99,6 +102,11 @@ def expected_dialogue(B, tokens, identity):
     out += b"echo $?\n0\n" + PROMPT
     out += b"false\n" + PROMPT
     out += b"echo $?\n1\n" + PROMPT
+    # argv 通过：seq 2 4 逐行 2..4（参数经 berry-argv blob → 内核回放 → crt0）。
+    out += b"seq 2 4\n2\n3\n4\n" + PROMPT
+    out += b"echo $?\n0\n" + PROMPT
+    out += b"seq 9 x\n" + SEQ_USAGE + PROMPT
+    out += b"echo $?\n1\n" + PROMPT
     out += b"run nosuch\n" + NOT_FOUND + PROMPT
     out += b"echo $?\n127\n" + PROMPT
     for token in tokens:
@@ -120,6 +128,10 @@ def interact_exec_session(B, vm, out, qmp, identity):
             (b"true", b"true\n" + PROMPT),
             (b"echo $?", b"echo $?\n0\n" + PROMPT),
             (b"false", b"false\n" + PROMPT),
+            (b"echo $?", b"echo $?\n1\n" + PROMPT),
+            (b"seq 2 4", b"seq 2 4\n2\n3\n4\n" + PROMPT),
+            (b"echo $?", b"echo $?\n0\n" + PROMPT),
+            (b"seq 9 x", b"seq 9 x\n" + SEQ_USAGE + PROMPT),
             (b"echo $?", b"echo $?\n1\n" + PROMPT),
             (b"run nosuch", b"run nosuch\n" + NOT_FOUND + PROMPT),
             (b"echo $?", b"echo $?\n127\n" + PROMPT)]
@@ -187,10 +199,9 @@ def program_stubs(symbols, name):
 
 
 def check_exec_session_path(B, symbols, pcs):
-    """执行轨迹：首会话 = 父书挡 + 13 条命令 + 4 个 spawn 窗（按运行序 sysinfo/true/false
-    三活窗 + 一拒绝窗）：每活窗只含本程序四桩中的若干且本程序 `_start` 为首个子桩、
-    sysinfo 窗四桩齐备（有输出）、拒绝窗零子桩、子桩不逸出；exit 后新会话进入
-    interactive 并停在等待点。"""
+    """执行轨迹：首会话 = 父书挡 + 17 条命令 + 6 个 spawn 窗（按运行序 sysinfo/true/false/
+    seq/seq 五活窗 + 一拒绝窗）：每活窗单一程序归属且本程序 `_start` 为首个子桩、有输出
+    的窗四桩齐备、拒绝窗零子桩、子桩不逸出；exit 后新会话进入 interactive 并停在等待点。"""
     if not isinstance(pcs, list) or any(type(i) is not int for i in pcs):
         raise ValueError("invalid execution trace")
     entry, interactive, _, line, wait, leave = (symbols[k] for k in B["SYMBOLS"])
@@ -200,7 +211,7 @@ def check_exec_session_path(B, symbols, pcs):
     parent = [pc for pc in first if pc != spawn and pc not in every and pc != wait]
     if (first[:2] != [entry, interactive] or first[-2:] != [line, leave]
             or [pc for pc in parent if pc != line] != [entry, interactive, leave]
-            or parent.count(line) != 13):
+            or parent.count(line) != 17):
         raise ValueError("parent bookends or command count drift")
     if not all(i and pcs[i - 1] == wait for i, pc in enumerate(first) if pc == line):
         raise ValueError("command without a keyboard wait")
@@ -222,7 +233,7 @@ def check_exec_session_path(B, symbols, pcs):
         (live if owners else rejected).append((owners, window))
     if len(live) != len(RUN_ORDER) or len(rejected) != 1 or rejected[0][1] != [spawn]:
         raise ValueError(f"live windows {len(live)} / rejected {len(rejected)} drift")
-    counts = {}
+    counts: list = []
     for (owners, window), name in zip(live, RUN_ORDER):
         stubs = program_stubs(symbols, name)
         # 每活窗：单一程序归属；本程序 _start 为首个子桩；sysinfo 有输出故四桩齐备，
@@ -231,10 +242,12 @@ def check_exec_session_path(B, symbols, pcs):
                 or any(pc != spawn and pc not in stubs for pc in window)):
             raise ValueError(f"{name}: window ownership drift ({sorted(owners)})")
         seen = {n for n in CHILD_SYMBOLS if symbols[f"{name}_{n}"] in window}
-        need = {"_start", "__berry_x86_process_exit"} | (set(CHILD_SYMBOLS) if name == "sysinfo" else set())
+        # Every dialogue program writes (sysinfo/seq lines, true/false's empty
+        # console write still runs the stubs), so the live window carries all four.
+        need = set(CHILD_SYMBOLS) if name != "rejected" else set()
         if not need <= seen:
             raise ValueError(f"{name}: stubs missing {sorted(need - seen)}")
-        counts[name] = len(window)
+        counts.append([name, len(window)])
     if any(pc in every for pc in rejected[0][1]):
         raise ValueError("child symbols in a rejected window")
     outside = [pc for pc in first if pc in every and all(pc not in w for _, w in live)]
@@ -300,8 +313,8 @@ def archive_children(image: Path, maps: dict[str, Path] | None) -> tuple[dict, s
 
 def main(code: Path, variables: Path, image: Path, manifest: Path, plan: Path, out: Path,
          bsh: Path, kernel: Path, efi: Path, bsh_map: Path, *child_maps: Path):
-    if len(child_maps) != 3 or out.exists() or out.is_symlink():
-        raise ValueError("须给三份命令映射且 OUT_DIR 须为新目录")
+    if len(child_maps) != len(CHILDREN) or out.exists() or out.is_symlink():
+        raise ValueError(f"须给 {len(CHILDREN)} 份命令映射且 OUT_DIR 须为新目录")
     doc = static_checks(image, manifest, plan)
     V = runpy.run_path(str(TOOLS / "verify-product-image.py"))
     ledger = V["parse_manifest"](manifest.read_text(encoding="utf-8"))
@@ -399,11 +412,11 @@ if __name__ == "__main__":
             if len(argv) != 3:
                 raise Usage("usage: --verify OUT_DIR COMMIT [--image IMG]")
             result = verify(Path(argv[1]), argv[2], image)
-        elif len(sys.argv) == 14:
+        elif len(sys.argv) == 11 + len(CHILDREN):
             result = main(*map(Path, sys.argv[1:]))
         else:
             raise Usage("用法：smoke-x86-headless-product.py OVMF_CODE OVMF_VARS IMG MANIFEST PLAN OUT_DIR "
-                        "BSH_ELF KERNEL_ELF EFI BSH_MAP TRUE_MAP FALSE_MAP SYSINFO_MAP")
+                        "BSH_ELF KERNEL_ELF EFI BSH_MAP TRUE_MAP FALSE_MAP SYSINFO_MAP SEQ_MAP")
     except Usage as exc:
         print(f"smoke-x86-headless-product: {exc}", file=sys.stderr)
         sys.exit(2)

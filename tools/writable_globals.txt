@@ -51,6 +51,7 @@ arch/x86_64/src/bsh_start.rs::SAVED_R15	arch
 arch/x86_64/src/bsh_start.rs::SAVED_RBP	arch
 arch/x86_64/src/bsh_start.rs::SAVED_RBX	arch
 arch/x86_64/src/bsh_start.rs::SAVED_RUN_RSP	arch
+arch/x86_64/src/bsh_start.rs::SPAWN_BLOB	arch
 arch/x86_64/src/bsh_start.rs::bsh_pt	arch
 arch/x86_64/src/bsh_start.rs::child_pt	arch
 arch/x86_64/src/bsh_start.rs::sys_user_rsp	arch
