@@ -124,7 +124,7 @@ rustup component add llvm-tools-preview
 bash tools/check-bsh-x86.sh
 ```
 
-**原 `bsh` 无输入实靴门（非发行）**：`bash tools/check-bsh-x86.sh --boot CODE.fd VARS.fd LOG_DIR` 将同一份已审计的退出实验 ELF 打进临时 EFI raw 盘。仅配对实验构建使用 `[2,8) MiB` 专属后备，根归档单独保留；内核逐字节核对 `bin/bsh` 与编译时固定副本。只开放 LOAD 页、32 页向下生长的栈和独立静态 TLS，栈下、TLS 两侧留保护页，其余页拒绝。设置 16 字节对齐的 `bsh --no-selftest` 首栈，无环境、无启动句柄。用户入口取 `e_entry`，不是诊断解释器。实验调用域仅允许已核验桩的退出；不授予诊断字节口。正常验收从同一 LLD map 取地址，独立比对 QEMU 执行轨迹 `_start → bsh::interactive → bsh::missing_stdin → __berry_x86_process_exit`。没有 stdin 时尝试输出诊断；即使 stderr 同样缺席也应退出 **1**，不能 panic 退出 134 或空转。核对 CRT 的 argv、TP 写入、FS 恢复和用户映射撤除。另以同一内核配单字节篡改归档，在入用户态前拒绝。该负向启动证明到达无输入分支，不算提示符、交互、虚拟机窗口或产品发行验收。无句柄用例持续作为独立回归；授权输出与等待分步验收。
+**原 `bsh` 无输入实靴门（非发行）**：`bash tools/check-bsh-x86.sh --boot CODE.fd VARS.fd LOG_DIR` 将同一份已审计的退出实验 ELF 打进临时 EFI raw 盘。仅配对实验构建使用 `[2,8) MiB`（内核自 2026-12-25 起链接于 64 MiB，不占低内存） 专属后备，根归档单独保留；内核逐字节核对 `bin/bsh` 与编译时固定副本。只开放 LOAD 页、32 页向下生长的栈和独立静态 TLS，栈下、TLS 两侧留保护页，其余页拒绝。设置 16 字节对齐的 `bsh --no-selftest` 首栈，无环境、无启动句柄。用户入口取 `e_entry`，不是诊断解释器。实验调用域仅允许已核验桩的退出；不授予诊断字节口。正常验收从同一 LLD map 取地址，独立比对 QEMU 执行轨迹 `_start → bsh::interactive → bsh::missing_stdin → __berry_x86_process_exit`。没有 stdin 时尝试输出诊断；即使 stderr 同样缺席也应退出 **1**，不能 panic 退出 134 或空转。核对 CRT 的 argv、TP 写入、FS 恢复和用户映射撤除。另以同一内核配单字节篡改归档，在入用户态前拒绝。该负向启动证明到达无输入分支，不算提示符、交互、虚拟机窗口或产品发行验收。无句柄用例持续作为独立回归；授权输出与等待分步验收。
 
 **x86_64 启动通道与单向输出（非发行）**：保留默认零陷入、原退出单桩和篡改拒载。第三份 `berry-libc/x86-guest-stdio` 实验 ELF 使用原 `berry_libc_boot` 接收 processargs v1.1 首消息。内核编译策略决定是否发放 bootstrap，首跳 RDI 仅在授权构建为 1，零值走原 SysV 首栈无句柄路径。首收仅交付 `bsh\0--no-selftest\0` 和输出柄 2（[0]，stdout/stderr 共用）；不交付 stdin、自描述对、文件系统或其他设备。无第二条环境消息，再收应回 `-EAGAIN`。授权状态属于单执行体，且退出必撤销，不继承原探针的 3/4/5 号接口。
 
