@@ -30,10 +30,13 @@ B = runpy.run_path(str(ROOT / "tools/smoke-bsh-input.py"))
 def symbols():
     names = B["SYMBOLS"]
     base = {k: 0x1000 * (i + 1) for i, k in enumerate(names)}
-    base["spawn"] = 0x9000
     base["spawn_capture"] = 0x9100
     base["capture_read"] = 0x9200
     base["stdin_load"] = 0x9300
+    base["ramfs_list"] = 0x9400
+    base["ramfs_read"] = 0x9410
+    base["ramfs_write"] = 0x9420
+    base["ramfs_remove"] = 0x9430
     # Each program links at its own image base: stub addresses never alias.
     for prog, name in enumerate(S["CHILDREN"]):
         for i, stub in enumerate(S["CHILD_SYMBOLS"]):
@@ -53,40 +56,51 @@ ARCHIVE = {"berryver": "0123abcd-dirty|level 1|v0.2.1-beta.15",
            "wc 351064 2812eb0 2812f48 2812f51 2812f5c\n"}
 
 
-def trace(sym, *, live_order=None, child_in_rejected=False, run_line=38, new_session=True,
-          pipe_gaps=True):
-    """Parent landmarks for the 38 dialogue commands: direct windows open at
-    #3 sysinfo, #5 true, #7 false, #9 seq, #11 seq, #18 true (Tab), #19 sysinfo
-    (Tab), #13 rejected; #20-32 are builtins (clock, archive view); #33-35 are
-    pipes, each = capture window A + capture_read (+ stdin_load) + capture
-    window B + capture_read; #36-38 echo/echo/exit."""
+def trace(sym, *, live_order=None, child_in_rejected=False, run_line=46, new_session=True,
+          pipe_gaps=True, drains=True):
+    """Parent landmarks for the 46 dialogue commands. Every spawn is a capturing
+    spawn (the product shell has no direct stub): live windows open at #3
+    sysinfo, #5 true, #7 false, #9 seq, #11 seq, #18 true (Tab), #19 sysinfo
+    (Tab), #13 rejected (no drain); #20-32 builtins (clock, archive view);
+    #33-35 pipes (capture window A + read [+ stdin_load] + capture window B +
+    read); #36-43 RAM files (two more seq windows + ramfs_* transfer pcs);
+    #44-46 echo/echo/exit."""
     entry, interactive, _, line, wait, leave = (sym[k] for k in B["SYMBOLS"])
-    spawn, capture = sym["spawn"], sym["spawn_capture"]
-    read, load = sym["capture_read"], sym["stdin_load"]
+    capture, read, load = sym["spawn_capture"], sym["capture_read"], sym["stdin_load"]
+    ram_read, ram_write, ram_list = sym["ramfs_read"], sym["ramfs_write"], sym["ramfs_list"]
     stubs = lambda name: [sym[f"{name}_{n}"] for n in S["CHILD_SYMBOLS"]]
     order = live_order if live_order is not None else stubs(S["RUN_ORDER"][0])
-    # uname/echo (#1-2), sysinfo (#3 window), echo (#4) ...
-    pcs = [entry, interactive, wait, line, wait, line, wait, line, spawn, *order, wait, line]
+    # uname/echo (#1-2), sysinfo (#3 window + drain), echo (#4) ...
+    pcs = [entry, interactive, wait, line, wait, line, wait, line, capture, *order] + ([read] if drains else []) + [wait, line]
     # ... true (#5)/echo (#6), false (#7)/echo (#8), seq (#9)/echo (#10), seq (#11)/echo (#12)
     for name in S["RUN_ORDER"][1:5]:
-        pcs += [wait, line, spawn, *stubs(name), wait, line]
-    # ... run nosuch (#13, rejected), echo/type/type/type (#14-17), tr<TAB> (#18 window) ...
-    pcs += [wait, line, spawn]
+        pcs += [wait, line, capture, *stubs(name)] + ([read] if drains else []) + [wait, line]
+    # ... run nosuch (#13, rejected, never drained), echo/type/type/type (#14-17), tr<TAB> (#18) ...
+    pcs += [wait, line, capture]
     if child_in_rejected:
         pcs += [child_of(sym)[0]]
     for _ in range(4):
         pcs += [wait, line]
-    pcs += [wait, line, spawn, *stubs("true")]
-    # ... sy<TAB> (#19 window), builtins #20-32 (clock, archive view) ...
-    pcs += [wait, line, spawn, *stubs("sysinfo")]
-    for _ in range(run_line - 25):
-        pcs += [wait, line]
-    # ... pipes #33-35: stage A captured, drained, fed into stage B, drained.
-    for first, second in zip(S["RUN_ORDER"][7::2], S["RUN_ORDER"][8::2]):
+    pcs += [wait, line, capture, *stubs("true"), read]
+    # ... sy<TAB> (#19), builtins #20-32 (clock; archive view with ramfs_list/read transfers) ...
+    pcs += [wait, line, capture, *stubs("sysinfo"), read]
+    for k in range(run_line - 33):
+        pcs += [wait, line, ram_list, ram_read] if k == 3 else [wait, line]
+    # ... pipes #33-35 ...
+    for first, second in zip(S["RUN_ORDER"][7:13:2], S["RUN_ORDER"][8:13:2]):
         pcs += [wait, line, capture, *stubs(first), read]
         if pipe_gaps:
             pcs += [load]
         pcs += [capture, *stubs(second), read, read]
+    # ... RAM files #36-43: > /n (seq), cat, >> /n (seq), cat, ls /, rm, cat, mkdir ...
+    pcs += [wait, line, capture, *stubs("seq"), read, ram_write]
+    pcs += [wait, line, ram_read, ram_read]
+    pcs += [wait, line, capture, *stubs("seq"), read, ram_write]
+    pcs += [wait, line, ram_read, ram_read]
+    pcs += [wait, line, ram_list]
+    pcs += [wait, line, sym["ramfs_remove"]]
+    pcs += [wait, line, ram_read]
+    pcs += [wait, line]
     for _ in range(2):
         pcs += [wait, line]
     pcs += [wait, line, leave]
@@ -157,11 +171,11 @@ class ReceiptTest(unittest.TestCase):
     def test_exec_session_trace_validator(self):
         sym = symbols()
         ok = S["check_exec_session_path"](B, sym, trace(sym))
-        self.assertEqual(ok["run_line"], 38)
-        self.assertEqual(ok["spawn_windows"], 14)
+        self.assertEqual(ok["run_line"], 46)
+        self.assertEqual(ok["spawn_windows"], 16)
         self.assertEqual(ok["windows"], [["sysinfo", 5], ["true", 5], ["false", 5], ["seq", 5], ["seq", 5],
                                          ["true", 5], ["sysinfo", 5], ["seq", 5], ["wc", 5], ["sysinfo", 5],
-                                         ["wc", 5], ["seq", 5], ["wc", 5]])
+                                         ["wc", 5], ["seq", 5], ["wc", 5], ["seq", 5], ["seq", 5]])
         # A pipe whose second stage runs before the first was drained and fed
         # is not a pipe: the transfer stubs are part of the contract.
         with self.assertRaises(ValueError):
@@ -179,7 +193,8 @@ class ReceiptTest(unittest.TestCase):
             "start not first": trace(sym, live_order=[sym["sysinfo___berry_x86_channel_recv"], sym["sysinfo__start"],
                                                        sym["sysinfo___berry_x86_channel_send"], sym["sysinfo___berry_x86_process_exit"]]),
             "child in rejected window": trace(sym, child_in_rejected=True),
-            "command drift": trace(sym, run_line=37),
+            "command drift": trace(sym, run_line=45),
+            "undrained window": trace(sym, drains=False),
             "no new session": trace(sym, new_session=False),
         }
         for label, pcs in bad.items():
@@ -212,6 +227,10 @@ class ReceiptTest(unittest.TestCase):
         text = S["expected_dialogue"](B, ["0123abcd", "89abcdef"], ident, clocks, archive)
         self.assertIn(b"bsh> ls /\n.berryver\nbin\netc\nbsh> ls bin\nbsh\nfalse\nseq\nsysinfo\ntrue\nwc\nbsh> ", text)
         self.assertIn(b"bsh> seq 2 4 | wc -l\n3\nbsh> sysinfo | wc -l\n4\nbsh> seq 9 | wc -l\n9\nbsh> ", text)
+        # RAM files: written by a captured command, read back, appended, listed, removed.
+        self.assertIn(b"bsh> seq 1 3 > /n\nbsh> cat /n\n1\n2\n3\nbsh> seq 9 >> /n\nbsh> cat /n\n1\n2\n3\n1\n", text)
+        self.assertIn(b"bsh> ls /\n.berryver\nbin\netc\nn\nbsh> rm /n\nbsh> cat /n\nbsh: cat: /n: not found\nbsh> "
+                      b"mkdir /d\nbsh: mkdir: /d: read-only archive\nbsh> ", text)
         self.assertIn(b"cat .berryver\n0123abcd-dirty|level 1|v0.2.1-beta.15bsh> cat etc/x86-exec.manifest\ntrue 347072", text)
         self.assertIn(b"bsh> cat nosuch\nbsh: cat: nosuch: not found\nbsh> echo $?\n1\nbsh> pwd\n/\nbsh> cd /\nbsh> "
                       b"cd /tmp\nbsh: cd: /tmp: read-only archive\nbsh> ls nosuch\nbsh: ls: nosuch: not found\nbsh> ", text)
@@ -251,7 +270,7 @@ class ReceiptTest(unittest.TestCase):
     def test_expected_dialogue_matches_fixture_log(self):
         r = json.loads((self.ev / "receipt.json").read_text(encoding="utf-8"))
         self.assertEqual(hashlib.sha256(LOG).hexdigest(), r["log"])
-        self.assertEqual(r["schema"], "berry.x86-headless-product.v8")
+        self.assertEqual(r["schema"], "berry.x86-headless-product.v9")
         self.assertEqual(B["body"](LOG), S["expected_dialogue"](B, r["tokens"], r["identity"], r["clock"], r["archive"]))
         S["check_clocks"](r["clock"])
         S["check_archive"](r["archive"], r["identity"])

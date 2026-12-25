@@ -904,21 +904,230 @@ pub(super) unsafe fn pipe_transfer(nr: u64, arg: usize, rip: u64, tail: [usize; 
     None
 }
 
+/// RAM files for the parent shell (`bsh-ramfs`): a flat, reboot-volatile store
+/// beside the read-only archive. Bump-allocated from one pool (no compaction:
+/// removed entries leak their bytes until the table empties), at most
+/// [`RAMFS_CAP`] files of [`RAMFS_FILE_MAX`] bytes each, names ≤ 32 bytes
+/// without `/`, never shadowing an archive entry.
+#[cfg(feature = "bsh-ramfs")]
+const RAMFS_CAP: usize = 32;
+#[cfg(feature = "bsh-ramfs")]
+const RAMFS_NAME_MAX: usize = 32;
+#[cfg(feature = "bsh-ramfs")]
+const RAMFS_FILE_MAX: usize = 64 * 1024;
+#[cfg(feature = "bsh-ramfs")]
+const RAMFS_POOL: usize = 512 * 1024;
+#[cfg(feature = "bsh-ramfs")]
+struct RamEntry {
+    name: [u8; RAMFS_NAME_MAX],
+    name_len: usize,
+    offset: usize,
+    len: usize,
+}
+#[cfg(feature = "bsh-ramfs")]
+impl RamEntry {
+    const EMPTY: RamEntry = RamEntry { name: [0; RAMFS_NAME_MAX], name_len: 0, offset: 0, len: 0 };
+
+    fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+}
+#[cfg(feature = "bsh-ramfs")]
+static mut RAMFS_ENTRIES: [RamEntry; RAMFS_CAP] = [RamEntry::EMPTY; RAMFS_CAP];
+#[cfg(feature = "bsh-ramfs")]
+static mut RAMFS_BYTES: [u8; RAMFS_POOL] = [0; RAMFS_POOL];
+#[cfg(feature = "bsh-ramfs")]
+static RAMFS_USED: AtomicUsize = AtomicUsize::new(0);
+
+/// The four ramfs stubs of the parent shell (baked from the bsh map) and their
+/// ABI words; verified byte-for-byte before the first user instruction.
+#[cfg(feature = "bsh-ramfs")]
+fn ramfs_endpoints() -> Option<[(usize, u32); 4]> {
+    Some([
+        (env!("BERRY_BSH_RAMFS_LIST").parse().ok()?, x86_wire::RAMFS_LIST),
+        (env!("BERRY_BSH_RAMFS_READ").parse().ok()?, x86_wire::RAMFS_READ),
+        (env!("BERRY_BSH_RAMFS_WRITE").parse().ok()?, x86_wire::RAMFS_WRITE),
+        (env!("BERRY_BSH_RAMFS_REMOVE").parse().ok()?, x86_wire::RAMFS_REMOVE),
+    ])
+}
+
+/// RAMFS_LIST (listxarg-style names), RAMFS_READ (exact name, offset, ≤ 256 B
+/// chunks), RAMFS_WRITE (whole file ≤ 64 KiB, replace or append; every source
+/// page validated before any copy; refuses archive names with -17), RAMFS_REMOVE
+/// (exact name; the pool resets once the table is empty).
+#[cfg(feature = "bsh-ramfs")]
+pub(super) unsafe fn ramfs(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> Option<isize> {
+    let [(list, list_word), (read, read_word), (write, write_word), (remove, remove_word)] =
+        ramfs_endpoints()?;
+    let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
+    let leaf = |i: usize| unsafe { pt.add(i).read_volatile() };
+    let entries: &[RamEntry; RAMFS_CAP] = unsafe { &*core::ptr::addr_of!(RAMFS_ENTRIES) };
+    if nr == u64::from(list_word) && rip == list as u64 + 7 {
+        let required: usize = entries.iter().filter(|e| e.name_len != 0).map(|e| e.name_len + 1).sum();
+        let cap = tail[0];
+        if required == 0 || cap < required {
+            return Some(required as isize);
+        }
+        let mut at = arg;
+        let mut left = required;
+        while left > 0 {
+            let n = left.min(256);
+            if !bsh_channel::writable(at, n, BASE, END, leaf) {
+                return Some(-14);
+            }
+            at += n;
+            left -= n;
+        }
+        let mut at = arg as *mut u8;
+        for entry in entries.iter().filter(|e| e.name_len != 0) {
+            core::ptr::copy_nonoverlapping(entry.name.as_ptr(), at, entry.name_len);
+            at = at.add(entry.name_len);
+            at.write(0);
+            at = at.add(1);
+        }
+        return Some(required as isize);
+    }
+    // Shared name lookup for READ/WRITE/REMOVE: a validated ≤ 32-byte flat name.
+    let name_ok = |len: usize, ptr: usize, want: &mut [u8; RAMFS_NAME_MAX]| -> bool {
+        if len == 0 || len > RAMFS_NAME_MAX || !bsh_channel::readable(ptr, len, BASE, END, leaf) {
+            return false;
+        }
+        unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, want.as_mut_ptr(), len) };
+        let name = &want[..len];
+        name.iter().all(|&b| b >= 0x20 && b != 0x7f && b != b'/')
+            && name != b"." && name != b".."
+    };
+    if nr == u64::from(read_word) && rip == read as u64 + 10 {
+        let [name_len, offset, dst, cap] = tail;
+        let mut want = [0u8; RAMFS_NAME_MAX];
+        if cap > 256 {
+            return Some(-22);
+        }
+        if !name_ok(name_len, arg, &mut want) {
+            return Some(-14);
+        }
+        let Some(entry) = entries.iter().find(|e| e.name_len != 0 && e.name() == &want[..name_len]) else {
+            return Some(-2); // ENOENT
+        };
+        if offset > entry.len {
+            return Some(-22);
+        }
+        let n = cap.min(entry.len - offset);
+        if n == 0 {
+            return Some(0);
+        }
+        if !bsh_channel::writable(dst, n, BASE, END, leaf) {
+            return Some(-14);
+        }
+        let pool: &[u8; RAMFS_POOL] = unsafe { &*core::ptr::addr_of!(RAMFS_BYTES) };
+        core::ptr::copy_nonoverlapping(pool[entry.offset + offset..].as_ptr(), dst as *mut u8, n);
+        return Some(n as isize);
+    }
+    if nr == u64::from(write_word) && rip == write as u64 + 10 {
+        let [name_len, src, len, append] = tail;
+        let mut want = [0u8; RAMFS_NAME_MAX];
+        if len > RAMFS_FILE_MAX || !name_ok(name_len, arg, &mut want) {
+            return Some(-22);
+        }
+        let name = &want[..name_len];
+        let archive_count = ARCHIVE_COUNT.load(Ordering::Acquire);
+        let table: &'static [ArchiveEntry; ARCHIVE_CAP] = unsafe { &*core::ptr::addr_of!(ARCHIVE_ENTRIES) };
+        let archive: &[ArchiveEntry] = &table[..archive_count.min(ARCHIVE_CAP)];
+        if archive.iter().any(|e| e.name() == name) {
+            return Some(-17); // EEXIST: archive entries are read-only
+        }
+        let existing = entries.iter().position(|e| e.name_len != 0 && e.name() == name);
+        let old_len = match existing {
+            Some(i) if append != 0 => entries[i].len,
+            Some(_) => 0,
+            None => 0,
+        };
+        let Some(total) = old_len.checked_add(len) else {
+            return Some(-22);
+        };
+        if total > RAMFS_FILE_MAX {
+            return Some(-27); // EFBIG
+        }
+        let used = RAMFS_USED.load(Ordering::Acquire);
+        let Some(end) = used.checked_add(total) else {
+            return Some(-28);
+        };
+        if end > RAMFS_POOL {
+            return Some(-28); // ENOSPC
+        }
+        // Validate every source page (≤ 256-byte chunks) before touching the pool.
+        let mut at = src;
+        let mut left = len;
+        while left > 0 {
+            let n = left.min(256);
+            if !bsh_channel::readable(at, n, BASE, END, leaf) {
+                return Some(-14);
+            }
+            at += n;
+            left -= n;
+        }
+        let pool: &mut [u8; RAMFS_POOL] = unsafe { &mut *core::ptr::addr_of_mut!(RAMFS_BYTES) };
+        if let Some(i) = existing {
+            if append != 0 && entries[i].len > 0 {
+                let (from, count) = (entries[i].offset, entries[i].len);
+                core::ptr::copy(pool[from..from + count].as_ptr(), pool[used..].as_mut_ptr(), count);
+            }
+        }
+        unsafe { core::ptr::copy_nonoverlapping(src as *const u8, pool[used..].as_mut_ptr().add(old_len), len) };
+        let slot = existing.unwrap_or_else(|| entries.iter().position(|e| e.name_len == 0).unwrap_or(RAMFS_CAP));
+        if slot == RAMFS_CAP {
+            return Some(-28);
+        }
+        let table: &mut [RamEntry; RAMFS_CAP] = unsafe { &mut *core::ptr::addr_of_mut!(RAMFS_ENTRIES) };
+        let entry = &mut table[slot];
+        entry.name[..name_len].copy_from_slice(name);
+        entry.name_len = name_len;
+        entry.offset = used;
+        entry.len = total;
+        RAMFS_USED.store(used + total, Ordering::Release);
+        return Some(0);
+    }
+    if nr == u64::from(remove_word) && rip == remove as u64 + 7 {
+        let mut want = [0u8; RAMFS_NAME_MAX];
+        if !name_ok(tail[0], arg, &mut want) {
+            return Some(-14);
+        }
+        let Some(i) = entries.iter().position(|e| e.name_len != 0 && e.name() == &want[..tail[0]]) else {
+            return Some(-2); // ENOENT
+        };
+        let table: &mut [RamEntry; RAMFS_CAP] = unsafe { &mut *core::ptr::addr_of_mut!(RAMFS_ENTRIES) };
+        table[i] = RamEntry::EMPTY;
+        if table.iter().all(|e| e.name_len == 0) {
+            RAMFS_USED.store(0, Ordering::Release); // empty table: the pool starts over
+        }
+        return Some(0);
+    }
+    None
+}
+
 /// ROOTFS.CPI cap shared with the EFI loader (x86_handoff.rs LIMIT, bsh-start).
 pub(super) const ARCHIVE_MAX: usize = 4 * 1024 * 1024;
 
 /// Blocking window-swap spawn entry from the parent's stub.
 #[cfg(feature = "bsh-exec")]
 pub(super) unsafe fn spawn(nr: u64, name: usize, rip: u64, len: usize) -> Option<i64> {
+    // Never snapshot here for other syscalls: the child's own exit call
+    // would overwrite the parent snapshot with child values. With `bsh-pipe`
+    // the product shell spawns only through the capturing stub (its stdout
+    // lands in the kernel buffer and the parent prints or redirects it); the
+    // direct stub stays with the experimental shells.
     #[cfg(feature = "bsh-pipe")]
-    let capture = nr == u64::from(x86_wire::PROCESS_SPAWN_CAPTURE);
-    #[cfg(not(feature = "bsh-pipe"))]
-    let capture = false;
-    if nr != u64::from(x86_wire::PROCESS_SPAWN) && !capture {
-        // Never snapshot here for other syscalls: the child's own exit call
-        // would overwrite the parent snapshot with child values.
+    if nr != u64::from(x86_wire::PROCESS_SPAWN_CAPTURE) {
         return None;
     }
+    #[cfg(not(feature = "bsh-pipe"))]
+    if nr != u64::from(x86_wire::PROCESS_SPAWN) {
+        return None;
+    }
+    #[cfg(feature = "bsh-pipe")]
+    let capture = true;
+    #[cfg(not(feature = "bsh-pipe"))]
+    let capture = false;
     #[cfg(feature = "bsh-pipe")]
     pipe_begin(capture);
     let _ = capture;
@@ -934,20 +1143,12 @@ pub(super) unsafe fn spawn(nr: u64, name: usize, rip: u64, len: usize) -> Option
         PARENT_R14 = core::ptr::read_volatile(core::ptr::addr_of!(SAVED_R14));
         PARENT_R15 = core::ptr::read_volatile(core::ptr::addr_of!(SAVED_R15));
     }
-    // The direct and the capturing spawn arrive through their own stubs;
-    // only the stub matching the syscall number is accepted.
-    let stub = if capture {
-        #[cfg(feature = "bsh-pipe")]
-        {
-            pipe_endpoints()?[0].0
-        }
-        #[cfg(not(feature = "bsh-pipe"))]
-        {
-            unreachable!("capture spawns need bsh-pipe")
-        }
-    } else {
-        env!("BERRY_BSH_SPAWN").parse::<usize>().ok()?
-    };
+    // Only the stub matching the syscall number is accepted.
+    #[cfg(feature = "bsh-pipe")]
+    let stub = pipe_endpoints()?[0].0;
+    #[cfg(not(feature = "bsh-pipe"))]
+    let stub = env!("BERRY_BSH_SPAWN").parse::<usize>().ok()?;
+    let _ = capture;
     if rip != stub as u64 + 7 {
         return Some(-13);
     }
@@ -1351,6 +1552,33 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
             || code[8..] != [0x0f, 5, 0xc3]
         {
             return None;
+        }
+    }
+    #[cfg(feature = "bsh-ramfs")]
+    {
+        let [(list, _), (read, read_word), (write, write_word), (remove, _)] = ramfs_endpoints()?;
+        for (addr, code) in [
+            (list, [0xb8u8, 0x5b, 0, 0x52, 0x21, 0x0f, 5, 0xc3]),
+            (remove, [0xb8u8, 0x5e, 0, 0x52, 0x21, 0x0f, 5, 0xc3]),
+        ] {
+            if flags(&image, addr & !4095) != 5 || flags(&image, (addr + 7) & !4095) != 5
+                || core::slice::from_raw_parts(addr as *const u8, 8) != code
+            {
+                return None;
+            }
+        }
+        for (addr, word) in [(read, read_word), (write, write_word)] {
+            let last = addr.checked_add(10)?;
+            if flags(&image, addr & !4095) != 5 || flags(&image, last & !4095) != 5 {
+                return None;
+            }
+            let code = core::slice::from_raw_parts(addr as *const u8, 11);
+            if code[..4] != [0x49, 0x89, 0xca, 0xb8]
+                || code[4..8] != word.to_le_bytes()
+                || code[8..] != [0x0f, 5, 0xc3]
+            {
+                return None;
+            }
         }
     }
     #[cfg(feature = "bsh-pipe")]

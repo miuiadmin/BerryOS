@@ -34,6 +34,9 @@ bsh-archive = ["bsh-exec"]
 # x86 清单命令管道：子进程 stdout 捕获缓冲 + stdin 预灌缓冲 + 子进程第二句柄
 # （bsh `A | B`：先 A 捕获、再 B 喂入）；实验盘不启用。
 bsh-pipe = ["bsh-exec"]
+# x86 RAM 文件：扁平、关机即失的暂存面（32 条 × ≤64KiB，池 512KiB），名不得遮蔽
+# 归档条目（bsh `>`/`>>`/cat/rm 的无 fs 档）；实验盘不启用。
+bsh-ramfs = ["bsh-archive"]
 
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }

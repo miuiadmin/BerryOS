@@ -24,8 +24,17 @@ fn main() {
                 ("__berry_x86_archive_read", "ARCHIVE_READ"),
                 ("__berry_x86_guest_spawn_capture", "SPAWN_CAPTURE"),
                 ("__berry_x86_capture_read", "CAPTURE_READ"),
-                ("__berry_x86_stdin_load", "STDIN_LOAD")] {
+                ("__berry_x86_stdin_load", "STDIN_LOAD"),
+                ("__berry_x86_ramfs_list", "RAMFS_LIST"),
+                ("__berry_x86_ramfs_read", "RAMFS_READ"),
+                ("__berry_x86_ramfs_write", "RAMFS_WRITE"),
+                ("__berry_x86_ramfs_remove", "RAMFS_REMOVE")] {
             if key == "WAIT" && std::env::var_os("CARGO_FEATURE_BSH_INPUT").is_none() {
+                continue;
+            }
+            // The pipe-enabled product shell spawns only through the capturing
+            // stub, so its link no longer carries the direct spawn stub.
+            if key == "SPAWN" && std::env::var_os("CARGO_FEATURE_BSH_PIPE").is_some() {
                 continue;
             }
             if matches!(key, "SPAWN" | "PROGRAMS") && std::env::var_os("CARGO_FEATURE_BSH_EXEC").is_none() {
@@ -42,6 +51,9 @@ fn main() {
             if matches!(key, "SPAWN_CAPTURE" | "CAPTURE_READ" | "STDIN_LOAD")
                 && std::env::var_os("CARGO_FEATURE_BSH_PIPE").is_none()
             {
+                continue;
+            }
+            if key.starts_with("RAMFS_") && std::env::var_os("CARGO_FEATURE_BSH_RAMFS").is_none() {
                 continue;
             }
             if matches!(key, "SEND" | "RECV") && std::env::var_os("CARGO_FEATURE_BSH_STDIO").is_none() {
