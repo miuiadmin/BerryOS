@@ -728,11 +728,51 @@ unsafe fn run_child() -> i64 {
 /// x86 guest clock: the two bsh stubs (same 11-byte channel shape), baked
 /// from the bsh map; verified byte-for-byte before the first user instruction.
 #[cfg(feature = "bsh-clock")]
-fn clock_endpoints() -> Option<[(usize, u32); 2]> {
+fn clock_endpoints() -> Option<[(usize, u32); 3]> {
     Some([
         (env!("BERRY_BSH_CLOCK").parse().ok()?, x86_wire::CLOCK_READ),
         (env!("BERRY_BSH_SLEEP").parse().ok()?, x86_wire::THREAD_SLEEP),
+        (env!("BERRY_BSH_CLOCK_DATE").parse().ok()?, x86_wire::CLOCK_DATE),
     ])
+}
+
+/// CMOS RTC (MC146818, ports 0x70/0x71) as UTC civil time. Reads twice around
+/// the update-in-progress flag; BCD vs binary and 24h vs 12h come from status
+/// register B; the century register (0x32) is honoured when populated, else
+/// 20xx. `None` when the clock never settles (no RTC / busy loop).
+#[cfg(feature = "bsh-clock")]
+fn rtc_utc() -> Option<(u32, u32, u32, u32, u32, u32)> {
+    unsafe fn cmos(reg: u8) -> u8 {
+        unsafe {
+            outb(0x70, reg);
+            inb(0x71)
+        }
+    }
+    let convert = |raw: u8, bcd: bool| -> u32 {
+        if bcd { u32::from(raw >> 4) * 10 + u32::from(raw & 0x0f) } else { u32::from(raw) }
+    };
+    for _ in 0..1000 {
+        if unsafe { cmos(0x0a) } & 0x80 != 0 {
+            continue; // update in progress
+        }
+        let (s, mi, h, d, mo, y, c) = unsafe { (cmos(0x00), cmos(0x02), cmos(0x04), cmos(0x07), cmos(0x08), cmos(0x09), cmos(0x32)) };
+        if unsafe { cmos(0x0a) } & 0x80 != 0 || unsafe { cmos(0x00) } != s {
+            continue; // torn read across a second boundary
+        }
+        let status_b = unsafe { cmos(0x0b) };
+        let bcd = status_b & 0x04 == 0;
+        let mut hour = convert(h & 0x7f, bcd);
+        if status_b & 0x02 == 0 && h & 0x80 != 0 {
+            hour = hour % 12 + 12; // 12-hour mode with the PM bit set
+        }
+        let year = convert(y, bcd) + if c == 0 || c == 0xff { 2000 } else { convert(c, bcd) * 100 };
+        let (month, day, minute, second) = (convert(mo, bcd), convert(d, bcd), convert(mi, bcd), convert(s, bcd));
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        return Some((year, month, day, hour, minute, second));
+    }
+    None
 }
 
 /// PIT tick in nanoseconds (100 Hz): the clock's only quantum.
@@ -744,7 +784,21 @@ const TICK_NS: u64 = 10_000_000;
 /// IF=0), sleep parks on the same ticks until the absolute deadline.
 #[cfg(feature = "bsh-clock")]
 pub(super) unsafe fn clock(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> Option<i32> {
-    let [(read, _), (sleep, _)] = clock_endpoints()?;
+    let [(read, _), (sleep, _), (date, _)] = clock_endpoints()?;
+    if rip == date as u64 + 10 && nr == u64::from(x86_wire::CLOCK_DATE) {
+        let Some((year, month, day, hour, minute, second)) = rtc_utc() else {
+            return Some(-6); // ENXIO: no real-time clock
+        };
+        let out = tail[0];
+        let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
+        if !bsh_channel::writable(out, 8, BASE, END, |i| pt.add(i).read_volatile()) {
+            return Some(-14);
+        }
+        let packed = (u64::from(year) << 40) | (u64::from(month) << 32) | (u64::from(day) << 24)
+            | (u64::from(hour) << 16) | (u64::from(minute) << 8) | u64::from(second);
+        unsafe { (out as *mut u64).write_volatile(packed) };
+        return Some(0);
+    }
     if rip == read as u64 + 10 && nr == u64::from(x86_wire::CLOCK_READ) {
         if arg != 0 {
             return Some(-22); // EINVAL：只有 CLOCK_MONOTONIC

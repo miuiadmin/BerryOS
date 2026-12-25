@@ -29,7 +29,8 @@ fn main() {
                 ("__berry_x86_ramfs_read", "RAMFS_READ"),
                 ("__berry_x86_ramfs_write", "RAMFS_WRITE"),
                 ("__berry_x86_ramfs_remove", "RAMFS_REMOVE"),
-                ("__berry_x86_env_load", "ENV_LOAD")] {
+                ("__berry_x86_env_load", "ENV_LOAD"),
+                ("__berry_x86_clock_date", "CLOCK_DATE")] {
             if key == "WAIT" && std::env::var_os("CARGO_FEATURE_BSH_INPUT").is_none() {
                 continue;
             }
@@ -58,6 +59,9 @@ fn main() {
                 continue;
             }
             if key == "ENV_LOAD" && std::env::var_os("CARGO_FEATURE_BSH_ENV").is_none() {
+                continue;
+            }
+            if key == "CLOCK_DATE" && std::env::var_os("CARGO_FEATURE_BSH_CLOCK").is_none() {
                 continue;
             }
             if matches!(key, "SEND" | "RECV") && std::env::var_os("CARGO_FEATURE_BSH_STDIO").is_none() {

@@ -55,3 +55,7 @@ pub const RAMFS_REMOVE: u32 = TAG | 0x5E;
 // ≤ 16 items) delivered to the child as its bootstrap second message.
 #[allow(dead_code)] // only the env-enabled guest links this stub
 pub const PROCESS_ENV_LOAD: u32 = TAG | 0x5F;
+// Wall-clock date (CMOS RTC, UTC) for the parent shell: writes
+// year<<40 | month<<32 | day<<24 | hour<<16 | minute<<8 | second (one u64).
+#[allow(dead_code)] // only the clock-enabled guest links this stub
+pub const CLOCK_DATE: u32 = TAG | 0x60;

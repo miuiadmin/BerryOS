@@ -1,33 +1,40 @@
 {
   "arch": "x86_64",
   "archive": {
-    "berryver": "e43f90391405-dirty|level 1|v0.2.1-beta.15",
-    "manifest": "true 347088 812930 8129c8 8129d1 8129dc\nfalse 347088 1012930 10129c8 10129d1 10129dc\nsysinfo 349552 1812d40 1812dd8 1812de1 1812dec\nseq 351072 2012ec0 2012f58 2012f61 2012f6c\nwc 353304 2813050 28130e8 28130f1 28130fc\nprintenv 349040 3012b90 3012c28 3012c31 3012c3c\n"
+    "berryver": "b41797901a60-dirty|level 1|v0.2.1-beta.15",
+    "manifest": "true 347088 812930 8129c8 8129d1 8129dc\nfalse 347088 1012930 10129c8 10129d1 10129dc\nsysinfo 349568 1812d50 1812de8 1812df1 1812dfc\nseq 351072 2012ec0 2012f58 2012f61 2012f6c\nwc 353304 2813060 28130f8 2813101 281310c\nprintenv 349056 3012ba0 3012c38 3012c41 3012c4c\n"
   },
   "board": "x86-uefi-virt",
-  "bsh": "ca9dbe5e740916114d9d185ec5015550ac82a0ee3b7122be54fcbbdf08ca5c95",
+  "bsh": "2fe719a3fdc86b4e1deb730b0fc3f617828c1d0c997fb8264765ad112039c18b",
   "children": {
-    "false": "d7d342897c73c625353f90f4f0a2688c77003e690d308fdf3ffa1d82bf58a553",
-    "printenv": "2a10e8571c242fbd7cf65378792bf3510defd4ccf355c1cf4711a3defd24f920",
-    "seq": "50859969042dc58aa58c2d3a573b7450767a784ef6bdba63727c795a1fa5e5d2",
-    "sysinfo": "30ac28a29451b41f1f2ac3676bdc8a116540809cb0b99e22f8eae03daa7ff41f",
-    "true": "fe6ca941d242ecbbb7f0c643e6bbe8c4c92aed9bdd0791e1c3184c9d2a093773",
-    "wc": "d7e58b9ef91458f8b744dfe26a037bbac52ced3fd722fdc776170f7bff5a2d20"
+    "false": "f5382dfdac3e00b6d3c994b15775bb79ff0a75e9a1667e742f9c6bc559f72620",
+    "printenv": "1603d2671de377cf0154c31f28f1fc7d6b39994066ff2909f0ade53f7d09148c",
+    "seq": "80a974e99cf14328c119378c2c5b29e7878af198dbbf6cf705cb3c0561e61cc8",
+    "sysinfo": "054c262895d4a06eca9bf2c7648fa52cc335af7cf59d9122de7108851ab8625a",
+    "true": "d0dc45b0dd29a2a372a7017e996af8d553a1655c544752c7cfc28cb780ba85e2",
+    "wc": "6eed8975ddf74e900ad00c4f633a91ec928eb75181b832afea19004f0ed78fde"
   },
   "clock": {
+    "date_epoch": "1798225503",
+    "date_gnu": "Fri Dec 25 19:05:03 UTC 2026",
+    "date_iso": "2026-12-25T19:05:03Z",
+    "host_utc_window": [
+      1798225490.804676,
+      1798225505.455681
+    ],
     "sleep_wall_s": 1.0,
     "uptime": [
       "up 0s",
       "up 1s"
     ]
   },
-  "commit": "e43f90391405f30ad6699f15c7dcd6cb4c77d44b",
-  "efi": "332069fab59ebdac4a896044890d91346ffd015311cb9a8e172ebbe95ff6f11f",
+  "commit": "b41797901a60a85826036e1363e034269d5d1cce",
+  "efi": "7d5224444b73fc145e16c551789dfff40f2ca004d52af108933bd14f9cac97d2",
   "evidence": "boot-smoke",
   "executed": {
     "new_session_pcs": 4,
-    "pcs": 287,
-    "run_line": 60,
+    "pcs": 293,
+    "run_line": 63,
     "spawn_windows": 24,
     "windows": [
       [
@@ -132,11 +139,11 @@
     "machine": "x86_64",
     "semver": "0.2.1-beta.15"
   },
-  "image": "aa606e2d0dc6ac5b4038c0154498f96ced8553f3b84e92d020a3cf1d52eeeafb",
+  "image": "33309df9398354a3115e239d2f83d8fe8c4a56e06563e4125f17f3394954f5b0",
   "image_size_mib": 96,
-  "kernel": "d815885536bbb29fdf00196b08a9fb891c04a6a603e91c6c55fae8511a8e2781",
-  "log": "78c37c1cade5cd6a68f40df752cebf762f4ab7064d27393e92c2be4f2b068365",
-  "manifest": "fd677daa8fc60e71a419863838805119749504734dbc5600972a017c6800b062",
+  "kernel": "61469a2d514e2e72c8a9959b82cb0de2cecbbc14440a710c295362e735748a6a",
+  "log": "10cbfebb30aabb6418682076fbeacd8482b85072095503cb5701894b50b42786",
+  "manifest": "54f82763f8bf4aebeda28612f197da0e6fe677abca18b688dad9a366dc71519a",
   "not_proven": [
     "core_complete",
     "general_elf_loader",
@@ -151,10 +158,10 @@
   "ovmf_code": "3c50ff1f61152d1d859c091714b2eb491fcaba53aefdb6449714de12cc31dfae",
   "ovmf_vars": "6be60cb1262630be79a89c09b4dae9c7c959cb4c9b26c7ab169676cb7a33e782",
   "product": "berryos-x86-headless",
-  "schema": "berry.x86-headless-product.v12",
+  "schema": "berry.x86-headless-product.v13",
   "tokens": [
-    "45aa5b7d",
-    "50c7a6a4"
+    "8552a53b",
+    "a3250a3e"
   ],
   "topology": "qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage snapshot=on -vga none -serial stdio -nic none -no-reboot -d exec"
 }

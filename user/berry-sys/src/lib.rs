@@ -68,6 +68,21 @@ mod x86_guest {
     const _: () = assert!(x86_wire::CLOCK_READ == x86_wire::TAG | nr::CLOCK_READ as u32);
     #[cfg(feature = "x86-guest-clock")]
     const _: () = assert!(x86_wire::THREAD_SLEEP == x86_wire::TAG | nr::THREAD_SLEEP as u32);
+    #[cfg(feature = "x86-guest-clock")]
+    core::arch::global_asm!(
+        ".pushsection .text.berry_x86_clock_date,\"ax\",@progbits",
+        ".globl __berry_x86_clock_date",
+        ".hidden __berry_x86_clock_date",
+        ".type __berry_x86_clock_date,@function",
+        "__berry_x86_clock_date:",
+        "    movq %rcx, %r10",
+        "    movl $0x21520060, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_clock_date, .-__berry_x86_clock_date",
+        ".popsection",
+        options(att_syntax),
+    );
     #[cfg(feature = "x86-guest-env")]
     core::arch::global_asm!(
         ".pushsection .text.berry_x86_env_load,\"ax\",@progbits",
@@ -273,6 +288,8 @@ mod x86_guest {
         pub(super) fn __berry_x86_thread_sleep(deadline: super::Time) -> super::Status;
         #[cfg(feature = "x86-guest-archive")]
         pub(super) fn __berry_x86_archive_list(buf: *mut u8, cap: usize) -> isize;
+        #[cfg(feature = "x86-guest-clock")]
+        pub(super) fn __berry_x86_clock_date(clk: usize, out: *mut u64) -> i32;
         #[cfg(feature = "x86-guest-env")]
         pub(super) fn __berry_x86_env_load(blob: *const u8, len: usize) -> i32;
         #[cfg(feature = "x86-guest-ramfs")]
@@ -332,6 +349,15 @@ mod x86_guest {
 }
 
 // —— 基础类型（§8.4；宽度属 G2 冻结面：handle u32 / rights u64 / status i32 / time u64）——
+
+/// Wall-clock date from the CMOS RTC (UTC) as
+/// `year<<40 | month<<32 | day<<24 | hour<<16 | minute<<8 | second`; 0 on success.
+#[cfg(all(feature = "x86-guest-clock", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_clock_date(out: &mut u64) -> i32 {
+    // SAFETY: same shape as x86_guest_clock_read — clk 0, the kernel writes one
+    // u64 into the validated parent page.
+    unsafe { x86_guest::__berry_x86_clock_date(0, out) }
+}
 
 /// Preload the next spawn's environment (`K=V\0…`, ≤ 192 B): the child's libc
 /// receives it as the bootstrap second message and installs `environ`.
