@@ -157,19 +157,24 @@ esac
         self.assertIn("--features bsh-start", x86_pack)
         self.assertIn("--features berry-libc/x86-guest-input --features berry-sys/x86-guest-spawn --features x86-guest-exec", x86_pack)
         self.assertIn('"$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-exec', x86_pack)
-        # Pinned children: three crates at distinct image bases, maps beside the ELFs
-        # (kernel build.rs reads <elf>.map), manifest baked into the kernel, archive must carry all.
-        self.assertIn("for name in xhello xtrue xcount; do", x86_pack)
+        # Manifest commands: xcoreutils bins at distinct image bases, maps beside the
+        # ELFs, the archive manifest (no baked child metadata in the kernel), and the
+        # identity fields baked from the same semver source as .berryver.
+        self.assertIn("for name in true false sysinfo; do", x86_pack)
+        self.assertNotIn("xhello", x86_pack)
         self.assertIn("base=$((0x800000 + i * 0x800000))", x86_pack)
         self.assertIn('-C "link-arg=--image-base=$base"', x86_pack)
         self.assertIn('-C "link-arg=-Map=$td/$t/release/$name.map"', x86_pack)
-        # Archive manifest, not a baked list: the kernel embeds no child metadata.
         self.assertNotIn("BERRY_X86_CHILD_ELFS", x86_pack)
+        self.assertIn('semver=$(python3 tools/mkcpio.py --print-semver)', x86_pack)
+        self.assertIn('BERRYOS_VERSION="$semver"', x86_pack)
+        self.assertIn("BERRYOS_BOARD=x86-uefi-virt BERRYOS_FORM=server-headless", x86_pack)
+        self.assertIn("--manifest-path user/bins/xcoreutils/Cargo.toml", x86_pack)
         self.assertIn('python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest"', x86_pack)
-        for name in ("xhello", "xtrue", "xcount"):
+        for name in ("true", "false", "sysinfo"):
             self.assertIn(f'"{name}=$td/$t/release/{name}:$td/$t/release/{name}.map"', x86_pack)
         self.assertIn('"etc/x86-exec.manifest=$td/x86-exec.manifest"', x86_pack)
-        self.assertIn('"bin/xhello=$td/$t/release/xhello" "bin/xtrue=$td/$t/release/xtrue" "bin/xcount=$td/$t/release/xcount"', x86_pack)
+        self.assertIn('"bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo"', x86_pack)
         self.assertLess(x86_pack.index("x86-exec-manifest.py"), x86_pack.index("--features bsh-session,bsh-exec"))
         # -Map is outside cargo's fingerprint: the recipe must force a fresh link.
         self.assertIn("touch user/bins/bsh/src/main.rs", x86_pack)
@@ -180,7 +185,7 @@ esac
         smoke = smoke[:smoke.index("\n# ")]
         self.assertIn("tools/smoke-x86-headless-product.py", smoke)
         self.assertIn("out/products/x86-headless/evidence", smoke)
-        for name in ("xhello", "xtrue", "xcount"):
+        for name in ("true", "false", "sysinfo"):
             self.assertIn(f"$td/x86_64-unknown-linux-musl/release/{name}.map", smoke)
         self.assertIn("artifact_state=NOT_BUILT", image_product)
         self.assertNotIn("watch|phone|tablet)", image_product, "watch must not stay plan-only")
@@ -301,12 +306,12 @@ esac
             td / "x86_64-unknown-none/release/berry-x86": b"stub-kernel-x86",
             td / "x86_64-unknown-uefi/release/berrydump-x86.efi": b"stub-efi-x86",
         }
-        # Stand-in children: real ELF64 headers (the archive manifest tool checks
+        # Stand-in commands: real ELF64 headers (the archive manifest tool checks
         # e_entry against the map's _start) linked at 8+8i MiB, with stub addresses
         # the tool also reads from the map.
         import struct
         maps = {}
-        for i, name in enumerate(("xhello", "xtrue", "xcount")):
+        for i, name in enumerate(("true", "false", "sysinfo")):
             entry = 0x800000 + i * 0x800000 + 0x1000
             stubs = [entry + 0x100 + 0x10 * k for k in range(3)]
             elf = bytearray(4096)
@@ -324,8 +329,11 @@ esac
             path.write_text(text, encoding="utf-8")
         # The recipe touches each crate's source root to force a fresh link (-Map is
         # not fingerprinted) and later reads the children's link maps next to them.
-        for name in ("bsh", "xhello", "xtrue", "xcount"):
-            src = root / f"user/bins/{name}/src/main.rs"
+        src = root / "user/bins/bsh/src/main.rs"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_text("", encoding="utf-8")
+        for name in ("true", "false", "sysinfo"):
+            src = root / f"user/bins/xcoreutils/src/bin/{name}.rs"
             src.parent.mkdir(parents=True, exist_ok=True)
             src.write_text("", encoding="utf-8")
         bindir = root / "bin"
@@ -431,19 +439,24 @@ if os.environ.get("TAMPER_MANIFEST"):
         rootfs = args[args.index("--rootfs") + 1]
         self.assertTrue(rootfs.endswith("rootfs.cpio"))
         self.assertFalse((published / "static-route.txt").exists())
-        # ROOTFS.CPI = .berryver + bin/bsh + the three manifest children + the archive
+        # ROOTFS.CPI = .berryver + bin/bsh + the three manifest commands + the archive
         # manifest (kernel bsh-exec builds its window table from it; bin/* and the
         # manifest must be a closed set).
         from mkapp import _cpio_entries_typed
         from imgledger import fat_files
         archive = fat_files(image, ("/ROOTFS.CPI",))["/ROOTFS.CPI"]
         entries = {name.decode(): data for name, _, data in _cpio_entries_typed(archive)}
-        self.assertEqual(set(entries), {".berryver", "bin/bsh", "bin/xhello", "bin/xtrue", "bin/xcount",
+        self.assertEqual(set(entries), {".berryver", "bin/bsh", "bin/true", "bin/false", "bin/sysinfo",
                                         "etc/x86-exec.manifest"})
-        self.assertEqual(entries["bin/xhello"], artifacts[td / "x86_64-unknown-linux-musl/release/xhello"])
+        self.assertEqual(entries["bin/sysinfo"], artifacts[td / "x86_64-unknown-linux-musl/release/sysinfo"])
         self.assertEqual(entries["bin/bsh"], b"stub-bsh-x86")
+        # .berryver semver is the single identity source the recipe bakes into sysinfo.
+        stamp = entries[".berryver"].decode()
+        version = subprocess.run([sys.executable, "-B", "tools/mkcpio.py", "--print-semver"], cwd=ROOT,
+                                 capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(stamp, f"nogit|level {stamp.split('|')[1].split(' ')[1]}|v{version}")
         rows = [line.split(" ") for line in entries["etc/x86-exec.manifest"].decode().splitlines()]
-        self.assertEqual([r[0] for r in rows], ["xhello", "xtrue", "xcount"])
+        self.assertEqual([r[0] for r in rows], ["true", "false", "sysinfo"])
         # Window i sits at 8 + 8*i MiB; the stand-in entry is base + 0x1000.
         self.assertEqual([int(r[2], 16) for r in rows], [0x801000, 0x1001000, 0x1801000])
         self.assertEqual([int(r[1]) for r in rows], [4096, 4096, 4096])

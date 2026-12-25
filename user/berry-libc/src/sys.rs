@@ -293,7 +293,18 @@ pub struct Utsname {
 static UNAME_SYSNAME: [c_char; 8] = *b"BerryOS\0";
 static UNAME_NODENAME: [c_char; 6] = *b"berry\0";
 static UNAME_VERSION: [c_char; 18] = *b"berry-libc-shim-1\0";
-static UNAME_MACHINE: [c_char; 8] = *b"aarch64\0";
+/// utsname.machine = the target this libc shim was built for (uname identity
+/// must follow the guest, never a hard-coded architecture).
+#[cfg(target_arch = "aarch64")]
+pub const UNAME_MACHINE_STR: &str = "aarch64";
+#[cfg(target_arch = "x86_64")]
+pub const UNAME_MACHINE_STR: &str = "x86_64";
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+compile_error!("uname machine: unsupported target architecture");
+static UNAME_MACHINE: [c_char; UNAME_MACHINE_STR.len() + 1] = cstr_nul(UNAME_MACHINE_STR);
+// Guest-only crate (no host test target): the bound is proved at compile time and
+// the machine string is asserted on a real boot by the x86 product smoke (`uname`).
+const _: () = assert!(UNAME_MACHINE_STR.len() < UTS_FIELD_CAP, "uname machine must fit utsname");
 
 // 系统版本由 crate 随包快照提供，不读取消费方的 SDK 版本或任意环境覆盖。
 const UNAME_RELEASE_STR: &str = env!("BERRY_UNAME_RELEASE_SNAPSHOT");
