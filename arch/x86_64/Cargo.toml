@@ -25,6 +25,9 @@ bsh-stdio = ["bsh-start"]
 bsh-output = ["bsh-stdio"]
 bsh-input = ["bsh-output"]
 bsh-session = ["bsh-input"]
+# x86 客机时钟：CLOCK_READ/THREAD_SLEEP 两桩的烘焙与处理 + PIT 100Hz 时基放行
+# （产品盘 uptime/sleep 用；实验盘不启用，字节与行为零漂移）。
+bsh-clock = ["bsh-input"]
 
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }

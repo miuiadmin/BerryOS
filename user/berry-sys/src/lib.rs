@@ -64,6 +64,36 @@ mod x86_guest {
     const _: () = assert!(x86_wire::PROCESS_SPAWN == x86_wire::TAG | 0x54);
     #[cfg(feature = "x86-guest-spawn")]
     const _: () = assert!(x86_wire::PROCESS_LIST == x86_wire::TAG | 0x55);
+    #[cfg(feature = "x86-guest-clock")]
+    const _: () = assert!(x86_wire::CLOCK_READ == x86_wire::TAG | nr::CLOCK_READ as u32);
+    #[cfg(feature = "x86-guest-clock")]
+    const _: () = assert!(x86_wire::THREAD_SLEEP == x86_wire::TAG | nr::THREAD_SLEEP as u32);
+    #[cfg(feature = "x86-guest-clock")]
+    core::arch::global_asm!(
+        ".pushsection .text.berry_x86_clock,\"ax\",@progbits",
+        ".globl __berry_x86_clock_read",
+        ".hidden __berry_x86_clock_read",
+        ".type __berry_x86_clock_read,@function",
+        "__berry_x86_clock_read:",
+        "    movq %rcx, %r10",
+        "    movl $0x21520061, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_clock_read, .-__berry_x86_clock_read",
+        ".popsection",
+        ".pushsection .text.berry_x86_sleep,\"ax\",@progbits",
+        ".globl __berry_x86_thread_sleep",
+        ".hidden __berry_x86_thread_sleep",
+        ".type __berry_x86_thread_sleep,@function",
+        "__berry_x86_thread_sleep:",
+        "    movq %rcx, %r10",
+        "    movl $0x21520037, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_thread_sleep, .-__berry_x86_thread_sleep",
+        ".popsection",
+        options(att_syntax),
+    );
     #[cfg(feature = "x86-guest-input")]
     const _: () = assert!(x86_wire::OBJECT_WAIT_ONE == x86_wire::TAG | nr::OBJECT_WAIT_ONE as u32);
     #[cfg(feature = "x86-guest-input")]
@@ -117,6 +147,10 @@ mod x86_guest {
         pub(super) fn __berry_x86_guest_spawn(name: *const u8, len: usize) -> i32;
         #[cfg(feature = "x86-guest-spawn")]
         pub(super) fn __berry_x86_guest_programs(buf: *mut u8, cap: usize) -> isize;
+        #[cfg(feature = "x86-guest-clock")]
+        pub(super) fn __berry_x86_clock_read(clock_id: u32, out: *mut super::Time) -> super::Status;
+        #[cfg(feature = "x86-guest-clock")]
+        pub(super) fn __berry_x86_thread_sleep(deadline: super::Time) -> super::Status;
         #[cfg(feature = "x86-guest-input")]
         pub(super) fn __berry_x86_object_wait_one(h: u32, signals: u64, deadline: u64, observed: *mut u64) -> i32;
         pub(super) fn __berry_x86_process_exit(code: i32) -> !;
@@ -773,6 +807,12 @@ pub extern "C" fn berry_thread_exit() -> ! {
 /// deadline = 绝对 MONOTONIC 纳秒（与 clock_read 对称；已过点立即返 0）。
 #[no_mangle]
 pub extern "C" fn berry_thread_sleep(deadline: Time) -> Status {
+    #[cfg(all(feature = "x86-guest-clock", target_arch = "x86_64", target_env = "musl"))]
+    {
+        // x86 guest: the kernel sleeps on the same PIT tick source.
+        return unsafe { x86_guest::__berry_x86_thread_sleep(deadline) };
+    }
+    #[cfg(not(all(feature = "x86-guest-clock", target_arch = "x86_64", target_env = "musl")))]
     unsafe { sys(nr::THREAD_SLEEP, deadline as usize, 0, 0, 0, 0, 0) }
 }
 
@@ -1514,6 +1554,16 @@ pub extern "C" fn berry_event_create(options: u32, out: *mut Handle) -> Status {
 /// 映入每个 AS）——「新用户态跑旧内核」不在支持面（crate 状态即
 /// "the API moves with the kernel ABI"）。
 #[no_mangle]
+#[cfg(all(feature = "x86-guest-clock", target_arch = "x86_64", target_env = "musl"))]
+pub extern "C" fn berry_clock_read(clock_id: u32, out: *mut Time) -> Status {
+    // x86 guest: the kernel's PIT-quantised MONOTONIC clock (10 ms ticks).
+    if clock_id != CLOCK_MONOTONIC {
+        return -22; // EINVAL：x86 客机只有 MONOTONIC
+    }
+    unsafe { x86_guest::__berry_x86_clock_read(clock_id, out) }
+}
+
+#[cfg(not(all(feature = "x86-guest-clock", target_arch = "x86_64", target_env = "musl")))]
 pub extern "C" fn berry_clock_read(clock_id: u32, out: *mut Time) -> Status {
     if clock_id == CLOCK_MONOTONIC {
         if let Some(ns) = vdso_monotonic_ns() {
@@ -1528,6 +1578,8 @@ pub extern "C" fn berry_clock_read(clock_id: u32, out: *mut Time) -> Status {
 /// vDSO fast path 本体：读页头（magic+freq）→ `mrs cntvct_el0` → 同式换算。
 /// 页无效（旧页/未就绪）→ `None`（调用方回落 syscall）。
 #[inline]
+#[cfg_attr(all(feature = "x86-guest-clock", target_arch = "x86_64", target_env = "musl"),
+           allow(dead_code))] // x86 客机走内核 PIT 时钟，vDSO 快路径整条不在
 fn vdso_monotonic_ns() -> Option<Time> {
     // 非 aarch64（x86_64 host 测试面）：没有 CNTVCT_EL0 可读、页也不在——快路径
     // 整体不在，走「页未就绪」同一出口回落 syscall。`mrs` 不按架构裁掉的话，

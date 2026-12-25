@@ -42,10 +42,10 @@ def identity():
     return S["identity_of"]("0.2.1-beta.15", "x86-uefi-virt", "server-headless")
 
 
-def trace(sym, *, live_order=None, child_in_rejected=False, run_line=22, new_session=True):
-    """Parent landmarks for the 22 dialogue commands: live windows open at
+def trace(sym, *, live_order=None, child_in_rejected=False, run_line=25, new_session=True):
+    """Parent landmarks for the 25 dialogue commands: live windows open at
     #3 sysinfo, #5 true, #7 false, #9 seq, #11 seq, #18 true (Tab), #19 sysinfo
-    (Tab); #13 is rejected."""
+    (Tab); #13 is rejected; #20-22 are uptime / sleep 1 / uptime (builtins)."""
     entry, interactive, _, line, wait, leave = (sym[k] for k in B["SYMBOLS"])
     spawn = sym["spawn"]
     stubs = lambda name: [sym[f"{name}_{n}"] for n in S["CHILD_SYMBOLS"]]
@@ -62,11 +62,11 @@ def trace(sym, *, live_order=None, child_in_rejected=False, run_line=22, new_ses
     for _ in range(4):
         pcs += [wait, line]
     pcs += [wait, line, spawn, *stubs("true")]
-    # ... sy<TAB> (#19 window), echo (#20), echo (#21), exit (#22).
-    pcs += [wait, line, spawn, *stubs("sysinfo"), wait, line]
-    for _ in range(run_line - 21):
+    # ... sy<TAB> (#19 window), uptime/sleep 1/uptime (#20-22), echo/echo (#23-24), exit (#25).
+    pcs += [wait, line, spawn, *stubs("sysinfo")]
+    for _ in range(run_line - 19):
         pcs += [wait, line]
-    pcs += [wait, line, leave]
+    pcs += [leave]
     if new_session:
         pcs += [entry, interactive, wait]
     return pcs
@@ -105,6 +105,9 @@ class ReceiptTest(unittest.TestCase):
             "commit": None,
             "children": lambda d: (d / "receipt.json").write_text(json.dumps(
                 {**json.loads((d / "receipt.json").read_text()), "children": {"true": "zz"}})),
+            "clock": lambda d: (d / "receipt.json").write_text(json.dumps(
+                {**json.loads((d / "receipt.json").read_text()),
+                 "clock": {**json.loads((d / "receipt.json").read_text())["clock"], "sleep_wall_s": 0.01}})),
             "identity": lambda d: (d / "receipt.json").write_text(json.dumps(
                 {**json.loads((d / "receipt.json").read_text()),
                  "identity": {**json.loads((d / "receipt.json").read_text())["identity"], "machine": "aarch64"}})),
@@ -128,7 +131,7 @@ class ReceiptTest(unittest.TestCase):
     def test_exec_session_trace_validator(self):
         sym = symbols()
         ok = S["check_exec_session_path"](B, sym, trace(sym))
-        self.assertEqual(ok["run_line"], 22)
+        self.assertEqual(ok["run_line"], 25)
         self.assertEqual(ok["spawn_windows"], 8)
         self.assertEqual(ok["windows"], [["sysinfo", 5], ["true", 5], ["false", 5], ["seq", 5], ["seq", 5],
                                          ["true", 5], ["sysinfo", 5]])
@@ -145,13 +148,30 @@ class ReceiptTest(unittest.TestCase):
             "start not first": trace(sym, live_order=[sym["sysinfo___berry_x86_channel_recv"], sym["sysinfo__start"],
                                                        sym["sysinfo___berry_x86_channel_send"], sym["sysinfo___berry_x86_process_exit"]]),
             "child in rejected window": trace(sym, child_in_rejected=True),
-            "command drift": trace(sym, run_line=21),
+            "command drift": trace(sym, run_line=24),
             "no new session": trace(sym, new_session=False),
         }
         for label, pcs in bad.items():
             with self.subTest(label=label):
                 with self.assertRaises(ValueError):
                     S["check_exec_session_path"](B, sym, pcs)
+
+    def test_clock_record_is_bound_to_the_dialogue(self):
+        clocks = {"uptime": ["up 0s", "up 1s"], "sleep_wall_s": 1.0}
+        S["check_clocks"](clocks)
+        text = S["expected_dialogue"](B, ["0123abcd", "89abcdef"], identity(), clocks)
+        self.assertIn(b"bsh> uptime\nup 0s\nbsh> sleep 1\nbsh> uptime\nup 1s\nbsh> ", text)
+        bad = {
+            "equal": {"uptime": ["up 3s", "up 3s"], "sleep_wall_s": 1.0},
+            "backwards": {"uptime": ["up 3s", "up 2s"], "sleep_wall_s": 1.0},
+            "shape": {"uptime": ["up 3 s", "up 4s"], "sleep_wall_s": 1.0},
+            "too fast": {"uptime": ["up 0s", "up 1s"], "sleep_wall_s": 0.1},
+            "fields": {"uptime": ["up 0s", "up 1s"]},
+        }
+        for label, record in bad.items():
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError):
+                    S["check_clocks"](record)
 
     def test_identity_is_bound_to_the_dialogue(self):
         ident = identity()
@@ -160,7 +180,7 @@ class ReceiptTest(unittest.TestCase):
             b"os      BerryOS 0.2.1-beta.15", b"machine x86_64",
             b"board   x86-uefi-virt", b"form    server-headless"])
         tokens = ["0123abcd", "89abcdef"]
-        text = S["expected_dialogue"](B, tokens, ident)
+        text = S["expected_dialogue"](B, tokens, ident, {"uptime": ["up 0s", "up 1s"], "sleep_wall_s": 1.0})
         self.assertIn(b"uname\nBerryOS x86_64 0.2.1-beta.15\nbsh> echo $?\n0\n", text)
         self.assertIn(b"seq 2 4\n2\n3\n4\nbsh> echo $?\n0\n", text)
         self.assertIn(b"seq 9 x\nseq: usage: seq [FIRST] LAST\nbsh> echo $?\n1\n", text)
@@ -170,14 +190,16 @@ class ReceiptTest(unittest.TestCase):
                       b"type nosuch\nnosuch not found\nbsh> true \nbsh> sysinfo \nos      BerryOS 0.2.1-beta.15\n", text)
         self.assertNotIn(b"\t", text)
         self.assertNotIn(b"aarch64", text)
-        forged = S["expected_dialogue"](B, tokens, {**ident, "semver": "9.9.9"})
+        forged = S["expected_dialogue"](B, tokens, {**ident, "semver": "9.9.9"},
+                                         {"uptime": ["up 0s", "up 1s"], "sleep_wall_s": 1.0})
         self.assertNotEqual(text, forged)
 
     def test_expected_dialogue_matches_fixture_log(self):
         r = json.loads((self.ev / "receipt.json").read_text(encoding="utf-8"))
         self.assertEqual(hashlib.sha256(LOG).hexdigest(), r["log"])
-        self.assertEqual(r["schema"], "berry.x86-headless-product.v5")
-        self.assertEqual(B["body"](LOG), S["expected_dialogue"](B, r["tokens"], r["identity"]))
+        self.assertEqual(r["schema"], "berry.x86-headless-product.v6")
+        self.assertEqual(B["body"](LOG), S["expected_dialogue"](B, r["tokens"], r["identity"], r["clock"]))
+        S["check_clocks"](r["clock"])
         # The receipt's identity is the plan's: board/form + the archive stamp's semver.
         self.assertEqual(r["identity"], identity())
         self.assertEqual(r["board"], r["identity"]["board"])

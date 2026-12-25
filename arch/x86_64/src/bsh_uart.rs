@@ -55,11 +55,26 @@ pub(super) unsafe fn start() -> bool {
         return false;
     }
     pic_init();
-    outb(PIC1_DATA, 0xef);
-    outb(COM1 + 1, 0);
-    outb(COM1 + 2, 0x07); // FIFO, clear both queues, 1-byte trigger
-    outb(COM1 + 4, 0x0b);
-    inb(PIC1_DATA) == 0xef && inb(PIC2_DATA) == 0xff
+    #[cfg(feature = "bsh-clock")]
+    // Clock-enabled products: let IRQ0 (PIT 100 Hz, programmed below) through
+    // beside COM1 so the HLT waits of the shell accumulate MONOTONIC ticks.
+    // Experimental kernels keep the historical 0xef mask byte for byte.
+    {
+        pit_init();
+        outb(PIC1_DATA, 0xee);
+        outb(COM1 + 1, 0);
+        outb(COM1 + 2, 0x07); // FIFO, clear both queues, 1-byte trigger
+        outb(COM1 + 4, 0x0b);
+        return inb(PIC1_DATA) == 0xee && inb(PIC2_DATA) == 0xff;
+    }
+    #[cfg(not(feature = "bsh-clock"))]
+    {
+        outb(PIC1_DATA, 0xef);
+        outb(COM1 + 1, 0);
+        outb(COM1 + 2, 0x07); // FIFO, clear both queues, 1-byte trigger
+        outb(COM1 + 4, 0x0b);
+        inb(PIC1_DATA) == 0xef && inb(PIC2_DATA) == 0xff
+    }
 }
 
 pub(super) unsafe fn stop() -> bool {

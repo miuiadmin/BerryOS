@@ -42,8 +42,9 @@ fn main() {
         Some(arg) if arg == "--guest-exit" => &STUBS[..1],
         Some(arg) if arg == "--guest-stdio" => &STUBS[..3],
         Some(arg) if arg == "--guest-input" => &STUBS[..4],
-        Some(arg) if arg == "--guest-exec" => &STUBS[..],
-        _ => panic!("expected --guest-exit, --guest-stdio, --guest-input or --guest-exec"),
+        Some(arg) if arg == "--guest-exec" => &STUBS[..6],
+        Some(arg) if arg == "--guest-clock" => &STUBS[..],
+        _ => panic!("expected --guest-exit, --guest-stdio, --guest-input, --guest-exec or --guest-clock"),
     };
     assert!(args.next().is_none());
     for (stub, addr) in stubs.iter().zip(check_traps(&asm, &map, stubs)) {
@@ -238,7 +239,7 @@ struct Stub {
     trap: u64,
 }
 
-const STUBS: [Stub; 6] = [
+const STUBS: [Stub; 8] = [
     Stub {
         symbol: "__berry_x86_process_exit",
         section: ":(.text.berry_x86_exit)",
@@ -278,6 +279,22 @@ const STUBS: [Stub; 6] = [
         section: ":(.text.berry_x86_programs)",
         code: &[0xb8, 0x55, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3],
         trap: 5,
+    },
+    Stub {
+        symbol: "__berry_x86_clock_read",
+        section: ":(.text.berry_x86_clock)",
+        code: &[
+            0x49, 0x89, 0xca, 0xb8, 0x61, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3,
+        ],
+        trap: 8,
+    },
+    Stub {
+        symbol: "__berry_x86_thread_sleep",
+        section: ":(.text.berry_x86_sleep)",
+        code: &[
+            0x49, 0x89, 0xca, 0xb8, 0x37, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3,
+        ],
+        trap: 8,
     },
 ];
 
