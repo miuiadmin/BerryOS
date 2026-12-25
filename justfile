@@ -3544,7 +3544,7 @@ image-product product:
           cargo build --bin bsh --release --locked --manifest-path user/bins/bsh/Cargo.toml --target "$t" \
           --features berry-libc/x86-guest-input --features berry-sys/x86-guest-spawn --features x86-guest-exec \
           --features x86-guest-clock --features x86-guest-archive --features x86-guest-pipe \
-          --features x86-guest-ramfs
+          --features x86-guest-ramfs --features x86-guest-env
       bsh_elf="$td/$t/release/bsh"
       test -f "$bsh_elf" || { echo "image-product: x86 bsh 缺席 $bsh_elf"; exit 1; }
       "$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-ramfs
@@ -3556,7 +3556,7 @@ image-product product:
       # （mkcpio --print-semver = 根 Cargo.toml [workspace.package].version）。
       semver=$(python3 tools/mkcpio.py --print-semver)
       i=0
-      for name in true false sysinfo seq wc; do
+      for name in true false sysinfo seq wc printenv; do
         base=$((0x800000 + i * 0x800000))
         cenc=""
         for f in -C linker=rust-lld -C relocation-model=static -C link-self-contained=no \
@@ -3570,15 +3570,16 @@ image-product product:
             --target "$t" --features berry-libc/x86-guest-stdio
         i=$((i + 1))
       done
-      # 窗序 = 清单序 = 镜像基址序（8+8i MiB）：true、false、sysinfo、seq、wc。
+      # 窗序 = 清单序 = 镜像基址序（8+8i MiB）：true、false、sysinfo、seq、wc、printenv。
       python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest" \
           "true=$td/$t/release/true:$td/$t/release/true.map" \
           "false=$td/$t/release/false:$td/$t/release/false.map" \
           "sysinfo=$td/$t/release/sysinfo:$td/$t/release/sysinfo.map" \
           "seq=$td/$t/release/seq:$td/$t/release/seq.map" \
-          "wc=$td/$t/release/wc:$td/$t/release/wc.map"
+          "wc=$td/$t/release/wc:$td/$t/release/wc.map" \
+          "printenv=$td/$t/release/printenv:$td/$t/release/printenv.map"
       (cd arch/x86_64 && CARGO_TARGET_DIR="$td" BERRY_X86_BSH_ELF="$bsh_elf" BERRY_X86_BSH_MAP="$td/bsh.map" \
-          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs)
+          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env)
       kernel="$td/x86_64-unknown-none/release/berry-x86"
       test -f "$kernel" || { echo "image-product: x86 内核缺席 $kernel"; exit 1; }
       CARGO_TARGET_DIR="$td" cargo build --locked --release --manifest-path bootloader/berrydump/Cargo.toml \
@@ -3587,7 +3588,7 @@ image-product product:
       test -f "$efi" || { echo "image-product: BOOTX64.EFI 源缺席 $efi"; exit 1; }
       python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
           "bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo" \
-          "bin/seq=$td/$t/release/seq" "bin/wc=$td/$t/release/wc" \
+          "bin/seq=$td/$t/release/seq" "bin/wc=$td/$t/release/wc" "bin/printenv=$td/$t/release/printenv" \
           "etc/x86-exec.manifest=$td/x86-exec.manifest" \
           "etc/motd=products/x86-headless/motd" "etc/profile.bsh=$profile"
       HOST=$(rustc -vV | sed -n 's/^host: //p')
@@ -3742,7 +3743,8 @@ smoke-x86-headless-product ovmf_code ovmf_vars:
         "$td/x86_64-unknown-linux-musl/release/false.map" \
         "$td/x86_64-unknown-linux-musl/release/sysinfo.map" \
         "$td/x86_64-unknown-linux-musl/release/seq.map" \
-        "$td/x86_64-unknown-linux-musl/release/wc.map"
+        "$td/x86_64-unknown-linux-musl/release/wc.map" \
+        "$td/x86_64-unknown-linux-musl/release/printenv.map"
 
 # 宿主设备壳（ADR #62）：tools/berry = host-only 独立 workspace。根 .cargo/config.toml
 # 把 build.target 锁成 aarch64-unknown-none，故必须显式 --target <host>；裸 cargo build

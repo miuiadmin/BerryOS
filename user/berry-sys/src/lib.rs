@@ -68,6 +68,20 @@ mod x86_guest {
     const _: () = assert!(x86_wire::CLOCK_READ == x86_wire::TAG | nr::CLOCK_READ as u32);
     #[cfg(feature = "x86-guest-clock")]
     const _: () = assert!(x86_wire::THREAD_SLEEP == x86_wire::TAG | nr::THREAD_SLEEP as u32);
+    #[cfg(feature = "x86-guest-env")]
+    core::arch::global_asm!(
+        ".pushsection .text.berry_x86_env_load,\"ax\",@progbits",
+        ".globl __berry_x86_env_load",
+        ".hidden __berry_x86_env_load",
+        ".type __berry_x86_env_load,@function",
+        "__berry_x86_env_load:",
+        "    movl $0x2152005f, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_env_load, .-__berry_x86_env_load",
+        ".popsection",
+        options(att_syntax),
+    );
     #[cfg(feature = "x86-guest-ramfs")]
     core::arch::global_asm!(
         ".pushsection .text.berry_x86_ramfs_list,\"ax\",@progbits",
@@ -259,6 +273,8 @@ mod x86_guest {
         pub(super) fn __berry_x86_thread_sleep(deadline: super::Time) -> super::Status;
         #[cfg(feature = "x86-guest-archive")]
         pub(super) fn __berry_x86_archive_list(buf: *mut u8, cap: usize) -> isize;
+        #[cfg(feature = "x86-guest-env")]
+        pub(super) fn __berry_x86_env_load(blob: *const u8, len: usize) -> i32;
         #[cfg(feature = "x86-guest-ramfs")]
         pub(super) fn __berry_x86_ramfs_list(buf: *mut u8, cap: usize) -> isize;
         #[cfg(feature = "x86-guest-ramfs")]
@@ -316,6 +332,14 @@ mod x86_guest {
 }
 
 // —— 基础类型（§8.4；宽度属 G2 冻结面：handle u32 / rights u64 / status i32 / time u64）——
+
+/// Preload the next spawn's environment (`K=V\0…`, ≤ 192 B): the child's libc
+/// receives it as the bootstrap second message and installs `environ`.
+#[cfg(all(feature = "x86-guest-env", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_env_load(blob: &[u8]) -> i32 {
+    // SAFETY: the stub reads only the given contiguous bytes.
+    unsafe { x86_guest::__berry_x86_env_load(blob.as_ptr(), blob.len()) }
+}
 
 /// RAM file names as a NUL-separated list (listxarg-style sizing).
 #[cfg(all(feature = "x86-guest-ramfs", target_arch = "x86_64", target_env = "musl"))]

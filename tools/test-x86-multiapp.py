@@ -293,9 +293,9 @@ def reject_manifests(good, pairs):
         'entry-drift': '\n'.join([rows[0], ' '.join([name1, length1, f'{int(entry1, 16) + 16:x}', *stubs1])]
                                   + rows[2:]) + '\n',
         'duplicate-name': '\n'.join([rows[0], rows[0], rows[2]]) + '\n',
-        # Window table holds five programs: a sixth row is over the cap.
+        # Window table holds six programs: a seventh row is over the cap.
         'over-cap': good + ''.join(f'{name} {length} {rest[0]} {rest[1]} {rest[2]} {rest[3]}\n'
-                                   for name in ('xfourth', 'xfifth', 'xsixth')),
+                                   for name in ('xfourth', 'xfifth', 'xsixth', 'xseventh')),
     }
 
 

@@ -41,6 +41,9 @@ x86-guest-pipe = ["x86-guest-exit"]
 # x86 RAM 文件：RAMFS_LIST/READ/WRITE/REMOVE 四桩——产品盘 `>`/`>>`/cat/rm 的
 # 无 fs 档（关机即失的扁平 RAM 暂存面）；实验盘不启用。
 x86-guest-ramfs = ["x86-guest-exit"]
+# x86 环境消息：ENV_LOAD 桩——为下一次 spawn 预灌 `K=V\0…` 环境块（processargs v1.1 消息二），
+# 子进程 libc 二收进 environ；实验盘不启用。
+x86-guest-env = ["x86-guest-exit"]
 
 [dependencies]
 # W3-Q106：vDSO 页布局/换算单源（berry_clock_read MONOTONIC fast path

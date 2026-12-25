@@ -94,7 +94,7 @@ pub(super) const CHILD_NAME_MAX: usize = 11;
 /// guard = four l2 slots per window, from l2 entry 4): the archive manifest may
 /// list at most this many programs.
 #[cfg(feature = "bsh-exec")]
-pub(super) const CHILD_CAP: usize = 5;
+pub(super) const CHILD_CAP: usize = 6;
 #[cfg(feature = "bsh-exec")]
 const MANIFEST: &str = "etc/x86-exec.manifest";
 #[cfg(feature = "bsh-exec")]
@@ -110,9 +110,12 @@ static CHILD_FILES: [core::sync::atomic::AtomicPtr<u8>; CHILD_CAP] = [
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
 ];
 #[cfg(feature = "bsh-exec")]
 static CHILD_LENS: [AtomicUsize; CHILD_CAP] = [
+    AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
@@ -171,7 +174,7 @@ global_asm!(
     ".balign 4096",
     ".globl child_pt",
     "child_pt:",
-    ".zero 61440",
+    ".zero 73728",
     // Dedicated kernel stack for the second-window run: every child syscall
     // re-enters the dispatch chain from sys_kstack_top, so the whole run
     // (including the enter_user resume frame and its iret block) must stay
@@ -200,7 +203,7 @@ extern "C" {
     static mut bsh_pt: [u64; 1536];
     static __kernel_end: u8;
     #[cfg(feature = "bsh-exec")]
-    static mut child_pt: [u64; 7680];
+    static mut child_pt: [u64; 9216];
     #[cfg(feature = "bsh-exec")]
     static sys_kstack_top: u8;
     #[cfg(feature = "bsh-exec")]
@@ -268,6 +271,13 @@ pub(super) unsafe fn channel(nr: u64, handle: u64, rip: u64, tail: [usize; 4]) -
                         }
                         Err(e) => Some(e),
                     };
+                }
+                // Bootstrap second message: the preloaded environment.
+                #[cfg(feature = "bsh-env")]
+                if handle == 1 && CHILD_SESSION.raw() == bsh_channel::DELIVERED_WITH_ENV {
+                    let len = ENV_LEN.load(Ordering::Acquire);
+                    let buffer: &'static [u8; ENV_MAX] = unsafe { &*core::ptr::addr_of!(ENV_BUF) };
+                    return Some(CHILD_SESSION.receive_env(handle, tail, &buffer[..len], spec.stack, stack));
                 }
                 #[cfg(feature = "bsh-pipe")]
                 {
@@ -530,6 +540,14 @@ unsafe fn execute_child() -> Option<i64> {
     // Install the child's FS base before the first user instruction: the
     // crt0 reads fs:[0] immediately. run_child restores the parent's FS.
     wrmsr(FS, tp);
+    // A preloaded environment turns the bootstrap into a two-message grant.
+    #[cfg(feature = "bsh-env")]
+    if ENV_LEN.load(Ordering::Acquire) > 0 {
+        CHILD_SESSION.grant_once_env();
+    } else {
+        CHILD_SESSION.grant_once();
+    }
+    #[cfg(not(feature = "bsh-env"))]
     CHILD_SESSION.grant_once();
     EXIT_RIP.store(spec.exit + 7, Ordering::Relaxed);
     for n in spec.l2_n..spec.l2_n + 3 {
@@ -692,6 +710,8 @@ unsafe fn run_child() -> i64 {
     let result = execute_child().unwrap_or(-6);
     #[cfg(feature = "bsh-pipe")]
     pipe_finish();
+    #[cfg(all(feature = "bsh-env", not(feature = "bsh-pipe")))]
+    env_finish();
     // The child window is already revoked; reinstate the parent verbatim.
     for (n, word) in (1..=3).zip(saved_parent) {
         l2.add(n).write_volatile(word);
@@ -779,6 +799,49 @@ pub(super) unsafe fn programs(nr: u64, ptr: usize, rip: u64, cap: usize) -> Opti
     Some(required as isize)
 }
 
+/// Environment message (`bsh-env`): the parent preloads a NUL-separated
+/// `K=V` blob for the next spawn; the child's libc receives it as the bootstrap
+/// second message and installs `environ` (processargs v1.1 消息二).
+#[cfg(feature = "bsh-env")]
+const ENV_MAX: usize = 192;
+#[cfg(feature = "bsh-env")]
+static mut ENV_BUF: [u8; ENV_MAX] = [0; ENV_MAX];
+#[cfg(feature = "bsh-env")]
+static ENV_LEN: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "bsh-env")]
+fn env_endpoint() -> Option<(usize, u32)> {
+    Some((env!("BERRY_BSH_ENV_LOAD").parse().ok()?, x86_wire::PROCESS_ENV_LOAD))
+}
+
+/// ENV_LOAD (blob ≤ 192 B, every source page validated in ≤ 256-byte chunks
+/// before any copy) for the parent shell; consumed by the next spawn.
+#[cfg(feature = "bsh-env")]
+pub(super) unsafe fn env_load(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> Option<isize> {
+    let (stub, word) = env_endpoint()?;
+    if nr != u64::from(word) || rip != stub as u64 + 7 {
+        return None;
+    }
+    let len = tail[0];
+    if len > ENV_MAX {
+        return Some(-22);
+    }
+    let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
+    let mut at = arg;
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(256);
+        if !bsh_channel::readable(at, n, BASE, END, |i| unsafe { pt.add(i).read_volatile() }) {
+            return Some(-14);
+        }
+        at += n;
+        left -= n;
+    }
+    unsafe { core::ptr::copy_nonoverlapping(arg as *const u8, core::ptr::addr_of_mut!(ENV_BUF) as *mut u8, len) };
+    ENV_LEN.store(len, Ordering::Release);
+    Some(0)
+}
+
 /// Pipes for the parent shell (`bsh-pipe`): the child's stdout is captured
 /// into kernel memory instead of the console, drained by CAPTURE_READ; the
 /// next spawn's stdin is preloaded by STDIN_LOAD and handed to the child as
@@ -816,6 +879,15 @@ fn pipe_begin(capture: bool) {
 fn pipe_finish() {
     CAPTURE_ON.store(false, Ordering::Relaxed);
     STDIN_LEN.store(0, Ordering::Release);
+    #[cfg(feature = "bsh-env")]
+    ENV_LEN.store(0, Ordering::Release); // preloaded environment is single-shot
+}
+
+/// End of a spawn without `bsh-pipe`: the preloaded environment is still
+/// single-shot.
+#[cfg(all(feature = "bsh-env", not(feature = "bsh-pipe")))]
+fn env_finish() {
+    ENV_LEN.store(0, Ordering::Release);
 }
 
 /// Child stdout while capturing: append to the kernel buffer, counting what
@@ -1557,6 +1629,16 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
         if code[..4] != [0x49, 0x89, 0xca, 0xb8]
             || code[4..8] != word.to_le_bytes()
             || code[8..] != [0x0f, 5, 0xc3]
+        {
+            return None;
+        }
+    }
+    #[cfg(feature = "bsh-env")]
+    {
+        let (stub, _) = env_endpoint()?;
+        if flags(&image, stub & !4095) != 5 || flags(&image, (stub + 7) & !4095) != 5
+            || core::slice::from_raw_parts(stub as *const u8, 8)
+                != [0xb8u8, 0x5f, 0, 0x52, 0x21, 0x0f, 5, 0xc3]
         {
             return None;
         }
