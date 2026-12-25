@@ -12,7 +12,7 @@ name: Release
 #           → OVMF 自举冒烟（q35 + pflash，无 QEMU 专载路径）→ 第三个
 #           raw 产物束（berryos-x86-vm）。
 #   x86-image 另行产出经过无串口窗口/无显卡/损坏组件对照的 x86_64 mini Shell 预览盘。
-#   attach  只在 tag 上跑：把 image 与 x86-image 作业的四束产物挂到同名草稿，不覆盖已有附件。草稿不
+#   attach  只在 tag 上跑：把 image 与 x86-image 作业的五束产物挂到同名草稿，不覆盖已有附件。草稿不
 #           存在时等它出现（最多 10 分钟），仍没有就让附件作业失败——不替人建 Release、
 #           不改说明。
 #
@@ -233,7 +233,7 @@ jobs:
             out/shell-aarch64/SHA256SUMS.txt
 
   x86-image:
-    name: x86_64 EFI disk (berrydump bring-up image + OVMF boot)
+    name: x86_64 EFI disks (berrydump bring-up image, Shell preview, pure-Shell product disk)
     # 仓库条件同 image：绑定本仓（OVMF 自举与产物面）。
     if: github.repository == 'miuiadmin/BerryOS'
     runs-on: ubuntu-24.04
@@ -260,7 +260,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.97.0
-          targets: x86_64-unknown-uefi,x86_64-unknown-none
+          targets: x86_64-unknown-uefi,x86_64-unknown-none,x86_64-unknown-linux-musl
 
       - name: 工具链地板（与本地同一脚本）
         run: bash tools/floor-check.sh
@@ -327,6 +327,22 @@ jobs:
           if-no-files-found: error
           path: out/x86-shell/
 
+      # x86 纯 Shell 发行册（core-x86_64）：GPT + FAT32 产品原盘，EFI 自举到 bsh，
+      # 清单命令 / 管道 / RAM 文件齐备；与 ARM64 core 版别同形（来宾架构各建一盘）。
+      - name: x86_64 纯 Shell 产品原盘（GPT 产品盘 + OVMF 串口冒烟 v9 + 发行束）
+        run: |
+          set -eu
+          just image-product x86-headless
+          bash tools/stage-x86-headless-bundle.sh             /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_VARS_4M.fd out/x86-headless
+
+      - name: Archive x86_64 pure-Shell product bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: berryos-x86-headless
+          retention-days: 30
+          if-no-files-found: error
+          path: out/x86-headless/
+
   attach:
     name: Attach verified image to the Release
     needs: [image, x86-image]
@@ -359,6 +375,7 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --name berryos-shell-vm --dir bundle-shell
           gh run download "$GITHUB_RUN_ID" --name berryos-x86-vm --dir bundle-x86
           gh run download "$GITHUB_RUN_ID" --name berryos-x86-shell-preview --dir bundle-x86-shell
+          gh run download "$GITHUB_RUN_ID" --name berryos-x86-headless --dir bundle-x86-headless
 
       - name: 从标签提交重算组件清单，核对本次构建
         working-directory: source
@@ -378,7 +395,7 @@ jobs:
           python3 -B tools/check-version-sources.py > "$RUNNER_TEMP/attach-version-sources.json"
           cat "$RUNNER_TEMP/attach-version-sources.json" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 只补齐预发布草稿并回读四族摘要
+      - name: 只补齐预发布草稿并回读五族摘要
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -398,11 +415,13 @@ jobs:
           (cd bundle-shell && sha256sum --check --strict SHA256SUMS.txt)
           (cd bundle-x86 && sha256sum --check --strict SHA256SUMS.txt)
           (cd bundle-x86-shell && sha256sum --check --strict SHA256SUMS.txt)
-          # Release 资产按 basename 扁平命名。四束的清单共用一个记录；
+          (cd bundle-x86-headless && sha256sum --check --strict SHA256SUMS.txt)
+          # Release 资产按 basename 扁平命名。五束的清单共用一个记录；
           # 如记录漂移，必须在上传前失败，而非用 --clobber 相互覆盖。
           cmp bundle-image/build-record.json bundle-shell/build-record.json
           cmp bundle-image/build-record.json bundle-x86/build-record.json
           cmp bundle-image/build-record.json bundle-x86-shell/build-record.json
+          cmp bundle-image/build-record.json bundle-x86-headless/build-record.json
           # Keep build paths stable. Publish one versioned name per edition.
           python3 source/tools/release_assets.py . public-assets --tag "$TAG"
           (cd public-assets && sha256sum --check --strict ./*.sha256)
@@ -421,6 +440,8 @@ jobs:
           cat "$RUNNER_TEMP/release-set.json" >> "$GITHUB_STEP_SUMMARY"
           python3 source/tools/verify-x86-mini.py public-assets --require-storage \
             --release-record public-assets/build-record.json
+          # x86 纯 Shell 发行册：原盘结构（EFI/内核机器、bin/bsh、清单行、版本戳）按同源本地检查器复核。
+          python3 source/tools/local_editions.py --identify "public-assets/berryos-${TAG#v}-core-x86_64.img"
           python3 -B source/tools/attach_draft.py public-assets --tag "$TAG" \
             --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --draft-id "$rid"
           echo "草稿附件核验完成：$TAG；仍未公开。" >> "$GITHUB_STEP_SUMMARY"

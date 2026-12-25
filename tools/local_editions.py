@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCES = {
     'full': 'gpt/berryos.img', 'shell': 'gpt/berryos-shell.img',
     'preview': 'berryos-x86_64-shell-preview.img', 'diagnostic': 'berrydump-x86_64.img',
+    'x86-headless': 'products/x86-headless/berryos-x86-headless.img',
 }
 
 
@@ -49,6 +50,24 @@ def inspect(path, variant, version):
         elf_machine(entries.get(b'bin/mini', b''), 62, 'bin/mini')
         if version and entries.get(b'etc/version', b'').strip() != version.encode():
             raise ValueError('stale Core Preview version')
+    elif variant == 'x86-headless':
+        # Product disk: bsh plus the manifest commands, the manifest itself and
+        # the version stamp travel inside ROOTFS.CPI (tools/verify-product-image.py
+        # binds the on-disk bytes to the build sources at build time).
+        files = fat_files(path, (efi, '/KERNEL.ELF', '/ROOTFS.CPI'))
+        elf_machine(files['/KERNEL.ELF'], 62, '/KERNEL.ELF')
+        entries = {n: (mode, body) for n, mode, body in _cpio_entries_typed(files['/ROOTFS.CPI'])}
+        bsh = entries.get(b'bin/bsh')
+        if bsh is None or bsh[0] & 0o170000 != 0o100000 or not bsh[0] & 0o111:
+            raise ValueError(f'{path}: missing executable bin/bsh')
+        manifest_text = entries.get(b'etc/x86-exec.manifest', (0, b''))[1].decode('ascii', 'replace')
+        rows = [line.split() for line in manifest_text.splitlines() if line.strip()]
+        # Row shape = tools/x86-exec-manifest.py: name, decimal length, four hex words.
+        if not rows or any(len(r) != 6 or not r[1].isdigit() for r in rows) or any(
+                b'bin/' + r[0].encode() not in entries for r in rows):
+            raise ValueError(f'{path}: manifest rows do not match the archive')
+        if version and b'|v' + version.encode() not in entries.get(b'.berryver', (0, b''))[1]:
+            raise ValueError(f'{path}: stale x86 pure-Shell version')
     else:
         raise ValueError('unknown edition')
     efi_machine(files[efi], 0x8664, efi)
