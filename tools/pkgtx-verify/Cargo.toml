@@ -1,0 +1,21 @@
+[package]
+name = "pkgtx-verify"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "BerryOS 桌面层包装配期验签 CLI（berry-assemble 调用：判定只由同一 berry-pkgtx 校验器给出，零第二份校验逻辑）"
+
+[[bin]]
+name = "pkgtx-verify"
+path = "src/main.rs"
+
+# 零外部依赖纪律（W1 lane：禁新外部依赖）——唯一依赖是仓内 berry-pkgtx
+# （tools/mkfat 链接 user/berry-* 同款 path 依赖先例）。
+[dependencies]
+berry-pkgtx = { path = "../../user/berry-pkgtx" }
+
+# 独立小工作区标记（tools/mkcpio 同款形态——根 workspace 自动上溯在此截断；
+# 根 .cargo/config.toml 锁 build.target=aarch64-unknown-none，宿主件靠
+# --manifest-path + 显式 --target 走 host 面）。
+[workspace]

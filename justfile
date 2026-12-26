@@ -964,6 +964,9 @@ test-host: check-contributor-links
     python3 -B tools/smoke-runtime-isolation.py --self-test
     cargo nextest run --manifest-path tools/mkapp/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/gensourceindex/Cargo.toml --target {{host}}
+    # 切片 4.5：装配期桌面层包验签 CLI（直链 user/berry-pkgtx 同一校验器；
+    # berry-assemble 注入期调用——unsigned/篡改包硬失败，不出镜像）。
+    cargo nextest run --manifest-path tools/pkgtx-verify/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/berryassemble/Cargo.toml --target {{host}}
     python3 -B tools/test-product-contract.py --self-test
     python3 -B tools/smoke-product-ready.py --self-test
@@ -2751,6 +2754,13 @@ test-host: check-contributor-links
     # 装卸、活应用迁移、四水位与 GUI 像素保持 NOT_PROVEN。
     python3 -B tools/smoke-desktop-online.py --self-test
     python3 -B tools/check-desktop-residue.py --self-test
+    # 切片 4.5：生产形桌面层装配期验签（Option B）——layer_install=signed
+    # 映射为合同 required 桌面服务 + etc/desktop-package 只经同一 berry-pkgtx
+    # 校验器（tools/pkgtx-verify）放行；unsigned/篡改/none 携包/缺桌面
+    # required 服务 = 装配硬失败；svcmgr 启动期零新代码（main.rs 基线字节）。
+    CARGO_TARGET_DIR=tools/pkgtx-verify/cargo-target cargo build --release --locked --offline \
+        --manifest-path tools/pkgtx-verify/Cargo.toml --target {{host}}
+    python3 -B tools/smoke-desktop-prod-install.py --self-test
 
     # 轮 08 BUI 装载换代首片（2026-12-19）：launcher 消费 berry-svcctl
     # parse_bui_clock_override 单源（BUI.HOT 合法纯文本帧覆盖状态栏时钟
