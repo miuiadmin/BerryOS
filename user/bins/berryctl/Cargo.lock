@@ -102,5 +102,6 @@ dependencies = [
  "berry-psproto",
  "berry-svcctl",
  "berry-sys",
+ "berry-telface",
  "berry-tierface",
 ]
