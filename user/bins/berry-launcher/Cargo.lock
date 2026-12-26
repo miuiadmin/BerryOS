@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "berry-appproto"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-appshell"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 dependencies = [
  "berry-appproto",
  "berry-gfx",
@@ -27,18 +27,18 @@ version = "0.1.0"
 
 [[package]]
 name = "berry-crypto"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 dependencies = [
  "berry-manifest",
 ]
 
 [[package]]
 name = "berry-fbcon"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-fsclient"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 dependencies = [
  "berry-fsproto",
  "berry-netdproto",
@@ -47,11 +47,11 @@ dependencies = [
 
 [[package]]
 name = "berry-fsproto"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-gfx"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 dependencies = [
  "berry-fbcon",
  "berry-tierface",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "berry-guiproto"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 dependencies = [
  "berry-manifest",
 ]
@@ -87,11 +87,11 @@ dependencies = [
 
 [[package]]
 name = "berry-layout"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-libc"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 dependencies = [
  "berry-fsclient",
  "berry-lifecycle",
@@ -105,27 +105,27 @@ dependencies = [
 
 [[package]]
 name = "berry-lifecycle"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-locale"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-manifest"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-mmap"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-netdproto"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-prefs"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 dependencies = [
  "berry-guiproto",
  "berry-locale",
@@ -134,47 +134,48 @@ dependencies = [
 
 [[package]]
 name = "berry-signal"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-strmem"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-svcctl"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-sys"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 dependencies = [
  "berry-telface",
+ "berry-tierface",
  "berry-vdsoface",
 ]
 
 [[package]]
 name = "berry-telface"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-text"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-tierface"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-tls"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-tzdb"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-ui"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 dependencies = [
  "berry-gfx",
  "berry-guiproto",
@@ -183,4 +184,4 @@ dependencies = [
 
 [[package]]
 name = "berry-vdsoface"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"

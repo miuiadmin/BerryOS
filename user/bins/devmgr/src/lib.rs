@@ -1,14 +1,14 @@
-//! devmgr lib —— 设备枚举/驱动匹配/服务状态报告纯面（bin 的可测核）。
+//! devmgr lib —— runtime-DTB/virtio 枚举、驱动匹配与资源观察计划纯面。
 //!
 //! devmgr v1（驱动子系统研究报告 §4.2 交付 1.1 的最小先行版）：devmgr
 //! v2 五件事（DTB 枚举 → 资源池 → 匹配 → 授权 → /svc 注册）里先落
-//! 「MMIO 槽枚举 + 驱动匹配 + 服务状态报告」纯观察半边——**不授权、
-//! 不拉起**（svcmgr 点名拉起链不动，v2 才做自动拉起）。
+//! 「运行时 DTB/显式 qemu-virt fallback + ResourcePlan」纯观察半边——
+//! **不授权、不拉起**（Interrupt/SMMU 原语与 svcmgr bootstrap gift wiring 留后续片）。
 //!
 //! 分层（Linux `bus_type` 形状的极小化身——枚举器 → 统一设备记录 →
 //! 匹配表，研究报告 §3.4 借形状清单）：
-//! - 枚举器 = [`SlotReader`] trait（真机臂 MMIO volatile 读在 bin 侧实现，
-//!   测试 mock 数组实现——零 IO 依赖进本 lib）；
+//! - 枚举器 = [`DtbSource`] + [`SlotReader`] trait（DTB host fixture/运行时
+//!   gift 适配器与 virtio mock 均可注入——零 IO 依赖进本 lib）；
 //! - 统一设备记录 = [`DeviceFound`]（slot/did/ven/ver 四域）；
 //! - 匹配表 = [`DRIVER_TABLE`]（设备 ID → 驱动绑定，单源）。
 //!
@@ -26,6 +26,13 @@
 extern crate alloc;
 
 pub mod dtb;
+pub use dtb::{
+    enumerate_and_plan, enumerate_board, render_resource_plan, resource_plan, AbsentPolicy,
+    BoardInventory, BoardKind, BoardScanError, BootstrapGiftDtbSource, DtbDeviceRecord,
+    DtbGiftHandle, DtbInventory, DtbScanError, DtbSource, DtbSourceError, DtbSourceKind,
+    DriverIsolation, GrantPlan, HostFixtureDtbSource, MmioRegion, PlanBuildError, PlanMarker,
+    PlanState, PrimitivePlan, ResourcePlan, ResourcePlanEntry, SmmuPlan,
+};
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -98,7 +105,7 @@ pub struct BadMagic {
 }
 
 /// 枚举产出：设备清单（槽号升序）+ 单槽异常表。
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeviceInventory {
     pub devices: Vec<DeviceFound>,
     pub anomalies: Vec<SlotAnomaly>,

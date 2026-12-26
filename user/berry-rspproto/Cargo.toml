@@ -13,3 +13,6 @@ edition = "2021"
 # host 测试经 justfile test-host 显式行跑。
 description = "BerryOS GDB remote serial protocol core: framing, request packets with reject replies, stop replies and AArch64 register numbers (devtools contract 1, kgdb-stub)"
 license = "Apache-2.0"
+
+[dependencies]
+berry-trapface = { path = "../../trapface" }

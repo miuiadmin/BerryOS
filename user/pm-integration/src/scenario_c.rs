@@ -130,9 +130,8 @@ fn sentinel_and_withdraw_boundaries() {
     assert_eq!(ChgDecision { limit_ma: 2400, reason: 0 }.limit_pct(0), None);
 }
 
-/// C-3 critical 停充+关机边界面：传感器 81°C 穿 critical → 三面同拍
-/// （发布 3 / 帽 25% / 票 0 停充——性能档 0 压过 JEITA NORMAL 1500）；
-/// 帽经桥入聚合点（低电/调度 hint 在席仍归热席——250kHz 最紧）；util
+/// C-3 Severe 停充边界面：传感器 81°C 穿 Severe → 三面同拍
+/// （发布 3 / 帽 65% / 票 750mA）；帽经桥入聚合点（低电/调度 hint 在席）；util
 /// 请求超帽被钳（eff = 帽值——「唯一输出面吃 eff」纪律）；坏拍后锁存
 /// 保持（帽/票不自动解除——关机边界的失败安全侧）。
 #[test]
@@ -145,25 +144,25 @@ fn critical_stop_charge_and_shutdown_boundary_face() {
     feed_battery(&mut core, 1, 8); // 低电 500kHz + 预充票 2400
     core.caps.set(berry_power::CAP_SRC_SCHEDHINT, Some(600_000)).unwrap();
 
-    // 穿 critical：三面同拍。
+    // 穿 Severe：三面同拍。
     let v = eval_tick(&mut eng, 81_000, &trips, 25_000);
-    assert_eq!((v.thermal_level, v.freq_cap_pct, v.charge_limit_ma), (3, 25, 0));
+    assert_eq!((v.thermal_level, v.freq_cap_pct, v.charge_limit_ma), (3, 65, 750));
     latch.commit(Ok(v));
     // 帽入席 → 聚合最紧归热席（250 < 500 < 600）。
     let cap_khz = match crate::thermal_cap_khz(v.freq_cap_pct, fmax).unwrap() {
         crate::ThermalCap::CapKhz(k) => k,
-        crate::ThermalCap::NoCap => panic!("critical 档必有帽"),
+        crate::ThermalCap::NoCap => panic!("Severe 档必有帽"),
     };
-    assert_eq!(cap_khz, 250_000);
+    assert_eq!(cap_khz, 650_000);
     core.caps.set(berry_power::CAP_SRC_THERMAL, Some(cap_khz)).unwrap();
     assert_eq!(
         core.caps.aggregate(),
-        Some(berry_power::CapDecision { cap_khz: 250_000, src: berry_power::CAP_SRC_THERMAL })
+        Some(berry_power::CapDecision { cap_khz: 500_000, src: berry_power::CAP_SRC_LOWBATT })
     );
-    // 停充票入席：min(0, 2400, 3840) = 0@JEITA。
+    // 热票入席：min(750, 2400, 3840) = 750@JEITA。
     core.votes.vote(CHG_SLOT_JEITA, v.charge_limit_ma, CHG_REASON_JEITA).unwrap();
     core.votes.vote_pct(CHG_SLOT_USER, 80, CHG_REASON_USER, CAP_UAH).unwrap();
-    assert_eq!(core.decide().chg, ChgDecision { limit_ma: 0, reason: CHG_REASON_JEITA });
+    assert_eq!(core.decide().chg, ChgDecision { limit_ma: 750, reason: CHG_REASON_JEITA });
     // 频率面：util 满忙 10 窗 → EWMA 752（0→128→240→338→423→498→563→
     // 620→670→714→752，α=1/8 折叠）→ req 734375 > 帽 → eff 钳帽值
     //（内核聚合点写面只吃 eff——req 是意图 eff 才可写）。
@@ -172,9 +171,9 @@ fn critical_stop_charge_and_shutdown_boundary_face() {
     }
     let d = core.decide();
     assert_eq!(d.freq.req_khz, 734_375);
-    assert_eq!(d.freq.eff_khz, 250_000);
+    assert_eq!(d.freq.eff_khz, 500_000);
 
-    // 坏拍（电池温出域）→ 拒面原子性 → 锁存保持 critical 三面；席/聚合/
+    // 坏拍（电池温出域）→ 拒面原子性 → 锁存保持 Severe 三面；席/聚合/
     // 票全保持（帽不自动解除——关机充电态由内核 trip+充电固件共保，本面
     // 只证用户态输出侧不松）。
     let sensors = [berry_thermal::SensorInput {
@@ -185,15 +184,15 @@ fn critical_stop_charge_and_shutdown_boundary_face() {
     }];
     let bad = eng.evaluate(&berry_thermal::Tick { sensors: &sensors, battery_temp_mc: 500_000 });
     assert!(bad.is_err());
-    let held: Verdict = latch.commit(bad).expect("critical 裁决在锁");
-    assert_eq!((held.thermal_level, held.freq_cap_pct, held.charge_limit_ma), (3, 25, 0));
-    assert_eq!(core.caps.aggregate().unwrap().cap_khz, 250_000);
-    assert_eq!(core.decide().chg.limit_ma, 0);
+    let held: Verdict = latch.commit(bad).expect("Severe 裁决在锁");
+    assert_eq!((held.thermal_level, held.freq_cap_pct, held.charge_limit_ma), (3, 65, 750));
+    assert_eq!(core.caps.aggregate().unwrap().cap_khz, 500_000);
+    assert_eq!(core.decide().chg.limit_ma, 750);
     // 电池帧轴独立：battery 真帧回升 50%（低电票撤——50 > 预充阈值 10）
-    // 后停充票仍 0@JEITA——JEITA 席持 critical 0 票不被电源域策略松动
+    // 后热票仍 750@JEITA——JEITA 席保持当前热票，不被电源域策略松动
     // （帧温 25°C 是电池遥测轴，JEITA 输入 = 热引擎 Tick.battery_temp_mc
     // 单源，两轴互不相干）。
     feed_battery(&mut core, 2, 50);
     assert_eq!(core.votes.get(CHG_SLOT_LOWBATT).unwrap(), None);
-    assert_eq!(core.decide().chg, ChgDecision { limit_ma: 0, reason: CHG_REASON_JEITA });
+    assert_eq!(core.decide().chg, ChgDecision { limit_ma: 750, reason: CHG_REASON_JEITA });
 }

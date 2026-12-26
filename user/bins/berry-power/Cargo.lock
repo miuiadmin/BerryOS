@@ -4,15 +4,15 @@ version = 4
 
 [[package]]
 name = "berry-emface"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-iprofile"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-polface"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 dependencies = [
  "berry-iprofile",
 ]
@@ -25,24 +25,33 @@ dependencies = [
  "berry-polface",
  "berry-pwproto",
  "berry-sys",
+ "berry-tierface",
 ]
 
 [[package]]
 name = "berry-pwproto"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
+dependencies = [
+ "berry-tierface",
+]
 
 [[package]]
 name = "berry-sys"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 dependencies = [
  "berry-telface",
+ "berry-tierface",
  "berry-vdsoface",
 ]
 
 [[package]]
 name = "berry-telface"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
+
+[[package]]
+name = "berry-tierface"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-vdsoface"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"

@@ -10,6 +10,7 @@ import re
 
 from release_assets import resolve
 from image_arch import ARCHITECTURES, verify_image_arch
+from imgledger import BOOT_ENTRIES, image_mismatches
 
 FILES = frozenset({"berryos.img", "manifest.txt", "boot-serial.log", "build-record.json"})
 SHELL_FILES = frozenset({"berryos-shell.img", "berryos-cli.manifest.txt", "cli-boot-serial.log", "build-record.json"})
@@ -85,21 +86,54 @@ def verify(directory, repository, commit, run_id, ref, event, variant="full", la
     return record
 
 
-def verify_boot_version(directory, version, variant="full", *, log_name=None):
+_IDENTITY_BANNER_RE = re.compile(
+    rb"BerryOS boot (?P<version>[0-9]+\.[0-9]+\.[0-9]+"
+    rb"(?:-beta\.[1-9][0-9]*)?) \((?P<ident>[0-9a-f]{12}) rustc"
+)
+
+
+def verify_boot_version(directory, version, variant="full", *, log_name=None,
+                        expected_ident=None):
+    """Check the first banner; identity mode waits for its complete SHA12 form.
+
+    Legacy calls retain the original first-line/version-only behavior.  With
+    ``expected_ident`` the gate uses gate20's complete-banner shape (identity
+    followed by `` rustc``), so a partial serial write cannot be mistaken for a
+    build identity.
+    """
     with file_at(directory, log_name or SERIAL_LOG[variant]).open("rb") as stream:
-        for line in stream:
-            _, marker, tail = line.partition(b"BerryOS boot ")
-            if not marker:
-                continue
-            banner = re.match(rb"([A-Za-z0-9.+-]+) \(", tail)
-            if not banner or banner[1].decode("ascii") != version:
-                raise ValueError("first boot banner version does not match build record")
-            break
+        if expected_ident is None:
+            for line in stream:
+                _, marker, tail = line.partition(b"BerryOS boot ")
+                if not marker:
+                    continue
+                banner = re.match(rb"([A-Za-z0-9.+-]+) \(", tail)
+                if not banner or banner[1].decode("ascii") != version:
+                    raise ValueError("first boot banner version does not match build record")
+                break
+            else:
+                raise ValueError("boot serial log has no BerryOS boot banner")
+            tail_lines = stream
         else:
-            raise ValueError("boot serial log has no BerryOS boot banner")
+            raw = stream.read()
+            match = _IDENTITY_BANNER_RE.search(raw)
+            if match is None:
+                raise ValueError("boot serial log has no complete BerryOS boot banner")
+            if match.group("version").decode("ascii") != version:
+                raise ValueError("first boot banner version does not match build record")
+            got_ident = match.group("ident").decode("ascii")
+            if got_ident != expected_ident:
+                raise ValueError(
+                    f"first boot banner SHA12 {got_ident} != expected {expected_ident}"
+                )
+            # Match from the complete banner onward.  Shell command evidence
+            # starts on the following serial lines, just as in legacy mode.
+            line_end = raw.find(b"\n", match.end())
+            tail_lines = raw[line_end + 1 if line_end >= 0 else len(raw):].splitlines(
+                keepends=True)
         if variant == "shell":
             stage = 0
-            for raw_line in stream:
+            for raw_line in tail_lines:
                 if b"BerryOS boot " in raw_line:
                     break  # Do not stitch the command result across boots.
                 line = raw_line.rstrip(b"\r\n")
@@ -139,20 +173,53 @@ def main():
                         help="check machine headers of the on-disk EFI loader, kernel and Shell")
     parser.add_argument("--require-variant-stamp", action="store_true",
                         help="with --require-arch, verify the direct-boot release variant in the rootfs")
+    parser.add_argument("--require-build-identity", action="store_true",
+                        help="verify the first complete banner SHA12, .berryver, and manifest identity")
+    parser.add_argument("--expected-level", type=int,
+                        help="platform level from this commit's tools/abi.toml")
     args = parser.parse_args()
     if args.require_variant_stamp and not args.require_arch:
         parser.error("--require-variant-stamp requires --require-arch")
+    if args.require_build_identity and not args.require_arch:
+        parser.error("--require-build-identity requires --require-arch")
+    if args.require_build_identity and args.expected_level is None:
+        parser.error("--require-build-identity requires --expected-level")
+    if args.expected_level is not None and args.expected_level < 0:
+        parser.error("--expected-level must be non-negative")
+    if args.expected_level is not None and not args.require_build_identity:
+        parser.error("--expected-level requires --require-build-identity")
     try:
         record = verify(args.directory, args.repository, args.commit, args.run_id, args.ref, args.event,
                         args.variant, args.layout)
         names = resolve(args.directory, args.variant)[0] if args.layout == "release" else {}
-        if args.require_boot_version or args.variant == "shell":
+        expected_ident = args.commit[:12] if args.require_build_identity else None
+        if args.require_boot_version or args.variant == "shell" or args.require_build_identity:
             verify_boot_version(args.directory, record["version"], args.variant,
-                                log_name=names.get(SERIAL_LOG[args.variant]))
+                                log_name=names.get(SERIAL_LOG[args.variant]),
+                                expected_ident=expected_ident)
         if args.require_arch:
             image = "berryos-shell.img" if args.variant == "shell" else "berryos.img"
-            verify_image_arch(file_at(args.directory, names.get(image, image)), args.require_arch,
-                              args.variant if args.require_variant_stamp else None)
+            image_path = file_at(args.directory, names.get(image, image))
+            verify_image_arch(
+                image_path, args.require_arch,
+                args.variant if args.require_variant_stamp else None,
+                expected_ident=expected_ident,
+                expected_level=args.expected_level,
+                expected_version=record["version"],
+            )
+            if args.require_build_identity:
+                # Local artifact bundles carry no public-name table; the Shell
+                # bundle keeps its manifest as berryos-cli.manifest.txt.
+                default_manifest = ("berryos-cli.manifest.txt" if args.variant == "shell"
+                                    else "manifest.txt")
+                manifest_name = names.get(default_manifest, default_manifest)
+                # Preserve CR bytes: Path.read_text() uses universal-newline
+                # translation and would turn a CRLF drift into a valid LF copy.
+                manifest = file_at(args.directory, manifest_name).read_bytes().decode("ascii")
+                bad = image_mismatches(image_path, manifest, BOOT_ENTRIES,
+                                       expected_level=args.expected_level)
+                if bad:
+                    raise ValueError("build identity manifest: " + "; ".join(bad))
     except (OSError, ValueError) as exc:
         parser.exit(1, f"image bundle verification failed: {exc}\n")
     print(json.dumps(record, sort_keys=True))

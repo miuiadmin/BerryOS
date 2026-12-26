@@ -856,6 +856,8 @@ test-host: check-contributor-links
     python3 -B tools/check-sdk-current.py
     python3 -B tools/check-berry-naming.py --self-test
     python3 -B tools/check-berry-naming.py
+    python3 -B tools/check-public-names.py --self-test
+    python3 -B tools/check-public-names.py
     python3 -B tools/check-version-sources.py --self-test
     python3 -B tools/check-version-sources.py
     python3 -B tools/test-x86-static-gate.py --self-test
@@ -882,6 +884,9 @@ test-host: check-contributor-links
     # berry-sched 不接：它依赖裸机 berry-hal-aarch64，宿主机不可编（Darwin 上
     # Mach-O 段名与 x18 保留寄存器非法），其测试只属目标机 ktest 面。
     cargo nextest run -p berry-aokface -p berry-asidface -p berry-balface -p berry-bandface -p berry-billface -p berry-bpface -p berry-chanface -p berry-dmface -p berry-dpgface -p berry-dtbface -p berry-emface -p berry-evface -p berry-frzface -p berry-fwcfgface -p berry-hdlface -p berry-hdrface -p berry-heapface -p berry-hofface -p berry-intface -p berry-iprofile -p berry-itally -p berry-lkface -p berry-memface -p berry-mm -p berry-numface -p berry-peltface -p berry-piface -p berry-polface -p berry-progface -p berry-psface -p berry-reapface -p berry-ringface -p berry-safeck -p berry-sliceface -p berry-soc-qcom-sdm660 -p berry-svcface -p berry-susface -p berry-telface -p berry-tickface -p berry-tierface -p berry-trapface -p berry-utrace -p berry-vmarface -p berry-vmoledger -p berry-vslotface -p berry-wakeface -p berry-wqmatch -p berry-wsrcface --target {{host}}
+    # 5.2 syscall trace host mutation matrix（codec/receipt/parser；kernel ring
+    # 与 QEMU leg 由 tools/smoke-syscall-trace.py 明示 NOT_RUN）。
+    python3 -B tools/test-syscall-trace.py --self-test
     # user 子工作区一次调用（76 包；白名单避开 berry-libc host 编译雷）
     cargo nextest run --manifest-path user/Cargo.toml -p berry-a11y -p berry-aiproto -p berry-amgrad -p berry-anrwatch -p berry-appproto -p berry-appshell -p berry-argv -p berry-bidi -p berry-blkproto -p berry-bootlog -p berry-bootprogress -p berry-cas -p berry-cbox -p berry-clockadj -p berry-confont -p berry-complete -p berry-crdt -p berry-crypto -p berry-delta -p berry-driver -p berry-fatfs -p berry-fbcon -p berry-fsclient -p berry-fsproto -p berry-fstree -p berry-gfx -p berry-gpuproto -p berry-guiproto -p berry-hal -p berry-hnsw -p berry-i18n -p berry-jobs -p berry-keystore -p berry-jsonmask -p berry-kvpool -p berry-layout -p berry-lex -p berry-lifecycle -p berry-loader -p berry-locale -p berry-manifest -p berry-mmap -p berry-netdproto -p berry-netproto -p berry-npuproto -p berry-pack -p berry-partition -p berry-pkgstage -p berry-pkgtx -p berry-poll -p berry-prefs -p berry-psproto -p berry-pwproto -p berry-recmenu -p berry-rspproto -p berry-rtc -p berry-shrink -p berry-signal -p berry-snapcore -p berry-spawngeo -p berry-storeproto -p berry-strmem -p berry-svcctl -p berry-tcp -p berry-tensor -p berry-termio -p berry-text -p berry-tls -p berry-tzdb -p berry-ucd -p berry-ui -p berry-unwind -p berry-vdsoface -p berry-verify -p berry-vqvec -p berry-wakeflood -p berry-watchdog -p berry-winplan --target {{host}}
     # 独立 manifest（按原 -p/--lib/--locked 分组保真）
@@ -889,6 +894,7 @@ test-host: check-contributor-links
     cargo nextest run --manifest-path user/bins/devmgr/Cargo.toml --lib --target {{host}}
     cargo nextest run --manifest-path user/bins/berry-power/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/bins/berry-thermal/Cargo.toml --target {{host}}
+    python3 -B tools/test-tier-pressure.py --self-test
     cargo nextest run --manifest-path user/berry-em/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/berry-slackface/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/pm-integration/Cargo.toml --target {{host}}
@@ -928,6 +934,7 @@ test-host: check-contributor-links
     cargo nextest run --manifest-path tools/mkapp/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/gensourceindex/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/berryassemble/Cargo.toml --target {{host}}
+    python3 -B tools/test-product-contract.py --self-test
     cargo nextest run --manifest-path tools/bctsrun/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path bootloader/berryboot/Cargo.toml -p berry-efi -p berry-slot --target {{host}}
     # berryboot 的 lib 里有 18 处 aarch64 专用 asm（tlbi / dsb / isb / dc / mrs 计数器）——
@@ -1078,6 +1085,9 @@ test-host: check-contributor-links
     python3 tools/tier-guard.py --self-test
     python3 tools/api1_manifest.py --check
     python3 tools/api1_manifest.py --selftest
+    # 切片 7.3：API v1 升档前置门（语义 wire 面保持 experimental + L4 stable 批四件证据；
+    # 只检查不升档；--sync 不得翻级由 sdk_ledger/sdk_facade_ledger 自检钉板）。
+    python3 tools/api1_manifest.py --promotion-check
     # 十维 Wave 41：Rust crate 宿主机测试接线门——带 #[test] 的工作区成员必须按
     # 包名 -p 进本 recipe，或在工具的 EXEMPT 表带理由豁免（selftest_guard 只盯
     # Python 件；mkbui/keystore/svcctl 漏接线与 fwcfgface/trapface 存量漏接判例族）。
@@ -1259,6 +1269,9 @@ test-host: check-contributor-links
     # 与 AArch64 号位；畸形与截断输入零 panic 且 loud 拒；客机 debugserver 与
     # 内核 kgdb-stub 共用这一份协议单源；no_std 零堆分配，零 unsafe 零依赖，
     # host 24 测〔帧 12 + 包体 10 + 号位 2〕）。
+    # 6.2 host half：真实 RSP 会话状态机的 framing/checksum、qSupported/qXfer、
+    # Z0/z0、线程+代数校验与断连恢复 receipt/mutation（TCG smoke 明确 NOT_RUN）。
+    python3 -B tools/test-rsp-session.py --self-test
     # ai-runtime §一.1 首刀：berry-aiproto（.bmod 页对齐模型容器格式
     # 纯函数面——BMOD v1 头/Ed25519 签名域/有界 TLV 超参数表/页对齐
     # 张量段表结构执法，零拷贝零分配，截尾与畸形输入零 panic，host 31 测〔含
@@ -2205,6 +2218,11 @@ test-host: check-contributor-links
     python3 -B tools/check-secrets-isolation.py
     python3 -B tools/test-handle-rights-contract.py --self-test
     python3 -B tools/test-handle-rights-contract.py
+    # 方向 9.3：manifest capability → runtime handle grant wiring ledger；
+    # 逐项对账 FsGrant/fs gifts、private WM/input gifts、net unserved 与
+    # berry-exec all-or-nothing mask，静态回执不冒充客机/硬件运行授权。
+    python3 -B tools/test-capability-grants.py --self-test
+    python3 -B tools/test-capability-grants.py
     # 方向 9 续片：非特权载荷先绕 content gate，再按策略档走 P3；
     # APPDEMO 特权载荷改动必须先 content denied。宿主合成矩阵不冒充 EFI。
     python3 -B tools/smoke-nonpriv-signed-app.py --self-test
@@ -2647,6 +2665,8 @@ test-host: check-contributor-links
     # 另由 host-tests.yml 镜像来源记录步直跑（纯只读 <1s）。
     python3 tools/docs-audit.py --self-test
     python3 tools/docs-audit.py --check
+    # 方向 5.1：统一结构化崩溃回执 host-only 适配器与离线验收。
+    python3 -B tools/test-crash-receipt.py --selftest
     # 轮 07 稳态通道阻断证据（2026-12-19）：desktop serve 仅 boot 自检窗可达，
     # 稳态 supervise() wait_many 集零 desktop 端点——4 变异矩阵钉死，防任何
     # steady_state=true 宣称（对拍面 = test-desktop-boundary reject_claims）。
@@ -2731,6 +2751,8 @@ test-host: check-contributor-links
     # berry_sdk::* 与 berry-ui 面共用 sdk_api.toml，各自独立双向对账。
     python3 tools/sdk_facade_ledger.py --check
     python3 tools/sdk_facade_ledger.py --selftest
+    # 7.3 升档门单跑行：stable 只落无头 core 且 spec/host test/musl 目标编译/QEMU 回执齐全。
+    python3 tools/sdk_facade_ledger.py --promotion-check
     python3 tools/design_ledger.py --selftest
     # 多平台镜像导出件自检（VMware/VirtualBox/QEMU 磁盘格式 + VM 模板）：
     # 合成小盘端到端导出三格式，转回 raw 与源盘逐字节等（容器无损），

@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Boot the same ARM64 kernel twice through ktest, without starting a reload."""
+"""Boot the same ARM64 kernel twice through ktest, without starting a reload.
+
+This selftest does not start the RSP server; the host RSP state machine is
+covered by ``tools/test-rsp-session.py``.  AArch64 trap wiring and the gated
+TCG debug smoke remain separate follow-up work.
+"""
 import argparse
 import hashlib
 import json
