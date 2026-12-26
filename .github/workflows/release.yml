@@ -154,7 +154,9 @@ jobs:
           python3 tools/verify-image-bundle.py out \
             --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
             --run-id "$GITHUB_RUN_ID" --ref "$GITHUB_REF" --event "$GITHUB_EVENT_NAME" \
-            --require-boot-version --require-arch aarch64 --require-variant-stamp
+            --require-boot-version --require-arch aarch64 --require-variant-stamp \
+            --require-build-identity \
+            --expected-level "$(python3 tools/bcts/abi_level.py tools/abi.toml)"
 
       # full 的 SHA256SUMS 只接受既有四项，清单另走作业摘要与跨作业对拍。
       - name: 对拍组件清单与镜像构建身份
@@ -203,6 +205,8 @@ jobs:
           cat out/shell-aarch64/SHA256SUMS.txt
           python3 tools/verify-image-bundle.py out/shell-aarch64 --variant shell \
             --require-arch aarch64 --require-variant-stamp \
+            --require-build-identity \
+            --expected-level "$(python3 tools/bcts/abi_level.py tools/abi.toml)" \
             --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
             --run-id "$GITHUB_RUN_ID" --ref "$GITHUB_REF" --event "$GITHUB_EVENT_NAME"
 
@@ -431,11 +435,13 @@ jobs:
           python3 -B source/tools/verify-x86-mini.py public-assets --manifest-only \
             --release-record public-assets/build-record.json > "$RUNNER_TEMP/attach-x86-static.json"
           cat "$RUNNER_TEMP/attach-x86-static.json" >> "$GITHUB_STEP_SUMMARY"
+          expected_level=$(python3 source/tools/bcts/abi_level.py source/tools/abi.toml)
           for variant in full shell; do
             python3 source/tools/verify-image-bundle.py public-assets --layout release \
               --variant "$variant" --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
               --ref "$GITHUB_REF" --event "$GITHUB_EVENT_NAME" --require-boot-version \
-              --require-arch aarch64 --require-variant-stamp
+              --require-arch aarch64 --require-variant-stamp \
+              --require-build-identity --expected-level "$expected_level"
           done
           python3 -B source/tools/verify-release-set.py public-assets \
             --tag "$TAG" --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
