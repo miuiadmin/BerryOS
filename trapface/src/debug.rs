@@ -14,6 +14,130 @@ pub const EC_WATCHPT_LOWER: u32 = 0x34;
 pub const EC_WATCHPT_CUR: u32 = 0x35;
 pub const EC_BRK_AARCH64: u32 = 0x3c;
 
+/// `BRK #imm16` immediate used by the BerryOS software-breakpoint target.
+///
+/// The kernel trap path only consumes an EL0 `BRK` carrying exactly this
+/// immediate; every other BRK (kernel `brk #0x42` self-tests, userland traps)
+/// keeps its historical policy.  `0xF000` is outside the immediates the
+/// in-tree ktest/asm templates use.
+pub const SOFTWARE_BREAKPOINT_IMM: u16 = 0xf000;
+
+/// AArch64 PSTATE.SS bit as it appears in an exception frame's SPSR.
+///
+/// The kernel only sets this bit after the explicit debug gift has opened the
+/// RSP channel.  Keeping the bit definition in trapface prevents the trap
+/// handler and the host-facing target from inventing different single-step
+/// encodings.
+pub const PSTATE_SS: u64 = 1 << 21;
+
+/// The architectural instruction emitted for `BRK #imm16`.
+#[inline]
+pub const fn brk_instruction(imm: u16) -> u32 {
+    0xd420_0000 | ((imm as u32) << 5)
+}
+
+/// A tiny, allocation-free software-breakpoint table.  It records the word
+/// replaced at each address so the kernel can restore it before a continue or
+/// single-step.  Hardware breakpoints/watchpoints deliberately have no write
+/// path here; they remain decode-only in v1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoftwareBreakpoint {
+    pub addr: u64,
+    pub original: u32,
+    pub imm: u16,
+    pub enabled: bool,
+}
+
+impl SoftwareBreakpoint {
+    pub const EMPTY: Self = Self { addr: 0, original: 0, imm: 0, enabled: false };
+}
+
+pub const SOFTWARE_BREAKPOINTS: usize = 8;
+
+/// The word the target plants for a software breakpoint (`BRK #0xF000`).
+pub const SOFTWARE_BREAKPOINT_WORD: u32 = brk_instruction(SOFTWARE_BREAKPOINT_IMM);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoftwareBreakpointTable {
+    slots: [SoftwareBreakpoint; SOFTWARE_BREAKPOINTS],
+}
+
+impl Default for SoftwareBreakpointTable {
+    fn default() -> Self {
+        Self { slots: [SoftwareBreakpoint::EMPTY; SOFTWARE_BREAKPOINTS] }
+    }
+}
+
+impl SoftwareBreakpointTable {
+    pub const fn new() -> Self {
+        Self { slots: [SoftwareBreakpoint::EMPTY; SOFTWARE_BREAKPOINTS] }
+    }
+
+    pub const fn slots(&self) -> &[SoftwareBreakpoint; SOFTWARE_BREAKPOINTS] {
+        &self.slots
+    }
+
+    /// Reserve an address and remember the instruction that will be replaced.
+    /// The caller performs the actual user-page write and cache maintenance.
+    pub fn insert(&mut self, addr: u64, original: u32, imm: u16) -> bool {
+        if addr & 3 != 0 || self.slots.iter().any(|s| s.enabled && s.addr == addr) {
+            return false;
+        }
+        let Some(slot) = self.slots.iter_mut().find(|s| !s.enabled && s.addr == 0) else {
+            return false;
+        };
+        *slot = SoftwareBreakpoint { addr, original, imm, enabled: true };
+        true
+    }
+
+    /// Mark a breakpoint as temporarily restored for a step/continue.  It is
+    /// retained so the trap handler can re-arm it after a single-step stop.
+    pub fn suspend(&mut self, addr: u64) -> Option<u32> {
+        let slot = self.slots.iter_mut().find(|s| s.enabled && s.addr == addr)?;
+        slot.enabled = false;
+        Some(slot.original)
+    }
+
+    pub fn rearm(&mut self, addr: u64) -> Option<u32> {
+        let slot = self.slots.iter_mut().find(|s| !s.enabled && s.addr == addr)?;
+        slot.enabled = true;
+        Some(brk_instruction(slot.imm))
+    }
+
+    /// Remove a breakpoint permanently, returning the saved instruction.
+    pub fn remove(&mut self, addr: u64) -> Option<u32> {
+        let i = self.slots.iter().position(|s| s.addr == addr && s.addr != 0)?;
+        let original = self.slots[i].original;
+        self.slots[i] = SoftwareBreakpoint::EMPTY;
+        Some(original)
+    }
+
+    pub fn find(&self, addr: u64) -> Option<SoftwareBreakpoint> {
+        self.slots.iter().copied().find(|s| s.addr == addr && s.addr != 0)
+    }
+
+    /// Is there an armed breakpoint exactly at `addr`?  A suspended entry
+    /// (restored for a step-over) does not count.
+    pub fn active_at(&self, addr: u64) -> bool {
+        self.slots.iter().any(|s| s.enabled && s.addr == addr)
+    }
+}
+
+#[inline]
+pub const fn enable_single_step(spsr: u64) -> u64 {
+    spsr | PSTATE_SS
+}
+
+#[inline]
+pub const fn disable_single_step(spsr: u64) -> u64 {
+    spsr & !PSTATE_SS
+}
+
+#[inline]
+pub const fn single_step_enabled(spsr: u64) -> bool {
+    spsr & PSTATE_SS != 0
+}
+
 /// AArch64 `BRK #imm16` 在 `ESR_EL1.ISS[15:0]` 的立即数提取（`0..=65535`）。
 #[inline]
 pub const fn brk_imm(esr: u64) -> u16 {
@@ -198,5 +322,25 @@ mod tests {
         wire[5] = 2;
         assert_eq!(DebugStopRecord::decode(&wire), None);
         assert_eq!(DebugStopRecord::decode(&wire[..103]), None);
+    }
+
+    #[test]
+    fn software_breakpoint_table_and_single_step_bits() {
+        let mut table = SoftwareBreakpointTable::new();
+        assert!(table.insert(0x4000, 0xd503_201f, 7));
+        assert_eq!(table.find(0x4000).unwrap().original, 0xd503_201f);
+        assert!(table.active_at(0x4000) && !table.active_at(0x4004));
+        assert_eq!(table.suspend(0x4000), Some(0xd503_201f));
+        assert!(!table.find(0x4000).unwrap().enabled);
+        assert!(!table.active_at(0x4000), "a suspended entry is not armed");
+        assert_eq!(table.rearm(0x4000), Some(brk_instruction(7)));
+        assert!(table.active_at(0x4000));
+        assert_eq!(table.remove(0x4000), Some(0xd503_201f));
+        assert!(table.find(0x4000).is_none());
+        assert_eq!(brk_instruction(0x1234), 0xd422_4680);
+        assert_eq!(SOFTWARE_BREAKPOINT_WORD, 0xd43e_0000);
+        assert!(!table.insert(0x4002, 0, 0), "unaligned address refused");
+        assert!(single_step_enabled(enable_single_step(0)));
+        assert!(!single_step_enabled(disable_single_step(PSTATE_SS)));
     }
 }

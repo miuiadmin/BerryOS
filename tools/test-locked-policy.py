@@ -122,8 +122,12 @@ def skipped(case):
     return {**expect(case), 'status': 'NOT_RUN', 'reason': case.skip}
 
 
-def verify(receipt, read_log, policy=None):
+def verify(receipt, read_log, policy=None, shard=None):
     rows = cases(policy)
+    if shard is not None:
+        index, count = shard
+        require(count >= 1 and 0 <= index < count, f'invalid shard: {shard!r}')
+        rows = [c for i, c in enumerate(rows) if i % count == index]
     require(receipt['schema'] == 'berry.signed-app.v1' and receipt['runtime_efi'] == 'NOT_PROVEN'
             and receipt['app_spawn'] == 'NOT_RUN' and receipt['hardware'] == 'NOT_PROVEN',
             'wrong scope for -kernel evidence')
