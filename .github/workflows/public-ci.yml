@@ -117,13 +117,14 @@ jobs:
       # -net none，不占固定端口）。逐个串行时占 ARM64 墙钟一半以上。
       # 2026-12-27 稳定性收口：3 路 QEMU TCG + 并发 cargo 夹具重编在 4 vCPU
       # runner 上会扰动内核 ktest 的时序敏感断言（实抓 PP-4：三态 avg 差
-      # 4152‰ 触发 kernel panic，PR415 ARM64 红）；降为 2 路并 export
-      # CARGO_BUILD_JOBS=1，避免多个 rustc 同时抢核，保留约 2/3 并行收益。
-      # 任一路红：xargs 非零退出 + 失败日志逐行回放。
+      # 4152‰ 触发 kernel panic，PR415 ARM64 红）；降为 2 路。实测
+      # CARGO_BUILD_JOBS=1 会把夹具重编串行化、并行批拖到 ~23min（PR417）；
+      # 改为每路 2 编译线程（2 路 ≤4 rustc + 2 QEMU 线程，仍低于 3 路默认
+      # 的过载），在稳定与速度间取平衡。任一路红：xargs 非零退出 + 失败日志回放。
       - name: ARM64 独立冒烟并行批（2 路 QEMU TCG）
         run: |
           set -uo pipefail
-          export CARGO_BUILD_JOBS=1
+          export CARGO_BUILD_JOBS=2
           mkdir -p out/logs/parallel
           cat > /tmp/arm64-smoke-jobs.txt <<'EOF'
           smoke-app-grants.py --output out/logs/app-grants
