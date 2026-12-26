@@ -856,6 +856,8 @@ test-host: check-contributor-links
     python3 -B tools/check-sdk-current.py
     python3 -B tools/check-berry-naming.py --self-test
     python3 -B tools/check-berry-naming.py
+    python3 -B tools/check-public-names.py --self-test
+    python3 -B tools/check-public-names.py
     python3 -B tools/check-version-sources.py --self-test
     python3 -B tools/check-version-sources.py
     python3 -B tools/test-x86-static-gate.py --self-test
@@ -889,6 +891,7 @@ test-host: check-contributor-links
     cargo nextest run --manifest-path user/bins/devmgr/Cargo.toml --lib --target {{host}}
     cargo nextest run --manifest-path user/bins/berry-power/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/bins/berry-thermal/Cargo.toml --target {{host}}
+    python3 -B tools/test-tier-pressure.py --self-test
     cargo nextest run --manifest-path user/berry-em/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/berry-slackface/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/pm-integration/Cargo.toml --target {{host}}
@@ -2201,6 +2204,11 @@ test-host: check-contributor-links
     python3 -B tools/check-secrets-isolation.py
     python3 -B tools/test-handle-rights-contract.py --self-test
     python3 -B tools/test-handle-rights-contract.py
+    # 方向 9.3：manifest capability → runtime handle grant wiring ledger；
+    # 逐项对账 FsGrant/fs gifts、private WM/input gifts、net unserved 与
+    # berry-exec all-or-nothing mask，静态回执不冒充客机/硬件运行授权。
+    python3 -B tools/test-capability-grants.py --self-test
+    python3 -B tools/test-capability-grants.py
     # 方向 9 续片：非特权载荷先绕 content gate，再按策略档走 P3；
     # APPDEMO 特权载荷改动必须先 content denied。宿主合成矩阵不冒充 EFI。
     python3 -B tools/smoke-nonpriv-signed-app.py --self-test

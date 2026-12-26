@@ -238,6 +238,20 @@ impl Tree {
         ST_OK
     }
 
+    /// 借用目录的直接子名与类型（空路径取根），供 fsmgr 在分页前过滤并合并覆盖层。
+    /// 不暴露节点内容，也不受 LIST 字节帽或单页容量限制。
+    pub fn dir_items(&self, path: &[u8]) -> Option<impl ExactSizeIterator<Item = (&[u8], u8)>> {
+        let children = if path.is_empty() {
+            &self.root
+        } else {
+            match &self.resolve(path)?.kind {
+                Kind::Dir(children) => children,
+                Kind::File(_) => return None,
+            }
+        };
+        Some(children.iter().map(dir_item))
+    }
+
     /// 目录项列的一页（READDIR 应答面）：自第 `start` 项起（插入序）把子项
     /// （名 + 类型）追加进 `page`，页满即止。`Page { more }` 的 more =
     /// 目录里还有没进页的项；Noent = 路径不可达；NotDir = 目标是文件。
@@ -405,15 +419,19 @@ pub enum StatRes {
     Noent,
 }
 
+fn dir_item(node: &Node) -> (&[u8], u8) {
+    let ty = match node.kind {
+        Kind::File(_) => TYPE_FILE,
+        Kind::Dir(_) => TYPE_DIR,
+    };
+    (&node.name, ty)
+}
+
 /// 子项并入一页：自第 `start` 项起逐项 push，页满即停。返回 more = 自被
 /// 拒的那一项起还有项没进页（被拒项是下一页首项——不跳过它续装）。
 fn fill(nodes: &[Node], page: &mut DirPage, start: usize) -> bool {
-    for node in nodes.iter().skip(start) {
-        let ty = match node.kind {
-            Kind::File(_) => TYPE_FILE,
-            Kind::Dir(_) => TYPE_DIR,
-        };
-        if !page.push(&node.name, ty) {
+    for (name, ty) in nodes.iter().skip(start).map(dir_item) {
+        if !page.push(name, ty) {
             return true;
         }
     }

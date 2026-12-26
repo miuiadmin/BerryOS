@@ -1,5 +1,7 @@
 """Check the machine headers of the loader, kernel and Shell actually in an EFI disk."""
 
+import re
+
 from imgledger import LedgerError, fat_files
 from mkapp import Reject, _cpio_entries_typed
 
@@ -49,7 +51,44 @@ def verify_variant(entries, variant):
         raise ValueError(f"unknown image variant: {variant}")
 
 
-def verify_image_arch(image, arch, variant=None):
+_BERRYVER_RE = re.compile(
+    rb"([0-9a-f]{12})\|level ([1-9][0-9]*)\|v"
+    rb"([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?)"
+)
+
+
+def verify_build_identity(entries, expected_ident, expected_level, expected_version=None):
+    """Verify the unique root ``.berryver`` stamp used by release identity mode.
+
+    The normal architecture gate deliberately does not inspect version data.  The
+    stricter release gate opts in here and therefore rejects a missing, duplicate,
+    symlink, dirty/nogit, or otherwise malformed stamp before comparing its three
+    fields with the banner/build-record expectations.
+    """
+    stamps = [(mode, body) for name, mode, body in entries if name == b".berryver"]
+    if len(stamps) != 1:
+        raise ValueError("build identity: expected exactly one .berryver stamp")
+    mode, body = stamps[0]
+    if mode & 0o170000 != 0o100000:
+        raise ValueError("build identity: .berryver must be a unique regular file")
+    match = _BERRYVER_RE.fullmatch(body)
+    if match is None:
+        raise ValueError("build identity: malformed .berryver stamp")
+    ident, level_text, version = match.groups()
+    ident = ident.decode("ascii")
+    level = int(level_text)
+    version = version.decode("ascii")
+    if ident != expected_ident:
+        raise ValueError(f"build identity: .berryver SHA12 {ident} != expected {expected_ident}")
+    if level != expected_level:
+        raise ValueError(f"build identity: .berryver level={level} != expected {expected_level}")
+    if expected_version is not None and version != expected_version:
+        raise ValueError(f"build identity: .berryver version={version} != build record {expected_version}")
+    return ident, level, version
+
+
+def verify_image_arch(image, arch, variant=None, *, expected_ident=None,
+                      expected_level=None, expected_version=None):
     efi, coff, elf = ARCHITECTURES[arch]
     try:
         files = fat_files(image, (efi, "/KERNEL.ELF", "/INITRD.BIN"))
@@ -64,3 +103,7 @@ def verify_image_arch(image, arch, variant=None):
     if len(shells) != 1 or shells[0][0] & 0o170000 != 0o100000 or not shells[0][0] & 0o111:
         raise ValueError("/INITRD.BIN: expected exactly one regular executable bin/bsh")
     elf_machine(shells[0][1], elf, "/INITRD.BIN:bin/bsh")
+    if expected_ident is not None:
+        if expected_level is None:
+            raise ValueError("build identity: expected platform level is required")
+        verify_build_identity(entries, expected_ident, expected_level, expected_version)

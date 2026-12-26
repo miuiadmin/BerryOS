@@ -56,6 +56,7 @@ import struct
 import uuid
 import zlib
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 # mkimage 四件套的 FAT 路径（tools/mkimage 盘形；--source-instance 与验签两件
@@ -303,12 +304,22 @@ def _volume_files(image, data, want, vol, part_sectors, gpt):
     return out
 
 
-def image_mismatches(image: Path, text: str, entries) -> list[str]:
+@dataclass(frozen=True)
+class ManifestEntry:
+    """The fields that bind one manifest row to its on-disk file."""
+
+    sha256: str
+    size: int
+    platform_revision: int
+
+
+def image_mismatches(image: Path, text: str, entries,
+                     expected_level: int | None = None) -> list[str]:
     """镜像内容对账：镜像内各件的实际字节 sha256 对账本条目 → 不符清单
     （空 = 账本确实描述这份镜像）。读不出内容也算不符（fail closed）。"""
     entries = tuple(entries)
     try:
-        ledger = parse_manifest(text)
+        ledger = parse_manifest_entries(text)
     except LedgerError as e:
         return [f"账本读不出：{e}"]
     try:
@@ -318,11 +329,22 @@ def image_mismatches(image: Path, text: str, entries) -> list[str]:
     bad = []
     for entry in entries:
         want = ledger.get(entry)
-        have = hashlib.sha256(files[entry]).hexdigest()
         if want is None:
             bad.append(f"{entry}: manifest 无条目")
-        elif want != have:
-            bad.append(f"{entry}: 账本 {want[:12]}… != 镜像内 {have[:12]}…")
+            continue
+        blob = files[entry]
+        have = hashlib.sha256(blob).hexdigest()
+        reasons = []
+        if want.size != len(blob):
+            reasons.append(f"manifest size={want.size} != 镜像内 {len(blob)}")
+        if want.sha256 != have:
+            reasons.append(f"账本 {want.sha256[:12]}… != 镜像内 {have[:12]}…")
+        if expected_level is not None and want.platform_revision != expected_level:
+            reasons.append(f"manifest platform_revision={want.platform_revision} != 期望 level={expected_level}")
+        if reasons:
+            # Keep one diagnostic per requested file (the legacy gate20
+            # contract), while retaining every field that drifted.
+            bad.append(f"{entry}: " + "; ".join(reasons))
     return bad
 
 
@@ -334,8 +356,11 @@ _TAIL_RE = re.compile(r"key_hash=(none|[0-9a-f]{64})")
 PR_MAX = 2**32 - 1
 
 
-def parse_manifest(text: str) -> dict[str, str]:
-    """mkimage v1 冻结文法严格解析 → {路径: sha256}；任一结构性违例抛 LedgerError。
+def parse_manifest_entries(text: str) -> dict[str, ManifestEntry]:
+    """mkimage v1 冻结文法严格解析 → 每条记录的摘要、尺寸和平台级别。
+
+    任一结构性违例抛 LedgerError。尺寸与 platform_revision 不能在解析时
+    丢失：身份门需要证明四个盘内文件仍由同一份清单、同一平台级别产出。
 
     文法（tools/mkimage build_manifest 逐字节冻结，Rust/Python 同构）：
       header  `berryos-manifest v1 format_frozen=2026-11-10 entries=NN`（NN 两位零垫）
@@ -363,12 +388,12 @@ def parse_manifest(text: str) -> dict[str, str]:
     count = int(head.group(1))
     if len(lines) != count + 2:
         raise LedgerError(f"账本 entries={count:02d} 与条目数 {max(len(lines) - 2, 0)} 不符")
-    ledger: dict[str, str] = {}
+    ledger: dict[str, ManifestEntry] = {}
     for line in lines[1:1 + count]:
         item = _ITEM_RE.fullmatch(line)
         if item is None:
             raise LedgerError(f"条目行不符 v1 五键文法：{line[:60]!r}")
-        path, sha, _size, rollback, revision = item.groups()
+        path, sha, size, rollback, revision = item.groups()
         path = path.rstrip(" ")
         if not path or any(ch.isspace() for ch in path):
             raise LedgerError(f"条目 path 非法：{path!r}")
@@ -378,10 +403,16 @@ def parse_manifest(text: str) -> dict[str, str]:
             raise LedgerError(f"条目 {path} rollback_index={rollback} 非 v1 恒 0")
         if int(revision) > PR_MAX:
             raise LedgerError(f"条目 {path} platform_revision={revision} 越 u32 域")
-        ledger[path] = sha
+        ledger[path] = ManifestEntry(sha256=sha, size=int(size),
+                                     platform_revision=int(revision))
     if _TAIL_RE.fullmatch(lines[-1]) is None:
         raise LedgerError(f"账本尾行不符 key_hash=none|<64hex>：{lines[-1][:60]!r}")
     return ledger
+
+
+def parse_manifest(text: str) -> dict[str, str]:
+    """兼容的摘要投影：严格解析后返回 ``{路径: sha256}``。"""
+    return {path: row.sha256 for path, row in parse_manifest_entries(text).items()}
 
 
 def selftest() -> int:
@@ -415,6 +446,10 @@ def selftest() -> int:
         ok(False, f"{label}：坏账本未被拒")
 
     ok(parse_manifest(good) == {"/KERNEL.ELF": sha_a, "/INITRD.BIN": sha_b}, "正例：两条目 v1")
+    details = parse_manifest_entries(good)
+    ok(details["/KERNEL.ELF"] == ManifestEntry(sha_a, 6, 1)
+       and details["/INITRD.BIN"].platform_revision == 1,
+       "正例：保留每条目的 size/platform_revision")
     signed = good.replace("key_hash=none", "key_hash=" + "f" * 64)
     ok(parse_manifest(signed) == {"/KERNEL.ELF": sha_a, "/INITRD.BIN": sha_b}, "正例：签名 key_hash")
     extras = head(4) + "".join(line(e, sha_a) for e in
@@ -459,6 +494,29 @@ def selftest() -> int:
         ok(len(bad) == 1 and bad[0].startswith("账本读不出"), "image_mismatches：坏文法先拒，不读盘")
         bad = image_mismatches(absent, good, BOOT_ENTRIES)
         ok(len(bad) == 1 and bad[0].startswith("镜像内容读不出"), "image_mismatches：文法好、盘缺仍按读盘拒")
+        # The identity caller asks for the level explicitly.  Keep the old
+        # hash-only projection, but make the content-side gate consume both
+        # size and platform_revision from the same manifest row.
+        original_fat_files = fat_files
+        globals()["fat_files"] = lambda _image, wanted: {
+            "/KERNEL.ELF": b"kernel",
+            "/INITRD.BIN": b"initrd",
+        }
+        try:
+            bad = image_mismatches(absent, good, ("/KERNEL.ELF", "/INITRD.BIN"),
+                                   expected_level=1)
+            ok(len(bad) == 2 and all("账本" in item for item in bad),
+               "image_mismatches：size/level 在哈希对账前仍保留")
+            wrong_size = good.replace("size=000000000006", "size=000000000007", 1)
+            bad = image_mismatches(absent, wrong_size, ("/KERNEL.ELF",), expected_level=1)
+            ok(any("manifest size=7" in item for item in bad),
+               "image_mismatches：文件 size 漂移拒绝")
+            wrong_level = good.replace("platform_revision=0000000001", "platform_revision=0000000002", 1)
+            bad = image_mismatches(absent, wrong_level, ("/KERNEL.ELF",), expected_level=1)
+            ok(any("platform_revision=2" in item for item in bad),
+               "image_mismatches：platform_revision 漂移拒绝")
+        finally:
+            globals()["fat_files"] = original_fat_files
         # entry-sha 子命令（源侧对拍单条目读取）：退出码语义即消费方的分类依据。
         ledger = _P(td) / "ledger.txt"
         ledger.write_text(good)
