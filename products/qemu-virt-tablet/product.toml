@@ -36,3 +36,19 @@ preset = []
 
 [product.defaults]
 launcher = "bin/berry-launcher"
+
+[product.capabilities]
+required = ["display:primary", "input:touch", "power:arbiter", "storage:block", "storage:fs", "thermal:arbiter"]
+optional = ["input:keyboard", "input:pointer"]
+
+[product.services]
+selection = "explicit"
+required = ["berry-launcher", "berry-power", "berry-thermal", "devmgr", "drv-block", "guifbd", "gui-inputd", "gui-wmd", "svcmgr", "svc-fs", "tablet-shell"]
+optional = []
+forbidden = []
+
+[product.budget]
+max_image_mib = 96
+max_ram_mib = 1024
+max_boot_ready_ms = 1800
+max_idle_wakeups_per_min = 120

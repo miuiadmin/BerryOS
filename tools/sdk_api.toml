@@ -2060,6 +2060,15 @@ stability = "stable"
 spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
+# 7.3 首批 headless-core 稳定面（晋级门 = tools/sdk_facade_ledger.py --promotion-check）：
+# 只动源码 API 级 stable——不声称 L0/L1 ABI 冻结，不等同 crates.io 发布；后续 breaking
+# 须 successor + migration 说明并保留 N=3 窗口。未列入 headless core 的 L4 模块须在
+# [retention] 显式保留 experimental；stable 条目须带 [item.evidence] 三件
+# （host_test / target_compile / qemu_receipt），缺一则留在 experimental。
+[retention]
+modules = ["gui", "lifecycle", "metrics", "window"]
+reason = "GUI runtime（gui/metrics/window）与 lifecycle 保持 experimental（切片 7.3 硬裁决；lifecycle 见 #389）"
+
 # berry-sdk L4 门面（SDK-S0 第二面；对账器 tools/sdk_facade_ledger.py）。
 [[item]]
 id = "berry_sdk::AppContext"
@@ -2069,9 +2078,14 @@ since = "api1"
 channel = "in-tree"
 capability = "none"
 owner = "berry-sdk"
-stability = "experimental"
+stability = "stable"
 spec = "user/berry-sdk/README.md"
 breaking = []
+
+[item.evidence]
+host_test = "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：app::tests::app_context_exposes_entry、app::entry_tests::successful_lock_preserves_handler_exit_code（user/berry-sdk/src/app.rs）"
+target_compile = "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+qemu_receipt = "APP ok n=10（tools/markers.sh ECO_MARKERS 单源；tools/smoke.sh rootfs 相与 tools/smoke-image.sh P1 断言）：APPQUIET 经 berry_sdk::app_entry! 与 AppContext 由 boot 批拉起并 reap 真码 0（user/bins/appquiet/src/main.rs）"
 
 [[item]]
 id = "berry_sdk::AppWindow"
@@ -2105,9 +2119,14 @@ since = "api1"
 channel = "in-tree"
 capability = "none"
 owner = "berry-sdk"
-stability = "experimental"
+stability = "stable"
 spec = "user/berry-sdk/README.md"
 breaking = []
+
+[item.evidence]
+host_test = "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：app::entry_tests::nonzero_lock_status_skips_app、successful_lock_preserves_handler_exit_code、successful_lock_still_checks_argv0（app_entry! 展开引用 $crate::app::CRT0_ANCHOR；user/berry-sdk/src/app.rs）"
+target_compile = "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features（musl 下链接 berry_libc::berry_crt0_anchor 真身）"
+qemu_receipt = "APP ok n=10（tools/markers.sh ECO_MARKERS 单源；tools/smoke.sh rootfs 相与 tools/smoke-image.sh P1 断言）：APPQUIET 的 app_entry! 种子引用 CRT0_ANCHOR，拉起后 argv0 断言过并 reap 真码 0（user/bins/appquiet/src/main.rs）"
 
 [[item]]
 id = "berry_sdk::FrameCycle"
@@ -2141,9 +2160,14 @@ since = "api1"
 channel = "in-tree"
 capability = "none"
 owner = "berry-sdk"
-stability = "experimental"
+stability = "stable"
 spec = "user/berry-sdk/README.md"
 breaking = []
+
+[item.evidence]
+host_test = "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：storage::runtime::absent_or_misleading_gifts_never_send_fs_rpc（LiveFs 三口 → Err(FsErr::NoFs)）、storage::tests::roundtrip_multi_chunk_and_cap_enforcement（MemFs → FsErr::Noent）（user/berry-sdk/src/storage.rs）"
+target_compile = "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+qemu_receipt = "tools/smoke-desktop-data.py（just smoke-desktop-data，AAVMF/QEMU 双冷启动）：settings 经 SDK Storage::write_all/read_all 落盘并回读 /SETTINGS.CFG（lang=en、dark=1）后断言可见状态稳定（user/bins/settings/src/settings_io.rs）"
 
 [[item]]
 id = "berry_sdk::Gui"
@@ -2297,9 +2321,14 @@ since = "api1"
 channel = "in-tree"
 capability = "none"
 owner = "berry-sdk"
-stability = "experimental"
+stability = "stable"
 spec = "user/berry-sdk/README.md"
 breaking = []
+
+[item.evidence]
+host_test = "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：storage::runtime::absent_or_misleading_gifts_never_send_fs_rpc、reserved_app_path_is_not_a_missing_grant、rootfs_pair_is_checked_once_per_operation_not_per_chunk、storage::tests::roundtrip_multi_chunk_and_cap_enforcement（Storage::available/read_all/write_all/exists；user/berry-sdk/src/storage.rs）"
+target_compile = "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+qemu_receipt = "tools/smoke-desktop-data.py（just smoke-desktop-data，AAVMF/QEMU 双冷启动）：settings 经 SDK Storage::write_all/read_all 落盘并回读 /SETTINGS.CFG（lang=en、dark=1）后断言可见状态稳定（user/bins/settings/src/settings_io.rs）"
 
 [[item]]
 id = "berry_sdk::StorageErr"
@@ -2309,9 +2338,14 @@ since = "api1"
 channel = "in-tree"
 capability = "none"
 owner = "berry-sdk"
-stability = "experimental"
+stability = "stable"
 spec = "user/berry-sdk/README.md"
 breaking = []
+
+[item.evidence]
+host_test = "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：storage::tests::first_read_failure_is_not_absence_even_when_retry_succeeds、incomplete_read_reports_file_disappearance、incomplete_read_never_converts_a_late_error_to_eof（StorageErr::NotGranted/NotFound/TooLarge/Io 映射；user/berry-sdk/src/storage.rs）"
+target_compile = "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+qemu_receipt = "tools/smoke-desktop-data.py（just smoke-desktop-data，AAVMF/QEMU 双冷启动）：settings 经 SDK Storage::write_all/read_all 落盘并回读 /SETTINGS.CFG（lang=en、dark=1）后断言可见状态稳定（user/bins/settings/src/settings_io.rs）"
 
 [[item]]
 id = "berry_sdk::VoteHint"

@@ -97,12 +97,12 @@ python3 -B tools/test-watch-cpio-package.py --self-test
 
 ### 桌面装卸证据边界（#202）
 
-`smoke-desktop-plug.py` 的 `berry.desktop-plug.v1` 现在按有序 host FSM 校验 `status0 → install → status1/assets3 → uninstall → status0`，第二轮在持引用模型位置只允许一次 `st=6`，最终必须回到 `installed=0 mask=0x00 refs=0 assets=0`；回执增加 `chain` 与 `terminal_status`。这仍是 `runtime_chain=false` 的协议模型证据，不证明 guest 四链、rootfs 在线变更或真实资源回收。
+`smoke-desktop-plug.py` 的 `berry.desktop-plug.v1` 使用实际 `rootfs-server-headless.cpio`，先按 `rootfs_variant.py` 的 server-headless 正选表核对 CPIO，再临时注入 `gui=false` 与 `etc/desktop-plug`。串口为共享控制台，验收用正则从整份日志**原子抽取完整回执 token 序列**（噪声可在回执之间或同行拼接，但不得插入 token 内部）：序列恰 10 项且顺序 = `status0>install>status1>uninstall>status0>install>status1>uninstall refused st=6>uninstall>status0`；未装基线恰 3、install ok 恰 2、uninstall ok 恰 2、refused st=6 恰 1；宿主退出条件 = 第二次 uninstall ok 后等到第三个未装态 status 才收场（卸载 ACK 不是终态）。回执含 `chain`、`terminal_status`、kernel/CPIO/raw-log 摘要。`assets=3` 只计协议模型，`runtime_chain=false`，不证明 guest 四链、rootfs 在线变更或真实资源回收。
 
 轮 07 运行期首片：`python3 -B tools/smoke-desktop-rt.py --output out/desktop-rt`（先 `just build build-boot`，按脚本头注编译 `mkimage`）。`berry.desktop-rt.v1` 的 `runtime_chain=true` **仅限 `etc/desktop-rt` 非生产 EFI 自检窗**。TCG 实测：一次模型 install，初始四个 CHILD 在席且模型未置运行位时卸载被拒（`st=6`）；两轮停 launcher→wmd→inputd→guifbd、逆序重启，TERM 各 4 条。status 是模型与 CHILD 并集，停后 `assets=3` 保留；另验四进程未终止、服务启动输出、WM 订阅、FRAME_SOURCE 复用与监督帽未消耗。该相不代表稳态控制通道、首帧可用、在线换装或失败回退。
 该相不代表稳态控制通道、首帧可用、在线换装或失败回退。
 
-稳态真接线（2026-12-19）：`etc/desktop-steady` 哨兵门内 svcmgr 建持久 svcctl 通道（服务端入 static、稳态 wait_many 排 READABLE 位、每圈 `desktop_steady_serve` 消费一帧——复用 #230 自检窗四链启停动作体）；berryctl 新增 `desktop-steady` 驱动形态（收敛 3s 后 status→stop→start→status 四轮、轮间 2s）。`tools/smoke-desktop-steady.py`（`berry.desktop-steady.v2`，`steady_state: true` **仅限 etc/desktop-steady 哨兵门内**）——本机 TCG 环境阻断（fresh-vars 时序漂移致走查段不达 steady 面；rt 靴同形复现=既有环境面）以 CI 为判。常态（无哨兵）零新行零漂移（`test-desktop-steady-boundary.py` v2 六变异钉死：哨兵门摘除/wait 位摘除/每圈消费摘除/短路摘除/arm 调用摘除/对拍摘除全红）。
+稳态真接线：仅非生产、图形 boot form、匹配 `etc/desktop-steady` 哨兵且拥有专用 query endpoint 时，svcmgr 建持久 svcctl 通道（服务端入 static、稳态 wait_many 排 READABLE 位、每圈 `desktop_steady_serve` 消费一帧——复用 #230 自检窗四链启停动作体）；普通启动零新 desktop 控制端点，`desktop-rt` 不得叠放。berryctl `desktop-steady` 以真实 status 握手后发送 `status→stop→status→start→status`，start 的 1B 回执只表示 accepted，最终 status 才观察四 CHILD 状态；服务端排 stdout 到 EOF 后再收口。`tools/smoke-desktop-steady.py` 为 `berry.desktop-steady.v3`，专用拓扑使用相对鼠标/键盘并记录 kernel/CPIO/firmware/raw-log 摘要；`steady_state: true` 仅限 sentinel gate。判序只用 svcmgr 服务端在 6B status 回复之后打的 `eco: steady: status mask=0xNN` 标记：初代 `LAUNCH v=1` → `eco: steady: armed` → `mask=0x0f` → 停窗四 TERM → `mask=0x00` → `eco: rt accepted` → 新代 LAUNCH → `mask=0x0f`；子进程 stdout 的 status/stop/start 行只核内容不判序（转发可晚于直写 eco）。常态（无哨兵）零新行零漂移；`test-desktop-steady-boundary.py` v4 覆盖真实客户端、相位、错序与句柄附带负例。
 
 轮 08 受控重启（2026-12-19）：`python3 -B tools/smoke-svcctl-reload.py --output out/svcctl-reload`（EFI 靴同 desktop-steady 形；本机 TCG 阻断即回执记 env_blocked、CI 为判）。`etc/svcctl-reload` 哨兵门内 svcmgr 建持久 svcctl 通道 + 稳态 wait 位，每圈 `svcctl_reload_serve` 消费一帧 `Restart{slot:"gui-wmd"}`：受控停（不烧监督死亡帽、非死亡面行）→ `wmd_respawn`（监督装配体）→ RestartState 状态机接真值（观测构造 ReadyDiag）→ Healthy 回 ST_OK。`berry.svcctl-reload.v1` 记事务链（stop→respawn→stranded→ok 按序，TCG 实靴 PASS）与事务后缺陷（活 GUI app 于 stranded wm 通道 D-abort——自愈证伪，客户端迁移后续片）。诚实边界：既有镜像的重启，非 RustStaticElf 换码本体、非 BUI 视图换代。`#233 稳态双 recv 丢首帧缺陷本片修正`（desktop_steady_serve 直喂分派面）。
 
@@ -111,7 +111,7 @@ python3 -B tools/test-watch-cpio-package.py --self-test
 轮 08 域收口（2026-12-19，#234 D-abort 缺陷修复路线 A）：受控 wmd 重启事务扩为 **wmd 域重启**——`reload: domain` 分界后先有序停 wm 客户端域（活 app 全 park + DETACH、launcher 停 + DETACH——wmd 存活时发），再 wmd 停启（`wmd_respawn(stranded=false)`——域内零孤儿端点）+ `launcher_respawn`（新端点重连）。稳定性窗（--stability 秒，默认 12s TCG）事务后零 `=== EXCEPTION`/零 `wmd died` = #234 缺陷关闭的验收面；`wmd stranded cli` 行必须缺席。TCG 实靴 PASS（事务链 domain→stop→respawn→ok、launcher 重装新端点、窗内零缺陷；本轮靴事务时 app 表空——park 腿结构性在位但未被活件行使，如实记回执 apps_note）。活 app 不自动恢复（桌面重装非无缝）；活客户端**迁移**（不杀换端点）= 路线 B 后续片。
 
 
-稳态通道阻断证据（2026-12-19 裁定）：`python3 -B tools/test-desktop-steady-boundary.py` 机器钉死「desktop serve 仅 boot 自检窗可达、稳态 `supervise()` 的 wait_many 集零 desktop 端点」。接稳态需新增持久 svcctl gift + wait_many 预算 + 生命周期交接，裁定为后续片；`--self-test` 四变异（serve 泄漏/状态泄漏/端点注入/对拍摘除）全拒。`test-desktop-boundary.py` 的 `reject_claims` 同步拒收任何把稳态面写成已就绪/已完成/已验证的宣称（含 steady_state 字面真值与稳态 serve 措辞）。
+稳态边界证据：`python3 -B tools/test-desktop-steady-boundary.py` 机器钉死「仅 matching sentinel 的专用 endpoint 可达、普通 `supervise()` wait_many 集零 desktop 端点」，并核对真实 berryctl 五步事务、相位与错序。`--self-test` 覆盖哨兵门摘除/wait 位摘除/每圈消费摘除/短路摘除/arm 调用摘除/附带句柄/相位错序等变异全拒；`test-desktop-boundary.py` 的 `reject_claims` 继续拒收未带哨兵限定的稳态宣称。
 
 ### 文档审计三面（docs-audit）
 
@@ -130,19 +130,29 @@ python3 -B tools/test-watch-cpio-package.py --self-test
 `berry_sdk::*` 条目与 `user/berry-sdk/src/lib.rs` 根级再导出做双向 100%
 对账（缺席=missing、多出=stale、模块/kind 漂移=红）：此前 L4 门面零台账（171
 项全是 `berry_ui::sdk::*`），而应用真依赖面就是 berry-sdk（mkapp 脚手架
-与 SDK 白名单所指）。L4 面全部 experimental、owner=berry-sdk、spec 钉
-`user/berry-sdk/README.md`——与 berry-ui 面共用账本、各按各的词表执法
-（`sdk_ledger.py --check` 同时校验双面防串面错账）。`--selftest` 4 腿
+与 SDK 白名单所指）。L4 面两档：无头 core（app/storage）首批 5 项 `stable`
+（切片 7.3，只动源码 API 级——不声称 L0/L1 ABI 冻结、不等同 crates.io 发布），
+GUI runtime 与 lifecycle 在账本 `[retention]` 显式保留 experimental；owner=berry-sdk、
+spec 钉 `user/berry-sdk/README.md`——与 berry-ui 面共用账本、各按各的词表执法
+（`sdk_ledger.py --check` 同时校验双面防串面错账）。`--check` 同时跑升档门：
+`stable` 须 spec + `[item.evidence]`（host_test / aarch64 musl `--no-default-features`
+目标编译 / qemu_receipt）四件齐全且只落无头 core，breaking 项须 successor +
+migration；`--promotion-check` 单跑该门（只检查，不升档；`api1_manifest.py
+--promotion-check` 复用同一规则源）。`--selftest` 9 腿
 （提取形三形+pub mod 不计/恰等对账/模块与 kind 漂移/拒面族：owner/稳定性/模块/kind/重复/
-零条目）。
+零条目/生命周期 cfg 与符号变异/升档门变异与 `--sync` 不翻级）。
 
 ### api1 稳定性分布（api1_manifest）
 
-`docs/api1-manifest.json` summary 新增 `sdk_stable/sdk_experimental/
-sdk_frozen/sdk_deprecated` 四计数——「冻结面为空」「实验面 95 项（65
-berry-ui shell + 30 berry-sdk L4）」从 grep 事实变成对账输出，任一条目
-改档位即 `--check` 红。selftest 第 7 腿断言分布重算与真仓分布自洽
-（四档之和 == sdk_items、frozen==0）。
+`docs/api1-manifest.json` summary 带 `sdk_stable/sdk_experimental/
+sdk_frozen/sdk_deprecated` 四计数——「冻结面为空」「实验面多少」从 grep 事实
+变成对账输出，任一条目改档位即 `--check` 红。条目带 `spec` 链接；`stable`
+条目另带账本登记的 `evidence` 三件，L4 保留 experimental 的模块声明随
+`sdk_retention` 导出。selftest 第 7 腿断言分布重算与真仓分布自洽
+（四档之和 == sdk_items、frozen==0）。`--promotion-check` 是升档前置门
+（只检查，不升档）：语义会话 wire 面保持 experimental + L4 `berry_sdk::*`
+stable 批过 `sdk_facade_ledger` 升档门（规则单源）；多个模式同给时按
+selftest → promotion-check → write → check 顺序逐个执行，任一失败退出 1。
 
 ### 工具退役词零残留（gui_guard 新腿）
 

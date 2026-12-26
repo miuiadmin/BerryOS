@@ -5,6 +5,7 @@
 # argv 经 berry-argv 单源 blob 传入；A | B 经内核 bsh-pipe 捕获/排空/预灌；环境消息经内核 bsh-env（FOO=bar cmd、printenv）；归档帽 4 MiB）
 # + etc/x86-exec.manifest + 内核 bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk
 # （RAM 文件：> / >> / cat / rm / mkdir / cd 的暂存面——32 条 × 32B 键（目录尾斜杠占 1B）× 64KiB、池 512KiB，
+# 关机即失；数据盘：第二张盘 virtio-blk 1.0 modern 单扇区 blkinfo/blkrd/blkwr，bsh 开 x86-guest-blk）+
 # 关机即失；数据盘：第二张盘 virtio-blk 1.0 modern 单扇区 blkinfo/blkrd/blkwr，保留 LBA0..15 裸扇区前缀，
 # FAT16 卷从 LBA16 开始，bsh 用户态提供 fatls/fatread/fatwrite（双 FAT 镜像 + 根目录更新）+
 # berrydump-x86 bsh-start + 十一条目档（.berryver、bin/bsh、六命令、清单、motd、profile）；
@@ -13,6 +14,12 @@
 # <semver> ↔ 盘内 .berryver）、sysinfo 四行身份、true/false（$? 0/1）、seq 2 4（argv 实证）、
 # uptime/sleep 1/uptime（PIT 时基真等待）、归档只读视图 ls/cat/pwd/cd（内核 bsh-archive；cwd 可进归档目录，
 # 相对路径与绝对路径同一把键回读）、
+# 拒绝 run nosuch（127）、数据盘 blkinfo/blkrd/blkwr（QEMU 退出后宿主读盘核对一扇区写入）、回显随机挑战、
+# exit 回新会话（证据腿，非板级 L2；清单装载非通用装载器；数据盘为裸扇区，无文件系统）；
+# 视图专用冒烟 tools/smoke-x86-shell-view.py 另钉 cwd/归档回读/空目录/Tab 同视图与 31/32/33B 键长边界。
+# 边界：盘已入发行册 core-x86_64（第五版别），冒烟仍是仿真证据腿；不证明 Core 完整、持久化、网络、A/B、VMware/VirtualBox
+# 前台或实机。产品合同在装配期显式锁定 server-headless 的能力、服务与禁带闭包；
+# x86 内核现无 boot.params 消费者（ROOTFS.CPI 白名单拒注入），故不声明
 # 拒绝 run nosuch（127）、数据盘 blkinfo/blkrd/blkwr + fatls/fatread/fatwrite（QEMU 退出后宿主核对裸扇区与 FAT16 文件）、回显随机挑战、
 # exit 回新会话（证据腿，非板级 L2；清单装载非通用装载器；数据盘为 FAT16 文件系统，blk* 裸扇区前缀保持不变）；
 # 视图专用冒烟 tools/smoke-x86-shell-view.py 另钉 cwd/归档回读/空目录/Tab 同视图与 31/32/33B 键长边界。
@@ -48,5 +55,18 @@ min_power_atomicity = "p0"
 [product.apps]
 preset = []
 
-[product.defaults]
-launcher = "bin/bsh"
+[product.capabilities]
+required = ["mgmt:serial", "net:stack", "storage:block", "storage:fs"]
+optional = ["mgmt:net"]
+
+[product.services]
+selection = "explicit"
+required = ["bsh", "devmgr", "drv-block", "drv-net", "mgmt-serial", "svcmgr", "svc-fs"]
+optional = ["mgmt-net"]
+forbidden = ["bin/berry-launcher", "bin/gfxdemo", "bin/gui-inputd", "bin/gui-wmd", "bin/guifbd", "bin/vgpud", "font/", "symbols/"]
+
+[product.budget]
+max_image_mib = 96
+max_ram_mib = 256
+max_boot_ready_ms = 1500
+max_idle_wakeups_per_min = 60
