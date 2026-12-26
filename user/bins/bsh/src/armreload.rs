@@ -133,4 +133,3 @@ pub fn run(args: &[String], out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     writeln!(out, "dev-loop: semantic-tree generation={} frame={} status=ok", ack.generation, ack.committed_frame).ok();
     (Vec::new(), 0)
 }
-
