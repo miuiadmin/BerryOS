@@ -328,6 +328,21 @@ python3 -B tools/smoke-dev-loop.py --output out/logs/dev-loop
 
 smoke 在临时 FAT16 数据盘写入两代 `.BUI` 与一个坏包，x86 headless OVMF 通过 `berryctl reload --app APPDEMO --from <8.3>` 走现有 ARQ/AAK 字节形并收 `generation/committed_frame` 与 `semantic-stable`；输出 `dev-loop: PASS iterations=2`。普通产品盘没有 `etc/dev-loop-debug`，因此无 reload 入口或 marker。NOT_PROVEN：ARM64 来宾、任意第三方应用、Rust 原生代码替换。
 
+### ARM64 dev-loop E2E（6.5）
+
+```sh
+python3 -B tools/test-dev-loop.py --arch aarch64 --self-test
+python3 -B tools/smoke-dev-loop.py --arch aarch64 --output out/logs/dev-loop-arm64
+```
+
+`tools/berry dev-loop --arch aarch64` 的 host 回执固定 `transport=rootfs-reemit`。ARM64
+开发档由 `cpio_filter` 逐代重发 rootfs，EFI/pflash 真靴中的 `bsh` 仅在显式
+`etc/dev-loop-debug` 下执行 `etc/dev-loop-profile`；`berryctl reload --app APPDEMO
+--from /etc/<GEN>.BUI` 读取 rootfs 文件并复用 6.1 ARQ1/AAK1 wire、UserDebug /
+debuggable /debug gift 三门。两代成功须得到 generation/frame `1/1 → 2/2`、两条
+`semantic-stable`，坏包与陈旧代拒绝且保持旧树，终行 `dev-loop: PASS iterations=2`。
+ARM64 无 FAT16 依赖；真实设备、任意第三方应用与 Rust 原生代码替换仍 `NOT_PROVEN`。
+
 ### Desktop-env receipt 摘要链
 
 回执中的 `base/before/after_manifest_sha256` 是对应最终写盘 manifest 文件的原始字节 SHA-256（不是另一份 canonical render）；因此 install 的 `after` 必须等于后续 uninstall 的 `before`。重复安装允许且必须生成 `added=[]/removed=[]` 空 delta。`--receipt` 仅接受 `server-headless`/`server-with-desktop` 的 current manifest 事务；仍固定 `runtime_chain=false`、`assets_semantics=manifest-only`、`rollback=not-runtime`。

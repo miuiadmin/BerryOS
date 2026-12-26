@@ -40,6 +40,7 @@ berry-svcctl = { path = "../../berry-svcctl" }
 berry-guiproto = { path = "../../berry-guiproto" }
 berry-libc = { path = "../../berry-libc" }
 berry-psproto = { path = "../../berry-psproto" }
+berry-exec = { path = "../../berry-exec" }
 
 [dev-dependencies]
 berry-guiproto = { path = "../../berry-guiproto" }
