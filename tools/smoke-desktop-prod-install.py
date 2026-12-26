@@ -4,7 +4,7 @@
 Slice 4.5 landed in its assembly-time form (svcmgr boot path byte-for-byte
 unchanged): ``[product.desktop] layer_install = "signed"`` maps the desktop
 layer onto the product contract's required services and admits a layer package
-only through the one ``berry-pkgtx`` verifier (``tools/pkgtx-verify`` links
+only through the one ``berry-pkgtx`` verifier (``tools/berry-pkgtx-verify`` links
 ``user/berry-pkgtx`` directly; nothing here re-implements the proof).  An
 unsigned or tampered package is a hard assembly failure and never becomes a
 bootable image.
@@ -65,8 +65,8 @@ def _host() -> str:
 
 
 def cli_path() -> Path:
-    ba._pkgtx_verify(VERIFIED)  # builds tools/pkgtx-verify on first use (--locked --offline)
-    return Path(ba.PKGTX_VERIFY_DIR) / "cargo-target" / _host() / "release" / "pkgtx-verify"
+    ba._pkgtx_verify(VERIFIED)  # builds tools/berry-pkgtx-verify on first use (--locked --offline)
+    return Path(ba.PKGTX_VERIFY_DIR) / "cargo-target" / _host() / "release" / "berry-pkgtx-verify"
 
 
 def cli_exit(data: bytes, work: Path) -> int:
@@ -136,7 +136,7 @@ def self_test() -> dict:
         for policy, package, needle in (
             ("signed", UNSIGNED, "berry-pkgtx 拒"),
             ("signed", TAMPERED, "berry-pkgtx 拒"),
-            ("signed", b"desktop-env:signed:verified", "pkgtx-verify"),
+            ("signed", b"desktop-env:signed:verified", "berry-pkgtx-verify"),
             ("none", VERIFIED, "不得携带桌面层包"),
         ):
             require(_rejects(policy, package, work, needle), f"assembly accepted {policy} {package!r}")
@@ -166,16 +166,16 @@ def self_test() -> dict:
         for needle in ("_pkgtx_verify", "DESKTOP_LAYER_PACKAGE_ENTRY", "DESKTOP_LAYER_SERVICES",
                        "须把桌面层服务声明为"):
             require(needle in assemble, f"missing assembly hook: {needle}")
-        cli = (ROOT / "tools/pkgtx-verify/src/main.rs").read_text(encoding="utf-8")
+        cli = (ROOT / "tools/berry-pkgtx-verify/src/main.rs").read_text(encoding="utf-8")
         require("verify_desktop_layer_package(&package)" in cli, "CLI must call the berry-pkgtx verifier")
         require('berry-pkgtx = { path = "../../user/berry-pkgtx" }'
-                in (ROOT / "tools/pkgtx-verify/Cargo.toml").read_text(encoding="utf-8"),
+                in (ROOT / "tools/berry-pkgtx-verify/Cargo.toml").read_text(encoding="utf-8"),
                 "CLI must link the repository berry-pkgtx (no fork)")
     finally:
         shutil.rmtree(work, ignore_errors=True)
         for stray in (ROOT / "products/qemu-virt-rich").glob(".desktop-contract-*.toml"):
             stray.unlink()
-    return {"schema": SCHEMA, "verifier": "berry-pkgtx via tools/pkgtx-verify",
+    return {"schema": SCHEMA, "verifier": "berry-pkgtx via tools/berry-pkgtx-verify",
             "decision_table": "signed+verified/install; unsigned|tampered/reject; none+package/reject; "
                               "signed without desktop required services/reject",
             "mutations_rejected": mutations, "runtime": "svcmgr byte-for-byte baseline",

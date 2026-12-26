@@ -329,7 +329,7 @@ TRUST_KEYS = {"pk_anchor"}
 TRUST_PK_LEN = 32           # ed25519 raw 公钥尺寸（mkimage TRUSTPK 同约定）
 TRUST_PK_ENTRY = "etc/trust-pk"   # 装载守卫锚归档名（svcmgr cpio_find 同串）
 # 4.5 生产形桌面层：产品声明 layer_install 策略；签名验签只在装配期由
-# 同一 berry-pkgtx 校验器（tools/pkgtx-verify CLI 直链 user/berry-pkgtx）
+# 同一 berry-pkgtx 校验器（tools/berry-pkgtx-verify CLI 直链 user/berry-pkgtx）
 # 执行——启动期 svcmgr 零新代码，完整性由 release.lock 的 cpio/镜像摘要
 # 覆盖（启动期完整性 = 镜像锁；签名 = 装配期）。不把 product.toml 变成
 # 签名旁路，也不在本工具内另写一套简化校验。
@@ -338,7 +338,7 @@ DESKTOP_LAYER_POLICIES = ("signed", "none")
 DESKTOP_POLICY_ENTRY = "etc/desktop-layer-install"
 DESKTOP_LAYER_PACKAGE_ENTRY = "etc/desktop-package"   # 4.4 信封归档名（svcmgr 同串）
 DESKTOP_LAYER_SERVICES = ("guifbd", "gui-inputd", "gui-wmd", "berry-launcher")  # pkgtx DESKTOP_LAYER_ASSETS 四件
-PKGTX_VERIFY_DIR = os.path.join(ROOT, "pkgtx-verify")
+PKGTX_VERIFY_DIR = os.path.join(ROOT, "berry-pkgtx-verify")
 # G5：boot.params 序列化投放归档名——[platform.boot.params] 非空 → 计划面
 # etc/boot-params.toml 条目（etc/locale.toml 投放先例同款「投放面最小」：
 # 条目名+内容定形进计划，生成件归全产线步⑥）。文件格式 v1 = schema=1 头
@@ -2122,7 +2122,7 @@ def product_files(form, name, board, services, capabilities, layer_install="none
 def _pkgtx_verify(data: bytes) -> None:
     """Run the one ``berry-pkgtx`` verifier on the desktop layer envelope.
 
-    ``tools/pkgtx-verify`` links ``user/berry-pkgtx`` directly, so the decision
+    ``tools/berry-pkgtx-verify`` links ``user/berry-pkgtx`` directly, so the decision
     is ``verify_desktop_layer_package`` itself; this tool never re-implements
     the package proof.  The host CLI is built on first use (``--locked
     --offline``, path dependencies only).  A refused envelope is a hard
@@ -2131,7 +2131,7 @@ def _pkgtx_verify(data: bytes) -> None:
     import tempfile
     host = subprocess.run(["rustc", "-vV"], capture_output=True, text=True, check=True).stdout
     host = next((line[6:] for line in host.splitlines() if line.startswith("host: ")), "")
-    exe = os.path.join(PKGTX_VERIFY_DIR, "cargo-target", host, "release", "pkgtx-verify")
+    exe = os.path.join(PKGTX_VERIFY_DIR, "cargo-target", host, "release", "berry-pkgtx-verify")
     if not host or not os.path.isfile(exe):
         env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(PKGTX_VERIFY_DIR, "cargo-target"))
         r = subprocess.run(
@@ -2140,7 +2140,7 @@ def _pkgtx_verify(data: bytes) -> None:
             env=env, capture_output=True, text=True)
         if r.returncode != 0 or not os.path.isfile(exe):
             raise Reject(f"{DESKTOP_LAYER_PACKAGE_ENTRY}: berry-pkgtx 校验器不可用"
-                         f"（tools/pkgtx-verify 构建失败）：{r.stderr.strip()[-400:]}")
+                         f"（tools/berry-pkgtx-verify 构建失败）：{r.stderr.strip()[-400:]}")
     with tempfile.NamedTemporaryFile(delete=False) as f:
         f.write(data)
         path = f.name
@@ -3609,7 +3609,7 @@ min_power_atomicity = "p0"
         leg(initrd.is_file() and files[FORM_ENTRY] == b"phone", "product-form name only")
 
         # 4.5 装配期验签：layer_install=signed 的桌面层包只经同一
-        # berry-pkgtx 校验器（tools/pkgtx-verify CLI 直链 user/berry-pkgtx）
+        # berry-pkgtx 校验器（tools/berry-pkgtx-verify CLI 直链 user/berry-pkgtx）
         # 放行；unsigned/篡改包 = 硬失败且不发布 initrd；其它策略携包即拒。
         def inject_layer(policy: str, package):
             plan_x = Path(td) / f"layer-plan-{policy}-{int(package is not None)}.json"
@@ -3647,7 +3647,7 @@ min_power_atomicity = "p0"
                        lambda: inject_layer("signed", b"desktop-env:unsigned:verified:assets=6"))
             leg_reject("4.5 篡改包硬失败", "berry-pkgtx 拒",
                        lambda: inject_layer("signed", b"desktop-env:signed:verified:assets=7"))
-            leg_reject("4.5 坏信封硬失败", "pkgtx-verify",
+            leg_reject("4.5 坏信封硬失败", "berry-pkgtx-verify",
                        lambda: inject_layer("signed", b"desktop-env:signed:verified"))
             leg_reject("4.5 none 产品携包即拒", "不得携带桌面层包",
                        lambda: inject_layer("none", verified))

@@ -1,5 +1,5 @@
 [package]
-name = "pkgtx-verify"
+name = "berry-pkgtx-verify"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
@@ -7,7 +7,7 @@ publish = false
 description = "BerryOS 桌面层包装配期验签 CLI（berry-assemble 调用：判定只由同一 berry-pkgtx 校验器给出，零第二份校验逻辑）"
 
 [[bin]]
-name = "pkgtx-verify"
+name = "berry-pkgtx-verify"
 path = "src/main.rs"
 
 # 零外部依赖纪律（W1 lane：禁新外部依赖）——唯一依赖是仓内 berry-pkgtx
