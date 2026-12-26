@@ -2879,6 +2879,39 @@ pub mod softpanel {
             Some(())
         }
 
+        /// Apply an authoritative pressure downshift immediately.  Ordinary
+        /// source changes retain the two-frame switch window above; a
+        /// TierReceipt cap change must take effect in the current frame so a
+        /// stale high-rate boost cannot run past the projected ceiling.
+        pub fn force_refresh(&mut self, hz: u16, effective_ns: u64) -> Option<()> {
+            if hz == 0 {
+                return None;
+            }
+            let (hz, p) = match self.cfg.model {
+                RATE_MODEL_FREERANGE => {
+                    let q = freerange_quantize(hz);
+                    (q, period_of(q))
+                }
+                _ => resolve(hz)?,
+            };
+            if p == 0 {
+                return None;
+            }
+            self.pending = None;
+            self.hz = hz;
+            self.period_ns = p;
+            self.last_ack = Some(SwitchAck {
+                effective_ns,
+                new_refresh_ns: p as u32,
+            });
+            if self.cfg.mode == MODE_DETERMINISTIC {
+                self.det_base_ns = effective_ns;
+                self.det_k = 1;
+                self.p6_det_elapsed_ns = 0;
+            }
+            Some(())
+        }
+
         /// 拍点裁决：`free_nominal_ns` = FREE 态标称点（调用方调度面值；
         /// DET 态忽略）。返回 None = 本拍丢弃（seq 仍消耗）。
         pub fn on_point(&mut self, free_nominal_ns: u64) -> Option<super::VblankTimingRep> {
@@ -3076,6 +3109,8 @@ pub mod arbiter {
         Dim,
         Platform,
         Fallback,
+        /// Pressure projection cap update (TierReceipt generation change).
+        TierCap,
         /// A8 LFC 进入（整数倍重发面——内容节拍裁决的稳态迁移）。
         Lfc,
     }
@@ -3089,6 +3124,17 @@ pub mod arbiter {
         Switch { hz: u16, src: Src },
         StopFrame,
         Resume,
+    }
+
+    /// Result of applying one projected TierReceipt generation to the arbiter.
+    /// `source_hz` is the rate the existing source would have selected without
+    /// the projection cap; `cap_hz == 0` means the receipt supplied no cap.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct TierCapUpdate {
+        pub generation: u32,
+        pub cap_hz: u16,
+        pub source_hz: u16,
+        pub decision: Decision,
     }
 
     /// 评估时机（A5 判据的拍/事件/时钟三分——升档 streak 只随**拍**积累）。
@@ -3137,6 +3183,12 @@ pub mod arbiter {
         lfc_k: u32,
         /// A8 禁用告警记号（整数倍越 G_max / 档空 = 振荡护栏——读即清）。
         warn_lfc_off: bool,
+        /// Last TierReceipt generation consumed by this arbiter. `None` means
+        /// no projection has been applied yet (including the boot generation 0).
+        tier_generation: Option<u32>,
+        /// Effective cap from the projection: min(non-zero max_refresh_hz,
+        /// target_fps_cap), or 0 when both receipt caps are absent.
+        tier_cap_hz: u16,
     }
 
     impl Arbiter {
@@ -3173,11 +3225,60 @@ pub mod arbiter {
                 lfc_capable: cfg.vrr == super::PANEL_VRR_CAPABLE && pmax >= 2 * pmin,
                 lfc_k: 0,
                 warn_lfc_off: false,
+                tier_generation: None,
+                tier_cap_hz: 0,
             }
         }
 
         pub fn hz(&self) -> u16 {
             self.cur_hz
+        }
+
+        /// Effective refresh/FPS ceiling supplied by the current TierReceipt.
+        /// A zero value means that the receipt supplied no ceiling.
+        pub fn tier_cap_hz(&self) -> u16 {
+            self.tier_cap_hz
+        }
+
+        /// Consume a new TierReceipt projection generation.
+        ///
+        /// The projection is the only policy input here: the existing source
+        /// (vote/boost/platform/LFC) is evaluated once without the cap for the
+        /// diagnostic `source_hz`, then again with the receipt cap.  A changed
+        /// cap bypasses the normal dwell/streak hysteresis so a pressure
+        /// downshift is visible in the current frame; an upshift is still
+        /// bounded by the new cap.  Older or duplicate generations are ignored.
+        pub fn apply_tier_projection(
+            &mut self,
+            generation: u32,
+            max_refresh_hz: u16,
+            target_fps_cap: u16,
+            now: u64,
+        ) -> Option<TierCapUpdate> {
+            if let Some(prev) = self.tier_generation {
+                if generation <= prev {
+                    return None;
+                }
+            }
+            let cap_hz = match (max_refresh_hz, target_fps_cap) {
+                (0, cap) | (cap, 0) => cap,
+                (refresh, fps) => refresh.min(fps),
+            };
+            // Capture the source before installing the cap so diagnostics can
+            // prove that a high-rate source was clamped, rather than merely
+            // echoing the already-clamped target.
+            let source_hz = self.target_with_cap(now, 0).0;
+            self.tier_generation = Some(generation);
+            self.tier_cap_hz = cap_hz;
+            let target_hz = self.target(now).0;
+            let decision = if self.power_mode == super::POWER_OFF || target_hz == self.cur_hz {
+                Decision::Stay
+            } else {
+                // Projection changes are authoritative: do not wait for the
+                // ordinary 2-tick up / 1-second down hysteresis.
+                self.commit(target_hz, Src::TierCap)
+            };
+            Some(TierCapUpdate { generation, cap_hz, source_hz, decision })
         }
 
         pub fn stopped(&self) -> bool {
@@ -3535,11 +3636,18 @@ pub mod arbiter {
 
         /// 目标档（A2 → A6 → A4 链）。
         fn target(&self, now: u64) -> (u16, Src) {
-            let (gmin, gmax, solvable) = self.g_range();
+            self.target_with_cap(now, self.tier_cap_hz)
+        }
+
+        /// Select a source target with an explicit projection cap.  Passing 0
+        /// intentionally models the same source before the TierReceipt cap is
+        /// installed, which is used for the `src=<hz>` diagnostic.
+        fn target_with_cap(&self, now: u64, cap_hz: u16) -> (u16, Src) {
+            let (gmin, gmax, solvable) = self.g_range_with_cap(cap_hz);
             if !solvable {
                 // A2 无解：安全档 60（Tiered 表内产品档；FreeRange 直值）
                 // + 告警记号——禁空转不裁决。
-                return (self.safe_hz(), Src::Fallback);
+                return (self.safe_hz().min(nonzero_cap_or_max(cap_hz)), Src::Fallback);
             }
             // A6 boost 窗内：min(BOOST_HZ, G_max)，立即语义由 BoostArm 承担。
             if self.boost_active(now) {
@@ -3569,6 +3677,10 @@ pub mod arbiter {
         /// A2 全局区间：`[max(票 min ∪ {平台底线}), min(票 max ∪ {面板 max})]`；
         /// 票域 0 = 不设界。返回 (gmin, gmax, 可解)。
         fn g_range(&self) -> (u16, u16, bool) {
+            self.g_range_with_cap(self.tier_cap_hz)
+        }
+
+        fn g_range_with_cap(&self, cap_hz: u16) -> (u16, u16, bool) {
             let panel_max = if self.model == super::RATE_MODEL_FREERANGE {
                 softpanel::FREERANGE_MAX_HZ
             } else {
@@ -3576,6 +3688,9 @@ pub mod arbiter {
             };
             let mut gmin = PLATFORM_FLOOR_HZ;
             let mut gmax = panel_max;
+            if cap_hz != 0 {
+                gmax = gmax.min(cap_hz);
+            }
             if let Some(b) = self.ballot {
                 if b.min_hz != 0 {
                     gmin = gmin.max(b.min_hz);
@@ -3645,6 +3760,10 @@ pub mod arbiter {
             m = m.max(t.hz);
         }
         m
+    }
+
+    const fn nonzero_cap_or_max(cap_hz: u16) -> u16 {
+        if cap_hz == 0 { u16::MAX } else { cap_hz }
     }
 
     /// §6.2 法定表：preferred_hz 缺省（0）时按 Intent 映射。
