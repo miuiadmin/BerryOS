@@ -7,9 +7,12 @@ import re
 import subprocess
 import tempfile
 
+import release_notes
 from download_center import build
 from download_edition import REPO, fetch
 from release_assets import RECORD, editions_for, public_names
+
+NOTES_DIR = Path(__file__).resolve().parent.parent / 'releases' / 'notes'
 
 
 def api(endpoint):
@@ -50,6 +53,16 @@ def verify_run(tag, commit, run_id):
         raise ValueError('not a successful release workflow for this tag')
 
 
+def notes_html(tag):
+    path = NOTES_DIR / f'{tag}.md'
+    if not path.is_file():
+        raise ValueError(f'missing release notes: {path}')
+    issues = release_notes.check_file(path)
+    if issues:
+        raise ValueError('release notes fail check: ' + '; '.join(issues))
+    return release_notes.render_site_html(path.read_text(encoding='utf-8'))
+
+
 def render(output):
     release = latest(releases())
     tag = release['tag_name']
@@ -69,7 +82,7 @@ def render(output):
         verify_run(tag, commit, run_id)
         for name in sorted(expected - {RECORD}):
             fetch(folder, name, assets[name], tag)
-        html = build(folder, tag, commit, run_id)
+        html = build(folder, tag, commit, run_id, notes_html=notes_html(tag))
     if latest(releases())['tag_name'] != tag or api('/commits/' + tag)['sha'] != commit:
         raise ValueError('release changed while building the site')
     # Never upload the source checkout, a raw disk, a workflow log or a secret.
