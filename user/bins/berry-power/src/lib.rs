@@ -39,6 +39,7 @@ pub mod commit;
 pub mod feedback;
 pub mod hint;
 pub mod plan;
+pub mod pressure;
 pub mod session;
 pub mod util;
 
@@ -68,6 +69,7 @@ pub use hint::{
     action_hints, epp_flags, weight_delta, ActionHints, THERMAL_EFF_LEVEL, UTIL_HI, UTIL_LO,
     WEIGHT_STEP,
 };
+pub use pressure::{PressureCommitResult, PressureCommitter, PressureError, PressureInputs};
 
 /// 亮屏活跃态基准轮询间隔（50 ms）。
 pub const POLL_ACTIVE_NS: u64 = 50_000_000;
@@ -301,14 +303,12 @@ impl PowerCore {
     }
 
     /// v3 四动作 hint 读出（①placement/②frequency/③weight/④EPP 一次
-    /// 读全——纯读、零副作用）：`thermal_level` = sim 热帧遥测折叠
-    /// （`apply_snapshot` 落位；None = 尚无热帧 → ④ 无意见），util/policy
-    /// 参数同 [`Self::decide`] 消费面。bin 壳据此组 `policy_bind` 表条目
-    /// （①③④字段）与 PM 域频率裁决（②——`hint` 模块注入形态定谳）。
+    /// 读全——纯读、零副作用）。热档只进入 `PressureInputs`，不再经 op=1
+    /// policy 表写 EPP/静态槽；运行期压力统一走 op=8 PRESSURE_COMMIT。
     pub fn action_hints(&self) -> hint::ActionHints {
         hint::action_hints(
             &self.util,
-            self.thermal_level,
+            None,
             self.policy.fmax_khz,
             self.policy.capacity,
         )
