@@ -12,8 +12,8 @@
 # uptime/sleep 1/uptime（PIT 时基真等待）、归档只读视图 ls/cat/pwd/cd /（内核 bsh-archive）、
 # 拒绝 run nosuch（127）、回显随机挑战、exit 回新会话（证据腿，非板级 L2；清单装载非通用装载器）。
 # 边界：不进发行 EDITIONS；不证明 Core 完整、持久化、网络、A/B、VMware/VirtualBox
-# 前台或实机。x86 内核现无 boot.params 消费者（ROOTFS.CPI 白名单拒注入），故不声明
-# [platform.boot.params]——声明而不生效即静默契约缺口。
+# 前台或实机。产品合同在装配期显式锁定 server-headless 的能力、服务与禁带闭包；
+# x86 内核现无 boot.params 消费者（ROOTFS.CPI 白名单拒注入），本清单保持省略。
 
 schema = 1
 
@@ -43,5 +43,18 @@ min_power_atomicity = "p0"
 [product.apps]
 preset = []
 
-[product.defaults]
-launcher = "bin/bsh"
+[product.capabilities]
+required = ["mgmt:serial", "net:stack", "storage:block", "storage:fs"]
+optional = ["mgmt:net"]
+
+[product.services]
+selection = "explicit"
+required = ["bsh", "devmgr", "drv-block", "drv-net", "mgmt-serial", "svcmgr", "svc-fs"]
+optional = ["mgmt-net"]
+forbidden = ["bin/berry-launcher", "bin/gfxdemo", "bin/gui-inputd", "bin/gui-wmd", "bin/guifbd", "bin/vgpud", "font/", "symbols/"]
+
+[product.budget]
+max_image_mib = 96
+max_ram_mib = 256
+max_boot_ready_ms = 1500
+max_idle_wakeups_per_min = 60
