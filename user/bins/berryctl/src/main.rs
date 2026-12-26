@@ -48,10 +48,10 @@ use berry_psproto::{
     STATE_ALIVE, STATE_EXITED,
 };
 use berry_sys::{
-    berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close,
-    berry_object_wait_one, berry_process_stats, berry_telemetry_rings_snapshot_v2, Handle,
-    ProcessStatsV1, BERRY_ERR_AGAIN, BERRY_ERR_BUSY, CLOCK_MONOTONIC, SIGNAL_READABLE,
-    SIGNAL_WRITABLE, TELEMETRY_RINGS_V2_MAX,
+    berry_caps_read, berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close,
+    berry_object_wait_one, berry_process_stats, berry_telemetry_rings_snapshot_v2,
+    berry_tier_receipt, Handle, HardwareCaps, ProcessStatsV1, TierReceipt, BERRY_ERR_AGAIN,
+    BERRY_ERR_BUSY, CLOCK_MONOTONIC, SIGNAL_READABLE, SIGNAL_WRITABLE, TELEMETRY_RINGS_V2_MAX,
 };
 
 // 链接种子（stdhello 同款）：无引用则 berry-libc crt0（含 `_start`）不进
@@ -1284,6 +1284,75 @@ fn desktop_cmd(action: &str) {
     }
 }
 
+/// Read the boot collector snapshot and the same-generation TierReceipt from
+/// the read-only policy-bind ops. No form name participates in this path.
+fn caps_cmd(json: bool) {
+    let auth = self_proc_h();
+    if auth == 0 {
+        eprintln!("berryctl: caps: no self process handle");
+        exit(1);
+    }
+    let mut caps = HardwareCaps::zeroed();
+    let mut receipt = TierReceipt::zeroed();
+    let st_caps = berry_caps_read(auth, &mut caps);
+    if st_caps != 0 {
+        eprintln!("berryctl: caps: CAPS_READ failed {st_caps}");
+        exit(1);
+    }
+    let st_receipt = berry_tier_receipt(auth, &mut receipt);
+    if st_receipt != 0 {
+        eprintln!("berryctl: caps: TIER_RECEIPT failed {st_receipt}");
+        exit(1);
+    }
+    if json {
+        println!(
+            "{{\"schema\":\"berry.caps-receipt.v1\",\"gen\":{},\"caps\":{{\"nr_cpus\":{},\"max_cpu_capacity\":{},\"symmetric\":{},\"gpu\":{},\"power\":{},\"has_display\":{},\"ram_mib\":{},\"width_vp\":{},\"battery_mwh\":{},\"panel_hz\":{}}},\"receipt\":{{\"thermal\":{},\"battery_pct\":{},\"mem_pressure\":{},\"cpu\":{},\"memory\":{},\"gpu\":{},\"power\":{},\"screen\":{},\"effects\":{},\"max_refresh_hz\":{},\"target_fps_cap\":{},\"freeze_bg_strict\":{},\"sched_deep_idle\":{}}}}}",
+            receipt.gen,
+            caps.nr_cpus,
+            caps.max_cpu_capacity,
+            caps.is_symmetric_domains as u8,
+            caps.gpu_kind as u8,
+            caps.power_kind as u8,
+            caps.has_display as u8,
+            caps.ram_mib,
+            caps.primary_width_vp,
+            caps.battery_energy_mwh,
+            caps.panel_max_hz,
+            receipt.thermal_level,
+            receipt.battery_pct,
+            receipt.mem_pressure,
+            receipt.cpu_tier,
+            receipt.mem_tier,
+            receipt.gpu_tier,
+            receipt.power_tier,
+            receipt.screen_tier,
+            receipt.effects_tier,
+            receipt.max_refresh_hz,
+            receipt.target_fps_cap,
+            receipt.freeze_bg_strict,
+            receipt.sched_deep_idle,
+        );
+    } else {
+        println!(
+            "caps gen={} cpu={} mem={} gpu={} power={} screen={} effects={} ram_mib={} display={} width_vp={} panel_hz={} pressure(thermal={},battery_pct={},mem={})",
+            receipt.gen,
+            receipt.cpu_tier,
+            receipt.mem_tier,
+            receipt.gpu_tier,
+            receipt.power_tier,
+            receipt.screen_tier,
+            receipt.effects_tier,
+            caps.ram_mib,
+            caps.has_display as u8,
+            caps.primary_width_vp,
+            caps.panel_max_hz,
+            receipt.thermal_level,
+            receipt.battery_pct,
+            receipt.mem_pressure,
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let sub = args.get(1).map(String::as_str).unwrap_or("");
@@ -1392,21 +1461,24 @@ fn main() {
     }
     if sub == "caps" {
         let json = args[2..].iter().any(|a| a == "--json");
-        let form = args[2..]
+        // Keep the host/static form renderer as an explicit compatibility
+        // mode; the guest default is the live collector + receipt readout.
+        if let Some(form) = args[2..]
             .windows(2)
             .find(|w| w[0] == "--form")
             .map(|w| w[1].as_str())
-            .unwrap_or("phone");
-        match berryctl::render_caps(form, json) {
-            Some(line) => {
-                println!("{line}");
-                exit(0);
+        {
+            match berryctl::render_caps(form, json) {
+                Some(line) => println!("{line}"),
+                None => {
+                    eprintln!("berryctl: unknown form `{form}`");
+                    exit(2);
+                }
             }
-            None => {
-                eprintln!("berryctl: unknown form `{form}`");
-                exit(2);
-            }
+            exit(0);
         }
+        caps_cmd(json);
+        exit(0);
     }
     if sub == "forms" {
         let json = args[2..].iter().any(|a| a == "--json");

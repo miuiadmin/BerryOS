@@ -176,6 +176,7 @@ dependencies = [
  "berry-susface",
  "berry-svcctl",
  "berry-telface",
+ "berry-tierface",
  "berry-trapface",
  "berry-vdsoface",
  "berry-vmoledger",

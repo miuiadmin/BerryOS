@@ -2629,6 +2629,9 @@ test-host: check-contributor-links
     python3 tools/genconfont.py --check
     python3 tools/selftest_guard.py --selftest
     python3 tools/selftest_guard.py
+    # Slice 2.1: HardwareCaps/TierReceipt host mutation matrix (no target boot).
+    python3 -B tools/test-tierface-receipt.py --self-test
+    python3 -B tools/test-tierface-receipt.py
     # 轮 06 watch 壳契约 v2（2026-12-18）：v1 自证式断言根治——电源/堆档
     # 绑真实源 + 26 变异矩阵（14 装配/入口/电源 + 12 堆档）。接线本处
     #（selftest_guard 零豁免）；真实回执另由 host-tests.yml 镜像来源记录步直跑。
