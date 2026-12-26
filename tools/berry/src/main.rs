@@ -307,6 +307,9 @@ enum AppAction {
         dir: PathBuf,
         #[arg(long)]
         id: String,
+        /// Generate the official GUI SDK scaffold and views/main.bui resource.
+        #[arg(long)]
+        gui: bool,
     },
     /// 复验既有 .bap 包（manifest 规范形 + SHA256SUMS + ELF64 安全扫描）。
     Check {
@@ -1422,12 +1425,18 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         Some(Cmd::App(a)) => {
             let argv: Vec<String> = match a.action {
-                AppAction::New { dir, id } => vec![
-                    "--new".to_string(),
-                    dir.to_string_lossy().into_owned(),
-                    "--id".to_string(),
-                    id,
-                ],
+                AppAction::New { dir, id, gui } => {
+                    let mut argv = vec![
+                        "--new".to_string(),
+                        dir.to_string_lossy().into_owned(),
+                        "--id".to_string(),
+                        id,
+                    ];
+                    if gui {
+                        argv.push("--gui".to_string());
+                    }
+                    argv
+                }
                 AppAction::Check { bap } => vec![
                     "--check".to_string(),
                     bap.to_string_lossy().into_owned(),
@@ -1451,8 +1460,14 @@ fn dispatch(cli: Cli) -> Result<()> {
                 }
             } else {
                 match argv.as_slice() {
+                    [flag, dir, id_flag, id, gui] if flag == "--new" && id_flag == "--id" && gui == "--gui" => {
+                        let summary = mkapp::new::do_new(dir, id, true)
+                            .map_err(|e| BerryError::new(1, e.message))?;
+                        println!("{}", summary.line());
+                        Ok(())
+                    }
                     [flag, dir, id_flag, id] if flag == "--new" && id_flag == "--id" => {
-                        let summary = mkapp::new::do_new(dir, id)
+                        let summary = mkapp::new::do_new(dir, id, false)
                             .map_err(|e| BerryError::new(1, e.message))?;
                         println!("{}", summary.line());
                         Ok(())
