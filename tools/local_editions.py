@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Name local editions using the public contract. No VM-specific guest builds."""
 import argparse
+import json
 from pathlib import Path
 import re
+import runpy
 import shutil
 import tempfile
 import tomllib
@@ -25,7 +27,34 @@ def image_name(variant, version):
     return next(f for f in names.values() if f.endswith('.img'))
 
 
-def inspect(path, variant, version):
+TOOLS = Path(__file__).resolve().parent
+
+
+def verify_public_receipt(path, version, commit=None, bind_disk=True):
+    # The x86 pure-Shell edition ships its boot evidence (the v15 serial dialogue
+    # receipt and the console log) under public names next to the disk. When
+    # either file sits beside `path`, both must be there and must verify against
+    # the disk (when `bind_disk`) and against the release commit when one is
+    # given. Local builds carry no such pair and return False.
+    names, _ = public_names('x86-headless', version)
+    receipt = path.parent / names['x86-headless-receipt.json']
+    boot = path.parent / names['x86-headless-boot.log']
+    if not receipt.exists() and not boot.exists():
+        return False
+    for proof in (receipt, boot):
+        regular(proof)
+    expected = commit or json.loads(receipt.read_text(encoding='utf-8'))['commit']
+    with tempfile.TemporaryDirectory() as tmp:
+        evidence = Path(tmp) / 'evidence'
+        evidence.mkdir()
+        shutil.copyfile(boot, evidence / 'console.log')
+        shutil.copyfile(receipt, evidence / 'receipt.json')
+        verify = runpy.run_path(str(TOOLS / 'smoke-x86-headless-product.py'))['verify']
+        verify(evidence, expected, path if bind_disk else None)
+    return True
+
+
+def inspect(path, variant, version, commit=None):
     regular(path)
     if variant in ('full', 'shell'):
         verify_image_arch(path, 'aarch64', variant)
@@ -68,6 +97,7 @@ def inspect(path, variant, version):
             raise ValueError(f'{path}: manifest rows do not match the archive')
         if version and b'|v' + version.encode() not in entries.get(b'.berryver', (0, b''))[1]:
             raise ValueError(f'{path}: stale x86 pure-Shell version')
+        verify_public_receipt(path, version, commit)
     else:
         raise ValueError('unknown edition')
     efi_machine(files[efi], 0x8664, efi)
@@ -102,7 +132,7 @@ def stage_local(source, output, version):
     print(''.join(lines), end='')
 
 
-def export_identity(path, version):
+def export_identity(path, version, commit=None):
     """Keep a downloaded version; never infer its version from our checkout."""
     regular(path)
     for variant, (_, edition, arch, _) in EDITIONS.items():
@@ -110,7 +140,7 @@ def export_identity(path, version):
         if match:
             requested = match[1]
             name = image_name(variant, requested)
-            inspect(path, variant, requested)
+            inspect(path, variant, requested, commit)
             return name[:-4], arch
         if path.resolve() == (ROOT / 'out' / SOURCES[variant]).resolve():
             inspect(path, variant, version)
@@ -125,11 +155,12 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--output', type=Path)
     mode.add_argument('--identify', type=Path)
+    parser.add_argument('--commit', help='release commit the shipped boot receipt must bind to')
     args = parser.parse_args()
     version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
     try:
         if args.identify:
-            name, arch = export_identity(args.identify, version)
+            name, arch = export_identity(args.identify, version, args.commit)
             if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', name):
                 raise ValueError('invalid image filename')
             print(name, arch)

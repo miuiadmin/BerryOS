@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Download one verified public BerryOS edition. No token or guest execution."""
+"""Download one verified public BerryOS edition. No token or guest execution.
+
+The selector is `edition` or `edition@arch`: `core` exists for two
+architectures (ARM64 `core@arm64`, x86_64 pure Shell `core@x86_64`), so the bare
+name is refused as ambiguous; every other edition has one architecture."""
 import argparse
 import hashlib
 import json
@@ -21,7 +25,20 @@ TOOLS = Path(__file__).resolve().parent
 REPO = 'miuiadmin/BerryOS'
 API = 'https://api.github.com/repos/' + REPO
 DOWNLOAD = 'https://github.com/' + REPO + '/releases/download/'
-VARIANTS = {edition: variant for variant, (_, edition, _, _) in EDITIONS.items()}
+VARIANTS = {f"{edition}@{arch}": variant for variant, (_, edition, arch, _) in EDITIONS.items()}
+
+
+def resolve(selector):
+    """`edition@arch` (always) or a bare `edition` when it names exactly one variant."""
+    if selector in VARIANTS:
+        return VARIANTS[selector]
+    bare = [v for v, (_, edition, _, _) in EDITIONS.items() if edition == selector]
+    if len(bare) == 1:
+        return bare[0]
+    if len(bare) > 1:
+        raise ValueError(f"ambiguous edition {selector!r}: use " + " or ".join(
+            sorted(f"{selector}@{EDITIONS[v][2]}" for v in bare)))
+    raise ValueError(f"unknown edition {selector!r}")
 verify = runpy.run_path(str(TOOLS / 'verify-release-set.py'))['verify']
 
 
@@ -71,7 +88,7 @@ def check_identity(tag, commit, run_id):
 def download(edition, tag, output):
     if not re.fullmatch(r'v0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-beta\.[1-9][0-9]*', tag):
         raise ValueError('expected a v0.x.y-beta.N tag')
-    key = VARIANTS[edition]
+    key = resolve(edition)
     names, sums = public_names(key, tag[1:])
     image = next(n for n in names.values() if n.endswith('.img'))
     dest = output / image[:-4]
@@ -101,7 +118,7 @@ def download(edition, tag, output):
             print('Downloading', name, file=sys.stderr, flush=True)
             fetch(folder, name, assets[name], tag)
         result = verify(folder, tag, commit, run_id, edition=key)
-        inspect(folder / image, key, tag[1:])
+        inspect(folder / image, key, tag[1:], commit)
         if key in ('full', 'shell'):
             checks = [('imgledger.py', 'verify', folder / image, folder / (image[:-4] + '.manifest.txt')),
                       ('verify-image-bundle.py', folder, '--layout', 'release', '--variant', key,
@@ -123,7 +140,8 @@ def download(edition, tag, output):
 
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('edition', choices=sorted(VARIANTS))
+    cli.add_argument('edition', help='edition[@arch]: ' + ', '.join(sorted(VARIANTS))
+                     + ' (a bare name is accepted when it names one disk)')
     cli.add_argument('--tag', help='default: release tag matching this checkout')
     cli.add_argument('--output', type=Path, default=Path('out/downloads'))
     args = cli.parse_args()

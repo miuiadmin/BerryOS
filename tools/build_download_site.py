@@ -9,7 +9,7 @@ import tempfile
 
 from download_center import build
 from download_edition import REPO, fetch
-from release_assets import EDITIONS, RECORD, public_names
+from release_assets import RECORD, editions_for, public_names
 
 
 def api(endpoint):
@@ -55,7 +55,7 @@ def render(output):
     tag = release['tag_name']
     commit = api('/commits/' + tag)['sha']
     assets = {a['name']: a for a in release['assets']}
-    expected = {name for k in EDITIONS for names, sums in [public_names(k, tag[1:])]
+    expected = {name for k in editions_for(tag) for names, sums in [public_names(k, tag[1:])]
                 for name in (*names.values(), sums)}
     if len(assets) != len(release['assets']) or assets.keys() != expected:
         raise ValueError('incomplete or unexpected assets: ' + tag)
