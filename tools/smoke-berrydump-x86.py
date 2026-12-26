@@ -137,7 +137,9 @@ def keyboard_line(command):
     # A unique slash in the response proves that the extended keypad path
     # was not swallowed. Keep ordinary Return coverage on the other commands.
     for byte in command:
-        yield {32: "spc", 47: "kp_divide"}.get(byte, chr(byte))
+        # QMP qcode names for punctuation used by x86 trace commands and
+        # existing shell probes (`--save`, `/data/...`).
+        yield {32: "spc", 45: "minus", 47: "kp_divide", 46: "dot", 95: "underscore"}.get(byte, chr(byte))
     yield "kp_enter" if command.startswith(b"echo /") else "ret"
 
 

@@ -59,6 +59,8 @@ mod mini_exec;
 mod mini_data;
 #[cfg(feature = "mini-shell")]
 mod mini_disk;
+#[cfg(feature = "bsh-trace")]
+mod x86_trace;
 mod efi_user_stack;
 mod efi_user_tls;
 mod efi_window;
@@ -283,6 +285,8 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
         }
         #[cfg(feature = "bsh-start")]
         if user_len == bsh_start::SIZE {
+            #[cfg(feature = "bsh-trace")]
+            x86_trace::install();
             #[cfg(feature = "bsh-input")]
             if let Some(gop) = window {
                 gop.start();
@@ -1504,6 +1508,24 @@ static EFI_KEYBOARD_PROBE: AtomicBool = AtomicBool::new(false);
 extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shell")] frame: *mut u64,
     #[cfg(feature = "bsh-start")] rip: u64,
     #[cfg(feature = "bsh-stdio")] tail: *const [usize; 4]) -> Dispatch {
+    #[cfg(feature = "bsh-trace")]
+    x86_trace::enter(nr, arg);
+    let result = x86_syscall_dispatch_inner(nr, arg, #[cfg(feature = "mini-shell")] frame,
+        #[cfg(feature = "bsh-start")] rip, #[cfg(feature = "bsh-stdio")] tail);
+    #[cfg(feature = "bsh-trace")]
+    x86_trace::finish(result.value as i64);
+    result
+}
+
+fn x86_syscall_dispatch_inner(nr: u64, arg: u64, #[cfg(feature = "mini-shell")] frame: *mut u64,
+    #[cfg(feature = "bsh-start")] rip: u64,
+    #[cfg(feature = "bsh-stdio")] tail: *const [usize; 4]) -> Dispatch {
+    #[cfg(feature = "bsh-trace")]
+    if nr == x86_trace::POLICY_BIND_NR {
+        if let Some(status) = x86_trace::control(arg) {
+            return Dispatch::reply(status as u64);
+        }
+    }
     #[cfg(feature = "bsh-start")]
     if bsh_start::active() {
         // Window-swap spawn: the parent blocks in its stub while one pinned
@@ -1694,6 +1716,8 @@ fn sysret_init(legacy_pvh: bool) {
 #[no_mangle]
 pub extern "C" fn x86_main() -> ! {
     serial_init();
+    #[cfg(feature = "bsh-trace")]
+    x86_trace::install();
     serial_puts(b"\nBerryOS boot (x86_64)\n");
 
     // PVH 握手内容活证：hvm_start_info { magic u32 @0, version u32 @4 }

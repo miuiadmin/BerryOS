@@ -235,6 +235,18 @@ enum Cmd {
     CrashReceipt(CrashReceiptCmd),
     /// Verify a binary berryctl syscall dump and print its v1 JSON receipt.
     SyscallTrace { receipt: PathBuf },
+    /// Decode an x86 FAT16 `berry.systrace.v1` sink into JSONL.
+    TraceExport {
+        /// Raw sink file read from the FAT16 data disk.
+        #[arg(long, conflicts_with = "receipt")]
+        input: Option<PathBuf>,
+        /// Positional receipt path (compatibility shorthand for --input).
+        #[arg(value_name = "RECEIPT", conflicts_with = "input")]
+        receipt: Option<PathBuf>,
+        /// Output format (v1 currently supports jsonl only).
+        #[arg(long, default_value = "jsonl", value_parser = ["jsonl"])]
+        format: String,
+    },
     /// BSHRC.CFG host writer family: set/get/list/rm (export knife #3).
     Bshrc(BshrcCmd),
     /// BerryOS .bap 应用生命周期工具（new / check / pack，内置 ELF64 安全与规范门禁）。
@@ -1414,6 +1426,10 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::SyscallTrace { receipt }) => {
             println!("{}", berry::syscall_trace::read(&receipt)?);
             Ok(())
+        }
+        Some(Cmd::TraceExport { input, receipt, format }) => {
+            let path = input.or(receipt).ok_or_else(|| BerryError::new(2, "trace-export requires RECEIPT or --input RECEIPT"))?;
+            commands::trace_export(path, format)
         }
         Some(Cmd::CrashReceipt(c)) => berry::crash_receipt::command(
             c.input.as_deref(),

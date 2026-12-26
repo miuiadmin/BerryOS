@@ -192,6 +192,8 @@ use bsh::editor;
 
 #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
 mod x86reload;
+#[cfg(all(feature = "x86-guest-trace", target_arch = "x86_64", target_env = "musl"))]
+mod x86trace;
 
 // 链接种子（stdhello 同款）：rlib/LTO 按需保留——无引用则 berry-libc 的
 // crt0（含 `_start`）不进链接；`#[used]` 防死码消除。
@@ -4865,6 +4867,8 @@ fn render_cmd_items(
                 }
             }
         }
+        #[cfg(all(feature = "x86-guest-trace", target_arch = "x86_64", target_env = "musl"))]
+        "berryctl" => x86trace::save(rest, out),
         "cat" if !has => {
             writeln!(out, "usage: cat <file>").unwrap();
             (Vec::new(), 2)
