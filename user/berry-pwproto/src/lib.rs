@@ -1,5 +1,5 @@
 //! berry-pwproto —— sim 设备快照协议纯函数库（sim-S1，`berry-netdproto`
-//! 先例：「解析器即产品」，零分配、零 unsafe、零依赖，输入只借用）。
+//! 先例：「解析器即产品」，零分配、零 unsafe，输入只借用）。
 //!
 //! ## Overview (for crates.io users)
 //!
@@ -32,7 +32,8 @@
 //!   charge_counter_uAh u32/cycle_count u16/timestamp_ns u64/measured。
 //! - 热载荷 86B：sensor_count ≤ [`THERMAL_SENSORS_MAX`] = 2、per 传感器
 //!   {kind, temp_mc i32, trip_count ≤ [`THERMAL_TRIPS_MAX`] = 4, trips×
-//!   {level u8, threshold_mc i32, clr_mc i32} = 9B}、level_hint u8 四档。
+//!   {level u8, threshold_mc i32, clr_mc i32} = 9B}、level_hint u8 六档
+//!   （[`berry_tierface::THERMAL_NOMINAL`]..=[`berry_tierface::THERMAL_EMERGENCY`]）。
 //! - modem 载荷 7B：rrc_state u8/tail_ms u32/signal_tier u8/
 //!   in_maint_window u8。
 //! - ACK（guest→host 同通道回写，9B）：头 5 字段 + `st u8`——[`ST_OK`]
@@ -99,8 +100,13 @@ pub const FRAME_MAX: usize = HEADER_LEN + THERMAL_PAYLOAD_LEN + 4;
 pub const BATTERY_STATUS_MAX: u8 = 3;
 /// 电池健康 8 态上界（0..=7：goldfish BATTERY_HEALTH_* 族）。
 pub const BATTERY_HEALTH_MAX: u8 = 7;
-/// 热档提示 4 档上界（PM-07 §4-5 thermal_level）。
-pub const THERMAL_LEVEL_MAX: u8 = 3;
+/// 热档提示六级上界（`ThermalLevelV2`，唯一外部值域 0..=5）。
+pub const THERMAL_LEVEL_MAX: u8 = berry_tierface::THERMAL_EMERGENCY;
+/// 六级温控枚举从 tierface re-export，协议只认这套值域。
+pub use berry_tierface::{
+    THERMAL_CRITICAL, THERMAL_EMERGENCY, THERMAL_LIGHT, THERMAL_MODERATE, THERMAL_NOMINAL,
+    THERMAL_SEVERE,
+};
 /// 热传感器 kind：real（物理传感器）。
 pub const THERMAL_KIND_REAL: u8 = 0;
 /// 热传感器 kind：virtual（加权/派生虚拟传感器）。
@@ -867,13 +873,13 @@ mod tests {
             }
             Snapshot::Thermal(t) => {
                 t.sensor_count <= 2
-                    && t.level_hint <= 3
+                    && t.level_hint <= THERMAL_LEVEL_MAX
                     && t.sensors[..t.sensor_count as usize].iter().all(|sen| {
                         sen.kind <= 1
                             && sen.trip_count <= 4
                             && sen.trips[..sen.trip_count as usize]
                                 .iter()
-                                .all(|tr| tr.level <= 3 && tr.clr_mc <= tr.threshold_mc)
+                                .all(|tr| tr.level <= THERMAL_LEVEL_MAX && tr.clr_mc <= tr.threshold_mc)
                     })
             }
             Snapshot::Modem(m) => m.in_maint_window <= 1,
@@ -896,7 +902,7 @@ mod tests {
         // 热 sensor_count/kind/trip_count/trip0.level/level_hint；modem in_maint_window。
         let checked: [&[(usize, u8)]; 3] = [
             &[(8, 1), (9, 1), (10, 3), (11, 7), (12, 100), (45, 1)],
-            &[(8, 2), (9, 1), (14, 4), (15, 3), (93, 3)],
+            &[(8, 2), (9, 1), (14, 4), (15, THERMAL_LEVEL_MAX), (93, THERMAL_LEVEL_MAX)],
             &[(14, 1)],
         ];
         let mut mutants = 0usize;
@@ -1009,7 +1015,7 @@ mod tests {
         let short_t = HEADER_LEN + THERMAL_PAYLOAD_LEN + 3;
         assert_eq!(encode_thermal(&mut out[..short_t], 0, &thermal_sample(), 0), None);
         let mut bad_t = thermal_sample();
-        bad_t.level_hint = 4;
+        bad_t.level_hint = THERMAL_LEVEL_MAX.saturating_add(1);
         assert_eq!(encode_thermal(&mut out, 0, &bad_t, 0), None);
         let short_m = HEADER_LEN + MODEM_PAYLOAD_LEN + 3;
         assert_eq!(encode_modem(&mut out[..short_m], 0, &modem_sample(), 0), None);
