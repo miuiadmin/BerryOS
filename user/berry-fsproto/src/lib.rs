@@ -129,6 +129,10 @@ pub const OP_STAT: u8 = 9;
 pub const OP_STATFS: u8 = 10;
 /// FORK_SANDBOX：仅 svcmgr 独占控制端受理，主端和私有文件端均拒绝。为 `$appdata` 应用派生隔离至 `/DATA/<APP_ID>/` 的专属 fs 通道（需随行 2 句柄：`[rep_h, sb_end]`）。
 pub const OP_FORK_SANDBOX: u8 = 11;
+/// RELEASE_SANDBOX：内部 experimental 控制面。请求头 txid 只作应答定位，
+/// 负载携带原 FORK_SANDBOX 的 fork_txid；仅 FS_CONTROL 端可受理，成功确认后
+/// 对应私端点即失效（随行恰 1 句柄 `[rep_h]`）。
+pub const OP_RELEASE_SANDBOX: u8 = 12;
 
 /// 应答状态：成功。
 pub const ST_OK: u8 = 0;
@@ -463,6 +467,19 @@ pub fn encode_fork_sandbox(out: &mut [u8], txid: u32, app_id: &[u8]) -> Option<u
     Some(HDR + 1 + app_id.len())
 }
 
+/// 请求编码（RELEASE_SANDBOX，内部 experimental）：
+/// `[op=12][request_txid u32][fork_txid u32]`。两个号都必须非零；
+/// `request_txid` 只用于定位应答，`fork_txid` 才是要释放的原始租约代数。
+pub fn encode_release_sandbox(out: &mut [u8], request_txid: u32, fork_txid: u32) -> Option<usize> {
+    if request_txid == 0 || fork_txid == 0 || out.len() < HDR + 4 {
+        return None;
+    }
+    out[0] = OP_RELEASE_SANDBOX;
+    put_u32(out, 1, request_txid);
+    put_u32(out, HDR, fork_txid);
+    Some(HDR + 4)
+}
+
 /// 解析后的请求（服务端分派面）。txid 不入枚举——服务端在分派前经
 /// [`hdr_txid`] 单独取号（畸形请求也要回显，见 fsmgr）。
 #[derive(Debug, PartialEq, Eq)]
@@ -490,6 +507,8 @@ pub enum Req<'a> {
     Statfs,
     /// 为 `$appdata` 应用派生隔离至 `/DATA/<APP_ID>/` 的专属通道。
     ForkSandbox { app_id: &'a [u8] },
+    /// 显式撤回 `$appdata` 私端点（内部 experimental；`fork_txid` 是原派生代数）。
+    ReleaseSandbox { fork_txid: u32 },
 }
 
 /// 请求解析（服务端面）：空/未知 op/头截断（<[`HDR`]）/路径坏（空/超帽/
@@ -511,6 +530,13 @@ pub fn parse_request(m: &[u8]) -> Option<Req<'_>> {
         }
         let app_id = &m[HDR + 1..];
         return sandbox_app_id_valid(app_id).then_some(Req::ForkSandbox { app_id });
+    }
+    if op == OP_RELEASE_SANDBOX {
+        if m.len() != HDR + 4 {
+            return None;
+        }
+        let fork_txid = get_u32(m, HDR);
+        return (fork_txid != 0).then_some(Req::ReleaseSandbox { fork_txid });
     }
     if !(op == OP_PUT || op == OP_TRUNC || op == OP_GET
         || op == OP_LOOKUP || op == OP_MKDIR || op == OP_UNLINK
@@ -1133,8 +1159,9 @@ mod tests {
     fn request_malformed() {
         let t = T.to_le_bytes();
         assert_eq!(parse_request(b""), None); // 空
-        assert_eq!(parse_request(b"\x0c"), None); // 未知 op（12 号未分配）
-        assert_eq!(parse_request(b"\x0c\x00\x00\x00\x00"), None); // 未知 op（带头同拒）
+        assert_eq!(parse_request(b"\x0c"), None); // RELEASE_SANDBOX 头截断
+        assert_eq!(parse_request(b"\x0c\x00\x00\x00\x00"), None); // 缺 fork_txid
+        assert_eq!(parse_request(b"\x0c\x01\x00\x00\x00\x00\x00\x00\x00"), None); // 零 fork_txid
         assert_eq!(parse_request(b"\x0b\x00\x00\x00\x00"), None); // FORK_SANDBOX 缺 id_len
         assert_eq!(parse_request(b"\x05"), None); // LOOKUP 头截断（txid 缺）
         assert_eq!(parse_request(&[OP_LOOKUP, t[0], t[1], t[2], t[3]]), None); // 头完整缺 nlen
@@ -2737,6 +2764,24 @@ pub mod write_txn {
             assert_eq!(crate::encode_fork_sandbox(&mut b, 7, b"../etc"), None);
             assert_eq!(crate::encode_fork_sandbox(&mut b, 7, b".hidden"), None);
             assert_eq!(crate::encode_fork_sandbox(&mut b, 7, &[b'A'; 25]), None);
+        }
+
+        #[test]
+        fn release_sandbox_roundtrip_and_reject() {
+            let mut b = [0u8; 64];
+            let n = crate::encode_release_sandbox(&mut b, 9, 7).unwrap();
+            assert_eq!(n, crate::HDR + 4);
+            assert_eq!(crate::hdr_txid(&b[..n]), Some(9));
+            assert_eq!(
+                crate::parse_request(&b[..n]),
+                Some(crate::Req::ReleaseSandbox { fork_txid: 7 })
+            );
+            assert_eq!(crate::encode_release_sandbox(&mut b, 0, 7), None);
+            assert_eq!(crate::encode_release_sandbox(&mut b, 9, 0), None);
+            assert_eq!(crate::parse_request(&b[..crate::HDR + 3]), None);
+            let mut stale = b[..n].to_vec();
+            stale[crate::HDR..crate::HDR + 4].copy_from_slice(&0u32.to_le_bytes());
+            assert_eq!(crate::parse_request(&stale), None);
         }
     }
 }

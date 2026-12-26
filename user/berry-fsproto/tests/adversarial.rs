@@ -19,6 +19,7 @@
 
 use berry_fsproto::{
     encode_fork_sandbox, encode_get, encode_list, encode_lookup, encode_mkdir, encode_put,
+    encode_release_sandbox,
     encode_readdir,
     encode_reply_dir, encode_reply_get, encode_reply_list, encode_reply_stat,
     encode_reply_statfs, encode_reply_status, encode_reply_wr, encode_stat, encode_statfs,
@@ -181,6 +182,7 @@ fn reencode_request(m: &[u8]) -> Option<Vec<u8>> {
         Req::Stat { path } => encode_stat(&mut b, t, path),
         Req::Statfs => encode_statfs(&mut b, t),
         Req::ForkSandbox { app_id } => encode_fork_sandbox(&mut b, t, app_id),
+        Req::ReleaseSandbox { fork_txid } => encode_release_sandbox(&mut b, t, fork_txid),
     }?;
     Some(b[..n].to_vec())
 }

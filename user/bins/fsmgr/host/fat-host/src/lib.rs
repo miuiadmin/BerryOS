@@ -11,3 +11,9 @@ pub mod fat;
 
 #[path = "../../../src/dispatch.rs"]
 pub mod dispatch;
+
+// Lease bookkeeping is pure bounded state and can run in the same host
+// harness as the FAT/dispatch model; the bare-metal service uses this exact
+// module, so admission/release tests do not rely on a second implementation.
+#[path = "../../../src/lease.rs"]
+pub mod lease;

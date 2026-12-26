@@ -447,9 +447,26 @@ fn append_syscall_trace_record_json(out: &mut String, record: &SyscallTraceRecor
     out.push('}');
 }
 
+/// Report the supervisor's snapshot verbatim, without repeating its UART marker.
+pub fn ready_output(snapshot: &[u8]) -> Option<String> {
+    let mut line = [0; berry_svcctl::SVCCTL_FRAME_MAX];
+    let n = berry_svcctl::product::render(snapshot, &mut line)?;
+    Some(std::str::from_utf8(&line[..n]).ok()?.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_preserves_verdict_and_rejects_truncated_frames() {
+        let frame = "UNREADY prod qemu-virt PROBE_FAILED vnet net:stack required pending server-headless absent none absent absent pending";
+        assert_eq!(berry_svcctl::product::identity(frame), Some(("qemu-virt", "server-headless")));
+        assert_eq!(ready_output(frame.as_bytes()).unwrap(), "state=UNREADY product=prod board=qemu-virt reason=PROBE_FAILED target=vnet cap=net:stack policy=required detail=pending form=server-headless screen=absent gpu=none appd=absent launcher=absent net=pending\n");
+        for bad in [String::new(), frame.replace(" none", ""), format!("{frame}\n"), format!("{frame} extra")] {
+            assert_eq!(ready_output(bad.as_bytes()), None);
+        }
+    }
 
     // 夹具照 telface 钉板的字节布局手装（不借它的 *_write——测试自己照规范
     // 编一遍，读写的对错不互相遮）。
