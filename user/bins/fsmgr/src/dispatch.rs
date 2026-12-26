@@ -1,5 +1,6 @@
 //! 根目录视图。宿主挂具与服务循环共用这份分派逻辑，不依赖通道或 berry-libc。
 
+use berry_fatfs::name_to_fat11;
 use berry_fsproto::{
     encode_reply_dir, encode_reply_list, encode_reply_stat, encode_reply_status, DirPage, Req,
     LIST_MAX, ST_BAD, ST_NOENT, TYPE_DIR,
@@ -9,11 +10,47 @@ use berry_fstree::{ReadDirRes, Tree};
 use crate::fat::{Fat, FatList};
 use crate::trap;
 
-// FAT 8.3 的空扩展名与省略扩展名等价；只保留完整首段，不影响 SBX.TXT 等普通名。
+// Reserved-domain identity is a FAT11 key, not a spelling table.  `SBX` and
+// `SBX.` therefore share one shield while `SBX.TXT` remains a legal public
+// file.  Keeping the key in 11-byte form also makes the check agree with the
+// FAT write/read path instead of creating a second alias vocabulary.
+const RESERVED_FAT11: [u8; 11] = *b"SBX        ";
+// Root overlay names are rendered as either canonical empty-extension spelling
+// (`SBX`) or its wire alias (`SBX.`); keep both shadow entries. Alias
+// recognition for requests remains keyed by `RESERVED_FAT11` above.
 const RESERVED: &[&[u8]] = &[b"SBX", b"SBX."];
 
+fn first_segment(path: &[u8]) -> &[u8] {
+    path.split(|&b| b == 0).next().unwrap_or_default()
+}
+
 pub fn public_reserved(path: &[u8]) -> bool {
-    RESERVED.contains(&path.split(|&b| b == 0).next().unwrap_or_default())
+    name_to_fat11(first_segment(path)).is_some_and(|key| key == RESERVED_FAT11)
+}
+
+/// Return the owner segment of a physical `SBX/<owner>/...` path.  The caller
+/// uses this only for the RPC write boundary; ordinary SDK paths are rewritten
+/// to this form before the FAT layer sees them.
+pub fn reserved_owner(path: &[u8]) -> Option<&[u8]> {
+    public_reserved(path).then(|| path.split(|&b| b == 0).nth(1).unwrap_or_default())
+}
+
+/// A private endpoint may never write another domain's physical FAT tree.
+/// Compare owner identities by the same FAT11 key used for the first segment
+/// where possible, retaining byte equality for non-FAT app ids that stay in
+/// the RAM overlay.  Missing owner is a malformed physical target and is
+/// refused as a semantic bad request rather than reported as `ST_NOENT`.
+pub fn cross_domain_write(path: &[u8], sender_domain: &[u8]) -> bool {
+    let Some(owner) = reserved_owner(path) else {
+        return false;
+    };
+    if owner.is_empty() {
+        return true;
+    }
+    match (name_to_fat11(owner), name_to_fat11(sender_domain)) {
+        (Some(a), Some(b)) => a != b,
+        _ => owner != sender_domain,
+    }
 }
 
 /// 根由接收端点指定，而不是从请求路径推断。私有根的两个目录都是服务端重写结果。

@@ -69,7 +69,7 @@ use berry_fsproto::{
 };
 use berry_fstree::{ReadDirRes, ReadRes, StatRes, Tree};
 
-use dispatch::{public_reserved, readdir_reply, Root};
+use dispatch::{cross_domain_write, public_reserved, readdir_reply, Root};
 use fat::{Fat, FatStat, FatStatfs, GetRes};
 
 // 链接种子（stdhello/bsh 同款）：rlib/LTO 按需保留——无引用则 berry-libc
@@ -697,7 +697,14 @@ fn serve_sandbox_msg(
     // later boot reads them back). The volatile face (TMP) is RAM-only.
     let rep_len: usize = match parse_request(msg) {
         Some(Req::Put { path, off, data, held }) => {
-            match rewrite_sandbox_path(app_id, path, &mut path_buf) {
+            // A private endpoint can issue a syntactically valid raw fsproto
+            // frame naming another app's physical SBX tree. The SDK rejects
+            // its slash spelling early, but fsmgr enforces ownership again at
+            // the real IPC boundary and echoes the request txid.
+            if cross_domain_write(path, app_id) {
+                encode_reply_wr(rep, txid, ST_BAD, 0).unwrap_or_else(|| trap())
+            } else {
+                match rewrite_sandbox_path(app_id, path, &mut path_buf) {
                 Some(scoped) => {
                     let volatile = scoped == b"TMP" || scoped.starts_with(b"TMP\0");
                     let (st, now) = if volatile {
@@ -727,10 +734,14 @@ fn serve_sandbox_msg(
                     encode_reply_wr(rep, txid, st, now).unwrap_or_else(|| trap())
                 }
                 None => encode_reply_wr(rep, txid, ST_BAD, 0).unwrap_or_else(|| trap()),
+                }
             }
         }
         Some(Req::Trunc { path, size, held }) => {
-            match rewrite_sandbox_path(app_id, path, &mut path_buf) {
+            if cross_domain_write(path, app_id) {
+                encode_reply_wr(rep, txid, ST_BAD, 0).unwrap_or_else(|| trap())
+            } else {
+                match rewrite_sandbox_path(app_id, path, &mut path_buf) {
                 Some(scoped) => {
                     let volatile = scoped == b"TMP" || scoped.starts_with(b"TMP\0");
                     let (st, now) = if volatile {
@@ -752,6 +763,7 @@ fn serve_sandbox_msg(
                     encode_reply_wr(rep, txid, st, now).unwrap_or_else(|| trap())
                 }
                 None => encode_reply_wr(rep, txid, ST_BAD, 0).unwrap_or_else(|| trap()),
+                }
             }
         }
         Some(Req::Get { path, off }) => match rewrite_sandbox_path(app_id, path, &mut path_buf) {
