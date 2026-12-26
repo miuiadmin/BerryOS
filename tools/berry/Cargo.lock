@@ -231,6 +231,9 @@ version = "0.2.1-beta.16"
 [[package]]
 name = "berry-svcctl"
 version = "0.2.1-beta.16"
+dependencies = [
+ "berry-guiproto",
+]
 
 [[package]]
 name = "berry-tierface"
