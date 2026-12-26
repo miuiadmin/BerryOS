@@ -1,4 +1,4 @@
-### 方向 5.3 syscall trace x86 FAT16 sink（2026-12-27）
+### 方向 5.6 syscall trace x86 FAT16 sink（2026-12-27）
 
 x86_64 OVMF 产品靴接入 5.2 syscall trace 的 0x83 请求块 ABI：`rdi` 指向固定 `X86TraceRequest { version, auth, op, gift, calls, buffer, length, out }`；op=12/13/14 保持原号，记录采用 `berry-telface` 的同一 96B header/96B record codec 与 bounded ring。x86 guest wrapper 通过固定 `__berry_x86_trace_call` 汇编桩发出请求，`check-x86 --guest-trace` 钉住新增 syscall 入口。
 
