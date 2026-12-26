@@ -1,0 +1,35 @@
+# Synthetic host-only PIL package manifest.  The files are deliberately tiny;
+# this fixture is never a device image and carries no real vendor payload.
+release_lock = "release.lock.toml"
+
+[[blob]]
+path = "fw/adsp/adsp.mdt"
+license = "test-only"
+origin = "synthetic"
+sha256 = "ec508d41dfec99ba92d206517182a12469338d6368dbee9d5fc19d96290000bd"
+size = 18
+usage = "synthetic-adsp"
+
+[[blob]]
+path = "fw/adsp/adsp.b00"
+license = "test-only"
+origin = "synthetic"
+sha256 = "b8303f5cf10c9bd9e230fed6396a3858cb63a12917e5552a3b815f3723858321"
+size = 15
+usage = "synthetic-adsp-segment"
+
+[[blob]]
+path = "fw/adsp/adsp.b01"
+license = "test-only"
+origin = "synthetic"
+sha256 = "ccbaa4825ebc3c22bb8cf596201a3c9c2a40b09d3b9c56e7251cde4eec374cb7"
+size = 15
+usage = "synthetic-adsp-segment"
+
+[[blob]]
+path = "fw/venus/venus.mbn"
+license = "test-only"
+origin = "synthetic"
+sha256 = "1f957213bf30550b474d1b62a111e36b9a51266dec7ddde17dfd367711183b0f"
+size = 18
+usage = "synthetic-venus"
