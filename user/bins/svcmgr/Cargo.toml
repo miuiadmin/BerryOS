@@ -29,6 +29,7 @@ berry-manifest = { path = "../../berry-manifest" }
 berry-psproto = { path = "../../berry-psproto" }
 # 轮 07：desktop 插拔协议面（svcctl SvcCtlReq/overlay 状态机）。
 berry-svcctl = { path = "../../berry-svcctl" }
+berry-lifecycle = { path = "../../berry-lifecycle" }
 # GUI-4 段②：input 域 boot 自验（INPUT ok）——SUBSCRIBE 请求编码 + 1B
 # 状态应答收口的纯函数协议面（no_std 同链，netdproto 同型）。
 berry-guiproto = { path = "../../berry-guiproto" }

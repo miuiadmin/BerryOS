@@ -20,3 +20,4 @@ pub mod fs_watch;
 pub mod sigproto;
 pub mod version;
 pub mod wakehints;
+pub mod warm_slot;

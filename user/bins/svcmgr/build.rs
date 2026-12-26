@@ -32,8 +32,13 @@ fn pin_boot_apps(dir: &str) {
 
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    if std::env::var("TARGET").as_deref() == Ok("aarch64-unknown-none") {
+    let target = std::env::var("TARGET").unwrap();
+    // The musl cross-check compiles the same supervisor binary and its pins;
+    // only the actual flat image uses our freestanding linker script.
+    if matches!(target.as_str(), "aarch64-unknown-none" | "aarch64-unknown-linux-musl") {
         pin_boot_apps(&dir);
+    }
+    if target == "aarch64-unknown-none" {
         println!("cargo:rustc-link-arg=-T{dir}/link-user.ld");
         println!("cargo:rustc-link-arg=-zmax-page-size=4096");
     }

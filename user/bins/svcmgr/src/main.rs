@@ -4408,11 +4408,12 @@ fn desktop_steady_serve(console: Handle) {
 //     LAUNCHER_CHILD/四源/空 app 表观测构造 ReadyDiag 喂 restart_step——
 //     Healthy 才回 ST_OK（观测即证据，不代表「服务已自证就绪」之外更多
 //     语义）。
-// 诚实边界：本片是**既有镜像的重启**（复用监督装配体），不是 RustStaticElf
-// 换码本体、不是 BUI 视图换代（总纲轮 08 另一链）；域收口 = app 短暂下线
+// gui-wmd 仍只重启既有镜像。静态 ELF 的温状态交接走独立哨兵与新操作码，
+// 不进下方桌面域，也不是 BUI 视图换代；域收口 = app 短暂下线
 // 后桌面重装（非无缝——活 app 不自动恢复，launcher 拉新桌面）。活客户端
 // **迁移**（不杀 app 换端点）为路线 B 后续片。常态（无哨兵）：通道不建、
 // wait 位不排、零新行零漂移。
+mod warm_restart;
 static SVCCTL_RELOAD_SVC: AtomicU32 = AtomicU32::new(0);
 /// 驱动子进程句柄（一次性、无重启帽——死亡仅 reap 清场）。
 static mut SVCCTL_RELOAD_CHILD: Option<ChildHandles> = None;
@@ -4431,6 +4432,12 @@ static mut RELOAD_ELAPSED: u32 = 0;
 /// 供稳态 loop 机会性 drain。失败 = eco loud。
 #[inline(never)]
 fn svcctl_reload_arm(console: Handle) {
+    if let Some(sentinel) = cpio_find(H_ROOTFS, b"etc/warm-restart") {
+        if warm_restart::arm(console, sentinel).is_none() {
+            eco_line(console, b"warm failed");
+        }
+        return;
+    }
     if cpio_find(H_ROOTFS, b"etc/svcctl-reload").is_none() {
         return; // 常态：通道不建、零新行零漂移。
     }
@@ -4483,16 +4490,18 @@ fn svcctl_reload_arm(console: Handle) {
 fn svcctl_reload_serve(console: Handle) {
     let q = SVCCTL_RELOAD_SVC.load(Ordering::Relaxed) as Handle;
     if q != 0 {
-        // Restart 帧恰长 4+7=11B（slot "gui-wmd"）；20B 缓冲容至槽名上限。
-        let mut msg = [0u8; 20];
-        let mut hh = [0 as Handle; 4];
+        // Both request shapes are handle-free. Drain and reject extra gifts.
+        let mut msg = [0u8; svcctl::SVCCTL_FRAME_MAX];
+        let mut hh = [0 as Handle; 8];
         let mut nb = msg.len();
         let mut nh = hh.len();
         if berry_channel_recv(q, msg.as_mut_ptr(), &mut nb, hh.as_mut_ptr(), &mut nh) == 0 {
             for i in 0..nh {
                 let _ = berry_handle_close(hh[i]);
             }
-            if nb > 0 {
+            if nh != 0 {
+                let _ = send_retry(q, [svcctl::ST_BAD].as_ptr(), 1);
+            } else if nb > 0 {
                 let _ = svcctl_reload_serve_req(svcctl::parse_req(&msg[..nb]), q, console);
             }
         }
@@ -4512,6 +4521,7 @@ fn svcctl_reload_serve(console: Handle) {
             }
             if nb == 0 && nh == 0 {
                 SVCCTL_RELOAD_OUT.store(0, Ordering::Relaxed);
+                let _ = berry_handle_close(out);
             }
         }
     }
@@ -4521,13 +4531,15 @@ fn svcctl_reload_serve(console: Handle) {
         match berry_object_wait_one(child.hp, SIGNAL_TERMINATED, 0, &mut obs) {
             BERRY_ERR_AGAIN => {}
             0 if obs & SIGNAL_TERMINATED != 0 => {
-                let Ok(_code) = child.reap() else { trap() };
+                let Ok(code) = child.reap() else { trap() };
                 unsafe { *core::ptr::addr_of_mut!(SVCCTL_RELOAD_CHILD) = None; }
                 let out = SVCCTL_RELOAD_OUT.swap(0, Ordering::Relaxed) as Handle;
                 if out != 0 && berry_handle_close(out) != 0 {
                     trap();
                 }
-                eco_line(console, b"reload: done");
+                if !warm_restart::finish(console, code) {
+                    eco_line(console, b"reload: done");
+                }
             }
             _ => trap(),
         }
@@ -4538,6 +4550,9 @@ fn svcctl_reload_serve(console: Handle) {
 /// 亡面行）→ 重装（监督装配体）→ RestartState 状态机接真值（观测构造
 /// ReadyDiag）→ 1B 应答（ST_OK=Healthy；ST_BUSY=失败/耗尽；其余分型）。
 fn svcctl_reload_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handle) -> bool {
+    if let Some(sent) = warm_restart::dispatch(req, q_a, console) {
+        return sent;
+    }
     let Some(svcctl::SvcCtlReq::Restart { slot }) = req else {
         return send_retry(q_a, [svcctl::ST_BAD].as_ptr(), 1);
     };
