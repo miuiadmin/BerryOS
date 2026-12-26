@@ -6,6 +6,10 @@
 //! [`encode_desktop_status_rep`]（6B 四元组）。运行期四链拉起（guifbd→
 //! inputd→wmd→launcher 的通道拓扑重建）与 install 中途失败整组回退为
 //! 后续片（本轮 install = svcctl 模型的资产面，运行位图不谎报）。
+//! `$appdata` 私端租约的撤回不走本协议：由 `svcmgr` 以 `FS_CONTROL` 向
+//! `fsmgr` 发送 experimental `OP_RELEASE_SANDBOX`，在 `AppSpawnTail/reap`
+//! 与 Fresh/Migrated 失败面做有界补偿；本库的桌面引用计数不再被解释为
+//! 文件沙箱端点的生命周期证据。
 //!
 //! 遵循十维整顿硬裁决 #3 与 #5：
 //! - **独立协议**：不挤占已冻结 256B/18 槽的 `berry-psproto` v1，以 [`SVCCTL_MAGIC`]（`0x53`）
@@ -19,6 +23,13 @@
 //!   Rust 代码与静态 ELF 走 `svcmgr` 温重启 + `berry-lifecycle` VMO 恢复，动态 `.so`/JIT 一律拒。
 
 #![cfg_attr(not(test), no_std)]
+
+mod restart;
+pub use restart::*;
+// Additive, read-only identity window in the kernel's existing sysver VMO.
+pub const FORM_OFF: usize = 256;
+pub const FORM_CAP: usize = 16;
+pub mod product;
 
 pub const SVCCTL_MAGIC: u8 = 0x53; // 'S'
 pub const SVCCTL_VERSION: u8 = 1;
@@ -250,6 +261,7 @@ pub enum SvcCtlReq<'a> {
     ReadyState,
     ReadyDiag,
     DesktopPlug { action: u8 },
+    WarmRestart(RestartPlan<'a>),
 }
 
 /// 编码 `SvcCtlReq`：帧格式 `[magic=0x53][ver=1][op][...]`。
@@ -284,6 +296,7 @@ pub fn encode_req(out: &mut [u8], req: SvcCtlReq<'_>) -> Option<usize> {
             out[3] = action;
             Some(4)
         }
+        SvcCtlReq::WarmRestart(plan) => plan.encode(out),
         SvcCtlReq::Start { slot } | SvcCtlReq::Stop { slot } | SvcCtlReq::Restart { slot } => {
             if !slot_name_valid(slot) || out.len() < 4 + slot.len() {
                 return None;
@@ -307,6 +320,7 @@ pub fn parse_req(buf: &[u8]) -> Option<SvcCtlReq<'_>> {
     }
     match buf[2] {
         OP_SVC_LIST => (buf.len() == 3).then_some(SvcCtlReq::List),
+        OP_WARM_RESTART => RestartPlan::parse(buf).map(SvcCtlReq::WarmRestart),
         OP_READY_STATE => (buf.len() == 3).then_some(SvcCtlReq::ReadyState),
         OP_READY_DIAG => (buf.len() == 3).then_some(SvcCtlReq::ReadyDiag),
         OP_DESKTOP_PLUG => {

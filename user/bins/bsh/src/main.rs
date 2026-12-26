@@ -647,7 +647,7 @@ fn env_seed(vars: &mut Vec<(String, String)>) {
         // 不列显、子件不继承——交互壳与前台子壳的环境里没有它，零漂移）。
         // 只跳过、不得改成 unsetenv：后台子壳自己退出时的静默靠 libc 的
         // environ 原样保留这条标记（GUI 终端的采集对把零长消息当子壳退出）。
-        if k == BG_EOF_MUTE_NAME {
+        if k == BG_EOF_MUTE_NAME || k == "BERRY_READY" {
             continue;
         }
         vars.push((
@@ -765,6 +765,46 @@ fn blk_output(cmd: &str, rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32
                 }
             }
         }
+        _ => usage(out),
+    }
+}
+
+/// FAT16 数据盘内建（x86 virtio-blk 之上的用户态驱动）：`fatls` 列根目录，
+/// `fatread <8.3>` 读文件，`fatwrite <8.3> <text>` 创建/覆写文件。错误文案单源
+/// [`bsh::x86fat16::Error::text`]。
+#[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+fn fat_output(cmd: &str, rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
+    use bsh::x86fat16;
+    let args: Vec<&str> = rest.split_whitespace().collect();
+    let usage = |out: &mut std::io::Stdout| -> (Vec<u8>, i32) {
+        writeln!(out, "usage: fatls | fatread <8.3> | fatwrite <8.3> <text>").unwrap();
+        (Vec::new(), 2)
+    };
+    match (cmd, args.as_slice()) {
+        ("fatls", []) => match x86fat16::list() {
+            Ok(names) => (
+                names.iter().flat_map(|n| [n.as_bytes(), b"\n"].concat()).collect(),
+                0,
+            ),
+            Err(err) => {
+                writeln!(out, "bsh: fatls: {}", err.text()).unwrap();
+                (Vec::new(), 1)
+            }
+        },
+        ("fatread", [name]) => match x86fat16::read(name) {
+            Ok(data) => (data, 0),
+            Err(err) => {
+                writeln!(out, "bsh: fatread: {name}: {}", err.text()).unwrap();
+                (Vec::new(), 1)
+            }
+        },
+        ("fatwrite", [name, text]) => match x86fat16::write(name, text.as_bytes()) {
+            Ok(()) => (Vec::new(), 0),
+            Err(err) => {
+                writeln!(out, "bsh: fatwrite: {name}: {}", err.text()).unwrap();
+                (Vec::new(), 1)
+            }
+        },
         _ => usage(out),
     }
 }
@@ -4568,6 +4608,8 @@ const _: () = {
 /// 收编；分发点在 [`exec_one_items`] 的拦截臂 [`exec_one_tail`]〔需 &mut
 /// vars/status〕，不在 [`render_cmd_items`] 的 match 臂）。
 const BUILTINS: &[&str] = &[
+    #[cfg(target_arch = "aarch64")]
+    "sysinfo",
     "help", "exit", "env", "export", "echo", "run", "cat", "ls", "mkdir", "rm", "cd", "pwd",
     "inputpoll", "clear", "uname", "uptime", "sleep", "type", "history", "dmesg", "unset", "jobs",
     "kill", "free", "ps", "boot-events", "source", ".", "test", "[",
@@ -4585,6 +4627,9 @@ const BUILTINS: &[&str] = &[
 /// （[`help_segments`]/[`help_seg_head`]/[`HELP_SYNTAX_HEADS`]）。
 const HELP_LINES: [&str; 7] = [
     "bsh 内建：help | echo [-n] <text> | env | export K=V | run <name> [args] | cat <file>（可带前导 /）| ls | ls <dir> | mkdir <dir> | rm <path> | cd <dir>（可用 .. 与 /）| pwd",
+    #[cfg(target_arch = "aarch64")]
+    "…续：| clear | uname | sysinfo | uptime | sleep <s>（0..=60 整秒）| type <name> | history | dmesg | boot-events | unset <name> | free（RAM 面板）| ps（进程账）",
+    #[cfg(not(target_arch = "aarch64"))]
     "…续：| clear | uname | uptime | sleep <s>（0..=60 整秒）| type <name> | history | dmesg | boot-events | unset <name> | free（RAM 面板）| ps（进程账）",
     "……续：| 裸名 = bin/<name> 派发 | jobs | kill %n | cmd &（后台）| A | B（rootfs 管道，段可带参，仅外部命令，内建写 run <名>）| 2> &> < 不支持（usage 2）",
     "……续：| A && B | A || B | A ; B（顺序执行）| A > file | A >> file | # 词首注释至行尾 | 'x' 全字面 | \"x\" 保空格 | exit [n]（n = 0..=255）",
@@ -4881,6 +4926,20 @@ fn render_cmd_items(
             writeln!(out, "usage: clear").unwrap();
             (Vec::new(), 2)
         }
+        #[cfg(target_arch = "aarch64")]
+        "sysinfo" => {
+            if has {
+                writeln!(out, "usage: sysinfo").unwrap();
+                return (Vec::new(), 2);
+            }
+            let mut u = UtsnameMirror { fields: [[0; 65]; 6] };
+            let snapshot = boot_snapshot().unwrap_or_default();
+            let (board, form) = berry_svcctl::product::identity(&snapshot).unwrap_or(("unknown", "unknown"));
+            // SAFETY: same six-field utsname as `uname` below.
+            if unsafe { uname(&mut u) } != 0 { return (Vec::new(), 1); }
+            (format!("os      {} {}\nmachine {}\nboard   {board}\nform    {form}\n",
+                     u.str(0), u.str(2), u.str(4)).into_bytes(), 0)
+        }
         "uname" if !has => {
             // 单行身份。版本源 = libc uname（`.berryver` 烙印 semver，ADR #83
             // 查询面单源）——bsh 不自拼 crate 版本（升版即漂的第二源）。fields
@@ -4933,6 +4992,15 @@ fn render_cmd_items(
         "blkrd" => blk_output("blkrd", rest, out),
         #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
         "blkwr" => blk_output("blkwr", rest, out),
+        // x86 FAT16 数据盘（用户态驱动，底层仍是单扇区 BLK_RW）。与 blk* 同律：
+        // 仅 x86 产品 bsh 分派，不进 BUILTINS/help（ARM64 rootfs 相的 ④ 双向
+        // 探针与 type 面零漂移）；文档面在 docs/shell设计-v1.3.md 数据盘节。
+        #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+        "fatls" => fat_output("fatls", rest, out),
+        #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+        "fatread" => fat_output("fatread", rest, out),
+        #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+        "fatwrite" => fat_output("fatwrite", rest, out),
         "dmesg" if !has => {
             // 阶段五第 17 步：内核日志尾部（0x84 telemetry_open op=0 klog 快照
             // ——berry_sys 薄包装；数据面字节走返回值，`dmesg > file` 天然可重定向）。
@@ -5143,13 +5211,7 @@ fn run_output(
     //；uu 家族文件参数面（cat <f>/grep <f>/df …）自此真可达）。fs 缺席
     // = 裸形态降级（无 fsmgr 不死 shell——零漂移面）。
     let mut gift_buf = [0 as Handle; 2];
-    let gifts: Option<&[Handle]> = match fs_gifts() {
-        Some((r, f)) => {
-            gift_buf = [r, f];
-            Some(&gift_buf[..])
-        }
-        None => None,
-    };
+    let gifts = command_gifts(&mut gift_buf, name, args.first().copied());
     let argv: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
     let spec = SpawnSpec {
         name: full.as_bytes(),
@@ -9508,13 +9570,7 @@ fn pipe_capture(
     // 一个 fs 消费段」的结构化落法——gifts 只骑首段，fs 缺席 = 裸形态
     // 降级零漂移）。fail-fast 已过 = 名字全命中，dup 失败不影响 spawn 面。
     let mut gift_buf = [0 as Handle; 2];
-    let gifts: Option<&[Handle]> = match fs_gifts() {
-        Some((r, f)) => {
-            gift_buf = [r, f];
-            Some(&gift_buf[..])
-        }
-        None => None,
-    };
+    let gifts = command_gifts(&mut gift_buf, segs[0].name, segs[0].args.first().copied());
     // pipes[i] = 段 i 与段 i+1 之间的通道对（(写端, 读端)）。
     let mut children: Vec<ChildHandles> = Vec::with_capacity(segs.len());
     for (i, (full, (data_off, data_len))) in found.iter().enumerate() {
@@ -10255,6 +10311,37 @@ fn fs_gifts() -> Option<(Handle, Handle)> {
         return None;
     }
     Some((rootfs_dup, fs_dup))
+}
+
+// The bootstrap environment is separate from shell variables. A nested bsh
+// gets no DUPLICATE on rootfs, so an exported value cannot impersonate boot.
+fn boot_snapshot() -> Option<String> {
+    let value = std::env::var("BERRY_READY").ok()?;
+    let mut check = 0;
+    if berry_handle_duplicate(rootfs_h(), RIGHT_READ, &mut check) != 0 { return None; }
+    let _ = berry_handle_close(check);
+    Some(value)
+}
+
+// Only the explicit query gets this one-shot frame, never the rootfs/fs gifts
+// or a writable service endpoint. Do not consult the command's export set.
+fn command_gifts<'a>(buf: &'a mut [Handle; 2], name: &str, sub: Option<&str>) -> Option<&'a [Handle]> {
+    if name == "berryctl" && sub == Some("ready") {
+        let snapshot = boot_snapshot()?;
+        let (tx, rx) = channel_pair_try()?;
+        let st = berry_channel_send(tx, snapshot.as_ptr(), snapshot.len(), std::ptr::null(), 0);
+        let _ = berry_handle_close(tx);
+        if st != 0 {
+            let _ = berry_handle_close(rx);
+            return None;
+        }
+        buf[0] = rx;
+        Some(&buf[..1])
+    } else {
+        let (root, fs) = fs_gifts()?;
+        *buf = [root, fs];
+        Some(buf)
+    }
 }
 
 /// A5（`docs/事件循环A5设计草案-v1.0.md` §3.1）：[`fs_gifts`] 的网络三元件——

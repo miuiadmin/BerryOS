@@ -163,6 +163,13 @@ stability = "frozen"
 since = "api1"
 
 [[op]]
+proto = "berry-fsproto"
+name = "OP_RELEASE_SANDBOX"
+op = 0x0C
+stability = "experimental"
+since = "api1"
+
+[[op]]
 proto = "berry-guiproto"
 name = "OP_GETINFO"
 op = 0x01

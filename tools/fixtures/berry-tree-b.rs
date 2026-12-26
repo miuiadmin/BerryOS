@@ -2,6 +2,8 @@
 //! Never added to the platform catalog or release image. B launches after A
 //! in the serial boot batch, so it witnesses A's same-name note and the
 //! shared volatile root from the same boot.
+mod fork_check;
+use berry_libc::io::fs_h;
 use berry_sdk::{AppContext, Storage, StorageErr};
 use std::process::ExitCode;
 
@@ -35,12 +37,20 @@ fn run(_: &AppContext) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    // B now bypasses only the SDK path preflight and sends a valid fsproto
+    // frame naming A's physical FAT tree.  fsmgr must echo the txid and return
+    // ST_BAD at the real IPC owner boundary; this is distinct from NotFound.
+    fork_check::cross_domain_write(fs_h(), b"SBX.\0APPQUIET\0NOTE.TXT");
+    println!("TREEB cross-ipc=ST_BAD");
     Storage::write_all(b"NOTE.TXT", NOTE).unwrap();
     assert_eq!(Storage::read_all(b"NOTE.TXT", NOTE.len()).unwrap(), NOTE);
     println!("TREEB storage roundtrip ok");
     // The volatile tree is shared: A wrote tmp/TOKENA.TXT earlier in this
     // very boot (both boots), so B must read the exact shared bytes.
-    assert_eq!(Storage::read_all(b"tmp/TOKENA.TXT", TOKEN.len()).unwrap(), TOKEN);
+    assert_eq!(
+        Storage::read_all(b"tmp/TOKENA.TXT", TOKEN.len()).unwrap(),
+        TOKEN
+    );
     println!("TREEB tmp shared ok");
     ExitCode::SUCCESS
 }

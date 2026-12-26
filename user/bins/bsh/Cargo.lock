@@ -22,6 +22,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "berry-fatfs"
+version = "0.2.1-beta.17"
+
+[[package]]
 name = "berry-fsclient"
 version = "0.2.1-beta.17"
 dependencies = [
@@ -103,6 +107,10 @@ name = "berry-strmem"
 version = "0.2.1-beta.17"
 
 [[package]]
+name = "berry-svcctl"
+version = "0.2.1-beta.17"
+
+[[package]]
 name = "berry-sys"
 version = "0.2.1-beta.17"
 dependencies = [
@@ -141,6 +149,7 @@ dependencies = [
  "berry-argv",
  "berry-complete",
  "berry-exec",
+ "berry-fatfs",
  "berry-fsproto",
  "berry-guiproto",
  "berry-jobs",
@@ -148,5 +157,6 @@ dependencies = [
  "berry-libc",
  "berry-netdproto",
  "berry-poll",
+ "berry-svcctl",
  "berry-sys",
 ]

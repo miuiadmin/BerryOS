@@ -450,6 +450,99 @@ fn tierface_early_slice_hz(boot_x0: usize, efi_boot: bool) -> Option<u16> {
     Some(berry_sched::sched_policy_from_caps(&caps).slice_hz)
 }
 
+/// Build the single cross-layer HardwareCaps input from boot-time facts.
+///
+/// Board tables are deliberately not read here: they are conservative
+/// assembly metadata.  A missing runtime fact converges to the zero/weak side
+/// (no GOP => no display/GPU; no battery handoff => mains identity), so an
+/// unproven accelerator can never be advertised as G3/G4.
+fn collect_hardware_caps(
+    boot_x0: usize,
+    efi_boot: bool,
+    handoff: Option<&handoff::BerryHandoff>,
+    gop_saved: Option<(u64, u32, u32, u32, u32)>,
+    native_gop: Option<(u32, u32, u32, u32)>,
+    panel_hz: u16,
+) -> berry_sched::HardwareCaps {
+    let mut caps = berry_sched::HardwareCaps::zeroed();
+
+    // CPU facts come from the live HAL after DTB capacity injection.  The DTB
+    // /cpus list, when available, supplies the enabled-core count; HAL remains
+    // the fallback for firmware paths that omit a DTB.
+    let nr_hal = berry_hal_aarch64::smp::nr_cpus();
+    caps.nr_cpus = nr_hal as u16;
+    let mut max_cap = 0u32;
+    let mut symmetric = true;
+    let mut first_cap = None;
+    for cpu in 0..nr_hal {
+        let cap = berry_hal_aarch64::smp::cpu_capacity(cpu as u32);
+        max_cap = max_cap.max(cap);
+        if cap != 0 {
+            match first_cap {
+                None => first_cap = Some(cap),
+                Some(first) if first != cap => symmetric = false,
+                _ => {}
+            }
+        }
+    }
+    caps.max_cpu_capacity = max_cap.min(1024) as u16;
+    caps.is_symmetric_domains = symmetric;
+
+    let mut take_dtb = |bytes: &[u8]| {
+        if let Some(list) = berry_dtbface::cpus::parse_cpus(bytes) {
+            let enabled = list.cpus[..list.n].iter().filter(|cpu| cpu.enabled).count();
+            if enabled != 0 {
+                caps.nr_cpus = enabled as u16;
+            }
+        }
+    };
+    if let Some(dtb) = dtb::fwcfg_slice() {
+        take_dtb(&dtb);
+    } else if efi_boot {
+        if let Some(h) = handoff {
+            if h.fdt_paddr != 0 {
+                if let Some(dtb) = dtb::boot_slice(h.fdt_paddr as usize) {
+                    take_dtb(dtb);
+                }
+            }
+        }
+    } else if let Some(dtb) = dtb::boot_slice(boot_x0) {
+        take_dtb(dtb);
+    }
+
+    // Keep the memory projection identical to `mm::init`: its frame window
+    // already reflects the runtime DTB/EFI top, and the policy budget is based
+    // on that same total rather than the moving post-boot free-page count.
+    // Re-reading `reserved_pages()` here would make the collector race its own
+    // early allocations and collapse a 128 MiB QEMU boot into M0.
+    let ram_bytes = mm::ram_top().saturating_sub(berry_hal_aarch64::RAM_BASE);
+    caps.ram_mib = (ram_bytes >> 20).min(u32::MAX as usize) as u32;
+
+    let gop_geometry = gop_saved
+        .map(|(_, width, height, stride, format)| (width, height, stride, format))
+        .or(native_gop);
+    if let Some((width, _height, _stride, _format)) = gop_geometry {
+        // GOP/ramfb is a scanout transport, not proof of a hardware 3D
+        // accelerator.  Keep it at the software-raster floor (G1).
+        caps.has_display = width != 0;
+        if caps.has_display {
+            caps.gpu_kind = berry_tierface::GpuTier::G1SwRaster;
+            caps.primary_width_vp = width;
+            caps.panel_max_hz = panel_hz.max(1);
+        }
+    }
+    // No battery/thermal handoff is in the current boot protocol.  Keep the
+    // physical identity conservative instead of inferring it from a form name.
+    caps.power_kind = berry_tierface::PowerTier::P0MainsServer;
+    if !caps.has_display {
+        caps.gpu_kind = berry_tierface::GpuTier::G0None;
+        caps.primary_width_vp = 0;
+        caps.panel_max_hz = 0;
+        caps.panel_free_range = false;
+    }
+    caps
+}
+
 /// 内核 Rust 入口（由 HAL boot asm 的 `br rust_main` 调用——2b-1 起高半入口）。
 /// C-ABI 约定（ADR #18），符号名与 asm 精确匹配；首参 = 入口 x0（boot asm 的
 /// x19 抢救）——**双语义**（V-1a 分流）：EFI 路 = BerryHandoff PA（BerryBoot
@@ -1042,6 +1135,7 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         .and_then(|(_, buf)| bootparams::scan(&buf.params_src()));
     match rootfs {
         Some((src, buf)) => {
+            sysver::capture_form(&buf.params_src());
             let bytes = buf.len();
             // SAFETY: boot 单线程写入、此后只读；消费点随下一步「包只读
             // VMO 交 svcmgr」——不进任何并发路径。
@@ -1069,14 +1163,20 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // Select exactly one writer after the rootfs variant and GUI policy are known.
     // The EFI aperture is a device, not RAM: no fw_cfg, cache clean or splash memset.
     let mut native_desktop = false;
-    if let Some(g) = native_gop {
+    if let Some(g) = native_gop.as_ref() {
         if desktop_root && !bootparams::gui_off() && linear_console::usable(&g) && g.format == 1 {
             gop_saved = Some((g.fb_pa, g.width, g.height, g.stride, g.format));
             gui_mode_val = splash::FBINFO_GUI_SPLASH;
             native_desktop = true;
             berry_hal_aarch64::uart_puts(b"desktop: linear GOP\n");
         } else {
-            linear_console::configure(g);
+            linear_console::configure(handoff::GopInfo {
+                fb_pa: g.fb_pa,
+                width: g.width,
+                height: g.height,
+                stride: g.stride,
+                format: g.format,
+            });
         }
     }
 
@@ -1465,6 +1565,22 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         }
     }
 
+    // Slice 2.1: freeze the complete runtime collector snapshot before the
+    // first scheduler projection.  mm and sched consume this same 28B input;
+    // the add-only CAPS_READ syscall exposes only the read-only copy.
+    let native_gop_geometry = native_gop
+        .as_ref()
+        .map(|g| (g.width, g.height, g.stride, g.format));
+    let hardware_caps = collect_hardware_caps(
+        boot_x0,
+        efi_boot,
+        handoff,
+        gop_saved,
+        native_gop_geometry,
+        gui_hz,
+    );
+    mm::apply_hardware_caps(&hardware_caps);
+
     // G3-3 lockdep 阳性自证（g3-3b）：TPIDR 已钉、链净态；活性（真链全序
     // 八连推弹走本体）+ 合成违约阳性对照（证明「零 VIOLATION」≠「检测器
     // 死了」）。marker `LOCKDEP selftest ok` = feature 镜像专属行（default
@@ -1479,7 +1595,11 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     assert!(berry_sched::em_register_qemu_virt(), "EM：QEMU virt 默认表注册");
 
     // IRQ 此刻仍屏蔽（boot DAIF）；spawn 要求屏蔽态（alloc/enqueue 不可打断）。
+    // Keep the core scheduler init (IDLE_TASK/current/topology) intact; its
+    // legacy tier::init() is immediately replaced by the complete collector
+    // projection below.
     berry_sched::init();
+    berry_sched::tier::init_with_caps(&hardware_caps);
     // 开机事件环里程碑 KERNEL_SCHED（契约 §6.1：sched::init 后）。
     bootface::post(berry_telface::STAGE_KERNEL_SCHED, 0);
     // 04 号审计基线缺口（2026-11-17）：switch_pair 调度器纪元基准窗——

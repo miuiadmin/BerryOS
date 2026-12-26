@@ -31,7 +31,7 @@ TOOLS = Path(__file__).resolve().parent
 
 
 def verify_public_receipt(path, version, commit=None, bind_disk=True):
-    # The x86 pure-Shell edition ships its boot evidence (the v15 serial dialogue
+    # The x86 pure-Shell edition ships its boot evidence (the v16 serial dialogue
     # receipt and the console log) under public names next to the disk. When
     # either file sits beside `path`, both must be there and must verify against
     # the disk (when `bind_disk`) and against the release commit when one is

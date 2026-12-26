@@ -31,6 +31,26 @@ r"""berry_assemble——产品配置层组装器 v0（V13 实施刀，ADR #82「
                                              #   =<abs> 整条 name=path）。locale
                                              #   等余投放件仍归全产线（读者未在册
                                              #   ——最小刀不预产）
+  berry_assemble.py --product <id> [--out-dir <dir>]
+                     [--release-lock <lock.toml> --input-file core=F
+                      --input-file soc=F --input-file board=F --input-file product=F]
+                                             # v4 刀2：三层拼装 → resolved-plan.json
+                                             #   （见下文「v4 刀2」段）。R11s 片（方向
+                                             #   3.3）：plan 携 release_lock 段——真机板
+                                             #   （tier ≠ sim）无锁只能是 L1 声明
+                                             #   （claim_level = L1_ASSEMBLABLE /
+                                             #   bringup_stage = 0 / 无锁摘要）；带锁须
+                                             #   四份显式输入字节，经 board_check 板 ×
+                                             #   锁 × 产品绑定与 release_lock.admit_lock_file
+                                             #   （= verify_lock_file --l1-machine-check
+                                             #   单源）零错后才记 VERIFIED 与锁摘要。
+                                             #   仿真参考板（tier = sim）不要求发行锁。
+                                             #   实产定稿（--finalize-packed-plan）对
+                                             #   真机板只放行 VERIFIED 计划。仓内不伪造
+                                             #   R11s 锁；合成夹具只存在于自检临时目录。
+                                             #   ARM 产品另产只读形态戳与探测合同
+  berry_assemble.py --inject-product PLAN EMIT ROOTFS INITRD
+                                             # 核计划与实戳后经 cpio_filter 注入
   berry_assemble.py --sample                 # 打印内置样例 product.toml（体验起点）
   berry_assemble.py --selftest               # 自检：合成基准全谱（正例 + 拒面逐型；
                                              #   零构建依赖、零仓外写入）
@@ -317,6 +337,8 @@ TRUST_PK_ENTRY = "etc/trust-pk"   # 装载守卫锚归档名（svcmgr cpio_find 
 # sched_slice_hz 换算 slice_cycles / intent_default 新任务缺省 intent
 # ——内核实施窗 = 调度 lane 收工后，sched/kernel 系并行 lane 占用件）。
 BOOT_PARAMS_ENTRY = "etc/boot-params.toml"
+FORM_ENTRY = "etc/product-form"
+CONTRACT_ENTRY = "etc/product-contract"
 
 
 class Reject(Exception):
@@ -1175,6 +1197,15 @@ class Board:
         self.arch = ""
         self.boot_format = "direct"
         self.ram_default_mib = 0
+        # Static board metadata is an expected/conservative input only.  The
+        # kernel collector must replace it with runtime facts before policy
+        # classification; keeping the table in the resolved plan lets the
+        # assembler audit the expected values without making them authoritative.
+        self.hardware_caps = {}
+        self.tier = ""             # sim / bringup / supported（值域执法归 board_check）
+        self.support_level = ""    # L1_ASSEMBLABLE..L4_SUPPORTED（值域执法归 board_check）
+        self.entry_el = None       # x86_64 板省略（BSP §2.1：无 AArch64 特权级概念）
+        self.smmu_enforced = None
 
 
 def _need_u32_range(sect_name: str, key: str, val, lo: int, hi: int) -> int:
@@ -1316,6 +1347,29 @@ def load_board(path: str) -> Board:
         raise Reject(f"dram_policy.min_ram_mib: 应为 u32 域 [1,65535]"
                      f"（got {ram!r}）")
     b.ram_default_mib = ram
+    caps = doc.get("hardware_caps")
+    if isinstance(caps, dict):
+        # board_check.py owns the full schema/enum validation.  The assembler
+        # only passes the already validated expected-capability table through
+        # to resolved-plan.json, preserving unknown future add-only fields.
+        b.hardware_caps = dict(caps)
+    # R11s 片（方向 3.3）装配准入必读位：只做提取与类型自洽，枚举值域仍归
+    # board_check 单源（禁第二份校验器）。
+    for field in ("tier", "support_level"):
+        value = sect.get(field)
+        if not isinstance(value, str) or not value:
+            raise Reject(f"board.{field}: 应为非空字符串（装配准入必读——"
+                         f"sim/bringup/supported 与 L1..L4 的值域由 board_check "
+                         f"执法；got {value!r}）")
+        setattr(b, field, value)
+    entry_el = sect.get("entry_el")  # x86_64 板省略合法
+    if entry_el is not None and not isinstance(entry_el, str):
+        raise Reject(f"board.entry_el: 应为字符串或省略（got "
+                     f"{type(entry_el).__name__}）")
+    b.entry_el = entry_el
+    if not isinstance(sect.get("smmu_enforced"), bool):
+        raise Reject("board.smmu_enforced: 应为 bool（装配准入必读）")
+    b.smmu_enforced = sect["smmu_enforced"]
     return b
 
 # ---------------------------------------------------------------------------
@@ -1323,9 +1377,110 @@ def load_board(path: str) -> Board:
 # Rust 镜像随刀2b 落）。注册表严格面：products/ 目录内产品 form/profile
 # 双轴必填（schema 层可选、注册表层严格——acme 演练件不在 products/ 故
 # 不受约）。跨层对账：板/产品 arch 同值、引用实件在席。
+# R11s 片（方向 3.3）：plan 携 release_lock 段（锁摘要 / 声明等级 / 启动阶段）
+# ——真机板无锁只能是 L1 声明；带锁须四份显式输入字节过四源准入。
 # ---------------------------------------------------------------------------
 
 import json as _json
+
+
+def _declaration_only(section: dict, board: Board) -> dict:
+    """无锁计划的声明段：真机板只能是 L1；仿真板不借板表等级作发行声明。"""
+    if section["required"] and board.support_level != "L1_ASSEMBLABLE":
+        raise Reject(
+            f"board.support_level: 板表自报 {board.support_level} 却无 release.lock.toml——"
+            f"真机板（tier={board.tier}）没有真实 Core/SoC/Board/Product 四源字节、"
+            f"Stage 0 恢复与设备日志时就只是 L1_ASSEMBLABLE，不得作 L2/L3/L4 声明"
+            f"（BSP §5.1 四元组前置闸门；经验证的锁经 --release-lock 给出）")
+    if section["required"]:
+        section.update(claim_level="L1_ASSEMBLABLE", bringup_stage=0)
+    return section
+
+
+def _require_verified_release(section) -> None:
+    """实产定稿门：真机板镜像计划只许由经验证的四源锁背书。"""
+    if not isinstance(section, dict):
+        raise Reject("release_lock: 出盘计划缺 release_lock 段——须由 --product "
+                     "重新生成（真机板实产须携带已验证的 release.lock.toml）")
+    if section.get("required") is True and section.get("status") != "VERIFIED":
+        raise Reject(
+            "release.lock: 真机板实产定稿须携带已验证的 release.lock.toml"
+            "（--release-lock 与四份 --input-file）——当前 status="
+            f"{section.get('status')!r} 只是 L1 声明计划，不得发布为镜像计划")
+
+
+def admit_release(prod: Product, board: Board, board_path, product_path,
+                  release_lock=None, input_files=None) -> dict:
+    """四源 release.lock 装配准入（BSP §5.1 闸门；BSP §3.3 诚实门）→ plan 的
+    release_lock 段。
+
+    真机板（tier ≠ sim）：
+      - 带 --release-lock：须四份显式 --input-file（core/soc/board/product 各
+        一份，不从仓库字节顶替）；板表 × 锁 × 产品绑定走 board_check.check_file
+        单源，锁结构与四输入字节走 release_lock.admit_lock_file（=
+        verify_lock_file --l1-machine-check：同文件冒充多层、占位来源、全零
+        摘要或提交、重复来源仓皆拒）；零错才记 VERIFIED、锁文件字节摘要、
+        锁内 canonical_sha256、claim_level 与 bringup_stage；
+      - 不带锁：只能是 L1 声明——板表 support_level 须为 L1_ASSEMBLABLE，
+        计划钉 claim_level = L1_ASSEMBLABLE / bringup_stage = 0、无锁摘要。
+    仿真参考板（tier = sim）不要求发行锁，也不借板表等级作发行声明。
+    EL1 × S4 门对两类板一律生效（board_check.check_assembly_admission）。
+    本函数只读调用方给出的锁；仓内不伪造 R11s 锁。离线准入不证明实机通过。
+    """
+    import board_check
+    from release_lock import admit_lock_file  # 不用 import release_lock：会遮蔽同名参数
+
+    board_file, product_file = Path(board_path), Path(product_path)
+    try:
+        with board_file.open("rb") as f:
+            board_data = tomllib.load(f)
+    except OSError as e:
+        raise Reject(f"release.lock 准入读入失败：{e}")
+    section = {
+        "required": board.tier != "sim",
+        "status": "ABSENT",
+        "sha256": None,             # 锁文件原始字节 SHA-256（VERIFIED 才有）
+        "canonical_sha256": None,   # 锁内 supply_chain.canonical_sha256（VERIFIED 才有）
+        "claim_level": None,        # 本计划携带的声明等级（无锁真机板 = L1）
+        "bringup_stage": None,      # 锁的 verification.bringup_stage（无锁真机板 = 0）
+        "board_support_level": board.support_level,
+        "entry_el": board.entry_el,
+        "smmu_enforced": board.smmu_enforced,
+    }
+    if release_lock is None:
+        if input_files:
+            raise Reject("--input-file 仅随 --release-lock 使用（四份显式输入对账的是锁）")
+        errors = board_check.check_assembly_admission(board_data, prod)
+        if errors:
+            raise Reject("release.lock 准入拒（板 × 产品）：" + "；".join(errors))
+        return _declaration_only(section, board)
+    if not isinstance(input_files, dict) or set(input_files) != {"core", "soc", "board", "product"}:
+        raise Reject("--release-lock 须同时给四份显式 --input-file"
+                     "（core、soc、board、product 各一份——不对账的锁只是声明）")
+    errors = board_check.check_file(board_file, Path(release_lock), product_file)
+    if errors:
+        raise Reject(f"release.lock 准入拒（板表 × 锁 × 产品，{release_lock}）："
+                     + "；".join(errors))
+    errors = admit_lock_file(
+        Path(release_lock), {kind: Path(value) for kind, value in input_files.items()})
+    if errors:
+        raise Reject(f"release.lock 准入拒（四份显式输入字节，{release_lock}）："
+                     + "；".join(errors))
+    try:
+        with open(release_lock, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        raise Reject(f"release.lock 读取失败：{e}")
+    doc = tomllib.loads(raw.decode("utf-8"))
+    ver = doc["verification"]
+    section.update(
+        status="VERIFIED",
+        sha256=hashlib.sha256(raw).hexdigest(),
+        canonical_sha256=doc["supply_chain"]["canonical_sha256"],
+        claim_level=ver["claim_level"],
+        bringup_stage=ver.get("bringup_stage", 0),
+    )
+    return section
 
 
 def resolve_product(product_id: str, repo_root: str = "."):
@@ -1378,12 +1533,13 @@ def resolve_product(product_id: str, repo_root: str = "."):
     return prod, tier, board
 
 
-def resolved_plan_json(prod, tier, board) -> str:
+def resolved_plan_json(prod, tier, board, release) -> str:
     """resolved-plan.json 序列化（确定性：sort_keys + 缩进 2 + 尾换行——
     同输入同字节，火车账本可对账）。"""
     # This JSON is an assembly expectation snapshot.  It deliberately carries
     # no runtime READY/UNREADY claim; runtime probing belongs to later evidence
-    # gates.
+    # gates.  release_lock 段（R11s 片）只记录锁摘要 / 声明等级 / 启动阶段——
+    # 无锁的真机板计划钉 L1，不借板表等级作发行声明。
     doc = {
         "product": {
             "name": prod.name, "vendor": prod.vendor, "board": prod.board,
@@ -1414,10 +1570,12 @@ def resolved_plan_json(prod, tier, board) -> str:
             "id": board.id, "soc": board.soc, "arch": board.arch,
             "boot": {"format": board.boot_format},
             "memory": {"ram_default_mib": board.ram_default_mib},
+            "hardware_caps": board.hardware_caps,
         },
         "kernel": {"name": prod.kernel_name, "sha": prod.kernel_sha,
                    "measured": prod.kernel_measured,
                    "measured_sha": prod.kernel_measured_sha},
+        "release_lock": dict(release),
         "storage": {
             "image_size_mib": prod.image_size_mib,
             "rootfs_split_mib": prod.rootfs_split_mib,
@@ -1486,6 +1644,11 @@ def finalize_packed_plan(plan: Path, manifest: Path) -> None:
     digest = packed_kernel_sha(manifest)
     try:
         data = _json.loads(plan.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Reject(f"出盘计划无法定稿：{exc}") from exc
+    # R11s 片：实产定稿门——真机板镜像计划只许由经验证的四源锁背书。
+    _require_verified_release(data.get("release_lock") if isinstance(data, dict) else None)
+    try:
         data["kernel"]["measured"] = True
         data["kernel"]["measured_sha"] = digest
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -1495,11 +1658,20 @@ def finalize_packed_plan(plan: Path, manifest: Path) -> None:
     print(f"resolved-plan: {plan}（packed kernel sha={digest[:12]}）")
 
 
-def do_product(product_id: str, out_dir: str, repo_root: str = ".") -> str:
+def do_product(product_id: str, out_dir: str, repo_root: str = ".",
+               release_lock=None, input_files=None) -> str:
     """--product 模式：三层解析 → resolved-plan.json 落盘（每产品独立
     产物目录防混装）。kernel 真锚对账：仓内建内核在席 → plan 携现算
-    sha（measured_sha）；声明锚占位零（清单先行）时以现算值为产线准绳。"""
+    sha（measured_sha）；声明锚占位零（清单先行）时以现算值为产线准绳。
+    R11s 片：先过 admit_release（四源锁准入 / 无锁真机板钉 L1），plan 携
+    release_lock 段。"""
     prod, tier, board = resolve_product(product_id, repo_root)
+    root = Path(repo_root)
+    release = admit_release(
+        prod, board,
+        root / "tools" / "boards" / f"{prod.board}.toml",
+        root / "products" / product_id / "product.toml",
+        release_lock, input_files)
     # tools/paths.sh kernel 只解析 aarch64-unknown-none 构建树：x86_64 产品不得
     # 把 ARM64 内核摘要记成自己的真锚（跨架构假锚——plan 会被实产当准绳）；
     # x86 内核度量路径归 x86 BSP/实产 slice，在此之前锚保持声明占位。
@@ -1510,12 +1682,15 @@ def do_product(product_id: str, out_dir: str, repo_root: str = ".") -> str:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     plan_path = out / "resolved-plan.json"
-    plan_path.write_text(resolved_plan_json(prod, tier, board),
+    plan_path.write_text(resolved_plan_json(prod, tier, board, release),
                          encoding="utf-8")
+    locked = f" sha256={release['sha256'][:12]}" if release["sha256"] else ""
     print(f"resolved-plan: {plan_path}"
           f"（product={prod.name} form={prod.form} tier={tier.tier}"
           f" board={board.id} kernel_measured={prod.kernel_measured}"
-          f"{' sha=' + ksha[:12] if ksha else ''}）")
+          f"{' sha=' + ksha[:12] if ksha else ''}；release_lock={release['status']}"
+          f" claim_level={release['claim_level']} bringup_stage={release['bringup_stage']}"
+          f"{locked}）")
     return str(plan_path)
 
 
@@ -1853,6 +2028,59 @@ def serialize_boot_params(prod: Product) -> bytes:
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
+# P1 probe mask, in svcmgr::product_ready::PROBES order. Unknown claims set
+# the uninstrumented bit instead of disappearing from the runtime contract.
+PROBE_KEYS = (
+    ("storage:block", "drv-block"), ("mgmt:net", "mgmt-net"),
+    ("mgmt:serial", "mgmt-serial", "bsh"), ("net:stack", "drv-net"),
+    ("display:primary",), ("svc-fs", "storage:fs"), ("devmgr",),
+    ("guifbd",), ("gui-inputd",), ("gui-wmd",), ("watch-shell",),
+    ("berry-launcher", "desktop-shell", "phone-shell", "tablet-shell"),
+    ("berry-launcher",), ("berry-power", "power:arbiter"), ("svcmgr",),
+)
+
+
+def probe_mask(keys):
+    names = set(keys)
+    bits = sum(1 << i for i, group in enumerate(PROBE_KEYS) if names.intersection(group))
+    if names.difference(*PROBE_KEYS):
+        bits |= 1 << 15
+    return bits.to_bytes(2, "little")
+
+
+def product_files(form, name, board, services, capabilities):
+    """Only a name reaches the kernel. The separately bound probe list is for svcmgr."""
+    if form not in CANONICAL_FORMS or not services or not capabilities:
+        raise Reject("invalid product-form or missing product contract")
+    stamp = form.encode("ascii")
+    masks = b"".join(probe_mask([*services[p], *capabilities[p]]) for p in ("required", "optional"))
+    body = b"P1" + masks + bytes([len(board)]) + (board + name).encode("ascii")
+    # Bind both files, without another copy of the form or a runtime verdict.
+    contract = hashlib.sha256(stamp + b"\n" + body).digest() + body
+    if len(contract) > 128:
+        raise Reject("product-contract exceeds svcmgr 128B window")
+    return {FORM_ENTRY: stamp, CONTRACT_ENTRY: contract}
+
+
+def inject_product(plan: Path, emit: Path, rootfs: Path, initrd: Path) -> None:
+    """Pack and verify the actual newc bytes, not just the names passed to the encoder."""
+    from cpio_filter import FilterError, MODE_REG, add_entries, parse_entries_typed
+    try:
+        p = _json.loads(plan.read_text(encoding="utf-8"))["product"]
+        expected = product_files(p["form"], p["name"], p["board"], p["services"], p["capabilities"])
+        additions = [(key.encode(), emit / key) for key in expected]
+        if (emit / BOOT_PARAMS_ENTRY).is_file():
+            additions.append((BOOT_PARAMS_ENTRY.encode(), emit / BOOT_PARAMS_ENTRY))
+        blob, _ = add_entries(rootfs.read_bytes(), additions)
+        entries = parse_entries_typed(blob)
+        for key, wanted in expected.items():
+            if [(v, mode) for k, v, mode in entries if k == key.encode()] != [(wanted, MODE_REG)]:
+                raise Reject(f"resolved-plan.json / {key} mismatch")
+        initrd.write_bytes(blob)
+    except (FilterError, OSError, KeyError, ValueError, TypeError) as exc:
+        raise Reject(f"product cpio injection failed: {exc}") from exc
+
+
 def do_emit(path: str, out_dir: str, pr: int,
             base_manifest: str, user_dir: str) -> None:
     """--emit 最小产件面（G5 产品链最后一毫米——42 号 risks「产品链接线
@@ -1862,8 +2090,8 @@ def do_emit(path: str, out_dir: str, pr: int,
     消费形态（mkcpio 条目形，stdout 末行给出）：把产件以
     `etc/boot-params.toml=<abs>` 整条 name=path 并入 rootfs 条目集——
     与 override/trust 条目同形（mkcpio CLI 现役语义，无第二映射）。
-    空 params = 零产件零目录（缺省零扰动合同——内核侧件缺静默缺省的
-    投放面配套）。locale 等余投放件不在此产（读者未在册——最小刀，
+    空 params = 不产 boot-params；ARM 产品形态戳独立于参数。
+    locale 等余投放件不在此产（读者未在册——最小刀，
     全产线归 V13 后续刀）。"""
     pr = validate_platform_revision(pr)
     level = _platform_level()
@@ -1871,6 +2099,12 @@ def do_emit(path: str, out_dir: str, pr: int,
     user_disp = os.path.relpath(user_dir)
     for line in build_plan(prod, items, n_base, pr, level, user_disp):
         print(line)
+    if prod.form and prod.arch == "aarch64":
+        for key, data in product_files(normalize_form(prod.form), prod.name, prod.board,
+                                       prod.services, prod.capabilities).items():
+            target = Path(out_dir) / key
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
     if not prod.params:
         print("berry-assemble: emit 空 params 零产件（缺省零扰动——"
               "不产 etc/boot-params.toml，内核侧静默缺省态）")
@@ -2839,6 +3073,9 @@ snapshot_max_bytes = 0
 id = "qemu-virt"
 soc = "virt"
 arch = "aarch64"
+tier = "sim"
+support_level = "L2_SIM_BOOTED"
+smmu_enforced = false
 [boot_protocol]
 kind = "uefi-berryboot"
 [dram_policy]
@@ -2961,9 +3198,17 @@ min_ram_mib = 128
                 and plan["platform"] == {"arch": "aarch64", "feature_level": "rich",
                                           "build_type": "userdebug", "sideload": False},
                 "R11s 手机产品引用与平台声明")
-            leg(plan["board"] == {"id": "qcom-sdm660-r11s", "soc": "qcom-sdm660", "arch": "aarch64",
-                                  "boot": {"format": "android-aboot-img"}, "memory": {"ram_default_mib": 4096}},
-                "R11s 板级 Android 启动声明，不等同真机")
+            board = dict(plan["board"])
+            caps = board.pop("hardware_caps", None)
+            leg(board == {"id": "qcom-sdm660-r11s", "soc": "qcom-sdm660", "arch": "aarch64",
+                          "boot": {"format": "android-aboot-img"}, "memory": {"ram_default_mib": 4096}}
+                and caps == {"nr_cpus": 8, "max_cpu_capacity": 1024,
+                             "is_symmetric_domains": False, "gpu_kind": "G3_MID_GPU",
+                             "power_kind": "P2_MOBILE_BATTERY", "has_display": True,
+                             "shell_kind": "phone", "ram_mib": 4096, "primary_width_vp": 360,
+                             "battery_energy_mwh": 12000, "panel_max_hz": 60,
+                             "panel_free_range": False},
+                "R11s 板级 Android 启动声明 + 保守 caps 透传，不等同真机")
             leg(plan["tier"] == {"tier": "t3", "cpu": {"sched_mode": "balanced", "uclamp_min": 0, "uclamp_max": 1024},
                                  "memory": {"reserve_mib": 48, "cache_app_mib": 48, "cache_glyph_mib": 16},
                                  "compute": {"render_backend": "soft"}, "power": {"battery": "large"},
@@ -2975,6 +3220,11 @@ min_ram_mib = 128
                                    "measured": False, "measured_sha": None}
                 and plan["storage"]["image_size_mib"] == 128,
                 "R11s 只声明原盘计划与占位锚，不伪造度量")
+            leg(plan["release_lock"] == {
+                    "required": True, "status": "ABSENT", "sha256": None, "canonical_sha256": None,
+                    "claim_level": "L1_ASSEMBLABLE", "bringup_stage": 0,
+                    "board_support_level": "L1_ASSEMBLABLE", "entry_el": "el1", "smmu_enforced": False},
+                "R11s 计划携 release_lock 段：真机板无锁只能是 L1 声明（无锁摘要）")
         except (Reject, OSError, ValueError, KeyError) as exc:
             leg(False, f"R11s 真实三层配方计划失败：{exc}")
         selected = r11s_repo / recipe
@@ -2983,6 +3233,106 @@ min_ram_mib = 128
         leg_reject("R11s 合法架构值错配", "跨层 arch 不符",
                    lambda: do_product(r11s, str(r11s_repo / "wrong"), str(r11s_repo)))
         leg(not (r11s_repo / "wrong/resolved-plan.json").exists(), "R11s 架构错配无计划产出")
+
+        # ---- R11s 片（方向 3.3）：四源 release.lock 装配准入 + EL1 / 零摘要诚实门 ----
+        # 合成锁与四输入只在临时目录生成，不是实机证据；仓内不伪造 R11s 锁。
+        from release_lock import _sample_spec, generate_lock, sha256_file
+
+        registry = selected
+        board_copy = r11s_repo / "tools/boards/qcom-sdm660-r11s.toml"
+        pristine, board_pristine = raw, board_copy.read_bytes()
+        registry.write_bytes(pristine)  # 复位上面架构错配腿的改写
+        s4 = pristine.replace(b'optional = ["input:keyboard", "input:pointer"]',
+                              b'optional = ["input:keyboard", "input:pointer", "compat:t3-microvm"]', 1)
+        assert s4 != pristine  # 腿锚串在席（模板漂移护栏）
+        registry.write_bytes(s4)
+        leg_reject("R11s（entry_el = el1）拒 S4 能力", "S4",
+                   lambda: do_product(r11s, str(r11s_repo / "s4"), str(r11s_repo)))
+        registry.write_bytes(pristine)
+        board_copy.write_bytes(board_pristine.replace(
+            b'\nsupport_level = "L1_ASSEMBLABLE"\n', b'\nsupport_level = "L2_SIM_BOOTED"\n', 1))
+        assert board_copy.read_bytes() != board_pristine  # 改的是键而非头注里的同名提及
+        leg_reject("真机板自报 L2、零锚且无锁", "L1 占位",
+                   lambda: do_product(r11s, str(r11s_repo / "l2-zero"), str(r11s_repo)))
+        measured = pristine.replace(
+            b"KERNEL.ELF@sha256:" + b"0" * 64,
+            b"KERNEL.ELF@sha256:" + hashlib.sha256(b"synthetic kernel").hexdigest().encode("ascii"), 1)
+        assert measured != pristine  # 腿锚串在席（模板漂移护栏）
+        registry.write_bytes(measured)
+        leg_reject("真机板自报 L2 却拿不出发行锁", "L1_ASSEMBLABLE",
+                   lambda: do_product(r11s, str(r11s_repo / "l2"), str(r11s_repo)))
+        board_copy.write_bytes(board_pristine)
+        registry.write_bytes(pristine)
+        leg(not any((r11s_repo / d).exists() for d in ("s4", "l2", "l2-zero")),
+                "R11s 准入拒时不落计划目录")
+        leg_reject("带锁却缺四份显式输入", "显式 --input-file",
+                   lambda: do_product(r11s, str(r11s_repo / "noinput"), str(r11s_repo),
+                                      release_lock=str(r11s_repo / "none.lock.toml")))
+        leg_reject("无锁却带 --input-file", "仅随 --release-lock",
+                   lambda: do_product(r11s, str(r11s_repo / "orphan"), str(r11s_repo),
+                                      input_files={"core": str(registry)}))
+
+        def synthetic_lock(name: str, level: str, *, alias: bool = False):
+            """合成 L 级锁（宿主自检夹具，不是 R11s 的发行记录）。alias = 四层
+            指向同一文件（仓内产品字节），冒充四个独立来源。"""
+            spec = _sample_spec(level)
+            spec["build_type"] = "userdebug"
+            spec["inputs"]["product"].update(
+                id="berryos-r11s-phone", vendor="berryos",
+                manifest_sha256=hashlib.sha256(pristine).hexdigest())
+            bundle = r11s_repo / name
+            bundle.mkdir()
+            files = {}
+            for kind in ("core", "soc", "board"):
+                files[kind] = bundle / f"{kind}.bin"
+                files[kind].write_bytes(f"synthetic {kind} input".encode("ascii"))
+            files["product"] = registry
+            for kind, field in (("core", "artifact_sha256"), ("soc", "artifact_sha256"),
+                                ("board", "artifact_sha256"), ("product", "manifest_sha256")):
+                spec["inputs"][kind]["repo"] = f"https://git.example.org/berry/{kind}.git"
+                spec["inputs"][kind][field] = sha256_file(files[kind])[0]
+            if alias:
+                shared = sha256_file(registry)[0]
+                for kind, field in (("core", "artifact_sha256"), ("soc", "artifact_sha256"),
+                                    ("board", "artifact_sha256"), ("product", "manifest_sha256")):
+                    spec["inputs"][kind][field] = shared
+                files = dict.fromkeys(files, registry)
+            lock = bundle / "release.lock.toml"
+            lock.write_text(generate_lock(spec)[1], encoding="utf-8")
+            return lock, {kind: str(path) for kind, path in files.items()}
+
+        lock, inputs = synthetic_lock("l1-lock", "L1_ASSEMBLABLE")
+        try:
+            one = Path(do_product(r11s, str(r11s_repo / "locked-a"), str(r11s_repo),
+                                  release_lock=str(lock), input_files=inputs)).read_bytes()
+            two = Path(do_product(r11s, str(r11s_repo / "locked-b"), str(r11s_repo),
+                                  release_lock=str(lock), input_files=inputs)).read_bytes()
+            section = _json.loads(one)["release_lock"]
+            lock_doc = tomllib.loads(lock.read_text(encoding="utf-8"))
+            leg(one == two, "带锁计划确定性（同锁、同四输入、同字节）")
+            leg(section["status"] == "VERIFIED" and section["required"] is True
+                and section["sha256"] == hashlib.sha256(lock.read_bytes()).hexdigest()
+                and section["canonical_sha256"] == lock_doc["supply_chain"]["canonical_sha256"]
+                and section["claim_level"] == "L1_ASSEMBLABLE" and section["bringup_stage"] == 0
+                and section["entry_el"] == "el1" and section["smmu_enforced"] is False,
+                "经验证的 L1 锁：plan 携锁摘要 / canonical / claim_level / bring-up 阶段")
+        except (Reject, OSError, ValueError, KeyError) as exc:
+            leg(False, f"四源锁正例被拒：{exc}")
+        alias_lock, alias_inputs = synthetic_lock("alias-lock", "L1_ASSEMBLABLE", alias=True)
+        leg_reject("四层同一文件冒充独立来源", "同一文件",
+                   lambda: do_product(r11s, str(r11s_repo / "alias"), str(r11s_repo),
+                                      release_lock=str(alias_lock), input_files=alias_inputs))
+        leg(not (r11s_repo / "alias").exists(), "同文件四层被拒时不落计划目录")
+        # 实产定稿门：无锁的真机板计划只是 L1 声明，不得定稿为镜像计划。
+        packed = Path(td) / "r11s-packed.manifest.txt"
+        packed.write_text("item path=/KERNEL.ELF sha256=" + "b" * 64 + " size=000000123\n",
+                          encoding="ascii")
+        leg_reject("真机板无锁计划不得定稿为镜像计划", "release.lock",
+                   lambda: finalize_packed_plan(r11s_repo / "first/resolved-plan.json", packed))
+        stale = Path(td) / "stale-plan.json"
+        stale.write_text('{"product": {}}\n', encoding="utf-8")
+        leg_reject("缺 release_lock 段的旧计划不得定稿", "缺 release_lock 段",
+                   lambda: finalize_packed_plan(stale, packed))
         leg_reject("未知产品", "未知产品",
                    lambda: resolve_product("no-such", "."))
         # 夹具仓（tempdir）：注册表严格面 + 引用缺件 + 跨层不符
@@ -3100,12 +3450,34 @@ min_power_atomicity = "p0"
             leg(doc["tier"]["tier"] == "t3" and doc["board"]["id"] == "qemu-virt"
                 and doc["product"]["form"] == "phone",
                 "resolved-plan 结构（product/tier/board 三顶层段）")
+            leg(doc["release_lock"] == {
+                    "required": False, "status": "ABSENT", "sha256": None, "canonical_sha256": None,
+                    "claim_level": None, "bringup_stage": None, "board_support_level": "L2_SIM_BOOTED",
+                    "entry_el": None, "smmu_enforced": False},
+                "夹具仿真板计划：不要求发行锁、不借板表等级作发行声明")
         except Reject as e:
             leg(False, f"do_product 被拒：{e}")
         manifest = Path(td) / "packed.manifest.txt"
         row = f"item path=/KERNEL.ELF sha256={'b' * 64} size=000000123"
         manifest.write_text(row + "\n", encoding="ascii")
         plan = Path(o1) / "resolved-plan.json"
+        from mkcpio import build_archive
+        emit = Path(td) / "stamp-test"
+        (emit / "etc").mkdir(parents=True)
+        p = doc["product"]
+        files = product_files(p["form"], p["name"], p["board"], p["services"], p["capabilities"])
+        for key, data in files.items():
+            (emit / key).write_bytes(data)
+        rootfs, initrd = emit / "rootfs.cpio", emit / "initrd.cpio"
+        rootfs.write_bytes(build_archive([(b"bin/bsh", b"fixture")]))
+        inject_product(plan, emit, rootfs, initrd)
+        leg(initrd.is_file() and files[FORM_ENTRY] == b"phone", "product-form name only")
+        initrd.unlink()
+        for key in files:
+            (emit / key).write_bytes(b"watch")
+            leg_reject("plan/stamp mismatch", key, lambda: inject_product(plan, emit, rootfs, initrd))
+            leg(not initrd.exists(), "bad stamp never published")
+            (emit / key).write_bytes(files[key])
         finalize_packed_plan(plan, manifest)
         packed = _json.loads(plan.read_text(encoding="utf-8"))
         leg(packed["kernel"]["measured"] is True
@@ -3141,6 +3513,11 @@ min_power_atomicity = "p0"
                 or (not kernel_present and k3["measured"] is False
                     and k3["measured_sha"] is None),
                 "kernel 真锚对账（仓内建内核现算 sha 进 plan——占位声明锚并存）")
+            leg(d3["release_lock"] == {
+                    "required": False, "status": "ABSENT", "sha256": None, "canonical_sha256": None,
+                    "claim_level": None, "bringup_stage": None, "board_support_level": "L2_SIM_BOOTED",
+                    "entry_el": "el2", "smmu_enforced": False},
+                "仓内仿真板（qemu-virt）计划：不要求发行锁、不作发行声明")
         except Reject as e:
             leg(False, f"真锚对账被拒：{e}")
 
@@ -3170,6 +3547,13 @@ def main() -> int:
     args = sys.argv[1:]
     if args == ["--selftest"]:
         return selftest()
+    if len(args) == 5 and args[0] == "--inject-product":
+        try:
+            inject_product(*map(Path, args[1:]))
+        except Reject as exc:
+            sys.stderr.write(f"berry-assemble: {exc}\n")
+            return 1
+        return 0
     if len(args) == 3 and args[0] == "--finalize-packed-plan":
         try:
             finalize_packed_plan(Path(args[1]), Path(args[2]))
@@ -3188,17 +3572,40 @@ def main() -> int:
             return 2
         product_id = args[1]
         out_dir = "out/products/" + product_id
+        release_lock = None
+        input_files: dict[str, str] = {}
         j = 2
         while j < len(args):
             if args[j] == "--out-dir" and j + 1 < len(args):
                 out_dir = args[j + 1]
                 j += 2
                 continue
+            if args[j] == "--release-lock" and j + 1 < len(args):
+                if release_lock is not None:
+                    sys.stderr.write("berry-assemble: --release-lock 只收一份锁\n")
+                    return 2
+                release_lock = args[j + 1]
+                j += 2
+                continue
+            if args[j] == "--input-file" and j + 1 < len(args):
+                # R11s 片：四份显式输入字节（core / soc / board / product 各一份）。
+                kind, sep, value = args[j + 1].partition("=")
+                if not sep or not value or kind not in ("core", "soc", "board", "product") \
+                        or kind in input_files:
+                    sys.stderr.write("berry-assemble: --input-file 须指定唯一的 "
+                                     "core、soc、board、product=FILE"
+                                     f"（got {args[j + 1]!r}）\n")
+                    return 2
+                input_files[kind] = value
+                j += 2
+                continue
             sys.stderr.write(f"berry-assemble: 未知参数 {args[j]!r}"
-                             f"（--product <id> [--out-dir <dir>]）\n")
+                             f"（--product <id> [--out-dir <dir>] "
+                             f"[--release-lock <lock.toml> --input-file <kind>=<file>…]）\n")
             return 2
         try:
-            do_product(product_id, out_dir)
+            do_product(product_id, out_dir, release_lock=release_lock,
+                       input_files=input_files or None)
             return 0
         except Reject as e:
             sys.stderr.write(f"berry-assemble: {e}\n")

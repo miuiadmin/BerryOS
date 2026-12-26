@@ -1,5 +1,21 @@
 # BerryOS 工具说明
 
+### svcmgr release 镜像预算（固定 pager 钉位）
+
+```sh
+python3 -B tools/check-svcmgr-budget.py --self-test
+python3 -B tools/check-svcmgr-budget.py --check \
+  --elf cargo-target/aarch64-unknown-none/release/svcmgr \
+  --flat kernel/src/userbins/svcmgr.bin
+```
+
+`user/bins/svcmgr/link-user.ld` 的 `pager_entry` 起点 `0x34000`
+（212992B flat image）是固定设计常量，不能移动或抬高 `--max`。预算门直接
+解析 release ELF 的 `.data`/`.bss` section，要求 RW 末端 `<= 0x34000 -
+2048`，并要求 flat 文件 `<= 212992`；缺 ELF、缺 flat、section 缺席或任一
+超限均 fail closed。`--self-test` 覆盖 `.bss` 越过 2KiB margin、flat 超帽和
+缺 ELF 三类突变。该门只证明 host 侧尺寸预算，不替代 host/QEMU 行为验收。
+
 ### 三版本源一致性（方向 11）
 
 ```sh
@@ -54,6 +70,23 @@ python3 -B tools/test-capability-grants.py
 
 `test-capability-grants.py` 只读取当前 `rootfs-manifest.toml` 引用的应用清单，逐项盘点 `[capabilities]` 的 `console`/`fs`/`net` 与 `[ui]` 元数据，再沿唯一运行期授能路径对账：`app_read_guards` 的 `FsGrant`/`net unserved`、`app_syscall_mask`、`app_launch` 的 rootfs/appdata 句柄与私有 WM/input 通道，以及 `berry-exec` 的 all-or-nothing syscall mask。`fs = ["rootfs"]` 与 `fs = ["$appdata"]` 的 rights 逐项列出；`net = ["client"]` 保持 `net unserved`，不产生回退端点；`[ui]` 只在 WMD/input 服务在席时交付私有端点，永不把 raw/shared 通道当礼物。自检的 11 个变异在内存副本中执行（缺失/多重/未声明授能、WMD 条件、net 回退、mask 重试等），不修改源码。回执 schema=`berry.capability-grants.v1`，`runtime_guest=NOT_PROVEN` 与 `hardware=NOT_PROVEN` 分列；静态 GUI 资产检查不视为运行期授权，也不证明客机或硬件行为。
 
+### Supervisor sandbox lease release（方向 10.2）
+
+```sh
+python3 -B tools/smoke-sandbox-lease.py --self-test
+python3 -B tools/smoke-sandbox-lease.py --output out/logs/sandbox-lease
+```
+
+`OP_FORK_SANDBOX`（0x0B）保持原帧与 `FS_CONTROL` 专属授能；内部 experimental
+`OP_RELEASE_SANDBOX`（0x0C）使用 `[op][request_txid][fork_txid]`，请求号只作
+应答定位，只有原始 `fork_txid` 精确匹配才撤回端点。fsmgr 在 ack 前先让端点失效，
+重复/错代回 `ST_NOENT` 且不触碰其他槽；12 个私端点加公共与控制端恰为
+`12+2≤16`，第 13 个拒绝，退出一槽后再准入。svcmgr 的 `AppSpawnTail`、spawn
+Fresh/Migrated 失败和丢 ACK 均走有界幂等补偿，不增加内核信号、控制柄或轮询。
+`--self-test` 回执 schema=`berry.sandbox-lease.v1`；ARM64 命令同时跑
+`smoke-private-gifts.py` 作为真实 FS_CONTROL/FORK 基线，租约 guest 生命周期若
+未在串口中观察则明确写 `runtime_guest=NOT_PROVEN`。
+
 ### 密钥与敏感权限隔离（方向 10）
 
 ```sh
@@ -94,6 +127,28 @@ python3 -B tools/test-watch-cpio-package.py --self-test
 `watch_cpio_package.py` 复用实际 CPIO catalog，对 Watch 包体做精确 name/type 合同：`bin/devmgr`、`bin/fsmgr`、`bin/vblk`、`bin/berry-verify`、`bin/berry-power`、`bin/berry-thermal`、`bin/bsh`、`bin/berryctl`、`bin/ps`、`bin/uubox` 必须是 regular 文件；`bin/berry-launcher`、三份 Noto fallback、任何 `app/*.bap` 及其前缀伪造名必须缺席；非核心命令 alias symlink 不能满足核心锚。回执 schema=`berry.watch-cpio.v1`，`scope=package-static`、`gui_ready=NOT_PROVEN`、`off_wakeups=NOT_MEASURED`。本门只证明实际包体成员名/类型，不证明 GUI ready、独立图形表壳、功耗或真机行为。
 
 `smoke-forms.py` 在真实 `rootfs-watch.cpio` catalog 读取后调用同一函数；无镜像 self-test 保持 `packaged=NOT_RUN`。`bsh` 仍是 CLI 入口，GUI/POWER 证据继续由独立分层门负责。
+
+### Cross-form projection smoke（方向 5.4）
+
+```sh
+# 先用同一 kernel+user build 产出无头基座（不在 smoke 内重复构建）
+just build-boot build-user-server-headless
+python3 -B tools/smoke-form-projection.py --self-test
+python3 -B tools/smoke-form-projection.py --output out/logs/form-projection
+```
+
+`smoke-form-projection.py` 从 `tools/rootfs-manifest.toml` 经
+`rootfs_variant.py` 派生 `server-headless` 与 `server-with-desktop` 两份 CPIO，
+两靴共用同一 kernel+user build，并用现有 EFI/pflash QEMU 拓扑启动。回执
+`berry.form-projection.v1` 固定 `plan.form=server-headless`：无头靴要求
+`eco: fb absent`、零 GUI preload/slot；桌面层靴要求五项 GUI preload 标记
+（`FBW ok`/`FBSERVE ok`/`gui-inputd: up`/`gui-wmd: up`/`LAUNCH ok`）以及
+`WMSUB ok` 与终态标记。`READY_DIAG` 与 `sysinfo form=...` 属方向 1.2，回执
+明确记为 `ready_diag=NOT_PROVEN`/`runtime sysinfo form=NOT_PROVEN`，不伪造
+客机形态证据。host `--self-test` 还核对两份服务集合的差集恰为
+`DESKTOP_ENV_LAYER`，不把 per-service 列表写回 plan。QEMU 产物只落
+`out/logs/form-projection`，跑完可删除；真实 watch/phone/tablet 与
+VMware/VirtualBox 仍为 `NOT_PROVEN`。
 
 ### 桌面装卸证据边界（#202）
 

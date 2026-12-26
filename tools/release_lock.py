@@ -10,6 +10,10 @@
   python3 tools/release_lock.py --verify <release.lock.toml> [--root <dir>]
   python3 tools/release_lock.py --emit <release.lock.toml> --spec <spec.json> [--root <dir>]
   python3 tools/release_lock.py --selftest
+
+装配准入（供 tools/berry_assemble.py 的 --release-lock 路径调用）：
+   admit_lock_file(path, input_files)  # 等价 --verify --l1-machine-check + 四份 --input-file
+   check_entry_el_admission(...)       # BSP §5.1 闸门 3：entry_el = "el1" 的板拒 S4/T3 能力
 """
 from __future__ import annotations
 
@@ -751,6 +755,55 @@ def verify_l1_machine_inputs(doc: dict[str, Any], paths: dict[str, Path]) -> lis
     return errors
 
 
+# BSP §3.3 / 兼容执行环境实施设计 §1.7：依赖 S4（EL2 虚机化面）的产品面。
+# entry_el = "el1" 的板（QHEE / Hyp 独占 EL2 的零售机）禁止勾选；这里只是机器
+# 可读的闭集，产品清单的 schema 与 provider 词表仍归 berry_assemble。
+S4_CAPABILITIES: frozenset[str] = frozenset({"compat:t3-microvm"})
+S4_SERVICES: frozenset[str] = frozenset({"berry-vmm"})
+
+
+def check_entry_el_admission(
+    entry_el: Any, capabilities: Any = (), services: Any = (),
+) -> list[str]:
+    """BSP §5.1 闸门 3 的 EL1 臂：entry_el = "el1" 的板不得勾选依赖 S4 的产品面。
+
+    capabilities / services 为产品勾选的能力键与服务名（required ∪ optional；
+    forbidden 是禁带，不算勾选）。el2 与无 AArch64 特权级概念的板（entry_el
+    为 None，x86_64 省略该键）不受限。静态声明检查不证明 EL2 在实机可用；
+    运行期由 berry-keystore admit_compat_tier 同判拒收。
+    """
+    if entry_el != "el1":
+        return []
+    errors: list[str] = []
+    caps = sorted(set(capabilities) & S4_CAPABILITIES)
+    svcs = sorted(set(services) & S4_SERVICES)
+    if caps:
+        errors.append(
+            f'entry_el = "el1" 的板不得勾选依赖 S4（EL2 虚机化）的产品能力 {caps}'
+            "（BSP §3.3：无 EL2 / 不支持 T3——T3 microVM 产品由本门与 "
+            "berry-keystore admit_compat_tier 同判拒收）"
+        )
+    if svcs:
+        errors.append(
+            f'entry_el = "el1" 的板不得勾选依赖 S4（EL2 虚机化）的服务 {svcs}'
+            "（BSP §3.3：无 EL2 / 不支持 T3）"
+        )
+    return errors
+
+
+def admit_lock_file(path: Path, input_files: dict[str, Path] | None) -> list[str]:
+    """真机装配准入口：四份显式输入字节各对一层，结构与诚实门同源 verify_lock_file。
+
+    等价于 ``--verify PATH --l1-machine-check --input-file core=… soc=… board=…
+    product=…``：逐层比对摘要，拒文件别名（同一文件冒充多层）、占位来源、
+    全零摘要或提交与重复来源仓。缺任一层即拒，不从仓库字节顶替调用方的显式
+    选择。离线对账不证明远端提交存在、仓库控制权独立或实机通过。
+    """
+    if not isinstance(input_files, dict) or input_files.keys() != INPUT_FILE_DIGESTS.keys():
+        return ["装配准入须各提供一份显式输入文件：core、soc、board、product"]
+    return verify_lock_file(path, input_files=input_files, l1_machine_check=True)
+
+
 def needs_bundle(doc: dict[str, Any]) -> bool:
     """只对阶段证据或显式绑定来源清单的锁默认按锁旁包实算；旧 L1 声明不变。"""
     ver, sc = doc.get("verification"), doc.get("supply_chain")
@@ -1149,6 +1202,18 @@ def _selftest() -> int:
         "smmu_enforced",
     )
 
+    # ④b EL1 × S4 诚实门（BSP §3.3 / §5.1 闸门 3）：只咬 el1 板上的 S4 产品面。
+    for label, entry_el, caps, svcs, hit in (
+        ("el1 板拒 S4 能力", "el1", ["display:primary", "compat:t3-microvm"], [], "S4"),
+        ("el1 板拒 berry-vmm 服务", "el1", [], ["phone-shell", "berry-vmm"], "berry-vmm"),
+        ("el1 板原生能力放行", "el1", ["display:primary", "input:touch"], ["guifbd", "phone-shell"], None),
+        ("el2 板不受 EL1 门限", "el2", ["compat:t3-microvm"], ["berry-vmm"], None),
+        ("无特权级概念的板不受 EL1 门限", None, ["compat:t3-microvm"], ["berry-vmm"], None),
+    ):
+        errs = check_entry_el_admission(entry_el, caps, svcs)
+        leg(f"EL1 × S4：{label}", (hit is None and errs == []) or (hit is not None and any(hit in e for e in errs)),
+            "; ".join(errs))
+
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         spec = _sample_spec("L1_ASSEMBLABLE")
@@ -1178,13 +1243,32 @@ def _selftest() -> int:
         lock.write_text(generate_lock(strict)[1], encoding="utf-8")
         leg("换协议仍拒同一仓", any("重复来源仓" in e for e in strict_check()))
         strict["inputs"]["product"] = old.copy()
+        lock.write_text(generate_lock(strict)[1], encoding="utf-8")
+        leg("装配准入四层实物正例", admit_lock_file(lock, files) == [])
         strict["inputs"]["product"]["manifest_sha256"] = strict["inputs"]["board"]["artifact_sha256"]
         lock.write_text(generate_lock(strict)[1], encoding="utf-8")
         shared = dict(files, product=files["board"])
         errors = verify_lock_file(lock, input_files=shared, l1_machine_check=True)
         leg("同摘要同文件冒充两层", len(errors) == 1 and "同一文件" in errors[0], str(errors))
+        # 装配准入口与四输入严格面同源：缺层拒、占位来源拒、同一文件冒充四层拒。
+        leg("装配准入缺层即拒",
+            any("显式输入" in e for e in admit_lock_file(lock, {"core": files["core"]}))
+            and bool(admit_lock_file(lock, None)))
+        errors = admit_lock_file(lock, shared)
+        leg("装配准入拒同文件冒充两层", any("同一文件" in e for e in errors), str(errors))
+        alias = root / "alias.bin"
+        alias.write_bytes(b"synthetic: one file standing in for all four layers")
+        same = copy.deepcopy(strict)
+        for component, field in INPUT_FILE_DIGESTS.items():
+            same["inputs"][component][field] = sha256_file(alias)[0]
+        lock.write_text(generate_lock(same)[1], encoding="utf-8")
+        errors = admit_lock_file(lock, dict.fromkeys(INPUT_FILE_DIGESTS, alias))
+        leg("装配准入拒四层同一文件",
+            len(errors) == 3 and all("同一文件" in e for e in errors), str(errors))
         lock.write_text(text, encoding="utf-8")
         leg("四输入文件不能只验部分", bool(verify_lock_file(lock, input_files={"core": files["core"]})))
+        errors = admit_lock_file(lock, files)
+        leg("装配准入拒合成占位来源", any("合成占位来源" in e for e in errors), str(errors))
         for component, path in files.items():
             original = path.read_bytes()
             path.write_bytes(original + b"!")

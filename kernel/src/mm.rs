@@ -36,6 +36,7 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use berry_mm::frame::{BackingLayout, FrameAllocator};
 use berry_mm::va::PAGE_SIZE;
+use berry_tierface::HardwareCaps;
 
 /// F0-3：第 5 层（`CLASS_ALLOC`，rank 5：位于 `TABLE`/`PT` 之内、`ASID`/`PRINT` 之外）
 /// 物理帧与 Slab 小对象统一分配器公平 FIFO Ticket 自旋锁（64B 缓存行对齐，非重入；
@@ -248,6 +249,17 @@ pub fn apply_mem_pressure(pressure: u8) {
     let ram_bytes = TIER_RAM_BYTES.load(Ordering::Acquire);
     let policy = berry_mm::mem_policy_for_bytes(ram_bytes, pressure);
     store_mem_policy(&policy);
+}
+
+/// Replace the boot-time memory projection with the shared HardwareCaps
+/// snapshot.  The collector is the authority for usable DRAM after reserved
+/// regions; this hook keeps mm on the same `berry-tierface` classifier as
+/// sched and the read-only receipt.
+pub fn apply_hardware_caps(caps: &HardwareCaps) {
+    let ram_bytes = (caps.ram_mib as usize).saturating_mul(1024 * 1024);
+    TIER_RAM_BYTES.store(ram_bytes, Ordering::Release);
+    TIER_MEMORY_TIER.store(berry_mm::memory_tier_for_caps(caps) as u8, Ordering::Release);
+    store_mem_policy(&berry_mm::mem_policy_for_caps(caps, 0));
 }
 
 /// fw_cfg 动态内存容量的具名键（无交接结构路按 MiB 指定物理内存，如 `64` / `512`）。
