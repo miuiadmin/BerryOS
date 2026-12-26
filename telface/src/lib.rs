@@ -878,6 +878,58 @@ pub fn process_stats_read(buf: &[u8; 56]) -> ProcessStatsV1 {
     }
 }
 
+// ---- UserDebug handle-table dump (runtime-isolation evidence) -----------------
+//
+// This is an add-only request carried through the existing `process_stats` ABI;
+// it is never a new syscall.  The request is only issued by svcmgr after an
+// explicit UserDebug gift-channel hand-off.  The wire contains slot/type/rights
+// metadata and an opaque reference-match bit, never kernel pointers or PA data.
+pub const HANDLE_DUMP_MAGIC: u32 = 0x4248_4431; // "BHD1"
+pub const HANDLE_DUMP_VERSION: u32 = 1;
+pub const HANDLE_DUMP_MAX: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct HandleDumpEntryV1 {
+    pub slot: u32,
+    pub obj_type: u32,
+    pub rights: u64,
+    pub matches_reference: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct HandleDumpV1 {
+    pub magic: u32,
+    pub version: u32,
+    /// Caller-table handle for the opaque object to compare against.
+    pub reference_handle: u32,
+    pub count: u32,
+    pub total: u32,
+    pub contains_reference: u32,
+    pub entries: [HandleDumpEntryV1; HANDLE_DUMP_MAX],
+}
+
+impl HandleDumpV1 {
+    pub const ZERO: Self = Self {
+        magic: HANDLE_DUMP_MAGIC,
+        version: HANDLE_DUMP_VERSION,
+        reference_handle: 0,
+        count: 0,
+        total: 0,
+        contains_reference: 0,
+        entries: [HandleDumpEntryV1 {
+            slot: 0,
+            obj_type: 0,
+            rights: 0,
+            matches_reference: 0,
+        }; HANDLE_DUMP_MAX],
+    };
+}
+
+const _: () = assert!(core::mem::size_of::<HandleDumpEntryV1>() == 24);
+const _: () = assert!(core::mem::size_of::<HandleDumpV1>() == 408);
+
 // ---- W3-Q81：环读面（双流 vct 归并/帽律）分模块——见 ringmerge.rs ----
 pub mod ringmerge;
 

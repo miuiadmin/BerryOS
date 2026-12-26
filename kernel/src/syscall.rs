@@ -3426,6 +3426,43 @@ extern "C" fn sys_process_stats(tf: &mut TrapFrame) -> i64 {
     let (h, out) = (tf.regs[1] as u32, tf.regs[2]);
     let el1 = caller_is_el1(tf);
     let Ok(t) = caller_table(tf) else { return ERR_BAD_HANDLE as i64 };
+
+    // UserDebug handle-table evidence is an add-only extension carried by the
+    // existing process_stats number.  The caller must first receive the
+    // explicit debug gift and transfer a process handle to svcmgr; production
+    // applications never get this channel.  A normal ProcessStatsV1 buffer has
+    // version=1 in its first word and therefore cannot enter this branch.
+    let mut debug_head = [0u8; 12];
+    if copy_from_user(el1, out, &mut debug_head).is_ok()
+        && u32::from_le_bytes(debug_head[0..4].try_into().unwrap()) == berry_telface::HANDLE_DUMP_MAGIC
+    {
+        if u32::from_le_bytes(debug_head[4..8].try_into().unwrap()) != berry_telface::HANDLE_DUMP_VERSION {
+            return ERR_INVALID_ARG as i64;
+        }
+        let reference = u32::from_le_bytes(debug_head[8..12].try_into().unwrap());
+        let Ok((target, _)) = t.get(h, ObjType::Process, RIGHT_MANAGE) else {
+            return ERR_BAD_HANDLE as i64;
+        };
+        let Some(process) = target.as_process() else {
+            return ERR_BAD_HANDLE as i64;
+        };
+        let Ok((reference_obj, _)) = t.get_raw(reference, ObjType::Vmo, RIGHT_READ) else {
+            return ERR_BAD_HANDLE as i64;
+        };
+        let mut dump = berry_telface::HandleDumpV1::ZERO;
+        dump.reference_handle = reference;
+        process.ht.debug_dump(Some(reference_obj), &mut dump);
+        let raw = unsafe {
+            core::slice::from_raw_parts(
+                (&dump as *const berry_telface::HandleDumpV1).cast::<u8>(),
+                core::mem::size_of::<berry_telface::HandleDumpV1>(),
+            )
+        };
+        return match copy_to_user(el1, out, raw) {
+            Ok(()) => 0,
+            Err(e) => e as i64,
+        };
+    }
     let Ok((obj, _)) = t.get(h, ObjType::Process, RIGHT_MANAGE) else {
         return ERR_BAD_HANDLE as i64;
     };
