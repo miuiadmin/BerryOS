@@ -437,6 +437,19 @@ pub extern "C" fn exception_sync(tf: &mut TrapFrame) {
 #[no_mangle]
 pub extern "C" fn exception_sync_el0(tf: &mut TrapFrame) {
     let ec = ec_of(tf.esr);
+    // 6.2 RSP target（仅 EL0 臂）：BRK/单步异常先问显式 debug-gift 门控的
+    // 回调——门未注册（production）或回调不认（非本调试靶立即数的 BRK、
+    // 未武装的单步、硬件 BP/观察点）恒 false，下方原杀链逐位不变。
+    // current-EL 臂（内核自身 `brk #0x42` 自检等）不接此槽。
+    if berry_trapface::debug::is_debug_ec(ec) {
+        // SAFETY: 槽 boot 屏蔽窗注册后恒定只读；同步异常上下文。
+        if let Some(f) = unsafe { crate::debug_trap() } {
+            // SAFETY: 以本 CPU 的活异常帧调用。
+            if unsafe { f(tf) } {
+                return;
+            }
+        }
+    }
     match ec {
         berry_trapface::EC_SVC => {
             // 未知/未实现号 → -ENOTSUP 存活（3-1 政策；滥用面如坏 handle → -EBADF）。

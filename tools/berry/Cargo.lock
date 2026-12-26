@@ -174,8 +174,10 @@ dependencies = [
  "berry-dmface",
  "berry-fatfs",
  "berry-gfx",
+ "berry-rspproto",
  "berry-svcctl",
  "berry-telface",
+ "berry-trapface",
  "berry-ui",
  "berryctl",
  "bytemuck",
@@ -274,6 +276,13 @@ name = "berry-psproto"
 version = "0.2.1-beta.17"
 
 [[package]]
+name = "berry-rspproto"
+version = "0.2.1-beta.17"
+dependencies = [
+ "berry-trapface",
+]
+
+[[package]]
 name = "berry-signal"
 version = "0.2.1-beta.17"
 
@@ -304,6 +313,10 @@ version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-tls"
+version = "0.2.1-beta.17"
+
+[[package]]
+name = "berry-trapface"
 version = "0.2.1-beta.17"
 
 [[package]]

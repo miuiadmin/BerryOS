@@ -19,6 +19,11 @@ gui = []
 
 [dependencies]
 berry-cbox = { path = "../../user/berry-cbox" }
+# Host-side RSP session transport.  The session state machine remains shared
+# with the guest/debug stub; this binary only supplies byte transports and a
+# host-side offline target fixture.
+berry-rspproto = { path = "../../user/berry-rspproto" }
+berry-trapface = { path = "../../trapface" }
 berryctl = { path = "../../user/bins/berryctl" }
 berry-telface = { path = "../../telface" }
 # display_mode 实几何解析单源（base 债清偿）：commands.rs :2057 消费
