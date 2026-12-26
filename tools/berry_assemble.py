@@ -3647,7 +3647,7 @@ min_power_atomicity = "p0"
                        lambda: inject_layer("signed", b"desktop-env:unsigned:verified:assets=6"))
             leg_reject("4.5 篡改包硬失败", "berry-pkgtx 拒",
                        lambda: inject_layer("signed", b"desktop-env:signed:verified:assets=7"))
-            leg_reject("4.5 坏信封硬失败", "berry-pkgtx-verify",
+            leg_reject("4.5 坏信封硬失败", "berry-pkgtx 拒",
                        lambda: inject_layer("signed", b"desktop-env:signed:verified"))
             leg_reject("4.5 none 产品携包即拒", "不得携带桌面层包",
                        lambda: inject_layer("none", verified))
