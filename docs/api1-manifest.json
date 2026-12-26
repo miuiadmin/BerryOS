@@ -6,12 +6,12 @@
     "syscalls": 73,
     "wire_protos": 7,
     "wire_ops": 84,
-    "sdk_items": 215,
+    "sdk_items": 221,
     "sdk_stable": 111,
-    "sdk_experimental": 104,
+    "sdk_experimental": 110,
     "sdk_frozen": 0,
     "sdk_deprecated": 0,
-    "sdk_modules": 9,
+    "sdk_modules": 10,
     "sdk_macros": 1,
     "design_token_pairs": 36
   },
@@ -1000,6 +1000,14 @@
       }
     },
     {
+      "id": "berry_sdk::AppReloadSession",
+      "kind": "type",
+      "module": "reload",
+      "stability": "experimental",
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
+    },
+    {
       "id": "berry_sdk::AppWindow",
       "kind": "type",
       "module": "window",
@@ -1114,6 +1122,14 @@
       "spec": "user/berry-sdk/README.md"
     },
     {
+      "id": "berry_sdk::ReloadError",
+      "kind": "type",
+      "module": "reload",
+      "stability": "experimental",
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
+    },
+    {
       "id": "berry_sdk::RenderConfig",
       "kind": "type",
       "module": "window",
@@ -1178,6 +1194,38 @@
         "qemu_receipt": "tools/smoke-desktop-data.py（just smoke-desktop-data，AAVMF/QEMU 双冷启动）：settings 经 SDK Storage::write_all/read_all 落盘并回读 /SETTINGS.CFG（lang=en、dark=1）后断言可见状态稳定（user/bins/settings/src/settings_io.rs）",
         "target_compile": "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
       }
+    },
+    {
+      "id": "berry_sdk::TreeError",
+      "kind": "type",
+      "module": "reload",
+      "stability": "experimental",
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
+    },
+    {
+      "id": "berry_sdk::TypedKind",
+      "kind": "type",
+      "module": "reload",
+      "stability": "experimental",
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
+    },
+    {
+      "id": "berry_sdk::TypedNode",
+      "kind": "type",
+      "module": "reload",
+      "stability": "experimental",
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
+    },
+    {
+      "id": "berry_sdk::TypedTree",
+      "kind": "type",
+      "module": "reload",
+      "stability": "experimental",
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::VoteHint",
@@ -2751,9 +2799,10 @@
       "gui",
       "lifecycle",
       "metrics",
+      "reload",
       "window"
     ],
-    "reason": "GUI runtime（gui/metrics/window）与 lifecycle 保持 experimental（切片 7.3 硬裁决；lifecycle 见 #389）"
+    "reason": "GUI runtime（gui/metrics/window）、lifecycle 与 APP_RELOAD typed-tree 会话（reload，方向 6.1）保持 experimental（切片 7.3 硬裁决；lifecycle 见 #389）"
   },
   "sdk_modules": [
     {
@@ -2780,7 +2829,7 @@
     {
       "public_path": "berry_sdk::lifecycle",
       "kind": "module",
-      "source": "user/berry-sdk/src/lib.rs:24",
+      "source": "user/berry-sdk/src/lib.rs:26",
       "cfg": "target_env = \"musl\"",
       "wiring": "inline:berry_libc::lifecycle::*"
     },
@@ -2792,6 +2841,13 @@
       "wiring": "external:user/berry-sdk/src/metrics.rs"
     },
     {
+      "public_path": "berry_sdk::reload",
+      "kind": "module",
+      "source": "user/berry-sdk/src/lib.rs:22",
+      "cfg": "feature = \"ui\"",
+      "wiring": "external:user/berry-sdk/src/reload.rs"
+    },
+    {
       "public_path": "berry_sdk::storage",
       "kind": "module",
       "source": "user/berry-sdk/src/lib.rs:18",
@@ -2801,7 +2857,7 @@
     {
       "public_path": "berry_sdk::ui",
       "kind": "module",
-      "source": "user/berry-sdk/src/lib.rs:30",
+      "source": "user/berry-sdk/src/lib.rs:32",
       "cfg": "feature = \"ui\"",
       "wiring": "inline:berry_ui::sdk::*"
     },

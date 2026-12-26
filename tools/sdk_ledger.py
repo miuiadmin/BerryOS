@@ -46,7 +46,7 @@ SDK = ROOT / "user/berry-ui/src/sdk.rs"
 # 但校验全账本：两个前缀各按各的词表/属主执法，防串面错账。
 UI_PREFIX = "berry_ui::sdk::"
 SDK_PREFIX = "berry_sdk::"
-SDK_MODULES = {"app", "gui", "metrics", "storage", "window", "lifecycle"}
+SDK_MODULES = {"app", "gui", "metrics", "reload", "storage", "window", "lifecycle"}
 LIFECYCLE_CFG = 'target_env = "musl"'
 # 切片 7.3：L4 面只认两档。stable 的证据/保留 experimental 规则单源在
 # tools/sdk_facade_ledger.py（--check 与 --promotion-check 执法），这里只钉词表。

@@ -11,6 +11,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod admission;
+pub mod app_reload;
 pub mod apptail;
 pub mod block_probe;
 pub mod dpgyield;

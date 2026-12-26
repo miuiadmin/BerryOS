@@ -121,7 +121,7 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 
 ### 6.1 可组合的 AI 测试流程
 
-**测试接口可扩展，生产权限不扩张。** 可为单测、宿主集成和一次性虚拟机自由构造夹具；注入端只在明确选定的测试环境工作。生产构建沿用应用验签、调试门控和最小句柄授予，不因测试脚本或 AI 调用者身份而放行。穿戴语义按需读取，容量计入调用方缓冲，超额报错而不截断；不添加常驻采集。视图热更只接纯数据，原生代码更新通过服务受控重启，更新前后验同一能力边界。
+**测试接口可扩展，生产权限不扩张。** 可为单测、宿主集成和一次性虚拟机自由构造夹具；注入端只在明确选定的测试环境工作。生产构建沿用应用验签、调试门控和最小句柄授予，不因测试脚本或 AI 调用者身份而放行。穿戴语义按需读取，容量计入调用方缓冲，超额报错而不截断；不添加常驻采集。视图热更只接纯数据：APP_RELOAD guest wire 仅由 UserDebug/Eng + debuggable + 显式 debug gift 开启，BUI1 typed tree 在渲染/语义检查后原子提交；原生代码更新继续通过服务受控重启，更新前后验同一能力边界。
 
 | 阶段 | 设计与机检验收 | 当前落点 |
 |---|---|---|
@@ -129,13 +129,13 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 | 离线语义树 | P0 父子关系确定性森林投影：多根（`parent_id=0`）合法；外部父引用显式保留并列入去重缺失父列表，不伪造父节点；整树模式拒绝外部父；重复 ID、父指针循环两模式皆拒、自父在共享解码层已拒；输出平铺不递归嵌套、投影有界迭代式 | `berry semantic-tree --input … [--whole-tree] [--expect …] --json`；见 [CLI 指南](../tools/berry/README.md) |
 | 宿主集成 | 真正的生产解析、投影和仲裁配上可替换存储、时钟与输入；夹具须可独立重现，正例与预期负例分别取证 | 逐模块挂入 `just test-host`；夹具测试不是设备回执 |
 | 无头与窗口 E2E | 启动固定构建和干净测试盘，经各自输入路径点击、滑动、输入；以稳定的语义或设备输出判断，不以固定休眠或串口代替窗口输入 | 已接通下文的 Launcher 单节点语义点击及客机呈现回执；跨应用、滑动、文本和无头等价性分别验收 |
-| 热更与调试闭环 | 比对更新前后语义、句柄范围、失败回滚和退出；开发与生产构建分别验收 | `berry-svcctl` 的 `BuiReloadSession` 可在同一进程接收两代真实编译数据；尚不代表客机窗口已重绘或原生服务已热替换 |
+| 热更与调试闭环 | 比对更新前后语义、句柄范围、失败回滚和退出；开发与生产构建分别验收 | `berry-svcctl` 的 `BuiReloadSession` 保留 host 双缓冲面；新增 `GuestAppReloadSession`/`berry-sdk::AppReloadSession`：专用 APP_RELOAD request/ACK、debug-gift 门控、typed-tree 原子提交与坏/旧/重复保旧树；不代表客机原生代码热替换，跨硬件与任意第三方 app 仍未证 |
 
 **离线语义树投影**：BerryUI 的 P0 `parent_id` 直接取保留树父容器 ID，父容器常无语义记录，且父槽失效时归 0——快照因此常含指向输入外的父引用并可有多根（协议面：`parent_id: 0` 为根、不得等于 `node_id`）。`berry semantic-tree --input … --json` 复用 `semantic-snapshot` 的完整 P0 解码（64 KiB 上限、残片/坏记录/自父同门拒绝），把记录投影为 `berry.semantic-tree.v1` 确定性森林：所有输入节点按原序、逐节点 `parent_id` 与按输入顺序的 `children`、根列表与去重缺失父列表、完整标签/动作/状态/几何。默认模式显式保留外部父引用、不伪造父节点；`--whole-tree` 断言无外部父（多根仍合法）。重复 ID 与父循环两模式皆拒（退出 7）；投影有界迭代式，报告平铺无深嵌套。`--expect` 整对象对拍沿用离线快照纪律（文件错误 6、对拍失败 7、不输出部分成功结果）。零设备接触：不抓帧、不注入、不唤醒会话，报告不是客机回执。
 
-**BUI1 源码契约**：`tools/mkbui.py pack` 顶层仅接收 `node` 列表（1–256 项），每项只允许必填 `kind` 和可选字符串 `label`。`semantic_id`、`action`、拼错的字段或嵌套表没有 BUI1 编码，必须报错，节点序号从 1 开始。编译成功后才在输出目录内原子替换文件；失败时不得继续把旧文件当作本次更新。调试消费端仍须重新获取权限并核对预期代数；即使内容相同也不得跳过检查。
+**BUI1 源码契约**：`tools/mkbui.py pack` 顶层仅接收 `node` 列表（1–256 项），每项只允许必填 `kind` 和可选字符串 `label`。`semantic_id`、`action`、拼错的字段或嵌套表没有 BUI1 编码，必须报错，节点序号从 1 开始。编译成功后才在输出目录内原子替换文件；失败时不得继续把旧文件当作本次更新。调试消费端仍须重新获取权限并核对预期代数；即使内容相同也不得跳过检查。`berry-sdk::AppReloadSession` 将同一 BUI1 字节解码为 typed tree，提交只在 guest APP_RELOAD ACK 为 Applied 后换代。
 
-机检：`python3 tools/mkbui.py --selftest` 和 `cargo test --locked --offline --target "$(rustc --print host-tuple)" --manifest-path user/berry-svcctl/Cargo.toml --test bui_tool_parity`，覆盖两次编辑、错误不产新件、不覆盖上一代、失权与陈旧代拒绝。
+机检：`python3 tools/mkbui.py --selftest`、`python3 -B tools/smoke-bui-reload.py --self-test` 和 cargo host tests，覆盖两次编辑、错误不产新件、不覆盖上一代、失权与陈旧代拒绝，以及 guest ACK/旧树保持。
 
 **单文本控件宿主闭环**：在仓库根运行 `cargo test --locked --offline --target "$(rustc --print host-tuple)" --manifest-path tools/berry/Cargo.toml --test bui_semantic_loop`（需 Python 3.11+）。两次编辑同一源码并调用 `mkbui.py pack`；同一双缓冲 `BuiReloadSession` 的应用校验只接受一个 `text`、1–32 字节有效 UTF-8，不截断。提交后从活动快照更新同一 BerryUI 节点，每帧布局、绘制到内存并导出 `dump_a11y_snapshot`，连续两帧交给独立 `berry semantic-stable --json` 进程核对手写金样。验证换文后字形和像素改变、旧金样退出 7、损坏或撤权后代数、内容、像素和语义保持不变。权限上下文是宿主测试输入，帧号是宿主采样序号；不涉及线上授权、输入注入、客机热更或窗口呈现确认，也不验证任意 Unicode 字形覆盖。
 

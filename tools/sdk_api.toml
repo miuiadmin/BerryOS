@@ -2066,8 +2066,8 @@ breaking = []
 # [retention] 显式保留 experimental；stable 条目须带 [item.evidence] 三件
 # （host_test / target_compile / qemu_receipt），缺一则留在 experimental。
 [retention]
-modules = ["gui", "lifecycle", "metrics", "window"]
-reason = "GUI runtime（gui/metrics/window）与 lifecycle 保持 experimental（切片 7.3 硬裁决；lifecycle 见 #389）"
+modules = ["gui", "lifecycle", "metrics", "reload", "window"]
+reason = "GUI runtime（gui/metrics/window）、lifecycle 与 APP_RELOAD typed-tree 会话（reload，方向 6.1）保持 experimental（切片 7.3 硬裁决；lifecycle 见 #389）"
 
 # berry-sdk L4 门面（SDK-S0 第二面；对账器 tools/sdk_facade_ledger.py）。
 [[item]]
@@ -2638,4 +2638,78 @@ owner = "berry-sdk"
 stability = "experimental"
 spec = "user/berry-sdk/README.md"
 cfg = "target_env = \"musl\""
+breaking = []
+
+# 方向 6.1 APP_RELOAD guest wire：BUI1 → typed tree 与 ACK 门控会话（专用 svcctl
+# 调试通道；仅 UserDebug/Eng + debug gift；BUI1 纯数据）。experimental。
+[[item]]
+id = "berry_sdk::TypedTree"
+kind = "type"
+module = "reload"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::TypedNode"
+kind = "type"
+module = "reload"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::TypedKind"
+kind = "type"
+module = "reload"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::TreeError"
+kind = "type"
+module = "reload"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::ReloadError"
+kind = "type"
+module = "reload"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[[item]]
+id = "berry_sdk::AppReloadSession"
+kind = "type"
+module = "reload"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
 breaking = []

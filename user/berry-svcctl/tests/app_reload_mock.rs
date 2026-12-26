@@ -2,7 +2,11 @@
 //! This is a request/ACK model over BuiReloadSession; it does not start guest processes.
 use berry_svcctl::{
     AppReloadAck, AppReloadDispatch, AppReloadHost, BuildType, BuiApplyReceipt,
-    BuiReloadContext, BuiReloadError, BuiReloadSession, ReloadDenyReason,
+    AppReloadDebugGift, GuestAppReloadSession, BuiReloadContext, BuiReloadError,
+    BuiReloadSession, ReloadDenyReason,
+};
+use berry_guiproto::app_reload::{
+    encode_app_reload_request, parse_app_reload_ack, AppReloadRequest, AppReloadStatus,
 };
 
 const OLD: &[u8] = b"BUI1\x01\0\x02\0\x04\x04\0Idle\x04\x03\0Mid";
@@ -85,4 +89,31 @@ fn app_reload_app_validation_rejects_without_ack_commit() {
     assert_eq!(host.take_ack(), Some((1, AppReloadAck::Rejected(BuiReloadError::AppRejected))));
     assert_eq!(session.snapshot().generation, 1);
     assert_eq!(session.snapshot().bytes, before.as_slice());
+}
+
+#[test]
+fn guest_wire_debug_gift_and_atomic_tree_matrix() {
+    let (mut active, mut staging) = ([0u8; 256], [0u8; 256]);
+    let mut guest = GuestAppReloadSession::new(&mut active, &mut staging, b"APPDEMO", 7).unwrap();
+    let gift = AppReloadDebugGift::new(BuildType::UserDebug, true, b"APPDEMO", 7).unwrap();
+    let mut req = [0u8; 256];
+    let mut ack = [0u8; 128];
+    let n = encode_app_reload_request(&mut req, &AppReloadRequest {
+        request_id: 1, expected_generation: 0, app_id: b"APPDEMO", payload: NEXT,
+    }).unwrap();
+    let an = guest.handle_wire(gift, &req[..n], 1, &mut ack, |_| true, |_| true).unwrap();
+    let parsed = parse_app_reload_ack(&ack[..an]).unwrap();
+    assert_eq!((parsed.status, parsed.generation, parsed.committed_frame),
+               (AppReloadStatus::Applied, 1, 1));
+    assert_eq!(guest.snapshot().bytes, NEXT);
+
+    let user_gift = AppReloadDebugGift::new(BuildType::User, true, b"APPDEMO", 7).unwrap();
+    let n = encode_app_reload_request(&mut req, &AppReloadRequest {
+        request_id: 2, expected_generation: 1, app_id: b"APPDEMO", payload: OLD,
+    }).unwrap();
+    let an = guest.handle_wire(user_gift, &req[..n], 2, &mut ack, |_| true, |_| true).unwrap();
+    let parsed = parse_app_reload_ack(&ack[..an]).unwrap();
+    assert_eq!(parsed.status, AppReloadStatus::Unauthorized);
+    assert_eq!(guest.snapshot().generation, 1);
+    assert_eq!(guest.snapshot().bytes, NEXT);
 }
