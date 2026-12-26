@@ -856,6 +856,8 @@ test-host: check-contributor-links
     python3 -B tools/check-sdk-current.py
     python3 -B tools/check-berry-naming.py --self-test
     python3 -B tools/check-berry-naming.py
+    python3 -B tools/check-public-names.py --self-test
+    python3 -B tools/check-public-names.py
     python3 -B tools/check-version-sources.py --self-test
     python3 -B tools/check-version-sources.py
     python3 -B tools/test-x86-static-gate.py --self-test
@@ -2202,6 +2204,11 @@ test-host: check-contributor-links
     python3 -B tools/check-secrets-isolation.py
     python3 -B tools/test-handle-rights-contract.py --self-test
     python3 -B tools/test-handle-rights-contract.py
+    # 方向 9.3：manifest capability → runtime handle grant wiring ledger；
+    # 逐项对账 FsGrant/fs gifts、private WM/input gifts、net unserved 与
+    # berry-exec all-or-nothing mask，静态回执不冒充客机/硬件运行授权。
+    python3 -B tools/test-capability-grants.py --self-test
+    python3 -B tools/test-capability-grants.py
     # 方向 9 续片：非特权载荷先绕 content gate，再按策略档走 P3；
     # APPDEMO 特权载荷改动必须先 content denied。宿主合成矩阵不冒充 EFI。
     python3 -B tools/smoke-nonpriv-signed-app.py --self-test
@@ -3554,7 +3561,7 @@ image-product product:
           cargo build --bin bsh --release --locked --manifest-path user/bins/bsh/Cargo.toml --target "$t" \
           --features berry-libc/x86-guest-input --features berry-sys/x86-guest-spawn --features x86-guest-exec \
           --features x86-guest-clock --features x86-guest-archive --features x86-guest-pipe \
-          --features x86-guest-ramfs --features x86-guest-env
+          --features x86-guest-ramfs --features x86-guest-env --features x86-guest-blk
       bsh_elf="$td/$t/release/bsh"
       test -f "$bsh_elf" || { echo "image-product: x86 bsh 缺席 $bsh_elf"; exit 1; }
       "$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-ramfs
@@ -3589,7 +3596,7 @@ image-product product:
           "wc=$td/$t/release/wc:$td/$t/release/wc.map" \
           "printenv=$td/$t/release/printenv:$td/$t/release/printenv.map"
       (cd arch/x86_64 && CARGO_TARGET_DIR="$td" BERRY_X86_BSH_ELF="$bsh_elf" BERRY_X86_BSH_MAP="$td/bsh.map" \
-          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env)
+          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk)
       kernel="$td/x86_64-unknown-none/release/berry-x86"
       test -f "$kernel" || { echo "image-product: x86 内核缺席 $kernel"; exit 1; }
       CARGO_TARGET_DIR="$td" cargo build --locked --release --manifest-path bootloader/berrydump/Cargo.toml \

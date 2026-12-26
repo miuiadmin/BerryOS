@@ -83,6 +83,32 @@ mod x86_guest {
         ".popsection",
         options(att_syntax),
     );
+    #[cfg(feature = "x86-guest-blk")]
+    core::arch::global_asm!(
+        ".pushsection .text.berry_x86_blk_info,\"ax\",@progbits",
+        ".globl __berry_x86_blk_info",
+        ".hidden __berry_x86_blk_info",
+        ".type __berry_x86_blk_info,@function",
+        "__berry_x86_blk_info:",
+        "    movq %rcx, %r10",
+        "    movl $0x21520062, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_blk_info, .-__berry_x86_blk_info",
+        ".popsection",
+        ".pushsection .text.berry_x86_blk_rw,\"ax\",@progbits",
+        ".globl __berry_x86_blk_rw",
+        ".hidden __berry_x86_blk_rw",
+        ".type __berry_x86_blk_rw,@function",
+        "__berry_x86_blk_rw:",
+        "    movq %rcx, %r10",
+        "    movl $0x21520063, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_blk_rw, .-__berry_x86_blk_rw",
+        ".popsection",
+        options(att_syntax),
+    );
     #[cfg(feature = "x86-guest-env")]
     core::arch::global_asm!(
         ".pushsection .text.berry_x86_env_load,\"ax\",@progbits",
@@ -292,6 +318,13 @@ mod x86_guest {
         pub(super) fn __berry_x86_clock_date(clk: usize, out: *mut u64) -> i32;
         #[cfg(feature = "x86-guest-env")]
         pub(super) fn __berry_x86_env_load(blob: *const u8, len: usize) -> i32;
+        #[cfg(feature = "x86-guest-blk")]
+        pub(super) fn __berry_x86_blk_info(out: *mut u64) -> i32;
+        #[cfg(feature = "x86-guest-blk")]
+        // Stub ABI shared by every berry x86 syscall: the kernel's `arg` is rdi,
+        // the tail it sees is [rsi, rdx, r10, r8] (the 11-byte stub copies rcx
+        // to r10 so a 4th argument can ride in rcx). So: buf → rdi, lba → rsi, op → rdx.
+        pub(super) fn __berry_x86_blk_rw(buf: *mut u8, lba: u64, op: usize) -> i32;
         #[cfg(feature = "x86-guest-ramfs")]
         pub(super) fn __berry_x86_ramfs_list(buf: *mut u8, cap: usize) -> isize;
         #[cfg(feature = "x86-guest-ramfs")]
@@ -357,6 +390,21 @@ pub fn x86_clock_date(out: &mut u64) -> i32 {
     // SAFETY: same shape as x86_guest_clock_read — clk 0, the kernel writes one
     // u64 into the validated parent page.
     unsafe { x86_guest::__berry_x86_clock_date(0, out) }
+}
+
+/// virtio-blk data disk capacity in 512-byte sectors (0 on success).
+#[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_blk_info(out: &mut u64) -> i32 {
+    // SAFETY: the kernel writes one u64 into the validated parent page.
+    unsafe { x86_guest::__berry_x86_blk_info(out) }
+}
+
+/// Read (`op == 0`) or write (`op == 1`) one 512-byte sector at `lba` from/into
+/// `buf` (a parent-window page); 0 on success, a negative errno otherwise.
+#[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_blk_rw(lba: u64, buf: &mut [u8; 512], op: usize) -> i32 {
+    // SAFETY: the kernel validates the whole sector range before any DMA.
+    unsafe { x86_guest::__berry_x86_blk_rw(buf.as_mut_ptr(), lba, op) }
 }
 
 /// Preload the next spawn's environment (`K=V\0…`, ≤ 192 B): the child's libc
