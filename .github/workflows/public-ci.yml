@@ -120,10 +120,11 @@ jobs:
       # 4152‰ 触发 kernel panic，PR415 ARM64 红）；后降 2 路并限
       # CARGO_BUILD_JOBS=2。实测并行批的尾部是 smoke-signed-app 全矩阵单腿
       # ~15min（PR403 扩到 20 靴；其余 10 腿 7.4min 即完，PR418 批 19.4min）。
-      # 现把全矩阵按 --shard 1/3..3/3 拆三片并行（每片 ~5min），并行度回到
-      # 3 路但每路 ≤2 rustc（≤6 rustc + 3 QEMU，远低于此前 3 路默认 12 rustc）。
+      # 现把全矩阵按 --shard 1/3..3/3 拆三片并行（每片 ~5min），2 路调度下
+      # 总工作量/2 且消除 15min 单腿尾（PR419 试过 3 路：9 线程争用让
+      # tree-layout 靴超时，故保持 2 路 + CARGO_BUILD_JOBS=2）。
       # 任一路红：xargs 非零退出 + 失败日志回放。
-      - name: ARM64 独立冒烟并行批（3 路 QEMU TCG）
+      - name: ARM64 独立冒烟并行批（2 路 QEMU TCG）
         run: |
           set -uo pipefail
           export CARGO_BUILD_JOBS=2
@@ -160,7 +161,7 @@ jobs:
             return "$rc"
           }
           export -f run_one
-          xargs -d '\n' -P 3 -n 1 bash -c 'run_one "$0"' < /tmp/arm64-smoke-jobs.txt
+          xargs -d '\n' -P 2 -n 1 bash -c 'run_one "$0"' < /tmp/arm64-smoke-jobs.txt
 
       - name: Host contract for non-privileged payload admission order
         # APPQUIET 是非特权目标：dev 允许 sig bad 后继续，product-locked
