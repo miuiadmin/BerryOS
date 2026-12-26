@@ -54,11 +54,7 @@ BERRY_LIBC_LIFECYCLE = ROOT / "user/berry-libc/src/lifecycle.rs"
 SPEC = "user/berry-sdk/README.md"
 
 PREFIX = "berry_sdk::"
-<<<<<<< HEAD
-MODULES = {"app", "gui", "metrics", "reload", "storage", "window"}  # reload = APP_RELOAD typed-tree 会话（方向 6.1）
-=======
-MODULES = {"app", "gui", "metrics", "storage", "window", "time"}
->>>>>>> origin/next/api1-second-stable-batch
+MODULES = {"app", "gui", "metrics", "reload", "storage", "time", "window"}  # reload = APP_RELOAD typed-tree 会话（方向 6.1）；time = 无头时间门面（方向 7.4）
 LIFECYCLE_MODULE = "lifecycle"
 LIFECYCLE_CFG = 'target_env = "musl"'
 SINCE = "api1"
