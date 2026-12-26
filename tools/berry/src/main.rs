@@ -67,6 +67,9 @@ enum Cmd {
     Events(EventsCmd),
     /// Run the deterministic host-side BUI development-loop transaction.
     DevLoop(DevLoopCmd),
+    /// Run or verify a declarative test (never selects a device implicitly).
+    #[command(subcommand)]
+    Test(TestCmd),
     /// Show session state/profile/memory/QEMU pid.
     Stats(StatsCmd),
     /// Inspect session metadata, ready markers, events, wakeups, and serial tail.
@@ -881,6 +884,20 @@ struct InputCmd {
     action: InputActionCmd,
 }
 
+#[derive(Subcommand, Debug)]
+enum TestCmd {
+    /// Run a berry.test-plan.v1 YAML file or verify a saved JSON receipt offline.
+    Plan {
+        #[arg(required_unless_present = "verify", requires = "console")]
+        file: Option<PathBuf>,
+        /// Explicit test run directory (serial.sock, serial.log; GUI also needs RFB/QMP).
+        #[arg(long, requires = "file")]
+        console: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["file", "console"])]
+        verify: Option<PathBuf>,
+    },
+}
+
 #[derive(Parser, Debug)]
 struct DevLoopCmd {
     /// Source directory snapshot; each `*.toml` edit becomes one iteration.
@@ -957,6 +974,7 @@ fn main() {
     }
     let cli = Cli::parse();
     let json = cli.json;
+    let plan = matches!(cli.cmd, Some(Cmd::Test(_)));
     let verbose = cli.verbose;
     let code = match dispatch(cli) {
         Ok(()) => 0,
@@ -964,7 +982,8 @@ fn main() {
             if verbose && !json {
                 eprintln!("debug: {e:?}");
             }
-            e.print(json);
+            // A failed test already wrote its single machine-readable receipt.
+            e.print(json && !(plan && e.code == 8));
             e.code
         }
     };
@@ -1017,6 +1036,9 @@ fn dispatch(cli: Cli) -> Result<()> {
             commands::events(c.run.as_deref(), c.tail, c.follow, c.filter.as_deref(), cli.json)
         }
         Some(Cmd::DevLoop(c)) => dev_loop::command(c.iterations, c.self_test, c.output.as_deref(), c.source.as_deref()),
+        Some(Cmd::Test(TestCmd::Plan { file, console, verify })) => {
+            berry::test_plan::command(file.as_deref(), console.as_deref(), verify.as_deref())
+        }
         Some(Cmd::Stats(c)) => commands::stats(c.run.as_deref(), cli.json),
         Some(Cmd::Inspect(c)) => {
             commands::inspect(c.run.as_deref(), c.tail, c.filter.as_deref(), cli.json)

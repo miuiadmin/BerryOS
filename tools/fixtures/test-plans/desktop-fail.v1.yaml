@@ -1,0 +1,14 @@
+schema: berry.test-plan.v1
+id: desktop-fail
+steps:
+  - id: wrong-architecture
+    kind: shell
+    target: uname
+    assert: {matches: '^BerryOS x86_64 ', exit_code: 0}
+    timeout_ms: 15000
+  - id: must-not-run
+    kind: shell
+    target: echo
+    args: [UNREACHABLE]
+    assert: {contains: UNREACHABLE}
+    timeout_ms: 5000

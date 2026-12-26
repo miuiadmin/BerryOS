@@ -357,6 +357,22 @@ JSON 精确字段：`schema="berry.bringup-record.v1"`、上述六个身份字�
 
 该回执是 host 缓冲/门控事务证据，`app_reload_wire=NOT_IMPLEMENTED`、`guest_confirmed=false`、`spawn_or_window=NOT_PROVEN`；不宣称已接入 svcmgr、真实 guest 进程重载或新呈现帧。
 
+### 声明式测试计划（5.5）
+
+`berry test plan <file> --console <run-dir>` 读取 [berry.test-plan.v1 YAML](../docs/AI工程面设计-v1.0.md) 并向 stdout 写一份 JSON。`run-dir` 是显式 Unix 会话目录：`serial.sock` / `serial.log` 为 QEMU duplex chardev，窗口步骤另需 `meta.json`（`display_mode`）、`qmp.sock` 和 `vnc.port` 或 `vnc.sock`。只在一次性测试靴运行；默认 bsh 不含测试探针。示例与验收：
+
+```sh
+export CARGO_TARGET_DIR=cargo-target
+python3 -B tools/test-test-plan.py --self-test
+just build build-boot build-user-server-headless
+CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" cargo build --locked --release \
+  --target "$(rustc --print host-tuple)" --manifest-path tools/mkimage/Cargo.toml
+python3 -B tools/smoke-test-plan.py --output out/logs/test-plan
+"cargo-target/$(rustc --print host-tuple)/debug/berry" test plan --verify out/logs/test-plan/desktop-smoke.json
+```
+
+smoke 复用 `server-with-desktop` 投影，仅在临时副本替换测试 bsh、追加 `etc/test-plan` 和 APPDEMO.bap，另造 `GUI8.SMK` FAT12 数据盘。`desktop-smoke.v1.yaml` 依次核对 P0、首页、语义目标与新点击及窗口回执、独立 QMP 像素变化及稳态、`uname` 和 `uptime`；`desktop-fail.v1.yaml` 故意期望 x86_64，在 `wrong-architecture` 停止。`--verify` 不需要原会话：PASS 退 0、真实 FAIL 退 8、缺件或损坏退非零。证据限该次虚拟机软件显示输出；不代表真机、GPU 或生产授权。
+
 ### x86 dev-loop E2E（6.4）
 
 `tools/berry dev-loop --self-test` 运行 host 侧 ARQ/AAK golden 与拒绝矩阵；`tools/berry dev-loop --source DIR` 可把目录中的 `*.toml` 编辑快照映射为显式迭代；`tools/test-dev-loop.py --self-test` 另验坏 BUI 不发送、陈旧代拒绝、ACK 缺失保旧树并停环、语义漂移变红及生产形无 debug gift/marker。真靴命令为：

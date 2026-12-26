@@ -29,6 +29,7 @@ pub mod semantic_tree;
 pub mod symbolize;
 pub mod syscall_trace;
 pub mod trace_export;
+pub mod test_plan;
 pub mod tls;
 pub mod vnc_cfg;
 pub mod web;

@@ -37,7 +37,7 @@ use berry_ui::sem::{
 
 const MARK: &str = "launcher: SEMTREE";
 
-fn hex_to_record(payload: &str, index: usize) -> Result<[u8; A11Y_REGION_LEN]> {
+pub(crate) fn hex_to_record(payload: &str, index: usize) -> Result<[u8; A11Y_REGION_LEN]> {
     let mut record = [0u8; A11Y_REGION_LEN];
     if payload.len() != 2 * A11Y_REGION_LEN {
         return Err(BerryError::protocol(format!(
