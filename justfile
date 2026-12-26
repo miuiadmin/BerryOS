@@ -3674,6 +3674,8 @@ image-product product:
           --features x86-guest-trace
       bsh_elf="$td/$t/release/bsh"
       test -f "$bsh_elf" || { echo "image-product: x86 bsh 缺席 $bsh_elf"; exit 1; }
+      "$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-ramfs
+      # 方向 5.6：trace 请求桩为独立审计集，与 ramfs 桩并跑（不是替代）。
       "$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-trace
       # 首批真实外部命令（user/bins/xcoreutils：true/false/sysinfo）：各链互异镜像
       # 基址 8+8i MiB（6MiB 窗 + 2MiB 守卫）。内核 bsh-exec 不烘焙任何子 ELF 元数据
