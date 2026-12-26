@@ -177,8 +177,8 @@ esac
         self.assertIn('--guest-ramfs', x86_pack)
         # Archive view: bsh links the archive stubs, the kernel records every
         # archive entry at boot and serves LIST/READ, the audit pins ten stubs.
-        self.assertIn("--features x86-guest-clock --features x86-guest-archive --features x86-guest-pipe \\\n          --features x86-guest-ramfs --features x86-guest-env", x86_pack)
-        self.assertIn("--features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env", x86_pack)
+        self.assertIn("--features x86-guest-clock --features x86-guest-archive --features x86-guest-pipe \\\n          --features x86-guest-ramfs --features x86-guest-env --features x86-guest-blk", x86_pack)
+        self.assertIn("--features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk", x86_pack)
         self.assertIn('--guest-ramfs', x86_pack)
         self.assertNotIn("--guest-clock'", x86_pack)
         self.assertIn('python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest"', x86_pack)

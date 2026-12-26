@@ -40,6 +40,8 @@ mod efi_keyboard;
 mod bsh_start;
 #[cfg(feature = "bsh-stdio")]
 mod bsh_channel;
+#[cfg(feature = "bsh-blk")]
+mod bsh_blk;
 #[cfg(feature = "bsh-input")]
 mod bsh_uart;
 #[cfg(not(feature = "mini-shell"))]
@@ -333,6 +335,64 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
 }
 
 /// Take ownership of translation and descriptor tables in the EFI probe only.
+/// Identity-mapped 2 MiB pages for MMIO windows above the 1 GiB early map
+/// (firmware-placed PCI BARs such as q35's 64-bit virtio-blk BAR at 12 TiB).
+/// Small static pools of paging-structure tables replace an allocator: the
+/// needed pdpt/pd levels are wired into the live tree on first use, the page
+/// entry is written supervisor + NX, and CR3 is reloaded so no paging-structure
+/// cache keeps the earlier "not present" state.
+#[repr(C, align(4096))]
+struct MmioTable([u64; 512]);
+static mut MMIO_PDPT: [MmioTable; 2] = [MmioTable([0; 512]), MmioTable([0; 512])];
+static mut MMIO_PD: [MmioTable; 4] =
+    [MmioTable([0; 512]), MmioTable([0; 512]), MmioTable([0; 512]), MmioTable([0; 512])];
+static MMIO_PDPT_CLAIMED: [core::sync::atomic::AtomicU8; 2] =
+    [core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0)];
+static MMIO_PD_CLAIMED: [core::sync::atomic::AtomicU8; 4] = [
+    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
+];
+
+pub(crate) unsafe fn map_mmio_2m(phys: u64) -> bool {
+    use core::sync::atomic::Ordering::{AcqRel, Acquire};
+    const NX: u64 = 1 << 63;
+    if phys < 0x4000_0000 {
+        return true; // already inside the identity map
+    }
+    let page = phys & !0x1f_ffff;
+    let (l4_i, l3_i, l2_i) = ((phys >> 39) as usize, (phys >> 30 & 0x1ff) as usize, (phys >> 21 & 0x1ff) as usize);
+    // Wire a child table into `slot` of `parent` when that entry is empty; the
+    // table comes from `pool` (claimed through `claims`) and is zeroed first.
+    unsafe fn wire(parent: *mut u64, slot: usize, pool: *mut u64, claims: &[core::sync::atomic::AtomicU8]) -> Option<u64> {
+        let mut entry = unsafe { parent.add(slot).read_volatile() };
+        if entry & 1 != 0 {
+            return Some(entry);
+        }
+        let free = (0..claims.len()).find(|&i| claims[i].compare_exchange(0, 1, AcqRel, Acquire).is_ok())?;
+        let table = unsafe { pool.add(free * 512) };
+        unsafe { core::ptr::write_bytes(table, 0, 512) };
+        entry = table as u64 | 3;
+        unsafe { parent.add(slot).write_volatile(entry) };
+        Some(entry)
+    }
+    unsafe {
+        let leaf = page | 0x83 | if rdmsr(MSR_EFER) & (1 << 11) != 0 { NX } else { 0 };
+        let l4 = core::ptr::addr_of_mut!(pml4).cast::<u64>();
+        let Some(l4e) = wire(l4, l4_i, core::ptr::addr_of_mut!(MMIO_PDPT).cast::<u64>(), &MMIO_PDPT_CLAIMED) else {
+            return false;
+        };
+        let l3 = (l4e & !0xfff) as *mut u64;
+        let Some(l3e) = wire(l3, l3_i, core::ptr::addr_of_mut!(MMIO_PD).cast::<u64>(), &MMIO_PD_CLAIMED) else {
+            return false;
+        };
+        ((l3e & !0xfff) as *mut u64).add(l2_i).write_volatile(leaf);
+        let cr3: u64;
+        asm!("mov %cr3, {r}", r = out(reg) cr3, options(nostack, att_syntax));
+        asm!("mov {r}, %cr3", r = in(reg) cr3, options(nostack, att_syntax));
+    }
+    true
+}
+
 /// The existing early map covers [0, 1 GiB); no allocator or IRQ is enabled.
 unsafe fn efi_own_cpu_tables(window: Option<efi_window::Window>) -> bool {
     extern "C" {
@@ -1466,6 +1526,10 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shel
         }
         #[cfg(feature = "bsh-env")]
         if let Some(reply) = unsafe { bsh_start::env_load(nr, arg as usize, rip, tail.read()) } {
+            return Dispatch::reply(reply as i64 as u64);
+        }
+        #[cfg(feature = "bsh-blk")]
+        if let Some(reply) = unsafe { bsh_start::blk(nr, arg as usize, rip, tail.read()) } {
             return Dispatch::reply(reply as i64 as u64);
         }
         #[cfg(feature = "bsh-exec")]

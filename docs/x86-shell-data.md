@@ -13,6 +13,9 @@ cat /data/note
 Expected contents: `hello` and `SECOND LINE` on separate lines. `rm /data/note` deletes it. `>` replaces, `>>` appends. Only the two external utilities `echo` and `upper` implement redirection. There is no quoting or escaping syntax. If a command fails, its captured output is discarded; `status` immediately after the command shows the exit value. A failed redirect returns 125. A file is limited to 448 printable ASCII bytes including newlines; at most eight files. Use a flat `/data/NAME` where `NAME` is 1–24 ASCII letters, digits, `_`, `-` or `.`, with no leading dot. The command line limit is 128 bytes.
 
 - `/data: RAM only`: data disappears when the VM stops. This includes the usual q35/SATA configuration.
+  The x86-headless product has one exception at the raw-sector level only: a second disk attached as
+  `virtio-blk-pci` answers `blkinfo`/`blkrd <lba>`/`blkwr <lba> <text>` (one 512-byte sector per call, no
+  filesystem, so nothing under `/data` sees it).
 - `/data: persistent`: optional local volume attached. Use the **same** data file next boot. Do not attach a data volume to multiple guests simultaneously.
 - `/data: I/O error`: writes disabled. Preserve the data file before diagnosing. Do not recreate it over your data.
 
