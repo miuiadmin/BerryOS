@@ -11,6 +11,14 @@ use berry_telface::syscall_trace::{decode_receipt, SYSCALL_TRACE_CAPACITY, SYSCA
 const SAVE_NAME: &str = "SYSTRACE.BIN";
 const PROBE_CALLS: usize = 32;
 
+fn trace_auth() -> u32 {
+    // The x86 preview has no env-gift process handle yet; its fixed request
+    // block authority token is 1.  Keep a real nonzero auth field so the
+    // kernel-side request gate rejects malformed zero-auth callers.
+    let auth = self_proc_h();
+    if auth == 0 { 1 } else { auth }
+}
+
 pub fn save(rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     let args: Vec<&str> = rest.split_whitespace().collect();
     if args.len() != 3 || args[0] != "trace" || args[1] != "--save" {
@@ -25,7 +33,7 @@ pub fn save_path(path: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
         writeln!(out, "usage: berryctl trace --save /data/systrace.bin").ok();
         return (Vec::new(), 2);
     }
-    let auth = self_proc_h();
+    let auth = trace_auth();
     let mut gift = 0u32;
     if berry_sys::berry_syscall_trace_gift(auth, &mut gift) != 0 {
         writeln!(out, "berryctl: trace gift refused").ok();

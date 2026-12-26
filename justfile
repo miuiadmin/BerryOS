@@ -3881,8 +3881,28 @@ smoke-x86-headless-product ovmf_code ovmf_vars data_disk="out/x86-headless-data.
         "$td/x86_64-unknown-linux-musl/release/sysinfo.map" \
         "$td/x86_64-unknown-linux-musl/release/seq.map" \
         "$td/x86_64-unknown-linux-musl/release/wc.map" \
-        "$td/x86_64-unknown-linux-musl/release/printenv.map" \
-        --data-disk {{quote(data_disk)}}
+         "$td/x86_64-unknown-linux-musl/release/printenv.map" \
+         --data-disk {{quote(data_disk)}}
+
+smoke-trace-sink ovmf_code ovmf_vars data_disk="out/x86-headless-data.img":
+    # Real OVMF trace sink leg: smoke-trace-sink.py reuses smoke-bsh-input's
+    # QMP halt/keyboard driver, sets BERRY_TRACE_SINK_GATE=1 only for the
+    # debug leg, and runs a no-gift production leg in the same invocation.
+    # The host berry exporter consumes the exact FAT16 SYSTRACE.BIN receipt.
+    # Prerequisite: just image-product x86-headless.
+    #!/bin/sh
+    set -e
+    td="$PWD/cargo-target/x86-headless"
+    image="out/products/x86-headless/berryos-x86-headless.img"
+    test -f "$image" || { echo "smoke-trace-sink: 先 just image-product x86-headless"; exit 1; }
+    host=$({ command -v "$HOME/.cargo/bin/rustc" >/dev/null 2>&1 && "$HOME/.cargo/bin/rustc" -vV || rustc -vV; } | sed -n 's/^host: //p')
+    CARGO_TARGET_DIR="$PWD/tools/berry/cargo-target" cargo build --release --locked --offline \
+        --manifest-path tools/berry/Cargo.toml --target "$host"
+    python3 tools/smoke-trace-sink.py \
+        --disk {{quote(data_disk)}} --image "$image" --code {{quote(ovmf_code)}} \
+        --vars {{quote(ovmf_vars)}} --bsh-map "$td/bsh.map" \
+        --berry "$PWD/tools/berry/cargo-target/$host/release/berry" \
+        --output out/logs/trace-sink
 
 # 宿主设备壳（ADR #62）：tools/berry = host-only 独立 workspace。根 .cargo/config.toml
 # 把 build.target 锁成 aarch64-unknown-none，故必须显式 --target <host>；裸 cargo build
