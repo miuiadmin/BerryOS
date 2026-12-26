@@ -2346,6 +2346,9 @@ test-host: check-contributor-links
     # 小写 t/N 调试段不计定义 + 定义覆盖净面 + elf 两段形收/三段不收 +
     # 全链合成归档向量手算对拍 + exit-code 契约——19 面。
     python3 tools/shim_audit.py --selftest
+    # 两架构移植靶表：生成物逐字节比对 + 隔离变异矩阵（含 ELF/nm 失败路径）。
+    python3 -B tools/libc_surface.py --check
+    python3 -B tools/libc_surface.py --selftest
     # W1-Q4 六续（a-3 U4 纪律同款）：gen_abi 门禁自检——ABI 单源生成器
     # （abi.toml → 五面产物）此前只有 --check 漂移守卫（两侧同源时生成器
     # 逻辑改坏仍绿）：求值器四语法族+注入拒面/C 宏映射（非规范拼写归一
