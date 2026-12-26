@@ -940,6 +940,10 @@ test-host: check-contributor-links
     # 方向 10.2：bounded private sandbox lease admission/release compensation
     # model is host-only here; the ARM64 baseline leg is tools/smoke-sandbox-lease.py.
     python3 -B tools/smoke-sandbox-lease.py --self-test
+    # 方向 10.4：UserDebug-only runtime-isolation gift contract; QEMU leg is
+    # explicit (`smoke-runtime-isolation.py --output ...`) and never implicit in
+    # host tests.
+    python3 -B tools/smoke-runtime-isolation.py --self-test
     cargo nextest run --manifest-path tools/mkapp/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/gensourceindex/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/berryassemble/Cargo.toml --target {{host}}

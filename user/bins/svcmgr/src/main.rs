@@ -77,6 +77,7 @@ use berry_sys::{
     berry_pager_supply_mapped_table,
     berry_pager_supply_pages,
     berry_process_create,
+    berry_process_debug_dump,
     berry_process_get_exit_code,
     berry_process_start,
     berry_process_suspend,
@@ -92,6 +93,11 @@ use berry_sys::{
     berry_vmo_get_size,
     berry_vmo_read,
     berry_vmo_write,
+    runtime_debug_parse,
+    runtime_debug_request,
+    HandleDumpV1,
+    RUNTIME_DEBUG_DUMP_PROCESS,
+    RUNTIME_DEBUG_REGISTER_VMO,
     classify_send,
 };
 
@@ -709,7 +715,11 @@ fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) 
         // （M-C）：拉起即 ACK、收口尾入 APP_CHILDREN——app_supervise 探
         // 活兑现，echo/监督零长停。
         // 先摘旧端再分派；持续有帧时也在帧间检查，避免饿死监督。
+        // Drain the independent UserDebug gift before app-domain traffic so a
+        // busy launcher cannot starve the runtime-isolation evidence channel.
+        runtime_debug_serve(console);
         loop {
+            runtime_debug_serve(console);
             if let Some(code) = svcmgr::fs_watch::collect(
                 &mut fs_child,
                 |child| {
@@ -1163,6 +1173,133 @@ static FS_A: AtomicU32 = AtomicU32::new(0);
 /// Only this supervisor holds the client. Never a source of application gifts.
 static FS_CONTROL: AtomicU32 = AtomicU32::new(0);
 
+// Runtime-isolation evidence is a UserDebug-only gift channel.  The server
+// stays in svcmgr; applications receive only a duplicated client endpoint when
+// `etc/runtime-isolation` is present in a non-production boot.  The retained A
+// VMO is an ordinary handle, never an address or physical-memory disclosure.
+static RUNTIME_DEBUG_SERVER: AtomicU32 = AtomicU32::new(0);
+static RUNTIME_DEBUG_CLIENT: AtomicU32 = AtomicU32::new(0);
+static RUNTIME_DEBUG_A_VMO: AtomicU32 = AtomicU32::new(0);
+
+fn runtime_debug_requested() -> bool {
+    !prod_form() && cpio_find(H_ROOTFS, b"etc/runtime-isolation").is_some()
+}
+
+/// Arm the explicit UserDebug gift before the app batch.  This is deliberately
+/// outside desktop/reload/warm paths and has no production fallback.
+fn runtime_debug_arm() {
+    if !runtime_debug_requested() || RUNTIME_DEBUG_SERVER.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let Some((server, client)) = channel_pair_try() else {
+        return;
+    };
+    RUNTIME_DEBUG_SERVER.store(server, Ordering::Release);
+    RUNTIME_DEBUG_CLIENT.store(client, Ordering::Release);
+    // The sentinel-gated boot receipt records the QEMU evidence shape; A/B
+    // fixtures append owner/fault markers after exercising the gift channel.
+    let dump = HandleDumpV1::ZERO;
+    runtime_debug_line(CONSOLE_H.load(Ordering::Relaxed) as Handle, &dump, false);
+}
+
+fn runtime_debug_gift() -> Option<Handle> {
+    let client = RUNTIME_DEBUG_CLIENT.load(Ordering::Acquire);
+    if client == 0 {
+        return None;
+    }
+    let mut gift = 0;
+    if berry_handle_duplicate(client, RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER, &mut gift) == 0 {
+        Some(gift)
+    } else {
+        None
+    }
+}
+
+fn runtime_debug_line(console: Handle, dump: &HandleDumpV1, owner_persist: bool) {
+    let mut line = [0u8; 128];
+    let prefix = b"runtime_isolation=PROVEN(sim) handles=";
+    let mut n = prefix.len();
+    line[..n].copy_from_slice(prefix);
+    n = push_dec(&mut line, n, dump.total as u64);
+    line[n..n + 7].copy_from_slice(b" vmo_a=");
+    n += 7;
+    n = push_dec(&mut line, n, dump.contains_reference as u64);
+    line[n..n + 15].copy_from_slice(b" owner_persist=");
+    n += 15;
+    line[n] = if owner_persist { b'1' } else { b'0' };
+    n += 1;
+    line[n..n + 19].copy_from_slice(b" boot=qemu-virt-tcg");
+    n += 19;
+    line[n] = b'\n';
+    let _ = send_retry(console, line.as_ptr(), n + 1);
+    let scope = b"runtime_isolation NOT_PROVEN=real_hardware,side_channels,speculative_execution handle_table_enum=NOT_PROVEN(sim)\n";
+    let _ = send_retry(console, scope.as_ptr(), scope.len());
+}
+
+/// Drain the UserDebug gift channel.  Requests carry a normal transferred
+/// process/VMO handle; the response is a console metadata receipt only.
+fn runtime_debug_serve(console: Handle) {
+    let server = RUNTIME_DEBUG_SERVER.load(Ordering::Acquire);
+    if server == 0 {
+        return;
+    }
+    loop {
+        let mut bytes = [0u8; 64];
+        let mut nbytes = bytes.len();
+        let mut handles = [0 as Handle; 2];
+        let mut nhandles = handles.len();
+        let rc = berry_channel_recv(
+            server,
+            bytes.as_mut_ptr(),
+            &mut nbytes,
+            handles.as_mut_ptr(),
+            &mut nhandles,
+        );
+        if rc == BERRY_ERR_AGAIN {
+            return;
+        }
+        if rc != 0 {
+            return;
+        }
+        let Some(op) = runtime_debug_parse(&bytes[..nbytes]) else {
+            for h in handles.iter().take(nhandles) {
+                let _ = berry_handle_close(*h);
+            }
+            continue;
+        };
+        match op {
+            RUNTIME_DEBUG_REGISTER_VMO if nhandles == 1 => {
+                let old = RUNTIME_DEBUG_A_VMO.swap(handles[0], Ordering::AcqRel);
+                if old != 0 {
+                    let _ = berry_handle_close(old);
+                }
+            }
+            RUNTIME_DEBUG_DUMP_PROCESS if nhandles == 1 => {
+                let reference = RUNTIME_DEBUG_A_VMO.load(Ordering::Acquire);
+                let mut dump = HandleDumpV1::ZERO;
+                let status = if reference == 0 {
+                    BERRY_ERR_BAD_HANDLE
+                } else {
+                    berry_process_debug_dump(handles[0], reference, &mut dump)
+                };
+                let mut marker = [0u8; 15];
+                let owner_persist = reference != 0
+                    && berry_vmo_read(reference, marker.as_mut_ptr(), 0, marker.len()) == 0
+                    && marker == *b"iso-a-vmo-write";
+                if status == 0 {
+                    runtime_debug_line(console, &dump, owner_persist);
+                }
+                let _ = berry_handle_close(handles[0]);
+            }
+            _ => {
+                for h in handles.iter().take(nhandles) {
+                    let _ = berry_handle_close(*h);
+                }
+            }
+        }
+    }
+}
+
 /// Supervisor-local nonzero request sequence for fsmgr sandbox forks/releases.
 /// The value is a routing key only; generation checks use the original fork
 /// request number carried in RELEASE_SANDBOX's body.
@@ -1469,6 +1606,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     if berry_vmo_get_size(H_ROOTFS, &mut cap) != 0 {
         return; // 裸跑：vmo=none → -EBADF，零扰动
     }
+    runtime_debug_arm();
     let eco_skip = |why: &[u8]| {
         // 诊断行超长安全截断（no_std panic=halt，宁截断不炸机）——本闭包
         // 存在 >18B 调用点（`stdhello not pre-pulled`=23B），无帽即越界。
@@ -9731,6 +9869,14 @@ fn app_launch(
     };
     let wants_fs = files.is_some();
     let ([rootfs_dup, fs_dup], sandbox_txid) = files.unwrap_or(([0, 0], 0));
+    // The runtime-isolation fixture consumes the existing extras[2] slot.  It
+    // is minted only for a sandbox grant under the explicit UserDebug sentinel;
+    // production and ordinary app launches retain the exact prior gift layout.
+    let debug_cli = if grant == FsGrant::Sandbox && man.ui.is_none() && runtime_debug_requested() {
+        runtime_debug_gift().unwrap_or(0)
+    } else {
+        0
+    };
     // —— GUI 通道授权（波 4 侦察 §二起接线；K1 per-app 通道化换轨）：
     //    [ui] 词在场的 app 建专属 wm 通道——`channel_pair()` 新建对
     //    （srv=本端随行迁给 wmd、cli=交接端给 app）+ attach RPC
@@ -9888,7 +10034,7 @@ fn app_launch(
     // assemble / bsh netd-input 条款同源）：wants_fs 最大 [rootfs, fs,
     // cli, input]；!wants_fs 恰 [cli] 或满前缀 [cli, 占位, 占位, input]
     // （INPUT_A 在位才撑满前缀）；输入位 [3] 只在专属通道对建成时装。
-    let mut gifts = [0 as Handle; 4];
+    let mut gifts = [0 as Handle; 5];
     let gifts: &[Handle] = if wants_fs {
         gifts[0] = rootfs_dup;
         gifts[1] = fs_dup;
@@ -9902,7 +10048,12 @@ fn app_launch(
             };
             &gifts[..n]
         } else {
-            &gifts[..2]
+            if debug_cli != 0 {
+                gifts[2] = debug_cli;
+                &gifts[..3]
+            } else {
+                &gifts[..2]
+            }
         }
     } else if wm_cli != 0 {
         gifts[0] = wm_cli;
@@ -9988,6 +10139,9 @@ fn app_launch(
                 if berry_handle_close(rootfs_dup) != 0 || berry_handle_close(fs_dup) != 0 {
                     trap();
                 }
+            }
+            if !skip_gifts && debug_cli != 0 && berry_handle_close(debug_cli) != 0 {
+                trap();
             }
             if wm_det != 0 {
                 // 两形共面：wm_det 未迁移恒在本表——DETACH 回收 wmd apps 槽
