@@ -326,11 +326,21 @@ fn appdemo_reload_debug_hook() {
     // The compile-time feature is the explicit APPDEMO debug gift.  The
     // runtime route still requires the svcctl gift/ACK; this hook only builds
     // the typed request and therefore cannot alter a production tree by itself.
+    // APPDEMO stays a legacy (non-SDK) demo app: the request is encoded with the
+    // berry-guiproto wire codec (legacy-allowed dependency), never via berry-sdk.
     const BUI: &[u8] = b"BUI1\x01\0\x02\0\x01\0\0\x04\x02\0Hi";
-    let mut session = berry_sdk::AppReloadSession::new(b"APPDEMO").expect("APPDEMO id");
     let mut frame = [0u8; 256];
-    let _ = session.prepare(BUI, true, true, &mut frame).expect("debug BUI request");
-    println!("appdemo: APP_RELOAD debug gift staged");
+    let n = berry_guiproto::app_reload::encode_app_reload_request(
+        &mut frame,
+        &berry_guiproto::app_reload::AppReloadRequest {
+            request_id: 1,
+            expected_generation: 0,
+            app_id: b"APPDEMO",
+            payload: BUI,
+        },
+    )
+    .expect("debug ARQ1 frame");
+    println!("appdemo: APP_RELOAD debug gift staged ({} bytes)", n);
 }
 
 #[cfg(not(feature = "app-reload-debug"))]
