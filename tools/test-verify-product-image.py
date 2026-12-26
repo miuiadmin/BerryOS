@@ -69,7 +69,8 @@ class VerifyProductImageTest(unittest.TestCase):
         self.hello.write_bytes(b"stub-hello")
         self.kernel.write_bytes(b"stub-kernel")
         self.rootfs.write_bytes(build_archive([(b"bin/bsh", b"stub-bsh")]))
-        self.plan.write_text(json.dumps({"product": {"form": "watch"}, "platform": {"arch": "aarch64"},
+        product = tomllib.loads(self.plan_toml.read_text(encoding="utf-8"))["product"]
+        self.plan.write_text(json.dumps({"product": product, "platform": {"arch": "aarch64"},
                                          "storage": {"image_size_mib": 48}}))
         self.originals = {}
         self.build_product_image()
@@ -83,12 +84,10 @@ class VerifyProductImageTest(unittest.TestCase):
                               str(self.plan_toml), "--out-dir", str(emit)],
                              cwd=self.root, env=ENV, text=True, capture_output=True)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        initrd = self.rootfs
-        if (emit / "etc/boot-params.toml").is_file():
-            initrd = scratch / "initrd.cpio"
-            subprocess.run([sys.executable, "-B", "tools/cpio_filter.py", str(self.rootfs), str(initrd),
-                            "--add", f"etc/boot-params.toml={emit / 'etc/boot-params.toml'}"],
-                           cwd=self.root, env=ENV, check=True, capture_output=True)
+        initrd = scratch / "initrd.cpio"
+        subprocess.run([sys.executable, "-B", "tools/berry_assemble.py", "--inject-product",
+                        str(self.plan), str(emit), str(self.rootfs), str(initrd)],
+                       cwd=self.root, env=ENV, check=True, capture_output=True)
         return initrd
 
     def build_product_image(self):

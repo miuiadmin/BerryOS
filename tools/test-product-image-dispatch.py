@@ -135,9 +135,9 @@ esac
         # Product [platform.boot.params] must reach INITRD through the real
         # serializer and the single cpio encoder before mkimage consumes it.
         self.assertIn('--emit "products/$product/product.toml" --out-dir "$plan_dir/emit"', image_product)
-        self.assertIn('--add "etc/boot-params.toml=$plan_dir/emit/etc/boot-params.toml"', image_product)
+        self.assertIn('--inject-product "$plan_dir/resolved-plan.json"', image_product)
         emit_at = image_product.index("--emit ")
-        add_at = image_product.index("--add ")
+        add_at = image_product.index("--inject-product ")
         self.assertLess(emit_at, add_at, "params must be emitted before injection")
         self.assertLess(add_at, image_product.index("release/mkimage"), "params must be injected before mkimage")
         self.assertIn("*:phone|*:tablet)", image_product)
@@ -554,7 +554,7 @@ if os.environ.get("TAMPER_MANIFEST"):
         else:
             # Temporary registry copy: a non-default size/params proves the INITRD
             # bytes come from the product manifest; dropping the section proves
-            # empty params leave the rootfs untouched.
+            # empty params leave only the product stamp and contract.
             shutil.copytree(ROOT / "products", root / "products")
             plan = root / "products" / product / "product.toml"
             text = plan.read_text(encoding="utf-8")
@@ -661,6 +661,7 @@ if os.environ.get("TAMPER_MANIFEST"):
         # The real --emit serializer + real cpio_filter put the manifest params
         # into the INITRD actually handed to mkimage (schema=1, sorted keys, LF).
         entries = self._initrd_entries(root / "packed-initrd.cpio")
+        self.assertEqual(entries[b"etc/product-form"], result["product"]["form"].encode())
         self.assertEqual(entries[b"etc/boot-params.toml"],
                          b'schema = 1\nintent_default = "background"\nsched_slice_hz = 64\n')
         self.assertEqual(entries[b"bin/bsh"], b"stub-bsh", "injection must preserve the base archive")
@@ -695,6 +696,7 @@ if os.environ.get("TAMPER_MANIFEST"):
         # The temporary manifest copy (sched 100) is what landed in
         # the INITRD: params are read from the product, never hard-coded.
         entries = self._initrd_entries(root / "packed-initrd.cpio")
+        self.assertEqual(entries[b"etc/product-form"], result["product"]["form"].encode())
         self.assertEqual(entries[b"etc/boot-params.toml"],
                          b'schema = 1\nintent_default = "background"\nsched_slice_hz = 100\n')
         image = published / f"berryos-{product}.img"
@@ -704,16 +706,31 @@ if os.environ.get("TAMPER_MANIFEST"):
                          [f"berryos-{product}.img", f"{product}.manifest.txt", "resolved-plan.json"])
         self.assertFalse((published / "static-route.txt").exists(), "stale plan-only receipt must not survive")
 
-    def test_empty_params_leave_rootfs_untouched(self):
+    def test_empty_params_still_stamp_product(self):
         product = "qemu-virt-watch"
         root, run, published = self._publish_mbr_product(
             product, "build-user-watch", "rootfs-watch.cpio", drop_params=True)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         initrd_arg, _size = (root / "packed-args").read_text().split(" ")
-        self.assertEqual(initrd_arg, "rootfs-watch.cpio", initrd_arg)
-        self.assertNotIn(b"etc/boot-params.toml", self._initrd_entries(root / "packed-initrd.cpio"))
-        self.assertEqual((root / "packed-initrd.cpio").read_bytes(), (root / "fixture.cpio").read_bytes())
+        self.assertEqual(os.path.basename(initrd_arg), "initrd.cpio")
+        entries = self._initrd_entries(root / "packed-initrd.cpio")
+        self.assertEqual(entries.pop(b"etc/product-form"), b"watch")
+        self.assertIn(b"berryos-qemu-watch", entries.pop(b"etc/product-contract"))
+        self.assertEqual(entries, self._initrd_entries(root / "fixture.cpio"))
         self.assertTrue((published / f"berryos-{product}.img").is_file())
+
+    def test_changed_plan_form_refused_before_packing(self):
+        def swap_plan(root):
+            stub = root / "bin/just"
+            stub.write_text(stub.read_text().replace('cp fixture.cpio',
+                '''python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["product"]["form"]="desktop"; json.dump(d,open(p,"w"))' out/products/*/.plan.*/resolved-plan.json
+    cp fixture.cpio'''))
+        root, run, published = self._publish_mbr_product(
+            "qemu-virt-watch", "build-user-watch", "rootfs-watch.cpio", before_run=swap_plan)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("etc/product-form mismatch", run.stdout + run.stderr)
+        self.assertFalse((root / "packed-args").exists())
+        self.assertEqual(list(published.iterdir()), [])
 
     def test_registered_desktop_publishes_product_image_without_touching_global_disk(self):
         product = "qemu-virt-rich"
@@ -732,6 +749,7 @@ if os.environ.get("TAMPER_MANIFEST"):
         size = result["storage"]["image_size_mib"]
         initrd_arg, size_arg = (root / "packed-args").read_text().split(" ")
         self.assertEqual((os.path.basename(initrd_arg), size_arg), ("initrd.cpio", str(size)))
+        self.assertEqual(self._initrd_entries(root / "packed-initrd.cpio")[b"etc/product-form"], b"desktop")
         self.assertEqual(self._initrd_entries(root / "packed-initrd.cpio")[b"etc/boot-params.toml"],
                          b'schema = 1\nintent_default = "interactive"\nsched_slice_hz = 64\n')
         image = published / f"berryos-{product}.img"

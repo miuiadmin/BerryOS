@@ -1042,6 +1042,7 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         .and_then(|(_, buf)| bootparams::scan(&buf.params_src()));
     match rootfs {
         Some((src, buf)) => {
+            sysver::capture_form(&buf.params_src());
             let bytes = buf.len();
             // SAFETY: boot 单线程写入、此后只读；消费点随下一步「包只读
             // VMO 交 svcmgr」——不进任何并发路径。

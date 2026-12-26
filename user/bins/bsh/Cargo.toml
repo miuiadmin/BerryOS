@@ -41,6 +41,7 @@ x86-guest-env = ["berry-sys/x86-guest-env"]
 
 [dependencies]
 berry-sys = { path = "../../berry-sys" }
+berry-svcctl = { path = "../../berry-svcctl" }
 berry-exec = { path = "../../berry-exec" }
 berry-fsproto = { path = "../../berry-fsproto" }
 # C-4：Tab 补全纯函数面（token 切分/前缀匹配/列示 + UTF-8 行编辑纯函数
