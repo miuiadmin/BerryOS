@@ -12,6 +12,9 @@ vendor = "berryos"
 board = "qemu-virt"
 form = "watch"
 
+[product.desktop]
+layer_install = "none"
+
 [platform]
 arch = "aarch64"
 feature_level = "rich"

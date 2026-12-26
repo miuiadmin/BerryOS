@@ -16,6 +16,9 @@ board = "qcom-sdm660-r11s"
 form = "phone"
 desktop_env = true
 
+[product.desktop]
+layer_install = "none"
+
 [platform]
 arch = "aarch64"
 feature_level = "rich"
