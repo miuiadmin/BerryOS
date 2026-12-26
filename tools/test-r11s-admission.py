@@ -192,8 +192,9 @@ def face_r11s_stays_l1(h: Harness, td: Path) -> None:
                                     "tools/boards/release.lock.toml")
              for p in ROOT.glob(pattern)]
     h.ok("仓内没有 release.lock.toml（不伪造 R11s 锁）", stray == [], str(stray))
-    roadmap = (ROOT / "docs/路线图-v1.2.md").read_text(encoding="utf-8").splitlines()[43]
-    h.ok("路线图 :44 仍写 R11s 仅 L1", "R11s 仅 L1" in roadmap, roadmap[:80])
+    roadmap_lines = (ROOT / "docs/路线图-v1.2.md").read_text(encoding="utf-8").splitlines()
+    roadmap = next((l for l in roadmap_lines if l.startswith("| P1 → P2 · SDM660+ |")), "")
+    h.ok("路线图 SDM660+ 行仍写 R11s 仅 L1", "R11s 仅 L1" in roadmap, roadmap[:80])
     # 实产定稿门：无锁真机板计划只是 L1 声明。
     packed = td / "packed.manifest.txt"
     packed.write_text("item path=/KERNEL.ELF sha256=" + "b" * 64 + " size=000000123\n", encoding="ascii")
