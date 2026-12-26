@@ -158,6 +158,18 @@ BerryOS 内核与板级引导适配层统一支持以下三类标准入口，按
    - `usage`：明确用途说明（例如 `adreno-vulkan-hal`、`sdm660-adsp-fw`）。
 4. **声明依赖与缺席降级，永不成为全平台启动条件**：所有厂商兼容桥必须在 manifest 中通过 `[hw]` 与 `[slot]` 显式声明硬件匹配条件、固件依赖、所需能力及缺席降级策略（`on_missing_req = "degrade"` 或 `"skip"`）。**任何厂商桥接组件均绝不允许成为全平台、无头形态或基础系统启动的前置条件**；其缺席或运行期崩溃仅导致对应硬件槽位进入可控降级或代号 `DEAD` 重启路径，不得阻塞串口管理、存储、网络或基础桌面就绪。
 
+#### 3.2.1 `bridge.toml` 声明与宿主静态门
+
+桥 crate 仅置于 `soc/<soc>/vendor/` 或 `vendor-bridges/` 下，`Cargo.toml` 声明 `package.metadata.vendor_bridge = true`，同目录一份 `bridge.toml`（[合成示例](../tools/fixtures/vendor-bridge/display.toml)）。以下键除注明可选外均必填，未知键硬拒；字符串非空，列表显式给出且无重复。
+
+- 顶层：`schema = 1`、`id`（唯一，等于 Cargo 包名）、`vendor_component`（主厂商库的包内相对路径）、`boot_required = false`、布尔 `smmu_enforced`；可选 `d7_disclosure`、`release_lock`（仓根相对路径）。
+- `[hw]`：`soc`（与所在 SoC 目录一致）、非空 `match`（`dt:` / `pci:` / `acpi:` 匹配键）、`firmware`（依赖的固件路径，可空）、非空 `capabilities`、布尔 `dma_capable`（与 `dma` 能力一致）。
+- `[slot]`：仅一个 `id`（`drv-*`）与一个 `l1_wire`；`bcts_case_ids` 按当前平台冻结件核对同槽接口及正负例 ID。`requires` 列出服务依赖（可空），`on_missing_req` 只取 `degrade` / `skip`，`dead_policy` 只取 `degrade` / `restart-on-dead`。
+- `[cage]`：独占的 `process` 标识、`el = "EL0"`、`restricted = true`；`smmu_domain` 强制隔离时独立命名，否则为 `none`。DMA 未强制隔离时须有 `d7_disclosure = "ADR-82-D7: 原因"` **且有锁**，与 `[inputs.board].smmu_disclosure` 逐字相符；不豁免板表、BCTS 披露或 L4 隔离要求。
+- 每个闭源件一份 `[blob]`（多份用 `[[blob]]`）：`path` 为唯一包内相对路径，另含上列五字段（非零 64 位小写十六进制摘要、正整数字节数）。主库和所列固件均须覆盖。指定锁时先按 §5.2 验锁，再对拍 SoC、SMMU、同槽 `[[blobs]]` 和所依赖的 `[[firmware]]` 的路径与五字段。
+
+`tools/check-vendor-bridge.py` 机检上述声明和 `cargo metadata --offline` 依赖图，禁止 `kernel/`、`sched/`、`mm/`、`arch/` 或非桥 `user/` crate 直接或间接依赖桥。仅宿主静态检查；合成夹具不计入库存，不证明实际装载、运行时协议、进程或 DMA 隔离、降级或真机支持。
+
 ### 3.3 多子系统 PIL 固件装载模型
 
 高通骁龙 660 及后续芯片族依赖多协处理器协同工作，本标准规范 `modem`（MPSS）、`adsp`、`cdsp`、`venus`（视频引擎）与 `wlan` 等子系统的外设镜像装载（PIL）契约：

@@ -168,6 +168,15 @@ VMware/VirtualBox 仍为 `NOT_PROVEN`。
 
 部分启动失败回滚（切片 4.3，2026-12-26）：`for f in after-inputd before-launcher; do python3 -B tools/smoke-desktop-steady.py --accel tcg --vars "$(just --evaluate AAVMF_VARS)" --fault "$f" --output "out/d4-$f" || exit 1; done`（`berry.desktop-steady.v4`，G-D4-UNDO）。CPIO 临时注入只读一次性选择器 `etc/desktop-fault`（正文恰为故障点名）；svcmgr 只在非生产 steady 专用端点读入，第一次 start 事务在指定段让 wmd / launcher 的 spawn 真实失败（ELF 头前置检）一次即清——同靴重试不再命中。start/stop 由 `svcmgr::desktop_tx::StartTxn` 账本驱动：失败回到事务前的已停止态（实槽归零、模型 installed 保留——不是伪报卸载；uninstall 继续拒收），逆序撤销本代子进程（launcher 先在仍活的 wmd 上 DETACH，terminate/reap/ps_exit，通道源 swap-close；FRAME_SOURCE 与 cache 所有的 FONT_VMO 只借不关——launcher 失败不再关共享字库源），Fresh/Migrated 礼物分治，监督死亡帽零触碰。判序证据 = `eco: steady: tx gen=N stop|fault stage=<tag> mask=0xNN|undo <tag>|rc <name>|undone mask=0xNN|ok mask=0xNN`（仅诊断靴打印，普通稳态靴逐字不变）：历史位序 0x05 / 0x07 的故障实槽、逆序 reap 2 / 3 个本代子进程、armed 后 TERM = 4 + 撤销数、每源一枚 `rc`（重复 = 双关即红）、`installed=1 refs=0 assets=3` 回执、同代数连续的 retry 到 0x0f 且重试代的 `WMSUB ok` + 新 `LAUNCH v=`（before-launcher 故障代 guifbd 的 WMSUB 锁存与回滚竞态，2/3 皆真）、稳定性窗零 died / cap exhausted / tx already dead；`eco: launcher wmdet` 是 launcher 先停后 DETACH 时 wmd 自己的通道死亡对账抢先摘槽（ST_BAD = 已不在表）——每个随后拆 wmd 的代至多一枚、良性，`eco: launcher wm` 挂载失败仍红。诊断靴 bsh 以 `--no-selftest` 直进交互循环、stdin 仍是原 H_BSH_STDIN：宿主经串口发两枚随机挑战，同一个 bsh 在回滚后与重试后各应答恰一行。注入缺席 / 清理缺席 / 提前成功 / 双关 / 重试失败一律红。`test-desktop-rollback.py`（`berry.desktop-rollback.v1`）锁源码契约与回执变异矩阵（`runtime_guest=NOT_PROVEN`——客机证据只认上面的实靴）。普通靴与 `etc/desktop-rt` 不带故障行。仍未证：生产在线装卸、活应用迁移、四个水位归零、GUI 像素/输入。
 
+在线桌面层事务（切片 4.4）：仅 matching non-production steady endpoint 读取独立在线哨兵 `etc/desktop-online`；4.3 的 `etc/desktop-fault` 选择器保持原合同不变。`etc/desktop-package` 必须恰为 signed/verified 的 `desktop-env` layer（6 项精确成员），先由 `berry-pkgtx` proof gate，再 stage，复用 4.3 `StartTxn` 逆序启动，回执 `installed=1 mask=0x0f`。卸载先停止新引用、对旧引用做 bounded drain，逆序停四个 CHILD，再移除 layer files/mounts/font-cache；成功必须输出 `DESKTOP-UNINSTALL residue=0`，同靴重新安装可用。在线 active-client 故障使用独立 `etc/desktop-online-fault=in-use` 哨兵，直接返回 `ST_IN_USE` 且状态不变；验签、stage、start 或清理失败恢复 pre-transaction。宿主门：
+
+```sh
+python3 -B tools/smoke-desktop-online.py --self-test
+python3 -B tools/check-desktop-residue.py --self-test
+```
+
+`smoke-desktop-online.py --scenario online-install|online-uninstall` 的 ARM64/TCG 实靴只认上述 steady fixture；`berry.desktop-online.v1` 与 `berry.desktop-residue.v1` 回执固定 `production_online=NOT_CLAIMED`、`runtime_guest=NOT_PROVEN`。生产在线装卸、用户窗口、产品 READY、活应用迁移、四水位、GUI 像素/输入仍留后续证据。
+
 稳态边界证据：`python3 -B tools/test-desktop-steady-boundary.py` 机器钉死「仅 matching sentinel 的专用 endpoint 可达、普通 `supervise()` wait_many 集零 desktop 端点」，并核对真实 berryctl 五步事务、相位与错序。`--self-test` 覆盖哨兵门摘除/wait 位摘除/每圈消费摘除/短路摘除/arm 调用摘除/附带句柄/相位错序等变异全拒；`test-desktop-boundary.py` 的 `reject_claims` 继续拒收未带哨兵限定的稳态宣称。
 
 ### 文档审计三面（docs-audit）
@@ -187,8 +196,9 @@ VMware/VirtualBox 仍为 `NOT_PROVEN`。
 `berry_sdk::*` 条目与 `user/berry-sdk/src/lib.rs` 根级再导出做双向 100%
 对账（缺席=missing、多出=stale、模块/kind 漂移=红）：此前 L4 门面零台账（171
 项全是 `berry_ui::sdk::*`），而应用真依赖面就是 berry-sdk（mkapp 脚手架
-与 SDK 白名单所指）。L4 面两档：无头 core（app/storage）首批 5 项 `stable`
-（切片 7.3，只动源码 API 级——不声称 L0/L1 ABI 冻结、不等同 crates.io 发布），
+与 SDK 白名单所指）。L4 面两档：无头 core（app/storage）首批 5 项与 time 第二批 4 项 `stable`
+（切片 7.3/7.4，只动源码 API 级——不声称 L0/L1 ABI 冻结、不等同 crates.io 发布；
+time 仅包装既有 berry-libc clock 族，不增加 syscall/wire），
 GUI runtime 与 lifecycle 在账本 `[retention]` 显式保留 experimental；owner=berry-sdk、
 spec 钉 `user/berry-sdk/README.md`——与 berry-ui 面共用账本、各按各的词表执法
 （`sdk_ledger.py --check` 同时校验双面防串面错账）。`--check` 同时跑升档门：
@@ -256,6 +266,21 @@ python3 -B tools/check-source-topology.py bundle/sources.toml --release-lock bun
 | 冻结用例 | `bcts_case_ids` 从同槽 `[[contract.case]]` 取已冻结 ID，须覆盖正、负例且无重复；引用不等于执行，Stage 5 仍要独立提交功能、降级、披露和隔离报告。 |
 
 带 `--release-lock LOCK` 时按槽对照路径及五字段，不接收同名换件或重复项；取证阶段还会拒绝未在板表启用的 `drv-*` 锁项。静态 `PASS` 只证明声明匹配；无锁时不读取厂商二进制，阶段 1–5 联合检查才按锁实算文件。检查不证明厂商库运行、DMA 实际隔离或真机支持。
+
+### 厂商桥 crate 隔离门（`check-vendor-bridge.py`，仅宿主静态检查）
+
+```sh
+python3 -B tools/check-vendor-bridge.py --self-test
+python3 -B tools/check-vendor-bridge.py
+# 有实际桥和配套发行锁时：
+python3 -B tools/check-vendor-bridge.py --release-lock bundle/release.lock.toml
+```
+
+前两条接入 `just test-host`。按 [BSP §3.2.1](../docs/BSP与板级平台契约标准-v1.0.md) 扫描 Git 在册及未忽略的新文件：`soc/<soc>/vendor/`、`vendor-bridges/` 中每个桥包的 `package.metadata.vendor_bridge = true` 与同目录 `bridge.toml` 须成对，移到目录外也报错。根、核心、用户及桥所在的独立工作区均跑 `cargo metadata --offline --locked --all-features`，按包 ID 和实际路径排除核心与用户 crate 到桥的直接或传递依赖；需已缓存依赖，解析失败不跳过。
+
+清单可用 `release_lock` 指向仓根相对路径；CLI 指定锁时对全部桥生效，两者并用须同一文件。DMA 无 SMMU 时只有明示 D7 且与锁一致才通过。`release_lock.py` 先验锁，再按 SoC、SMMU、同槽库和依赖固件对账；纯 L1 声明不实算包外厂商二进制。此门不替代上面的板表合同或 Stage 5 取证。
+
+默认也在临时工作区运行[合成显示桥](fixtures/vendor-bridge/display.toml)正例；`inventory=0` 表示仓内没有真实桥。自检另含逐字段缺失、共用进程、私有 wire、启动阻塞、D7 与锁错配、换名可选依赖及跨工作区间接依赖等变异。R11s 仍为 `L1_ASSEMBLABLE`；`runtime_cage=NOT_PROVEN hardware=NOT_PROVEN`。
 
 ### 板级 Bring-up 证据包（离线，不连接设备）
 

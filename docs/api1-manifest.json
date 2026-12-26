@@ -6,12 +6,12 @@
     "syscalls": 73,
     "wire_protos": 7,
     "wire_ops": 85,
-    "sdk_items": 221,
-    "sdk_stable": 111,
+    "sdk_items": 225,
+    "sdk_stable": 115,
     "sdk_experimental": 110,
     "sdk_frozen": 0,
     "sdk_deprecated": 0,
-    "sdk_modules": 10,
+    "sdk_modules": 11,
     "sdk_macros": 1,
     "design_token_pairs": 36
   },
@@ -1095,6 +1095,19 @@
       "spec": "user/berry-sdk/README.md"
     },
     {
+      "id": "berry_sdk::Instant",
+      "kind": "type",
+      "module": "time",
+      "stability": "stable",
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md",
+      "evidence": {
+        "host_test": "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：time::tests::instant_elapsed_is_monotonic（user/berry-sdk/src/time.rs）",
+        "qemu_receipt": "tools/fixtures/x86-headless-product/receipt.json：schema=berry.x86-headless-product.v16，clock.uptime=[\"up 0s\",\"up 1s\"]、clock.sleep_wall_s=0.99；tools/smoke-x86-headless-product.py 的 uptime→sleep 1→uptime 时钟步。该回执证明既有 berry-libc clock 族，SDK time 仅作纯门面包装。",
+        "target_compile": "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+      }
+    },
+    {
       "id": "berry_sdk::Phase",
       "kind": "type",
       "module": "gui",
@@ -1297,6 +1310,19 @@
       "spec": "user/berry-sdk/README.md"
     },
     {
+      "id": "berry_sdk::elapsed_ns",
+      "kind": "fn",
+      "module": "time",
+      "stability": "stable",
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md",
+      "evidence": {
+        "host_test": "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：time::tests::instant_elapsed_is_monotonic（free elapsed_ns wrapper；user/berry-sdk/src/time.rs）",
+        "qemu_receipt": "tools/fixtures/x86-headless-product/receipt.json：clock.uptime=[\"up 0s\",\"up 1s\"]、clock.sleep_wall_s=0.99；tools/smoke-x86-headless-product.py 的 uptime→sleep 1→uptime 时钟步。该回执证明既有 berry-libc clock 族，SDK time 仅作纯门面包装。",
+        "target_compile": "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+      }
+    },
+    {
       "id": "berry_sdk::framebuffer_stride_bytes",
       "kind": "fn",
       "module": "window",
@@ -1429,6 +1455,32 @@
       "since": "api1",
       "cfg": "target_env = \"musl\"",
       "spec": "user/berry-sdk/README.md"
+    },
+    {
+      "id": "berry_sdk::monotonic",
+      "kind": "fn",
+      "module": "time",
+      "stability": "stable",
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md",
+      "evidence": {
+        "host_test": "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：time::tests::clock_functions_are_monotonic（free monotonic wrapper；user/berry-sdk/src/time.rs）",
+        "qemu_receipt": "tools/fixtures/x86-headless-product/receipt.json：clock.uptime=[\"up 0s\",\"up 1s\"]、clock.sleep_wall_s=0.99；tools/smoke-x86-headless-product.py 的 uptime→sleep 1→uptime 时钟步。该回执证明既有 berry-libc clock 族，SDK time 仅作纯门面包装。",
+        "target_compile": "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+      }
+    },
+    {
+      "id": "berry_sdk::uptime_ns",
+      "kind": "fn",
+      "module": "time",
+      "stability": "stable",
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md",
+      "evidence": {
+        "host_test": "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：time::tests::clock_functions_are_monotonic（free uptime_ns wrapper；user/berry-sdk/src/time.rs）",
+        "qemu_receipt": "tools/fixtures/x86-headless-product/receipt.json：clock.uptime=[\"up 0s\",\"up 1s\"]、clock.sleep_wall_s=0.99；tools/smoke-x86-headless-product.py 的 uptime→sleep 1→uptime 时钟步。该回执证明既有 berry-libc clock 族，SDK time 仅作纯门面包装。",
+        "target_compile": "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+      }
     },
     {
       "id": "berry_ui::sdk::ACTIONS_MAX",
@@ -2858,6 +2910,13 @@
       "source": "user/berry-sdk/src/lib.rs:18",
       "cfg": "always",
       "wiring": "external:user/berry-sdk/src/storage.rs"
+    },
+    {
+      "public_path": "berry_sdk::time",
+      "kind": "module",
+      "source": "user/berry-sdk/src/lib.rs:35",
+      "cfg": "always",
+      "wiring": "external:user/berry-sdk/src/time.rs"
     },
     {
       "public_path": "berry_sdk::ui",

@@ -376,6 +376,7 @@ name = "berry-svcctl"
 version = "0.2.1-beta.17"
 dependencies = [
  "berry-guiproto",
+ "berry-pkgtx",
 ]
 
 [[package]]
@@ -532,6 +533,7 @@ dependencies = [
  "berry-loader",
  "berry-manifest",
  "berry-netdproto",
+ "berry-pkgtx",
  "berry-psproto",
  "berry-svcctl",
  "berry-sys",

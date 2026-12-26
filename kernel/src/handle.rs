@@ -1160,6 +1160,39 @@ impl HandleTable {
         n
     }
 
+    /// UserDebug-only metadata walk used by the runtime-isolation evidence
+    /// gift.  The caller supplies an opaque object reference already resolved
+    /// in its own table; this routine compares object identity without exposing
+    /// kernel addresses or physical memory.  The bounded output is deliberately
+    /// add-only and contains only slot/type/rights plus the match bit.
+    pub fn debug_dump(&self, reference: Option<NonNull<ObjRef>>, out: &mut berry_telface::HandleDumpV1) {
+        *out = berry_telface::HandleDumpV1::ZERO;
+        let mut count = 0usize;
+        let mut total = 0usize;
+        for (slot, state) in self.slots.iter().enumerate() {
+            let SlotState::Used { obj, rights, .. } = state else { continue };
+            total = total.saturating_add(1);
+            let is_match = reference.is_some_and(|r| r == *obj);
+            if is_match {
+                out.contains_reference = 1;
+            }
+            if count >= berry_telface::HANDLE_DUMP_MAX {
+                continue;
+            }
+            // SAFETY: a Used slot holds a live ObjRef reference.
+            let obj_type = unsafe { (*obj.as_ptr()).obj.obj_type() as u32 };
+            out.entries[count] = berry_telface::HandleDumpEntryV1 {
+                slot: slot as u32,
+                obj_type,
+                rights: *rights,
+                matches_reference: u32::from(is_match),
+            };
+            count += 1;
+        }
+        out.count = count as u32;
+        out.total = total as u32;
+    }
+
     /// CP-14 `ProcessStatsV1::mem_bytes` 聚合面：本表在册 VMO 的
     /// **去重后已提交字节和**（`Vmo::committed_bytes`——MMIO 窗口恒全量
     /// 已提交；匿名/连续账按 `slot_pfn != 0` 计）。

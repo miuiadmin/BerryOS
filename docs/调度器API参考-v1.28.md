@@ -840,6 +840,14 @@ intent（u8）第一类输入：六档词汇表（ADR #58）+ send/recv 两侧�
 
 `berry-tierface` 的调度侧首接——启动期 collector 从 `/cpus`、EFI/DTB 内存图与 GOP/PCI/电源事实组装完整 28B `HardwareCaps`（缺屏/缺 GPU 收敛至 G0/S0/E0，未证加速器不报 G3/G4），再投影 `SchedPolicy.timer_slack_utility_us / timer_slack_bg_us` + `SchedPolicy.eas_hetero_enabled` + `SchedPolicy.ai_advisor_enabled` + `SchedPolicy.prefer_tail_latency_guard` + `SchedPolicy.slice_hz` + `SchedPolicy.fair_band_strict_bg` + `SchedPolicy.aggressive_deep_idle`。消费面 = `intent::timer_slack_ns_for_intent` 的 UTILITY/BACKGROUND 两档（init 前恒 0 → 回落 iprofile 表值；init 后 = 平台分级投影）、`place()` 的 EAS 臂拓扑门（对称拓扑无能量收益——Linux 同律）、`0x83 policy_bind` 的**写面** AI advisor 门（`C0`/`C1` 及热临界/电量储备态禁写——STATUS 只读不受门）、`idle_loop` 的 C-state 退出延迟帽（C4 服务器众核尾延迟守卫——C2 150µs）、bootparams `sched_slice_hz` **缺席臂**的 `slice_hz` 平台分级缺省（`main.rs::tierface_early_slice_hz` 从 DTB `/cpus` 早读——C3 20Hz / 其余 10Hz）、`sched::init` 的 FairBand 后台严格带门（C1/C2 移动与穿戴〔+ 热严重/唤醒洪泛/电量储备态〕自动武装 BACKGROUND 带预算——quota/period 走 iprofile 表行，已武装槽不覆写〔bootparams 显式配置优先〕）与 `idle_loop` 的 C-state 选档输入偏置（C1 小核穿戴——预测驻留 ×2，更深 C-State 提前回本；`record_idle_wake` 实测回喂不吃倍率）。LC/IA/UNSPEC/MAINT 四档仍走 iprofile 表值。`0x83` op=10 `TierReceipt` 保持 24B 只读形；add-only op=11 `CAPS_READ` 读出原始 28B 快照，不改变旧 op。
 
+`0x83` 续表（add-only；独立 `berry.syscall-trace.v1`，不改 `0x84` 调度环 op=2/7）。三项均须本进程 MANAGE 句柄，p3/p4 保留零；仅 fw_cfg `opt/berry/build-type` 为 `userdebug`/`eng` 且 `opt/berry/debug-gift` 恰为一字节 `1` 时开放，否则 `-ENOTSUP`。
+
+| op | p1 / p2 | 语义 |
+|---|---|---|
+| 12 `SYSCALL_TRACE_READ` | `buf` / 字节容量 | 仅授权线程只读；NULL/0 查保留条数，否则整批拷出 96B 头和至多 64 条 96B 记录（旧→新），返回字节数；短窗 `-EINVAL`，不消费。 |
+| 13 `SYSCALL_TRACE_GIFT` | `*Handle` / 0 | 有 `can_grant_policy` 的启动方每靴仅签发一次 Event（INSPECT、TRANSFER，无 DUPLICATE）。 |
+| 14 `SYSCALL_TRACE_ENABLE` | Event / N | 消费礼物，限本线程接下来 1..4096 次返回的 EL0 调用（排除这三项）；未授权或重放 `-EACCES`。 |
+
 #### `tier_init()`
 > tier | 初始化（`sched::init` 内调用一次；EM 注册后、首任务 spawn 前）：collector `HardwareCaps` + EM 对称位 → `SchedPolicy` → 静态存（ns）。16 核对称 1024 容量 → `C3HighMulti` → utility 3ms / bg 50ms；1 核 1024 → `C0LowSingle` → 10ms / 20ms。完整快照可经 `0x83` op=11 `CAPS_READ` 只读取回。
 

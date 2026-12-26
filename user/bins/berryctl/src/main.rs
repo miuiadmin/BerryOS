@@ -72,6 +72,56 @@ fn now() -> u64 {
     t
 }
 
+// Run in the newly spawned berryctl process, not in the launcher. Do not
+// allocate, print, or read the clock inside the measured interval. Include an
+// invalid channel with a real user buffer to exercise pointer redaction.
+fn syscall_dump(n: usize) {
+    use berry_sys::{berry_syscall_trace_enable as enable, berry_syscall_trace_read as read};
+    use berry_telface::syscall_trace::*;
+    let auth = self_proc_h();
+    let gift = gift2_h();
+    let pre = read(auth, std::ptr::null_mut(), 0);
+    let status = enable(auth, gift, n);
+    if status != 0 {
+        eprintln!("berryctl: denied enable={status} read={pre}");
+        exit(1);
+    }
+    for i in 0..n {
+        let k = i as u64 + 1;
+        match i % 6 {
+            0 => berry_sys::berry_timer_set(k, k + 2, 0),
+            1 => berry_channel_send(0, b"private-probe".as_ptr(), 13, std::ptr::null(), 0),
+            2 => berry_sys::berry_thread_yield(),
+            3 => berry_sys::berry_vmo_commit(0, k * 4096, 4096),
+            4 => berry_handle_close(0),
+            _ => berry_sys::berry_thread_sleep(k),
+        };
+    }
+    let count = read(auth, std::ptr::null_mut(), 0);
+    let mut buf = [0u8; SyscallTraceRing::<SYSCALL_TRACE_CAPACITY>::receipt_len()];
+    let need = SYSCALL_TRACE_RECEIPT_HDR + n.min(SYSCALL_TRACE_CAPACITY) * SYSCALL_TRACE_RECORD_SIZE;
+    if pre != berry_sys::BERRY_ERR_ACCESS_DENIED || count != n.min(SYSCALL_TRACE_CAPACITY) as i32
+        || enable(auth, gift, n) != berry_sys::BERRY_ERR_ACCESS_DENIED
+        || read(auth, buf.as_mut_ptr(), need - 1) != berry_sys::BERRY_ERR_INVALID_ARG
+        || read(auth, buf.as_mut_ptr(), need) != need as i32
+    {
+        eprintln!("berryctl: invalid dump, count={count}");
+        exit(1);
+    }
+    // Only transport hex: tools/berry invokes the existing #393 parser once
+    // on the reconstructed complete frame, not a second guest-side decoder.
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut line = [0; 2 * SYSCALL_TRACE_RECORD_SIZE];
+    for (idx, chunk) in buf[..need].chunks_exact(SYSCALL_TRACE_RECORD_SIZE).enumerate() {
+        for (pair, &byte) in line.chunks_exact_mut(2).zip(chunk) {
+            pair[0] = HEX[(byte >> 4) as usize];
+            pair[1] = HEX[(byte & 15) as usize];
+        }
+        println!("BTRC {idx} {}", std::str::from_utf8(&line).unwrap());
+    }
+    println!("BTRC end calls={n} retained={count} bytes={need}");
+}
+
 // ---- `trace` 子命令（环读口刀雏形——U1-U3）----
 //
 // 快照布局（内核 0x84 op=7 V2 契约；V1 回退走 op=2——头/段解析经
@@ -844,6 +894,31 @@ fn desktop_steady_cmd() {
     println!("berryctl: desktop-steady done");
 }
 
+/// Steady-endpoint online install/uninstall driver.  This command is only
+/// spawned when svcmgr has the explicit `etc/desktop-online` fixture marker;
+/// production and the existing 4.1/4.3 steady path never expose it.
+fn desktop_online_cmd() {
+    println!("eco: online: handshake");
+    unsafe { ONLINE_DRIVER = true; ONLINE_REFUSED = false; }
+    // Install, observe, uninstall, observe, then prove same-boot reinstall and
+    // a final zero-residue uninstall.  Action replies are one-byte ACKs; every
+    // status frame is the completion observation for the preceding action.
+    for action in [
+        "status", "install", "status", "uninstall", "status", "install", "status", "uninstall", "status",
+    ] {
+        let _ = desktop_cmd(action);
+        if unsafe { ONLINE_REFUSED } {
+            let _ = desktop_cmd("status");
+            println!("berryctl: desktop-online done");
+            return;
+        }
+    }
+    println!("berryctl: desktop-online done");
+}
+
+static mut ONLINE_DRIVER: bool = false;
+static mut ONLINE_REFUSED: bool = false;
+
 /// 轮 08 续片：受控重启驱动（`svcctl-reload` 子命令——svcmgr 在
 /// `etc/svcctl-reload` 哨兵门内 spawn 本形态）。与 desktop-steady 同纪律：
 /// 先真睡收敛（等 supervise 稳态 loop 就位——boot 完成标记先于本进程发帧
@@ -1303,6 +1378,10 @@ fn desktop_cmd(action: &str) -> Option<svcctl::DesktopEnvStatus> {
                 // 拒收也是回执（单行 stdout——经 svcmgr 原子转发到串口，
                 // 免与演示环噪声逐字交错；退出码 1 保持拒面语义）。
                 println!("desktop: {action} refused st={st}");
+                if unsafe { ONLINE_DRIVER } {
+                    unsafe { ONLINE_REFUSED = true; }
+                    return None;
+                }
                 exit(1);
             }
             None => {
@@ -1455,6 +1534,10 @@ fn main() {
         desktop_steady_cmd();
         exit(0);
     }
+    if sub == "desktop-online" {
+        desktop_online_cmd();
+        exit(0);
+    }
     // `svcctl-reload` 早分支（轮 08 续片——受控重启驱动形态：svcmgr 哨兵
     // 门内 spawn，收敛等待后一帧 Restart 往返；bsh 手跑亦可（需通道在位））。
     if sub == "svcctl-reload" {
@@ -1473,8 +1556,15 @@ fn main() {
     // stderr、schema add-only）。不进 smoke boot 序列（零标记面）。
     if sub == "trace" {
         if args[2..].iter().any(|a| a == "--syscalls") {
+            if args.len() == 5 && args[2] == "--syscalls" && args[3] == "--dump" {
+                let n = args[4].parse::<usize>().unwrap_or(0);
+                if (1..=berry_sys::SYSCALL_TRACE_MAX_CALLS).contains(&n) {
+                    syscall_dump(n);
+                    exit(0);
+                }
+            }
             if !args[2..].iter().any(|a| a == "--json") {
-                eprintln!("usage: berryctl trace --syscalls --json RECEIPT");
+                eprintln!("usage: berryctl trace --syscalls (--dump N | --json RECEIPT)");
                 exit(2);
             }
             let path = args[2..]

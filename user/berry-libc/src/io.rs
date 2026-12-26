@@ -597,6 +597,14 @@ pub fn app_cli_h() -> u32 {
     unsafe { GIFT_H[4] }
 }
 
+/// UserDebug-only runtime-isolation gift channel (extras[2], gift[6]).  The
+/// slot is intentionally shared only by the explicit debug fixture path; normal
+/// production app launches never populate it and therefore observe zero.
+pub fn runtime_debug_h() -> u32 {
+    // SAFETY: 只读；唯一写点在 crt0 `berry_libc_boot`（先于 main）。
+    unsafe { GIFT_H[4] }
+}
+
 /// env 块 extras[3]（gift[7] 位）访问器（GUI-4 段②：input 域 channel
 /// 客户端端 INPUT_A dup——svcmgr 拉起 bsh 时随 extras 第四位交付，bsh 的
 /// `inputpoll` 经它发 berry-guiproto INPUT_POLL RPC；0 = 未交付 = inputd

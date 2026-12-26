@@ -10,11 +10,12 @@ BerryOS 官方应用开发套件（L4 门面层）：将 `crt0` 锚点、安全�
 |---|---|---|---|
 | 无头 core · `app` | `AppContext`、`CRT0_ANCHOR`（`app_entry!` 宏另归 `tools/sdk_modules.toml`） | `stable`（首批，切片 7.3） | 关闭默认特性即可用；演进只按下述 breaking 规则 |
 | 无头 core · `storage` | `Storage`、`StorageErr`、`FsErr` | `stable`（首批，切片 7.3） | 同上；`FsErr` 是 `berry_fsclient::FsErr` 的再导出——名与再导出关系稳定，变体集由 berry-fsclient 定义 |
+| 无头 core · `time` | `Instant`、`elapsed_ns`、`uptime_ns`、`monotonic` | `stable`（第二批，切片 7.4） | 只读单调纳秒门面；host 走 `std::time::Instant`，musl 走既有 `berry-libc` clock 族，不增加 syscall/wire |
 | GUI runtime · `gui` / `metrics` / `window` | 其余 25 个根级名（`ui` 再导出的 `berry_ui::sdk::*` 属 berry-ui 面，另册记账） | `experimental` | 账本 `[retention]` 显式保留；可能改名、改签名或拆分 |
 | `lifecycle`（仅 musl） | 五口、`Lc*`、事件与容量常量共 14 项 | `experimental` | 同上（#389） |
 
 - 升 `stable` 须四件证据齐全，缺一则留在 `experimental`：规格链接（本 README）、宿主测试（`cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>`，接 `just test-host`）、`aarch64-unknown-linux-musl --no-default-features` 目标编译、最小 QEMU 回执引用。逐项证据登记在账本条目的 `[item.evidence]`，随清单导出。
-- `stable` 条目的破坏性变更必须提供 successor、附迁移说明（账本 `breaking` 项的 `migration`），并保留 [API 治理章程](../../docs/API治理章程-v1.0.md) §三 的 N=3 废弃窗口；缺一升档门即红。`sdk_frozen` 仍为 0——首批没有冻结面。
+- `stable` 条目的破坏性变更必须提供 successor、附迁移说明（账本 `breaking` 项的 `migration`），并保留 [API 治理章程](../../docs/API治理章程-v1.0.md) §三 的 N=3 废弃窗口；缺一升档门即红。`sdk_frozen` 仍为 0——两批 stable 均没有冻结面。
 - `python3 tools/sdk_ledger.py --sync` 只对齐 `berry_ui::sdk::*` 门面，从不改任何条目的稳定性档位、证据或 `[retention]`；升档与降档只许显式手改账本并过升档门。
 
 ## 核心能力
@@ -25,6 +26,7 @@ BerryOS 官方应用开发套件（L4 门面层）：将 `crt0` 锚点、安全�
 - `Storage`：`read_all` 在字节预算内读到协议终态（`more=false`）。后续分片失败时丢弃已读前缀；即使字节数恰好达到预算，仍须核对终态。并发更新下没有一致性快照保证。`$appdata` 由文件服务按端点绑定到应用私有 RAM 子树，并把合格大写 8.3 写入可逆映射到 FAT `SBX/<APP_ID>` 以跨开机持久化；SDK 预检仍不授予访问权，直走 fsproto 的跨域写由 fsmgr 以回显 txid 的 `ST_BAD` 拒绝；
   - `Storage::available()` 检查应用的 `[VMO, fs, …]` 交付布局。首槽必须是非空、可读的 VMO，次槽非零。`$appdata` 首槽为每次启动新建的 4096 B 全零 VMO（仅 `READ | TRANSFER`），不是启动镜像；仅获准使用主端点的应用收到只读 rootfs VMO。无文件授权的 GUI 即使交付了 WM 占位别名也返回 `false`，有效路径的读写及查询返回 `NotGranted`，不发送文件 RPC。每笔操作重新判别，分片读只判一次。它不认证对端身份、不发授权，也不适用于启动器的专用 `[wm, fs, …]` 布局。
 - `lifecycle`（仅 `target_env = "musl"`）：显式 `lifecycle_register`、`state_save`、`state_restore`、`lifecycle_poll`、`lifecycle_beat` 五口，以及 `LcCallback`、`LcReg`、`LcSave`、`LcRestore` 返回域、`LC_EV_PAUSE`/`LC_EV_RESUME` 事件常量和 `HEAD_V1`/`PAYLOAD_CAP`/`STATE_VMO_SZ` 容量常量。所有条目保持 `experimental`；API 账本中的 `cfg` 只描述编译目标，不改变生命周期线协议或能力授予。
+- `time`：`Instant::now()` 捕获单调时钟，`elapsed_ns(&instant)` 返回经过的纳秒；`uptime_ns()` 与 `monotonic()` 返回当前单调纳秒。host 目标使用 `std::time::Instant`，`target_env = "musl"` 复用 `berry_libc::sys::clock_gettime` 与既有 `CLOCK_MONOTONIC_LINUX` 定义。所有入口只读、无句柄、无新 syscall 或 wire；时钟异常返回 `0`，不伪造墙上时间。
 - `AppWindow`: 托管 `berry-appwin` 建窗、安全区（`safe_insets`）、系统栏墨色与 `UiMain` 接入；
 - `ui`：再导出 `berry_ui::sdk` 冻结公开 API。`tools/mkbui.py` 离线校验 BUI1 视图数据，`berryctl caps/forms` 查询能力与形态。离线校验与调试路由不表示应用已在线重载视图。
 

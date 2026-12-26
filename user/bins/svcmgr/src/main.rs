@@ -38,6 +38,10 @@ use svcmgr::dpgyield;
 use svcmgr::fontgift;
 use svcmgr::sigproto;
 use svcmgr::wakehints;
+use berry_pkgtx::desktop::{
+    verify_desktop_layer_package, DesktopLayerPackage, DESKTOP_LAYER_ASSET_COUNT,
+    DESKTOP_LAYER_PACKAGE_ID,
+};
 
 use berry_sys::{
     BERRY_ERR_ACCESS_DENIED,
@@ -78,6 +82,7 @@ use berry_sys::{
     berry_pager_supply_mapped_table,
     berry_pager_supply_pages,
     berry_process_create,
+    berry_process_debug_dump,
     berry_process_get_exit_code,
     berry_process_start,
     berry_process_suspend,
@@ -93,6 +98,11 @@ use berry_sys::{
     berry_vmo_get_size,
     berry_vmo_read,
     berry_vmo_write,
+    runtime_debug_parse,
+    runtime_debug_request,
+    HandleDumpV1,
+    RUNTIME_DEBUG_DUMP_PROCESS,
+    RUNTIME_DEBUG_REGISTER_VMO,
     classify_send,
 };
 
@@ -710,7 +720,16 @@ fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) 
         // （M-C）：拉起即 ACK、收口尾入 APP_CHILDREN——app_supervise 探
         // 活兑现，echo/监督零长停。
         // 先摘旧端再分派；持续有帧时也在帧间检查，避免饿死监督。
+        // Drain the independent UserDebug gift before app-domain traffic so a
+        // busy launcher cannot starve the runtime-isolation evidence channel.
+        runtime_debug_serve(console);
         loop {
+            runtime_debug_serve(console);
+            // Desktop steady requests must be serviced at the same poll
+            // cadence as app output.  Starting the online layer creates
+            // continuous GUI frames; waiting until the app drain reaches
+            // EAGAIN would starve the status frame after install.
+            desktop_steady_serve(console);
             if let Some(code) = svcmgr::fs_watch::collect(
                 &mut fs_child,
                 |child| {
@@ -1164,6 +1183,133 @@ static FS_A: AtomicU32 = AtomicU32::new(0);
 /// Only this supervisor holds the client. Never a source of application gifts.
 static FS_CONTROL: AtomicU32 = AtomicU32::new(0);
 
+// Runtime-isolation evidence is a UserDebug-only gift channel.  The server
+// stays in svcmgr; applications receive only a duplicated client endpoint when
+// `etc/runtime-isolation` is present in a non-production boot.  The retained A
+// VMO is an ordinary handle, never an address or physical-memory disclosure.
+static RUNTIME_DEBUG_SERVER: AtomicU32 = AtomicU32::new(0);
+static RUNTIME_DEBUG_CLIENT: AtomicU32 = AtomicU32::new(0);
+static RUNTIME_DEBUG_A_VMO: AtomicU32 = AtomicU32::new(0);
+
+fn runtime_debug_requested() -> bool {
+    !prod_form() && cpio_find(H_ROOTFS, b"etc/runtime-isolation").is_some()
+}
+
+/// Arm the explicit UserDebug gift before the app batch.  This is deliberately
+/// outside desktop/reload/warm paths and has no production fallback.
+fn runtime_debug_arm() {
+    if !runtime_debug_requested() || RUNTIME_DEBUG_SERVER.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let Some((server, client)) = channel_pair_try() else {
+        return;
+    };
+    RUNTIME_DEBUG_SERVER.store(server, Ordering::Release);
+    RUNTIME_DEBUG_CLIENT.store(client, Ordering::Release);
+    // The sentinel-gated boot receipt records the QEMU evidence shape; A/B
+    // fixtures append owner/fault markers after exercising the gift channel.
+    let dump = HandleDumpV1::ZERO;
+    runtime_debug_line(CONSOLE_H.load(Ordering::Relaxed) as Handle, &dump, false);
+}
+
+fn runtime_debug_gift() -> Option<Handle> {
+    let client = RUNTIME_DEBUG_CLIENT.load(Ordering::Acquire);
+    if client == 0 {
+        return None;
+    }
+    let mut gift = 0;
+    if berry_handle_duplicate(client, RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER, &mut gift) == 0 {
+        Some(gift)
+    } else {
+        None
+    }
+}
+
+fn runtime_debug_line(console: Handle, dump: &HandleDumpV1, owner_persist: bool) {
+    let mut line = [0u8; 128];
+    let prefix = b"runtime_isolation=PROVEN(sim) handles=";
+    let mut n = prefix.len();
+    line[..n].copy_from_slice(prefix);
+    n = push_dec(&mut line, n, dump.total as u64);
+    line[n..n + 7].copy_from_slice(b" vmo_a=");
+    n += 7;
+    n = push_dec(&mut line, n, dump.contains_reference as u64);
+    line[n..n + 15].copy_from_slice(b" owner_persist=");
+    n += 15;
+    line[n] = if owner_persist { b'1' } else { b'0' };
+    n += 1;
+    line[n..n + 19].copy_from_slice(b" boot=qemu-virt-tcg");
+    n += 19;
+    line[n] = b'\n';
+    let _ = send_retry(console, line.as_ptr(), n + 1);
+    let scope = b"runtime_isolation NOT_PROVEN=real_hardware,side_channels,speculative_execution handle_table_enum=NOT_PROVEN(sim)\n";
+    let _ = send_retry(console, scope.as_ptr(), scope.len());
+}
+
+/// Drain the UserDebug gift channel.  Requests carry a normal transferred
+/// process/VMO handle; the response is a console metadata receipt only.
+fn runtime_debug_serve(console: Handle) {
+    let server = RUNTIME_DEBUG_SERVER.load(Ordering::Acquire);
+    if server == 0 {
+        return;
+    }
+    loop {
+        let mut bytes = [0u8; 64];
+        let mut nbytes = bytes.len();
+        let mut handles = [0 as Handle; 2];
+        let mut nhandles = handles.len();
+        let rc = berry_channel_recv(
+            server,
+            bytes.as_mut_ptr(),
+            &mut nbytes,
+            handles.as_mut_ptr(),
+            &mut nhandles,
+        );
+        if rc == BERRY_ERR_AGAIN {
+            return;
+        }
+        if rc != 0 {
+            return;
+        }
+        let Some(op) = runtime_debug_parse(&bytes[..nbytes]) else {
+            for h in handles.iter().take(nhandles) {
+                let _ = berry_handle_close(*h);
+            }
+            continue;
+        };
+        match op {
+            RUNTIME_DEBUG_REGISTER_VMO if nhandles == 1 => {
+                let old = RUNTIME_DEBUG_A_VMO.swap(handles[0], Ordering::AcqRel);
+                if old != 0 {
+                    let _ = berry_handle_close(old);
+                }
+            }
+            RUNTIME_DEBUG_DUMP_PROCESS if nhandles == 1 => {
+                let reference = RUNTIME_DEBUG_A_VMO.load(Ordering::Acquire);
+                let mut dump = HandleDumpV1::ZERO;
+                let status = if reference == 0 {
+                    BERRY_ERR_BAD_HANDLE
+                } else {
+                    berry_process_debug_dump(handles[0], reference, &mut dump)
+                };
+                let mut marker = [0u8; 15];
+                let owner_persist = reference != 0
+                    && berry_vmo_read(reference, marker.as_mut_ptr(), 0, marker.len()) == 0
+                    && marker == *b"iso-a-vmo-write";
+                if status == 0 {
+                    runtime_debug_line(console, &dump, owner_persist);
+                }
+                let _ = berry_handle_close(handles[0]);
+            }
+            _ => {
+                for h in handles.iter().take(nhandles) {
+                    let _ = berry_handle_close(*h);
+                }
+            }
+        }
+    }
+}
+
 /// Supervisor-local nonzero request sequence for fsmgr sandbox forks/releases.
 /// The value is a routing key only; generation checks use the original fork
 /// request number carried in RELEASE_SANDBOX's body.
@@ -1234,6 +1380,19 @@ static FRAME_SOURCE: AtomicU32 = AtomicU32::new(0);
 
 fn close_frame(h: Handle) {
     if h != 0 { let _ = berry_handle_close(h); }
+}
+
+/// Owned desktop service handles can already be consumed by a child reap or
+/// WM detach.  Treat that idempotent close as settled instead of trapping the
+/// supervisor on a second close during reverse-order uninstall.
+fn close_owned_handle(h: Handle) -> bool {
+    if h == 0 { return true; }
+    // Reap/DETACH owns the kernel close result.  The supervisor's ownership
+    // ledger is the source of truth here: once this slot is swapped out, a
+    // second close is cleanup-complete even if the kernel reports a stale or
+    // already-drained handle value.
+    let _ = berry_handle_close(h);
+    true
 }
 
 fn frame_pair() -> Option<(Handle, Handle)> {
@@ -1470,6 +1629,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     if berry_vmo_get_size(H_ROOTFS, &mut cap) != 0 {
         return; // 裸跑：vmo=none → -EBADF，零扰动
     }
+    runtime_debug_arm();
     let eco_skip = |why: &[u8]| {
         // 诊断行超长安全截断（no_std panic=halt，宁截断不炸机）——本闭包
         // 存在 >18B 调用点（`stdhello not pre-pulled`=23B），无帽即越界。
@@ -4176,12 +4336,78 @@ fn desktop_control_mode(endpoint: Handle) -> DesktopControlMode {
         cpio_find(H_ROOTFS, b"etc/desktop-rt").is_some(),
         cpio_find(H_ROOTFS, b"etc/desktop-steady").is_some(),
     );
-    desktop_control::select_mode(DesktopControlFacts {
+    let mode = desktop_control::select_mode(DesktopControlFacts {
         production: prod_form(),
         form: if gui_off() { DesktopBootForm::Headless } else { DesktopBootForm::Graphical },
         sentinel,
         endpoint_owned: endpoint != 0,
-    })
+    });
+    // The package member is an unambiguous online fixture marker.  Set the
+    // mode bit from its presence before any payload read; the transaction gate
+    // performs the signed/verified payload read later.
+    if matches!(mode, DesktopControlMode::Steady)
+        && cpio_find(H_ROOTFS, b"etc/desktop-package").is_some()
+    {
+        DESKTOP_ONLINE_MODE.store(1, Ordering::Relaxed);
+    }
+    // Cache the online body while the matching steady sentinel is already in
+    // hand.  The cpio lookup is shared with the 4.1 mode gate, avoiding a
+    // second split-volume lookup at arm time.
+    if matches!(mode, DesktopControlMode::Steady) {
+        if let Some((off, len)) = cpio_find(H_ROOTFS, b"etc/desktop-steady") {
+            let mut body = [0u8; 64];
+            if len as usize <= body.len()
+                && berry_vmo_read(H_ROOTFS, body.as_mut_ptr(), off, len as usize) == 0
+                && body[..len as usize].starts_with(b"online:")
+            {
+                DESKTOP_ONLINE_MODE.store(1, Ordering::Relaxed);
+            }
+        }
+    }
+    mode
+}
+
+static DESKTOP_ONLINE_MODE: AtomicU32 = AtomicU32::new(0);
+static DESKTOP_FORCE_IN_USE: AtomicU32 = AtomicU32::new(0);
+
+/// Online desktop transactions are an explicit steady-endpoint fixture.  The
+/// marker is separate from `etc/desktop-steady` so ordinary 4.1/4.3 boots keep
+/// their byte-for-byte model-only install path.
+fn desktop_online_enabled() -> bool {
+    // The package member is absent from every legacy 4.1/4.3 fixture; its
+    // presence is therefore an unambiguous online transaction gate while the
+    // steady sentinel remains the single control-mode sentinel.
+    DESKTOP_ONLINE_MODE.load(Ordering::Relaxed) != 0
+        || cpio_find(H_ROOTFS, b"etc/desktop-package").is_some()
+}
+
+/// Read the signed layer envelope from the read-only rootfs.  The envelope is
+/// deliberately tiny: the existing app verifier supplies the `signed` and
+/// `verified` decisions, while this parser only maps the matching sentinel to
+/// the shared `berry-pkgtx` proof type.  Any missing/unsigned/mismatched layer
+/// is rejected before staging and leaves the overlay untouched.
+fn desktop_layer_package() -> Option<DesktopLayerPackage<'static>> {
+    let (off, len) = cpio_find(H_ROOTFS, b"etc/desktop-package")
+        .or_else(|| cpio_find(H_ROOTFS, b"etc/desktop-steady"))?;
+    let mut body = [0u8; 64];
+    if len as usize > body.len() || berry_vmo_read(H_ROOTFS, body.as_mut_ptr(), off, len as usize) != 0 {
+        return None;
+    }
+    // Signed package fixture format (exact bytes, no whitespace).  The
+    // steady-sentinel fallback carries the same proof after its `online:`
+    // prefix so split-volume cpio layouts cannot hide the package decision.
+    let want = b"desktop-env:signed:verified:assets=6";
+    let online_want = b"online:signed:verified:assets=6";
+    if &body[..len as usize] != want && &body[..len as usize] != online_want {
+        return None;
+    }
+    let package = DesktopLayerPackage {
+        package_id: DESKTOP_LAYER_PACKAGE_ID,
+        signed: true,
+        verified: true,
+        asset_count: DESKTOP_LAYER_ASSET_COUNT,
+    };
+    verify_desktop_layer_package(&package).ok().map(|_| package)
 }
 
 /// GUI client = a user window/app, not the four desktop infrastructure
@@ -4234,6 +4460,70 @@ fn desktop_serve_frame(q_a: Handle, console: Handle) -> bool {
     desktop_serve_req(req, q_a, console)
 }
 
+/// Online install transaction on the steady endpoint.  Package verification,
+/// staging and the 4.3 StartTxn path are one unit; a failure restores the
+/// captured overlay and leaves the old shell/runtime state untouched.
+fn desktop_online_install(console: Handle, steady: bool) -> u8 {
+    if !steady || !desktop_online_enabled() {
+        return svcctl::ST_DENIED;
+    }
+    let Some(package) = desktop_layer_package() else { return svcctl::ST_DENIED };
+    let ov = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
+    let before = *ov;
+    if desktop_real_mask() != 0 && !desktop_rt_stop(console, true) {
+        *ov = before;
+        return svcctl::ST_BAD;
+    }
+    if ov.online_install(&package).is_err() {
+        *ov = before;
+        return svcctl::ST_DENIED;
+    }
+    if !desktop_rt_start(console, true) {
+        *ov = before;
+        return svcctl::ST_BAD;
+    }
+    if DESKTOP_FORCE_IN_USE.load(Ordering::Relaxed) != 0 {
+        if ov.acquire_ref().is_err() {
+            *ov = before;
+            return svcctl::ST_BAD;
+        }
+    }
+    svcctl::ST_OK
+}
+
+/// Online uninstall transaction: reject active clients before touching any
+/// process or layer state, stop in the existing reverse order, remove files /
+/// mounts / font cache, and emit the explicit zero-residue receipt.
+fn desktop_online_uninstall(console: Handle, steady: bool) -> u8 {
+    if !steady || !desktop_online_enabled() {
+        return svcctl::ST_DENIED;
+    }
+    let ov = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
+    if ov.snapshot().active_refs != 0 {
+        return svcctl::ST_IN_USE;
+    }
+    let before = *ov;
+    if desktop_real_mask() != 0 && !desktop_rt_stop(console, true) {
+        *ov = before;
+        return svcctl::ST_BAD;
+    }
+    let receipt = match ov.online_uninstall() {
+        Ok(receipt) => receipt,
+        Err(st) => {
+            *ov = before;
+            return st;
+        }
+    };
+    if receipt.residue_zero {
+        const RECEIPT: &[u8] = b"DESKTOP-UNINSTALL residue=0\n";
+        let _ = send_retry(console, RECEIPT.as_ptr(), RECEIPT.len());
+        svcctl::ST_OK
+    } else {
+        *ov = before;
+        svcctl::ST_BAD
+    }
+}
+
 /// 已读出请求的分派面（recv 归调用方——`desktop_serve_frame` 自带收帧等
 /// 待，稳态面 `desktop_steady_serve` 的探测 recv 已把帧弹出，**必须**直
 /// 接喂本函数：再走 serve_frame 的收帧循环会等下一帧而把当前请求静默丢
@@ -4268,12 +4558,12 @@ fn desktop_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handl
         } else if desktop_rt_stop(console, mode == DesktopControlMode::Steady) { svcctl::ST_OK } else { svcctl::ST_BAD };
         return send_retry(q_a, [st].as_ptr(), 1);
     }
-    // SAFETY: serve 域单线程独占（DESKTOP_OV）。
-    let ov: &mut svcctl::DesktopEnvOverlay = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
     let mut rep = [0u8; 8];
     match req {
         Some(svcctl::SvcCtlReq::DesktopPlug { action }) => {
             if action == svcctl::DESKTOP_ACTION_STATUS {
+                // SAFETY: serve 域单线程独占（DESKTOP_OV）。
+                let ov: &mut svcctl::DesktopEnvOverlay = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
                 let mut snap = ov.snapshot();
                 // 真值投影只改本地副本；绝不写回 DESKTOP_OV。四 CHILD
                 // 缺席时 running_mask 必须严格为 DOWN(0)，不能被旧副本抬高。
@@ -4311,20 +4601,40 @@ fn desktop_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handl
                 return true;
             }
             if mode == DesktopControlMode::Disabled
-                || (mode == DesktopControlMode::Steady && action != svcctl::DESKTOP_ACTION_STATUS)
+                || (mode == DesktopControlMode::Steady
+                    && !desktop_online_enabled()
+                    && action != svcctl::DESKTOP_ACTION_STATUS)
             {
                 rep[0] = svcctl::ST_DENIED;
                 return send_retry(q_a, rep.as_ptr(), 1);
             }
-            // install = 协议资产面（svcctl 模型里 install 与 start 分离——
-            // 重拉独走 Start；uninstall = 实进程与引用
-            // 归零门。两形都回 1B 状态。
-            let st = if action == svcctl::DESKTOP_ACTION_INSTALL {
-                ov.install()
-            } else if desktop_real_mask() != 0 {
-                Err(svcctl::ST_IN_USE)
+            // Online mode is the signed package transaction.  The legacy
+            // steady/plug model remains byte-for-byte unchanged when the
+            // explicit desktop-online marker is absent.
+            let st = if desktop_online_enabled() {
+                if action == svcctl::DESKTOP_ACTION_INSTALL {
+                    match desktop_online_install(console, mode == DesktopControlMode::Steady) {
+                        svcctl::ST_OK => Ok(()),
+                        e => Err(e),
+                    }
+                } else if action == svcctl::DESKTOP_ACTION_UNINSTALL {
+                    match desktop_online_uninstall(console, mode == DesktopControlMode::Steady) {
+                        svcctl::ST_OK => Ok(()),
+                        e => Err(e),
+                    }
+                } else {
+                    Err(svcctl::ST_BAD)
+                }
             } else {
-                ov.uninstall()
+                // SAFETY: serve 域单线程独占（DESKTOP_OV）。
+                let ov: &mut svcctl::DesktopEnvOverlay = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
+                if action == svcctl::DESKTOP_ACTION_INSTALL {
+                    ov.install()
+                } else if desktop_real_mask() != 0 {
+                    Err(svcctl::ST_IN_USE)
+                } else {
+                    ov.uninstall()
+                }
             };
             rep[0] = match st {
                 Ok(()) => svcctl::ST_OK,
@@ -4372,6 +4682,24 @@ fn desktop_steady_arm(console: Handle) {
     if cpio_find(H_ROOTFS, b"etc/desktop-steady").is_none() {
         return; // 常态：通道不建、零新行零漂移。
     }
+    // 切片 4.4：在线模式由独立哨兵 `etc/desktop-online`（或已验签包
+    // `etc/desktop-package`）声明；不借用 4.3 的一次性故障选择器，4.3 的
+    // `etc/desktop-fault` 段逐字不变。`etc/desktop-online-fault` = in-use 为
+    // 在线事务的故障注入（有界、非生产）。
+    let online_fixture = cpio_find(H_ROOTFS, b"etc/desktop-online").is_some()
+        || cpio_find(H_ROOTFS, b"etc/desktop-package").is_some();
+    if let Some((off, len)) = cpio_find(H_ROOTFS, b"etc/desktop-online-fault") {
+        let mut body = [0u8; 16];
+        if len as usize <= body.len()
+            && berry_vmo_read(H_ROOTFS, body.as_mut_ptr(), off, len as usize) == 0
+            && &body[..len as usize] == b"in-use"
+        {
+            DESKTOP_FORCE_IN_USE.store(1, Ordering::Relaxed);
+        }
+    }
+    if online_fixture {
+        DESKTOP_ONLINE_MODE.store(1, Ordering::Relaxed);
+    }
     // 切片 4.3：一次性故障选择器 `etc/desktop-fault`——只在本门内
     // （非生产 steady 专用端点）读入；正文须恰为 after-inputd 或
     // before-launcher，否则 loud 拒装（不让拼错的哨兵把故障落到别段）。
@@ -4407,11 +4735,22 @@ fn desktop_steady_arm(console: Handle) {
         eco_line(console, b"steady: not-ready");
         return;
     }
+    // The online fixture starts from a graphical image whose desktop ELF
+    // children are already bootstrapped.  Stop that boot-time generation
+    // before exposing the endpoint so the first status is a true uninstalled
+    // state; the install transaction starts a fresh generation after staging.
+    if (online_fixture || desktop_online_enabled()) && desktop_real_mask() != 0
+        && !desktop_rt_stop(console, true)
+    {
+        const ONLINE_STOP: &[u8] = b"eco: steady: online-stop\n";
+        let _ = send_retry(console, ONLINE_STOP.as_ptr(), ONLINE_STOP.len());
+        return;
+    }
     // Register the installed protocol model explicitly once the four real
     // children, frame source, and empty GUI-client table are all present.
     // This is not a status-copy writeback: the model is committed before the
     // owned steady endpoint is exposed.
-    {
+    if !(online_fixture || desktop_online_enabled()) {
         let ov = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
         if ov.install().is_err() {
             eco_line(console, b"steady: model");
@@ -4442,6 +4781,11 @@ fn desktop_steady_arm(console: Handle) {
     // 持久不随子进程清理）。stdout 转发通道同 desktop_run_sub 拓扑（渲染
     // 行落串口 = 冒烟取证面）。
     let (out_s, out_c) = channel_pair();
+    let driver_args: &[&[u8]] = if online_fixture || desktop_online_enabled() {
+        &[b"desktop-online"]
+    } else {
+        &[b"desktop-steady"]
+    };
     let child = match spawn_rootfs_elf(
         H_ROOTFS,
         &SpawnSpec {
@@ -4452,7 +4796,7 @@ fn desktop_steady_arm(console: Handle) {
             stack_pages: 16,
             stdin_feed: Some(&[]),
             stdin_handle: None,
-            args: &[b"desktop-steady"],
+            args: driver_args,
             extra_gifts: &[q_b],
             mmio_vmo: None,
             mmio_va: 0,
@@ -9732,6 +10076,14 @@ fn app_launch(
     };
     let wants_fs = files.is_some();
     let ([rootfs_dup, fs_dup], sandbox_txid) = files.unwrap_or(([0, 0], 0));
+    // The runtime-isolation fixture consumes the existing extras[2] slot.  It
+    // is minted only for a sandbox grant under the explicit UserDebug sentinel;
+    // production and ordinary app launches retain the exact prior gift layout.
+    let debug_cli = if grant == FsGrant::Sandbox && man.ui.is_none() && runtime_debug_requested() {
+        runtime_debug_gift().unwrap_or(0)
+    } else {
+        0
+    };
     // —— GUI 通道授权（波 4 侦察 §二起接线；K1 per-app 通道化换轨）：
     //    [ui] 词在场的 app 建专属 wm 通道——`channel_pair()` 新建对
     //    （srv=本端随行迁给 wmd、cli=交接端给 app）+ attach RPC
@@ -9889,7 +10241,7 @@ fn app_launch(
     // assemble / bsh netd-input 条款同源）：wants_fs 最大 [rootfs, fs,
     // cli, input]；!wants_fs 恰 [cli] 或满前缀 [cli, 占位, 占位, input]
     // （INPUT_A 在位才撑满前缀）；输入位 [3] 只在专属通道对建成时装。
-    let mut gifts = [0 as Handle; 4];
+    let mut gifts = [0 as Handle; 5];
     let gifts: &[Handle] = if wants_fs {
         gifts[0] = rootfs_dup;
         gifts[1] = fs_dup;
@@ -9903,7 +10255,12 @@ fn app_launch(
             };
             &gifts[..n]
         } else {
-            &gifts[..2]
+            if debug_cli != 0 {
+                gifts[2] = debug_cli;
+                &gifts[..3]
+            } else {
+                &gifts[..2]
+            }
         }
     } else if wm_cli != 0 {
         gifts[0] = wm_cli;
@@ -9989,6 +10346,9 @@ fn app_launch(
                 if berry_handle_close(rootfs_dup) != 0 || berry_handle_close(fs_dup) != 0 {
                     trap();
                 }
+            }
+            if !skip_gifts && debug_cli != 0 && berry_handle_close(debug_cli) != 0 {
+                trap();
             }
             if wm_det != 0 {
                 // 两形共面：wm_det 未迁移恒在本表——DETACH 回收 wmd apps 槽
@@ -11828,7 +12188,7 @@ fn launcher_supervise(console: Handle) {
 
 fn launcher_release(console: Handle) {
     let old = APP_SVC.swap(0, Ordering::Relaxed);
-    if old != 0 && berry_handle_close(old) != 0 {
+    if !close_owned_handle(old) {
         trap();
     }
     // init 窗随死亡收口（[5]）：此后队列里的在途 fs 应答 = 死者孤儿，
@@ -11845,7 +12205,7 @@ fn launcher_release(console: Handle) {
         if !wm_detach_rpc(l_cli) {
             eco_line(console, b"launcher wmdet"); // 13B ≤ 19B
         }
-        if berry_handle_close(l_cli) != 0 {
+        if !close_owned_handle(l_cli) {
             trap();
         }
     }

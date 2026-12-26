@@ -1,0 +1,4 @@
+### 方向 5.2 syscall trace 常驻环与一次性只读导出（2026-12-27）
+`opt/berry/build-type` 精确 `userdebug`/`eng` 且 `opt/berry/debug-gift` 恰为一字节 `1` 才注册派发入口。`bsh` 为 `berryctl trace --syscalls --dump N` 申请一次性 Event；`0x83` add-only op=13 签发、14 消费并限本线程、12 查条数或只读导出。独立 BSS 环复用 `berry-telface` 64 槽、96B 记录与 `berry.syscall-trace.v1`；仅白名单标量和固定脱敏占位，不读用户指针所指内容，调度环 op=2/7 不变。`berry syscall-trace --json RECEIPT` 复用原 `berryctl` parser，不另写解码器。
+
+`tools/smoke-syscall-trace.py --output out/logs/syscall-trace`：ARM64 release TCG `-icount shift=1,sleep=off` 六靴通过。UserDebug 12 条逐项对拍，73 条保留序号 9..72、`dropped=seq_gap=9`；Eng 6 条；二次申请后启用与读取均 `-13`。UserDebug 缺礼物、User 带礼物及生产无礼物均零 `BTRC` 且启用与读取 `-95`。首跑命令回显被调度日志穿插，重放原日志改按提示符分界，仍逐行严格对拍。宿主 berry 450、telface 69、berryctl 20 测通过，验收器自测拒 17 项变异。对比 `c6f7579f1` 正式 release，内核 `.text/.rodata/.data/.bss` 分别 `+6376/+4120/0/+8192 B`；svcmgr 四段大小均不变，`.bss_end=0x33090`，距 `0x34000` 余 3952 B，平像 212992 B。真机开销与生产追踪 **NOT_PROVEN**；跨线程追踪、traced 落盘 **NOT_RUN**。
