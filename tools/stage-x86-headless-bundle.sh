@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stage the x86 pure-Shell product disk as a release bundle (release.yml x86-image
 # job and the local rehearsal run the same commands): re-verify the built disk
-# against its sources, boot it under OVMF with the v14 serial dialogue, bind the
+# against its sources, boot it under OVMF with the v15 serial dialogue, bind the
 # evidence to the image digest, then lay out the stable internal names that
 # tools/release_assets.py renames to berryos-<version>-core-x86_64.*.
 #
