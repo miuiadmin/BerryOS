@@ -933,9 +933,10 @@ impl editor::TabSource for RealSrc {
 
     fn entries(&mut self, dir: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
         if fs_h() == 0 && archive_view() {
-            // 归档只读档：路径候选与 ls 同源（目录由条目路径推导）。
+            // 归档只读档：路径候选与 ls/cd 同一张单层目录视图（归档条目 + RAM
+            // 条目两表合并，显式空目录计入；目录先按 cwd 解析再取键）。
             let dir = core::str::from_utf8(dir).map_err(|_| ())?;
-            return bsh::x86archive::ls_of(&bsh::x86archive::list(), dir)
+            return bsh::x86ramfs::dir_view(&x86_abs(dir))
                 .map(|names| names.iter().map(|n| n.as_bytes().to_vec()).collect())
                 .ok_or(());
         }
@@ -5926,15 +5927,11 @@ fn archive_view() -> bool {
     ))
 }
 
-/// 归档档的目录列示：条目名经内核 ARCHIVE_LIST 单源取，目录由条目路径推导，
+/// 归档档的目录列示：与 cd/Tab 同一张单层目录视图——条目名经内核 ARCHIVE_LIST 与
+/// RAMFS_LIST 两表单源取，显式空目录在父视图恰列一次；目录按 cwd 解析后取键，
 /// 每名一行（与 dir_lines 同形）。
 fn archive_ls(dir: &str) -> Result<Vec<u8>, &'static str> {
-    // 归档条目 + RAM 文件/目录条目（同表去重排序；RAM 名不遮蔽归档名）；目录按 cwd 解析，
-    // 空 RAM 目录（只有目录条目）列出为空而非「不存在」。
-    let abs = x86_abs(dir);
-    let entry = abs.trim_start_matches('/').to_owned();
-    let names = bsh::x86ramfs::merged_names(&bsh::x86archive::list(), &bsh::x86ramfs::list());
-    bsh::x86archive::ls_of(&names, &entry).or_else(|| bsh::x86ramfs::is_ram_dir(&abs).then(Vec::new))
+    bsh::x86ramfs::dir_view(&x86_abs(dir))
         .map(|names| names.iter().flat_map(|n| [n.as_bytes(), b"\n"].concat()).collect())
         .ok_or("not found")
 }
@@ -5955,16 +5952,26 @@ fn cat_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
         // x86 归档只读档：RAM 文件优先，其次归档条目（内核 bsh-archive 表，
         // ARCHIVE_READ 分片聚合）；错误文案与 fs 档同形（not found）。
         if ramfs_view() {
-            let name = &x86_abs(name);
-            match bsh::x86ramfs::read(name) {
+            // 一次解析：RAM 面读绝对路径，归档面读同一把去前导斜杠的键——
+            // `cat /etc/motd`、`cd /etc; cat motd`、`cat ../etc/motd` 同字节。
+            // 仅当 RAM 明确回 NotFound 才回查归档（目录条目/坏名各自交代）；
+            // 诊断保留原始输入。
+            let target = bsh::x86ramfs::Target::parse(&bsh::x86ramfs::cwd(), name);
+            match bsh::x86ramfs::read(&target.abs) {
                 Ok(d) => return (d, 0),
-                // RAM 文件缺席 → 查归档（目录条目与坏名各自交代）。
                 Err(bsh::x86ramfs::Error::NotFound) => {}
                 Err(e) => {
                     writeln!(out, "bsh: cat: {}: {}", name, e.text()).unwrap();
                     return (Vec::new(), 1);
                 }
             }
+            return match bsh::x86archive::read(&target.key) {
+                Ok(d) => (d, 0),
+                Err(e) => {
+                    writeln!(out, "bsh: cat: {}: {}", name, e.text()).unwrap();
+                    (Vec::new(), 1)
+                }
+            };
         }
         return match bsh::x86archive::read(name) {
             Ok(d) => (d, 0),
@@ -6169,6 +6176,12 @@ fn mkdir_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
         return (Vec::new(), 2);
     }
     if fs_h() == 0 && ramfs_view() {
+        // §2.1 守卫在 usage 预检之后、点段折叠之前：根或末段为 `.`/`..` 的目标
+        // → bad path 码 1（折叠后就晚了——`rm d/.` 会删掉 d 本身）；原件不动。
+        if bsh::x86ramfs::dot_target(name) {
+            writeln!(out, "bsh: mkdir: {}: {}", name, bsh::x86ramfs::Error::BadName.text()).unwrap();
+            return (Vec::new(), 1);
+        }
         // RAM 文件档：目录 = 尾斜杠条目（父目录须存在；遮蔽归档名即 read-only archive）。
         return match bsh::x86ramfs::mkdir(&x86_abs(name)) {
             Ok(()) => (Vec::new(), 0),
@@ -6210,6 +6223,11 @@ fn rm_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
         return (Vec::new(), 2);
     }
     if fs_h() == 0 && ramfs_view() {
+        // 同 mkdir_output 的 §2.1 守卫：根或末段点段 → bad path 码 1，先于折叠。
+        if bsh::x86ramfs::dot_target(name) {
+            writeln!(out, "bsh: rm: {}: {}", name, bsh::x86ramfs::Error::BadName.text()).unwrap();
+            return (Vec::new(), 1);
+        }
         // 删 RAM 文件或空目录条目；归档条目只读（遮蔽名/缺席/非空由内核回码经 x86ramfs 文案交代）。
         return match bsh::x86ramfs::remove(&x86_abs(name)) {
             Ok(()) => (Vec::new(), 0),
@@ -6252,14 +6270,10 @@ fn cd_output(name: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
         return (Vec::new(), 1);
     }
     if fs_h() == 0 && ramfs_view() {
-        // RAM 目录档：cwd 由 bsh 自管（libc 无 fs 可 chdir）；目录存在 = RAM 目录条目
-        // 或归档条目前缀，否则 not found。
+        // RAM 目录档：cwd 由 bsh 自管（libc 无 fs 可 chdir）；目录存在与否问的
+        // 是 ls/Tab 同一张单层目录视图，否则 not found。
         let abs = x86_abs(name);
-        let entry = abs.trim_start_matches('/').to_owned();
-        let known = abs == "/"
-            || bsh::x86ramfs::is_ram_dir(&abs)
-            || (!entry.is_empty() && bsh::x86archive::ls_of(&bsh::x86archive::list(), &entry).is_some());
-        if !known {
+        if bsh::x86ramfs::dir_view(&abs).is_none() {
             writeln!(out, "bsh: cd: {}: not found", name).unwrap();
             return (Vec::new(), 1);
         }

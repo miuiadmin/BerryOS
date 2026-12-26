@@ -69,7 +69,6 @@ static mut BOOT_L2_DISPLAY: L2Table = L2Table([0; PTES_PER_TABLE]);
 /// L1[1]：RAM 区（`[0x4000_0000, 0x8000_0000)`，实际映 `[RAM_BASE, RAM_TOP)`）。
 #[link_section = ".bss.boot"]
 static mut BOOT_L2_RAM: L2Table = L2Table([0; PTES_PER_TABLE]);
-
 /// TTBR1 内核表（2b-0 引入）。条目与 BOOT_L1 同构——指向**同一对 L2 表**：
 /// 描述符输出的是 PA，与从哪张 L1 走查无关；`KERNEL_VA_BASE` bits[38:0]=0，
 /// 故 KVA[38:30] == PA[38:30]，高半 L1 索引镜像身份 L1 索引。2b-2 低半退役后
@@ -140,7 +139,7 @@ unsafe fn map_boot_device(l2: *mut L2Table, addr: usize) {
 /// 本函数与所调 paging 辅助全部落 `.text.boot` / 表落 `.bss.boot`（低半）。
 #[no_mangle]
 #[link_section = ".text.boot"]
-pub unsafe extern "C" fn build_boot_pt(alt: usize) {
+pub unsafe extern "C" fn build_boot_pt(alt: usize, _dtb_pa: usize) {
     // `&raw mut`：取静态裸指针，避开 `static_mut_refs` 借用告警（G0 单访问点）。
     let l1 = &raw mut BOOT_L1;
     let l2_low = &raw mut BOOT_L2_LOW;
