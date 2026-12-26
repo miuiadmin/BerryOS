@@ -4,7 +4,7 @@
 //! `berry-lifecycle` 状态 VMO 恢复」；跨版本/跨结构体布局变更时以 `abi_revision`
 //! 与 `schema_epoch` 强校验，防止误把旧版内存布局强塞进新编译 ELF。
 
-use crate::crc32;
+use crate::{classify_head, crc32, Frame, HeadKind, HEAD_V1, TAG_SAVED};
 
 pub const WARM_MAGIC: [u8; 4] = *b"BWRM";
 pub const WARM_HEAD_LEN: usize = 16;
@@ -26,6 +26,42 @@ pub enum WarmHandoffVerdict<'a> {
     ColdResetAbiMismatch { found: u16, expected: u16 },
     ColdResetSchemaDrift { found: u32, expected: u32 },
     ColdResetCorrupt,
+    ColdResetTimeout,
+}
+
+/// Validate a bounded snapshot, never a live writer's VMO. `state_save` wraps
+/// BWRM in the existing v1 lifecycle container. An absent SAVED means the
+/// deadline expired: even perfectly formed bytes are not a committed save.
+pub fn verify_saved_handoff(
+    saved: Option<Frame>,
+    snapshot: &[u8],
+    expected_abi: u16,
+    expected_epoch: u32,
+) -> WarmHandoffVerdict<'_> {
+    use WarmHandoffVerdict::*;
+    let Some(saved) = saved else {
+        return ColdResetTimeout;
+    };
+    let Some(blob) = snapshot.get(HEAD_V1..) else {
+        return ColdResetCorrupt;
+    };
+    let HeadKind::V1 {
+        counter,
+        payload_len,
+        crc,
+    } = classify_head(snapshot)
+    else {
+        return ColdResetCorrupt;
+    };
+    if saved.tag != TAG_SAVED
+        || saved.counter != counter
+        || payload_len as usize != blob.len()
+        || blob.len() > crate::PAYLOAD_CAP
+        || !crate::crc_matches(crc, blob)
+    {
+        return ColdResetCorrupt;
+    }
+    verify_warm_handoff(blob, expected_abi, expected_epoch)
 }
 
 pub fn encode_warm_handoff(
@@ -86,6 +122,65 @@ pub fn verify_warm_handoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifecycle_commit_binds_both_crcs_counter_and_deadline() {
+        use WarmHandoffVerdict::*;
+        let mut app = crate::Counter::new();
+        app.on_up();
+        let count = app.on_beat();
+        let mut frame = [0; crate::FRAME_SZ];
+        crate::encode_frame(&mut frame, TAG_SAVED, count);
+        let saved = Some(crate::decode_frame(&frame));
+        let mut snapshot = [0; HEAD_V1 + WARM_HEAD_LEN + 4];
+        let (head, blob) = snapshot.split_at_mut(HEAD_V1);
+        let n = encode_warm_handoff(blob, 2, 0, 7, &count.to_le_bytes()).unwrap();
+        crate::encode_head_v1(head.try_into().unwrap(), count, n as u32, crc32(blob));
+        assert_eq!(
+            verify_saved_handoff(saved, &snapshot, 2, 7),
+            RestoreOk(&count.to_le_bytes())
+        );
+        assert_eq!(
+            verify_saved_handoff(None, &snapshot, 2, 7),
+            ColdResetTimeout
+        );
+        assert_eq!(
+            verify_saved_handoff(saved, &snapshot, 1, 7),
+            ColdResetAbiMismatch {
+                found: 2,
+                expected: 1
+            }
+        );
+        assert_eq!(
+            verify_saved_handoff(saved, &snapshot, 2, 8),
+            ColdResetSchemaDrift {
+                found: 7,
+                expected: 8
+            }
+        );
+        for end in 0..snapshot.len() {
+            assert_eq!(
+                verify_saved_handoff(saved, &snapshot[..end], 2, 7),
+                ColdResetCorrupt
+            );
+        }
+        for at in [crate::CRC_OFF, crate::COUNTER_OFF, crate::PAYLOAD_LEN_OFF] {
+            snapshot[at] ^= 1;
+            assert_eq!(
+                verify_saved_handoff(saved, &snapshot, 2, 7),
+                ColdResetCorrupt
+            );
+            snapshot[at] ^= 1;
+        }
+        // A valid outer CRC cannot hide a bad BWRM CRC.
+        let (head, blob) = snapshot.split_at_mut(HEAD_V1);
+        blob[WARM_HEAD_LEN] ^= 1;
+        crate::encode_head_v1(head.try_into().unwrap(), count, n as u32, crc32(blob));
+        assert_eq!(
+            verify_saved_handoff(saved, &snapshot, 2, 7),
+            ColdResetCorrupt
+        );
+    }
 
     #[test]
     fn encoder_leaves_output_untouched_for_reserved_flags() {
