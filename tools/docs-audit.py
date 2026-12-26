@@ -17,6 +17,7 @@
 回执 berry.docs-audit.v1；--self-test 在内存中变异，不写仓库和临时目录。
 """
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -27,6 +28,15 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 INDEX = '索引.md'
 MASTER = 'BerryOS全栈整顿总纲-v1.0.md'
+# 轮次记录拆分（2026-12-26）：docs/轮次实施记录.md 冻结为历史台账（sha 钉死），
+# 新条目按 PR 各写 docs/rounds/<YYYY-MM-DD>-<slug>.md，不再并发追加同一文件。
+# docs/rounds/ 不进索引登记面（docs-audit 面 2 豁免），由下面的契约腿单独执法。
+ROUNDS_PREFIX = 'rounds/'
+ROUNDS_README = 'rounds/README.md'
+LEGACY_ROUNDS = '轮次实施记录.md'
+LEGACY_ROUNDS_SHA256 = 'd91e2b9b54a2000141c668bc05b948ab823da2b1ec15d74da7778abf8fecfe04'
+ROUND_NAME_RE = re.compile(r'^rounds/(\d{4}-\d{2}-\d{2})-[A-Za-z0-9][A-Za-z0-9._-]*\.md$')
+ROUND_HEADING_RE = re.compile(r'^### \S.*（(\d{4}-\d{2}-\d{2})）\s*$')
 
 ARCHIVE_TOKENS = ('已被取代', '历史归档', '归档-历史记录', '归档', 'superseded', 'historical')
 
@@ -207,7 +217,9 @@ def run(root: Path):
 
 def audit(documents, explicit):
     """三面对账；自检与真仓用同一判据，漂移抛 ValueError。"""
-    files = set(documents)
+    all_files = set(documents)
+    rounds = {f for f in all_files if f.startswith(ROUNDS_PREFIX)}
+    files = all_files - rounds
     if not {INDEX, MASTER} <= files:
         raise ValueError(f'审计入口缺席: {sorted({INDEX, MASTER} - files)}')
     labels = index_labels(documents[INDEX])
@@ -269,6 +281,40 @@ def audit(documents, explicit):
     if non_current < LEDGER_DECLARED:
         drift.append(f'非现行总数 {non_current} < 淘汰账声明 {LEDGER_DECLARED}')
 
+    # —— 面 4：轮次记录冻结 + docs/rounds 分条契约（2026-12-26 冲突根治）——
+    legacy = documents.get(LEGACY_ROUNDS)
+    if legacy is None:
+        drift.append(f'轮次记录缺失: docs/{LEGACY_ROUNDS}')
+    elif hashlib.sha256(legacy.encode('utf-8')).hexdigest() != LEGACY_ROUNDS_SHA256:
+        drift.append(
+            f'docs/{LEGACY_ROUNDS} 已冻结（sha 漂移）：新条目请写入 docs/rounds/<YYYY-MM-DD>-<slug>.md'
+            '（格式见 docs/rounds/README.md），不再向共享台账追加')
+    seen_heading = {line.strip(): LEGACY_ROUNDS
+                    for line in (legacy or '').splitlines() if line.startswith('### ')}
+    for f in sorted(rounds):
+        if f == ROUNDS_README:
+            continue
+        text = documents[f]
+        m = ROUND_NAME_RE.match(f)
+        if not m:
+            drift.append(f'rounds 文件名不合契约: {f}（应为 docs/rounds/YYYY-MM-DD-slug.md）')
+            continue
+        day = m.group(1)
+        text_lines = [ln for ln in text.splitlines() if ln.strip()]
+        if not text_lines or not text_lines[0].startswith('### '):
+            drift.append(f'rounds 缺条目头: {f}（首行须为 ### 方向 …（{day}））')
+            continue
+        hm = ROUND_HEADING_RE.match(text_lines[0])
+        if hm is None or hm.group(1) != day:
+            drift.append(f'rounds 条目头日期不合契约: {f}（应为 ### 方向 …（{day}））')
+        if not '\n'.join(text_lines[1:]).strip():
+            drift.append(f'rounds 条目缺正文: {f}')
+        heading = text_lines[0].strip()
+        if heading in seen_heading:
+            drift.append(f'轮次条目重复: {seen_heading[heading]} 与 {f} 标题相同 [{heading}]')
+        else:
+            seen_heading[heading] = f
+
     if drift:
         raise ValueError('; '.join(drift))
 
@@ -283,6 +329,7 @@ def audit(documents, explicit):
         'settled_note': note,
         'summary_note': note,
         'index_files': len(files),
+        'rounds_files': len(rounds) - (1 if ROUNDS_README in rounds else 0),
         'ledger_files': len(ledger),
         'non_current_files': non_current,
         'drift_fixed': [
@@ -341,6 +388,21 @@ def self_test() -> int:
     master = docs[MASTER]
     expect_red('总纲 §4.1 声明 72 件', {MASTER: master.replace('73 件定稿基准', '72 件定稿基准', 1)})
     expect_red('核心摘要漂移', {MASTER: master.replace('SDK-2 四件', 'SDK-2 三件', 1)})
+
+    # 面 4 变异（docs/rounds 拆分）：冻结哈希、文件名、日期头、重复条目；合法新条目应绿。
+    expect_red('已冻结', {LEGACY_ROUNDS: docs[LEGACY_ROUNDS]
+                          + '\n### 方向 99 追加（2026-12-26）\n测试。\n'})
+    good_round = '### 方向 99 测试条目（2026-12-27）\n本轮测试。\n'
+    expect_red('rounds 文件名不合契约', {'rounds/not-a-date.md': good_round})
+    expect_red('rounds 条目头日期不合契约',
+               {'rounds/2026-12-27-test.md': '### 方向 99 测试条目（2026-12-28）\n本轮测试。\n'})
+    first_legacy_heading = next(l for l in docs[LEGACY_ROUNDS].splitlines() if l.startswith('### '))
+    expect_red('轮次条目重复', {'rounds/2026-12-27-dup.md': first_legacy_heading + '\n重复。\n'})
+    legs += 1
+    try:
+        audit({**docs, 'rounds/2026-12-27-test.md': good_round}, EXPLICIT_SETTLED)
+    except ValueError as e:
+        raise AssertionError(f'合法 rounds 新条目应绿却红: {e}') from e
 
     print(f'docs-audit self-test: PASS（{legs} 变异全红 + 基线绿）')
     return 0
