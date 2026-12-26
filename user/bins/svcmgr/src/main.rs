@@ -1155,6 +1155,20 @@ static FS_A: AtomicU32 = AtomicU32::new(0);
 /// Only this supervisor holds the client. Never a source of application gifts.
 static FS_CONTROL: AtomicU32 = AtomicU32::new(0);
 
+/// Supervisor-local nonzero request sequence for fsmgr sandbox forks/releases.
+/// The value is a routing key only; generation checks use the original fork
+/// request number carried in RELEASE_SANDBOX's body.
+static FS_SANDBOX_TXID: AtomicU32 = AtomicU32::new(0);
+
+fn next_fs_sandbox_txid() -> u32 {
+    let mut txid = FS_SANDBOX_TXID.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if txid == 0 {
+        FS_SANDBOX_TXID.store(1, Ordering::Relaxed);
+        txid = 1;
+    }
+    txid
+}
+
 
 /// 监督子柄（裁决四-d）：launcher spawn Ok 留存（`reap` 全链柄集），
 /// 稳态 loop 非阻塞探活用；None = 无 launcher（rootfs 形/已收口）。
@@ -4256,7 +4270,8 @@ fn desktop_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handl
 // 链启停）。常态（无哨兵）：通道不建、wait 位不排、零新行零漂移。
 //
 // strand 裁决（#231 已钉 v1 接受域）：稳态 stop 后旧端点 strand、客户端
-// 自愈——沿用既定文档表述。
+// 自愈——沿用既定文档表述。该 boot/desktop 控制窗口与 `$appdata` 租约
+// 生命周期无关；后者由 app_reap_tail 经 FS_CONTROL 显式撤回。
 static DESKTOP_STEADY_SVC: AtomicU32 = AtomicU32::new(0);
 
 /// 驱动子进程句柄（一次性、无重启帽——死亡仅 reap 清场）。
@@ -4796,6 +4811,8 @@ fn desktop_run_sub(console: Handle, action: &[u8], data_off: u64, data_len: u64)
 }
 
 // 桌面运行期首片：只在 boot 自检窗执行。此时监督循环尚未开始，无并发 reap。
+// 该「boot 窗」限定只约束 desktop 四链，不限制 sandbox lease 的
+// AppSpawnTail/reap 补偿路径。
 // 四个 CHILD 的所有权不提前取走：终止或 reap 失败均留痕，不伪造 mask=0。
 fn desktop_rt_children() -> [*mut Option<ChildHandles>; 4] {
     [core::ptr::addr_of_mut!(GUIFBD_CHILD), core::ptr::addr_of_mut!(INPUTD_CHILD),
@@ -4852,7 +4869,8 @@ fn desktop_rt_start(console: Handle) -> bool {
     close_frame(fx);
     launcher_respawn(console);
     if !desktop_rt_live() { return false; }
-    // 全部在场才提交模型，部分失败由 status 的实槽并集暴露。
+    // 全部在场才提交模型，部分失败由 status 的实槽并集暴露；此模型位
+    // 仅是 desktop 运行位，不是 `$appdata` 端点存活/租约的判据。
     let ov = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
     for i in 0..svcctl::DESKTOP_SLOTS.len() {
         if ov.start_slot(i).is_err() { return false; }
@@ -7565,7 +7583,8 @@ fn wm_subscribe_deliver(console: Handle, fx_a: Handle) {
 /// take 迁出（wmd 侧对 ST_FULL/畸形拒收面自行 close 随行）——**两态返回
 /// 后调用方对 srv 零收口义务**；未达本函数的调用方自建失败路自收。
 /// `$appdata` 沙箱派生 RPC：向 fsmgr 请求为 `app_id` 派生限域 `/DATA/<APP_ID>/` 的专属 fs 通道。
-fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<Handle> {
+/// 返回私端点与原始 fork_txid；后者只用于后续 RELEASE_SANDBOX 的精确代数匹配。
+fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<(Handle, u32)> {
     let (rep_a, rep_b) = channel_pair_try()?;
     let (sb_a, sb_b) = match channel_pair_try() {
         Some(p) => p,
@@ -7575,8 +7594,9 @@ fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<Handle> {
             return None;
         }
     };
+    let fork_txid = next_fs_sandbox_txid();
     let mut req = [0u8; 40];
-    let n = match fsp::encode_fork_sandbox(&mut req, 1, app_id) {
+    let n = match fsp::encode_fork_sandbox(&mut req, fork_txid, app_id) {
         Some(n) => n,
         None => {
             for h in [rep_a, rep_b, sb_a, sb_b] {
@@ -7611,12 +7631,71 @@ fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<Handle> {
     let mut nh = 0usize;
     let r = berry_channel_recv(rep_a, rep.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh);
     let _ = berry_handle_close(rep_a);
-    if r == 0 && nb == fsp::HDR && rep[0] == fsp::ST_OK && fsp::hdr_txid(&rep[..nb]) == Some(1) {
-        Some(sb_a)
+    if r == 0 && nb == fsp::HDR && rep[0] == fsp::ST_OK && fsp::hdr_txid(&rep[..nb]) == Some(fork_txid) {
+        Some((sb_a, fork_txid))
     } else {
         let _ = berry_handle_close(sb_a);
         None
     }
+}
+
+/// Release one sandbox generation through the supervisor-only control end.
+/// The endpoint is invalidated by fsmgr before its acknowledgement is sent;
+/// a bounded retry makes a lost ACK harmless (the second response is ST_NOENT
+/// for an already-released generation). No signal or polling path is involved.
+fn fs_release_sandbox_rpc(fork_txid: u32) -> bool {
+    if fork_txid == 0 {
+        return true;
+    }
+    let control = FS_CONTROL.load(Ordering::Relaxed);
+    if control == 0 {
+        return false;
+    }
+    for _ in 0..2 {
+        let Some((rep_a, rep_b)) = channel_pair_try() else { continue };
+        let request_txid = next_fs_sandbox_txid();
+        let mut req = [0u8; fsp::HDR + 4];
+        let Some(n) = fsp::encode_release_sandbox(&mut req, request_txid, fork_txid) else {
+            let _ = berry_handle_close(rep_a);
+            let _ = berry_handle_close(rep_b);
+            continue;
+        };
+        let hs = [rep_b];
+        let start = now();
+        let sent = loop {
+            let s = berry_channel_send(control, req.as_ptr(), n, hs.as_ptr(), 1);
+            if s == 0 {
+                break true;
+            }
+            if s != BERRY_ERR_BUSY || !busy_wait(control, start) {
+                break false;
+            }
+        };
+        if !sent {
+            let _ = berry_handle_close(rep_a);
+            let _ = berry_handle_close(rep_b);
+            continue;
+        }
+        let mut obs = 0u64;
+        if berry_object_wait_one(rep_a, SIGNAL_READABLE, now() + BLKD_REPLY_CAP, &mut obs) != 0 {
+            let _ = berry_handle_close(rep_a);
+            continue;
+        }
+        let mut rep = [0u8; fsp::HDR];
+        let mut nb = rep.len();
+        let mut nh = 0usize;
+        let got = berry_channel_recv(rep_a, rep.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh);
+        let _ = berry_handle_close(rep_a);
+        if got == 0
+            && nh == 0
+            && nb == fsp::HDR
+            && fsp::hdr_txid(&rep[..nb]) == Some(request_txid)
+            && (rep[0] == fsp::ST_OK || rep[0] == fsp::ST_NOENT)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn wm_attach_rpc(h: Handle, srv: Handle, cli: Handle, role: u8) -> Result<(u32, u16), ()> {
@@ -9202,7 +9281,7 @@ fn app_launch(
         }
     };
     let wants_fs = files.is_some();
-    let [rootfs_dup, fs_dup] = files.unwrap_or([0, 0]);
+    let ([rootfs_dup, fs_dup], sandbox_txid) = files.unwrap_or(([0, 0], 0));
     // —— GUI 通道授权（波 4 侦察 §二起接线；K1 per-app 通道化换轨）：
     //    [ui] 词在场的 app 建专属 wm 通道——`channel_pair()` 新建对
     //    （srv=本端随行迁给 wmd、cli=交接端给 app）+ attach RPC
@@ -9251,6 +9330,9 @@ fn app_launch(
         let (mut wm_srv, cli) = match channel_pair_try() {
             Some(p) => p,
             None => {
+                if sandbox_txid != 0 && !fs_release_sandbox_rpc(sandbox_txid) {
+                    eco_app(console, id, b"fs release");
+                }
                 if wants_fs {
                     let _ = berry_handle_close(rootfs_dup);
                     let _ = berry_handle_close(fs_dup);
@@ -9324,6 +9406,9 @@ fn app_launch(
                 }
             }
             if wants_fs {
+                if sandbox_txid != 0 && !fs_release_sandbox_rpc(sandbox_txid) {
+                    eco_app(console, id, b"fs release");
+                }
                 if berry_handle_close(rootfs_dup) != 0 || berry_handle_close(fs_dup) != 0 {
                     trap();
                 }
@@ -9430,6 +9515,13 @@ fn app_launch(
     );
     match spawned {
         Err(()) => {
+            // A spawn failure can happen before gifts migrate (Fresh) or
+            // after they were queued (Migrated).  In both cases the fsmgr
+            // lease is independent of the child and must be explicitly
+            // compensated before this path returns.
+            if sandbox_txid != 0 && !fs_release_sandbox_rpc(sandbox_txid) {
+                eco_app(console, id, b"fs release");
+            }
             // spawn Err 默认全在 env send 前（berry-exec 契约）：本表零
             // take，fresh 私有对原值都在——关掉（vblk Err-path close 同款
             // 纪律）。**约束②（2026-11-22 SETTINGS 尸检）nomem 例外形**：
@@ -9576,6 +9668,9 @@ fn app_launch(
                     wm_sid,
                     // 输入通道服务端（简报 S5）：回执随行 dup 的源；reap 面关。
                     input_srv: in_srv,
+                    // `$appdata` lease generation; release is idempotent and
+                    // runs at the start of app_reap_tail.
+                    sandbox_txid,
                     // 入表时刻（记账面——见字段注）。
                     spawn_ns: spawn_at,
                     // 首触时刻 = 拉起时刻（LRU 驱逐选老序源——使用信号
@@ -10315,6 +10410,9 @@ struct AppSpawnTail {
     /// 随尾账关掉（[`app_reap_tail`]——三条出表路径都经它）。0 = 没建（输入对
     /// 建不出，或应用无 wm 面）。
     input_srv: Handle,
+    /// Original fsmgr sandbox fork generation.  Zero for non-sandbox apps;
+    /// released through FS_CONTROL before reap closes the remaining tail.
+    sandbox_txid: u32,
     /// 拉起时刻（`now()` 同源 CLOCK_MONOTONIC ns）：入表序记账（2026-11-21
     /// 真机场 4 槽满案立法面——槽序只反映首空槽扫描序，不可作入表序用；
     /// boot 批同步形同赋值，语义无害——boot 尾不入 APP_CHILDREN）。驱逐
@@ -10392,8 +10490,14 @@ fn app_nowin_detail(console: Handle, id: &[u8], secs: u64, tail: &[u8; APP_TAIL_
 /// `detail` = 稳态监督路（真异常退出时追加退出码数值行 + 输出尾部——GUI
 /// 根修契约 C7；boot 批与回收路传 false，字节零漂）。
 fn app_reap_tail(console: Handle, t: AppSpawnTail, killed: bool, detail: bool) -> bool {
-    let AppSpawnTail { child, out_s, stdout_c, id, id_len, ledger, eof_seen, wm_det, wm_srv_id: _wm_srv_id, wm_sid: _wm_sid, input_srv, spawn_ns: _spawn_ns, last_touch_ns: _last_touch_ns, tail, tail_len, mut diag, win_seen: _, nowin_reported: _, nowin_tries: _ } = t;
+    let AppSpawnTail { child, out_s, stdout_c, id, id_len, ledger, eof_seen, wm_det, wm_srv_id: _wm_srv_id, wm_sid: _wm_sid, input_srv, sandbox_txid, spawn_ns: _spawn_ns, last_touch_ns: _last_touch_ns, tail, tail_len, mut diag, win_seen: _, nowin_reported: _, nowin_tries: _ } = t;
     let id = &id[..id_len];
+    // Release the fsmgr lease before waiting for the child.  This covers
+    // ordinary exit, supervisor terminate/reap, and a stale/lost ACK retry;
+    // fsmgr's exact-generation match makes repeated calls harmless.
+    if sandbox_txid != 0 && !fs_release_sandbox_rpc(sandbox_txid) {
+        eco_app(console, id, b"fs release");
+    }
     // 等通道的稳态诊断行最后补一次发：这一槽随后销毁，没有下一轮了（还满就随槽丢掉——
     // 那一行在尾部环形缓冲里，真异常退出的转储照样带出来）。
     diag.flush(id, &mut ConsolePort(console));

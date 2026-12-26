@@ -1,0 +1,117 @@
+//! Private sandbox lease bookkeeping shared by the bare-metal service and its
+//! host model.  The endpoint handle is opaque to this module; only the
+//! supervisor-issued `fork_txid` identifies a lease generation.
+
+pub const APP_ID_MAX: usize = 24;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SandboxLease {
+    pub h: u32,
+    pub fork_txid: u32,
+    pub id: [u8; APP_ID_MAX],
+    pub id_len: usize,
+}
+
+impl SandboxLease {
+    pub const EMPTY: Self = Self {
+        h: 0,
+        fork_txid: 0,
+        id: [0; APP_ID_MAX],
+        id_len: 0,
+    };
+}
+
+/// Insert one lease in the bounded table.  `false` means the table is full or
+/// the generation is already present; no existing slot is touched.
+pub fn insert<const N: usize>(
+    slots: &mut [SandboxLease; N],
+    len: &mut usize,
+    endpoint: u32,
+    fork_txid: u32,
+    id: &[u8],
+) -> bool {
+    if *len >= N || endpoint == 0 || fork_txid == 0 || id.is_empty() || id.len() > APP_ID_MAX {
+        return false;
+    }
+    if slots[..*len].iter().any(|slot| slot.fork_txid == fork_txid) {
+        return false;
+    }
+    let mut entry = SandboxLease::EMPTY;
+    entry.h = endpoint;
+    entry.fork_txid = fork_txid;
+    entry.id_len = id.len();
+    entry.id[..id.len()].copy_from_slice(id);
+    slots[*len] = entry;
+    *len += 1;
+    true
+}
+
+/// Remove one exact generation.  A stale/wrong-generation request is a
+/// no-op and returns `None`; callers can acknowledge it with ST_NOENT.
+pub fn take<const N: usize>(
+    slots: &mut [SandboxLease; N],
+    len: &mut usize,
+    fork_txid: u32,
+) -> Option<SandboxLease> {
+    let index = slots[..*len]
+        .iter()
+        .position(|slot| slot.fork_txid == fork_txid)?;
+    *len -= 1;
+    let out = slots[index];
+    slots[index] = slots[*len];
+    slots[*len] = SandboxLease::EMPTY;
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const N: usize = 12;
+
+    fn table() -> ([SandboxLease; N], usize) {
+        ([SandboxLease::EMPTY; N], 0)
+    }
+
+    #[test]
+    fn twelve_plus_two_wait_slots_and_thirteenth_refusal() {
+        let (mut slots, mut len) = table();
+        for txid in 1..=N as u32 {
+            assert!(insert(&mut slots, &mut len, 100 + txid, txid, b"APP"));
+        }
+        assert_eq!(len + 2, 14);
+        assert!(!insert(&mut slots, &mut len, 999, 13, b"APP"));
+        assert_eq!(len, N);
+        assert_eq!(slots[0].fork_txid, 1);
+    }
+
+    #[test]
+    fn release_one_admits_one_and_wrong_generation_is_noop() {
+        let (mut slots, mut len) = table();
+        for txid in 1..=N as u32 {
+            assert!(insert(&mut slots, &mut len, 100 + txid, txid, b"APP"));
+        }
+        assert!(take(&mut slots, &mut len, 4).is_some());
+        assert_eq!(len, N - 1);
+        assert!(insert(&mut slots, &mut len, 999, 13, b"APP"));
+        assert_eq!(len, N);
+        assert!(take(&mut slots, &mut len, 4).is_none());
+        assert_eq!(len, N);
+    }
+
+    #[test]
+    fn same_id_has_distinct_generations() {
+        let (mut slots, mut len) = table();
+        for txid in 1..=13 {
+            if txid <= N as u32 {
+                assert!(insert(&mut slots, &mut len, 200 + txid, txid, b"SAME"));
+            } else {
+                assert!(!insert(&mut slots, &mut len, 200 + txid, txid, b"SAME"));
+                assert!(take(&mut slots, &mut len, 1).is_some());
+                assert!(insert(&mut slots, &mut len, 200 + txid, txid, b"SAME"));
+            }
+        }
+        assert_eq!(len, N);
+        assert!(slots[..len].iter().all(|s| s.id[..s.id_len] == *b"SAME"));
+    }
+}

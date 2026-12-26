@@ -6,6 +6,10 @@
 //! [`encode_desktop_status_rep`]（6B 四元组）。运行期四链拉起（guifbd→
 //! inputd→wmd→launcher 的通道拓扑重建）与 install 中途失败整组回退为
 //! 后续片（本轮 install = svcctl 模型的资产面，运行位图不谎报）。
+//! `$appdata` 私端租约的撤回不走本协议：由 `svcmgr` 以 `FS_CONTROL` 向
+//! `fsmgr` 发送 experimental `OP_RELEASE_SANDBOX`，在 `AppSpawnTail/reap`
+//! 与 Fresh/Migrated 失败面做有界补偿；本库的桌面引用计数不再被解释为
+//! 文件沙箱端点的生命周期证据。
 //!
 //! 遵循十维整顿硬裁决 #3 与 #5：
 //! - **独立协议**：不挤占已冻结 256B/18 槽的 `berry-psproto` v1，以 [`SVCCTL_MAGIC`]（`0x53`）
