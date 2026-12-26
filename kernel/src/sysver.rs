@@ -4,7 +4,7 @@
 //! 缺位）。本模块把版本身份烙进**只读 1 页 VMO**：结构体全部字段 = 编译期
 //! env!/cfg! 常量（`build.rs` 的 BERRY_GIT_IDENT/BERRY_RUSTC_VER + Cargo
 //! CARGO_PKG_VERSION + `abi_gen::BERRY_PLATFORM_LEVEL`），整页像在 const
-//! 上下文成像——零运行时取数、boot 写入即拷贝。
+//! 上下文成像。独立尾窗只读转交本靴产品名戳，不参与任何启动策略。
 //!
 //! 内容布局（双路共享合同，逐字段冻结）：
 //! ```text
@@ -15,6 +15,7 @@
 //! offset 12  semver maj/min/patch u16×3（= CARGO_PKG_VERSION 编译期解析）
 //! offset 18  flags u16（bit0 = debug_assertions）
 //! offset 20  起 NUL 结尾字符串两段连续：git ident → rustc 短版（总长 ≤128B）
+//! offset 256 product-form：16 B ASCII，尾部补零；无戳或坏戳全零
 //! ```
 //! 交付：boot fb GOP 相位插 svcmgr 表**第 9 插 0x0001_0009**（与第 8 插
 //! H_PRESSURE 同分支；rights READ——版本面禁写，权限在 handle 不在对象）。
@@ -27,6 +28,8 @@
 //! 干净镜像没法比字节（来路与数字见 [`GIT_IDENT_CAP`] 文档）。
 
 use berry_mm::va::PAGE_SIZE;
+use berry_svcctl::{FORM_CAP, FORM_OFF};
+use core::sync::atomic::{AtomicU8, Ordering};
 use crate::abi_gen::BERRY_PLATFORM_LEVEL;
 use crate::mm;
 use crate::vmo::Vmo;
@@ -215,6 +218,24 @@ pub const SYSVER_IMAGE: [u8; PAGE_SIZE] = build_image();
 /// 有效长包括 v1 前缀和固定偏移的完整版本记录；旧读端仍只取 v1。
 pub const SYSVER_LEN: usize = VERSION_EXT_END;
 
+const _: () = assert!(SYSVER_LEN <= FORM_OFF && FORM_OFF + FORM_CAP <= PAGE_SIZE);
+static PRODUCT_FORM: [AtomicU8; FORM_CAP] = [const { AtomicU8::new(0) }; FORM_CAP];
+
+/// The sole writer runs before rootfs handoff, VMO creation and SMP. Check
+/// framing only: the kernel neither knows form names nor selects a policy.
+pub(super) fn capture_form(src: &impl berry_bpface::ByteSource) {
+    let Some((off, len)) = berry_bpface::find_in(src, b"etc/product-form") else { return };
+    let mut bytes = [0; FORM_CAP];
+    if !(1..=FORM_CAP).contains(&len) || !src.read_at(off, &mut bytes[..len])
+        || !bytes[..len].iter().all(|b| b.is_ascii_lowercase() || *b == b'-')
+    {
+        return;
+    }
+    for (dst, byte) in PRODUCT_FORM.iter().zip(bytes) {
+        dst.store(byte, Ordering::Relaxed);
+    }
+}
+
 /// boot 建 version VMO：1 页 `create + commit + write` 三连（fbinfo VMO
 /// 同款页模型零新变体）+ 写入编译期页像。调用方持 VMO 以 READ-only rights
 /// 进表（「只读 dup 交付」——内核不留柄，权限在 handle 不在对象）。
@@ -222,6 +243,7 @@ pub fn build_vmo() -> Option<Vmo> {
     let mut vmo = Vmo::create(PAGE_SIZE).ok()?;
     vmo.commit(mm::frames(), 0, PAGE_SIZE).ok()?;
     vmo.write(0, &SYSVER_IMAGE[..SYSVER_LEN]).ok()?;
+    vmo.write(FORM_OFF, &PRODUCT_FORM.each_ref().map(|b| b.load(Ordering::Relaxed))).ok()?;
     Some(vmo)
 }
 

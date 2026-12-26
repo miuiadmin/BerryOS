@@ -3181,6 +3181,10 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // 2156B——rootfs 相第 8 标记）；prompt/交互为化妆面。此刻拉起 =
     // app 批已收口（下方 Ok 面关 fs_a_h；「bsh 恢复 fs_a 队列唯一读者」
     // 是当年的理由，应答私有化后只是历史）。
+    // Snapshot before handing stdin to bsh: the shell itself has not yet
+    // acknowledged serial management. Never infer that from its ELF.
+    let mut snapshot = [0u8; 230];
+    let ready = product_ready(console, bsh_geom.is_some(), fs_child.as_ref(), &mut snapshot);
     if let Some((off, len)) = bsh_geom {
         // DUPLICATE 位（P3-1 dup 执法）：本 rootfs_dup 流 bsh 成
         // rootfs_h()——bsh fs_gifts/net_gifts 再 dup 铸孙辈 gift（uu/fat/
@@ -3239,6 +3243,10 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         } else {
             &gifts[..1]
         };
+        let mut boot_env: [&[u8]; 2] = [&[]; 2];
+        let count = prod_form() as usize;
+        if prod_form() { boot_env[0] = fontgift::prod_form_lines()[0]; }
+        boot_env[count] = &snapshot[..ready];
         if spawn_rootfs_elf(
             H_ROOTFS,
             &SpawnSpec {
@@ -3259,7 +3267,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                 // 跳过 boot 自验链直进交互循环（同 `--no-selftest` 机理）。自验链 spawning
                 // 几十个测试子进程、约 45 条串口标记，与启动器装字库抢 CPU；ktest 形照旧
                 // 全链（导空片 = 消息流逐字节零漂）。
-                env: if prod_form() { fontgift::prod_form_lines() } else { &[] },
+                env: &boot_env[..count + (ready != 0) as usize],
                 boot_role: false,
             },
         )
@@ -4938,6 +4946,45 @@ fn desktop_run_sub(console: Handle, action: &[u8], data_off: u64, data_len: u64)
         trap();
     }
     got > 0
+}
+
+/// Same boot-only CHILD slots as the desktop supervisor; no new wait set,
+/// polling loop or global state. The sysver page, never a GUI/board heuristic,
+/// supplies the name that authenticates the separately assembled probe list.
+#[inline(never)]
+fn product_ready(console: Handle, shell: bool, fs: Option<&ChildHandles>, env: &mut [u8]) -> usize {
+    use svcmgr::product_ready::{snapshot, Observed};
+    let mut form = [0; svcctl::FORM_CAP];
+    let h = H_VER_EFF.load(Ordering::Relaxed);
+    let _ = berry_vmo_read(h, form.as_mut_ptr(), svcctl::FORM_OFF as u64, form.len());
+    let form = &form[..form.iter().position(|&b| b == 0).unwrap_or(form.len())];
+    let mut contract = [0; 128];
+    let bytes = match cpio_find(H_ROOTFS, b"etc/product-contract") {
+        None if form.is_empty() => return 0, // legacy unconfigured boot
+        Some((off, len)) if len <= contract.len() as u64
+            && berry_vmo_read(H_ROOTFS, contract.as_mut_ptr(), off, len as usize) == 0 => &contract[..len as usize],
+        _ => &[][..],
+    };
+    let live = |child: Option<&ChildHandles>| child.is_some_and(|c| {
+        let mut signals = 0;
+        berry_object_wait_one(c.hp, SIGNAL_TERMINATED, 0, &mut signals) == BERRY_ERR_AGAIN
+    });
+    // SAFETY: boot and supervision are serialized; borrow each slot only for the poll.
+    let [display, input, wm, launcher] = desktop_rt_children().map(|slot| live(unsafe { &*slot }.as_ref()));
+    let obs = Observed {
+        screen: h == H_VER, // slot 9 iff the existing H_FB VMO probe succeeded
+        display, input, wm, launcher,
+        appd: APP_SVC.load(Ordering::Relaxed) != 0,
+        block: BLK_OK.load(Ordering::Relaxed) != 0,
+        fs: live(fs), shell,
+        net: NET_A.load(Ordering::Relaxed) != 0,
+        devmgr: cpio_find(H_ROOTFS, b"bin/devmgr").is_some(),
+    };
+    let mut line = [0; svcctl::SVCCTL_FRAME_MAX];
+    let Some((n, end)) = snapshot(form, bytes, obs, env, &mut line)
+        .or_else(|| snapshot(form, &[], obs, env, &mut line)) else { return 0 };
+    let _ = send_retry(console, line.as_ptr(), end);
+    n
 }
 
 // 桌面运行期首片：只在 boot 自检窗执行。此时监督循环尚未开始，无并发 reap。

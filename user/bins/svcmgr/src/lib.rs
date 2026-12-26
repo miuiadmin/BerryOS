@@ -18,6 +18,7 @@ pub mod desktop_control;
 pub mod fontgift;
 pub mod fs_gifts;
 pub mod fs_watch;
+pub mod product_ready;
 pub mod sigproto;
 pub mod version;
 pub mod wakehints;

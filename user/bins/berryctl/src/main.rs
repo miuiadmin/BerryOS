@@ -1286,6 +1286,20 @@ fn desktop_cmd(action: &str) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let sub = args.get(1).map(String::as_str).unwrap_or("");
+    if sub == "ready" {
+        if args.len() != 2 { eprintln!("usage: berryctl ready"); exit(2); }
+        let ch = gift2_h();
+        let mut frame = [0; svcctl::SVCCTL_FRAME_MAX];
+        let (mut n, mut nh) = (frame.len(), 0);
+        if ch != 0 && berry_channel_recv(ch, frame.as_mut_ptr(), &mut n, std::ptr::null_mut(), &mut nh) == 0 {
+            if let Some(line) = berryctl::ready_output(&frame[..n]) {
+                print!("{line}");
+                exit(0);
+            }
+        }
+        eprintln!("berryctl: no product boot snapshot");
+        exit(1);
+    }
     // `power` 早分支（桌面UX刀D）：走内核 PSCI SYSTEM_OFF（0x88），非
     // psproto RPC 面——无 svcmgr gift 亦可调（bsh 手跑档同形）。成功 =
     // 不归（整机退出）；失败 stderr 一行诊断 + exit 1（无 PSCI 拓扑
@@ -1452,7 +1466,7 @@ fn main() {
         "ps" => OP_PS_LIST,
         "mem" => OP_MEM,
         _ => {
-            eprintln!("usage: berryctl ver|ps|mem|power|trace[--json|--v1]|powertop|stats[--json]");
+            eprintln!("usage: berryctl ready|ver|ps|mem|power|trace[--json|--v1]|powertop|stats[--json]");
             exit(1);
         }
     };

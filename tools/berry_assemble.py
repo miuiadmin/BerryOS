@@ -31,6 +31,9 @@ r"""berry_assemble——产品配置层组装器 v0（V13 实施刀，ADR #82「
                                              #   =<abs> 整条 name=path）。locale
                                              #   等余投放件仍归全产线（读者未在册
                                              #   ——最小刀不预产）
+                                             #   ARM 产品另产只读形态戳与探测合同
+  berry_assemble.py --inject-product PLAN EMIT ROOTFS INITRD
+                                             # 核计划与实戳后经 cpio_filter 注入
   berry_assemble.py --sample                 # 打印内置样例 product.toml（体验起点）
   berry_assemble.py --selftest               # 自检：合成基准全谱（正例 + 拒面逐型；
                                              #   零构建依赖、零仓外写入）
@@ -317,6 +320,8 @@ TRUST_PK_ENTRY = "etc/trust-pk"   # 装载守卫锚归档名（svcmgr cpio_find 
 # sched_slice_hz 换算 slice_cycles / intent_default 新任务缺省 intent
 # ——内核实施窗 = 调度 lane 收工后，sched/kernel 系并行 lane 占用件）。
 BOOT_PARAMS_ENTRY = "etc/boot-params.toml"
+FORM_ENTRY = "etc/product-form"
+CONTRACT_ENTRY = "etc/product-contract"
 
 
 class Reject(Exception):
@@ -1853,6 +1858,59 @@ def serialize_boot_params(prod: Product) -> bytes:
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
+# P1 probe mask, in svcmgr::product_ready::PROBES order. Unknown claims set
+# the uninstrumented bit instead of disappearing from the runtime contract.
+PROBE_KEYS = (
+    ("storage:block", "drv-block"), ("mgmt:net", "mgmt-net"),
+    ("mgmt:serial", "mgmt-serial", "bsh"), ("net:stack", "drv-net"),
+    ("display:primary",), ("svc-fs", "storage:fs"), ("devmgr",),
+    ("guifbd",), ("gui-inputd",), ("gui-wmd",), ("watch-shell",),
+    ("berry-launcher", "desktop-shell", "phone-shell", "tablet-shell"),
+    ("berry-launcher",), ("berry-power", "power:arbiter"), ("svcmgr",),
+)
+
+
+def probe_mask(keys):
+    names = set(keys)
+    bits = sum(1 << i for i, group in enumerate(PROBE_KEYS) if names.intersection(group))
+    if names.difference(*PROBE_KEYS):
+        bits |= 1 << 15
+    return bits.to_bytes(2, "little")
+
+
+def product_files(form, name, board, services, capabilities):
+    """Only a name reaches the kernel. The separately bound probe list is for svcmgr."""
+    if form not in CANONICAL_FORMS or not services or not capabilities:
+        raise Reject("invalid product-form or missing product contract")
+    stamp = form.encode("ascii")
+    masks = b"".join(probe_mask([*services[p], *capabilities[p]]) for p in ("required", "optional"))
+    body = b"P1" + masks + bytes([len(board)]) + (board + name).encode("ascii")
+    # Bind both files, without another copy of the form or a runtime verdict.
+    contract = hashlib.sha256(stamp + b"\n" + body).digest() + body
+    if len(contract) > 128:
+        raise Reject("product-contract exceeds svcmgr 128B window")
+    return {FORM_ENTRY: stamp, CONTRACT_ENTRY: contract}
+
+
+def inject_product(plan: Path, emit: Path, rootfs: Path, initrd: Path) -> None:
+    """Pack and verify the actual newc bytes, not just the names passed to the encoder."""
+    from cpio_filter import FilterError, MODE_REG, add_entries, parse_entries_typed
+    try:
+        p = _json.loads(plan.read_text(encoding="utf-8"))["product"]
+        expected = product_files(p["form"], p["name"], p["board"], p["services"], p["capabilities"])
+        additions = [(key.encode(), emit / key) for key in expected]
+        if (emit / BOOT_PARAMS_ENTRY).is_file():
+            additions.append((BOOT_PARAMS_ENTRY.encode(), emit / BOOT_PARAMS_ENTRY))
+        blob, _ = add_entries(rootfs.read_bytes(), additions)
+        entries = parse_entries_typed(blob)
+        for key, wanted in expected.items():
+            if [(v, mode) for k, v, mode in entries if k == key.encode()] != [(wanted, MODE_REG)]:
+                raise Reject(f"resolved-plan.json / {key} mismatch")
+        initrd.write_bytes(blob)
+    except (FilterError, OSError, KeyError, ValueError, TypeError) as exc:
+        raise Reject(f"product cpio injection failed: {exc}") from exc
+
+
 def do_emit(path: str, out_dir: str, pr: int,
             base_manifest: str, user_dir: str) -> None:
     """--emit 最小产件面（G5 产品链最后一毫米——42 号 risks「产品链接线
@@ -1862,8 +1920,8 @@ def do_emit(path: str, out_dir: str, pr: int,
     消费形态（mkcpio 条目形，stdout 末行给出）：把产件以
     `etc/boot-params.toml=<abs>` 整条 name=path 并入 rootfs 条目集——
     与 override/trust 条目同形（mkcpio CLI 现役语义，无第二映射）。
-    空 params = 零产件零目录（缺省零扰动合同——内核侧件缺静默缺省的
-    投放面配套）。locale 等余投放件不在此产（读者未在册——最小刀，
+    空 params = 不产 boot-params；ARM 产品形态戳独立于参数。
+    locale 等余投放件不在此产（读者未在册——最小刀，
     全产线归 V13 后续刀）。"""
     pr = validate_platform_revision(pr)
     level = _platform_level()
@@ -1871,6 +1929,12 @@ def do_emit(path: str, out_dir: str, pr: int,
     user_disp = os.path.relpath(user_dir)
     for line in build_plan(prod, items, n_base, pr, level, user_disp):
         print(line)
+    if prod.form and prod.arch == "aarch64":
+        for key, data in product_files(normalize_form(prod.form), prod.name, prod.board,
+                                       prod.services, prod.capabilities).items():
+            target = Path(out_dir) / key
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
     if not prod.params:
         print("berry-assemble: emit 空 params 零产件（缺省零扰动——"
               "不产 etc/boot-params.toml，内核侧静默缺省态）")
@@ -3106,6 +3170,23 @@ min_power_atomicity = "p0"
         row = f"item path=/KERNEL.ELF sha256={'b' * 64} size=000000123"
         manifest.write_text(row + "\n", encoding="ascii")
         plan = Path(o1) / "resolved-plan.json"
+        from mkcpio import build_archive
+        emit = Path(td) / "stamp-test"
+        (emit / "etc").mkdir(parents=True)
+        p = doc["product"]
+        files = product_files(p["form"], p["name"], p["board"], p["services"], p["capabilities"])
+        for key, data in files.items():
+            (emit / key).write_bytes(data)
+        rootfs, initrd = emit / "rootfs.cpio", emit / "initrd.cpio"
+        rootfs.write_bytes(build_archive([(b"bin/bsh", b"fixture")]))
+        inject_product(plan, emit, rootfs, initrd)
+        leg(initrd.is_file() and files[FORM_ENTRY] == b"phone", "product-form name only")
+        initrd.unlink()
+        for key in files:
+            (emit / key).write_bytes(b"watch")
+            leg_reject("plan/stamp mismatch", key, lambda: inject_product(plan, emit, rootfs, initrd))
+            leg(not initrd.exists(), "bad stamp never published")
+            (emit / key).write_bytes(files[key])
         finalize_packed_plan(plan, manifest)
         packed = _json.loads(plan.read_text(encoding="utf-8"))
         leg(packed["kernel"]["measured"] is True
@@ -3170,6 +3251,13 @@ def main() -> int:
     args = sys.argv[1:]
     if args == ["--selftest"]:
         return selftest()
+    if len(args) == 5 and args[0] == "--inject-product":
+        try:
+            inject_product(*map(Path, args[1:]))
+        except Reject as exc:
+            sys.stderr.write(f"berry-assemble: {exc}\n")
+            return 1
+        return 0
     if len(args) == 3 and args[0] == "--finalize-packed-plan":
         try:
             finalize_packed_plan(Path(args[1]), Path(args[2]))
