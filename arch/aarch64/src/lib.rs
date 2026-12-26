@@ -13,6 +13,7 @@
 pub mod amu;
 pub use berry_dtbface::board;
 mod boot;
+pub mod early_fdt;
 pub mod fwcfg;
 pub mod gic;
 pub mod kern_lock;
@@ -132,6 +133,56 @@ pub const VIRTIO_MMIO_LEN: usize = 0x4000;
 /// 内核主体已链高半；`berry_mm::va` 的交换点由 `rust_main` 注入此值（x86_64 最小
 /// 集移植时按目标另定，注入 0 = 恒等）。
 pub const KERNEL_VA_BASE: usize = 0xFFFF_FF80_0000_0000;
+
+// Runtime DTB-selected MMIO bases. Zero means the established QEMU/EFI path;
+// non-zero values are installed from the retained x0 DTB plan before GIC/UART.
+static RUNTIME_UART_BASE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static RUNTIME_GICD_BASE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static RUNTIME_GICR_BASE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static RUNTIME_UARTDM: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static RUNTIME_TIMER_FREQ: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn runtime_uart_base() -> usize {
+    RUNTIME_UART_BASE.load(core::sync::atomic::Ordering::Acquire)
+}
+pub(crate) fn runtime_gicd_base() -> usize {
+    RUNTIME_GICD_BASE.load(core::sync::atomic::Ordering::Acquire)
+}
+pub(crate) fn runtime_gicr_base() -> usize {
+    RUNTIME_GICR_BASE.load(core::sync::atomic::Ordering::Acquire)
+}
+pub(crate) fn runtime_uartdm() -> bool {
+    RUNTIME_UARTDM.load(core::sync::atomic::Ordering::Acquire)
+}
+pub(crate) fn runtime_timer_frequency() -> Option<u64> {
+    let hz = RUNTIME_TIMER_FREQ.load(core::sync::atomic::Ordering::Acquire);
+    (hz != 0).then_some(hz)
+}
+
+pub fn install_runtime_plan(plan: &early_fdt::EarlyPlatformPlan) {
+    if plan.timer_frequency_hz != 0 {
+        RUNTIME_TIMER_FREQ.store(
+            plan.timer_frequency_hz,
+            core::sync::atomic::Ordering::Release,
+        );
+    }
+    if let (Some(uart), Some(kind), Some(gicd), Some(gicr)) =
+        (plan.uart, plan.uart_kind, plan.gicd, plan.gicr)
+    {
+        RUNTIME_UART_BASE.store(uart.base as usize, core::sync::atomic::Ordering::Release);
+        RUNTIME_GICD_BASE.store(gicd.base as usize, core::sync::atomic::Ordering::Release);
+        RUNTIME_GICR_BASE.store(gicr.base as usize, core::sync::atomic::Ordering::Release);
+        RUNTIME_UARTDM.store(
+            matches!(kind, berry_dtbface::EarlyUartKind::UartDm),
+            core::sync::atomic::Ordering::Release,
+        );
+    }
+}
 
 /// 启动后期初始化：装异常向量表 + 初始化 GIC。
 /// （MMU/页表已在 boot 期由 `.text.boot` 的 `build_boot_pt`/`enable_mmu` 就绪，
@@ -684,4 +735,3 @@ pub fn halt() -> ! {
         unsafe { core::arch::asm!("wfi") };
     }
 }
-

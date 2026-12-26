@@ -35,13 +35,18 @@ python3 -B tools/test-r11s-admission.py
    - 方法 A（首选）：`fastboot flash boot stock-boot.img && fastboot reboot` 验证可完整回到原厂系统；
    - 方法 B（兜底救砖）：短接主板 EDL 9008 测试点进入 Qualcomm HS-USB QDLoader 9008，用 Firehose / `edl` 工具验证 `boot` 分区可写回并正常冷启。
 
-## 2. Stage 1：无串口 / 焊点串口早启可观测
+## 2. Stage 1：无串口 / 焊点串口早启可观测（host/design-only 预备）
+
+> **证据边界（2026-12-26）**：下列 DTB parser、no-map 扣减和 UARTDM/GIC 选择
+> 目前只有 host/design 夹具与源码接线证据；未取得 R11s Android ABL 冷启动串口或
+> ramoops 日志前，不能把它们记作 Stage 0/1 runtime evidence，板级支持等级仍为
+> `L1_ASSEMBLABLE`。
 
 - **引导入口**：`android-aboot-img`（`entry_abi = "linux-arm64-image-fdt"`，`x0 = runtime FDT PA`，`entry_el = "el1"`）。
 - **串口与黑匣子**：
   - 主板测试点焊出 `qcom-uartdm`（`115200 8N1`）或使用 `ramoops` 环形黑匣子（`soc/qcom-sdm660` `RamoopsRing`，跨热重启回读）。
 - **内存与禁映校验**：
-  - 运行时通过 `dtbface::parse_dram_regions`、`parse_nomap_regions` 与 `subtract_nomap` 精确扣减 QHEE/TZ/Hyp 与 MPSS/ADSP/CDSP/Venus PIL 的 `/reserved-memory` `no-map` 保留区；
+   - 设计目标（host/design-only）：运行时通过 `dtbface::parse_dram_regions`、`parse_nomap_regions` 与 `subtract_nomap` 精确扣减 QHEE/TZ/Hyp 与 MPSS/ADSP/CDSP/Venus PIL 的 `/reserved-memory` `no-map` 保留区；真机扣减表仍待 Stage 1 日志；
   - 缓存维护严格遵循非一致性 DMA 规范（`dma_coherent = false`，`cache_line_bytes = 64`）。
 
 ## 3. Stage 2–4：核态外设、存储与显示梯次

@@ -141,6 +141,20 @@ pub struct BerryHandoff {
     pub _r4: u64,                 // @376 negotiated KBD1 capability; otherwise reserved zero
 }
 
+impl BerryHandoff {
+    /// Runtime FDT physical address carried by v4+ handoff frames.  Stage 1
+    /// still treats the non-QEMU Image x0 value as the topology authority; this
+    /// accessor only makes the later handoff/DTB VMO bridge explicit and does
+    /// not turn a static board DTS into runtime evidence.
+    pub fn runtime_fdt_pa(&self) -> Option<usize> {
+        if self.version < 4 || self.fdt_paddr == 0 || self.fdt_paddr & 0x3 != 0 {
+            None
+        } else {
+            Some(self.fdt_paddr as usize)
+        }
+    }
+}
+
 /// 布局执法表（与 berryboot 侧逐行相同——两侧同表，任一侧漂移编译期炸响）。
 const _: () = {
     assert!(size_of::<BerryHandoff>() == 384);
