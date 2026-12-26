@@ -142,7 +142,7 @@ pub fn envelope(op: &str, run: impl FnOnce() -> Result<String, Reject>) -> (Stri
 
 /// CLI `--json` 分派（Python `_json_main` 镜像，build/check/new 三 op）：
 /// `--json <out.bap> <app-dir>` | `--json --check <path.bap>` |
-/// `--json --new <dir> --id <ID>`。其余形态（含 `--selftest`/签名面旗标
+/// `--json --new <dir> --id <ID> [--gui]`。其余形态（含 `--selftest`/签名面旗标
 /// 混排）= 用法错 → `None`（caller 打 stderr 用法 + exit 2——双模式同形）。
 pub fn json_main_dispatch(args: &[String]) -> Option<(String, i32)> {
     if args.len() == 2 && args[0] == "--check" {
@@ -151,11 +151,18 @@ pub fn json_main_dispatch(args: &[String]) -> Option<(String, i32)> {
             crate::check::check_bap(&path).map(|s| check_result_json(&s, &path))
         }));
     }
+    if args.len() == 5 && args[0] == "--new" && args[2] == "--id" && args[4] == "--gui" {
+        let dir = args[1].clone();
+        let id = args[3].clone();
+        return Some(envelope("new", || {
+            crate::new::do_new(&dir, &id, true).map(|s| s.result_json())
+        }));
+    }
     if args.len() == 4 && args[0] == "--new" && args[2] == "--id" {
         let dir = args[1].clone();
         let id = args[3].clone();
         return Some(envelope("new", || {
-            crate::new::do_new(&dir, &id).map(|s| s.result_json())
+            crate::new::do_new(&dir, &id, false).map(|s| s.result_json())
         }));
     }
     if args.len() == 2 && !args[0].starts_with('-') {

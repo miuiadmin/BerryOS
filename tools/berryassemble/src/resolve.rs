@@ -120,8 +120,24 @@ pub fn resolve_entries(
             )));
         }
     }
-    let has_sym = symlinks.iter().any(|(n, _)| n == &p.launcher);
-    if !final_.contains_key(&p.launcher) && !has_sym {
+    if let Some(services) = &p.services {
+        let denied = |name: &str| services.forbidden.iter().any(|pattern| {
+            (pattern.ends_with('/') && name.starts_with(pattern)) ||
+                (!pattern.ends_with('/') && name == pattern)
+        });
+        let forbidden_closure: Vec<String> = final_.keys().chain(symlinks.iter().map(|(n, _)| n))
+            .filter(|name| denied(name))
+            .cloned()
+            .collect();
+        if !forbidden_closure.is_empty() {
+            return Err(Reject(format!(
+                "product.services.forbidden: 禁带件残留 {}（装配终表/符号链接闭包非空）",
+                py_list(&forbidden_closure)
+            )));
+        }
+    }
+    let has_sym = !p.launcher.is_empty() && symlinks.iter().any(|(n, _)| n == &p.launcher);
+    if !p.launcher.is_empty() && !final_.contains_key(&p.launcher) && !has_sym {
         return Err(Reject(format!(
             "product.defaults.launcher: {} 不在 rootfs 终表（须指向预装集 app/ 条目或基座 bin/ 条目——schema §1.4）",
             py_repr(&p.launcher)

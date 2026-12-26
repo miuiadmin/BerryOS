@@ -227,6 +227,8 @@ enum Cmd {
     Symbolize(SymbolizeCmd),
     /// Aggregate the on-disk CBOX.LOG crash ledger (cbox knife 3).
     CrashLog(CrashLogCmd),
+    /// Normalize offline UART/CBOX/DSTP data into crash-receipt v1 JSONL.
+    CrashReceipt(CrashReceiptCmd),
     /// BSHRC.CFG host writer family: set/get/list/rm (export knife #3).
     Bshrc(BshrcCmd),
     /// BerryOS .bap 应用生命周期工具（new / check / pack，内置 ELF64 安全与规范门禁）。
@@ -253,6 +255,36 @@ struct CrashLogCmd {
     #[arg(long)]
     disk: PathBuf,
     /// Repo root for ELF resolution (userbins → kernel fallback).
+    #[arg(long)]
+    elf_dir: Option<PathBuf>,
+}
+
+#[derive(Parser, Debug)]
+struct CrashReceiptCmd {
+    /// Raw UART/CBOX/DSTP input or a JSONL receipt with --verify.
+    #[arg(long)]
+    input: Option<PathBuf>,
+    /// Positional alias for --input (convenient in offline scripts).
+    receipt: Option<PathBuf>,
+    /// Verify a JSONL receipt or re-parse and verify a raw source.
+    #[arg(long)]
+    verify: bool,
+    /// Optional raw source used to bind a receipt's raw_sha256 during verify.
+    #[arg(long)]
+    raw: Option<PathBuf>,
+    /// Expected architecture (x86_64 or aarch64).
+    #[arg(long)]
+    arch: Option<String>,
+    /// Boot identifier for binary DSTP or text without metadata.
+    #[arg(long)]
+    boot_id: Option<String>,
+    /// Task name when the source has no task field.
+    #[arg(long)]
+    task: Option<String>,
+    /// Expected source commit; required when the source has no commit metadata.
+    #[arg(long)]
+    commit: Option<String>,
+    /// Optional ELF directory for best-effort symbol resolution.
     #[arg(long)]
     elf_dir: Option<PathBuf>,
 }
@@ -307,6 +339,9 @@ enum AppAction {
         dir: PathBuf,
         #[arg(long)]
         id: String,
+        /// Generate the official GUI SDK scaffold and views/main.bui resource.
+        #[arg(long)]
+        gui: bool,
     },
     /// 复验既有 .bap 包（manifest 规范形 + SHA256SUMS + ELF64 安全扫描）。
     Check {
@@ -1306,6 +1341,18 @@ fn dispatch(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Some(Cmd::CrashReceipt(c)) => berry::crash_receipt::command(
+            c.input.as_deref(),
+            c.receipt.as_deref(),
+            c.raw.as_deref(),
+            c.verify,
+            c.arch.as_deref(),
+            c.boot_id.as_deref(),
+            c.task.as_deref(),
+            c.commit.as_deref(),
+            c.elf_dir.as_deref(),
+            cli.json,
+        ),
         Some(Cmd::Bshrc(c)) => {
             // 盘解析（C2 写语境三级薄函数）先行——错误面已带指路。
             let disk = berry::bshrc::resolve_disk(c.disk.as_deref(), &c.profile)?;
@@ -1422,12 +1469,18 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         Some(Cmd::App(a)) => {
             let argv: Vec<String> = match a.action {
-                AppAction::New { dir, id } => vec![
-                    "--new".to_string(),
-                    dir.to_string_lossy().into_owned(),
-                    "--id".to_string(),
-                    id,
-                ],
+                AppAction::New { dir, id, gui } => {
+                    let mut argv = vec![
+                        "--new".to_string(),
+                        dir.to_string_lossy().into_owned(),
+                        "--id".to_string(),
+                        id,
+                    ];
+                    if gui {
+                        argv.push("--gui".to_string());
+                    }
+                    argv
+                }
                 AppAction::Check { bap } => vec![
                     "--check".to_string(),
                     bap.to_string_lossy().into_owned(),
@@ -1451,8 +1504,14 @@ fn dispatch(cli: Cli) -> Result<()> {
                 }
             } else {
                 match argv.as_slice() {
+                    [flag, dir, id_flag, id, gui] if flag == "--new" && id_flag == "--id" && gui == "--gui" => {
+                        let summary = mkapp::new::do_new(dir, id, true)
+                            .map_err(|e| BerryError::new(1, e.message))?;
+                        println!("{}", summary.line());
+                        Ok(())
+                    }
                     [flag, dir, id_flag, id] if flag == "--new" && id_flag == "--id" => {
-                        let summary = mkapp::new::do_new(dir, id)
+                        let summary = mkapp::new::do_new(dir, id, false)
                             .map_err(|e| BerryError::new(1, e.message))?;
                         println!("{}", summary.line());
                         Ok(())

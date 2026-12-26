@@ -12,7 +12,7 @@
 //! `os.path.relpath(user_dir)`（CWD 相对形）由调用方（main.rs）传入。
 
 use crate::full::{py_repr, TRUST_PK_LEN};
-use crate::lite::LiteProduct;
+use crate::lite::{py_list, LiteProduct};
 use crate::resolve::TRUST_PK_ENTRY;
 
 
@@ -69,6 +69,35 @@ pub fn build_plan(
         py_bool(p.sideload)
     ));
     lines.push(seg + "——排序 = 整条 name=path（mkcpio CLI 现役语义，步④）");
+    if let Some(caps) = &p.capabilities {
+        lines.push(format!(
+            "berry-assemble: product contract capabilities required={} optional={}（assembly expectation；不代表 runtime READY）",
+            py_list(&caps.required), py_list(&caps.optional)
+        ));
+    }
+    if let Some(services) = &p.services {
+        lines.push(format!(
+            "berry-assemble: product contract services selection={} required={} optional={} forbidden={} forbidden_closure=[]（assembly expectation；不代表 runtime READY）",
+            services.selection, py_list(&services.required), py_list(&services.optional),
+            py_list(&services.forbidden)
+        ));
+    }
+    if let Some(budget) = &p.budget {
+        let mut parts = vec![
+            format!("'max_image_mib': {}", budget.max_image_mib),
+            format!("'max_ram_mib': {}", budget.max_ram_mib),
+            format!("'max_boot_ready_ms': {}", budget.max_boot_ready_ms),
+            format!("'max_idle_wakeups_per_min': {}", budget.max_idle_wakeups_per_min),
+        ];
+        if let Some(v) = budget.battery_energy_wh { parts.push(format!("'battery_energy_wh': {v}")); }
+        if let Some(v) = budget.target_runtime_h { parts.push(format!("'target_runtime_h': {v}")); }
+        if let Some(v) = &budget.duty_cycle_profile { parts.push(format!("'duty_cycle_profile': '{v}'")); }
+        if let Some(v) = budget.max_wake_latency_ms { parts.push(format!("'max_wake_latency_ms': {v}")); }
+        lines.push(format!(
+            "berry-assemble: product contract budget {{{}}}（assembly expectation；不代表 runtime READY）",
+            parts.join(", ")
+        ));
+    }
     for item in items {
         let (name, path) = match item.split_once('=') {
             Some((n, r)) => (n, r),

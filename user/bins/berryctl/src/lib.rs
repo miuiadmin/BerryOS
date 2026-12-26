@@ -19,6 +19,9 @@ use berry_sys::{
     procstat_hdr_read, procstat_row_read, ring_seg_read, rings_hdr_read, ProcStatHdrV1, ProcStatRecV1,
     RingSegV1, RingsHdrV1, RING_FAMILY_SWITCH, SwitchRec, WakeRec,
 };
+use berry_telface::syscall_trace::{
+    decode_receipt, SyscallTraceDecodeError, SyscallTraceRecordV1, SYSCALL_TRACE_FLAG_OFF,
+};
 
 /// 环快照头的字节数（32B 头 + 每环 24B 段描述符——telface 钉板）。
 pub const RINGS_HDR_BYTES: usize = 32;
@@ -374,6 +377,76 @@ pub fn render_all_forms(json: bool) -> String {
     }
 }
 
+/// Host-safe parser for `berryctl trace --syscalls --json`.
+///
+/// The guest-facing `trace` scheduling-ring path remains in `main.rs`
+/// unchanged.  This function only consumes a complete receipt file and uses
+/// the add-only telface decoder, so malformed/truncated/trailing data produces
+/// one error and no partial JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyscallTraceParseError {
+    InvalidReceipt(SyscallTraceDecodeError),
+}
+
+pub fn parse_syscall_trace_receipt(bytes: &[u8]) -> Result<String, SyscallTraceParseError> {
+    let receipt = decode_receipt(bytes).map_err(SyscallTraceParseError::InvalidReceipt)?;
+    let mut out = String::with_capacity(256 + receipt.len() * 160);
+    out.push_str("{\"schema\":\"berry.syscall-trace.v1\",\"trace\":\"");
+    out.push_str(if receipt.header.flags & SYSCALL_TRACE_FLAG_OFF != 0 { "off" } else { "on" });
+    out.push_str("\",\"events\":");
+    out.push_str(&receipt.header.events.to_string());
+    out.push_str(",\"dropped\":");
+    out.push_str(&receipt.header.dropped.to_string());
+    out.push_str(",\"seq_gap\":");
+    out.push_str(&receipt.header.seq_gap.to_string());
+    out.push_str(",\"predicate\":");
+    out.push_str(&receipt.header.predicate.to_string());
+    out.push_str(",\"records\":[");
+    for (index, record) in receipt.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        append_syscall_trace_record_json(&mut out, &record);
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+fn append_syscall_trace_record_json(out: &mut String, record: &SyscallTraceRecordV1) {
+    out.push_str("{\"seq\":");
+    out.push_str(&record.seq.to_string());
+    out.push_str(",\"vct\":");
+    out.push_str(&record.vct.to_string());
+    out.push_str(",\"duration\":");
+    out.push_str(&record.duration.to_string());
+    out.push_str(",\"task_id\":");
+    out.push_str(&record.task_id.to_string());
+    out.push_str(",\"pid\":");
+    out.push_str(&record.pid.to_string());
+    out.push_str(",\"syscall_nr\":");
+    out.push_str(&record.syscall_nr.to_string());
+    out.push_str(",\"class\":");
+    out.push_str(&record.class.to_string());
+    out.push_str(",\"args\":[");
+    for index in 0..record.arg_count as usize {
+        if index != 0 {
+            out.push(',');
+        }
+        if record.flags & (1u16 << index) != 0 {
+            out.push_str("{\"redacted_hash\":\"");
+            out.push_str(&format!("{:016x}", record.redacted_hash));
+            out.push_str("\"}");
+        } else {
+            out.push_str(&record.args[index].to_string());
+        }
+    }
+    out.push_str("],\"ret\":");
+    out.push_str(&record.ret.to_string());
+    out.push_str(",\"errno\":");
+    out.push_str(&record.errno.to_string());
+    out.push('}');
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,5 +798,38 @@ mod tests {
         assert!(all.contains("server-headless"));
         assert!(all.contains("desktop"));
         assert!(render_caps("invalid", false).is_none());
+    }
+
+    #[test]
+    fn syscall_trace_receipt_parser_is_host_safe_and_redacted() {
+        use berry_telface::syscall_trace::{
+            SyscallTraceArg, SyscallTraceRecordV1, SyscallTraceRing, SYSCALL_CLASS_CHANNEL,
+        };
+        let mut ring = SyscallTraceRing::<2>::new();
+        ring.set_enabled(true);
+        ring.push(
+            SyscallTraceRecordV1::new(
+                55,
+                4,
+                0x1000,
+                7,
+                0x40,
+                SYSCALL_CLASS_CHANNEL as u16,
+                &[SyscallTraceArg::scalar(9), SyscallTraceArg::redacted_bytes(b"user-buffer")],
+                -1,
+                5,
+            )
+            .unwrap(),
+        );
+        let mut bytes = vec![0u8; SyscallTraceRing::<2>::receipt_len()];
+        let n = ring.encode_receipt(&mut bytes).unwrap();
+        let json = parse_syscall_trace_receipt(&bytes[..n]).unwrap();
+        assert!(json.starts_with("{\"schema\":\"berry.syscall-trace.v1\""));
+        assert!(json.contains("\"events\":1"));
+        assert!(json.contains("\"redacted_hash\":\""));
+        assert!(!json.contains("user-buffer"));
+        let mut trailing = bytes[..n].to_vec();
+        trailing.push(0);
+        assert!(parse_syscall_trace_receipt(&trailing).is_err());
     }
 }
