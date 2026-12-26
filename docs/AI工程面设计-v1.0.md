@@ -116,9 +116,7 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 | 时点 | 内容 | 验收 |
 |---|---|---|
 | v1（历史基线） | SDK 与确定性考场资产盘点；一次性踪迹仪表未留存 | 当前语义夹具与可机验入口见 §6.1 |
-| v2 | 底座件五件：devmgr 未认领池导出面（随 `DEVMGR ok`）、靶面覆盖表 + `--check`（随 2.4『POSIX 库收口』窗口）、dump 结构化（议程 2.2）、移植模板（议程 2.1）、syscall trace codec/receipt/parser（kernel ring 另挂可观测性 v2） | codec 验收：`cargo test -p berry-telface`、`test-syscall-trace.py --self-test`、`berryctl` host parser；dump 结构化挂议程 2.2、移植模板挂议程 2.1 原行验收；kernel ring/traced/QEMU 仍是后续件；**本文不新立 G0–G5 smoke 标记** |
-| v2 | 底座件五件：devmgr 未认领池导出面（随 `DEVMGR ok`）、靶面覆盖表 + `--check`（已落地，见 §4）、dump 结构化（议程 2.2）、移植模板（议程 2.1）、syscall 踪迹常驻面化（随可观测性 v2 trace 服务） | dump 结构化挂议程 2.2、移植模板挂议程 2.1 原行验收；导出面随 `DEVMGR ok` 顺带产出，靶表守卫挂 `just test-host`；踪迹挂可观测性 v2；**本文不新立 smoke 标记** |
-| v2 | 底座件五件：devmgr 未认领池导出面（随 `DEVMGR ok`）、靶面覆盖表 + `--check`（随 2.4『POSIX 库收口』窗口）、**dump 结构化（`berry.crash-receipt.v1` 已落 host-only）**、移植模板（议程 2.1）、syscall 踪迹常驻面化（随可观测性 v2 trace 服务） | receipt 走 `cargo test --test crash_receipt` + `tools/test-crash-receipt.py --selftest`；AArch64 mapping 只记在场 exnsite、x86/缺席 `NOT_COLLECTED`、缺 ELF `NOT_PROVEN`；移植模板挂议程 2.1 原行验收，导出面随 `DEVMGR ok` 顺带产出、靶面覆盖表 + `--check` 随 2.4 收口窗口新增（守卫挂 just test-host，非 smoke 标记）；踪迹挂可观测性 v2；**本文不新立 smoke 标记** |
+| v2 | 底座件五件：devmgr 未认领池导出面（随 `DEVMGR ok`）、靶面覆盖表 + `--check`（已落地，见 §4）、**dump 结构化（`berry.crash-receipt.v1` 已落 host-only）**、移植模板（议程 2.1）、syscall trace codec/receipt/parser（已落；kernel ring 挂可观测性 v2） | receipt 走 `cargo test --test crash_receipt` + `tools/test-crash-receipt.py --self-test`；AArch64 mapping 只记在场 exnsite、x86/缺席 `NOT_COLLECTED`、缺 ELF `NOT_PROVEN`；codec 验收 `cargo test -p berry-telface`、`test-syscall-trace.py --self-test`、`berryctl` host parser；靶表守卫挂 `just test-host`；移植模板挂议程 2.1 原行验收，导出面随 `DEVMGR ok` 顺带产出；kernel ring/traced/QEMU 仍是后续件；**本文不新立 G0–G5 smoke 标记** |
 | v3+ | 工位应用本体（驱动工坊 / 移植工位）——**实验轨道，不进承诺**（落形前置另含最小 TCP/IP 栈或宿主中转 / 本地模型形态，见 §3 出网对账） | kill criteria：确定性考场反复不过且无人进料补强 → 工位永久停「辅助位」（人可用 AI，验收照旧），不立项系统集成 |
 
 ### 6.1 可组合的 AI 测试流程
