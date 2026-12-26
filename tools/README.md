@@ -130,19 +130,29 @@ python3 -B tools/test-watch-cpio-package.py --self-test
 `berry_sdk::*` 条目与 `user/berry-sdk/src/lib.rs` 根级再导出做双向 100%
 对账（缺席=missing、多出=stale、模块/kind 漂移=红）：此前 L4 门面零台账（171
 项全是 `berry_ui::sdk::*`），而应用真依赖面就是 berry-sdk（mkapp 脚手架
-与 SDK 白名单所指）。L4 面全部 experimental、owner=berry-sdk、spec 钉
-`user/berry-sdk/README.md`——与 berry-ui 面共用账本、各按各的词表执法
-（`sdk_ledger.py --check` 同时校验双面防串面错账）。`--selftest` 4 腿
+与 SDK 白名单所指）。L4 面两档：无头 core（app/storage）首批 5 项 `stable`
+（切片 7.3，只动源码 API 级——不声称 L0/L1 ABI 冻结、不等同 crates.io 发布），
+GUI runtime 与 lifecycle 在账本 `[retention]` 显式保留 experimental；owner=berry-sdk、
+spec 钉 `user/berry-sdk/README.md`——与 berry-ui 面共用账本、各按各的词表执法
+（`sdk_ledger.py --check` 同时校验双面防串面错账）。`--check` 同时跑升档门：
+`stable` 须 spec + `[item.evidence]`（host_test / aarch64 musl `--no-default-features`
+目标编译 / qemu_receipt）四件齐全且只落无头 core，breaking 项须 successor +
+migration；`--promotion-check` 单跑该门（只检查，不升档；`api1_manifest.py
+--promotion-check` 复用同一规则源）。`--selftest` 9 腿
 （提取形三形+pub mod 不计/恰等对账/模块与 kind 漂移/拒面族：owner/稳定性/模块/kind/重复/
-零条目）。
+零条目/生命周期 cfg 与符号变异/升档门变异与 `--sync` 不翻级）。
 
 ### api1 稳定性分布（api1_manifest）
 
-`docs/api1-manifest.json` summary 新增 `sdk_stable/sdk_experimental/
-sdk_frozen/sdk_deprecated` 四计数——「冻结面为空」「实验面 95 项（65
-berry-ui shell + 30 berry-sdk L4）」从 grep 事实变成对账输出，任一条目
-改档位即 `--check` 红。selftest 第 7 腿断言分布重算与真仓分布自洽
-（四档之和 == sdk_items、frozen==0）。
+`docs/api1-manifest.json` summary 带 `sdk_stable/sdk_experimental/
+sdk_frozen/sdk_deprecated` 四计数——「冻结面为空」「实验面多少」从 grep 事实
+变成对账输出，任一条目改档位即 `--check` 红。条目带 `spec` 链接；`stable`
+条目另带账本登记的 `evidence` 三件，L4 保留 experimental 的模块声明随
+`sdk_retention` 导出。selftest 第 7 腿断言分布重算与真仓分布自洽
+（四档之和 == sdk_items、frozen==0）。`--promotion-check` 是升档前置门
+（只检查，不升档）：语义会话 wire 面保持 experimental + L4 `berry_sdk::*`
+stable 批过 `sdk_facade_ledger` 升档门（规则单源）；多个模式同给时按
+selftest → promotion-check → write → check 顺序逐个执行，任一失败退出 1。
 
 ### 工具退役词零残留（gui_guard 新腿）
 
