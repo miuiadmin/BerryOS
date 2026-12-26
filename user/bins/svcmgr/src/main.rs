@@ -1095,7 +1095,7 @@ const H_SIM_RX: Handle = 0x0001_0005;
 const H_SIM_ACK: Handle = 0x0001_0006;
 
 /// cpio 步进窗：头 110B + 名（mkcpio 名 ≤ 56B 绰绰有余，盖不住 = 诚实拒）。
-/// （ELF_WIN/PUMP_WIN/ELF_MAP_MAX 随 spawn_rootfs_elf 迁 berry-exec——A-2。）
+/// （ELF_WIN/ELF_MAP_MAX 随 spawn_rootfs_elf 迁 berry-exec——A-2。）
 static mut STEP_WIN: [u8; 512] = [0; 512];
 /// hexyl 终验收齐窗：子 stdout 全量（基准 2156B + 版本漂移余量）。
 static mut HEX_WIN: [u8; 4096] = [0; 4096];
@@ -1318,15 +1318,14 @@ static mut APP_CHILDREN: [Option<AppSpawnTail>; APP_SPAWN_LIVE_MAX] =
     [const { None }; APP_SPAWN_LIVE_MAX];
 
 /// cbox 刀 2（`.agents/plans/cbox/design.md`）：黑匣子排液/账本静态缓冲。
-/// CBOX_IN = 账本现容读入；CBOX_OUT = 合并产物（写盘 + 读回对拍源）；
-/// CBOX_DRAIN = syscall 0x42 快照落点。CBOX_BOOT = 本 boot 账本 id
+/// CBOX_IN = 账本现容读入，也顺序复用为 syscall 0x42 快照落点；
+/// CBOX_OUT = 合并产物（写盘 + 读回对拍源）。CBOX_BOOT = 本 boot 账本 id
 /// （battery 首落时 [`cbox::boot_pick`] 内容匹配定终身，死亡面续用——同
 /// boot 幂等组的锚）；CBOX_SEQ = 已见最大 seq（`cbox rec` eco 面的新 seq
 /// 门——重复监督死循环不刷屏）。SAFETY: 同 LAUNCHER_CHILD 单线程独占
 /// （battery/death 面顺序不交叠，serve 无并行插入面）。
 static mut CBOX_IN: [u8; cbox::LEDGER_MAX] = [0; cbox::LEDGER_MAX];
 static mut CBOX_OUT: [u8; cbox::LEDGER_MAX] = [0; cbox::LEDGER_MAX];
-static mut CBOX_DRAIN: [u8; cbox::DRAIN_MAX] = [0; cbox::DRAIN_MAX];
 static mut CBOX_BOOT: u32 = 0;
 static mut CBOX_SEQ: u32 = 0;
 
@@ -2618,7 +2617,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
             Ok(berry_loader::StepOutcome::Entry(s)) => {
                 let (name, data_off, data_len, next) = (s.name, s.data_off, s.data_len, s.next_off);
                 // 名字从步进窗借引用：下一轮 cpio_step 前用完（spawn 内的
-                // env 发送即消费点，之后只碰 ELF_WIN/PUMP_WIN）。
+                // env 发送即消费点，之后只碰共享 IO 窗）。
                 if name == "bin/hello" {
                     match spawn_rootfs_elf(
                         H_ROOTFS,
@@ -7346,7 +7345,7 @@ const U1_EOF_CAP: u64 = 60 * 1_000_000_000;
 /// 降级，不踢门：hexyl 子是急装子（调用方 force_eager——全幅预拷，没有分
 /// 页面），不存在供给停滞；旧的踢门件已整段删除（理由见 `uu_run` 头注）。
 fn verify_hexyl(h: Handle, console: Handle, hp: Handle) {
-    // SAFETY: svcmgr 单线程独占（同 ELF_WIN/PUMP_WIN 纪律）。
+    // SAFETY: svcmgr 单线程独占（同 berry-exec 共享 IO 窗纪律）。
     let cap: &mut [u8] =
         unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(HEX_WIN) as *mut u8, 4096) };
     let mut got = 0usize;
@@ -8301,10 +8300,11 @@ const CBOX_PATH: &[u8] = b"CBOX.LOG";
 /// 排液快照（syscall 0x42 → berry-cbox 解码）。Err = syscall 失败/快照
 /// 畸（腐坏按失败收口勿落盘——防半解数据毁旧账）；1 = syscall 2 = decode。
 fn cbox_drain_snap() -> Result<cbox::Snapshot, u8> {
-    // SAFETY: CBOX_DRAIN 单线程独占（LAUNCHER_CHILD 同纪律）。
+    // SAFETY: CBOX_IN 此阶段尚未装载账本；解码结果自持有，调用方随后才
+    // 顺序复用 CBOX_IN 读取账本，因此不需要第二个 DRAIN_MAX 静态窗。
     let drain: &mut [u8] = unsafe {
         core::slice::from_raw_parts_mut(
-            core::ptr::addr_of_mut!(CBOX_DRAIN) as *mut u8,
+            core::ptr::addr_of_mut!(CBOX_IN) as *mut u8,
             cbox::DRAIN_MAX,
         )
     };
