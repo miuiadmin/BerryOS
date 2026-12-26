@@ -2,6 +2,21 @@
 
 BerryOS 官方应用开发套件（L4 门面层）：将 `crt0` 锚点、安全区与多形态窗口、`berry-fsclient` 文件存储、以及 `berry-ui` 组件引擎收口在统一安全抽象之后，消除应用代码中的 `unsafe`、裸 `berry_sys`、硬编码 `FRAME_VA` 与裸 `gp::encode_*`。
 
+## 稳定性（API Level 1）
+
+机器账本 = `tools/sdk_api.toml`（晋级门 `python3 tools/sdk_facade_ledger.py --promotion-check`；契约导出 [API v1 清单](../../docs/api1-manifest.json)）。`stable` 只指**源码 API 级**承诺：不声称 L0 syscall / L1 wire ABI 冻结，不等同 crates.io 发布（`berry-sdk` 未发布），也不是应用能力授权。
+
+| 面 | 账本条目 | 稳定性 | 含义 |
+|---|---|---|---|
+| 无头 core · `app` | `AppContext`、`CRT0_ANCHOR`（`app_entry!` 宏另归 `tools/sdk_modules.toml`） | `stable`（首批，切片 7.3） | 关闭默认特性即可用；演进只按下述 breaking 规则 |
+| 无头 core · `storage` | `Storage`、`StorageErr`、`FsErr` | `stable`（首批，切片 7.3） | 同上；`FsErr` 是 `berry_fsclient::FsErr` 的再导出——名与再导出关系稳定，变体集由 berry-fsclient 定义 |
+| GUI runtime · `gui` / `metrics` / `window` | 其余 25 个根级名（`ui` 再导出的 `berry_ui::sdk::*` 属 berry-ui 面，另册记账） | `experimental` | 账本 `[retention]` 显式保留；可能改名、改签名或拆分 |
+| `lifecycle`（仅 musl） | 五口、`Lc*`、事件与容量常量共 14 项 | `experimental` | 同上（#389） |
+
+- 升 `stable` 须四件证据齐全，缺一则留在 `experimental`：规格链接（本 README）、宿主测试（`cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>`，接 `just test-host`）、`aarch64-unknown-linux-musl --no-default-features` 目标编译、最小 QEMU 回执引用。逐项证据登记在账本条目的 `[item.evidence]`，随清单导出。
+- `stable` 条目的破坏性变更必须提供 successor、附迁移说明（账本 `breaking` 项的 `migration`），并保留 [API 治理章程](../../docs/API治理章程-v1.0.md) §三 的 N=3 废弃窗口；缺一升档门即红。`sdk_frozen` 仍为 0——首批没有冻结面。
+- `python3 tools/sdk_ledger.py --sync` 只对齐 `berry_ui::sdk::*` 门面，从不改任何条目的稳定性档位、证据或 `[retention]`；升档与降档只许显式手改账本并过升档门。
+
 ## 核心能力
 
 - `app_entry!`: 自动注入 `crt0` 链接锚点、调用 `lock_svc_trampoline()` 锁定 EL0 `svc #0` 跳板窗口并校验 `argv[0] == manifest.entry`；
