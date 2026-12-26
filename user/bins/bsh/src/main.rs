@@ -769,6 +769,46 @@ fn blk_output(cmd: &str, rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32
     }
 }
 
+/// FAT16 数据盘内建（x86 virtio-blk 之上的用户态驱动）：`fatls` 列根目录，
+/// `fatread <8.3>` 读文件，`fatwrite <8.3> <text>` 创建/覆写文件。错误文案单源
+/// [`bsh::x86fat16::Error::text`]。
+#[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+fn fat_output(cmd: &str, rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
+    use bsh::x86fat16;
+    let args: Vec<&str> = rest.split_whitespace().collect();
+    let usage = |out: &mut std::io::Stdout| -> (Vec<u8>, i32) {
+        writeln!(out, "usage: fatls | fatread <8.3> | fatwrite <8.3> <text>").unwrap();
+        (Vec::new(), 2)
+    };
+    match (cmd, args.as_slice()) {
+        ("fatls", []) => match x86fat16::list() {
+            Ok(names) => (
+                names.iter().flat_map(|n| [n.as_bytes(), b"\n"].concat()).collect(),
+                0,
+            ),
+            Err(err) => {
+                writeln!(out, "bsh: fatls: {}", err.text()).unwrap();
+                (Vec::new(), 1)
+            }
+        },
+        ("fatread", [name]) => match x86fat16::read(name) {
+            Ok(data) => (data, 0),
+            Err(err) => {
+                writeln!(out, "bsh: fatread: {name}: {}", err.text()).unwrap();
+                (Vec::new(), 1)
+            }
+        },
+        ("fatwrite", [name, text]) => match x86fat16::write(name, text.as_bytes()) {
+            Ok(()) => (Vec::new(), 0),
+            Err(err) => {
+                writeln!(out, "bsh: fatwrite: {name}: {}", err.text()).unwrap();
+                (Vec::new(), 1)
+            }
+        },
+        _ => usage(out),
+    }
+}
+
 fn run_script(path: &str, vars: &mut Vec<(String, String)>, status: &mut i32) -> ! {
     if !valid_path(path) {
         eprintln!("usage: bsh <file>");
@@ -4933,6 +4973,15 @@ fn render_cmd_items(
         "blkrd" => blk_output("blkrd", rest, out),
         #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
         "blkwr" => blk_output("blkwr", rest, out),
+        // x86 FAT16 数据盘（用户态驱动，底层仍是单扇区 BLK_RW）。与 blk* 同律：
+        // 仅 x86 产品 bsh 分派，不进 BUILTINS/help（ARM64 rootfs 相的 ④ 双向
+        // 探针与 type 面零漂移）；文档面在 docs/shell设计-v1.3.md 数据盘节。
+        #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+        "fatls" => fat_output("fatls", rest, out),
+        #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+        "fatread" => fat_output("fatread", rest, out),
+        #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+        "fatwrite" => fat_output("fatwrite", rest, out),
         "dmesg" if !has => {
             // 阶段五第 17 步：内核日志尾部（0x84 telemetry_open op=0 klog 快照
             // ——berry_sys 薄包装；数据面字节走返回值，`dmesg > file` 天然可重定向）。

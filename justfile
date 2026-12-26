@@ -3666,7 +3666,12 @@ image-product product:
       # 三面对账全过才发布：ROOTFS.CPI 源档留 out/ 供发布后复核（just verify-product-image）。
       mv "$img" "$plan_dir/$product.manifest.txt" "$plan_dir/resolved-plan.json" "$product_dir/"
       mv "$plan_dir/rootfs.cpio" out/rootfs-x86-headless.cpio
-      echo "image-product: out/products/$product/berryos-$product.img（${got}B = ${SIZE}MiB + 16MiB keymeta + 1MiB GPT 尾；OVMF 串口 bsh> 冒烟另走 just smoke-x86-headless-product）"
+      # 12.4：独立、确定性的 FAT16 数据盘工件；smoke 只复制到临时
+      # QEMU 盘再做 blk/FAT 读写，避免改写产品盘或工作树工件。
+      if [ -f tools/mkfat.py ]; then
+        python3 tools/mkfat.py --data-disk "out/$product-data.img"
+      fi
+      echo "image-product: out/products/$product/berryos-$product.img（${got}B = ${SIZE}MiB + 16MiB keymeta + 1MiB GPT 尾；FAT16 data disk alongside）"
     }
     case "$ARCH:$ROUTE" in
       x86_64:server-headless)
@@ -3738,7 +3743,10 @@ verify-product-image product:
             --product-toml "products/$product/product.toml" \
             --efi "$td/x86_64-unknown-uefi/release/berrydump-x86.efi" \
             --kernel "$td/x86_64-unknown-none/release/berry-x86" \
-            --rootfs out/rootfs-x86-headless.cpio ;;
+            --rootfs out/rootfs-x86-headless.cpio
+        if [ -f tools/mkfat.py ]; then
+          python3 tools/mkfat.py --check-data-disk "out/$product-data.img"
+        fi ;;
       *)
         python3 tools/verify-product-image.py rederive --product-dir "out/products/$product" \
             --product-toml "products/$product/product.toml" \
@@ -3754,6 +3762,11 @@ verify-product-image product:
 # .berryver 对账）、sysinfo（os/machine/board/form 四行）、true/false（$? 0/1）、run nosuch
 # 拒绝（127）、时钟/日期、归档视图、管道、RAM 文件与目录、环境消息、数据盘 8 步与
 # 随机挑战；88 条 run_line、25 窗。视图专用冒烟（cwd/归档回读/空目录/Tab 同视图 +
+# 轨迹钉板；盘 sha256 前后恒等。回执 berry.x86-headless-product.v16 + console.log 落
+# out/products/x86-headless/evidence/。对话含 uname（BerryOS x86_64 <semver>，与盘内
+# .berryver 对账）、sysinfo（os/machine/board/form 四行）、true/false（$? 0/1）、run nosuch
+# 拒绝（127）、时钟/日期、归档视图、管道、RAM 文件与目录、环境消息、数据盘 12 步（8 条裸扇区
+# blk* + 4 条 FAT16 fat*，旁挂 out/x86-headless-data.img）与随机挑战；92 条 run_line、25 窗。视图专用冒烟（cwd/归档回读/空目录/Tab 同视图 +
 # 31/32/33B 键长边界，零 spawn 窗）另走 python3 -B tools/smoke-x86-shell-view.py
 # --code … --vars … --output <新目录>。只证明仿真启动、串口 Shell 与清单命令执行，
 # 不证明 Core 完整、通用装载器、持久化/网络、两家 VM 前台或实机。
