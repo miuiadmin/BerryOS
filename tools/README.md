@@ -257,6 +257,21 @@ python3 -B tools/check-source-topology.py bundle/sources.toml --release-lock bun
 
 带 `--release-lock LOCK` 时按槽对照路径及五字段，不接收同名换件或重复项；取证阶段还会拒绝未在板表启用的 `drv-*` 锁项。静态 `PASS` 只证明声明匹配；无锁时不读取厂商二进制，阶段 1–5 联合检查才按锁实算文件。检查不证明厂商库运行、DMA 实际隔离或真机支持。
 
+### 厂商桥 crate 隔离门（`check-vendor-bridge.py`，仅宿主静态检查）
+
+```sh
+python3 -B tools/check-vendor-bridge.py --self-test
+python3 -B tools/check-vendor-bridge.py
+# 有实际桥和配套发行锁时：
+python3 -B tools/check-vendor-bridge.py --release-lock bundle/release.lock.toml
+```
+
+前两条接入 `just test-host`。按 [BSP §3.2.1](../docs/BSP与板级平台契约标准-v1.0.md) 扫描 Git 在册及未忽略的新文件：`soc/<soc>/vendor/`、`vendor-bridges/` 中每个桥包的 `package.metadata.vendor_bridge = true` 与同目录 `bridge.toml` 须成对，移到目录外也报错。根、核心、用户及桥所在的独立工作区均跑 `cargo metadata --offline --locked --all-features`，按包 ID 和实际路径排除核心与用户 crate 到桥的直接或传递依赖；需已缓存依赖，解析失败不跳过。
+
+清单可用 `release_lock` 指向仓根相对路径；CLI 指定锁时对全部桥生效，两者并用须同一文件。DMA 无 SMMU 时只有明示 D7 且与锁一致才通过。`release_lock.py` 先验锁，再按 SoC、SMMU、同槽库和依赖固件对账；纯 L1 声明不实算包外厂商二进制。此门不替代上面的板表合同或 Stage 5 取证。
+
+默认也在临时工作区运行[合成显示桥](fixtures/vendor-bridge/display.toml)正例；`inventory=0` 表示仓内没有真实桥。自检另含逐字段缺失、共用进程、私有 wire、启动阻塞、D7 与锁错配、换名可选依赖及跨工作区间接依赖等变异。R11s 仍为 `L1_ASSEMBLABLE`；`runtime_cage=NOT_PROVEN hardware=NOT_PROVEN`。
+
 ### 板级 Bring-up 证据包（离线，不连接设备）
 
 ```sh
