@@ -20,6 +20,9 @@
 
 #![cfg_attr(not(test), no_std)]
 
+mod restart;
+pub use restart::*;
+
 pub const SVCCTL_MAGIC: u8 = 0x53; // 'S'
 pub const SVCCTL_VERSION: u8 = 1;
 pub const SVCCTL_FRAME_MAX: usize = 256;
@@ -250,6 +253,7 @@ pub enum SvcCtlReq<'a> {
     ReadyState,
     ReadyDiag,
     DesktopPlug { action: u8 },
+    WarmRestart(RestartPlan<'a>),
 }
 
 /// 编码 `SvcCtlReq`：帧格式 `[magic=0x53][ver=1][op][...]`。
@@ -284,6 +288,7 @@ pub fn encode_req(out: &mut [u8], req: SvcCtlReq<'_>) -> Option<usize> {
             out[3] = action;
             Some(4)
         }
+        SvcCtlReq::WarmRestart(plan) => plan.encode(out),
         SvcCtlReq::Start { slot } | SvcCtlReq::Stop { slot } | SvcCtlReq::Restart { slot } => {
             if !slot_name_valid(slot) || out.len() < 4 + slot.len() {
                 return None;
@@ -307,6 +312,7 @@ pub fn parse_req(buf: &[u8]) -> Option<SvcCtlReq<'_>> {
     }
     match buf[2] {
         OP_SVC_LIST => (buf.len() == 3).then_some(SvcCtlReq::List),
+        OP_WARM_RESTART => RestartPlan::parse(buf).map(SvcCtlReq::WarmRestart),
         OP_READY_STATE => (buf.len() == 3).then_some(SvcCtlReq::ReadyState),
         OP_READY_DIAG => (buf.len() == 3).then_some(SvcCtlReq::ReadyDiag),
         OP_DESKTOP_PLUG => {
