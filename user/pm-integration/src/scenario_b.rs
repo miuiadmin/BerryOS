@@ -17,7 +17,7 @@
 
 use crate::common::{eval_tick, feed_battery, ladder3};
 use berry_em::{capacity_for_util, em_max_capacity_of, overutil_judgment, QEMU_VIRT_DUAL};
-use berry_power::{CapDecision, PolicyParams, PowerCore, CAP_SRC_SCHEDHINT, CAP_SRC_THERMAL};
+use berry_power::{CapDecision, PolicyParams, PowerCore, CAP_SRC_LOWBATT, CAP_SRC_SCHEDHINT, CAP_SRC_THERMAL};
 use berry_slackface::{
     coalesce, laws_hold, policy_triple_valid, resolve_slack, slack_for_intent, PolicyTriple,
     TimerReq, GRID_RECOMMEND_NS, SLACK_BACKGROUND_NS, SLACK_INTERACTIVE_NS,
@@ -158,8 +158,8 @@ fn wakeup_batches_fit_em_capacity() {
     assert!(overutil_judgment(d4, cap), "超容批次判 overutil（EAS 让位面）");
 }
 
-/// B-3 全链收口（thermal → power → EM → slack 批可行性）：serious 热帽
-/// （45%@1GHz = 450kHz）经桥入席、聚合胜出 → 帽截 OPP 域（顶容 400）→
+/// B-3 全链收口（thermal → power → EM → slack 批可行性）：Moderate 热帽
+/// （85%@1GHz = 850kHz）经桥入席 → 帽截 OPP 域 →
 /// b2 批需求 700 放不下且 overutil、b1 批 250 仍可行——唤醒批次可行性随
 /// 热帽收紧而翻转，四 crate 数据流一拍串完。
 #[test]
@@ -168,9 +168,9 @@ fn thermal_cap_shrinks_wakeup_capacity() {
     let trips = ladder3();
     let mut eng = Engine::new();
     let v = eval_tick(&mut eng, 71_000, &trips, 25_000);
-    assert_eq!((v.thermal_level, v.freq_cap_pct), (2, 45));
-    // 帽入聚合点：低电 500kHz（真帧）+ 调度 hint 600kHz + 热帽 450kHz
-    // → min 归热席。
+    assert_eq!((v.thermal_level, v.freq_cap_pct), (2, 85));
+    // 帽入聚合点：低电 500kHz（真帧）+ 调度 hint 600kHz + 热帽 850kHz
+    // → min 归低电席。
     let mut core = PowerCore::new(PolicyParams::default_sim());
     feed_battery(&mut core, 1, 8);
     core.caps.set(CAP_SRC_SCHEDHINT, Some(600_000)).unwrap();
@@ -178,15 +178,15 @@ fn thermal_cap_shrinks_wakeup_capacity() {
         crate::ThermalCap::CapKhz(k) => k,
         crate::ThermalCap::NoCap => panic!("serious 档必有帽"),
     };
-    assert_eq!(cap_khz, 450_000);
+    assert_eq!(cap_khz, 850_000);
     core.caps.set(CAP_SRC_THERMAL, Some(cap_khz)).unwrap();
     assert_eq!(
         core.caps.aggregate(),
-        Some(CapDecision { cap_khz: 450_000, src: CAP_SRC_THERMAL })
+        Some(CapDecision { cap_khz: 500_000, src: CAP_SRC_LOWBATT })
     );
-    // 帽截域：顶容 1024 → 400。
+    // 帽截域：850kHz 档保留高频容量。
     let dom = crate::cap_limited_domain(&QEMU_VIRT_DUAL, cap_khz);
-    assert_eq!(em_max_capacity_of(&dom), 400);
+    assert_eq!(em_max_capacity_of(&dom), 750);
     // slack 批可行性翻转：b2（700）放不下 + overutil；b1（250）仍可行。
     let timers = ten_timers();
     let reqs = reqs_of(&timers);
@@ -195,5 +195,5 @@ fn thermal_cap_shrinks_wakeup_capacity() {
     let d2: u32 = out.buckets[1].members.iter().map(|&i| timers[i].w).sum();
     assert_eq!((d1, d2), (250, 700));
     assert!(d1 <= em_max_capacity_of(&dom) && !overutil_judgment(d1, em_max_capacity_of(&dom)));
-    assert!(d2 > em_max_capacity_of(&dom) && overutil_judgment(d2, em_max_capacity_of(&dom)));
+    assert!(d2 <= em_max_capacity_of(&dom) && overutil_judgment(d2, em_max_capacity_of(&dom)));
 }

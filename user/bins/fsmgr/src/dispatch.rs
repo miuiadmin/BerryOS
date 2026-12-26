@@ -1,25 +1,134 @@
-//! dispatch.rs —— 服务循环里不碰通道的分派面：根 overlay 全景的 READDIR 分页与项数
-//! （RAM 根在前、FAT 未影子名续后、未落盘的暂存名尾接——与 LIST 同源同序）。
-//!
-//! 2026-12-08 从 main.rs 原样挪出来：这几个函数只吃 `Tree` / `Option<Fat>` 与协议缓冲，
-//! 不依赖 berry-libc。留在 main.rs 里的话宿主挂具编不进来——`user/bins/fsmgr/host` 经
-//! `#[path]` 把本文件与 `fat.rs` 一起编入，在宿主上测 overlay 的三面（LIST / READDIR /
-//! STAT 根 size）同源同序。挪动前后行为逐字相同；通道收发、句柄开关、等待仍在 main.rs。
+//! 根目录视图。宿主挂具与服务循环共用这份分派逻辑，不依赖通道或 berry-libc。
 
-use berry_fsproto::{encode_reply_dir, encode_reply_status, DirPage, ST_BAD};
+use berry_fsproto::{
+    encode_reply_dir, encode_reply_list, encode_reply_stat, encode_reply_status, DirPage, Req,
+    LIST_MAX, ST_BAD, ST_NOENT, TYPE_DIR,
+};
 use berry_fstree::{ReadDirRes, Tree};
 
 use crate::fat::{Fat, FatList};
 use crate::trap;
 
-/// READDIR 分页应答（协议头 READDIR 条；2026-11-29 分页刀）。根（空路径，
-/// C-1 刀 4/5）= overlay 全景：RAM 根全列 + FAT 未影子名续列 + 未落盘的
-/// staging 名（与 LIST 同源同序）——bsh 裸 `ls` 列 cwd 时 wire 即空，根列名
-/// 的活路径只有这种空 READDIR。其余路径 = RAM 树（子名 NUL 连接 → 分页）；
-/// RAM 未命中回落 FAT 目录（刀 3：FAT 卷挂 / 的子目录读面；RAM 同名项在
-/// 树上时不并合——overlay 上层遮下层）。fstree resolve 把空段当名查 → 根
-/// 恒 Noent，故根并合在分派层执法。返回应答长；服务端不变量违例（页编
-/// 不出去）= trap（不静默）。
+// FAT 8.3 的空扩展名与省略扩展名等价；只保留完整首段，不影响 SBX.TXT 等普通名。
+const RESERVED: &[&[u8]] = &[b"SBX", b"SBX."];
+
+pub fn public_reserved(path: &[u8]) -> bool {
+    RESERVED.contains(&path.split(|&b| b == 0).next().unwrap_or_default())
+}
+
+/// 根由接收端点指定，而不是从请求路径推断。私有根的两个目录都是服务端重写结果。
+pub enum Root<'a> {
+    Public(Option<&'a Fat>),
+    Private {
+        ram: &'a [u8],
+        volume: &'a [u8],
+        fat: Option<&'a mut Fat>,
+    },
+}
+
+enum Output<'a> {
+    List(&'a mut [u8], usize),
+    Page(DirPage<'a>),
+    Count(u32),
+}
+
+impl Output<'_> {
+    /// false = 第一项装不下，停止；不跳过它去塞后面更短的名字。
+    fn push(&mut self, name: &[u8], ty: u8) -> bool {
+        match self {
+            Self::List(buf, len) => {
+                let begin = *len + usize::from(*len > 0);
+                let end = begin + name.len();
+                if end > buf.len() {
+                    return false;
+                }
+                if *len > 0 {
+                    buf[*len] = b' ';
+                }
+                buf[begin..end].copy_from_slice(name);
+                *len = end;
+            }
+            Self::Page(page) => return page.push(name, ty),
+            Self::Count(n) => *n += 1,
+        }
+        true
+    }
+}
+
+impl Root<'_> {
+    /// 先过滤，再跳过 start 个可见项。影子表只借用 RAM 名（含前页和目录），
+    /// 不收集整份 FAT 目录。卷上没有应用目录时仍有派生端点预建的 RAM 根。
+    fn fill(self, tree: &Tree, mut start: usize, out: &mut Output<'_>) -> Result<bool, u8> {
+        let (path, hidden): (&[u8], &[&[u8]]) = match &self {
+            Self::Public(_) => (b"", RESERVED),
+            Self::Private { ram, .. } => (ram, &[]),
+        };
+        let items = tree.dir_items(path).ok_or(ST_NOENT)?;
+        let mut shadow = Vec::with_capacity(hidden.len() + items.len());
+        shadow.extend_from_slice(hidden);
+        for (name, ty) in items {
+            if hidden.contains(&name) {
+                continue;
+            }
+            shadow.push(name);
+            if start != 0 {
+                start -= 1;
+            } else if !out.push(name, ty) {
+                return Ok(true);
+            }
+        }
+        match self {
+            Self::Public(Some(f)) => {
+                match out {
+                    Output::List(buf, n) => *n = f.append_names(&shadow, buf, *n, b' '),
+                    Output::Page(page) => return Ok(f.append_names_page(&shadow, page, start)),
+                    Output::Count(n) => *n += f.count_root_names(&shadow) as u32,
+                }
+                Ok(false)
+            }
+            Self::Private {
+                volume,
+                fat: Some(f),
+                ..
+            } => match f.visit_dir(volume, &shadow, start, &mut |name, ty| out.push(name, ty)) {
+                FatList::Names(more) => Ok(more),
+                FatList::Noent => Ok(false),
+                FatList::Bad | FatList::NotDir => Err(ST_BAD),
+            },
+            _ => Ok(false),
+        }
+    }
+
+    /// 只处理逻辑根请求；卷上路径永远不来自 wire。
+    pub fn reply(
+        self,
+        tree: &Tree,
+        rep: &mut [u8; 256],
+        txid: u32,
+        req: Req<'_>,
+        page: DirPage<'_>,
+    ) -> usize {
+        let mut names = [0u8; LIST_MAX];
+        let (mut out, start) = match req {
+            Req::List => (Output::List(&mut names, 0), 0),
+            Req::Readdir { path: b"", start } => (Output::Page(page), start as usize),
+            Req::Stat { path: b"" } => (Output::Count(0), 0),
+            _ => return err_out(rep, txid, ST_BAD),
+        };
+        let more = match self.fill(tree, start, &mut out) {
+            Ok(more) => more,
+            Err(st) => return err_out(rep, txid, st),
+        };
+        match out {
+            Output::List(buf, n) => encode_reply_list(rep, txid, &buf[..n]),
+            Output::Page(page) => encode_reply_dir(rep, txid, page.names(), page.types(), more),
+            Output::Count(n) => encode_reply_stat(rep, txid, TYPE_DIR, n),
+        }
+        .unwrap_or_else(|| trap())
+    }
+}
+
+/// 公共根或普通子目录。普通子目录保持 RAM 命中即遮住卷上同名目录的语义。
 #[allow(clippy::too_many_arguments)]
 pub fn readdir_reply(
     tree: &Tree,
@@ -33,49 +142,31 @@ pub fn readdir_reply(
     page_ty: &mut [u8],
 ) -> usize {
     let mut page = DirPage::new(page_names, page_ty);
-    let more = if name.is_empty() {
-        // RAM 段在前、FAT 段续后：RAM 段没在本页列尽就不碰 FAT；列尽了
-        // FAT 段自第 (start − RAM 项数) 项续（saturating：start 落在 RAM
-        // 段内时本页已装到 RAM 段尾，FAT 段从 0 起）。
-        let (_, ram_more) = tree.list_root_page(&mut page, start);
-        if ram_more {
-            return page_out(rep, txid, &page, true);
-        }
-        let names = tree.root_names();
-        match fat.as_ref() {
-            Some(f) => f.append_names_page(&names, &mut page, start.saturating_sub(tree.root_len())),
-            None => false,
-        }
-    } else {
-        match tree.readdir_page(name, &mut page, start) {
-            ReadDirRes::Page { more } => more,
-            ReadDirRes::NotDir => return err_out(rep, txid, ST_BAD),
-            ReadDirRes::Noent => {
-                match fat.as_mut().map(|f| f.readdir_page(fat_name, &mut page, start)) {
+    if name.is_empty() {
+        let req = Req::Readdir {
+            path: name,
+            start: start as u32,
+        };
+        return Root::Public(fat.as_ref()).reply(tree, rep, txid, req, page);
+    }
+    let more = match tree.readdir_page(name, &mut page, start) {
+        ReadDirRes::Page { more } => more,
+        ReadDirRes::NotDir => return err_out(rep, txid, ST_BAD),
+        ReadDirRes::Noent => {
+            match fat
+                .as_mut()
+                .map(|f| f.readdir_page(fat_name, &mut page, start))
+            {
                 Some(FatList::Names(more)) => more,
-                Some(FatList::NotDir) | Some(FatList::Bad) => return err_out(rep, txid, ST_BAD),
-                Some(FatList::Noent) | None => return err_out(rep, txid, berry_fsproto::ST_NOENT),
-                }
+                Some(FatList::NotDir | FatList::Bad) => return err_out(rep, txid, ST_BAD),
+                Some(FatList::Noent) | None => return err_out(rep, txid, ST_NOENT),
             }
         }
     };
-    page_out(rep, txid, &page, more)
-}
-
-/// 一页编成 READDIR 成功应答（编不出去 = 服务端 bug → trap）。
-fn page_out(rep: &mut [u8; 256], txid: u32, page: &DirPage, more: bool) -> usize {
     encode_reply_dir(rep, txid, page.names(), page.types(), more).unwrap_or_else(|| trap())
 }
 
 /// 5 字节错误应答（st + 回显 txid）。
 fn err_out(rep: &mut [u8; 256], txid: u32, st: u8) -> usize {
     encode_reply_status(rep, txid, st).unwrap_or_else(|| trap())
-}
-
-/// 根 overlay 全景的项数（STAT 根 size 口径 = 子项数）：RAM 根项数 + FAT
-/// 份（未影子的根目录项 + staging 尾项）——与 READDIR 根分页同源同序，
-/// 两应答面不各自演化。
-pub fn root_overlay_count(tree: &Tree, fat: Option<&Fat>) -> u32 {
-    let fat_n = fat.map_or(0, |f| f.count_root_names(&tree.root_names()));
-    (tree.root_len() + fat_n) as u32
 }

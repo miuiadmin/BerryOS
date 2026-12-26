@@ -32,11 +32,15 @@ dependencies = [
  "berry-polface",
  "berry-pwproto",
  "berry-sys",
+ "berry-tierface",
 ]
 
 [[package]]
 name = "berry-pwproto"
 version = "0.2.1-beta.16"
+dependencies = [
+ "berry-tierface",
+]
 
 [[package]]
 name = "berry-slackface"
@@ -47,6 +51,7 @@ name = "berry-sys"
 version = "0.2.1-beta.16"
 dependencies = [
  "berry-telface",
+ "berry-tierface",
  "berry-vdsoface",
 ]
 
@@ -59,7 +64,12 @@ name = "berry-thermal"
 version = "0.2.0"
 dependencies = [
  "berry-pwproto",
+ "berry-tierface",
 ]
+
+[[package]]
+name = "berry-tierface"
+version = "0.2.1-beta.16"
 
 [[package]]
 name = "berry-vdsoface"

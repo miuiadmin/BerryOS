@@ -7,10 +7,120 @@
 //!   `smmu_bound = false`（需 ADR-82-D7 显式披露，Stage 5 严禁隐式放行）。
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use berry_dtbface::{cstr_at, prop_u64, rd32};
+use crate::{enumerate, driver_for, BadMagic, DeviceInventory, DriverBinding, SlotReader};
+
+/// 设备树输入的板级分流。只有显式的 `QemuVirt` 允许退回编译期 virtio-mmio
+/// 几何；真实板（当前先收 SDM660）缺少运行时 DTB 时直接报错。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardKind {
+    QemuVirt,
+    QcomSdm660,
+}
+
+impl BoardKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::QemuVirt => "qemu-virt",
+            Self::QcomSdm660 => "qcom-sdm660",
+        }
+    }
+
+    pub const fn requires_runtime_dtb(self) -> bool {
+        matches!(self, Self::QcomSdm660)
+    }
+}
+
+/// DTB 输入的来源标签。运行时句柄和 host fixture 共用同一只只读字节适配器，
+/// fixture 只用于 host 测试，不得冒充 guest 运行时证据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DtbSourceKind {
+    RuntimeDtbVmo,
+    HostFixture,
+    VirtioFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DtbGiftHandle(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DtbSourceError {
+    Missing,
+    Empty,
+    Unreadable,
+}
+
+/// 有界只读 DTB 来源。真正的 bootstrap gift 句柄在内核/VMO 接线就绪后由
+/// 上层填入 `bytes`；当前 host 夹具和 guest 适配器都不提供写路径。
+pub trait DtbSource {
+    fn kind(&self) -> DtbSourceKind;
+    fn gift_handle(&self) -> Option<DtbGiftHandle>;
+    fn bytes(&self) -> Result<&[u8], DtbSourceError>;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BootstrapGiftDtbSource<'a> {
+    pub handle: DtbGiftHandle,
+    pub bytes: &'a [u8],
+}
+
+impl<'a> BootstrapGiftDtbSource<'a> {
+    pub const fn new(handle: DtbGiftHandle, bytes: &'a [u8]) -> Self {
+        Self { handle, bytes }
+    }
+}
+
+impl DtbSource for BootstrapGiftDtbSource<'_> {
+    fn kind(&self) -> DtbSourceKind {
+        DtbSourceKind::RuntimeDtbVmo
+    }
+
+    fn gift_handle(&self) -> Option<DtbGiftHandle> {
+        Some(self.handle)
+    }
+
+    fn bytes(&self) -> Result<&[u8], DtbSourceError> {
+        if self.handle.0 == 0 {
+            return Err(DtbSourceError::Missing);
+        }
+        if self.bytes.is_empty() {
+            return Err(DtbSourceError::Empty);
+        }
+        Ok(self.bytes)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HostFixtureDtbSource<'a> {
+    pub bytes: &'a [u8],
+}
+
+impl<'a> HostFixtureDtbSource<'a> {
+    pub const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes }
+    }
+}
+
+impl DtbSource for HostFixtureDtbSource<'_> {
+    fn kind(&self) -> DtbSourceKind {
+        DtbSourceKind::HostFixture
+    }
+
+    fn gift_handle(&self) -> Option<DtbGiftHandle> {
+        None
+    }
+
+    fn bytes(&self) -> Result<&[u8], DtbSourceError> {
+        if self.bytes.is_empty() {
+            return Err(DtbSourceError::Empty);
+        }
+        Ok(self.bytes)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MmioRegion {
@@ -67,6 +177,12 @@ pub const DTB_DRIVER_TABLE: &[DtbDriverSpec] = &[
         requires_smmu: true,
     },
     DtbDriverSpec {
+        compatible: "qcom,ufshc",
+        driver_slot: "qcom-ufshc",
+        isolation: DriverIsolation::BridgeCageRequired,
+        requires_smmu: true,
+    },
+    DtbDriverSpec {
         compatible: "qcom,dwc3-msm",
         driver_slot: "qcom-dwc3",
         isolation: DriverIsolation::BridgeCageRequired,
@@ -92,8 +208,39 @@ pub const DTB_DRIVER_TABLE: &[DtbDriverSpec] = &[
     },
 ];
 
+/// 兼容字符串的收敛表。高通同一块外设在不同固件世代里会出现 UARTDM/GENI、
+/// UFSHC 和 MDSS-MDP 的别名；别名只改变匹配键，不改变驱动槽位或隔离政策。
+fn compatible_alias(s: &str) -> Option<(&'static str, &'static str)> {
+    let (actual, canonical) = match s {
+        "qcom,qup-uartdm" => ("qcom,qup-uartdm", "qcom,qup-uart"),
+        "qcom,uartdm" => ("qcom,uartdm", "qcom,qup-uart"),
+        "qcom,msm-uartdm" => ("qcom,msm-uartdm", "qcom,qup-uart"),
+        "qcom,msm-uartdm-v1.1" => ("qcom,msm-uartdm-v1.1", "qcom,qup-uart"),
+        "qcom,msm-uartdm-v1.2" => ("qcom,msm-uartdm-v1.2", "qcom,qup-uart"),
+        "qcom,msm-uartdm-v1.3" => ("qcom,msm-uartdm-v1.3", "qcom,qup-uart"),
+        "qcom,msm-uartdm-v1.4" => ("qcom,msm-uartdm-v1.4", "qcom,qup-uart"),
+        "qcom,geni-uart" => ("qcom,geni-uart", "qcom,qup-uart"),
+        "qcom,geni-debug-uart" => ("qcom,geni-debug-uart", "qcom,qup-uart"),
+        "qcom,msm-geni-uart" => ("qcom,msm-geni-uart", "qcom,qup-uart"),
+        "qcom,ufshc-qmp" => ("qcom,ufshc-qmp", "qcom,ufshc"),
+        "qcom,ufs" => ("qcom,ufs", "qcom,ufshc"),
+        "qcom,mdss-mdp" => ("qcom,mdss-mdp", "qcom,sdm660-mdss"),
+        "qcom,mdss_mdp" => ("qcom,mdss_mdp", "qcom,sdm660-mdss"),
+        "qcom,sdhci-msm-v5" => ("qcom,sdhci-msm-v5", "qcom,sdhci-msm"),
+        _ => return None,
+    };
+    Some((actual, canonical))
+}
+
+pub fn driver_spec_for_compatible(s: &str) -> Option<&'static DtbDriverSpec> {
+    let canonical = compatible_alias(s).map(|(_, c)| c).unwrap_or(s);
+    DTB_DRIVER_TABLE.iter().find(|d| d.compatible == canonical)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DtbDeviceRecord {
+    /// 只对匹配成功的设备分配的稳定顺序槽（从 0 开始，按 DTB 结构顺序）。
+    pub slot: usize,
     pub node_name: String,
     pub compatible: &'static str,
     pub driver_slot: &'static str,
@@ -105,6 +252,9 @@ pub struct DtbDeviceRecord {
     pub isolation: DriverIsolation,
     pub requires_smmu: bool,
     pub smmu_bound: bool,
+    /// DTB `interrupts` 的归一化 IRQ 号列表；`irq` 是首个 IRQ 的便捷视图。
+    pub irqs: Vec<u32>,
+    pub irq: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +303,7 @@ struct NodeFrame {
     disabled: bool,
     compat_raw: Vec<u8>,
     reg_raw: Vec<u8>,
+    interrupts_raw: Vec<u8>,
     has_iommus: bool,
 }
 
@@ -160,14 +311,17 @@ const fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
-fn match_compatible(compat_raw: &[u8]) -> Option<&'static DtbDriverSpec> {
+fn match_compatible(compat_raw: &[u8]) -> Option<(&'static DtbDriverSpec, &'static str)> {
     for part in compat_raw.split(|&b| b == 0) {
         if part.is_empty() {
             continue;
         }
         if let Ok(s) = core::str::from_utf8(part) {
-            if let Some(spec) = DTB_DRIVER_TABLE.iter().find(|d| d.compatible == s) {
-                return Some(spec);
+            if let Some(spec) = driver_spec_for_compatible(s) {
+                // Keep the actual DTB spelling in the inventory so a task book can
+                // explain which firmware alias was observed. The driver table still
+                // owns the canonical policy and slot.
+                return Some((spec, compatible_alias(s).map(|(actual, _)| actual).unwrap_or(spec.compatible)));
             }
         }
     }
@@ -188,6 +342,33 @@ fn inherited_cells(stack: &[NodeFrame]) -> (usize, usize) {
         }
     }
     (ac, sc)
+}
+
+fn decode_interrupts(raw: &[u8]) -> Result<Vec<u32>, DtbScanError> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw.len() % 4 != 0 {
+        return Err(DtbScanError::MalformedDtb);
+    }
+    let mut cells = Vec::with_capacity(raw.len() / 4);
+    let mut off = 0;
+    while off < raw.len() {
+        cells.push(rd32(raw, off).ok_or(DtbScanError::MalformedDtb)?);
+        off += 4;
+    }
+    // GIC bindings use (type, number, flags) tuples.  For simple one-cell
+    // interrupt controllers, every cell is already an IRQ number.  Preserve
+    // multiple tuples in DTB order and reject a partial GIC tuple.
+    if cells.len() >= 3 && cells.len() % 3 == 0 && cells[0] <= 1 {
+        let mut irqs = Vec::with_capacity(cells.len() / 3);
+        for tuple in cells.chunks_exact(3) {
+            irqs.push(tuple[1]);
+        }
+        Ok(irqs)
+    } else {
+        Ok(cells)
+    }
 }
 
 pub fn enumerate_dtb(dtb: &[u8]) -> Result<DtbInventory, DtbScanError> {
@@ -269,6 +450,9 @@ pub fn enumerate_dtb(dtb: &[u8]) -> Result<DtbInventory, DtbScanError> {
                 } else if pname == b"reg" {
                     top.reg_raw.clear();
                     top.reg_raw.extend_from_slice(val);
+                } else if pname == b"interrupts" {
+                    top.interrupts_raw.clear();
+                    top.interrupts_raw.extend_from_slice(val);
                 } else if pname == b"iommus" {
                     top.has_iommus = true;
                 }
@@ -278,7 +462,7 @@ pub fn enumerate_dtb(dtb: &[u8]) -> Result<DtbInventory, DtbScanError> {
                 let (ac, sc) = inherited_cells(&stack);
                 let frame = stack.pop().ok_or(DtbScanError::MalformedDtb)?;
                 if !frame.disabled && !frame.compat_raw.is_empty() && !frame.reg_raw.is_empty() {
-                    if let Some(spec) = match_compatible(&frame.compat_raw) {
+                    if let Some((spec, matched_compatible)) = match_compatible(&frame.compat_raw) {
                         // 格数只认 1 和 2，只对绑得上驱动的设备查（先查再乘，免得离谱的格数溢出）。
                         if !(1..=2).contains(&ac) || !(1..=2).contains(&sc) {
                             return Err(DtbScanError::MalformedDtb);
@@ -309,15 +493,19 @@ pub fn enumerate_dtb(dtb: &[u8]) -> Result<DtbInventory, DtbScanError> {
                             return Err(DtbScanError::MalformedDtb);
                         };
                         let mmio_extra = windows.get(1..).unwrap_or(&[]).to_vec();
+                        let irqs = decode_interrupts(&frame.interrupts_raw)?;
                         devices.push(DtbDeviceRecord {
+                            slot: devices.len(),
                             node_name: frame.name,
-                            compatible: spec.compatible,
+                            compatible: matched_compatible,
                             driver_slot: spec.driver_slot,
                             mmio,
                             mmio_extra,
                             isolation: spec.isolation,
                             requires_smmu: spec.requires_smmu,
                             smmu_bound: !spec.requires_smmu || frame.has_iommus,
+                            irq: irqs.first().copied(),
+                            irqs,
                         });
                     }
                 }
@@ -353,13 +541,344 @@ pub fn render_dtb_inventory(inv: &DtbInventory) -> String {
         };
         let _ = write!(
             out,
-            "  {} [{}] -> {} mmio=0x{:x}+0x{:x}",
-            d.node_name, d.compatible, d.driver_slot, d.mmio.base, d.mmio.size
+            "  slot={} {} [{}] -> {} mmio=0x{:x}+0x{:x}",
+            d.slot, d.node_name, d.compatible, d.driver_slot, d.mmio.base, d.mmio.size
         );
         for w in &d.mmio_extra {
             let _ = write!(out, ",+0x{:x}+0x{:x}", w.base, w.size);
         }
-        let _ = writeln!(out, " iso={} dma={}", iso, smmu);
+        let _ = write!(out, " iso={} dma={} irq=", iso, smmu);
+        if d.irqs.is_empty() {
+            out.push('-');
+        } else {
+            for (i, irq) in d.irqs.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{}", irq);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanState {
+    Ready,
+    Degraded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanMarker {
+    D7,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmmuPlan {
+    NotRequired,
+    Bound,
+    D7Degraded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbsentPolicy {
+    /// 串口、存储、网络和其他基础通路的驱动缺席只记观察项，不阻塞基础就绪。
+    BaseReadinessUnaffected,
+    /// Vendor HAL/Bridge Cage 缺席或崩溃只降级该设备槽，不阻塞基础就绪。
+    VendorHalOptional,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantPlan {
+    ObservationOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimitivePlan {
+    PendingKernelPrimitives,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourcePlanEntry {
+    pub slot: usize,
+    pub node_name: String,
+    pub compatible: &'static str,
+    pub driver_slot: &'static str,
+    pub mmio: Vec<MmioRegion>,
+    pub irqs: Vec<u32>,
+    pub smmu: SmmuPlan,
+    pub bridge_cage: bool,
+    pub absent_policy: AbsentPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourcePlan {
+    pub board: BoardKind,
+    pub source: DtbSourceKind,
+    pub state: PlanState,
+    pub markers: Vec<PlanMarker>,
+    pub entries: Vec<ResourcePlanEntry>,
+    pub grants: GrantPlan,
+    pub primitive_state: PrimitivePlan,
+    pub base_ready: bool,
+    /// 观察计划阶段永不声称 Stage 5/L4 已获授权；D7 时这两个字段仍为 false。
+    pub stage5_allowed: bool,
+    pub l4_allowed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardInventory {
+    pub board: BoardKind,
+    pub source: DtbSourceKind,
+    pub dtb: Option<DtbInventory>,
+    pub virtio: Option<DeviceInventory>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoardScanError {
+    MissingRuntimeDtb,
+    DtbSource(DtbSourceError),
+    Dtb(DtbScanError),
+    MissingVirtioSource,
+    Virtio(BadMagic),
+    Plan(PlanBuildError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanBuildError {
+    VirtioGeometryOverflow,
+}
+
+impl ResourcePlan {
+    pub fn from_dtb(board: BoardKind, source: DtbSourceKind, inv: &DtbInventory) -> Self {
+        let mut entries = Vec::with_capacity(inv.devices.len());
+        let mut d7 = false;
+        for d in &inv.devices {
+            let smmu = if !d.requires_smmu {
+                SmmuPlan::NotRequired
+            } else if d.smmu_bound {
+                SmmuPlan::Bound
+            } else {
+                d7 = true;
+                SmmuPlan::D7Degraded
+            };
+            entries.push(ResourcePlanEntry {
+                slot: d.slot,
+                node_name: d.node_name.clone(),
+                compatible: d.compatible,
+                driver_slot: d.driver_slot,
+                mmio: core::iter::once(d.mmio)
+                    .chain(d.mmio_extra.iter().copied())
+                    .collect(),
+                irqs: d.irqs.clone(),
+                smmu,
+                bridge_cage: matches!(d.isolation, DriverIsolation::BridgeCageRequired),
+                absent_policy: if matches!(d.isolation, DriverIsolation::BridgeCageRequired) {
+                    AbsentPolicy::VendorHalOptional
+                } else {
+                    AbsentPolicy::BaseReadinessUnaffected
+                },
+            });
+        }
+        Self {
+            board,
+            source,
+            state: if d7 { PlanState::Degraded } else { PlanState::Ready },
+            markers: if d7 { vec![PlanMarker::D7] } else { Vec::new() },
+            entries,
+            grants: GrantPlan::ObservationOnly,
+            primitive_state: PrimitivePlan::PendingKernelPrimitives,
+            base_ready: true,
+            stage5_allowed: false,
+            l4_allowed: false,
+        }
+    }
+
+    pub fn from_virtio(
+        board: BoardKind,
+        inv: &DeviceInventory,
+        mmio_base: u64,
+        mmio_stride: u64,
+    ) -> Result<Self, PlanBuildError> {
+        let mut entries = Vec::with_capacity(inv.devices.len());
+        for d in &inv.devices {
+            let base = mmio_base
+                .checked_add((d.slot as u64).checked_mul(mmio_stride).ok_or(PlanBuildError::VirtioGeometryOverflow)?)
+                .ok_or(PlanBuildError::VirtioGeometryOverflow)?;
+            let (compatible, driver_slot) = match driver_for(d.device_id) {
+                Some(binding) => (binding.kind_to_compatible(), binding.driver),
+                None => ("virtio,unknown", "unbound"),
+            };
+            entries.push(ResourcePlanEntry {
+                slot: d.slot,
+                node_name: alloc::format!("virtio@{:x}", base),
+                compatible,
+                driver_slot,
+                mmio: vec![MmioRegion { base, size: mmio_stride }],
+                irqs: Vec::new(),
+                smmu: SmmuPlan::NotRequired,
+                bridge_cage: false,
+                absent_policy: AbsentPolicy::BaseReadinessUnaffected,
+            });
+        }
+        Ok(Self {
+            board,
+            source: DtbSourceKind::VirtioFallback,
+            state: PlanState::Ready,
+            markers: Vec::new(),
+            entries,
+            grants: GrantPlan::ObservationOnly,
+            primitive_state: PrimitivePlan::PendingKernelPrimitives,
+            base_ready: true,
+            stage5_allowed: false,
+            l4_allowed: false,
+        })
+    }
+}
+
+impl DriverBinding {
+    fn kind_to_compatible(&self) -> &'static str {
+        match self.kind {
+            "blk" => "virtio,block",
+            "net" => "virtio,net",
+            "input" => "virtio,input",
+            "gpu" => "virtio,gpu",
+            "console" => "virtio,console",
+            "rng" => "virtio,rng",
+            _ => "virtio,unknown",
+        }
+    }
+}
+
+pub fn enumerate_board(
+    board: BoardKind,
+    dtb: Option<&dyn DtbSource>,
+    virtio: Option<&mut dyn SlotReader>,
+) -> Result<BoardInventory, BoardScanError> {
+    if board.requires_runtime_dtb() {
+        let source = dtb.ok_or(BoardScanError::MissingRuntimeDtb)?;
+        let bytes = source.bytes().map_err(BoardScanError::DtbSource)?;
+        let inventory = enumerate_dtb(bytes).map_err(BoardScanError::Dtb)?;
+        return Ok(BoardInventory {
+            board,
+            source: source.kind(),
+            dtb: Some(inventory),
+            virtio: None,
+        });
+    }
+
+    let reader = virtio.ok_or(BoardScanError::MissingVirtioSource)?;
+    let inventory = enumerate(reader).map_err(BoardScanError::Virtio)?;
+    Ok(BoardInventory {
+        board,
+        source: DtbSourceKind::VirtioFallback,
+        dtb: None,
+        virtio: Some(inventory),
+    })
+}
+
+pub fn resource_plan(
+    inventory: &BoardInventory,
+    mmio_base: u64,
+    mmio_stride: u64,
+) -> Result<ResourcePlan, PlanBuildError> {
+    match (&inventory.dtb, &inventory.virtio) {
+        (Some(dtb), None) => Ok(ResourcePlan::from_dtb(inventory.board, inventory.source, dtb)),
+        (None, Some(virtio)) => ResourcePlan::from_virtio(inventory.board, virtio, mmio_base, mmio_stride),
+        _ => Ok(ResourcePlan {
+            board: inventory.board,
+            source: inventory.source,
+            state: PlanState::Degraded,
+            markers: vec![PlanMarker::D7],
+            entries: Vec::new(),
+            grants: GrantPlan::ObservationOnly,
+            primitive_state: PrimitivePlan::PendingKernelPrimitives,
+            base_ready: false,
+            stage5_allowed: false,
+            l4_allowed: false,
+        }),
+    }
+}
+
+pub fn enumerate_and_plan(
+    board: BoardKind,
+    dtb: Option<&dyn DtbSource>,
+    virtio: Option<&mut dyn SlotReader>,
+    mmio_base: u64,
+    mmio_stride: u64,
+) -> Result<(BoardInventory, ResourcePlan), BoardScanError> {
+    let inventory = enumerate_board(board, dtb, virtio)?;
+    let plan = resource_plan(&inventory, mmio_base, mmio_stride).map_err(BoardScanError::Plan)?;
+    Ok((inventory, plan))
+}
+
+pub fn render_resource_plan(plan: &ResourcePlan) -> String {
+    let mut out = String::new();
+    let state = match plan.state {
+        PlanState::Ready => "READY",
+        PlanState::Degraded => "DEGRADED",
+    };
+    let marker = if plan.markers.iter().any(|m| matches!(m, PlanMarker::D7)) {
+        "D7"
+    } else {
+        "none"
+    };
+    let source = match plan.source {
+        DtbSourceKind::RuntimeDtbVmo => "runtime-dtb-vmo",
+        DtbSourceKind::HostFixture => "host-fixture",
+        DtbSourceKind::VirtioFallback => "virtio-fallback",
+    };
+    let stage5 = if plan.stage5_allowed { "allowed" } else { "blocked" };
+    let l4 = if plan.l4_allowed { "allowed" } else { "blocked" };
+    let _ = writeln!(
+        out,
+        "resource-plan:v1 board={} source={} state={} marker={} grants=OBSERVATION_ONLY primitive=KERNEL_PENDING base_ready={} stage5={} l4={}",
+        plan.board.name(),
+        source,
+        state,
+        marker,
+        plan.base_ready,
+        stage5,
+        l4
+    );
+    for e in &plan.entries {
+        let _ = write!(
+            out,
+            "  slot={} node={} compatible={} driver={} mmio=",
+            e.slot, e.node_name, e.compatible, e.driver_slot
+        );
+        for (i, region) in e.mmio.iter().enumerate() {
+            if i > 0 {
+                out.push(';');
+            }
+            let _ = write!(out, "0x{:x}+0x{:x}", region.base, region.size);
+        }
+        out.push_str(" irq=");
+        if e.irqs.is_empty() {
+            out.push('-');
+        } else {
+            for (i, irq) in e.irqs.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{}", irq);
+            }
+        }
+        let smmu = match e.smmu {
+            SmmuPlan::NotRequired => "none",
+            SmmuPlan::Bound => "bound",
+            SmmuPlan::D7Degraded => "D7",
+        };
+        let absent = match e.absent_policy {
+            AbsentPolicy::BaseReadinessUnaffected => "base-ready",
+            AbsentPolicy::VendorHalOptional => "vendor-hal-optional",
+        };
+        let _ = writeln!(
+            out,
+            " smmu={} bridge_cage={} absent={}",
+            smmu, e.bridge_cage, absent
+        );
     }
     out
 }
@@ -367,6 +886,7 @@ pub fn render_dtb_inventory(inv: &DtbInventory) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{SlotRegs, SLOT_EMPTY, VIRTIO_MAGIC, VIRTIO_VERSION_MODERN};
 
     fn compile_dts(src: &str) -> Option<Vec<u8>> {
         if std::process::Command::new("dtc").arg("-v").output().is_err() {
@@ -522,6 +1042,16 @@ mod tests {
             let mut v = base.to_be_bytes().to_vec();
             v.extend_from_slice(&size.to_be_bytes());
             self.prop("reg", &v);
+        }
+        fn interrupts(&mut self, values: &[u32]) {
+            let mut v = Vec::with_capacity(values.len() * 4);
+            for value in values {
+                v.extend_from_slice(&value.to_be_bytes());
+            }
+            self.prop("interrupts", &v);
+        }
+        fn iommus(&mut self) {
+            self.prop("iommus", &0x01u32.to_be_bytes());
         }
         /// 根节点：格数 2/2。
         fn root(&mut self) {
@@ -933,5 +1463,116 @@ mod tests {
             [MmioRegion { base: 0x0c0b_4000, size: 0 }]
         );
         assert_eq!(inv.devices[1].mmio, MmioRegion { base: 0x0c0b_4000, size: 0x1000 });
+    }
+
+    fn qcom_plan_fixture() -> Vec<u8> {
+        let mut f = Fdt::new();
+        f.root();
+        f.begin("serial@c1b0000");
+        f.prop("compatible", b"qcom,msm-uartdm\0");
+        f.reg(0x0c1b_0000, 0x1000);
+        f.interrupts(&[0, 33, 4]);
+        f.end_node();
+        f.begin("ufs@1d84000");
+        f.prop("compatible", b"qcom,ufshc\0");
+        f.reg(0x01d8_4000, 0x1000);
+        f.interrupts(&[0, 111, 4]);
+        f.iommus();
+        f.end_node();
+        f.begin("mdp@c900000");
+        f.prop("compatible", b"qcom,mdss-mdp\0");
+        f.reg(0x0c90_0000, 0x80000);
+        f.interrupts(&[0, 55, 4]);
+        f.end_node();
+        f.end_node();
+        f.finish()
+    }
+
+    #[test]
+    fn qcom_aliases_irq_slots_and_resource_plan_are_deterministic() {
+        let dtb = qcom_plan_fixture();
+        let inv = enumerate_dtb(&dtb).expect("qcom fixture");
+        assert_eq!(inv.devices.len(), 3);
+        assert_eq!((inv.devices[0].slot, inv.devices[0].compatible, inv.devices[0].irq),
+                   (0, "qcom,msm-uartdm", Some(33)));
+        assert_eq!((inv.devices[1].slot, inv.devices[1].driver_slot, inv.devices[1].irq),
+                   (1, "qcom-ufshc", Some(111)));
+        assert_eq!((inv.devices[2].slot, inv.devices[2].compatible, inv.devices[2].irq),
+                   (2, "qcom,mdss-mdp", Some(55)));
+        assert_eq!(inv.devices[1].mmio_extra.len(), 0);
+        assert!(inv.devices[1].smmu_bound);
+        assert!(!inv.devices[2].smmu_bound);
+
+        let source = HostFixtureDtbSource::new(&dtb);
+        let (board, plan) = enumerate_and_plan(
+            BoardKind::QcomSdm660,
+            Some(&source),
+            None,
+            0,
+            0,
+        )
+        .expect("host fixture route");
+        assert_eq!(board.source, DtbSourceKind::HostFixture);
+        assert_eq!(plan.state, PlanState::Degraded);
+        assert_eq!(plan.markers, vec![PlanMarker::D7]);
+        assert!(plan.base_ready, "Vendor HAL 缺席不影响基础就绪");
+        assert!(!plan.stage5_allowed);
+        assert!(!plan.l4_allowed);
+        assert_eq!(plan.entries[0].absent_policy, AbsentPolicy::BaseReadinessUnaffected);
+        assert_eq!(plan.entries[2].absent_policy, AbsentPolicy::VendorHalOptional);
+        assert!(plan.entries[2].bridge_cage);
+        let rendered_a = render_resource_plan(&plan);
+        let rendered_b = render_resource_plan(&plan);
+        assert_eq!(rendered_a, rendered_b, "ResourcePlan rendering must be byte-identical");
+        assert!(rendered_a.contains("state=DEGRADED marker=D7"));
+        assert!(rendered_a.contains("stage5=blocked l4=blocked"));
+        assert!(rendered_a.contains("irq=33") && rendered_a.contains("irq=111") && rendered_a.contains("irq=55"));
+        assert!(rendered_a.contains("grants=OBSERVATION_ONLY"));
+    }
+
+    #[test]
+    fn qcom_requires_runtime_dtb_and_qemu_explicitly_falls_back_to_virtio() {
+        assert_eq!(
+            enumerate_board(BoardKind::QcomSdm660, None, None),
+            Err(BoardScanError::MissingRuntimeDtb)
+        );
+
+        struct Bus {
+            slots: [SlotRegs; crate::MMIO_SLOTS],
+        }
+        impl Bus {
+            fn new() -> Self {
+                Self { slots: [SLOT_EMPTY; crate::MMIO_SLOTS] }
+            }
+        }
+        impl crate::SlotReader for Bus {
+            fn read_slot(&mut self, slot: usize) -> SlotRegs {
+                self.slots[slot]
+            }
+        }
+        let mut bus = Bus::new();
+        bus.slots[7] = SlotRegs {
+            magic: VIRTIO_MAGIC,
+            version: VIRTIO_VERSION_MODERN,
+            device_id: crate::DEVICE_ID_BLOCK,
+            vendor_id: 0x554d_4551,
+        };
+        let inventory = enumerate_board(BoardKind::QemuVirt, None, Some(&mut bus)).expect("virtio fallback");
+        assert_eq!(inventory.source, DtbSourceKind::VirtioFallback);
+        assert!(inventory.dtb.is_none());
+        let plan = resource_plan(&inventory, 0x0a00_0000, 0x200).expect("virtio plan");
+        assert_eq!(plan.source, DtbSourceKind::VirtioFallback);
+        assert_eq!(plan.entries[0].slot, 7);
+        assert_eq!(plan.entries[0].mmio[0], MmioRegion { base: 0x0a00_0e00, size: 0x200 });
+        assert_eq!(plan.state, PlanState::Ready);
+    }
+
+    #[test]
+    fn malformed_runtime_dtb_is_hard_reject() {
+        let source = HostFixtureDtbSource::new(&[0u8; 40]);
+        assert!(matches!(
+            enumerate_board(BoardKind::QcomSdm660, Some(&source), None),
+            Err(BoardScanError::Dtb(DtbScanError::MalformedDtb))
+        ));
     }
 }

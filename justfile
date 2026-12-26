@@ -894,6 +894,7 @@ test-host: check-contributor-links
     cargo nextest run --manifest-path user/bins/devmgr/Cargo.toml --lib --target {{host}}
     cargo nextest run --manifest-path user/bins/berry-power/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/bins/berry-thermal/Cargo.toml --target {{host}}
+    python3 -B tools/test-tier-pressure.py --self-test
     cargo nextest run --manifest-path user/berry-em/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/berry-slackface/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/pm-integration/Cargo.toml --target {{host}}
