@@ -16,7 +16,7 @@
 # bash tools/fwcfg-check.sh）。
 
 version = 1
-updated = "2026-12-04"
+updated = "2026-12-26"
 namespace = "opt/berry/"
 
 # —— rootfs 递送族（file / cpio 字节流；两键并在 rootfs0 优先）——
@@ -273,9 +273,23 @@ polarity = "在位即作为取频补值的设备树字节（在席优先于入�
 [[keys]]
 name = "debug-stub"
 kind = "file"
-injectors = ["tools/smoke-debug.py"]
+injectors = ["（无仓内常驻注入方——ktest 自检窗手拼；tools/smoke-debug.py 现为 UART0 调试通道线契约判官，只读 tools/smoke-rsp-target.py 的串口日志，不再注入）"]
 consumer = "kernel/src/ktest.rs → debug_stub::serve（仅内建测试目标）"
 polarity = "仅 ktest、长度一且值为 ASCII 1 启用；生产形跳过 ktest，缺席静默。"
+
+[[keys]]
+name = "debug-gift"
+kind = "file"
+injectors = ["tools/smoke-rsp-target.py（gift_userdebug/gift_user/gift_no_build 三腿注入 1 字节 ASCII 1 的临时文件；no_gift 腿缺席）"]
+consumer = "kernel/src/debug_target.rs init（与 build-type 双门：两键同时成立才注册 EL0 调试异常回调并装配调试靶用户任务）"
+polarity = "在位且恰 1 字节 ASCII 1 才算礼物（否则打 DEBUG gift refused malformed）；须与 build-type 同时成立才有入口；缺席 = production 零入口零 DEBUG 标记（EFI/真机路天然缺席）。"
+
+[[keys]]
+name = "build-type"
+kind = "string"
+injectors = ["tools/smoke-rsp-target.py（gift_userdebug 腿 string=userdebug、gift_user 腿 string=user；gift_no_build/no_gift 腿缺席）"]
+consumer = "kernel/src/debug_target.rs init（调试礼物双门之二：eng/userdebug 过门；user/缺席/超长打 DEBUG gift refused build=… 后零入口）"
+polarity = "只在 debug-gift 在位的靴里读取（至多 16 字节）；单独在位零行为。"
 
 [[keys]]
 name = "reload-selftest"

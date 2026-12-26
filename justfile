@@ -1276,6 +1276,16 @@ test-host: check-contributor-links
     # 6.2 host half：真实 RSP 会话状态机的 framing/checksum、qSupported/qXfer、
     # Z0/z0、线程+代数校验与断连恢复 receipt/mutation（TCG smoke 明确 NOT_RUN）。
     python3 -B tools/test-rsp-session.py --self-test
+    # 6.2 kernel/QEMU leg：debug-gift + eng/userdebug 双门、BRK 表、单步位与
+    # 停止帧完整性源契约 + framing 自检（QEMU 四腿真靴：
+    # python3 -B tools/smoke-rsp-target.py --output out/logs/rsp-target）。
+    python3 -B tools/smoke-rsp-target.py --self-test
+    # 6.2 host 会话客户端：berry rsp 的离线 duplex 自检（帧/ACK/停点/g 块/
+    # pc 单调/移除后继续；其单测已随上方 tools/berry nextest 进链，此行钉 CLI 出口）。
+    cargo run --manifest-path tools/berry/Cargo.toml --target {{host}} --bin berry -- --json rsp --self-test
+    # 6.2 UART0 调试通道线契约判官（读 smoke-rsp-target 的串口日志：qSupported/
+    # Z0·z0 OK/T05 swbreak/单步 T05/g 块/生产零帧）；无日志 = NOT_RUN 定义件。
+    python3 -B tools/smoke-debug.py --self-test
     # ai-runtime §一.1 首刀：berry-aiproto（.bmod 页对齐模型容器格式
     # 纯函数面——BMOD v1 头/Ed25519 签名域/有界 TLV 超参数表/页对齐
     # 张量段表结构执法，零拷贝零分配，截尾与畸形输入零 panic，host 31 测〔含
