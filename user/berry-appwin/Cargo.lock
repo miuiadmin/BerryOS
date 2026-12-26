@@ -12,18 +12,18 @@ dependencies = [
 
 [[package]]
 name = "berry-guiproto"
-version = "0.2.1-beta.15"
+version = "0.2.1-beta.16"
 dependencies = [
  "berry-manifest",
 ]
 
 [[package]]
 name = "berry-manifest"
-version = "0.2.1-beta.15"
+version = "0.2.1-beta.16"
 
 [[package]]
 name = "berry-sys"
-version = "0.2.1-beta.15"
+version = "0.2.1-beta.16"
 dependencies = [
  "berry-telface",
  "berry-vdsoface",
@@ -31,8 +31,8 @@ dependencies = [
 
 [[package]]
 name = "berry-telface"
-version = "0.2.1-beta.15"
+version = "0.2.1-beta.16"
 
 [[package]]
 name = "berry-vdsoface"
-version = "0.2.1-beta.15"
+version = "0.2.1-beta.16"

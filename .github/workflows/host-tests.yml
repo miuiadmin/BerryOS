@@ -62,6 +62,8 @@ jobs:
           python3 -B tools/check-berry-naming.py
           python3 -B tools/test-x86-static-gate.py --self-test
           python3 -B tools/test-x86-static-gate.py
+          python3 -B tools/test-admission-path.py --self-test
+          python3 -B tools/test-admission-path.py
 
       - name: SDK 穿戴与无头投影基线（变异矩阵见 just test-host）
         run: |

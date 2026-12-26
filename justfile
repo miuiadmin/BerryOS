@@ -860,6 +860,9 @@ test-host: check-contributor-links
     python3 -B tools/check-version-sources.py
     python3 -B tools/test-x86-static-gate.py --self-test
     python3 -B tools/test-x86-static-gate.py
+    # 方向 9.1：APP_SPAWN 与 boot batch 共用 admission-path 静态顺序门。
+    python3 -B tools/test-admission-path.py --self-test
+    python3 -B tools/test-admission-path.py
     # Host-only input decoder tests: do not link the bare-metal HAL on the host.
     mkdir -p target-cargo
     rustc --edition 2021 --test kernel/host/hid_test.rs -o target-cargo/hid_test
@@ -3398,12 +3401,15 @@ run-core image="out/gpt/berryos-shell.img" data="out/core-data.img":
 smoke-core-data image="out/gpt/berryos-shell.img" output="out/core-data-test":
     python3 tools/smoke-core-data.py {{quote(image)}} --output {{quote(output)}} --code "{{AAVMF_CODE}}"
 
-# Fetch one verified public edition: desktop, core, core-preview or diagnostics.
+# Fetch one verified public edition: desktop, core@arm64, core@x86_64, core-preview or diagnostics
+# (`core` alone is refused: two architectures publish a Core disk).
 download edition tag="" output="out/downloads":
     python3 tools/download_edition.py {{quote(edition)}} --tag {{quote(tag)}} --output {{quote(output)}}
 
-# Build Desktop, Core, Core Preview and Diagnostics under one fresh directory.
+# Build Desktop, Core (ARM64), Core Preview, Diagnostics and the x86_64 pure-Shell
+# product disk under one fresh directory (local_editions.py reads all five).
 images output="out/editions/local": image-gpt image-x86-shell image-berrydump-x86
+    just image-product x86-headless
     python3 tools/local_editions.py --output {{quote(output)}}
 
 # Export disk containers under the source edition name. No guest-specific OS builds.

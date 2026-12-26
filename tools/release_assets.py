@@ -29,6 +29,27 @@ EDITIONS = {
 }
 
 
+# The x86 pure-Shell edition (fifth disk) attaches from this version on; every
+# earlier public release carries the four-edition catalog and must verify as
+# complete, never as "incomplete" against the current tree.
+FIFTH_EDITION_FROM = (0, 2, 1, 16)
+
+
+def version_key(version):
+    # `x.y.z-beta.N` -> (x, y, z, N): the only release form before 1.0.
+    m = re.fullmatch(r'v?([0-9]+)\.([0-9]+)\.([0-9]+)-beta\.([1-9][0-9]*)', version or '')
+    if not m:
+        raise ValueError('expected an x.y.z-beta.N version')
+    return tuple(int(part) for part in m.groups())
+
+
+def editions_for(version):
+    """The public catalog of a release: five editions from FIFTH_EDITION_FROM,
+    the four before it. Keyed by variant, in EDITIONS order."""
+    return {v: row for v, row in EDITIONS.items()
+            if version_key(version) >= FIFTH_EDITION_FROM or v != 'x86-headless'}
+
+
 def public_names(variant, version):
     if not isinstance(version, str) or not re.fullmatch(
             r'[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?', version):

@@ -6,11 +6,13 @@
     "syscalls": 73,
     "wire_protos": 7,
     "wire_ops": 84,
-    "sdk_items": 201,
+    "sdk_items": 215,
     "sdk_stable": 106,
-    "sdk_experimental": 95,
+    "sdk_experimental": 109,
     "sdk_frozen": 0,
     "sdk_deprecated": 0,
+    "sdk_modules": 9,
+    "sdk_macros": 1,
     "design_token_pairs": 36
   },
   "abi_syscalls": [
@@ -1193,6 +1195,118 @@
       "module": "window",
       "stability": "experimental",
       "since": "api1"
+    },
+    {
+      "id": "berry_sdk::lifecycle::HEAD_V1",
+      "kind": "const",
+      "module": "lifecycle",
+      "stability": "experimental",
+      "since": "api1",
+      "cfg": "target_env = \"musl\""
+    },
+    {
+      "id": "berry_sdk::lifecycle::LC_EV_PAUSE",
+      "kind": "const",
+      "module": "lifecycle",
+      "stability": "experimental",
+      "since": "api1",
+      "cfg": "target_env = \"musl\""
+    },
+    {
+      "id": "berry_sdk::lifecycle::LC_EV_RESUME",
+      "kind": "const",
+      "module": "lifecycle",
+      "stability": "experimental",
+      "since": "api1",
+      "cfg": "target_env = \"musl\""
+    },
+    {
+      "id": "berry_sdk::lifecycle::LcCallback",
+      "kind": "type",
+      "module": "lifecycle",
+      "stability": "experimental",
+      "since": "api1",
+      "cfg": "target_env = \"musl\""
+    },
+    {
+      "id": "berry_sdk::lifecycle::LcReg",
+      "kind": "type",
+      "module": "lifecycle",
+      "stability": "experimental",
+      "since": "api1",
+      "cfg": "target_env = \"musl\""
+    },
+    {
+      "id": "berry_sdk::lifecycle::LcRestore",
+      "kind": "type",
+      "module": "lifecycle",
+      "stability": "experimental",
+      "since": "api1",
+      "cfg": "target_env = \"musl\""
+    },
+    {
+      "id": "berry_sdk::lifecycle::LcSave",
+      "kind": "type",
+      "module": "lifecycle",
+      "stability": "experimental",
+      "since": "api1",
+      "cfg": "target_env = \"musl\""
+    },
+    {
+      "id": "berry_sdk::lifecycle::PAYLOAD_CAP",
+      "kind": "const",
+      "module": "lifecycle",
+      "stability": "experimental",
+      "since": "api1",
+      "cfg": "target_env = \"musl\""
+    },
+    {
+      "id": "berry_sdk::lifecycle::STATE_VMO_SZ",
+      "kind": "const",
+      "module": "lifecycle",
+      "stability": "experimental",
+      "since": "api1",
+      "cfg": "target_env = \"musl\""
+    },
+    {
+      "id": "berry_sdk::lifecycle::lifecycle_beat",
+      "kind": "fn",
+      "module": "lifecycle",
+      "stability": "experimental",
+      "since": "api1",
+      "cfg": "target_env = \"musl\""
+    },
+    {
+      "id": "berry_sdk::lifecycle::lifecycle_poll",
+      "kind": "fn",
+      "module": "lifecycle",
+      "stability": "experimental",
+      "since": "api1",
+      "cfg": "target_env = \"musl\""
+    },
+    {
+      "id": "berry_sdk::lifecycle::lifecycle_register",
+      "kind": "fn",
+      "module": "lifecycle",
+      "stability": "experimental",
+      "since": "api1",
+      "cfg": "target_env = \"musl\""
+    },
+    {
+      "id": "berry_sdk::lifecycle::state_restore",
+      "kind": "fn",
+      "module": "lifecycle",
+      "stability": "experimental",
+      "since": "api1",
+      "cfg": "target_env = \"musl\""
+    },
+    {
+      "id": "berry_sdk::lifecycle::state_save",
+      "kind": "fn",
+      "module": "lifecycle",
+      "stability": "experimental",
+      "since": "api1",
+      "cfg": "target_env = \"musl\""
     },
     {
       "id": "berry_ui::sdk::ACTIONS_MAX",
@@ -2390,6 +2504,80 @@
       "module": "crate",
       "stability": "stable",
       "since": "S3"
+    }
+  ],
+  "sdk_modules": [
+    {
+      "public_path": "berry_sdk::app",
+      "kind": "module",
+      "source": "user/berry-sdk/src/lib.rs:11",
+      "cfg": "always",
+      "wiring": "external:user/berry-sdk/src/app.rs"
+    },
+    {
+      "public_path": "berry_sdk::gui",
+      "kind": "module",
+      "source": "user/berry-sdk/src/lib.rs:13",
+      "cfg": "feature = \"ui\"",
+      "wiring": "external:user/berry-sdk/src/gui.rs"
+    },
+    {
+      "public_path": "berry_sdk::gui::session",
+      "kind": "module",
+      "source": "user/berry-sdk/src/gui.rs:21",
+      "cfg": "all(feature = \"ui\", target_env = \"musl\")",
+      "wiring": "external:user/berry-sdk/src/gui/session.rs;parent=gui"
+    },
+    {
+      "public_path": "berry_sdk::lifecycle",
+      "kind": "module",
+      "source": "user/berry-sdk/src/lib.rs:24",
+      "cfg": "target_env = \"musl\"",
+      "wiring": "inline:berry_libc::lifecycle::*"
+    },
+    {
+      "public_path": "berry_sdk::metrics",
+      "kind": "module",
+      "source": "user/berry-sdk/src/lib.rs:15",
+      "cfg": "feature = \"ui\"",
+      "wiring": "external:user/berry-sdk/src/metrics.rs"
+    },
+    {
+      "public_path": "berry_sdk::storage",
+      "kind": "module",
+      "source": "user/berry-sdk/src/lib.rs:18",
+      "cfg": "always",
+      "wiring": "external:user/berry-sdk/src/storage.rs"
+    },
+    {
+      "public_path": "berry_sdk::ui",
+      "kind": "module",
+      "source": "user/berry-sdk/src/lib.rs:30",
+      "cfg": "feature = \"ui\"",
+      "wiring": "inline:berry_ui::sdk::*"
+    },
+    {
+      "public_path": "berry_sdk::window",
+      "kind": "module",
+      "source": "user/berry-sdk/src/lib.rs:20",
+      "cfg": "feature = \"ui\"",
+      "wiring": "external:user/berry-sdk/src/window.rs"
+    },
+    {
+      "public_path": "berry_sdk::window_migration",
+      "kind": "module",
+      "source": "user/berry-sdk/src/lib.rs:17",
+      "cfg": "feature = \"ui\"",
+      "wiring": "external:user/berry-sdk/src/window_migration.rs"
+    }
+  ],
+  "sdk_macros": [
+    {
+      "public_path": "berry_sdk::app_entry!",
+      "kind": "macro",
+      "source": "user/berry-sdk/src/app.rs:59",
+      "cfg": "always",
+      "wiring": "macro_export"
     }
   ],
   "design_tokens": [
