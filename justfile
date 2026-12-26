@@ -856,6 +856,8 @@ test-host: check-contributor-links
     python3 -B tools/check-sdk-current.py
     python3 -B tools/check-berry-naming.py --self-test
     python3 -B tools/check-berry-naming.py
+    python3 -B tools/check-public-names.py --self-test
+    python3 -B tools/check-public-names.py
     python3 -B tools/check-version-sources.py --self-test
     python3 -B tools/check-version-sources.py
     python3 -B tools/test-x86-static-gate.py --self-test
