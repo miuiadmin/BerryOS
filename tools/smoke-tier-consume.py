@@ -18,15 +18,19 @@ import re
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
-from cpio_filter import add_entries, parse_entries_typed
-from mkvars import write_store
-
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+from cpio_filter import add_entries, parse_entries_typed  # noqa: E402
+from mkvars import write_store  # noqa: E402
+
 FORM = runpy.run_path(str(TOOLS / "smoke-form-projection.py"))
 GATE = "eco: gui preload skipped (no screen)"
 ECO_PREFIX = "eco: tier policy applied "
@@ -177,6 +181,10 @@ def serial_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace").replace("\r", "")
 
 
+def parse_serial(path: Path, *, expect_gui: bool, expected: tuple[int, ...] | None) -> dict[str, object]:
+    return parse_evidence(serial_text(path), expect_gui=expect_gui, expected=expected)
+
+
 def boot(args, rootfs: Path, log: Path, *, desktop: bool, markers: tuple[str, ...]) -> str:
     require(shutil.which(args.qemu) is not None, f"NOT_RUN: missing QEMU: {args.qemu}")
     for path in (args.kernel, args.code, rootfs):
@@ -242,8 +250,10 @@ def diagnostics(args, headless: Path, desktop: Path, baseline: int) -> dict:
         archive.write_bytes(add_entries(headless.read_bytes(), [(b"bin/stdhello", wmd)])[0])
         parked = args.output / "probe-park.log"
         text = boot(args, archive, parked, desktop=False, markers=(GATE, "gui-wmd: no-screen tier; park"))
-        rows = ECO_RE.findall(text)
-        require(len(rows) == 1 and rows[0][2:4] == ("0", "0") and not any(m in text for m in SERVICE_MARKERS),
+        check_boot(text)
+        rows = [tuple(map(int, match.groups())) for match in ECO_RE.finditer(text)]
+        require(len(rows) == text.count(ECO_PREFIX) == 1 and rows[0][2:4] == (0, 0)
+                and not any(m in text for m in SERVICE_MARKERS),
                 "S0 probe must read G0/E0 and park before taking GUI gifts")
 
         probe = build_pressure_probe(work)
@@ -284,7 +294,7 @@ def main() -> int:
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
     expected: tuple[int, ...] | None = None
-    if args.expected:
+    if args.expected is not None:
         try:
             expected = tuple(int(value) for value in args.expected.split(","))
             require(len(expected) == 8, "--expected needs cpu,mem,gpu,effects,refresh,fps,freeze,deep_idle")
@@ -292,6 +302,8 @@ def main() -> int:
             raise SystemExit(f"bad --expected: {exc}") from exc
 
     receipt = {"schema": "berry.tier-consume.v2"}
+    receipt_path = args.output / "tier-consume.json"
+    receipt_path.unlink(missing_ok=True)  # a failed rerun must not leave a stale PASS
     args.kernel = args.kernel or (Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "cargo-target"))
                                   / "aarch64-unknown-none/debug/berry-kernel")
     archives = {}
@@ -310,19 +322,19 @@ def main() -> int:
             if desktop and expected is None:
                 expected = EFI_EXPECTED
             FORM["verify_boot"](text.encode(), variant)
+            result = parse_evidence(text, expect_gui=desktop, expected=expected)
             source = {"source": "efi", "rootfs_sha256": FORM["sha256_path"](archives[leg]),
                       "kernel_sha256": FORM["sha256_path"](args.kernel)}
         else:
-            text = serial_text(log)
+            result = parse_serial(log, expect_gui=desktop, expected=expected)
             source = {"source": "serial"}
-        result = parse_evidence(text, expect_gui=desktop, expected=expected)
         receipt[leg] = {**source, **result, "log_sha256": FORM["sha256_path"](log)}
         print(f"PASS {leg}: {result}", flush=True)
     if args.diagnostics:
         receipt["diagnostics"] = diagnostics(args, archives["headless"], archives["desktop"],
                                              receipt["desktop"]["eco_rows"][0][3])
         print(f'PASS diagnostic images: {receipt["diagnostics"]}')
-    (args.output / "tier-consume.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     print("PASS tier-consume smoke: desktop/headless receipt projection and preload evidence")
     return 0
 

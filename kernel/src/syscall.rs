@@ -69,6 +69,9 @@ use berry_hal_aarch64::KERNEL_VA_BASE;
 use berry_mm::va::PAGE_SIZE;
 use core::ptr::NonNull;
 
+mod trace;
+use berry_telface::syscall_trace::{SYSCALL_TRACE_ENABLE, SYSCALL_TRACE_GIFT, SYSCALL_TRACE_READ};
+
 // ---- v1 37 号编号表（ABI §4「阶段 = v1」行）——单源生成 ----
 // 常量本体在 `crate::abi_gen`（`tools/abi.toml` 生成文件）；此处 re-export
 // 维持既有路径（ktest/main 直接写 `crate::syscall::NR_*`）。改号/加号先改
@@ -3218,6 +3221,7 @@ unsafe extern "C" fn task_exit_hook(pinned: usize, thread_key: usize, code: i32)
         let Some(proc) = r.obj.as_process_mut() else { return }; // 防御面（不可达）
         proc.live_threads -= 1;
         if proc.live_threads == 0 {
+            trace::retire(proc.policy_key);
             // 末线程：Process 收口（首因保码 + 唤醒——两步同步保留：join/
             // TERMINATED 等待者不因异步化延迟醒来）。
             if proc.mark_exited() {
@@ -3422,6 +3426,43 @@ extern "C" fn sys_process_stats(tf: &mut TrapFrame) -> i64 {
     let (h, out) = (tf.regs[1] as u32, tf.regs[2]);
     let el1 = caller_is_el1(tf);
     let Ok(t) = caller_table(tf) else { return ERR_BAD_HANDLE as i64 };
+
+    // UserDebug handle-table evidence is an add-only extension carried by the
+    // existing process_stats number.  The caller must first receive the
+    // explicit debug gift and transfer a process handle to svcmgr; production
+    // applications never get this channel.  A normal ProcessStatsV1 buffer has
+    // version=1 in its first word and therefore cannot enter this branch.
+    let mut debug_head = [0u8; 12];
+    if copy_from_user(el1, out, &mut debug_head).is_ok()
+        && u32::from_le_bytes(debug_head[0..4].try_into().unwrap()) == berry_telface::HANDLE_DUMP_MAGIC
+    {
+        if u32::from_le_bytes(debug_head[4..8].try_into().unwrap()) != berry_telface::HANDLE_DUMP_VERSION {
+            return ERR_INVALID_ARG as i64;
+        }
+        let reference = u32::from_le_bytes(debug_head[8..12].try_into().unwrap());
+        let Ok((target, _)) = t.get(h, ObjType::Process, RIGHT_MANAGE) else {
+            return ERR_BAD_HANDLE as i64;
+        };
+        let Some(process) = target.as_process() else {
+            return ERR_BAD_HANDLE as i64;
+        };
+        let Ok((reference_obj, _)) = t.get_raw(reference, ObjType::Vmo, RIGHT_READ) else {
+            return ERR_BAD_HANDLE as i64;
+        };
+        let mut dump = berry_telface::HandleDumpV1::ZERO;
+        dump.reference_handle = reference;
+        process.ht.debug_dump(Some(reference_obj), &mut dump);
+        let raw = unsafe {
+            core::slice::from_raw_parts(
+                (&dump as *const berry_telface::HandleDumpV1).cast::<u8>(),
+                core::mem::size_of::<berry_telface::HandleDumpV1>(),
+            )
+        };
+        return match copy_to_user(el1, out, raw) {
+            Ok(()) => 0,
+            Err(e) => e as i64,
+        };
+    }
     let Ok((obj, _)) = t.get(h, ObjType::Process, RIGHT_MANAGE) else {
         return ERR_BAD_HANDLE as i64;
     };
@@ -4682,6 +4723,11 @@ extern "C" fn sys_policy_bind(tf: &mut TrapFrame) -> i64 {
             .as_process()
             .map_or(false, |p| p.can_grant_policy)
     };
+    // Independent 5.2 family, not a policy mutation. Enforce self + debug
+    // gift here, *after* Process/MANAGE and before any policy table access.
+    if matches!(op, SYSCALL_TRACE_READ | SYSCALL_TRACE_GIFT | SYSCALL_TRACE_ENABLE) {
+        return trace::control(tf, t, auth_obj, allowed).unwrap_or_else(i64::from);
+    }
     // Read-only capability/receipt surfaces need the caller's Process MANAGE
     // handle for object scoping, but do not require the policy-grant bit: an
     // ordinary shell operator may inspect the immutable boot snapshot without
@@ -6522,6 +6568,7 @@ pub fn install() {
     berry_sched::stuck_set_namer(wait_obj_name);
     // 用户缓冲预缺页：SVC 入口钩子（HAL 派发在按类取锁之前调）——先于首个用户任务注册。
     crate::prefault::install();
+    trace::install();
     // API 1 防绕过守卫：先于预缺页与取锁拦截未授权 syscall / 非跳板 svc。
     berry_hal_aarch64::set_svc_allow_gate(svc_allow_gate);
     // 强杀配平：群杀两臂与自退尾代放被杀任务的睡眠钉（wait/供给面跨睡眠

@@ -199,10 +199,15 @@ def syscall_table(root):
 def sys_state(symbol, target, body, calls, unsupported):
     # v3 op wrappers share one number; do not invent a new syscall per wrapper.
     if symbol.startswith('berry_') and symbol != 'berry_lock_svc_trampoline':
-        # op=8 PRESSURE_COMMIT / op=10 TIER_RECEIPT / op=11 CAPS_READ ride the policy_bind number too.
-        name = ('berry_policy_bind' if symbol.startswith(('berry_policy_', 'berry_pressure_', 'berry_tier_receipt_'))
+        # Pressure, tier, CAPS_READ and independent syscall trace ops 12..14 all use 0x83.
+        name = ('berry_policy_bind' if symbol.startswith(('berry_policy_', 'berry_pressure_', 'berry_tier_receipt_', 'berry_syscall_trace_'))
                 or symbol in ('berry_tier_receipt', 'berry_caps_read') else
                 'berry_telemetry_open' if symbol.startswith('berry_telemetry_') else symbol)
+        # Runtime-isolation evidence deliberately reuses the existing 0x64
+        # process_stats dispatch; it is an add-only UserDebug magic-buffer
+        # extension, not a new syscall number.
+        if symbol == 'berry_process_debug_dump':
+            name = 'berry_process_stats'
         nr = re.search(r'\bsys\(\s*(?:nr::(\w+)|(\w+)_NR)\s*,', body)
         if symbol == 'berry_clock_read' and target == 'x86_64':
             if 'x86_guest::__berry_x86_clock_read(' not in body:

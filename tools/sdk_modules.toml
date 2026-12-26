@@ -75,6 +75,13 @@ source = "user/berry-sdk/src/lib.rs:32"
 cfg = "feature = \"ui\""
 wiring = "inline:berry_ui::sdk::*"
 
+[[module]]
+public_path = "berry_sdk::time"
+kind = "module"
+source = "user/berry-sdk/src/lib.rs:35"
+cfg = "always"
+wiring = "external:user/berry-sdk/src/time.rs"
+
 [[macro]]
 public_path = "berry_sdk::app_entry!"
 kind = "macro"

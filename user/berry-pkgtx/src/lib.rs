@@ -37,6 +37,7 @@
 use berry_lifecycle::crc32;
 
 pub mod audit;
+pub mod desktop;
 
 /// 应用标识最长几个字节。
 pub const APP_ID_MAX: usize = 63;

@@ -1,0 +1,43 @@
+# Host-only bridge.toml template. No device, vendor library or firmware is shipped.
+schema = 1
+id = "berry-vendor-bridge-display"
+vendor_component = "blobs/fixture-display.so"
+boot_required = false
+smmu_enforced = true
+
+[hw]
+soc = "fixture-soc"
+match = ["dt:test,display"]
+firmware = ["fw/fixture-display.bin"]
+capabilities = ["mmio", "irq", "dma"]
+dma_capable = true
+
+[slot]
+id = "drv-display-backend"
+l1_wire = "berry-guiproto/hdi"
+bcts_case_ids = ["hdi-commit-pos", "hdi-commit-neg"]
+requires = ["devmgr"]
+on_missing_req = "degrade"
+dead_policy = "restart-on-dead"
+
+[cage]
+process = "fixture-display"
+el = "EL0"
+restricted = true
+smmu_domain = "fixture-display-domain"
+
+[[blob]]
+path = "blobs/fixture-display.so"
+license = "test-only"
+origin = "synthetic"
+sha256 = "3d700980f74407dc8ff35d0c36198c126d1953f47ee32c54f0bd6ffcbc15b07f"
+size = 15
+usage = "display bridge fixture"
+
+[[blob]]
+path = "fw/fixture-display.bin"
+license = "test-only"
+origin = "synthetic"
+sha256 = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+size = 32
+usage = "display firmware fixture"

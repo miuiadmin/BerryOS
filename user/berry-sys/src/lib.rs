@@ -1040,6 +1040,52 @@ pub extern "C" fn berry_process_stats(process: Handle, stats: *mut ProcessStatsV
     unsafe { sys(nr::PROCESS_STATS, process as usize, stats as usize, 0, 0, 0, 0) }
 }
 
+/// UserDebug-only add-on carried by the existing `process_stats` number.  The
+/// caller must hold an explicit debug gift channel and a reference VMO handle;
+/// the kernel returns only slot/type/rights metadata and an opaque identity
+/// match bit.  No kernel address or physical address enters this structure.
+#[no_mangle]
+pub extern "C" fn berry_process_debug_dump(
+    process: Handle,
+    reference_vmo: Handle,
+    dump: *mut HandleDumpV1,
+) -> Status {
+    if dump.is_null() {
+        return BERRY_ERR_FAULT;
+    }
+    unsafe {
+        (*dump).magic = HANDLE_DUMP_MAGIC;
+        (*dump).version = HANDLE_DUMP_VERSION;
+        (*dump).reference_handle = reference_vmo;
+    }
+    unsafe { sys(nr::PROCESS_STATS, process as usize, dump as usize, 0, 0, 0, 0) }
+}
+
+/// Runtime-isolation UserDebug gift protocol.  The channel itself is the
+/// authorization; production boots never mint this gift.  Handles travel as
+/// normal channel gifts, so the payload carries only the operation tag.
+pub const RUNTIME_DEBUG_MAGIC: [u8; 4] = *b"RDBG";
+pub const RUNTIME_DEBUG_REGISTER_VMO: u8 = 1;
+pub const RUNTIME_DEBUG_DUMP_PROCESS: u8 = 2;
+pub const RUNTIME_DEBUG_ACK: u8 = 0x80;
+
+pub fn runtime_debug_request(out: &mut [u8; 8], op: u8) -> usize {
+    out[..4].copy_from_slice(&RUNTIME_DEBUG_MAGIC);
+    out[4] = 1;
+    out[5] = op;
+    out[6] = 0;
+    out[7] = 0;
+    out.len()
+}
+
+pub fn runtime_debug_parse(payload: &[u8]) -> Option<u8> {
+    if payload.len() == 8 && payload[..4] == RUNTIME_DEBUG_MAGIC && payload[4] == 1 {
+        Some(payload[5])
+    } else {
+        None
+    }
+}
+
 /// 0x65（CP-10 PM governor 写面首刀）：PM 服务把聚合后的最终频率帽写进
 /// 内核 DVFS 聚合器的 `CAP_SRC_PM` 槽。门控 Process `RIGHT_MANAGE`；
 /// `tier` = 0..=3（Little/Mid/Big/Prime）；`cap_khz` = 0 解除本来源限频、
@@ -1227,7 +1273,8 @@ const TELEMETRY_OPEN_NR: usize = 0x84;
 /// procstat_hdr_read/procstat_row_read）随同转发——消费方解析走同一具
 ///（U1 解析契约）。
 pub use berry_telface::{
-    MemstatRec, ProcStatHdrV1, ProcStatRecV1, ProcessStatsV1, RingSegV1, RingsHdrV1,
+    HandleDumpEntryV1, HandleDumpV1, MemstatRec, ProcStatHdrV1, ProcStatRecV1, ProcessStatsV1,
+    HANDLE_DUMP_MAGIC, HANDLE_DUMP_MAX, HANDLE_DUMP_VERSION, RingSegV1, RingsHdrV1,
     RING_FAMILY_SWITCH, RING_FAMILY_WAKE, REASON_SIGNALED, REASON_TIMEOUT, SwitchRec,
     TELEMETRY_OP_KLOG, TELEMETRY_OP_MEMSTAT, TELEMETRY_OP_PROCSTAT, TELEMETRY_OP_RINGS,
     TELEMETRY_OP_RINGS_V2, TELEMETRY_OP_WSRC, TELEMETRY_RINGS_MAX, TELEMETRY_RINGS_V2_MAX,
@@ -2096,6 +2143,28 @@ pub extern "C" fn berry_power_off() -> Status {
 #[no_mangle]
 pub extern "C" fn berry_cprng_draw(buf: *mut u8, len: usize) -> Status {
     unsafe { sys(nr::CPRNG_DRAW, buf as usize, len, 0, 0, 0, 0) }
+}
+
+pub use berry_telface::syscall_trace::SYSCALL_TRACE_MAX_CALLS;
+use berry_telface::syscall_trace::{SYSCALL_TRACE_ENABLE, SYSCALL_TRACE_GIFT, SYSCALL_TRACE_READ};
+
+/// 0x83 op=12: NULL/0 queries the retained event count. Otherwise copy a
+/// complete v1 receipt, oldest first, returning bytes written (non-consuming).
+#[no_mangle]
+pub extern "C" fn berry_syscall_trace_read(auth: Handle, out: *mut u8, len: usize) -> Status {
+    unsafe { sys(POLICY_BIND_NR, auth as usize, SYSCALL_TRACE_READ as usize, out as usize, len, 0, 0) }
+}
+
+/// 0x83 op=13: a privileged launcher can issue one transfer-only debug Event per armed boot.
+#[no_mangle]
+pub extern "C" fn berry_syscall_trace_gift(auth: Handle, out: *mut Handle) -> Status {
+    unsafe { sys(POLICY_BIND_NR, auth as usize, SYSCALL_TRACE_GIFT as usize, out as usize, 0, 0, 0) }
+}
+
+/// 0x83 op=14: consume the Event, tracing only this thread for `calls` returning SVCs.
+#[no_mangle]
+pub extern "C" fn berry_syscall_trace_enable(auth: Handle, gift: Handle, calls: usize) -> Status {
+    unsafe { sys(POLICY_BIND_NR, auth as usize, SYSCALL_TRACE_ENABLE as usize, gift as usize, calls, 0, 0) }
 }
 
 // —— 四态判别的宿主单元测试（berry-winplan 同款：`#![no_std]` 不变，测试

@@ -231,6 +231,8 @@ enum Cmd {
     CrashLog(CrashLogCmd),
     /// Normalize offline UART/CBOX/DSTP data into crash-receipt v1 JSONL.
     CrashReceipt(CrashReceiptCmd),
+    /// Verify a binary berryctl syscall dump and print its v1 JSON receipt.
+    SyscallTrace { receipt: PathBuf },
     /// BSHRC.CFG host writer family: set/get/list/rm (export knife #3).
     Bshrc(BshrcCmd),
     /// BerryOS .bap 应用生命周期工具（new / check / pack，内置 ELF64 安全与规范门禁）。
@@ -1388,6 +1390,10 @@ fn dispatch(cli: Cli) -> Result<()> {
                     )
                 );
             }
+            Ok(())
+        }
+        Some(Cmd::SyscallTrace { receipt }) => {
+            println!("{}", berry::syscall_trace::read(&receipt)?);
             Ok(())
         }
         Some(Cmd::CrashReceipt(c)) => berry::crash_receipt::command(

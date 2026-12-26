@@ -251,7 +251,7 @@ timer_create(a1 int64, a2 int64, a3 int64, a4 int64, a5 int64, a6 int64)
 timer_set(a1 int64, a2 int64, a3 int64, a4 int64, a5 int64, a6 int64)
 
 # **进程资源账**（CP-14 stats 查询面 v1——按进程聚合的运行账快照）
-# 0x64 process_stats（v1）——按进程聚合的运行账快照：`process_stats(hproc, *stats)`——56B `ProcessStatsV1{version, live_threads, cpu_ticks, switches, wakes, energy_uj, mem_bytes, rsv}`。门控 = Process 句柄持 RIGHT_MANAGE（资源账是受保护内容非几何面）；聚合面 = 三并集在役任务（SLEEPQ+RQ0+RQ1——`for_each_inflight_task` 与 0x84 op=4 同面）按 `proc_tag == &Process.ht` 过滤，Σ 四原子字段（cpu_ticks/switches/wakes/energy_uj）。内存域（Wave 2CR）= 本表在册 VMO 的去重后已提交字节和（duplicate/别名槽按 ObjRef 指针去重；MMIO 窗口恒全量已提交；匿名/连续账按 `slot_pfn != 0` 计）。锁类 SVC_CLASS_SQ_RQ_TABLE（三并集走查须 SQ+RQ0+RQ1 正序预取——0x84 op=4 同律；表三门控在 caller_table/get_raw）。消费面：`berryctl stats [--json]`（self_proc_h 自描述对直调；默认人读单行 / `--json` 纯净 stdout 单对象）
+# 0x64 process_stats（v1）——按进程聚合的运行账快照：`process_stats(hproc, *stats)`——56B `ProcessStatsV1{version, live_threads, cpu_ticks, switches, wakes, energy_uj, mem_bytes, rsv}`。门控 = Process 句柄持 RIGHT_MANAGE（资源账是受保护内容非几何面）；聚合面 = 三并集在役任务（SLEEPQ+RQ0+RQ1——`for_each_inflight_task` 与 0x84 op=4 同面）按 `proc_tag == &Process.ht` 过滤，Σ 四原子字段（cpu_ticks/switches/wakes/energy_uj）。内存域（Wave 2CR）= 本表在册 VMO 的去重后已提交字节和（duplicate/别名槽按 ObjRef 指针去重；MMIO 窗口恒全量已提交；匿名/连续账按 `slot_pfn != 0` 计）。锁类 SVC_CLASS_SQ_RQ_TABLE（三并集走查须 SQ+RQ0+RQ1 正序预取——0x84 op=4 同律；表三门控在 caller_table/get_raw）。消费面：`berryctl stats [--json]`（self_proc_h 自描述对直调；默认人读单行 / `--json` 纯净 stdout 单对象）。add-only UserDebug 扩展：同一 0x64 号接受 magic=`0x42484431` 的 `HandleDumpV1` 缓冲，仅由显式 debug gift channel 的 svcmgr 使用，返回槽位/对象类型/rights 与 opaque reference-match，不泄露内核地址或物理地址。
 process_stats(a1 int64, a2 int64, a3 int64, a4 int64, a5 int64, a6 int64)
 
 # **电源管理**（CP-10 PM governor 写面）

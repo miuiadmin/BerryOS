@@ -890,9 +890,9 @@ test-host: check-contributor-links
     # berry-sched 不接：它依赖裸机 berry-hal-aarch64，宿主机不可编（Darwin 上
     # Mach-O 段名与 x18 保留寄存器非法），其测试只属目标机 ktest 面。
     cargo nextest run -p berry-aokface -p berry-asidface -p berry-balface -p berry-bandface -p berry-billface -p berry-bpface -p berry-chanface -p berry-dmface -p berry-dpgface -p berry-dtbface -p berry-emface -p berry-evface -p berry-frzface -p berry-fwcfgface -p berry-hdlface -p berry-hdrface -p berry-heapface -p berry-hofface -p berry-intface -p berry-iprofile -p berry-itally -p berry-lkface -p berry-memface -p berry-mm -p berry-numface -p berry-peltface -p berry-piface -p berry-polface -p berry-progface -p berry-psface -p berry-reapface -p berry-ringface -p berry-safeck -p berry-sliceface -p berry-soc-qcom-sdm660 -p berry-svcface -p berry-susface -p berry-telface -p berry-tickface -p berry-tierface -p berry-trapface -p berry-utrace -p berry-vmarface -p berry-vmoledger -p berry-vslotface -p berry-wakeface -p berry-wqmatch -p berry-wsrcface --target {{host}}
-    # 5.2 syscall trace host mutation matrix（codec/receipt/parser；kernel ring
-    # 与 QEMU leg 由 tools/smoke-syscall-trace.py 明示 NOT_RUN）。
+    # 5.2 codec mutations + guest evidence verifier (no cross-build/QEMU here).
     python3 -B tools/test-syscall-trace.py --self-test
+    python3 -B tools/smoke-syscall-trace.py --self-test
     # user 子工作区一次调用（79 包；白名单避开 berry-libc host 编译雷）
     cargo nextest run --manifest-path user/Cargo.toml -p berry-a11y -p berry-aiproto -p berry-amgrad -p berry-anrwatch -p berry-appproto -p berry-appshell -p berry-argv -p berry-bidi -p berry-blkproto -p berry-bootlog -p berry-bootprogress -p berry-cas -p berry-cbox -p berry-clockadj -p berry-confont -p berry-complete -p berry-crdt -p berry-crypto -p berry-delta -p berry-driver -p berry-fatfs -p berry-fbcon -p berry-fsclient -p berry-fsproto -p berry-fstree -p berry-gfx -p berry-gpuproto -p berry-guiproto -p berry-hal -p berry-hnsw -p berry-i18n -p berry-jobs -p berry-keystore -p berry-jsonmask -p berry-kvpool -p berry-layout -p berry-lex -p berry-lifecycle -p berry-loader -p berry-locale -p berry-manifest -p berry-mmap -p berry-netdproto -p berry-netproto -p berry-npuproto -p berry-pack -p berry-partition -p berry-pkgstage -p berry-pkgtx -p berry-policy -p berry-poll -p berry-prefs -p berry-psproto -p berry-pwproto -p berry-recmenu -p berry-rspproto -p berry-rtc -p berry-shrink -p berry-signal -p berry-snapcore -p berry-spawngeo -p berry-storeproto -p berry-strmem -p berry-svcctl -p berry-tcp -p berry-tensor -p berry-termio -p berry-text -p berry-tls -p berry-tzdb -p berry-ucd -p berry-ui -p berry-unwind -p berry-vdsoface -p berry-verify -p berry-vqvec -p berry-wakeflood -p berry-watchdog -p berry-winplan --target {{host}}
     # 独立 manifest（按原 -p/--lib/--locked 分组保真）
@@ -943,6 +943,10 @@ test-host: check-contributor-links
     # 方向 10.2：bounded private sandbox lease admission/release compensation
     # model is host-only here; the ARM64 baseline leg is tools/smoke-sandbox-lease.py.
     python3 -B tools/smoke-sandbox-lease.py --self-test
+    # 方向 10.4：UserDebug-only runtime-isolation gift contract; QEMU leg is
+    # explicit (`smoke-runtime-isolation.py --output ...`) and never implicit in
+    # host tests.
+    python3 -B tools/smoke-runtime-isolation.py --self-test
     cargo nextest run --manifest-path tools/mkapp/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/gensourceindex/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/berryassemble/Cargo.toml --target {{host}}
@@ -2238,6 +2242,8 @@ test-host: check-contributor-links
     python3 tools/release_lock.py --selftest
     python3 tools/check-board-evidence.py --self-test
     python3 tools/check-source-topology.py --self-test
+    python3 -B tools/check-vendor-bridge.py --self-test
+    python3 -B tools/check-vendor-bridge.py
     # 方向 10：私钥不入仓、trust-pk 仅公钥、生产路径不带 .sig；
     # 静态门不冒充运行期内存/寄存器证明。
     python3 -B tools/check-secrets-isolation.py --self-test
@@ -2722,6 +2728,12 @@ test-host: check-contributor-links
     # smoke-desktop-steady.py --fault 实靴取证——host 契约不冒充客机。
     python3 -B tools/test-desktop-rollback.py --self-test
     python3 -B tools/test-desktop-rollback.py
+    # 切片 4.4：steady endpoint 在线桌面层事务（签名包→stage→4.3
+    # StartTxn→installed+started；卸载逆序停机/有界排空/文件挂载与字体缓存
+    # 清理→显式零残留 receipt）。仅 matching non-production fixture；生产在线
+    # 装卸、活应用迁移、四水位与 GUI 像素保持 NOT_PROVEN。
+    python3 -B tools/smoke-desktop-online.py --self-test
+    python3 -B tools/check-desktop-residue.py --self-test
 
     # 轮 08 BUI 装载换代首片（2026-12-19）：launcher 消费 berry-svcctl
     # parse_bui_clock_override 单源（BUI.HOT 合法纯文本帧覆盖状态栏时钟

@@ -4,6 +4,7 @@
 //! start/stop 事务按本账本逐步登记，失败时由账本给出**逆序撤销计划**；
 //! 客机侧只执行计划，不自拟次序。单线程契约同 svcmgr 其余静态（serve 域
 //! 独占——装配/撤销/监督不交叠）。
+
 //!
 //! 硬裁决（总纲方向 07 / 切片池 4.3）：
 //! - 启动序固定 guifbd→inputd→wmd→launcher；登记必须按序，跳段即契约面破。
@@ -17,6 +18,11 @@
 //!   早退）礼物原值仍在调用方表 → 显式关；Migrated（env send 后退场）礼物
 //!   已随消息迁走 → 零收口（再关 = -EBADF = 双关陷阱）。
 //! - 一次性故障选择器只认精确哨兵，且只在非生产 steady 专用端点消费。
+
+// 4.4 online layer ledgers live in berry-pkgtx so the package verifier and
+// host receipt use one state machine; re-export them here as the svcmgr
+// transaction surface required by the desktop service.
+pub use berry_pkgtx::desktop::{InstallTxn, UninstallTxn};
 
 /// 四个桌面基础子进程，按**启动序**排列（撤销 = 本序逆序）。
 #[repr(u8)]
