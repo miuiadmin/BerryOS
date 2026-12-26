@@ -60,7 +60,8 @@ default: run
 # 415 字节，再抬 176→192KiB、钉位上移到 0x30000；2026-12-20 四度
 # 抬 192→208KiB、钉位 0x34000（product-locked 执法刀并入后 .bss 超旧钉
 # 0x23F 字节），内核
-# USER_CODE_MAX 同步对齐成 48 页；平像恰满帽零余量 by design）；T-1 thrchild 16384（4 页墙
+# USER_CODE_MAX 同步对齐成 48 页；平像上限固定 212992B，pager 前保留至少 2KiB
+# .data+.bss 余量（由 tools/check-svcmgr-budget.py 机器门执法）；T-1 thrchild 16384（4 页墙
 # ——t2 栈 2048B 内嵌 .bss 与代码共页，平像恰 1 页；镜像最大 4 页时 svcmgr
 # 映射窗 [0x1000,0x7000) 的主栈区仍余 2 页）；G4-2 dpgp 8192（2 页墙——零
 # 句柄受验子像 1 页）。内核侧产物 kernel/src/userbins/
@@ -869,6 +870,7 @@ test-host: check-contributor-links
     # 方向 9.1：APP_SPAWN 与 boot batch 共用 admission-path 静态顺序门。
     python3 -B tools/test-admission-path.py --self-test
     python3 -B tools/test-admission-path.py
+    python3 -B tools/test-locked-policy.py --self-test
     # Host-only input decoder tests: do not link the bare-metal HAL on the host.
     mkdir -p target-cargo
     rustc --edition 2021 --test kernel/host/hid_test.rs -o target-cargo/hid_test
@@ -935,10 +937,14 @@ test-host: check-contributor-links
     # host 69 测。改 fat.rs、dispatch.rs 或 berry-fatfs 的写路径
     # 必跑；说明见 fat-host/tests/fat_host.rs 头注。
     cargo nextest run --manifest-path user/bins/fsmgr/host/Cargo.toml --locked --target {{host}}
+    # 方向 10.2：bounded private sandbox lease admission/release compensation
+    # model is host-only here; the ARM64 baseline leg is tools/smoke-sandbox-lease.py.
+    python3 -B tools/smoke-sandbox-lease.py --self-test
     cargo nextest run --manifest-path tools/mkapp/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/gensourceindex/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/berryassemble/Cargo.toml --target {{host}}
     python3 -B tools/test-product-contract.py --self-test
+    python3 -B tools/smoke-product-ready.py --self-test
     cargo nextest run --manifest-path tools/bctsrun/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path bootloader/berryboot/Cargo.toml -p berry-efi -p berry-slot --target {{host}}
     # berryboot 的 lib 里有 18 处 aarch64 专用 asm（tlbi / dsb / isb / dc / mrs 计数器）——
@@ -2212,6 +2218,9 @@ test-host: check-contributor-links
     # 或基座表的 GUI 条目名必跑；selftest_guard 零豁免契约（带 --selftest 的
     # 工具必须在 justfile 有接线行）。
     python3 tools/rootfs_variant.py --selftest
+    # 方向 5.4：同一计划在两份 manifest layer 上投影；宿主矩阵不触 QEMU，
+    # 客机两靴由 smoke-form-projection.py 复用同一 kernel+user build。
+    python3 -B tools/smoke-form-projection.py --self-test
     python3 tools/board_check.py --selftest && python3 tools/board_check.py --all
     python3 tools/release_lock.py --selftest
     python3 tools/check-board-evidence.py --self-test
@@ -2232,6 +2241,13 @@ test-host: check-contributor-links
     python3 -B tools/smoke-nonpriv-signed-app.py --self-test
     python3 -B tools/smoke-nonpriv-signed-app.py
     python3 tools/board_check.py tools/boards/qcom-sdm660-r11s.toml --product-manifest products/qcom-sdm660-r11s-phone/product.toml --local-inputs products/qcom-sdm660-r11s-phone/local-inputs.toml
+    # 方向 3.3：R11s 四源 release.lock 装配准入与 EL1 / D7 / 零摘要诚实门
+    # （板 × 锁 × 产品联合口 + 装配器 --release-lock 路径；合成夹具只在临时
+    # 目录生成——仓内不伪造 R11s 锁，R11s 保持 L1；实机与四源真实性
+    # NOT_PROVEN）。改 berry_assemble / board_check / release_lock 的准入面必跑；
+    # selftest_guard 零豁免契约（带 --self-test 的工具必须在 justfile 有接线行）。
+    python3 -B tools/test-r11s-admission.py --self-test
+    python3 -B tools/test-r11s-admission.py
     # 宿主门 hostgate（2026-12-05；仓里 tools/hostgate*.py 是源，常驻件部署在
     # 仓外、各会话的重活入口都指着它）：纯逻辑面全平台跑，实机腿（起停、守一步、
     # 处置演练、传令兵、部署）只在 darwin 上跑——CI 的 linux 上自动跳过。
@@ -2655,6 +2671,9 @@ test-host: check-contributor-links
     python3 tools/genconfont.py --check
     python3 tools/selftest_guard.py --selftest
     python3 tools/selftest_guard.py
+    # Slice 2.1: HardwareCaps/TierReceipt host mutation matrix (no target boot).
+    python3 -B tools/test-tierface-receipt.py --self-test
+    python3 -B tools/test-tierface-receipt.py
     # 轮 06 watch 壳契约 v2（2026-12-18）：v1 自证式断言根治——电源/堆档
     # 绑真实源 + 26 变异矩阵（14 装配/入口/电源 + 12 堆档）。接线本处
     #（selftest_guard 零豁免）；真实回执另由 host-tests.yml 镜像来源记录步直跑。
@@ -2669,6 +2688,9 @@ test-host: check-contributor-links
     # 另由 host-tests.yml 镜像来源记录步直跑（纯只读 <1s）。
     python3 tools/docs-audit.py --self-test
     python3 tools/docs-audit.py --check
+    # svcmgr 固定 pager 钉位预算：ELF .data+.bss 距 0x34000 至少 2KiB，
+    # flat 镜像不得越过 212992B；构建产物检查按 acceptance 显式传入路径。
+    python3 -B tools/check-svcmgr-budget.py --self-test
     # 方向 5.1：统一结构化崩溃回执 host-only 适配器与离线验收。
     python3 -B tools/test-crash-receipt.py --selftest
     # 轮 07 稳态通道阻断证据（2026-12-19）：desktop serve 仅 boot 自检窗可达，
@@ -2702,6 +2724,7 @@ test-host: check-contributor-links
     # 轮 08 受控重启真接线（2026-12-19）：smoke-svcctl-reload 同靴形同纪律
     # （本地 TCG 阻断即 env_blocked 记录、CI 为判）；host 契约 =
     # test-desktop-steady-boundary v4（真实客户端/相位/错序 + reload 端点断言）。
+    python3 -B tools/smoke-warm-restart.py --selftest
     # 工程纪律刀阶段 2 接线：判据单源与新鲜度三门自检——markers（canon
     # 互非子串 + 哨兵↔消费者 1:1 映射）、image-fresh（manifest 对拍、镜像内容
     # 对账与生产盘形坏样本、经 run_check 两条入口的接线腿）、floor-check
@@ -3507,17 +3530,13 @@ image-product product:
       just "$rootfs_recipe"
       test -f "{{KERNEL}}" || { echo "kernel ELF 缺失（{{KERNEL}}）——先 just build"; exit 1; }
       test -f "$initrd" || { echo "$initrd 缺失——先 just $rootfs_recipe"; exit 1; }
-      # 产品 [platform.boot.params] 投放：--emit 复验 product.toml 并序列化
-      # etc/boot-params.toml（空参数零产件 = 不注入）；cpio_filter 把它追加进
-      # 主档——mkcpio 主档是完整归档（编号卷只切字节流），MBR --initrd 读主档。
+      # 参数可空；产品戳与探测合同必备。核对实际注入的主档与计划后才打包。
       # 注入失败即退出，不落 packed plan、不发布。
       python3 tools/berry_assemble.py --emit "products/$product/product.toml" --out-dir "$plan_dir/emit" \
           > "$plan_dir/emit.log" 2>&1 || { cat "$plan_dir/emit.log"; exit 1; }
-      if [ -f "$plan_dir/emit/etc/boot-params.toml" ]; then
-        python3 tools/cpio_filter.py "$initrd" "$plan_dir/initrd.cpio" \
-            --add "etc/boot-params.toml=$plan_dir/emit/etc/boot-params.toml"
-        initrd="$plan_dir/initrd.cpio"
-      fi
+      python3 tools/berry_assemble.py --inject-product "$plan_dir/resolved-plan.json" \
+          "$plan_dir/emit" "$initrd" "$plan_dir/initrd.cpio"
+      initrd="$plan_dir/initrd.cpio"
       HOST=$(rustc -vV | sed -n 's/^host: //p')
       CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
           cargo build --release --manifest-path tools/mkimage/Cargo.toml \
@@ -3666,7 +3685,12 @@ image-product product:
       # 三面对账全过才发布：ROOTFS.CPI 源档留 out/ 供发布后复核（just verify-product-image）。
       mv "$img" "$plan_dir/$product.manifest.txt" "$plan_dir/resolved-plan.json" "$product_dir/"
       mv "$plan_dir/rootfs.cpio" out/rootfs-x86-headless.cpio
-      echo "image-product: out/products/$product/berryos-$product.img（${got}B = ${SIZE}MiB + 16MiB keymeta + 1MiB GPT 尾；OVMF 串口 bsh> 冒烟另走 just smoke-x86-headless-product）"
+      # 12.4：独立、确定性的 FAT16 数据盘工件；smoke 只复制到临时
+      # QEMU 盘再做 blk/FAT 读写，避免改写产品盘或工作树工件。
+      if [ -f tools/mkfat.py ]; then
+        python3 tools/mkfat.py --data-disk "out/$product-data.img"
+      fi
+      echo "image-product: out/products/$product/berryos-$product.img（${got}B = ${SIZE}MiB + 16MiB keymeta + 1MiB GPT 尾；FAT16 data disk alongside）"
     }
     case "$ARCH:$ROUTE" in
       x86_64:server-headless)
@@ -3738,7 +3762,10 @@ verify-product-image product:
             --product-toml "products/$product/product.toml" \
             --efi "$td/x86_64-unknown-uefi/release/berrydump-x86.efi" \
             --kernel "$td/x86_64-unknown-none/release/berry-x86" \
-            --rootfs out/rootfs-x86-headless.cpio ;;
+            --rootfs out/rootfs-x86-headless.cpio
+        if [ -f tools/mkfat.py ]; then
+          python3 tools/mkfat.py --check-data-disk "out/$product-data.img"
+        fi ;;
       *)
         python3 tools/verify-product-image.py rederive --product-dir "out/products/$product" \
             --product-toml "products/$product/product.toml" \
@@ -3754,6 +3781,11 @@ verify-product-image product:
 # .berryver 对账）、sysinfo（os/machine/board/form 四行）、true/false（$? 0/1）、run nosuch
 # 拒绝（127）、时钟/日期、归档视图、管道、RAM 文件与目录、环境消息、数据盘 8 步与
 # 随机挑战；88 条 run_line、25 窗。视图专用冒烟（cwd/归档回读/空目录/Tab 同视图 +
+# 轨迹钉板；盘 sha256 前后恒等。回执 berry.x86-headless-product.v16 + console.log 落
+# out/products/x86-headless/evidence/。对话含 uname（BerryOS x86_64 <semver>，与盘内
+# .berryver 对账）、sysinfo（os/machine/board/form 四行）、true/false（$? 0/1）、run nosuch
+# 拒绝（127）、时钟/日期、归档视图、管道、RAM 文件与目录、环境消息、数据盘 12 步（8 条裸扇区
+# blk* + 4 条 FAT16 fat*，旁挂 out/x86-headless-data.img）与随机挑战；92 条 run_line、25 窗。视图专用冒烟（cwd/归档回读/空目录/Tab 同视图 +
 # 31/32/33B 键长边界，零 spawn 窗）另走 python3 -B tools/smoke-x86-shell-view.py
 # --code … --vars … --output <新目录>。只证明仿真启动、串口 Shell 与清单命令执行，
 # 不证明 Core 完整、通用装载器、持久化/网络、两家 VM 前台或实机。

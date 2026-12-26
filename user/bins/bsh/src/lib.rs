@@ -23,6 +23,7 @@ pub mod x86ramfs;
 pub mod x86env;
 pub mod x86date;
 pub mod x86blk;
+pub mod x86fat16;
 
 /// Item 组两端空白段剥离（`part.trim()` 的 Item 等价——Sep 集同冻结
 /// `char::is_whitespace`，零漂；引号内空白是 Word 字面非 Sep 不受动）。

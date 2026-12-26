@@ -43,12 +43,33 @@ pub const fn memory_tier_for_bytes(ram_bytes: usize) -> MemoryTier {
     berry_tierface::classify(&caps).memory
 }
 
+/// Classify memory from the same cross-layer `HardwareCaps` snapshot consumed
+/// by the scheduler and user space.  Keeping this adapter beside
+/// [`memory_tier_for_bytes`] prevents `mm` from growing a second RAM-tier table.
+#[inline]
+pub const fn memory_tier_for_caps(caps: &berry_tierface::HardwareCaps) -> MemoryTier {
+    berry_tierface::classify(caps).memory
+}
+
 /// 按实测可用物理 DRAM 字节数与运行期内存压力档位推导生效 [`MemPolicy`]（单源消费 `berry-tierface`）。
 #[inline]
 pub const fn mem_policy_for_bytes(ram_bytes: usize, mem_pressure: u8) -> MemPolicy {
     let mut caps = berry_tierface::HardwareCaps::zeroed();
     caps.ram_mib = bytes_to_mib_sat(ram_bytes);
     let base = berry_tierface::classify(&caps);
+    let mut pressure = berry_tierface::RuntimePressure::nominal();
+    pressure.mem_pressure = mem_pressure;
+    berry_tierface::derive_policies(base, &pressure).mem
+}
+
+/// Derive the memory policy from the shared hardware snapshot and pressure
+/// input.  This is the caps-shaped counterpart to [`mem_policy_for_bytes`].
+#[inline]
+pub const fn mem_policy_for_caps(
+    caps: &berry_tierface::HardwareCaps,
+    mem_pressure: u8,
+) -> MemPolicy {
+    let base = berry_tierface::classify(caps);
     let mut pressure = berry_tierface::RuntimePressure::nominal();
     pressure.mem_pressure = mem_pressure;
     berry_tierface::derive_policies(base, &pressure).mem
@@ -82,6 +103,14 @@ mod tests {
         assert_eq!(memory_tier_for_bytes(16384 * MIB), MemoryTier::M3Large);
         assert_eq!(memory_tier_for_bytes(16385 * MIB), MemoryTier::M4Massive);
         assert_eq!(memory_tier_for_bytes(usize::MAX), MemoryTier::M4Massive);
+    }
+
+    #[test]
+    fn caps_adapters_share_the_tierface_classifier() {
+        let mut caps = berry_tierface::HardwareCaps::zeroed();
+        caps.ram_mib = 8192;
+        assert_eq!(memory_tier_for_caps(&caps), MemoryTier::M3Large);
+        assert_eq!(mem_policy_for_caps(&caps, berry_tierface::MEM_PRESSURE_NONE).max_cached_apps, 24);
     }
 
     #[test]

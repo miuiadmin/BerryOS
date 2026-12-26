@@ -35,6 +35,11 @@
 #![no_std]
 #![allow(clippy::missing_safety_doc)] // FFI 边界：指针语义在 ABI 文档成文
 
+// Slice 2.1 ABI layouts are single-sourced by berry-tierface.  Re-exporting
+// the POD types keeps the raw syscall wrapper and callers on identical 28B /
+// 24B #[repr(C)] definitions without a second handwritten mirror.
+pub use berry_tierface::{HardwareCaps, TierReceipt};
+
 #[cfg(all(feature = "x86-guest-exit", target_arch = "x86_64", target_env = "musl"))]
 mod x86_wire;
 #[cfg(all(feature = "x86-guest-exit", target_arch = "x86_64", target_env = "musl"))]
@@ -1563,7 +1568,6 @@ const _: () = assert!(core::mem::size_of::<RuntimePressureAbi>() == 16);
 const _: () = assert!(core::mem::align_of::<RuntimePressureAbi>() == 1);
 
 /// op=10 回执结构直接复用 tierface 单源（`#[repr(C)]`，24B）。
-pub use berry_tierface::TierReceipt;
 const _: () = assert!(core::mem::size_of::<TierReceipt>() == 24);
 
 impl RuntimePressureAbi {
@@ -1590,6 +1594,9 @@ impl From<berry_tierface::RuntimePressure> for RuntimePressureAbi {
         Self::from_pressure(&p)
     }
 }
+
+/// `op = 11`：只读原始 HardwareCaps（28B）快照；add-only，不改变旧 op。
+pub const POLICY_OP_CAPS_READ: u64 = 11;
 
 /// 0x83：v3 号提前实现（S6-b 最小 COMMIT 面）。abi.toml 在册但 stage=v3——
 /// 常量层只产 v1/1.1 行（gen_abi.py defined 集），`nr::POLICY_BIND` 不存在，
@@ -1726,6 +1733,40 @@ pub extern "C" fn berry_policy_status(auth: Handle, packed: *mut u64, self_key: 
             self_key as usize,
             0, // p3 保留
             0, // p4 保留（rsv）
+        )
+    }
+}
+
+/// `berry_tier_receipt(auth, out)`（0x83 op=10）：读取当前同代 TierReceipt
+/// 24B 回执。`out` 必须指向可写的 `TierReceipt`；失败返回原始 Status。
+#[no_mangle]
+pub extern "C" fn berry_tier_receipt(auth: Handle, out: *mut TierReceipt) -> Status {
+    unsafe {
+        sys(
+            POLICY_BIND_NR,
+            auth as usize,
+            POLICY_OP_TIER_RECEIPT as usize,
+            out as usize,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+/// `berry_caps_read(auth, out)`（0x83 op=11）：读取启动期冻结的完整
+/// HardwareCaps 28B 原始快照。只读、add-only；策略分支仍由 tierface 输出。
+#[no_mangle]
+pub extern "C" fn berry_caps_read(auth: Handle, out: *mut HardwareCaps) -> Status {
+    unsafe {
+        sys(
+            POLICY_BIND_NR,
+            auth as usize,
+            POLICY_OP_CAPS_READ as usize,
+            out as usize,
+            0,
+            0,
+            0,
         )
     }
 }

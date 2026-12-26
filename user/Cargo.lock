@@ -525,6 +525,7 @@ dependencies = [
  "berry-fsclient",
  "berry-fsproto",
  "berry-guiproto",
+ "berry-lifecycle",
  "berry-loader",
  "berry-manifest",
  "berry-netdproto",

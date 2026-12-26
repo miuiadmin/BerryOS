@@ -6,6 +6,8 @@
 # + etc/x86-exec.manifest + 内核 bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk
 # （RAM 文件：> / >> / cat / rm / mkdir / cd 的暂存面——32 条 × 32B 键（目录尾斜杠占 1B）× 64KiB、池 512KiB，
 # 关机即失；数据盘：第二张盘 virtio-blk 1.0 modern 单扇区 blkinfo/blkrd/blkwr，bsh 开 x86-guest-blk）+
+# 关机即失；数据盘：第二张盘 virtio-blk 1.0 modern 单扇区 blkinfo/blkrd/blkwr，保留 LBA0..15 裸扇区前缀，
+# FAT16 卷从 LBA16 开始，bsh 用户态提供 fatls/fatread/fatwrite（双 FAT 镜像 + 根目录更新）+
 # berrydump-x86 bsh-start + 十一条目档（.berryver、bin/bsh、六命令、清单、motd、profile）；
 # 内核零烘焙子元数据，窗表由归档清单启动时登记），
 # `just smoke-x86-headless-product` 以 QEMU/OVMF 串口冷启动到 bsh>、uname（BerryOS x86_64
@@ -18,6 +20,9 @@
 # 边界：盘已入发行册 core-x86_64（第五版别），冒烟仍是仿真证据腿；不证明 Core 完整、持久化、网络、A/B、VMware/VirtualBox
 # 前台或实机。产品合同在装配期显式锁定 server-headless 的能力、服务与禁带闭包；
 # x86 内核现无 boot.params 消费者（ROOTFS.CPI 白名单拒注入），故不声明
+# 拒绝 run nosuch（127）、数据盘 blkinfo/blkrd/blkwr + fatls/fatread/fatwrite（QEMU 退出后宿主核对裸扇区与 FAT16 文件）、回显随机挑战、
+# exit 回新会话（证据腿，非板级 L2；清单装载非通用装载器；数据盘为 FAT16 文件系统，blk* 裸扇区前缀保持不变）；
+# 前台或实机。x86 内核现无 boot.params 消费者（ROOTFS.CPI 白名单拒注入），故不声明
 # [platform.boot.params]——声明而不生效即静默契约缺口。
 
 schema = 1
