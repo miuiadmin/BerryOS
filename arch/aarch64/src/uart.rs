@@ -34,7 +34,17 @@ use crate::{KERNEL_VA_BASE, UART0_BASE, UART1_BASE};
 /// 例外——开 MMU 前直写 PA，不走这里）。
 #[inline]
 fn uart_base() -> usize {
-    KERNEL_VA_BASE + if crate::high_mmio() { crate::HIGH_UART } else if crate::alt_board() { crate::ALT_UART0_BASE } else { UART0_BASE }
+    let runtime = crate::runtime_uart_base();
+    KERNEL_VA_BASE
+        + if runtime != 0 {
+            runtime
+        } else if crate::high_mmio() {
+            crate::HIGH_UART
+        } else if crate::alt_board() {
+            crate::ALT_UART0_BASE
+        } else {
+            UART0_BASE
+        }
 }
 
 // ---- PL011 寄存器偏移（TRMPrimecell UART PL011 §3.2；与 zCore
@@ -83,6 +93,27 @@ const UART_ICR_STICKY: u32 = UART_ICR_ALL & !(UART_IMSC_RXIM); // RXIC 与 RXIM 
 pub fn uart_putc(c: u8) {
     crate::klog_ring::put(c);
     if crate::no_uart() { return; }
+    if crate::runtime_uartdm() {
+        // Qualcomm UARTDM early TX.  The physical base came from the DTB
+        // compatible/reg tuple; the QEMU PL011 path below remains unchanged.
+        const NCF_TX: usize = 0x040;
+        const SR: usize = 0x0a4;
+        const TF: usize = 0x100;
+        const TXRDY: u32 = 1 << 2;
+        const TXEMT: u32 = 1 << 3;
+        unsafe {
+            if mmio::read(uart_base() + SR) & TXEMT == 0 {
+                let mut spins = 0usize;
+                while mmio::read(uart_base() + SR) & TXRDY == 0 {
+                    spins += 1;
+                    if spins >= 65_536 { break; }
+                }
+            }
+            mmio::write(uart_base() + NCF_TX, 1);
+            mmio::write(uart_base() + TF, c as u32);
+        }
+        return;
+    }
     // unsafe 收敛在此：MMIO 写。
     unsafe { mmio::write(uart_base() + UART_DR, c as u32) }
 }

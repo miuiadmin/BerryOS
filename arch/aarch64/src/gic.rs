@@ -33,7 +33,17 @@ pub use berry_wakeface::{
 /// `lib.rs` 供 boot 建表（表内容须 PA）。
 #[inline]
 pub(crate) fn dist_base() -> usize {
-    KERNEL_VA_BASE + if crate::high_mmio() {crate::HIGH_GICD} else if crate::alt_board() { crate::ALT_GICD_BASE } else { GICD_BASE }
+    let runtime = crate::runtime_gicd_base();
+    KERNEL_VA_BASE
+        + if runtime != 0 {
+            runtime
+        } else if crate::high_mmio() {
+            crate::HIGH_GICD
+        } else if crate::alt_board() {
+            crate::ALT_GICD_BASE
+        } else {
+            GICD_BASE
+        }
 }
 
 // GICC MMIO 仅 GICv2（QEMU virt）使用，GICv3 经 ICC_* 系统寄存器。
@@ -169,7 +179,16 @@ unsafe fn detect_version() -> u8 {
 
 /// 当前核的 GICv3 redistributor 基址；另一板型走 EFI 单核入口。
 fn redist_base(cpu: usize) -> usize {
-    let base = if crate::high_mmio() {crate::HIGH_GICR} else if crate::alt_board() { crate::ALT_GICR_BASE } else { GICR_BASE };
+    let runtime = crate::runtime_gicr_base();
+    let base = if runtime != 0 {
+        runtime
+    } else if crate::high_mmio() {
+        crate::HIGH_GICR
+    } else if crate::alt_board() {
+        crate::ALT_GICR_BASE
+    } else {
+        GICR_BASE
+    };
     KERNEL_VA_BASE + base + cpu * GICR_STRIDE
 }
 

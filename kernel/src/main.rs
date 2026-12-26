@@ -459,6 +459,17 @@ fn tierface_early_slice_hz(boot_x0: usize, efi_boot: bool) -> Option<u16> {
 pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // 2b-1：注入 direct map 基址——必须先于任何 phys_to_virt 消费者（mm/heap）。
     berry_mm::va::set_kernel_va_base(berry_hal_aarch64::KERNEL_VA_BASE);
+    // Parse the non-QEMU x0 DTB before HAL init so runtime UART/GIC bases are
+    // installed before the first MMIO consumer.  EFI handoff magic and x0=0
+    // naturally fail the FDT parser and retain their existing paths.
+    let runtime_plan = if boot_x0 != 0 {
+        unsafe { berry_hal_aarch64::early_fdt::parse_from_pa(boot_x0) }
+    } else {
+        None
+    };
+    if let Some(ref plan) = runtime_plan {
+        berry_hal_aarch64::install_runtime_plan(plan);
+    }
     berry_hal_aarch64::init();
     // 开机事件环首条 KERNEL_ENTRY（契约 §6.1）：入口即打——装载器五条按本条的
     // 时戳锚式回推转录（probe 之后、handoff 被 move 走之前）。零频探针靴时戳

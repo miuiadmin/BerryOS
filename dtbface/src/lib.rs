@@ -36,7 +36,6 @@ const FDT_HEADER_LEN: usize = 40;
 const OFF_TOTALSIZE: usize = 4;
 const OFF_DT_STRUCT: usize = 8;
 const OFF_DT_STRINGS: usize = 12;
-#[cfg(test)]
 const OFF_MEM_RSVMAP: usize = 16;
 /// 保留区终止项长（全零 16 字节；夹具里夹在头与结构块之间——规范布局）。
 #[cfg(test)]
@@ -620,6 +619,462 @@ pub fn subtract_nomap(dram: &[MemRegion], nomap: &[MemRegion], usable: &mut [Mem
         }
     }
     n
+}
+
+// ---- Stage 1 runtime platform plan ---------------------------------------
+//
+// This is deliberately a small, allocation-free view.  The ABL hand-off is
+// allowed to describe a different memory map and different MMIO bases on every
+// boot, so the architecture crate consumes this plan instead of importing a
+// board's marketing-model constants.  The fixed arrays also make the early
+// boot failure mode explicit: a tree that exceeds the bounded plan is rejected
+// rather than silently truncated.
+
+pub const EARLY_MAX_DRAM_BANKS: usize = 16;
+pub const EARLY_MAX_NOMAP_HOLES: usize = 32;
+pub const EARLY_MAX_USABLE_BANKS: usize = 64;
+pub const EARLY_MAX_PATH: usize = 160;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegRegion {
+    pub base: u64,
+    pub size: u64,
+}
+
+impl RegRegion {
+    pub const EMPTY: Self = Self { base: 0, size: 0 };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarlyUartKind {
+    UartDm,
+    Pl011,
+    Ns16550,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarlyPsciMethod {
+    Smc,
+    Hvc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EarlyPsci {
+    pub method: EarlyPsciMethod,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EarlyPlatformPlan {
+    pub dram_banks: [MemRegion; EARLY_MAX_DRAM_BANKS],
+    pub dram_bank_count: usize,
+    pub no_map_holes: [MemRegion; EARLY_MAX_NOMAP_HOLES],
+    pub no_map_count: usize,
+    pub usable_banks: [MemRegion; EARLY_MAX_USABLE_BANKS],
+    pub usable_bank_count: usize,
+    pub ramoops: Option<MemRegion>,
+    /// Resolved `/chosen/stdout-path` (the baud suffix is intentionally
+    /// omitted).  `path_len == 0` means the DTB did not nominate a console.
+    pub stdout_path: [u8; EARLY_MAX_PATH],
+    pub stdout_path_len: usize,
+    pub uart: Option<RegRegion>,
+    pub uart_kind: Option<EarlyUartKind>,
+    pub gicd: Option<RegRegion>,
+    pub gicr: Option<RegRegion>,
+    pub timer_frequency_hz: u64,
+    pub psci: Option<EarlyPsci>,
+}
+
+impl EarlyPlatformPlan {
+    pub const fn empty() -> Self {
+        Self {
+            dram_banks: [MemRegion { base: 0, size: 0 }; EARLY_MAX_DRAM_BANKS],
+            dram_bank_count: 0,
+            no_map_holes: [MemRegion { base: 0, size: 0 }; EARLY_MAX_NOMAP_HOLES],
+            no_map_count: 0,
+            usable_banks: [MemRegion { base: 0, size: 0 }; EARLY_MAX_USABLE_BANKS],
+            usable_bank_count: 0,
+            ramoops: None,
+            stdout_path: [0; EARLY_MAX_PATH],
+            stdout_path_len: 0,
+            uart: None,
+            uart_kind: None,
+            gicd: None,
+            gicr: None,
+            timer_frequency_hz: 0,
+            psci: None,
+        }
+    }
+
+    pub fn stdout(&self) -> Option<&[u8]> {
+        if self.stdout_path_len == 0 {
+            None
+        } else {
+            Some(&self.stdout_path[..self.stdout_path_len])
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EarlyNode {
+    path: [u8; EARLY_MAX_PATH],
+    path_len: usize,
+    name: [u8; 64],
+    name_len: usize,
+    addr_cells: usize,
+    size_cells: usize,
+    regs: [RegRegion; 4],
+    reg_count: usize,
+    compat_uart: Option<EarlyUartKind>,
+    compat_gic: bool,
+    compat_timer: bool,
+    compat_ramoops: bool,
+    status_disabled: bool,
+    no_map: bool,
+    clock_frequency: u64,
+    psci_method: Option<EarlyPsciMethod>,
+}
+
+impl EarlyNode {
+    const fn empty() -> Self {
+        Self {
+            path: [0; EARLY_MAX_PATH],
+            path_len: 0,
+            name: [0; 64],
+            name_len: 0,
+            addr_cells: 2,
+            size_cells: 2,
+            regs: [RegRegion::EMPTY; 4],
+            reg_count: 0,
+            compat_uart: None,
+            compat_gic: false,
+            compat_timer: false,
+            compat_ramoops: false,
+            status_disabled: false,
+            no_map: false,
+            clock_frequency: 0,
+            psci_method: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EarlyCandidate {
+    path: [u8; EARLY_MAX_PATH],
+    path_len: usize,
+    region: RegRegion,
+    kind: EarlyUartKind,
+}
+
+impl EarlyCandidate {
+    const fn empty() -> Self {
+        Self {
+            path: [0; EARLY_MAX_PATH],
+            path_len: 0,
+            region: RegRegion::EMPTY,
+            kind: EarlyUartKind::UartDm,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EarlyAlias {
+    name: [u8; 32],
+    name_len: usize,
+    path: [u8; EARLY_MAX_PATH],
+    path_len: usize,
+}
+
+impl EarlyAlias {
+    const fn empty() -> Self {
+        Self {
+            name: [0; 32],
+            name_len: 0,
+            path: [0; EARLY_MAX_PATH],
+            path_len: 0,
+        }
+    }
+}
+
+fn has_compat(value: &[u8], want: &[u8]) -> bool {
+    value.split(|&b| b == 0).any(|s| s == want)
+}
+
+fn copy_path(dst: &mut [u8; EARLY_MAX_PATH], src: &[u8]) -> Option<usize> {
+    let n = src.iter().position(|&b| b == 0).unwrap_or(src.len());
+    if n == 0 || n > dst.len() {
+        return None;
+    }
+    dst[..n].copy_from_slice(&src[..n]);
+    Some(n)
+}
+
+fn append_region(out: &mut [MemRegion], count: &mut usize, region: MemRegion) -> Option<()> {
+    if region.size == 0 || region.end().is_none() || *count >= out.len() {
+        return None;
+    }
+    out[*count] = region;
+    *count += 1;
+    Some(())
+}
+
+fn node_is(path: &[u8], want: &[u8]) -> bool {
+    path == want
+}
+
+/// Parse the runtime FDT into the bounded Stage 1 plan.  This parser is strict:
+/// malformed headers, unbalanced nodes, unknown structure tokens, over-capacity
+/// arrays and truncated properties all return `None`.
+pub fn parse_early_platform_plan(dtb: &[u8]) -> Option<EarlyPlatformPlan> {
+    if rd32(dtb, 0)? != FDT_MAGIC {
+        return None;
+    }
+    let total = rd32(dtb, OFF_TOTALSIZE)? as usize;
+    let off_struct = rd32(dtb, OFF_DT_STRUCT)? as usize;
+    let off_strings = rd32(dtb, OFF_DT_STRINGS)? as usize;
+    let off_rsv = rd32(dtb, OFF_MEM_RSVMAP)? as usize;
+    if total < FDT_HEADER_LEN || total > dtb.len() || off_struct < FDT_HEADER_LEN || off_struct >= total
+        || off_strings >= total || off_rsv.checked_add(16)? > total
+    {
+        return None;
+    }
+    let dt = &dtb[..total];
+    let strings = &dt[off_strings..];
+    let mut plan = EarlyPlatformPlan::empty();
+    let mut stack = [EarlyNode::empty(); 16];
+    let mut depth = 0usize;
+    let mut aliases = [EarlyAlias::empty(); 8];
+    let mut alias_count = 0usize;
+    let mut uart_candidates = [EarlyCandidate::empty(); 8];
+    let mut uart_count = 0usize;
+    let mut off = off_struct;
+    let mut saw_end = false;
+
+    while off < total {
+        let token = rd32(dt, off)?;
+        match token {
+            FDT_BEGIN_NODE => {
+                if depth >= stack.len() {
+                    return None;
+                }
+                let name_off = off.checked_add(4)?;
+                let (name, name_len_nul) = cstr_at(dt, name_off)?;
+                let next = name_off.checked_add(align4(name_len_nul))?;
+                if next > total || name.len() > 63 {
+                    return None;
+                }
+                let mut node = EarlyNode::empty();
+                node.name[..name.len()].copy_from_slice(name);
+                node.name_len = name.len();
+                if depth > 0 {
+                    let parent = &stack[depth - 1];
+                    node.addr_cells = parent.addr_cells;
+                    node.size_cells = parent.size_cells;
+                    node.path[..parent.path_len].copy_from_slice(&parent.path[..parent.path_len]);
+                    node.path_len = parent.path_len;
+                    if node.path_len == 0 {
+                        node.path[0] = b'/';
+                        node.path_len = 1;
+                    }
+                    if node.path_len > 1 {
+                        if node.path_len >= node.path.len() { return None; }
+                    }
+                    if name.len() + node.path_len + usize::from(node.path_len > 1) > node.path.len() {
+                        return None;
+                    }
+                    if node.path_len > 1 || node.path[0] != b'/' {
+                        // root is represented as "/"; all children append one slash.
+                    }
+                    if node.path_len == 1 && node.path[0] == b'/' {
+                        // already has the separator
+                    } else {
+                        node.path[node.path_len] = b'/';
+                        node.path_len += 1;
+                    }
+                    node.path[node.path_len..node.path_len + name.len()].copy_from_slice(name);
+                    node.path_len += name.len();
+                } else {
+                    node.path[0] = b'/';
+                    node.path_len = 1;
+                }
+                stack[depth] = node;
+                depth += 1;
+                off = next;
+            }
+            FDT_PROP => {
+                if depth == 0 { return None; }
+                let len = rd32(dt, off.checked_add(4)?)? as usize;
+                let nameoff = rd32(dt, off.checked_add(8)?)? as usize;
+                let data_off = off.checked_add(12)?;
+                let data_end = data_off.checked_add(len)?;
+                let next = data_off.checked_add(align4(len))?;
+                if data_end > total || next > total { return None; }
+                let (pname, _) = cstr_at(strings, nameoff)?;
+                let node = &mut stack[depth - 1];
+                if pname == b"#address-cells" {
+                    let v = prop_u64(dt, data_off, len)? as usize;
+                    if v != 1 && v != 2 { return None; }
+                    node.addr_cells = v;
+                } else if pname == b"#size-cells" {
+                    let v = prop_u64(dt, data_off, len)? as usize;
+                    if v != 1 && v != 2 { return None; }
+                    node.size_cells = v;
+                } else if pname == b"compatible" {
+                    let value = &dt[data_off..data_end];
+                    if has_compat(value, b"qcom,qup-uart")
+                        || has_compat(value, b"qcom,msm-uartdm-v1.2")
+                        || has_compat(value, b"qcom,uartdm")
+                        || has_compat(value, b"qcom,geni-uart")
+                    {
+                        node.compat_uart = Some(EarlyUartKind::UartDm);
+                    } else if has_compat(value, b"arm,pl011") || has_compat(value, b"arm,primecell") {
+                        node.compat_uart = Some(EarlyUartKind::Pl011);
+                    } else if has_compat(value, b"ns16550a") || has_compat(value, b"ns16550") {
+                        node.compat_uart = Some(EarlyUartKind::Ns16550);
+                    }
+                    node.compat_gic = has_compat(value, b"arm,gic-v3") || has_compat(value, b"arm,gic-400");
+                    node.compat_timer = has_compat(value, b"arm,armv8-timer");
+                    node.compat_ramoops = has_compat(value, b"ramoops");
+                } else if pname == b"reg" {
+                    let stride = (node.addr_cells + node.size_cells).checked_mul(4)?;
+                    if stride == 0 || len == 0 || len % stride != 0 { return None; }
+                    let mut p = data_off;
+                    let end = data_end;
+                    while p < end {
+                        if node.reg_count >= node.regs.len() { return None; }
+                        let base = prop_u64(dt, p, node.addr_cells * 4)?;
+                        let size = prop_u64(dt, p.checked_add(node.addr_cells * 4)?, node.size_cells * 4)?;
+                        if size == 0 || base.checked_add(size).is_none() { return None; }
+                        node.regs[node.reg_count] = RegRegion { base, size };
+                        node.reg_count += 1;
+                        p = p.checked_add(stride)?;
+                    }
+                } else if pname == b"no-map" {
+                    node.no_map = true;
+                } else if pname == b"status" {
+                    node.status_disabled = value_is_disabled(&dt[data_off..data_end]);
+                } else if pname == b"clock-frequency" && node.compat_timer {
+                    node.clock_frequency = prop_u64(dt, data_off, len)?;
+                } else if pname == b"method" && node_is(&node.path[..node.path_len], b"/psci") {
+                    let value = &dt[data_off..data_end];
+                    node.psci_method = if value.starts_with(b"smc") { Some(EarlyPsciMethod::Smc) }
+                        else if value.starts_with(b"hvc") { Some(EarlyPsciMethod::Hvc) }
+                        else { None };
+                } else if node_is(&node.path[..node.path_len], b"/chosen") && pname == b"stdout-path" {
+                    let n = copy_path(&mut plan.stdout_path, &dt[data_off..data_end])?;
+                    plan.stdout_path_len = n;
+                } else if node.path_len >= 9 && &node.path[..9] == b"/aliases/" {
+                    if alias_count >= aliases.len() || pname.len() > aliases[alias_count].name.len() {
+                        return None;
+                    }
+                    let value = &dt[data_off..data_end];
+                    let a = &mut aliases[alias_count];
+                    a.name[..pname.len()].copy_from_slice(pname);
+                    a.name_len = pname.len();
+                    a.path_len = copy_path(&mut a.path, value)?;
+                    alias_count += 1;
+                }
+                off = next;
+            }
+            FDT_END_NODE => {
+                if depth == 0 { return None; }
+                let node = stack[depth - 1];
+                depth -= 1;
+                if node.status_disabled {
+                    off = off.checked_add(4)?;
+                    continue;
+                }
+                let path = &node.path[..node.path_len];
+                if depth == 1 && (node.name[..node.name_len] == *b"memory" || node.name[..node.name_len].starts_with(b"memory@")) {
+                    for r in &node.regs[..node.reg_count] {
+                        append_region(&mut plan.dram_banks, &mut plan.dram_bank_count, MemRegion { base: r.base, size: r.size })?;
+                    }
+                }
+                if path.starts_with(b"/reserved-memory/") && depth == 2 {
+                    if node.no_map {
+                        for r in &node.regs[..node.reg_count] {
+                            append_region(&mut plan.no_map_holes, &mut plan.no_map_count, MemRegion { base: r.base, size: r.size })?;
+                        }
+                    }
+                    if node.compat_ramoops && node.reg_count > 0 {
+                        plan.ramoops = Some(MemRegion { base: node.regs[0].base, size: node.regs[0].size });
+                    }
+                }
+                if node.compat_uart.is_some() && node.reg_count > 0 && uart_count < uart_candidates.len() {
+                    let c = &mut uart_candidates[uart_count];
+                    c.path[..node.path_len].copy_from_slice(path);
+                    c.path_len = node.path_len;
+                    c.region = node.regs[0];
+                    c.kind = node.compat_uart.unwrap();
+                    uart_count += 1;
+                }
+                if node.compat_gic && node.reg_count >= 2 {
+                    plan.gicd = Some(node.regs[0]);
+                    plan.gicr = Some(node.regs[1]);
+                }
+                if node.compat_timer && node.clock_frequency != 0 {
+                    plan.timer_frequency_hz = node.clock_frequency;
+                }
+                if node_is(path, b"/psci") {
+                    if let Some(method) = node.psci_method { plan.psci = Some(EarlyPsci { method }); }
+                }
+                off = off.checked_add(4)?;
+            }
+            FDT_NOP => off = off.checked_add(4)?,
+            FDT_END => {
+                if depth != 0 { return None; }
+                saw_end = true;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if !saw_end || depth != 0 || plan.dram_bank_count == 0 {
+        return None;
+    }
+
+    // Resolve aliases and select the stdout-compatible UART.  The path may
+    // carry a baud suffix (`serial0:115200n8`), which is not a node name.
+    let mut wanted = [0u8; EARLY_MAX_PATH];
+    let mut wanted_len = 0usize;
+    if let Some(path) = plan.stdout() {
+        let token_len = path.iter().position(|&b| b == b':').unwrap_or(path.len());
+        if token_len > 0 && path[0] == b'/' {
+            wanted[..token_len].copy_from_slice(&path[..token_len]);
+            wanted_len = token_len;
+        } else if token_len > 0 {
+            for a in &aliases[..alias_count] {
+                if a.name_len == token_len && a.name[..a.name_len] == path[..token_len] {
+                    wanted[..a.path_len].copy_from_slice(&a.path[..a.path_len]);
+                    wanted_len = a.path_len;
+                    break;
+                }
+            }
+        }
+    }
+    let selected = if wanted_len != 0 {
+        uart_candidates[..uart_count].iter().find(|c| c.path_len == wanted_len && c.path[..c.path_len] == wanted[..wanted_len])
+    } else {
+        uart_candidates[..uart_count].first()
+    };
+    if let Some(c) = selected {
+        plan.uart = Some(c.region);
+        plan.uart_kind = Some(c.kind);
+    }
+    plan.usable_bank_count = subtract_nomap(
+        &plan.dram_banks[..plan.dram_bank_count],
+        &plan.no_map_holes[..plan.no_map_count],
+        &mut plan.usable_banks,
+    );
+    Some(plan)
+}
+
+/// Short alias used by early boot consumers.
+pub fn parse_early_plan(dtb: &[u8]) -> Option<EarlyPlatformPlan> {
+    parse_early_platform_plan(dtb)
+}
+
+fn value_is_disabled(value: &[u8]) -> bool {
+    value == b"disabled\0" || value == b"fail\0"
 }
 
 // ---- 外部样件：标准编译器 dtc 产出的设备树（头字段序与走查的回归锚）----
@@ -1241,6 +1696,65 @@ mod tests {
         // 头都不足。
         assert_eq!(root_child_prop(&[], b"timer", b"clock-frequency"), None);
         assert_eq!(root_child_prop(&[0; 8], b"timer", b"clock-frequency"), None);
+    }
+
+    #[test]
+    fn early_plan_selects_runtime_uart_gic_and_subtracts_split_nomap() {
+        fn reg(mut pairs: Vec<(u64, u64)>) -> Vec<u8> {
+            let mut out = Vec::new();
+            for (base, size) in pairs.drain(..) {
+                out.extend_from_slice(&be64(base));
+                out.extend_from_slice(&be64(size));
+            }
+            out
+        }
+        let dram = reg(vec![(0x4000_0000, 0x1000_0000), (0x8000_0000, 0x0800_0000)]);
+        let tz = reg(vec![(0x4580_0000, 0x0080_0000)]);
+        let pil = reg(vec![(0x8200_0000, 0x0100_0000)]);
+        let ramoops = reg(vec![(0x47f0_0000, 0x0010_0000)]);
+        let serial_reg = reg(vec![(0x0c1f_0000, 0x1000)]);
+        let gic_reg = reg(vec![(0x17a0_0000, 0x10000), (0x17a6_0000, 0x200000)]);
+        let memory_props = [("reg", dram.as_slice())];
+        let tz_props = [("reg", tz.as_slice()), ("no-map", &[][..])];
+        let pil_props = [("reg", pil.as_slice()), ("no-map", &[][..])];
+        let ramoops_props = [("reg", ramoops.as_slice()), ("compatible", b"ramoops\0" as &[u8])];
+        let serial_props = [("reg", serial_reg.as_slice()), ("compatible", b"qcom,qup-uart\0" as &[u8])];
+        let gic_props = [("reg", gic_reg.as_slice()), ("compatible", b"arm,gic-v3\0" as &[u8])];
+        let timer_props = [("compatible", b"arm,armv8-timer\0" as &[u8]), ("clock-frequency", &19_200_000u32.to_be_bytes()[..])];
+        let chosen_props = [("stdout-path", b"/soc/serial@c1f0000:115200n8\0" as &[u8])];
+        let psci_props = [("method", b"smc\0" as &[u8])];
+        let memory = Node { name: "memory@40000000", props: &memory_props, children: &[] };
+        let tz_node = Node { name: "tz@45800000", props: &tz_props, children: &[] };
+        let pil_node = Node { name: "pil@82000000", props: &pil_props, children: &[] };
+        let ramoops_node = Node { name: "ramoops@47f00000", props: &ramoops_props, children: &[] };
+        let reserved_children = [tz_node, pil_node, ramoops_node];
+        let reserved = Node { name: "reserved-memory", props: &[], children: &reserved_children };
+        let serial = Node { name: "serial@c1f0000", props: &serial_props, children: &[] };
+        let gic = Node { name: "interrupt-controller@17a00000", props: &gic_props, children: &[] };
+        let soc_children = [serial, gic];
+        let soc = Node { name: "soc", props: &[], children: &soc_children };
+        let chosen = Node { name: "chosen", props: &chosen_props, children: &[] };
+        let timer = Node { name: "timer", props: &timer_props, children: &[] };
+        let psci = Node { name: "psci", props: &psci_props, children: &[] };
+        let children = [memory, reserved, chosen, soc, timer, psci];
+        let dtb = build_tree(&children);
+        let plan = parse_early_plan(&dtb).expect("valid runtime fixture");
+        assert_eq!(plan.dram_bank_count, 2);
+        assert_eq!(plan.no_map_count, 2);
+        assert_eq!(plan.ramoops.unwrap().base, 0x47f0_0000);
+        assert_eq!(plan.uart.unwrap().base, 0x0c1f_0000);
+        assert_eq!(plan.uart_kind, Some(EarlyUartKind::UartDm));
+        assert_eq!(plan.gicd.unwrap().base, 0x17a0_0000);
+        assert_eq!(plan.gicr.unwrap().base, 0x17a6_0000);
+        assert_eq!(plan.timer_frequency_hz, 19_200_000);
+        assert_eq!(plan.psci.unwrap().method, EarlyPsciMethod::Smc);
+        assert!(plan.usable_bank_count >= 3);
+        let mut truncated = dtb.clone();
+        truncated.truncate(truncated.len() - 4);
+        assert!(parse_early_plan(&truncated).is_none());
+        let mut bad_magic = dtb;
+        bad_magic[0] ^= 0xff;
+        assert!(parse_early_plan(&bad_magic).is_none());
     }
     // ---- 外部样件：dtc 产出的设备树（头字段序以规范为准；走查器与手搓夹具同错时这里红）----
 
