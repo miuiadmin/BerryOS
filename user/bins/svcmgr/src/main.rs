@@ -4540,9 +4540,10 @@ static DESKTOP_STEADY_OUT: AtomicU32 = AtomicU32::new(0);
 /// desktop 行」的稳态顺序判据）。失败 = eco loud（哨兵在而装配失败）。
 #[inline(never)]
 fn desktop_steady_arm(console: Handle) {
-    let Some((_, steady_len)) = cpio_find(H_ROOTFS, b"etc/desktop-steady") else {
+    if cpio_find(H_ROOTFS, b"etc/desktop-steady").is_none() {
         return; // 常态：通道不建、零新行零漂移。
-    };
+    }
+    let steady_len = cpio_find(H_ROOTFS, b"etc/desktop-steady").map_or(0, |(_, len)| len);
     // Legacy 4.1/4.3 steady fixtures use a one-byte sentinel (`1`).  The
     // online fixture carries a signed proof body, so its longer matching
     // sentinel is a stable mode discriminator even when payload reads are
