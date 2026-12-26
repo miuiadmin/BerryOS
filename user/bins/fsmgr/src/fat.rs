@@ -2607,6 +2607,18 @@ impl Fat {
     /// 每页都从头走一遍链（最多 16 簇 = 16 次整簇读；缓存只留一簇），目录
     /// 上界 16 × 64 项下页数两位数——v1 接受，游标随 v2 裁决。
     pub fn readdir_page(&mut self, path: &[u8], page: &mut DirPage, start: usize) -> FatList {
+        self.visit_dir(path, &[], start, &mut |name, ty| page.push(name, ty))
+    }
+
+    /// 私有根在卷上是子目录。沿用同一条有界簇链扫描，先排除 RAM 同名项，再计
+    /// 可见项序。emit 返回 false 即停；计数调用方可以一次走完，不重复分页扫盘。
+    pub(crate) fn visit_dir(
+        &mut self,
+        path: &[u8],
+        shadow: &[&[u8]],
+        start: usize,
+        emit: &mut dyn FnMut(&[u8], u8) -> bool,
+    ) -> FatList {
         let d = match self.resolve(path) {
             FatPath::Dir(d) => d,
             FatPath::File(_) => return FatList::NotDir,
@@ -2615,7 +2627,7 @@ impl Fat {
         };
         let dir = DirRef::Chain(d.first_clus);
         if d.first_clus == 0 {
-            return FatList::Names(self.push_staged_tail(dir, page, start)); // 空目录（无簇）
+            return self.visit_staged_tail(dir, shadow, start, emit); // 空目录（无簇）
         }
         let csz = self.cluster_sz();
         let max = 2 + self.bpb.cluster_count;
@@ -2625,13 +2637,13 @@ impl Fat {
             if !self.load_clus(c) {
                 return FatList::Bad;
             }
-            match dir_scan(&self.cache[..csz], &mut skip, None, &mut |name, is_dir| {
-                page.push(name, ty_of(is_dir))
+            match dir_scan(&self.cache[..csz], &mut skip, Some(shadow), &mut |name, is_dir| {
+                emit(name, ty_of(is_dir))
             }) {
                 DirScan::Continue => {}
                 DirScan::Full => return FatList::Names(true), // 页满：被拒项起留下一页
                 // 表终结：目录尽——这个目录里正写着、还没落盘的文件尾接进页。
-                DirScan::End => return FatList::Names(self.push_staged_tail(dir, page, skip)),
+                DirScan::End => return self.visit_staged_tail(dir, shadow, skip, emit),
             }
             match fat_entry(&self.fat, c, self.bpb.fat_bits) {
                 Some(FatEntry::Next(v)) if (2..max).contains(&v) => c = v, // 下一簇
@@ -2639,28 +2651,36 @@ impl Fat {
                 _ => return FatList::Bad, // Free/Bad/保留值/域外——链断
             }
         }
-        FatList::Names(self.push_staged_tail(dir, page, skip)) // 链尾 / 链长越帽：目录尽
+        self.visit_staged_tail(dir, shadow, skip, emit) // 链尾 / 链长越帽：目录尽
     }
 
     /// 目录尽之后：这个目录里若正有未落盘的写事务文件（盘上还没有它），尾接进页。
     /// `skip > 0` 表示调用方的 `start` 落在盘面尾之后（目录尾之后或两页之间目录缩了），
     /// 与根目录 `append_names_page` 同律：不得重复吐出暂存项，直接回 `false`。
     /// 回 more（页满装不下 = true，客户端续取时它就是下一页的首项）。
-    fn push_staged_tail(&mut self, dir: DirRef, page: &mut DirPage, skip: usize) -> bool {
+    fn visit_staged_tail(
+        &mut self,
+        dir: DirRef,
+        shadow: &[&[u8]],
+        skip: usize,
+        emit: &mut dyn FnMut(&[u8], u8) -> bool,
+    ) -> FatList {
         if skip > 0 {
-            return false;
+            return FatList::Names(false);
         }
         let Some(s) = self.staging.as_ref() else {
-            return false;
+            return FatList::Names(false);
         };
         if s.parent != dir {
-            return false;
+            return FatList::Names(false);
         }
         let last = s.key.last();
-        let on_disk = matches!(self.dir_lookup(dir, &last), Ok(Some(_)));
-        match self.staged_display_in(dir, Some(on_disk), &[]) {
-            Some((tmp, dn)) => !page.push(&tmp[..dn], TYPE_FILE),
-            None => false,
+        let Ok(found) = self.dir_lookup(dir, &last) else {
+            return FatList::Bad;
+        };
+        match self.staged_display_in(dir, Some(found.is_some()), shadow) {
+            Some((tmp, dn)) => FatList::Names(!emit(&tmp[..dn], TYPE_FILE)),
+            None => FatList::Names(false),
         }
     }
 
