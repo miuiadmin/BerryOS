@@ -894,6 +894,31 @@ fn desktop_steady_cmd() {
     println!("berryctl: desktop-steady done");
 }
 
+/// Steady-endpoint online install/uninstall driver.  This command is only
+/// spawned when svcmgr has the explicit `etc/desktop-online` fixture marker;
+/// production and the existing 4.1/4.3 steady path never expose it.
+fn desktop_online_cmd() {
+    println!("eco: online: handshake");
+    unsafe { ONLINE_DRIVER = true; ONLINE_REFUSED = false; }
+    // Install, observe, uninstall, observe, then prove same-boot reinstall and
+    // a final zero-residue uninstall.  Action replies are one-byte ACKs; every
+    // status frame is the completion observation for the preceding action.
+    for action in [
+        "status", "install", "status", "uninstall", "status", "install", "status", "uninstall", "status",
+    ] {
+        let _ = desktop_cmd(action);
+        if unsafe { ONLINE_REFUSED } {
+            let _ = desktop_cmd("status");
+            println!("berryctl: desktop-online done");
+            return;
+        }
+    }
+    println!("berryctl: desktop-online done");
+}
+
+static mut ONLINE_DRIVER: bool = false;
+static mut ONLINE_REFUSED: bool = false;
+
 /// 轮 08 续片：受控重启驱动（`svcctl-reload` 子命令——svcmgr 在
 /// `etc/svcctl-reload` 哨兵门内 spawn 本形态）。与 desktop-steady 同纪律：
 /// 先真睡收敛（等 supervise 稳态 loop 就位——boot 完成标记先于本进程发帧
@@ -1353,6 +1378,10 @@ fn desktop_cmd(action: &str) -> Option<svcctl::DesktopEnvStatus> {
                 // 拒收也是回执（单行 stdout——经 svcmgr 原子转发到串口，
                 // 免与演示环噪声逐字交错；退出码 1 保持拒面语义）。
                 println!("desktop: {action} refused st={st}");
+                if unsafe { ONLINE_DRIVER } {
+                    unsafe { ONLINE_REFUSED = true; }
+                    return None;
+                }
                 exit(1);
             }
             None => {
@@ -1503,6 +1532,10 @@ fn main() {
     // spawn，收敛等待后四轮单帧往返；bsh 手跑亦可（需 gift 通道在位））。
     if sub == "desktop-steady" {
         desktop_steady_cmd();
+        exit(0);
+    }
+    if sub == "desktop-online" {
+        desktop_online_cmd();
         exit(0);
     }
     // `svcctl-reload` 早分支（轮 08 续片——受控重启驱动形态：svcmgr 哨兵

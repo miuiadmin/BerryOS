@@ -96,13 +96,6 @@ name = "berry-fwcfgface"
 version = "0.2.1-beta.17"
 
 [[package]]
-name = "berry-guiproto"
-version = "0.2.1-beta.17"
-dependencies = [
- "berry-manifest",
-]
-
-[[package]]
 name = "berry-hal-aarch64"
 version = "0.2.1-beta.17"
 dependencies = [
@@ -193,11 +186,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "berry-lkface"
+name = "berry-lifecycle"
 version = "0.2.1-beta.17"
 
 [[package]]
-name = "berry-manifest"
+name = "berry-lkface"
 version = "0.2.1-beta.17"
 
 [[package]]
@@ -228,6 +221,13 @@ name = "berry-piface"
 version = "0.2.1-beta.17"
 dependencies = [
  "berry-wqmatch",
+]
+
+[[package]]
+name = "berry-pkgtx"
+version = "0.2.1-beta.17"
+dependencies = [
+ "berry-lifecycle",
 ]
 
 [[package]]
@@ -321,7 +321,7 @@ version = "0.1.0"
 name = "berry-svcctl"
 version = "0.2.1-beta.17"
 dependencies = [
- "berry-guiproto",
+ "berry-pkgtx",
 ]
 
 [[package]]

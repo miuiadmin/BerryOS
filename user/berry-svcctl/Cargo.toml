@@ -7,3 +7,4 @@ description = "BerryOS pluggable desktop-env, svcctl hot-swap wire protocol, Pro
 
 [dependencies]
 berry-guiproto = { path = "../berry-guiproto" }
+berry-pkgtx = { path = "../berry-pkgtx" }

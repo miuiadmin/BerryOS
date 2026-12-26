@@ -176,10 +176,8 @@ dependencies = [
  "berry-gfx",
  "berry-rspproto",
  "berry-svcctl",
- "berry-telface",
  "berry-trapface",
  "berry-ui",
- "berryctl",
  "bytemuck",
  "clap",
  "libc",
@@ -214,19 +212,6 @@ name = "berry-fbcon"
 version = "0.2.1-beta.17"
 
 [[package]]
-name = "berry-fsclient"
-version = "0.2.1-beta.17"
-dependencies = [
- "berry-fsproto",
- "berry-netdproto",
- "berry-sys",
-]
-
-[[package]]
-name = "berry-fsproto"
-version = "0.2.1-beta.17"
-
-[[package]]
 name = "berry-gfx"
 version = "0.2.1-beta.17"
 dependencies = [
@@ -242,20 +227,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "berry-libc"
-version = "0.2.1-beta.17"
-dependencies = [
- "berry-fsclient",
- "berry-lifecycle",
- "berry-mmap",
- "berry-netdproto",
- "berry-signal",
- "berry-strmem",
- "berry-sys",
- "berry-tls",
-]
-
-[[package]]
 name = "berry-lifecycle"
 version = "0.2.1-beta.17"
 
@@ -264,16 +235,11 @@ name = "berry-manifest"
 version = "0.2.1-beta.17"
 
 [[package]]
-name = "berry-mmap"
+name = "berry-pkgtx"
 version = "0.2.1-beta.17"
-
-[[package]]
-name = "berry-netdproto"
-version = "0.2.1-beta.17"
-
-[[package]]
-name = "berry-psproto"
-version = "0.2.1-beta.17"
+dependencies = [
+ "berry-lifecycle",
+]
 
 [[package]]
 name = "berry-rspproto"
@@ -283,39 +249,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "berry-signal"
-version = "0.2.1-beta.17"
-
-[[package]]
-name = "berry-strmem"
-version = "0.2.1-beta.17"
-
-[[package]]
 name = "berry-svcctl"
 version = "0.2.1-beta.17"
 dependencies = [
- "berry-guiproto",
+ "berry-pkgtx",
 ]
-
-[[package]]
-name = "berry-sys"
-version = "0.2.1-beta.17"
-dependencies = [
- "berry-telface",
- "berry-tierface",
- "berry-vdsoface",
-]
-
-[[package]]
-name = "berry-telface"
-version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-tierface"
-version = "0.2.1-beta.17"
-
-[[package]]
-name = "berry-tls"
 version = "0.2.1-beta.17"
 
 [[package]]
@@ -328,23 +269,6 @@ version = "0.2.1-beta.17"
 dependencies = [
  "berry-gfx",
  "berry-guiproto",
-]
-
-[[package]]
-name = "berry-vdsoface"
-version = "0.2.1-beta.17"
-
-[[package]]
-name = "berryctl"
-version = "0.2.0"
-dependencies = [
- "berry-guiproto",
- "berry-libc",
- "berry-psproto",
- "berry-svcctl",
- "berry-sys",
- "berry-telface",
- "berry-tierface",
 ]
 
 [[package]]

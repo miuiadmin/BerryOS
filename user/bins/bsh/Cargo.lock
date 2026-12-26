@@ -88,6 +88,13 @@ name = "berry-netdproto"
 version = "0.2.1-beta.17"
 
 [[package]]
+name = "berry-pkgtx"
+version = "0.2.1-beta.17"
+dependencies = [
+ "berry-lifecycle",
+]
+
+[[package]]
 name = "berry-poll"
 version = "0.2.1-beta.17"
 
@@ -110,7 +117,7 @@ version = "0.2.1-beta.17"
 name = "berry-svcctl"
 version = "0.2.1-beta.17"
 dependencies = [
- "berry-guiproto",
+ "berry-pkgtx",
 ]
 
 [[package]]
