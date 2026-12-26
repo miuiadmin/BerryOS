@@ -18,6 +18,8 @@ pub mod window_migration;
 pub mod storage;
 #[cfg(feature = "ui")]
 pub mod window;
+#[cfg(feature = "ui")]
+pub mod reload;
 
 /// 应用生命周期与状态保存门面（`lifecycle_poll` / `state_restore` / `state_save`）。
 #[cfg(target_env = "musl")]
@@ -44,3 +46,5 @@ pub use window::{
     checked_framebuffer_stride_bytes, clamp_rect_to_bounds, framebuffer_stride_bytes, AppWindow,
     FrameCycle, Rect, RenderConfig, WindowConfig, WindowError,
 };
+#[cfg(feature = "ui")]
+pub use reload::{AppReloadSession, ReloadError, TreeError, TypedKind, TypedNode, TypedTree};

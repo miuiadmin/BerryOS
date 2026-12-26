@@ -67,6 +67,9 @@ version = "0.2.1-beta.17"
 [[package]]
 name = "berry-svcctl"
 version = "0.2.1-beta.17"
+dependencies = [
+ "berry-guiproto",
+]
 
 [[package]]
 name = "berry-sys"

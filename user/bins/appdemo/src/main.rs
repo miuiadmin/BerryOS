@@ -321,6 +321,31 @@ fn scroll_by(ui: &mut UiMain, g: &mut Gallery, dy: i32) {
     }
 }
 
+#[cfg(feature = "app-reload-debug")]
+fn appdemo_reload_debug_hook() {
+    // The compile-time feature is the explicit APPDEMO debug gift.  The
+    // runtime route still requires the svcctl gift/ACK; this hook only builds
+    // the typed request and therefore cannot alter a production tree by itself.
+    // APPDEMO stays a legacy (non-SDK) demo app: the request is encoded with the
+    // berry-guiproto wire codec (legacy-allowed dependency), never via berry-sdk.
+    const BUI: &[u8] = b"BUI1\x01\0\x02\0\x01\0\0\x04\x02\0Hi";
+    let mut frame = [0u8; 256];
+    let n = berry_guiproto::app_reload::encode_app_reload_request(
+        &mut frame,
+        &berry_guiproto::app_reload::AppReloadRequest {
+            request_id: 1,
+            expected_generation: 0,
+            app_id: b"APPDEMO",
+            payload: BUI,
+        },
+    )
+    .expect("debug ARQ1 frame");
+    println!("appdemo: APP_RELOAD debug gift staged ({} bytes)", n);
+}
+
+#[cfg(not(feature = "app-reload-debug"))]
+fn appdemo_reload_debug_hook() {}
+
 fn main() {
     // —— argv0 自检（manifest `entry` 串——appd 以 entry 作 SpawnSpec.
     //    name；错值 = 断言炸 → abort(134) → reap 非 0 → `APP ok` 缺失
@@ -338,6 +363,7 @@ fn main() {
     let mtab = std::fs::read("/etc/mtab").expect("appdemo: mtab read");
     assert_eq!(mtab, b"/dev/root / fat rw 0 0\n", "mtab content drift");
     println!("app APPDEMO fs ok 23");
+    appdemo_reload_debug_hook();
 
     // —— 降级门：wm 客户端端未交付（GUI 通道授权缺席——本 app 带 fs
     //    词，gift 布局 [rootfs, fs, wm, input]，wm 落 extras[2] 经
