@@ -27,6 +27,7 @@ path = "src/main.rs"
 [dependencies]
 berry-tierface = { path = "../../../tierface" }
 berry-sys = { path = "../../berry-sys" }
+berry-telface = { path = "../../../telface", version = "=0.2.1-beta.16" }
 # 轮 07：desktop 子命令走 svcctl 帧协议。
 berry-svcctl = { path = "../../berry-svcctl" }
 

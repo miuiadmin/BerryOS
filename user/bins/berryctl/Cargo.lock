@@ -73,6 +73,7 @@ name = "berry-sys"
 version = "0.2.1-beta.16"
 dependencies = [
  "berry-telface",
+ "berry-tierface",
  "berry-vdsoface",
 ]
 
@@ -101,5 +102,6 @@ dependencies = [
  "berry-psproto",
  "berry-svcctl",
  "berry-sys",
+ "berry-telface",
  "berry-tierface",
 ]
