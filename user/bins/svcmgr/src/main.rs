@@ -28,6 +28,10 @@
 // 环形缓冲与按帧切分。
 use svcmgr::admission::{boot_fs, FsGrant};
 use svcmgr::apptail::{self, APP_TAIL_SZ};
+use svcmgr::desktop_control::{
+    self as desktop_control, DesktopBootForm, DesktopControlFacts, DesktopControlMode,
+    DesktopSentinel,
+};
 use svcmgr::dpgyield;
 use svcmgr::fontgift;
 use svcmgr::sigproto;
@@ -589,13 +593,14 @@ fn post_boot_checks(console: Handle) {
         // 全跑通（psproto 三 op 服务面 + 渲染行断言）。裸跑档缺静默跳过。----
         bc_selftest(console);
 
-        // ---- 轮 07：桌面插拔协议自验（cpio 哨兵 `etc/desktop-plug` 门控——
-        // 正常靴零新行零漂移；测试形注入哨兵开面：无头基线 status、两轮
-        // install/uninstall、引用归零负例）----
-        if cpio_find(H_ROOTFS, b"etc/desktop-rt").is_some() {
-            if !desktop_rt_test(console) { eco_line(console, b"rt fail"); }
-        } else {
-            desktop_selftest(console);
+        // ---- 轮 07：桌面控制模式由只读哨兵 + boot form 决定。桌面-rt
+        // 与 steady 互斥，gui=false 只跑 PlugModel 协议模型，不会拉四链。----
+        match desktop_control_mode(1) {
+            DesktopControlMode::RtBoot => {
+                if !desktop_rt_test(console) { eco_line(console, b"rt fail"); }
+            }
+            DesktopControlMode::PlugModel => desktop_selftest(console),
+            DesktopControlMode::Disabled | DesktopControlMode::Steady => {}
         }
 
         // ---- 通道 DEAD 错误面清偿：feeder 对端 DEAD 端到端自验（`FEEDDEAD ok`）
@@ -652,10 +657,12 @@ fn post_boot_checks(console: Handle) {
         // G4 X-5：同形帧、现役 musl 多段族版（hexyl/grep 双件两胎）——`x5.on`
         // 门（bench E2 臂 rootfs 专递；多段 k 表逐窗分解新路的首个现役差分面）。
         x5_foot(console);
-        // 轮 07 续片：稳态常驻 desktop 入口装配（etc/desktop-steady 哨兵门）。
-        // 放在自检末尾：此刻四链/监督面全部在位，驱动子进程 spawn 后即进入
-        // supervise 稳态期由 loop 服务其帧。
-        desktop_steady_arm(console);
+        // 轮 07 续片：仅 Steady 模式装配持久 desktop 端点。放在自检末尾：
+        // 此刻四链/监督面全部在位，驱动子进程 spawn 后即进入 supervise
+        // 稳态期由 loop 服务其帧；RtBoot 不得叠放到 steady。
+        if desktop_control_mode(1) == DesktopControlMode::Steady {
+            desktop_steady_arm(console);
+        }
         // 轮 08 续片：受控重启入口装配（etc/svcctl-reload 哨兵门——同形）。
         svcctl_reload_arm(console);
     }
@@ -4145,6 +4152,36 @@ fn bc_run_sub(console: Handle, sub: &[u8], data_off: u64, data_len: u64) -> Opti
 /// 线程不交叠——PS_TAB 同纪律）。
 static mut DESKTOP_OV: svcctl::DesktopEnvOverlay = svcctl::DesktopEnvOverlay::new_headless();
 
+/// Select the one desktop control mode from read-only boot facts and the
+/// caller-owned query endpoint.  A non-zero handle is only passed by the
+/// dedicated `desktop_run_sub`/steady endpoint; ordinary boots never call the
+/// dispatcher and therefore remain `Disabled`.
+fn desktop_control_mode(endpoint: Handle) -> DesktopControlMode {
+    let sentinel = DesktopSentinel::from_flags(
+        cpio_find(H_ROOTFS, b"etc/desktop-plug").is_some(),
+        cpio_find(H_ROOTFS, b"etc/desktop-rt").is_some(),
+        cpio_find(H_ROOTFS, b"etc/desktop-steady").is_some(),
+    );
+    desktop_control::select_mode(DesktopControlFacts {
+        production: prod_form(),
+        form: if gui_off() { DesktopBootForm::Headless } else { DesktopBootForm::Graphical },
+        sentinel,
+        endpoint_owned: endpoint != 0,
+    })
+}
+
+/// GUI client = a user window/app, not the four desktop infrastructure
+/// children.  Steady is armed only while this table is empty.
+fn desktop_active_gui_clients() -> u16 {
+    let children: &[Option<AppSpawnTail>] = unsafe {
+        core::slice::from_raw_parts(
+            core::ptr::addr_of!(APP_CHILDREN) as *const Option<AppSpawnTail>,
+            APP_SPAWN_LIVE_MAX,
+        )
+    };
+    children.iter().filter(|slot| slot.is_some()).count() as u16
+}
+
 /// 实进程位图（`desktop status` 的运行真值面——四 CHILD 静态 Some/None；
 /// status 合并两源：协议模型 ∪ 实进程；自检另验每个进程未终止）。
 fn desktop_real_mask() -> u8 {
@@ -4172,7 +4209,7 @@ fn desktop_serve_frame(q_a: Handle, console: Handle) -> bool {
             break if nh == 0 { svcctl::parse_req(&msg[..nb]) } else { None };
         }
         if s != BERRY_ERR_AGAIN {
-            trap();
+            return false;
         }
         let mut obs = 0u64;
         if berry_object_wait_one(q_a, SIGNAL_READABLE, now() + DP_CAP_NS, &mut obs) != 0 {
@@ -4189,19 +4226,26 @@ fn desktop_serve_frame(q_a: Handle, console: Handle) -> bool {
 /// 失（recv 弹帧即消费——内核 ABI §8.3；#233 探测-再服务的双 recv 丢首
 /// 帧缺陷在本片修正）。
 fn desktop_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handle) -> bool {
-    // 仅允许非生产、自检窗的专用查询对。先答 accepted，最终结果只认后续 status。
+    // 仅允许非生产、匹配哨兵且由本调用方持有的专用查询对。
+    // q_a 非零来自 desktop_run_sub/steady endpoint；普通启动没有此调用链。
+    let mode = desktop_control_mode(q_a);
     if matches!(req, Some(svcctl::SvcCtlReq::Start { slot: b"desktop" } | svcctl::SvcCtlReq::Stop { slot: b"desktop" })) {
         let start = matches!(req, Some(svcctl::SvcCtlReq::Start { .. }));
         let snap = unsafe { (*core::ptr::addr_of!(DESKTOP_OV)).snapshot() };
         let expected_mask = if start { 0 } else { 0x0f };
-        let st = if prod_form() || gui_off() || cpio_find(H_ROOTFS, b"etc/desktop-rt").is_none() {
+        let st = if !matches!(mode, DesktopControlMode::RtBoot | DesktopControlMode::Steady) {
             svcctl::ST_DENIED
         } else if !snap.installed || snap.active_refs != 0 || desktop_real_mask() != expected_mask {
             svcctl::ST_IN_USE
         } else if start {
+            // A start reply is an acceptance only.  The following status frame
+            // is the completion observation; never emit a second action reply.
             if !send_retry(q_a, [svcctl::ST_OK].as_ptr(), 1) { return false; }
             eco_line(console, b"rt accepted");
-            return desktop_rt_start(console);
+            if !desktop_rt_start(console) {
+                eco_note(console, b"rt start");
+            }
+            return true;
         } else if desktop_rt_stop(console) { svcctl::ST_OK } else { svcctl::ST_BAD };
         return send_retry(q_a, [st].as_ptr(), 1);
     }
@@ -4212,18 +4256,30 @@ fn desktop_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handl
         Some(svcctl::SvcCtlReq::DesktopPlug { action }) => {
             if action == svcctl::DESKTOP_ACTION_STATUS {
                 let mut snap = ov.snapshot();
-                // 真值合并：实进程在跑 ⇒ 报真实位（协议模型 ∪ 实进程）。
+                // 真值投影只改本地副本；绝不写回 DESKTOP_OV。四 CHILD
+                // 缺席时 running_mask 必须严格为 DOWN(0)，不能被旧副本抬高。
                 let real = desktop_real_mask();
-                snap.running_mask |= real;
+                snap.running_mask = real;
                 if real != 0 {
                     snap.installed = true;
                     snap.mounted_assets = 3;
                 }
                 match svcctl::encode_desktop_status_rep(&mut rep, &snap) {
                     Some(l) => {
-                        if !send_retry(q_a, rep.as_ptr(), l) {
+                        // Status is read-only and must never turn a closed
+                        // client into a supervisor trap.  The caller has a
+                        // bounded receive; one transport failure is enough
+                        // to end this one-shot query.
+                        if berry_channel_send(q_a, rep.as_ptr(), l, core::ptr::null(), 0) != 0 {
                             eco_note(console, b"dp: peer dead");
                             return false;
+                        }
+                        if mode == DesktopControlMode::Steady {
+                            let mut line = *b"eco: steady: status mask=0x00 \n";
+                            const HEX: &[u8; 16] = b"0123456789abcdef";
+                            line[27] = HEX[usize::from(snap.running_mask >> 4)];
+                            line[28] = HEX[usize::from(snap.running_mask & 0xf)];
+                            let _ = send_retry(console, line.as_ptr(), line.len());
                         }
                     }
                     None => {
@@ -4232,6 +4288,12 @@ fn desktop_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handl
                     }
                 }
                 return true;
+            }
+            if mode == DesktopControlMode::Disabled
+                || (mode == DesktopControlMode::Steady && action != svcctl::DESKTOP_ACTION_STATUS)
+            {
+                rep[0] = svcctl::ST_DENIED;
+                return send_retry(q_a, rep.as_ptr(), 1);
             }
             // install = 协议资产面（svcctl 模型里 install 与 start 分离——
             // 重拉独走 Start；uninstall = 实进程与引用
@@ -4289,7 +4351,40 @@ fn desktop_steady_arm(console: Handle) {
     if cpio_find(H_ROOTFS, b"etc/desktop-steady").is_none() {
         return; // 常态：通道不建、零新行零漂移。
     }
+    if desktop_control_mode(1) != DesktopControlMode::Steady
+        || !desktop_rt_live()
+        || !desktop_control::steady_arm_ready(
+            desktop_real_mask(),
+            FRAME_SOURCE.load(Ordering::Relaxed) != 0,
+            desktop_active_gui_clients(),
+        )
+    {
+        eco_line(console, b"steady: not-ready");
+        return;
+    }
+    // Register the installed protocol model explicitly once the four real
+    // children, frame source, and empty GUI-client table are all present.
+    // This is not a status-copy writeback: the model is committed before the
+    // owned steady endpoint is exposed.
+    {
+        let ov = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
+        if ov.install().is_err() {
+            eco_line(console, b"steady: model");
+            return;
+        }
+        for idx in 0..svcctl::DESKTOP_SLOTS.len() {
+            if ov.start_slot(idx).is_err() {
+                ov.stop_all_slots();
+                let _ = ov.uninstall();
+                eco_line(console, b"steady: model");
+                return;
+            }
+        }
+    }
     let Some((off, len)) = cpio_find(H_ROOTFS, b"bin/berryctl") else {
+        let ov = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
+        ov.stop_all_slots();
+        let _ = ov.uninstall();
         eco_line(console, b"steady: no ctl");
         return;
     };
@@ -4324,6 +4419,10 @@ fn desktop_steady_arm(console: Handle) {
     ) {
         Ok(c) => c,
         Err(()) => {
+            DESKTOP_STEADY_SVC.store(0, Ordering::Relaxed);
+            let ov = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
+            ov.stop_all_slots();
+            let _ = ov.uninstall();
             eco_line(console, b"steady: spawn");
             return;
         }
@@ -4336,6 +4435,40 @@ fn desktop_steady_arm(console: Handle) {
         trap();
     }
     eco_line(console, b"steady: armed");
+}
+
+/// Drain a desktop driver's stdout channel all the way through its EOF frame
+/// before closing the host side.  A bounded wait keeps a malformed child from
+/// pinning supervise forever while preserving every complete final frame.
+fn desktop_drain_stdout_to_eof(out: Handle, console: Handle) -> bool {
+    const DP_EOF_NS: u64 = 60 * 1_000_000_000;
+    let deadline = now().saturating_add(DP_EOF_NS);
+    loop {
+        let mut msg = [0u8; 128];
+        let mut hh = [0 as Handle; 4];
+        let mut nb = msg.len();
+        let mut nh = hh.len();
+        let s = berry_channel_recv(out, msg.as_mut_ptr(), &mut nb, hh.as_mut_ptr(), &mut nh);
+        if s == 0 {
+            for i in 0..nh {
+                let _ = berry_handle_close(hh[i]);
+            }
+            if nb == 0 && nh == 0 {
+                return true;
+            }
+            if nb != 0 {
+                let _ = send_retry(console, msg.as_ptr(), nb);
+            }
+            continue;
+        }
+        if s != BERRY_ERR_AGAIN {
+            return false;
+        }
+        let mut obs = 0u64;
+        if berry_object_wait_one(out, SIGNAL_READABLE, deadline, &mut obs) != 0 {
+            return false;
+        }
+    }
 }
 
 /// 稳态 loop 每圈调用：① 通道可读时消化一帧（复用 desktop_serve_frame——
@@ -4355,10 +4488,15 @@ fn desktop_steady_serve(console: Handle) {
             for i in 0..nh {
                 let _ = berry_handle_close(hh[i]);
             }
-            if nb > 0 {
+            if nb > 0 && nh == 0 {
                 // 探测 recv 已把帧弹出（recv 弹帧即消费）——直接喂分派面；
                 // 再走 serve_frame 收帧循环会等下一帧而丢当前请求。
                 let _ = desktop_serve_req(svcctl::parse_req(&msg[..nb]), q, console);
+            } else if nh != 0 {
+                // Control frames never carry attached handles.  The handles
+                // were closed above and the one-byte ST_BAD reply makes the
+                // rejection observable to the real client.
+                let _ = desktop_serve_req(None, q, console);
             }
         }
     }
@@ -4393,7 +4531,18 @@ fn desktop_steady_serve(console: Handle) {
                 let Ok(_code) = child.reap() else { trap() };
                 unsafe { *core::ptr::addr_of_mut!(DESKTOP_STEADY_CHILD) = None; }
                 let out = DESKTOP_STEADY_OUT.swap(0, Ordering::Relaxed) as Handle;
-                if out != 0 && berry_handle_close(out) != 0 {
+                if out != 0 {
+                    if !desktop_drain_stdout_to_eof(out, console) {
+                        eco_note(console, b"steady: no EOF");
+                    }
+                    if berry_handle_close(out) != 0 {
+                        trap();
+                    }
+                }
+                // The dedicated endpoint is one transaction wide.  Close it
+                // only after the driver's final stdout EOF has been drained.
+                let q = DESKTOP_STEADY_SVC.swap(0, Ordering::Relaxed) as Handle;
+                if q != 0 && berry_handle_close(q) != 0 {
                     trap();
                 }
                 eco_line(console, b"steady: done");
@@ -4790,13 +4939,9 @@ fn desktop_run_sub(console: Handle, action: &[u8], data_off: u64, data_len: u64)
         let mut obs = 0u64;
         if berry_object_wait_one(out_s, SIGNAL_READABLE, now() + DP_EOF_NS, &mut obs) != 0 {
             eco_note(console, b"dp: no EOF");
-            let _ = child.reap();
-            if berry_handle_close(q_a) != 0
-                || berry_handle_close(out_c) != 0
-                || berry_handle_close(out_s) != 0
-            {
-                trap();
-            }
+            let _ = berry_handle_close(q_a);
+            let _ = berry_handle_close(out_c);
+            let _ = berry_handle_close(out_s);
             return false;
         }
     }
@@ -4881,6 +5026,9 @@ fn desktop_rt_start(console: Handle) -> bool {
 
 #[inline(never)]
 fn desktop_rt_test(console: Handle) -> bool {
+    if desktop_control_mode(1) != DesktopControlMode::RtBoot {
+        return false;
+    }
     eco_line(console, b"rt begin");
     let Some((off, len)) = cpio_find(H_ROOTFS, b"bin/berryctl") else { return false };
     let run = |verb: &[u8]| desktop_run_sub(console, verb, off, len);
@@ -4909,6 +5057,9 @@ fn desktop_rt_test(console: Handle) -> bool {
 /// 负例（持引用+运行槽时 uninstall 拒收）、卸载后回纯净基线。回执经
 /// berryctl 单行 stdout（正向）与 stderr（拒面）双双落到串口日志。
 fn desktop_selftest(console: Handle) {
+    if desktop_control_mode(1) != DesktopControlMode::PlugModel {
+        return;
+    }
     if cpio_find(H_ROOTFS, b"etc/desktop-plug").is_none() {
         return;
     }
@@ -4954,6 +5105,11 @@ fn desktop_selftest(console: Handle) {
                 return;
             }
         }
+    }
+    // #346 terminal frame: a fresh berryctl query observes the post-uninstall
+    // DOWN state; do not infer completion from the uninstall ACK.
+    if !desktop_run_sub(console, b"status", data_off, data_len) {
+        eco_note(console, b"dp final status");
     }
 }
 
