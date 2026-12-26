@@ -2709,6 +2709,12 @@ test-host: check-contributor-links
     # smoke-desktop-steady.py --fault 实靴取证——host 契约不冒充客机。
     python3 -B tools/test-desktop-rollback.py --self-test
     python3 -B tools/test-desktop-rollback.py
+    # 切片 4.4：steady endpoint 在线桌面层事务（签名包→stage→4.3
+    # StartTxn→installed+started；卸载逆序停机/有界排空/文件挂载与字体缓存
+    # 清理→显式零残留 receipt）。仅 matching non-production fixture；生产在线
+    # 装卸、活应用迁移、四水位与 GUI 像素保持 NOT_PROVEN。
+    python3 -B tools/smoke-desktop-online.py --self-test
+    python3 -B tools/check-desktop-residue.py --self-test
 
     # 轮 08 BUI 装载换代首片（2026-12-19）：launcher 消费 berry-svcctl
     # parse_bui_clock_override 单源（BUI.HOT 合法纯文本帧覆盖状态栏时钟

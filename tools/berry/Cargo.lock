@@ -225,12 +225,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "berry-lifecycle"
+version = "0.2.1-beta.17"
+
+[[package]]
 name = "berry-manifest"
 version = "0.2.1-beta.17"
 
 [[package]]
+name = "berry-pkgtx"
+version = "0.2.1-beta.17"
+dependencies = [
+ "berry-lifecycle",
+]
+
+[[package]]
 name = "berry-svcctl"
 version = "0.2.1-beta.17"
+dependencies = [
+ "berry-pkgtx",
+]
 
 [[package]]
 name = "berry-tierface"

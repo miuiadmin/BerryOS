@@ -168,6 +168,15 @@ VMware/VirtualBox 仍为 `NOT_PROVEN`。
 
 部分启动失败回滚（切片 4.3，2026-12-26）：`for f in after-inputd before-launcher; do python3 -B tools/smoke-desktop-steady.py --accel tcg --vars "$(just --evaluate AAVMF_VARS)" --fault "$f" --output "out/d4-$f" || exit 1; done`（`berry.desktop-steady.v4`，G-D4-UNDO）。CPIO 临时注入只读一次性选择器 `etc/desktop-fault`（正文恰为故障点名）；svcmgr 只在非生产 steady 专用端点读入，第一次 start 事务在指定段让 wmd / launcher 的 spawn 真实失败（ELF 头前置检）一次即清——同靴重试不再命中。start/stop 由 `svcmgr::desktop_tx::StartTxn` 账本驱动：失败回到事务前的已停止态（实槽归零、模型 installed 保留——不是伪报卸载；uninstall 继续拒收），逆序撤销本代子进程（launcher 先在仍活的 wmd 上 DETACH，terminate/reap/ps_exit，通道源 swap-close；FRAME_SOURCE 与 cache 所有的 FONT_VMO 只借不关——launcher 失败不再关共享字库源），Fresh/Migrated 礼物分治，监督死亡帽零触碰。判序证据 = `eco: steady: tx gen=N stop|fault stage=<tag> mask=0xNN|undo <tag>|rc <name>|undone mask=0xNN|ok mask=0xNN`（仅诊断靴打印，普通稳态靴逐字不变）：历史位序 0x05 / 0x07 的故障实槽、逆序 reap 2 / 3 个本代子进程、armed 后 TERM = 4 + 撤销数、每源一枚 `rc`（重复 = 双关即红）、`installed=1 refs=0 assets=3` 回执、同代数连续的 retry 到 0x0f 且重试代的 `WMSUB ok` + 新 `LAUNCH v=`（before-launcher 故障代 guifbd 的 WMSUB 锁存与回滚竞态，2/3 皆真）、稳定性窗零 died / cap exhausted / tx already dead；`eco: launcher wmdet` 是 launcher 先停后 DETACH 时 wmd 自己的通道死亡对账抢先摘槽（ST_BAD = 已不在表）——每个随后拆 wmd 的代至多一枚、良性，`eco: launcher wm` 挂载失败仍红。诊断靴 bsh 以 `--no-selftest` 直进交互循环、stdin 仍是原 H_BSH_STDIN：宿主经串口发两枚随机挑战，同一个 bsh 在回滚后与重试后各应答恰一行。注入缺席 / 清理缺席 / 提前成功 / 双关 / 重试失败一律红。`test-desktop-rollback.py`（`berry.desktop-rollback.v1`）锁源码契约与回执变异矩阵（`runtime_guest=NOT_PROVEN`——客机证据只认上面的实靴）。普通靴与 `etc/desktop-rt` 不带故障行。仍未证：生产在线装卸、活应用迁移、四个水位归零、GUI 像素/输入。
 
+在线桌面层事务（切片 4.4）：仅 matching non-production steady endpoint 读取 `etc/desktop-online`；`etc/desktop-package` 必须恰为 signed/verified 的 `desktop-env` layer（6 项精确成员），先由 `berry-pkgtx` proof gate，再 stage，复用 4.3 `StartTxn` 逆序启动，回执 `installed=1 mask=0x0f`。卸载先停止新引用、对旧引用做 bounded drain，逆序停四个 CHILD，再移除 layer files/mounts/font-cache；成功必须输出 `DESKTOP-UNINSTALL residue=0`，同靴重新安装可用。active client 直接 `ST_IN_USE` 且状态不变；验签、stage、start 或清理失败恢复 pre-transaction。宿主门：
+
+```sh
+python3 -B tools/smoke-desktop-online.py --self-test
+python3 -B tools/check-desktop-residue.py --self-test
+```
+
+`smoke-desktop-online.py --scenario online-install|online-uninstall` 的 ARM64/TCG 实靴只认上述 steady fixture；`berry.desktop-online.v1` 与 `berry.desktop-residue.v1` 回执固定 `production_online=NOT_CLAIMED`、`runtime_guest=NOT_PROVEN`。生产在线装卸、用户窗口、产品 READY、活应用迁移、四水位、GUI 像素/输入仍留后续证据。
+
 稳态边界证据：`python3 -B tools/test-desktop-steady-boundary.py` 机器钉死「仅 matching sentinel 的专用 endpoint 可达、普通 `supervise()` wait_many 集零 desktop 端点」，并核对真实 berryctl 五步事务、相位与错序。`--self-test` 覆盖哨兵门摘除/wait 位摘除/每圈消费摘除/短路摘除/arm 调用摘除/附带句柄/相位错序等变异全拒；`test-desktop-boundary.py` 的 `reject_claims` 继续拒收未带哨兵限定的稳态宣称。
 
 ### 文档审计三面（docs-audit）

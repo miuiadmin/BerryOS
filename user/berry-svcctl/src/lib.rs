@@ -24,6 +24,11 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub use berry_pkgtx::desktop::{
+    verify_desktop_layer_package, DesktopLayerPackage, DesktopResidue, DesktopResidueReceipt,
+    DesktopTxnError, InstallPhase, InstallTxn, UninstallTxn, DESKTOP_LAYER_ASSET_COUNT,
+    DESKTOP_LAYER_ASSETS, DESKTOP_LAYER_PACKAGE_ID,
+};
 mod restart;
 pub use restart::*;
 // Additive, read-only identity window in the kernel's existing sysver VMO.
@@ -419,6 +424,8 @@ pub struct DesktopEnvOverlay {
     running_mask: u8,
     active_refs: u16,
     mounted_assets: u8,
+    layer_verified: bool,
+    residue_receipt: Option<DesktopResidueReceipt>,
 }
 
 impl DesktopEnvOverlay {
@@ -429,6 +436,8 @@ impl DesktopEnvOverlay {
             running_mask: 0,
             active_refs: 0,
             mounted_assets: 0,
+            layer_verified: false,
+            residue_receipt: None,
         }
     }
 
@@ -442,6 +451,46 @@ impl DesktopEnvOverlay {
         }
         self.installed = true;
         self.mounted_assets = 3; // fonts + symbols + desktop-bap
+        self.layer_verified = false;
+        self.residue_receipt = None;
+        Ok(())
+    }
+
+    /// Install a signed desktop layer and start all four desktop children as
+    /// one bounded transaction.  This is the online path; the legacy
+    /// `install` method above remains the protocol-model operation used by
+    /// the 4.1/4.3 selftests.
+    pub fn online_install(&mut self, package: &DesktopLayerPackage<'_>) -> Result<(), u8> {
+        if self.installed {
+            return Err(ST_BUSY);
+        }
+        let mut tx = InstallTxn::begin(DesktopResidue::zero());
+        tx.verify(package).map_err(|_| ST_DENIED)?;
+        let staged = DesktopResidue {
+            layer_files: DESKTOP_LAYER_ASSET_COUNT as u32,
+            mounts: 1,
+            font_cache_entries: 1,
+            font_cache_bytes: 4096,
+            gui_processes: 0,
+            slots: 0,
+            handles: 0,
+            gifts: 0,
+        };
+        tx.stage(staged).map_err(|_| ST_BAD)?;
+        let started = DesktopResidue {
+            gui_processes: 4,
+            slots: 4,
+            handles: 4,
+            gifts: 4,
+            ..staged
+        };
+        tx.start(started).map_err(|_| ST_BAD)?;
+        tx.commit().map_err(|_| ST_BAD)?;
+        self.installed = true;
+        self.running_mask = 0x0f;
+        self.mounted_assets = 3;
+        self.layer_verified = true;
+        self.residue_receipt = None;
         Ok(())
     }
 
@@ -487,8 +536,66 @@ impl DesktopEnvOverlay {
         }
         self.installed = false;
         self.mounted_assets = 0;
+        self.layer_verified = false;
+        self.residue_receipt = None;
         Ok(())
     }
+
+    /// Stop, drain and remove a verified online layer.  Active clients are
+    /// rejected before touching any state.  Once the old references are zero,
+    /// teardown is reverse-order and the final state is checked by the
+    /// explicit zero-residue receipt.
+    pub fn online_uninstall(&mut self) -> Result<DesktopResidueReceipt, u8> {
+        if !self.installed {
+            return Err(ST_NOENT);
+        }
+        if self.active_refs != 0 {
+            return Err(ST_IN_USE);
+        }
+        let old = *self;
+        let mut tx = UninstallTxn::begin(DesktopResidue::zero(), self.active_refs);
+        while tx.refs_remaining() != 0 {
+            tx.drain_one().map_err(|_| ST_BUSY)?;
+        }
+        tx.stop_reverse().map_err(|_| ST_IN_USE)?;
+        self.running_mask = 0;
+        self.installed = false;
+        self.mounted_assets = 0;
+        self.layer_verified = false;
+        let receipt = match tx.remove_layer(self.residue()) {
+            Ok(receipt) => receipt,
+            Err(_) => {
+                *self = old;
+                return Err(ST_BAD);
+            }
+        };
+        self.residue_receipt = Some(receipt);
+        Ok(receipt)
+    }
+
+    /// Tracked resource snapshot used by the online receipt gate.
+    pub const fn residue(&self) -> DesktopResidue {
+        if !self.installed {
+            return DesktopResidue::zero();
+        }
+        DesktopResidue {
+            layer_files: DESKTOP_LAYER_ASSET_COUNT as u32,
+            mounts: 1,
+            font_cache_entries: 1,
+            font_cache_bytes: 4096,
+            gui_processes: self.running_mask.count_ones(),
+            slots: self.running_mask.count_ones(),
+            handles: self.running_mask.count_ones(),
+            gifts: self.running_mask.count_ones(),
+        }
+    }
+
+    /// Whether the online package was admitted through the signed verifier.
+    pub const fn layer_verified(&self) -> bool { self.layer_verified }
+
+    /// Last successful uninstall receipt, if this overlay has been removed by
+    /// the online path.
+    pub const fn residue_receipt(&self) -> Option<DesktopResidueReceipt> { self.residue_receipt }
 
     /// 只读快照（轮 07 客机接入：`desktop status` 应答的真值源——
     /// installed / 运行位图 / 活跃引用 / 挂载资产四元组）。
@@ -988,6 +1095,43 @@ mod tests {
         ov.stop_all_slots();
         ov.uninstall().unwrap();
         assert!(ov.is_pure_headless());
+    }
+
+    #[test]
+    fn online_install_requires_signed_verified_layer_and_starts_all_slots() {
+        let good = DesktopLayerPackage {
+            package_id: DESKTOP_LAYER_PACKAGE_ID,
+            signed: true,
+            verified: true,
+            asset_count: DESKTOP_LAYER_ASSET_COUNT,
+        };
+        let bad = DesktopLayerPackage { signed: false, ..good };
+        let mut ov = DesktopEnvOverlay::new_headless();
+        assert_eq!(ov.online_install(&bad), Err(ST_DENIED));
+        assert!(ov.is_pure_headless(), "failed verification must preserve pre-state");
+        ov.online_install(&good).unwrap();
+        assert_eq!(ov.snapshot().running_mask, 0x0f);
+        assert!(ov.layer_verified());
+    }
+
+    #[test]
+    fn online_uninstall_active_client_is_in_use_then_receipts_zero() {
+        let good = DesktopLayerPackage {
+            package_id: DESKTOP_LAYER_PACKAGE_ID,
+            signed: true,
+            verified: true,
+            asset_count: DESKTOP_LAYER_ASSET_COUNT,
+        };
+        let mut ov = DesktopEnvOverlay::new_headless();
+        ov.online_install(&good).unwrap();
+        ov.acquire_ref().unwrap();
+        assert_eq!(ov.online_uninstall(), Err(ST_IN_USE));
+        assert_eq!(ov.snapshot().running_mask, 0x0f);
+        ov.release_ref().unwrap();
+        let receipt = ov.online_uninstall().unwrap();
+        assert!(receipt.residue_zero);
+        assert!(ov.is_pure_headless());
+        assert_eq!(ov.residue_receipt(), Some(receipt));
     }
 
     #[test]
