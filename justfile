@@ -2637,6 +2637,8 @@ test-host: check-contributor-links
     # 另由 host-tests.yml 镜像来源记录步直跑（纯只读 <1s）。
     python3 tools/docs-audit.py --self-test
     python3 tools/docs-audit.py --check
+    # 方向 5.1：统一结构化崩溃回执 host-only 适配器与离线验收。
+    python3 -B tools/test-crash-receipt.py --selftest
     # 轮 07 稳态通道阻断证据（2026-12-19）：desktop serve 仅 boot 自检窗可达，
     # 稳态 supervise() wait_many 集零 desktop 端点——4 变异矩阵钉死，防任何
     # steady_state=true 宣称（对拍面 = test-desktop-boundary reject_claims）。
