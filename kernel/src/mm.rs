@@ -346,6 +346,14 @@ pub unsafe fn init(handoff: Option<&'static crate::handoff::BerryHandoff>, boot_
             (top, dtb_top.is_some() || fw_top.is_some())
         }
     };
+    // Non-QEMU x0 DTB is the runtime memory topology source.  Keep the plan
+    // before constructing the buddy so every DRAM bank and no-map hole is
+    // applied before a frame can be released to the allocator.
+    let runtime_plan = if handoff.is_none() {
+        crate::dtb::early_platform_plan(boot_x0, ram_top)
+    } else {
+        None
+    };
     let ram_bytes = ram_top.saturating_sub(RAM_BASE);
     let tier = berry_mm::memory_tier_for_bytes(ram_bytes);
     let policy = berry_mm::mem_policy_for_bytes(ram_bytes, 0);
@@ -368,11 +376,31 @@ pub unsafe fn init(handoff: Option<&'static crate::handoff::BerryHandoff>, boot_
     let (free, order, bmaps, sums) = unsafe { berry_mm::frame::carve_backing(pool_ptr, lay) };
     let mut fa = FrameAllocator::new(RAM_BASE, ram_top, free, order, bmaps, sums);
 
+    if let Some(plan) = runtime_plan.as_ref() {
+        // Start with the entire frame window reserved, then release only the
+        // DT-declared usable bank pieces.  This represents split banks and
+        // inter-bank holes with the existing contiguous buddy backend without
+        // ever handing out an address absent from the runtime DTB.
+        fa.reserve(RAM_BASE, ram_top - RAM_BASE);
+        for region in &plan.usable_banks[..plan.usable_bank_count] {
+            fa.release(region.base as usize, region.size as usize);
+        }
+    }
+
     // 内核自身足迹无条件先保（**两条路同源，第一步**）：__kernel_end 含
     // ELF 外足迹（256KiB 主栈——纯 `. += 0x40000` 保留、不进 PT_LOAD，
     // 固件图看不见 → md0 只认 PT_LOAD 窗，错位段在图里是 Conventional）。
     // 先保内核再走图：图是外围真相，kernel_end 是内核真相，并集才完整。
     fa.reserve(RAM_BASE, kernel_end - RAM_BASE);
+
+    if let Some(plan) = runtime_plan.as_ref() {
+        for hole in &plan.no_map_holes[..plan.no_map_count] {
+            fa.reserve(hole.base as usize, hole.size as usize);
+        }
+        if let Some(ramoops) = plan.ramoops {
+            fa.reserve(ramoops.base as usize, ramoops.size as usize);
+        }
+    }
 
     // DTB 直入路：在第一页可发出之前保留 DTB 本体与 `/chosen` initrd。
     // EFI 路的 x0 是 handoff PA，不是 DTB——只在无交接结构时解析。
