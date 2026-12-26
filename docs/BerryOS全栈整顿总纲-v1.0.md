@@ -13,7 +13,7 @@
 | 方向 | 实况 | 关键证据 |
 |---|---|---|
 | 1 五形态正交 | form 与 tier 正交派生；ARM64 产品计划与 INITRD 戳对账，内核只读转交形态名，`svcmgr` 单次汇总 `READY_DIAG`，启动壳 `sysinfo`、`berryctl ready` 共用快照。必需项未证为 `UNREADY`，非整机 READY 认证 | products/*/product.toml、tools/berry_assemble.py、justfile `image-product`、tools/smoke-product-ready.py |
-| 2 六维能力 | 有码但未贯通：电源频率帽已跨侧接通；CPU×GPU 两侧独立计算无实测画像交换；调度/内存偏内核、屏幕/特效偏用户态；tier 阈值占位 | tierface、kernel/src/syscall.rs、user/bins/berry-power、berry-gfx/caps.rs |
+| 2 六维能力 | collector 与 TierReceipt 已接通：`gui-wmd`/`guifbd`/`gui-inputd` 经 `berry-policy` 只读回执投影，S0/G0 时收敛至 E0 并 park，svcmgr 无屏不预载 GUI 子进程。E0–E4 阈值、refresh/FPS/freeze 已消费；CPU×GPU 真机画像、完整 EffectivePolicies 热更新与 berry-gfx 后端诚实 G1 仍是后续项 | tierface、kernel/src/syscall.rs、user/berry-policy、user/bins/berry-power、user/bins/gui-wmd、user/bins/guifbd、user/bins/svcmgr、drivers/bins/gui-inputd |
 | 3 骁龙真机与 Vendor HAL | R11s 保持 L1_ASSEMBLABLE，未交付厂商桥；`tools/check-vendor-bridge.py` 静态核桥清单、发行锁绑定与离线依赖图，`runtime_cage=NOT_PROVEN`；`tools/check-source-topology.py` 校验四层仓库身份、目录例外、平台区间与可选发行锁，指定镜像才核本地提交。无镜像 `NOT_RUN`；`source_independence=NOT_PROVEN`，静态检查不代替独立来源或真机取证 | tools/README.md、tools/release_lock.py、soc/qcom-sdm660、tools/boards/qcom-sdm660-r11s.toml、boards/*/RECOVERY.md |
 | 4 无头 Shell + 可插拔桌面 | 无头 bsh 成熟（x86 换窗执行已合入 #195）；DesktopEnvOverlay 已接客机哨兵自检。plug 为 gui=false 协议模型（assets=3 仅模型）；steady 仅非生产 matching sentinel 的专用端点，限四 CHILD、FRAME_SOURCE 与无 GUI client，包体安装/用户窗口/产品 READY 不在本片证据内 | user/bins/bsh、user/berry-svcctl/src/lib.rs:270、user/bins/svcmgr/src/desktop_control.rs |
 | 5 AI 测试调试 | host 侧语义五命令闭环（tree/snapshot/stable/tap/fixture）+ 统一 `berry.crash-receipt.v1` 离线回执；客机语义采集仅 GUI8 哨兵；断点只有解码件无 kgdb-stub，crash receipt 不改客机 | tools/berry/src/semantic_*.rs、tools/berry/src/crash_receipt.rs、trapface/src/debug.rs |

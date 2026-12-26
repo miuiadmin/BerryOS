@@ -645,6 +645,18 @@ impl WmTable {
         self.wins[i].layer == gp::WM_LAYER_APP && !self.wins[i].desk
     }
 
+    /// Whether a submitted surface belongs to a non-focused application.
+    /// Used by the receipt's strict-background-freeze policy before a frame
+    /// enters the present relay.
+    pub fn surface_is_background(&self, surface_id: u32) -> bool {
+        let Ok(wid) = u16::try_from(surface_id) else { return false };
+        self.wins[..self.count]
+            .iter()
+            .enumerate()
+            .find(|(_, w)| w.id == wid)
+            .is_some_and(|(i, w)| self.is_app_win(i) && self.focus != Some(w.id))
+    }
+
     /// 受管的会话应用窗：应用窗 ∧ 属主是 apps 表在册的通道（挂接过的应用
     /// 会话）。单可见执法只动这一类——wm_srv 直达窗（boot 自验件、未挂接
     /// 的旧式客户端）永不被系统收起，防「角色未标注的桌面窗被新应用窗
@@ -1919,6 +1931,17 @@ mod tests {
         (0..s.count as usize)
             .find(|&i| s.entries[i].flags & gp::WM_WIN_F_FOCUSED != 0)
             .map(|i| s.entries[i].id)
+    }
+
+    #[test]
+    fn strict_freeze_identifies_background_app_surface() {
+        let (mut t, mut p) = mk();
+        attach(&mut t, &mut p, 55);
+        attach(&mut t, &mut p, 66);
+        let (a, _) = create_via_app(&mut t, &mut p, 55, gp::WM_LAYER_APP);
+        let (b, _) = create_via_app(&mut t, &mut p, 66, gp::WM_LAYER_APP);
+        assert!(t.surface_is_background(a as u32));
+        assert!(!t.surface_is_background(b as u32));
     }
 
     // —— 僵尸窗销毁（死亡对账）——
