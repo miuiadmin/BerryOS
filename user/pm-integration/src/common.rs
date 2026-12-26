@@ -8,8 +8,9 @@ use berry_thermal::{Engine, SensorInput, Tick, ThermalTrip, THERMAL_KIND_REAL};
 /// lib/charge 测试面同款样本；场景 C 的 pct 兼容桥换算基）。
 pub const CAP_UAH: u32 = 4_800_000;
 
-/// 三档梯表（fair 60/55、serious 70/65、critical 80/75，°C→毫摄氏）——
-/// berry-thermal lib 测试面 `ladder3` 同款（穿 trip/迟滞/四档发布共用表）。
+/// 三档 bounded wire 梯表（Light 60/55、Moderate 70/65、Severe 80/75，°C→毫摄氏）——
+/// berry-thermal lib 测试面 `ladder3` 同款（穿 trip/迟滞共用表；六级值域映射
+/// 另由 tierface/双环测试钉板）。
 pub fn ladder3() -> [ThermalTrip; 3] {
     [
         ThermalTrip { level: 1, threshold_mc: 60_000, clr_mc: 55_000 },

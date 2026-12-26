@@ -22,8 +22,8 @@
 //! **推断标注**（策略数值面 = 不承诺面，表项可调，ADR #68 ⑥ 口径）：
 //! - weight 步长 16 = 包络 ±64 的四分之一（首刀保守档）；
 //! - 高/低档阈 896/128 = util 满格 1024 的 7/8 与 1/8（对称分数档）；
-//! - thermal_level ≥ 1（fair/serious/critical 四档词汇——berry-thermal
-//!   lib.rs「0 nominal/1 fair/2 serious/3 critical」）→ Efficiency；0
+//! - thermal_level ≥ 1（ThermalLevelV2 六档词汇——berry-tierface
+//!   `0..=5`）→ Efficiency；0
 //!   （nominal）→ 无意见不覆盖——二值词汇（Efficiency/Perf）无 balance
 //!   档，内核默认 Efficiency（省电身份支柱，iprofile 注）已在位，武断
 //!   Perf 不如沉默；fair 起偏效率对齐 berry-thermal 频率帽阶梯（fair 档
@@ -141,12 +141,11 @@ mod tests {
     fn epp_flags_thermal_bands() {
         assert_eq!(epp_flags(None), 0, "无热帧（无 sim 热帧）无意见");
         assert_eq!(epp_flags(Some(0)), 0, "nominal 不覆盖（balance 的二值诚实形）");
-        // 四档词汇（berry-thermal lib.rs：0 nominal/1 fair/2 serious/
-        // 3 critical）——fair 起效率优先。
-        for l in 1..=3u8 {
+        // 六档词汇（ThermalLevelV2：0..=5）——Light 起效率优先。
+        for l in 1..=5u8 {
             assert_eq!(epp_flags(Some(l)), EPP_HAS, "档 {l} → Efficiency");
         }
-        // 野值（> THERMAL_LEVEL_MAX=3 防御）——热向单调同 Efficiency。
+        // 野值（超六档防御）——热向单调同 Efficiency。
         assert_eq!(epp_flags(Some(255)), EPP_HAS);
         // 位自律：产面 flags 只用 polface 两位（bit2.. 未定义位恒 0）。
         assert_eq!(EPP_HAS & !(EPP_HAS | EPP_VAL), 0);

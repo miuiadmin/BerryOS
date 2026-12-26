@@ -1,14 +1,15 @@
-//! devmgr —— 用户态设备管理服务 v1（波 2 核心交付：枚举 + 匹配 + 报告）。
+//! devmgr —— 用户态设备管理服务 v2（运行时 DTB/virtio 枚举 + 资源观察计划）。
 //!
-//! 驱动子系统研究报告 §4.2 交付 1.1（devmgr 最小面）的 v1 先行版：跳过
-//! DTB 枚举（v2），先落 MMIO 槽枚举 + 驱动匹配 + 服务状态报告链。逻辑核
-//! 在 lib（host `cargo test --lib` 可测），本文件只做 guest 接线：
+//! 驱动子系统研究报告 §4.2 交付 1.1/2：主逻辑在 lib（host
+//! `cargo test --lib` 可测），本文件只做 guest 接线。真实板的唯一拓扑输入是
+//! bootstrap gift 交付的只读 DTB VMO；只有显式 `qemu-virt` 板才走编译期
+//! virtio-mmio 几何回退。
 //!
-//! - **枚举**：扫 32 槽 virtio-mmio 窗（[`berry_exec::VIRTIO_MMIO_VA`] 单源）
-//!   读 MagicValue(0x74726976)/DeviceID——发现所有在席 virtio 设备。窗契约
-//!   = vprobe 同款：拉起者经 `SpawnSpec::mmio_vmo` 授窗（boot 手铸 → v2
-//!   devmgr 铸造），**本进程不自造物理窗**（EL0 铁律）；无窗拉起 = 读窗
-//!   D-abort 只死自己。
+//! - **枚举**：qcom/SDM660 读 DTB `compatible`/`reg`/`interrupts`/`iommus`，
+//!   MMIO 重叠或坏 DTB 硬拒；qemu-virt 才扫 32 槽 virtio-mmio 窗。
+//! - **资源计划**：`DtbInventory → ResourcePlan` 只生成 MMIO/IRQ/SMMU/
+//!   BridgeCage/slot 与缺席政策的确定性观察表；Interrupt/SMMU 原语未落前，
+//!   grants 明确保持 `OBSERVATION_ONLY`，不声称 Stage 5/L4。
 //! - **服务状态**：查 svcmgr 拉起账本（berry-psproto PS_LIST 严格串行
 //!   RPC，ps bin 同拓扑）——通道契约 = ps 同款：env 块 gift[2]
 //!   （[`gift2_h`]）交付 svcmgr 预建端点。v1 无 `/svc` 命名空间（v2
@@ -31,7 +32,10 @@ use berry_sys::{
     SIGNAL_READABLE, SIGNAL_WRITABLE,
 };
 
-use devmgr::{render, BadMagic, DeviceInventory, LedgerRow, SlotReader, SlotRegs, SvcLedger};
+use devmgr::{
+    render, render_resource_plan, BoardKind, BoardScanError, DeviceInventory, LedgerRow, SlotReader,
+    SlotRegs, SvcLedger,
+};
 
 // 链接种子（stdhello/ps 同款）：rlib/LTO 按需保留——无引用则 berry-libc
 // 的 crt0（含 `_start`）不进链接；`#[used]` 防死码消除。
@@ -154,20 +158,40 @@ fn query_ledger() -> Option<SvcLedger> {
     Some(SvcLedger::from_rows(rows))
 }
 
+#[cfg(feature = "qcom-sdm660")]
+const BUILD_BOARD: BoardKind = BoardKind::QcomSdm660;
+#[cfg(not(feature = "qcom-sdm660"))]
+const BUILD_BOARD: BoardKind = BoardKind::QemuVirt;
+
 fn main() {
-    // ① 枚举（窗几何错 = 诊断 + exit 1；单槽异常进报告 WARN 不在这里拦）。
-    let inv: DeviceInventory = match devmgr::enumerate(&mut MmioSlots::new()) {
-        Ok(inv) => inv,
-        Err(BadMagic { slot, magic }) => {
+    // ① 仅显式 qemu-virt 走 virtio 回退；qcom-sdm660 构建必须由下一步
+    // bootstrap wiring 注入 BootstrapGiftDtbSource，lib 层缺 DTB 直接拒绝。
+    let board = BUILD_BOARD;
+    let mut slots = MmioSlots::new();
+    let (board_inventory, plan) = match devmgr::enumerate_and_plan(
+        board,
+        None,
+        Some(&mut slots),
+        berry_exec::VIRTIO_MMIO_VA as u64,
+        berry_exec::VIRTIO_MMIO_STRIDE as u64,
+    ) {
+        Ok(v) => v,
+        Err(BoardScanError::Virtio(devmgr::BadMagic { slot, magic })) => {
             eprintln!("devmgr: slot {} bad magic={:#x} (window geometry broken?)", slot, magic);
             exit(1);
         }
+        Err(err) => {
+            eprintln!("devmgr: enumeration rejected: {:?}", err);
+            exit(1);
+        }
     };
+    let inv: DeviceInventory = board_inventory.virtio.unwrap_or_default();
     // ② 服务状态（psproto 账本查询；无通道/失败 = unknown 降级）。
     let ledger = query_ledger();
-    // ③ 报告（清单头行 + WARN 行——lib 单源渲染，host 测试盖同面）。
+    // ③ 报告（旧 virtio 任务书 + 新资源观察计划，均由 lib 单源渲染）。
     let mut out = String::new();
     render(&mut out, &inv, ledger.as_ref());
+    out.push_str(&render_resource_plan(&plan));
     print!("{}", out);
     exit(0);
 }
