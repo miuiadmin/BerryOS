@@ -653,11 +653,11 @@ def main() -> int:
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args()
-    if not (args.check or args.selftest) or (args.check and args.selftest):
-        parser.error("choose exactly one of --check/--selftest")
+    if not (args.check or args.selftest):
+        parser.error("choose --check or --selftest")
     if args.selftest:
         self_test()
-    else:
+    if args.check:
         print(check(load_ledger()))
     return 0
 

@@ -114,21 +114,25 @@
 
 ### 实施记录：方向 7/8 台账与退役词治理（host-only）
 
-- **L4 门面零台账修复**：berry-sdk（应用真依赖面——mkapp 脚手架与 SDK
-  白名单所指）此前不在任何 API 台账（sdk_api.toml 171 项全为
-  berry_ui::sdk::*）。新增 `tools/sdk_facade_ledger.py`：`berry_sdk::*`
-  30 项（app 2/gui 12/metrics 4/storage 3/window 9）与 lib.rs 根级再导出
-  双向 100% 对账；与 berry-ui 面共用账本、各按各的词表/属主执法（owner
-  berry-sdk、全部 experimental、spec 钉 user/berry-sdk/README.md）。
+- **L4 门面与生命周期台账**：berry-sdk（应用真依赖面——mkapp 脚手架与 SDK
+  白名单所指）与 berry-ui 面共用 `tools/sdk_api.toml`，各按各的词表/属主执法。
+  `tools/sdk_facade_ledger.py` 对 `berry_sdk::*` 根级再导出双向对账，并以
+  `target_env = "musl"` 为门控显式盘点现有 `berry_sdk::lifecycle::*` 五口、
+  `Lc*` 返回域/回调类型与状态容量/事件常量；所有 L4 条目保持 experimental，
+  spec 钉 `user/berry-sdk/README.md`。lifecycle wildcard 不摊平成根级符号，
+  `app_entry!` 只归 `tools/sdk_modules.toml` 的 macro compartment，不重复入
+  root-item；主机目标不伪造 lifecycle syscalls，缺 gift/state VMO 时按库层
+  `Absent`/`Fresh`/`0` 零义务语义记录。
 - **同步工具非破坏性与 kind 合同**：`sdk_ledger.py --sync` 只重对齐
-  `berry_ui::sdk::*` 门面，保留全部 30 个 `berry_sdk::*` L4 条目；随后串行
+  `berry_ui::sdk::*` 门面，保留全部 44 个 `berry_sdk::*` L4 条目（含 14 个
+  musl lifecycle 条目）；随后串行
   `--check`、`sdk_facade_ledger.py --check`、`api1_manifest.py --check`。
   UI 与 L4 条目均和源声明 kind 对拍，struct/enum/trait/fn/const 漂移拒绝，
   不能通过更新账本绕过；宿主自检分别覆盖 L4 retention、UI kind drift 与 L4
   kind drift。全程不升 stable、不改 API 行为。
 - **Wire 元数据同源门**：`tools/wire_api.toml` 的 `[meta].protos` 与 `wire_ledger.py` 的 `PROTO_SOURCES` 现在按顺序、集合严格相等，`berry-semproto` 明确登记为 `user/berry-guiproto/src/tree_query.rs` 的逻辑协议源（不新增 Cargo crate）。`wire_ledger --selftest` 新增缺失/空/重复/额外/错类型/乱序等 metadata 负例，当前 13 腿全绿；不改变 84 个 op 或稳定性档，不把台账一致扩大为运行期协议行为证明。
 - **api1 稳定性分布机检化**：api1-manifest.json summary 增
-  stable/experimental/frozen/deprecated 四计数（现 106/95/0/0=201 项），
+  stable/experimental/frozen/deprecated 四计数（现 106/109/0/0=215 项，含 musl lifecycle 门面 14 项；module 9 / macro 1 另舱计），
   「冻结面为空」从 grep 事实变成对账输出；selftest 第 7 腿钉分布重算。
 - **SDK public module inventory 第三面**：`tools/sdk_modules.toml` 与 `tools/sdk_modules_ledger.py` 独立盘点 `berry-sdk` 源码的 9 个公开模块节点（含 `gui::session`）及宏。ledger 不 hardcode 文件清单：从 `lib.rs` 沿 `mod` 声明图遍历，先剥除 `//`、`/* */` 注释并屏蔽字符串（保留行号），从真实 `pub mod`、inline `pub use` body、紧邻 `cfg`、`#[path]` 外部目标（`name.rs`/`name/mod.rs` 二选一，缺失/歧义/循环/越界即红）和 `#[macro_export] macro_rules!` 推导 source inventory，计算嵌套 effective cfg，再与台账的 `public_path/kind/source/cfg/wiring` 顺序逐字对拍。可见性只约束模块行：私有/`pub(crate)` 模块不产生公开路径，但其可达源里的导出宏仍按根级宏入账（#325 复审复现的私有外置宏漏检自此关闭）；未被声明引用的文件不参与清单。source extra/missing、可见性、cfg/path/wiring/comment/macro drift、`cfg_attr` 修饰的模块或宏、外部文件缺失和 spec README 缺失均拒绝。`--selftest` 真实运行 37 个内存 fixture mutation（含私有/受限/嵌套/原始标识符模块导出宏、缺失/歧义/循环/越界目标、`cfg_attr` 导出，及原有 ledger/source 变异与不误报正例）。该面不写入 `sdk_api.toml`、不调用 `sdk_ledger --sync`、不重复根级 `berry_sdk::*` 符号台账；仅证明源码 public-module 清单一致，不证明目标 cfg 编译可达或运行时行为。
 - **SDK 送帧与归还**（方向 7/10）：guifbd 和 vgpud 共用跳零令牌；SDK 只接受一次非零确认，回调和归还前先验相位。发送失败收回本地别名；发送后结果未知时禁止覆盖或再次提交。开窗和运行中共用 F8 `RETURN-ALL`：0..=2、随行数恰等、异常也逐柄关收；不把 buffer 编号当属主认证。宿主 Rust 测试执行生产解码与相位逻辑，`tools/test-sdk-present-release.py`（`berry.sdk-present-release.v1`）另检 musl 接线。仅此两种证据，不覆盖旧应用直连、客机故障注入或硬件。

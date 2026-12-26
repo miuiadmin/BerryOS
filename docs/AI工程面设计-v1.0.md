@@ -44,7 +44,7 @@ AI 与 BerryOS 的关系是一扇门的两面——用电脑的 AI（运行时�
 AI 最怕的是过时文档——我们的答案是**文档即生成物**：
 
 - **ABI 单源**：`tools/abi.toml` → `gen_abi.py` 三面生成 + `--check` 机器守卫（改 ABI 忘再生成 = FAIL）——编号 / 位 / 码 / 宽度永远与内核同源，AI（和人）不可能读到过时 syscall 表。
-- **符号面**：berry-sys raw 绑定 + berry-libc shim（d-0 审计 189 符号全在册）——见 §4 砖①（要补的是三态可见性）。
+- **符号面**：berry-sys raw 绑定 + berry-libc shim 的[三态靶表](berry-libc-surface.json)按目标生成，见 §4.1–§4.2。d-0 的 189 是当时 std rlib 的强未定义上界，不是现行表的行数。
 - **协议 crate 家族**：loader / fsproto / blkproto / netproto / virtio / fatfs「解析器即产品」（零分配零 unsafe + host 测试全盖）——AI 消费即得测试面，这是「SDK 不只是头文件」的现役形态。
 - **manifest 模板**（#44 TOML）= 工程第 0 块砖：申请什么能力、提供什么服务，声明式可机读。
 
@@ -80,12 +80,25 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 
 | 砖 | 现状 | 欠件 |
 |---|---|---|
-| ① 靶面覆盖表 | **缺——本文最大增量**。berry-libc 符号面（189 符号审计）+ ABI 单源合并成机器可读**三态表**：真实现 / 桩 / 缺失，附已知雷注记 | 生成脚本 + `--check` 机器守卫（`mkfat --check-fixture` 同款纪律：改 shim 忘重产 = FAIL）。poll 桩曾致 std 静默 abort（d-1c 实踩）——桩与真实现的边界对 AI（和人）不可见，就是没有这张表的代价 |
+| ① 靶面覆盖表 | [生成表](berry-libc-surface.json)与 `--check` 已接 `just test-host`，按符号和目标区分真实现 / 桩 / 缺失 | 链接成立不等于语义完整。如 `poll` 有 socket 快照路径，但忽略 timeout；调用方仍须验收阻塞行为 |
 | ② 构建 + 运行回路 | 已有：`just build-user` → rootfs.cpio → smoke 四跑 | cargo generate 移植模板（优化议程 2.1）= hexyl 知识沉淀：musl target + shim + CRT0_SEED + 栈页参数化 + 基准对拍验收 |
 | ③ 崩溃报告 AI 可读 | 雏形：dump 寄存器 / EC / FAR / SP | 结构化格式 + 映射布局快照（优化议程 2.2 杀手锏）——「报错直接喂 AI 可定位」 |
 | ④ syscall 踪迹 | 无留存实物——A-2 排障一次性 sys-tag 仪表（三轮定位，代码未入库） | 常驻面化（strace 等价物）——随可观测性 v2 trace 服务（`可观测性设计-v1.3.md` 已排期，见 §2.3） |
 
 流水线：上游 repo → 覆盖表查缺口（缺什么桩一目了然）→ 交叉编译 → QEMU 跑 → 读标记 / dump / 踪迹 → AI 改（补 shim / 调栈页 / 加桩）→ 迭代到绿 → 入 rootfs / 打 .bap。**上游逐字未动**（hexyl 纪律）——适配全在 shim 与配置侧。
+
+### 4.1 链接与移植靶表
+
+[生成器](../tools/libc_surface.py)汇合 berry-libc 的 C 导出、汇编入口、公开 Rust 函数、[桩宏](../user/berry-libc/src/stubs.rs)、[ABI 号表](../tools/abi.toml)和 [berry-sys 包装](../user/berry-sys/src/lib.rs)。`berry.libc-surface.v1` 以 `(symbol, target)` 为键；`aarch64` 和 `x86_64` 分列，后者按相应 `x86-guest-*` 特性开启时的源码路径判定。Rust 项使用限定路径，不等于裸 C 符号。例如 ARM 的 `berry_sys::berry_clock_read` 有实现，当前同名 C 入口缺 `#[no_mangle]`。
+
+- `real` 只表示导出有实现路径，不保证服务在场、功能完备或符合全部 POSIX 语义。`stub_errno` 标出错误名与返回约定（置 errno、直接返码或负状态），`stub_success` 标出空操作或固定结果（含不置 errno 的 NULL）。`source` 是相对路径，`file_line` 从 1 起，宏取实参所在行。
+- `missing` 表示缺少对应的裸符号或目标 ELF 有强未解析引用；ABI 在册不等于存在同名包装。表外名称未盘点。`return_width` 按位记声明宽度（数据项为存储宽度），无返回值和永不返回分记 `void` / `noreturn`，无签名或 Rust 聚合布局未判定记 `null`。`test_refs` 指向宿主表契约测试，不是客机执行证明。
+
+### 4.2 再生成与目标证据
+
+仓库根运行 `python3 -B tools/libc_surface.py --write`，复核差异后随源提交；`--check` 重算并逐字节对拍，符号重复、状态、数量、架构或行号漂移均失败。成功只输出一行 JSON，`rows` 是本次实际行数。`--selftest` 运行[隔离变异测试](../tools/test-libc-surface.py)。
+
+工具只读已有的 `user/cargo-target`、`cargo-target`（另含 `cargo-target/x86-headless`）下 `<架构>-unknown-linux-musl/release/{stdhello,bsh}`，核 ELF 机器号后复用 [shim_audit](../tools/shim_audit.py) 的 `nm` 分类。无件或已剥符号且无可用证据时 `targets` 对应项为 `unknown`；有符号时记入 `measured` 及逐件结果。程序未引用的导出可能被 LTO 裁掉，不据此判缺；弱引用单列，强未解析优先于源桩，`nm` 出错直接失败。带符号的现场与净树证据不同，重产和复核应使用同一组输入；入库基线取净树。此表不是 POSIX 完整性证明。
 
 ## 5. 红线：与既有决策的对齐
 
@@ -99,7 +112,7 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 | 时点 | 内容 | 验收 |
 |---|---|---|
 | v1（历史基线） | SDK 与确定性考场资产盘点；一次性踪迹仪表未留存 | 当前语义夹具与可机验入口见 §6.1 |
-| v2 | 底座件五件：devmgr 未认领池导出面（随 `DEVMGR ok`）、靶面覆盖表 + `--check`（随 2.4『POSIX 库收口』窗口）、dump 结构化（议程 2.2）、移植模板（议程 2.1）、syscall 踪迹常驻面化（随可观测性 v2 trace 服务） | dump 结构化挂议程 2.2、移植模板挂议程 2.1 原行验收；导出面随 `DEVMGR ok` 顺带产出、靶面覆盖表 + `--check` 随 2.4 收口窗口新增（守卫挂 just test-host，非 smoke 标记）；踪迹挂可观测性 v2；**本文不新立 smoke 标记** |
+| v2 | 底座件五件：devmgr 未认领池导出面（随 `DEVMGR ok`）、靶面覆盖表 + `--check`（已落地，见 §4）、dump 结构化（议程 2.2）、移植模板（议程 2.1）、syscall 踪迹常驻面化（随可观测性 v2 trace 服务） | dump 结构化挂议程 2.2、移植模板挂议程 2.1 原行验收；导出面随 `DEVMGR ok` 顺带产出，靶表守卫挂 `just test-host`；踪迹挂可观测性 v2；**本文不新立 smoke 标记** |
 | v3+ | 工位应用本体（驱动工坊 / 移植工位）——**实验轨道，不进承诺**（落形前置另含最小 TCP/IP 栈或宿主中转 / 本地模型形态，见 §3 出网对账） | kill criteria：确定性考场反复不过且无人进料补强 → 工位永久停「辅助位」（人可用 AI，验收照旧），不立项系统集成 |
 
 ### 6.1 可组合的 AI 测试流程

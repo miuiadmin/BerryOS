@@ -860,6 +860,9 @@ test-host: check-contributor-links
     python3 -B tools/check-version-sources.py
     python3 -B tools/test-x86-static-gate.py --self-test
     python3 -B tools/test-x86-static-gate.py
+    # 方向 9.1：APP_SPAWN 与 boot batch 共用 admission-path 静态顺序门。
+    python3 -B tools/test-admission-path.py --self-test
+    python3 -B tools/test-admission-path.py
     # Host-only input decoder tests: do not link the bare-metal HAL on the host.
     mkdir -p target-cargo
     rustc --edition 2021 --test kernel/host/hid_test.rs -o target-cargo/hid_test
@@ -2347,6 +2350,9 @@ test-host: check-contributor-links
     # 小写 t/N 调试段不计定义 + 定义覆盖净面 + elf 两段形收/三段不收 +
     # 全链合成归档向量手算对拍 + exit-code 契约——19 面。
     python3 tools/shim_audit.py --selftest
+    # 两架构移植靶表：生成物逐字节比对 + 隔离变异矩阵（含 ELF/nm 失败路径）。
+    python3 -B tools/libc_surface.py --check
+    python3 -B tools/libc_surface.py --selftest
     # W1-Q4 六续（a-3 U4 纪律同款）：gen_abi 门禁自检——ABI 单源生成器
     # （abi.toml → 五面产物）此前只有 --check 漂移守卫（两侧同源时生成器
     # 逻辑改坏仍绿）：求值器四语法族+注入拒面/C 宏映射（非规范拼写归一
