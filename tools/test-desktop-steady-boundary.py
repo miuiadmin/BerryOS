@@ -10,11 +10,29 @@ DESKTOP_STEADY_SVC（哨兵门内才非 0）短路——常态（无哨兵）零
 """
 from pathlib import Path
 import json
+import runpy
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = ROOT / 'user/bins/svcmgr/src/main.rs'
 BOUNDARY = ROOT / 'tools/test-desktop-boundary.py'
+BERRYCTL = ROOT / 'user/bins/berryctl/src/main.rs'
+STEADY_SMOKE = ROOT / 'tools/smoke-desktop-steady.py'
+STEADY_VERIFY = runpy.run_path(str(STEADY_SMOKE))['verify']
+
+UP = b'desktop: status installed=1 mask=0x0f refs=0 assets=3'
+DOWN = b'desktop: status installed=1 mask=0x00 refs=0 assets=3'
+TERM = b"TERM: killed 'user_child'"
+
+
+def steady_sample():
+    return (b'LAUNCH v=1\neco: steady: armed\n'
+            + b'eco: steady: status mask=0x0f\n' + UP + b'\n'
+            + b'desktop: stop ok\n' + (TERM + b'\n') * 4 + DOWN + b'\n'
+            + b'eco: steady: status mask=0x00\n'
+            + b'eco: rt accepted\ndesktop: start accepted\n'
+            + b'eco: steady: status mask=0x0f\n' + UP + b'\n'
+            + b'berryctl: desktop-steady done\neco: steady: done\n')
 
 
 def check(main_text=None, boundary_text=None):
@@ -48,8 +66,16 @@ def check(main_text=None, boundary_text=None):
     post_end = text.index('\nfn ', post_start + 10)
     post = text[post_start:post_end]
     assert 'desktop_steady_arm(console)' in post, 'arm call drifted out of post_boot_checks'
-    # 客户端面：berryctl desktop-steady 驱动形态在位（收敛等待 + 四轮）。
-    assert 'fn desktop_steady_cmd()' in text or True  # berryctl 单独 crate——跳过
+    # 客户端面：真实 berryctl desktop-steady 驱动形态在位（无固定睡眠，
+    # 五帧 status→stop→status→start→status）。
+    client = BERRYCTL.read_text(encoding='utf-8')
+    client_start = client.index('fn desktop_steady_cmd()')
+    client_end = client.index('\nfn ', client_start + 10)
+    client_body = client[client_start:client_end]
+    assert '["status", "stop", "status", "start", "status"]' in client_body
+    assert 'desktop_cmd(action)' in client_body or 'desktop_cmd(action, false)' in client_body
+    assert 'berry_thread_sleep' not in client_body
+    assert 'eco: steady: handshake' in client_body
     # 对拍面在位：boundary 的 reject_claims 体内必须含 steady_state 拒收模式
     # （相位窗纪律：steady_state=true 宣称仍拒，除非配哨兵限定词）。
     reject_start = boundary.index('def reject_claims')
@@ -74,7 +100,7 @@ def check(main_text=None, boundary_text=None):
     assert 'svcctl_reload_serve_req(svcctl::parse_req(' in rconsume, 'reload frame must feed req dispatcher directly'
     rpost = text[post_start:post_end]
     assert 'svcctl_reload_arm(console)' in rpost, 'reload arm call drifted out of post_boot_checks'
-    return {'schema': 'berry.desktop-steady-boundary.v3', 'steady_state': True,
+    return {'schema': 'berry.desktop-steady-boundary.v4', 'steady_state': True,
             'serve_surface': 'sentinel_gated_steady_loop',
             'wait_many_desktop_endpoint': 'sentinel_gated',
             'svcctl_reload_endpoint': 'sentinel_gated',
@@ -130,8 +156,25 @@ def self_test():
         except (AssertionError, ValueError):
             continue
         raise SystemExit(f'self-test: mutation {name} was not rejected')
+    # Real-client phase and wrong-order mutations must fail the smoke verifier.
+    good = steady_sample()
+    mutations = {
+        'phase-before-launch': good.replace(b'LAUNCH v=1\n', b'', 1),
+        'down-after-start': good.replace(DOWN + b'\n', UP + b'\n', 1),
+        'down-marker-missing': good.replace(
+            b'eco: steady: status mask=0x00\n',
+            b'eco: steady: status mask=0x0f\n', 1),
+        'armed-before-launch': good.replace(
+            b'LAUNCH v=1\neco: steady: armed\n', b'eco: steady: armed\nLAUNCH v=1\n', 1),
+    }
+    for name, data in mutations.items():
+        try:
+            STEADY_VERIFY(data, Path('synthetic-steady.log'))
+        except (AssertionError, ValueError):
+            continue
+        raise SystemExit(f'self-test: phase/order mutation {name} was not rejected')
     check()  # 基线必须绿
-    print(f'steady-boundary self-test: {len(legs)} mutations rejected, baseline green')
+    print(f'steady-boundary self-test: {len(legs) + len(mutations)} mutations rejected, baseline green')
 
 
 if __name__ == '__main__':

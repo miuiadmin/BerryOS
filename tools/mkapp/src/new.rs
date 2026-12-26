@@ -16,6 +16,11 @@ pub const SCAFFOLD_MANIFEST: &str = include_str!("scaffold_manifest.toml.tpl");
 pub const SCAFFOLD_MAIN: &str = include_str!("scaffold_main.rs.tpl");
 pub const SCAFFOLD_CARGO: &str = include_str!("scaffold_cargo.toml.tpl");
 pub const SCAFFOLD_README: &str = include_str!("scaffold_readme.md.tpl");
+pub const SCAFFOLD_GUI_MANIFEST: &str = include_str!("scaffold_gui_manifest.toml.tpl");
+pub const SCAFFOLD_GUI_MAIN: &str = include_str!("scaffold_gui_main.rs.tpl");
+pub const SCAFFOLD_GUI_CARGO: &str = include_str!("scaffold_gui_cargo.toml.tpl");
+pub const SCAFFOLD_GUI_README: &str = include_str!("scaffold_gui_readme.md.tpl");
+pub const SCAFFOLD_GUI_VIEWS: &str = include_str!("scaffold_gui_main.bui.tpl");
 
 /// 脚手架产物摘要（`--json --new` result 舱 = Python `do_new` 返回 dict
 /// 镜像：dir/id/files——files = `sorted()` 形）。
@@ -127,7 +132,7 @@ fn check_id(app_id: &str) -> Result<(), Reject> {
 
 /// `--new` 本体（Python `do_new` 镜像）：人读行走 `NewSummary::line`（CLI
 /// 层打），本面返回摘要供信封/人读双消费。
-pub fn do_new(app_dir: &str, app_id: &str) -> Result<NewSummary, Reject> {
+pub fn do_new(app_dir: &str, app_id: &str, gui: bool) -> Result<NewSummary, Reject> {
     // basename(normpath(dir))——Path::file_name 同归一（尾斜杠折掉）
     let slug = Path::new(app_dir)
         .file_name()
@@ -203,14 +208,27 @@ pub fn do_new(app_dir: &str, app_id: &str) -> Result<NewSummary, Reject> {
             Some("\"换新目录或先清空\"".to_string()),
         ));
     }
-    // 写序 = Python dict 插入序（manifest → src/main.rs → Cargo → README）
-    let manifest = render(SCAFFOLD_MANIFEST, app_id, &slug);
-    let files: [(&str, String); 4] = [
+    // 写序 = Python dict 插入序（manifest → src/main.rs → Cargo → README → GUI views）
+    let (manifest_tpl, main_tpl, cargo_tpl, readme_tpl) = if gui {
+        (
+            SCAFFOLD_GUI_MANIFEST,
+            SCAFFOLD_GUI_MAIN,
+            SCAFFOLD_GUI_CARGO,
+            SCAFFOLD_GUI_README,
+        )
+    } else {
+        (SCAFFOLD_MANIFEST, SCAFFOLD_MAIN, SCAFFOLD_CARGO, SCAFFOLD_README)
+    };
+    let manifest = render(manifest_tpl, app_id, &slug);
+    let mut files = vec![
         ("manifest.toml", manifest.clone()),
-        ("src/main.rs", render(SCAFFOLD_MAIN, app_id, &slug)),
-        ("Cargo.toml", render(SCAFFOLD_CARGO, app_id, &slug)),
-        ("README.md", render(SCAFFOLD_README, app_id, &slug)),
+        ("src/main.rs", render(main_tpl, app_id, &slug)),
+        ("Cargo.toml", render(cargo_tpl, app_id, &slug)),
+        ("README.md", render(readme_tpl, app_id, &slug)),
     ];
+    if gui {
+        files.push(("views/main.bui", render(SCAFFOLD_GUI_VIEWS, app_id, &slug)));
+    }
     for (rel, text) in &files {
         let path = p.join(rel);
         if let Some(parent) = path.parent() {
@@ -260,9 +278,14 @@ impl NewSummary {
 
     /// 人读行（Python `emit=True` 打印镜像）。
     pub fn line(&self) -> String {
+        let shape = if self.files.iter().any(|f| f == "views/main.bui") {
+            " GUI 五件"
+        } else {
+            "四件"
+        };
         format!(
-            "mkapp: {} 脚手架四件就绪（{}；构建步骤见 {}/README.md）",
-            self.dir, self.id, self.dir
+            "mkapp: {} 脚手架{}就绪（{}；构建步骤见 {}/README.md）",
+            self.dir, shape, self.id, self.dir
         )
     }
 }
@@ -307,7 +330,7 @@ mod new_tests {
     fn do_new_roundtrip_gate_and_files() {
         let td = tmpdir("rt");
         let d = td.join("myapp");
-        let sum = do_new(d.to_str().unwrap(), "MYAPP").unwrap();
+        let sum = do_new(d.to_str().unwrap(), "MYAPP", false).unwrap();
         assert_eq!(sum.id, "MYAPP");
         assert_eq!(sum.files, vec!["Cargo.toml", "README.md", "manifest.toml", "src/main.rs"]);
         for rel in &sum.files {
@@ -328,45 +351,45 @@ mod new_tests {
         let s = |n: &str| td.join(n).to_string_lossy().into_owned();
 
         // ① basename 门
-        let e = do_new(&s("other"), "MYAPP").unwrap_err();
+        let e = do_new(&s("other"), "MYAPP", false).unwrap_err();
         assert_eq!(e.code, "new.basename");
         assert!(e.message.contains("!= --id 'MYAPP' 的小写形"));
         assert_eq!(e.jx_expected.as_deref(), Some("\"myapp\""));
         assert_eq!(e.jx_got.as_deref(), Some("\"other\""));
         // ② id 空（length）
-        let e = do_new("", "").unwrap_err();
+        let e = do_new("", "", false).unwrap_err();
         assert_eq!(e.code, "manifest.new.id.length");
         // ③ id 超长 25 字符
         let long_id = "A".repeat(25);
-        let e = do_new(&s(&long_id.to_lowercase()), &long_id).unwrap_err();
+        let e = do_new(&s(&long_id.to_lowercase()), &long_id, false).unwrap_err();
         assert_eq!(e.code, "manifest.new.id.length");
         assert_eq!(e.jx_got.as_deref(), Some("25"));
         // ④ 非法首字符（ID_RE——code 无 manifest. 前缀）
-        let e = do_new(&s("-bad"), "-BAD").unwrap_err();
+        let e = do_new(&s("-bad"), "-BAD", false).unwrap_err();
         assert_eq!(e.code, "new.id");
         assert_eq!(e.where_, "id");
         // ⑤ slug cargo 门：id 含点号
-        let e = do_new(&s("app.t2"), "APP.T2").unwrap_err();
+        let e = do_new(&s("app.t2"), "APP.T2", false).unwrap_err();
         assert_eq!(e.code, "new.slug.cargo");
         assert!(e.message.contains("不是合法 cargo 包名"));
         assert_eq!(e.jx_fix.as_deref(), Some("\"id 勿含 '.'，改用 '-' 或 '_'\""));
         // ⑥ isfile 门
         let f = td.join("afile");
         fs::write(&f, b"x").unwrap();
-        let e = do_new(f.to_str().unwrap(), "AFILE").unwrap_err();
+        let e = do_new(f.to_str().unwrap(), "AFILE", false).unwrap_err();
         assert_eq!(e.code, "new.isfile");
         // ⑦ 已存在非空（防覆写——原文件不动）
         let d = td.join("busy");
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("keep"), b"x").unwrap();
-        let e = do_new(d.to_str().unwrap(), "BUSY").unwrap_err();
+        let e = do_new(d.to_str().unwrap(), "BUSY", false).unwrap_err();
         assert_eq!(e.code, "new.exists");
         assert_eq!(e.jx_fix.as_deref(), Some("\"换新目录或先清空\""));
         assert_eq!(fs::read(d.join("keep")).unwrap(), b"x");
         // 已存在空目录 = 放行（makedirs exist_ok 语义）
         let d2 = td.join("empty-ok");
         fs::create_dir_all(&d2).unwrap();
-        assert!(do_new(d2.to_str().unwrap(), "EMPTY-OK").is_ok());
+        assert!(do_new(d2.to_str().unwrap(), "EMPTY-OK", false).is_ok());
         let _ = fs::remove_dir_all(&td);
     }
 
@@ -374,8 +397,8 @@ mod new_tests {
     fn do_new_second_run_rejected_no_overwrite() {
         let td = tmpdir("idem");
         let d = td.join("myapp");
-        assert!(do_new(d.to_str().unwrap(), "MYAPP").is_ok());
-        assert_eq!(do_new(d.to_str().unwrap(), "MYAPP").unwrap_err().code, "new.exists");
+        assert!(do_new(d.to_str().unwrap(), "MYAPP", false).is_ok());
+        assert_eq!(do_new(d.to_str().unwrap(), "MYAPP", false).unwrap_err().code, "new.exists");
         let _ = fs::remove_dir_all(&td);
     }
 

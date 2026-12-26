@@ -28,7 +28,7 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def prepare(app, berry):
+def prepare(app, berry, *, gui=False):
     slug = app.name
     identity = slug.upper()
     host = smoke['command']('rustc', '--print', 'host-tuple')
@@ -47,13 +47,24 @@ def prepare(app, berry):
 
     # This directory is already empty and exactly two levels below user/.
     # Use its random name for an independently observable guest receipt.
-    new = invoke('new', app, '--id', identity)
-    require(new['id'] == identity and sorted(new['files']) ==
-            ['Cargo.toml', 'README.md', 'manifest.toml', 'src/main.rs'], 'scaffold file set')
+    new_args = [app, '--id', identity]
+    if gui:
+        new_args.append('--gui')
+    new = invoke('new', *new_args)
+    expected_files = ['Cargo.toml', 'README.md', 'manifest.toml', 'src/main.rs']
+    if gui:
+        expected_files.append('views/main.bui')
+    require(new['id'] == identity and sorted(new['files']) == sorted(expected_files),
+            'scaffold file set')
     manifest = tomllib.loads((app / 'manifest.toml').read_text(encoding='utf-8'))
     require(manifest['app']['entry'] == 'bin/' + slug and manifest['app']['id'] == identity
-            and manifest['capabilities'] == {'console': True} and 'ui' not in manifest,
+            and manifest['capabilities'] == {'console': True},
             'unexpected scaffold identity or capabilities')
+    if gui:
+        require(manifest.get('ui') == {'label': identity, 'views': 'views/main.bui'},
+                'GUI [ui] declaration')
+    else:
+        require('ui' not in manifest, 'unexpected no-UI declaration')
     sources = {name: digest(app / name) for name in new['files']}
     env = dict(os.environ, CARGO_TARGET_DIR=str(app / 'target'), RUSTFLAGS='',
                CARGO_ENCODED_RUSTFLAGS='\x1f'.join([
@@ -67,14 +78,18 @@ def prepare(app, berry):
             and lock == digest(app / 'Cargo.lock'), 'generated source or lock changed')
     stage = app / 'stage'
     (stage / 'bin').mkdir(parents=True)
+    if gui:
+        (stage / 'views').mkdir(parents=True)
     shutil.copyfile(app / 'manifest.toml', stage / 'manifest.toml')
+    if gui:
+        shutil.copyfile(app / 'views/main.bui', stage / 'views/main.bui')
     binary = stage / 'bin' / slug
     shutil.copyfile(app / 'target' / TARGET / 'release' / slug, binary)
     package = app / (identity + '.bap')
     built = invoke('build', package, stage)
     checked = invoke('check', package)
     require(built['id'] == identity and built['console'] is True and built['abi_revision'] == 1
-            and not {'fs', 'net', 'icons', 'views'}.intersection(built)
+            and (built.get('views') == 1 if gui else not {'fs', 'net', 'icons', 'views'}.intersection(built))
             and checked['digests'] == 'ok' and checked['bytes'] == built['bytes'] == package.stat().st_size,
             'unexpected packaged app')
     # There are ten slots. Substitute the non-UI test slot, not an approved ID.
@@ -103,20 +118,32 @@ def main():
     parser.add_argument('--output', type=Path, required=True, help='new receipt directory')
     parser.add_argument('--berry', type=Path, help='explicit host berry binary')
     parser.add_argument('--timeout', type=int, default=900)
+    parser.add_argument('--host-only', action='store_true',
+                        help='generate/build/pack both forms without QEMU boot')
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     log = args.output / 'sdk.log'
-    kernel = smoke['command']('bash', 'tools/paths.sh', 'kernel')
-    with tempfile.TemporaryDirectory(prefix='berrysdk', dir=USER / 'userbins') as tmp:
+    kernel = None if args.host_only else smoke['command']('bash', 'tools/paths.sh', 'kernel')
+    userbins = USER / 'userbins'
+    userbins.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='berrysdk', dir=userbins) as tmp:
         archive, receipt = prepare(Path(tmp), args.berry.resolve(strict=True) if args.berry else None)
-        smoke['boot'](kernel, archive, log, args.timeout, None)
-    data = log.read_bytes().replace(b'\r', b'')
-    marker = f"app {receipt['id']} up\n".encode()
-    require(data.count(marker) == 1 and data.index(marker) < data.index(b'APP ok n=10\n')
-            and b'eco: app APPQUIET ' not in data, 'missing or repeated SDK app execution')
-    receipt.update(kernel=digest(Path(kernel)), serial=digest(log))
+        if not args.host_only:
+            smoke['boot'](kernel, archive, log, args.timeout, None)
+            data = log.read_bytes().replace(b'\r', b'')
+            marker = f"app {receipt['id']} up\n".encode()
+            require(data.count(marker) == 1 and data.index(marker) < data.index(b'APP ok n=10\n')
+                    and b'eco: app APPQUIET ' not in data, 'missing or repeated SDK app execution')
+    with tempfile.TemporaryDirectory(prefix='berrysdk-gui', dir=userbins) as gui_tmp:
+        _, gui_receipt = prepare(Path(gui_tmp), args.berry.resolve(strict=True) if args.berry else None,
+                                 gui=True)
+        receipt['gui'] = gui_receipt
+    if args.host_only:
+        receipt['boot'] = 'NOT_PROVEN'
+    else:
+        receipt.update(kernel=digest(Path(kernel)), serial=digest(log))
     (args.output / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
-    print('SDK scaffold cold boot passed:', receipt['tool'], receipt['id'])
+    print('SDK scaffold no-UI + GUI scaffold passed:', receipt['tool'], receipt['id'])
 
 
 if __name__ == '__main__':

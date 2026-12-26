@@ -178,6 +178,7 @@ pub fn zero_freq_injected() -> bool {
 /// # Safety
 /// 写模块静态 + 系统寄存器（致命臂写 `CNTV_CTL`）；EL1、boot 单线程。
 pub unsafe fn resolve_freq(dtb_freq: Option<u64>) -> (u64, FreqOrigin) {
+    let dtb_freq = dtb_freq.or_else(crate::runtime_timer_frequency);
     if !FREQ_DTB_SEEN.swap(true, Ordering::Relaxed) {
         FREQ_DTB.store(dtb_freq.unwrap_or(0), Ordering::Relaxed);
     }

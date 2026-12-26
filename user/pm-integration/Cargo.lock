@@ -11,15 +11,15 @@ dependencies = [
 
 [[package]]
 name = "berry-emface"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-iprofile"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-polface"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 dependencies = [
  "berry-iprofile",
 ]
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "berry-pwproto"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 dependencies = [
  "berry-tierface",
 ]
@@ -48,7 +48,7 @@ version = "0.2.0"
 
 [[package]]
 name = "berry-sys"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 dependencies = [
  "berry-telface",
  "berry-tierface",
@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "berry-telface"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-thermal"
@@ -69,11 +69,11 @@ dependencies = [
 
 [[package]]
 name = "berry-tierface"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-vdsoface"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "pm-integration"

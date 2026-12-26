@@ -52,6 +52,12 @@ fn new_args(dir: &Path, id: &str, json: bool) -> Vec<String> {
     v
 }
 
+fn new_gui_args(dir: &Path, id: &str, json: bool) -> Vec<String> {
+    let mut v = new_args(dir, id, json);
+    v.push("--gui".into());
+    v
+}
+
 /// 信封文本剥 dir 实例段（tempdir 两侧分实例）。
 fn strip(t: &str, path: &str) -> String {
     t.replace(path, "<D>")
@@ -196,5 +202,85 @@ fn new_parity_oracle() {
     assert_eq!(rrc, 1);
     assert!(rout.contains("\"code\":\"new.exists\""));
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn new_gui_parity_oracle() {
+    let root = repo_root();
+    if !root.join("tools/mkapp.py").exists()
+        || Command::new("python3").arg("--version").output().is_err()
+    {
+        eprintln!("mkapp: tools/mkapp.py/python3 缺席——GUI 对拍 skip");
+        return;
+    }
+    let tmp = std::env::temp_dir().join(format!("mkapp-newgui-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let dr = tmp.join("r").join("guiapp");
+    let dp = tmp.join("p").join("guiapp");
+    let args_r = new_gui_args(&dr, "GUIAPP", false);
+    let args_p = new_gui_args(&dp, "GUIAPP", false);
+    let (rrc, rout, rerr) = rs(&args_r);
+    let (prc, pout, perr) = py(&args_p);
+    assert_eq!((rrc, prc), (0, 0), "rerr={rerr} perr={perr}");
+    assert_eq!(
+        strip(&rout, &tmp.join("r").to_string_lossy()),
+        strip(&pout, &tmp.join("p").to_string_lossy()),
+        "GUI 人读行不等：\nR={rout}\nP={pout}"
+    );
+    for rel in [
+        "manifest.toml",
+        "src/main.rs",
+        "Cargo.toml",
+        "README.md",
+        "views/main.bui",
+    ] {
+        assert_eq!(
+            fs::read(dr.join(rel)).unwrap(),
+            fs::read(dp.join(rel)).unwrap(),
+            "GUI 文件 {rel} 字节不等"
+        );
+    }
+    let manifest = fs::read_to_string(dr.join("manifest.toml")).unwrap();
+    assert!(manifest.contains("type = \"app\"\n"));
+    assert!(manifest.contains("[ui]\n"));
+    assert!(manifest.contains("views = \"views/main.bui\"\n"));
+    let cargo = fs::read_to_string(dr.join("Cargo.toml")).unwrap();
+    assert!(cargo.contains("berry-sdk = { path = \"../../berry-sdk\" }"));
+    for forbidden in ["berry-appwin", "berry-guiproto", "berry-sys"] {
+        assert!(!cargo.contains(forbidden), "GUI Cargo 直接依赖 {forbidden}");
+    }
+    let main = fs::read_to_string(dr.join("src/main.rs")).unwrap();
+    for required in [
+        "berry_sdk::gui::session::",
+        "Gui::open_edge_to_edge",
+        "WindowMetrics",
+        "berry_sdk::ui::Ui",
+        "InputItem",
+        "FrameDone",
+        "gui.release()",
+    ] {
+        assert!(main.contains(required), "GUI main 缺 {required}");
+    }
+    let readme = fs::read_to_string(dr.join("README.md")).unwrap();
+    assert!(readme.contains("[ui].views"));
+    assert!(readme.contains("typed UI tree"));
+    assert!(readme.contains("资源声明"));
+
+    let jr = tmp.join("jr").join("guiapp");
+    let jp = tmp.join("jp").join("guiapp");
+    let (rrc, rout, _) = rs(&new_gui_args(&jr, "GUIAPP", true));
+    let (prc, pout, _) = py(&new_gui_args(&jp, "GUIAPP", true));
+    assert_eq!((rrc, prc), (0, 0));
+    assert_eq!(
+        strip(&rout, &tmp.join("jr").to_string_lossy()),
+        strip(&pout, &tmp.join("jp").to_string_lossy()),
+        "GUI JSON 信封不等"
+    );
+    assert!(rout.contains("\"op\":\"new\",\"ok\":true"));
+    assert!(rout.contains("views/main.bui"));
+    assert_eq!(rout.lines().count(), 1, "GUI JSON 单行纪律");
     let _ = fs::remove_dir_all(&tmp);
 }

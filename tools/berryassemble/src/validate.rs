@@ -12,7 +12,7 @@
 
 use crate::anchor::measure_kernel_anchor;
 use crate::full::check_full;
-use crate::lite::{LiteProduct, APP_SLOTS};
+use crate::lite::{enforce_product_contract, LiteProduct, APP_SLOTS};
 use crate::resolve::resolve_entries;
 use crate::Reject;
 
@@ -27,6 +27,7 @@ pub fn validate_all(
     user_dir: &str,
 ) -> Result<(LiteProduct, Vec<String>, usize), Reject> {
     let mut p = check_full(text, src_dir)?;
+    enforce_product_contract(&p, true)?;
     let (items, n_base) = resolve_entries(&p, src_dir, base_manifest, user_dir)?;
     // G7：件缺 = false 不拒（OK 行注记「仅形」）；件在不等 = loud 拒
     measure_kernel_anchor(&mut p, src_dir)?;

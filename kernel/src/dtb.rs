@@ -30,6 +30,7 @@
 
 pub use berry_dtbface::find_initrd; // 单源 re-export（ktest M 段消费）
 pub use berry_dtbface::find_memory_top; // 单源 re-export（无交接结构路 /memory 探测）
+pub use berry_dtbface::{EarlyPlatformPlan, EarlyPsci, EarlyPsciMethod, EarlyUartKind, RegRegion};
 pub use berry_dtbface::root_child_prop; // 单源 re-export（取频补值消费面）
 use berry_dtbface::rd32;
 use berry_hal_aarch64::fwcfg;
@@ -57,7 +58,16 @@ const DTB_FWCFG_MAX: usize = 64 * 1024;
 /// 字节（读不到头里的 `totalsize`）、`mm::init` 之前调用、`totalsize` 不足头长，
 /// 一律 `None`；`totalsize` 以「到帧窗顶」为上限截（界检是纪律不是不信任）。
 pub fn boot_slice(dtb_pa: usize) -> Option<&'static [u8]> {
-    let top = crate::mm::ram_top();
+    boot_slice_with_top(dtb_pa, crate::mm::ram_top())
+}
+
+/// Same physical DTB view with an explicit frame-window top.  `mm::init`
+/// uses this before publishing `RAM_TOP_ACTUAL`, so the runtime FDT remains
+/// the first source used for no-map and device-resource reservation.
+pub fn boot_slice_with_top(dtb_pa: usize, top: usize) -> Option<&'static [u8]> {
+    if top == 0 {
+        return None;
+    }
     if dtb_pa < RAM_BASE || dtb_pa >= top || top - dtb_pa < 8 { return None; }
     // 先只读头 8 字节拿 totalsize（u8 读无对齐要求）。
     // SAFETY: boot 单线程；pa 已界检在 [RAM_BASE, top - 8]，帧窗内才有 RAM、
@@ -68,6 +78,13 @@ pub fn boot_slice(dtb_pa: usize) -> Option<&'static [u8]> {
     let limit = (top - dtb_pa).min(total);
     // SAFETY: 同上；长度取 totalsize 与帧窗顶的最小值，界内必映。
     Some(unsafe { core::slice::from_raw_parts(phys_to_virt(dtb_pa) as *const u8, limit) })
+}
+
+/// Parse the non-QEMU x0 DTB into the same bounded plan captured by the HAL's
+/// low-half boot path.  The HAL snapshot wins when present; reparsing is a
+/// host/design fallback for callers that enter after MMU setup.
+pub fn early_platform_plan(dtb_pa: usize, top: usize) -> Option<EarlyPlatformPlan> {
+    berry_dtbface::parse_early_platform_plan(boot_slice_with_top(dtb_pa, top)?)
 }
 
 /// QEMU 路的设备树字节：fw_cfg 具名文件 [`DTB_FWCFG_NAME`] 整读进堆缓冲（须在堆

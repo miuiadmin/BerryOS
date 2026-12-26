@@ -22,6 +22,7 @@ mod bootface; // 开机双模式：开机事件环（256 条 BootRec）——内
 mod channel;
 mod cbox;
 mod cprng; // Wave 0 W0-8c：内核 ChaCha20 CSPRNG（0x89 cprng_draw） // 黑匣子崩溃记录表（plans/cbox/design.md——异常 fatal 路 RAM 镜像 + 排液）
+mod debug_target; // 6.2 RSP：显式 debug-gift + eng/userdebug 门控的软件 BRK/单步调试靶（production 零入口）
 mod dtb;
 mod dpg; // G4-1：demand paging 内核机制自喂闭环（docs/G4按需调页实施设计草案-v1.0.md）
 mod event;
@@ -552,6 +553,17 @@ fn collect_hardware_caps(
 pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     // 2b-1：注入 direct map 基址——必须先于任何 phys_to_virt 消费者（mm/heap）。
     berry_mm::va::set_kernel_va_base(berry_hal_aarch64::KERNEL_VA_BASE);
+    // Parse the non-QEMU x0 DTB before HAL init so runtime UART/GIC bases are
+    // installed before the first MMIO consumer.  EFI handoff magic and x0=0
+    // naturally fail the FDT parser and retain their existing paths.
+    let runtime_plan = if boot_x0 != 0 {
+        unsafe { berry_hal_aarch64::early_fdt::parse_from_pa(boot_x0) }
+    } else {
+        None
+    };
+    if let Some(ref plan) = runtime_plan {
+        berry_hal_aarch64::install_runtime_plan(plan);
+    }
     berry_hal_aarch64::init();
     // 开机事件环首条 KERNEL_ENTRY（契约 §6.1）：入口即打——装载器五条按本条的
     // 时戳锚式回推转录（probe 之后、handoff 被 move 走之前）。零频探针靴时戳
@@ -1124,6 +1136,7 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
         .and_then(|(_, buf)| bootparams::scan(&buf.params_src()));
     match rootfs {
         Some((src, buf)) => {
+            sysver::capture_form(&buf.params_src());
             let bytes = buf.len();
             // SAFETY: boot 单线程写入、此后只读；消费点随下一步「包只读
             // VMO 交 svcmgr」——不进任何并发路径。
@@ -1322,6 +1335,9 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
     let noktest_present = serial_board || shell_image
         || berry_hal_aarch64::fwcfg::find_file(NOKTEST_PROBE_NAME).is_some();
     PROD_FORM.store(noktest_present, core::sync::atomic::Ordering::Relaxed);
+    // 6.2 RSP：仅显式 debug-gift + eng/userdebug 双门过门才注册 EL0 调试异常
+    // 回调（debug_target::init 头注）；无 gift = production 零入口零标记。
+    debug_target::init();
     if berry_hal_aarch64::fwcfg::find_file(NOICSYNC_GATE_NAME).is_some() {
         if noktest_present {
             berry_hal_aarch64::uart_puts(b"noicsync gate ignored: production form keeps icache sync\n");
@@ -1959,6 +1975,9 @@ pub extern "C" fn rust_main(boot_x0: usize) -> ! {
                               b"user_spawner", up_spawner.ttbr0_pa, up_spawner.asid, tag_spawner);
         berry_sched::spawn(user::watchdog, 0, b"watchdog");
     }
+    // 6.2 RSP：仅双门过门（debug_target::init）的靴装配调试靶用户任务；
+    // 未过门零行为。
+    debug_target::spawn();
     // 4-0 验收（`IPC设计.md` Phase 4 拆步表）：sleeper/waker 对打——超时自醒
     // （'T'）+ 条件唤醒（'K'）双路径全绿打 `BLOCK ok`（smoke 第 14 标记）。
     // ktest 在 sched::init 前跑不能睡，睡眠面只能走 boot spawn 活证。

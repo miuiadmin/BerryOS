@@ -1,9 +1,8 @@
 # products/qemu-virt-headless/product.toml —— 产品配方：QEMU virt 真无头（服务器形态）
-# v4 蓝图 P0 刀1 声明件（P0 刀3 的组装消费面）。定位：无头 = 一等产品形态
-# （form=server-headless，与档位正交——L6+无头合法）；本刀只立配方与 schema 门，
-# 正向闭包剔除（无 berry-ui/gui-wmd/guifbd/gui-inputd/字库/符号 + 具名
-# boot gifts 解耦 GOP）归刀3 实装。十维整顿 Wave 8：按《多形态产品与
-# 板级组合规范》§4 清零 preset GUI 应用与 berry-launcher 默认壳。
+# v4 蓝图 P0 刀1 声明件：server-headless 是一等产品形态，按档位正交装配。
+# 产品合同已由 Python/Rust 两侧同时执法：显式 services 正选、GUI/字体/符号
+# 禁带闭包、能力提供者与四字段预算在装配期硬拒；此处只声明 assembly 期预期。
+# 运行时探测、READY 状态与无头冷启动证据仍由后续验收门负责。
 # kernel 锚 = 占位形（同 rich 产品头注）。
 
 schema = 1
@@ -37,5 +36,18 @@ min_power_atomicity = "p0"
 [product.apps]
 preset = []
 
-[product.defaults]
-launcher = "bin/bsh"
+[product.capabilities]
+required = ["mgmt:serial", "net:stack", "storage:block", "storage:fs"]
+optional = ["mgmt:net"]
+
+[product.services]
+selection = "explicit"
+required = ["bsh", "devmgr", "drv-block", "drv-net", "mgmt-serial", "svcmgr", "svc-fs"]
+optional = ["mgmt-net"]
+forbidden = ["bin/berry-launcher", "bin/gfxdemo", "bin/gui-inputd", "bin/gui-wmd", "bin/guifbd", "bin/vgpud", "font/", "symbols/"]
+
+[product.budget]
+max_image_mib = 96
+max_ram_mib = 128
+max_boot_ready_ms = 1500
+max_idle_wakeups_per_min = 60

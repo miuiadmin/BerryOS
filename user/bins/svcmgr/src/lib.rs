@@ -11,15 +11,20 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod admission;
+pub mod app_reload;
 pub mod apptail;
 pub mod block_probe;
 pub mod dpgyield;
+pub mod desktop_control;
+pub mod desktop_tx;
 pub mod fontgift;
 pub mod fs_gifts;
 pub mod fs_watch;
+pub mod product_ready;
 pub mod sigproto;
 pub mod version;
 pub mod wakehints;
+pub mod warm_slot;
 
 /// Preload gate shared by the GUI arm.  The boot framebuffer probe is the
 /// svcmgr-side source for the receipt's S0/no-screen bit before child process

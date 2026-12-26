@@ -1,4 +1,6 @@
-//! 仅 ktest 启动窗使用 UART0，IRQ 尚未开启；只解释本地测试目标，不接活异常向量。
+//! 仅 ktest 启动窗使用 UART0，IRQ 尚未开启（fw_cfg `opt/berry/debug-stub`=1 门；
+//! 序号+CRC16 行适配的旧自检通道，语义自 2026-10 起不变）。运行期 RSP 调试靶
+//! （显式 debug-gift + eng/userdebug 门控、软件 BRK/单步）在 `debug_target.rs`。
 use berry_hal_aarch64::{timer, uart, uart_putc, uart_puts};
 use berry_rspproto::{
     packet::put_hex,

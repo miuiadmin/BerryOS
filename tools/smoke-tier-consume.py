@@ -1,29 +1,44 @@
 #!/usr/bin/env python3
 """TierReceipt consumer contract plus reproducible headless/desktop serial legs.
 
-Host mode is deterministic and wired into ``just test-host``.  The default guest
-mode discovers the built kernel and explicitly supplied server-headless and
-server-with-desktop CPIO artifacts, then runs both direct-kernel QEMU legs.  An
-EFI leg remains optional because the existing GUI8 TCG boot has a separate
-420-second acceptance budget.
+After ``just build build-boot build-user-server-headless`` and the host mkimage
+build, ``--output out/logs/tier-consume`` emits both server variants and boots
+them with the same EFI/pflash topology as smoke-form-projection. Alternatively
+replay both logs with --headless-serial and --desktop-serial. --diagnostics adds
+isolated test images for the S0 park path and a real op=8 -> op=10 round trip;
+neither image supplies evidence for the two unmodified server variants.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import re
+import runpy
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from cpio_filter import add_entries, parse_entries_typed
+from mkvars import write_store
+
+TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+FORM = runpy.run_path(str(TOOLS / "smoke-form-projection.py"))
+GATE = "eco: gui preload skipped (no screen)"
+ECO_PREFIX = "eco: tier policy applied "
+# One cortex-a72, 128 MiB, 800x600@60 GOP / software raster, nominal pressure.
+EFI_EXPECTED = (0, 0, 1, 2, 60, 60, 0, 0)
 EFFECT_DURATION_MS = {0: 0, 1: 0, 2: 150, 3: 380, 4: 380}
 ECO_RE = re.compile(
-    r"eco: tier policy applied cpu=(\d+) mem=(\d+) gpu=(\d+) effects=(\d+) "
-    r"refresh=(\d+) fps=(\d+) freeze=(\d+) deep_idle=(\d+)"
+    ECO_PREFIX + r"cpu=(\d+) mem=(\d+) gpu=(\d+) effects=(\d+) "
+    r"refresh=(\d+) fps=(\d+) freeze=(\d+) deep_idle=(\d+)\b"
 )
 SERVICE_MARKERS = ("gui-wmd: up", "FBSERVE ok", "gui-inputd: up")
+PRESSURE_RE = re.compile(r"TIERPRESS op=8 gen=(\d+) thermal=(\d+) effects=(\d+) projected=(\d+)\b")
 
 
 def require(condition: bool, message: str) -> None:
@@ -74,13 +89,39 @@ def host_self_test() -> int:
         source = (ROOT / rel).read_text(encoding="utf-8")
         check(f"{rel} reads projection", "read_tier_projection" in source)
         check(f"{rel} emits extended eco line", "eco: tier policy applied" in source and "freeze_bg_strict" in source)
+        check(f"{rel} parks on S0", "if !tier.gui_enabled()" in source and "no-screen tier; park" in source)
         check(f"{rel} has no raw caps reader", "berry_caps_read" not in source)
     guifbd = (ROOT / "user/bins/guifbd/src/guest.rs").read_text(encoding="utf-8")
     wmd = (ROOT / "user/bins/gui-wmd/src/main.rs").read_text(encoding="utf-8")
     check("guifbd consumes refresh cap", "clamp_refresh_hz" in guifbd)
     check("wmd consumes strict freeze", "surface_is_background" in wmd and "freeze_bg_strict" in wmd)
     svcmgr = (ROOT / "user/bins/svcmgr/src/main.rs").read_text(encoding="utf-8")
-    check("svcmgr has preload gate", "eco: gui preload skipped (no screen)" in svcmgr)
+    check("svcmgr has preload gate", GATE in svcmgr)
+
+    row = ECO_PREFIX + "cpu=0 mem=0 gpu=1 effects=2 refresh=60 fps=60 freeze=0 deep_idle=0\n"
+    desktop = "\n".join(SERVICE_MARKERS) + "\n" + row * 3
+    parse_evidence(desktop, expect_gui=True, expected=EFI_EXPECTED)
+    parse_evidence(GATE, expect_gui=False, expected=None)
+    for data, gui in ((desktop + row, True), (desktop + ECO_PREFIX, True),
+                      (desktop.replace(row, "", 1), True), (desktop.replace("fps=60", "fps=61"), True),
+                      (desktop + GATE, True), (GATE + "\nLAUNCH ok", False), (GATE + row, False),
+                      (GATE + "\nKERNEL PANIC", False), ("eco: fb absent", False)):
+        try:
+            parse_evidence(data, expect_gui=gui, expected=EFI_EXPECTED if gui else None)
+        except AssertionError:
+            continue
+        failures.append(f"accepted corrupt {'desktop' if gui else 'headless'} evidence")
+
+    probe = "".join(f"TIERPRESS op=8 gen={gen} thermal={thermal} effects={e} projected={e}\n"
+                    for gen, (thermal, e) in enumerate(((0, 2), (4, 1), (5, 0), (0, 2))))
+    parse_pressure(probe, 2)
+    for broken in (probe.replace("gen=1", "gen=2"), probe.replace("projected=1", "projected=3"),
+                   probe.replace("thermal=5", "thermal=4"), probe + probe):
+        try:
+            parse_pressure(broken, 2)
+        except AssertionError:
+            continue
+        failures.append("accepted corrupt pressure evidence")
 
     if failures:
         for failure in failures:
@@ -90,15 +131,21 @@ def host_self_test() -> int:
     return 0
 
 
-def parse_serial(path: Path, *, expect_gui: bool, expected: tuple[int, ...] | None) -> dict[str, object]:
-    text = path.read_text(encoding="utf-8", errors="replace").replace("\r", "")
-    require(text.strip(), f"empty serial evidence: {path}")
+def check_boot(text: str) -> None:
+    require(not any(marker in text for marker in ("KERNEL PANIC", "EXC panic", "kill user task 'user_svcmgr'")),
+            "guest fault in tier-consume evidence")
+
+
+def parse_evidence(text: str, *, expect_gui: bool, expected: tuple[int, ...] | None) -> dict[str, object]:
+    check_boot(text)
     if expect_gui:
+        require(GATE not in text, "desktop boot also reported no screen")
         for marker in SERVICE_MARKERS:
             require(marker in text, f"missing GUI service marker {marker}")
             require(text.count(marker) == 1, f"GUI service marker is not one-shot: {marker}")
         rows = [tuple(map(int, match.groups())) for match in ECO_RE.finditer(text)]
-        require(len(rows) == 3, f"expected exactly three GUI eco rows, got {len(rows)}")
+        require(len(rows) == text.count(ECO_PREFIX) == 3, f"expected exactly three GUI eco rows, got {len(rows)}")
+        require(len(set(rows)) == 1, f"GUI services disagree: {rows}")
         if expected is not None:
             require(len(expected) == 8, "--expected needs cpu,mem,gpu,effects,refresh,fps,freeze,deep_idle")
             require(all(row == expected for row in rows), f"eco rows disagree with receipt: {rows}")
@@ -106,65 +153,107 @@ def parse_serial(path: Path, *, expect_gui: bool, expected: tuple[int, ...] | No
         require(effects in EFFECT_DURATION_MS, f"invalid effects tier E{effects}")
         require(EFFECT_DURATION_MS[effects] in (0, 150, 380), "effects threshold mismatch")
         return {"gui": True, "eco_rows": rows, "effects_duration_ms": EFFECT_DURATION_MS[effects]}
-    require("eco: gui preload skipped (no screen)" in text,
-            "headless evidence lacks positive no-screen preload gate")
-    require(not any(marker in text for marker in SERVICE_MARKERS),
+    require(text.count(GATE) == 1, "headless evidence needs exactly one no-screen preload gate")
+    require(not any(marker in text for marker in (*FORM["GUI_MARKERS"], "WMSUB ok", "LAUNCH v=", "DESKTOP",
+                                                "gui-wmd:", "guifbd:", "gui-inputd:")),
             "headless boot started a GUI service")
-    require(not ECO_RE.search(text), "headless boot emitted a GUI tier-consumer receipt")
+    require(ECO_PREFIX not in text, "headless boot emitted a GUI tier-consumer receipt")
     return {"gui": False, "eco_rows": [], "preload_gate": True}
 
 
-def run_qemu(kernel: Path, rootfs: Path, serial: Path, timeout: float, *, expect_gui: bool) -> None:
-    qemu = shutil.which("qemu-system-aarch64")
-    require(qemu is not None, "NOT_RUN: missing executable qemu-system-aarch64")
-    require(kernel.is_file(), f"NOT_RUN: missing kernel: {kernel}")
-    require(rootfs.is_file(), f"NOT_RUN: missing rootfs: {rootfs}")
-    serial.parent.mkdir(parents=True, exist_ok=True)
-    args = [
-        qemu, "-machine", "virt", "-cpu", "cortex-a72", "-m", "128M",
-        "-accel", "tcg", "-nographic", "-monitor", "none", "-serial", "stdio",
-        "-net", "none", "-kernel", str(kernel),
-        "-fw_cfg", "name=opt/berry/rootfs0,file=" + str(rootfs).replace(",", ",,"),
-        "-fw_cfg", "name=opt/berry/noktest,string=1",
-        "-device", "virtio-tablet-device,id=tab0", "-no-reboot",
-    ]
-    if expect_gui:
-        insert_at = args.index("-device")
-        args[insert_at:insert_at] = [
-            "-device", "virtio-gpu-device,id=gpu0",
-            "-device", "ramfb",
-            "-fw_cfg", "name=opt/berry/display,string=800x600@60",
-        ]
-    deadline = time.monotonic() + timeout
-    with serial.open("wb") as stream:
-        vm = subprocess.Popen(args, cwd=ROOT, stdin=subprocess.PIPE, stdout=stream, stderr=subprocess.STDOUT)
-        try:
-            while time.monotonic() < deadline:
-                text = serial.read_text(encoding="utf-8", errors="replace")
-                if expect_gui and len(ECO_RE.findall(text)) == 3:
-                    break
-                if not expect_gui and "eco: gui preload skipped (no screen)" in text:
-                    break
-                require(vm.poll() is None, "QEMU exited before tier-consume evidence")
-                time.sleep(0.1)
-            else:
-                raise AssertionError("tier-consume QEMU evidence timeout")
-        finally:
-            if vm.poll() is None:
-                vm.terminate()
-                try:
-                    vm.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    vm.kill()
-                    vm.wait()
+def parse_pressure(text: str, baseline: int) -> list[tuple[int, ...]]:
+    check_boot(text)
+    rows = [tuple(map(int, match.groups())) for match in PRESSURE_RE.finditer(text)]
+    require(len(rows) == text.count("TIERPRESS op=8") == 4, "missing/duplicate pressure rows")
+    gen, thermal, effects, projected = zip(*rows)
+    require(gen == tuple(range(gen[0], gen[0] + 4)), f"pressure generation drift: {gen}")
+    require(thermal == (0, 4, 5, 0), f"pressure echo drift: {thermal}")
+    require(projected == effects == (baseline, 1, 0, baseline) and baseline == 2,
+            f"bad pressure projection or recovery: {rows}")
+    return rows
 
 
-def discover_artifact(names: tuple[str, ...]) -> Path | None:
-    candidates = [ROOT / name for name in names]
-    for base in (ROOT / "out", ROOT / "cargo-target"):
-        if base.is_dir():
-            candidates.extend(path for path in base.rglob("*") if path.name in names)
-    return next((path for path in candidates if path.is_file()), None)
+def serial_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace").replace("\r", "")
+
+
+def boot(args, rootfs: Path, log: Path, *, desktop: bool, markers: tuple[str, ...]) -> str:
+    require(shutil.which(args.qemu) is not None, f"NOT_RUN: missing QEMU: {args.qemu}")
+    for path in (args.kernel, args.code, rootfs):
+        require(path.is_file(), f"NOT_RUN: missing artifact: {path}")
+    with tempfile.TemporaryDirectory(dir=args.output) as work, log.open("wb") as stream:
+        image, variables = Path(work) / "system.img", Path(work) / "vars.fd"
+        FORM["_mkimage"](image, args.kernel, rootfs)
+        write_store(variables, 64, True)
+        command = FORM["_qemu_command"](image, desktop=desktop, qemu=args.qemu,
+                                         aavmf_code=args.code, vars_fd=variables)
+        with subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
+                              stderr=subprocess.STDOUT) as vm:
+            deadline = time.monotonic() + args.timeout
+            try:
+                while time.monotonic() < deadline:
+                    text = serial_text(log)
+                    check_boot(text)
+                    if all(marker in text for marker in markers):
+                        break
+                    require(vm.poll() is None, f"QEMU exited before tier evidence: {log}")
+                    time.sleep(0.2)
+                else:
+                    raise AssertionError(f"{log}: timeout waiting for {[m for m in markers if m not in text]}")
+            finally:
+                if vm.poll() is None:
+                    vm.terminate()
+                    try:
+                        vm.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        vm.kill()
+    return serial_text(log)
+
+
+def build_pressure_probe(work: Path) -> Path:
+    """A test-only client of the real syscall wrappers, not a catalog entry."""
+    target = "aarch64-unknown-linux-musl"
+    deps = "".join(f'{name} = {{ path = {json.dumps(str(ROOT / "user" / name))} }}\n'
+                   for name in ("berry-libc", "berry-policy", "berry-sys"))
+    (work / "Cargo.toml").write_text(
+        '[workspace]\n[package]\nname="tier-pressure"\nversion="0.0.0"\nedition="2021"\n'
+        '[profile.release]\nopt-level="z"\nlto=true\ncodegen-units=1\npanic="abort"\nstrip=true\n'
+        '[dependencies]\n' + deps, encoding="utf-8")
+    (work / "src").mkdir()
+    shutil.copyfile(TOOLS / "fixtures/berry-tier-pressure.rs", work / "src/main.rs")
+    flags = ["-C", f'linker={TOOLS / "berry-ld"}', "-C", "linker-flavor=ld.lld",
+             "-C", "link-arg=-zmax-page-size=4096"]
+    env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"), CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags))
+    subprocess.run(["cargo", "build", "--release", "--offline", "--target", target],
+                   cwd=work, env=env, check=True)
+    return work / "target" / target / "release/tier-pressure"
+
+
+def diagnostics(args, headless: Path, desktop: Path, baseline: int) -> dict:
+    # stdhello is a ktest-only, direct svcmgr child with a self-process gift.
+    # Both server manifests omit it. Never replace a service or alter a stock
+    # archive: only these private copies can start the negative/pressure probes.
+    with tempfile.TemporaryDirectory(dir=args.output) as tmp:
+        work = Path(tmp)
+        archive = work / "probe.cpio"
+        wmd = work / "gui-wmd"
+        (elf,) = (data for name, data, _ in parse_entries_typed(desktop.read_bytes()) if name == b"bin/gui-wmd")
+        wmd.write_bytes(elf)
+        archive.write_bytes(add_entries(headless.read_bytes(), [(b"bin/stdhello", wmd)])[0])
+        parked = args.output / "probe-park.log"
+        text = boot(args, archive, parked, desktop=False, markers=(GATE, "gui-wmd: no-screen tier; park"))
+        rows = ECO_RE.findall(text)
+        require(len(rows) == 1 and rows[0][2:4] == ("0", "0") and not any(m in text for m in SERVICE_MARKERS),
+                "S0 probe must read G0/E0 and park before taking GUI gifts")
+
+        probe = build_pressure_probe(work)
+        archive.write_bytes(add_entries(desktop.read_bytes(), [(b"bin/stdhello", probe)])[0])
+        pressure = args.output / "probe-pressure.log"
+        text = boot(args, archive, pressure, desktop=True, markers=("TIERPRESS ok", "EXIT ok"))
+        result = parse_pressure(text, baseline)
+        return {"park": {"gui_wmd_sha256": hashlib.sha256(elf).hexdigest(), "eco": rows[0],
+                         "log_sha256": FORM["sha256_path"](parked)},
+                "pressure": {"gen_thermal_effects_projected": result, "log_sha256": FORM["sha256_path"](pressure)}}
 
 
 def main() -> int:
@@ -178,7 +267,11 @@ def main() -> int:
     parser.add_argument("--serial", type=Path, help="validate an existing desktop serial log")
     parser.add_argument("--desktop-serial", type=Path)
     parser.add_argument("--headless-serial", type=Path)
-    parser.add_argument("--efi", action="store_true", help="optional EFI leg")
+    parser.add_argument("--efi", action="store_true", help="compatibility alias; EFI is the default boot path")
+    parser.add_argument("--diagnostics", action="store_true", help="also run isolated park and pressure probes")
+    parser.add_argument("--qemu", default=os.environ.get("QEMU", "qemu-system-aarch64"))
+    parser.add_argument("--code", type=Path, default=Path(os.environ.get(
+        "AAVMF_CODE", "/opt/homebrew/share/qemu/edk2-aarch64-code.fd")))
     parser.add_argument("--expected", type=str, help="cpu,mem,gpu,effects,refresh,fps,freeze,deep_idle")
     parser.add_argument("--timeout", type=float, default=240.0)
     args = parser.parse_args()
@@ -186,6 +279,9 @@ def main() -> int:
         return host_self_test()
     if args.output is None:
         parser.error("--output is required for serial/QEMU legs")
+    if not 0 < args.timeout < float("inf"):
+        parser.error("--timeout must be positive and finite")
+    args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
     expected: tuple[int, ...] | None = None
     if args.expected:
@@ -195,40 +291,44 @@ def main() -> int:
         except ValueError as exc:
             raise SystemExit(f"bad --expected: {exc}") from exc
 
-    desktop_serial = args.desktop_serial or args.serial
-    if desktop_serial:
-        desktop_result = parse_serial(desktop_serial, expect_gui=True, expected=expected)
-    else:
-        kernel = args.kernel or discover_artifact(("berry-kernel", "berry-kernel.elf"))
-        desktop_rootfs = args.desktop_rootfs or args.rootfs
-        if kernel is None or desktop_rootfs is None:
-            print("NOT_RUN: desktop leg needs --kernel and --desktop-rootfs (server-with-desktop artifact)")
-            return 0
-        desktop_log = args.output / "desktop-serial.log"
-        run_qemu(kernel, desktop_rootfs, desktop_log, args.timeout, expect_gui=True)
-        desktop_result = parse_serial(desktop_log, expect_gui=True, expected=expected)
-
-    if args.headless_serial:
-        headless_result = parse_serial(args.headless_serial, expect_gui=False, expected=None)
-    else:
-        kernel = args.kernel or discover_artifact(("berry-kernel", "berry-kernel.elf"))
-        if args.headless_rootfs is None:
-            print("NOT_RUN: headless leg needs --headless-rootfs (server-headless artifact)")
-            headless_result = None
-        elif kernel is None:
-            print("NOT_RUN: headless leg needs kernel artifact")
-            headless_result = None
+    receipt = {"schema": "berry.tier-consume.v2"}
+    args.kernel = args.kernel or (Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "cargo-target"))
+                                  / "aarch64-unknown-none/debug/berry-kernel")
+    archives = {}
+    for leg, variant, log, cpio in (
+        ("headless", "server-headless", args.headless_serial, args.headless_rootfs),
+        ("desktop", "server-with-desktop", args.desktop_serial or args.serial, args.desktop_rootfs or args.rootfs),
+    ):
+        desktop = leg == "desktop"
+        if log is None or args.diagnostics:
+            archives[leg] = cpio or FORM["_emit_variant"](variant, args.output)[1]
+        if log is None:
+            log = args.output / f"{leg}-serial.log"
+            # Wait past preload, not just to the gate or the third policy line.
+            markers = (*SERVICE_MARKERS, "WMSUB ok", "LAUNCH ok") if desktop else (GATE, "CBOX ok n=")
+            text = boot(args, archives[leg], log, desktop=desktop, markers=markers)
+            if desktop and expected is None:
+                expected = EFI_EXPECTED
+            FORM["verify_boot"](text.encode(), variant)
+            source = {"source": "efi", "rootfs_sha256": FORM["sha256_path"](archives[leg]),
+                      "kernel_sha256": FORM["sha256_path"](args.kernel)}
         else:
-            headless_log = args.output / "headless-serial.log"
-            run_qemu(kernel, args.headless_rootfs, headless_log, args.timeout, expect_gui=False)
-            headless_result = parse_serial(headless_log, expect_gui=False, expected=None)
-    if args.efi:
-        print("NOT_RUN: EFI leg retained as optional; existing gui8-smoke TCG budget is separate")
-    receipt = {"schema": "berry.tier-consume.v2", "desktop": desktop_result, "headless": headless_result}
+            text = serial_text(log)
+            source = {"source": "serial"}
+        result = parse_evidence(text, expect_gui=desktop, expected=expected)
+        receipt[leg] = {**source, **result, "log_sha256": FORM["sha256_path"](log)}
+        print(f"PASS {leg}: {result}", flush=True)
+    if args.diagnostics:
+        receipt["diagnostics"] = diagnostics(args, archives["headless"], archives["desktop"],
+                                             receipt["desktop"]["eco_rows"][0][3])
+        print(f'PASS diagnostic images: {receipt["diagnostics"]}')
     (args.output / "tier-consume.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     print("PASS tier-consume smoke: desktop/headless receipt projection and preload evidence")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (AssertionError, OSError, ValueError, subprocess.CalledProcessError, FORM["ProjectionError"]) as exc:
+        raise SystemExit(f"smoke-tier-consume: FAIL: {exc}") from exc

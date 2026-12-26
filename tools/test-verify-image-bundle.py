@@ -328,6 +328,64 @@ class BundleTest(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
         self.assert_rejected("missing or non-regular bundle file: SHA256SUMS.txt", "--variant", "shell")
 
+    def shell_identity_pack(self, *, manifest_level=None):
+        """Local Shell artifact bundle with a complete build-identity stamp."""
+        from mkcpio import build_archive
+        from mkimage import build_image, build_manifest
+
+        def elf(machine):
+            data = bytearray(64)
+            data[:7] = b"\x7fELF\x02\x01\x01"
+            data[18:20] = machine.to_bytes(2, "little")
+            return bytes(data)
+
+        def efi(machine):
+            data = bytearray(158)
+            data[:2] = b"MZ"
+            data[60:64] = (64).to_bytes(4, "little")
+            data[64:68] = b"PE\0\0"
+            data[68:70] = machine.to_bytes(2, "little")
+            data[84:86] = (70).to_bytes(2, "little")
+            data[88:90] = b"\x0b\x02"
+            data[156:158] = (10).to_bytes(2, "little")
+            return bytes(data)
+
+        ident, level = SHA[:12], 1
+        rootfs = build_archive([
+            (b".berryver", f"{ident}|level {level}|v{self.record['version']}".encode("ascii")),
+            (b"etc/berry-variant", b"shell\n"),
+            (b"bin/bsh", elf(183)),
+        ])
+        puts = [
+            ("/EFI/BOOT/BOOTAA64.EFI", efi(0xAA64)),
+            ("/HELLO.TXT", b"hello"),
+            ("/KERNEL.ELF", elf(183)),
+            ("/INITRD.BIN", rootfs),
+        ]
+        image, _ = build_image(puts, 9)
+        for stale in ("berryos.img", "manifest.txt", "boot-serial.log"):
+            (self.root / stale).unlink(missing_ok=True)
+        self.names = ("berryos-shell.img", "berryos-cli.manifest.txt",
+                      "cli-boot-serial.log", "build-record.json")
+        (self.root / "berryos-shell.img").write_bytes(image)
+        (self.root / "berryos-cli.manifest.txt").write_bytes(
+            build_manifest(puts, platform_revision=(level if manifest_level is None
+                                                     else manifest_level)))
+        (self.root / "cli-boot-serial.log").write_bytes(
+            f"EFI fixture\r\nBerryOS boot {self.record['version']} "
+            f"({ident} rustc1.97.0 dbg)\r\n".encode("ascii") + self.shell_ok())
+        self.write_record()
+
+    def test_shell_build_identity_reads_its_own_local_manifest(self):
+        args = ("--variant", "shell", "--require-arch", "aarch64",
+                "--require-variant-stamp", "--require-build-identity",
+                "--expected-level", "1")
+        self.shell_identity_pack()
+        result = self.run_verify(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.shell_identity_pack(manifest_level=2)
+        self.assert_rejected("build identity manifest", *args)
+
     def test_tag_mismatch_with_valid_checksums(self):
         self.record["ref"] = "refs/tags/v0.2.1-beta.2"
         self.write_record()

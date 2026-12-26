@@ -9,6 +9,7 @@ SDK-1a 增量 `docs/SDK-1a实施设计草案-v1.0.md` §4；GUI-7 增量见本�
       mkapp.py --json <out.bap> <app-dir> # 同打包·机读单行 JSON 信封（SDK-2 §二；
                                           #   亦作 --check/--new 前缀旗标，拒因 exit 1）
       mkapp.py --new <dir> --id <ID>      # 应用脚手架四件（SDK-1a §4.5）
+      mkapp.py --new <dir> --id <ID> --gui # 官方 GUI SDK 脚手架五件
       mkapp.py --selftest                 # 门禁自检（零依赖；挂 just test-host，
                                           #          mkfat --check-fixture 同位）
 
@@ -1502,8 +1503,8 @@ def _scaffold(template: str, app_id: str, slug: str) -> str:
         return source.read().format(app_id=app_id, slug=slug)
 
 
-def do_new(app_dir: str, app_id: str, *, emit: bool = True) -> dict:
-    """--new：脚手架四件（§4.5）。basename(dir) == ID.lower()（id 大写
+def do_new(app_dir: str, app_id: str, *, gui: bool = False, emit: bool = True) -> dict:
+    """--new：脚手架四件或 GUI 五件（§4.5）。basename(dir) == ID.lower()（id 大写
     惯例对齐 demo 双 app）；目录已存在且非空 = 拒（防覆写）。**不含
     bin/ 内容**——产物是「不可打包的源码工程」，构建 ELF 放入 bin/ 后
     才可打包（空 bin/ 会被 build 的「恰一个文件」门禁拒，两步流有意）。"""
@@ -1535,20 +1536,25 @@ def do_new(app_dir: str, app_id: str, *, emit: bool = True) -> dict:
         raise Reject(f"--new: {app_dir} 已存在且非空（防覆写）",
                      code="new.exists", where=app_dir,
                      fix="换新目录或先清空")
+    prefix = "scaffold_gui_" if gui else "scaffold_"
     files = {
-        "manifest.toml": _scaffold("scaffold_manifest.toml.tpl", app_id, slug),
-        "src/main.rs": _scaffold("scaffold_main.rs.tpl", app_id, slug),
-        "Cargo.toml": _scaffold("scaffold_cargo.toml.tpl", app_id, slug),
-        "README.md": _scaffold("scaffold_readme.md.tpl", app_id, slug),
+        "manifest.toml": _scaffold(f"{prefix}manifest.toml.tpl", app_id, slug),
+        "src/main.rs": _scaffold(f"{prefix}main.rs.tpl", app_id, slug),
+        "Cargo.toml": _scaffold(f"{prefix}cargo.toml.tpl", app_id, slug),
+        "README.md": _scaffold(f"{prefix}readme.md.tpl", app_id, slug),
     }
+    if gui:
+        files["views/main.bui"] = _scaffold("scaffold_gui_main.bui.tpl", app_id, slug)
     os.makedirs(os.path.join(app_dir, "src"), exist_ok=True)
     for rel, text in files.items():
+        os.makedirs(os.path.dirname(os.path.join(app_dir, rel)), exist_ok=True)
         with open(os.path.join(app_dir, rel), "w", encoding="utf-8") as f:
             f.write(text)
     # 自产自证：脚手架 manifest 必须过全量门禁（防模板漂移——§4.5 尾约）
     check_manifest_text(files["manifest.toml"])
     if emit:
-        print(f"mkapp: {app_dir} 脚手架四件就绪（{app_id}；构建步骤见 {app_dir}/README.md）")
+        shape = " GUI 五件" if gui else "四件"
+        print(f"mkapp: {app_dir} 脚手架{shape}就绪（{app_id}；构建步骤见 {app_dir}/README.md）")
     return {"dir": app_dir, "id": app_id, "files": sorted(files)}
 
 
@@ -2563,9 +2569,12 @@ def _json_main(args: list[str]) -> int:
     if len(args) == 2 and args[0] == "--check":
         text, code = _json_envelope(
             "check", lambda: check_bap(args[1], emit=False))
+    elif len(args) == 5 and args[0] == "--new" and args[2] == "--id" and args[4] == "--gui":
+        text, code = _json_envelope(
+            "new", lambda: do_new(args[1], args[3], gui=True, emit=False))
     elif len(args) == 4 and args[0] == "--new" and args[2] == "--id":
         text, code = _json_envelope(
-            "new", lambda: do_new(args[1], args[3], emit=False))
+            "new", lambda: do_new(args[1], args[3], gui=False, emit=False))
     elif len(args) == 2 and not args[0].startswith("-"):
         text, code = _json_envelope(
             "build", lambda: build(args[0], args[1], emit=False))
@@ -2620,12 +2629,22 @@ def main() -> int:
             sys.stderr.write(f"mkapp: {e}\n")
             return 1
         return 0
+    if len(args) == 5 and args[0] == "--new" and args[2] == "--id" and args[4] == "--gui":
+        if sign_key or verify_key:
+            sys.stderr.write("mkapp: --new 不收签名面旗标\n")
+            return 2
+        try:
+            do_new(args[1], args[3], gui=True)
+        except Reject as e:
+            sys.stderr.write(f"mkapp: {e}\n")
+            return 1
+        return 0
     if len(args) == 4 and args[0] == "--new" and args[2] == "--id":
         if sign_key or verify_key:
             sys.stderr.write("mkapp: --new 不收签名面旗标\n")
             return 2
         try:
-            do_new(args[1], args[3])
+            do_new(args[1], args[3], gui=False)
         except Reject as e:
             sys.stderr.write(f"mkapp: {e}\n")
             return 1

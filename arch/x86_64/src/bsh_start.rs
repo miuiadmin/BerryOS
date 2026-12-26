@@ -1101,8 +1101,9 @@ pub(super) unsafe fn pipe_transfer(nr: u64, arg: usize, rip: u64, tail: [usize; 
 /// RAM files for the parent shell (`bsh-ramfs`): a flat, reboot-volatile store
 /// beside the read-only archive. Bump-allocated from one pool (no compaction:
 /// removed entries leak their bytes until the table empties), at most
-/// [`RAMFS_CAP`] files of [`RAMFS_FILE_MAX`] bytes each, names ≤ 32 bytes
-/// without `/`, never shadowing an archive entry.
+/// [`RAMFS_CAP`] entries of [`RAMFS_FILE_MAX`] bytes each, keys ≤ 32 bytes in
+/// `/`-separated segments (one trailing slash marks a directory entry and
+/// takes one of the 32 bytes), never shadowing an archive entry.
 #[cfg(feature = "bsh-ramfs")]
 const RAMFS_CAP: usize = 32;
 #[cfg(feature = "bsh-ramfs")]
@@ -1124,6 +1125,11 @@ impl RamEntry {
 
     fn name(&self) -> &[u8] {
         &self.name[..self.name_len]
+    }
+
+    /// Comparison key: the name without its directory suffix (`d/` → `d`).
+    fn key(&self) -> &[u8] {
+        self.name().strip_suffix(b"/").unwrap_or(self.name())
     }
 }
 #[cfg(feature = "bsh-ramfs")]
@@ -1259,19 +1265,19 @@ pub(super) unsafe fn ramfs(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> O
         let archive_count = ARCHIVE_COUNT.load(Ordering::Acquire);
         let table: &'static [ArchiveEntry; ARCHIVE_CAP] = unsafe { &*core::ptr::addr_of!(ARCHIVE_ENTRIES) };
         let archive: &[ArchiveEntry] = &table[..archive_count.min(ARCHIVE_CAP)];
+        // One comparison key for every conflict below: the name without its
+        // directory suffix (`d/` → `d`). Nothing is ever appended to the
+        // caller's fixed-size buffer — a full-length 32-byte file name has no
+        // room for a `/`, and no directory key could carry that name anyway.
+        let body = name.strip_suffix(b"/").unwrap_or(name);
         // Archive entries are read-only: neither a file nor a directory may
-        // take their name (a directory name shadows every entry below it).
-        let shadows_archive = |name: &[u8]| {
-            archive.iter().any(|e| {
-                let a = e.name();
-                if name.ends_with(b"/") {
-                    a.starts_with(name)
-                } else {
-                    a == name || (a.len() > name.len() && a.starts_with(name) && a[name.len()] == b'/')
-                }
-            })
-        };
-        if shadows_archive(name) {
+        // take their name: a directory name shadows every entry below it, and
+        // a directory entry may not shadow an archive file of the same name.
+        let shadows_archive = archive.iter().any(|e| {
+            let a = e.name();
+            a == body || (a.len() > body.len() && a.starts_with(body) && a[body.len()] == b'/')
+        });
+        if shadows_archive {
             return Some(-17); // EEXIST
         }
         if !parents_exist(entries, name) {
@@ -1283,15 +1289,7 @@ pub(super) unsafe fn ramfs(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> O
         }
         // A file and a directory of the same name cannot coexist.
         if existing.is_none() {
-            let mut sibling = [0u8; RAMFS_NAME_MAX];
-            let sibling = if is_dir {
-                &name[..name.len() - 1]
-            } else {
-                sibling[..name.len()].copy_from_slice(name);
-                sibling[name.len()] = b'/';
-                &sibling[..name.len() + 1]
-            };
-            if entries.iter().any(|e| e.name_len != 0 && e.name() == sibling) {
+            if entries.iter().any(|e| e.name_len != 0 && e.key() == body) {
                 return Some(-17);
             }
         }
@@ -1313,6 +1311,12 @@ pub(super) unsafe fn ramfs(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> O
         if end > RAMFS_POOL {
             return Some(-28); // ENOSPC
         }
+        // The table slot is part of the conflict checks: a full table refuses
+        // before a single pool byte moves.
+        let slot = existing.unwrap_or_else(|| entries.iter().position(|e| e.name_len == 0).unwrap_or(RAMFS_CAP));
+        if slot == RAMFS_CAP {
+            return Some(-28);
+        }
         // Validate every source page (≤ 256-byte chunks) before touching the pool.
         let mut at = src;
         let mut left = len;
@@ -1332,10 +1336,6 @@ pub(super) unsafe fn ramfs(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> O
             }
         }
         unsafe { core::ptr::copy_nonoverlapping(src as *const u8, pool[used..].as_mut_ptr().add(old_len), len) };
-        let slot = existing.unwrap_or_else(|| entries.iter().position(|e| e.name_len == 0).unwrap_or(RAMFS_CAP));
-        if slot == RAMFS_CAP {
-            return Some(-28);
-        }
         let table: &mut [RamEntry; RAMFS_CAP] = unsafe { &mut *core::ptr::addr_of_mut!(RAMFS_ENTRIES) };
         let entry = &mut table[slot];
         entry.name[..name_len].copy_from_slice(name);
@@ -1352,16 +1352,19 @@ pub(super) unsafe fn ramfs(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> O
             Some(is_dir) => is_dir,
         };
         let mut name = &want[..tail[0]];
-        // A file name that is not a file may name a directory entry (`d` → `d/`).
+        // A file name that is not a file may name a directory entry (`d` →
+        // `d/`): match on the entry key with its suffix stripped — the
+        // caller's name may already be the full 32 bytes, so nothing is
+        // appended to it.
         if !is_dir {
-            let mut dir = [0u8; RAMFS_NAME_MAX];
-            dir[..name.len()].copy_from_slice(name);
-            dir[name.len()] = b'/';
-            let dir = &dir[..name.len() + 1];
             let found = entries.iter().any(|e| e.name_len != 0 && e.name() == name);
-            if !found && entries.iter().any(|e| e.name_len != 0 && e.name() == dir) {
-                want[..dir.len()].copy_from_slice(dir);
-                name = &want[..dir.len()];
+            if !found {
+                let entry = entries.iter().find(|e| e.name_len != 0 && e.name().ends_with(b"/") && e.key() == name);
+                if let Some(entry) = entry {
+                    let len = entry.name_len;
+                    want[..len].copy_from_slice(entry.name());
+                    name = &want[..len];
+                }
             }
         }
         let Some(i) = entries.iter().position(|e| e.name_len != 0 && e.name() == name) else {

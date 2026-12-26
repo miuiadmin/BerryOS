@@ -4,7 +4,8 @@
 //! `debugserver` 与内核 `kgdb-stub` 共用这一份协议单源。语法以 GDB 用户手册「Remote
 //! Protocol」一章为准（<https://sourceware.org/gdb/current/onlinedocs/gdb.html#Remote-Protocol>），
 //! 这里引的是 Overview、Standard Replies、Stop Reply Packets、Packets、General Query Packets
-//! 五节；号位以 Target Descriptions 下的 AArch64 Features 一节为准。
+//! 五节；号位以 Target Descriptions 下的 AArch64 Features 一节为准。`probe` 模块在抽象
+//! 字节传输上驱动真实会话，并把停止现场交给 `berry-trapface::debug::DebugStopRecord`。
 //!
 //! 家族形态照 berry-aiproto（纯函数、零 unsafe、零依赖、零 IO）；本 crate 连 `alloc`
 //! 也不开——内核上下文里没有堆。`cfg_attr(not(test), no_std)`：库本体 no_std
@@ -42,10 +43,13 @@
 //! - `c [addr]`、`s [addr]`：继续、单步，可带恢复地址。
 //! - `D`、`D;pid`：分离；带进程号时只分离那个进程。
 //! - `qSupported [:特性…]`：互通有无。特性写成 `名字+`、`名字-` 或 `名字=值`。
+//! - `qXfer:features:read:target.xml:offset,length`：读取最小 AArch64 目标描述。
 //! - `Z 类型,addr,kind`、`z 类型,addr,kind`：插入、删去断点与观察点。类型 `0` 是软件断点、
 //!   `1` 是硬件执行断点、`2` 是写观察点、`3` 是读观察点、`4` 是读写观察点；`kind` 是十六
 //!   进制，观察点是盯的字节数，断点由目标解释（没有架构专用的取值就是 `0`）。类型不认识
 //!   回空串；一对 `Z`/`z` 要么都支持要么都不支持，操作要幂等。
+//! - `c[addr];thread:T;generation:G` / `s[addr];thread:T;generation:G` 是 BerryOS 会话扩展；
+//!   线程与停止代数在执行前核对，普通 `c`/`s` 使用当前停止上下文。
 //!
 //! ## 停止应答（Stop Reply Packets 一节）
 //!

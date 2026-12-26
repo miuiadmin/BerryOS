@@ -31,6 +31,26 @@ r"""berry_assemble——产品配置层组装器 v0（V13 实施刀，ADR #82「
                                              #   =<abs> 整条 name=path）。locale
                                              #   等余投放件仍归全产线（读者未在册
                                              #   ——最小刀不预产）
+  berry_assemble.py --product <id> [--out-dir <dir>]
+                     [--release-lock <lock.toml> --input-file core=F
+                      --input-file soc=F --input-file board=F --input-file product=F]
+                                             # v4 刀2：三层拼装 → resolved-plan.json
+                                             #   （见下文「v4 刀2」段）。R11s 片（方向
+                                             #   3.3）：plan 携 release_lock 段——真机板
+                                             #   （tier ≠ sim）无锁只能是 L1 声明
+                                             #   （claim_level = L1_ASSEMBLABLE /
+                                             #   bringup_stage = 0 / 无锁摘要）；带锁须
+                                             #   四份显式输入字节，经 board_check 板 ×
+                                             #   锁 × 产品绑定与 release_lock.admit_lock_file
+                                             #   （= verify_lock_file --l1-machine-check
+                                             #   单源）零错后才记 VERIFIED 与锁摘要。
+                                             #   仿真参考板（tier = sim）不要求发行锁。
+                                             #   实产定稿（--finalize-packed-plan）对
+                                             #   真机板只放行 VERIFIED 计划。仓内不伪造
+                                             #   R11s 锁；合成夹具只存在于自检临时目录。
+                                             #   ARM 产品另产只读形态戳与探测合同
+  berry_assemble.py --inject-product PLAN EMIT ROOTFS INITRD
+                                             # 核计划与实戳后经 cpio_filter 注入
   berry_assemble.py --sample                 # 打印内置样例 product.toml（体验起点）
   berry_assemble.py --selftest               # 自检：合成基准全谱（正例 + 拒面逐型；
                                              #   零构建依赖、零仓外写入）
@@ -134,6 +154,7 @@ v0 范围（最小可用，不做镜像全产线）——对照九步（设计�
 import hashlib
 import os
 import re
+import subprocess
 import sys
 
 from pathlib import Path
@@ -146,6 +167,7 @@ except ModuleNotFoundError:  # CLT python3=3.9 无 tomllib（mkapp/gen_abi 同�
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mkcpio import LINK_PREFIX, load_manifest_full, validate_symlinks  # noqa: E402（V13 数据化接口复用——单加载器纪律）
+from rootfs_variant import VARIANTS as _VARIANTS, derive as _variant_derive  # noqa: E402（禁带闭包按变体投影后的终表判）
 
 ROOT = os.path.dirname(os.path.abspath(__file__))            # .../tools
 REPO = os.path.dirname(ROOT)
@@ -211,14 +233,51 @@ FORMS = CANONICAL_FORMS + ("pc", "server")
 TIER_MODES = ("legacy-profile", "berry-tierface")
 TIER_PROFILES = ("t1", "t2", "t3", "t4", "t5", "t6")
 PRODUCT_KEYS = {"name", "vendor", "board", "form", "desktop_env", "apps", "branding", "capabilities",
-                "defaults", "source", "trust"}
-PRODUCT_DEFERRED = {"services"}                          # [product.services.replace]
+                "defaults", "services", "budget", "source", "trust"}
+PRODUCT_DEFERRED = set()
 APPS_KEYS = {"preset", "priv_grants", "override"}        # G1：override = OEM 三包输入
 APPS_DEFERRED = set()                                     # （priv_grants 原在此，已移入 KEYS）
 BRANDING_KEYS = {"wallpaper", "icon_mask"}
 BRANDING_DEFERRED = {"tokens"}                           # §1.4 token 闭集
 DEFAULTS_KEYS = {"launcher", "locale"}                   # G6：locale 八键收录（§1.5）
 DEFAULTS_DEFERRED = {"scheduler"}                        # §1.5-i18n 已转正；scheduler 归升版
+SERVICE_KEYS = {"selection", "required", "optional", "forbidden"}
+BUDGET_KEYS = {"max_image_mib", "max_ram_mib", "max_boot_ready_ms",
+               "max_idle_wakeups_per_min", "battery_energy_wh",
+               "target_runtime_h", "duty_cycle_profile", "max_wake_latency_ms"}
+BUDGET_GENERIC_KEYS = ("max_image_mib", "max_ram_mib", "max_boot_ready_ms",
+                       "max_idle_wakeups_per_min")
+BUDGET_WATCH_KEYS = ("battery_energy_wh", "target_runtime_h", "duty_cycle_profile",
+                     "max_wake_latency_ms")
+# Product contract provider table.  The table is deliberately small and
+# deterministic: it describes assembly providers, not runtime readiness.
+SERVICE_CAPABILITY_PROVIDERS = {
+    "storage:block": ("drv-block",),
+    "storage:fs": ("svc-fs",),
+    "net:stack": ("drv-net", "vnet"),
+    "mgmt:serial": ("mgmt-serial",),
+    "mgmt:net": ("mgmt-net",),
+    "display:primary": ("guifbd", "drv-display-backend"),
+    "input:touch": ("gui-inputd", "input-touch"),
+    "input:crown": ("gui-inputd", "input-crown"),
+    "input:pointer": ("gui-inputd", "input-pointer"),
+    "input:keyboard": ("gui-inputd", "input-keyboard"),
+    "power:arbiter": ("berry-power",),
+    "thermal:arbiter": ("berry-thermal",),
+}
+# The first two entries are useful mutation fixtures and make the cycle
+# diagnostic deterministic without adding a public schema key.
+SERVICE_REQUIRES = {
+    "svc-fs": ("drv-block",),
+    "mgmt-net": ("drv-net",),
+    "berry-launcher": ("gui-wmd", "gui-inputd", "svc-fs"),
+    "phone-shell": ("berry-launcher",),
+    "tablet-shell": ("berry-launcher",),
+    "desktop-shell": ("gui-wmd", "gui-inputd"),
+    "watch-shell": ("guifbd", "gui-wmd", "gui-inputd"),
+    "cycle-a": ("cycle-b",),
+    "cycle-b": ("cycle-a",),
+}
 PLATFORM_KEYS = {"arch", "feature_level", "build_type", "sideload", "boot",
                  "storage", "profile", "tier_mode"}
 
@@ -278,6 +337,8 @@ TRUST_PK_ENTRY = "etc/trust-pk"   # 装载守卫锚归档名（svcmgr cpio_find 
 # sched_slice_hz 换算 slice_cycles / intent_default 新任务缺省 intent
 # ——内核实施窗 = 调度 lane 收工后，sched/kernel 系并行 lane 占用件）。
 BOOT_PARAMS_ENTRY = "etc/boot-params.toml"
+FORM_ENTRY = "etc/product-form"
+CONTRACT_ENTRY = "etc/product-contract"
 
 
 class Reject(Exception):
@@ -295,6 +356,9 @@ class Product:
         self.form = ""             # 形态轴（五正交规范形态 + 兼容别名；缺省空=未声明）
         self.desktop_env = None    # 可选 bool：可插拔桌面开关（headless 禁止为 true）
         self.capabilities = None   # 产品声明，不是应用授权或探测结果
+        self.services = None       # 产品装配服务正选/禁带声明
+        self.budget = None         # 产品装配预算（不是运行时 READY 结果）
+        self.forbidden_closure = []  # resolve_entries 产物面禁带件匹配结果
         self.profile = ""          # 旧 1D 档位轴（t1..t6；兼容保留）
         self.tier_mode = ""        # 六维能力分级模式（legacy-profile | berry-tierface）
         self.arch = ""
@@ -622,8 +686,199 @@ def _check_product_capabilities(sect):
     return groups
 
 
+def _check_product_services(sect):
+    """Validate the explicit service selection contract.
+
+    Arrays are stored in canonical lexical order.  Required/optional are
+    disjoint by construction; a duplicate in either array is a hard schema
+    error rather than a harmless set conversion.
+    """
+    if not isinstance(sect, dict):
+        raise Reject("product.services: 应为节（键值表）")
+    _reject_unknown("product.services", sect, SERVICE_KEYS, set())
+    selection = sect.get("selection")
+    if not isinstance(selection, str) or selection not in ("explicit", "base-filtered"):
+        raise Reject("product.services.selection: 枚举外值 "
+                     f"{selection!r}（词表 ['explicit', 'base-filtered']）")
+    groups = {}
+    for key in ("required", "optional", "forbidden"):
+        values = sect.get(key, [])
+        if not isinstance(values, list):
+            raise Reject(f"product.services.{key}: 应为字符串数组")
+        for value in values:
+            if not isinstance(value, str) or not value:
+                raise Reject(f"product.services.{key}: 应为非空字符串数组")
+        dups = sorted({value for value in values if values.count(value) > 1})
+        if dups:
+            raise Reject(f"product.services.{key}: 条目重复 {dups}（required/optional/forbidden 查重）")
+        groups[key] = sorted(values)
+    overlap = sorted(set(groups["required"]) & set(groups["optional"]))
+    if overlap:
+        raise Reject(f"product.services.optional: required/optional 重叠 {overlap}（同一服务不得两态声明）")
+    groups["selection"] = selection
+    return {"selection": selection, "required": groups["required"],
+            "optional": groups["optional"], "forbidden": groups["forbidden"]}
+
+
+def _check_product_budget(sect):
+    """Validate bounded, deterministic product assembly budgets."""
+    if not isinstance(sect, dict):
+        raise Reject("product.budget: 应为节（键值表）")
+    _reject_unknown("product.budget", sect, BUDGET_KEYS, set())
+    for key in BUDGET_GENERIC_KEYS:
+        if key not in sect:
+            raise Reject(f"product.budget.{key}: 必填缺失（通用四字段）")
+    # The ranges are assembly-domain bounds, not runtime observations.
+    ranges = {
+        "max_image_mib": (48, 1024),
+        "max_ram_mib": (1, 65535),
+        "max_boot_ready_ms": (1, 600000),
+        "max_idle_wakeups_per_min": (0, 1000000),
+        "battery_energy_wh": (1, 1000),
+        "target_runtime_h": (1, 100000),
+        "max_wake_latency_ms": (0, 600000),
+    }
+    out = {}
+    for key in BUDGET_GENERIC_KEYS:
+        out[key] = _need_u32("product.budget", key, sect[key], *ranges[key])
+    for key in BUDGET_WATCH_KEYS:
+        if key not in sect:
+            continue
+        if key == "duty_cycle_profile":
+            value = sect[key]
+            if not isinstance(value, str) or not value or len(value) > 64:
+                raise Reject(f"product.budget.{key}: 应为 1..=64 字符的非空字符串")
+            out[key] = value
+        else:
+            out[key] = _need_u32("product.budget", key, sect[key], *ranges[key])
+    return out
+
+
+def _find_service_cycle(selected):
+    """Return the first deterministic service cycle, if any."""
+    selected = set(selected)
+    state = {}
+    stack = []
+
+    def visit(node):
+        state[node] = 1
+        stack.append(node)
+        for dep in SERVICE_REQUIRES.get(node, ()):
+            if dep not in selected:
+                continue
+            if state.get(dep, 0) == 1:
+                pos = stack.index(dep)
+                return stack[pos:] + [dep]
+            if state.get(dep, 0) == 0:
+                cycle = visit(dep)
+                if cycle:
+                    return cycle
+        stack.pop()
+        state[node] = 2
+        return None
+
+    for node in sorted(selected):
+        if state.get(node, 0) == 0:
+            cycle = visit(node)
+            if cycle:
+                return cycle
+    return None
+
+
+def _check_product_contract(prod: Product, strict: bool = False) -> None:
+    """Enforce the five-form contract on registry/assembly products.
+
+    Legacy external manifests remain structurally readable.  The registry and
+    full assembly paths pass ``strict=True`` so missing contract sections and
+    form-specific hard rules fail before any plan or rootfs work is emitted.
+    """
+    if not prod.form:
+        return
+    form = normalize_form(prod.form)
+    if not strict:
+        return
+    if form not in CANONICAL_FORMS:
+        # Registry emits the dedicated alias diagnostic in resolve_product.
+        return
+    if prod.services is None:
+        raise Reject("product.services: 必填缺失（五形态装配必须显式 selection/required/optional/forbidden）")
+    if prod.services.get("selection") != "explicit":
+        raise Reject("product.services.selection: 五形态产品必须 = 'explicit'（正选装配）")
+    if prod.capabilities is None:
+        raise Reject("product.capabilities: 必填缺失（五形态产品须显式声明能力）")
+    if prod.budget is None:
+        raise Reject("product.budget: 必填缺失（通用四字段为硬预算合同）")
+    for key in BUDGET_GENERIC_KEYS:
+        if key not in prod.budget:
+            raise Reject(f"product.budget.{key}: 必填缺失（通用四字段）")
+    if prod.image_size_mib > prod.budget["max_image_mib"]:
+        raise Reject("product.budget.max_image_mib: 预算不足（platform.storage.image_size_mib "
+                     f"={prod.image_size_mib} > budget={prod.budget['max_image_mib']}）")
+    if form == "watch":
+        for key in BUDGET_WATCH_KEYS:
+            if key not in prod.budget:
+                raise Reject(f"product.budget.{key}: 必填缺失（watch 电池四字段）")
+
+    required = set(prod.services["required"])
+    optional = set(prod.services["optional"])
+    forbidden = prod.services["forbidden"]
+    if required & optional:
+        # Parser catches this; retain a guard for callers constructing Product.
+        overlap = sorted(required & optional)
+        raise Reject(f"product.services.optional: required/optional 重叠 {overlap}（同一服务不得两态声明）")
+    cycle = _find_service_cycle(required | optional)
+    if cycle:
+        raise Reject("ERR_DEPENDENCY_CYCLE product=%s board=%s\n  chain: product:%s -> %s" %
+                     (prod.name, prod.board, prod.name, " -> ".join(f"service:{n}" for n in cycle)))
+
+    # Static provider resolution is an assembly expectation only.  It must not
+    # be rendered as a runtime READY assertion.
+    for cap in prod.capabilities.get("required", []):
+        providers = SERVICE_CAPABILITY_PROVIDERS.get(cap, ())
+        if not any(provider in required or provider in optional for provider in providers):
+            raise Reject("ERR_MISSING_PROVIDER product=%s board=%s capability=%s\n"
+                         "  chain: product:%s -> capability:%s -> <no provider>" %
+                         (prod.name, prod.board, cap, prod.name, cap))
+
+    if form == "server-headless":
+        if prod.launcher:
+            raise Reject("product.defaults.launcher: server-headless 必须省略（无头产品无图形外壳）")
+        forbidden_set = set(forbidden)
+        for item in ("bin/berry-launcher", "bin/guifbd", "bin/vgpud", "bin/gui-wmd",
+                     "bin/gui-inputd", "bin/gfxdemo", "font/", "symbols/"):
+            if item not in forbidden_set:
+                raise Reject(f"product.services.forbidden: server-headless 缺少禁带件 {item!r}")
+        if any(app.endswith(".bap") for app in prod.preset):
+            raise Reject("product.apps.preset: server-headless 禁止 GUI 应用包")
+    elif form == "watch":
+        for service in ("watch-shell", "berry-power", "berry-thermal"):
+            if service not in required:
+                raise Reject(f"product.services.required: watch 缺少 {service!r}")
+        for cap in ("input:touch",):
+            if cap not in set(prod.capabilities.get("required", [])) | set(prod.capabilities.get("optional", [])):
+                raise Reject(f"product.capabilities: watch 缺少 {cap!r}")
+        if "input:crown" not in set(prod.capabilities.get("required", [])) | set(prod.capabilities.get("optional", [])):
+            raise Reject("product.capabilities: watch 缺少 'input:crown'")
+        if "bin/berry-launcher" not in forbidden:
+            raise Reject("product.services.forbidden: watch 必须禁止 'bin/berry-launcher'")
+    else:
+        shell = {"phone": "phone-shell", "tablet": "tablet-shell", "desktop": "desktop-shell"}[form]
+        for service in (shell, "guifbd", "gui-wmd", "gui-inputd"):
+            if service not in required:
+                raise Reject(f"product.services.required: {form} 缺少图形服务 {service!r}")
+        caps = set(prod.capabilities.get("required", [])) | set(prod.capabilities.get("optional", []))
+        if "display:primary" not in caps:
+            raise Reject(f"product.capabilities: {form} 缺少 'display:primary'")
+        if form == "phone" and "input:touch" not in caps:
+            raise Reject("product.capabilities: phone 缺少 'input:touch'")
+        if form == "tablet" and "input:touch" not in caps:
+            raise Reject("product.capabilities: tablet 缺少 'input:touch'")
+        if form == "desktop" and not {"input:keyboard", "input:pointer"} <= caps:
+            raise Reject("product.capabilities: desktop 必须声明 'input:keyboard' 与 'input:pointer'")
+
+
 def _check_product_section(prod: Product, sect: dict, src_dir: str,
-                           lite: bool = False) -> None:
+                           lite: bool = False, strict: bool = False) -> None:
     """[product] 自由面 v0 子集（预装集/品牌资源路径/默认应用）。lite=True
     时只结构面——文件在席对账（branding 资产/override 件/trust 件/source
     两件套）全部归全量，G4 两段式层界。"""
@@ -663,6 +918,10 @@ def _check_product_section(prod: Product, sect: dict, src_dir: str,
 
     if "capabilities" in sect:
         prod.capabilities = _check_product_capabilities(sect["capabilities"])
+    if "services" in sect:
+        prod.services = _check_product_services(sect["services"])
+    if "budget" in sect:
+        prod.budget = _check_product_budget(sect["budget"])
 
     # [product.apps].preset——预装集（v0 主读面，必填）
     apps = sect.get("apps")
@@ -715,15 +974,26 @@ def _check_product_section(prod: Product, sect: dict, src_dir: str,
     if "trust" in sect:
         _check_trust_section(prod, sect["trust"], src_dir, lite)
 
-    # [product.defaults].launcher——默认应用（Q13 过渡：app/ 或 bin/ 前缀皆合法）
-    defaults = _need_table(sect, "defaults", "product.defaults")
+    # [product.defaults].launcher——默认应用（Q13 过渡：app/ 或 bin/ 前缀皆合法）。
+    # Strict registry products may omit the entire defaults section for the
+    # server-headless form; legacy external manifests retain the old required
+    # table behavior unless the caller explicitly asks for strict validation.
+    defaults = sect.get("defaults")
+    if defaults is None and normalize_form(prod.form) == "server-headless":
+        defaults = {}
+    else:
+        defaults = _need_table(sect, "defaults", "product.defaults")
     _reject_unknown("product.defaults", defaults, DEFAULTS_KEYS, DEFAULTS_DEFERRED)
     launcher = defaults.get("launcher")
-    if not isinstance(launcher, str) or not launcher:
+    if launcher is None and normalize_form(prod.form) == "server-headless":
+        launcher = ""
+    elif not isinstance(launcher, str) or not launcher:
         raise Reject("product.defaults.launcher: 应为非空字符串（必填——v0 默认应用）")
-    if not (launcher.startswith("app/") or launcher.startswith("bin/")):
+    if launcher and not (launcher.startswith("app/") or launcher.startswith("bin/")):
         raise Reject(f"product.defaults.launcher: 应为 app/ 或 bin/ 前缀路径"
                      f"（Q13 过渡：v1 bin/ 合法、.bap 转正后收 app/——got {launcher!r}）")
+    if strict and normalize_form(prod.form) == "server-headless" and launcher:
+        raise Reject("product.defaults.launcher: server-headless 必须省略（无头产品无图形外壳）")
     prod.launcher = launcher
 
     # [product.defaults].locale——i18n 八键（G6 收录；§1.5 定形组；可选节）
@@ -828,7 +1098,7 @@ def _check_platform_section(prod: Product, sect: dict) -> None:
     prod.min_power_atomicity = pa
 
 
-def load_product(path: str, lite: bool = False) -> Product:
+def load_product(path: str, lite: bool = False, strict: bool = False) -> Product:
     """product.toml → 过检视图（步① 清单校验；TOML 解析 + 双键结构 + 逐节
     执法）。lite=True = 两段式第一段（--check-lite，G4）：只结构面执法
     （键集/类型/值域），文件在席对账（branding/override/trust/source 件）
@@ -845,10 +1115,11 @@ def load_product(path: str, lite: bool = False) -> Product:
         raise Reject(f"读 {path} 失败：{e}")
     except tomllib.TOMLDecodeError as e:
         raise Reject(f"{path}: TOML 解析失败：{e}")
-    return validate_product_document(doc, path, lite)
+    return validate_product_document(doc, path, lite, strict)
 
 
-def validate_product_document(doc: dict, path: str, lite: bool = False) -> Product:
+def validate_product_document(doc: dict, path: str, lite: bool = False,
+                              strict: bool = False) -> Product:
     """Validate a parsed snapshot when callers also need its original byte digest."""
     _reject_unknown("(顶层)", doc, TOP_KEYS, set())
     if "schema" not in doc:
@@ -859,8 +1130,9 @@ def validate_product_document(doc: dict, path: str, lite: bool = False) -> Produ
     prod = Product()
     prod.src_dir = os.path.dirname(os.path.abspath(path))
     _check_product_section(prod, _need_table(doc, "product", "product"),
-                           prod.src_dir, lite)
+                           prod.src_dir, lite, strict)
     _check_platform_section(prod, _need_table(doc, "platform", "platform"))
+    _check_product_contract(prod, strict=strict)
     return prod
 
 
@@ -930,6 +1202,10 @@ class Board:
         # classification; keeping the table in the resolved plan lets the
         # assembler audit the expected values without making them authoritative.
         self.hardware_caps = {}
+        self.tier = ""             # sim / bringup / supported（值域执法归 board_check）
+        self.support_level = ""    # L1_ASSEMBLABLE..L4_SUPPORTED（值域执法归 board_check）
+        self.entry_el = None       # x86_64 板省略（BSP §2.1：无 AArch64 特权级概念）
+        self.smmu_enforced = None
 
 
 def _need_u32_range(sect_name: str, key: str, val, lo: int, hi: int) -> int:
@@ -1077,6 +1353,23 @@ def load_board(path: str) -> Board:
         # only passes the already validated expected-capability table through
         # to resolved-plan.json, preserving unknown future add-only fields.
         b.hardware_caps = dict(caps)
+    # R11s 片（方向 3.3）装配准入必读位：只做提取与类型自洽，枚举值域仍归
+    # board_check 单源（禁第二份校验器）。
+    for field in ("tier", "support_level"):
+        value = sect.get(field)
+        if not isinstance(value, str) or not value:
+            raise Reject(f"board.{field}: 应为非空字符串（装配准入必读——"
+                         f"sim/bringup/supported 与 L1..L4 的值域由 board_check "
+                         f"执法；got {value!r}）")
+        setattr(b, field, value)
+    entry_el = sect.get("entry_el")  # x86_64 板省略合法
+    if entry_el is not None and not isinstance(entry_el, str):
+        raise Reject(f"board.entry_el: 应为字符串或省略（got "
+                     f"{type(entry_el).__name__}）")
+    b.entry_el = entry_el
+    if not isinstance(sect.get("smmu_enforced"), bool):
+        raise Reject("board.smmu_enforced: 应为 bool（装配准入必读）")
+    b.smmu_enforced = sect["smmu_enforced"]
     return b
 
 # ---------------------------------------------------------------------------
@@ -1084,9 +1377,110 @@ def load_board(path: str) -> Board:
 # Rust 镜像随刀2b 落）。注册表严格面：products/ 目录内产品 form/profile
 # 双轴必填（schema 层可选、注册表层严格——acme 演练件不在 products/ 故
 # 不受约）。跨层对账：板/产品 arch 同值、引用实件在席。
+# R11s 片（方向 3.3）：plan 携 release_lock 段（锁摘要 / 声明等级 / 启动阶段）
+# ——真机板无锁只能是 L1 声明；带锁须四份显式输入字节过四源准入。
 # ---------------------------------------------------------------------------
 
 import json as _json
+
+
+def _declaration_only(section: dict, board: Board) -> dict:
+    """无锁计划的声明段：真机板只能是 L1；仿真板不借板表等级作发行声明。"""
+    if section["required"] and board.support_level != "L1_ASSEMBLABLE":
+        raise Reject(
+            f"board.support_level: 板表自报 {board.support_level} 却无 release.lock.toml——"
+            f"真机板（tier={board.tier}）没有真实 Core/SoC/Board/Product 四源字节、"
+            f"Stage 0 恢复与设备日志时就只是 L1_ASSEMBLABLE，不得作 L2/L3/L4 声明"
+            f"（BSP §5.1 四元组前置闸门；经验证的锁经 --release-lock 给出）")
+    if section["required"]:
+        section.update(claim_level="L1_ASSEMBLABLE", bringup_stage=0)
+    return section
+
+
+def _require_verified_release(section) -> None:
+    """实产定稿门：真机板镜像计划只许由经验证的四源锁背书。"""
+    if not isinstance(section, dict):
+        raise Reject("release_lock: 出盘计划缺 release_lock 段——须由 --product "
+                     "重新生成（真机板实产须携带已验证的 release.lock.toml）")
+    if section.get("required") is True and section.get("status") != "VERIFIED":
+        raise Reject(
+            "release.lock: 真机板实产定稿须携带已验证的 release.lock.toml"
+            "（--release-lock 与四份 --input-file）——当前 status="
+            f"{section.get('status')!r} 只是 L1 声明计划，不得发布为镜像计划")
+
+
+def admit_release(prod: Product, board: Board, board_path, product_path,
+                  release_lock=None, input_files=None) -> dict:
+    """四源 release.lock 装配准入（BSP §5.1 闸门；BSP §3.3 诚实门）→ plan 的
+    release_lock 段。
+
+    真机板（tier ≠ sim）：
+      - 带 --release-lock：须四份显式 --input-file（core/soc/board/product 各
+        一份，不从仓库字节顶替）；板表 × 锁 × 产品绑定走 board_check.check_file
+        单源，锁结构与四输入字节走 release_lock.admit_lock_file（=
+        verify_lock_file --l1-machine-check：同文件冒充多层、占位来源、全零
+        摘要或提交、重复来源仓皆拒）；零错才记 VERIFIED、锁文件字节摘要、
+        锁内 canonical_sha256、claim_level 与 bringup_stage；
+      - 不带锁：只能是 L1 声明——板表 support_level 须为 L1_ASSEMBLABLE，
+        计划钉 claim_level = L1_ASSEMBLABLE / bringup_stage = 0、无锁摘要。
+    仿真参考板（tier = sim）不要求发行锁，也不借板表等级作发行声明。
+    EL1 × S4 门对两类板一律生效（board_check.check_assembly_admission）。
+    本函数只读调用方给出的锁；仓内不伪造 R11s 锁。离线准入不证明实机通过。
+    """
+    import board_check
+    from release_lock import admit_lock_file  # 不用 import release_lock：会遮蔽同名参数
+
+    board_file, product_file = Path(board_path), Path(product_path)
+    try:
+        with board_file.open("rb") as f:
+            board_data = tomllib.load(f)
+    except OSError as e:
+        raise Reject(f"release.lock 准入读入失败：{e}")
+    section = {
+        "required": board.tier != "sim",
+        "status": "ABSENT",
+        "sha256": None,             # 锁文件原始字节 SHA-256（VERIFIED 才有）
+        "canonical_sha256": None,   # 锁内 supply_chain.canonical_sha256（VERIFIED 才有）
+        "claim_level": None,        # 本计划携带的声明等级（无锁真机板 = L1）
+        "bringup_stage": None,      # 锁的 verification.bringup_stage（无锁真机板 = 0）
+        "board_support_level": board.support_level,
+        "entry_el": board.entry_el,
+        "smmu_enforced": board.smmu_enforced,
+    }
+    if release_lock is None:
+        if input_files:
+            raise Reject("--input-file 仅随 --release-lock 使用（四份显式输入对账的是锁）")
+        errors = board_check.check_assembly_admission(board_data, prod)
+        if errors:
+            raise Reject("release.lock 准入拒（板 × 产品）：" + "；".join(errors))
+        return _declaration_only(section, board)
+    if not isinstance(input_files, dict) or set(input_files) != {"core", "soc", "board", "product"}:
+        raise Reject("--release-lock 须同时给四份显式 --input-file"
+                     "（core、soc、board、product 各一份——不对账的锁只是声明）")
+    errors = board_check.check_file(board_file, Path(release_lock), product_file)
+    if errors:
+        raise Reject(f"release.lock 准入拒（板表 × 锁 × 产品，{release_lock}）："
+                     + "；".join(errors))
+    errors = admit_lock_file(
+        Path(release_lock), {kind: Path(value) for kind, value in input_files.items()})
+    if errors:
+        raise Reject(f"release.lock 准入拒（四份显式输入字节，{release_lock}）："
+                     + "；".join(errors))
+    try:
+        with open(release_lock, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        raise Reject(f"release.lock 读取失败：{e}")
+    doc = tomllib.loads(raw.decode("utf-8"))
+    ver = doc["verification"]
+    section.update(
+        status="VERIFIED",
+        sha256=hashlib.sha256(raw).hexdigest(),
+        canonical_sha256=doc["supply_chain"]["canonical_sha256"],
+        claim_level=ver["claim_level"],
+        bringup_stage=ver.get("bringup_stage", 0),
+    )
+    return section
 
 
 def resolve_product(product_id: str, repo_root: str = "."):
@@ -1100,6 +1494,8 @@ def resolve_product(product_id: str, repo_root: str = "."):
     if not prod_path.is_file():
         raise Reject(f"未知产品 {product_id!r}（{prod_path} 不在席——"
                      f"products/ 目录 = 可组装产品注册表）")
+    # Parse the external-compatible view first so a registry alias gets the
+    # dedicated historical-alias diagnostic before strict form rules run.
     prod = load_product(str(prod_path))
     if not prod.form:
         raise Reject(f"products/{product_id}: product.form 必填缺失"
@@ -1113,6 +1509,10 @@ def resolve_product(product_id: str, repo_root: str = "."):
                      f" 为历史别名（注册表严格面须正式值——多形态规范"
                      f"「新清单使用正式值」；别名仅外部旧清单可读并归一），"
                      f"请改写为 {normalize_form(prod.form)!r}")
+    # Registry products are the strict five-form surface.  Re-read through the
+    # strict parser after the alias/form gate to keep external legacy parsing
+    # compatible while making assembly products fail closed.
+    prod = load_product(str(prod_path), strict=True)
     if not prod.profile and prod.tier_mode != "berry-tierface":
         raise Reject(f"products/{product_id}: platform.profile 必填缺失（或配置 tier_mode=berry-tierface）"
                      f"（注册表严格面——v4 三层产品双轴齐备）")
@@ -1133,13 +1533,17 @@ def resolve_product(product_id: str, repo_root: str = "."):
     return prod, tier, board
 
 
-def resolved_plan_json(prod, tier, board) -> str:
+def resolved_plan_json(prod, tier, board, release) -> str:
     """resolved-plan.json 序列化（确定性：sort_keys + 缩进 2 + 尾换行——
     同输入同字节，火车账本可对账）。"""
+    # This JSON is an assembly expectation snapshot.  It deliberately carries
+    # no runtime READY/UNREADY claim; runtime probing belongs to later evidence
+    # gates.  release_lock 段（R11s 片）只记录锁摘要 / 声明等级 / 启动阶段——
+    # 无锁的真机板计划钉 L1，不借板表等级作发行声明。
     doc = {
         "product": {
             "name": prod.name, "vendor": prod.vendor, "board": prod.board,
-            "form": prod.form, "profile": prod.profile,
+            "form": normalize_form(prod.form), "profile": prod.profile,
         },
         "platform": {
             "arch": prod.arch, "feature_level": prod.feature_level,
@@ -1171,6 +1575,7 @@ def resolved_plan_json(prod, tier, board) -> str:
         "kernel": {"name": prod.kernel_name, "sha": prod.kernel_sha,
                    "measured": prod.kernel_measured,
                    "measured_sha": prod.kernel_measured_sha},
+        "release_lock": dict(release),
         "storage": {
             "image_size_mib": prod.image_size_mib,
             "rootfs_split_mib": prod.rootfs_split_mib,
@@ -1182,6 +1587,16 @@ def resolved_plan_json(prod, tier, board) -> str:
     }
     if prod.capabilities is not None:
         doc["product"]["capabilities"] = prod.capabilities
+    if prod.services is not None:
+        doc["product"]["services"] = {
+            "selection": prod.services["selection"],
+            "required": list(prod.services["required"]),
+            "optional": list(prod.services["optional"]),
+            "forbidden": list(prod.services["forbidden"]),
+            "forbidden_closure": list(prod.forbidden_closure),
+        }
+    if prod.budget is not None:
+        doc["product"]["budget"] = dict(prod.budget)
     return _json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
 
 
@@ -1229,6 +1644,11 @@ def finalize_packed_plan(plan: Path, manifest: Path) -> None:
     digest = packed_kernel_sha(manifest)
     try:
         data = _json.loads(plan.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Reject(f"出盘计划无法定稿：{exc}") from exc
+    # R11s 片：实产定稿门——真机板镜像计划只许由经验证的四源锁背书。
+    _require_verified_release(data.get("release_lock") if isinstance(data, dict) else None)
+    try:
         data["kernel"]["measured"] = True
         data["kernel"]["measured_sha"] = digest
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -1238,11 +1658,20 @@ def finalize_packed_plan(plan: Path, manifest: Path) -> None:
     print(f"resolved-plan: {plan}（packed kernel sha={digest[:12]}）")
 
 
-def do_product(product_id: str, out_dir: str, repo_root: str = ".") -> str:
+def do_product(product_id: str, out_dir: str, repo_root: str = ".",
+               release_lock=None, input_files=None) -> str:
     """--product 模式：三层解析 → resolved-plan.json 落盘（每产品独立
     产物目录防混装）。kernel 真锚对账：仓内建内核在席 → plan 携现算
-    sha（measured_sha）；声明锚占位零（清单先行）时以现算值为产线准绳。"""
+    sha（measured_sha）；声明锚占位零（清单先行）时以现算值为产线准绳。
+    R11s 片：先过 admit_release（四源锁准入 / 无锁真机板钉 L1），plan 携
+    release_lock 段。"""
     prod, tier, board = resolve_product(product_id, repo_root)
+    root = Path(repo_root)
+    release = admit_release(
+        prod, board,
+        root / "tools" / "boards" / f"{prod.board}.toml",
+        root / "products" / product_id / "product.toml",
+        release_lock, input_files)
     # tools/paths.sh kernel 只解析 aarch64-unknown-none 构建树：x86_64 产品不得
     # 把 ARM64 内核摘要记成自己的真锚（跨架构假锚——plan 会被实产当准绳）；
     # x86 内核度量路径归 x86 BSP/实产 slice，在此之前锚保持声明占位。
@@ -1253,12 +1682,15 @@ def do_product(product_id: str, out_dir: str, repo_root: str = ".") -> str:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     plan_path = out / "resolved-plan.json"
-    plan_path.write_text(resolved_plan_json(prod, tier, board),
+    plan_path.write_text(resolved_plan_json(prod, tier, board, release),
                          encoding="utf-8")
+    locked = f" sha256={release['sha256'][:12]}" if release["sha256"] else ""
     print(f"resolved-plan: {plan_path}"
           f"（product={prod.name} form={prod.form} tier={tier.tier}"
           f" board={board.id} kernel_measured={prod.kernel_measured}"
-          f"{' sha=' + ksha[:12] if ksha else ''}）")
+          f"{' sha=' + ksha[:12] if ksha else ''}；release_lock={release['status']}"
+          f" claim_level={release['claim_level']} bringup_stage={release['bringup_stage']}"
+          f"{locked}）")
     return str(plan_path)
 
 
@@ -1383,7 +1815,29 @@ def resolve_entries(prod: Product, base_manifest: str, user_dir: str):
                    if os.path.isabs(path)
                    else "基座表 path 相对 user/——先 just build-user")
             raise Reject(f"rootfs 条目 {name}: 构建树缺席 {local}（{why}）")
-    if prod.launcher not in final and prod.launcher not in symlinks:
+    if prod.services:
+        forbidden = prod.services.get("forbidden", [])
+
+        def denied(name):
+            return any((pattern.endswith("/") and name.startswith(pattern)) or
+                       (not pattern.endswith("/") and name == pattern)
+                       for pattern in forbidden)
+
+        # 禁带闭包按**变体投影后的终表**判：无头/手表产品的真实 rootfs 由
+        # tools/rootfs_variant.py 从基座表派生（正选锚点），基座表里未被正选的
+        # GUI 件不是残留；GUI 形态（phone/tablet/desktop）不投影，全表即终表。
+        variant = {"server-headless": "server-headless", "watch": "watch"}.get(prod.form)
+        if variant:
+            shipped, shipped_links = _variant_derive(dict(final), dict(symlinks), _VARIANTS[variant])
+        else:
+            shipped, shipped_links = final, symlinks
+        prod.forbidden_closure = sorted(
+            name for name in list(shipped) + list(shipped_links) if denied(name)
+        )
+        if prod.forbidden_closure:
+            raise Reject("product.services.forbidden: 禁带件残留 "
+                         f"{prod.forbidden_closure}（变体投影后的装配终表/符号链接闭包非空）")
+    if prod.launcher and prod.launcher not in final and prod.launcher not in symlinks:
         raise Reject(f"product.defaults.launcher: {prod.launcher!r} 不在 rootfs 终表"
                      f"（须指向预装集 app/ 条目或基座 bin/ 条目——schema §1.4）")
     if symlinks:
@@ -1416,6 +1870,24 @@ def build_plan(prod: Product, items: list, n_base: int, pr: int, level: int,
         f" build_type={prod.build_type} sideload={prod.sideload}）",
         seg + "——排序 = 整条 name=path（mkcpio CLI 现役语义，步④）",
     ]
+    if prod.capabilities is not None:
+        lines.append(
+            "berry-assemble: product contract capabilities "
+            f"required={prod.capabilities['required']} optional={prod.capabilities['optional']}"
+            "（assembly expectation；不代表 runtime READY）"
+        )
+    if prod.services is not None:
+        lines.append(
+            "berry-assemble: product contract services "
+            f"selection={prod.services['selection']} required={prod.services['required']} "
+            f"optional={prod.services['optional']} forbidden={prod.services['forbidden']} "
+            f"forbidden_closure={prod.forbidden_closure}（assembly expectation；不代表 runtime READY）"
+        )
+    if prod.budget is not None:
+        lines.append(
+            f"berry-assemble: product contract budget {prod.budget}"
+            "（assembly expectation；不代表 runtime READY）"
+        )
     for item in items:
         name, _, path = item.partition("=")
         if path.startswith(LINK_PREFIX):  # 符号链接（uubox 多入口刀）
@@ -1496,7 +1968,7 @@ def build_plan(prod: Product, items: list, n_base: int, pr: int, level: int,
 def _validate_all(path: str, base_manifest: str, user_dir: str):
     """全量面（两段式第二段，G4）：结构（load）⊕ 产物（基座对账 +
     kernel 锚现算对账——件缺不拒、注记）。"""
-    prod = load_product(path)
+    prod = load_product(path, strict=True)
     items, n_base = resolve_entries(prod, base_manifest, user_dir)
     measure_kernel_anchor(prod)   # G7：件缺 = False 不拒；件在不等 = loud 拒
     return prod, items, n_base
@@ -1556,6 +2028,59 @@ def serialize_boot_params(prod: Product) -> bytes:
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
+# P1 probe mask, in svcmgr::product_ready::PROBES order. Unknown claims set
+# the uninstrumented bit instead of disappearing from the runtime contract.
+PROBE_KEYS = (
+    ("storage:block", "drv-block"), ("mgmt:net", "mgmt-net"),
+    ("mgmt:serial", "mgmt-serial", "bsh"), ("net:stack", "drv-net"),
+    ("display:primary",), ("svc-fs", "storage:fs"), ("devmgr",),
+    ("guifbd",), ("gui-inputd",), ("gui-wmd",), ("watch-shell",),
+    ("berry-launcher", "desktop-shell", "phone-shell", "tablet-shell"),
+    ("berry-launcher",), ("berry-power", "power:arbiter"), ("svcmgr",),
+)
+
+
+def probe_mask(keys):
+    names = set(keys)
+    bits = sum(1 << i for i, group in enumerate(PROBE_KEYS) if names.intersection(group))
+    if names.difference(*PROBE_KEYS):
+        bits |= 1 << 15
+    return bits.to_bytes(2, "little")
+
+
+def product_files(form, name, board, services, capabilities):
+    """Only a name reaches the kernel. The separately bound probe list is for svcmgr."""
+    if form not in CANONICAL_FORMS or not services or not capabilities:
+        raise Reject("invalid product-form or missing product contract")
+    stamp = form.encode("ascii")
+    masks = b"".join(probe_mask([*services[p], *capabilities[p]]) for p in ("required", "optional"))
+    body = b"P1" + masks + bytes([len(board)]) + (board + name).encode("ascii")
+    # Bind both files, without another copy of the form or a runtime verdict.
+    contract = hashlib.sha256(stamp + b"\n" + body).digest() + body
+    if len(contract) > 128:
+        raise Reject("product-contract exceeds svcmgr 128B window")
+    return {FORM_ENTRY: stamp, CONTRACT_ENTRY: contract}
+
+
+def inject_product(plan: Path, emit: Path, rootfs: Path, initrd: Path) -> None:
+    """Pack and verify the actual newc bytes, not just the names passed to the encoder."""
+    from cpio_filter import FilterError, MODE_REG, add_entries, parse_entries_typed
+    try:
+        p = _json.loads(plan.read_text(encoding="utf-8"))["product"]
+        expected = product_files(p["form"], p["name"], p["board"], p["services"], p["capabilities"])
+        additions = [(key.encode(), emit / key) for key in expected]
+        if (emit / BOOT_PARAMS_ENTRY).is_file():
+            additions.append((BOOT_PARAMS_ENTRY.encode(), emit / BOOT_PARAMS_ENTRY))
+        blob, _ = add_entries(rootfs.read_bytes(), additions)
+        entries = parse_entries_typed(blob)
+        for key, wanted in expected.items():
+            if [(v, mode) for k, v, mode in entries if k == key.encode()] != [(wanted, MODE_REG)]:
+                raise Reject(f"resolved-plan.json / {key} mismatch")
+        initrd.write_bytes(blob)
+    except (FilterError, OSError, KeyError, ValueError, TypeError) as exc:
+        raise Reject(f"product cpio injection failed: {exc}") from exc
+
+
 def do_emit(path: str, out_dir: str, pr: int,
             base_manifest: str, user_dir: str) -> None:
     """--emit 最小产件面（G5 产品链最后一毫米——42 号 risks「产品链接线
@@ -1565,8 +2090,8 @@ def do_emit(path: str, out_dir: str, pr: int,
     消费形态（mkcpio 条目形，stdout 末行给出）：把产件以
     `etc/boot-params.toml=<abs>` 整条 name=path 并入 rootfs 条目集——
     与 override/trust 条目同形（mkcpio CLI 现役语义，无第二映射）。
-    空 params = 零产件零目录（缺省零扰动合同——内核侧件缺静默缺省的
-    投放面配套）。locale 等余投放件不在此产（读者未在册——最小刀，
+    空 params = 不产 boot-params；ARM 产品形态戳独立于参数。
+    locale 等余投放件不在此产（读者未在册——最小刀，
     全产线归 V13 后续刀）。"""
     pr = validate_platform_revision(pr)
     level = _platform_level()
@@ -1574,6 +2099,12 @@ def do_emit(path: str, out_dir: str, pr: int,
     user_disp = os.path.relpath(user_dir)
     for line in build_plan(prod, items, n_base, pr, level, user_disp):
         print(line)
+    if prod.form and prod.arch == "aarch64":
+        for key, data in product_files(normalize_form(prod.form), prod.name, prod.board,
+                                       prod.services, prod.capabilities).items():
+            target = Path(out_dir) / key
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
     if not prod.params:
         print("berry-assemble: emit 空 params 零产件（缺省零扰动——"
               "不产 etc/boot-params.toml，内核侧静默缺省态）")
@@ -1869,9 +2400,9 @@ def selftest() -> int:
             ("坏节名（未知顶层键先咬）", "[product]\n", "[productx]\n", "未知键"),
             ("product 未知键", 'board   = "qemu-virt"', 'boardx  = "qemu-virt"',
              "product: 未知键"),
-            ("product 在册未收录（services）", "[product.apps]",
+            ("product.services 未知键", "[product.apps]",
              '[product.services.replace]\nsvc-fs = "app/X.bap"\n\n[product.apps]',
-             "未收录"),
+             "未知键"),
             ("name 25B", 'name    = "sample-rich"',
              'name    = "' + "a" * 25 + '"', "product.name"),
             ("name 坏字符", 'name    = "sample-rich"', 'name    = "bad name!"',
@@ -2542,6 +3073,9 @@ snapshot_max_bytes = 0
 id = "qemu-virt"
 soc = "virt"
 arch = "aarch64"
+tier = "sim"
+support_level = "L2_SIM_BOOTED"
+smmu_enforced = false
 [boot_protocol]
 kind = "uefi-berryboot"
 [dram_policy]
@@ -2654,10 +3188,15 @@ min_ram_mib = 128
             second = Path(do_product(r11s, str(r11s_repo / "second"), str(r11s_repo))).read_bytes()
             plan = _json.loads(first)
             leg(first == second, "R11s 真实三层配方同输入同计划")
-            leg(plan["product"] == {"name": "berryos-r11s-phone", "vendor": "berryos",
-                "board": "qcom-sdm660-r11s", "form": "phone", "profile": "t3"}
+            leg(plan["product"]["name"] == "berryos-r11s-phone"
+                and plan["product"]["vendor"] == "berryos"
+                and plan["product"]["board"] == "qcom-sdm660-r11s"
+                and plan["product"]["form"] == "phone"
+                and plan["product"]["profile"] == "t3"
+                and plan["product"]["services"]["selection"] == "explicit"
+                and plan["product"]["budget"]["max_image_mib"] == 128
                 and plan["platform"] == {"arch": "aarch64", "feature_level": "rich",
-                                         "build_type": "userdebug", "sideload": False},
+                                          "build_type": "userdebug", "sideload": False},
                 "R11s 手机产品引用与平台声明")
             board = dict(plan["board"])
             caps = board.pop("hardware_caps", None)
@@ -2681,6 +3220,11 @@ min_ram_mib = 128
                                    "measured": False, "measured_sha": None}
                 and plan["storage"]["image_size_mib"] == 128,
                 "R11s 只声明原盘计划与占位锚，不伪造度量")
+            leg(plan["release_lock"] == {
+                    "required": True, "status": "ABSENT", "sha256": None, "canonical_sha256": None,
+                    "claim_level": "L1_ASSEMBLABLE", "bringup_stage": 0,
+                    "board_support_level": "L1_ASSEMBLABLE", "entry_el": "el1", "smmu_enforced": False},
+                "R11s 计划携 release_lock 段：真机板无锁只能是 L1 声明（无锁摘要）")
         except (Reject, OSError, ValueError, KeyError) as exc:
             leg(False, f"R11s 真实三层配方计划失败：{exc}")
         selected = r11s_repo / recipe
@@ -2689,6 +3233,106 @@ min_ram_mib = 128
         leg_reject("R11s 合法架构值错配", "跨层 arch 不符",
                    lambda: do_product(r11s, str(r11s_repo / "wrong"), str(r11s_repo)))
         leg(not (r11s_repo / "wrong/resolved-plan.json").exists(), "R11s 架构错配无计划产出")
+
+        # ---- R11s 片（方向 3.3）：四源 release.lock 装配准入 + EL1 / 零摘要诚实门 ----
+        # 合成锁与四输入只在临时目录生成，不是实机证据；仓内不伪造 R11s 锁。
+        from release_lock import _sample_spec, generate_lock, sha256_file
+
+        registry = selected
+        board_copy = r11s_repo / "tools/boards/qcom-sdm660-r11s.toml"
+        pristine, board_pristine = raw, board_copy.read_bytes()
+        registry.write_bytes(pristine)  # 复位上面架构错配腿的改写
+        s4 = pristine.replace(b'optional = ["input:keyboard", "input:pointer"]',
+                              b'optional = ["input:keyboard", "input:pointer", "compat:t3-microvm"]', 1)
+        assert s4 != pristine  # 腿锚串在席（模板漂移护栏）
+        registry.write_bytes(s4)
+        leg_reject("R11s（entry_el = el1）拒 S4 能力", "S4",
+                   lambda: do_product(r11s, str(r11s_repo / "s4"), str(r11s_repo)))
+        registry.write_bytes(pristine)
+        board_copy.write_bytes(board_pristine.replace(
+            b'\nsupport_level = "L1_ASSEMBLABLE"\n', b'\nsupport_level = "L2_SIM_BOOTED"\n', 1))
+        assert board_copy.read_bytes() != board_pristine  # 改的是键而非头注里的同名提及
+        leg_reject("真机板自报 L2、零锚且无锁", "L1 占位",
+                   lambda: do_product(r11s, str(r11s_repo / "l2-zero"), str(r11s_repo)))
+        measured = pristine.replace(
+            b"KERNEL.ELF@sha256:" + b"0" * 64,
+            b"KERNEL.ELF@sha256:" + hashlib.sha256(b"synthetic kernel").hexdigest().encode("ascii"), 1)
+        assert measured != pristine  # 腿锚串在席（模板漂移护栏）
+        registry.write_bytes(measured)
+        leg_reject("真机板自报 L2 却拿不出发行锁", "L1_ASSEMBLABLE",
+                   lambda: do_product(r11s, str(r11s_repo / "l2"), str(r11s_repo)))
+        board_copy.write_bytes(board_pristine)
+        registry.write_bytes(pristine)
+        leg(not any((r11s_repo / d).exists() for d in ("s4", "l2", "l2-zero")),
+                "R11s 准入拒时不落计划目录")
+        leg_reject("带锁却缺四份显式输入", "显式 --input-file",
+                   lambda: do_product(r11s, str(r11s_repo / "noinput"), str(r11s_repo),
+                                      release_lock=str(r11s_repo / "none.lock.toml")))
+        leg_reject("无锁却带 --input-file", "仅随 --release-lock",
+                   lambda: do_product(r11s, str(r11s_repo / "orphan"), str(r11s_repo),
+                                      input_files={"core": str(registry)}))
+
+        def synthetic_lock(name: str, level: str, *, alias: bool = False):
+            """合成 L 级锁（宿主自检夹具，不是 R11s 的发行记录）。alias = 四层
+            指向同一文件（仓内产品字节），冒充四个独立来源。"""
+            spec = _sample_spec(level)
+            spec["build_type"] = "userdebug"
+            spec["inputs"]["product"].update(
+                id="berryos-r11s-phone", vendor="berryos",
+                manifest_sha256=hashlib.sha256(pristine).hexdigest())
+            bundle = r11s_repo / name
+            bundle.mkdir()
+            files = {}
+            for kind in ("core", "soc", "board"):
+                files[kind] = bundle / f"{kind}.bin"
+                files[kind].write_bytes(f"synthetic {kind} input".encode("ascii"))
+            files["product"] = registry
+            for kind, field in (("core", "artifact_sha256"), ("soc", "artifact_sha256"),
+                                ("board", "artifact_sha256"), ("product", "manifest_sha256")):
+                spec["inputs"][kind]["repo"] = f"https://git.example.org/berry/{kind}.git"
+                spec["inputs"][kind][field] = sha256_file(files[kind])[0]
+            if alias:
+                shared = sha256_file(registry)[0]
+                for kind, field in (("core", "artifact_sha256"), ("soc", "artifact_sha256"),
+                                    ("board", "artifact_sha256"), ("product", "manifest_sha256")):
+                    spec["inputs"][kind][field] = shared
+                files = dict.fromkeys(files, registry)
+            lock = bundle / "release.lock.toml"
+            lock.write_text(generate_lock(spec)[1], encoding="utf-8")
+            return lock, {kind: str(path) for kind, path in files.items()}
+
+        lock, inputs = synthetic_lock("l1-lock", "L1_ASSEMBLABLE")
+        try:
+            one = Path(do_product(r11s, str(r11s_repo / "locked-a"), str(r11s_repo),
+                                  release_lock=str(lock), input_files=inputs)).read_bytes()
+            two = Path(do_product(r11s, str(r11s_repo / "locked-b"), str(r11s_repo),
+                                  release_lock=str(lock), input_files=inputs)).read_bytes()
+            section = _json.loads(one)["release_lock"]
+            lock_doc = tomllib.loads(lock.read_text(encoding="utf-8"))
+            leg(one == two, "带锁计划确定性（同锁、同四输入、同字节）")
+            leg(section["status"] == "VERIFIED" and section["required"] is True
+                and section["sha256"] == hashlib.sha256(lock.read_bytes()).hexdigest()
+                and section["canonical_sha256"] == lock_doc["supply_chain"]["canonical_sha256"]
+                and section["claim_level"] == "L1_ASSEMBLABLE" and section["bringup_stage"] == 0
+                and section["entry_el"] == "el1" and section["smmu_enforced"] is False,
+                "经验证的 L1 锁：plan 携锁摘要 / canonical / claim_level / bring-up 阶段")
+        except (Reject, OSError, ValueError, KeyError) as exc:
+            leg(False, f"四源锁正例被拒：{exc}")
+        alias_lock, alias_inputs = synthetic_lock("alias-lock", "L1_ASSEMBLABLE", alias=True)
+        leg_reject("四层同一文件冒充独立来源", "同一文件",
+                   lambda: do_product(r11s, str(r11s_repo / "alias"), str(r11s_repo),
+                                      release_lock=str(alias_lock), input_files=alias_inputs))
+        leg(not (r11s_repo / "alias").exists(), "同文件四层被拒时不落计划目录")
+        # 实产定稿门：无锁的真机板计划只是 L1 声明，不得定稿为镜像计划。
+        packed = Path(td) / "r11s-packed.manifest.txt"
+        packed.write_text("item path=/KERNEL.ELF sha256=" + "b" * 64 + " size=000000123\n",
+                          encoding="ascii")
+        leg_reject("真机板无锁计划不得定稿为镜像计划", "release.lock",
+                   lambda: finalize_packed_plan(r11s_repo / "first/resolved-plan.json", packed))
+        stale = Path(td) / "stale-plan.json"
+        stale.write_text('{"product": {}}\n', encoding="utf-8")
+        leg_reject("缺 release_lock 段的旧计划不得定稿", "缺 release_lock 段",
+                   lambda: finalize_packed_plan(stale, packed))
         leg_reject("未知产品", "未知产品",
                    lambda: resolve_product("no-such", "."))
         # 夹具仓（tempdir）：注册表严格面 + 引用缺件 + 跨层不符
@@ -2711,6 +3355,23 @@ name = "mini-x"
 vendor = "o"
 board = "qemu-virt"
 form = "phone"
+[product.apps]
+preset = []
+[product.defaults]
+launcher = "bin/berry-launcher"
+[product.capabilities]
+required = ["display:primary", "input:touch", "power:arbiter", "storage:block", "storage:fs", "thermal:arbiter"]
+optional = ["input:pointer"]
+[product.services]
+selection = "explicit"
+required = ["berry-launcher", "berry-power", "berry-thermal", "devmgr", "drv-block", "guifbd", "gui-inputd", "gui-wmd", "phone-shell", "svcmgr", "svc-fs"]
+optional = []
+forbidden = []
+[product.budget]
+max_image_mib = 96
+max_ram_mib = 512
+max_boot_ready_ms = 1500
+max_idle_wakeups_per_min = 60
 [platform]
 profile = "t3"
 arch = "aarch64"
@@ -2723,10 +3384,6 @@ kernel = "KERNEL.ELF@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495
 image_size_mib = 96
 rootfs_split_mib = 32
 min_power_atomicity = "p0"
-[product.apps]
-preset = []
-[product.defaults]
-launcher = "bin/berry-launcher"
 """
         with open(os.path.join(mini_repo, "products", "x", "product.toml"),
                   "w", encoding="utf-8") as f:
@@ -2793,12 +3450,34 @@ launcher = "bin/berry-launcher"
             leg(doc["tier"]["tier"] == "t3" and doc["board"]["id"] == "qemu-virt"
                 and doc["product"]["form"] == "phone",
                 "resolved-plan 结构（product/tier/board 三顶层段）")
+            leg(doc["release_lock"] == {
+                    "required": False, "status": "ABSENT", "sha256": None, "canonical_sha256": None,
+                    "claim_level": None, "bringup_stage": None, "board_support_level": "L2_SIM_BOOTED",
+                    "entry_el": None, "smmu_enforced": False},
+                "夹具仿真板计划：不要求发行锁、不借板表等级作发行声明")
         except Reject as e:
             leg(False, f"do_product 被拒：{e}")
         manifest = Path(td) / "packed.manifest.txt"
         row = f"item path=/KERNEL.ELF sha256={'b' * 64} size=000000123"
         manifest.write_text(row + "\n", encoding="ascii")
         plan = Path(o1) / "resolved-plan.json"
+        from mkcpio import build_archive
+        emit = Path(td) / "stamp-test"
+        (emit / "etc").mkdir(parents=True)
+        p = doc["product"]
+        files = product_files(p["form"], p["name"], p["board"], p["services"], p["capabilities"])
+        for key, data in files.items():
+            (emit / key).write_bytes(data)
+        rootfs, initrd = emit / "rootfs.cpio", emit / "initrd.cpio"
+        rootfs.write_bytes(build_archive([(b"bin/bsh", b"fixture")]))
+        inject_product(plan, emit, rootfs, initrd)
+        leg(initrd.is_file() and files[FORM_ENTRY] == b"phone", "product-form name only")
+        initrd.unlink()
+        for key in files:
+            (emit / key).write_bytes(b"watch")
+            leg_reject("plan/stamp mismatch", key, lambda: inject_product(plan, emit, rootfs, initrd))
+            leg(not initrd.exists(), "bad stamp never published")
+            (emit / key).write_bytes(files[key])
         finalize_packed_plan(plan, manifest)
         packed = _json.loads(plan.read_text(encoding="utf-8"))
         leg(packed["kernel"]["measured"] is True
@@ -2813,14 +3492,10 @@ launcher = "bin/berry-launcher"
             leg_reject("坏打包清单原样报错、不回退", message, lambda: packed_kernel_sha(manifest))
 
         declared_path = Path(mini_repo) / "products/x/product.toml"
-        declared_path.write_text(x_prod + '\n[product.capabilities]\n'
-                                 'required = ["storage:block", "mgmt:serial"]\n'
-                                 'optional = ["mgmt:net"]\n', encoding="utf-8")
+        declared_path.write_text(x_prod, encoding="utf-8")
         declared = _json.loads(Path(do_product("x", o2, mini_repo)).read_text(encoding="utf-8"))
-        leg("capabilities" not in doc["product"]
-            and declared["product"].pop("capabilities") == {
-                "required": ["mgmt:serial", "storage:block"], "optional": ["mgmt:net"]}
-            and declared == doc, "能力声明只在显式声明时进入布局计划")
+        leg(declared["product"]["capabilities"] == doc["product"]["capabilities"]
+            and declared == doc, "能力声明在确定性布局计划中保持 canonical 顺序")
 
         # v4 刀2 真锚对账：仓内建内核在席 → plan kernel 段携 measured_sha
         try:
@@ -2829,10 +3504,20 @@ launcher = "bin/berry-launcher"
             b3 = open(os.path.join(o3, "resolved-plan.json"), "rb").read()
             d3 = _json.loads(b3.decode("utf-8"))
             k3 = d3["kernel"]
-            leg(k3["measured"] is True
-                and isinstance(k3["measured_sha"], str) and len(k3["measured_sha"]) == 64
-                and k3["measured_sha"] != k3["sha"],
+            kernel_present = os.path.isfile(subprocess.check_output(
+                ["bash", "tools/paths.sh", "kernel"], text=True,
+                cwd=".").strip())
+            leg((kernel_present and k3["measured"] is True
+                 and isinstance(k3["measured_sha"], str) and len(k3["measured_sha"]) == 64
+                 and k3["measured_sha"] != k3["sha"])
+                or (not kernel_present and k3["measured"] is False
+                    and k3["measured_sha"] is None),
                 "kernel 真锚对账（仓内建内核现算 sha 进 plan——占位声明锚并存）")
+            leg(d3["release_lock"] == {
+                    "required": False, "status": "ABSENT", "sha256": None, "canonical_sha256": None,
+                    "claim_level": None, "bringup_stage": None, "board_support_level": "L2_SIM_BOOTED",
+                    "entry_el": "el2", "smmu_enforced": False},
+                "仓内仿真板（qemu-virt）计划：不要求发行锁、不作发行声明")
         except Reject as e:
             leg(False, f"真锚对账被拒：{e}")
 
@@ -2862,6 +3547,13 @@ def main() -> int:
     args = sys.argv[1:]
     if args == ["--selftest"]:
         return selftest()
+    if len(args) == 5 and args[0] == "--inject-product":
+        try:
+            inject_product(*map(Path, args[1:]))
+        except Reject as exc:
+            sys.stderr.write(f"berry-assemble: {exc}\n")
+            return 1
+        return 0
     if len(args) == 3 and args[0] == "--finalize-packed-plan":
         try:
             finalize_packed_plan(Path(args[1]), Path(args[2]))
@@ -2880,17 +3572,40 @@ def main() -> int:
             return 2
         product_id = args[1]
         out_dir = "out/products/" + product_id
+        release_lock = None
+        input_files: dict[str, str] = {}
         j = 2
         while j < len(args):
             if args[j] == "--out-dir" and j + 1 < len(args):
                 out_dir = args[j + 1]
                 j += 2
                 continue
+            if args[j] == "--release-lock" and j + 1 < len(args):
+                if release_lock is not None:
+                    sys.stderr.write("berry-assemble: --release-lock 只收一份锁\n")
+                    return 2
+                release_lock = args[j + 1]
+                j += 2
+                continue
+            if args[j] == "--input-file" and j + 1 < len(args):
+                # R11s 片：四份显式输入字节（core / soc / board / product 各一份）。
+                kind, sep, value = args[j + 1].partition("=")
+                if not sep or not value or kind not in ("core", "soc", "board", "product") \
+                        or kind in input_files:
+                    sys.stderr.write("berry-assemble: --input-file 须指定唯一的 "
+                                     "core、soc、board、product=FILE"
+                                     f"（got {args[j + 1]!r}）\n")
+                    return 2
+                input_files[kind] = value
+                j += 2
+                continue
             sys.stderr.write(f"berry-assemble: 未知参数 {args[j]!r}"
-                             f"（--product <id> [--out-dir <dir>]）\n")
+                             f"（--product <id> [--out-dir <dir>] "
+                             f"[--release-lock <lock.toml> --input-file <kind>=<file>…]）\n")
             return 2
         try:
-            do_product(product_id, out_dir)
+            do_product(product_id, out_dir, release_lock=release_lock,
+                       input_files=input_files or None)
             return 0
         except Reject as e:
             sys.stderr.write(f"berry-assemble: {e}\n")

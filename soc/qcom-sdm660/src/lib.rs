@@ -10,7 +10,8 @@
 
 use berry_dtbface::board::{BoardDesc, EarlyConsole, GicVersion, MmioBus, PsciConduit};
 use berry_dtbface::{
-    parse_dram_regions, parse_nomap_regions, subtract_nomap, MemRegion, MAX_DRAM_REGIONS,
+    parse_dram_regions, parse_nomap_regions, subtract_nomap, EarlyPlatformPlan, EarlyPsciMethod,
+    EarlyUartKind, MemRegion, MAX_DRAM_REGIONS,
 };
 
 /// OPPO R11s (Qualcomm SDM660) 板级描述符（与 `tools/boards/qcom-sdm660-r11s.toml` 同步）。
@@ -35,35 +36,71 @@ pub const UARTDM_SR_TXRDY: u32 = 1 << 2;
 pub const UARTDM_SR_TXEMT: u32 = 1 << 3;
 const TX_SPIN_CAP: usize = 65_536;
 
+/// Runtime SDM660 resources selected from the ABL DTB.  The static board
+/// descriptor above remains a packaging fallback; this value is the only one
+/// accepted by the Stage 1 runtime path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sdm660Runtime {
+    pub uart_base: u64,
+    pub gicd_base: u64,
+    pub gicr_base: u64,
+    pub timer_frequency_hz: Option<u64>,
+    pub psci: Option<PsciConduit>,
+}
+
+pub fn select_runtime_resources(plan: &EarlyPlatformPlan) -> Option<Sdm660Runtime> {
+    let uart = plan.uart?;
+    if plan.uart_kind != Some(EarlyUartKind::UartDm) {
+        return None;
+    }
+    let gicd = plan.gicd?;
+    let gicr = plan.gicr?;
+    Some(Sdm660Runtime {
+        uart_base: uart.base,
+        gicd_base: gicd.base,
+        gicr_base: gicr.base,
+        timer_frequency_hz: (plan.timer_frequency_hz != 0).then_some(plan.timer_frequency_hz),
+        psci: plan.psci.map(|p| match p.method {
+            EarlyPsciMethod::Smc => PsciConduit::Smc,
+            EarlyPsciMethod::Hvc => PsciConduit::Hvc,
+        }),
+    })
+}
+
 /// 高通 QUP UARTDM 早期控制台（MMIO 经 [`MmioBus`] 注入，零 `unsafe` 可宿主机单测）。
 pub struct QcomUartDm<'a, B: MmioBus> {
     bus: &'a B,
+    base: usize,
 }
 
 impl<'a, B: MmioBus> QcomUartDm<'a, B> {
     pub const fn new(bus: &'a B) -> Self {
-        Self { bus }
+        Self { bus, base: 0 }
+    }
+
+    pub const fn with_base(bus: &'a B, base: usize) -> Self {
+        Self { bus, base }
     }
 }
 
 impl<B: MmioBus> EarlyConsole for QcomUartDm<'_, B> {
     fn putc(&self, byte: u8) {
-        if (self.bus.read32(UARTDM_SR) & UARTDM_SR_TXEMT) == 0 {
+        if (self.bus.read32(self.base + UARTDM_SR) & UARTDM_SR_TXEMT) == 0 {
             let mut spins = 0usize;
-            while (self.bus.read32(UARTDM_SR) & UARTDM_SR_TXRDY) == 0 {
+            while (self.bus.read32(self.base + UARTDM_SR) & UARTDM_SR_TXRDY) == 0 {
                 spins += 1;
                 if spins >= TX_SPIN_CAP {
                     break;
                 }
             }
         }
-        self.bus.write32(UARTDM_NCF_TX, 1);
-        self.bus.write32(UARTDM_TF, u32::from(byte));
+        self.bus.write32(self.base + UARTDM_NCF_TX, 1);
+        self.bus.write32(self.base + UARTDM_TF, u32::from(byte));
     }
 
     fn flush(&self) {
         let mut spins = 0usize;
-        while (self.bus.read32(UARTDM_SR) & UARTDM_SR_TXEMT) == 0 {
+        while (self.bus.read32(self.base + UARTDM_SR) & UARTDM_SR_TXEMT) == 0 {
             spins += 1;
             if spins >= TX_SPIN_CAP {
                 break;
@@ -251,5 +288,22 @@ mod tests {
                 size: 0x7000_0000
             }
         );
+    }
+
+    #[test]
+    fn runtime_resources_are_selected_from_dtb_plan() {
+        let mut plan = EarlyPlatformPlan::empty();
+        plan.uart = Some(berry_dtbface::RegRegion { base: 0x0c1f_0000, size: 0x1000 });
+        plan.uart_kind = Some(EarlyUartKind::UartDm);
+        plan.gicd = Some(berry_dtbface::RegRegion { base: 0x17a0_0000, size: 0x10000 });
+        plan.gicr = Some(berry_dtbface::RegRegion { base: 0x17a6_0000, size: 0x200000 });
+        plan.timer_frequency_hz = 19_200_000;
+        plan.psci = Some(berry_dtbface::EarlyPsci { method: EarlyPsciMethod::Smc });
+        let runtime = select_runtime_resources(&plan).expect("runtime DTB resources");
+        assert_eq!(runtime.uart_base, 0x0c1f_0000);
+        assert_eq!(runtime.gicd_base, 0x17a0_0000);
+        assert_eq!(runtime.gicr_base, 0x17a6_0000);
+        assert_eq!(runtime.timer_frequency_hz, Some(19_200_000));
+        assert_eq!(runtime.psci, Some(PsciConduit::Smc));
     }
 }

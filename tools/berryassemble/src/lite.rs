@@ -58,9 +58,8 @@ const SIZE_MIB_RANGE: (u32, u32) = (48, 1024);
 const SPLIT_MIB_RANGE: (u32, u32) = (8, 64);
 const BOOT_KEYS: [&str; 2] = ["kernel", "params"];
 const STORAGE_KEYS: [&str; 3] = ["image_size_mib", "min_power_atomicity", "rootfs_split_mib"];
-const PRODUCT_KEYS: [&str; 11] = [
-    "apps", "board", "branding", "capabilities", "defaults", "desktop_env", "form", "name", "source", "trust",
-    "vendor",
+const PRODUCT_KEYS: [&str; 13] = [
+    "apps", "board", "branding", "budget", "capabilities", "defaults", "desktop_env", "form", "name", "services", "source", "trust", "vendor",
 ];
 // v4 设备分级 P0 刀1：形态/档位双轴（add-only 扩键——缺省 = 未声明，rich
 // 基线兼容）。形态归 [product] 自由面、档位归 [platform] 合同面，两轴正交。
@@ -74,7 +73,13 @@ const FORMS: [&str; 7] = [
 /// t1..t6；berry-tierface = CPU/调度·内存·GPU 协同·电源·显示·特效六维全栈分级。
 const TIER_MODES: [&str; 2] = ["legacy-profile", "berry-tierface"];
 const TIER_PROFILES: [&str; 6] = ["t1", "t2", "t3", "t4", "t5", "t6"];
-const PRODUCT_DEFERRED: [&str; 1] = ["services"];
+const PRODUCT_DEFERRED: [&str; 0] = [];
+const SERVICE_KEYS: [&str; 4] = ["forbidden", "optional", "required", "selection"];
+const BUDGET_KEYS: [&str; 8] = [
+    "battery_energy_wh", "duty_cycle_profile", "max_boot_ready_ms",
+    "max_idle_wakeups_per_min", "max_image_mib", "max_ram_mib",
+    "max_wake_latency_ms", "target_runtime_h",
+];
 const APPS_KEYS: [&str; 3] = ["override", "preset", "priv_grants"];
 const BRANDING_KEYS: [&str; 2] = ["icon_mask", "wallpaper"];
 const BRANDING_DEFERRED: [&str; 1] = ["tokens"];
@@ -830,6 +835,9 @@ pub struct LiteProduct {
     /// 十维 Wave 26：可插拔桌面开关（缺省 None = 未声明；server-headless 形态严禁 true）。
     pub desktop_env: Option<bool>,
     pub capabilities: Option<ProductCapabilities>,
+    pub services: Option<ProductServices>,
+    pub budget: Option<ProductBudget>,
+    pub forbidden_closure: Vec<String>,
     /// 十维 Wave 26：六维能力分级模式（缺省空 = 未声明）。
     pub tier_mode: String,
     pub preset: Vec<String>,
@@ -914,10 +922,173 @@ pub fn load_lite_product(text: &str) -> Result<LiteProduct, Reject> {
     Ok(p)
 }
 
+fn capability_providers(cap: &str) -> &'static [&'static str] {
+    match cap {
+        "storage:block" => &["drv-block"],
+        "storage:fs" => &["svc-fs"],
+        "net:stack" => &["drv-net", "vnet"],
+        "mgmt:serial" => &["mgmt-serial"],
+        "mgmt:net" => &["mgmt-net"],
+        "display:primary" => &["guifbd", "drv-display-backend"],
+        "input:touch" | "input:crown" | "input:pointer" | "input:keyboard" => &["gui-inputd"],
+        "power:arbiter" => &["berry-power"],
+        "thermal:arbiter" => &["berry-thermal"],
+        _ => &[],
+    }
+}
+
+fn service_requires(service: &str) -> &'static [&'static str] {
+    match service {
+        "svc-fs" => &["drv-block"],
+        "mgmt-net" => &["drv-net"],
+        "berry-launcher" => &["gui-wmd", "gui-inputd", "svc-fs"],
+        "phone-shell" | "tablet-shell" => &["berry-launcher"],
+        "desktop-shell" => &["gui-wmd", "gui-inputd"],
+        "watch-shell" => &["guifbd", "gui-wmd", "gui-inputd"],
+        "cycle-a" => &["cycle-b"],
+        "cycle-b" => &["cycle-a"],
+        _ => &[],
+    }
+}
+
+fn service_cycle(selected: &std::collections::BTreeSet<String>) -> Option<Vec<String>> {
+    fn visit(
+        node: &str,
+        selected: &std::collections::BTreeSet<String>,
+        state: &mut std::collections::BTreeMap<String, u8>,
+        stack: &mut Vec<String>,
+    ) -> Option<Vec<String>> {
+        state.insert(node.to_string(), 1);
+        stack.push(node.to_string());
+        for dep in service_requires(node) {
+            if !selected.contains(*dep) { continue; }
+            match state.get(*dep).copied().unwrap_or(0) {
+                1 => {
+                    let pos = stack.iter().position(|s| s == dep).unwrap_or(0);
+                    let mut cycle = stack[pos..].to_vec();
+                    cycle.push((*dep).to_string());
+                    return Some(cycle);
+                }
+                0 => if let Some(cycle) = visit(dep, selected, state, stack) { return Some(cycle); },
+                _ => {}
+            }
+        }
+        stack.pop();
+        state.insert(node.to_string(), 2);
+        None
+    }
+    let mut state = std::collections::BTreeMap::new();
+    let mut stack = Vec::new();
+    for node in selected {
+        if state.get(node).copied().unwrap_or(0) == 0 {
+            if let Some(cycle) = visit(node, selected, &mut state, &mut stack) { return Some(cycle); }
+        }
+    }
+    None
+}
+
+/// Strict five-form contract used by full assembly.  `load_lite_product`
+/// remains the external-compatible structural parser so old form-less and
+/// alias fixtures continue to parse; full/registry paths call this gate.
+pub fn enforce_product_contract(p: &LiteProduct, strict: bool) -> Result<(), Reject> {
+    if !strict || p.form.is_empty() { return Ok(()); }
+    let form = normalize_form(&p.form);
+    if !FORMS[..5].contains(&form) { return Ok(()); }
+    let Some(services) = p.services.as_ref() else {
+        return Err(Reject("product.services: 必填缺失（五形态装配必须显式 selection/required/optional/forbidden）".into()));
+    };
+    if services.selection != "explicit" {
+        return Err(Reject("product.services.selection: 五形态产品必须 = 'explicit'（正选装配）".into()));
+    }
+    let Some(caps) = p.capabilities.as_ref() else {
+        return Err(Reject("product.capabilities: 必填缺失（五形态产品须显式声明能力）".into()));
+    };
+    let Some(budget) = p.budget.as_ref() else {
+        return Err(Reject("product.budget: 必填缺失（通用四字段为硬预算合同）".into()));
+    };
+    if p.image_size_mib > budget.max_image_mib {
+        return Err(Reject(format!(
+            "product.budget.max_image_mib: 预算不足（platform.storage.image_size_mib ={} > budget={}）",
+            p.image_size_mib, budget.max_image_mib
+        )));
+    }
+    if form == "watch" {
+        if budget.battery_energy_wh.is_none() { return Err(Reject("product.budget.battery_energy_wh: 必填缺失（watch 电池四字段）".into())); }
+        if budget.target_runtime_h.is_none() { return Err(Reject("product.budget.target_runtime_h: 必填缺失（watch 电池四字段）".into())); }
+        if budget.duty_cycle_profile.is_none() { return Err(Reject("product.budget.duty_cycle_profile: 必填缺失（watch 电池四字段）".into())); }
+        if budget.max_wake_latency_ms.is_none() { return Err(Reject("product.budget.max_wake_latency_ms: 必填缺失（watch 电池四字段）".into())); }
+    }
+    let selected: std::collections::BTreeSet<String> = services.required.iter()
+        .chain(services.optional.iter()).cloned().collect();
+    if let Some(cycle) = service_cycle(&selected) {
+        let chain = cycle.iter().map(|s| format!("service:{s}")).collect::<Vec<_>>().join(" -> ");
+        return Err(Reject(format!("ERR_DEPENDENCY_CYCLE product={} board={}\n  chain: product:{} -> {chain}", p.name, p.board, p.name)));
+    }
+    for cap in &caps.required {
+        if !capability_providers(cap).iter().any(|provider| selected.contains(*provider)) {
+            return Err(Reject(format!("ERR_MISSING_PROVIDER product={} board={} capability={}\n  chain: product:{} -> capability:{} -> <no provider>", p.name, p.board, cap, p.name, cap)));
+        }
+    }
+    if form == "server-headless" {
+        if !p.launcher.is_empty() { return Err(Reject("product.defaults.launcher: server-headless 必须省略（无头产品无图形外壳）".into())); }
+        for forbidden in ["bin/berry-launcher", "bin/guifbd", "bin/vgpud", "bin/gui-wmd", "bin/gui-inputd", "bin/gfxdemo", "font/", "symbols/"] {
+            if !services.forbidden.iter().any(|item| item == forbidden) {
+                return Err(Reject(format!("product.services.forbidden: server-headless 缺少禁带件 '{forbidden}'")));
+            }
+        }
+        if p.preset.iter().any(|item| item.ends_with(".bap")) {
+            return Err(Reject("product.apps.preset: server-headless 禁止 GUI 应用包".into()));
+        }
+    } else if form == "watch" {
+        for service in ["watch-shell", "berry-power", "berry-thermal"] {
+            if !services.required.iter().any(|item| item == service) { return Err(Reject(format!("product.services.required: watch 缺少 '{service}'"))); }
+        }
+        if !caps.required.iter().chain(caps.optional.iter()).any(|item| item == "input:touch") { return Err(Reject("product.capabilities: watch 缺少 'input:touch'".into())); }
+        if !caps.required.iter().chain(caps.optional.iter()).any(|item| item == "input:crown") { return Err(Reject("product.capabilities: watch 缺少 'input:crown'".into())); }
+        if !services.forbidden.iter().any(|item| item == "bin/berry-launcher") { return Err(Reject("product.services.forbidden: watch 必须禁止 'bin/berry-launcher'".into())); }
+    } else {
+        let shell = match form { "phone" => "phone-shell", "tablet" => "tablet-shell", _ => "desktop-shell" };
+        for service in [shell, "guifbd", "gui-wmd", "gui-inputd"] {
+            if !services.required.iter().any(|item| item == service) { return Err(Reject(format!("product.services.required: {form} 缺少图形服务 '{service}'"))); }
+        }
+        let has = |cap: &str| caps.required.iter().chain(caps.optional.iter()).any(|item| item == cap);
+        if !has("display:primary") { return Err(Reject(format!("product.capabilities: {form} 缺少 'display:primary'"))); }
+        if (form == "phone" || form == "tablet") && !has("input:touch") { return Err(Reject(format!("product.capabilities: {form} 缺少 'input:touch'"))); }
+        if form == "desktop" && !(has("input:keyboard") && has("input:pointer")) { return Err(Reject("product.capabilities: desktop 必须声明 'input:keyboard' 与 'input:pointer'".into())); }
+    }
+    Ok(())
+}
+
+pub fn load_lite_product_strict(text: &str) -> Result<LiteProduct, Reject> {
+    let p = load_lite_product(text)?;
+    enforce_product_contract(&p, true)?;
+    Ok(p)
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ProductCapabilities {
     pub required: Vec<String>,
     pub optional: Vec<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProductServices {
+    pub selection: String,
+    pub required: Vec<String>,
+    pub optional: Vec<String>,
+    pub forbidden: Vec<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProductBudget {
+    pub max_image_mib: u32,
+    pub max_ram_mib: u32,
+    pub max_boot_ready_ms: u32,
+    pub max_idle_wakeups_per_min: u32,
+    pub battery_energy_wh: Option<u32>,
+    pub target_runtime_h: Option<u32>,
+    pub duty_cycle_profile: Option<String>,
+    pub max_wake_latency_ms: Option<u32>,
 }
 
 fn capability_key(s: &str) -> bool {
@@ -956,6 +1127,108 @@ fn check_product_capabilities(node: &Node) -> Result<ProductCapabilities, Reject
         Ok(sorted)
     };
     Ok(ProductCapabilities { required: group("required")?, optional: group("optional")? })
+}
+
+fn string_array(sect: &View, path: &str) -> Result<Vec<String>, Reject> {
+    let Some(node) = sect.get(path) else { return Ok(Vec::new()) };
+    let Node::Leaf(Val::Arr(values)) = node else {
+        return Err(Reject(format!("product.services.{path}: 应为字符串数组")));
+    };
+    let mut out = Vec::with_capacity(values.len());
+    for value in values {
+        let Val::Str(s) = value else {
+            return Err(Reject(format!("product.services.{path}: 应为非空字符串数组")));
+        };
+        if s.is_empty() {
+            return Err(Reject(format!("product.services.{path}: 应为非空字符串数组")));
+        }
+        out.push(s.clone());
+    }
+    let dups = sorted_dups(&out);
+    if !dups.is_empty() {
+        return Err(Reject(format!(
+            "product.services.{path}: 条目重复 {}（required/optional/forbidden 查重）",
+            py_list(&dups)
+        )));
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn check_product_services(node: &Node) -> Result<ProductServices, Reject> {
+    let Node::Table(sect) = node else {
+        return Err(Reject("product.services: 应为节（键值表）".into()));
+    };
+    reject_unknown("product.services", sect, &SERVICE_KEYS, &[])?;
+    let selection = match sect.get("selection") {
+        Some(Node::Leaf(Val::Str(s))) if s == "explicit" || s == "base-filtered" => s.clone(),
+        Some(other) => return Err(Reject(format!(
+            "product.services.selection: 枚举外值 {}（词表 ['explicit', 'base-filtered']）",
+            py_node_repr(other)
+        ))),
+        None => return Err(Reject(
+            "product.services.selection: 枚举外值 None（词表 ['explicit', 'base-filtered']）".into()
+        )),
+    };
+    let required = string_array(sect, "required")?;
+    let optional = string_array(sect, "optional")?;
+    let forbidden = string_array(sect, "forbidden")?;
+    let overlap: Vec<String> = required.iter().filter(|s| optional.contains(s)).cloned().collect();
+    if !overlap.is_empty() {
+        return Err(Reject(format!(
+            "product.services.optional: required/optional 重叠 {}（同一服务不得两态声明）",
+            py_list(&overlap)
+        )));
+    }
+    Ok(ProductServices { selection, required, optional, forbidden })
+}
+
+fn product_budget_u32(sect: &View, key: &str, lo: u32, hi: u32) -> Result<u32, Reject> {
+    let Some(node) = sect.get(key) else {
+        return Err(Reject(format!("product.budget.{key}: 必填缺失（通用四字段）")));
+    };
+    let n = match node {
+        Node::Leaf(Val::Int(n)) => *n,
+        other => return Err(Reject(format!(
+            "product.budget.{key}: 应为整数（got {}）", type_name(other)
+        ))),
+    };
+    if n < lo as i64 || n > hi as i64 {
+        return Err(Reject(format!(
+            "product.budget.{key}: 越域 [{lo},{hi}]（got {n}）"
+        )));
+    }
+    Ok(n as u32)
+}
+
+fn check_product_budget(node: &Node) -> Result<ProductBudget, Reject> {
+    let Node::Table(sect) = node else {
+        return Err(Reject("product.budget: 应为节（键值表）".into()));
+    };
+    reject_unknown("product.budget", sect, &BUDGET_KEYS, &[])?;
+    let max_image_mib = product_budget_u32(sect, "max_image_mib", 48, 1024)?;
+    let max_ram_mib = product_budget_u32(sect, "max_ram_mib", 1, 65535)?;
+    let max_boot_ready_ms = product_budget_u32(sect, "max_boot_ready_ms", 1, 600000)?;
+    let max_idle_wakeups_per_min = product_budget_u32(sect, "max_idle_wakeups_per_min", 0, 1000000)?;
+    let optional_u32 = |key: &str, lo: u32, hi: u32| -> Result<Option<u32>, Reject> {
+        if sect.get(key).is_none() { return Ok(None); }
+        Ok(Some(product_budget_u32(sect, key, lo, hi)?))
+    };
+    let duty_cycle_profile = match sect.get("duty_cycle_profile") {
+        None => None,
+        Some(Node::Leaf(Val::Str(s))) if !s.is_empty() && s.chars().count() <= 64 => Some(s.clone()),
+        Some(_) => return Err(Reject("product.budget.duty_cycle_profile: 应为 1..=64 字符的非空字符串".into())),
+    };
+    Ok(ProductBudget {
+        max_image_mib,
+        max_ram_mib,
+        max_boot_ready_ms,
+        max_idle_wakeups_per_min,
+        battery_energy_wh: optional_u32("battery_energy_wh", 1, 1000)?,
+        target_runtime_h: optional_u32("target_runtime_h", 1, 100000)?,
+        duty_cycle_profile,
+        max_wake_latency_ms: optional_u32("max_wake_latency_ms", 0, 600000)?,
+    })
 }
 
 fn check_product_section(p: &mut LiteProduct, sect: &View) -> Result<(), Reject> {
@@ -1055,6 +1328,12 @@ fn check_product_section(p: &mut LiteProduct, sect: &View) -> Result<(), Reject>
 
     if let Some(node) = sect.get("capabilities") {
         p.capabilities = Some(check_product_capabilities(node)?);
+    }
+    if let Some(node) = sect.get("services") {
+        p.services = Some(check_product_services(node)?);
+    }
+    if let Some(node) = sect.get("budget") {
+        p.budget = Some(check_product_budget(node)?);
     }
 
     // [product.apps]——preset 必填 + override/priv_grants 可选（节在则执法）
@@ -1325,6 +1604,12 @@ fn check_product_section(p: &mut LiteProduct, sect: &View) -> Result<(), Reject>
     }
 
     // [product.defaults]——默认应用（locale 八键归第三片——出现即 loud 拒）
+    // server-headless may omit the whole defaults section; its launcher is an
+    // explicit absence rather than the legacy v0 default.
+    if sect.get("defaults").is_none() && normalize_form(&p.form) == "server-headless" {
+        p.launcher.clear();
+        return Ok(());
+    }
     let dv = match sect.get("defaults") {
         Some(Node::Table(v)) => v,
         _ => {
@@ -1336,6 +1621,7 @@ fn check_product_section(p: &mut LiteProduct, sect: &View) -> Result<(), Reject>
     reject_unknown("product.defaults", dv, &DEFAULTS_KEYS, &DEFAULTS_DEFERRED)?;
     let launcher = match dv.get("launcher") {
         Some(Node::Leaf(Val::Str(s))) => s.clone(),
+        None if normalize_form(&p.form) == "server-headless" => String::new(),
         _ => {
             return Err(Reject(
                 "product.defaults.launcher: 应为非空字符串（必填——v0 默认应用）".to_string(),

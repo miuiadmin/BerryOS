@@ -54,6 +54,9 @@ AI 最怕的是过时文档——我们的答案是**文档即生成物**：
 
 - **确定性标记**：smoke 的整条纪律谱系（「标记不得建立在竞速上」/ 状态谓词 / 回声歧义消除 / 金丝雀三验）就是给机器阅卷立的规——40 标记四跑全绿 = 可机判的对错。
 - **崩溃报告**：异常 dump（寄存器 / EC / FAR / SP）+ 遥测环已是机器可读雏形；hexyl 栈溢出破案（下行栈静默扎进映像 RW 页腐化 .bss，死状 casa UNDEFINED 与死因南辕北辙；修法加保护页后栈穿才成干净 D-abort，dump SP/FAR 直指映像上方保护页）就是 AI 读 dump 能干的活的人肉预演——当时 dump 不直指死因、需跨步推理，恰是「AI 读 dump 破案」的有力例证。欠结构化格式（优化议程 2.2 杀手锏）。
+- **syscall 踪迹**：`berry-telface` 已落 add-only `syscall_trace` codec（固定 96B record、bounded receipt、seq/dropped/seq_gap、redacted hash 与 fail-closed verifier），宿主 `berryctl trace --syscalls --json RECEIPT` 解析 `berry.syscall-trace.v1`；`trace=off` 产零事件。内核 producer/ring 与 QEMU `-icount` 腿仍是后续件，不把本片 host 证据写成客机常驻能力。
+- **崩溃报告（receipt v1 已落，host-only）**：`berry crash-receipt --json` 将现有 x86 `EXC dump`、AArch64 `=== EXCEPTION`/exnsite、CBOX.LOG 与 104B DSTP 适配为单行 `berry.crash-receipt.v1`；寄存器、EC/vector、FAR/CR2、SP、原始 SHA-256、提交号与架构均在统一字段。CBOX 每条记录独立出件（不聚成一个 crash），DSTP 保持 `debug-stop` kind；AArch64 mapping 仅记在场 exnsite 快照且 `complete=false`，x86/缺席为 `NOT_COLLECTED`，缺少 ELF 时 `symbols.status=NOT_PROVEN`。这把 hexyl 栈溢出破案的人肉预演变为可离线复核输入，仍不声称完整页表走查或符号化。
+- **断点与单步（RSP 调试靶 v1，2026-12-26 QEMU TCG 实证）**：内核 `debug_target.rs` 仅在 fw_cfg `opt/berry/debug-gift`（恰 1 字节 `1`）与 `opt/berry/build-type`∈{eng,userdebug} 双门下注册 EL0 调试异常回调并装配一个调试靶用户任务（入口 attach BRK，内核公布选定的断点地址）；production（无 gift）零入口、零 `DEBUG` 标记。v1 = 软件 BRK（`BRK #0xF000`，经靶自己的 code VMO 直映射落字）+ 单步（PSTATE.SS，`MDSCR_EL1.SS` 跨步前按需开、步到即关，跨步期间帧屏蔽 IRQ 封住调度窗口）；只截获调试靶进程自己的帧（TTBR0、ASID 与 code 区三重身份，RSP 线程号 = 靶进程 ASID 并经 `DEBUG target … asid=` 行公布，其他 EL0 任务的同立即数 BRK 仍走原杀链）；停点/继续/单步走 UART0 既有调试通道上的裸 RSP 帧（ktest 的 debug-stub 服务器不变），停止现场只取活 TrapFrame——104B DSTP 不变、`g` 给全 x0..x30/sp/pc/cpsr、人类行 `DEBUG stop pc/sp/x0..x30`，不伪造。唯一客户端 `berry rsp --unix … --breakpoint … --steps N --json`（回执 `berry.rsp-host-session.v1`）；`tools/smoke-rsp-target.py` 四腿：gift+userdebug 全链（命中 pc/sp/寄存器、N 步 pc 单调、移除后继续启动）、gift+user 拒、gift 无 build-type 拒、无 gift 零标记且 BRK 请求被拒。硬件断点/观察点仅 trapface decode，真板与 VMware/VirtualBox 均 `NOT_PROVEN`；调试靶未钉核、UART0 无 TX 锁（SMP 下他核日志可插入帧内，仅 `-smp 1` 实证），坏校验和/断连恢复只在 host 状态机层实证；调试寄存器被 EL2 陷阱的 hypervisor 上 gift 靴会被拒门。
 - **syscall 踪迹**：sys-tag 过滤踪迹（A-2 排障三轮实绩，一次性仪表未入库）≈ strace 等价物思路，常驻面化随可观测性 v2 trace 服务（`可观测性设计-v1.3.md` 已排期全类别含 syscall + 过滤谓词——雏形的自然归宿）。
 
 ## 3. 工位一：驱动工坊（AI 开发驱动）
@@ -83,6 +86,8 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 | ① 靶面覆盖表 | [生成表](berry-libc-surface.json)与 `--check` 已接 `just test-host`，按符号和目标区分真实现 / 桩 / 缺失 | 链接成立不等于语义完整。如 `poll` 有 socket 快照路径，但忽略 timeout；调用方仍须验收阻塞行为 |
 | ② 构建 + 运行回路 | 已有：`just build-user` → rootfs.cpio → smoke 四跑 | cargo generate 移植模板（优化议程 2.1）= hexyl 知识沉淀：musl target + shim + CRT0_SEED + 栈页参数化 + 基准对拍验收 |
 | ③ 崩溃报告 AI 可读 | 雏形：dump 寄存器 / EC / FAR / SP | 结构化格式 + 映射布局快照（优化议程 2.2 杀手锏）——「报错直接喂 AI 可定位」 |
+| ④ syscall 踪迹 | host codec + receipt + parser 已落：独立 family/schema，固定 96B 记录只含 syscall/class、稳定 task/pid、标量或 redacted hash、return/errno、vct/duration；receipt 显式 dropped/seq_gap，off 为零事件 | kernel bounded ring、traced 落盘与 QEMU `-icount` 仍待接线；`berryctl trace --syscalls --json RECEIPT` 只解析完整 receipt，坏 record/谓词/尾垃圾整帧拒绝 |
+| ③ 崩溃报告 AI 可读 | `berry.crash-receipt.v1` 已落：x86/AArch64/CBOX/DSTP 适配与离线 verifier | `mapping.status=COLLECTED|NOT_COLLECTED` 且永不声称 complete；`symbols.status=resolved|NOT_PROVEN` 只受 `--elf-dir` 真实工件驱动——「报错直接喂 AI 可定位」但边界可机检 |
 | ④ syscall 踪迹 | 无留存实物——A-2 排障一次性 sys-tag 仪表（三轮定位，代码未入库） | 常驻面化（strace 等价物）——随可观测性 v2 trace 服务（`可观测性设计-v1.3.md` 已排期，见 §2.3） |
 
 流水线：上游 repo → 覆盖表查缺口（缺什么桩一目了然）→ 交叉编译 → QEMU 跑 → 读标记 / dump / 踪迹 → AI 改（补 shim / 调栈页 / 加桩）→ 迭代到绿 → 入 rootfs / 打 .bap。**上游逐字未动**（hexyl 纪律）——适配全在 shim 与配置侧。
@@ -102,7 +107,7 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 
 ## 5. 红线：与既有决策的对齐
 
-- **vs #38 三不赌**：①不赌 AI 理解任意语义——工位只接「有确定性考卷的活」（驱动 / 移植都有机器可判的对错）；②AI 不作系统支柱——工位是普通应用，缺了系统照跑，底座对人同样有用（**AI 只是第一消费者**，这是不违 #38 的关键）；③不挤占正确性预算——v1 零代码增量、v2 底座件不单独立项：两件挂既有议程原行（2.1 / 2.2），两件随既有窗口顺带产出（devmgr v2 / libc 收口），踪迹常驻面化随可观测性 v2 trace（见 §6）。
+- **vs #38 三不赌**：①不赌 AI 理解任意语义——工位只接「有确定性考卷的活」（驱动 / 移植都有机器可判的对错）；②AI 不作系统支柱——工位是普通应用，缺了系统照跑，底座对人同样有用（**AI 只是第一消费者**，这是不违 #38 的关键）；③不挤占正确性预算——codec/receipt/parser 是 host-only add-only 底座，kernel ring、traced 与 QEMU 腿仍挂既有可观测性窗口；本片不进入 G0–G5 正确性关卡。
 - **vs §8 Agent 面**：零特权 API 纪律两处共用；本文不新增任何「只有 AI 能调」的接口——活儿清单 / 覆盖表 / dump / 踪迹对人类开发者与 CI 同样是资产。
 - **考试权威**：AI 产出过与人写的同一份验收线（确定性标记 / 逐字节基准对拍 / 能力门控），**不设快速通道**；人按「安装」= 责任锚点。
 - **安全**：AI 生成代码不是特权代码——manifest 能力表照申请、unsafe 配额照计、（v2）签名度量照走。恶意 / 劣质产出的最大攻击面 = 它申请到的那扇窗，圈死在设备地址范围。
@@ -112,12 +117,12 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 | 时点 | 内容 | 验收 |
 |---|---|---|
 | v1（历史基线） | SDK 与确定性考场资产盘点；一次性踪迹仪表未留存 | 当前语义夹具与可机验入口见 §6.1 |
-| v2 | 底座件五件：devmgr 未认领池导出面（随 `DEVMGR ok`）、靶面覆盖表 + `--check`（已落地，见 §4）、dump 结构化（议程 2.2）、移植模板（议程 2.1）、syscall 踪迹常驻面化（随可观测性 v2 trace 服务） | dump 结构化挂议程 2.2、移植模板挂议程 2.1 原行验收；导出面随 `DEVMGR ok` 顺带产出，靶表守卫挂 `just test-host`；踪迹挂可观测性 v2；**本文不新立 smoke 标记** |
+| v2 | 底座件五件：devmgr 未认领池导出面（随 `DEVMGR ok`）、靶面覆盖表 + `--check`（已落地，见 §4）、**dump 结构化（`berry.crash-receipt.v1` 已落 host-only）**、移植模板（议程 2.1）、syscall trace codec/receipt/parser（已落；kernel ring 挂可观测性 v2） | receipt 走 `cargo test --test crash_receipt` + `tools/test-crash-receipt.py --self-test`；AArch64 mapping 只记在场 exnsite、x86/缺席 `NOT_COLLECTED`、缺 ELF `NOT_PROVEN`；codec 验收 `cargo test -p berry-telface`、`test-syscall-trace.py --self-test`、`berryctl` host parser；靶表守卫挂 `just test-host`；移植模板挂议程 2.1 原行验收，导出面随 `DEVMGR ok` 顺带产出；kernel ring/traced/QEMU 仍是后续件；**本文不新立 G0–G5 smoke 标记** |
 | v3+ | 工位应用本体（驱动工坊 / 移植工位）——**实验轨道，不进承诺**（落形前置另含最小 TCP/IP 栈或宿主中转 / 本地模型形态，见 §3 出网对账） | kill criteria：确定性考场反复不过且无人进料补强 → 工位永久停「辅助位」（人可用 AI，验收照旧），不立项系统集成 |
 
 ### 6.1 可组合的 AI 测试流程
 
-**测试接口可扩展，生产权限不扩张。** 可为单测、宿主集成和一次性虚拟机自由构造夹具；注入端只在明确选定的测试环境工作。生产构建沿用应用验签、调试门控和最小句柄授予，不因测试脚本或 AI 调用者身份而放行。穿戴语义按需读取，容量计入调用方缓冲，超额报错而不截断；不添加常驻采集。视图热更只接纯数据，原生代码更新通过服务受控重启，更新前后验同一能力边界。
+**测试接口可扩展，生产权限不扩张。** 可为单测、宿主集成和一次性虚拟机自由构造夹具；注入端只在明确选定的测试环境工作。生产构建沿用应用验签、调试门控和最小句柄授予，不因测试脚本或 AI 调用者身份而放行。穿戴语义按需读取，容量计入调用方缓冲，超额报错而不截断；不添加常驻采集。视图热更只接纯数据：APP_RELOAD guest wire 仅由 UserDebug/Eng + debuggable + 显式 debug gift 开启，BUI1 typed tree 在渲染/语义检查后原子提交。原生服务禁进程内换码：`tools/smoke-warm-restart.py` 只在非生产哨兵镜像中验证显式加入的静态 ELF 计数器。`svcmgr` 验档、停收旧进程、重授最小句柄，更新前后验同一能力边界；恢复 ACK 与健康探针缺一不可。ABI、schema、CRC 和超时负例须实收 `cold_reset`，不记为 `Healthy`。
 
 | 阶段 | 设计与机检验收 | 当前落点 |
 |---|---|---|
@@ -125,7 +130,7 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 | 离线语义树 | P0 父子关系确定性森林投影：多根（`parent_id=0`）合法；外部父引用显式保留并列入去重缺失父列表，不伪造父节点；整树模式拒绝外部父；重复 ID、父指针循环两模式皆拒、自父在共享解码层已拒；输出平铺不递归嵌套、投影有界迭代式 | `berry semantic-tree --input … [--whole-tree] [--expect …] --json`；见 [CLI 指南](../tools/berry/README.md) |
 | 宿主集成 | 真正的生产解析、投影和仲裁配上可替换存储、时钟与输入；夹具须可独立重现，正例与预期负例分别取证 | 逐模块挂入 `just test-host`；夹具测试不是设备回执 |
 | 无头与窗口 E2E | 启动固定构建和干净测试盘，经各自输入路径点击、滑动、输入；以稳定的语义或设备输出判断，不以固定休眠或串口代替窗口输入 | 已接通下文的 Launcher 单节点语义点击及客机呈现回执；跨应用、滑动、文本和无头等价性分别验收 |
-| 热更与调试闭环 | 比对更新前后语义、句柄范围、失败回滚和退出；开发与生产构建分别验收 | `berry-svcctl` 的 `BuiReloadSession` 可在同一进程接收两代真实编译数据；尚不代表客机窗口已重绘或原生服务已热替换 |
+| 热更与调试闭环 | 比对更新前后语义、句柄范围、失败回滚和退出；开发与生产构建分别验收 | `berry-svcctl` 的 `BuiReloadSession` 可在同一进程接收两代真实编译数据；尚不代表客机窗口已重绘或原生服务已热替换。断点侧见上文「断点与单步」：QEMU 上软件 BRK/单步与完整停点回执已实证，硬件 BP/观察点 `NOT_PROVEN` |
 
 **离线语义树投影**：BerryUI 的 P0 `parent_id` 直接取保留树父容器 ID，父容器常无语义记录，且父槽失效时归 0——快照因此常含指向输入外的父引用并可有多根（协议面：`parent_id: 0` 为根、不得等于 `node_id`）。`berry semantic-tree --input … --json` 复用 `semantic-snapshot` 的完整 P0 解码（64 KiB 上限、残片/坏记录/自父同门拒绝），把记录投影为 `berry.semantic-tree.v1` 确定性森林：所有输入节点按原序、逐节点 `parent_id` 与按输入顺序的 `children`、根列表与去重缺失父列表、完整标签/动作/状态/几何。默认模式显式保留外部父引用、不伪造父节点；`--whole-tree` 断言无外部父（多根仍合法）。重复 ID 与父循环两模式皆拒（退出 7）；投影有界迭代式，报告平铺无深嵌套。`--expect` 整对象对拍沿用离线快照纪律（文件错误 6、对拍失败 7、不输出部分成功结果）。零设备接触：不抓帧、不注入、不唤醒会话，报告不是客机回执。
 
@@ -144,7 +149,7 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 - `应用模型设计-v1.0.md` §8：运行时 Agent 面（对偶）；零特权纪律共用。
 - `优化议程-v1.0.md`：②③ 的 AI 消费者面（2.1 / 2.2 / 3.1 / 3.2 显式化），不新开主线。
 - `测试策略-v1.0.md`：确定性考场纪律的出处（AI 测试友好化的产品面）。
-- `可观测性设计-v1.3.md`：砖④ 踪迹常驻面化的归宿（v2 trace 服务——全类别含 syscall + 过滤谓词，sys-tag 雏形的未来消费 / 导出形态）；§2.3 遥测环 / dump 本就是其资产域。
+- `可观测性设计-v1.3.md`：砖④ 的 syscall trace host codec/receipt/parser 已落（`berry.syscall-trace.v1`、独立于调度 ring）；kernel bounded ring、traced 落盘与过滤谓词服务仍归 v2 trace 窗口；§2.3 遥测环 / dump 本就是其资产域。
 - `兼容子系统设计-v1.0.md`：T1 原生重编译的规模化形态 ≈ 移植工位的服务化（远期互指，互不依赖）。
 
 ## GUI 冒烟：已呈现帧的语义回执

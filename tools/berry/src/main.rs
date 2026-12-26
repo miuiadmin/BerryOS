@@ -10,7 +10,7 @@ use std::time::Duration;
 use clap::{CommandFactory, Parser, Subcommand};
 
 use berry::commands::{
-    self, DeviceStartArgs, InputAction, InputArgs, RunArgs, ScaleMode,
+    self, DeviceStartArgs, InputAction, InputArgs, RunArgs, RspArgs, ScaleMode,
     ScreenshotArgs, ShellArgs, ShotArgs,
 };
 use berry::error::{BerryError, Result};
@@ -51,6 +51,8 @@ enum Cmd {
     Screenshot(ScreenshotCmd),
     /// Session management (start/list/status/restart/stop/cleanup).
     Device(DeviceCmd),
+    /// Host-side GDB Remote Serial Protocol session.
+    Rsp(RspCmd),
     /// Power actions on a running device.
     Power(PowerCmd),
     /// Read the session serial log.
@@ -227,6 +229,8 @@ enum Cmd {
     Symbolize(SymbolizeCmd),
     /// Aggregate the on-disk CBOX.LOG crash ledger (cbox knife 3).
     CrashLog(CrashLogCmd),
+    /// Normalize offline UART/CBOX/DSTP data into crash-receipt v1 JSONL.
+    CrashReceipt(CrashReceiptCmd),
     /// BSHRC.CFG host writer family: set/get/list/rm (export knife #3).
     Bshrc(BshrcCmd),
     /// BerryOS .bap 应用生命周期工具（new / check / pack，内置 ELF64 安全与规范门禁）。
@@ -253,6 +257,36 @@ struct CrashLogCmd {
     #[arg(long)]
     disk: PathBuf,
     /// Repo root for ELF resolution (userbins → kernel fallback).
+    #[arg(long)]
+    elf_dir: Option<PathBuf>,
+}
+
+#[derive(Parser, Debug)]
+struct CrashReceiptCmd {
+    /// Raw UART/CBOX/DSTP input or a JSONL receipt with --verify.
+    #[arg(long)]
+    input: Option<PathBuf>,
+    /// Positional alias for --input (convenient in offline scripts).
+    receipt: Option<PathBuf>,
+    /// Verify a JSONL receipt or re-parse and verify a raw source.
+    #[arg(long)]
+    verify: bool,
+    /// Optional raw source used to bind a receipt's raw_sha256 during verify.
+    #[arg(long)]
+    raw: Option<PathBuf>,
+    /// Expected architecture (x86_64 or aarch64).
+    #[arg(long)]
+    arch: Option<String>,
+    /// Boot identifier for binary DSTP or text without metadata.
+    #[arg(long)]
+    boot_id: Option<String>,
+    /// Task name when the source has no task field.
+    #[arg(long)]
+    task: Option<String>,
+    /// Expected source commit; required when the source has no commit metadata.
+    #[arg(long)]
+    commit: Option<String>,
+    /// Optional ELF directory for best-effort symbol resolution.
     #[arg(long)]
     elf_dir: Option<PathBuf>,
 }
@@ -307,6 +341,9 @@ enum AppAction {
         dir: PathBuf,
         #[arg(long)]
         id: String,
+        /// Generate the official GUI SDK scaffold and views/main.bui resource.
+        #[arg(long)]
+        gui: bool,
     },
     /// 复验既有 .bap 包（manifest 规范形 + SHA256SUMS + ELF64 安全扫描）。
     Check {
@@ -828,6 +865,40 @@ struct InputCmd {
     action: InputActionCmd,
 }
 
+#[derive(Parser, Debug)]
+struct RspCmd {
+    /// Run the deterministic in-memory protocol/transport self-test.
+    #[arg(long)]
+    self_test: bool,
+    /// Endpoint URI: unix:/path, tcp:HOST:PORT, or serial:/path.
+    #[arg(long, value_name = "URI")]
+    endpoint: Option<String>,
+    /// Unix-domain socket endpoint (equivalent to --endpoint unix:PATH).
+    #[arg(long, value_name = "PATH")]
+    unix: Option<PathBuf>,
+    /// TCP endpoint (HOST:PORT; equivalent to --endpoint tcp:HOST:PORT).
+    #[arg(long, value_name = "HOST:PORT")]
+    tcp: Option<String>,
+    /// Serial byte-stream placeholder (PATH; equivalent to --endpoint serial:PATH).
+    #[arg(long, value_name = "PATH", visible_alias = "tty")]
+    serial: Option<PathBuf>,
+    /// Software breakpoint address (hex, with optional 0x prefix).
+    #[arg(long, value_parser = parse_hex_u64)]
+    breakpoint: Option<u64>,
+    /// Number of single-step requests after the breakpoint hit.
+    #[arg(long, default_value_t = 0)]
+    steps: usize,
+    /// Expected PC at the software-breakpoint stop (defaults to --breakpoint).
+    #[arg(long, value_parser = parse_hex_u64)]
+    expect_pc: Option<u64>,
+    /// Per-request read/write timeout in milliseconds.
+    #[arg(long, default_value_t = 5000)]
+    timeout_ms: u64,
+    /// Human stop-line substring required before the first RSP request.
+    #[arg(long, default_value = "DEBUG stop")]
+    stop_cue: String,
+}
+
 #[derive(Subcommand, Debug)]
 enum InputActionCmd {
     /// QEMU qcode, e.g. ret, esc, a.
@@ -1052,6 +1123,19 @@ fn dispatch(cli: Cli) -> Result<()> {
                 commands::device_cleanup(s.run.as_deref(), s.all, cli.json)
             }
         },
+        Some(Cmd::Rsp(c)) => commands::rsp(RspArgs {
+            endpoint: c.endpoint,
+            unix: c.unix,
+            tcp: c.tcp,
+            serial: c.serial,
+            self_test: c.self_test,
+            breakpoint: c.breakpoint,
+            steps: c.steps,
+            expect_pc: c.expect_pc,
+            timeout: Duration::from_millis(c.timeout_ms),
+            stop_cue: c.stop_cue,
+            json: cli.json,
+        }),
         Some(Cmd::Power(c)) => {
             commands::power(c.run.as_deref(), &c.action, c.force, cli.json)
         }
@@ -1306,6 +1390,18 @@ fn dispatch(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Some(Cmd::CrashReceipt(c)) => berry::crash_receipt::command(
+            c.input.as_deref(),
+            c.receipt.as_deref(),
+            c.raw.as_deref(),
+            c.verify,
+            c.arch.as_deref(),
+            c.boot_id.as_deref(),
+            c.task.as_deref(),
+            c.commit.as_deref(),
+            c.elf_dir.as_deref(),
+            cli.json,
+        ),
         Some(Cmd::Bshrc(c)) => {
             // 盘解析（C2 写语境三级薄函数）先行——错误面已带指路。
             let disk = berry::bshrc::resolve_disk(c.disk.as_deref(), &c.profile)?;
@@ -1422,12 +1518,18 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         Some(Cmd::App(a)) => {
             let argv: Vec<String> = match a.action {
-                AppAction::New { dir, id } => vec![
-                    "--new".to_string(),
-                    dir.to_string_lossy().into_owned(),
-                    "--id".to_string(),
-                    id,
-                ],
+                AppAction::New { dir, id, gui } => {
+                    let mut argv = vec![
+                        "--new".to_string(),
+                        dir.to_string_lossy().into_owned(),
+                        "--id".to_string(),
+                        id,
+                    ];
+                    if gui {
+                        argv.push("--gui".to_string());
+                    }
+                    argv
+                }
                 AppAction::Check { bap } => vec![
                     "--check".to_string(),
                     bap.to_string_lossy().into_owned(),
@@ -1451,8 +1553,14 @@ fn dispatch(cli: Cli) -> Result<()> {
                 }
             } else {
                 match argv.as_slice() {
+                    [flag, dir, id_flag, id, gui] if flag == "--new" && id_flag == "--id" && gui == "--gui" => {
+                        let summary = mkapp::new::do_new(dir, id, true)
+                            .map_err(|e| BerryError::new(1, e.message))?;
+                        println!("{}", summary.line());
+                        Ok(())
+                    }
                     [flag, dir, id_flag, id] if flag == "--new" && id_flag == "--id" => {
-                        let summary = mkapp::new::do_new(dir, id)
+                        let summary = mkapp::new::do_new(dir, id, false)
                             .map_err(|e| BerryError::new(1, e.message))?;
                         println!("{}", summary.line());
                         Ok(())
@@ -1523,6 +1631,11 @@ fn parse_scale(s: &str) -> Result<ScaleMode> {
         other => Err(BerryError::new(2, format!("unknown scale '{other}'"))
             .with_hint("fit | 1 | 2")),
     }
+}
+
+fn parse_hex_u64(s: &str) -> std::result::Result<u64, String> {
+    let digits = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    u64::from_str_radix(digits, 16).map_err(|e| format!("expected hexadecimal address: {e}"))
 }
 
 /// 十三刀补：main.rs 1043 行零测试破冰——parse_scale 接受梯与拒面

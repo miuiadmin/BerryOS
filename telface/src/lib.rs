@@ -881,6 +881,11 @@ pub fn process_stats_read(buf: &[u8; 56]) -> ProcessStatsV1 {
 // ---- W3-Q81：环读面（双流 vct 归并/帽律）分模块——见 ringmerge.rs ----
 pub mod ringmerge;
 
+// ---- 5.2 syscall trace：独立于调度 telemetry ring 的 add-only codec、
+// bounded receipt 与纯验证器——见 syscall_trace.rs。op=2/7 的既有 ABI
+// 不在本模块触碰；kernel producer 与 host berryctl parser 共用此单源。 ----
+pub mod syscall_trace;
+
 // ---- 开机双模式（契约 2026-11-30 §6.2）：0x84 op=5 klog 跟随读、op=6 开机
 // 事件环读——op 号、缓冲头形状、记录编解码与两段纯算法单源（内核派发与
 // berry-sys 包装同引；HAL `klog_ring::read_since` 只留原子读壳，算法在此

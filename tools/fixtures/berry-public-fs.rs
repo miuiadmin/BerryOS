@@ -12,6 +12,11 @@ fn main() {
     let fs = berry_libc::io::fs_h();
     assert_ne!(fs, 0);
     fork_check::rejected(fs);
+    // The public endpoint is also forbidden from naming the reserved private
+    // tree; this alias form exercises the same FAT11 first-key shield used by
+    // the private owner check.
+    fork_check::cross_domain_write(fs, b"SBX.\0APPQUIET\0NOTE.TXT");
+    println!("FSGIFT public cross-ipc=ST_BAD");
     // A public file with the very same path must not shadow the private note.
     if berry_fsclient::lookup(fs, b"DATA\0NOTE.TXT").is_ok() {
         println!("FSGIFT public FAT subdirectory ok");

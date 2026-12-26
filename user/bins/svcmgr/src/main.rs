@@ -27,7 +27,13 @@
 // 纯函数面在 lib（同包 lib 加 bin——host 单测腿，见 src/lib.rs 头注）：应用输出尾部的
 // 环形缓冲与按帧切分。
 use svcmgr::admission::{boot_fs, FsGrant};
+use svcmgr::app_reload as app_reload_wire;
 use svcmgr::apptail::{self, APP_TAIL_SZ};
+use svcmgr::desktop_control::{
+    self as desktop_control, DesktopBootForm, DesktopControlFacts, DesktopControlMode,
+    DesktopSentinel,
+};
+use svcmgr::desktop_tx::{self as desktop_tx, Child, FaultPoint, GiftState, StartTxn};
 use svcmgr::dpgyield;
 use svcmgr::fontgift;
 use svcmgr::gui_policy::gui_preload_allowed;
@@ -590,13 +596,14 @@ fn post_boot_checks(console: Handle) {
         // 全跑通（psproto 三 op 服务面 + 渲染行断言）。裸跑档缺静默跳过。----
         bc_selftest(console);
 
-        // ---- 轮 07：桌面插拔协议自验（cpio 哨兵 `etc/desktop-plug` 门控——
-        // 正常靴零新行零漂移；测试形注入哨兵开面：无头基线 status、两轮
-        // install/uninstall、引用归零负例）----
-        if cpio_find(H_ROOTFS, b"etc/desktop-rt").is_some() {
-            if !desktop_rt_test(console) { eco_line(console, b"rt fail"); }
-        } else {
-            desktop_selftest(console);
+        // ---- 轮 07：桌面控制模式由只读哨兵 + boot form 决定。桌面-rt
+        // 与 steady 互斥，gui=false 只跑 PlugModel 协议模型，不会拉四链。----
+        match desktop_control_mode(1) {
+            DesktopControlMode::RtBoot => {
+                if !desktop_rt_test(console) { eco_line(console, b"rt fail"); }
+            }
+            DesktopControlMode::PlugModel => desktop_selftest(console),
+            DesktopControlMode::Disabled | DesktopControlMode::Steady => {}
         }
 
         // ---- 通道 DEAD 错误面清偿：feeder 对端 DEAD 端到端自验（`FEEDDEAD ok`）
@@ -653,10 +660,12 @@ fn post_boot_checks(console: Handle) {
         // G4 X-5：同形帧、现役 musl 多段族版（hexyl/grep 双件两胎）——`x5.on`
         // 门（bench E2 臂 rootfs 专递；多段 k 表逐窗分解新路的首个现役差分面）。
         x5_foot(console);
-        // 轮 07 续片：稳态常驻 desktop 入口装配（etc/desktop-steady 哨兵门）。
-        // 放在自检末尾：此刻四链/监督面全部在位，驱动子进程 spawn 后即进入
-        // supervise 稳态期由 loop 服务其帧。
-        desktop_steady_arm(console);
+        // 轮 07 续片：仅 Steady 模式装配持久 desktop 端点。放在自检末尾：
+        // 此刻四链/监督面全部在位，驱动子进程 spawn 后即进入 supervise
+        // 稳态期由 loop 服务其帧；RtBoot 不得叠放到 steady。
+        if desktop_control_mode(1) == DesktopControlMode::Steady {
+            desktop_steady_arm(console);
+        }
         // 轮 08 续片：受控重启入口装配（etc/svcctl-reload 哨兵门——同形）。
         svcctl_reload_arm(console);
     }
@@ -1088,7 +1097,7 @@ const H_SIM_RX: Handle = 0x0001_0005;
 const H_SIM_ACK: Handle = 0x0001_0006;
 
 /// cpio 步进窗：头 110B + 名（mkcpio 名 ≤ 56B 绰绰有余，盖不住 = 诚实拒）。
-/// （ELF_WIN/PUMP_WIN/ELF_MAP_MAX 随 spawn_rootfs_elf 迁 berry-exec——A-2。）
+/// （ELF_WIN/ELF_MAP_MAX 随 spawn_rootfs_elf 迁 berry-exec——A-2。）
 static mut STEP_WIN: [u8; 512] = [0; 512];
 /// hexyl 终验收齐窗：子 stdout 全量（基准 2156B + 版本漂移余量）。
 static mut HEX_WIN: [u8; 4096] = [0; 4096];
@@ -1155,6 +1164,20 @@ static FS_A: AtomicU32 = AtomicU32::new(0);
 
 /// Only this supervisor holds the client. Never a source of application gifts.
 static FS_CONTROL: AtomicU32 = AtomicU32::new(0);
+
+/// Supervisor-local nonzero request sequence for fsmgr sandbox forks/releases.
+/// The value is a routing key only; generation checks use the original fork
+/// request number carried in RELEASE_SANDBOX's body.
+static FS_SANDBOX_TXID: AtomicU32 = AtomicU32::new(0);
+
+fn next_fs_sandbox_txid() -> u32 {
+    let mut txid = FS_SANDBOX_TXID.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if txid == 0 {
+        FS_SANDBOX_TXID.store(1, Ordering::Relaxed);
+        txid = 1;
+    }
+    txid
+}
 
 
 /// 监督子柄（裁决四-d）：launcher spawn Ok 留存（`reap` 全链柄集），
@@ -1311,15 +1334,14 @@ static mut APP_CHILDREN: [Option<AppSpawnTail>; APP_SPAWN_LIVE_MAX] =
     [const { None }; APP_SPAWN_LIVE_MAX];
 
 /// cbox 刀 2（`.agents/plans/cbox/design.md`）：黑匣子排液/账本静态缓冲。
-/// CBOX_IN = 账本现容读入；CBOX_OUT = 合并产物（写盘 + 读回对拍源）；
-/// CBOX_DRAIN = syscall 0x42 快照落点。CBOX_BOOT = 本 boot 账本 id
+/// CBOX_IN = 账本现容读入，也顺序复用为 syscall 0x42 快照落点；
+/// CBOX_OUT = 合并产物（写盘 + 读回对拍源）。CBOX_BOOT = 本 boot 账本 id
 /// （battery 首落时 [`cbox::boot_pick`] 内容匹配定终身，死亡面续用——同
 /// boot 幂等组的锚）；CBOX_SEQ = 已见最大 seq（`cbox rec` eco 面的新 seq
 /// 门——重复监督死循环不刷屏）。SAFETY: 同 LAUNCHER_CHILD 单线程独占
 /// （battery/death 面顺序不交叠，serve 无并行插入面）。
 static mut CBOX_IN: [u8; cbox::LEDGER_MAX] = [0; cbox::LEDGER_MAX];
 static mut CBOX_OUT: [u8; cbox::LEDGER_MAX] = [0; cbox::LEDGER_MAX];
-static mut CBOX_DRAIN: [u8; cbox::DRAIN_MAX] = [0; cbox::DRAIN_MAX];
 static mut CBOX_BOOT: u32 = 0;
 static mut CBOX_SEQ: u32 = 0;
 
@@ -1774,9 +1796,10 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // svcmgr before child self-process handles exist.  Keep the gate in this
     // GUI preload arm so headless products create no GUI child processes.
     let fb_present = berry_vmo_get_size(H_FB, &mut msz) == 0;
-    let gui_screen_tier = if fb_present { 1 } else { 0 };
-    if !gui_preload_allowed(gui_screen_tier) {
+    let gui_preload = gui_preload_allowed(u8::from(fb_present));
+    if !gui_preload {
         eco_gui_preload_skip(console);
+        eco_skip(b"fb absent"); // shared form-projection and debug boot marker
     } else if gui_off() {
         // CLI/GUI 分离：帧缓存在席但产品说不要 GUI（rootfs 内 `gui = false`）——
         // 与 fb absent 同形的可见降级；present_cli/hdi_cli 留 0 → wmd/gfxdemo/
@@ -2076,9 +2099,8 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
             }
         }
     }
-    // ---- GUI-4 段②：gui-inputd 预拉（virtio-tablet 输入服务）。门控同 vnet
-    // 两道：H_MMIO 在席（EFI/裸拓扑缺席 → eco_skip(b"mmio absent") 静默
-    // 零扰动）+ cpio_find(H_ROOTFS, b"bin/gui-inputd")。
+    // ---- GUI-4 段②：gui-inputd 预拉（virtio-tablet 输入服务）。inputd
+    // 不依赖 present_cli，须显式复用无屏门；另需 H_MMIO 与清单条目。
     // P1-1：inputd 无 fs/net/blk 依赖（不吃 fb 几何——gift 面 = in_b +
     // 可选 wmd push 端），自旧位（fsmgr/vnet 后）前移到 wmd arm 后、
     // gfxdemo 阻塞 reap 前——push_b 接线依赖保序（WMD_PUSH_B wmd Ok 路
@@ -2100,9 +2122,9 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // inputpoll 面静默降级（input_h()==0 → "input: absent"）。
     if berry_vmo_get_size(H_MMIO, &mut msz) != 0 {
         eco_skip(b"mmio absent");
-    } else if gui_off() {
-        // CLI/GUI 分离：GUI 服务关 → 输入守护也不拉。静默——降级行由 guifbd 臂
-        // 的 `eco: gui off` 统一点名，本臂不重复打。INPUT_A 留 0 → bsh
+    } else if !gui_preload || gui_off() {
+        // 无屏或 GUI 服务关 → 输入守护也不拉。降级行由 guifbd 臂
+        // 统一点名，本臂不重复打。INPUT_A 留 0 → bsh
         // inputpoll 面「input: absent」、launcher 的 input gift 截断，与 inputd
         // 缺席形同口径。
     } else if let Some((data_off, data_len)) = cpio_find(H_ROOTFS, b"bin/gui-inputd") {
@@ -2479,7 +2501,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         } else {
             0
         };
-        let took = if launcher_assemble(console, lg_fs) {
+        let took = if launcher_assemble(console, lg_fs).is_ok() {
             // GUI 形 fs 常驻别名（NET_A 先例——**不随 bsh 关**）：app 域
             // serve 的 fs 授能源（app_launch fs_a 参数）+ 监督重启 fs gift
             // 现 dup 源。fs 缺席形 fs_a_h==0 存 0 = 空占位无害。
@@ -2616,7 +2638,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
             Ok(berry_loader::StepOutcome::Entry(s)) => {
                 let (name, data_off, data_len, next) = (s.name, s.data_off, s.data_len, s.next_off);
                 // 名字从步进窗借引用：下一轮 cpio_step 前用完（spawn 内的
-                // env 发送即消费点，之后只碰 ELF_WIN/PUMP_WIN）。
+                // env 发送即消费点，之后只碰共享 IO 窗）。
                 if name == "bin/hello" {
                     match spawn_rootfs_elf(
                         H_ROOTFS,
@@ -3180,6 +3202,10 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // 2156B——rootfs 相第 8 标记）；prompt/交互为化妆面。此刻拉起 =
     // app 批已收口（下方 Ok 面关 fs_a_h；「bsh 恢复 fs_a 队列唯一读者」
     // 是当年的理由，应答私有化后只是历史）。
+    // Snapshot before handing stdin to bsh: the shell itself has not yet
+    // acknowledged serial management. Never infer that from its ELF.
+    let mut snapshot = [0u8; 230];
+    let ready = product_ready(console, bsh_geom.is_some(), fs_child.as_ref(), &mut snapshot);
     if let Some((off, len)) = bsh_geom {
         // DUPLICATE 位（P3-1 dup 执法）：本 rootfs_dup 流 bsh 成
         // rootfs_h()——bsh fs_gifts/net_gifts 再 dup 铸孙辈 gift（uu/fat/
@@ -3238,6 +3264,11 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         } else {
             &gifts[..1]
         };
+        let bsh_args: &[&[u8]] = if desktop_fault_diag() { &[b"--no-selftest"] } else { &[] };
+        let mut boot_env: [&[u8]; 2] = [&[]; 2];
+        let count = prod_form() as usize;
+        if prod_form() { boot_env[0] = fontgift::prod_form_lines()[0]; }
+        boot_env[count] = &snapshot[..ready];
         if spawn_rootfs_elf(
             H_ROOTFS,
             &SpawnSpec {
@@ -3248,7 +3279,11 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                 stack_pages: 16,
                 stdin_feed: None,
                 stdin_handle: Some(H_BSH_STDIN),
-                args: &[],
+                // 切片 4.3 诊断靴：steady 故障哨兵在卷时 `--no-selftest` 直进
+                // 交互循环（自验链在 TCG 上分钟级阻塞，会拖过事务窗）——
+                // stdin 仍是原 H_BSH_STDIN（串口键盘直达 bsh，随机挑战由此
+                // 应答）。普通靴零参数零漂移。
+                args: bsh_args,
                 extra_gifts: gifts,
                 mmio_vmo: None,
                 mmio_va: 0,
@@ -3258,7 +3293,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                 // 跳过 boot 自验链直进交互循环（同 `--no-selftest` 机理）。自验链 spawning
                 // 几十个测试子进程、约 45 条串口标记，与启动器装字库抢 CPU；ktest 形照旧
                 // 全链（导空片 = 消息流逐字节零漂）。
-                env: if prod_form() { fontgift::prod_form_lines() } else { &[] },
+                env: &boot_env[..count + (ready != 0) as usize],
                 boot_role: false,
             },
         )
@@ -3851,9 +3886,11 @@ fn ps_selftest(console: Handle) {
     if berry_vmo_get_size(H_MMIO, &mut msz) == 0 {
         ok = ok
             && has_sub(&cap[..got], b"vblk alive\n")
-            && has_sub(&cap[..got], b"vnet alive\n")
-            // GUI-4 段②：gui-inputd 预拉同 H_MMIO 门（在席即 alive 行必在）。
-            && has_sub(&cap[..got], b"inputd alive\n");
+            && has_sub(&cap[..got], b"vnet alive\n");
+        // Slot 9 iff the boot framebuffer probe passed. A headless roster
+        // must not acquire an inputd just because MMIO is available.
+        let expect_input = H_VER_EFF.load(Ordering::Relaxed) == H_VER && !gui_off();
+        ok = ok && has_sub(&cap[..got], b"inputd alive\n") == expect_input;
     }
     if !ok {
         eco_skip(b"ps roster");
@@ -4137,6 +4174,36 @@ fn bc_run_sub(console: Handle, sub: &[u8], data_off: u64, data_len: u64) -> Opti
 /// 线程不交叠——PS_TAB 同纪律）。
 static mut DESKTOP_OV: svcctl::DesktopEnvOverlay = svcctl::DesktopEnvOverlay::new_headless();
 
+/// Select the one desktop control mode from read-only boot facts and the
+/// caller-owned query endpoint.  A non-zero handle is only passed by the
+/// dedicated `desktop_run_sub`/steady endpoint; ordinary boots never call the
+/// dispatcher and therefore remain `Disabled`.
+fn desktop_control_mode(endpoint: Handle) -> DesktopControlMode {
+    let sentinel = DesktopSentinel::from_flags(
+        cpio_find(H_ROOTFS, b"etc/desktop-plug").is_some(),
+        cpio_find(H_ROOTFS, b"etc/desktop-rt").is_some(),
+        cpio_find(H_ROOTFS, b"etc/desktop-steady").is_some(),
+    );
+    desktop_control::select_mode(DesktopControlFacts {
+        production: prod_form(),
+        form: if gui_off() { DesktopBootForm::Headless } else { DesktopBootForm::Graphical },
+        sentinel,
+        endpoint_owned: endpoint != 0,
+    })
+}
+
+/// GUI client = a user window/app, not the four desktop infrastructure
+/// children.  Steady is armed only while this table is empty.
+fn desktop_active_gui_clients() -> u16 {
+    let children: &[Option<AppSpawnTail>] = unsafe {
+        core::slice::from_raw_parts(
+            core::ptr::addr_of!(APP_CHILDREN) as *const Option<AppSpawnTail>,
+            APP_SPAWN_LIVE_MAX,
+        )
+    };
+    children.iter().filter(|slot| slot.is_some()).count() as u16
+}
+
 /// 实进程位图（`desktop status` 的运行真值面——四 CHILD 静态 Some/None；
 /// status 合并两源：协议模型 ∪ 实进程；自检另验每个进程未终止）。
 fn desktop_real_mask() -> u8 {
@@ -4164,7 +4231,7 @@ fn desktop_serve_frame(q_a: Handle, console: Handle) -> bool {
             break if nh == 0 { svcctl::parse_req(&msg[..nb]) } else { None };
         }
         if s != BERRY_ERR_AGAIN {
-            trap();
+            return false;
         }
         let mut obs = 0u64;
         if berry_object_wait_one(q_a, SIGNAL_READABLE, now() + DP_CAP_NS, &mut obs) != 0 {
@@ -4181,20 +4248,32 @@ fn desktop_serve_frame(q_a: Handle, console: Handle) -> bool {
 /// 失（recv 弹帧即消费——内核 ABI §8.3；#233 探测-再服务的双 recv 丢首
 /// 帧缺陷在本片修正）。
 fn desktop_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handle) -> bool {
-    // 仅允许非生产、自检窗的专用查询对。先答 accepted，最终结果只认后续 status。
+    // 仅允许非生产、匹配哨兵且由本调用方持有的专用查询对。
+    // q_a 非零来自 desktop_run_sub/steady endpoint；普通启动没有此调用链。
+    let mode = desktop_control_mode(q_a);
     if matches!(req, Some(svcctl::SvcCtlReq::Start { slot: b"desktop" } | svcctl::SvcCtlReq::Stop { slot: b"desktop" })) {
         let start = matches!(req, Some(svcctl::SvcCtlReq::Start { .. }));
         let snap = unsafe { (*core::ptr::addr_of!(DESKTOP_OV)).snapshot() };
         let expected_mask = if start { 0 } else { 0x0f };
-        let st = if prod_form() || gui_off() || cpio_find(H_ROOTFS, b"etc/desktop-rt").is_none() {
+        let st = if !matches!(mode, DesktopControlMode::RtBoot | DesktopControlMode::Steady) {
             svcctl::ST_DENIED
         } else if !snap.installed || snap.active_refs != 0 || desktop_real_mask() != expected_mask {
             svcctl::ST_IN_USE
         } else if start {
+            // A start reply is an acceptance only.  The following status frame
+            // is the completion observation; never emit a second action reply.
             if !send_retry(q_a, [svcctl::ST_OK].as_ptr(), 1) { return false; }
             eco_line(console, b"rt accepted");
-            return desktop_rt_start(console);
-        } else if desktop_rt_stop(console) { svcctl::ST_OK } else { svcctl::ST_BAD };
+            // 切片 4.3：start 走事务账本——部分失败逆序回滚到事务前的已
+            // 停止态（实槽归零、模型 installed 保留——不是伪报卸载），同一
+            // 客户端可重试；steady 专用端点另打 tx 诊断行。
+            if !desktop_rt_start(console, mode == DesktopControlMode::Steady)
+                && mode == DesktopControlMode::RtBoot
+            {
+                eco_note(console, b"rt start"); // rt 自检窗降级行（4.3 前同形）
+            }
+            return true;
+        } else if desktop_rt_stop(console, mode == DesktopControlMode::Steady) { svcctl::ST_OK } else { svcctl::ST_BAD };
         return send_retry(q_a, [st].as_ptr(), 1);
     }
     // SAFETY: serve 域单线程独占（DESKTOP_OV）。
@@ -4204,18 +4283,32 @@ fn desktop_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handl
         Some(svcctl::SvcCtlReq::DesktopPlug { action }) => {
             if action == svcctl::DESKTOP_ACTION_STATUS {
                 let mut snap = ov.snapshot();
-                // 真值合并：实进程在跑 ⇒ 报真实位（协议模型 ∪ 实进程）。
+                // 真值投影只改本地副本；绝不写回 DESKTOP_OV。四 CHILD
+                // 缺席时 running_mask 必须严格为 DOWN(0)，不能被旧副本抬高。
                 let real = desktop_real_mask();
-                snap.running_mask |= real;
+                snap.running_mask = real;
                 if real != 0 {
                     snap.installed = true;
                     snap.mounted_assets = 3;
                 }
                 match svcctl::encode_desktop_status_rep(&mut rep, &snap) {
                     Some(l) => {
-                        if !send_retry(q_a, rep.as_ptr(), l) {
+                        // Status is read-only and must never turn a closed
+                        // client into a supervisor trap.  The caller has a
+                        // bounded receive; one transport failure ends this
+                        // query only — the persistent steady endpoint stays
+                        // armed for the next frame (post-failure status +
+                        // bounded retry, slice 4.3).
+                        if berry_channel_send(q_a, rep.as_ptr(), l, core::ptr::null(), 0) != 0 {
                             eco_note(console, b"dp: peer dead");
                             return false;
+                        }
+                        if mode == DesktopControlMode::Steady {
+                            let mut line = *b"eco: steady: status mask=0x00 \n";
+                            const HEX: &[u8; 16] = b"0123456789abcdef";
+                            line[27] = HEX[usize::from(snap.running_mask >> 4)];
+                            line[28] = HEX[usize::from(snap.running_mask & 0xf)];
+                            let _ = send_retry(console, line.as_ptr(), line.len());
                         }
                     }
                     None => {
@@ -4224,6 +4317,12 @@ fn desktop_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handl
                     }
                 }
                 return true;
+            }
+            if mode == DesktopControlMode::Disabled
+                || (mode == DesktopControlMode::Steady && action != svcctl::DESKTOP_ACTION_STATUS)
+            {
+                rep[0] = svcctl::ST_DENIED;
+                return send_retry(q_a, rep.as_ptr(), 1);
             }
             // install = 协议资产面（svcctl 模型里 install 与 start 分离——
             // 重拉独走 Start；uninstall = 实进程与引用
@@ -4262,7 +4361,8 @@ fn desktop_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handl
 // 链启停）。常态（无哨兵）：通道不建、wait 位不排、零新行零漂移。
 //
 // strand 裁决（#231 已钉 v1 接受域）：稳态 stop 后旧端点 strand、客户端
-// 自愈——沿用既定文档表述。
+// 自愈——沿用既定文档表述。该 boot/desktop 控制窗口与 `$appdata` 租约
+// 生命周期无关；后者由 app_reap_tail 经 FS_CONTROL 显式撤回。
 static DESKTOP_STEADY_SVC: AtomicU32 = AtomicU32::new(0);
 
 /// 驱动子进程句柄（一次性、无重启帽——死亡仅 reap 清场）。
@@ -4280,7 +4380,64 @@ fn desktop_steady_arm(console: Handle) {
     if cpio_find(H_ROOTFS, b"etc/desktop-steady").is_none() {
         return; // 常态：通道不建、零新行零漂移。
     }
+    // 切片 4.3：一次性故障选择器 `etc/desktop-fault`——只在本门内
+    // （非生产 steady 专用端点）读入；正文须恰为 after-inputd 或
+    // before-launcher，否则 loud 拒装（不让拼错的哨兵把故障落到别段）。
+    // 无此条目 = 普通稳态靴，零动作。
+    if let Some((off, len)) = cpio_find(H_ROOTFS, b"etc/desktop-fault") {
+        let mut body = [0u8; 16];
+        let fault = if len as usize <= body.len()
+            && berry_vmo_read(H_ROOTFS, body.as_mut_ptr(), off, len as usize) == 0
+        {
+            FaultPoint::parse(&body[..len as usize])
+        } else {
+            None
+        };
+        match fault {
+            Some(f) => {
+                DESKTOP_FAULT.store(f as u32 + 1, Ordering::Relaxed);
+                DESKTOP_TX_DIAG.store(1, Ordering::Relaxed);
+            }
+            None => {
+                eco_line(console, b"steady: fault bad");
+                return;
+            }
+        }
+    }
+    if desktop_control_mode(1) != DesktopControlMode::Steady
+        || !desktop_rt_live()
+        || !desktop_control::steady_arm_ready(
+            desktop_real_mask(),
+            FRAME_SOURCE.load(Ordering::Relaxed) != 0,
+            desktop_active_gui_clients(),
+        )
+    {
+        eco_line(console, b"steady: not-ready");
+        return;
+    }
+    // Register the installed protocol model explicitly once the four real
+    // children, frame source, and empty GUI-client table are all present.
+    // This is not a status-copy writeback: the model is committed before the
+    // owned steady endpoint is exposed.
+    {
+        let ov = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
+        if ov.install().is_err() {
+            eco_line(console, b"steady: model");
+            return;
+        }
+        for idx in 0..svcctl::DESKTOP_SLOTS.len() {
+            if ov.start_slot(idx).is_err() {
+                ov.stop_all_slots();
+                let _ = ov.uninstall();
+                eco_line(console, b"steady: model");
+                return;
+            }
+        }
+    }
     let Some((off, len)) = cpio_find(H_ROOTFS, b"bin/berryctl") else {
+        let ov = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
+        ov.stop_all_slots();
+        let _ = ov.uninstall();
         eco_line(console, b"steady: no ctl");
         return;
     };
@@ -4315,6 +4472,10 @@ fn desktop_steady_arm(console: Handle) {
     ) {
         Ok(c) => c,
         Err(()) => {
+            DESKTOP_STEADY_SVC.store(0, Ordering::Relaxed);
+            let ov = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
+            ov.stop_all_slots();
+            let _ = ov.uninstall();
             eco_line(console, b"steady: spawn");
             return;
         }
@@ -4327,6 +4488,40 @@ fn desktop_steady_arm(console: Handle) {
         trap();
     }
     eco_line(console, b"steady: armed");
+}
+
+/// Drain a desktop driver's stdout channel all the way through its EOF frame
+/// before closing the host side.  A bounded wait keeps a malformed child from
+/// pinning supervise forever while preserving every complete final frame.
+fn desktop_drain_stdout_to_eof(out: Handle, console: Handle) -> bool {
+    const DP_EOF_NS: u64 = 60 * 1_000_000_000;
+    let deadline = now().saturating_add(DP_EOF_NS);
+    loop {
+        let mut msg = [0u8; 128];
+        let mut hh = [0 as Handle; 4];
+        let mut nb = msg.len();
+        let mut nh = hh.len();
+        let s = berry_channel_recv(out, msg.as_mut_ptr(), &mut nb, hh.as_mut_ptr(), &mut nh);
+        if s == 0 {
+            for i in 0..nh {
+                let _ = berry_handle_close(hh[i]);
+            }
+            if nb == 0 && nh == 0 {
+                return true;
+            }
+            if nb != 0 {
+                let _ = send_retry(console, msg.as_ptr(), nb);
+            }
+            continue;
+        }
+        if s != BERRY_ERR_AGAIN {
+            return false;
+        }
+        let mut obs = 0u64;
+        if berry_object_wait_one(out, SIGNAL_READABLE, deadline, &mut obs) != 0 {
+            return false;
+        }
+    }
 }
 
 /// 稳态 loop 每圈调用：① 通道可读时消化一帧（复用 desktop_serve_frame——
@@ -4346,10 +4541,15 @@ fn desktop_steady_serve(console: Handle) {
             for i in 0..nh {
                 let _ = berry_handle_close(hh[i]);
             }
-            if nb > 0 {
+            if nb > 0 && nh == 0 {
                 // 探测 recv 已把帧弹出（recv 弹帧即消费）——直接喂分派面；
                 // 再走 serve_frame 收帧循环会等下一帧而丢当前请求。
                 let _ = desktop_serve_req(svcctl::parse_req(&msg[..nb]), q, console);
+            } else if nh != 0 {
+                // Control frames never carry attached handles.  The handles
+                // were closed above and the one-byte ST_BAD reply makes the
+                // rejection observable to the real client.
+                let _ = desktop_serve_req(None, q, console);
             }
         }
     }
@@ -4384,7 +4584,18 @@ fn desktop_steady_serve(console: Handle) {
                 let Ok(_code) = child.reap() else { trap() };
                 unsafe { *core::ptr::addr_of_mut!(DESKTOP_STEADY_CHILD) = None; }
                 let out = DESKTOP_STEADY_OUT.swap(0, Ordering::Relaxed) as Handle;
-                if out != 0 && berry_handle_close(out) != 0 {
+                if out != 0 {
+                    if !desktop_drain_stdout_to_eof(out, console) {
+                        eco_note(console, b"steady: no EOF");
+                    }
+                    if berry_handle_close(out) != 0 {
+                        trap();
+                    }
+                }
+                // The dedicated endpoint is one transaction wide.  Close it
+                // only after the driver's final stdout EOF has been drained.
+                let q = DESKTOP_STEADY_SVC.swap(0, Ordering::Relaxed) as Handle;
+                if q != 0 && berry_handle_close(q) != 0 {
                     trap();
                 }
                 eco_line(console, b"steady: done");
@@ -4414,11 +4625,12 @@ fn desktop_steady_serve(console: Handle) {
 //     LAUNCHER_CHILD/四源/空 app 表观测构造 ReadyDiag 喂 restart_step——
 //     Healthy 才回 ST_OK（观测即证据，不代表「服务已自证就绪」之外更多
 //     语义）。
-// 诚实边界：本片是**既有镜像的重启**（复用监督装配体），不是 RustStaticElf
-// 换码本体、不是 BUI 视图换代（总纲轮 08 另一链）；域收口 = app 短暂下线
+// gui-wmd 仍只重启既有镜像。静态 ELF 的温状态交接走独立哨兵与新操作码，
+// 不进下方桌面域，也不是 BUI 视图换代；域收口 = app 短暂下线
 // 后桌面重装（非无缝——活 app 不自动恢复，launcher 拉新桌面）。活客户端
 // **迁移**（不杀 app 换端点）为路线 B 后续片。常态（无哨兵）：通道不建、
 // wait 位不排、零新行零漂移。
+mod warm_restart;
 static SVCCTL_RELOAD_SVC: AtomicU32 = AtomicU32::new(0);
 /// 驱动子进程句柄（一次性、无重启帽——死亡仅 reap 清场）。
 static mut SVCCTL_RELOAD_CHILD: Option<ChildHandles> = None;
@@ -4437,6 +4649,12 @@ static mut RELOAD_ELAPSED: u32 = 0;
 /// 供稳态 loop 机会性 drain。失败 = eco loud。
 #[inline(never)]
 fn svcctl_reload_arm(console: Handle) {
+    if let Some(sentinel) = cpio_find(H_ROOTFS, b"etc/warm-restart") {
+        if warm_restart::arm(console, sentinel).is_none() {
+            eco_line(console, b"warm failed");
+        }
+        return;
+    }
     if cpio_find(H_ROOTFS, b"etc/svcctl-reload").is_none() {
         return; // 常态：通道不建、零新行零漂移。
     }
@@ -4489,16 +4707,18 @@ fn svcctl_reload_arm(console: Handle) {
 fn svcctl_reload_serve(console: Handle) {
     let q = SVCCTL_RELOAD_SVC.load(Ordering::Relaxed) as Handle;
     if q != 0 {
-        // Restart 帧恰长 4+7=11B（slot "gui-wmd"）；20B 缓冲容至槽名上限。
-        let mut msg = [0u8; 20];
-        let mut hh = [0 as Handle; 4];
+        // Both request shapes are handle-free. Drain and reject extra gifts.
+        let mut msg = [0u8; svcctl::SVCCTL_FRAME_MAX];
+        let mut hh = [0 as Handle; 8];
         let mut nb = msg.len();
         let mut nh = hh.len();
         if berry_channel_recv(q, msg.as_mut_ptr(), &mut nb, hh.as_mut_ptr(), &mut nh) == 0 {
             for i in 0..nh {
                 let _ = berry_handle_close(hh[i]);
             }
-            if nb > 0 {
+            if nh != 0 {
+                let _ = send_retry(q, [svcctl::ST_BAD].as_ptr(), 1);
+            } else if nb > 0 {
                 let _ = svcctl_reload_serve_req(svcctl::parse_req(&msg[..nb]), q, console);
             }
         }
@@ -4518,6 +4738,7 @@ fn svcctl_reload_serve(console: Handle) {
             }
             if nb == 0 && nh == 0 {
                 SVCCTL_RELOAD_OUT.store(0, Ordering::Relaxed);
+                let _ = berry_handle_close(out);
             }
         }
     }
@@ -4527,13 +4748,15 @@ fn svcctl_reload_serve(console: Handle) {
         match berry_object_wait_one(child.hp, SIGNAL_TERMINATED, 0, &mut obs) {
             BERRY_ERR_AGAIN => {}
             0 if obs & SIGNAL_TERMINATED != 0 => {
-                let Ok(_code) = child.reap() else { trap() };
+                let Ok(code) = child.reap() else { trap() };
                 unsafe { *core::ptr::addr_of_mut!(SVCCTL_RELOAD_CHILD) = None; }
                 let out = SVCCTL_RELOAD_OUT.swap(0, Ordering::Relaxed) as Handle;
                 if out != 0 && berry_handle_close(out) != 0 {
                     trap();
                 }
-                eco_line(console, b"reload: done");
+                if !warm_restart::finish(console, code) {
+                    eco_line(console, b"reload: done");
+                }
             }
             _ => trap(),
         }
@@ -4544,6 +4767,9 @@ fn svcctl_reload_serve(console: Handle) {
 /// 亡面行）→ 重装（监督装配体）→ RestartState 状态机接真值（观测构造
 /// ReadyDiag）→ 1B 应答（ST_OK=Healthy；ST_BUSY=失败/耗尽；其余分型）。
 fn svcctl_reload_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handle) -> bool {
+    if let Some(sent) = warm_restart::dispatch(req, q_a, console) {
+        return sent;
+    }
     let Some(svcctl::SvcCtlReq::Restart { slot }) = req else {
         return send_retry(q_a, [svcctl::ST_BAD].as_ptr(), 1);
     };
@@ -4653,7 +4879,8 @@ fn svcctl_reload_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console:
     // 点：客户端已先停，#234 的 v1 接受域面不再触发）。
     wmd_respawn(console, false);
     // launcher 重装（新端点重连新 wmd——launcher_respawn = launcher_
-    // assemble 同一装配体；fs dup 门沿用既有形）。
+    // assemble 同一装配体；fs dup 门沿用既有形）。重装结果在此只作观测，
+    // 不触发回滚（切片 4.3 的逆序回滚只属 desktop start 事务）。
     launcher_respawn(console);
     // 状态机接真值：观测构造 ReadyDiag（WMD_CHILD + LAUNCHER_CHILD 在位
     // + 四源仍在 + app 表空 = Ready；否则失败槽 gui-wmd / Unready）——
@@ -4781,13 +5008,9 @@ fn desktop_run_sub(console: Handle, action: &[u8], data_off: u64, data_len: u64)
         let mut obs = 0u64;
         if berry_object_wait_one(out_s, SIGNAL_READABLE, now() + DP_EOF_NS, &mut obs) != 0 {
             eco_note(console, b"dp: no EOF");
-            let _ = child.reap();
-            if berry_handle_close(q_a) != 0
-                || berry_handle_close(out_c) != 0
-                || berry_handle_close(out_s) != 0
-            {
-                trap();
-            }
+            let _ = berry_handle_close(q_a);
+            let _ = berry_handle_close(out_c);
+            let _ = berry_handle_close(out_s);
             return false;
         }
     }
@@ -4799,6 +5022,50 @@ fn desktop_run_sub(console: Handle, action: &[u8], data_off: u64, data_len: u64)
         trap();
     }
     got > 0
+}
+
+// 桌面启停的子柄槽（启动序）：boot 自检窗（rt 自检）与稳态 serve 域（切片
+// 4.3 事务）都在单线程内执行，无并发 reap。四个 CHILD 的所有权不提前取走：
+// 终止或 reap 失败均留痕，不伪造 mask=0。
+// 该「boot 窗」限定只约束 desktop 四链，不限制 sandbox lease 的
+// AppSpawnTail/reap 补偿路径。
+/// Same boot-only CHILD slots as the desktop supervisor; no new wait set,
+/// polling loop or global state. The sysver page, never a GUI/board heuristic,
+/// supplies the name that authenticates the separately assembled probe list.
+#[inline(never)]
+fn product_ready(console: Handle, shell: bool, fs: Option<&ChildHandles>, env: &mut [u8]) -> usize {
+    use svcmgr::product_ready::{snapshot, Observed};
+    let mut form = [0; svcctl::FORM_CAP];
+    let h = H_VER_EFF.load(Ordering::Relaxed);
+    let _ = berry_vmo_read(h, form.as_mut_ptr(), svcctl::FORM_OFF as u64, form.len());
+    let form = &form[..form.iter().position(|&b| b == 0).unwrap_or(form.len())];
+    let mut contract = [0; 128];
+    let bytes = match cpio_find(H_ROOTFS, b"etc/product-contract") {
+        None if form.is_empty() => return 0, // legacy unconfigured boot
+        Some((off, len)) if len <= contract.len() as u64
+            && berry_vmo_read(H_ROOTFS, contract.as_mut_ptr(), off, len as usize) == 0 => &contract[..len as usize],
+        _ => &[][..],
+    };
+    let live = |child: Option<&ChildHandles>| child.is_some_and(|c| {
+        let mut signals = 0;
+        berry_object_wait_one(c.hp, SIGNAL_TERMINATED, 0, &mut signals) == BERRY_ERR_AGAIN
+    });
+    // SAFETY: boot and supervision are serialized; borrow each slot only for the poll.
+    let [display, input, wm, launcher] = desktop_rt_children().map(|slot| live(unsafe { &*slot }.as_ref()));
+    let obs = Observed {
+        screen: h == H_VER, // slot 9 iff the existing H_FB VMO probe succeeded
+        display, input, wm, launcher,
+        appd: APP_SVC.load(Ordering::Relaxed) != 0,
+        block: BLK_OK.load(Ordering::Relaxed) != 0,
+        fs: live(fs), shell,
+        net: NET_A.load(Ordering::Relaxed) != 0,
+        devmgr: cpio_find(H_ROOTFS, b"bin/devmgr").is_some(),
+    };
+    let mut line = [0; svcctl::SVCCTL_FRAME_MAX];
+    let Some((n, end)) = snapshot(form, bytes, obs, env, &mut line)
+        .or_else(|| snapshot(form, &[], obs, env, &mut line)) else { return 0 };
+    let _ = send_retry(console, line.as_ptr(), end);
+    n
 }
 
 // 桌面运行期首片：只在 boot 自检窗执行。此时监督循环尚未开始，无并发 reap。
@@ -4817,58 +5084,242 @@ fn desktop_rt_live() -> bool {
     })
 }
 
-fn desktop_rt_stop(console: Handle) -> bool {
-    let names: [&[u8]; 4] = [b"guifbd", b"inputd", b"gui-wmd", b"launcher"];
-    for (idx, slot) in desktop_rt_children().into_iter().enumerate().rev() {
-        // SAFETY: 此处仅在单线程 boot 自检窗内取用，清槽后不再使用子柄。
-        let Some(child) = (unsafe { &*slot }) else { return false };
-        if !park_terminate(console, child.hp, b"rt already dead") { return false; }
-        let Ok(code) = child.reap() else { return false };
-        unsafe { *slot = None; }
-        ps_exit(names[idx], code);
-        match idx {
-            3 => launcher_release(console), // DETACH 须在 wmd 存活时发
-            1 => close_frame(INPUT_A.swap(0, Ordering::Relaxed)),
-            0 => {
-                for src in [&WMD_PRESENT_SRC, &WMD_HDI_SRC, &GUIFBD_FBPIPE_PEER] {
-                    close_frame(src.swap(0, Ordering::Relaxed));
-                }
+// ---- 切片 4.3：desktop 启停事务（`desktop_tx::StartTxn` 账本驱动）----
+//
+// 单线程事务：start 按启动序 guifbd→inputd→wmd→launcher 逐段登记；任一段
+// 失败（真实 spawn 失败或起后活体验证不过）= 逆序撤销本代已启动的子进程，
+// 回到**事务前的已停止态**：实槽归零、模型 installed 保留（不是伪报卸
+// 载）、监督死亡帽不烧、FRAME_SOURCE 与 FONT_VMO 等借用源只借不关。成功
+// = installed-not-started（stop）或四段全在（start），同一端点可重试。
+//
+// 串口诊断行（只在带故障选择器的诊断靴打印——普通稳态靴与 rt 自检窗零
+// 新行，见 DESKTOP_TX_DIAG）：
+//   `eco: steady: tx gen=N fault stage=<tag> mask=0xNN`  故障时的实槽 + 失败段
+//   `eco: steady: tx gen=N undo <tag>`                    逆序撤销一步
+//   `eco: steady: tx gen=N rc <name>`                     通道源回收（逐名一枚）
+//   `eco: steady: tx gen=N undone mask=0xNN`              回滚终态（实槽实测）
+//   `eco: steady: tx gen=N stop mask=0xNN`                stop 终态（实槽实测）
+//   `eco: steady: tx gen=N ok mask=0xNN`                  start 成功终态
+static DESKTOP_TXN_GEN: AtomicU32 = AtomicU32::new(0);
+/// 一次性故障选择器（`etc/desktop-fault`，仅 steady arm 读入；第一
+/// 次 start 事务在指定段消费一次即清——同靴重试不再命中）。编码 =
+/// `FaultPoint` 序号 +1，0 = 无故障。
+static DESKTOP_FAULT: AtomicU32 = AtomicU32::new(0);
+/// 事务注入位：下一次 wmd / launcher 的 spawn 走真实 ELF 前置检失败（Fresh
+/// 形——env send 前早退，礼物原值仍在调用方表）。置位与消费都在事务内，
+/// 监督死亡面的 respawn 永不读到它。
+static DESKTOP_SPAWN_FAULT: AtomicU32 = AtomicU32::new(0);
+
+/// 诊断靴判别：steady 故障哨兵在卷且本靴是 steady 模式（非生产 + 图形
+/// boot form + 稳态哨兵）。普通靴 / rt 自检窗 / 生产形恒 false。
+fn desktop_fault_diag() -> bool {
+    cpio_find(H_ROOTFS, b"etc/desktop-fault").is_some()
+        && desktop_control_mode(1) == DesktopControlMode::Steady
+}
+
+/// 事务内取用一次性故障：**命中指定段才清**（每靴一次）。比较与清零必须
+/// 是一次 compare_exchange——先 swap 再比较会把落在别段的选择器提前清掉
+/// （before-launcher 实靴抓到：wmd 段的探测把 launcher 故障吞了）。
+fn desktop_fault_take(stage: Child) -> bool {
+    let want = match desktop_tx::fault_point_of(stage) {
+        Some(f) => f as u32 + 1,
+        None => return false,
+    };
+    DESKTOP_FAULT
+        .compare_exchange(want, 0, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
+/// 诊断行开关：仅带故障选择器的诊断靴置 1（steady arm 内）。普通稳态靴与
+/// rt 自检窗零 tx 行——4.1 的判序标记面逐字不变。
+static DESKTOP_TX_DIAG: AtomicU32 = AtomicU32::new(0);
+
+/// 串口 tx 诊断行（纯格式面 = `desktop_tx::format_tx_line`：行长与定长缓冲由
+/// lib 单测钉死，客机只发——no_std 下任何越界 = 整个监督者自陷）。
+fn desktop_tx_line(console: Handle, gen: u32, body: &[u8]) {
+    if DESKTOP_TX_DIAG.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut line = [0u8; desktop_tx::TX_LINE_MAX];
+    let n = desktop_tx::format_tx_line(&mut line, gen, body);
+    let _ = send_retry(console, line.as_ptr(), n);
+}
+
+/// 撤销一步（客机执行面，严格按账本给的 `child`）：
+///   1. terminate（已先退 = 合法收割态）→ reap → 清 CHILD 槽 → ps_exit；
+///   2. launcher 的 wm 客户端在 wmd **仍活**时 DETACH（`launcher_release`——
+///      逆序保证 wmd 此刻在席；客户端先停再摘槽，活客户端不与 DETACH
+///      竞态；永不留孤儿 wm 客户端）；
+///   3. 回收该段的通道源（swap-close；借用源不在清单——FRAME_SOURCE 留
+///      表、FONT_VMO 是 cache 所有、wm 控制端与 wmd 常驻服务源留表重用）。
+/// 任何 terminate/reap 失败即返回 false——不伪造 mask=0。
+fn desktop_undo_child(console: Handle, child: Child, gen: u32, steady: bool) -> bool {
+    let slot = desktop_rt_children()[child.idx()];
+    // SAFETY: 事务在 serve 域单线程执行，清槽后不再使用子柄。
+    let Some(ch) = (unsafe { &*slot }) else { return false };
+    if !park_terminate(console, ch.hp, b"tx already dead") { return false }
+    let Ok(code) = ch.reap() else { return false };
+    unsafe { *slot = None; }
+    ps_exit(child.ps_name(), code);
+    match child {
+        Child::Launcher => launcher_release(console), // DETACH 须在 wmd 存活时发
+        Child::Inputd => close_frame(INPUT_A.swap(0, Ordering::Relaxed)),
+        Child::Guifbd => {
+            for src in [&WMD_PRESENT_SRC, &WMD_HDI_SRC, &GUIFBD_FBPIPE_PEER] {
+                close_frame(src.swap(0, Ordering::Relaxed));
             }
-            _ => {}
+        }
+        Child::Wmd => {}
+    }
+    if steady {
+        let mut body = [0u8; 24];
+        let n = desktop_tx::format_step_body(&mut body, b"undo", child.tag());
+        desktop_tx_line(console, gen, &body[..n]);
+        for name in child.recycle() {
+            let n = desktop_tx::format_step_body(&mut body, b"rc", name.as_bytes());
+            desktop_tx_line(console, gen, &body[..n]);
         }
     }
-    // FRAME_SOURCE 留表，监督帽和 wmd 控制源保持原值。
+    true
+}
+
+/// 按账本逆序撤销本代全部已启动子进程（steady 端点逐步行落串口）。
+fn desktop_undo_all(console: Handle, tx: &mut StartTxn, steady: bool) -> bool {
+    while let Some(child) = tx.peek_undo() {
+        if !desktop_undo_child(console, child, tx.generation(), steady) { return false }
+        if tx.note_undone(child).is_err() { return false }
+    }
+    true
+}
+
+/// 模型收口：只清运行位（installed 保留——失败不是伪报卸载，uninstall
+/// 继续按既有门拒收）。FRAME_SOURCE 留表，监督帽和 wmd 控制源保持原值。
+fn desktop_tx_settle_model() {
     unsafe { (*core::ptr::addr_of_mut!(DESKTOP_OV)).stop_all_slots(); }
+}
+
+/// steady 端点的事务终态行：`<label> mask=0xNN`（实槽实测，不信账本）。
+fn desktop_tx_end_line(console: Handle, tx: &StartTxn, label: &[u8], steady: bool) {
+    if !steady { return }
+    let mut body = [0u8; 24];
+    let n = desktop_tx::format_end_body(&mut body, label, desktop_real_mask());
+    desktop_tx_line(console, tx.generation(), &body[..n]);
+}
+
+/// stop 事务：四段全在才受理（分派面已按 mask==0x0f 判过）；逆序撤销 =
+/// 既有 #230 停序逐字保留（launcher→wmd→inputd→guifbd）。成功 = installed-
+/// not-started。
+fn desktop_rt_stop(console: Handle, steady: bool) -> bool {
+    let gen = DESKTOP_TXN_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let mut tx = StartTxn::begin(gen);
+    // 账本面：四段此刻全部在席（分派门已保证），登记为已启动以便逆序撤销。
+    for c in desktop_tx::START_ORDER {
+        if tx.note_started(c).is_err() { return false }
+    }
+    if tx.note_live_failed(Child::Launcher).is_err() { return false }
+    if !desktop_undo_all(console, &mut tx, steady) { return false }
+    desktop_tx_settle_model();
+    desktop_tx_end_line(console, &tx, b"stop", steady);
     desktop_real_mask() == 0
 }
 
-fn desktop_rt_start(console: Handle) -> bool {
-    // 只借 FRAME_SOURCE；死亡监督才有权消费。订阅必须等新 wmd 接手四源后代发。
+/// 事务失败收口：steady 端点打 `fault stage=<tag> mask=<实槽>`（故障时的
+/// 实槽 + 失败段），逆序撤销本代已启动子进程，再打 `undone mask=`（实槽
+/// 实测）。`stage` 的礼物所有权由调用方按 spawn 分诊供给。
+fn desktop_tx_fail(console: Handle, tx: &mut StartTxn, steady: bool, spawned: bool) -> bool {
+    let stage = desktop_tx::START_ORDER[tx.live_mask().count_ones() as usize];
+    let _ = if spawned { tx.note_live_failed(stage) } else { tx.note_spawn_failed(stage, spawn_gift_state()) };
+    if steady {
+        let mut body = [0u8; 32];
+        let n = desktop_tx::format_fault_body(&mut body, stage, tx.live_mask());
+        desktop_tx_line(console, tx.generation(), &body[..n]);
+    }
+    if !desktop_undo_all(console, tx, steady) { return false }
+    desktop_tx_settle_model();
+    desktop_tx_end_line(console, tx, b"undone", steady);
+    desktop_real_mask() == 0 && tx.undo_finished()
+}
+
+/// start 事务：按启动序逐段拉起并登记；失败即逆序回滚。返回 true = 四段
+/// 全在且模型已提交；false = 已回到事务前的已停止态（或撤销本身失败——
+/// 此时实槽非零，status 如实暴露，分派面对后续 start/stop 继续判
+/// ST_IN_USE，不伪造归零）。
+fn desktop_rt_start(console: Handle, steady: bool) -> bool {
+    let gen = DESKTOP_TXN_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let mut tx = StartTxn::begin(gen);
+    // ① guifbd：只借 FRAME_SOURCE（死亡监督才有权消费）。spawn 败 = 该段
+    // 未启动；交接未成（fx==0）= 该段已起但验证不过 → 计入撤销集（旧形此处
+    // 直接 return，留下孤儿 guifbd）。
     let mut fx = 0;
     guifbd_respawn(console, FRAME_SOURCE.load(Ordering::Relaxed), Some(&mut fx));
-    if fx == 0 { return false; }
-    inputd_respawn(console);
-    // 保持历史 status 位序：guifbd/wmd/inputd/launcher。
-    if desktop_real_mask() == 0x05 { wmd_respawn(console, false); }
-    if desktop_real_mask() != 7 {
-        close_frame(fx);
-        return false;
+    if desktop_child_slot_is_none(Child::Guifbd) {
+        return desktop_tx_fail(console, &mut tx, steady, false);
     }
-    wm_subscribe_deliver(console, fx);
+    if tx.note_started(Child::Guifbd).is_err() || fx == 0 {
+        return desktop_tx_fail(console, &mut tx, steady, true);
+    }
+    // ② inputd
+    inputd_respawn(console);
+    if desktop_child_slot_is_none(Child::Inputd) {
+        close_frame(fx);
+        return desktop_tx_fail(console, &mut tx, steady, false);
+    }
+    if tx.note_started(Child::Inputd).is_err() {
+        close_frame(fx);
+        return desktop_tx_fail(console, &mut tx, steady, true);
+    }
+    // ③ wmd：一次性故障选择器在此段消费（after-inputd）。
+    if desktop_fault_take(Child::Wmd) { DESKTOP_SPAWN_FAULT.store(1, Ordering::Relaxed); }
+    if desktop_real_mask() == 0x05 { wmd_respawn(console, false); }
+    if desktop_child_slot_is_none(Child::Wmd) {
+        close_frame(fx);
+        return desktop_tx_fail(console, &mut tx, steady, false);
+    }
+    if tx.note_started(Child::Wmd).is_err() {
+        close_frame(fx);
+        return desktop_tx_fail(console, &mut tx, steady, true);
+    }
+    // 订阅必须等新 wmd 接手四源后代发；投递结果入账（可验证面）。
+    let wmsub = wm_subscribe_deliver(console, fx);
     close_frame(fx);
-    launcher_respawn(console);
-    if !desktop_rt_live() { return false; }
+    tx.note_wmsub(wmsub);
+    // ④ launcher：一次性故障选择器在此段消费（before-launcher）。
+    if desktop_fault_take(Child::Launcher) { DESKTOP_SPAWN_FAULT.store(1, Ordering::Relaxed); }
+    if !launcher_respawn(console) {
+        return desktop_tx_fail(console, &mut tx, steady, false);
+    }
+    if tx.note_started(Child::Launcher).is_err() { return desktop_tx_fail(console, &mut tx, steady, true) }
+    if !desktop_rt_live() { return desktop_tx_fail(console, &mut tx, steady, true) }
     // 全部在场才提交模型，部分失败由 status 的实槽并集暴露。
+    // 全部在场才提交模型，部分失败由 status 的实槽并集暴露；此模型位
+    // 仅是 desktop 运行位，不是 `$appdata` 端点存活/租约的判据。
     let ov = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
     for i in 0..svcctl::DESKTOP_SLOTS.len() {
-        if ov.start_slot(i).is_err() { return false; }
+        if ov.start_slot(i).is_err() { return desktop_tx_fail(console, &mut tx, steady, true) }
     }
     eco_line(console, b"rt launcher");
+    desktop_tx_end_line(console, &tx, b"ok", steady);
     true
+}
+
+fn desktop_child_slot_is_none(child: Child) -> bool {
+    // SAFETY: 事务在 serve 域单线程执行，本函数只读槽位。
+    unsafe { (*desktop_rt_children()[child.idx()]).is_none() }
+}
+
+/// spawn 失败后的礼物所有权（berry-exec 分诊旗读后即清）。
+fn spawn_gift_state() -> GiftState {
+    match spawn_nomem_take() {
+        Some(SpawnNomem::Migrated) => GiftState::Migrated,
+        _ => GiftState::Fresh,
+    }
 }
 
 #[inline(never)]
 fn desktop_rt_test(console: Handle) -> bool {
+    if desktop_control_mode(1) != DesktopControlMode::RtBoot {
+        return false;
+    }
     eco_line(console, b"rt begin");
     let Some((off, len)) = cpio_find(H_ROOTFS, b"bin/berryctl") else { return false };
     let run = |verb: &[u8]| desktop_run_sub(console, verb, off, len);
@@ -4897,6 +5348,9 @@ fn desktop_rt_test(console: Handle) -> bool {
 /// 负例（持引用+运行槽时 uninstall 拒收）、卸载后回纯净基线。回执经
 /// berryctl 单行 stdout（正向）与 stderr（拒面）双双落到串口日志。
 fn desktop_selftest(console: Handle) {
+    if desktop_control_mode(1) != DesktopControlMode::PlugModel {
+        return;
+    }
     if cpio_find(H_ROOTFS, b"etc/desktop-plug").is_none() {
         return;
     }
@@ -4942,6 +5396,11 @@ fn desktop_selftest(console: Handle) {
                 return;
             }
         }
+    }
+    // #346 terminal frame: a fresh berryctl query observes the post-uninstall
+    // DOWN state; do not infer completion from the uninstall ACK.
+    if !desktop_run_sub(console, b"status", data_off, data_len) {
+        eco_note(console, b"dp final status");
     }
 }
 
@@ -6978,7 +7437,7 @@ const U1_EOF_CAP: u64 = 60 * 1_000_000_000;
 /// 降级，不踢门：hexyl 子是急装子（调用方 force_eager——全幅预拷，没有分
 /// 页面），不存在供给停滞；旧的踢门件已整段删除（理由见 `uu_run` 头注）。
 fn verify_hexyl(h: Handle, console: Handle, hp: Handle) {
-    // SAFETY: svcmgr 单线程独占（同 ELF_WIN/PUMP_WIN 纪律）。
+    // SAFETY: svcmgr 单线程独占（同 berry-exec 共享 IO 窗纪律）。
     let cap: &mut [u8] =
         unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(HEX_WIN) as *mut u8, 4096) };
     let mut got = 0usize;
@@ -7455,17 +7914,18 @@ fn wm_subscribe_rpc(h: Handle) -> Result<Handle, ()> {
 /// 毒化下一个 wm 客户端首应答）：等 {sub READABLE, wmd hp TERMINATED}
 /// 二帽 60s，READABLE 即全窗收丢弃（随行 handle 全 close 收口）。
 /// `fx_a`==0（guifbd 未起/交接失败面）或 WMD_CLI_DUP==0（wmd 未起）=
-/// 守卫静默跳过（boot 原守卫语义保形）。
-fn wm_subscribe_deliver(console: Handle, fx_a: Handle) {
+/// 守卫静默跳过（boot 原守卫语义保形）。返回 true = 'm' 投递帧已被 guifbd
+/// 接走（切片 4.3：可验证的订阅投递——start 事务把结果登记进账本）。
+fn wm_subscribe_deliver(console: Handle, fx_a: Handle) -> bool {
     let src = WMD_CLI_DUP.load(Ordering::Relaxed);
     if src == 0 || fx_a == 0 {
-        return;
+        return false;
     }
     let mut sub_dup: Handle = 0;
     if berry_handle_duplicate(src, RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER | RIGHT_DUPLICATE, &mut sub_dup) != 0 {
         let m = b"wmsub: sub fail\n";
         let _ = send_retry(console, m.as_ptr(), m.len());
-        return;
+        return false;
     }
     // 收割臂并等源：wmd hp 现值（boot 调用点 WMD_CHILD store 先于本调用
     // ——与原局部 wmd_hp 等价；None = wmd 已收口，孤儿物理不可能再产生，
@@ -7475,9 +7935,9 @@ fn wm_subscribe_deliver(console: Handle, fx_a: Handle) {
         None => 0,
     };
     let mut loud = false;
+    let mut delivered = false;
     match wm_subscribe_rpc(sub_dup) {
         Ok(sub_cli) => {
-            let mut delivered = false;
             // 投递帧 = 1B 'm' + 随行恰 1 handle（EBUSY → wait WRITABLE
             // 重试，blk_rpc 形）。
             let tag = b"m";
@@ -7552,6 +8012,7 @@ fn wm_subscribe_deliver(console: Handle, fx_a: Handle) {
     // sub_dup 使命毕收口（wm 端点对象经 WMD_CLI_DUP 常驻源保活；关失败
     // = 系统级异常面，一次性泄漏 1 槽可忍，失败路零 trap 纪律优先）。
     let _ = berry_handle_close(sub_dup);
+    delivered
 }
 
 /// wm attach RPC（per-app wm 通道化 K1 §1.3——wm_subscribe_rpc 近亲，对拍
@@ -7571,7 +8032,8 @@ fn wm_subscribe_deliver(console: Handle, fx_a: Handle) {
 /// take 迁出（wmd 侧对 ST_FULL/畸形拒收面自行 close 随行）——**两态返回
 /// 后调用方对 srv 零收口义务**；未达本函数的调用方自建失败路自收。
 /// `$appdata` 沙箱派生 RPC：向 fsmgr 请求为 `app_id` 派生限域 `/DATA/<APP_ID>/` 的专属 fs 通道。
-fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<Handle> {
+/// 返回私端点与原始 fork_txid；后者只用于后续 RELEASE_SANDBOX 的精确代数匹配。
+fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<(Handle, u32)> {
     let (rep_a, rep_b) = channel_pair_try()?;
     let (sb_a, sb_b) = match channel_pair_try() {
         Some(p) => p,
@@ -7581,8 +8043,9 @@ fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<Handle> {
             return None;
         }
     };
+    let fork_txid = next_fs_sandbox_txid();
     let mut req = [0u8; 40];
-    let n = match fsp::encode_fork_sandbox(&mut req, 1, app_id) {
+    let n = match fsp::encode_fork_sandbox(&mut req, fork_txid, app_id) {
         Some(n) => n,
         None => {
             for h in [rep_a, rep_b, sb_a, sb_b] {
@@ -7610,6 +8073,10 @@ fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<Handle> {
     if berry_object_wait_one(rep_a, SIGNAL_READABLE, now() + BLKD_REPLY_CAP, &mut obs) != 0 {
         let _ = berry_handle_close(rep_a);
         let _ = berry_handle_close(sb_a);
+        // The fork frame may already be queued at fsmgr even though its ACK
+        // timed out.  Compensate by generation, otherwise a lost ACK leaks a
+        // live endpoint and eventually consumes all 12 admission slots.
+        let _ = fs_release_sandbox_rpc(fork_txid);
         return None;
     }
     let mut rep = [0u8; 32];
@@ -7617,12 +8084,75 @@ fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<Handle> {
     let mut nh = 0usize;
     let r = berry_channel_recv(rep_a, rep.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh);
     let _ = berry_handle_close(rep_a);
-    if r == 0 && nb == fsp::HDR && rep[0] == fsp::ST_OK && fsp::hdr_txid(&rep[..nb]) == Some(1) {
-        Some(sb_a)
+    if r == 0 && nb == fsp::HDR && rep[0] == fsp::ST_OK && fsp::hdr_txid(&rep[..nb]) == Some(fork_txid) {
+        Some((sb_a, fork_txid))
     } else {
         let _ = berry_handle_close(sb_a);
+        // A malformed/non-OK ACK still means the fork may have committed.
+        // Release the exact generation before reporting gift preparation
+        // failure to app_launch.
+        let _ = fs_release_sandbox_rpc(fork_txid);
         None
     }
+}
+
+/// Release one sandbox generation through the supervisor-only control end.
+/// The endpoint is invalidated by fsmgr before its acknowledgement is sent;
+/// a bounded retry makes a lost ACK harmless (the second response is ST_NOENT
+/// for an already-released generation). No signal or polling path is involved.
+fn fs_release_sandbox_rpc(fork_txid: u32) -> bool {
+    if fork_txid == 0 {
+        return true;
+    }
+    let control = FS_CONTROL.load(Ordering::Relaxed);
+    if control == 0 {
+        return false;
+    }
+    for _ in 0..2 {
+        let Some((rep_a, rep_b)) = channel_pair_try() else { continue };
+        let request_txid = next_fs_sandbox_txid();
+        let mut req = [0u8; fsp::HDR + 4];
+        let Some(n) = fsp::encode_release_sandbox(&mut req, request_txid, fork_txid) else {
+            let _ = berry_handle_close(rep_a);
+            let _ = berry_handle_close(rep_b);
+            continue;
+        };
+        let hs = [rep_b];
+        let start = now();
+        let sent = loop {
+            let s = berry_channel_send(control, req.as_ptr(), n, hs.as_ptr(), 1);
+            if s == 0 {
+                break true;
+            }
+            if s != BERRY_ERR_BUSY || !busy_wait(control, start) {
+                break false;
+            }
+        };
+        if !sent {
+            let _ = berry_handle_close(rep_a);
+            let _ = berry_handle_close(rep_b);
+            continue;
+        }
+        let mut obs = 0u64;
+        if berry_object_wait_one(rep_a, SIGNAL_READABLE, now() + BLKD_REPLY_CAP, &mut obs) != 0 {
+            let _ = berry_handle_close(rep_a);
+            continue;
+        }
+        let mut rep = [0u8; fsp::HDR];
+        let mut nb = rep.len();
+        let mut nh = 0usize;
+        let got = berry_channel_recv(rep_a, rep.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh);
+        let _ = berry_handle_close(rep_a);
+        if got == 0
+            && nh == 0
+            && nb == fsp::HDR
+            && fsp::hdr_txid(&rep[..nb]) == Some(request_txid)
+            && (rep[0] == fsp::ST_OK || rep[0] == fsp::ST_NOENT)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn wm_attach_rpc(h: Handle, srv: Handle, cli: Handle, role: u8) -> Result<(u32, u16), ()> {
@@ -7938,10 +8468,11 @@ const CBOX_PATH: &[u8] = b"CBOX.LOG";
 /// 排液快照（syscall 0x42 → berry-cbox 解码）。Err = syscall 失败/快照
 /// 畸（腐坏按失败收口勿落盘——防半解数据毁旧账）；1 = syscall 2 = decode。
 fn cbox_drain_snap() -> Result<cbox::Snapshot, u8> {
-    // SAFETY: CBOX_DRAIN 单线程独占（LAUNCHER_CHILD 同纪律）。
+    // SAFETY: CBOX_IN 此阶段尚未装载账本；解码结果自持有，调用方随后才
+    // 顺序复用 CBOX_IN 读取账本，因此不需要第二个 DRAIN_MAX 静态窗。
     let drain: &mut [u8] = unsafe {
         core::slice::from_raw_parts_mut(
-            core::ptr::addr_of_mut!(CBOX_DRAIN) as *mut u8,
+            core::ptr::addr_of_mut!(CBOX_IN) as *mut u8,
             cbox::DRAIN_MAX,
         )
     };
@@ -9215,7 +9746,7 @@ fn app_launch(
         }
     };
     let wants_fs = files.is_some();
-    let [rootfs_dup, fs_dup] = files.unwrap_or([0, 0]);
+    let ([rootfs_dup, fs_dup], sandbox_txid) = files.unwrap_or(([0, 0], 0));
     // —— GUI 通道授权（波 4 侦察 §二起接线；K1 per-app 通道化换轨）：
     //    [ui] 词在场的 app 建专属 wm 通道——`channel_pair()` 新建对
     //    （srv=本端随行迁给 wmd、cli=交接端给 app）+ attach RPC
@@ -9264,6 +9795,9 @@ fn app_launch(
         let (mut wm_srv, cli) = match channel_pair_try() {
             Some(p) => p,
             None => {
+                if sandbox_txid != 0 && !fs_release_sandbox_rpc(sandbox_txid) {
+                    eco_app(console, id, b"fs release");
+                }
                 if wants_fs {
                     let _ = berry_handle_close(rootfs_dup);
                     let _ = berry_handle_close(fs_dup);
@@ -9337,6 +9871,9 @@ fn app_launch(
                 }
             }
             if wants_fs {
+                if sandbox_txid != 0 && !fs_release_sandbox_rpc(sandbox_txid) {
+                    eco_app(console, id, b"fs release");
+                }
                 if berry_handle_close(rootfs_dup) != 0 || berry_handle_close(fs_dup) != 0 {
                     trap();
                 }
@@ -9443,6 +9980,13 @@ fn app_launch(
     );
     match spawned {
         Err(()) => {
+            // A spawn failure can happen before gifts migrate (Fresh) or
+            // after they were queued (Migrated).  In both cases the fsmgr
+            // lease is independent of the child and must be explicitly
+            // compensated before this path returns.
+            if sandbox_txid != 0 && !fs_release_sandbox_rpc(sandbox_txid) {
+                eco_app(console, id, b"fs release");
+            }
             // spawn Err 默认全在 env send 前（berry-exec 契约）：本表零
             // take，fresh 私有对原值都在——关掉（vblk Err-path close 同款
             // 纪律）。**约束②（2026-11-22 SETTINGS 尸检）nomem 例外形**：
@@ -9589,6 +10133,9 @@ fn app_launch(
                     wm_sid,
                     // 输入通道服务端（简报 S5）：回执随行 dup 的源；reap 面关。
                     input_srv: in_srv,
+                    // `$appdata` lease generation; release is idempotent and
+                    // runs at the start of app_reap_tail.
+                    sandbox_txid,
                     // 入表时刻（记账面——见字段注）。
                     spawn_ns: spawn_at,
                     // 首触时刻 = 拉起时刻（LRU 驱逐选老序源——使用信号
@@ -10328,6 +10875,9 @@ struct AppSpawnTail {
     /// 随尾账关掉（[`app_reap_tail`]——三条出表路径都经它）。0 = 没建（输入对
     /// 建不出，或应用无 wm 面）。
     input_srv: Handle,
+    /// Original fsmgr sandbox fork generation.  Zero for non-sandbox apps;
+    /// released through FS_CONTROL before reap closes the remaining tail.
+    sandbox_txid: u32,
     /// 拉起时刻（`now()` 同源 CLOCK_MONOTONIC ns）：入表序记账（2026-11-21
     /// 真机场 4 槽满案立法面——槽序只反映首空槽扫描序，不可作入表序用；
     /// boot 批同步形同赋值，语义无害——boot 尾不入 APP_CHILDREN）。驱逐
@@ -10405,7 +10955,7 @@ fn app_nowin_detail(console: Handle, id: &[u8], secs: u64, tail: &[u8; APP_TAIL_
 /// `detail` = 稳态监督路（真异常退出时追加退出码数值行 + 输出尾部——GUI
 /// 根修契约 C7；boot 批与回收路传 false，字节零漂）。
 fn app_reap_tail(console: Handle, t: AppSpawnTail, killed: bool, detail: bool) -> bool {
-    let AppSpawnTail { child, out_s, stdout_c, id, id_len, ledger, eof_seen, wm_det, wm_srv_id: _wm_srv_id, wm_sid: _wm_sid, input_srv, spawn_ns: _spawn_ns, last_touch_ns: _last_touch_ns, tail, tail_len, mut diag, win_seen: _, nowin_reported: _, nowin_tries: _ } = t;
+    let AppSpawnTail { child, out_s, stdout_c, id, id_len, ledger, eof_seen, wm_det, wm_srv_id: _wm_srv_id, wm_sid: _wm_sid, input_srv, sandbox_txid, spawn_ns: _spawn_ns, last_touch_ns: _last_touch_ns, tail, tail_len, mut diag, win_seen: _, nowin_reported: _, nowin_tries: _ } = t;
     let id = &id[..id_len];
     // 等通道的稳态诊断行最后补一次发：这一槽随后销毁，没有下一轮了（还满就随槽丢掉——
     // 那一行在尾部环形缓冲里，真异常退出的转储照样带出来）。
@@ -10455,6 +11005,13 @@ fn app_reap_tail(console: Handle, t: AppSpawnTail, killed: bool, detail: bool) -
             false
         }
     };
+    // The child is dead now, so its private endpoint can be invalidated
+    // without racing a final fsproto request.  Releasing at function entry
+    // closes the peer while the freshly spawned app is still running and
+    // turns its first private RPC into BERRY_ERR_BAD_STATE (-37).
+    if sandbox_txid != 0 && !fs_release_sandbox_rpc(sandbox_txid) {
+        eco_app(console, id, b"fs release");
+    }
     // per-app wm 通道注销（K1 §1.3）：进程已死（cli 原柄随子表销毁——本
     // dup 是 cli 侧唯一活读者，零应答互截面）→ DETACH 发自留 dup、wmd
     // 以到达通道命中摘除。失败 loud 一次不阻 reap（wmd 楔死残留 = v1
@@ -10493,19 +11050,21 @@ fn app_reap_tail(console: Handle, t: AppSpawnTail, killed: bool, detail: bool) -
 /// bsh netd_dup 同口径）。前缀截断（bsh netd 条款镜像）：fs 缺 → 恰
 /// [wm]（**冻结十段相实形**——R1 判别器在 arm 门外定局）；input 缺 →
 /// [wm, fs, app]（交互相 tablet 缺席角）。
-fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
+/// 返回 `Ok(())` = 子柄在席；`Err(migrated)` = 装配失败，`migrated` 标明
+/// spawn 是否败在 env send 之后（礼物已迁走——调用方不可再关 fs gift）。
+fn launcher_assemble(console: Handle, fs_gift: Handle) -> Result<(), bool> {
     let wmd_dup = WMD_CLI_DUP.load(Ordering::Relaxed);
     if wmd_dup == 0 {
         // 门闭（rootfs 形；boot/restart 调用点均已在门外——本支防御面，
         // fs_gift 归还不动）。
-        return false;
+        return Err(false);
     }
     let (data_off, data_len) = match cpio_find(H_ROOTFS, b"bin/berry-launcher") {
         Some(g) => g,
         None => {
             // cpio 缺 berry-launcher（手工裁剪镜像面）：零新行（gfxdemo
             // cpio 缺分支同款）——fs_gift 归还不动（bsh 照得 fs，M0 角）。
-            return false;
+            return Err(false);
         }
     };
     // per-app wm 通道（K1 §1.3——app_launch 同形）：建对 → cli 自留 dup
@@ -10536,7 +11095,7 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
                 }
             }
             eco_line(console, b"launcher wm"); // 11B ≤ 19B
-            return false;
+            return Err(false);
         }
     };
     if berry_handle_close(ctl) != 0 {
@@ -10604,6 +11163,10 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
         env_lines[font_env.len()] = b"BERRY_DESKTOP_KEYS=1";
         &env_lines[..font_env.len()+1]
     } else { font_env };
+    // 切片 4.3：一次性事务故障注入（before-launcher）——偏移错一字节让
+    // berry-exec 的 ELF 头前置检真实失败（Fresh 形：env send 前早退，礼物
+    // 原值仍在表）。置位只在 start 事务内、消费即清；监督死亡面永不读到。
+    let data_off = if DESKTOP_SPAWN_FAULT.swap(0, Ordering::Relaxed) != 0 { data_off + 1 } else { data_off };
     let spawned = spawn_rootfs_elf_with(
         H_ROOTFS,
         &SpawnSpec {
@@ -10668,35 +11231,36 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
             // SAFETY: svcmgr 单线程独占（boot arm / 稳态 loop 不交叠——
             // PS_TAB 同纪律）。
             unsafe { LAUNCHER_CHILD = Some(child); }
-            true
+            Ok(())
         }
         Err(()) => {
-            // 失败路：字库 VMO 的窗口随子进程的地址空间一起没了，句柄关得掉
-            // （关不掉 = 有界泄漏）。
-            if let Some((h, _)) = font {
-                let _ = berry_handle_close(h);
-            }
-            // Err 全在 env send 前——四类 fresh/交接端无一被 take，自建端
-            // 全量回收防表槽泄漏（wmd arm Err 路同款枚举）；**fs_gift 归还
-            // 不动**（M0 契约：调用方持有，只 close 本函数自建端）。attach
-            // 已成——先 DETACH 回收 wmd 槽（best effort，失败残留 = v1
-            // 安全向）再收 l_det/l_cli。
+            // 切片 4.3（FONT_VMO 所有权修正）：字库 VMO 是 `font_vmo()` 的
+            // **cache 所有**共享源——失败的借用者不关它。窗口随失败子进程
+            // 的地址空间消失，句柄留表供下一次拉起重用；旧形在此 close 后
+            // static 仍持死柄，重试拉起即把死柄当 mmio 窗口交 berry-exec
+            // （几何查无 → trap，监督者自陷）。
+            // 礼物收口按 Fresh / Migrated 分治（berry-exec 分诊旗）：Fresh
+            // 形自建端全量回收防表槽泄漏；Migrated 形随 extras 迁走的
+            // l_cli/app_cli/in_dup 已不在表——再关即 -EBADF 双关陷阱。
+            // **fs_gift 归还不动**（M0 契约：调用方持有）。attach 已成——
+            // 先 DETACH 回收 wmd 槽（best effort，失败残留 = v1 安全向）。
+            let migrated = matches!(spawn_nomem_take(), Some(SpawnNomem::Migrated));
             if !wm_detach_rpc(l_det) {
                 eco_line(console, b"launcher wmdet"); // 13B ≤ 19B
             }
-            if berry_handle_close(l_det) != 0 || berry_handle_close(l_cli) != 0 {
+            if berry_handle_close(l_det) != 0 || (app_svc != 0 && berry_handle_close(app_svc) != 0) {
                 trap();
             }
-            if app_svc != 0
-                && (berry_handle_close(app_svc) != 0 || berry_handle_close(app_cli) != 0)
-            {
-                trap();
-            }
-            if in_dup != 0 && berry_handle_close(in_dup) != 0 {
-                trap();
+            if !migrated {
+                if berry_handle_close(l_cli) != 0
+                    || (app_svc != 0 && berry_handle_close(app_cli) != 0)
+                    || (in_dup != 0 && berry_handle_close(in_dup) != 0)
+                {
+                    trap();
+                }
             }
             eco_line(console, b"launcher spawn");
-            false
+            Err(migrated)
         }
     }
 }
@@ -10756,6 +11320,24 @@ fn app_serve_one(console: Handle) -> bool {
         let _ = send_retry(svc, buf.as_ptr(), n);
     }
     true
+}
+
+/// APP_RELOAD debug lane hook kept beside appd serve code.  The channel owner
+/// calls this after receiving the explicit gift; production and User builds
+/// therefore have no route and no marker.  ACK bytes stay on the dedicated
+/// svcctl endpoint and never fall back to `APP_SVC`.
+#[allow(dead_code)]
+fn app_reload_debug_preflight(
+    policy: app_reload_wire::DebugGiftPolicy,
+    gift: svcctl::AppReloadDebugGift,
+    app_id: &[u8],
+) -> bool {
+    app_reload_wire::admit_gift(policy, gift, app_id)
+}
+
+#[allow(dead_code)]
+fn app_reload_debug_reject_ack(out: &mut [u8], request_id: u64, generation: u64) -> Option<usize> {
+    app_reload_wire::reject_ack(out, request_id, generation, b"debug gift required")
 }
 
 /// APP_LIST 应答流（裁决二 + §5）：N × ENTRY{id,label,w,h,blob_len} + 每
@@ -11284,7 +11866,9 @@ fn launcher_release(console: Handle) {
     }
 }
 
-fn launcher_respawn(console: Handle) {
+/// launcher 重装结果：`Ok(())` = 子柄在席；`Err(migrated)` = 装配失败且
+/// spawn 败在 env send **之后**（礼物已迁走——调用方的 fs gift 不可再关）。
+fn launcher_respawn(console: Handle) -> bool {
     let mut fs_dup: Handle = 0;
     // R1 判别器 v2 同门（boot arm 同款）：冻结相 BLK_OK=0 → 重启装配
     // 仍 [wm] 截断形——fs_a 别名 dup 交 launcher = park 骨架不读 fs 暂
@@ -11297,23 +11881,27 @@ fn launcher_respawn(console: Handle) {
     };
     if fs_a != 0 && berry_handle_duplicate(fs_a, RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER, &mut fs_dup) != 0 {
         eco_line(console, b"launcher fs");
-        return;
+        return false;
     }
-    if !launcher_assemble(console, fs_dup) {
-        // 归还契约配套：败路 fs_dup 原样退回 = 本路自持（boot arm 调用
-        // 点 fs_client 流 bsh，本路无下游）——显式 close 防表槽泄漏。
-        if fs_dup != 0 && berry_handle_close(fs_dup) != 0 {
-            trap();
+    match launcher_assemble(console, fs_dup) {
+        Ok(()) => {
+            // gen-2 init 窗开闸（[5]，见 LAUNCHER_INIT_UNTIL 头注）：gen-2
+            // 自此刻起持 fs dup 重入 init，死亡排液面让窗（帽 10s 到点自
+            // 失效——init-done 无信号，时间界唯一可执法面）。
+            LAUNCHER_INIT_UNTIL.store(now() + LAUNCHER_INIT_CAP_NS, Ordering::Relaxed);
+            true
         }
-        eco_line(console, b"launcher restart");
-    } else {
-        // gen-2 init 窗开闸（[5]，见 LAUNCHER_INIT_UNTIL 头注）：gen-2
-        // 自此刻起持 fs dup 重入 init，死亡排液面让窗（帽 10s 到点自
-        // 失效——init-done 无信号，时间界唯一可执法面）。
-        LAUNCHER_INIT_UNTIL.store(
-            now() + LAUNCHER_INIT_CAP_NS,
-            Ordering::Relaxed,
-        );
+        Err(migrated) => {
+            // 归还契约配套：败路 fs_dup 原样退回 = 本路自持（boot arm 调用
+            // 点 fs_client 流 bsh，本路无下游）——显式 close 防表槽泄漏。
+            // 切片 4.3：spawn 败在 env send 后（Migrated）时 fs_dup 已随
+            // 礼物迁走——再关即 -EBADF 双关陷阱，跳过。
+            if !migrated && fs_dup != 0 && berry_handle_close(fs_dup) != 0 {
+                trap();
+            }
+            eco_line(console, b"launcher restart");
+            false
+        }
     }
 }
 
@@ -11444,6 +12032,10 @@ fn wmd_respawn(console: Handle, stranded: bool) {
             return;
         }
     }
+    // 切片 4.3：一次性事务故障注入（after-inputd）——偏移错一字节让
+    // berry-exec 的 ELF 头前置检真实失败（Fresh 形）。置位只在 start 事务
+    // 内、消费即清；监督死亡面永不读到。
+    let data_off = if DESKTOP_SPAWN_FAULT.swap(0, Ordering::Relaxed) != 0 { data_off + 1 } else { data_off };
     match wmd_spawn(console, data_off, data_len, &gifts) {
         Some(child) => {
             ps_reg(b"gui-wmd", psp::STATE_ALIVE, 0); // 重启真值覆盖（ps 谎账修复续面）
@@ -11464,9 +12056,13 @@ fn wmd_respawn(console: Handle, stranded: bool) {
             // Err 全在 env send 前——四 dup 原样在本表，显式回收防表槽泄
             // 漏（boot Err 路同款枚举）。账本保持上方 EXITED 真值（死 = 终
             // 态事实；重启失败只 loud 不改写——SPAWNFAIL 属 boot 拉起面）。
-            for h in gifts {
-                if h != 0 && berry_handle_close(h) != 0 {
-                    trap();
+            // 切片 4.3：败在 env send 后（Migrated）时四 dup 已随礼物迁走
+            // ——再关即 -EBADF 双关陷阱，零收口（berry-exec 分诊旗）。
+            if !matches!(spawn_nomem_take(), Some(SpawnNomem::Migrated)) {
+                for h in gifts {
+                    if h != 0 && berry_handle_close(h) != 0 {
+                        trap();
+                    }
                 }
             }
             eco_line(console, b"wmd respawn fail");

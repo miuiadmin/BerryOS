@@ -6,6 +6,10 @@
 //! [`encode_desktop_status_rep`]（6B 四元组）。运行期四链拉起（guifbd→
 //! inputd→wmd→launcher 的通道拓扑重建）与 install 中途失败整组回退为
 //! 后续片（本轮 install = svcctl 模型的资产面，运行位图不谎报）。
+//! `$appdata` 私端租约的撤回不走本协议：由 `svcmgr` 以 `FS_CONTROL` 向
+//! `fsmgr` 发送 experimental `OP_RELEASE_SANDBOX`，在 `AppSpawnTail/reap`
+//! 与 Fresh/Migrated 失败面做有界补偿；本库的桌面引用计数不再被解释为
+//! 文件沙箱端点的生命周期证据。
 //!
 //! 遵循十维整顿硬裁决 #3 与 #5：
 //! - **独立协议**：不挤占已冻结 256B/18 槽的 `berry-psproto` v1，以 [`SVCCTL_MAGIC`]（`0x53`）
@@ -19,6 +23,13 @@
 //!   Rust 代码与静态 ELF 走 `svcmgr` 温重启 + `berry-lifecycle` VMO 恢复，动态 `.so`/JIT 一律拒。
 
 #![cfg_attr(not(test), no_std)]
+
+mod restart;
+pub use restart::*;
+// Additive, read-only identity window in the kernel's existing sysver VMO.
+pub const FORM_OFF: usize = 256;
+pub const FORM_CAP: usize = 16;
+pub mod product;
 
 pub const SVCCTL_MAGIC: u8 = 0x53; // 'S'
 pub const SVCCTL_VERSION: u8 = 1;
@@ -250,6 +261,7 @@ pub enum SvcCtlReq<'a> {
     ReadyState,
     ReadyDiag,
     DesktopPlug { action: u8 },
+    WarmRestart(RestartPlan<'a>),
 }
 
 /// 编码 `SvcCtlReq`：帧格式 `[magic=0x53][ver=1][op][...]`。
@@ -284,6 +296,7 @@ pub fn encode_req(out: &mut [u8], req: SvcCtlReq<'_>) -> Option<usize> {
             out[3] = action;
             Some(4)
         }
+        SvcCtlReq::WarmRestart(plan) => plan.encode(out),
         SvcCtlReq::Start { slot } | SvcCtlReq::Stop { slot } | SvcCtlReq::Restart { slot } => {
             if !slot_name_valid(slot) || out.len() < 4 + slot.len() {
                 return None;
@@ -307,6 +320,7 @@ pub fn parse_req(buf: &[u8]) -> Option<SvcCtlReq<'_>> {
     }
     match buf[2] {
         OP_SVC_LIST => (buf.len() == 3).then_some(SvcCtlReq::List),
+        OP_WARM_RESTART => RestartPlan::parse(buf).map(SvcCtlReq::WarmRestart),
         OP_READY_STATE => (buf.len() == 3).then_some(SvcCtlReq::ReadyState),
         OP_READY_DIAG => (buf.len() == 3).then_some(SvcCtlReq::ReadyDiag),
         OP_DESKTOP_PLUG => {
@@ -853,6 +867,211 @@ impl AppReloadHost {
         self.pending.take()
     }
 }
+
+// ---- guest APP_RELOAD transaction (6.1) ---------------------------------
+//
+// `AppReloadHost` above intentionally remains the small host ACK adapter used
+// by older tests. Guest traffic uses this separate transaction type so a host
+// ACK can never accidentally become an authorization or a capability grant.
+
+pub const APP_RELOAD_APP_ID_MAX: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppReloadDebugGift {
+    pub build: BuildType,
+    pub debuggable: bool,
+    pub app_id: [u8; APP_RELOAD_APP_ID_MAX],
+    pub app_id_len: u8,
+    /// Capability epoch captured when the gift was issued. It is observed,
+    /// never changed by a view transaction.
+    pub capability_epoch: u64,
+}
+
+impl AppReloadDebugGift {
+    pub fn new(build: BuildType, debuggable: bool, app_id: &[u8], capability_epoch: u64) -> Option<Self> {
+        if app_id.is_empty() || app_id.len() > APP_RELOAD_APP_ID_MAX || app_id.iter().any(|b| *b == 0) {
+            return None;
+        }
+        let mut id = [0u8; APP_RELOAD_APP_ID_MAX];
+        id[..app_id.len()].copy_from_slice(app_id);
+        Some(Self { build, debuggable, app_id: id, app_id_len: app_id.len() as u8, capability_epoch })
+    }
+
+    pub fn app_id_bytes(&self) -> &[u8] {
+        &self.app_id[..usize::from(self.app_id_len).min(APP_RELOAD_APP_ID_MAX)]
+    }
+
+    /// User builds never carry a debug gift. Keeping this predicate next to
+    /// the gift makes the production-isolation rule visible to callers.
+    pub const fn admits_route(&self) -> bool {
+        matches!(self.build, BuildType::UserDebug | BuildType::Eng) && self.debuggable
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestReloadError {
+    DebugGiftRequired,
+    AppIdentityMismatch,
+    StaleRequestId,
+    DuplicateRequest,
+    Busy,
+    StaleGeneration { expected: u64, current: u64 },
+    FrameOutOfOrder { expected: u64, got: u64 },
+    RenderRejected,
+    SemanticRejected,
+    Bui(BuiReloadError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestReloadReceipt {
+    pub request_id: u64,
+    pub generation: u64,
+    pub committed_frame: u64,
+    pub changed: bool,
+    pub capability_epoch: u64,
+}
+
+/// Guest-side APP_RELOAD transaction. The caller supplies the explicit debug
+/// gift and the app-owned double buffer; no syscall or berry-psproto revision
+/// is involved. Render and semantic checks run before the atomic BUI swap.
+pub struct GuestAppReloadSession<'a> {
+    session: BuiReloadSession<'a>,
+    app_id: [u8; APP_RELOAD_APP_ID_MAX],
+    app_id_len: u8,
+    last_request_id: u64,
+    committed_frame: u64,
+    capability_epoch: u64,
+    busy: bool,
+}
+
+impl<'a> GuestAppReloadSession<'a> {
+    pub fn new(active: &'a mut [u8], staging: &'a mut [u8], app_id: &[u8], capability_epoch: u64) -> Option<Self> {
+        let gift = AppReloadDebugGift::new(BuildType::UserDebug, true, app_id, capability_epoch)?;
+        Some(Self {
+            session: BuiReloadSession::new_empty(active, staging),
+            app_id: gift.app_id,
+            app_id_len: gift.app_id_len,
+            last_request_id: 0,
+            committed_frame: 0,
+            capability_epoch,
+            busy: false,
+        })
+    }
+
+    pub fn snapshot(&self) -> BuiSnapshot<'_> { self.session.snapshot() }
+    pub const fn last_request_id(&self) -> u64 { self.last_request_id }
+    pub const fn committed_frame(&self) -> u64 { self.committed_frame }
+    pub const fn capability_epoch(&self) -> u64 { self.capability_epoch }
+    pub const fn is_busy(&self) -> bool { self.busy }
+
+    /// Apply one guest request after obtaining a fresh explicit gift. Request
+    /// ids are consumed even for rejected attempts, preventing replay after an
+    /// ACK was lost. Capabilities are immutable and never read from BUI bytes.
+    pub fn apply<F, G>(
+        &mut self,
+        gift: AppReloadDebugGift,
+        request_id: u64,
+        expected_generation: u64,
+        payload: &[u8],
+        frame: u64,
+        render_check: F,
+        semantic_check: G,
+    ) -> Result<GuestReloadReceipt, GuestReloadError>
+    where
+        F: FnOnce(&[u8]) -> bool,
+        G: FnOnce(&[u8]) -> bool,
+    {
+        if self.busy { return Err(GuestReloadError::Busy); }
+        if request_id == 0 || request_id <= self.last_request_id {
+            return if request_id == self.last_request_id && request_id != 0 {
+                Err(GuestReloadError::DuplicateRequest)
+            } else {
+                Err(GuestReloadError::StaleRequestId)
+            };
+        }
+        self.last_request_id = request_id;
+        if !gift.admits_route() { return Err(GuestReloadError::DebugGiftRequired); }
+        if gift.app_id_bytes() != &self.app_id[..usize::from(self.app_id_len)] {
+            return Err(GuestReloadError::AppIdentityMismatch);
+        }
+        let current = self.session.snapshot();
+        if expected_generation != current.generation {
+            return Err(GuestReloadError::StaleGeneration { expected: expected_generation, current: current.generation });
+        }
+        let changed = payload != current.bytes;
+        if changed && frame != self.committed_frame.saturating_add(1) {
+            return Err(GuestReloadError::FrameOutOfOrder { expected: self.committed_frame.saturating_add(1), got: frame });
+        }
+        if !render_check(payload) { return Err(GuestReloadError::RenderRejected); }
+        if !semantic_check(payload) { return Err(GuestReloadError::SemanticRejected); }
+        self.busy = true;
+        let context = BuiReloadContext {
+            build: gift.build,
+            debuggable: gift.debuggable,
+            trusted: true,
+            permission_granted: true,
+        };
+        let result = self.session.apply(context, expected_generation, payload, |_| true);
+        self.busy = false;
+        let receipt = result.map_err(GuestReloadError::Bui)?;
+        if receipt.changed { self.committed_frame = frame; }
+        Ok(GuestReloadReceipt {
+            request_id,
+            generation: receipt.generation,
+            committed_frame: self.committed_frame,
+            changed: receipt.changed,
+            capability_epoch: self.capability_epoch,
+        })
+    }
+
+    /// Decode a versioned request and emit its bounded ACK. A malformed frame
+    /// with a nonzero request id gets BAD_FRAME; a frame with no trustworthy id
+    /// is dropped instead of guessing an identity.
+    pub fn handle_wire<F, G>(
+        &mut self,
+        gift: AppReloadDebugGift,
+        frame: &[u8],
+        committed_frame: u64,
+        out: &mut [u8],
+        render_check: F,
+        semantic_check: G,
+    ) -> Option<usize>
+    where
+        F: FnOnce(&[u8]) -> bool,
+        G: FnOnce(&[u8]) -> bool,
+    {
+        let parsed = berry_guiproto::app_reload::parse_app_reload_request(frame);
+        let request_id = frame.get(8..16)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+            .filter(|id| *id != 0)?;
+        let (status, generation, diag) = match parsed {
+            None => (berry_guiproto::app_reload::AppReloadStatus::BadFrame, self.session.snapshot().generation, b"bad frame".as_slice()),
+            Some(req) => match self.apply(gift, req.request_id, req.expected_generation, req.payload, committed_frame, render_check, semantic_check) {
+                Ok(r) => (berry_guiproto::app_reload::AppReloadStatus::Applied, r.generation, b"committed".as_slice()),
+                Err(e) => {
+                    let st = match e {
+                        GuestReloadError::DebugGiftRequired | GuestReloadError::AppIdentityMismatch => berry_guiproto::app_reload::AppReloadStatus::Unauthorized,
+                        GuestReloadError::StaleRequestId | GuestReloadError::StaleGeneration { .. } | GuestReloadError::FrameOutOfOrder { .. } => berry_guiproto::app_reload::AppReloadStatus::Stale,
+                        GuestReloadError::DuplicateRequest => berry_guiproto::app_reload::AppReloadStatus::Duplicate,
+                        GuestReloadError::Busy => berry_guiproto::app_reload::AppReloadStatus::Busy,
+                        _ => berry_guiproto::app_reload::AppReloadStatus::Rejected,
+                    };
+                    (st, self.session.snapshot().generation, b"rejected".as_slice())
+                }
+            },
+        };
+        let ack = berry_guiproto::app_reload::AppReloadAck {
+            request_id,
+            status,
+            generation,
+            committed_frame: self.committed_frame,
+            diagnostic: diag,
+        };
+        berry_guiproto::app_reload::encode_app_reload_ack(out, &ack)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

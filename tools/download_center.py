@@ -24,7 +24,7 @@ def disk_plan(tag):
     return plan
 
 
-def build(folder, tag, commit, run_id, screenshot=None):
+def build(folder, tag, commit, run_id, screenshot=None, notes_html=''):
     receipt = VERIFY(folder, tag, commit, run_id)
     data = {}
     for variant, row in disk_plan(tag).items():
@@ -52,6 +52,8 @@ def build(folder, tag, commit, run_id, screenshot=None):
     template = template.replace('@@DISK_WRITER@@', writer)
     config = dict(tag=tag, commit=commit, run=run_id, disks=data)
     return (template.replace('@@CONFIG@@', json.dumps(config, sort_keys=True))
+            .replace('@@NOTES@@', notes_html)
+            .replace('@@NOTES_ATTR@@', '' if notes_html else ' hidden')
             .replace('@@LOGO@@', base64.b64encode(logo).decode()).replace('@@SCREEN@@', preview))
 
 

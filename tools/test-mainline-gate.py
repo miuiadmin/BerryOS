@@ -122,21 +122,48 @@ class MainlineGateTest(unittest.TestCase):
 
 
 class TagTest(unittest.TestCase):
+    TAG = 'v0.2.1-beta.13'
+
+    def notes_root(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        notes = root / 'releases' / 'notes' / f'{self.TAG}.md'
+        notes.parent.mkdir(parents=True)
+        import release_notes
+        notes.write_text(release_notes.template(self.TAG[1:]), encoding='utf-8')
+        return root, notes
+
     def test_gate_precedes_local_tag(self):
         import tag_beta
-        tag = 'v0.2.1-beta.13'
-        with patch.object(subprocess, 'check_output', side_effect=[b'', SHA, b'', SHA]), \
+        root, _ = self.notes_root()
+        with contextlib.chdir(root), \
+                patch.object(subprocess, 'check_output', side_effect=[b'', SHA, b'', SHA]), \
                 patch.object(subprocess, 'run') as cmd:
             cmd.side_effect = subprocess.CalledProcessError(1, 'gate')
             with self.assertRaises(subprocess.CalledProcessError):
-                tag_beta.create(tag, SHA)
+                tag_beta.create(self.TAG, SHA)
             self.assertEqual(cmd.call_count, 1)
-            self.assertEqual(cmd.call_args.args[0][-5:], ['--revision', SHA, '--expect-beta-tag', tag,
+            self.assertEqual(cmd.call_args.args[0][-5:], ['--revision', SHA, '--expect-beta-tag', self.TAG,
                                                           '--require-mainline-jobs'])
             cmd.side_effect = None
-            tag_beta.create(tag, SHA)
+            tag_beta.create(self.TAG, SHA)
             self.assertEqual(cmd.call_count, 3)
-            cmd.assert_called_with(['git', 'tag', '--', tag, SHA], check=True)
+            cmd.assert_called_with(['git', 'tag', '--', self.TAG, SHA], check=True)
+
+    def test_missing_or_invalid_notes_block_tag(self):
+        import tag_beta
+        root, notes = self.notes_root()
+        with contextlib.chdir(root), \
+                patch.object(subprocess, 'check_output', side_effect=[b'', SHA, b'', SHA]), \
+                patch.object(subprocess, 'run') as cmd:
+            notes.unlink()
+            with self.assertRaisesRegex(ValueError, 'missing release notes'):
+                tag_beta.create(self.TAG, SHA)
+            notes.write_text('BerryOS 0.2.1-beta.13 发布说明\n', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'release notes fail check'):
+                tag_beta.create(self.TAG, SHA)
+            self.assertEqual(cmd.call_count, 0)
 
 
 class ResolveTest(unittest.TestCase):

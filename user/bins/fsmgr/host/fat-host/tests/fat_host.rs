@@ -2538,6 +2538,19 @@ fn public_root_hides_reserved_names_in_all_layers_before_paging() {
     assert!(dispatch::public_reserved(b"SBX\0APP"));
     assert!(dispatch::public_reserved(b"SBX.\0APP"));
     assert!(!dispatch::public_reserved(b"SBX.TXT"));
+    assert!(!dispatch::public_reserved(b"DATA\0APP"));
+    assert!(dispatch::cross_domain_write(
+        b"SBX.\0APPQUIET\0NOTE.TXT",
+        b"CONTACTS",
+    ));
+    assert!(!dispatch::cross_domain_write(
+        b"SBX\0APPQUIET\0NOTE.TXT",
+        b"APPQUIET",
+    ));
+    assert!(!dispatch::cross_domain_write(
+        b"DATA\0APPQUIET\0NOTE.TXT",
+        b"CONTACTS",
+    ));
     let (mut f, _) = mount16();
     assert_eq!(f.mkdir(b"SBX"), Some(ST_OK));
     assert_eq!(f.mkdir(b"SBX\0APP"), Some(ST_OK));
@@ -2557,6 +2570,35 @@ fn public_root_hides_reserved_names_in_all_layers_before_paging() {
     let (mut f, _) = mount16();
     assert_eq!(put_chunk(&mut f, b"SBX", 0, b"hidden", 0).0, Ok(()));
     assert_root_view(&Tree::new(), &mut Some(f), false, &want[1..4]);
+}
+
+#[test]
+fn fat11_reserved_aliases_resolve_to_the_same_private_owner_tree() {
+    let (mut f, _) = mount16();
+    assert_eq!(f.mkdir(b"SBX"), Some(ST_OK));
+    assert_eq!(f.mkdir(b"SBX\0APPQUIET"), Some(ST_OK));
+    assert_eq!(
+        put_file(&mut f, b"SBX.\0APPQUIET\0NOTE.TXT", b"owner-a"),
+        (ST_OK, 0)
+    );
+    assert_eq!(
+        get_all(&mut f, b"SBX\0APPQUIET\0NOTE.TXT").unwrap(),
+        b"owner-a"
+    );
+    assert!(matches!(
+        f.stat(b"SBX.\0APPQUIET\0NOTE.TXT"),
+        FatStat::Ok(TYPE_FILE, 7)
+    ));
+    // The owner gate rejects another domain before a FAT transaction can
+    // touch the volume; the original bytes remain intact.
+    assert!(dispatch::cross_domain_write(
+        b"SBX.\0APPQUIET\0NOTE.TXT",
+        b"CONTACTS"
+    ));
+    assert_eq!(
+        get_all(&mut f, b"SBX\0APPQUIET\0NOTE.TXT").unwrap(),
+        b"owner-a"
+    );
 }
 
 /// 客户端的根 READDIR 分页环——走分派层的 `readdir_reply`（服务循环里的同一段代码）。

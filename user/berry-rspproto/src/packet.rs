@@ -242,10 +242,40 @@ pub enum Packet<'a> {
         /// 从哪个地址接着跑；`None` 是原地。
         addr: Option<u64>,
     },
+    /// BerryOS 调试会话扩展：带线程和停止代数的继续请求。
+    ///
+    /// 形如 `c[地址];thread:线程;generation:代数`。线程号与代数由会话在
+    /// 执行前严格核对；普通 `c` 仍使用当前停止上下文。
+    ContinueContext {
+        /// 从哪个地址接着跑；`None` 是原地。
+        addr: Option<u64>,
+        /// 请求继续的线程。
+        thread: ThreadId,
+        /// 请求方持有的停止代数。
+        generation: u64,
+    },
     /// `s` 或 `s addr`：单步。
     Step {
         /// 从哪个地址单步；`None` 是原地。
         addr: Option<u64>,
+    },
+    /// BerryOS 调试会话扩展：带线程和停止代数的单步请求。
+    ///
+    /// 形如 `s[地址];thread:线程;generation:代数`。
+    StepContext {
+        /// 从哪个地址单步；`None` 是原地。
+        addr: Option<u64>,
+        /// 请求单步的线程。
+        thread: ThreadId,
+        /// 请求方持有的停止代数。
+        generation: u64,
+    },
+    /// `qXfer:features:read:target.xml:offset,length`：读取最小目标描述。
+    FeaturesRead {
+        /// XML 字节偏移。
+        offset: u64,
+        /// 本次最多读取的 XML 字节数。
+        length: u64,
     },
     /// `D` 或 `D;pid`：分离。
     Detach {
@@ -357,8 +387,22 @@ fn request(data: &[u8]) -> Result<Packet<'_>, Bad> {
             }
             Ok(Packet::WriteMem { addr: number(addr).ok_or(Bad::Malformed)?, len, data })
         }
-        b'c' => Ok(Packet::Continue { addr: optional_addr(rest)? }),
-        b's' => Ok(Packet::Step { addr: optional_addr(rest)? }),
+        b'c' => {
+            if rest.contains(&b';') {
+                let (addr, thread, generation) = tagged_execution(rest)?;
+                Ok(Packet::ContinueContext { addr, thread, generation })
+            } else {
+                Ok(Packet::Continue { addr: optional_addr(rest)? })
+            }
+        }
+        b's' => {
+            if rest.contains(&b';') {
+                let (addr, thread, generation) = tagged_execution(rest)?;
+                Ok(Packet::StepContext { addr, thread, generation })
+            } else {
+                Ok(Packet::Step { addr: optional_addr(rest)? })
+            }
+        }
         b'D' => Ok(Packet::Detach {
             pid: match rest {
                 [] => None,
@@ -367,13 +411,21 @@ fn request(data: &[u8]) -> Result<Packet<'_>, Bad> {
             },
         }),
         b'q' => {
-            let tail = rest.strip_prefix(b"Supported").ok_or(Bad::Unsupported)?;
-            let features = match tail {
-                [] => Features::new(&[]),
-                [b':', list @ ..] => Features::new(list),
-                _ => return Err(Bad::Malformed),
-            };
-            Ok(Packet::Supported { features: features.ok_or(Bad::Malformed)? })
+            if let Some(tail) = rest.strip_prefix(b"Supported") {
+                let features = match tail {
+                    [] => Features::new(&[]),
+                    [b':', list @ ..] => Features::new(list),
+                    _ => return Err(Bad::Malformed),
+                };
+                Ok(Packet::Supported { features: features.ok_or(Bad::Malformed)? })
+            } else if let Some(tail) = rest.strip_prefix(b"Xfer:features:read:target.xml:") {
+                let (offset, length) = cut(tail, b',').ok_or(Bad::Malformed)?;
+                let offset = number(offset).ok_or(Bad::Malformed)?;
+                let length = positive(number(length))?;
+                Ok(Packet::FeaturesRead { offset, length })
+            } else {
+                Err(Bad::Unsupported)
+            }
         }
         b'Z' | b'z' => {
             let (&code, rest) = rest.split_first().ok_or(Bad::Malformed)?;
@@ -403,6 +455,44 @@ fn optional_addr(rest: &[u8]) -> Result<Option<u64>, Bad> {
     } else {
         number(rest).map(Some).ok_or(Bad::Malformed)
     }
+}
+
+/// 解析带线程/代数的继续与单步扩展。
+fn tagged_execution(rest: &[u8]) -> Result<(Option<u64>, ThreadId, u64), Bad> {
+    let mut fields = rest.split(|&b| b == b';');
+    let first = fields.next().ok_or(Bad::Malformed)?;
+    let addr = if first.is_empty() {
+        None
+    } else {
+        Some(number(first).ok_or(Bad::Malformed)?)
+    };
+    let mut thread = None;
+    let mut generation = None;
+    for field in fields {
+        let (name, value) = cut(field, b':')
+            .or_else(|| cut(field, b'='))
+            .ok_or(Bad::Malformed)?;
+        match name {
+            b"thread" => {
+                if thread.is_some() {
+                    return Err(Bad::Malformed);
+                }
+                thread = Some(parse_thread(value).ok_or(Bad::Malformed)?);
+            }
+            b"generation" => {
+                if generation.is_some() {
+                    return Err(Bad::Malformed);
+                }
+                let value = number(value).ok_or(Bad::Malformed)?;
+                if value == 0 {
+                    return Err(Bad::Malformed);
+                }
+                generation = Some(value);
+            }
+            _ => return Err(Bad::Malformed),
+        }
+    }
+    Ok((addr, thread.ok_or(Bad::Malformed)?, generation.ok_or(Bad::Malformed)?))
 }
 
 /// 桩对一条请求的应答（包数据）。
@@ -442,6 +532,8 @@ impl Reply<'_> {
 pub enum Stop {
     /// 执行到了软件断点指令。
     SwBreak,
+    /// 软单步完成；使用陷阱信号但不附加断点原因。
+    SingleStep,
     /// 硬件执行断点命中。
     HwBreak,
     /// 数据观察点命中，`addr` 是被访问的数据地址。
@@ -762,6 +854,8 @@ mod tests {
             (&b"M1a,2:BEef"[..], Packet::WriteMem { addr: 0x1a, len: 2, data: Hex::new(b"BEef").unwrap() }),
             (&b"c"[..], Packet::Continue { addr: None }),
             (&b"c80001000"[..], Packet::Continue { addr: Some(0x8000_1000) }),
+            (&b"c;thread:2;generation:3"[..], Packet::ContinueContext { addr: None, thread: ThreadId::new(2), generation: 3 }),
+            (&b"s1c;thread:p2.3;generation=4"[..], Packet::StepContext { addr: Some(0x1c), thread: ThreadId::process(2, 3), generation: 4 }),
             (&b"s"[..], Packet::Step { addr: None }),
             (&b"s1c"[..], Packet::Step { addr: Some(0x1c) }),
             (&b"D"[..], Packet::Detach { pid: None }),
@@ -774,6 +868,7 @@ mod tests {
             (&b"Z4,401000,2"[..], Packet::Breakpoint { insert: true, point: Point::Access, addr: 0x401000, kind: 2 }),
             (&b"Z0,400800,0"[..], Packet::Breakpoint { insert: true, point: Point::Software, addr: 0x400800, kind: 0 }),
             (&b"Z0,0,0"[..], Packet::Breakpoint { insert: true, point: Point::Software, addr: 0, kind: 0 }),
+            (&b"qXfer:features:read:target.xml:10,20"[..], Packet::FeaturesRead { offset: 0x10, length: 0x20 }),
         ];
         for (input, want) in &cases {
             assert_eq!(parse(input), Parsed::Packet(*want), "{:?}", text(input));

@@ -148,6 +148,7 @@ global_asm!(
     "    ldr x2, =0xFFFFFF8000000000", // ——须经 PA 写（VMA−基址，与上方清零
     "    sub x1, x1, x2",           // 循环同口径）；必须在 .bss 清零**之后**
     "    str x20, [x1]",            //（先清后存）；x20 = _start 钉存的入口 EL
+    "    mov x1, x19",                // build_boot_pt(alt, dtb_pa)：x0 DTB 是运行时唯一拓扑源
     "    mov x0, x21",                // build_boot_pt(alt)：低半不取高半静态量
     "    bl build_boot_pt",
     "    bl enable_mmu",

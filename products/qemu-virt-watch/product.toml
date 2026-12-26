@@ -37,3 +37,23 @@ preset = []
 
 [product.defaults]
 launcher = "bin/bsh"
+
+[product.capabilities]
+required = ["display:primary", "input:touch", "power:arbiter", "storage:block", "storage:fs", "thermal:arbiter"]
+optional = ["input:crown"]
+
+[product.services]
+selection = "explicit"
+required = ["berry-power", "berry-thermal", "devmgr", "drv-block", "guifbd", "gui-inputd", "gui-wmd", "svcmgr", "svc-fs", "watch-shell"]
+optional = []
+forbidden = ["bin/berry-launcher"]
+
+[product.budget]
+max_image_mib = 96
+max_ram_mib = 192
+max_boot_ready_ms = 1200
+max_idle_wakeups_per_min = 12
+battery_energy_wh = 1
+target_runtime_h = 36
+duty_cycle_profile = "screen_off_92_active_5_notify_3"
+max_wake_latency_ms = 250
