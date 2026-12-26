@@ -739,7 +739,9 @@ if [ -n "$IMAGE_FILE" ]; then
   # boot banner 形态 + ident 非 nogit（版本管理标准 §3 G-ver-2/§6——镜像腿
   # = 认证面，发布链门前移；正则与 smoke-image.sh 逐字同款）。置到齐后 =
   # banner 行必已在席，断言零竞态。
-  grep -m1 'BerryOS boot' "$IMG_LOG" | grep -Eq 'BerryOS boot [0-9]+\.[0-9]+\.[0-9]+ \([A-Za-z0-9.-]+( rustc[A-Za-z0-9.?]+ (dbg|rel))?\)' \
+  # 形态边 = markers.sh 单源（含 1.0 前的 -beta.N 发行形；Rust 主判定
+  # tools/bctsrun/src/efiboot.rs 与 parity oracle 同形）。
+  grep -m1 'BerryOS boot' "$IMG_LOG" | grep -Eq "$BANNER_FORM_RE" \
     || img_fail "boot banner 形态缺（G-ver-2；正则 = smoke-image.sh 同款）：$(grep -m1 'BerryOS boot' "$IMG_LOG" || echo '（日志无 BerryOS boot 行）')"
   grep -m1 'BerryOS boot' "$IMG_LOG" | grep -q 'nogit' \
     && img_fail "boot banner ident 为 nogit——nogit 标识产物不得进发布链/过认证门（版本管理标准 §6）：$(grep -m1 'BerryOS boot' "$IMG_LOG")"
