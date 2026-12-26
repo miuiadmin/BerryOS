@@ -58,9 +58,9 @@ fn thermal_ramp_drives_cap_aggregation_attribution() {
     // (temp, level, pct, 热席 khz, 聚合 khz, 胜出源, mA 票)
     let steps: [(i32, u8, u8, Option<u32>, u32, u8, u32); 5] = [
         (25_000, 0, 100, None, 500_000, CAP_SRC_LOWBATT, 1500),
-        (61_000, 1, 70, Some(700_000), 500_000, CAP_SRC_LOWBATT, 1200),
-        (71_000, 2, 45, Some(450_000), 450_000, CAP_SRC_THERMAL, 1000),
-        (81_000, 3, 25, Some(250_000), 250_000, CAP_SRC_THERMAL, 0),
+        (61_000, 1, 100, None, 500_000, CAP_SRC_LOWBATT, 1200),
+        (71_000, 2, 85, Some(850_000), 500_000, CAP_SRC_LOWBATT, 1000),
+        (81_000, 3, 65, Some(650_000), 500_000, CAP_SRC_LOWBATT, 750),
         (50_000, 0, 100, None, 500_000, CAP_SRC_LOWBATT, 1500),
     ];
     for (temp, level, pct, seat_khz, agg_khz, agg_src, ticket_ma) in steps {
@@ -128,11 +128,11 @@ fn failure_hold_keeps_thermal_seat() {
     core.caps.set(CAP_SRC_SCHEDHINT, Some(600_000)).unwrap();
     let mut latch = OutputLatch::new();
 
-    // 穿到 serious：热席 450kHz、聚合归热席。
+    // 穿到 Moderate：热席 850kHz，低电 500kHz 仍是聚合最紧。
     let v = eval_tick(&mut eng, 71_000, &trips, 25_000);
     seat_thermal_cap(&mut core, &v, fmax);
     latch.commit(Ok(v));
-    assert_eq!(core.caps.aggregate().unwrap().cap_khz, 450_000);
+    assert_eq!(core.caps.aggregate().unwrap().cap_khz, 500_000);
 
     // 坏拍：电池温 500°C 出可信域 → 整拍 Err（拒面原子性）→ 锁存器保持
     // 前值；装配侧 Err 不写席 → 热席/聚合原样（帽不自动解除）。
@@ -145,9 +145,9 @@ fn failure_hold_keeps_thermal_seat() {
     let bad = eng.evaluate(&berry_thermal::Tick { sensors: &sensors, battery_temp_mc: 500_000 });
     assert!(bad.is_err());
     let held = latch.commit(bad).expect("拒面前有 serious 裁决在锁");
-    assert_eq!((held.thermal_level, held.freq_cap_pct), (2, 45));
-    assert_eq!(core.caps.get(CAP_SRC_THERMAL).unwrap(), Some(450_000));
-    assert_eq!(core.caps.aggregate().unwrap().cap_khz, 450_000);
+    assert_eq!((held.thermal_level, held.freq_cap_pct), (2, 85));
+    assert_eq!(core.caps.get(CAP_SRC_THERMAL).unwrap(), Some(850_000));
+    assert_eq!(core.caps.aggregate().unwrap().cap_khz, 500_000);
 
     // 传感面停报：本拍只报新传感器 id 1（nominal）——id 0 锁存档保持
     // serious，系统档 = max(2, 0) = 2，帽不回落。
@@ -160,7 +160,7 @@ fn failure_hold_keeps_thermal_seat() {
     let v2 = eng
         .evaluate(&berry_thermal::Tick { sensors: &s1, battery_temp_mc: 25_000 })
         .expect("合法输入必过");
-    assert_eq!((v2.thermal_level, v2.freq_cap_pct), (2, 45));
+    assert_eq!((v2.thermal_level, v2.freq_cap_pct), (2, 85));
     seat_thermal_cap(&mut core, &v2, fmax);
-    assert_eq!(core.caps.aggregate().unwrap().cap_khz, 450_000);
+    assert_eq!(core.caps.aggregate().unwrap().cap_khz, 500_000);
 }

@@ -44,6 +44,9 @@ version = "0.2.1-beta.16"
 [[package]]
 name = "berry-pwproto"
 version = "0.2.1-beta.16"
+dependencies = [
+ "berry-tierface",
+]
 
 [[package]]
 name = "berry-signal"
@@ -58,11 +61,16 @@ name = "berry-sys"
 version = "0.2.1-beta.16"
 dependencies = [
  "berry-telface",
+ "berry-tierface",
  "berry-vdsoface",
 ]
 
 [[package]]
 name = "berry-telface"
+version = "0.2.1-beta.16"
+
+[[package]]
+name = "berry-tierface"
 version = "0.2.1-beta.16"
 
 [[package]]

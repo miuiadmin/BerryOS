@@ -51,10 +51,11 @@ if str(TOOLS) not in sys.path:
 from imgledger import LedgerError, X86_BOOT_ENTRIES, fat_files, image_mismatches  # noqa: E402
 from mkapp import _cpio_entries_typed  # noqa: E402
 
-SCHEMA = "berry.x86-headless-product.v14"
+SCHEMA = "berry.x86-headless-product.v15"
 LOG, RECORD = "console.log", "receipt.json"
 TOPOLOGY = ("qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage "
-            "snapshot=on -vga none -serial stdio -nic none -no-reboot -d exec")
+            "snapshot=on virtio-blk-pci(data, writable, modern-only) -vga none -serial stdio "
+            "-nic none -no-reboot -d exec")
 NOT_PROVEN = ("core_complete", "general_elf_loader", "persistence", "network", "vmware_window",
               "virtualbox_window", "real_hardware", "ab_slots", "release_edition")
 CHILDREN = ("true", "false", "sysinfo", "seq", "wc", "printenv")
@@ -88,6 +89,12 @@ BERRYVER_RE = rb"((?:[0-9a-f]{7,40}(?:-dirty)?|nogit)\|level [0-9]+\|v[0-9A-Za-z
 MANIFEST_RE = rb"cat etc/x86-exec\.manifest\n((?:(?:true|false|sysinfo|seq|wc|printenv) [0-9]+ (?:[0-9a-f]+ ){3}[0-9a-f]+\n){6})"
 CAT_NOT_FOUND = b"bsh: cat: nosuch: not found\n"
 LS_NOT_FOUND = b"bsh: ls: nosuch: not found\n"
+# 数据盘（内核 bsh-blk：virtio-blk 1.0 modern 单扇区 BLK_INFO/BLK_RW）：第二张可写 raw 盘，
+# 1 MiB = 2048 扇区；宿主预置 LBA 0 = HOSTPATTERN0001\n，会话里 blkwr 写 LBA 7 = BERRYBLK1，
+# QEMU 退出后宿主读盘核对：全盘字节 = 预置 ⊕ 写入（逐字节可离线复算）。
+DATA_SECTORS, DATA_WRITE_LBA = 2048, 7
+DATA_PATTERN, DATA_TEXT = b"HOSTPATTERN0001\n", b"BERRYBLK1"
+USAGE_BLK = b"usage: blkinfo | blkrd <lba> | blkwr <lba> <text>\n"
 # RAM 目录档：未知目录 → not found（目录存在 = RAM 目录条目或归档条目前缀）。
 CD_TMP_NOT_FOUND = b"bsh: cd: /tmp: not found\n"
 # RAM 文件（内核 bsh-ramfs：RAMFS_WRITE/READ/LIST/REMOVE，扁平、关机即失、不遮蔽归档）。
@@ -175,6 +182,39 @@ def expected_dialogue(B, tokens, identity, clocks, archive):
     return out + b"exit 7\n" + SESSION_TAIL + MOTD + PROMPT
 
 
+def hexdump_c(data: bytes) -> bytes:
+    """bsh `blkrd` 的 hexdump -C 形：每行 16 字节，偏移 8 位十六进制，两空格接 ASCII 栏。"""
+    out = b""
+    for off in range(0, len(data), 16):
+        row = data[off:off + 16]
+        text = "".join(chr(b) if 0x20 <= b < 0x7f else "." for b in row).encode("ascii")
+        out += f"{off:08x}  ".encode() + b" ".join(f"{b:02x}".encode() for b in row) + b"  |" + text + b"|\n"
+    return out
+
+
+def data_image_final() -> bytes:
+    """The data disk as the host must find it after the session: the pattern in
+    sector 0, the written text in sector 7, zeros everywhere else."""
+    image = bytearray(DATA_SECTORS * 512)
+    image[:len(DATA_PATTERN)] = DATA_PATTERN
+    at = DATA_WRITE_LBA * 512
+    image[at:at + len(DATA_TEXT)] = DATA_TEXT
+    return bytes(image)
+
+
+def disk_lines() -> bytes:
+    """blkinfo · blkrd 0（预置模式）· blkwr 7 · blkrd 7 · 越界两条 · usage 两条。"""
+    dump = lambda blob: hexdump_c((blob + bytes(512))[:32])
+    return (b"blkinfo\n" + f"vda: {DATA_SECTORS} sectors x 512 B\n".encode() + PROMPT
+            + b"blkrd 0\n" + dump(DATA_PATTERN) + PROMPT
+            + b"blkwr 7 " + DATA_TEXT + b"\n" + PROMPT
+            + b"blkrd 7\n" + dump(DATA_TEXT) + PROMPT
+            + f"blkrd {DATA_SECTORS}\n".encode() + f"bsh: blkrd: {DATA_SECTORS}: out of range\n".encode() + PROMPT
+            + f"blkwr {DATA_SECTORS} x\n".encode() + f"bsh: blkwr: {DATA_SECTORS}: out of range\n".encode() + PROMPT
+            + b"blkwr 5 a b\n" + USAGE_BLK + PROMPT
+            + b"blkinfo x\n" + USAGE_BLK + PROMPT)
+
+
 def archive_lines(archive) -> bytes:
     """ls / · ls bin · cat .berryver（无尾 LF）· cat etc/x86-exec.manifest · cat nosuch ·
     $?=1 · pwd → / · cd / · cd /tmp 拒 · ls nosuch。"""
@@ -231,7 +271,9 @@ def archive_lines(archive) -> bytes:
             + b"rm /d\n" + PROMPT
             + b"ls /\n.berryver\nbin\netc\ns\n" + PROMPT  # /s = the sourced script from above
             + b"mkdir bin\nbsh: mkdir: bin: read-only archive\n" + PROMPT
-            + b"mkdir /a/b\nbsh: mkdir: /a/b: not found\n" + PROMPT)
+            + b"mkdir /a/b\nbsh: mkdir: /a/b: not found\n" + PROMPT
+            # 数据盘（内核 bsh-blk：virtio-blk 单扇区读写）。
+            + disk_lines())
 
 
 def check_archive(archive, identity) -> None:
@@ -373,7 +415,15 @@ def interact_exec_session(B, vm, out, qmp, identity):
             (b"rm /d", b"rm /d\n" + PROMPT, None),
             (b"ls /", b"ls /\n.berryver\nbin\netc\ns\n" + PROMPT, None),
             (b"mkdir bin", b"mkdir bin\nbsh: mkdir: bin: read-only archive\n" + PROMPT, None),
-            (b"mkdir /a/b", b"mkdir /a/b\nbsh: mkdir: /a/b: not found\n" + PROMPT, None)]
+            (b"mkdir /a/b", b"mkdir /a/b\nbsh: mkdir: /a/b: not found\n" + PROMPT, None),
+            (b"blkinfo", f"blkinfo\nvda: {DATA_SECTORS} sectors x 512 B\n".encode() + PROMPT, None),
+            (b"blkrd 0", b"blkrd 0\n" + hexdump_c((DATA_PATTERN + bytes(512))[:32]) + PROMPT, None),
+            (b"blkwr 7 " + DATA_TEXT, b"blkwr 7 " + DATA_TEXT + b"\n" + PROMPT, None),
+            (b"blkrd 7", b"blkrd 7\n" + hexdump_c((DATA_TEXT + bytes(512))[:32]) + PROMPT, None),
+            (f"blkrd {DATA_SECTORS}".encode(), f"blkrd {DATA_SECTORS}\nbsh: blkrd: {DATA_SECTORS}: out of range\n".encode() + PROMPT, None),
+            (f"blkwr {DATA_SECTORS} x".encode(), f"blkwr {DATA_SECTORS} x\nbsh: blkwr: {DATA_SECTORS}: out of range\n".encode() + PROMPT, None),
+            (b"blkwr 5 a b", b"blkwr 5 a b\n" + USAGE_BLK + PROMPT, None),
+            (b"blkinfo x", b"blkinfo x\n" + USAGE_BLK + PROMPT, None)]
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not select.select([vm.stdout], [], [], remaining)[0]:
@@ -497,7 +547,7 @@ def check_exec_session_path(B, symbols, pcs):
     parent = [pc for pc in first if pc not in spawns and pc not in every and pc != wait and pc not in transfer]
     if (first[:2] != [entry, interactive] or first[-2:] != [line, leave]
             or [pc for pc in parent if pc != line] != [entry, interactive, leave]
-            or parent.count(line) != 80):
+            or parent.count(line) != 88):  # +8: the data-disk builtins (blkinfo/blkrd/blkwr)
         odd = [pc for pc in parent if pc != line]
         raise ValueError(f"parent bookends or command count drift: lines={parent.count(line)} odd={[hex(pc) for pc in odd[:12]]}")
     # The startup profile (etc/profile.bsh) runs through run_line once before
@@ -665,11 +715,20 @@ def main(code: Path, variables: Path, image: Path, manifest: Path, plan: Path, o
         return tokens
 
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        data = Path(tmp) / "data.img"
+        seeded = bytearray(DATA_SECTORS * 512)
+        seeded[:len(DATA_PATTERN)] = DATA_PATTERN
+        data.write_bytes(seeded)
         tokens, pcs = B["boot"](Path(tmp), code, variables, image, out / LOG, symbols, False,
-                                drive_guest=drive,
+                                drive_guest=drive, data_disk=data,
                                 validate=lambda sym, trace: check_exec_session_path(B, sym, trace))
+        written = data.read_bytes()
     if sha256_file(image) != before:
         raise ValueError("source disk changed")
+    # Host-side proof of the guest's single-sector write: the whole data disk must
+    # equal the seeded image with exactly the one text sector written by blkwr.
+    if written != data_image_final():
+        raise ValueError("data disk after session != seeded image with the blkwr sector")
     counts = check_exec_session_path(B, symbols, pcs)
     clocks, archive = holder[0]["clock"], holder[0]["archive"]
     if B["body"](B["read_record"](out / LOG)) != expected_dialogue(B, tokens, identity, clocks, archive):
@@ -685,6 +744,8 @@ def main(code: Path, variables: Path, image: Path, manifest: Path, plan: Path, o
         "children": {n: children[n] for n in CHILDREN},
         "ovmf_code": sha256_file(code), "ovmf_vars": sha256_file(variables),
         "topology": TOPOLOGY, "tokens": tokens, "executed": counts,
+        "disk": {"sectors": DATA_SECTORS, "write_lba": DATA_WRITE_LBA, "text": DATA_TEXT.decode("ascii"),
+                 "sha256_after": hashlib.sha256(written).hexdigest()},
         "log": hashlib.sha256(B["read_record"](out / LOG)).hexdigest(),
         "evidence": "boot-smoke", "formal_support_level": "L1_ASSEMBLABLE",
         "not_proven": list(NOT_PROVEN),
@@ -723,9 +784,14 @@ def verify(out: Path, commit: str, image: Path | None = None) -> dict:
     if (not isinstance(tokens, list) or len(tokens) != CHALLENGES
             or any(not re.fullmatch(r"[0-9a-f]{8}", t) for t in tokens) or len(set(tokens)) != len(tokens)):
         raise ValueError("bad challenge tokens")
-    clocks, archive = r.get("clock"), r.get("archive")
+    clocks, archive, disk = r.get("clock"), r.get("archive"), r.get("disk")
     check_clocks(clocks)
     check_archive(archive, identity)
+    if (not isinstance(disk, dict) or set(disk) != {"sectors", "write_lba", "text", "sha256_after"}
+            or disk["sectors"] != DATA_SECTORS or disk["write_lba"] != DATA_WRITE_LBA
+            or disk["text"] != DATA_TEXT.decode("ascii")
+            or disk["sha256_after"] != hashlib.sha256(data_image_final()).hexdigest()):
+        raise ValueError("data disk receipt drift")
     if B["body"](log) != expected_dialogue(B, tokens, identity, clocks, archive):
         raise ValueError("serial dialogue drift")
     if image is not None:
@@ -737,7 +803,7 @@ def verify(out: Path, commit: str, image: Path | None = None) -> dict:
         if children != {"bsh": r["bsh"], **r["children"]} or semver != identity["semver"]:
             raise ValueError("archive children or .berryver drift")
     return dict(schema=SCHEMA, commit=commit, image=r["image"][:12], tokens=tokens,
-                identity=identity, clock=clocks, archive=archive, image_bound=image is not None)
+                identity=identity, clock=clocks, archive=archive, disk=disk, image_bound=image is not None)
 
 
 if __name__ == "__main__":

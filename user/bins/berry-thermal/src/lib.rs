@@ -31,8 +31,8 @@
 //!    **票面单位 = mA = F1 终裁**（04 号复核 §6-3：单位统一 mA——#66
 //!    电流版为终态形态；berry-power `ChgArbiter` 已并轨 mA 域同款哨兵，
 //!    ADR #68 `limit_pct` 冻结形经设计容量桥兼容读写、协议升版改口）。
-//!    (c) thermal_level 发布 `thermal_level`：u8 四档（0 nominal/1 fair/
-//!    2 serious/3 critical）只读+订阅；温度只进遥测不进契约（#66 ④）。
+//!    (c) thermal_level 发布 `thermal_level`：u8 六档（0 Nominal..5 Emergency）
+//!    只读+订阅；温度只进遥测不进契约（#66 ④）。
 //! 4. **失败安全位**（#66 ③）：「热服务亡→帽保持」以输出保持函数
 //!    [`hold_outputs`] 表达（消费侧契约：本拍无新裁决 → 输出=前值原样保持，
 //!    安全侧=保持限频不自动解除）；critical trip 内核短链关机兜底独立于本
@@ -54,9 +54,9 @@
 //!
 //! ## 推断标注总表（策略数值面 = 不承诺面，表项可调+遥测导出，ADR #68 ⑥）
 //!
-//! - 档→频率帽阶梯 [100, 70, 45, 25]%：Linux cpufreq 热降频阶梯/OH 热动作
+//! - 档→频率帽阶梯 [100, 100, 85, 65, 40, 25]%：Linux cpufreq 热降频阶梯/OH 热动作
 //!   表典型值【推断】；
-//! - 档→充电限流 [无帽, 1200, 1000, 0] mA：fair/serious 取 OH 配置实证
+//! - 档→充电限流 [无帽, 1200, 1000, 750, 250, 0] mA：中高档取 OH 配置实证
 //!   1500→1200→1000（PM-07 §1.7）同构【推断】，critical 停充【推断】；
 //! - JEITA 边界 0/10/45/60 °C：行业标准（PM-07 §2，TI slyt365/JEITA 官方
 //!   指南）；电流档 0/500/1500/750/0 mA：行业典型值【推断】（normal 1500
@@ -74,20 +74,30 @@ pub use berry_pwproto::{
     ThermalTrip, THERMAL_KIND_REAL, THERMAL_KIND_VIRTUAL, THERMAL_LEVEL_MAX,
     THERMAL_TRIPS_MAX,
 };
+pub use berry_tierface::{
+    THERMAL_CRITICAL, THERMAL_EMERGENCY, THERMAL_LIGHT, THERMAL_MODERATE, THERMAL_NOMINAL,
+    THERMAL_SEVERE,
+};
 
 // ---- 契约常量 ----
 
 /// 引擎传感面帽【推断：工程值，服务订阅真实驱动自报，不受 sim 通道 2 帽约束】。
 pub const ENGINE_SENSORS_MAX: usize = 8;
 
-/// thermal_level 四档（#66 ④：u8 只读+订阅，4–255 保留）。
-pub const LEVEL_NOMINAL: u8 = 0;
-/// 同上：1 = fair（轻度降档）。
-pub const LEVEL_FAIR: u8 = 1;
-/// 同上：2 = serious（重度降档）。
-pub const LEVEL_SERIOUS: u8 = 2;
-/// 同上：3 = critical（critical 档无豁免；关机短链在内核，非本引擎动作面）。
-pub const LEVEL_CRITICAL: u8 = 3;
+/// `thermal_level` 六档（0..=5）与 tierface 的唯一值源逐项对齐。
+pub const LEVEL_NOMINAL: u8 = THERMAL_NOMINAL;
+/// 同上：1 = Light（轻度降档）。
+pub const LEVEL_LIGHT: u8 = THERMAL_LIGHT;
+/// 同上：2 = Moderate（中度降档）。
+pub const LEVEL_MODERATE: u8 = THERMAL_MODERATE;
+/// 同上：3 = Severe（重度降档）。
+pub const LEVEL_SEVERE: u8 = THERMAL_SEVERE;
+/// 同上：4 = Critical（临界档无豁免）。
+pub const LEVEL_CRITICAL: u8 = THERMAL_CRITICAL;
+/// 同上：5 = Emergency（紧急停机短链在内核）。
+pub const LEVEL_EMERGENCY: u8 = THERMAL_EMERGENCY;
+
+const _: () = assert!(LEVEL_NOMINAL == 0 && LEVEL_EMERGENCY == 5);
 
 /// 无帽值（%）：nominal 档不申请帽（写面零动作——聚合点无请求即无帽）。
 pub const FREQ_CAP_NONE_PCT: u8 = 100;
@@ -95,8 +105,8 @@ pub const FREQ_CAP_NONE_PCT: u8 = 100;
 /// 档→频率帽阶梯（%）。`FREQ_CAP_NONE_PCT` = 无帽（不申请）【推断：Linux/OH
 /// 降频阶梯典型值，策略表可调】。写面 = berry-power 内核聚合点取 min（帽不
 /// 新开通道，#66 ②）。
-pub const LEVEL_FREQ_CAP_PCT: [u8; 4] =
-    [FREQ_CAP_NONE_PCT, 70, 45, 25];
+pub const LEVEL_FREQ_CAP_PCT: [u8; 6] =
+    [FREQ_CAP_NONE_PCT, 100, 85, 65, 40, 25];
 
 /// 充电限流「无热侧约束」哨兵（min 组合下穿透：min(u32::MAX, x) = x）。
 /// berry-power 仲裁面 `CHG_LIMIT_UNLIMITED_MA` 同值同语义（F1 并轨锚——
@@ -107,8 +117,8 @@ pub const CHARGE_NO_CAP_MA: u32 = u32::MAX;
 /// 档→热侧充电限流（mA）【推断：OH 1500→1200→1000 实证同构 + critical 停充，
 /// 策略表可调】。P11 电流版票面（**单位 mA = F1 终裁**，04 号复核 §6-3），
 /// 出票方 berry-thermal、chargerd 仲裁（berry-power `ChgArbiter` mA 域对口）。
-pub const LEVEL_CHARGE_LIMIT_MA: [u32; 4] =
-    [CHARGE_NO_CAP_MA, 1200, 1000, 0];
+pub const LEVEL_CHARGE_LIMIT_MA: [u32; 6] =
+    [CHARGE_NO_CAP_MA, 1200, 1000, 750, 250, 0];
 
 /// JEITA 温区档（#66 ⑤ 第一张系统热表，T1–T5）。
 pub const JEITA_COLD: u8 = 0;
@@ -181,7 +191,7 @@ pub struct SensorLevel {
 /// 一拍裁决：三类输出 + 审计件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Verdict {
-    /// 输出③ thermal_level 发布（0..=3 四档，#66 ④）。
+    /// 输出③ thermal_level 发布（0..=5 六档，#66 ④）。
     pub thermal_level: u8,
     /// 输出① 频率帽请求（%，100 = 无帽不申请）——写面 = berry-power 聚合点
     /// 取 min（#66 ② 帽不新开通道，本引擎不出通道）。
@@ -220,7 +230,7 @@ pub enum BadInput {
     TripsNotAscending,
     /// clr_mc > threshold_mc（迟滞窗非法——pwproto wire 面同拒，双保险）。
     ClrAboveThreshold,
-    /// trip level > [`THERMAL_LEVEL_MAX`]（四档外野值）。
+    /// trip level > [`THERMAL_LEVEL_MAX`]（六档外野值）。
     LevelOutOfRange,
     /// 传感温度出可信域 [`TEMP_MC_MIN`]..[`TEMP_MC_MAX`]。
     TempOutOfRange,
@@ -774,7 +784,7 @@ impl Default for DualZoneThermalCtrl {
 }
 
 // ---- host 单测（cargo test -p berry-thermal --target <host>）----
-// 盖任务书四面：升降迟滞不抖 / 穿 trip 帽变回落解除 / JEITA 边界 / 四档发布
+// 盖任务书四面：升降迟滞不抖 / 穿 trip 帽变回落解除 / JEITA 边界 / 六档发布
 // / 坏输入拒面（+ 失败安全保持、传感面停报保持、表热换重铺）。
 
 #[cfg(test)]
@@ -856,19 +866,32 @@ mod tests {
         let v = ev0(&mut e, 25_000, &trips, 25_000);
         assert_eq!((v.thermal_level, v.freq_cap_pct), (0, 100));
         let v = ev0(&mut e, 61_000, &trips, 25_000); // 穿 fair
-        assert_eq!((v.thermal_level, v.freq_cap_pct), (1, 70));
+        assert_eq!((v.thermal_level, v.freq_cap_pct), (1, 100));
         let v = ev0(&mut e, 71_000, &trips, 25_000); // 穿 serious
-        assert_eq!((v.thermal_level, v.freq_cap_pct), (2, 45));
+        assert_eq!((v.thermal_level, v.freq_cap_pct), (2, 85));
         let v = ev0(&mut e, 64_000, &trips, 25_000); // 降穿 serious clr=65
-        assert_eq!((v.thermal_level, v.freq_cap_pct), (1, 70));
+        assert_eq!((v.thermal_level, v.freq_cap_pct), (1, 100));
         let v = ev0(&mut e, 50_000, &trips, 25_000); // 降穿 fair clr=55
         assert_eq!((v.thermal_level, v.freq_cap_pct), (0, 100)); // 帽解除
     }
 
-    // ④ 四档发布：0→1→2→3 逐档发布面（u8 四档钉板）+ 逐档回落的发布序。
+    // ④ 六档发布：0→1→2→3→4→5 逐档发布面（u8 六档钉板）+ 逐档回落的发布序。
     #[test]
-    fn four_level_publish_ladder() {
+    fn six_level_publish_ladder() {
         let trips = ladder3();
+        // The wire trip table remains a four-entry bounded table; the six-level
+        // contract is tested here through the tierface mapping and the dual-ring
+        // test below. Engine hysteresis still exercises the real trip path.
+        for (raw, expected) in [
+            (THERMAL_NOMINAL, ThermalLevelV2::Nominal),
+            (THERMAL_LIGHT, ThermalLevelV2::Light),
+            (THERMAL_MODERATE, ThermalLevelV2::Moderate),
+            (THERMAL_SEVERE, ThermalLevelV2::Severe),
+            (THERMAL_CRITICAL, ThermalLevelV2::Critical),
+            (THERMAL_EMERGENCY, ThermalLevelV2::Emergency),
+        ] {
+            assert_eq!(ThermalLevelV2::from_u8(raw), expected);
+        }
         let mut e = Engine::new();
         let seq_rise = [25_000, 60_000, 70_000, 80_000];
         for (i, &t) in seq_rise.iter().enumerate() {
@@ -881,9 +904,9 @@ mod tests {
                 2 - i as u8
             );
         }
-        // critical 档三面同拍：帽 25% + 充电停（性能档 0）+ 发布 3。
+        // Severe 档三面同拍（wire 4-trip 形）：六级表仍由 tierface 映射提供。
         let v = ev0(&mut e, 80_000, &trips, 25_000);
-        assert_eq!((v.thermal_level, v.freq_cap_pct, v.charge_limit_ma), (3, 25, 0));
+        assert_eq!((v.thermal_level, v.freq_cap_pct, v.charge_limit_ma), (3, 65, 750));
     }
 
     // ⑤ 多传感器取 max：系统档 = 各传感器档最大值；per_sensor 审计面在册。
@@ -896,7 +919,7 @@ mod tests {
         let mut e = Engine::new();
         let v = e.evaluate(&tick).expect("合法输入必过");
         assert_eq!(v.thermal_level, 2); // max(0, 2)
-        assert_eq!(v.freq_cap_pct, 45);
+        assert_eq!(v.freq_cap_pct, 85);
         assert_eq!(v.per_sensor_n, 2);
         assert_eq!(v.per_sensor[0], SensorLevel { sensor_id: 0, level: 0 });
         assert_eq!(v.per_sensor[1], SensorLevel { sensor_id: 1, level: 2 });
@@ -940,15 +963,15 @@ mod tests {
         // nominal + NORMAL 温区：min(1500, 无帽哨兵) = 1500（纯 JEITA 管）。
         let v = ev0(&mut e, 25_000, &trips, 25_000);
         assert_eq!((v.charge_limit_ma, v.level_charge_limit_ma), (1500, CHARGE_NO_CAP_MA));
-        // serious（1000）+ WARM（750）：min = 750（JEITA 硬安全压过性能档）。
+        // Moderate（1000）+ WARM（750）：min = 750（JEITA 硬安全压过性能档）。
         let v = ev0(&mut e, 71_000, &trips, 50_000);
         assert_eq!((v.thermal_level, v.jeita_zone, v.charge_limit_ma), (2, JEITA_WARM, 750));
         // fair（1200）+ COOL（500）：min = 500。
         let v = ev0(&mut e, 60_000, &trips, 5_000);
         assert_eq!(v.charge_limit_ma, 500);
-        // critical（0）+ NORMAL（1500）：性能档停充更严 → 0。
+        // Severe（750）+ NORMAL（1500）：性能档票收紧至 750。
         let v = ev0(&mut e, 80_000, &trips, 25_000);
-        assert_eq!(v.charge_limit_ma, 0);
+        assert_eq!(v.charge_limit_ma, 750);
     }
 
     // ⑧ 坏输入拒面：全变体 Err + 拒后引擎状态零动（迟滞锁存不被坏拍搬动）。
@@ -971,7 +994,7 @@ mod tests {
             ThermalTrip { level: 2, threshold_mc: 70_000, clr_mc: 65_000 },
             ThermalTrip { level: 3, threshold_mc: 80_000, clr_mc: 75_000 }, // 第 5 个越帽
         ];
-        let bad_level = [ThermalTrip { level: 4, threshold_mc: 60_000, clr_mc: 55_000 }];
+        let bad_level = [ThermalTrip { level: 6, threshold_mc: 60_000, clr_mc: 55_000 }];
         let bad_clr = [ThermalTrip { level: 1, threshold_mc: 60_000, clr_mc: 60_001 }];
         let bad_unsorted = [
             ThermalTrip { level: 1, threshold_mc: 70_000, clr_mc: 65_000 },
@@ -1029,7 +1052,7 @@ mod tests {
         let trips = ladder3();
         let mut e = Engine::new();
         let v2 = ev0(&mut e, 71_000, &trips, 25_000); // serious
-        assert_eq!((v2.thermal_level, v2.freq_cap_pct), (2, 45));
+        assert_eq!((v2.thermal_level, v2.freq_cap_pct), (2, 85));
 
         // 纯函数：有更新落新；无更新（服务亡/停跳/拒面）= 前值原样。
         let v1 = ev0(&mut e, 60_000, &trips, 25_000);
@@ -1084,7 +1107,7 @@ mod tests {
     // ⑫ 越界档保守侧：查表辅助对野档取最严档（防御面，wire/引擎面已拒）。
     #[test]
     fn wild_level_clamps_to_strictest() {
-        assert_eq!(level_freq_cap_pct(4), 25);
+        assert_eq!(level_freq_cap_pct(4), 40);
         assert_eq!(level_freq_cap_pct(255), 25);
         assert_eq!(level_charge_limit_ma(9), 0);
         assert_eq!(jeita_limit_ma(5), 0);
@@ -1099,7 +1122,7 @@ mod tests {
         assert_eq!(CHARGE_NO_CAP_MA, u32::MAX); // 哨兵值钉（并轨双面同值）
         // min 穿透：无热侧约束不收紧任何实际限值（JEITA NORMAL 1500 例）。
         assert_eq!(CHARGE_NO_CAP_MA.min(jeita_limit_ma(JEITA_NORMAL)), 1500);
-        assert_eq!(CHARGE_NO_CAP_MA.min(level_charge_limit_ma(LEVEL_FAIR)), 1200);
+        assert_eq!(CHARGE_NO_CAP_MA.min(level_charge_limit_ma(LEVEL_LIGHT)), 1200);
         // 出票面实值全在 mA 域（表值 + min 组合产物）。
         let cases: [(u8, u32, u32); 5] = [
             (JEITA_COLD, 0, 0),
@@ -1364,7 +1387,7 @@ mod tests {
         assert_eq!(last, JEITA_HOT);
     }
 
-    /// 查表辅助的越界饱和：档/区号 4..=255 一律取最严档（HOT 停充 0、critical 帽 25%、
+    /// 查表辅助的越界饱和：档/区号 6..=255 一律取最严档（HOT 停充 0、Emergency 帽 25%、
     /// 停充 0）；0 档是无帽与「无热侧约束」哨兵。
     #[test]
     fn lookup_helpers_saturate_to_the_strictest() {
@@ -1372,13 +1395,13 @@ mod tests {
             (jeita_limit_ma(0), level_freq_cap_pct(0), level_charge_limit_ma(0)),
             (0, FREQ_CAP_NONE_PCT, CHARGE_NO_CAP_MA)
         );
-        for v in 4..=255u8 {
+        for v in 6..=255u8 {
             assert_eq!(jeita_limit_ma(v), 0, "区号 {v}");
             assert_eq!(level_freq_cap_pct(v), 25, "档 {v}");
             assert_eq!(level_charge_limit_ma(v), 0, "档 {v}");
         }
-        assert_eq!((level_freq_cap_pct(1), level_freq_cap_pct(2), level_freq_cap_pct(3)), (70, 45, 25));
-        assert_eq!((level_charge_limit_ma(1), level_charge_limit_ma(2), level_charge_limit_ma(3)), (1200, 1000, 0));
+        assert_eq!((level_freq_cap_pct(1), level_freq_cap_pct(2), level_freq_cap_pct(3)), (100, 85, 65));
+        assert_eq!((level_charge_limit_ma(1), level_charge_limit_ma(2), level_charge_limit_ma(3)), (1200, 1000, 750));
     }
 
     /// 双环的等号边界与迟滞：升档恰在阈值上（>=），降档恰在「该档阈值 − 2°C」上（<=）——

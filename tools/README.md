@@ -45,6 +45,15 @@ python3 -B tools/test-handle-rights-contract.py
 
 `test-handle-rights-contract.py` 限定检查 `kernel/src/handle.rs` 的 `HandleTable::duplicate` 函数体：源码顺序必须是取原 rights、SAME 展开、零/严格子集拒绝、分槽、retain、写回 `new_rights`；内部表 API 不增加 syscall `RIGHT_DUPLICATE` 门。纯函数矩阵覆盖 SAME、只读子集、DUP 随持有集合保留、零/超集/MAP/EXECUTE/TRANSFER/INSPECT/MANAGE/SET_POLICY/bit63 新增拒绝及二次增权。回执 schema=`berry.handle-rights.v1`，`scope=host-static-contract`、`runtime_isolation=NOT_PROVEN`；16 个源码变异全拒。本门只证明静态合同与 host 纯函数，不证明运行期 capability 隔离。
 
+### Manifest capability grant wiring ledger（方向 9.3）
+
+```sh
+python3 -B tools/test-capability-grants.py --self-test
+python3 -B tools/test-capability-grants.py
+```
+
+`test-capability-grants.py` 只读取当前 `rootfs-manifest.toml` 引用的应用清单，逐项盘点 `[capabilities]` 的 `console`/`fs`/`net` 与 `[ui]` 元数据，再沿唯一运行期授能路径对账：`app_read_guards` 的 `FsGrant`/`net unserved`、`app_syscall_mask`、`app_launch` 的 rootfs/appdata 句柄与私有 WM/input 通道，以及 `berry-exec` 的 all-or-nothing syscall mask。`fs = ["rootfs"]` 与 `fs = ["$appdata"]` 的 rights 逐项列出；`net = ["client"]` 保持 `net unserved`，不产生回退端点；`[ui]` 只在 WMD/input 服务在席时交付私有端点，永不把 raw/shared 通道当礼物。自检的 11 个变异在内存副本中执行（缺失/多重/未声明授能、WMD 条件、net 回退、mask 重试等），不修改源码。回执 schema=`berry.capability-grants.v1`，`runtime_guest=NOT_PROVEN` 与 `hardware=NOT_PROVEN` 分列；静态 GUI 资产检查不视为运行期授权，也不证明客机或硬件行为。
+
 ### 密钥与敏感权限隔离（方向 10）
 
 ```sh
@@ -62,6 +71,15 @@ python3 -B tools/smoke-nonpriv-signed-app.py
 ```
 
 `smoke-nonpriv-signed-app.py` 读取现行 `PRELOADS`、rootfs manifest、svcmgr boot/app-spawn 顺序以及既有 `smoke-signed-app.py` 策略面，随后用确定性日志矩阵对拍：特权 `APPDEMO` 的载荷改动必须先得 `content denied`；非特权 `APPQUIET` 必须绕过 content gate 进入 P3，dev 为 `sig bad → app up`，`product-locked` 为 `sig bad → sig-refused` 且零 app 装载；MMS APP_SPAWN 的 dev/locked 顺序也有合成合同。回执 `berry.admission-nonpriv.v1` 固定 `hardware=NOT_PROVEN`、`runtime_efi=NOT_RUN`，因此不冒充实机证据。真实 APP_SPAWN 靴腿仍需设备级回执。
+
+### Unified admission-path static gate（方向 9.1）
+
+```sh
+python3 -B tools/test-admission-path.py --self-test
+python3 -B tools/test-admission-path.py
+```
+
+`test-admission-path.py` 只读 `user/bins/svcmgr/src/main.rs`（并在场时读取 `lib.rs`），以源码/AST 顺序盘点 rootfs 应用拉起入口并固定三枚基线函数：boot batch=`run_rootfs_child`、APP_SPAWN=`app_serve_spawn`、实际 rootfs spawn=`app_launch`。门禁钉死：boot batch 必须是 **content gate → `p3_sig_guard`（五参，末参为 1-page `step`）→ `product_locked` refusal → `app_launch`**；APP_SPAWN 必须先 `app_read_guards` 再碰 slot recycle，随后 P3、product policy refusal，最后才进入 `app_launch`；`app_launch` 内既有重复 `app_read_guards` 保持兼容，不视作旁路。任何直接 `spawn_rootfs_elf*` 应用路径、新的未登记入口、注释伪锚、P3 后移或锁定拒载分支缺席均失败。`dev`/`product-open` 保持容忍，`product-locked` 统一发 `sig-refused` 并跳过 spawn。回执 schema=`berry.admission-path.v1`，`runtime_efi=NOT_PROVEN`；本静态门不伪造 EFI 或靴级证据。
 
 `just build-watch-bsh` 只构建手表版 `bsh`，`just build-user-watch` 打包时只把 `bin/bsh` 换成 `user/cargo-target/watch/aarch64-unknown-linux-musl/release/bsh`。普通版默认转发 `berry-libc/heap-4m`（4 MiB）；手表版须同时传 `--no-default-features --features watch-small`（1 MiB）。空 feature 本身不抵消默认特性。
 

@@ -44,8 +44,12 @@ x86-guest-ramfs = ["x86-guest-exit"]
 # x86 环境消息：ENV_LOAD 桩——为下一次 spawn 预灌 `K=V\0…` 环境块（processargs v1.1 消息二），
 # 子进程 libc 二收进 environ；实验盘不启用。
 x86-guest-env = ["x86-guest-exit"]
+# x86 数据盘（virtio-blk）：BLK_INFO/BLK_RW 桩——单扇区读写，持久化的第一步。
+x86-guest-blk = ["x86-guest-exit"]
 
 [dependencies]
+# 运行期压力与 TierReceipt 的 ABI 结构单源（kernel op=8/op=10 已在役）。
+berry-tierface = { path = "../../tierface", version = "=0.2.1-beta.16" }
 # W3-Q106：vDSO 页布局/换算单源（berry_clock_read MONOTONIC fast path
 # 消费；内核侧 kernel/src/vdso.rs 同源建页——「不长第二套」）。
 berry-vdsoface = { path = "../berry-vdsoface", version = "0.2.1-beta.16" }

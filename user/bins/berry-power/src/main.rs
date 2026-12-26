@@ -33,11 +33,12 @@
 //!
 //! ## 留窗表（如实注，不做假接线）
 //!
-//! - **窗 1（设备输入）**：空 stdin，不经它接收传感器帧和 ACK。
-//!   sim 电池帧归 `simbattery`；生产核 `last_batt` 保持 `None`。op=8
-//!   整份替换压力，缺少独占全量来源，不用未知值填补温控/内存等字段。
-//! - **窗 2（写回）**：0x65 只写 `CAP_SRC_PM`，与内核压力帽 `CAP_SRC_POWER`
-//!   分席；0x66 写全局 UClamp 下限，不破 per-task `uclamp_max`。
+//! - **窗 1（压力生产者）**：热/电池/内存/显示电源态/唤醒洪泛/GPU 故障/无障碍
+//!   字段必须在 `PressureInputs` 同一拍齐备；缺 sensor、停报或半快照不填零，
+//!   由 `PressureCommitter::hold_outputs` 保持上一安全压力。
+//! - **窗 2（压力写回）**：完整快照唯一经 `berry_pressure_commit`（op=8）写入；
+//!   成功后立即 `berry_tier_receipt_read`（op=10）并核对同代 `gen`。压力路径不
+//!   直接写 policy 静态槽；0x65/0x66 只保留 util/Jank 的既有 PM 面。
 //! - **窗 3（Jank/停顿输入）**：可选 gift[4] 只收显示完成统计；缺端或过期归零。
 //!   PMU 停顿率遥测未接，`mem_stall_q10` 恒 0。
 //! - **窗 4（簇拓扑真机化）**：运行期 v1 单频域（全部在线 CPU 同簇）；
@@ -51,6 +52,7 @@
 use core::fmt::Write as _;
 
 use berry_power::commit::{PowerCommits, SampleState, SampleWindow};
+use berry_power::pressure::{PressureCommitter, PressureInputs};
 use berry_power::util::UTIL_NR_CPU;
 use berry_power::{
     AdaptivePollPolicy, CoreEvent, PolicyParams, PowerCore, PowerFormTier, CAP_SRC_LOWBATT,
@@ -58,6 +60,7 @@ use berry_power::{
 use berry_sys::{
     berry_channel_recv, berry_channel_send, berry_clock_read, berry_policy_bind,
     berry_policy_status, berry_power_cap_commit, berry_power_uclamp_commit,
+    berry_pressure_commit, berry_tier_receipt_read,
     berry_object_wait_one, berry_sched_util_snapshot, berry_thread_sleep, berry_thread_yield, Handle,
     PolicyEntry, BERRY_ERR_BUSY, BERRY_ERR_TIMEDOUT, CLOCK_MONOTONIC, POLICY_EPP_HAS,
     POLICY_EPP_VAL, POLICY_OP_COMMIT, SIGNAL_READABLE,
@@ -103,6 +106,8 @@ pub extern "C" fn _start(env: Handle) -> ! {
     let auth: Handle = if nh >= 3 { hs[2] } else { 0 };
     let frame_rx = if nh == 5 { hs[4] } else { 0 };
     let mut feedback = berry_power::feedback::Feedback::default();
+    let mut pressure_committer = PressureCommitter::new();
+    let mut pressure_inputs: PressureInputs;
     let mut line = Line::new();
 
     // —— 起机自检①：合成三设备帧流走会话/策略/ACK 链（loopback 代源；
@@ -164,6 +169,9 @@ pub extern "C" fn _start(env: Handle) -> ! {
     let poll_policy = AdaptivePollPolicy::new(PowerFormTier::MainsServer);
     let mut idle_ticks: u32 = 0;
     loop {
+        // 每拍重置权威字段 presence 位；上一拍安全值只存于 committer，
+        // 不能把停报源误当本拍新鲜值续写。
+        pressure_inputs = PressureInputs::empty();
         // ① 失采不当空闲，也不让旧频点在续写时获得无限生命。
         let complete = read_util(&mut core);
         let t = now();
@@ -179,6 +187,15 @@ pub extern "C" fn _start(env: Handle) -> ! {
             |h| { let _ = berry_sys::berry_handle_close(h); },
             now,
         );
+        // 设备源增量进入完整压力快照；缺失的内存/显示/唤醒/GPU/a11y 权威面
+        // 保持 None，因此本片不会把不完整输入写成零压力。
+        if let Some(level) = core.thermal_level {
+            pressure_inputs.thermal_level = Some(level);
+        }
+        if let Some(batt) = core.last_batt {
+            let _ = pressure_inputs.ingest_battery(&batt);
+        }
+        let _ = commit_pressure_if_complete(&mut pressure_committer, &pressure_inputs, auth);
         let plan_now = core.freq_plan();
         // ② 复用既有 STATUS 对自描述句柄的资格检查，不以 AI COMMIT
         //    结果为门（C0/C1 可读 STATUS、可写 PM）。不会借用别的句柄。
@@ -446,6 +463,23 @@ fn submit_policy4(
         line.flush(console);
     }
     if echo == 0 { Ok(gen_echo) } else { Err(echo) }
+}
+
+/// 完整压力快照才触发 op=8；写成功后同拍读取 op=10 回执并核代。
+/// `None` 表示字段缺席或无授权，本函数不产生任何 syscall 写入。
+fn commit_pressure_if_complete(
+    committer: &mut PressureCommitter,
+    inputs: &PressureInputs,
+    auth: Handle,
+) -> Option<berry_power::PressureCommitResult> {
+    if auth == 0 || !inputs.is_complete() {
+        return None;
+    }
+    Some(committer.commit(
+        inputs,
+        |abi| berry_pressure_commit(auth, abi),
+        |receipt| berry_tier_receipt_read(auth, receipt),
+    ))
 }
 
 /// 0x40 成功返回实写槽数；不接受半份或失败快照，保留上次真实读数。
