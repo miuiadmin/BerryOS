@@ -28,6 +28,7 @@ berry-rspproto = { path = "../user/berry-rspproto" }
 berry-trapface = { path = "../trapface" }
 berry-mm = { path = "../mm" }
 berry-sched = { path = "../sched" }
+berry-tierface = { path = "../tierface" }
 # 调度深水区收官·任务②（M4 首批 band 激活，2026-11-16）：IntentBand 带表
 # 与现役集判单源 berry-iprofile——ktest `BANDM4` 断言「FairBand::new 参数
 # 从表读取」需直名表本体（经 sched 的 transitive 面不可 use，Cargo 直依赖

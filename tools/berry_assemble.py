@@ -1175,6 +1175,11 @@ class Board:
         self.arch = ""
         self.boot_format = "direct"
         self.ram_default_mib = 0
+        # Static board metadata is an expected/conservative input only.  The
+        # kernel collector must replace it with runtime facts before policy
+        # classification; keeping the table in the resolved plan lets the
+        # assembler audit the expected values without making them authoritative.
+        self.hardware_caps = {}
 
 
 def _need_u32_range(sect_name: str, key: str, val, lo: int, hi: int) -> int:
@@ -1316,6 +1321,12 @@ def load_board(path: str) -> Board:
         raise Reject(f"dram_policy.min_ram_mib: 应为 u32 域 [1,65535]"
                      f"（got {ram!r}）")
     b.ram_default_mib = ram
+    caps = doc.get("hardware_caps")
+    if isinstance(caps, dict):
+        # board_check.py owns the full schema/enum validation.  The assembler
+        # only passes the already validated expected-capability table through
+        # to resolved-plan.json, preserving unknown future add-only fields.
+        b.hardware_caps = dict(caps)
     return b
 
 # ---------------------------------------------------------------------------
@@ -1414,6 +1425,7 @@ def resolved_plan_json(prod, tier, board) -> str:
             "id": board.id, "soc": board.soc, "arch": board.arch,
             "boot": {"format": board.boot_format},
             "memory": {"ram_default_mib": board.ram_default_mib},
+            "hardware_caps": board.hardware_caps,
         },
         "kernel": {"name": prod.kernel_name, "sha": prod.kernel_sha,
                    "measured": prod.kernel_measured,
@@ -2961,9 +2973,17 @@ min_ram_mib = 128
                 and plan["platform"] == {"arch": "aarch64", "feature_level": "rich",
                                           "build_type": "userdebug", "sideload": False},
                 "R11s 手机产品引用与平台声明")
-            leg(plan["board"] == {"id": "qcom-sdm660-r11s", "soc": "qcom-sdm660", "arch": "aarch64",
-                                  "boot": {"format": "android-aboot-img"}, "memory": {"ram_default_mib": 4096}},
-                "R11s 板级 Android 启动声明，不等同真机")
+            board = dict(plan["board"])
+            caps = board.pop("hardware_caps", None)
+            leg(board == {"id": "qcom-sdm660-r11s", "soc": "qcom-sdm660", "arch": "aarch64",
+                          "boot": {"format": "android-aboot-img"}, "memory": {"ram_default_mib": 4096}}
+                and caps == {"nr_cpus": 8, "max_cpu_capacity": 1024,
+                             "is_symmetric_domains": False, "gpu_kind": "G3_MID_GPU",
+                             "power_kind": "P2_MOBILE_BATTERY", "has_display": True,
+                             "shell_kind": "phone", "ram_mib": 4096, "primary_width_vp": 360,
+                             "battery_energy_mwh": 12000, "panel_max_hz": 60,
+                             "panel_free_range": False},
+                "R11s 板级 Android 启动声明 + 保守 caps 透传，不等同真机")
             leg(plan["tier"] == {"tier": "t3", "cpu": {"sched_mode": "balanced", "uclamp_min": 0, "uclamp_max": 1024},
                                  "memory": {"reserve_mib": 48, "cache_app_mib": 48, "cache_glyph_mib": 16},
                                  "compute": {"render_backend": "soft"}, "power": {"battery": "large"},

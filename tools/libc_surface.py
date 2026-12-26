@@ -199,8 +199,9 @@ def syscall_table(root):
 def sys_state(symbol, target, body, calls, unsupported):
     # v3 op wrappers share one number; do not invent a new syscall per wrapper.
     if symbol.startswith('berry_') and symbol != 'berry_lock_svc_trampoline':
-        # op=8 PRESSURE_COMMIT / op=10 TIER_RECEIPT ride the policy_bind number too.
-        name = ('berry_policy_bind' if symbol.startswith(('berry_policy_', 'berry_pressure_', 'berry_tier_receipt_')) else
+        # op=8 PRESSURE_COMMIT / op=10 TIER_RECEIPT / op=11 CAPS_READ ride the policy_bind number too.
+        name = ('berry_policy_bind' if symbol.startswith(('berry_policy_', 'berry_pressure_', 'berry_tier_receipt_'))
+                or symbol in ('berry_tier_receipt', 'berry_caps_read') else
                 'berry_telemetry_open' if symbol.startswith('berry_telemetry_') else symbol)
         nr = re.search(r'\bsys\(\s*(?:nr::(\w+)|(\w+)_NR)\s*,', body)
         if symbol == 'berry_clock_read' and target == 'x86_64':
