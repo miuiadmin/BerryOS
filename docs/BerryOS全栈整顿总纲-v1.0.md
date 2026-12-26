@@ -114,14 +114,18 @@
 
 ### 实施记录：方向 7/8 台账与退役词治理（host-only）
 
-- **L4 门面零台账修复**：berry-sdk（应用真依赖面——mkapp 脚手架与 SDK
-  白名单所指）此前不在任何 API 台账（sdk_api.toml 171 项全为
-  berry_ui::sdk::*）。新增 `tools/sdk_facade_ledger.py`：`berry_sdk::*`
-  30 项（app 2/gui 12/metrics 4/storage 3/window 9）与 lib.rs 根级再导出
-  双向 100% 对账；与 berry-ui 面共用账本、各按各的词表/属主执法（owner
-  berry-sdk、全部 experimental、spec 钉 user/berry-sdk/README.md）。
+- **L4 门面与生命周期台账**：berry-sdk（应用真依赖面——mkapp 脚手架与 SDK
+  白名单所指）与 berry-ui 面共用 `tools/sdk_api.toml`，各按各的词表/属主执法。
+  `tools/sdk_facade_ledger.py` 对 `berry_sdk::*` 根级再导出双向对账，并以
+  `target_env = "musl"` 为门控显式盘点现有 `berry_sdk::lifecycle::*` 五口、
+  `Lc*` 返回域/回调类型与状态容量/事件常量；所有 L4 条目保持 experimental，
+  spec 钉 `user/berry-sdk/README.md`。lifecycle wildcard 不摊平成根级符号，
+  `app_entry!` 只归 `tools/sdk_modules.toml` 的 macro compartment，不重复入
+  root-item；主机目标不伪造 lifecycle syscalls，缺 gift/state VMO 时按库层
+  `Absent`/`Fresh`/`0` 零义务语义记录。
 - **同步工具非破坏性与 kind 合同**：`sdk_ledger.py --sync` 只重对齐
-  `berry_ui::sdk::*` 门面，保留全部 30 个 `berry_sdk::*` L4 条目；随后串行
+  `berry_ui::sdk::*` 门面，保留全部 44 个 `berry_sdk::*` L4 条目（含 14 个
+  musl lifecycle 条目）；随后串行
   `--check`、`sdk_facade_ledger.py --check`、`api1_manifest.py --check`。
   UI 与 L4 条目均和源声明 kind 对拍，struct/enum/trait/fn/const 漂移拒绝，
   不能通过更新账本绕过；宿主自检分别覆盖 L4 retention、UI kind drift 与 L4
