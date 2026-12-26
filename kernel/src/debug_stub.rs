@@ -1,4 +1,5 @@
-//! 仅 ktest 启动窗使用 UART0，IRQ 尚未开启；只解释本地测试目标，不接活异常向量。
+//! 仅 ktest 启动窗使用 UART0，IRQ 尚未开启；host RSP 状态机已落，内核侧仍待
+//! fw_cfg/debug-gift + UserDebug/Eng 门控 server 与 AArch64 异常向量接线。
 use berry_hal_aarch64::{timer, uart, uart_putc, uart_puts};
 use berry_rspproto::{
     packet::put_hex,

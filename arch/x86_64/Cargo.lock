@@ -8,7 +8,7 @@ version = "0.1.0"
 
 [[package]]
 name = "berry-loader"
-version = "0.2.1-beta.16"
+version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-x86"
