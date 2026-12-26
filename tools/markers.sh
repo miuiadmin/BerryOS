@@ -93,7 +93,9 @@ ECO_MARKERS=("rootfs hello" "ECO ok" "STD ok" "STD err ok" "FILE ok" "HEXYL ok" 
 # smoke-smp.sh / smoke-image.sh 的 grep -Eq 形态边）。语义 = 版本管理标准
 # §3 G-ver-2：`BerryOS boot <semver> (<ident>[ rustc<ver> dbg|rel])`。
 # 消费契约：每脚本恰一次 `grep -Eq "$BANNER_FORM_RE"`（1:1 映射自检机查
-# ——再复制正则字面量即红）；子串断言（MARKERS[0] "BerryOS boot"）归各
+# ——再复制正则字面量即红；消费者 = smoke.sh / smoke-smp.sh / smoke-image.sh /
+# bcts-run.sh 镜像腿——Rust 主判定 tools/bctsrun/src/efiboot.rs 与 parity
+# oracle 同形）；子串断言（MARKERS[0] "BerryOS boot"）归各
 # 消费脚本原样保留，本变量只管形态边。nogit 拒收与 ident 源
 # （kernel/build.rs git_ident()）不在此面。
 # 只扩大系统版本的形态；标签一致性与真实发版仍由版本门负责。
@@ -229,7 +231,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       fail_self "非法 Beta banner 通过：$version"
     fi
   done
-  for f in smoke.sh smoke-smp.sh smoke-image.sh; do
+  for f in smoke.sh smoke-smp.sh smoke-image.sh bcts-run.sh; do
     p="$SELF_DIR/$f"
     [ -f "$p" ] || fail_self "消费脚本缺席：$f"
     n=$(grep -c '\$BANNER_FORM_RE' "$p" || true)
@@ -430,5 +432,5 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     LC_ALL=C grep -qE '^export LC_ALL=C([[:space:]]|#|$)' "$p" \
       || fail_self "$f 未在顶层 export LC_ALL=C（BSD grep/tr 在 UTF-8 语区遇串口非法字节会漏判或截断）"
   done
-  echo "markers.sh 自检：PASS（裸相 ${#MARKERS[@]} / rootfs ${#ROOTFS_MARKERS[@]} / rx ${#RX_MARKERS[@]} / eco ${#ECO_MARKERS[@]} / arm ${#ARM_MARKERS[@]}；banner 消费 3 脚本各恰一次；canon 零未白名单叠对；行首数组赋值面恰六处（五数组加自检临时表）；见行即红助手四枚牙与 C 语区非法字节腿在位、三消费脚本零本地定义零硬拷贝各至少一调且各 source 本件恰一次，停机行助手与按需调页降级行助手调用数过各脚本下限；长跑三口、bcts 镜像腿与 smoke-cli 只接停机行助手、调用数过下限且各 source 本件恰一次；13 门脚本顶层均钉 export LC_ALL=C）"
+  echo "markers.sh 自检：PASS（裸相 ${#MARKERS[@]} / rootfs ${#ROOTFS_MARKERS[@]} / rx ${#RX_MARKERS[@]} / eco ${#ECO_MARKERS[@]} / arm ${#ARM_MARKERS[@]}；banner 消费 4 脚本各恰一次；canon 零未白名单叠对；行首数组赋值面恰六处（五数组加自检临时表）；见行即红助手四枚牙与 C 语区非法字节腿在位、三消费脚本零本地定义零硬拷贝各至少一调且各 source 本件恰一次，停机行助手与按需调页降级行助手调用数过各脚本下限；长跑三口、bcts 镜像腿与 smoke-cli 只接停机行助手、调用数过下限且各 source 本件恰一次；13 门脚本顶层均钉 export LC_ALL=C）"
 fi
