@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """API Level 1 机器契约全栈导出与对账器。
 
-聚合四份单源 TOML 账本：
+聚合五份单源 TOML 账本：
   - L0 内核系统调用：`tools/abi.toml`
   - L1 服务 wire 协议：`tools/wire_api.toml`
   - L2 UI SDK 冻结面 + L4 berry-sdk 门面：`tools/sdk_api.toml`
     （berry_ui::sdk::* 与 berry_sdk::* 双前缀；对账器 sdk_ledger.py /
     sdk_facade_ledger.py）
   - L3 设计令牌：`tools/design_tokens.toml`
+  - SDK public module/macro compartments：`tools/sdk_modules.toml`
 
 输出规范化确定性 JSON：`docs/api1-manifest.json`。
 
@@ -35,6 +36,9 @@ def build_manifest(root: Path) -> dict:
     abi = tomllib.loads((root / "tools" / "abi.toml").read_text(encoding="utf-8"))
     wire = tomllib.loads((root / "tools" / "wire_api.toml").read_text(encoding="utf-8"))
     sdk = tomllib.loads((root / "tools" / "sdk_api.toml").read_text(encoding="utf-8"))
+    sdk_modules_ledger = tomllib.loads(
+        (root / "tools" / "sdk_modules.toml").read_text(encoding="utf-8")
+    )
     tokens = tomllib.loads((root / "tools" / "design_tokens.toml").read_text(encoding="utf-8"))
 
     syscalls = []
@@ -69,16 +73,45 @@ def build_manifest(root: Path) -> dict:
 
     sdk_items = []
     for item in sdk.get("item", []):
-        sdk_items.append(
-            {
-                "id": item["id"],
-                "kind": item["kind"],
-                "module": item["module"],
-                "stability": item["stability"],
-                "since": item["since"],
-            }
-        )
+        projected = {
+            "id": item["id"],
+            "kind": item["kind"],
+            "module": item["module"],
+            "stability": item["stability"],
+            "since": item["since"],
+        }
+        # Target-gated L4 entries retain their cfg in the generated contract;
+        # legacy entries without a cfg keep the historical compact shape.
+        if "cfg" in item:
+            projected["cfg"] = item["cfg"]
+        sdk_items.append(projected)
     sdk_items.sort(key=lambda x: x["id"])
+
+    # Modules and macros are a separate SDK-S0 compartment.  In particular,
+    # app_entry! is a macro row here, not a duplicate root-item row, and the
+    # lifecycle wildcard's module path is not flattened into sdk_items.
+    sdk_modules = [
+        {
+            "public_path": row["public_path"],
+            "kind": row["kind"],
+            "source": row["source"],
+            "cfg": row["cfg"],
+            "wiring": row["wiring"],
+        }
+        for row in sdk_modules_ledger.get("module", [])
+    ]
+    sdk_modules.sort(key=lambda x: x["public_path"])
+    sdk_macros = [
+        {
+            "public_path": row["public_path"],
+            "kind": row["kind"],
+            "source": row["source"],
+            "cfg": row["cfg"],
+            "wiring": row["wiring"],
+        }
+        for row in sdk_modules_ledger.get("macro", [])
+    ]
+    sdk_macros.sort(key=lambda x: x["public_path"])
 
     token_pairs = []
     for pair in tokens.get("pair", []):
@@ -112,11 +145,15 @@ def build_manifest(root: Path) -> dict:
             "sdk_experimental": stability_counts.get("experimental", 0),
             "sdk_frozen": stability_counts.get("frozen", 0),
             "sdk_deprecated": stability_counts.get("deprecated", 0),
+            "sdk_modules": len(sdk_modules),
+            "sdk_macros": len(sdk_macros),
             "design_token_pairs": len(token_pairs),
         },
         "abi_syscalls": syscalls,
         "wire_protocols": protos,
         "ui_sdk": sdk_items,
+        "sdk_modules": sdk_modules,
+        "sdk_macros": sdk_macros,
         "design_tokens": token_pairs,
     }
 
@@ -156,6 +193,17 @@ def run_selftest() -> int:
             '[[item]]\nid = "berry_ui::sdk::AppShell"\nkind = "struct"\nmodule = "shell"\nsince = "S3"\nstability = "stable"\n',
             encoding="utf-8",
         )
+        (tmp / "tools" / "sdk_modules.toml").write_text(
+            '[meta]\nformat = 1\nowner = "berry-sdk"\n'
+            'spec = "user/berry-sdk/README.md"\n'
+            '[[module]]\npublic_path = "berry_sdk::app"\nkind = "module"\n'
+            'source = "user/berry-sdk/src/lib.rs:1"\ncfg = "always"\n'
+            'wiring = "external:user/berry-sdk/src/app.rs"\n'
+            '[[macro]]\npublic_path = "berry_sdk::app_entry!"\nkind = "macro"\n'
+            'source = "user/berry-sdk/src/app.rs:1"\ncfg = "always"\n'
+            'wiring = "macro_export"\n',
+            encoding="utf-8",
+        )
         (tmp / "tools" / "design_tokens.toml").write_text(
             'format = 1\n'
             '[[pair]]\nscheme = "light"\ntoken = "primary"\nbackground = "#0074e0"\nforeground = "#ffffff"\nlevel = "text"\n',
@@ -182,8 +230,12 @@ def run_selftest() -> int:
             "sdk_experimental": 0,
             "sdk_frozen": 0,
             "sdk_deprecated": 0,
+            "sdk_modules": 1,
+            "sdk_macros": 1,
             "design_token_pairs": 1,
         }, f"4) summary mismatch: {parsed['summary']}"
+        assert parsed["sdk_modules"][0]["public_path"] == "berry_sdk::app"
+        assert parsed["sdk_macros"][0]["public_path"] == "berry_sdk::app_entry!"
         # 7) 稳定性分布重算：改一档 → 计数变 → 与旧 JSON 漂移即红。
         (tmp / "tools" / "sdk_api.toml").write_text(
             (tmp / "tools" / "sdk_api.toml").read_text(encoding="utf-8").replace(
@@ -243,7 +295,7 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.selftest:
-        return run_selftest()
+        run_selftest()
     if args.promotion_check:
         return promotion_check(ROOT)
     if args.write:
@@ -270,6 +322,8 @@ def main() -> int:
             f"(level={m['platform_level']} syscalls={s['syscalls']} "
             f"ops={s['wire_ops']} sdk={s['sdk_items']} tokens={s['design_token_pairs']})"
         )
+        return 0
+    if args.selftest:
         return 0
     ap.print_help()
     return 2
