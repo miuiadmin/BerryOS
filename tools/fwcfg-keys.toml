@@ -278,6 +278,20 @@ consumer = "kernel/src/ktest.rs → debug_stub::serve（仅内建测试目标）
 polarity = "仅 ktest、长度一且值为 ASCII 1 启用；生产形跳过 ktest，缺席静默。"
 
 [[keys]]
+name = "debug-gift"
+kind = "file"
+injectors = ["tools/smoke-syscall-trace.py（TCG 直靴，1 字节 ASCII 1 临时文件；无礼物腿缺席）"]
+consumer = "kernel/src/syscall/trace.rs install（与 build-type 双门）"
+polarity = "仅恰 1 字节 ASCII 1 有效；缺席不注册追踪入口。"
+
+[[keys]]
+name = "build-type"
+kind = "string"
+injectors = ["tools/smoke-syscall-trace.py（TCG 直靴）"]
+consumer = "kernel/src/syscall/trace.rs install（与 debug-gift 双门）"
+polarity = "精确 eng/userdebug 才过门；user、缺席、畸形均关闭。"
+
+[[keys]]
 name = "reload-selftest"
 kind = "file"
 injectors = ["tools/smoke-reload-selftest.py（仅正例注入一字节临时文件）"]

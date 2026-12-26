@@ -31,6 +31,7 @@ arch/aarch64/src/smp.rs::SMP_SEC_PARK_CTX	scheduler
 arch/aarch64/src/smp.rs::SMP_SEC_REPORT	scheduler
 arch/aarch64/src/smp.rs::SMP_SEC_STACK	scheduler
 arch/aarch64/src/syscall.rs::SYSCALLS	boot
+arch/aarch64/src/syscall.rs::TRACE_ENTRY	boot
 arch/aarch64/src/timer.rs::SLICE	scheduler
 arch/aarch64/src/timer.rs::SLICE_HZ_OVR	scheduler
 arch/aarch64/src/uart.rs::RX_NOTIFY	arch
@@ -117,6 +118,7 @@ kernel/src/syscall.rs::PROCSTAT_SNAP_STAGE	boot
 kernel/src/syscall.rs::RING_SNAP_STAGE	boot
 kernel/src/syscall.rs::RING_SNAP_STAGE_V2	boot
 kernel/src/syscall.rs::WSRC_SNAP_STAGE	boot
+kernel/src/syscall/trace.rs::SESSION	telemetry
 kernel/src/telemetry.rs::PRESSURE_OUTLET	telemetry
 kernel/src/usb_console.rs::DMA	arch
 kernel/src/vdso.rs::VDSO_VMO	other

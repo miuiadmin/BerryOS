@@ -24,6 +24,17 @@ const NR_MAX: usize = 0xFF;
 
 type Handler = extern "C" fn(&mut TrapFrame) -> i64;
 
+// Only a traced invocation gets a completion callback. Keep it on this SVC's
+// stack: block/migrate and nested EL1 calls must not steal a pending return.
+type TraceEntry = fn(&TrapFrame) -> Option<fn(i64)>;
+static mut TRACE_ENTRY: Option<TraceEntry> = None;
+
+/// Install once during single-threaded boot, before the first dispatch.
+pub fn set_trace_entry(entry: TraceEntry) {
+    // SAFETY: same boot-only publication as the syscall handler table.
+    unsafe { TRACE_ENTRY = Some(entry) };
+}
+
 /// 未实现槽统一 handler。
 extern "C" fn sys_unimplemented(_tf: &mut TrapFrame) -> i64 {
     ERR_NOT_SUPPORTED
@@ -90,6 +101,8 @@ pub fn dispatch(tf: &mut TrapFrame) -> i64 {
         // 越界号：NONE 类零锁形态下无需入出口对，直接错误返回。
         (sys_unimplemented as Handler, crate::kern_lock::SVC_CLASS_NONE)
     };
+    // SAFETY: read-only after boot; the allow gate above always runs first.
+    let finish = unsafe { TRACE_ENTRY }.and_then(|enter| enter(tf));
     // 入口钩子（kernel 注册，槽空 = 平凡跳过）：在取任何锁之前调——钩子里可以睡
     // （EL0 调用方用户缓冲的预缺页：武装、睡、被唤，与 EL0 缺页探针同一条路）。
     // SAFETY: 只读快照函数指针；set_svc_entry_hook 全在 boot 单线程期。
@@ -99,6 +112,9 @@ pub fn dispatch(tf: &mut TrapFrame) -> i64 {
     crate::kern_lock::svc_enter_class(class);
     let ret = h(tf);
     crate::kern_lock::svc_exit_class(class);
+    if let Some(finish) = finish {
+        finish(ret);
+    }
     // S-4 §3.2/§2 4-1②：SGI #2 回执的**包络外等待点**——此处 KL+结构锁已全
     // 放（`svc_exit_class` 毕）= 零锁持有；自旋读对核回执计数（他核 IRQ
     // handler 置位，不依赖本核 IRQ 开）。NONE 类号多付一次 Acquire 原子读

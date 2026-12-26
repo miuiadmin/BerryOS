@@ -19,6 +19,8 @@ gui = []
 
 [dependencies]
 berry-cbox = { path = "../../user/berry-cbox" }
+berryctl = { path = "../../user/bins/berryctl" }
+berry-telface = { path = "../../telface" }
 # display_mode 实几何解析单源（base 债清偿）：commands.rs :2057 消费
 # berry_dmface::parse_display_mode 但本表漏登 path 依赖——tools/berry 独立
 # 小工作区（跨 workspace path 依赖先例 = berry-cbox/berry-fatfs 同款）。
