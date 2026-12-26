@@ -2089,6 +2089,8 @@ test-host: check-contributor-links
     # 的宿主自检（期望对话钉点、轨迹判据正负例、离线复核拒面）；真盘腿见
     # python3 -B tools/smoke-x86-shell-view.py --code … --vars … --output …（需 QEMU）。
     python3 tools/smoke-x86-shell-view.py --selftest
+    # 方向 12.6：Parallels x86 无头实证工具的 host 突变自检；真实 VM 腿由验收命令显式运行。
+    python3 -B tools/parallels-boot.py --self-test
     # V-0a 刀 1：berry-efi（EFI 结构最小面——偏移/尺寸/签名/UTF-16 编码
     # host 钉板）+ elf2pe 自检（合成 ELF 全链转换钉板 + 未知重定位型负样本）
     # + mkfat --selftest（--put 引导盘构造面：链回读/嵌套目录/负样本——此前
