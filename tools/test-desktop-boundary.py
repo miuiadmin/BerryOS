@@ -15,6 +15,7 @@ TOOLS = Path(__file__).resolve().parent
 DOCS = TOOLS.parent / 'docs'
 SMOKE = TOOLS / 'smoke-desktop-plug.py'
 VERIFY = runpy.run_path(str(SMOKE))['verify']
+BERRYCTL = TOOLS.parent / 'user/bins/berryctl/src/main.rs'
 # 运行期自检相驱动件（父件）：只在 etc/desktop-rt 非生产自检窗内生效。
 RT_SMOKE = TOOLS / 'smoke-desktop-rt.py'
 RT_VERIFY = runpy.run_path(str(RT_SMOKE))['verify']
@@ -69,6 +70,16 @@ def reject_claims(text):
 
 
 class DesktopBoundary(unittest.TestCase):
+    def test_real_steady_client_is_ordered_and_bounded(self):
+        source = BERRYCTL.read_text(encoding='utf-8')
+        start = source.index('fn desktop_steady_cmd()')
+        end = source.index('\nfn ', start + 10)
+        client = source[start:end]
+        self.assertIn('["status", "stop", "status", "start", "status"]', client)
+        self.assertNotIn('berry_thread_sleep', client)
+        self.assertTrue('desktop_cmd(action)' in client or 'desktop_cmd(action, false)' in client)
+        self.assertIn('eco: steady: handshake', client)
+
     def test_protocol_receipt(self):
         receipt = VERIFY(SAMPLE, Path('synthetic.log'))
         self.assertEqual(receipt['schema'], 'berry.desktop-plug.v1')
@@ -201,6 +212,19 @@ class DesktopBoundary(unittest.TestCase):
         for name, data in mutations.items():
             with self.subTest(mutation=name), self.assertRaises(ValueError):
                 RT_VERIFY(data, Path('synthetic-rt.log'))
+
+    def test_plug_wrong_order_and_phase_mutations(self):
+        mutations = {
+            'missing final status': SAMPLE.rsplit(BASE, 1)[0],
+            'status before gui gate': SAMPLE.replace(b'bootparams gui=off\n', b'', 1),
+            'down weakened': SAMPLE.replace(
+                b'desktop: status installed=1 mask=0x00 refs=0 assets=3\n',
+                b'desktop: status installed=1 mask=0x0f refs=0 assets=3\n', 1),
+            'extra terminal frame': SAMPLE + BASE,
+        }
+        for name, data in mutations.items():
+            with self.subTest(mutation=name), self.assertRaises(ValueError):
+                VERIFY(data, Path('synthetic-plug.log'))
 
 
 if __name__ == '__main__':

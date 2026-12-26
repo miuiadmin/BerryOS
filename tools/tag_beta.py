@@ -12,6 +12,13 @@ def create(tag, sha):
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     if head != sha:
         raise ValueError('check out the full merged commit before tagging')
+    notes = Path('releases/notes') / f'{tag}.md'
+    if not notes.is_file():
+        raise ValueError(f'missing release notes: {notes} (see tools/release_notes.py --template)')
+    from release_notes import check_file
+    issues = check_file(notes)
+    if issues:
+        raise ValueError('release notes fail check: ' + '; '.join(issues))
     subprocess.run([sys.executable, '-B', str(Path(__file__).with_name('ver_inventory.py')),
                     '--revision', sha, '--expect-beta-tag', tag, '--require-mainline-jobs'],
                    stdout=subprocess.DEVNULL, check=True)
