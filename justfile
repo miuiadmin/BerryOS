@@ -860,6 +860,10 @@ test-host: check-contributor-links
     python3 -B tools/check-public-names.py
     python3 -B tools/check-version-sources.py --self-test
     python3 -B tools/check-version-sources.py
+    # 发布说明门（版本管理标准 §3.2）：四节面向用户正文 + 内部工程折叠块。
+    python3 -B tools/release_notes.py --self-test
+    python3 -B tools/release_notes.py --check-all
+    python3 -B tools/test-mainline-gate.py
     python3 -B tools/test-x86-static-gate.py --self-test
     python3 -B tools/test-x86-static-gate.py
     # 方向 9.1：APP_SPAWN 与 boot batch 共用 admission-path 静态顺序门。
