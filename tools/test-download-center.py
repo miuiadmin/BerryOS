@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import build_download_site as site
 import check_download_site as pages
-from release_assets import EDITIONS, RECORD, public_names
+from release_assets import RECORD, editions_for, public_names
 
 
 class SiteTests(unittest.TestCase):
@@ -17,7 +17,7 @@ class SiteTests(unittest.TestCase):
     commit = 'a' * 40
 
     def release(self, tag):
-        files = {n for k in EDITIONS for names, sums in [public_names(k, tag[1:])]
+        files = {n for k in editions_for(tag) for names, sums in [public_names(k, tag[1:])]
                  for n in (*names.values(), sums)}
         return dict(tag_name=tag, draft=False, assets=[dict(name=n) for n in sorted(files)])
 
@@ -30,6 +30,21 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(site.latest([new, current]), new)
         with self.assertRaises(ValueError):
             site.latest([old, draft])
+
+    def test_disks_are_keyed_by_variant_with_both_cores(self):
+        # Two editions share the `core` name across architectures; an
+        # edition-keyed config silently replaced the ARM64 Core by the x86_64 one.
+        import download_center
+        plan = download_center.disk_plan('v0.2.1-beta.16')
+        self.assertEqual(list(plan), ['full', 'shell', 'diagnostic', 'preview', 'x86-headless'])
+        self.assertEqual([(plan[k]['edition'], plan[k]['arch']) for k in ('shell', 'x86-headless')],
+                         [('core', 'arm64'), ('core', 'x86_64')])
+        self.assertEqual(plan['x86-headless']['file'], 'berryos-0.2.1-beta.16-core-x86_64.img')
+        self.assertEqual(list(download_center.disk_plan('v0.2.1-beta.15')), ['full', 'shell', 'diagnostic', 'preview'])
+        template = (Path(download_center.TOOLS) / 'download-center.html').read_text(encoding='utf-8')
+        self.assertIn("['full','shell']:['x86-headless','preview','diagnostic']).filter(k=>cfg.disks[k])", template)
+        self.assertIn("BerryDisk.profile(d.edition,mib)", template)
+        self.assertNotIn("['desktop','core']", template)
 
     def test_check_tag_run(self):
         run = dict(repository=dict(full_name=site.REPO), head_branch=self.tag, event='push',

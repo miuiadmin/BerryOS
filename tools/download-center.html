@@ -29,7 +29,7 @@
 const cfg=@@CONFIG@@;
 const base='https://github.com/miuiadmin/BerryOS', url=base+'/releases/download/'+cfg.tag+'/';
 const el=id=>document.getElementById(id), disks=Object.entries(cfg.disks);
-const text={desktop:['Desktop','图形桌面','开机进入桌面，使用文件、设置和应用启动器。','BerryOS Desktop'],core:['Core','纯命令行','直接进入 bsh，不加载图形服务。适合希望从终端开始的用户。','bsh> run echo BerryOS'], 'core-preview':['Core Preview','实验性预览','进入 mini>，可运行预置工具并使用可选数据盘。不是完整 bsh。','mini> storage'],diagnostics:['Diagnostics','仅诊断','通过 BerryDump 检查 EFI 硬件环境。不包含日常系统或交互式命令行。','BerryDump · EFI']};
+const text={full:['Desktop','图形桌面','开机进入桌面，使用文件、设置和应用启动器。','BerryOS Desktop'],shell:['Core','纯命令行','直接进入 bsh，不加载图形服务。适合希望从终端开始的用户。','bsh> run echo BerryOS'],'x86-headless':['Core · 纯 Shell','x86_64 命令行','EFI 直接进入 bsh：清单命令、管道、RAM 文件与目录、virtio-blk 数据盘。与 ARM64 Core 同名异架构，像 Linux 的 server 镜像。','bsh> blkinfo'], 'core-preview':['Core Preview','实验性预览','进入 mini>，可运行预置工具并使用可选数据盘。不是完整 bsh。','mini> storage'],diagnostics:['Diagnostics','仅诊断','通过 BerryDump 检查 EFI 硬件环境。不包含日常系统或交互式命令行。','BerryDump · EFI']};
 const desktopArt=`<div class="art"><svg width="192" height="125" viewBox="0 0 192 125" aria-label="桌面示意图"><rect x="6" y="5" width="180" height="105" rx="9" fill="#153263"/><rect x="12" y="11" width="168" height="92" rx="5" fill="#148bb5"/><path d="M12 80 Q60 15 120 56 T180 46 V103 H12Z" fill="#1bd9bd"/><path d="M84 110H108L112 120H80Z" fill="#153263"/></svg></div>`;
 const screen='@@SCREEN@@';
 const version=cfg.tag.match(/^v0\.(\d+)\.(\d+)-beta\.(\d+)$/);
@@ -55,7 +55,7 @@ function ready(key,d,bytes){
  verified={key,d,bytes};
  el('disk-title').textContent=`${text[key][0]} · ${d.arch} · 本地导出`;
  const expandable=!el('sata-info').hidden && (+version[1]>2 || +version[2]>1 || +version[3]>=12);
- el('profile-panel').hidden=!(expandable && d.arch==='arm64' && ['desktop','core'].includes(key));
+ el('profile-panel').hidden=!(expandable && d.arch==='arm64' && ['full','shell'].includes(key));
  el('size').value='256';updateCapacity();el('exporter').hidden=false;
 }
 function saveDisk(data){
@@ -64,7 +64,7 @@ function saveDisk(data){
  try{
   const mib=el('size').valueAsNumber;
   const name=d.file.slice(0,-4)+(data?`-data-${mib}MiB`:'')+'.'+fmt;
-  const source=data?BerryDisk.profile(key,mib):{bytes,size:d.bytes};
+  const source=data?BerryDisk.profile(d.edition,mib):{bytes,size:d.bytes};
   const blob=BerryDisk.encode(source,fmt,name);
   const link=document.createElement('a');link.href=URL.createObjectURL(blob);link.download=name;
   document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(link.href),30000);
@@ -78,9 +78,9 @@ function select(cpu){
  seq++;forgetDisk();el('result').textContent='';
  document.querySelectorAll('[data-cpu]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.cpu===cpu)));
  el('cards').replaceChildren();el('notice').textContent='';
- for(const key of (cpu==='arm64'?['desktop','core']:['core-preview','diagnostics'])){
+ for(const key of (cpu==='arm64'?['full','shell']:['x86-headless','preview','diagnostic']).filter(k=>cfg.disks[k])){
   const d=cfg.disks[key], [title,tag,description,sample]=text[key], card=document.createElement('article');card.className='card';
-  const visual=key==='desktop'?(screen?`<div class="art"><img alt="BerryOS Desktop 实测截图" src="${screen}"></div>`:desktopArt):`<div class="art term"><small>BerryOS &nbsp; / &nbsp; ${d.arch}</small><span>${sample}</span><small>${key==='core'?'BerryOS<br>bsh> ▌':tag}</small></div>`;
+  const visual=key==='full'?(screen?`<div class="art"><img alt="BerryOS Desktop 实测截图" src="${screen}"></div>`:desktopArt):`<div class="art term"><small>BerryOS &nbsp; / &nbsp; ${d.arch}</small><span>${sample}</span><small>${key==='core'?'BerryOS<br>bsh> ▌':tag}</small></div>`;
   card.innerHTML=`${visual}<div class="row"><h2>${title}</h2><span class="pill">${tag}</span></div><div class="body"><p>${description}</p></div><code class="name">${d.file}</code><a class="cta" href="${url+d.file}">下载 ${title} · ${d.bytes/1048576} MiB ↓</a><div class="row links"><a href="${url+d.sums}">查看校验清单 ↗</a><button>复制 SHA-256</button></div>`;
   card.querySelector('button').onclick=async()=>{try{await navigator.clipboard.writeText(d.sha);el('notice').textContent=title+' 摘要已复制。'}catch{el('notice').textContent=title+' SHA-256：'+d.sha;el('notice').style.overflowWrap='anywhere'}};
   el('cards').append(card);
@@ -91,7 +91,7 @@ document.querySelectorAll('[data-cpu]').forEach(b=>b.onclick=()=>select(b.datase
 async function check(file){
  forgetDisk();const ticket=++seq, result=el('result');result.className='';result.textContent='正在校验…';
  try{
-  if(!file||!disks.some(([,d])=>d.bytes===file.size))throw Error('大小与本版四张原盘均不符。请先解压，并选择原始 IMG。');
+  if(!file||!disks.some(([,d])=>d.bytes===file.size))throw Error('大小与本版各张原盘均不符。请先解压，并选择原始 IMG。');
   if(!globalThis.crypto?.subtle)throw Error('当前环境不支持本地摘要计算，请使用桌面 Chrome 或核对校验清单。');
   const bytes=new Uint8Array(await file.arrayBuffer());
   if(ticket!==seq)return;

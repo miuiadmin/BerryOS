@@ -40,7 +40,8 @@ BerryOS 用同一套微内核面向手表、手机、平板、电脑和无头服
 
 ```sh
 just download desktop       # ARM64 图形版
-just download core          # ARM64 命令行版
+just download core@arm64    # ARM64 命令行版（Core）
+just download core@x86_64   # x86_64 纯 Shell 命令行版（与 ARM64 Core 同名，按架构选；裸 core 会因二义被拒）
 just download core-preview  # x86_64 预览版
 just download diagnostics   # x86_64 诊断工具
 ```
