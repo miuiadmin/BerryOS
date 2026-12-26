@@ -1,8 +1,12 @@
 //! Read-only archive view for the x86 shell (`ls`, `cat`, Tab path completion)
 //! when there is no fs handle: the kernel's `bsh-archive` table is the single
 //! source (`ARCHIVE_LIST` / `ARCHIVE_READ`), the shell keeps no second copy.
-//! Directories are derived from entry paths (no directory entries exist), the
-//! cwd stays `/`, and there is no write face.
+//! The table itself is root-relative and read-only (no archive directory
+//! entries exist, no write face); the shell folds a user path against its own
+//! cwd once (`x86ramfs::Target`) and hands the key without a leading slash to
+//! the same table, so a directory reached through `cd` reads back identical
+//! bytes. `ls`, `cd` and Tab share [`dir_view`], built from this table and the
+//! RAM table together.
 
 /// One kernel read (and the parent-page validation) is bounded to 256 bytes.
 pub const CHUNK: usize = 256;
@@ -44,9 +48,10 @@ pub fn parse_list(blob: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// Normalise a user path for the archive view: `""`, `"."` and `"/"` are the
-/// root; a trailing `/` is dropped; absolute and relative paths coincide (cwd
-/// is the root). Returns `None` for anything but a plain path.
+/// Normalise a user path for the archive table: `""`, `"."` and `"/"` are the
+/// root and a trailing `/` is dropped. The table is root-relative only — a
+/// relative path means the root here, never the shell's cwd (the shell folds
+/// the cwd in first). Returns `None` for anything but a plain path.
 pub fn normalize_dir(dir: &str) -> Option<String> {
     if dir.is_empty() || dir == "." || dir == "/" {
         return Some(String::new());
@@ -64,32 +69,51 @@ pub fn normalize_dir(dir: &str) -> Option<String> {
 /// `dir` (unknown directory, or `dir` is a file).
 pub fn ls_of(names: &[String], dir: &str) -> Option<Vec<String>> {
     let base = normalize_dir(dir)?;
-    let mut out: Vec<String> = Vec::new();
-    for name in names {
-        let rest = if base.is_empty() {
-            name.as_str()
-        } else {
-            let Some(rest) = name.strip_prefix(&base) else { continue };
-            if rest.is_empty() {
-                return None; // `dir` itself is a file
+    dir_view(names, &[], &base)
+}
+
+/// The one single-layer directory view shared by `ls`, `cd` and Tab: the names
+/// directly under `key` (already folded, no leading slash), sorted and
+/// deduplicated, taken from both kernel LISTs — archive entries and RAM
+/// entries. A directory exists because entries live below it, because the RAM
+/// table holds its explicit entry (`d/`, possibly empty) or, for the root,
+/// always; an explicit empty directory is listed once in its parent. `None`
+/// when `key` is not a directory (unknown, or a file).
+pub fn dir_view(archive: &[String], ram: &[String], key: &str) -> Option<Vec<String>> {
+    if !key.is_empty() && !valid_name(key) {
+        return None;
+    }
+    let mut out: Vec<&str> = Vec::new();
+    let mut exists = key.is_empty();
+    for name in archive.iter().map(String::as_str).chain(ram.iter().map(String::as_str)) {
+        // An explicit RAM directory entry (`d/`) names the directory itself.
+        let dir_entry = name.ends_with('/');
+        let name = name.strip_suffix('/').unwrap_or(name);
+        if name == key {
+            if !dir_entry {
+                return None; // `key` itself is a file
             }
+            exists = true;
+            continue;
+        }
+        let rest = if key.is_empty() {
+            name
+        } else {
+            let Some(rest) = name.strip_prefix(key) else { continue };
             let Some(rest) = rest.strip_prefix('/') else { continue };
             rest
         };
-        if rest.is_empty() {
-            return None; // `dir` itself is a file
-        }
+        exists = true;
         let child = rest.split('/').next().unwrap_or("");
-        if !out.iter().any(|c| c == child) {
-            out.push(child.to_owned());
+        if !out.iter().any(|c| c == &child) {
+            out.push(child);
         }
     }
-    // A directory exists only because entries live under it; the root always does.
-    if out.is_empty() && !base.is_empty() {
+    if !exists {
         return None;
     }
-    out.sort();
-    Some(out)
+    out.sort_unstable();
+    Some(out.into_iter().map(str::to_owned).collect())
 }
 
 /// Entry names in archive order (empty off the x86 archive path).
@@ -176,6 +200,36 @@ mod tests {
         assert_eq!(parsed, [".berryver", "bin/bsh", "etc/x86-exec.manifest"]);
         assert!(parse_list(b"").is_empty());
         assert!(valid_name("bin/true") && !valid_name("/abs") && !valid_name("a//b") && !valid_name("a/.."));
+    }
+
+    #[test]
+    fn dir_view_merges_both_lists_and_lists_an_empty_directory_once() {
+        let n = names();
+        let ram = ["v/".to_owned(), "d/".to_owned(), "d/f".to_owned(), "n".to_owned()];
+        // Root: archive names, the RAM file and one line per directory — the
+        // empty `v` through its explicit entry, `d` once although it has both.
+        assert_eq!(dir_view(&n, &ram, "").unwrap(), [".berryver", "bin", "d", "etc", "n", "v"]);
+        assert_eq!(dir_view(&n, &ram, "v").unwrap(), Vec::<String>::new(), "empty in the child");
+        assert_eq!(dir_view(&n, &ram, "d").unwrap(), ["f"]);
+        assert_eq!(dir_view(&n, &ram, "bin").unwrap(), ["bsh", "false", "seq", "sysinfo", "true"]);
+        assert_eq!(dir_view(&n, &ram, "etc").unwrap(), ["x86-exec.manifest"]);
+        // The explicit directory is what makes `v` known to the archive-only table.
+        assert!(dir_view(&n, &[], "v").is_none());
+        assert_eq!(dir_view(&[], &ram, "").unwrap(), ["d", "n", "v"]);
+    }
+
+    #[test]
+    fn dir_view_refuses_files_partials_and_non_keys() {
+        let n = names();
+        let ram = ["d/".to_owned(), "d/f".to_owned()];
+        assert!(dir_view(&n, &ram, "bin/bsh").is_none(), "a file is not a directory");
+        assert!(dir_view(&n, &ram, "d/f").is_none());
+        assert!(dir_view(&n, &ram, "bi").is_none(), "a partial segment is not a descendant");
+        assert!(dir_view(&n, &ram, "d/f/x").is_none());
+        assert!(dir_view(&n, &ram, "nosuch").is_none());
+        assert!(dir_view(&n, &ram, "/bin").is_none(), "keys never carry the leading slash");
+        assert!(dir_view(&n, &ram, "..").is_none());
+        assert!(dir_view(&n, &ram, &"a".repeat(33)).is_none(), "beyond the 32-byte key cap");
     }
 
     #[test]
