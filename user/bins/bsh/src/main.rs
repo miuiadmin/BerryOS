@@ -722,6 +722,53 @@ fn date_output(rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     }
 }
 
+/// 数据盘内建（x86 virtio-blk）：`blkinfo` 容量；`blkrd <lba>` 前 32 字节 hexdump -C 形；
+/// `blkwr <lba> <text>` 整扇区写（text ≤64 ASCII，余零）。错误：no data disk / out of range / bad usage。
+#[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+fn blk_output(cmd: &str, rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
+    use bsh::x86blk;
+    let args: Vec<&str> = rest.split_whitespace().collect();
+    let usage = |out: &mut std::io::Stdout| -> (Vec<u8>, i32) {
+        writeln!(out, "usage: blkinfo | blkrd <lba> | blkwr <lba> <text>").unwrap();
+        (Vec::new(), 2)
+    };
+    let mut sectors = 0u64;
+    let status = berry_sys::x86_blk_info(&mut sectors);
+    if status != 0 {
+        // -60 - stage: the kernel's bring-up diagnostics (0 controller id, 1 ABAR, … 7 capacity).
+        let stage = (-status).saturating_sub(60);
+        writeln!(out, "bsh: {cmd}: no data disk (bring-up stopped at stage {stage}, diag {sectors:#018x})").unwrap();
+        return (Vec::new(), 1);
+    }
+    match (cmd, args.as_slice()) {
+        ("blkinfo", []) => (format!("vda: {sectors} sectors x 512 B\n").into_bytes(), 0),
+        ("blkrd", [lba]) => {
+            let Ok(lba) = lba.parse::<u64>() else { return usage(out) };
+            let mut sector = [0u8; 512];
+            match x86blk::read(lba, &mut sector, sectors) {
+                Ok(()) => (x86blk::hexdump(&sector[..32]).into_bytes(), 0),
+                Err(text) => {
+                    writeln!(out, "bsh: blkrd: {lba}: {text}").unwrap();
+                    (Vec::new(), 1)
+                }
+            }
+        }
+        ("blkwr", [lba, text]) => {
+            let Ok(lba) = lba.parse::<u64>() else { return usage(out) };
+            let mut sector = [0u8; 512];
+            let outcome = x86blk::encode(text, &mut sector).and_then(|()| x86blk::write(lba, &mut sector, sectors));
+            match outcome {
+                Ok(()) => (Vec::new(), 0),
+                Err(text) => {
+                    writeln!(out, "bsh: blkwr: {lba}: {text}").unwrap();
+                    (Vec::new(), 1)
+                }
+            }
+        }
+        _ => usage(out),
+    }
+}
+
 fn run_script(path: &str, vars: &mut Vec<(String, String)>, status: &mut i32) -> ! {
     if !valid_path(path) {
         eprintln!("usage: bsh <file>");
@@ -4878,6 +4925,13 @@ fn render_cmd_items(
         // x86 时钟档：`date` 读内核 CMOS RTC（UTC），GNU 缺省形 / ISO / +FORMAT。
         #[cfg(all(feature = "x86-guest-clock", target_arch = "x86_64", target_env = "musl"))]
         "date" => date_output(rest, out),
+        // x86 数据盘（virtio-blk）：blkinfo / blkrd <lba> / blkwr <lba> <text>。
+        #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+        "blkinfo" => blk_output("blkinfo", rest, out),
+        #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+        "blkrd" => blk_output("blkrd", rest, out),
+        #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+        "blkwr" => blk_output("blkwr", rest, out),
         "dmesg" if !has => {
             // 阶段五第 17 步：内核日志尾部（0x84 telemetry_open op=0 klog 快照
             // ——berry_sys 薄包装；数据面字节走返回值，`dmesg > file` 天然可重定向）。

@@ -896,6 +896,74 @@ pub(super) unsafe fn env_load(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -
     Some(0)
 }
 
+/// Data disk (`bsh-blk`): BLK_INFO (sector count → u64) and BLK_RW (one sector,
+/// op 0 read / 1 write) for the parent shell. The virtio-blk device is brought
+/// up lazily on the first call; an absent disk answers ENXIO (-6) for every call.
+#[cfg(feature = "bsh-blk")]
+static BLK_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+#[cfg(feature = "bsh-blk")]
+fn blk_endpoints() -> Option<[(usize, u32); 2]> {
+    Some([
+        (env!("BERRY_BSH_BLK_INFO").parse().ok()?, x86_wire::BLK_INFO),
+        (env!("BERRY_BSH_BLK_RW").parse().ok()?, x86_wire::BLK_RW),
+    ])
+}
+
+#[cfg(feature = "bsh-blk")]
+pub(super) unsafe fn blk(nr: u64, arg: usize, rip: u64, tail: [usize; 4]) -> Option<i32> {
+    let [(info, _), (rw, _)] = blk_endpoints()?;
+    let is_info = rip == info as u64 + 10 && nr == u64::from(x86_wire::BLK_INFO);
+    let is_rw = rip == rw as u64 + 10 && nr == u64::from(x86_wire::BLK_RW);
+    if !is_info && !is_rw {
+        return None; // some other syscall: never touched here
+    }
+    if BLK_STATE.load(Ordering::Relaxed) == 0 {
+        BLK_STATE.store(if unsafe { crate::bsh_blk::init() } { 1 } else { 2 }, Ordering::Relaxed);
+    }
+    let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
+    let write_out = |value: u64| -> Option<i32> {
+        if !unsafe { bsh_channel::writable(arg, 8, BASE, END, |i| pt.add(i).read_volatile()) } {
+            return Some(-14);
+        }
+        unsafe { (arg as *mut u64).write_volatile(value) };
+        None
+    };
+    let Some(sectors) = crate::bsh_blk::sectors() else {
+        // Diagnostics ride on the error path: -60 - stage (stage = how far bring-up got);
+        // BLK_INFO additionally receives the bring-up diagnostic word.
+        let stage = i32::from(crate::bsh_blk::STAGE.load(Ordering::Relaxed));
+        if is_info {
+            if let Some(e) = write_out(crate::bsh_blk::diag()) {
+                return Some(e);
+            }
+        }
+        return Some(-60 - stage);
+    };
+    if is_info {
+        return write_out(sectors).or(Some(0));
+    }
+    // `arg` (rdi) is the sector buffer; tail = [rsi, rdx, r10, r8]: lba in rsi, op in rdx.
+    let [lba, op, _, _] = tail;
+    if op > 1 || lba as u64 >= sectors {
+        return Some(-22);
+    }
+    let allowed = match op {
+        0 => unsafe { bsh_channel::writable_sector(arg, 512, BASE, END, |i| pt.add(i).read_volatile()) },
+        _ => unsafe { bsh_channel::readable_sector(arg, 512, BASE, END, |i| pt.add(i).read_volatile()) },
+    };
+    if !allowed {
+        return Some(-14);
+    }
+    let ok = unsafe {
+        match op {
+            0 => crate::bsh_blk::read(lba as u64, arg as *mut u8),
+            _ => crate::bsh_blk::write(lba as u64, arg as *const u8),
+        }
+    };
+    Some(if ok { 0 } else { -5 })
+}
+
 /// Pipes for the parent shell (`bsh-pipe`): the child's stdout is captured
 /// into kernel memory instead of the console, drained by CAPTURE_READ; the
 /// next spawn's stdin is preloaded by STDIN_LOAD and handed to the child as
@@ -1759,6 +1827,20 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
     }
     #[cfg(feature = "bsh-stdio")]
     for (addr, word) in endpoints()? {
+        let last = addr.checked_add(10)?;
+        if flags(&image, addr & !4095) != 5 || flags(&image, last & !4095) != 5 {
+            return None;
+        }
+        let code = core::slice::from_raw_parts(addr as *const u8, 11);
+        if code[..4] != [0x49, 0x89, 0xca, 0xb8]
+            || code[4..8] != word.to_le_bytes()
+            || code[8..] != [0x0f, 5, 0xc3]
+        {
+            return None;
+        }
+    }
+    #[cfg(feature = "bsh-blk")]
+    for (addr, word) in blk_endpoints()? {
         let last = addr.checked_add(10)?;
         if flags(&image, addr & !4095) != 5 || flags(&image, last & !4095) != 5 {
             return None;
