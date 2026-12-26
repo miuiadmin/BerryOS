@@ -1078,6 +1078,9 @@ test-host: check-contributor-links
     python3 tools/tier-guard.py --self-test
     python3 tools/api1_manifest.py --check
     python3 tools/api1_manifest.py --selftest
+    # 切片 7.3：API v1 升档前置门（语义 wire 面保持 experimental + L4 stable 批四件证据；
+    # 只检查不升档；--sync 不得翻级由 sdk_ledger/sdk_facade_ledger 自检钉板）。
+    python3 tools/api1_manifest.py --promotion-check
     # 十维 Wave 41：Rust crate 宿主机测试接线门——带 #[test] 的工作区成员必须按
     # 包名 -p 进本 recipe，或在工具的 EXEMPT 表带理由豁免（selftest_guard 只盯
     # Python 件；mkbui/keystore/svcctl 漏接线与 fwcfgface/trapface 存量漏接判例族）。
@@ -2727,6 +2730,8 @@ test-host: check-contributor-links
     # berry_sdk::* 与 berry-ui 面共用 sdk_api.toml，各自独立双向对账。
     python3 tools/sdk_facade_ledger.py --check
     python3 tools/sdk_facade_ledger.py --selftest
+    # 7.3 升档门单跑行：stable 只落无头 core 且 spec/host test/musl 目标编译/QEMU 回执齐全。
+    python3 tools/sdk_facade_ledger.py --promotion-check
     python3 tools/design_ledger.py --selftest
     # 多平台镜像导出件自检（VMware/VirtualBox/QEMU 磁盘格式 + VM 模板）：
     # 合成小盘端到端导出三格式，转回 raw 与源盘逐字节等（容器无损），
