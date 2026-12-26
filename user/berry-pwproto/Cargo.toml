@@ -19,3 +19,5 @@ keywords = ["berryos", "protocol", "battery", "snapshot", "no-std"]
 categories = ["no-std", "embedded"]
 
 [dependencies]
+# 热档值域单源：ThermalLevelV2 0..=5（不再维护独立四档语义）。
+berry-tierface = { path = "../../tierface" }
