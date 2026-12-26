@@ -1,0 +1,13 @@
+berry_channel_send
+berry_sys::berry_vmo_create
+berry_sys::berry_channel_send::h0123456789abcdef
+renamed::berry_handle_close
+berry_sdk::berry_process_exit
+berry_channel_recv@@BERRY_1
+_ZN9berry_sys16berry_clock_read17h0123456789abcdefE
+_RNvCs1234_9berry_sys18berry_channel_send
+berry_sys::berry_lock_svc_trampoline
+berry_telemetry_klog_snapshot
+berry_libc::futex::syscall
+berry_libc::sys::__syscall
+syscall

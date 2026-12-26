@@ -1152,11 +1152,24 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--surface", type=Path, metavar="APP_DIR",
+                        help="只读查询 mkapp 打包面（SDK 图形应用 sdk，其余现役应用 legacy）")
     parser.add_argument(
         "--edge", action="store_true",
         help="只扫真树上的系统栏与安全区契约（现役八个图形应用的建窗文件），不跑上面那套普通 app 边界",
     )
     args = parser.parse_args()
+    if args.surface is not None:
+        try:
+            manifest = read_toml(args.surface / "manifest.toml")
+            cargo = read_toml(args.surface / "Cargo.toml")
+            surface = gui_manifest_surface(manifest, cargo)
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            parser.error(f"{args.surface}: 分面读取失败：{error}")
+        if manifest.get("app", {}).get("type") != "app" or surface not in ("sdk", "legacy-appwin", None):
+            parser.error(f"{args.surface}: 非现役应用面 {surface}")
+        print("sdk" if surface == "sdk" else "legacy")
+        return 0
     if args.self_test:
         return self_test()
     if args.edge:

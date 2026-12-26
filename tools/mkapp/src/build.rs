@@ -371,6 +371,16 @@ pub fn ui_cross_check(
 /// 打包（门禁 1-5 全过才落盘）。Python `build()` 逐门镜像——拒面 code
 /// 三元组同构（消费端按舱分支不破）。
 pub fn build(out_path: &str, app_dir: &str) -> Result<BuildSummary, Reject> {
+    build_with_sdk_surface(out_path, app_dir, false)
+}
+
+/// The recipe supplies `--sdk-surface` from the source manifest/Cargo pair.
+/// Neither the application ID nor `[ui]` identifies a surface in staging.
+pub fn build_with_sdk_surface(
+    out_path: &str,
+    app_dir: &str,
+    sdk_surface: bool,
+) -> Result<BuildSummary, Reject> {
     let app = Path::new(app_dir);
     let (bin_name, _elf_later, icon_items, view_items) = stage_walk(app)?;
     // manifest 读 + 帽 + ASCII 门
@@ -452,7 +462,7 @@ pub fn build(out_path: &str, app_dir: &str) -> Result<BuildSummary, Reject> {
             Some("\"7f454c46\"".to_string()), Some(format!("\"{got}\"")), None,
         ));
     }
-    crate::elf::check_elf_security(&elf, &format!("bin/{bin_name}"))?;
+    crate::elf::check_for_pack(&elf, m.entry, sdk_surface)?;
 
     // 条目集：打戳后 manifest + ELF + icons + views → 排序（条目名字节序）
     let mut payload: Vec<Item> = vec![
